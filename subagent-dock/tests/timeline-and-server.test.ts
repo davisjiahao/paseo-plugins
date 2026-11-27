@@ -8,6 +8,7 @@ import type { PluginPaseoApi } from "@getpaseo/plugin/client";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import {
   DOCK_HOST_ATTR,
+  PILL_HOST_ATTR,
   findComposerDockSlot,
   syncSubagentDock,
   unmountSubagentDock,
@@ -279,9 +280,15 @@ test("agent.turn.after appends redacted & truncated subagent-result and deduplic
           id: "child-1",
           provider: "codex",
           model: "gpt-5",
+          effectiveThinkingOptionId: "xhigh",
           title: "[cr] 审查改动",
           parentAgentId: "parent-1",
-          lastUsage: { contextWindowUsedTokens: 18_500 },
+          lastUsage: {
+            contextWindowUsedTokens: 18_500,
+            inputTokens: 15_000,
+            cachedInputTokens: 12_000,
+            outputTokens: 900,
+          },
           createdAt: "2026-11-27T10:00:00.000Z",
           archivedAt: null,
           activeTurn: null,
@@ -335,7 +342,11 @@ test("agent.turn.after appends redacted & truncated subagent-result and deduplic
     const result = subagentResultDataSchema.parse(item.data);
     assert.equal(result.childAgentId, "child-1");
     assert.equal(result.status, "completed");
+    assert.equal(result.thinkingOption, "xhigh");
     assert.equal(result.usedTokens, 18_500);
+    assert.equal(result.inputTokens, 15_000);
+    assert.equal(result.cachedInputTokens, 12_000);
+    assert.equal(result.outputTokens, 900);
     assert.equal(result.durationMs, 80_000);
     assert.ok(result.summary.length <= 450);
     assert.equal(result.summary.includes("sk-ant-api03"), false);
@@ -445,191 +456,185 @@ test("agent.turn.after filters /compact turns, non-subagents, and reports failed
   }
 });
 
-test("web dock mounts per parentAgentId and unmounts independently for Atrium multi-pane", () => {
-  interface FakeEl {
-    tagName: string;
-    id: string;
-    textContent: string | null;
-    className: string;
-    disabled?: boolean;
-    title?: string;
-    type?: string;
-    dataset: Record<string, string | undefined>;
-    attrs: Map<string, string>;
-    children: FakeEl[];
-    parentElement: FakeEl | null;
+interface FakeEl {
+  tagName: string;
+  id: string;
+  textContent: string | null;
+  className: string;
+  disabled?: boolean;
+  title?: string;
+  type?: string;
+  dataset: Record<string, string | undefined>;
+  attrs: Map<string, string>;
+  children: FakeEl[];
+  parentElement: FakeEl | null;
+  style: {
+    paddingLeft?: string;
+    paddingRight?: string;
+    maxWidth?: string;
+    order?: string;
+    orderPriority?: string;
+    flexDirection?: string;
+    setProperty: (name: string, value: string, priority?: string) => void;
+  };
+  readonly firstElementChild: FakeEl | null;
+  readonly nextElementSibling: FakeEl | null;
+  readonly previousElementSibling: FakeEl | null;
+  setAttribute(name: string, value: string): void;
+  getAttribute(name: string): string | null;
+  appendChild(child: FakeEl): FakeEl;
+  insertBefore(newNode: FakeEl, ref: FakeEl | null): FakeEl;
+  replaceChildren(...nodes: FakeEl[]): void;
+  remove(): void;
+  querySelector(selector: string): FakeEl | null;
+  querySelectorAll(selector: string): FakeEl[];
+  addEventListener(): void;
+  rect: { left: number; right: number; width: number };
+  getBoundingClientRect(): { left: number; right: number; width: number };
+}
+
+function createFakeEl(tagName: string): FakeEl {
+  const el: FakeEl = {
+    tagName,
+    id: "",
+    textContent: null,
+    className: "",
+    dataset: {},
+    attrs: new Map(),
+    children: [],
+    parentElement: null,
     style: {
-      paddingLeft?: string;
-      paddingRight?: string;
-      maxWidth?: string;
-      order?: string;
-      setProperty: () => void;
-    };
-    readonly firstElementChild: FakeEl | null;
-    readonly nextElementSibling: FakeEl | null;
-    readonly previousElementSibling: FakeEl | null;
-    setAttribute(name: string, value: string): void;
-    getAttribute(name: string): string | null;
-    appendChild(child: FakeEl): FakeEl;
-    insertBefore(newNode: FakeEl, ref: FakeEl | null): FakeEl;
-    replaceChildren(...nodes: FakeEl[]): void;
-    remove(): void;
-    querySelector(selector: string): FakeEl | null;
-    querySelectorAll(selector: string): FakeEl[];
-    addEventListener(): void;
-    rect: { left: number; right: number; width: number };
-    getBoundingClientRect(): { left: number; right: number; width: number };
-  }
-
-  function createFakeEl(tagName: string): FakeEl {
-    const el: FakeEl = {
-      tagName,
-      id: "",
-      textContent: null,
-      className: "",
-      dataset: {},
-      attrs: new Map(),
-      children: [],
-      parentElement: null,
-      style: { setProperty: () => {} },
-      rect: { left: 0, right: 600, width: 600 },
-      get firstElementChild() {
-        return el.children[0] ?? null;
-      },
-      get nextElementSibling() {
-        if (!el.parentElement) return null;
-        const idx = el.parentElement.children.indexOf(el);
-        return idx >= 0 ? el.parentElement.children[idx + 1] ?? null : null;
-      },
-      get previousElementSibling() {
-        if (!el.parentElement) return null;
-        const idx = el.parentElement.children.indexOf(el);
-        return idx > 0 ? el.parentElement.children[idx - 1] ?? null : null;
-      },
-      setAttribute(name, value) {
-        el.attrs.set(name, value);
-      },
-      getAttribute(name) {
-        return el.attrs.get(name) ?? null;
-      },
-      appendChild(child) {
-        child.remove();
-        child.parentElement = el;
-        el.children.push(child);
-        return child;
-      },
-      insertBefore(newNode, ref) {
-        newNode.remove();
-        newNode.parentElement = el;
-        if (!ref) {
-          el.children.push(newNode);
-          return newNode;
+      setProperty: (name, value, priority) => {
+        if (name === "order") {
+          el.style.order = value;
+          el.style.orderPriority = priority;
         }
-        const idx = el.children.indexOf(ref);
-        if (idx === -1) el.children.push(newNode);
-        else el.children.splice(idx, 0, newNode);
+      },
+    },
+    rect: { left: 0, right: 600, width: 600 },
+    get firstElementChild() {
+      return el.children[0] ?? null;
+    },
+    get nextElementSibling() {
+      if (!el.parentElement) return null;
+      const idx = el.parentElement.children.indexOf(el);
+      return idx >= 0 ? el.parentElement.children[idx + 1] ?? null : null;
+    },
+    get previousElementSibling() {
+      if (!el.parentElement) return null;
+      const idx = el.parentElement.children.indexOf(el);
+      return idx > 0 ? el.parentElement.children[idx - 1] ?? null : null;
+    },
+    setAttribute(name, value) {
+      el.attrs.set(name, value);
+    },
+    getAttribute(name) {
+      return el.attrs.get(name) ?? null;
+    },
+    appendChild(child) {
+      child.remove();
+      child.parentElement = el;
+      el.children.push(child);
+      return child;
+    },
+    insertBefore(newNode, ref) {
+      newNode.remove();
+      newNode.parentElement = el;
+      if (!ref) {
+        el.children.push(newNode);
         return newNode;
-      },
-      replaceChildren(...nodes) {
-        for (const old of el.children) old.parentElement = null;
-        el.children = [];
-        for (const node of nodes) el.appendChild(node);
-      },
-      remove() {
-        if (!el.parentElement) return;
-        const siblings = el.parentElement.children;
-        const idx = siblings.indexOf(el);
-        if (idx >= 0) siblings.splice(idx, 1);
-        el.parentElement = null;
-      },
-      querySelector(selector) {
-        return el.querySelectorAll(selector)[0] ?? null;
-      },
-      querySelectorAll(selector) {
-        const hits: FakeEl[] = [];
-        function walk(node: FakeEl) {
-          for (const child of node.children) {
-            const matchesClass =
-              selector.startsWith(".") &&
-              child.className.split(/\s+/).includes(selector.slice(1));
-            const matchesAttr =
-              (selector.includes("agent-controls-toolbar") &&
-                child.getAttribute("data-testid") === "agent-controls-toolbar") ||
-              (selector.includes("textarea") && child.tagName === "textarea") ||
-              (selector.includes(DOCK_HOST_ATTR) && child.getAttribute(DOCK_HOST_ATTR) !== null) ||
-              (selector === "#paseo-subagent-dock" && child.id === "paseo-subagent-dock") ||
-              matchesClass;
-            if (matchesAttr) hits.push(child);
-            walk(child);
-          }
+      }
+      const idx = el.children.indexOf(ref);
+      if (idx === -1) el.children.push(newNode);
+      else el.children.splice(idx, 0, newNode);
+      return newNode;
+    },
+    replaceChildren(...nodes) {
+      for (const old of el.children) old.parentElement = null;
+      el.children = [];
+      for (const node of nodes) el.appendChild(node);
+    },
+    remove() {
+      if (!el.parentElement) return;
+      const siblings = el.parentElement.children;
+      const idx = siblings.indexOf(el);
+      if (idx >= 0) siblings.splice(idx, 1);
+      el.parentElement = null;
+    },
+    querySelector(selector) {
+      return el.querySelectorAll(selector)[0] ?? null;
+    },
+    querySelectorAll(selector) {
+      const hits: FakeEl[] = [];
+      function walk(node: FakeEl) {
+        for (const child of node.children) {
+          const matchesClass =
+            selector.startsWith(".") &&
+            child.className.split(/\s+/).includes(selector.slice(1));
+          const matchesAttr =
+            (selector.includes("agent-controls-toolbar") &&
+              child.getAttribute("data-testid") === "agent-controls-toolbar") ||
+            (selector.includes("textarea") && child.tagName === "textarea") ||
+            (selector.includes(DOCK_HOST_ATTR) && child.getAttribute(DOCK_HOST_ATTR) !== null) ||
+            (selector === "#paseo-subagent-dock" && child.id === "paseo-subagent-dock") ||
+            matchesClass;
+          if (matchesAttr) hits.push(child);
+          walk(child);
         }
-        walk(el);
-        return hits;
-      },
-      addEventListener() {},
-      getBoundingClientRect() {
-        return el.rect;
-      },
+      }
+      walk(el);
+      return hits;
+    },
+    addEventListener() {},
+    getBoundingClientRect() {
+      return el.rect;
+    },
+  };
+  return el;
+}
+
+const TEST_THEME: PluginTheme = {
+  colors: {
+    surface0: "#111",
+    surface1: "#222",
+    surface2: "#333",
+    border: "#444",
+    foreground: "#fff",
+    foregroundMuted: "#999",
+    accent: "#09f",
+    accentForeground: "#fff",
+    statusSuccess: "#0c6",
+    statusWarning: "#fa0",
+    statusDanger: "#f44",
+  },
+};
+
+function withTestDom(
+  fn: (ctx: {
+    root: FakeEl;
+    head: FakeEl;
+    observerEntries: Array<{ callback: () => void; observed: FakeEl[]; disconnected: boolean }>;
+    win: {
+      history: { pushState: () => void };
+      dispatchEvent: () => boolean;
+      getComputedStyle: (el: FakeEl) => Record<string, string>;
     };
-    return el;
-  }
-
-  /** 模拟 Paseo 真实 DOM：[TabHeader, ComposerDock([G(AgentTracks(composer-track-scroll(pillSlot(anchor)))), M(composerInner(toolbar+textarea))])]。 */
-  function buildPane(root: FakeEl): {
-    paneContainer: FakeEl;
-    tabHeader: FakeEl;
-    pillSlot: FakeEl;
-    anchor: FakeEl;
-    surface: FakeEl;
-    messages: FakeEl;
-    composer: FakeEl;
-    composerInner: FakeEl;
-  } {
-    const paneContainer = createFakeEl("div");
-    const tabHeader = createFakeEl("div");
-    const surface = createFakeEl("div");
-    surface.rect = { left: 0, right: 800, width: 800 };
-    const messages = createFakeEl("div");
-    const trackScroll = createFakeEl("div");
-    trackScroll.setAttribute("data-testid", "composer-track-scroll");
-    const pillSlot = createFakeEl("div");
-    const anchor = createFakeEl("div");
-    const composer = createFakeEl("div");
-    const composerInner = createFakeEl("div");
-    composerInner.rect = { left: 52, right: 784, width: 732 };
-    const toolbar = createFakeEl("div");
-    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
-    const textarea = createFakeEl("textarea");
-
-    pillSlot.appendChild(anchor);
-    trackScroll.appendChild(pillSlot);
-    messages.appendChild(trackScroll);
-    composerInner.appendChild(toolbar);
-    composerInner.appendChild(textarea);
-    composer.appendChild(composerInner);
-    surface.appendChild(messages);
-    surface.appendChild(composer);
-    paneContainer.appendChild(tabHeader);
-    paneContainer.appendChild(surface);
-    root.appendChild(paneContainer);
-    return { paneContainer, tabHeader, pillSlot, anchor, surface, messages, composer, composerInner };
-  }
-
+  }) => void,
+): void {
   const root = createFakeEl("body");
   const head = createFakeEl("head");
   root.appendChild(head);
 
-  const paneA = buildPane(root);
-  const paneB = buildPane(root);
-
-  const observerCallbacks: Array<{ callback: () => void; disconnected: boolean }> = [];
+  const observerEntries: Array<{ callback: () => void; observed: FakeEl[]; disconnected: boolean }> = [];
   class FakeResizeObserver {
-    private readonly entry: { callback: () => void; disconnected: boolean };
+    private readonly entry: { callback: () => void; observed: FakeEl[]; disconnected: boolean };
     constructor(callback: () => void) {
-      this.entry = { callback, disconnected: false };
-      observerCallbacks.push(this.entry);
+      this.entry = { callback, observed: [], disconnected: false };
+      observerEntries.push(this.entry);
     }
-    observe() {}
+    observe(target: FakeEl) {
+      this.entry.observed.push(target);
+    }
     disconnect() {
       this.entry.disconnected = true;
     }
@@ -643,6 +648,17 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
   const prevDoc = g.document;
   const prevWin = g.window;
   const prevRO = g.ResizeObserver;
+
+  const win = {
+    history: { pushState: () => {} },
+    dispatchEvent: () => true,
+    getComputedStyle: (el: FakeEl) => ({
+      flexGrow: "1",
+      overflow: "hidden",
+      ...(el.style.flexDirection ? { flexDirection: el.style.flexDirection } : {}),
+    }),
+  };
+
   g.document = {
     head,
     createElement: (tag: string) => createFakeEl(tag),
@@ -658,30 +674,70 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     querySelector: (selector: string) => root.querySelector(selector),
     querySelectorAll: (selector: string) => root.querySelectorAll(selector),
   };
-  g.window = {
-    history: { pushState: () => {} },
-    dispatchEvent: () => true,
-    getComputedStyle: () => ({ flexGrow: "1", overflow: "hidden" }),
-  };
+  g.window = win;
   g.ResizeObserver = FakeResizeObserver;
 
-  const theme: PluginTheme = {
-    colors: {
-      surface0: "#111",
-      surface1: "#222",
-      surface2: "#333",
-      border: "#444",
-      foreground: "#fff",
-      foregroundMuted: "#999",
-      accent: "#09f",
-      accentForeground: "#fff",
-      statusSuccess: "#0c6",
-      statusWarning: "#fa0",
-      statusDanger: "#f44",
-    },
-  };
-
   try {
+    fn({ root, head, observerEntries, win });
+  } finally {
+    unmountSubagentDock("web");
+    g.document = prevDoc;
+    g.window = prevWin;
+    g.ResizeObserver = prevRO;
+  }
+}
+
+test("web dock mounts per parentAgentId and unmounts independently for Atrium multi-pane", () => {
+  /** 模拟 Paseo 真实 DOM：[TabHeader, ComposerDock([G(AgentTracks(composer-track-scroll(trackRow(pillSlot(anchor))))), M(composerInner(toolbar+textarea))])]。 */
+  function buildPane(root: FakeEl): {
+    paneContainer: FakeEl;
+    tabHeader: FakeEl;
+    trackRow: FakeEl;
+    pillSlot: FakeEl;
+    anchor: FakeEl;
+    surface: FakeEl;
+    messages: FakeEl;
+    composer: FakeEl;
+    composerInner: FakeEl;
+  } {
+    const paneContainer = createFakeEl("div");
+    const tabHeader = createFakeEl("div");
+    const surface = createFakeEl("div");
+    surface.rect = { left: 0, right: 800, width: 800 };
+    const messages = createFakeEl("div");
+    const trackScroll = createFakeEl("div");
+    trackScroll.setAttribute("data-testid", "composer-track-scroll");
+    const trackRow = createFakeEl("div");
+    trackRow.style.flexDirection = "row";
+    const pillSlot = createFakeEl("div");
+    pillSlot.setAttribute("role", "button");
+    const anchor = createFakeEl("div");
+    const composer = createFakeEl("div");
+    const composerInner = createFakeEl("div");
+    composerInner.rect = { left: 52, right: 784, width: 732 };
+    const toolbar = createFakeEl("div");
+    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+    const textarea = createFakeEl("textarea");
+
+    pillSlot.appendChild(anchor);
+    trackRow.appendChild(pillSlot);
+    trackScroll.appendChild(trackRow);
+    messages.appendChild(trackScroll);
+    composerInner.appendChild(toolbar);
+    composerInner.appendChild(textarea);
+    composer.appendChild(composerInner);
+    surface.appendChild(messages);
+    surface.appendChild(composer);
+    paneContainer.appendChild(tabHeader);
+    paneContainer.appendChild(surface);
+    root.appendChild(paneContainer);
+    return { paneContainer, tabHeader, trackRow, pillSlot, anchor, surface, messages, composer, composerInner };
+  }
+
+  withTestDom(({ root, head, observerEntries, win }) => {
+    const paneA = buildPane(root);
+    const paneB = buildPane(root);
+
     // 1. 验证 findComposerDockSlot 从 G(anchorEl) 向上查找永远定位到 { surface: ComposerDock, next: M }，绝不会插到 TabHeader 与 ComposerDock 之间。
     const slotA = findComposerDockSlot(paneA.anchor);
     assert.ok(slotA);
@@ -689,8 +745,8 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     assert.equal(slotA.next, paneA.composer);
 
     // 即使 getComputedStyle 不提供特征样式，也应精确返回 { surface: ComposerDock, next: M }。
-    const prevGetComputedStyle = (g.window as { getComputedStyle?: unknown }).getComputedStyle;
-    (g.window as { getComputedStyle?: () => Record<string, string> }).getComputedStyle = () => ({});
+    const prevGetComputedStyle = win.getComputedStyle;
+    win.getComputedStyle = () => ({});
     const slotWithoutStyle = findComposerDockSlot(paneA.anchor);
     assert.ok(slotWithoutStyle);
     assert.equal(slotWithoutStyle.surface, paneA.surface);
@@ -701,7 +757,7 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     assert.ok(fallbackSlot);
     assert.equal(fallbackSlot.surface, paneA.surface);
     assert.equal(fallbackSlot.next, paneA.composer);
-    (g.window as { getComputedStyle?: unknown }).getComputedStyle = prevGetComputedStyle;
+    win.getComputedStyle = prevGetComputedStyle;
 
     // 2. 预置旧版热重载残留的 <style> 与错插在 TabHeader 与 ComposerDock 之间的历史残留节点。
     const staleStyle = createFakeEl("style");
@@ -721,7 +777,7 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
       platform: "web" as const,
       visible: true,
       archivingIds: new Set<string>(),
-      theme,
+      theme: TEST_THEME,
       onToggleCollapse: () => {},
       onSelectSubagent: () => {},
       onArchiveSubagent: async () => {},
@@ -737,10 +793,16 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
           parentAgentId: "parent-a",
           provider: "agy",
           model: "gemini-4",
+          effectiveThinkingOptionId: "high",
           status: "running",
           createdAt: "2026-11-27T10:00:00.000Z",
           updatedAt: "2026-11-27T10:00:30.000Z",
-          lastUsage: { contextWindowUsedTokens: 12_400 },
+          lastUsage: {
+            contextWindowUsedTokens: 12_400,
+            inputTokens: 4_000,
+            cachedInputTokens: 16_000,
+            outputTokens: 600,
+          },
         },
       ],
     });
@@ -767,12 +829,13 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     assert.equal(paneA.paneContainer.children[1], paneA.surface);
     assert.equal(root.querySelectorAll("#paseo-subagent-dock").length, 0);
 
-    // 验证热重载后 <style> 内容被原地覆盖更新为最新选择器和隐藏原生胶囊规则。
+    // 验证热重载后 <style> 内容被原地覆盖更新为最新选择器和隐藏原生胶囊规则及置顶规则。
     const styleNodes = head.children.filter((el) => el.id === "paseo-subagent-dock-styles");
     assert.equal(styleNodes.length, 1);
     const updatedCss = styleNodes[0]!.textContent ?? "";
     assert.equal(updatedCss.includes("[data-legacy-dock]"), false);
     assert.ok(updatedCss.includes('[data-testid="subagents-track-header"]'));
+    assert.ok(updatedCss.includes(`[${PILL_HOST_ATTR}="true"]`));
     assert.ok(updatedCss.includes(`[${DOCK_HOST_ATTR}] .sd-card`));
     assert.ok(updatedCss.includes(".sd-collapse-btn"));
     assert.ok(updatedCss.includes(".sd-status-running"));
@@ -788,17 +851,22 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     assert.equal(dockA.style.paddingLeft, "52px");
     assert.equal(dockA.style.paddingRight, "16px");
     assert.equal(dockA.querySelector(".sd-card")!.style.maxWidth, "none");
-    assert.equal(paneA.pillSlot.style.order, "-1");
-    assert.equal(paneB.pillSlot.style.order, "-1");
+    assert.equal(paneA.pillSlot.getAttribute(PILL_HOST_ATTR), "true");
+    assert.equal(paneA.pillSlot.style.order, "-999");
+    assert.equal(paneA.pillSlot.style.orderPriority, "important");
+    assert.equal(paneA.trackRow.style.order, undefined);
+    assert.equal(paneB.pillSlot.style.order, "-999");
     assert.equal(paneA.surface.children[2], paneA.composer);
     assert.equal(paneB.surface.children[1]!.getAttribute(DOCK_HOST_ATTR), "parent-b");
     assert.ok(dockA.querySelector(".sd-status"));
     assert.ok(dockA.querySelector(".sd-meta"));
-    assert.ok(dockA.querySelector(".sd-tokens"));
+    assert.equal(dockA.querySelector(".sd-thinking")?.textContent, "high");
+    const tokenItems = dockA.querySelectorAll(".sd-token-item").map((el) => el.textContent);
+    assert.deepEqual(tokenItems, ["ctx 12.4k", "入 20k", "出 600", "缓存 80%"]);
 
     // 验证 ResizeObserver 回调触发后同步重算左右 padding。
     paneA.composerInner.rect = { left: 36, right: 780, width: 744 };
-    const activeObservers = observerCallbacks.filter((item) => !item.disconnected);
+    const activeObservers = observerEntries.filter((item) => !item.disconnected);
     assert.equal(activeObservers.length, 2);
     activeObservers[0]!.callback();
     assert.equal(dockA.style.paddingLeft, "36px");
@@ -811,9 +879,153 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
 
     unmountSubagentDock("web");
     assert.equal(root.querySelectorAll(`[${DOCK_HOST_ATTR}]`).length, 0);
-  } finally {
-    g.document = prevDoc;
-    g.window = prevWin;
-    g.ResizeObserver = prevRO;
-  }
+  });
+});
+
+test("wide screen aligns dock to centered LCA composer card rather than full-width wrapper", () => {
+  withTestDom(({ root, observerEntries }) => {
+    const surface = createFakeEl("div");
+    surface.rect = { left: 0, right: 1280, width: 1280 };
+    const messages = createFakeEl("div");
+    const trackScroll = createFakeEl("div");
+    trackScroll.setAttribute("data-testid", "composer-track-scroll");
+    const trackRow = createFakeEl("div");
+    trackRow.style.flexDirection = "row";
+    const ourPill = createFakeEl("div");
+    ourPill.setAttribute("role", "button");
+    const anchorEl = createFakeEl("div");
+
+    const composerContainer = createFakeEl("div");
+    composerContainer.rect = { left: 0, right: 1280, width: 1280 };
+    const fullWidthWrapper = createFakeEl("div");
+    fullWidthWrapper.rect = { left: 0, right: 1280, width: 1280 };
+    const composerCard = createFakeEl("div");
+    composerCard.rect = { left: 260, right: 1020, width: 760 };
+    const innerPad = createFakeEl("div");
+    innerPad.rect = { left: 272, right: 1008, width: 736 };
+    const toolbar = createFakeEl("div");
+    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+    const textarea = createFakeEl("textarea");
+
+    ourPill.appendChild(anchorEl);
+    trackRow.appendChild(ourPill);
+    trackScroll.appendChild(trackRow);
+    messages.appendChild(trackScroll);
+
+    innerPad.appendChild(textarea);
+    innerPad.appendChild(toolbar);
+    composerCard.appendChild(innerPad);
+    fullWidthWrapper.appendChild(composerCard);
+    composerContainer.appendChild(fullWidthWrapper);
+    surface.appendChild(messages);
+    surface.appendChild(composerContainer);
+    root.appendChild(surface);
+
+    syncSubagentDock({
+      platform: "web",
+      anchorEl,
+      parentAgentId: "wide-parent",
+      visible: true,
+      subagents: [
+        {
+          id: "wide-child",
+          parentAgentId: "wide-parent",
+          provider: "antigravity",
+          model: "gemini-4-hydrogen",
+          effectiveThinkingOptionId: "high",
+          status: "running",
+          createdAt: "2026-11-27T10:00:00.000Z",
+          updatedAt: "2026-11-27T10:00:20.000Z",
+        },
+      ],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    const dockEl = root.querySelector(`[${DOCK_HOST_ATTR}]`)!;
+    assert.ok(dockEl);
+    assert.equal(dockEl.style.paddingLeft, "260px");
+    assert.equal(dockEl.style.paddingRight, "260px");
+    const activeObserver = observerEntries.find((entry) => !entry.disconnected);
+    assert.ok(activeObserver);
+    assert.ok(activeObserver.observed.includes(surface));
+    assert.ok(activeObserver.observed.includes(composerCard));
+    assert.equal(activeObserver.observed.includes(fullWidthWrapper), false);
+  });
+});
+
+test("pinPillFirstInComposerTrack marks OurPill in ScrollView TrackRow without mutating TrackRow order", () => {
+  withTestDom(({ root }) => {
+    const surface = createFakeEl("div");
+    surface.rect = { left: 0, right: 900, width: 900 };
+    const messages = createFakeEl("div");
+    const trackScroll = createFakeEl("div");
+    trackScroll.setAttribute("data-testid", "composer-track-scroll");
+    const trackRow = createFakeEl("div");
+    trackRow.style.flexDirection = "row";
+
+    const pillA = createFakeEl("div");
+    pillA.setAttribute("role", "button");
+    const pillB = createFakeEl("div");
+    pillB.setAttribute("role", "button");
+    const ourPill = createFakeEl("div");
+    ourPill.setAttribute("role", "button");
+    const anchorEl = createFakeEl("div");
+
+    const composer = createFakeEl("div");
+    const composerCard = createFakeEl("div");
+    composerCard.rect = { left: 70, right: 830, width: 760 };
+    const toolbar = createFakeEl("div");
+    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+    const textarea = createFakeEl("textarea");
+
+    ourPill.appendChild(anchorEl);
+    trackRow.appendChild(pillA);
+    trackRow.appendChild(pillB);
+    trackRow.appendChild(ourPill);
+    trackScroll.appendChild(trackRow);
+    messages.appendChild(trackScroll);
+    composerCard.appendChild(toolbar);
+    composerCard.appendChild(textarea);
+    composer.appendChild(composerCard);
+    surface.appendChild(messages);
+    surface.appendChild(composer);
+    root.appendChild(surface);
+
+    syncSubagentDock({
+      platform: "web",
+      anchorEl,
+      parentAgentId: "pill-parent",
+      visible: true,
+      subagents: [
+        {
+          id: "pill-child",
+          parentAgentId: "pill-parent",
+          provider: "claude",
+          model: "claude-sonnet-4",
+          status: "running",
+          createdAt: "2026-11-27T10:00:00.000Z",
+          updatedAt: "2026-11-27T10:00:10.000Z",
+        },
+      ],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    assert.equal(ourPill.getAttribute(PILL_HOST_ATTR), "true");
+    assert.equal(ourPill.style.order, "-999");
+    assert.equal(ourPill.style.orderPriority, "important");
+    assert.equal(trackRow.getAttribute(PILL_HOST_ATTR), null);
+    assert.notEqual(trackRow.style.order, "-1");
+    assert.notEqual(trackRow.style.order, "-999");
+    assert.equal(anchorEl.getAttribute(PILL_HOST_ATTR), null);
+    assert.equal(pillA.getAttribute(PILL_HOST_ATTR), null);
+    assert.equal(pillB.getAttribute(PILL_HOST_ATTR), null);
+  });
 });

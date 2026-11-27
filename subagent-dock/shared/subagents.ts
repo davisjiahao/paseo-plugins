@@ -3,12 +3,13 @@ export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
 /** 兼容 AgentSnapshotPayload 与 PluginAgentSnapshot 的上下文用量结构。 */
 export interface SubagentUsageLike {
-  readonly inputTokens?: number;
-  readonly cachedInputTokens?: number;
-  readonly outputTokens?: number;
-  readonly totalCostUsd?: number;
-  readonly contextWindowMaxTokens?: number;
-  readonly contextWindowUsedTokens?: number;
+  readonly inputTokens?: number | null;
+  readonly cachedInputTokens?: number | null;
+  readonly cacheWriteInputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly totalCostUsd?: number | null;
+  readonly contextWindowMaxTokens?: number | null;
+  readonly contextWindowUsedTokens?: number | null;
 }
 
 /** 供子 Agent 列表筛选、排序与展示使用的最小快照结构。 */
@@ -18,6 +19,10 @@ export interface SubagentSnapshotLike {
   readonly title?: string | null;
   readonly provider: string;
   readonly model?: string | null;
+  // 思考强度按有效值 -> 配置值 -> runtimeInfo 依次回退读取。
+  readonly effectiveThinkingOptionId?: string | null;
+  readonly thinkingOptionId?: string | null;
+  readonly runtimeInfo?: { readonly thinkingOptionId?: string | null } | null;
   readonly status: "initializing" | "idle" | "running" | "error" | "closed";
   readonly requiresAttention?: boolean;
   readonly attentionReason?: "finished" | "error" | "permission" | null;
@@ -266,4 +271,113 @@ export function canArchiveSubagent(
   agent: Pick<SubagentSnapshotLike, "status" | "archivedAt">,
 ): boolean {
   return !agent.archivedAt && (agent.status === "idle" || agent.status === "error");
+}
+
+export interface SubagentThinkingSource {
+  readonly effectiveThinkingOptionId?: string | null;
+  readonly thinkingOptionId?: string | null;
+  readonly runtimeInfo?: { readonly thinkingOptionId?: string | null } | null;
+  readonly thinkingOption?: string | null;
+}
+
+/** 读取子 Agent 思考强度（优先 effectiveThinkingOptionId，其次 thinkingOptionId、runtimeInfo.thinkingOptionId）。 */
+export function getSubagentThinkingOption(agent: SubagentThinkingSource | null | undefined): string {
+  if (!agent) return "";
+  for (const candidate of [
+    agent.effectiveThinkingOptionId,
+    agent.thinkingOptionId,
+    agent.runtimeInfo?.thinkingOptionId,
+    agent.thinkingOption,
+  ]) {
+    const trimmed = typeof candidate === "string" ? candidate.trim() : "";
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+/** 格式化模型与思考强度（如 `antigravity/gemini-4-hydrogen · high`）。 */
+export function formatModelWithThinking(
+  agent: Pick<SubagentSnapshotLike, "provider" | "model"> & SubagentThinkingSource,
+): string {
+  const model = formatProviderModel(agent);
+  const thinking = getSubagentThinkingOption(agent);
+  return thinking ? `${model} · ${thinking}` : model;
+}
+
+export interface SubagentTokenDetails {
+  readonly contextText: string;
+  readonly inputText: string;
+  readonly outputText: string;
+  readonly cacheText: string;
+  readonly ioSummaryText: string;
+  readonly fullText: string;
+}
+
+const SEPARATE_CACHE_PROVIDER_RE = /^(?:claude|anthropic|omp|agy|antigravity)(?:$|[-/:])/i;
+const INCLUSIVE_CACHE_PROVIDER_RE = /^codex(?:$|[-/:])/i;
+
+function validNonNegTokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+}
+
+/**
+ * 格式化子 Agent Token 明细（上下文 ctx、输入/输出、缓存命中率）：
+ * - 对齐 turn-speed / token-ledger 口径区分 separate 与 inclusive；
+ * - 当 cachedInputTokens > inputTokens 或 provider 为 claude/anthropic/omp/agy/antigravity 时按 separate（prompt = input + cacheWrite + cached）；
+ * - 其余如 codex 按 inclusive（prompt = input + cacheWrite），命中率钳位 <= 100%；
+ * - 缺失或初始占位 0 字段优雅省略，不显示假 0。
+ */
+export function getSubagentTokenDetails(
+  usage: SubagentUsageLike | null | undefined,
+  provider?: string | null,
+): SubagentTokenDetails {
+  if (!usage) {
+    return {
+      contextText: "",
+      inputText: "",
+      outputText: "",
+      cacheText: "",
+      ioSummaryText: "",
+      fullText: "",
+    };
+  }
+
+  const ctxRaw = validNonNegTokenCount(usage.contextWindowUsedTokens);
+  const inputRaw = validNonNegTokenCount(usage.inputTokens);
+  const cachedRaw = validNonNegTokenCount(usage.cachedInputTokens);
+  const cacheWriteRaw = validNonNegTokenCount(usage.cacheWriteInputTokens);
+  const outputRaw = validNonNegTokenCount(usage.outputTokens);
+
+  const normalizedProvider = typeof provider === "string" ? provider.trim() : "";
+  const isSeparate =
+    (cachedRaw !== null && inputRaw !== null && cachedRaw > inputRaw) ||
+    SEPARATE_CACHE_PROVIDER_RE.test(normalizedProvider) ||
+    (!INCLUSIVE_CACHE_PROVIDER_RE.test(normalizedProvider) && cachedRaw !== null && inputRaw !== null && cachedRaw > inputRaw);
+
+  let promptTokens: number | null = null;
+  if (inputRaw !== null) {
+    const cacheWrite = cacheWriteRaw ?? 0;
+    const cached = cachedRaw ?? 0;
+    promptTokens = isSeparate ? inputRaw + cacheWrite + cached : inputRaw + cacheWrite;
+  }
+
+  const contextText = ctxRaw !== null && ctxRaw > 0 ? `ctx ${formatContextTokens(ctxRaw)}` : "";
+  const inputText = promptTokens !== null && promptTokens > 0 ? `入 ${formatContextTokens(promptTokens)}` : "";
+  const outputText = outputRaw !== null && outputRaw > 0 ? `出 ${formatContextTokens(outputRaw)}` : "";
+  const cacheText =
+    cachedRaw !== null && cachedRaw > 0 && promptTokens !== null && promptTokens > 0
+      ? `缓存 ${Math.round(Math.min(1, cachedRaw / promptTokens) * 100)}%`
+      : "";
+
+  const ioParts = [inputText, outputText, cacheText].filter(Boolean);
+  const fullParts = [contextText, ...ioParts].filter(Boolean);
+
+  return {
+    contextText,
+    inputText,
+    outputText,
+    cacheText,
+    ioSummaryText: ioParts.join(" · "),
+    fullText: fullParts.join(" · "),
+  };
 }

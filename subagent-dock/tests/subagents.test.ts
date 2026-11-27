@@ -5,12 +5,15 @@ import {
   elapsedText,
   filterSubagents,
   formatContextTokens,
+  formatModelWithThinking,
   formatProviderModel,
   formatSubagentStatusWithElapsed,
   getSubagentDockList,
   getSubagentDisplayTitle,
   getSubagentElapsedText,
   getSubagentStatusMeta,
+  getSubagentThinkingOption,
+  getSubagentTokenDetails,
   isEligibleDockParent,
   PARENT_AGENT_ID_LABEL,
   type SubagentSnapshotLike,
@@ -182,4 +185,108 @@ test("elapsedText and status+elapsed formatters produce compact duration and Chi
     }),
     "已完成 · 45s",
   );
+});
+
+test("getSubagentThinkingOption and formatModelWithThinking resolve effort priority and fallback", () => {
+  assert.equal(
+    getSubagentThinkingOption({
+      effectiveThinkingOptionId: "xhigh",
+      thinkingOptionId: "high",
+      runtimeInfo: { thinkingOptionId: "medium" },
+    }),
+    "xhigh",
+  );
+  assert.equal(
+    getSubagentThinkingOption({
+      effectiveThinkingOptionId: null,
+      thinkingOptionId: "high",
+      runtimeInfo: { thinkingOptionId: "medium" },
+    }),
+    "high",
+  );
+  assert.equal(
+    getSubagentThinkingOption({
+      effectiveThinkingOptionId: " ",
+      thinkingOptionId: null,
+      runtimeInfo: { thinkingOptionId: "medium" },
+    }),
+    "medium",
+  );
+  assert.equal(getSubagentThinkingOption({}), "");
+
+  assert.equal(
+    formatModelWithThinking({
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      effectiveThinkingOptionId: "high",
+    }),
+    "antigravity/gemini-4-hydrogen · high",
+  );
+  assert.equal(
+    formatModelWithThinking({
+      provider: "codex",
+      model: "gpt-5",
+    }),
+    "codex/gpt-5",
+  );
+});
+
+test("getSubagentTokenDetails distinguishes separate vs inclusive cache accounting and omits missing fields", () => {
+  // AGY / separate 口径：cachedInputTokens > inputTokens 时 prompt = input + cached
+  const agyDetails = getSubagentTokenDetails(
+    {
+      contextWindowUsedTokens: 42_000,
+      inputTokens: 8_000,
+      cachedInputTokens: 32_000,
+      outputTokens: 1_500,
+    },
+    "antigravity",
+  );
+  assert.equal(agyDetails.contextText, "ctx 42k");
+  assert.equal(agyDetails.inputText, "入 40k");
+  assert.equal(agyDetails.outputText, "出 1.5k");
+  assert.equal(agyDetails.cacheText, "缓存 80%");
+  assert.equal(agyDetails.fullText, "ctx 42k · 入 40k · 出 1.5k · 缓存 80%");
+
+  // Codex / inclusive 口径：cached <= input 时 prompt = input（不再重复加 cached）
+  const codexDetails = getSubagentTokenDetails(
+    {
+      contextWindowUsedTokens: 50_000,
+      inputTokens: 45_000,
+      cachedInputTokens: 36_000,
+      outputTokens: 2_100,
+    },
+    "codex",
+  );
+  assert.equal(codexDetails.inputText, "入 45k");
+  assert.equal(codexDetails.cacheText, "缓存 80%");
+
+  // Claude / separate 口径：即便 cached <= input 也按 separate 计算
+  const claudeCold = getSubagentTokenDetails(
+    {
+      inputTokens: 12_000,
+      cachedInputTokens: 4_000,
+      outputTokens: 800,
+    },
+    "claude",
+  );
+  assert.equal(claudeCold.contextText, "");
+  assert.equal(claudeCold.inputText, "入 16k");
+  assert.equal(claudeCold.outputText, "出 800");
+  assert.equal(claudeCold.cacheText, "缓存 25%");
+  assert.equal(claudeCold.fullText, "入 16k · 出 800 · 缓存 25%");
+
+  // 缺失字段及全 0 占位优雅省略，不显示假 0
+  const emptyDetails = getSubagentTokenDetails({
+    contextWindowUsedTokens: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+  });
+  assert.equal(emptyDetails.fullText, "");
+
+  const partialDetails = getSubagentTokenDetails({
+    contextWindowUsedTokens: 18_200,
+    inputTokens: 9_000,
+  });
+  assert.equal(partialDetails.fullText, "ctx 18.2k · 入 9k");
 });

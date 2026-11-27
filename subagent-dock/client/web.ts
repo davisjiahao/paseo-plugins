@@ -7,6 +7,8 @@ import {
   formatSubagentStatusWithElapsed,
   getSubagentDisplayTitle,
   getSubagentStatusMeta,
+  getSubagentThinkingOption,
+  getSubagentTokenDetails,
   type SubagentSnapshotLike,
 } from "../shared/subagents";
 
@@ -16,7 +18,9 @@ interface DomStyleMap {
   paddingRight?: string;
   maxWidth?: string;
   order?: string;
-  setProperty(name: string, value: string): void;
+  // 用于读取行内 flexDirection（如 React Native Web 编译出的横排胶囊容器）。
+  flexDirection?: string;
+  setProperty(name: string, value: string, priority?: string): void;
 }
 
 interface DomRect {
@@ -55,6 +59,8 @@ interface DomElement {
   remove(): void;
   querySelector(selector: string): DomElement | null;
   querySelectorAll?(selector: string): ArrayLike<DomElement>;
+  // 供 LCA 计算优先复用浏览器原生 contains，mock DOM 无此方法时回退沿 parentElement 上溯。
+  contains?(other: DomElement): boolean;
   addEventListener(type: string, listener: (event: DomEvent) => void): void;
   getBoundingClientRect(): DomRect;
 }
@@ -76,7 +82,14 @@ interface DomWindow {
   dispatchEvent(event: DomEvent): boolean;
   requestAnimationFrame?(callback: () => void): number;
   cancelAnimationFrame?(id: number): void;
-  getComputedStyle?(el: DomElement): { readonly flexGrow?: string; readonly overflow?: string };
+  getComputedStyle?(el: DomElement): {
+    readonly flexGrow?: string;
+    readonly overflow?: string;
+    readonly flexDirection?: string;
+    readonly borderRadius?: string;
+    readonly borderTopWidth?: string;
+    readonly borderWidth?: string;
+  };
 }
 
 interface NavigablePaseoApi extends PluginPaseoApi {
@@ -103,6 +116,7 @@ declare const PopStateEvent: { new (type: string, init?: { state?: unknown }): D
 declare const Event: { new (type: string): DomEvent } | undefined;
 
 export const DOCK_HOST_ATTR = "data-paseo-subagent-dock";
+export const PILL_HOST_ATTR = "data-paseo-subagent-pill";
 export type TimerHandle = ReturnType<typeof setInterval>;
 const STYLE_ELEMENT_ID = "paseo-subagent-dock-styles";
 const LEGACY_DOCK_ID = "paseo-subagent-dock";
@@ -192,6 +206,9 @@ export function navigateToSubagent(
 const DOCK_STYLES_CSS = `
     [data-testid="subagents-track-header"] {
       display: none !important;
+    }
+    [${PILL_HOST_ATTR}="true"] {
+      order: -999 !important;
     }
     [${DOCK_HOST_ATTR}] {
       width: 100%;
@@ -285,8 +302,8 @@ const DOCK_STYLES_CSS = `
       display: flex;
       align-items: center;
       gap: 10px;
-      min-height: 36px;
-      padding: 7px 12px;
+      min-height: 40px;
+      padding: 8px 12px;
       box-sizing: border-box;
       cursor: pointer;
       border-bottom: 1px solid color-mix(in srgb, var(--sd-border) 50%, transparent);
@@ -297,6 +314,19 @@ const DOCK_STYLES_CSS = `
     }
     [${DOCK_HOST_ATTR}] .sd-row:hover {
       background: color-mix(in srgb, var(--sd-surface2) 65%, transparent);
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-main {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-top {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
     }
     [${DOCK_HOST_ATTR}] .sd-dot {
       width: 7px;
@@ -348,28 +378,63 @@ const DOCK_STYLES_CSS = `
       background: color-mix(in srgb, var(--sd-success) 12%, transparent);
     }
     [${DOCK_HOST_ATTR}] .sd-meta {
-      display: inline-flex;
+      display: flex;
       align-items: center;
-      gap: 6px;
-      flex: 0 1 auto;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 3px 12px;
+      padding-left: 14px;
       min-width: 0;
       color: var(--sd-fg-muted);
       font-size: 11px;
-      white-space: nowrap;
+      line-height: 1.35;
+    }
+    [${DOCK_HOST_ATTR}] .sd-model-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
     }
     [${DOCK_HOST_ATTR}] .sd-model {
-      max-width: 170px;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
-    [${DOCK_HOST_ATTR}] .sd-tokens {
+    [${DOCK_HOST_ATTR}] .sd-thinking {
       flex: 0 0 auto;
-      padding-left: 6px;
-      border-left: 1px solid color-mix(in srgb, var(--sd-border) 70%, transparent);
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--sd-surface2);
+      border: 1px solid color-mix(in srgb, var(--sd-border) 75%, transparent);
+      color: var(--sd-fg);
+      font-size: 10px;
+      font-weight: 500;
+      line-height: 1.4;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-tokens {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 6px;
+      flex: 0 1 auto;
+      margin-left: auto;
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-token-item {
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-token-item + .sd-token-item::before {
+      content: "·";
+      margin-right: 6px;
+      opacity: 0.6;
     }
     [${DOCK_HOST_ATTR}] .sd-archive-btn {
       appearance: none;
@@ -660,17 +725,141 @@ function disconnectDockObserver(parentAgentId?: string): void {
   dockResizeObservers.clear();
 }
 
+function isRowFlexContainer(el: DomElement): boolean {
+  const computed = window?.getComputedStyle?.(el);
+  const flexDirection = computed?.flexDirection ?? el.style.flexDirection;
+  return flexDirection === "row";
+}
+
+function elementContains(container: DomElement, target: DomElement): boolean {
+  if (container === target) return true;
+  if (typeof container.contains === "function") {
+    return container.contains(target);
+  }
+  let cur: DomElement | null = target.parentElement;
+  while (cur) {
+    if (cur === container) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function hasVisibleBorderOrRadius(el: DomElement): boolean {
+  const style = window?.getComputedStyle?.(el);
+  if (!style) return false;
+  const borderWidth = Number.parseFloat(style.borderTopWidth ?? style.borderWidth ?? "0");
+  const borderRadius = Number.parseFloat(style.borderRadius ?? "0");
+  return (Number.isFinite(borderWidth) && borderWidth > 0) || (Number.isFinite(borderRadius) && borderRadius > 0);
+}
+
+/**
+ * 将位于 [data-testid="composer-track-scroll"] 内的当前插件胶囊置顶到最左第 1 位：
+ * - 为胶囊 [role="button"] 及其到 track-row 的直属 flex item 打上 data-paseo-subagent-pill="true" 并设置 order: -999 !important；
+ * - 配合 CSS 规则防止 React 重渲染覆盖内联 style.order；
+ * - 跳过 ScrollView 唯一直接内容容器 V.track，避免把 order 误设在整条横排容器上。
+ */
 function pinPillFirstInComposerTrack(anchorEl: unknown): void {
   if (!isDomElement(anchorEl)) return;
+
+  const chain: DomElement[] = [];
+  let trackScroll: DomElement | null = null;
   let cur: DomElement | null = anchorEl;
   while (cur && cur.parentElement) {
+    chain.push(cur);
     const parent: DomElement = cur.parentElement;
     if (parent.getAttribute("data-testid") === "composer-track-scroll") {
-      cur.style.order = "-1";
-      return;
+      trackScroll = parent;
+      break;
     }
     cur = parent;
   }
+  if (!trackScroll) return;
+
+  // 若路径上存在 Paseo PluginComposerPills 渲染的 [role="button"] 胶囊节点，
+  // 从该节点开始向上标记，避免误把 order 打在胶囊内部图标子视图上。
+  const buttonIndex = chain.findIndex((el) => {
+    const parent = el.parentElement;
+    if (parent === trackScroll && !el.previousElementSibling && !el.nextElementSibling) {
+      return false;
+    }
+    return el.getAttribute("role") === "button";
+  });
+  const startIndex = buttonIndex >= 0 ? buttonIndex : 0;
+
+  for (let i = startIndex; i < chain.length; i += 1) {
+    const el = chain[i];
+    if (!el) continue;
+    const parent = el.parentElement;
+    if (!parent) continue;
+
+    // 若直属于 composer-track-scroll：仅当存在多个兄弟（直接为胶囊列表）时置顶；若为唯一直接内容容器，绝不设 order。
+    if (parent === trackScroll) {
+      if (el.previousElementSibling || el.nextElementSibling) {
+        el.setAttribute(PILL_HOST_ATTR, "true");
+        el.style.setProperty("order", "-999", "important");
+      }
+      continue;
+    }
+
+    if (
+      el.getAttribute("role") === "button" ||
+      isRowFlexContainer(parent) ||
+      parent.parentElement === trackScroll
+    ) {
+      el.setAttribute(PILL_HOST_ATTR, "true");
+      el.style.setProperty("order", "-999", "important");
+    }
+  }
+}
+
+/**
+ * 定位 composerContainer 内真正居中的灰色圆角输入框卡片容器：
+ * 1) 查找输入区（textarea/[contenteditable="true"]）与工具栏（[data-testid="agent-controls-toolbar"]）的最小公共祖先（LCA）；
+ * 2) 从 LCA 向上走到 composerContainer 之前，选取最后一个（最外层）窄于 surface 宽度的卡片容器；
+ * 3) 窄屏所有祖先接近满宽时，优先退回带可见边框/圆角的祖先或 LCA，再退回 firstElementChild。
+ */
+export function findComposerCardElement(composerContainer: DomElement, surface: DomElement): DomElement {
+  const inputEl = composerContainer.querySelector('textarea, [contenteditable="true"]');
+  const toolbarEl = composerContainer.querySelector('[data-testid="agent-controls-toolbar"]');
+
+  let lca: DomElement | null = null;
+  if (inputEl && toolbarEl) {
+    let cur: DomElement | null = inputEl;
+    while (cur && cur !== composerContainer && !elementContains(cur, toolbarEl)) {
+      cur = cur.parentElement;
+    }
+    lca = cur && cur !== composerContainer ? cur : null;
+  } else {
+    lca = inputEl ?? toolbarEl;
+  }
+
+  if (!lca || lca === composerContainer) {
+    return composerContainer.firstElementChild ?? composerContainer;
+  }
+
+  const surfaceRect = surface.getBoundingClientRect();
+  const hasValidSurfaceWidth = Number.isFinite(surfaceRect.width) && surfaceRect.width > 0;
+  let outermostNarrowCard: DomElement | null = null;
+  let outermostBorderedCard: DomElement | null = null;
+
+  let cur: DomElement | null = lca;
+  while (cur && cur !== composerContainer) {
+    const rect = cur.getBoundingClientRect();
+    if (
+      hasValidSurfaceWidth &&
+      Number.isFinite(rect.width) &&
+      rect.width > 160 &&
+      rect.width < surfaceRect.width - 12
+    ) {
+      outermostNarrowCard = cur;
+    }
+    if (hasVisibleBorderOrRadius(cur)) {
+      outermostBorderedCard = cur;
+    }
+    cur = cur.parentElement;
+  }
+
+  return outermostNarrowCard ?? outermostBorderedCard ?? lca ?? composerContainer.firstElementChild ?? composerContainer;
 }
 
 function syncDockAlignment(
@@ -678,22 +867,22 @@ function syncDockAlignment(
   surface: DomElement,
   composerContainer: DomElement,
 ): void {
-  const composerEl = composerContainer.firstElementChild ?? composerContainer;
+  const composerCardEl = findComposerCardElement(composerContainer, surface);
   const surfaceRect = surface.getBoundingClientRect();
-  const composerRect = composerEl.getBoundingClientRect();
+  const cardRect = composerCardEl.getBoundingClientRect();
   if (
     !Number.isFinite(surfaceRect.left) ||
     !Number.isFinite(surfaceRect.right) ||
-    !Number.isFinite(composerRect.left) ||
-    !Number.isFinite(composerRect.right) ||
+    !Number.isFinite(cardRect.left) ||
+    !Number.isFinite(cardRect.right) ||
     surfaceRect.width <= 0 ||
-    composerRect.width <= 0
+    cardRect.width <= 0
   ) {
     return;
   }
 
-  const offsetLeft = Math.max(0, Math.round(composerRect.left - surfaceRect.left));
-  const offsetRight = Math.max(0, Math.round(surfaceRect.right - composerRect.right));
+  const offsetLeft = Math.max(0, Math.round(cardRect.left - surfaceRect.left));
+  const offsetRight = Math.max(0, Math.round(surfaceRect.right - cardRect.right));
   dockEl.style.paddingLeft = `${offsetLeft}px`;
   dockEl.style.paddingRight = `${offsetRight}px`;
 }
@@ -755,13 +944,13 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
 
   disconnectDockObserver(options.parentAgentId);
   if (typeof ResizeObserver === "function") {
-    const composerEl = slot.next.firstElementChild ?? slot.next;
+    const composerCardEl = findComposerCardElement(slot.next, slot.surface);
     const observer = new ResizeObserver(() => {
       syncDockAlignment(dockEl, slot.surface, slot.next);
     });
     observer.observe(slot.surface);
-    if (composerEl !== slot.surface) {
-      observer.observe(composerEl);
+    if (composerCardEl !== slot.surface) {
+      observer.observe(composerCardEl);
     }
     dockResizeObservers.set(options.parentAgentId, observer);
   }
@@ -828,43 +1017,81 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     const statusText = formatSubagentStatusWithElapsed(child, nowMs);
     const title = getSubagentDisplayTitle(child);
     const modelText = formatProviderModel(child);
-    const tokenText = formatContextTokens(child.lastUsage);
-    rowEl.title = `${title} · ${statusText} · ${modelText}${tokenText ? ` · ${tokenText}` : ""}`;
+    const thinkingOption = getSubagentThinkingOption(child);
+    const modelWithThinking = thinkingOption ? `${modelText} · ${thinkingOption}` : modelText;
+    const tokenDetails = getSubagentTokenDetails(child.lastUsage, child.provider);
+    const fallbackCtx = !tokenDetails.fullText ? formatContextTokens(child.lastUsage) : "";
+    const tokenTooltip = tokenDetails.fullText || (fallbackCtx ? `ctx ${fallbackCtx}` : "");
+    rowEl.title = `${title} · ${statusText} · ${modelWithThinking}${tokenTooltip ? ` · ${tokenTooltip}` : ""}`;
     rowEl.addEventListener("click", () => {
       options.onSelectSubagent(child);
     });
+
+    const rowMainEl = document.createElement("div");
+    rowMainEl.className = "sd-row-main";
+
+    const rowTopEl = document.createElement("div");
+    rowTopEl.className = "sd-row-top";
 
     const dotEl = document.createElement("span");
     dotEl.className = statusMeta.pulse ? "sd-dot sd-dot-pulse" : "sd-dot";
     dotEl.style.setProperty("background-color", getToneColor(statusMeta.tone));
     dotEl.title = statusText;
-    rowEl.appendChild(dotEl);
+    rowTopEl.appendChild(dotEl);
 
     const titleEl = document.createElement("span");
     titleEl.className = "sd-title";
     titleEl.textContent = title;
-    rowEl.appendChild(titleEl);
+    rowTopEl.appendChild(titleEl);
 
     const statusEl = document.createElement("span");
     statusEl.className = `sd-status sd-status-${statusMeta.tone}`;
     statusEl.textContent = statusText;
-    rowEl.appendChild(statusEl);
+    rowTopEl.appendChild(statusEl);
+    rowMainEl.appendChild(rowTopEl);
 
-    const metaEl = document.createElement("span");
+    const metaEl = document.createElement("div");
     metaEl.className = "sd-meta";
+
+    const modelGroupEl = document.createElement("span");
+    modelGroupEl.className = "sd-model-group";
 
     const modelEl = document.createElement("span");
     modelEl.className = "sd-model";
     modelEl.textContent = modelText;
-    metaEl.appendChild(modelEl);
+    modelGroupEl.appendChild(modelEl);
 
-    if (tokenText) {
+    if (thinkingOption) {
+      const thinkingEl = document.createElement("span");
+      thinkingEl.className = "sd-thinking";
+      thinkingEl.textContent = thinkingOption;
+      modelGroupEl.appendChild(thinkingEl);
+    }
+    metaEl.appendChild(modelGroupEl);
+
+    const tokenParts = [
+      tokenDetails.contextText,
+      tokenDetails.inputText,
+      tokenDetails.outputText,
+      tokenDetails.cacheText,
+    ].filter(Boolean);
+    if (tokenParts.length === 0 && fallbackCtx) {
+      tokenParts.push(`ctx ${fallbackCtx}`);
+    }
+
+    if (tokenParts.length > 0) {
       const tokensEl = document.createElement("span");
       tokensEl.className = "sd-tokens";
-      tokensEl.textContent = `${tokenText} tok`;
+      for (const part of tokenParts) {
+        const itemEl = document.createElement("span");
+        itemEl.className = "sd-token-item";
+        itemEl.textContent = part;
+        tokensEl.appendChild(itemEl);
+      }
       metaEl.appendChild(tokensEl);
     }
-    rowEl.appendChild(metaEl);
+    rowMainEl.appendChild(metaEl);
+    rowEl.appendChild(rowMainEl);
 
     if (canArchiveSubagent(child)) {
       const archiveBtn = document.createElement("button");

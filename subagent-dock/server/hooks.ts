@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
-import { PARENT_AGENT_ID_LABEL } from "../shared/subagents";
+import {
+  getSubagentThinkingOption,
+  PARENT_AGENT_ID_LABEL,
+  type SubagentUsageLike,
+} from "../shared/subagents";
 import {
   SUBAGENT_RESULT_KIND,
   SUBAGENT_RESULT_VERSION,
@@ -15,13 +19,14 @@ export interface ServerAgentSnapshotLike {
   id: string;
   provider: string;
   model?: string | null;
+  effectiveThinkingOptionId?: string | null;
+  thinkingOptionId?: string | null;
+  runtimeInfo?: { readonly thinkingOptionId?: string | null } | null;
   title?: string | null;
   parentAgentId?: string | null;
   labels?: Readonly<Record<string, string>>;
   metadata?: Readonly<Record<string, JsonValue>>;
-  lastUsage?: {
-    contextWindowUsedTokens?: number | null;
-  } | null;
+  lastUsage?: SubagentUsageLike | null;
   lastError?: string | null;
   createdAt?: string;
   updatedAt?: string;
@@ -44,7 +49,7 @@ export interface TimelinePageLike {
 export interface ServerAgentRefLike {
   readonly archivedAt: string | null;
   readonly activeTurn: unknown;
-  readonly lastUsage: { contextWindowUsedTokens?: number | null } | null;
+  readonly lastUsage: SubagentUsageLike | null;
   current(): ServerAgentSnapshotLike | null;
   refresh(): Promise<{ agent: ServerAgentSnapshotLike } | null>;
   timeline: {
@@ -75,6 +80,9 @@ export type HookAgentLike = Pick<
   "id" | "workspaceId" | "parentAgentId" | "provider" | "cwd" | "title" | "background" | "metadata"
 > & {
   labels?: Readonly<Record<string, string>>;
+  effectiveThinkingOptionId?: string | null;
+  thinkingOptionId?: string | null;
+  runtimeInfo?: { readonly thinkingOptionId?: string | null } | null;
 };
 
 export interface CreateAfterEvent {
@@ -350,6 +358,8 @@ export async function handleAgentCreateAfter(
     const title = (childSnapshot?.title ?? agent.title ?? "").trim() || agent.id.slice(0, 8);
     const provider = (childSnapshot?.provider ?? agent.provider).trim() || "unknown";
     const model = childSnapshot?.model?.trim() || undefined;
+    const thinkingOption =
+      getSubagentThinkingOption(childSnapshot) || getSubagentThinkingOption(agent) || undefined;
     const createdAt = childSnapshot?.createdAt || now.toISOString();
 
     const data: Record<string, JsonValue> = {
@@ -360,6 +370,9 @@ export async function handleAgentCreateAfter(
     };
     if (model) {
       data.model = model;
+    }
+    if (thinkingOption) {
+      data.thinkingOption = thinkingOption;
     }
 
     await parentSession.timeline.append({
@@ -426,12 +439,17 @@ export async function handleAgentTurnAfter(
     const turnEntries = tailPage.entries.filter((entry) => entry.turnId === turnId);
     const summary = extractTurnSummary(tailPage.entries, turnId, outcome, snapshot);
 
-    const rawUsedTokens =
-      snapshot.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens;
-    const usedTokens =
-      typeof rawUsedTokens === "number" && Number.isFinite(rawUsedTokens) && rawUsedTokens >= 0
-        ? Math.round(rawUsedTokens)
+    const usage = snapshot.lastUsage ?? session.lastUsage;
+    const validCount = (value: unknown): number | undefined =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0
+        ? Math.round(value)
         : undefined;
+
+    const usedTokens = validCount(usage?.contextWindowUsedTokens);
+    const inputTokens = validCount(usage?.inputTokens);
+    const cachedInputTokens = validCount(usage?.cachedInputTokens);
+    const cacheWriteInputTokens = validCount(usage?.cacheWriteInputTokens);
+    const outputTokens = validCount(usage?.outputTokens);
 
     const durationMs = consumeTurnDurationMs(
       deps.turnStartTimes,
@@ -446,6 +464,8 @@ export async function handleAgentTurnAfter(
     const title = (snapshot.title ?? agent.title ?? "").trim() || agent.id.slice(0, 8);
     const provider = (snapshot.provider || agent.provider).trim() || "unknown";
     const model = snapshot.model?.trim() || undefined;
+    const thinkingOption =
+      getSubagentThinkingOption(snapshot) || getSubagentThinkingOption(agent) || undefined;
     const finishedAt = now.toISOString();
     const status: "completed" | "failed" = outcome.kind === "failed" ? "failed" : "completed";
 
@@ -460,8 +480,23 @@ export async function handleAgentTurnAfter(
     if (model) {
       data.model = model;
     }
+    if (thinkingOption) {
+      data.thinkingOption = thinkingOption;
+    }
     if (usedTokens !== undefined) {
       data.usedTokens = usedTokens;
+    }
+    if (inputTokens !== undefined) {
+      data.inputTokens = inputTokens;
+    }
+    if (cachedInputTokens !== undefined) {
+      data.cachedInputTokens = cachedInputTokens;
+    }
+    if (cacheWriteInputTokens !== undefined) {
+      data.cacheWriteInputTokens = cacheWriteInputTokens;
+    }
+    if (outputTokens !== undefined) {
+      data.outputTokens = outputTokens;
     }
     if (durationMs !== undefined) {
       data.durationMs = Math.max(0, Math.round(durationMs));

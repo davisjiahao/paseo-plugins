@@ -6,11 +6,14 @@ import { Pressable, Text, View } from "react-native";
 import {
   elapsedText,
   formatContextTokens,
-  formatProviderModel,
+  formatModelWithThinking,
   getSubagentDisplayTitle,
   getSubagentElapsedText,
   getSubagentStatusMeta,
+  getSubagentThinkingOption,
+  getSubagentTokenDetails,
   type SubagentStatusTone,
+  type SubagentThinkingSource,
   type SubagentUsageLike,
 } from "../shared/subagents";
 import { subagentResultDataSchema, subagentTaskDataSchema } from "../shared/timeline";
@@ -142,14 +145,18 @@ export function SubagentTaskCard(props: PluginTimelineItemProps) {
     id: data.childAgentId,
     title: liveAgent?.title ?? data.title,
   });
-  const modelText = formatProviderModel({
-    provider: liveAgent?.provider || data.provider,
+  const liveThinkingSource = liveAgent as (SubagentThinkingSource & { lastUsage?: SubagentUsageLike | null }) | null;
+  const thinkingOption =
+    getSubagentThinkingOption(liveThinkingSource) || getSubagentThinkingOption({ thinkingOption: data.thinkingOption });
+  const provider = liveAgent?.provider || data.provider;
+  const modelText = formatModelWithThinking({
+    provider,
     model: liveAgent?.model ?? data.model,
+    thinkingOption,
   });
-  const usage =
-    (liveAgent as ({ lastUsage?: SubagentUsageLike | null } | null))?.lastUsage ??
-    refSnapshot?.lastUsage;
-  const tokenText = formatContextTokens(usage);
+  const usage = liveThinkingSource?.lastUsage ?? refSnapshot?.lastUsage;
+  const tokenDetails = getSubagentTokenDetails(usage, provider);
+  const fallbackTokenText = !tokenDetails.fullText ? formatContextTokens(usage) : "";
   const elapsed = liveAgent
     ? getSubagentElapsedText({
         status: liveAgent.status,
@@ -160,7 +167,8 @@ export function SubagentTaskCard(props: PluginTimelineItemProps) {
 
   const metaParts = [modelText];
   if (elapsed) metaParts.push(elapsed);
-  if (tokenText) metaParts.push(`${tokenText} tok`);
+  if (tokenDetails.fullText) metaParts.push(tokenDetails.fullText);
+  else if (fallbackTokenText) metaParts.push(`ctx ${fallbackTokenText}`);
 
   return (
     <Pressable
@@ -306,16 +314,32 @@ export function SubagentResultCard(props: PluginTimelineItemProps) {
     id: data.childAgentId,
     title: data.title,
   });
-  const modelText = formatProviderModel({
+  const liveThinkingSource = liveAgent as SubagentThinkingSource | null;
+  const thinkingOption =
+    getSubagentThinkingOption({ thinkingOption: data.thinkingOption }) ||
+    getSubagentThinkingOption(liveThinkingSource);
+  const modelText = formatModelWithThinking({
     provider: data.provider,
     model: data.model,
+    thinkingOption,
   });
   const durationLabel = elapsedText(data.durationMs);
-  const tokenLabel = formatContextTokens(data.usedTokens);
+  const tokenDetails = getSubagentTokenDetails(
+    {
+      contextWindowUsedTokens: data.usedTokens,
+      inputTokens: data.inputTokens,
+      cachedInputTokens: data.cachedInputTokens,
+      cacheWriteInputTokens: data.cacheWriteInputTokens,
+      outputTokens: data.outputTokens,
+    },
+    data.provider,
+  );
+  const fallbackTokenLabel = !tokenDetails.fullText ? formatContextTokens(data.usedTokens) : "";
 
   const metaParts = [modelText];
   if (durationLabel) metaParts.push(durationLabel);
-  if (tokenLabel) metaParts.push(`${tokenLabel} tok`);
+  if (tokenDetails.fullText) metaParts.push(tokenDetails.fullText);
+  else if (fallbackTokenLabel) metaParts.push(`ctx ${fallbackTokenLabel}`);
 
   const canToggleSummary = data.summary.length > 120 || data.summary.includes("\n");
 
