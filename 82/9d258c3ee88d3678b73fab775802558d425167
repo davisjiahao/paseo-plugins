@@ -1,0 +1,75 @@
+context-handoff/OVERVIEW.md
+  s_1dbd73e4544d2a::t_e04a8a69c4bff9 1-19
+context-handoff/README.md
+  s_1dbd73e4544d2a::t_752716f37f9c98 1-39
+context-handoff/index.server.ts
+  s_1dbd73e4544d2a::t_04d5de0922c1dd 1-63
+context-handoff/package-lock.json
+  s_8c7a8dd253d39e::t_357a4eba04e6e3 1-4652
+context-handoff/package.json
+  s_221dc374ca974a::t_e9feba66340f32 1-34
+context-handoff/paseo-plugin.json
+  s_221dc374ca974a::t_386d6c0a76541c 1-9
+context-handoff/server/extractor.ts
+  s_221dc374ca974a::t_bd13663e0b6208 1-401
+context-handoff/server/handoff-engine.ts
+  s_221dc374ca974a::t_e6a46aa2a53818 1-582
+context-handoff/server/redact.ts
+  s_221dc374ca974a::t_a6eaf80700052d 1-66
+context-handoff/server/state.ts
+  s_221dc374ca974a::t_b40861bd67e564 1-149
+context-handoff/shared/settings.ts
+  s_221dc374ca974a::t_3ff9759126ce88 1-71
+context-handoff/shared/timeline.ts
+  s_221dc374ca974a::t_9751803e7c8d1c 1-20
+context-handoff/tsconfig.json
+  s_221dc374ca974a::t_3cbe97fb0c1e95 1-24
+subagent-dock/OVERVIEW.md
+  s_1dbd73e4544d2a::t_92904a992ca52c 1-5
+subagent-dock/package-lock.json
+  s_5d6823d045189c::t_f598ae054dba9a 1-4652
+subagent-dock/paseo-plugin.json
+  s_1dbd73e4544d2a::t_9a5f771601cccb 1-9
+subagent-dock/tsconfig.json
+  s_1dbd73e4544d2a::t_bb5407a2fc56cc 1-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7-2611271323.29",
+  "base_commit_sha": "829d258c3ee88d3678b73fab775802558d425167",
+  "prompts": {},
+  "sessions": {
+    "s_1dbd73e4544d2a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1a6f5d52-0e91-4093-93ea-f743da419998",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_221dc374ca974a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "19ba969c-9e9d-460c-ac43-3815a210eb19",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_5d6823d045189c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0cda0aa9-95c2-48aa-a35f-2d20a9d9dc56",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_8c7a8dd253d39e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "30349652-03c1-43d6-9515-07616b432143",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
