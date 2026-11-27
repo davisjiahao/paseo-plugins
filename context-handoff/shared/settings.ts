@@ -1,0 +1,71 @@
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/**
+ * 统一上下文 Handoff 与压缩兜底插件的宿主级持久化配置。
+ * shared/ 目录仅保留 Zod schema 与纯函数，供客户端设置页与服务端 Hook 共用。
+ */
+export const contextHandoffSettingsSchema = z.object({
+  /** 插件总开关：关闭后不再在回合结束时自动触发 Handoff 或 /compact 兜底。 */
+  enabled: z.boolean().default(true),
+
+  /** 主 Agent 自动 Handoff 阈值（默认 300k tokens）。 */
+  mainHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(300_000),
+  /** 主 Agent 自动 /compact 兜底阈值（默认 350k tokens）。 */
+  mainCompactTokens: z.number().int().min(10_000).max(10_000_000).default(350_000),
+  /** 主 Agent Handoff 目标 provider/model（空字符串表示沿用原会话）。 */
+  mainHandoffProviderModel: z.string().default(""),
+  /** 主 Agent Handoff 目标权限模式 ID（空字符串表示沿用原会话或目标默认值）。 */
+  mainHandoffModeId: z.string().default(""),
+  /** 主 Agent Handoff 目标思考强度选项 ID（空字符串表示沿用原会话或模型默认值）。 */
+  mainHandoffThinkingOptionId: z.string().default(""),
+
+  /** 子 Agent 自动 Handoff 阈值（默认 250k tokens）。 */
+  subHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(250_000),
+  /** 子 Agent 自动 /compact 兜底阈值（默认 300k tokens）。 */
+  subCompactTokens: z.number().int().min(10_000).max(10_000_000).default(300_000),
+  /** 子 Agent Handoff 目标 provider/model（空字符串表示沿用原会话）。 */
+  subHandoffProviderModel: z.string().default(""),
+  /** 子 Agent Handoff 目标权限模式 ID（空字符串表示沿用原会话或目标默认值）。 */
+  subHandoffModeId: z.string().default(""),
+  /** 子 Agent Handoff 目标思考强度选项 ID（空字符串表示沿用原会话或模型默认值）。 */
+  subHandoffThinkingOptionId: z.string().default(""),
+
+  /** 子 Agent Handoff 成功后是否自动归档旧子 Agent（默认开启，避免父会话误继续使用旧子会话）。 */
+  archiveOldSubagentOnHandoff: z.boolean().default(true),
+  /** 主 Agent Handoff 成功后是否自动归档旧主 Agent（默认关闭，保留旧主会话供用户查阅或兜底）。 */
+  archiveOldMainOnHandoff: z.boolean().default(false),
+});
+
+export const contextHandoffSettings = defineSettings({
+  id: "settings",
+  scope: "host",
+  version: 1,
+  schema: contextHandoffSettingsSchema,
+});
+
+export type ContextHandoffSettings = z.output<typeof contextHandoffSettingsSchema>;
+
+export const DEFAULT_SETTINGS: ContextHandoffSettings = contextHandoffSettingsSchema.parse({});
+
+/**
+ * 解析 `provider/model` 字符串。
+ * 注意部分 provider 的 model id 本身可能包含 `/`，因此仅按第一个 `/` 拆分 provider 与 model。
+ */
+export function parseProviderModel(value: string): { provider: string; model: string | null } {
+  const trimmed = value.trim();
+  if (!trimmed) return { provider: "", model: null };
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex < 0) return { provider: trimmed, model: null };
+  const provider = trimmed.slice(0, slashIndex).trim();
+  const model = trimmed.slice(slashIndex + 1).trim();
+  return { provider, model: model || null };
+}
+
+/**
+ * 判断两个配置对象的所有顶层字段是否一致，避免客户端或服务端在无变更时重复刷新。
+ */
+export function sameSettings(a: ContextHandoffSettings, b: ContextHandoffSettings): boolean {
+  const keys = Object.keys(DEFAULT_SETTINGS) as (keyof ContextHandoffSettings)[];
+  return keys.every((key) => a[key] === b[key]);
+}

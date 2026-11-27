@@ -1,0 +1,12 @@
+# Third-party reference / local plugins not tracked in this monorepo
+beautiful-chat/
+
+# Dependencies & build outputs
+node_modules/
+dist/
+
+# OS & logs
+.DS_Store
+*.log
+.env
+.env.*

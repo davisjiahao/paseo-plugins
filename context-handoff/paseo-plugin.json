@@ -1,0 +1,9 @@
+{
+  "id": "context-handoff",
+  "name": "Context Handoff",
+  "description": "Automatic context handoff and /compact fallback for main agents and subagents when context usage reaches thresholds.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.17.5"
+  }
+}

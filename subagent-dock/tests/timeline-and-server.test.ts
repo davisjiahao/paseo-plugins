@@ -1,0 +1,770 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import type { PluginTheme } from "@getpaseo/plugin";
+import type { PluginPaseoApi } from "@getpaseo/plugin/client";
+import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import {
+  DOCK_HOST_ATTR,
+  findComposerDockSlot,
+  syncSubagentDock,
+  unmountSubagentDock,
+} from "../client/web";
+import {
+  handleAgentCreateAfter,
+  handleAgentTurnAfter,
+  handleAgentTurnBefore,
+  type HookAgentLike,
+  type PaseoServerLike,
+  type ServerAgentRefLike,
+  type ServerAgentSnapshotLike,
+  type TimelineEntryLike,
+} from "../server/hooks";
+import { SubagentDockStateStore } from "../server/state";
+import {
+  SUBAGENT_RESULT_KIND,
+  SUBAGENT_RESULT_VERSION,
+  SUBAGENT_TASK_KIND,
+  SUBAGENT_TASK_VERSION,
+  subagentResultDataSchema,
+  subagentTaskDataSchema,
+} from "../shared/timeline";
+
+interface MockAgentState {
+  snapshot: ServerAgentSnapshotLike;
+  entries: TimelineEntryLike[];
+  appended: Array<{ type: "plugin"; id: string; kind: string; version: number; data: JsonValue }>;
+}
+
+function createMockPaseo(initialAgents: Record<string, MockAgentState>): {
+  paseo: PaseoServerLike;
+  agents: Record<string, MockAgentState>;
+} {
+  const agents = { ...initialAgents };
+
+  function makeRef(id: string): ServerAgentRefLike {
+    const state = agents[id];
+    return {
+      get archivedAt() {
+        return state?.snapshot.archivedAt ?? null;
+      },
+      get activeTurn() {
+        return state?.snapshot.activeTurn ?? null;
+      },
+      get lastUsage() {
+        return state?.snapshot.lastUsage ?? null;
+      },
+      current() {
+        return state ? state.snapshot : null;
+      },
+      async refresh() {
+        return state ? { agent: state.snapshot } : null;
+      },
+      timeline: {
+        async refetch() {
+          return { entries: state ? state.entries : [] };
+        },
+        async append(item) {
+          if (!state) throw new Error(`Missing mock agent ${id}`);
+          state.appended.push(item);
+          return { seq: state.appended.length, epoch: "epoch-1" };
+        },
+      },
+    };
+  }
+
+  return {
+    agents,
+    paseo: {
+      agents: {
+        ref: makeRef,
+      },
+    },
+  };
+}
+
+function makeHookAgent(overrides: Partial<HookAgentLike> & { id: string }): HookAgentLike {
+  return {
+    workspaceId: "ws-1",
+    parentAgentId: null,
+    provider: "agy",
+    cwd: "/tmp/repo",
+    title: overrides.id,
+    background: false,
+    metadata: {},
+    ...overrides,
+  };
+}
+
+test("shared/timeline schemas validate subagent-task and subagent-result payloads", () => {
+  const taskParsed = subagentTaskDataSchema.safeParse({
+    childAgentId: "child-1",
+    title: "[rd] 修复登录校验",
+    provider: "agy",
+    model: "gemini-4-hydrogen",
+    createdAt: "2026-11-27T10:00:00.000Z",
+  });
+  assert.equal(taskParsed.success, true);
+
+  const taskMissingId = subagentTaskDataSchema.safeParse({
+    childAgentId: "",
+    title: "missing",
+    provider: "agy",
+    createdAt: "2026-11-27T10:00:00.000Z",
+  });
+  assert.equal(taskMissingId.success, false);
+
+  const resultParsed = subagentResultDataSchema.safeParse({
+    childAgentId: "child-1",
+    title: "[rd] 修复登录校验",
+    provider: "agy",
+    status: "completed",
+    summary: "已完成修复并通过单测",
+    usedTokens: 12_400,
+    durationMs: 95_000,
+    finishedAt: "2026-11-27T10:01:35.000Z",
+  });
+  assert.equal(resultParsed.success, true);
+
+  const badStatus = subagentResultDataSchema.safeParse({
+    childAgentId: "child-1",
+    title: "bad",
+    provider: "agy",
+    status: "canceled",
+    summary: "canceled",
+    finishedAt: "2026-11-27T10:01:35.000Z",
+  });
+  assert.equal(badStatus.success, false);
+});
+
+test("agent.create.after appends subagent-task once per childAgentId with 0700/0600 state persistence", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "subagent-dock-create-"));
+  try {
+    const store = new SubagentDockStateStore(tmpDir);
+    const { paseo, agents } = createMockPaseo({
+      "parent-1": {
+        snapshot: { id: "parent-1", provider: "agy", title: "主会话", archivedAt: null },
+        entries: [],
+        appended: [],
+      },
+      "child-1": {
+        snapshot: {
+          id: "child-1",
+          provider: "agy",
+          model: "gemini-4-hydrogen",
+          title: "[rd] 实现子任务",
+          labels: { "paseo.parent-agent-id": "parent-1" },
+          createdAt: "2026-11-27T10:00:00.000Z",
+          archivedAt: null,
+        },
+        entries: [],
+        appended: [],
+      },
+    });
+
+    const hookAgent = makeHookAgent({
+      id: "child-1",
+      title: "[rd] 实现子任务",
+      parentAgentId: null,
+    });
+
+    // 并发触发两次 create.after，应仅向父会话追加 1 张派发卡。
+    await Promise.all([
+      handleAgentCreateAfter({ store, now: () => new Date("2026-11-27T10:00:01.000Z") }, { agent: hookAgent }, paseo),
+      handleAgentCreateAfter({ store, now: () => new Date("2026-11-27T10:00:02.000Z") }, { agent: hookAgent }, paseo),
+    ]);
+
+    assert.equal(agents["parent-1"]!.appended.length, 1);
+    const item = agents["parent-1"]!.appended[0]!;
+    assert.equal(item.kind, SUBAGENT_TASK_KIND);
+    assert.equal(item.version, SUBAGENT_TASK_VERSION);
+    const data = subagentTaskDataSchema.parse(item.data);
+    assert.equal(data.childAgentId, "child-1");
+    assert.equal(data.title, "[rd] 实现子任务");
+    assert.equal(data.provider, "agy");
+    assert.equal(data.model, "gemini-4-hydrogen");
+
+    const dirStat = await stat(tmpDir);
+    const fileStat = await stat(store.stateFilePath);
+    assert.equal(dirStat.mode & 0o777, 0o700);
+    assert.equal(fileStat.mode & 0o777, 0o600);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("agent.create.after skips background, insight, [Handoff writer], and root agents", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "subagent-dock-filter-"));
+  try {
+    const store = new SubagentDockStateStore(tmpDir);
+    const { paseo, agents } = createMockPaseo({
+      "parent-1": {
+        snapshot: { id: "parent-1", provider: "agy", title: "主会话", archivedAt: null },
+        entries: [],
+        appended: [],
+      },
+      "child-insight": {
+        snapshot: {
+          id: "child-insight",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          labels: { "observatory.role": "insight" },
+        },
+        entries: [],
+        appended: [],
+      },
+      "child-handoff": {
+        snapshot: {
+          id: "child-handoff",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          title: "[Handoff writer] 提取摘要",
+        },
+        entries: [],
+        appended: [],
+      },
+    });
+
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "child-bg", parentAgentId: "parent-1", background: true }) },
+      paseo,
+    );
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "child-insight", parentAgentId: "parent-1" }) },
+      paseo,
+    );
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "child-handoff", parentAgentId: "parent-1", title: "[Handoff writer] 提取摘要" }) },
+      paseo,
+    );
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "root-1", parentAgentId: null }) },
+      paseo,
+    );
+
+    assert.equal(agents["parent-1"]!.appended.length, 0);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("agent.turn.after appends redacted & truncated subagent-result and deduplicates by childAgentId:turnId", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "subagent-dock-turn-"));
+  try {
+    const store = new SubagentDockStateStore(tmpDir);
+    const turnStartTimes = new Map<string, number>();
+    const longSuffix = "说明".repeat(260);
+    const secretText = [
+      "已完成配置校验：",
+      "Authorization: Bearer sk-ant-api03-secretvalue1234567890",
+      "链接 https://alice:SuperSecretPass@internal.example.com/api",
+      "Cookie: session_id=xyz123456",
+      longSuffix,
+    ].join("\n");
+
+    const { paseo, agents } = createMockPaseo({
+      "parent-1": {
+        snapshot: { id: "parent-1", provider: "agy", title: "主会话", archivedAt: null },
+        entries: [],
+        appended: [],
+      },
+      "child-1": {
+        snapshot: {
+          id: "child-1",
+          provider: "codex",
+          model: "gpt-5",
+          title: "[cr] 审查改动",
+          parentAgentId: "parent-1",
+          lastUsage: { contextWindowUsedTokens: 18_500 },
+          createdAt: "2026-11-27T10:00:00.000Z",
+          archivedAt: null,
+          activeTurn: null,
+        },
+        entries: [
+          {
+            turnId: "turn-1",
+            timestamp: "2026-11-27T10:00:10.000Z",
+            item: { type: "user_message", text: "请审查改动" },
+          },
+          {
+            turnId: "turn-1",
+            timestamp: "2026-11-27T10:01:30.000Z",
+            item: { type: "assistant_message", text: secretText },
+          },
+        ],
+        appended: [],
+      },
+    });
+
+    const hookAgent = makeHookAgent({
+      id: "child-1",
+      provider: "codex",
+      title: "[cr] 审查改动",
+      parentAgentId: "parent-1",
+    });
+
+    handleAgentTurnBefore(
+      { store, turnStartTimes, now: () => new Date("2026-11-27T10:00:10.000Z") },
+      { agent: hookAgent, turnId: "turn-1" },
+    );
+
+    await Promise.all([
+      handleAgentTurnAfter(
+        { store, turnStartTimes, now: () => new Date("2026-11-27T10:01:30.000Z") },
+        { agent: hookAgent, turnId: "turn-1", outcome: { kind: "completed" } },
+        paseo,
+      ),
+      handleAgentTurnAfter(
+        { store, turnStartTimes, now: () => new Date("2026-11-27T10:01:31.000Z") },
+        { agent: hookAgent, turnId: "turn-1", outcome: { kind: "completed" } },
+        paseo,
+      ),
+    ]);
+
+    assert.equal(agents["parent-1"]!.appended.length, 1);
+    const item = agents["parent-1"]!.appended[0]!;
+    assert.equal(item.kind, SUBAGENT_RESULT_KIND);
+    assert.equal(item.version, SUBAGENT_RESULT_VERSION);
+
+    const result = subagentResultDataSchema.parse(item.data);
+    assert.equal(result.childAgentId, "child-1");
+    assert.equal(result.status, "completed");
+    assert.equal(result.usedTokens, 18_500);
+    assert.equal(result.durationMs, 80_000);
+    assert.ok(result.summary.length <= 450);
+    assert.equal(result.summary.includes("sk-ant-api03"), false);
+    assert.equal(result.summary.includes("SuperSecretPass"), false);
+    assert.equal(result.summary.includes("session_id=xyz123456"), false);
+    assert.ok(result.summary.includes("[REDACTED]"));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("agent.turn.after filters /compact turns, non-subagents, and reports failed turns", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "subagent-dock-compact-"));
+  try {
+    const store = new SubagentDockStateStore(tmpDir);
+    const { paseo, agents } = createMockPaseo({
+      "parent-1": {
+        snapshot: { id: "parent-1", provider: "agy", title: "主会话", archivedAt: null },
+        entries: [],
+        appended: [],
+      },
+      "main-1": {
+        snapshot: {
+          id: "main-1",
+          provider: "agy",
+          title: "主会话",
+          parentAgentId: null,
+        },
+        entries: [
+          {
+            turnId: "turn-m1",
+            timestamp: "2026-11-27T10:00:00.000Z",
+            item: { type: "assistant_message", text: "主会话回复" },
+          },
+        ],
+        appended: [],
+      },
+      "child-1": {
+        snapshot: {
+          id: "child-1",
+          provider: "agy",
+          title: "子任务",
+          parentAgentId: "parent-1",
+          createdAt: "2026-11-27T10:00:00.000Z",
+          updatedAt: "2026-11-27T10:00:45.000Z",
+        },
+        entries: [
+          {
+            turnId: "turn-compact",
+            timestamp: "2026-11-27T10:00:10.000Z",
+            item: { type: "user_message", text: "/compact" },
+          },
+          {
+            turnId: "turn-compact",
+            timestamp: "2026-11-27T10:00:12.000Z",
+            item: { type: "compaction", status: "completed" },
+          },
+        ],
+        appended: [],
+      },
+    });
+
+    // 非子 Agent 不汇报
+    await handleAgentTurnAfter(
+      { store },
+      { agent: makeHookAgent({ id: "main-1", parentAgentId: null }), turnId: "turn-m1", outcome: { kind: "completed" } },
+      paseo,
+    );
+
+    // /compact 回合不汇报
+    await handleAgentTurnAfter(
+      { store },
+      {
+        agent: makeHookAgent({ id: "child-1", parentAgentId: "parent-1" }),
+        turnId: "turn-compact",
+        outcome: { kind: "completed" },
+      },
+      paseo,
+    );
+    assert.equal(agents["parent-1"]!.appended.length, 0);
+
+    // 失败回合且 tail turnId 匹配时汇报 failed 卡片并脱敏报错
+    agents["child-1"]!.entries = [
+      {
+        turnId: "turn-fail",
+        timestamp: "2026-11-27T10:01:00.000Z",
+        item: { type: "error", message: "请求失败 api_key=abcd1234567890" },
+      },
+    ];
+    await handleAgentTurnAfter(
+      { store, now: () => new Date("2026-11-27T10:01:15.000Z") },
+      {
+        agent: makeHookAgent({ id: "child-1", parentAgentId: "parent-1" }),
+        turnId: "turn-fail",
+        outcome: { kind: "failed", error: { message: "请求失败 api_key=abcd1234567890" } },
+      },
+      paseo,
+    );
+
+    assert.equal(agents["parent-1"]!.appended.length, 1);
+    const failedResult = subagentResultDataSchema.parse(agents["parent-1"]!.appended[0]!.data);
+    assert.equal(failedResult.status, "failed");
+    assert.equal(failedResult.summary.includes("abcd1234567890"), false);
+    assert.ok(failedResult.summary.includes("[REDACTED]"));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("web dock mounts per parentAgentId and unmounts independently for Atrium multi-pane", () => {
+  interface FakeEl {
+    tagName: string;
+    id: string;
+    textContent: string | null;
+    className: string;
+    disabled?: boolean;
+    title?: string;
+    type?: string;
+    dataset: Record<string, string | undefined>;
+    attrs: Map<string, string>;
+    children: FakeEl[];
+    parentElement: FakeEl | null;
+    style: { setProperty: () => void };
+    readonly firstElementChild: FakeEl | null;
+    readonly nextElementSibling: FakeEl | null;
+    readonly previousElementSibling: FakeEl | null;
+    setAttribute(name: string, value: string): void;
+    getAttribute(name: string): string | null;
+    appendChild(child: FakeEl): FakeEl;
+    insertBefore(newNode: FakeEl, ref: FakeEl | null): FakeEl;
+    replaceChildren(...nodes: FakeEl[]): void;
+    remove(): void;
+    querySelector(selector: string): FakeEl | null;
+    querySelectorAll(selector: string): FakeEl[];
+    addEventListener(): void;
+    getBoundingClientRect(): { width: number };
+  }
+
+  function createFakeEl(tagName: string): FakeEl {
+    const el: FakeEl = {
+      tagName,
+      id: "",
+      textContent: null,
+      className: "",
+      dataset: {},
+      attrs: new Map(),
+      children: [],
+      parentElement: null,
+      style: { setProperty: () => {} },
+      get firstElementChild() {
+        return el.children[0] ?? null;
+      },
+      get nextElementSibling() {
+        if (!el.parentElement) return null;
+        const idx = el.parentElement.children.indexOf(el);
+        return idx >= 0 ? el.parentElement.children[idx + 1] ?? null : null;
+      },
+      get previousElementSibling() {
+        if (!el.parentElement) return null;
+        const idx = el.parentElement.children.indexOf(el);
+        return idx > 0 ? el.parentElement.children[idx - 1] ?? null : null;
+      },
+      setAttribute(name, value) {
+        el.attrs.set(name, value);
+      },
+      getAttribute(name) {
+        return el.attrs.get(name) ?? null;
+      },
+      appendChild(child) {
+        child.remove();
+        child.parentElement = el;
+        el.children.push(child);
+        return child;
+      },
+      insertBefore(newNode, ref) {
+        newNode.remove();
+        newNode.parentElement = el;
+        if (!ref) {
+          el.children.push(newNode);
+          return newNode;
+        }
+        const idx = el.children.indexOf(ref);
+        if (idx === -1) el.children.push(newNode);
+        else el.children.splice(idx, 0, newNode);
+        return newNode;
+      },
+      replaceChildren(...nodes) {
+        for (const old of el.children) old.parentElement = null;
+        el.children = [];
+        for (const node of nodes) el.appendChild(node);
+      },
+      remove() {
+        if (!el.parentElement) return;
+        const siblings = el.parentElement.children;
+        const idx = siblings.indexOf(el);
+        if (idx >= 0) siblings.splice(idx, 1);
+        el.parentElement = null;
+      },
+      querySelector(selector) {
+        return el.querySelectorAll(selector)[0] ?? null;
+      },
+      querySelectorAll(selector) {
+        const hits: FakeEl[] = [];
+        function walk(node: FakeEl) {
+          for (const child of node.children) {
+            const matchesClass =
+              selector.startsWith(".") &&
+              child.className.split(/\s+/).includes(selector.slice(1));
+            const matchesAttr =
+              (selector.includes("agent-controls-toolbar") &&
+                child.getAttribute("data-testid") === "agent-controls-toolbar") ||
+              (selector.includes("textarea") && child.tagName === "textarea") ||
+              (selector.includes(DOCK_HOST_ATTR) && child.getAttribute(DOCK_HOST_ATTR) !== null) ||
+              (selector === "#paseo-subagent-dock" && child.id === "paseo-subagent-dock") ||
+              matchesClass;
+            if (matchesAttr) hits.push(child);
+            walk(child);
+          }
+        }
+        walk(el);
+        return hits;
+      },
+      addEventListener() {},
+      getBoundingClientRect() {
+        return { width: 600 };
+      },
+    };
+    return el;
+  }
+
+  /** 模拟 Paseo 真实 DOM：[TabHeader, ComposerDock([G(AgentTracks(anchor)), M(toolbar+textarea)])]。 */
+  function buildPane(root: FakeEl): {
+    paneContainer: FakeEl;
+    tabHeader: FakeEl;
+    anchor: FakeEl;
+    surface: FakeEl;
+    messages: FakeEl;
+    composer: FakeEl;
+  } {
+    const paneContainer = createFakeEl("div");
+    const tabHeader = createFakeEl("div");
+    const surface = createFakeEl("div");
+    const messages = createFakeEl("div");
+    const agentTracks = createFakeEl("div");
+    const anchor = createFakeEl("div");
+    const composer = createFakeEl("div");
+    const inner = createFakeEl("div");
+    const toolbar = createFakeEl("div");
+    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+    const textarea = createFakeEl("textarea");
+
+    agentTracks.appendChild(anchor);
+    messages.appendChild(agentTracks);
+    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+    inner.appendChild(toolbar);
+    inner.appendChild(textarea);
+    composer.appendChild(inner);
+    surface.appendChild(messages);
+    surface.appendChild(composer);
+    paneContainer.appendChild(tabHeader);
+    paneContainer.appendChild(surface);
+    root.appendChild(paneContainer);
+    return { paneContainer, tabHeader, anchor, surface, messages, composer };
+  }
+
+  const root = createFakeEl("body");
+  const head = createFakeEl("head");
+  root.appendChild(head);
+
+  const paneA = buildPane(root);
+  const paneB = buildPane(root);
+
+  const g = globalThis as unknown as { document?: unknown; window?: unknown };
+  const prevDoc = g.document;
+  const prevWin = g.window;
+  g.document = {
+    head,
+    createElement: (tag: string) => createFakeEl(tag),
+    getElementById: (id: string) => {
+      const stack = [...root.children];
+      while (stack.length > 0) {
+        const cur = stack.shift()!;
+        if (cur.id === id) return cur;
+        stack.push(...cur.children);
+      }
+      return null;
+    },
+    querySelector: (selector: string) => root.querySelector(selector),
+    querySelectorAll: (selector: string) => root.querySelectorAll(selector),
+  };
+  g.window = {
+    history: { pushState: () => {} },
+    dispatchEvent: () => true,
+    getComputedStyle: () => ({ flexGrow: "1", overflow: "hidden" }),
+  };
+
+  const theme: PluginTheme = {
+    colors: {
+      surface0: "#111",
+      surface1: "#222",
+      surface2: "#333",
+      border: "#444",
+      foreground: "#fff",
+      foregroundMuted: "#999",
+      accent: "#09f",
+      accentForeground: "#fff",
+      statusSuccess: "#0c6",
+      statusWarning: "#fa0",
+      statusDanger: "#f44",
+    },
+  };
+
+  try {
+    // 1. 验证 findComposerDockSlot 从 G(anchorEl) 向上查找永远定位到 { surface: ComposerDock, next: M }，绝不会插到 TabHeader 与 ComposerDock 之间。
+    const slotA = findComposerDockSlot(paneA.anchor);
+    assert.ok(slotA);
+    assert.equal(slotA.surface, paneA.surface);
+    assert.equal(slotA.next, paneA.composer);
+
+    // 即使 getComputedStyle 不提供特征样式，也应精确返回 { surface: ComposerDock, next: M }。
+    const prevGetComputedStyle = (g.window as { getComputedStyle?: unknown }).getComputedStyle;
+    (g.window as { getComputedStyle?: () => Record<string, string> }).getComputedStyle = () => ({});
+    const slotWithoutStyle = findComposerDockSlot(paneA.anchor);
+    assert.ok(slotWithoutStyle);
+    assert.equal(slotWithoutStyle.surface, paneA.surface);
+    assert.equal(slotWithoutStyle.next, paneA.composer);
+
+    // 验证非 DOM anchorEl 回退路径同样返回 ComposerDock 与 M。
+    const fallbackSlot = findComposerDockSlot(null);
+    assert.ok(fallbackSlot);
+    assert.equal(fallbackSlot.surface, paneA.surface);
+    assert.equal(fallbackSlot.next, paneA.composer);
+    (g.window as { getComputedStyle?: unknown }).getComputedStyle = prevGetComputedStyle;
+
+    // 2. 预置旧版热重载残留的 <style> 与错插在 TabHeader 与 ComposerDock 之间的历史残留节点。
+    const staleStyle = createFakeEl("style");
+    staleStyle.id = "paseo-subagent-dock-styles";
+    staleStyle.textContent = "[data-legacy-dock] { color: red; }";
+    head.appendChild(staleStyle);
+
+    const legacyTopDock = createFakeEl("div");
+    legacyTopDock.id = "paseo-subagent-dock";
+    paneA.paneContainer.insertBefore(legacyTopDock, paneA.surface);
+
+    const legacyAttrDock = createFakeEl("div");
+    legacyAttrDock.setAttribute(DOCK_HOST_ATTR, "stale-parent");
+    paneA.paneContainer.insertBefore(legacyAttrDock, paneA.surface);
+
+    const baseOpts = {
+      platform: "web" as const,
+      visible: true,
+      archivingIds: new Set<string>(),
+      theme,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    };
+
+    syncSubagentDock({
+      ...baseOpts,
+      anchorEl: paneA.anchor,
+      parentAgentId: "parent-a",
+      subagents: [
+        {
+          id: "child-a",
+          parentAgentId: "parent-a",
+          provider: "agy",
+          model: "gemini-4",
+          status: "running",
+          createdAt: "2026-11-27T10:00:00.000Z",
+          updatedAt: "2026-11-27T10:00:30.000Z",
+          lastUsage: { contextWindowUsedTokens: 12_400 },
+        },
+      ],
+    });
+    syncSubagentDock({
+      ...baseOpts,
+      anchorEl: paneB.anchor,
+      parentAgentId: "parent-b",
+      subagents: [
+        {
+          id: "child-b",
+          parentAgentId: "parent-b",
+          provider: "codex",
+          model: "gpt-5",
+          status: "idle",
+          createdAt: "2026-11-27T10:00:00.000Z",
+          updatedAt: "2026-11-27T10:00:45.000Z",
+        },
+      ],
+    });
+
+    // 验证旧残留节点已从 paneA.paneContainer 清理，且未误伤 paneB。
+    assert.equal(paneA.paneContainer.children.length, 2);
+    assert.equal(paneA.paneContainer.children[0], paneA.tabHeader);
+    assert.equal(paneA.paneContainer.children[1], paneA.surface);
+    assert.equal(root.querySelectorAll("#paseo-subagent-dock").length, 0);
+
+    // 验证热重载后 <style> 内容被原地覆盖更新为最新选择器和样式。
+    const styleNodes = head.children.filter((el) => el.id === "paseo-subagent-dock-styles");
+    assert.equal(styleNodes.length, 1);
+    const updatedCss = styleNodes[0]!.textContent ?? "";
+    assert.equal(updatedCss.includes("[data-legacy-dock]"), false);
+    assert.ok(updatedCss.includes(`[${DOCK_HOST_ATTR}] .sd-card`));
+    assert.ok(updatedCss.includes(".sd-collapse-btn"));
+    assert.ok(updatedCss.includes(".sd-status-running"));
+    assert.ok(updatedCss.includes(".sd-meta"));
+
+    // 验证两分屏各自精准插在 G 与 M 之间，且行元素结构完整。
+    assert.equal(root.querySelectorAll(`[${DOCK_HOST_ATTR}]`).length, 2);
+    assert.equal(paneA.surface.children.length, 3);
+    assert.equal(paneB.surface.children.length, 3);
+    assert.equal(paneA.surface.children[0], paneA.messages);
+    assert.equal(paneA.surface.children[1]!.getAttribute(DOCK_HOST_ATTR), "parent-a");
+    assert.equal(paneA.surface.children[2], paneA.composer);
+    assert.equal(paneB.surface.children[1]!.getAttribute(DOCK_HOST_ATTR), "parent-b");
+    assert.ok(paneA.surface.children[1]!.querySelector(".sd-status"));
+    assert.ok(paneA.surface.children[1]!.querySelector(".sd-meta"));
+    assert.ok(paneA.surface.children[1]!.querySelector(".sd-tokens"));
+
+    unmountSubagentDock("web", "parent-a");
+    assert.equal(paneA.surface.children.length, 2);
+    assert.equal(paneB.surface.children.length, 3);
+    assert.equal(root.querySelectorAll(`[${DOCK_HOST_ATTR}]`).length, 1);
+
+    unmountSubagentDock("web");
+    assert.equal(root.querySelectorAll(`[${DOCK_HOST_ATTR}]`).length, 0);
+  } finally {
+    g.document = prevDoc;
+    g.window = prevWin;
+  }
+});
