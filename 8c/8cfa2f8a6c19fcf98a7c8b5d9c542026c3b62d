@@ -1,0 +1,31 @@
+subagent-dock/client/timeline-cards.tsx
+  s_1dbd73e4544d2a::t_6143d2275d186a 9,13-14,16,148-153,155,157-159,170-171,317-321,324,327-337,341-342
+subagent-dock/client/web.ts
+  s_1dbd73e4544d2a::t_15cf573421c4d7 10-11,21-23,62-63,85-92,119,210-212,305-306,318-330,381,383-386,390-398,401,407,409-425,429-438,728-760,763-765,768,771-772,776-862,870,872,876-877,879,884-885,947,952-953,1020-1025,1030-1035,1040,1045,1050-1051,1053,1056-1058,1062,1064-1082,1085-1090,1093-1094
+subagent-dock/server/hooks.ts
+  s_1dbd73e4544d2a::t_e2528d50436f83 4-8,22-24,29,52,83-85,361-362,374-376,442-445,448-453,467-468,483-485,489-500
+subagent-dock/shared/subagents.ts
+  s_1dbd73e4544d2a::t_e0c7bf9e7f7004 6-12,22-25,275-383
+subagent-dock/shared/timeline.ts
+  s_1dbd73e4544d2a::t_c59137e38f2b82 19-20,34-35,39-42
+subagent-dock/tests/subagents.test.ts
+  s_1dbd73e4544d2a::t_6258b8116f57bc 8,15-16,189-292
+subagent-dock/tests/timeline-and-server.test.ts
+  s_1dbd73e4544d2a::t_f89f1c3afd655f 11,283,286-291,345,347-349,459-494,496-510,513-582,584-620,622-640,643-691,695,710-711,713,723-724,734,737-739,748-749,760,780,796,800-805,832,838,854-858,863-865,869,882-1030
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7-2611271323.29",
+  "base_commit_sha": "8c8cfa2f8a6c19fcf98a7c8b5d9c542026c3b62d",
+  "prompts": {},
+  "sessions": {
+    "s_1dbd73e4544d2a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1a6f5d52-0e91-4093-93ea-f743da419998",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
