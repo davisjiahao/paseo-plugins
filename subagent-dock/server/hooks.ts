@@ -80,6 +80,7 @@ export type HookAgentLike = Pick<
   "id" | "workspaceId" | "parentAgentId" | "provider" | "cwd" | "title" | "background" | "metadata"
 > & {
   labels?: Readonly<Record<string, string>>;
+  model?: string | null;
   effectiveThinkingOptionId?: string | null;
   thinkingOptionId?: string | null;
   runtimeInfo?: { readonly thinkingOptionId?: string | null } | null;
@@ -357,7 +358,7 @@ export async function handleAgentCreateAfter(
 
     const title = (childSnapshot?.title ?? agent.title ?? "").trim() || agent.id.slice(0, 8);
     const provider = (childSnapshot?.provider ?? agent.provider).trim() || "unknown";
-    const model = childSnapshot?.model?.trim() || undefined;
+    const model = childSnapshot?.model?.trim() || agent.model?.trim() || undefined;
     const thinkingOption =
       getSubagentThinkingOption(childSnapshot) || getSubagentThinkingOption(agent) || undefined;
     const createdAt = childSnapshot?.createdAt || now.toISOString();
@@ -463,7 +464,7 @@ export async function handleAgentTurnAfter(
 
     const title = (snapshot.title ?? agent.title ?? "").trim() || agent.id.slice(0, 8);
     const provider = (snapshot.provider || agent.provider).trim() || "unknown";
-    const model = snapshot.model?.trim() || undefined;
+    const model = snapshot.model?.trim() || agent.model?.trim() || undefined;
     const thinkingOption =
       getSubagentThinkingOption(snapshot) || getSubagentThinkingOption(agent) || undefined;
     const finishedAt = now.toISOString();

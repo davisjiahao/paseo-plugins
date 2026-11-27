@@ -155,6 +155,7 @@ test("agent.create.after appends subagent-task once per childAgentId with 0700/0
           id: "child-1",
           provider: "agy",
           model: "gemini-4-hydrogen",
+          effectiveThinkingOptionId: "high",
           title: "[rd] 实现子任务",
           labels: { "paseo.parent-agent-id": "parent-1" },
           createdAt: "2026-11-27T10:00:00.000Z",
@@ -186,6 +187,7 @@ test("agent.create.after appends subagent-task once per childAgentId with 0700/0
     assert.equal(data.title, "[rd] 实现子任务");
     assert.equal(data.provider, "agy");
     assert.equal(data.model, "gemini-4-hydrogen");
+    assert.equal(data.thinkingOption, "high");
 
     const dirStat = await stat(tmpDir);
     const fileStat = await stat(store.stateFilePath);
@@ -287,6 +289,7 @@ test("agent.turn.after appends redacted & truncated subagent-result and deduplic
             contextWindowUsedTokens: 18_500,
             inputTokens: 15_000,
             cachedInputTokens: 12_000,
+            cacheWriteInputTokens: 1_500,
             outputTokens: 900,
           },
           createdAt: "2026-11-27T10:00:00.000Z",
@@ -346,6 +349,7 @@ test("agent.turn.after appends redacted & truncated subagent-result and deduplic
     assert.equal(result.usedTokens, 18_500);
     assert.equal(result.inputTokens, 15_000);
     assert.equal(result.cachedInputTokens, 12_000);
+    assert.equal(result.cacheWriteInputTokens, 1_500);
     assert.equal(result.outputTokens, 900);
     assert.equal(result.durationMs, 80_000);
     assert.ok(result.summary.length <= 450);

@@ -7,6 +7,11 @@ import type {
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { View } from "react-native";
+import {
+  clearTrackedAgents,
+  removeTrackedAgent,
+  upsertTrackedAgent,
+} from "./client/agent-store";
 import { SubagentResultCard, SubagentTaskCard } from "./client/timeline-cards";
 import {
   navigateToSubagent,
@@ -260,8 +265,10 @@ export default function contribute(client: PluginClientContext) {
         if (disposed) return;
         if (update.kind === "upsert") {
           agentsById.set(update.agent.id, update.agent);
+          upsertTrackedAgent(update.agent);
         } else if (update.kind === "remove") {
           agentsById.delete(update.agentId);
+          removeTrackedAgent(update.agentId);
         }
         reconcilePills();
       });
@@ -284,6 +291,7 @@ export default function contribute(client: PluginClientContext) {
       agentSubscription = firstPage.subscription;
       for (const entry of firstPage.entries) {
         agentsById.set(entry.agent.id, entry.agent);
+        upsertTrackedAgent(entry.agent);
       }
 
       let cursor = firstPage.pageInfo.hasMore ? firstPage.pageInfo.nextCursor : null;
@@ -298,6 +306,7 @@ export default function contribute(client: PluginClientContext) {
         });
         for (const entry of nextPage.entries) {
           agentsById.set(entry.agent.id, entry.agent);
+          upsertTrackedAgent(entry.agent);
         }
         cursor = nextPage.pageInfo.hasMore ? nextPage.pageInfo.nextCursor : null;
       }
@@ -349,5 +358,6 @@ export default function contribute(client: PluginClientContext) {
     }
     pillsByParentId.clear();
     listeners.clear();
+    clearTrackedAgents();
   };
 }
