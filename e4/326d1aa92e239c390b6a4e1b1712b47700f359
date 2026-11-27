@@ -1,0 +1,31 @@
+subagent-dock/index.client.tsx
+  s_1dbd73e4544d2a::t_af7bb1e87b5888 10-14,268,271,294,309,361
+subagent-dock/server/hooks.ts
+  s_1dbd73e4544d2a::t_bb302e10011df4 83,361,467
+subagent-dock/tests/timeline-and-server.test.ts
+  s_b90614edab62a6::t_7eda768e030644 158,190,292,352
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7-2611271323.29",
+  "base_commit_sha": "e4326d1aa92e239c390b6a4e1b1712b47700f359",
+  "prompts": {},
+  "sessions": {
+    "s_1dbd73e4544d2a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1a6f5d52-0e91-4093-93ea-f743da419998",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_b90614edab62a6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1f2addd9-6b03-405a-b21d-e6529c683ce8",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
