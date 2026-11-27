@@ -12,10 +12,16 @@ import {
 
 // 本地声明最小 DOM 接口，使插件无需修改 tsconfig.json 的 lib 即可在 Web/Desktop 端安全操作 DOM。
 interface DomStyleMap {
+  paddingLeft?: string;
+  paddingRight?: string;
+  maxWidth?: string;
+  order?: string;
   setProperty(name: string, value: string): void;
 }
 
 interface DomRect {
+  readonly left: number;
+  readonly right: number;
   readonly width: number;
 }
 
@@ -83,8 +89,14 @@ interface NavigablePaseoApi extends PluginPaseoApi {
   };
 }
 
+interface DomResizeObserver {
+  observe(target: DomElement): void;
+  disconnect(): void;
+}
+
 declare const document: DomDocument | undefined;
 declare const window: DomWindow | undefined;
+declare const ResizeObserver: { new (callback: () => void): DomResizeObserver } | undefined;
 declare const btoa: ((input: string) => string) | undefined;
 declare const TextEncoder: { new (): { encode(input: string): Uint8Array } } | undefined;
 declare const PopStateEvent: { new (type: string, init?: { state?: unknown }): DomEvent } | undefined;
@@ -96,8 +108,9 @@ const STYLE_ELEMENT_ID = "paseo-subagent-dock-styles";
 const LEGACY_DOCK_ID = "paseo-subagent-dock";
 const WORKSPACE_PATH_SAFE_PATTERN = /^[A-Za-z0-9._~-]+$/;
 
-// 按 parentAgentId 隔离帧级重试句柄，避免 Atrium 多面板同时挂载时互相取消。
+// 按 parentAgentId 隔离帧级重试与尺寸监听句柄，避免 Atrium 多面板同时挂载时互相取消。
 const pendingMountFrames = new Map<string, number>();
+const dockResizeObservers = new Map<string, DomResizeObserver>();
 
 function isWebEnvironment(platform: "ios" | "android" | "web"): boolean {
   return platform === "web" && typeof document !== "undefined" && typeof window !== "undefined";
@@ -177,16 +190,19 @@ export function navigateToSubagent(
 }
 
 const DOCK_STYLES_CSS = `
+    [data-testid="subagents-track-header"] {
+      display: none !important;
+    }
     [${DOCK_HOST_ATTR}] {
       width: 100%;
-      padding: 0 16px 8px 16px;
+      padding: 0 0 8px 0;
       box-sizing: border-box;
       flex-shrink: 0;
     }
     [${DOCK_HOST_ATTR}] .sd-card {
       width: 100%;
-      max-width: 760px;
-      margin: 0 auto;
+      max-width: none;
+      margin: 0;
       border: 1px solid var(--sd-border);
       border-radius: 12px;
       background: var(--sd-surface1);
@@ -628,10 +644,65 @@ function clearPendingMountFrame(parentAgentId?: string): void {
   pendingMountFrames.clear();
 }
 
+function disconnectDockObserver(parentAgentId?: string): void {
+  if (parentAgentId) {
+    const observer = dockResizeObservers.get(parentAgentId);
+    if (observer) {
+      observer.disconnect();
+      dockResizeObservers.delete(parentAgentId);
+    }
+    return;
+  }
+
+  for (const observer of dockResizeObservers.values()) {
+    observer.disconnect();
+  }
+  dockResizeObservers.clear();
+}
+
+function pinPillFirstInComposerTrack(anchorEl: unknown): void {
+  if (!isDomElement(anchorEl)) return;
+  let cur: DomElement | null = anchorEl;
+  while (cur && cur.parentElement) {
+    const parent: DomElement = cur.parentElement;
+    if (parent.getAttribute("data-testid") === "composer-track-scroll") {
+      cur.style.order = "-1";
+      return;
+    }
+    cur = parent;
+  }
+}
+
+function syncDockAlignment(
+  dockEl: DomElement,
+  surface: DomElement,
+  composerContainer: DomElement,
+): void {
+  const composerEl = composerContainer.firstElementChild ?? composerContainer;
+  const surfaceRect = surface.getBoundingClientRect();
+  const composerRect = composerEl.getBoundingClientRect();
+  if (
+    !Number.isFinite(surfaceRect.left) ||
+    !Number.isFinite(surfaceRect.right) ||
+    !Number.isFinite(composerRect.left) ||
+    !Number.isFinite(composerRect.right) ||
+    surfaceRect.width <= 0 ||
+    composerRect.width <= 0
+  ) {
+    return;
+  }
+
+  const offsetLeft = Math.max(0, Math.round(composerRect.left - surfaceRect.left));
+  const offsetRight = Math.max(0, Math.round(surfaceRect.right - composerRect.right));
+  dockEl.style.paddingLeft = `${offsetLeft}px`;
+  dockEl.style.paddingRight = `${offsetRight}px`;
+}
+
 /** 卸载常驻 Dock；传入 agentId 时仅卸载归属该父会话的节点，兼容 Atrium 分屏多会话同开。 */
 export function unmountSubagentDock(platform: "ios" | "android" | "web", agentId?: string): void {
   if (!isWebEnvironment(platform) || typeof document === "undefined") return;
   clearPendingMountFrame(agentId);
+  disconnectDockObserver(agentId);
 
   if (agentId) {
     const existing = findDockElementByParent(agentId);
@@ -648,6 +719,8 @@ export function unmountSubagentDock(platform: "ios" | "android" | "web", agentId
 export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = true): void {
   if (!isWebEnvironment(options.platform) || typeof document === "undefined") return;
   clearPendingMountFrame(options.parentAgentId);
+  ensureStyles();
+  pinPillFirstInComposerTrack(options.anchorEl);
 
   if (!options.visible || options.subagents.length === 0) {
     unmountSubagentDock(options.platform, options.parentAgentId);
@@ -667,8 +740,6 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     return;
   }
 
-  ensureStyles();
-
   // 先查找当前 slot.surface 中对应 parentAgentId 的节点，否则查找文档内已有节点并迁移过来。
   let dockEl =
     findDockElementByParent(options.parentAgentId, slot.surface) ??
@@ -680,14 +751,25 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
   cleanupStaleDockElements(slot.surface, options.parentAgentId, dockEl);
   dockEl.dataset.agentId = options.parentAgentId;
   applyThemeVars(dockEl, options.theme.colors);
+  syncDockAlignment(dockEl, slot.surface, slot.next);
 
-  // 对齐下方输入容器宽度，保持视觉边缘一致。
+  disconnectDockObserver(options.parentAgentId);
+  if (typeof ResizeObserver === "function") {
+    const composerEl = slot.next.firstElementChild ?? slot.next;
+    const observer = new ResizeObserver(() => {
+      syncDockAlignment(dockEl, slot.surface, slot.next);
+    });
+    observer.observe(slot.surface);
+    if (composerEl !== slot.surface) {
+      observer.observe(composerEl);
+    }
+    dockResizeObservers.set(options.parentAgentId, observer);
+  }
+
+  // 卡片占满经 paddingLeft/paddingRight 对齐后的内容宽度，与下方输入框 1px 精准对齐。
   const cardEl = document.createElement("div");
   cardEl.className = "sd-card";
-  const innerComposerWidth = slot.next.firstElementChild?.getBoundingClientRect().width ?? 0;
-  if (innerComposerWidth > 160) {
-    cardEl.style.setProperty("max-width", `${Math.round(innerComposerWidth)}px`);
-  }
+  cardEl.style.maxWidth = "none";
 
   const activeCount = options.subagents.filter(
     (item) => item.status === "running" || item.status === "initializing" || Boolean(item.requiresAttention),

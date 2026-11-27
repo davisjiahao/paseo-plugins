@@ -458,7 +458,13 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     attrs: Map<string, string>;
     children: FakeEl[];
     parentElement: FakeEl | null;
-    style: { setProperty: () => void };
+    style: {
+      paddingLeft?: string;
+      paddingRight?: string;
+      maxWidth?: string;
+      order?: string;
+      setProperty: () => void;
+    };
     readonly firstElementChild: FakeEl | null;
     readonly nextElementSibling: FakeEl | null;
     readonly previousElementSibling: FakeEl | null;
@@ -471,7 +477,8 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     querySelector(selector: string): FakeEl | null;
     querySelectorAll(selector: string): FakeEl[];
     addEventListener(): void;
-    getBoundingClientRect(): { width: number };
+    rect: { left: number; right: number; width: number };
+    getBoundingClientRect(): { left: number; right: number; width: number };
   }
 
   function createFakeEl(tagName: string): FakeEl {
@@ -485,6 +492,7 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
       children: [],
       parentElement: null,
       style: { setProperty: () => {} },
+      rect: { left: 0, right: 600, width: 600 },
       get firstElementChild() {
         return el.children[0] ?? null;
       },
@@ -560,45 +568,51 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
       },
       addEventListener() {},
       getBoundingClientRect() {
-        return { width: 600 };
+        return el.rect;
       },
     };
     return el;
   }
 
-  /** 模拟 Paseo 真实 DOM：[TabHeader, ComposerDock([G(AgentTracks(anchor)), M(toolbar+textarea)])]。 */
+  /** 模拟 Paseo 真实 DOM：[TabHeader, ComposerDock([G(AgentTracks(composer-track-scroll(pillSlot(anchor)))), M(composerInner(toolbar+textarea))])]。 */
   function buildPane(root: FakeEl): {
     paneContainer: FakeEl;
     tabHeader: FakeEl;
+    pillSlot: FakeEl;
     anchor: FakeEl;
     surface: FakeEl;
     messages: FakeEl;
     composer: FakeEl;
+    composerInner: FakeEl;
   } {
     const paneContainer = createFakeEl("div");
     const tabHeader = createFakeEl("div");
     const surface = createFakeEl("div");
+    surface.rect = { left: 0, right: 800, width: 800 };
     const messages = createFakeEl("div");
-    const agentTracks = createFakeEl("div");
+    const trackScroll = createFakeEl("div");
+    trackScroll.setAttribute("data-testid", "composer-track-scroll");
+    const pillSlot = createFakeEl("div");
     const anchor = createFakeEl("div");
     const composer = createFakeEl("div");
-    const inner = createFakeEl("div");
+    const composerInner = createFakeEl("div");
+    composerInner.rect = { left: 52, right: 784, width: 732 };
     const toolbar = createFakeEl("div");
     toolbar.setAttribute("data-testid", "agent-controls-toolbar");
     const textarea = createFakeEl("textarea");
 
-    agentTracks.appendChild(anchor);
-    messages.appendChild(agentTracks);
-    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
-    inner.appendChild(toolbar);
-    inner.appendChild(textarea);
-    composer.appendChild(inner);
+    pillSlot.appendChild(anchor);
+    trackScroll.appendChild(pillSlot);
+    messages.appendChild(trackScroll);
+    composerInner.appendChild(toolbar);
+    composerInner.appendChild(textarea);
+    composer.appendChild(composerInner);
     surface.appendChild(messages);
     surface.appendChild(composer);
     paneContainer.appendChild(tabHeader);
     paneContainer.appendChild(surface);
     root.appendChild(paneContainer);
-    return { paneContainer, tabHeader, anchor, surface, messages, composer };
+    return { paneContainer, tabHeader, pillSlot, anchor, surface, messages, composer, composerInner };
   }
 
   const root = createFakeEl("body");
@@ -608,9 +622,27 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
   const paneA = buildPane(root);
   const paneB = buildPane(root);
 
-  const g = globalThis as unknown as { document?: unknown; window?: unknown };
+  const observerCallbacks: Array<{ callback: () => void; disconnected: boolean }> = [];
+  class FakeResizeObserver {
+    private readonly entry: { callback: () => void; disconnected: boolean };
+    constructor(callback: () => void) {
+      this.entry = { callback, disconnected: false };
+      observerCallbacks.push(this.entry);
+    }
+    observe() {}
+    disconnect() {
+      this.entry.disconnected = true;
+    }
+  }
+
+  const g = globalThis as unknown as {
+    document?: unknown;
+    window?: unknown;
+    ResizeObserver?: unknown;
+  };
   const prevDoc = g.document;
   const prevWin = g.window;
+  const prevRO = g.ResizeObserver;
   g.document = {
     head,
     createElement: (tag: string) => createFakeEl(tag),
@@ -631,6 +663,7 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     dispatchEvent: () => true,
     getComputedStyle: () => ({ flexGrow: "1", overflow: "hidden" }),
   };
+  g.ResizeObserver = FakeResizeObserver;
 
   const theme: PluginTheme = {
     colors: {
@@ -734,27 +767,42 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     assert.equal(paneA.paneContainer.children[1], paneA.surface);
     assert.equal(root.querySelectorAll("#paseo-subagent-dock").length, 0);
 
-    // 验证热重载后 <style> 内容被原地覆盖更新为最新选择器和样式。
+    // 验证热重载后 <style> 内容被原地覆盖更新为最新选择器和隐藏原生胶囊规则。
     const styleNodes = head.children.filter((el) => el.id === "paseo-subagent-dock-styles");
     assert.equal(styleNodes.length, 1);
     const updatedCss = styleNodes[0]!.textContent ?? "";
     assert.equal(updatedCss.includes("[data-legacy-dock]"), false);
+    assert.ok(updatedCss.includes('[data-testid="subagents-track-header"]'));
     assert.ok(updatedCss.includes(`[${DOCK_HOST_ATTR}] .sd-card`));
     assert.ok(updatedCss.includes(".sd-collapse-btn"));
     assert.ok(updatedCss.includes(".sd-status-running"));
     assert.ok(updatedCss.includes(".sd-meta"));
 
-    // 验证两分屏各自精准插在 G 与 M 之间，且行元素结构完整。
+    // 验证两分屏各自精准插在 G 与 M 之间、左右对齐下方输入框且胶囊排在最左首格。
     assert.equal(root.querySelectorAll(`[${DOCK_HOST_ATTR}]`).length, 2);
     assert.equal(paneA.surface.children.length, 3);
     assert.equal(paneB.surface.children.length, 3);
     assert.equal(paneA.surface.children[0], paneA.messages);
-    assert.equal(paneA.surface.children[1]!.getAttribute(DOCK_HOST_ATTR), "parent-a");
+    const dockA = paneA.surface.children[1]!;
+    assert.equal(dockA.getAttribute(DOCK_HOST_ATTR), "parent-a");
+    assert.equal(dockA.style.paddingLeft, "52px");
+    assert.equal(dockA.style.paddingRight, "16px");
+    assert.equal(dockA.querySelector(".sd-card")!.style.maxWidth, "none");
+    assert.equal(paneA.pillSlot.style.order, "-1");
+    assert.equal(paneB.pillSlot.style.order, "-1");
     assert.equal(paneA.surface.children[2], paneA.composer);
     assert.equal(paneB.surface.children[1]!.getAttribute(DOCK_HOST_ATTR), "parent-b");
-    assert.ok(paneA.surface.children[1]!.querySelector(".sd-status"));
-    assert.ok(paneA.surface.children[1]!.querySelector(".sd-meta"));
-    assert.ok(paneA.surface.children[1]!.querySelector(".sd-tokens"));
+    assert.ok(dockA.querySelector(".sd-status"));
+    assert.ok(dockA.querySelector(".sd-meta"));
+    assert.ok(dockA.querySelector(".sd-tokens"));
+
+    // 验证 ResizeObserver 回调触发后同步重算左右 padding。
+    paneA.composerInner.rect = { left: 36, right: 780, width: 744 };
+    const activeObservers = observerCallbacks.filter((item) => !item.disconnected);
+    assert.equal(activeObservers.length, 2);
+    activeObservers[0]!.callback();
+    assert.equal(dockA.style.paddingLeft, "36px");
+    assert.equal(dockA.style.paddingRight, "20px");
 
     unmountSubagentDock("web", "parent-a");
     assert.equal(paneA.surface.children.length, 2);
@@ -766,5 +814,6 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
   } finally {
     g.document = prevDoc;
     g.window = prevWin;
+    g.ResizeObserver = prevRO;
   }
 });

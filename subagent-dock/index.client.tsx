@@ -207,7 +207,14 @@ export default function contribute(client: PluginClientContext) {
       const subagents = getSubagentDockList(allAgents, agent.id);
       const hasChildren = subagents.length > 0;
       const collapsed = collapsedByParentId.get(agent.id) ?? false;
-      const label = hasChildren ? `${subagents.length}` : undefined;
+      const activeCount = subagents.filter(
+        (item) => item.status === "running" || item.status === "initializing",
+      ).length;
+      const label = hasChildren
+        ? activeCount > 0
+          ? `${activeCount} 个运行中`
+          : `${subagents.length} 个子 Agent`
+        : undefined;
       const title = hasChildren
         ? collapsed
           ? `展开子 Agent (${subagents.length})`
