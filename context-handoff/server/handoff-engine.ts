@@ -75,6 +75,8 @@ export interface AgentRefLike {
   send(
     text: string,
     options?: {
+      // 子 Agent 使用 queue 投递父会话时 @getpaseo/client 要求传发送方 ID；业务背景：插件代发接力通知；影响范围：仅约束 AgentRefLike.send 参数类型
+      sourceAgentId?: string;
       messageId?: string;
       activeTurnBehavior?: "interrupt" | "steer" | "queue";
     },
@@ -445,7 +447,8 @@ export async function handleAgentTurnAfter(
           now,
         );
         const handoffPrompt = buildHandoffPrompt(extractionInput, extracted, handoffFilePath);
-        const newTitle = buildHandoffTitle(extractionInput.title, extracted.rolePrefix, agent.id);
+        // 传入当前会话 role，确保主控旧标题行首历史角色标签（如 [cr]）被剥离而不透传给新主控；影响范围：Handoff 新会话标题
+        const newTitle = buildHandoffTitle(extractionInput.title, extracted.rolePrefix, agent.id, role);
 
         const configuredTarget =
           role === "subagent"
@@ -533,6 +536,8 @@ export async function handleAgentTurnAfter(
                 `请后续通过 \`${created.id}\` 跟进该子任务进度与结果。`,
               ].join("\n");
               await parentSession.send(parentNotice, {
+                // 传入触发 Handoff 的子 Agent ID，满足 @getpaseo/client 对 queue 投递的来源校验；业务背景：修复子 Agent 通知父 Agent 100% 报错；影响范围：仅子 Agent 接力通知父会话
+                sourceAgentId: agent.id,
                 messageId: `context-handoff-notify:${agent.id}:${turnId}`,
                 activeTurnBehavior: "queue",
               });

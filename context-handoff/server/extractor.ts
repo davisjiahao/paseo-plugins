@@ -54,7 +54,12 @@ export interface ExtractedContext {
   transcriptMarkdown: string;
 }
 
-const ROLE_PREFIX_RE = /\[(rd|fe|qa|cr|easy)\]/i;
+// 仅匹配剥离前导 [Handoff] 后的行首角色前缀，防止正文中出现的 [cr] 抢占标签；业务背景：避免角色误标；影响范围：extractRolePrefix 与 buildHandoffTitle
+const ROLE_PREFIX_RE = /^\s*(?:\[Handoff\]\s*)*\[(rd|fe|qa|cr|easy)\]/i;
+// 匹配行首残留的历史角色标签（如 [cr]、[rd]），用于主控 Handoff 剥离旧标题误标；业务背景：防止主控旧标签透传至新主控；影响范围：buildHandoffTitle
+const LEADING_ROLE_TAG_RE = /^(?:\[(?:rd|fe|qa|cr|easy)\]\s*)+/i;
+// 归档快照总字节硬上限（4KB），对齐协作规范 <=4KB 约束并避免接力后上下文再次迅速触顶；业务背景：修复 38KB-75KB 快照膨胀；影响范围：transcriptMarkdown 归档生成
+const MAX_TRANSCRIPT_BYTES = 4096;
 const GUARD_HEADER_RE = /\[PASEO-EFFICIENCY-GUARD\][\s\S]*$/m;
 const MAX_TIMELINE_ROWS = 500;
 const PAGE_SIZE = 100;
@@ -63,6 +68,44 @@ function truncate(text: string, maxChars: number): string {
   const normalized = text.trim();
   if (normalized.length <= maxChars) return normalized;
   return `${normalized.slice(0, Math.max(0, maxChars - 16))}\n…(truncated)`;
+}
+
+/**
+ * 按 UTF-8 字节预算安全截断文本（按 Unicode 码点累加，避免劈开多字节字符或代理对导致乱码）。
+ * 业务背景：中文与 Emoji 占 3-4 字节，需保证归档快照严格 <=4096 字节且无乱码；影响范围：transcriptMarkdown 各节与总长兜底。
+ */
+function truncateUtf8Bytes(text: string, maxBytes: number, suffix = "\n…(truncated)"): string {
+  // 规范化首尾空白并校验空预算边界，防止负预算或空串处理异常；影响范围：truncateUtf8Bytes 调用方
+  const normalized = text.trim();
+  // 若预算小于等于 0 直接返回空串，避免拼出非法截断后缀；影响范围：紧预算下各节渲染
+  if (maxBytes <= 0) return "";
+  // 未超出字节预算时原样返回，减少不必要的字符扫描；影响范围：短文本保留完整内容
+  if (Buffer.byteLength(normalized, "utf8") <= maxBytes) return normalized;
+
+  // 计算省略标记字节占用，为内容正文预留可安全拼接的剩余字节数；影响范围：截断后总字节控制
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  // 若总预算不足以容纳省略标记，则放弃后缀以保证严格不超过 maxBytes；影响范围：极小预算兜底
+  const budget = suffixBytes < maxBytes ? maxBytes - suffixBytes : maxBytes;
+  // 决定最终附加的后缀文本；影响范围：截断末尾展示
+  const effectiveSuffix = suffixBytes < maxBytes ? suffix : "";
+
+  // 累计已用 UTF-8 字节数；影响范围：码点步进循环
+  let used = 0;
+  // 累计保留的完整 Unicode 字符；影响范围：无乱码截断结果
+  let result = "";
+  // 按 Unicode 码点遍历而非 UTF-16 下标切片，防止截断 4 字节 Emoji 代理对或产生 U+FFFD；影响范围：UTF-8 安全性
+  for (const ch of normalized) {
+    // 计算单个完整码点的 UTF-8 字节长度（1-4 字节）；影响范围：字节累加精度
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    // 超过正文预算即停止追加，保证加上后缀后严格不超上限；影响范围：硬上限约束
+    if (used + chBytes > budget) break;
+    // 追加当前完整码点；影响范围：输出字符串构造
+    result += ch;
+    // 更新已消费字节数；影响范围：后续码点判断
+    used += chBytes;
+  }
+  // 去除末尾多余空白后拼接省略标记，确保最终字节数 <= maxBytes；影响范围：返回规范化截断文本
+  return `${result.trimEnd()}${effectiveSuffix}`;
 }
 
 /**
@@ -89,12 +132,27 @@ export function extractEfficiencyGuard(texts: readonly string[]): string | null 
 
 /**
  * 构造新会话标题：保留 [Handoff] 标记与原角色前缀，避免反复拼接多个 [Handoff]。
+ * 业务背景：主控会话旧标题若历史残留 [cr] 等前缀，必须在 role === "main" 时剥离；影响范围：新创建接力会话标题。
  */
-export function buildHandoffTitle(oldTitle: string | null, rolePrefix: string | null, fallbackId: string): string {
+export function buildHandoffTitle(
+  oldTitle: string | null,
+  rolePrefix: string | null,
+  fallbackId: string,
+  role?: "main" | "subagent",
+): string {
+  // 去除旧标题首尾空白，作为剥离前导标记的基准文本；影响范围：标题前缀清洗
   const raw = (oldTitle ?? "").trim();
-  const stripped = raw.replace(/^(?:\[Handoff\]\s*)+/i, "").trim();
+  // 剥离所有前导 [Handoff] 标记，防止多轮接力无限叠加前缀；影响范围：主控与子 Agent 标题
+  const withoutHandoff = raw.replace(/^(?:\[Handoff\]\s*)+/i, "").trim();
+  // 主控会话（role === "main"）额外剥离行首历史角色标签（如 [cr]）及夹杂的 [Handoff]，防止误标透传至新主控；影响范围：主控 Handoff 标题
+  const stripped =
+    role === "main"
+      ? withoutHandoff.replace(LEADING_ROLE_TAG_RE, "").replace(/^(?:\[Handoff\]\s*)+/i, "").trim()
+      : withoutHandoff;
+  // 剥离后为空时回退至原 Agent ID 前 8 位，保证新标题有效非空；影响范围：无标题或纯标签会话
   const base = stripped || `Session ${fallbackId.slice(0, 8)}`;
-  if (rolePrefix && !ROLE_PREFIX_RE.test(base)) {
+  // 仅非主控会话在存在 rolePrefix 且基准标题尚无行首角色标签时拼接角色前缀；影响范围：子 Agent 标题角色保留
+  if (role !== "main" && rolePrefix && !ROLE_PREFIX_RE.test(base)) {
     return `[Handoff] ${rolePrefix} ${base}`;
   }
   return `[Handoff] ${base}`;
@@ -179,7 +237,8 @@ export function buildExtractedContext(
     );
 
   const initialInstructionRaw = userMessages[0]?.item.text ?? null;
-  const initialInstruction = initialInstructionRaw ? redactSecrets(truncate(initialInstructionRaw, 2200)) : null;
+  // 先对完整初始指令脱敏再截断，避免长 PEM 私钥尾部被截断丢失结束标记后绕过正则导致正文泄漏；影响范围：initialInstruction 与归档快照
+  const initialInstruction = initialInstructionRaw ? truncate(redactSecrets(initialInstructionRaw), 2200) : null;
 
   const recentMessages: Array<{ role: "user" | "assistant"; text: string; timestamp: string }> = [];
   for (const entry of tailEntries) {
@@ -215,12 +274,15 @@ export function buildExtractedContext(
     } else if (item.type === "tool_call") {
       const detail = item.detail;
       if (detail.type === "read" || detail.type === "edit" || detail.type === "write") {
-        if (detail.filePath) fileSet.add(detail.filePath);
+        // 对文件路径执行脱敏后再入集，防止含密钥特征的文件路径原文写入归档；影响范围：touchedFiles 与归档快照
+        if (detail.filePath) fileSet.add(redactSecrets(detail.filePath));
       } else if (detail.type === "plan" && typeof detail.text === "string" && detail.text.trim()) {
-        latestPlanText = redactSecrets(truncate(detail.text, 2000));
+        // 先对完整计划文本脱敏再截断，防止跨截断边界的私钥正文残留；影响范围：latestPlanText 与归档快照
+        latestPlanText = truncate(redactSecrets(detail.text), 2000);
       } else if (detail.type === "shell" && detail.command) {
         recentCommands.push({
-          command: redactSecrets(truncate(detail.command, 260)),
+          // 先对完整命令行脱敏再截断，确保命令行中长私钥或凭据不会因截断逃逸脱敏；影响范围：recentCommands 与归档快照
+          command: truncate(redactSecrets(detail.command), 260),
           status: item.status,
           exitCode: detail.exitCode ?? null,
         });
@@ -233,81 +295,38 @@ export function buildExtractedContext(
             : item.error != null
               ? JSON.stringify(item.error)
               : "tool call failed";
-        errorSummaries.push(redactSecrets(truncate(`${item.name}: ${errMsg}`, 320)));
+        // 先对完整工具错误脱敏再截断，防止报错携带的私钥或凭据被截断后残留；影响范围：errorSummaries 与归档快照
+        errorSummaries.push(truncate(redactSecrets(`${item.name}: ${errMsg}`), 320));
       }
     } else if (item.type === "error" && item.message) {
-      errorSummaries.push(redactSecrets(truncate(item.message, 320)));
+      // 先对完整异常消息脱敏再截断，避免长错误中的完整凭据截断逃逸；影响范围：errorSummaries 与归档快照
+      errorSummaries.push(truncate(redactSecrets(item.message), 320));
     } else if (item.type === "notification" && item.level === "error" && item.message) {
-      errorSummaries.push(redactSecrets(truncate(item.message, 320)));
+      // 先对完整错误通知脱敏再截断，确保通知内敏感串在截断前完整脱敏；影响范围：errorSummaries 与归档快照
+      errorSummaries.push(truncate(redactSecrets(item.message), 320));
     }
   }
 
-  const rolePrefix = extractRolePrefix(input.title, initialInstructionRaw);
+  // 仅当来源为 subagent 时才提取并透传行首角色前缀，main 主控恒为 null 以杜绝正文提及 [cr] 导致新主控误标；影响新会话标题与 Prompt 前缀
+  const rolePrefix = input.role === "subagent" ? extractRolePrefix(input.title, initialInstructionRaw) : null;
   const efficiencyGuardBlock = extractEfficiencyGuard(
     userMessages.map((entry) => redactSecrets(entry.item.text)),
   );
 
   const nowIso = (input.now ?? new Date()).toISOString();
   const touchedFiles = [...fileSet];
-  const transcriptLines: string[] = [
-    `# Context Handoff Transcript`,
-    ``,
-    `- Source Agent ID: \`${input.agentId}\``,
-    `- Role: \`${input.role}\``,
-    ...(input.parentAgentId ? [`- Parent Agent ID: \`${input.parentAgentId}\``] : []),
-    ...(input.workspaceId ? [`- Workspace ID: \`${input.workspaceId}\``] : []),
-    `- CWD: \`${input.cwd}\``,
-    `- Source Provider/Model: \`${input.provider}${input.model ? `/${input.model}` : ""}\``,
-    `- Context Used Tokens: ${input.usedTokens}`,
-    `- Created At: ${nowIso}`,
-    ``,
-    `## Initial Instruction`,
-    ``,
-    initialInstruction ?? "(not available)",
-    ``,
-  ];
-
-  if (latestTodoItems.length > 0) {
-    transcriptLines.push("## Latest Todo List", "");
-    for (const todo of latestTodoItems) {
-      transcriptLines.push(`- [${todo.completed ? "x" : " "}] ${todo.text}`);
-    }
-    transcriptLines.push("");
-  }
-
-  if (latestPlanText) {
-    transcriptLines.push("## Latest Plan", "", latestPlanText, "");
-  }
-
-  if (touchedFiles.length > 0) {
-    transcriptLines.push("## Touched Files", "");
-    for (const file of touchedFiles) {
-      transcriptLines.push(`- \`${file}\``);
-    }
-    transcriptLines.push("");
-  }
-
-  if (recentCommands.length > 0) {
-    transcriptLines.push("## Recent Shell Commands", "");
-    for (const cmd of recentCommands.slice(-20)) {
-      const code = cmd.exitCode === null ? "" : ` (exit=${cmd.exitCode})`;
-      transcriptLines.push(`- [${cmd.status}${code}] \`${cmd.command}\``);
-    }
-    transcriptLines.push("");
-  }
-
-  if (errorSummaries.length > 0) {
-    transcriptLines.push("## Recent Errors", "");
-    for (const err of errorSummaries.slice(-10)) {
-      transcriptLines.push(`- ${err}`);
-    }
-    transcriptLines.push("");
-  }
-
-  transcriptLines.push("## Recent Conversation (Redacted)", "");
-  for (const msg of recentMessages.slice(-24)) {
-    transcriptLines.push(`### ${msg.role.toUpperCase()} (${msg.timestamp})`, "", msg.text, "");
-  }
+  // 按 <=4096 字节硬上限与信息优先级拼装归档快照，防止 24 条超长历史对话导致快照膨胀至数十 KB；影响 handoffs/*.md 落盘内容
+  const transcriptMarkdown = buildBoundedTranscriptMarkdown({
+    input,
+    nowIso,
+    initialInstruction,
+    latestTodoItems,
+    latestPlanText,
+    touchedFiles,
+    recentCommands,
+    errorSummaries,
+    recentMessages,
+  });
 
   return {
     initialInstruction,
@@ -319,8 +338,260 @@ export function buildExtractedContext(
     errorSummaries: errorSummaries.slice(-6),
     rolePrefix,
     efficiencyGuardBlock,
-    transcriptMarkdown: transcriptLines.join("\n"),
+    transcriptMarkdown,
   };
+}
+
+/**
+ * 在 <=4096 UTF-8 字节硬上限内按优先级组装脱敏归档快照：
+ * 优先保留头部元信息、初始指令、Todo、Plan、改动文件、最近命令/错误，再以剩余预算容纳最后几条精简对话摘要。
+ * 业务背景：解决原 24 条未截断消息导致快照膨胀到 38KB-75KB 进而引发连续触顶 250K 的问题；影响范围：transcriptMarkdown 生成。
+ */
+function buildBoundedTranscriptMarkdown(params: {
+  input: ContextExtractionInput;
+  nowIso: string;
+  initialInstruction: string | null;
+  latestTodoItems: ExtractedContext["latestTodoItems"];
+  latestPlanText: string | null;
+  touchedFiles: string[];
+  recentCommands: ExtractedContext["recentCommands"];
+  errorSummaries: string[];
+  recentMessages: ExtractedContext["recentMessages"];
+}): string {
+  const {
+    input,
+    nowIso,
+    initialInstruction,
+    latestTodoItems,
+    latestPlanText,
+    touchedFiles,
+    recentCommands,
+    errorSummaries,
+    recentMessages,
+  } = params;
+
+  // 头部元信息必须优先保留，并对超长 CWD 做单行字节上限保护；影响范围：快照首节元数据
+  const headerSection = [
+    `# Context Handoff Transcript`,
+    ``,
+    `- Source Agent ID: \`${input.agentId}\``,
+    `- Role: \`${input.role}\``,
+    ...(input.parentAgentId ? [`- Parent Agent ID: \`${input.parentAgentId}\``] : []),
+    ...(input.workspaceId ? [`- Workspace ID: \`${input.workspaceId}\``] : []),
+    // 先对工作目录路径脱敏再按字节截断，防止目录名携带敏感串直接写入头部元信息；影响范围：headerSection CWD 行
+    `- CWD: \`${truncateUtf8Bytes(redactSecrets(input.cwd), 200, "…")}\``,
+    `- Source Provider/Model: \`${input.provider}${input.model ? `/${input.model}` : ""}\``,
+    `- Context Used Tokens: ${input.usedTokens}`,
+    `- Created At: ${nowIso}`,
+  ].join("\n");
+
+  // 维护各节结果与剩余字节预算，所有分节按 "\n\n" 连接；影响范围：整体 4KB 预算分配
+  const sections: string[] = [headerSection];
+  // 扣减头部元信息字节占用，得到后续可选分节可分配的剩余预算；影响范围：后续分节准入判断
+  let remainingBytes = MAX_TRANSCRIPT_BYTES - Buffer.byteLength(headerSection, "utf8");
+
+  // 通用追加逻辑：确保每追加一节都不突破剩余字节预算（含 "\n\n" 分隔符 2 字节）；影响范围：结构化分节写入
+  const appendSection = (sectionText: string): boolean => {
+    // 计算本节连同 "\n\n" 分隔符所需的总 UTF-8 字节数；影响范围：分节准入校验
+    const needed = 2 + Buffer.byteLength(sectionText, "utf8");
+    // 剩余预算不足时跳过整节，避免破坏 4KB 硬上限；影响范围：降级裁剪策略
+    if (needed > remainingBytes) return false;
+    // 将合规分节写入输出列表；影响范围：最终快照组装
+    sections.push(sectionText);
+    // 同步扣减剩余可用字节预算，供后续低优先级分节复用；影响范围：remainingBytes 状态维护
+    remainingBytes -= needed;
+    // 返回追加成功标记；影响范围：调用方状态判断
+    return true;
+  };
+
+  // 构建列表类分节的通用辅助：在条数上限、本节字节上限和总剩余预算内逐条追加，支持按时间逆序优先保留最新条目；影响范围：Todo/Files/Commands/Errors 分节
+  const buildBoundedListSection = (
+    title: string,
+    lines: string[],
+    sectionCapBytes: number,
+    // 是否按时间逆序从最新条目开始选取并在返回前恢复正序；影响范围：Recent Errors 紧预算取舍
+    preferLatest = false,
+  ): string | null => {
+    // 空列表无需渲染空分节，节省标题与分隔符字节；影响范围：列表分节渲染
+    if (lines.length === 0) return null;
+    // 为 "\n\n" 分隔符留出 2 字节后计算本节可用上限；影响范围：单节预算计算
+    const available = Math.min(sectionCapBytes, remainingBytes - 2);
+    // 构造固定二级标题前缀；影响范围：分节 Markdown 格式
+    const heading = `${title}\n\n`;
+    // 统计标题自身字节数作为本节保底占用；影响范围：列表条目预算起点
+    const headingBytes = Buffer.byteLength(heading, "utf8");
+    // 剩余空间不足以容纳标题和最起码内容时放弃本节；影响范围：极紧预算兜底
+    if (available <= headingBytes + 16) return null;
+
+    // 暂存预算内选中保留的条目；影响范围：列表正文输出
+    const kept: string[] = [];
+    // 初始化已用字节为标题占用；影响范围：逐行累加预算
+    let used = headingBytes;
+    if (preferLatest) {
+      // 逆序遍历优先保住最新错误，避免预算耗尽时只保留旧错误而丢失最新阻塞原因；影响范围：Recent Errors 裁剪优先级
+      for (let i = lines.length - 1; i >= 0; i--) {
+        // 取出当前逆序候选行；影响范围：错误行字节计算
+        const line = lines[i]!;
+        // 每增加一行需多算 1 字节换行符（首条选中除外）；影响范围：行级字节精确累加
+        const lineBytes = (kept.length > 0 ? 1 : 0) + Buffer.byteLength(line, "utf8");
+        // 若追加当前条目将超出本节可用预算则立即停止，守住单节与总快照字节边界；影响范围：逆序列表预算判断
+        if (used + lineBytes > available) break;
+        // 预算充足时将当前最新候选行加入保留列表；影响范围：逆序列表入列
+        kept.push(line);
+        // 累加本行字节占用，扣减本节剩余可用预算；影响范围：逆序列表预算扣减
+        used += lineBytes;
+      }
+      // 反转回从旧到新的展示顺序，保持排查时间线可读性；影响范围：Recent Errors 输出顺序
+      kept.reverse();
+    } else {
+      // 正序遍历候选行，优先保留靠前条目；影响范围：Todo/Files/Commands 常规列表
+      for (const line of lines) {
+        // 每增加一行需多算 1 字节换行符（首行除外）；影响范围：行级字节精确累加
+        const lineBytes = (kept.length > 0 ? 1 : 0) + Buffer.byteLength(line, "utf8");
+        // 超出本节可用预算即截停，防止列表节溢出总预算；影响范围：正序列表预算判断
+        if (used + lineBytes > available) break;
+        // 预算充足时将该行加入保留列表；影响范围：正序列表入列
+        kept.push(line);
+        // 累加已占用字节数，同步压缩本节剩余预算；影响范围：正序列表预算扣减
+        used += lineBytes;
+      }
+    }
+    // 至少保留一条有效条目才返回完整分节，否则返回 null 跳过渲染；影响范围：列表分节输出
+    return kept.length > 0 ? `${heading}${kept.join("\n")}` : null;
+  };
+
+  // 1) Initial Instruction：单节截断至 <=420 字节，保留核心任务目标；影响范围：初始指令摘要
+  const instrHeading = "## Initial Instruction\n\n";
+  // 计算 Initial Instruction 正文可分配字节预算（上限 420B 且不超剩余总预算）；影响范围：初始指令长度控制
+  const instrBudget = Math.min(420, remainingBytes - 2 - Buffer.byteLength(instrHeading, "utf8"));
+  if (instrBudget >= 32) {
+    // 按字节预算安全截断初始指令文本，缺失时兜底提示；影响范围：初始指令正文
+    const instrBody = truncateUtf8Bytes(initialInstruction ?? "(not available)", instrBudget, "…");
+    // 追加初始指令分节并扣减总预算；影响范围：快照第 1 优先级内容
+    appendSection(`${instrHeading}${instrBody}`);
+  }
+
+  // 2) Latest Todo List：最多取前 12 条，每条 <=120 字节；影响范围：进度摘要
+  if (latestTodoItems.length > 0) {
+    // 截取前 12 条 Todo 并按单条 120B 截断格式化为 Markdown 复选框；影响范围：Todo 列表条目
+    const todoLines = latestTodoItems
+      .slice(0, 12)
+      .map((todo) => `- [${todo.completed ? "x" : " "}] ${truncateUtf8Bytes(todo.text, 120, "…")}`);
+    // 在 560B 上限内构建 Todo 分节；影响范围：Todo 分节裁剪
+    const todoSection = buildBoundedListSection("## Latest Todo List", todoLines, 560);
+    // 非空时写入快照并更新剩余预算；影响范围：快照第 2 优先级内容
+    if (todoSection) appendSection(todoSection);
+  }
+
+  // 3) Latest Plan：单节截断至 <=420 字节；影响范围：执行计划摘要
+  if (latestPlanText) {
+    // 固定 Plan 标题前缀；影响范围：Plan 分节格式
+    const planHeading = "## Latest Plan\n\n";
+    // 计算 Plan 正文可用字节预算（上限 420B）；影响范围：Plan 长度控制
+    const planBudget = Math.min(420, remainingBytes - 2 - Buffer.byteLength(planHeading, "utf8"));
+    if (planBudget >= 40) {
+      // 预算达标时截断 Plan 正文并追加分节；影响范围：快照第 3 优先级内容
+      appendSection(`${planHeading}${truncateUtf8Bytes(latestPlanText, planBudget, "…")}`);
+    }
+  }
+
+  // 4) Touched Files：保留最近 15 个改动文件，每条路径 <=160 字节；影响范围：关键文件列表
+  if (touchedFiles.length > 0) {
+    // 取最近 15 个路径并格式化为 Markdown 列表行；影响范围：文件清单条目
+    const fileLines = touchedFiles
+      .slice(-15)
+      // 归档输出前对路径再次确保脱敏后再截断，兜底拦截直接传入的敏感路径；影响范围：Touched Files 归档节
+      .map((file) => `- \`${truncateUtf8Bytes(redactSecrets(file), 160, "…")}\``);
+    // 在 520B 上限内构建改动文件分节；影响范围：Touched Files 裁剪
+    const filesSection = buildBoundedListSection("## Touched Files", fileLines, 520);
+    // 非空时追加分节并扣减预算；影响范围：快照第 4 优先级内容
+    if (filesSection) appendSection(filesSection);
+  }
+
+  // 5) Recent Shell Commands：保留最近 8 条命令，每条 <=140 字节；影响范围：命令状态摘要
+  if (recentCommands.length > 0) {
+    // 格式化最近 8 条命令的状态、退出码与截断命令行；影响范围：命令清单条目
+    const cmdLines = recentCommands.slice(-8).map((cmd) => {
+      // 仅在存在退出码时附带 exit 标记；影响范围：命令行状态可读性
+      const code = cmd.exitCode === null ? "" : ` (exit=${cmd.exitCode})`;
+      // 组装单条命令记录并对命令字符串做 140B 上限截断；影响范围：单条命令字节控制
+      return `- [${cmd.status}${code}] \`${truncateUtf8Bytes(cmd.command, 140, "…")}\``;
+    });
+    // 在 480B 上限内构建命令分节；影响范围：Recent Shell Commands 裁剪
+    const cmdSection = buildBoundedListSection("## Recent Shell Commands", cmdLines, 480);
+    // 非空时追加分节并扣减预算；影响范围：快照第 5 优先级内容
+    if (cmdSection) appendSection(cmdSection);
+  }
+
+  // 6) Recent Errors：保留最近 5 条错误，每条 <=180 字节，紧预算时逆序保住最新错误；影响范围：失败与异常摘要
+  if (errorSummaries.length > 0) {
+    // 取最近 5 条错误摘要并按单条 180B 截断；影响范围：错误清单条目
+    const errLines = errorSummaries
+      .slice(-5)
+      .map((err) => `- ${truncateUtf8Bytes(err, 180, "…")}`);
+    // 传入 preferLatest=true，确保节满裁剪时丢弃较旧错误而非最新错误；影响范围：Recent Errors 分节
+    const errSection = buildBoundedListSection("## Recent Errors", errLines, 440, true);
+    // 非空时追加错误分节并扣减预算；影响范围：快照第 6 优先级内容
+    if (errSection) appendSection(errSection);
+  }
+
+  // 7) Recent Conversation (Redacted)：利用全部剩余预算，从最新消息往回最多保留最后 8 条精简摘要；影响范围：对话接力上下文
+  const convHeading = "## Recent Conversation (Redacted)\n\n";
+  // 扣除分节分隔符与标题后计算对话正文的全部剩余可用预算；影响范围：对话分节预算上限
+  const convAvailable = remainingBytes - 2 - Buffer.byteLength(convHeading, "utf8");
+  // 兼容最多 24 条入参但最终最多选取末尾 8 条用于归档，控制快照信噪比；影响范围：对话候选范围
+  const candidateMsgs = recentMessages.slice(-24).slice(-8);
+  if (candidateMsgs.length > 0 && convAvailable >= 48) {
+    // 按逆序累积选中的对话块；影响范围：对话筛选缓冲
+    const selectedBlocks: string[] = [];
+    // 记录已用对话正文总字节数；影响范围：对话预算控制
+    let usedConvBytes = 0;
+
+    // 逆序遍历以优先保住最新几条消息，放满剩余预算后停止；影响范围：最近对话取舍顺序
+    for (let i = candidateMsgs.length - 1; i >= 0; i--) {
+      // 取出当前逆序候选对话条目；影响范围：对话块拼装
+      const msg = candidateMsgs[i]!;
+      // 生成单条对话的角色与时间戳子标题；影响范围：对话格式
+      const msgHeader = `### ${msg.role.toUpperCase()} (${msg.timestamp})\n\n`;
+      // 单条对话正文限制 <=240 字节，避免单条超长消息独占全部预算；影响范围：单条消息可读性与覆盖条数
+      const bodySnippet = truncateUtf8Bytes(msg.text, 240, "…");
+      // 组合当前对话块；影响范围：对话块字节统计
+      const block = `${msgHeader}${bodySnippet}`;
+      // 计算加入当前块所需增量字节（非首条需加 "\n\n" 2 字节分隔符）；影响范围：对话预算判断
+      const blockBytes = (selectedBlocks.length > 0 ? 2 : 0) + Buffer.byteLength(block, "utf8");
+
+      if (usedConvBytes + blockBytes <= convAvailable) {
+        // 预算充足时将当前对话块入列；影响范围：selectedBlocks 更新
+        selectedBlocks.push(block);
+        // 累加已占用的对话预算；影响范围：usedConvBytes 更新
+        usedConvBytes += blockBytes;
+      } else if (selectedBlocks.length === 0) {
+        // 若连最新 1 条按 240B 都放不下，则按当前可用剩余空间对最新 1 条做硬适配截断；影响范围：极紧预算下保留最后一条消息
+        const fallbackBodyBudget = convAvailable - Buffer.byteLength(msgHeader, "utf8");
+        if (fallbackBodyBudget >= 16) {
+          // 至少可容纳 16B 正文时写入硬截断后的最新消息块；影响范围：极紧预算兜底输出
+          selectedBlocks.push(`${msgHeader}${truncateUtf8Bytes(msg.text, fallbackBodyBudget, "…")}`);
+        }
+        // 已尽力保住最后一条后结束循环；影响范围：终止对话遍历
+        break;
+      } else {
+        // 已有较新对话且剩余预算不足以放下更旧消息时直接结束；影响范围：终止对话遍历
+        break;
+      }
+    }
+
+    if (selectedBlocks.length > 0) {
+      // 反转回时间正序拼装对话分节；影响范围：对话阅读顺序
+      appendSection(`${convHeading}${selectedBlocks.reverse().join("\n\n")}`);
+    }
+  }
+
+  // 将所有已准入分节用空行拼接成最终 Markdown 文本；影响范围：归档快照组装
+  const assembled = sections.join("\n\n");
+  // 最终 UTF-8 字节硬上限兜底，保证任何极端输入下返回值绝对 <=4096 字节且无截断乱码；影响范围：落盘字节合规
+  return Buffer.byteLength(assembled, "utf8") <= MAX_TRANSCRIPT_BYTES
+    ? assembled
+    : truncateUtf8Bytes(assembled, MAX_TRANSCRIPT_BYTES);
 }
 
 /**
