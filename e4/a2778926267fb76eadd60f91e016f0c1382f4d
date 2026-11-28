@@ -1,0 +1,23 @@
+context-handoff/server/extractor.ts
+  s_e5462c9bb10b11::t_aa8c5b140df6ea 57-62,73-110,135,137-143,145-152,154-155,240-241,277-278,280-281,284-285,298-299,302-303,305-306,310-311,318-374,381-382,386-405,407-457,459-483,486,488-495,498,500-508,511,513-515,517-523,526,528-535,538-586,589-594
+context-handoff/server/handoff-engine.ts
+  s_e5462c9bb10b11::t_e1c2df54fd8ad3 78-79,450-451,539-540
+context-handoff/tests/context-handoff.test.ts
+  s_e5462c9bb10b11::t_903b8864dc9f81 23-29,412-413,636-1051
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e4a2778926267fb76eadd60f91e016f0c1382f4d",
+  "prompts": {},
+  "sessions": {
+    "s_e5462c9bb10b11": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b9e31864-9efa-4b51-8463-dd3ee73699ce",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
