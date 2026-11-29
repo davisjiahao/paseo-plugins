@@ -1,0 +1,127 @@
+paseo-multi-repo/OVERVIEW.md
+  s_ca8d313d3b76a4::t_cfba74fdf49917 1-29
+paseo-multi-repo/client/changes/DiffViewer.tsx
+  s_ca8d313d3b76a4::t_c2e516ccf3e8da 1-667
+paseo-multi-repo/client/changes/MultiRepoChangesPanel.tsx
+  s_ca8d313d3b76a4::t_36815065ffe92f 1-2043
+paseo-multi-repo/client/changes/diff-model.ts
+  s_ca8d313d3b76a4::t_a59ce2e332e02a 1-350
+paseo-multi-repo/client/changes/header-button.ts
+  s_ca8d313d3b76a4::t_bbef28d650bc88 1-159
+paseo-multi-repo/client/settings/RepoSetsScreen.tsx
+  s_ca8d313d3b76a4::t_bfd5f2be7f34d2 1-900
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_ca8d313d3b76a4::t_58bf7eb43955b2 1-1731
+paseo-multi-repo/client/sidebar/atrium-primitives.tsx
+  s_ca8d313d3b76a4::t_5384bedacc57ae 1-506
+paseo-multi-repo/client/sidebar/sidebar-model.ts
+  s_ca8d313d3b76a4::t_5854eb52ea7ea6 1-422
+paseo-multi-repo/client/store/ui-store.ts
+  s_ca8d313d3b76a4::t_5a6317ba9d1aea 1-261
+paseo-multi-repo/client/web.ts
+  s_ca8d313d3b76a4::t_1adb66ac00272b 1-103
+paseo-multi-repo/client/wizard/ArchiveConfirmModal.tsx
+  s_ca8d313d3b76a4::t_bc28f6fff1241f 1-461
+paseo-multi-repo/client/wizard/AttachRepoModal.tsx
+  s_ca8d313d3b76a4::t_eb602d62e2ff71 1-513
+paseo-multi-repo/client/wizard/CreateWorkspaceScreen.tsx
+  s_ca8d313d3b76a4::t_0cc84575e618a4 1-1142
+paseo-multi-repo/client/wizard/archive-model.ts
+  s_ca8d313d3b76a4::t_a8e37c30e12ffb 1-22
+paseo-multi-repo/client/wizard/repo-utils.ts
+  s_ca8d313d3b76a4::t_a84e6d273781fc 1-70
+paseo-multi-repo/index.client.tsx
+  s_ca8d313d3b76a4::t_9203c8daaa064d 1-129
+paseo-multi-repo/index.server.ts
+  s_ca8d313d3b76a4::t_64f15976426b7c 1-181
+paseo-multi-repo/package-lock.json
+  s_1d93cedf12c851::t_2492d2a9ca3bd7 1-4645
+paseo-multi-repo/package.json
+  s_ca8d313d3b76a4::t_2daaad42fdbd6f 1-33
+paseo-multi-repo/paseo-plugin.json
+  s_ca8d313d3b76a4::t_d54f2bc04fb53d 1-8
+paseo-multi-repo/server/agent-bridge.ts
+  s_ca8d313d3b76a4::t_a94492afec7a01 1-722
+paseo-multi-repo/server/diff-parser.ts
+  s_ca8d313d3b76a4::t_587fe29beca545 1-257
+paseo-multi-repo/server/git-engine.ts
+  s_ca8d313d3b76a4::t_692371a7e19046 1-759
+paseo-multi-repo/server/git-exec.ts
+  s_ca8d313d3b76a4::t_454e7f5ce0c61b 1-297
+paseo-multi-repo/server/git-watcher.ts
+  s_ca8d313d3b76a4::t_734d03f3bf48e1 1-517
+paseo-multi-repo/server/multi-repo-index.ts
+  s_ca8d313d3b76a4::t_2ad63531f44c63 1-184
+paseo-multi-repo/server/provisioner.ts
+  s_ca8d313d3b76a4::t_722333d16fbe46 1-1578
+paseo-multi-repo/shared/rpc.ts
+  s_ca8d313d3b76a4::t_b9216e8d4f7a2a 1-118
+paseo-multi-repo/shared/schema.ts
+  s_ca8d313d3b76a4::t_89eaaba76556d7 1-400
+paseo-multi-repo/tests/agent-bridge.test.ts
+  s_ca8d313d3b76a4::t_d0ee735a457d82 1-521
+paseo-multi-repo/tests/client-icons.test.ts
+  s_ca8d313d3b76a4::t_780cd2c6e8b1a8 1-267
+paseo-multi-repo/tests/diff-model.test.ts
+  s_ca8d313d3b76a4::t_b6d1c7a2ac0de4 1-315
+paseo-multi-repo/tests/diff-parser.test.ts
+  s_ca8d313d3b76a4::t_dde6a3b11be5dd 1-155
+paseo-multi-repo/tests/e2e/README.md
+  s_4704b318fd1bd9::t_9a432a1cbf3c6b 1-40
+paseo-multi-repo/tests/e2e/paseo-multi-repo.e2e.mjs
+  s_6472aadefa2e26::t_0d439c2d5dcfd0 1-1984
+paseo-multi-repo/tests/git-engine-watcher.test.ts
+  s_ca8d313d3b76a4::t_f40ad9084080e7 1-618
+paseo-multi-repo/tests/helpers/react-native-stub.ts
+  s_ca8d313d3b76a4::t_72b6a0623f012e 1-16
+paseo-multi-repo/tests/provisioner.test.ts
+  s_ca8d313d3b76a4::t_d7553453745908 1-964
+paseo-multi-repo/tests/schema.test.ts
+  s_ca8d313d3b76a4::t_565f4a5b0cb73d 1-278
+paseo-multi-repo/tests/sidebar-model.test.ts
+  s_ca8d313d3b76a4::t_a0be3d73d95954 1-387
+paseo-multi-repo/tests/ui-store.test.ts
+  s_ca8d313d3b76a4::t_4e395c61645d02 1-225
+paseo-multi-repo/tsconfig.json
+  s_ca8d313d3b76a4::t_35edd9df4b057c 1-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a0b433695989f93e2dfa1600066cd58c1a4a0305",
+  "prompts": {},
+  "sessions": {
+    "s_1d93cedf12c851": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b8c34ace-ead3-4676-8ee5-e98be9abebd5",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_4704b318fd1bd9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ec2d99ad-c77e-475f-88f4-db19c57180bc",
+        "model": "claude-sonnet-5-5-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_6472aadefa2e26": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2c15f8d5-088a-4bfb-9e53-5ccfb6ad6965",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_ca8d313d3b76a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "da49cb5e-325b-49bb-97bd-0b23727e3b82",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
