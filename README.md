@@ -32,6 +32,19 @@ Persistent session HUD, progress summary, steer controls, subagent dock & timeli
 
 详细说明见 [`session-dock/OVERVIEW.md`](./session-dock/OVERVIEW.md)。
 
+### 3. `paseo-multi-repo` — 多项目聚合工作区与按仓只读 Diff
+
+Multi-project workspace aggregation with Repository Sets, a unified KanDev + Atrium sidebar, per-repo read-only Diff viewer, and safe multi-worktree archival (for Paseo `>= 0.18.0`).
+
+将多个 Git 仓库（前端、BFF、后端等）聚合成单一 Paseo 多仓工作区并支持同屏协同开发与只读变更审查：
+
+- **Repository Sets & 多仓工作区创建向导**：在 **Settings → Multi-Repo** 管理常用多仓预设集合（Repo Sets），通过侧边栏头部或命令面板向导一键为每个服务同步创建独立 `git worktree` 并按需挂载新增仓库。
+- **KanDev + Atrium 统一侧边栏（`kandev-multi-repo`）**：3 级树状视图聚合多仓工作区（支持 001/002 分组、Agent/子会话折叠与只读单仓会话），并在工作区头部/行内操作提供快捷入口。
+- **按仓只读 Diff 面板（`multi-repo-changes`）**：在独立右侧工作区面板中按子仓库分 Tab 聚合变更文件列表，查看统一只读 Unified Diff、状态徽标与文件变更统计（仅做只读 `git status`/`git diff`，不改变原仓库状态）。
+- **安全归档门禁（S1–S4）**：归档或移除多仓工作区前执行跨仓未提交改动、未推送提交、detached HEAD 不可达提交、submodule 及敏感 ignored 文件检查，阻断误删风险并保留未提交修改保护提示。
+
+详细说明见 [`paseo-multi-repo/OVERVIEW.md`](./paseo-multi-repo/OVERVIEW.md)。
+
 ---
 
 ## Installation / 安装方式
@@ -42,6 +55,9 @@ paseo plugin add git:davisjiahao/paseo-plugins:context-handoff
 
 # 安装 Session Dock
 paseo plugin add git:davisjiahao/paseo-plugins:session-dock
+
+# 安装 Multi-Repo Workspace
+paseo plugin add git:davisjiahao/paseo-plugins:paseo-multi-repo
 ```
 
 ---
@@ -51,4 +67,5 @@ paseo plugin add git:davisjiahao/paseo-plugins:session-dock
 ```bash
 cd context-handoff && npm install && npm run typecheck && npm test
 cd ../session-dock && npm install && npm run typecheck && npm test
+cd ../paseo-multi-repo && npm install && npm run typecheck && npm test
 ```

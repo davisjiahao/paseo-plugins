@@ -1,0 +1,521 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { createAgentOpenBeforeHandler } from "../server/agent-bridge";
+import { runGit } from "../server/git-exec";
+import { MultiRepoIndex } from "../server/multi-repo-index";
+import { MultiRepoMetaSchema, type MultiRepoMeta } from "../shared/schema";
+
+async function initRepoWithWorktree(baseDir: string, alias: string): Promise<{
+  repoRoot: string;
+  worktreePath: string;
+}> {
+  const repoRoot = path.join(baseDir, "repos", alias);
+  await fs.mkdir(repoRoot, { recursive: true });
+  await runGit(repoRoot, ["init", "-b", "main"]);
+  await runGit(repoRoot, ["config", "user.name", "Test User"]);
+  await runGit(repoRoot, ["config", "user.email", "test@example.com"]);
+  await fs.writeFile(path.join(repoRoot, "README.md"), `# ${alias}\n`, "utf8");
+  await runGit(repoRoot, ["add", "README.md"]);
+  await runGit(repoRoot, ["commit", "-m", "init"]);
+
+  const worktreePath = path.join(baseDir, "ws", alias);
+  await runGit(repoRoot, ["worktree", "add", "-b", "feat/multi", worktreePath, "main"]);
+  return {
+    repoRoot: await fs.realpath(repoRoot),
+    worktreePath: await fs.realpath(worktreePath),
+  };
+}
+
+function makeBaseOpenRequest(overrides: Partial<PluginSessionOpenRequest>): PluginSessionOpenRequest {
+  return {
+    agentId: "agent-lead-1",
+    workspaceId: "ws-multi-1",
+    provider: "agy",
+    cwd: "/tmp",
+    reason: "create",
+    purpose: "interactive",
+    title: "Lead",
+    background: false,
+    labels: {},
+    metadata: {},
+    appendSystemPrompt: ["existing-prompt"],
+    tools: [],
+    env: { BASE_ENV: "1" },
+    mcpServers: {},
+    ...overrides,
+  };
+}
+
+test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓零干扰", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mr-bridge-"));
+  const realSandbox = await fs.realpath(sandbox);
+  t.after(async () => {
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const svcA = await initRepoWithWorktree(realSandbox, "svc-a");
+  const svcB = await initRepoWithWorktree(realSandbox, "svc-b");
+  const rootDir = path.join(realSandbox, "ws");
+
+  const meta: MultiRepoMeta = MultiRepoMetaSchema.parse({
+    version: 1,
+    kind: "multi-repo",
+    slug: "multi-1",
+    rootDir,
+    repos: [
+      {
+        id: "repo-a",
+        projectId: "proj-a",
+        alias: "svc-a",
+        repoRoot: svcA.repoRoot,
+        worktreePath: svcA.worktreePath,
+        baseBranch: "main",
+        branch: "feat/multi",
+      },
+      {
+        id: "repo-b",
+        projectId: "proj-b",
+        alias: "svc-b",
+        repoRoot: svcB.repoRoot,
+        worktreePath: svcB.worktreePath,
+        baseBranch: "main",
+        branch: "feat/multi",
+      },
+    ],
+  });
+
+  const createdAgents: Array<Record<string, unknown>> = [];
+  const createdTerminals: Array<Record<string, unknown>> = [];
+
+  const mockPaseo = {
+    workspaces: {
+      ref(workspaceId: string) {
+        if (workspaceId === "ws-multi-1") {
+          return {
+            id: workspaceId,
+            directory: rootDir,
+            metadata: { multiRepo: meta },
+          };
+        }
+        if (workspaceId === "ws-single-1") {
+          return {
+            id: workspaceId,
+            directory: svcA.repoRoot,
+            metadata: {},
+          };
+        }
+        return {
+          id: workspaceId,
+          directory: null,
+          metadata: null,
+          async refresh() {
+            return null;
+          },
+        };
+      },
+    },
+    agents: {
+      ref(agentId: string) {
+        return {
+          id: agentId,
+          async refresh() {
+            return {
+              agent: {
+                id: agentId,
+                provider: "agy",
+                model: "gemini-4-hydrogen",
+              },
+            };
+          },
+        };
+      },
+      async create(options: Record<string, unknown>) {
+        createdAgents.push(options);
+        return { id: `agent-child-${createdAgents.length}` };
+      },
+    },
+    terminals: {
+      async create(options: Record<string, unknown>) {
+        createdTerminals.push(options);
+        return { id: `term-${createdTerminals.length}` };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  const hookHandler = createAgentOpenBeforeHandler();
+  const leadAgent: PluginHookAgent = {
+    id: "agent-lead-1",
+    workspaceId: "ws-multi-1",
+    parentAgentId: null,
+    provider: "agy",
+    cwd: rootDir,
+    title: "Lead",
+    background: false,
+    metadata: {},
+  };
+
+  await t.test("1. 非多仓普通工作区与无 workspaceId 请求返回 undefined 零干扰（I3）", async () => {
+    const start = performance.now();
+    const resSingle = await hookHandler(
+      makeBaseOpenRequest({ workspaceId: "ws-single-1", cwd: svcA.repoRoot }),
+      mockPaseo,
+    );
+    const resNull = await hookHandler(
+      makeBaseOpenRequest({ workspaceId: null, cwd: svcA.repoRoot }),
+      mockPaseo,
+    );
+    const elapsedMs = performance.now() - start;
+
+    assert.equal(resSingle, undefined);
+    assert.equal(resNull, undefined);
+    assert.ok(elapsedMs < 200, `Hook 耗时应远小于 200ms，实际为 ${elapsedMs.toFixed(2)}ms`);
+  });
+
+  await t.test("2. 命中聚合根目录识别为 Lead：注入拓扑与 4 个 Tool，并正确 spawn 子仓 Agent 与 Terminal", async () => {
+    const t0 = performance.now();
+    const res = await hookHandler(makeBaseOpenRequest({ cwd: rootDir }), mockPaseo);
+    const elapsedMs = performance.now() - t0;
+
+    assert.ok(res);
+    assert.ok(elapsedMs < 200, `Lead Hook 耗时 ${elapsedMs.toFixed(2)}ms`);
+    assert.equal(res.env.BASE_ENV, "1");
+    assert.equal(res.env.PASEO_MULTI_REPO_ROLE, "lead");
+    assert.equal(res.env.PASEO_MULTI_REPO_ROOT, rootDir);
+    assert.equal(res.env.PASEO_MULTI_REPO_MANIFEST, path.join(rootDir, ".multi-repo.json"));
+
+    const promptJoined = (res.appendSystemPrompt ?? []).join("\n");
+    assert.match(promptJoined, /existing-prompt/);
+    assert.match(promptJoined, /\[Multi-Repo Lead\]/);
+    assert.match(promptJoined, /svc-a/);
+    assert.match(promptJoined, /svc-b/);
+
+    const toolNames = res.tools.map((tool) => tool.name);
+    assert.deepEqual(toolNames, [
+      "multi_repo_list",
+      "multi_repo_git_status",
+      "multi_repo_spawn_service_agent",
+      "multi_repo_open_terminal",
+    ]);
+
+    const toolCtx = {
+      agent: leadAgent,
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    };
+
+    // 校验 multi_repo_list
+    const listTool = res.tools.find((item) => item.name === "multi_repo_list")!;
+    const listOut = await listTool.execute({}, toolCtx);
+    assert.equal(listOut.isError, undefined);
+    const listStructured = listOut.structuredContent as { repos: Array<{ alias: string }> };
+    assert.deepEqual(
+      listStructured.repos.map((r) => r.alias),
+      ["svc-a", "svc-b"],
+    );
+
+    // 在 svc-a 写入一个改动，校验 multi_repo_git_status
+    await fs.writeFile(path.join(svcA.worktreePath, "hello.txt"), "hello\n", "utf8");
+    const statusTool = res.tools.find((item) => item.name === "multi_repo_git_status")!;
+    const statusOut = await statusTool.execute({ repoAlias: "svc-a" }, toolCtx);
+    const statusStructured = statusOut.structuredContent as {
+      repos: Array<{ alias: string; unstaged: Array<{ path: string }> }>;
+    };
+    assert.equal(statusStructured.repos[0]?.alias, "svc-a");
+    assert.equal(statusStructured.repos[0]?.unstaged[0]?.path, "hello.txt");
+
+    // 校验 multi_repo_spawn_service_agent 传入正确的 cwd/parent/workspaceId/title/metadata/labels
+    // 且返回值诚实反映宿主实际 cwd（mock 未返回 cwd 时回退 rootDir）并单独透出 targetWorktreePath（S1）
+    const spawnTool = res.tools.find((item) => item.name === "multi_repo_spawn_service_agent")!;
+    const spawnOut = await spawnTool.execute(
+      { repoAlias: "svc-b", title: "实现订单接口", prompt: "请完成订单创建接口" },
+      toolCtx,
+    );
+    assert.equal(spawnOut.isError, undefined);
+    const spawnStructured = spawnOut.structuredContent as {
+      agentId: string;
+      workspaceId: string;
+      repoAlias: string;
+      cwd: string;
+      targetWorktreePath: string;
+    };
+    assert.equal(spawnStructured.workspaceId, "ws-multi-1");
+    assert.equal(spawnStructured.cwd, rootDir);
+    assert.equal(spawnStructured.targetWorktreePath, svcB.worktreePath);
+    assert.match(spawnOut.text ?? "", new RegExp(svcB.worktreePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(spawnOut.text ?? "", new RegExp(rootDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal(createdAgents.length, 1);
+    assert.equal(createdAgents[0]?.cwd, svcB.worktreePath);
+    assert.equal(createdAgents[0]?.parent, leadAgent.id);
+    assert.equal(createdAgents[0]?.workspaceId, "ws-multi-1");
+    assert.equal(createdAgents[0]?.title, "[svc-b] 实现订单接口");
+    assert.deepEqual(createdAgents[0]?.config, { provider: "agy/gemini-4-hydrogen" });
+    assert.deepEqual(createdAgents[0]?.metadata, {
+      multiRepoRole: "service-worker",
+      multiRepoRepoId: "repo-b",
+      multiRepoRepoAlias: "svc-b",
+      multiRepoWorktreePath: svcB.worktreePath,
+    });
+    assert.deepEqual(createdAgents[0]?.labels, {
+      "paseo.multi-repo.role": "service-worker",
+      "paseo.multi-repo.repo-id": "repo-b",
+      "paseo.multi-repo.repo-alias": "svc-b",
+    });
+
+    // 若宿主返回了真实 createdAgent.cwd，返回值必须透传该 cwd 而非硬写 target.worktreePath
+    const hostCwdPaseo = {
+      ...mockPaseo,
+      agents: {
+        ...mockPaseo.agents,
+        async create(options: Record<string, unknown>) {
+          createdAgents.push(options);
+          return { id: `agent-child-${createdAgents.length}`, cwd: "/host/actual-root" };
+        },
+      },
+    } as unknown as PaseoApi;
+    const hostCwdOut = await spawnTool.execute(
+      { repoAlias: "svc-a", title: "宿主真实cwd", prompt: "ok" },
+      { ...toolCtx, paseo: hostCwdPaseo },
+    );
+    const hostCwdStructured = hostCwdOut.structuredContent as {
+      cwd: string;
+      targetWorktreePath: string;
+    };
+    assert.equal(hostCwdStructured.cwd, "/host/actual-root");
+    assert.equal(hostCwdStructured.targetWorktreePath, svcA.worktreePath);
+    createdAgents.pop();
+
+    // 校验传入与父 Agent 匹配的裸 provider 可自动补全模型，不匹配则拒绝且不调用 create
+    const bareMatchOut = await spawnTool.execute(
+      { repoAlias: "svc-a", title: "补全模型", prompt: "ok", provider: "agy" },
+      toolCtx,
+    );
+    assert.equal(bareMatchOut.isError, undefined);
+    assert.equal(createdAgents.length, 2);
+    assert.deepEqual(createdAgents[1]?.config, { provider: "agy/gemini-4-hydrogen" });
+
+    const bareMismatchOut = await spawnTool.execute(
+      { repoAlias: "svc-a", title: "非法裸provider", prompt: "fail", provider: "codex" },
+      toolCtx,
+    );
+    assert.equal(bareMismatchOut.isError, true);
+    assert.match(bareMismatchOut.text ?? "", /provider\/model/);
+    assert.equal(createdAgents.length, 2);
+
+    // 父 Agent 刷新失败且无 model 时，不传 provider 也必须拒绝（绝不传裸 provider）
+    const bareParentPaseo = {
+      ...mockPaseo,
+      agents: {
+        ...mockPaseo.agents,
+        ref(agentId: string) {
+          return {
+            id: agentId,
+            async refresh() {
+              return { agent: { id: agentId, provider: "agy" } };
+            },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+    const noModelOut = await spawnTool.execute(
+      { repoAlias: "svc-a", title: "无模型拒绝", prompt: "fail" },
+      { ...toolCtx, paseo: bareParentPaseo },
+    );
+    assert.equal(noModelOut.isError, true);
+    assert.match(noModelOut.text ?? "", /provider\/model/);
+    assert.equal(createdAgents.length, 2);
+
+    // 校验 multi_repo_open_terminal
+    const termTool = res.tools.find((item) => item.name === "multi_repo_open_terminal")!;
+    const termOut = await termTool.execute({ repoAlias: "svc-a" }, toolCtx);
+    assert.equal(termOut.isError, undefined);
+    assert.equal(createdTerminals.length, 1);
+    assert.equal(createdTerminals[0]?.workspaceId, "ws-multi-1");
+    assert.equal(createdTerminals[0]?.cwd, svcA.worktreePath);
+  });
+
+  await t.test("3. 命中子仓根/子目录或软链接路径时识别为 Service Worker：禁止二次派发工具（I4）", async () => {
+    const subDir = path.join(svcA.worktreePath, "src", "nested");
+    await fs.mkdir(subDir, { recursive: true });
+    // 通过软链接模拟 macOS /var vs /private/var 路径差异
+    const symlinkAlias = path.join(realSandbox, "ws-symlink-a");
+    await fs.symlink(svcA.worktreePath, symlinkAlias);
+
+    for (const candidateCwd of [svcA.worktreePath, subDir, path.join(symlinkAlias, "src")]) {
+      const res = await hookHandler(
+        makeBaseOpenRequest({ agentId: "agent-worker-1", cwd: candidateCwd }),
+        mockPaseo,
+      );
+      assert.ok(res);
+      assert.equal(res.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+      assert.equal(res.env.PASEO_MULTI_REPO_ALIAS, "svc-a");
+      assert.deepEqual(
+        res.tools.map((tool) => tool.name),
+        ["multi_repo_list"],
+      );
+      const promptJoined = (res.appendSystemPrompt ?? []).join("\n");
+      assert.match(promptJoined, /\[Multi-Repo Worker: svc-a\]/);
+      assert.match(promptJoined, /兄弟仓仅作接口\/契约只读参照，严禁修改其文件，严禁二次派发子 Agent/);
+      assert.match(promptJoined, new RegExp(svcB.worktreePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      assert.equal(res.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    }
+  });
+
+  await t.test("4. S1 防提权：带 service-worker 标记即使 cwd 被 Paseo 覆写为 rootDir 仍锁定 Worker", async () => {
+    const byMeta = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-worker-meta",
+        cwd: rootDir,
+        metadata: {
+          multiRepoRole: "service-worker",
+          multiRepoRepoId: "repo-b",
+          multiRepoRepoAlias: "svc-b",
+          multiRepoWorktreePath: svcB.worktreePath,
+        },
+      }),
+      mockPaseo,
+    );
+    assert.ok(byMeta);
+    assert.equal(byMeta.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(byMeta.env.PASEO_MULTI_REPO_ALIAS, "svc-b");
+    assert.equal(byMeta.env.PASEO_MULTI_REPO_TARGET_CWD, svcB.worktreePath);
+    assert.deepEqual(byMeta.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    const byLabel = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-worker-label",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.role": "service-worker",
+          "paseo.multi-repo.repo-alias": "svc-a",
+        },
+      }),
+      mockPaseo,
+    );
+    assert.ok(byLabel);
+    assert.equal(byLabel.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(byLabel.env.PASEO_MULTI_REPO_ALIAS, "svc-a");
+    assert.equal(byLabel.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    assert.deepEqual(byLabel.tools.map((tool) => tool.name), ["multi_repo_list"]);
+  });
+
+  await t.test("5. S8 超时预算与 MultiRepoIndex：慢 refresh 5s 时普通 Agent <200ms 透传、Worker fail-closed", async () => {
+    const slowIndex = new MultiRepoIndex();
+    const slowHandler = createAgentOpenBeforeHandler(slowIndex);
+    let refreshCalls = 0;
+
+    const slowPaseo = {
+      workspaces: {
+        ref(workspaceId: string) {
+          return {
+            id: workspaceId,
+            directory: null,
+            metadata: null,
+            async refresh() {
+              refreshCalls++;
+              await new Promise((r) => setTimeout(r, 5000));
+              return null;
+            },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    const tNormal = performance.now();
+    const normalRes = await slowHandler(
+      makeBaseOpenRequest({ workspaceId: "ws-slow-normal", cwd: "/tmp" }),
+      slowPaseo,
+    );
+    const normalMs = performance.now() - tNormal;
+    assert.equal(normalRes, undefined);
+    assert.ok(normalMs < 200, `普通 Agent 在慢 refresh 下应 <200ms 透传，实际 ${normalMs.toFixed(2)}ms`);
+
+    const tWorker = performance.now();
+    const workerRes = await slowHandler(
+      makeBaseOpenRequest({
+        workspaceId: "ws-slow-worker",
+        cwd: rootDir,
+        metadata: {
+          multiRepoRole: "service-worker",
+          multiRepoRepoAlias: "svc-a",
+          multiRepoWorktreePath: svcA.worktreePath,
+        },
+      }),
+      slowPaseo,
+    );
+    const workerMs = performance.now() - tWorker;
+    assert.ok(workerRes);
+    assert.ok(workerMs < 200, `Worker fail-closed 应 <200ms 返回，实际 ${workerMs.toFixed(2)}ms`);
+    assert.equal(workerRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(workerRes.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    assert.deepEqual(workerRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 预热索引命中后应 O(1) 返回且不再调用 refresh()
+    slowIndex.set("ws-indexed", meta);
+    const beforeIndexedCalls = refreshCalls;
+    const tIdx = performance.now();
+    const idxRes = await slowHandler(
+      makeBaseOpenRequest({ workspaceId: "ws-indexed", cwd: rootDir }),
+      slowPaseo,
+    );
+    const idxMs = performance.now() - tIdx;
+    assert.ok(idxRes);
+    assert.equal(refreshCalls, beforeIndexedCalls);
+    assert.equal(idxRes.env.PASEO_MULTI_REPO_ROLE, "lead");
+    assert.ok(idxMs < 50, `索引命中应极快返回，实际 ${idxMs.toFixed(2)}ms`);
+  });
+
+  await t.test("6. S8 探针: warmup 分页阻塞期间运行期新写入拓扑不被旧页覆盖", async () => {
+    const raceIndex = new MultiRepoIndex();
+    let releasePage!: () => void;
+    const pageGate = new Promise<void>((resolve) => {
+      releasePage = resolve;
+    });
+
+    const staleMeta: MultiRepoMeta = {
+      ...meta,
+      slug: "stale-ws",
+      repos: [],
+    };
+    const freshMeta: MultiRepoMeta = {
+      ...meta,
+      slug: "fresh-ws",
+      repos: [meta.repos[0]!, meta.repos[1]!],
+    };
+
+    const pagedPaseo = {
+      workspaces: {
+        async list() {
+          await pageGate;
+          return {
+            entries: [
+              { id: "ws-race-new", metadata: { multiRepo: staleMeta } },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    };
+
+    // 1. 启动预热并在分页处阻塞（此时 ws-race-new 尚未存在于索引中）
+    const warmupTask = raceIndex.warmupInBackground(pagedPaseo);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 2. 运行期写入包含新子仓的拓扑，再同步创建另一个未在旧页里的工作区
+    raceIndex.set("ws-race-new", freshMeta);
+    raceIndex.set("ws-runtime-only", freshMeta);
+
+    // 3. 释放返回旧快照的分页，验证运行期新拓扑均完好保留未被旧页覆盖或误删
+    releasePage();
+    await warmupTask;
+
+    assert.equal(raceIndex.isWarmed, true);
+    assert.equal(raceIndex.get("ws-race-new")?.repos.length, 2);
+    assert.equal(raceIndex.get("ws-race-new")?.slug, "fresh-ws");
+    assert.equal(raceIndex.get("ws-runtime-only")?.repos.length, 2);
+  });
+});

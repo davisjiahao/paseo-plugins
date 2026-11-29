@@ -1,0 +1,1578 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { PaseoWorkspaceCreateOptions } from "@getpaseo/client";
+import type { PluginHookWorkspace } from "@getpaseo/plugin/server";
+import {
+  AttachRepoInputSchema,
+  type AttachRepoInput,
+  type AttachRepoOutput,
+  type BranchList,
+  CreateRepoSpecSchema,
+  type CreateRepoSpec,
+  CreateWorkspaceInputSchema,
+  type CreateWorkspaceInput,
+  type CreateWorkspaceOutput,
+  DetachRepoInputSchema,
+  type DetachRepoInput,
+  type DetachRepoOutput,
+  ListMultiRepoWorkspacesInputSchema,
+  type ListMultiRepoWorkspacesInput,
+  type ListMultiRepoWorkspacesOutput,
+  type MultiRepoMeta,
+  MultiRepoMetaSchema,
+  type MultiRepoSettings,
+  type MultiRepoWorkspaceItem,
+  type PreArchiveCheck,
+  type RepoArchiveCheckItem,
+  type RepoBinding,
+  isSafePathSegment,
+} from "../shared/schema";
+import {
+  expandHomeDir,
+  isPathInside,
+  mapWithConcurrency,
+  resolveSafeWorkspaceDir,
+  resolveSafeWorktreeDir,
+  runGit,
+} from "./git-exec";
+import {
+  MultiRepoIndex,
+  defaultMultiRepoIndex,
+  emitWorkspaceTopologyChanged,
+} from "./multi-repo-index";
+
+export const MULTI_REPO_META_FILENAME = ".multi-repo.json";
+
+/**
+ * Provisioner 依赖的 Paseo 服务端 API 最小子集，兼容真实 `@getpaseo/client` 与单测 mock。
+ */
+export interface ProvisionerWorkspaceHandle {
+  readonly id: string;
+  readonly directory: string | null;
+  readonly metadata: Record<string, unknown> | null;
+  refresh?(options?: { requestId?: string }): Promise<{ metadata?: Record<string, unknown> | null } | null>;
+  setMetadata(patch: Record<string, unknown>): Promise<void>;
+}
+
+export interface ProvisionerWorkspaceListEntry {
+  readonly id: string;
+  readonly metadata?: Record<string, unknown> | null;
+}
+
+export interface ProvisionerPaseoApi {
+  readonly workspaces: {
+    create(options: PaseoWorkspaceCreateOptions): Promise<ProvisionerWorkspaceHandle>;
+    ref(workspace: string): ProvisionerWorkspaceHandle;
+    list?(options?: {
+      page?: { limit: number; cursor?: string };
+    }): Promise<{
+      entries: readonly ProvisionerWorkspaceListEntry[];
+      pageInfo?: { hasMore?: boolean; nextCursor?: string | null };
+    }>;
+  };
+}
+
+export interface ProvisionerMutationOptions {
+  baseDir?: string;
+  index?: MultiRepoIndex;
+  /** 可选宿主句柄，用于归档锁内复读最新权威 metadata */
+  paseo?: ProvisionerPaseoApi;
+}
+
+function formatErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * T2: 按 `workspaceId` 维护进程内异步互斥锁，串行化 `attachRepo`、`detachRepo` 与 `cleanupArchivedMultiRepo`，
+ * 防止并发读写 metadata、磁盘镜像与 Git worktree 时发生后写覆盖或状态背离。
+ */
+const workspaceLocks = new Map<string, Promise<void>>();
+
+export async function withWorkspaceLock<T>(
+  workspaceId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = workspaceLocks.get(workspaceId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(
+    () => gate,
+    () => gate,
+  );
+  workspaceLocks.set(workspaceId, tail);
+
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (workspaceLocks.get(workspaceId) === tail) {
+      workspaceLocks.delete(workspaceId);
+    }
+  }
+}
+
+async function realpathSafe(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await fs.realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * 归一化可能尚不存在的目标路径：沿祖先目录向上定位首个真实存在目录并解析 `realpath`，
+ * 消除 macOS `/var` -> `/private/var` 等软链接在缺失目录校验时的路径偏差。
+ */
+async function canonicalizePath(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await fs.realpath(resolved);
+  } catch {
+    const trailing: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      trailing.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realAncestor = await fs.realpath(current);
+        return path.join(realAncestor, ...trailing);
+      } catch {
+        // 继续向上查找存在祖先
+      }
+    }
+  }
+}
+
+/**
+ * 校验目标目录是否为合法 Git 仓库，并返回规范化后的真实仓库根目录。
+ */
+async function assertValidGitRepo(repoRootInput: string): Promise<string> {
+  const repoRoot = path.resolve(expandHomeDir(repoRootInput));
+  try {
+    const stat = await fs.stat(repoRoot);
+    if (!stat.isDirectory()) {
+      throw new Error(`路径不是目录: ${repoRoot}`);
+    }
+  } catch (err) {
+    throw new Error(`仓库目录不存在或不可访问 (${repoRoot}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  try {
+    await runGit(repoRoot, ["rev-parse", "--git-dir"]);
+  } catch (err) {
+    throw new Error(`路径不是合法 Git 仓库 (${repoRoot}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return repoRoot;
+}
+
+/**
+ * 解析 `git worktree list --porcelain` 输出中的所有规范化 worktree 路径集合（兼容缺失目录）。
+ */
+async function listRegisteredWorktreeRealpaths(repoRoot: string): Promise<Set<string>> {
+  const out = await runGit(repoRoot, ["worktree", "list", "--porcelain"]);
+  const paths = new Set<string>();
+  const blocks = out.trim().split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    for (const rawLine of block.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith("worktree ")) {
+        const wtPath = line.slice("worktree ".length).trim();
+        if (wtPath) {
+          paths.add(await canonicalizePath(wtPath));
+        }
+      }
+    }
+  }
+  return paths;
+}
+
+/**
+ * S2 + T3: 当目标 `worktreePath` 物理目录已缺失时，精准清理该单条 worktree 的 Git admin 注册目录：
+ * - 先校验 `git worktree list --porcelain` 确有该精确路径注册且非主仓根；
+ * - 再遍历 `<commonGitDir>/worktrees/<entry>`，仅当其 `gitdir` 文件指向 `<worktreePath>/.git` 时才删除该单条 admin 目录；
+ * - 绝不执行仓库级全局 `git worktree prune`，确保不误删源仓内其他暂时移走或无关的 worktree 注册。
+ */
+async function pruneSingleMissingWorktreeAdmin(repoRoot: string, worktreePath: string): Promise<void> {
+  const [registered, targetCanonical, repoRootCanonical] = await Promise.all([
+    listRegisteredWorktreeRealpaths(repoRoot),
+    canonicalizePath(worktreePath),
+    canonicalizePath(repoRoot),
+  ]);
+  if (targetCanonical === repoRootCanonical || !registered.has(targetCanonical)) {
+    return;
+  }
+
+  const commonDirRaw = (await runGit(repoRoot, ["rev-parse", "--git-common-dir"])).trim();
+  if (!commonDirRaw) return;
+  const commonGitDir = path.isAbsolute(commonDirRaw)
+    ? path.resolve(commonDirRaw)
+    : path.resolve(repoRoot, commonDirRaw);
+  const worktreesAdminDir = path.join(commonGitDir, "worktrees");
+
+  let entries: string[];
+  try {
+    entries = await fs.readdir(worktreesAdminDir);
+  } catch (err) {
+    if ((err as { code?: string }).code === "ENOENT") return;
+    throw err;
+  }
+
+  for (const entryName of entries) {
+    const entryDir = path.join(worktreesAdminDir, entryName);
+    const entryStat = await lstatOrNull(entryDir);
+    if (!entryStat || entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+      continue;
+    }
+
+    const gitdirFile = path.join(entryDir, "gitdir");
+    let rawGitdir = "";
+    try {
+      rawGitdir = (await fs.readFile(gitdirFile, "utf8")).trim();
+    } catch {
+      continue;
+    }
+    if (!rawGitdir) continue;
+
+    const resolvedGitdir = path.isAbsolute(rawGitdir)
+      ? path.resolve(rawGitdir)
+      : path.resolve(entryDir, rawGitdir);
+    if (path.basename(resolvedGitdir) !== ".git") continue;
+
+    const entryWtCanonical = await canonicalizePath(path.dirname(resolvedGitdir));
+    if (entryWtCanonical === targetCanonical) {
+      await fs.rm(entryDir, { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * 解析 `git worktree list --porcelain` 输出，返回 `branchName -> worktreePath` 占用映射。
+ * 仅记录挂载到 `refs/heads/<branch>` 的工作树，忽略 detached HEAD 与 bare 条目。
+ */
+export function parseWorktreePorcelain(porcelainOutput: string): Record<string, string> {
+  const occupied: Record<string, string> = {};
+  const blocks = porcelainOutput.trim().split(/\r?\n\r?\n/);
+
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    let worktreePath: string | null = null;
+    let branchRef: string | null = null;
+
+    for (const rawLine of block.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith("worktree ")) {
+        worktreePath = line.slice("worktree ".length).trim();
+      } else if (line.startsWith("branch ")) {
+        branchRef = line.slice("branch ".length).trim();
+      }
+    }
+
+    if (worktreePath && branchRef && branchRef.startsWith("refs/heads/")) {
+      const branchName = branchRef.slice("refs/heads/".length);
+      if (branchName && branchName !== "__proto__") {
+        Object.defineProperty(occupied, branchName, {
+          value: worktreePath,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+  }
+
+  return occupied;
+}
+
+/**
+ * 列出单个 Git 仓库的默认分支、本地分支、远端分支以及被 worktree 占用的分支映射。
+ */
+export async function listBranches(repoRootInput: string): Promise<BranchList> {
+  const repoRoot = await assertValidGitRepo(repoRootInput);
+
+  const [localRaw, remoteRaw, worktreeRaw, originHeadRaw, currentHeadRaw] = await Promise.all([
+    runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).catch(() => ""),
+    runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/remotes"]).catch(() => ""),
+    runGit(repoRoot, ["worktree", "list", "--porcelain"]),
+    runGit(repoRoot, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).catch(() => ""),
+    runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ""),
+  ]);
+
+  const localBranches = localRaw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const remoteBranches = remoteRaw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((name) => Boolean(name) && !name.endsWith("/HEAD"));
+
+  const occupiedByWorktrees = parseWorktreePorcelain(worktreeRaw);
+
+  let defaultBranch: string | null = null;
+  const originHead = originHeadRaw.trim();
+  if (originHead.startsWith("origin/")) {
+    defaultBranch = originHead.slice("origin/".length);
+  } else {
+    const currentHead = currentHeadRaw.trim();
+    if (currentHead && currentHead !== "HEAD") {
+      defaultBranch = currentHead;
+    } else if (localBranches.includes("main")) {
+      defaultBranch = "main";
+    } else if (localBranches.includes("master")) {
+      defaultBranch = "master";
+    } else if (localBranches.length > 0) {
+      defaultBranch = localBranches[0]!;
+    }
+  }
+
+  return {
+    defaultBranch,
+    localBranches,
+    remoteBranches,
+    occupiedByWorktrees,
+  };
+}
+
+/**
+ * 列出并安全解析宿主的全部（或指定 ID 集合的）多仓工作区元信息。
+ * 全量扫描时同步刷新内存索引 `MultiRepoIndex`。
+ */
+export async function listMultiRepoWorkspaces(
+  paseo: ProvisionerPaseoApi,
+  rawInput?: ListMultiRepoWorkspacesInput,
+  index: MultiRepoIndex = defaultMultiRepoIndex,
+): Promise<ListMultiRepoWorkspacesOutput> {
+  const input = ListMultiRepoWorkspacesInputSchema.parse(rawInput ?? {});
+  const filterSet = input.workspaceIds ? new Set(input.workspaceIds) : null;
+  if (filterSet && filterSet.size === 0) {
+    return { workspaces: [] };
+  }
+
+  if (typeof paseo.workspaces.list !== "function") {
+    throw new Error("当前宿主 Paseo API 不支持 workspaces.list()");
+  }
+
+  const scanStartRevision = index.currentRevision;
+  const workspaces: MultiRepoWorkspaceItem[] = [];
+  const seenIds = new Set<string>();
+  let cursor: string | undefined;
+
+  for (let page = 0; page < 50; page++) {
+    const result = await paseo.workspaces.list(
+      cursor ? { page: { limit: 100, cursor } } : undefined,
+    );
+    for (const entry of result.entries) {
+      if (seenIds.has(entry.id)) continue;
+      seenIds.add(entry.id);
+      if (filterSet && !filterSet.has(entry.id)) continue;
+      const parsed = MultiRepoMetaSchema.safeParse(entry.metadata?.multiRepo);
+      if (parsed.success) {
+        workspaces.push({
+          workspaceId: entry.id,
+          meta: parsed.data,
+        });
+      }
+    }
+    if (!result.pageInfo?.hasMore || !result.pageInfo.nextCursor) {
+      break;
+    }
+    cursor = result.pageInfo.nextCursor;
+  }
+
+  if (!filterSet) {
+    index.replaceFromScan(workspaces, scanStartRevision);
+  } else {
+    for (const item of workspaces) {
+      index.set(item.workspaceId, item.meta);
+    }
+  }
+
+  return { workspaces };
+}
+
+/**
+ * 解析并校验基础分支对应的 Git ref，依次匹配本地分支、显式 ref、origin 远端分支。
+ */
+async function resolveBaseRef(repoRoot: string, baseBranch: string): Promise<string> {
+  const candidates = [
+    `refs/heads/${baseBranch}`,
+    baseBranch,
+    `refs/remotes/origin/${baseBranch}`,
+    `refs/remotes/${baseBranch}`,
+  ];
+  for (const ref of candidates) {
+    try {
+      await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+      return ref;
+    } catch {
+      // 继续尝试下一个候选 ref
+    }
+  }
+  throw new Error(`仓库 (${repoRoot}) 中不存在基准分支或提交: ${baseBranch}`);
+}
+
+/**
+ * 判断本地分支 `refs/heads/<branch>` 是否已存在。
+ */
+async function localBranchExists(repoRoot: string, branch: string): Promise<boolean> {
+  try {
+    await runGit(repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * T2 + T3: 将 `.multi-repo.json` 镜像文件原子替换到聚合工作区根目录：
+ * - 先校验 `rootDir` 自身不是符号链接；
+ * - 使用同目录唯一临时文件 (`wx` 独占创建) 写完并关闭后再 `fs.rename` 原子替换；
+ * - 若已有 `.multi-repo.json` 被篡改为 symlink，`rename` 直接覆盖链接本身，绝不跟随向外部目标写入。
+ */
+export async function writeMetaMirrorFile(rootDir: string, meta: MultiRepoMeta): Promise<void> {
+  const rootStat = await fs.lstat(rootDir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`拒绝写入镜像：聚合工作区根目录不是合法物理目录 (${rootDir})`);
+  }
+
+  const mirrorPath = path.join(rootDir, MULTI_REPO_META_FILENAME);
+  const tmpPath = path.join(rootDir, `.multi-repo.json.tmp.${process.pid}.${crypto.randomUUID()}`);
+  const payload = `${JSON.stringify(meta, null, 2)}\n`;
+
+  try {
+    const fh = await fs.open(tmpPath, "wx", 0o644);
+    try {
+      await fh.writeFile(payload, "utf8");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await fs.rename(tmpPath, mirrorPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function lstatOrNull(targetPath: string): Promise<Awaited<ReturnType<typeof fs.lstat>> | null> {
+  try {
+    return await fs.lstat(targetPath);
+  } catch (err) {
+    if ((err as { code?: string }).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * T3: 校验单个子仓 worktree 的物理路径与 Git 注册所有权关系：
+ * 1. `alias` 合法且 `worktreePath` 词法落在 `meta.rootDir` 内；
+ * 2. 若目录存在：非 symlink、物理 `realpath` 严格落在 `realRootDir` 内；
+ * 3. 无论目录存在与否，均必须精确注册在 `repoRoot` 的 `git worktree list --porcelain` 中（绝不放行未注册缺失目录）。
+ */
+async function verifySingleRepoOwnership(
+  realRootDir: string,
+  metaRootDir: string,
+  repo: RepoBinding,
+): Promise<{ valid: boolean; reason?: string }> {
+  if (!isSafePathSegment(repo.alias)) {
+    return { valid: false, reason: `子仓别名非法 (${repo.alias})` };
+  }
+  if (!isPathInside(metaRootDir, repo.worktreePath)) {
+    return { valid: false, reason: `子仓路径超出聚合根目录边界 (${repo.worktreePath})` };
+  }
+
+  const wtLstat = await lstatOrNull(repo.worktreePath);
+  if (wtLstat && (wtLstat.isSymbolicLink() || !wtLstat.isDirectory())) {
+    return { valid: false, reason: `子仓路径是符号链接或非目录 (${repo.worktreePath})` };
+  }
+
+  const canonicalWt = wtLstat
+    ? await fs.realpath(repo.worktreePath)
+    : await canonicalizePath(repo.worktreePath);
+  if (!isPathInside(realRootDir, canonicalWt)) {
+    return { valid: false, reason: `子仓物理 realpath 越出工作区根目录 (${canonicalWt})` };
+  }
+
+  try {
+    const registered = await listRegisteredWorktreeRealpaths(repo.repoRoot);
+    const realRepoRoot = await canonicalizePath(repo.repoRoot);
+    if (!registered.has(canonicalWt) || canonicalWt === realRepoRoot) {
+      return {
+        valid: false,
+        reason: wtLstat
+          ? `子仓目录未注册在源仓库 (${repo.repoRoot}) 的 worktree 列表中`
+          : `缺失的子仓目录未注册在源仓库 (${repo.repoRoot}) 的 worktree 列表中`,
+      };
+    }
+  } catch (err) {
+    return {
+      valid: false,
+      reason: `无法核验源仓库 worktree 注册表 (${repo.repoRoot}): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  return { valid: true };
+}
+
+export interface WorkspaceOwnershipResult {
+  realRootDir: string;
+}
+
+/**
+ * T3: 校验多仓工作区物理路径、宿主 `workspace.directory`、`baseDir` 与全部子仓所有权：
+ * - `lstat(rootDir)` 不得为符号链接且必须是目录；
+ * - `realpath(rootDir) === realpath(workspace.directory)`（若宿主记录提供 directory/cwd）；
+ * - 若提供 `baseDir`，`realpath(rootDir)` 必须严格位于 `realpath(baseDir)` 内；
+ * - 每个 `repo.worktreePath` 的 `realpath` 必须严格位于 `realpath(rootDir)` 内且存在于 `git worktree list --porcelain` 中。
+ */
+export async function verifyWorkspaceOwnership(
+  workspace: { readonly directory?: string | null; readonly cwd?: string },
+  meta: MultiRepoMeta,
+  baseDir?: string,
+): Promise<WorkspaceOwnershipResult> {
+  if (!isSafePathSegment(meta.slug)) {
+    throw new Error(`工作区 slug 非法 (${meta.slug})`);
+  }
+
+  const rootLstat = await lstatOrNull(meta.rootDir);
+  if (!rootLstat || rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    throw new Error(`所有权校验失败：工作区根目录不存在或为符号链接 (${meta.rootDir})`);
+  }
+
+  const realRootDir = await fs.realpath(meta.rootDir);
+
+  if (baseDir !== undefined) {
+    const resolvedBase = expandHomeDir(baseDir);
+    const realBase = await realpathSafe(resolvedBase);
+    if (!isPathInside(realBase, realRootDir)) {
+      throw new Error(`所有权校验失败：工作区目录 (${realRootDir}) 不在配置根目录 (${realBase}) 内`);
+    }
+  }
+
+  const workspaceDir = "directory" in workspace ? workspace.directory : workspace.cwd;
+  if (workspaceDir === null) {
+    throw new Error("所有权校验失败：宿主工作区缺少 directory 绑定");
+  }
+  if (typeof workspaceDir === "string") {
+    const realWsDir = await realpathSafe(workspaceDir);
+    if (realWsDir !== realRootDir) {
+      throw new Error(
+        `所有权校验失败：meta.rootDir (${realRootDir}) 与宿主工作区目录 (${realWsDir}) 不一致`,
+      );
+    }
+  }
+
+  for (const repo of meta.repos) {
+    const repoCheck = await verifySingleRepoOwnership(realRootDir, meta.rootDir, repo);
+    if (!repoCheck.valid) {
+      throw new Error(`所有权校验失败 (${repo.alias}): ${repoCheck.reason}`);
+    }
+  }
+
+  return { realRootDir };
+}
+
+interface WorktreeAttempt {
+  repoRoot: string;
+  worktreePath: string;
+  branch: string;
+  createdNewBranch: boolean;
+  baseCommitSha: string | null;
+}
+
+/**
+ * S2: 在主仓库下为子仓挂载 worktree，并在调用 `git worktree add` 前记录尝试项与基准提交 SHA，
+ * 以便 `post-checkout` 失败或后续仓失败时能完整清理失败仓自身与新建分支。
+ */
+async function createSingleWorktree(
+  repoRoot: string,
+  worktreePath: string,
+  spec: CreateRepoSpec,
+  onAttempt?: (attempt: WorktreeAttempt) => void,
+): Promise<WorktreeAttempt> {
+  if (await pathExists(worktreePath)) {
+    throw new Error(`目标 worktree 目录已存在: ${worktreePath}`);
+  }
+
+  const branchInfo = await listBranches(repoRoot);
+  const existingHolder = Object.hasOwn(branchInfo.occupiedByWorktrees, spec.branch)
+    ? branchInfo.occupiedByWorktrees[spec.branch]
+    : undefined;
+  if (existingHolder) {
+    throw new Error(`分支 "${spec.branch}" 已被现有 worktree 占用 (${existingHolder})`);
+  }
+
+  const existsLocally = await localBranchExists(repoRoot, spec.branch);
+  if (existsLocally) {
+    const attempt: WorktreeAttempt = {
+      repoRoot,
+      worktreePath,
+      branch: spec.branch,
+      createdNewBranch: false,
+      baseCommitSha: null,
+    };
+    onAttempt?.(attempt);
+    await runGit(repoRoot, ["worktree", "add", worktreePath, spec.branch]);
+    return attempt;
+  }
+
+  const baseRef = await resolveBaseRef(repoRoot, spec.baseBranch);
+  const baseCommitSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
+  const attempt: WorktreeAttempt = {
+    repoRoot,
+    worktreePath,
+    branch: spec.branch,
+    createdNewBranch: true,
+    baseCommitSha,
+  };
+  onAttempt?.(attempt);
+  await runGit(repoRoot, ["worktree", "add", "-b", spec.branch, worktreePath, baseRef]);
+  return attempt;
+}
+
+/**
+ * S2 + T1: 逆序回滚本次事务已尝试的全部 worktree（含在 `post-checkout` 等阶段失败但已由 Git 注册的仓）：
+ * - 目录存在时执行 `git worktree remove --force`，若目录已缺失则精准清理该单条 admin 注册（严禁运行全局 `git worktree prune`）；
+ * - 若是本次事务新建的本地分支且当前 ref 仍指向 `baseCommitSha` 且未被其他 worktree 占用，执行 `git branch -D -- <branch>` 回收；
+ * - 仅当 `rootDir` 为本次事务独占认领且内容清空后，通过 `fs.rmdir(rootDir)` 移除空目录（绝不误删并发工作区）。
+ */
+async function rollbackWorktrees(
+  attempts: ReadonlyArray<WorktreeAttempt>,
+  rootDir: string,
+  claimedRootDir: boolean,
+  wroteMirrorFile: boolean,
+): Promise<void> {
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const item = attempts[i]!;
+    const realWtTarget = await canonicalizePath(item.worktreePath);
+    const registeredBefore = await listRegisteredWorktreeRealpaths(item.repoRoot).catch(
+      () => new Set<string>(),
+    );
+    const existsOnDisk = await pathExists(item.worktreePath);
+    const wasRegisteredOrCreated = registeredBefore.has(realWtTarget) || existsOnDisk;
+
+    if (wasRegisteredOrCreated) {
+      if (existsOnDisk) {
+        await runGit(item.repoRoot, ["worktree", "remove", "--force", item.worktreePath]).catch((err) => {
+          console.warn(`[paseo-multi-repo] 回滚移除 worktree 失败 (${item.worktreePath}):`, err);
+        });
+        if (claimedRootDir && isPathInside(rootDir, item.worktreePath) && (await pathExists(item.worktreePath))) {
+          await fs.rm(item.worktreePath, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+      if (!(await pathExists(item.worktreePath))) {
+        await pruneSingleMissingWorktreeAdmin(item.repoRoot, item.worktreePath).catch((err) => {
+          console.warn(`[paseo-multi-repo] 回滚精准清理 worktree admin 注册失败 (${item.worktreePath}):`, err);
+        });
+      }
+    }
+
+    if (item.createdNewBranch && item.baseCommitSha && wasRegisteredOrCreated) {
+      try {
+        const stillExists = await localBranchExists(item.repoRoot, item.branch);
+        if (stillExists) {
+          const porcelain = await runGit(item.repoRoot, ["worktree", "list", "--porcelain"]).catch(() => "");
+          const occupiedNow = parseWorktreePorcelain(porcelain);
+          if (!Object.hasOwn(occupiedNow, item.branch)) {
+            const currentSha = (
+              await runGit(item.repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${item.branch}`])
+            ).trim();
+            if (currentSha === item.baseCommitSha) {
+              await runGit(item.repoRoot, ["branch", "-D", "--", item.branch]);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn(`[paseo-multi-repo] 回滚清理新建分支失败 (${item.branch}):`, err);
+      }
+    }
+  }
+
+  if (claimedRootDir) {
+    if (wroteMirrorFile) {
+      const mirrorPath = path.join(rootDir, MULTI_REPO_META_FILENAME);
+      const mirrorLstat = await lstatOrNull(mirrorPath).catch(() => null);
+      if (mirrorLstat && !mirrorLstat.isSymbolicLink()) {
+        await fs.unlink(mirrorPath).catch(() => {});
+      }
+    }
+    await fs.rmdir(rootDir).catch((err) => {
+      console.warn(`[paseo-multi-repo] 回滚清理聚合目录失败 (${rootDir}):`, err);
+    });
+  }
+}
+
+/**
+ * 事务型创建多仓聚合工作区：
+ * 1. 校验 slug/alias 唯一性与安全性，核验所有 repoRoot 与路径安全性；
+ * 2. 仅对 `baseDir` 做 `recursive` 创建，随后用非递归独占 `fs.mkdir(rootDir)` 认领目录（`EEXIST` 直接拒绝）；
+ * 3. 逐仓创建 sibling worktree（记录 `WorktreeAttempt`），写入原子镜像并注册 Paseo Workspace；
+ * 4. 任一步失败时完整逆序回滚全部已尝试仓（含失败仓自身与新建分支），并仅在目录清空后删除独占认领的 `rootDir`；
+ * 5. 成功后同步更新 `MultiRepoIndex` 并广播拓扑变更事件。
+ */
+export async function createMultiRepoWorkspace(
+  paseo: ProvisionerPaseoApi,
+  settings: MultiRepoSettings,
+  rawInput: CreateWorkspaceInput,
+  index: MultiRepoIndex = defaultMultiRepoIndex,
+): Promise<CreateWorkspaceOutput> {
+  const input = CreateWorkspaceInputSchema.parse(rawInput);
+
+  const seenAliases = new Set<string>();
+  for (const repo of input.repos) {
+    const key = repo.alias.trim().toLowerCase();
+    if (seenAliases.has(key)) {
+      throw new Error(`子仓别名重复（忽略大小写）: ${repo.alias}`);
+    }
+    seenAliases.add(key);
+  }
+
+  const baseDir = expandHomeDir(settings.workspaceBaseDir);
+  const rootDir = resolveSafeWorkspaceDir(settings.workspaceBaseDir, input.slug);
+
+  const preparedRepos: Array<{
+    spec: CreateRepoSpec;
+    repoRoot: string;
+    worktreePath: string;
+  }> = [];
+
+  for (const spec of input.repos) {
+    const repoRoot = await assertValidGitRepo(spec.repoRoot);
+    const worktreePath = resolveSafeWorktreeDir(rootDir, spec.alias);
+    preparedRepos.push({ spec, repoRoot, worktreePath });
+  }
+
+  await fs.mkdir(baseDir, { recursive: true });
+  try {
+    // T1: 非递归独占创建 rootDir，避免双并发同 slug 请求同时通过存在性检查并互相删除现场
+    await fs.mkdir(rootDir);
+  } catch (err) {
+    if ((err as { code?: string }).code === "EEXIST") {
+      throw new Error(`工作区目录已存在，拒绝覆盖: ${rootDir}`);
+    }
+    throw err;
+  }
+
+  const claimedRootDir = true;
+  const attempts: WorktreeAttempt[] = [];
+  const bindings: RepoBinding[] = [];
+  let wroteMirrorFile = false;
+
+  try {
+    for (const item of preparedRepos) {
+      await createSingleWorktree(item.repoRoot, item.worktreePath, item.spec, (attempt) => {
+        attempts.push(attempt);
+      });
+      bindings.push({
+        id: crypto.randomUUID(),
+        projectId: item.spec.projectId,
+        alias: item.spec.alias,
+        repoRoot: item.repoRoot,
+        worktreePath: item.worktreePath,
+        baseBranch: item.spec.baseBranch,
+        branch: item.spec.branch,
+      });
+    }
+
+    const meta: MultiRepoMeta = MultiRepoMetaSchema.parse({
+      version: 1,
+      kind: "multi-repo",
+      slug: input.slug,
+      rootDir,
+      ...(input.setId ? { setId: input.setId } : {}),
+      repos: bindings,
+      reviewedHashes: {},
+    });
+
+    await writeMetaMirrorFile(rootDir, meta);
+    wroteMirrorFile = true;
+
+    const createOptions: PaseoWorkspaceCreateOptions = {
+      title: input.title,
+      source: {
+        kind: "directory",
+        path: rootDir,
+      },
+      metadata: {
+        multiRepo: meta,
+      },
+      ...(input.initialAgent
+        ? {
+            agent: {
+              config: {
+                provider: input.initialAgent.provider,
+                ...(input.initialAgent.modeId ? { modeId: input.initialAgent.modeId } : {}),
+                ...(input.initialAgent.thinkingOptionId
+                  ? { thinkingOptionId: input.initialAgent.thinkingOptionId }
+                  : {}),
+                ...(input.initialAgent.options ? { options: input.initialAgent.options } : {}),
+              },
+              cwd: rootDir,
+              ...(input.initialAgent.title !== undefined ? { title: input.initialAgent.title } : {}),
+              ...(input.initialAgent.prompt ? { prompt: input.initialAgent.prompt } : {}),
+            },
+          }
+        : {}),
+    };
+
+    const handle = await paseo.workspaces.create(createOptions);
+
+    const persistedMeta = handle.metadata?.multiRepo;
+    if (!persistedMeta) {
+      await handle.setMetadata({ multiRepo: meta });
+    }
+
+    index.set(handle.id, meta);
+    emitWorkspaceTopologyChanged(handle.id);
+
+    return {
+      workspaceId: handle.id,
+      meta,
+    };
+  } catch (err) {
+    await rollbackWorktrees(attempts, rootDir, claimedRootDir, wroteMirrorFile);
+    throw err;
+  }
+}
+
+/**
+ * 读取并校验已有 Paseo 工作区上的 `metadata.multiRepo`。
+ */
+export async function readWorkspaceMultiRepoMeta(
+  paseo: ProvisionerPaseoApi,
+  workspaceId: string,
+): Promise<{ handle: ProvisionerWorkspaceHandle; meta: MultiRepoMeta }> {
+  const handle = paseo.workspaces.ref(workspaceId);
+  const refreshed = handle.refresh ? await handle.refresh().catch(() => null) : null;
+  const rawMetadata = refreshed?.metadata ?? handle.metadata;
+  const parsed = MultiRepoMetaSchema.safeParse(rawMetadata?.multiRepo);
+  if (!parsed.success) {
+    throw new Error(`工作区 (${workspaceId}) 不是有效的多仓工作区或缺少 multiRepo 元数据`);
+  }
+  return { handle, meta: parsed.data };
+}
+
+const IGNORED_CACHE_DIR_PREFIXES = [
+  "node_modules/",
+  ".git/",
+  ".next/",
+  ".cache/",
+  "dist/",
+  "build/",
+  "target/",
+];
+
+/**
+ * 判断 ignored 文件路径是否命中用户独有敏感文件模式（`.env*` / `*.local` / `*.key` / `*.pem` / `*.secret`）。
+ */
+function isSensitiveIgnoredPath(filePath: string): boolean {
+  const trimmed = filePath.replace(/[/\\]+$/, "");
+  const base = path.posix.basename(trimmed.replace(/\\/g, "/")).toLowerCase();
+  if (!base) return false;
+  if (base.startsWith(".env")) return true;
+  return (
+    base.endsWith(".local") ||
+    base.endsWith(".key") ||
+    base.endsWith(".pem") ||
+    base.endsWith(".secret")
+  );
+}
+
+/**
+ * S3: 从 `git ls-files --others --ignored --exclude-standard -z` 输出中提取命中敏感模式的文件路径，
+ * 跳过常见可重建大缓存目录（如 `node_modules/`、`dist/` 等），避免被整体忽略目录（如 `private/`）折叠漏检 `private/.env.local`。
+ */
+function findSensitiveIgnoredFiles(lsFilesOutput: string): string[] {
+  if (!lsFilesOutput) return [];
+  const matches: string[] = [];
+  for (const rawEntry of lsFilesOutput.split("\0")) {
+    if (!rawEntry) continue;
+    const normalized = rawEntry.replace(/\\/g, "/").replace(/^\.\//, "");
+    const lower = normalized.toLowerCase();
+    if (
+      IGNORED_CACHE_DIR_PREFIXES.some((prefix) => lower.startsWith(prefix)) ||
+      lower.includes("/node_modules/") ||
+      lower.includes("/.git/")
+    ) {
+      continue;
+    }
+    if (isSensitiveIgnoredPath(normalized)) {
+      matches.push(normalized);
+    }
+  }
+  return matches;
+}
+
+/**
+ * 解析 `git status --porcelain=v1 -z -uall [--ignored=matching]` 输出，
+ * 统计 dirty（已跟踪变更/冲突）、untracked 以及敏感 ignored 文件数。
+ */
+export function parsePorcelainStatusZ(statusOutput: string): {
+  dirtyCount: number;
+  untrackedCount: number;
+  sensitiveIgnoredFiles: string[];
+} {
+  if (!statusOutput) {
+    return { dirtyCount: 0, untrackedCount: 0, sensitiveIgnoredFiles: [] };
+  }
+  const tokens = statusOutput.split("\0");
+  let dirtyCount = 0;
+  let untrackedCount = 0;
+  const sensitiveIgnoredFiles: string[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i]!;
+    if (!entry) continue;
+    const x = entry[0] ?? " ";
+    const y = entry[1] ?? " ";
+    const filePath = entry.slice(3);
+
+    if (x === "?" && y === "?") {
+      untrackedCount++;
+    } else if (x === "!" && y === "!") {
+      if (isSensitiveIgnoredPath(filePath)) {
+        sensitiveIgnoredFiles.push(filePath);
+      }
+    } else {
+      dirtyCount++;
+    }
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      // 重命名/复制记录在 -z 下额外占用一个 NUL 字段存放原路径
+      i++;
+    }
+  }
+
+  return { dirtyCount, untrackedCount, sensitiveIgnoredFiles };
+}
+
+async function hasHeadCommitInWorktree(worktreePath: string): Promise<boolean> {
+  try {
+    await runGit(worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 计算当前 worktree 相对于 upstream 或基准分支的未推送/未合入提交数。
+ * 当仓库有提交但 upstream 与 baseBranch 均不可解析时，标记 `unpushedUnknown = true`（fail-closed）。
+ */
+async function countUnpushedCommits(
+  worktreePath: string,
+  baseBranch: string,
+  hasHead: boolean,
+): Promise<{ unpushedCount: number; unpushedUnknown: boolean; warning?: string }> {
+  if (!hasHead) {
+    return { unpushedCount: 0, unpushedUnknown: false };
+  }
+
+  try {
+    const out = await runGit(worktreePath, ["rev-list", "--count", "@{u}..HEAD"]);
+    return { unpushedCount: Number.parseInt(out.trim(), 10) || 0, unpushedUnknown: false };
+  } catch {
+    const candidates = [
+      `refs/remotes/origin/${baseBranch}`,
+      `refs/heads/${baseBranch}`,
+      baseBranch,
+    ];
+    for (const ref of candidates) {
+      try {
+        await runGit(worktreePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+        const out = await runGit(worktreePath, ["rev-list", "--count", `${ref}..HEAD`]);
+        return { unpushedCount: Number.parseInt(out.trim(), 10) || 0, unpushedUnknown: false };
+      } catch {
+        // 尝试下一个候选基线
+      }
+    }
+    return {
+      unpushedCount: 0,
+      unpushedUnknown: true,
+      warning: `未配置 upstream 且无法解析基准分支 ${baseBranch}，未推送状态未知（保留现场）`,
+    };
+  }
+}
+
+/**
+ * S3: 统一归档安全判定（供 `preArchiveCheck` 与 `cleanupArchivedMultiRepo` 复用）：
+ * 覆盖 dirty、untracked、未推送提交、upstream/base 未知（fail-closed）、
+ * detached HEAD 不可达提交、已初始化 submodule 以及 `.env*`/`*.local`/`*.key`/`*.pem`/`*.secret` 等敏感 ignored 文件。
+ */
+export async function evaluateRepoArchiveSafety(repo: RepoBinding): Promise<RepoArchiveCheckItem> {
+  if (!(await pathExists(repo.worktreePath))) {
+    return {
+      repoId: repo.id,
+      alias: repo.alias,
+      worktreePath: repo.worktreePath,
+      branch: repo.branch,
+      dirtyCount: 0,
+      untrackedCount: 0,
+      unpushedCount: 0,
+      unpushedUnknown: false,
+      detachedHead: false,
+      unreachableCommit: false,
+      submoduleInitialized: false,
+      sensitiveIgnoredCount: 0,
+      safeToRemove: true,
+      warning: "worktree 目录已不存在，归档时将仅清理 Git 元数据",
+    };
+  }
+
+  const hasHead = await hasHeadCommitInWorktree(repo.worktreePath);
+  const [statusOut, lsFilesOut, unpushed, headSymRef, submoduleOut] = await Promise.all([
+    runGit(repo.worktreePath, ["status", "--porcelain=v1", "-z", "-uall"]),
+    runGit(repo.worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).catch(
+      () => null,
+    ),
+    countUnpushedCommits(repo.worktreePath, repo.baseBranch, hasHead),
+    hasHead
+      ? runGit(repo.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+          .then((s) => s.trim())
+          .catch(() => null)
+      : Promise.resolve("__UNBORN__"),
+    runGit(repo.worktreePath, ["submodule", "status", "--recursive"]).catch(() => null),
+  ]);
+
+  const { dirtyCount, untrackedCount } = parsePorcelainStatusZ(statusOut);
+  const ignoredScanFailed = lsFilesOut === null;
+  const sensitiveIgnoredFiles = lsFilesOut !== null ? findSensitiveIgnoredFiles(lsFilesOut) : [];
+  const sensitiveIgnoredCount = sensitiveIgnoredFiles.length;
+
+  const detachedHead = hasHead && headSymRef === null;
+  let unreachableCommit = false;
+  if (detachedHead) {
+    try {
+      const refsContainingHead = (
+        await runGit(repo.worktreePath, [
+          "for-each-ref",
+          "--contains",
+          "HEAD",
+          "--count=1",
+          "refs/heads",
+          "refs/remotes",
+          "refs/tags",
+        ])
+      ).trim();
+      unreachableCommit = refsContainingHead.length === 0;
+    } catch {
+      unreachableCommit = true;
+    }
+  }
+
+  let submoduleInitialized = false;
+  if (submoduleOut === null) {
+    // 无法确认 submodule 状态时 fail-closed 保留现场
+    submoduleInitialized = true;
+  } else {
+    const lines = submoduleOut
+      .split(/\r?\n/)
+      .map((line) => line.replace(/\r$/, ""))
+      .filter((line) => line.trim().length > 0);
+    submoduleInitialized = lines.some((line) => !line.startsWith("-"));
+  }
+
+  const reasons: string[] = [];
+  if (dirtyCount > 0 || untrackedCount > 0) {
+    reasons.push(`存在未提交改动 (dirty=${dirtyCount}, untracked=${untrackedCount})`);
+  }
+  if (unpushed.unpushedCount > 0) {
+    reasons.push(`存在 ${unpushed.unpushedCount} 个未推送提交`);
+  }
+  if (unpushed.unpushedUnknown && unpushed.warning) {
+    reasons.push(unpushed.warning);
+  }
+  if (unreachableCommit) {
+    reasons.push("处于 detached HEAD 且当前提交不可从任何分支/标签到达，移除将丢失提交");
+  }
+  if (submoduleInitialized) {
+    reasons.push("存在已初始化的 Git submodule，禁止自动删除");
+  }
+  if (ignoredScanFailed) {
+    reasons.push("无法枚举 ignored 文件（git ls-files 执行失败，fail-closed 保留现场）");
+  }
+  if (sensitiveIgnoredCount > 0) {
+    reasons.push(
+      `存在 ${sensitiveIgnoredCount} 个敏感 ignored 本地文件 (${sensitiveIgnoredFiles.slice(0, 3).join(", ")})`,
+    );
+  }
+
+  const safeToRemove =
+    dirtyCount === 0 &&
+    untrackedCount === 0 &&
+    unpushed.unpushedCount === 0 &&
+    !unpushed.unpushedUnknown &&
+    !unreachableCommit &&
+    !submoduleInitialized &&
+    !ignoredScanFailed &&
+    sensitiveIgnoredCount === 0;
+
+  return {
+    repoId: repo.id,
+    alias: repo.alias,
+    worktreePath: repo.worktreePath,
+    branch: repo.branch,
+    dirtyCount,
+    untrackedCount,
+    unpushedCount: unpushed.unpushedCount,
+    unpushedUnknown: unpushed.unpushedUnknown,
+    detachedHead,
+    unreachableCommit,
+    submoduleInitialized,
+    sensitiveIgnoredCount,
+    safeToRemove,
+    ...(reasons.length > 0 ? { warning: reasons.join("；") } : {}),
+  };
+}
+
+/**
+ * 运行期向已有多仓工作区动态追加一个兄弟仓 worktree，同步更新 metadata、`.multi-repo.json` 与 `MultiRepoIndex`。
+ * T2 + T3: 通过 `withWorkspaceLock` 串行化并复读权威元数据，持久化失败时回滚 worktree/branch/metadata。
+ */
+export async function attachRepo(
+  paseo: ProvisionerPaseoApi,
+  rawInput: AttachRepoInput,
+  opts: ProvisionerMutationOptions = {},
+): Promise<AttachRepoOutput> {
+  const input = AttachRepoInputSchema.parse(rawInput);
+  const spec = CreateRepoSpecSchema.parse(input.repo);
+  const index = opts.index ?? defaultMultiRepoIndex;
+
+  return withWorkspaceLock(input.workspaceId, async () => {
+    const { handle, meta } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId);
+    await verifyWorkspaceOwnership(handle, meta, opts.baseDir);
+
+    const duplicateAlias = meta.repos.some(
+      (item) => item.alias.toLowerCase() === spec.alias.toLowerCase(),
+    );
+    if (duplicateAlias) {
+      throw new Error(`工作区已存在别名 "${spec.alias}"`);
+    }
+
+    const repoRoot = await assertValidGitRepo(spec.repoRoot);
+    const worktreePath = resolveSafeWorktreeDir(meta.rootDir, spec.alias);
+
+    const attempts: WorktreeAttempt[] = [];
+    try {
+      await createSingleWorktree(repoRoot, worktreePath, spec, (attempt) => {
+        attempts.push(attempt);
+      });
+    } catch (err) {
+      await rollbackWorktrees(attempts, meta.rootDir, false, false);
+      throw err;
+    }
+
+    const added: RepoBinding = {
+      id: crypto.randomUUID(),
+      projectId: spec.projectId,
+      alias: spec.alias,
+      repoRoot,
+      worktreePath,
+      baseBranch: spec.baseBranch,
+      branch: spec.branch,
+    };
+
+    const nextMeta: MultiRepoMeta = {
+      ...meta,
+      repos: [...meta.repos, added],
+    };
+
+    let metadataCommitted = false;
+    try {
+      await handle.setMetadata({ multiRepo: nextMeta });
+      metadataCommitted = true;
+      await writeMetaMirrorFile(meta.rootDir, nextMeta);
+    } catch (err) {
+      if (metadataCommitted) {
+        try {
+          await handle.setMetadata({ multiRepo: meta });
+        } catch (rollbackErr) {
+          // T2: 补偿写 metadata 也失败时，严禁删除新建 Git worktree，保持远端绑定与 Git 现场一致
+          throw new Error(
+            `attachRepo 写入镜像失败 (${formatErrorMessage(err)})，且回滚远端 metadata 补偿失败 (${formatErrorMessage(rollbackErr)})；为保持状态一致已保留新建 Git worktree (${worktreePath})`,
+          );
+        }
+      }
+      await rollbackWorktrees(attempts, meta.rootDir, false, false);
+      await writeMetaMirrorFile(meta.rootDir, meta).catch(() => {});
+      throw err;
+    }
+
+    index.set(input.workspaceId, nextMeta);
+    emitWorkspaceTopologyChanged(input.workspaceId);
+
+    return {
+      workspaceId: input.workspaceId,
+      added,
+      meta: nextMeta,
+    };
+  });
+}
+
+/**
+ * 运行期从多仓工作区移除一个子仓 worktree；默认先校验工作区是否干净，非 force 拒绝移除脏仓。
+ * T2 + T3: 先提交持久层（失败无副作用），再移除 Git worktree（失败回滚 metadata 与镜像），保证持久层与 Git 一致。
+ */
+export async function detachRepo(
+  paseo: ProvisionerPaseoApi,
+  rawInput: DetachRepoInput,
+  opts: ProvisionerMutationOptions = {},
+): Promise<DetachRepoOutput> {
+  const input = DetachRepoInputSchema.parse(rawInput);
+  const index = opts.index ?? defaultMultiRepoIndex;
+
+  return withWorkspaceLock(input.workspaceId, async () => {
+    const { handle, meta } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId);
+    await verifyWorkspaceOwnership(handle, meta, opts.baseDir);
+
+    const target = meta.repos.find((item) => item.id === input.repoId);
+    if (!target) {
+      throw new Error(`未在工作区 (${input.workspaceId}) 中找到子仓 ${input.repoId}`);
+    }
+
+    const wtExists = await pathExists(target.worktreePath);
+    if (wtExists && !input.force) {
+      const statusOut = await runGit(target.worktreePath, ["status", "--porcelain=v1", "-z", "-uall"]);
+      const { dirtyCount, untrackedCount } = parsePorcelainStatusZ(statusOut);
+      if (dirtyCount > 0 || untrackedCount > 0) {
+        throw new Error(
+          `子仓 "${target.alias}" 存在未提交改动 (dirty=${dirtyCount}, untracked=${untrackedCount})，非 force 模式下拒绝移除`,
+        );
+      }
+    }
+
+    const nextMeta: MultiRepoMeta = {
+      ...meta,
+      repos: meta.repos.filter((item) => item.id !== input.repoId),
+    };
+
+    await handle.setMetadata({ multiRepo: nextMeta });
+    try {
+      await writeMetaMirrorFile(meta.rootDir, nextMeta);
+    } catch (err) {
+      try {
+        await handle.setMetadata({ multiRepo: meta });
+      } catch (rollbackErr) {
+        throw new Error(
+          `detachRepo 写入镜像失败 (${formatErrorMessage(err)})，且回滚远端 metadata 失败 (${formatErrorMessage(rollbackErr)})；工作区元数据可能不一致`,
+        );
+      }
+      throw err;
+    }
+
+    if (wtExists) {
+      const removeArgs = input.force
+        ? ["worktree", "remove", "--force", target.worktreePath]
+        : ["worktree", "remove", target.worktreePath];
+      try {
+        await runGit(target.repoRoot, removeArgs);
+      } catch (err) {
+        const rollbackErrors: string[] = [];
+        try {
+          await handle.setMetadata({ multiRepo: meta });
+        } catch (rollbackErr) {
+          rollbackErrors.push(`metadata 回滚失败: ${formatErrorMessage(rollbackErr)}`);
+        }
+        try {
+          await writeMetaMirrorFile(meta.rootDir, meta);
+        } catch (mirrorErr) {
+          rollbackErrors.push(`镜像回滚失败: ${formatErrorMessage(mirrorErr)}`);
+        }
+        if (rollbackErrors.length > 0) {
+          throw new Error(
+            `detachRepo 移除 Git worktree 失败 (${formatErrorMessage(err)})，且持久化补偿恢复失败 (${rollbackErrors.join("；")})；工作区元数据与 Git 状态可能不一致`,
+          );
+        }
+        throw err;
+      }
+    } else {
+      await pruneSingleMissingWorktreeAdmin(target.repoRoot, target.worktreePath).catch(() => {});
+    }
+
+    index.set(input.workspaceId, nextMeta);
+    emitWorkspaceTopologyChanged(input.workspaceId);
+
+    return {
+      workspaceId: input.workspaceId,
+      removedRepoId: input.repoId,
+      meta: nextMeta,
+    };
+  });
+}
+
+/**
+ * 归档前逐仓扫描所有权与完整安全判定，返回每仓是否可安全移除。
+ */
+export async function preArchiveCheck(
+  paseo: ProvisionerPaseoApi,
+  workspaceId: string,
+  opts: { baseDir?: string } = {},
+): Promise<PreArchiveCheck> {
+  const { handle, meta } = await readWorkspaceMultiRepoMeta(paseo, workspaceId);
+
+  let rootOwnershipError: string | null = null;
+  let realRootDir = "";
+  try {
+    const owned = await verifyWorkspaceOwnership(handle, { ...meta, repos: [] }, opts.baseDir);
+    realRootDir = owned.realRootDir;
+  } catch (err) {
+    rootOwnershipError = err instanceof Error ? err.message : String(err);
+  }
+
+  const repos = await mapWithConcurrency(meta.repos, 4, async (repo): Promise<RepoArchiveCheckItem> => {
+    if (rootOwnershipError) {
+      return {
+        repoId: repo.id,
+        alias: repo.alias,
+        worktreePath: repo.worktreePath,
+        branch: repo.branch,
+        dirtyCount: 0,
+        untrackedCount: 0,
+        unpushedCount: 0,
+        ownershipValid: false,
+        safeToRemove: false,
+        warning: rootOwnershipError,
+      };
+    }
+
+    const repoOwnership = await verifySingleRepoOwnership(realRootDir, meta.rootDir, repo);
+    if (!repoOwnership.valid) {
+      return {
+        repoId: repo.id,
+        alias: repo.alias,
+        worktreePath: repo.worktreePath,
+        branch: repo.branch,
+        dirtyCount: 0,
+        untrackedCount: 0,
+        unpushedCount: 0,
+        ownershipValid: false,
+        safeToRemove: false,
+        warning: repoOwnership.reason ?? "子仓路径所有权校验失败",
+      };
+    }
+
+    const safety = await evaluateRepoArchiveSafety(repo);
+    return {
+      ...safety,
+      ownershipValid: true,
+    };
+  });
+
+  return {
+    workspaceId,
+    allSafe: repos.every((item) => item.safeToRemove),
+    repos,
+  };
+}
+
+export interface ArchiveCleanupResult {
+  handled: boolean;
+  removedRepos: string[];
+  keptDirtyRepos: Array<{ repoId: string; alias: string; worktreePath: string; reason: string }>;
+  removedRootDir: boolean;
+}
+
+/**
+ * `workspace.archive.after` 钩子处理器（满足不变量 I2、S3、T2、T3）：
+ * - 通过 `withWorkspaceLock` 串行化；
+ * - 校验根目录与子仓物理 `realpath` 与 Git 注册所有权，不符时直接保留现场；
+ * - 复用 `evaluateRepoArchiveSafety` 判定：任何 dirty/untracked/unpushed/未知基线/detached 不可达提交/submodule/敏感 ignored 文件均保留现场；
+ * - 严禁 `--force`，严禁对父目录 `fs.rm(..., { recursive: true, force: true })`；
+ * - 仅当全部子仓成功移除后，校验 `.multi-repo.json` 非 symlink 并 `unlink`，再用 `fs.rmdir(rootDir)` 仅删空目录。
+ */
+export async function cleanupArchivedMultiRepo(
+  workspace: Pick<PluginHookWorkspace, "id"> & {
+    readonly cwd?: string;
+    readonly directory?: string | null;
+    readonly metadata: Readonly<Record<string, unknown>>;
+  },
+  opts: ProvisionerMutationOptions = {},
+): Promise<ArchiveCleanupResult> {
+  const index = opts.index ?? defaultMultiRepoIndex;
+
+  const result = await withWorkspaceLock(workspace.id, async (): Promise<ArchiveCleanupResult> => {
+    // T2: 在写锁内通过可选 paseo 句柄 refresh() 复读最新权威 metadata，防止遗漏锁前刚挂载的子仓；
+    // 若工作区记录已被宿主彻底移除导致无法读取，则安全回退到传入快照。
+    let rawMultiRepo: unknown = workspace.metadata?.multiRepo;
+    if (opts.paseo) {
+      try {
+        const handle = opts.paseo.workspaces.ref(workspace.id);
+        const refreshed = handle.refresh ? await handle.refresh().catch(() => null) : null;
+        const freshRaw = refreshed?.metadata?.multiRepo ?? handle.metadata?.multiRepo;
+        if (freshRaw !== undefined) {
+          rawMultiRepo = freshRaw;
+        }
+      } catch {
+        // 无法读取宿主记录时回退传入快照
+      }
+    }
+
+    const parsed = MultiRepoMetaSchema.safeParse(rawMultiRepo);
+    if (!parsed.success) {
+      return {
+        handled: false,
+        removedRepos: [],
+        keptDirtyRepos: [],
+        removedRootDir: false,
+      };
+    }
+
+    const meta = parsed.data;
+    const removedRepos: string[] = [];
+    const keptDirtyRepos: ArchiveCleanupResult["keptDirtyRepos"] = [];
+
+    let realRootDir = "";
+    try {
+      const rootCheck = await verifyWorkspaceOwnership(workspace, { ...meta, repos: [] }, opts.baseDir);
+      realRootDir = rootCheck.realRootDir;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn("[paseo-multi-repo] 归档工作区所有权校验失败，保留全部现场:", {
+        workspaceId: workspace.id,
+        rootDir: meta.rootDir,
+        reason,
+      });
+      for (const repo of meta.repos) {
+        keptDirtyRepos.push({
+          repoId: repo.id,
+          alias: repo.alias,
+          worktreePath: repo.worktreePath,
+          reason,
+        });
+      }
+      return {
+        handled: true,
+        removedRepos,
+        keptDirtyRepos,
+        removedRootDir: false,
+      };
+    }
+
+    const outcomes = await mapWithConcurrency(meta.repos, 4, async (repo) => {
+      const repoOwnership = await verifySingleRepoOwnership(realRootDir, meta.rootDir, repo);
+      if (!repoOwnership.valid) {
+        const reason = repoOwnership.reason ?? "子仓所有权校验失败";
+        console.warn("[paseo-multi-repo] 归档子仓所有权校验失败，保留现场:", {
+          workspaceId: workspace.id,
+          alias: repo.alias,
+          worktreePath: repo.worktreePath,
+          reason,
+        });
+        return { status: "kept" as const, repo, reason };
+      }
+
+      const exists = await pathExists(repo.worktreePath);
+      if (!exists) {
+        try {
+          await pruneSingleMissingWorktreeAdmin(repo.repoRoot, repo.worktreePath);
+          return { status: "removed" as const, repoId: repo.id };
+        } catch (err) {
+          const reason = formatErrorMessage(err);
+          console.warn("[paseo-multi-repo] 归档精准清理缺失 worktree 注册失败，保留现场:", {
+            workspaceId: workspace.id,
+            alias: repo.alias,
+            worktreePath: repo.worktreePath,
+            reason,
+          });
+          return { status: "kept" as const, repo, reason };
+        }
+      }
+
+      try {
+        const safety = await evaluateRepoArchiveSafety(repo);
+        if (!safety.safeToRemove) {
+          const reason = safety.warning ?? "子仓存在未保存变更或安全风险";
+          console.warn("[paseo-multi-repo] 归档保留子仓现场，禁止强制删除:", {
+            workspaceId: workspace.id,
+            alias: repo.alias,
+            worktreePath: repo.worktreePath,
+            reason,
+          });
+          return { status: "kept" as const, repo, reason };
+        }
+
+        // 严禁传 --force：二次保护防止极短竞态窗口内出现未提交改动被误删
+        await runGit(repo.repoRoot, ["worktree", "remove", repo.worktreePath]);
+        return { status: "removed" as const, repoId: repo.id };
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn("[paseo-multi-repo] 归档移除 worktree 受阻，已保留现场:", {
+          workspaceId: workspace.id,
+          alias: repo.alias,
+          worktreePath: repo.worktreePath,
+          reason,
+        });
+        return { status: "kept" as const, repo, reason };
+      }
+    });
+
+    for (const outcome of outcomes) {
+      if (outcome.status === "removed") {
+        removedRepos.push(outcome.repoId);
+      } else {
+        keptDirtyRepos.push({
+          repoId: outcome.repo.id,
+          alias: outcome.repo.alias,
+          worktreePath: outcome.repo.worktreePath,
+          reason: outcome.reason,
+        });
+      }
+    }
+
+    let removedRootDir = false;
+    if (keptDirtyRepos.length === 0) {
+      const mirrorPath = path.join(meta.rootDir, MULTI_REPO_META_FILENAME);
+      const mirrorLstat = await lstatOrNull(mirrorPath).catch(() => null);
+      if (mirrorLstat?.isSymbolicLink()) {
+        console.warn("[paseo-multi-repo] 镜像文件为符号链接，跳过删除并保留根目录:", mirrorPath);
+      } else {
+        if (mirrorLstat) {
+          await fs.unlink(mirrorPath).catch(() => {});
+        }
+        try {
+          await fs.rmdir(meta.rootDir);
+          removedRootDir = true;
+        } catch {
+          // 聚合目录内若存在用户自建额外文件，rmdir 会拒绝删除，安全留存并记录日志
+          console.warn("[paseo-multi-repo] 聚合目录非空，保留目录:", meta.rootDir);
+        }
+      }
+    }
+
+    return {
+      handled: true,
+      removedRepos,
+      keptDirtyRepos,
+      removedRootDir,
+    };
+  });
+
+  if (result.handled) {
+    index.delete(workspace.id);
+    emitWorkspaceTopologyChanged(workspace.id);
+  }
+
+  return result;
+}

@@ -1,0 +1,8 @@
+{
+  "id": "paseo-multi-repo",
+  "name": "Multi-Repo Workspace",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.0"
+  }
+}

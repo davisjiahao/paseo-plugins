@@ -1,0 +1,964 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import type { PaseoWorkspaceCreateOptions } from "@getpaseo/client";
+import { MultiRepoSettingsSchema, type MultiRepoMeta } from "../shared/schema";
+import { runGit } from "../server/git-exec";
+import {
+  MULTI_REPO_META_FILENAME,
+  attachRepo,
+  cleanupArchivedMultiRepo,
+  createMultiRepoWorkspace,
+  detachRepo,
+  listBranches,
+  listMultiRepoWorkspaces,
+  preArchiveCheck,
+  type ProvisionerPaseoApi,
+  type ProvisionerWorkspaceHandle,
+} from "../server/provisioner";
+
+interface MockWorkspaceRecord {
+  id: string;
+  directory: string | null;
+  metadata: Record<string, unknown>;
+}
+
+function createMockPaseoApi(options?: { failOnCreate?: Error }): {
+  api: ProvisionerPaseoApi;
+  store: Map<string, MockWorkspaceRecord>;
+  lastCreateOptions: () => PaseoWorkspaceCreateOptions | null;
+} {
+  const store = new Map<string, MockWorkspaceRecord>();
+  let seq = 0;
+  let capturedCreate: PaseoWorkspaceCreateOptions | null = null;
+
+  function makeHandle(id: string): ProvisionerWorkspaceHandle {
+    const rec = store.get(id);
+    return {
+      id,
+      directory: rec?.directory ?? null,
+      metadata: rec?.metadata ?? null,
+      async refresh() {
+        const latest = store.get(id);
+        return latest ? { metadata: latest.metadata } : null;
+      },
+      async setMetadata(patch: Record<string, unknown>) {
+        const current = store.get(id);
+        if (!current) throw new Error(`Workspace ${id} not found`);
+        current.metadata = { ...current.metadata, ...patch };
+      },
+    };
+  }
+
+  const api: ProvisionerPaseoApi = {
+    workspaces: {
+      async create(createOpts: PaseoWorkspaceCreateOptions) {
+        capturedCreate = createOpts;
+        if (options?.failOnCreate) {
+          throw options.failOnCreate;
+        }
+        const id = `ws-${++seq}`;
+        const dir = createOpts.source.kind === "directory" ? createOpts.source.path : null;
+        store.set(id, {
+          id,
+          directory: dir,
+          metadata: { ...(createOpts.metadata ?? {}) },
+        });
+        return makeHandle(id);
+      },
+      ref(workspaceId: string) {
+        return makeHandle(workspaceId);
+      },
+      async list() {
+        const entries = Array.from(store.values()).map((rec) => ({
+          id: rec.id,
+          metadata: rec.metadata,
+        }));
+        return {
+          entries,
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+    },
+  };
+
+  return {
+    api,
+    store,
+    lastCreateOptions: () => capturedCreate,
+  };
+}
+
+async function initRealGitRepo(dir: string, defaultBranch = "main"): Promise<string> {
+  await fs.mkdir(dir, { recursive: true });
+  await runGit(dir, ["init", "-b", defaultBranch]);
+  await runGit(dir, ["config", "user.name", "Test User"]);
+  await runGit(dir, ["config", "user.email", "test@example.com"]);
+  await fs.writeFile(path.join(dir, "README.md"), `# ${path.basename(dir)}\n`, "utf8");
+  await runGit(dir, ["add", "README.md"]);
+  await runGit(dir, ["commit", "-m", "initial commit"]);
+  return await fs.realpath(dir);
+}
+
+test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-multi-repo-test-"));
+  t.after(async () => {
+    await fs.rm(sandbox, { recursive: true, force: true });
+  });
+
+  const repoA = await initRealGitRepo(path.join(sandbox, "repos/svc-a"), "main");
+  const repoB = await initRealGitRepo(path.join(sandbox, "repos/svc-b"), "main");
+  const repoC = await initRealGitRepo(path.join(sandbox, "repos/svc-c"), "main");
+  const repoD = await initRealGitRepo(path.join(sandbox, "repos/svc-d"), "main");
+
+  // 为 repoB 增加 develop 分支，供 unified_with_override 覆写测试使用
+  await runGit(repoB, ["branch", "develop", "main"]);
+  // 为 repoC 创建一个已占用分支 occupied-feat 的独立 worktree
+  const preOccupiedWt = await fs.realpath(sandbox).then((r) => path.join(r, "pre-occupied-c"));
+  await runGit(repoC, ["worktree", "add", "-b", "occupied-feat", preOccupiedWt, "main"]);
+
+  const workspaceBaseDir = path.join(sandbox, "multi-workspaces");
+  const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir });
+
+  await t.test("1. listBranches 正确识别默认分支与 worktree 占用映射", async () => {
+    const info = await listBranches(repoC);
+    assert.equal(info.defaultBranch, "main");
+    assert.ok(info.localBranches.includes("main"));
+    assert.ok(info.localBranches.includes("occupied-feat"));
+    assert.equal(info.occupiedByWorktrees.main, repoC);
+    assert.equal(info.occupiedByWorktrees["occupied-feat"], preOccupiedWt);
+  });
+
+  let createdWsId = "";
+  let createdMeta: MultiRepoMeta;
+
+  await t.test("2. 3 仓正常创建成功并支持 unified_with_override", async () => {
+    const mock = createMockPaseoApi();
+    const res = await createMultiRepoWorkspace(mock.api, settings, {
+      title: "支付重构",
+      slug: "pay-refactor",
+      setId: "set-pay",
+      repos: [
+        {
+          projectId: "proj-a",
+          repoRoot: repoA,
+          alias: "svc-a",
+          baseBranch: "main",
+          branch: "feat/pay-refactor",
+        },
+        {
+          projectId: "proj-b",
+          repoRoot: repoB,
+          alias: "svc-b",
+          baseBranch: "develop",
+          branch: "feat/pay-custom-b",
+        },
+        {
+          projectId: "proj-c",
+          repoRoot: repoC,
+          alias: "svc-c",
+          baseBranch: "main",
+          branch: "feat/pay-refactor",
+        },
+      ],
+      initialAgent: {
+        provider: "claude",
+        title: "Lead",
+      },
+    });
+
+    createdWsId = res.workspaceId;
+    createdMeta = res.meta;
+    assert.equal(res.meta.repos.length, 3);
+
+    // 校验 3 个 sibling worktree 目录与 .multi-repo.json
+    const mirrorPath = path.join(res.meta.rootDir, MULTI_REPO_META_FILENAME);
+    const mirrorJson = JSON.parse(await fs.readFile(mirrorPath, "utf8")) as MultiRepoMeta;
+    assert.equal(mirrorJson.slug, "pay-refactor");
+    assert.equal(mirrorJson.repos.length, 3);
+
+    for (const r of res.meta.repos) {
+      const branchNow = (await runGit(r.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+      assert.equal(branchNow, r.branch);
+      // 确认 .multi-repo.json 位于父目录，不污染子仓 git status
+      const st = await runGit(r.worktreePath, ["status", "--porcelain"]);
+      assert.equal(st.trim(), "");
+    }
+
+    // 校验 Paseo workspaces.create 参数（source.kind: "directory" + metadata.multiRepo + initialAgent）
+    const createPayload = mock.lastCreateOptions();
+    assert.ok(createPayload);
+    assert.equal(createPayload.source.kind, "directory");
+    if (createPayload.source.kind === "directory") {
+      assert.equal(createPayload.source.path, res.meta.rootDir);
+    }
+    assert.equal(createPayload.agent?.config.provider, "claude");
+    assert.equal(createPayload.agent?.cwd, res.meta.rootDir);
+    assert.ok(mock.store.get(createdWsId)?.metadata.multiRepo);
+  });
+
+  await t.test("3. 不变量 I1：第 2 仓因分支冲突失败时，第 1 仓自动回滚且零残留", async () => {
+    const mock = createMockPaseoApi();
+    const conflictSlug = "conflict-rollback";
+    const expectedRootDir = path.join(workspaceBaseDir, conflictSlug);
+
+    // repoA 使用全新分支，repoC 使用已被 preOccupiedWt 占用的 occupied-feat
+    await assert.rejects(
+      () =>
+        createMultiRepoWorkspace(mock.api, settings, {
+          title: "冲突回滚测试",
+          slug: conflictSlug,
+          repos: [
+            {
+              projectId: "proj-a",
+              repoRoot: repoA,
+              alias: "svc-a",
+              baseBranch: "main",
+              branch: "feat/should-rollback-a",
+            },
+            {
+              projectId: "proj-c",
+              repoRoot: repoC,
+              alias: "svc-c",
+              baseBranch: "main",
+              branch: "occupied-feat",
+            },
+          ],
+        }),
+      /occupied-feat.*占用/,
+    );
+
+    // 验证父目录被彻底删除
+    await assert.rejects(() => fs.access(expectedRootDir));
+
+    // 验证 repoA worktree list 与新建分支均无残留（S2）
+    const wtListA = await runGit(repoA, ["worktree", "list", "--porcelain"]);
+    assert.equal(wtListA.includes("conflict-rollback"), false);
+    assert.equal(wtListA.includes("should-rollback-a"), false);
+    assert.equal((await runGit(repoA, ["branch", "--list", "feat/should-rollback-a"])).trim(), "");
+    assert.equal(mock.store.size, 0);
+
+    // 额外验证：当 Paseo workspaces.create 自身失败时，同样回滚全部已建 worktree
+    const failMock = createMockPaseoApi({ failOnCreate: new Error("daemon create failed") });
+    const daemonFailSlug = "daemon-fail-rollback";
+    await assert.rejects(
+      () =>
+        createMultiRepoWorkspace(failMock.api, settings, {
+          title: "Daemon失败回滚",
+          slug: daemonFailSlug,
+          repos: [
+            {
+              projectId: "proj-a",
+              repoRoot: repoA,
+              alias: "svc-a",
+              baseBranch: "main",
+              branch: "feat/daemon-fail-a",
+            },
+            {
+              projectId: "proj-b",
+              repoRoot: repoB,
+              alias: "svc-b",
+              baseBranch: "main",
+              branch: "feat/daemon-fail-b",
+            },
+          ],
+        }),
+      /daemon create failed/,
+    );
+    await assert.rejects(() => fs.access(path.join(workspaceBaseDir, daemonFailSlug)));
+    assert.equal((await runGit(repoA, ["worktree", "list", "--porcelain"])).includes(daemonFailSlug), false);
+    assert.equal((await runGit(repoB, ["worktree", "list", "--porcelain"])).includes(daemonFailSlug), false);
+  });
+
+  // 后续测试构造一个独立的 mock 并绑定第 2 步的 createdMeta 以便测试 attach/detach/preArchive/cleanup
+  const activeMock = createMockPaseoApi();
+  const seeded = await createMultiRepoWorkspace(activeMock.api, settings, {
+    title: "活跃多仓",
+    slug: "active-multi",
+    repos: [
+      { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/active-a" },
+      { projectId: "proj-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/active-b" },
+    ],
+  });
+
+  await t.test("4. attachRepo 与 detachRepo（含脏仓拒绝非 force 移除）", async () => {
+    const attached = await attachRepo(activeMock.api, {
+      workspaceId: seeded.workspaceId,
+      repo: {
+        projectId: "proj-d",
+        repoRoot: repoD,
+        alias: "svc-d",
+        baseBranch: "main",
+        branch: "feat/active-d",
+      },
+    });
+    assert.equal(attached.meta.repos.length, 3);
+    assert.equal((await runGit(attached.added.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"])).trim(), "feat/active-d");
+
+    // 制造 untracked 脏文件后尝试非 force detach，必须被拒绝
+    const dirtyFile = path.join(attached.added.worktreePath, "untracked.txt");
+    await fs.writeFile(dirtyFile, "dirty\n", "utf8");
+
+    await assert.rejects(
+      () => detachRepo(activeMock.api, { workspaceId: seeded.workspaceId, repoId: attached.added.id, force: false }),
+      /存在未提交改动/,
+    );
+
+    // 清理后或使用 force=true 移除成功，且 .multi-repo.json 同步更新
+    const detached = await detachRepo(activeMock.api, {
+      workspaceId: seeded.workspaceId,
+      repoId: attached.added.id,
+      force: true,
+    });
+    assert.equal(detached.meta.repos.length, 2);
+    await assert.rejects(() => fs.access(attached.added.worktreePath));
+    const mirror = JSON.parse(
+      await fs.readFile(path.join(seeded.meta.rootDir, MULTI_REPO_META_FILENAME), "utf8"),
+    ) as MultiRepoMeta;
+    assert.equal(mirror.repos.length, 2);
+  });
+
+  await t.test("5. preArchiveCheck 准确检出 dirty / untracked / unpushed", async () => {
+    const cleanCheck = await preArchiveCheck(activeMock.api, seeded.workspaceId);
+    assert.equal(cleanCheck.allSafe, true);
+
+    const wtA = seeded.meta.repos[0]!.worktreePath;
+    const wtB = seeded.meta.repos[1]!.worktreePath;
+
+    // 在 svc-a 修改已跟踪文件并新增未跟踪文件
+    await fs.writeFile(path.join(wtA, "README.md"), "modified\n", "utf8");
+    await fs.writeFile(path.join(wtA, "new-file.ts"), "export const x = 1;\n", "utf8");
+
+    // 在 svc-b 产生一个相对 main 的未推送提交
+    await fs.writeFile(path.join(wtB, "committed.ts"), "export const y = 2;\n", "utf8");
+    await runGit(wtB, ["add", "committed.ts"]);
+    await runGit(wtB, ["commit", "-m", "unpushed commit"]);
+
+    const dirtyCheck = await preArchiveCheck(activeMock.api, seeded.workspaceId);
+    assert.equal(dirtyCheck.allSafe, false);
+
+    const checkA = dirtyCheck.repos.find((r) => r.alias === "svc-a")!;
+    assert.equal(checkA.dirtyCount, 1);
+    assert.equal(checkA.untrackedCount, 1);
+    assert.equal(checkA.unpushedCount, 0);
+    assert.equal(checkA.safeToRemove, false);
+
+    const checkB = dirtyCheck.repos.find((r) => r.alias === "svc-b")!;
+    assert.equal(checkB.dirtyCount, 0);
+    assert.equal(checkB.untrackedCount, 0);
+    assert.equal(checkB.unpushedCount, 1);
+    assert.equal(checkB.safeToRemove, false);
+  });
+
+  await t.test("6. 不变量 I2 + S3：cleanupArchivedMultiRepo 保留 dirty 与 unpushed 现场，仅清理干净仓", async () => {
+    // 非多仓工作区应原样跳过
+    const ignored = await cleanupArchivedMultiRepo({ id: "normal-ws", metadata: {} });
+    assert.equal(ignored.handled, false);
+
+    // 6a. 含脏仓与未推送仓的 seeded 工作区（svc-a 脏，svc-b 工作区干净但有 unpushed commit）：
+    // S3 修复后两者均必须保留现场，且保留聚合父目录与 .multi-repo.json
+    const dirtyFileInA = path.join(seeded.meta.repos[0]!.worktreePath, "new-file.ts");
+    const partialRes = await cleanupArchivedMultiRepo({
+      id: seeded.workspaceId,
+      cwd: seeded.meta.rootDir,
+      metadata: activeMock.store.get(seeded.workspaceId)!.metadata,
+    });
+    assert.equal(partialRes.handled, true);
+    assert.equal(partialRes.keptDirtyRepos.length, 2);
+    assert.deepEqual(
+      partialRes.keptDirtyRepos.map((r) => r.alias).sort(),
+      ["svc-a", "svc-b"],
+    );
+    assert.equal(partialRes.removedRepos.length, 0);
+    assert.equal(partialRes.removedRootDir, false);
+    // 确认脏文件与未推送工作树均未被丢弃
+    assert.equal(await fs.readFile(dirtyFileInA, "utf8"), "export const x = 1;\n");
+    assert.ok(await fs.stat(seeded.meta.repos[1]!.worktreePath));
+
+    // 6b. 第 2 步创建的干净工作区 createdMeta：应全部移除、prune 并清理父目录
+    const cleanRes = await cleanupArchivedMultiRepo({
+      id: createdWsId,
+      cwd: createdMeta.rootDir,
+      metadata: { multiRepo: createdMeta },
+    });
+    assert.equal(cleanRes.handled, true);
+    assert.equal(cleanRes.keptDirtyRepos.length, 0);
+    assert.equal(cleanRes.removedRepos.length, 3);
+    assert.equal(cleanRes.removedRootDir, true);
+    await assert.rejects(() => fs.access(createdMeta.rootDir));
+
+    const wtListAfter = await runGit(repoA, ["worktree", "list", "--porcelain"]);
+    assert.equal(wtListAfter.includes("pay-refactor"), false);
+  });
+
+  await t.test("7. listMultiRepoWorkspaces 准确筛选多仓工作区并过滤普通/损坏记录", async () => {
+    const listMock = createMockPaseoApi();
+    const ws1 = await createMultiRepoWorkspace(listMock.api, settings, {
+      title: "多仓列表测试1",
+      slug: "list-test-1",
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/list-1a" },
+      ],
+    });
+    const ws2 = await createMultiRepoWorkspace(listMock.api, settings, {
+      title: "多仓列表测试2",
+      slug: "list-test-2",
+      repos: [
+        { projectId: "proj-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/list-2b" },
+      ],
+    });
+    // 注入普通工作区与元数据损坏的工作区
+    listMock.store.set("ws-normal", { id: "ws-normal", directory: repoC, metadata: {} });
+    listMock.store.set("ws-broken", {
+      id: "ws-broken",
+      directory: repoD,
+      metadata: { multiRepo: { kind: "multi-repo", slug: "../bad" } },
+    });
+
+    const allRes = await listMultiRepoWorkspaces(listMock.api, {});
+    assert.equal(allRes.workspaces.length, 2);
+    assert.deepEqual(
+      allRes.workspaces.map((w) => w.workspaceId).sort(),
+      [ws1.workspaceId, ws2.workspaceId].sort(),
+    );
+
+    const filteredRes = await listMultiRepoWorkspaces(listMock.api, {
+      workspaceIds: [ws2.workspaceId, "ws-normal", "ws-missing"],
+    });
+    assert.equal(filteredRes.workspaces.length, 1);
+    assert.equal(filteredRes.workspaces[0]!.workspaceId, ws2.workspaceId);
+    assert.equal(filteredRes.workspaces[0]!.meta.slug, "list-test-2");
+
+    // 清理测试创建的 worktree
+    await cleanupArchivedMultiRepo({ id: ws1.workspaceId, metadata: { multiRepo: ws1.meta } });
+    await cleanupArchivedMultiRepo({ id: ws2.workspaceId, metadata: { multiRepo: ws2.meta } });
+  });
+
+  await t.test("8. S2: post-checkout hook 失败时完整回滚失败仓自身（worktree 注册、目录与新建分支）", async () => {
+    const repoHook = await initRealGitRepo(path.join(sandbox, "repos/svc-hook"), "main");
+    const hookDir = path.join(repoHook, ".git/hooks");
+    await fs.mkdir(hookDir, { recursive: true });
+    const hookPath = path.join(hookDir, "post-checkout");
+    await fs.writeFile(hookPath, "#!/bin/sh\nexit 1\n", "utf8");
+    await fs.chmod(hookPath, 0o755);
+    await runGit(repoHook, ["config", "core.hooksPath", hookDir]);
+
+    const hookMock = createMockPaseoApi();
+    const hookSlug = "hook-fail-ws";
+    await assert.rejects(() =>
+      createMultiRepoWorkspace(hookMock.api, settings, {
+        title: "Hook失败回滚",
+        slug: hookSlug,
+        repos: [
+          { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/hook-ok-a" },
+          { projectId: "proj-hook", repoRoot: repoHook, alias: "svc-hook", baseBranch: "main", branch: "feat/hook-fail-b" },
+        ],
+      }),
+    );
+
+    await assert.rejects(() => fs.access(path.join(workspaceBaseDir, hookSlug)));
+    assert.equal((await runGit(repoA, ["worktree", "list", "--porcelain"])).includes(hookSlug), false);
+    assert.equal((await runGit(repoHook, ["worktree", "list", "--porcelain"])).includes(hookSlug), false);
+    assert.equal((await runGit(repoA, ["branch", "--list", "feat/hook-ok-a"])).trim(), "");
+    assert.equal((await runGit(repoHook, ["branch", "--list", "feat/hook-fail-b"])).trim(), "");
+  });
+
+  await t.test("9. T1: 双同 slug 并发创建不互删成功工作区", async () => {
+    const raceMock = createMockPaseoApi();
+    const raceSlug = "concurrent-same-slug";
+
+    const [r1, r2] = await Promise.allSettled([
+      createMultiRepoWorkspace(raceMock.api, settings, {
+        title: "并发创建1",
+        slug: raceSlug,
+        repos: [
+          { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/race-1" },
+        ],
+      }),
+      createMultiRepoWorkspace(raceMock.api, settings, {
+        title: "并发创建2",
+        slug: raceSlug,
+        repos: [
+          { projectId: "proj-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/race-2" },
+        ],
+      }),
+    ]);
+
+    const fulfilled = [r1, r2].filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof createMultiRepoWorkspace>>> => r.status === "fulfilled");
+    const rejected = [r1, r2].filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.match(String(rejected[0]!.reason), /已存在/);
+
+    const winner = fulfilled[0]!.value;
+    // 成功方的目录、子仓 worktree 与 .multi-repo.json 必须完整留存
+    await fs.access(winner.meta.rootDir);
+    await fs.access(winner.meta.repos[0]!.worktreePath);
+    await fs.access(path.join(winner.meta.rootDir, MULTI_REPO_META_FILENAME));
+
+    await cleanupArchivedMultiRepo({ id: winner.workspaceId, cwd: winner.meta.rootDir, metadata: { multiRepo: winner.meta } });
+  });
+
+  await t.test("10. T2: 并发 attachRepo 串行不丢更新 + 持久化失败完整补偿", async () => {
+    const repoE = await initRealGitRepo(path.join(sandbox, "repos/svc-e"), "main");
+    const repoF = await initRealGitRepo(path.join(sandbox, "repos/svc-f"), "main");
+    const t2Mock = createMockPaseoApi();
+    const t2Ws = await createMultiRepoWorkspace(t2Mock.api, settings, {
+      title: "T2串行测试",
+      slug: "t2-serial-ws",
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/t2-a" },
+      ],
+    });
+
+    const [a1, a2] = await Promise.all([
+      attachRepo(t2Mock.api, {
+        workspaceId: t2Ws.workspaceId,
+        repo: { projectId: "proj-e", repoRoot: repoE, alias: "svc-e", baseBranch: "main", branch: "feat/t2-e" },
+      }),
+      attachRepo(t2Mock.api, {
+        workspaceId: t2Ws.workspaceId,
+        repo: { projectId: "proj-f", repoRoot: repoF, alias: "svc-f", baseBranch: "main", branch: "feat/t2-f" },
+      }),
+    ]);
+
+    const latestMeta = t2Mock.store.get(t2Ws.workspaceId)!.metadata.multiRepo as MultiRepoMeta;
+    assert.equal(latestMeta.repos.length, 3);
+    assert.deepEqual(latestMeta.repos.map((r) => r.alias).sort(), ["svc-a", "svc-e", "svc-f"]);
+    const mirror = JSON.parse(await fs.readFile(path.join(t2Ws.meta.rootDir, MULTI_REPO_META_FILENAME), "utf8")) as MultiRepoMeta;
+    assert.equal(mirror.repos.length, 3);
+    assert.ok(a1.added.id && a2.added.id);
+
+    // 模拟 setMetadata 失败，验证 attachRepo 完整回滚 worktree 与分支
+    const failingSetApi: ProvisionerPaseoApi = {
+      workspaces: {
+        create: t2Mock.api.workspaces.create,
+        ref(id: string) {
+          const orig = t2Mock.api.workspaces.ref(id);
+          return {
+            ...orig,
+            async setMetadata() {
+              throw new Error("metadata write boom");
+            },
+          };
+        },
+      },
+    };
+    await assert.rejects(
+      () =>
+        attachRepo(failingSetApi, {
+          workspaceId: t2Ws.workspaceId,
+          repo: { projectId: "proj-d", repoRoot: repoD, alias: "svc-d-fail", baseBranch: "main", branch: "feat/t2-d-fail" },
+        }),
+      /metadata write boom/,
+    );
+    assert.equal((await runGit(repoD, ["worktree", "list", "--porcelain"])).includes("svc-d-fail"), false);
+    assert.equal((await runGit(repoD, ["branch", "--list", "feat/t2-d-fail"])).trim(), "");
+
+    // detachRepo 在 setMetadata 失败时保持 Git worktree 与 metadata 均不被破坏
+    await assert.rejects(
+      () => detachRepo(failingSetApi, { workspaceId: t2Ws.workspaceId, repoId: a1.added.id, force: true }),
+      /metadata write boom/,
+    );
+    await fs.access(a1.added.worktreePath);
+
+    await cleanupArchivedMultiRepo({
+      id: t2Ws.workspaceId,
+      cwd: t2Ws.meta.rootDir,
+      metadata: t2Mock.store.get(t2Ws.workspaceId)!.metadata,
+    });
+  });
+
+  await t.test("11. T3: 镜像 symlink 原子替换不跟随外部写入 + 篡改路径所有权拒绝与保留现场", async () => {
+    const t3Mock = createMockPaseoApi();
+    const t3Ws = await createMultiRepoWorkspace(t3Mock.api, settings, {
+      title: "T3所有权测试",
+      slug: "t3-ownership-ws",
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/t3-a" },
+      ],
+    });
+
+    const externalTarget = path.join(sandbox, "outside-secret.txt");
+    await fs.writeFile(externalTarget, "ORIGINAL_SECRET\n", "utf8");
+    const mirrorPath = path.join(t3Ws.meta.rootDir, MULTI_REPO_META_FILENAME);
+    await fs.unlink(mirrorPath);
+    await fs.symlink(externalTarget, mirrorPath);
+
+    // attachRepo 应使用 tmp + rename 原子替换 symlink，绝不覆写外部文件
+    await attachRepo(t3Mock.api, {
+      workspaceId: t3Ws.workspaceId,
+      repo: { projectId: "proj-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/t3-b" },
+    }, { baseDir: workspaceBaseDir });
+
+    assert.equal(await fs.readFile(externalTarget, "utf8"), "ORIGINAL_SECRET\n");
+    assert.equal((await fs.lstat(mirrorPath)).isSymbolicLink(), false);
+
+    // 篡改 worktreePath 指向外部真实目录（未注册在 repoRoot worktree 列表中），归档清理必须保留现场
+    const outsideDir = path.join(sandbox, "outside-user-dir");
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.writeFile(path.join(outsideDir, "keep.txt"), "important\n", "utf8");
+
+    const currentMeta = t3Mock.store.get(t3Ws.workspaceId)!.metadata.multiRepo as MultiRepoMeta;
+    const tamperedMeta: MultiRepoMeta = {
+      ...currentMeta,
+      repos: [
+        {
+          ...currentMeta.repos[0]!,
+          worktreePath: outsideDir,
+        },
+      ],
+    };
+    const tamperedCleanup = await cleanupArchivedMultiRepo(
+      { id: t3Ws.workspaceId, cwd: t3Ws.meta.rootDir, metadata: { multiRepo: tamperedMeta } },
+      { baseDir: workspaceBaseDir },
+    );
+    assert.equal(tamperedCleanup.removedRepos.length, 0);
+    assert.equal(tamperedCleanup.keptDirtyRepos.length, 1);
+    assert.equal(tamperedCleanup.removedRootDir, false);
+    assert.equal(await fs.readFile(path.join(outsideDir, "keep.txt"), "utf8"), "important\n");
+
+    // 恢复真实元信息清理干净
+    await cleanupArchivedMultiRepo(
+      { id: t3Ws.workspaceId, cwd: t3Ws.meta.rootDir, metadata: { multiRepo: currentMeta } },
+      { baseDir: workspaceBaseDir },
+    );
+  });
+
+  await t.test("12. S3: 未知上游/base、detached HEAD 不可达提交与 .env.local ignored 文件均保留现场", async () => {
+    const s3Mock = createMockPaseoApi();
+    const s3Ws = await createMultiRepoWorkspace(s3Mock.api, settings, {
+      title: "S3归档安全矩阵",
+      slug: "s3-safety-matrix",
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/s3-unknown-base" },
+        { projectId: "proj-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/s3-detached" },
+        { projectId: "proj-c", repoRoot: repoC, alias: "svc-c", baseBranch: "main", branch: "feat/s3-env-ignored" },
+      ],
+    });
+
+    const wtUnknown = s3Ws.meta.repos[0]!.worktreePath;
+    const wtDetached = s3Ws.meta.repos[1]!.worktreePath;
+    const wtIgnored = s3Ws.meta.repos[2]!.worktreePath;
+
+    // 1) 将 svc-a 的 baseBranch 设为不存在的分支，制造 upstream/base 未知
+    const metaUnknownBase: MultiRepoMeta = {
+      ...s3Ws.meta,
+      repos: [
+        { ...s3Ws.meta.repos[0]!, baseBranch: "non-existent-base" },
+        s3Ws.meta.repos[1]!,
+        s3Ws.meta.repos[2]!,
+      ],
+    };
+    await s3Mock.api.workspaces.ref(s3Ws.workspaceId).setMetadata({ multiRepo: metaUnknownBase });
+
+    // 2) svc-b 切到 detached HEAD 并产生一个不可达提交
+    await runGit(wtDetached, ["checkout", "--detach"]);
+    await fs.writeFile(path.join(wtDetached, "orphan.ts"), "export const orphan = 1;\n", "utf8");
+    await runGit(wtDetached, ["add", "orphan.ts"]);
+    await runGit(wtDetached, ["commit", "-m", "orphan commit"]);
+
+    // 3) svc-c 存在被 .gitignore 忽略的敏感文件 .env.local
+    await fs.writeFile(path.join(wtIgnored, ".gitignore"), ".env.local\n", "utf8");
+    await runGit(wtIgnored, ["add", ".gitignore"]);
+    await runGit(wtIgnored, ["commit", "-m", "add gitignore"]);
+    await fs.writeFile(path.join(wtIgnored, ".env.local"), "SECRET_KEY=123\n", "utf8");
+
+    const check = await preArchiveCheck(s3Mock.api, s3Ws.workspaceId);
+    assert.equal(check.allSafe, false);
+
+    const itemA = check.repos.find((r) => r.alias === "svc-a")!;
+    assert.equal(itemA.safeToRemove, false);
+    assert.equal(itemA.unpushedUnknown, true);
+
+    const itemB = check.repos.find((r) => r.alias === "svc-b")!;
+    assert.equal(itemB.safeToRemove, false);
+    assert.equal(itemB.detachedHead, true);
+    assert.equal(itemB.unreachableCommit, true);
+
+    const itemC = check.repos.find((r) => r.alias === "svc-c")!;
+    assert.equal(itemC.safeToRemove, false);
+    assert.equal(itemC.sensitiveIgnoredCount, 1);
+
+    const cleanupRes = await cleanupArchivedMultiRepo({
+      id: s3Ws.workspaceId,
+      cwd: s3Ws.meta.rootDir,
+      metadata: { multiRepo: metaUnknownBase },
+    });
+    assert.equal(cleanupRes.handled, true);
+    assert.equal(cleanupRes.removedRepos.length, 0);
+    assert.equal(cleanupRes.keptDirtyRepos.length, 3);
+    assert.equal(cleanupRes.removedRootDir, false);
+    assert.equal(await fs.readFile(path.join(wtIgnored, ".env.local"), "utf8"), "SECRET_KEY=123\n");
+    await fs.access(wtUnknown);
+    await fs.access(wtDetached);
+  });
+
+  await t.test("13. S2 探针: 源仓存在暂时移走的无关 worktree 注册时，创建失败回滚不得运行全局 worktree prune 误删它", async () => {
+    const isolatedRepo = await initRealGitRepo(path.join(sandbox, "repos/s2-prune-probe"), "main");
+    const movedWt = await fs.realpath(sandbox).then((r) => path.join(r, "unrelated-moved-wt"));
+    await runGit(isolatedRepo, ["worktree", "add", "-b", "feat/unrelated-moved", movedWt, "main"]);
+    // 模拟该无关 worktree 目录暂时被移走（处于 Git prunable 状态）
+    await fs.rm(movedWt, { recursive: true, force: true });
+    assert.equal((await runGit(isolatedRepo, ["worktree", "list", "--porcelain"])).includes("unrelated-moved-wt"), true);
+
+    const failMock = createMockPaseoApi({ failOnCreate: new Error("daemon boom") });
+    await assert.rejects(
+      () =>
+        createMultiRepoWorkspace(failMock.api, settings, {
+          title: "S2防误删探针",
+          slug: "s2-no-global-prune",
+          repos: [
+            { projectId: "proj-s2", repoRoot: isolatedRepo, alias: "svc-s2", baseBranch: "main", branch: "feat/s2-rollback" },
+          ],
+        }),
+      /daemon boom/,
+    );
+
+    const wtListAfter = await runGit(isolatedRepo, ["worktree", "list", "--porcelain"]);
+    assert.equal(wtListAfter.includes("s2-no-global-prune"), false);
+    assert.equal((await runGit(isolatedRepo, ["branch", "--list", "feat/s2-rollback"])).trim(), "");
+    // 关键断言：源仓原有暂时移走的无关注册必须完好保留
+    assert.equal(wtListAfter.includes("unrelated-moved-wt"), true);
+  });
+
+  await t.test("14. T3 探针: 归档含未注册且缺失的 worktreePath 时判 ownershipValid=false 并保留无关注册", async () => {
+    const t3ProbeRepo = await initRealGitRepo(path.join(sandbox, "repos/t3-missing-probe"), "main");
+    const unrelatedMissingWt = await fs.realpath(sandbox).then((r) => path.join(r, "t3-unrelated-missing"));
+    await runGit(t3ProbeRepo, ["worktree", "add", "-b", "feat/t3-unrelated", unrelatedMissingWt, "main"]);
+    await fs.rm(unrelatedMissingWt, { recursive: true, force: true });
+
+    const realBase = await fs.realpath(workspaceBaseDir);
+    const ghostRoot = path.join(realBase, "t3-ghost-ws");
+    await fs.mkdir(ghostRoot, { recursive: true });
+    const ghostWt = path.join(ghostRoot, "ghost-svc");
+    const ghostMeta: MultiRepoMeta = {
+      version: 1,
+      kind: "multi-repo",
+      slug: "t3-ghost-ws",
+      rootDir: ghostRoot,
+      repos: [
+        {
+          id: "ghost-repo-1",
+          projectId: "proj-ghost",
+          alias: "ghost-svc",
+          repoRoot: t3ProbeRepo,
+          worktreePath: ghostWt,
+          baseBranch: "main",
+          branch: "feat/never-registered",
+        },
+      ],
+      reviewedHashes: {},
+    };
+
+    const ghostApi: ProvisionerPaseoApi = {
+      workspaces: {
+        async create() {
+          throw new Error("not implemented");
+        },
+        ref(id: string) {
+          return {
+            id,
+            directory: ghostRoot,
+            metadata: { multiRepo: ghostMeta },
+            async refresh() {
+              return { metadata: { multiRepo: ghostMeta } };
+            },
+            async setMetadata() {},
+          };
+        },
+      },
+    };
+
+    const check = await preArchiveCheck(ghostApi, "ws-ghost", { baseDir: workspaceBaseDir });
+    assert.equal(check.allSafe, false);
+    assert.equal(check.repos[0]?.ownershipValid, false);
+    assert.equal(check.repos[0]?.safeToRemove, false);
+
+    const cleanupRes = await cleanupArchivedMultiRepo(
+      { id: "ws-ghost", cwd: ghostRoot, metadata: { multiRepo: ghostMeta } },
+      { baseDir: workspaceBaseDir },
+    );
+    assert.equal(cleanupRes.removedRepos.length, 0);
+    assert.equal(cleanupRes.keptDirtyRepos.length, 1);
+    assert.equal(cleanupRes.removedRootDir, false);
+    // 源仓另一个无关注册绝未被误删
+    assert.equal((await runGit(t3ProbeRepo, ["worktree", "list", "--porcelain"])).includes("t3-unrelated-missing"), true);
+
+    // 对照校验：真正注册过但目录已手动删除的 worktree，归档仅精准清理该单条注册而不波及 t3-unrelated-missing
+    const regMock = createMockPaseoApi();
+    const regWs = await createMultiRepoWorkspace(regMock.api, settings, {
+      title: "已注册缺失worktree清理",
+      slug: "t3-registered-missing",
+      repos: [
+        { projectId: "proj-t3r", repoRoot: t3ProbeRepo, alias: "svc-reg", baseBranch: "main", branch: "feat/t3-reg-missing" },
+      ],
+    });
+    await fs.rm(regWs.meta.repos[0]!.worktreePath, { recursive: true, force: true });
+    const regCleanup = await cleanupArchivedMultiRepo(
+      { id: regWs.workspaceId, cwd: regWs.meta.rootDir, metadata: { multiRepo: regWs.meta } },
+      { baseDir: workspaceBaseDir },
+    );
+    assert.equal(regCleanup.removedRepos.length, 1);
+    assert.equal(regCleanup.removedRootDir, true);
+    const listAfterRegCleanup = await runGit(t3ProbeRepo, ["worktree", "list", "--porcelain"]);
+    assert.equal(listAfterRegCleanup.includes("t3-registered-missing"), false);
+    assert.equal(listAfterRegCleanup.includes("t3-unrelated-missing"), true);
+  });
+
+  await t.test("15. S3 探针: 被 .gitignore 整体忽略的目录 private/ 内 private/.env.local 必须检出并保留", async () => {
+    const s3DirMock = createMockPaseoApi();
+    const s3DirWs = await createMultiRepoWorkspace(s3DirMock.api, settings, {
+      title: "S3整目录忽略敏感文件探针",
+      slug: "s3-ignored-dir-probe",
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/s3-dir-ignored" },
+      ],
+    });
+
+    const wt = s3DirWs.meta.repos[0]!.worktreePath;
+    await fs.writeFile(path.join(wt, ".gitignore"), "private/\nnode_modules/\n", "utf8");
+    await runGit(wt, ["add", ".gitignore"]);
+    await runGit(wt, ["commit", "-m", "ignore private dir"]);
+    await fs.mkdir(path.join(wt, "private"), { recursive: true });
+    await fs.writeFile(path.join(wt, "private", ".env.local"), "API_SECRET=xyz\n", "utf8");
+    // 可重建缓存目录内的 .env 不应阻塞或误导计数
+    await fs.mkdir(path.join(wt, "node_modules", "pkg"), { recursive: true });
+    await fs.writeFile(path.join(wt, "node_modules", "pkg", ".env"), "CACHE=1\n", "utf8");
+
+    const check = await preArchiveCheck(s3DirMock.api, s3DirWs.workspaceId);
+    assert.equal(check.allSafe, false);
+    assert.ok((check.repos[0]?.sensitiveIgnoredCount ?? 0) >= 1);
+    assert.equal(check.repos[0]?.sensitiveIgnoredCount, 1);
+    assert.equal(check.repos[0]?.safeToRemove, false);
+
+    const cleanupRes = await cleanupArchivedMultiRepo({
+      id: s3DirWs.workspaceId,
+      cwd: s3DirWs.meta.rootDir,
+      metadata: { multiRepo: s3DirWs.meta },
+    });
+    assert.equal(cleanupRes.removedRepos.length, 0);
+    assert.equal(cleanupRes.keptDirtyRepos.length, 1);
+    assert.equal(cleanupRes.removedRootDir, false);
+    assert.equal(await fs.readFile(path.join(wt, "private", ".env.local"), "utf8"), "API_SECRET=xyz\n");
+  });
+
+  await t.test("16. T2 探针: attach/detach 补偿失败保护 + cleanupArchivedMultiRepo 锁内复读最新 metadata", async () => {
+    const repoT2a = await initRealGitRepo(path.join(sandbox, "repos/t2-probe-a"), "main");
+    const repoT2b = await initRealGitRepo(path.join(sandbox, "repos/t2-probe-b"), "main");
+    const repoT2c = await initRealGitRepo(path.join(sandbox, "repos/t2-probe-c"), "main");
+
+    const baseMock = createMockPaseoApi();
+    const ws = await createMultiRepoWorkspace(baseMock.api, settings, {
+      title: "T2双故障与复读探针",
+      slug: "t2-double-fault-ws",
+      repos: [
+        { projectId: "proj-t2a", repoRoot: repoT2a, alias: "svc-a", baseBranch: "main", branch: "feat/t2-p-a" },
+      ],
+    });
+
+    // 1) attachRepo: 首次 setMetadata 成功（此时将 rootDir 改为只读使随后的镜像写入失败），且第二次补偿 setMetadata 同样失败
+    let setCalls = 0;
+    const attachDoubleFailApi: ProvisionerPaseoApi = {
+      workspaces: {
+        create: baseMock.api.workspaces.create,
+        ref(id: string) {
+          const orig = baseMock.api.workspaces.ref(id);
+          return {
+            ...orig,
+            async setMetadata(patch: Record<string, unknown>) {
+              setCalls++;
+              if (setCalls === 1) {
+                await orig.setMetadata(patch);
+                await fs.chmod(ws.meta.rootDir, 0o555);
+                return;
+              }
+              throw new Error("compensation setMetadata failed");
+            },
+          };
+        },
+      },
+    };
+
+    try {
+      await assert.rejects(
+        () =>
+          attachRepo(attachDoubleFailApi, {
+            workspaceId: ws.workspaceId,
+            repo: { projectId: "proj-t2b", repoRoot: repoT2b, alias: "svc-b", baseBranch: "main", branch: "feat/t2-p-b" },
+          }),
+        /compensation setMetadata failed/,
+      );
+    } finally {
+      await fs.chmod(ws.meta.rootDir, 0o755);
+    }
+
+    // 远端 metadata 仍保留了 svc-b 绑定，因此新建 Git worktree 必须保留不得删除
+    const metaAfterAttachFail = baseMock.store.get(ws.workspaceId)!.metadata.multiRepo as MultiRepoMeta;
+    assert.equal(metaAfterAttachFail.repos.length, 2);
+    const keptAttachWt = metaAfterAttachFail.repos.find((r) => r.alias === "svc-b")!.worktreePath;
+    await fs.access(keptAttachWt);
+    assert.equal((await runGit(repoT2b, ["worktree", "list", "--porcelain"])).includes("svc-b"), true);
+    // 补齐镜像以便继续测试 detachRepo
+    await fs.writeFile(path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME), `${JSON.stringify(metaAfterAttachFail, null, 2)}\n`, "utf8");
+
+    // 2) detachRepo: 首次 setMetadata 成功、镜像写失败且补偿 setMetadata 失败时，严禁吞掉补偿错误
+    let detachSetCalls = 0;
+    const detachDoubleFailApi: ProvisionerPaseoApi = {
+      workspaces: {
+        create: baseMock.api.workspaces.create,
+        ref(id: string) {
+          const orig = baseMock.api.workspaces.ref(id);
+          return {
+            ...orig,
+            async setMetadata(patch: Record<string, unknown>) {
+              detachSetCalls++;
+              if (detachSetCalls === 1) {
+                await orig.setMetadata(patch);
+                await fs.chmod(ws.meta.rootDir, 0o555);
+                return;
+              }
+              throw new Error("detach compensation boom");
+            },
+          };
+        },
+      },
+    };
+    try {
+      await assert.rejects(
+        () =>
+          detachRepo(detachDoubleFailApi, {
+            workspaceId: ws.workspaceId,
+            repoId: metaAfterAttachFail.repos[1]!.id,
+            force: true,
+          }),
+        /detach compensation boom/,
+      );
+    } finally {
+      await fs.chmod(ws.meta.rootDir, 0o755);
+    }
+    // 恢复 metadata 供下面归档复读测试
+    await baseMock.api.workspaces.ref(ws.workspaceId).setMetadata({ multiRepo: metaAfterAttachFail });
+    await fs.writeFile(path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME), `${JSON.stringify(metaAfterAttachFail, null, 2)}\n`, "utf8");
+
+    // 3) cleanupArchivedMultiRepo 传入旧快照（只有 1 仓），锁内通过 paseo.refresh() 复读最新 3 仓并全部清理
+    const staleSnapshot: MultiRepoMeta = {
+      ...metaAfterAttachFail,
+      repos: [metaAfterAttachFail.repos[0]!],
+    };
+    await attachRepo(baseMock.api, {
+      workspaceId: ws.workspaceId,
+      repo: { projectId: "proj-t2c", repoRoot: repoT2c, alias: "svc-c", baseBranch: "main", branch: "feat/t2-p-c" },
+    });
+    const cleanupFresh = await cleanupArchivedMultiRepo(
+      { id: ws.workspaceId, cwd: ws.meta.rootDir, metadata: { multiRepo: staleSnapshot } },
+      { baseDir: workspaceBaseDir, paseo: baseMock.api },
+    );
+    assert.equal(cleanupFresh.handled, true);
+    assert.equal(cleanupFresh.removedRepos.length, 3);
+    assert.equal(cleanupFresh.removedRootDir, true);
+    await assert.rejects(() => fs.access(ws.meta.rootDir));
+  });
+});
