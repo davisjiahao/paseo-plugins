@@ -35,6 +35,8 @@ export const contextHandoffSettingsSchema = z.object({
   archiveOldSubagentOnHandoff: z.boolean().default(true),
   /** 主 Agent Handoff 成功后是否自动归档旧主 Agent（默认关闭，保留旧主会话供用户查阅或兜底）。 */
   archiveOldMainOnHandoff: z.boolean().default(false),
+  /** 旧会话延迟归档分钟数（默认 30；0=接力成功后立即归档；-1=永不自动归档）。仅在对应 archiveOld* 为 true 时生效；业务背景：避免立即归档导致用户无法对照旧会话上下文；影响范围：settings schema、设置页与延迟归档调度。 */
+  archiveDelayMinutes: z.number().int().min(-1).default(30),
 });
 
 export const contextHandoffSettings = defineSettings({

@@ -610,9 +610,13 @@ export function buildHandoffPrompt(
     sections.push(`接力任务（自动 Context Handoff）`);
   }
 
+  // 对上一会话标题做脱敏与截断，确保接力会话首条 Prompt 明确保留原会话 ID、标题与归档路径三要素；影响范围：buildHandoffPrompt。
+  const safeOldTitle = input.title?.trim() ? truncate(redactSecrets(input.title.trim()), 200) : "(无标题)";
+
   sections.push(
     [
       `原会话 \`${input.agentId}\`（${input.role === "subagent" ? "子 Agent" : "主 Agent"}）上下文用量已达 ${input.usedTokens.toLocaleString("en-US")} tokens，已自动切换至本新会话继续推进。`,
+      `- 原会话标题: \`${safeOldTitle}\``,
       `- 工作目录: \`${input.cwd}\``,
       ...(input.parentAgentId ? [`- 父 Agent ID: \`${input.parentAgentId}\``] : []),
       `- 完整脱敏上下文归档: \`${handoffFilePath}\`（如需回溯历史细节请按需分段读取该文件，无需从头重复探索）`,

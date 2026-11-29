@@ -20,6 +20,7 @@ import {
   type PaseoServerLike,
   type TurnAfterEvent,
 } from "../server/handoff-engine";
+import contributeServer from "../index.server";
 import { redactSecrets } from "../server/redact";
 import { HandoffStateStore } from "../server/state";
 import {
@@ -52,17 +53,60 @@ interface MockAgentState {
   sentMessages: Array<{ text: string; options?: Record<string, unknown> }>;
   appendedItems: Array<{ type: "plugin"; id: string; kind: string; version: number; data: JsonValue }>;
   archived: boolean;
+  /** 记录 session.archive() 被实际调用的次数，用于校验手动归档后不重复调用；影响范围：测试 mock */
+  archiveCalls?: number;
 }
 
 function createMockPaseo(options?: {
   agents?: Record<string, MockAgentState>;
   providerModels?: Record<string, Array<{ id: string; thinkingOptions?: Array<{ id: string }> }>>;
   providerModes?: Record<string, Array<{ id: string }>>;
+  /** 默认自动为 create 创建的接力会话注册 mock 状态，便于验证 send/timeline/反向通知；影响范围：测试 mock */
+  autoRegisterCreated?: boolean;
   onCreate?: (opts: AgentCreateOptionsLike & { workspaceId?: string | null; cwd?: string }) => { id: string } | Promise<{ id: string }>;
+  onRefresh?: (
+    id: string,
+    callIndex: number,
+    defaultRefresh: () => { agent: AgentSnapshotLike } | null,
+  ) => Promise<{ agent: AgentSnapshotLike } | null> | { agent: AgentSnapshotLike } | null;
+  onSend?: (id: string, text: string, sendOpts?: Record<string, unknown>) => Promise<void> | void;
+  onArchive?: (id: string) => Promise<void> | void;
 }) {
   const agents = options?.agents ?? {};
   const creations: Array<AgentCreateOptionsLike & { workspaceId?: string | null; cwd?: string }> = [];
+  const refreshCounts = new Map<string, number>();
   let seq = 1;
+
+  const registerCreated = (
+    id: string,
+    opts: AgentCreateOptionsLike & { workspaceId?: string | null; cwd?: string },
+  ) => {
+    if (options?.autoRegisterCreated === false || agents[id]) return;
+    const slashIdx = opts.config.provider.indexOf("/");
+    const provider = slashIdx >= 0 ? opts.config.provider.slice(0, slashIdx) : opts.config.provider;
+    const model = slashIdx >= 0 ? opts.config.provider.slice(slashIdx + 1) : null;
+    agents[id] = {
+      snapshot: {
+        id,
+        provider,
+        model,
+        cwd: opts.cwd ?? "/repo/app",
+        workspaceId: opts.workspaceId ?? null,
+        title: opts.title ?? null,
+        currentModeId: opts.config.modeId ?? null,
+        thinkingOptionId: opts.config.thinkingOptionId ?? null,
+        labels: opts.labels ?? {},
+        archivedAt: null,
+        activeTurn: null,
+      },
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+  };
 
   const makeRef = (id: string): AgentRefLike => {
     const getState = (): MockAgentState => {
@@ -73,20 +117,28 @@ function createMockPaseo(options?: {
 
     return {
       get archivedAt() {
-        return getState().snapshot.archivedAt ?? null;
+        return agents[id]?.snapshot.archivedAt ?? null;
       },
       get activeTurn() {
-        return getState().snapshot.activeTurn ?? null;
+        return agents[id]?.snapshot.activeTurn ?? null;
       },
       get lastUsage() {
-        return getState().snapshot.lastUsage ?? null;
+        return agents[id]?.snapshot.lastUsage ?? null;
       },
       current() {
         return agents[id]?.snapshot ?? null;
       },
       async refresh() {
-        const state = agents[id];
-        return state ? { agent: state.snapshot } : null;
+        const count = (refreshCounts.get(id) ?? 0) + 1;
+        refreshCounts.set(id, count);
+        const defaultRefresh = () => {
+          const state = agents[id];
+          return state ? { agent: state.snapshot } : null;
+        };
+        if (options?.onRefresh) {
+          return options.onRefresh(id, count, defaultRefresh);
+        }
+        return defaultRefresh();
       },
       async commands() {
         return { commands: getState().commands };
@@ -107,15 +159,28 @@ function createMockPaseo(options?: {
           };
         },
         async append(item) {
-          getState().appendedItems.push(item);
+          const state = getState();
+          // 模拟 Paseo 0.18.1 宿主行为：归档后实时会话已关闭移除，appendTimelineItem 拒绝写入；业务背景：验证修复 5；影响范围：测试 mock
+          if (state.archived) {
+            throw new Error(`Unknown agent '${id}'`);
+          }
+          state.appendedItems.push(item);
           return { seq: 999, epoch: "epoch-1" };
         },
       },
       async send(text, sendOpts) {
-        getState().sentMessages.push({ text, options: sendOpts as Record<string, unknown> });
+        const optsRecord = sendOpts as Record<string, unknown> | undefined;
+        if (options?.onSend) {
+          await options.onSend(id, text, optsRecord);
+        }
+        getState().sentMessages.push({ text, options: optsRecord });
       },
       async archive() {
+        if (options?.onArchive) {
+          await options.onArchive(id);
+        }
         const state = getState();
+        state.archiveCalls = (state.archiveCalls ?? 0) + 1;
         state.archived = true;
         state.snapshot = { ...state.snapshot, archivedAt: "2026-11-27T06:00:00.000Z" };
       },
@@ -128,8 +193,9 @@ function createMockPaseo(options?: {
       async create(createOpts) {
         const payload = { ...createOpts, workspaceId: null };
         creations.push(payload);
-        if (options?.onCreate) return options.onCreate(payload);
-        return { id: `new-agent-${seq++}` };
+        const created = options?.onCreate ? await options.onCreate(payload) : { id: `new-agent-${seq++}` };
+        registerCreated(created.id, payload);
+        return created;
       },
     },
     workspaces: {
@@ -139,8 +205,9 @@ function createMockPaseo(options?: {
             async create(createOpts) {
               const payload = { ...createOpts, workspaceId };
               creations.push(payload);
-              if (options?.onCreate) return options.onCreate(payload);
-              return { id: `new-agent-${seq++}` };
+              const created = options?.onCreate ? await options.onCreate(payload) : { id: `new-agent-${seq++}` };
+              registerCreated(created.id, payload);
+              return created;
             },
           },
         };
@@ -294,8 +361,11 @@ describe("handleAgentTurnAfter", () => {
     // 断言主控自动 Handoff 显式写入 paseo.session-role="main"；业务背景：与 session-dock 共享权威角色信号；影响范围：主控接力 labels
     assert.equal(creations[0]!.labels?.["paseo.session-role"], "main");
     assert.equal(creations[0]!.labels?.["paseo.parent-agent-id"], undefined);
-    assert.ok(!creations[0]!.prompt!.includes("sk-proj-secret1234567890abcdef"));
-    assert.ok(creations[0]!.prompt!.includes("[REDACTED]"));
+    // 修复 2：create 不再直接携带 prompt，改为通过固定 messageId 投递首条 prompt；影响范围：create/send 时序回归断言
+    assert.equal(creations[0]!.prompt, undefined);
+    const createdMainPrompt = agents["new-agent-1"]!.sentMessages[0]!.text;
+    assert.ok(!createdMainPrompt.includes("sk-proj-secret1234567890abcdef"));
+    assert.ok(createdMainPrompt.includes("[REDACTED]"));
     assert.equal(state.appendedItems.length, 1);
     assert.equal(state.appendedItems[0]!.kind, HANDOFF_NOTICE_KIND);
     assert.equal(state.appendedItems[0]!.version, HANDOFF_NOTICE_VERSION);
@@ -390,7 +460,7 @@ describe("handleAgentTurnAfter", () => {
       archived: false,
     };
 
-    const { paseo, creations } = createMockPaseo({
+    const { paseo, creations, agents } = createMockPaseo({
       agents: { "parent-1": parentState, "sub-1": subState },
     });
 
@@ -407,8 +477,10 @@ describe("handleAgentTurnAfter", () => {
     // 断言子 Agent 自动 Handoff 显式写入 paseo.session-role="subagent"；业务背景：消除无前缀子 Agent 接力撞车；影响范围：子 Agent 接力 labels
     assert.equal(creations[0]!.labels?.["paseo.session-role"], "subagent");
     assert.equal(creations[0]!.title, "[Handoff] [rd] 实现订单查询");
-    assert.ok(creations[0]!.prompt!.includes("[rd]"));
-    assert.ok(creations[0]!.prompt!.includes("[PASEO-EFFICIENCY-GUARD]"));
+    assert.equal(creations[0]!.prompt, undefined);
+    const createdSubPrompt = agents["new-agent-1"]!.sentMessages[0]!.text;
+    assert.ok(createdSubPrompt.includes("[rd]"));
+    assert.ok(createdSubPrompt.includes("[PASEO-EFFICIENCY-GUARD]"));
 
     // 父 Agent 收到包含新子 Agent ID 与交接路径的通知
     assert.equal(parentState.sentMessages.length, 1);
@@ -418,9 +490,14 @@ describe("handleAgentTurnAfter", () => {
     // 断言 P0-1：子 Agent 使用 queue 投递通知父 Agent 时必传发送方 sourceAgentId；影响范围：子 Agent 通知父 Agent 回归校验
     assert.equal(parentState.sentMessages[0]!.options?.sourceAgentId, "sub-1");
 
-    // 默认归档旧子 Agent，且不再向已归档旧子 Agent 发 /compact
-    assert.equal(subState.archived, true);
+    // 默认开启 archiveDelayMinutes=30 延迟归档：此时仅登记待归档记录（dueAt=null），不立即归档旧子 Agent
+    assert.equal(subState.archived, false);
     assert.equal(subState.sentMessages.length, 0);
+    const pendingSub1 = await store.getPendingArchive("sub-1");
+    assert.ok(pendingSub1);
+    assert.equal(pendingSub1.successorId, "new-agent-1");
+    assert.equal(pendingSub1.dueAt, null);
+    assert.ok(parentState.sentMessages[0]!.text.includes("将于 30 分钟后（successor 首轮完成后）归档"));
   });
 
   it("triggers subagent /compact fallback at 300k when archiving is disabled or handoff already ran", async () => {
@@ -715,7 +792,7 @@ describe("handleAgentTurnAfter", () => {
     };
 
     // 注册模拟 Paseo 客户端并收集 createAgent 调用参数；影响范围：集成调用捕获
-    const { paseo, creations } = createMockPaseo({
+    const { paseo, creations, agents } = createMockPaseo({
       agents: {
         "main-cr-mention": mainState,
         "parent-cr-test": {
@@ -740,10 +817,12 @@ describe("handleAgentTurnAfter", () => {
     assert.equal(creations.length, 2);
     // 主控新标题与接力 Prompt 开头均不得被贴上 [cr]；影响范围：主控角色防误标断言
     assert.equal(creations[0]!.title, "[Handoff] 分析最近会话优化 [cr] 协作流程");
-    assert.ok(creations[0]!.prompt!.startsWith("接力任务（自动 Context Handoff）"));
+    assert.equal(creations[0]!.prompt, undefined);
+    assert.ok(agents["new-agent-1"]!.sentMessages[0]!.text.startsWith("接力任务（自动 Context Handoff）"));
     // 子 Agent 剥离重复 [Handoff] 并准确保留 [rd]（不误标为 [cr]）；影响范围：子 Agent 角色保留断言
     assert.equal(creations[1]!.title, "[Handoff] [rd] 修复提取逻辑（待 [cr] 审查）");
-    assert.ok(creations[1]!.prompt!.startsWith("[rd] 接力任务（自动 Context Handoff）"));
+    assert.equal(creations[1]!.prompt, undefined);
+    assert.ok(agents["new-agent-2"]!.sentMessages[0]!.text.startsWith("[rd] 接力任务（自动 Context Handoff）"));
   });
 });
 
@@ -1120,7 +1199,7 @@ describe("paseo.session-role precedence and propagation", () => {
       archived: false,
     };
 
-    const { paseo, creations } = createMockPaseo({
+    const { paseo, creations, agents } = createMockPaseo({
       agents: {
         "lead-with-parent": leadWithParentState,
         "sub-unprefixed": unprefixedSubState,
@@ -1140,7 +1219,8 @@ describe("paseo.session-role precedence and propagation", () => {
     assert.equal(creations[0]!.parent, undefined);
     assert.equal(creations[0]!.labels?.["paseo.session-role"], "main");
     assert.equal(creations[0]!.labels?.["paseo.parent-agent-id"], undefined);
-    assert.ok(creations[0]!.prompt!.includes("（主 Agent）"));
+    assert.equal(creations[0]!.prompt, undefined);
+    assert.ok(agents["new-agent-1"]!.sentMessages[0]!.text.includes("（主 Agent）"));
     assert.equal(leadWithParentState.appendedItems.length, 1);
 
     // 无前缀子 Agent 在 255K 触发接力，显式写入 paseo.session-role="subagent" 并带（子 Agent）正文；影响范围：无前缀子 Agent 信号传播
@@ -1154,7 +1234,1317 @@ describe("paseo.session-role precedence and propagation", () => {
     assert.equal(creations[1]!.title, "[Handoff] 普通无前缀子任务");
     assert.equal(creations[1]!.labels?.["paseo.session-role"], "subagent");
     assert.equal(creations[1]!.labels?.["paseo.parent-agent-id"], "lead-with-parent");
-    assert.ok(creations[1]!.prompt!.startsWith("接力任务（自动 Context Handoff）"));
-    assert.ok(creations[1]!.prompt!.includes("（子 Agent）"));
+    assert.equal(creations[1]!.prompt, undefined);
+    assert.ok(agents["new-agent-2"]!.sentMessages[0]!.text.startsWith("接力任务（自动 Context Handoff）"));
+    assert.ok(agents["new-agent-2"]!.sentMessages[0]!.text.includes("（子 Agent）"));
+  });
+});
+
+// 验证旧会话「延迟归档 + 双向关联」完整生命周期：设置默认值、0/-1/>0 分支、首轮门控、重启恢复、手动归档清理、反向通知行与 Prompt 元信息；影响范围：本次需求核心回归
+describe("delayed archive & bidirectional handoff links", () => {
+  it("defaults archiveDelayMinutes to 30 and includes it in sameSettings comparison", async () => {
+    const settingsMod = await import("../shared/settings");
+    const defaults = settingsMod.DEFAULT_SETTINGS as ContextHandoffSettings & { archiveDelayMinutes?: number };
+    assert.equal(defaults.archiveDelayMinutes, 30);
+
+    const a = { ...settingsMod.DEFAULT_SETTINGS, archiveDelayMinutes: 30 } as ContextHandoffSettings;
+    const b = { ...settingsMod.DEFAULT_SETTINGS, archiveDelayMinutes: 15 } as ContextHandoffSettings;
+    assert.equal(settingsMod.sameSettings(a, a), true);
+    assert.equal(settingsMod.sameSettings(a, b), false);
+  });
+
+  it("archives immediately when archiveDelayMinutes is 0 without waiting for successor first turn", async () => {
+    const store = await makeTempStore();
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      archiveOldSubagentOnHandoff: true,
+      archiveDelayMinutes: 0,
+    } as ContextHandoffSettings;
+
+    const parentSnap: AgentSnapshotLike = {
+      id: "parent-imm",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "Coordinator",
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const subSnap: AgentSnapshotLike = {
+      id: "sub-imm",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "[rd] 立即归档任务",
+      currentModeId: "bypassPermissions",
+      labels: { "paseo.parent-agent-id": "parent-imm" },
+      lastUsage: { contextWindowUsedTokens: 255_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+
+    const subState: MockAgentState = {
+      snapshot: subSnap,
+      timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "[rd] 立即归档" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+    const parentState: MockAgentState = {
+      snapshot: parentSnap,
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+
+    const { paseo } = createMockPaseo({
+      agents: { "parent-imm": parentState, "sub-imm": subState },
+      autoRegisterCreated: true,
+    });
+
+    await handleAgentTurnAfter(
+      { store, getSettings: () => settings },
+      makeHookEvent(subSnap, "t1", { parentAgentId: "parent-imm" }),
+      paseo,
+    );
+
+    assert.equal(subState.archived, true);
+    assert.equal(subState.archiveCalls, 1);
+    const pendingList = await (store as unknown as { listPendingArchives?: () => Promise<unknown[]> }).listPendingArchives?.();
+    assert.deepEqual(pendingList ?? [], []);
+  });
+
+  it("never archives when archiveDelayMinutes is -1 even after successor completes first turn", async () => {
+    const store = await makeTempStore();
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      archiveOldSubagentOnHandoff: true,
+      archiveOldMainOnHandoff: true,
+      archiveDelayMinutes: -1,
+    } as ContextHandoffSettings;
+
+    const mainSnap: AgentSnapshotLike = {
+      id: "main-never",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "永不自动归档主控",
+      currentModeId: "auto",
+      labels: {},
+      lastUsage: { contextWindowUsedTokens: 305_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const mainState: MockAgentState = {
+      snapshot: mainSnap,
+      timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "主控任务" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+
+    const { paseo, creations, agents } = createMockPaseo({
+      agents: { "main-never": mainState },
+      autoRegisterCreated: true,
+    });
+
+    await handleAgentTurnAfter({ store, getSettings: () => settings }, makeHookEvent(mainSnap, "t1"), paseo);
+    assert.equal(creations.length, 1);
+    assert.equal(mainState.archived, false);
+
+    const successorId = "new-agent-1";
+    agents[successorId]!.timeline.push(makeTurnEntry(1, "succ-t1", { type: "assistant_message", text: "done" }));
+    await handleAgentTurnAfter(
+      { store, getSettings: () => settings },
+      makeHookEvent(agents[successorId]!.snapshot, "succ-t1"),
+      paseo,
+    );
+
+    assert.equal(mainState.archived, false);
+    assert.equal(mainState.archiveCalls, 0);
+    const pendingList = await (store as unknown as { listPendingArchives?: () => Promise<unknown[]> }).listPendingArchives?.();
+    assert.deepEqual(pendingList ?? [], []);
+  });
+
+  it("starts countdown only after successor completes first turn, ignores non-completed turns, and archives when due", async () => {
+    const store = await makeTempStore();
+    let currentTime = new Date("2026-11-29T10:00:00.000Z").getTime();
+    const fakeTimers = new Map<number, { delay: number; fn: () => void }>();
+    let nextTimerId = 1;
+
+    const engineMod = await import("../server/handoff-engine");
+    const ArchiveSchedulerCtor = (engineMod as Record<string, unknown>).ArchiveScheduler as new (opts?: {
+      now?: () => Date;
+      setTimeoutFn?: (fn: () => void, ms: number) => unknown;
+      clearTimeoutFn?: (handle: unknown) => void;
+    }) => { dispose(): void; has(id: string): boolean };
+    assert.ok(ArchiveSchedulerCtor, "ArchiveScheduler must be exported from server/handoff-engine");
+
+    const scheduler = new ArchiveSchedulerCtor({
+      now: () => new Date(currentTime),
+      setTimeoutFn: (fn, ms) => {
+        const id = nextTimerId++;
+        fakeTimers.set(id, { delay: ms, fn });
+        return id;
+      },
+      clearTimeoutFn: (handle) => {
+        fakeTimers.delete(handle as number);
+      },
+    });
+
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      archiveOldSubagentOnHandoff: true,
+      archiveDelayMinutes: 30,
+    } as ContextHandoffSettings;
+
+    const parentSnap: AgentSnapshotLike = {
+      id: "parent-delay",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "Coordinator",
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const subSnap: AgentSnapshotLike = {
+      id: "sub-delay",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "[rd] 延迟归档任务",
+      currentModeId: "bypassPermissions",
+      labels: { "paseo.parent-agent-id": "parent-delay" },
+      lastUsage: { contextWindowUsedTokens: 255_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+
+    const subState: MockAgentState = {
+      snapshot: subSnap,
+      timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "[rd] 延迟归档" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+    const parentState: MockAgentState = {
+      snapshot: parentSnap,
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+
+    const { paseo, agents } = createMockPaseo({
+      agents: { "parent-delay": parentState, "sub-delay": subState },
+      autoRegisterCreated: true,
+    });
+
+    const deps = {
+      store,
+      getSettings: () => settings,
+      now: () => new Date(currentTime),
+      scheduler,
+    } as Parameters<typeof handleAgentTurnAfter>[0];
+
+    // 1. 触发 Handoff：旧子会话不应被立即归档，且此时尚无定时器（因 successor 未完成首轮）
+    await handleAgentTurnAfter(deps, makeHookEvent(subSnap, "t1", { parentAgentId: "parent-delay" }), paseo);
+    assert.equal(subState.archived, false);
+    assert.equal(fakeTimers.size, 0);
+    assert.equal(scheduler.has("sub-delay"), false);
+
+    // 验证父会话通知中携带旧子会话 ID 与延迟归档说明
+    assert.equal(parentState.sentMessages.length, 1);
+    assert.ok(parentState.sentMessages[0]!.text.includes("sub-delay"));
+    assert.ok(parentState.sentMessages[0]!.text.includes("将于 30 分钟后（successor 首轮完成后）归档"));
+
+    // 2. successor 首轮失败/取消：不得开始计时，不得归档
+    const successorSnap = agents["new-agent-1"]!.snapshot;
+    await handleAgentTurnAfter(
+      deps,
+      { ...makeHookEvent(successorSnap, "succ-fail"), outcome: { kind: "failed", error: { message: "boom" } } },
+      paseo,
+    );
+    assert.equal(subState.archived, false);
+    assert.equal(fakeTimers.size, 0);
+
+    // 3. 10 分钟后 successor 才完成首轮 -> 此刻开始计时 dueAt = t + 30min
+    currentTime += 10 * 60_000;
+    agents["new-agent-1"]!.timeline.push(makeTurnEntry(1, "succ-ok-1", { type: "assistant_message", text: "ok" }));
+    await handleAgentTurnAfter(deps, makeHookEvent(successorSnap, "succ-ok-1"), paseo);
+    assert.equal(subState.archived, false);
+    assert.equal(fakeTimers.size, 1);
+    const [firstEntry] = [...fakeTimers.entries()];
+    assert.equal(firstEntry![1].delay, 30 * 60_000);
+
+    // 4. 5 分钟后 successor 完成第二轮 -> 不应重置 dueAt（定时器仍只有一个且保持原到期时间）
+    currentTime += 5 * 60_000;
+    agents["new-agent-1"]!.timeline.push(makeTurnEntry(2, "succ-ok-2", { type: "assistant_message", text: "ok2" }));
+    await handleAgentTurnAfter(deps, makeHookEvent(successorSnap, "succ-ok-2"), paseo);
+    assert.equal(fakeTimers.size, 1);
+    assert.equal(subState.archived, false);
+
+    // 5. 推进到 30 分钟到期点并触发定时器回调 -> 核对未归档且无 activeTurn 后执行归档并清理待办
+    currentTime += 25 * 60_000;
+    const timerCallback = firstEntry![1].fn;
+    fakeTimers.delete(firstEntry![0]);
+    timerCallback();
+    // 等待异步 executePendingArchive 完成
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(subState.archived, true);
+    assert.equal(subState.archiveCalls, 1);
+    scheduler.dispose();
+  });
+
+  it("restores pending archives on startup/reload, handles overdue and >2^31-1ms timers, and cleans manually archived sessions", async () => {
+    const store = await makeTempStore();
+    const engineMod = await import("../server/handoff-engine");
+    const restorePendingArchives = (engineMod as Record<string, unknown>).restorePendingArchives as (
+      deps: Parameters<typeof handleAgentTurnAfter>[0],
+      paseo: PaseoServerLike,
+    ) => Promise<void>;
+    const ArchiveSchedulerCtor = (engineMod as Record<string, unknown>).ArchiveScheduler as new (opts?: {
+      now?: () => Date;
+      setTimeoutFn?: (fn: () => void, ms: number) => unknown;
+      clearTimeoutFn?: (handle: unknown) => void;
+    }) => { dispose(): void; has(id: string): boolean };
+
+    assert.ok(restorePendingArchives, "restorePendingArchives must be exported from server/handoff-engine");
+
+    const nowMs = new Date("2026-11-29T12:00:00.000Z").getTime();
+    const scheduledDelays: number[] = [];
+    const scheduler = new ArchiveSchedulerCtor({
+      now: () => new Date(nowMs),
+      setTimeoutFn: (_fn, ms) => {
+        scheduledDelays.push(ms);
+        return scheduledDelays.length;
+      },
+      clearTimeoutFn: () => undefined,
+    });
+
+    // 构造 4 条持久化待归档记录：已过期、已手动归档、有 activeTurn 应延后、超大延迟 > 2^31-1ms 需分段
+    const upsertPendingArchive = (store as unknown as {
+      upsertPendingArchive: (rec: {
+        oldAgentId: string;
+        successorId: string;
+        delayMinutes: number;
+        dueAt: number | null;
+        createdAt: string;
+      }) => Promise<unknown>;
+    }).upsertPendingArchive;
+    assert.ok(upsertPendingArchive, "upsertPendingArchive must exist on HandoffStateStore");
+
+    await upsertPendingArchive.call(store, {
+      oldAgentId: "old-overdue",
+      successorId: "succ-1",
+      delayMinutes: 30,
+      dueAt: nowMs - 5_000,
+      createdAt: "2026-11-29T11:00:00.000Z",
+    });
+    await upsertPendingArchive.call(store, {
+      oldAgentId: "old-manual",
+      successorId: "succ-2",
+      delayMinutes: 30,
+      dueAt: nowMs - 1_000,
+      createdAt: "2026-11-29T11:00:00.000Z",
+    });
+    await upsertPendingArchive.call(store, {
+      oldAgentId: "old-active",
+      successorId: "succ-3",
+      delayMinutes: 30,
+      dueAt: nowMs - 1_000,
+      createdAt: "2026-11-29T11:00:00.000Z",
+    });
+    await upsertPendingArchive.call(store, {
+      oldAgentId: "old-huge",
+      successorId: "succ-4",
+      delayMinutes: 60_000, // ~41.6 天 > 2^31-1ms
+      dueAt: nowMs + 60_000 * 60_000,
+      createdAt: "2026-11-29T11:00:00.000Z",
+    });
+
+    const baseSnap = (id: string, extra?: Partial<AgentSnapshotLike>): AgentSnapshotLike => ({
+      id,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: id,
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+      ...extra,
+    });
+
+    const overdueState: MockAgentState = {
+      snapshot: baseSnap("old-overdue"),
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+    const manualState: MockAgentState = {
+      snapshot: baseSnap("old-manual", { archivedAt: "2026-11-29T11:30:00.000Z" }),
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: true,
+      archiveCalls: 0,
+    };
+    const activeState: MockAgentState = {
+      snapshot: baseSnap("old-active", { activeTurn: { turnId: "running-1" } }),
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+    const hugeState: MockAgentState = {
+      snapshot: baseSnap("old-huge"),
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+
+    const { paseo } = createMockPaseo({
+      agents: {
+        "old-overdue": overdueState,
+        "old-manual": manualState,
+        "old-active": activeState,
+        "old-huge": hugeState,
+      },
+    });
+
+    await restorePendingArchives(
+      {
+        store,
+        getSettings: () => DEFAULT_SETTINGS,
+        now: () => new Date(nowMs),
+        scheduler,
+      } as Parameters<typeof handleAgentTurnAfter>[0],
+      paseo,
+    );
+
+    // 已过期且无 activeTurn -> 立即归档并清理
+    assert.equal(overdueState.archived, true);
+    assert.equal(overdueState.archiveCalls, 1);
+
+    // 已被手动归档 -> 静默清理，不重复调用 archive()
+    assert.equal(manualState.archiveCalls, 0);
+
+    // 有 activeTurn -> 不得归档，重排重试定时器
+    assert.equal(activeState.archived, false);
+    assert.equal(activeState.archiveCalls, 0);
+
+    // 超大延迟 -> 分段 clamp 到 <= 2^31 - 1 ms
+    assert.ok(scheduledDelays.includes(2_147_483_647));
+    assert.ok(scheduledDelays.every((ms) => ms <= 2_147_483_647));
+
+    const remaining = await (store as unknown as {
+      listPendingArchives: () => Promise<Array<{ oldAgentId: string }>>;
+    }).listPendingArchives();
+    const remainingIds = remaining.map((r) => r.oldAgentId).sort();
+    assert.deepEqual(remainingIds, ["old-active", "old-huge"]);
+    scheduler.dispose();
+  });
+
+  it("writes bidirectional timeline notices and includes previous agentId, title, and transcript path in handoff prompt", async () => {
+    const store = await makeTempStore();
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      archiveOldMainOnHandoff: true,
+      archiveDelayMinutes: 30,
+    } as ContextHandoffSettings;
+
+    const mainSnap: AgentSnapshotLike = {
+      id: "main-bidir",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "排查支付回调超时问题",
+      currentModeId: "auto",
+      labels: {},
+      lastUsage: { contextWindowUsedTokens: 305_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const mainState: MockAgentState = {
+      snapshot: mainSnap,
+      timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "分析支付超时" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+
+    const { paseo, creations, agents } = createMockPaseo({
+      agents: { "main-bidir": mainState },
+      autoRegisterCreated: true,
+    });
+
+    await handleAgentTurnAfter({ store, getSettings: () => settings }, makeHookEvent(mainSnap, "t1"), paseo);
+
+    assert.equal(creations.length, 1);
+    assert.equal(creations[0]!.prompt, undefined);
+    const prompt = agents["new-agent-1"]!.sentMessages[0]!.text;
+    const handoffRecord = await store.getAgentState("main-bidir");
+
+    // 1. 接力首条 prompt 明确写出上一会话 agentId、标题与 transcript 路径
+    assert.ok(prompt.includes("main-bidir"));
+    assert.ok(prompt.includes("排查支付回调超时问题"));
+    assert.ok(prompt.includes(handoffRecord.handoffFilePath!));
+
+    // 2. 旧会话时间线含指向 successor 的通知行
+    assert.equal(mainState.appendedItems.length, 1);
+    const forwardData = mainState.appendedItems[0]!.data as Record<string, unknown>;
+    assert.equal(forwardData.sourceAgentId, "main-bidir");
+    assert.equal(forwardData.targetAgentId, "new-agent-1");
+
+    // 3. successor 会话时间线含反向通知行（复用同一 kind/version，指向旧会话）
+    const successorState = agents["new-agent-1"]!;
+    assert.equal(successorState.appendedItems.length, 1);
+    assert.equal(successorState.appendedItems[0]!.kind, HANDOFF_NOTICE_KIND);
+    assert.equal(successorState.appendedItems[0]!.version, HANDOFF_NOTICE_VERSION);
+    const reverseData = successorState.appendedItems[0]!.data as Record<string, unknown>;
+    assert.equal(reverseData.sourceAgentId, "main-bidir");
+    assert.equal(reverseData.targetAgentId, "new-agent-1");
+    assert.equal(reverseData.direction, "incoming");
+    assert.equal(reverseData.sourceTitle, "排查支付回调超时问题");
+    assert.equal(reverseData.handoffFilePath, handoffRecord.handoffFilePath);
+  });
+});
+
+// 独立 CR 5 项 P1 阻塞项回归测试：覆盖启动恢复入口、早于待办的完成边界、refresh 抛错保留重试、两次 RPC 间状态竞态及立即归档正向通知；影响范围：P1 收口验证
+describe("CR P1 fixes regression", () => {
+  it("P1-1: restores overdue and future pending archives through plugin contribute entry", async () => {
+    const engineMod = await import("../server/handoff-engine");
+    const ArchiveSchedulerCtor = engineMod.ArchiveScheduler;
+    const nowMs = new Date("2026-11-30T00:00:00.000Z").getTime();
+
+    // Case A: 若宿主上下文提供 paseo，零会话事件时直接恢复已到期任务并重装未来定时器
+    const storeA = await makeTempStore();
+    await storeA.upsertPendingArchive({
+      oldAgentId: "startup-overdue",
+      successorId: "succ-a1",
+      delayMinutes: 10,
+      dueAt: nowMs - 1_000,
+      createdAt: "2026-11-29T23:40:00.000Z",
+    });
+    await storeA.upsertPendingArchive({
+      oldAgentId: "startup-future",
+      successorId: "succ-a2",
+      delayMinutes: 10,
+      dueAt: nowMs + 60_000,
+      createdAt: "2026-11-29T23:55:00.000Z",
+    });
+
+    const overdueSnap: AgentSnapshotLike = {
+      id: "startup-overdue",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "Overdue",
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const futureSnap: AgentSnapshotLike = { ...overdueSnap, id: "startup-future", title: "Future" };
+    const overdueState: MockAgentState = {
+      snapshot: overdueSnap,
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+    const futureState: MockAgentState = {
+      snapshot: futureSnap,
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+    const { paseo: paseoA } = createMockPaseo({
+      agents: { "startup-overdue": overdueState, "startup-future": futureState },
+    });
+
+    const scheduledDelaysA: number[] = [];
+    const schedulerA = new ArchiveSchedulerCtor({
+      now: () => new Date(nowMs),
+      setTimeoutFn: (_fn, ms) => {
+        scheduledDelaysA.push(ms);
+        return scheduledDelaysA.length;
+      },
+      clearTimeoutFn: () => undefined,
+    });
+
+    const cleanupA = (
+      contributeServer as unknown as (
+        server: Record<string, unknown>,
+        overrides?: Record<string, unknown>,
+      ) => () => void
+    )(
+      {
+        paseo: paseoA,
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", revision: "1", values: DEFAULT_SETTINGS }),
+          subscribe: () => () => undefined,
+        }),
+        addHook: () => () => undefined,
+      },
+      { store: storeA, scheduler: schedulerA, now: () => new Date(nowMs) },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(overdueState.archived, true);
+    assert.equal(overdueState.archiveCalls, 1);
+    assert.equal(schedulerA.has("startup-future"), true);
+    assert.deepEqual(scheduledDelaysA, [60_000]);
+    cleanupA();
+
+    // Case B: 对齐 Paseo 0.18.1 无 server.paseo 契约，非 turn 生命周期钩子（如 workspace.create.after）也能兜底触发恢复
+    const storeB = await makeTempStore();
+    await storeB.upsertPendingArchive({
+      oldAgentId: "hook-overdue",
+      successorId: "succ-b1",
+      delayMinutes: 10,
+      dueAt: nowMs - 1_000,
+      createdAt: "2026-11-29T23:40:00.000Z",
+    });
+    const hookOverdueState: MockAgentState = {
+      snapshot: { ...overdueSnap, id: "hook-overdue" },
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+    const { paseo: paseoB } = createMockPaseo({ agents: { "hook-overdue": hookOverdueState } });
+    const hooksMap = new Map<string, (payload: unknown, ctx: { paseo: PaseoServerLike }) => Promise<unknown>>();
+    const schedulerB = new ArchiveSchedulerCtor({
+      now: () => new Date(nowMs),
+      setTimeoutFn: () => 1,
+      clearTimeoutFn: () => undefined,
+    });
+
+    const cleanupB = (
+      contributeServer as unknown as (
+        server: Record<string, unknown>,
+        overrides?: Record<string, unknown>,
+      ) => () => void
+    )(
+      {
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", revision: "1", values: DEFAULT_SETTINGS }),
+          subscribe: () => () => undefined,
+        }),
+        addHook: (name: string, fn: (payload: unknown, ctx: { paseo: PaseoServerLike }) => Promise<unknown>) => {
+          hooksMap.set(name, fn);
+          return () => hooksMap.delete(name);
+        },
+      },
+      { store: storeB, scheduler: schedulerB, now: () => new Date(nowMs) },
+    );
+
+    const wsAfterHook = hooksMap.get("workspace.create.after");
+    assert.ok(wsAfterHook, "contribute should register workspace.create.after fallback hook");
+    await wsAfterHook!({ workspace: { id: "ws-1" } }, { paseo: paseoB });
+    assert.equal(hookOverdueState.archived, true);
+    cleanupB();
+  });
+
+  it("P1-2: activates pending archive timer even if successor turn.after arrives during prompt delivery and retries send with fixed messageId", async () => {
+    const store = await makeTempStore();
+    const nowMs = new Date("2026-11-30T01:00:00.000Z").getTime();
+    const fakeTimers: Array<{ delay: number; fn: () => void }> = [];
+    const engineMod = await import("../server/handoff-engine");
+    const scheduler = new engineMod.ArchiveScheduler({
+      now: () => new Date(nowMs),
+      setTimeoutFn: (fn, ms) => {
+        fakeTimers.push({ delay: ms, fn });
+        return fakeTimers.length;
+      },
+      clearTimeoutFn: () => undefined,
+    });
+
+    const settings: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS,
+      archiveOldMainOnHandoff: true,
+      archiveDelayMinutes: 30,
+    };
+    const mainSnap: AgentSnapshotLike = {
+      id: "main-boundary",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "登记边界测试",
+      currentModeId: "auto",
+      labels: {},
+      lastUsage: { contextWindowUsedTokens: 305_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const mainState: MockAgentState = {
+      snapshot: mainSnap,
+      timeline: [makeTurnEntry(1, "t-orig", { type: "user_message", text: "边界测试" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+
+    const seenMessageIds: Array<string | undefined> = [];
+    let sendAttempt = 0;
+    const deps = { store, getSettings: () => settings, now: () => new Date(nowMs), scheduler };
+
+    const { paseo, creations, agents } = createMockPaseo({
+      agents: { "main-boundary": mainState },
+      onSend: async (id, _text, sendOpts) => {
+        if (id !== "new-agent-1") return;
+        sendAttempt++;
+        seenMessageIds.push(sendOpts?.messageId as string | undefined);
+        // 首次投递模拟瞬态失败，验证固定 messageId 重试语义
+        if (sendAttempt === 1) {
+          throw new Error("transient send failure");
+        }
+        // 在第二次 send 返回前即同步触发 successor 首轮完成事件（登记边界并发窗口）
+        agents["new-agent-1"]!.timeline.push(
+          makeTurnEntry(1, "succ-t1", { type: "assistant_message", text: "early done" }),
+        );
+        await handleAgentTurnAfter(deps, makeHookEvent(agents["new-agent-1"]!.snapshot, "succ-t1"), paseo);
+      },
+    });
+
+    await handleAgentTurnAfter(deps, makeHookEvent(mainSnap, "t-orig"), paseo);
+
+    assert.equal(creations.length, 1);
+    assert.equal(creations[0]!.prompt, undefined);
+    assert.equal(sendAttempt, 2);
+    assert.ok(seenMessageIds[0], "initial prompt delivery must pass fixed messageId");
+    assert.equal(seenMessageIds[0], seenMessageIds[1]);
+
+    const pending = await store.getPendingArchive("main-boundary");
+    assert.ok(pending);
+    assert.equal(pending.dueAt, nowMs + 30 * 60_000);
+    assert.equal(fakeTimers.length, 1);
+    assert.equal(fakeTimers[0]!.delay, 30 * 60_000);
+    scheduler.dispose();
+  });
+
+  it("P1-3: retains pending archive and retries on refresh failure instead of treating it as deleted", async () => {
+    const store = await makeTempStore();
+    const engineMod = await import("../server/handoff-engine");
+    let currentTime = new Date("2026-11-30T02:00:00.000Z").getTime();
+    const fakeTimers: Array<{ delay: number; fn: () => void }> = [];
+    const scheduler = new engineMod.ArchiveScheduler({
+      now: () => new Date(currentTime),
+      setTimeoutFn: (fn, ms) => {
+        fakeTimers.push({ delay: ms, fn });
+        return fakeTimers.length;
+      },
+      clearTimeoutFn: () => undefined,
+    });
+
+    await store.upsertPendingArchive({
+      oldAgentId: "old-flaky",
+      successorId: "succ-flaky",
+      delayMinutes: 30,
+      dueAt: currentTime - 1_000,
+      createdAt: "2026-11-30T01:00:00.000Z",
+    });
+    // 同时构造一个待激活记录，验证首轮激活阶段 oldSession.refresh() 抛错也不会误删待办
+    await store.upsertPendingArchive({
+      oldAgentId: "old-activate-flaky",
+      successorId: "succ-activate",
+      delayMinutes: 15,
+      dueAt: null,
+      createdAt: "2026-11-30T01:50:00.000Z",
+    });
+
+    const flakyState: MockAgentState = {
+      snapshot: {
+        id: "old-flaky",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        cwd: "/repo/app",
+        workspaceId: "ws-1",
+        title: "Flaky",
+        currentModeId: "auto",
+        archivedAt: null,
+        activeTurn: null,
+      },
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+    const activateOldState: MockAgentState = {
+      ...flakyState,
+      snapshot: { ...flakyState.snapshot, id: "old-activate-flaky" },
+    };
+    const succActivateState: MockAgentState = {
+      ...flakyState,
+      snapshot: { ...flakyState.snapshot, id: "succ-activate" },
+      timeline: [makeTurnEntry(1, "succ-t1", { type: "assistant_message", text: "ok" })],
+    };
+
+    let shouldFailRefresh = true;
+    const { paseo } = createMockPaseo({
+      agents: {
+        "old-flaky": flakyState,
+        "old-activate-flaky": activateOldState,
+        "succ-activate": succActivateState,
+      },
+      onRefresh: (id, _callIndex, defaultRefresh) => {
+        if (id === "old-flaky" && shouldFailRefresh) {
+          throw new Error("RPC timeout");
+        }
+        if (id === "old-activate-flaky") {
+          throw new Error("Transient lookup failure");
+        }
+        return defaultRefresh();
+      },
+    });
+
+    const deps = { store, getSettings: () => DEFAULT_SETTINGS, now: () => new Date(currentTime), scheduler };
+
+    // 1) 首轮激活期间 oldSession.refresh() 抛错：直接持久化 dueAt 并装定时器，不误删
+    await handleAgentTurnAfter(deps, makeHookEvent(succActivateState.snapshot, "succ-t1"), paseo);
+    const activated = await store.getPendingArchive("old-activate-flaky");
+    assert.ok(activated);
+    assert.equal(activated.dueAt, currentTime + 15 * 60_000);
+
+    // 2) 到期执行时 refresh() 抛错：保留待办、不归档、按固定间隔安排重试
+    const firstResult = await engineMod.executePendingArchive(deps, "old-flaky", paseo);
+    assert.equal(firstResult, "deferred");
+    assert.equal(flakyState.archived, false);
+    assert.ok(await store.getPendingArchive("old-flaky"));
+    assert.ok(fakeTimers.some((t) => t.delay === 60_000));
+
+    // 3) 后续 refresh() 恢复正常：重试成功归档并清理待办
+    shouldFailRefresh = false;
+    currentTime += 60_000;
+    const retryResult = await engineMod.executePendingArchive(deps, "old-flaky", paseo);
+    assert.equal(retryResult, "archived");
+    assert.equal(flakyState.archived, true);
+    assert.equal(flakyState.archiveCalls, 1);
+    assert.equal(await store.getPendingArchive("old-flaky"), null);
+    scheduler.dispose();
+  });
+
+  it("P1-4: re-checks state immediately before archive when host mutates between refresh calls", async () => {
+    const store = await makeTempStore();
+    const engineMod = await import("../server/handoff-engine");
+    const nowMs = new Date("2026-11-30T03:00:00.000Z").getTime();
+    const scheduler = new engineMod.ArchiveScheduler({
+      now: () => new Date(nowMs),
+      setTimeoutFn: () => 1,
+      clearTimeoutFn: () => undefined,
+    });
+
+    for (const id of ["race-busy", "race-archived", "race-deleted"]) {
+      await store.upsertPendingArchive({
+        oldAgentId: id,
+        successorId: `succ-${id}`,
+        delayMinutes: 30,
+        dueAt: nowMs - 1_000,
+        createdAt: "2026-11-30T02:00:00.000Z",
+      });
+    }
+
+    const baseSnap = (id: string): AgentSnapshotLike => ({
+      id,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: id,
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    });
+
+    const agentsMap: Record<string, MockAgentState> = {
+      "race-busy": {
+        snapshot: baseSnap("race-busy"),
+        timeline: [],
+        commands: [],
+        sentMessages: [],
+        appendedItems: [],
+        archived: false,
+        archiveCalls: 0,
+      },
+      "race-archived": {
+        snapshot: baseSnap("race-archived"),
+        timeline: [],
+        commands: [],
+        sentMessages: [],
+        appendedItems: [],
+        archived: false,
+        archiveCalls: 0,
+      },
+      "race-deleted": {
+        snapshot: baseSnap("race-deleted"),
+        timeline: [],
+        commands: [],
+        sentMessages: [],
+        appendedItems: [],
+        archived: false,
+        archiveCalls: 0,
+      },
+    };
+
+    const { paseo } = createMockPaseo({
+      agents: agentsMap,
+      onRefresh: (id, callIndex, defaultRefresh) => {
+        if (callIndex === 2) {
+          if (id === "race-busy") {
+            agentsMap[id]!.snapshot = { ...agentsMap[id]!.snapshot, activeTurn: { turnId: "late-turn" } };
+          } else if (id === "race-archived") {
+            agentsMap[id]!.snapshot = { ...agentsMap[id]!.snapshot, archivedAt: "2026-11-30T02:59:59.000Z" };
+          } else if (id === "race-deleted") {
+            delete agentsMap[id];
+          }
+        }
+        return defaultRefresh();
+      },
+    });
+
+    const deps = { store, getSettings: () => DEFAULT_SETTINGS, now: () => new Date(nowMs), scheduler };
+
+    const busyRes = await engineMod.executePendingArchive(deps, "race-busy", paseo);
+    assert.equal(busyRes, "deferred");
+    assert.equal(agentsMap["race-busy"]!.archiveCalls, 0);
+    assert.ok(await store.getPendingArchive("race-busy"));
+
+    const archivedRes = await engineMod.executePendingArchive(deps, "race-archived", paseo);
+    assert.equal(archivedRes, "cleaned");
+    assert.equal(agentsMap["race-archived"]!.archiveCalls, 0);
+    assert.equal(await store.getPendingArchive("race-archived"), null);
+
+    const deletedRes = await engineMod.executePendingArchive(deps, "race-deleted", paseo);
+    assert.equal(deletedRes, "cleaned");
+    assert.equal(await store.getPendingArchive("race-deleted"), null);
+    scheduler.dispose();
+  });
+
+  it("P1-5: appends main outgoing notice before immediate archive and reports real archive result on failure", async () => {
+    const store = await makeTempStore();
+    const settings: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS,
+      archiveOldMainOnHandoff: true,
+      archiveOldSubagentOnHandoff: true,
+      archiveDelayMinutes: 0,
+    };
+
+    // Case A: 主会话 delay=0 立即归档（模拟宿主归档后拒绝 append），旧主会话仍成功写入正向通知
+    const mainSnap: AgentSnapshotLike = {
+      id: "main-imm-ok",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "主控立即归档",
+      currentModeId: "auto",
+      labels: {},
+      lastUsage: { contextWindowUsedTokens: 305_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const mainState: MockAgentState = {
+      snapshot: mainSnap,
+      timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "立即归档测试" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    };
+
+    const { paseo: paseoOk, agents: agentsOk } = createMockPaseo({
+      agents: { "main-imm-ok": mainState },
+    });
+    await handleAgentTurnAfter({ store, getSettings: () => settings }, makeHookEvent(mainSnap, "t1"), paseoOk);
+
+    assert.equal(mainState.archived, true);
+    assert.equal(mainState.archiveCalls, 1);
+    assert.equal(mainState.appendedItems.length, 1);
+    const outgoingData = mainState.appendedItems[0]!.data as Record<string, unknown>;
+    assert.equal(outgoingData.direction, "outgoing");
+    assert.equal(outgoingData.targetAgentId, "new-agent-1");
+    assert.equal(outgoingData.archiveDelayMinutes, 0);
+    const incomingDataOk = agentsOk["new-agent-1"]!.appendedItems[0]!.data as Record<string, unknown>;
+    assert.equal(incomingDataOk.direction, "incoming");
+    assert.equal(incomingDataOk.archivedOld, true);
+
+    // Case B: 子会话 delay=0 立即归档失败时，父会话通知与反向通知真实反映归档失败
+    const parentSnap: AgentSnapshotLike = {
+      id: "parent-imm-fail",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "Coordinator",
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const subSnap: AgentSnapshotLike = {
+      id: "sub-imm-fail",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "[rd] 归档失败子任务",
+      currentModeId: "bypassPermissions",
+      labels: { "paseo.parent-agent-id": "parent-imm-fail" },
+      lastUsage: { contextWindowUsedTokens: 255_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const parentState: MockAgentState = {
+      snapshot: parentSnap,
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const subState: MockAgentState = {
+      snapshot: subSnap,
+      timeline: [makeTurnEntry(1, "ts1", { type: "user_message", text: "[rd] 失败测试" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const { paseo: paseoFail, agents: agentsFail } = createMockPaseo({
+      agents: { "parent-imm-fail": parentState, "sub-imm-fail": subState },
+      onArchive: () => {
+        throw new Error("archive RPC failed");
+      },
+    });
+    await handleAgentTurnAfter(
+      { store, getSettings: () => settings },
+      makeHookEvent(subSnap, "ts1", { parentAgentId: "parent-imm-fail" }),
+      paseoFail,
+    );
+
+    assert.equal(subState.archived, false);
+    assert.equal(parentState.sentMessages.length, 1);
+    assert.ok(parentState.sentMessages[0]!.text.includes("失败"));
+    assert.ok(!parentState.sentMessages[0]!.text.includes("已立即归档旧子会话"));
+    const incomingDataFail = agentsFail["new-agent-1"]!.appendedItems[0]!.data as Record<string, unknown>;
+    assert.equal(incomingDataFail.direction, "incoming");
+    assert.equal(incomingDataFail.archivedOld, false);
+  });
+
+  it("P1-2b: retains pending initial prompt when both sends fail and redelivers with same successorId and messageId on next old turn", async () => {
+    const store = await makeTempStore();
+    const nowMs = new Date("2026-11-30T02:00:00.000Z").getTime();
+    const fakeTimers: Array<{ delay: number; fn: () => void }> = [];
+    const engineMod = await import("../server/handoff-engine");
+    const scheduler = new engineMod.ArchiveScheduler({
+      now: () => new Date(nowMs),
+      setTimeoutFn: (fn, ms) => {
+        fakeTimers.push({ delay: ms, fn });
+        return fakeTimers.length;
+      },
+      clearTimeoutFn: () => undefined,
+    });
+
+    const settings: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS,
+      archiveOldSubagentOnHandoff: true,
+      archiveDelayMinutes: 30,
+    };
+    const parentSnap: AgentSnapshotLike = {
+      id: "parent-p12b",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "Coordinator",
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const subSnap: AgentSnapshotLike = {
+      id: "sub-p12b",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "[rd] 投递双失败回归",
+      currentModeId: "bypassPermissions",
+      labels: { "paseo.parent-agent-id": "parent-p12b" },
+      lastUsage: { contextWindowUsedTokens: 260_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const parentState: MockAgentState = {
+      snapshot: parentSnap,
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const subState: MockAgentState = {
+      snapshot: subSnap,
+      timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "[rd] 双失败重投验证" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+
+    let transportDown = true;
+    const sendAttempts: Array<{ id: string; messageId?: unknown }> = [];
+    const deps = { store, getSettings: () => settings, now: () => new Date(nowMs), scheduler };
+
+    const { paseo, creations, agents } = createMockPaseo({
+      agents: { "parent-p12b": parentState, "sub-p12b": subState },
+      onSend: async (id, _text, sendOpts) => {
+        if (id === "new-agent-1") {
+          sendAttempts.push({ id, messageId: sendOpts?.messageId });
+          if (transportDown) {
+            throw new Error("mock transport unavailable before acceptance");
+          }
+        }
+      },
+    });
+
+    // 第一轮：首次创建 successor，但两次 send 均在宿主接受前失败
+    await handleAgentTurnAfter(deps, makeHookEvent(subSnap, "t1", { parentAgentId: "parent-p12b" }), paseo);
+
+    assert.equal(creations.length, 1);
+    assert.equal(sendAttempts.length, 2);
+    assert.equal(sendAttempts[0]!.messageId, "context-handoff-init:sub-p12b:t1");
+    assert.equal(sendAttempts[1]!.messageId, "context-handoff-init:sub-p12b:t1");
+    assert.equal(agents["new-agent-1"]!.sentMessages.length, 0);
+    assert.equal(parentState.sentMessages.length, 0);
+    assert.equal(agents["new-agent-1"]!.appendedItems.length, 0);
+
+    const stateAfterFail = await store.getAgentState("sub-p12b");
+    assert.equal(stateAfterFail.handoffDone, true);
+    const pendingAfterFail = (stateAfterFail as unknown as {
+      pendingInitialPrompt?: { successorId: string; messageId: string };
+    }).pendingInitialPrompt;
+    assert.ok(pendingAfterFail, "pendingInitialPrompt must stay persisted after double send failure");
+    assert.equal(pendingAfterFail!.successorId, "new-agent-1");
+    assert.equal(pendingAfterFail!.messageId, "context-handoff-init:sub-p12b:t1");
+    assert.equal((await store.getPendingArchive("sub-p12b"))?.dueAt, null);
+
+    // 传输恢复，旧会话完成下一轮超阈值回合：必须复用同一 successorId + messageId 重投，严禁新建第二个 successor
+    transportDown = false;
+    subState.timeline.push(makeTurnEntry(2, "t2", { type: "assistant_message", text: "still above threshold" }));
+    await handleAgentTurnAfter(deps, makeHookEvent(subSnap, "t2", { parentAgentId: "parent-p12b" }), paseo);
+
+    assert.equal(creations.length, 1, "must not create a second successor during redelivery");
+    assert.equal(sendAttempts.length, 3);
+    assert.equal(sendAttempts[2]!.messageId, "context-handoff-init:sub-p12b:t1");
+    assert.equal(agents["new-agent-1"]!.sentMessages.length, 1);
+    assert.equal(parentState.sentMessages.length, 1);
+    assert.equal(agents["new-agent-1"]!.appendedItems.length, 1);
+
+    const stateAfterSuccess = await store.getAgentState("sub-p12b");
+    assert.equal(stateAfterSuccess.handoffDone, true);
+    assert.equal(
+      (stateAfterSuccess as unknown as { pendingInitialPrompt?: unknown }).pendingInitialPrompt,
+      undefined,
+    );
+
+    // successor 完成首轮后，原延迟归档待办正常激活计时
+    agents["new-agent-1"]!.timeline.push(
+      makeTurnEntry(1, "succ-t1", { type: "assistant_message", text: "successor turn 1 done" }),
+    );
+    await handleAgentTurnAfter(deps, makeHookEvent(agents["new-agent-1"]!.snapshot, "succ-t1"), paseo);
+
+    const activated = await store.getPendingArchive("sub-p12b");
+    assert.ok(activated);
+    assert.equal(activated.dueAt, nowMs + 30 * 60_000);
+    assert.equal(fakeTimers.length, 1);
+    scheduler.dispose();
+  });
+
+  it("P1-2c: recovers pending initial prompt after process reload before delivery and continues post-delivery flow", async () => {
+    const storeBeforeExit = await makeTempStore();
+    const nowMs = new Date("2026-11-30T03:00:00.000Z").getTime();
+
+    // 模拟在 commitHandoffCreated 登记后、sendInitialPromptWithRetry 投递前进程退出
+    await (
+      storeBeforeExit as unknown as {
+        commitHandoffCreated: (params: {
+          agentId: string;
+          recordUpdater: (prev: Record<string, unknown>) => Record<string, unknown>;
+          pendingArchive: Record<string, unknown> | null;
+        }) => Promise<unknown>;
+      }
+    ).commitHandoffCreated({
+      agentId: "main-reload",
+      recordUpdater: (prev) => ({
+        ...prev,
+        handoffDone: true,
+        handoffAt: "2026-11-30T02:59:00.000Z",
+        handoffTargetAgentId: "succ-reload",
+        handoffTokens: 310_000,
+        handoffFilePath: "/tmp/handoffs/main-reload.md",
+        pendingInitialPrompt: {
+          successorId: "succ-reload",
+          turnId: "t-reload",
+          messageId: "context-handoff-init:main-reload:t-reload",
+          prompt: "接力任务（自动 Context Handoff）\n\n恢复正文",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          usedTokens: 310_000,
+          handoffFilePath: "/tmp/handoffs/main-reload.md",
+          sourceTitle: "重载恢复主会话",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-11-30T02:59:00.000Z",
+        },
+      }),
+      pendingArchive: {
+        oldAgentId: "main-reload",
+        successorId: "succ-reload",
+        delayMinutes: 30,
+        dueAt: null,
+        createdAt: "2026-11-30T02:59:00.000Z",
+      },
+    });
+
+    // 重新构造 store 与插件实例（读取同一 state.json）
+    const storeReloaded = new HandoffStateStore(storeBeforeExit.baseDir);
+    const engineMod = await import("../server/handoff-engine");
+    const schedulerReloaded = new engineMod.ArchiveScheduler({
+      now: () => new Date(nowMs),
+      setTimeoutFn: () => 1,
+      clearTimeoutFn: () => undefined,
+    });
+
+    const mainState: MockAgentState = {
+      snapshot: {
+        id: "main-reload",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        cwd: "/repo/app",
+        workspaceId: "ws-1",
+        title: "重载恢复主会话",
+        currentModeId: "auto",
+        archivedAt: null,
+        activeTurn: null,
+      },
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const succState: MockAgentState = {
+      snapshot: {
+        id: "succ-reload",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        cwd: "/repo/app",
+        workspaceId: "ws-1",
+        title: "[Handoff] 重载恢复主会话",
+        currentModeId: "auto",
+        archivedAt: null,
+        activeTurn: null,
+      },
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+
+    const { paseo, creations } = createMockPaseo({
+      agents: { "main-reload": mainState, "succ-reload": succState },
+    });
+    const hooksMap = new Map<string, (payload: unknown, ctx: { paseo: PaseoServerLike }) => Promise<unknown>>();
+    const cleanup = (
+      contributeServer as unknown as (
+        server: Record<string, unknown>,
+        overrides?: Record<string, unknown>,
+      ) => () => void
+    )(
+      {
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", revision: "1", values: DEFAULT_SETTINGS }),
+          subscribe: () => () => undefined,
+        }),
+        addHook: (name: string, fn: (payload: unknown, ctx: { paseo: PaseoServerLike }) => Promise<unknown>) => {
+          hooksMap.set(name, fn);
+          return () => hooksMap.delete(name);
+        },
+      },
+      { store: storeReloaded, scheduler: schedulerReloaded, now: () => new Date(nowMs) },
+    );
+
+    // 首个命中事件（workspace.create.after）触发恢复重投
+    const wsAfter = hooksMap.get("workspace.create.after");
+    assert.ok(wsAfter);
+    await wsAfter!({ workspace: { id: "ws-1" } }, { paseo });
+
+    assert.equal(creations.length, 0, "recovery must reuse existing successor without creating another");
+    assert.equal(succState.sentMessages.length, 1);
+    assert.equal(succState.sentMessages[0]!.options?.messageId, "context-handoff-init:main-reload:t-reload");
+    assert.equal(mainState.appendedItems.length, 1);
+    assert.equal(succState.appendedItems.length, 1);
+
+    const reloadedAgentState = await storeReloaded.getAgentState("main-reload");
+    assert.equal(reloadedAgentState.handoffDone, true);
+    assert.equal(
+      (reloadedAgentState as unknown as { pendingInitialPrompt?: unknown }).pendingInitialPrompt,
+      undefined,
+    );
+
+    // successor 首轮完成后触发归档计时激活
+    succState.timeline.push(makeTurnEntry(1, "succ-t1", { type: "assistant_message", text: "first turn done" }));
+    const turnAfter = hooksMap.get("agent.turn.after");
+    assert.ok(turnAfter);
+    await turnAfter!(makeHookEvent(succState.snapshot, "succ-t1"), { paseo });
+
+    const activated = await storeReloaded.getPendingArchive("main-reload");
+    assert.ok(activated);
+    assert.equal(activated.dueAt, nowMs + 30 * 60_000);
+    assert.equal(schedulerReloaded.has("main-reload"), true);
+    cleanup();
   });
 });

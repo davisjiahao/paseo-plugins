@@ -9,11 +9,12 @@ Unified Paseo plugin for automatic context handoff and `/compact` fallback acros
 - **Main Agent Auto-Handoff (default 300k tokens)**
   - Extracts initial instruction, latest todo/plan, recent conversation, touched files, commands, and errors.
   - Redacts API keys, Bearer/Authorization tokens, cookies, URL passwords, and private keys, saving a `0600` markdown transcript under `~/.paseo/plugin-data/context-handoff/handoffs/`.
-  - Spawns a standalone top-level session in the same workspace (or `cwd`) with `[Handoff]` prefix and appends a clickable timeline notice row in the old main session.
+  - Spawns a standalone top-level session in the same workspace (or `cwd`) with `[Handoff]` prefix, writes previous session ID/title/transcript into the handoff prompt, and appends bidirectional clickable timeline notices between the old and successor sessions.
 - **Subagent Auto-Handoff (default 250k tokens, `auto-spawn-and-notify-parent`)**
   - Detects subagents via `parentAgentId` and `labels["paseo.parent-agent-id"]`.
   - Spawns the successor subagent nested under the same `parentId` (setting both `parent` and `labels["paseo.parent-agent-id"]` for Paseo & Atrium compatibility), preserving role prefixes (`[rd]`, `[fe]`, `[qa]`, `[cr]`, `[easy]`) and `[PASEO-EFFICIENCY-GUARD]`.
-  - Notifies the unarchived parent agent with the successor ID, target model, and handoff transcript path, and archives the old subagent by default.
+  - Notifies the unarchived parent agent with the successor ID, target model, handoff transcript path, and delayed archive schedule; when `archiveOld*` is enabled, `archiveDelayMinutes` (default `30` after successor's first completed turn, `0` immediate, `-1` never) persists pending archives in `state.json` for reload recovery.
+  - **Known limitations**: Because Paseo 0.18.1 passes no API to `contribute()` and emits no plugin-ready event, overdue pending archives after a plugin reload wait until the next session or workspace event to run (persisted state is preserved, only delayed). Host archiving is unconditional (`archive_agent_request` carries only `agentId`), so even though the plugin re-validates immediately beforehand, starting a new turn in the old session right as the delay expires leaves a residual race window where that turn may be cancelled. Eliminating both limitations requires host startup hooks and conditional archive support.
 - **Automatic `/compact` Fallback (default 350k main / 300k subagent)**
   - If an unarchived session reaches its compact threshold and supports the `/compact` slash command, sends `"/compact"` (`activeTurnBehavior: "steer"`).
   - Never re-triggers inside a compaction turn.
