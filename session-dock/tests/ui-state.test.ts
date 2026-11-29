@@ -1,0 +1,268 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+// 原因：在 T4 TDD RED 阶段导入客户端胶囊与面板显隐状态机模块；业务背景：闭合 TC-SD001-13 全部状态机与持久化边界；影响范围：client/ui-state.ts。
+import {
+  DISMISSED_ISSUE_KEYS_LIMIT,
+  collapseDockUiState,
+  computeDockVisibility,
+  expandDockUiState,
+  getDockUiStorageKey,
+  readDockUiState,
+  reconcileDockUiState,
+  toggleDockUiState,
+  writeDockUiState,
+  type StorageLike,
+} from "../client/ui-state";
+import { hasIncompleteTodo } from "../shared/hud-rules";
+
+function createMemoryStorage(initial?: Record<string, string>): StorageLike & { store: Map<string, string> } {
+  const store = new Map<string, string>(Object.entries(initial ?? {}));
+  return {
+    store,
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+  };
+}
+
+test("TC-SD001-13 (1/3): 空闲恒显胶囊、四展开条件各自为真与 pending/in_progress Todo 展开", () => {
+  const defaultState = { manualState: "auto" as const, dismissedIssueKeys: [], updatedAt: 0 };
+
+  // 原因：验证空闲且无子任务/告警/未完 Todo 时 pillVisible 恒为 true、cardExpanded 为 false；业务背景：确保空闲始终有底部回看入口；影响范围：computeDockVisibility。
+  const idleVis = computeDockVisibility({
+    isEligibleParent: true,
+    hasChildren: false,
+    isMainRunning: false,
+    hasActiveAlert: false,
+    hasIncompleteTodo: false,
+    activeHighIssues: [],
+    persistedState: defaultState,
+  });
+  assert.equal(idleVis.pillVisible, true);
+  assert.equal(idleVis.cardExpanded, false);
+
+  // 原因：验证非合格主会话（archived/background/internal）胶囊与面板均不显示；业务背景：防辅助会话污染 UI；影响范围：pillVisible。
+  const ineligibleVis = computeDockVisibility({
+    isEligibleParent: false,
+    hasChildren: true,
+    isMainRunning: true,
+    hasActiveAlert: true,
+    hasIncompleteTodo: true,
+    activeHighIssues: [{ key: "looping:same:abc" }],
+    persistedState: defaultState,
+  });
+  assert.equal(ineligibleVis.pillVisible, false);
+  assert.equal(ineligibleVis.cardExpanded, false);
+
+  // 原因：验证四项自动展开条件各自单独为真时 cardExpanded 均为 true；业务背景：覆盖 hasChildren / isMainRunning / hasActiveAlert / hasIncompleteTodo；影响范围：3 级状态机。
+  assert.equal(
+    computeDockVisibility({
+      isEligibleParent: true,
+      hasChildren: true,
+      isMainRunning: false,
+      hasActiveAlert: false,
+      hasIncompleteTodo: false,
+      activeHighIssues: [],
+      persistedState: defaultState,
+    }).cardExpanded,
+    true,
+  );
+  assert.equal(
+    computeDockVisibility({
+      isEligibleParent: true,
+      hasChildren: false,
+      isMainRunning: true,
+      hasActiveAlert: false,
+      hasIncompleteTodo: false,
+      activeHighIssues: [],
+      persistedState: defaultState,
+    }).cardExpanded,
+    true,
+  );
+  assert.equal(
+    computeDockVisibility({
+      isEligibleParent: true,
+      hasChildren: false,
+      isMainRunning: false,
+      hasActiveAlert: true,
+      hasIncompleteTodo: false,
+      activeHighIssues: [],
+      persistedState: defaultState,
+    }).cardExpanded,
+    true,
+  );
+
+  // 原因：联动校验 shared/hud-rules.ts hasIncompleteTodo 对 pending 与 in_progress 均返回 true 并触发自动展开；业务背景：防止计划刚生成或执行中收起；影响范围：Todo 展开契约。
+  const pendingOnly = hasIncompleteTodo([{ id: "t1", text: "待执行步骤", completed: false, status: "pending" }]);
+  const inProgressOnly = hasIncompleteTodo([
+    { id: "t2", text: "执行中步骤", completed: false, status: "in_progress" },
+  ]);
+  assert.equal(pendingOnly, true);
+  assert.equal(inProgressOnly, true);
+  assert.equal(
+    computeDockVisibility({
+      isEligibleParent: true,
+      hasChildren: false,
+      isMainRunning: false,
+      hasActiveAlert: false,
+      hasIncompleteTodo: pendingOnly,
+      activeHighIssues: [],
+      persistedState: defaultState,
+    }).cardExpanded,
+    true,
+  );
+  assert.equal(
+    computeDockVisibility({
+      isEligibleParent: true,
+      hasChildren: false,
+      isMainRunning: false,
+      hasActiveAlert: false,
+      hasIncompleteTodo: inProgressOnly,
+      activeHighIssues: [],
+      persistedState: defaultState,
+    }).cardExpanded,
+    true,
+  );
+});
+
+test("TC-SD001-13 (2/3): 点击空闲胶囊展开跨 tick 保持展开，多告警 A+B 折叠后刷新/重算不抖动弹开，新告警 C 破窗", () => {
+  const agentId = "main-agent-1";
+  const storage = createMemoryStorage();
+  const key = getDockUiStorageKey(agentId);
+  assert.equal(key, "session-dock:ui:v1:main-agent-1");
+
+  // 原因：模拟空闲态点击胶囊展开，验证跨 tick 重算后仍保持展开供回看摘要；业务背景：防止 1s/5s tick 立即把用户手动展开收起；影响范围：manualState=expanded。
+  const expandedState = expandDockUiState(readDockUiState(agentId, storage), 1_000);
+  writeDockUiState(agentId, expandedState, storage);
+  const storedAfterExpand = JSON.parse(storage.store.get(key) ?? "{}");
+  assert.equal(storedAfterExpand.manualState, "expanded");
+
+  const nextTickIdle = reconcileDockUiState(
+    {
+      agentId,
+      isEligibleParent: true,
+      hasChildren: false,
+      isMainRunning: false,
+      hasActiveAlert: false,
+      hasIncompleteTodo: false,
+      activeHighIssues: [],
+    },
+    storage,
+    6_000,
+  );
+  assert.equal(nextTickIdle.pillVisible, true);
+  assert.equal(nextTickIdle.cardExpanded, true);
+
+  // 原因：同时存在两条高等级告警 A 与 B 时手动折叠一次，验证刷新与下一 tick 均保持收起；业务背景：防止 A+B 并存时 B 立即破窗抖动弹开；影响范围：dismissedIssueKeys。
+  const issueA = { key: "repeat_fail:shell:npm_test" };
+  const issueB = { key: "stuck:main" };
+  const collapsedAB = collapseDockUiState(readDockUiState(agentId, storage), [issueA, issueB], 10_000);
+  writeDockUiState(agentId, collapsedAB, storage);
+
+  const afterReloadAB = reconcileDockUiState(
+    {
+      agentId,
+      isEligibleParent: true,
+      hasChildren: true,
+      isMainRunning: true,
+      hasActiveAlert: true,
+      hasIncompleteTodo: true,
+      activeHighIssues: [issueA, issueB],
+    },
+    storage,
+    15_000,
+  );
+  assert.equal(afterReloadAB.pillVisible, true);
+  assert.equal(afterReloadAB.cardExpanded, false);
+
+  // 原因：注入提示级告警（非 activeHighIssues）不得破窗；业务背景：仅高危告警允许穿透手动折叠；影响范围：Priority 1。
+  const afterInfoAlert = reconcileDockUiState(
+    {
+      agentId,
+      isEligibleParent: true,
+      hasChildren: true,
+      isMainRunning: true,
+      hasActiveAlert: true,
+      hasIncompleteTodo: true,
+      activeHighIssues: [issueA, issueB],
+    },
+    storage,
+    20_000,
+  );
+  assert.equal(afterInfoAlert.cardExpanded, false);
+
+  // 原因：注入不在 dismissedIssueKeys 中的全新高危告警 C，必须穿透折叠强制展开并重置 manualState 为 auto；业务背景：高危新阻塞必须及时提醒；影响范围：Priority 1。
+  const issueC = { key: "looping:same:read:foo" };
+  const afterNewIssueC = reconcileDockUiState(
+    {
+      agentId,
+      isEligibleParent: true,
+      hasChildren: true,
+      isMainRunning: true,
+      hasActiveAlert: true,
+      hasIncompleteTodo: true,
+      activeHighIssues: [issueA, issueB, issueC],
+    },
+    storage,
+    25_000,
+  );
+  assert.equal(afterNewIssueC.cardExpanded, true);
+  assert.equal(readDockUiState(agentId, storage).manualState, "auto");
+
+  // 原因：验证 toggleDockUiState 在展开态切换为折叠态时同步记录所有当前高危告警键；业务背景：胶囊与收起按钮共用切换逻辑；影响范围：toggleDockUiState。
+  const toggled = toggleDockUiState(true, readDockUiState(agentId, storage), [issueA, issueC], 30_000);
+  assert.equal(toggled.manualState, "collapsed");
+  assert.deepEqual(toggled.dismissedIssueKeys, [issueA.key, issueC.key]);
+});
+
+test("TC-SD001-13 (3/3): dismissedIssueKeys 去重上限 16 键与坏 JSON/配额异常容错", () => {
+  const agentId = "main-corrupt";
+  const key = getDockUiStorageKey(agentId);
+
+  // 原因：验证损坏 JSON 与非数组 dismissedIssueKeys 安全回退默认值不崩溃；业务背景：防 localStorage 脏数据致白屏；影响范围：readDockUiState。
+  const corruptStorage = createMemoryStorage({ [key]: "{bad-json" });
+  assert.deepEqual(readDockUiState(agentId, corruptStorage), {
+    manualState: "auto",
+    dismissedIssueKeys: [],
+    updatedAt: 0,
+  });
+
+  const nonArrayStorage = createMemoryStorage({
+    [key]: JSON.stringify({ manualState: "collapsed", dismissedIssueKeys: 123, updatedAt: 99 }),
+  });
+  assert.deepEqual(readDockUiState(agentId, nonArrayStorage), {
+    manualState: "collapsed",
+    dismissedIssueKeys: [],
+    updatedAt: 99,
+  });
+
+  // 原因：验证超过 16 个键时去重并保留最近 16 个；业务背景：防止 localStorage 无限膨胀；影响范围：DISMISSED_ISSUE_KEYS_LIMIT。
+  const manyIssues = Array.from({ length: 24 }, (_, idx) => ({ key: `issue-${idx}` }));
+  const collapsedMany = collapseDockUiState(
+    { manualState: "auto", dismissedIssueKeys: ["issue-0", "issue-23"], updatedAt: 1 },
+    manyIssues,
+    5_000,
+  );
+  assert.equal(collapsedMany.dismissedIssueKeys.length, DISMISSED_ISSUE_KEYS_LIMIT);
+  assert.equal(collapsedMany.dismissedIssueKeys[0], "issue-8");
+  assert.equal(collapsedMany.dismissedIssueKeys[15], "issue-23");
+
+  // 原因：验证写入抛 QuotaExceededError 时静默捕获返回 false 而不抛出异常；业务背景：隐身模式或配额满降级；影响范围：writeDockUiState。
+  const throwingStorage: StorageLike = {
+    getItem() {
+      throw new Error("SecurityError");
+    },
+    setItem() {
+      throw new Error("QuotaExceededError");
+    },
+  };
+  assert.deepEqual(readDockUiState(agentId, throwingStorage), {
+    manualState: "auto",
+    dismissedIssueKeys: [],
+    updatedAt: 0,
+  });
+  assert.equal(writeDockUiState(agentId, collapsedMany, throwingStorage), false);
+});

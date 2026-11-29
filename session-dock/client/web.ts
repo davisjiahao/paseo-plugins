@@ -1,6 +1,13 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
 import {
+  evaluateSessionHud,
+  sanitizeHudLine,
+  type HudTimelineInputItem,
+  type SessionHudEvaluation,
+} from "../shared/hud-rules";
+import type { SessionHudRemoteState } from "../shared/rpc";
+import {
   canArchiveSubagent,
   formatContextTokens,
   formatProviderModel,
@@ -291,6 +298,87 @@ const DOCK_STYLES_CSS = `
     [${DOCK_HOST_ATTR}] .sd-collapse-btn:hover {
       background: color-mix(in srgb, var(--sd-fg) 7%, transparent);
       color: var(--sd-fg);
+    }
+    /* 原因：为单卡片中段 HUD 与顶栏操作/徽标补充统一样式，完全复用 --sd-* 主题变量；业务背景：单卡片零叠层；影响范围：web.ts。 */
+    [${DOCK_HOST_ATTR}] .sd-header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    [${DOCK_HOST_ATTR}] .sd-alert-badge {
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--sd-danger) 14%, transparent);
+      color: var(--sd-danger);
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-autosteer-badge {
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--sd-warning) 14%, transparent);
+      color: var(--sd-warning);
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-steer-btn,
+    [${DOCK_HOST_ATTR}] .sd-refresh-btn {
+      appearance: none;
+      -webkit-appearance: none;
+      border: 1px solid var(--sd-border);
+      background: var(--sd-surface0);
+      color: var(--sd-fg);
+      font-size: 10.5px;
+      font-weight: 500;
+      line-height: 1;
+      padding: 4px 7px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-steer-btn {
+      border-color: color-mix(in srgb, var(--sd-warning) 45%, var(--sd-border));
+      color: var(--sd-warning);
+    }
+    [${DOCK_HOST_ATTR}] .sd-steer-btn:disabled,
+    [${DOCK_HOST_ATTR}] .sd-refresh-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-section {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 12px;
+      border-bottom: 1px solid color-mix(in srgb, var(--sd-border) 55%, transparent);
+      font-size: 11.5px;
+      line-height: 1.4;
+      color: var(--sd-fg);
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-section:last-child {
+      border-bottom: none;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-line,
+    [${DOCK_HOST_ATTR}] .sd-hud-findings,
+    [${DOCK_HOST_ATTR}] .sd-hud-degraded {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--sd-fg-muted);
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-blocked {
+      color: var(--sd-danger);
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-error {
+      color: var(--sd-warning);
+      font-size: 11px;
     }
     [${DOCK_HOST_ATTR}] .sd-list {
       max-height: 192px;
@@ -674,6 +762,20 @@ function getToneColor(tone: ReturnType<typeof getSubagentStatusMeta>["tone"]): s
   }
 }
 
+// 原因：向后兼容扩展单卡片 HUD 视图模型，所有新增字段设为 optional 以保证原调用方与既有 1035 行单测零破坏；业务背景：CONTRACT-SD001-04；影响范围：web.ts。
+export interface DockHudViewModel {
+  readonly evaluation?: SessionHudEvaluation | null;
+  readonly evaluationError?: string | null;
+  readonly remoteState?: SessionHudRemoteState | null;
+  readonly activeTurnId?: string | null;
+  readonly mainAgentStatus?: "initializing" | "idle" | "running" | "error" | "closed";
+  readonly steerPending?: boolean;
+  readonly steerError?: string | null;
+  readonly summaryRefreshPending?: boolean;
+  readonly summaryRefreshError?: string | null;
+  readonly timelineItems?: readonly HudTimelineInputItem[];
+}
+
 export interface SyncSubagentDockOptions {
   readonly platform: "ios" | "android" | "web";
   readonly anchorEl: unknown;
@@ -682,6 +784,9 @@ export interface SyncSubagentDockOptions {
   readonly subagents: readonly SubagentSnapshotLike[];
   readonly archivingIds: ReadonlySet<string>;
   readonly theme: PluginTheme;
+  readonly hud?: DockHudViewModel | null;
+  readonly onSteer?: (issueKey?: string) => void | Promise<void>;
+  readonly onRefreshSummary?: () => void | Promise<void>;
   readonly onToggleCollapse: () => void;
   readonly onSelectSubagent: (subagent: SubagentSnapshotLike) => void;
   readonly onArchiveSubagent: (subagent: SubagentSnapshotLike) => Promise<void>;
@@ -904,14 +1009,16 @@ export function unmountSubagentDock(platform: "ios" | "android" | "web", agentId
   }
 }
 
-/** 在 Web/Desktop 端挂载并同步对应父会话 ComposerDock 上方的常驻子 Agent 列表。 */
+/** 在 Web/Desktop 端挂载并同步对应父会话 ComposerDock 上方的唯一单卡片 `.sd-card`（融合 HUD 与子 Agent 列表）。 */
 export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = true): void {
   if (!isWebEnvironment(options.platform) || typeof document === "undefined") return;
   clearPendingMountFrame(options.parentAgentId);
   ensureStyles();
   pinPillFirstInComposerTrack(options.anchorEl);
 
-  if (!options.visible || options.subagents.length === 0) {
+  const hasHudMode = options.hud !== undefined && options.hud !== null;
+  // 原因：保持未传 hud 时的既有兼容行为（0 子 Agent 即卸载）；传入 hud 时即使 0 子 Agent 也允许展示主会话 HUD 单卡片；业务背景：TC-SD001-12 与回归兼容；影响范围：syncSubagentDock。
+  if (!options.visible || (!hasHudMode && options.subagents.length === 0)) {
     unmountSubagentDock(options.platform, options.parentAgentId);
     return;
   }
@@ -964,6 +1071,76 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     (item) => item.status === "running" || item.status === "initializing" || Boolean(item.requiresAttention),
   ).length;
 
+  // 原因：先在独立 try-catch 中解析与构建 HUD 数据，避免任何畸形时间线或 getter 异常拖垮顶栏与下方 .sd-list；业务背景：TC-SD001-15；影响范围：HUD 隔离降级。
+  let hudResolved: {
+    degraded: boolean;
+    evaluation: SessionHudEvaluation | null;
+    remoteState: SessionHudRemoteState | null;
+    activeTurnId: string | null;
+    mainAgentStatus?: DockHudViewModel["mainAgentStatus"];
+    steerPending: boolean;
+    steerError: string | null;
+    summaryRefreshPending: boolean;
+    summaryRefreshError: string | null;
+  } = {
+    degraded: false,
+    evaluation: null,
+    remoteState: null,
+    activeTurnId: null,
+    mainAgentStatus: undefined,
+    steerPending: false,
+    steerError: null,
+    summaryRefreshPending: false,
+    summaryRefreshError: null,
+  };
+
+  if (hasHudMode) {
+    try {
+      const hud = options.hud!;
+      const activeTurnId = hud.activeTurnId ?? null;
+      let evaluation = hud.evaluation ?? null;
+      if (!evaluation && hud.timelineItems && !hud.evaluationError) {
+        evaluation = evaluateSessionHud({
+          items: hud.timelineItems,
+          agentStatus: hud.mainAgentStatus,
+          activeSubagents: options.subagents,
+          activeTurnId,
+        });
+      }
+      hudResolved = {
+        degraded: Boolean(hud.evaluationError),
+        evaluation,
+        remoteState: hud.remoteState ?? null,
+        activeTurnId,
+        mainAgentStatus: hud.mainAgentStatus,
+        steerPending: Boolean(hud.steerPending),
+        steerError: hud.steerError ?? null,
+        summaryRefreshPending: Boolean(hud.summaryRefreshPending),
+        summaryRefreshError: hud.summaryRefreshError ?? null,
+      };
+    } catch {
+      console.warn("[session-dock] HUD 数据解析降级");
+      hudResolved = {
+        ...hudResolved,
+        degraded: true,
+        evaluation: null,
+      };
+    }
+  }
+
+  const evalData = hudResolved.evaluation;
+  const activeHighIssues = evalData?.activeHighIssues ?? [];
+  const liveIssues = evalData?.liveIssues ?? [];
+  const remoteAutoSteer = hudResolved.remoteState?.autoSteer ?? null;
+  // 原因：仅当前活跃回合的 autoSteer 计数才允许显示「已自动纠偏 N/2」徽标；业务背景：旧回合隔离；影响范围：顶栏徽标。
+  const matchingAutoSteer =
+    remoteAutoSteer &&
+    hudResolved.activeTurnId &&
+    remoteAutoSteer.turnId === hudResolved.activeTurnId &&
+    remoteAutoSteer.count > 0
+      ? remoteAutoSteer
+      : null;
+
   const headerEl = document.createElement("div");
   headerEl.className = "sd-header";
 
@@ -972,25 +1149,89 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
 
   const headerDotEl = document.createElement("span");
   headerDotEl.className = "sd-header-dot";
-  headerDotEl.style.setProperty(
-    "background-color",
-    activeCount > 0 ? "var(--sd-accent)" : "var(--sd-fg-muted)",
-  );
+  const headerDotColor =
+    activeHighIssues.length > 0 || hudResolved.mainAgentStatus === "error"
+      ? "var(--sd-danger)"
+      : evalData?.hasActiveAlert || Boolean(hudResolved.remoteState?.summary?.blocked)
+        ? "var(--sd-warning)"
+        : activeCount > 0 ||
+            hudResolved.mainAgentStatus === "running" ||
+            hudResolved.mainAgentStatus === "initializing"
+          ? "var(--sd-accent)"
+          : hasHudMode
+            ? "var(--sd-success)"
+            : "var(--sd-fg-muted)";
+  headerDotEl.style.setProperty("background-color", headerDotColor);
 
   const headerLabelEl = document.createElement("span");
   headerLabelEl.className = "sd-header-label";
-  headerLabelEl.textContent = "子 Agent";
-
-  const countBadgeEl = document.createElement("span");
-  countBadgeEl.className = "sd-count-badge";
-  countBadgeEl.textContent =
-    activeCount > 0
-      ? `${options.subagents.length} · ${activeCount} 进行中`
-      : `${options.subagents.length}`;
+  headerLabelEl.textContent = hasHudMode ? "会话状态" : "子 Agent";
 
   headerTitleEl.appendChild(headerDotEl);
   headerTitleEl.appendChild(headerLabelEl);
-  headerTitleEl.appendChild(countBadgeEl);
+
+  if (!hasHudMode || options.subagents.length > 0) {
+    const countBadgeEl = document.createElement("span");
+    countBadgeEl.className = "sd-count-badge";
+    countBadgeEl.textContent =
+      activeCount > 0
+        ? `${options.subagents.length} · ${activeCount} 进行中`
+        : `${options.subagents.length}`;
+    headerTitleEl.appendChild(countBadgeEl);
+  }
+
+  if (activeHighIssues.length > 0) {
+    const alertBadgeEl = document.createElement("span");
+    alertBadgeEl.className = "sd-alert-badge";
+    alertBadgeEl.textContent = `${activeHighIssues.length} 告警`;
+    headerTitleEl.appendChild(alertBadgeEl);
+  }
+
+  if (matchingAutoSteer) {
+    const steerBadgeEl = document.createElement("span");
+    steerBadgeEl.className = "sd-autosteer-badge";
+    steerBadgeEl.textContent = `已自动纠偏 ${matchingAutoSteer.count}/${matchingAutoSteer.maxPerTurn}`;
+    headerTitleEl.appendChild(steerBadgeEl);
+  }
+
+  headerEl.appendChild(headerTitleEl);
+
+  const headerActionsEl = document.createElement("div");
+  headerActionsEl.className = "sd-header-actions";
+
+  // 原因：有活跃告警且提供 onSteer 时渲染手动纠偏按钮，点击走唯一 RPC 通道；业务背景：CONTRACT-SD001-03；影响范围：顶栏按钮。
+  if (hasHudMode && liveIssues.length > 0 && options.onSteer) {
+    const steerBtn = document.createElement("button");
+    steerBtn.type = "button";
+    steerBtn.className = "sd-steer-btn";
+    steerBtn.disabled = hudResolved.steerPending || !hudResolved.activeTurnId;
+    steerBtn.textContent = hudResolved.steerPending ? "纠偏中..." : "纠偏 Steer";
+    const topIssueKey = liveIssues[0]?.key;
+    steerBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      event.preventDefault();
+      if (steerBtn.disabled) return;
+      void options.onSteer?.(topIssueKey);
+    });
+    headerActionsEl.appendChild(steerBtn);
+  }
+
+  if (hasHudMode && options.onRefreshSummary) {
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "sd-refresh-btn";
+    const summaryBusy =
+      hudResolved.summaryRefreshPending || Boolean(hudResolved.remoteState?.summaryRunning);
+    refreshBtn.disabled = summaryBusy;
+    refreshBtn.textContent = summaryBusy ? "摘要中..." : "刷新摘要";
+    refreshBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      event.preventDefault();
+      if (refreshBtn.disabled) return;
+      void options.onRefreshSummary?.();
+    });
+    headerActionsEl.appendChild(refreshBtn);
+  }
 
   const collapseBtn = document.createElement("button");
   collapseBtn.type = "button";
@@ -1002,122 +1243,236 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     options.onToggleCollapse();
   });
 
-  headerEl.appendChild(headerTitleEl);
-  headerEl.appendChild(collapseBtn);
+  if (hasHudMode) {
+    headerActionsEl.appendChild(collapseBtn);
+    headerEl.appendChild(headerActionsEl);
+  } else {
+    headerEl.appendChild(collapseBtn);
+  }
   cardEl.appendChild(headerEl);
 
-  const listEl = document.createElement("div");
-  listEl.className = "sd-list";
+  // 原因：渲染中段 .sd-hud-section 并全程包裹 try-catch 降级保护（绝不输出堆栈文本，绝不中断 .sd-list）；业务背景：TC-SD001-12/15；影响范围：.sd-hud-section。
+  if (hasHudMode) {
+    const hudSectionEl = document.createElement("div");
+    hudSectionEl.className = "sd-hud-section";
+    let shouldAppendHud = false;
 
-  const nowMs = Date.now();
-  for (const child of options.subagents) {
-    const rowEl = document.createElement("div");
-    rowEl.className = "sd-row";
-    const statusMeta = getSubagentStatusMeta(child);
-    const statusText = formatSubagentStatusWithElapsed(child, nowMs);
-    const title = getSubagentDisplayTitle(child);
-    const modelText = formatProviderModel(child);
-    const thinkingOption = getSubagentThinkingOption(child);
-    const modelWithThinking = thinkingOption ? `${modelText} · ${thinkingOption}` : modelText;
-    const tokenDetails = getSubagentTokenDetails(child.lastUsage, child.provider);
-    const fallbackCtx = !tokenDetails.fullText ? formatContextTokens(child.lastUsage) : "";
-    const tokenTooltip = tokenDetails.fullText || (fallbackCtx ? `ctx ${fallbackCtx}` : "");
-    rowEl.title = `${title} · ${statusText} · ${modelWithThinking}${tokenTooltip ? ` · ${tokenTooltip}` : ""}`;
-    rowEl.addEventListener("click", () => {
-      options.onSelectSubagent(child);
-    });
+    try {
+      if (hudResolved.degraded) {
+        const degradedEl = document.createElement("div");
+        degradedEl.className = "sd-hud-degraded";
+        degradedEl.textContent = "状态监控暂不可用";
+        hudSectionEl.appendChild(degradedEl);
+        shouldAppendHud = true;
+      } else {
+        const statusParts: string[] = [];
+        for (const issue of liveIssues.slice(0, 2)) {
+          statusParts.push(issue.text);
+        }
+        if (evalData?.testStatus) {
+          statusParts.push(evalData.testStatus.text);
+        }
+        if (evalData && evalData.todos.length > 0) {
+          const doneCount = evalData.todos.filter(
+            (t) => Boolean(t.completed) || t.status === "completed",
+          ).length;
+          statusParts.push(`Todo ${doneCount}/${evalData.todos.length}`);
+        }
+        if (statusParts.length > 0) {
+          const lineEl = document.createElement("div");
+          lineEl.className = "sd-hud-line";
+          lineEl.textContent = statusParts.join(" · ");
+          hudSectionEl.appendChild(lineEl);
+          shouldAppendHud = true;
+        }
 
-    const rowMainEl = document.createElement("div");
-    rowMainEl.className = "sd-row-main";
+        const summary = hudResolved.remoteState?.summary ?? null;
+        if (summary) {
+          const summaryBits: string[] = [];
+          if (summary.goal) summaryBits.push(`目标: ${summary.goal}`);
+          if (summary.progressDone) summaryBits.push(`已完成: ${summary.progressDone}`);
+          if (summary.progressCurrent) summaryBits.push(`进行中: ${summary.progressCurrent}`);
+          if (summaryBits.length > 0) {
+            const sumEl = document.createElement("div");
+            sumEl.className = "sd-hud-line";
+            sumEl.textContent = summaryBits.join(" · ");
+            hudSectionEl.appendChild(sumEl);
+            shouldAppendHud = true;
+          }
+          if (summary.blocked) {
+            const blockedEl = document.createElement("div");
+            blockedEl.className = "sd-hud-blocked";
+            blockedEl.textContent = `⛔ ${summary.blocked}`;
+            hudSectionEl.appendChild(blockedEl);
+            shouldAppendHud = true;
+          }
+          if (summary.reviewFindings.length > 0) {
+            const findingsEl = document.createElement("div");
+            findingsEl.className = "sd-hud-findings";
+            findingsEl.textContent = `⚖AI ${summary.reviewFindings
+              .slice(0, 3)
+              .map((f) => `${f.fixed ? "✓" : "!"}${f.issue}`)
+              .join("；")}`;
+            hudSectionEl.appendChild(findingsEl);
+            shouldAppendHud = true;
+          }
+        }
 
-    const rowTopEl = document.createElement("div");
-    rowTopEl.className = "sd-row-top";
+        const feedbackErr = hudResolved.steerError ?? hudResolved.summaryRefreshError;
+        if (feedbackErr) {
+          const errEl = document.createElement("div");
+          errEl.className = "sd-hud-error";
+          // 原因：前端展示异常反馈前再走一次 sanitizeHudLine；业务背景：防止端到端网络/RPC 错误文本夹带敏感凭据；影响范围：.sd-hud-error。
+          errEl.textContent = sanitizeHudLine(feedbackErr).slice(0, 120);
+          hudSectionEl.appendChild(errEl);
+          shouldAppendHud = true;
+        }
 
-    const dotEl = document.createElement("span");
-    dotEl.className = statusMeta.pulse ? "sd-dot sd-dot-pulse" : "sd-dot";
-    dotEl.style.setProperty("background-color", getToneColor(statusMeta.tone));
-    dotEl.title = statusText;
-    rowTopEl.appendChild(dotEl);
-
-    const titleEl = document.createElement("span");
-    titleEl.className = "sd-title";
-    titleEl.textContent = title;
-    rowTopEl.appendChild(titleEl);
-
-    const statusEl = document.createElement("span");
-    statusEl.className = `sd-status sd-status-${statusMeta.tone}`;
-    statusEl.textContent = statusText;
-    rowTopEl.appendChild(statusEl);
-    rowMainEl.appendChild(rowTopEl);
-
-    const metaEl = document.createElement("div");
-    metaEl.className = "sd-meta";
-
-    const modelGroupEl = document.createElement("span");
-    modelGroupEl.className = "sd-model-group";
-
-    const modelEl = document.createElement("span");
-    modelEl.className = "sd-model";
-    modelEl.textContent = modelText;
-    modelGroupEl.appendChild(modelEl);
-
-    if (thinkingOption) {
-      const thinkingEl = document.createElement("span");
-      thinkingEl.className = "sd-thinking";
-      thinkingEl.textContent = thinkingOption;
-      modelGroupEl.appendChild(thinkingEl);
-    }
-    metaEl.appendChild(modelGroupEl);
-
-    const tokenParts = [
-      tokenDetails.contextText,
-      tokenDetails.inputText,
-      tokenDetails.outputText,
-      tokenDetails.cacheText,
-    ].filter(Boolean);
-    if (tokenParts.length === 0 && fallbackCtx) {
-      tokenParts.push(`ctx ${fallbackCtx}`);
-    }
-
-    if (tokenParts.length > 0) {
-      const tokensEl = document.createElement("span");
-      tokensEl.className = "sd-tokens";
-      for (const part of tokenParts) {
-        const itemEl = document.createElement("span");
-        itemEl.className = "sd-token-item";
-        itemEl.textContent = part;
-        tokensEl.appendChild(itemEl);
+        if (!shouldAppendHud && options.subagents.length === 0) {
+          const emptyEl = document.createElement("div");
+          emptyEl.className = "sd-hud-line";
+          emptyEl.textContent =
+            hudResolved.mainAgentStatus === "running" ||
+            hudResolved.mainAgentStatus === "initializing"
+              ? "主会话运行中，暂无异常告警"
+              : "主会话空闲，暂无异常或摘要";
+          hudSectionEl.appendChild(emptyEl);
+          shouldAppendHud = true;
+        }
       }
-      metaEl.appendChild(tokensEl);
-    }
-    rowMainEl.appendChild(metaEl);
-    rowEl.appendChild(rowMainEl);
-
-    if (canArchiveSubagent(child)) {
-      const archiveBtn = document.createElement("button");
-      archiveBtn.type = "button";
-      archiveBtn.className = "sd-archive-btn";
-      const isArchiving = options.archivingIds.has(child.id);
-      archiveBtn.disabled = isArchiving;
-      archiveBtn.textContent = isArchiving ? "归档中" : "归档";
-      archiveBtn.addEventListener("click", (event) => {
-        event.stopPropagation();
-        event.preventDefault();
-        if (archiveBtn.disabled) return;
-        archiveBtn.disabled = true;
-        archiveBtn.textContent = "归档中";
-        void options.onArchiveSubagent(child);
-      });
-      rowEl.appendChild(archiveBtn);
+    } catch {
+      console.warn("[session-dock] HUD DOM 渲染降级");
+      const fallbackEl = document.createElement("div");
+      fallbackEl.className = "sd-hud-degraded";
+      fallbackEl.textContent = "状态监控暂不可用";
+      hudSectionEl.replaceChildren(fallbackEl);
+      shouldAppendHud = true;
     }
 
-    listEl.appendChild(rowEl);
+    if (shouldAppendHud) {
+      cardEl.appendChild(hudSectionEl);
+    }
   }
 
-  cardEl.appendChild(listEl);
+  // 原因：仅当存在子 Agent 时渲染 .sd-list；0 子 Agent 时不渲染 .sd-list 节点；业务背景：TC-SD001-12；影响范围：单卡片布局。
+  if (options.subagents.length > 0) {
+    const listEl = document.createElement("div");
+    listEl.className = "sd-list";
+
+    const nowMs = Date.now();
+    for (const child of options.subagents) {
+      const rowEl = document.createElement("div");
+      rowEl.className = "sd-row";
+      const statusMeta = getSubagentStatusMeta(child);
+      const statusText = formatSubagentStatusWithElapsed(child, nowMs);
+      const title = getSubagentDisplayTitle(child);
+      const modelText = formatProviderModel(child);
+      const thinkingOption = getSubagentThinkingOption(child);
+      const modelWithThinking = thinkingOption ? `${modelText} · ${thinkingOption}` : modelText;
+      const tokenDetails = getSubagentTokenDetails(child.lastUsage, child.provider);
+      const fallbackCtx = !tokenDetails.fullText ? formatContextTokens(child.lastUsage) : "";
+      const tokenTooltip = tokenDetails.fullText || (fallbackCtx ? `ctx ${fallbackCtx}` : "");
+      rowEl.title = `${title} · ${statusText} · ${modelWithThinking}${tokenTooltip ? ` · ${tokenTooltip}` : ""}`;
+      rowEl.addEventListener("click", () => {
+        options.onSelectSubagent(child);
+      });
+
+      const rowMainEl = document.createElement("div");
+      rowMainEl.className = "sd-row-main";
+
+      const rowTopEl = document.createElement("div");
+      rowTopEl.className = "sd-row-top";
+
+      const dotEl = document.createElement("span");
+      dotEl.className = statusMeta.pulse ? "sd-dot sd-dot-pulse" : "sd-dot";
+      dotEl.style.setProperty("background-color", getToneColor(statusMeta.tone));
+      dotEl.title = statusText;
+      rowTopEl.appendChild(dotEl);
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "sd-title";
+      titleEl.textContent = title;
+      rowTopEl.appendChild(titleEl);
+
+      const statusEl = document.createElement("span");
+      statusEl.className = `sd-status sd-status-${statusMeta.tone}`;
+      statusEl.textContent = statusText;
+      rowTopEl.appendChild(statusEl);
+      rowMainEl.appendChild(rowTopEl);
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "sd-meta";
+
+      const modelGroupEl = document.createElement("span");
+      modelGroupEl.className = "sd-model-group";
+
+      const modelEl = document.createElement("span");
+      modelEl.className = "sd-model";
+      modelEl.textContent = modelText;
+      modelGroupEl.appendChild(modelEl);
+
+      if (thinkingOption) {
+        const thinkingEl = document.createElement("span");
+        thinkingEl.className = "sd-thinking";
+        thinkingEl.textContent = thinkingOption;
+        modelGroupEl.appendChild(thinkingEl);
+      }
+      metaEl.appendChild(modelGroupEl);
+
+      const tokenParts = [
+        tokenDetails.contextText,
+        tokenDetails.inputText,
+        tokenDetails.outputText,
+        tokenDetails.cacheText,
+      ].filter(Boolean);
+      if (tokenParts.length === 0 && fallbackCtx) {
+        tokenParts.push(`ctx ${fallbackCtx}`);
+      }
+
+      if (tokenParts.length > 0) {
+        const tokensEl = document.createElement("span");
+        tokensEl.className = "sd-tokens";
+        for (const part of tokenParts) {
+          const itemEl = document.createElement("span");
+          itemEl.className = "sd-token-item";
+          itemEl.textContent = part;
+          tokensEl.appendChild(itemEl);
+        }
+        metaEl.appendChild(tokensEl);
+      }
+      rowMainEl.appendChild(metaEl);
+      rowEl.appendChild(rowMainEl);
+
+      if (canArchiveSubagent(child)) {
+        const archiveBtn = document.createElement("button");
+        archiveBtn.type = "button";
+        archiveBtn.className = "sd-archive-btn";
+        const isArchiving = options.archivingIds.has(child.id);
+        archiveBtn.disabled = isArchiving;
+        archiveBtn.textContent = isArchiving ? "归档中" : "归档";
+        archiveBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          if (archiveBtn.disabled) return;
+          archiveBtn.disabled = true;
+          archiveBtn.textContent = "归档中";
+          void options.onArchiveSubagent(child);
+        });
+        rowEl.appendChild(archiveBtn);
+      }
+
+      listEl.appendChild(rowEl);
+    }
+
+    cardEl.appendChild(listEl);
+  }
+
   dockEl.replaceChildren(cardEl);
 
   if (dockEl.parentElement !== slot.surface || dockEl.nextElementSibling !== slot.next) {
     slot.surface.insertBefore(dockEl, slot.next);
   }
 }
+
+// 原因：导出语义化别名并保留原有 syncSubagentDock / unmountSubagentDock 兼容旧单测与调用方；业务背景：插件重命名为 session-dock；影响范围：web.ts 导出接口。
+export { syncSubagentDock as syncSessionDock, unmountSubagentDock as unmountSessionDock };

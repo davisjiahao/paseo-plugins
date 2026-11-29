@@ -1,0 +1,802 @@
+import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
+import { evaluateSessionHud, type LiveIssue } from "../shared/hud-rules";
+import type { AutoSteerInfo, TriggerSteerOutputSchema } from "../shared/rpc";
+import { sessionDockSettingsSchema, type SessionDockSettings } from "../shared/settings";
+import { isEligibleDockParent, resolveParentAgentId } from "../shared/subagents";
+import type { z } from "zod";
+import { isIgnoredHelperAgent, type HookAgentLike, type ServerAgentSnapshotLike } from "./hooks";
+import { redactSecrets } from "./redact";
+import type { AutoSteerRecord, SessionDockStateStore } from "./state";
+
+// 原因：锁定自动 Steer 最小冷却下限（300s）、单回合最大次数（2）及明确拒绝短退避（30s）；业务背景：落实 DEC-SD001-04 防无限纠偏循环；影响范围：auto-steer.ts。
+export const AUTO_STEER_MIN_COOLDOWN_MS = 300_000;
+export const AUTO_STEER_MAX_PER_TURN = 2;
+export const AUTO_STEER_FAILURE_BACKOFF_MS = 30_000;
+
+// 原因：定义服务端固定安全 Steer 指令模板（严禁拼接时间线或模型自由文本）；业务背景：防止 Prompt 注入并保证纠偏一致性；影响范围：自动与手动 Steer。
+export const FIXED_AUTO_STEER_TEMPLATE =
+  "[Session Dock] 系统检测到当前工具调用可能陷入重复循环或同类参数错误。请先暂停重复执行，检查前序失败原因与上下文假设，切换排查路径或调整参数后再继续推进。";
+
+export const FIXED_MANUAL_STEER_TEMPLATE =
+  "[Session Dock] 用户请求人工纠偏当前执行轨迹：请暂停当前重复或阻塞动作，核对目标任务与既有进展，说明卡点并改用更直接有效的下一步方案继续推进。";
+
+export type TriggerSteerOutput = z.output<typeof TriggerSteerOutputSchema>;
+
+export interface AutoSteerTimelineEntryLike {
+  readonly item: AgentTimelineItem;
+  readonly turnId?: string | null;
+  readonly timestamp?: string | number | null;
+}
+
+export interface AutoSteerAgentSnapshotLike {
+  readonly id: string;
+  readonly workspaceId?: string | null;
+  readonly provider: string;
+  readonly cwd?: string;
+  readonly title?: string | null;
+  readonly status: "initializing" | "idle" | "running" | "error" | "closed";
+  readonly parentAgentId?: string | null;
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly metadata?: Readonly<Record<string, JsonValue>>;
+  readonly background?: boolean;
+  readonly internal?: boolean;
+  readonly archivedAt?: string | null;
+  readonly pendingPermissions?: readonly unknown[] | null;
+  readonly activeTurn?: { readonly turnId: string; readonly startedAt?: string | null } | null;
+  readonly updatedAt?: string;
+}
+
+export interface AutoSteerAgentHandleLike {
+  readonly archivedAt?: string | null;
+  readonly activeTurn?: { readonly turnId: string; readonly startedAt?: string | null } | null;
+  current(): AutoSteerAgentSnapshotLike | null;
+  refresh(): Promise<{ agent: AutoSteerAgentSnapshotLike } | null>;
+  reload?(): Promise<unknown>;
+  timeline: {
+    refetch(options?: {
+      direction?: "tail" | "before" | "after";
+      limit?: number;
+      projection?: "projected" | "canonical";
+      wholeTurns?: boolean;
+    }): Promise<{ entries: readonly AutoSteerTimelineEntryLike[] }>;
+  };
+  send(text: string, options?: { activeTurnBehavior?: "steer" | "interrupt" | "queue" }): Promise<unknown>;
+}
+
+export interface AutoSteerPaseoLike {
+  agents: {
+    ref(id: string): AutoSteerAgentHandleLike;
+    list?: (options?: Record<string, unknown>) => Promise<{
+      entries?: ReadonlyArray<{ agent?: AutoSteerAgentSnapshotLike } | AutoSteerAgentSnapshotLike>;
+    }>;
+  };
+}
+
+export type EligibleMainAgentResult =
+  | {
+      ok: true;
+      handle: AutoSteerAgentHandleLike;
+      agent: AutoSteerAgentSnapshotLike;
+    }
+  | {
+      ok: false;
+      code: "INVALID_TARGET";
+      message: string;
+    };
+
+export interface AutoSteerEvalResult {
+  readonly steered: boolean;
+  readonly reason: string;
+  readonly turnId?: string;
+  readonly issueKey?: string;
+  readonly error?: string;
+}
+
+export interface AutoSteerAuditLog {
+  readonly agentId: string;
+  readonly turnId: string;
+  readonly source: "poll" | "hook" | "manual";
+  readonly issueKey: string;
+  readonly result: "sent" | "rejected" | "unknown_error" | "failed";
+  readonly at: number;
+}
+
+export interface AutoSteerControllerOptions {
+  store: SessionDockStateStore;
+  getSettings?: () => SessionDockSettings;
+  now?: () => number;
+  logger?: Pick<Console, "info" | "warn" | "error">;
+  autoSteerPrompt?: string;
+  manualSteerPrompt?: string;
+  backoffMs?: number;
+}
+
+const UNCERTAIN_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ERR_ABORTED",
+  "ABORT_ERR",
+  // 原因：补充 Paseo daemon 断连与请求超时错误码；业务背景：断连或 ACK 超时后投递结果未知，须保留 inflight 与 300s 冷却防重发；影响范围：isUncertainSendError。
+  "DAEMON_CONNECTION_LOST",
+  "DAEMON_REQUEST_TIMEOUT",
+]);
+
+const UNCERTAIN_ERROR_RE =
+  // 原因：补充 connection lost / daemon_connection_lost 及 SDK "No response to ... after" 超时特征；业务背景：与错误码双保险识别未知投递异常；影响范围：isUncertainSendError。
+  /timeout|timed out|etimedout|econnreset|socket hang up|network|aborted|unknown|connection lost|daemon_connection_lost|no response to .* after/i;
+
+// 原因：仅将明确协议/状态未投递拒绝错误纳入回滚白名单；业务背景：闭合 P1-02 默认保守按 unknown_error 保留配额与 300s 冷却；影响范围：isExplicitRejectedSendError。
+const EXPLICIT_REJECTED_ERROR_CODES = new Set([
+  "AGENT_NOT_FOUND",
+  "AGENT_NOT_RUNNING",
+  "AGENT_STOPPED",
+  "AGENT_CLOSED",
+  "AGENT_ARCHIVED",
+  "INVALID_REQUEST",
+  "INVALID_PARAMS",
+  "INVALID_ARGUMENT",
+  "BAD_REQUEST",
+  "VALIDATION_ERROR",
+  "NOT_FOUND",
+  "FORBIDDEN",
+  "UNAUTHORIZED",
+]);
+
+const EXPLICIT_REJECTED_ERROR_RE =
+  /\b(?:agent[_\s-]+(?:stopped|not[_\s-]+found|not[_\s-]+running|closed|archived)|invalid[_\s-]+(?:request|params?|arguments?|input)|rejected|invalid|bad[_\s-]+request|http\s*4(?:0[0-79]|[1-9]\d))\b/i;
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// 原因：识别超时/断连等投递结果未知异常；业务背景：优先归入 unknown_error 保留配额与 300s 冷却；影响范围：isExplicitRejectedSendError。
+function isUncertainSendError(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const errObj = error as { code?: unknown; name?: unknown };
+    if (typeof errObj.code === "string" && UNCERTAIN_ERROR_CODES.has(errObj.code.toUpperCase())) {
+      return true;
+    }
+    if (errObj.name === "AbortError" || errObj.name === "TimeoutError") {
+      return true;
+    }
+  }
+  return UNCERTAIN_ERROR_RE.test(errorText(error));
+}
+
+// 原因：白名单判定明确协议未投递拒绝（非断线非超时）；业务背景：仅白名单拒绝才释放 inflight 回滚计数并进入 30s 短退避；影响范围：evaluateAndMaybeSteer。
+function isExplicitRejectedSendError(error: unknown): boolean {
+  if (isUncertainSendError(error)) {
+    return false;
+  }
+  if (error && typeof error === "object") {
+    const errObj = error as { code?: unknown; status?: unknown; statusCode?: unknown };
+    if (typeof errObj.code === "string" && EXPLICIT_REJECTED_ERROR_CODES.has(errObj.code.toUpperCase())) {
+      return true;
+    }
+    const httpStatus =
+      typeof errObj.status === "number"
+        ? errObj.status
+        : typeof errObj.statusCode === "number"
+          ? errObj.statusCode
+          : null;
+    if (httpStatus !== null && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) {
+      return true;
+    }
+  }
+  return EXPLICIT_REJECTED_ERROR_RE.test(errorText(error));
+}
+
+function toHookAgentLike(agent: AutoSteerAgentSnapshotLike): HookAgentLike {
+  return {
+    id: agent.id,
+    workspaceId: agent.workspaceId ?? null,
+    parentAgentId: agent.parentAgentId ?? null,
+    provider: agent.provider,
+    cwd: agent.cwd ?? "",
+    title: agent.title ?? null,
+    background: Boolean(agent.background),
+    metadata: agent.metadata ?? {},
+    labels: agent.labels,
+  };
+}
+
+function isAgentSnapshotEligible(
+  agent: AutoSteerAgentSnapshotLike,
+  handleArchivedAt?: string | null,
+): boolean {
+  if (handleArchivedAt) return false;
+  const hookLike = toHookAgentLike(agent);
+  if (isIgnoredHelperAgent(hookLike, agent as unknown as ServerAgentSnapshotLike)) {
+    return false;
+  }
+  if (
+    !isEligibleDockParent({
+      archivedAt: agent.archivedAt,
+      background: agent.background,
+      internal: agent.internal,
+      workspaceId: agent.workspaceId ?? undefined,
+    })
+  ) {
+    return false;
+  }
+  return resolveParentAgentId(agent) === null;
+}
+
+// 原因：仅保留目标 turnId 条目并按 callId 原地去重（终态严格高于 running）；业务背景：防止流式重放把单次工具累加为虚假打转；影响范围：自动与手动 Steer 规则评估。
+function dedupeTurnEntries(
+  entries: readonly AutoSteerTimelineEntryLike[],
+  targetTurnId: string,
+): AutoSteerTimelineEntryLike[] {
+  const result: AutoSteerTimelineEntryLike[] = [];
+  const callIndex = new Map<string, number>();
+
+  for (const entry of entries) {
+    if (entry.turnId !== targetTurnId) continue;
+    if (entry.item.type === "tool_call" && typeof entry.item.callId === "string" && entry.item.callId) {
+      const callId = entry.item.callId;
+      const existingIdx = callIndex.get(callId);
+      if (existingIdx !== undefined) {
+        const existingItem = result[existingIdx]!.item;
+        const existingTerminal =
+          existingItem.type === "tool_call" && existingItem.status !== "running";
+        const nextRunning = entry.item.status === "running";
+        // 原因：终态不可倒退回 running；业务背景：保证状态机单调性；影响范围：dedupeTurnEntries。
+        if (existingTerminal && nextRunning) {
+          continue;
+        }
+        result[existingIdx] = entry;
+        continue;
+      }
+      callIndex.set(callId, result.length);
+    }
+    result.push(entry);
+  }
+  return result;
+}
+
+/**
+ * 统一校验目标会话是否为同宿主下合格的未归档顶层主会话（非子 Agent、非后台、非内部辅助会话），
+ * 仅使用非中断的 `handle.refresh()`，严禁调用 `handle.reload()`。
+ */
+export async function assertEligibleMainAgent(
+  paseo: AutoSteerPaseoLike,
+  agentId: string,
+): Promise<EligibleMainAgentResult> {
+  const trimmedId = agentId.trim();
+  if (!trimmedId) {
+    return { ok: false, code: "INVALID_TARGET", message: "agentId 不能为空" };
+  }
+  try {
+    const handle = paseo.agents.ref(trimmedId);
+    const refreshed = await handle.refresh();
+    const agent = refreshed?.agent ?? null;
+    if (!agent) {
+      return { ok: false, code: "INVALID_TARGET", message: "目标会话不存在或不可访问" };
+    }
+    if (!isAgentSnapshotEligible(agent, handle.archivedAt)) {
+      return { ok: false, code: "INVALID_TARGET", message: "目标会话不是合格的顶层主会话" };
+    }
+    return { ok: true, handle, agent };
+  } catch (error) {
+    return {
+      ok: false,
+      code: "INVALID_TARGET",
+      message: `校验目标会话失败: ${redactSecrets(errorText(error))}`,
+    };
+  }
+}
+
+/**
+ * 管理服务端自动 Steer 巡检/Hook 评估与手动 Steer RPC 唯一通道，
+ * 保障按 `agentId` 串行占位、发前 `inflight` 落盘防重放、跨回合冷却与结果未知保守恢复。
+ */
+export class AutoSteerController {
+  private readonly store: SessionDockStateStore;
+  private readonly getSettings: () => SessionDockSettings;
+  private readonly now: () => number;
+  private readonly logger: Pick<Console, "info" | "warn" | "error">;
+  private readonly autoSteerPrompt: string;
+  private readonly manualSteerPrompt: string;
+  private readonly backoffMs: number;
+  private readonly agentLocks = new Map<string, Promise<void>>();
+  // 原因：记录本进程生命周期内已确认新安全边界的 (agentId:turnId)；业务背景：进程重载后未确认新安全边界时跳过旧活跃回合；影响范围：重启恢复护栏。
+  private readonly confirmedTurns = new Set<string>();
+  private readonly auditLogs: AutoSteerAuditLog[] = [];
+
+  constructor(options: AutoSteerControllerOptions) {
+    this.store = options.store;
+    this.getSettings = options.getSettings ?? (() => sessionDockSettingsSchema.parse({}));
+    this.now = options.now ?? (() => Date.now());
+    this.logger = options.logger ?? console;
+    this.autoSteerPrompt = options.autoSteerPrompt ?? FIXED_AUTO_STEER_TEMPLATE;
+    this.manualSteerPrompt = options.manualSteerPrompt ?? FIXED_MANUAL_STEER_TEMPLATE;
+    this.backoffMs = options.backoffMs ?? AUTO_STEER_FAILURE_BACKOFF_MS;
+  }
+
+  /** 记录本进程中已确认开始的新回合安全边界。 */
+  noteTurnStarted(agentId: string, turnId: string): void {
+    if (!agentId || !turnId) return;
+    this.confirmedTurns.add(`${agentId}:${turnId}`);
+  }
+
+  /** 返回近期审计日志只读快照（用于诊断与测试断言）。 */
+  getAuditLogs(): readonly AutoSteerAuditLog[] {
+    return this.auditLogs;
+  }
+
+  // 原因：将 PersistedSessionDockState 同步格式化为 AutoSteerInfo DTO；业务背景：供 triggerManualSteer 在最终 refresh 后零 await 同步组装响应；影响范围：getAutoSteerInfo 与 triggerManualSteer。
+  private formatAutoSteerInfo(
+    state: Awaited<ReturnType<SessionDockStateStore["readState"]>>,
+    agentId: string,
+    activeTurnId?: string | null,
+  ): AutoSteerInfo {
+    const settings = this.getSettings();
+    const maxPerTurn = Math.min(AUTO_STEER_MAX_PER_TURN, Math.max(1, settings.autoSteerMaxPerTurn));
+    const record = state.autoSteerRecords?.[agentId];
+    if (!record) {
+      return {
+        turnId: activeTurnId ?? null,
+        count: 0,
+        maxPerTurn,
+        lastSteerAt: null,
+        lastIssueKey: null,
+      };
+    }
+    return {
+      turnId: record.turnId,
+      count: Math.min(AUTO_STEER_MAX_PER_TURN, Math.max(0, record.turnCount)),
+      maxPerTurn,
+      lastSteerAt:
+        typeof record.lastSteerAt === "number" && record.lastSteerAt > 0
+          ? new Date(record.lastSteerAt).toISOString()
+          : null,
+      lastIssueKey: record.lastIssueKey ?? null,
+    };
+  }
+
+  /** 读取单主会话面向客户端 DTO 的自动 Steer 状态摘要。 */
+  async getAutoSteerInfo(agentId: string, activeTurnId?: string | null): Promise<AutoSteerInfo> {
+    const state = await this.store.readState();
+    return this.formatAutoSteerInfo(state, agentId, activeTurnId);
+  }
+
+  private async withAgentLock<T>(agentId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.agentLocks.get(agentId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => gate);
+    this.agentLocks.set(agentId, chained);
+
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.agentLocks.get(agentId) === chained) {
+        this.agentLocks.delete(agentId);
+      }
+    }
+  }
+
+  private recordAudit(entry: AutoSteerAuditLog): void {
+    this.auditLogs.push(entry);
+    if (this.auditLogs.length > 200) {
+      this.auditLogs.shift();
+    }
+    const payload = JSON.stringify(entry);
+    if (entry.result === "sent") {
+      this.logger.info(`[session-dock] auto-steer ${payload}`);
+    } else {
+      this.logger.warn(`[session-dock] auto-steer ${payload}`);
+    }
+  }
+
+  private evaluateGuardrail(
+    agentId: string,
+    turnId: string,
+    record: AutoSteerRecord | undefined,
+    settings: SessionDockSettings,
+    nowMs: number,
+  ): { allowed: true; sameTurnCount: number } | { allowed: false; reason: string } {
+    if (!record) {
+      return { allowed: true, sameTurnCount: 0 };
+    }
+    const cooldownMs = Math.max(AUTO_STEER_MIN_COOLDOWN_MS, settings.autoSteerCooldownSec * 1000);
+    const maxPerTurn = Math.min(AUTO_STEER_MAX_PER_TURN, Math.max(1, settings.autoSteerMaxPerTurn));
+
+    // 原因：进程重载后若发现磁盘记录的 turnId 与当前活跃回合一致且尚未在本进程确认新安全边界，则跳过旧活跃回合；业务背景：防止重启后对未知历史回合重复发 Steer；影响范围：重启恢复安全。
+    if (
+      record.turnId === turnId &&
+      record.status !== "failed" &&
+      !this.confirmedTurns.has(`${agentId}:${turnId}`)
+    ) {
+      return { allowed: false, reason: "unconfirmed_pre_restart_turn" };
+    }
+
+    if (record.status === "inflight") {
+      const anchor = Math.max(record.lastAttemptAt, record.lastSteerAt);
+      if (nowMs - anchor < cooldownMs) {
+        return { allowed: false, reason: "inflight_cooldown" };
+      }
+    } else if (record.status === "sent") {
+      const anchor = Math.max(record.lastSteerAt, record.lastAttemptAt);
+      if (nowMs - anchor < cooldownMs) {
+        return { allowed: false, reason: "cooldown" };
+      }
+    } else if (record.status === "failed") {
+      const backoffUntil = record.backoffUntil ?? record.lastAttemptAt + this.backoffMs;
+      if (nowMs < backoffUntil) {
+        return { allowed: false, reason: "backoff" };
+      }
+      if (record.lastSteerAt > 0 && nowMs - record.lastSteerAt < cooldownMs) {
+        return { allowed: false, reason: "cooldown" };
+      }
+    }
+
+    const sameTurnCount = record.turnId === turnId ? record.turnCount : 0;
+    if (sameTurnCount >= maxPerTurn) {
+      return { allowed: false, reason: "max_per_turn" };
+    }
+    return { allowed: true, sameTurnCount };
+  }
+
+  /**
+   * 评估指定顶层主会话是否命中高置信原地打转（`looping`），通过全部护栏后先写 `inflight` 占位再发送固定安全 Steer。
+   */
+  async evaluateAndMaybeSteer(
+    paseo: AutoSteerPaseoLike,
+    agentId: string,
+    source: "poll" | "hook" = "poll",
+  ): Promise<AutoSteerEvalResult> {
+    const settings = this.getSettings();
+    if (!settings.autoSteerEnabled) {
+      return { steered: false, reason: "disabled" };
+    }
+
+    return this.withAgentLock(agentId, async () => {
+      const latestSettings = this.getSettings();
+      if (!latestSettings.autoSteerEnabled) {
+        return { steered: false, reason: "disabled" };
+      }
+
+      const eligible = await assertEligibleMainAgent(paseo, agentId);
+      if (!eligible.ok) {
+        return { steered: false, reason: "ineligible" };
+      }
+
+      const { handle, agent } = eligible;
+      const turnId = agent.activeTurn?.turnId?.trim() ?? "";
+      if (agent.status !== "running" || !turnId) {
+        return { steered: false, reason: "not_running_or_no_turn" };
+      }
+      if (!Array.isArray(agent.pendingPermissions) || agent.pendingPermissions.length > 0) {
+        return { steered: false, reason: "permission_pending" };
+      }
+
+      const initialState = await this.store.readState();
+      const initialGuard = this.evaluateGuardrail(
+        agentId,
+        turnId,
+        initialState.autoSteerRecords?.[agentId],
+        latestSettings,
+        this.now(),
+      );
+      if (!initialGuard.allowed) {
+        return { steered: false, reason: initialGuard.reason };
+      }
+
+      const page = await handle.timeline.refetch({
+        direction: "tail",
+        limit: 120,
+        wholeTurns: true,
+      });
+
+      // 原因：最后一次异步读取返回后必须重新 refresh() 复核状态、回合与待审批权限；业务背景：消除异步窗口期内换回合或弹出权限导致的误发送；影响范围：自动 Steer 竞态安全。
+      const postRead = await assertEligibleMainAgent(paseo, agentId);
+      if (!postRead.ok) {
+        return { steered: false, reason: "ineligible_after_refetch" };
+      }
+      const agent2 = postRead.agent;
+      if (agent2.status !== "running") {
+        return { steered: false, reason: "not_running_after_refetch" };
+      }
+      if (agent2.activeTurn?.turnId?.trim() !== turnId) {
+        return { steered: false, reason: "turn_changed" };
+      }
+      if (!Array.isArray(agent2.pendingPermissions) || agent2.pendingPermissions.length > 0) {
+        return { steered: false, reason: "permission_pending_after_refetch" };
+      }
+
+      const turnEntries = dedupeTurnEntries(page.entries, turnId);
+      const evalNow = this.now();
+      const hudEval = evaluateSessionHud({
+        items: turnEntries,
+        agentStatus: agent2.status,
+        updatedAt: agent2.updatedAt ?? null,
+        activeTurnId: turnId,
+        nowMs: evalNow,
+      });
+
+      const loopingIssue = hudEval.liveIssues.find((issue) => issue.kind === "looping");
+      if (!loopingIssue) {
+        return { steered: false, reason: "no_looping_issue" };
+      }
+
+      // 原因：在发前持久化 inflight 占位并再次核查同 issueKey 与冷却边界；业务背景：防止投递成功但回写前重载导致重发；影响范围：state.json autoSteerRecords。
+      const attemptNow = this.now();
+      let prevRecordSnapshot: AutoSteerRecord | undefined;
+      let blockedReason: string | null = null;
+      let reservedCount = 0;
+      // 原因：记录落盘前 confirmedTurns 既有状态；业务背景：若落盘后发前复核失败需精确回滚内存与磁盘状态；影响范围：evaluateAndMaybeSteer。
+      const turnConfirmKey = `${agentId}:${turnId}`;
+      const hadConfirmedTurn = this.confirmedTurns.has(turnConfirmKey);
+
+      await this.store.updateState((state) => {
+        const prev = state.autoSteerRecords?.[agentId];
+        prevRecordSnapshot = prev;
+        const guard = this.evaluateGuardrail(agentId, turnId, prev, latestSettings, attemptNow);
+        if (!guard.allowed) {
+          blockedReason = guard.reason;
+          return state;
+        }
+        const cooldownMs = Math.max(AUTO_STEER_MIN_COOLDOWN_MS, latestSettings.autoSteerCooldownSec * 1000);
+        if (
+          prev &&
+          prev.status !== "failed" &&
+          prev.lastIssueKey === loopingIssue.key &&
+          attemptNow - Math.max(prev.lastAttemptAt, prev.lastSteerAt) < cooldownMs
+        ) {
+          blockedReason = "same_issue_cooldown";
+          return state;
+        }
+        reservedCount = guard.sameTurnCount + 1;
+        this.confirmedTurns.add(turnConfirmKey);
+        const inflightRecord: AutoSteerRecord = {
+          status: "inflight",
+          lastSteerAt: attemptNow,
+          lastAttemptAt: attemptNow,
+          turnId,
+          turnCount: reservedCount,
+          lastIssueKey: loopingIssue.key,
+        };
+        return {
+          ...state,
+          autoSteerRecords: {
+            ...(state.autoSteerRecords ?? {}),
+            [agentId]: inflightRecord,
+          },
+        };
+      });
+
+      if (blockedReason) {
+        return { steered: false, reason: blockedReason };
+      }
+
+      // 原因：inflight 落盘后、调用 send() 前最后一次 refresh() 同步复核开关/目标/回合/权限；业务背景：消除磁盘 I/O 窗口期内换回合、新增权限或关闭开关导致的误发送；影响范围：evaluateAndMaybeSteer。
+      const preSendCheck = await assertEligibleMainAgent(paseo, agentId);
+      const postPersistSettings = this.getSettings();
+      let preSendAbortReason: string | null = null;
+      if (!postPersistSettings.autoSteerEnabled) {
+        preSendAbortReason = "disabled_before_send";
+      } else if (!preSendCheck.ok) {
+        preSendAbortReason = "ineligible_before_send";
+      } else if (preSendCheck.agent.status !== "running") {
+        preSendAbortReason = "not_running_before_send";
+      } else if (preSendCheck.agent.activeTurn?.turnId?.trim() !== turnId) {
+        preSendAbortReason = "turn_changed_before_send";
+      } else if (
+        !Array.isArray(preSendCheck.agent.pendingPermissions) ||
+        preSendCheck.agent.pendingPermissions.length > 0
+      ) {
+        preSendAbortReason = "permission_pending_before_send";
+      }
+
+      // 原因：同时显式收窄 preSendCheck.ok，确保 TypeScript 静态确认后续 handle 可用且同步窗口未失效；业务背景：消除 TS2339 类型收窄报错；影响范围：evaluateAndMaybeSteer。
+      if (preSendAbortReason || !preSendCheck.ok) {
+        // 原因：发前复核失败时必须恢复 confirmedTurns 并回滚 prevRecordSnapshot（无旧值则删键）；业务背景：不污染下一轮或消耗配额；影响范围：autoSteerRecords。
+        if (!hadConfirmedTurn) {
+          this.confirmedTurns.delete(turnConfirmKey);
+        }
+        await this.store.updateState((state) => {
+          const nextRecords = { ...(state.autoSteerRecords ?? {}) };
+          if (prevRecordSnapshot) {
+            nextRecords[agentId] = prevRecordSnapshot;
+          } else {
+            delete nextRecords[agentId];
+          }
+          if (Object.keys(nextRecords).length === 0) {
+            const { autoSteerRecords: _removed, ...rest } = state;
+            return rest;
+          }
+          return {
+            ...state,
+            autoSteerRecords: nextRecords,
+          };
+        });
+        return { steered: false, reason: preSendAbortReason ?? "ineligible_before_send" };
+      }
+
+      // 原因：将 send() 与成功后的 sent 回写拆分为独立 try/catch；业务背景：避免 send() 已成功投递后因状态回写失败误入 rejected 分支回滚配额；影响范围：autoSteerRecords 与返回值。
+      try {
+        await preSendCheck.handle.send(this.autoSteerPrompt, { activeTurnBehavior: "steer" });
+      } catch (error) {
+        const safeErr = redactSecrets(errorText(error));
+        if (!isExplicitRejectedSendError(error)) {
+          // 原因：发送失败保守默认归为 unknown_error，保留 inflight 占位配额与 300s 冷却绝不盲目重试；业务背景：防超时/未知异常重复打扰；影响范围：autoSteerRecords。
+          this.recordAudit({
+            agentId,
+            turnId,
+            source,
+            issueKey: loopingIssue.key,
+            result: "unknown_error",
+            at: attemptNow,
+          });
+          return { steered: false, reason: "unknown_error", turnId, issueKey: loopingIssue.key, error: safeErr };
+        }
+
+        // 原因：仅白名单明确协议未投递拒绝时回滚 turnCount - 1 并写入 30s 短退避；业务背景：避免耗尽有限配额；影响范围：autoSteerRecords。
+        await this.store.updateAutoSteerRecord(agentId, (curr) => ({
+          status: "failed",
+          lastSteerAt: prevRecordSnapshot?.lastSteerAt ?? 0,
+          lastAttemptAt: attemptNow,
+          backoffUntil: attemptNow + this.backoffMs,
+          turnId,
+          turnCount: Math.max(0, (curr?.turnCount ?? reservedCount) - 1),
+          lastIssueKey: prevRecordSnapshot?.lastIssueKey ?? null,
+        }));
+        this.recordAudit({
+          agentId,
+          turnId,
+          source,
+          issueKey: loopingIssue.key,
+          result: "rejected",
+          at: attemptNow,
+        });
+        return { steered: false, reason: "rejected", turnId, issueKey: loopingIssue.key, error: safeErr };
+      }
+
+      try {
+        await this.store.updateAutoSteerRecord(agentId, (curr) => ({
+          status: "sent",
+          lastSteerAt: attemptNow,
+          lastAttemptAt: attemptNow,
+          turnId,
+          turnCount: curr?.turnCount ?? reservedCount,
+          lastIssueKey: loopingIssue.key,
+        }));
+      } catch (persistError) {
+        // 原因：send() 已成功但回写 sent 失败时保留磁盘 inflight 占位并记录脱敏 error 日志；业务背景：杜绝误回滚引发重复纠偏；影响范围：auto-steer 日志与持久态。
+        this.logger.error(
+          `[session-dock] auto-steer 发送成功后回写 sent 失败 (${agentId}): ${redactSecrets(errorText(persistError))}`,
+        );
+      }
+      this.recordAudit({
+        agentId,
+        turnId,
+        source,
+        issueKey: loopingIssue.key,
+        result: "sent",
+        at: attemptNow,
+      });
+      return { steered: true, reason: "sent", turnId, issueKey: loopingIssue.key };
+    });
+  }
+
+  /**
+   * 服务端唯一手动 Steer 校验与执行通道（`session-dock.trigger-steer`）：
+   * 先读尾窗、再复核 `running`/`expectedTurnId`/`pendingPermissions`、校验当前回合活跃告警并发送固定安全模板，独立于自动配额与冷却。
+   */
+  async triggerManualSteer(
+    paseo: AutoSteerPaseoLike,
+    input: { agentId: string; expectedTurnId: string; issueKey?: string },
+  ): Promise<TriggerSteerOutput> {
+    const eligible = await assertEligibleMainAgent(paseo, input.agentId);
+    if (!eligible.ok) {
+      return { ok: false, code: "INVALID_TARGET", message: eligible.message };
+    }
+
+    const page = await eligible.handle.timeline.refetch({
+      direction: "tail",
+      limit: 120,
+      wholeTurns: true,
+    });
+
+    // 原因：将状态读取提前到最终 postRead = await assertEligibleMainAgent 之前，确保 postRead 至 send() 之间零 await；业务背景：彻底消除手动 Steer 异步窗口竞态；影响范围：trigger-steer RPC。
+    const stateBeforePostRead = await this.store.readState();
+
+    // 原因：在最后一次异步读取返回之后再次 refresh() 复核目标状态与回合 ID；业务背景：防止点击瞬间切换回合导致向新回合错发 Steer；影响范围：trigger-steer RPC。
+    const postRead = await assertEligibleMainAgent(paseo, input.agentId);
+    if (!postRead.ok) {
+      return { ok: false, code: "INVALID_TARGET", message: postRead.message };
+    }
+
+    const agent = postRead.agent;
+    const autoSteer = this.formatAutoSteerInfo(stateBeforePostRead, input.agentId, agent.activeTurn?.turnId ?? null);
+
+    if (agent.status !== "running") {
+      return {
+        ok: false,
+        code: "AGENT_NOT_RUNNING",
+        message: "目标主会话当前未处于运行中状态",
+        autoSteer,
+      };
+    }
+    if ((agent.activeTurn?.turnId ?? null) !== input.expectedTurnId) {
+      return {
+        ok: false,
+        code: "STALE_TURN",
+        message: "会话已切换到新回合，请刷新后重试",
+        autoSteer,
+      };
+    }
+    if (!Array.isArray(agent.pendingPermissions) || agent.pendingPermissions.length > 0) {
+      return {
+        ok: false,
+        code: "PERMISSION_PENDING",
+        message: "目标会话存在待审批权限请求，暂不允许发送 Steer",
+        autoSteer,
+      };
+    }
+
+    const turnEntries = dedupeTurnEntries(page.entries, input.expectedTurnId);
+    const hudEval = evaluateSessionHud({
+      items: turnEntries,
+      agentStatus: agent.status,
+      updatedAt: agent.updatedAt ?? null,
+      activeTurnId: input.expectedTurnId,
+      nowMs: this.now(),
+    });
+
+    const matchedIssue: LiveIssue | undefined = input.issueKey
+      ? hudEval.liveIssues.find((issue) => issue.key === input.issueKey)
+      : hudEval.liveIssues[0];
+    if (!matchedIssue) {
+      return {
+        ok: false,
+        code: "NO_ACTIVE_ISSUE",
+        message: "当前活跃回合未检测到匹配的异常告警",
+        autoSteer,
+      };
+    }
+
+    try {
+      await postRead.handle.send(this.manualSteerPrompt, { activeTurnBehavior: "steer" });
+      this.recordAudit({
+        agentId: input.agentId,
+        turnId: input.expectedTurnId,
+        source: "manual",
+        issueKey: matchedIssue.key,
+        result: "sent",
+        at: this.now(),
+      });
+      return {
+        ok: true,
+        code: "OK",
+        message: "已发送手动纠偏指令",
+        autoSteer,
+      };
+    } catch (error) {
+      const safeErr = redactSecrets(errorText(error));
+      this.recordAudit({
+        agentId: input.agentId,
+        turnId: input.expectedTurnId,
+        source: "manual",
+        issueKey: matchedIssue.key,
+        result: "failed",
+        at: this.now(),
+      });
+      return {
+        ok: false,
+        code: "SEND_FAILED",
+        message: `发送手动纠偏失败: ${safeErr}`,
+        autoSteer,
+      };
+    }
+  }
+}

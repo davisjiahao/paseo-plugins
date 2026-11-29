@@ -21,16 +21,16 @@ Unified automatic context handoff and `/compact` fallback for both **main agents
 
 详细说明见 [`context-handoff/README.md`](./context-handoff/README.md)。
 
-### 2. `subagent-dock` — 子 Agent 常驻状态栏与时间线卡片
+### 2. `session-dock` — 统一会话状态坞与时间线卡片
 
-Persistent composer dock & timeline cards for tracking and managing child agents directly inside the parent session.
+Persistent session HUD, progress summary, steer controls, subagent dock & timeline cards directly inside the parent session.
 
-在父会话中实时追踪与管理所有未归档非后台子 Agent：
+在主会话中提供零 Token 实时监工、阶段进度摘要、手动/自动 Steer 纠偏与子 Agent 常驻管理：
 
-- **常驻输入区上方 Dock（Desktop / Web）**：在聊天区与输入框之间常驻展示当前父会话的所有子 Agent（运行中/需关注 → 异常 → 空闲排序），实时显示状态胶囊、耗时、模型与 context token 用量；支持一键直跳子会话、快捷归档已结束/异常子 Agent、以及 Composer 胶囊折叠/展开。兼容 Atrium 多分屏独立挂载。
+- **常驻输入区上方唯一单卡片 Dock（Desktop / Web）**：在聊天区与输入框之间以唯一 `.sd-card` 展示主会话监工 HUD（卡顿/慢工具/重复失败/测试三态/Todo 漂移/打转识别、小模型进度摘要）与未归档非后台子 Agent 列表；空闲无告警无未完 Todo 时自动收起为 Composer 底部可点击回看胶囊。兼容 Atrium 多分屏独立挂载。
 - **时间线卡片（Desktop / Web / Mobile）**：在子 Agent 创建与回合结束时自动向父会话时间线写入派发卡片与脱敏结果汇报卡片。
 
-详细说明见 [`subagent-dock/OVERVIEW.md`](./subagent-dock/OVERVIEW.md)。
+详细说明见 [`session-dock/OVERVIEW.md`](./session-dock/OVERVIEW.md)。
 
 ---
 
@@ -40,8 +40,8 @@ Persistent composer dock & timeline cards for tracking and managing child agents
 # 安装 Context Handoff
 paseo plugin add git:davisjiahao/paseo-plugins:context-handoff
 
-# 安装 Subagent Dock
-paseo plugin add git:davisjiahao/paseo-plugins:subagent-dock
+# 安装 Session Dock
+paseo plugin add git:davisjiahao/paseo-plugins:session-dock
 ```
 
 ---
@@ -50,5 +50,5 @@ paseo plugin add git:davisjiahao/paseo-plugins:subagent-dock
 
 ```bash
 cd context-handoff && npm install && npm run typecheck && npm test
-cd ../subagent-dock && npm install && npm run typecheck && npm test
+cd ../session-dock && npm install && npm run typecheck && npm test
 ```
