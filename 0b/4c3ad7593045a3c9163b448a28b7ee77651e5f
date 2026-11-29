@@ -1,0 +1,97 @@
+README.md
+  s_a8081d342996fd::t_e80b5ee91ca892 24,26,28,30,33,43-44,53
+docs/specs/session-dock-upgrade/01-prd.md
+  s_a8081d342996fd::t_c6af52083e9fae 1-193
+docs/specs/session-dock-upgrade/02-impact-analysis.md
+  s_a8081d342996fd::t_ebcdff47a69e7d 1-134
+docs/specs/session-dock-upgrade/03-tech-spec.md
+  s_a8081d342996fd::t_8a53bc563c0cfc 1-361
+docs/specs/session-dock-upgrade/04-test-plan.md
+  s_a8081d342996fd::t_8e5c7e1fa97f6b 1-623
+docs/specs/session-dock-upgrade/05-tickets.md
+  s_a8081d342996fd::t_78de24f4bf9c58 1-13
+docs/specs/session-dock-upgrade/README.md
+  s_a8081d342996fd::t_3dcd13062a59fb 1-63
+session-dock/OVERVIEW.md
+  s_a8081d342996fd::t_8d9fa6fa966a8c 1,3
+session-dock/client/settings-screen.tsx
+  s_a8081d342996fd::t_f3ed6afd5bae9d 1-284
+session-dock/client/timeline-monitor.ts
+  s_a8081d342996fd::t_0d666cbdc88f27 1-871
+session-dock/client/ui-state.ts
+  s_a8081d342996fd::t_3f1ab5f48ceed8 1-296
+session-dock/client/web.ts
+  s_a8081d342996fd::t_a58badddbfaa07 3-9,302-382,765-778,787-789,1012,1019-1021,1074-1143,1152-1164,1168,1172-1234,1246-1251,1254-1319,1321-1341,1343-1377,1379-1464,1467,1476-1478
+session-dock/index.client.tsx
+  s_a8081d342996fd::t_a9be486af129bd 15,17-23,33,45-47,56-58,72-79,86-105,107,117,128,134-169,171-179,203,225-242,250,254-288,310-319,325,327-334,344,358-367,372-387,394,404,429-432,478-481,484,488-495,522-524
+session-dock/index.server.ts
+  s_a8081d342996fd::t_07d15c3b77c2a0 2-5,10-11,14-32,35-36,38-44,46-86,88-102,104-107,115,119-128,132,137-146,154-163,167-252,254-258,262-267,269,272-279
+session-dock/package-lock.json
+  s_a8081d342996fd::t_59718c03e0d2cb 2,8
+session-dock/package.json
+  s_a8081d342996fd::t_d9108a02bedc44 2
+session-dock/paseo-plugin.json
+  s_a8081d342996fd::t_31722a8810923f 2-3
+session-dock/server/auto-steer.ts
+  s_a8081d342996fd::t_c8c34c24d12591 1-802
+session-dock/server/redact.ts
+  s_a8081d342996fd::t_8159077ecad93e 27-31,33-45,71-83,86,90,96-124
+session-dock/server/rpc.ts
+  s_a8081d342996fd::t_de3de6997c89c2 1-71
+session-dock/server/state.ts
+  s_a8081d342996fd::t_27f1eaa2891a10 1,16-31,37-38,41-53,56,64-68,74-81,105-349,354-360,362,364,367-369,373,376-383,409-432,434-438,440-448,451-453,455-473,475-492,533-552,554-557
+session-dock/server/summarizer.ts
+  s_a8081d342996fd::t_30951345754292 1-884
+session-dock/shared/hud-rules.ts
+  s_a8081d342996fd::t_246835c314be52 1-762
+session-dock/shared/rpc.ts
+  s_a8081d342996fd::t_8ec732176d4f19 1-157
+session-dock/shared/settings.ts
+  s_a8081d342996fd::t_325c1e98d634e2 1-45
+session-dock/tests/auto-steer.test.ts
+  s_a8081d342996fd::t_bbe5fdec98fe93 1-863
+session-dock/tests/client-hud-web.test.ts
+  s_a8081d342996fd::t_be15e841f58bbe 1-446
+session-dock/tests/hud-rules.test.ts
+  s_a8081d342996fd::t_a47939b118bdef 1-372
+session-dock/tests/redact.test.ts
+  s_a8081d342996fd::t_3d47be7382685f 1-75
+session-dock/tests/server-rpc.test.ts
+  s_200eac201f025b::t_26268c61864316 1-637
+session-dock/tests/settings-and-rpc.test.ts
+  s_a8081d342996fd::t_993937e9cc2763 1-131
+session-dock/tests/state-migration.test.ts
+  s_a8081d342996fd::t_405283079ac674 1-361
+session-dock/tests/summarizer.test.ts
+  s_200eac201f025b::t_634a55e0dcf686 1-722
+session-dock/tests/test_personal_core_guard.py
+  s_a8081d342996fd::t_259eaec5d0e686 1-140
+session-dock/tests/timeline-monitor.test.ts
+  s_a8081d342996fd::t_c48da294995d85 1-747
+session-dock/tests/ui-state.test.ts
+  s_a8081d342996fd::t_a6aacff95a3652 1-268
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0b4c3ad7593045a3c9163b448a28b7ee77651e5f",
+  "prompts": {},
+  "sessions": {
+    "s_200eac201f025b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "097af2bb-87e0-43c4-947f-78dc3c21c6c3",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_a8081d342996fd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2d71a526-55a3-439b-9a70-7786e50ecd9f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
