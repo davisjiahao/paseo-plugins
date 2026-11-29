@@ -1,0 +1,35 @@
+context-handoff/server/handoff-engine.ts
+  s_71033130a2aa51::t_e263be7587082b 113-116,133-134,174-196,415-416,462-463,505-506
+context-handoff/tests/context-handoff.test.ts
+  s_71033130a2aa51::t_8ad45781c1a81a 15-16,294-295,407-408,1059-1160
+session-dock/server/hooks.ts
+  s_71033130a2aa51::t_b9c1b4870429de 115-120,126-156,370-373,387-393
+session-dock/tests/test_personal_core_guard.py
+  s_13e16c25b67165::t_1042908fbf7aec 3-11,140-421
+session-dock/tests/timeline-and-server.test.ts
+  s_71033130a2aa51::t_374df075a3b621 20,258-480
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "30b84a2c430d3b79297ba3a6a94b3c12d6d6edff",
+  "prompts": {},
+  "sessions": {
+    "s_13e16c25b67165": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "447e48c2-56b7-462f-b254-1376a03d4b7d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_71033130a2aa51": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6a02acd0-fecd-447b-b942-d1cfbe628f0f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
