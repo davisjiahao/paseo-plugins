@@ -459,16 +459,70 @@ test("CR P1-01 & P1-05: 手动 trigger-steer 在阻塞读状态期间换回合/�
   let nowMs = 1_796_000_000_000;
   try {
     const store = new SessionDockStateStore(tmpDir);
+    // 原因：记录全部在途 store 磁盘读写 Promise 与延迟解锁门栓；业务背景：消除清理期并发写盘导致 rm(tmpDir) 报 ENOTEMPTY 竞态；影响范围：CR P1-01 & P1-05 单测。
+    const pendingStoreOps = new Set<Promise<unknown>>();
+    // 原因：追踪挂起摘要 Mock 子进程的 close 落定 Promise；业务背景：确保 cleanup 释放全部异步摘要后再删临时目录；影响范围：CR P1-01 & P1-05 清理收尾。
+    const pendingSummaryCloses = new Set<Promise<void>>();
+    // 原因：定义确定性事件门栓替代脆弱的 30ms setTimeout；业务背景：在并发 npm test 下稳定等待摘要启动与 Steer 发包落盘；影响范围：P1-05 断言前同步。
+    let resolveSummarySpawned!: () => void;
+    const summarySpawnedPromise = new Promise<void>((resolve) => {
+      resolveSummarySpawned = resolve;
+    });
+    let resolveAgentBSent!: () => void;
+    const agentBSentPromise = new Promise<void>((resolve) => {
+      resolveAgentBSent = resolve;
+    });
+    let resolveAgentBSentPersisted!: () => void;
+    const agentBSentPersistedPromise = new Promise<void>((resolve) => {
+      resolveAgentBSentPersisted = resolve;
+    });
+    // 原因：封装有界等待工具函数防止回归时测试永久挂死；业务背景：替代固定延时并提供明确超时上下文；影响范围：CR P1-01 & P1-05。
+    const waitWithTimeout = async (promise: Promise<void>, label: string, timeoutMs = 2_000): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`等待超时 (${timeoutMs}ms): ${label}`)), timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    // 原因：统一登记并自动注销异步读写操作集合；业务背景：确保 finally 可精确等待 store 队列排空；影响范围：store.readState 与 store.updateState 包装器。
+    const trackStoreOp = <T>(op: Promise<T>): Promise<T> => {
+      pendingStoreOps.add(op);
+      return op.finally(() => {
+        pendingStoreOps.delete(op);
+      });
+    };
+
     // 原因：拦截 store.readState 在手动 Steer 发前读盘时注入竞态变更；业务背景：验证 P1-01 RPC 层同样受保护；影响范围：session-dock.trigger-steer。
     let onNextReadState: (() => void) | null = null;
     const origReadState = store.readState.bind(store);
-    store.readState = async () => {
-      const res = await origReadState();
-      const hook = onNextReadState;
-      onNextReadState = null;
-      hook?.();
-      return res;
-    };
+    store.readState = () =>
+      trackStoreOp(
+        (async () => {
+          const res = await origReadState();
+          const hook = onNextReadState;
+          onNextReadState = null;
+          hook?.();
+          return res;
+        })(),
+      );
+    // 原因：包装 store.updateState 追踪所有写盘完成并感知 agent-B sent 状态落盘；业务背景：避免仅等 send() 回调就提前清理导致 ENOTEMPTY；影响范围：autoSteer 落盘同步。
+    const origUpdateState = store.updateState.bind(store);
+    store.updateState = (updater) =>
+      trackStoreOp(
+        (async () => {
+          const saved = await origUpdateState(updater);
+          if (saved.autoSteerRecords?.["agent-B"]?.status === "sent") {
+            resolveAgentBSentPersisted();
+          }
+          return saved;
+        })(),
+      );
 
     const sendCalls: Array<{ agentId: string; prompt: string }> = [];
     const hangingHandles: Array<EventEmitter & SummaryChildProcessLike> = [];
@@ -522,6 +576,10 @@ test("CR P1-01 & P1-05: 手动 trigger-steer 在阻塞读状态期间换回合/�
             },
             async send(prompt: string) {
               sendCalls.push({ agentId: id, prompt });
+              // 原因：捕获 agent-B 的 Steer 发包信号以解除等待门栓；业务背景：替代固定 30ms 等待；影响范围：agentBSentPromise。
+              if (id === "agent-B") {
+                resolveAgentBSent();
+              }
             },
           };
         },
@@ -559,6 +617,17 @@ test("CR P1-01 & P1-05: 手动 trigger-steer 在阻塞读状态期间换回合/�
             },
           }) as EventEmitter & SummaryChildProcessLike;
           hangingHandles.push(emitter);
+          // 原因：监听 Mock 子进程 close 并登记至 pendingSummaryCloses；业务背景：确保 cleanup 终止摘要进程且事件落定后再清目录；影响范围：hangingHandles 生命周期。
+          const closeSettled = new Promise<void>((resolve) => {
+            emitter.once("close", () => {
+              resolve();
+            });
+          }).finally(() => {
+            pendingSummaryCloses.delete(closeSettled);
+          });
+          pendingSummaryCloses.add(closeSettled);
+          // 原因：摘要进程成功挂起启动后立即释放门栓；业务背景：证明 agent-A 摘要已非阻塞启动；影响范围：summarySpawnedPromise。
+          resolveSummarySpawned();
           return emitter;
         },
       },
@@ -622,7 +691,11 @@ test("CR P1-01 & P1-05: 手动 trigger-steer 在阻塞读状态期间换回合/�
       // 先调用 getHudStateRpc 缓存 paseo 引用，然后推进 15s 巡检定时器
       await harness.invokeRpc(getHudStateRpc, { agentId: "agent-A" }, paseo);
       t.mock.timers.tick(15_000);
-      await new Promise((r) => setTimeout(r, 30));
+      // 原因：确定性等待 agent-A 摘要启动以及 agent-B Steer 发包与写盘落定；业务背景：彻底消除并发 npm test 下 30ms setTimeout 竞态；影响范围：P1-05 断言同步。
+      await waitWithTimeout(
+        Promise.all([summarySpawnedPromise, agentBSentPromise, agentBSentPersistedPromise]).then(() => undefined),
+        "等待 agent-A 摘要启动及 agent-B Steer 发包与落盘",
+      );
 
       // agent-A 的摘要进程仍在挂起未退出，但 agent-B 已在同一巡检轮成功收到自动 Steer
       assert.ok(hangingHandles.length >= 1, "agent-A 摘要应已非阻塞启动");
@@ -630,6 +703,11 @@ test("CR P1-01 & P1-05: 手动 trigger-steer 在阻塞读状态期间换回合/�
     } finally {
       t.mock.timers.reset();
       await cleanup();
+      // 原因：排空全部在途摘要进程 close 与异步 store 读写后再删除 tmpDir；业务背景：根治清理阶段与未落定写盘并发引发 ENOTEMPTY；影响范围：tmpDir 安全回收。
+      while (pendingSummaryCloses.size > 0 || pendingStoreOps.size > 0) {
+        await Promise.allSettled([...pendingSummaryCloses, ...pendingStoreOps]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
