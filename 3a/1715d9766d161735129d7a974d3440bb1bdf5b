@@ -1,0 +1,19 @@
+session-dock/tests/server-rpc.test.ts
+  s_1939279074d330::t_3de639b029c37d 462-500,504-525,579-582,620-630,694-698,706-710
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3a1715d9766d161735129d7a974d3440bb1bdf5b",
+  "prompts": {},
+  "sessions": {
+    "s_1939279074d330": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c0cf46fc-716f-41f5-98d0-a766cf9eb219",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
