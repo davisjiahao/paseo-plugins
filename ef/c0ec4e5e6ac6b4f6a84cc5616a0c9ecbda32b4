@@ -1,0 +1,45 @@
+context-handoff/OVERVIEW.md
+  s_259484b0de86aa::t_68f3de4234f8ba 7-9
+context-handoff/client/settings-screen.tsx
+  s_3acb32215d43c1::t_661a53a8c5ccfb 34-42,63-64,76,226-234,252-264
+context-handoff/client/timeline-notice.tsx
+  s_3acb32215d43c1::t_ff52ba0cc2acd3 71-88,100-102,105-107,109,116,122-123,126,131,135,137,139,155,162-163,181,184,186-188,204-206,218-224
+context-handoff/index.server.ts
+  s_3acb32215d43c1::t_fde3a6b3e33fed 8-15,24-36,39,41-44,46-49,51-84,93,100-132,136-143,145
+context-handoff/server/extractor.ts
+  s_3acb32215d43c1::t_3694bf28c55e74 613-615,619
+context-handoff/server/handoff-engine.ts
+  s_3acb32215d43c1::t_97db2e498ea574 12-13,127-128,138-236,426-576,625-824,827-828,837,844-846,887,889,904-928,932-933,992,1007-1026,1028-1031,1033-1058,1060-1069,1095-1100
+context-handoff/server/state.ts
+  s_3acb32215d43c1::t_4bcdea14538803 5-34,42-43,49-61,65-66,72,108-109,119,121-126,132,139-140,145-158,164-174,178,181,183,193,195-196,200-201,210-321
+context-handoff/shared/settings.ts
+  s_3acb32215d43c1::t_9c411db02daba7 38-39
+context-handoff/shared/timeline.ts
+  s_3acb32215d43c1::t_e693536e457af5 18-23
+context-handoff/tests/context-handoff.test.ts
+  s_3acb32215d43c1::t_c4e89771e7ae7c 23,56-57,64-65,67-73,77,80-110,120,123,126,132-141,162-167,172-176,179-181,183,196-198,208-210,364-368,463,480-483,493-494,496-500,795,820-821,824-825,1202,1222-1223,1237-2548
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "efc0ec4e5e6ac6b4f6a84cc5616a0c9ecbda32b4",
+  "prompts": {},
+  "sessions": {
+    "s_259484b0de86aa": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "31fe8120-ca2a-4d0c-84ba-9da0c05dbae6",
+        "model": "claude-sonnet-5-5-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_3acb32215d43c1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "34859dac-17f2-4158-8d68-b206484a31cd",
+        "model": "claude-sonnet-5-5-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
