@@ -112,9 +112,46 @@ export interface SubagentHooksDeps {
 const COMPACT_REENTRY_RE = /^\/compact(?:\s|$)/i;
 const MAX_SUMMARY_CHARS = 450;
 const MAX_TURN_START_CACHE = 500;
+// 原因：定义顶层主控角色 label 键名；业务背景：与 context-handoff 共用权威主/子角色标签；影响范围：isMainHandoffOrLeadAgent 与 handleAgentCreateAfter。
+const MAIN_SESSION_ROLE_LABEL = "paseo.session-role";
+// 原因：仅匹配手动 [led] 主控交接标题起始前缀（忽略大小写），不再凭无标签 [Handoff] 跳过；业务背景：防止无前缀子 Agent 自动接力被误判为主控；影响范围：isMainHandoffOrLeadAgent。
+const MAIN_LEAD_TITLE_PREFIX_RE = /^\[led\]/i;
+// 原因：匹配受派子 Agent 角色前缀（忽略大小写）；业务背景：拦截 [led] [rd] 等伪装前缀确保正常追踪；影响范围：isMainHandoffOrLeadAgent。
+const SUBROLE_TITLE_PREFIX_RE = /^\[(?:rd|fe|qa|cr|easy|committee|advisor)\]/i;
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * 判断 Agent 是否为跨 Agent 创建的顶层主控交接或主控 Handoff 会话（不写入 dispatchedChildren，也不向父会话追加派发卡）。
+ */
+export function isMainHandoffOrLeadAgent(
+  hookAgent: HookAgentLike,
+  snapshot?: ServerAgentSnapshotLike | null,
+): boolean {
+  // 原因：优先读取刷新后 snapshot 的 paseo.session-role 标签；业务背景：确保刷新后的权威角色覆盖创建瞬时标签；影响范围：isMainHandoffOrLeadAgent。
+  const snapRole = snapshot?.labels?.[MAIN_SESSION_ROLE_LABEL]?.trim().toLowerCase();
+  // 原因：提取 hookAgent 的 paseo.session-role 标签作为回退；业务背景：兼容创建事件已携带权威标签的场景；影响范围：isMainHandoffOrLeadAgent。
+  const hookRole = hookAgent.labels?.[MAIN_SESSION_ROLE_LABEL]?.trim().toLowerCase();
+  // 原因：按 snapshot 优先顺序合并角色标签；业务背景：统一后续 main/subagent 分支判断；影响范围：isMainHandoffOrLeadAgent。
+  const sessionRole = snapRole || hookRole || "";
+  // 原因：显式标注为 subagent 时直接返回 false；业务背景：绝不过滤无前缀子 Agent 自动接力，必须写入 dispatchedChildren；影响范围：isMainHandoffOrLeadAgent。
+  if (sessionRole === "subagent") return false;
+  // 原因：显式标注为 main 时直接返回 true；业务背景：主控 Handoff/交接跳过 dispatchedChildren 与派发卡；影响范围：isMainHandoffOrLeadAgent。
+  if (sessionRole === "main") return true;
+
+  // 原因：无角色标签时优先读取刷新后 snapshot 标题并回退 hookAgent 标题；业务背景：以刷新后真实标题为唯一标题依据；影响范围：isMainHandoffOrLeadAgent。
+  const rawTitle = snapshot?.title?.trim() || hookAgent.title?.trim() || "";
+  // 原因：无 paseo.session-role 时仅当标题以 [led] 开头才进入主控判断，不再凭 [Handoff] 或 context-handoff.from-agent 跳过；业务背景：保护无标签无前缀子 Agent 接力；影响范围：isMainHandoffOrLeadAgent。
+  if (!MAIN_LEAD_TITLE_PREFIX_RE.test(rawTitle)) return false;
+  // 原因：剥离 [led] 前缀及前导空白以检查后续是否紧跟子角色前缀；业务背景：识别 [led] [rd] 伪装前缀；影响范围：isMainHandoffOrLeadAgent。
+  const strippedAfterLead = rawTitle.replace(MAIN_LEAD_TITLE_PREFIX_RE, "").trimStart();
+  // 原因：判定剥离 [led] 后是否以 [rd]/[fe]/[qa]/[cr]/[easy]/[committee]/[advisor] 开头；业务背景：防止子角色前缀逃逸追踪；影响范围：isMainHandoffOrLeadAgent。
+  const hasSubrolePrefix = SUBROLE_TITLE_PREFIX_RE.test(strippedAfterLead);
+
+  // 原因：仅当不含子角色前缀时才返回 true 跳过追踪，否则返回 false 写入 dispatchedChildren；业务背景：收紧主控过滤条件；影响范围：isMainHandoffOrLeadAgent。
+  return !hasSubrolePrefix;
 }
 
 /**
@@ -330,7 +367,10 @@ export async function handleAgentCreateAfter(
   const now = deps.now ? deps.now() : new Date();
   const { agent } = event;
 
-  if (isIgnoredHelperAgent(agent)) return;
+  // 原因：入口仅快判 helper 与显式 paseo.session-role=main 标签；业务背景：将基于 title 的判定延后到 refresh() 获取最新 snapshot 后，防止旧标题过早误滤；影响范围：handleAgentCreateAfter。
+  const hookSessionRole = agent.labels?.[MAIN_SESSION_ROLE_LABEL]?.trim().toLowerCase();
+  // 原因：内部 helper 或显式标注 main 的主控会话直接跳过，无需加锁与刷新；影响范围：handleAgentCreateAfter 入口。
+  if (isIgnoredHelperAgent(agent) || hookSessionRole === "main") return;
 
   await deps.store.withChildLock(agent.id, async () => {
     if (await deps.store.hasDispatchedTask(agent.id)) return;
@@ -344,7 +384,13 @@ export async function handleAgentCreateAfter(
       logger.warn(`[subagent-dock] 刷新新创建子 Agent ${agent.id} 失败:`, errorText(error));
     }
 
-    if (childSnapshot && (childSnapshot.archivedAt || isIgnoredHelperAgent(agent, childSnapshot))) {
+    // 原因：在获取最新 childSnapshot 后统一复核已归档、helper 与主控/接力判定（refresh 失败时也以 agent 回退判断）；业务背景：保证以刷新后 title/labels 为准；影响范围：handleAgentCreateAfter。
+    if (
+      childSnapshot?.archivedAt ||
+      isIgnoredHelperAgent(agent, childSnapshot) ||
+      isMainHandoffOrLeadAgent(agent, childSnapshot)
+    ) {
+      // 原因：满足过滤条件时立即返回，不写入 dispatchedChildren 与派发卡；业务背景：阻断主控或已归档会话误登记；影响范围：handleAgentCreateAfter。
       return;
     }
 

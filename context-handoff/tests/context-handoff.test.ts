@@ -12,6 +12,8 @@ import {
 import { HANDOFF_NOTICE_KIND, HANDOFF_NOTICE_VERSION } from "../shared/timeline";
 import {
   handleAgentTurnAfter,
+  // 导入角色判定函数用于直接验证 paseo.session-role 优先级与 parentId 回退；业务背景：覆盖 P1/P2 修复；影响范围：单元测试
+  resolveSessionRole,
   type AgentCreateOptionsLike,
   type AgentRefLike,
   type AgentSnapshotLike,
@@ -289,6 +291,8 @@ describe("handleAgentTurnAfter", () => {
     assert.equal(creations[0]!.config.modeId, "auto");
     assert.equal(creations[0]!.config.thinkingOptionId, "high");
     assert.equal(creations[0]!.labels?.["custom.tag"], "keep-me");
+    // 断言主控自动 Handoff 显式写入 paseo.session-role="main"；业务背景：与 session-dock 共享权威角色信号；影响范围：主控接力 labels
+    assert.equal(creations[0]!.labels?.["paseo.session-role"], "main");
     assert.equal(creations[0]!.labels?.["paseo.parent-agent-id"], undefined);
     assert.ok(!creations[0]!.prompt!.includes("sk-proj-secret1234567890abcdef"));
     assert.ok(creations[0]!.prompt!.includes("[REDACTED]"));
@@ -400,6 +404,8 @@ describe("handleAgentTurnAfter", () => {
     assert.equal(creations[0]!.workspaceId, "ws-1");
     assert.equal(creations[0]!.parent, "parent-1");
     assert.equal(creations[0]!.labels?.["paseo.parent-agent-id"], "parent-1");
+    // 断言子 Agent 自动 Handoff 显式写入 paseo.session-role="subagent"；业务背景：消除无前缀子 Agent 接力撞车；影响范围：子 Agent 接力 labels
+    assert.equal(creations[0]!.labels?.["paseo.session-role"], "subagent");
     assert.equal(creations[0]!.title, "[Handoff] [rd] 实现订单查询");
     assert.ok(creations[0]!.prompt!.includes("[rd]"));
     assert.ok(creations[0]!.prompt!.includes("[PASEO-EFFICIENCY-GUARD]"));
@@ -1048,5 +1054,107 @@ describe("extractor rolePrefix & bounded transcriptMarkdown", () => {
     assert.ok(md.includes("SHORT_REPLY_OK"));
     // 确认保留下来的错误仍按由旧到新顺序展示（ERR_SEQ_4 在 ERR_SEQ_5 之前）；影响范围：错误展示顺序断言
     assert.ok(md.indexOf("ERR_SEQ_4_") < md.indexOf("ERR_SEQ_5_"));
+  });
+});
+
+// 验证 P1/P2：resolveSessionRole 优先尊重 paseo.session-role（忽略大小写/空白）且接力会话写入权威角色标签；影响范围：handoff-engine 角色统一
+describe("paseo.session-role precedence and propagation", () => {
+  it("prioritizes paseo.session-role over parentAgentId and propagates role label to handoff targets", async () => {
+    // 1) 直接测试 resolveSessionRole：显式 main（忽略大小写与空白）优先于 parentId；影响范围：resolveSessionRole 单元测试
+    assert.equal(
+      resolveSessionRole({ labels: { "paseo.session-role": " Main " } }, null, "parent-old"),
+      "main",
+    );
+    // 显式 subagent（忽略大小写与空白）在无 parentId 时仍判为 subagent；影响范围：resolveSessionRole 单元测试
+    assert.equal(
+      resolveSessionRole({ labels: {} }, { labels: { "paseo.session-role": " SUBAGENT " } }, null),
+      "subagent",
+    );
+    // 未带标签时按 parentId 回退；影响范围：resolveSessionRole 默认回退
+    assert.equal(resolveSessionRole({ labels: {} }, null, "parent-1"), "subagent");
+    assert.equal(resolveSessionRole({ labels: {} }, null, null), "main");
+
+    const store = await makeTempStore();
+    // 2) 构造带 parentAgentId 但显式标注 paseo.session-role=" Main " 的主控交接会话：260K 不触发，305K 触发主控接力；影响范围：主控接力阈值与产物校验
+    const leadWithParentSnap: AgentSnapshotLike = {
+      id: "lead-with-parent",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "[led] 跨 Agent 主控交接",
+      currentModeId: "auto",
+      labels: { "paseo.session-role": " Main ", "paseo.parent-agent-id": "prev-lead" },
+      lastUsage: { contextWindowUsedTokens: 260_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const leadWithParentState: MockAgentState = {
+      snapshot: leadWithParentSnap,
+      timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "[led] 继续推进主控任务" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    // 3) 构造无角色前缀的普通子 Agent：255K 触发子 Agent 接力并写入 paseo.session-role="subagent"；影响范围：无前缀子 Agent 自动接力校验
+    const unprefixedSubSnap: AgentSnapshotLike = {
+      id: "sub-unprefixed",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "普通无前缀子任务",
+      currentModeId: "bypassPermissions",
+      labels: { "paseo.parent-agent-id": "lead-with-parent" },
+      lastUsage: { contextWindowUsedTokens: 255_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const unprefixedSubState: MockAgentState = {
+      snapshot: unprefixedSubSnap,
+      timeline: [makeTurnEntry(1, "ts1", { type: "user_message", text: "请检查日志文件" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+
+    const { paseo, creations } = createMockPaseo({
+      agents: {
+        "lead-with-parent": leadWithParentState,
+        "sub-unprefixed": unprefixedSubState,
+      },
+    });
+    const deps = { store, getSettings: () => DEFAULT_SETTINGS };
+
+    // 260K 时主控因显式 main 标签不得按 250K 子 Agent 阈值提前 Handoff；影响范围：250K 阈值隔离
+    await handleAgentTurnAfter(deps, makeHookEvent(leadWithParentSnap, "t1", { parentAgentId: "prev-lead" }), paseo);
+    assert.equal(creations.length, 0);
+
+    // 升至 305K 后按主控阈值触发 Handoff，创建顶层主会话且写入 paseo.session-role="main"；影响范围：主控接力执行
+    leadWithParentState.snapshot = { ...leadWithParentSnap, lastUsage: { contextWindowUsedTokens: 305_000 } };
+    leadWithParentState.timeline.push(makeTurnEntry(2, "t2", { type: "user_message", text: "继续分析" }));
+    await handleAgentTurnAfter(deps, makeHookEvent(leadWithParentState.snapshot, "t2", { parentAgentId: "prev-lead" }), paseo);
+    assert.equal(creations.length, 1);
+    assert.equal(creations[0]!.parent, undefined);
+    assert.equal(creations[0]!.labels?.["paseo.session-role"], "main");
+    assert.equal(creations[0]!.labels?.["paseo.parent-agent-id"], undefined);
+    assert.ok(creations[0]!.prompt!.includes("（主 Agent）"));
+    assert.equal(leadWithParentState.appendedItems.length, 1);
+
+    // 无前缀子 Agent 在 255K 触发接力，显式写入 paseo.session-role="subagent" 并带（子 Agent）正文；影响范围：无前缀子 Agent 信号传播
+    await handleAgentTurnAfter(
+      deps,
+      makeHookEvent(unprefixedSubSnap, "ts1", { parentAgentId: "lead-with-parent" }),
+      paseo,
+    );
+    assert.equal(creations.length, 2);
+    assert.equal(creations[1]!.parent, "lead-with-parent");
+    assert.equal(creations[1]!.title, "[Handoff] 普通无前缀子任务");
+    assert.equal(creations[1]!.labels?.["paseo.session-role"], "subagent");
+    assert.equal(creations[1]!.labels?.["paseo.parent-agent-id"], "lead-with-parent");
+    assert.ok(creations[1]!.prompt!.startsWith("接力任务（自动 Context Handoff）"));
+    assert.ok(creations[1]!.prompt!.includes("（子 Agent）"));
   });
 });

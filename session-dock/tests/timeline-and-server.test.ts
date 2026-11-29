@@ -17,6 +17,7 @@ import {
   handleAgentCreateAfter,
   handleAgentTurnAfter,
   handleAgentTurnBefore,
+  isMainHandoffOrLeadAgent,
   type HookAgentLike,
   type PaseoServerLike,
   type ServerAgentRefLike,
@@ -252,6 +253,229 @@ test("agent.create.after skips background, insight, [Handoff writer], and root a
     );
 
     assert.equal(agents["parent-1"]!.appended.length, 0);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("agent.create.after skips main lead/handoff sessions while keeping [Handoff] [rd], unprefixed subagent handoffs, refreshed titles, and normal subagents", async () => {
+  // 原因：构造独立临时状态目录验证主控交接过滤、无前缀子 Agent 自动接力保留及刷新标题优先级；业务背景：消除无前缀子 Agent 接力被误过滤与旧标题抢跑问题；影响范围：handleAgentCreateAfter 与 isMainHandoffOrLeadAgent。
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "subagent-dock-main-filter-"));
+  try {
+    const store = new SubagentDockStateStore(tmpDir);
+    const { paseo, agents } = createMockPaseo({
+      "parent-1": {
+        snapshot: { id: "parent-1", provider: "agy", title: "原主控会话", archivedAt: null },
+        entries: [],
+        appended: [],
+      },
+      "main-role-snap": {
+        snapshot: {
+          id: "main-role-snap",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          title: "接续排查问题",
+          labels: { "paseo.session-role": "main" },
+        },
+        entries: [],
+        appended: [],
+      },
+      "main-led": {
+        snapshot: {
+          id: "main-led",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          title: "  [LED] 主控接力",
+        },
+        entries: [],
+        appended: [],
+      },
+      "main-handoff": {
+        snapshot: {
+          id: "main-handoff",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          title: "[Handoff] 主任务",
+          // 原因：主控自动 Handoff 由 context-handoff 写入 paseo.session-role=main 权威标签；业务背景：验证主控 Handoff 正确跳过；影响范围：dispatchedChildren。
+          labels: { "paseo.session-role": "main", "context-handoff.from-agent": "parent-1" },
+        },
+        entries: [],
+        appended: [],
+      },
+      "sub-handoff-unprefixed-labeled": {
+        snapshot: {
+          id: "sub-handoff-unprefixed-labeled",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          title: "[Handoff] 普通无前缀子任务",
+          // 原因：无前缀子 Agent 自动接力携带 context-handoff.from-agent 与 paseo.session-role=subagent；业务背景：必须保留写入 dispatchedChildren；影响范围：dispatchedChildren。
+          labels: { "context-handoff.from-agent": "old-sub-1", "paseo.session-role": "subagent" },
+          createdAt: "2026-11-29T09:58:00.000Z",
+        },
+        entries: [],
+        appended: [],
+      },
+      "sub-handoff-unprefixed-legacy": {
+        snapshot: {
+          id: "sub-handoff-unprefixed-legacy",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          title: "[Handoff] 普通无前缀子任务",
+          // 原因：即便未携带 paseo.session-role 标签，只要存在 parentAgentId 且仅带 [Handoff] + from-agent 也不得误过滤；业务背景：保护无标签旧路径子接力；影响范围：dispatchedChildren。
+          labels: { "context-handoff.from-agent": "old-sub-2" },
+          createdAt: "2026-11-29T09:59:00.000Z",
+        },
+        entries: [],
+        appended: [],
+      },
+      "sub-refreshed-title": {
+        snapshot: {
+          id: "sub-refreshed-title",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          // 原因：模拟 refresh() 后标题已变为 [rd] 子任务（与 hookAgent 携带的旧标题 [led] 旧标题不一致）；业务背景：验证刷新后 snapshot.title 优先；影响范围：handleAgentCreateAfter。
+          title: "[rd] 子任务",
+          createdAt: "2026-11-29T09:59:30.000Z",
+        },
+        entries: [],
+        appended: [],
+      },
+      "sub-handoff-rd": {
+        snapshot: {
+          id: "sub-handoff-rd",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          title: "[Handoff] [rd] 子任务",
+          labels: { "context-handoff.from-agent": "old-rd-1" },
+          createdAt: "2026-11-29T10:00:00.000Z",
+        },
+        entries: [],
+        appended: [],
+      },
+      "sub-plain": {
+        snapshot: {
+          id: "sub-plain",
+          provider: "agy",
+          parentAgentId: "parent-1",
+          title: "普通无前缀子任务",
+          createdAt: "2026-11-29T10:01:00.000Z",
+        },
+        entries: [],
+        appended: [],
+      },
+    });
+
+    // 原因：依次触发应跳过的主控交接与主控 Handoff 会话（含 hookAgent 与 snapshot 两种标签来源）；业务背景：确认主控零误记入；影响范围：dispatchedChildren。
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "main-role-hook", parentAgentId: "parent-1", labels: { "paseo.session-role": "main" } }) },
+      paseo,
+    );
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "main-role-snap", parentAgentId: "parent-1", title: "接续排查问题" }) },
+      paseo,
+    );
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "main-led", parentAgentId: "parent-1", title: "  [LED] 主控接力" }) },
+      paseo,
+    );
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "main-handoff", parentAgentId: "parent-1", title: "[Handoff] 主任务" }) },
+      paseo,
+    );
+
+    // 原因：触发无前缀子 Agent 自动接力（带 subagent 标签与无标签旧样式各 1 例）；业务背景：验证绝不过滤写入 dispatchedChildren；影响范围：dispatchedChildren 与派发卡。
+    await handleAgentCreateAfter(
+      { store },
+      {
+        agent: makeHookAgent({
+          id: "sub-handoff-unprefixed-labeled",
+          parentAgentId: "parent-1",
+          title: "[Handoff] 普通无前缀子任务",
+          labels: { "context-handoff.from-agent": "old-sub-1", "paseo.session-role": "subagent" },
+        }),
+      },
+      paseo,
+    );
+    await handleAgentCreateAfter(
+      { store },
+      {
+        agent: makeHookAgent({
+          id: "sub-handoff-unprefixed-legacy",
+          parentAgentId: "parent-1",
+          title: "[Handoff] 普通无前缀子任务",
+          labels: { "context-handoff.from-agent": "old-sub-2" },
+        }),
+      },
+      paseo,
+    );
+    // 原因：触发 hook 携带 [led] 旧标题但刷新后变为 [rd] 子任务的会话；业务背景：验证入口不提前误滤，以 refresh() 标题为准保留；影响范围：handleAgentCreateAfter。
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "sub-refreshed-title", parentAgentId: "parent-1", title: "[led] 旧标题" }) },
+      paseo,
+    );
+    // 原因：触发应保留追踪的 [Handoff] [rd] 子 Agent 接力与普通子 Agent；业务背景：确保不误过滤子角色；影响范围：dispatchedChildren 与派发卡。
+    await handleAgentCreateAfter(
+      { store },
+      {
+        agent: makeHookAgent({
+          id: "sub-handoff-rd",
+          parentAgentId: "parent-1",
+          title: "[Handoff] [rd] 子任务",
+          labels: { "context-handoff.from-agent": "old-rd-1" },
+        }),
+      },
+      paseo,
+    );
+    await handleAgentCreateAfter(
+      { store },
+      { agent: makeHookAgent({ id: "sub-plain", parentAgentId: "parent-1", title: "普通无前缀子任务" }) },
+      paseo,
+    );
+
+    // 原因：断言共 5 条子 Agent 写入派发卡与 dispatchedChildren，4 条主控会话全部跳过；业务背景：全覆盖角色过滤矩阵；影响范围：parent-1 时间线与 state store。
+    assert.equal(agents["parent-1"]!.appended.length, 5);
+    const appendedIds = agents["parent-1"]!.appended.map((item) => subagentTaskDataSchema.parse(item.data).childAgentId);
+    assert.deepEqual(appendedIds, [
+      "sub-handoff-unprefixed-labeled",
+      "sub-handoff-unprefixed-legacy",
+      "sub-refreshed-title",
+      "sub-handoff-rd",
+      "sub-plain",
+    ]);
+
+    assert.equal(await store.hasDispatchedTask("main-role-hook"), false);
+    assert.equal(await store.hasDispatchedTask("main-role-snap"), false);
+    assert.equal(await store.hasDispatchedTask("main-led"), false);
+    assert.equal(await store.hasDispatchedTask("main-handoff"), false);
+    assert.equal(await store.hasDispatchedTask("sub-handoff-unprefixed-labeled"), true);
+    assert.equal(await store.hasDispatchedTask("sub-handoff-unprefixed-legacy"), true);
+    assert.equal(await store.hasDispatchedTask("sub-refreshed-title"), true);
+    assert.equal(await store.hasDispatchedTask("sub-handoff-rd"), true);
+    assert.equal(await store.hasDispatchedTask("sub-plain"), true);
+
+    // 原因：验证 isMainHandoffOrLeadAgent 对无标签 [handoff] 不跳过、仅对 [led]（无子角色前缀）与 paseo.session-role=main 跳过；业务背景：消除原注释与断言不一致并锁定边界；影响范围：isMainHandoffOrLeadAgent。
+    assert.equal(isMainHandoffOrLeadAgent(makeHookAgent({ id: "x1", title: "[handoff] 复盘" })), false);
+    // 原因：验证大小写混合的 [LED] 主控标题返回 true；业务背景：手动主控交接跳过追踪；影响范围：isMainHandoffOrLeadAgent。
+    assert.equal(isMainHandoffOrLeadAgent(makeHookAgent({ id: "x2", title: "  [LED] 主控复盘" })), true);
+    // 原因：验证 [led] [rd] 伪装前缀返回 false；业务背景：防止子任务借 [led] 逃逸追踪；影响范围：isMainHandoffOrLeadAgent。
+    assert.equal(isMainHandoffOrLeadAgent(makeHookAgent({ id: "x3", title: "[led] [rd] 伪装子任务" })), false);
+    // 原因：验证 [Handoff] [CR] 增量审查返回 false；业务背景：带子角色前缀的接力必须追踪；影响范围：isMainHandoffOrLeadAgent。
+    assert.equal(isMainHandoffOrLeadAgent(makeHookAgent({ id: "x4", title: "[Handoff] [CR] 增量审查" })), false);
+    // 原因：验证显式 paseo.session-role=main 时即便标题为 [Handoff] 仍返回 true；业务背景：主控自动接力权威豁免；影响范围：isMainHandoffOrLeadAgent。
+    assert.equal(
+      isMainHandoffOrLeadAgent(makeHookAgent({ id: "x5", title: "[Handoff] 主控复盘", labels: { "paseo.session-role": "main" } })),
+      true,
+    );
+    // 原因：验证显式 paseo.session-role=subagent 时即便标题带 [led] 仍返回 false；业务背景：权威角色标签优先；影响范围：isMainHandoffOrLeadAgent。
+    assert.equal(
+      isMainHandoffOrLeadAgent(makeHookAgent({ id: "x6", title: "[led] 表面主控", labels: { "paseo.session-role": "subagent" } })),
+      false,
+    );
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

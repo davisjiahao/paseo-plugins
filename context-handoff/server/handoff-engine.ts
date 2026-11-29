@@ -110,7 +110,10 @@ export interface PaseoServerLike {
 }
 
 export interface TurnAfterEvent {
-  agent: Pick<PluginHookAgent, "id" | "workspaceId" | "parentAgentId" | "provider" | "cwd" | "title" | "background" | "metadata">;
+  // 兼容 hook payload 可选携带的 labels，支持 resolveSessionRole 统一读取 paseo.session-role；业务背景：消除 hook 与 snapshot 标签口径差异；影响范围：TurnAfterEvent。
+  agent: Pick<PluginHookAgent, "id" | "workspaceId" | "parentAgentId" | "provider" | "cwd" | "title" | "background" | "metadata"> & {
+    labels?: Readonly<Record<string, string>>;
+  };
   turnId: string | null;
   outcome: PluginTurnOutcome;
 }
@@ -127,6 +130,8 @@ const COMPACT_REENTRY_RE = /^\/compact(?:\s|$)/i;
 const COMPACT_RESET_RATIO = 0.85;
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
+// 定义主/子会话权威角色标签键名，与 session-dock 共用；业务背景：彻底消除无前缀子 Agent 自动接力与主控 Handoff 撞车；影响范围：resolveSessionRole 与新建接力 labels。
+const SESSION_ROLE_LABEL = "paseo.session-role";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -164,6 +169,29 @@ export function resolveParentAgentId(
   const resolved = fromHook || fromLabel;
   if (!resolved || resolved === hookAgent.id) return null;
   return resolved;
+}
+
+/**
+ * 判定当前会话角色（"main" 或 "subagent"）。
+ * 优先尊重显式标签 paseo.session-role（忽略大小写与前后空白），未标注时再回退 parentId 判定。
+ */
+export function resolveSessionRole(
+  hookAgent: Pick<TurnAfterEvent["agent"], "labels">,
+  snapshot?: Pick<AgentSnapshotLike, "labels"> | null,
+  parentId?: string | null,
+): "main" | "subagent" {
+  // 优先读取刷新后快照的 paseo.session-role 标签，缺失时回退 hookAgent 标签并规范化空白与大小写；影响范围：权威角色判定。
+  const snapRole = snapshot?.labels?.[SESSION_ROLE_LABEL]?.trim().toLowerCase();
+  // 提取 hook 负载中的可选角色标签作为兜底来源；影响范围：权威角色判定。
+  const hookRole = hookAgent.labels?.[SESSION_ROLE_LABEL]?.trim().toLowerCase();
+  // 合并两端角色标签（snapshot 优先）；影响范围：角色分支判断。
+  const rawRole = snapRole || hookRole || "";
+  // 显式标注为 main 时强制判为主控，避免带 parentAgentId 的主控交接被误降级为子 Agent；影响范围：主控 300K 阈值与归档策略。
+  if (rawRole === "main") return "main";
+  // 显式标注为 subagent 时强制判为子 Agent；影响范围：子 Agent 250K 阈值与接力标记。
+  if (rawRole === "subagent") return "subagent";
+  // 未携带有效角色标签时回退既有 parentId 判定；影响范围：默认创建路径。
+  return parentId ? "subagent" : "main";
 }
 
 function isCompactionTurn(
@@ -384,7 +412,8 @@ export async function handleAgentTurnAfter(
 
     const usedTokens = snapshot.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
     const parentId = resolveParentAgentId(agent, snapshot);
-    const role: "main" | "subagent" = parentId ? "subagent" : "main";
+    // 优先根据 paseo.session-role 判定角色并回退 parentId；业务背景：消除带 parentAgentId 主控交接走 250K 子 Agent 阈值隐患；影响范围：阈值、归档与创建参数。
+    const role = resolveSessionRole(agent, snapshot, parentId);
 
     const handoffThreshold =
       role === "subagent" ? currentSettings.subHandoffTokens : currentSettings.mainHandoffTokens;
@@ -430,7 +459,8 @@ export async function handleAgentTurnAfter(
         const extractionInput = {
           agentId: agent.id,
           role,
-          parentAgentId: parentId,
+          // 仅子 Agent 在摘要与 Prompt 中保留 parentAgentId，主控交接即便带历史 parentId 也不透传；影响范围：extractor 模板输出。
+          parentAgentId: role === "subagent" ? parentId : null,
           provider: snapshot.provider || agent.provider,
           model: snapshot.model ?? null,
           workspaceId,
@@ -472,6 +502,8 @@ export async function handleAgentTurnAfter(
 
         const labels = copyCarriedLabels(snapshot.labels, { includeParent: role === "subagent" });
         labels["context-handoff.from-agent"] = agent.id;
+        // 写入权威角色标签 paseo.session-role（"main" 或 "subagent"），让 session-dock 与护栏共享同一信号；业务背景：防止无前缀子 Agent 自动接力被误判为主控；影响范围：新接力会话 labels。
+        labels[SESSION_ROLE_LABEL] = role;
         if (role === "subagent" && parentId) {
           // 同时写入 paseo.parent-agent-id 标签与 parent 参数，保证 Paseo 与 Atrium 均能正确嵌套展示
           labels[PARENT_AGENT_ID_LABEL] = parentId;
