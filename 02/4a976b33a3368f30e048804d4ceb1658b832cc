@@ -1,0 +1,21 @@
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_b5f0c3a3a25fa3::t_51b08a2bd8da81 312-335,553-574,837-865,1085-1113,1344,1387-1397,2761-2765
+paseo-multi-repo/tests/sidebar-icon-chevron-order.test.ts
+  s_b5f0c3a3a25fa3::t_a4bb1d4b71dee3 1-313
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "024a976b33a3368f30e048804d4ceb1658b832cc",
+  "prompts": {},
+  "sessions": {
+    "s_b5f0c3a3a25fa3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "13452bc0-f844-422b-8787-6dc1c56a6e05",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
