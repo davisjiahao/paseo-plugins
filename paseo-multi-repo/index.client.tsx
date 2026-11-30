@@ -22,9 +22,9 @@ function CreateMultiRepoSidebarHeaderItem({
 }: PluginSidebarItemProps) {
   return (
     <SidebarRow
-      // Paseo 0.18.1 parsePluginIcon 仅接受 PascalCase Lucide 图标名；修复侧边栏新建入口图标解析（影响侧边栏头部入口）
+      // Paseo 0.18.1 parsePluginIcon 仅接受 PascalCase Lucide 图标名；统一为「新建工作区」入口，不再区分「新建多仓」（需求 2）
       icon="FolderPlus"
-      label="新建多仓工作区"
+      label="新建工作区"
       active={currentScreen?.screenId === CREATE_MULTI_REPO_SCREEN_ID}
       onPress={() => openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID })}
     />
@@ -32,7 +32,7 @@ function CreateMultiRepoSidebarHeaderItem({
 }
 
 /**
- * Paseo 客户端插件入口（Wave 3A：T5 设置页/创建向导 + T6 KanDev/Atrium 统一侧边栏）。
+ * Paseo 客户端插件入口（统一工作区侧边栏 + 单/多仓新建工作区向导 + 右侧多仓 Diff 面板）。
  */
 export default function contribute(client: PluginClientContext) {
   const disposeSettings = client.addSettingsScreen({
@@ -45,7 +45,8 @@ export default function contribute(client: PluginClientContext) {
 
   const disposeScreen = client.addScreen({
     id: CREATE_MULTI_REPO_SCREEN_ID,
-    title: "新建多仓工作区",
+    // 统一为「新建工作区」，内部提供单仓库 / 多仓库模式选择（需求 2）
+    title: "新建工作区",
     Component: CreateWorkspaceScreen,
   });
 
@@ -68,24 +69,24 @@ export default function contribute(client: PluginClientContext) {
 
   const disposeSidebarView = client.addSidebarView({
     id: MULTI_REPO_SIDEBAR_VIEW_ID,
-    title: "Multi-Repo (KanDev + Atrium)",
-    description: "多项目工作区 3 级树 + Atrium 风格单仓会话（子会话默认折叠）",
+    title: "Workspaces (Multi-Repo)",
+    description: "单仓与多仓统一工作区列表（含固定对话/Bots、repo 新建会话与子会话默认折叠）",
     Component: MultiRepoSidebarView,
   });
 
   const disposeSidebarHeader = client.addSidebarHeaderItem({
     id: "new-multi-repo-workspace",
-    title: "新建多仓工作区",
+    title: "新建工作区",
     Component: CreateMultiRepoSidebarHeaderItem,
   });
 
   const disposeCommandCenter = client.addCommandCenterItem({
     id: "create-multi-repo-workspace",
     context: "global",
-    title: "新建多仓工作区",
+    title: "新建工作区",
     // Paseo 0.18.1 parsePluginIcon 仅接受 PascalCase Lucide 图标名；修复 Command Center 入口注册校验失败（影响全局命令面板）
     icon: "Layers",
-    keywords: ["multi-repo", "workspace", "worktree", "多仓", "工作区"],
+    keywords: ["multi-repo", "workspace", "worktree", "单仓", "多仓", "工作区", "新建工作区"],
     onSelect: (ctx) => {
       ctx.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID });
     },

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import { useQuery } from "@tanstack/react-query";
 import {
+  // 决策 B：单仓提交改用 paseo.projects.ref(projectRef).createWorkspace，移除不再使用的 getPaseoClient
   usePaseo,
   useProject,
   useProjects,
@@ -25,12 +26,17 @@ import {
 } from "../../shared/schema";
 import {
   basenameOfPath,
+  buildMultiRepoWorkspaceCreateInput,
+  buildSingleRepoWorkspaceCreateInput,
   formatWorkspacePreviewPath,
   slugifyTitle,
   suggestUniqueAlias,
+  type WorkspaceCreateMode,
 } from "./repo-utils";
 
 interface SelectedRepoDraft {
+  // 决策 B：保留 ProjectRef 供单仓提交直接调用 paseo.projects.ref(projectRef).createWorkspace
+  readonly projectRef?: ProjectRef;
   readonly projectId: string;
   readonly repoRoot: string;
   readonly displayName: string;
@@ -54,28 +60,46 @@ interface GitProjectSelectableRowProps {
   readonly projectRef: ProjectRef;
   readonly selectedRoots: StringSet;
   readonly selectedProjectIds: StringSet;
+  readonly selectionMode: WorkspaceCreateMode;
   readonly theme: PluginScreenProps["theme"];
-  readonly onToggle: (info: { projectId: string; repoRoot: string; displayName: string }) => void;
+  // 决策 B：透传 ProjectRef，使单仓提交可直接构造官方项目句柄
+  readonly onToggle: (info: {
+    projectRef: ProjectRef;
+    projectId: string;
+    repoRoot: string;
+    displayName: string;
+  }) => void;
 }
 
 /**
- * 仓库多选行：通过 `useProject` 实时获取项目名称与路径。
+ * 仓库选择行：支持单仓库（单选圆圈）与多仓库（多选方框），实时展示项目名称与路径。
  */
 function GitProjectSelectableRow({
   projectRef,
   selectedRoots,
   selectedProjectIds,
+  selectionMode,
   theme,
   onToggle,
 }: GitProjectSelectableRowProps) {
   const project = useProject(projectRef);
   if (!project) return null;
   const selected = selectedRoots.has(project.rootPath) || selectedProjectIds.has(projectRef.id);
+  const checkboxIcon =
+    selectionMode === "single"
+      ? selected
+        ? "CheckCircle2"
+        : "Circle"
+      : selected
+        ? "CheckSquare"
+        : "Square";
 
   return (
     <Pressable
       onPress={() =>
         onToggle({
+          // 决策 B：回传完整 projectRef，供 handleSubmit 单仓分支调用 paseo.projects.ref()
+          projectRef,
           projectId: projectRef.id,
           repoRoot: project.rootPath,
           displayName: project.displayName,
@@ -90,8 +114,8 @@ function GitProjectSelectableRow({
       ]}
     >
       <Icon
-        // Paseo 0.18.1 Icon 仅支持 PascalCase Lucide 导出表；修复创建向导仓库多选框图标不渲染（影响 CreateWorkspaceScreen）
-        name={selected ? "CheckSquare" : "Square"}
+        // Paseo 0.18.1 Icon 仅支持 PascalCase Lucide 导出表；单/多选图标均命中白名单
+        name={checkboxIcon}
         size={16}
         color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
       />
@@ -367,6 +391,10 @@ export function CreateWorkspaceScreen({
     orderBy: ["displayName", "asc"],
   });
 
+  // 统一「新建工作区」支持单仓库 / 多仓库模式切换（需求 2）；若 URL 指定 setId 则自动进入多仓库模式
+  const [mode, setMode] = useState<WorkspaceCreateMode>(
+    params.mode === "single" && !params.setId ? "single" : "multi",
+  );
   const [title, setTitle] = useState("");
   const [slug, setSlug] = useState("multi-ws");
   const [slugEdited, setSlugEdited] = useState(false);
@@ -440,11 +468,43 @@ export function CreateWorkspaceScreen({
     [branchEdited],
   );
 
+  const handleModeChange = useCallback((nextMode: WorkspaceCreateMode) => {
+    setMode(nextMode);
+    setSubmitError(null);
+    if (nextMode === "single") {
+      // 切回单仓库模式时保留首项所选仓库，清空多仓模板关联（需求 2）
+      setSelectedSetId(undefined);
+      setSaveAsSet(false);
+      setSelectedRepos((prev) => (prev.length > 1 ? [prev[0]!] : prev));
+    }
+  }, []);
+
   const handleToggleProject = useCallback(
-    (info: { projectId: string; repoRoot: string; displayName: string }) => {
+    (info: {
+      projectRef: ProjectRef;
+      projectId: string;
+      repoRoot: string;
+      displayName: string;
+    }) => {
       setSelectedSetId(undefined);
       setSelectedRepos((prev) => {
         const exists = prev.some((r) => r.repoRoot === info.repoRoot);
+        if (mode === "single") {
+          // 单仓库模式采用单选覆盖语义，便于用户直接切换目标仓库
+          if (exists) return [];
+          return [
+            {
+              // 决策 B：记录选中项的 projectRef 供单仓提交直接调用 projects.ref(projectRef).createWorkspace
+              projectRef: info.projectRef,
+              projectId: info.projectId,
+              repoRoot: info.repoRoot,
+              displayName: info.displayName,
+              alias: suggestUniqueAlias(basenameOfPath(info.repoRoot) || info.displayName, []),
+              baseBranchOverride: null,
+              branchOverride: null,
+            },
+          ];
+        }
         if (exists) {
           return prev.filter((r) => r.repoRoot !== info.repoRoot);
         }
@@ -455,6 +515,8 @@ export function CreateWorkspaceScreen({
         return [
           ...prev,
           {
+            // 决策 B：多仓选择也保存 projectRef，切换单仓模式时可直接沿用
+            projectRef: info.projectRef,
             projectId: info.projectId,
             repoRoot: info.repoRoot,
             displayName: info.displayName,
@@ -465,7 +527,7 @@ export function CreateWorkspaceScreen({
         ];
       });
     },
-    [],
+    [mode],
   );
 
   const handleRepoChange = useCallback(
@@ -572,12 +634,41 @@ export function CreateWorkspaceScreen({
         };
       });
 
-      const result = await createWorkspace({
-        title: title.trim(),
-        slug: slug.trim(),
-        ...(selectedSetId ? { setId: selectedSetId } : {}),
-        repos: reposPayload,
-      });
+      if (mode === "single") {
+        // 决策 B：单仓库模式直接走 Paseo 原生 paseo.projects.ref(projectRef).createWorkspace，不建包装目录与 .multi-repo.json
+        const singleRepo = reposPayload[0]!;
+        // 优先使用草稿内缓存的 projectRef；若通过 Repository Set 切换单仓则从 projectRefs 按 projectId 查找
+        const targetProjectRef =
+          selectedRepos[0]?.projectRef ??
+          projectRefs.find((ref) => ref.id === singleRepo.projectId);
+        if (!targetProjectRef) {
+          throw new Error("未找到所选仓库的项目引用，无法创建单仓工作区");
+        }
+        const created = await paseo.projects.ref(targetProjectRef).createWorkspace(
+          buildSingleRepoWorkspaceCreateInput({
+            title,
+            slug,
+            repoRoot: singleRepo.repoRoot,
+            projectId: singleRepo.projectId,
+            baseBranch: singleRepo.baseBranch,
+            branch: singleRepo.branch,
+          }),
+        );
+        toast.show(`工作区「${title.trim()}」创建成功`, { variant: "success" });
+        if (navigation?.openWorkspace) {
+          navigation.openWorkspace({ workspaceId: created.id, serverId: host.id });
+        }
+        return;
+      }
+
+      const result = await createWorkspace(
+        buildMultiRepoWorkspaceCreateInput({
+          title,
+          slug,
+          selectedSetId,
+          repos: reposPayload,
+        }),
+      );
 
       // 若用户勾选了创建后保存为新 Repository Set，则追加保存（保存失败仅提示，不影响工作区创建结果）
       if (saveAsSet && settings.status === "ready") {
@@ -605,7 +696,7 @@ export function CreateWorkspaceScreen({
         }
       }
 
-      toast.show(`多仓工作区「${title.trim()}」创建成功`, { variant: "success" });
+      toast.show(`工作区「${title.trim()}」创建成功`, { variant: "success" });
 
       if (navigation?.openWorkspace) {
         navigation.openWorkspace({ workspaceId: result.workspaceId, serverId: host.id });
@@ -615,7 +706,7 @@ export function CreateWorkspaceScreen({
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setSubmitError(message);
-      toast.error(`创建多仓工作区失败：${message}`);
+      toast.error(`创建工作区失败：${message}`);
     } finally {
       setSubmitting(false);
     }
@@ -623,9 +714,13 @@ export function CreateWorkspaceScreen({
     branchStates,
     createWorkspace,
     host.id,
+    mode,
     navigation,
     newSetName,
+    // 决策 B：单仓分支依赖 paseo.projects 与 projectRefs
+    paseo.projects,
     paseo.workspaces,
+    projectRefs,
     saveAsSet,
     selectedRepos,
     selectedSetId,
@@ -649,15 +744,69 @@ export function CreateWorkspaceScreen({
   return (
     <ScrollView contentContainerStyle={styles.container}>
       <View style={styles.headerBlock}>
-        <Text style={[styles.screenTitle, { color: theme.colors.foreground }]}>
-          新建多仓聚合工作区
-        </Text>
+        <Text style={[styles.screenTitle, { color: theme.colors.foreground }]}>新建工作区</Text>
         <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
-          目标主机：{host.label} · 聚合路径预览：{formatWorkspacePreviewPath(baseDir, slug)}
+          {mode === "single"
+            ? `目标主机：${host.label} · 单仓库标准 worktree 模式`
+            : `目标主机：${host.label} · 聚合路径预览：${formatWorkspacePreviewPath(baseDir, slug)}`}
         </Text>
       </View>
 
-      {repoSets.length > 0 ? (
+      {/* 单仓库 / 多仓库模式切换（需求 2） */}
+      <View
+        style={[
+          styles.sectionCard,
+          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+        ]}
+      >
+        <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>工作区类型</Text>
+        <View style={styles.chipRow}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="单仓库模式"
+            onPress={() => handleModeChange("single")}
+            style={[
+              styles.setChip,
+              {
+                borderColor: mode === "single" ? theme.colors.accent : theme.colors.border,
+                backgroundColor: mode === "single" ? theme.colors.surface2 : theme.colors.surface0,
+              },
+            ]}
+          >
+            <Icon
+              name="FolderGit2"
+              size={14}
+              color={mode === "single" ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
+            <Text style={[styles.setChipText, { color: theme.colors.foreground }]}>
+              单仓库（标准 worktree）
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="多仓库模式"
+            onPress={() => handleModeChange("multi")}
+            style={[
+              styles.setChip,
+              {
+                borderColor: mode === "multi" ? theme.colors.accent : theme.colors.border,
+                backgroundColor: mode === "multi" ? theme.colors.surface2 : theme.colors.surface0,
+              },
+            ]}
+          >
+            <Icon
+              name="Layers"
+              size={14}
+              color={mode === "multi" ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
+            <Text style={[styles.setChipText, { color: theme.colors.foreground }]}>
+              多仓库（聚合协同）
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {mode === "multi" && repoSets.length > 0 ? (
         <View
           style={[
             styles.sectionCard,
@@ -827,6 +976,7 @@ export function CreateWorkspaceScreen({
                 projectRef={ref}
                 selectedRoots={selectedRoots}
                 selectedProjectIds={selectedProjectIds}
+                selectionMode={mode}
                 theme={theme}
                 onToggle={handleToggleProject}
               />
@@ -838,7 +988,7 @@ export function CreateWorkspaceScreen({
       {selectedRepos.length > 0 ? (
         <View style={styles.matrixSection}>
           <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-            子仓别名与分支覆写矩阵
+            {mode === "single" ? "仓库分支配置" : "子仓别名与分支覆写矩阵"}
           </Text>
           {selectedRepos.map((repo) => (
             <RepoBranchConfigRow
@@ -857,40 +1007,42 @@ export function CreateWorkspaceScreen({
         </View>
       ) : null}
 
-      <View
-        style={[
-          styles.sectionCard,
-          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-        ]}
-      >
-        <View style={styles.switchRow}>
-          <View style={styles.switchLabelWrap}>
-            <Text style={[styles.itemTitle, { color: theme.colors.foreground }]}>
-              创建后保存为新的 Repository Set
-            </Text>
-            <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
-              将本次所选仓库、别名与基准分支保存为可复用模板
-            </Text>
+      {mode === "multi" ? (
+        <View
+          style={[
+            styles.sectionCard,
+            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          ]}
+        >
+          <View style={styles.switchRow}>
+            <View style={styles.switchLabelWrap}>
+              <Text style={[styles.itemTitle, { color: theme.colors.foreground }]}>
+                创建后保存为新的 Repository Set
+              </Text>
+              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                将本次所选仓库、别名与基准分支保存为可复用模板
+              </Text>
+            </View>
+            <Switch value={saveAsSet} onValueChange={setSaveAsSet} />
           </View>
-          <Switch value={saveAsSet} onValueChange={setSaveAsSet} />
+          {saveAsSet ? (
+            <TextInput
+              value={newSetName}
+              onChangeText={setNewSetName}
+              placeholder={title.trim() || "输入新模板名称"}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                styles.input,
+                {
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  color: theme.colors.foreground,
+                },
+              ]}
+            />
+          ) : null}
         </View>
-        {saveAsSet ? (
-          <TextInput
-            value={newSetName}
-            onChangeText={setNewSetName}
-            placeholder={title.trim() || "输入新模板名称"}
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={[
-              styles.input,
-              {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface0,
-                color: theme.colors.foreground,
-              },
-            ]}
-          />
-        ) : null}
-      </View>
+      ) : null}
 
       {submitError ? (
         <View
@@ -942,7 +1094,7 @@ export function CreateWorkspaceScreen({
               },
             ]}
           >
-            {submitting ? "正在创建多仓工作区..." : "创建并打开多仓工作区"}
+            {submitting ? "正在创建工作区..." : "创建并打开工作区"}
           </Text>
         </Pressable>
         {validationProblem && !submitting ? (
