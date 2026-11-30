@@ -1,0 +1,21 @@
+session-dock/server/summarizer.ts
+  s_7879951e072d66::t_bdf236ba1eb73c 36-39,75-76,93-94,179-180,390-391,462-463,560-563,633-637,760-761,766-774,778-786,828-835,877-880,882-889,897-929,932-933,939-940,945-946,948-950,1057-1058,1063-1067,1074-1078
+session-dock/tests/summarizer.test.ts
+  s_7879951e072d66::t_a19b7df5bffdfe 1472-1803
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "1ae4b606667cf9d684779e8614fe8f8785a7ec62",
+  "prompts": {},
+  "sessions": {
+    "s_7879951e072d66": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "52343e35-f4bf-42c9-beb2-60a1a45a083f",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
