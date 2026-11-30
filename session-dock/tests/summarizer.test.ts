@@ -1469,3 +1469,335 @@ test("CR P1-4 残留: 同一 Agent 依次完成 turn-A、turn-B 结束摘要后�
     summarizer.dispose();
   }
 });
+
+// 原因：新增超时/失败指数退避 TDD 用例；业务背景：验证连续失败按 1m->2m->4m->8m->10m 封顶退避、退避期内 maybeRunPeriodic/scheduleSummary/pendingRerun 不重复拉起，且手动刷新不被失败退避阻断并在成功后清零失败计数；影响范围：server/summarizer.ts。
+test("故障修复 (1/2): 连续超时/失败触发 1m->10m 指数退避，退避期拦截自动重跑，手动刷新按节流放行并成功清零", async () => {
+  // 原因：使用可控逻辑时钟精确验证 1m/2m/4m/8m/10m 退避边界与 30s 手动节流窗口；业务背景：消除时间抖动；影响范围：本单测。
+  let nowMs = 1_796_001_000_000;
+  // 原因：统计每次 spawnRunner 调用并支持按场景切换超时、失败、解析异常或成功；业务背景：覆盖返回 null 与 catch 异常两条退避路径；影响范围：本单测。
+  let spawnCount = 0;
+  let nextMode: "fail" | "timeout" | "invalid_json" | "success" = "fail";
+  const pendingHandles: MockSpawnHandle[] = [];
+  const scheduledLongTimers: Array<{ delay: number; fn: () => void; cancelled: boolean }> = [];
+
+  // 原因：构造开启摘要且周期为 60s 的配置；业务背景：确保 maybeRunPeriodic 仅受退避而非大周期掩盖；影响范围：本单测。
+  const settings = sessionDockSettingsSchema.parse({
+    summaryEnabled: true,
+    summaryRunner: "pi",
+    summaryIntervalSec: 60,
+  });
+
+  // 原因：初始化带短超时与可观测定时器的 SessionSummarizer；业务背景：在毫秒级复现超时与 pendingRerun；影响范围：SessionSummarizer。
+  const summarizer = new SessionSummarizer({
+    getSettings: () => settings,
+    now: () => nowMs,
+    timeoutMs: 40,
+    killGraceMs: 20,
+    manualThrottleMs: 30_000,
+    setTimeoutFn: (fn, ms) => {
+      if (ms <= 200) {
+        return setTimeout(fn, ms);
+      }
+      const entry = { delay: ms, fn, cancelled: false };
+      scheduledLongTimers.push(entry);
+      return entry;
+    },
+    clearTimeoutFn: (handle) => {
+      if (handle && typeof handle === "object" && "cancelled" in handle) {
+        (handle as { cancelled: boolean }).cancelled = true;
+      } else {
+        clearTimeout(handle as NodeJS.Timeout);
+      }
+    },
+    spawnRunner: () => {
+      spawnCount += 1;
+      const handle = createMockChildProcess();
+      pendingHandles.push(handle);
+      if (nextMode === "fail") {
+        queueMicrotask(() => handle.emitFailure("runner failed", 1));
+      } else if (nextMode === "invalid_json") {
+        // 原因：模拟 Runner 退出码为 0 但输出非法 JSON 触发 catch 异常路径；业务背景：验证异常路径同样计入连续失败退避；影响范围：startSlotExecution。
+        queueMicrotask(() => handle.emitSuccess("not-valid-json"));
+      } else if (nextMode === "timeout") {
+        // 原因：模拟超时收到 SIGTERM 后关闭，触发 executeRunner 返回 null；业务背景：验证超时路径同样计入指数退避；影响范围：本单测。
+        const origKill = handle.child.kill.bind(handle.child);
+        handle.child.kill = (sig?: NodeJS.Signals | number) => {
+          const ok = origKill(sig);
+          queueMicrotask(() => handle.emitClose(null, "SIGTERM"));
+          return ok;
+        };
+      } else {
+        queueMicrotask(() =>
+          handle.emitSuccess(JSON.stringify({ goal: "恢复成功", progress_current: "完成", review_findings: [] })),
+        );
+      }
+      return handle.child;
+    },
+  });
+
+  // 原因：构造运行中主会话与有效时间线；业务背景：满足 maybeRunPeriodic 与 scheduleSummary 准入；影响范围：本单测。
+  const { paseo } = createSummaryMockPaseo([
+    {
+      turnId: "turn-backoff",
+      timestamp: "2026-11-30T08:00:01.000Z",
+      item: { type: "assistant_message", text: "正在排查退避逻辑" },
+    },
+  ]);
+
+  try {
+    // ① 第 1 次超时且运行中产生新活动触发 pendingRerun：应进入 60_000ms 退避，且不得 0ms 立即重跑
+    nextMode = "timeout";
+    summarizer.noteActivity("main-backoff");
+    const firstRun = summarizer.scheduleSummary(paseo, "main-backoff", "periodic");
+    await new Promise((r) => setTimeout(r, 15));
+    // 原因：在运行期间注入新活动与周期触发以置位 pendingRerun；业务背景：复现旧逻辑 finally 0ms 死循环重跑；影响范围：maybeSchedulePendingRerun。
+    summarizer.noteActivity("main-backoff");
+    void summarizer.scheduleSummary(paseo, "main-backoff", "periodic");
+    await firstRun;
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(spawnCount, 1, "第 1 次超时后 pendingRerun 不得在退避期内 0ms 立即重跑");
+    assert.equal(summarizer.getSlotSnapshot("main-backoff").consecutiveFailures, 1);
+    assert.equal(summarizer.getSlotSnapshot("main-backoff").nextAllowedAt, nowMs + 60_000);
+
+    // ② 退避期内（+30s < 60s）调用 maybeRunPeriodic、periodic/turn_after scheduleSummary 均跳过不拉起
+    nowMs += 30_000;
+    await summarizer.maybeRunPeriodic(paseo, "main-backoff");
+    await summarizer.scheduleSummary(paseo, "main-backoff", "periodic");
+    await summarizer.scheduleSummary(paseo, "main-backoff", "turn_after", "turn-backoff");
+    assert.equal(spawnCount, 1, "退避期内自动触发与巡检均不得拉起新 spawnRunner");
+
+    // ③ 依次跨越退避窗再连续失败 4 次（交替覆盖非零退出与非法 JSON 异常），校验指数退避序列 2m -> 4m -> 8m -> 10m 封顶
+    const expectedBackoffs = [120_000, 240_000, 480_000, 600_000];
+    for (let i = 0; i < expectedBackoffs.length; i += 1) {
+      nextMode = i % 2 === 0 ? "fail" : "invalid_json";
+      nowMs = summarizer.getSlotSnapshot("main-backoff").nextAllowedAt;
+      await summarizer.maybeRunPeriodic(paseo, "main-backoff");
+      const snap = summarizer.getSlotSnapshot("main-backoff");
+      assert.equal(snap.consecutiveFailures, i + 2);
+      assert.equal(snap.nextAllowedAt, nowMs + expectedBackoffs[i]!);
+    }
+    assert.equal(spawnCount, 5);
+
+    // ④ 仍处于 10m 退避期内（仅过 10s），手动 manual 刷新不被失败退避阻断，并遵循 manualThrottleMs 节流
+    const stubAutoSteer = {
+      getAutoSteerInfo: async () => ({
+        turnId: "turn-backoff",
+        count: 0,
+        maxPerTurn: 2,
+        lastSteerAt: null,
+        lastIssueKey: null,
+      }),
+    } as unknown as AutoSteerController;
+    nowMs += 10_000;
+    nextMode = "success";
+    const manualOk = await summarizer.handleRefreshSummaryRpc(paseo, "main-backoff", stubAutoSteer);
+    assert.equal(manualOk.ok, true);
+    assert.equal(manualOk.code, "OK");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(spawnCount, 6, "失败退避期内手动刷新必须放行执行");
+    assert.equal(summarizer.getSummary("main-backoff")?.goal, "恢复成功");
+    assert.equal(summarizer.getSlotSnapshot("main-backoff").consecutiveFailures, 0, "成功提交摘要后 consecutiveFailures 必须清零");
+
+    // ⑤ 手动刷新后 10s（< 30s manualThrottleMs）再次点击手动刷新仍应按原有规则返回 THROTTLED
+    nowMs += 10_000;
+    const manualThrottled = await summarizer.handleRefreshSummaryRpc(paseo, "main-backoff", stubAutoSteer);
+    assert.equal(manualThrottled.ok, false);
+    assert.equal(manualThrottled.code, "THROTTLED");
+    assert.equal(spawnCount, 6);
+
+    // ⑥ 成功后新活动与周期到达应恢复正常自动调度（不再受旧 10m 退避锁死）
+    nowMs += 60_000;
+    summarizer.noteActivity("main-backoff");
+    await summarizer.maybeRunPeriodic(paseo, "main-backoff");
+    assert.equal(spawnCount, 7, "成功清零退避后周期摘要应恢复正常拉起");
+  } finally {
+    summarizer.dispose();
+  }
+});
+
+// 原因：新增进程组强杀与 close 挂死兜底 TDD 用例；业务背景：验证非 Windows 下优先按 -pid 强杀整棵进程树、ESRCH/EPERM 安全回退、以及子进程不发 close 时仍在 killGraceMs+500 内释放锁/并发槽并清理 Grok 临时目录；影响范围：server/summarizer.ts。
+test("故障修复 (2/2): 非 Windows 进程组强杀回退、close 挂死兜底释放并发槽与 Grok 清理及真实孙子进程回收", { timeout: 10_000 }, async (t) => {
+  const fakeGrokHome = await mkdtemp(path.join(os.tmpdir(), "sd-fix-grok-"));
+  const { paseo } = createSummaryMockPaseo([
+    {
+      turnId: "turn-hang",
+      timestamp: "2026-11-30T08:00:01.000Z",
+      item: { type: "assistant_message", text: "模拟子进程挂死不发 close" },
+    },
+  ]);
+
+  try {
+    // ① Mock 子进程永不触发 close，同时拦截 process.kill 验证非 Windows 下按 -pid 发送 SIGTERM/SIGKILL 及 ESRCH/EPERM 回退
+    const processKillCalls: Array<{ pid: number; signal: string | number | undefined }> = [];
+    const killMock = t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+      processKillCalls.push({ pid, signal });
+      // 原因：仅拦截本单测虚拟进程组 pid，分别在 SIGTERM/SIGKILL 抛 ESRCH/EPERM 验证安全回退 child.kill(signal)；业务背景：覆盖两种常见回退错误码且避免误杀系统进程；影响范围：本单测。
+      if (pid === -88888) {
+        const err = new Error(signal === "SIGTERM" ? "No such process" : "Operation not permitted") as NodeJS.ErrnoException;
+        err.code = signal === "SIGTERM" ? "ESRCH" : "EPERM";
+        throw err;
+      }
+      return true;
+    });
+
+    let cleanupInfo: { tmpDir: string; grokHomeDir: string } | null = null;
+    let capturedTmpDir: string | undefined;
+    let spawnIndex = 0;
+    const hangSignals: Array<NodeJS.Signals | number | undefined> = [];
+
+    // 原因：设置 maxConcurrentRuns=1，用于验证第一个挂死任务收口后 activeRunCount 确实释放、第二个任务可立即执行；业务背景：验证无并发槽泄漏；影响范围：SessionSummarizer。
+    const summarizer = new SessionSummarizer({
+      getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "grok" }),
+      grokHomeDir: fakeGrokHome,
+      maxConcurrentRuns: 1,
+      timeoutMs: 60,
+      killGraceMs: 40,
+      cleanupGrokSession: async (info) => {
+        cleanupInfo = info;
+      },
+      spawnRunner: (_cmd, _args, opts) => {
+        spawnIndex += 1;
+        const handle = createMockChildProcess();
+        if (spawnIndex === 1) {
+          capturedTmpDir = opts.cwd;
+          // 原因：指定独立假 pid 并永远不触发 close/error，模拟孙子进程占用管道挂死；业务背景：测试 killGraceMs+500 强制兜底；影响范围：executeRunner。
+          Object.defineProperty(handle.child, "pid", { value: 88888, configurable: true });
+          const origKill = handle.child.kill.bind(handle.child);
+          handle.child.kill = (sig?: NodeJS.Signals | number) => {
+            hangSignals.push(sig);
+            return origKill(sig);
+          };
+        } else {
+          queueMicrotask(() =>
+            handle.emitSuccess(JSON.stringify({ goal: "后续任务成功", review_findings: [] })),
+          );
+        }
+        return handle.child;
+      },
+    });
+
+    try {
+      const startedAt = Date.now();
+      const firstResult = await summarizer.runOnce(paseo, "main-hang-grok");
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(firstResult, null, "挂死子进程超时兜底应返回 null");
+      assert.equal(summarizer.isRunning("main-hang-grok"), false, "兜底结束后 slot.running 必须释放");
+      assert.ok(elapsedMs < 2000, `兜底应在 killGraceMs+500ms 窗口内及时结束，实际耗时 ${elapsedMs}ms`);
+      assert.ok(capturedTmpDir, "grok runner 应创建隔离临时目录");
+      assert.ok(cleanupInfo, "即使子进程未触发 close，finally 仍必须执行 cleanupGrokSession");
+      await assert.rejects(access(capturedTmpDir!), "临时目录 tmpDir 必须已被删除");
+
+      if (process.platform !== "win32") {
+        assert.equal(
+          processKillCalls.some((c) => c.pid === -88888 && c.signal === "SIGTERM"),
+          true,
+          "非 Windows 下应优先调用 process.kill(-pid, SIGTERM)",
+        );
+        assert.equal(
+          processKillCalls.some((c) => c.pid === -88888 && c.signal === "SIGKILL"),
+          true,
+          "宽限到期后非 Windows 下应优先调用 process.kill(-pid, SIGKILL)",
+        );
+      }
+      assert.deepEqual(hangSignals, ["SIGTERM", "SIGKILL"], "捕获 ESRCH 后必须安全回退到 child.kill(SIGTERM/SIGKILL)");
+
+      // 验证 activeRunCount 已释放：maxConcurrentRuns=1 下第二个任务能够立即执行并成功返回
+      const secondResult = await summarizer.runOnce(paseo, "main-after-hang");
+      assert.equal(secondResult?.goal, "后续任务成功");
+    } finally {
+      killMock.mock.restore();
+      summarizer.dispose();
+    }
+
+    // ② 验证超时后若子进程正常响应 SIGTERM 触发 close，killGraceMs+500 兜底定时器会被立即清理不泄露 timer
+    const activeTimers = new Set<NodeJS.Timeout>();
+    const timerLeakSummarizer = new SessionSummarizer({
+      getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "pi" }),
+      timeoutMs: 30,
+      killGraceMs: 40,
+      setTimeoutFn: (fn, ms) => {
+        const timer = setTimeout(() => {
+          activeTimers.delete(timer);
+          fn();
+        }, ms);
+        activeTimers.add(timer);
+        return timer;
+      },
+      clearTimeoutFn: (handle) => {
+        const timer = handle as NodeJS.Timeout;
+        activeTimers.delete(timer);
+        clearTimeout(timer);
+      },
+      spawnRunner: () => {
+        const handle = createMockChildProcess();
+        const origKill = handle.child.kill.bind(handle.child);
+        handle.child.kill = (sig?: NodeJS.Signals | number) => {
+          const ok = origKill(sig);
+          queueMicrotask(() => handle.emitClose(null, "SIGTERM"));
+          return ok;
+        };
+        return handle.child;
+      },
+    });
+    try {
+      const quickCloseRes = await timerLeakSummarizer.runOnce(paseo, "main-clean-timer");
+      assert.equal(quickCloseRes, null);
+      assert.equal(activeTimers.size, 0, "正常 close 收口后必须清理宽限与兜底定时器，不得泄露活跃 timer");
+    } finally {
+      timerLeakSummarizer.dispose();
+    }
+
+    // ③ 非 Windows 下端到端验证 defaultSpawnRunner(detached: true) + process.kill(-pid) 能连同忽略 SIGTERM 的孙子进程一并清理
+    if (process.platform !== "win32") {
+      const scriptDir = await mkdtemp(path.join(os.tmpdir(), "sd-fix-pgid-"));
+      const grandchildPidFile = path.join(scriptDir, "grandchild.pid");
+      const wrapperPath = path.join(scriptDir, "fake-pi.sh");
+      // 原因：构造轻量可执行包装脚本模拟 pi/grok 派生忽略 SIGTERM 的孙子进程并同步记录其 pid；业务背景：消除 Node 冷启动抖动并端到端验证 detached 进程组强杀；影响范围：defaultSpawnRunner 与 terminateChildWithGrace。
+      const scriptBody = [
+        "#!/bin/sh",
+        "trap '' TERM",
+        "/bin/sh -c \"trap '' TERM; /bin/sleep 30\" &",
+        `echo $! > "${grandchildPidFile}"`,
+        "wait",
+      ].join("\n");
+      await writeFile(wrapperPath, scriptBody, { encoding: "utf8", mode: 0o755 });
+
+      let grandchildPid: number | null = null;
+      // 原因：留足新临时脚本 execve 启动时间（应对宿主安全审计延迟），确保孙子进程落盘 pid 后再触发超时与进程组强杀；业务背景：稳定验证 detached 进程组回收；影响范围：本单测。
+      const realSummarizer = new SessionSummarizer({
+        getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "pi" }),
+        piCommand: wrapperPath,
+        timeoutMs: 1200,
+        killGraceMs: 60,
+      });
+
+      try {
+        const res = await realSummarizer.runOnce(paseo, "main-real-pgid");
+        assert.equal(res, null);
+        assert.equal(realSummarizer.isRunning("main-real-pgid"), false);
+        const rawPid = await import("node:fs/promises").then((fs) => fs.readFile(grandchildPidFile, "utf8"));
+        grandchildPid = Number.parseInt(rawPid.trim(), 10);
+        assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, "孙子进程应已成功启动并写入 pid");
+        // 原因：给操作系统极短回收窗口后确认孙子进程已随进程组 SIGKILL 彻底退出；业务背景：验证无孤儿进程泄漏；影响范围：defaultSpawnRunner。
+        await new Promise((r) => setTimeout(r, 50));
+        assert.throws(() => {
+          process.kill(grandchildPid!, 0);
+        }, "detached 进程组强杀后孙子进程必须已退出");
+      } finally {
+        realSummarizer.dispose();
+        if (grandchildPid && grandchildPid > 0) {
+          try {
+            process.kill(grandchildPid, "SIGKILL");
+          } catch {
+            // 已退出忽略
+          }
+        }
+        await rm(scriptDir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    await rm(fakeGrokHome, { recursive: true, force: true });
+  }
+});

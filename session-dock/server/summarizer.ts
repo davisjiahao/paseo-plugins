@@ -33,6 +33,10 @@ export const SUMMARY_MAX_INPUT_BYTES = 8192;
 // 原因：定义小型宿主级默认全局最大并发摘要数（2）、单槽已结束回合去重上限（64）及触发原因优先级映射；业务背景：限制并发同时以有界 FIFO 集合拦截跨回合乱序重投；影响范围：SessionSummarizer。
 export const SUMMARY_MAX_CONCURRENT_RUNS = 2;
 export const SUMMARY_MAX_ENDED_TURN_IDS = 64;
+// 原因：定义失败/超时指数退避基数（60s）、上限（600s）与强杀后 close 挂死兜底附加宽限（500ms）；业务背景：防止摘要超时后零退避空转与管道挂死泄漏并发槽；影响范围：SessionSummarizer。
+const SUMMARY_FAILURE_BACKOFF_BASE_MS = 60_000;
+const SUMMARY_FAILURE_BACKOFF_MAX_MS = 600_000;
+const SUMMARY_FORCE_FINISH_GRACE_MS = 500;
 
 export type RefreshSummaryOutput = z.output<typeof RefreshSummaryOutputSchema>;
 export type SummaryTriggerKind = "manual" | "periodic" | "turn_after";
@@ -68,6 +72,8 @@ export interface SummarySlotSnapshot {
   readonly lastSummarizedSeq: number;
   readonly pendingRerun: boolean;
   readonly nextAllowedAt: number;
+  // 原因：向只读快照暴露连续失败次数以便状态机测试核验退避清零与递增；业务背景：支撑指数退避 TDD 验证；影响范围：SummarySlotSnapshot。
+  readonly consecutiveFailures: number;
   readonly lastTurnEndSummaryTurnId: string | null;
   readonly summary: SessionSummaryDto | null;
 }
@@ -84,6 +90,8 @@ interface AgentSummarySlot {
   pendingRerunTrigger: SummaryTriggerKind | null;
   pendingRerunTurnId: string | undefined;
   nextAllowedAt: number;
+  // 原因：记录单槽连续超时/失败次数并在成功提交摘要时清零；业务背景：用于计算 1m->2m->4m->8m->10m 指数退避窗口；影响范围：AgentSummarySlot、SessionSummarizer。
+  consecutiveFailures: number;
   lastManualAt: number;
   lastPeriodicAt: number;
   archived: boolean;
@@ -168,6 +176,8 @@ function defaultSpawnRunner(
   return spawn(command, args, {
     cwd: options.cwd,
     env: options.env,
+    // 原因：非 Windows 平台启用 detached 创建独立进程组以便按 -pid 强杀整棵子进程树；业务背景：防止 pi/grok 孙子进程变孤儿持续占 CPU；影响范围：defaultSpawnRunner。
+    detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
@@ -377,6 +387,8 @@ export class SessionSummarizer {
         pendingRerunTrigger: null,
         pendingRerunTurnId: undefined,
         nextAllowedAt: 0,
+        // 原因：新建槽位初始化连续失败计数为 0；业务背景：未发生故障时不进入失败退避；影响范围：getOrCreateSlot。
+        consecutiveFailures: 0,
         lastManualAt: 0,
         lastPeriodicAt: 0,
         archived: false,
@@ -447,6 +459,8 @@ export class SessionSummarizer {
       lastSummarizedSeq: slot.lastSummarizedSeq,
       pendingRerun: slot.pendingRerun,
       nextAllowedAt: slot.nextAllowedAt,
+      // 原因：快照透出当前连续失败计数；业务背景：供单测验证指数退避与成功清零；影响范围：getSlotSnapshot。
+      consecutiveFailures: slot.consecutiveFailures,
       lastTurnEndSummaryTurnId: slot.lastTurnEndSummaryTurnId,
       summary: slot.summary,
     };
@@ -543,6 +557,10 @@ export class SessionSummarizer {
     if (!settings.summaryEnabled) return;
     const slot = this.getOrCreateSlot(agentId);
     if (slot.archived || slot.running || slot.periodicChecking || this.queuedTasks.has(agentId)) return;
+    // 原因：处于失败退避期时直接跳过周期巡检；业务背景：避免 15s 巡检反复触发已超时/失败会话的 refresh 与 Runner 拉起；影响范围：maybeRunPeriodic。
+    if (this.isInFailureBackoff(slot)) {
+      return;
+    }
     const intervalMs = settings.summaryIntervalSec * 1000;
     if (slot.lastPeriodicAt > 0 && this.now() - slot.lastPeriodicAt < intervalMs) {
       return;
@@ -609,6 +627,11 @@ export class SessionSummarizer {
     }
 
     if (trigger === "periodic" && slot.summary !== null && slot.latestActivitySeq <= slot.lastSummarizedSeq) {
+      return slot.summary;
+    }
+
+    // 原因：非 manual 自动调度在失败退避期内直接跳过，保留 manual 手动刷新通道不受失败退避阻断；业务背景：彻底消除超时后自动重跑风暴；影响范围：scheduleSummary。
+    if (trigger !== "manual" && this.isInFailureBackoff(slot)) {
       return slot.summary;
     }
 
@@ -734,13 +757,33 @@ export class SessionSummarizer {
       ) {
         slot.summary = nextSummary;
         slot.lastSummarizedSeq = sampledSeq;
+        // 原因：成功提交有效摘要时清零连续失败计数；业务背景：恢复后续正常周期与回合结束自动调度；影响范围：startSlotExecution。
+        slot.consecutiveFailures = 0;
         // 原因：成功提交摘要时同步更新已消费的时间线尾部签名；业务背景：避免下个周期对未变化长回合重复触发；影响范围：maybeRunPeriodic 水位判定。
         if (fetchedSig) {
           slot.lastTimelineSignature = fetchedSig;
         }
+      } else if (
+        !nextSummary &&
+        !this.disposed &&
+        !slot.archived &&
+        slot.runGeneration === capturedGen &&
+        this.getSettings().summaryEnabled
+      ) {
+        // 原因：executeRunner 返回 null（超时、非零退出或无效摘要）且非主动取消时记录失败并进入指数退避；业务背景：防止零退避空转；影响范围：startSlotExecution。
+        this.recordExecutionFailure(slot);
       }
       return slot.summary;
     } catch (error) {
+      // 原因：Runner 执行或输出解析抛出异常且非主动取消时同样计入连续失败并触发指数退避；业务背景：防止持续报错引发空转；影响范围：startSlotExecution。
+      if (
+        !this.disposed &&
+        !slot.archived &&
+        slot.runGeneration === capturedGen &&
+        this.getSettings().summaryEnabled
+      ) {
+        this.recordExecutionFailure(slot);
+      }
       const safeErr = redactSecrets(errorText(error));
       this.logger.warn(`[session-dock] 摘要执行异常 (${agentId}): ${safeErr}`);
       return slot.summary;
@@ -776,6 +819,14 @@ export class SessionSummarizer {
       }
 
       if (task.trigger === "periodic" && slot.summary !== null && slot.latestActivitySeq <= slot.lastSummarizedSeq) {
+        for (const resolve of task.waiters) {
+          resolve(slot.summary);
+        }
+        continue;
+      }
+
+      // 原因：出队时若非 manual 任务已处于失败退避期则直接跳过并唤醒等待者；业务背景：闭合排队期间进入退避后的绕过窗口；影响范围：drainQueue。
+      if (task.trigger !== "manual" && this.isInFailureBackoff(slot)) {
         for (const resolve of task.waiters) {
           resolve(slot.summary);
         }
@@ -823,8 +874,19 @@ export class SessionSummarizer {
     slot.pendingManualRerun = false;
     slot.pendingRerunTrigger = null;
     slot.pendingRerunTurnId = undefined;
+    // 原因：非 manual 合并重跑若当前处于失败退避期则直接放弃，不挂定时也不 0ms 立即重跑；业务背景：消除超时期间新事件触发的 0ms 死循环重跑并避免长定时泄露；影响范围：maybeSchedulePendingRerun。
+    if (rerunTrigger !== "manual" && this.isInFailureBackoff(slot)) {
+      return;
+    }
     const scheduledGen = slot.runGeneration;
-    const delay = Math.max(0, slot.nextAllowedAt - this.now());
+    // 原因：manual 重跑仅遵循 manualThrottleMs 不被失败退避 nextAllowedAt 阻断，其余触发沿用 nextAllowedAt；业务背景：保留原有手动节流与延迟重跑语义；影响范围：maybeSchedulePendingRerun。
+    const targetAllowedAt =
+      rerunTrigger === "manual"
+        ? slot.lastManualAt > 0
+          ? slot.lastManualAt + this.manualThrottleMs
+          : 0
+        : slot.nextAllowedAt;
+    const delay = Math.max(0, targetAllowedAt - this.now());
     slot.rerunTimer = this.setTimeoutFn(() => {
       slot.rerunTimer = null;
       if (this.disposed || slot.archived || slot.runGeneration !== scheduledGen) return;
@@ -832,27 +894,60 @@ export class SessionSummarizer {
     }, delay);
   }
 
+  // 原因：判定单槽当前是否处于连续失败导致的退避窗口内；业务背景：将失败退避与无失败时的手动/测试 nextAllowedAt 语义隔离；影响范围：maybeRunPeriodic/scheduleSummary/drainQueue/maybeSchedulePendingRerun。
+  private isInFailureBackoff(slot: AgentSummarySlot): boolean {
+    return slot.consecutiveFailures > 0 && this.now() < slot.nextAllowedAt;
+  }
+
+  // 原因：递增单槽连续失败计数并按 1m->2m->4m->8m->10m 封顶推进 nextAllowedAt；业务背景：抑制超时/故障下的高频重试风暴；影响范围：startSlotExecution。
+  private recordExecutionFailure(slot: AgentSummarySlot): void {
+    slot.consecutiveFailures += 1;
+    const backoffMs = Math.min(
+      SUMMARY_FAILURE_BACKOFF_MAX_MS,
+      SUMMARY_FAILURE_BACKOFF_BASE_MS * 2 ** (slot.consecutiveFailures - 1),
+    );
+    slot.nextAllowedAt = Math.max(slot.nextAllowedAt, this.now() + backoffMs);
+  }
+
+  // 原因：非 Windows 下优先按负 pid 向整棵进程组发送终止信号，捕获 ESRCH/EPERM 后回退直系 child.kill；业务背景：彻底终止 pi/grok 派生的孙子进程树；影响范围：terminateChildWithGrace。
+  private killChildProcessTree(child: SummaryChildProcessLike, signal: NodeJS.Signals): void {
+    const pid = child.pid;
+    if (process.platform !== "win32" && typeof pid === "number" && Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(-pid, signal);
+        return;
+      } catch (error) {
+        // 原因：仅在进程组不存在(ESRCH)或权限受限(EPERM)时回退直系 kill，兼容非 detached 子进程与测试 Mock 假 pid；业务背景：避免跨环境报错中断回收；影响范围：killChildProcessTree。
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ESRCH" && code !== "EPERM") {
+          throw error;
+        }
+      }
+    }
+    child.kill(signal);
+  }
+
   private terminateChildWithGrace(child: SummaryChildProcessLike): void {
     try {
-      child.kill("SIGTERM");
+      // 原因：优先按进程组发送 SIGTERM 通知子进程及孙子进程优雅退出；业务背景：回收整棵摘要进程树；影响范围：terminateChildWithGrace。
+      this.killChildProcessTree(child, "SIGTERM");
     } catch {
       return;
     }
     const graceTimer = this.setTimeoutFn(() => {
       try {
-        if (!child.killed) {
-          child.kill("SIGKILL");
-        } else {
-          // 原因：Node ChildProcess.killed 在仅发送 SIGTERM 时即置为 true，即使子进程捕获忽略 SIGTERM 仍需补发 SIGKILL；业务背景：保证 500ms 宽限到期可靠强杀；影响范围：超时子进程回收。
-          child.kill("SIGKILL");
-        }
+        // 原因：无论 child.killed 标志如何，宽限期满均按进程组补发 SIGKILL 强制收口；业务背景：处理忽略 SIGTERM 的僵死子进程与孙子进程；影响范围：terminateChildWithGrace。
+        this.killChildProcessTree(child, "SIGKILL");
       } catch {
         // 进程已退出时忽略 ESRCH
       }
     }, this.killGraceMs);
-    child.once("close", () => {
+    const clearGraceTimer = () => {
+      // 原因：子进程正常关闭或报错退出时立即清理 SIGKILL 宽限定时器；业务背景：防止无效 timer 残留；影响范围：terminateChildWithGrace。
       this.clearTimeoutFn(graceTimer);
-    });
+    };
+    child.once("close", clearGraceTimer);
+    child.once("error", clearGraceTimer);
   }
 
   private async cleanupGrokResidue(tmpDir: string, realTmpDir: string | null): Promise<void> {
@@ -959,16 +1054,28 @@ export class SessionSummarizer {
       let timedOut = false;
       const runResult = await new Promise<{ code: number | null; error?: unknown }>((resolve) => {
         let settled = false;
+        // 原因：跟踪超时强杀后的 close 挂死兜底定时器句柄；业务背景：正常 close/error 时必须及时清理避免泄露 timer；影响范围：executeRunner。
+        let forceFinishHandle: unknown | null = null;
         const finish = (res: { code: number | null; error?: unknown }) => {
           if (settled) return;
           settled = true;
           this.clearTimeoutFn(timeoutHandle);
+          // 原因：收口时一并清理强制兜底定时器防止悬空 timer；业务背景：避免正常关闭后延迟触发或拖慢进程退出；影响范围：executeRunner。
+          if (forceFinishHandle !== null) {
+            this.clearTimeoutFn(forceFinishHandle);
+            forceFinishHandle = null;
+          }
           resolve(res);
         };
 
         const timeoutHandle = this.setTimeoutFn(() => {
           timedOut = true;
           this.terminateChildWithGrace(child);
+          // 原因：在 killGraceMs + 500ms 后强制结束 Promise，防止孙子进程继承管道导致 close 永不触发；业务背景：保障释放 slot.running、activeRunCount 与 finally 清理 grok 临时目录；影响范围：executeRunner。
+          forceFinishHandle = this.setTimeoutFn(() => {
+            forceFinishHandle = null;
+            finish({ code: null, error: new Error("kill-grace-timeout") });
+          }, this.killGraceMs + SUMMARY_FORCE_FINISH_GRACE_MS);
         }, this.timeoutMs);
 
         child.once("error", (err) => {
