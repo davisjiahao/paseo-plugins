@@ -34,16 +34,19 @@ import {
 import {
   collapseAllSubAgents,
   expandAllSubAgents,
+  getUiStoreSnapshot, // 安装宿主导航控制器时读取最新的持久化偏好。
   setFocusedRepo,
   toggleMultiWorkspace,
   toggleParentAgent,
   toggleProjectGroupCollapsed,
   toggleToolbarCollapsed,
+  toggleHostHeaderNavCollapsed, // 两种工具栏布局共用宿主导航偏好切换。
   useUiStore,
 } from "../store/ui-store";
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { basenameOfPath } from "../wizard/repo-utils";
+import { createHostHeaderNavCollapseController } from "./host-nav-collapse"; // 统一管理宿主导航的 DOM 标记和卸载清理。
 import {
   ProviderMark,
   ROW,
@@ -1412,6 +1415,24 @@ export function MultiRepoSidebar({
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
   const uiState = useUiStore();
+  const [hostNavState, setHostNavState] = useState({ available: false, itemCount: 0 }); // 默认隐藏入口，直到宿主导航可定位。
+  const hostNavController = useRef<ReturnType<typeof createHostHeaderNavCollapseController> | null>(null); // 保存当前视图实例的控制器。
+
+  useEffect(() => { // 随插件侧边栏挂载安装宿主联动。
+    const controller = createHostHeaderNavCollapseController({ // 由控制器处理 Web 平台守卫。
+      getCollapsed: () => getUiStoreSnapshot().hostHeaderNavCollapsed, // 首次扫描直接应用持久化值。
+      onStateChange: setHostNavState, // 根据当前宿主锚点可用性显示入口。
+    }); // 完成控制器安装。
+    hostNavController.current = controller; // 供偏好同步副作用使用。
+    return () => { // 切换侧边栏视图、卸载或重载插件时清理。
+      hostNavController.current = null; // 防止状态同步触达已卸载的控制器。
+      controller.dispose(); // 停止观察并恢复宿主节点的展示。
+    }; // 结束挂载清理函数。
+  }, []); // 控制器生命周期与当前视图一致。
+
+  useEffect(() => { // 响应本页操作及跨标签偏好更新。
+    hostNavController.current?.sync(uiState.hostHeaderNavCollapsed); // 将最新折叠偏好应用到宿主导航。
+  }, [uiState.hostHeaderNavCollapsed]); // 仅宿主导航偏好变化时触发。
   const paseo = usePaseo();
   const configuredHosts = useSafeHosts();
   const listMultiRepoWorkspaces = useRpc(listMultiRepoWorkspacesRpc);
@@ -2082,6 +2103,22 @@ export function MultiRepoSidebar({
     );
   };
 
+  const hostNavToggle = hostNavState.available ? ( // 只有宿主锚点可用时才给出切换入口。
+    <Pressable
+      accessibilityRole="button" // 保留 Web 按钮语义及键盘操作。
+      accessibilityLabel={uiState.hostHeaderNavCollapsed ? "展开顶部菜单" : "收起顶部菜单"} // 给出当前可执行动作。
+      accessibilityState={{ expanded: !uiState.hostHeaderNavCollapsed }} // 向辅助技术说明顶部菜单是否展开。
+      onPress={toggleHostHeaderNavCollapsed} // 持久化偏好并触发宿主同步。
+      style={({ pressed }) => [ // 沿用两个工具栏都支持的紧凑图标样式。
+        styles.compactIconBtn, // 两种布局复用相同占位。
+        { borderColor: palette.guide, backgroundColor: pressed ? palette.pressed : palette.hover }, // 保持与相邻按钮一致的按压反馈。
+      ]} // 结束按钮样式。
+    >
+      {/* 使用 Paseo 0.18.1 白名单中的 Layers，折叠时以强调色提示。 */}
+      <Icon name="Layers" size={13} color={uiState.hostHeaderNavCollapsed ? palette.accent : palette.muted} />
+    </Pressable>
+  ) : null; // 未识别到宿主菜单时不显示操作。
+
   return (
     <View style={[styles.root, { backgroundColor: palette.background }]}>
       {/* 需求 2：顶部工具栏支持折叠；折叠后仅保留单行紧凑操作栏，最大化会话列表空间 */}
@@ -2105,6 +2142,8 @@ export function MultiRepoSidebar({
           </Pressable>
 
           <View style={styles.collapsedRightGroup}>
+            {/* 插件工具栏折叠时仍可直接恢复已收起的宿主菜单。 */}
+            {hostNavToggle}
             {searchQuery.trim() ? (
               <Pressable
                 accessibilityRole="button"
@@ -2199,6 +2238,8 @@ export function MultiRepoSidebar({
                 </Pressable>
               ) : null}
 
+              {/* 工具栏展开时也保留宿主菜单切换入口。 */}
+              {hostNavToggle}
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="收起工具栏"

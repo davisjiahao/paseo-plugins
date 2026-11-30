@@ -8,6 +8,8 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { MultiRepoChangesPanel } from "./client/changes/MultiRepoChangesPanel";
 import { registerMultiRepoHeaderButtons } from "./client/changes/header-button";
 import { RepoSetsScreen } from "./client/settings/RepoSetsScreen";
+import { prewarmHostHeaderNavCollapse } from "./client/sidebar/host-nav-collapse"; // 激活时即可应用宿主导航的折叠样式。
+import { getUiStoreSnapshot } from "./client/store/ui-store"; // 复用侧栏读取的持久化折叠偏好。
 import { MultiRepoSidebar } from "./client/sidebar/MultiRepoSidebar";
 import { CreateWorkspaceScreen } from "./client/wizard/CreateWorkspaceScreen";
 
@@ -118,7 +120,10 @@ export default function contribute(client: PluginClientContext) {
     MULTI_REPO_CHANGES_PANEL_ID,
   );
 
+  const releaseHostNavPrewarm = prewarmHostHeaderNavCollapse(getUiStoreSnapshot().hostHeaderNavCollapsed); // 在同步激活返回前应用折叠，侧栏挂载即可接手。
+
   return () => {
+    releaseHostNavPrewarm(); // 未挂载侧栏时卸载清除预热，已交接时由侧栏释放。
     disposeHeaderButtons();
     disposeChangesPanel();
     disposeCommandCenter();
