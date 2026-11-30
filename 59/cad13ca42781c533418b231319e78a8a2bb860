@@ -1,0 +1,63 @@
+context-handoff/client/layout-metrics.ts
+  s_9bc40a436cf417::t_a0661a3de51ff1 1-62
+context-handoff/client/option-picker.tsx
+  s_9bc40a436cf417::t_716813b90be244 5-6,49-51,59-60,62-64,66,75,92-93,105,108-109,118
+context-handoff/client/timeline-notice.tsx
+  s_9bc40a436cf417::t_d8684f9236b869 6-7,11,25-28,48-49,63-68,78,107,125,134,153-155,164-168,175,179-181,184,191,201-207,218
+context-handoff/tests/mobile-layout.test.ts
+  s_9bc40a436cf417::t_bb82cbe9f79a0a 1-55
+paseo-multi-repo/client/changes/DiffViewer.tsx
+  s_a999459b9789a2::t_f337766589c7aa 1-11,16-17,21-23,28-30,43-44,297,313-356,389-390,431,528-529,531-672,674-687,689,692-694,728-729,768-769,778-779,787-788,811-855
+paseo-multi-repo/client/changes/MultiRepoChangesPanel.tsx
+  s_9bc40a436cf417::t_b8f324fc40bb07 2,51,58,64-66,930-931,959-960,988-989,1015-1016,1020,1050-1051,1144-1145,1161-1162,1166,1234-1235,1440-1441,1477,1834-1835,1852-1853,1872-1873,1891-1892,1966-1967,2016-2017,2033-2034
+paseo-multi-repo/client/changes/diff-model.ts
+  s_a999459b9789a2::t_b3817d75f645d4 351-461
+paseo-multi-repo/client/settings/RepoSetsScreen.tsx
+  s_96c2a9b001ec46::t_163e96bb90ee4f 114,439,462-464,480-481,495-496,658-660,679,759-760,765-769,772,775-781,899-902,905,908-914,920
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_9bc40a436cf417::t_238f26c1f8f81e 22-26,194-195,255,396-397,457-458,611-612,667,792-793,851,986,1316-1317,1443-1444,1533-1578,1665-1666
+paseo-multi-repo/tests/diff-model.test.ts
+  s_a999459b9789a2::t_be6aec70fde213 5-6,16,18,20-21,322-471
+session-dock/client/timeline-card-layout.ts
+  s_9bc40a436cf417::t_7d2d187314366f 1-44
+session-dock/client/timeline-cards.tsx
+  s_9bc40a436cf417::t_fe7639be6e4e3e 13-15,54-59,159,167-177,241-243,252-254,274-298,316-318,328-329,359-377,379-390
+session-dock/client/web.ts
+  s_9bc40a436cf417::t_a02b8b640947f7 136-137,141-153,193,203,214,225-226,564-621
+session-dock/index.client.tsx
+  s_9bc40a436cf417::t_6c0a678e663dd8 25,213-214,217,227,229,231,233,236,249-255,321-325,358-367
+session-dock/tests/mobile-compat.test.ts
+  s_9bc40a436cf417::t_fe24a47d075a86 1-141
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "59cad13ca42781c533418b231319e78a8a2bb860",
+  "prompts": {},
+  "sessions": {
+    "s_96c2a9b001ec46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "13520505-fb09-47a4-b7bf-9d606dda7d62",
+        "model": "claude-opus-5-5-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_9bc40a436cf417": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "034f71c2-0673-4c2c-97d6-09cd603a12f6",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_a999459b9789a2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f98e35f6-a767-4ef5-bd3c-7c55b8633d29",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
