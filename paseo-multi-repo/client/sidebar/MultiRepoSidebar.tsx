@@ -309,26 +309,30 @@ function SubAgentBranch<A extends SidebarAgentItem>({
         })}
       >
         <TreeConnectors continues={continues} last={last} color={palette.guide} />
-        {descendantCount > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-            // 窄按钮补足 40x44px 触控热区，改善移动端点击体验
-            hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
-            onPress={(e) => {
-              e.stopPropagation();
-              toggleParentAgent(node.key);
-            }}
-            style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}
-          >
-            <Icon
-              name={expanded ? "ChevronDown" : "ChevronRight"}
-              size={14}
-              color={palette.muted}
-            />
-          </Pressable>
-        ) : null}
-        <ProviderMark provider={agent.provider} palette={palette} />
+        {/* 统一「先图标再箭头」：用紧凑容器包裹主图标与可选折叠箭头，保证同级 ProviderMark 严格对齐 slotX(depth) 且连接线直落图标下方；影响范围：SubAgentBranch 行首布局 */}
+        <View style={styles.leadingIconCluster}>
+          {/* 主图标固定排在最前，消除条件渲染箭头导致同级图标右移 24px 的父子层级误导 */}
+          <ProviderMark provider={agent.provider} palette={palette} />
+          {descendantCount > 0 ? ( // 有下级会话时在提供方图标右侧显示折叠按钮
+            <Pressable
+              accessibilityRole="button" // 折叠箭头仍可作为独立按钮访问
+              accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"} // 扩展状态继续对应原有操作文案
+              // 箭头移至图标右侧后收缩左侧热区（left: 4）减少与左侧 ProviderMark 的热区重叠，保留 44px 纵向触控热区与右侧 8px 间隙热区；影响范围：子会话折叠按钮
+              hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
+              onPress={(e) => {
+                e.stopPropagation(); // 防止折叠操作同时触发整行跳转
+                toggleParentAgent(node.key); // 仅切换这一行对应的展开状态
+              }}
+              style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}
+            >
+              <Icon
+                name={expanded ? "ChevronDown" : "ChevronRight"} // 按原状态切换箭头方向
+                size={14}
+                color={palette.muted}
+              />
+            </Pressable>
+          ) : null}
+        </View>
         <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
@@ -546,24 +550,28 @@ function MultiRepoWorkspaceSection({
         })}
       >
         <WorktreeBar color={barColor} />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={collapsed ? "展开多仓工作区" : "折叠多仓工作区"}
-          // 窄按钮补足 40x44px 触控热区，改善移动端点击体验
-          hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
-          onPress={(e) => {
-            e.stopPropagation();
-            toggleMultiWorkspace(workspaceKey);
-          }}
-          style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}
-        >
-          <Icon
-            name={collapsed ? "ChevronRight" : "ChevronDown"}
-            size={14}
-            color={palette.muted}
-          />
-        </Pressable>
-        <Icon name="Layers" size={14} color={barColor} />
+        {/* 统一「先图标再箭头」：多仓头先展示 Layers 图标再放折叠箭头，避免父级图标比子行更靠右造成层级倒置错觉；影响范围：MultiRepoWorkspaceSection 头部 */}
+        <View style={styles.leadingIconCluster}>
+          {/* 多仓聚合图标固定左置，严格位于子行图标（24px）左侧（10px） */}
+          <Icon name="Layers" size={14} color={barColor} />
+          <Pressable
+            accessibilityRole="button" // 折叠箭头仍可作为独立按钮访问
+            accessibilityLabel={collapsed ? "展开多仓工作区" : "折叠多仓工作区"} // 扩展状态继续对应原有操作文案
+            // 箭头移至 Layers 右侧后收缩左侧热区（left: 4）并贴合右侧 6px 间隙，保留 44px 纵向热区防误触；影响范围：多仓工作区折叠按钮
+            hitSlop={{ top: 12, bottom: 12, left: 4, right: 6 }}
+            onPress={(e) => {
+              e.stopPropagation(); // 防止折叠操作同时触发整行跳转
+              toggleMultiWorkspace(workspaceKey); // 仅切换这一行对应的展开状态
+            }}
+            style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}
+          >
+            <Icon
+              name={collapsed ? "ChevronRight" : "ChevronDown"} // 按原状态切换箭头方向
+              size={14}
+              color={palette.muted}
+            />
+          </Pressable>
+        </View>
         <Text
           numberOfLines={1}
           style={{
@@ -826,31 +834,35 @@ function DirectWorkspaceAgentRow({
                 : "transparent",
         })}
       >
-        {descendantCount > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-            // 合并移动端适配：将 59cad13 对直属根会话折叠箭头的 40x44px 触控热区迁移至 main 抽离后的 DirectWorkspaceAgentRow；影响范围：直属会话折叠按钮
-            hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
-            onPress={(e) => {
-              e.stopPropagation();
-              toggleParentAgent(node.key);
-            }}
-            style={{
-              width: 16,
-              height: TITLE_LINE,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Icon
-              name={expanded ? "ChevronDown" : "ChevronRight"}
-              size={14}
-              color={palette.muted}
-            />
-          </Pressable>
-        ) : null}
-        <ProviderMark provider={agent.provider} palette={palette} />
+        {/* 统一「先图标再箭头」：直属根会话行图标固定左对齐 paddingLeft: 18，与无子会话行及子仓行严格平齐；影响范围：DirectWorkspaceAgentRow 行首布局 */}
+        <View style={styles.leadingIconCluster}>
+          {/* ProviderMark 置前，避免有子会话时图标右移 24px 误导为下一级缩进 */}
+          <ProviderMark provider={agent.provider} palette={palette} />
+          {descendantCount > 0 ? ( // 有下级会话时在提供方图标右侧显示折叠按钮
+            <Pressable
+              accessibilityRole="button" // 折叠箭头仍可作为独立按钮访问
+              accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"} // 扩展状态继续对应原有操作文案
+              // 箭头移至图标右侧后收缩左侧热区（left: 4）减少与左侧图标的热区重叠，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：直属会话折叠按钮
+              hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
+              onPress={(e) => {
+                e.stopPropagation(); // 防止折叠操作同时触发整行跳转
+                toggleParentAgent(node.key); // 仅切换这一行对应的展开状态
+              }}
+              style={{
+                width: 16,
+                height: TITLE_LINE,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Icon
+                name={expanded ? "ChevronDown" : "ChevronRight"} // 按原状态切换箭头方向
+                size={14}
+                color={palette.muted}
+              />
+            </Pressable>
+          ) : null}
+        </View>
         <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
@@ -1070,31 +1082,35 @@ function SingleWorkspaceRow({
           })}
         >
           {isLinkedWorktree ? <WorktreeBar colorKey={colorKey} dark={palette.dark} /> : null}
-          {descendantCount > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-              // 窄按钮补足 40x44px 触控热区，改善移动端点击体验
-              hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
-              onPress={(e) => {
-                e.stopPropagation();
-                toggleParentAgent(rootNode.key);
-              }}
-              style={{
-                width: 16,
-                height: TITLE_LINE,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Icon
-                name={expanded ? "ChevronDown" : "ChevronRight"}
-                size={14}
-                color={palette.muted}
-              />
-            </Pressable>
-          ) : null}
-          <ProviderMark provider={agent.provider} palette={palette} />
+          {/* 统一「先图标再箭头」：保留最左侧绝对定位 WorktreeBar 不动，主图标固定左对齐 paddingLeft: 10 与空/多会话单仓行平齐；影响范围：SingleWorkspaceRow 单根分支 */}
+          <View style={styles.leadingIconCluster}>
+            {/* ProviderMark 置前，确保无子会话行无位移且下级 SubAgentBranch 连接线直落图标下方 */}
+            <ProviderMark provider={agent.provider} palette={palette} />
+            {descendantCount > 0 ? ( // 有下级会话时在提供方图标右侧显示折叠按钮
+              <Pressable
+                accessibilityRole="button" // 折叠箭头仍可作为独立按钮访问
+                accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"} // 扩展状态继续对应原有操作文案
+                // 箭头移至图标右侧后收缩左侧热区（left: 4）减少与左侧图标的热区重叠，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：单仓根会话折叠按钮
+                hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
+                onPress={(e) => {
+                  e.stopPropagation(); // 防止折叠操作同时触发整行跳转
+                  toggleParentAgent(rootNode.key); // 仅切换这一行对应的展开状态
+                }}
+                style={{
+                  width: 16,
+                  height: TITLE_LINE,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Icon
+                  name={expanded ? "ChevronDown" : "ChevronRight"} // 按原状态切换箭头方向
+                  size={14}
+                  color={palette.muted}
+                />
+              </Pressable>
+            ) : null}
+          </View>
           <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Text
@@ -1325,7 +1341,7 @@ function SingleWorkspaceRow({
 
 /**
  * 统一列表中的单仓项目分组区块：
- * - 分组头展示折叠箭头 + `FolderGit2` 图标 + 真实项目名（git 仓库名或非 git 工作区目录名）+ 右侧 `+` 新建工作区按钮
+ * - 分组头展示 `FolderGit2` 图标 + 折叠箭头 + 真实项目名（git 仓库名或非 git 工作区目录名）+ 右侧 `+` 新建工作区按钮（统一「先图标再箭头」消除父级图标比子行靠右的误导）
  * - 展开时缩进渲染组内全部可见单仓工作区行（复用 `SingleWorkspaceRow` 及 P1-2/P1-4 安全门禁与聚合菜单）
  */
 function ProjectGroupSection({
@@ -1368,12 +1384,17 @@ function ProjectGroupSection({
           },
         ]}
       >
-        <Icon
-          name={collapsed ? "ChevronRight" : "ChevronDown"}
-          size={13}
-          color={palette.muted}
-        />
-        <Icon name="FolderGit2" size={14} color={palette.muted} />
+        {/* 统一「先图标再箭头」：项目分组头先渲染 FolderGit2 图标再渲染折叠箭头，确保父级图标严格位于组内单仓行图标左侧；影响范围：ProjectGroupSection 分组头 */}
+        <View style={styles.leadingIconCluster}>
+          {/* 项目分组图标固定左置（paddingLeft: 8），与子行图标（20px）形成清晰 12px 层级缩进 */}
+          <Icon name="FolderGit2" size={14} color={palette.muted} />
+          {/* 折叠箭头紧随项目图标右侧，保留原有 13px 尺寸与 muted 配色 */}
+          <Icon
+            name={collapsed ? "ChevronRight" : "ChevronDown"} // 按原状态切换箭头方向
+            size={13}
+            color={palette.muted}
+          />
+        </View>
         <Text
           numberOfLines={1}
           style={[styles.projectGroupTitle, { color: palette.foreground }]}
@@ -2736,6 +2757,11 @@ const styles = StyleSheet.create({
   menuRowHint: {
     fontSize: 11,
     marginTop: 2,
+  },
+  leadingIconCluster: { // 五类折叠行共用紧凑容器，保持行首主图标对齐
+    flexDirection: "row", // 图标与紧邻折叠箭头水平同行排列，统一侧边栏 5 处折叠行「先图标再箭头」视觉语言
+    alignItems: "center", // 垂直居中对齐主图标与折叠箭头，兼容 14px Icon 与 16x20 ProviderMark/Pressable
+    gap: 2, // 缩小图标与折叠箭头内部间距（2px），避免行级 gap: 8/6 与 Chevron SVG 留白叠加导致视觉割裂，且无箭头时宽度与原图标完全一致
   },
   projectGroupHeader: {
     minHeight: 28, // 紧凑分组头高度，避免过多占用纵向列表空间
