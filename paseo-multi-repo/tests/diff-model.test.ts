@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { DiffHunk, RepoChangesItem } from "../shared/schema";
 import {
+  // MR-01：引入窄栏分页上限常量与分页纯函数用于回归断言
+  INLINE_DIFF_PAGE_SIZE,
   MULTI_REPO_WORKSPACES_QUERY_KEY,
   countRenderedDiffLines,
   countRepoChangedFiles,
@@ -11,8 +13,12 @@ import {
   formatFileStatusBadge,
   hasRepoTopologyChanged,
   isSelectionPresentInRepos,
+  paginateDiffRows,
   pickInitialSelection,
+  resolveMonospaceFontFamily,
   resolveUnstagedItemScope,
+  shouldUseHorizontalDiffScroll,
+  canOpenWorkspaceChangesPanel,
   summarizeWorkspaceChanges,
 } from "../client/changes/diff-model";
 import { canConfirmArchive } from "../client/wizard/archive-model";
@@ -312,4 +318,154 @@ test("S3-cli: canConfirmArchive fail-closed 禁用门禁", () => {
     canConfirmArchive({ isLoading: false, isError: false, hasData: true, isArchiving: true }),
     false,
   );
+});
+
+test("mobile: resolveMonospaceFontFamily / shouldUseHorizontalDiffScroll / canOpenWorkspaceChangesPanel", () => {
+  // iOS 原生无 monospace 字体族，需回退 Menlo；Android/Web 保持 monospace
+  assert.equal(resolveMonospaceFontFamily("ios"), "Menlo");
+  assert.equal(resolveMonospaceFontFamily("android"), "monospace");
+  assert.equal(resolveMonospaceFontFamily("web"), "monospace");
+
+  // 窄屏 compact + split 即使开启 wrapLines 仍需横向滚动（520px > 390px），unified 折行不启用横滚
+  assert.equal(
+    shouldUseHorizontalDiffScroll({ wrapLines: true, viewMode: "unified", compact: true }),
+    false,
+  );
+  assert.equal(
+    shouldUseHorizontalDiffScroll({ wrapLines: true, viewMode: "split", compact: true }),
+    true,
+  );
+  assert.equal(
+    shouldUseHorizontalDiffScroll({ wrapLines: true, viewMode: "split", compact: false }),
+    false,
+  );
+  assert.equal(
+    shouldUseHorizontalDiffScroll({ wrapLines: false, viewMode: "unified", compact: false }),
+    true,
+  );
+
+  // compact 下 Paseo 平台不支持 workspace panel（compactSheet: null），面板入口应隐藏
+  assert.equal(canOpenWorkspaceChangesPanel(true), false);
+  assert.equal(canOpenWorkspaceChangesPanel(false), true);
+});
+
+// MR-01：窄栏内联 Diff 有界分页纯函数全边界回归测试（覆盖空态、整页、多页、20,000 行大数组、越界/非法页码与行数缩减钳制）
+test("mobile MR-01: paginateDiffRows 有界分页边界语义与 20,000 行大 Diff 约束", () => {
+  // 校验默认每页挂载上限常量为 200
+  assert.equal(INLINE_DIFF_PAGE_SIZE, 200);
+
+  // 1. 空列表零态语义：页码固定 1/1，行区间 0-0，无上下页
+  assert.deepEqual(paginateDiffRows([], 1), {
+    items: [],
+    page: 1,
+    totalPages: 1,
+    totalItems: 0,
+    startRow: 0,
+    endRow: 0,
+    hasPrev: false,
+    hasNext: false,
+  });
+  // 空列表传入非法页码仍保持一致零态
+  assert.equal(paginateDiffRows([], -5).page, 1);
+  assert.equal(paginateDiffRows([], Number.NaN).totalPages, 1);
+
+  // 2. 不足一页（50 行）：单页全量返回，无上下页
+  const smallRows = Array.from({ length: 50 }, (_, index) => `row-${index + 1}`);
+  const smallSlice = paginateDiffRows(smallRows, 1);
+  assert.equal(smallSlice.items.length, 50);
+  assert.equal(smallSlice.page, 1);
+  assert.equal(smallSlice.totalPages, 1);
+  assert.equal(smallSlice.totalItems, 50);
+  assert.equal(smallSlice.startRow, 1);
+  assert.equal(smallSlice.endRow, 50);
+  assert.equal(smallSlice.hasPrev, false);
+  assert.equal(smallSlice.hasNext, false);
+
+  // 3. 刚好整页（200 行 -> 1 页，400 行 -> 2 页）
+  const exactOnePage = Array.from({ length: 200 }, (_, index) => index + 1);
+  const exactOneSlice = paginateDiffRows(exactOnePage, 1);
+  assert.equal(exactOneSlice.items.length, 200);
+  assert.equal(exactOneSlice.totalPages, 1);
+  assert.equal(exactOneSlice.startRow, 1);
+  assert.equal(exactOneSlice.endRow, 200);
+  assert.equal(exactOneSlice.hasNext, false);
+
+  const exactTwoPages = Array.from({ length: 400 }, (_, index) => index + 1);
+  const exactSecondSlice = paginateDiffRows(exactTwoPages, 2);
+  assert.equal(exactSecondSlice.items.length, 200);
+  assert.equal(exactSecondSlice.totalPages, 2);
+  assert.equal(exactSecondSlice.startRow, 201);
+  assert.equal(exactSecondSlice.endRow, 400);
+  assert.equal(exactSecondSlice.hasPrev, true);
+  assert.equal(exactSecondSlice.hasNext, false);
+
+  // 4. 多页首/中/末页（450 行 -> 3 页：1-200、201-400、401-450）
+  const multiRows = Array.from({ length: 450 }, (_, index) => `line-${index + 1}`);
+  const firstPage = paginateDiffRows(multiRows, 1);
+  assert.equal(firstPage.items.length, 200);
+  assert.equal(firstPage.items[0], "line-1");
+  assert.equal(firstPage.items[199], "line-200");
+  assert.equal(firstPage.startRow, 1);
+  assert.equal(firstPage.endRow, 200);
+  assert.equal(firstPage.hasPrev, false);
+  assert.equal(firstPage.hasNext, true);
+
+  const midPage = paginateDiffRows(multiRows, 2);
+  assert.equal(midPage.items.length, 200);
+  assert.equal(midPage.items[0], "line-201");
+  assert.equal(midPage.items[199], "line-400");
+  assert.equal(midPage.startRow, 201);
+  assert.equal(midPage.endRow, 400);
+  assert.equal(midPage.hasPrev, true);
+  assert.equal(midPage.hasNext, true);
+
+  const lastPage = paginateDiffRows(multiRows, 3);
+  assert.equal(lastPage.items.length, 50);
+  assert.equal(lastPage.items[0], "line-401");
+  assert.equal(lastPage.items[49], "line-450");
+  assert.equal(lastPage.startRow, 401);
+  assert.equal(lastPage.endRow, 450);
+  assert.equal(lastPage.hasPrev, true);
+  assert.equal(lastPage.hasNext, false);
+
+  // 5. 20,000 行大数组边界：单页严格 <= 200 且末页精确包含第 20,000 行
+  const largeRows = Array.from({ length: 20_000 }, (_, index) => `big-${index + 1}`);
+  const largeFirst = paginateDiffRows(largeRows, 1);
+  assert.equal(largeFirst.totalPages, 100);
+  assert.equal(largeFirst.items.length, 200);
+  assert.ok(largeFirst.items.length <= INLINE_DIFF_PAGE_SIZE);
+  assert.equal(largeFirst.startRow, 1);
+  assert.equal(largeFirst.endRow, 200);
+
+  const largeLast = paginateDiffRows(largeRows, 100);
+  assert.equal(largeLast.items.length, 200);
+  assert.ok(largeLast.items.length <= INLINE_DIFF_PAGE_SIZE);
+  assert.equal(largeLast.startRow, 19_801);
+  assert.equal(largeLast.endRow, 20_000);
+  assert.equal(largeLast.items[0], "big-19801");
+  assert.equal(largeLast.items[199], "big-20000");
+  assert.equal(largeLast.hasPrev, true);
+  assert.equal(largeLast.hasNext, false);
+
+  // 6. 非法/越界页码与非法页大小防御钳制（0、-1、NaN、999、浮点、pageSize<=0）
+  assert.equal(paginateDiffRows(multiRows, 0).page, 1);
+  assert.equal(paginateDiffRows(multiRows, -1).page, 1);
+  assert.equal(paginateDiffRows(multiRows, Number.NaN).page, 1);
+  assert.equal(paginateDiffRows(multiRows, 999).page, 3);
+  assert.equal(paginateDiffRows(multiRows, 2.9).page, 2);
+  // pageSize 为 0 或负数时兜底为 1，非有限值回退默认 200
+  assert.equal(paginateDiffRows(["a", "b", "c"], 2, 0).items.length, 1);
+  assert.equal(paginateDiffRows(["a", "b", "c"], 2, -10).page, 2);
+  assert.equal(paginateDiffRows(multiRows, 1, Number.NaN).items.length, INLINE_DIFF_PAGE_SIZE);
+
+  // 7. 行数缩减后钳制：原处于 20,000 行第 50 页，缩减至 350 行后自动钳制到新末页（第 2 页）
+  const shrunkRows = largeRows.slice(0, 350);
+  const shrunkSlice = paginateDiffRows(shrunkRows, 50);
+  assert.equal(shrunkSlice.totalPages, 2);
+  assert.equal(shrunkSlice.page, 2);
+  assert.equal(shrunkSlice.startRow, 201);
+  assert.equal(shrunkSlice.endRow, 350);
+  assert.equal(shrunkSlice.items.length, 150);
+  assert.equal(shrunkSlice.hasPrev, true);
+  assert.equal(shrunkSlice.hasNext, false);
 });

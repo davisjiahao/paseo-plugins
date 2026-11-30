@@ -111,7 +111,7 @@ function createSetId(): string {
 /**
  * Repository Sets 与基础工作区路径设置页（注册于 `addSettingsScreen`）。
  */
-export function RepoSetsScreen({ theme, host }: PluginSurfaceProps) {
+export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
   const settings = useSettings(pluginSettings);
   const toast = useToast();
   const baseDirInputRef = useRef<SettingsInputHandle>(null);
@@ -436,6 +436,7 @@ export function RepoSetsScreen({ theme, host }: PluginSurfaceProps) {
         title="Repository Sets 预设模板"
         trailing={
           <Pressable
+            hitSlop={6}
             onPress={openCreateSetModal}
             style={[styles.smallButton, { backgroundColor: theme.colors.accent }]}
           >
@@ -458,8 +459,9 @@ export function RepoSetsScreen({ theme, host }: PluginSurfaceProps) {
           <View style={styles.listStack}>
             {repoSets.map((repoSet) => (
               <SettingsCard key={repoSet.id}>
-                <View style={styles.setCardHeader}>
-                  <View style={styles.setCardInfo}>
+                {/* 窄屏/compact 下切换为纵向堆叠，避免组合标题与操作按钮互相挤压 */}
+                <View style={[styles.setCardHeader, layout.compact && styles.setCardHeaderCompact]}>
+                  <View style={[styles.setCardInfo, layout.compact && styles.setCardInfoCompact]}>
                     <Text style={[styles.setTitle, { color: theme.colors.foreground }]}>
                       {repoSet.name}
                     </Text>
@@ -475,6 +477,8 @@ export function RepoSetsScreen({ theme, host }: PluginSurfaceProps) {
                   </View>
                   <View style={styles.cardActions}>
                     <Pressable
+                      // 补足移动端触控热区
+                      hitSlop={8}
                       onPress={() => openEditSetModal(repoSet)}
                       style={[
                         styles.ghostButton,
@@ -488,6 +492,8 @@ export function RepoSetsScreen({ theme, host }: PluginSurfaceProps) {
                       </Text>
                     </Pressable>
                     <Pressable
+                      // 补足移动端触控热区
+                      hitSlop={8}
                       onPress={() => {
                         void handleDeleteSet(repoSet.id);
                       }}
@@ -649,8 +655,9 @@ export function RepoSetsScreen({ theme, host }: PluginSurfaceProps) {
                       <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
                         {repo.repoRoot}
                       </Text>
-                      <View style={styles.inlineInputs}>
-                        <View style={styles.inlineField}>
+                      {/* compact 窄屏 Modal 内将两列输入框改为纵向堆叠，避免每列过窄无法输入 */}
+                      <View style={[styles.inlineInputs, layout.compact && styles.inlineInputsCompact]}>
+                        <View style={[styles.inlineField, layout.compact && styles.inlineFieldCompact]}>
                           <Text style={[styles.miniLabel, { color: theme.colors.foregroundMuted }]}>
                             目录别名 (alias)
                           </Text>
@@ -669,7 +676,7 @@ export function RepoSetsScreen({ theme, host }: PluginSurfaceProps) {
                             ]}
                           />
                         </View>
-                        <View style={styles.inlineField}>
+                        <View style={[styles.inlineField, layout.compact && styles.inlineFieldCompact]}>
                           <Text style={[styles.miniLabel, { color: theme.colors.foregroundMuted }]}>
                             基准分支覆盖（可选）
                           </Text>
@@ -749,13 +756,28 @@ const styles = StyleSheet.create({
   setCardHeader: {
     padding: 12,
     flexDirection: "row",
+    // 允许中等窄屏自动换行，防止卡片头溢出
+    flexWrap: "wrap",
     justifyContent: "space-between",
     alignItems: "flex-start",
     gap: 12,
   },
+  setCardHeaderCompact: {
+    // compact 窄屏改为纵向排布，保证信息区与操作按钮各有完整宽度
+    flexDirection: "column",
+    alignItems: "stretch",
+  },
   setCardInfo: {
     flex: 1,
+    minWidth: 0,
     gap: 4,
+  },
+  setCardInfoCompact: {
+    // 纵向父容器内取消 flex:1，防止 React Native 高度塌缩
+    // QA 实测 RN Web 将 flex:0 编译为 flex-basis:0% 致信息区高度为 0，显式 flexBasis:auto 按内容撑开（仅影响 compact 卡片头）
+    flex: 0,
+    flexShrink: 0,
+    flexBasis: "auto",
   },
   setTitle: {
     fontSize: 15,
@@ -874,15 +896,28 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     gap: 8,
   },
+  inlineInputsCompact: {
+    // compact 窄屏 Modal 下两列输入框改为纵向堆叠
+    flexDirection: "column",
+  },
   inlineField: {
     flex: 1,
+    minWidth: 0,
     gap: 4,
+  },
+  inlineFieldCompact: {
+    // 纵向堆叠时重置 flex:1，防止输入框高度受压
+    // QA 实测 RN Web 下 flex:0（flex-basis:0%）使别名与基准分支输入框重叠 25px，显式 flexBasis:auto 按内容高度堆叠（仅影响 compact Modal）
+    flex: 0,
+    flexShrink: 0,
+    flexBasis: "auto",
   },
   errorText: {
     fontSize: 13,
   },
   modalFooter: {
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "flex-end",
     gap: 10,
     paddingTop: 6,

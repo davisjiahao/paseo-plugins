@@ -1,15 +1,32 @@
-import { memo, useCallback, useMemo } from "react";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+// MR-01：引入 useEffect/useRef/useState 支撑窄栏内联 Diff 有界分页状态与切页回顶（不影响宽屏 FlatList）
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+// MR-01：引入 ScrollView 类型注解用于 inlineScrollRef.scrollTo 回顶调用
+import {
+  Platform,
+  Pressable,
+  type ScrollView as NativeScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { FlatList, Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { FileDiff } from "../../shared/schema";
 import {
+  // MR-01：引入窄栏分页每页上限常量与纯分页函数
+  INLINE_DIFF_PAGE_SIZE,
   countRenderedDiffLines,
   flattenSplitHunks,
   flattenUnifiedHunks,
+  paginateDiffRows,
+  resolveMonospaceFontFamily,
+  shouldUseHorizontalDiffScroll,
   type SplitRenderRow,
   type UnifiedRenderRow,
 } from "./diff-model";
+
+// iOS 原生不识别 "monospace" 字体族，统一经 helper 按平台解析（影响 DiffViewer 等宽代码/行号显示）
+const MONOSPACE_FONT_FAMILY = resolveMonospaceFontFamily(Platform.OS);
 
 export interface DiffViewerProps {
   readonly diff: FileDiff | null | undefined;
@@ -23,6 +40,8 @@ export interface DiffViewerProps {
   readonly theme: PluginTheme;
   /** 窄栏内嵌预览时略微收紧内边距。 */
   readonly compact?: boolean;
+  /** 是否嵌入外层垂直 ScrollView 内（为 true 时改用 nestedScrollEnabled ScrollView 渲染，避免 RN 嵌套虚拟列表警告）。 */
+  readonly nestedInScrollView?: boolean;
 }
 
 const MAX_ALLOWED_DIFF_LINES = 20_000;
@@ -275,6 +294,7 @@ export function DiffViewer({
   onLoadFullDiff,
   theme,
   compact = false,
+  nestedInScrollView = false,
 }: DiffViewerProps) {
   const unifiedRows = useMemo(
     () => (viewMode === "unified" && diff ? flattenUnifiedHunks(diff.hunks) : []),
@@ -289,6 +309,50 @@ export function DiffViewer({
     () => (diff ? countRenderedDiffLines(diff.hunks) : 0),
     [diff],
   );
+
+  // MR-01：窄栏内联分页当前页码状态（1-based）；须声明在全部条件 return 之前遵守 Rules of Hooks
+  const [inlinePage, setInlinePage] = useState(1);
+  // MR-01：窄栏内联纵向 ScrollView 引用，切页后立即回顶防止停留在旧偏移
+  const inlineScrollRef = useRef<NativeScrollView | null>(null);
+
+  // MR-01：切换文件、仓库、diff 范围或 Unified/Split 视图模式时重置回第 1 页（不影响同文件加载完整 Diff）
+  useEffect(() => {
+    setInlinePage(1);
+    // 切换文件或视图时同步复位内联滚动位置到顶部
+    inlineScrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, [diff?.repoId, diff?.path, diff?.scope, diff?.commitSha, viewMode]);
+
+  // MR-01：仅在窄栏 nestedInScrollView 且 Unified 模式下做有界切片（单页最多挂载 200 行）
+  const unifiedInlinePage = useMemo(
+    () =>
+      nestedInScrollView && viewMode === "unified"
+        ? paginateDiffRows(unifiedRows, inlinePage, INLINE_DIFF_PAGE_SIZE)
+        : null,
+    [nestedInScrollView, viewMode, unifiedRows, inlinePage],
+  );
+  // MR-01：仅在窄栏 nestedInScrollView 且 Split 模式下做有界切片（单页最多挂载 200 行）
+  const splitInlinePage = useMemo(
+    () =>
+      nestedInScrollView && viewMode === "split"
+        ? paginateDiffRows(splitRows, inlinePage, INLINE_DIFF_PAGE_SIZE)
+        : null,
+    [nestedInScrollView, viewMode, splitRows, inlinePage],
+  );
+  // MR-01：汇总当前生效的窄栏分页切片结果，供分页条展示与翻页边界判定使用
+  const activeInlinePage = viewMode === "unified" ? unifiedInlinePage : splitInlinePage;
+
+  // MR-01：当 Diff 行数缩减导致历史页码越界时同步钳制 inlinePage，避免状态与实际页码漂移
+  useEffect(() => {
+    if (activeInlinePage && inlinePage !== activeInlinePage.page) {
+      setInlinePage(activeInlinePage.page);
+    }
+  }, [activeInlinePage, inlinePage]);
+
+  // MR-01：统一处理窄栏翻页动作并在切换后复位滚动条至该页顶部
+  const handleSelectInlinePage = useCallback((targetPage: number) => {
+    setInlinePage(targetPage);
+    inlineScrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, []);
 
   const renderUnifiedItem = useCallback(
     ({ item }: { readonly item: UnifiedRenderRow }) =>
@@ -322,6 +386,8 @@ export function DiffViewer({
       <View
         style={[
           styles.truncatedFooter,
+          // MR-01：窄栏内联模式下略微收紧截断栏内边距，减少 280px 视口纵向占用
+          nestedInScrollView ? styles.truncatedFooterCompact : null,
           {
             borderTopColor: theme.colors.border,
             backgroundColor: theme.colors.surface1,
@@ -362,7 +428,7 @@ export function DiffViewer({
         )}
       </View>
     );
-  }, [diff, isFetching, maxLines, onLoadFullDiff, renderedLines, theme]);
+  }, [diff, isFetching, maxLines, nestedInScrollView, onLoadFullDiff, renderedLines, theme]);
 
   if (isLoading && !diff) {
     return (
@@ -459,53 +525,173 @@ export function DiffViewer({
     );
   }
 
-  const listNode =
-    viewMode === "unified" ? (
-      <FlatList<UnifiedRenderRow>
-        data={unifiedRows}
-        keyExtractor={(item) => item.key}
-        renderItem={renderUnifiedItem}
-        ListFooterComponent={renderFooter}
-        windowSize={7}
-        initialNumToRender={40}
-        maxToRenderPerBatch={40}
-        removeClippedSubviews={Platform.OS !== "web"}
-        style={[styles.flatList, { backgroundColor: theme.colors.surface0 }]}
-        contentContainerStyle={compact ? styles.compactContent : styles.fullContent}
-      />
-    ) : (
-      <FlatList<SplitRenderRow>
-        data={splitRows}
-        keyExtractor={(item) => item.key}
-        renderItem={renderSplitItem}
-        ListFooterComponent={renderFooter}
-        windowSize={7}
-        initialNumToRender={40}
-        maxToRenderPerBatch={40}
-        removeClippedSubviews={Platform.OS !== "web"}
-        style={[styles.flatList, { backgroundColor: theme.colors.surface0 }]}
-        contentContainerStyle={compact ? styles.compactContent : styles.fullContent}
-      />
-    );
+  const listContentStyle = compact ? styles.compactContent : styles.fullContent;
+  const listStyle = [styles.flatList, { backgroundColor: theme.colors.surface0 }];
 
-  // 关闭自动折行时，由外层横向 ScrollView 驱动整份 Diff 同步横向滚动
-  if (!wrapLines) {
-    return (
-      <View style={[styles.viewerFrame, { backgroundColor: theme.colors.surface0 }]}>
-        <ScrollView
-          horizontal
-          style={styles.horizontalScroll}
-          contentContainerStyle={styles.horizontalScrollContent}
-        >
-          {listNode}
-        </ScrollView>
+  // MR-01：窄屏内联预览嵌套在外层垂直 ScrollView 内，仅挂载当前有界分页切片（<= 200 行）并配合 nestedScrollEnabled 避免全量挂载与嵌套虚拟列表告警
+  const listNode = nestedInScrollView ? (
+    <ScrollView
+      ref={inlineScrollRef}
+      nestedScrollEnabled
+      style={listStyle}
+      contentContainerStyle={listContentStyle}
+    >
+      {viewMode === "unified"
+        ? (unifiedInlinePage?.items ?? []).map((item) => (
+            // MR-01：为内联挂载行标记 testID，便于移动端 QA 实测核验单页 DOM 行数 <= 200
+            <View key={item.key} testID="inline-diff-row">
+              {renderUnifiedItem({ item })}
+            </View>
+          ))
+        : (splitInlinePage?.items ?? []).map((item) => (
+            // MR-01：Split 内联分页同样仅挂载当前页切片，切换模式不触发全量节点重建
+            <View key={item.key} testID="inline-diff-row">
+              {renderSplitItem({ item })}
+            </View>
+          ))}
+    </ScrollView>
+  ) : viewMode === "unified" ? (
+    <FlatList<UnifiedRenderRow>
+      data={unifiedRows}
+      keyExtractor={(item) => item.key}
+      renderItem={renderUnifiedItem}
+      ListFooterComponent={renderFooter}
+      windowSize={7}
+      initialNumToRender={40}
+      maxToRenderPerBatch={40}
+      removeClippedSubviews={Platform.OS !== "web"}
+      style={listStyle}
+      contentContainerStyle={listContentStyle}
+    />
+  ) : (
+    <FlatList<SplitRenderRow>
+      data={splitRows}
+      keyExtractor={(item) => item.key}
+      renderItem={renderSplitItem}
+      ListFooterComponent={renderFooter}
+      windowSize={7}
+      initialNumToRender={40}
+      maxToRenderPerBatch={40}
+      removeClippedSubviews={Platform.OS !== "web"}
+      style={listStyle}
+      contentContainerStyle={listContentStyle}
+    />
+  );
+
+  // MR-01：窄栏分页控制条固定在 viewerFrame 底部、horizontalScroll 外层，避免 Split 横向滚动带出视口；仅超过 1 页时展示
+  const inlinePaginationBar =
+    nestedInScrollView && activeInlinePage && activeInlinePage.totalPages > 1 ? (
+      <View
+        testID="inline-diff-pagination"
+        style={[
+          styles.paginationBar,
+          {
+            borderTopColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+          },
+        ]}
+      >
+        {/* 展示当前页码与 1-based 行区间，便于确认可访问至末行 */}
+        <Text style={[styles.paginationInfo, { color: theme.colors.foregroundMuted }]}>
+          {`第 ${activeInlinePage.page}/${activeInlinePage.totalPages} 页 · ${activeInlinePage.startRow}-${activeInlinePage.endRow} / ${activeInlinePage.totalItems} 行`}
+        </Text>
+        {/* 首页/上一页/下一页/末页按钮组：支持换行防 390px 宽度溢出，统一提供 32px 最小高度与 hitSlop 触控热区 */}
+        <View style={styles.paginationActions}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="首页"
+            hitSlop={6}
+            disabled={!activeInlinePage.hasPrev}
+            onPress={() => handleSelectInlinePage(1)}
+            style={({ pressed }) => [
+              styles.paginationBtn,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                opacity: activeInlinePage.hasPrev ? 1 : 0.45,
+              },
+            ]}
+          >
+            <Text style={[styles.paginationBtnText, { color: theme.colors.foreground }]}>首页</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="上一页"
+            hitSlop={6}
+            disabled={!activeInlinePage.hasPrev}
+            onPress={() => handleSelectInlinePage(activeInlinePage.page - 1)}
+            style={({ pressed }) => [
+              styles.paginationBtn,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                opacity: activeInlinePage.hasPrev ? 1 : 0.45,
+              },
+            ]}
+          >
+            <Text style={[styles.paginationBtnText, { color: theme.colors.foreground }]}>
+              上一页
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="下一页"
+            hitSlop={6}
+            disabled={!activeInlinePage.hasNext}
+            onPress={() => handleSelectInlinePage(activeInlinePage.page + 1)}
+            style={({ pressed }) => [
+              styles.paginationBtn,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                opacity: activeInlinePage.hasNext ? 1 : 0.45,
+              },
+            ]}
+          >
+            <Text style={[styles.paginationBtnText, { color: theme.colors.foreground }]}>
+              下一页
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="末页"
+            hitSlop={6}
+            disabled={!activeInlinePage.hasNext}
+            onPress={() => handleSelectInlinePage(activeInlinePage.totalPages)}
+            style={({ pressed }) => [
+              styles.paginationBtn,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                opacity: activeInlinePage.hasNext ? 1 : 0.45,
+              },
+            ]}
+          >
+            <Text style={[styles.paginationBtnText, { color: theme.colors.foreground }]}>末页</Text>
+          </Pressable>
+        </View>
       </View>
-    );
-  }
+    ) : null;
 
+  // 关闭自动折行，或 compact 窄屏处于 Split 模式（2*260px=520px）时，启用外层横向滚动防止窄屏溢出
+  const viewportNode = shouldUseHorizontalDiffScroll({ wrapLines, viewMode, compact }) ? (
+    <ScrollView
+      horizontal
+      style={styles.horizontalScroll}
+      contentContainerStyle={styles.horizontalScrollContent}
+    >
+      {listNode}
+    </ScrollView>
+  ) : (
+    listNode
+  );
+
+  // MR-01：窄栏内联模式将分页栏与「加载完整 Diff」截断提示置于横滚外层，任意页均可单一入口触发且不随 Split 横滚漂移
   return (
     <View style={[styles.viewerFrame, { backgroundColor: theme.colors.surface0 }]}>
-      {listNode}
+      {viewportNode}
+      {inlinePaginationBar}
+      {nestedInScrollView ? renderFooter() : null}
     </View>
   );
 }
@@ -539,7 +725,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   hunkText: {
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 11,
     lineHeight: 16,
   },
@@ -578,7 +765,8 @@ const styles = StyleSheet.create({
   },
   lineNumText: {
     flex: 1,
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 11,
     lineHeight: 16,
     textAlign: "right",
@@ -587,7 +775,8 @@ const styles = StyleSheet.create({
   signCell: {
     width: 16,
     flexShrink: 0,
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 12,
     lineHeight: 16,
     textAlign: "center",
@@ -595,7 +784,8 @@ const styles = StyleSheet.create({
   },
   codeText: {
     flex: 1,
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 12,
     lineHeight: 16,
     paddingVertical: 2,
@@ -617,6 +807,51 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderTopWidth: 1,
     flexWrap: "wrap",
+  },
+  // MR-01：窄栏内联模式截断提示采用更紧凑间距，兼顾按钮可点性与代码视口高度
+  truncatedFooterCompact: {
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  // MR-01：窄栏内联分页条容器（支持 390px 窄屏自动换行，固定在代码视口下方）
+  paginationBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderTopWidth: 1,
+  },
+  // MR-01：分页页码与行范围文案（等宽数字防翻页时布局抖动）
+  paginationInfo: {
+    fontSize: 11,
+    fontVariant: ["tabular-nums"],
+    flexShrink: 1,
+  },
+  // MR-01：分页操作按钮组（窄屏下允许换行不溢出）
+  paginationActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  // MR-01：分页按钮移动端触控热区（minHeight 32 + hitSlop 6，便于手指稳定点按）
+  paginationBtn: {
+    minHeight: 32,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  // MR-01：分页按钮文案样式
+  paginationBtnText: {
+    fontSize: 11,
+    fontWeight: "600",
   },
   truncatedInfo: {
     flexDirection: "row",

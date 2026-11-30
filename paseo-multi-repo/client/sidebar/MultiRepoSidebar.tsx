@@ -26,7 +26,11 @@ import {
   type GitProjectInfo,
 } from "../../shared/rpc";
 import type { MultiRepoMeta, RepoBinding, RepoSummary, WorkspaceSummary } from "../../shared/schema";
-import { MULTI_REPO_WORKSPACES_QUERY_KEY, hasRepoTopologyChanged } from "../changes/diff-model";
+import {
+  MULTI_REPO_WORKSPACES_QUERY_KEY,
+  canOpenWorkspaceChangesPanel,
+  hasRepoTopologyChanged,
+} from "../changes/diff-model";
 import {
   collapseAllSubAgents,
   expandAllSubAgents,
@@ -193,6 +197,7 @@ function CompactActionIconButton({
   label,
   color,
   disabled = false,
+  hitSlop,
   palette,
   onPress,
 }: {
@@ -200,6 +205,8 @@ function CompactActionIconButton({
   readonly label: string;
   readonly color?: string;
   readonly disabled?: boolean;
+  // 移动端适配：支持按按钮位置定制 hitSlop（独立按钮补足 44x44px，相邻多按钮仅扩展纵向热区避免误触）；影响范围：侧边栏行内图标按钮
+  readonly hitSlop?: number | { top?: number; bottom?: number; left?: number; right?: number };
   readonly palette: AtriumPalette;
   readonly onPress: () => void;
 }) {
@@ -208,7 +215,8 @@ function CompactActionIconButton({
       accessibilityRole="button"
       accessibilityLabel={label}
       disabled={disabled}
-      hitSlop={4}
+      // 默认纵向扩展至 44px 触控高度且横向保持紧凑，避免并排操作图标在移动端热区重叠；影响范围：CompactActionIconButton
+      hitSlop={hitSlop ?? { top: 12, bottom: 12, left: 1, right: 1 }}
       onPress={(e) => {
         e.stopPropagation();
         onPress();
@@ -302,7 +310,8 @@ function SubAgentBranch<A extends SidebarAgentItem>({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-            hitSlop={6}
+            // 窄按钮补足 40x44px 触控热区，改善移动端点击体验
+            hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
             onPress={(e) => {
               e.stopPropagation();
               toggleParentAgent(node.key);
@@ -375,7 +384,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
           </View>
           {caption ? (
             <Pressable
-              hitSlop={4}
+              hitSlop={8}
               onPress={(e) => {
                 e.stopPropagation();
                 toggleParentAgent(node.key);
@@ -537,7 +546,8 @@ function MultiRepoWorkspaceSection({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={collapsed ? "展开多仓工作区" : "折叠多仓工作区"}
-          hitSlop={6}
+          // 窄按钮补足 40x44px 触控热区，改善移动端点击体验
+          hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
           onPress={(e) => {
             e.stopPropagation();
             toggleMultiWorkspace(workspaceKey);
@@ -593,7 +603,7 @@ function MultiRepoWorkspaceSection({
             </Text>
           </View>
         ) : null}
-        {/* 行尾对齐 Atrium：平时仅显示状态点，hover 时原地替换为紧凑操作条（新建会话 / 安全归档 / 更多） */}
+        {/* 行尾对齐 Atrium：平时仅显示状态点，hover 时原地替换为紧凑操作条（新建会话 / 安全归档 / 更多）；移动端纵向热区由 CompactActionIconButton 默认 hitSlop 保障 */}
         <RowTrailingStatusOrActions
           hovered={headerHovered}
           bucket={overallBucket}
@@ -737,6 +747,8 @@ function MultiRepoWorkspaceSection({
                   iconName="Plus"
                   label={`新建归属子仓 ${repo.alias} 的会话（实际 cwd 由宿主工作区决定）`}
                   disabled={isCreating}
+                  // 移动端适配：子仓行尾独立 20x20 按钮补足 44x44px 触控热区；影响范围：多仓子仓行新建会话按钮
+                  hitSlop={12}
                   palette={palette}
                   onPress={() => onCreateRepoSession(workspace, repo)}
                 />
@@ -815,7 +827,8 @@ function DirectWorkspaceAgentRow({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-            hitSlop={6}
+            // 合并移动端适配：将 59cad13 对直属根会话折叠箭头的 40x44px 触控热区迁移至 main 抽离后的 DirectWorkspaceAgentRow；影响范围：直属会话折叠按钮
+            hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
             onPress={(e) => {
               e.stopPropagation();
               toggleParentAgent(node.key);
@@ -882,7 +895,8 @@ function DirectWorkspaceAgentRow({
           </View>
           {caption ? (
             <Pressable
-              hitSlop={4}
+              // 合并移动端适配：将 59cad13 对直属会话子会话摘要的 hitSlop=8 迁移至 DirectWorkspaceAgentRow；影响范围：直属会话子会话折叠入口
+              hitSlop={8}
               onPress={(e) => {
                 e.stopPropagation();
                 toggleParentAgent(node.key);
@@ -1057,7 +1071,8 @@ function SingleWorkspaceRow({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-              hitSlop={6}
+              // 窄按钮补足 40x44px 触控热区，改善移动端点击体验
+              hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
               onPress={(e) => {
                 e.stopPropagation();
                 toggleParentAgent(rootNode.key);
@@ -1143,7 +1158,7 @@ function SingleWorkspaceRow({
 
             {caption ? (
               <Pressable
-                hitSlop={4}
+                hitSlop={8}
                 onPress={(e) => {
                   e.stopPropagation();
                   toggleParentAgent(rootNode.key);
@@ -1365,6 +1380,8 @@ function ProjectGroupSection({
         <CompactActionIconButton
           iconName="Plus"
           label={`在 ${group.displayName} 新建工作区`}
+          // 合并移动端适配：将 59cad13 对项目分组头新建工作区按钮的 44x44px 触控热区迁移至 main 重构后的 ProjectGroupSection（20x20 + 12*2）；影响范围：单仓项目分组头 `+` 按钮
+          hitSlop={12}
           palette={palette}
           onPress={() => onNewWorkspaceInProject(group)}
         />
@@ -1387,6 +1404,7 @@ function ProjectGroupSection({
  */
 export function MultiRepoSidebar({
   theme,
+  layout,
   active,
   navigation,
   onOpenCreateScreen,
@@ -2091,7 +2109,8 @@ export function MultiRepoSidebar({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="清空筛选"
-                hitSlop={4}
+                // 移动端适配：折叠工具栏下 24x24 清空图标补足至 44x44px 触控热区；影响范围：折叠态工具栏清空按钮
+                hitSlop={10}
                 onPress={() => setSearchQuery("")}
                 style={({ pressed }) => [
                   styles.compactIconBtn,
@@ -2219,7 +2238,8 @@ export function MultiRepoSidebar({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="清空筛选"
-                hitSlop={6}
+                // 合并移动端适配：清空图标 13x13 补足触控热区，保留在 main 展开态搜索框内；影响范围：侧边栏搜索清空按钮
+                hitSlop={12}
                 onPress={() => setSearchQuery("")}
               >
                 <Icon name="X" size={13} color={palette.muted} />
@@ -2389,49 +2409,52 @@ export function MultiRepoSidebar({
                 </View>
               </Pressable>
 
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  const current = menuTarget;
-                  setMenuTarget(null);
-                  const currentWorkspaceKey = toHostScopedKey(
-                    current.workspace.hostId,
-                    current.workspace.id,
-                  );
-                  const firstRepoId = current.meta.repos[0]?.id ?? null;
-                  if (firstRepoId && !uiState.focusedRepoByWorkspace[currentWorkspaceKey]) {
-                    setFocusedRepo(currentWorkspaceKey, firstRepoId);
-                  }
-                  navigation.openWorkspace(current.workspace.ref);
-                  // openPanel 仅对当前安装 Host 生效，避免向本地面板透传远端 workspaceId
-                  if (
-                    onOpenChangesPanel &&
-                    currentHostId &&
-                    current.workspace.hostId === currentHostId
-                  ) {
-                    onOpenChangesPanel(current.workspace.id);
-                  } else {
-                    toast.show("已聚焦多仓工作区", { variant: "info" });
-                  }
-                }}
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  {
-                    borderColor: palette.guide,
-                    backgroundColor: pressed ? palette.pressed : palette.hover,
-                  },
-                ]}
-              >
-                <Icon name="GitCompare" size={15} color={palette.foreground} />
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
-                    聚焦多仓 Diff 面板
-                  </Text>
-                  <Text style={[styles.menuRowHint, { color: palette.muted }]}>
-                    切换并打开右侧 multi-repo-changes 面板查看跨仓变更
-                  </Text>
-                </View>
-              </Pressable>
+              {/* 合并移动端适配：Paseo 0.18.1 compact 端不支持 workspace panel（compactSheet: null），隐藏无效的打开右侧 Diff 面板菜单项，同时保留 main 跨 Host 保护逻辑；影响范围：多仓操作菜单弹窗 */}
+              {canOpenWorkspaceChangesPanel(layout.compact) ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    const current = menuTarget;
+                    setMenuTarget(null);
+                    const currentWorkspaceKey = toHostScopedKey(
+                      current.workspace.hostId,
+                      current.workspace.id,
+                    );
+                    const firstRepoId = current.meta.repos[0]?.id ?? null;
+                    if (firstRepoId && !uiState.focusedRepoByWorkspace[currentWorkspaceKey]) {
+                      setFocusedRepo(currentWorkspaceKey, firstRepoId);
+                    }
+                    navigation.openWorkspace(current.workspace.ref);
+                    // openPanel 仅对当前安装 Host 生效，避免向本地面板透传远端 workspaceId
+                    if (
+                      onOpenChangesPanel &&
+                      currentHostId &&
+                      current.workspace.hostId === currentHostId
+                    ) {
+                      onOpenChangesPanel(current.workspace.id);
+                    } else {
+                      toast.show("已聚焦多仓工作区", { variant: "info" });
+                    }
+                  }}
+                  style={({ pressed }) => [
+                    styles.menuRow,
+                    {
+                      borderColor: palette.guide,
+                      backgroundColor: pressed ? palette.pressed : palette.hover,
+                    },
+                  ]}
+                >
+                  <Icon name="GitCompare" size={15} color={palette.foreground} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                      聚焦多仓 Diff 面板
+                    </Text>
+                    <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                      切换并打开右侧 multi-repo-changes 面板查看跨仓变更
+                    </Text>
+                  </View>
+                </Pressable>
+              ) : null}
 
               <Pressable
                 accessibilityRole="button"
@@ -2532,6 +2555,8 @@ const styles = StyleSheet.create({
   },
   toolbarActions: {
     flexDirection: "row",
+    // 窄屏侧边栏或大字号下允许操作按钮自动换行，防止溢出
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,

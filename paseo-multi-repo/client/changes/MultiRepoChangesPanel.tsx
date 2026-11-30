@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PluginTheme } from "@getpaseo/plugin";
 import * as pluginClient from "@getpaseo/plugin/client";
@@ -48,16 +48,21 @@ import {
 import { DiffViewer } from "./DiffViewer";
 import {
   MULTI_REPO_WORKSPACES_QUERY_KEY,
+  canOpenWorkspaceChangesPanel,
   countRepoChangedFiles,
   filterVisibleRepos,
   formatFileStatusBadge,
   hasRepoTopologyChanged,
   isSelectionPresentInRepos,
   pickInitialSelection,
+  resolveMonospaceFontFamily,
   resolveUnstagedItemScope,
   summarizeWorkspaceChanges,
   type DiffFileSelection,
 } from "./diff-model";
+
+// iOS 原生不识别 "monospace" 字体族，统一经 helper 按平台解析（影响状态徽章/哈希/路径等等宽文本）
+const MONOSPACE_FONT_FAMILY = resolveMonospaceFontFamily(Platform.OS);
 
 const EMPTY_HOSTS: readonly PluginHostSummary[] = [];
 /**
@@ -922,6 +927,8 @@ function MultiRepoChangesBody({
         <View style={styles.inlineToggleGroup}>
           <Pressable
             accessibilityRole="button"
+            // 窄屏补足触控热区，不影响按钮紧凑视觉尺寸
+            hitSlop={6}
             onPress={() => setDiffViewMode("unified")}
             style={[
               styles.smallToggleBtn,
@@ -949,6 +956,8 @@ function MultiRepoChangesBody({
           </Pressable>
           <Pressable
             accessibilityRole="button"
+            // 窄屏补足触控热区，不影响按钮紧凑视觉尺寸
+            hitSlop={6}
             onPress={() => setDiffViewMode("split")}
             style={[
               styles.smallToggleBtn,
@@ -976,6 +985,8 @@ function MultiRepoChangesBody({
           </Pressable>
           <Pressable
             accessibilityRole="button"
+            // 窄屏补足触控热区，不影响按钮紧凑视觉尺寸
+            hitSlop={6}
             onPress={() => setDiffWrapLines(!uiState.diffWrapLines)}
             style={[
               styles.smallToggleBtn,
@@ -1001,10 +1012,12 @@ function MultiRepoChangesBody({
           </Pressable>
         </View>
 
-        {onOpenWorkspaceTab ? (
+        {/* Paseo compact 端不支持 workspace panel（compactSheet: null），隐藏无效放大入口 */}
+        {canOpenWorkspaceChangesPanel(layout.compact) && onOpenWorkspaceTab ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="在主工作区 Tab 中放大查看"
+            hitSlop={6}
             onPress={() => onOpenWorkspaceTab(workspaceId)}
             style={({ pressed }) => [
               styles.expandTabBtn,
@@ -1034,6 +1047,8 @@ function MultiRepoChangesBody({
           onLoadFullDiff={setMaxLines}
           theme={theme}
           compact
+          // 内联 Diff 位于外层垂直 ScrollView 内，开启 nestedInScrollView 规避 RN 嵌套虚拟列表异常
+          nestedInScrollView
         />
       </View>
     </View>
@@ -1126,6 +1141,8 @@ function MultiRepoChangesBody({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="刷新多仓变更"
+                  // 26x26 图标按钮补足 44px 级触控热区，防止移动端误触/难点击
+                  hitSlop={9}
                   onPress={handleRefreshAll}
                   style={({ pressed }) => [
                     styles.iconBtn,
@@ -1141,10 +1158,12 @@ function MultiRepoChangesBody({
                     color={isAnyRepoFetching ? theme.colors.accent : theme.colors.foregroundMuted}
                   />
                 </Pressable>
-                {onOpenWorkspaceTab ? (
+                {/* Paseo compact 端不支持 workspace panel（compactSheet: null），隐藏无效打开 Tab 入口 */}
+                {canOpenWorkspaceChangesPanel(layout.compact) && onOpenWorkspaceTab ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="在主工作区 Tab 打开"
+                    hitSlop={9}
                     onPress={() => onOpenWorkspaceTab(workspaceId)}
                     style={({ pressed }) => [
                       styles.iconBtn,
@@ -1212,6 +1231,8 @@ function MultiRepoChangesBody({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="刷新多仓变更"
+                    // 26x26 图标按钮补足 44px 级触控热区
+                    hitSlop={9}
                     onPress={handleRefreshAll}
                     style={({ pressed }) => [
                       styles.iconBtn,
@@ -1416,6 +1437,8 @@ function MultiRepoChangesBody({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="刷新当前 Diff"
+                  // 26x26 图标按钮补足 44px 级触控热区
+                  hitSlop={9}
                   onPress={handleRefreshAll}
                   style={({ pressed }) => [
                     styles.iconBtn,
@@ -1451,6 +1474,7 @@ function MultiRepoChangesBody({
               maxLines={maxLines}
               onLoadFullDiff={setMaxLines}
               theme={theme}
+              compact={layout.compact}
             />
           </View>
         </View>
@@ -1807,7 +1831,8 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   statusBadgeText: {
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 10,
     fontWeight: "700",
   },
@@ -1824,7 +1849,8 @@ const styles = StyleSheet.create({
     lineHeight: 14,
   },
   binaryTag: {
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 10,
     fontWeight: "600",
   },
@@ -1843,7 +1869,8 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   hashPillText: {
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 10,
     fontWeight: "600",
   },
@@ -1861,7 +1888,8 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   commitDetailHash: {
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 10,
   },
   commitDetailSubject: {
@@ -1935,7 +1963,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   liveBadgeText: {
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 10,
     fontWeight: "700",
   },
@@ -1984,7 +2013,8 @@ const styles = StyleSheet.create({
   },
   selectedPathText: {
     flexShrink: 1,
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 12,
     fontWeight: "600",
   },
@@ -2000,7 +2030,8 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   diffHashText: {
-    fontFamily: "monospace",
+    // 使用跨端解析后的等宽字体族，兼容 iOS Menlo 与 Android/Web monospace
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 10,
     flexShrink: 0,
   },
