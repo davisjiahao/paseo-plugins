@@ -22,6 +22,7 @@ import {
   writeDockUiState,
 } from "./client/ui-state";
 import {
+  isWebEnvironment,
   navigateToSubagent,
   syncSubagentDock,
   unmountSubagentDock,
@@ -209,8 +210,11 @@ export default function contribute(client: PluginClientContext) {
     const agentId = props.context === "agent" ? props.agentId : "";
     const platform = props.layout.platform;
     activePlatform = platform;
+    // 原因：仅在支持 Web DOM 的环境运行 Dock 监控与挂载；原生 ios/android 无 Dock 宿主承载，避免无效点击与后台监控轮询；业务背景：移动端 P0 修复；影响范围：DockControllerIcon。
+    const webSupported = isWebEnvironment(platform);
 
     useEffect(() => {
+      if (!webSupported) return;
       function handleStoreChange(): void {
         setTick((value) => value + 1);
       }
@@ -220,16 +224,16 @@ export default function contribute(client: PluginClientContext) {
         listeners.delete(handleStoreChange);
         syncElapsedTicker();
       };
-    }, []);
+    }, [webSupported]);
 
-    // 原因：仅在打开会话 ID 变化时切换 SessionTimelineMonitor 目标，避免渲染期重订阅循环；业务背景：03 §3.1；影响范围：setActiveAgent。
+    // 原因：仅在打开会话 ID 变化且处于 Web 环境时切换 SessionTimelineMonitor 目标，避免渲染期重订阅循环及原生端无谓订阅；业务背景：03 §3.1 与移动端 P0 修复；影响范围：setActiveAgent。
     useEffect(() => {
-      if (!agentId) return;
+      if (!agentId || !webSupported) return;
       monitor.setActiveAgent(agentId, buildAgentMeta(agentId));
-    }, [agentId]);
+    }, [agentId, webSupported]);
 
     const { agent, subagents, monitorSnap, isMonitored, evaluation, remoteState, visibility } =
-      agentId
+      agentId && webSupported
         ? computeAgentVisibility(agentId)
         : {
             agent: undefined,
@@ -242,6 +246,13 @@ export default function contribute(client: PluginClientContext) {
           };
 
     useEffect(() => {
+      if (!webSupported) {
+        // 原因：若运行中首次感知到非 Web 平台且仍有残留胶囊，立即卸载避免挂死；业务背景：移动端 P0 修复；影响范围：reconcilePills。
+        if (pillsByParentId.size > 0) {
+          reconcilePills();
+        }
+        return;
+      }
       if (!agentId) return;
       syncSubagentDock({
         platform,
@@ -307,6 +318,11 @@ export default function contribute(client: PluginClientContext) {
       };
     }, [platform, agentId]);
 
+    // 原因：在所有 Hooks 之后针对非 Web 平台直接返回 null，保证 Hooks 顺序稳定且不展示无效胶囊图标；业务背景：移动端 P0 修复；影响范围：DockControllerIcon。
+    if (!webSupported) {
+      return null;
+    }
+
     // 原因：胶囊内按高危告警/阻塞(红) -> 警告/待关注(黄) -> 正常/运行中(绿)展示状态灯；业务背景：收起态直观感知健康度；影响范围：胶囊图标。
     const hasHigh = (evaluation?.activeHighIssues.length ?? 0) > 0 || agent?.status === "error";
     const hasWarn =
@@ -339,6 +355,16 @@ export default function contribute(client: PluginClientContext) {
 
   function reconcilePills(): void {
     if (disposed) return;
+    // 原因：非 Web DOM 环境（如原生 ios/android）无法渲染 .sd-card 浮层，不挂载 ComposerPill 入口并回收既有注册；业务背景：移动端 P0 修复（最小方案：隐藏无效入口，保留 startAgentSync 更新 trackedAgentStore）；影响范围：addComposerPill。
+    if (!isWebEnvironment(activePlatform)) {
+      for (const registration of pillsByParentId.values()) {
+        registration.remove();
+      }
+      pillsByParentId.clear();
+      syncElapsedTicker();
+      notifyListeners();
+      return;
+    }
     const allAgents = Array.from(agentsById.values());
 
     // 先移除已归档、转后台或不再合格的父 Agent 胶囊。

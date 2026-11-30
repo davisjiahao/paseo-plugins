@@ -2,6 +2,8 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { FlatList, Icon, Modal, SettingsRow, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+// 导入移动端触控与紧凑布局参数计算函数，确保 compact 下选择器热区 >=44px；影响范围：OptionPicker 样式与 Pressable 热区
+import { getOptionPickerMetrics } from "./layout-metrics";
 
 export interface PickerOption {
   label: string;
@@ -44,6 +46,9 @@ export function OptionPicker(props: OptionPickerProps) {
     );
   }, [options, query]);
 
+  // 根据 compact 状态计算移动端最小触控高度与内边距；影响范围：OptionPicker trigger 与列表项
+  const metrics = useMemo(() => getOptionPickerMetrics(compact), [compact]);
+
   const styles = useMemo(() => {
     const { colors } = theme;
     const separator = withAlpha(colors.foregroundMuted, "33");
@@ -51,10 +56,14 @@ export function OptionPicker(props: OptionPickerProps) {
       trigger: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
+        // 垂直居中确保 compact 下 minHeight=44 时文本与图标对齐；影响范围：OptionPicker 触发按钮
+        justifyContent: "center" as const,
         gap: 6,
-        maxWidth: compact ? 185 : 290,
+        maxWidth: metrics.triggerMaxWidth,
+        // compact 下保障 >=44px 触控高度；业务背景：移动端触控友好性；影响范围：OptionPicker trigger
+        ...(metrics.triggerMinHeight === undefined ? {} : { minHeight: metrics.triggerMinHeight }),
         paddingHorizontal: 10,
-        paddingVertical: 6,
+        paddingVertical: metrics.triggerPaddingVertical,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: separator,
@@ -63,7 +72,7 @@ export function OptionPicker(props: OptionPickerProps) {
       triggerText: { color: colors.foreground, fontSize: 13, flexShrink: 1 },
       triggerDisabled: { opacity: 0.5 },
       body: { flex: 1 },
-      content: { flex: 1, padding: compact ? 12 : 16, gap: 10 },
+      content: { flex: 1, padding: metrics.contentPadding, gap: 10 },
       search: {
         color: colors.foreground,
         fontSize: 14,
@@ -80,6 +89,8 @@ export function OptionPicker(props: OptionPickerProps) {
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 10,
+        // compact 下为无 detail 的单行选项补齐 >=44px 触控高度；影响范围：Modal 内 FlatList 选项行
+        ...(metrics.rowMinHeight === undefined ? {} : { minHeight: metrics.rowMinHeight }),
         paddingVertical: 10,
         paddingHorizontal: 8,
         borderBottomWidth: 1,
@@ -91,9 +102,11 @@ export function OptionPicker(props: OptionPickerProps) {
       rowDetail: { color: colors.foregroundMuted, fontSize: 12 },
       empty: { color: colors.foregroundMuted, fontSize: 13, padding: 16, textAlign: "center" as const },
     };
-  }, [theme, compact]);
+  }, [theme, metrics]);
 
   const muted = theme.colors.foregroundMuted;
+  // compact 下为 trigger 额外附加 hitSlop，扩大边缘点击容错；影响范围：OptionPicker trigger Pressable
+  const triggerHitSlop = metrics.triggerHitSlop > 0 ? metrics.triggerHitSlop : undefined;
 
   return (
     <>
@@ -102,6 +115,7 @@ export function OptionPicker(props: OptionPickerProps) {
           accessibilityRole="button"
           accessibilityLabel={`${props.label}: ${current?.label ?? (value === "" ? "inherit" : value)}`}
           disabled={props.disabled === true}
+          hitSlop={triggerHitSlop}
           onPress={() => {
             setQuery("");
             setOpen(true);

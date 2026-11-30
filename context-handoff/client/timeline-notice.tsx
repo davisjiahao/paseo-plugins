@@ -3,10 +3,12 @@ import type {
   PluginScreenProps,
   PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
-import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
+// 引入 Paseo ScrollView 以支持窄屏/矮屏纵向滚动并兼容宿主手势；引入移动端触控参数计算函数；影响范围：HandoffNoticeRow 与 HandoffOpenScreen
+import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { handoffNoticeDataSchema } from "../shared/timeline";
+import { getTimelineNoticeMetrics } from "./layout-metrics";
 
 export const HANDOFF_OPEN_SCREEN_ID = "context-handoff-open";
 
@@ -20,6 +22,10 @@ export function HandoffNoticeRow(
   const parsed = handoffNoticeDataSchema.safeParse(props.item.data);
 
   const colors = props.theme.colors;
+  // 按宿主 layout.compact 计算时间线按钮触控尺寸；业务背景：原 paddingVertical=4 仅约 24px 高；影响范围：HandoffNoticeRow 操作按钮
+  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
+  const linkHitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
+
   const styles = useMemo(
     () => ({
       container: {
@@ -39,6 +45,8 @@ export function HandoffNoticeRow(
         color: colors.foreground,
         fontSize: 13,
         fontWeight: "600" as const,
+        // 窄屏下允许标题换行收缩，避免横向撑破时间线卡片；影响范围：HandoffNoticeRow 标题
+        flexShrink: 1,
       },
       meta: {
         color: colors.foregroundMuted,
@@ -52,8 +60,12 @@ export function HandoffNoticeRow(
         marginTop: 2,
       },
       linkButton: {
-        paddingVertical: 4,
-        paddingHorizontal: 8,
+        // compact 下保障 >=44px 触控高度并居中对齐文字；影响范围：时间线“打开新会话/复制”按钮
+        ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+        justifyContent: "center" as const,
+        alignItems: "center" as const,
+        paddingVertical: metrics.linkButtonPaddingVertical,
+        paddingHorizontal: metrics.linkButtonPaddingHorizontal,
         borderRadius: 6,
         backgroundColor: colors.surface1,
       },
@@ -63,7 +75,7 @@ export function HandoffNoticeRow(
         fontWeight: "600" as const,
       },
     }),
-    [colors],
+    [colors, metrics],
   );
 
   if (!parsed.success) return null;
@@ -92,6 +104,7 @@ export function HandoffNoticeRow(
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`打开新会话 ${data.targetAgentId}`}
+          hitSlop={linkHitSlop}
           style={styles.linkButton}
           onPress={() => {
             props.client.openScreen({
@@ -109,6 +122,7 @@ export function HandoffNoticeRow(
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="复制新 Agent ID"
+          hitSlop={linkHitSlop}
           style={styles.linkButton}
           onPress={() => handleCopy(data.targetAgentId, "新 Agent ID")}
         >
@@ -117,6 +131,7 @@ export function HandoffNoticeRow(
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="复制交接文件路径"
+          hitSlop={linkHitSlop}
           style={styles.linkButton}
           onPress={() => handleCopy(data.handoffFilePath, "交接文件路径")}
         >
@@ -135,6 +150,9 @@ export function HandoffOpenScreen({ theme, layout, params, navigation }: PluginS
   const agentId = params.agentId ?? "";
   const filePath = params.handoffFilePath ?? "";
   const model = params.targetProviderModel ?? "";
+  // 按 compact 状态计算辅助页内边距与主操作按钮触控尺寸；影响范围：HandoffOpenScreen
+  const metrics = useMemo(() => getTimelineNoticeMetrics(layout.compact), [layout.compact]);
+  const actionHitSlop = metrics.openScreenActionHitSlop > 0 ? metrics.openScreenActionHitSlop : undefined;
 
   useEffect(() => {
     if (agentId && navigation?.openAgent) {
@@ -143,31 +161,34 @@ export function HandoffOpenScreen({ theme, layout, params, navigation }: PluginS
   }, [agentId, navigation]);
 
   return (
-    <View
-      style={{
-        flex: 1,
-        padding: layout.compact ? 16 : 24,
+    // 使用 Paseo ScrollView 替代固定 View，防止窄屏/矮屏长路径与操作按钮被截断；影响范围：HandoffOpenScreen 全平台视图
+    <ScrollView
+      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+      contentContainerStyle={{
+        padding: metrics.openScreenPadding,
         gap: 12,
-        backgroundColor: theme.colors.surface0,
       }}
     >
       <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>
         Context Handoff 目标会话
       </Text>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+      <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
         新会话 ID: {agentId || "未知"}
       </Text>
       {model ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>目标模型: {model}</Text>
+        <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+          目标模型: {model}
+        </Text>
       ) : null}
       {filePath ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+        <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
           交接记录路径: {filePath}
         </Text>
       ) : null}
       {agentId ? (
         <Pressable
           accessibilityRole="button"
+          hitSlop={actionHitSlop}
           onPress={() => {
             if (navigation?.openAgent) {
               navigation.openAgent({ agentId });
@@ -177,7 +198,13 @@ export function HandoffOpenScreen({ theme, layout, params, navigation }: PluginS
           }}
           style={{
             alignSelf: "flex-start",
-            paddingVertical: 8,
+            // compact 下保障主按钮 >=44px 触控高度并居中对齐；影响范围：HandoffOpenScreen 底部主按钮
+            ...(metrics.openScreenActionMinHeight === undefined
+              ? {}
+              : { minHeight: metrics.openScreenActionMinHeight }),
+            justifyContent: "center",
+            alignItems: "center",
+            paddingVertical: metrics.openScreenActionPaddingVertical,
             paddingHorizontal: 14,
             borderRadius: 8,
             backgroundColor: theme.colors.accent,
@@ -188,6 +215,6 @@ export function HandoffOpenScreen({ theme, layout, params, navigation }: PluginS
           </Text>
         </Pressable>
       ) : null}
-    </View>
+    </ScrollView>
   );
 }

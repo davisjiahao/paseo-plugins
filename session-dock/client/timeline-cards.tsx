@@ -10,7 +10,9 @@ import {
   resolveSubagentTaskCardMeta,
   useTrackedSubagent,
 } from "./agent-store";
-import { navigateToSubagent } from "./web";
+// 原因：复用纯函数计算 compact 换行/触控热区，并与 web.ts 共用跨平台导航能力判定；业务背景：移动端 P0/P1 修复；影响范围：时间线卡片。
+import { resolveTimelineCardActionMetrics } from "./timeline-card-layout";
+import { canNavigateToSubagent, navigateToSubagent } from "./web";
 
 function resolveToneColor(
   tone: SubagentStatusTone,
@@ -49,7 +51,12 @@ interface CardStyles {
   readonly secondaryText: TextStyle;
 }
 
-function createSharedCardStyles(colors: PluginTimelineItemProps["theme"]["colors"]): CardStyles {
+// 原因：支持按 layout.compact 调整操作区换行与 >=44px 触控热区，同时保持非 compact 桌面样式不变；业务背景：移动端 P1 修复；影响范围：SubagentTaskCard 与 SubagentResultCard。
+function createSharedCardStyles(
+  colors: PluginTimelineItemProps["theme"]["colors"],
+  compact: boolean,
+): CardStyles {
+  const actionMetrics = resolveTimelineCardActionMetrics(compact);
   return {
     card: {
       borderWidth: 1,
@@ -149,6 +156,7 @@ function createSharedCardStyles(colors: PluginTimelineItemProps["theme"]["colors
     actionsRow: {
       flexDirection: "row" as const,
       alignItems: "center" as const,
+      flexWrap: actionMetrics.actionsRow.flexWrap,
       gap: 8,
       marginTop: 2,
     },
@@ -156,8 +164,17 @@ function createSharedCardStyles(colors: PluginTimelineItemProps["theme"]["colors
       flexDirection: "row" as const,
       alignItems: "center" as const,
       gap: 4,
-      paddingHorizontal: 9,
-      paddingVertical: 4,
+      paddingHorizontal: actionMetrics.actionButton.paddingHorizontal,
+      paddingVertical: actionMetrics.actionButton.paddingVertical,
+      ...(actionMetrics.actionButton.minHeight !== undefined
+        ? { minHeight: actionMetrics.actionButton.minHeight }
+        : {}),
+      ...(actionMetrics.actionButton.minWidth !== undefined
+        ? { minWidth: actionMetrics.actionButton.minWidth }
+        : {}),
+      ...(actionMetrics.actionButton.justifyContent !== undefined
+        ? { justifyContent: actionMetrics.actionButton.justifyContent }
+        : {}),
       borderRadius: 6,
       borderWidth: 1,
       borderColor: colors.border,
@@ -221,7 +238,9 @@ export function SubagentTaskCard(props: PluginTimelineItemProps) {
   const trackedAgent = useTrackedSubagent(childAgentId, paseo);
 
   const colors = props.theme.colors;
-  const styles = useMemo(() => createSharedCardStyles(colors), [colors]);
+  const compact = props.layout.compact;
+  const canNavigate = canNavigateToSubagent(props.layout.platform, paseo);
+  const styles = useMemo(() => createSharedCardStyles(colors, compact), [colors, compact]);
 
   if (!parsed.success) return null;
   const data = parsed.data;
@@ -230,19 +249,9 @@ export function SubagentTaskCard(props: PluginTimelineItemProps) {
     ? colors.foregroundMuted
     : resolveToneColor(meta.statusMeta.tone, colors);
 
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`打开子 Agent ${meta.displayTitle}`}
-      style={[styles.card, { paddingVertical: 10, borderLeftColor: accentColor }]}
-      onPress={() => {
-        navigateToSubagent(props.layout.platform, paseo, {
-          serverId: props.host.id,
-          agentId: data.childAgentId,
-          workspaceId: meta.workspaceId,
-        });
-      }}
-    >
+  // 原因：复用同一卡片内容并在原生无导航能力时渲染不可点击 View，避免保留死按钮语义；业务背景：移动端 P0 修复；影响范围：SubagentTaskCard。
+  const cardBody = (
+    <>
       <View style={styles.headerRow}>
         <View style={styles.titleGroup}>
           <Icon name="GitBranch" size={14} color={accentColor} />
@@ -262,6 +271,31 @@ export function SubagentTaskCard(props: PluginTimelineItemProps) {
         tokenSummaryText={meta.tokenSummaryText}
         styles={styles}
       />
+    </>
+  );
+
+  if (!canNavigate) {
+    return (
+      <View style={[styles.card, { paddingVertical: 10, borderLeftColor: accentColor }]}>
+        {cardBody}
+      </View>
+    );
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`打开子 Agent ${meta.displayTitle}`}
+      style={[styles.card, { paddingVertical: 10, borderLeftColor: accentColor }]}
+      onPress={() => {
+        navigateToSubagent(props.layout.platform, paseo, {
+          serverId: props.host.id,
+          agentId: data.childAgentId,
+          workspaceId: meta.workspaceId,
+        });
+      }}
+    >
+      {cardBody}
     </Pressable>
   );
 }
@@ -279,7 +313,9 @@ export function SubagentResultCard(props: PluginTimelineItemProps) {
   const [expanded, setExpanded] = useState(false);
 
   const colors = props.theme.colors;
-  const styles = useMemo(() => createSharedCardStyles(colors), [colors]);
+  const compact = props.layout.compact;
+  const canNavigate = canNavigateToSubagent(props.layout.platform, paseo);
+  const styles = useMemo(() => createSharedCardStyles(colors, compact), [colors, compact]);
 
   if (!parsed.success) return null;
   const data = parsed.data;
@@ -289,6 +325,8 @@ export function SubagentResultCard(props: PluginTimelineItemProps) {
   const statusColor = isFailed ? colors.statusDanger : colors.statusSuccess;
   const statusIcon = isFailed ? "AlertCircle" : "CheckCircle2";
   const canToggleSummary = data.summary.length > 120 || data.summary.includes("\n");
+  // 原因：仅当至少存在一个可用操作按钮时渲染 actionsRow，避免原生端隐藏「打开子会话」后留下空行距；业务背景：移动端 P0 修复；影响范围：SubagentResultCard。
+  const showActionsRow = canNavigate || canToggleSummary;
 
   return (
     <View style={[styles.card, { paddingVertical: 11, borderLeftColor: statusColor }]}>
@@ -318,34 +356,38 @@ export function SubagentResultCard(props: PluginTimelineItemProps) {
         </Text>
       ) : null}
 
-      <View style={styles.actionsRow}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`打开子会话 ${meta.displayTitle}`}
-          style={styles.actionButton}
-          onPress={() => {
-            navigateToSubagent(props.layout.platform, paseo, {
-              serverId: props.host.id,
-              agentId: data.childAgentId,
-              workspaceId: meta.workspaceId,
-            });
-          }}
-        >
-          <Text style={styles.actionText}>打开子会话</Text>
-          <Icon name="ExternalLink" size={12} color={colors.accent} />
-        </Pressable>
+      {showActionsRow ? (
+        <View style={styles.actionsRow}>
+          {canNavigate ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`打开子会话 ${meta.displayTitle}`}
+              style={styles.actionButton}
+              onPress={() => {
+                navigateToSubagent(props.layout.platform, paseo, {
+                  serverId: props.host.id,
+                  agentId: data.childAgentId,
+                  workspaceId: meta.workspaceId,
+                });
+              }}
+            >
+              <Text style={styles.actionText}>打开子会话</Text>
+              <Icon name="ExternalLink" size={12} color={colors.accent} />
+            </Pressable>
+          ) : null}
 
-        {canToggleSummary ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={expanded ? "收起摘要" : "展开全部"}
-            style={styles.actionButton}
-            onPress={() => setExpanded((prev) => !prev)}
-          >
-            <Text style={styles.secondaryText}>{expanded ? "收起摘要" : "展开全部"}</Text>
-          </Pressable>
-        ) : null}
-      </View>
+          {canToggleSummary ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={expanded ? "收起摘要" : "展开全部"}
+              style={styles.actionButton}
+              onPress={() => setExpanded((prev) => !prev)}
+            >
+              <Text style={styles.secondaryText}>{expanded ? "收起摘要" : "展开全部"}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }
