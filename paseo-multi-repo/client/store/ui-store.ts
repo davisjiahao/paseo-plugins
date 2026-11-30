@@ -28,6 +28,7 @@ export interface UiStoreState {
   readonly diffWrapLines: boolean;
   /** 顶部工具栏与搜索区是否折叠（持久化保存，折叠后为会话列表腾出更多纵向空间）。 */
   readonly toolbarCollapsed: boolean;
+  readonly hostHeaderNavCollapsed: boolean; // 独立保存宿主顶部导航折叠偏好。
   // 决策 C：移除多余的 showEmptyWorkspaces 开关字段，空工作区规则由侧边栏模型固定收敛
 }
 
@@ -42,6 +43,7 @@ function createEmptyState(): UiStoreState {
     diffWrapLines: true,
     // 顶部工具栏默认展开，供用户按需收起（决策 C 已移除 showEmptyWorkspaces 开关）
     toolbarCollapsed: false,
+    hostHeaderNavCollapsed: false, // 首次使用仍显示宿主顶部导航。
   };
 }
 
@@ -85,6 +87,7 @@ function sanitizeState(raw: unknown): UiStoreState {
     diffWrapLines: typeof raw.diffWrapLines === "boolean" ? raw.diffWrapLines : true,
     // 兼容旧版 localStorage 快照：缺省字段安全回退默认值，旧快照若含冗余字段则自动忽略（决策 D）
     toolbarCollapsed: typeof raw.toolbarCollapsed === "boolean" ? raw.toolbarCollapsed : false,
+    hostHeaderNavCollapsed: raw.hostHeaderNavCollapsed === true, // 旧 v1 快照缺少该字段时保持展开。
   };
 }
 
@@ -302,6 +305,17 @@ export function setToolbarCollapsed(collapsed: boolean): void {
     };
   });
 }
+
+export function toggleHostHeaderNavCollapsed(): void { // 响应插件工具栏的一键收起或展开。
+  setHostHeaderNavCollapsed(!currentState.hostHeaderNavCollapsed); // 反转最新偏好并复用统一写入入口。
+} // 结束宿主导航状态切换。
+
+export function setHostHeaderNavCollapsed(collapsed: boolean): void { // 显式设置宿主导航偏好。
+  updateState((prev) => { // 沿用 v1 快照持久化和状态订阅。
+    if (prev.hostHeaderNavCollapsed === collapsed) return prev; // 相同值无需再次写入或通知。
+    return { ...prev, hostHeaderNavCollapsed: collapsed }; // 保留其余插件偏好。
+  }); // 完成状态提交。
+} // 结束宿主导航状态设置。
 
 // 决策 C：已移除 toggleShowEmptyWorkspaces / setShowEmptyWorkspaces，保持 UI Store 最小够用
 
