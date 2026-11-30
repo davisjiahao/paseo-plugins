@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isSafePathSegment } from "../shared/schema";
@@ -294,4 +295,138 @@ export function resolveSafeWorktreeDir(rootDir: string, alias: string): string {
     throw new Error(`安全校验失败：子仓路径 "${target}" 超出工作区根目录 "${base}"`);
   }
   return target;
+}
+
+const MAX_RESOLVE_GIT_PROJECT_DIRS = 100; // 单次批量探测上限，防止异常大列表拖慢服务端
+const GIT_PROJECT_RESOLVE_TIMEOUT_MS = 3_000; // 短超时兜底，避免慢盘/网络挂载阻塞侧边栏
+const GIT_PROJECT_CACHE_TTL_MS = 30_000; // 进程内 30s TTL 缓存，减少重复子进程开销
+const GIT_PROJECT_MAX_CACHE_SIZE = 500; // 限制进程内缓存条目上限，防止长驻内存无限增长
+
+export interface ResolvedGitProject {
+  readonly commonDir: string;
+  readonly repoName: string;
+}
+
+interface GitProjectCacheEntry {
+  readonly value: ResolvedGitProject | null;
+  readonly expiresAt: number;
+}
+
+const gitProjectCache = new Map<string, GitProjectCacheEntry>();
+
+/**
+ * 从 `git rev-parse --path-format=absolute --git-common-dir` 输出提取真实仓库展示名：
+ * - 去尾斜杠后若以 `/.git` 结尾，取其父目录 basename（如 `/path/insurance-mcp-server/.git` -> `insurance-mcp-server`）；
+ * - 若裸仓以 `.git` 结尾，去掉 `.git` 后缀取 basename（如 `/repos/foo.git` -> `foo`）；
+ * - 其余情况直接取 basename。
+ * 原因：Paseo 对 worktree 工作区可能只暴露随机 hash 名，需通过 commonDir 还原真实项目名。
+ * 业务背景：统一侧边栏“按项目分组”需要以真实 git 仓库名归并同一仓库的多个 worktree。
+ * 影响范围：`resolveGitProjects` 服务端响应构造及同名纯函数单元测试。
+ */
+export function parseGitCommonDirRepoName(commonDir: string): string | null {
+  const normalized = commonDir.trim().replace(/\\/g, "/").replace(/\/+$/, ""); // 统一斜杠并去除尾斜杠
+  if (!normalized || normalized === "/" || normalized === ".git" || normalized === "/.git") {
+    return null; // 空串或根目录无效结果直接返回 null
+  }
+  if (normalized.endsWith("/.git")) {
+    const parent = normalized.slice(0, -5); // 剥离 `/.git` 后取主仓/工作树父目录名
+    const base = path.posix.basename(parent);
+    return base || null;
+  }
+  if (normalized.endsWith(".git")) {
+    const baseWithExt = path.posix.basename(normalized); // 裸仓目录以 `.git` 结尾时剥离后缀
+    const base = baseWithExt.slice(0, -4);
+    return base || null;
+  }
+  const base = path.posix.basename(normalized); // 其余自定义 gitdir 取末级目录名
+  return base || null;
+}
+
+/** 清空进程内 git 项目归属缓存（仅供单测隔离使用）。 */
+export function clearGitProjectCacheForTest(): void {
+  gitProjectCache.clear();
+}
+
+async function resolveSingleGitProject(dir: string): Promise<ResolvedGitProject | null> {
+  const now = Date.now();
+  const cached = gitProjectCache.get(dir);
+  if (cached && now < cached.expiresAt) {
+    return cached.value; // 命中 30s TTL 缓存直接返回
+  }
+
+  const writeCache = (value: ResolvedGitProject | null): ResolvedGitProject | null => {
+    if (gitProjectCache.size >= GIT_PROJECT_MAX_CACHE_SIZE) {
+      gitProjectCache.clear(); // 超出容量上限时整体重置，避免 OOM
+    }
+    gitProjectCache.set(dir, {
+      value,
+      expiresAt: Date.now() + GIT_PROJECT_CACHE_TTL_MS,
+    });
+    return value;
+  };
+
+  try {
+    const resolvedDir = path.resolve(dir);
+    if (resolvedDir === path.parse(resolvedDir).root) {
+      return writeCache(null); // 严禁对文件系统根目录执行 git 探测
+    }
+    const stat = await fs.stat(resolvedDir);
+    if (!stat.isDirectory()) {
+      return writeCache(null); // 非目录路径不触发子进程
+    }
+
+    const stdout = await runGit(
+      resolvedDir,
+      ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+      { timeoutMs: GIT_PROJECT_RESOLVE_TIMEOUT_MS },
+    );
+    const trimmedCommonDir = stdout.trim().replace(/[\\/]+$/, "");
+    if (!trimmedCommonDir) {
+      return writeCache(null);
+    }
+    const repoName = parseGitCommonDirRepoName(trimmedCommonDir);
+    if (!repoName) {
+      return writeCache(null);
+    }
+    return writeCache({
+      commonDir: trimmedCommonDir,
+      repoName,
+    });
+  } catch {
+    // 非 git 目录、目录不存在或超时均静默回退 null 并短暂缓存，不阻塞侧边栏
+    return writeCache(null);
+  }
+}
+
+/**
+ * 批量解析多个工作区目录所属的真实 Git 仓库信息（去重并限制上限 100，复用 concurrency=4 并发池）。
+ * 原因：前端按主机批量上报单仓工作区目录，由服务端一次返回 `commonDir` 与 `repoName` 映射。
+ * 业务背景：支持跨独立 `projectId` 的 worktree 合并归属同一真实仓库分组。
+ * 影响范围：`multi_repo.resolve_git_projects` RPC 处理函数。
+ */
+export async function resolveGitProjects(
+  dirs: readonly string[],
+): Promise<{ projects: Record<string, ResolvedGitProject | null> }> {
+  const uniqueDirs: string[] = [];
+  const seen = new Set<string>();
+  for (const rawDir of dirs) {
+    const dir = rawDir.trim();
+    if (!dir || seen.has(dir)) continue; // 忽略空目录并去重
+    seen.add(dir);
+    uniqueDirs.push(dir);
+    if (uniqueDirs.length >= MAX_RESOLVE_GIT_PROJECT_DIRS) {
+      break; // 截断至上限 100 条，防止过载
+    }
+  }
+
+  const resolvedList = await mapWithConcurrency(uniqueDirs, 4, async (dir) => {
+    const info = await resolveSingleGitProject(dir);
+    return [dir, info] as const;
+  });
+
+  const projects: Record<string, ResolvedGitProject | null> = {};
+  for (const [dir, info] of resolvedList) {
+    projects[dir] = info;
+  }
+  return { projects };
 }
