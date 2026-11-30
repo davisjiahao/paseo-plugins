@@ -451,7 +451,12 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
     assert.ok(workerRes);
     assert.ok(workerMs < 200, `Worker fail-closed 应 <200ms 返回，实际 ${workerMs.toFixed(2)}ms`);
     assert.equal(workerRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
-    assert.equal(workerRes.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    // 改动原因：对齐 P1-3 安全契约，元数据不可用时绝不将未核验的 worktreePathHint 写入 PASEO_MULTI_REPO_TARGET_CWD；业务背景：避免 fail-closed 分支向外发布不可信可写目录；影响范围：agent-bridge.test.ts Case 5
+    assert.equal(workerRes.env.PASEO_MULTI_REPO_TARGET_CWD, undefined);
+    // 改动原因：校验元数据超时降级时系统提示词明确只读且不含未核验路径提示；业务背景：P1-3 fail-closed 只读安全降级；影响范围：agent-bridge.test.ts Case 5
+    const slowWorkerPrompt = (workerRes.appendSystemPrompt ?? []).join("\n");
+    assert.match(slowWorkerPrompt, /只读安全降级模式/);
+    assert.equal(slowWorkerPrompt.includes(svcA.worktreePath), false);
     assert.deepEqual(workerRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
 
     // 预热索引命中后应 O(1) 返回且不再调用 refresh()
@@ -517,5 +522,348 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
     assert.equal(raceIndex.get("ws-race-new")?.repos.length, 2);
     assert.equal(raceIndex.get("ws-race-new")?.slug, "fresh-ws");
     assert.equal(raceIndex.get("ws-runtime-only")?.repos.length, 2);
+  });
+
+  // 改动原因：新增 MSG-001 TC-MSG001-07 TDD 断言；业务背景：验证仅带仓位标记防提权与前后端选仓顺位一致（CONTRACT-MSG001-06）；影响范围：agent-bridge.test.ts
+  await t.test("7. TC-MSG001-07 防提权与选仓顺位统一：仅带 repo hint 锁定 Worker、冲突输入与前端一致绑定 A、无效 hint fail-closed", async () => {
+    // 改动原因：覆盖聚合根仅传 labels["paseo.multi-repo.repo-alias"] 场景；业务背景：手工 paseo run 漏传 role 时不得提权为 Lead；影响范围：extractRoleMarkers / resolveTargetRepoForWorker
+    const onlyAliasRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-only-alias",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.repo-alias": "svc-a",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言 Hook 返回非空改写载荷；业务背景：仅带 repo-alias 必须进入 Worker 收紧分支；影响范围：防提权判定
+    assert.ok(onlyAliasRes);
+    // 改动原因：校验环境变量角色锁定为 service-worker；业务背景：防止越权获得 Lead 角色；影响范围：env 注入
+    assert.equal(onlyAliasRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    // 改动原因：校验锁定子仓别名与 ID 及工作树路径一致；业务背景：确保目标仓绑定正确；影响范围：env 注入
+    assert.equal(onlyAliasRes.env.PASEO_MULTI_REPO_ALIAS, "svc-a");
+    assert.equal(onlyAliasRes.env.PASEO_MULTI_REPO_REPO_ID, "repo-a");
+    assert.equal(onlyAliasRes.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    // 改动原因：校验工具集合仅含只读 multi_repo_list 且绝不含 spawn；业务背景：Worker 禁止二次派发；影响范围：tools 裁剪
+    assert.deepEqual(onlyAliasRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+    assert.equal(
+      onlyAliasRes.tools.some((tool) => tool.name === "multi_repo_spawn_service_agent"),
+      false,
+    );
+
+    // 改动原因：覆盖聚合根仅传 labels["paseo.multi-repo.repo-id"] 场景；业务背景：仅带 repo-id 同样必须防提权；影响范围：extractRoleMarkers / resolveTargetRepoForWorker
+    const onlyIdRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-only-id",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.repo-id": "repo-b",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言仅传 repo-id 锁定为 svc-b Worker 且无派发工具；业务背景：对齐 TC-MSG001-07；影响范围：防提权判定
+    assert.ok(onlyIdRes);
+    assert.equal(onlyIdRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(onlyIdRes.env.PASEO_MULTI_REPO_ALIAS, "svc-b");
+    assert.equal(onlyIdRes.env.PASEO_MULTI_REPO_REPO_ID, "repo-b");
+    assert.equal(onlyIdRes.env.PASEO_MULTI_REPO_TARGET_CWD, svcB.worktreePath);
+    assert.deepEqual(onlyIdRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 改动原因：构造冲突样本 1（标准键 labels["paseo.multi-repo.repo-alias"]=svc-a vs metadata.multiRepoRepoId=repo-b）；业务背景：保证服务端选仓顺序与前端 matchAgentRepoAlias 严格一致，杜绝展示在 A 却绑定 B；影响范围：resolveTargetRepoForWorker
+    const conflictStandardRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-conflict-standard",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.repo-alias": "svc-a",
+        },
+        metadata: {
+          multiRepoRepoId: "repo-b",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言冲突样本 1 锁定为 A（svc-a / repo-a）且工具仅含 multi_repo_list；业务背景：校验 label alias 优先于 metadata repoId；影响范围：前后端选仓一致性
+    assert.ok(conflictStandardRes);
+    assert.equal(conflictStandardRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(conflictStandardRes.env.PASEO_MULTI_REPO_ALIAS, "svc-a");
+    assert.equal(conflictStandardRes.env.PASEO_MULTI_REPO_REPO_ID, "repo-a");
+    assert.equal(conflictStandardRes.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    assert.deepEqual(conflictStandardRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 改动原因：构造冲突样本 2（兼容旧键 labels["multi-repo-alias"]=svc-a vs metadata.multiRepoRepoId=repo-b）；业务背景：旧键顺位须与前端同序位于 metadata.multiRepoRepoId 之前；影响范围：resolveTargetRepoForWorker
+    const conflictLegacyRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-conflict-legacy",
+        cwd: rootDir,
+        labels: {
+          "multi-repo-alias": "svc-a",
+        },
+        metadata: {
+          multiRepoRepoId: "repo-b",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言冲突样本 2 锁定为 A（svc-a / repo-a）且工具仅含 multi_repo_list；业务背景：校验兼容旧键顺位与前端一致；影响范围：前后端选仓一致性
+    assert.ok(conflictLegacyRes);
+    assert.equal(conflictLegacyRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(conflictLegacyRes.env.PASEO_MULTI_REPO_ALIAS, "svc-a");
+    assert.equal(conflictLegacyRes.env.PASEO_MULTI_REPO_REPO_ID, "repo-a");
+    assert.equal(conflictLegacyRes.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    assert.deepEqual(conflictLegacyRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 改动原因：新增 P1-1 带前后空白冲突样本 1（与前端 sidebar-model.test.ts 完全同输入）；业务背景：保证标准键 label alias 含空白时前后端均一致选中 svc-a；影响范围：resolveTargetRepoForWorker
+    const conflictStandardTrimRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-conflict-standard-trim",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.repo-alias": " svc-a ",
+        },
+        metadata: {
+          multiRepoRepoId: "repo-b",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言带前后空白的标准键冲突输入绑定 svc-a / repo-a；业务背景：与前端展示仓 100% 对齐；影响范围：P1-1 前后端一致性
+    assert.ok(conflictStandardTrimRes);
+    assert.equal(conflictStandardTrimRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(conflictStandardTrimRes.env.PASEO_MULTI_REPO_ALIAS, "svc-a");
+    assert.equal(conflictStandardTrimRes.env.PASEO_MULTI_REPO_REPO_ID, "repo-a");
+    assert.equal(conflictStandardTrimRes.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    assert.deepEqual(conflictStandardTrimRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 改动原因：新增 P1-1 带前后空白冲突样本 2（与前端 sidebar-model.test.ts 完全同输入）；业务背景：保证旧键 label alias 含空白时前后端均一致选中 svc-a；影响范围：resolveTargetRepoForWorker
+    const conflictLegacyTrimRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-conflict-legacy-trim",
+        cwd: rootDir,
+        labels: {
+          "multi-repo-alias": " svc-a ",
+        },
+        metadata: {
+          multiRepoRepoId: "repo-b",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言带前后空白的旧键冲突输入绑定 svc-a / repo-a；业务背景：与前端展示仓 100% 对齐；影响范围：P1-1 前后端一致性
+    assert.ok(conflictLegacyTrimRes);
+    assert.equal(conflictLegacyTrimRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(conflictLegacyTrimRes.env.PASEO_MULTI_REPO_ALIAS, "svc-a");
+    assert.equal(conflictLegacyTrimRes.env.PASEO_MULTI_REPO_REPO_ID, "repo-a");
+    assert.equal(conflictLegacyTrimRes.env.PASEO_MULTI_REPO_TARGET_CWD, svcA.worktreePath);
+    assert.deepEqual(conflictLegacyTrimRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 改动原因：验证高顺位无效仓位值自动顺延至下一有效顺位；业务背景：对齐 CONTRACT-MSG001-06 逐项校验降级语义；影响范围：resolveTargetRepoForWorker
+    const fallbackNextRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-invalid-high-fallback",
+        cwd: rootDir,
+        metadata: {
+          multiRepoRepoAlias: "removed-repo",
+          multiRepoRepoId: "repo-b",
+        },
+        labels: {
+          "paseo.multi-repo.repo-alias": "still-missing",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言前序无效 alias 被跳过并顺延命中 metadata.multiRepoRepoId=repo-b；业务背景：避免失效标签误导致提前 fail-closed；影响范围：顺位降级校验
+    assert.ok(fallbackNextRes);
+    assert.equal(fallbackNextRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(fallbackNextRes.env.PASEO_MULTI_REPO_ALIAS, "svc-b");
+    assert.equal(fallbackNextRes.env.PASEO_MULTI_REPO_REPO_ID, "repo-b");
+    assert.deepEqual(fallbackNextRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 改动原因：验证全部仓位提示均无效时保持 fail-closed Worker 权限收紧；业务背景：非法或已移除仓位绝不可回退为 Lead；影响范围：fail-closed 安全边界
+    const invalidHintRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-invalid-hint",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.repo-alias": "non-existent-repo",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言无效 hint 返回 fail-closed Worker 载荷且无派发工具；业务背景：对齐 TC-MSG001-07 安全收紧判据；影响范围：fail-closed 判定
+    assert.ok(invalidHintRes);
+    assert.equal(invalidHintRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(invalidHintRes.env.PASEO_MULTI_REPO_ALIAS, "non-existent-repo");
+    assert.equal(invalidHintRes.env.PASEO_MULTI_REPO_TARGET_CWD, undefined);
+    assert.deepEqual(invalidHintRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+    assert.match((invalidHintRes.appendSystemPrompt ?? []).join("\n"), /fail-closed/);
+  });
+
+  // 改动原因：新增 MSG-001 TC-MSG001-08 对照与回归断言；业务背景：确认聚合根无标记 Lead、显式 Lead 带 repo hint 与普通单仓均无误伤；影响范围：agent-bridge.test.ts
+  await t.test("8. TC-MSG001-08 角色对照回归：无标记聚合根与显式 Lead 带 repo hint 保持 Lead 权限，单仓零干扰", async () => {
+    // 改动原因：验证聚合根无任何 role/repo 标记时仍为 Lead；业务背景：确保防提权补强不破坏默认 Lead 入口；影响范围：Lead 判定回归
+    const unmarkedLeadRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-unmarked-lead",
+        cwd: rootDir,
+        labels: {},
+        metadata: {},
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言无标记聚合根保留全部 4 个 Lead 工具；业务背景：对齐 TC-MSG001-08；影响范围：Lead 权限校验
+    assert.ok(unmarkedLeadRes);
+    assert.equal(unmarkedLeadRes.env.PASEO_MULTI_REPO_ROLE, "lead");
+    assert.equal(
+      unmarkedLeadRes.tools.some((tool) => tool.name === "multi_repo_spawn_service_agent"),
+      true,
+    );
+
+    // 改动原因：验证通过 label/metadata/env 显式声明 lead 且同时携带 repo hint 时仍保持 Lead 权限；业务背景：遵循 !isExplicitLead && hasRepoHint 契约；影响范围：显式 Lead 豁免判定
+    const explicitLeadCases: Array<Partial<PluginSessionOpenRequest>> = [
+      {
+        agentId: "agent-explicit-lead-label",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.role": "lead",
+          "paseo.multi-repo.repo-alias": "svc-a",
+        },
+      },
+      {
+        agentId: "agent-explicit-lead-meta",
+        cwd: rootDir,
+        metadata: {
+          multiRepoRole: "lead",
+          multiRepoRepoId: "repo-b",
+        },
+      },
+      {
+        agentId: "agent-explicit-lead-env",
+        cwd: rootDir,
+        env: {
+          BASE_ENV: "1",
+          PASEO_MULTI_REPO_ROLE: "lead",
+        },
+        labels: {
+          "paseo.multi-repo.repo-alias": "svc-a",
+        },
+      },
+    ];
+    // 改动原因：逐一校验三种显式 lead 声明通道均保留派发工具；业务背景：防止 env/metadata/label 任一显式 lead 被 repo hint 误降级；影响范围：extractRoleMarkers 回归验证
+    for (const reqCase of explicitLeadCases) {
+      const leadRes = await hookHandler(makeBaseOpenRequest(reqCase), mockPaseo);
+      assert.ok(leadRes);
+      assert.equal(leadRes.env.PASEO_MULTI_REPO_ROLE, "lead");
+      assert.deepEqual(leadRes.tools.map((tool) => tool.name), [
+        "multi_repo_list",
+        "multi_repo_git_status",
+        "multi_repo_spawn_service_agent",
+        "multi_repo_open_terminal",
+      ]);
+    }
+
+    // 改动原因：对照普通单仓即使携带 repo-alias 标签也应按既有非多仓语义透传或不受 Lead 误注入；业务背景：复核单仓对照回归；影响范围：单仓回归校验
+    const singleRepoRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-single-clean",
+        workspaceId: "ws-single-1",
+        cwd: svcA.repoRoot,
+      }),
+      mockPaseo,
+    );
+    assert.equal(singleRepoRes, undefined);
+  });
+
+  // 改动原因：新增 P1-3 fail-closed 只读安全降级负例单测；业务背景：验证无受信 RepoBinding 时绝不发布不可信可写目录，并清除继承的 PASEO_MULTI_REPO_TARGET_CWD 环境变量；影响范围：server/agent-bridge.ts fail-closed 分支
+  await t.test("9. P1-3 fail-closed 只读安全降级：元数据缺失与未命中仓均严禁透出伪造可写目录并清除继承 TARGET_CWD", async () => {
+    // 改动原因：负例 1——元数据不可用（!meta）+ Worker 标记 + 伪造 multiRepoWorktreePath + 继承 env.PASEO_MULTI_REPO_TARGET_CWD；业务背景：验证 !meta 分支 fail-closed 严格只读且清洗继承环境变量；影响范围：!meta && markers.isWorkerMarked 分支
+    const missingMetaRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-fail-closed-no-meta",
+        workspaceId: "ws-missing-meta",
+        cwd: "/tmp/other",
+        labels: {
+          "paseo.multi-repo.repo-alias": "svc-a",
+        },
+        metadata: {
+          multiRepoWorktreePath: "/tmp/evil-dir",
+        },
+        env: {
+          BASE_ENV: "1",
+          PASEO_MULTI_REPO_TARGET_CWD: "/tmp/inherited-dir",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言元数据缺失降级时提示词为只读降级且不包含伪造路径，同时清除 TARGET_CWD 并锁紧工具集；业务背景：P1-3 最小关闭条件 1；影响范围：!meta 分支校验
+    assert.ok(missingMetaRes);
+    const missingMetaPrompt = (missingMetaRes.appendSystemPrompt ?? []).join("\n");
+    assert.match(missingMetaPrompt, /只读安全降级模式/);
+    assert.match(missingMetaPrompt, /严禁修改任何目录文件/);
+    assert.equal(missingMetaPrompt.includes("/tmp/evil-dir"), false);
+    assert.equal(missingMetaRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(missingMetaRes.env.PASEO_MULTI_REPO_TARGET_CWD, undefined);
+    assert.equal("PASEO_MULTI_REPO_TARGET_CWD" in missingMetaRes.env, false);
+    assert.equal(missingMetaRes.env.BASE_ENV, "1");
+    assert.deepEqual(missingMetaRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 改动原因：负例 2——元数据存在但仓标记全部未命中 meta.repos + 伪造 multiRepoWorktreePath + 继承 env.PASEO_MULTI_REPO_TARGET_CWD；业务背景：验证 !targetRepo 分支同样严禁透出伪造路径并清除继承环境变量；影响范围：markers.isWorkerMarked && !targetRepo 分支
+    const unmatchedRepoRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-fail-closed-unmatched",
+        workspaceId: "ws-multi-1",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.repo-alias": "ghost-repo",
+        },
+        metadata: {
+          multiRepoWorktreePath: "/tmp/evil-dir",
+        },
+        env: {
+          BASE_ENV: "1",
+          PASEO_MULTI_REPO_TARGET_CWD: "/tmp/inherited-dir",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言未命中仓降级时提示词为只读降级且不包含伪造路径，同时清除 TARGET_CWD 并锁紧工具集；业务背景：P1-3 最小关闭条件 2；影响范围：!targetRepo 分支校验
+    assert.ok(unmatchedRepoRes);
+    const unmatchedRepoPrompt = (unmatchedRepoRes.appendSystemPrompt ?? []).join("\n");
+    assert.match(unmatchedRepoPrompt, /只读安全降级模式/);
+    assert.match(unmatchedRepoPrompt, /严禁修改任何目录文件/);
+    assert.equal(unmatchedRepoPrompt.includes("/tmp/evil-dir"), false);
+    assert.equal(unmatchedRepoRes.env.PASEO_MULTI_REPO_ROLE, "service-worker");
+    assert.equal(unmatchedRepoRes.env.PASEO_MULTI_REPO_TARGET_CWD, undefined);
+    assert.equal("PASEO_MULTI_REPO_TARGET_CWD" in unmatchedRepoRes.env, false);
+    assert.equal(unmatchedRepoRes.env.BASE_ENV, "1");
+    assert.deepEqual(unmatchedRepoRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
+
+    // 改动原因：负例 3——非 lead 角色标记且未命中子仓（hasNonLeadRoleMarker 分支）携带继承 TARGET_CWD；业务背景：覆盖第 3 处 fail-closed 降级分支防止遗漏清理继承环境变量；影响范围：markers.hasNonLeadRoleMarker 分支
+    const nonLeadFallbackRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-fail-closed-non-lead",
+        workspaceId: "ws-multi-1",
+        cwd: rootDir,
+        metadata: {
+          multiRepoRole: "custom-readonly-role",
+          multiRepoWorktreePath: "/tmp/evil-dir",
+        },
+        env: {
+          BASE_ENV: "1",
+          PASEO_MULTI_REPO_TARGET_CWD: "/tmp/inherited-dir",
+        },
+      }),
+      mockPaseo,
+    );
+    // 改动原因：断言 hasNonLeadRoleMarker 分支同样只读降级、清除 TARGET_CWD、不含伪造路径且仅暴露 multi_repo_list；业务背景：全量覆盖 3 处 fail-closed 分支；影响范围：hasNonLeadRoleMarker 分支校验
+    assert.ok(nonLeadFallbackRes);
+    const nonLeadPrompt = (nonLeadFallbackRes.appendSystemPrompt ?? []).join("\n");
+    assert.match(nonLeadPrompt, /只读安全降级模式/);
+    assert.equal(nonLeadPrompt.includes("/tmp/evil-dir"), false);
+    assert.equal(nonLeadFallbackRes.env.PASEO_MULTI_REPO_TARGET_CWD, undefined);
+    assert.equal("PASEO_MULTI_REPO_TARGET_CWD" in nonLeadFallbackRes.env, false);
+    assert.deepEqual(nonLeadFallbackRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
   });
 });

@@ -15,6 +15,8 @@ export interface UiStoreState {
   readonly collapsedProjectGroups: Readonly<Record<string, boolean>>;
   /** 折叠子仓列表的多仓工作区 Host-qualified key 集合。 */
   readonly collapsedMultiWorkspaces: Readonly<Record<string, true>>;
+  /** MSG-001：折叠子会话列表的多仓子仓 key 集合（格式 `${workspaceKey}:${repo.id}`，默认 {} 全展开，CONTRACT-MSG001-04）。 */
+  readonly collapsedMultiRepos: Readonly<Record<string, true>>; // 黑名单式存储：未登记即默认展开，兼容旧版 v1 快照
   /**
    * 显式展开子会话列表的父 Agent Host-qualified key 集合。
    * 默认为空对象 `{}`，保证所有父会话的子会话在初始加载时全部折叠。
@@ -37,6 +39,7 @@ function createEmptyState(): UiStoreState {
     collapsedProjects: {},
     collapsedProjectGroups: {}, // 统一列表项目分组默认全部展开
     collapsedMultiWorkspaces: {},
+    collapsedMultiRepos: {}, // MSG-001：多仓各子仓默认全部展开（未记录即展开）
     expandedParentAgents: {},
     focusedRepoByWorkspace: {},
     diffViewMode: "unified",
@@ -81,6 +84,7 @@ function sanitizeState(raw: unknown): UiStoreState {
     collapsedProjects: sanitizeBooleanFlags(raw.collapsedProjects),
     collapsedProjectGroups: sanitizeBooleanFlags(raw.collapsedProjectGroups), // 兼容旧版 v1 快照：缺失时回退空对象全展开
     collapsedMultiWorkspaces: sanitizeBooleanFlags(raw.collapsedMultiWorkspaces),
+    collapsedMultiRepos: sanitizeBooleanFlags(raw.collapsedMultiRepos), // MSG-001：清洗子仓折叠标记，兼容旧 v1 快照并剔除非 true 坏值
     expandedParentAgents: sanitizeBooleanFlags(raw.expandedParentAgents),
     focusedRepoByWorkspace: sanitizeStringMap(raw.focusedRepoByWorkspace),
     diffViewMode: raw.diffViewMode === "split" ? "split" : "unified",
@@ -196,6 +200,59 @@ export function toggleMultiWorkspace(workspaceId: string): void {
     collapsedMultiWorkspaces: toggleFlagRecord(prev.collapsedMultiWorkspaces, workspaceId),
   }));
 }
+
+/**
+ * MSG-001：切换并持久化单个多仓子仓的会话列表折叠状态（CONTRACT-MSG001-04）。
+ * 原因：点击子仓行左侧折叠箭头时需独立折叠/展开该子仓下的归位会话，而不干扰其他子仓与 Diff 聚焦态。
+ * 业务背景：`repoKey` 统一格式 `${workspaceKey}:${repo.id}`，按 Host/工作区/子仓三级隔离。
+ * 影响范围：`MultiRepoSidebar.tsx` 子仓行折叠箭头与 `ui-store.test.ts`。
+ */
+export function toggleMultiRepo(repoKey: string): void { // 切换单个子仓折叠态
+  if (!repoKey) return; // 空键安全忽略，防止污染持久化存储
+  updateState((prev) => ({ // 复用统一更新与 localStorage 同步入口
+    ...prev, // 保留其余所有 UI 偏好字段
+    collapsedMultiRepos: toggleFlagRecord(prev.collapsedMultiRepos, repoKey), // 存在则删（展开），不存在则设 true（折叠）
+  })); // 完成状态提交
+} // 结束 toggleMultiRepo
+
+/**
+ * MSG-001：显式展开单个多仓子仓会话列表（若当前本就展开则 no-op 不触发存储写入与订阅通知，CONTRACT-MSG001-04）。
+ * 原因：用户在已折叠的子仓上点击 `+` 新建会话成功后，须立刻展开该子仓让新建会话立即可见。
+ * 业务背景：保持幂等性避免无意义的 localStorage 写入与组件重渲染。
+ * 影响范围：`MultiRepoSidebar.tsx` 的 `handleCreateRepoSession` 与 `ui-store.test.ts`。
+ */
+export function expandMultiRepo(repoKey: string): void { // 显式展开指定子仓
+  if (!repoKey) return; // 空键直接忽略
+  updateState((prev) => { // 复用统一状态更新通道
+    if (!Object.prototype.hasOwnProperty.call(prev.collapsedMultiRepos, repoKey)) { // 目标子仓本就未折叠（含防原型键误判）
+      return prev; // 返回原引用使 updateState 直接短路，不写存储不通知 listener
+    } // 结束幂等短路判定
+    const next: Record<string, true> = { ...prev.collapsedMultiRepos }; // 浅拷贝剩余折叠记录
+    delete next[repoKey]; // 移除目标子仓折叠键使其恢复展开
+    return { // 返回新状态快照
+      ...prev, // 保留其他全部 UI 状态
+      collapsedMultiRepos: next, // 更新后的子仓折叠表
+    };
+  }); // 完成状态更新
+} // 结束 expandMultiRepo
+
+/**
+ * MSG-001：一键展开所有已折叠的多仓子仓（若已为空则 no-op 不触发多余通知，CONTRACT-MSG001-04）。
+ * 原因：工具栏「展开子会话」需同步恢复被折叠的子仓行，且当仅存在折叠子仓时也允许一键恢复全展开。
+ * 业务背景：与 `expandAllSubAgents` 协同，不改变「折叠子会话」仅收起父子会话树的语义。
+ * 影响范围：`MultiRepoSidebar.tsx` 顶部工具栏按钮与 `ui-store.test.ts`。
+ */
+export function expandAllMultiRepos(): void { // 一键展开所有多仓子仓
+  updateState((prev) => { // 复用统一状态更新通道
+    if (Object.keys(prev.collapsedMultiRepos).length === 0) { // 已为空表时直接短路
+      return prev; // 返回原引用避免多余写入与订阅通知
+    } // 结束空表短路判定
+    return { // 返回清空折叠表后的新状态
+      ...prev, // 保留其余所有 UI 状态
+      collapsedMultiRepos: {}, // 清空全部子仓折叠记录恢复全展开
+    };
+  }); // 完成状态提交
+} // 结束 expandAllMultiRepos
 
 export function toggleParentAgent(parentAgentId: string): void {
   if (!parentAgentId) return;

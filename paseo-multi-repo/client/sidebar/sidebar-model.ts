@@ -122,7 +122,46 @@ export interface AgentTreeNode<A extends AgentLike = AgentLike> {
   readonly descendantCount: number;
   /** 后代子会话中处于 running 或 initializing 状态的数量（包含跨层孙会话）。 */
   readonly runningDescendantCount: number;
+  /** MSG-001：被唯一归位至各子仓下展示的后代子会话总数（仅多仓聚合树节点可能 >0）。 */
+  readonly delegatedRepoDescendantCount?: number; // 聚合区祖先感知已归位子仓后代总数，影响副文案展示
+  /** MSG-001：被唯一归位至各子仓下且处于活跃运行态的后代子会话数。 */
+  readonly delegatedRepoRunningCount?: number; // 聚合区祖先感知已归位子仓运行态数量，影响副文案与运行态配色
 }
+
+/**
+ * MSG-001：多仓工作区中单个子仓的会话分组视图（CONTRACT-MSG001-02）。
+ * 原因：侧边栏需将归属到子仓的会话唯一归位并挂在对应子仓项下方渲染独立会话树。
+ * 业务背景：解决原多仓侧边栏仅把所有会话堆在聚合工作区顶层、子仓项下无归属会话的问题。
+ * 影响范围：`partitionMultiRepoAgents`、`UnifiedWorkspaceEntry` 与 `MultiRepoSidebar`。
+ */
+export interface MultiRepoSessionGroup<A extends AgentLike = AgentLike> { // 单子仓归位会话分组结构
+  readonly repo: RepoBinding; // 对应子仓元数据绑定（保持 meta.repos 原始顺序）
+  readonly agents: readonly A[]; // 唯一归位到该子仓的会话列表
+  readonly agentForest: readonly AgentTreeNode<A>[]; // 在该子仓桶内独立构建的父子会话森林
+} // 结束 MultiRepoSessionGroup
+
+/**
+ * MSG-001：多仓工作区会话唯一归位分区结果（CONTRACT-MSG001-02）。
+ * 原因：将聚合区会话与各子仓归位会话互斥拆分，保证每个会话在侧边栏有且仅有一处落点。
+ * 业务背景：供 `buildUnifiedSidebarModel` 生成多仓上下分区，并向聚合区祖先回填归位后代计数。
+ * 影响范围：`partitionMultiRepoAgents` 返回值与单测。
+ */
+export interface MultiRepoAgentPartition<A extends AgentLike = AgentLike> { // 多仓会话互斥分区结构
+  readonly unassignedAgents: readonly A[]; // 留在聚合工作区上半区的跨仓/未归位会话列表
+  readonly unassignedForest: readonly AgentTreeNode<A>[]; // 聚合区会话森林（祖先节点携带 delegatedRepo 计数）
+  readonly repoGroups: readonly MultiRepoSessionGroup<A>[]; // 按 meta.repos 顺序排列的各子仓会话分组
+} // 结束 MultiRepoAgentPartition
+
+/**
+ * MSG-001：搜索命中时的侧边栏临时展开目标集合（CONTRACT-MSG001-05）。
+ * 原因：搜索命中折叠中的子仓或其内部深层子会话时，需在渲染期临时展开且绝不污染 `ui-store`。
+ * 业务背景：供 T3 UI 渲染期与 T1 纯函数单测复用，保证三层折叠搜索与清空恢复一致。
+ * 影响范围：`collectSearchExpandedKeys` 与 `MultiRepoSidebar`。
+ */
+export interface SearchTempExpansionResult { // 搜索临时展开计算结果
+  readonly repoIds: ReadonlySet<string>; // 搜索命中需要临时展开的子仓 ID 集合
+  readonly parentAgentKeys: ReadonlySet<string>; // 搜索命中需要临时展开的祖先父会话 Host-scoped key 集合
+} // 结束 SearchTempExpansionResult
 
 function lookupMultiMeta(
   multiRepoMap: ReadonlyMap<string, MultiRepoMeta> | Readonly<Record<string, MultiRepoMeta>>,
@@ -211,39 +250,53 @@ function resolveParentAgentId(agent: AgentLike): string | null {
 type AgentScopedKey = string;
 
 /**
+ * 构造同 Host 无环父子边映射（`selfKey -> parentKey`），自动剔除跨 Host、缺失父节点、自环与互环。
+ * 原因：`buildAgentForest` 与 `partitionMultiRepoAgents` 需严格共享同一无环父边规则，避免父链继承与树构建分叉。
+ * 业务背景：防跨 Host 同裸 ID 串扰及循环父指针导致的死循环（RISK-MSG001-03）。
+ * 影响范围：`buildAgentForest` 与 `partitionMultiRepoAgents`。
+ */
+function buildAcyclicParentMap<A extends AgentLike>( // 抽离公共无环父边构造辅助函数
+  agents: readonly A[], // 当前待建树的会话列表
+): Map<AgentScopedKey, AgentScopedKey> { // 返回安全无环的 childKey -> parentKey 映射
+  const byKey = new Map<AgentScopedKey, A>(); // 以 Host-scoped key 建立同列表存在性索引
+  for (const agent of agents) { // 遍历全部会话登记键
+    byKey.set(toHostScopedKey(agent.hostId, agent.id), agent); // Host 隔离键防跨机碰撞
+  } // 结束键登记
+
+  // 解析并校验直属父子边（仅允许同 Host 内挂载），消除自环
+  const parentOf = new Map<AgentScopedKey, AgentScopedKey>(); // 暂存候选父边
+  for (const agent of agents) { // 逐个绑定同 Host 有效父节点
+    const selfKey = toHostScopedKey(agent.hostId, agent.id); // 当前节点唯一键
+    const parentId = resolveParentAgentId(agent); // 提取父 Agent 裸 ID
+    const parentKey = parentId ? toHostScopedKey(agent.hostId, parentId) : null; // 仅在同 Host 内查找父键
+    if (parentKey && parentKey !== selfKey && byKey.has(parentKey)) { // 存在且非自环才建立父边
+      parentOf.set(selfKey, parentKey); // 记录直属父边
+    } // 结束父边校验
+  } // 结束父边收集
+  for (const agent of agents) { // 检测并断开任意长度的环路
+    const selfKey = toHostScopedKey(agent.hostId, agent.id); // 环路探测起点
+    const seen = new Set<AgentScopedKey>([selfKey]); // 记录已访问路径节点
+    let cursor = parentOf.get(selfKey); // 从直属父节点向上游走
+    while (cursor) { // 沿父链向上直到根或发现成环
+      if (seen.has(cursor)) { // 回到已访问节点说明存在环路
+        parentOf.delete(selfKey); // 断开当前节点父边保证有向无环
+        break; // 结束当前节点探测
+      } // 结束成环处理
+      seen.add(cursor); // 标记已访问
+      cursor = parentOf.get(cursor); // 继续向上追踪祖先
+    } // 结束游走循环
+  } // 结束断环保护
+  return parentOf; // 返回无环父边表
+} // 结束 buildAcyclicParentMap
+
+/**
  * 按 `parentAgent`（兼容跨层嵌套）构建父子会话树，统计每个父节点的总后代子会话数与运行中子会话数。
  * 遇到缺失父节点或循环引用时自动断环提升为根节点，防止死循环或丢失会话。
  * S6: 内部 Map 键与 `node.key` 全部使用 `toHostScopedKey(agent.hostId, agent.id)`，隔离不同 Host 的同裸 ID。
  */
 export function buildAgentForest<A extends AgentLike>(agents: readonly A[]): AgentTreeNode<A>[] {
-  const byKey = new Map<AgentScopedKey, A>();
-  for (const agent of agents) {
-    byKey.set(toHostScopedKey(agent.hostId, agent.id), agent);
-  }
-
-  // 解析并校验直属父子边（仅允许同 Host 内挂载），消除自环与互环
-  const parentOf = new Map<AgentScopedKey, AgentScopedKey>();
-  for (const agent of agents) {
-    const selfKey = toHostScopedKey(agent.hostId, agent.id);
-    const parentId = resolveParentAgentId(agent);
-    const parentKey = parentId ? toHostScopedKey(agent.hostId, parentId) : null;
-    if (parentKey && parentKey !== selfKey && byKey.has(parentKey)) {
-      parentOf.set(selfKey, parentKey);
-    }
-  }
-  for (const agent of agents) {
-    const selfKey = toHostScopedKey(agent.hostId, agent.id);
-    const seen = new Set<AgentScopedKey>([selfKey]);
-    let cursor = parentOf.get(selfKey);
-    while (cursor) {
-      if (seen.has(cursor)) {
-        parentOf.delete(selfKey);
-        break;
-      }
-      seen.add(cursor);
-      cursor = parentOf.get(cursor);
-    }
-  }
+  // 复用无环父边映射，确保与多仓分区算法使用完全一致的同 Host 父链断环语义
+  const parentOf = buildAcyclicParentMap(agents);
 
   const childrenMap = new Map<AgentScopedKey, A[]>();
   const roots: A[] = [];
@@ -353,90 +406,415 @@ export function normalizeFsPath(rawPath: string): string {
 }
 
 /**
- * S1-cli: 识别子 Agent 所属子仓 alias：
- * 1. 优先读取 `agent.metadata.multiRepoRepoAlias`；
- * 2. 其次读取 `agent.labels["paseo.multi-repo.repo-alias"]`；
- *    （上述显式字段必须合法命中 `repos` 中的某个 `alias`，否则视为无效并继续回退）
- * 3. 最后按目录边界归一化匹配 `cwd` 前缀；
- * 主控 Agent 位于聚合父目录或均未命中时返回 `null`。
+ * MSG-001：从标题前导连续 `[token]` 块提取命中的已知子仓 alias 去重集合（CONTRACT-MSG001-01）。
+ * 原因：支持旧会话无显式 label 时通过 `[rd] [uranus]` 等前缀识别归属，同时严格阻止扫描正文引发误归属。
+ * 业务背景：遇到非 `[` 字符或破损括号立即停止，大小写精确匹配 `validAliases`（DEC-MSG001-03）。
+ * 影响范围：`matchAgentRepoAlias`、`hasAmbiguousMultiRepoTitlePrefix` 与 `partitionMultiRepoAgents`。
  */
-export function matchAgentRepoAlias(
-  agentOrCwd: string | Pick<AgentLike, "cwd" | "metadata" | "labels"> | null | undefined,
-  repos: readonly (Pick<RepoBinding, "alias" | "worktreePath"> & { readonly id?: string })[],
-): string | null {
-  if (!agentOrCwd) return null;
+function extractLeadingRepoAliasHits( // 提取标题开头连续方括号中命中的合法子仓 alias 集合
+  title: string | null | undefined, // 待解析会话标题
+  validAliases: ReadonlySet<string>, // 当前工作区全部已知合法子仓 alias 集合
+): Set<string> { // 返回去重后的命中子仓 alias 集合
+  const hits = new Set<string>(); // 使用 Set 自动合并同一 alias 的重复前缀（如 [uranus][uranus]）
+  if (typeof title !== "string" || validAliases.size === 0) { // 空标题或无候选子仓直接返回空集
+    return hits; // 无命中
+  } // 结束前置空值守卫
+  let rest = title.trimStart(); // 仅去除开头空白，保留正文位置边界
+  while (rest.startsWith("[")) { // 仅当剩余串以 `[` 开头时继续消费前导方括号块
+    const match = /^\[([^\[\]]+)\]\s*/.exec(rest); // 严格匹配单个合法闭合 `[token]` 及其后可选空白
+    if (!match) { // 遇到未闭合括号、空括号或嵌套括号立即停止，绝不向正文回退
+      break; // 终止前缀扫描
+    } // 结束格式校验
+    const token = match[1]!.trim(); // 去除括号内部首尾空白
+    if (token.length > 0 && validAliases.has(token)) { // 严格精确（区分大小写）校验是否命中已知子仓 alias
+      hits.add(token); // 登记命中子仓
+    } // 结束 alias 校验
+    rest = rest.slice(match[0].length); // 前进至下一个紧邻 token 起始位置
+  } // 结束前导方括号循环
+  return hits; // 返回去重命中集
+} // 结束 extractLeadingRepoAliasHits
 
-  const validAliases = new Set(repos.map((r) => r.alias));
-  let rawCwd: string | null | undefined;
+/**
+ * MSG-001：从标题前导连续 `[token]` 解析唯一命中的子仓 alias（CONTRACT-MSG001-01）。
+ * 原因：仅当去重命中集合恰好包含 1 个已知子仓 alias 时才可确定归属，否则返回 `null` 防止跨仓误归。
+ * 业务背景：覆盖 `[uranus]`、`[rd] [uranus]`、`[rd][uranus]`，排除双仓歧义与正文误命中。
+ * 影响范围：`matchAgentRepoAlias` 与 `partitionMultiRepoAgents`。
+ */
+function matchRepoAliasFromTitlePrefix( // 按标题前导方括号解析唯一子仓 alias
+  title: string | null | undefined, // 会话标题
+  validAliases: ReadonlySet<string>, // 当前多仓工作区合法子仓 alias 集合
+): string | null { // 唯一命中返回该 alias，否则返回 null
+  const hits = extractLeadingRepoAliasHits(title, validAliases); // 提取前导命中的合法 alias 集合
+  if (hits.size !== 1) { // 0 个（未命中）或 >=2 个（跨仓歧义）均返回 null
+    return null; // 不做猜测归属
+  } // 结束唯一性判断
+  return hits.values().next().value ?? null; // 返回唯一的合法子仓 alias
+} // 结束 matchRepoAliasFromTitlePrefix
 
-  if (typeof agentOrCwd === "string") {
-    rawCwd = agentOrCwd;
-  } else {
-    const metaAlias = agentOrCwd.metadata?.multiRepoRepoAlias;
-    if (typeof metaAlias === "string" && validAliases.has(metaAlias)) {
-      return metaAlias;
+/**
+ * MSG-001：判断标题前导连续 `[token]` 是否同时命中 >=2 个不同已知子仓 alias（跨仓歧义，CONTRACT-MSG001-01/02）。
+ * 原因：当子会话无显式 metadata/label/cwd 归属且标题含双仓前缀（如 `[repoA][repoB]`）时，须阻断父仓继承并落聚合区。
+ * 业务背景：防止挂在单仓父会话下的跨仓联调子任务被错误继承到父节点所在单仓（TC-MSG001-02/03）。
+ * 影响范围：导出供 `partitionMultiRepoAgents` 及单元测试调用。
+ */
+export function hasAmbiguousMultiRepoTitlePrefix( // 检测标题前导方括号是否命中多个不同子仓
+  title: string | null | undefined, // 待检会话标题
+  validAliasesOrRepos: ReadonlySet<string> | readonly Pick<RepoBinding, "alias">[], // 支持直接传 Set 或 RepoBinding 数组
+): boolean { // 命中 >=2 个不同已知子仓 alias 返回 true
+  const validAliases: ReadonlySet<string> = // 使用 "has" 属性收窄 ReadonlySet 与数组，避免 instanceof 无法收窄 ReadonlySet
+    "has" in validAliasesOrRepos
+      ? validAliasesOrRepos // 已经是合法 alias 只读集合时直接复用
+      : new Set(validAliasesOrRepos.map((r) => r.alias).filter((alias) => alias.length > 0)); // 数组形态提取非空 alias 集合
+  return extractLeadingRepoAliasHits(title, validAliases).size >= 2; // 至少命中 2 个不同子仓即判定为双仓歧义
+} // 结束 hasAmbiguousMultiRepoTitlePrefix
+
+/**
+ * MSG-001：执行步骤 1–6 的显式归属解析（metadata -> labels 标准/旧键 -> repoId -> cwd 最长目录边界），不含标题兜底。
+ * 原因：与服务端 `resolveTargetRepoForWorker` 保持 1–5 步严格同序，同时让 `partitionMultiRepoAgents` 区分显式归属与标题兜底。
+ * 业务背景：显式命中时不受标题双仓歧义影响；无显式命中时才继续走标题前缀与双仓歧义判断（RISK-MSG001-02/06）。
+ * 影响范围：`matchAgentRepoAlias` 与 `partitionMultiRepoAgents`。
+ */
+/**
+ * MSG-001 P1-1：统一提取并裁剪对象中的字符串字段（与服务端 server/agent-bridge.ts getStringField 100% 同逻辑）。
+ * 原因：防止带前后空白的显式仓位标记在前端被跳过而服务端命中，导致展示仓与 Worker 绑定仓分裂。
+ * 业务背景：覆盖 5 种显式标记（metadata/labels 的 repo-alias 与 repo-id）。
+ * 影响范围：`matchExplicitAgentRepoAlias` 与 `matchAgentRepoAlias`。
+ */
+function getTrimmedStringField( // 统一裁剪显式仓位标记前后空白
+  obj: Readonly<Record<string, unknown>> | undefined, // metadata 或 labels 对象
+  key: string, // 目标字段键名
+): string { // 返回裁剪后的字符串，非字符串返回空串
+  const val = obj?.[key]; // 读取原始字段值
+  return typeof val === "string" ? val.trim() : ""; // 与服务端 getStringField 同口径裁剪首尾空白
+} // 结束 getTrimmedStringField
+
+function matchExplicitAgentRepoAlias( // 解析显式 metadata / labels / cwd 归属（步骤 1–6）
+  agentOrCwd:
+    | string
+    | (Pick<AgentLike, "cwd" | "metadata" | "labels"> & { readonly title?: string | null })
+    | null
+    | undefined, // 兼容字符串 cwd 与 Agent 对象入参
+  repos: readonly (Pick<RepoBinding, "alias" | "worktreePath"> & { readonly id?: string })[], // 候选子仓列表
+  validAliases: ReadonlySet<string>, // 预构建的合法子仓 alias 集合
+): string | null { // 命中任一显式信号返回对应 alias，否则返回 null
+  if (!agentOrCwd) return null; // 空入参直接返回 null
+
+  let rawCwd: string | null | undefined; // 待归一化匹配的目录路径
+
+  if (typeof agentOrCwd === "string") { // 兼容仅传字符串 cwd 的旧调用签名
+    rawCwd = agentOrCwd; // 直接进入第 6 步目录边界匹配
+  } else { // 对象形态：按 1–5 步与服务端严格同序、同空白裁剪规则校验显式标记
+    // 第 1 步：metadata.multiRepoRepoAlias（P1-1：先 trim 再校验非空并匹配有效子仓）
+    const metaAlias = getTrimmedStringField(agentOrCwd.metadata, "multiRepoRepoAlias"); // 裁剪服务端写入的结构化 alias 前后空白
+    if (metaAlias.length > 0 && validAliases.has(metaAlias)) { // 非空且在当前 repos 中有效才命中
+      return metaAlias; // 命中第 1 优先级立即返回
     }
-    const labelAlias = agentOrCwd.labels?.["paseo.multi-repo.repo-alias"];
-    if (typeof labelAlias === "string" && validAliases.has(labelAlias)) {
-      return labelAlias;
+    // 第 2 步：labels["paseo.multi-repo.repo-alias"]（P1-1：先 trim 再校验非空）
+    const labelAlias = getTrimmedStringField(agentOrCwd.labels, "paseo.multi-repo.repo-alias"); // 裁剪标准 label alias 前后空白
+    if (labelAlias.length > 0 && validAliases.has(labelAlias)) { // 非空且存在于当前 repos 才命中
+      return labelAlias; // 命中第 2 优先级立即返回
     }
-    // 补充按 repoId 显式标签/元数据反查 alias，覆盖仅写 repoId 的子会话归属场景
-    const metaRepoId = agentOrCwd.metadata?.multiRepoRepoId;
-    if (typeof metaRepoId === "string") {
-      const matched = repos.find((r) => r.id === metaRepoId);
-      if (matched) return matched.alias;
+    // 第 3 步：labels["multi-repo-alias"]（P1-1：兼容历史旧键同样先 trim，与服务端同序置于 repoId 之前）
+    const legacyLabelAlias = getTrimmedStringField(agentOrCwd.labels, "multi-repo-alias"); // 裁剪兼容旧键 label alias 前后空白
+    if (legacyLabelAlias.length > 0 && validAliases.has(legacyLabelAlias)) { // 非空且存在于当前 repos 才命中
+      return legacyLabelAlias; // 命中第 3 优先级立即返回
     }
-    const labelRepoId = agentOrCwd.labels?.["paseo.multi-repo.repo-id"];
-    if (typeof labelRepoId === "string") {
-      const matched = repos.find((r) => r.id === labelRepoId);
-      if (matched) return matched.alias;
+    // 第 4 步：metadata.multiRepoRepoId 反查 repos.id（P1-1：先 trim 再校验非空）
+    const metaRepoId = getTrimmedStringField(agentOrCwd.metadata, "multiRepoRepoId"); // 裁剪结构化 repoId 前后空白
+    if (metaRepoId.length > 0) { // 非空字符串才执行反查防误匹配 undefined
+      const matched = repos.find((r) => r.id === metaRepoId); // 按裁剪后 id 查找当前有效子仓
+      if (matched && validAliases.has(matched.alias)) return matched.alias; // 命中第 4 优先级返回对应 alias
     }
-    rawCwd = agentOrCwd.cwd;
+    // 第 5 步：labels["paseo.multi-repo.repo-id"] 反查 repos.id（P1-1：先 trim 再校验非空）
+    const labelRepoId = getTrimmedStringField(agentOrCwd.labels, "paseo.multi-repo.repo-id"); // 裁剪标准 label repoId 前后空白
+    if (labelRepoId.length > 0) { // 非空字符串才执行反查
+      const matched = repos.find((r) => r.id === labelRepoId); // 按裁剪后 id 查找当前有效子仓
+      if (matched && validAliases.has(matched.alias)) return matched.alias; // 命中第 5 优先级返回对应 alias
+    }
+    rawCwd = agentOrCwd.cwd; // 显式标记均未命中或已失效时回退第 6 步 cwd 匹配
   }
 
-  if (!rawCwd) return null;
-  const normCwd = normalizeFsPath(rawCwd);
-  if (!normCwd) return null;
+  // 第 6 步：cwd 归一化最长目录边界前缀匹配
+  if (!rawCwd) return null; // 无 cwd 时结束显式匹配
+  const normCwd = normalizeFsPath(rawCwd); // 归一化路径消除反斜杠、`.`、`..` 与尾斜杠
+  if (!normCwd) return null; // 空归一化结果直接返回
 
-  let bestMatch: { alias: string; length: number } | null = null;
-  for (const repo of repos) {
-    const normRepo = normalizeFsPath(repo.worktreePath);
-    if (!normRepo) continue;
+  let bestMatch: { alias: string; length: number } | null = null; // 记录命中的最长目录边界前缀
+  for (const repo of repos) { // 遍历全部子仓寻找最长边界匹配
+    const normRepo = normalizeFsPath(repo.worktreePath); // 归一化子仓 worktree 路径
+    if (!normRepo) continue; // 跳过空路径
 
-    // 必须精确相等或以 `/` 分隔符进入子目录，严格避免 `api` 误匹配 `api-v2`
-    const isExact = normCwd === normRepo;
+    // 必须精确相等或以 `/` 分隔符进入子目录，严格避免 `repo-a` 误匹配 `repo-a-old`
+    const isExact = normCwd === normRepo; // 精确位于子仓根
     const isInside =
-      normRepo === "/" ? normCwd.startsWith("/") : normCwd.startsWith(`${normRepo}/`);
+      normRepo === "/" ? normCwd.startsWith("/") : normCwd.startsWith(`${normRepo}/`); // 位于子仓子目录内
 
-    if (isExact || isInside) {
-      if (!bestMatch || normRepo.length > bestMatch.length) {
-        bestMatch = { alias: repo.alias, length: normRepo.length };
+    if (isExact || isInside) { // 满足目录边界约束
+      if (!bestMatch || normRepo.length > bestMatch.length) { // 嵌套子仓场景取最长路径优先
+        bestMatch = { alias: repo.alias, length: normRepo.length }; // 更新最佳匹配
       }
     }
   }
 
-  return bestMatch ? bestMatch.alias : null;
+  return bestMatch ? bestMatch.alias : null; // 返回最长目录边界命中的子仓 alias 或 null
+} // 结束 matchExplicitAgentRepoAlias
+
+/**
+ * MSG-001 / S1-cli: 识别 Agent 所属子仓 alias（CONTRACT-MSG001-01，向后兼容无 `title` 旧调用与字符串 `cwd`）：
+ * 1. `metadata.multiRepoRepoAlias`；
+ * 2. `labels["paseo.multi-repo.repo-alias"]`；
+ * 3. `labels["multi-repo-alias"]`（与服务端同序兼容旧键）；
+ * 4. `metadata.multiRepoRepoId`（反查 `repos.id`）；
+ * 5. `labels["paseo.multi-repo.repo-id"]`（反查 `repos.id`）；
+ * 6. `cwd` 归一化最长目录边界前缀；
+ * 7. 标题前导连续 `[token]` 唯一命中已知子仓 alias（绝不扫描正文，双仓前缀返回 `null`）。
+ */
+export function matchAgentRepoAlias(
+  agentOrCwd:
+    | string
+    | (Pick<AgentLike, "cwd" | "metadata" | "labels"> & { readonly title?: string | null })
+    | null
+    | undefined, // 保持 title 可选，完全兼容旧对象签名与字符串 cwd 签名
+  repos: readonly (Pick<RepoBinding, "alias" | "worktreePath"> & { readonly id?: string })[], // 目标工作区子仓定义列表
+): string | null { // 命中合法子仓返回其 alias，否则返回 null
+  if (!agentOrCwd) return null; // 空输入直接返回 null
+
+  const validAliases = new Set(repos.map((r) => r.alias).filter((alias) => alias.length > 0)); // 构造当前合法 alias 集合
+  const explicitMatch = matchExplicitAgentRepoAlias(agentOrCwd, repos, validAliases); // 先按 1–6 步执行显式与 cwd 匹配
+  if (explicitMatch !== null) { // 命中显式信号时直接返回，不受标题影响
+    return explicitMatch; // 返回显式归属子仓
+  }
+  if (typeof agentOrCwd === "string") { // 字符串 cwd 入参无标题可查，直接返回 null
+    return null; // 未命中任何子仓
+  }
+  // 第 7 步：回退至标题前导连续 `[token]` 唯一匹配
+  return matchRepoAliasFromTitlePrefix(agentOrCwd.title, validAliases); // 仅唯一命中 1 个已知子仓时返回
 }
 
 /**
- * 生成父会话第 3 行子会话状态副文案（对齐 Atrium 交互与默认折叠语义）。
+ * MSG-001：将多仓工作区下的全部会话互斥分区为「聚合区森林」与「各子仓独立森林」（CONTRACT-MSG001-02）。
+ * 原因：实现“唯一归位”拓扑——归属子仓的会话仅挂在对应子仓下方，未归属/跨仓会话留在聚合区顶部，并向聚合祖先回填归位计数。
+ * 业务背景：子仓父会话派出的未打标孙会话自动继承同一子仓；无显式归属的双仓前缀标题 `[A][B]` 跳过父仓继承留在聚合区。
+ * 影响范围：`buildUnifiedSidebarModel` 多仓条目构建及侧边栏渲染拓扑。
+ */
+export function partitionMultiRepoAgents<A extends AgentLike>( // 多仓工作区会话唯一归位纯函数
+  agents: readonly A[], // 当前多仓工作区下的全部会话
+  repos: readonly RepoBinding[], // 当前多仓工作区子仓定义（保留原始顺序）
+): MultiRepoAgentPartition<A> { // 返回互斥划分后的聚合区森林与每仓分组
+  const validAliases = new Set(repos.map((r) => r.alias).filter((alias) => alias.length > 0)); // 构造当前有效子仓 alias 集合
+  const parentOf = buildAcyclicParentMap(agents); // 复用同 Host 无环父边映射防环与防跨主机串扰
+
+  const directAliasByKey = new Map<AgentScopedKey, string | null>(); // 记录每个会话自身的直接归属结果
+  const ambiguousTitleByKey = new Map<AgentScopedKey, boolean>(); // 记录无显式归属且命中双仓标题歧义的会话
+
+  for (const agent of agents) { // 第一遍：逐会话解析直接归属与标题歧义标记
+    const selfKey = toHostScopedKey(agent.hostId, agent.id); // 主机作用域唯一键
+    const explicitAlias = matchExplicitAgentRepoAlias(agent, repos, validAliases); // 先判断步骤 1–6 显式/cwd 归属
+    const directAlias = explicitAlias ?? matchRepoAliasFromTitlePrefix(agent.title, validAliases); // 未显式命中再尝试单仓标题前缀
+    const ambiguousTitle =
+      explicitAlias === null && hasAmbiguousMultiRepoTitlePrefix(agent.title, validAliases); // 仅在无显式归属时判定双仓标题歧义
+    directAliasByKey.set(selfKey, directAlias); // 缓存直接归属
+    ambiguousTitleByKey.set(selfKey, ambiguousTitle); // 缓存双仓标题歧义标志
+  } // 结束直接归属解析
+
+  const resolvedAliasByKey = new Map<AgentScopedKey, string | null>(); // 记忆化最终归属表
+  const visiting = new Set<AgentScopedKey>(); // 递归继承防环保护集合
+  const resolveRepoAlias = (key: AgentScopedKey): string | null => { // 沿父链递归解析最终归属子仓
+    if (resolvedAliasByKey.has(key)) { // 命中记忆化缓存直接返回
+      return resolvedAliasByKey.get(key) ?? null; // 返回已算结果
+    }
+    const direct = directAliasByKey.get(key) ?? null; // 优先采信自身直接归属
+    if (direct !== null) { // 已直接确定归属子仓
+      resolvedAliasByKey.set(key, direct); // 写入缓存
+      return direct; // 返回自身归属
+    }
+    if (ambiguousTitleByKey.get(key) === true) { // 无显式归属且双仓标题歧义 -> 显式阻断父仓继承
+      resolvedAliasByKey.set(key, null); // 强制落聚合区
+      return null; // 不继承父节点子仓
+    }
+    if (visiting.has(key)) { // 防御性断环保护
+      return null; // 成环时安全落聚合区
+    }
+    visiting.add(key); // 标记正在递归中
+    const parentKey = parentOf.get(key); // 读取同 Host 合法父节点键
+    const inherited = parentKey ? resolveRepoAlias(parentKey) : null; // 递归继承父会话归属
+    visiting.delete(key); // 离开递归栈
+    resolvedAliasByKey.set(key, inherited); // 缓存继承结果
+    return inherited; // 返回最终归属
+  }; // 结束 resolveRepoAlias
+
+  const unassignedAgents: A[] = []; // 聚合区会话桶
+  const unassignedKeySet = new Set<AgentScopedKey>(); // 快速查询某祖先是否处于聚合区桶
+  const agentsByAlias = new Map<string, A[]>(); // 按 repos.alias 建立每仓互斥桶
+  for (const repo of repos) { // 预先按 repos 顺序初始化各子仓桶
+    if (!agentsByAlias.has(repo.alias)) { // 防止异常重复 alias 覆盖已有桶
+      agentsByAlias.set(repo.alias, []); // 初始化空桶
+    }
+  } // 结束子仓桶初始化
+
+  const delegatedAgents: A[] = []; // 记录全部最终归位至子仓的会话，用于回溯累加聚合祖先计数
+  for (const agent of agents) { // 第二遍：严格互斥切分每个会话到唯一目标桶
+    const selfKey = toHostScopedKey(agent.hostId, agent.id); // 当前会话唯一键
+    const resolved = resolveRepoAlias(selfKey); // 获取最终归属子仓
+    const targetBucket = resolved !== null ? agentsByAlias.get(resolved) : undefined; // 查找对应子仓桶
+    if (targetBucket) { // 归位至目标子仓桶
+      targetBucket.push(agent); // 唯一落入该子仓
+      delegatedAgents.push(agent); // 加入待统计聚合祖先的已归位列表
+    } else { // 未归位或双仓歧义 -> 落入聚合区
+      unassignedAgents.push(agent); // 唯一落入聚合区
+      unassignedKeySet.add(selfKey); // 登记为聚合区祖先候选键
+    }
+  } // 结束互斥分桶
+
+  // 第三遍：遍历所有已归位子仓的会话，沿原始父链向上累加其全部聚合区祖先的归位计数（含跨层递归祖先）
+  const delegatedCountByKey = new Map<AgentScopedKey, number>(); // 聚合区祖先 -> 归位后代总数
+  const delegatedRunningByKey = new Map<AgentScopedKey, number>(); // 聚合区祖先 -> 归位运行态后代数
+  for (const agent of delegatedAgents) { // 逐个已归位子仓会话向聚合区祖先汇报
+    const selfKey = toHostScopedKey(agent.hostId, agent.id); // 当前已归位会话键
+    const active = isAgentActiveStatus(agent.status); // 判定当前归位会话是否处于活跃运行态
+    const seenAncestors = new Set<AgentScopedKey>([selfKey]); // 防环保护集合
+    let ancKey = parentOf.get(selfKey); // 从直属父节点开始沿完整父链向上遍历
+    while (ancKey && !seenAncestors.has(ancKey)) { // 持续向上直至无父节点
+      seenAncestors.add(ancKey); // 记录已访问祖先
+      if (unassignedKeySet.has(ancKey)) { // 仅向留在聚合区的祖先累加归位计数
+        delegatedCountByKey.set(ancKey, (delegatedCountByKey.get(ancKey) ?? 0) + 1); // 归位总数 +1
+        if (active) { // 若当前归位后代处于活跃运行态
+          delegatedRunningByKey.set(ancKey, (delegatedRunningByKey.get(ancKey) ?? 0) + 1); // 归位运行数 +1
+        }
+      }
+      ancKey = parentOf.get(ancKey); // 继续向上追踪更高层祖先
+    } // 结束祖先回溯循环
+  } // 结束归位计数统计
+
+  // 递归将归位计数回填到聚合区森林的对应节点（包含跨层递归子节点如 SubAgentBranch）
+  const attachDelegatedCounts = (nodes: readonly AgentTreeNode<A>[]): AgentTreeNode<A>[] =>
+    nodes.map((node) => { // 逐节点检查是否需要挂载归位计数
+      const delegatedTotal = delegatedCountByKey.get(node.key) ?? 0; // 读取该节点归位后代总数
+      const delegatedRunning = delegatedRunningByKey.get(node.key) ?? 0; // 读取该节点归位后代运行数
+      const children = attachDelegatedCounts(node.children); // 递归处理全部子节点
+      if (delegatedTotal > 0 || delegatedRunning > 0) { // 仅当存在归位后代时写入可选字段
+        return {
+          ...node,
+          children,
+          delegatedRepoDescendantCount: delegatedTotal, // 回填归位后代总数
+          delegatedRepoRunningCount: delegatedRunning, // 回填归位后代运行数
+        };
+      }
+      return { ...node, children }; // 无归位后代保持可选字段缺省
+    }); // 结束 attachDelegatedCounts
+
+  const rawUnassignedForest = buildAgentForest(unassignedAgents); // 构建聚合区父子森林
+  const unassignedForest = attachDelegatedCounts(rawUnassignedForest); // 回填聚合区祖先归位计数
+  const repoGroups: MultiRepoSessionGroup<A>[] = repos.map((repo) => { // 严格按 meta.repos 顺序构建每仓独立森林
+    const bucket = agentsByAlias.get(repo.alias) ?? []; // 读取对应子仓桶
+    return {
+      repo, // 保留完整 RepoBinding 供 UI 渲染子仓行与操作菜单
+      agents: bucket, // 该子仓归位会话扁平列表
+      agentForest: buildAgentForest(bucket), // 该子仓内部独立父子会话树
+    };
+  }); // 结束每仓分组构建
+
+  return {
+    unassignedAgents, // 聚合区未归位会话列表
+    unassignedForest, // 聚合区森林（含归位计数）
+    repoGroups, // 每仓会话分组（按 meta.repos 顺序）
+  };
+} // 结束 partitionMultiRepoAgents
+
+/**
+ * MSG-001：计算搜索态下需要临时展开的子仓 ID 与祖先父会话 key（CONTRACT-MSG001-05）。
+ * 原因：抽离为纯函数后，既可由 `MultiRepoSidebar` 在渲染期直接复用（绝不写 `ui-store`），也可在 T1 单测锁定三级展开行为。
+ * 业务背景：清空搜索时立即返回空集，组件自动恢复用户持久化折叠态（TC-MSG001-05/18）。
+ * 影响范围：`MultiRepoSidebar.tsx` 多仓搜索渲染与 `sidebar-model.test.ts`。
+ */
+export function collectSearchExpandedKeys<A extends AgentLike>({ // 计算多仓搜索命中需要临时展开的子仓与父会话集合
+  searchQuery,
+  unassignedAgentForest,
+  repoSessionGroups,
+}: {
+  readonly searchQuery: string; // 当前侧边栏搜索关键词
+  readonly unassignedAgentForest: readonly AgentTreeNode<A>[]; // 多仓聚合区会话森林
+  readonly repoSessionGroups: readonly MultiRepoSessionGroup<A>[]; // 各子仓归位会话分组
+}): SearchTempExpansionResult { // 返回需要渲染期临时展开的 repoIds 与 parentAgentKeys
+  const repoIds = new Set<string>(); // 收集命中子仓或含命中会话的子仓 ID
+  const parentAgentKeys = new Set<string>(); // 收集含命中后代的祖先父会话 Host-scoped key
+
+  if (searchQuery.trim().length === 0) { // 非搜索态直接返回空集，避免干扰用户持久化折叠态
+    return { repoIds, parentAgentKeys }; // 零临时展开
+  } // 结束空查询早退
+
+  const walkTree = (nodes: readonly AgentTreeNode<A>[]): boolean => { // 深度遍历树并返回当前子树是否命中搜索
+    let anyMatched = false; // 标记当前层任一节点或后代是否命中
+    for (const node of nodes) { // 逐节点检查自身及后代
+      const selfMatched = matchesSearchFilter(searchQuery, [node.agent.title]); // 校验当前会话标题是否命中
+      const childMatched = walkTree(node.children); // 递归检查全部后代子会话
+      if (childMatched && node.children.length > 0) { // 仅当存在命中的后代子会话时临时展开当前祖先父节点
+        parentAgentKeys.add(node.key); // 记录需要临时展开的祖先父会话键
+      }
+      if (selfMatched || childMatched) { // 自身或任一后代命中即向上冒泡
+        anyMatched = true; // 通知上层祖先或所属子仓需要临时展开
+      }
+    } // 结束当前层遍历
+    return anyMatched; // 返回子树命中布尔值
+  }; // 结束 walkTree
+
+  walkTree(unassignedAgentForest); // 扫描聚合区森林，收集需临时展开的聚合区祖先父节点
+
+  for (const group of repoSessionGroups) { // 逐子仓检查子仓自身字段与子仓内部会话树
+    const repoSelfMatched = matchesSearchFilter(searchQuery, [group.repo.alias, group.repo.branch]); // 按子仓名或分支命中
+    const repoTreeMatched = walkTree(group.agentForest); // 扫描子仓内会话树并顺带登记子仓内祖先父节点
+    if (repoSelfMatched || repoTreeMatched) { // 子仓自身命中或其下任一会话命中均临时展开该子仓
+      repoIds.add(group.repo.id); // 记录需要临时展开的子仓 ID
+    }
+  } // 结束子仓循环
+
+  return { repoIds, parentAgentKeys }; // 返回只读集合视图供渲染期消费
+} // 结束 collectSearchExpandedKeys
+
+/**
+ * 生成父会话第 3 行子会话状态副文案（对齐 Atrium 交互与 MSG-001 归位子仓六行真值表，CONTRACT-MSG001-03）。
  */
 export function formatSubSessionCaption({
   total,
   running,
   expanded,
+  delegatedRepoTotal = 0, // MSG-001 新增可选参数：归位至各子仓的后代会话总数，默认 0 保持旧调用兼容
+  delegatedRepoRunning = 0, // MSG-001 新增可选参数：归位至各子仓且处于活跃运行态的后代会话数
 }: {
   total: number;
   running: number;
   expanded: boolean;
+  delegatedRepoTotal?: number; // 可选归位子仓后代总数
+  delegatedRepoRunning?: number; // 可选归位子仓活跃运行数
 }): string {
-  if (total <= 0) return "";
-  if (!expanded) {
-    return running > 0
-      ? `运行中的下级会话：${running} · 已折叠：${total}`
-      : `已折叠下级会话：${total}`;
+  const safeDelegatedTotal = delegatedRepoTotal > 0 ? delegatedRepoTotal : 0; // 防御负值或 NaN
+  const safeDelegatedRunning = delegatedRepoRunning > 0 ? delegatedRepoRunning : 0; // 防御负值或 NaN
+
+  if (total <= 0) { // 无本地直属子会话分支（真值表第 1、3、4 行）
+    if (safeDelegatedTotal <= 0) { // 既无本地下级也无归位子仓后代
+      return ""; // 不渲染副文案
+    }
+    return safeDelegatedRunning > 0 // 仅有归位子仓后代时按是否有运行中输出对应文案
+      ? `子仓运行中：${safeDelegatedRunning} · 子仓会话：${safeDelegatedTotal}` // 真值表第 4 行
+      : `子仓会话：${safeDelegatedTotal}`; // 真值表第 3 行
   }
-  return running > 0 ? `运行中的下级会话：${running}` : `下级会话：${total}`;
+
+  // 存在本地下级会话时沿用现网文案作为前缀（真值表第 2、5、6 行）
+  const localCaption = !expanded
+    ? running > 0
+      ? `运行中的下级会话：${running} · 已折叠：${total}`
+      : `已折叠下级会话：${total}`
+    : running > 0
+      ? `运行中的下级会话：${running}`
+      : `下级会话：${total}`;
+
+  if (safeDelegatedTotal <= 0) { // 无归位子仓后代时与现网输出 100% 一致（真值表第 2 行）
+    return localCaption; // 保持完全向后兼容
+  }
+
+  return safeDelegatedRunning > 0 // 混合场景追加归位子仓运行/总数提示
+    ? `${localCaption} · 子仓运行中：${safeDelegatedRunning}/${safeDelegatedTotal}` // 真值表第 6 行
+    : `${localCaption} · 子仓：${safeDelegatedTotal}`; // 真值表第 5 行
 }
 
 /**
@@ -498,6 +876,10 @@ export interface UnifiedWorkspaceEntry<
   readonly repos: readonly RepoBinding[];
   readonly agents: readonly A[];
   readonly agentForest: readonly AgentTreeNode<A>[];
+  /** MSG-001：多仓聚合区未归位会话森林（单仓与 1-repo 特例下等于 `agentForest`）。 */
+  readonly unassignedAgentForest: readonly AgentTreeNode<A>[]; // 供多仓上半区展示未归位会话树
+  /** MSG-001：多仓按 `meta.repos` 顺序拆分的每仓会话分组（单仓与 1-repo 特例下为空数组 `[]`）。 */
+  readonly repoSessionGroups: readonly MultiRepoSessionGroup<A>[]; // 供多仓下半区在各子仓行下展示归位会话树
 }
 
 /**
@@ -899,6 +1281,11 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       continue;
     }
 
+    // MSG-001：多仓（>=2 repos）按唯一归位分区拆分聚合区与各子仓森林；单仓（含 1-repo）保持与现网完全一致
+    const multiPartition = isMultiRepo ? partitionMultiRepoAgents(wsAgents, repos) : null; // 仅多仓触发唯一归位分区
+    const unassignedAgentForest = multiPartition ? multiPartition.unassignedForest : agentForest; // 单仓直接复用原 agentForest
+    const repoSessionGroups = multiPartition ? multiPartition.repoGroups : []; // 单仓与 1-repo 子仓分组为空数组
+
     const entry: UnifiedWorkspaceEntry<W, A> = {
       scopedKey,
       workspace,
@@ -908,6 +1295,8 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       repos,
       agents: wsAgents,
       agentForest,
+      unassignedAgentForest, // 暴露聚合区森林供多仓上半区渲染
+      repoSessionGroups, // 暴露每仓归位分组供多仓下半区渲染
     };
 
     if (isChatWorkspace) {
@@ -934,7 +1323,15 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     }
 
     workspaceEntries.push(entry);
-    allParentKeys.push(...collectParentAgentIds(agentForest));
+    if (isMultiRepo) {
+      // MSG-001：多仓仅从实际可折叠的聚合区森林与各子仓森林收集父节点，避免把仅有归位后代的主会话纳入 allParentKeys
+      allParentKeys.push(...collectParentAgentIds(unassignedAgentForest)); // 收集聚合区真实有本地子节点的父会话
+      for (const group of repoSessionGroups) { // 遍历每个子仓收集子仓内真实可展开父会话
+        allParentKeys.push(...collectParentAgentIds(group.agentForest)); // 追加子仓内父会话键
+      } // 结束子仓父键收集
+    } else {
+      allParentKeys.push(...collectParentAgentIds(agentForest)); // 单仓沿用既有全量森林父键收集
+    }
 
     if (isMultiRepo) {
       // 多仓工作区（>=2 repos）与单仓项目分组在统一列表同级共存，保持工作区原始顺序

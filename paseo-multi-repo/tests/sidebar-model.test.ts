@@ -6,11 +6,16 @@ import {
   buildRepoSessionCreateOptions,
   buildUnifiedSidebarModel,
   collectParentAgentIds,
+  // 新增导入（MSG-001）：覆盖搜索三级临时展开计算纯函数单测
+  collectSearchExpandedKeys,
   formatSubSessionCaption,
   groupAgentsByWorkspace,
+  // 新增导入（MSG-001）：覆盖双仓歧义标题前缀判定与唯一归位分区模型单测
+  hasAmbiguousMultiRepoTitlePrefix,
   matchAgentRepoAlias,
   matchesSearchFilter,
   normalizeFsPath,
+  partitionMultiRepoAgents,
   resolveCurrentHostId,
   resolveDefaultProviderModel,
   // 新增导入：覆盖 P1-2 归档门禁与 P1-4 1-repo 聚合能力回归单测
@@ -19,6 +24,7 @@ import {
   splitMultiAndSingleWorkspaces,
   toHostScopedKey,
   type AgentLike,
+  type AgentTreeNode,
   type GitProjectResolution,
   type WorkspaceLike,
 } from "../client/sidebar/sidebar-model";
@@ -1162,3 +1168,748 @@ test("resolveGitProjects: 真实目录探测（git 仓返回 commonDir/repoName�
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+// 辅助：构造 DATA-MSG001-01 标准的双子仓元数据（ins-matrix-public 与 uranus，含独立 ID 与真实目录边界）
+function makeMsg001Meta(slug = "msg001-stack"): MultiRepoMeta { // 封装 MSG-001 测试专用多仓元数据夹具，避免重复构造
+  return { // 返回符合 MultiRepoMeta 契约的双子仓定义
+    version: 1, // 元数据版本号固定为 1
+    kind: "multi-repo", // 多仓聚合工作区类型标识
+    slug, // 工作区 slug 便于区分不同场景
+    rootDir: `/multi/${slug}`, // 聚合工作区根目录路径
+    repos: [ // 严格固定子仓顺序：ins-matrix-public 在前、uranus 在后
+      { // 第 1 个子仓：ins-matrix-public
+        id: "repo-ins", // 唯一仓库 ID
+        projectId: "proj-ins", // 关联项目 ID
+        alias: "ins-matrix-public", // 子仓短别名
+        repoRoot: "/src/ins-matrix-public", // 源仓库根路径
+        worktreePath: `/multi/${slug}/ins-matrix-public`, // 子仓 worktree 路径
+        baseBranch: "main", // 基线分支
+        branch: `feat/${slug}`, // 特性分支
+      }, // 结束 ins-matrix-public 定义
+      { // 第 2 个子仓：uranus
+        id: "repo-uranus", // 唯一仓库 ID
+        projectId: "proj-uranus", // 关联项目 ID
+        alias: "uranus", // 子仓短别名
+        repoRoot: "/src/uranus", // 源仓库根路径
+        worktreePath: `/multi/${slug}/uranus`, // 子仓 worktree 路径
+        baseBranch: "main", // 基线分支
+        branch: `feat/${slug}`, // 特性分支
+      }, // 结束 uranus 定义
+    ], // 结束 repos 数组
+    reviewedHashes: {}, // 空审阅记录
+  }; // 结束返回对象
+} // 结束 makeMsg001Meta
+
+// 辅助：递归收集树森林中的所有 Host-scoped key，供唯一归位与无重复/无遗漏断言使用
+function collectAllTreeKeys<A extends AgentLike>(nodes: readonly AgentTreeNode<A>[]): string[] { // 深度优先收集全部节点 key
+  const keys: string[] = []; // 保存遍历到的全部节点键
+  const walk = (list: readonly AgentTreeNode<A>[]) => { // 递归遍历同层节点列表
+    for (const node of list) { // 逐个处理树节点
+      keys.push(node.key); // 记录当前节点 Host-scoped key
+      walk(node.children); // 递归收集子节点
+    } // 结束循环
+  }; // 结束 walk
+  walk(nodes); // 从根节点启动遍历
+  return keys; // 返回扁平 key 列表（保留重复以供长度与集合双重校验）
+} // 结束 collectAllTreeKeys
+
+test("TC-MSG001-01: matchAgentRepoAlias 7 级优先级（含旧键兼容与前后端冲突同序）、旧签名向后兼容及目录边界匹配", () => { // 覆盖 CONTRACT-MSG001-01 全部优先级与兼容边界
+  const repos = [ // 构造 7 个不同子仓便于为 7 个优先级槽位配置互斥结果
+    { id: "id-1", alias: "repo-1", worktreePath: "/multi/p/repo-1" }, // 对应 metadata.multiRepoRepoAlias
+    { id: "id-2", alias: "repo-2", worktreePath: "/multi/p/repo-2" }, // 对应 labels["paseo.multi-repo.repo-alias"]
+    { id: "id-3", alias: "repo-3", worktreePath: "/multi/p/repo-3" }, // 对应旧键 labels["multi-repo-alias"]
+    { id: "id-4", alias: "repo-4", worktreePath: "/multi/p/repo-4" }, // 对应 metadata.multiRepoRepoId
+    { id: "id-5", alias: "repo-5", worktreePath: "/multi/p/repo-5" }, // 对应 labels["paseo.multi-repo.repo-id"]
+    { id: "id-6", alias: "repo-6", worktreePath: "/multi/p/repo-6" }, // 对应 cwd 路径边界
+    { id: "id-7", alias: "repo-7", worktreePath: "/multi/p/repo-7" }, // 对应标题前导 [alias]
+  ]; // 结束 7 槽位子仓列表
+
+  // 1) 7 级互斥优先级逐级退化验证
+  assert.equal( // 第 1 优先级：metadata.multiRepoRepoAlias 胜过后续全部 6 级
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/p/repo-6/src",
+        title: "[repo-7] task",
+        metadata: { multiRepoRepoAlias: "repo-1", multiRepoRepoId: "id-4" },
+        labels: {
+          "paseo.multi-repo.repo-alias": "repo-2",
+          "multi-repo-alias": "repo-3",
+          "paseo.multi-repo.repo-id": "id-5",
+        },
+      },
+      repos,
+    ),
+    "repo-1",
+  );
+  assert.equal( // 第 2 优先级：labels["paseo.multi-repo.repo-alias"]（metadata alias 无效时顺延）
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/p/repo-6/src",
+        title: "[repo-7] task",
+        metadata: { multiRepoRepoAlias: "removed-repo", multiRepoRepoId: "id-4" },
+        labels: {
+          "paseo.multi-repo.repo-alias": "repo-2",
+          "multi-repo-alias": "repo-3",
+          "paseo.multi-repo.repo-id": "id-5",
+        },
+      },
+      repos,
+    ),
+    "repo-2",
+  );
+  assert.equal( // 第 3 优先级：旧键 labels["multi-repo-alias"]（优先于 metadata.multiRepoRepoId）
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/p/repo-6/src",
+        title: "[repo-7] task",
+        metadata: { multiRepoRepoId: "id-4" },
+        labels: {
+          "paseo.multi-repo.repo-alias": "removed-repo",
+          "multi-repo-alias": "repo-3",
+          "paseo.multi-repo.repo-id": "id-5",
+        },
+      },
+      repos,
+    ),
+    "repo-3",
+  );
+  assert.equal( // 第 4 优先级：metadata.multiRepoRepoId 反查 alias
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/p/repo-6/src",
+        title: "[repo-7] task",
+        metadata: { multiRepoRepoId: "id-4" },
+        labels: { "multi-repo-alias": "", "paseo.multi-repo.repo-id": "id-5" },
+      },
+      repos,
+    ),
+    "repo-4",
+  );
+  assert.equal( // 第 5 优先级：labels["paseo.multi-repo.repo-id"] 反查 alias
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/p/repo-6/src",
+        title: "[repo-7] task",
+        metadata: { multiRepoRepoId: "removed-id" },
+        labels: { "paseo.multi-repo.repo-id": "id-5" },
+      },
+      repos,
+    ),
+    "repo-5",
+  );
+  assert.equal( // 第 6 优先级：cwd 归一化目录边界匹配
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/p/repo-6/src/index.ts",
+        title: "[repo-7] task",
+        metadata: { multiRepoRepoId: "removed-id" },
+        labels: { "paseo.multi-repo.repo-id": "removed-id-2" },
+      },
+      repos,
+    ),
+    "repo-6",
+  );
+  assert.equal( // 第 7 优先级：标题前导 [alias] 兜底（cwd 为聚合根）
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/p",
+        title: "[repo-7] task",
+        metadata: {},
+        labels: {},
+      },
+      repos,
+    ),
+    "repo-7",
+  );
+
+  // 2) 冲突样本 1 与冲突样本 2：与服务端 Bridge 严格对齐（label 标准键/旧键指向 A 优先于 metadata.multiRepoRepoId 指向 B）
+  const msgMeta = makeMsg001Meta("conflict"); // 复用 ins-matrix-public(A) 与 uranus(B)
+  assert.equal( // 冲突样本 1：标准键 labels["paseo.multi-repo.repo-alias"]=A + metadata.multiRepoRepoId=B -> 返回 A
+    matchAgentRepoAlias(
+      {
+        cwd: msgMeta.rootDir,
+        metadata: { multiRepoRepoId: "repo-uranus" },
+        labels: { "paseo.multi-repo.repo-alias": "ins-matrix-public" },
+      },
+      msgMeta.repos,
+    ),
+    "ins-matrix-public",
+  );
+  assert.equal( // 冲突样本 2：兼容旧键 labels["multi-repo-alias"]=A + metadata.multiRepoRepoId=B -> 返回 A
+    matchAgentRepoAlias(
+      {
+        cwd: msgMeta.rootDir,
+        metadata: { multiRepoRepoId: "repo-uranus" },
+        labels: { "multi-repo-alias": "ins-matrix-public" },
+      },
+      msgMeta.repos,
+    ),
+    "ins-matrix-public",
+  );
+
+  // 改动原因：新增 P1-1 前后端显式标记空白处理一致性断言；业务背景：与服务端 agent-bridge 复用同一组带前后空白的冲突输入，防止前端跳过而服务端命中造成展示与绑定分歧；影响范围：matchAgentRepoAlias
+  const trimParityRepos = [
+    { id: "repo-a", alias: "svc-a", worktreePath: "/multi/trim/svc-a" }, // 与 agent-bridge.test.ts 保持相同 repo-a / svc-a 标识
+    { id: "repo-b", alias: "svc-b", worktreePath: "/multi/trim/svc-b" }, // 与 agent-bridge.test.ts 保持相同 repo-b / svc-b 标识
+  ];
+  // 改动原因：验证标准键 labels["paseo.multi-repo.repo-alias"] 含前后空白时仍优先于 metadata.multiRepoRepoId；业务背景：P1-1 冲突样本 1；影响范围：matchExplicitAgentRepoAlias 第 2 顺位
+  assert.equal(
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/trim",
+        metadata: { multiRepoRepoId: "repo-b" },
+        labels: { "paseo.multi-repo.repo-alias": " svc-a " },
+      },
+      trimParityRepos,
+    ),
+    "svc-a",
+  );
+  // 改动原因：验证兼容旧键 labels["multi-repo-alias"] 含前后空白时仍优先于 metadata.multiRepoRepoId；业务背景：P1-1 冲突样本 2；影响范围：matchExplicitAgentRepoAlias 第 3 顺位
+  assert.equal(
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/trim",
+        metadata: { multiRepoRepoId: "repo-b" },
+        labels: { "multi-repo-alias": " svc-a " },
+      },
+      trimParityRepos,
+    ),
+    "svc-a",
+  );
+  // 改动原因：验证其余 3 种显式标记（metadata alias / metadata repoId / label repoId）同样执行 trim 且纯空白顺延；业务背景：确保全部 5 种显式标记与服务端 getStringField 100% 同逻辑；影响范围：matchExplicitAgentRepoAlias 第 1/4/5 顺位
+  assert.equal(
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/trim",
+        metadata: { multiRepoRepoAlias: "  svc-a\t" },
+        labels: { "paseo.multi-repo.repo-alias": "svc-b" },
+      },
+      trimParityRepos,
+    ),
+    "svc-a",
+  );
+  assert.equal(
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/trim",
+        metadata: { multiRepoRepoAlias: "   ", multiRepoRepoId: " repo-b " },
+        labels: { "paseo.multi-repo.repo-alias": "  ", "paseo.multi-repo.repo-id": "repo-a" },
+      },
+      trimParityRepos,
+    ),
+    "svc-b",
+  );
+  assert.equal(
+    matchAgentRepoAlias(
+      {
+        cwd: "/multi/trim",
+        metadata: { multiRepoRepoId: "   " },
+        labels: { "paseo.multi-repo.repo-id": " repo-b " },
+      },
+      trimParityRepos,
+    ),
+    "svc-b",
+  );
+
+  // 3) 向后兼容旧签名：不含 title 字段的对象调用与字符串 cwd 调用均保留原匹配结果
+  assert.equal( // 旧对象签名（无 title 属性）调用仍按 metadata/labels/cwd 正常工作
+    matchAgentRepoAlias(
+      {
+        cwd: msgMeta.rootDir,
+        labels: { "paseo.multi-repo.repo-id": "repo-uranus" },
+      },
+      msgMeta.repos,
+    ),
+    "uranus",
+  );
+  assert.equal( // 字符串 cwd 调用仍正常返回匹配子仓
+    matchAgentRepoAlias("/multi/conflict/ins-matrix-public/src", msgMeta.repos),
+    "ins-matrix-public",
+  );
+  assert.equal(matchAgentRepoAlias(undefined, msgMeta.repos), null); // undefined 安全返回 null
+
+  // 4) 嵌套 worktree 最长路径与目录边界防误匹配：repo-a-old 绝不命中 repo-a
+  const nestedRepos = [ // 构造嵌套路径与相似前缀路径测试目录边界
+    { id: "ra", alias: "repo-a", worktreePath: "/multi/nest/repo-a" }, // 外层目录
+    { id: "ra-sub", alias: "repo-a-sub", worktreePath: "/multi/nest/repo-a/sub" }, // 内嵌子目录（更长前缀应胜出）
+  ]; // 结束嵌套子仓定义
+  assert.equal( // 嵌套子目录内文件应命中更长的 repo-a-sub
+    matchAgentRepoAlias("/multi/nest/repo-a/sub/file.ts", nestedRepos),
+    "repo-a-sub",
+  );
+  assert.equal( // 兄弟前缀目录 repo-a-old 不得以字符串前缀误命中 repo-a
+    matchAgentRepoAlias("/multi/nest/repo-a-old/file.ts", nestedRepos),
+    null,
+  );
+}); // 结束 TC-MSG001-01
+
+test("TC-MSG001-02: 标题前导连续 [alias] 严格前缀匹配与双仓歧义检测（hasAmbiguousMultiRepoTitlePrefix）", () => { // 覆盖 CONTRACT-MSG001-01 标题前缀与歧义规则
+  const { rootDir, repos } = makeMsg001Meta("title-check"); // 复用 ins-matrix-public 与 uranus
+  const validAliases = new Set(repos.map((r) => r.alias)); // 构造合法 alias 集合
+
+  // 正常命中样本：单前缀、多前缀组合、无空格紧邻、前置空格、重复同 alias 均返回 uranus
+  for (const title of [
+    "[uranus]", // 纯单前缀
+    "[uranus] 修复核保逻辑", // 单前缀带正文
+    "[rd] [uranus] 排查问题", // 角色前缀后跟空格再跟子仓前缀
+    "[rd][uranus] 紧邻前缀", // 连续无空格方括号前缀
+    "   [rd] [uranus] 前置空格", // 开头带多余空白
+    "[uranus][uranus] 重复同仓前缀", // 同 alias 重复去重后仍唯一
+    "[uranus] [rd] [uranus] 交错重复同仓", // 夹杂未知 token 的同仓重复
+  ]) { // 逐条验证合法标题前缀样本
+    assert.equal( // 均应唯一命中 uranus
+      matchAgentRepoAlias({ cwd: rootDir, title }, repos),
+      "uranus",
+      `标题 "${title}" 应命中 uranus`,
+    );
+    assert.equal( // 均不应被判为双仓歧义
+      hasAmbiguousMultiRepoTitlePrefix(title, validAliases),
+      false,
+      `标题 "${title}" 不应为双仓歧义`,
+    );
+  } // 结束正常命中循环
+
+  // 拒绝样本：未知 token、大小写差异、破损括号、正文提及均返回 null 且非歧义
+  for (const title of [
+    null, // 空标题
+    "", // 空串
+    "[rd] 未知角色前缀", // 仅未知 token
+    "[Uranus] 大小写不匹配", // 大小写严格区分
+    "[uranus 未闭合括号", // 破损括号立即停止
+    "[rd] [uranus 未闭合", // 后续括号破损立即停止
+    "[[uranus]] 嵌套括号", // 嵌套括号不匹配正则
+    "[easy] 调研 uranus 接口", // 遇非 [ 字符立即终止，绝不扫描正文
+    "修复 [uranus] 正文括号", // 开头非 [ 绝不扫描正文
+  ]) { // 逐条验证拒绝样本
+    assert.equal( // 全部返回 null
+      matchAgentRepoAlias({ cwd: rootDir, title }, repos),
+      null,
+      `标题 "${String(title)}" 不应误归任何子仓`,
+    );
+    assert.equal( // 且均非双仓歧义
+      hasAmbiguousMultiRepoTitlePrefix(title, repos),
+      false,
+      `标题 "${String(title)}" 不应触发双仓歧义`,
+    );
+  } // 结束拒绝样本循环
+
+  // 双仓歧义样本：开头连续前缀命中 >=2 个不同已知子仓 alias -> matchAgentRepoAlias 返回 null，hasAmbiguousMultiRepoTitlePrefix 返回 true
+  for (const title of [
+    "[ins-matrix-public][uranus] 联调", // 紧邻双仓前缀
+    "  [rd] [uranus] [ins-matrix-public] 跨仓排查", // 角色+双仓前缀
+  ]) { // 逐条验证双仓歧义样本
+    assert.equal(matchAgentRepoAlias({ cwd: rootDir, title }, repos), null); // 歧义返回 null 留在聚合区
+    assert.equal(hasAmbiguousMultiRepoTitlePrefix(title, validAliases), true); // 明确识别为双仓歧义（Set 入参）
+    assert.equal(hasAmbiguousMultiRepoTitlePrefix(title, repos), true); // 同步支持 repos 数组入参
+  } // 结束歧义样本循环
+
+  // 已有显式有效标记时保留显式归属，不受标题双仓或异仓前缀干扰
+  assert.equal( // 显式 label 指向 ins-matrix-public 时无视标题中的 [uranus]
+    matchAgentRepoAlias(
+      {
+        cwd: rootDir,
+        title: "[uranus][ins-matrix-public] 联调",
+        labels: { "paseo.multi-repo.repo-alias": "ins-matrix-public" },
+      },
+      repos,
+    ),
+    "ins-matrix-public",
+  );
+}); // 结束 TC-MSG001-02
+
+test("TC-MSG001-03: partitionMultiRepoAgents 唯一归位、父链继承、双仓标题阻断继承、双 Host 与防环保护", () => { // 覆盖 CONTRACT-MSG001-02 核心分区算法
+  const meta = makeMsg001Meta("part"); // ins-matrix-public(A) 与 uranus(B)
+  const lead = makeAgent({ id: "lead", cwd: meta.rootDir, title: "聚合主控" }); // 聚合区根节点
+  const crossChild = makeAgent({ // 聚合主控的跨仓子会话（留在聚合区）
+    id: "cross-child",
+    cwd: meta.rootDir,
+    parentAgentId: "lead",
+    title: "[easy] 跨仓规划",
+  });
+  const repoAChild = makeAgent({ // 带 A 显式标签的子会话（归位至 A 根）
+    id: "repo-a-child",
+    cwd: meta.rootDir,
+    parentAgentId: "lead",
+    status: "running",
+    labels: { "paseo.multi-repo.repo-alias": "ins-matrix-public" },
+    title: "[rd] A 服务改造",
+  });
+  const repoAGrand = makeAgent({ // 无标记的 A 孙会话（沿父链继承 A，嵌套在 repo-a-child 下）
+    id: "repo-a-grand",
+    cwd: meta.rootDir,
+    parentAgentId: "repo-a-child",
+    status: "idle",
+    title: "无标记孙任务",
+  });
+  const ambigUnderA = makeAgent({ // 父节点已归属 A，但自身无显式标记且标题为双仓 [A][B] -> 跳过父仓继承落聚合区
+    id: "ambig-under-a",
+    cwd: meta.rootDir,
+    parentAgentId: "repo-a-child",
+    title: "[ins-matrix-public][uranus] 跨仓联调子任务",
+  });
+  const crossRepoGrandB = makeAgent({ // 父节点在 A，但显式标 B -> 归位至 B 并提升为 B 桶根
+    id: "cross-grand-b",
+    cwd: meta.rootDir,
+    parentAgentId: "repo-a-child",
+    status: "initializing",
+    labels: { "paseo.multi-repo.repo-alias": "uranus" },
+    title: "[uranus] B 侧适配",
+  });
+  const repoBRoot = makeAgent({ // 通过标题前缀归位至 B 的根会话
+    id: "repo-b-root",
+    cwd: meta.rootDir,
+    title: "[uranus] 独立巡检",
+  });
+  const invalidOrphan = makeAgent({ // 无效标签且父节点缺失的孤儿会话 -> 留在聚合区
+    id: "invalid-orphan",
+    cwd: meta.rootDir,
+    parentAgentId: "archived-parent",
+    labels: { "paseo.multi-repo.repo-alias": "deleted-repo" },
+    title: "无效标签孤儿",
+  });
+
+  const inputAgents = [lead, crossChild, repoAChild, repoAGrand, ambigUnderA, crossRepoGrandB, repoBRoot, invalidOrphan]; // 全部 8 个输入会话
+  const part = partitionMultiRepoAgents(inputAgents, meta.repos); // 执行唯一归位分区
+
+  // 1) 验证 repoGroups 严格保持 meta.repos 顺序
+  assert.deepEqual(
+    part.repoGroups.map((g) => g.repo.alias),
+    ["ins-matrix-public", "uranus"],
+  );
+
+  // 2) 验证唯一归位守恒：unassigned + sum(repos) === agents.length 且 Host-scoped key 集合完全一致无重复
+  const allTreeKeys = [
+    ...collectAllTreeKeys(part.unassignedForest),
+    ...part.repoGroups.flatMap((g) => collectAllTreeKeys(g.agentForest)),
+  ];
+  assert.equal(allTreeKeys.length, inputAgents.length); // 节点总数严格守恒
+  assert.equal(new Set(allTreeKeys).size, inputAgents.length); // 绝无任何会话重复出现在两处
+  assert.deepEqual( // 集合与输入完全一致
+    new Set(allTreeKeys),
+    new Set(inputAgents.map((a) => toHostScopedKey(a.hostId, a.id))),
+  );
+
+  // 3) 验证聚合区拓扑：lead(含 crossChild)、ambigUnderA(跳过 A 继承提升为根)、invalidOrphan(根)
+  assert.deepEqual(
+    part.unassignedForest.map((n) => n.agent.id),
+    ["lead", "ambig-under-a", "invalid-orphan"],
+  );
+  assert.deepEqual(
+    part.unassignedForest[0]!.children.map((n) => n.agent.id),
+    ["cross-child"],
+  );
+  // lead 的归位后代包含 repoAChild(running) + repoAGrand(idle) + crossRepoGrandB(initializing) = 3 总数 / 2 运行中
+  assert.equal(part.unassignedForest[0]!.delegatedRepoDescendantCount, 3);
+  assert.equal(part.unassignedForest[0]!.delegatedRepoRunningCount, 2);
+
+  // 4) 验证 A 仓内部父子嵌套：repoAChild 为根，其子节点仅有 repoAGrand（不含 ambigUnderA 和 crossRepoGrandB）
+  const groupA = part.repoGroups[0]!;
+  assert.deepEqual(
+    groupA.agentForest.map((n) => n.agent.id),
+    ["repo-a-child"],
+  );
+  assert.deepEqual(
+    groupA.agentForest[0]!.children.map((n) => n.agent.id),
+    ["repo-a-grand"],
+  );
+
+  // 5) 验证 B 仓根提升：crossRepoGrandB 与 repoBRoot 均位于 B 仓根层
+  const groupB = part.repoGroups[1]!;
+  assert.deepEqual(
+    groupB.agentForest.map((n) => n.agent.id),
+    ["cross-grand-b", "repo-b-root"],
+  );
+
+  // 6) 变体：同 ID 双 Host、缺失父节点与父子互环 -> 有限结束、零跨 Host 继承、不丢条目
+  const hostAParent = makeAgent({ // host-a 上的 ag_1 归属 A
+    id: "ag_1",
+    hostId: "host-a",
+    cwd: meta.rootDir,
+    labels: { "paseo.multi-repo.repo-alias": "ins-matrix-public" },
+  });
+  const hostBChildSameParentId = makeAgent({ // host-b 上的 ag_2 指向 parentAgentId=ag_1，绝不能跨 Host 继承 host-a 的 A
+    id: "ag_2",
+    hostId: "host-b",
+    cwd: meta.rootDir,
+    parentAgentId: "ag_1",
+  });
+  const cyc1 = makeAgent({ id: "cyc-1", hostId: "host-a", cwd: meta.rootDir, parentAgentId: "cyc-2" }); // 互环节点 1
+  const cyc2 = makeAgent({ id: "cyc-2", hostId: "host-a", cwd: meta.rootDir, parentAgentId: "cyc-1" }); // 互环节点 2
+  const variantAgents = [hostAParent, hostBChildSameParentId, cyc1, cyc2];
+  const variantPart = partitionMultiRepoAgents(variantAgents, meta.repos);
+  const variantKeys = [
+    ...collectAllTreeKeys(variantPart.unassignedForest),
+    ...variantPart.repoGroups.flatMap((g) => collectAllTreeKeys(g.agentForest)),
+  ];
+  assert.equal(variantKeys.length, variantAgents.length); // 全部 4 个节点不丢不重
+  assert.deepEqual( // host-a 的 ag_1 在 A 仓，host-b 的 ag_2 与环节点在聚合区
+    variantPart.repoGroups[0]!.agents.map((a) => `${a.hostId}:${a.id}`),
+    ["host-a:ag_1"],
+  );
+  assert.deepEqual(
+    variantPart.unassignedAgents.map((a) => `${a.hostId}:${a.id}`),
+    ["host-b:ag_2", "host-a:cyc-1", "host-a:cyc-2"],
+  );
+}); // 结束 TC-MSG001-03
+
+test("TC-MSG001-04: buildUnifiedSidebarModel 归位祖先计数、allParentKeys 过滤与 formatSubSessionCaption 六行真值表", () => { // 覆盖 CONTRACT-MSG001-02/03
+  // 1) formatSubSessionCaption 六行真值表与向后兼容调用全覆盖
+  assert.equal(formatSubSessionCaption({ total: 0, running: 0, expanded: false }), ""); // 行 1：无本地、无归位（旧签名）
+  assert.equal(
+    formatSubSessionCaption({ total: 0, running: 0, expanded: true, delegatedRepoTotal: 0, delegatedRepoRunning: 0 }),
+    "",
+  ); // 行 1：显式传 0 同样为空串
+  assert.equal(
+    formatSubSessionCaption({ total: 2, running: 1, expanded: false, delegatedRepoTotal: 0, delegatedRepoRunning: 0 }),
+    "运行中的下级会话：1 · 已折叠：2",
+  ); // 行 2：仅有本地下级，与现网 100% 一致
+  assert.equal(
+    formatSubSessionCaption({ total: 0, running: 0, expanded: false, delegatedRepoTotal: 3, delegatedRepoRunning: 0 }),
+    "子仓会话：3",
+  ); // 行 3：仅归位子仓且全空闲
+  assert.equal(
+    formatSubSessionCaption({ total: 0, running: 0, expanded: true, delegatedRepoTotal: 3, delegatedRepoRunning: 2 }),
+    "子仓运行中：2 · 子仓会话：3",
+  ); // 行 4：仅归位子仓且有运行中
+  assert.equal(
+    formatSubSessionCaption({ total: 1, running: 0, expanded: false, delegatedRepoTotal: 2, delegatedRepoRunning: 0 }),
+    "已折叠下级会话：1 · 子仓：2",
+  ); // 行 5：混合（本地折叠空闲 + 子仓空闲）
+  assert.equal(
+    formatSubSessionCaption({ total: 1, running: 1, expanded: true, delegatedRepoTotal: 2, delegatedRepoRunning: 1 }),
+    "运行中的下级会话：1 · 子仓运行中：1/2",
+  ); // 行 6：混合（本地展开运行 + 子仓运行）
+
+  // 2) buildUnifiedSidebarModel 集成验证：混合主会话 + 跨层递归节点归位计数 + 仅归位主会话不入 allParentKeys + 保留全量 agentForest
+  const meta = makeMsg001Meta("caption-check"); // 构造双子仓工作区
+  const wsMulti = makeWorkspace({ // 对应多仓工作区快照
+    id: "ws-msg001",
+    projectId: "proj-msg001",
+    directory: meta.rootDir,
+    projectRootPath: meta.rootDir,
+    title: "MSG-001 Multi",
+  });
+  const leadMixed = makeAgent({ id: "lead-mixed", workspaceId: "ws-msg001", cwd: meta.rootDir, title: "混合主控" }); // 既有本地跨仓子节点又有归位子仓后代
+  const crossSub = makeAgent({ // 挂在 leadMixed 下的跨仓子会话，自身再派出 1 个运行中 A 仓任务（递归节点归位计数场景）
+    id: "cross-sub",
+    workspaceId: "ws-msg001",
+    cwd: meta.rootDir,
+    parentAgentId: "lead-mixed",
+    title: "跨仓协作子会话",
+  });
+  const subRepoARunning = makeAgent({ // 挂在 crossSub 下的运行中 A 仓任务
+    id: "sub-repo-a-run",
+    workspaceId: "ws-msg001",
+    cwd: meta.rootDir,
+    parentAgentId: "cross-sub",
+    status: "running",
+    labels: { "paseo.multi-repo.repo-alias": "ins-matrix-public" },
+    title: "[ins-matrix-public] 实现接口",
+  });
+  const subRepoAGrandIdle = makeAgent({ // 挂在 subRepoARunning 下的未打标空闲孙任务（继承 A）
+    id: "sub-repo-a-grand",
+    workspaceId: "ws-msg001",
+    cwd: meta.rootDir,
+    parentAgentId: "sub-repo-a-run",
+    status: "idle",
+    title: "补单测",
+  });
+  const leadDelegatedOnly = makeAgent({ // 仅有 2 个归位子仓后代、无本地直属子节点的聚合主会话
+    id: "lead-delegated-only",
+    workspaceId: "ws-msg001",
+    cwd: meta.rootDir,
+    title: "纯归位主控",
+  });
+  const delRepoB1 = makeAgent({ // 纯归位主控派出的 B 仓运行中任务
+    id: "del-b-1",
+    workspaceId: "ws-msg001",
+    cwd: meta.rootDir,
+    parentAgentId: "lead-delegated-only",
+    status: "running",
+    labels: { "paseo.multi-repo.repo-alias": "uranus" },
+    title: "[uranus] 任务 1",
+  });
+  const delRepoB2 = makeAgent({ // 纯归位主控派出的 B 仓空闲任务
+    id: "del-b-2",
+    workspaceId: "ws-msg001",
+    cwd: meta.rootDir,
+    parentAgentId: "lead-delegated-only",
+    status: "idle",
+    labels: { "paseo.multi-repo.repo-alias": "uranus" },
+    title: "[uranus] 任务 2",
+  });
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsMulti],
+    multiRepoMap: new Map([[toHostScopedKey("host-1", "ws-msg001"), meta]]),
+    agents: [leadMixed, crossSub, subRepoARunning, subRepoAGrandIdle, leadDelegatedOnly, delRepoB1, delRepoB2],
+  });
+
+  const entry = model.workspaceEntries[0]!;
+  // 既有全量 agentForest 保持向后兼容，仍包含全部 7 个会话
+  assert.equal(collectAllTreeKeys(entry.agentForest).length, 7);
+
+  // 聚合树上：leadMixed 与其子节点 crossSub 均正确累计跨层归位子仓后代（2 总 / 1 运行中）
+  const mixedNode = entry.unassignedAgentForest.find((n) => n.agent.id === "lead-mixed")!;
+  assert.equal(mixedNode.descendantCount, 1); // 本地仅有 crossSub
+  assert.equal(mixedNode.delegatedRepoDescendantCount, 2); // subRepoARunning + subRepoAGrandIdle
+  assert.equal(mixedNode.delegatedRepoRunningCount, 1);
+  const crossSubNode = mixedNode.children[0]!;
+  assert.equal(crossSubNode.agent.id, "cross-sub");
+  assert.equal(crossSubNode.descendantCount, 0); // crossSub 无本地子节点
+  assert.equal(crossSubNode.delegatedRepoDescendantCount, 2); // 递归节点同样带归位后代计数
+  assert.equal(crossSubNode.delegatedRepoRunningCount, 1);
+
+  // 纯归位主会话：本地 descendantCount=0，归位计数=2（1 运行中），且不被列入 allParentKeys
+  const delegatedOnlyNode = entry.unassignedAgentForest.find((n) => n.agent.id === "lead-delegated-only")!;
+  assert.equal(delegatedOnlyNode.descendantCount, 0);
+  assert.equal(delegatedOnlyNode.delegatedRepoDescendantCount, 2);
+  assert.equal(delegatedOnlyNode.delegatedRepoRunningCount, 1);
+
+  // allParentKeys 仅含真实拥有本地子节点的父会话：lead-mixed（聚合区）与 sub-repo-a-run（A 仓内有孙节点）
+  assert.deepEqual(model.allParentKeys, [
+    toHostScopedKey("host-1", "lead-mixed"),
+    toHostScopedKey("host-1", "sub-repo-a-run"),
+  ]);
+  assert.equal(model.allParentKeys.includes(toHostScopedKey("host-1", "lead-delegated-only")), false);
+  assert.equal(model.allParentKeys.includes(toHostScopedKey("host-1", "cross-sub")), false);
+}); // 结束 TC-MSG001-04
+
+test("TC-MSG001-05: 搜索命中临时展开计算、单仓/1-repo/.paseo-chat/Bots 回归与 buildRepoSessionCreateOptions 校验", () => { // 覆盖 CONTRACT-MSG001-02/05 搜索与兼容
+  const multiMeta = makeMsg001Meta("search-multi"); // 双子仓多仓工作区
+  const oneRepoMeta: MultiRepoMeta = { // 1-repo 特例工作区
+    ...makeMsg001Meta("search-one"),
+    repos: [multiMeta.repos[0]!],
+  };
+
+  const wsMulti = makeWorkspace({ id: "ws-m", directory: multiMeta.rootDir, projectRootPath: multiMeta.rootDir, title: "Multi App" });
+  const wsOneRepo = makeWorkspace({ id: "ws-one", directory: oneRepoMeta.rootDir, projectRootPath: oneRepoMeta.rootDir, title: "One Repo" });
+  const wsSingle = makeWorkspace({ id: "ws-s", projectId: "proj-s", directory: "/src/plain", projectRootPath: "/src/plain", title: "Plain Single" });
+  const wsChat = makeWorkspace({
+    id: "ws-chat",
+    projectId: "proj-chat",
+    directory: "/Users/me/.paseo-chat",
+    projectRootPath: "/Users/me/.paseo-chat",
+    title: "Chat",
+  });
+  const wsBots = makeWorkspace({
+    id: "ws-bots",
+    projectId: "proj-bots",
+    projectDisplayName: "Bots",
+    kind: "directory",
+    directory: "/Users/me/.paseo/plugins/paseo-bots/shared/Bots",
+    projectRootPath: "/Users/me/.paseo/plugins/paseo-bots/shared/Bots",
+  });
+
+  const multiMap = new Map<string, MultiRepoMeta>([
+    [toHostScopedKey("host-1", "ws-m"), multiMeta],
+    [toHostScopedKey("host-1", "ws-one"), oneRepoMeta],
+  ]);
+
+  const agParentA = makeAgent({ // A 仓父会话
+    id: "ag-a-parent",
+    workspaceId: "ws-m",
+    cwd: multiMeta.rootDir,
+    labels: { "paseo.multi-repo.repo-alias": "ins-matrix-public" },
+    title: "[ins-matrix-public] 网关重构",
+  });
+  const agGrandA = makeAgent({ // A 仓孙会话（仅此节点标题含关键词 "needle-grand"）
+    id: "ag-a-grand",
+    workspaceId: "ws-m",
+    cwd: multiMeta.rootDir,
+    parentAgentId: "ag-a-parent",
+    title: "排查 needle-grand 内存泄漏",
+  });
+  const agSingle = makeAgent({ id: "ag-single", workspaceId: "ws-s", title: "单仓任务" });
+  const agOneRepo = makeAgent({ id: "ag-one", workspaceId: "ws-one", title: "单子仓任务" });
+  const agChat = makeAgent({ id: "ag-chat", workspaceId: "ws-chat", title: "自由对话" });
+
+  // 1) 全量无搜索：验证 1-repo/单仓 repoSessionGroups=[] 且 unassignedAgentForest 等于 agentForest，chat/bots 分组无回归
+  const fullModel = buildUnifiedSidebarModel({
+    workspaces: [wsMulti, wsOneRepo, wsSingle, wsChat, wsBots],
+    multiRepoMap: multiMap,
+    agents: [agParentA, agGrandA, agSingle, agOneRepo, agChat],
+    ownChatDir: "/Users/me/.paseo-chat",
+  });
+  assert.equal(fullModel.chatEntries.length, 1); // .paseo-chat 保留
+  assert.equal(fullModel.botsEntries.length, 1); // Bots 保留
+  const oneEntry = fullModel.workspaceEntries.find((e) => e.workspace.id === "ws-one")!;
+  const singleEntry = fullModel.workspaceEntries.find((e) => e.workspace.id === "ws-s")!;
+  assert.deepEqual(oneEntry.repoSessionGroups, []); // 1-repo 不进入多仓分区
+  assert.equal(oneEntry.unassignedAgentForest, oneEntry.agentForest);
+  assert.deepEqual(singleEntry.repoSessionGroups, []); // 普通单仓不进入多仓分区
+  assert.equal(singleEntry.unassignedAgentForest, singleEntry.agentForest);
+
+  // 2) 空查询不产生任何临时展开键
+  const multiEntry = fullModel.workspaceEntries.find((e) => e.workspace.id === "ws-m")!;
+  const emptyExpand = collectSearchExpandedKeys({
+    searchQuery: "   ",
+    unassignedAgentForest: multiEntry.unassignedAgentForest,
+    repoSessionGroups: multiEntry.repoSessionGroups,
+  });
+  assert.equal(emptyExpand.repoIds.size, 0);
+  assert.equal(emptyExpand.parentAgentKeys.size, 0);
+
+  // 3) 按子仓名搜索 "uranus"：命中多仓工作区并临时展开 uranus 子仓，不误展开父会话
+  const byRepoModel = buildUnifiedSidebarModel({
+    workspaces: [wsMulti, wsOneRepo, wsSingle],
+    multiRepoMap: multiMap,
+    agents: [agParentA, agGrandA, agSingle, agOneRepo],
+    searchQuery: "uranus",
+  });
+  assert.deepEqual(
+    byRepoModel.workspaceEntries.map((e) => e.workspace.id),
+    ["ws-m"],
+  );
+  const byRepoExpand = collectSearchExpandedKeys({
+    searchQuery: "uranus",
+    unassignedAgentForest: byRepoModel.workspaceEntries[0]!.unassignedAgentForest,
+    repoSessionGroups: byRepoModel.workspaceEntries[0]!.repoSessionGroups,
+  });
+  assert.deepEqual(Array.from(byRepoExpand.repoIds), ["repo-uranus"]);
+  assert.equal(byRepoExpand.parentAgentKeys.size, 0);
+
+  // 4) 按仅存在于子仓孙会话的标题关键词 "needle-grand" 搜索：同时临时展开 A 子仓与祖先父会话 ag-a-parent
+  const byGrandModel = buildUnifiedSidebarModel({
+    workspaces: [wsMulti, wsOneRepo, wsSingle],
+    multiRepoMap: multiMap,
+    agents: [agParentA, agGrandA, agSingle, agOneRepo],
+    searchQuery: "needle-grand",
+  });
+  assert.deepEqual(
+    byGrandModel.workspaceEntries.map((e) => e.workspace.id),
+    ["ws-m"],
+  );
+  assert.deepEqual(byGrandModel.allParentKeys, [toHostScopedKey("host-1", "ag-a-parent")]);
+  const byGrandExpand = collectSearchExpandedKeys({
+    searchQuery: "needle-grand",
+    unassignedAgentForest: byGrandModel.workspaceEntries[0]!.unassignedAgentForest,
+    repoSessionGroups: byGrandModel.workspaceEntries[0]!.repoSessionGroups,
+  });
+  assert.deepEqual(Array.from(byGrandExpand.repoIds), ["repo-ins"]);
+  assert.deepEqual(Array.from(byGrandExpand.parentAgentKeys), [toHostScopedKey("host-1", "ag-a-parent")]);
+
+  // 5) 未命中词搜索：工作区全部过滤、allParentKeys 为空
+  const missModel = buildUnifiedSidebarModel({
+    workspaces: [wsMulti, wsOneRepo, wsSingle],
+    multiRepoMap: multiMap,
+    agents: [agParentA, agGrandA, agSingle, agOneRepo],
+    searchQuery: "non-existent-keyword-xyz",
+  });
+  assert.equal(missModel.workspaceEntries.length, 0);
+  assert.deepEqual(missModel.allParentKeys, []);
+
+  // 6) 复核 buildRepoSessionCreateOptions 含完整 workspaceId、repo-id/alias 与 service-worker 标记
+  const createOpts = buildRepoSessionCreateOptions({
+    workspaceId: "ws-m",
+    repo: multiMeta.repos[1]!,
+    providerModel: "codex/gpt-5",
+  });
+  assert.equal(createOpts.workspaceId, "ws-m");
+  assert.equal(createOpts.metadata.multiRepoRole, "service-worker");
+  assert.equal(createOpts.metadata.multiRepoRepoId, "repo-uranus");
+  assert.equal(createOpts.metadata.multiRepoRepoAlias, "uranus");
+  assert.equal(createOpts.labels["paseo.multi-repo.role"], "service-worker");
+  assert.equal(createOpts.labels["paseo.multi-repo.repo-id"], "repo-uranus");
+  assert.equal(createOpts.labels["paseo.multi-repo.repo-alias"], "uranus");
+}); // 结束 TC-MSG001-05

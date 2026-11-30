@@ -150,6 +150,12 @@ function getStringField(obj: Readonly<Record<string, unknown>> | undefined, key:
 interface RoleMarkers {
   isWorkerMarked: boolean;
   hasNonLeadRoleMarker: boolean;
+  // 改动原因：保留分源仓位标记字段；业务背景：供 resolveTargetRepoForWorker 按 CONTRACT-MSG001-06 与前端 CONTRACT-MSG001-01 完全同序选仓；影响范围：extractRoleMarkers 与 resolveTargetRepoForWorker
+  metaRepoAlias: string | null;
+  labelRepoAlias: string | null;
+  legacyLabelRepoAlias: string | null;
+  metaRepoId: string | null;
+  labelRepoId: string | null;
   repoIdHint: string | null;
   repoAliasHint: string | null;
   worktreePathHint: string | null;
@@ -162,25 +168,44 @@ function extractRoleMarkers(request: PluginSessionOpenRequest): RoleMarkers {
     getStringField(request.labels, "multi-repo-role");
   const envRole = getStringField(request.env, "PASEO_MULTI_REPO_ROLE");
 
-  const isWorkerMarked = metaRole === "service-worker" || labelRole === "service-worker";
+  // 改动原因：分源提取五类显式仓位字段；业务背景：消除提前合并导致的标准/旧键 alias 与 metadata repoId 选仓顺位分歧（RISK-MSG001-06）；影响范围：extractRoleMarkers / resolveTargetRepoForWorker
+  const metaRepoAlias = getStringField(request.metadata, "multiRepoRepoAlias");
+  const labelRepoAlias = getStringField(request.labels, "paseo.multi-repo.repo-alias");
+  const legacyLabelRepoAlias = getStringField(request.labels, "multi-repo-alias");
+  const metaRepoId = getStringField(request.metadata, "multiRepoRepoId");
+  const labelRepoId = getStringField(request.labels, "paseo.multi-repo.repo-id");
+
+  // 改动原因：提取显式 lead 声明标志；业务背景：允许显式 lead 会话附带仓位上下文而不被误降级为 Worker（CONTRACT-MSG001-06）；影响范围：isWorkerMarked 判定
+  const isExplicitLead = metaRole === "lead" || labelRole === "lead" || envRole === "lead";
+  // 改动原因：判断请求是否携带任意显式子仓定位标记；业务背景：仅带 repo-alias / repo-id 未传 role 时也必须 fail-closed 视为 Worker 防提权（RISK-MSG001-01）；影响范围：isWorkerMarked 与 hasNonLeadRoleMarker
+  const hasRepoHint = Boolean(
+    metaRepoAlias || labelRepoAlias || legacyLabelRepoAlias || metaRepoId || labelRepoId,
+  );
+
+  // 改动原因：补强防提权判定，未显式声明 lead 但携带子仓提示即锁定为 service-worker；业务背景：防止 CLI/手工建会话漏传 role 在聚合根提权为 Lead；影响范围：agent.open.before 角色判定与工具边界
+  const isWorkerMarked =
+    metaRole === "service-worker" ||
+    labelRole === "service-worker" ||
+    (!isExplicitLead && hasRepoHint);
   const hasNonLeadRoleMarker =
     isWorkerMarked ||
     (metaRole !== null && metaRole !== "lead") ||
     (labelRole !== null && labelRole !== "lead") ||
     (envRole !== null && envRole !== "lead");
 
-  const repoIdHint =
-    getStringField(request.metadata, "multiRepoRepoId") ??
-    getStringField(request.labels, "paseo.multi-repo.repo-id");
-  const repoAliasHint =
-    getStringField(request.metadata, "multiRepoRepoAlias") ??
-    getStringField(request.labels, "paseo.multi-repo.repo-alias") ??
-    getStringField(request.labels, "multi-repo-alias");
+  // 改动原因：保留聚合 repoIdHint / repoAliasHint 字段；业务背景：供元数据不可用或仓位无效时的 fail-closed 提示与 env 透出复用；影响范围：fail-closed 分支输出
+  const repoIdHint = metaRepoId ?? labelRepoId;
+  const repoAliasHint = metaRepoAlias ?? labelRepoAlias ?? legacyLabelRepoAlias;
   const worktreePathHint = getStringField(request.metadata, "multiRepoWorktreePath");
 
   return {
     isWorkerMarked,
     hasNonLeadRoleMarker,
+    metaRepoAlias,
+    labelRepoAlias,
+    legacyLabelRepoAlias,
+    metaRepoId,
+    labelRepoId,
     repoIdHint,
     repoAliasHint,
     worktreePathHint,
@@ -192,16 +217,35 @@ async function resolveTargetRepoForWorker(
   meta: MultiRepoMeta,
   markers: RoleMarkers,
 ): Promise<RepoBinding | null> {
-  if (markers.repoIdHint) {
-    const byId = meta.repos.find((r) => r.id === markers.repoIdHint);
-    if (byId) return byId;
+  // 改动原因：第 1 顺位按 metadata.multiRepoRepoAlias 匹配子仓；业务背景：严格对齐前端 CONTRACT-MSG001-01 第 1 步，无效值自动顺延；影响范围：Worker 目标仓绑定
+  if (markers.metaRepoAlias) {
+    const byMetaAlias = meta.repos.find((r) => r.alias === markers.metaRepoAlias);
+    if (byMetaAlias) return byMetaAlias;
   }
-  if (markers.repoAliasHint) {
-    const byAlias = meta.repos.find((r) => r.alias === markers.repoAliasHint);
-    if (byAlias) return byAlias;
+  // 改动原因：第 2 顺位按 labels["paseo.multi-repo.repo-alias"] 匹配子仓；业务背景：保证标准 label alias 优先于 metadata.multiRepoRepoId，杜绝前后端展示与绑定分歧（RISK-MSG001-06）；影响范围：Worker 目标仓绑定
+  if (markers.labelRepoAlias) {
+    const byLabelAlias = meta.repos.find((r) => r.alias === markers.labelRepoAlias);
+    if (byLabelAlias) return byLabelAlias;
   }
+  // 改动原因：第 3 顺位按兼容旧键 labels["multi-repo-alias"] 匹配子仓；业务背景：与前端同序位于 metadata.multiRepoRepoId 之前，避免旧标签冲突失真；影响范围：Worker 目标仓绑定
+  if (markers.legacyLabelRepoAlias) {
+    const byLegacyAlias = meta.repos.find((r) => r.alias === markers.legacyLabelRepoAlias);
+    if (byLegacyAlias) return byLegacyAlias;
+  }
+  // 改动原因：第 4 顺位按 metadata.multiRepoRepoId 匹配子仓；业务背景：对齐前端第 4 步，无效 ID 继续顺延下一顺位；影响范围：Worker 目标仓绑定
+  if (markers.metaRepoId) {
+    const byMetaId = meta.repos.find((r) => r.id === markers.metaRepoId);
+    if (byMetaId) return byMetaId;
+  }
+  // 改动原因：第 5 顺位按 labels["paseo.multi-repo.repo-id"] 匹配子仓；业务背景：完成 5 级显式仓位标签与前端严格同序对齐；影响范围：Worker 目标仓绑定
+  if (markers.labelRepoId) {
+    const byLabelId = meta.repos.find((r) => r.id === markers.labelRepoId);
+    if (byLabelId) return byLabelId;
+  }
+  // 改动原因：第 6 顺位按 request.cwd 目录边界匹配子仓 worktreePath；业务背景：显式标签缺失或全部无效时回退至当前工作目录匹配；影响范围：Worker 目标仓绑定
   const byCwd = await matchRepoByCwd(request.cwd, meta.repos);
   if (byCwd) return byCwd;
+  // 改动原因：第 7 顺位按 metadata.multiRepoWorktreePath 目录边界匹配子仓；业务背景：兜底宿主覆写 cwd 为聚合根但保留目标 worktree 路径的场景；影响范围：Worker 目标仓绑定
   if (markers.worktreePathHint) {
     const byHintPath = await matchRepoByCwd(markers.worktreePathHint, meta.repos);
     if (byHintPath) return byHintPath;
@@ -242,20 +286,35 @@ function buildWorkerInstruction(meta: MultiRepoMeta, target: RepoBinding): strin
   ].join("\n");
 }
 
-function buildFailClosedWorkerInstruction(
-  aliasHint: string | null,
-  worktreePathHint: string | null,
-): string {
-  const targetLabel = aliasHint ?? "unknown";
-  const scopeLine = worktreePathHint
-    ? `允许写入范围仅限目标子仓绝对路径: ${worktreePathHint}。`
-    : "由于工作区元数据暂时不可用，当前处于只读安全降级模式，禁止修改其他目录文件。";
+/**
+ * P1-3：清除请求继承的 PASEO_MULTI_REPO_TARGET_CWD 环境变量。
+ * 原因：在 fail-closed 降级路径下，尚未经 meta.repos 核验出可信 RepoBinding，必须剥离父进程或请求侧透传的目标目录变量防止误导写入。
+ * 业务背景：确保仅在命中受信 RepoBinding 时才向外发布 PASEO_MULTI_REPO_TARGET_CWD。
+ * 影响范围：`createAgentOpenBeforeHandler` 全部 3 处 fail-closed 降级分支。
+ */
+function stripTargetCwdEnv( // 从环境变量副本中移除 PASEO_MULTI_REPO_TARGET_CWD
+  env: Readonly<Record<string, string>> | undefined, // 原始请求环境变量
+): Record<string, string> { // 返回不含 PASEO_MULTI_REPO_TARGET_CWD 的新环境变量对象
+  const cleaned: Record<string, string> = { ...(env ?? {}) }; // 浅拷贝避免修改调用方原始对象
+  delete cleaned.PASEO_MULTI_REPO_TARGET_CWD; // 显式清除可能继承的目标可写目录变量
+  return cleaned; // 返回净化后的环境变量集合
+} // 结束 stripTargetCwdEnv
+
+/**
+ * P1-3：构造 fail-closed 只读安全降级系统指令（严禁将不可信 worktreePathHint 作为允许写入范围）。
+ * 原因：元数据不可用或全链未匹配有效子仓时，绝不能把请求侧未校验的路径提示发布为可写目录。
+ * 业务背景：保证无受信 RepoBinding 时严格锁定只读降级模式，阻止越界写与二次派发。
+ * 影响范围：`createAgentOpenBeforeHandler` 全部 fail-closed 分支。
+ */
+function buildFailClosedWorkerInstruction( // 构造无受信子仓时的只读安全降级指令
+  aliasHint: string | null, // 可选子仓别名提示（仅用于标识会话标签，不授权写入）
+): string { // 返回只读安全降级系统提示词
+  const targetLabel = aliasHint ?? "unknown"; // 无提示时统一标记为 unknown
   return [
-    `[Multi-Repo Worker: ${targetLabel}] 当前会话已锁定为 Service Worker（fail-closed 模式）。`,
-    scopeLine,
-    "兄弟仓仅作只读参照，严禁修改兄弟仓文件，严禁二次派发子 Agent。",
+    `[Multi-Repo Worker: ${targetLabel}] 当前会话已锁定为 Service Worker（fail-closed 模式）。`, // 保留 Worker 与 fail-closed 标识
+    "由于工作区元数据不可用或目标子仓未通过受信拓扑核验，当前处于只读安全降级模式，严禁修改任何目录文件，严禁二次派发子 Agent。", // P1-3：统一强制只读降级，不引用不可信路径
   ].join("\n");
-}
+} // 结束 buildFailClosedWorkerInstruction
 
 function requireMultiRepoWorkspace(agent: PluginHookAgent): string {
   if (!agent.workspaceId) {
@@ -574,23 +633,20 @@ export function createAgentOpenBeforeHandler(
     const meta = await readMultiRepoMetaBounded(paseo, request.workspaceId, index);
     const preservedTools = request.tools.filter((tool) => !MULTI_REPO_TOOL_NAMES.has(tool.name));
 
-    // S1 + S8: 已标记为 service-worker 的 Agent 即使元数据不可用也必须 fail-closed，绝不透传或提权为 Lead
+    // S1 + S8 + P1-3: 已标记为 service-worker 的 Agent 即使元数据不可用也必须 fail-closed 只读降级，绝不发布不可信可写目录或保留继承 TARGET_CWD
     if (!meta) {
       if (markers.isWorkerMarked) {
         return {
           ...request,
           appendSystemPrompt: [
             ...(request.appendSystemPrompt ?? []),
-            buildFailClosedWorkerInstruction(markers.repoAliasHint, markers.worktreePathHint),
+            buildFailClosedWorkerInstruction(markers.repoAliasHint), // P1-3：仅传 aliasHint，声明只读安全降级且不透出不可信 worktreePathHint
           ],
           env: {
-            ...request.env,
+            ...stripTargetCwdEnv(request.env), // P1-3：剥离继承的 PASEO_MULTI_REPO_TARGET_CWD 且绝不写入 markers.worktreePathHint
             PASEO_MULTI_REPO_ROLE: "service-worker",
             ...(markers.repoAliasHint ? { PASEO_MULTI_REPO_ALIAS: markers.repoAliasHint } : {}),
             ...(markers.repoIdHint ? { PASEO_MULTI_REPO_REPO_ID: markers.repoIdHint } : {}),
-            ...(markers.worktreePathHint
-              ? { PASEO_MULTI_REPO_TARGET_CWD: markers.worktreePathHint }
-              : {}),
           },
           tools: [...preservedTools, ...workerTools],
         };
@@ -608,18 +664,15 @@ export function createAgentOpenBeforeHandler(
           ...request,
           appendSystemPrompt: [
             ...(request.appendSystemPrompt ?? []),
-            buildFailClosedWorkerInstruction(markers.repoAliasHint, markers.worktreePathHint),
+            buildFailClosedWorkerInstruction(markers.repoAliasHint), // P1-3：全链未命中受信 RepoBinding 时严格只读降级，不透出伪造路径
           ],
           env: {
-            ...request.env,
+            ...stripTargetCwdEnv(request.env), // P1-3：清除继承的 PASEO_MULTI_REPO_TARGET_CWD，绝不发布未核验路径
             PASEO_MULTI_REPO_ROLE: "service-worker",
             PASEO_MULTI_REPO_ROOT: meta.rootDir,
             PASEO_MULTI_REPO_MANIFEST: manifestPath,
             ...(markers.repoAliasHint ? { PASEO_MULTI_REPO_ALIAS: markers.repoAliasHint } : {}),
             ...(markers.repoIdHint ? { PASEO_MULTI_REPO_REPO_ID: markers.repoIdHint } : {}),
-            ...(markers.worktreePathHint
-              ? { PASEO_MULTI_REPO_TARGET_CWD: markers.worktreePathHint }
-              : {}),
           },
           tools: [...preservedTools, ...workerTools],
         };
@@ -685,10 +738,10 @@ export function createAgentOpenBeforeHandler(
         ...request,
         appendSystemPrompt: [
           ...(request.appendSystemPrompt ?? []),
-          buildFailClosedWorkerInstruction(markers.repoAliasHint, markers.worktreePathHint),
+          buildFailClosedWorkerInstruction(markers.repoAliasHint), // P1-3：非 Lead 角色降级分支同样严格只读且不透出不可信路径
         ],
         env: {
-          ...request.env,
+          ...stripTargetCwdEnv(request.env), // P1-3：剥离可能继承的 PASEO_MULTI_REPO_TARGET_CWD 防止未核验可写目录泄漏
           PASEO_MULTI_REPO_ROLE: "service-worker",
           PASEO_MULTI_REPO_ROOT: meta.rootDir,
           PASEO_MULTI_REPO_MANIFEST: manifestPath,

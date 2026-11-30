@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { verifyMsg001 } from "./msg001-cases.mjs"; // 引入 MSG-001 侧边栏按子仓挂载会话真浏览器验收套件
 
 const require = createRequire(import.meta.url);
 const playwrightPath =
@@ -27,6 +28,8 @@ const CHROME_EXECUTABLE =
 const PASEO_APP_URL = process.env.PASEO_APP_URL || "https://app.paseo.sh";
 const IS_ISOLATED =
   process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1";
+const IS_MSG001 = // 支持显式 --msg001 或 PASEO_E2E_MSG001=1 触发 MSG-001 验收用例接入
+  process.argv.includes("--msg001") || process.env.PASEO_E2E_MSG001 === "1"; // 仅在显式开启时串联 TC-MSG001-13..18
 const PLUGIN_ROOT_DIR = path.resolve(import.meta.dirname, "../..");
 const DAEMON_HOST = process.env.PASEO_DAEMON_HOST || "127.0.0.1";
 let DAEMON_PORT = process.env.PASEO_DAEMON_PORT || "6767";
@@ -785,6 +788,7 @@ async function main() {
   const createdProjectIds = [];
   const createdWorkspaceIds = [];
   let singleWorkspaceId = null; // 记录 Case 3 对照用单仓工作区 ID，供 Case 2 精确排除防误命中
+  let multiWorkspaceId = null; // 记录 Case 2 创建的多仓工作区 ID，供 MSG-001 用例在归档前接入验收
   let tempRepos = [];
   let createdSetName = `E2E-Set-${RUN_ID}`;
   let createdSetSaved = false;
@@ -917,6 +921,7 @@ async function main() {
           const parsed = JSON.parse(out);
           if (parsed?.projectId) {
             createdProjectIds.push(parsed.projectId);
+            repo.projectId = parsed.projectId; // 挂载已注册 projectId 供 MSG-001 1-repo 对照用例复用
             if (repo.role === "single") {
               // 创建 1 个单仓 Workspace，供 Case 3 验证「单仓项目」Atrium 风格分组
               try {
@@ -1253,6 +1258,7 @@ async function main() {
             });
             let rootDirValid = false; // 标记新建多仓工作区目录是否严格位于临时 multi-workspaces 目录下
             if (createdWs?.workspaceId) {
+              multiWorkspaceId = createdWs.workspaceId; // 记录多仓工作区 ID 供 MSG-001 用例复用
               createdWorkspaceIds.push(createdWs.workspaceId);
               const candidateRootDir =
                 createdWs.cwd ||
@@ -1639,6 +1645,25 @@ async function main() {
           status: case4Ok ? "PASS" : "FAIL",
           details: case4Details.join("; "),
         };
+
+        // =========================================================================
+        // MSG-001 · 多仓侧边栏按子仓挂载会话（TC-MSG001-13..18，显式 --msg001 / PASEO_E2E_MSG001=1 时运行）
+        // =========================================================================
+        if (IS_MSG001) { // 在 Case 5 归档销毁工作区前接入 MSG-001 真实浏览器验收用例
+          await verifyMsg001({ // 复用本轮隔离多仓与单仓夹具执行 TC-MSG001-13..18
+            page, // 当前已登录页面
+            context, // 浏览器上下文（供 390px 触控 CDP 会话使用）
+            report, // 共享 E2E 结构化报告对象
+            runId: RUN_ID, // 本次唯一运行标识
+            root: multiRepoRootDir, // 多仓聚合根目录
+            workspaceId: multiWorkspaceId, // 多仓工作区 ID
+            singleWorkspaceId, // 单仓对照工作区 ID
+            tempRepos, // 已注册临时仓库元数据（含 projectId）
+            tempRoot: TEMP_REPO_ROOT, // 临时仓库根目录
+            wsUrl: `ws://${DAEMON_HOST}:${DAEMON_PORT}/ws`, // 隔离 Daemon WebSocket 地址
+            capture: (name) => captureAndInspect(page, name), // 复用统一截屏与 DOM 指标采集器
+          }); // 完成 MSG-001 用例执行
+        } // 结束 MSG-001 接入区块
 
         // =========================================================================
         // Case 5 · T2/S3 归档安全预检弹窗（ArchiveConfirmModal）与真实归档清理

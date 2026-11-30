@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native"; // MSG-001 TC-17：引入 Platform 与 ViewStyle，在 Web 端解除子仓行容器的堆叠上下文锁定以释放真实触控热区；影响范围：MultiRepoSidebar.tsx 内部样式定义
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import * as pluginClient from "@getpaseo/plugin/client";
@@ -33,9 +33,12 @@ import {
 } from "../changes/diff-model";
 import {
   collapseAllSubAgents,
+  expandAllMultiRepos, // MSG-001：工具栏「展开子会话」同步展开已折叠子仓（CONTRACT-MSG001-04/05）
   expandAllSubAgents,
+  expandMultiRepo, // MSG-001：新建子仓会话成功后自动展开目标子仓（CONTRACT-MSG001-04/05）
   getUiStoreSnapshot, // 安装宿主导航控制器时读取最新的持久化偏好。
   setFocusedRepo,
+  toggleMultiRepo, // MSG-001：点击子仓行左侧折叠箭头切换子仓会话折叠态（CONTRACT-MSG001-04/05）
   toggleMultiWorkspace,
   toggleParentAgent,
   toggleProjectGroupCollapsed,
@@ -70,6 +73,7 @@ import {
   CHAT_DIR_NAME,
   buildRepoSessionCreateOptions,
   buildUnifiedSidebarModel,
+  collectSearchExpandedKeys, // MSG-001：复用纯函数计算搜索态下需要临时展开的子仓 ID 与祖先父会话键（CONTRACT-MSG001-05）
   formatSubSessionCaption,
   groupAgentsByWorkspace,
   isBotsProject,
@@ -83,6 +87,7 @@ import {
   toHostScopedKey,
   type AgentLike,
   type AgentTreeNode,
+  type MultiRepoSessionGroup, // MSG-001：多仓单子仓归位会话分组类型（CONTRACT-MSG001-02/05）
   type ProjectSnapshotLike,
   type UnifiedProjectGroupItem,
   type UnifiedSidebarItem,
@@ -192,6 +197,12 @@ function RowTrailingStatusOrActions({
   return <StatusRing bucket={bucket} palette={palette} />;
 }
 
+// MSG-001 TC-17：React Native Web 的 View/Pressable 默认附带 z-index: 0 堆叠上下文，会锁死子仓箭头与 `+` 负 margin 扩展热区被后续兄弟行遮挡；Web 端显式设 zIndex: auto 且开放 overflow: visible，仅作用于多仓子仓行容器
+const WEB_SUB_REPO_ROW_STACK_STYLE: ViewStyle =
+  Platform.OS === "web"
+    ? ({ overflow: "visible", zIndex: "auto" } as unknown as ViewStyle) // Web 端取消父层堆叠上下文隔离，确保子仓内高优先级触控热区不被相邻行遮挡
+    : { overflow: "visible" }; // 原生 RN 仅保持不裁剪溢出，避免透传非法非数值 zIndex
+
 /**
  * 行内小图标操作按钮，阻止事件冒泡以避免触发整行打开跳转。
  */
@@ -201,6 +212,7 @@ function CompactActionIconButton({
   color,
   disabled = false,
   hitSlop,
+  touchBox, // MSG-001 TC-17：可选 Web 真实 DOM 触控盒尺寸，用于负 margin 补偿扩大实际可点击区域而不改变视觉占位；影响范围：CompactActionIconButton
   palette,
   onPress,
 }: {
@@ -210,9 +222,16 @@ function CompactActionIconButton({
   readonly disabled?: boolean;
   // 移动端适配：支持按按钮位置定制 hitSlop（独立按钮补足 44x44px，相邻多按钮仅扩展纵向热区避免误触）；影响范围：侧边栏行内图标按钮
   readonly hitSlop?: number | { top?: number; bottom?: number; left?: number; right?: number };
+  // MSG-001 TC-17：React Native Web 下 hitSlop 不扩大 DOM button 盒模型，传入 touchBox 时由外层透明盒承接真实触控热区、内层保持 20x20 视觉图标；影响范围：指定独立图标按钮
+  readonly touchBox?: { readonly width: number; readonly height: number };
   readonly palette: AtriumPalette;
   readonly onPress: () => void;
 }) {
+  // 视觉图标容器固定 20x20，配合仅横向负 margin 维持行尾视觉紧凑，纵向占满本行独立 44px 空间杜绝跨行交叠（P1-2）
+  const visualSize = 20;
+  // 计算外层真实触控盒超出视觉盒的水平单侧负外边距补偿，未传 touchBox 时为 0
+  const touchMarginX = touchBox ? -(touchBox.width - visualSize) / 2 : 0;
+
   return (
     <Pressable
       accessibilityRole="button"
@@ -224,17 +243,48 @@ function CompactActionIconButton({
         e.stopPropagation();
         onPress();
       }}
-      style={({ pressed }) => ({
-        width: 20,
-        height: 20,
-        borderRadius: 5,
-        alignItems: "center",
-        justifyContent: "center",
-        opacity: disabled ? 0.45 : 1,
-        backgroundColor: pressed ? palette.pressed : "transparent",
-      })}
+      style={({ pressed }) =>
+        touchBox
+          ? {
+              width: touchBox.width, // Web 端真实 DOM 可点击宽度（如 44 CSS px），解决 RNW 忽略 hitSlop 问题
+              height: touchBox.height, // Web 端真实 DOM 可点击高度（如 44 CSS px），严格落在 44px 子仓行高内
+              marginHorizontal: touchMarginX, // 仅保留横向负外边距维持行尾 20px 视觉占宽
+              marginVertical: 0, // P1-2：禁止垂直负外边距，彻底消除相邻空仓/折叠仓 `+` 按钮 12px 垂直交叠（保留 >=2px 行间距）
+              alignItems: "center", // 将内层 20x20 视觉图标精确居中在触控热区内
+              justifyContent: "center", // 垂直居中对齐视觉图标
+              zIndex: 2, // 置于行正文之上，防止横向扩展边缘落到同行底行
+              opacity: disabled ? 0.45 : 1, // 禁用态沿用原有透明度反馈
+            }
+          : {
+              width: visualSize, // 未启用 touchBox 时维持原 20px 紧凑宽度，零影响并排操作按钮
+              height: visualSize, // 未启用 touchBox 时维持原 20px 紧凑高度
+              borderRadius: 5, // 保持原圆角高亮样式
+              alignItems: "center", // 水平居中图标
+              justifyContent: "center", // 垂直居中图标
+              opacity: disabled ? 0.45 : 1, // 保持原禁用态透明度
+              backgroundColor: pressed ? palette.pressed : "transparent", // 保持原按压高亮背景
+            }
+      }
     >
-      <Icon name={iconName} size={13} color={color ?? palette.muted} />
+      {({ pressed }) =>
+        touchBox ? (
+          // MSG-001 TC-17：内层保持 20x20 圆角按压反馈，避免 44x44 触控盒在点击时视觉放大突变
+          <View
+            style={{
+              width: visualSize, // 视觉高亮严格限制在原 20px 宽度内
+              height: visualSize, // 视觉高亮严格限制在原 20px 高度内
+              borderRadius: 5, // 沿用原 5px 圆角视觉风格
+              alignItems: "center", // 图标水平居中
+              justifyContent: "center", // 图标垂直居中
+              backgroundColor: pressed ? palette.pressed : "transparent", // 仅内层图标框显示按压背景，外层热区保持透明
+            }}
+          >
+            <Icon name={iconName} size={13} color={color ?? palette.muted} />
+          </View>
+        ) : (
+          <Icon name={iconName} size={13} color={color ?? palette.muted} />
+        )
+      }
     </Pressable>
   );
 }
@@ -246,7 +296,9 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   last,
   parentWorktreeKey,
   multiRepos,
+  hideRepoBadge, // MSG-001：位于子仓分组下方时隐藏冗余 `[alias]` 标签并递归透传（CONTRACT-MSG001-05）
   expandedParentAgents,
+  tempExpandedParentKeys, // MSG-001：搜索命中祖先路径时的渲染期临时展开键集合，绝不回写 ui-store
   activeAgentKey,
   palette,
   onOpenAgent,
@@ -258,7 +310,9 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   readonly last: boolean;
   readonly parentWorktreeKey: string;
   readonly multiRepos?: readonly RepoBinding[];
+  readonly hideRepoBadge?: boolean; // 可选隐藏子仓徽标，默认 false 保持单仓/聚合区旧调用兼容
   readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly tempExpandedParentKeys?: ReadonlySet<string>; // 可选搜索临时展开父键集合，影响渲染期展开与递归透传
   readonly activeAgentKey: string | null;
   readonly palette: AtriumPalette;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -266,15 +320,25 @@ function SubAgentBranch<A extends SidebarAgentItem>({
 }) {
   const [hovered, setHovered] = useState(false);
   const { agent, children, descendantCount, runningDescendantCount } = node;
-  const expanded = Boolean(expandedParentAgents[node.key]);
+  // MSG-001：持久化展开态与搜索临时展开态在渲染期按需合并，绝不改写 ui-store（CONTRACT-MSG001-05）
+  const expanded =
+    Boolean(expandedParentAgents[node.key]) || Boolean(tempExpandedParentKeys?.has(node.key)); // 影响当前节点展开与子节点渲染
   const active = activeAgentKey === node.key;
-  // 优先读取 metadata/labels 标记的子仓 alias，再回退 cwd 前缀匹配
-  const repoAlias = multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null;
+  // MSG-001：子仓下挂会话已处目标仓上下文时隐藏冗余 [alias] 标签，聚合区仍保留归属提示（TC-MSG001-13）
+  const repoAlias = !hideRepoBadge && multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null; // hideRepoBadge=true 时退回无 alias 的干净工作树图标分支
+  // MSG-001：读取跨仓归位至子仓的后代总数与活跃运行数，支持递归跨仓子会话行展示归位副文案（TC-MSG001-14）
+  const delegatedRepoTotal = node.delegatedRepoDescendantCount ?? 0; // 缺省回退 0 保持单仓与旧调用兼容
+  const delegatedRepoRunning = node.delegatedRepoRunningCount ?? 0; // 缺省回退 0 用于运行态配色与副文案
   const caption = formatSubSessionCaption({
     total: descendantCount,
     running: runningDescendantCount,
     expanded,
+    delegatedRepoTotal, // 透传归位子仓后代总数匹配六行真值表
+    delegatedRepoRunning, // 透传归位子仓活跃运行数匹配六行真值表
   });
+  // MSG-001：本地下级或已归位子仓后代任一处于运行态均使用运行态配色（CONTRACT-MSG001-05 / TC-MSG001-14）
+  const captionColor =
+    runningDescendantCount > 0 || delegatedRepoRunning > 0 ? palette.running : palette.muted; // 统一驱动可点击与纯文本两种副文案配色
   const urgentBelow = !expanded ? computeTreeUrgentBucket(children, true) : "done";
   const bucket = mostUrgent(agentBucket(agent), urgentBelow);
   const childContinues = useMemo(() => [...continues, !last], [continues, last]);
@@ -313,20 +377,20 @@ function SubAgentBranch<A extends SidebarAgentItem>({
         <View style={styles.leadingIconCluster}>
           {/* 主图标固定排在最前，消除条件渲染箭头导致同级图标右移 24px 的父子层级误导 */}
           <ProviderMark provider={agent.provider} palette={palette} />
-          {descendantCount > 0 ? ( // 有下级会话时在提供方图标右侧显示折叠按钮
+          {descendantCount > 0 ? (
             <Pressable
-              accessibilityRole="button" // 折叠箭头仍可作为独立按钮访问
-              accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"} // 扩展状态继续对应原有操作文案
-              // 箭头移至图标右侧后收缩左侧热区（left: 4）减少与左侧 ProviderMark 的热区重叠，保留 44px 纵向触控热区与右侧 8px 间隙热区；影响范围：子会话折叠按钮
+              accessibilityRole="button"
+              accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
+              // 箭头移至图标右侧后收缩左侧热区（left: 4）避免吞噬左侧 ProviderMark 点击，保留 44px 纵向触控热区与右侧 8px 间隙热区；影响范围：子会话折叠按钮
               hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
               onPress={(e) => {
-                e.stopPropagation(); // 防止折叠操作同时触发整行跳转
-                toggleParentAgent(node.key); // 仅切换这一行对应的展开状态
+                e.stopPropagation();
+                toggleParentAgent(node.key);
               }}
               style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}
             >
               <Icon
-                name={expanded ? "ChevronDown" : "ChevronRight"} // 按原状态切换箭头方向
+                name={expanded ? "ChevronDown" : "ChevronRight"}
                 size={14}
                 color={palette.muted}
               />
@@ -389,24 +453,37 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               }
             />
           </View>
+          {/* MSG-001：仅当存在本地直属后代时副文案才包在可折叠 Pressable 中；仅存在归位子仓后代时渲染纯信息 Text（TC-MSG001-14） */}
           {caption ? (
-            <Pressable
-              hitSlop={8}
-              onPress={(e) => {
-                e.stopPropagation();
-                toggleParentAgent(node.key);
-              }}
-            >
+            descendantCount > 0 ? ( // 有本地子节点可展开/折叠时保持可点击切换行为
+              <Pressable
+                hitSlop={8}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  toggleParentAgent(node.key);
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 12,
+                    color: captionColor, // 覆盖本地运行态与子仓归位运行态配色
+                  }}
+                >
+                  {caption}
+                </Text>
+              </Pressable>
+            ) : ( // 无本地子节点但存在归位子仓后代时仅展示纯文本，避免无作用的折叠点击
               <Text
-                numberOfLines={1}
+                numberOfLines={1} // 单行截断避免撑高侧边栏会话行
                 style={{
-                  fontSize: 12,
-                  color: runningDescendantCount > 0 ? palette.running : palette.muted,
+                  fontSize: 12, // 与可折叠副文案保持一致字号
+                  color: captionColor, // 归位运行态使用 palette.running，空闲态使用 palette.muted
                 }}
               >
                 {caption}
               </Text>
-            </Pressable>
+            )
           ) : null}
         </View>
       </Pressable>
@@ -421,7 +498,9 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               last={index === children.length - 1}
               parentWorktreeKey={agent.cwd}
               multiRepos={multiRepos}
+              hideRepoBadge={hideRepoBadge} // MSG-001：将隐藏单仓标签标记递归透传至全部孙会话分支
               expandedParentAgents={expandedParentAgents}
+              tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：将搜索临时展开键集合递归透传至深层分支
               activeAgentKey={activeAgentKey}
               palette={palette}
               onOpenAgent={onOpenAgent}
@@ -434,15 +513,18 @@ function SubAgentBranch<A extends SidebarAgentItem>({
 }
 
 /**
- * 多仓工作区树节点（工作区 -> 直属会话树 + 子仓分支行）：
- * - L1 展示 `Layers` 图标与 `N repos` 徽标，hover 原地切换操作条（新建会话 / 安全归档 / 更多菜单）
- * - L2 先展示工作区直属会话 `agentForest`（含可展开子会话），再展示各子仓状态与行尾 `+` 新建会话按钮
+ * 多仓工作区树节点（MSG-001：工作区 -> 聚合未归位会话树 + 各子仓分组及下挂子仓会话树）：
+ * - L1 展示 `Layers` 图标、`N repos` 徽标与全量聚合紧急状态点，hover 原地切换操作条（新建会话 / 安全归档 / 更多菜单）
+ * - L2 上半区展示聚合区未归位会话 `unassignedAgentForest`，下半区按 `repoSessionGroups` 展示各子仓行与可折叠下挂会话树
  */
 function MultiRepoWorkspaceSection({
   workspace,
   meta,
-  agentForest,
+  unassignedAgentForest, // MSG-001：聚合工作区上半区渲染的未归位/跨仓会话森林（CONTRACT-MSG001-05）
+  repoSessionGroups, // MSG-001：按 meta.repos 顺序排列的各子仓归位会话分组列表（CONTRACT-MSG001-05）
   collapsed,
+  collapsedMultiRepos, // MSG-001：持久化的子仓折叠态映射表（键 `${workspaceKey}:${repo.id}`）
+  searchQuery, // MSG-001：当前侧边栏搜索关键词，用于三级折叠搜索临时展开而不改写 ui-store
   focusedRepoId,
   expandedParentAgents,
   activeWorkspaceKey,
@@ -458,8 +540,11 @@ function MultiRepoWorkspaceSection({
 }: {
   readonly workspace: SidebarWorkspaceItem;
   readonly meta: MultiRepoMeta;
-  readonly agentForest: readonly AgentTreeNode<SidebarAgentItem>[];
+  readonly unassignedAgentForest: readonly AgentTreeNode<SidebarAgentItem>[]; // 聚合区会话森林
+  readonly repoSessionGroups: readonly MultiRepoSessionGroup<SidebarAgentItem>[]; // 每仓会话分组
   readonly collapsed: boolean;
+  readonly collapsedMultiRepos: Readonly<Record<string, true>>; // 子仓折叠黑名单映射
+  readonly searchQuery: string; // 搜索关键词用于渲染期临时展开计算
   readonly focusedRepoId: string | null;
   readonly expandedParentAgents: Readonly<Record<string, true>>;
   readonly activeWorkspaceKey: string | null;
@@ -515,8 +600,26 @@ function MultiRepoWorkspaceSection({
 
   const isWorkspaceActive = activeWorkspaceKey === workspaceKey && !activeAgentKey;
   const barColor = worktreeColor(meta.rootDir || workspaceKey, palette);
-  const forestUrgency = computeTreeUrgentBucket(agentForest, true);
-  const overallBucket = mostUrgent(workspaceBucket(workspace.indicator), forestUrgency);
+  // MSG-001：L1 顶行紧急状态聚合工作区状态、聚合区森林及全部子仓森林，确保子仓折叠时紧急提示仍可见（TC-MSG001-15）
+  const overallBucket = mostUrgent(
+    workspaceBucket(workspace.indicator), // 工作区自身指示器优先级
+    computeTreeUrgentBucket(unassignedAgentForest, true), // 聚合区未归位会话树最高紧急度
+    ...repoSessionGroups.map((group) => computeTreeUrgentBucket(group.agentForest, true)), // 各子仓会话树最高紧急度
+  );
+  // MSG-001：三级折叠搜索临时展开（工作区 + 命中子仓 + 命中祖先父会话），纯渲染期计算绝不写 ui-store（TC-MSG001-18）
+  const hasSearchQuery = searchQuery.trim().length > 0; // 判断当前是否处于有效搜索过滤态
+  const searchTempExpansion = useMemo( // 缓存搜索临时展开集合避免无关重算
+    () =>
+      collectSearchExpandedKeys({ // 复用 sidebar-model 纯函数计算需临时展开的子仓 ID 与祖先父会话键
+        searchQuery,
+        unassignedAgentForest,
+        repoSessionGroups,
+      }),
+    [repoSessionGroups, searchQuery, unassignedAgentForest],
+  );
+  const tempExpandedRepoIds = searchTempExpansion.repoIds; // 搜索命中时需临时展开的子仓 ID 集合
+  const tempExpandedParentKeys = searchTempExpansion.parentAgentKeys; // 搜索命中时需临时展开的祖先父会话键集合
+  const effectiveWorkspaceCollapsed = hasSearchQuery ? false : collapsed; // 搜索命中展示的工作区在渲染期临时展开，清空后自动恢复持久化折叠态
   const displayTitle = workspace.title?.trim() || meta.slug || workspace.name;
   const primaryRepo =
     meta.repos.find((repo) => repo.id === focusedRepoId) ?? meta.repos[0] ?? null;
@@ -555,18 +658,18 @@ function MultiRepoWorkspaceSection({
           {/* 多仓聚合图标固定左置，严格位于子行图标（24px）左侧（10px） */}
           <Icon name="Layers" size={14} color={barColor} />
           <Pressable
-            accessibilityRole="button" // 折叠箭头仍可作为独立按钮访问
-            accessibilityLabel={collapsed ? "展开多仓工作区" : "折叠多仓工作区"} // 扩展状态继续对应原有操作文案
+            accessibilityRole="button"
+            accessibilityLabel={effectiveWorkspaceCollapsed ? "展开多仓工作区" : "折叠多仓工作区"} // MSG-001：与渲染期临时展开态保持无障碍标签一致
             // 箭头移至 Layers 右侧后收缩左侧热区（left: 4）并贴合右侧 6px 间隙，保留 44px 纵向热区防误触；影响范围：多仓工作区折叠按钮
             hitSlop={{ top: 12, bottom: 12, left: 4, right: 6 }}
             onPress={(e) => {
-              e.stopPropagation(); // 防止折叠操作同时触发整行跳转
-              toggleMultiWorkspace(workspaceKey); // 仅切换这一行对应的展开状态
+              e.stopPropagation();
+              toggleMultiWorkspace(workspaceKey);
             }}
             style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}
           >
             <Icon
-              name={collapsed ? "ChevronRight" : "ChevronDown"} // 按原状态切换箭头方向
+              name={effectiveWorkspaceCollapsed ? "ChevronRight" : "ChevronDown"} // MSG-001：搜索临时展开时箭头同步朝下展示
               size={14}
               color={palette.muted}
             />
@@ -647,16 +750,18 @@ function MultiRepoWorkspaceSection({
         />
       </Pressable>
 
-      {/* L2 层级：先渲染工作区直属会话（agentForest 含子会话），再渲染各 repo 子行 */}
-      {!collapsed ? (
-        <View style={{ paddingLeft: 6 }}>
-          {agentForest.map((node, index) => (
+      {/* L2 层级（MSG-001 Q4 拓扑）：上半区渲染聚合未归位会话树，下半区按子仓分组渲染子仓行及下挂会话树 */}
+      {!effectiveWorkspaceCollapsed ? ( // MSG-001：使用含搜索临时展开的 effectiveWorkspaceCollapsed 控制 L2 展示
+        <View style={{ paddingLeft: 6, overflow: "visible" }}>
+          {unassignedAgentForest.map((node, index) => ( // 上半区：仅渲染聚合/跨仓未归位会话森林
             <DirectWorkspaceAgentRow
               key={node.key}
               node={node}
-              last={index === agentForest.length - 1}
+              last={index === unassignedAgentForest.length - 1} // 对齐聚合区森林尾项判断
               multiRepos={meta.repos}
+              hideRepoBadge={false} // MSG-001：聚合区保留必要标签显示策略
               expandedParentAgents={expandedParentAgents}
+              tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：透传搜索临时展开祖先父会话键集合
               activeAgentKey={activeAgentKey}
               palette={palette}
               onOpenAgent={onOpenAgent}
@@ -664,7 +769,9 @@ function MultiRepoWorkspaceSection({
             />
           ))}
 
-          {meta.repos.map((repo) => {
+          {repoSessionGroups.map((group) => { // MSG-001 下半区：按 meta.repos 顺序遍历每仓归位分组
+            const { repo } = group; // 取出子仓元数据绑定
+            const hasSessions = group.agents.length > 0; // 判定该子仓是否存在归位会话（控制左箭头、状态点与下挂树）
             const liveRepo = summaryByRepoId.get(repo.id);
             const branchName = liveRepo?.branch ?? repo.branch;
             const changedFiles = liveRepo?.changedFiles ?? 0;
@@ -672,98 +779,192 @@ function MultiRepoWorkspaceSection({
             const isFocused = focusedRepoId === repo.id;
             const repoActionKey = `${workspaceKey}:${repo.id}`;
             const isCreating = creatingRepoKey === repoActionKey;
+            const isRepoCollapsed = Boolean(collapsedMultiRepos[repoActionKey]); // 读取持久化子仓折叠态（未记录即默认展开）
+            // MSG-001：搜索命中该子仓或其内部任一会话/孙会话时仅渲染期临时展开，绝不改写 ui-store（TC-MSG001-18）
+            const effectiveRepoCollapsed =
+              hasSearchQuery && tempExpandedRepoIds.has(repo.id) ? false : isRepoCollapsed;
+            // MSG-001：有会话子仓聚合整棵子仓会话树的最高紧急状态，折叠时亦能通过状态点感知异常或运行态（TC-MSG001-15）
+            const repoBucket = hasSessions
+              ? computeTreeUrgentBucket(group.agentForest, true)
+              : null;
 
             return (
-              <Pressable
+              // MSG-001：每个子仓包裹独立容器并附清晰无障碍分组标签，便于 E2E 按子仓范围断言拓扑归属（TC-MSG001-13..18）；Web 端透出堆叠上下文防相邻子仓遮挡热区（TC-MSG001-17）
+              <View
                 key={repo.id}
-                accessibilityRole="button"
-                accessibilityLabel={`子仓 ${repo.alias} 分支 ${branchName}`}
-                onPress={() => {
-                  setFocusedRepo(workspaceKey, repo.id);
-                  onOpenWorkspace(workspace.ref);
-                }}
-                style={({ pressed }) => ({
-                  minHeight: 30,
-                  paddingVertical: 5,
-                  paddingLeft: 18,
-                  paddingRight: 8,
-                  borderRadius: 6,
-                  marginBottom: 2,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  backgroundColor: isFocused
-                    ? palette.selected
-                    : pressed
-                      ? palette.pressed
-                      : "transparent",
-                })}
+                accessibilityLabel={`子仓分组 ${repo.alias}`}
+                style={WEB_SUB_REPO_ROW_STACK_STYLE} // 开放 overflow 且 Web 端设 zIndex: auto，确保子仓箭头与 `+` 扩展热区不被下方兄弟子仓截断
               >
-                <Icon name="FolderGit2" size={13} color={repoColor} />
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: palette.foreground,
-                    fontSize: 13,
-                    fontWeight: isFocused ? "600" : "500",
-                    flexShrink: 1,
-                    minWidth: 0,
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`子仓 ${repo.alias} 分支 ${branchName}`}
+                  onPress={() => {
+                    setFocusedRepo(workspaceKey, repo.id);
+                    onOpenWorkspace(workspace.ref);
                   }}
+                  style={({ pressed }) => [
+                    WEB_SUB_REPO_ROW_STACK_STYLE, // 保持子仓行不裁剪负 margin 扩展热区且在 Web 端不新建 z-index: 0 堆叠上下文（TC-MSG001-17）
+                    {
+                      minHeight: 44, // P1-2：提升子仓行高至 44px 并配合 marginBottom: 2 形成 46px 中心距，使相邻空仓/折叠仓 `+` 与箭头 0px 垂直交叠
+                      paddingVertical: 0, // P1-2：由 minHeight: 44 + alignItems: "center" 居中排布，避免额外纵向 padding 撑高行距或破坏 46px 中心距
+                      paddingLeft: 18,
+                      paddingRight: 8,
+                      borderRadius: 6,
+                      marginBottom: 2, // P1-2：保留 2px 物理行间距，确保相邻子仓 44px 高按钮间始终保持 >=2px 净空隙
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      backgroundColor: isFocused
+                        ? palette.selected
+                        : pressed
+                          ? palette.pressed
+                          : "transparent",
+                    },
+                  ]}
                 >
-                  {repo.alias}
-                </Text>
-                <View
-                  style={{
-                    flexShrink: 2,
-                    minWidth: 28,
-                    maxWidth: 120,
-                    paddingHorizontal: 5,
-                    paddingVertical: 1,
-                    borderRadius: 4,
-                    borderWidth: 1,
-                    borderColor: withHexAlpha(repoColor, 0.55),
-                    backgroundColor: withHexAlpha(repoColor, palette.dark ? 0.14 : 0.08),
-                  }}
-                >
-                  <Text numberOfLines={1} style={{ fontSize: 11, color: repoColor }}>
-                    {branchName}
-                  </Text>
-                </View>
-                <View style={{ flex: 1 }} />
-                {changedFiles > 0 ? (
-                  <View
+                  {/* P1-2 + 统一「先图标再箭头」规范：保持 FolderGit2 固定左置在前、条件折叠箭头在右侧（与 sidebar-icon-chevron-order.test.ts 一致），同时保留 44px 行高与 marginVertical: 0 零垂直交叠 */}
+                  <View style={[styles.leadingIconCluster, WEB_SUB_REPO_ROW_STACK_STYLE]}>
+                    {/* 子仓目录图标固定左置在折叠箭头之前，统一全侧边栏 6 处折叠行「先图标再箭头」对齐规范 */}
+                    <Icon name="FolderGit2" size={13} color={repoColor} />
+                    {/* MSG-001 P1-2：仅当子仓存在归位会话时在 FolderGit2 右侧渲染折叠箭头，垂直 marginVertical: 0 严格位于 44px 行内零跨行交叠 */}
+                    {hasSessions ? (
+                      <Pressable
+                        accessibilityRole="button" // 声明独立折叠按钮语义供辅助技术与 E2E 定位
+                        accessibilityLabel={
+                          effectiveRepoCollapsed
+                            ? `展开子仓 ${repo.alias} 会话`
+                            : `折叠子仓 ${repo.alias} 会话`
+                        } // 精确区分展开/折叠与所属子仓名，满足 TC-MSG001-15/17/18 定位契约
+                        hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }} // 同步保留与 36x44 扩区一致的原生 RN hitSlop；影响范围：子仓折叠按钮
+                        onPress={(e) => {
+                          e.stopPropagation(); // 阻断冒泡，保证点箭头绝不改写 focusedRepoByWorkspace 或触发工作区导航
+                          toggleMultiRepo(repoActionKey); // 持久化切换该子仓折叠态
+                        }}
+                        style={{
+                          width: 36, // MSG-001 TC-17：Web 端真实 DOM 宽度 36 CSS px，覆盖 [-11, +13] 水平测量点
+                          height: 44, // MSG-001 TC-17：Web 端真实 DOM 高度 44 CSS px，严格落在 44px 子仓行高内
+                          marginHorizontal: -10, // 仅保留横向负外边距抵消扩区占位，维持 16px 视觉宽度不变
+                          marginVertical: 0, // P1-2：禁止垂直负外边距，彻底消除与相邻子仓行的垂直热区交叠
+                          alignItems: "center", // 将内层 16x20 箭头容器水平居中
+                          justifyContent: "center", // 将内层 16x20 箭头容器垂直居中
+                          zIndex: 2, // 置于同行底行之上，确保横向扩展点按由箭头承接
+                        }}
+                      >
+                        {({ pressed }) => (
+                          // MSG-001 TC-17：内层保持原 16x20 视觉尺寸与圆角按压态，避免 36x44 透明触控盒在点击时出现过大背景色块
+                          <View
+                            style={{
+                              width: 16, // 视觉箭头容器保持原 16px 宽
+                              height: TITLE_LINE, // 视觉箭头容器保持原 TITLE_LINE(20px) 高
+                              borderRadius: 4, // 轻圆角按压高亮反馈，匹配紧凑行内风格
+                              alignItems: "center", // 箭头图标水平居中
+                              justifyContent: "center", // 箭头图标垂直居中
+                              backgroundColor: pressed ? palette.pressed : "transparent", // 仅在 16x20 视觉区域显示按压态
+                            }}
+                          >
+                            <Icon
+                              name={effectiveRepoCollapsed ? "ChevronRight" : "ChevronDown"} // 折叠向右、展开向下
+                              size={14}
+                              color={palette.muted}
+                            />
+                          </View>
+                        )}
+                      </Pressable>
+                    ) : null}
+                  </View>
+                  <Text
+                    numberOfLines={1}
                     style={{
-                      borderRadius: 4,
-                      backgroundColor: withHexAlpha(palette.warning, 0.16),
-                      paddingHorizontal: 5,
-                      paddingVertical: 1,
+                      color: palette.foreground,
+                      fontSize: 13,
+                      fontWeight: isFocused ? "600" : "500",
+                      flexShrink: 1,
+                      minWidth: 0,
                     }}
                   >
-                    <Text
-                      style={{ fontSize: 11, color: palette.warning, fontVariant: ["tabular-nums"] }}
-                    >
-                      {changedFiles} 变更
+                    {repo.alias}
+                  </Text>
+                  <View
+                    style={{
+                      flexShrink: 2,
+                      minWidth: 28,
+                      maxWidth: 120,
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      borderWidth: 1,
+                      borderColor: withHexAlpha(repoColor, 0.55),
+                      backgroundColor: withHexAlpha(repoColor, palette.dark ? 0.14 : 0.08),
+                    }}
+                  >
+                    <Text numberOfLines={1} style={{ fontSize: 11, color: repoColor }}>
+                      {branchName}
                     </Text>
                   </View>
-                ) : null}
-                {liveRepo ? (
-                  <DiffStat
-                    additions={liveRepo.additions}
-                    deletions={liveRepo.deletions}
+                  <View style={{ flex: 1 }} />
+                  {changedFiles > 0 ? (
+                    <View
+                      style={{
+                        borderRadius: 4,
+                        backgroundColor: withHexAlpha(palette.warning, 0.16),
+                        paddingHorizontal: 5,
+                        paddingVertical: 1,
+                      }}
+                    >
+                      <Text
+                        style={{ fontSize: 11, color: palette.warning, fontVariant: ["tabular-nums"] }}
+                      >
+                        {changedFiles} 变更
+                      </Text>
+                    </View>
+                  ) : null}
+                  {liveRepo ? (
+                    <DiffStat
+                      additions={liveRepo.additions}
+                      deletions={liveRepo.deletions}
+                      palette={palette}
+                    />
+                  ) : null}
+                  {/* MSG-001：有会话子仓在行尾 `+` 按钮左侧展示聚合状态点，marginRight: 6 叠加行 gap: 6 凑足 12px 间距，与 `+` 的 44x44 负外边距热区完全不重叠（TC-MSG001-15/17） */}
+                  {hasSessions && repoBucket ? (
+                    <View style={{ marginRight: 6 }}>
+                      <StatusRing bucket={repoBucket} palette={palette} />
+                    </View>
+                  ) : null}
+                  {/* P1-1: Paseo 0.18.1 绑定 workspaceId 时宿主可能覆写实际 cwd 为聚合根，标签维持侧栏归属且文案不承诺子仓进程 cwd */}
+                  <CompactActionIconButton
+                    iconName="Plus"
+                    label={`新建归属子仓 ${repo.alias} 的会话（实际 cwd 由宿主工作区决定）`}
+                    disabled={isCreating}
+                    // 移动端适配：保留 hitSlop={12} 兼容原生 RN，同时通过 touchBox 提供 Web 端真实 44x44 CSS px DOM 触控热区（TC-MSG001-17）；影响范围：多仓子仓行新建会话按钮
+                    hitSlop={12}
+                    touchBox={{ width: 44, height: 44 }} // MSG-001 TC-17：真实 44x44 CSS px 触控盒 + 负 margin 保持 20px 视觉占位，确保四向 ±21px 均命中 `+`
                     palette={palette}
+                    onPress={() => onCreateRepoSession(workspace, repo)}
                   />
+                </Pressable>
+
+                {/* MSG-001：子仓下挂归位会话树（未折叠且有会话时缩进渲染，强制 hideRepoBadge 隐藏冗余 [alias] 徽标） */}
+                {hasSessions && !effectiveRepoCollapsed ? (
+                  <View style={{ paddingLeft: 16 }}>
+                    {group.agentForest.map((node, index) => ( // 遍历该子仓独立父子森林渲染根会话及递归后代
+                      <DirectWorkspaceAgentRow
+                        key={node.key}
+                        node={node}
+                        last={index === group.agentForest.length - 1}
+                        multiRepos={meta.repos}
+                        hideRepoBadge={true} // MSG-001：已归位至子仓下展示时隐藏行尾 [alias] 并透传至子分支（TC-MSG001-13）
+                        expandedParentAgents={expandedParentAgents}
+                        tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：透传搜索临时展开祖先父会话键集合（TC-MSG001-18）
+                        activeAgentKey={activeAgentKey}
+                        palette={palette}
+                        onOpenAgent={onOpenAgent}
+                        onArchiveAgent={onArchiveAgent}
+                      />
+                    ))}
+                  </View>
                 ) : null}
-                {/* P1-1: Paseo 0.18.1 绑定 workspaceId 时宿主可能覆写实际 cwd 为聚合根，标签维持侧栏归属且文案不承诺子仓进程 cwd */}
-                <CompactActionIconButton
-                  iconName="Plus"
-                  label={`新建归属子仓 ${repo.alias} 的会话（实际 cwd 由宿主工作区决定）`}
-                  disabled={isCreating}
-                  // 移动端适配：子仓行尾独立 20x20 按钮补足 44x44px 触控热区；影响范围：多仓子仓行新建会话按钮
-                  hitSlop={12}
-                  palette={palette}
-                  onPress={() => onCreateRepoSession(workspace, repo)}
-                />
-              </Pressable>
+              </View>
             );
           })}
         </View>
@@ -779,7 +980,9 @@ function DirectWorkspaceAgentRow({
   node,
   last,
   multiRepos,
+  hideRepoBadge, // MSG-001：位于子仓分组下方时隐藏冗余 `[alias]` 徽标并透传子分支（CONTRACT-MSG001-05）
   expandedParentAgents,
+  tempExpandedParentKeys, // MSG-001：搜索命中祖先路径时的渲染期临时展开键集合，绝不改写 ui-store
   activeAgentKey,
   palette,
   onOpenAgent,
@@ -788,7 +991,9 @@ function DirectWorkspaceAgentRow({
   readonly node: AgentTreeNode<SidebarAgentItem>;
   readonly last: boolean;
   readonly multiRepos?: readonly RepoBinding[];
+  readonly hideRepoBadge?: boolean; // 可选隐藏子仓徽标，默认 false 保持 .paseo-chat/Bots/聚合区兼容
   readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly tempExpandedParentKeys?: ReadonlySet<string>; // 可选搜索临时展开父键集合，影响渲染期展开与递归透传
   readonly activeAgentKey: string | null;
   readonly palette: AtriumPalette;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -796,14 +1001,25 @@ function DirectWorkspaceAgentRow({
 }) {
   const [hovered, setHovered] = useState(false);
   const { agent, children, descendantCount, runningDescendantCount } = node;
-  const expanded = Boolean(expandedParentAgents[node.key]);
+  // MSG-001：渲染期合并持久化展开态与搜索临时展开态，清空搜索后自动还原（TC-MSG001-18）
+  const expanded =
+    Boolean(expandedParentAgents[node.key]) || Boolean(tempExpandedParentKeys?.has(node.key)); // 绝不写入 ui-store
   const active = activeAgentKey === node.key;
-  const repoAlias = multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null;
+  // MSG-001：子仓下挂会话隐藏冗余 `[alias]` 徽标，聚合区保留归属识别（TC-MSG001-13）
+  const repoAlias = !hideRepoBadge && multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null;
+  // MSG-001：读取聚合主会话归位至子仓的后代总数与运行态数量（TC-MSG001-14）
+  const delegatedRepoTotal = node.delegatedRepoDescendantCount ?? 0; // 缺省回退 0 兼容非多仓场景
+  const delegatedRepoRunning = node.delegatedRepoRunningCount ?? 0; // 缺省回退 0 兼容非多仓场景
   const caption = formatSubSessionCaption({
     total: descendantCount,
     running: runningDescendantCount,
     expanded,
+    delegatedRepoTotal, // 传入归位子仓后代总数匹配六行真值表
+    delegatedRepoRunning, // 传入归位子仓运行数匹配六行真值表
   });
+  // MSG-001：本地或归位子仓任一子会话运行中即显示运行态配色（CONTRACT-MSG001-05 / TC-MSG001-14）
+  const captionColor =
+    runningDescendantCount > 0 || delegatedRepoRunning > 0 ? palette.running : palette.muted; // 统一驱动可折叠与纯文本副文案颜色
   const urgentBelow = !expanded ? computeTreeUrgentBucket(children, true) : "done";
   const bucket = mostUrgent(agentBucket(agent), urgentBelow);
 
@@ -838,15 +1054,15 @@ function DirectWorkspaceAgentRow({
         <View style={styles.leadingIconCluster}>
           {/* ProviderMark 置前，避免有子会话时图标右移 24px 误导为下一级缩进 */}
           <ProviderMark provider={agent.provider} palette={palette} />
-          {descendantCount > 0 ? ( // 有下级会话时在提供方图标右侧显示折叠按钮
+          {descendantCount > 0 ? (
             <Pressable
-              accessibilityRole="button" // 折叠箭头仍可作为独立按钮访问
-              accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"} // 扩展状态继续对应原有操作文案
-              // 箭头移至图标右侧后收缩左侧热区（left: 4）减少与左侧图标的热区重叠，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：直属会话折叠按钮
+              accessibilityRole="button"
+              accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
+              // 箭头移至图标右侧后收缩左侧热区（left: 4）防吞噬左侧图标，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：直属会话折叠按钮
               hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
               onPress={(e) => {
-                e.stopPropagation(); // 防止折叠操作同时触发整行跳转
-                toggleParentAgent(node.key); // 仅切换这一行对应的展开状态
+                e.stopPropagation();
+                toggleParentAgent(node.key);
               }}
               style={{
                 width: 16,
@@ -856,7 +1072,7 @@ function DirectWorkspaceAgentRow({
               }}
             >
               <Icon
-                name={expanded ? "ChevronDown" : "ChevronRight"} // 按原状态切换箭头方向
+                name={expanded ? "ChevronDown" : "ChevronRight"}
                 size={14}
                 color={palette.muted}
               />
@@ -908,25 +1124,38 @@ function DirectWorkspaceAgentRow({
               }
             />
           </View>
+          {/* MSG-001：仅当存在本地可折叠下级时包 Pressable；若仅有归位子仓后代则渲染纯文本，绝不套无意义折叠按钮（TC-MSG001-14） */}
           {caption ? (
-            <Pressable
-              // 合并移动端适配：将 59cad13 对直属会话子会话摘要的 hitSlop=8 迁移至 DirectWorkspaceAgentRow；影响范围：直属会话子会话折叠入口
-              hitSlop={8}
-              onPress={(e) => {
-                e.stopPropagation();
-                toggleParentAgent(node.key);
-              }}
-            >
+            descendantCount > 0 ? ( // 存在本地直属后代时保持点击展开/折叠交互
+              <Pressable
+                // 合并移动端适配：将 59cad13 对直属会话子会话摘要的 hitSlop=8 迁移至 DirectWorkspaceAgentRow；影响范围：直属会话子会话折叠入口
+                hitSlop={8}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  toggleParentAgent(node.key);
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 12,
+                    color: captionColor, // 本地或子仓归位后代运行态统一高亮
+                  }}
+                >
+                  {caption}
+                </Text>
+              </Pressable>
+            ) : ( // 无本地直属后代但有归位子仓后代时仅展示纯文本副文案
               <Text
-                numberOfLines={1}
+                numberOfLines={1} // 单行截断防止影响列表行高
                 style={{
-                  fontSize: 12,
-                  color: runningDescendantCount > 0 ? palette.running : palette.muted,
+                  fontSize: 12, // 对齐可折叠副文案字号
+                  color: captionColor, // 归位运行态使用 palette.running，空闲态使用 palette.muted
                 }}
               >
                 {caption}
               </Text>
-            </Pressable>
+            )
           ) : null}
         </View>
       </Pressable>
@@ -941,7 +1170,9 @@ function DirectWorkspaceAgentRow({
               last={index === children.length - 1}
               parentWorktreeKey={agent.cwd}
               multiRepos={multiRepos}
+              hideRepoBadge={hideRepoBadge} // MSG-001：将隐藏单仓标签标记透传至递归子分支（TC-MSG001-13）
               expandedParentAgents={expandedParentAgents}
+              tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：将搜索临时展开键集合透传至递归子分支（TC-MSG001-18）
               activeAgentKey={activeAgentKey}
               palette={palette}
               onOpenAgent={onOpenAgent}
@@ -1086,15 +1317,15 @@ function SingleWorkspaceRow({
           <View style={styles.leadingIconCluster}>
             {/* ProviderMark 置前，确保无子会话行无位移且下级 SubAgentBranch 连接线直落图标下方 */}
             <ProviderMark provider={agent.provider} palette={palette} />
-            {descendantCount > 0 ? ( // 有下级会话时在提供方图标右侧显示折叠按钮
+            {descendantCount > 0 ? (
               <Pressable
-                accessibilityRole="button" // 折叠箭头仍可作为独立按钮访问
-                accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"} // 扩展状态继续对应原有操作文案
-                // 箭头移至图标右侧后收缩左侧热区（left: 4）减少与左侧图标的热区重叠，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：单仓根会话折叠按钮
+                accessibilityRole="button"
+                accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
+                // 箭头移至图标右侧后收缩左侧热区（left: 4）防吞噬左侧图标，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：单仓根会话折叠按钮
                 hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
                 onPress={(e) => {
-                  e.stopPropagation(); // 防止折叠操作同时触发整行跳转
-                  toggleParentAgent(rootNode.key); // 仅切换这一行对应的展开状态
+                  e.stopPropagation();
+                  toggleParentAgent(rootNode.key);
                 }}
                 style={{
                   width: 16,
@@ -1104,7 +1335,7 @@ function SingleWorkspaceRow({
                 }}
               >
                 <Icon
-                  name={expanded ? "ChevronDown" : "ChevronRight"} // 按原状态切换箭头方向
+                  name={expanded ? "ChevronDown" : "ChevronRight"}
                   size={14}
                   color={palette.muted}
                 />
@@ -1390,7 +1621,7 @@ function ProjectGroupSection({
           <Icon name="FolderGit2" size={14} color={palette.muted} />
           {/* 折叠箭头紧随项目图标右侧，保留原有 13px 尺寸与 muted 配色 */}
           <Icon
-            name={collapsed ? "ChevronRight" : "ChevronDown"} // 按原状态切换箭头方向
+            name={collapsed ? "ChevronRight" : "ChevronDown"}
             size={13}
             color={palette.muted}
           />
@@ -1787,6 +2018,11 @@ export function MultiRepoSidebar({
     () => sidebarModel.allParentKeys.some((id) => Boolean(uiState.expandedParentAgents[id])),
     [sidebarModel.allParentKeys, uiState.expandedParentAgents],
   );
+  // MSG-001：检测是否存在已折叠的多仓子仓，用于工具栏「展开子会话」协同与仅有子仓折叠时一键恢复展开（TC-MSG001-18）
+  const hasCollapsedMultiRepos = useMemo(
+    () => Object.keys(uiState.collapsedMultiRepos).length > 0, // 黑名单表非空即存在折叠子仓
+    [uiState.collapsedMultiRepos],
+  );
 
   const refreshMultiRepoWorkspaces = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
@@ -1887,6 +2123,8 @@ export function MultiRepoSidebar({
         const created = await client.agents.create(
           createOptions as Parameters<typeof client.agents.create>[0] & { workspaceId: string },
         );
+        // MSG-001：新建子仓会话成功后自动展开目标子仓（仅清除该仓折叠键，不影响其他仓），确保新会话立即可见（TC-MSG001-16）
+        expandMultiRepo(repoActionKey);
         setFocusedRepo(wsKey, repo.id);
         navigation.openAgent({
           kind: "agent",
@@ -2093,8 +2331,11 @@ export function MultiRepoSidebar({
           key={wsKey}
           workspace={entry.workspace}
           meta={entry.meta}
-          agentForest={entry.agentForest}
+          unassignedAgentForest={entry.unassignedAgentForest} // MSG-001：传递聚合区未归位会话森林供上半区渲染
+          repoSessionGroups={entry.repoSessionGroups} // MSG-001：传递各子仓归位会话分组供下半区挂载
           collapsed={Boolean(uiState.collapsedMultiWorkspaces[wsKey])}
+          collapsedMultiRepos={uiState.collapsedMultiRepos} // MSG-001：传递持久化子仓折叠态映射表
+          searchQuery={searchQuery} // MSG-001：传递搜索词触发三级折叠搜索临时展开
           focusedRepoId={uiState.focusedRepoByWorkspace[wsKey] ?? null}
           expandedParentAgents={uiState.expandedParentAgents}
           activeWorkspaceKey={activeWorkspaceKey}
@@ -2225,6 +2466,7 @@ export function MultiRepoSidebar({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="折叠全部子会话"
+                  // MSG-001：折叠子会话仅收起父子会话树，绝不写入 collapsedMultiRepos（CONTRACT-MSG001-05 / TC-MSG001-18）
                   onPress={collapseAllSubAgents}
                   style={({ pressed }) => [
                     styles.toggleAllBtn,
@@ -2239,11 +2481,15 @@ export function MultiRepoSidebar({
                     折叠子会话
                   </Text>
                 </Pressable>
-              ) : sidebarModel.allParentKeys.length > 0 ? (
+              ) : sidebarModel.allParentKeys.length > 0 || hasCollapsedMultiRepos ? ( // MSG-001：存在可展开父会话或已折叠子仓时均展示「展开子会话」（TC-MSG001-18）
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="展开全部子会话"
-                  onPress={() => expandAllSubAgents(sidebarModel.allParentKeys)}
+                  onPress={() => {
+                    // MSG-001：同步展开全部父子会话树与全部已折叠多仓子仓，覆盖 allParentKeys 为空但子仓折叠场景
+                    expandAllSubAgents(sidebarModel.allParentKeys);
+                    expandAllMultiRepos();
+                  }}
                   style={({ pressed }) => [
                     styles.toggleAllBtn,
                     {
@@ -2758,7 +3004,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     marginTop: 2,
   },
-  leadingIconCluster: { // 五类折叠行共用紧凑容器，保持行首主图标对齐
+  leadingIconCluster: {
     flexDirection: "row", // 图标与紧邻折叠箭头水平同行排列，统一侧边栏 5 处折叠行「先图标再箭头」视觉语言
     alignItems: "center", // 垂直居中对齐主图标与折叠箭头，兼容 14px Icon 与 16x20 ProviderMark/Pressable
     gap: 2, // 缩小图标与折叠箭头内部间距（2px），避免行级 gap: 8/6 与 Chevron SVG 留白叠加导致视觉割裂，且无箭头时宽度与原图标完全一致

@@ -327,4 +327,107 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
     } // 结束订阅生命周期。
   }); // 结束宿主导航偏好覆盖。
 
+  await t.test("10. TC-MSG001-06: collapsedMultiRepos 默认展开、旧版 v1 兼容、坏值清洗、Host/工作区/仓隔离与幂等无通知", () => { // 验证 CONTRACT-MSG001-04 子仓折叠态全契约
+    store.resetUiStoreForTest(); // 从全新默认态开始
+    assert.deepEqual(store.getUiStoreSnapshot().collapsedMultiRepos, {}); // 默认为空对象即所有子仓默认展开
+
+    let notifyCount = 0; // 统计 store 订阅通知次数以验证幂等 no-op 不触发多余重绘
+    const unsub = store.subscribeUiStore(() => { // 注册订阅者并同时激活跨标签 storage 监听
+      notifyCount += 1; // 每次状态真实变更递增计数
+    }); // 结束订阅注册
+    try { // 确保异常时也清理订阅
+      // 1) 读取缺少 collapsedMultiRepos 的旧版 v1 快照：新字段默认 {} 且既有字段无损保留
+      fakeWin.localStorage.setItem( // 写入旧版 v1 快照 JSON
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({
+          collapsedMultiWorkspaces: { "host-1:ws-1": true },
+          expandedParentAgents: { "host-1:ag-1": true },
+          focusedRepoByWorkspace: { "host-1:ws-1": "repo-ins" },
+          toolbarCollapsed: true,
+        }),
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发反序列化与 sanitizeState
+      assert.deepEqual(store.getUiStoreSnapshot().collapsedMultiRepos, {}); // 缺失新字段回退 {}
+      assert.deepEqual(store.getUiStoreSnapshot().collapsedMultiWorkspaces, { "host-1:ws-1": true }); // 保留旧字段
+      assert.deepEqual(store.getUiStoreSnapshot().expandedParentAgents, { "host-1:ag-1": true }); // 保留旧字段
+      assert.deepEqual(store.getUiStoreSnapshot().focusedRepoByWorkspace, { "host-1:ws-1": "repo-ins" }); // 保留旧字段
+      assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, true); // 保留旧字段
+
+      // 2) 清洗坏值：仅接受值为严格 true 且键非空的条目，其余 false/字符串/数字全部丢弃
+      fakeWin.localStorage.setItem( // 写入含新旧字段与非法类型的快照
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({
+          collapsedMultiRepos: {
+            "host-1:ws-1:repo-ins": true, // 合法条目保留
+            "host-1:ws-1:repo-bad-false": false, // 非 true 丢弃
+            "host-1:ws-1:repo-bad-str": "true", // 字符串丢弃
+            "host-1:ws-1:repo-bad-num": 1, // 数字丢弃
+            "": true, // 空键丢弃
+          },
+          focusedRepoByWorkspace: { "host-1:ws-1": "repo-uranus" },
+        }),
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发清洗
+      assert.deepEqual(store.getUiStoreSnapshot().collapsedMultiRepos, {
+        "host-1:ws-1:repo-ins": true,
+      });
+
+      // 3) Host / 工作区 / 仓库三级键隔离 + toggleMultiRepo / expandMultiRepo / expandAllMultiRepos
+      store.resetUiStoreForTest(); // 重置状态准备测试动作
+      const keyHostARepo1 = `${store.toHostScopedKey("host-a", "ws-1")}:repo-ins`; // host-a 同裸 ID 键
+      const keyHostBRepo1 = `${store.toHostScopedKey("host-b", "ws-1")}:repo-ins`; // host-b 同裸 ID 键
+      const keyHostARepo2 = `${store.toHostScopedKey("host-a", "ws-1")}:repo-uranus`; // 同工作区另一子仓键
+
+      const countBeforeEmptyNoop = notifyCount; // 记录空态下调用 no-op 前的通知次数
+      store.expandMultiRepo(keyHostARepo1); // 不存在该键时应直接 no-op，不通知不写存储
+      store.expandAllMultiRepos(); // 已为空时应直接 no-op，不通知不写存储
+      store.toggleMultiRepo(""); // 空 key 安全忽略
+      store.expandMultiRepo(""); // 空 key 安全忽略
+      assert.equal(notifyCount, countBeforeEmptyNoop); // 确认零多余通知
+
+      store.toggleMultiRepo(keyHostARepo1); // 折叠 host-a/ws-1/repo-ins
+      store.toggleMultiRepo(keyHostARepo2); // 折叠 host-a/ws-1/repo-uranus
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiRepos[keyHostARepo1], true); // 目标仓已折叠
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiRepos[keyHostARepo2], true); // 兄弟仓已折叠
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiRepos[keyHostBRepo1], undefined); // host-b 同裸 ID 不受影响
+
+      // 校验持久化内容且合成新快照保持所有旧字段对基线旧 store 可读
+      const rawPersisted = fakeWin.localStorage.getItem(store.UI_STORE_STORAGE_KEY);
+      assert.ok(rawPersisted); // 已写入持久化 JSON
+      const parsedNewSnapshot = JSON.parse(rawPersisted) as Record<string, unknown>;
+      assert.deepEqual(parsedNewSnapshot.collapsedMultiRepos, {
+        [keyHostARepo1]: true,
+        [keyHostARepo2]: true,
+      });
+      assert.deepEqual(parsedNewSnapshot.collapsedProjects, {}); // 旧字段完整存在可读
+      assert.deepEqual(parsedNewSnapshot.collapsedMultiWorkspaces, {}); // 旧字段完整存在可读
+      assert.deepEqual(parsedNewSnapshot.expandedParentAgents, {}); // 旧字段完整存在可读
+      assert.deepEqual(parsedNewSnapshot.focusedRepoByWorkspace, {}); // 旧字段完整存在可读
+      assert.equal(parsedNewSnapshot.diffViewMode, "unified"); // 旧字段完整存在可读
+
+      // 模拟页面刷新重新从 localStorage 读回仍保持折叠态
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY);
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiRepos[keyHostARepo1], true);
+
+      // 单仓 expandMultiRepo 仅清除目标键，不影响兄弟仓；重复调用不触发通知
+      store.expandMultiRepo(keyHostARepo1);
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiRepos[keyHostARepo1], undefined);
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiRepos[keyHostARepo2], true);
+      const countAfterSingleExpand = notifyCount;
+      store.expandMultiRepo(keyHostARepo1); // 重复展开已展开仓 -> no-op
+      assert.equal(notifyCount, countAfterSingleExpand);
+
+      // toggleMultiRepo 再次切换折叠后再用 expandAllMultiRepos 一键恢复全展开
+      store.toggleMultiRepo(keyHostBRepo1);
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiRepos[keyHostBRepo1], true);
+      store.expandAllMultiRepos();
+      assert.deepEqual(store.getUiStoreSnapshot().collapsedMultiRepos, {});
+      const countAfterExpandAll = notifyCount;
+      store.expandAllMultiRepos(); // 已为空重复全展开 -> no-op
+      assert.equal(notifyCount, countAfterExpandAll);
+    } finally { // 结束订阅清理
+      unsub(); // 释放监听器
+    } // 结束 finally
+  }); // 结束 TC-MSG001-06 测试
+
 });

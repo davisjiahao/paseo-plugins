@@ -241,6 +241,26 @@ test("MultiRepoSidebar 全部 5 处折叠行统一为「先图标再箭头」且
   ); // 确认左侧 WorktreeBar 竖条保留
   assert.equal(multiWorktreeBars.length, 1, "MultiRepoWorkspaceSection 应保留左侧 WorktreeBar"); // 确认竖条未被误删
 
+  // 2b. MultiRepoWorkspaceSection 子仓行（MSG-001 新增）：同样遵循先 FolderGit2 再条件折叠箭头，避免图标右移
+  const subRepoPressables = collectJsxElements( // 收集多仓工作区子仓行容器
+    multiRepoFn, // 限定在多仓工作区区块组件内
+    sourceFile, // 沿用共享 AST 上下文
+    (opening) => // 按无障碍标签匹配子仓行外层按钮
+      getJsxTagName(opening, sourceFile) === "Pressable" && // 仅匹配 Pressable 容器
+      Boolean(getJsxAttrText(opening, "accessibilityLabel", sourceFile)?.includes("子仓 ${repo.alias} 分支")), // 精准定位子仓行外层 Pressable，排除内层折叠按钮
+  ); // 完成子仓行收集
+  assert.equal(subRepoPressables.length, 1, "MultiRepoWorkspaceSection 应包含 1 处子仓行 Pressable"); // 确保子仓行唯一
+  assertIconBeforeChevron({ // 核验 MSG-001 新增子仓折叠行的先图标再箭头规范
+    fnName: "MultiRepoWorkspaceSection(sub-repo)", // 校验多仓子仓折叠行
+    iconDesc: '<Icon name="FolderGit2" />', // 主图标为 FolderGit2
+    isMainIcon: (opening, sf) => // 按 JSX 标签和图标名识别主图标
+      getJsxTagName(opening, sf) === "Icon" && getJsxAttrText(opening, "name", sf) === '"FolderGit2"', // 匹配 FolderGit2 图标
+    expectedLabels: ["展开子仓", "折叠子仓"], // 保持 MSG-001 子仓折叠无障碍标签不变
+    expectChevronStopPropagation: true, // 独立折叠箭头按钮必须阻止事件冒泡
+    targetNode: subRepoPressables[0]!.node, // 限定在子仓行 Pressable 内检查
+    sourceFile, // 传入共享 AST
+  }); // 完成子仓行图标顺序断言
+
   // 3. DirectWorkspaceAgentRow：先 ProviderMark，再条件折叠箭头按钮
   assertIconBeforeChevron({ // 核验当前折叠行的图标顺序及交互
     fnName: "DirectWorkspaceAgentRow", // 校验多仓直属根会话行
@@ -301,13 +321,13 @@ test("MultiRepoSidebar 全部 5 处折叠行统一为「先图标再箭头」且
     sourceFile, // 传入共享 AST
   });
 
-  // 6. 全局完备性守卫：确认 MultiRepoSidebar.tsx 内恰好存在这 5 处折叠箭头，无遗漏角落
+  // 6. 全局完备性守卫：确认 MultiRepoSidebar.tsx 内恰好存在这 6 处折叠箭头（原 5 处 + MSG-001 子仓行），无遗漏角落
   const allCollapsibleChevrons = collectJsxElements(sourceFile, sourceFile, (opening) => // 在全文件收集折叠箭头
     isCollapsibleChevronIcon(opening, sourceFile), // 使用外层 sourceFile 校验折叠箭头图标名
   );
   assert.equal( // 验证目标节点数量
     allCollapsibleChevrons.length, // 核对全部折叠行均纳入测试
-    5, // 当前基线恰有五处需验收
-    `预期 MultiRepoSidebar.tsx 共有 5 处折叠箭头，实际扫描到 ${allCollapsibleChevrons.length} 处（行号：${allCollapsibleChevrons.map((h) => h.line).join(", ")}）`, // 提供具体失败原因与定位线索
+    6, // 原 5 处 + MSG-001 新增子仓折叠行共 6 处
+    `预期 MultiRepoSidebar.tsx 共有 6 处折叠箭头，实际扫描到 ${allCollapsibleChevrons.length} 处（行号：${allCollapsibleChevrons.map((h) => h.line).join(", ")}）`, // 提供具体失败原因与定位线索
   ); // 防止新增或遗漏折叠行未统一「先图标再箭头」方向
 });
