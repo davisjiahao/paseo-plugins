@@ -89,6 +89,9 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
     assert.deepEqual(snap.collapsedProjects, {});
     assert.deepEqual(snap.collapsedMultiWorkspaces, {});
     assert.deepEqual(snap.focusedRepoByWorkspace, {});
+    // 校验 toolbarCollapsed 默认值为 false，且已移除冗余的 showEmptyWorkspaces 字段（决策 C）
+    assert.equal(snap.toolbarCollapsed, false);
+    assert.equal("showEmptyWorkspaces" in snap, false);
   });
 
   await t.test("2. toggleParentAgent / collapseAllSubAgents / expandAllSubAgents", () => {
@@ -220,6 +223,85 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
       unsub();
     } finally {
       mockPlatformOs = "web";
+    }
+  });
+
+  await t.test("7. toolbarCollapsed 默认值、切换/显式设置、持久化与旧快照冗余字段忽略", () => {
+    store.resetUiStoreForTest();
+    assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, false);
+
+    let notifyCount = 0;
+    const unsub = store.subscribeUiStore(() => {
+      notifyCount++;
+    });
+
+    // 切换折叠状态并校验 localStorage 持久化
+    store.toggleToolbarCollapsed();
+    assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, true);
+    assert.equal(notifyCount, 1);
+
+    const persisted = JSON.parse(fakeWin.localStorage.getItem(store.UI_STORE_STORAGE_KEY) ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    assert.equal(persisted.toolbarCollapsed, true);
+
+    // 重复设置相同值不触发冗余通知
+    store.setToolbarCollapsed(true);
+    assert.equal(notifyCount, 1);
+
+    store.setToolbarCollapsed(false);
+    assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, false);
+    assert.equal(notifyCount, 2);
+
+    // 模拟跨标签同步加载含 toolbarCollapsed 与历史遗留 showEmptyWorkspaces 的旧快照（决策 C/D）
+    fakeWin.localStorage.setItem(
+      store.UI_STORE_STORAGE_KEY,
+      JSON.stringify({
+        toolbarCollapsed: true,
+        showEmptyWorkspaces: true,
+      }),
+    );
+    fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY);
+    assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, true);
+    assert.equal("showEmptyWorkspaces" in store.getUiStoreSnapshot(), false);
+
+    unsub();
+  });
+
+  await t.test("8. collapsedProjectGroups 默认值、toggleProjectGroupCollapsed 持久化与旧版快照向后兼容", () => {
+    store.resetUiStoreForTest();
+    assert.deepEqual(store.getUiStoreSnapshot().collapsedProjectGroups, {});
+
+    const groupKey = `${store.toHostScopedKey("host-1", "git:/repos/insurance-mcp-server/.git")}`;
+    store.toggleProjectGroupCollapsed(groupKey);
+    assert.deepEqual(store.getUiStoreSnapshot().collapsedProjectGroups, { [groupKey]: true });
+
+    const persisted = JSON.parse(fakeWin.localStorage.getItem(store.UI_STORE_STORAGE_KEY) ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(persisted.collapsedProjectGroups, { [groupKey]: true });
+
+    // 再次切换恢复展开（从字典移除）
+    store.toggleProjectGroupCollapsed(groupKey);
+    assert.deepEqual(store.getUiStoreSnapshot().collapsedProjectGroups, {});
+
+    // 加载不含 collapsedProjectGroups 的旧版 v1 快照时安全回退 {}（需存在活跃订阅以激活 storage 监听）
+    const unsubCompat = store.subscribeUiStore(() => {});
+    try {
+      fakeWin.localStorage.setItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({
+          collapsedProjects: { "host-1:old-proj": true },
+          toolbarCollapsed: false,
+        }),
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY);
+      assert.deepEqual(store.getUiStoreSnapshot().collapsedProjectGroups, {});
+      assert.deepEqual(store.getUiStoreSnapshot().collapsedProjects, { "host-1:old-proj": true });
+    } finally {
+      unsubCompat();
     }
   });
 });

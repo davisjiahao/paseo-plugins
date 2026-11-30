@@ -101,8 +101,27 @@ export const getFileDiffRpc = defineRpc({
   output: FileDiffSchema,
 });
 
+/** 单个目录解析出的真实 Git 仓库归属信息（公共 .git 目录绝对路径与仓库展示名）。 */
+export const GitProjectInfoSchema = z.object({
+  commonDir: z.string().min(1), // git rev-parse --git-common-dir 绝对路径，用于合并同一仓库的不同 worktree
+  repoName: z.string().min(1), // 真实 git 仓库展示名，替代 Paseo 随机 worktree hash 名
+});
+
+export type GitProjectInfo = z.infer<typeof GitProjectInfoSchema>;
+
+/** 批量解析单仓工作区目录真实 Git 归属项目的只读 RPC（供侧边栏按项目分组与展示真实仓库名）。 */
+export const resolveGitProjectsRpc = defineRpc({
+  name: "multi_repo.resolve_git_projects",
+  input: z.object({
+    dirs: z.array(z.string()), // 待探测工作区目录列表，由服务端统一去重并截断上限
+  }),
+  output: z.object({
+    projects: z.record(z.string(), GitProjectInfoSchema.nullable()), // 非 git 目录或探测失败返回 null
+  }),
+});
+
 /**
- * 聚合导出契约集合，便于服务端与客户端按语义名调用（对应 Spec 中的逻辑名称）。
+ * 一期聚合导出契约集合，保持既有 10 个核心多仓契约；新增辅助只读 RPC（如 `resolveGitProjectsRpc`）按独立具名导出使用。
  */
 export const multiRepoContracts = {
   listBranches: listBranchesRpc,

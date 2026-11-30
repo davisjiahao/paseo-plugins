@@ -136,8 +136,22 @@ const WORKSPACE_PATH_SAFE_PATTERN = /^[A-Za-z0-9._~-]+$/;
 const pendingMountFrames = new Map<string, number>();
 const dockResizeObservers = new Map<string, DomResizeObserver>();
 
-function isWebEnvironment(platform: "ios" | "android" | "web"): boolean {
+// 原因：导出平台 DOM 能力判定函数，供 index.client.tsx 与 timeline-cards.tsx 复用同一 Web/原生分流边界；业务背景：移动端 P0 修复；影响范围：ComposerPill、Dock 与卡片导航。
+export function isWebEnvironment(platform: "ios" | "android" | "web"): boolean {
   return platform === "web" && typeof document !== "undefined" && typeof window !== "undefined";
+}
+
+/** 判断当前平台或宿主 API 是否支持点击跳转到子 Agent 会话。 */
+export function canNavigateToSubagent(
+  platform: "ios" | "android" | "web",
+  paseo?: PluginPaseoApi | null,
+): boolean {
+  // 原因：当前 SDK TimelineItemProps 与 PluginPaseoApi 未提供跨平台 navigation.openAgent，仅在未来宿主注入或 Web 路由可用时开放跳转；业务背景：移动端 P0 修复；影响范围：timeline-cards.tsx。
+  const navigable = paseo as NavigablePaseoApi | null | undefined;
+  if (typeof navigable?.navigation?.openAgent === "function") {
+    return true;
+  }
+  return isWebEnvironment(platform);
 }
 
 function encodeUtf8Base64Url(input: string): string {
@@ -179,7 +193,7 @@ export function buildHostAgentDetailRoute(
   return `/h/${encodeURIComponent(cleanServerId)}/agent/${encodeURIComponent(cleanAgentId)}`;
 }
 
-/** 在 Web/Desktop 端跳转到目标子 Agent。 */
+/** 在支持宿主导航 API 的全平台或 Web/Desktop 端跳转到目标子 Agent。 */
 export function navigateToSubagent(
   platform: "ios" | "android" | "web",
   paseo: PluginPaseoApi,
@@ -189,9 +203,7 @@ export function navigateToSubagent(
     readonly workspaceId?: string | null;
   },
 ): void {
-  if (!isWebEnvironment(platform)) return;
-
-  // 若未来宿主版本暴露 navigation.openAgent 则优先使用原生导航接口。
+  // 原因：优先使用宿主注入的跨平台 navigation.openAgent，再于 Web 环境回退 History 路由；业务背景：兼容未来原生导航 API 且防止无 API 时在原生端误触空跳；影响范围：navigateToSubagent。
   const navigable = paseo as NavigablePaseoApi;
   if (typeof navigable.navigation?.openAgent === "function") {
     navigable.navigation.openAgent({
@@ -202,7 +214,7 @@ export function navigateToSubagent(
     return;
   }
 
-  if (typeof window === "undefined") return;
+  if (!isWebEnvironment(platform) || typeof window === "undefined") return;
   const route = buildHostAgentDetailRoute(target.serverId, target.agentId, target.workspaceId);
   const state = { id: `subagent-dock-${Date.now()}` };
   window.history.pushState(state, "", route);
@@ -213,7 +225,8 @@ export function navigateToSubagent(
   }
 }
 
-const DOCK_STYLES_CSS = `
+// 原因：导出样式常量以便单测校验窄屏媒体查询与桌面样式隔离；业务背景：移动 Web P1 修复；影响范围：ensureStyles 与单测。
+export const DOCK_STYLES_CSS = `
     [data-testid="subagents-track-header"] {
       display: none !important;
     }
@@ -611,6 +624,67 @@ const DOCK_STYLES_CSS = `
     [${DOCK_HOST_ATTR}] .sd-row-steer-btn:disabled {
       opacity: 0.55;
       cursor: default;
+    }
+    /* 原因：仅在 <=430px 移动 Web 窄屏放开顶栏/HUD/子行摘要换行并将所有交互按钮（含新增行内 Steer）扩至 >=44px 触控热区，桌面样式保持不变；业务背景：合并 dfc296d 移动 Web P1 修复与子 Agent 行内监工；影响范围：DOCK_STYLES_CSS。 */
+    @media (max-width: 430px) {
+      [${DOCK_HOST_ATTR}] .sd-header {
+        height: auto;
+        min-height: 44px;
+        flex-wrap: wrap;
+        padding: 6px 10px;
+        gap: 6px 8px;
+      }
+      [${DOCK_HOST_ATTR}] .sd-header-title {
+        flex: 1 1 160px;
+        flex-wrap: wrap;
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
+      }
+      [${DOCK_HOST_ATTR}] .sd-header-actions,
+      [${DOCK_HOST_ATTR}] .sd-row-actions {
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-left: auto;
+        max-width: 100%;
+      }
+      [${DOCK_HOST_ATTR}] .sd-steer-btn,
+      [${DOCK_HOST_ATTR}] .sd-row-steer-btn,
+      [${DOCK_HOST_ATTR}] .sd-refresh-btn,
+      [${DOCK_HOST_ATTR}] .sd-collapse-btn,
+      [${DOCK_HOST_ATTR}] .sd-archive-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        min-width: 44px;
+        padding: 8px 12px;
+        font-size: 12px;
+        box-sizing: border-box;
+      }
+      [${DOCK_HOST_ATTR}] .sd-hud-line,
+      [${DOCK_HOST_ATTR}] .sd-hud-findings,
+      [${DOCK_HOST_ATTR}] .sd-hud-degraded,
+      [${DOCK_HOST_ATTR}] .sd-hud-blocked,
+      [${DOCK_HOST_ATTR}] .sd-row-summary {
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      [${DOCK_HOST_ATTR}] .sd-hud-error {
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      [${DOCK_HOST_ATTR}] .sd-row {
+        min-height: 44px;
+        padding: 8px 10px;
+      }
+      [${DOCK_HOST_ATTR}] .sd-tokens {
+        white-space: normal;
+        margin-left: 0;
+      }
     }
 `;
 

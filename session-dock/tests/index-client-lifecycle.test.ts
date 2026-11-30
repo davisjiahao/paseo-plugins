@@ -249,6 +249,21 @@ async function flushMicrotasks(): Promise<void> {
 
 test("CR P1-1 (1): 打开子会话或离开 Composer 卸载图标时按 owner 清理订阅与定时器，且不误清已接管新主会话", async (t) => {
   // 原因：在 TDD RED 阶段直接挂载 index.client.tsx 的 DockControllerIcon 验证生命周期绑定与 owner 清理；业务背景：CR P1-1 第 1 项；影响范围：index.client.tsx。
+  // 原因：合并 dfc296d 后 isWebEnvironment("web") 要求存在 document/window，Node 测试环境下需注入最小 Web 全局对象并于 finally 还原；业务背景：兼容移动端 P0 守卫；影响范围：tests/index-client-lifecycle.test.ts。
+  const g = globalThis as unknown as { document?: unknown; window?: unknown };
+  const prevDoc = g.document;
+  const prevWin = g.window;
+  g.document = {
+    head: null,
+    createElement: () => ({}),
+    getElementById: () => null,
+    querySelector: () => null,
+  };
+  g.window = {
+    history: { pushState: () => {} },
+    dispatchEvent: () => true,
+  };
+
   const mod = await import("../index.client");
   const contribute =
     (mod.default as unknown as { default?: (client: PluginClientContext) => () => void }).default ??
@@ -304,6 +319,8 @@ test("CR P1-1 (1): 打开子会话或离开 Composer 卸载图标时按 owner �
     assert.equal(harness.getActiveSubscriptions("main-2"), 0);
   } finally {
     disposePlugin();
+    g.document = prevDoc;
+    g.window = prevWin;
   }
 });
 

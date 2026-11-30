@@ -31,6 +31,15 @@ function parsePositiveTokens(raw: string): number | null {
   return parsed;
 }
 
+/** 解析延迟归档分钟数输入：允许 >= -1 的整数（-1=永不自动归档，0=立即归档，>0=延迟分钟）；影响范围：设置页校验。 */
+function parseArchiveDelayMinutes(raw: string): number | null {
+  const trimmed = raw.trim().replace(/[,_\s]/g, "");
+  if (!/^-?\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < -1) return null;
+  return parsed;
+}
+
 /**
  * Settings -> Plugins -> Context Handoff 设置页。
  * 支持启用/归档开关、主/子 Agent 阈值配置以及目标 provider/model、modeId、thinkingOptionId 选择。
@@ -51,6 +60,8 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [subCompactDraft, setSubCompactDraft] = useState("300000");
   const [subModeDraft, setSubModeDraft] = useState("");
   const [subThinkingDraft, setSubThinkingDraft] = useState("");
+  // 延迟归档分钟数草稿状态，随配置加载同步；影响范围：General 卡片输入与保存。
+  const [archiveDelayDraft, setArchiveDelayDraft] = useState("30");
 
   useEffect(() => {
     if (!readyValues) return;
@@ -62,6 +73,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setSubCompactDraft(String(readyValues.subCompactTokens));
     setSubModeDraft(readyValues.subHandoffModeId);
     setSubThinkingDraft(readyValues.subHandoffThinkingOptionId);
+    setArchiveDelayDraft(String(readyValues.archiveDelayMinutes));
   }, [readyValues]);
 
   const mainModes = useModeOptions(readyValues?.mainHandoffProviderModel ?? "");
@@ -211,6 +223,15 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     );
   }
 
+  function saveArchiveDelay(): void {
+    const minutes = parseArchiveDelayMinutes(archiveDelayDraft);
+    if (minutes === null) {
+      toast.error("请输入大于等于 -1 的整数分钟数（0=立即归档，-1=永不自动归档）");
+      return;
+    }
+    applyPatch({ archiveDelayMinutes: minutes }, "已保存延迟归档配置");
+  }
+
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content} automaticallyAdjustKeyboardInsets>
       <SettingsSection
@@ -227,6 +248,19 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             hint="关闭后停止自动 Handoff 与 /compact 兜底，已有设置和历史交接文件保留。"
             value={values.enabled}
             onValueChange={(enabled) => applyPatch({ enabled }, enabled ? "已启用 Context Handoff" : "已暂停 Context Handoff")}
+          />
+          <SettingsInput
+            key={`archive-delay-${values.archiveDelayMinutes}`}
+            label="旧会话延迟归档分钟数 (Archive Delay Minutes)"
+            hint="默认 30（接力会话完成首轮后开始计时）；0 表示立即归档，-1 表示永不自动归档。仅在对应归档开关开启时生效。"
+            initialValue={String(values.archiveDelayMinutes)}
+            placeholder="30"
+            onChangeText={setArchiveDelayDraft}
+          />
+          <SettingsAction
+            label="保存延迟归档分钟数"
+            actionLabel="保存延迟归档设置"
+            onPress={saveArchiveDelay}
           />
         </SettingsCard>
       </SettingsSection>

@@ -11,6 +11,8 @@ export type DiffViewMode = "unified" | "split";
 export interface UiStoreState {
   /** 折叠的项目分组 key 集合（已按 Host 作用域隔离）。 */
   readonly collapsedProjects: Readonly<Record<string, true>>;
+  /** 统一列表按项目分组（git:<commonDir> / project:<projectId>）的折叠状态集合（默认 {} 全展开）。 */
+  readonly collapsedProjectGroups: Readonly<Record<string, boolean>>;
   /** 折叠子仓列表的多仓工作区 Host-qualified key 集合。 */
   readonly collapsedMultiWorkspaces: Readonly<Record<string, true>>;
   /**
@@ -24,16 +26,22 @@ export interface UiStoreState {
   readonly diffViewMode: DiffViewMode;
   /** Diff 代码行是否自动折行（false 时启用横向滚动）。 */
   readonly diffWrapLines: boolean;
+  /** 顶部工具栏与搜索区是否折叠（持久化保存，折叠后为会话列表腾出更多纵向空间）。 */
+  readonly toolbarCollapsed: boolean;
+  // 决策 C：移除多余的 showEmptyWorkspaces 开关字段，空工作区规则由侧边栏模型固定收敛
 }
 
 function createEmptyState(): UiStoreState {
   return {
     collapsedProjects: {},
+    collapsedProjectGroups: {}, // 统一列表项目分组默认全部展开
     collapsedMultiWorkspaces: {},
     expandedParentAgents: {},
     focusedRepoByWorkspace: {},
     diffViewMode: "unified",
     diffWrapLines: true,
+    // 顶部工具栏默认展开，供用户按需收起（决策 C 已移除 showEmptyWorkspaces 开关）
+    toolbarCollapsed: false,
   };
 }
 
@@ -69,11 +77,14 @@ function sanitizeState(raw: unknown): UiStoreState {
   }
   return {
     collapsedProjects: sanitizeBooleanFlags(raw.collapsedProjects),
+    collapsedProjectGroups: sanitizeBooleanFlags(raw.collapsedProjectGroups), // 兼容旧版 v1 快照：缺失时回退空对象全展开
     collapsedMultiWorkspaces: sanitizeBooleanFlags(raw.collapsedMultiWorkspaces),
     expandedParentAgents: sanitizeBooleanFlags(raw.expandedParentAgents),
     focusedRepoByWorkspace: sanitizeStringMap(raw.focusedRepoByWorkspace),
     diffViewMode: raw.diffViewMode === "split" ? "split" : "unified",
     diffWrapLines: typeof raw.diffWrapLines === "boolean" ? raw.diffWrapLines : true,
+    // 兼容旧版 localStorage 快照：缺省字段安全回退默认值，旧快照若含冗余字段则自动忽略（决策 D）
+    toolbarCollapsed: typeof raw.toolbarCollapsed === "boolean" ? raw.toolbarCollapsed : false,
   };
 }
 
@@ -116,11 +127,20 @@ function updateState(updater: (prev: UiStoreState) => UiStoreState): void {
 }
 
 function toggleFlagRecord(
-  record: Readonly<Record<string, true>>,
+  record: Readonly<Record<string, boolean>>,
   key: string,
 ): Record<string, true> {
-  if (!key) return { ...record };
-  const next: Record<string, true> = { ...record };
+  if (!key) {
+    const copy: Record<string, true> = {};
+    for (const [k, v] of Object.entries(record)) {
+      if (v) copy[k] = true;
+    }
+    return copy;
+  }
+  const next: Record<string, true> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (v) next[k] = true;
+  }
   if (next[key]) {
     delete next[key];
   } else {
@@ -154,6 +174,15 @@ export function toggleProject(projectKey: string): void {
   updateState((prev) => ({
     ...prev,
     collapsedProjects: toggleFlagRecord(prev.collapsedProjects, projectKey),
+  }));
+}
+
+/** 切换并持久化统一侧边栏单仓项目分组的折叠状态。 */
+export function toggleProjectGroupCollapsed(groupKey: string): void {
+  if (!groupKey) return; // 空分组键忽略，避免污染持久化键空间
+  updateState((prev) => ({
+    ...prev,
+    collapsedProjectGroups: toggleFlagRecord(prev.collapsedProjectGroups, groupKey), // 复用布尔开关记录工具并同步写回 localStorage
   }));
 }
 
@@ -250,6 +279,31 @@ export function setDiffWrapLines(wrap: boolean): void {
     };
   });
 }
+
+/**
+ * 切换顶部工具栏收起/展开状态并持久化（满足需求 1 节省侧边栏纵向空间）。
+ */
+export function toggleToolbarCollapsed(): void {
+  updateState((prev) => ({
+    ...prev,
+    toolbarCollapsed: !prev.toolbarCollapsed,
+  }));
+}
+
+/**
+ * 显式设置顶部工具栏收起/展开状态并持久化。
+ */
+export function setToolbarCollapsed(collapsed: boolean): void {
+  updateState((prev) => {
+    if (prev.toolbarCollapsed === collapsed) return prev;
+    return {
+      ...prev,
+      toolbarCollapsed: collapsed,
+    };
+  });
+}
+
+// 决策 C：已移除 toggleShowEmptyWorkspaces / setShowEmptyWorkspaces，保持 UI Store 最小够用
 
 /**
  * 单测专用：重置内存态并同步清理持久化存储，恢复默认全折叠初始状态。

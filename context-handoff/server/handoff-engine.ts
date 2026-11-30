@@ -9,7 +9,8 @@ import {
   fetchTimelineWindow,
   type TimelinePageLike,
 } from "./extractor";
-import { HandoffStateStore } from "./state";
+import { redactSecrets } from "./redact";
+import { HandoffStateStore, type PendingArchiveRecord, type PendingInitialPromptRecord } from "./state";
 
 export interface AgentSnapshotLike {
   id: string;
@@ -123,6 +124,8 @@ export interface HandoffEngineDeps {
   getSettings(): Promise<ContextHandoffSettings> | ContextHandoffSettings;
   now?: () => Date;
   logger?: Pick<Console, "info" | "warn" | "error">;
+  /** 可选注入的延迟归档定时器调度器；省略时回退进程级默认调度器。影响范围：延迟归档计时与单测可控性。 */
+  scheduler?: ArchiveScheduler;
 }
 
 const COMPACT_COMMAND = "/compact";
@@ -132,6 +135,105 @@ const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
 // 定义主/子会话权威角色标签键名，与 session-dock 共用；业务背景：彻底消除无前缀子 Agent 自动接力与主控 Handoff 撞车；影响范围：resolveSessionRole 与新建接力 labels。
 const SESSION_ROLE_LABEL = "paseo.session-role";
+/** Node.js setTimeout 最大合法延时（2^31 - 1 ms，约 24.85 天），超限会溢出并立即触发；影响范围：ArchiveScheduler 分段定时。 */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+/** 旧会话到期时若仍存在 activeTurn，则延后 60s 重试归档；影响范围：executePendingArchive。 */
+const ACTIVE_TURN_RETRY_MS = 60_000;
+
+export interface ArchiveSchedulerOptions {
+  now?: () => Date;
+  setTimeoutFn?: (fn: () => void, ms: number) => unknown;
+  clearTimeoutFn?: (handle: unknown) => void;
+  logger?: Pick<Console, "info" | "warn" | "error">;
+}
+
+/**
+ * 延迟归档定时器调度器：
+ * 1) 对同一 oldAgentId 至多保留一个活动定时器（幂等覆盖）；
+ * 2) 对超过 Node.js 2^31-1 ms 上限的延时自动分段续接，避免 TimeoutOverflowWarning 立即触发；
+ * 3) 默认调用 timer.unref() 且支持 dispose() 集中销毁。
+ * 业务背景：支持可配置的旧会话延迟归档；影响范围：handoff-engine 与 index.server.ts 生命周期。
+ */
+export class ArchiveScheduler {
+  private readonly timers = new Map<string, unknown>();
+  private readonly nowFn: () => Date;
+  private readonly setTimeoutFn: (fn: () => void, ms: number) => unknown;
+  private readonly clearTimeoutFn: (handle: unknown) => void;
+  private readonly logger: Pick<Console, "info" | "warn" | "error">;
+  private disposed = false;
+
+  constructor(options?: ArchiveSchedulerOptions) {
+    this.nowFn = options?.now ?? (() => new Date());
+    this.setTimeoutFn =
+      options?.setTimeoutFn ??
+      ((fn, ms) => {
+        const handle = globalThis.setTimeout(fn, ms);
+        if (handle && typeof (handle as { unref?: () => void }).unref === "function") {
+          (handle as { unref: () => void }).unref();
+        }
+        return handle;
+      });
+    this.clearTimeoutFn = options?.clearTimeoutFn ?? ((handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.logger = options?.logger ?? console;
+  }
+
+  /** 为指定 oldAgentId 装载或重置到期定时器；超过 2^31-1 ms 时按上限分段触发。 */
+  schedule(oldAgentId: string, dueAtMs: number, onDue: () => Promise<unknown> | unknown): void {
+    if (this.disposed) return;
+    this.cancel(oldAgentId);
+
+    const arm = () => {
+      if (this.disposed) return;
+      const remainingMs = dueAtMs - this.nowFn().getTime();
+      const delayMs = remainingMs <= 0 ? 0 : Math.min(remainingMs, MAX_TIMEOUT_MS);
+      const handle = this.setTimeoutFn(() => {
+        this.timers.delete(oldAgentId);
+        if (this.disposed) return;
+        const leftAfterWake = dueAtMs - this.nowFn().getTime();
+        if (leftAfterWake > 0) {
+          arm();
+          return;
+        }
+        Promise.resolve(onDue()).catch((err) => {
+          this.logger.warn(`[context-handoff] 延迟归档执行异常 (${oldAgentId}):`, errorText(err));
+        });
+      }, delayMs);
+      this.timers.set(oldAgentId, handle);
+    };
+
+    arm();
+  }
+
+  cancel(oldAgentId: string): void {
+    const existing = this.timers.get(oldAgentId);
+    if (existing !== undefined) {
+      this.clearTimeoutFn(existing);
+      this.timers.delete(oldAgentId);
+    }
+  }
+
+  has(oldAgentId: string): boolean {
+    return this.timers.has(oldAgentId);
+  }
+
+  size(): number {
+    return this.timers.size;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const handle of this.timers.values()) {
+      this.clearTimeoutFn(handle);
+    }
+    this.timers.clear();
+  }
+}
+
+const defaultArchiveScheduler = new ArchiveScheduler();
+
+function getScheduler(deps: HandoffEngineDeps): ArchiveScheduler {
+  return deps.scheduler ?? defaultArchiveScheduler;
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -322,6 +424,157 @@ async function createAgentWithThinkingFallback(
 }
 
 /**
+ * 使用固定 messageId 向接力会话投递首条交接 Prompt；首次失败时按同一 messageId 重试一次，保持幂等且不重复投递。
+ * 业务背景：create 不再直带 prompt 以防首轮完成回调抢跑待办登记；影响范围：接力会话首条 Prompt 投递。
+ */
+async function sendInitialPromptWithRetry(
+  session: AgentRefLike,
+  prompt: string,
+  messageId: string,
+  logger: Pick<Console, "info" | "warn" | "error">,
+): Promise<void> {
+  try {
+    await session.send(prompt, { messageId });
+  } catch (firstError) {
+    logger.warn(
+      `[context-handoff] 投递接力首条 Prompt 失败 (${errorText(firstError)})，将使用固定 messageId=${messageId} 重试一次`,
+    );
+    await session.send(prompt, { messageId });
+  }
+}
+
+/**
+ * 执行或恢复「已建 successor 的首条 Prompt 投递 + 宿主接受后收尾流程」：
+ * 1) 使用固定 messageId 投递首条 Prompt（宿主拒绝则抛错并保留 pendingInitialPrompt）；
+ * 2) 宿主接受后立即清除 pendingInitialPrompt 持久化标记；
+ * 3) 按既定策略追加主会话正向通知、执行立即归档、通知父会话与追加接力会话反向通知。
+ * 业务背景：统一首次投递、次轮恢复与启动恢复路径，避免双失败或崩溃后丢失上下文与通知；影响范围：handoff-engine 投递与恢复。
+ */
+async function completeInitialPromptDelivery(params: {
+  deps: HandoffEngineDeps;
+  oldAgentId: string;
+  oldSession: AgentRefLike;
+  pending: PendingInitialPromptRecord;
+  paseo: PaseoServerLike;
+  logger: Pick<Console, "info" | "warn" | "error">;
+}): Promise<{ archivedOldNow: boolean }> {
+  const { deps, oldAgentId, oldSession, pending, paseo, logger } = params;
+  // 按已登记的 successorId 获取接力会话引用，绝不新建第二个 successor；影响范围：接力会话投递。
+  const successorSession = paseo.agents.ref(pending.successorId);
+  // 以固定 messageId 投递首条交接 Prompt；若两次尝试均在宿主接受前失败则向上抛错，保留 pendingInitialPrompt 以便后续恢复。
+  await sendInitialPromptWithRetry(successorSession, pending.prompt, pending.messageId, logger);
+  // 宿主已接受首条 Prompt 后才清除持久化待投递标记，确保崩溃或双失败场景可恢复；影响范围：state.json pendingInitialPrompt。
+  await deps.store.clearPendingInitialPrompt(oldAgentId);
+
+  // 初始化本轮是否完成立即归档的标志；影响范围：父会话通知与反向通知 archivedOld 字段。
+  let archivedOldNow = false;
+  // 从持久化投递上下文还原立即归档与延迟归档策略，避免受恢复时刻配置变化影响；影响范围：旧会话归档与通知文案。
+  const shouldImmediateArchive = pending.effectiveDelayMinutes === 0;
+  const shouldDelayArchive = pending.effectiveDelayMinutes > 0;
+
+  // 修复 5：主会话正向通知必须在立即归档前追加，避免宿主归档关闭实时会话后 timeline.append 被拒绝；影响范围：主会话时间线正向通知。
+  if (pending.role === "main") {
+    const noticeData: HandoffNoticeData = {
+      sourceAgentId: oldAgentId,
+      targetAgentId: pending.successorId,
+      targetProviderModel: pending.resolvedProviderModel,
+      usedTokens: pending.usedTokens,
+      handoffFilePath: pending.handoffFilePath,
+      archivedOld: false,
+      createdAt: pending.createdAt,
+      direction: "outgoing",
+      ...(pending.sourceTitle ? { sourceTitle: pending.sourceTitle } : {}),
+      archiveDelayMinutes: pending.effectiveDelayMinutes,
+    };
+    await oldSession.timeline
+      .append({
+        type: "plugin",
+        id: `context-handoff-${oldAgentId}-${pending.turnId}`,
+        kind: HANDOFF_NOTICE_KIND,
+        version: HANDOFF_NOTICE_VERSION,
+        data: noticeData,
+      })
+      .catch((err) => {
+        logger.warn(`[context-handoff] 追加旧主会话时间线通知失败:`, errorText(err));
+      });
+  }
+
+  // 执行立即归档（delay=0 路径）；放在旧主会话正向通知之后，并在父会话与接力会话通知之前得出真实归档结果；影响范围：archivedOldNow 与后续通知描述。
+  if (shouldImmediateArchive) {
+    try {
+      await oldSession.archive();
+      archivedOldNow = true;
+    } catch (err) {
+      logger.warn(`[context-handoff] 归档旧会话 ${oldAgentId} 失败:`, errorText(err));
+    }
+  }
+
+  if (pending.role === "subagent" && pending.parentId) {
+    // 子 Agent 自动 Handoff 后通知未归档的父 Agent，按实际归档结果写明成功/失败/延迟策略；影响范围：父会话通知文案。
+    try {
+      const parentSession = paseo.agents.ref(pending.parentId);
+      const parentSnap = await parentSession.refresh();
+      if (parentSnap?.agent && !parentSnap.agent.archivedAt) {
+        const roleTag = pending.rolePrefix ? `${pending.rolePrefix} ` : "";
+        const archivePolicyLine = shouldDelayArchive
+          ? `- 旧子会话归档策略: 旧子会话 \`${oldAgentId}\` 将于 ${pending.effectiveDelayMinutes} 分钟后（successor 首轮完成后）归档`
+          : shouldImmediateArchive
+            ? archivedOldNow
+              ? `- 旧子会话归档策略: 已立即归档旧子会话 \`${oldAgentId}\``
+              : `- 旧子会话归档策略: 尝试立即归档旧子会话 \`${oldAgentId}\` 失败（仍保留未归档）`
+            : `- 旧子会话归档策略: 不自动归档（保留旧子会话 \`${oldAgentId}\`）`;
+        const parentNotice = [
+          `[Context Handoff 通知] 子 Agent \`${oldAgentId}\`${roleTag ? ` (${roleTag.trim()})` : ""} 上下文用量已达 ${pending.usedTokens.toLocaleString("en-US")} tokens，已自动 Handoff 至接力子 Agent \`${pending.successorId}\`。`,
+          `- 目标模型: \`${pending.resolvedProviderModel}\``,
+          `- 交接记录文件: \`${pending.handoffFilePath}\``,
+          archivePolicyLine,
+          `请后续通过 \`${pending.successorId}\` 跟进该子任务进度与结果。`,
+        ].join("\n");
+        await parentSession.send(parentNotice, {
+          // 传入触发 Handoff 的子 Agent ID，满足 @getpaseo/client 对 queue 投递的来源校验；业务背景：修复子 Agent 通知父 Agent 100% 报错；影响范围：仅子 Agent 接力通知父会话
+          sourceAgentId: oldAgentId,
+          messageId: `context-handoff-notify:${oldAgentId}:${pending.turnId}`,
+          activeTurnBehavior: "queue",
+        });
+      }
+    } catch (err) {
+      logger.warn(`[context-handoff] 通知父 Agent ${pending.parentId} 失败:`, errorText(err));
+    }
+  }
+
+  // 在 successor 时间线追加反向通知行（archivedOld 反映实际立即归档是否成功）；影响范围：双向关联与真实归档状态。
+  const reverseNoticeData: HandoffNoticeData = {
+    sourceAgentId: oldAgentId,
+    targetAgentId: pending.successorId,
+    targetProviderModel: pending.resolvedProviderModel,
+    usedTokens: pending.usedTokens,
+    handoffFilePath: pending.handoffFilePath,
+    archivedOld: archivedOldNow,
+    createdAt: pending.createdAt,
+    direction: "incoming",
+    ...(pending.sourceTitle ? { sourceTitle: pending.sourceTitle } : {}),
+    archiveDelayMinutes: pending.effectiveDelayMinutes,
+  };
+  await successorSession.timeline
+    .append({
+      type: "plugin",
+      id: `context-handoff-from-${oldAgentId}-${pending.turnId}`,
+      kind: HANDOFF_NOTICE_KIND,
+      version: HANDOFF_NOTICE_VERSION,
+      data: reverseNoticeData,
+    })
+    .catch((err) => {
+      logger.warn(`[context-handoff] 追加接力会话反向时间线通知失败:`, errorText(err));
+    });
+
+  logger.info(
+    `[context-handoff] ${pending.role} ${oldAgentId} (${pending.usedTokens} tokens) 已完成 Handoff -> ${pending.successorId} (${pending.resolvedProviderModel})`,
+  );
+
+  return { archivedOldNow };
+}
+
+/**
  * 尝试发送 /compact 作为上下文压缩兜底（仅当会话未归档、支持 compact 命令且本轮尚未压缩过）。
  */
 async function maybeTriggerCompactFallback(
@@ -370,9 +623,209 @@ async function maybeTriggerCompactFallback(
 }
 
 /**
+ * 到期执行单条待归档任务：
+ * 在归档前再次核对旧会话未归档且无 activeTurn；若已手动归档则静默清理待办，若正在运行回合则延后重试。
+ * 业务背景：避免打断旧会话正在进行的回合或对已手动归档会话重复归档；影响范围：延迟归档到期回调与重启恢复。
+ */
+export async function executePendingArchive(
+  deps: HandoffEngineDeps,
+  oldAgentId: string,
+  paseo: PaseoServerLike,
+): Promise<"archived" | "cleaned" | "deferred" | "skipped"> {
+  const logger = deps.logger ?? console;
+  const scheduler = getScheduler(deps);
+
+  return deps.store.withArchiveLock(oldAgentId, async () => {
+    const record = await deps.store.getPendingArchive(oldAgentId);
+    if (!record || record.dueAt === null) {
+      scheduler.cancel(oldAgentId);
+      return "skipped";
+    }
+
+    const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+    if (record.dueAt > nowMs) {
+      scheduler.schedule(oldAgentId, record.dueAt, () => executePendingArchive(deps, oldAgentId, paseo));
+      return "deferred";
+    }
+
+    const oldSession = paseo.agents.ref(oldAgentId);
+    // 严格区分「refresh 查询抛错（临时故障，保留待办重试）」与「成功返回 null（会话确认已删除，清理待办）」；影响范围：延迟归档可靠性。
+    let refreshed: { agent: AgentSnapshotLike } | null;
+    try {
+      refreshed = await oldSession.refresh();
+    } catch (err) {
+      logger.warn(`[context-handoff] 查询旧会话 ${oldAgentId} 状态失败，保留待办并延后重试:`, errorText(err));
+      scheduler.schedule(oldAgentId, nowMs + ACTIVE_TURN_RETRY_MS, () =>
+        executePendingArchive(deps, oldAgentId, paseo),
+      );
+      return "deferred";
+    }
+
+    // refresh 成功返回 null 时不再回退旧缓存 snapshot，避免误判已删除会话仍存在；影响范围：过期状态隔离。
+    const snapshot = refreshed?.agent ?? null;
+    if (!snapshot || snapshot.archivedAt || oldSession.archivedAt) {
+      await deps.store.removePendingArchive(oldAgentId);
+      scheduler.cancel(oldAgentId);
+      return "cleaned";
+    }
+
+    if (snapshot.activeTurn || oldSession.activeTurn) {
+      scheduler.schedule(oldAgentId, nowMs + ACTIVE_TURN_RETRY_MS, () =>
+        executePendingArchive(deps, oldAgentId, paseo),
+      );
+      return "deferred";
+    }
+
+    // 宿主无原子条件归档原语，归档前紧邻重新 refresh 并校验 activeTurn/archivedAt，缩小两次 RPC 间状态变化导致的误归档窗口（仍存在残余竞态窗口）；影响范围：归档前二次核对。
+    const preArchiveNowMs = (deps.now ? deps.now() : new Date()).getTime();
+    let rechecked: { agent: AgentSnapshotLike } | null;
+    try {
+      rechecked = await oldSession.refresh();
+    } catch (err) {
+      logger.warn(`[context-handoff] 归档前二次校验旧会话 ${oldAgentId} 失败，保留待办并延后重试:`, errorText(err));
+      scheduler.schedule(oldAgentId, preArchiveNowMs + ACTIVE_TURN_RETRY_MS, () =>
+        executePendingArchive(deps, oldAgentId, paseo),
+      );
+      return "deferred";
+    }
+
+    const confirmSnap = rechecked?.agent ?? null;
+    if (!confirmSnap || confirmSnap.archivedAt || oldSession.archivedAt) {
+      await deps.store.removePendingArchive(oldAgentId);
+      scheduler.cancel(oldAgentId);
+      return "cleaned";
+    }
+
+    if (confirmSnap.activeTurn || oldSession.activeTurn) {
+      scheduler.schedule(oldAgentId, preArchiveNowMs + ACTIVE_TURN_RETRY_MS, () =>
+        executePendingArchive(deps, oldAgentId, paseo),
+      );
+      return "deferred";
+    }
+
+    try {
+      await oldSession.archive();
+      await deps.store.removePendingArchive(oldAgentId);
+      scheduler.cancel(oldAgentId);
+      logger.info(
+        `[context-handoff] 延迟归档已执行：旧会话 ${oldAgentId} (successor=${record.successorId}) 已归档`,
+      );
+      return "archived";
+    } catch (err) {
+      logger.warn(`[context-handoff] 延迟归档旧会话 ${oldAgentId} 失败，将延后重试:`, errorText(err));
+      scheduler.schedule(oldAgentId, preArchiveNowMs + ACTIVE_TURN_RETRY_MS, () =>
+        executePendingArchive(deps, oldAgentId, paseo),
+      );
+      return "deferred";
+    }
+  });
+}
+
+/**
+ * 插件启动/重载时从 state.json 恢复待归档任务：
+ * 1) dueAt 为 null（successor 尚未完成首轮）保持挂起等待，不装定时器；
+ * 2) dueAt <= now（已到期或过期）立即核对并执行；
+ * 3) dueAt > now 重新装载分段定时器。
+ */
+export async function restorePendingArchives(
+  deps: HandoffEngineDeps,
+  paseo: PaseoServerLike,
+): Promise<void> {
+  const logger = deps.logger ?? console;
+  const scheduler = getScheduler(deps);
+
+  // 先恢复「已建 successor 但首条 Prompt 尚未被宿主接受」的持久化记录，确保崩溃或双失败后在首个命中事件即可重投；影响范围：启动与兜底恢复。
+  const pendingInitialPrompts = await deps.store.listPendingInitialPrompts();
+  for (const { agentId: oldAgentId } of pendingInitialPrompts) {
+    await deps.store.withAgentLock(oldAgentId, async () => {
+      // 锁内重读最新状态，避免与并发 turn.after 重复投递；影响范围：并发恢复幂等性。
+      const latestAgentState = await deps.store.getAgentState(oldAgentId);
+      const pending = latestAgentState.pendingInitialPrompt;
+      if (!pending) return;
+
+      const oldSession = paseo.agents.ref(oldAgentId);
+      try {
+        await completeInitialPromptDelivery({
+          deps,
+          oldAgentId,
+          oldSession,
+          pending,
+          paseo,
+          logger,
+        });
+      } catch (err) {
+        // 恢复重投仍失败时保留 pendingInitialPrompt 标记并继续恢复其余记录，交由旧会话后续回合再试；影响范围：启动恢复容错。
+        logger.warn(
+          `[context-handoff] 启动恢复重投接力首条 Prompt 失败 (${oldAgentId} -> ${pending.successorId}):`,
+          errorText(err),
+        );
+      }
+    });
+  }
+
+  const records = await deps.store.listPendingArchives();
+  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+
+  for (const record of records) {
+    if (record.dueAt === null) continue;
+    if (record.dueAt <= nowMs) {
+      await executePendingArchive(deps, record.oldAgentId, paseo);
+    } else {
+      scheduler.schedule(record.oldAgentId, record.dueAt, () =>
+        executePendingArchive(deps, record.oldAgentId, paseo),
+      );
+    }
+  }
+}
+
+/**
+ * 处理旧会话被手动/外部归档事件：静默取消对应定时器并清理待办记录。
+ */
+export async function handleAgentArchiveAfter(deps: HandoffEngineDeps, agentId: string): Promise<void> {
+  const scheduler = getScheduler(deps);
+  // 与延迟归档状态流转共用 archive 锁，防止外部归档清理与首轮激活并发写冲突；影响范围：手动归档清理。
+  await deps.store.withArchiveLock(agentId, async () => {
+    scheduler.cancel(agentId);
+    await deps.store.removePendingArchive(agentId);
+  });
+}
+
+/**
+ * 当接力会话（successor）首次完成 agent.turn.after (completed) 时，才计算 dueAt 并启动对应旧会话的延迟归档倒计时。
+ * 业务背景：若 successor 首轮未完成或失败取消，旧会话永不启动归档计时；影响范围：handleAgentTurnAfter 前置触发。
+ */
+async function activatePendingArchivesForSuccessor(
+  deps: HandoffEngineDeps,
+  successorId: string,
+  paseo: PaseoServerLike,
+  now: Date,
+): Promise<void> {
+  const scheduler = getScheduler(deps);
+  const matches = await deps.store.findPendingArchivesBySuccessor(successorId);
+  for (const match of matches) {
+    if (match.dueAt !== null) continue;
+    await deps.store.withArchiveLock(match.oldAgentId, async () => {
+      const latest = await deps.store.getPendingArchive(match.oldAgentId);
+      if (!latest || latest.successorId !== successorId || latest.dueAt !== null) return;
+
+      // 首轮激活处不再执行 refresh 存活检查（避免临时查询失败误删待办），直接持久化 dueAt 并将存活核对留到到期执行；影响范围：首轮计时激活。
+      const dueAt = now.getTime() + latest.delayMinutes * 60_000;
+      const updated = await deps.store.updatePendingArchive(match.oldAgentId, (prev) =>
+        prev.dueAt === null ? { ...prev, dueAt } : prev,
+      );
+      if (updated && updated.dueAt !== null) {
+        scheduler.schedule(match.oldAgentId, updated.dueAt, () =>
+          executePendingArchive(deps, match.oldAgentId, paseo),
+        );
+      }
+    });
+  }
+}
+
+/**
  * 处理 `agent.turn.after` 事件：
- * 1) 过滤无效回合、辅助 Agent 与 /compact 回合；
- * 2) 区分主/子 Agent 并按阈值执行幂等 Handoff（脱敏落盘、创建接力会话、通知父会话或追加时间线）；
+ * 1) 过滤无效回合、辅助 Agent 与 /compact 回合，并在接力会话首轮完成时启动旧会话延迟归档计时；
+ * 2) 区分主/子 Agent 并按阈值执行幂等 Handoff（脱敏落盘、创建接力会话、双向时间线通知、通知父会话与延迟/立即归档策略）；
  * 3) 对未归档且达到压缩阈值的会话触发 /compact 兜底。
  */
 export async function handleAgentTurnAfter(
@@ -381,11 +834,15 @@ export async function handleAgentTurnAfter(
   paseo: PaseoServerLike,
 ): Promise<void> {
   const logger = deps.logger ?? console;
+  const scheduler = getScheduler(deps);
   const now = deps.now ? deps.now() : new Date();
   const { agent, outcome, turnId } = event;
 
   if (outcome.kind !== "completed" || !turnId) return;
   if (isIgnoredHelperAgent(agent)) return;
+
+  // 若当前完成首轮的会话是某旧会话的接力 successor，则在锁外先行启动旧会话的延迟归档倒计时；影响范围：延迟归档首轮触发门控。
+  await activatePendingArchivesForSuccessor(deps, agent.id, paseo, now);
 
   const settings = await deps.getSettings();
   if (!settings.enabled) return;
@@ -427,9 +884,9 @@ export async function handleAgentTurnAfter(
     const wasCompaction = isCompactionTurn(tailPage.entries, turnId);
     let agentState = await deps.store.getAgentState(agent.id);
 
-    // 只有经过 /compact（或上下文确实回落至 handoffThreshold * 0.85 以下）时才解除已 Handoff 标记
+    // 只有经过 /compact（或上下文确实回落至 handoffThreshold * 0.85 以下）且无待投递首条 Prompt 时才解除已 Handoff 标记；影响范围：防止未投递成功前误复位创建第二个 successor。
     const resetThreshold = Math.floor(handoffThreshold * COMPACT_RESET_RATIO);
-    if (agentState.handoffDone) {
+    if (agentState.handoffDone && !agentState.pendingInitialPrompt) {
       const droppedEnough =
         (wasCompaction && usedTokens < resetThreshold) ||
         (!wasCompaction && usedTokens > 0 && usedTokens < resetThreshold);
@@ -444,13 +901,36 @@ export async function handleAgentTurnAfter(
       }
     }
 
+    let archivedOldNow = false;
+
+    // 先于 handoffDone 门禁检查「已建 successor 但首条 Prompt 尚未被宿主接受」的待投递状态，复用同一 successorId + messageId 恢复投递；影响范围：双失败与崩溃后旧会话次轮恢复。
+    if (agentState.pendingInitialPrompt) {
+      try {
+        const deliveryResult = await completeInitialPromptDelivery({
+          deps,
+          oldAgentId: agent.id,
+          oldSession: session,
+          pending: agentState.pendingInitialPrompt,
+          paseo,
+          logger,
+        });
+        archivedOldNow = deliveryResult.archivedOldNow;
+        // 重投并清除标记后刷新内存中的 agentState，保证后续分支看到最新状态；影响范围：本轮后续判断。
+        agentState = await deps.store.getAgentState(agent.id);
+      } catch (err) {
+        // 重投仍失败时保留 pendingInitialPrompt 标记与 handoffDone=true，不阻断后续 /compact 兜底；影响范围：失败恢复与压缩兜底。
+        logger.error(
+          `[context-handoff] ${role} ${agent.id} 重投接力首条 Prompt 失败，将继续检查 /compact 兜底:`,
+          errorText(err),
+        );
+      }
+    }
+
     // 防止在 /compact 回合自身再次触发 Handoff 或循环压缩
     if (wasCompaction) return;
 
-    let archivedOldNow = false;
-
-    // 一、达到 Handoff 阈值且当前周期未触发过 Handoff：执行上下文提取、脱敏落盘并创建接力会话
-    if (usedTokens >= handoffThreshold && !agentState.handoffDone) {
+    // 一、达到 Handoff 阈值且当前周期未触发过 Handoff（且无未完成待投递）：执行上下文提取、脱敏落盘并创建接力会话
+    if (usedTokens >= handoffThreshold && !agentState.handoffDone && !agentState.pendingInitialPrompt) {
       try {
         const workspaceId = snapshot.workspaceId ?? agent.workspaceId ?? null;
         const cwd = snapshot.cwd || agent.cwd;
@@ -509,6 +989,7 @@ export async function handleAgentTurnAfter(
           labels[PARENT_AGENT_ID_LABEL] = parentId;
         }
 
+        // 修复 2：先创建不带 prompt 的接力会话，避免首轮完成回调早于待办写入；保留 thinkingOptionId 失败重试语义。影响范围：接力创建与投递顺序。
         const created = await createAgentWithThinkingFallback(
           paseo,
           workspaceId,
@@ -518,79 +999,74 @@ export async function handleAgentTurnAfter(
             config,
             title: newTitle,
             labels,
-            prompt: handoffPrompt,
             ...(role === "subagent" && parentId ? { parent: parentId } : {}),
           },
           logger,
         );
 
-        await deps.store.updateAgentState(agent.id, (prev) => ({
-          ...prev,
-          handoffDone: true,
-          handoffAt: now.toISOString(),
-          handoffTargetAgentId: created.id,
-          handoffTokens: usedTokens,
+        const delayMinutes = currentSettings.archiveDelayMinutes;
+        // 仅当对应 archiveOld* 开关开启时应用 archiveDelayMinutes；0=立即归档，>0=successor 首轮后延迟归档，-1=永不自动归档；影响范围：旧会话归档策略与双向通知文案。
+        const shouldDelayArchive = archiveOld && delayMinutes > 0;
+        const effectiveDelayMinutes = !archiveOld ? -1 : delayMinutes;
+        // 预先固定首条 Prompt 的 messageId 与脱敏标题，随原子登记一并落盘，确保崩溃或双失败后按原 ID 幂等重投；影响范围：pendingInitialPrompt 持久化。
+        const initialMessageId = `context-handoff-init:${agent.id}:${turnId}`;
+        const safeSourceTitle = extractionInput.title?.trim()
+          ? redactSecrets(extractionInput.title.trim())
+          : undefined;
+        // 构造投递前待恢复状态，覆盖重投正文与宿主接受后的通知、归档所需的最小信息；影响范围：state.json agents.pendingInitialPrompt。
+        const pendingPromptRecord: PendingInitialPromptRecord = {
+          successorId: created.id,
+          turnId,
+          messageId: initialMessageId,
+          prompt: handoffPrompt,
+          role,
+          parentId: role === "subagent" ? parentId : null,
+          rolePrefix: extracted.rolePrefix,
+          resolvedProviderModel,
+          usedTokens,
           handoffFilePath,
-        }));
+          ...(safeSourceTitle ? { sourceTitle: safeSourceTitle } : {}),
+          effectiveDelayMinutes,
+          createdAt: now.toISOString(),
+        };
 
-        if (role === "main") {
-          const noticeData: HandoffNoticeData = {
-            sourceAgentId: agent.id,
-            targetAgentId: created.id,
-            targetProviderModel: resolvedProviderModel,
-            usedTokens,
-            handoffFilePath,
-            archivedOld: archiveOld,
-            createdAt: now.toISOString(),
-          };
-          await session.timeline
-            .append({
-              type: "plugin",
-              id: `context-handoff-${agent.id}-${turnId}`,
-              kind: HANDOFF_NOTICE_KIND,
-              version: HANDOFF_NOTICE_VERSION,
-              data: noticeData,
-            })
-            .catch((err) => {
-              logger.warn(`[context-handoff] 追加旧主会话时间线通知失败:`, errorText(err));
-            });
-        } else if (parentId) {
-          // 子 Agent 自动 Handoff 后通知未归档的父 Agent，指引其跟进新接力子 Agent ID
-          try {
-            const parentSession = paseo.agents.ref(parentId);
-            const parentSnap = await parentSession.refresh();
-            if (parentSnap?.agent && !parentSnap.agent.archivedAt) {
-              const roleTag = extracted.rolePrefix ? `${extracted.rolePrefix} ` : "";
-              const parentNotice = [
-                `[Context Handoff 通知] 子 Agent \`${agent.id}\`${roleTag ? ` (${roleTag.trim()})` : ""} 上下文用量已达 ${usedTokens.toLocaleString("en-US")} tokens，已自动 Handoff 至接力子 Agent \`${created.id}\`。`,
-                `- 目标模型: \`${resolvedProviderModel}\``,
-                `- 交接记录文件: \`${handoffFilePath}\``,
-                `请后续通过 \`${created.id}\` 跟进该子任务进度与结果。`,
-              ].join("\n");
-              await parentSession.send(parentNotice, {
-                // 传入触发 Handoff 的子 Agent ID，满足 @getpaseo/client 对 queue 投递的来源校验；业务背景：修复子 Agent 通知父 Agent 100% 报错；影响范围：仅子 Agent 接力通知父会话
-                sourceAgentId: agent.id,
-                messageId: `context-handoff-notify:${agent.id}:${turnId}`,
-                activeTurnBehavior: "queue",
-              });
-            }
-          } catch (err) {
-            logger.warn(`[context-handoff] 通知父 Agent ${parentId} 失败:`, errorText(err));
-          }
-        }
+        // 在同一次 state.json 写入中登记 handoffDone、pendingInitialPrompt 与待归档记录，确保投递首条 prompt 前全部恢复状态已原子落盘；影响范围：state.json 原子落盘。
+        await deps.store.withArchiveLock(agent.id, async () => {
+          const pendingRecord: PendingArchiveRecord | null = shouldDelayArchive
+            ? {
+                oldAgentId: agent.id,
+                successorId: created.id,
+                delayMinutes,
+                dueAt: null,
+                createdAt: now.toISOString(),
+              }
+            : null;
+          await deps.store.commitHandoffCreated({
+            agentId: agent.id,
+            recordUpdater: (prev) => ({
+              ...prev,
+              handoffDone: true,
+              handoffAt: now.toISOString(),
+              handoffTargetAgentId: created.id,
+              handoffTokens: usedTokens,
+              handoffFilePath,
+              pendingInitialPrompt: pendingPromptRecord,
+            }),
+            pendingArchive: pendingRecord,
+          });
+          scheduler.cancel(agent.id);
+        });
 
-        if (archiveOld) {
-          try {
-            await session.archive();
-            archivedOldNow = true;
-          } catch (err) {
-            logger.warn(`[context-handoff] 归档旧会话 ${agent.id} 失败:`, errorText(err));
-          }
-        }
-
-        logger.info(
-          `[context-handoff] ${role} ${agent.id} (${usedTokens} tokens) 已完成 Handoff -> ${created.id} (${resolvedProviderModel})`,
-        );
+        // 投递首条交接 Prompt；仅在宿主接受后清除 pendingInitialPrompt 并继续通知与立即归档流程，双失败时保留标记以便恢复；影响范围：接力启动与幂等重试。
+        const deliveryResult = await completeInitialPromptDelivery({
+          deps,
+          oldAgentId: agent.id,
+          oldSession: session,
+          pending: pendingPromptRecord,
+          paseo,
+          logger,
+        });
+        archivedOldNow = deliveryResult.archivedOldNow;
       } catch (err) {
         // Handoff 失败不阻断后续 /compact 兜底逻辑
         logger.error(`[context-handoff] ${role} ${agent.id} Handoff 执行失败，将继续检查 /compact 兜底:`, errorText(err));
@@ -616,4 +1092,10 @@ export async function handleAgentTurnAfter(
       }
     }
   });
+
+  // 若旧会话此前因 activeTurn 延后过已到期的延迟归档，在本轮结束后立即补执行一次归档核对；影响范围：activeTurn 延后收口。
+  const pendingSelf = await deps.store.getPendingArchive(agent.id);
+  if (pendingSelf && pendingSelf.dueAt !== null && pendingSelf.dueAt <= now.getTime()) {
+    await executePendingArchive(deps, agent.id, paseo);
+  }
 }

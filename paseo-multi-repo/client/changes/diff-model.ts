@@ -348,3 +348,114 @@ export function formatFileStatusBadge(status: ChangedFileStatus): {
       return { code: "M", label: "修改" };
   }
 }
+
+/**
+ * 解析跨端等宽字体族：iOS 原生不存在 `"monospace"` 字体族，需回退系统自带 `"Menlo"`（影响 DiffViewer 与 MultiRepoChangesPanel 等宽文本）。
+ */
+export function resolveMonospaceFontFamily(platformOS: string): string {
+  return platformOS === "ios" ? "Menlo" : "monospace";
+}
+
+/**
+ * 判定 DiffViewer 是否需要启用外层横向滚动：
+ * 1. 关闭自动折行（`wrapLines === false`）时始终启用横向滚动；
+ * 2. 窄屏/compact 下的 Split 双栏模式每栏 `minWidth: 260`（合计 520px），即使开启折行也需横向滚动防止溢出。
+ */
+export function shouldUseHorizontalDiffScroll(options: {
+  readonly wrapLines: boolean;
+  readonly viewMode: "unified" | "split";
+  readonly compact: boolean;
+}): boolean {
+  return !options.wrapLines || (options.compact && options.viewMode === "split");
+}
+
+/**
+ * 判定当前布局下工作区面板（`addWorkspacePanel`）是否可用：
+ * Paseo 0.18.1 在 `compact`（<600px 移动端）下对插件工作区面板配置 `compactSheet: null`，需隐藏无效打开入口。
+ */
+export function canOpenWorkspaceChangesPanel(compact: boolean): boolean {
+  return !compact;
+}
+
+/**
+ * MR-01：窄栏内联 Diff 预览每页最大挂载行数上限（防默认 1,500 行或完整 20,000 行一次性挂载阻塞移动端）。
+ * 影响范围：仅用于 `DiffViewer` 的 `nestedInScrollView` 窄栏内联模式。
+ */
+export const INLINE_DIFF_PAGE_SIZE = 200;
+
+/**
+ * MR-01：窄栏内联 Diff 有界分页切片结构（统一提供 1-based 页码与行区间供分页条渲染）。
+ */
+export interface DiffPageSlice<T> {
+  /** 当前页实际需要挂载的行切片（长度严格 <= pageSize） */
+  readonly items: T[];
+  /** 归一化并钳制后的当前页码（1-based） */
+  readonly page: number;
+  /** 总页数（空列表时兜底为 1，保证分页展示稳定） */
+  readonly totalPages: number;
+  /** 输入总行数 */
+  readonly totalItems: number;
+  /** 当前页起始行号（1-based，空列表时为 0） */
+  readonly startRow: number;
+  /** 当前页结束行号（1-based，空列表时为 0） */
+  readonly endRow: number;
+  /** 是否可翻至上一页/首页 */
+  readonly hasPrev: boolean;
+  /** 是否可翻至下一页/末页 */
+  readonly hasNext: boolean;
+}
+
+/**
+ * MR-01：对拍平后的 Unified/Split Diff 行数组进行有界分页切片。
+ * 业务背景：窄栏内联预览嵌入外层垂直 ScrollView，无法使用 FlatList 虚拟化，需按页截断挂载规模避免移动端卡顿与内存激增。
+ * 影响范围：仅被 `DiffViewer` 窄栏模式（`nestedInScrollView=true`）消费，宽屏 FlatList 路径不调用。
+ */
+export function paginateDiffRows<T>(
+  rows: readonly T[],
+  requestedPage: number,
+  pageSize: number = INLINE_DIFF_PAGE_SIZE,
+): DiffPageSlice<T> {
+  // 读取输入总行数，空数组走零态语义提前返回
+  const totalItems = rows.length;
+  if (totalItems === 0) {
+    return {
+      items: [],
+      page: 1,
+      totalPages: 1,
+      totalItems: 0,
+      startRow: 0,
+      endRow: 0,
+      hasPrev: false,
+      hasNext: false,
+    };
+  }
+
+  // 页大小防御性归一化：非有限值回退默认上限 200，小数取整且兜底 >= 1 防止除零或死循环
+  const safePageSize = Number.isFinite(pageSize)
+    ? Math.max(1, Math.floor(pageSize))
+    : INLINE_DIFF_PAGE_SIZE;
+  // 按安全页大小计算总页数（非空列表至少 1 页）
+  const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
+  // 归一化请求页码：NaN/Infinity 等非有限值回退第 1 页，合法浮点向下取整
+  const normalizedRequested = Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1;
+  // 将页码钳制在 [1, totalPages]，防止负数、0 或行数缩减后越界
+  const page = Math.min(totalPages, Math.max(1, normalizedRequested));
+
+  // 计算 0-based 切片起止下标并截取当前页行数据
+  const startIndex = (page - 1) * safePageSize;
+  const endIndex = Math.min(totalItems, startIndex + safePageSize);
+  const items = rows.slice(startIndex, endIndex);
+
+  return {
+    items,
+    page,
+    totalPages,
+    totalItems,
+    // 转换为面向用户的 1-based 行号区间
+    startRow: startIndex + 1,
+    endRow: endIndex,
+    // 上下页可用状态供首页/上一页/下一页/末页按钮禁用态复用
+    hasPrev: page > 1,
+    hasNext: page < totalPages,
+  };
+}

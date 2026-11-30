@@ -24,6 +24,7 @@ import {
   writeDockUiState,
 } from "./client/ui-state";
 import {
+  isWebEnvironment,
   navigateToSubagent,
   syncSubagentDock,
   unmountSubagentDock,
@@ -244,8 +245,11 @@ export default function contribute(client: PluginClientContext) {
     const agentId = props.context === "agent" ? props.agentId : "";
     const platform = props.layout.platform;
     activePlatform = platform;
+    // 原因：仅在支持 Web DOM 的环境运行 Dock 监控与挂载；原生 ios/android 无 Dock 宿主承载，避免无效点击与后台监控轮询；业务背景：移动端 P0 修复；影响范围：DockControllerIcon。
+    const webSupported = isWebEnvironment(platform);
 
     useEffect(() => {
+      if (!webSupported) return;
       function handleStoreChange(): void {
         setTick((value) => value + 1);
       }
@@ -255,15 +259,15 @@ export default function contribute(client: PluginClientContext) {
         listeners.delete(handleStoreChange);
         syncElapsedTicker();
       };
-    }, []);
+    }, [webSupported]);
 
     // 原因：先查当前会话快照并用 isMainDockAgent 校验顶层主会话资格，避免子会话详情页错误启动监工；业务背景：阶段 B2 只在主会话展示与激活监控；影响范围：DockControllerIcon。
     const currentAgent = agentId ? agentsById.get(agentId) : undefined;
     const isCurrentMainSession = Boolean(agentId && isMainDockAgent(currentAgent));
 
-    // 原因：将 SessionTimelineMonitor 生命周期绑定到当前挂载的主会话 owner，切入子会话或离开 Composer 卸载时按当前 owner 释放全部订阅与定时器；业务背景：CR P1-1 第 1 项；影响范围：setActiveAgent 生命周期。
+    // 原因：将 SessionTimelineMonitor 生命周期绑定到 Web 环境且当前挂载的主会话 owner，原生端或非主会话不激活监控，切走/卸载时按当前 owner 释放全部订阅与定时器；业务背景：合并移动端 P0 修复与 CR P1-1 第 1 项；影响范围：setActiveAgent 生命周期。
     useEffect(() => {
-      if (!agentId || !isCurrentMainSession) return;
+      if (!agentId || !webSupported || !isCurrentMainSession) return;
       const owner = Symbol("dock-monitor-owner");
       activeMonitorOwner = owner;
       monitor.setActiveAgent(agentId, buildAgentMeta(agentId));
@@ -273,10 +277,10 @@ export default function contribute(client: PluginClientContext) {
           monitor.setActiveAgent(null);
         }
       };
-    }, [agentId, isCurrentMainSession]);
+    }, [agentId, webSupported, isCurrentMainSession]);
 
     const { agent, isMainSession, subagents, monitorSnap, isMonitored, remoteState, alertSummary, visibility } =
-      agentId
+      agentId && webSupported
         ? computeAgentVisibility(agentId)
         : {
             agent: undefined,
@@ -296,6 +300,13 @@ export default function contribute(client: PluginClientContext) {
           };
 
     useEffect(() => {
+      if (!webSupported) {
+        // 原因：若运行中首次感知到非 Web 平台且仍有残留胶囊，立即卸载避免挂死；业务背景：移动端 P0 修复；影响范围：reconcilePills。
+        if (pillsByParentId.size > 0) {
+          reconcilePills();
+        }
+        return;
+      }
       if (!agentId) return;
       // 原因：非主会话进入时直接卸载 Dock，杜绝子 Agent 详情页渲染卡片；业务背景：阶段 B2；影响范围：Dock 挂载守卫。
       if (!isMainSession) {
@@ -382,6 +393,11 @@ export default function contribute(client: PluginClientContext) {
       };
     }, [platform, agentId]);
 
+    // 原因：在所有 Hooks 之后针对非 Web 平台直接返回 null，保证 Hooks 顺序稳定且不展示无效胶囊图标；业务背景：移动端 P0 修复；影响范围：DockControllerIcon。
+    if (!webSupported) {
+      return null;
+    }
+
     // 原因：胶囊内按主+子聚合高危告警/阻塞(红) -> 警告/阻塞/待关注(黄) -> 正常/运行中(绿)展示状态灯；业务背景：收起态直观感知主与子任务健康度；影响范围：胶囊图标。
     const hasSubBlocked = subagents.some((sub) =>
       Boolean(remoteState?.subagentSummaries?.[sub.id]?.summary?.blocked),
@@ -417,6 +433,16 @@ export default function contribute(client: PluginClientContext) {
 
   function reconcilePills(): void {
     if (disposed) return;
+    // 原因：非 Web DOM 环境（如原生 ios/android）无法渲染 .sd-card 浮层，不挂载 ComposerPill 入口并回收既有注册；业务背景：移动端 P0 修复（最小方案：隐藏无效入口，保留 startAgentSync 更新 trackedAgentStore）；影响范围：addComposerPill。
+    if (!isWebEnvironment(activePlatform)) {
+      for (const registration of pillsByParentId.values()) {
+        registration.remove();
+      }
+      pillsByParentId.clear();
+      syncElapsedTicker();
+      notifyListeners();
+      return;
+    }
     const allAgents = Array.from(agentsById.values());
 
     // 先移除已归档、转后台或不再具备主会话资格的父 Agent 胶囊。

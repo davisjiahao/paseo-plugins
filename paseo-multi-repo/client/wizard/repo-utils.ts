@@ -1,4 +1,4 @@
-import { isSafePathSegment } from "../../shared/schema";
+import { isSafePathSegment, type CreateRepoSpec } from "../../shared/schema";
 
 /**
  * 提取本地路径末级目录名（兼容 `/` 与 `\`）。
@@ -67,4 +67,61 @@ export function formatWorkspacePreviewPath(baseDir: string, slug: string): strin
   const cleanBase = baseDir.trim().replace(/[\\/]+$/, "") || "~/.paseo/multi-workspaces";
   const cleanSlug = slug.trim() || "[slug]";
   return `${cleanBase}/${cleanSlug}`;
+}
+
+export type WorkspaceCreateMode = "single" | "multi";
+
+/**
+ * 构造「单仓库」模式调用 Paseo 原生 `workspaces.create` 的标准化入参（单仓视为工作区特例，直接建标准 worktree）。
+ */
+export function buildSingleRepoWorkspaceCreateInput({
+  title,
+  slug,
+  repoRoot,
+  projectId,
+  baseBranch,
+  branch,
+}: {
+  readonly title: string;
+  readonly slug: string;
+  readonly repoRoot: string;
+  readonly projectId: string;
+  readonly baseBranch: string;
+  readonly branch: string;
+}) {
+  const trimmedSlug = slug.trim();
+  return {
+    title: title.trim(),
+    source: {
+      kind: "worktree" as const,
+      cwd: repoRoot,
+      projectId,
+      action: "branch-off" as const,
+      baseBranch: baseBranch.trim(),
+      branchName: branch.trim(),
+      ...(trimmedSlug ? { worktreeSlug: trimmedSlug } : {}),
+    },
+  };
+}
+
+/**
+ * 构造「多仓库」模式调用 `createWorkspaceRpc` 的标准化入参。
+ */
+export function buildMultiRepoWorkspaceCreateInput({
+  title,
+  slug,
+  selectedSetId,
+  repos,
+}: {
+  readonly title: string;
+  readonly slug: string;
+  readonly selectedSetId?: string;
+  readonly repos: readonly CreateRepoSpec[];
+}) {
+  return {
+    title: title.trim(),
+    slug: slug.trim(),
+    ...(selectedSetId ? { setId: selectedSetId } : {}),
+    repos: [...repos],
+  };
 }

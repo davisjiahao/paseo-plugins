@@ -9,6 +9,7 @@ import {
   listBranchesRpc,
   listMultiRepoWorkspacesRpc,
   preArchiveCheckRpc,
+  resolveGitProjectsRpc, // 注册服务端 git 归属项目批量解析只读 RPC
   watchSummarySubscription,
 } from "./shared/rpc";
 import {
@@ -20,6 +21,7 @@ import {
 } from "./shared/schema";
 import { registerAgentBridge } from "./server/agent-bridge";
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
+import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
 import { MultiRepoWatcherRegistry } from "./server/git-watcher";
 import { MultiRepoIndex, defaultMultiRepoIndex } from "./server/multi-repo-index";
 import {
@@ -137,6 +139,11 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(getFileDiffRpc, async (input, { paseo }) => {
     return getFileDiff(paseo as unknown as ProvisionerPaseoApi, input);
+  });
+
+  // 批量解析单仓工作区目录的真实 Git 仓库归属（带 30s TTL 缓存，非 git 返回 null）
+  server.handle(resolveGitProjectsRpc, async (input) => {
+    return resolveGitProjects(input.dirs);
   });
 
   server.handle(watchSummarySubscription, (input, context) => {

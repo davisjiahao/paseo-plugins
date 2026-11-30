@@ -3,10 +3,12 @@ import type {
   PluginScreenProps,
   PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
-import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
+// 引入 Paseo ScrollView 以支持窄屏/矮屏纵向滚动并兼容宿主手势；引入移动端触控参数计算函数；影响范围：HandoffNoticeRow 与 HandoffOpenScreen
+import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { handoffNoticeDataSchema } from "../shared/timeline";
+import { getTimelineNoticeMetrics } from "./layout-metrics";
 
 export const HANDOFF_OPEN_SCREEN_ID = "context-handoff-open";
 
@@ -20,6 +22,10 @@ export function HandoffNoticeRow(
   const parsed = handoffNoticeDataSchema.safeParse(props.item.data);
 
   const colors = props.theme.colors;
+  // 按宿主 layout.compact 计算时间线按钮触控尺寸；业务背景：原 paddingVertical=4 仅约 24px 高；影响范围：HandoffNoticeRow 操作按钮
+  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
+  const linkHitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
+
   const styles = useMemo(
     () => ({
       container: {
@@ -39,6 +45,8 @@ export function HandoffNoticeRow(
         color: colors.foreground,
         fontSize: 13,
         fontWeight: "600" as const,
+        // 窄屏下允许标题换行收缩，避免横向撑破时间线卡片；影响范围：HandoffNoticeRow 标题
+        flexShrink: 1,
       },
       meta: {
         color: colors.foregroundMuted,
@@ -52,8 +60,12 @@ export function HandoffNoticeRow(
         marginTop: 2,
       },
       linkButton: {
-        paddingVertical: 4,
-        paddingHorizontal: 8,
+        // compact 下保障 >=44px 触控高度并居中对齐文字；影响范围：时间线“打开新会话/复制”按钮
+        ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+        justifyContent: "center" as const,
+        alignItems: "center" as const,
+        paddingVertical: metrics.linkButtonPaddingVertical,
+        paddingHorizontal: metrics.linkButtonPaddingHorizontal,
         borderRadius: 6,
         backgroundColor: colors.surface1,
       },
@@ -63,11 +75,29 @@ export function HandoffNoticeRow(
         fontWeight: "600" as const,
       },
     }),
-    [colors],
+    [colors, metrics],
   );
 
   if (!parsed.success) return null;
   const data = parsed.data;
+  // 区分旧会话上的正向跳转（指向新会话）与接力会话上的反向跳转（指向旧会话），复用同一组件渲染；业务背景：支持双向跳转且兼容无 direction 的旧记录；影响范围：HandoffNoticeRow 展示与跳转目标。
+  const isIncoming =
+    data.direction === "incoming" || (props.agentId === data.targetAgentId && data.sourceAgentId !== data.targetAgentId);
+  const linkedAgentId = isIncoming ? data.sourceAgentId : data.targetAgentId;
+  const openLabel = isIncoming ? "打开原会话" : "打开新会话";
+  const copyIdLabel = isIncoming ? "复制原 Agent ID" : "复制 Agent ID";
+  const copyIdToast = isIncoming ? "原 Agent ID" : "新 Agent ID";
+  const archiveHint =
+    data.archiveDelayMinutes === undefined
+      ? null
+      : data.archiveDelayMinutes === 0
+        // 反向通知在立即归档后写入，archivedOld=false 时如实提示立即归档未完成；影响范围：接力会话反向通知文案。
+        ? isIncoming && !data.archivedOld
+          ? "旧会话尝试立即归档失败，当前仍保留（可点击打开）"
+          : "旧会话已设置立即归档（归档后仍可点击打开）"
+        : data.archiveDelayMinutes > 0
+          ? `旧会话将于接力首轮完成后 ${data.archiveDelayMinutes} 分钟归档（归档后仍可点击打开）`
+          : "旧会话不自动归档";
 
   function handleCopy(value: string, label: string): void {
     void copyText(value)
@@ -79,44 +109,55 @@ export function HandoffNoticeRow(
     <View style={styles.container}>
       <View style={styles.header}>
         <Icon name="ArrowRightLeft" size={14} color={colors.accent} />
-        <Text style={styles.title}>上下文已自动交接 (Context Handoff)</Text>
+        <Text style={styles.title}>
+          {isIncoming ? "接力自上一会话 (Context Handoff)" : "上下文已自动交接 (Context Handoff)"}
+        </Text>
       </View>
       <Text style={styles.meta}>
-        用量 {data.usedTokens.toLocaleString("en-US")} tokens · 新会话 {data.targetAgentId} · 模型{" "}
-        {data.targetProviderModel}
+        {isIncoming
+          ? `原会话 ${data.sourceAgentId}${data.sourceTitle ? ` (${data.sourceTitle})` : ""} · 用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 模型 ${data.targetProviderModel}`
+          : `用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 新会话 ${data.targetAgentId} · 模型 ${data.targetProviderModel}`}
       </Text>
+      {archiveHint ? <Text style={styles.meta}>{archiveHint}</Text> : null}
       <Text style={styles.meta} numberOfLines={2}>
         交接记录: {data.handoffFilePath}
       </Text>
       <View style={styles.actions}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`打开新会话 ${data.targetAgentId}`}
+          accessibilityLabel={`${openLabel} ${linkedAgentId}`}
+          // 合并移动端适配：在 compact 模式下通过 hitSlop 扩充“打开原/新会话”按钮触控热区，保留 main 双向跳转文案；影响范围：HandoffNoticeRow 打开按钮
+          hitSlop={linkHitSlop}
           style={styles.linkButton}
           onPress={() => {
             props.client.openScreen({
               screenId: HANDOFF_OPEN_SCREEN_ID,
               params: {
-                agentId: data.targetAgentId,
+                agentId: linkedAgentId,
+                direction: isIncoming ? "incoming" : "outgoing",
                 handoffFilePath: data.handoffFilePath,
                 targetProviderModel: data.targetProviderModel,
+                ...(data.sourceTitle ? { sourceTitle: data.sourceTitle } : {}),
               },
             });
           }}
         >
-          <Text style={styles.linkText}>打开新会话</Text>
+          <Text style={styles.linkText}>{openLabel}</Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="复制新 Agent ID"
+          accessibilityLabel={copyIdLabel}
+          // 合并移动端适配：在 compact 模式下通过 hitSlop 扩充“复制 Agent ID”按钮触控热区，保留 main 双向复制文案；影响范围：HandoffNoticeRow 复制按钮
+          hitSlop={linkHitSlop}
           style={styles.linkButton}
-          onPress={() => handleCopy(data.targetAgentId, "新 Agent ID")}
+          onPress={() => handleCopy(linkedAgentId, copyIdToast)}
         >
-          <Text style={styles.linkText}>复制 Agent ID</Text>
+          <Text style={styles.linkText}>{copyIdLabel}</Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="复制交接文件路径"
+          hitSlop={linkHitSlop}
           style={styles.linkButton}
           onPress={() => handleCopy(data.handoffFilePath, "交接文件路径")}
         >
@@ -128,13 +169,18 @@ export function HandoffNoticeRow(
 }
 
 /**
- * 时间线点击跳转辅助页：支持 navigation.openAgent 时自动导航至新主会话，否则展示详细信息供复制。
+ * 时间线点击跳转辅助页：支持 navigation.openAgent 时自动导航至目标/原会话（含已归档会话），否则展示详细信息供复制。
  */
 export function HandoffOpenScreen({ theme, layout, params, navigation }: PluginScreenProps) {
   const toast = useToast();
   const agentId = params.agentId ?? "";
   const filePath = params.handoffFilePath ?? "";
   const model = params.targetProviderModel ?? "";
+  const isIncoming = params.direction === "incoming";
+  const sourceTitle = params.sourceTitle ?? "";
+  // 按 compact 状态计算辅助页内边距与主操作按钮触控尺寸（兼顾正向/反向 HandoffOpenScreen）；影响范围：HandoffOpenScreen
+  const metrics = useMemo(() => getTimelineNoticeMetrics(layout.compact), [layout.compact]);
+  const actionHitSlop = metrics.openScreenActionHitSlop > 0 ? metrics.openScreenActionHitSlop : undefined;
 
   useEffect(() => {
     if (agentId && navigation?.openAgent) {
@@ -143,51 +189,72 @@ export function HandoffOpenScreen({ theme, layout, params, navigation }: PluginS
   }, [agentId, navigation]);
 
   return (
-    <View
-      style={{
-        flex: 1,
-        padding: layout.compact ? 16 : 24,
+    // 使用 Paseo ScrollView 替代固定 View，防止窄屏/矮屏长路径与操作按钮被截断；影响范围：HandoffOpenScreen 全平台视图
+    <ScrollView
+      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+      contentContainerStyle={{
+        padding: metrics.openScreenPadding,
         gap: 12,
-        backgroundColor: theme.colors.surface0,
       }}
     >
       <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>
-        Context Handoff 目标会话
+        {isIncoming ? "Context Handoff 原会话" : "Context Handoff 目标会话"}
       </Text>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-        新会话 ID: {agentId || "未知"}
+      {/* 移动端支持长按选词复制会话 ID，同时保留 main 正/反向会话标签文案；影响范围：HandoffOpenScreen 会话 ID 展示 */}
+      <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+        {isIncoming ? "原会话 ID" : "新会话 ID"}: {agentId || "未知"}
       </Text>
+      {isIncoming && sourceTitle ? (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>原会话标题: {sourceTitle}</Text>
+      ) : null}
       {model ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>目标模型: {model}</Text>
+        <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+          目标模型: {model}
+        </Text>
       ) : null}
       {filePath ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+        <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
           交接记录路径: {filePath}
         </Text>
       ) : null}
       {agentId ? (
         <Pressable
           accessibilityRole="button"
+          hitSlop={actionHitSlop}
           onPress={() => {
             if (navigation?.openAgent) {
               navigation.openAgent({ agentId });
             } else {
-              void copyText(agentId).then(() => toast.show("已复制新 Agent ID", { variant: "success" }));
+              void copyText(agentId).then(() =>
+                toast.show(isIncoming ? "已复制原 Agent ID" : "已复制新 Agent ID", { variant: "success" }),
+              );
             }
           }}
           style={{
             alignSelf: "flex-start",
-            paddingVertical: 8,
+            // compact 下保障主按钮 >=44px 触控高度并居中对齐；影响范围：HandoffOpenScreen 底部主按钮
+            ...(metrics.openScreenActionMinHeight === undefined
+              ? {}
+              : { minHeight: metrics.openScreenActionMinHeight }),
+            justifyContent: "center",
+            alignItems: "center",
+            paddingVertical: metrics.openScreenActionPaddingVertical,
             paddingHorizontal: 14,
             borderRadius: 8,
             backgroundColor: theme.colors.accent,
           }}
         >
           <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
-            {navigation?.openAgent ? "前往新会话" : "复制新 Agent ID"}
+            {navigation?.openAgent
+              ? isIncoming
+                ? "前往原会话"
+                : "前往新会话"
+              : isIncoming
+                ? "复制原 Agent ID"
+                : "复制新 Agent ID"}
           </Text>
         </Pressable>
       ) : null}
-    </View>
+    </ScrollView>
   );
 }
