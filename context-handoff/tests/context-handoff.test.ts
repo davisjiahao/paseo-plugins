@@ -2548,3 +2548,370 @@ describe("CR P1 fixes regression", () => {
     cleanup();
   });
 });
+
+// 新增子 Agent 开发角色同 Provider 模型对齐测试套件；业务背景：防止旧 hydrogen [rd]/[fe] 子 Agent 自动接力在 subHandoffProviderModel 为空时延续过期模型；影响范围：resolveTargetConfig 与 handleAgentTurnAfter 回归验证。
+describe("subagent dev profile alignment", () => {
+  // 辅助生成隔离的临时 Paseo config.json 文件，避免单测依赖宿主真实 ~/.paseo/config.json；影响范围：本测试套件配置隔离。
+  async function writeTempPaseoConfig(content: string): Promise<string> {
+    // 创建临时目录存放配置文件并登记到 afterEach 统一清理列表；影响范围：测试临时文件生命周期。
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "context-handoff-cfg-"));
+    // 将临时目录加入清理队列确保测试结束后无残留；影响范围：临时目录清理。
+    tempDirs.push(dir);
+    // 拼接临时 config.json 完整路径；影响范围：单测配置路径注入。
+    const cfgPath = path.join(dir, "config.json");
+    // 写入指定的配置 JSON 内容；影响范围：模拟 daemon.agentProfiles 场景。
+    await fs.writeFile(cfgPath, content, "utf8");
+    // 返回可供 paseoConfigPath 或环境变量引用的绝对路径；影响范围：单测入参。
+    return cfgPath;
+  }
+
+  // 构造标准 Paseo daemon.agentProfiles 配置文本，包含 worker-agy-neon 与异构角色 profile；业务背景：复现线上真实多模型配置；影响范围：单测基准配置。
+  const STANDARD_PROFILES_CONFIG = JSON.stringify({
+    daemon: {
+      agentProfiles: [
+        {
+          id: "worker-agy-neon",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+          thinkingOptionId: "high",
+          notes: "主力开发实施角色（[rd]/[fe]）",
+        },
+        {
+          id: "qa-codex-sol",
+          provider: "codex",
+          model: "gpt-6.2-sol",
+          modeId: "full-access",
+          thinkingOptionId: "high",
+          notes: "独立 QA 角色（[qa]）",
+        },
+        {
+          id: "fast-agy-hydrogen",
+          provider: "antigravity",
+          model: "gemini-4-hydrogen",
+          modeId: "full-access",
+          thinkingOptionId: "low",
+          notes: "轻量只读角色（[easy]）",
+        },
+      ],
+    },
+  });
+
+  // 辅助触发单个子 Agent 的 250K 自动接力并返回创建记录、父会话通知与日志；影响范围：复用各对齐场景断言。
+  async function runSubagentHandoffScenario(params: {
+    id: string;
+    title: string | null;
+    provider: string;
+    model: string | null;
+    currentModeId?: string | null;
+    thinkingOptionId?: string | null;
+    settings?: ContextHandoffSettings;
+    paseoConfigPath?: string;
+  }) {
+    // 初始化隔离状态目录避免跨用例串扰；影响范围：HandoffStateStore 隔离。
+    const store = await makeTempStore();
+    // 构造未归档父会话快照以承接子 Agent 接力通知；影响范围：父会话通知验证。
+    const parentSnap: AgentSnapshotLike = {
+      id: `parent-${params.id}`,
+      provider: "antigravity",
+      model: "claude-opus-5-5",
+      cwd: "/repo/app",
+      workspaceId: "ws-align",
+      title: "[led] 主控协调",
+      currentModeId: "full-access",
+      archivedAt: null,
+      activeTurn: null,
+    };
+    // 构造达到 255K 阈值的旧子 Agent 快照；影响范围：子 Agent 自动接力输入。
+    const subSnap: AgentSnapshotLike = {
+      id: params.id,
+      provider: params.provider,
+      model: params.model,
+      cwd: "/repo/app",
+      workspaceId: "ws-align",
+      title: params.title,
+      currentModeId: params.currentModeId ?? "bypassPermissions",
+      thinkingOptionId: params.thinkingOptionId ?? "low",
+      labels: { "paseo.parent-agent-id": parentSnap.id, "paseo.session-role": "subagent" },
+      lastUsage: { contextWindowUsedTokens: 255_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    // 构造父会话运行态 mock；影响范围：校验父会话收到的接力通知文本。
+    const parentState: MockAgentState = {
+      snapshot: parentSnap,
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    // 构造子会话时间线 mock 以满足首条指令与最后回合校验；影响范围：子 Agent 时间线拉取。
+    const subState: MockAgentState = {
+      snapshot: subSnap,
+      timeline: [
+        makeTurnEntry(1, `turn-${params.id}`, {
+          type: "user_message",
+          text: `${params.title ?? "task"}\n\n[PASEO-EFFICIENCY-GUARD] 省 Token`,
+        }),
+      ],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    // 收集 info/warn/error 日志以校验模型对齐记录；影响范围：接力日志断言。
+    const logs: { info: string[]; warn: string[]; error: string[] } = { info: [], warn: [], error: [] };
+    // 构造静默 logger 捕获全部输出；影响范围：日志可观测性验证。
+    const logger: Pick<Console, "info" | "warn" | "error"> = {
+      info: (...args: unknown[]) => logs.info.push(args.map(String).join(" ")),
+      warn: (...args: unknown[]) => logs.warn.push(args.map(String).join(" ")),
+      error: (...args: unknown[]) => logs.error.push(args.map(String).join(" ")),
+    };
+    // 创建模拟 Paseo 服务端并注册父子会话；影响范围：create 调用参数采集。
+    const { paseo, creations } = createMockPaseo({
+      agents: { [parentSnap.id]: parentState, [subSnap.id]: subState },
+      providerModels: {
+        antigravity: [
+          { id: "gemini-4-neon", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }] },
+          { id: "gemini-4-hydrogen", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }] },
+        ],
+        codex: [
+          { id: "gpt-6.2-sol", thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
+          { id: "gpt-6.2-astra", thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
+        ],
+      },
+      providerModes: {
+        antigravity: [{ id: "full-access" }, { id: "bypassPermissions" }, { id: "auto" }],
+        codex: [{ id: "full-access" }, { id: "auto-review" }],
+      },
+    });
+    // 组装依赖对象并透传可选 paseoConfigPath；影响范围：单测配置隔离。
+    const deps = {
+      store,
+      getSettings: () => params.settings ?? DEFAULT_SETTINGS,
+      logger,
+      ...(params.paseoConfigPath !== undefined ? { paseoConfigPath: params.paseoConfigPath } : {}),
+    };
+    // 执行回合结束钩子触发自动接力；影响范围：端到端接力逻辑。
+    await handleAgentTurnAfter(deps, makeHookEvent(subSnap, `turn-${params.id}`, { parentAgentId: parentSnap.id }), paseo);
+    // 返回创建参数、父通知与日志供各场景断言；影响范围：测试结果输出。
+    return { creations, parentState, logs };
+  }
+
+  // 场景 1：[rd] 旧模型 antigravity/gemini-4-hydrogen 且 subHandoffProviderModel="" 时自动对齐至 worker-agy-neon；影响范围：核心 bug 修复验收。
+  it("aligns [rd] subagent on legacy antigravity/gemini-4-hydrogen to worker-agy-neon when subHandoffProviderModel is empty", async () => {
+    // 写入标准开发 Profile 配置；影响范围：场景 1 隔离配置。
+    const cfgPath = await writeTempPaseoConfig(STANDARD_PROFILES_CONFIG);
+    // 触发 [rd] 子 Agent 自动接力；影响范围：场景 1 执行。
+    const { creations, parentState, logs } = await runSubagentHandoffScenario({
+      id: "sub-rd-legacy",
+      title: "[rd] 修复支付回调",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      currentModeId: "bypassPermissions",
+      thinkingOptionId: "low",
+      paseoConfigPath: cfgPath,
+    });
+    // 校验仅创建 1 个接力子 Agent；影响范围：幂等创建断言。
+    assert.equal(creations.length, 1);
+    // 校验目标 provider/model 对齐为 antigravity/gemini-4-neon；影响范围：模型对齐断言。
+    assert.equal(creations[0]!.config.provider, "antigravity/gemini-4-neon");
+    // 校验未显式配置 subHandoffThinkingOptionId 时同步对齐为 high；影响范围：思考强度对齐断言。
+    assert.equal(creations[0]!.config.thinkingOptionId, "high");
+    // 校验未显式配置 subHandoffModeId 时同步对齐为 full-access；影响范围：权限模式对齐断言。
+    assert.equal(creations[0]!.config.modeId, "full-access");
+    // 校验接力日志简洁记录模型对齐信息；影响范围：可观测性断言。
+    assert.ok(logs.info.some((line) => line.includes("worker-agy-neon") && line.includes("gemini-4-hydrogen") && line.includes("gemini-4-neon")));
+    // 校验父会话通知包含对齐后的目标模型与原因摘要；影响范围：父会话通知断言。
+    assert.ok(parentState.sentMessages[0]!.text.includes("antigravity/gemini-4-neon"));
+    // 校验父会话通知说明已按 worker-agy-neon 对齐；影响范围：原因摘要断言。
+    assert.ok(parentState.sentMessages[0]!.text.includes("worker-agy-neon"));
+  });
+
+  // 场景 2：多重前导 [Handoff] + [fe] 标签在旧模型上同样对齐，并验证 PASEO_CONFIG_PATH 环境变量覆盖与 notes 备选匹配；影响范围：多轮接力标题解析与配置覆盖验收。
+  it("aligns [Handoff] [fe] subagent with multiple leading handoff tags and supports PASEO_CONFIG_PATH & notes fallback", async () => {
+    // 构造无固定 worker-agy-neon ID 但 notes 含 [fe] 的备选配置，验证备选检索逻辑；影响范围：notes 备选匹配验证。
+    const cfgPath = await writeTempPaseoConfig(
+      JSON.stringify({
+        daemon: {
+          agentProfiles: [
+            {
+              id: "custom-dev-neon",
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              modeId: "full-access",
+              thinkingOptionId: "high",
+              notes: "自定义研发与前端开发角色 [fe]/[rd]",
+            },
+          ],
+        },
+      }),
+    );
+    // 备份原 PASEO_CONFIG_PATH 环境变量以便测试结束后恢复；影响范围：环境变量隔离。
+    const prevEnv = process.env.PASEO_CONFIG_PATH;
+    // 通过 PASEO_CONFIG_PATH 注入临时配置路径，验证环境变量覆盖生效；影响范围：配置路径优先级验证。
+    process.env.PASEO_CONFIG_PATH = cfgPath;
+    try {
+      // 触发多重 [Handoff] + 大写 [FE] 标题子 Agent 接力；影响范围：大小写不敏感与多重前导标签解析。
+      const { creations } = await runSubagentHandoffScenario({
+        id: "sub-fe-multi-handoff",
+        title: "  [Handoff] [Handoff] [FE] 优化列表渲染",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        currentModeId: "auto",
+        thinkingOptionId: "medium",
+      });
+      // 校验创建数量为 1；影响范围：创建断言。
+      assert.equal(creations.length, 1);
+      // 校验对齐到备选开发 profile 的 antigravity/gemini-4-neon；影响范围：模型对齐断言。
+      assert.equal(creations[0]!.config.provider, "antigravity/gemini-4-neon");
+      // 校验同步对齐 thinkingOptionId=high；影响范围：思考强度断言。
+      assert.equal(creations[0]!.config.thinkingOptionId, "high");
+      // 校验同步对齐 modeId=full-access；影响范围：权限模式断言。
+      assert.equal(creations[0]!.config.modeId, "full-access");
+    } finally {
+      // 恢复或删除 PASEO_CONFIG_PATH，防止污染后续用例；影响范围：测试环境卫生。
+      if (prevEnv === undefined) {
+        delete process.env.PASEO_CONFIG_PATH;
+      } else {
+        process.env.PASEO_CONFIG_PATH = prevEnv;
+      }
+    }
+  });
+
+  // 场景 3：[easy] 轻量只读子 Agent 使用 antigravity/gemini-4-hydrogen 时必须保持原模型不变；影响范围：防止误伤轻量模型。
+  it("keeps [easy] subagent on antigravity/gemini-4-hydrogen unchanged", async () => {
+    // 写入标准配置；影响范围：场景 3 隔离配置。
+    const cfgPath = await writeTempPaseoConfig(STANDARD_PROFILES_CONFIG);
+    // 触发 [easy] 子 Agent 接力；影响范围：场景 3 执行。
+    const { creations } = await runSubagentHandoffScenario({
+      id: "sub-easy-keep",
+      title: "[easy] 快速调研仓库结构",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      currentModeId: "full-access",
+      thinkingOptionId: "low",
+      paseoConfigPath: cfgPath,
+    });
+    // 校验保持原模型 antigravity/gemini-4-hydrogen 不变；影响范围：[easy] 角色隔离断言。
+    assert.equal(creations[0]!.config.provider, "antigravity/gemini-4-hydrogen");
+    // 校验保持原 thinkingOptionId=low 不变；影响范围：[easy] 思考强度隔离断言。
+    assert.equal(creations[0]!.config.thinkingOptionId, "low");
+  });
+
+  // 场景 4：[qa] (codex/gpt-6.2-sol) 与 [cr] (codex/gpt-6.2-astra) 保持原异构模型不变；影响范围：异构多模型协作兼容。
+  it("keeps [qa] and [cr] heterogeneous models unchanged", async () => {
+    // 写入标准配置；影响范围：场景 4 隔离配置。
+    const cfgPath = await writeTempPaseoConfig(STANDARD_PROFILES_CONFIG);
+    // 触发 [qa] 子 Agent 接力；影响范围：[qa] 异构场景。
+    const qaRes = await runSubagentHandoffScenario({
+      id: "sub-qa-keep",
+      title: "[qa] 接口与 E2E 验收",
+      provider: "codex",
+      model: "gpt-6.2-sol",
+      currentModeId: "full-access",
+      thinkingOptionId: "high",
+      paseoConfigPath: cfgPath,
+    });
+    // 触发 [cr] 子 Agent 接力；影响范围：[cr] 异构场景。
+    const crRes = await runSubagentHandoffScenario({
+      id: "sub-cr-keep",
+      title: "[Handoff] [cr] 独立代码审查",
+      provider: "codex",
+      model: "gpt-6.2-astra",
+      currentModeId: "auto-review",
+      thinkingOptionId: "high",
+      paseoConfigPath: cfgPath,
+    });
+    // 校验 [qa] 保持 codex/gpt-6.2-sol 与原模式不变；影响范围：[qa] 断言。
+    assert.equal(qaRes.creations[0]!.config.provider, "codex/gpt-6.2-sol");
+    assert.equal(qaRes.creations[0]!.config.modeId, "full-access");
+    // 校验 [cr] 保持 codex/gpt-6.2-astra 与 auto-review 不变；影响范围：[cr] 断言。
+    assert.equal(crRes.creations[0]!.config.provider, "codex/gpt-6.2-astra");
+    assert.equal(crRes.creations[0]!.config.modeId, "auto-review");
+  });
+
+  // 场景 5：[rd] 跨 provider（如故障切换跑在 codex/gpt-6.2-sol）时不强切回 antigravity；影响范围：同 Provider 安全对齐边界。
+  it("does not cross-provider switch [rd] subagent running on codex/gpt-6.2-sol", async () => {
+    // 写入标准配置；影响范围：场景 5 隔离配置。
+    const cfgPath = await writeTempPaseoConfig(STANDARD_PROFILES_CONFIG);
+    // 触发运行在 codex 上的 [rd] 子 Agent 接力；影响范围：跨 Provider 保护验证。
+    const { creations } = await runSubagentHandoffScenario({
+      id: "sub-rd-codex",
+      title: "[rd] 容灾切至 Codex 实施",
+      provider: "codex",
+      model: "gpt-6.2-sol",
+      currentModeId: "full-access",
+      thinkingOptionId: "high",
+      paseoConfigPath: cfgPath,
+    });
+    // 校验不强切回 antigravity，原样保留 codex/gpt-6.2-sol；影响范围：跨 Provider 保护断言。
+    assert.equal(creations[0]!.config.provider, "codex/gpt-6.2-sol");
+    // 校验原 thinkingOptionId 保持不变；影响范围：跨 Provider 思考强度断言。
+    assert.equal(creations[0]!.config.thinkingOptionId, "high");
+  });
+
+  // 场景 6：用户显式配置了 subHandoffProviderModel 时优先生效，不被 profile 覆盖；影响范围：用户显式配置最高优先级。
+  it("respects explicit subHandoffProviderModel over dev profile alignment", async () => {
+    // 写入标准配置；影响范围：场景 6 隔离配置。
+    const cfgPath = await writeTempPaseoConfig(STANDARD_PROFILES_CONFIG);
+    // 构造显式指定目标模型的插件配置；影响范围：显式覆盖设置。
+    const explicitSettings: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS,
+      subHandoffProviderModel: "codex/gpt-6.2-sol",
+      subHandoffModeId: "full-access",
+      subHandoffThinkingOptionId: "xhigh",
+    };
+    // 触发 [rd] 子 Agent 接力；影响范围：场景 6 执行。
+    const { creations } = await runSubagentHandoffScenario({
+      id: "sub-rd-explicit",
+      title: "[rd] 显式指定模型",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      settings: explicitSettings,
+      paseoConfigPath: cfgPath,
+    });
+    // 校验严格使用显式配置的 codex/gpt-6.2-sol 而非 worker-agy-neon；影响范围：显式配置优先级断言。
+    assert.equal(creations[0]!.config.provider, "codex/gpt-6.2-sol");
+    // 校验显式 thinkingOptionId=xhigh 生效；影响范围：显式思考强度断言。
+    assert.equal(creations[0]!.config.thinkingOptionId, "xhigh");
+  });
+
+  // 场景 7：config.json 不存在或 JSON 损坏时 fail-open 保持继承旧模型不抛错；影响范围：配置异常容错降级。
+  it("fails open and keeps legacy model when config.json is missing or corrupted", async () => {
+    // 场景 7a：构造不存在的配置路径验证 ENOENT 静默降级；影响范围：缺失文件容错。
+    const missingPath = path.join(os.tmpdir(), `paseo-missing-${Date.now()}-${Math.random()}.json`);
+    const missingRes = await runSubagentHandoffScenario({
+      id: "sub-rd-missing-cfg",
+      title: "[rd] 缺失配置文件降级",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      currentModeId: "bypassPermissions",
+      thinkingOptionId: "low",
+      paseoConfigPath: missingPath,
+    });
+    // 校验缺失 config.json 时不抛错且继承旧模型与旧参数；影响范围：缺失配置降级断言。
+    assert.equal(missingRes.creations.length, 1);
+    assert.equal(missingRes.creations[0]!.config.provider, "antigravity/gemini-4-hydrogen");
+    assert.equal(missingRes.creations[0]!.config.modeId, "bypassPermissions");
+    assert.equal(missingRes.creations[0]!.config.thinkingOptionId, "low");
+
+    // 场景 7b：写入损坏 JSON 验证解析失败时安全降级且不中断接力；影响范围：损坏 JSON 容错。
+    const brokenPath = await writeTempPaseoConfig("{ broken-json !!!");
+    const brokenRes = await runSubagentHandoffScenario({
+      id: "sub-rd-broken-cfg",
+      title: "[fe] 损坏配置文件降级",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      currentModeId: "bypassPermissions",
+      thinkingOptionId: "low",
+      paseoConfigPath: brokenPath,
+    });
+    // 校验损坏 config.json 时仍正常完成接力并继承旧模型；影响范围：损坏配置降级断言。
+    assert.equal(brokenRes.creations.length, 1);
+    assert.equal(brokenRes.creations[0]!.config.provider, "antigravity/gemini-4-hydrogen");
+    assert.equal(brokenRes.creations[0]!.config.modeId, "bypassPermissions");
+    assert.equal(brokenRes.creations[0]!.config.thinkingOptionId, "low");
+  });
+});

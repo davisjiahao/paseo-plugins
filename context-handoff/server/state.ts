@@ -20,6 +20,8 @@ export interface PendingInitialPromptRecord {
   rolePrefix: string | null;
   /** 解析后的目标 provider/model 标识；用于时间线与父会话通知展示。 */
   resolvedProviderModel: string;
+  /** 可选模型对齐说明（仅 [rd]/[fe] 子 Agent 触发同 Provider Profile 对齐时写入）；业务背景：在父会话通知与完成日志中记录对齐原因；影响范围：PendingInitialPromptRecord 与通知文案。 */
+  modelAlignmentNote?: string;
   /** 触发 Handoff 时的上下文 token 用量；用于通知展示。 */
   usedTokens: number;
   /** 脱敏上下文归档文件路径；用于通知展示。 */

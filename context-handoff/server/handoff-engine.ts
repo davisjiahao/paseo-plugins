@@ -1,3 +1,9 @@
+// 引入异步文件读取，用于按需读取 Paseo config.json 中的 daemon.agentProfiles；业务背景：支持 [rd]/[fe] 子 Agent 同 Provider 模型对齐；影响范围：loadDevWorkerProfile。
+import { readFile } from "node:fs/promises";
+// 引入系统主目录接口，在未设置 PASEO_CONFIG_PATH/PASEO_HOME 时回退至 ~/.paseo/config.json；影响范围：resolvePaseoConfigPath。
+import os from "node:os";
+// 引入路径模块，用于从 PASEO_HOME 构造 config.json 绝对路径；影响范围：resolvePaseoConfigPath。
+import path from "node:path";
 import type { PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
 import { parseProviderModel, type ContextHandoffSettings } from "../shared/settings";
@@ -126,6 +132,8 @@ export interface HandoffEngineDeps {
   logger?: Pick<Console, "info" | "warn" | "error">;
   /** 可选注入的延迟归档定时器调度器；省略时回退进程级默认调度器。影响范围：延迟归档计时与单测可控性。 */
   scheduler?: ArchiveScheduler;
+  /** 可选注入的 Paseo 配置文件路径；未传时按 PASEO_CONFIG_PATH -> PASEO_HOME -> ~/.paseo/config.json 顺序解析；业务背景：支持单测配置隔离；影响范围：子 Agent 开发 Profile 对齐。 */
+  paseoConfigPath?: string;
 }
 
 const COMPACT_COMMAND = "/compact";
@@ -135,6 +143,12 @@ const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
 // 定义主/子会话权威角色标签键名，与 session-dock 共用；业务背景：彻底消除无前缀子 Agent 自动接力与主控 Handoff 撞车；影响范围：resolveSessionRole 与新建接力 labels。
 const SESSION_ROLE_LABEL = "paseo.session-role";
+// 匹配剥离零个或多个前导 [Handoff] 后的行首开发角色标签（[rd]/[fe]，忽略大小写）；业务背景：限定仅开发角色子 Agent 触发同 Provider 模型对齐；影响范围：matchDevSubagentTitleTag。
+const DEV_SUBAGENT_TITLE_RE = /^\s*(?:\[Handoff\]\s*)*\[(rd|fe)\]/i;
+// 开发子 Agent 对齐优先查找的 Paseo Profile ID；业务背景：将历史 hydrogen [rd]/[fe] 会话对齐到最新主力开发 Profile；影响范围：loadDevWorkerProfile。
+const DEV_WORKER_PROFILE_ID = "worker-agy-neon";
+// 备选开发 Profile 检索模式：缺少固定 ID 时匹配 notes 含 [rd] 或 [fe] 的首个有效 Profile；影响范围：loadDevWorkerProfile。
+const DEV_PROFILE_NOTES_RE = /\[(rd|fe)\]/i;
 /** Node.js setTimeout 最大合法延时（2^31 - 1 ms，约 24.85 天），超限会溢出并立即触发；影响范围：ArchiveScheduler 分段定时。 */
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 /** 旧会话到期时若仍存在 activeTurn，则延后 60s 重试归档；影响范围：executePendingArchive。 */
@@ -325,6 +339,121 @@ function copyCarriedLabels(
   return result;
 }
 
+// 描述 Paseo daemon.agentProfiles 中与模型对齐相关的最小字段集合；业务背景：只读取对齐所需字段避免耦合完整宿主配置；影响范围：loadDevWorkerProfile 与 resolveTargetConfig。
+interface PaseoAgentProfileLike {
+  // Profile 唯一标识（如 worker-agy-neon），用于优先匹配与对齐日志标注；影响范围：loadDevWorkerProfile。
+  id: string;
+  // Profile 所属 provider（如 antigravity），用于同 Provider 安全校验；影响范围：resolveTargetConfig。
+  provider: string;
+  // Profile 目标 model（如 gemini-4-neon），用于比对并对齐过期模型；影响范围：resolveTargetConfig。
+  model: string;
+  // 可选权限模式 ID（如 full-access），在 subHandoffModeId 为空时同步对齐；影响范围：resolveTargetConfig。
+  modeId?: string;
+  // 可选思考强度 ID（如 high），在 subHandoffThinkingOptionId 为空时同步对齐；影响范围：resolveTargetConfig。
+  thinkingOptionId?: string;
+  // 可选备注说明，用于缺少固定 ID 时按 [rd]/[fe] 备选检索；影响范围：loadDevWorkerProfile。
+  notes?: string;
+}
+
+// 解析 Paseo 配置文件路径（显式参数 > PASEO_CONFIG_PATH > PASEO_HOME/config.json > ~/.paseo/config.json）；业务背景：兼容线上默认路径与单测隔离；影响范围：loadDevWorkerProfile。
+function resolvePaseoConfigPath(customConfigPath?: string): string {
+  // 优先采用显式注入的配置路径；影响范围：单测或调用方指定路径。
+  const explicit = customConfigPath?.trim();
+  // 显式路径非空时直接返回；影响范围：配置路径优先级。
+  if (explicit) return explicit;
+  // 其次读取 PASEO_CONFIG_PATH 环境变量；影响范围：环境变量指定配置文件。
+  const envConfigPath = process.env.PASEO_CONFIG_PATH?.trim();
+  // 环境变量配置路径非空时直接返回；影响范围：配置路径优先级。
+  if (envConfigPath) return envConfigPath;
+  // 再次读取 PASEO_HOME（缺失时回退用户主目录 ~/.paseo）；影响范围：宿主默认目录解析。
+  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(os.homedir(), ".paseo");
+  // 返回最终的 config.json 路径；影响范围：配置文件读取。
+  return path.join(paseoHome, "config.json");
+}
+
+// 判断旧子 Agent 标题剥离零个或多个前导 [Handoff] 及空白后是否以 [rd]/[fe] 开头（忽略大小写）；业务背景：只对开发子 Agent 生效并排除正文误匹配；影响范围：resolveTargetConfig。
+function matchDevSubagentTitleTag(title: string | null | undefined): string | null {
+  // 空标题或未命名子会话不触发对齐；影响范围：无前缀会话保护。
+  if (!title) return null;
+  // 执行行首角色前缀匹配；影响范围：[rd]/[fe] 角色识别。
+  const match = title.match(DEV_SUBAGENT_TITLE_RE);
+  // 命中时返回规范化小写标签（如 [rd]/[fe]），未命中返回 null；影响范围：对齐判定与日志标签。
+  return match ? `[${match[1].toLowerCase()}]` : null;
+}
+
+// 校验并规范化单条原始 agentProfile，过滤缺少有效 provider/model 的不完整配置；业务背景：保障读取外部配置时的 fail-open 安全性；影响范围：loadDevWorkerProfile。
+function normalizeAgentProfile(raw: unknown): PaseoAgentProfileLike | null {
+  // 过滤 null 与非对象元素，避免属性访问异常；影响范围：防御非法配置项。
+  if (!raw || typeof raw !== "object") return null;
+  // 转为键值记录以安全读取字段；影响范围：字段提取。
+  const record = raw as Record<string, unknown>;
+  // 提取并裁剪 provider 字段，空串或非字符串视为无效；影响范围：同 Provider 校验前提。
+  const provider = typeof record.provider === "string" ? record.provider.trim() : "";
+  // 提取并裁剪 model 字段，空串或非字符串视为无效；影响范围：模型对齐前提。
+  const model = typeof record.model === "string" ? record.model.trim() : "";
+  // provider 或 model 缺失时跳过该条 Profile；影响范围：有效 Profile 过滤。
+  if (!provider || !model) return null;
+  // 提取可选 Profile ID；影响范围：worker-agy-neon 优先匹配与摘要展示。
+  const id = typeof record.id === "string" ? record.id.trim() : "";
+  // 提取可选 modeId，空白视为未设置；影响范围：权限模式同步对齐。
+  const modeId = typeof record.modeId === "string" && record.modeId.trim() ? record.modeId.trim() : undefined;
+  // 提取可选 thinkingOptionId，空白视为未设置；影响范围：思考强度同步对齐。
+  const thinkingOptionId =
+    typeof record.thinkingOptionId === "string" && record.thinkingOptionId.trim()
+      ? record.thinkingOptionId.trim()
+      : undefined;
+  // 提取可选 notes 文本用于备选角色匹配；影响范围：备选开发 Profile 检索。
+  const notes = typeof record.notes === "string" ? record.notes : undefined;
+  // 组装规范化后的有效 Profile 对象；影响范围：开发 Profile 返回值。
+  return {
+    id,
+    provider,
+    model,
+    ...(modeId ? { modeId } : {}),
+    ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    ...(notes ? { notes } : {}),
+  };
+}
+
+// 从 Paseo config.json 读取 daemon.agentProfiles 并查找开发 Profile（优先 worker-agy-neon，备选 notes 含 [rd]/[fe]）；业务背景：避免硬编码模型并确保配置异常 fail-open；影响范围：resolveTargetConfig。
+async function loadDevWorkerProfile(
+  customConfigPath: string | undefined,
+  logger: Pick<Console, "info" | "warn" | "error">,
+): Promise<PaseoAgentProfileLike | null> {
+  // 解析目标 config.json 绝对路径；影响范围：文件读取定位。
+  const configPath = resolvePaseoConfigPath(customConfigPath);
+  // 捕获全部文件读取与 JSON 解析错误以保证 fail-open；影响范围：接力稳定性。
+  try {
+    // 异步读取 Paseo 配置文件原文；影响范围：配置加载。
+    const rawText = await readFile(configPath, "utf8");
+    // 解析 JSON 内容并定位 daemon.agentProfiles 字段；影响范围：配置解析。
+    const parsed = JSON.parse(rawText) as { daemon?: { agentProfiles?: unknown } } | null;
+    // 读取 agentProfiles 列表；影响范围：Profile 列表提取。
+    const rawProfiles = parsed?.daemon?.agentProfiles;
+    // 缺失或非数组时直接返回 null 沿用原继承逻辑；影响范围：空配置容错。
+    if (!Array.isArray(rawProfiles)) return null;
+    // 过滤出所有 provider/model 完整的有效 Profile；影响范围：候选 Profile 集合。
+    const validProfiles = rawProfiles
+      .map((item) => normalizeAgentProfile(item))
+      .filter((item): item is PaseoAgentProfileLike => item !== null);
+    // 优先查找 id === "worker-agy-neon" 的主力开发 Profile；影响范围：首选匹配。
+    const byId = validProfiles.find((profile) => profile.id === DEV_WORKER_PROFILE_ID);
+    // 命中首选 Profile 时立即返回；影响范围：首选命中。
+    if (byId) return byId;
+    // 备选查找 notes 包含 [rd] 或 [fe] 的首个有效 Profile；影响范围：备选匹配。
+    return validProfiles.find((profile) => Boolean(profile.notes && DEV_PROFILE_NOTES_RE.test(profile.notes))) ?? null;
+  } catch (error) {
+    // 提取 Node 错误码以区分文件缺失与配置损坏；影响范围：日志降噪。
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // 非 ENOENT 异常（如 JSON 语法损坏）打印告警便于排查，ENOENT 静默降级；影响范围：故障可观测性。
+    if (code !== "ENOENT") {
+      logger.warn(`[context-handoff] 读取 Paseo 配置 (${configPath}) 失败，将保持原模型继承:`, errorText(error));
+    }
+    // 任意异常均返回 null 保持 100% 原逻辑不变；影响范围：fail-open 兜底。
+    return null;
+  }
+}
+
 /**
  * 解析新会话的目标 provider/model、modeId 与 thinkingOptionId。
  * 切换 provider 时校验目标 provider 对 modeId 与 thinkingOptionId 的支持情况，避免不兼容参数导致创建失败。
@@ -338,8 +467,53 @@ async function resolveTargetConfig(
     thinkingOptionId: string;
   },
   logger: Pick<Console, "info" | "warn" | "error">,
-): Promise<{ config: AgentCreateConfig; resolvedProviderModel: string }> {
-  const parsed = parseProviderModel(configured.providerModel);
+  // 可选对齐上下文：仅在子 Agent 自动接力且未显式配置 subHandoffProviderModel 时用于同 Provider 开发 Profile 对齐；影响范围：resolveTargetConfig。
+  alignmentContext?: {
+    role: "main" | "subagent";
+    sourceTitle: string | null;
+    paseoConfigPath?: string;
+  },
+): Promise<{ config: AgentCreateConfig; resolvedProviderModel: string; modelAlignmentNote?: string }> {
+  // 初始化生效的目标配置（默认保持入参不变）；业务背景：承接开发子 Agent 同 Provider 对齐结果；影响范围：下方模型/模式/思考强度解析。
+  let effectiveConfigured = configured;
+  // 初始化可选模型对齐摘要（仅触发对齐时写入，供日志与父会话通知展示）；影响范围：返回值 modelAlignmentNote。
+  let modelAlignmentNote: string | undefined;
+  // 仅当子 Agent 自动接力且 subHandoffProviderModel 为空（继承路径）时尝试开发 Profile 同 Provider 对齐；业务背景：不破坏显式配置与异构角色继承；影响范围：子 Agent 接力目标解析。
+  if (alignmentContext?.role === "subagent" && !configured.providerModel.trim()) {
+    // 识别旧子 Agent 标题行首是否为 [rd]/[fe] 开发角色；影响范围：排除 [qa]/[cr]/[easy]/[Advisor]/无前缀会话。
+    const devTag = matchDevSubagentTitleTag(alignmentContext.sourceTitle);
+    // 仅命中开发角色时才读取 Paseo config.json；影响范围：避免无关角色产生文件读取。
+    if (devTag) {
+      // 从 Paseo 配置加载最新开发 Profile（缺失或损坏时 fail-open 返回 null）；影响范围：Profile 获取。
+      const devProfile = await loadDevWorkerProfile(alignmentContext.paseoConfigPath, logger);
+      // 仅当旧子 Agent 与开发 Profile 同 Provider 且 model 不同时执行对齐，防止跨 Provider（如 codex）被强切；影响范围：同 Provider 安全对齐边界。
+      if (
+        devProfile &&
+        snapshot.provider.trim().toLowerCase() === devProfile.provider.trim().toLowerCase() &&
+        (snapshot.model?.trim() ?? "") !== devProfile.model.trim()
+      ) {
+        // 拼装对齐后的目标 provider/model 字符串；影响范围：新接力子 Agent 模型。
+        const alignedProviderModel = `${devProfile.provider}/${devProfile.model}`;
+        // 拼装旧子 Agent 模型标识用于日志与摘要对比；影响范围：对齐可观测性。
+        const sourceProviderModel = snapshot.model ? `${snapshot.provider}/${snapshot.model}` : snapshot.provider;
+        // 合并对齐目标：对齐 provider/model，且仅在 subHandoffModeId / subHandoffThinkingOptionId 为空时同步对齐 Profile 配置；影响范围：目标参数覆盖优先级。
+        effectiveConfigured = {
+          providerModel: alignedProviderModel,
+          modeId: configured.modeId.trim() || devProfile.modeId || "",
+          thinkingOptionId: configured.thinkingOptionId.trim() || devProfile.thinkingOptionId || "",
+        };
+        // 提取 Profile 展示标识（缺省回退通用名）；影响范围：对齐摘要文案。
+        const profileLabel = devProfile.id || "dev-profile";
+        // 构造简洁模型对齐原因摘要，供父会话通知与完成日志透传；影响范围：modelAlignmentNote。
+        modelAlignmentNote = `已按开发 Profile ${profileLabel} 同 Provider 对齐: ${sourceProviderModel} -> ${alignedProviderModel}`;
+        // 记录开发子 Agent 模型自动对齐日志，便于线上排障确认；影响范围：服务端日志输出。
+        logger.info(`[context-handoff] 子 Agent ${snapshot.id} (${devTag}) ${modelAlignmentNote}`);
+      }
+    }
+  }
+
+  // 解析生效目标配置中的 provider 与 model（对齐后使用对齐值，否则沿用原配置）；影响范围：目标 provider/model 判定。
+  const parsed = parseProviderModel(effectiveConfigured.providerModel);
   const targetProvider = parsed.provider || snapshot.provider;
   const targetModel = parsed.provider ? parsed.model : snapshot.model;
   const resolvedProviderModel = targetModel ? `${targetProvider}/${targetModel}` : targetProvider;
@@ -347,7 +521,8 @@ async function resolveTargetConfig(
   const switchedProvider = targetProvider !== snapshot.provider;
   const switchedModel = switchedProvider || (targetModel !== null && targetModel !== snapshot.model);
 
-  let modeId: string | undefined = configured.modeId.trim() || undefined;
+  // 优先采用显式或对齐后的 modeId，为空时再按原逻辑继承 snapshot.currentModeId；影响范围：新接力会话权限模式。
+  let modeId: string | undefined = effectiveConfigured.modeId.trim() || undefined;
   if (!modeId && snapshot.currentModeId) {
     if (!switchedProvider) {
       modeId = snapshot.currentModeId;
@@ -362,7 +537,8 @@ async function resolveTargetConfig(
     }
   }
 
-  let thinkingOptionId: string | undefined = configured.thinkingOptionId.trim() || undefined;
+  // 优先采用显式或对齐后的 thinkingOptionId，为空时再按原逻辑继承或校验模型支持；影响范围：新接力会话思考强度。
+  let thinkingOptionId: string | undefined = effectiveConfigured.thinkingOptionId.trim() || undefined;
   const sourceThinking = snapshot.effectiveThinkingOptionId ?? snapshot.thinkingOptionId ?? undefined;
   if (!thinkingOptionId && sourceThinking) {
     if (!switchedModel) {
@@ -381,6 +557,8 @@ async function resolveTargetConfig(
 
   return {
     resolvedProviderModel,
+    // 透传可选模型对齐摘要，仅触发对齐时附加该字段；影响范围：调用方日志与父会话通知。
+    ...(modelAlignmentNote ? { modelAlignmentNote } : {}),
     config: {
       provider: resolvedProviderModel,
       ...(modeId ? { modeId } : {}),
@@ -525,7 +703,8 @@ async function completeInitialPromptDelivery(params: {
             : `- 旧子会话归档策略: 不自动归档（保留旧子会话 \`${oldAgentId}\`）`;
         const parentNotice = [
           `[Context Handoff 通知] 子 Agent \`${oldAgentId}\`${roleTag ? ` (${roleTag.trim()})` : ""} 上下文用量已达 ${pending.usedTokens.toLocaleString("en-US")} tokens，已自动 Handoff 至接力子 Agent \`${pending.successorId}\`。`,
-          `- 目标模型: \`${pending.resolvedProviderModel}\``,
+          // 当触发了开发 Profile 同 Provider 模型对齐时，在父会话通知目标模型行附带简洁原因摘要；影响范围：父会话通知可读性。
+          `- 目标模型: \`${pending.resolvedProviderModel}\`${pending.modelAlignmentNote ? `（${pending.modelAlignmentNote}）` : ""}`,
           `- 交接记录文件: \`${pending.handoffFilePath}\``,
           archivePolicyLine,
           `请后续通过 \`${pending.successorId}\` 跟进该子任务进度与结果。`,
@@ -568,7 +747,8 @@ async function completeInitialPromptDelivery(params: {
     });
 
   logger.info(
-    `[context-handoff] ${pending.role} ${oldAgentId} (${pending.usedTokens} tokens) 已完成 Handoff -> ${pending.successorId} (${pending.resolvedProviderModel})`,
+    // 完成日志在存在模型对齐摘要时追加原因说明，便于审计每次接力的模型变更来源；影响范围：服务端完成日志。
+    `[context-handoff] ${pending.role} ${oldAgentId} (${pending.usedTokens} tokens) 已完成 Handoff -> ${pending.successorId} (${pending.resolvedProviderModel})${pending.modelAlignmentNote ? ` [${pending.modelAlignmentNote}]` : ""}`,
   );
 
   return { archivedOldNow };
@@ -973,11 +1153,17 @@ export async function handleAgentTurnAfter(
                 thinkingOptionId: currentSettings.mainHandoffThinkingOptionId,
               };
 
-        const { config, resolvedProviderModel } = await resolveTargetConfig(
+        // 透传角色、原会话标题与可选 Paseo 配置路径，供 resolveTargetConfig 在 [rd]/[fe] 子 Agent 继承路径执行同 Provider 模型对齐；影响范围：新接力会话模型解析。
+        const { config, resolvedProviderModel, modelAlignmentNote } = await resolveTargetConfig(
           paseo,
           snapshot,
           configuredTarget,
           logger,
+          {
+            role,
+            sourceTitle: extractionInput.title,
+            paseoConfigPath: deps.paseoConfigPath,
+          },
         );
 
         const labels = copyCarriedLabels(snapshot.labels, { includeParent: role === "subagent" });
@@ -1023,6 +1209,8 @@ export async function handleAgentTurnAfter(
           parentId: role === "subagent" ? parentId : null,
           rolePrefix: extracted.rolePrefix,
           resolvedProviderModel,
+          // 持久化可选模型对齐摘要，确保崩溃或重投恢复后父会话通知与完成日志仍保留对齐信息；影响范围：PendingInitialPromptRecord。
+          ...(modelAlignmentNote ? { modelAlignmentNote } : {}),
           usedTokens,
           handoffFilePath,
           ...(safeSourceTitle ? { sourceTitle: safeSourceTitle } : {}),
