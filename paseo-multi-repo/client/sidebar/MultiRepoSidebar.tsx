@@ -1,9 +1,10 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import * as pluginClient from "@getpaseo/plugin/client";
 import {
+  getPaseoClient,
   useAgents,
   usePaseo,
   useProjects,
@@ -12,12 +13,18 @@ import {
   useWorkspaces,
   type AgentRef,
   type PluginHostSummary,
+  type PluginPaseoApi,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { listMultiRepoWorkspacesRpc, watchSummarySubscription } from "../../shared/rpc";
+import {
+  listMultiRepoWorkspacesRpc,
+  resolveGitProjectsRpc,
+  watchSummarySubscription,
+  type GitProjectInfo,
+} from "../../shared/rpc";
 import type { MultiRepoMeta, RepoBinding, RepoSummary, WorkspaceSummary } from "../../shared/schema";
 import { MULTI_REPO_WORKSPACES_QUERY_KEY, hasRepoTopologyChanged } from "../changes/diff-model";
 import {
@@ -26,24 +33,22 @@ import {
   setFocusedRepo,
   toggleMultiWorkspace,
   toggleParentAgent,
-  toggleProject,
+  toggleProjectGroupCollapsed,
+  toggleToolbarCollapsed,
   useUiStore,
 } from "../store/ui-store";
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { basenameOfPath } from "../wizard/repo-utils";
 import {
-  CONNECT,
-  PROJECT,
   ProviderMark,
-  ProjectConnectorStub,
   ROW,
-  StatusRing,
   TITLE_LINE,
   TreeConnectors,
   WorktreeBadge,
   WorktreeBar,
   DiffStat,
+  StatusRing,
   agentBucket,
   createAtriumPalette,
   mostUrgent,
@@ -55,17 +60,28 @@ import {
   type Bucket,
 } from "./atrium-primitives";
 import {
-  buildAgentForest,
-  collectParentAgentIds,
+  CHAT_DIR_NAME,
+  buildRepoSessionCreateOptions,
+  buildUnifiedSidebarModel,
   formatSubSessionCaption,
+  groupAgentsByWorkspace,
+  isBotsProject,
+  isChatFolderPath,
   matchAgentRepoAlias,
   matchesSearchFilter,
   resolveCurrentHostId,
-  splitMultiAndSingleWorkspaces,
+  resolveDefaultProviderModel, // 复用抽离至 sidebar-model.ts 的默认 Provider/Model 解析纯函数（修复惰性加载无模型报错）
+  resolveWorkspaceArchiveDecision, // P1-2: 判定归档安全路由，防止多仓元数据未就绪时误走宿主原生 archive()
+  resolveWorkspaceCapabilities, // P1-4: 按 meta 判定聚合菜单能力，保留 1-repo 聚合工作区的挂载兄弟仓与 Diff 入口
   toHostScopedKey,
   type AgentLike,
   type AgentTreeNode,
-  type SingleProjectGroup,
+  type ProjectSnapshotLike,
+  type UnifiedProjectGroupItem,
+  type UnifiedSidebarItem,
+  type UnifiedWorkspaceEntry,
+  type WorkspaceArchiveDecision,
+  type WorkspaceCapabilities,
   type WorkspaceLike,
 } from "./sidebar-model";
 
@@ -98,26 +114,118 @@ interface WorkspaceActionTarget {
   readonly meta: MultiRepoMeta;
 }
 
+// 包含 config 能力以支持读取 daemon agentProfiles 默认配置（修复无既有会话时默认模型解析）
+type AgentCreateClient = Pick<PluginPaseoApi, "agents" | "providers" | "config">;
+
 const visibleWorkspace = (w: PluginWorkspaceSnapshot) => !w.background && !w.archivingAt;
 const visibleAgent = (a: PluginAgentSnapshot) => !a.background;
 
 function computeTreeUrgentBucket<A extends SidebarAgentItem>(
   nodes: readonly AgentTreeNode<A>[],
-  includeSelf = true,
+  includeRunning: boolean,
 ): Bucket {
-  const buckets: Bucket[] = [];
-  const walk = (list: readonly AgentTreeNode<A>[], isRootLevel: boolean) => {
-    for (const node of list) {
-      if (!isRootLevel || includeSelf) {
-        buckets.push(agentBucket(node.agent));
-      }
-      if (node.children.length > 0) {
-        walk(node.children, false);
-      }
+  const buckets: Bucket[] = ["done"];
+  for (const node of nodes) {
+    const b = agentBucket(node.agent);
+    if (includeRunning || b !== "running") {
+      buckets.push(b);
     }
-  };
-  walk(nodes, true);
+    if (node.children.length > 0) {
+      buckets.push(computeTreeUrgentBucket(node.children, includeRunning));
+    }
+  }
   return mostUrgent(...buckets);
+}
+
+/**
+ * 按 hostId 解析对应宿主客户端；若尚未连上目标远端 Host 则安全回退到当前 `paseo` 实例。
+ * 用于支持多 Host 场景下直接在所属 Host 发起子仓建会话或自由对话打开操作。
+ */
+function resolveHostClient(
+  paseo: PluginPaseoApi,
+  currentHostId: string | null,
+  targetHostId: string,
+): AgentCreateClient {
+  if (!currentHostId || targetHostId === currentHostId) {
+    return paseo;
+  }
+  try {
+    return getPaseoClient(targetHostId);
+  } catch {
+    return paseo;
+  }
+}
+
+// resolveDefaultProviderModel 已抽离至 ./sidebar-model，以便复用统一解析策略与覆盖纯函数单测
+
+/**
+ * 行尾紧凑状态/操作切换组件（对齐 Atrium `nested-sidebar.tsx:1433-1444`）：
+ * 平时仅渲染状态点，hover 时原地替换为紧凑操作条，无空白占位。
+ */
+function RowTrailingStatusOrActions({
+  hovered,
+  bucket,
+  palette,
+  actions,
+}: {
+  readonly hovered: boolean;
+  readonly bucket: Bucket;
+  readonly palette: AtriumPalette;
+  readonly actions: ReactNode;
+}) {
+  if (hovered) {
+    return (
+      <View style={styles.hoverActionStrip}>
+        {actions}
+        {/* 阻塞等待确认时在操作条旁保留紧急提醒标记，对齐 Atrium 交互语义 */}
+        {bucket === "needs_input" ? <StatusRing bucket={bucket} palette={palette} /> : null}
+      </View>
+    );
+  }
+  return <StatusRing bucket={bucket} palette={palette} />;
+}
+
+/**
+ * 行内小图标操作按钮，阻止事件冒泡以避免触发整行打开跳转。
+ */
+function CompactActionIconButton({
+  iconName,
+  label,
+  color,
+  disabled = false,
+  palette,
+  onPress,
+}: {
+  readonly iconName: "Plus" | "Archive" | "MoreHorizontal";
+  readonly label: string;
+  readonly color?: string;
+  readonly disabled?: boolean;
+  readonly palette: AtriumPalette;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={disabled}
+      hitSlop={4}
+      onPress={(e) => {
+        e.stopPropagation();
+        onPress();
+      }}
+      style={({ pressed }) => ({
+        width: 20,
+        height: 20,
+        borderRadius: 5,
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: disabled ? 0.45 : 1,
+        backgroundColor: pressed ? palette.pressed : "transparent",
+      })}
+    >
+      <Icon name={iconName} size={13} color={color ?? palette.muted} />
+    </Pressable>
+  );
 }
 
 function SubAgentBranch<A extends SidebarAgentItem>({
@@ -131,6 +239,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   activeAgentKey,
   palette,
   onOpenAgent,
+  onArchiveAgent,
 }: {
   readonly node: AgentTreeNode<A>;
   readonly depth: number;
@@ -142,11 +251,13 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   readonly activeAgentKey: string | null;
   readonly palette: AtriumPalette;
   readonly onOpenAgent: (ref: AgentRef) => void;
+  readonly onArchiveAgent: (agent: A) => void;
 }) {
+  const [hovered, setHovered] = useState(false);
   const { agent, children, descendantCount, runningDescendantCount } = node;
   const expanded = Boolean(expandedParentAgents[node.key]);
   const active = activeAgentKey === node.key;
-  // S1-cli: 优先读 metadata.multiRepoRepoAlias 与 labels["paseo.multi-repo.repo-alias"]，再回退 cwd 前缀匹配
+  // 优先读取 metadata/labels 标记的子仓 alias，再回退 cwd 前缀匹配
   const repoAlias = multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null;
   const caption = formatSubSessionCaption({
     total: descendantCount,
@@ -165,11 +276,13 @@ function SubAgentBranch<A extends SidebarAgentItem>({
         accessibilityRole="button"
         accessibilityLabel={`打开子会话 ${agent.title ?? agent.provider}`}
         onPress={() => onOpenAgent(agent.ref)}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
         style={({ pressed }) => ({
           minHeight: ROW.minHeight,
           paddingVertical: ROW.paddingVertical,
           paddingLeft: slotX(depth),
-          paddingRight: 12,
+          paddingRight: 10,
           borderRadius: 8,
           marginBottom: ROW.gap,
           flexDirection: "row",
@@ -179,7 +292,9 @@ function SubAgentBranch<A extends SidebarAgentItem>({
             ? palette.selected
             : pressed
               ? palette.pressed
-              : "transparent",
+              : hovered
+                ? palette.hover
+                : "transparent",
         })}
       >
         <TreeConnectors continues={continues} last={last} color={palette.guide} />
@@ -243,7 +358,20 @@ function SubAgentBranch<A extends SidebarAgentItem>({
                 }
               />
             )}
-            <StatusRing bucket={bucket} palette={palette} />
+            {/* 行尾状态与 hover 归档操作原地切换，避免无意义空白占位 */}
+            <RowTrailingStatusOrActions
+              hovered={hovered}
+              bucket={bucket}
+              palette={palette}
+              actions={
+                <CompactActionIconButton
+                  iconName="Archive"
+                  label={`归档会话 ${agent.title ?? agent.provider}`}
+                  palette={palette}
+                  onPress={() => onArchiveAgent(agent)}
+                />
+              }
+            />
           </View>
           {caption ? (
             <Pressable
@@ -281,6 +409,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               activeAgentKey={activeAgentKey}
               palette={palette}
               onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
             />
           ))
         : null}
@@ -288,6 +417,11 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   );
 }
 
+/**
+ * 多仓工作区树节点（工作区 -> 直属会话树 + 子仓分支行）：
+ * - L1 展示 `Layers` 图标与 `N repos` 徽标，hover 原地切换操作条（新建会话 / 安全归档 / 更多菜单）
+ * - L2 先展示工作区直属会话 `agentForest`（含可展开子会话），再展示各子仓状态与行尾 `+` 新建会话按钮
+ */
 function MultiRepoWorkspaceSection({
   workspace,
   meta,
@@ -297,9 +431,13 @@ function MultiRepoWorkspaceSection({
   expandedParentAgents,
   activeWorkspaceKey,
   activeAgentKey,
+  creatingRepoKey,
   palette,
   onOpenWorkspace,
   onOpenAgent,
+  onCreateRepoSession,
+  onArchiveAgent,
+  onOpenArchiveModal,
   onOpenActionMenu,
 }: {
   readonly workspace: SidebarWorkspaceItem;
@@ -310,14 +448,19 @@ function MultiRepoWorkspaceSection({
   readonly expandedParentAgents: Readonly<Record<string, true>>;
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
+  readonly creatingRepoKey: string | null;
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
+  readonly onCreateRepoSession: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
+  readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
+  readonly onOpenArchiveModal: (target: WorkspaceActionTarget) => void;
   readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
 }) {
   const queryClient = useQueryClient();
   const workspaceKey = toHostScopedKey(workspace.hostId, workspace.id);
   const [liveSummary, setLiveSummary] = useState<WorkspaceSummary | null>(null);
+  const [headerHovered, setHeaderHovered] = useState(false);
 
   useSubscription(
     watchSummarySubscription,
@@ -326,7 +469,7 @@ function MultiRepoWorkspaceSection({
       (event: WorkspaceSummary) => {
         if (event.workspaceId !== workspace.id) return;
         setLiveSummary(event);
-        // S5-cli: 实时推送的子仓列表发生新增/移除/替换时，失效共享前缀以同步最新拓扑
+        // 实时推送的子仓拓扑发生增删改时，主动失效列表缓存同步最新子仓
         if (
           hasRepoTopologyChanged(
             meta.repos.map((r) => r.id),
@@ -359,14 +502,18 @@ function MultiRepoWorkspaceSection({
   const forestUrgency = computeTreeUrgentBucket(agentForest, true);
   const overallBucket = mostUrgent(workspaceBucket(workspace.indicator), forestUrgency);
   const displayTitle = workspace.title?.trim() || meta.slug || workspace.name;
+  const primaryRepo =
+    meta.repos.find((repo) => repo.id === focusedRepoId) ?? meta.repos[0] ?? null;
 
   return (
-    <View style={{ marginBottom: 10 }}>
-      {/* L1 多仓工作区行 */}
+    <View style={{ marginBottom: 8 }}>
+      {/* L1 多仓工作区行：Layers 图标 + N repos 徽标 + hover 原地替换为紧凑操作条 */}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`多仓工作区 ${displayTitle}`}
         onPress={() => onOpenWorkspace(workspace.ref)}
+        onPointerEnter={() => setHeaderHovered(true)}
+        onPointerLeave={() => setHeaderHovered(false)}
         style={({ pressed }) => ({
           minHeight: ROW.minHeight,
           paddingVertical: ROW.paddingVertical,
@@ -381,7 +528,9 @@ function MultiRepoWorkspaceSection({
             ? palette.selected
             : pressed
               ? palette.pressed
-              : palette.hover,
+              : headerHovered
+                ? palette.hover
+                : "transparent",
         })}
       >
         <WorktreeBar color={barColor} />
@@ -444,37 +593,64 @@ function MultiRepoWorkspaceSection({
             </Text>
           </View>
         ) : null}
-        <StatusRing bucket={overallBucket} palette={palette} />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`多仓工作区 ${displayTitle} 操作菜单`}
-          hitSlop={6}
-          onPress={(e) => {
-            e.stopPropagation();
-            onOpenActionMenu({ workspace, meta });
-          }}
-          style={({ pressed }) => ({
-            width: 22,
-            height: 22,
-            borderRadius: 5,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: pressed ? palette.pressed : "transparent",
-          })}
-        >
-          <Icon name="MoreHorizontal" size={14} color={palette.muted} />
-        </Pressable>
+        {/* 行尾对齐 Atrium：平时仅显示状态点，hover 时原地替换为紧凑操作条（新建会话 / 安全归档 / 更多） */}
+        <RowTrailingStatusOrActions
+          hovered={headerHovered}
+          bucket={overallBucket}
+          palette={palette}
+          actions={
+            <>
+              {primaryRepo ? (
+                <CompactActionIconButton
+                  iconName="Plus"
+                  label={`在 ${displayTitle} 新建会话`}
+                  disabled={creatingRepoKey === `${workspaceKey}:${primaryRepo.id}`}
+                  palette={palette}
+                  onPress={() => onCreateRepoSession(workspace, primaryRepo)}
+                />
+              ) : null}
+              <CompactActionIconButton
+                iconName="Archive"
+                label={`安全归档工作区 ${displayTitle}`}
+                palette={palette}
+                onPress={() => onOpenArchiveModal({ workspace, meta })}
+              />
+              <CompactActionIconButton
+                iconName="MoreHorizontal"
+                label={`多仓工作区 ${displayTitle} 操作菜单`}
+                palette={palette}
+                onPress={() => onOpenActionMenu({ workspace, meta })}
+              />
+            </>
+          }
+        />
       </Pressable>
 
-      {/* L2 子仓库列表 + L2/L3 父子 Agent 会话树 */}
+      {/* L2 层级：先渲染工作区直属会话（agentForest 含子会话），再渲染各 repo 子行 */}
       {!collapsed ? (
         <View style={{ paddingLeft: 6 }}>
+          {agentForest.map((node, index) => (
+            <DirectWorkspaceAgentRow
+              key={node.key}
+              node={node}
+              last={index === agentForest.length - 1}
+              multiRepos={meta.repos}
+              expandedParentAgents={expandedParentAgents}
+              activeAgentKey={activeAgentKey}
+              palette={palette}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+            />
+          ))}
+
           {meta.repos.map((repo) => {
             const liveRepo = summaryByRepoId.get(repo.id);
             const branchName = liveRepo?.branch ?? repo.branch;
             const changedFiles = liveRepo?.changedFiles ?? 0;
             const repoColor = worktreeColor(repo.worktreePath || repo.id, palette);
             const isFocused = focusedRepoId === repo.id;
+            const repoActionKey = `${workspaceKey}:${repo.id}`;
+            const isCreating = creatingRepoKey === repoActionKey;
 
             return (
               <Pressable
@@ -488,8 +664,8 @@ function MultiRepoWorkspaceSection({
                 style={({ pressed }) => ({
                   minHeight: 30,
                   paddingVertical: 5,
-                  paddingLeft: 20,
-                  paddingRight: 10,
+                  paddingLeft: 18,
+                  paddingRight: 8,
                   borderRadius: 6,
                   marginBottom: 2,
                   flexDirection: "row",
@@ -519,7 +695,7 @@ function MultiRepoWorkspaceSection({
                   style={{
                     flexShrink: 2,
                     minWidth: 28,
-                    maxWidth: 130,
+                    maxWidth: 120,
                     paddingHorizontal: 5,
                     paddingVertical: 1,
                     borderRadius: 4,
@@ -556,144 +732,15 @@ function MultiRepoWorkspaceSection({
                     palette={palette}
                   />
                 ) : null}
+                {/* P1-1: Paseo 0.18.1 绑定 workspaceId 时宿主可能覆写实际 cwd 为聚合根，标签维持侧栏归属且文案不承诺子仓进程 cwd */}
+                <CompactActionIconButton
+                  iconName="Plus"
+                  label={`新建归属子仓 ${repo.alias} 的会话（实际 cwd 由宿主工作区决定）`}
+                  disabled={isCreating}
+                  palette={palette}
+                  onPress={() => onCreateRepoSession(workspace, repo)}
+                />
               </Pressable>
-            );
-          })}
-
-          {agentForest.map((node) => {
-            const { agent, children, descendantCount, runningDescendantCount } = node;
-            const expanded = Boolean(expandedParentAgents[node.key]);
-            const active = activeAgentKey === node.key;
-            // S1-cli: 统一走 matchAgentRepoAlias 读取 metadata / labels / cwd 前缀
-            const repoAlias = matchAgentRepoAlias(agent, meta.repos);
-            const caption = formatSubSessionCaption({
-              total: descendantCount,
-              running: runningDescendantCount,
-              expanded,
-            });
-            const urgentBelow = !expanded ? computeTreeUrgentBucket(children, true) : "done";
-            const bucket = mostUrgent(agentBucket(agent), urgentBelow);
-
-            return (
-              <View key={node.key}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`会话 ${agent.title ?? agent.provider}`}
-                  onPress={() => onOpenAgent(agent.ref)}
-                  style={({ pressed }) => ({
-                    minHeight: ROW.minHeight,
-                    paddingVertical: ROW.paddingVertical,
-                    paddingLeft: 18,
-                    paddingRight: 10,
-                    borderRadius: 8,
-                    marginBottom: ROW.gap,
-                    flexDirection: "row",
-                    alignItems: "flex-start",
-                    gap: 8,
-                    backgroundColor: active
-                      ? palette.selected
-                      : pressed
-                        ? palette.pressed
-                        : "transparent",
-                  })}
-                >
-                  {descendantCount > 0 ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-                      hitSlop={6}
-                      onPress={(e) => {
-                        e.stopPropagation();
-                        toggleParentAgent(node.key);
-                      }}
-                      style={{
-                        width: 16,
-                        height: TITLE_LINE,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Icon
-                        name={expanded ? "ChevronDown" : "ChevronRight"}
-                        size={14}
-                        color={palette.muted}
-                      />
-                    </Pressable>
-                  ) : null}
-                  <ProviderMark provider={agent.provider} palette={palette} />
-                  <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          color: palette.foreground,
-                          fontSize: 13,
-                          lineHeight: TITLE_LINE,
-                          opacity: active ? 1 : 0.9,
-                        }}
-                      >
-                        {agent.title?.trim() || agent.provider}
-                      </Text>
-                      {repoAlias ? (
-                        <View
-                          style={{
-                            borderRadius: 4,
-                            borderWidth: 1,
-                            borderColor: palette.guide,
-                            backgroundColor: palette.hover,
-                            paddingHorizontal: 5,
-                            paddingVertical: 1,
-                          }}
-                        >
-                          <Text numberOfLines={1} style={{ fontSize: 11, color: palette.accent }}>
-                            [{repoAlias}]
-                          </Text>
-                        </View>
-                      ) : null}
-                      <StatusRing bucket={bucket} palette={palette} />
-                    </View>
-                    {caption ? (
-                      <Pressable
-                        hitSlop={4}
-                        onPress={(e) => {
-                          e.stopPropagation();
-                          toggleParentAgent(node.key);
-                        }}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            fontSize: 12,
-                            color: runningDescendantCount > 0 ? palette.running : palette.muted,
-                          }}
-                        >
-                          {caption}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                </Pressable>
-
-                {expanded
-                  ? children.map((child, index) => (
-                      <SubAgentBranch
-                        key={child.key}
-                        node={child}
-                        depth={1}
-                        continues={[false]}
-                        last={index === children.length - 1}
-                        parentWorktreeKey={agent.cwd}
-                        multiRepos={meta.repos}
-                        expandedParentAgents={expandedParentAgents}
-                        activeAgentKey={activeAgentKey}
-                        palette={palette}
-                        onOpenAgent={onOpenAgent}
-                      />
-                    ))
-                  : null}
-              </View>
             );
           })}
         </View>
@@ -702,27 +749,228 @@ function MultiRepoWorkspaceSection({
   );
 }
 
+/**
+ * 工作区直属根会话行（供多仓工作区直接渲染工作区直属会话与可展开子会话）。
+ */
+function DirectWorkspaceAgentRow({
+  node,
+  last,
+  multiRepos,
+  expandedParentAgents,
+  activeAgentKey,
+  palette,
+  onOpenAgent,
+  onArchiveAgent,
+}: {
+  readonly node: AgentTreeNode<SidebarAgentItem>;
+  readonly last: boolean;
+  readonly multiRepos?: readonly RepoBinding[];
+  readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly activeAgentKey: string | null;
+  readonly palette: AtriumPalette;
+  readonly onOpenAgent: (ref: AgentRef) => void;
+  readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const { agent, children, descendantCount, runningDescendantCount } = node;
+  const expanded = Boolean(expandedParentAgents[node.key]);
+  const active = activeAgentKey === node.key;
+  const repoAlias = multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null;
+  const caption = formatSubSessionCaption({
+    total: descendantCount,
+    running: runningDescendantCount,
+    expanded,
+  });
+  const urgentBelow = !expanded ? computeTreeUrgentBucket(children, true) : "done";
+  const bucket = mostUrgent(agentBucket(agent), urgentBelow);
+
+  return (
+    <View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`会话 ${agent.title ?? agent.provider}`}
+        onPress={() => onOpenAgent(agent.ref)}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+        style={({ pressed }) => ({
+          minHeight: ROW.minHeight,
+          paddingVertical: ROW.paddingVertical,
+          paddingLeft: 18,
+          paddingRight: 8,
+          borderRadius: 8,
+          marginBottom: ROW.gap,
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 8,
+          backgroundColor: active
+            ? palette.selected
+            : pressed
+              ? palette.pressed
+              : hovered
+                ? palette.hover
+                : "transparent",
+        })}
+      >
+        {descendantCount > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
+            hitSlop={6}
+            onPress={(e) => {
+              e.stopPropagation();
+              toggleParentAgent(node.key);
+            }}
+            style={{
+              width: 16,
+              height: TITLE_LINE,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Icon
+              name={expanded ? "ChevronDown" : "ChevronRight"}
+              size={14}
+              color={palette.muted}
+            />
+          </Pressable>
+        ) : null}
+        <ProviderMark provider={agent.provider} palette={palette} />
+        <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                color: palette.foreground,
+                fontSize: 13,
+                lineHeight: TITLE_LINE,
+                opacity: active ? 1 : 0.9,
+              }}
+            >
+              {agent.title?.trim() || agent.provider}
+            </Text>
+            {repoAlias ? (
+              <View
+                style={{
+                  borderRadius: 4,
+                  borderWidth: 1,
+                  borderColor: palette.guide,
+                  backgroundColor: palette.hover,
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                }}
+              >
+                <Text numberOfLines={1} style={{ fontSize: 11, color: palette.accent }}>
+                  [{repoAlias}]
+                </Text>
+              </View>
+            ) : null}
+            <RowTrailingStatusOrActions
+              hovered={hovered}
+              bucket={bucket}
+              palette={palette}
+              actions={
+                <CompactActionIconButton
+                  iconName="Archive"
+                  label={`归档会话 ${agent.title ?? agent.provider}`}
+                  palette={palette}
+                  onPress={() => onArchiveAgent(agent)}
+                />
+              }
+            />
+          </View>
+          {caption ? (
+            <Pressable
+              hitSlop={4}
+              onPress={(e) => {
+                e.stopPropagation();
+                toggleParentAgent(node.key);
+              }}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 12,
+                  color: runningDescendantCount > 0 ? palette.running : palette.muted,
+                }}
+              >
+                {caption}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </Pressable>
+
+      {expanded
+        ? children.map((child, index) => (
+            <SubAgentBranch
+              key={child.key}
+              node={child}
+              depth={1}
+              continues={[false]}
+              last={index === children.length - 1}
+              parentWorktreeKey={agent.cwd}
+              multiRepos={multiRepos}
+              expandedParentAgents={expandedParentAgents}
+              activeAgentKey={activeAgentKey}
+              palette={palette}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+            />
+          ))
+        : null}
+    </View>
+  );
+}
+
+const REMOTE_ARCHIVE_BLOCKED_MESSAGE = "无法确认远程主机的多仓分类，已禁用直接归档"; // 远程分类缺失时，行按钮与点击拦截共用提示
+
+/**
+ * 统一列表中的单仓工作区行（含 1 repo 聚合特例）：
+ * - 复用现有单仓图标（单主会话用 `ProviderMark`，多会话/空工作区用 `FolderGit2`）
+ * - 行尾 hover 原地替换为紧凑操作条（新建会话 + 归档 + 存在 meta 时的 `...` 聚合操作菜单），无空白占位
+ */
 function SingleWorkspaceRow({
   workspace,
+  meta,
+  capabilities,
+  archiveDecision,
   agentForest,
-  last,
   expandedParentAgents,
   activeWorkspaceKey,
   activeAgentKey,
+  archiving,
+  creatingSession,
   palette,
   onOpenWorkspace,
   onOpenAgent,
+  onCreateWorkspaceSession,
+  onArchiveSingleWorkspace,
+  onOpenMultiArchiveModal,
+  onOpenActionMenu,
+  onArchiveAgent,
 }: {
   readonly workspace: SidebarWorkspaceItem;
+  readonly meta: MultiRepoMeta | null;
+  readonly capabilities: WorkspaceCapabilities; // P1-4: 1-repo 聚合工作区保持单仓外观但保留聚合操作菜单
+  readonly archiveDecision: WorkspaceArchiveDecision; // P1-2: 多仓分类未就绪时禁用归档，防误走原生 archive()
   readonly agentForest: readonly AgentTreeNode<SidebarAgentItem>[];
-  readonly last: boolean;
   readonly expandedParentAgents: Readonly<Record<string, true>>;
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
+  readonly archiving: boolean;
+  readonly creatingSession: boolean;
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
+  readonly onCreateWorkspaceSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
+  readonly onArchiveSingleWorkspace: (workspace: SidebarWorkspaceItem) => void;
+  readonly onOpenMultiArchiveModal: (target: WorkspaceActionTarget) => void;
+  readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
+  readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
 }) {
+  const [hovered, setHovered] = useState(false);
   const workspaceKey = toHostScopedKey(workspace.hostId, workspace.id);
   const isLinkedWorktree = workspace.kind === "worktree";
   const worktreeName = isLinkedWorktree
@@ -730,8 +978,33 @@ function SingleWorkspaceRow({
     : null;
   const branchLabel = workspace.branch ?? "HEAD";
   const colorKey = workspace.directory || workspaceKey;
+  const rowTitle = workspace.title?.trim() || workspace.name;
+  // P1-2: 未就绪时禁用归档并展示清晰提示，已确认聚合元数据则走安全归档弹窗
+  const archiveDisabled = archiving || archiveDecision.archiveDisabled;
+  const archiveBlockedLabel = archiveDecision.blockReason === "remote-unverified" // 远程分类缺失时说明禁用原因
+    ? `${REMOTE_ARCHIVE_BLOCKED_MESSAGE} ${rowTitle}` // 禁用按钮的无障碍文案保留工作区标题
+    : `正在确认工作区类型，暂不可归档 ${rowTitle}`; // 本机等待分类时保留原有按钮提示
+  const archiveLabel =
+    archiveDecision.blockReason === "error"
+      ? `多仓元数据查询失败，暂不可归档 ${rowTitle}`
+      : archiveDecision.archiveDisabled
+        ? archiveBlockedLabel // 按分类状态展示远程禁用或本机等待提示
+        : meta
+          ? `安全归档工作区 ${rowTitle}`
+          : `归档工作区 ${rowTitle}`;
 
-  // 单主 Agent 时完全复刻 `atrium` 的 3 行主会话卡片结构
+  const handleArchive = () => {
+    if (meta) {
+      onOpenMultiArchiveModal({ workspace, meta }); // P1-2/P1-4: 含 1-repo 在内的聚合工作区一律走安全归档确认弹窗
+      return;
+    }
+    if (archiveDecision.archiveDisabled) {
+      return; // P1-2: 元数据分类未就绪或失败时严禁回退宿主原生 archive()
+    }
+    onArchiveSingleWorkspace(workspace);
+  };
+
+  // 单主 Agent 时保持 Atrium 风格紧凑卡片，直接展示 ProviderMark + 分支 + 子会话摘要
   if (agentForest.length === 1) {
     const rootNode = agentForest[0]!;
     const { agent, children, descendantCount, runningDescendantCount } = rootNode;
@@ -753,16 +1026,18 @@ function SingleWorkspaceRow({
     const title = workspace.title?.trim() || agent.title?.trim() || workspace.name;
 
     return (
-      <View>
+      <View style={{ marginBottom: 2 }}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`打开会话 ${title}`}
           onPress={() => onOpenAgent(agent.ref)}
+          onPointerEnter={() => setHovered(true)}
+          onPointerLeave={() => setHovered(false)}
           style={({ pressed }) => ({
             minHeight: ROW.minHeight,
             paddingVertical: ROW.paddingVertical,
-            paddingLeft: slotX(0),
-            paddingRight: 12,
+            paddingLeft: 10,
+            paddingRight: 8,
             borderRadius: 8,
             marginBottom: ROW.gap,
             flexDirection: "row",
@@ -772,10 +1047,11 @@ function SingleWorkspaceRow({
               ? palette.selected
               : pressed
                 ? palette.pressed
-                : "transparent",
+                : hovered
+                  ? palette.hover
+                  : "transparent",
           })}
         >
-          <TreeConnectors continues={[]} last={last && !expanded} color={palette.guide} />
           {isLinkedWorktree ? <WorktreeBar colorKey={colorKey} dark={palette.dark} /> : null}
           {descendantCount > 0 ? (
             <Pressable
@@ -802,8 +1078,7 @@ function SingleWorkspaceRow({
           ) : null}
           <ProviderMark provider={agent.provider} palette={palette} />
           <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
-            {/* 第 1 行：折叠箭头 + Provider + 标题 + diffStat + StatusRing */}
-            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Text
                 numberOfLines={1}
                 style={{
@@ -822,10 +1097,40 @@ function SingleWorkspaceRow({
                 deletions={workspace.diffStat?.deletions}
                 palette={palette}
               />
-              <StatusRing bucket={bucket} palette={palette} />
+              <RowTrailingStatusOrActions
+                hovered={hovered}
+                bucket={bucket}
+                palette={palette}
+                actions={
+                  <>
+                    <CompactActionIconButton
+                      iconName="Plus"
+                      label={`在 ${title} 新建会话`}
+                      disabled={creatingSession}
+                      palette={palette}
+                      onPress={() => onCreateWorkspaceSession(workspace, meta)}
+                    />
+                    <CompactActionIconButton
+                      iconName="Archive"
+                      label={archiveLabel}
+                      disabled={archiveDisabled}
+                      palette={palette}
+                      onPress={handleArchive}
+                    />
+                    {capabilities.showAggregateMenu && meta ? (
+                      // P1-4: 1-repo 聚合工作区保持单仓外观但保留挂载兄弟仓与 Diff 操作菜单
+                      <CompactActionIconButton
+                        iconName="MoreHorizontal"
+                        label={`聚合工作区 ${title} 操作菜单`}
+                        palette={palette}
+                        onPress={() => onOpenActionMenu({ workspace, meta })}
+                      />
+                    ) : null}
+                  </>
+                }
+              />
             </View>
 
-            {/* 第 2 行：worktree 图标 + 分支名 + 圆角 worktree 名称药丸 */}
             {workspace.branch || isLinkedWorktree ? (
               <WorktreeBadge
                 branch={branchLabel}
@@ -836,7 +1141,6 @@ function SingleWorkspaceRow({
               />
             ) : null}
 
-            {/* 第 3 行：子会话状态副文案（默认折叠） */}
             {caption ? (
               <Pressable
                 hitSlop={4}
@@ -864,14 +1168,15 @@ function SingleWorkspaceRow({
               <SubAgentBranch
                 key={child.key}
                 node={child}
-                depth={1}
-                continues={[!last]}
+                depth={0}
+                continues={[]}
                 last={index === children.length - 1}
                 parentWorktreeKey={agent.cwd || workspace.directory}
                 expandedParentAgents={expandedParentAgents}
                 activeAgentKey={activeAgentKey}
                 palette={palette}
                 onOpenAgent={onOpenAgent}
+                onArchiveAgent={onArchiveAgent}
               />
             ))
           : null}
@@ -879,23 +1184,25 @@ function SingleWorkspaceRow({
     );
   }
 
-  // 空工作区或包含多个根 Agent 的工作区
+  // 空单仓（如当前激活工作区）或包含多个根会话的工作区
   const active = activeWorkspaceKey === workspaceKey && !activeAgentKey;
   const title = workspace.title?.trim() || workspace.name;
   const urgentBelow = computeTreeUrgentBucket(agentForest, true);
   const overallBucket = mostUrgent(workspaceBucket(workspace.indicator), urgentBelow);
 
   return (
-    <View>
+    <View style={{ marginBottom: 2 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`打开工作区 ${title}`}
         onPress={() => onOpenWorkspace(workspace.ref)}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
         style={({ pressed }) => ({
           minHeight: ROW.minHeight,
           paddingVertical: ROW.paddingVertical,
-          paddingLeft: slotX(0),
-          paddingRight: 12,
+          paddingLeft: 10,
+          paddingRight: 8,
           borderRadius: 8,
           marginBottom: ROW.gap,
           flexDirection: "row",
@@ -905,20 +1212,17 @@ function SingleWorkspaceRow({
             ? palette.selected
             : pressed
               ? palette.pressed
-              : "transparent",
+              : hovered
+                ? palette.hover
+                : "transparent",
         })}
       >
-        <TreeConnectors
-          continues={[]}
-          last={last && agentForest.length === 0}
-          color={palette.guide}
-        />
         {isLinkedWorktree ? <WorktreeBar colorKey={colorKey} dark={palette.dark} /> : null}
         <View style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}>
           <Icon name="FolderGit2" size={14} color={palette.muted} />
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
-          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
               numberOfLines={1}
               style={{
@@ -937,7 +1241,38 @@ function SingleWorkspaceRow({
               deletions={workspace.diffStat?.deletions}
               palette={palette}
             />
-            <StatusRing bucket={overallBucket} palette={palette} />
+            <RowTrailingStatusOrActions
+              hovered={hovered}
+              bucket={overallBucket}
+              palette={palette}
+              actions={
+                <>
+                  <CompactActionIconButton
+                    iconName="Plus"
+                    label={`在 ${title} 新建会话`}
+                    disabled={creatingSession}
+                    palette={palette}
+                    onPress={() => onCreateWorkspaceSession(workspace, meta)}
+                  />
+                  <CompactActionIconButton
+                    iconName="Archive"
+                    label={archiveLabel}
+                    disabled={archiveDisabled}
+                    palette={palette}
+                    onPress={handleArchive}
+                  />
+                  {capabilities.showAggregateMenu && meta ? (
+                    // P1-4: 1-repo 聚合工作区保持单仓外观但保留挂载兄弟仓与 Diff 操作菜单
+                    <CompactActionIconButton
+                      iconName="MoreHorizontal"
+                      label={`聚合工作区 ${title} 操作菜单`}
+                      palette={palette}
+                      onPress={() => onOpenActionMenu({ workspace, meta })}
+                    />
+                  ) : null}
+                </>
+              }
+            />
           </View>
           {workspace.branch || isLinkedWorktree ? (
             <WorktreeBadge
@@ -955,14 +1290,15 @@ function SingleWorkspaceRow({
         <SubAgentBranch
           key={rootNode.key}
           node={rootNode}
-          depth={1}
-          continues={[!last]}
+          depth={0}
+          continues={[]}
           last={index === agentForest.length - 1}
           parentWorktreeKey={workspace.directory}
           expandedParentAgents={expandedParentAgents}
           activeAgentKey={activeAgentKey}
           palette={palette}
           onOpenAgent={onOpenAgent}
+          onArchiveAgent={onArchiveAgent}
         />
       ))}
     </View>
@@ -970,7 +1306,84 @@ function SingleWorkspaceRow({
 }
 
 /**
- * Wave 3A-2 统一侧边栏（KanDev 多项目 3 级树 + Atrium 风格普通单仓会话，默认折叠全部子会话）。
+ * 统一列表中的单仓项目分组区块：
+ * - 分组头展示折叠箭头 + `FolderGit2` 图标 + 真实项目名（git 仓库名或非 git 工作区目录名）+ 右侧 `+` 新建工作区按钮
+ * - 展开时缩进渲染组内全部可见单仓工作区行（复用 `SingleWorkspaceRow` 及 P1-2/P1-4 安全门禁与聚合菜单）
+ */
+function ProjectGroupSection({
+  group,
+  collapsed,
+  palette,
+  onToggleCollapse,
+  onNewWorkspaceInProject,
+  renderWorkspaceEntry,
+}: {
+  readonly group: UnifiedProjectGroupItem<SidebarWorkspaceItem, SidebarAgentItem>;
+  readonly collapsed: boolean;
+  readonly palette: AtriumPalette;
+  readonly onToggleCollapse: (groupKey: string) => void;
+  readonly onNewWorkspaceInProject: (
+    group: UnifiedProjectGroupItem<SidebarWorkspaceItem, SidebarAgentItem>,
+  ) => void;
+  readonly renderWorkspaceEntry: (
+    entry: UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>,
+  ) => ReactNode;
+}) {
+  const [hovered, setHovered] = useState(false); // 悬停态高亮反馈，对齐其他侧边栏分组头交互
+
+  return (
+    <View style={{ marginBottom: 4 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${collapsed ? "展开" : "折叠"}项目分组 ${group.displayName}`}
+        onPress={() => onToggleCollapse(group.groupKey)}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+        style={({ pressed }) => [
+          styles.projectGroupHeader,
+          {
+            backgroundColor: pressed
+              ? palette.pressed
+              : hovered
+                ? palette.hover
+                : "transparent",
+          },
+        ]}
+      >
+        <Icon
+          name={collapsed ? "ChevronRight" : "ChevronDown"}
+          size={13}
+          color={palette.muted}
+        />
+        <Icon name="FolderGit2" size={14} color={palette.muted} />
+        <Text
+          numberOfLines={1}
+          style={[styles.projectGroupTitle, { color: palette.foreground }]}
+        >
+          {group.displayName}
+        </Text>
+        <CompactActionIconButton
+          iconName="Plus"
+          label={`在 ${group.displayName} 新建工作区`}
+          palette={palette}
+          onPress={() => onNewWorkspaceInProject(group)}
+        />
+      </Pressable>
+
+      {!collapsed ? (
+        <View style={styles.projectGroupChildren}>
+          {group.entries.map((entry) => renderWorkspaceEntry(entry))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * 统一工作区侧边栏（Wave 3A-3 重构 + 按项目分组恢复）：
+ * 1. 合并单仓按项目分组与多仓工作区为单一列表（使用 `buildUnifiedSidebarModel`，移除双板块与空态卡片）
+ * 2. 顶部工具栏支持 `toolbarCollapsed` 折叠/展开（折叠后仅剩单行紧凑操作栏）
+ * 3. 固定置顶区：`.paseo-chat`（有会话时展示 + 新建对话按钮）与 `Bots` 固定入口
  */
 export function MultiRepoSidebar({
   theme,
@@ -984,10 +1397,11 @@ export function MultiRepoSidebar({
   const paseo = usePaseo();
   const configuredHosts = useSafeHosts();
   const listMultiRepoWorkspaces = useRpc(listMultiRepoWorkspacesRpc);
+  const resolveGitProjects = useRpc(resolveGitProjectsRpc); // 批量探测单仓工作区目录真实 Git 归属项目名
   const queryClient = useQueryClient();
   const toast = useToast();
 
-  // S6: 通过直连 daemon 的 hosts.list().self.serverId 解析当前安装 Host ID（多 Host 未明时 fail-closed 返回 null）
+  // 解析当前安装 Host ID（多 Host 未明时 fail-closed 返回 null）
   const hostDirectoryQuery = useQuery({
     queryKey: ["multiRepo", "hostDirectory"],
     queryFn: async () => {
@@ -1009,8 +1423,11 @@ export function MultiRepoSidebar({
   const [menuTarget, setMenuTarget] = useState<WorkspaceActionTarget | null>(null);
   const [attachTarget, setAttachTarget] = useState<WorkspaceActionTarget | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<WorkspaceActionTarget | null>(null);
+  const [creatingRepoKey, setCreatingRepoKey] = useState<string | null>(null);
+  const [archivingWorkspaceKey, setArchivingWorkspaceKey] = useState<string | null>(null);
+  const [openingChat, setOpeningChat] = useState(false);
 
-  // 借助 groupBy 投影从 SDK 公开 Hook 中实时提取完整工作区与 Agent 字段，严禁调用未导出内部 API
+  // 借助 groupBy 投影从 SDK 公开 Hook 实时提取工作区与 Agent 字段
   const workspaceGroups = useWorkspaces({
     where: visibleWorkspace,
     orderBy: ["createdAt", "desc"],
@@ -1071,7 +1488,6 @@ export function MultiRepoSidebar({
         parentAgent: a.parentAgent ? { id: a.parentAgent.id, key: a.parentAgent.key } : null,
         parentAgentId: a.parentAgentId,
         labels: a.labels,
-        // S1-cli: 透传 metadata 供侧边栏识别 multiRepoRepoAlias
         metadata: a.metadata,
         createdAt: a.createdAt,
       }),
@@ -1092,18 +1508,65 @@ export function MultiRepoSidebar({
     return items;
   }, [agentGroups]);
 
-  const projectRefs = useProjects({ orderBy: ["displayName", "asc"] });
-  const projectRefMap = useMemo(() => {
-    const map = new Map<string, ProjectRef>();
-    for (const ref of projectRefs) {
-      // S6: 仅写入 host-qualified key，避免多 Host 同 projectId 相互覆盖
-      map.set(toHostScopedKey(ref.hostId, ref.id), ref);
-      map.set(ref.key, ref);
+  // 借助 groupBy 投影从 SDK 公开 Hook 提取全部项目快照（供分组名称/类型兜底与分组头 `+` 复用 ProjectRef）
+  const projectGroups = useProjects({
+    orderBy: ["displayName", "asc"],
+    groupBy: (pr) =>
+      JSON.stringify({
+        hostId: pr.hostId,
+        displayName: pr.displayName,
+        rootPath: pr.rootPath,
+        kind: pr.kind,
+      }),
+  });
+  const { projectSnapshots, projectRefByKey, projectRefByScopedId } = useMemo(() => {
+    const snapshots: ProjectSnapshotLike[] = [];
+    const byKey = new Map<string, ProjectRef>();
+    const byScopedId = new Map<string, ProjectRef>();
+    for (const group of projectGroups) {
+      let parsed: {
+        readonly hostId: string;
+        readonly displayName?: string;
+        readonly rootPath?: string;
+        readonly kind?: string;
+      };
+      try {
+        parsed = JSON.parse(group.key) as typeof parsed;
+      } catch {
+        continue; // 忽略异常项目投影项
+      }
+      for (const ref of group.items) {
+        byKey.set(ref.key, ref);
+        byScopedId.set(toHostScopedKey(ref.hostId, ref.id), ref);
+        snapshots.push({
+          id: ref.id,
+          hostId: ref.hostId,
+          key: ref.key,
+          displayName: parsed.displayName,
+          rootPath: parsed.rootPath,
+          kind: parsed.kind === "directory" ? "directory" : "git", // 映射宿主项目类型供无 git 目录回退判定
+        });
+      }
     }
-    return map;
-  }, [projectRefs]);
+    return { projectSnapshots: snapshots, projectRefByKey: byKey, projectRefByScopedId: byScopedId };
+  }, [projectGroups]);
 
-  // S6: 绝不把远端 Host 的 workspace ID 传给当前 Host 的 listMultiRepoWorkspacesRpc
+  // 检索固定区 `.paseo-chat` 与 `Bots` 对应的 ProjectRef，支持在 0 会话时直达新建入口
+  const chatProjects = useProjects({
+    where: (pr) => isChatFolderPath(pr.rootPath),
+    orderBy: ["displayName", "asc"],
+  });
+  const botsProjects = useProjects({
+    where: (pr) =>
+      isBotsProject({
+        projectRootPath: pr.rootPath,
+        projectDisplayName: pr.displayName,
+        kind: pr.kind === "directory" ? "directory" : "local_checkout",
+      }),
+    orderBy: ["displayName", "asc"],
+  });
+
+  // 仅向当前安装 Host 查询多仓元数据，避免跨 Host ID 混用
   const currentHostWorkspaceIds = useMemo(
     () =>
       currentHostId
@@ -1140,76 +1603,6 @@ export function MultiRepoSidebar({
     return map;
   }, [currentHostId, multiRepoQuery.data]);
 
-  const { multiWorkspaces, singleGroups } = useMemo(
-    () => splitMultiAndSingleWorkspaces(workspaces, multiRepoMap),
-    [workspaces, multiRepoMap],
-  );
-
-  // 按 Host+工作区构建父子 Agent 森林，同时收集全部 Host-qualified 父节点键供顶部一键展开/折叠
-  const { forestByWorkspace, allParentKeys } = useMemo(() => {
-    const grouped = new Map<string, SidebarAgentItem[]>();
-    for (const agent of agents) {
-      const wsKey = toHostScopedKey(agent.hostId, agent.workspaceId);
-      const list = grouped.get(wsKey);
-      if (list) list.push(agent);
-      else grouped.set(wsKey, [agent]);
-    }
-    const forests = new Map<string, readonly AgentTreeNode<SidebarAgentItem>[]>();
-    const parentKeys: string[] = [];
-    for (const [wsKey, wsAgents] of grouped) {
-      const forest = buildAgentForest(wsAgents);
-      forests.set(wsKey, forest);
-      parentKeys.push(...collectParentAgentIds(forest));
-    }
-    return { forestByWorkspace: forests, allParentKeys: parentKeys };
-  }, [agents]);
-
-  const hasAnyExpanded = useMemo(
-    () => allParentKeys.some((id) => Boolean(uiState.expandedParentAgents[id])),
-    [allParentKeys, uiState.expandedParentAgents],
-  );
-
-  // 搜索过滤：匹配标题 / 分支 / 子仓 alias / 项目名 / 会话标题（严格按 hostId + workspaceId 关联会话）
-  const filteredMultiWorkspaces = useMemo(() => {
-    if (!searchQuery.trim()) return multiWorkspaces;
-    return multiWorkspaces.filter(({ workspace, meta }) => {
-      const wsAgents = agents.filter(
-        (a) => a.hostId === workspace.hostId && a.workspaceId === workspace.id,
-      );
-      return matchesSearchFilter(searchQuery, [
-        workspace.title,
-        workspace.name,
-        workspace.branch,
-        meta.slug,
-        ...meta.repos.flatMap((r) => [r.alias, r.branch]),
-        ...wsAgents.map((a) => a.title),
-      ]);
-    });
-  }, [agents, multiWorkspaces, searchQuery]);
-
-  const filteredSingleGroups = useMemo(() => {
-    if (!searchQuery.trim()) return singleGroups;
-    const result: SingleProjectGroup<SidebarWorkspaceItem>[] = [];
-    for (const group of singleGroups) {
-      const projectMatched = matchesSearchFilter(searchQuery, [group.projectDisplayName]);
-      const matchingWorkspaces = projectMatched
-        ? group.workspaces
-        : group.workspaces.filter((ws) => {
-            const wsAgents = agents.filter((a) => a.hostId === ws.hostId && a.workspaceId === ws.id);
-            return matchesSearchFilter(searchQuery, [
-              ws.title,
-              ws.name,
-              ws.branch,
-              ...wsAgents.map((a) => a.title),
-            ]);
-          });
-      if (matchingWorkspaces.length > 0) {
-        result.push({ ...group, workspaces: matchingWorkspaces });
-      }
-    }
-    return result;
-  }, [agents, searchQuery, singleGroups]);
-
   const activeWorkspaceKey = active.workspace
     ? toHostScopedKey(active.workspace.hostId, active.workspace.id)
     : null;
@@ -1217,57 +1610,506 @@ export function MultiRepoSidebar({
     ? toHostScopedKey(active.agent.hostId, active.agent.id)
     : null;
 
+  // 预先归属会话以筛选可见单仓目录，避免对已隐藏的空工作区触发无谓 git 探测
+  const groupedAgents = useMemo(
+    () => groupAgentsByWorkspace(workspaces, multiRepoMap, agents),
+    [agents, multiRepoMap, workspaces],
+  );
+  const currentHostSingleDirs = useMemo(() => {
+    if (!currentHostId) return [];
+    const dirSet = new Set<string>();
+    for (const ws of workspaces) {
+      if (ws.hostId !== currentHostId) continue; // 参照 multiRepoList 仅探测当前安装 Host 目录
+      if (isChatFolderPath(ws.projectRootPath) || isBotsProject(ws)) continue;
+      const wsKey = toHostScopedKey(ws.hostId, ws.id);
+      const meta = multiRepoMap.get(wsKey) ?? null;
+      if (meta && meta.repos.length > 1) continue; // 多仓工作区不参与单仓项目分组探测
+      const wsAgents = groupedAgents.get(wsKey) ?? [];
+      if (meta === null && wsAgents.length === 0 && wsKey !== activeWorkspaceKey) continue; // 跳过会被决策 C 隐藏的空单仓
+      const dir = ws.directory?.trim();
+      if (dir) dirSet.add(dir);
+    }
+    return Array.from(dirSet).sort(); // 排序去重生成稳定缓存键
+  }, [activeWorkspaceKey, currentHostId, groupedAgents, multiRepoMap, workspaces]);
+
+  const singleDirsKey = useMemo(
+    () =>
+      currentHostId && currentHostSingleDirs.length > 0
+        ? `${currentHostId}\0${currentHostSingleDirs.join("\0")}`
+        : "",
+    [currentHostId, currentHostSingleDirs],
+  );
+
+  // 按排序去重目录 key 缓存已解析结果，配合 cancelled + 自增序号防止并发陈旧响应回写
+  const gitProjectsSeqRef = useRef(0);
+  const gitProjectsCacheRef = useRef<Map<string, Record<string, GitProjectInfo | null>>>(
+    new Map(),
+  );
+  const [gitProjectByScopedDir, setGitProjectByScopedDir] = useState<
+    ReadonlyMap<string, GitProjectInfo | null>
+  >(() => new Map());
+
+  useEffect(() => {
+    if (!singleDirsKey || !currentHostId) return;
+
+    const applyResolvedProjects = (
+      hostId: string,
+      projectsRecord: Record<string, GitProjectInfo | null>,
+    ) => {
+      setGitProjectByScopedDir((prev) => {
+        const next = new Map(prev); // 增量合并保留已解析目录，避免新增工作区时已有组名闪烁
+        let changed = false;
+        for (const [dir, info] of Object.entries(projectsRecord)) {
+          const scopedDir = toHostScopedKey(hostId, dir);
+          const existing = next.get(scopedDir);
+          const same =
+            existing === info ||
+            (existing != null &&
+              info != null &&
+              existing.commonDir === info.commonDir &&
+              existing.repoName === info.repoName);
+          if (!same || !next.has(scopedDir)) {
+            next.set(scopedDir, info);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
+
+    const cached = gitProjectsCacheRef.current.get(singleDirsKey);
+    if (cached) {
+      applyResolvedProjects(currentHostId, cached); // 命中目录集缓存时直接应用而不重复发 RPC
+      return;
+    }
+
+    const seq = ++gitProjectsSeqRef.current; // 递增请求序号用于拦截过期响应
+    let cancelled = false;
+    void resolveGitProjects({ dirs: currentHostSingleDirs })
+      .then((res) => {
+        if (cancelled || seq !== gitProjectsSeqRef.current) return; // 组件卸载或已被更新请求覆盖时丢弃陈旧写
+        gitProjectsCacheRef.current.set(singleDirsKey, res.projects);
+        applyResolvedProjects(currentHostId, res.projects);
+      })
+      .catch(() => {
+        // 失败时保持静默回退（使用 projectDisplayName / basename），绝不阻塞侧边栏渲染
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentHostId, currentHostSingleDirs, resolveGitProjects, singleDirsKey]);
+
+  // 构建统一侧边栏模型（单仓按真实项目分组、多仓同级混排、拆分 .paseo-chat 与 Bots 固定置顶区）
+  const sidebarModel = useMemo(
+    () =>
+      buildUnifiedSidebarModel({
+        workspaces,
+        multiRepoMap,
+        agents,
+        projects: projectSnapshots,
+        gitProjectByScopedDir,
+        activeWorkspaceKey,
+        searchQuery,
+      }),
+    [
+      activeWorkspaceKey,
+      agents,
+      gitProjectByScopedDir,
+      multiRepoMap,
+      projectSnapshots,
+      searchQuery,
+      workspaces,
+    ],
+  );
+
+  const hasAnyExpanded = useMemo(
+    () => sidebarModel.allParentKeys.some((id) => Boolean(uiState.expandedParentAgents[id])),
+    [sidebarModel.allParentKeys, uiState.expandedParentAgents],
+  );
+
   const refreshMultiRepoWorkspaces = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
   }, [queryClient]);
 
+  // 固定入口「新建对话」：优先复用已有 `.paseo-chat` ProjectRef，否则通过宿主打开 `~/.paseo-chat`
+  const handleNewChat = useCallback(async () => {
+    if (openingChat) return;
+    const preferredChatProject =
+      (currentHostId ? chatProjects.find((p) => p.hostId === currentHostId) : null) ??
+      chatProjects[0] ??
+      null;
+    if (preferredChatProject) {
+      navigation.openProject(preferredChatProject);
+      return;
+    }
+
+    const chatWs = sidebarModel.chatEntries[0]?.workspace ?? null;
+    if (chatWs) {
+      navigation.openWorkspace(chatWs.ref);
+      return;
+    }
+
+    setOpeningChat(true);
+    try {
+      const ws = await paseo.workspaces.open(`~/${CHAT_DIR_NAME}`);
+      if (ws.projectId && currentHostId) {
+        navigation.openProject({
+          kind: "project",
+          key: toHostScopedKey(currentHostId, ws.projectId),
+          hostId: currentHostId,
+          id: ws.projectId,
+        });
+      } else if (currentHostId) {
+        navigation.openWorkspace({
+          kind: "workspace",
+          key: toHostScopedKey(currentHostId, ws.id),
+          hostId: currentHostId,
+          id: ws.id,
+        });
+      } else {
+        toast.show("已打开自由对话目录", { variant: "info" });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      toast.show(`打开自由对话失败: ${message}`, { variant: "error" });
+    } finally {
+      setOpeningChat(false);
+    }
+  }, [chatProjects, currentHostId, navigation, openingChat, paseo, sidebarModel.chatEntries, toast]);
+
+  // 固定入口「Bots」点击：优先进入 Bots 项目页或第一个活跃 Bots 工作区
+  const handleOpenBots = useCallback(() => {
+    const botsProject =
+      (currentHostId ? botsProjects.find((p) => p.hostId === currentHostId) : null) ??
+      botsProjects[0] ??
+      null;
+    if (botsProject) {
+      navigation.openProject(botsProject);
+      return;
+    }
+    const firstBotsWs = sidebarModel.botsEntries[0]?.workspace ?? null;
+    if (firstBotsWs) {
+      navigation.openWorkspace(firstBotsWs.ref);
+      return;
+    }
+    toast.show("尚未启用 Bots 目录项目", { variant: "info" });
+  }, [botsProjects, currentHostId, navigation, sidebarModel.botsEntries, toast]);
+
+  // 在多仓指定子仓下直接新建会话（调用 buildRepoSessionCreateOptions + paseo.agents.create）
+  const handleCreateRepoSession = useCallback(
+    async (workspace: SidebarWorkspaceItem, repo: RepoBinding) => {
+      const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
+      const repoActionKey = `${wsKey}:${repo.id}`;
+      if (creatingRepoKey) return;
+
+      setCreatingRepoKey(repoActionKey);
+      try {
+        const client = resolveHostClient(paseo, currentHostId, workspace.hostId);
+        const wsAgents = agents.filter(
+          (a) => a.hostId === workspace.hostId && a.workspaceId === workspace.id,
+        );
+        const hostAgents = agents.filter((a) => a.hostId === workspace.hostId);
+        const providerModel = await resolveDefaultProviderModel(client, repo.worktreePath, [
+          ...wsAgents,
+          ...hostAgents,
+        ]);
+        if (!providerModel) {
+          toast.show("未找到可用模型，请先在 Paseo 配置默认 Provider", { variant: "error" });
+          return;
+        }
+
+        const createOptions = buildRepoSessionCreateOptions({
+          workspaceId: workspace.id,
+          repo,
+          providerModel,
+        });
+        const created = await client.agents.create(
+          createOptions as Parameters<typeof client.agents.create>[0] & { workspaceId: string },
+        );
+        setFocusedRepo(wsKey, repo.id);
+        navigation.openAgent({
+          kind: "agent",
+          key: toHostScopedKey(workspace.hostId, created.id),
+          hostId: workspace.hostId,
+          id: created.id,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        toast.show(`创建子仓会话失败: ${message}`, { variant: "error" });
+      } finally {
+        setCreatingRepoKey(null);
+      }
+    },
+    [agents, creatingRepoKey, currentHostId, navigation, paseo, toast],
+  );
+
+  // 单仓/一般工作区新建会话：若带 1-repo 元数据仍复用 buildRepoSessionCreateOptions，否则直接通过 workspace handle 创建
+  const handleCreateWorkspaceSession = useCallback(
+    async (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => {
+      const singleRepo = meta?.repos[0] ?? null;
+      if (singleRepo) {
+        await handleCreateRepoSession(workspace, singleRepo);
+        return;
+      }
+
+      const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
+      if (creatingRepoKey) return;
+      setCreatingRepoKey(wsKey);
+      try {
+        const client = resolveHostClient(paseo, currentHostId, workspace.hostId);
+        const wsAgents = agents.filter(
+          (a) => a.hostId === workspace.hostId && a.workspaceId === workspace.id,
+        );
+        const hostAgents = agents.filter((a) => a.hostId === workspace.hostId);
+        const providerModel = await resolveDefaultProviderModel(client, workspace.directory, [
+          ...wsAgents,
+          ...hostAgents,
+        ]);
+        if (!providerModel) {
+          toast.show("未找到可用模型，请先在 Paseo 配置默认 Provider", { variant: "error" });
+          return;
+        }
+
+        const created = await paseo.workspaces.ref(workspace.ref).agents.create({
+          config: { provider: providerModel },
+        });
+        navigation.openAgent({
+          kind: "agent",
+          key: toHostScopedKey(workspace.hostId, created.id),
+          hostId: workspace.hostId,
+          id: created.id,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        toast.show(`新建会话失败: ${message}`, { variant: "error" });
+      } finally {
+        setCreatingRepoKey(null);
+      }
+    },
+    [agents, creatingRepoKey, currentHostId, handleCreateRepoSession, navigation, paseo, toast],
+  );
+
+  // 单仓工作区归档直接走 SDK `paseo.workspaces.ref(ws).archive()`（P1-2 兜底校验分类已就绪且无聚合 meta）
+  const handleArchiveSingleWorkspace = useCallback(
+    async (workspace: SidebarWorkspaceItem) => {
+      const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
+      const existingMeta = multiRepoMap.get(wsKey) ?? null;
+      const decision = resolveWorkspaceArchiveDecision({
+        workspaceHostId: workspace.hostId,
+        currentHostId,
+        meta: existingMeta,
+        queryStatus: multiRepoQuery.status,
+      });
+      if (decision.mode === "multi-modal" && existingMeta) {
+        setArchiveTarget({ workspace, meta: existingMeta }); // 若已出现聚合元数据，切回安全归档弹窗
+        return;
+      }
+      if (decision.archiveDisabled) {
+        const blockedMessage = decision.blockReason === "remote-unverified" // 点击兜底拦截也区分远程分类缺失
+          ? REMOTE_ARCHIVE_BLOCKED_MESSAGE // 远程工作区复用按钮的说明
+          : "多仓分类尚未就绪，为防止跳过子仓检查已阻止直接归档"; // 本机分类未就绪仍提示子仓检查
+        toast.show(blockedMessage, { variant: "error" }); // 展示拦截原因，归档请求在此停止
+        return;
+      }
+      if (archivingWorkspaceKey) return;
+      setArchivingWorkspaceKey(wsKey);
+      try {
+        const res = await paseo.workspaces.ref(workspace.ref).archive();
+        if (res.error) {
+          toast.show(`归档失败: ${res.error}`, { variant: "error" });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        toast.show(`归档失败: ${message}`, { variant: "error" });
+      } finally {
+        setArchivingWorkspaceKey(null);
+      }
+    },
+    [archivingWorkspaceKey, currentHostId, multiRepoMap, multiRepoQuery.status, paseo, toast],
+  );
+
+  // 会话行 hover 归档动作
+  const handleArchiveAgent = useCallback(
+    async (agent: SidebarAgentItem) => {
+      try {
+        await paseo.agents.ref(agent.ref).archive();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        toast.show(`归档会话失败: ${message}`, { variant: "error" });
+      }
+    },
+    [paseo, toast],
+  );
+
+  const showChatSection = sidebarModel.chatEntries.length > 0;
+  const showBotsSection =
+    !searchQuery.trim() ||
+    sidebarModel.botsEntries.length > 0 ||
+    matchesSearchFilter(searchQuery, ["Bots"]);
+
+  // 项目分组头 `+` 按钮：复用组内首个工作区关联的 ProjectRef 直达该项目新建工作区入口
+  const handleNewWorkspaceInProject = useCallback(
+    (group: UnifiedProjectGroupItem<SidebarWorkspaceItem, SidebarAgentItem>) => {
+      const targetRef =
+        projectRefByKey.get(group.projectKey) ??
+        projectRefByScopedId.get(toHostScopedKey(group.hostId, group.projectId)) ??
+        ({
+          kind: "project",
+          key: group.projectKey,
+          hostId: group.hostId,
+          id: group.projectId,
+        } as ProjectRef);
+      navigation.openProject(targetRef);
+    },
+    [navigation, projectRefByKey, projectRefByScopedId],
+  );
+
+  // 渲染单个单仓工作区行（含 1-repo 聚合特例：保留 P1-2 安全归档门禁与 P1-4 聚合操作菜单）
+  const renderSingleWorkspaceEntry = useCallback(
+    (entry: UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>) => {
+      const wsKey = entry.scopedKey;
+      const capabilities = resolveWorkspaceCapabilities(entry);
+      const archiveDecision = resolveWorkspaceArchiveDecision({
+        workspaceHostId: entry.workspace.hostId,
+        currentHostId,
+        meta: entry.meta,
+        queryStatus: multiRepoQuery.status,
+      });
+      const singleMetaRepo = entry.meta?.repos[0] ?? null;
+      const singleCreatingKey = singleMetaRepo ? `${wsKey}:${singleMetaRepo.id}` : wsKey;
+
+      return (
+        <SingleWorkspaceRow
+          key={wsKey}
+          workspace={entry.workspace}
+          meta={entry.meta}
+          capabilities={capabilities}
+          archiveDecision={archiveDecision}
+          agentForest={entry.agentForest}
+          expandedParentAgents={uiState.expandedParentAgents}
+          activeWorkspaceKey={activeWorkspaceKey}
+          activeAgentKey={activeAgentKey}
+          archiving={archivingWorkspaceKey === wsKey}
+          creatingSession={creatingRepoKey === singleCreatingKey}
+          palette={palette}
+          onOpenWorkspace={navigation.openWorkspace}
+          onOpenAgent={navigation.openAgent}
+          onCreateWorkspaceSession={handleCreateWorkspaceSession}
+          onArchiveSingleWorkspace={handleArchiveSingleWorkspace}
+          onOpenMultiArchiveModal={setArchiveTarget}
+          onOpenActionMenu={setMenuTarget}
+          onArchiveAgent={handleArchiveAgent}
+        />
+      );
+    },
+    [
+      activeAgentKey,
+      activeWorkspaceKey,
+      archivingWorkspaceKey,
+      creatingRepoKey,
+      currentHostId,
+      handleArchiveAgent,
+      handleArchiveSingleWorkspace,
+      handleCreateWorkspaceSession,
+      multiRepoQuery.status,
+      navigation.openAgent,
+      navigation.openWorkspace,
+      palette,
+      uiState.expandedParentAgents,
+    ],
+  );
+
+  // 统一列表平级渲染：单仓项目分组（可折叠）与多仓工作区同等地位混排
+  const renderUnifiedItem = (
+    item: UnifiedSidebarItem<SidebarWorkspaceItem, SidebarAgentItem>,
+  ) => {
+    if (item.kind === "multi-repo") {
+      const entry = item.entry;
+      const wsKey = item.scopedKey;
+      if (!entry.meta) return null;
+      return (
+        <MultiRepoWorkspaceSection
+          key={wsKey}
+          workspace={entry.workspace}
+          meta={entry.meta}
+          agentForest={entry.agentForest}
+          collapsed={Boolean(uiState.collapsedMultiWorkspaces[wsKey])}
+          focusedRepoId={uiState.focusedRepoByWorkspace[wsKey] ?? null}
+          expandedParentAgents={uiState.expandedParentAgents}
+          activeWorkspaceKey={activeWorkspaceKey}
+          activeAgentKey={activeAgentKey}
+          creatingRepoKey={creatingRepoKey}
+          palette={palette}
+          onOpenWorkspace={navigation.openWorkspace}
+          onOpenAgent={navigation.openAgent}
+          onCreateRepoSession={handleCreateRepoSession}
+          onArchiveAgent={handleArchiveAgent}
+          onOpenArchiveModal={setArchiveTarget}
+          onOpenActionMenu={setMenuTarget}
+        />
+      );
+    }
+
+    return (
+      <ProjectGroupSection
+        key={item.groupKey}
+        group={item}
+        collapsed={Boolean(uiState.collapsedProjectGroups[item.groupKey])}
+        palette={palette}
+        onToggleCollapse={toggleProjectGroupCollapsed}
+        onNewWorkspaceInProject={handleNewWorkspaceInProject}
+        renderWorkspaceEntry={renderSingleWorkspaceEntry}
+      />
+    );
+  };
+
   return (
     <View style={[styles.root, { backgroundColor: palette.background }]}>
-      {/* 顶部工具栏：+ 新建多仓 | 一键折叠/展开子会话 + 轻搜索框 */}
-      <View style={[styles.toolbar, { borderBottomColor: palette.guide }]}>
-        <View style={styles.toolbarActions}>
+      {/* 需求 2：顶部工具栏支持折叠；折叠后仅保留单行紧凑操作栏，最大化会话列表空间 */}
+      {uiState.toolbarCollapsed ? (
+        <View style={[styles.toolbarCollapsedRow, { borderBottomColor: palette.guide }]}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="新建多仓工作区"
+            accessibilityLabel="新建工作区"
             onPress={onOpenCreateScreen}
             style={({ pressed }) => [
-              styles.newMultiBtn,
+              styles.compactNewBtn,
               {
                 backgroundColor: pressed ? palette.pressed : palette.accent,
               },
             ]}
           >
-            <Icon name="FolderPlus" size={13} color={palette.accentForeground} />
-            <Text style={[styles.newMultiBtnText, { color: palette.accentForeground }]}>
-              + 新建多仓
+            <Icon name="FolderPlus" size={12} color={palette.accentForeground} />
+            <Text style={[styles.compactNewBtnText, { color: palette.accentForeground }]}>
+              新建工作区
             </Text>
           </Pressable>
 
-          {hasAnyExpanded ? (
+          <View style={styles.collapsedRightGroup}>
+            {searchQuery.trim() ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="清空筛选"
+                hitSlop={4}
+                onPress={() => setSearchQuery("")}
+                style={({ pressed }) => [
+                  styles.compactIconBtn,
+                  {
+                    borderColor: palette.guide,
+                    backgroundColor: pressed ? palette.pressed : palette.hover,
+                  },
+                ]}
+              >
+                <Icon name="X" size={12} color={palette.muted} />
+              </Pressable>
+            ) : null}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="折叠全部子会话"
-              onPress={collapseAllSubAgents}
+              accessibilityLabel="展开工具栏"
+              onPress={toggleToolbarCollapsed}
               style={({ pressed }) => [
-                styles.toggleAllBtn,
-                {
-                  borderColor: palette.guide,
-                  backgroundColor: pressed ? palette.pressed : palette.hover,
-                },
-              ]}
-            >
-              <Icon name="ChevronsDownUp" size={13} color={palette.muted} />
-              <Text style={[styles.toggleAllBtnText, { color: palette.foreground }]}>
-                折叠子会话
-              </Text>
-            </Pressable>
-          ) : allParentKeys.length > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="展开全部子会话"
-              onPress={() => expandAllSubAgents(allParentKeys)}
-              style={({ pressed }) => [
-                styles.toggleAllBtn,
+                styles.compactIconBtn,
                 {
                   borderColor: palette.guide,
                   backgroundColor: pressed ? palette.pressed : palette.hover,
@@ -1275,205 +2117,234 @@ export function MultiRepoSidebar({
               ]}
             >
               <Icon name="ChevronsUpDown" size={13} color={palette.muted} />
-              <Text style={[styles.toggleAllBtnText, { color: palette.foreground }]}>
-                展开子会话
-              </Text>
             </Pressable>
-          ) : null}
+          </View>
         </View>
-
-        <View
-          style={[
-            styles.searchBox,
-            {
-              borderColor: palette.guide,
-              backgroundColor: palette.hover,
-            },
-          ]}
-        >
-          <Icon name="Search" size={13} color={palette.muted} />
-          <TextInput
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            placeholder="筛选标题 / 分支 / 子仓 alias"
-            placeholderTextColor={palette.muted}
-            style={[styles.searchInput, { color: palette.foreground }]}
-          />
-          {searchQuery ? (
+      ) : (
+        <View style={[styles.toolbar, { borderBottomColor: palette.guide }]}>
+          <View style={styles.toolbarActions}>
+            {/* 需求 1：统一「新建工作区」入口，直达已有 create-multi-repo 向导路由 */}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="清空筛选"
-              hitSlop={6}
-              onPress={() => setSearchQuery("")}
+              accessibilityLabel="新建工作区"
+              onPress={onOpenCreateScreen}
+              style={({ pressed }) => [
+                styles.newMultiBtn,
+                {
+                  backgroundColor: pressed ? palette.pressed : palette.accent,
+                },
+              ]}
             >
-              <Icon name="X" size={13} color={palette.muted} />
+              <Icon name="FolderPlus" size={13} color={palette.accentForeground} />
+              <Text style={[styles.newMultiBtnText, { color: palette.accentForeground }]}>
+                新建工作区
+              </Text>
             </Pressable>
-          ) : null}
-        </View>
-      </View>
 
-      <ScrollView
-        style={{ flex: 1 }}
-        contentContainerStyle={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 18 }}
-      >
-        {/* 上半区 · 多项目合成工作区（KanDev 3 级树） */}
-        <View style={styles.sectionHeader}>
-          <Text style={[styles.sectionTitle, { color: palette.muted }]}>
-            多项目工作区 ({filteredMultiWorkspaces.length})
-          </Text>
-        </View>
+            <View style={styles.toolbarRightActions}>
+              {hasAnyExpanded ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="折叠全部子会话"
+                  onPress={collapseAllSubAgents}
+                  style={({ pressed }) => [
+                    styles.toggleAllBtn,
+                    {
+                      borderColor: palette.guide,
+                      backgroundColor: pressed ? palette.pressed : palette.hover,
+                    },
+                  ]}
+                >
+                  <Icon name="ChevronsDownUp" size={13} color={palette.muted} />
+                  <Text style={[styles.toggleAllBtnText, { color: palette.foreground }]}>
+                    折叠子会话
+                  </Text>
+                </Pressable>
+              ) : sidebarModel.allParentKeys.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="展开全部子会话"
+                  onPress={() => expandAllSubAgents(sidebarModel.allParentKeys)}
+                  style={({ pressed }) => [
+                    styles.toggleAllBtn,
+                    {
+                      borderColor: palette.guide,
+                      backgroundColor: pressed ? palette.pressed : palette.hover,
+                    },
+                  ]}
+                >
+                  <Icon name="ChevronsUpDown" size={13} color={palette.muted} />
+                  <Text style={[styles.toggleAllBtnText, { color: palette.foreground }]}>
+                    展开子会话
+                  </Text>
+                </Pressable>
+              ) : null}
 
-        {filteredMultiWorkspaces.length === 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="收起工具栏"
+                hitSlop={4}
+                onPress={toggleToolbarCollapsed}
+                style={({ pressed }) => [
+                  styles.compactIconBtn,
+                  {
+                    borderColor: palette.guide,
+                    backgroundColor: pressed ? palette.pressed : palette.hover,
+                  },
+                ]}
+              >
+                <Icon name="ChevronsDownUp" size={13} color={palette.muted} />
+              </Pressable>
+            </View>
+          </View>
+
           <View
             style={[
-              styles.emptyCard,
-              { borderColor: palette.guide, backgroundColor: palette.hover },
+              styles.searchBox,
+              {
+                borderColor: palette.guide,
+                backgroundColor: palette.hover,
+              },
             ]}
           >
-            <Text style={{ fontSize: 12, color: palette.muted }}>
-              {searchQuery.trim()
-                ? "没有匹配的多项目工作区"
-                : "暂无多项目工作区，点击上方「+ 新建多仓」创建"}
-            </Text>
-          </View>
-        ) : (
-          filteredMultiWorkspaces.map(({ workspace, meta }) => {
-            const workspaceKey = toHostScopedKey(workspace.hostId, workspace.id);
-            return (
-              <MultiRepoWorkspaceSection
-                key={workspaceKey}
-                workspace={workspace}
-                meta={meta}
-                agentForest={forestByWorkspace.get(workspaceKey) ?? []}
-                collapsed={Boolean(uiState.collapsedMultiWorkspaces[workspaceKey])}
-                focusedRepoId={uiState.focusedRepoByWorkspace[workspaceKey] ?? null}
-                expandedParentAgents={uiState.expandedParentAgents}
-                activeWorkspaceKey={activeWorkspaceKey}
-                activeAgentKey={activeAgentKey}
-                palette={palette}
-                onOpenWorkspace={navigation.openWorkspace}
-                onOpenAgent={navigation.openAgent}
-                onOpenActionMenu={setMenuTarget}
-              />
-            );
-          })
-        )}
-
-        {/* 下半区 · 普通单仓工作区 / 单会话（像素级对齐 atrium） */}
-        <View style={[styles.sectionHeader, { marginTop: 8 }]}>
-          <Text style={[styles.sectionTitle, { color: palette.muted }]}>
-            单仓项目 ({filteredSingleGroups.length})
-          </Text>
-        </View>
-
-        {filteredSingleGroups.length === 0 ? (
-          <View style={styles.emptySingleHint}>
-            <Text style={{ fontSize: 12, color: palette.muted }}>
-              {searchQuery.trim() ? "没有匹配的单仓会话" : "暂无单仓工作区"}
-            </Text>
-          </View>
-        ) : (
-          filteredSingleGroups.map((group) => {
-            const projectOpen = !uiState.collapsedProjects[group.projectKey];
-            const projectRef =
-              projectRefMap.get(toHostScopedKey(group.hostId, group.projectId)) ??
-              projectRefMap.get(group.projectKey);
-
-            return (
-              <View
-                key={group.projectKey}
-                style={{ paddingBottom: projectOpen ? PROJECT.blockGap : 2 }}
+            <Icon name="Search" size={13} color={palette.muted} />
+            <TextInput
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              placeholder="筛选标题 / 分支 / 子仓 alias"
+              placeholderTextColor={palette.muted}
+              style={[styles.searchInput, { color: palette.foreground }]}
+            />
+            {searchQuery ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="清空筛选"
+                hitSlop={6}
+                onPress={() => setSearchQuery("")}
               >
-                {/* 项目分组头 */}
-                <View style={{ marginBottom: PROJECT.gapBelow }}>
+                <Icon name="X" size={13} color={palette.muted} />
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      )}
+
+      {/* 统一列表主体：固定置顶区（.paseo-chat + Bots） -> 统一工作区列表（单多仓混排） */}
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{ paddingHorizontal: 8, paddingTop: 6, paddingBottom: 18 }}
+      >
+        {/* 需求 3：固定置顶区（.paseo-chat 有会话时展示 + 新建对话按钮；Bots 固定入口始终保留） */}
+        {showChatSection || showBotsSection ? (
+          <View style={[styles.pinnedSection, { borderBottomColor: palette.guide }]}>
+            {showChatSection ? (
+              <View style={{ marginBottom: showBotsSection ? 6 : 0 }}>
+                <View style={styles.pinnedHeaderRow}>
+                  <View style={styles.pinnedTitleGroup}>
+                    <Icon name="SquarePen" size={13} color={palette.muted} />
+                    <Text style={[styles.pinnedTitle, { color: palette.muted }]}>自由对话</Text>
+                  </View>
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityState={{ expanded: projectOpen }}
-                    accessibilityLabel={group.projectDisplayName}
-                    onPress={() => toggleProject(group.projectKey)}
-                    style={({ pressed }) => ({
-                      minHeight: ROW.minHeight,
-                      paddingVertical: ROW.paddingVertical,
-                      paddingLeft: 8,
-                      paddingRight: 38,
-                      borderRadius: 8,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 8,
-                      backgroundColor: pressed ? palette.pressed : "transparent",
-                    })}
+                    accessibilityLabel="新建对话"
+                    onPress={() => void handleNewChat()}
+                    disabled={openingChat}
+                    style={({ pressed }) => [
+                      styles.pinnedActionBtn,
+                      {
+                        borderColor: palette.guide,
+                        backgroundColor: pressed ? palette.pressed : palette.hover,
+                        opacity: openingChat ? 0.5 : 1,
+                      },
+                    ]}
                   >
-                    <View
-                      style={{
-                        width: 16,
-                        height: 16,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Icon
-                        name={projectOpen ? "ChevronDown" : "ChevronRight"}
-                        size={14}
-                        color={palette.muted}
-                      />
-                    </View>
-                    <Text
-                      numberOfLines={1}
-                      style={{ flex: 1, color: palette.muted, fontSize: 14 }}
-                    >
-                      {group.projectDisplayName}
+                    <Icon name="Plus" size={12} color={palette.foreground} />
+                    <Text style={[styles.pinnedActionText, { color: palette.foreground }]}>
+                      新建对话
                     </Text>
                   </Pressable>
-
-                  {projectRef ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`在 ${group.projectDisplayName} 中新建工作区`}
-                      hitSlop={6}
-                      onPress={() => navigation.openProject(projectRef)}
-                      style={({ pressed }) => ({
-                        position: "absolute",
-                        right: 6,
-                        top: 6,
-                        width: 24,
-                        height: 24,
-                        borderRadius: 6,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: pressed ? palette.pressed : "transparent",
-                      })}
-                    >
-                      <Icon name="Plus" size={14} color={palette.muted} />
-                    </Pressable>
-                  ) : null}
                 </View>
 
-                {projectOpen && group.workspaces.length > 0 ? (
-                  <View>
-                    <ProjectConnectorStub color={palette.guide} />
-                    {group.workspaces.map((ws, index) => {
-                      const wsKey = toHostScopedKey(ws.hostId, ws.id);
-                      return (
-                        <SingleWorkspaceRow
-                          key={wsKey}
-                          workspace={ws}
-                          agentForest={forestByWorkspace.get(wsKey) ?? []}
-                          last={index === group.workspaces.length - 1}
-                          expandedParentAgents={uiState.expandedParentAgents}
-                          activeWorkspaceKey={activeWorkspaceKey}
-                          activeAgentKey={activeAgentKey}
-                          palette={palette}
-                          onOpenWorkspace={navigation.openWorkspace}
-                          onOpenAgent={navigation.openAgent}
-                        />
-                      );
-                    })}
-                  </View>
-                ) : null}
+                {sidebarModel.chatEntries.map((chatEntry) =>
+                  chatEntry.agentForest.map((node, index) => (
+                    <DirectWorkspaceAgentRow
+                      key={node.key}
+                      node={node}
+                      last={index === chatEntry.agentForest.length - 1}
+                      expandedParentAgents={uiState.expandedParentAgents}
+                      activeAgentKey={activeAgentKey}
+                      palette={palette}
+                      onOpenAgent={navigation.openAgent}
+                      onArchiveAgent={handleArchiveAgent}
+                    />
+                  )),
+                )}
               </View>
-            );
-          })
-        )}
+            ) : null}
+
+            {showBotsSection ? (
+              <View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="打开 Bots"
+                  onPress={handleOpenBots}
+                  style={({ pressed }) => [
+                    styles.botsEntryRow,
+                    {
+                      backgroundColor: pressed ? palette.pressed : "transparent",
+                    },
+                  ]}
+                >
+                  <Icon name="Bot" size={14} color={palette.accent} />
+                  <Text style={[styles.botsEntryTitle, { color: palette.foreground }]}>Bots</Text>
+                  {!showChatSection ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="新建对话"
+                      hitSlop={4}
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        void handleNewChat();
+                      }}
+                      disabled={openingChat}
+                      style={({ pressed }) => [
+                        styles.pinnedActionBtn,
+                        {
+                          borderColor: palette.guide,
+                          backgroundColor: pressed ? palette.pressed : palette.hover,
+                          opacity: openingChat ? 0.5 : 1,
+                        },
+                      ]}
+                    >
+                      <Icon name="Plus" size={12} color={palette.foreground} />
+                      <Text style={[styles.pinnedActionText, { color: palette.foreground }]}>
+                        新建对话
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </Pressable>
+
+                {sidebarModel.botsEntries.map((botsEntry) =>
+                  botsEntry.agentForest.map((node, index) => (
+                    <DirectWorkspaceAgentRow
+                      key={node.key}
+                      node={node}
+                      last={index === botsEntry.agentForest.length - 1}
+                      expandedParentAgents={uiState.expandedParentAgents}
+                      activeAgentKey={activeAgentKey}
+                      palette={palette}
+                      onOpenAgent={navigation.openAgent}
+                      onArchiveAgent={handleArchiveAgent}
+                    />
+                  )),
+                )}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* 需求 1：统一工作区单一列表，单仓按项目分组与多仓工作区同级混排 */}
+        {sidebarModel.unifiedItems.map(renderUnifiedItem)}
       </ScrollView>
 
       {/* L1 `...` 动作菜单弹窗 */}
@@ -1532,7 +2403,7 @@ export function MultiRepoSidebar({
                     setFocusedRepo(currentWorkspaceKey, firstRepoId);
                   }
                   navigation.openWorkspace(current.workspace.ref);
-                  // S6: openPanel 仅对当前安装 Host 生效，禁止向本地 openPanel 透传远端 workspaceId
+                  // openPanel 仅对当前安装 Host 生效，避免向本地面板透传远端 workspaceId
                   if (
                     onOpenChangesPanel &&
                     currentHostId &&
@@ -1645,11 +2516,30 @@ const styles = StyleSheet.create({
     gap: 8,
     borderBottomWidth: 1,
   },
+  toolbarCollapsedRow: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+  },
+  collapsedRightGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
   toolbarActions: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
+  },
+  toolbarRightActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
   },
   newMultiBtn: {
     flexDirection: "row",
@@ -1662,6 +2552,26 @@ const styles = StyleSheet.create({
   newMultiBtnText: {
     fontSize: 12,
     fontWeight: "600",
+  },
+  compactNewBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderRadius: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  compactNewBtnText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  compactIconBtn: {
+    width: 24,
+    height: 24,
+    borderWidth: 1,
+    borderRadius: 5,
+    alignItems: "center",
+    justifyContent: "center",
   },
   toggleAllBtn: {
     flexDirection: "row",
@@ -1691,25 +2601,58 @@ const styles = StyleSheet.create({
     fontSize: 12,
     paddingVertical: 0,
   },
-  sectionHeader: {
+  pinnedSection: {
+    paddingBottom: 6,
+    marginBottom: 6,
+    borderBottomWidth: 1,
+  },
+  pinnedHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     paddingHorizontal: 8,
     paddingVertical: 4,
   },
-  sectionTitle: {
-    fontSize: 11,
+  pinnedTitleGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  pinnedTitle: {
+    fontSize: 12,
     fontWeight: "600",
   },
-  emptyCard: {
+  pinnedActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
     borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 10,
-    marginHorizontal: 4,
-    marginBottom: 8,
+    borderRadius: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
   },
-  emptySingleHint: {
+  pinnedActionText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  botsEntryRow: {
+    minHeight: 30,
     paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingVertical: 5,
+    borderRadius: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  botsEntryTitle: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  hoverActionStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
   },
   menuRow: {
     flexDirection: "row",
@@ -1727,5 +2670,24 @@ const styles = StyleSheet.create({
   menuRowHint: {
     fontSize: 11,
     marginTop: 2,
+  },
+  projectGroupHeader: {
+    minHeight: 28, // 紧凑分组头高度，避免过多占用纵向列表空间
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  projectGroupTitle: {
+    flex: 1, // 占满中间宽度将 `+` 按钮贴右对齐，消除空白占位
+    minWidth: 0,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  projectGroupChildren: {
+    paddingLeft: 10, // 组内单仓工作区统一缩进呈现层级归属
+    paddingTop: 2,
   },
 });
