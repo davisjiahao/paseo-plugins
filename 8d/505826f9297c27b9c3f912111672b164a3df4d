@@ -1,0 +1,47 @@
+session-dock/client/agent-store.ts
+  s_e9dae91559c0eb::t_3c23bb9a25e986 2,4-5,7,9,18-19,28-66,69-72,74-84,90-113,116-117,119-123,125-134,145-235,241-248,253-254,257-316,320,326-338,340-343,389-401,406-423,447-448,454,460-461,466,494-502,506-507,509-529,531,537-538,541-542,554-563,568,571,573-576,580-586,597-598,606,648-649,652,673-679,715-716,718,736-741
+session-dock/client/timeline-cards.tsx
+  s_e9dae91559c0eb::t_6131870ec769d7 4-5,10-11,14,16,234-238,243,248-256,265,331-332,335-371,379
+session-dock/index.client.tsx
+  s_e9dae91559c0eb::t_f6d572b6463e2e 12,523-525,531
+session-dock/index.server.ts
+  s_e9dae91559c0eb::t_abb0fe5015b24d 7,96,100,197-206
+session-dock/server/hooks.ts
+  s_e9dae91559c0eb::t_696a653753c7c8 5,105-110,572-616
+session-dock/server/rpc.ts
+  s_e9dae91559c0eb::t_078d2db5af171d 2-8,14-15,21-22,81-100
+session-dock/server/state.ts
+  s_e9dae91559c0eb::t_5809f860d971a7 4-13,18-19,122-145,169-177,181,538-542,556-615
+session-dock/shared/rpc.ts
+  s_e9dae91559c0eb::t_4e63f2f9c478a6 158-203
+session-dock/shared/subagents.ts
+  s_e9dae91559c0eb::t_a905285f38c762 15-23,332-414
+session-dock/tests/agent-store.test.ts
+  s_e9dae91559c0eb::t_657a2fbf634a1c 4-6,8,13,299-1028
+session-dock/tests/server-rpc.test.ts
+  s_e9dae91559c0eb::t_f149124236814d 18,22,718-777
+session-dock/tests/settings-and-rpc.test.ts
+  s_e9dae91559c0eb::t_c548a96d0ab35b 15-16,25,134-165
+session-dock/tests/state-migration.test.ts
+  s_e9dae91559c0eb::t_eff96b0debda40 362-469
+session-dock/tests/test_personal_core_guard.py
+  s_e9dae91559c0eb::t_302f353d9d28b8 422-443
+session-dock/tests/timeline-and-server.test.ts
+  s_e9dae91559c0eb::t_d280236932a0e4 17,1261-1559
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "8d505826f9297c27b9c3f912111672b164a3df4d",
+  "prompts": {},
+  "sessions": {
+    "s_e9dae91559c0eb": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c4af0476-169f-4e87-93b1-e437fd53ac84",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
