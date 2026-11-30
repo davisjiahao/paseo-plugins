@@ -304,4 +304,27 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
       unsubCompat();
     }
   });
+  await t.test("9. 宿主顶部导航折叠状态支持持久化、旧版快照和跨标签同步", () => { // 使用真实 UI store 验证新字段沿用 v1 存储。
+    store.resetUiStoreForTest(); // 从全新状态验证默认行为。
+    assert.equal(store.getUiStoreSnapshot().hostHeaderNavCollapsed, false); // 初次使用保留顶部导航。
+    store.toggleHostHeaderNavCollapsed(); // 模拟用户点击收起顶部菜单。
+    assert.equal(store.getUiStoreSnapshot().hostHeaderNavCollapsed, true); // 确认内存态已更新。
+    assert.equal(web.readLocalJson<{ hostHeaderNavCollapsed?: boolean }>(store.UI_STORE_STORAGE_KEY, {}).hostHeaderNavCollapsed, true); // 确认沿用已有存储 key。
+    store.setHostHeaderNavCollapsed(false); // 模拟显式恢复顶部导航。
+    assert.equal(store.getUiStoreSnapshot().hostHeaderNavCollapsed, false); // 确认恢复内存态。
+    assert.equal(web.readLocalJson<{ hostHeaderNavCollapsed?: boolean }>(store.UI_STORE_STORAGE_KEY, {}).hostHeaderNavCollapsed, false); // 确认展开也会保存。
+    const unsubscribe = store.subscribeUiStore(() => {}); // 模拟侧边栏订阅跨标签事件。
+    try { // 确保断言失败时也会释放订阅。
+      fakeWin.localStorage.setItem(store.UI_STORE_STORAGE_KEY, JSON.stringify({ toolbarCollapsed: true, hostHeaderNavCollapsed: true })); // 另一个标签收起两级顶部区域。
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发真实的跨标签同步逻辑。
+      assert.equal(store.getUiStoreSnapshot().hostHeaderNavCollapsed, true); // 验证另一个标签的折叠偏好生效。
+      fakeWin.localStorage.setItem(store.UI_STORE_STORAGE_KEY, JSON.stringify({ toolbarCollapsed: true })); // 模拟升级前生成的 v1 快照。
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 通过同一个入口重新加载旧快照。
+      assert.equal(store.getUiStoreSnapshot().hostHeaderNavCollapsed, false); // 旧版快照缺字段时展开顶部导航。
+      assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, true); // 保留旧版已设置的插件工具栏状态。
+    } finally { // 结束跨标签场景。
+      unsubscribe(); // 释放该测试的存储事件订阅。
+    } // 结束订阅生命周期。
+  }); // 结束宿主导航偏好覆盖。
+
 });
