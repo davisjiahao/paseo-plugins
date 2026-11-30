@@ -1,0 +1,59 @@
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_a999459b9789a2::t_b969d3abceaf7f 1,7,16,22-27,36-37,51,63-65,67-69,73-75,79-84,117-119,125,127-131,133-136,140-230,242,254,256,260,279-280,285,295-297,361-374,412,420-424,434,438-440,451,455-457,463,472,505-506,509-510,515-516,531-533,596-626,629,632-645,652-653,667-668,698,735-742,746-750,752-785,787-866,868-901,903-922,927-933,936-938,943-944,948-952,955-957,962-963,967-971,973,981-1005,1007,1029,1034-1035,1039-1040,1050-1052,1081,1100-1131,1171-1172,1179,1187,1194,1199-1200,1204-1205,1215-1217,1225,1244-1275,1293-1294,1301,1309-1386,1400,1404,1426-1428,1430,1511-1549,1551-1552,1554-1569,1606-1611,1613-1630,1632-1633,1635-1640,1643-1683,1686-1729,1735-2066,2069-2071,2074,2077,2083-2085,2089-2106,2109-2110,2112,2119,2121-2126,2129-2130,2132,2134,2138-2140,2144-2181,2183-2199,2203-2207,2210-2227,2230,2232-2246,2249-2259,2261-2263,2266,2268-2300,2303-2317,2319-2322,2325,2327-2340,2342-2347,2406,2519-2532,2539-2543,2556-2575,2604-2612,2616-2622,2625-2628,2630-2636,2638-2639,2641-2655,2674-2692
+paseo-multi-repo/client/sidebar/sidebar-model.ts
+  s_472e7d93ef795b::t_6a1c039017ebc3 2-3,15-16,28-42,365,383-393,453-1363
+paseo-multi-repo/client/store/ui-store.ts
+  s_d992eda7f44c05::t_ae522462608096 14-15,29-31,37,43-44,80,86-87,130,133-143,180-188,283-307
+paseo-multi-repo/tests/sidebar-model.test.ts
+  s_96d57fff7c748d::t_f1f3bf5b7b6406 5-7,10,15-18,22,25-29,402-1164
+paseo-multi-repo/tests/ui-store.test.ts
+  s_b421b6dc7fcc9a::t_0348fdba7c68a4 92-94,228-306
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "b856b38a1784902486d8dff570894f4286cb0cf0",
+  "prompts": {},
+  "sessions": {
+    "s_472e7d93ef795b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "42e8f6dd-fdb7-49c0-96b9-27e481cbe4ec",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_96d57fff7c748d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2fb54e74-bfd2-44a2-8101-086ad6b70b53",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_a999459b9789a2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f98e35f6-a767-4ef5-bd3c-7c55b8633d29",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_b421b6dc7fcc9a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3be08f0e-e560-4222-ba4e-5c709ded2e9c",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_d992eda7f44c05": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "101bdcb0-15f5-4c92-a329-c09c1ce8f6dc",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
