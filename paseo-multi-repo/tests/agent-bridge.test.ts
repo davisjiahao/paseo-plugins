@@ -866,4 +866,57 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
     assert.equal("PASEO_MULTI_REPO_TARGET_CWD" in nonLeadFallbackRes.env, false);
     assert.deepEqual(nonLeadFallbackRes.tools.map((tool) => tool.name), ["multi_repo_list"]);
   });
+
+  // 改动原因：新增多仓规则引导（方案 C）动态提示词补强 TDD 断言；业务背景：确保 Lead 与 Worker 在聚合根 cwd 下都能收到清晰的子仓 AGENTS.md/CLAUDE.md 规则读取与隔离指令，且不改变 fail-closed 行为；影响范围：server/agent-bridge.ts buildLeadInstruction / buildWorkerInstruction / buildFailClosedWorkerInstruction
+  await t.test("10. 多仓规则引导（方案 C）：Lead 规则隔离、Worker 子仓绝对路径必读规则与 fail-closed 行为不变", async () => {
+    // 改动原因：触发聚合根 Lead 分支验证协同规范第 3 条规则隔离指令；业务背景：防止 Lead 在聚合根 cwd 漏读子仓规范或混用父/兄弟仓规则；影响范围：buildLeadInstruction
+    const leadRes = await hookHandler(makeBaseOpenRequest({ cwd: rootDir }), mockPaseo);
+    assert.ok(leadRes); // 断言 Lead 命中改写
+    const leadPrompt = (leadRes.appendSystemPrompt ?? []).join("\n"); // 拼接 Lead 系统提示词供断言
+    assert.match(leadPrompt, /3\. 规则隔离：由于当前进程 cwd 位于聚合根目录，宿主不会自动加载各子仓规则/); // 断言包含规则隔离核心提示
+    assert.match(leadPrompt, /`AGENTS\.md`、`CLAUDE\.md`/); // 断言显式要求读取子仓 AGENTS.md 与 CLAUDE.md
+    assert.match(leadPrompt, /严禁以父目录或其他兄弟仓规则替代/); // 断言禁止跨仓规则替代
+
+    // 改动原因：触发 Worker 分支（含 cwd 覆写为 rootDir 的典型宿主场景）验证子仓绝对路径必读规则；业务背景：确保 Worker 在写代码前先读目标子仓根目录及子目录规则；影响范围：buildWorkerInstruction
+    const workerRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-worker-rules-guide",
+        cwd: rootDir,
+        metadata: {
+          multiRepoRole: "service-worker",
+          multiRepoRepoId: "repo-b",
+          multiRepoRepoAlias: "svc-b",
+          multiRepoWorktreePath: svcB.worktreePath,
+        },
+      }),
+      mockPaseo,
+    );
+    assert.ok(workerRes); // 断言 Worker 命中改写
+    const workerPrompt = (workerRes.appendSystemPrompt ?? []).join("\n"); // 拼接 Worker 系统提示词供断言
+    const expectedAgentsPath = `${svcB.worktreePath}/AGENTS.md`; // 构造目标子仓 AGENTS.md 绝对路径预期值
+    const expectedClaudePath = `${svcB.worktreePath}/CLAUDE.md`; // 构造目标子仓 CLAUDE.md 绝对路径预期值
+    assert.match(workerPrompt, /开发前必读规则：即使进程 cwd 位于聚合父目录/); // 断言包含开发前必读规则前缀
+    assert.equal(workerPrompt.includes(`\`${expectedAgentsPath}\``), true, `Worker 提示词应包含 ${expectedAgentsPath}`); // 断言包含目标子仓 AGENTS.md 绝对路径
+    assert.equal(workerPrompt.includes(`\`${expectedClaudePath}\``), true, `Worker 提示词应包含 ${expectedClaudePath}`); // 断言包含目标子仓 CLAUDE.md 绝对路径
+    assert.match(workerPrompt, /两者并存时全部读取/); // 断言双文件并存时全部读取要求
+    assert.match(workerPrompt, /不得以父目录或其他兄弟仓规则替代/); // 断言禁止以父/兄弟仓规则替代
+
+    // 改动原因：验证 fail-closed 分支行为完全不受方案 C 提示词补强影响；业务背景：维持 P1-3 只读安全降级契约不变；影响范围：buildFailClosedWorkerInstruction
+    const failClosedRes = await hookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-worker-fail-closed-unchanged",
+        workspaceId: "ws-multi-1",
+        cwd: rootDir,
+        labels: {
+          "paseo.multi-repo.repo-alias": "non-existent-svc",
+        },
+      }),
+      mockPaseo,
+    );
+    assert.ok(failClosedRes); // 断言进入 fail-closed 分支
+    const failClosedPrompt = (failClosedRes.appendSystemPrompt ?? []).join("\n"); // 拼接 fail-closed 提示词
+    assert.match(failClosedPrompt, /\[Multi-Repo Worker: non-existent-svc\] 当前会话已锁定为 Service Worker（fail-closed 模式）。/); // 断言原有标题行不变
+    assert.match(failClosedPrompt, /当前处于只读安全降级模式，严禁修改任何目录文件，严禁二次派发子 Agent。/); // 断言原有只读降级正文不变
+    assert.equal(failClosedPrompt.includes("开发前必读规则"), false); // 断言 fail-closed 未混入可写子仓提示
+  });
 });

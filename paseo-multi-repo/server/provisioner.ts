@@ -43,6 +43,58 @@ import {
 } from "./multi-repo-index";
 
 export const MULTI_REPO_META_FILENAME = ".multi-repo.json";
+export const MULTI_REPO_AGENTS_FILENAME = "AGENTS.md"; // 改动原因：导出根目录受管引导文件名常量；业务背景：方案 C 在聚合根目录仅生成 AGENTS.md（不生成 CLAUDE.md）提示多仓规则；影响范围：provisioner.ts 根文件生成、保留别名校验与归档清理
+
+// 改动原因：定义聚合根目录保留文件名小写集合；业务背景：在大小写不敏感文件系统（如 macOS APFS）下防止子仓别名撞名覆盖 .multi-repo.json 或 AGENTS.md（不占 claude.md）；影响范围：createMultiRepoWorkspace 与 attachRepo 别名校验
+const RESERVED_ROOT_FILENAMES = new Set<string>([
+  MULTI_REPO_META_FILENAME.toLowerCase(), // 保留元数据镜像文件名（小写归一化）
+  MULTI_REPO_AGENTS_FILENAME.toLowerCase(), // 保留受管引导文件名 agents.md（小写归一化，不占 claude.md）
+]);
+
+// 改动原因：定义归档读取受管 AGENTS.md 的最大字节门禁（16KB）；业务背景：防止归档时误读超大非受管文件；影响范围：cleanupArchivedMultiRepo
+const MANAGED_AGENTS_MAX_BYTES = 16384;
+
+// 改动原因：定义角色中立的聚合根目录静态受管 AGENTS.md v1 模板（文件末尾保留单个换行）；业务背景：不硬编码动态子仓/分支且不含 Lead 专属指令，适配 Lead/Worker/CLI 等所有进入聚合根目录的 Agent；影响范围：buildManagedAgentsMd / isUnmodifiedManagedAgentsMd / createMultiRepoWorkspace
+const MANAGED_AGENTS_MD_V1 = [
+  "<!-- paseo-multi-repo:managed v1 -->", // 受管模板版本头标识
+  "# Multi-Repo Workspace Guide", // 引导标题
+  "", // 段落分隔空行
+  "本目录是跨仓库聚合工作区，仅用于组织多个独立 Git 仓库的 worktree，**本身不是 Git 仓库**。", // 明确聚合目录定位与非 Git 仓属性
+  "", // 段落分隔空行
+  "## 必循规则", // 规则小节标题
+  "", // 段落分隔空行
+  "1. **先确认拓扑**：子仓库别名、绝对路径与分支信息以当前目录的 `.multi-repo.json`（或 Paseo 注入的 `multi_repo_list` / 运行时指令）为唯一事实源。", // 规则 1：拓扑唯一事实源
+  "2. **遵循各子仓指令**：进入、调研或修改任意子仓库目录前，必须先检查并读取该子仓库根目录及目标子目录下的 `AGENTS.md`、`CLAUDE.md`（若同时存在则全部读取）及对应局部规范，严格按目标子仓规则执行。", // 规则 2：子仓规则读取要求
+  "3. **规则与变更隔离**：不同服务仓库的架构、测试与构建约束不可混用；所有文件编辑、Git 操作与构建测试命令必须显式限定在对应子仓库目录内（如使用绝对路径或 `git -C <repoPath>`），不要在聚合根目录直接混写业务代码。", // 规则 3：跨仓规则与命令隔离
+  "4. **单仓角色边界**：若当前会话已被限定为单个子仓库的执行角色，仅允许修改分配的目标子仓库，其他兄弟仓库仅作只读契约参照。", // 规则 4：角色中立的单仓边界说明
+  "", // 段落分隔空行
+  "> 本文件由 `paseo-multi-repo` 自动生成；若手动修改内容，工作区归档时将自动保留本文件。", // 自动生成与归档保留提示
+  "", // 尾随空项确保 join("\n") 末尾恰好保留单个 \n
+].join("\n"); // 拼接为规范 LF 换行文本
+
+// 改动原因：维护受管 AGENTS.md 精确版本集合；业务背景：归档清理仅精确匹配受管历史/当前未修改版本才允许自动删除，后续升级 v2 时可在此追加兼容；影响范围：isUnmodifiedManagedAgentsMd
+const MANAGED_AGENTS_MD_VERSIONS = new Set<string>([
+  MANAGED_AGENTS_MD_V1, // 注册 v1 受管模板全文
+]);
+
+/**
+ * 改动原因：构造当前版本的聚合根目录受管 AGENTS.md 文本。
+ * 业务背景：供创建工作区落盘与单测断言复用同一事实源，避免模板漂移。
+ * 影响范围：writeManagedAgentsFile 与测试校验。
+ */
+export function buildManagedAgentsMd(): string { // 导出受管 AGENTS.md 构造函数
+  return MANAGED_AGENTS_MD_V1; // 返回带单个尾换行的 v1 模板内容
+} // 结束 buildManagedAgentsMd
+
+/**
+ * 改动原因：判断给定 AGENTS.md 文本是否为未经用户修改的受管模板。
+ * 业务背景：归档前将 CRLF 归一化为 LF 后与受管版本集合精确比对，任何用户手改都会返回 false 从而保留现场。
+ * 影响范围：cleanupArchivedMultiRepo 与单测校验。
+ */
+export function isUnmodifiedManagedAgentsMd(content: string): boolean { // 导出受管内容未修改判定函数
+  const normalized = content.replace(/\r\n/g, "\n"); // 将 Windows CRLF 归一化为 LF 防止换行符差异误判
+  return MANAGED_AGENTS_MD_VERSIONS.has(normalized); // 精确匹配受管模板版本集合
+} // 结束 isUnmodifiedManagedAgentsMd
 
 /**
  * Provisioner 依赖的 Paseo 服务端 API 最小子集，兼容真实 `@getpaseo/client` 与单测 mock。
@@ -449,35 +501,55 @@ async function localBranchExists(repoRoot: string, branch: string): Promise<bool
 }
 
 /**
+ * 改动原因：抽出聚合根目录通用原子写文件函数，供 `.multi-repo.json` 与受管 `AGENTS.md` 共用。
+ * 业务背景：复用 T2 + T3 原子写安全基线（拒绝非物理目录/symlink 根、同目录 wx 0o644 临时文件 + fsync + close + rename 原子替换），避免跟随已有 symlink 向外部目标写入。
+ * 影响范围：writeMetaMirrorFile 与 writeManagedAgentsFile。
+ */
+async function writeRootFileAtomic(rootDir: string, filename: string, payload: string): Promise<string> { // 聚合根受管文件通用原子写入辅助函数
+  const rootStat = await fs.lstat(rootDir); // 检查聚合根目录本身状态（不跟随符号链接）
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) { // 拒绝符号链接或非目录根路径
+    throw new Error(`拒绝写入受管根文件 (${filename})：聚合工作区根目录不是合法物理目录 (${rootDir})`); // 抛出清晰中文安全错误
+  } // 结束根目录物理合法性检查
+
+  const targetPath = path.join(rootDir, filename); // 拼接最终目标文件路径
+  const tmpPrefix = filename.startsWith(".") ? filename : `.${filename}`; // 确保临时文件始终以点前缀隐藏
+  const tmpPath = path.join(rootDir, `${tmpPrefix}.tmp.${process.pid}.${crypto.randomUUID()}`); // 构造同目录唯一临时文件路径
+
+  try { // 独占创建临时文件、落盘同步后原子替换目标文件
+    const fh = await fs.open(tmpPath, "wx", 0o644); // 以 wx 独占模式与 0o644 权限创建临时文件
+    try { // 写入完整文本并刷盘，确保异常时也会关闭句柄
+      await fh.writeFile(payload, "utf8"); // 写入 UTF-8 文本内容
+      await fh.sync(); // 强制刷盘防止掉电/崩溃半写文件
+    } finally { // 无论写入是否失败均关闭文件句柄
+      await fh.close(); // 关闭临时文件描述符
+    } // 结束句柄内写操作
+    await fs.rename(tmpPath, targetPath); // 同目录原子替换目标文件（覆盖 symlink 本身而不跟随目标）
+    return targetPath; // 返回已写出的受管根文件绝对路径供调用方登记回滚清单
+  } catch (err) { // 任一步失败均清理临时文件并原样上抛异常
+    await fs.unlink(tmpPath).catch(() => {}); // 清理未完成临时文件
+    throw err; // 向上传播写入失败
+  } // 结束原子写流程
+} // 结束 writeRootFileAtomic
+
+/**
  * T2 + T3: 将 `.multi-repo.json` 镜像文件原子替换到聚合工作区根目录：
  * - 先校验 `rootDir` 自身不是符号链接；
  * - 使用同目录唯一临时文件 (`wx` 独占创建) 写完并关闭后再 `fs.rename` 原子替换；
  * - 若已有 `.multi-repo.json` 被篡改为 symlink，`rename` 直接覆盖链接本身，绝不跟随向外部目标写入。
  */
 export async function writeMetaMirrorFile(rootDir: string, meta: MultiRepoMeta): Promise<void> {
-  const rootStat = await fs.lstat(rootDir);
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new Error(`拒绝写入镜像：聚合工作区根目录不是合法物理目录 (${rootDir})`);
-  }
-
-  const mirrorPath = path.join(rootDir, MULTI_REPO_META_FILENAME);
-  const tmpPath = path.join(rootDir, `.multi-repo.json.tmp.${process.pid}.${crypto.randomUUID()}`);
-  const payload = `${JSON.stringify(meta, null, 2)}\n`;
-
-  try {
-    const fh = await fs.open(tmpPath, "wx", 0o644);
-    try {
-      await fh.writeFile(payload, "utf8");
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await fs.rename(tmpPath, mirrorPath);
-  } catch (err) {
-    await fs.unlink(tmpPath).catch(() => {});
-    throw err;
-  }
+  const payload = `${JSON.stringify(meta, null, 2)}\n`; // 序列化权威多仓元数据并保留末尾换行
+  await writeRootFileAtomic(rootDir, MULTI_REPO_META_FILENAME, payload); // 改动原因：复用通用原子写辅助函数；业务背景：消除与 AGENTS.md 写入的重复原子写代码；影响范围：writeMetaMirrorFile
 }
+
+/**
+ * 改动原因：将静态受管 `AGENTS.md` 原子写入聚合工作区根目录（绝不生成 `CLAUDE.md`）。
+ * 业务背景：方案 C 在创建多仓工作区时提供角色中立的根目录引导文档。
+ * 影响范围：createMultiRepoWorkspace。
+ */
+async function writeManagedAgentsFile(rootDir: string): Promise<string> { // 写入受管 AGENTS.md 文件并返回绝对路径
+  return writeRootFileAtomic(rootDir, MULTI_REPO_AGENTS_FILENAME, buildManagedAgentsMd()); // 复用原子写辅助函数落盘受管模板
+} // 结束 writeManagedAgentsFile
 
 async function pathExists(targetPath: string): Promise<boolean> {
   try {
@@ -703,7 +775,7 @@ async function rollbackWorktrees(
   attempts: ReadonlyArray<WorktreeAttempt>,
   rootDir: string,
   claimedRootDir: boolean,
-  wroteMirrorFile: boolean,
+  wroteRootFiles: ReadonlyArray<string>, // 改动原因：将单文件布尔标记升级为已写出的受管根文件绝对路径数组；业务背景：方案 C 需在回滚时一并清理 .multi-repo.json 与 AGENTS.md 并确保 rootDir 零残留；影响范围：createMultiRepoWorkspace 与 attachRepo 全部回滚调用点
 ): Promise<RollbackWorktreesResult> {
   const cleanupErrors: string[] = []; // P1-5：收集本次回滚期间全部失败步骤摘要，任一非空均禁止上层授予自动重试标记
   for (let i = attempts.length - 1; i >= 0; i--) {
@@ -780,27 +852,27 @@ async function rollbackWorktrees(
   }
 
   if (claimedRootDir) {
-    if (wroteMirrorFile) {
-      const mirrorPath = path.join(rootDir, MULTI_REPO_META_FILENAME);
-      let mirrorLstat: Awaited<ReturnType<typeof fs.lstat>> | null = null; // P1-5：记录镜像文件 lstat 结果且不再静默吞错
-      try { // 检查镜像文件状态
-        mirrorLstat = await lstatOrNull(mirrorPath); // 不跟随 symlink 检查文件状态
-      } catch (err) { // 非 ENOENT 异常计入回滚失败摘要
-        cleanupErrors.push(`回滚检查镜像文件状态失败 (${mirrorPath}): ${formatErrorMessage(err)}`); // 记录检查失败
+    for (const filePath of wroteRootFiles) { // 改动原因：逐一清理本次事务写出的全部受管根文件（.multi-repo.json 与 AGENTS.md）；业务背景：保证创建失败回滚后聚合根目录可安全 rmdir 零残留；影响范围：rollbackWorktrees
+      let fileLstat: Awaited<ReturnType<typeof fs.lstat>> | null = null; // 记录受管根文件当前 lstat 结果
+      try { // 核验目标文件状态，非 ENOENT 错误不可静默吞掉
+        fileLstat = await lstatOrNull(filePath); // 不跟随 symlink 查询文件状态
+      } catch (err) { // lstat 异常（如权限不足）必须计入 cleanupErrors（延续 P1-5 零静默吞错）
+        cleanupErrors.push(`回滚检查受管根文件状态失败 (${filePath}): ${formatErrorMessage(err)}`); // 记录检查失败摘要
+        continue; // 跳过当前条目继续回滚其余文件
       } // 结束 lstat 检查
-      if (mirrorLstat && !mirrorLstat.isSymbolicLink() && mirrorLstat.isFile()) { // 仅当确认是非符号链接常规文件时执行删除
-        try { // 删除本次事务写出的镜像文件并追踪失败
-          await fs.unlink(mirrorPath); // 移除镜像文件
-        } catch (err) { // 删除失败计入回滚失败摘要
-          cleanupErrors.push(`回滚删除镜像文件失败 (${mirrorPath}): ${formatErrorMessage(err)}`); // 记录删除失败
-        } // 结束删除
-      } else if (mirrorLstat) { // 若事务中该路径被篡改为符号链接或非常规文件则拒绝删除并记录回滚未完成
-        cleanupErrors.push(`回滚拒绝删除非常规镜像文件 (${mirrorPath})`); // 阻断误判回滚干净
-      } // 结束镜像文件清理分支
-    }
+      if (fileLstat && !fileLstat.isSymbolicLink() && fileLstat.isFile()) { // 仅当确认是非符号链接常规文件时才执行 unlink
+        try { // 删除本次事务写出的受管根文件并追踪异常
+          await fs.unlink(filePath); // 移除受管根文件
+        } catch (err) { // 删除受管根文件失败必须计入 cleanupErrors（延续 P1-5 零静默吞错）
+          cleanupErrors.push(`回滚删除受管根文件失败 (${filePath}): ${formatErrorMessage(err)}`); // 计入清理失败摘要
+        } // 结束文件删除
+      } else if (fileLstat) { // 若事务中该路径被篡改为符号链接或非常规文件，拒绝删除并记录回滚未完成
+        cleanupErrors.push(`回滚拒绝删除非常规受管根文件 (${filePath})`); // 阻断误判回滚干净
+      } // 结束常规文件校验分支
+    } // 结束受管根文件清理循环
     try { // 尝试移除独占认领的空聚合根目录
       await fs.rmdir(rootDir); // 移除空聚合目录
-    } catch (err) { // 聚合目录无法移除必须计入 cleanupErrors
+    } catch (err) { // 聚合目录无法移除（如权限受限或残留子目录）必须计入 cleanupErrors
       console.warn(`[paseo-multi-repo] 回滚清理聚合目录失败 (${rootDir}):`, err);
       cleanupErrors.push(`回滚清理聚合目录失败 (${rootDir}): ${formatErrorMessage(err)}`); // P1-5：记录聚合目录残留
     } // 结束聚合目录清理
@@ -831,6 +903,9 @@ export async function createMultiRepoWorkspace(
   const seenAliases = new Set<string>();
   for (const repo of input.repos) {
     const key = repo.alias.trim().toLowerCase();
+    if (RESERVED_ROOT_FILENAMES.has(key)) { // 改动原因：拦截命中聚合根保留文件名的子仓别名（大小写不敏感）；业务背景：防止子仓 worktree 目录与 .multi-repo.json 或 AGENTS.md 冲突；影响范围：createMultiRepoWorkspace
+      throw new Error(`子仓别名与多仓工作区保留文件冲突: ${repo.alias}`); // 抛出清晰中文冲突错误
+    } // 结束保留文件名拦截
     if (seenAliases.has(key)) {
       throw new Error(`子仓别名重复（忽略大小写）: ${repo.alias}`);
     }
@@ -867,7 +942,7 @@ export async function createMultiRepoWorkspace(
   const claimedRootDir = true;
   const attempts: WorktreeAttempt[] = [];
   const bindings: RepoBinding[] = [];
-  let wroteMirrorFile = false;
+  const wroteRootFiles: string[] = []; // 改动原因：用路径数组精确追踪本次事务写出的受管根文件清单；业务背景：支持 .multi-repo.json 与 AGENTS.md 联合回滚零残留；影响范围：createMultiRepoWorkspace
 
   try {
     for (const item of preparedRepos) {
@@ -896,7 +971,10 @@ export async function createMultiRepoWorkspace(
     });
 
     await writeMetaMirrorFile(rootDir, meta);
-    wroteMirrorFile = true;
+    wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME)); // 改动原因：登记已落盘的 .multi-repo.json 绝对路径；业务背景：确保后续失败时由 rollbackWorktrees 精确清理；影响范围：createMultiRepoWorkspace 回滚
+
+    const agentsPath = await writeManagedAgentsFile(rootDir); // 改动原因：在 paseo.workspaces.create 之前原子写入根目录受管 AGENTS.md（严禁生成 CLAUDE.md）；业务背景：方案 C 让进入聚合根目录的 Agent 立即可见跨仓引导规则；影响范围：createMultiRepoWorkspace
+    wroteRootFiles.push(agentsPath); // 改动原因：登记已落盘的 AGENTS.md 绝对路径；业务背景：确保 workspaces.create 失败时连同镜像一起回滚清除；影响范围：createMultiRepoWorkspace 回滚
 
     const createOptions: PaseoWorkspaceCreateOptions = {
       title: input.title,
@@ -941,7 +1019,7 @@ export async function createMultiRepoWorkspace(
       meta,
     };
   } catch (err) {
-    const rollbackResult = await rollbackWorktrees(attempts, rootDir, claimedRootDir, wroteMirrorFile); // P1-5：追踪本次逆序回滚是否零失败
+    const rollbackResult = await rollbackWorktrees(attempts, rootDir, claimedRootDir, wroteRootFiles); // 改动原因：传入已写出的全部受管根文件清单；业务背景：延续 P1-5 零静默吞错并确保 .multi-repo.json 与 AGENTS.md 均被回滚清理；影响范围：createMultiRepoWorkspace 错误回滚
     if (!rollbackResult.clean) { // P1-5：回滚存在任何清理失败时抛出不可重试错误（绝不含 [SLUG_CONFLICT]/[BRANCH_CONFLICT]）
       const rawOriginal = formatErrorMessage(err).trim(); // 提取原始异常文本用于拼装完整排障上下文
       const cleanupSummary = rollbackResult.errors.slice(0, 3).join("; "); // 汇总前 3 条清理失败原因供排障
@@ -1265,8 +1343,13 @@ export async function attachRepo(
     const { handle, meta } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId);
     await verifyWorkspaceOwnership(handle, meta, opts.baseDir);
 
+    const normalizedAlias = spec.alias.trim().toLowerCase(); // 改动原因：归一化待追加子仓别名用于保留名与重名校验；业务背景：在大小写不敏感文件系统下防止与 .multi-repo.json 或 AGENTS.md 撞名；影响范围：attachRepo
+    if (RESERVED_ROOT_FILENAMES.has(normalizedAlias)) { // 改动原因：拦截命中保留根文件名的追加子仓别名；业务背景：防止运行期追加子仓覆盖受管根文件；影响范围：attachRepo
+      throw new Error(`子仓别名与多仓工作区保留文件冲突: ${spec.alias}`); // 抛出清晰中文冲突错误
+    } // 结束保留别名拦截
+
     const duplicateAlias = meta.repos.some(
-      (item) => item.alias.toLowerCase() === spec.alias.toLowerCase(),
+      (item) => item.alias.toLowerCase() === normalizedAlias, // 复用已归一化的别名进行重名校验
     );
     if (duplicateAlias) {
       throw new Error(`工作区已存在别名 "${spec.alias}"`);
@@ -1281,7 +1364,7 @@ export async function attachRepo(
         attempts.push(attempt);
       });
     } catch (err) {
-      await rollbackWorktrees(attempts, meta.rootDir, false, false);
+      await rollbackWorktrees(attempts, meta.rootDir, false, []); // 改动原因：对齐 rollbackWorktrees 新签名传入空根文件数组；业务背景：attachRepo 未创建或改写受管根文件；影响范围：attachRepo 失败回滚
       throw err;
     }
 
@@ -1316,7 +1399,7 @@ export async function attachRepo(
           );
         }
       }
-      await rollbackWorktrees(attempts, meta.rootDir, false, false);
+      await rollbackWorktrees(attempts, meta.rootDir, false, []); // 改动原因：对齐 rollbackWorktrees 新签名传入空根文件数组；业务背景：attachRepo 补偿回滚不得误删已有受管根文件；影响范围：attachRepo 失败补偿
       await writeMetaMirrorFile(meta.rootDir, meta).catch(() => {});
       throw err;
     }
@@ -1652,6 +1735,34 @@ export async function cleanupArchivedMultiRepo(
         if (mirrorLstat) {
           await fs.unlink(mirrorPath).catch(() => {});
         }
+        // 改动原因：归档清理对根目录受管 AGENTS.md 执行三道门禁（绝不使用 rm -rf）；业务背景：未修改受管文件可随空目录自动清理，用户手改/symlink/超限/读取失败均保留文件与根目录；影响范围：cleanupArchivedMultiRepo
+        const agentsPath = path.join(meta.rootDir, MULTI_REPO_AGENTS_FILENAME); // 拼接受管 AGENTS.md 路径
+        let agentsLstat: Awaited<ReturnType<typeof fs.lstat>> | null = null; // 暂存 AGENTS.md 的 lstat 状态
+        let agentsLstatFailed = false; // 标记 lstat 是否因非 ENOENT 异常失败
+        try { // 门禁 1：通过 lstatOrNull 检查 AGENTS.md 是否存在（兼容历史旧目录或用户已删除）
+          agentsLstat = await lstatOrNull(agentsPath); // 不跟随符号链接读取文件元信息
+        } catch (err) { // 无法核验文件状态时 fail-safe 保留现场
+          agentsLstatFailed = true; // 标记检查失败以跳过删除
+          console.warn("[paseo-multi-repo] 归档检查 AGENTS.md 状态失败，保留文件:", agentsPath, err); // 输出告警日志
+        } // 结束门禁 1
+        if (!agentsLstatFailed && agentsLstat) { // 仅当文件存在且状态可读取时进入门禁 2 与门禁 3
+          if (agentsLstat.isSymbolicLink() || !agentsLstat.isFile() || agentsLstat.size > MANAGED_AGENTS_MAX_BYTES) { // 门禁 2：拦截符号链接、非常规文件或体积超过 16KB 的文件
+            console.warn("[paseo-multi-repo] AGENTS.md 非受管常规文件或体积超限，跳过删除并保留根目录:", agentsPath); // 告警并保留文件，绝不跟随或删除 symlink
+          } else { // 通过门禁 2 后进入门禁 3 内容精确匹配校验
+            try { // 门禁 3：读取文件内容并精确比对受管版本集合
+              const content = await fs.readFile(agentsPath, "utf8"); // 读取受管候选文件文本
+              if (isUnmodifiedManagedAgentsMd(content)) { // 仅当内容精确匹配未修改受管模板时才允许 unlink
+                await fs.unlink(agentsPath).catch((err) => { // 删除未修改受管 AGENTS.md，失败时告警并交由 rmdir 保留目录
+                  console.warn("[paseo-multi-repo] 归档删除未修改受管 AGENTS.md 失败，保留文件:", agentsPath, err); // 输出告警日志
+                }); // 结束未修改受管文件删除
+              } else { // 用户已手动修改 AGENTS.md 时安全保留文件与根目录
+                console.warn("[paseo-multi-repo] 检测到用户已修改 AGENTS.md，跳过删除并保留根目录:", agentsPath); // 输出告警日志
+              } // 结束内容匹配分支
+            } catch (err) { // 读取失败时 fail-safe 保留文件与根目录
+              console.warn("[paseo-multi-repo] 归档读取 AGENTS.md 失败，跳过删除并保留根目录:", agentsPath, err); // 输出告警日志
+            } // 结束门禁 3
+          } // 结束门禁 2 分支
+        } // 结束 AGENTS.md 三道门禁处理
         try {
           await fs.rmdir(meta.rootDir);
           removedRootDir = true;

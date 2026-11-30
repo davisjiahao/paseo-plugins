@@ -9,11 +9,14 @@ import { runGit } from "../server/git-exec";
 import { executeCreateWorkspaceSubmission } from "../client/wizard/create-workspace-model"; // P1-5：联调客户端提交编排器验证回滚不完整时绝不自动重试
 import { isRetryableSlugOrBranchConflictError } from "../client/wizard/repo-utils"; // P1-5：校验客户端错误可重试契约
 import {
+  MULTI_REPO_AGENTS_FILENAME, // 改动原因：导入根目录受管引导文件名常量；业务背景：校验方案 C 受管 AGENTS.md 文件名与归档清理行为；影响范围：provisioner.test.ts
   MULTI_REPO_META_FILENAME,
   attachRepo,
+  buildManagedAgentsMd, // 改动原因：导入受管 AGENTS.md 静态模板构造函数；业务背景：验证生成内容精确匹配受管版本；影响范围：provisioner.test.ts
   cleanupArchivedMultiRepo,
   createMultiRepoWorkspace,
   detachRepo,
+  isUnmodifiedManagedAgentsMd, // 改动原因：导入受管 AGENTS.md 未修改校验函数；业务背景：验证 CRLF 归一化与修改检测；影响范围：provisioner.test.ts
   listBranches,
   listMultiRepoWorkspaces,
   preArchiveCheck,
@@ -1157,4 +1160,212 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal(res.retryCount, 0); // 重试次数为 0
     assert.equal(res.ok, false); // 向导必须返回失败
   }); // 结束 CR R2 P1-5 分支前移保留回归测试
+
+  // 改动原因：新增多仓规则引导（方案 C）TDD 用例 19；业务背景：验证创建工作区时生成角色中立的受管 AGENTS.md、绝不生成 CLAUDE.md、不污染子仓 git status、拦截保留别名且 attach/detach 不覆写 AGENTS.md；影响范围：server/provisioner.ts
+  await t.test("19. 根目录受管 AGENTS.md 生成、不生成 CLAUDE.md、保留别名拒绝与 attach/detach 不重写", async () => {
+    assert.equal(MULTI_REPO_AGENTS_FILENAME, "AGENTS.md"); // 断言受管引导文件名常量固定为 AGENTS.md
+
+    const guideMock = createMockPaseoApi(); // 构造隔离的 Paseo API 替身
+    const created = await createMultiRepoWorkspace(guideMock.api, settings, {
+      title: "受管AGENTS引导测试", // 工作区标题
+      slug: "agents-guide-create", // 工作区 slug
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/agents-guide-a" }, // 子仓 A
+        { projectId: "proj-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/agents-guide-b" }, // 子仓 B
+      ], // 双仓配置
+    }); // 创建多仓工作区
+
+    const agentsPath = path.join(created.meta.rootDir, MULTI_REPO_AGENTS_FILENAME); // 聚合根目录 AGENTS.md 绝对路径
+    const claudePath = path.join(created.meta.rootDir, "CLAUDE.md"); // 聚合根目录 CLAUDE.md 路径（严禁生成）
+    const agentsContent = await fs.readFile(agentsPath, "utf8"); // 读取生成的 AGENTS.md 全文
+
+    assert.equal(agentsContent, buildManagedAgentsMd()); // 断言落盘内容与受管模板逐字一致且末尾含单个换行
+    assert.equal(agentsContent.endsWith("\n") && !agentsContent.endsWith("\n\n"), true); // 断言文件末尾恰好保留单个 \n
+    assert.equal(agentsContent.includes("<!-- paseo-multi-repo:managed v1 -->"), true); // 断言包含受管版本标识注释
+    assert.equal(agentsContent.includes("multi_repo_spawn_service_agent"), false); // 断言角色中立，不含 Lead 专属派发指令
+    assert.equal(agentsContent.includes("[Multi-Repo Lead]"), false); // 断言不含 Lead 专属角色头
+    assert.equal(isUnmodifiedManagedAgentsMd(agentsContent), true); // 断言原版 LF 内容匹配受管版本
+    assert.equal(isUnmodifiedManagedAgentsMd(agentsContent.replace(/\n/g, "\r\n")), true); // 断言 CRLF 归一化后仍匹配受管版本
+    assert.equal(isUnmodifiedManagedAgentsMd(`${agentsContent}\n用户补充规范\n`), false); // 断言用户修改后判定为非受管原版
+    await assert.rejects(() => fs.access(claudePath)); // 断言聚合根目录绝不生成 CLAUDE.md
+
+    for (const repo of created.meta.repos) { // 逐一校验各子仓 git status 干净
+      const statusOut = await runGit(repo.worktreePath, ["status", "--porcelain"]); // 查询子仓工作树状态
+      assert.equal(statusOut.trim(), "", `子仓 ${repo.alias} 不应被聚合根 AGENTS.md 污染`); // 断言零污染
+    } // 结束子仓状态校验
+
+    // 改动原因：校验 createMultiRepoWorkspace 拦截保留根文件名别名（大小写不敏感）；业务背景：防止子仓目录名与 .multi-repo.json / AGENTS.md 冲突；影响范围：createMultiRepoWorkspace
+    for (const reservedAlias of ["AGENTS.md", "agents.md"]) { // 遍历大小写变体
+      await assert.rejects(
+        () =>
+          createMultiRepoWorkspace(guideMock.api, settings, {
+            title: `保留别名拒绝-${reservedAlias}`, // 标题
+            slug: `reserved-create-${reservedAlias.replace(/[^a-z0-9]/gi, "").toLowerCase()}`, // 唯一 slug
+            repos: [
+              { projectId: "proj-c", repoRoot: repoC, alias: reservedAlias, baseBranch: "main", branch: `feat/res-${reservedAlias}` }, // 命中保留名的子仓
+            ], // 单仓配置
+          }),
+        /保留文件冲突/, // 断言抛出清晰中文保留文件冲突错误
+      ); // 结束断言
+    } // 结束 AGENTS.md 保留名循环
+    await assert.rejects( // 断言 .multi-repo.json 同样在创建时被拒绝
+      () =>
+        createMultiRepoWorkspace(guideMock.api, settings, {
+          title: "保留别名拒绝-meta", // 标题
+          slug: "reserved-create-meta", // slug
+          repos: [
+            { projectId: "proj-c", repoRoot: repoC, alias: ".multi-repo.json", baseBranch: "main", branch: "feat/res-meta" }, // 命中保留元数据文件名
+          ], // 单仓配置
+        }),
+    ); // 结束 .multi-repo.json 拒绝断言
+
+    // 改动原因：校验 attachRepo 同样拦截保留根文件名别名；业务背景：防止运行期追加子仓撞名覆盖根文件；影响范围：attachRepo
+    for (const reservedAlias of ["AGENTS.md", "agents.md"]) { // 遍历大小写变体
+      await assert.rejects(
+        () =>
+          attachRepo(guideMock.api, {
+            workspaceId: created.workspaceId, // 目标工作区 ID
+            repo: { projectId: "proj-d", repoRoot: repoD, alias: reservedAlias, baseBranch: "main", branch: `feat/attach-res-${reservedAlias}` }, // 命中保留别名
+          }),
+        /保留文件冲突/, // 断言抛出保留文件冲突错误
+      ); // 结束断言
+    } // 结束 attachRepo AGENTS.md 保留名循环
+    await assert.rejects( // 断言 attachRepo 同样拒绝 .multi-repo.json
+      () =>
+        attachRepo(guideMock.api, {
+          workspaceId: created.workspaceId, // 目标工作区 ID
+          repo: { projectId: "proj-d", repoRoot: repoD, alias: ".multi-repo.json", baseBranch: "main", branch: "feat/attach-res-meta" }, // 命中保留元数据文件名
+        }),
+    ); // 结束 attachRepo .multi-repo.json 拒绝断言
+
+    // 改动原因：验证 attachRepo 与 detachRepo 不重写 AGENTS.md；业务背景：保证静态模板生成后由用户自由维护，运行期拓扑变更不覆盖用户内容；影响范围：attachRepo / detachRepo
+    const customAgentsContent = `${agentsContent}\n<!-- custom user note -->\n`; // 写入用户自定义补充内容
+    await fs.writeFile(agentsPath, customAgentsContent, "utf8"); // 模拟用户编辑 AGENTS.md
+    const attachedD = await attachRepo(guideMock.api, {
+      workspaceId: created.workspaceId, // 目标工作区
+      repo: { projectId: "proj-d", repoRoot: repoD, alias: "svc-d", baseBranch: "main", branch: "feat/agents-guide-d" }, // 追加合法子仓
+    }); // 执行 attachRepo
+    assert.equal(await fs.readFile(agentsPath, "utf8"), customAgentsContent); // 断言 attachRepo 未重写 AGENTS.md
+    await detachRepo(guideMock.api, { workspaceId: created.workspaceId, repoId: attachedD.added.id, force: true }); // 执行 detachRepo
+    assert.equal(await fs.readFile(agentsPath, "utf8"), customAgentsContent); // 断言 detachRepo 未重写 AGENTS.md
+
+    // 恢复原版内容以便干净归档清理本次测试工作区
+    await fs.writeFile(agentsPath, agentsContent, "utf8"); // 恢复未修改原版受管模板
+    const cleaned = await cleanupArchivedMultiRepo({
+      id: created.workspaceId, // 工作区 ID
+      cwd: created.meta.rootDir, // 根目录
+      metadata: guideMock.store.get(created.workspaceId)!.metadata, // 最新元数据
+    }); // 归档清理
+    assert.equal(cleaned.removedRootDir, true); // 断言测试工作区清理干净
+  }); // 结束用例 19
+
+  // 改动原因：新增多仓规则引导（方案 C）TDD 用例 20；业务背景：验证写完 .multi-repo.json 与 AGENTS.md 后若 paseo.workspaces.create 失败，回滚必须清空全部受管根文件并移除空 rootDir；影响范围：createMultiRepoWorkspace / rollbackWorktrees
+  await t.test("20. 创建失败回滚：paseo.workspaces.create 失败时 .multi-repo.json 与 AGENTS.md 均被清理且 rootDir 零残留", async () => {
+    const failMock = createMockPaseoApi({ failOnCreate: new Error("daemon create failed after agents.md") }); // 注入创建工作区失败故障
+    const slug = "agents-rollback-zero-residue"; // 测试 slug
+    const expectedRootDir = path.join(workspaceBaseDir, slug); // 预期聚合根目录路径
+
+    await assert.rejects(
+      () =>
+        createMultiRepoWorkspace(failMock.api, settings, {
+          title: "受管根文件回滚测试", // 标题
+          slug, // slug
+          repos: [
+            { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/agents-rb-a" }, // 子仓 A
+          ], // 单仓配置
+        }),
+      /daemon create failed after agents\.md/, // 断言上抛原始创建失败错误
+    ); // 结束失败断言
+
+    await assert.rejects(() => fs.access(path.join(expectedRootDir, MULTI_REPO_META_FILENAME))); // 断言 .multi-repo.json 已被清理
+    await assert.rejects(() => fs.access(path.join(expectedRootDir, MULTI_REPO_AGENTS_FILENAME))); // 断言 AGENTS.md 已被清理
+    await assert.rejects(() => fs.access(expectedRootDir)); // 断言聚合根目录被彻底删除零残留
+    assert.equal((await runGit(repoA, ["worktree", "list", "--porcelain"])).includes(slug), false); // 断言子仓 worktree 注册零残留
+    assert.equal((await runGit(repoA, ["branch", "--list", "feat/agents-rb-a"])).trim(), ""); // 断言新建分支已回滚删除
+  }); // 结束用例 20
+
+  // 改动原因：新增多仓规则引导（方案 C）TDD 用例 21；业务背景：验证归档清理针对 AGENTS.md 的四类安全场景（未修改删空/用户修改保留/symlink 绝不删外部目标/历史旧目录无 AGENTS.md 删空）；影响范围：cleanupArchivedMultiRepo
+  await t.test("21. 归档清理 AGENTS.md 安全矩阵：未修改删空、用户修改保留、symlink 保护外部文件、历史旧目录无 AGENTS.md 正常删空", async () => {
+    // 21a. 未修改 AGENTS.md：自动 unlink 并删空 rootDir
+    const mockUnmodified = createMockPaseoApi(); // 隔离 mock
+    const wsUnmodified = await createMultiRepoWorkspace(mockUnmodified.api, settings, {
+      title: "归档未修改AGENTS", // 标题
+      slug: "archive-agents-unmodified", // slug
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/arch-ag-unmod" }, // 子仓 A
+      ], // 单仓配置
+    }); // 创建工作区
+    const resUnmodified = await cleanupArchivedMultiRepo({
+      id: wsUnmodified.workspaceId, // 工作区 ID
+      cwd: wsUnmodified.meta.rootDir, // 根目录
+      metadata: { multiRepo: wsUnmodified.meta }, // 元数据
+    }); // 执行归档清理
+    assert.equal(resUnmodified.keptDirtyRepos.length, 0); // 断言无脏仓保留
+    assert.equal(resUnmodified.removedRootDir, true); // 断言未修改受管 AGENTS.md 已被删除且空根目录已移除
+    await assert.rejects(() => fs.access(wsUnmodified.meta.rootDir)); // 断言根目录物理不存在
+
+    // 21b. 用户修改过 AGENTS.md：保留用户修改内容与根目录
+    const mockModified = createMockPaseoApi(); // 隔离 mock
+    const wsModified = await createMultiRepoWorkspace(mockModified.api, settings, {
+      title: "归档用户修改AGENTS", // 标题
+      slug: "archive-agents-modified", // slug
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/arch-ag-mod" }, // 子仓 A
+      ], // 单仓配置
+    }); // 创建工作区
+    const modifiedAgentsPath = path.join(wsModified.meta.rootDir, MULTI_REPO_AGENTS_FILENAME); // AGENTS.md 路径
+    const editedContent = `${await fs.readFile(modifiedAgentsPath, "utf8")}\n## 团队补充约束\n请保留本文件。\n`; // 模拟用户手改
+    await fs.writeFile(modifiedAgentsPath, editedContent, "utf8"); // 写入用户修改版本
+    const resModified = await cleanupArchivedMultiRepo({
+      id: wsModified.workspaceId, // 工作区 ID
+      cwd: wsModified.meta.rootDir, // 根目录
+      metadata: { multiRepo: wsModified.meta }, // 元数据
+    }); // 执行归档清理
+    assert.equal(resModified.keptDirtyRepos.length, 0); // 断言干净子仓已正常移除
+    assert.equal(resModified.removedRootDir, false); // 断言因保留用户修改的 AGENTS.md 而保留根目录
+    assert.equal(await fs.readFile(modifiedAgentsPath, "utf8"), editedContent); // 断言用户修改内容完整保留
+
+    // 21c. AGENTS.md 被替换为 symlink 指向外部文件：绝不删除外部目标文件并保留根目录
+    const mockSymlink = createMockPaseoApi(); // 隔离 mock
+    const wsSymlink = await createMultiRepoWorkspace(mockSymlink.api, settings, {
+      title: "归档symlink-AGENTS", // 标题
+      slug: "archive-agents-symlink", // slug
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/arch-ag-sym" }, // 子仓 A
+      ], // 单仓配置
+    }); // 创建工作区
+    const externalAgentsTarget = path.join(sandbox, "outside-agents-target.md"); // 沙箱内但在工作区外的敏感目标文件
+    await fs.writeFile(externalAgentsTarget, buildManagedAgentsMd(), "utf8"); // 即使外部文件内容与模板一致也绝不可被删除
+    const symlinkAgentsPath = path.join(wsSymlink.meta.rootDir, MULTI_REPO_AGENTS_FILENAME); // 根目录 AGENTS.md 路径
+    await fs.unlink(symlinkAgentsPath); // 移除原始常规文件
+    await fs.symlink(externalAgentsTarget, symlinkAgentsPath); // 替换为指向外部文件的符号链接
+    const resSymlink = await cleanupArchivedMultiRepo({
+      id: wsSymlink.workspaceId, // 工作区 ID
+      cwd: wsSymlink.meta.rootDir, // 根目录
+      metadata: { multiRepo: wsSymlink.meta }, // 元数据
+    }); // 执行归档清理
+    assert.equal(resSymlink.keptDirtyRepos.length, 0); // 断言干净子仓已移除
+    assert.equal(resSymlink.removedRootDir, false); // 断言遇到 symlink 保留根目录
+    assert.equal((await fs.lstat(symlinkAgentsPath)).isSymbolicLink(), true); // 断言符号链接本身未被 unlink
+    assert.equal(await fs.readFile(externalAgentsTarget, "utf8"), buildManagedAgentsMd()); // 断言外部目标文件完好无损
+
+    // 21d. 历史旧目录无 AGENTS.md：正常删空根目录
+    const mockLegacy = createMockPaseoApi(); // 隔离 mock
+    const wsLegacy = await createMultiRepoWorkspace(mockLegacy.api, settings, {
+      title: "归档历史旧目录无AGENTS", // 标题
+      slug: "archive-agents-legacy", // slug
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/arch-ag-legacy" }, // 子仓 A
+      ], // 单仓配置
+    }); // 创建工作区
+    await fs.unlink(path.join(wsLegacy.meta.rootDir, MULTI_REPO_AGENTS_FILENAME)); // 删除 AGENTS.md 模拟历史旧目录
+    const resLegacy = await cleanupArchivedMultiRepo({
+      id: wsLegacy.workspaceId, // 工作区 ID
+      cwd: wsLegacy.meta.rootDir, // 根目录
+      metadata: { multiRepo: wsLegacy.meta }, // 元数据
+    }); // 执行归档清理
+    assert.equal(resLegacy.keptDirtyRepos.length, 0); // 断言子仓正常清理
+    assert.equal(resLegacy.removedRootDir, true); // 断言无 AGENTS.md 的历史旧目录仍正常删空
+    await assert.rejects(() => fs.access(wsLegacy.meta.rootDir)); // 断言根目录物理不存在
+  }); // 结束用例 21
 });

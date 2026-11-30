@@ -266,6 +266,7 @@ function buildLeadInstruction(meta: MultiRepoMeta): string {
     "协同规范：",
     "1. 跨服务需求应先在本层对齐接口契约（DTO/API/事件结构），再使用 `multi_repo_spawn_service_agent` 按 `repoAlias` 派发隔离的子仓 Service Worker 执行具体代码改动与单仓自测；",
     "2. 可通过 `multi_repo_list`、`multi_repo_git_status` 与 `multi_repo_open_terminal` 查看各子仓拓扑、实时 Git 变更或在指定子仓打开终端。",
+    "3. 规则隔离：由于当前进程 cwd 位于聚合根目录，宿主不会自动加载各子仓规则；调研子仓或派发 Service Worker 时，必须先读取并要求遵循目标子仓的 `AGENTS.md`、`CLAUDE.md`（若存在）及待操作子目录局部规则，严禁以父目录或其他兄弟仓规则替代。", // 改动原因：方案 C 补强 Lead 规则隔离提示；业务背景：多仓聚合根 cwd 下宿主不会自动加载各子仓规则，需提醒 Lead 调研与派发时显式读取目标子仓规范；影响范围：buildLeadInstruction 纯同步输出
   ].join("\n");
 }
 
@@ -281,6 +282,7 @@ function buildWorkerInstruction(meta: MultiRepoMeta, target: RepoBinding): strin
   return [
     `[Multi-Repo Worker: ${target.alias}] 当前会话角色为多仓工作区子仓 "${target.alias}" 的 Service Worker。`,
     `允许写入范围严格限定在目标子仓绝对路径: ${target.worktreePath}（branch=${target.branch}, baseBranch=${target.baseBranch}；即使进程 cwd 位于聚合父目录，一切文件编辑与构建测试命令也必须显式定位到 ${target.worktreePath}）。`,
+    `开发前必读规则：即使进程 cwd 位于聚合父目录，在分析或修改代码前也必须先检查并读取 \`${target.worktreePath}/AGENTS.md\`、\`${target.worktreePath}/CLAUDE.md\`（两者并存时全部读取）及待操作子目录的局部规则文件，全程严格遵循该仓规范，不得以父目录或其他兄弟仓规则替代。`, // 改动原因：方案 C 补强 Worker 目标子仓必读规则绝对路径提示；业务背景：聚合根 cwd 覆写场景下需显式指向目标子仓 AGENTS.md/CLAUDE.md 并严禁跨仓规则混用；影响范围：buildWorkerInstruction 纯同步输出
     "兄弟仓清单（兄弟仓仅作接口/契约只读参照，严禁修改其文件，严禁二次派发子 Agent）：",
     ...siblingLines,
   ].join("\n");
