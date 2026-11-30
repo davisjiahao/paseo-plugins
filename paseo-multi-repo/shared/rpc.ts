@@ -4,6 +4,8 @@ import {
   AttachRepoInputSchema,
   AttachRepoOutputSchema,
   BranchListSchema,
+  BrowseDirectoryInputSchema, // 引入目录浏览入参 Schema（CONTRACT-MRW001-01）
+  BrowseDirectoryOutputSchema, // 引入目录浏览出参 Schema（CONTRACT-MRW001-01）
   CreateWorkspaceInputSchema,
   CreateWorkspaceOutputSchema,
   DetachRepoInputSchema,
@@ -13,6 +15,10 @@ import {
   ListMultiRepoWorkspacesInputSchema,
   ListMultiRepoWorkspacesOutputSchema,
   PreArchiveCheckSchema,
+  ProbeGitRepoInputSchema, // 引入 Git 探测入参 Schema（CONTRACT-MRW001-02）
+  ProbeGitRepoOutputSchema, // 引入 Git 探测出参 Schema（CONTRACT-MRW001-02）
+  RegisterProjectInputSchema, // 引入项目注册入参 Schema（CONTRACT-MRW001-03）
+  RegisterProjectOutputSchema, // 引入项目注册出参 Schema（CONTRACT-MRW001-03）
   RepoChangesSchema,
   WorkspaceSummarySchema,
 } from "./schema";
@@ -119,6 +125,33 @@ export const resolveGitProjectsRpc = defineRpc({
     projects: z.record(z.string(), GitProjectInfoSchema.nullable()), // 非 git 目录或探测失败返回 null
   }),
 });
+
+/**
+ * 浏览目标主机本地目录并返回快捷根目录与 Git 仓标记的独立只读 RPC（DEC-MRW001-01，不改动 multiRepoContracts 既有 10 项）。
+ */
+export const browseDirectoryRpc = defineRpc({ // 声明目录浏览 RPC 契约，供 AddProjectModal 复用
+  name: "multi_repo.browse_directory", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: BrowseDirectoryInputSchema, // 绑定目录浏览入参 Schema
+  output: BrowseDirectoryOutputSchema, // 绑定目录浏览出参 Schema
+}); // 结束 browseDirectoryRpc 定义
+
+/**
+ * 探测目标主机本地路径是否为合法 Git 仓、子目录及是否已注册的独立只读 RPC（DEC-MRW001-01）。
+ */
+export const probeGitRepoRpc = defineRpc({ // 声明 Git 仓库探测 RPC 契约，供 AddProjectModal 防抖实时校验
+  name: "multi_repo.probe_git_repo", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: ProbeGitRepoInputSchema, // 绑定探测入参 Schema
+  output: ProbeGitRepoOutputSchema, // 绑定探测出参 Schema
+}); // 结束 probeGitRepoRpc 定义
+
+/**
+ * 将本地 Git 仓库以 Fail-Closed 校验并幂等注册至当前 Paseo 实例的独立 RPC（DEC-MRW001-01）。
+ */
+export const registerProjectRpc = defineRpc({ // 声明项目注册 RPC 契约，供向导/追加仓库/仓库组三处入口复用
+  name: "multi_repo.register_project", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: RegisterProjectInputSchema, // 绑定注册入参 Schema
+  output: RegisterProjectOutputSchema, // 绑定注册出参 Schema
+}); // 结束 registerProjectRpc 定义
 
 /**
  * 一期聚合导出契约集合，保持既有 10 个核心多仓契约；新增辅助只读 RPC（如 `resolveGitProjectsRpc`）按独立具名导出使用。

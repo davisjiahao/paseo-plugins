@@ -302,7 +302,7 @@ export async function listBranches(repoRootInput: string): Promise<BranchList> {
 
   const [localRaw, remoteRaw, worktreeRaw, originHeadRaw, currentHeadRaw] = await Promise.all([
     runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).catch(() => ""),
-    runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/remotes"]).catch(() => ""),
+    runGit(repoRoot, ["for-each-ref", "--format=%(refname)%09%(refname:short)%09%(symref)", "refs/remotes"]).catch(() => ""), // 携带完整 refname 与 symref，用于精准剔除 refs/remotes/<remote>/HEAD（其 short 名为裸 origin）
     runGit(repoRoot, ["worktree", "list", "--porcelain"]),
     runGit(repoRoot, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).catch(() => ""),
     runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ""),
@@ -313,10 +313,23 @@ export async function listBranches(repoRootInput: string): Promise<BranchList> {
     .map((line) => line.trim())
     .filter(Boolean);
 
-  const remoteBranches = remoteRaw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((name) => Boolean(name) && !name.endsWith("/HEAD"));
+  const remoteBranches = Array.from( // 去重并严格剔除 remote HEAD 符号引用（如 refs/remotes/origin/HEAD 的短名 origin）
+    new Set( // 避免同名远端分支重复
+      remoteRaw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => { // 解析 tab 分隔的 fullRef / shortName / symref
+          const [fullRef = "", shortName = "", symref = ""] = line.split("\t"); // 拆分三个字段
+          if (symref.trim()) return ""; // 符号引用（例如 origin/HEAD -> refs/remotes/origin/main）不是真实分支
+          if (fullRef.endsWith("/HEAD") || shortName.endsWith("/HEAD")) return ""; // 过滤显式 HEAD 结尾项
+          const normalized = shortName.trim(); // 规范化短名称
+          if (!normalized || !normalized.includes("/")) return ""; // 过滤裸远端名（如 origin），合法远端分支必为 <remote>/<branch>
+          return normalized; // 保留真实远端分支
+        })
+        .filter(Boolean), // 清除被过滤的空项
+    ),
+  );
 
   const occupiedByWorktrees = parseWorktreePorcelain(worktreeRaw);
 
@@ -604,6 +617,23 @@ interface WorktreeAttempt {
 }
 
 /**
+ * P1-5：内部专用分支占用异常类，避免在尚未确认回滚清理零失败前提前打上 `[BRANCH_CONFLICT]` 可重试标记。
+ * 业务背景：多仓第二仓冲突时若第一仓回滚失败，必须改抛不可重试的 `[ROLLBACK_INCOMPLETE]` 错误，杜绝客户端自动换名重试后遗留孤儿 worktree/分支。
+ * 影响范围：`createSingleWorktree` 与 `createMultiRepoWorkspace` 回滚错误裁定。
+ */
+class BranchConflictError extends Error { // 定义内部结构化分支占用异常
+  readonly branch: string; // 被占用的目标分支名
+  readonly existingHolder: string; // 当前占用该分支的 worktree 路径
+
+  constructor(branch: string, existingHolder: string) { // 保留原有中文错误文案兼容既有断言
+    super(`分支 "${branch}" 已被现有 worktree 占用 (${existingHolder})`); // 构造原始中文报错信息
+    this.name = "BranchConflictError"; // 标记异常名称
+    this.branch = branch; // 记录分支名
+    this.existingHolder = existingHolder; // 记录占用路径
+  } // 结束构造函数
+} // 结束分支占用异常类定义
+
+/**
  * S2: 在主仓库下为子仓挂载 worktree，并在调用 `git worktree add` 前记录尝试项与基准提交 SHA，
  * 以便 `post-checkout` 失败或后续仓失败时能完整清理失败仓自身与新建分支。
  */
@@ -622,7 +652,8 @@ async function createSingleWorktree(
     ? branchInfo.occupiedByWorktrees[spec.branch]
     : undefined;
   if (existingHolder) {
-    throw new Error(`分支 "${spec.branch}" 已被现有 worktree 占用 (${existingHolder})`);
+    // P1-5：此处先抛未打可重试标记的 BranchConflictError，仅在 createMultiRepoWorkspace 确认回滚清理零失败后再授予 [BRANCH_CONFLICT]
+    throw new BranchConflictError(spec.branch, existingHolder);
   }
 
   const existsLocally = await localBranchExists(repoRoot, spec.branch);
@@ -654,39 +685,69 @@ async function createSingleWorktree(
 }
 
 /**
- * S2 + T1: 逆序回滚本次事务已尝试的全部 worktree（含在 `post-checkout` 等阶段失败但已由 Git 注册的仓）：
+ * P1-5：回滚清理结果快照，精确记录本次逆序回滚是否零失败及每条清理失败摘要。
+ */
+interface RollbackWorktreesResult { // 定义回滚结果结构
+  readonly clean: boolean; // 是否确认全部回滚步骤零失败
+  readonly errors: readonly string[]; // 清理过程中捕获的失败摘要列表
+} // 结束回滚结果接口定义
+
+/**
+ * S2 + T1 + P1-5: 逆序回滚本次事务已尝试的全部 worktree（含在 `post-checkout` 等阶段失败但已由 Git 注册的仓）：
  * - 目录存在时执行 `git worktree remove --force`，若目录已缺失则精准清理该单条 admin 注册（严禁运行全局 `git worktree prune`）；
  * - 若是本次事务新建的本地分支且当前 ref 仍指向 `baseCommitSha` 且未被其他 worktree 占用，执行 `git branch -D -- <branch>` 回收；
- * - 仅当 `rootDir` 为本次事务独占认领且内容清空后，通过 `fs.rmdir(rootDir)` 移除空目录（绝不误删并发工作区）。
+ * - 仅当 `rootDir` 为本次事务独占认领且内容清空后，通过 `fs.rmdir(rootDir)` 移除空目录（绝不误删并发工作区）；
+ * - 全程追踪 cleanupErrors 并返回 `{ clean, errors }`，绝不静默吞错掩盖遗留孤儿资源。
  */
 async function rollbackWorktrees(
   attempts: ReadonlyArray<WorktreeAttempt>,
   rootDir: string,
   claimedRootDir: boolean,
   wroteMirrorFile: boolean,
-): Promise<void> {
+): Promise<RollbackWorktreesResult> {
+  const cleanupErrors: string[] = []; // P1-5：收集本次回滚期间全部失败步骤摘要，任一非空均禁止上层授予自动重试标记
   for (let i = attempts.length - 1; i >= 0; i--) {
     const item = attempts[i]!;
     const realWtTarget = await canonicalizePath(item.worktreePath);
-    const registeredBefore = await listRegisteredWorktreeRealpaths(item.repoRoot).catch(
-      () => new Set<string>(),
-    );
+    let registeredBefore = new Set<string>(); // 记录回滚前该仓库已注册的 worktree 物理路径集合
+    try { // 查询已注册 worktree 列表，失败时记入 cleanupErrors 防止误判已清理
+      registeredBefore = await listRegisteredWorktreeRealpaths(item.repoRoot); // 读取已注册列表
+    } catch (err) { // 无法核验注册表时记录回滚异常
+      console.warn(`[paseo-multi-repo] 回滚查询已注册 worktree 失败 (${item.repoRoot}):`, err); // 保留告警日志
+      cleanupErrors.push(`查询 worktree 注册失败 (${item.repoRoot}): ${formatErrorMessage(err)}`); // 计入回滚失败摘要
+    } // 结束注册查询
     const existsOnDisk = await pathExists(item.worktreePath);
     const wasRegisteredOrCreated = registeredBefore.has(realWtTarget) || existsOnDisk;
 
     if (wasRegisteredOrCreated) {
       if (existsOnDisk) {
-        await runGit(item.repoRoot, ["worktree", "remove", "--force", item.worktreePath]).catch((err) => {
-          console.warn(`[paseo-multi-repo] 回滚移除 worktree 失败 (${item.worktreePath}):`, err);
-        });
+        let removeErr: unknown = null; // 暂存 git worktree remove 异常用于确认兜底清理是否真正生效
+        try { // 优先通过标准 git worktree remove --force 清理
+          await runGit(item.repoRoot, ["worktree", "remove", "--force", item.worktreePath]); // 移除 worktree 与 admin 注册
+        } catch (err) { // 记录移除失败并继续尝试安全兜底删除
+          removeErr = err; // 保留原始错误
+          console.warn(`[paseo-multi-repo] 回滚移除 worktree 失败 (${item.worktreePath}):`, err); // 输出警告日志
+        } // 结束 git worktree remove 尝试
         if (claimedRootDir && isPathInside(rootDir, item.worktreePath) && (await pathExists(item.worktreePath))) {
-          await fs.rm(item.worktreePath, { recursive: true, force: true }).catch(() => {});
+          try { // 仅对本次独占目录内的残留子目录执行兜底删除
+            await fs.rm(item.worktreePath, { recursive: true, force: true }); // 尝试移除残留目录
+          } catch (rmErr) { // 兜底删除仍失败必须记入 cleanupErrors
+            cleanupErrors.push(`回滚删除 worktree 目录失败 (${item.worktreePath}): ${formatErrorMessage(rmErr)}`); // 计入清理失败
+          } // 结束兜底删除
         }
+        if (removeErr !== null && (registeredBefore.has(realWtTarget) || (await pathExists(item.worktreePath)))) { // P1-5：已注册 worktree 执行 git worktree remove 失败或兜底后目录仍残留，必须判定回滚未完成（即使目录已删也可能遗留半删 admin 注册目录）
+          cleanupErrors.push(
+            `回滚移除 worktree 未完成 (${item.worktreePath}): ${formatErrorMessage(removeErr)}`,
+          ); // 计入清理失败摘要，阻断上层授予可重试标记
+        } // 结束 worktree 移除失败与残留检查
       }
       if (!(await pathExists(item.worktreePath))) {
-        await pruneSingleMissingWorktreeAdmin(item.repoRoot, item.worktreePath).catch((err) => {
-          console.warn(`[paseo-multi-repo] 回滚精准清理 worktree admin 注册失败 (${item.worktreePath}):`, err);
-        });
+        try { // 目录已不在磁盘时精准清理单条 admin 注册
+          await pruneSingleMissingWorktreeAdmin(item.repoRoot, item.worktreePath); // 仅清理本次目标条目
+        } catch (err) { // admin 注册清理失败必须记入 cleanupErrors
+          console.warn(`[paseo-multi-repo] 回滚精准清理 worktree admin 注册失败 (${item.worktreePath}):`, err); // 输出警告日志
+          cleanupErrors.push(`清理 worktree admin 注册失败 (${item.worktreePath}): ${formatErrorMessage(err)}`); // 计入清理失败摘要
+        } // 结束 admin 清理
       }
     }
 
@@ -694,19 +755,26 @@ async function rollbackWorktrees(
       try {
         const stillExists = await localBranchExists(item.repoRoot, item.branch);
         if (stillExists) {
-          const porcelain = await runGit(item.repoRoot, ["worktree", "list", "--porcelain"]).catch(() => "");
+          const porcelain = await runGit(item.repoRoot, ["worktree", "list", "--porcelain"]); // P1-5：查询当前占用态不再吞错
           const occupiedNow = parseWorktreePorcelain(porcelain);
-          if (!Object.hasOwn(occupiedNow, item.branch)) {
+          if (Object.hasOwn(occupiedNow, item.branch)) { // P1-5：新建分支仍被残留 worktree 占用导致无法删除，记为回滚未完成
+            cleanupErrors.push(`回滚无法删除新建分支 (${item.branch})：仍被残留 worktree 占用 (${occupiedNow[item.branch]})`); // 计入清理失败摘要
+          } else {
             const currentSha = (
               await runGit(item.repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${item.branch}`])
             ).trim();
             if (currentSha === item.baseCommitSha) {
               await runGit(item.repoRoot, ["branch", "-D", "--", item.branch]);
-            }
+            } else { // P1-5：新建分支已有额外提交偏离基线时绝不删除，同时必须登记回滚未完成阻断自动换名重试
+              cleanupErrors.push( // 将保留已前移新建分支记入 cleanupErrors，确保 rollbackResult.clean === false
+                `回滚保留已前移新建分支 (${item.branch})：当前提交 ${currentSha} 已偏离基线 ${item.baseCommitSha}`, // 记录保留分支名与基线偏离摘要供排障
+              ); // 结束保留前移分支的回滚未完成登记
+            } // 结束基线 SHA 比对分支
           }
         }
       } catch (err) {
         console.warn(`[paseo-multi-repo] 回滚清理新建分支失败 (${item.branch}):`, err);
+        cleanupErrors.push(`回滚清理新建分支失败 (${item.branch}): ${formatErrorMessage(err)}`); // P1-5：记录分支回收失败防误重试
       }
     }
   }
@@ -714,15 +782,34 @@ async function rollbackWorktrees(
   if (claimedRootDir) {
     if (wroteMirrorFile) {
       const mirrorPath = path.join(rootDir, MULTI_REPO_META_FILENAME);
-      const mirrorLstat = await lstatOrNull(mirrorPath).catch(() => null);
-      if (mirrorLstat && !mirrorLstat.isSymbolicLink()) {
-        await fs.unlink(mirrorPath).catch(() => {});
-      }
+      let mirrorLstat: Awaited<ReturnType<typeof fs.lstat>> | null = null; // P1-5：记录镜像文件 lstat 结果且不再静默吞错
+      try { // 检查镜像文件状态
+        mirrorLstat = await lstatOrNull(mirrorPath); // 不跟随 symlink 检查文件状态
+      } catch (err) { // 非 ENOENT 异常计入回滚失败摘要
+        cleanupErrors.push(`回滚检查镜像文件状态失败 (${mirrorPath}): ${formatErrorMessage(err)}`); // 记录检查失败
+      } // 结束 lstat 检查
+      if (mirrorLstat && !mirrorLstat.isSymbolicLink() && mirrorLstat.isFile()) { // 仅当确认是非符号链接常规文件时执行删除
+        try { // 删除本次事务写出的镜像文件并追踪失败
+          await fs.unlink(mirrorPath); // 移除镜像文件
+        } catch (err) { // 删除失败计入回滚失败摘要
+          cleanupErrors.push(`回滚删除镜像文件失败 (${mirrorPath}): ${formatErrorMessage(err)}`); // 记录删除失败
+        } // 结束删除
+      } else if (mirrorLstat) { // 若事务中该路径被篡改为符号链接或非常规文件则拒绝删除并记录回滚未完成
+        cleanupErrors.push(`回滚拒绝删除非常规镜像文件 (${mirrorPath})`); // 阻断误判回滚干净
+      } // 结束镜像文件清理分支
     }
-    await fs.rmdir(rootDir).catch((err) => {
+    try { // 尝试移除独占认领的空聚合根目录
+      await fs.rmdir(rootDir); // 移除空聚合目录
+    } catch (err) { // 聚合目录无法移除必须计入 cleanupErrors
       console.warn(`[paseo-multi-repo] 回滚清理聚合目录失败 (${rootDir}):`, err);
-    });
+      cleanupErrors.push(`回滚清理聚合目录失败 (${rootDir}): ${formatErrorMessage(err)}`); // P1-5：记录聚合目录残留
+    } // 结束聚合目录清理
   }
+
+  return { // 返回完整回滚清理结论与失败摘要
+    clean: cleanupErrors.length === 0, // 零失败才视为完整回滚
+    errors: cleanupErrors, // 返回失败明细
+  }; // 结束回滚返回
 }
 
 /**
@@ -771,7 +858,8 @@ export async function createMultiRepoWorkspace(
     await fs.mkdir(rootDir);
   } catch (err) {
     if ((err as { code?: string }).code === "EEXIST") {
-      throw new Error(`工作区目录已存在，拒绝覆盖: ${rootDir}`);
+      // MRW-001：补充稳定前缀 [SLUG_CONFLICT] 标识聚合目录零副作用撞名，供前端对自动生成 slug 执行最多 3 次自动换后缀重试
+      throw new Error(`[SLUG_CONFLICT] 工作区目录已存在，拒绝覆盖: ${rootDir}`);
     }
     throw err;
   }
@@ -853,8 +941,21 @@ export async function createMultiRepoWorkspace(
       meta,
     };
   } catch (err) {
-    await rollbackWorktrees(attempts, rootDir, claimedRootDir, wroteMirrorFile);
-    throw err;
+    const rollbackResult = await rollbackWorktrees(attempts, rootDir, claimedRootDir, wroteMirrorFile); // P1-5：追踪本次逆序回滚是否零失败
+    if (!rollbackResult.clean) { // P1-5：回滚存在任何清理失败时抛出不可重试错误（绝不含 [SLUG_CONFLICT]/[BRANCH_CONFLICT]）
+      const rawOriginal = formatErrorMessage(err).trim(); // 提取原始异常文本用于拼装完整排障上下文
+      const cleanupSummary = rollbackResult.errors.slice(0, 3).join("; "); // 汇总前 3 条清理失败原因供排障
+      const sanitizedMessage = // P1-5：对最终拼装后的错误消息全文（含原始错误与 cleanupSummary）统一剥离可重试冲突标签，杜绝任何残留
+        `[ROLLBACK_INCOMPLETE] 创建多仓工作区失败且回滚清理未完全成功，已中止自动重试，请检查残留目录或分支。原始错误：${rawOriginal}；清理失败摘要：${cleanupSummary}`
+          .replace(/\[SLUG_CONFLICT\]/g, "") // 统一剥离全文中所有目录冲突可重试标签
+          .replace(/\[BRANCH_CONFLICT\]/g, "") // 统一剥离全文中所有分支冲突可重试标签
+          .trim(); // 清理首尾多余空白
+      throw new Error(sanitizedMessage); // 抛出绝不残留可重试标签的不可重试回滚失败错误
+    } // 结束回滚不完整拦截
+    if (err instanceof BranchConflictError) { // P1-5：仅确认全部回滚清理零失败后，才向分支冲突授予 [BRANCH_CONFLICT] 可重试标记
+      throw new Error(`[BRANCH_CONFLICT] ${err.message}`); // 抛出明确可重试分支冲突错误
+    } // 结束完整回滚后的可重试标记授予
+    throw err; // 其余异常原样上抛
   }
 }
 

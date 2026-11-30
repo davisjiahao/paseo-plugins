@@ -17,6 +17,13 @@ import {
   type RepoBinding,
 } from "../../shared/schema";
 import { basenameOfPath, suggestUniqueAlias } from "./repo-utils";
+import {
+  AddProjectModal, // 引入公共现场新增本地项目弹窗（MRW-001 三处复用之一，AC-MRW001-08）
+  filterPendingAddedProjects, // 引入待同步项目过滤函数，确保 useProjects 推送前不丢失展示、到达后自动去重
+  mergeAddedProjectSelection, // 引入本地新增缓存双键幂等合并函数
+  type AddedProjectResult, // 引入项目注册成功回调结构类型
+  type ProjectListItem, // 引入轻量项目描述符类型
+} from "./AddProjectModal"; // 复用 AddProjectModal 及其辅助函数
 
 export interface AttachRepoModalProps {
   readonly open: boolean;
@@ -124,6 +131,8 @@ export function AttachRepoModal({
   const [branch, setBranch] = useState(`feat/${workspaceSlug}`);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState(null as string | null);
+  const [addProjectOpen, setAddProjectOpen] = useState(false); // 控制公共 AddProjectModal 显隐（AC-MRW001-08）
+  const [localAddedProjects, setLocalAddedProjects] = useState<ProjectListItem[]>([]); // 缓存本弹窗刚注册但尚未推送进 useProjects 的临时项目
 
   useEffect(() => {
     if (!open) {
@@ -133,6 +142,8 @@ export function AttachRepoModal({
       setBaseEdited(false);
       setBranch(`feat/${workspaceSlug}`);
       setSubmitError(null);
+      setAddProjectOpen(false); // 关闭追加弹窗时同步关闭嵌套的新增项目弹窗
+      setLocalAddedProjects([]); // 关闭追加弹窗时清空临时新增项目缓存
     }
   }, [open, workspaceSlug]);
 
@@ -157,6 +168,14 @@ export function AttachRepoModal({
     () => new Set(existingRepos.map((r) => r.repoRoot)),
     [existingRepos],
   );
+  const knownProjectIds = useMemo( // 收集 useProjects 当前已推送到达的项目 ID 集合用于自动去重
+    () => new Set(projectRefs.map((ref) => ref.id)), // 映射 ProjectRef ID
+    [projectRefs], // 快照更新时重算
+  ); // 结束已知 ID 集合
+  const pendingAddedProjects = useMemo( // 筛选仍待 useProjects 推送的新注册项目，避免注册后列表短暂不可见
+    () => filterPendingAddedProjects(localAddedProjects, knownProjectIds), // 快照到达后自动消去临时行
+    [knownProjectIds, localAddedProjects], // 依赖快照与临时缓存
+  ); // 结束待同步列表计算
 
   const handleSelectProject = useCallback(
     (candidate: CandidateProject) => {
@@ -174,6 +193,24 @@ export function AttachRepoModal({
     },
     [existingRepos, workspaceSlug],
   );
+
+  const handleProjectAdded = useCallback( // AddProjectModal 成功回调：幂等记录缓存并立即自动选中待追加仓库（TC-MRW001-20）
+    (added: AddedProjectResult) => { // 接收服务端确认注册或复用的项目结果
+      const nextItem: ProjectListItem = { // 构造临时回退展示项
+        projectId: added.projectId, // 项目 ID
+        rootPath: added.rootPath, // 规范化仓根路径
+        displayName: added.displayName, // 展示名
+      }; // 结束构造
+      setLocalAddedProjects((prev) => mergeAddedProjectSelection(prev, [nextItem])); // 幂等合并入临时缓存，防止重复行
+      handleSelectProject({ // 自动选中新注册的项目并填充默认 alias 与分支配置
+        projectId: added.projectId, // 透传新 Project ID
+        repoRoot: added.rootPath, // 透传规范化仓根
+        displayName: added.displayName, // 透传展示名
+      }); // 结束自动选中
+      setAddProjectOpen(false); // 关闭新增项目弹窗返回追加表单
+    },
+    [handleSelectProject], // 依赖选中处理函数
+  ); // 结束新增项目回调
 
   const occupiedPath = branch.trim()
     ? branchQuery.data?.occupiedByWorktrees[branch.trim()]
@@ -232,24 +269,102 @@ export function AttachRepoModal({
   ]);
 
   return (
-    <Modal
-      open={open}
-      onOpenChange={onOpenChange}
-      title="追加子仓库到工作区"
-      // Paseo 0.18.1 仅支持 PascalCase Lucide 图标名；修复追加子仓库弹窗标题图标不显示（影响 AttachRepoModal）
-      icon={<Icon name="FolderPlus" size={16} color={theme.colors.foreground} />}
-    >
+    <>
+      <Modal
+        open={open}
+        onOpenChange={onOpenChange}
+        title="追加子仓库到工作区"
+        // Paseo 0.18.1 仅支持 PascalCase Lucide 图标名；修复追加子仓库弹窗标题图标不显示（影响 AttachRepoModal）
+        icon={<Icon name="FolderPlus" size={16} color={theme.colors.foreground} />}
+      >
       <Modal.Content>
         <View style={styles.stack}>
-          <Text style={[styles.sectionLabel, { color: theme.colors.foreground }]}>
-            1. 选择本地 Git 仓库
-          </Text>
-          {projectRefs.length === 0 ? (
-            <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
-              当前主机暂无可用 Git 项目。
+          {/* 仓库选择标题行：右侧挂载「+ 新增本地项目」入口，支持现场注册并自动选中（TC-MRW001-20） */}
+          <View style={styles.sectionHeaderRow}>
+            <Text style={[styles.sectionLabel, { color: theme.colors.foreground }]}>
+              1. 选择本地 Git 仓库
             </Text>
+            <Pressable
+              onPress={() => setAddProjectOpen(true)} // 打开公共 AddProjectModal 现场添加本地项目
+              accessibilityRole="button" // 无障碍角色
+              accessibilityLabel="新增本地项目" // 无障碍名称供 E2E 定位
+              style={[
+                styles.addProjectBtn, // 紧凑按钮布局
+                { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface1 }, // 强调边框
+              ]}
+            >
+              <Icon name="Plus" size={13} color={theme.colors.accent} />
+              <Text style={[styles.addProjectBtnText, { color: theme.colors.accent }]}>
+                新增本地项目
+              </Text>
+            </Pressable>
+          </View>
+          {projectRefs.length === 0 && pendingAddedProjects.length === 0 ? (
+            <View
+              style={[
+                styles.emptyBox, // 空列表引导容器
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }, // 卡片底色
+              ]}
+            >
+              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                当前主机暂无可用 Git 项目。
+              </Text>
+              <Pressable
+                onPress={() => setAddProjectOpen(true)} // 空态直接引导打开 AddProjectModal
+                accessibilityRole="button" // 无障碍角色
+                accessibilityLabel="新增本地项目" // 无障碍名称
+                style={[
+                  styles.addProjectBtn, // 按钮样式
+                  { borderColor: theme.colors.accent, backgroundColor: theme.colors.accent }, // 空态主按钮高亮
+                ]}
+              >
+                <Icon name="Plus" size={13} color={theme.colors.accentForeground} />
+                <Text style={[styles.addProjectBtnText, { color: theme.colors.accentForeground }]}>
+                  新增本地项目
+                </Text>
+              </Pressable>
+            </View>
           ) : (
             <View style={styles.listStack}>
+              {/* 尚未推送进 useProjects 的刚注册项目置顶临时渲染，推送到达后自动去重 */}
+              {pendingAddedProjects.map((added) => { // 遍历待同步新项目
+                const isSelected = selected?.projectId === added.projectId; // 判定选中态
+                const isAttached = existingRoots.has(added.rootPath); // 判定是否已在当前工作区中
+                return ( // 复用与 AttachCandidateRow 一致的单选行样式
+                  <Pressable
+                    key={`pending:${added.projectId}`} // 唯一键避免与后续快照冲突
+                    onPress={() =>
+                      handleSelectProject({ // 点击选中该临时项目
+                        projectId: added.projectId, // 项目 ID
+                        repoRoot: added.rootPath, // 仓根路径
+                        displayName: added.displayName, // 展示名
+                      })
+                    }
+                    style={[
+                      styles.candidateRow, // 行样式
+                      {
+                        borderColor: isSelected ? theme.colors.accent : theme.colors.border, // 选中边框色
+                        backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface1, // 选中背景色
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name={isSelected ? "CheckCircle2" : "Circle"} // 白名单核验图标
+                      size={15} // 图标尺寸
+                      color={isSelected ? theme.colors.accent : theme.colors.foregroundMuted} // 状态色
+                    />
+                    <View style={styles.candidateText}>
+                      <Text style={[styles.itemTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
+                        {added.displayName}
+                        {isAttached ? "（已在当前工作区中）" : ""}
+                      </Text>
+                      <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
+                        {added.rootPath}
+                      </Text>
+                    </View>
+                  </Pressable>
+                ); // 结束临时行渲染
+              })}
               {projectRefs.map((ref) => (
                 <AttachCandidateRow
                   key={ref.key}
@@ -420,8 +535,17 @@ export function AttachRepoModal({
             </Pressable>
           </View>
         </View>
-      </Modal.Content>
-    </Modal>
+        </Modal.Content>
+      </Modal>
+      {/* 以兄弟节点挂载公共现场新增项目弹窗，避免嵌套在父 Modal children 内引起焦点/层级冲突（AC-MRW001-08） */}
+      <AddProjectModal
+        visible={addProjectOpen} // 绑定新增项目弹窗开关
+        hostId={hostId} // 透传当前目标主机 ID
+        theme={theme} // 透传当前主题色板
+        onClose={() => setAddProjectOpen(false)} // 关闭弹窗回调
+        onProjectAdded={handleProjectAdded} // 注册成功后自动选中回调
+      />
+    </>
   );
 }
 
@@ -432,6 +556,32 @@ const styles = StyleSheet.create({
   sectionLabel: {
     fontSize: 13,
     fontWeight: "600",
+  },
+  sectionHeaderRow: { // 标题与右侧「+ 新增本地项目」按钮横排布局
+    flexDirection: "row", // 横排
+    alignItems: "center", // 垂直居中
+    justifyContent: "space-between", // 左右两端对齐
+    gap: 8, // 间距
+  },
+  addProjectBtn: { // 新增本地项目按钮样式
+    flexDirection: "row", // 图标+文字横排
+    alignItems: "center", // 垂直居中
+    gap: 4, // 间距
+    borderWidth: 1, // 边框
+    borderRadius: 6, // 圆角
+    paddingHorizontal: 8, // 左右内边距
+    paddingVertical: 4, // 上下内边距
+  },
+  addProjectBtnText: { // 新增本地项目按钮文字
+    fontSize: 12, // 字号
+    fontWeight: "600", // 半粗体
+  },
+  emptyBox: { // 空列表提示与引导按钮容器
+    borderWidth: 1, // 边框
+    borderRadius: 8, // 圆角
+    padding: 12, // 内边距
+    gap: 8, // 间距
+    alignItems: "flex-start", // 左对齐
   },
   listStack: {
     gap: 6,

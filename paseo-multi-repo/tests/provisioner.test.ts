@@ -6,6 +6,8 @@ import test from "node:test";
 import type { PaseoWorkspaceCreateOptions } from "@getpaseo/client";
 import { MultiRepoSettingsSchema, type MultiRepoMeta } from "../shared/schema";
 import { runGit } from "../server/git-exec";
+import { executeCreateWorkspaceSubmission } from "../client/wizard/create-workspace-model"; // P1-5：联调客户端提交编排器验证回滚不完整时绝不自动重试
+import { isRetryableSlugOrBranchConflictError } from "../client/wizard/repo-utils"; // P1-5：校验客户端错误可重试契约
 import {
   MULTI_REPO_META_FILENAME,
   attachRepo,
@@ -131,6 +133,21 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal(info.occupiedByWorktrees["occupied-feat"], preOccupiedWt);
   });
 
+  await t.test("1b. listBranches 过滤 refs/remotes/origin/HEAD 符号引用（绝不返回裸 origin）", async () => { // 回归 TC-MRW001-18 发现的真实服务端远端 HEAD 泄漏缺陷
+    const bareRemote = path.join(sandbox, "remote-head-check.git"); // 构造本地 bare 远端仓
+    const repoWithRemoteHead = await initRealGitRepo(path.join(sandbox, "repo-with-remote-head")); // 构造带远端仓的本地仓
+    await runGit(sandbox, ["init", "--bare", bareRemote]); // 初始化 bare 远端仓
+    await runGit(repoWithRemoteHead, ["remote", "add", "origin", bareRemote]); // 绑定 origin 远端
+    await runGit(repoWithRemoteHead, ["push", "-u", "origin", "main"]); // 推送 main 生成 refs/remotes/origin/main
+    await runGit(repoWithRemoteHead, ["remote", "set-head", "origin", "main"]); // 写入 refs/remotes/origin/HEAD 符号引用（git short 名为裸 origin）
+
+    const info = await listBranches(repoWithRemoteHead); // 查询分支列表
+    assert.equal(info.defaultBranch, "main"); // 默认分支仍准确识别为 main
+    assert.ok(info.remoteBranches.includes("origin/main"), "应保留真实远端分支 origin/main"); // 断言真实远端分支保留
+    assert.equal(info.remoteBranches.includes("origin"), false, "严禁将 refs/remotes/origin/HEAD 的短名 origin 当作远端分支返回"); // 断言无裸 origin
+    assert.equal(info.remoteBranches.includes("origin/HEAD"), false, "严禁返回 origin/HEAD 符号引用"); // 断言无 origin/HEAD
+  }); // 结束远端 HEAD 过滤回归测试
+
   let createdWsId = "";
   let createdMeta: MultiRepoMeta;
 
@@ -240,8 +257,21 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal((await runGit(repoA, ["branch", "--list", "feat/should-rollback-a"])).trim(), "");
     assert.equal(mock.store.size, 0);
 
-    // 额外验证：当 Paseo workspaces.create 自身失败时，同样回滚全部已建 worktree
-    const failMock = createMockPaseoApi({ failOnCreate: new Error("daemon create failed") });
+    // 额外验证（TC-MRW001-22 第 2 注入点）：当 Paseo workspaces.create 自身失败时，回滚全部已建 worktree 与双分支，且既有工作区清单不受影响
+    const failMock = createMockPaseoApi({ failOnCreate: new Error("daemon create failed") }); // 构造在 workspaces.create 注入故障的替身
+    const existingMeta: MultiRepoMeta = { // 预置 1 条既有合法多仓工作区用于验证失败回滚不影响既有清单
+      version: 1, // 元数据版本
+      kind: "multi-repo", // 多仓工作区类型
+      slug: "existing-kept-ws", // 既有工作区目录名
+      rootDir: path.join(workspaceBaseDir, "existing-kept-ws"), // 既有工作区根目录
+      repos: [], // 空子仓列表仅作元数据清单占位
+      reviewedHashes: {}, // 审阅哈希映射默认空对象
+    }; // 结束既有工作区元数据构造
+    failMock.store.set("ws-existing-keep", { // 将既有工作区写入 store 模拟回滚前已有数据
+      id: "ws-existing-keep", // 既有工作区 ID
+      directory: existingMeta.rootDir, // 既有目录
+      metadata: { multiRepo: existingMeta }, // 挂载标准 multiRepo 元数据
+    }); // 结束既有工作区预置
     const daemonFailSlug = "daemon-fail-rollback";
     await assert.rejects(
       () =>
@@ -270,6 +300,11 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     await assert.rejects(() => fs.access(path.join(workspaceBaseDir, daemonFailSlug)));
     assert.equal((await runGit(repoA, ["worktree", "list", "--porcelain"])).includes(daemonFailSlug), false);
     assert.equal((await runGit(repoB, ["worktree", "list", "--porcelain"])).includes(daemonFailSlug), false);
+    assert.equal((await runGit(repoA, ["branch", "--list", "feat/daemon-fail-a"])).trim(), "", "daemon 失败回滚后必须删除新建分支 feat/daemon-fail-a"); // 断言 repoA 新建分支彻底回滚删除
+    assert.equal((await runGit(repoB, ["branch", "--list", "feat/daemon-fail-b"])).trim(), "", "daemon 失败回滚后必须删除新建分支 feat/daemon-fail-b"); // 断言 repoB 新建分支彻底回滚删除
+    assert.equal(failMock.store.size, 1, "daemon 创建失败回滚不得破坏或清空既有工作区清单"); // 断言 store 仅保留原有 1 条工作区
+    const keptList = await listMultiRepoWorkspaces(failMock.api); // 读取回滚后的多仓工作区清单
+    assert.deepEqual(keptList.workspaces.map((item) => item.workspaceId), ["ws-existing-keep"], "回滚后既有工作区清单必须完整保留"); // 断言既有工作区 ID 完整无损
   });
 
   // 后续测试构造一个独立的 mock 并绑定第 2 步的 createdMeta 以便测试 attach/detach/preArchive/cleanup
@@ -961,4 +996,165 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal(cleanupFresh.removedRootDir, true);
     await assert.rejects(() => fs.access(ws.meta.rootDir));
   });
+
+  await t.test("17. P1-5 回归: 多仓第二仓分支冲突且第一仓回滚清理失败时抛 [ROLLBACK_INCOMPLETE] 且客户端零自动重试", async () => { // 覆盖 CR P1-5 阻塞项
+    const repoP15A = await initRealGitRepo(path.join(sandbox, "repos/p15-a"), "main"); // 第一仓：先成功创建 worktree 与新分支，随后 post-checkout 锁定 worktrees 目录制造回滚清理失败
+    const repoP15B = await initRealGitRepo(path.join(sandbox, "repos/p15-b"), "main"); // 第二仓：预占用目标分支触发分支冲突
+    const conflictBranch = "feat/ws-1130-p15a"; // 故意与自动命名同格式的目标分支
+
+    // 在 repoP15B 预建一个占用 conflictBranch 的独立 worktree，制造第二仓分支冲突
+    const holderWtB = path.join(sandbox, "p15-holder-b"); // 占用者目录
+    await runGit(repoP15B, ["worktree", "add", "-b", conflictBranch, holderWtB, "main"]); // 预占用分支
+
+    // 为 repoP15A 写入 post-checkout hook：在第一仓 worktree 创建完成收尾时将 .git/worktrees 置为只读并退出 0，使回滚删除 admin 注册必然失败
+    const hookDir = path.join(repoP15A, ".git/hooks"); // hook 目录
+    await fs.mkdir(hookDir, { recursive: true }); // 确保目录存在
+    const wtAdminDir = path.join(repoP15A, ".git/worktrees"); // 第一仓 worktree admin 目录
+    const hookPath = path.join(hookDir, "post-checkout"); // post-checkout 脚本路径
+    await fs.writeFile(hookPath, `#!/bin/sh\nchmod 555 "${wtAdminDir}"\nexit 0\n`, "utf8"); // 锁定 admin 目录使回滚清理必然失败
+    await fs.chmod(hookPath, 0o755); // 赋予执行权限
+    await runGit(repoP15A, ["config", "core.hooksPath", hookDir]); // 启用自定义 hook
+
+    const mockApi = createMockPaseoApi(); // 构造隔离 Paseo API
+    let createCalls = 0; // 统计客户端发起的总创建请求次数
+    let capturedServerError: unknown = null; // 捕获服务端真实抛出的错误
+
+    try { // 通过客户端提交编排器直连真实 createMultiRepoWorkspace，验证全链路绝不自动重试
+      const res = await executeCreateWorkspaceSubmission({ // 执行多仓自动命名提交流
+        hostId: "host-local", // 主机 ID
+        form: { // 构造未手动编辑 slug/branch 的多仓自动命名表单（原本满足自动重试资格）
+          selectedRepos: [ // 双仓清单
+            { projectId: "proj-p15a", repoRoot: repoP15A, displayName: "p15-a", alias: "p15-a", baseBranchOverride: "main", branchOverride: null },
+            { projectId: "proj-p15b", repoRoot: repoP15B, displayName: "p15-b", alias: "p15-b", baseBranchOverride: "main", branchOverride: null },
+          ], // 结束双仓
+          singleIsolationMode: "branch-off", // 默认模式
+          checkoutBranch: "", // 非检出
+          title: "", // 留空自动命名
+          autoSlug: "ws-1130-p15a", // 命中 repoP15B 已占用分支 feat/ws-1130-p15a
+          slug: "", // 自动 slug
+          slugEdited: false, // 未手改 slug
+          unifiedBranch: "", // 自动分支
+          branchEdited: false, // 未手改分支
+          advancedExpanded: false, // 折叠态
+          saveAsSet: false, // 不保存模板
+          newSetName: "", // 空
+        }, // 结束表单
+        branchStates: { // 模拟并发竞态：客户端缓存尚未感知 repoP15B 的占用
+          [repoP15A]: { isLoading: false, data: { defaultBranch: "main", localBranches: ["main"], remoteBranches: [], occupiedByWorktrees: {} } },
+          [repoP15B]: { isLoading: false, data: { defaultBranch: "main", localBranches: ["main"], remoteBranches: [], occupiedByWorktrees: {} } },
+        }, // 结束分支状态
+        deps: { // 注入真实服务端 createMultiRepoWorkspace
+          findProjectRefById: () => undefined, // 占位
+          openWorkspace: async () => ({ id: "unused" }), // 占位
+          createSingleWorkspaceByRef: async () => ({ id: "unused" }), // 占位
+          createSingleWorkspaceDirect: async () => ({ id: "unused" }), // 占位
+          createMultiWorkspace: async (input) => { // 统计调用次数并委托真实服务端实现
+            createCalls += 1; // 记录每一次创建请求
+            try { // 执行真实服务端事务
+              return await createMultiRepoWorkspace(mockApi.api, settings, input); // 调用真实多仓创建
+            } catch (err) { // 捕获并保留服务端错误供断言
+              capturedServerError = err; // 保存错误对象
+              throw err; // 原样抛回给客户端提交编排器
+            } // 结束捕获
+          }, // 结束多仓回调
+        }, // 结束依赖
+      }); // 结束客户端提交
+
+      assert.equal(res.ok, false); // 提交必须失败
+      assert.equal(createCalls, 1, "回滚不完整时客户端总创建请求数必须严格为 1，严禁自动换名重试"); // 核心断言：零重试
+      assert.equal(res.retryCount, 0); // 重试计数必须为 0
+      const errMsg = capturedServerError instanceof Error ? capturedServerError.message : String(capturedServerError); // 提取服务端原始错误
+      assert.equal(errMsg.includes("[ROLLBACK_INCOMPLETE]"), true, `服务端错误必须含 [ROLLBACK_INCOMPLETE]，实际：${errMsg}`); // 断言明确不可重试标记
+      assert.equal(errMsg.includes("[BRANCH_CONFLICT]"), false, "回滚不完整错误绝不可包含 [BRANCH_CONFLICT]"); // 绝不含分支冲突重试标记
+      assert.equal(errMsg.includes("[SLUG_CONFLICT]"), false, "回滚不完整错误绝不可包含 [SLUG_CONFLICT]"); // 绝不含目录冲突重试标记
+      assert.equal(isRetryableSlugOrBranchConflictError(capturedServerError), false); // 客户端契约判定必须返回 false
+    } finally { // 恢复 .git/worktrees 权限以便测试框架与清理器正常删除沙箱
+      await fs.chmod(wtAdminDir, 0o755).catch(() => {}); // 恢复目录写权限
+    } // 结束权限恢复
+  }); // 结束 P1-5 回归测试
+
+  await t.test("18. P1-5 回归: 第一仓新建分支提交前移且第二仓分支冲突时，保留已前移分支并抛 [ROLLBACK_INCOMPLETE] 且客户端零重试", async () => { // 覆盖 CR R2 P1-5 分支前移保留场景
+    const repoAdvA = await initRealGitRepo(path.join(sandbox, "repos/p15-adv-a"), "main"); // 第一仓：在 post-checkout 自动产生新提交使新建分支前移
+    const repoAdvB = await initRealGitRepo(path.join(sandbox, "repos/p15-adv-b"), "main"); // 第二仓：预占用目标分支触发第二仓分支冲突
+    const conflictBranch = "feat/ws-1130-p15b"; // 与自动命名格式一致的目标分支名
+    const baseShaA = (await runGit(repoAdvA, ["rev-parse", "--verify", "refs/heads/main"])).trim(); // 记录第一仓创建前的 main 基线 SHA
+
+    // 在第二仓预占用目标分支，确保第一仓成功创建并前移后第二仓必然冲突失败
+    const holderWtAdvB = path.join(sandbox, "p15-adv-holder-b"); // 第二仓预占用 worktree 路径
+    await runGit(repoAdvB, ["worktree", "add", "-b", conflictBranch, holderWtAdvB, "main"]); // 预占用目标分支
+
+    // 为第一仓安装 post-checkout hook：建好 worktree 后在新建分支上创建一条空提交，使 currentSha !== baseCommitSha
+    const hookDir = path.join(repoAdvA, ".git/hooks"); // 第一仓 hook 目录
+    await fs.mkdir(hookDir, { recursive: true }); // 确保 hook 目录存在
+    const hookPath = path.join(hookDir, "post-checkout"); // post-checkout hook 脚本路径
+    await fs.writeFile( // 写入在新建分支产生额外提交的真实 Git hook
+      hookPath, // 脚本路径
+      '#!/bin/sh\ngit -c user.name="Test User" -c user.email="test@example.com" commit --allow-empty -m "post-checkout advance" >/dev/null 2>&1\nexit 0\n', // 产生新提交并成功退出
+      "utf8", // 编码
+    ); // 结束脚本写入
+    await fs.chmod(hookPath, 0o755); // 赋予可执行权限
+    await runGit(repoAdvA, ["config", "core.hooksPath", hookDir]); // 启用第一仓自定义 hooksPath
+
+    const mockApi = createMockPaseoApi(); // 构造隔离 Paseo API
+    let createCalls = 0; // 统计客户端发起的总创建请求次数
+    let capturedServerError: unknown = null; // 捕获服务端真实抛出的错误对象
+
+    const res = await executeCreateWorkspaceSubmission({ // 通过生产提交流直连真实 createMultiRepoWorkspace
+      hostId: "host-local", // 主机 ID
+      form: { // 构造未手改 slug/branch 的全自动多仓表单（原本具备自动换名重试资格）
+        selectedRepos: [ // 双仓清单
+          { projectId: "proj-p15-adva", repoRoot: repoAdvA, displayName: "p15-adv-a", alias: "p15-adv-a", baseBranchOverride: "main", branchOverride: null },
+          { projectId: "proj-p15-advb", repoRoot: repoAdvB, displayName: "p15-adv-b", alias: "p15-adv-b", baseBranchOverride: "main", branchOverride: null },
+        ], // 结束双仓清单
+        singleIsolationMode: "branch-off", // 默认模式
+        checkoutBranch: "", // 非检出
+        title: "", // 自动标题
+        autoSlug: "ws-1130-p15b", // 对应分支 feat/ws-1130-p15b 命中第二仓预占用
+        slug: "", // 自动 slug
+        slugEdited: false, // 未手改 slug
+        unifiedBranch: "", // 自动分支
+        branchEdited: false, // 未手改分支
+        advancedExpanded: false, // 折叠高级设置
+        saveAsSet: false, // 不保存模板
+        newSetName: "", // 空模板名
+      }, // 结束表单
+      branchStates: { // 模拟并发竞态：客户端缓存尚未感知第二仓占用
+        [repoAdvA]: { isLoading: false, data: { defaultBranch: "main", localBranches: ["main"], remoteBranches: [], occupiedByWorktrees: {} } },
+        [repoAdvB]: { isLoading: false, data: { defaultBranch: "main", localBranches: ["main"], remoteBranches: [], occupiedByWorktrees: {} } },
+      }, // 结束分支状态
+      deps: { // 注入真实服务端 createMultiRepoWorkspace
+        findProjectRefById: () => undefined, // 占位
+        openWorkspace: async () => ({ id: "unused" }), // 占位
+        createSingleWorkspaceByRef: async () => ({ id: "unused" }), // 占位
+        createSingleWorkspaceDirect: async () => ({ id: "unused" }), // 占位
+        createMultiWorkspace: async (input) => { // 记录请求数并委托真实服务端创建事务
+          createCalls += 1; // 递增客户端请求计数
+          try { // 执行真实多仓创建
+            return await createMultiRepoWorkspace(mockApi.api, settings, input); // 调用真实服务端事务
+          } catch (err) { // 捕获服务端错误供断言
+            capturedServerError = err; // 保存错误对象
+            throw err; // 抛回客户端提交编排器
+          } // 结束异常捕获
+        }, // 结束多仓回调
+      }, // 结束依赖注入
+    }); // 结束提交流调用
+
+    // 1. 验证第一仓已产生新提交的原新建分支仍被安全保留，且其 SHA 已偏离创建基线
+    const preservedShaA = (
+      await runGit(repoAdvA, ["rev-parse", "--verify", `refs/heads/${conflictBranch}`])
+    ).trim(); // 读取回滚后第一仓原新建分支 SHA（若被误删此处将直接抛错）
+    assert.notEqual(preservedShaA, baseShaA, "第一仓原新建分支必须保留且提交 SHA 已偏离基线"); // 断言已前移且未被回滚误删
+
+    // 2. 验证服务端返回不可重试 [ROLLBACK_INCOMPLETE] 且绝不残留 [BRANCH_CONFLICT]/[SLUG_CONFLICT]
+    const errMsg = capturedServerError instanceof Error ? capturedServerError.message : String(capturedServerError); // 提取服务端错误全文
+    assert.equal(errMsg.includes("[ROLLBACK_INCOMPLETE]"), true, `服务端错误必须含 [ROLLBACK_INCOMPLETE]，实际：${errMsg}`); // 断言不可重试标记
+    assert.equal(errMsg.includes("[BRANCH_CONFLICT]"), false, "回滚不完整错误全文绝不可残留 [BRANCH_CONFLICT]"); // 绝不含分支冲突标记
+    assert.equal(errMsg.includes("[SLUG_CONFLICT]"), false, "回滚不完整错误全文绝不可残留 [SLUG_CONFLICT]"); // 绝不含目录冲突标记
+    assert.equal(isRetryableSlugOrBranchConflictError(capturedServerError), false); // 客户端契约判定必须拒绝重试
+
+    // 3. 验证客户端总创建请求数严格为 1、重试 0 次、向导返回失败
+    assert.equal(createCalls, 1, "保留已前移分支后客户端总创建请求数必须严格为 1"); // 零自动重试
+    assert.equal(res.retryCount, 0); // 重试次数为 0
+    assert.equal(res.ok, false); // 向导必须返回失败
+  }); // 结束 CR R2 P1-5 分支前移保留回归测试
 });

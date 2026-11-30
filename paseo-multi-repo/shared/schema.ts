@@ -398,3 +398,110 @@ export const FileDiffSchema = z.object({
   error: z.string().nullable().default(null),
 });
 export type FileDiff = z.output<typeof FileDiffSchema>;
+
+/**
+ * MRW-001 路径基础校验辅助：拒绝包含 NUL (`\0`) 控制字符的路径（安全隔离，不引入 Node 依赖）。
+ * 原因：防止非法 NUL 字节在跨 IPC 或底层系统调用阶段引发截断与未定义行为。
+ * 业务背景：新建工作区现场浏览/探测/注册本地项目均接受用户输入路径。
+ * 影响范围：`BrowseDirectoryInputSchema`、`ProbeGitRepoInputSchema`、`RegisterProjectInputSchema`。
+ */
+function hasNoNullByte(value: string): boolean { // 纯字符串检测函数，确保 shared 层零宿主/Node 依赖
+  return !value.includes("\0"); // 存在任意 NUL 字符即判定非法
+} // 结束 NUL 字节校验辅助
+
+/**
+ * CONTRACT-MRW001-01：服务端目录浏览入参 Schema（支持省略 path 默认进入主目录、query 过滤、隐藏开关与上限 200）。
+ */
+export const BrowseDirectoryInputSchema = z.object({ // 定义目录浏览入参结构与默认值
+  path: z.string().max(4096).refine(hasNoNullByte, "路径不能包含非法 NUL 字符").optional(), // 可选待浏览路径，省略或空串由服务端默认进入主目录
+  query: z.string().max(256).refine(hasNoNullByte, "查询词不能包含非法 NUL 字符").optional(), // 可选子目录名大小写不敏感子串过滤词
+  showHidden: z.boolean().optional().default(false), // 默认跳过隐藏目录与 node_modules，开启时仍跳过 .git
+  limit: z.number().int().min(1).max(200).optional().default(200), // 单页返回上限，强制约束 1..200 防止大目录过载
+}); // 结束 BrowseDirectoryInputSchema 定义
+export type BrowseDirectoryInput = z.output<typeof BrowseDirectoryInputSchema>; // 导出经默认值补全后的输出类型
+export type BrowseDirectoryRawInput = z.input<typeof BrowseDirectoryInputSchema>; // 导出允许省略默认字段的原始入参类型
+
+export const BrowseDirectoryErrorCodeSchema = z.enum([ // 定义目录浏览可恢复结构化错误码枚举
+  "not_found", // 目标目录不存在（ENOENT）
+  "not_directory", // 目标路径不是目录（ENOTDIR 或普通文件）
+  "permission_denied", // 目标目录无权限访问（EACCES / EPERM）
+]); // 结束错误码枚举定义
+export type BrowseDirectoryErrorCode = z.output<typeof BrowseDirectoryErrorCodeSchema>; // 导出目录浏览错误码联合类型
+
+export const BrowseDirectoryQuickRootSchema = z.object({ // 定义常用快捷根目录 Chip 数据结构
+  label: z.string().min(1), // 面向用户的简短展示标签（如主目录 ~ 或高频父目录名）
+  path: z.string().min(1), // 目标主机上真实存在的规范绝对路径
+}); // 结束快捷根结构定义
+export type BrowseDirectoryQuickRoot = z.output<typeof BrowseDirectoryQuickRootSchema>; // 导出快捷根类型
+
+export const BrowseDirectoryEntrySchema = z.object({ // 定义目录浏览单条子目录项结构
+  name: z.string().min(1), // 子目录名称（用于列表展示与排序）
+  path: z.string().min(1), // 子目录绝对路径（点击进入或选中探测）
+  isGitRepo: z.boolean(), // 是否存在 .git 标记（用于 UI 展示 Git 仓徽标）
+}); // 结束目录项结构定义
+export type BrowseDirectoryEntry = z.output<typeof BrowseDirectoryEntrySchema>; // 导出目录项类型
+
+export const BrowseDirectoryOutputSchema = z.object({ // 定义目录浏览出参完整契约（CONTRACT-MRW001-01）
+  currentPath: z.string().min(1), // 当前规范化目录路径
+  parentPath: z.string().min(1).nullable(), // 上级目录路径，到达文件系统卷根时为 null
+  sep: z.string().min(1), // 目标主机路径分隔符（`/` 或 `\`）
+  quickRoots: z.array(BrowseDirectoryQuickRootSchema), // 动态探测去重后的常用快捷根目录（最多 8 项）
+  entries: z.array(BrowseDirectoryEntrySchema), // 过滤并按名排序后的子目录列表（最多 200 项）
+  truncated: z.boolean(), // 是否因超过 limit 截断，供前端展示筛选引导提示
+  errorCode: BrowseDirectoryErrorCodeSchema.nullable(), // 结构化错误码，成功时为 null
+  message: z.string().nullable(), // 面向用户的中文错误提示，成功时为 null
+}); // 结束 BrowseDirectoryOutputSchema 定义
+export type BrowseDirectoryOutput = z.output<typeof BrowseDirectoryOutputSchema>; // 导出目录浏览出参类型
+
+/**
+ * CONTRACT-MRW001-02：服务端 Git 仓库探测入参与出参 Schema。
+ */
+export const ProbeGitRepoInputSchema = z.object({ // 定义 Git 仓库探测入参校验规则
+  path: z.string().trim().min(1, "路径不能为空").max(4096).refine(hasNoNullByte, "路径不能包含非法 NUL 字符"), // 必填非空路径，拒绝超长与 NUL 字符
+}); // 结束 ProbeGitRepoInputSchema 定义
+export type ProbeGitRepoInput = z.output<typeof ProbeGitRepoInputSchema>; // 导出探测入参类型
+
+export const ProbeGitRepoErrorCodeSchema = z.enum([ // 定义 Git 探测结构化错误码枚举
+  "not_found", // 路径不存在
+  "not_directory", // 路径不是目录
+  "permission_denied", // 无权限读取目录
+  "not_git_repo", // 目录不属于任何 Git 仓库
+  "root_forbidden", // 路径或解析出的 Git 根为文件系统卷根，安全禁止注册
+]); // 结束探测错误码枚举定义
+export type ProbeGitRepoErrorCode = z.output<typeof ProbeGitRepoErrorCodeSchema>; // 导出探测错误码联合类型
+
+export const ProbeGitRepoOutputSchema = z.object({ // 定义 Git 仓库探测出参契约（CONTRACT-MRW001-02）
+  inputPath: z.string(), // 原始去空白后的输入路径
+  resolvedPath: z.string(), // 展开 `~` 并规范化后的绝对路径（存在目录为 realpath）
+  exists: z.boolean(), // 路径是否存在
+  isDirectory: z.boolean(), // 路径是否为目录
+  isGitRepo: z.boolean(), // 是否为合法可注册 Git 仓库（含其子目录）
+  isSubdirectory: z.boolean(), // 是否为 Git 仓库内部子目录（非仓根）
+  gitRoot: z.string().nullable(), // 经 realpath 规范化后的 Git 仓根路径，非法时为 null
+  repoName: z.string().nullable(), // 仓库展示名（仓根末级目录名）
+  defaultBranch: z.string().nullable(), // 轻量探测的默认分支（优先 origin/HEAD，其次当前 HEAD）
+  alreadyRegistered: z.boolean(), // 该仓根是否已注册在目标 Paseo 实例中
+  existingProjectId: z.string().nullable(), // 若已注册则返回对应的既有 Project ID
+  errorCode: ProbeGitRepoErrorCodeSchema.nullable(), // 结构化错误码，合法 Git 仓时为 null
+  message: z.string().nullable(), // 面向用户的中文状态或错误说明
+}); // 结束 ProbeGitRepoOutputSchema 定义
+export type ProbeGitRepoOutput = z.output<typeof ProbeGitRepoOutputSchema>; // 导出探测出参类型
+
+/**
+ * CONTRACT-MRW001-03：服务端本地 Git 项目注册入参与出参 Schema。
+ */
+export const RegisterProjectInputSchema = z.object({ // 定义项目注册入参校验规则
+  path: z.string().trim().min(1, "路径不能为空").max(4096).refine(hasNoNullByte, "路径不能包含非法 NUL 字符"), // 必填待注册本地目录路径
+  useGitRoot: z.boolean().optional().default(true), // 当输入为 Git 子目录时是否自动回退注册其仓根（默认 true）
+}); // 结束 RegisterProjectInputSchema 定义
+export type RegisterProjectInput = z.output<typeof RegisterProjectInputSchema>; // 导出注册入参输出类型
+export type RegisterProjectRawInput = z.input<typeof RegisterProjectInputSchema>; // 导出注册原始入参类型
+
+export const RegisterProjectOutputSchema = z.object({ // 定义项目注册出参契约（CONTRACT-MRW001-03）
+  projectId: z.string().min(1), // 目标 Paseo 实例中确认落盘或复用的 Project ID
+  displayName: z.string().min(1), // 面向前端展示的项目名称
+  rootPath: z.string().min(1), // 规范化后的 Git 仓库根目录绝对路径
+  alreadyRegistered: z.boolean(), // 是否命中已有项目幂等返回
+  resolvedFromSubdirectory: z.boolean(), // 是否由 Git 子目录自动切根解析得到
+}); // 结束 RegisterProjectOutputSchema 定义
+export type RegisterProjectOutput = z.output<typeof RegisterProjectOutputSchema>; // 导出注册出参类型

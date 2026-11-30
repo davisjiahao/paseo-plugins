@@ -327,7 +327,56 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
     } // 结束订阅生命周期。
   }); // 结束宿主导航偏好覆盖。
 
-  await t.test("10. TC-MSG001-06: collapsedMultiRepos 默认展开、旧版 v1 兼容、坏值清洗、Host/工作区/仓隔离与幂等无通知", () => { // 验证 CONTRACT-MSG001-04 子仓折叠态全契约
+  await t.test("10. TC-MRW001-02: singleRepoIsolationMode 默认值、旧快照/非法枚举回退与持久化重建恢复", async () => { // 验证单仓隔离模式记忆与兼容（DEC-MRW001-06）
+    store.resetUiStoreForTest(); // 重置至全新默认态
+    assert.equal(store.getUiStoreSnapshot().singleRepoIsolationMode, "branch-off"); // 默认值必须为 branch-off
+
+    const unsub = store.subscribeUiStore(() => {}); // 激活跨标签 storage 监听以模拟重载旧快照
+    try { // 确保测试结束释放订阅
+      // 1. 读取不含 singleRepoIsolationMode 的旧版 v1 快照：回退 branch-off 且保留既有字段
+      fakeWin.localStorage.setItem( // 写入缺少新字段的旧快照
+        store.UI_STORE_STORAGE_KEY, // 沿用既有 v1 存储键
+        JSON.stringify({ toolbarCollapsed: true, diffViewMode: "split" }), // 旧快照仅含历史字段
+      ); // 结束写入
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发 store 重新反序列化校验
+      assert.equal(store.getUiStoreSnapshot().singleRepoIsolationMode, "branch-off"); // 缺字段安全回退 branch-off
+      assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, true); // 保留其他有效字段
+      assert.equal(store.getUiStoreSnapshot().diffViewMode, "split"); // 保留其他有效字段
+
+      // 2. 读取携带非法枚举值的快照：回退 branch-off 且保留其他有效字段
+      fakeWin.localStorage.setItem( // 写入非法枚举值快照
+        store.UI_STORE_STORAGE_KEY, // 同一存储键
+        JSON.stringify({ toolbarCollapsed: true, singleRepoIsolationMode: "invalid-mode" }), // 非法模式值
+      ); // 结束写入
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发反序列化校验
+      assert.equal(store.getUiStoreSnapshot().singleRepoIsolationMode, "branch-off"); // 非法枚举回退 branch-off
+      assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, true); // 其余字段无损保留
+
+      // 3. 写入 local 后持久化并校验重新加载恢复为 local
+      store.setSingleRepoIsolationMode("local"); // 切换为直接打开本地目录模式
+      assert.equal(store.getUiStoreSnapshot().singleRepoIsolationMode, "local"); // 内存态同步更新
+      assert.equal( // 校验写入 localStorage 的持久化值
+        web.readLocalJson<{ singleRepoIsolationMode?: string }>(store.UI_STORE_STORAGE_KEY, {}).singleRepoIsolationMode, // 读取存储值
+        "local", // 断言持久化为 local
+      ); // 结束断言
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 模拟重建/刷新从 storage 读回
+      assert.equal(store.getUiStoreSnapshot().singleRepoIsolationMode, "local"); // 确认恢复为 local
+
+      // 4. 写入 checkout-branch 后持久化并校验重新加载恢复为 checkout-branch
+      store.setSingleRepoIsolationMode("checkout-branch"); // 切换为检出已有分支模式
+      assert.equal(store.getUiStoreSnapshot().singleRepoIsolationMode, "checkout-branch"); // 内存态同步更新
+      assert.equal( // 校验写入 localStorage 的持久化值
+        web.readLocalJson<{ singleRepoIsolationMode?: string }>(store.UI_STORE_STORAGE_KEY, {}).singleRepoIsolationMode, // 读取存储值
+        "checkout-branch", // 断言持久化为 checkout-branch
+      ); // 结束断言
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 模拟重建/刷新从 storage 读回
+      assert.equal(store.getUiStoreSnapshot().singleRepoIsolationMode, "checkout-branch"); // 确认恢复为 checkout-branch
+    } finally { // 释放订阅句柄
+      unsub(); // 清理 storage 监听
+    } // 结束 finally
+  }); // 结束 TC-MRW001-02 测试
+
+  await t.test("11. TC-MSG001-06: collapsedMultiRepos 默认展开、旧版 v1 兼容、坏值清洗、Host/工作区/仓隔离与幂等无通知", () => { // 验证 CONTRACT-MSG001-04 子仓折叠态全契约
     store.resetUiStoreForTest(); // 从全新默认态开始
     assert.deepEqual(store.getUiStoreSnapshot().collapsedMultiRepos, {}); // 默认为空对象即所有子仓默认展开
 

@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import {
   BranchListSchema,
+  BrowseDirectoryInputSchema, // 引入目录浏览入参 Schema 校验 MRW-001 契约边界
+  BrowseDirectoryOutputSchema, // 引入目录浏览出参 Schema 校验 MRW-001 契约结构
   CreateWorkspaceInputSchema,
   FileDiffSchema,
   ListMultiRepoWorkspacesInputSchema,
@@ -12,6 +14,10 @@ import {
   MultiRepoMetaSchema,
   MultiRepoSettingsSchema,
   PreArchiveCheckSchema,
+  ProbeGitRepoInputSchema, // 引入 Git 探测入参 Schema 校验空白与超长路径拦截
+  ProbeGitRepoOutputSchema, // 引入 Git 探测出参 Schema 校验错误码枚举
+  RegisterProjectInputSchema, // 引入项目注册入参 Schema 校验 useGitRoot 默认值
+  RegisterProjectOutputSchema, // 引入项目注册出参 Schema 校验幂等与切根标志
   RepoBindingSchema,
   RepoChangesSchema,
   RepositorySetSchema,
@@ -23,6 +29,7 @@ import {
 } from "../shared/schema";
 import {
   attachRepoRpc,
+  browseDirectoryRpc, // 引入目录浏览独立具名 RPC 契约
   createWorkspaceRpc,
   detachRepoRpc,
   getFileDiffRpc,
@@ -32,6 +39,8 @@ import {
   listMultiRepoWorkspacesRpc,
   multiRepoContracts,
   preArchiveCheckRpc,
+  probeGitRepoRpc, // 引入 Git 探测独立具名 RPC 契约
+  registerProjectRpc, // 引入项目注册独立具名 RPC 契约
   watchSummarySubscription,
 } from "../shared/rpc";
 import {
@@ -276,3 +285,60 @@ test("git-exec: mapWithConcurrency 严格限制最大并发且保持结果顺序
   assert.ok(peak >= 2, `峰值并发 ${peak} 应实际并发执行`);
   assert.deepEqual(results, items.map((n) => n * 10));
 });
+
+test("MRW-001 shared/schema & rpc: 新增 3 个项目浏览/探测/注册契约与默认值及边界校验", () => { // 验证 CONTRACT-01..03 共享契约独立导出与边界
+  assert.equal(Object.keys(multiRepoContracts).length, 10); // 确认一期聚合契约仍保持 10 项不破坏既有接口
+  for (const rpc of [browseDirectoryRpc, probeGitRepoRpc, registerProjectRpc]) { // 校验 3 个独立具名 RPC 名称均符合 SDK 命名规则
+    assert.match(rpc.name, /^multi_repo\.[a-z][a-z0-9_]*$/); // 严格匹配 multi_repo.<snake_case>
+  } // 结束名称校验
+  assert.equal(browseDirectoryRpc.name, "multi_repo.browse_directory"); // 核对浏览目录 RPC 传输名
+  assert.equal(probeGitRepoRpc.name, "multi_repo.probe_git_repo"); // 核对探测 Git 仓 RPC 传输名
+  assert.equal(registerProjectRpc.name, "multi_repo.register_project"); // 核对注册项目 RPC 传输名
+
+  const browseInput = BrowseDirectoryInputSchema.parse({}); // 校验 browse 入参默认值
+  assert.equal(browseInput.showHidden, false); // 默认跳过隐藏目录
+  assert.equal(browseInput.limit, 200); // 默认上限 200
+  assert.equal(BrowseDirectoryInputSchema.safeParse({ path: "/tmp\0bad" }).success, false); // 拒绝含 NUL 路径
+  assert.equal(BrowseDirectoryInputSchema.safeParse({ limit: 201 }).success, false); // 拒绝超 200 上限
+
+  BrowseDirectoryOutputSchema.parse({ // 校验 browse 出参完整结构
+    currentPath: "/Users/dev", // 当前路径
+    parentPath: "/Users", // 上级路径
+    sep: "/", // 分隔符
+    quickRoots: [{ label: "主目录 (~)", path: "/Users/dev" }], // 快捷根列表
+    entries: [{ name: "repo-a", path: "/Users/dev/repo-a", isGitRepo: true }], // 目录条目
+    truncated: false, // 截断标记
+    errorCode: null, // 错误码
+    message: null, // 错误提示
+  }); // 结束 browse 出参校验
+
+  assert.equal(ProbeGitRepoInputSchema.safeParse({ path: "  " }).success, false); // 拒绝空白路径
+  assert.equal(ProbeGitRepoInputSchema.safeParse({ path: "/tmp\0x" }).success, false); // 拒绝含 NUL 路径
+  ProbeGitRepoOutputSchema.parse({ // 校验 probe 出参结构与枚举
+    inputPath: "/Users/dev/repo-a/src", // 输入路径
+    resolvedPath: "/Users/dev/repo-a/src", // 规范路径
+    exists: true, // 存在标志
+    isDirectory: true, // 目录标志
+    isGitRepo: true, // Git 仓标志
+    isSubdirectory: true, // 子目录标志
+    gitRoot: "/Users/dev/repo-a", // 仓根路径
+    repoName: "repo-a", // 仓库名
+    defaultBranch: "main", // 默认分支
+    alreadyRegistered: false, // 已注册标志
+    existingProjectId: null, // 已有项目 ID
+    errorCode: null, // 错误码
+    message: null, // 提示文案
+  }); // 结束 probe 出参校验
+
+  const regInput = RegisterProjectInputSchema.parse({ path: " /Users/dev/repo-a " }); // 校验 register 入参 trim 与默认值
+  assert.equal(regInput.path, "/Users/dev/repo-a"); // 自动去除首尾空白
+  assert.equal(regInput.useGitRoot, true); // 默认允许子目录自动回退仓根
+  assert.equal(RegisterProjectInputSchema.safeParse({ path: "/tmp\0x" }).success, false); // 拒绝含 NUL 路径
+  RegisterProjectOutputSchema.parse({ // 校验 register 出参结构
+    projectId: "proj-1", // 项目 ID
+    displayName: "repo-a", // 展示名
+    rootPath: "/Users/dev/repo-a", // 规范根路径
+    alreadyRegistered: false, // 是否已注册
+    resolvedFromSubdirectory: true, // 是否来自子目录解析
+  }); // 结束 register 出参校验
+}); // 结束 MRW-001 共享契约测试

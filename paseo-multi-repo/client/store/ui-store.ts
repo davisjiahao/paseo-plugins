@@ -8,6 +8,9 @@ export const UI_STORE_STORAGE_KEY = "paseo-multi-repo.ui-state.v1";
 
 export type DiffViewMode = "unified" | "split";
 
+/** MRW-001：单仓工作区隔离模式枚举，持久化记住用户最近选择的单仓打开方式（DEC-MRW001-06）。 */
+export type SingleRepoIsolationMode = "branch-off" | "local" | "checkout-branch"; // 支持新建 Worktree 分支、直开本地目录与检出已有分支三种模式
+
 export interface UiStoreState {
   /** 折叠的项目分组 key 集合（已按 Host 作用域隔离）。 */
   readonly collapsedProjects: Readonly<Record<string, true>>;
@@ -31,6 +34,8 @@ export interface UiStoreState {
   /** 顶部工具栏与搜索区是否折叠（持久化保存，折叠后为会话列表腾出更多纵向空间）。 */
   readonly toolbarCollapsed: boolean;
   readonly hostHeaderNavCollapsed: boolean; // 独立保存宿主顶部导航折叠偏好。
+  /** MRW-001：新建工作区向导中单仓模式的默认隔离策略，默认 `"branch-off"`（DEC-MRW001-06）。 */
+  readonly singleRepoIsolationMode: SingleRepoIsolationMode; // 持久化设备级单仓隔离模式偏好，避免污染 host 级 pluginSettings
   // 决策 C：移除多余的 showEmptyWorkspaces 开关字段，空工作区规则由侧边栏模型固定收敛
 }
 
@@ -47,6 +52,7 @@ function createEmptyState(): UiStoreState {
     // 顶部工具栏默认展开，供用户按需收起（决策 C 已移除 showEmptyWorkspaces 开关）
     toolbarCollapsed: false,
     hostHeaderNavCollapsed: false, // 首次使用仍显示宿主顶部导航。
+    singleRepoIsolationMode: "branch-off", // 默认新建 Worktree 分支模式，与既有单仓行为保持安全一致
   };
 }
 
@@ -76,6 +82,13 @@ function sanitizeStringMap(raw: unknown): Record<string, string> {
   return result;
 }
 
+function sanitizeSingleRepoIsolationMode(raw: unknown): SingleRepoIsolationMode { // 校验并清洗单仓隔离模式持久化值，兼容旧快照与非法枚举
+  if (raw === "branch-off" || raw === "local" || raw === "checkout-branch") { // 仅放行受支持的三种合法隔离枚举
+    return raw; // 返回有效持久化值
+  } // 结束合法枚举判定
+  return "branch-off"; // 旧版 v1 快照缺失或包含非法值时安全回退默认 "branch-off"
+} // 结束单仓模式清洗辅助
+
 function sanitizeState(raw: unknown): UiStoreState {
   if (!isPlainRecord(raw)) {
     return createEmptyState();
@@ -92,6 +105,7 @@ function sanitizeState(raw: unknown): UiStoreState {
     // 兼容旧版 localStorage 快照：缺省字段安全回退默认值，旧快照若含冗余字段则自动忽略（决策 D）
     toolbarCollapsed: typeof raw.toolbarCollapsed === "boolean" ? raw.toolbarCollapsed : false,
     hostHeaderNavCollapsed: raw.hostHeaderNavCollapsed === true, // 旧 v1 快照缺少该字段时保持展开。
+    singleRepoIsolationMode: sanitizeSingleRepoIsolationMode(raw.singleRepoIsolationMode), // 兼容旧 v1 快照与非法枚举值，保留其余全部有效偏好
   };
 }
 
@@ -373,6 +387,17 @@ export function setHostHeaderNavCollapsed(collapsed: boolean): void { // 显式�
     return { ...prev, hostHeaderNavCollapsed: collapsed }; // 保留其余插件偏好。
   }); // 完成状态提交。
 } // 结束宿主导航状态设置。
+
+/**
+ * MRW-001：显式切换并持久化单仓工作区隔离模式（DEC-MRW001-06），影响新建工作区向导单仓默认选项。
+ */
+export function setSingleRepoIsolationMode(mode: SingleRepoIsolationMode): void { // 导出单仓隔离模式写入入口
+  const safeMode = sanitizeSingleRepoIsolationMode(mode); // 运行时兜底清洗，防止非法字符串写入存储
+  updateState((prev) => { // 复用统一状态更新与 localStorage 同步通道
+    if (prev.singleRepoIsolationMode === safeMode) return prev; // 值未变化时跳过写入与订阅通知
+    return { ...prev, singleRepoIsolationMode: safeMode }; // 保留其余全部 UI 状态字段
+  }); // 结束状态更新
+} // 结束单仓模式持久化函数
 
 // 决策 C：已移除 toggleShowEmptyWorkspaces / setShowEmptyWorkspaces，保持 UI Store 最小够用
 

@@ -17,6 +17,15 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { verifyMsg001 } from "./msg001-cases.mjs"; // 引入 MSG-001 侧边栏按子仓挂载会话真浏览器验收套件
+import { // 引入 MRW-001 模块化 E2E 验收套件与 U4 隔离取证守卫
+  MRW001_CASE_IDS, // MRW-001 全部 10 条必测用例 ID（TC-MRW001-13..21, 23）
+  assertPluginIsolatedHomeOrAbort, // 注册前硬门槛：校验临时插件进程 PASEO_HOME realpath === TMP_PASEO_HOME
+  captureRealHomeSnapshot, // 启动前只读采集真实 ~/.paseo 摘要基线（绝不输出凭据原文）
+  cleanupMrw001Fixtures, // 安全清理 MRW-001 临时占用 worktree 与撞名哨兵目录
+  runMrw001E2eCases, // MRW-001 真实浏览器全链路验收主入口
+  setupMrw001Fixtures, // 构造 MRW-001 多分支、未注册 3 仓、非法路径与同名双仓夹具
+  verifyRealHomeUnpolluted, // 清理后只读复核真实 ~/.paseo 零污染状态
+} from "./mrw001-cases.mjs"; // 复用模块化 MRW-001 套件避免主脚本膨胀
 
 const require = createRequire(import.meta.url);
 const playwrightPath =
@@ -26,10 +35,16 @@ const { chromium } = require(playwrightPath);
 const CHROME_EXECUTABLE =
   process.env.PASEO_E2E_CHROME_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const PASEO_APP_URL = process.env.PASEO_APP_URL || "https://app.paseo.sh";
-const IS_ISOLATED =
-  process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1";
 const IS_MSG001 = // 支持显式 --msg001 或 PASEO_E2E_MSG001=1 触发 MSG-001 验收用例接入
   process.argv.includes("--msg001") || process.env.PASEO_E2E_MSG001 === "1"; // 仅在显式开启时串联 TC-MSG001-13..18
+const IS_MRW001_EXPLICIT = // 支持显式 --mrw001 或环境变量触发 MRW-001 全链路验收
+  process.argv.includes("--mrw001") || process.env.PASEO_E2E_MRW001 === "1"; // 解析 MRW-001 显式开关
+const IS_MSG001_EXCLUSIVE = // 识别 --msg001 独占运行模式（显式同时传 --mrw001 时允许合并执行）
+  IS_MSG001 && !IS_MRW001_EXPLICIT; // 保留 MSG-001 独占隔离语义
+const IS_ISOLATED = // 隔离模式开关：显式 --mrw001 强制启用隔离 daemon 以满足 U4 真实 ~/.paseo 零污染红线
+  process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1" || IS_MRW001_EXPLICIT; // 确保 MRW-001 绝不触碰宿主机真实 ~/.paseo
+const RUN_MRW001 = // 判定本轮是否执行 MRW-001 套件：--isolated（非 --msg001 独占）或显式 --mrw001 均执行
+  (IS_ISOLATED && !IS_MSG001_EXCLUSIVE) || IS_MRW001_EXPLICIT; // 统一开关供 U4、夹具与套件接线复用
 const PLUGIN_ROOT_DIR = path.resolve(import.meta.dirname, "../..");
 const DAEMON_HOST = process.env.PASEO_DAEMON_HOST || "127.0.0.1";
 let DAEMON_PORT = process.env.PASEO_DAEMON_PORT || "6767";
@@ -369,8 +384,12 @@ async function clickFirstMatching(page, selectors, timeoutMs = 6000) {
       for (let i = 0; i < count; i++) {
         const item = loc.nth(i);
         if (await item.isVisible().catch(() => false)) {
-          await item.click();
-          return true;
+          try { // 使用短超时点击，被遮挡或瞬态卸载时继续尝试下一候选避免卡死
+            await item.click({ timeout: 2500 }); // 单次点击限制 2500ms 防止在遮挡层上空等 30s
+            return true; // 命中并点击成功后立即返回
+          } catch { // 当前候选无法点击时继续遍历后续候选元素
+            // continue to next candidate
+          } // 结束单次点击容错
         }
       }
     }
@@ -442,13 +461,21 @@ async function openSettingsScreen(page) {
  */
 async function closeSettingsToMain(page) {
   for (let attempt = 0; attempt < 3; attempt++) {
+    // 先清理可能尚未关闭的内层设置 Modal 遮挡层，防止拦截外层关闭/返回按钮
+    const visibleDialog = page.locator('[role="dialog"] >> visible=true').first(); // 定位当前可见内层弹窗
+    if (await visibleDialog.isVisible().catch(() => false)) { // 若仍有可见内层弹窗则优先退出
+      await page.keyboard.press("Escape").catch(() => {}); // 尝试按 Escape 关闭内层弹窗
+      await visibleDialog.waitFor({ state: "hidden", timeout: 2000 }).catch(() => {}); // 等待内层弹窗隐藏卸载
+    } // 结束内层弹窗清理
+
     const stillInSettings = await page
       .evaluate(() => {
         const t = document.body?.innerText || "";
         return (
           window.location.pathname.includes("/settings") ||
           t.includes("Repository Sets 预设模板") ||
-          t.includes("Multi-Repo (KanDev + Atrium)")
+          t.includes("Workspaces (Multi-Repo)") || // 适配新版侧边栏视图标题 Workspaces (Multi-Repo)
+          t.includes("Multi-Repo (KanDev + Atrium)") // 兼容旧版侧边栏视图标题
         );
       })
       .catch(() => false);
@@ -457,11 +484,11 @@ async function closeSettingsToMain(page) {
     const closed = await clickFirstMatching(
       page,
       [
-        (p) => p.locator('[aria-label*="关闭设置" i], [aria-label*="Close" i], [aria-label*="关闭" i]'),
-        (p) => p.getByRole("button", { name: /关闭|Done|Close/i }),
-        (p) => p.getByText(/^返回$|^Back$/i),
+        (p) => p.getByText(/^返回$|^Back$/i), // 优先点击明确的「返回 / Back」导航按钮
+        (p) => p.locator('[aria-label*="关闭设置" i], [aria-label*="Close Settings" i]'), // 其次点击精确的「关闭设置」按钮（禁点裸 backdrop [aria-label="关闭"]）
+        (p) => p.getByRole("button", { name: /^完成$|^Done$|^关闭设置$/i }), // 兜底语义明确的完成/关闭设置按钮
       ],
-      1800,
+      2500, // 缩短候选搜索总耗时，及时进入 Escape/goBack 兜底
     );
     if (!closed) {
       await page.keyboard.press("Escape").catch(() => {});
@@ -520,7 +547,15 @@ async function switchSidebarView(page, targetTitle) {
 
   // 记录当前激活的视图（优先从下拉触发器 aria-label 提取，再兜底 DOM 选中态）
   const previousInfo = await page.evaluate((ariaLabel) => {
-    const candidates = ["默认视图", "Default view", "Default", "默认", "Atrium", "Multi-Repo (KanDev + Atrium)"];
+    const candidates = [ // 同步覆盖新版 Workspaces (Multi-Repo) 与历史旧标题
+      "默认视图",
+      "Default view",
+      "Default",
+      "默认",
+      "Atrium",
+      "Workspaces (Multi-Repo)", // index.client.tsx 当前注册的多仓侧栏视图标题
+      "Multi-Repo (KanDev + Atrium)", // 历史旧版多仓侧栏视图标题兼容
+    ]; // 结束候选视图标题列表
     const selected = [];
     if (ariaLabel && ariaLabel.includes(":")) {
       selected.push(ariaLabel.split(":").slice(1).join(":").trim());
@@ -537,11 +572,12 @@ async function switchSidebarView(page, targetTitle) {
     return { selected, availableMatches: candidates.filter((c) => text.includes(c)), preview: text.slice(0, 600) };
   }, triggerAria);
 
-  const clicked = await clickFirstMatching(
-    page,
-    [(p) => p.getByText(targetTitle, { exact: true }), (p) => p.getByText(targetTitle, { exact: false })],
-    5000,
-  );
+  const targetTitles = Array.isArray(targetTitle) ? targetTitle : [targetTitle]; // 支持传入候选标题数组以兼容新旧版本视图名
+  const matchers = targetTitles.flatMap((title) => [ // 为每个候选标题生成精确与模糊匹配器
+    (p) => p.getByText(title, { exact: true }), // 优先精确匹配
+    (p) => p.getByText(title, { exact: false }), // 兜底包含匹配
+  ]); // 结束匹配器构造
+  const clicked = await clickFirstMatching(page, matchers, 5000); // 点击首个匹配的目标侧栏视图
   await page.waitForTimeout(700);
   return { clicked, previousInfo };
 }
@@ -714,28 +750,61 @@ async function startIsolatedDaemon(port) {
   throw new Error(`Isolated daemon started but paseo-multi-repo not running: ${pluginStatus}`);
 }
 
+/**
+ * 辅助：检测给定 PID 进程是否已完全退出（使用 kill(pid, 0) 无害探活，ESRCH 即确认已退出）。
+ * 原因：U4 与 T3 清理要求校验临时 daemon 进程 PID 真实退出且端口可重绑，避免残留僵尸进程占用句柄。
+ * 业务背景：仅检查本脚本启动的隔离临时 daemon PID，不触碰任何宿主进程。
+ * 影响范围：主脚本 finally 清理阶段。
+ */
+function isPidExited(pid) { // 定义进程退出探活辅助
+  if (!Number.isInteger(pid) || pid <= 0) return true; // 无有效 PID 时视为无残留进程
+  try { // 发送 0 信号仅做存活检测不终止进程
+    process.kill(pid, 0); // 若不抛错说明进程仍在存活
+    return false; // 尚未退出
+  } catch (err) { // 捕获系统错误码判定是否已退出
+    return err?.code === "ESRCH"; // ESRCH 表示进程已不存在（彻底退出）
+  } // 结束异常分支
+} // 结束进程退出检测函数
+
+/**
+ * 辅助：等待并读取多仓侧边栏中指定工作区行的操作菜单按钮（兼容新版 hover-reveal 行尾操作条与旧版常驻按钮）。
+ * 原因：MultiRepoSidebar L1 行尾操作条改为 hover-reveal，不先 hover 会导致 Case 4/5 找不到操作菜单按钮。
+ * 业务背景：保持一期 Case 4/5 兼容并避免因 UI 交互演进引起假失败。
+ * 影响范围：Case 4 打开多仓 Diff 面板与 Case 5 打开安全归档弹窗。
+ */
+async function revealAndClickMultiWsMenuBtn(page, wsTitle) { // 定义 hover 显露并点击多仓操作菜单按钮辅助
+  const wsRow = page.locator(`[aria-label="多仓工作区 ${wsTitle}"]`).first(); // 定位目标 L1 多仓工作区行
+  if (await wsRow.isVisible().catch(() => false)) { // 行可见时先 hover 显露紧凑操作条
+    await wsRow.hover().catch(() => {}); // 触发 hover-reveal 挂载行尾按钮
+    await page.waitForTimeout(250); // 等待 hover 状态提交渲染
+  } // 结束 hover 触发
+  const wsMenuBtn = page.locator(`[aria-label*="${wsTitle}"][aria-label*="操作菜单"]`).first(); // 定位操作菜单按钮
+  if ((await wsMenuBtn.count()) > 0 && (await wsMenuBtn.isVisible().catch(() => false))) { // 按钮已可见则直接点击
+    await wsMenuBtn.click({ timeout: 5000 }); // 打开多仓操作菜单弹窗
+    await page.waitForTimeout(500); // 等待弹窗渲染完成
+    return true; // 返回打开成功
+  } // 结束点击判断
+  return false; // 未找到可点击的操作菜单按钮
+} // 结束多仓操作菜单打开辅助
+
 async function main() {
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
   cleanStaleArtifacts();
 
-  let isolatedDaemonStarted = false;
-  if (IS_ISOLATED) {
-    if (!process.env.PASEO_DAEMON_PORT) {
-      const freePort = await probeFreeLoopbackPort(16767, 16899);
-      if (!freePort) throw new Error("无法找到空闲回环端口启动隔离 Daemon");
-      DAEMON_PORT = String(freePort);
-    }
-    await startIsolatedDaemon(DAEMON_PORT);
-    isolatedDaemonStarted = true;
-  }
-
+  let isolatedDaemonStarted = false; // 标记临时隔离 daemon 是否已进入启动流程（供 finally 决定是否停服）
+  let isolatedDaemonPid = null; // 保存临时隔离 daemon PID（供 finally 校验进程彻底退出）
   let daemonPassword = process.env.PASEO_DAEMON_PASSWORD || "";
   const envPairingUrl = process.env.PASEO_PAIRING_URL || "";
   const secretCandidates = [envPairingUrl].filter(Boolean);
 
+  // U4 步骤 1：在启动临时隔离 daemon 前纯本地只读采集真实 ~/.paseo 摘要基线（绝不修改或暴露敏感内容）
+  const u4BeforeSnapshot = IS_ISOLATED ? captureRealHomeSnapshot() : null; // 隔离/MRW-001 模式启动前采集只读对照基线
+
   const report = {
     startedAt: new Date().toISOString(),
-    mode: IS_ISOLATED ? "isolated" : "host",
+    mode: IS_ISOLATED ? "isolated" : "attached", // 严格按规范输出字面运行模式（isolated / attached）
+    mrw001Enabled: RUN_MRW001, // 显式标注本轮是否启用 MRW-001 模块化验收套件
+    runMrw001: RUN_MRW001, // 保留旧字段兼容历史读取脚本
     appUrl: PASEO_APP_URL,
     daemonTarget: `${DAEMON_HOST}:${DAEMON_PORT}`,
     tmpPaseoHome: TMP_PASEO_HOME,
@@ -743,18 +812,13 @@ async function main() {
     chromePath: CHROME_EXECUTABLE,
     playwrightPath,
     nodeVersion: process.version,
-    daemonConfig: IS_ISOLATED
-      ? {
-          exists: true,
-          isolated: true,
-          appBaseUrl: PASEO_APP_URL,
-          allowedOrigins: [PASEO_APP_URL],
-          listen: `${DAEMON_HOST}:${DAEMON_PORT}`,
-          passwordEnabled: false,
-          passwordIsBcrypt: false,
-          relayEnabled: false,
-        }
-      : inspectDaemonConfig(),
+    daemonConfig: null, // 延迟到端口确定后填充，确保记录实际监听端口
+    u4: { // U4 隔离硬门槛与真实 ~/.paseo 零污染结构化取证区
+      enabled: IS_ISOLATED, // 是否启用 U4 隔离对照
+      beforeSnapshot: u4BeforeSnapshot, // 启动前真实 ~/.paseo 只读摘要基线
+      gate: null, // 注册前插件进程 PASEO_HOME 硬门槛取证记录
+      postCleanup: null, // 清理后真实 ~/.paseo 零污染复核结果
+    }, // 结束 U4 报告段初始化
     pushLatencyMs: null,
     cases: {
       case1_entryReachability: { status: "NOT_RUN", details: "" },
@@ -769,27 +833,40 @@ async function main() {
     artifacts: [],
     cleanup: {
       executed: false,
+      browserClosed: false, // 记录浏览器是否已显式关闭
       repoSetDeletedInUi: false,
       sidebarRestored: false,
       themeRestored: false,
       tempWorktreesRemoved: [],
       multiRepoRootRemoved: false,
+      mrw001MultiWorkspaceDirsRemoved: [], // 记录 MRW-001 套件创建的聚合工作区目录安全回收结果
       tempReposRemoved: false,
       registeredProjectsRemoved: [],
       workspacesArchived: [],
+      isolatedDaemonPid: null, // 记录临时隔离 daemon PID
+      isolatedDaemonPidExited: null, // 记录临时 daemon PID 退出确认态
       isolatedDaemonStopped: null,
       isolatedPortFreed: null,
       tmpHomeRemoved: null,
+      u4PostCleanupStatus: null, // 记录清理后真实 ~/.paseo 零污染复核状态
     },
     overallStatus: "RUNNING",
     blocker: null,
   };
 
+  if (RUN_MRW001) { // 预先为 MRW-001 全部用例分配报告槽位，保证前置门禁失败时也有明确记录
+    for (const caseId of MRW001_CASE_IDS) { // 遍历 TC-MRW001-13..21, 23
+      report.cases[caseId] = { status: "NOT_RUN", details: "等待前置步骤完成", checks: [] }; // 初始化状态槽位
+    } // 结束槽位初始化
+  } // 结束 MRW-001 槽位预分配
+
   const createdProjectIds = [];
   const createdWorkspaceIds = [];
   let singleWorkspaceId = null; // 记录 Case 3 对照用单仓工作区 ID，供 Case 2 精确排除防误命中
-  let multiWorkspaceId = null; // 记录 Case 2 创建的多仓工作区 ID，供 MSG-001 用例在归档前接入验收
+  let multiWorkspaceId = null; // 记录 Case 2 创建的多仓工作区 ID，供 Case 3 验完单仓后切回多仓
   let tempRepos = [];
+  let mrw001Fixtures = null; // 承接 MRW-001 夹具描述符供用例执行与 finally 强清理复用
+  let u4GateEvidence = null; // 承接注册前 U4 硬门槛通过后的脱敏取证对象
   let createdSetName = `E2E-Set-${RUN_ID}`;
   let createdSetSaved = false;
   let originalSidebarTitle = null;
@@ -804,16 +881,64 @@ async function main() {
   let context = null;
   let tracingStarted = false;
 
-  try {
+  try { // 全路径 try/finally：从临时 daemon 启动前一直覆盖到退出，确保任一环节报错均完整清理并落盘报告
+    if (IS_ISOLATED) { // 隔离模式：动态探测空闲回环端口并启动仅加载被测插件的无密码临时 daemon
+      if (!process.env.PASEO_DAEMON_PORT) { // 未显式指定端口时自动探测空闲回环端口
+        const freePort = await probeFreeLoopbackPort(16767, 16899); // 优先在 16767–16899 区间选端口
+        if (!freePort) throw new Error("无法找到空闲回环端口启动隔离 Daemon"); // 无可用端口抛错走 finally
+        DAEMON_PORT = String(freePort); // 更新隔离监听端口
+      } // 结束端口探测
+      report.daemonTarget = `${DAEMON_HOST}:${DAEMON_PORT}`; // 同步实际监听目标到报告
+      report.daemonConfig = { // 写入隔离 daemon 脱敏配置摘要
+        exists: true,
+        isolated: true,
+        appBaseUrl: PASEO_APP_URL,
+        allowedOrigins: [PASEO_APP_URL],
+        listen: `${DAEMON_HOST}:${DAEMON_PORT}`,
+        passwordEnabled: false,
+        passwordIsBcrypt: false,
+        relayEnabled: false,
+      }; // 结束配置摘要
+      isolatedDaemonStarted = true; // 先置位再启动，确保半途启动失败时 finally 仍尝试停服并回收临时目录
+      await startIsolatedDaemon(DAEMON_PORT); // 启动临时隔离 daemon 并等待 paseo-multi-repo running
+
+      if (RUN_MRW001) { // U4 步骤 2（首次任何注册前硬门槛）：校验插件进程 PASEO_HOME realpath === TMP_PASEO_HOME
+        try { // 执行严格进程环境取证，失败或错配立即中止绝不继续任何项目注册
+          u4GateEvidence = assertPluginIsolatedHomeOrAbort({ // 调用 MRW-001 套件 U4 硬门槛函数
+            tmpPaseoHome: TMP_PASEO_HOME, // 期望隔离 TMP_PASEO_HOME
+            daemonPort: DAEMON_PORT, // 本次隔离临时端口
+            pluginRootDir: PLUGIN_ROOT_DIR, // 被测插件仓库目录
+            execSafe, // 安全无 shell 命令执行器
+          }); // 结束硬门槛校验
+          report.u4.gate = u4GateEvidence; // 记录脱敏通过证据（仅 PID、路径与布尔相等结果）
+          isolatedDaemonPid = u4GateEvidence.daemonPid ?? null; // 记录精确 daemon PID 供 finally 校验退出
+        } catch (u4Err) { // U4 硬门槛未通过：记录状态并阻断后续全部注册与浏览器步骤
+          const gateStatus = u4Err?.u4Status === "FAIL" ? "FAIL" : "BLOCKED"; // 区分路径错配(FAIL)与取证失败(BLOCKED)
+          report.u4.gate = u4Err?.u4Evidence ?? { ok: false, status: gateStatus, reason: String(u4Err?.message || u4Err) }; // 记录失败取证
+          isolatedDaemonPid = u4Err?.u4Evidence?.daemonPid ?? isolatedDaemonPid; // 保留已定位的 PID 供清理
+          report.overallStatus = gateStatus; // 同步整体状态
+          report.blocker = { // 写入顶层阻塞说明
+            reason: "U4_ISOLATED_HOME_GATE_FAILED", // 明确错误码
+            summary: String(u4Err?.message || u4Err), // 失败详情
+          }; // 结束阻塞写入
+          for (const key of Object.keys(report.cases)) { // 全部用例标记对应阻塞/失败状态
+            report.cases[key] = { status: gateStatus, details: report.blocker.summary }; // 更新槽位
+          } // 结束槽位更新
+        } // 结束 U4 门禁异常捕获
+      } // 结束 MRW-001 U4 硬门槛
+    } else { // 宿主直连模式：读取只读配置摘要
+      report.daemonConfig = inspectDaemonConfig(); // 采集本机只读配置元数据
+    } // 结束模式分支初始化
+
     let pairingInfo = { ok: false, url: null, reason: "SKIPPED" };
-    if (!daemonPassword && !envPairingUrl && report.daemonConfig.passwordEnabled) {
+    if (report.overallStatus === "RUNNING" && !daemonPassword && !envPairingUrl && report.daemonConfig?.passwordEnabled) {
       pairingInfo = tryGetPairingUrl(secretCandidates);
     }
 
     const effectivePairingUrl = envPairingUrl || pairingInfo.url;
 
     // 若需要密码认证且无环境变量/配对链接，在 Node 进程内弹出 macOS 原生隐藏密码框（绝不经 shell 输出）
-    if (report.daemonConfig.passwordEnabled && !daemonPassword && !effectivePairingUrl) {
+    if (report.overallStatus === "RUNNING" && report.daemonConfig?.passwordEnabled && !daemonPassword && !effectivePairingUrl) {
       const promptRes = promptDaemonPasswordViaOsascript();
       if (promptRes.ok) {
         daemonPassword = promptRes.password;
@@ -834,7 +959,7 @@ async function main() {
       secretCandidates.push(daemonPassword);
     }
 
-    if (report.overallStatus !== "BLOCKED") {
+    if (report.overallStatus === "RUNNING") { // 仅当前置 U4 门禁与鉴权均正常时才启动浏览器执行用例
       browser = await chromium.launch({
         executablePath: CHROME_EXECUTABLE,
         headless: true,
@@ -856,8 +981,26 @@ async function main() {
         report.pageErrors.push(redactSecrets(err.message, secretCandidates));
       });
 
-      // 访问 Paseo Web App 并等待渲染首屏
-      await page.goto(PASEO_APP_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      // 访问 Paseo Web App 并等待渲染首屏（针对外网偶发抖动增加最多 3 次瞬态重试，单次超时放宽至 45_000 ms）
+      const gotoMaxAttempts = 3; // 首屏访问最多尝试 3 次，避免公网连接瞬态抖动直接阻断首屏进入
+      const transientGotoPattern = /Timeout|ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT/i; // 仅匹配可重试的瞬态网络超时与连接中断异常
+      for (let gotoAttempt = 1; gotoAttempt <= gotoMaxAttempts; gotoAttempt += 1) { // 按次尝试导航至 Paseo Web App 首屏
+        try { // 执行首屏页面导航
+          await page.goto(PASEO_APP_URL, { waitUntil: "domcontentloaded", timeout: 45_000 }); // 单次超时放宽至 45 秒
+          break; // 导航成功立即退出重试循环
+        } catch (gotoErr) { // 捕获首屏导航异常并判定是否可退避重试
+          const gotoErrMsg = gotoErr instanceof Error ? gotoErr.message : String(gotoErr ?? ""); // 提取异常文本用于瞬态匹配与日志记录
+          const isTransientNetErr = transientGotoPattern.test(gotoErrMsg); // 判定是否属于允许重试的瞬态网络故障
+          if (!isTransientNetErr || gotoAttempt >= gotoMaxAttempts) { // 非瞬态异常或已耗尽全部 3 次尝试时直接抛出失败
+            throw gotoErr; // 原样上抛导航错误
+          } // 结束终止条件判断
+          const backoffMs = 1_500 * gotoAttempt; // 短暂线性退避（1.5s / 3s）等待公网连接恢复
+          console.warn( // 记录瞬态重试日志方便回溯外网抖动
+            `[e2e] 首次导航 ${PASEO_APP_URL} 命中瞬态网络错误（第 ${gotoAttempt}/${gotoMaxAttempts} 次），${backoffMs}ms 后重试: ${redactSecrets(gotoErrMsg, secretCandidates)}`, // 脱敏打印重试原因
+          ); // 结束重试告警日志
+          await page.waitForTimeout(backoffMs); // 短暂退避后继续下一次导航尝试
+        } // 结束导航异常捕获
+      } // 结束首屏导航瞬态重试循环
       await page.getByText("直接连接", { exact: false }).waitFor({ timeout: 20_000 });
       await page.waitForTimeout(800);
 
@@ -904,9 +1047,9 @@ async function main() {
         // 仅在登录成功之后才开启 Playwright trace（保证密码输入绝不进入 trace）
         await context.tracing.start({ screenshots: true, snapshots: true });
         tracingStarted = true;
-        // 等待客户端插件完成注册（最多 10s）
+        // 等待客户端插件完成注册（最多 10s；MRW-001 统一文案为「新建工作区」，同时兼容旧版「新建多仓工作区」）
         await page
-          .getByText("新建多仓工作区", { exact: false })
+          .getByText(/新建(多仓)?工作区/) // 适配新版统一入口文案「新建工作区」
           .first()
           .waitFor({ timeout: 10_000 })
           .catch(() => {});
@@ -961,10 +1104,11 @@ async function main() {
         // =========================================================================
         // Case 1 · 插件加载与入口可达性
         // =========================================================================
-        const hasHeaderCreateBtn =
-          (await page.getByText("新建多仓工作区", { exact: false }).count()) > 0;
+        const hasHeaderCreateBtn = // MRW-001 入口文案已统一为「新建工作区」，同时保留旧文案兼容
+          (await page.getByText("新建工作区", { exact: false }).count()) > 0 ||
+          (await page.getByText("新建多仓工作区", { exact: false }).count()) > 0; // 检测侧栏或顶栏创建入口
 
-        // 打开 Command Center（Cmd+K）检索「新建多仓工作区」
+        // 打开 Command Center（Cmd+K）检索「新建工作区」（MRW-001 已统一文案）
         await page.keyboard.press("Meta+k").catch(() => {});
         await page.waitForTimeout(500);
         const cmdInput = page.locator('input[placeholder*="Search" i], input[placeholder*="搜索" i], input[placeholder*="Command" i], input[placeholder*="命令" i]').first();
@@ -974,10 +1118,10 @@ async function main() {
         }
         let commandCenterFound = false;
         if (await cmdInput.isVisible().catch(() => false)) {
-          await cmdInput.fill("新建多仓工作区");
+          await cmdInput.fill("新建工作区"); // 使用 MRW-001 统一后的 Command Center 标题检索
           await page.waitForTimeout(500);
           commandCenterFound =
-            (await page.getByText("新建多仓工作区", { exact: false }).count()) > 0;
+            (await page.getByText("新建工作区", { exact: false }).count()) > 0; // 验证命令面板命中插件向导入口
           // 关闭 Command Center：先清空输入/按 Escape，再点击遮罩左上角 (12, 12) 或 Meta+k 切换关闭
           await cmdInput.fill("").catch(() => {});
           await page.keyboard.press("Escape").catch(() => {});
@@ -997,8 +1141,11 @@ async function main() {
           }
         }
 
-        // 检查 Settings > Sidebar 中存在 Multi-Repo (KanDev + Atrium)，并记录当前视图
-        const sidebarSwitchProbe = await switchSidebarView(page, "Multi-Repo (KanDev + Atrium)");
+        // 检查 Settings > Sidebar 中存在 Workspaces (Multi-Repo)（兼容旧标题 Multi-Repo (KanDev + Atrium)），并记录当前视图
+        const sidebarSwitchProbe = await switchSidebarView(page, [ // 优先匹配 index.client.tsx 当前标题，兜底历史标题
+          "Workspaces (Multi-Repo)", // 当前版本侧栏视图名称
+          "Multi-Repo (KanDev + Atrium)", // 历史版本侧栏视图名称兼容
+        ]); // 结束侧栏切换
         const hasMultiRepoSidebarOpt = sidebarSwitchProbe.clicked;
         if (sidebarSwitchProbe.previousInfo?.selected?.length > 0) {
           const firstSel = sidebarSwitchProbe.previousInfo.selected.find(
@@ -1009,8 +1156,9 @@ async function main() {
         if (!originalSidebarTitle && sidebarSwitchProbe.previousInfo?.availableMatches?.length > 0) {
           // 优先推断非 Multi-Repo 的默认选项（如 Atrium 或 默认/Default）
           originalSidebarTitle =
-            sidebarSwitchProbe.previousInfo.availableMatches.find((m) => m !== "Multi-Repo (KanDev + Atrium)") ||
-            "Default";
+            sidebarSwitchProbe.previousInfo.availableMatches.find(
+              (m) => m !== "Workspaces (Multi-Repo)" && m !== "Multi-Repo (KanDev + Atrium)", // 排除新旧 Multi-Repo 视图名
+            ) || "Default";
         }
         if (hasMultiRepoSidebarOpt) {
           switchedSidebar = true;
@@ -1159,67 +1307,102 @@ async function main() {
           const shot02 = await captureAndInspect(page, "02-repo-set-saved.png");
           report.artifacts.push(shot02);
 
-          // 退出 Settings，打开「新建多仓工作区」向导
+          // 退出 Settings，打开「新建工作区」重构向导（适配 MRW-001 统一文案并优先从插件侧栏工具栏触发）
           await closeSettingsToMain(page);
           await page.waitForTimeout(600);
           const openedWizard = await clickFirstMatching(
             page,
             [
-              (p) => p.locator('[aria-label="新建多仓工作区"]'),
-              (p) => p.getByText("+ 新建多仓", { exact: false }),
-              (p) => p.getByText("新建多仓工作区", { exact: false }),
+              (p) => // 优先从插件自定义侧栏（含筛选框）定位专属「新建工作区」按钮避免误点宿主同名按钮
+                p
+                  .getByPlaceholder("筛选标题 / 分支 / 子仓 alias")
+                  .locator('xpath=ancestor::*[.//*[@aria-label="新建工作区"]][1]')
+                  .locator('[aria-label="新建工作区"]'),
+              (p) => p.locator('[aria-label="新建工作区"]'), // 新版统一无障碍标签
+              (p) => p.getByText("新建工作区", { exact: true }), // 新版精确按钮文案
+              (p) => p.locator('[aria-label="新建多仓工作区"]'), // 兼容旧版标签
+              (p) => p.getByText("+ 新建多仓", { exact: false }), // 兼容旧版简写
             ],
             5000,
           );
           await page.waitForTimeout(1000);
 
-          const wizardTitleVisible = await page
-            .getByText("新建多仓聚合工作区", { exact: false })
-            .isVisible()
-            .catch(() => false);
+          const wizardTitleVisible = // 通过重构向导标题「新建工作区」+ 插件向导特征搜索框双重验证已进入插件向导
+            ((await page.getByText("新建工作区", { exact: true }).first().isVisible().catch(() => false)) &&
+              (await page.getByPlaceholder("搜索本地 Git 仓库名或路径...").first().isVisible().catch(() => false))) ||
+            (await page.getByText("新建多仓聚合工作区", { exact: false }).isVisible().catch(() => false)); // 兼容旧版标题
           case2Details.push(`openedWizard=${openedWizard && wizardTitleVisible}`);
 
           if (wizardTitleVisible) {
-            // 1) 一键套用创建的 Repo Set
-            await page.getByText(`${createdSetName} (2)`, { exact: false }).click();
+            // 1) 一键套用创建的 Repo Set（优先使用稳定 aria-label，兜底文本匹配）
+            const setChipByAria = page.locator(`[aria-label="仓库组模板 ${createdSetName}"]`).first(); // 新版模板 Chip 定位器
+            if (await setChipByAria.isVisible().catch(() => false)) { // 新版向导命中模板 Chip
+              await setChipByAria.click(); // 点击一键套用双仓模板
+            } else { // 兜底旧版文本匹配
+              await page.getByText(`${createdSetName} (2)`, { exact: false }).first().click(); // 点击模板文本
+            } // 结束模板点击
             await page.waitForTimeout(800);
 
-            const selectedCountOk = await page
-              .getByText("选择本地 Git 仓库 (2 已选)", { exact: false })
-              .isVisible()
-              .catch(() => false);
+            const selectedCountOk = // MRW-001 选仓计数文案已更新为「已选 2 个」，同时兼容旧文案
+              (await page.getByText("已选 2 个", { exact: false }).first().isVisible().catch(() => false)) ||
+              (await page.getByText("选择本地 Git 仓库 (2 已选)", { exact: false }).first().isVisible().catch(() => false)); // 校验两仓已选
             case2Details.push(`appliedSet2Repos=${selectedCountOk}`);
 
-            // 等待两仓 listBranches RPC 完成探测（避免分支占用检测尚未就绪）
+            // 等待两仓 listBranches RPC 完成探测（兼容新版 BranchPicker 与模型加载提示文案）
             await page
               .waitForFunction(
-                () => !(document.body?.innerText || "").includes("正在探测仓库分支与 worktree 占用状态"),
+                () => {
+                  const t = document.body?.innerText || "";
+                  return (
+                    !t.includes("正在探测仓库分支与 worktree 占用状态") && // 旧版加载文案
+                    !t.includes("的分支占用状态...") && // 新版模型探测文案
+                    !t.includes("正在加载分支列表...") // 新版 BranchPicker 加载文案
+                  );
+                },
                 null,
                 { timeout: 10_000 },
               )
               .catch(() => {});
 
-            // 2) 填写标题与确认 feat/<slug> 自动联动
+            // 2) 填写标题，并先展开「高级设置」再核验 slug / 统一分支联动（MRW-001 默认折叠高级区）
             const wsTitle = `E2E 多仓验收 ${RUN_ID}`;
             const expectedSlug = `e2e-${RUN_ID}`;
             const expectedUnifiedBranch = `feat/${expectedSlug}`;
-            await page.getByPlaceholder("例如：支付与订单联调").fill(wsTitle);
-            await page.waitForTimeout(500);
+            const titleInput = page.locator('[aria-label="工作区标题"]').first(); // 新版稳定无障碍标题输入框
+            if (await titleInput.isVisible().catch(() => false)) { // 优先使用新版无障碍定位器
+              await titleInput.fill(wsTitle); // 填入多仓验收标题
+            } else { // 兼容旧版 placeholder 定位
+              await page.getByPlaceholder("例如：支付与订单联调").fill(wsTitle); // 旧版兜底填写
+            } // 结束标题输入
+            await page.waitForTimeout(400);
 
-            const slugInputVal = await page.getByPlaceholder("pay-order-sync").inputValue().catch(() => "");
-            const branchInputVal = await page
-              .getByPlaceholder("feat/pay-order-sync")
-              .inputValue()
-              .catch(() => "");
+            // MRW-001：高级设置默认折叠，先展开「高级设置」再读取 slug / 统一分支并覆写子仓分支验证冲突阻断
+            const advancedToggle = page.locator('[aria-label="高级设置"]').first(); // 定位高级设置折叠开关
+            if (await advancedToggle.isVisible().catch(() => false)) { // 新版存在折叠开关时按需展开
+              const isExpanded = (await advancedToggle.getAttribute("aria-expanded").catch(() => "false")) === "true"; // 读取当前展开态
+              if (!isExpanded) { // 当前处于折叠态则点击展开
+                await advancedToggle.click(); // 展开高级设置
+                await page.waitForTimeout(350); // 等待展开内容挂载完成
+              } // 结束展开判断
+            } // 结束高级设置展开
+
+            const slugInputVal = // 优先读取新版无障碍「工作区目录名」，兜底旧版 placeholder
+              (await page.locator('[aria-label="工作区目录名"]').first().inputValue().catch(() => "")) ||
+              (await page.getByPlaceholder("pay-order-sync").inputValue().catch(() => ""));
+            const branchInputVal = // 优先读取新版无障碍「统一目标分支」，兜底旧版 placeholder
+              (await page.locator('[aria-label="统一目标分支"]').first().inputValue().catch(() => "")) ||
+              (await page.getByPlaceholder("feat/pay-order-sync").inputValue().catch(() => ""));
             case2Details.push(`slug=${slugInputVal}`, `unifiedBranch=${branchInputVal}`);
 
             // 3) 测试「已占用分支」校验提示与阻断（将 svc-a 目标分支改为 main）
-            const targetBranchInputs = page.locator(`input[placeholder="${branchInputVal || expectedUnifiedBranch}"]`);
-            const targetBranchCount = await targetBranchInputs.count();
+            const svcABranchInput = page.locator('[aria-label="目标分支 svc-a"]').first(); // 新版按子仓名精准定位覆写输入框
+            const legacyTargetInputs = page.locator(`input[placeholder="${branchInputVal || expectedUnifiedBranch}"]`); // 兼容旧版 placeholder 定位
+            const targetBranchInput = (await svcABranchInput.count()) > 0 ? svcABranchInput : legacyTargetInputs.first(); // 优先用新版精确输入框
+            const hasTargetBranchInput = (await targetBranchInput.count()) > 0; // 判断目标分支输入框存在
             let conflictBannerDetected = false;
             let submitDisabledOnConflict = false;
-            if (targetBranchCount >= 1) {
-              await targetBranchInputs.first().fill("main");
+            if (hasTargetBranchInput) {
+              await targetBranchInput.fill("main"); // 将 svc-a 分支覆写为已被主仓占用的 main 分支
               await page
                 .getByText("已被现有 worktree 占用", { exact: false })
                 .first()
@@ -1227,20 +1410,25 @@ async function main() {
                 .catch(() => {});
               conflictBannerDetected = await page
                 .getByText("已被现有 worktree 占用", { exact: false })
+                .first() // 使用 .first() 避免内联+外露双处命中触发 strict mode
                 .isVisible()
                 .catch(() => false);
               // 截图 03-create-wizard.png 捕获套用模板、双仓矩阵、与冲突校验提示
               const shot03 = await captureAndInspect(page, "03-create-wizard.png");
               report.artifacts.push(shot03);
 
-              // 检查提交按钮处于不可点击状态且底部 validationProblem 显示占用阻断提示
-              submitDisabledOnConflict = await page
+              // 检查底部外露告警提示与提交按钮处于不可点击状态
+              const conflictAlertVisible = await page
                 .getByText("已被 worktree 占用", { exact: false })
+                .first()
                 .isVisible()
                 .catch(() => false);
+              const submitBtnProbe = page.locator('[aria-label="创建并打开工作区"]').first(); // 检查主按钮禁用态
+              const submitAriaDisabled = (await submitBtnProbe.getAttribute("aria-disabled").catch(() => null)) === "true"; // RNW 禁用属性
+              submitDisabledOnConflict = conflictAlertVisible || submitAriaDisabled; // 满足其一即确认冲突阻断生效
 
-              // 覆写 svc-a 分支为自定义独立分支 feat/<slug>-svc-a
-              await targetBranchInputs.first().fill(`${expectedUnifiedBranch}-svc-a`);
+              // 覆写 svc-a 分支为自定义独立分支 feat/<slug>-svc-a 解除冲突
+              await targetBranchInput.fill(`${branchInputVal || expectedUnifiedBranch}-svc-a`); // 写入无冲突覆写分支
               await page.waitForTimeout(600);
             } else {
               const shot03 = await captureAndInspect(page, "03-create-wizard.png");
@@ -1251,14 +1439,19 @@ async function main() {
               `submitDisabledOnConflict=${submitDisabledOnConflict}`,
             );
 
-            // 4) 提交创建真实 2 仓多项目工作区
-            await page.getByText("创建并打开多仓工作区", { exact: false }).click();
+            // 4) 提交创建真实 2 仓多项目工作区（适配 MRW-001 按钮文案「创建并打开工作区」）
+            const createSubmitBtn = page.locator('[aria-label="创建并打开工作区"]').first(); // 新版稳定无障碍主按钮
+            if (await createSubmitBtn.isVisible().catch(() => false)) { // 新版存在时精准点击
+              await createSubmitBtn.click(); // 提交创建工作区
+            } else { // 兜底匹配新旧主按钮文案
+              await page.getByText(/创建并打开(多仓)?工作区/).first().click(); // 兼容点击提交
+            } // 结束主按钮提交
             const createdWs = await waitForWorkspaceCreated(page, wsTitle, 20_000, {
               excludeWorkspaceIds: singleWorkspaceId ? [singleWorkspaceId] : [], // 传入完整 wsTitle 并排除单仓 ID，彻底避免误命中
             });
             let rootDirValid = false; // 标记新建多仓工作区目录是否严格位于临时 multi-workspaces 目录下
             if (createdWs?.workspaceId) {
-              multiWorkspaceId = createdWs.workspaceId; // 记录多仓工作区 ID 供 MSG-001 用例复用
+              multiWorkspaceId = createdWs.workspaceId; // 保存 Case 2 多仓工作区 ID 供 Case 3 切回
               createdWorkspaceIds.push(createdWs.workspaceId);
               const candidateRootDir =
                 createdWs.cwd ||
@@ -1308,25 +1501,61 @@ async function main() {
         // =========================================================================
         let case3Ok = false;
         const case3Details = [];
-        const hasMultiSection = await page
-          .getByText("多项目工作区 (", { exact: false })
-          .first() // 避免多处文本触发 strict mode 异常
-          .isVisible()
-          .catch(() => false);
-        const hasSingleSection = await page
-          .getByText("单仓项目 (", { exact: false })
-          .first() // 避免多处文本触发 strict mode 异常
-          .isVisible()
-          .catch(() => false);
+        // 适配新版侧栏决策 C（MultiRepoSidebar 隐藏无会话且非 active 的空单仓）：先切到 singleWorkspaceId 激活单仓验证单仓分组，再切回多仓
+        let hasSingleSection = false; // 记录单仓项目分组是否成功渲染
+        const multiWsUrlBeforeCase3 = page.url(); // 备份当前多仓工作区 URL（含 /h/<hostId> 前缀）便于验完单仓后切回
+        if (singleWorkspaceId) { // 存在单仓对照工作区时先跳转激活以验证单仓分组渲染
+          const singleUrl = new URL(multiWsUrlBeforeCase3); // 构造同源单仓工作区 URL
+          const hostPrefixMatch = singleUrl.pathname.match(/^(\/h\/[^/]+)/); // 保留 Paseo Web 的 /h/<hostId> 路由前缀防 404
+          const hostPrefix = hostPrefixMatch ? hostPrefixMatch[1] : ""; // 提取宿主前缀（兼容无前缀路由）
+          singleUrl.pathname = `${hostPrefix}/workspace/${singleWorkspaceId}`; // 指向带宿主前缀的单仓工作区路由
+          singleUrl.search = ""; // 清空多余查询参数
+          await page.goto(singleUrl.toString(), { waitUntil: "domcontentloaded" }); // 导航激活单仓工作区
+          await page // 等待侧边栏单仓项目分组节点渲染完成
+            .locator('[aria-label="在 single-svc 新建工作区"], :text-is("single-svc")') // 匹配新版单仓分组标题或新建按钮
+            .first() // 取首个命中节点
+            .waitFor({ state: "visible", timeout: 8000 }) // 最多等待 8s 渲染
+            .catch(() => {}); // 超时后由下方布尔判断统一汇总
+          hasSingleSection = // 校验单仓项目分组已正常渲染
+            (await page.getByText("单仓项目 (", { exact: false }).first().isVisible().catch(() => false)) || // 兼容旧版分节标题
+            (await page.locator('[aria-label="在 single-svc 新建工作区"]').first().isVisible().catch(() => false)) || // 新版单仓分组快捷新建按钮
+            (await page.getByText("single-svc", { exact: true }).first().isVisible().catch(() => false)); // 新版单仓项目分组标题
+          // 切回 Case 2 创建的多仓工作区，供后续多仓侧栏断言及 Case 4/5 使用
+          const backToMultiUrl = new URL(multiWsUrlBeforeCase3); // 基于原多仓 URL 构造返回地址
+          if (multiWorkspaceId) { // 若已知明确多仓 ID 则精确指向带宿主前缀的多仓路由
+            backToMultiUrl.pathname = `${hostPrefix}/workspace/${multiWorkspaceId}`; // 恢复带 /h/<hostId> 前缀的多仓工作区路径
+            backToMultiUrl.search = ""; // 清空参数
+          } // 结束多仓路径构造
+          await page.goto(backToMultiUrl.toString(), { waitUntil: "domcontentloaded" }); // 返回多仓工作区页面
+          await page // 等待多仓侧栏条目恢复可见
+            .locator(`[aria-label="多仓工作区 E2E 多仓验收 ${RUN_ID}"]`) // 匹配当前多仓 L1 条目
+            .first() // 取首个匹配项
+            .waitFor({ state: "visible", timeout: 8000 }) // 最多等待 8s 稳定
+            .catch(() => {}); // 超时后由下方断言捕获
+          await page.waitForTimeout(500); // 给侧边栏状态同步留出短暂稳定时间
+        } else { // 无单仓对照 ID 时退回当前页直接检测
+          hasSingleSection = // 兼容旧版与新版单仓项目分组检测
+            (await page.getByText("单仓项目 (", { exact: false }).first().isVisible().catch(() => false)) || // 兼容旧版分节标题
+            (await page.locator('[aria-label="在 single-svc 新建工作区"]').first().isVisible().catch(() => false)) || // 新版单仓分组按钮
+            (await page.getByText("single-svc", { exact: true }).first().isVisible().catch(() => false)); // 新版单仓分组标题
+        } // 结束单仓分组激活校验与回切
+        const hasMultiSection = // 兼容旧版「多项目工作区 (」分节标题与新版统一侧栏多仓条目
+          (await page.getByText("多项目工作区 (", { exact: false }).first().isVisible().catch(() => false)) ||
+          (await page.locator(`[aria-label="多仓工作区 E2E 多仓验收 ${RUN_ID}"]`).first().isVisible().catch(() => false)); // 新版统一列表直显多仓条目
         const hasNewWsInSidebar =
           (await page
+            .locator(`[aria-label="多仓工作区 E2E 多仓验收 ${RUN_ID}"]`)
+            .first() // 优先匹配新版 L1 多仓工作区行无障碍标签（不依赖 hover）
+            .isVisible()
+            .catch(() => false)) ||
+          (await page
             .locator(`[aria-label*="E2E 多仓验收 ${RUN_ID}"][aria-label*="操作菜单"]`)
-            .first() // 优先匹配仅存在于侧边栏多仓条目的操作菜单按钮，避免匹配顶栏/Toast 触发 strict mode
+            .first() // 兼容旧版常驻操作菜单按钮
             .isVisible()
             .catch(() => false)) ||
           (await page
             .getByText(`E2E 多仓验收 ${RUN_ID}`, { exact: false })
-            .first() // 兜底亦使用 .first() 防止 strict mode 报错被 catch 成 false
+            .first() // 兜底文本匹配
             .isVisible()
             .catch(() => false));
         const has2ReposBadge = await page
@@ -1450,13 +1679,10 @@ async function main() {
         let case4Ok = false;
         const case4Details = [];
         if (svcAWorktreePath && svcBWorktreePath && fs.existsSync(svcAWorktreePath) && fs.existsSync(svcBWorktreePath)) {
-          // 1) 通过 L1 操作菜单打开右侧「聚焦多仓 Diff 面板」
-          const wsMenuBtn = page.locator(`[aria-label*="E2E 多仓验收 ${RUN_ID}"][aria-label*="操作菜单"]`).first();
+          // 1) 通过 L1 操作菜单打开右侧「聚焦多仓 Diff 面板」（兼容新版 hover-reveal 行尾操作条）
           let openedChangesPanel = false;
-          if ((await wsMenuBtn.count()) > 0) {
-            await wsMenuBtn.click();
-            await page.waitForTimeout(500);
-            await page.getByText("聚焦多仓 Diff 面板", { exact: false }).click();
+          if (await revealAndClickMultiWsMenuBtn(page, `E2E 多仓验收 ${RUN_ID}`)) { // 先 hover 显露再点操作菜单
+            await page.getByText("聚焦多仓 Diff 面板", { exact: false }).first().click(); // 打开多仓 Diff 面板
             await page.waitForTimeout(1500);
             openedChangesPanel = true;
           } else {
@@ -1676,13 +1902,16 @@ async function main() {
           execSafe("git", ["push", "-u", "origin", "HEAD"], { cwd: svcBWorktreePath });
 
           // 保持 svc-a dirty + untracked
-          // 打开测试多仓工作区操作菜单 -> 安全归档工作区
-          const wsMenuBtn = page
-            .locator(`[aria-label*="E2E 多仓验收 ${RUN_ID}"][aria-label*="操作菜单"]`)
-            .first();
-          await wsMenuBtn.click();
-          await page.waitForTimeout(500);
-          await page.getByText("安全归档工作区", { exact: false }).click();
+          // 打开测试多仓工作区操作菜单 -> 安全归档工作区（兼容新版 hover-reveal 行尾操作条）
+          const openedArchiveMenu = await revealAndClickMultiWsMenuBtn(page, `E2E 多仓验收 ${RUN_ID}`); // hover 后点击操作菜单
+          if (!openedArchiveMenu) { // 兜底直接尝试点击操作菜单
+            const wsMenuBtn = page
+              .locator(`[aria-label*="E2E 多仓验收 ${RUN_ID}"][aria-label*="操作菜单"]`)
+              .first();
+            await wsMenuBtn.click();
+            await page.waitForTimeout(500);
+          } // 结束操作菜单兜底
+          await page.getByText("安全归档工作区", { exact: false }).first().click();
 
           // 等待 preArchiveCheck 完成并显示对比状态
           const modalReady = await page
@@ -1727,8 +1956,16 @@ async function main() {
               .then(() => true)
               .catch(() => false);
 
-            await page.waitForTimeout(1000);
-            svcBRemoved = !fs.existsSync(svcBWorktreePath);
+            // 异步 cleanupArchivedMultiRepo 清理 svc-b worktree 可能慢于 1s，改为最多 10s 每 300ms 轮询等待目录移除
+            const svcBCleanupDeadline = Date.now() + 10_000; // 设定最多 10s 的异步清理等待上限
+            while (Date.now() < svcBCleanupDeadline) { // 持续轮询直至干净子仓 svc-b 目录被异步删净
+              if (!fs.existsSync(svcBWorktreePath)) { // 检测到 svc-b 目录已被删除即提前结束轮询
+                svcBRemoved = true; // 标记 svc-b 已成功清理
+                break; // 退出轮询
+              } // 结束删除检查
+              await page.waitForTimeout(300); // 每 300ms 复查一次文件系统状态
+            } // 结束 10s 轮询等待
+            svcBRemoved = !fs.existsSync(svcBWorktreePath); // 最终复核 svc-b 目录确实已不存在
             svcAPreserved =
               fs.existsSync(svcAWorktreePath) &&
               fs.existsSync(path.join(svcAWorktreePath, "src/untracked-demo.ts"));
@@ -1755,11 +1992,70 @@ async function main() {
           details: case5Details.join("; "),
         };
 
-        report.overallStatus = Object.values(report.cases).every((c) => c.status === "PASS")
-          ? "PASS"
-          : "FAIL";
+        // =========================================================================
+        // MRW-001 模块化真浏览器 E2E 验收套件（TC-MRW001-13..21, 23）
+        // 在 --isolated（非 --msg001 独占）与显式 --mrw001 模式下自动接线执行
+        // =========================================================================
+        if (RUN_MRW001) { // 仅当启用 MRW-001 且前置 U4 门禁已通过时执行
+          mrw001Fixtures = setupMrw001Fixtures({ // 构造 DATA-MRW001-03..05 全量真实 Git / 非法路径 / 同名双仓夹具
+            tempRepoRoot: TEMP_REPO_ROOT, // 隔离临时仓根目录
+            runId: RUN_ID, // 本次运行唯一标识
+            baseRepos: tempRepos, // 复用已建基础三仓 svc-a / svc-b / single-svc
+            paseoArgs, // 隔离 --home 参数构造器
+            execSafe, // 安全无 shell 命令执行器
+            realTmpDir: REAL_TMP_DIR, // 固定安全工作目录
+          }); // 结束夹具构造
+          for (const extraPrjId of mrw001Fixtures.registeredProjectIds || []) { // 将夹具预注册同名双仓项目 ID 纳入统一清理
+            if (!createdProjectIds.includes(extraPrjId)) { // 去重登记
+              createdProjectIds.push(extraPrjId); // 供 finally 删除
+            } // 结束去重
+          } // 结束同名双仓项目登记
+
+          await runMrw001E2eCases({ // 执行 TC-MRW001-13..21, 23 真实浏览器全链路用例
+            browser, // 当前真实 Chrome 实例（TC-MRW001-14 新开干净 context）
+            page, // 当前已登录隔离 daemon 页面
+            report, // 共享 JSON 报告对象
+            runId: RUN_ID, // 本次唯一 RUN_ID
+            paseoAppUrl: PASEO_APP_URL, // Web App 地址
+            daemonHost: DAEMON_HOST, // 隔离回环主机
+            daemonPort: DAEMON_PORT, // 隔离临时端口
+            tmpPaseoHome: TMP_PASEO_HOME, // 临时隔离 home
+            effectiveWorkspaceBaseDir: EFFECTIVE_WORKSPACE_BASE_DIR, // 临时多仓聚合父目录
+            pluginRootDir: PLUGIN_ROOT_DIR, // 插件源码根路径（用于三处共用 AddProjectModal 核对）
+            dualSetName: createdSetName, // 复用 Case 2 创建并持久化的双仓模板
+            singleWorkspaceId, // 单仓对照工作区 ID
+            fixtures: mrw001Fixtures, // MRW-001 完整夹具对象
+            u4BeforeSnapshot, // 启动前真实 ~/.paseo 基线快照
+            u4GateEvidence, // 启动后注册前 U4 硬门槛通过证据
+            createdProjectIds, // 就地追加新增项目 ID 供 finally 统一删除
+            createdWorkspaceIds, // 就地追加新增工作区 ID 供 finally 统一归档
+            paseoArgs, // 隔离 CLI 参数构造器
+            execSafe, // 安全无 shell 命令执行器
+            realTmpDir: REAL_TMP_DIR, // 固定安全目录
+            isStrictSubpath, // 白名单子路径校验器
+            capture: (fileName, targetPage = page) => captureAndInspect(targetPage, fileName), // 支持对当前活跃页或独立新 context 页面截屏采样
+            openSettingsSubPage, // 打开 Settings 子页辅助
+            closeSettingsToMain, // 退出 Settings 回到主界面辅助
+            clickFirstMatching, // 候选定位器点击辅助
+            switchSidebarView, // 切换侧边栏视图辅助
+          }); // 结束 MRW-001 套件执行
+        } // 结束 MRW-001 接线区块
+
+        // 汇总运行期全部用例状态（TC-MRW001-23 清理与 U4 postCleanup 将在 finally 最终定稿并复算 overallStatus）
+        const caseStatuses = Object.values(report.cases).map((c) => c.status); // 收集全部已登记用例状态
+        report.overallStatus = caseStatuses.some((s) => s === "FAIL")
+          ? "FAIL"
+          : caseStatuses.some((s) => s === "BLOCKED" || s === "NOT_RUN")
+            ? "BLOCKED"
+            : "PASS";
       }
     }
+  } catch (unhandledErr) { // 兜底捕获 daemon 启动失败或意外未处理异常，确保写入报告并继续走 finally 强清理
+    report.overallStatus = report.overallStatus === "BLOCKED" ? "BLOCKED" : "FAIL"; // 保留阻塞态或判失败
+    report.blocker = report.blocker || { // 补录未捕获顶层错误摘要
+      reason: "UNHANDLED_E2E_ERROR", // 明确错误归类
+      summary: redactSecrets(String(unhandledErr?.message || unhandledErr), secretCandidates).slice(0, 600), // 脱敏截断
+    }; // 结束顶层错误记录
   } finally {
     // 密码变量兜底清空
     daemonPassword = "";
@@ -1836,9 +2132,21 @@ async function main() {
     }
     if (browser) {
       await browser.close().catch(() => {});
+      report.cleanup.browserClosed = true; // 记录浏览器实例已显式关闭
+    } else {
+      report.cleanup.browserClosed = true; // 未启动浏览器亦视为无残留浏览器进程
     }
 
-    // 3. 物理与 Daemon 清理（严格按序：worktree -> workspace archive -> project delete -> daemon stop -> safeRmUnder 删临时目录）
+    // 3. 物理与 Daemon 清理（严格按序：MRW-001 夹具与 worktree -> workspace archive -> project delete -> daemon stop 与 PID/端口核验 -> safeRmUnder 删临时目录 -> U4 零污染终核）
+    if (mrw001Fixtures) { // 优先卸载 MRW-001 临时占用 worktree 并经安全守卫清理预置撞名目录
+      cleanupMrw001Fixtures({ // 调用模块化夹具清理辅助
+        fixtures: mrw001Fixtures, // MRW-001 夹具描述符
+        execSafe, // 安全命令执行器
+        safeRmUnder, // 铁壁白名单删除守卫
+        allowedBaseDirs: [EFFECTIVE_WORKSPACE_BASE_DIR, REAL_TMP_DIR], // 仅允许删除隔离父目录与临时根下的真子路径
+        cleanupReport: report.cleanup, // 记录卸载的临时 worktree 列表
+      }); // 结束 MRW-001 夹具清理
+    } // 结束夹具存在判断
     if (svcAWorktreePath && tempRepos[0]?.dir && fs.existsSync(svcAWorktreePath)) {
       try {
         execSafe("git", ["worktree", "remove", "--force", svcAWorktreePath], {
@@ -1878,29 +2186,41 @@ async function main() {
       }
     }
 
-    // 再停止隔离 Daemon 并确认端口释放，确保无残留进程占用临时目录句柄
+    // 再停止隔离 Daemon 并确认 PID 彻底退出与端口可重绑，确保无残留进程占用临时目录句柄
     if (IS_ISOLATED && TMP_PASEO_HOME) {
       if (isolatedDaemonStarted) {
         let stopOk = false;
-        // 先读取可能存在的 daemon.pid，便于 stop 异常时精准兜底清理隔离进程
-        let daemonPid = null;
-        for (const pidFile of ["daemon.pid", "daemon.json"]) {
-          const fp = path.join(TMP_PASEO_HOME, pidFile);
-          if (fs.existsSync(fp)) {
-            try {
-              const raw = fs.readFileSync(fp, "utf8").trim();
-              if (pidFile === "daemon.pid") {
-                const n = Number(raw);
-                if (Number.isInteger(n) && n > 0) daemonPid = n;
-              } else {
-                const parsed = JSON.parse(raw);
-                if (Number.isInteger(parsed?.pid) && parsed.pid > 0) daemonPid = parsed.pid;
+        // 优先复用运行期 U4 硬门槛捕获的精确 daemon PID，再兜底读取 TMP_PASEO_HOME 下 daemon.pid / daemon.json
+        let daemonPid = isolatedDaemonPid; // 继承已知 PID 避免 daemon stop 删 pid 文件后丢失校验目标
+        if (!daemonPid) { // 运行期未捕获时尝试从隔离目录文件读取
+          for (const pidFile of ["daemon.pid", "daemon.json"]) {
+            const fp = path.join(TMP_PASEO_HOME, pidFile);
+            if (fs.existsSync(fp)) {
+              try {
+                const raw = fs.readFileSync(fp, "utf8").trim();
+                if (pidFile === "daemon.pid") {
+                  const n = Number(raw);
+                  if (Number.isInteger(n) && n > 0) daemonPid = n;
+                } else {
+                  const parsed = JSON.parse(raw);
+                  if (Number.isInteger(parsed?.pid) && parsed.pid > 0) daemonPid = parsed.pid;
+                }
+              } catch {
+                // ignore
               }
-            } catch {
-              // ignore
             }
           }
-        }
+        } // 结束 PID 文件兜底查找
+        if (!daemonPid && DAEMON_PORT) { // 若仍未取到 PID，尝试在 stop 前经 lsof 查临时端口监听 PID
+          try { // 精确查监听回环端口的 PID
+            const lsofOut = execSafe("lsof", ["-nP", `-iTCP:${Number(DAEMON_PORT)}`, "-sTCP:LISTEN", "-Fp"]); // 输出 p<PID>
+            const m = lsofOut.match(/^p(\d+)$/m); // 解析 PID
+            if (m) daemonPid = Number(m[1]); // 保存供退出核验
+          } catch { // 无监听进程或 lsof 失败时忽略
+            // ignore
+          } // 结束 lsof 查询
+        } // 结束 lsof 兜底
+        report.cleanup.isolatedDaemonPid = daemonPid; // 记录待核验的临时 daemon PID
 
         try {
           execSafe("paseo", ["--home", TMP_PASEO_HOME, "daemon", "stop"], {
@@ -1920,9 +2240,10 @@ async function main() {
           }
         }
 
-        // 确认端口释放（最多等待 8s）
+        // 确认端口可重绑且 daemon PID 进程已完全退出（最多等待 8s）
         const portNum = Number(DAEMON_PORT);
         let portFreed = false;
+        let pidExited = isPidExited(daemonPid); // 初始检查 PID 退出态
         const portDeadline = Date.now() + 8000;
         while (Date.now() < portDeadline) {
           portFreed = await new Promise((resolve) => {
@@ -1930,10 +2251,11 @@ async function main() {
             srv.once("error", () => resolve(false));
             srv.listen(portNum, "127.0.0.1", () => srv.close(() => resolve(true)));
           });
-          if (portFreed) break;
+          pidExited = isPidExited(daemonPid); // 同步校验 PID 退出态
+          if (portFreed && pidExited) break; // 端口可重绑且 PID 彻底退出才提前结束等待
           await new Promise((r) => setTimeout(r, 250));
         }
-        if (!portFreed && daemonPid) {
+        if ((!portFreed || !pidExited) && daemonPid) { // 超时仍有残留时 SIGKILL 强制收口并二次核验
           try {
             process.kill(daemonPid, "SIGKILL");
             await new Promise((r) => setTimeout(r, 300));
@@ -1942,18 +2264,20 @@ async function main() {
               srv.once("error", () => resolve(false));
               srv.listen(portNum, "127.0.0.1", () => srv.close(() => resolve(true)));
             });
+            pidExited = isPidExited(daemonPid); // 二次确认进程退出
           } catch {
-            // ignore
+            pidExited = isPidExited(daemonPid); // ESRCH 时确认已退出
           }
         }
-        report.cleanup.isolatedDaemonStopped = stopOk || portFreed;
+        report.cleanup.isolatedDaemonPidExited = pidExited; // 落盘 PID 退出校验结论
+        report.cleanup.isolatedDaemonStopped = (stopOk || portFreed) && pidExited; // 双重确认临时 daemon 彻底停止
         report.cleanup.isolatedPortFreed = portFreed;
         // 留出短暂落盘静默期，确保守护进程退出后不再回写临时目录
         await new Promise((r) => setTimeout(r, 300));
       }
     }
 
-    // 最后经 safeRmUnder 白名单守卫物理清理临时目录（严禁裸 rmSync）
+    // 最后经 safeRmUnder 白名单守卫物理清理全部临时目录（含 MRW-001 聚合目录，严禁裸 rmSync）
     if (multiRepoRootDir) {
       report.cleanup.multiRepoRootRemoved = safeRmUnder(
         multiRepoRootDir,
@@ -1961,6 +2285,11 @@ async function main() {
         "multiRepoRootDir",
       );
     }
+    const mrw001WsDirs = Array.from(new Set(report.mrw001?.createdMultiWorkspaceDirs || [])); // 去重汇总 MRW-001 套件创建的多仓目录
+    for (const dirPath of mrw001WsDirs) { // 逐一经白名单守卫清理多仓聚合目录
+      const removed = safeRmUnder(dirPath, [EFFECTIVE_WORKSPACE_BASE_DIR], `mrw001MultiWsDir:${path.basename(dirPath)}`); // 白名单安全删除
+      report.cleanup.mrw001MultiWorkspaceDirsRemoved.push({ path: dirPath, removed }); // 记录每条目录回收结果
+    } // 结束 MRW-001 多仓目录清理
     report.cleanup.tempReposRemoved = safeRmUnder(
       TEMP_REPO_ROOT,
       [REAL_TMP_DIR], // TEMP_REPO_ROOT 仅允许在 REAL_TMP_DIR 下删除
@@ -1974,6 +2303,75 @@ async function main() {
       );
     }
 
+    // U4 步骤 3b：全部清理完成后只读复核真实 ~/.paseo 零测试污染，并闭环结算 TC-MRW001-23 与 overallStatus
+    if (IS_ISOLATED && u4BeforeSnapshot) { // 隔离模式下必跑清理后零污染复核
+      const u4Tokens = Array.from( // 汇总运行唯一标识（RUN_ID、临时路径与全部新建 Project ID）用于泄露扫描
+        new Set([
+          RUN_ID, // 运行时间戳标识
+          TEMP_REPO_ROOT, // 临时仓根目录路径
+          TMP_PASEO_HOME, // 临时隔离 home 路径
+          ...createdProjectIds, // 本次隔离实例注册的全部 Project ID
+          ...(report.mrw001?.uniqueTokens || []), // 合并 MRW-001 套件收集的唯一标识
+        ].filter(Boolean)), // 过滤空值
+      ); // 结束标识集合
+      const postCleanupRes = verifyRealHomeUnpolluted({ // 执行纯本地只读清理后零污染对照
+        beforeSnapshot: u4BeforeSnapshot, // 启动前基线快照
+        uniqueTokens: u4Tokens, // 本次测试唯一标识集
+        phaseLabel: "postCleanup", // 清理后复核阶段
+      }); // 结束复核
+      report.u4.postCleanup = postCleanupRes; // 写入顶层 U4 报告
+      report.cleanup.u4PostCleanupStatus = postCleanupRes.status; // 同步写入 cleanup 摘要
+      if (report.mrw001) { // 同步挂入 MRW-001 证据区
+        report.mrw001.u4PostCleanup = postCleanupRes; // 记录清理后复核结果
+      } // 结束 MRW-001 同步
+
+      if (RUN_MRW001 && report.cases["TC-MRW001-23"]) { // 闭环结算 TC-MRW001-23 最终清理与零污染断言
+        const tc23 = report.cases["TC-MRW001-23"]; // 取出 TC-MRW001-23 报告槽位
+        tc23.checks = Array.isArray(tc23.checks) ? tc23.checks : []; // 确保 checks 数组存在
+        const cleanupClean = // 汇总全部隔离清理硬指标
+          report.cleanup.browserClosed === true && // 浏览器已关闭
+          report.cleanup.isolatedDaemonPidExited === true && // daemon PID 已退出
+          report.cleanup.isolatedPortFreed === true && // 临时端口已可重绑
+          report.cleanup.tempReposRemoved === true && // TEMP_REPO_ROOT 已删
+          report.cleanup.tmpHomeRemoved === true && // TMP_PASEO_HOME 已删
+          report.cleanup.mrw001MultiWorkspaceDirsRemoved.every((item) => item.removed); // 全部 MRW-001 聚合目录已删
+        tc23.checks.push({ // 追加清理断言检查项
+          name: "finally 关浏览器、停临时 daemon（PID 退出+端口可重绑）及安全清理全部临时目录", // 检查名
+          status: cleanupClean ? "PASS" : "FAIL", // 判定状态
+          details: cleanupClean
+            ? undefined
+            : `browserClosed=${report.cleanup.browserClosed}, pidExited=${report.cleanup.isolatedDaemonPidExited}, portFreed=${report.cleanup.isolatedPortFreed}, tempReposRemoved=${report.cleanup.tempReposRemoved}, tmpHomeRemoved=${report.cleanup.tmpHomeRemoved}`, // 失败诊断
+        }); // 结束清理检查项
+        tc23.checks.push({ // 追加清理后真实 ~/.paseo 零污染复核检查项
+          name: "清理后真实 ~/.paseo 零污染复核（postCleanup）", // 检查名
+          status: postCleanupRes.status, // PASS / BLOCKED / FAIL
+          details: postCleanupRes.reason || undefined, // 失败或外部并发变更详情
+        }); // 结束零污染检查项
+
+        const prevWasNotRun = tc23.status === "NOT_RUN"; // 记录进入 finally 前是否尚未运行正文
+        tc23.status = tc23.checks.some((c) => c.status === "FAIL") // 任一 FAIL 判 FAIL
+          ? "FAIL"
+          : tc23.checks.some((c) => c.status === "BLOCKED") || prevWasNotRun // 任一 BLOCKED 或未运行正文判 BLOCKED
+            ? "BLOCKED"
+            : "PASS"; // 全绿判 PASS
+        tc23.details = tc23.checks
+          .map((c) => `${c.status}:${c.name}${c.details ? `(${String(c.details).slice(0, 160)})` : ""}`)
+          .join(" | "); // 更新汇总详情
+
+        // 若清理或 U4 零污染复核出现 FAIL/BLOCKED，同步修正 overallStatus（不掩盖既有更严重状态）
+        const finalStatuses = Object.values(report.cases).map((c) => c.status); // 读取全量最终用例状态
+        if (report.overallStatus === "PASS" || report.overallStatus === "RUNNING") { // 仅当之前未失败时按终核重算
+          report.overallStatus = finalStatuses.some((s) => s === "FAIL")
+            ? "FAIL"
+            : finalStatuses.some((s) => s === "BLOCKED" || s === "NOT_RUN")
+              ? "BLOCKED"
+              : "PASS";
+        } else if (postCleanupRes.status === "FAIL") { // 真实 ~/.paseo 出现测试污染始终升级为 FAIL
+          report.overallStatus = "FAIL"; // 强判失败
+        } // 结束总状态同步
+      } // 结束 TC-MRW001-23 闭环结算
+    } // 结束 U4 清理后复核
+
     report.cleanup.executed = true;
 
     report.finishedAt = new Date().toISOString();
@@ -1982,9 +2380,16 @@ async function main() {
       JSON.stringify(
         {
           status: report.overallStatus,
+          mode: report.mode, // 输出运行模式便于日志检索
           logPath: LOG_PATH,
           tracePath: tracingStarted ? TRACE_PATH : null,
           pushLatencyMs: report.pushLatencyMs,
+          u4: { // 控制台摘要输出脱敏 U4 关键结论（绝不输出凭据原文）
+            enabled: report.u4.enabled, // 是否开启 U4
+            gateStatus: report.u4.gate?.status ?? null, // 硬门槛状态
+            postRegisterStatus: report.mrw001?.u4PostRegister?.status ?? null, // 注册后复核状态
+            postCleanupStatus: report.u4.postCleanup?.status ?? null, // 清理后复核状态
+          }, // 结束 U4 摘要
           cases: report.cases,
           cleanup: report.cleanup,
           blocker: report.blocker,

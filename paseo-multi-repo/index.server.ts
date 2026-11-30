@@ -1,6 +1,7 @@
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
   attachRepoRpc,
+  browseDirectoryRpc, // 引入目录浏览独立 RPC 契约，供前端 AddProjectModal 浏览主机目录
   createWorkspaceRpc,
   detachRepoRpc,
   getFileDiffRpc,
@@ -9,6 +10,8 @@ import {
   listBranchesRpc,
   listMultiRepoWorkspacesRpc,
   preArchiveCheckRpc,
+  probeGitRepoRpc, // 引入 Git 仓库探测独立 RPC 契约，供前端防抖实时校验路径
+  registerProjectRpc, // 引入本地 Git 项目注册独立 RPC 契约，供三处入口现场注册项目
   resolveGitProjectsRpc, // 注册服务端 git 归属项目批量解析只读 RPC
   watchSummarySubscription,
 } from "./shared/rpc";
@@ -24,6 +27,12 @@ import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-e
 import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
 import { MultiRepoWatcherRegistry } from "./server/git-watcher";
 import { MultiRepoIndex, defaultMultiRepoIndex } from "./server/multi-repo-index";
+import { // 引入 MRW-001 服务端项目浏览/探测/注册处理器及 Paseo API 类型
+  browseDirectory, // 目录浏览处理函数
+  probeGitRepo, // Git 仓库探测处理函数
+  registerProject, // 本地项目 Fail-Closed 注册处理函数
+  type ProjectBrowserPaseoApi, // 目标实例项目查询最小 API 类型
+} from "./server/project-browser"; // 指向新增服务端模块
 import {
   attachRepo,
   cleanupArchivedMultiRepo,
@@ -145,6 +154,21 @@ export default function contribute(server: PluginServerContext) {
   server.handle(resolveGitProjectsRpc, async (input) => {
     return resolveGitProjects(input.dirs);
   });
+
+  // MRW-001：注册本地目录浏览 RPC，透传目标 daemon 的 paseo 引用以动态计算高频项目快捷根
+  server.handle(browseDirectoryRpc, async (input, { paseo }) => { // 处理 multi_repo.browse_directory 请求
+    return browseDirectory(input, { paseo: paseo as unknown as ProjectBrowserPaseoApi }); // 透传宿主 paseo 上下文
+  }); // 结束 browseDirectoryRpc 接线
+
+  // MRW-001：注册 Git 仓库探测 RPC，透传 paseo 引用比对已注册项目清单
+  server.handle(probeGitRepoRpc, async (input, { paseo }) => { // 处理 multi_repo.probe_git_repo 请求
+    return probeGitRepo(input, { paseo: paseo as unknown as ProjectBrowserPaseoApi }); // 透传宿主 paseo 上下文
+  }); // 结束 probeGitRepoRpc 接线
+
+  // MRW-001：注册本地 Git 项目注册 RPC，执行前置探测、幂等查重与显式 --home 注册
+  server.handle(registerProjectRpc, async (input, { paseo }) => { // 处理 multi_repo.register_project 请求
+    return registerProject(input, { paseo: paseo as unknown as ProjectBrowserPaseoApi }); // 透传宿主 paseo 上下文
+  }); // 结束 registerProjectRpc 接线
 
   server.handle(watchSummarySubscription, (input, context) => {
     watcherRegistry.watchWorkspace(
