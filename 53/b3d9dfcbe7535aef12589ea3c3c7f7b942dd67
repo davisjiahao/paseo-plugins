@@ -1,0 +1,19 @@
+paseo-multi-repo/docs/investigation.md
+  s_472e7d93ef795b::t_e26507e73ab4b0 3,24-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "53b3d9dfcbe7535aef12589ea3c3c7f7b942dd67",
+  "prompts": {},
+  "sessions": {
+    "s_472e7d93ef795b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "42e8f6dd-fdb7-49c0-96b9-27e481cbe4ec",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
