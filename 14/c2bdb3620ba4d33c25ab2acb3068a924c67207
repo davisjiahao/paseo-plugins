@@ -1,0 +1,29 @@
+paseo-multi-repo/client/store/ui-store.ts
+  s_259484b0de86aa::t_533bbab5362864 31,46,90,309-319
+paseo-multi-repo/tests/ui-store.test.ts
+  s_7fefacb351b824::t_df0b29fa3cb54f 307-329
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "14c2bdb3620ba4d33c25ab2acb3068a924c67207",
+  "prompts": {},
+  "sessions": {
+    "s_259484b0de86aa": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "31fe8120-ca2a-4d0c-84ba-9da0c05dbae6",
+        "model": "claude-sonnet-5-5-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_7fefacb351b824": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a3f98a65-433a-431b-a107-9b1a18cfeac2",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
