@@ -1,0 +1,25 @@
+paseo-multi-repo/server/agent-bridge.ts
+  s_d3f990c2731125::t_4b7e77330d7972 269,285
+paseo-multi-repo/server/provisioner.ts
+  s_d3f990c2731125::t_920c9f49a2dd55 46-97,503-533,541-542,545-553,778,855-861,863-872,875,906-908,945,974-977,1022,1346-1350,1352,1367,1402,1738-1765
+paseo-multi-repo/tests/agent-bridge.test.ts
+  s_d3f990c2731125::t_ed4246e3f62b03 869-921
+paseo-multi-repo/tests/provisioner.test.ts
+  s_d3f990c2731125::t_18e385773ff578 12,15,19,1163-1370
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "62dae4dc505ee91f4dd2c6b4b69e65fafdfa85db",
+  "prompts": {},
+  "sessions": {
+    "s_d3f990c2731125": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "82520ea7-d65a-4497-b8e7-49af4c505547",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
