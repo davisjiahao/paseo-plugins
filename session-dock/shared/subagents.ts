@@ -12,6 +12,15 @@ export interface SubagentUsageLike {
   readonly contextWindowUsedTokens?: number | null;
 }
 
+// 原因：定义可持久化的子 Agent 5 项核心 Token 用量结构；业务背景：供服务端 state.json 落盘、只读 RPC 与客户端缓存共用同一契约；影响范围：shared/subagents、server/state、server/hooks、client/agent-store。
+export interface PersistedTokenUsage {
+  contextWindowUsedTokens?: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
+  outputTokens?: number;
+}
+
 /** 供子 Agent 列表筛选、排序与展示使用的最小快照结构。 */
 export interface SubagentSnapshotLike {
   readonly id: string;
@@ -318,6 +327,89 @@ const INCLUSIVE_CACHE_PROVIDER_RE = /^codex(?:$|[-/:])/i;
 
 function validNonNegTokenCount(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+}
+
+// 原因：提取合法有限非负整数的 5 项 Token 字段并在至少有一项大于 0 时返回结果；业务背景：避免空对象或初始全 0 占位污染缓存与持久化记录；影响范围：服务端落盘与客户端缓存写入。
+export function extractValidTokenUsage(
+  usage: SubagentUsageLike | null | undefined,
+): PersistedTokenUsage | null {
+  // 原因：空用量对象直接返回 null 跳过写入；业务背景：防止空对象抹掉已有有效用量；影响范围：extractValidTokenUsage。
+  if (!usage) return null;
+  // 原因：分别清洗 5 项核心 Token 计数为有限非负整数；业务背景：统一前后端 Token 数值口径；影响范围：extractValidTokenUsage。
+  const contextWindowUsedTokens = validNonNegTokenCount(usage.contextWindowUsedTokens);
+  const inputTokens = validNonNegTokenCount(usage.inputTokens);
+  const cachedInputTokens = validNonNegTokenCount(usage.cachedInputTokens);
+  const cacheWriteInputTokens = validNonNegTokenCount(usage.cacheWriteInputTokens);
+  const outputTokens = validNonNegTokenCount(usage.outputTokens);
+
+  // 原因：确认至少存在 1 项大于 0 的有效用量，过滤初始全 0 占位；业务背景：不展示假 0 且不覆盖已有有效缓存；影响范围：extractValidTokenUsage。
+  const hasPositive =
+    (contextWindowUsedTokens !== null && contextWindowUsedTokens > 0) ||
+    (inputTokens !== null && inputTokens > 0) ||
+    (cachedInputTokens !== null && cachedInputTokens > 0) ||
+    (cacheWriteInputTokens !== null && cacheWriteInputTokens > 0) ||
+    (outputTokens !== null && outputTokens > 0);
+  if (!hasPositive) return null;
+
+  // 原因：仅序列化非空合法字段，保持 state.json 与内存对象紧凑；业务背景：避免写入 undefined 噪声键；影响范围：extractValidTokenUsage。
+  const normalized: PersistedTokenUsage = {};
+  if (contextWindowUsedTokens !== null) normalized.contextWindowUsedTokens = contextWindowUsedTokens;
+  if (inputTokens !== null) normalized.inputTokens = inputTokens;
+  if (cachedInputTokens !== null) normalized.cachedInputTokens = cachedInputTokens;
+  if (cacheWriteInputTokens !== null) normalized.cacheWriteInputTokens = cacheWriteInputTokens;
+  if (outputTokens !== null) normalized.outputTokens = outputTokens;
+  return normalized;
+}
+
+// 原因：按多轮更新语义合并已有与最新有效 Token 用量；业务背景：流式仅更新 ctx 时保留上轮 I/O 明细，完整回合更新 I/O 时整体刷新避免新旧缓存混算；影响范围：服务端落盘与客户端缓存。
+export function mergeTokenUsage(
+  prev: PersistedTokenUsage | null | undefined,
+  nextRaw: SubagentUsageLike | null | undefined,
+): PersistedTokenUsage | null {
+  // 原因：先抽取本次有效增量，若无效则原样保留旧缓存；业务背景：防止空快照或全 0 抹掉已有用量；影响范围：mergeTokenUsage。
+  const next = extractValidTokenUsage(nextRaw);
+  if (!next) return prev ?? null;
+  if (!prev) return next;
+
+  // 原因：判断本次更新是否携带 I/O 分项字段以区分流式 ctx 更新与完整回合结算；业务背景：保护缓存命中率计算口径一致；影响范围：mergeTokenUsage。
+  const nextHasIo =
+    next.inputTokens !== undefined ||
+    next.cachedInputTokens !== undefined ||
+    next.cacheWriteInputTokens !== undefined ||
+    next.outputTokens !== undefined;
+
+  if (nextHasIo) {
+    // 原因：完整回合结算时采用新 I/O 组并允许缺失 ctx 回退旧值；业务背景：兼容部分仅含 I/O 字段的完成卡回填；影响范围：mergeTokenUsage。
+    const merged: PersistedTokenUsage = { ...next };
+    if (merged.contextWindowUsedTokens === undefined && prev.contextWindowUsedTokens !== undefined) {
+      merged.contextWindowUsedTokens = prev.contextWindowUsedTokens;
+    }
+    return merged;
+  }
+
+  // 原因：仅收到流式 contextWindowUsedTokens 时更新 ctx 并保留已有 I/O 明细；业务背景：防止多轮执行中流式更新抹掉上轮明细；影响范围：mergeTokenUsage。
+  return {
+    ...prev,
+    ...(next.contextWindowUsedTokens !== undefined
+      ? { contextWindowUsedTokens: next.contextWindowUsedTokens }
+      : {}),
+  };
+}
+
+// 原因：比较两份持久化 Token 用量 5 字段是否完全相等；业务背景：用于客户端 recordUsage 去重避免无效通知与重复重渲染；影响范围：client/agent-store。
+export function areTokenUsagesEqual(
+  left: PersistedTokenUsage | null | undefined,
+  right: PersistedTokenUsage | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.contextWindowUsedTokens === right.contextWindowUsedTokens &&
+    left.inputTokens === right.inputTokens &&
+    left.cachedInputTokens === right.cachedInputTokens &&
+    left.cacheWriteInputTokens === right.cacheWriteInputTokens &&
+    left.outputTokens === right.outputTokens
+  );
 }
 
 /**

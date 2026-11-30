@@ -7,6 +7,7 @@ import {
   type AutoSteerPaseoLike,
 } from "./server/auto-steer";
 import {
+  handleAgentArchiveAfter,
   handleAgentCreateAfter,
   handleAgentTurnAfter,
   handleAgentTurnBefore,
@@ -104,10 +105,11 @@ export function createSessionDockServer(
     summarizer.handleSettingsChanged(prev, currentSettings);
   });
 
-  // 原因：注册 3 条前后端共用 RPC 契约处理器并透传已跟踪会话集合；业务背景：CONTRACT-SD001-02/03 及子 Agent 摘要聚合；影响范围：get-hud-state/trigger-steer/refresh-summary。
+  // 原因：注册 4 条前后端共用 RPC 契约处理器（含新增只读 get-subagent-usage）并透传已跟踪会话集合；业务背景：CONTRACT-SD001-02/03、子 Agent 摘要聚合及派发卡 Token 持久化兜底；影响范围：get-hud-state/trigger-steer/refresh-summary/get-subagent-usage。
   registerSessionDockRpcs(server, {
     autoSteer,
     summarizer,
+    store,
     onPaseoObserved: observePaseo,
     getTrackedAgentIds: () => trackedAgentIds,
   });
@@ -208,6 +210,16 @@ export function createSessionDockServer(
 
   const removeArchiveHook = server.addHook("agent.archive.after", async (payload, { paseo }) => {
     observePaseo(paseo as unknown as AutoSteerPaseoLike);
+    // 原因：归档后清理生命周期前尝试抢救内存残留的最后一次有效 Token 用量落盘；业务背景：兜底覆盖未完成 turn.after 即归档的子 Agent；影响范围：agent.archive.after。
+    try {
+      await handleAgentArchiveAfter(
+        { store, turnStartTimes },
+        payload,
+        paseo as unknown as PaseoServerLike,
+      );
+    } catch (error) {
+      logger.warn("[session-dock] 处理 agent.archive.after 用量兜底落盘失败:", error);
+    }
     cleanupAgentLifecycle(payload.agent.id);
   });
 

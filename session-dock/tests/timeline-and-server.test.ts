@@ -14,6 +14,7 @@ import {
   unmountSubagentDock,
 } from "../client/web";
 import {
+  handleAgentArchiveAfter,
   handleAgentCreateAfter,
   handleAgentTurnAfter,
   handleAgentTurnBefore,
@@ -1256,4 +1257,303 @@ test("pinPillFirstInComposerTrack marks OurPill in ScrollView TrackRow without m
     assert.equal(pillA.getAttribute(PILL_HOST_ATTR), null);
     assert.equal(pillB.getAttribute(PILL_HOST_ATTR), null);
   });
+});
+
+test("handleAgentTurnAfter 与 handleAgentArchiveAfter 持久化子 Agent lastUsage 至 dispatchedChildren", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "subagent-dock-usage-persist-"));
+  try {
+    const store = new SubagentDockStateStore(tmpDir);
+    await store.markDispatchedTask("child-turn", "parent-1", "2026-11-30T06:00:00.000Z");
+
+    const { paseo } = createMockPaseo({
+      "parent-1": {
+        snapshot: { id: "parent-1", provider: "antigravity", title: "主会话", archivedAt: null },
+        entries: [],
+        appended: [],
+      },
+      "child-turn": {
+        snapshot: {
+          id: "child-turn",
+          provider: "antigravity",
+          model: "gemini-4-hydrogen",
+          title: "[easy] 排查差异",
+          parentAgentId: "parent-1",
+          createdAt: "2026-11-30T06:00:00.000Z",
+          updatedAt: "2026-11-30T06:03:00.000Z",
+          archivedAt: null,
+          lastUsage: {
+            contextWindowUsedTokens: 131_000,
+            inputTokens: 120_000,
+            cachedInputTokens: 625_000,
+            cacheWriteInputTokens: 10_000,
+            outputTokens: 19_500,
+          },
+        },
+        entries: [
+          {
+            turnId: "turn-1",
+            timestamp: "2026-11-30T06:03:00.000Z",
+            item: { type: "assistant_message", text: "排查完成" },
+          },
+        ],
+        appended: [],
+      },
+      "child-zero": {
+        snapshot: {
+          id: "child-zero",
+          provider: "codex",
+          title: "[easy] 空用量",
+          parentAgentId: "parent-1",
+          createdAt: "2026-11-30T06:00:00.000Z",
+          updatedAt: "2026-11-30T06:01:00.000Z",
+          archivedAt: null,
+          lastUsage: { contextWindowUsedTokens: 0, inputTokens: 0, outputTokens: 0 },
+        },
+        entries: [
+          {
+            turnId: "turn-z",
+            timestamp: "2026-11-30T06:01:00.000Z",
+            item: { type: "assistant_message", text: "无 token 数据" },
+          },
+        ],
+        appended: [],
+      },
+      "child-archive-only": {
+        snapshot: {
+          id: "child-archive-only",
+          provider: "antigravity",
+          title: "[rd] 中途归档",
+          parentAgentId: "parent-1",
+          createdAt: "2026-11-30T06:10:00.000Z",
+          updatedAt: "2026-11-30T06:11:00.000Z",
+          archivedAt: "2026-11-30T06:11:00.000Z",
+          lastUsage: { contextWindowUsedTokens: 88_000 },
+        },
+        entries: [],
+        appended: [],
+      },
+    });
+
+    // 原因：验证 handleAgentTurnAfter 拿到有效 lastUsage 时同步持久化到 dispatchedChildren；业务背景：支撑归档与刷新后只读 RPC 查盘；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      { store, now: () => new Date("2026-11-30T06:03:00.000Z") },
+      {
+        agent: makeHookAgent({ id: "child-turn", parentAgentId: "parent-1", title: "[easy] 排查差异" }),
+        turnId: "turn-1",
+        outcome: { kind: "completed" },
+      },
+      paseo,
+    );
+    assert.deepEqual(await store.getDispatchedChildUsage("child-turn"), {
+      contextWindowUsedTokens: 131_000,
+      inputTokens: 120_000,
+      cachedInputTokens: 625_000,
+      cacheWriteInputTokens: 10_000,
+      outputTokens: 19_500,
+    });
+
+    // 原因：验证全 0 无效用量不会落盘到 dispatchedChildren；业务背景：仅在有效非空时写入；影响范围：handleAgentTurnAfter。
+    await store.markDispatchedTask("child-zero", "parent-1", "2026-11-30T06:00:00.000Z");
+    await handleAgentTurnAfter(
+      { store, now: () => new Date("2026-11-30T06:01:00.000Z") },
+      {
+        agent: makeHookAgent({ id: "child-zero", parentAgentId: "parent-1", title: "[easy] 空用量" }),
+        turnId: "turn-z",
+        outcome: { kind: "completed" },
+      },
+      paseo,
+    );
+    assert.equal(await store.getDispatchedChildUsage("child-zero"), null);
+
+    // 原因：已登记子会话触发 agent.archive.after 时更新 lastUsage 并严格保留原有 parentAgentId 与 createdAt；业务背景：覆盖未完成 turn.after 即归档的已登记子 Agent；影响范围：handleAgentArchiveAfter。
+    await store.markDispatchedTask("child-archive-only", "parent-1", "2026-11-30T06:10:00.000Z");
+    await handleAgentArchiveAfter(
+      { store },
+      {
+        agent: makeHookAgent({ id: "child-archive-only", parentAgentId: "parent-1", title: "[rd] 中途归档" }),
+        archivedAt: "2026-11-30T06:11:00.000Z",
+      },
+      paseo,
+    );
+    assert.deepEqual(await store.getDispatchedChildUsage("child-archive-only"), {
+      contextWindowUsedTokens: 88_000,
+    });
+    const persistedState = await store.readState();
+    assert.equal(persistedState.dispatchedChildren["child-turn"]?.parentAgentId, "parent-1");
+    assert.equal(persistedState.dispatchedChildren["child-turn"]?.createdAt, "2026-11-30T06:00:00.000Z");
+    assert.equal(persistedState.dispatchedChildren["child-archive-only"]?.parentAgentId, "parent-1");
+    assert.equal(
+      persistedState.dispatchedChildren["child-archive-only"]?.createdAt,
+      "2026-11-30T06:10:00.000Z",
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-1 回归：主控交接首轮完成与未登记会话归档绝不写入 dispatchedChildren，已登记子会话正常更新并保留元数据", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "subagent-dock-p1-1-guard-"));
+  try {
+    const store = new SubagentDockStateStore(tmpDir);
+    await store.markDispatchedTask("child-registered", "parent-origin", "2026-11-30T05:00:00.000Z");
+
+    const { paseo } = createMockPaseo({
+      "parent-1": {
+        snapshot: { id: "parent-1", provider: "antigravity", title: "旧主控", archivedAt: null },
+        entries: [],
+        appended: [],
+      },
+      "main-handoff-1": {
+        snapshot: {
+          id: "main-handoff-1",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          title: "[led] 主控交接会话",
+          parentAgentId: "parent-1",
+          labels: { "paseo.session-role": "main" },
+          createdAt: "2026-11-30T06:00:00.000Z",
+          updatedAt: "2026-11-30T06:02:00.000Z",
+          archivedAt: null,
+          lastUsage: {
+            contextWindowUsedTokens: 42_000,
+            inputTokens: 1_000,
+            outputTokens: 750,
+          },
+        },
+        entries: [
+          {
+            turnId: "turn-main-1",
+            timestamp: "2026-11-30T06:02:00.000Z",
+            item: { type: "assistant_message", text: "主控首轮完成" },
+          },
+        ],
+        appended: [],
+      },
+      "child-unregistered": {
+        snapshot: {
+          id: "child-unregistered",
+          provider: "antigravity",
+          title: "[rd] 未登记会话",
+          parentAgentId: "parent-1",
+          createdAt: "2026-11-30T06:05:00.000Z",
+          updatedAt: "2026-11-30T06:06:00.000Z",
+          archivedAt: "2026-11-30T06:06:00.000Z",
+          lastUsage: {
+            contextWindowUsedTokens: 15_000,
+            inputTokens: 800,
+            outputTokens: 200,
+          },
+        },
+        entries: [],
+        appended: [],
+      },
+      "child-registered": {
+        snapshot: {
+          id: "child-registered",
+          provider: "codex",
+          title: "[qa] 已登记子会话",
+          parentAgentId: "parent-1",
+          createdAt: "2026-11-30T06:08:00.000Z",
+          updatedAt: "2026-11-30T06:09:00.000Z",
+          archivedAt: null,
+          lastUsage: {
+            contextWindowUsedTokens: 20_000,
+            inputTokens: 1_200,
+            outputTokens: 400,
+          },
+        },
+        entries: [
+          {
+            turnId: "turn-reg-1",
+            timestamp: "2026-11-30T06:09:00.000Z",
+            item: { type: "assistant_message", text: "测试通过" },
+          },
+        ],
+        appended: [],
+      },
+    });
+
+    // 原因：带 parentAgentId + paseo.session-role=main 的顶层主控交接完成首轮（含正数 Token 且父会话活跃）后，绝不可写入 dispatchedChildren；业务背景：保护 personal_core_guard 身份判定；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      { store, now: () => new Date("2026-11-30T06:02:00.000Z") },
+      {
+        agent: makeHookAgent({
+          id: "main-handoff-1",
+          parentAgentId: "parent-1",
+          title: "[led] 主控交接会话",
+          labels: { "paseo.session-role": "main" },
+        }),
+        turnId: "turn-main-1",
+        outcome: { kind: "completed" },
+      },
+      paseo,
+    );
+    assert.equal(await store.hasDispatchedTask("main-handoff-1"), false);
+    assert.equal(await store.getDispatchedChildUsage("main-handoff-1"), null);
+
+    // 原因：未登记子会话触发 archive.after 后不得补建 dispatchedChildren 条目；业务背景：保留 create.after 作为唯一建项入口；影响范围：handleAgentArchiveAfter。
+    await handleAgentArchiveAfter(
+      { store },
+      {
+        agent: makeHookAgent({
+          id: "child-unregistered",
+          parentAgentId: "parent-1",
+          title: "[rd] 未登记会话",
+        }),
+        archivedAt: "2026-11-30T06:06:00.000Z",
+      },
+      paseo,
+    );
+    assert.equal(await store.hasDispatchedTask("child-unregistered"), false);
+    assert.equal(await store.getDispatchedChildUsage("child-unregistered"), null);
+
+    // 原因：已登记子会话在 turn.after 与 archive.after 均正常更新 lastUsage 且保留原有 parentAgentId 与 createdAt；业务背景：确保正常受派子 Agent 用量持久化不受影响；影响范围：handleAgentTurnAfter 与 handleAgentArchiveAfter。
+    await handleAgentTurnAfter(
+      { store, now: () => new Date("2026-11-30T06:09:00.000Z") },
+      {
+        agent: makeHookAgent({
+          id: "child-registered",
+          parentAgentId: "parent-1",
+          title: "[qa] 已登记子会话",
+        }),
+        turnId: "turn-reg-1",
+        outcome: { kind: "completed" },
+      },
+      paseo,
+    );
+    assert.deepEqual(await store.getDispatchedChildUsage("child-registered"), {
+      contextWindowUsedTokens: 20_000,
+      inputTokens: 1_200,
+      outputTokens: 400,
+    });
+
+    const regSnap = paseo.agents.ref("child-registered").current();
+    assert.ok(regSnap);
+    regSnap.lastUsage = { contextWindowUsedTokens: 26_000 };
+    await handleAgentArchiveAfter(
+      { store },
+      {
+        agent: makeHookAgent({
+          id: "child-registered",
+          parentAgentId: "parent-1",
+          title: "[qa] 已登记子会话",
+        }),
+        archivedAt: "2026-11-30T06:10:00.000Z",
+      },
+      paseo,
+    );
+    assert.deepEqual(await store.getDispatchedChildUsage("child-registered"), {
+      contextWindowUsedTokens: 26_000,
+      inputTokens: 1_200,
+      outputTokens: 400,
+    });
+    const finalState = await store.readState();
+    assert.equal(finalState.dispatchedChildren["child-registered"]?.parentAgentId, "parent-origin");
+    assert.equal(
+      finalState.dispatchedChildren["child-registered"]?.createdAt,
+      "2026-11-30T05:00:00.000Z",
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

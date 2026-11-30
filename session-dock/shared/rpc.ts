@@ -166,3 +166,49 @@ export const refreshSummaryRpc = defineRpc({
   input: RefreshSummaryInputSchema,
   output: RefreshSummaryOutputSchema,
 });
+
+// 原因：定义单字段有限非负数值校验 Schema；业务背景：确保 RPC 传输的子 Agent Token 计数严格合法；影响范围：PersistedTokenUsageDtoSchema。
+const FiniteNonNegativeTokenSchema = z
+  .number()
+  .nonnegative()
+  .refine((value) => Number.isFinite(value), { message: "Token 数值必须为有限非负数" });
+
+// 原因：定义服务端持久化子 Agent Token 用量只读 DTO Schema；业务背景：跨刷新/重启后供顶部派发卡兜底恢复完整 Token 明细；影响范围：session-dock.get-subagent-usage RPC。
+export const PersistedTokenUsageDtoSchema = z.object({
+  contextWindowUsedTokens: FiniteNonNegativeTokenSchema.optional(),
+  inputTokens: FiniteNonNegativeTokenSchema.optional(),
+  cachedInputTokens: FiniteNonNegativeTokenSchema.optional(),
+  cacheWriteInputTokens: FiniteNonNegativeTokenSchema.optional(),
+  outputTokens: FiniteNonNegativeTokenSchema.optional(),
+});
+
+// 原因：导出只读 RPC 返回的持久化 Token 用量类型；业务背景：前后端类型对齐；影响范围：shared/rpc 与 client/agent-store。
+export type PersistedTokenUsageDto = z.infer<typeof PersistedTokenUsageDtoSchema>;
+
+// 原因：定义只读查询单个子 Agent 持久化 Token 用量的入参 Schema；业务背景：支持归档派发卡按 childAgentId 兜底查盘；影响范围：session-dock.get-subagent-usage RPC。
+export const GetSubagentUsageInputSchema = z.object({
+  childAgentId: z.string().trim().min(1),
+});
+
+// 原因：定义只读查询单个子 Agent 持久化 Token 用量的 discriminatedUnion 出参 Schema；业务背景：遵循既有 RPC 契约风格区分正常命中/未命中与非法目标；影响范围：session-dock.get-subagent-usage RPC。
+export const GetSubagentUsageOutputSchema = z.discriminatedUnion("ok", [
+  z.object({
+    ok: z.literal(true),
+    code: z.literal("OK"),
+    childAgentId: z.string(),
+    lastUsage: PersistedTokenUsageDtoSchema.nullable(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    code: z.literal("INVALID_TARGET"),
+    message: z.string(),
+    lastUsage: z.null(),
+  }),
+]);
+
+// 原因：注册点号命名的只读 RPC 契约以满足 @getpaseo/plugin defineRpc 字符集要求；业务背景：跨刷新与虚拟列表下为顶部派发卡提供服务端持久化 Token 兜底查询；影响范围：前后端 RPC。
+export const getSubagentUsageRpc = defineRpc({
+  name: "session-dock.get-subagent-usage",
+  input: GetSubagentUsageInputSchema,
+  output: GetSubagentUsageOutputSchema,
+});

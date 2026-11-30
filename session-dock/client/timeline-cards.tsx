@@ -1,14 +1,19 @@
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { useAgent, usePaseo } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+// 原因：引入 useEffect 供 SubagentResultCard 渲染时将落盘 Token 回填到共享缓存；业务背景：老会话同时间线即刻补全顶部派发卡 Token；影响范围：SubagentResultCard。
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import type { SubagentStatusTone } from "../shared/subagents";
 import { subagentResultDataSchema, subagentTaskDataSchema } from "../shared/timeline";
 import {
+  getTrackedAgentLastKnownUsage,
+  recordTrackedAgentUsage,
   resolveSubagentResultCardMeta,
   resolveSubagentTaskCardMeta,
+  trackedAgentStore,
   useTrackedSubagent,
+  type PersistedUsageFetcher,
 } from "./agent-store";
 // 原因：复用纯函数计算 compact 换行/触控热区，并与 web.ts 共用跨平台导航能力判定；业务背景：移动端 P0/P1 修复；影响范围：时间线卡片。
 import { resolveTimelineCardActionMetrics } from "./timeline-card-layout";
@@ -226,16 +231,29 @@ function SubagentMetaRow(props: {
   );
 }
 
+// 原因：扩展派发卡片可选 props 以接收服务端持久化 Token 只读 RPC 拉取器；业务背景：跨刷新/虚拟列表兜底回填；影响范围：SubagentTaskCard 与 index.client.tsx。
+export type SubagentTaskCardProps = PluginTimelineItemProps & {
+  readonly fetchPersistedUsage?: PersistedUsageFetcher;
+};
+
 /**
  * 渲染写入父会话时间线的子 Agent 派发卡片：
  * 合并 `useAgent` 与共享完整快照 `useTrackedSubagent` 实时展示思考强度和 Token 明细，整卡点击直跳子会话。
  */
-export function SubagentTaskCard(props: PluginTimelineItemProps) {
+export function SubagentTaskCard(props: SubagentTaskCardProps) {
   const paseo = usePaseo();
   const parsed = subagentTaskDataSchema.safeParse(props.item.data);
   const childAgentId = parsed.success ? parsed.data.childAgentId : "";
   const liveAgent = useAgent(childAgentId);
-  const trackedAgent = useTrackedSubagent(childAgentId, paseo);
+  // 原因：透传 fetchPersistedUsage 并在 store 订阅回调中同步感知 lastKnownUsage 变化；业务背景：归档保留、完成卡联动与 RPC 兜底三层生效；影响范围：SubagentTaskCard。
+  const trackedAgent = useTrackedSubagent(
+    childAgentId,
+    paseo,
+    trackedAgentStore,
+    props.fetchPersistedUsage,
+  );
+  // 原因：读取内存最后已知 Token 缓存供归档或刷新后回退展示；业务背景：修复顶部派发卡归档后 Token 空白；影响范围：SubagentTaskCard。
+  const lastKnownUsage = getTrackedAgentLastKnownUsage(childAgentId);
 
   const colors = props.theme.colors;
   const compact = props.layout.compact;
@@ -244,7 +262,7 @@ export function SubagentTaskCard(props: PluginTimelineItemProps) {
 
   if (!parsed.success) return null;
   const data = parsed.data;
-  const meta = resolveSubagentTaskCardMeta({ data, liveAgent, trackedAgent });
+  const meta = resolveSubagentTaskCardMeta({ data, liveAgent, trackedAgent, lastKnownUsage });
   const accentColor = meta.isArchivedOrMissing
     ? colors.foregroundMuted
     : resolveToneColor(meta.statusMeta.tone, colors);
@@ -310,7 +328,46 @@ export function SubagentResultCard(props: PluginTimelineItemProps) {
   const childAgentId = parsed.success ? parsed.data.childAgentId : "";
   const liveAgent = useAgent(childAgentId);
   const trackedAgent = useTrackedSubagent(childAgentId, paseo);
+  // 原因：读取共享内存 Token 缓存供历史缺失分项字段的旧完成卡回退；业务背景：与 SubagentTaskCard 共用同一缓存视图；影响范围：SubagentResultCard。
+  const lastKnownUsage = getTrackedAgentLastKnownUsage(childAgentId);
   const [expanded, setExpanded] = useState(false);
+
+  // 原因：提前解构完成卡自身落盘的 5 项 Token 原始数值与 finishedAt 用于稳定依赖数组；业务背景：遵循 React Hooks 规则并按完成时间防止旧完成卡覆盖较新用量；影响范围：SubagentResultCard。
+  const persistedUsedTokens = parsed.success ? parsed.data.usedTokens : undefined;
+  const persistedInputTokens = parsed.success ? parsed.data.inputTokens : undefined;
+  const persistedCachedInputTokens = parsed.success ? parsed.data.cachedInputTokens : undefined;
+  const persistedCacheWriteInputTokens = parsed.success
+    ? parsed.data.cacheWriteInputTokens
+    : undefined;
+  const persistedOutputTokens = parsed.success ? parsed.data.outputTokens : undefined;
+  const persistedFinishedAt = parsed.success ? parsed.data.finishedAt : undefined;
+
+  // 原因：当完成卡携带落盘 Token 字段时附带 result-card 来源与 finishedAt 回填到 trackedAgentStore；业务背景：老会话即时补全派发卡 Token，同时禁止旧完成卡覆盖实时或更新完成卡用量；影响范围：SubagentResultCard 与 SubagentTaskCard。
+  useEffect(() => {
+    if (!childAgentId) return;
+    recordTrackedAgentUsage(
+      childAgentId,
+      {
+        contextWindowUsedTokens: persistedUsedTokens,
+        inputTokens: persistedInputTokens,
+        cachedInputTokens: persistedCachedInputTokens,
+        cacheWriteInputTokens: persistedCacheWriteInputTokens,
+        outputTokens: persistedOutputTokens,
+      },
+      {
+        source: "result-card",
+        finishedAt: persistedFinishedAt,
+      },
+    );
+  }, [
+    childAgentId,
+    persistedUsedTokens,
+    persistedInputTokens,
+    persistedCachedInputTokens,
+    persistedCacheWriteInputTokens,
+    persistedOutputTokens,
+    persistedFinishedAt,
+  ]);
 
   const colors = props.theme.colors;
   const compact = props.layout.compact;
@@ -319,7 +376,7 @@ export function SubagentResultCard(props: PluginTimelineItemProps) {
 
   if (!parsed.success) return null;
   const data = parsed.data;
-  const meta = resolveSubagentResultCardMeta({ data, liveAgent, trackedAgent });
+  const meta = resolveSubagentResultCardMeta({ data, liveAgent, trackedAgent, lastKnownUsage });
 
   const isFailed = data.status === "failed";
   const statusColor = isFailed ? colors.statusDanger : colors.statusSuccess;

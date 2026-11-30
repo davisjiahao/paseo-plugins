@@ -12,6 +12,8 @@ import {
   AutoSteerInfoSchema,
   GetHudStateInputSchema,
   GetHudStateOutputSchema,
+  GetSubagentUsageInputSchema,
+  GetSubagentUsageOutputSchema,
   RefreshSummaryInputSchema,
   RefreshSummaryOutputSchema,
   SessionHudRemoteStateSchema,
@@ -20,6 +22,7 @@ import {
   TriggerSteerInputSchema,
   TriggerSteerOutputSchema,
   getHudStateRpc,
+  getSubagentUsageRpc,
   refreshSummaryRpc,
   triggerSteerRpc,
 } from "../shared/rpc";
@@ -128,4 +131,36 @@ test("TC-SD001-10 & CONTRACT-SD001-02/03/05: 3 条 RPC Schema 与 SummaryModelOu
   });
   assert.equal("code_version" in modelParsed, false);
   assert.equal("extra_field" in modelParsed, false);
+
+  // 原因：校验新增只读 RPC session-dock.get-subagent-usage 的命名与 Zod 入参/出参边界；业务背景：确保宿主 RPC 契约合法；影响范围：shared/rpc.ts。
+  assert.equal(getSubagentUsageRpc.name, "session-dock.get-subagent-usage");
+  assert.equal(GetSubagentUsageInputSchema.safeParse({ childAgentId: "  " }).success, false);
+  assert.equal(GetSubagentUsageInputSchema.safeParse({ childAgentId: "child-1" }).success, true);
+  assert.equal(
+    GetSubagentUsageOutputSchema.safeParse({
+      ok: true,
+      code: "OK",
+      childAgentId: "child-1",
+      lastUsage: { contextWindowUsedTokens: 131_000, inputTokens: 120_000, outputTokens: 19_500 },
+    }).success,
+    true,
+  );
+  assert.equal(
+    GetSubagentUsageOutputSchema.safeParse({
+      ok: true,
+      code: "OK",
+      childAgentId: "child-1",
+      lastUsage: null,
+    }).success,
+    true,
+  );
+  assert.equal(
+    GetSubagentUsageOutputSchema.safeParse({
+      ok: true,
+      code: "OK",
+      childAgentId: "child-1",
+      lastUsage: { inputTokens: -1 },
+    }).success,
+    false,
+  );
 });

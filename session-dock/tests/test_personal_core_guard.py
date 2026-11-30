@@ -419,6 +419,28 @@ class PersonalCoreGuardSessionDockTest(unittest.TestCase):
         )
         self.assertEqual(json.loads(res_spoof_deny.stdout.strip()).get("decision"), "deny")  # 原因：断言返回 deny 阻断；业务背景：彻底封堵伪装逃逸；影响范围：stdout。
 
+    def test_dispatched_child_with_last_usage_stays_compatible(self) -> None:
+        # 原因：验证 dispatchedChildren 新增可选 lastUsage 字段后 personal_core_guard.py 仍 100% 兼容识别受派子 Agent；业务背景：保障 state.json version:1 向后兼容；影响范围：_is_paseo_dispatched_child。
+        state_path = self.paseo_home / "plugin-data" / "session-dock" / "state.json"
+        _write_state(
+            state_path,
+            {
+                "child-with-usage": {
+                    "parentAgentId": "lead-main",
+                    "createdAt": "2026-11-30T06:00:00.000Z",
+                    "lastUsage": {
+                        "contextWindowUsedTokens": 131000,
+                        "inputTokens": 120000,
+                        "cachedInputTokens": 625000,
+                        "cacheWriteInputTokens": 10000,
+                        "outputTokens": 19500,
+                    },
+                }
+            },
+        )
+        with mock.patch.dict(os.environ, {"PASEO_HOME": str(self.paseo_home), "PASEO_AGENT_ID": "child-with-usage"}, clear=True):
+            self.assertTrue(guard._is_paseo_dispatched_child())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,22 @@
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+// 原因：复用 shared/subagents 中统一的持久化 Token 用量类型与清洗合并函数；业务背景：保证 state.json 与客户端缓存口径完全一致；影响范围：server/state.ts。
+import {
+  extractValidTokenUsage,
+  mergeTokenUsage,
+  type PersistedTokenUsage,
+  type SubagentUsageLike,
+} from "../shared/subagents";
+
+// 原因：重新导出 PersistedTokenUsage 供服务端调用方与测试直接引用；业务背景：保持 state.ts 类型边界完整；影响范围：server/state.ts。
+export type { PersistedTokenUsage };
 
 export interface DispatchedChildRecord {
   parentAgentId: string;
   createdAt: string;
+  // 原因：在 dispatchedChildren 上新增可选 lastUsage 字段持久化子 Agent 最终 Token 用量；业务背景：保持 version: 1 与 personal_core_guard.py 100% 兼容并支撑归档后恢复展示；影响范围：state.json 与只读 RPC。
+  lastUsage?: PersistedTokenUsage;
 }
 
 export interface ReportedTurnRecord {
@@ -107,6 +119,30 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
+// 原因：严格校验持久化 lastUsage 对象中 5 项可选 Token 字段均为有限非负数；业务背景：防止损坏字段静默通过校验或覆盖历史状态（触发 corrupt 隔离）；影响范围：normalizeParsedState。
+function normalizePersistedTokenUsage(raw: unknown): PersistedTokenUsage | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const allowedKeys = [
+    "contextWindowUsedTokens",
+    "inputTokens",
+    "cachedInputTokens",
+    "cacheWriteInputTokens",
+    "outputTokens",
+  ] as const;
+  const normalized: PersistedTokenUsage = {};
+  for (const key of allowedKeys) {
+    const fieldValue = raw[key];
+    if (fieldValue === undefined) continue;
+    if (typeof fieldValue !== "number" || !Number.isFinite(fieldValue) || fieldValue < 0) {
+      return null;
+    }
+    normalized[key] = fieldValue;
+  }
+  return normalized;
+}
+
 // 原因：规范化并严格校验已解析的 JSON 对象结构与内部字段类型；业务背景：防止类型损坏字段被误视为空态并在后续写回时覆盖历史（触发 corrupt 写隔离）；影响范围：readStateFileUnlocked。
 function normalizeParsedState(parsed: Record<string, unknown>): PersistedSessionDockState | null {
   if (parsed.version !== undefined && parsed.version !== 1) {
@@ -130,9 +166,19 @@ function normalizeParsedState(parsed: Record<string, unknown>): PersistedSession
       if (!isPlainRecord(value) || typeof value.parentAgentId !== "string" || typeof value.createdAt !== "string") {
         return null;
       }
+      // 原因：若记录携带可选 lastUsage 字段则执行严格有限非负数校验，无该字段的旧 state.json 无痛兼容读取；业务背景：兼顾向后兼容与损坏状态隔离；影响范围：normalizeParsedState。
+      let normalizedUsage: PersistedTokenUsage | undefined;
+      if (value.lastUsage !== undefined) {
+        const parsedUsage = normalizePersistedTokenUsage(value.lastUsage);
+        if (!parsedUsage) {
+          return null;
+        }
+        normalizedUsage = parsedUsage;
+      }
       dispatchedChildren[key] = {
         parentAgentId: value.parentAgentId,
         createdAt: value.createdAt,
+        ...(normalizedUsage ? { lastUsage: normalizedUsage } : {}),
       };
     }
   }
@@ -489,6 +535,11 @@ export class SessionDockStateStore {
       }
       const current = currentRes.ok ? currentRes.state : createEmptyState();
       const updated = updater(current);
+      // 原因：updater 返回同一引用表示无实际变更时跳过写盘；业务背景：防止未登记子会话在用量写入 no-op 时触发多余落盘；影响范围：updateState。
+      if (updated === current) {
+        nextState = current;
+        return;
+      }
       nextState = await atomicWriteAndVerifyState(this.stateFilePath, updated, this.verifyReadAfterWrite);
     });
     this.stateWriteQueue = run.catch(() => undefined);
@@ -502,13 +553,66 @@ export class SessionDockStateStore {
   }
 
   async markDispatchedTask(childAgentId: string, parentAgentId: string, createdAt: string): Promise<void> {
-    await this.updateState((state) => ({
-      ...state,
-      dispatchedChildren: {
-        ...state.dispatchedChildren,
-        [childAgentId]: { parentAgentId, createdAt },
-      },
-    }));
+    await this.updateState((state) => {
+      // 原因：若同名 childAgentId 已有持久化 lastUsage 则予以保留；业务背景：避免重复标记派发记录时误覆盖已记录的 Token 用量；影响范围：markDispatchedTask。
+      const existingUsage = state.dispatchedChildren[childAgentId]?.lastUsage;
+      return {
+        ...state,
+        dispatchedChildren: {
+          ...state.dispatchedChildren,
+          [childAgentId]: {
+            parentAgentId,
+            createdAt,
+            ...(existingUsage ? { lastUsage: existingUsage } : {}),
+          },
+        },
+      };
+    });
+  }
+
+  // 原因：提供只读查询单个子 Agent 持久化 Token 用量的方法；业务背景：供 session-dock.get-subagent-usage RPC 跨刷新兜底读取；影响范围：SessionDockStateStore。
+  async getDispatchedChildUsage(childAgentId: string): Promise<PersistedTokenUsage | null> {
+    const id = childAgentId.trim();
+    if (!id) return null;
+    const state = await this.readState();
+    return state.dispatchedChildren[id]?.lastUsage ?? null;
+  }
+
+  // 原因：仅在已由 create.after 登记的 dispatchedChildren 条目上原子合并并持久化有效 Token 用量；业务背景：严禁从无到有补建条目污染身份判断，并保留原 parentAgentId 与 createdAt；影响范围：SessionDockStateStore。
+  async recordDispatchedChildUsage(
+    childAgentId: string,
+    usage: SubagentUsageLike | null | undefined,
+  ): Promise<boolean> {
+    const id = childAgentId.trim();
+    const validUsage = extractValidTokenUsage(usage);
+    // 原因：空 ID 或无有效正数 Token 值时直接跳过写盘，避免无效 I/O 与覆写已有数据；业务背景：保护 state.json 干净与已有用量不被空值抹掉；影响范围：recordDispatchedChildUsage。
+    if (!id || !validUsage) return false;
+    let recorded = false;
+    await this.updateState((state) => {
+      const existing = state.dispatchedChildren[id];
+      // 原因：若 childAgentId 不在 dispatchedChildren 中则直接 no-op 返回，保持 create.after 为唯一建项入口；业务背景：防止带 parentAgentId 的主控交接会话或未登记会话被误写入 dispatchedChildren；影响范围：recordDispatchedChildUsage。
+      if (!existing) {
+        return state;
+      }
+      const mergedUsage = mergeTokenUsage(existing.lastUsage, validUsage);
+      if (!mergedUsage) {
+        return state;
+      }
+      recorded = true;
+      return {
+        ...state,
+        dispatchedChildren: {
+          ...state.dispatchedChildren,
+          [id]: {
+            // 原因：更新已有条目时严格保留原有 parentAgentId 与 createdAt；业务背景：确保派发归属与创建时间不被后续用量钩子篡改；影响范围：recordDispatchedChildUsage。
+            parentAgentId: existing.parentAgentId,
+            createdAt: existing.createdAt,
+            lastUsage: mergedUsage,
+          },
+        },
+      };
+    });
+    return recorded;
   }
 
   async hasReportedTurn(childAgentId: string, turnId: string): Promise<boolean> {

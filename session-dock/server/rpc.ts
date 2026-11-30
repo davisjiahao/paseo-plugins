@@ -1,6 +1,8 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+// 原因：引入 4 条前后端共用 RPC 契约（含只读子 Agent Token 查询与子 Agent 摘要类型）；业务背景：支撑 HUD/Steer/摘要监控及归档与跨刷新后顶部派发卡兜底读取持久化用量；影响范围：server/rpc.ts。
 import {
   getHudStateRpc,
+  getSubagentUsageRpc,
   refreshSummaryRpc,
   triggerSteerRpc,
   type SubagentSummaryState,
@@ -13,11 +15,15 @@ import {
   type AutoSteerController,
   type AutoSteerPaseoLike,
 } from "./auto-steer";
+// 原因：引入状态存储接口类型供只读 RPC 查询持久化 lastUsage；业务背景：遵循最小依赖注入原则；影响范围：SessionDockRpcDeps。
+import type { SessionDockStateStore } from "./state";
 import type { SessionSummarizer } from "./summarizer";
 
 export interface SessionDockRpcDeps {
   autoSteer: AutoSteerController;
   summarizer: SessionSummarizer;
+  // 原因：注入状态存储只读能力以响应 get-subagent-usage 查询；业务背景：零过度抽象复用既有 SessionDockStateStore；影响范围：registerSessionDockRpcs。
+  store: Pick<SessionDockStateStore, "getDispatchedChildUsage">;
   onPaseoObserved?: (paseo: AutoSteerPaseoLike, agentId?: string) => void;
   // 原因：允许注入服务端已知活跃 agentId 集合；业务背景：在测试或最小 Paseo 桩未提供 agents.list 时仍能聚合子 Agent 摘要；影响范围：getHudStateRpc。
   getTrackedAgentIds?: () => Iterable<string>;
@@ -141,5 +147,25 @@ export function registerSessionDockRpcs(
       deps.onPaseoObserved?.(paseo, input.agentId);
     }
     return result;
+  });
+
+  // 原因：注册 session-dock.get-subagent-usage 只读 RPC，按 childAgentId 返回 state.json 持久化的最后已知 Token 用量；业务背景：修复顶部派发卡归档/刷新后 Token 空白；影响范围：服务端 RPC。
+  server.handle(getSubagentUsageRpc, async (input) => {
+    const childAgentId = input.childAgentId.trim();
+    if (!childAgentId) {
+      return {
+        ok: false as const,
+        code: "INVALID_TARGET" as const,
+        message: "childAgentId 不能为空",
+        lastUsage: null,
+      };
+    }
+    const lastUsage = await deps.store.getDispatchedChildUsage(childAgentId);
+    return {
+      ok: true as const,
+      code: "OK" as const,
+      childAgentId,
+      lastUsage,
+    };
   });
 }

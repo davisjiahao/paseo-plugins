@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 import {
   clearTrackedAgents,
+  createPersistedUsageRpcFetcher,
   removeTrackedAgent,
   upsertTrackedAgent,
 } from "./client/agent-store";
@@ -595,12 +596,15 @@ export default function contribute(client: PluginClientContext) {
     Component: SessionDockSettingsScreen,
   });
 
+  // 原因：实例化只读持久化 Token RPC 查询器供顶部派发卡在归档且内存缓存缺失时兜底回填；业务背景：复用 client.rpc 避免在卡片层耦合 Context；影响范围：TimelineTaskCard。
+  const fetchPersistedUsage = createPersistedUsageRpcFetcher(client.rpc);
+
   const cleanupTaskRenderer = client.addTimelineRenderer({
     kind: SUBAGENT_TASK_KIND,
     version: SUBAGENT_TASK_VERSION,
     schema: subagentTaskDataSchema,
     Component: function TimelineTaskCard(props: PluginTimelineItemProps) {
-      return <SubagentTaskCard {...props} />;
+      return <SubagentTaskCard {...props} fetchPersistedUsage={fetchPersistedUsage} />;
     },
   });
 

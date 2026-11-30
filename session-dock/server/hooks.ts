@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
 import {
+  extractValidTokenUsage,
   getSubagentThinkingOption,
   PARENT_AGENT_ID_LABEL,
   type SubagentUsageLike,
@@ -99,6 +100,12 @@ export interface TurnAfterEvent {
   agent: HookAgentLike;
   turnId: string | null;
   outcome: PluginTurnOutcome;
+}
+
+// 原因：定义 agent.archive.after 钩子事件入参结构；业务背景：子 Agent 归档时兜底抢救内存中残留的最后一次 lastUsage；影响范围：handleAgentArchiveAfter。
+export interface ArchiveAfterEvent {
+  agent: HookAgentLike;
+  archivedAt: string;
 }
 
 export interface SubagentHooksDeps {
@@ -562,5 +569,50 @@ export async function handleAgentTurnAfter(
       status,
       finishedAt,
     });
+
+    // 原因：在回合结算拿到有效 Token 用量时同步持久化到 dispatchedChildren[childAgentId].lastUsage；业务背景：支撑归档与页面刷新后顶部派发卡通过只读 RPC 恢复用量；影响范围：handleAgentTurnAfter。
+    const persistedUsage = extractValidTokenUsage({
+      contextWindowUsedTokens: usedTokens,
+      inputTokens,
+      cachedInputTokens,
+      cacheWriteInputTokens,
+      outputTokens,
+    });
+    if (persistedUsage) {
+      // 原因：严格只更新已由 create.after 登记的子会话用量，移除 fallbackMeta 建项逻辑；业务背景：防止带 parentAgentId 的主控交接会话首轮完成后被误写入 dispatchedChildren；影响范围：handleAgentTurnAfter。
+      await deps.store.recordDispatchedChildUsage(agent.id, persistedUsage);
+    }
+  });
+}
+
+/**
+ * 处理 `agent.archive.after` 事件：
+ * 宿主无 `agent.archive.before` 钩子，因此在归档后瞬间尝试从内存快照抢救可能尚未落盘的有效 `lastUsage` 并持久化兜底。
+ */
+export async function handleAgentArchiveAfter(
+  deps: SubagentHooksDeps,
+  event: ArchiveAfterEvent,
+  paseo: PaseoServerLike,
+): Promise<void> {
+  // 原因：忽略后台/内部 helper 会话，避免对辅助会话做多余读取与写盘；业务背景：与 create/turn 钩子保持一致边界；影响范围：handleAgentArchiveAfter。
+  if (isIgnoredHelperAgent(event.agent)) return;
+
+  await deps.store.withChildLock(event.agent.id, async () => {
+    // 原因：直接读取当前内存会话快照与 lastUsage，不触发磁盘 refresh（Paseo 磁盘本不存 lastUsage）；业务背景：零额外磁盘 I/O 抢救归档前内存用量；影响范围：handleAgentArchiveAfter。
+    const session = paseo.agents.ref(event.agent.id);
+    const snapshot = session.current();
+    const persistedUsage = extractValidTokenUsage(snapshot?.lastUsage ?? session.lastUsage);
+    if (!persistedUsage) return;
+
+    // 原因：过滤 helper 与顶层主控交接会话，仅持久化受派子 Agent 用量；业务背景：严守 dispatchedChildren 身份边界；影响范围：handleAgentArchiveAfter。
+    if (
+      isIgnoredHelperAgent(event.agent, snapshot) ||
+      isMainHandoffOrLeadAgent(event.agent, snapshot)
+    ) {
+      return;
+    }
+
+    // 原因：严格只更新已登记在 dispatchedChildren 中的子会话用量，移除 fallbackMeta 补建逻辑；业务背景：防止未登记子会话在归档时被误写入 dispatchedChildren；影响范围：handleAgentArchiveAfter。
+    await deps.store.recordDispatchedChildUsage(event.agent.id, persistedUsage);
   });
 }

@@ -15,9 +15,11 @@ import { SessionDockStateStore } from "../server/state";
 import type { SummaryChildProcessLike } from "../server/summarizer";
 import {
   GetHudStateOutputSchema,
+  GetSubagentUsageOutputSchema,
   RefreshSummaryOutputSchema,
   TriggerSteerOutputSchema,
   getHudStateRpc,
+  getSubagentUsageRpc,
   refreshSummaryRpc,
   triggerSteerRpc,
 } from "../shared/rpc";
@@ -1133,6 +1135,66 @@ test("CR P1-2 & P1-3 RPC: trigger-steer 端到端对齐慢工具时间戳/跨回
       assert.equal(sendCalls.length, 3);
     } finally {
       await cleanup();
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("session-dock.get-subagent-usage 只读 RPC 命中与未命中返回校验", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sd001-rpc-usage-"));
+  try {
+    const store = new SessionDockStateStore(tmpDir);
+    await store.markDispatchedTask("child-hit", "main-1", "2026-11-30T06:00:00.000Z");
+    await store.recordDispatchedChildUsage("child-hit", {
+      contextWindowUsedTokens: 131_000,
+      inputTokens: 120_000,
+      cachedInputTokens: 625_000,
+      cacheWriteInputTokens: 10_000,
+      outputTokens: 19_500,
+    });
+
+    const harness = createMockServerHarness(sessionDockSettingsSchema.parse({}));
+    const cleanup = createSessionDockServer(harness.server, {
+      store,
+      pollIntervalMs: 0,
+    });
+
+    try {
+      // 原因：空 childAgentId 在 SDK Zod 层即被拦截；业务背景：防止无效查盘；影响范围：getSubagentUsageRpc。
+      await assert.rejects(() => harness.invokeRpc(getSubagentUsageRpc, { childAgentId: "  " }, {}));
+
+      // 原因：命中已落盘子 Agent 返回完整 lastUsage；业务背景：跨刷新恢复顶部派发卡 Token；影响范围：getSubagentUsageRpc。
+      const hitRes = await harness.invokeRpc<ReturnType<typeof GetSubagentUsageOutputSchema.parse>>(
+        getSubagentUsageRpc,
+        { childAgentId: "child-hit" },
+        {},
+      );
+      assert.equal(hitRes.ok, true);
+      if (hitRes.ok) {
+        assert.equal(hitRes.childAgentId, "child-hit");
+        assert.deepEqual(hitRes.lastUsage, {
+          contextWindowUsedTokens: 131_000,
+          inputTokens: 120_000,
+          cachedInputTokens: 625_000,
+          cacheWriteInputTokens: 10_000,
+          outputTokens: 19_500,
+        });
+      }
+
+      // 原因：未命中子 Agent 返回 ok=true 且 lastUsage=null；业务背景：供客户端识别未命中并停止重试；影响范围：getSubagentUsageRpc。
+      const missRes = await harness.invokeRpc<ReturnType<typeof GetSubagentUsageOutputSchema.parse>>(
+        getSubagentUsageRpc,
+        { childAgentId: "child-missing" },
+        {},
+      );
+      assert.equal(missRes.ok, true);
+      if (missRes.ok) {
+        assert.equal(missRes.childAgentId, "child-missing");
+        assert.equal(missRes.lastUsage, null);
+      }
+    } finally {
+      cleanup();
     }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });

@@ -359,3 +359,111 @@ test("CR P1-06: JSON 语法合法但内部字段结构损坏时，旧路径迁�
     }
   });
 });
+
+test("DispatchedChildRecord.lastUsage 读写闭环、旧版无 lastUsage 兼容读取与损坏字段严格隔离", async () => {
+  await withTempDirs(async ({ targetDir, legacyDir }) => {
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    const targetPath = path.join(targetDir, "state.json");
+
+    // 原因：先写入不含 lastUsage 的旧版 state.json，验证 100% 向后兼容读取；业务背景：不破坏既有持久化记录与 personal_core_guard.py；影响范围：normalizeParsedState。
+    await writeFile(
+      targetPath,
+      JSON.stringify({
+        version: 1,
+        dispatchedChildren: {
+          "child-legacy": { parentAgentId: "p-1", createdAt: "2026-11-30T01:00:00.000Z" },
+        },
+        reportedTurns: {},
+      }),
+      { mode: 0o600 },
+    );
+
+    const store = new SessionDockStateStore(targetDir, { legacyBaseDir: legacyDir });
+    const legacyState = await store.readState();
+    assert.equal(legacyState.dispatchedChildren["child-legacy"]?.parentAgentId, "p-1");
+    assert.equal(legacyState.dispatchedChildren["child-legacy"]?.lastUsage, undefined);
+    assert.equal(await store.getDispatchedChildUsage("child-legacy"), null);
+
+    // 原因：验证 recordDispatchedChildUsage 持久化有效 Token 用量并在重新实例化后完整读回；业务背景：跨重启恢复派发卡 Token；影响范围：recordDispatchedChildUsage/getDispatchedChildUsage。
+    const saved = await store.recordDispatchedChildUsage("child-legacy", {
+      contextWindowUsedTokens: 131_000,
+      inputTokens: 120_000,
+      cachedInputTokens: 625_000,
+      cacheWriteInputTokens: 10_000,
+      outputTokens: 19_500,
+    });
+    assert.equal(saved, true);
+
+    // 原因：未登记在 dispatchedChildren 的子会话调用 recordDispatchedChildUsage 必须直接 no-op 返回 false 且不补建条目；业务背景：P1-1 严守 create.after 唯一建项边界；影响范围：recordDispatchedChildUsage。
+    assert.equal(
+      await store.recordDispatchedChildUsage("child-unregistered", { contextWindowUsedTokens: 500 }),
+      false,
+    );
+    assert.equal(await store.hasDispatchedTask("child-unregistered"), false);
+
+    // 原因：空对象或全 0 写入应返回 false 且绝不覆盖已有有效 lastUsage；业务背景：保护持久化用量不被清空；影响范围：recordDispatchedChildUsage。
+    assert.equal(
+      await store.recordDispatchedChildUsage("child-legacy", { contextWindowUsedTokens: 0, inputTokens: 0 }),
+      false,
+    );
+    // 原因：重复调用 markDispatchedTask 时保留已有 lastUsage；业务背景：防重复标记抹除用量；影响范围：markDispatchedTask。
+    await store.markDispatchedTask("child-legacy", "p-1", "2026-11-30T01:00:00.000Z");
+
+    const reopened = new SessionDockStateStore(targetDir, { legacyBaseDir: legacyDir });
+    const reloadedUsage = await reopened.getDispatchedChildUsage("child-legacy");
+    assert.deepEqual(reloadedUsage, {
+      contextWindowUsedTokens: 131_000,
+      inputTokens: 120_000,
+      cachedInputTokens: 625_000,
+      cacheWriteInputTokens: 10_000,
+      outputTokens: 19_500,
+    });
+
+    // 原因：验证损坏的 lastUsage（非对象/负数/字符串）触发严格校验判 corrupt 且不覆写原始文件；业务背景：遵循既有 corrupt 隔离规则；影响范围：normalizeParsedState。
+    const corruptLastUsagePayloads = [
+      JSON.stringify({
+        version: 1,
+        dispatchedChildren: {
+          "child-bad": { parentAgentId: "p-1", createdAt: "2026-11-30T01:00:00.000Z", lastUsage: "bad" },
+        },
+        reportedTurns: {},
+      }),
+      JSON.stringify({
+        version: 1,
+        dispatchedChildren: {
+          "child-bad": {
+            parentAgentId: "p-1",
+            createdAt: "2026-11-30T01:00:00.000Z",
+            lastUsage: { contextWindowUsedTokens: -10 },
+          },
+        },
+        reportedTurns: {},
+      }),
+      JSON.stringify({
+        version: 1,
+        dispatchedChildren: {
+          "child-bad": {
+            parentAgentId: "p-1",
+            createdAt: "2026-11-30T01:00:00.000Z",
+            lastUsage: { inputTokens: "120k" },
+          },
+        },
+        reportedTurns: {},
+      }),
+    ];
+
+    for (const rawBytes of corruptLastUsagePayloads) {
+      await writeFile(targetPath, rawBytes, { mode: 0o600 });
+      const checked = await readStateFileUnlocked(targetPath);
+      assert.equal(checked.ok, false);
+      if (!checked.ok) {
+        assert.equal(checked.reason, "corrupt");
+      }
+      await assert.rejects(
+        () => reopened.recordDispatchedChildUsage("child-other", { contextWindowUsedTokens: 100 }),
+        /corrupt|阻止/,
+      );
+      assert.equal(await readFile(targetPath, "utf8"), rawBytes);
+    }
+  });
+});
