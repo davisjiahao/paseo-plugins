@@ -1,0 +1,39 @@
+paseo-multi-repo/index.server.ts
+  s_9b534395183240::t_4588e9ce7f394f 12,24,144-148
+paseo-multi-repo/server/git-exec.ts
+  s_d4c45cd7183859::t_3e6c43d2cb7746 2,299-432
+paseo-multi-repo/shared/rpc.ts
+  s_b421b6dc7fcc9a::t_72d628d802e63e 104-122,124
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "165164bc6cff15a99f91a7af499bc07711d7dd5b",
+  "prompts": {},
+  "sessions": {
+    "s_9b534395183240": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "06cf29c1-82db-455d-a61f-e18b2124e65d",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_b421b6dc7fcc9a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3be08f0e-e560-4222-ba4e-5c709ded2e9c",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_d4c45cd7183859": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a38b8786-07b1-4751-a9df-9c91e1feaf23",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
