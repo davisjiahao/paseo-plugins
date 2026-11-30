@@ -64,6 +64,7 @@ interface MockMonitorController {
   client: MonitorClientLike;
   emitStream(agentId: string, event: MonitorTimelineEventLike): void;
   getUnsubscribeCount(agentId: string): number;
+  getSubscribeCalls(agentId: string): number;
   getRefetchCalls(agentId: string): number;
   rpcCalls: Array<{ method: string; input: unknown }>;
   sendCalls: number;
@@ -79,6 +80,7 @@ function createMockMonitorClient(config: {
 }): MockMonitorController {
   const handlers = new Map<string, Set<(event: MonitorTimelineEventLike) => void>>();
   const unsubscribeCounts = new Map<string, number>();
+  const subscribeCounts = new Map<string, number>();
   const refetchCounts = new Map<string, number>();
   const rpcCalls: Array<{ method: string; input: unknown }> = [];
   let sendCalls = 0;
@@ -101,6 +103,7 @@ function createMockMonitorClient(config: {
                 return { entries: [], epoch: "epoch-1" };
               },
               subscribe(handler: (event: MonitorTimelineEventLike) => void) {
+                subscribeCounts.set(agentId, (subscribeCounts.get(agentId) ?? 0) + 1);
                 let set = handlers.get(agentId);
                 if (!set) {
                   set = new Set();
@@ -160,6 +163,9 @@ function createMockMonitorClient(config: {
     },
     getUnsubscribeCount(agentId) {
       return unsubscribeCounts.get(agentId) ?? 0;
+    },
+    getSubscribeCalls(agentId) {
+      return subscribeCounts.get(agentId) ?? 0;
     },
     getRefetchCalls(agentId) {
       return refetchCounts.get(agentId) ?? 0;
@@ -741,6 +747,710 @@ test("CR P1-03 (收口): 初始空元数据启动并流式进入回合 B 后，�
     await flushMicrotasks();
     assert.equal(monitor.getSnapshot().activeTurnId, "turn-B");
     assert.equal(monitor.getActiveTurnId(), "turn-B");
+  } finally {
+    monitor.dispose();
+  }
+});
+
+test("TC-SD001-20 (1/2): 子 Agent 规则命中(停滞/重复失败/打转/5s定时重算)与触发子 Agent trigger-steer", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"], now: 1_796_000_000_000 });
+  let nowMs = 1_796_000_000_000;
+
+  // 原因：构造主会话及 3 类直属子 Agent（停滞、重复失败、打转）+ 非法/非运行排除子 Agent；业务背景：验证子 Agent 跑全量 HUD 规则且豁免/过滤一致；影响范围：SessionTimelineMonitor 子槽。
+  const mock = createMockMonitorClient({
+    refetchImpl: async (agentId) => {
+      if (agentId === "child-loop") {
+        return {
+          epoch: "ep-loop",
+          agent: { status: "running", activeTurn: { turnId: "sub-turn-1" }, updatedAt: new Date(nowMs).toISOString() },
+          entries: [
+            { turnId: "sub-turn-1", timestamp: nowMs - 4_000, item: makeToolCallItem("l1", "read", "completed", { filePath: "x.ts" }) },
+            { turnId: "sub-turn-1", timestamp: nowMs - 3_000, item: makeToolCallItem("l2", "read", "completed", { filePath: "x.ts" }) },
+            { turnId: "sub-turn-1", timestamp: nowMs - 2_000, item: makeToolCallItem("l3", "read", "completed", { filePath: "x.ts" }) },
+            { turnId: "sub-turn-1", timestamp: nowMs - 1_000, item: makeToolCallItem("l4", "read", "completed", { filePath: "x.ts" }) },
+          ],
+        };
+      }
+      if (agentId === "child-fail") {
+        return {
+          epoch: "ep-fail",
+          agent: { status: "running", activeTurn: { turnId: "sub-turn-2" }, updatedAt: new Date(nowMs).toISOString() },
+          entries: [
+            { turnId: "sub-turn-2", timestamp: nowMs - 5_000, item: makeToolCallItem("f1", "shell", "failed", { command: "npm test", error: "fail 1" }) },
+            { turnId: "sub-turn-2", timestamp: nowMs - 2_000, item: makeToolCallItem("f2", "shell", "failed", { command: "npm test", error: "fail 2" }) },
+          ],
+        };
+      }
+      return { epoch: "ep-1", entries: [] };
+    },
+    rpcImpl: async (method, input) => {
+      if (method === getHudStateRpc.name) {
+        return {
+          ok: true,
+          code: "OK",
+          message: "ok",
+          state: {
+            agentId: (input as { agentId: string }).agentId,
+            summary: null,
+            summaryRunning: false,
+            autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+            subagentSummaries: {
+              "child-loop": {
+                agentId: "child-loop",
+                summaryRunning: false,
+                summary: {
+                  goal: "读取配置",
+                  progressCurrent: "检查 x.ts",
+                  reviewFindings: [],
+                  runner: "pi",
+                  model: "magpie/group/normal",
+                  updatedAt: new Date(nowMs).toISOString(),
+                },
+              },
+            },
+          },
+        };
+      }
+      if (method === triggerSteerRpc.name) {
+        return {
+          ok: true,
+          code: "OK",
+          message: "已发送手动纠偏指令",
+          autoSteer: { turnId: (input as { expectedTurnId: string }).expectedTurnId, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+        };
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    now: () => nowMs,
+    pollIntervalMs: 5_000,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    monitor.setActiveAgent("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs).toISOString(),
+      activeTurn: { turnId: "main-turn-1" },
+      activeSubagents: [
+        { id: "child-loop", status: "running", updatedAt: new Date(nowMs).toISOString(), activeTurn: { turnId: "sub-turn-1" } },
+        { id: "child-fail", status: "running", updatedAt: new Date(nowMs).toISOString(), activeTurn: { turnId: "sub-turn-2" } },
+        { id: "child-stuck", status: "running", updatedAt: new Date(nowMs - 595_000).toISOString(), lastActivityAt: nowMs - 595_000, activeTurn: { turnId: "sub-turn-3" } },
+        { id: "child-idle", status: "idle", updatedAt: new Date(nowMs).toISOString() },
+        { id: "child-bg", status: "running", background: true, updatedAt: new Date(nowMs).toISOString() },
+        { id: "child-arch", status: "running", archivedAt: "2026-11-29T00:00:00.000Z", updatedAt: new Date(nowMs).toISOString() },
+      ],
+    });
+    await flushMicrotasks();
+
+    // 原因：仅 running/initializing 且非后台未归档子 Agent 建立订阅与 refetch；业务背景：避免无效订阅消耗资源；影响范围：subMonitors 过滤。
+    assert.equal(mock.getRefetchCalls("child-loop"), 1);
+    assert.equal(mock.getRefetchCalls("child-fail"), 1);
+    assert.equal(mock.getRefetchCalls("child-stuck"), 1);
+    assert.equal(mock.getRefetchCalls("child-idle"), 0);
+    assert.equal(mock.getRefetchCalls("child-bg"), 0);
+    assert.equal(mock.getRefetchCalls("child-arch"), 0);
+
+    const snap1 = monitor.getSnapshot();
+    const loopEval = snap1.subagentEvaluations["child-loop"]?.evaluation;
+    const failEval = snap1.subagentEvaluations["child-fail"]?.evaluation;
+    const stuckEval1 = snap1.subagentEvaluations["child-stuck"]?.evaluation;
+    assert.ok(loopEval?.liveIssues.some((i) => i.kind === "looping"));
+    assert.ok(failEval?.liveIssues.some((i) => i.kind === "repeat_fail"));
+    assert.equal(stuckEval1?.liveIssues.some((i) => i.kind === "stuck"), false);
+    assert.ok(snap1.remoteState?.subagentSummaries?.["child-loop"]?.summary?.progressCurrent?.includes("x.ts"));
+
+    // 原因：推进 5s 定时器跨越 600s 停滞阈值，验证 ruleTimer 一并重算子 Agent 且不因主会话有其他运行子 Agent 而被抑制；业务背景：activeSubagents 传 []；影响范围：5s 重算与停滞规则。
+    nowMs += 5_000;
+    t.mock.timers.tick(5_000);
+    const snap2 = monitor.getSnapshot();
+    const stuckEval2 = snap2.subagentEvaluations["child-stuck"]?.evaluation;
+    assert.ok(stuckEval2?.liveIssues.some((i) => i.kind === "stuck"));
+
+    // 原因：调用 triggerSteer 目标传子 agentId 与子回合 ID，验证直接走 trigger-steer RPC 且不校验 activeAgentId 拒绝；业务背景：行内手动 Steer 复用 RPC 通道；影响范围：triggerSteer。
+    const loopIssueKey = loopEval!.liveIssues[0]!.key;
+    const steerRes = await monitor.triggerSteer("child-loop", "sub-turn-1", loopIssueKey);
+    assert.equal(steerRes?.ok, true);
+    const steerCall = mock.rpcCalls.find((c) => c.method === triggerSteerRpc.name);
+    assert.deepEqual(steerCall?.input, {
+      agentId: "child-loop",
+      expectedTurnId: "sub-turn-1",
+      issueKey: loopIssueKey,
+    });
+  } finally {
+    monitor.dispose();
+  }
+});
+
+test("TC-SD001-20 (2/2): 子 Agent 结束释放订阅保留结果，切换主会话清空且丢弃旧子订阅迟到回包", async () => {
+  const nowMs = 1_796_000_000_000;
+  const childADeferred = createDeferred<MonitorTimelineRefetchResult>();
+  const childBEndDeferred = createDeferred<MonitorTimelineRefetchResult>();
+  let childBRefetchCount = 0;
+
+  // 原因：注入受控 deferred 模拟子 Agent 结束后迟到 refetch 与主会话切换后旧子订阅迟到回包；业务背景：防跨代次错写与订阅泄漏；影响范围：SessionTimelineMonitor slotGeneration。
+  const mock = createMockMonitorClient({
+    refetchImpl: async (agentId) => {
+      if (agentId === "child-A") {
+        return childADeferred.promise;
+      }
+      if (agentId === "child-B") {
+        childBRefetchCount += 1;
+        if (childBRefetchCount === 1) {
+          return {
+            epoch: "ep-b",
+            agent: { status: "running", activeTurn: { turnId: "tb-1" }, updatedAt: new Date(nowMs).toISOString() },
+            entries: [
+              { turnId: "tb-1", timestamp: nowMs - 4_000, item: makeToolCallItem("b1", "read", "completed", { filePath: "b.ts" }) },
+              { turnId: "tb-1", timestamp: nowMs - 3_000, item: makeToolCallItem("b2", "read", "completed", { filePath: "b.ts" }) },
+              { turnId: "tb-1", timestamp: nowMs - 2_000, item: makeToolCallItem("b3", "read", "completed", { filePath: "b.ts" }) },
+              { turnId: "tb-1", timestamp: nowMs - 1_000, item: makeToolCallItem("b4", "read", "completed", { filePath: "b.ts" }) },
+            ],
+          };
+        }
+        return childBEndDeferred.promise;
+      }
+      return { epoch: "ep-main", entries: [] };
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    now: () => nowMs,
+    pollIntervalMs: 0,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    monitor.setActiveAgent("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs).toISOString(),
+      activeSubagents: [
+        { id: "child-A", status: "running", updatedAt: new Date(nowMs).toISOString(), activeTurn: { turnId: "ta-1" } },
+        { id: "child-B", status: "running", updatedAt: new Date(nowMs).toISOString(), activeTurn: { turnId: "tb-1" } },
+      ],
+    });
+    await flushMicrotasks();
+
+    // child-B 首次 refetch 完成，命中打转
+    assert.ok(monitor.getSnapshot().subagentEvaluations["child-B"]?.evaluation?.liveIssues.some((i) => i.kind === "looping"));
+
+    // 原因：child-B 状态转为 idle 结束时必须立即释放订阅并保留最后一次告警结果；业务背景：停止无意义流订阅同时不丢失排障现场；影响范围：syncSubagentMonitors。
+    monitor.updateAgentMeta("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs).toISOString(),
+      activeSubagents: [
+        { id: "child-A", status: "running", updatedAt: new Date(nowMs).toISOString(), activeTurn: { turnId: "ta-1" } },
+        { id: "child-B", status: "idle", updatedAt: new Date(nowMs).toISOString(), activeTurn: null },
+      ],
+    });
+    assert.equal(mock.getUnsubscribeCount("child-B"), 1);
+    assert.ok(monitor.getSnapshot().subagentEvaluations["child-B"]?.evaluation?.liveIssues.some((i) => i.kind === "looping"));
+
+    // 结束后旧 stream 事件也应被丢弃
+    mock.emitStream("child-B", {
+      agentId: "child-B",
+      timestamp: nowMs + 1_000,
+      epoch: "ep-b",
+      event: { type: "timeline", turnId: "tb-1", item: makeToolCallItem("b5", "shell", "running", { command: "ls" }) },
+    });
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-B"]?.lastTimelineCount, 4);
+
+    // 原因：主会话从 main-1 切至 main-2 时清空全部 subagentEvaluations 与释放 child-A 订阅；业务背景：切换会话绝对隔离；影响范围：setActiveAgent。
+    monitor.setActiveAgent("main-2", { status: "idle", activeSubagents: [] });
+    assert.equal(mock.getUnsubscribeCount("child-A"), 1);
+    assert.deepEqual(monitor.getSnapshot().subagentEvaluations, {});
+
+    // 原因：main-1 的 child-A 迟到 refetch 返回后必须被 sessionGeneration 丢弃；业务背景：禁止旧会话子订阅写入新主会话；影响范围：runSubagentRefetch。
+    childADeferred.resolve({
+      epoch: "ep-a",
+      entries: [
+        { turnId: "ta-1", timestamp: nowMs - 4_000, item: makeToolCallItem("a1", "read", "completed", { filePath: "a.ts" }) },
+        { turnId: "ta-1", timestamp: nowMs - 3_000, item: makeToolCallItem("a2", "read", "completed", { filePath: "a.ts" }) },
+        { turnId: "ta-1", timestamp: nowMs - 2_000, item: makeToolCallItem("a3", "read", "completed", { filePath: "a.ts" }) },
+        { turnId: "ta-1", timestamp: nowMs - 1_000, item: makeToolCallItem("a4", "read", "completed", { filePath: "a.ts" }) },
+      ],
+    });
+    await flushMicrotasks();
+    assert.deepEqual(monitor.getSnapshot().subagentEvaluations, {});
+  } finally {
+    monitor.dispose();
+  }
+});
+
+test("CR P1-1 (3): 子槽收到权威 turn_completed 时先释放订阅并保留最后一次 stuck 评估结果", async () => {
+  const nowMs = 1_796_000_000_000;
+  // 原因：在 TDD RED 阶段复现子槽权威回合结束时先释放订阅并保留末次 stuck 结果的期望行为；业务背景：CR P1-1 第 3 项；影响范围：handleSlotStreamMessage。
+  const mock = createMockMonitorClient({
+    refetchImpl: async (agentId) => {
+      if (agentId === "child-stuck") {
+        return {
+          epoch: "ep-stuck",
+          agent: {
+            status: "running",
+            activeTurn: { turnId: "sub-turn-1" },
+            updatedAt: new Date(nowMs - 605_000).toISOString(),
+            lastActivityAt: new Date(nowMs - 605_000).toISOString(),
+          },
+          entries: [],
+        };
+      }
+      return { epoch: "ep-main", entries: [] };
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    now: () => nowMs,
+    pollIntervalMs: 0,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    monitor.setActiveAgent("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs).toISOString(),
+      activeTurn: { turnId: "main-turn-1" },
+      activeSubagents: [
+        {
+          id: "child-stuck",
+          status: "running",
+          updatedAt: new Date(nowMs - 605_000).toISOString(),
+          lastActivityAt: nowMs - 605_000,
+          activeTurn: { turnId: "sub-turn-1" },
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    const beforeEnd = monitor.getSnapshot().subagentEvaluations["child-stuck"];
+    assert.ok(beforeEnd?.evaluation?.liveIssues.some((i) => i.kind === "stuck"));
+    assert.equal(beforeEnd?.activeTurnId, "sub-turn-1");
+    assert.equal(mock.getUnsubscribeCount("child-stuck"), 0);
+
+    // 未收到 idle upsert 前先收到权威 turn_completed：必须立即释放订阅，并保留末次 stuck 评估
+    mock.emitStream("child-stuck", {
+      agentId: "child-stuck",
+      timestamp: nowMs + 1_000,
+      epoch: "ep-stuck",
+      event: { type: "turn_completed", turnId: "sub-turn-1" },
+    });
+
+    assert.equal(mock.getUnsubscribeCount("child-stuck"), 1);
+    const afterEnd = monitor.getSnapshot().subagentEvaluations["child-stuck"];
+    assert.equal(afterEnd?.activeTurnId, null);
+    assert.ok(afterEnd?.evaluation?.liveIssues.some((i) => i.kind === "stuck"));
+
+    // 释放订阅后同子槽迟到事件应被彻底丢弃
+    mock.emitStream("child-stuck", {
+      agentId: "child-stuck",
+      timestamp: nowMs + 2_000,
+      epoch: "ep-stuck",
+      event: { type: "timeline", turnId: "sub-turn-1", item: makeToolCallItem("s1", "read", "completed") },
+    });
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-stuck"]?.lastTimelineCount, 0);
+  } finally {
+    monitor.dispose();
+  }
+});
+
+test("CR P1-1/P2 (4): 子槽停/重启后 triggerSteer 迟到回包被代次守卫丢弃且主摘要刷新保留 subagentSummaries", async () => {
+  const nowMs = 1_796_000_000_000;
+  const steer1Deferred = createDeferred<{
+    ok: false;
+    code: "STALE_TURN";
+    message: string;
+  }>();
+  const steer2Deferred = createDeferred<{
+    ok: true;
+    code: "OK";
+    message: string;
+    autoSteer: { turnId: string; count: number; maxPerTurn: 2; lastSteerAt: null; lastIssueKey: null };
+  }>();
+  let steerCallIdx = 0;
+
+  // 原因：在 TDD RED 阶段覆盖子槽停/重启后迟到 triggerSteer 回包隔离与主摘要刷新保留子摘要字段；业务背景：CR P2 第 4 项；影响范围：triggerSteer 与 refreshSummary。
+  const mock = createMockMonitorClient({
+    refetchImpl: async (agentId) => {
+      if (agentId === "child-1") {
+        return {
+          epoch: "ep-child",
+          agent: { status: "running", activeTurn: { turnId: "sub-t1" }, updatedAt: new Date(nowMs).toISOString() },
+          entries: [
+            { turnId: "sub-t1", timestamp: nowMs - 4_000, item: makeToolCallItem("c1", "read", "completed", { filePath: "a.ts" }) },
+            { turnId: "sub-t1", timestamp: nowMs - 3_000, item: makeToolCallItem("c2", "read", "completed", { filePath: "a.ts" }) },
+            { turnId: "sub-t1", timestamp: nowMs - 2_000, item: makeToolCallItem("c3", "read", "completed", { filePath: "a.ts" }) },
+            { turnId: "sub-t1", timestamp: nowMs - 1_000, item: makeToolCallItem("c4", "read", "completed", { filePath: "a.ts" }) },
+          ],
+        };
+      }
+      return { epoch: "ep-main", entries: [] };
+    },
+    rpcImpl: async (method, input) => {
+      if (method === getHudStateRpc.name) {
+        return {
+          ok: true,
+          code: "OK",
+          message: "ok",
+          state: {
+            agentId: (input as { agentId: string }).agentId,
+            summary: null,
+            summaryRunning: false,
+            autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+            subagentSummaries: {
+              "child-1": {
+                agentId: "child-1",
+                summaryRunning: false,
+                summary: {
+                  goal: "子任务目标",
+                  progressCurrent: "执行中",
+                  reviewFindings: [],
+                  runner: "pi",
+                  model: "magpie/group/normal",
+                  updatedAt: new Date(nowMs).toISOString(),
+                },
+              },
+            },
+          },
+        };
+      }
+      if (method === refreshSummaryRpc.name) {
+        return {
+          ok: true,
+          code: "OK",
+          message: "ok",
+          state: {
+            agentId: (input as { agentId: string }).agentId,
+            summary: {
+              goal: "主会话新摘要",
+              progressCurrent: "继续汇总",
+              reviewFindings: [],
+              runner: "pi",
+              model: "magpie/group/normal",
+              updatedAt: new Date(nowMs + 5_000).toISOString(),
+            },
+            summaryRunning: false,
+            autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+          },
+        };
+      }
+      if (method === triggerSteerRpc.name) {
+        steerCallIdx += 1;
+        return steerCallIdx === 1 ? steer1Deferred.promise : steer2Deferred.promise;
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    now: () => nowMs,
+    pollIntervalMs: 0,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    monitor.setActiveAgent("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs).toISOString(),
+      activeSubagents: [
+        { id: "child-1", status: "running", updatedAt: new Date(nowMs).toISOString(), activeTurn: { turnId: "sub-t1" } },
+      ],
+    });
+    await flushMicrotasks();
+
+    // 1) 主摘要刷新响应不含 subagentSummaries 时，不得抹除既有 subagentSummaries
+    const refreshRes = await monitor.refreshSummary("main-1");
+    assert.equal(refreshRes?.ok, true);
+    assert.equal(monitor.getSnapshot().remoteState?.summary?.goal, "主会话新摘要");
+    assert.equal(monitor.getSnapshot().remoteState?.subagentSummaries?.["child-1"]?.summary?.goal, "子任务目标");
+
+    // 2) 子槽发起 triggerSteer 后停止，再重启并再次发起 triggerSteer，旧回包迟到必须被丢弃
+    const p1 = monitor.triggerSteer("child-1", "sub-t1", "looping:same:x");
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-1"]?.steerPending, true);
+
+    mock.emitStream("child-1", {
+      agentId: "child-1",
+      timestamp: nowMs + 1_000,
+      epoch: "ep-child",
+      event: { type: "turn_completed", turnId: "sub-t1" },
+    });
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-1"]?.steerPending, false);
+
+    // 停止态期间或重启后先起新 steer，旧请求迟到返回错误不能污染当前槽
+    monitor.updateAgentMeta("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs + 2_000).toISOString(),
+      activeSubagents: [
+        { id: "child-1", status: "running", updatedAt: new Date(nowMs + 2_000).toISOString(), activeTurn: { turnId: "sub-t2" } },
+      ],
+    });
+    await flushMicrotasks();
+
+    const p2 = monitor.triggerSteer("child-1", "sub-t2", "looping:same:x");
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-1"]?.steerPending, true);
+
+    steer1Deferred.resolve({
+      ok: false,
+      code: "STALE_TURN",
+      message: "OLD_STEER_ERROR_SHOULD_BE_DROPPED",
+    });
+    assert.equal(await p1, null);
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-1"]?.steerPending, true);
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-1"]?.steerError, null);
+
+    steer2Deferred.resolve({
+      ok: true,
+      code: "OK",
+      message: "ok",
+      autoSteer: { turnId: "sub-t2", count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+    });
+    const res2 = await p2;
+    assert.equal(res2?.ok, true);
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-1"]?.steerPending, false);
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-1"]?.steerError, null);
+  } finally {
+    monitor.dispose();
+  }
+});
+
+test("CR P1-1 残留: 子槽 turn_completed(A) 后列表仍携带旧 running/A 快照不得二次订阅，idle 保留末次 stuck，新回合 B 正常重启订阅", async () => {
+  const nowMs = 1_796_000_000_000;
+  let childRefetchSeq = 0;
+
+  // 原因：在 TDD RED 阶段精准复现子槽回合 A 结束后主会话列表 upsert 仍携带旧 running/A 导致二次订阅与 idle 补拉清空 stuck 的问题；业务背景：CR P1-1 残留收口；影响范围：syncSubagentMonitors。
+  const mock = createMockMonitorClient({
+    refetchImpl: async (agentId) => {
+      if (agentId === "child-stuck") {
+        childRefetchSeq += 1;
+        if (childRefetchSeq === 1) {
+          return {
+            epoch: "ep-stuck",
+            agent: {
+              status: "running",
+              activeTurn: { turnId: "A" },
+              updatedAt: new Date(nowMs - 605_000).toISOString(),
+              lastActivityAt: new Date(nowMs - 605_000).toISOString(),
+            },
+            entries: [],
+          };
+        }
+        return {
+          epoch: "ep-stuck",
+          agent: {
+            status: "running",
+            activeTurn: { turnId: "B" },
+            updatedAt: new Date(nowMs + 4_000).toISOString(),
+            lastActivityAt: new Date(nowMs + 4_000).toISOString(),
+          },
+          entries: [],
+        };
+      }
+      return { epoch: "ep-main", entries: [] };
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    now: () => nowMs,
+    pollIntervalMs: 0,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    monitor.setActiveAgent("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs).toISOString(),
+      activeTurn: { turnId: "main-turn-1" },
+      activeSubagents: [
+        {
+          id: "child-stuck",
+          status: "running",
+          updatedAt: new Date(nowMs - 605_000).toISOString(),
+          lastActivityAt: nowMs - 605_000,
+          activeTurn: { turnId: "A" },
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    assert.equal(mock.getSubscribeCalls("child-stuck"), 1);
+    assert.ok(monitor.getSnapshot().subagentEvaluations["child-stuck"]?.evaluation?.liveIssues.some((i) => i.kind === "stuck"));
+
+    // 收到权威 turn_completed(A)：释放订阅并保留 stuck
+    mock.emitStream("child-stuck", {
+      agentId: "child-stuck",
+      timestamp: nowMs + 1_000,
+      epoch: "ep-stuck",
+      event: { type: "turn_completed", turnId: "A" },
+    });
+    assert.equal(mock.getUnsubscribeCount("child-stuck"), 1);
+    assert.ok(monitor.getSnapshot().subagentEvaluations["child-stuck"]?.evaluation?.liveIssues.some((i) => i.kind === "stuck"));
+
+    // 主会话列表更新仍携带陈旧的 running + activeTurn.turnId === "A"：不得第 2 次订阅，且 stuck 必须保留
+    monitor.updateAgentMeta("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs + 2_000).toISOString(),
+      activeSubagents: [
+        {
+          id: "child-stuck",
+          status: "running",
+          updatedAt: new Date(nowMs - 605_000).toISOString(),
+          lastActivityAt: nowMs - 605_000,
+          activeTurn: { turnId: "A" },
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    assert.equal(mock.getSubscribeCalls("child-stuck"), 1, "陈旧 running/A 快照不得触发第 2 次订阅");
+    assert.equal(mock.getRefetchCalls("child-stuck"), 1, "陈旧 running/A 快照不得触发第 2 次 refetch");
+    assert.ok(
+      monitor.getSnapshot().subagentEvaluations["child-stuck"]?.evaluation?.liveIssues.some((i) => i.kind === "stuck"),
+      "陈旧 running/A 快照到达后末次 stuck 评估必须保留",
+    );
+
+    // 随后列表推送 idle：末次 stuck 仍保留
+    monitor.updateAgentMeta("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs + 3_000).toISOString(),
+      activeSubagents: [
+        {
+          id: "child-stuck",
+          status: "idle",
+          updatedAt: new Date(nowMs + 3_000).toISOString(),
+          activeTurn: null,
+        },
+      ],
+    });
+    await flushMicrotasks();
+    assert.equal(mock.getSubscribeCalls("child-stuck"), 1);
+    assert.ok(
+      monitor.getSnapshot().subagentEvaluations["child-stuck"]?.evaluation?.liveIssues.some((i) => i.kind === "stuck"),
+      "idle 快照到达后末次 stuck 评估仍须保留",
+    );
+
+    // 推进到全新未结束回合 B：正常重启订阅
+    monitor.updateAgentMeta("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs + 4_000).toISOString(),
+      activeSubagents: [
+        {
+          id: "child-stuck",
+          status: "running",
+          updatedAt: new Date(nowMs + 4_000).toISOString(),
+          activeTurn: { turnId: "B" },
+        },
+      ],
+    });
+    await flushMicrotasks();
+    assert.equal(mock.getSubscribeCalls("child-stuck"), 2, "新回合 B 必须正常重启订阅");
+    assert.equal(monitor.getSnapshot().subagentEvaluations["child-stuck"]?.activeTurnId, "B");
+  } finally {
+    monitor.dispose();
+  }
+});
+
+test("CR P1-2 残留: 子槽旧回合 turn-old 两次失败、当前活跃回合 turn-new 无失败时不生成 repeat_fail，跨回合 todo 漂移仍检出", async () => {
+  const nowMs = 1_796_000_000_000;
+
+  // 原因：在 TDD RED 阶段精准复现子槽 turn-old 有两次工具失败而 turn-new 无失败时客户端仍报 repeat_fail（与服务端 triggerManualSteer NO_ACTIVE_ISSUE 失配）；业务背景：CR P1-2 残留收口；影响范围：timeline-monitor.ts。
+  const mock = createMockMonitorClient({
+    refetchImpl: async (agentId) => {
+      if (agentId === "child-old-fail") {
+        return {
+          epoch: "ep-fail",
+          agent: {
+            status: "running",
+            activeTurn: { turnId: "turn-new" },
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+          entries: [
+            {
+              turnId: "turn-old",
+              timestamp: nowMs - 60_000,
+              item: makeToolCallItem("old-1", "shell", "failed", { command: "npm test", error: "exit 1" }),
+            },
+            {
+              turnId: "turn-old",
+              timestamp: nowMs - 50_000,
+              item: makeToolCallItem("old-2", "shell", "failed", { command: "npm test", error: "exit 1" }),
+            },
+            {
+              turnId: "turn-new",
+              timestamp: nowMs - 2_000,
+              item: makeToolCallItem("new-1", "read", "completed", { filePath: "src/ok.ts" }),
+            },
+          ],
+        };
+      }
+      if (agentId === "child-cross-todo") {
+        return {
+          epoch: "ep-todo",
+          agent: {
+            status: "running",
+            activeTurn: { turnId: "turn-new" },
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+          entries: [
+            {
+              turnId: "turn-old",
+              timestamp: nowMs - 60_000,
+              item: {
+                type: "todo",
+                items: [{ text: "修复登录鉴权", completed: false, status: "in_progress", activeForm: "修复登录鉴权" }],
+              } as AgentTimelineItem,
+            },
+            {
+              turnId: "turn-new",
+              timestamp: nowMs - 2_000,
+              item: makeToolCallItem("new-css", "read", "completed", { filePath: "/styles/theme.css" }),
+            },
+          ],
+        };
+      }
+      return { epoch: "ep-main", entries: [] };
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    now: () => nowMs,
+    pollIntervalMs: 0,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    monitor.setActiveAgent("main-1", {
+      status: "running",
+      updatedAt: new Date(nowMs).toISOString(),
+      activeTurn: { turnId: "main-turn-1" },
+      activeSubagents: [
+        { id: "child-old-fail", status: "running", updatedAt: new Date(nowMs).toISOString(), activeTurn: { turnId: "turn-new" } },
+        { id: "child-cross-todo", status: "running", updatedAt: new Date(nowMs).toISOString(), activeTurn: { turnId: "turn-new" } },
+      ],
+    });
+    await flushMicrotasks();
+
+    const oldFailEval = monitor.getSnapshot().subagentEvaluations["child-old-fail"]?.evaluation;
+    assert.ok(oldFailEval);
+    assert.equal(
+      oldFailEval.liveIssues.some((i) => i.kind === "repeat_fail"),
+      false,
+      "旧回合 turn-old 的两次失败不得泄漏到活跃回合 turn-new 产生可点击 Steer 的 repeat_fail",
+    );
+    assert.equal(oldFailEval.activeHighIssues.length, 0);
+
+    const crossTodoEval = monitor.getSnapshot().subagentEvaluations["child-cross-todo"]?.evaluation;
+    assert.ok(crossTodoEval);
+    assert.equal(
+      crossTodoEval.liveIssues.some((i) => i.kind === "todo_drift"),
+      true,
+      "跨回合 todo 漂移在活跃回合 turn-new 仍须被客户端与服务端一致检出",
+    );
   } finally {
     monitor.dispose();
   }

@@ -9,13 +9,13 @@
 | 需求号 / Tracker | `SD-001` |
 | 文档视角 / 归属服务 | 单仓主方案（含 1 项外部守护脚本同步）/ `session-dock` |
 | 文档 ID / 模板修订 | `TECH-SD-001` / `v2.0` |
-| 文档版本 / 内容指纹 | `v1.2` / 基线源码 commit `e4a2778926267fb76eadd60f91e016f0c1382f4d` |
-| 文档状态 | `Approved` |
+| 文档版本 / 内容指纹 | `v1.3` / 基线源码 commit `e4a2778926267fb76eadd60f91e016f0c1382f4d` |
+| 文档状态 | `InReview` |
 | 作者 / 责任人 | `fe`（起草与修订）/ `led`（总方案核验） |
 | 贡献人 / 各服务设计人 | `fe`（客户端 UI/规则）、`rd`（服务端摘要/Steer/状态迁移） |
 | 独立评审人 / led 核验人 | `reviewer-codex-sol`（`v1.1` 复审，待 `v1.2` 放行）/ `led` |
-| 更新日期 / 来源核查日期 | `2026-11-29` / `2026-11-29` |
-| 关联文档与精确版本 | [01 PRD](01-prd.md)（`v1.2`）、[02 影响分析](02-impact-analysis.md)（`v1.2`）、[04 测试方案](04-test-plan.md)（索引 `v1.2`，待 QA 另行同步） |
+| 更新日期 / 来源核查日期 | `2026-11-30` / `2026-11-30` |
+| 关联文档与精确版本 | [01 PRD](01-prd.md)（`v1.3`）、[02 影响分析](02-impact-analysis.md)（`v1.2`）、[04 测试方案](04-test-plan.md)（`v1.3`） |
 | 共享总纲 / 共享契约 | N/A：单插件方案；内部契约在本章 §4 定义 |
 | 本服务切片 / 实际工作区 | `/Users/didi/paseo-plugins` |
 | 适用 / 裁剪 | 适用；无独立数据库表，§5 聚焦 JSON 无锁读迁移、自动 Steer 持久化护栏、内存生命周期与 `localStorage` |
@@ -28,7 +28,8 @@
 | `REQ-SD001-01,03` / `RISK-SD001-05` | 单卡片唯一 `.sd-card`；合格主会话 `pillVisible` 恒 `true`；HUD 异常不阻断 `.sd-list` | `DEC-SD001-02`、`CONTRACT-SD001-04` | `01`/`02` |
 | `REQ-SD001-02` / `RISK-SD001-05,06` | 规则评估零 Token、纯函数、200 条 `p50 < 5ms`、无运行中子 Agent 才报 `⏸`、代次/数值时钟/去重合并 | `DEC-SD001-03` | `01`/`02` |
 | `REQ-SD001-04` / `RISK-SD001-01,02` | 历史 `state.json` 不丢且无队列自锁、损坏不盲覆写、`personal_core_guard.py` 尊重 `PASEO_HOME` | `DEC-SD001-01` | `01`/`02` |
-| `REQ-SD001-05` / `RISK-SD001-03,07` | 手动一律走 RPC；自动 Steer 默认关、仅合格顶层主会话+当前活跃 `turnId`+无等权限、300s/2次锁定、持久化护栏 | `DEC-SD001-04`、`CONTRACT-SD001-01..03` | `01`/`02` |
+| `REQ-SD001-05` / `RISK-SD001-03,07` | 手动一律走 RPC（主会话与合格直属子 Agent）；自动 Steer 默认关、仅合格顶层主会话+当前活跃 `turnId`+无等权限、300s/2次锁定、持久化护栏 | `DEC-SD001-04`、`CONTRACT-SD001-01..03` | `01`/`02` |
+| `REQ-SD001-08` / `SRC-05` | 子 Agent 订阅槽生命周期、每子 Agent 独立摘要节流与 `subagentSummaries`、手动 Steer 准入与自动 Steer 隔离、UI 汇总与子会话禁渲染 | `DEC-SD001-02,04`、`CONTRACT-SD001-02,03,04` | `01` |
 | `REQ-SD001-06` / `RISK-SD001-04` | Runner 动态默认模型、零递归/本次定向清理、单槽锁至 `close`+清理完、`45s` `SIGTERM`+`500ms` `SIGKILL`、全链路脱敏+禁未核验 SHA | `DEC-SD001-05`、`CONTRACT-SD001-01,03,05` | `01`/`02` |
 
 ### 1.1 核心决策记录（与用户 7 项拍板对齐）
@@ -38,7 +39,7 @@
 | `DEC-SD001-01` | A. 留 `subagent-dock` 只读兼容壳 vs **B. 全量重命名 `session-dock` 不留兼容壳** | **选 B**：目录 `git mv`、`id="session-dock"`；`state.ts` 拆无锁读防同队列自锁，首次幂等拷贝（保留旧备份）；同步改 `config.json` 与 `personal_core_guard.py`（尊重 `PASEO_HOME`） | 历史旧卡片显示 `"Plugin timeline item unavailable."`（用户已确认接受）；需严格执行唯一写者正反向交接 | 用户已拍板 |
 | `DEC-SD001-02` | A. 双卡片叠层 vs **B. 单卡片 `.sd-card` + 分离 `pillVisible`/`cardExpanded`** | **选 B**：复用 `.sd-card` 与 `--sd-*` 变量，无子 Agent 时只渲染 `.sd-hud-section`；`pillVisible` 对合格主会话始终为 `true`；`cardExpanded` 按「未确认新高等级告警 > 手动覆盖 > 4 条件自动展开」计算并存 `session-dock:ui:v1:<agentId>` | `SyncSubagentDockOptions` 新增属性全部 optional，1621 行原有单测零结构破坏 | 用户已拍板 |
 | `DEC-SD001-03` | 客户端推导 vs 协议改造 | **选客户端纯函数 + 实时观测推导**：`shared/hud-rules.ts` 复用 `session-hud.ts` + `live-issue.ts` 规则；`client/timeline-monitor.ts` 用代次守卫、`refetch(tail)` + `subscribe` 缓冲合并、数值毫秒时间戳、`(turnId, callId)` 去重更新与 `firstSeenAt` Map | 不改动 `@getpaseo/protocol`；重启前端前已开始的工具不回溯 `⏱` 慢工具 | `SRC-02` 证据核验 |
-| `DEC-SD001-04` | 客户端直发/双通道 vs **全部手动走服务端 RPC + 服务端 daemon 驱动自动 Steer** | **选统一服务端收敛**：取消客户端直调 `send()`，所有手动 Steer 一律经 `session-dock.trigger-steer`（独立于自动配额）；服务端通过钩子/RPC 缓存 `PaseoApi`，发前调用 `handle.refresh()` 与 `timeline.refetch` 并在最后一次异步读取后复核 `isEligibleDockParent && resolveParentAgentId === null && !isIgnoredHelperAgent`、`status === "running"`、真实字段 `activeTurn?.turnId` 非空且 `Array.isArray(pendingPermissions) && pendingPermissions.length === 0`（禁用中断运行回合的 `handle.reload()`）；锁定 `300s` 下限、`2` 次上限、按 `agentId` 串行占位，**发送前先持久化 `status: "inflight"` 占位至 `state.json` 再调 `send()`** | 明确 `@getpaseo/client` `send()` 无 `expectedTurnId` 参数的残余极短竞态窗（串行锁+发前复核+`inflight` 保守恢复最小化） | 用户已拍板 + `SRC-03` §4.2 |
+| `DEC-SD001-04` | 客户端直发/双通道 vs **全部手动走服务端 RPC + 服务端 daemon 驱动自动 Steer** | **选统一服务端收敛**：取消客户端直调 `send()`，所有手动 Steer 一律经 `session-dock.trigger-steer`（独立于自动配额），`trigger-steer` 与 `refresh-summary` 使用 `assertEligibleSummaryOrManualSteerAgent` 放行合格顶层主会话及合格直属子 Agent（自动 Steer 仍仅限 `assertEligibleMainAgent` 合格顶层主会话）；服务端通过钩子/RPC 缓存 `PaseoApi`，发前调用 `handle.refresh()` 与 `timeline.refetch` 并在最后一次异步读取后复核目标资格、`status === "running"`、真实字段 `activeTurn?.turnId` 非空且 `Array.isArray(pendingPermissions) && pendingPermissions.length === 0`（禁用中断运行回合的 `handle.reload()`）；自动 Steer 锁定 `300s` 下限、`2` 次上限、按 `agentId` 串行占位，**发送前先持久化 `status: "inflight"` 占位至 `state.json` 再调 `send()`** | 明确 `@getpaseo/client` `send()` 无 `expectedTurnId` 参数的残余极短竞态窗（串行锁+发前复核+`inflight` 保守恢复最小化） | 用户已拍板 + `SRC-03` §4.2 + `SRC-05` |
 | `DEC-SD001-05` | Paseo 隐藏 Agent vs **外部无工具 CLI（`pi` 默认 / `grok` 可选）** | **选外部 CLI**：按 runner 解析有效默认模型（`pi` → `"magpie/group/normal"`，`grok` → `"grok-4.7"` `--reasoning-effort low`）；`grok` 传 `GROK_MEMORY=0`、`GROK_SESSION_SEARCH=0` 并仅定向清理本次临时目录与本次会话残留；复用并扩展 `server/redact.ts`（含裸 `token=`）且强制 allowlist 校验 + 清洗自由文本未核验 SHA | 依赖本机 CLI 存在；缺失时降级保留旧摘要并记 warn，Phase 1 规则 HUD 不受影响 | 用户已拍板 + `SRC-03` §3 |
 
 ## 2. 架构视图
@@ -80,10 +81,11 @@ flowchart LR
 | --- | --- | --- | --- |
 | `session-dock/shared/hud-rules.ts` | 新增（纯函数） | 融合 `session-hud.ts`（`⏸`/`⏱`/`✗`/`◐✓✓✓✗`/`⚠`）与 `live-issue.ts`（4 模式 `looping`、`PACED_MS=30s`、轮询豁免、`STUCK_TOOL_MS=45m`、运行中子 Agent 抑停）；导出 `hasIncompleteTodo(items)` 与高等级告警判断 `isHighSeverityIssue(issue)` | **前后端共用**，无 DOM/React/Node 依赖；200 条评估 `p50 < 5ms` |
 | `session-dock/shared/settings.ts` | 新增 | `defineSettings`（`id: "session-dock"`, `scope: "host"`, `version: 1`）、`resolveEffectiveSummaryModel(runner, rawModel)` 与 3 条 `PluginRpcContract`（`session-dock.get-hud-state`、`session-dock.trigger-steer`、`session-dock.refresh-summary`） | 客户端与服务端共用 Zod Schema；`autoSteer` 字段名全局统一 |
-| `session-dock/client/timeline-monitor.ts` | 新增 | 维护 `sessionGeneration` 与 `subscriptionGeneration` 丢弃迟到回包；入口规范化毫秒时间戳为 `number \| null`；按 `(turnId, callId)` 原地合并状态并强制终态严格高于 `running`（禁止倒退）；`replacement` 清空旧代次与缓冲并仅叠加新 `epoch` 实时事件，`subscription_restored` 保留代次先缓冲再覆盖基线叠加，最后裁剪至最新 `200` 条 | 仅追踪当前打开会话（切换时清理上一订阅），不直接调用 `send()` |
-| `session-dock/client/web.ts` | 扩展 | 在 `.sd-card` 内位于 `.sd-header` 与 `.sd-list` 之间插入 `.sd-hud-section`；无子 Agent 时隐藏 `.sd-list` 仅保留 `.sd-hud-section`；手动 Steer 按钮回调触发 RPC `session-dock.trigger-steer`；外层 `try-catch` 降级 | `SyncSubagentDockOptions` 新增字段全 optional；复用 `--sd-*` CSS 变量 |
+| `session-dock/client/timeline-monitor.ts` | 新增/扩展 | 维护主会话 `sessionGeneration`/`subscriptionGeneration` 与子 Agent 订阅槽 `subMonitors: Map<string, SubagentSlot>`（含 `slotGeneration`）；入口规范化毫秒时间戳为 `number \| null`；按 `(turnId, callId)` 原地合并状态并强制终态严格高于 `running`；`replacement`/`subscription_restored` 裁剪至最新 `200` 条；仅对 `meta.activeSubagents` 中 `running`/`initializing` 且非后台未归档子 Agent 建 `timeline.subscribe` + `refetch` 并随 5s `ruleTimer` 重算（传 `activeSubagents: []` 不抑停），结束/归档/移除即递增 `slotGeneration` 释放订阅、保留末次 `evaluation` 并丢弃迟到事件；切主会话或 `dispose()` 清空 `subMonitors`；`triggerSteer`/`refreshSummary` 放行活跃或已跟踪子 Agent | 抽取共享合并/归一化逻辑避免主/子重复；不直接调用 `send()` |
+| `session-dock/client/ui-state.ts` | 扩展 | 导出 `isMainDockAgent(agent)`（`isEligibleDockParent(agent) && resolveParentAgentId(agent) === null`）与 `aggregateDockAlertState`（汇总主与子告警计数，子高危告警键前缀 `subagent:${sub.id}:${issue.key}` 参与破窗展开与命名空间隔离） | 保证子 Agent 会话不渲染 Dock/胶囊 |
+| `session-dock/client/web.ts` | 扩展 | 在 `.sd-card` 内位于 `.sd-header` 与 `.sd-list` 之间插入 `.sd-hud-section`；`.sd-header` 与 `.sd-hud-section` 汇总子 Agent 告警数；`.sd-row` 行内渲染 `.sd-row-alert-badge`、`.sd-row-summary`（取 `subagentSummaries[child.id]`）及仅 `child.status === "running"` 且有告警时的 `.sd-row-steer-btn`（`stopPropagation` 防导航，不渲染自动 Steer 徽标）；无子 Agent 时隐藏 `.sd-list`；外层 `try-catch` 降级 | `SyncSubagentDockOptions` 新增字段（`subagentEvaluations?`、`onSteerSubagent?` 等）全 optional；复用 `--sd-*` CSS 变量 |
 | `session-dock/client/settings-screen.tsx` | 新增 | `client.addSettingsScreen` 渲染配置表单；切换 `summaryRunner` 时同步重置/提示对应默认模型；锁定 `autoSteerCooldownSec`（`300..3600`）与 `autoSteerMaxPerTurn`（`1..2`）输入校验 | 复用 `@getpaseo/plugin/client/ui` 与 `useSettings` |
-| `session-dock/index.client.tsx` | 扩展 | 扩展 `COMPOSER_PILL_ID = "session-dock"`；分离 `pillVisible`（`isEligibleDockParent(agent)` 恒 `true`）与 `cardExpanded`（3 级优先级）；读写 `localStorage` 唯一键 `session-dock:ui:v1:<agentId>`（含 `dismissedIssueKeys: string[]`，上限 `16`）；旧 `turnId` 的 `autoSteer` 计数不渲染到当前回合 | 保留现有 `agent-store.ts` 与 `timeline-cards.tsx` 逻辑不变 |
+| `session-dock/index.client.tsx` | 扩展 | 扩展 `COMPOSER_PILL_ID = "session-dock"`；使用 `isMainDockAgent` 门禁（子 Agent 会话直接 `unmountSubagentDock` 且不显示胶囊）；以 `aggregateDockAlertState` 驱动 `cardExpanded`、折叠记录与胶囊状态；读写 `localStorage` 唯一键 `session-dock:ui:v1:<agentId>`（含 `dismissedIssueKeys: string[]`，上限 `16`）；向 `syncSubagentDock` 透传 `subagentEvaluations` 与 `onSteerSubagent`；旧 `turnId` 的 `autoSteer` 计数不渲染到当前回合 | 保留现有 `agent-store.ts` 与 `timeline-cards.tsx` 逻辑不变 |
 | `session-dock/server/state.ts` | 扩展 | 路径改 `session-dock/state.json`；拆分无锁 `readStateFileUnlocked()` 与队列化 `readState()`/`updateState()` 彻底防自锁；新增可选 `autoSteerRecords` 持久化（支持 `inflight`/`sent`/`failed`）；损坏/无权限告警且绝不将未知历史当空状态盲覆写 | 保留 `withChildLock` 与 `0700/0600` 原子写入 |
 | `session-dock/server/redact.ts` | 扩展 | 在原有 `redactSecrets` 基础上补齐裸 `token=` 正则，新增 `sanitizeSummaryInput(text, maxBytes=8192)` 及自由文本 SHA 清洗 `stripUnverifiedCommitSha(text)` | 同时服务于 `hooks.ts` 汇报卡、`summarizer.ts` 输入输出与服务端日志 |
 | `session-dock/server/summarizer.ts` | 新增 | 按 `agentId` 维护单槽互斥锁、活动水位（`latestActivitySeq` / `sampledActivitySeq` / `lastSummarizedSeq` / `pendingRerun` / `runGeneration`）；`turn.after` 仅传 `entry.turnId === endedTurnId` 条目；动态解析 `pi`/`grok` 默认模型；`grok` 传 `GROK_MEMORY=0`、`GROK_SESSION_SEARCH=0` 并定向清理本次临时目录/会话残留；allowlist Zod 校验并映射 DTO；`45s` `SIGTERM` → `500ms` `SIGKILL`，严格至 `close`+清理完才释放锁并按 `Math.max(0, nextAllowedAt - Date.now())` 至多合并重跑 1 次 | 异常记脱敏 warn 不抛外层；失败保留最近有效摘要；关闭/切换/归档/卸载取消并丢弃迟到结果 |
@@ -208,8 +210,8 @@ sequenceDiagram
 | CONTRACT ID | 提供方 / 消费方 | 协议与名称 | 兼容与版本 | 安全与边界 |
 | --- | --- | --- | --- | --- |
 | `CONTRACT-SD001-01` | 服务端 ↔ 客户端 | `defineSettings("session-dock", scope: "host", version: 1)` | v1 新增 | `cooldownSec >= 300`、`maxPerTurn <= 2`、无凭据 |
-| `CONTRACT-SD001-02` | 服务端 → 客户端 | RPC `session-dock.get-hud-state` | v1 新增 | 基于同宿主 `paseo` 校验统一合格主会话（`isEligibleDockParent && resolveParentAgentId === null && !isIgnoredHelperAgent`）；返回 `autoSteer` 与脱敏摘要 |
-| `CONTRACT-SD001-03` | 客户端 → 服务端 | RPC `session-dock.trigger-steer` & `session-dock.refresh-summary` | v1 新增 | 同宿主 `paseo` 统一合格主会话校验；手动 Steer 异步读取后复核 `running`/`activeTurn?.turnId`/`pendingPermissions.length===0`，固定模板发送；独立于自动配额 |
+| `CONTRACT-SD001-02` | 服务端 → 客户端 | RPC `session-dock.get-hud-state` | v1.3 扩展 | 基于同宿主 `paseo` 校验统一合格主会话（`assertEligibleMainAgent`，或合格子 Agent 查询自身时 `subagentSummaries` 为 `undefined`）；主会话返回 `autoSteer`、脱敏摘要与 `subagentSummaries` |
+| `CONTRACT-SD001-03` | 客户端 → 服务端 | RPC `session-dock.trigger-steer` & `session-dock.refresh-summary` | v1.3 扩展 | 共用 `assertEligibleSummaryOrManualSteerAgent` 校验合格主会话或合格直属子 Agent；每子 Agent 独立 30s 摘要节流；手动 Steer 异步读取后复核 `running`/`activeTurn?.turnId`/`pendingPermissions.length===0`，固定模板发送；独立于自动配额 |
 | `CONTRACT-SD001-04` | 客户端内部 | `SyncSubagentDockOptions`（`client/web.ts`） | v1 向后兼容扩展 | 新增 `hud?` / `onSteer?` / `onRefreshSummary?` 全 optional |
 | `CONTRACT-SD001-05` | 服务端摘要器 ↔ CLI | `SummaryModelOutputSchema` + `stripUnverifiedCommitSha` | v1 新增 | 固定 allowlist 校验、strip `code_version`、自由文本清洗未核验 SHA |
 
@@ -227,7 +229,9 @@ sequenceDiagram
   ```
 - **SDK 入参校验与 Handler 业务错误边界（三条 RPC 统一约定）**：
   - **SDK/路由层输入拒绝**：三条 RPC 的 `input` 均经 `PluginRpcContract.input`（Zod）校验；对空串/缺参/非法类型等不满足 `input` Schema 的畸形请求，SDK/RPC 路由层在进入 handler 前直接抛 Zod 校验拒绝（RPC reject）。
-  - **Handler 业务错误结构**：进入 handler 的请求统一基于 `context.paseo`（`PluginHandlerContext.paseo`）先调 `assertEligibleMainAgent(paseo, agentId)` 校验同宿主合格顶层主会话——目标存在且 `isEligibleDockParent(agent) && resolveParentAgentId(agent) === null && !isIgnoredHelperAgent(agent)`（明确拒绝普通子 Agent、归档、后台、内部及未知目标）；业务失败一律返回 `{ ok: false, code, message, ... }`（满足对应 `output` Schema），不抛未捕获异常。
+  - **Handler 业务错误结构与双层准入**：进入 handler 的请求基于 `context.paseo`（`PluginHandlerContext.paseo`）区分两类准入：
+    - `assertEligibleMainAgent(paseo, agentId)`（用于自动 Steer 及主会话 HUD 聚合判定）：要求目标存在且 `isEligibleDockParent(agent) && resolveParentAgentId(agent) === null && !isIgnoredHelperAgent(agent)`。
+    - `assertEligibleSummaryOrManualSteerAgent(paseo, agentId)`（用于 `trigger-steer` 与 `refresh-summary`）：若目标为合格顶层主会话直接放行；若为子 Agent，须同时满足自身未归档（`!agent.archivedAt`）、非后台（`!agent.background`）、非内部（`!agent.internal`）、非 helper（`!isIgnoredHelperAgent(agent)`）、有工作区（`isEligibleDockParent` 对应工作区条件）且其 `resolveParentAgentId(agent)` 指向的父会话通过 `assertEligibleMainAgent`（即父会话为合格主会话）。不满足时业务失败一律返回 `{ ok: false, code, message, ... }`，不抛未捕获异常。
   - **SDK 真实字段与快照刷新方法**：`@getpaseo/protocol` `AgentSnapshotPayload` 与 `@getpaseo/client` `PaseoAgentHandle` 中，权限请求字段为数组 `pendingPermissions: AgentPermissionRequest[]`（以 `Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length === 0` 判定无待审批权限），活跃回合字段为 `activeTurn?: { turnId: string; startedAt: string | null } | null`（以 `agent.activeTurn?.turnId` 校验）；刷新快照使用非中断方法 `await handle.refresh()`（**严禁调 `handle.reload()`**，因 SDK 文档注明 `reload()` 会重开会话并中断运行中回合）。
 - **共用 DTO Schema**：
   ```ts
@@ -252,11 +256,18 @@ sequenceDiagram
     model: z.string(),
     updatedAt: z.string(),
   });
+  const SubagentSummaryStateSchema = z.object({
+    agentId: z.string(),
+    summary: SessionSummaryDtoSchema.nullable(),
+    summaryRunning: z.boolean(),
+  });
   const SessionHudRemoteStateSchema = z.object({
     agentId: z.string(),
     summary: SessionSummaryDtoSchema.nullable(),
     summaryRunning: z.boolean(),
     autoSteer: AutoSteerInfoSchema,
+    // 仅当 get-hud-state 目标为合格顶层主会话时返回；键为直属合格未归档子 Agent 的 agentId
+    subagentSummaries: z.record(z.string(), SubagentSummaryStateSchema).optional(),
   });
   ```
 - **`CONTRACT-SD001-02` `session-dock.get-hud-state` 契约**：
@@ -283,7 +294,7 @@ sequenceDiagram
         }),
       ])
       ```
-    - **严格执行顺序**：① 通过 `context.paseo.agents.ref(input.agentId)` 调 `await handle.refresh()` 核查同宿主合格顶层主会话（否则 `INVALID_TARGET`）；② 异步拉取当前回合尾窗 `const page = await handle.timeline.refetch({ direction: "tail", limit: 120, wholeTurns: true })`；③ **在最后一次异步读取返回之后**再次调用 `const refetched = await handle.refresh()` 获取最新快照，并同步复核 `agent.status === "running"`（否则 `AGENT_NOT_RUNNING`）、`agent.activeTurn?.turnId === input.expectedTurnId`（否则 `STALE_TURN`）与 `Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length === 0`（否则 `PERMISSION_PENDING`）；④ 仅取 `page.entries` 中 `entry.turnId === input.expectedTurnId` 的去重条目运行 `evaluateSessionHud` 确认命中当前活跃告警（若传 `issueKey` 须匹配，否则 `NO_ACTIVE_ISSUE`；严禁透传时间线/模型自由文本）；⑤ 以**固定安全模板**调用 `await handle.send(FIXED_MANUAL_STEER_TEMPLATE, { activeTurnBehavior: "steer" })`（不传 `sourceAgentId`；独立于 `autoSteer.count` 与 `300s` 冷却；失败返回 `SEND_FAILED`）。
+    - **严格执行顺序**：① 通过 `context.paseo.agents.ref(input.agentId)` 调 `await handle.refresh()` 并以 `assertEligibleSummaryOrManualSteerAgent` 核查目标为同宿主合格顶层主会话或合格直属子 Agent（否则 `INVALID_TARGET`）；② 异步拉取当前回合尾窗 `const page = await handle.timeline.refetch({ direction: "tail", limit: 120, wholeTurns: true })`；③ **在最后一次异步读取返回之后**再次调用 `const refetched = await handle.refresh()` 获取最新快照，并同步复核 `agent.status === "running"`（否则 `AGENT_NOT_RUNNING`）、`agent.activeTurn?.turnId === input.expectedTurnId`（否则 `STALE_TURN`）与 `Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length === 0`（否则 `PERMISSION_PENDING`）；④ 仅取 `page.entries` 中 `entry.turnId === input.expectedTurnId` 的去重条目运行 `evaluateSessionHud` 确认命中当前活跃告警（若传 `issueKey` 须匹配，否则 `NO_ACTIVE_ISSUE`；严禁透传时间线/模型自由文本）；⑤ 以**固定安全模板**调用 `await handle.send(FIXED_MANUAL_STEER_TEMPLATE, { activeTurnBehavior: "steer" })`（不传 `sourceAgentId`；独立于 `autoSteer.count` 与 `300s` 冷却；失败返回 `SEND_FAILED`）。
   - `session-dock.refresh-summary`：
     - `input`：`z.object({ agentId: z.string().min(1) })`
     - `output`：
@@ -299,7 +310,7 @@ sequenceDiagram
         }),
       ])
       ```
-    - 校验顺序：① `assertEligibleMainAgent`（否则 `INVALID_TARGET` + `state: null`）；② `summaryEnabled === true`（否则 `SUMMARY_DISABLED` + 当前 `state`）；③ 距上次手动刷新 `< 30s` 返回 `THROTTLED` + `retryAfterMs` + 当前 `state`；④ 单槽运行中置 `pendingRerun = true` 并返回 `ALREADY_RUNNING` + 当前 `state`；⑤ 立即触发本次摘要并返回 `{ ok: true, code: "OK", message, state }`。
+    - 校验顺序：① `assertEligibleSummaryOrManualSteerAgent`（否则 `INVALID_TARGET` + `state: null`）；② `summaryEnabled === true`（否则 `SUMMARY_DISABLED` + 当前 `state`）；③ 按目标 `agentId` 独立节流：距上次手动刷新 `< 30s` 返回 `THROTTLED` + `retryAfterMs` + 当前 `state`；④ 单槽运行中置 `pendingRerun = true` 并返回 `ALREADY_RUNNING` + 当前 `state`；⑤ 立即触发本次摘要并返回 `{ ok: true, code: "OK", message, state }`（主会话下次 `get-hud-state` 可在 `subagentSummaries[childId]` 读取最新状态）。
 - **`CONTRACT-SD001-05` 摘要输出 Allowlist Schema**：
   ```ts
   SummaryModelOutputSchema = z.object({
@@ -338,6 +349,14 @@ sequenceDiagram
 - **唯一写者正向切换失败安全顺序**：① **停写**：停 Paseo daemon 或卸载旧 `subagent-dock` 冻结写入；② **原子写入目标并校验可读**：若新旧 `state.json` 均已存在，按并集去重合并 `dispatchedChildren` 与 `reportedTurns` 原子写入目标 `session-dock/state.json`（`0700/0600`），并**立即读取校验目标 JSON 完整可读**；③ **保留/归档来源旧文件**：确认目标可读后保留或只读归档旧来源文件；④ **最后切换配置与脚本并启动**：更新 `personal_core_guard.py` L138（尊重 `PASEO_HOME`）、`~/.paseo/config.json` 与 `paseo-plugins/README.md`，再启动 Paseo daemon 验证加载与隔离 E2E（任意一步失败可安全重试而不丢失双写者数据）。
 - **一致回滚与二次升级失败安全顺序**：① **前置检查并停写**：确认未设置指向备份的 `PERSONAL_CORE_SUBAGENT_DOCK_STATE`，停 Paseo daemon 冻结唯一写者；② **原子写回目标旧文件并校验可读**：将 `session-dock/state.json` 中新写入的 `dispatchedChildren` 与 `reportedTurns` **反向并集合并**至临时文件，原子 `rename` 写回旧 `subagent-dock/state.json`（`0600`），并**立即读取校验该旧文件 JSON 完整可读**；③ **再归档来源新文件**：确认目标旧文件完整可读后，再将激活态 `session-dock/state.json` 重命名归档（如 `.rollback-<ts>.bak`）；④ **最后切回包/配置并启动**：从基线 git ref（`e4a2778`）恢复旧 `subagent-dock` 包目录、`~/.paseo/config.json` 与 `personal_core_guard.py` 后启动 daemon（任意一步失败可安全重试而不丢失双写者数据；二次升级时由完整旧文件平滑重迁）。
 
+### 6.1 已知限制与已闭合项说明
+
+服务端 `triggerManualSteer`（`session-dock/server/auto-steer.ts`）与客户端（`session-dock/client/web.ts`）已完成 CR P1-2 规则与取证窗口对齐，历史 3 项已知边界处置如下：
+
+1. **已闭合 · `slow_tool` 慢工具起点对齐**：服务端通过 `resolveRunningToolFirstSeenAt` 对无原生 `detail.durationMs` / `detail.durationSeconds` 的运行中工具，优先采信 Paseo 时间线条目自身可信时间戳（`startedAt` / `createdAt` / `timestamp`），并在无时间戳时回退到服务端轻量 `toolFirstSeenAt` 观测缓存（不采信外部 RPC 入参伪造时间）。剩余边界：若工具既无协议原生耗时也无条目时间戳，仍需自服务端首次观测起满 `20s` 后方可通过服务端 `slow_tool` 复核。
+2. **已闭合 · 跨回合 `todo_drift` 对齐**：服务端 `buildEvaluationEntries` 在保持当前 `expectedTurnId` 工具调用严格隔离（不引入旧回合失败或打转）的同时，从 `page.entries` 保留最近一条有效 `todo` 状态并入评估窗口，使跨回合 Todo 漂移与客户端 `evaluateSessionHud` 一致。
+3. **已闭合 · `lastActivityAt` 与 UI 按钮对齐**：服务端已向 `evaluateSessionHud` 透传 `agent.lastActivityAt ?? null`；客户端主顶栏 `.sd-steer-btn` 与子行 `.sd-row-steer-btn` 均仅在存在可被服务端复核的 `liveIssues`（`liveIssues.length > 0`）时渲染，并优先传递 `activeHighIssues[0]?.key ?? liveIssues[0]?.key`（单纯 `testStatus === "failed"` 仅展示告警徽标而不渲染无效 Steer 按钮）。
+
 ## 7. 测试接缝与可观测性
 
 | 目标模块 | 既有可控接缝 | 04 拟采用测试手段（供 QA 参考） | 日志与脱敏 |
@@ -359,3 +378,4 @@ sequenceDiagram
 | `v1.0` / `01/02 v1.0` | `fe` | `reviewer-codex-sol`（独立非作者） | 7 项决策已由用户拍板；待 `led` 核验 | `2026-11-29` | `ChangesRequested`（[CR 报告](/tmp/opencode/session-dock-docs-cr.md)：`P1-01..P1-07`、`P2`） | 未审批（被 `v1.1` 替代） |
 | `v1.1` / `01/02 v1.1` | `fe` | `reviewer-codex-sol`（独立非作者） | 7 项决策不变 | `2026-11-29` | `ChangesRequested`（[增量 CR 报告](/tmp/opencode/session-dock-docs-cr-v1.1.md)：`P1-01..P1-05`、`P1-07`） | 未审批（被 `v1.2` 替代） |
 | `v1.2` / `01/02 v1.2` | `fe` | `led (主控核验，基于 reviewer-codex-sol 首轮+v1.1 增量复审报告逐条关闭 P1-01..P1-08)` | 7 项决策不变；完成定向收口 | `2026-11-29` | `Approved`（闭合 `P1-01..P1-05`、`P1-07`） | `2885d4c78a290ab44f293f7e6cdb97952f3f31ba6a020686bcd598c84897aa69` |
+| `v1.3` / `01 v1.3` | `rd` | 待主控核验 | 扩展子 Agent 监工/摘要/手动 Steer（`2026-11-30`） | `2026-11-30` | `InReview`（补充 `subMonitors`、`subagentSummaries`、`assertEligibleSummaryOrManualSteerAgent`、UI 汇总与已知限制） | 待核验 |

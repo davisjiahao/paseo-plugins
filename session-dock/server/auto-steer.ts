@@ -1,5 +1,10 @@
 import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
-import { evaluateSessionHud, type LiveIssue } from "../shared/hud-rules";
+import {
+  buildActiveTurnEvaluationEntries,
+  evaluateSessionHud,
+  toEpochMs,
+  type LiveIssue,
+} from "../shared/hud-rules";
 import type { AutoSteerInfo, TriggerSteerOutputSchema } from "../shared/rpc";
 import { sessionDockSettingsSchema, type SessionDockSettings } from "../shared/settings";
 import { isEligibleDockParent, resolveParentAgentId } from "../shared/subagents";
@@ -26,6 +31,9 @@ export interface AutoSteerTimelineEntryLike {
   readonly item: AgentTimelineItem;
   readonly turnId?: string | null;
   readonly timestamp?: string | number | null;
+  // 原因：补充可选 startedAt/createdAt 可信时间字段以支持运行中工具起始时间回退；业务背景：对齐客户端 slow_tool 判定；影响范围：AutoSteerTimelineEntryLike。
+  readonly startedAt?: string | number | null;
+  readonly createdAt?: string | number | null;
 }
 
 export interface AutoSteerAgentSnapshotLike {
@@ -44,6 +52,8 @@ export interface AutoSteerAgentSnapshotLike {
   readonly pendingPermissions?: readonly unknown[] | null;
   readonly activeTurn?: { readonly turnId: string; readonly startedAt?: string | null } | null;
   readonly updatedAt?: string;
+  // 原因：补充可选 lastActivityAt 字段以透传给 evaluateSessionHud；业务背景：修复客户端与服务端 stuck 停滞基准不一致；影响范围：AutoSteerAgentSnapshotLike 与 triggerManualSteer。
+  readonly lastActivityAt?: string | number | null;
 }
 
 export interface AutoSteerAgentHandleLike {
@@ -204,7 +214,8 @@ function toHookAgentLike(agent: AutoSteerAgentSnapshotLike): HookAgentLike {
   };
 }
 
-function isAgentSnapshotEligible(
+// 原因：拆分基础会话资格校验供顶层主会话与合格子 Agent 共用；业务背景：消除主/子校验重复并统一过滤归档、后台、内部、helper 与无工作区会话；影响范围：server/auto-steer.ts、server/rpc.ts。
+export function isAgentSnapshotBaseEligible(
   agent: AutoSteerAgentSnapshotLike,
   handleArchivedAt?: string | null,
 ): boolean {
@@ -213,56 +224,62 @@ function isAgentSnapshotEligible(
   if (isIgnoredHelperAgent(hookLike, agent as unknown as ServerAgentSnapshotLike)) {
     return false;
   }
-  if (
-    !isEligibleDockParent({
-      archivedAt: agent.archivedAt,
-      background: agent.background,
-      internal: agent.internal,
-      workspaceId: agent.workspaceId ?? undefined,
-    })
-  ) {
+  return isEligibleDockParent({
+    archivedAt: agent.archivedAt,
+    background: agent.background,
+    internal: agent.internal,
+    workspaceId: agent.workspaceId ?? undefined,
+  });
+}
+
+function isAgentSnapshotEligible(
+  agent: AutoSteerAgentSnapshotLike,
+  handleArchivedAt?: string | null,
+): boolean {
+  if (!isAgentSnapshotBaseEligible(agent, handleArchivedAt)) {
     return false;
   }
   return resolveParentAgentId(agent) === null;
 }
 
-// 原因：仅保留目标 turnId 条目并按 callId 原地去重（终态严格高于 running）；业务背景：防止流式重放把单次工具累加为虚假打转；影响范围：自动与手动 Steer 规则评估。
-function dedupeTurnEntries(
-  entries: readonly AutoSteerTimelineEntryLike[],
-  targetTurnId: string,
-): AutoSteerTimelineEntryLike[] {
-  const result: AutoSteerTimelineEntryLike[] = [];
-  const callIndex = new Map<string, number>();
-
-  for (const entry of entries) {
-    if (entry.turnId !== targetTurnId) continue;
-    if (entry.item.type === "tool_call" && typeof entry.item.callId === "string" && entry.item.callId) {
-      const callId = entry.item.callId;
-      const existingIdx = callIndex.get(callId);
-      if (existingIdx !== undefined) {
-        const existingItem = result[existingIdx]!.item;
-        const existingTerminal =
-          existingItem.type === "tool_call" && existingItem.status !== "running";
-        const nextRunning = entry.item.status === "running";
-        // 原因：终态不可倒退回 running；业务背景：保证状态机单调性；影响范围：dedupeTurnEntries。
-        if (existingTerminal && nextRunning) {
-          continue;
-        }
-        result[existingIdx] = entry;
-        continue;
-      }
-      callIndex.set(callId, result.length);
-    }
-    result.push(entry);
+// 原因：判断运行中工具是否自带协议原生 durationMs/durationSeconds；业务背景：优先采信原生耗时避免被时间线时间戳或首见时间覆盖；影响范围：resolveRunningToolFirstSeenAt。
+function hasNativeToolDuration(item: AgentTimelineItem): boolean {
+  if (item.type !== "tool_call" || !item.detail || typeof item.detail !== "object") {
+    return false;
   }
-  return result;
+  const detail = item.detail as Record<string, unknown>;
+  return (
+    (typeof detail.durationMs === "number" && Number.isFinite(detail.durationMs)) ||
+    (typeof detail.durationSeconds === "number" && Number.isFinite(detail.durationSeconds))
+  );
 }
 
-/**
- * 统一校验目标会话是否为同宿主下合格的未归档顶层主会话（非子 Agent、非后台、非内部辅助会话），
- * 仅使用非中断的 `handle.refresh()`，严禁调用 `handle.reload()`。
- */
-export async function assertEligibleMainAgent(
+// 原因：从服务端时间线条目自身可信字段提取起点毫秒时间戳（按 startedAt > createdAt > timestamp）；业务背景：不采信外部 RPC 传参，支持无 durationMs 慢工具复核；影响范围：resolveRunningToolFirstSeenAt。
+function resolveEntryTrustedTimestampMs(entry: AutoSteerTimelineEntryLike): number | null {
+  const rawItem = entry.item as unknown as Record<string, unknown>;
+  const detail =
+    rawItem.detail && typeof rawItem.detail === "object"
+      ? (rawItem.detail as Record<string, unknown>)
+      : null;
+  const candidates: unknown[] = [
+    entry.startedAt,
+    entry.createdAt,
+    entry.timestamp,
+    rawItem.startedAt,
+    rawItem.createdAt,
+    rawItem.timestamp,
+    detail?.startedAt,
+    detail?.createdAt,
+  ];
+  for (const candidate of candidates) {
+    const ms = toEpochMs(candidate);
+    if (ms !== null) return ms;
+  }
+  return null;
+}
+
+// 原因：抽取共享句柄刷新与基础快照资格校验 helper；业务背景：避免主会话与子 Agent 准入校验重复写 ref/refresh/异常脱敏逻辑；影响范围：assertEligibleMainAgent 与 assertEligibleSummaryOrManualSteerAgent。
+async function fetchAndValidateBaseAgent(
   paseo: AutoSteerPaseoLike,
   agentId: string,
 ): Promise<EligibleMainAgentResult> {
@@ -277,8 +294,8 @@ export async function assertEligibleMainAgent(
     if (!agent) {
       return { ok: false, code: "INVALID_TARGET", message: "目标会话不存在或不可访问" };
     }
-    if (!isAgentSnapshotEligible(agent, handle.archivedAt)) {
-      return { ok: false, code: "INVALID_TARGET", message: "目标会话不是合格的顶层主会话" };
+    if (!isAgentSnapshotBaseEligible(agent, handle.archivedAt)) {
+      return { ok: false, code: "INVALID_TARGET", message: "目标会话未归档/工作区/非辅助条件不满足" };
     }
     return { ok: true, handle, agent };
   } catch (error) {
@@ -286,6 +303,72 @@ export async function assertEligibleMainAgent(
       ok: false,
       code: "INVALID_TARGET",
       message: `校验目标会话失败: ${redactSecrets(errorText(error))}`,
+    };
+  }
+}
+
+/**
+ * 统一校验目标会话是否为同宿主下合格的未归档顶层主会话（非子 Agent、非后台、非内部辅助会话），
+ * 仅使用非中断的 `handle.refresh()`，严禁调用 `handle.reload()`。
+ */
+export async function assertEligibleMainAgent(
+  paseo: AutoSteerPaseoLike,
+  agentId: string,
+): Promise<EligibleMainAgentResult> {
+  const base = await fetchAndValidateBaseAgent(paseo, agentId);
+  if (!base.ok) {
+    return base;
+  }
+  if (resolveParentAgentId(base.agent) !== null) {
+    return { ok: false, code: "INVALID_TARGET", message: "目标会话不是合格的顶层主会话" };
+  }
+  return base;
+}
+
+/**
+ * 原因：新增摘要与手动 Steer 专用准入校验（放行合格顶层主会话及其直属合格子 Agent）；
+ * 业务背景：支持对直属合格子 Agent 跑小模型进度摘要、查询 HUD 态与手动 Steer，同时确保自动 Steer 仍仅作用于顶层主会话；
+ * 影响范围：triggerManualSteer、summarizer、server/rpc.ts。
+ */
+export async function assertEligibleSummaryOrManualSteerAgent(
+  paseo: AutoSteerPaseoLike,
+  agentId: string,
+): Promise<EligibleMainAgentResult> {
+  const base = await fetchAndValidateBaseAgent(paseo, agentId);
+  if (!base.ok) {
+    return base;
+  }
+  const parentId = resolveParentAgentId(base.agent);
+  if (!parentId) {
+    return base;
+  }
+  if (parentId === base.agent.id) {
+    return { ok: false, code: "INVALID_TARGET", message: "目标子会话父级引用非法" };
+  }
+  // 原因：子 Agent 准入必须复核其父会话为合格顶层主会话；业务背景：拒绝孤儿、孙子或归属后台/已归档/内部主会话的子 Agent；影响范围：assertEligibleSummaryOrManualSteerAgent。
+  const parentEligible = await assertEligibleMainAgent(paseo, parentId);
+  if (!parentEligible.ok) {
+    return { ok: false, code: "INVALID_TARGET", message: "目标子会话的父会话不是合格的顶层主会话" };
+  }
+  // 原因：父会话刷新期间子会话可能已进入权限等待、切回合、归档或改挂父会话，必须在父复核完成后最后再刷新子快照并同步校验归属与基础资格；业务背景：闭合 CR P1-3 发送前子快照过期竞态；影响范围：assertEligibleSummaryOrManualSteerAgent 与 triggerManualSteer。
+  try {
+    const latestRefreshed = await base.handle.refresh();
+    const freshChild = latestRefreshed?.agent ?? null;
+    if (!freshChild) {
+      return { ok: false, code: "INVALID_TARGET", message: "目标会话不存在或不可访问" };
+    }
+    if (!isAgentSnapshotBaseEligible(freshChild, base.handle.archivedAt)) {
+      return { ok: false, code: "INVALID_TARGET", message: "目标会话未归档/工作区/非辅助条件不满足" };
+    }
+    if (resolveParentAgentId(freshChild) !== parentId) {
+      return { ok: false, code: "INVALID_TARGET", message: "目标子会话父级归属已变更" };
+    }
+    return { ok: true, handle: base.handle, agent: freshChild };
+  } catch (error) {
+    return {
+      ok: false,
+      code: "INVALID_TARGET",
+      message: `复核目标子会话失败: ${redactSecrets(errorText(error))}`,
     };
   }
 }
@@ -305,6 +388,8 @@ export class AutoSteerController {
   private readonly agentLocks = new Map<string, Promise<void>>();
   // 原因：记录本进程生命周期内已确认新安全边界的 (agentId:turnId)；业务背景：进程重载后未确认新安全边界时跳过旧活跃回合；影响范围：重启恢复护栏。
   private readonly confirmedTurns = new Set<string>();
+  // 原因：维护服务端可信的运行中工具首见时间观测（按 agentId\0turnId\0callId 隔离）；业务背景：闭合 CR P1-2 无 durationMs 且无条目时间戳的 slow_tool 复核；影响范围：resolveRunningToolFirstSeenAt。
+  private readonly toolFirstSeenAt = new Map<string, number>();
   private readonly auditLogs: AutoSteerAuditLog[] = [];
 
   constructor(options: AutoSteerControllerOptions) {
@@ -321,6 +406,63 @@ export class AutoSteerController {
   noteTurnStarted(agentId: string, turnId: string): void {
     if (!agentId || !turnId) return;
     this.confirmedTurns.add(`${agentId}:${turnId}`);
+    // 原因：新回合开始时清理同 agentId 旧回合的 toolFirstSeenAt 缓存；业务背景：防止跨回合工具首见缓存残留；影响范围：toolFirstSeenAt。
+    const prefix = `${agentId}\u0000`;
+    const activePrefix = `${agentId}\u0000${turnId}\u0000`;
+    for (const key of this.toolFirstSeenAt.keys()) {
+      if (key.startsWith(prefix) && !key.startsWith(activePrefix)) {
+        this.toolFirstSeenAt.delete(key);
+      }
+    }
+  }
+
+  // 原因：为当前回合运行中工具计算服务端可信 firstSeenAt（原生 durationMs 优先不覆盖，其次条目可信时间戳，最后回退服务端首见时刻）；业务背景：闭合 CR P1-2 slow_tool 双端一致；影响范围：evaluateAndMaybeSteer 与 triggerManualSteer。
+  private resolveRunningToolFirstSeenAt(
+    agentId: string,
+    turnId: string,
+    entries: readonly AutoSteerTimelineEntryLike[],
+    nowMs: number,
+  ): Map<string, number> {
+    const prefix = `${agentId}\u0000`;
+    const activePrefix = `${agentId}\u0000${turnId}\u0000`;
+    const terminalCallIds = new Set<string>();
+    for (const entry of entries) {
+      if (entry.item.type === "tool_call" && entry.item.status !== "running" && entry.item.callId) {
+        terminalCallIds.add(entry.item.callId);
+      }
+    }
+    for (const key of this.toolFirstSeenAt.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      if (!key.startsWith(activePrefix) || terminalCallIds.has(key.slice(activePrefix.length))) {
+        this.toolFirstSeenAt.delete(key);
+      }
+    }
+
+    const firstSeenAt = new Map<string, number>();
+    for (const entry of entries) {
+      if (entry.item.type !== "tool_call" || entry.item.status !== "running") continue;
+      const callId = typeof entry.item.callId === "string" ? entry.item.callId : "";
+      if (!callId || hasNativeToolDuration(entry.item)) continue;
+
+      const cacheKey = `${activePrefix}${callId}`;
+      const entryTs = resolveEntryTrustedTimestampMs(entry);
+      const prevSeen = this.toolFirstSeenAt.get(cacheKey);
+      const resolved =
+        prevSeen !== undefined
+          ? entryTs !== null
+            ? Math.min(prevSeen, entryTs)
+            : prevSeen
+          : (entryTs ?? nowMs);
+
+      this.toolFirstSeenAt.set(cacheKey, resolved);
+      while (this.toolFirstSeenAt.size > 2000) {
+        const oldestKey = this.toolFirstSeenAt.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.toolFirstSeenAt.delete(oldestKey);
+      }
+      firstSeenAt.set(`${turnId}:${callId}`, resolved);
+    }
+    return firstSeenAt;
   }
 
   /** 返回近期审计日志只读快照（用于诊断与测试断言）。 */
@@ -513,12 +655,16 @@ export class AutoSteerController {
         return { steered: false, reason: "permission_pending_after_refetch" };
       }
 
-      const turnEntries = dedupeTurnEntries(page.entries, turnId);
+      // 原因：复用 shared/hud-rules.ts 共享的活跃回合取证窗口构造方法，确保自动 Steer 与客户端完全同源；业务背景：CR P1-2 残留收口；影响范围：evaluateAndMaybeSteer。
+      const turnEntries = buildActiveTurnEvaluationEntries(page.entries, turnId);
       const evalNow = this.now();
+      const firstSeenAt = this.resolveRunningToolFirstSeenAt(agentId, turnId, turnEntries, evalNow);
       const hudEval = evaluateSessionHud({
         items: turnEntries,
+        firstSeenAt,
         agentStatus: agent2.status,
         updatedAt: agent2.updatedAt ?? null,
+        lastActivityAt: agent2.lastActivityAt ?? null,
         activeTurnId: turnId,
         nowMs: evalNow,
       });
@@ -696,7 +842,8 @@ export class AutoSteerController {
     paseo: AutoSteerPaseoLike,
     input: { agentId: string; expectedTurnId: string; issueKey?: string },
   ): Promise<TriggerSteerOutput> {
-    const eligible = await assertEligibleMainAgent(paseo, input.agentId);
+    // 原因：手动 Steer 改用 assertEligibleSummaryOrManualSteerAgent 准入校验；业务背景：放行合格子 Agent 手动纠偏，同时自动 Steer 仍仅限顶层主会话；影响范围：trigger-steer RPC。
+    const eligible = await assertEligibleSummaryOrManualSteerAgent(paseo, input.agentId);
     if (!eligible.ok) {
       return { ok: false, code: "INVALID_TARGET", message: eligible.message };
     }
@@ -707,11 +854,11 @@ export class AutoSteerController {
       wholeTurns: true,
     });
 
-    // 原因：将状态读取提前到最终 postRead = await assertEligibleMainAgent 之前，确保 postRead 至 send() 之间零 await；业务背景：彻底消除手动 Steer 异步窗口竞态；影响范围：trigger-steer RPC。
+    // 原因：将状态读取提前到最终 postRead = await assertEligibleSummaryOrManualSteerAgent 之前，确保 postRead 至 send() 之间零 await；业务背景：彻底消除手动 Steer 异步窗口竞态；影响范围：trigger-steer RPC。
     const stateBeforePostRead = await this.store.readState();
 
-    // 原因：在最后一次异步读取返回之后再次 refresh() 复核目标状态与回合 ID；业务背景：防止点击瞬间切换回合导致向新回合错发 Steer；影响范围：trigger-steer RPC。
-    const postRead = await assertEligibleMainAgent(paseo, input.agentId);
+    // 原因：在最后一次异步读取返回之后再次 refresh() 复核目标状态与回合 ID（含子 Agent 父会话资格）；业务背景：防止点击瞬间切换回合或归档导致错发 Steer；影响范围：trigger-steer RPC。
+    const postRead = await assertEligibleSummaryOrManualSteerAgent(paseo, input.agentId);
     if (!postRead.ok) {
       return { ok: false, code: "INVALID_TARGET", message: postRead.message };
     }
@@ -723,7 +870,7 @@ export class AutoSteerController {
       return {
         ok: false,
         code: "AGENT_NOT_RUNNING",
-        message: "目标主会话当前未处于运行中状态",
+        message: "目标会话当前未处于运行中状态",
         autoSteer,
       };
     }
@@ -744,13 +891,23 @@ export class AutoSteerController {
       };
     }
 
-    const turnEntries = dedupeTurnEntries(page.entries, input.expectedTurnId);
+    const evalNow = this.now();
+    // 原因：复用 shared/hud-rules.ts 共享的活跃回合取证窗口构造方法，确保服务端复核与客户端展示按钮条件完全同源；业务背景：CR P1-2 残留收口；影响范围：triggerManualSteer。
+    const turnEntries = buildActiveTurnEvaluationEntries(page.entries, input.expectedTurnId);
+    const firstSeenAt = this.resolveRunningToolFirstSeenAt(
+      input.agentId,
+      input.expectedTurnId,
+      turnEntries,
+      evalNow,
+    );
     const hudEval = evaluateSessionHud({
       items: turnEntries,
+      firstSeenAt,
       agentStatus: agent.status,
       updatedAt: agent.updatedAt ?? null,
+      lastActivityAt: agent.lastActivityAt ?? null,
       activeTurnId: input.expectedTurnId,
-      nowMs: this.now(),
+      nowMs: evalNow,
     });
 
     const matchedIssue: LiveIssue | undefined = input.issueKey

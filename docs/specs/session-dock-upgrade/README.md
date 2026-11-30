@@ -1,17 +1,17 @@
 # `session-dock` 升级需求文档索引与规范基准
 
-> 需求号：`SD-001` ｜ 视角：单仓主设计（含 1 项跨仓外置守护脚本协同）｜ 模板基线：`v2.0` ｜ 当前状态：`Approved`
+> 需求号：`SD-001` ｜ 视角：单仓主设计（含 1 项跨仓外置守护脚本协同）｜ 模板基线：`v2.0` ｜ 当前状态：`InReview`（`v1.3` 子 Agent 监工扩展）
 
-本文档集用于驱动 `/Users/didi/paseo-plugins/subagent-dock` 升级并重命名为 `/Users/didi/paseo-plugins/session-dock`（统一会话状态坞：单卡片零叠层，融合主会话零 Token 规则监工、服务端小模型进度摘要、手动/自动 Steer 纠偏与子 Agent 列表）。核心 7 项产品与技术决策已由用户拍板锁定，当前已完成 `README.md` 与 `01–03` 的 `v1.2` 定向收口，闭合增量 CR（`/tmp/opencode/session-dock-docs-cr-v1.1.md`）指出的剩余 6 项缺口（`P1-01..P1-05`、`P1-07`）及索引版本号（`04-test-plan.md` 本轮未改动，待独立 QA 同步 `P1-08`）。
+本文档集用于驱动 `/Users/didi/paseo-plugins/subagent-dock` 升级并重命名为 `/Users/didi/paseo-plugins/session-dock`（统一会话状态坞：单卡片零叠层，融合主会话及直属子 Agent 零 Token 规则监工、服务端小模型进度摘要、手动/自动 Steer 纠偏与子 Agent 列表）。核心 7 项产品与技术决策已由用户拍板锁定，当前 `v1.3` 基于用户拍板将 HUD 规则监工、小模型进度摘要与手动 Steer 扩展至合格直属子 Agent（自动 Steer 与 Dock/胶囊渲染仍仅限顶层主会话），同步更新 `01`、`03`、`04` 及索引版本号。
 
 ## 阅读路径与门禁状态
 
 | 阶段 | 文档 | 核心职责 | 版本 / 状态 | 完成与门禁判据 |
 | --- | --- | --- | --- | --- |
-| 业务对齐 | [01 · 产品需求文档](01-prd.md) | 业务目标、7 项锁定决策、规则与折叠状态机、量化 NFR、AC | `v1.2` / `Approved` | Gate 1：已闭合 `P1-01` 多告警折叠集合与 `P1-03` 同宿主权限口径，已放行 |
+| 业务对齐 | [01 · 产品需求文档](01-prd.md) | 业务目标、7 项锁定决策、规则与折叠状态机、量化 NFR、AC（含 `REQ/AC-SD001-08`） | `v1.3` / `InReview` | Gate 1：`v1.3` 同步子 Agent 监工、摘要与手动 Steer 范围 |
 | 影响识别 | [02 · 影响范围与风险分析](02-impact-analysis.md) | 基线证据、重命名迁移、跨仓 `PASEO_HOME` 适配、FMEA | `v1.2` / `Approved` | Gate 2：已闭合 `P1-02` 已投递未回写重载分支与 `P1-05` 环境变量/失败安全交接顺序，已放行 |
-| 技术设计 | [03 · 技术方案与服务契约](03-tech-spec.md) | 单卡片 DOM、时间线合并与代次、RPC 唯一契约、`pi`/`grok` 生命周期、状态迁移 | `v1.2` / `Approved` | Gate 3：已对齐真实 SDK 字段名并闭合 `P1-01..P1-05`、`P1-07`，已放行 |
-| 独立测试设计 | [04 · 独立测试方案与用例设计](04-test-plan.md) | 测试策略、TC、Mock/DATA、E2E 隔离与迁移回归方案 | `v1.2` / `Approved` | Gate 4：已同步 `v1.2` 并闭合 `P1-08`，已放行（执行状态：`未执行`） |
+| 技术设计 | [03 · 技术方案与服务契约](03-tech-spec.md) | 单卡片 DOM、子 Agent 订阅槽、`subagentSummaries`、手动 Steer 准入、UI 汇总与已知限制 | `v1.3` / `InReview` | Gate 3：`v1.3` 补充子 Agent 监控/摘要/手动 Steer 契约与已知限制 |
+| 独立测试设计 | [04 · 独立测试方案与用例设计](04-test-plan.md) | 测试策略、TC（含 `TC-SD001-20..22` 与阶段 A 服务端用例）、Mock/DATA、E2E 隔离 | `v1.3` / `InReview` | Gate 4：`v1.3` 新增子 Agent 客户端与服务端用例 |
 
 ## 共用元数据、状态与评审口径
 
@@ -40,6 +40,7 @@ flowchart LR
 | `02-impact-analysis.md` | `v1.1` | `01 v1.1` / `e4a2778` | `fe`（修订） | `reviewer-codex-sol`（独立只读 CR） | `2026-11-29` | `ChangesRequested` | [增量 CR 报告](/tmp/opencode/session-dock-docs-cr-v1.1.md) 提出 `P1-02`、`P1-05` | 未审批（被 `v1.2` 替代） |
 | `03-tech-spec.md` | `v1.1` | `01/02 v1.1` / `e4a2778` | `fe`（修订） | `reviewer-codex-sol`（独立只读 CR） | `2026-11-29` | `ChangesRequested` | [增量 CR 报告](/tmp/opencode/session-dock-docs-cr-v1.1.md) 提出 `P1-01..P1-05`、`P1-07` | 未审批（被 `v1.2` 替代） |
 | `README.md` + `01–04` | `v1.2` | `SD-001` / `e4a2778` | `fe` / `qa` | `led (主控核验，基于 reviewer-codex-sol 首轮+v1.1 增量复审报告逐条关闭 P1-01..P1-08)` | `2026-11-29` | `Approved` | `P1-01..P1-08` 逐条闭合，Gate 1–4 放行 | `2f867e7125e6ba7e49cbe2cd1c3f181d3110749c4d0662215ec5af4ee7e5fd6d` |
+| `README.md` + `01,03,04` | `v1.3` | `SD-001` / `e4a2778` | `rd` | 待主控核验 | `2026-11-30` | `InReview` | 同步子 Agent HUD 监工、`subagentSummaries`、手动 Steer 准入与 UI 汇总（`REQ/AC-SD001-08`、`TC-SD001-20..22`） | 待核验 |
 
 ## 官方参考与适配索引（S01–S14，核查基线 2026-11-10）
 

@@ -3,16 +3,19 @@ import test from "node:test";
 // 原因：在 T4 TDD RED 阶段导入客户端胶囊与面板显隐状态机模块；业务背景：闭合 TC-SD001-13 全部状态机与持久化边界；影响范围：client/ui-state.ts。
 import {
   DISMISSED_ISSUE_KEYS_LIMIT,
+  aggregateDockAlertState,
   collapseDockUiState,
   computeDockVisibility,
   expandDockUiState,
   getDockUiStorageKey,
+  isMainDockAgent,
   readDockUiState,
   reconcileDockUiState,
   toggleDockUiState,
   writeDockUiState,
   type StorageLike,
 } from "../client/ui-state";
+import type { SessionHudEvaluation } from "../shared/hud-rules";
 import { hasIncompleteTodo } from "../shared/hud-rules";
 
 function createMemoryStorage(initial?: Record<string, string>): StorageLike & { store: Map<string, string> } {
@@ -265,4 +268,125 @@ test("TC-SD001-13 (3/3): dismissedIssueKeys 去重上限 16 键与坏 JSON/配�
     updatedAt: 0,
   });
   assert.equal(writeDockUiState(agentId, collapsedMany, throwingStorage), false);
+});
+
+test("TC-SD001-22: 子 Agent 会话不显示 Dock/胶囊，子 Agent 告警触发主卡片展开与汇总", () => {
+  const defaultState = { manualState: "auto" as const, dismissedIssueKeys: [], updatedAt: 0 };
+
+  // 原因：即便子 Agent 自身存在下属或运行中，isMainDockAgent 仍必须返回 false 禁止渲染 Dock/胶囊；业务背景：只在主会话展示；影响范围：ui-state.ts 与 index.client.tsx。
+  assert.equal(
+    isMainDockAgent({
+      id: "main-1",
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      archivedAt: null,
+      background: false,
+      internal: false,
+    }),
+    true,
+  );
+  assert.equal(
+    isMainDockAgent({
+      id: "child-1",
+      workspaceId: "ws-1",
+      parentAgentId: "main-1",
+      archivedAt: null,
+      background: false,
+      internal: false,
+    }),
+    false,
+  );
+  assert.equal(
+    isMainDockAgent({
+      id: "child-by-label",
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      labels: { "paseo.parent-agent-id": "main-1" },
+      archivedAt: null,
+      background: false,
+      internal: false,
+    }),
+    false,
+  );
+
+  // 原因：子 Agent 会话传入 computeDockVisibility(isEligibleParent: false) 时 pillVisible 与 cardExpanded 必须均为 false；业务背景：子会话自身无 Dock；影响范围：computeDockVisibility。
+  const childSessionVis = computeDockVisibility({
+    isEligibleParent: isMainDockAgent({ id: "child-1", workspaceId: "ws-1", parentAgentId: "main-1" }),
+    hasChildren: true,
+    isMainRunning: true,
+    hasActiveAlert: true,
+    hasIncompleteTodo: true,
+    activeHighIssues: [{ key: "looping:same:x" }],
+    persistedState: defaultState,
+  });
+  assert.equal(childSessionVis.pillVisible, false);
+  assert.equal(childSessionVis.cardExpanded, false);
+
+  // 原因：主会话自身无告警但子 Agent 有高危告警时，聚合后触发主卡片破窗展开并保留按子 Agent 隔离的键；业务背景：子告警穿透主折叠；影响范围：aggregateDockAlertState。
+  const cleanMainEval: SessionHudEvaluation = {
+    liveIssues: [],
+    activeHighIssues: [],
+    slowTools: [],
+    repeatedFails: [],
+    stallMs: null,
+    stuckText: null,
+    testStatus: null,
+    todos: [],
+    hasIncompleteTodo: false,
+    todoDrift: false,
+    hasActiveAlert: false,
+    efficiencyBits: [],
+  };
+  const subHighEval: SessionHudEvaluation = {
+    ...cleanMainEval,
+    liveIssues: [{ kind: "stuck", severity: "high", key: "stuck:idle", text: "⏸ 无进展 10m" }],
+    activeHighIssues: [{ kind: "stuck", severity: "high", key: "stuck:idle", text: "⏸ 无进展 10m" }],
+    hasActiveAlert: true,
+  };
+
+  const agg = aggregateDockAlertState({
+    mainEvaluation: cleanMainEval,
+    subagents: [{ id: "child-1" }, { id: "child-2" }],
+    subagentEvaluations: {
+      "child-1": { evaluation: subHighEval },
+      "child-2": { evaluation: cleanMainEval },
+    },
+  });
+  assert.equal(agg.subHighCount, 1);
+  assert.equal(agg.subAlertCount, 1);
+  assert.equal(agg.subAlertAgentCount, 1);
+  assert.equal(agg.hasActiveAlert, true);
+  assert.deepEqual(agg.activeHighIssues, [{ key: "subagent:child-1:stuck:idle" }]);
+
+  // 折叠后已记录 subagent:child-1:stuck:idle，再次计算保持收起；child-2 新增同名 stuck:idle 仍可破窗
+  const collapsed = collapseDockUiState(defaultState, agg.activeHighIssues, 10_000);
+  const stayedCollapsed = computeDockVisibility({
+    isEligibleParent: true,
+    hasChildren: true,
+    isMainRunning: true,
+    hasActiveAlert: agg.hasActiveAlert,
+    hasIncompleteTodo: false,
+    activeHighIssues: agg.activeHighIssues,
+    persistedState: collapsed,
+  });
+  assert.equal(stayedCollapsed.cardExpanded, false);
+
+  const agg2 = aggregateDockAlertState({
+    mainEvaluation: cleanMainEval,
+    subagents: [{ id: "child-1" }, { id: "child-2" }],
+    subagentEvaluations: {
+      "child-1": { evaluation: subHighEval },
+      "child-2": { evaluation: subHighEval },
+    },
+  });
+  const breakThrough = computeDockVisibility({
+    isEligibleParent: true,
+    hasChildren: true,
+    isMainRunning: true,
+    hasActiveAlert: agg2.hasActiveAlert,
+    hasIncompleteTodo: false,
+    activeHighIssues: agg2.activeHighIssues,
+    persistedState: collapsed,
+  });
+  assert.equal(breakThrough.cardExpanded, true);
 });

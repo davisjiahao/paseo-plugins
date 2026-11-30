@@ -9,13 +9,13 @@
 | 需求号 / Tracker | `SD-001` / 会话需求对齐（无外部 Tracker ID） |
 | 文档视角 / 归属服务 | 单仓主测试方案（含 `personal-core` 外置守护脚本验证）/ `session-dock`（原 `subagent-dock`） |
 | 文档 ID / 模板修订 | `TEST-SD-001` / `v2.0` |
-| 文档版本 / 内容指纹 | `v1.2` / 基线源码 commit `e4a2778926267fb76eadd60f91e016f0c1382f4d` |
-| 文档状态 | `Approved` |
+| 文档版本 / 内容指纹 | `v1.3` / 基线源码 commit `e4a2778926267fb76eadd60f91e016f0c1382f4d` |
+| 文档状态 | `InReview` |
 | 作者 / 责任人 | `qa`（独立测试设计，非 `01–03` 起草者及 `session-dock` 实现者）/ `led`（总控核验） |
 | 贡献人 / 各服务设计人 | `fe`（客户端 UI/规则基线事实）、`rd`（服务端摘要/Steer/迁移接缝事实） |
 | 独立评审人 / led 核验人 | `reviewer-codex-sol`（`v1.0` 已评、`v1.1` 增量复审，待 `v1.2` 核验放行）/ 待 `led` 核验 |
-| 更新日期 / 来源核查日期 | `2026-11-29` / `2026-11-29` |
-| 关联文档与精确版本 | [01 PRD](01-prd.md)（`v1.2`）、[02 影响分析](02-impact-analysis.md)（`v1.2`）、[03 技术方案](03-tech-spec.md)（`v1.2`），均已 `Approved` |
+| 更新日期 / 来源核查日期 | `2026-11-30` / `2026-11-30` |
+| 关联文档与精确版本 | [01 PRD](01-prd.md)（`v1.3`）、[02 影响分析](02-impact-analysis.md)（`v1.2`）、[03 技术方案](03-tech-spec.md)（`v1.3`） |
 | 共享总纲 / 共享契约 | N/A：单插件升级，内部契约在 `03` §4 定义 |
 | 本服务切片 / 实际工作区 | `/Users/didi/paseo-plugins`（实施后目录 `session-dock/`）及跨仓脚本 `/Users/didi/.gemini/config/plugins/personal-core` |
 | 适用 / 裁剪 | 适用 4 层测试（纯函数单测、服务端 Mock 行为单测、客户端 DOM/迁移回归、隔离宿主真实 CLI + 真浏览器 E2E）；S07/S09/S10/S11/S12/S13 为 N/A（无独立 HTTP API、无 JVM/WireMock/Spring/Testcontainers） |
@@ -58,6 +58,7 @@ flowchart TB
 | `REQ-SD001-05` / `AC-SD001-05` / `RULE-03` | `IMP-SD001-04` / `RISK-SD001-03,07` / `UNK-02` | `DEC-SD001-04`、`CONTRACT-SD001-01,02,03` | `server/auto-steer.ts`、`index.server.ts`、HUD/Settings E2E | `TC-SD001-04`（P0）、`TC-SD001-05`（P0）、`TC-SD001-10`（P0）、`TC-SD001-12`（P0）、`TC-SD001-18`（P0）、`TC-SD001-19`（P0） | `DATA-SD001-05`、`MOCK-SD001-01`、隔离 Paseo AgentRuntime | 若共享宿主受限，仅 `TC-SD001-19` 自动 Steer 子项标 `未测/受限于共享宿主`；`rd` + `qa` |
 | `REQ-SD001-06` / `AC-SD001-06` / `GOAL-03` / `RULE-04` | `IMP-SD001-05` / `RISK-SD001-04` / `UNK-01` | `DEC-SD001-05`、`CONTRACT-SD001-01,02,03,05` | `server/summarizer.ts`、`server/redact.ts`、本机 CLI | `TC-SD001-06`（P0）、`TC-SD001-07`（P0）、`TC-SD001-10`（P0）、`TC-SD001-16`（P0）、`TC-SD001-18`（P0） | `DATA-SD001-06`、`MOCK-SD001-02`、真实 `pi`/`grok` CLI | 无裁剪；`rd` + `qa` |
 | `REQ-SD001-07` / `AC-SD001-07` / `GOAL-04` | `IMP-SD001-06` / `RISK-SD001-05` | `DEC-SD001-02`、`CONTRACT-SD001-04` | `session-dock/tests/`、`client/web.ts` | `TC-SD001-11`（P0）、`TC-SD001-15`（P0） | `DATA-SD001-07`、`MOCK-SD001-03` | 无裁剪；`fe` + `qa` |
+| `REQ-SD001-08` / `AC-SD001-08` | `SRC-05` | `DEC-SD001-02,04`、`CONTRACT-SD001-02,03,04` | `client/timeline-monitor.ts`、`client/web.ts`、`client/ui-state.ts`、`server/auto-steer.ts`、`server/rpc.ts` | `TC-SD001-20`（P0）、`TC-SD001-21`（P0）、`TC-SD001-22`（P0）及阶段 A 服务端用例（`TC-SD001-04,10` 扩展） | `MOCK-SD001-01,03` | 无裁剪；`rd` + `qa` |
 
 ## 2. 环境、版本与可复跑执行设计
 
@@ -139,6 +140,9 @@ flowchart TB
 | `TC-SD001-17` | 层 4 / 隔离 Paseo Web UI E2E | 旧插件造卡→切换新插件→旧卡降级、唯一 `.sd-card`、显式归档全部子 Agent 回到 0 子列表与胶囊回看零报错（P0） | `AC-SD001-01,03,04,07`、`GOAL-01` | `DATA-SD001-07` / 隔离 Paseo Web |
 | `TC-SD001-18` | 层 4 / 隔离 Paseo Settings & 摘要闭环 E2E | Settings 默认态、只切 `pi`/`grok` 自动解析有效模型并走通真实 timeline → runner → HUD 四态闭环（P0） | `AC-SD001-05,06`、`CONTRACT-SD001-01` | `DATA-SD001-07` / 隔离 Paseo Web |
 | `TC-SD001-19` | 层 4 / 隔离 Paseo 运行会话 Steer E2E | 确定性活跃回合保持/释放 + 结构化日志 `{ agentId, turnId, source }` 实证手动 `"manual"` 与隔离巡检 `"poll"` 双通道（`UNK-02`）（P0） | `AC-SD001-05`、`UNK-02`、`RISK-SD001-07` | `DATA-SD001-07` / 隔离 AgentRuntime |
+| `TC-SD001-20` | 层 3 / `client/timeline-monitor.ts` | 客户端子 Agent 监控：全套 HUD 规则（`activeSubagents: []` 不抑停）、5s 重算、仅订阅 `running`/`initializing` 非后台未归档子 Agent、结束释放保留结果且丢弃迟到事件、切主会话清理、`triggerSteer` 传子 `agentId` + `expectedTurnId`（P0） | `AC-SD001-08`、`REQ-SD001-08` | `MOCK-SD001-03` |
+| `TC-SD001-21` | 层 3 / `client/web.ts` | 行内徽标（`.sd-row-alert-badge`）、`subagentSummaries` 摘要、仅 `status==="running"` 且有告警显示 `.sd-row-steer-btn`（不冒泡、无自动纠偏徽标）、`.sd-header` 与 `.sd-hud-section` 汇总子告警（P0） | `AC-SD001-08`、`CONTRACT-SD001-04` | `MOCK-SD001-03` |
+| `TC-SD001-22` | 层 3 / `client/ui-state.ts` | 主会话判定 `isMainDockAgent`（子 Agent 禁渲染 Dock/胶囊）与告警聚合 `aggregateDockAlertState`（`subagent:<id>:<key>` 隔离、汇总计数、高危破窗展开与折叠保持）（P0） | `AC-SD001-08`、`DEC-SD001-02` | `MOCK-SD001-03` |
 
 ### 5.2 完整用例卡
 
@@ -579,6 +583,50 @@ flowchart TB
 | 证据计划 / EVID ID | `EVID-SD001-RUN-19` → `$BB_THREAD_STORAGE/sd001-e2e-${runId}/steer-live.log`（含服务端结构化审计日志截取） |
 | 判定标准 / 结论边界 | 确定性保持/释放步骤可复跑，结构化日志 `{ agentId, turnId, source }` 分别实证手动 `"manual"` 与隔离巡检 `"poll"` 真实触发，且全测试资源清理恢复完成 |
 
+#### `TC-SD001-20` · 客户端子 Agent 监控（`tests/timeline-monitor.test.ts`）
+
+| 字段 | 设计内容 |
+| --- | --- |
+| TC ID / 版本 / 标题 | `TC-SD001-20` / `v1.3` / 客户端子 Agent 订阅槽监控、5s 重算、结束停订保末态与切主会话防串台 |
+| 归属服务 / actual worktree | `session-dock` / `/Users/didi/paseo-plugins/session-dock` |
+| 入口 / 测试层级 / 网络模式 | `client/timeline-monitor.ts` / 层 3 · 客户端单测 / `MOCK-SD001-03` |
+| 优先级及依据 | P0（`REQ-SD001-08` / `AC-SD001-08` 核心子 Agent 监控生命周期与防迟到错写） |
+| AC / RISK / CONTRACT / DEC | `AC-SD001-08`、`REQ-SD001-08`、`DEC-SD001-03` |
+| 精确场景与断言 | ① 子 Agent 触发 `looping`/`repeat_fail`/`stuck`（`evaluateSessionHud` 传 `activeSubagents: []` 不抑停）并随 5s `ruleTimer` 定时重算；② 仅对 `running`/`initializing` 的非后台、未归档直属子 Agent 建 `timeline.subscribe` + `refetch`；③ 子 Agent 结束或归档后释放订阅、保留最后一次 `evaluation` 并丢弃迟到事件；④ 切换主会话清空 `subMonitors` 并丢弃旧子订阅迟到 `refetch`；⑤ `triggerSteer(childId, expectedTurnId)` 与 `refreshSummary(childId)` 放行已跟踪子 Agent |
+| 执行命令与证据 | `cd /Users/didi/paseo-plugins/session-dock && node --import tsx --test tests/timeline-monitor.test.ts` → `EVID-SD001-RUN-20` |
+
+#### `TC-SD001-21` · 行内徽标、摘要、Steer 按钮与汇总（`tests/client-hud-web.test.ts`）
+
+| 字段 | 设计内容 |
+| --- | --- |
+| TC ID / 版本 / 标题 | `TC-SD001-21` / `v1.3` / 子 Agent 行内告警徽标、小模型摘要、运行中 Steer 按钮及标题栏/HUD 汇总 |
+| 归属服务 / actual worktree | `session-dock` / `/Users/didi/paseo-plugins/session-dock` |
+| 入口 / 测试层级 / 网络模式 | `client/web.ts` / 层 3 · DOM 单测 / `MOCK-SD001-03` |
+| 优先级及依据 | P0（`REQ-SD001-08` / `AC-SD001-08` 子 Agent 可观测与行内交互契约） |
+| AC / RISK / CONTRACT / DEC | `AC-SD001-08`、`CONTRACT-SD001-04` |
+| 精确场景与断言 | ① `.sd-header` 与 `.sd-hud-section` 正确汇总主会话与子 Agent 告警数；② `.sd-row-alert-badge` 展示子 Agent 行内告警徽标，`.sd-row-summary` 展示 `subagentSummaries[child.id]` 进度摘要；③ 仅 `status === "running"` 且有活跃告警时显示 `.sd-row-steer-btn`，点击执行 `stopPropagation` 不冒泡触发行导航；④ 子 Agent 行不渲染 `已自动纠偏` 徽标 |
+| 执行命令与证据 | `cd /Users/didi/paseo-plugins/session-dock && node --import tsx --test tests/client-hud-web.test.ts` → `EVID-SD001-RUN-21` |
+
+#### `TC-SD001-22` · 主会话判定与告警聚合（`tests/ui-state.test.ts`）
+
+| 字段 | 设计内容 |
+| --- | --- |
+| TC ID / 版本 / 标题 | `TC-SD001-22` / `v1.3` / `isMainDockAgent` 主会话门禁与 `aggregateDockAlertState` 告警聚合破窗 |
+| 归属服务 / actual worktree | `session-dock` / `/Users/didi/paseo-plugins/session-dock` |
+| 入口 / 测试层级 / 网络模式 | `client/ui-state.ts` / 层 3 · 单测 / `MOCK-SD001-03` |
+| 优先级及依据 | P0（`REQ-SD001-08` / `AC-SD001-08` 严禁子会话渲染 Dock/胶囊与高危破窗规则） |
+| AC / RISK / CONTRACT / DEC | `AC-SD001-08`、`DEC-SD001-02` |
+| 精确场景与断言 | ① `isMainDockAgent` 对子 Agent（即使其自身有子任务）返回 `false`，确保子 Agent 会话不渲染 Dock 或胶囊；② `aggregateDockAlertState` 使用 `subagent:<id>:<key>` 命名空间隔离高危告警键，正确汇总 `subHighCount`/`subAlertCount`/`subAlertAgentCount`；③ 子 Agent 新高危告警穿透折叠态触发展开，已记入 `dismissedIssueKeys` 的旧告警保持收起 |
+| 执行命令与证据 | `cd /Users/didi/paseo-plugins/session-dock && node --import tsx --test tests/ui-state.test.ts` → `EVID-SD001-RUN-22` |
+
+#### 阶段 A 服务端用例说明（`tests/auto-steer.test.ts`、`tests/server-rpc.test.ts`、`tests/summarizer.test.ts`）
+
+针对 `v1.3` 子 Agent 监工扩展，阶段 A 服务端测试已覆盖以下 4 类行为：
+1. **子 Agent 摘要准入与 `subagentSummaries` 聚合**：`assertEligibleSummaryOrManualSteerAgent` 放行合格直属子 Agent 执行独立 30s 节流与单槽摘要；主会话 `get-hud-state` 返回直属未归档非后台非内部非 helper 子 Agent 的 `subagentSummaries`，而直接对子 Agent 调用 `get-hud-state` 时 `subagentSummaries` 为 `undefined`。
+2. **手动 Steer 放行合格子 Agent**：`session-dock.trigger-steer` 传入子 Agent `agentId` 与 `expectedTurnId` 时，校验父会话为合格主会话且子 Agent 自身合格后，以 `FIXED_MANUAL_STEER_TEMPLATE` 发送（不传 `sourceAgentId`）。
+3. **自动 Steer 仍拒绝子 Agent**：`server/auto-steer.ts` 即使开启 `autoSteerEnabled` 且子 Agent 命中高置信 `looping`，仍跳过子 Agent（仅作用于顶层主会话）。
+4. **权限等待中拒绝**：无论主会话或合格子 Agent，只要 `pendingPermissions.length > 0`，`trigger-steer` 均返回 `PERMISSION_PENDING` 且不调用 `send`。
+
 ## 6. Gate 4：设计可评审、可执行
 
 - [x] `01/02/03` 基线明确（`v1.2` `InReview`）；全部 `REQ/AC-SD001-01..07`、`IMP/RISK-SD001`、`UNK-01..02`、`CONTRACT/DEC-SD001` 均有对应 `TC-SD001-01..19` 与清晰分层边界。
@@ -601,6 +649,7 @@ flowchart TB
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `EVID-SD001-RUN-01..15` / `TC-SD001-01..15` | `session-dock` & `personal-core` | 待实施后取证 | 待执行 | `$BB_THREAD_STORAGE/{session-dock-tests,personal-core-py}.log` | 层 1 零 Mock；层 2/3 见 `MOCK-SD001-01..03` + 1 条真实子进程回收 | 临时目录已删除证明 | `未执行` |
 | `EVID-SD001-RUN-16..19` / `TC-SD001-16..19` | `session-dock`（层 4 CLI 实跑 + 隔离 E2E） | 待实施后取证 | 待执行 | `$BB_THREAD_STORAGE/sd001-e2e-<runId>/` | **全真实依赖**（本机 `pi`/`grok` + 隔离 `PASEO_HOME` Web UI；若共享宿主受限，自动 Steer 子项标未测） | 测试会话已归档、原值已还原、隔离 daemon 已停、Grok 无误删 | `未执行` |
+| `EVID-SD001-RUN-20..22` / `TC-SD001-20..22` | `session-dock`（子 Agent 监工客户端 + 阶段 A 服务端） | 待实施后取证 | 待执行 | `$BB_THREAD_STORAGE/session-dock-tests.log` | `MOCK-SD001-01,03` | 进程内自动释放 | `未执行` |
 
 ---
 
@@ -621,3 +670,4 @@ flowchart TB
 | 评审版本 | 作者 | 评审人/放行 | 日期 | 结论 | 审批对应指纹（审前基线 SHA-256） |
 | --- | --- | --- | --- | --- | --- |
 | `v1.2` | `qa` | `led (主控核验，基于 reviewer-codex-sol 首轮+v1.1 增量复审报告逐条关闭 P1-01..P1-08)` | `2026-11-29` | `Approved` | `21f9477522a75cb1b11ac35e5b82bbc9b3b54f35c389a1b5722fd` |
+| `v1.3` | `rd` | 待主控核验 | `2026-11-30` | `InReview`（新增 `TC-SD001-20..22` 与阶段 A 服务端用例说明） | 待核验 |

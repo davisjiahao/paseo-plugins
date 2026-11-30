@@ -524,6 +524,60 @@ function shortTargetLabel(step: ToolStep): string {
   return sanitized.slice(0, 24) || step.name;
 }
 
+// 原因：抽取前后端共用的活跃回合取证窗口构造方法（严格隔离旧回合工具/失败，仅在当前回合无 todo 时保留最近一条跨回合 todo）；业务背景：闭合 CR P1-2 客户端与服务端 triggerManualSteer 取证范围失配；影响范围：shared/hud-rules.ts、client/timeline-monitor.ts、client/web.ts、server/auto-steer.ts。
+export function buildActiveTurnEvaluationEntries<T extends HudTimelineInputItem>(
+  entries: readonly T[],
+  targetTurnId: string | null | undefined,
+): T[] {
+  const normalizedTurnId = typeof targetTurnId === "string" ? targetTurnId.trim() : "";
+  if (!normalizedTurnId) {
+    return [...entries];
+  }
+
+  const currentTurnEntries: T[] = [];
+  const callIndex = new Map<string, number>();
+
+  for (const entry of entries) {
+    const isWrapped = Boolean(
+      entry && typeof entry === "object" && "item" in entry && entry.item && typeof entry.item === "object",
+    );
+    const { item, turnId } = unwrapTimelineEntry(entry);
+    if (!item) continue;
+    if (isWrapped && turnId !== normalizedTurnId) continue;
+
+    if (item.type === "tool_call" && typeof item.callId === "string" && item.callId) {
+      const callId = item.callId;
+      const existingIdx = callIndex.get(callId);
+      if (existingIdx !== undefined) {
+        const existingItem = unwrapTimelineEntry(currentTurnEntries[existingIdx]!).item;
+        const existingTerminal =
+          existingItem?.type === "tool_call" && existingItem.status !== "running";
+        const nextRunning = item.status === "running";
+        // 原因：终态不可倒退回 running；业务背景：保证状态机单调性；影响范围：buildActiveTurnEvaluationEntries。
+        if (existingTerminal && nextRunning) {
+          continue;
+        }
+        currentTurnEntries[existingIdx] = entry;
+        continue;
+      }
+      callIndex.set(callId, currentTurnEntries.length);
+    }
+    currentTurnEntries.push(entry);
+  }
+
+  if (currentTurnEntries.some((entry) => unwrapTimelineEntry(entry).item?.type === "todo")) {
+    return currentTurnEntries;
+  }
+  let latestTodoEntry: T | null = null;
+  for (const entry of entries) {
+    const { item } = unwrapTimelineEntry(entry);
+    if (item?.type === "todo" && Array.isArray(item.items)) {
+      latestTodoEntry = entry;
+    }
+  }
+  return latestTodoEntry ? [latestTodoEntry, ...currentTurnEntries] : currentTurnEntries;
+}
+
 // 原因：零 Token 主会话 HUD 纯函数规则引擎，统一推导停滞/慢工具/重复失败/测试三态/Todo 漂移与 4 模式打转；业务背景：前端 5s 刷新与服务端自动 Steer 共用；影响范围：Session Dock 全规则层。
 export function evaluateSessionHud(input: EvaluateSessionHudInput): SessionHudEvaluation {
   const nowMs = typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();

@@ -25,9 +25,9 @@ Unified automatic context handoff and `/compact` fallback for both **main agents
 
 Persistent session HUD, progress summary, steer controls, subagent dock & timeline cards directly inside the parent session.
 
-在主会话中提供零 Token 实时监工、阶段进度摘要、手动/自动 Steer 纠偏与子 Agent 常驻管理：
+在主会话中提供零 Token 实时监工（含合格直属子 Agent）、阶段进度摘要、手动/自动 Steer 纠偏与子 Agent 常驻管理（`v1.3` 起支持子 Agent 监工、摘要与手动 Steer）：
 
-- **常驻输入区上方唯一单卡片 Dock（Desktop / Web）**：在聊天区与输入框之间以唯一 `.sd-card` 展示主会话监工 HUD（卡顿/慢工具/重复失败/测试三态/Todo 漂移/打转识别、小模型进度摘要）与未归档非后台子 Agent 列表；空闲无告警无未完 Todo 时自动收起为 Composer 底部可点击回看胶囊。兼容 Atrium 多分屏独立挂载。
+- **常驻输入区上方唯一单卡片 Dock（Desktop / Web）**：仅在合格顶层主会话的聊天区与输入框之间以唯一 `.sd-card` 展示主会话及合格直属子 Agent 的监工 HUD（卡顿/慢工具/重复失败/测试三态/Todo 漂移/打转识别、小模型进度摘要）与未归档非后台子 Agent 列表（行内显示告警徽标、摘要及运行中手动 Steer 按钮，主 HUD 与标题栏汇总子告警数，高危子告警可触发主卡片展开）；子 Agent 会话不渲染 Dock 或胶囊；空闲无告警无未完 Todo 时自动收起为 Composer 底部可点击回看胶囊。自动 Steer 仍仅作用于顶层主会话。兼容 Atrium 多分屏独立挂载。
 - **时间线卡片（Desktop / Web / Mobile）**：在子 Agent 创建与回合结束时自动向父会话时间线写入派发卡片与脱敏结果汇报卡片。
 
 详细说明见 [`session-dock/OVERVIEW.md`](./session-dock/OVERVIEW.md)。

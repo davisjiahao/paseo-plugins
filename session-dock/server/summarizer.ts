@@ -15,8 +15,9 @@ import {
   sessionDockSettingsSchema,
   type SessionDockSettings,
 } from "../shared/settings";
+// 原因：改用 assertEligibleSummaryOrManualSteerAgent 准入校验；业务背景：允许合格子 Agent 参与小模型进度摘要；影响范围：server/summarizer.ts。
 import {
-  assertEligibleMainAgent,
+  assertEligibleSummaryOrManualSteerAgent,
   type AutoSteerController,
   type AutoSteerPaseoLike,
   type AutoSteerTimelineEntryLike,
@@ -29,9 +30,19 @@ export const SUMMARY_KILL_GRACE_MS = 500;
 export const SUMMARY_TURN_DEBOUNCE_MS = 10_000;
 export const SUMMARY_MANUAL_THROTTLE_MS = 30_000;
 export const SUMMARY_MAX_INPUT_BYTES = 8192;
+// 原因：定义小型宿主级默认全局最大并发摘要数（2）、单槽已结束回合去重上限（64）及触发原因优先级映射；业务背景：限制并发同时以有界 FIFO 集合拦截跨回合乱序重投；影响范围：SessionSummarizer。
+export const SUMMARY_MAX_CONCURRENT_RUNS = 2;
+export const SUMMARY_MAX_ENDED_TURN_IDS = 64;
 
 export type RefreshSummaryOutput = z.output<typeof RefreshSummaryOutputSchema>;
 export type SummaryTriggerKind = "manual" | "periodic" | "turn_after";
+
+// 原因：固定排队合并优先级（manual > turn_after > periodic）；业务背景：同 Agent 排队期间多次触发不降级；影响范围：scheduleSummary、enqueueOrMergeTask。
+const TRIGGER_PRIORITY: Record<SummaryTriggerKind, number> = {
+  periodic: 1,
+  turn_after: 2,
+  manual: 3,
+};
 
 // 原因：定义兼容 Node ChildProcess 与测试 Mock 桩的最小子进程接口；业务背景：允许单测精准验证信号序列、close 时序与真实子进程回收；影响范围：SessionSummarizer。
 export interface SummaryChildProcessLike extends EventEmitter {
@@ -50,12 +61,14 @@ export type SummarySpawnRunner = (
 
 export interface SummarySlotSnapshot {
   readonly running: boolean;
+  readonly queued: boolean;
   readonly runGeneration: number;
   readonly latestActivitySeq: number;
   readonly sampledActivitySeq: number;
   readonly lastSummarizedSeq: number;
   readonly pendingRerun: boolean;
   readonly nextAllowedAt: number;
+  readonly lastTurnEndSummaryTurnId: string | null;
   readonly summary: SessionSummaryDto | null;
 }
 
@@ -67,6 +80,9 @@ interface AgentSummarySlot {
   lastSummarizedSeq: number;
   pendingRerun: boolean;
   pendingManualRerun: boolean;
+  // 原因：记录运行中合并重跑的最高优先级触发原因与回合号；业务背景：保证 running 期间新到的 turn_after/manual 重跑语义完整；影响范围：scheduleSummary、maybeSchedulePendingRerun。
+  pendingRerunTrigger: SummaryTriggerKind | null;
+  pendingRerunTurnId: string | undefined;
   nextAllowedAt: number;
   lastManualAt: number;
   lastPeriodicAt: number;
@@ -78,6 +94,21 @@ interface AgentSummarySlot {
   // 原因：记录最近一次已观测的时间线尾部签名与周期核查互斥标志；业务背景：长回合无 turn.after 时靠尾部签名推进活动水位；影响范围：maybeRunPeriodic。
   lastTimelineSignature: string | null;
   periodicChecking: boolean;
+  // 原因：以有界 FIFO 集合记录已完成结束摘要的 turnId 并兼容保留最近一条引用，同时支持无 turnId 退化节流防抖；业务背景：闭合 CR P1-4 跨回合乱序重投旧 turnId；影响范围：handleTurnEnded 与 cancelAgentSummary。
+  completedTurnEndIds: Set<string>;
+  lastTurnEndSummaryTurnId: string | null;
+  scheduledTurnEndId: string | null;
+  lastNoTurnIdEndAt: number;
+}
+
+// 原因：定义全局并发队列按 agentId 合并占位项结构；业务背景：支持并发上限满时单 Agent 合并去重与 Promise  waiters 唤醒；影响范围：SessionSummarizer 队列调度。
+interface QueuedSummaryTask {
+  agentId: string;
+  paseo: AutoSteerPaseoLike;
+  trigger: SummaryTriggerKind;
+  endedTurnId?: string;
+  enqueuedAtGen: number;
+  waiters: Array<(summary: SessionSummaryDto | null) => void>;
 }
 
 export interface SessionSummarizerOptions {
@@ -88,6 +119,8 @@ export interface SessionSummarizerOptions {
   killGraceMs?: number;
   turnDebounceMs?: number;
   manualThrottleMs?: number;
+  // 原因：允许构造选项覆盖宿主级全局最大并发摘要数，便于单测验证上限与排队；业务背景：P1-4 并发上限控制；影响范围：SessionSummarizer。
+  maxConcurrentRuns?: number;
   grokHomeDir?: string;
   piCommand?: string;
   grokCommand?: string;
@@ -298,6 +331,8 @@ export class SessionSummarizer {
   private readonly killGraceMs: number;
   private readonly turnDebounceMs: number;
   private readonly manualThrottleMs: number;
+  // 原因：维护宿主级全局并发上限、当前活动运行数与按 agentId 合并的 FIFO 队列；业务背景：闭合 P1-4 全局并发风暴；影响范围：SessionSummarizer。
+  private readonly maxConcurrentRuns: number;
   private readonly grokHomeDir: string;
   private readonly piCommand: string;
   private readonly grokCommand: string;
@@ -306,6 +341,8 @@ export class SessionSummarizer {
   private readonly setTimeoutFn: (fn: () => void, ms: number) => unknown;
   private readonly clearTimeoutFn: (handle: unknown) => void;
   private readonly slots = new Map<string, AgentSummarySlot>();
+  private readonly queuedTasks = new Map<string, QueuedSummaryTask>();
+  private activeRunCount = 0;
   private disposed = false;
 
   constructor(options: SessionSummarizerOptions = {}) {
@@ -316,6 +353,7 @@ export class SessionSummarizer {
     this.killGraceMs = options.killGraceMs ?? SUMMARY_KILL_GRACE_MS;
     this.turnDebounceMs = options.turnDebounceMs ?? SUMMARY_TURN_DEBOUNCE_MS;
     this.manualThrottleMs = options.manualThrottleMs ?? SUMMARY_MANUAL_THROTTLE_MS;
+    this.maxConcurrentRuns = Math.max(1, Math.floor(options.maxConcurrentRuns ?? SUMMARY_MAX_CONCURRENT_RUNS));
     this.grokHomeDir = options.grokHomeDir ?? (process.env.GROK_HOME?.trim() || path.join(os.homedir(), ".grok"));
     this.piCommand = options.piCommand ?? "pi";
     this.grokCommand = options.grokCommand ?? "grok";
@@ -336,6 +374,8 @@ export class SessionSummarizer {
         lastSummarizedSeq: 0,
         pendingRerun: false,
         pendingManualRerun: false,
+        pendingRerunTrigger: null,
+        pendingRerunTurnId: undefined,
         nextAllowedAt: 0,
         lastManualAt: 0,
         lastPeriodicAt: 0,
@@ -346,6 +386,10 @@ export class SessionSummarizer {
         rerunTimer: null,
         lastTimelineSignature: null,
         periodicChecking: false,
+        completedTurnEndIds: new Set<string>(),
+        lastTurnEndSummaryTurnId: null,
+        scheduledTurnEndId: null,
+        lastNoTurnIdEndAt: 0,
       };
       this.slots.set(agentId, slot);
     }
@@ -364,9 +408,25 @@ export class SessionSummarizer {
     return this.slots.get(agentId)?.summary ?? null;
   }
 
-  /** 查询当前是否存在运行中的摘要子进程。 */
+  /** 查询当前是否存在运行中或队列等待中的摘要任务。 */
+  // 原因：同时将运行中与全局队列等待中视为摘要在途状态；业务背景：保证 refresh-summary/get-hud-state 的 summaryRunning 在并发排队期间保持准确；影响范围：isRunning、server/rpc.ts。
   isRunning(agentId: string): boolean {
-    return Boolean(this.slots.get(agentId)?.running);
+    return Boolean(this.slots.get(agentId)?.running || this.queuedTasks.has(agentId));
+  }
+
+  /**
+   * 原因：暴露未归档摘要槽的 agentId 列表；
+   * 业务背景：在宿主未提供 agents.list() 时供 get-hud-state 汇总已跟踪子 Agent 摘要状态；
+   * 影响范围：server/rpc.ts。
+   */
+  getTrackedAgentIds(): string[] {
+    const ids: string[] = [];
+    for (const [agentId, slot] of this.slots.entries()) {
+      if (!slot.archived) {
+        ids.push(agentId);
+      }
+    }
+    return ids;
   }
 
   /** 设定指定主会话下一次允许延后重跑的最早时间戳（主要用于节流/测试注入）。 */
@@ -380,12 +440,14 @@ export class SessionSummarizer {
     const slot = this.getOrCreateSlot(agentId);
     return {
       running: slot.running,
+      queued: this.queuedTasks.has(agentId),
       runGeneration: slot.runGeneration,
       latestActivitySeq: slot.latestActivitySeq,
       sampledActivitySeq: slot.sampledActivitySeq,
       lastSummarizedSeq: slot.lastSummarizedSeq,
       pendingRerun: slot.pendingRerun,
       nextAllowedAt: slot.nextAllowedAt,
+      lastTurnEndSummaryTurnId: slot.lastTurnEndSummaryTurnId,
       summary: slot.summary,
     };
   }
@@ -399,62 +461,117 @@ export class SessionSummarizer {
     return this.scheduleSummary(paseo, agentId, options?.trigger ?? "manual", options?.endedTurnId);
   }
 
-  /** 在回合结束后注册 10s 防抖摘要触发，并绑定精确 `endedTurnId` 做回合隔离。 */
-  handleTurnEnded(paseo: AutoSteerPaseoLike, agentId: string, endedTurnId: string): void {
-    if (this.disposed || !endedTurnId) return;
+  // 原因：将已处理结束摘要的 turnId 登记到每槽有界 FIFO 集合（上限 64 条，超限淘汰最早条目）；业务背景：CR P1-4 拦截不同回合间乱序重投旧 turnId；影响范围：handleTurnEnded。
+  private recordCompletedTurnEndId(slot: AgentSummarySlot, turnId: string): void {
+    if (slot.completedTurnEndIds.has(turnId)) {
+      slot.completedTurnEndIds.delete(turnId);
+    }
+    slot.completedTurnEndIds.add(turnId);
+    while (slot.completedTurnEndIds.size > SUMMARY_MAX_ENDED_TURN_IDS) {
+      const oldest = slot.completedTurnEndIds.values().next().value;
+      if (oldest === undefined) break;
+      slot.completedTurnEndIds.delete(oldest);
+    }
+    slot.lastTurnEndSummaryTurnId = turnId;
+  }
+
+  /** 在回合结束后注册 10s 防抖摘要触发，按 `(agentId, turnId)` 去重并在无 `turnId` 时退化节流防抖。 */
+  // 原因：按 (agentId, turnId) 去重同一回合及跨回合乱序重投 turn.after 触发，无 turnId 时退化使用节流窗口防抖；业务背景：闭合 CR P1-4 乱序重投旧 turnId 拉起外部 CLI 问题；影响范围：handleTurnEnded。
+  handleTurnEnded(paseo: AutoSteerPaseoLike, agentId: string, endedTurnId?: string | null): void {
+    if (this.disposed) return;
     const settings = this.getSettings();
     if (!settings.summaryEnabled) return;
 
     const slot = this.getOrCreateSlot(agentId);
     if (slot.archived) return;
+
+    const normalizedTurnId = typeof endedTurnId === "string" ? endedTurnId.trim() : "";
+    if (normalizedTurnId) {
+      // 原因：同一回合已在防抖待触发或属于该槽已处理过的结束回合集合时直接跳过；业务背景：避免乱序重投或重复 turn.after 覆盖新回合摘要；影响范围：handleTurnEnded。
+      if (
+        slot.scheduledTurnEndId === normalizedTurnId ||
+        slot.completedTurnEndIds.has(normalizedTurnId)
+      ) {
+        return;
+      }
+      if (slot.debounceTimer !== null) {
+        this.clearTimeoutFn(slot.debounceTimer);
+        slot.debounceTimer = null;
+      }
+      slot.scheduledTurnEndId = normalizedTurnId;
+      const scheduledGen = slot.runGeneration;
+      slot.debounceTimer = this.setTimeoutFn(() => {
+        slot.debounceTimer = null;
+        if (slot.scheduledTurnEndId === normalizedTurnId) {
+          slot.scheduledTurnEndId = null;
+        }
+        if (this.disposed || slot.archived || slot.runGeneration !== scheduledGen) return;
+        if (slot.completedTurnEndIds.has(normalizedTurnId)) return;
+        this.recordCompletedTurnEndId(slot, normalizedTurnId);
+        void this.scheduleSummary(paseo, agentId, "turn_after", normalizedTurnId);
+      }, this.turnDebounceMs);
+      return;
+    }
+
+    // 原因：缺少 turnId 时退化采用 manualThrottleMs 节流窗口 + turnDebounceMs 防抖；业务背景：兼容不传 turnId 的结束事件并防止高频重复拉起；影响范围：handleTurnEnded。
+    const nowMs = this.now();
+    if (slot.lastNoTurnIdEndAt > 0 && nowMs - slot.lastNoTurnIdEndAt < this.manualThrottleMs) {
+      return;
+    }
     if (slot.debounceTimer !== null) {
       this.clearTimeoutFn(slot.debounceTimer);
       slot.debounceTimer = null;
     }
+    slot.scheduledTurnEndId = null;
     const scheduledGen = slot.runGeneration;
     slot.debounceTimer = this.setTimeoutFn(() => {
       slot.debounceTimer = null;
       if (this.disposed || slot.archived || slot.runGeneration !== scheduledGen) return;
-      void this.scheduleSummary(paseo, agentId, "turn_after", endedTurnId);
+      const fireNow = this.now();
+      if (slot.lastNoTurnIdEndAt > 0 && fireNow - slot.lastNoTurnIdEndAt < this.manualThrottleMs) {
+        return;
+      }
+      slot.lastNoTurnIdEndAt = fireNow;
+      void this.scheduleSummary(paseo, agentId, "turn_after");
     }, this.turnDebounceMs);
   }
 
-  /** 按周期设置评估是否触发后台周期摘要；长回合无新 Hook 时按时间线尾部签名推进水位。 */
+  /** 按周期设置评估是否触发后台周期摘要；即使存在待消费活动也必须核验 `status === "running"`。 */
   async maybeRunPeriodic(paseo: AutoSteerPaseoLike, agentId: string): Promise<void> {
     if (this.disposed) return;
     const settings = this.getSettings();
     if (!settings.summaryEnabled) return;
     const slot = this.getOrCreateSlot(agentId);
-    if (slot.archived || slot.running || slot.periodicChecking) return;
+    if (slot.archived || slot.running || slot.periodicChecking || this.queuedTasks.has(agentId)) return;
     const intervalMs = settings.summaryIntervalSec * 1000;
     if (slot.lastPeriodicAt > 0 && this.now() - slot.lastPeriodicAt < intervalMs) {
       return;
     }
 
-    // 原因：长回合期间无 turn.after 触发时，巡检先拉取运行中主会话尾部签名；若签名变化则推进 noteActivity；业务背景：支撑长回合多周期刷新；影响范围：maybeRunPeriodic。
-    if (slot.latestActivitySeq <= slot.lastSummarizedSeq) {
-      slot.periodicChecking = true;
-      try {
-        const eligible = await assertEligibleMainAgent(paseo, agentId);
-        if (!eligible.ok || this.disposed || slot.archived || slot.running) return;
-        if (eligible.agent.status !== "running" && eligible.agent.status !== "initializing") {
-          return;
-        }
+    // 原因：无论是否已有待消费活动，周期摘要巡检都必须先核验准入资格与严格 running 状态，再按需拉取尾部签名；业务背景：防止带 pendingActivity 的 idle 子 Agent 在巡检中被拉起；影响范围：maybeRunPeriodic。
+    slot.periodicChecking = true;
+    try {
+      const eligible = await assertEligibleSummaryOrManualSteerAgent(paseo, agentId);
+      if (!eligible.ok || this.disposed || slot.archived || slot.running || this.queuedTasks.has(agentId)) return;
+      if (eligible.agent.status !== "running") {
+        return;
+      }
+      if (slot.latestActivitySeq <= slot.lastSummarizedSeq) {
         const page = await eligible.handle.timeline.refetch({
           direction: "tail",
           limit: 120,
           wholeTurns: true,
         });
-        if (this.disposed || slot.archived || slot.running) return;
+        if (this.disposed || slot.archived || slot.running || this.queuedTasks.has(agentId)) return;
         const nextSig = computeTimelineTailSignature(page.entries);
         if (!nextSig || nextSig === slot.lastTimelineSignature) {
           return;
         }
         slot.lastTimelineSignature = nextSig;
         this.noteActivity(agentId);
-      } finally {
-        slot.periodicChecking = false;
       }
+    } finally {
+      slot.periodicChecking = false;
     }
 
     if (slot.latestActivitySeq <= slot.lastSummarizedSeq) return;
@@ -463,7 +580,7 @@ export class SessionSummarizer {
   }
 
   /**
-   * 统一摘要调度入口：执行单槽互斥、水位采样、`turn_after` 严格按回合过滤、脱敏及子进程生命周期管理。
+   * 统一摘要调度入口：执行单槽互斥、全局并发排队合并、水位采样、`turn_after` 严格按回合过滤、脱敏及子进程生命周期管理。
    */
   async scheduleSummary(
     paseo: AutoSteerPaseoLike,
@@ -483,6 +600,11 @@ export class SessionSummarizer {
       if (trigger === "manual") {
         slot.pendingManualRerun = true;
       }
+      // 原因：记录运行中合并重跑的最高优先级触发原因与回合号；业务背景：防止运行期间新到的 turn_after/manual 重跑降级；影响范围：maybeSchedulePendingRerun。
+      if (!slot.pendingRerunTrigger || TRIGGER_PRIORITY[trigger] >= TRIGGER_PRIORITY[slot.pendingRerunTrigger]) {
+        slot.pendingRerunTrigger = trigger;
+        slot.pendingRerunTurnId = trigger === "turn_after" ? endedTurnId : undefined;
+      }
       return slot.summary;
     }
 
@@ -490,17 +612,75 @@ export class SessionSummarizer {
       return slot.summary;
     }
 
-    // 原因：在任何 await 前同步占位 running 与 sampledActivitySeq；业务背景：彻底消除异步 refetch 期间的双重并发 spawn；影响范围：单槽互斥。
+    // 原因：全局并发已满或当前 agentId 已在队列中时，按 agentId 合并占位并保留最高优先级触发原因；业务背景：满足 P1-4 小型宿主全局并发上限与去重排队；影响范围：scheduleSummary、drainQueue。
+    if (this.activeRunCount >= this.maxConcurrentRuns || this.queuedTasks.has(agentId)) {
+      return this.enqueueOrMergeTask(paseo, agentId, slot, trigger, endedTurnId);
+    }
+
+    return this.startSlotExecution(paseo, agentId, trigger, endedTurnId);
+  }
+
+  // 原因：将并发满时的同 agentId 请求合并为单个队列占位并升级触发优先级；业务背景：避免多源触发重复排队；影响范围：enqueueOrMergeTask。
+  private enqueueOrMergeTask(
+    paseo: AutoSteerPaseoLike,
+    agentId: string,
+    slot: AgentSummarySlot,
+    trigger: SummaryTriggerKind,
+    endedTurnId?: string,
+  ): Promise<SessionSummaryDto | null> {
+    return new Promise<SessionSummaryDto | null>((resolve) => {
+      const existing = this.queuedTasks.get(agentId);
+      if (existing) {
+        existing.paseo = paseo;
+        existing.enqueuedAtGen = slot.runGeneration;
+        if (TRIGGER_PRIORITY[trigger] > TRIGGER_PRIORITY[existing.trigger]) {
+          existing.trigger = trigger;
+          existing.endedTurnId = trigger === "turn_after" ? endedTurnId : undefined;
+        } else if (trigger === "turn_after" && existing.trigger === "turn_after") {
+          existing.endedTurnId = endedTurnId;
+        }
+        existing.waiters.push(resolve);
+        return;
+      }
+
+      this.queuedTasks.set(agentId, {
+        agentId,
+        paseo,
+        trigger,
+        endedTurnId: trigger === "turn_after" ? endedTurnId : undefined,
+        enqueuedAtGen: slot.runGeneration,
+        waiters: [resolve],
+      });
+    });
+  }
+
+  // 原因：占用全局并发槽与单槽互斥后实际执行准入复核、时间线抓取与 Runner 调用，并在 finally 释放计数并出队下一项；业务背景：P1-4 并发控制核心状态机；影响范围：SessionSummarizer。
+  private async startSlotExecution(
+    paseo: AutoSteerPaseoLike,
+    agentId: string,
+    trigger: SummaryTriggerKind,
+    endedTurnId?: string,
+  ): Promise<SessionSummaryDto | null> {
+    const slot = this.getOrCreateSlot(agentId);
+    // 原因：在任何 await 前同步递增全局运行计数并占位 running 与 sampledActivitySeq；业务背景：消除并发上限穿透与异步 refetch 期间双重并发 spawn；影响范围：全局并发上限与单槽互斥。
+    this.activeRunCount += 1;
     slot.running = true;
     slot.pendingRerun = false;
     slot.pendingManualRerun = false;
+    slot.pendingRerunTrigger = null;
+    slot.pendingRerunTurnId = undefined;
     const capturedGen = slot.runGeneration;
     const sampledSeq = slot.latestActivitySeq;
     slot.sampledActivitySeq = sampledSeq;
 
     try {
-      const eligible = await assertEligibleMainAgent(paseo, agentId);
+      // 原因：周期/回合结束/手动摘要统一改用主子统一准入校验；业务背景：放行合格子 Agent 并拒绝不合格目标；影响范围：startSlotExecution。
+      const eligible = await assertEligibleSummaryOrManualSteerAgent(paseo, agentId);
       if (!eligible.ok || this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
+        return slot.summary;
+      }
+      // 原因：周期摘要在 refresh 后再次确认仍为 running，若已非 running 则跳过启动 Runner；业务背景：闭合 P1-4 排队或异步间隙状态过期漏洞；影响范围：periodic 摘要守卫。
+      if (trigger === "periodic" && eligible.agent.status !== "running") {
         return slot.summary;
       }
 
@@ -510,16 +690,24 @@ export class SessionSummarizer {
         wholeTurns: true,
       });
 
-      if (this.disposed || slot.archived || slot.runGeneration !== capturedGen || !this.getSettings().summaryEnabled) {
+      const latestSettings = this.getSettings();
+      if (this.disposed || slot.archived || slot.runGeneration !== capturedGen || !latestSettings.summaryEnabled) {
         return slot.summary;
       }
+      if (trigger === "periodic") {
+        // 原因：时间线拉取完毕准备启动 Runner 前再读取当前快照确认仍为 running；业务背景：进一步收窄异步窗口；影响范围：periodic 摘要守卫。
+        const currentSnap = eligible.handle.current();
+        if (currentSnap && currentSnap.status !== "running") {
+          return slot.summary;
+        }
+      }
 
-      // 原因：turn.after 触发必须严格过滤 entry.turnId === endedTurnId，过滤为空直接放弃；业务背景：闭合 A/B 回合混染漏洞；影响范围：turn_after 摘要。
+      // 原因：turn.after 携带 endedTurnId 时严格过滤 entry.turnId === endedTurnId，过滤为空直接放弃；无 endedTurnId 时保留尾部窗口；业务背景：闭合 A/B 回合混染同时兼容无 turnId 防抖；影响范围：turn_after 摘要。
       const selectedEntries =
-        trigger === "turn_after"
+        trigger === "turn_after" && endedTurnId
           ? page.entries.filter((entry) => entry.turnId === endedTurnId)
           : page.entries;
-      if (trigger === "turn_after" && selectedEntries.length === 0) {
+      if (trigger === "turn_after" && endedTurnId && selectedEntries.length === 0) {
         return slot.summary;
       }
 
@@ -533,8 +721,8 @@ export class SessionSummarizer {
         return slot.summary;
       }
 
-      const runner = settings.summaryRunner;
-      const model = resolveEffectiveSummaryModel(runner, settings.summaryModel);
+      const runner = latestSettings.summaryRunner;
+      const model = resolveEffectiveSummaryModel(runner, latestSettings.summaryModel);
       const nextSummary = await this.executeRunner(slot, capturedGen, runner, model, sanitizedPrompt);
 
       if (
@@ -559,7 +747,54 @@ export class SessionSummarizer {
     } finally {
       slot.running = false;
       slot.activeChild = null;
+      this.activeRunCount = Math.max(0, this.activeRunCount - 1);
       this.maybeSchedulePendingRerun(paseo, agentId, slot);
+      this.drainQueue();
+    }
+  }
+
+  // 原因：在任意任务结束释放并发槽后按 FIFO 顺序出队并同步占位启动下一个排队摘要；业务背景：保障排队任务自动消费且永不突破 maxConcurrentRuns；影响范围：drainQueue。
+  private drainQueue(): void {
+    if (this.disposed) return;
+    while (this.activeRunCount < this.maxConcurrentRuns && this.queuedTasks.size > 0) {
+      const nextEntry = this.queuedTasks.entries().next();
+      if (nextEntry.done) break;
+      const [nextAgentId, task] = nextEntry.value;
+      this.queuedTasks.delete(nextAgentId);
+
+      const slot = this.getOrCreateSlot(nextAgentId);
+      if (
+        slot.archived ||
+        slot.running ||
+        slot.runGeneration !== task.enqueuedAtGen ||
+        !this.getSettings().summaryEnabled
+      ) {
+        for (const resolve of task.waiters) {
+          resolve(slot.summary);
+        }
+        continue;
+      }
+
+      if (task.trigger === "periodic" && slot.summary !== null && slot.latestActivitySeq <= slot.lastSummarizedSeq) {
+        for (const resolve of task.waiters) {
+          resolve(slot.summary);
+        }
+        continue;
+      }
+
+      const promise = this.startSlotExecution(task.paseo, nextAgentId, task.trigger, task.endedTurnId);
+      void promise.then(
+        (summary) => {
+          for (const resolve of task.waiters) {
+            resolve(summary);
+          }
+        },
+        () => {
+          for (const resolve of task.waiters) {
+            resolve(slot.summary);
+          }
+        },
+      );
     }
   }
 
@@ -574,19 +809,26 @@ export class SessionSummarizer {
     if (!hasUnconsumed) {
       slot.pendingRerun = false;
       slot.pendingManualRerun = false;
+      slot.pendingRerunTrigger = null;
+      slot.pendingRerunTurnId = undefined;
       return;
     }
 
-    // 原因：保留 pendingManualRerun 触发来源语义并在放锁后按 "manual"（零增量亦执行 1 次）或 "periodic" 调度；业务背景：避免运行中手动刷新在零增量时被 periodic 分支静默跳过；影响范围：maybeSchedulePendingRerun。
-    const rerunTrigger: SummaryTriggerKind = slot.pendingManualRerun ? "manual" : "periodic";
+    // 原因：保留 pendingManualRerun/pendingRerunTrigger 触发来源语义并在放锁后按对应原因重跑；业务背景：避免运行中手动或回合结束刷新丢失语义；影响范围：maybeSchedulePendingRerun。
+    const rerunTrigger: SummaryTriggerKind = slot.pendingManualRerun
+      ? "manual"
+      : (slot.pendingRerunTrigger ?? "periodic");
+    const rerunTurnId = rerunTrigger === "turn_after" ? slot.pendingRerunTurnId : undefined;
     slot.pendingRerun = false;
     slot.pendingManualRerun = false;
+    slot.pendingRerunTrigger = null;
+    slot.pendingRerunTurnId = undefined;
     const scheduledGen = slot.runGeneration;
     const delay = Math.max(0, slot.nextAllowedAt - this.now());
     slot.rerunTimer = this.setTimeoutFn(() => {
       slot.rerunTimer = null;
       if (this.disposed || slot.archived || slot.runGeneration !== scheduledGen) return;
-      void this.scheduleSummary(paseo, agentId, rerunTrigger);
+      void this.scheduleSummary(paseo, agentId, rerunTrigger, rerunTurnId);
     }, delay);
   }
 
@@ -771,7 +1013,8 @@ export class SessionSummarizer {
     agentId: string,
     autoSteer: AutoSteerController,
   ): Promise<RefreshSummaryOutput> {
-    const eligible = await assertEligibleMainAgent(paseo, agentId);
+    // 原因：refresh-summary RPC 放行合格主会话与直属子 Agent；业务背景：支持前端触发子 Agent 进度摘要刷新；影响范围：handleRefreshSummaryRpc。
+    const eligible = await assertEligibleSummaryOrManualSteerAgent(paseo, agentId);
     if (!eligible.ok) {
       return {
         ok: false,
@@ -787,7 +1030,8 @@ export class SessionSummarizer {
     const buildState = async () => ({
       agentId,
       summary: slot.summary,
-      summaryRunning: slot.running,
+      // 原因：改用 isRunning(agentId) 统一反映在跑与排队态；业务背景：并发满排队时仍向前端准确返回 summaryRunning=true；影响范围：handleRefreshSummaryRpc。
+      summaryRunning: this.isRunning(agentId),
       autoSteer: await autoSteer.getAutoSteerInfo(agentId, activeTurnId),
     });
 
@@ -812,9 +1056,20 @@ export class SessionSummarizer {
       };
     }
 
-    if (slot.running) {
-      slot.pendingRerun = true;
-      slot.pendingManualRerun = true;
+    if (slot.running || this.queuedTasks.has(agentId)) {
+      if (slot.running) {
+        slot.pendingRerun = true;
+        slot.pendingManualRerun = true;
+        slot.pendingRerunTrigger = "manual";
+        slot.pendingRerunTurnId = undefined;
+      } else {
+        // 原因：仅在全局队列排队时原地将触发原因升级为 manual；业务背景：避免重复排队并保证出队后按手动刷新执行；影响范围：handleRefreshSummaryRpc。
+        const queued = this.queuedTasks.get(agentId);
+        if (queued) {
+          queued.trigger = "manual";
+          queued.endedTurnId = undefined;
+        }
+      }
       return {
         ok: false,
         code: "ALREADY_RUNNING",
@@ -857,8 +1112,22 @@ export class SessionSummarizer {
     slot.runGeneration += 1;
     slot.pendingRerun = false;
     slot.pendingManualRerun = false;
+    slot.pendingRerunTrigger = null;
+    slot.pendingRerunTurnId = undefined;
+    slot.scheduledTurnEndId = null;
+    // 原因：取消或归档清理槽位时同步清空已处理 turnId 去重集合；业务背景：避免设置重置或归档后残留旧回合去重记录；影响范围：cancelAgentSummary。
+    slot.completedTurnEndIds.clear();
+    slot.lastTurnEndSummaryTurnId = null;
     if (options?.archived) {
       slot.archived = true;
+    }
+    const queued = this.queuedTasks.get(agentId);
+    if (queued) {
+      // 原因：取消或归档会话时立即移除全局队列占位并唤醒等待者；业务背景：防止已取消任务滞留队列或泄漏 Promise；影响范围：cancelAgentSummary。
+      this.queuedTasks.delete(agentId);
+      for (const resolve of queued.waiters) {
+        resolve(slot.summary);
+      }
     }
     if (slot.debounceTimer !== null) {
       this.clearTimeoutFn(slot.debounceTimer);
@@ -873,12 +1142,20 @@ export class SessionSummarizer {
     }
   }
 
-  /** 插件卸载时彻底释放全部定时器与在途子进程。 */
+  /** 插件卸载时彻底释放全部定时器、队列占位与在途子进程。 */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     for (const agentId of this.slots.keys()) {
       this.cancelAgentSummary(agentId);
+    }
+    // 原因：兜底清空残留全局队列占位并唤醒等待者；业务背景：确保插件卸载后无悬空 Promise；影响范围：dispose。
+    for (const [agentId, queued] of this.queuedTasks.entries()) {
+      this.queuedTasks.delete(agentId);
+      const summary = this.slots.get(agentId)?.summary ?? null;
+      for (const resolve of queued.waiters) {
+        resolve(summary);
+      }
     }
   }
 }

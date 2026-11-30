@@ -1,11 +1,14 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
 import {
+  buildActiveTurnEvaluationEntries,
   evaluateSessionHud,
   sanitizeHudLine,
   type HudTimelineInputItem,
   type SessionHudEvaluation,
 } from "../shared/hud-rules";
+// 原因：复用 ui-state 的主+子告警聚合逻辑，保证顶栏计数与主折叠策略口径完全一致；业务背景：阶段 B2 子 Agent 告警汇总；影响范围：client/web.ts。
+import { aggregateDockAlertState } from "./ui-state";
 import type { SessionHudRemoteState } from "../shared/rpc";
 import {
   canArchiveSubagent,
@@ -548,6 +551,67 @@ const DOCK_STYLES_CSS = `
       opacity: 0.55;
       cursor: default;
     }
+    /* 原因：为子 Agent 行内告警徽标、摘要行、操作区与行内 Steer 按钮补充样式并复用 --sd-* 主题变量；业务背景：阶段 B2 子任务行内监工；影响范围：client/web.ts。 */
+    [${DOCK_HOST_ATTR}] .sd-row-alert-badge {
+      flex: 0 1 auto;
+      max-width: 180px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--sd-warning) 14%, transparent);
+      color: var(--sd-warning);
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1.35;
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-alert-badge-high {
+      background: color-mix(in srgb, var(--sd-danger) 14%, transparent);
+      color: var(--sd-danger);
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-summary {
+      padding-left: 14px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--sd-fg-muted);
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-summary-blocked {
+      color: var(--sd-danger);
+      font-weight: 500;
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-steer-btn {
+      appearance: none;
+      -webkit-appearance: none;
+      border: 1px solid color-mix(in srgb, var(--sd-warning) 45%, var(--sd-border));
+      background: var(--sd-surface0);
+      color: var(--sd-warning);
+      font-size: 10.5px;
+      font-weight: 500;
+      line-height: 1;
+      padding: 4px 7px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-steer-btn:hover:not(:disabled) {
+      background: var(--sd-surface2);
+      border-color: var(--sd-warning);
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-steer-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
 `;
 
 function ensureStyles(): void {
@@ -762,6 +826,15 @@ function getToneColor(tone: ReturnType<typeof getSubagentStatusMeta>["tone"]): s
   }
 }
 
+// 原因：定义单条子 Agent 的轻量 HUD 状态切片，兼容完整 SubagentMonitorSnapshot 与单测夹具，并直接对齐 DockAlertSubagentEntry；业务背景：阶段 B2 子任务行内告警与手动 Steer；影响范围：DockHudViewModel。
+export interface DockSubagentHudState {
+  readonly activeTurnId?: string | null;
+  readonly evaluation: SessionHudEvaluation | null;
+  readonly evaluationError?: string | null;
+  readonly steerPending?: boolean;
+  readonly steerError?: string | null;
+}
+
 // 原因：向后兼容扩展单卡片 HUD 视图模型，所有新增字段设为 optional 以保证原调用方与既有 1035 行单测零破坏；业务背景：CONTRACT-SD001-04；影响范围：web.ts。
 export interface DockHudViewModel {
   readonly evaluation?: SessionHudEvaluation | null;
@@ -774,6 +847,8 @@ export interface DockHudViewModel {
   readonly summaryRefreshPending?: boolean;
   readonly summaryRefreshError?: string | null;
   readonly timelineItems?: readonly HudTimelineInputItem[];
+  // 原因：透传各直属子 Agent 的规则评估与 Steer 状态以支撑主卡片汇总和行内交互；业务背景：阶段 B2；影响范围：DockHudViewModel。
+  readonly subagentEvaluations?: Readonly<Record<string, DockSubagentHudState | undefined>> | null;
 }
 
 export interface SyncSubagentDockOptions {
@@ -786,10 +861,40 @@ export interface SyncSubagentDockOptions {
   readonly theme: PluginTheme;
   readonly hud?: DockHudViewModel | null;
   readonly onSteer?: (issueKey?: string) => void | Promise<void>;
+  // 原因：新增子 Agent 行内手动 Steer 回调，供运行中且有告警的子行触发定点纠偏；业务背景：阶段 B2；影响范围：SyncSubagentDockOptions。
+  readonly onSteerSubagent?: (subagent: SubagentSnapshotLike, issueKey?: string) => void | Promise<void>;
   readonly onRefreshSummary?: () => void | Promise<void>;
   readonly onToggleCollapse: () => void;
   readonly onSelectSubagent: (subagent: SubagentSnapshotLike) => void;
   readonly onArchiveSubagent: (subagent: SubagentSnapshotLike) => Promise<void>;
+}
+
+// 原因：优先选取高危可纠偏告警键并回退首条 liveIssue，确保主顶栏与子行按钮精准传递可控告警键；业务背景：CR P1-2；影响范围：.sd-steer-btn 与 .sd-row-steer-btn。
+function pickPreferredSteerIssueKey(evaluation: SessionHudEvaluation | null | undefined): string | undefined {
+  if (!evaluation) return undefined;
+  return evaluation.activeHighIssues[0]?.key ?? evaluation.liveIssues[0]?.key;
+}
+
+// 原因：抽取主顶栏与子 Agent 行共用的手动 Steer 按钮构造器，显式传入已窄化的 DomDocument 并统一阻止冒泡；业务背景：消除重复按钮绑定代码并满足严格 null 检查；影响范围：syncSubagentDock。
+function createSteerButton(
+  doc: DomDocument,
+  className: string,
+  pending: boolean,
+  activeTurnId: string | null | undefined,
+  onTrigger: () => void,
+): DomElement {
+  const btn = doc.createElement("button");
+  btn.type = "button";
+  btn.className = className;
+  btn.disabled = pending || !activeTurnId;
+  btn.textContent = pending ? "纠偏中..." : "纠偏 Steer";
+  btn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    event.preventDefault();
+    if (btn.disabled) return;
+    onTrigger();
+  });
+  return btn;
 }
 
 function clearPendingMountFrame(parentAgentId?: string): void {
@@ -1082,6 +1187,8 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     steerError: string | null;
     summaryRefreshPending: boolean;
     summaryRefreshError: string | null;
+    // 原因：将子 Agent 评估映射纳入 hudResolved 并受 try-catch 保护，防止异常 getter 影响 .sd-list；业务背景：阶段 B2；影响范围：hudResolved。
+    subagentEvaluations: Readonly<Record<string, DockSubagentHudState | undefined>> | null;
   } = {
     degraded: false,
     evaluation: null,
@@ -1092,6 +1199,7 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     steerError: null,
     summaryRefreshPending: false,
     summaryRefreshError: null,
+    subagentEvaluations: null,
   };
 
   if (hasHudMode) {
@@ -1100,8 +1208,9 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
       const activeTurnId = hud.activeTurnId ?? null;
       let evaluation = hud.evaluation ?? null;
       if (!evaluation && hud.timelineItems && !hud.evaluationError) {
+        // 原因：兜底基于 timelineItems 评估时同步裁剪至与服务端一致的活跃回合取证窗口（保留跨回合最新 todo）；业务背景：CR P1-2 残留收口；影响范围：web.ts。
         evaluation = evaluateSessionHud({
-          items: hud.timelineItems,
+          items: buildActiveTurnEvaluationEntries(hud.timelineItems, activeTurnId),
           agentStatus: hud.mainAgentStatus,
           activeSubagents: options.subagents,
           activeTurnId,
@@ -1117,6 +1226,7 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
         steerError: hud.steerError ?? null,
         summaryRefreshPending: Boolean(hud.summaryRefreshPending),
         summaryRefreshError: hud.summaryRefreshError ?? null,
+        subagentEvaluations: hud.subagentEvaluations ?? null,
       };
     } catch {
       console.warn("[session-dock] HUD 数据解析降级");
@@ -1124,13 +1234,23 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
         ...hudResolved,
         degraded: true,
         evaluation: null,
+        subagentEvaluations: null,
       };
     }
   }
 
   const evalData = hudResolved.evaluation;
-  const activeHighIssues = evalData?.activeHighIssues ?? [];
   const liveIssues = evalData?.liveIssues ?? [];
+  // 原因：聚合主会话与全部直属子 Agent 告警状态，驱动顶栏红/黄点色、告警计数徽标与 HUD 子任务汇总行；业务背景：阶段 B2 主卡片统一汇总子任务异常；影响范围：.sd-header 与 .sd-hud-section。
+  const alertSummary = aggregateDockAlertState({
+    mainEvaluation: evalData,
+    subagents: options.subagents,
+    subagentEvaluations: hudResolved.subagentEvaluations,
+  });
+  const totalHighIssues = alertSummary.activeHighIssues;
+  const hasSubagentBlocked = options.subagents.some((sub) =>
+    Boolean(hudResolved.remoteState?.subagentSummaries?.[sub.id]?.summary?.blocked),
+  );
   const remoteAutoSteer = hudResolved.remoteState?.autoSteer ?? null;
   // 原因：仅当前活跃回合的 autoSteer 计数才允许显示「已自动纠偏 N/2」徽标；业务背景：旧回合隔离；影响范围：顶栏徽标。
   const matchingAutoSteer =
@@ -1149,10 +1269,11 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
 
   const headerDotEl = document.createElement("span");
   headerDotEl.className = "sd-header-dot";
+  // 原因：顶栏状态灯同时感知主+子高危告警与阻塞摘要，确保子任务阻塞/异常也能反映到主卡片头；业务背景：阶段 B2；影响范围：.sd-header-dot。
   const headerDotColor =
-    activeHighIssues.length > 0 || hudResolved.mainAgentStatus === "error"
+    totalHighIssues.length > 0 || hudResolved.mainAgentStatus === "error"
       ? "var(--sd-danger)"
-      : evalData?.hasActiveAlert || Boolean(hudResolved.remoteState?.summary?.blocked)
+      : alertSummary.hasActiveAlert || Boolean(hudResolved.remoteState?.summary?.blocked) || hasSubagentBlocked
         ? "var(--sd-warning)"
         : activeCount > 0 ||
             hudResolved.mainAgentStatus === "running" ||
@@ -1180,10 +1301,11 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     headerTitleEl.appendChild(countBadgeEl);
   }
 
-  if (activeHighIssues.length > 0) {
+  // 原因：顶栏 .sd-alert-badge 汇总主+子高危告警数（仅主会话无告警时仍可显示子任务汇总计数）；业务背景：TC-SD001-21；影响范围：.sd-alert-badge。
+  if (totalHighIssues.length > 0) {
     const alertBadgeEl = document.createElement("span");
     alertBadgeEl.className = "sd-alert-badge";
-    alertBadgeEl.textContent = `${activeHighIssues.length} 告警`;
+    alertBadgeEl.textContent = `${totalHighIssues.length} 告警`;
     headerTitleEl.appendChild(alertBadgeEl);
   }
 
@@ -1199,21 +1321,14 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
   const headerActionsEl = document.createElement("div");
   headerActionsEl.className = "sd-header-actions";
 
-  // 原因：有活跃告警且提供 onSteer 时渲染手动纠偏按钮，点击走唯一 RPC 通道；业务背景：CONTRACT-SD001-03；影响范围：顶栏按钮。
-  if (hasHudMode && liveIssues.length > 0 && options.onSteer) {
-    const steerBtn = document.createElement("button");
-    steerBtn.type = "button";
-    steerBtn.className = "sd-steer-btn";
-    steerBtn.disabled = hudResolved.steerPending || !hudResolved.activeTurnId;
-    steerBtn.textContent = hudResolved.steerPending ? "纠偏中..." : "纠偏 Steer";
-    const topIssueKey = liveIssues[0]?.key;
-    steerBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      event.preventDefault();
-      if (steerBtn.disabled) return;
-      void options.onSteer?.(topIssueKey);
-    });
-    headerActionsEl.appendChild(steerBtn);
+  // 原因：仅当存在可被服务端复核的 liveIssues 且提供 onSteer 时渲染手动纠偏按钮，并优先传递高危 issueKey；业务背景：CONTRACT-SD001-03 与 CR P1-2；影响范围：顶栏按钮。
+  const topIssueKey = pickPreferredSteerIssueKey(evalData);
+  if (hasHudMode && liveIssues.length > 0 && topIssueKey && options.onSteer) {
+    headerActionsEl.appendChild(
+      createSteerButton(document, "sd-steer-btn", hudResolved.steerPending, hudResolved.activeTurnId, () => {
+        void options.onSteer?.(topIssueKey);
+      }),
+    );
   }
 
   if (hasHudMode && options.onRefreshSummary) {
@@ -1283,6 +1398,15 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
           lineEl.className = "sd-hud-line";
           lineEl.textContent = statusParts.join(" · ");
           hudSectionEl.appendChild(lineEl);
+          shouldAppendHud = true;
+        }
+
+        // 原因：在主 HUD 中段汇总存在异常的子 Agent 数量与告警总数，便于展开卡片时一眼全局定位；业务背景：TC-SD001-21；影响范围：.sd-hud-section。
+        if (alertSummary.subAlertAgentCount > 0) {
+          const subSummaryAlertEl = document.createElement("div");
+          subSummaryAlertEl.className = "sd-hud-line";
+          subSummaryAlertEl.textContent = `子 Agent 告警: ${alertSummary.subAlertAgentCount} 个子任务共 ${alertSummary.subAlertCount} 条告警`;
+          hudSectionEl.appendChild(subSummaryAlertEl);
           shouldAppendHud = true;
         }
 
@@ -1372,6 +1496,14 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
       const tokenDetails = getSubagentTokenDetails(child.lastUsage, child.provider);
       const fallbackCtx = !tokenDetails.fullText ? formatContextTokens(child.lastUsage) : "";
       const tokenTooltip = tokenDetails.fullText || (fallbackCtx ? `ctx ${fallbackCtx}` : "");
+      // 原因：读取当前子 Agent 评估与聚合小模型摘要，用于行内告警徽标、摘要展示及 Steer 门控（子行不渲染自动纠偏徽标）；业务背景：TC-SD001-21；影响范围：.sd-row。
+      const subHud = hudResolved.subagentEvaluations?.[child.id] ?? null;
+      const subEval = subHud?.evaluation ?? null;
+      const subIssues = subEval?.liveIssues ?? [];
+      const subAlertCount = subIssues.length + (subEval?.testStatus?.status === "failed" ? 1 : 0);
+      const subHasAlert = Boolean(subEval?.hasActiveAlert) || subAlertCount > 0;
+      const subSummaryState = hudResolved.remoteState?.subagentSummaries?.[child.id] ?? null;
+
       rowEl.title = `${title} · ${statusText} · ${modelWithThinking}${tokenTooltip ? ` · ${tokenTooltip}` : ""}`;
       rowEl.addEventListener("click", () => {
         options.onSelectSubagent(child);
@@ -1393,6 +1525,18 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
       titleEl.className = "sd-title";
       titleEl.textContent = title;
       rowTopEl.appendChild(titleEl);
+
+      // 原因：子任务存在告警时在标题行渲染行内告警徽标，高危用 danger 配色、其余用 warning 配色；业务背景：TC-SD001-21；影响范围：.sd-row-alert-badge。
+      if (subHasAlert) {
+        const rowAlertEl = document.createElement("span");
+        rowAlertEl.className =
+          (subEval?.activeHighIssues.length ?? 0) > 0
+            ? "sd-row-alert-badge sd-row-alert-badge-high"
+            : "sd-row-alert-badge";
+        const leadIssue = subIssues[0]?.text ?? subEval?.testStatus?.text ?? "告警";
+        rowAlertEl.textContent = subAlertCount > 1 ? `${subAlertCount} 告警 · ${leadIssue}` : leadIssue;
+        rowTopEl.appendChild(rowAlertEl);
+      }
 
       const statusEl = document.createElement("span");
       statusEl.className = `sd-status sd-status-${statusMeta.tone}`;
@@ -1441,24 +1585,83 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
         metaEl.appendChild(tokensEl);
       }
       rowMainEl.appendChild(metaEl);
+
+      // 原因：从远端聚合 subagentSummaries 读取子任务小模型摘要并在 .sd-row-summary 中展示阻塞/进展/目标；业务背景：TC-SD001-21；影响范围：.sd-row-summary。
+      if (subSummaryState) {
+        const subSummary = subSummaryState.summary;
+        if (subSummary) {
+          const summaryBits: string[] = [];
+          if (subSummary.blocked) summaryBits.push(`⛔ ${subSummary.blocked}`);
+          if (subSummary.progressCurrent) summaryBits.push(subSummary.progressCurrent);
+          else if (subSummary.progressDone) summaryBits.push(subSummary.progressDone);
+          else if (subSummary.goal) summaryBits.push(subSummary.goal);
+          if (subSummary.reviewFindings.length > 0) {
+            const firstFinding = subSummary.reviewFindings[0]!;
+            summaryBits.push(`⚖AI ${firstFinding.fixed ? "✓" : "!"}${firstFinding.issue}`);
+          }
+          if (summaryBits.length > 0) {
+            const rowSummaryEl = document.createElement("div");
+            rowSummaryEl.className = subSummary.blocked
+              ? "sd-row-summary sd-row-summary-blocked"
+              : "sd-row-summary";
+            rowSummaryEl.textContent = summaryBits.join(" · ");
+            rowMainEl.appendChild(rowSummaryEl);
+          }
+        } else if (subSummaryState.summaryRunning) {
+          const rowSummaryEl = document.createElement("div");
+          rowSummaryEl.className = "sd-row-summary";
+          rowSummaryEl.textContent = "摘要生成中...";
+          rowMainEl.appendChild(rowSummaryEl);
+        }
+      }
+
       rowEl.appendChild(rowMainEl);
 
-      if (canArchiveSubagent(child)) {
-        const archiveBtn = document.createElement("button");
-        archiveBtn.type = "button";
-        archiveBtn.className = "sd-archive-btn";
-        const isArchiving = options.archivingIds.has(child.id);
-        archiveBtn.disabled = isArchiving;
-        archiveBtn.textContent = isArchiving ? "归档中" : "归档";
-        archiveBtn.addEventListener("click", (event) => {
-          event.stopPropagation();
-          event.preventDefault();
-          if (archiveBtn.disabled) return;
-          archiveBtn.disabled = true;
-          archiveBtn.textContent = "归档中";
-          void options.onArchiveSubagent(child);
-        });
-        rowEl.appendChild(archiveBtn);
+      // 原因：仅当子 Agent 处于 running、存在可被服务端复核的 liveIssues 且提供 onSteerSubagent 时渲染行内 Steer 按钮，并与归档按钮统一放在 .sd-row-actions；业务背景：CR P1-2 单纯 testStatus=failed 不渲染无效 Steer 按钮，且优先传高危 issueKey；影响范围：.sd-row-actions。
+      const subTopIssueKey = pickPreferredSteerIssueKey(subEval);
+      const canSteerSubagent =
+        child.status === "running" &&
+        subIssues.length > 0 &&
+        Boolean(subTopIssueKey) &&
+        Boolean(options.onSteerSubagent);
+      const canArchiveChild = canArchiveSubagent(child);
+      if (canSteerSubagent || canArchiveChild) {
+        const rowActionsEl = document.createElement("div");
+        rowActionsEl.className = "sd-row-actions";
+
+        if (canSteerSubagent) {
+          rowActionsEl.appendChild(
+            createSteerButton(
+              document,
+              "sd-row-steer-btn",
+              Boolean(subHud?.steerPending),
+              subHud?.activeTurnId,
+              () => {
+                void options.onSteerSubagent?.(child, subTopIssueKey);
+              },
+            ),
+          );
+        }
+
+        if (canArchiveChild) {
+          const archiveBtn = document.createElement("button");
+          archiveBtn.type = "button";
+          archiveBtn.className = "sd-archive-btn";
+          const isArchiving = options.archivingIds.has(child.id);
+          archiveBtn.disabled = isArchiving;
+          archiveBtn.textContent = isArchiving ? "归档中" : "归档";
+          archiveBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            event.preventDefault();
+            if (archiveBtn.disabled) return;
+            archiveBtn.disabled = true;
+            archiveBtn.textContent = "归档中";
+            void options.onArchiveSubagent(child);
+          });
+          rowActionsEl.appendChild(archiveBtn);
+        }
+
+        rowEl.appendChild(rowActionsEl);
       }
 
       listEl.appendChild(rowEl);

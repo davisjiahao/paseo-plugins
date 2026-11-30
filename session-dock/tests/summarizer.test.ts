@@ -720,3 +720,752 @@ test("CR P1-05: 单长回合工具进展跨多周期自动推进水位，且运�
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(spawnCount - beforeManualCount, 2, "运行中手动刷新即使零活动增量也必须在放锁后重跑第 2 次");
 });
+
+// 原因：新增子 Agent 摘要准入、周期刷新与手动刷新 TDD 用例；业务背景：支持合格子 Agent 跑小模型进度摘要并拒绝不合格子 Agent；影响范围：server/summarizer.ts。
+test("子 Agent 摘要准入：合格子 Agent 支持周期/手动摘要，不合格父会话及 helper/background/internal 被拒绝", async () => {
+  let nowMs = 1_796_000_050_000;
+  let spawnCount = 0;
+
+  const entries: AutoSteerTimelineEntryLike[] = [
+    {
+      turnId: "turn-sub-1",
+      timestamp: "2026-11-29T08:00:01.000Z",
+      item: { type: "assistant_message", text: "子任务正在实现服务端校验" },
+    },
+  ];
+  const agentMap: Record<string, AutoSteerAgentSnapshotLike> = {
+    "main-parent": {
+      id: "main-parent",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: null,
+      labels: {},
+      metadata: {},
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: { turnId: "turn-m", startedAt: "2026-11-29T08:00:00.000Z" },
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "child-eligible": {
+      id: "child-eligible",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "main-parent",
+      labels: {},
+      metadata: {},
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: { turnId: "turn-sub-1", startedAt: "2026-11-29T08:00:00.000Z" },
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "bg-parent": {
+      id: "bg-parent",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: null,
+      background: true,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "child-bad-parent": {
+      id: "child-bad-parent",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "bg-parent",
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "child-helper": {
+      id: "child-helper",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "main-parent",
+      title: "[Handoff Writer] sync",
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "child-bg": {
+      id: "child-bg",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "main-parent",
+      background: true,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "child-internal": {
+      id: "child-internal",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "main-parent",
+      background: false,
+      internal: true,
+      archivedAt: null,
+      pendingPermissions: [],
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+  };
+
+  const paseo: AutoSteerPaseoLike = {
+    agents: {
+      ref(id: string) {
+        const snap = agentMap[id] ?? null;
+        return {
+          get archivedAt() {
+            return snap?.archivedAt ?? null;
+          },
+          get activeTurn() {
+            return snap?.activeTurn ?? null;
+          },
+          current() {
+            return snap;
+          },
+          async refresh() {
+            return snap ? { agent: snap } : null;
+          },
+          timeline: {
+            async refetch() {
+              return { entries };
+            },
+          },
+          async send() {},
+        };
+      },
+    },
+  };
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryIntervalSec: 60 }),
+    now: () => nowMs,
+    spawnRunner: () => {
+      spawnCount += 1;
+      const mockChild = createMockChildProcess();
+      queueMicrotask(() => {
+        mockChild.emitSuccess(JSON.stringify({ goal: "子任务进度完成", progress_current: "校验通过", review_findings: [] }));
+      });
+      return mockChild.child;
+    },
+  });
+
+  const stubAutoSteer = {
+    getAutoSteerInfo: async () => ({
+      turnId: "turn-sub-1",
+      count: 0,
+      maxPerTurn: 2,
+      lastSteerAt: null,
+      lastIssueKey: null,
+    }),
+  } as unknown as AutoSteerController;
+
+  // ① 合格子 Agent 周期摘要成功落槽
+  await summarizer.maybeRunPeriodic(paseo, "child-eligible");
+  assert.equal(spawnCount, 1);
+  assert.equal(summarizer.getSummary("child-eligible")?.goal, "子任务进度完成");
+  assert.equal(summarizer.getSummary("main-parent"), null);
+
+  // ② 合格子 Agent 手动刷新（避开周期节流后）返回 OK
+  nowMs += 35_000;
+  const refreshOk = await summarizer.handleRefreshSummaryRpc(paseo, "child-eligible", stubAutoSteer);
+  assert.equal(refreshOk.ok, true);
+  assert.equal(refreshOk.code, "OK");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(spawnCount, 2);
+
+  // ③ 不合格父会话 / helper / background / internal 子 Agent 均被拒绝且不触发 spawn
+  for (const badId of ["child-bad-parent", "child-helper", "child-bg", "child-internal"]) {
+    await summarizer.maybeRunPeriodic(paseo, badId);
+    const rpcRes = await summarizer.handleRefreshSummaryRpc(paseo, badId, stubAutoSteer);
+    assert.equal(rpcRes.ok, false);
+    assert.equal(rpcRes.code, "INVALID_TARGET");
+  }
+  assert.equal(spawnCount, 2);
+});
+
+// 原因：补充 P1-4 TDD 用例，验证默认全局并发上限 2、8 个活跃主/子 Agent 自动排队出队与 isRunning/summaryRunning 语义；业务背景：防止多子 Agent 并发拉起外部 CLI 压垮宿主；影响范围：server/summarizer.ts。
+test("P1-4 (1/3): 8 个活跃主/子 Agent 同时触发摘要时受默认全局并发上限 2 约束并依次出队执行", async () => {
+  let nowMs = 1_796_000_200_000;
+  const agentIds = ["main-0", "sub-1", "sub-2", "sub-3", "sub-4", "sub-5", "sub-6", "sub-7"];
+  const agentMap: Record<string, AutoSteerAgentSnapshotLike> = {};
+  const entriesByAgent: Record<string, AutoSteerTimelineEntryLike[]> = {};
+
+  for (const id of agentIds) {
+    agentMap[id] = {
+      id,
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: id === "main-0" ? null : "main-0",
+      labels: {},
+      metadata: {},
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: { turnId: `turn-${id}`, startedAt: "2026-11-29T08:00:00.000Z" },
+      updatedAt: "2026-11-29T08:00:10.000Z",
+    };
+    entriesByAgent[id] = [
+      {
+        turnId: `turn-${id}`,
+        timestamp: "2026-11-29T08:00:01.000Z",
+        item: { type: "assistant_message", text: `AGENT_MARKER:${id}` },
+      },
+    ];
+  }
+
+  const paseo: AutoSteerPaseoLike = {
+    agents: {
+      ref(id: string) {
+        const snap = agentMap[id] ?? null;
+        return {
+          get archivedAt() {
+            return snap?.archivedAt ?? null;
+          },
+          get activeTurn() {
+            return snap?.activeTurn ?? null;
+          },
+          current() {
+            return snap;
+          },
+          async refresh() {
+            return snap ? { agent: snap } : null;
+          },
+          timeline: {
+            async refetch() {
+              return { entries: entriesByAgent[id] ?? [] };
+            },
+          },
+          async send() {},
+        };
+      },
+    },
+  };
+
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const startedIds: string[] = [];
+  const activeHandles: Array<{ agentId: string; handle: MockSpawnHandle }> = [];
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "pi" }),
+    now: () => nowMs,
+    timeoutMs: 10_000,
+    spawnRunner: (_cmd, args, opts) => {
+      const prompt = opts.prompt ?? args[args.length - 1] ?? "";
+      const match = /AGENT_MARKER:([a-z0-9-]+)/.exec(prompt);
+      const targetId = match?.[1] ?? "unknown";
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      startedIds.push(targetId);
+
+      const handle = createMockChildProcess();
+      handle.child.once("close", () => {
+        inFlight -= 1;
+      });
+      activeHandles.push({ agentId: targetId, handle });
+      return handle.child;
+    },
+  });
+
+  // 同时触发 8 个活跃主/子 Agent 摘要
+  const runs = agentIds.map((id) => summarizer.runOnce(paseo, id));
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(maxConcurrent, 2, "默认全局并发上限必须为 2");
+  assert.equal(inFlight, 2, "同时只能有 2 个外部 Runner 在跑");
+  assert.equal(startedIds.length, 2, "其余 6 个必须进入队列等待");
+  for (const id of agentIds) {
+    assert.equal(summarizer.isRunning(id), true, `${id} 在运行中或排队中应保持 isRunning=true`);
+  }
+
+  // 在并发满时对已排队/运行中的 sub-3 调用手动刷新 RPC：应返回 ALREADY_RUNNING 且 summaryRunning=true
+  const stubAutoSteer = {
+    getAutoSteerInfo: async () => ({
+      turnId: "turn-sub-3",
+      count: 0,
+      maxPerTurn: 2,
+      lastSteerAt: null,
+      lastIssueKey: null,
+    }),
+  } as unknown as AutoSteerController;
+  const queuedRpc = await summarizer.handleRefreshSummaryRpc(paseo, "sub-3", stubAutoSteer);
+  assert.equal(queuedRpc.code, "ALREADY_RUNNING");
+  assert.equal(queuedRpc.state?.summaryRunning, true);
+
+  // 逐个完成当前在跑子进程，驱动队列全部排空
+  while (activeHandles.length > 0) {
+    const next = activeHandles.shift()!;
+    next.handle.emitSuccess(JSON.stringify({ goal: `完成:${next.agentId}`, review_findings: [] }));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(maxConcurrent <= 2, "出队拉起过程中并发数绝不能超过 2");
+  }
+
+  const results = await Promise.all(runs);
+  assert.equal(maxConcurrent, 2);
+  assert.equal(inFlight, 0);
+  assert.equal(startedIds.length, 8);
+  assert.equal(new Set(startedIds).size, 8);
+  for (let i = 0; i < agentIds.length; i += 1) {
+    const id = agentIds[i]!;
+    assert.equal(summarizer.isRunning(id), false, `${id} 完成后 isRunning 必须恢复 false`);
+    assert.equal(results[i]?.goal, `完成:${id}`);
+  }
+});
+
+// 原因：补充 P1-4 TDD 用例，验证并发满时同 Agent 多次触发合并为单次排队且保留高优先级原因（manual > turn_after > periodic），并验证取消清理队列占位；业务背景：避免同槽重复排队与低优先级覆盖高优先级；影响范围：server/summarizer.ts。
+test("P1-4 (2/3): 同 Agent 排队期间多次触发合并为单次并保留高优先级原因，取消后清理排队占位", async () => {
+  const agentMap: Record<string, AutoSteerAgentSnapshotLike> = {
+    "a-holder": {
+      id: "a-holder",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: null,
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: { turnId: "t-hold", startedAt: "2026-11-29T08:00:00.000Z" },
+      updatedAt: "2026-11-29T08:00:10.000Z",
+    },
+    "a-turn-merge": {
+      id: "a-turn-merge",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "a-holder",
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: { turnId: "t-new", startedAt: "2026-11-29T08:00:00.000Z" },
+      updatedAt: "2026-11-29T08:00:10.000Z",
+    },
+    "a-manual-merge": {
+      id: "a-manual-merge",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "a-holder",
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: { turnId: "t-man", startedAt: "2026-11-29T08:00:00.000Z" },
+      updatedAt: "2026-11-29T08:00:10.000Z",
+    },
+    "a-cancel": {
+      id: "a-cancel",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "a-holder",
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: { turnId: "t-can", startedAt: "2026-11-29T08:00:00.000Z" },
+      updatedAt: "2026-11-29T08:00:10.000Z",
+    },
+  };
+
+  const entriesMap: Record<string, AutoSteerTimelineEntryLike[]> = {
+    "a-holder": [
+      { turnId: "t-hold", timestamp: "2026-11-29T08:00:01.000Z", item: { type: "assistant_message", text: "HOLDER_PROMPT" } },
+    ],
+    "a-turn-merge": [
+      { turnId: "t-old", timestamp: "2026-11-29T08:00:01.000Z", item: { type: "assistant_message", text: "OLD_TURN_ONLY" } },
+      { turnId: "t-new", timestamp: "2026-11-29T08:00:02.000Z", item: { type: "assistant_message", text: "NEW_TURN_ONLY" } },
+    ],
+    "a-manual-merge": [
+      { turnId: "t-man", timestamp: "2026-11-29T08:00:01.000Z", item: { type: "assistant_message", text: "MANUAL_MERGE_BODY" } },
+    ],
+    "a-cancel": [
+      { turnId: "t-can", timestamp: "2026-11-29T08:00:01.000Z", item: { type: "assistant_message", text: "SHOULD_NOT_SPAWN" } },
+    ],
+  };
+
+  const paseo: AutoSteerPaseoLike = {
+    agents: {
+      ref(id: string) {
+        return {
+          get archivedAt() {
+            return agentMap[id]?.archivedAt ?? null;
+          },
+          get activeTurn() {
+            return agentMap[id]?.activeTurn ?? null;
+          },
+          current() {
+            return agentMap[id] ?? null;
+          },
+          async refresh() {
+            const snap = agentMap[id];
+            return snap ? { agent: snap } : null;
+          },
+          timeline: {
+            async refetch() {
+              return { entries: entriesMap[id] ?? [] };
+            },
+          },
+          async send() {},
+        };
+      },
+    },
+  };
+
+  const spawnedPrompts: string[] = [];
+  const handles: MockSpawnHandle[] = [];
+  const summarizer = new SessionSummarizer({
+    maxConcurrentRuns: 1,
+    getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "pi" }),
+    spawnRunner: (_cmd, args, opts) => {
+      const prompt = opts.prompt ?? args[args.length - 1] ?? "";
+      spawnedPrompts.push(prompt);
+      const handle = createMockChildProcess();
+      handles.push(handle);
+      return handle.child;
+    },
+  });
+
+  // ① 占满 maxConcurrentRuns=1
+  const holdRun = summarizer.runOnce(paseo, "a-holder");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(handles.length, 1);
+
+  // ② a-turn-merge 依次触发 periodic -> turn_after(t-old) -> periodic(不能降级) -> turn_after(t-new)
+  summarizer.noteActivity("a-turn-merge");
+  const p1 = summarizer.scheduleSummary(paseo, "a-turn-merge", "periodic");
+  const p2 = summarizer.scheduleSummary(paseo, "a-turn-merge", "turn_after", "t-old");
+  const p3 = summarizer.scheduleSummary(paseo, "a-turn-merge", "periodic");
+  const p4 = summarizer.scheduleSummary(paseo, "a-turn-merge", "turn_after", "t-new");
+
+  // ③ a-manual-merge 依次触发 periodic -> turn_after -> manual -> periodic，期间切为 idle 验证保留了 manual 优先级不会被 periodic running 校验跳过
+  summarizer.noteActivity("a-manual-merge");
+  const m1 = summarizer.scheduleSummary(paseo, "a-manual-merge", "periodic");
+  const m2 = summarizer.scheduleSummary(paseo, "a-manual-merge", "turn_after", "t-man");
+  const m3 = summarizer.scheduleSummary(paseo, "a-manual-merge", "manual");
+  const m4 = summarizer.scheduleSummary(paseo, "a-manual-merge", "periodic");
+  agentMap["a-manual-merge"] = { ...agentMap["a-manual-merge"]!, status: "idle", activeTurn: null };
+
+  // ④ a-cancel 排队后在执行前被归档取消，应立即解除排队且不挂死 Promise
+  const c1 = summarizer.scheduleSummary(paseo, "a-cancel", "manual");
+  assert.equal(summarizer.isRunning("a-cancel"), true);
+  summarizer.cancelAgentSummary("a-cancel", { archived: true });
+  assert.equal(summarizer.isRunning("a-cancel"), false);
+  await c1;
+
+  // 释放 holder -> 依次出队 a-turn-merge（1 次，仅 t-new）和 a-manual-merge（1 次，按 manual 放行）
+  handles[0]!.emitSuccess(JSON.stringify({ goal: "H", review_findings: [] }));
+  await holdRun;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(handles.length, 2, "a-turn-merge 应出队拉起 1 次");
+  handles[1]!.emitSuccess(JSON.stringify({ goal: "TM", review_findings: [] }));
+  await Promise.all([p1, p2, p3, p4]);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(handles.length, 3, "a-manual-merge 应合并为 1 次出队，且 a-cancel 不得执行");
+  handles[2]!.emitSuccess(JSON.stringify({ goal: "MM", review_findings: [] }));
+  await Promise.all([m1, m2, m3, m4]);
+
+  assert.equal(spawnedPrompts.length, 3);
+  assert.equal(spawnedPrompts[1]!.includes("NEW_TURN_ONLY"), true);
+  assert.equal(spawnedPrompts[1]!.includes("OLD_TURN_ONLY"), false);
+  assert.equal(spawnedPrompts[2]!.includes("MANUAL_MERGE_BODY"), true);
+});
+
+// 原因：补充 P1-4 TDD 用例，验证 idle 子 Agent 有 pendingActivity 不被 maybeRunPeriodic 拉起、periodic 执行前 refresh 非 running 跳过、handleTurnEnded 按 (agentId, turnId) 去重及无 turnId 退化节流防抖；业务背景：闭合巡检误扫 idle 子 Agent 与重复回合结束摘要漏洞；影响范围：server/summarizer.ts。
+test("P1-4 (3/3): idle 子 Agent 有 pendingActivity 不触发周期摘要，且 handleTurnEnded 按回合去重及无 turnId 退化节流", async () => {
+  let nowMs = 1_796_000_300_000;
+  let spawnCount = 0;
+
+  const agentMap: Record<string, AutoSteerAgentSnapshotLike> = {
+    "main-p": {
+      id: "main-p",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "idle",
+      parentAgentId: null,
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "child-idle": {
+      id: "child-idle",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "idle",
+      parentAgentId: "main-p",
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: null,
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "child-flip": {
+      id: "child-flip",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "running",
+      parentAgentId: "main-p",
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: { turnId: "t-flip", startedAt: "2026-11-29T08:00:00.000Z" },
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+    "child-turn": {
+      id: "child-turn",
+      workspaceId: "ws-1",
+      provider: "agy",
+      status: "idle",
+      parentAgentId: "main-p",
+      background: false,
+      internal: false,
+      archivedAt: null,
+      pendingPermissions: [],
+      activeTurn: null,
+      updatedAt: "2026-11-29T08:00:05.000Z",
+    },
+  };
+
+  let flipRefreshCalls = 0;
+  const entriesByAgent: Record<string, AutoSteerTimelineEntryLike[]> = {
+    "child-idle": [
+      { turnId: "t-idle", timestamp: "2026-11-29T08:00:01.000Z", item: { type: "assistant_message", text: "IDLE_ACTIVITY" } },
+    ],
+    "child-flip": [
+      { turnId: "t-flip", timestamp: "2026-11-29T08:00:01.000Z", item: { type: "assistant_message", text: "FLIP_ACTIVITY" } },
+    ],
+    "child-turn": [
+      { turnId: "t-dup", timestamp: "2026-11-29T08:00:01.000Z", item: { type: "assistant_message", text: "TURN_DUP_MSG" } },
+      { turnId: "t-next", timestamp: "2026-11-29T08:00:03.000Z", item: { type: "assistant_message", text: "TURN_NEXT_MSG" } },
+    ],
+  };
+
+  const paseo: AutoSteerPaseoLike = {
+    agents: {
+      ref(id: string) {
+        return {
+          get archivedAt() {
+            return agentMap[id]?.archivedAt ?? null;
+          },
+          get activeTurn() {
+            return agentMap[id]?.activeTurn ?? null;
+          },
+          current() {
+            return agentMap[id] ?? null;
+          },
+          async refresh() {
+            if (id === "child-flip") {
+              flipRefreshCalls += 1;
+              // maybeRunPeriodic 首次检查为 running，真正执行周期摘要前 refresh 已转为 idle
+              const status: AutoSteerAgentSnapshotLike["status"] = flipRefreshCalls === 1 ? "running" : "idle";
+              const snap: AutoSteerAgentSnapshotLike = {
+                ...agentMap[id]!,
+                status,
+                activeTurn: status === "running" ? agentMap[id]!.activeTurn : null,
+              };
+              agentMap[id] = snap;
+              return { agent: snap };
+            }
+            const snap = agentMap[id];
+            return snap ? { agent: snap } : null;
+          },
+          timeline: {
+            async refetch() {
+              return { entries: entriesByAgent[id] ?? [] };
+            },
+          },
+          async send() {},
+        };
+      },
+    },
+  };
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryIntervalSec: 60 }),
+    now: () => nowMs,
+    turnDebounceMs: 15,
+    manualThrottleMs: 30_000,
+    spawnRunner: () => {
+      spawnCount += 1;
+      const handle = createMockChildProcess();
+      queueMicrotask(() => {
+        handle.emitSuccess(JSON.stringify({ goal: `G-${spawnCount}`, review_findings: [] }));
+      });
+      return handle.child;
+    },
+  });
+
+  // ① idle 子 Agent 即使已有 pendingActivity（noteActivity > 0）也不得被 maybeRunPeriodic 拉起
+  summarizer.noteActivity("child-idle");
+  summarizer.noteActivity("child-idle");
+  await summarizer.maybeRunPeriodic(paseo, "child-idle");
+  assert.equal(spawnCount, 0, "idle 子 Agent 有 pendingActivity 时 maybeRunPeriodic 不得启动 Runner");
+
+  // ② periodic 执行前 refresh 发现已切为 idle 时必须跳过启动 Runner
+  summarizer.noteActivity("child-flip");
+  await summarizer.maybeRunPeriodic(paseo, "child-flip");
+  assert.equal(spawnCount, 0, "periodic 执行前 refresh 若非 running 必须跳过");
+
+  // ③ handleTurnEnded 对同一 (agentId, turnId) 反复触发仅执行 1 次，换新 turnId 可再次执行
+  summarizer.handleTurnEnded(paseo, "child-turn", "t-dup");
+  summarizer.handleTurnEnded(paseo, "child-turn", "t-dup");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(spawnCount, 1, "同回合防抖窗内重复 turn.after 只执行 1 次");
+
+  summarizer.handleTurnEnded(paseo, "child-turn", "t-dup");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(spawnCount, 1, "同回合完成后再次收到 turn.after 不得重复拉起外部 CLI");
+
+  summarizer.handleTurnEnded(paseo, "child-turn", "t-next");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(spawnCount, 2, "新回合 turnId 应正常触发结束摘要");
+
+  // ④ 无 turnId 时退化使用节流窗口防抖：窗口内只触发 1 次，超窗口后可再次触发
+  summarizer.handleTurnEnded(paseo, "child-turn", null);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(spawnCount, 3);
+
+  nowMs += 5_000;
+  summarizer.handleTurnEnded(paseo, "child-turn", undefined);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(spawnCount, 3, "无 turnId 在节流窗口内不得重复拉起");
+
+  nowMs += 30_000;
+  summarizer.handleTurnEnded(paseo, "child-turn", "");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(spawnCount, 4, "无 turnId 超出节流窗口后应允许再次触发");
+});
+
+test("CR P1-4 残留: 同一 Agent 依次完成 turn-A、turn-B 结束摘要后乱序重投 turn-A 与重复投递 turn-B 均跳过，不覆盖 turn-B 摘要", async () => {
+  const executedTurns: string[] = [];
+  const entriesByTurn: Record<string, AutoSteerTimelineEntryLike[]> = {
+    "turn-A": [
+      {
+        turnId: "turn-A",
+        timestamp: "2026-11-29T08:00:01.000Z",
+        item: { type: "assistant_message", text: "TURN_A_ONLY_MARKER" },
+      },
+    ],
+    "turn-B": [
+      {
+        turnId: "turn-B",
+        timestamp: "2026-11-29T08:01:01.000Z",
+        item: { type: "assistant_message", text: "TURN_B_ONLY_MARKER" },
+      },
+    ],
+  };
+  let currentEntries: AutoSteerTimelineEntryLike[] = [
+    ...entriesByTurn["turn-A"]!,
+    ...entriesByTurn["turn-B"]!,
+  ];
+
+  // 原因：在 TDD RED 阶段精准复现 turn-A -> turn-B 结束后乱序重投 turn-A 导致 Runner 执行 A、B、A 并用旧摘要覆盖 B 的问题；业务背景：CR P1-4 残留收口；影响范围：summarizer.ts。
+  const agentSnap: AutoSteerAgentSnapshotLike = {
+    id: "agent-replay",
+    workspaceId: "ws-1",
+    provider: "agy",
+    status: "idle",
+    parentAgentId: null,
+    background: false,
+    internal: false,
+    archivedAt: null,
+    pendingPermissions: [],
+    activeTurn: null,
+    updatedAt: "2026-11-29T08:01:05.000Z",
+  };
+  const paseo: AutoSteerPaseoLike = {
+    agents: {
+      ref(id: string) {
+        return {
+          get archivedAt() {
+            return agentSnap.archivedAt ?? null;
+          },
+          get activeTurn() {
+            return agentSnap.activeTurn ?? null;
+          },
+          async refresh() {
+            return id === "agent-replay" ? { agent: agentSnap } : null;
+          },
+          current() {
+            return id === "agent-replay" ? agentSnap : null;
+          },
+          timeline: {
+            async refetch() {
+              return { entries: currentEntries };
+            },
+          },
+          async send() {},
+        };
+      },
+    },
+  };
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true }),
+    turnDebounceMs: 10,
+    spawnRunner: (_command, _args, options) => {
+      const prompt = options.prompt ?? "";
+      const turnTag = prompt.includes("TURN_A_ONLY_MARKER")
+        ? "turn-A"
+        : prompt.includes("TURN_B_ONLY_MARKER")
+          ? "turn-B"
+          : "unknown";
+      executedTurns.push(turnTag);
+      const handle = createMockChildProcess();
+      queueMicrotask(() => {
+        handle.emitSuccess(JSON.stringify({ goal: `Summary:${turnTag}`, review_findings: [] }));
+      });
+      return handle.child;
+    },
+  });
+
+  try {
+    summarizer.handleTurnEnded(paseo, "agent-replay", "turn-A");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(executedTurns, ["turn-A"]);
+    assert.equal(summarizer.getSummary("agent-replay")?.goal, "Summary:turn-A");
+
+    summarizer.handleTurnEnded(paseo, "agent-replay", "turn-B");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(executedTurns, ["turn-A", "turn-B"]);
+    assert.equal(summarizer.getSummary("agent-replay")?.goal, "Summary:turn-B");
+
+    // 乱序重投已完成的旧回合 turn-A 与重复投递 turn-B：必须均被拦截，不覆写 turn-B 摘要
+    summarizer.handleTurnEnded(paseo, "agent-replay", "turn-A");
+    await new Promise((r) => setTimeout(r, 40));
+    summarizer.handleTurnEnded(paseo, "agent-replay", "turn-B");
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.deepEqual(executedTurns, ["turn-A", "turn-B"]);
+    assert.equal(summarizer.getSummary("agent-replay")?.goal, "Summary:turn-B");
+  } finally {
+    summarizer.dispose();
+  }
+});

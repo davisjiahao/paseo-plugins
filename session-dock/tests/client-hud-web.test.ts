@@ -444,3 +444,353 @@ test("TC-SD001-15: 畸形 Timeline 条目与异常 HUD 触发外层 try-catch �
     assert.ok(recoveredText.includes("修复会话卡顿监控"));
   });
 });
+
+test("TC-SD001-21: 子 Agent 行内告警徽标、小模型摘要、主 HUD 汇总与行内 Steer 按钮条件", () => {
+  withDom((root, anchor) => {
+    const childSteers: Array<{ id: string; issueKey?: string }> = [];
+    let selectedChildId: string | null = null;
+
+    // 原因：构造 running 有告警（child-run-alert）、idle 有遗留告警（child-idle-alert）、running 无告警（child-clean）三类子 Agent；业务背景：验证行内告警/摘要/汇总与仅运行且有告警显示 Steer 按钮；影响范围：web.ts。
+    const childRunAlert = makeSubagent("child-run-alert");
+    const childIdleAlert: SubagentSnapshotLike = { ...makeSubagent("child-idle-alert"), status: "idle" };
+    const childClean = makeSubagent("child-clean");
+
+    const subEvalAlert = makeEvaluation();
+    const subEvalClean: SessionHudEvaluation = {
+      liveIssues: [],
+      activeHighIssues: [],
+      slowTools: [],
+      repeatedFails: [],
+      stallMs: null,
+      stuckText: null,
+      testStatus: null,
+      todos: [],
+      hasIncompleteTodo: false,
+      todoDrift: false,
+      hasActiveAlert: false,
+      efficiencyBits: [],
+    };
+
+    const remoteState: SessionHudRemoteState = {
+      agentId: "main-1",
+      summary: null,
+      summaryRunning: false,
+      autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+      subagentSummaries: {
+        "child-run-alert": {
+          agentId: "child-run-alert",
+          summaryRunning: false,
+          summary: {
+            goal: "排查测试失败",
+            progressCurrent: "分析 mock 断言",
+            reviewFindings: [],
+            runner: "pi",
+            model: "magpie/group/normal",
+            updatedAt: "2026-11-29T08:53:00.000Z",
+          },
+        },
+        "child-idle-alert": {
+          agentId: "child-idle-alert",
+          summaryRunning: false,
+          summary: {
+            blocked: "等待上游接口确认",
+            reviewFindings: [],
+            runner: "pi",
+            model: "magpie/group/normal",
+            updatedAt: "2026-11-29T08:53:00.000Z",
+          },
+        },
+      },
+    };
+
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [childRunAlert, childIdleAlert, childClean],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        evaluation: subEvalClean,
+        remoteState,
+        activeTurnId: "main-turn-1",
+        mainAgentStatus: "running",
+        subagentEvaluations: {
+          "child-run-alert": { activeTurnId: "sub-turn-1", evaluation: subEvalAlert },
+          "child-idle-alert": { activeTurnId: null, evaluation: subEvalAlert },
+          "child-clean": { activeTurnId: "sub-turn-3", evaluation: subEvalClean },
+        },
+      },
+      onSteerSubagent: (sub, issueKey) => {
+        childSteers.push({ id: sub.id, issueKey });
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: (sub) => {
+        selectedChildId = sub.id;
+      },
+      onArchiveSubagent: async () => {},
+    });
+
+    // 原因：校验主卡片 .sd-header 与 .sd-hud-section 正确汇总子 Agent 告警数（2 个子任务共 4 条告警：各含 1 looping + 1 test failed，且含 2 项高危）；业务背景：主卡片统一可见子任务异常汇总；影响范围：header & .sd-hud-section。
+    const headerText = collectText(root.querySelector(".sd-header"));
+    assert.ok(headerText.includes("2 告警"));
+    assert.equal(headerText.includes("已自动纠偏"), false);
+
+    const hudText = collectText(root.querySelector(".sd-hud-section"));
+    assert.ok(hudText.includes("子 Agent 告警"));
+    assert.ok(hudText.includes("2 个子任务"));
+
+    const rows = root.querySelectorAll(".sd-row");
+    assert.equal(rows.length, 3);
+
+    // row 0: running + alert -> 有行内告警徽标 + 摘要 + 行内 Steer 按钮
+    const row0 = rows[0]!;
+    assert.ok(row0.querySelector(".sd-row-alert-badge"));
+    assert.ok(collectText(row0).includes("分析 mock 断言"));
+    const row0Steer = row0.querySelector(".sd-row-steer-btn");
+    assert.ok(row0Steer);
+    assert.equal(row0Steer.disabled, false);
+    row0Steer.click();
+    assert.deepEqual(childSteers, [{ id: "child-run-alert", issueKey: "looping:same:read_foo" }]);
+    assert.equal(selectedChildId, null);
+
+    // row 1: idle + alert -> 有行内告警徽标 + 阻塞摘要，但非运行中绝不显示 Steer 按钮
+    const row1 = rows[1]!;
+    assert.ok(row1.querySelector(".sd-row-alert-badge"));
+    assert.ok(collectText(row1).includes("等待上游接口确认"));
+    assert.equal(row1.querySelector(".sd-row-steer-btn"), null);
+
+    // row 2: running + no alert -> 无告警徽标且无 Steer 按钮
+    const row2 = rows[2]!;
+    assert.equal(row2.querySelector(".sd-row-alert-badge"), null);
+    assert.equal(row2.querySelector(".sd-row-steer-btn"), null);
+  });
+});
+
+test("CR P1-2: 仅 testStatus=failed 且无 liveIssues 时不渲染 Steer 按钮；多告警优先传 activeHighIssues[0].key", () => {
+  withDom((root, anchor) => {
+    const mainSteers: Array<string | undefined> = [];
+    const subSteers: Array<{ id: string; issueKey?: string }> = [];
+
+    const mainTestOnlyFail: SessionHudEvaluation = {
+      liveIssues: [],
+      activeHighIssues: [],
+      slowTools: [],
+      repeatedFails: [],
+      stallMs: null,
+      stuckText: null,
+      testStatus: { command: "npm test", status: "failed", text: "✓✗ npm test 失败 exit 1" },
+      todos: [],
+      hasIncompleteTodo: false,
+      todoDrift: false,
+      hasActiveAlert: true,
+      efficiencyBits: [],
+    };
+
+    const childTestOnly = makeSubagent("child-test-only");
+    const childMultiIssue = makeSubagent("child-multi-issue");
+    const multiEval: SessionHudEvaluation = {
+      liveIssues: [
+        { kind: "slow_tool", severity: "warning", key: "slow_tool:c1", text: "⏱ shell 25s", tool: "shell" },
+        { kind: "looping", severity: "high", key: "looping:same:read_foo", text: "↻ 原地打转 (same: read×4)" },
+      ],
+      activeHighIssues: [
+        { kind: "looping", severity: "high", key: "looping:same:read_foo", text: "↻ 原地打转 (same: read×4)" },
+      ],
+      slowTools: [{ callId: "c1", name: "shell", elapsedMs: 25_000, text: "⏱ shell 25s" }],
+      repeatedFails: [],
+      stallMs: null,
+      stuckText: null,
+      testStatus: null,
+      todos: [],
+      hasIncompleteTodo: false,
+      todoDrift: false,
+      hasActiveAlert: true,
+      efficiencyBits: [],
+    };
+
+    // 原因：场景 1——主会话与子行1仅有 testStatus=failed、子行2同时存在 slow_tool 与 looping；业务背景：验证 P1-2 仅可复核 liveIssues 才渲染 Steer 按钮并优先传递高危 issueKey；影响范围：web.ts。
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [childTestOnly, childMultiIssue],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        evaluation: mainTestOnlyFail,
+        remoteState: null,
+        activeTurnId: "main-turn-1",
+        mainAgentStatus: "running",
+        subagentEvaluations: {
+          "child-test-only": { activeTurnId: "sub-turn-1", evaluation: mainTestOnlyFail },
+          "child-multi-issue": { activeTurnId: "sub-turn-2", evaluation: multiEval },
+        },
+      },
+      onSteer: (issueKey) => {
+        mainSteers.push(issueKey);
+      },
+      onSteerSubagent: (sub, issueKey) => {
+        subSteers.push({ id: sub.id, issueKey });
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    assert.equal(root.querySelector(".sd-steer-btn"), null, "仅 testStatus=failed 时顶栏不得渲染 Steer 按钮");
+    const rows = root.querySelectorAll(".sd-row");
+    assert.equal(rows.length, 2);
+    assert.ok(rows[0]!.querySelector(".sd-row-alert-badge"), "仅 testStatus=failed 仍保留行内告警徽标");
+    assert.equal(rows[0]!.querySelector(".sd-row-steer-btn"), null, "仅 testStatus=failed 时子行不得渲染 Steer 按钮");
+
+    const row1Steer = rows[1]!.querySelector(".sd-row-steer-btn");
+    assert.ok(row1Steer);
+    row1Steer.click();
+    assert.deepEqual(subSteers, [{ id: "child-multi-issue", issueKey: "looping:same:read_foo" }]);
+
+    // 原因：场景 2——主会话同时存在 slow_tool 与 looping 时点击顶栏按钮优先传递高危 key；业务背景：主/子优先级一致；影响范围：web.ts。
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        evaluation: multiEval,
+        remoteState: null,
+        activeTurnId: "main-turn-1",
+        mainAgentStatus: "running",
+      },
+      onSteer: (issueKey) => {
+        mainSteers.push(issueKey);
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+    const mainSteerBtn = root.querySelector(".sd-steer-btn");
+    assert.ok(mainSteerBtn);
+    mainSteerBtn.click();
+    assert.deepEqual(mainSteers, ["looping:same:read_foo"]);
+  });
+});
+
+test("CR P1-2 残留: hud.timelineItems 含旧回合重复失败且当前活跃回合 turn-new 无失败时不渲染 Steer 按钮，跨回合 todo_drift 仍可触发", () => {
+  withDom((root, anchor) => {
+    const mainSteers: Array<string | undefined> = [];
+    const nowIso = new Date().toISOString();
+
+    // 原因：在 TDD RED 阶段验证 web.ts 传入 timelineItems + activeTurnId 时严格使用与服务端一致的活跃回合取证范围；业务背景：CR P1-2 残留收口；影响范围：web.ts。
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        activeTurnId: "turn-new",
+        mainAgentStatus: "running",
+        timelineItems: [
+          {
+            turnId: "turn-old",
+            timestamp: nowIso,
+            item: {
+              type: "tool_call",
+              callId: "old-f1",
+              name: "shell",
+              status: "failed",
+              error: "exit 1",
+              detail: { type: "shell", command: "npm test", exitCode: 1 },
+            } as AgentTimelineItem,
+          },
+          {
+            turnId: "turn-old",
+            timestamp: nowIso,
+            item: {
+              type: "tool_call",
+              callId: "old-f2",
+              name: "shell",
+              status: "failed",
+              error: "exit 1",
+              detail: { type: "shell", command: "npm test", exitCode: 1 },
+            } as AgentTimelineItem,
+          },
+          {
+            turnId: "turn-new",
+            timestamp: nowIso,
+            item: {
+              type: "tool_call",
+              callId: "new-r1",
+              name: "read",
+              status: "completed",
+              error: null,
+              detail: { type: "read", filePath: "src/ok.ts" },
+            } as AgentTimelineItem,
+          },
+        ],
+      },
+      onSteer: (issueKey) => {
+        mainSteers.push(issueKey);
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    assert.equal(root.querySelector(".sd-steer-btn"), null, "旧回合 repeat_fail 不得在当前干净回合渲染 Steer 按钮");
+
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        activeTurnId: "turn-new",
+        mainAgentStatus: "running",
+        timelineItems: [
+          {
+            turnId: "turn-old",
+            timestamp: nowIso,
+            item: {
+              type: "todo",
+              items: [{ text: "修复登录鉴权", completed: false, status: "in_progress", activeForm: "修复登录鉴权" }],
+            } as AgentTimelineItem,
+          },
+          {
+            turnId: "turn-new",
+            timestamp: nowIso,
+            item: {
+              type: "tool_call",
+              callId: "new-css",
+              name: "read",
+              status: "completed",
+              error: null,
+              detail: { type: "read", filePath: "/styles/theme.css" },
+            } as AgentTimelineItem,
+          },
+        ],
+      },
+      onSteer: (issueKey) => {
+        mainSteers.push(issueKey);
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    const steerBtn = root.querySelector(".sd-steer-btn");
+    assert.ok(steerBtn, "跨回合 todo_drift 在新回合仍应渲染 Steer 按钮");
+    steerBtn.click();
+    assert.deepEqual(mainSteers, ["todo_drift"]);
+  });
+});

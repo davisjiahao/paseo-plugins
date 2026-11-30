@@ -4,11 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
-// 原因：在 T3 TDD RED 阶段导入服务端自动与手动 Steer 核心模块；业务背景：闭合 TC-SD001-04 与 TC-SD001-05；影响范围：server/auto-steer.ts。
+// 原因：在 T3 TDD RED 阶段导入服务端自动与手动 Steer 核心模块及子 Agent 准入校验；业务背景：覆盖子 Agent 摘要/手动 Steer 准入与自动 Steer 拒绝边界；影响范围：tests/auto-steer.test.ts。
 import {
   AutoSteerController,
   FIXED_AUTO_STEER_TEMPLATE,
+  FIXED_MANUAL_STEER_TEMPLATE,
   assertEligibleMainAgent,
+  assertEligibleSummaryOrManualSteerAgent,
   type AutoSteerAgentSnapshotLike,
   type AutoSteerPaseoLike,
   type AutoSteerTimelineEntryLike,
@@ -857,6 +859,501 @@ test("CR P1-02 (收口): SDK DAEMON_REQUEST_TIMEOUT 及未知错误保守归入 
     const diskUnclassified = (await store.readState()).autoSteerRecords?.["unknown-unclassified"];
     assert.equal(diskUnclassified?.status, "inflight");
     assert.equal(diskUnclassified?.turnCount, 1);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// 原因：新增子 Agent 准入与手动/自动 Steer 隔离 TDD 用例；业务背景：允许合格子 Agent 手动 Steer/摘要同时严禁自动 Steer 与不合格父会话；影响范围：server/auto-steer.ts。
+test("子 Agent 准入与手动 Steer 放行：自动 Steer 仍拒绝、权限等待拒绝、不合格父会话与 helper/background/internal 拒绝", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sd001-subagent-steer-"));
+  try {
+    const store = new SessionDockStateStore(tmpDir);
+    const nowMs = 1_796_000_020_000;
+    const settings = sessionDockSettingsSchema.parse({ autoSteerEnabled: true });
+    const loopEntries = createLoopingTurnEntries("turn-sub", nowMs - 10_000);
+
+    const mock = createMockPaseo({
+      "main-ok": {
+        snapshot: makeMainAgentSnapshot({ id: "main-ok" }),
+        entries: [],
+      },
+      "main-bg": {
+        snapshot: makeMainAgentSnapshot({ id: "main-bg", background: true }),
+        entries: [],
+      },
+      "main-archived": {
+        snapshot: makeMainAgentSnapshot({ id: "main-archived", archivedAt: "2026-11-29T09:00:00.000Z" }),
+        entries: [],
+      },
+      "child-ok": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-ok",
+          parentAgentId: "main-ok",
+          activeTurn: { turnId: "turn-sub", startedAt: "2026-11-29T08:50:00.000Z" },
+        }),
+        entries: loopEntries,
+      },
+      "child-label-ok": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-label-ok",
+          parentAgentId: null,
+          labels: { "paseo.parent-agent-id": "main-ok" },
+          activeTurn: { turnId: "turn-sub", startedAt: "2026-11-29T08:50:00.000Z" },
+        }),
+        entries: loopEntries,
+      },
+      "child-perm": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-perm",
+          parentAgentId: "main-ok",
+          activeTurn: { turnId: "turn-sub", startedAt: "2026-11-29T08:50:00.000Z" },
+          pendingPermissions: [{ id: "p-sub", status: "pending" }],
+        }),
+        entries: loopEntries,
+      },
+      "child-bad-parent-bg": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-bad-parent-bg",
+          parentAgentId: "main-bg",
+          activeTurn: { turnId: "turn-sub", startedAt: "2026-11-29T08:50:00.000Z" },
+        }),
+        entries: loopEntries,
+      },
+      "child-bad-parent-arch": {
+        snapshot: makeMainAgentSnapshot({ id: "child-bad-parent-arch", parentAgentId: "main-archived" }),
+        entries: loopEntries,
+      },
+      "child-missing-parent": {
+        snapshot: makeMainAgentSnapshot({ id: "child-missing-parent", parentAgentId: "no-such-main" }),
+        entries: loopEntries,
+      },
+      "grandchild": {
+        snapshot: makeMainAgentSnapshot({ id: "grandchild", parentAgentId: "child-ok" }),
+        entries: loopEntries,
+      },
+      "self-parent": {
+        snapshot: makeMainAgentSnapshot({ id: "self-parent", parentAgentId: "self-parent" }),
+        entries: loopEntries,
+      },
+      "child-bg": {
+        snapshot: makeMainAgentSnapshot({ id: "child-bg", parentAgentId: "main-ok", background: true }),
+        entries: loopEntries,
+      },
+      "child-internal": {
+        snapshot: makeMainAgentSnapshot({ id: "child-internal", parentAgentId: "main-ok", internal: true }),
+        entries: loopEntries,
+      },
+      "child-helper": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-helper",
+          parentAgentId: "main-ok",
+          title: "[Handoff Writer] child",
+        }),
+        entries: loopEntries,
+      },
+      "child-insight": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-insight",
+          parentAgentId: "main-ok",
+          labels: { "observatory.role": "insight" },
+        }),
+        entries: loopEntries,
+      },
+      "child-no-ws": {
+        snapshot: makeMainAgentSnapshot({ id: "child-no-ws", parentAgentId: "main-ok", workspaceId: "" }),
+        entries: loopEntries,
+      },
+    });
+
+    const controller = new AutoSteerController({
+      store,
+      getSettings: () => settings,
+      now: () => nowMs,
+    });
+
+    // ① 合格子 Agent（direct 与 label）通过 assertEligibleSummaryOrManualSteerAgent，但被 assertEligibleMainAgent 与自动 Steer 严格拒绝
+    assert.equal((await assertEligibleSummaryOrManualSteerAgent(mock.paseo, "child-ok")).ok, true);
+    assert.equal((await assertEligibleSummaryOrManualSteerAgent(mock.paseo, "child-label-ok")).ok, true);
+    assert.equal((await assertEligibleMainAgent(mock.paseo, "child-ok")).ok, false);
+    assert.equal((await assertEligibleMainAgent(mock.paseo, "child-label-ok")).ok, false);
+    assert.equal((await controller.evaluateAndMaybeSteer(mock.paseo, "child-ok", "poll")).steered, false);
+    assert.equal((await controller.evaluateAndMaybeSteer(mock.paseo, "child-label-ok", "hook")).steered, false);
+    assert.equal(mock.sendCalls.length, 0);
+
+    // ② 不合格父会话 / 孙子 / 自指 / helper / background / internal / 无工作区均被拒绝
+    for (const badId of [
+      "child-bad-parent-bg",
+      "child-bad-parent-arch",
+      "child-missing-parent",
+      "grandchild",
+      "self-parent",
+      "child-bg",
+      "child-internal",
+      "child-helper",
+      "child-insight",
+      "child-no-ws",
+    ]) {
+      assert.equal((await assertEligibleSummaryOrManualSteerAgent(mock.paseo, badId)).ok, false, `${badId} 应被拒绝`);
+    }
+
+    // ③ 合格子 Agent 手动 Steer 成功，走安全模板且禁传 sourceAgentId
+    const manualOk = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-ok",
+      expectedTurnId: "turn-sub",
+    });
+    assert.equal(manualOk.ok, true);
+    assert.equal(mock.sendCalls.length, 1);
+    assert.equal(mock.sendCalls[0]!.agentId, "child-ok");
+    assert.equal(mock.sendCalls[0]!.prompt, FIXED_MANUAL_STEER_TEMPLATE);
+    assert.deepEqual(mock.sendCalls[0]!.options, { activeTurnBehavior: "steer" });
+    assert.equal("sourceAgentId" in (mock.sendCalls[0]!.options ?? {}), false);
+
+    // ④ 权限等待中的子 Agent 拒绝手动 Steer；不合格父会话拒绝手动 Steer
+    const permRes = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-perm",
+      expectedTurnId: "turn-sub",
+    });
+    assert.equal(permRes.ok, false);
+    assert.equal(permRes.code, "PERMISSION_PENDING");
+
+    const badParentRes = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-bad-parent-bg",
+      expectedTurnId: "turn-sub",
+    });
+    assert.equal(badParentRes.ok, false);
+    assert.equal(badParentRes.code, "INVALID_TARGET");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CR P1-3: 父会话 refresh 期间子会话变权限等待 / 切回合 / 归档 / 改挂父会话，手动 Steer 均拦截拒绝发送", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sd001-autosteer-p1-3-"));
+  try {
+    const nowMs = 1_796_000_000_000;
+    const settings = sessionDockSettingsSchema.parse({ autoSteerEnabled: false });
+    const store = new SessionDockStateStore(tmpDir);
+    const loopEntries = createLoopingTurnEntries("turn-sub", nowMs - 10_000);
+
+    const mainBase = makeMainAgentSnapshot({ id: "main-race" });
+    const mainOther = makeMainAgentSnapshot({ id: "main-other" });
+
+    // 原因：构造 4 组子 Agent，并在 postRead 阶段的父会话 refresh() 期间外部篡改对应子会话快照；业务背景：锁定 CR P1-3 发送前子快照过期竞态修复；影响范围：assertEligibleSummaryOrManualSteerAgent 与 triggerManualSteer。
+    let raceMutator: (() => void) | null = null;
+    const mock = createMockPaseo({
+      "main-race": {
+        snapshot: mainBase,
+        entries: [],
+        refreshQueue: [
+          mainBase,
+          async () => {
+            raceMutator?.();
+            return mainBase;
+          },
+          mainBase,
+          async () => {
+            raceMutator?.();
+            return mainBase;
+          },
+          mainBase,
+          async () => {
+            raceMutator?.();
+            return mainBase;
+          },
+          mainBase,
+          async () => {
+            raceMutator?.();
+            return mainBase;
+          },
+        ],
+      },
+      "main-other": {
+        snapshot: mainOther,
+        entries: [],
+      },
+      "child-race-perm": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-race-perm",
+          parentAgentId: "main-race",
+          activeTurn: { turnId: "turn-sub" },
+        }),
+        entries: loopEntries,
+      },
+      "child-race-turn": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-race-turn",
+          parentAgentId: "main-race",
+          activeTurn: { turnId: "turn-sub" },
+        }),
+        entries: loopEntries,
+      },
+      "child-race-arch": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-race-arch",
+          parentAgentId: "main-race",
+          activeTurn: { turnId: "turn-sub" },
+        }),
+        entries: loopEntries,
+      },
+      "child-race-reparent": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-race-reparent",
+          parentAgentId: "main-race",
+          activeTurn: { turnId: "turn-sub" },
+        }),
+        entries: loopEntries,
+      },
+    });
+
+    const controller = new AutoSteerController({
+      store,
+      getSettings: () => settings,
+      now: () => nowMs,
+    });
+
+    raceMutator = () => {
+      mock.agents["child-race-perm"]!.snapshot = makeMainAgentSnapshot({
+        id: "child-race-perm",
+        parentAgentId: "main-race",
+        activeTurn: { turnId: "turn-sub" },
+        pendingPermissions: [{ id: "p-race", status: "pending" }],
+      });
+    };
+    const resPerm = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-race-perm",
+      expectedTurnId: "turn-sub",
+    });
+    assert.equal(resPerm.ok, false);
+    assert.equal(resPerm.code, "PERMISSION_PENDING");
+
+    raceMutator = () => {
+      mock.agents["child-race-turn"]!.snapshot = makeMainAgentSnapshot({
+        id: "child-race-turn",
+        parentAgentId: "main-race",
+        activeTurn: { turnId: "turn-next" },
+      });
+    };
+    const resTurn = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-race-turn",
+      expectedTurnId: "turn-sub",
+    });
+    assert.equal(resTurn.ok, false);
+    assert.equal(resTurn.code, "STALE_TURN");
+
+    raceMutator = () => {
+      mock.agents["child-race-arch"]!.snapshot = makeMainAgentSnapshot({
+        id: "child-race-arch",
+        parentAgentId: "main-race",
+        activeTurn: { turnId: "turn-sub" },
+        archivedAt: "2026-11-30T00:00:00.000Z",
+      });
+    };
+    const resArch = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-race-arch",
+      expectedTurnId: "turn-sub",
+    });
+    assert.equal(resArch.ok, false);
+    assert.equal(resArch.code, "INVALID_TARGET");
+
+    raceMutator = () => {
+      mock.agents["child-race-reparent"]!.snapshot = makeMainAgentSnapshot({
+        id: "child-race-reparent",
+        parentAgentId: "main-other",
+        activeTurn: { turnId: "turn-sub" },
+      });
+    };
+    const resReparent = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-race-reparent",
+      expectedTurnId: "turn-sub",
+    });
+    assert.equal(resReparent.ok, false);
+    assert.equal(resReparent.code, "INVALID_TARGET");
+
+    assert.equal(mock.sendCalls.length, 0);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CR P1-2: 手动 Steer 对齐慢工具时间戳/观测起点、跨回合 Todo 漂移与 lastActivityAt stuck，并隔离旧回合失败", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sd001-autosteer-p1-2-"));
+  try {
+    let nowMs = 1_796_000_000_000;
+    const settings = sessionDockSettingsSchema.parse({ autoSteerEnabled: false });
+    const store = new SessionDockStateStore(tmpDir);
+
+    const mock = createMockPaseo({
+      "main-ok": {
+        snapshot: makeMainAgentSnapshot({ id: "main-ok" }),
+        entries: [],
+      },
+      // 1) 无 detail.durationMs 但有条目 timestamp 的 running 慢工具（主/子一致）
+      "child-slow-ts": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-slow-ts",
+          parentAgentId: "main-ok",
+          activeTurn: { turnId: "turn-slow" },
+        }),
+        entries: [
+          {
+            turnId: "turn-slow",
+            timestamp: new Date(nowMs - 25_000).toISOString(),
+            item: {
+              type: "tool_call",
+              callId: "call-slow-ts",
+              name: "shell",
+              status: "running",
+              error: null,
+              detail: { type: "shell", command: "npm run build" },
+            } as AgentTimelineItem,
+          },
+        ],
+      },
+      // 2) 无 detail.durationMs 且无条目 timestamp，依赖服务端 toolFirstSeenAt 轻量观测计时
+      "main-slow-obs": {
+        snapshot: makeMainAgentSnapshot({
+          id: "main-slow-obs",
+          activeTurn: { turnId: "turn-obs" },
+          updatedAt: undefined,
+        }),
+        entries: [
+          {
+            turnId: "turn-obs",
+            item: {
+              type: "tool_call",
+              callId: "call-slow-obs",
+              name: "shell",
+              status: "running",
+              error: null,
+              detail: { type: "shell", command: "sleep 30" },
+            } as AgentTimelineItem,
+          },
+        ],
+      },
+      // 3) 跨回合 todo_drift（turn-1 建 Todo，turn-2 无关工具）
+      "child-cross-todo": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-cross-todo",
+          parentAgentId: "main-ok",
+          activeTurn: { turnId: "turn-2" },
+        }),
+        entries: [
+          {
+            turnId: "turn-1",
+            timestamp: new Date(nowMs - 60_000).toISOString(),
+            item: {
+              type: "todo",
+              items: [
+                { text: "修复登录鉴权", completed: false, status: "in_progress", activeForm: "修复登录鉴权" },
+              ],
+            } as AgentTimelineItem,
+          },
+          {
+            turnId: "turn-2",
+            timestamp: new Date(nowMs - 5_000).toISOString(),
+            item: {
+              type: "tool_call",
+              callId: "c-css-1",
+              name: "read",
+              status: "completed",
+              error: null,
+              detail: { type: "read", filePath: "/styles/theme.css" },
+            } as AgentTimelineItem,
+          },
+        ],
+      },
+      // 4) 旧回合 repeat_fail 不得泄漏到当前干净回合
+      "child-old-fail-only": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-old-fail-only",
+          parentAgentId: "main-ok",
+          activeTurn: { turnId: "turn-2" },
+        }),
+        entries: [
+          ...createRepeatFailTurnEntries("turn-1", nowMs - 80_000),
+          {
+            turnId: "turn-2",
+            timestamp: new Date(nowMs - 2_000).toISOString(),
+            item: {
+              type: "tool_call",
+              callId: "c-clean-1",
+              name: "read",
+              status: "completed",
+              error: null,
+              detail: { type: "read", filePath: "src/ok.ts" },
+            } as AgentTimelineItem,
+          },
+        ],
+      },
+      // 5) 透传 lastActivityAt 触发 stuck（无 updatedAt 且尾窗为空）
+      "child-stuck-activity": {
+        snapshot: makeMainAgentSnapshot({
+          id: "child-stuck-activity",
+          parentAgentId: "main-ok",
+          activeTurn: { turnId: "turn-stuck" },
+          updatedAt: undefined,
+          lastActivityAt: new Date(nowMs - 11 * 60_000).toISOString(),
+        }),
+        entries: [],
+      },
+    });
+
+    const controller = new AutoSteerController({
+      store,
+      getSettings: () => settings,
+      now: () => nowMs,
+    });
+
+    const slowTsRes = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-slow-ts",
+      expectedTurnId: "turn-slow",
+      issueKey: "slow_tool:call-slow-ts",
+    });
+    assert.equal(slowTsRes.ok, true);
+    assert.equal(slowTsRes.code, "OK");
+
+    const obsFirstRes = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "main-slow-obs",
+      expectedTurnId: "turn-obs",
+      issueKey: "slow_tool:call-slow-obs",
+    });
+    assert.equal(obsFirstRes.ok, false);
+    assert.equal(obsFirstRes.code, "NO_ACTIVE_ISSUE");
+
+    nowMs += 21_000;
+    const obsSecondRes = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "main-slow-obs",
+      expectedTurnId: "turn-obs",
+      issueKey: "slow_tool:call-slow-obs",
+    });
+    assert.equal(obsSecondRes.ok, true);
+    assert.equal(obsSecondRes.code, "OK");
+
+    const todoDriftRes = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-cross-todo",
+      expectedTurnId: "turn-2",
+      issueKey: "todo_drift",
+    });
+    assert.equal(todoDriftRes.ok, true);
+    assert.equal(todoDriftRes.code, "OK");
+
+    const oldFailRes = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-old-fail-only",
+      expectedTurnId: "turn-2",
+    });
+    assert.equal(oldFailRes.ok, false);
+    assert.equal(oldFailRes.code, "NO_ACTIVE_ISSUE");
+
+    const stuckRes = await controller.triggerManualSteer(mock.paseo, {
+      agentId: "child-stuck-activity",
+      expectedTurnId: "turn-stuck",
+      issueKey: "stuck:idle",
+    });
+    assert.equal(stuckRes.ok, true);
+    assert.equal(stuckRes.code, "OK");
+
+    assert.equal(mock.sendCalls.length, 4);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

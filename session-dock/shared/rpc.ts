@@ -33,12 +33,23 @@ export const SessionSummaryDtoSchema = z.object({
 
 export type SessionSummaryDto = z.infer<typeof SessionSummaryDtoSchema>;
 
-// 原因：定义单主会话远端 HUD 聚合状态 Schema；业务背景：CONTRACT-SD001-02；影响范围：get-hud-state 与 refresh-summary。
+// 原因：定义子 Agent 聚合进度摘要与运行态 Schema；业务背景：主会话 get-hud-state 聚合返回各子任务摘要状态；影响范围：shared/rpc.ts、server/rpc.ts 与客户端阶段 B。
+export const SubagentSummaryStateSchema = z.object({
+  agentId: z.string(),
+  summary: SessionSummaryDtoSchema.nullable(),
+  summaryRunning: z.boolean(),
+});
+
+export type SubagentSummaryState = z.infer<typeof SubagentSummaryStateSchema>;
+
+// 原因：定义单主会话远端 HUD 聚合状态 Schema（含可选子 Agent 摘要映射）；业务背景：CONTRACT-SD001-02 及子 Agent 监工聚合需求；影响范围：get-hud-state 与 refresh-summary。
 export const SessionHudRemoteStateSchema = z.object({
   agentId: z.string(),
   summary: SessionSummaryDtoSchema.nullable(),
   summaryRunning: z.boolean(),
   autoSteer: AutoSteerInfoSchema,
+  // 原因：新增可选 subagentSummaries 按子 Agent agentId 聚合摘要与运行态；业务背景：主会话统一获取各子任务摘要与运行态；影响范围：get-hud-state。
+  subagentSummaries: z.record(z.string(), SubagentSummaryStateSchema).optional(),
 });
 
 export type SessionHudRemoteState = z.infer<typeof SessionHudRemoteStateSchema>;

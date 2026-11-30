@@ -1,4 +1,9 @@
-import type { LiveIssue } from "../shared/hud-rules";
+import type { LiveIssue, SessionHudEvaluation } from "../shared/hud-rules";
+import {
+  isEligibleDockParent,
+  resolveParentAgentId,
+  type SubagentSnapshotLike,
+} from "../shared/subagents";
 
 // 原因：锁定客户端 UI 状态持久化键前缀与去重上限（16 键）；业务背景：03 §2.2/§5 唯一键 session-dock:ui:v1:<agentId>；影响范围：client/ui-state.ts。
 export const UI_STATE_STORAGE_PREFIX = "session-dock:ui:v1:";
@@ -42,6 +47,43 @@ export interface ReconcileDockUiInput {
   readonly isMainRunning: boolean;
   readonly hasActiveAlert: boolean;
   readonly hasIncompleteTodo: boolean;
+  readonly activeHighIssues: readonly Pick<LiveIssue, "key">[];
+}
+
+// 原因：约束 isMainDockAgent 的入参最小结构，兼容完整快照与轻量单测夹具；业务背景：子 Agent 自身会话不渲染 Dock/胶囊；影响范围：client/ui-state.ts 与 index.client.tsx。
+export type DockAgentEligibilityLike = Pick<
+  SubagentSnapshotLike,
+  "archivedAt" | "background" | "internal" | "workspaceId" | "parentAgentId" | "labels"
+> & {
+  readonly id?: string;
+};
+
+// 原因：定义子 Agent 评估入口最小结构，支持聚合主与子任务的告警统计；业务背景：供 aggregateDockAlertState 汇总子告警；影响范围：client/ui-state.ts。
+export interface DockAlertSubagentEntry {
+  readonly evaluation:
+    | (Pick<SessionHudEvaluation, "liveIssues" | "activeHighIssues" | "hasActiveAlert"> & {
+        readonly testStatus?: SessionHudEvaluation["testStatus"];
+      })
+    | null;
+}
+
+// 原因：定义 aggregateDockAlertState 入参结构；业务背景：将主会话与各直属子 Agent 评估结果合成为统一折叠/告警视图；影响范围：client/ui-state.ts 与 index.client.tsx。
+export interface AggregateDockAlertStateInput {
+  readonly mainEvaluation:
+    | (Pick<SessionHudEvaluation, "liveIssues" | "activeHighIssues" | "hasActiveAlert"> & {
+        readonly testStatus?: SessionHudEvaluation["testStatus"];
+      })
+    | null;
+  readonly subagents: readonly Pick<SubagentSnapshotLike, "id">[];
+  readonly subagentEvaluations?: Readonly<Record<string, DockAlertSubagentEntry | undefined>> | null;
+}
+
+// 原因：定义主+子聚合后的告警计数与高危键集合（子键按 subagent:<id>:<key> 隔离）；业务背景：子告警穿透主折叠且多子任务同名告警独立破窗；影响范围：client/ui-state.ts 与 index.client.tsx。
+export interface DockAlertAggregation {
+  readonly subHighCount: number;
+  readonly subAlertCount: number;
+  readonly subAlertAgentCount: number;
+  readonly hasActiveAlert: boolean;
   readonly activeHighIssues: readonly Pick<LiveIssue, "key">[];
 }
 
@@ -293,4 +335,56 @@ export function reconcileDockUiState(
     );
   }
   return result;
+}
+
+/**
+ * 原因：判断会话是否具备挂载 Dock 与胶囊的主会话资格；
+ * 业务背景：严格遵循"只在主会话展示"，子 Agent 自身即使有子任务也不得渲染 Dock/胶囊；
+ * 影响范围：client/ui-state.ts 与 index.client.tsx。
+ */
+export function isMainDockAgent(agent: DockAgentEligibilityLike | null | undefined): boolean {
+  if (!agent) return false;
+  return isEligibleDockParent(agent) && resolveParentAgentId(agent) === null;
+}
+
+/**
+ * 原因：聚合主会话与直属子 Agent 的 HUD 告警计数、活跃告警标志及命名空间隔离的高危键；
+ * 业务背景：子 Agent 高危告警以 subagent:<id>:<key> 隔离并穿透主卡片折叠，同时向主头部/HUD 区域提供子任务汇总；
+ * 影响范围：client/ui-state.ts、index.client.tsx 与 client/web.ts。
+ */
+export function aggregateDockAlertState(input: AggregateDockAlertStateInput): DockAlertAggregation {
+  const activeHighIssues: Array<Pick<LiveIssue, "key">> = (input.mainEvaluation?.activeHighIssues ?? []).map(
+    (issue) => ({ key: issue.key }),
+  );
+  const seenSubIds = new Set<string>();
+  let subHighCount = 0;
+  let subAlertCount = 0;
+  let subAlertAgentCount = 0;
+
+  for (const sub of input.subagents) {
+    if (!sub.id || seenSubIds.has(sub.id)) continue;
+    seenSubIds.add(sub.id);
+    const subEval = input.subagentEvaluations?.[sub.id]?.evaluation;
+    if (!subEval) continue;
+
+    // 原因：子任务总告警数与单任务 hasActiveAlert 口径对齐（liveIssues + 测试失败）；业务背景：供主 HUD 汇总展示；影响范围：subAlertCount。
+    const subAlerts = subEval.liveIssues.length + (subEval.testStatus?.status === "failed" ? 1 : 0);
+    subHighCount += subEval.activeHighIssues.length;
+    subAlertCount += subAlerts;
+    if (subEval.hasActiveAlert || subAlerts > 0) {
+      subAlertAgentCount += 1;
+    }
+    // 原因：为每个子 Agent 高危告警键加 subagent:<id>: 前缀；业务背景：折叠确认按子任务隔离，避免 child-1 折叠掩盖 child-2 同类告警；影响范围：Priority 1 破窗展开。
+    for (const issue of subEval.activeHighIssues) {
+      activeHighIssues.push({ key: `subagent:${sub.id}:${issue.key}` });
+    }
+  }
+
+  return {
+    subHighCount,
+    subAlertCount,
+    subAlertAgentCount,
+    hasActiveAlert: Boolean(input.mainEvaluation?.hasActiveAlert) || subAlertCount > 0 || subAlertAgentCount > 0,
+    activeHighIssues,
+  };
 }

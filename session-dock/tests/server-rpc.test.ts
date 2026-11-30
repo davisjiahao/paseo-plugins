@@ -172,6 +172,27 @@ test("TC-SD001-10: 3 条注册 RPC handler 合法/非法/子 Agent/异步切回�
         snapshot: makeRpcAgentSnapshot({ id: "child-1", parentAgentId: "main-1" }),
         entries: makeLoopingEntries("turn-1", nowMs - 10_000),
       },
+      // 原因：新增不合格子 Agent、background、internal、helper 桩数据；业务背景：验证 3 条 RPC 仅放行合格子 Agent 并拒绝不合格目标；影响范围：tests/server-rpc.test.ts。
+      "child-bad-parent": {
+        snapshot: makeRpcAgentSnapshot({ id: "child-bad-parent", parentAgentId: "missing-parent" }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+      "bg-1": {
+        snapshot: makeRpcAgentSnapshot({ id: "bg-1", background: true }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+      "internal-1": {
+        snapshot: makeRpcAgentSnapshot({ id: "internal-1", internal: true }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+      "helper-1": {
+        snapshot: makeRpcAgentSnapshot({
+          id: "helper-1",
+          parentAgentId: "main-1",
+          labels: { "observatory.role": "insight" },
+        }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
       "idle-1": {
         snapshot: makeRpcAgentSnapshot({ id: "idle-1", status: "idle", activeTurn: null }),
         entries: [],
@@ -289,7 +310,7 @@ test("TC-SD001-10: 3 条注册 RPC handler 合法/非法/子 Agent/异步切回�
       await assert.rejects(() => harness.invokeRpc(triggerSteerRpc, { agentId: "main-1", expectedTurnId: "" }, paseo));
       await assert.rejects(() => harness.invokeRpc(refreshSummaryRpc, {}, paseo));
 
-      // ② get-hud-state 合法主会话 vs 非法子 Agent/未知目标
+      // ② get-hud-state 合法主会话与合格子 Agent 放行 vs 不合格子 Agent/未知目标拒绝
       const hudOk = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
         getHudStateRpc,
         { agentId: "main-1" },
@@ -301,22 +322,27 @@ test("TC-SD001-10: 3 条注册 RPC handler 合法/非法/子 Agent/异步切回�
         assert.equal("autoSteerStats" in hudOk.state, false);
       }
 
+      // 原因：合格子 Agent child-1 现在允许直接调用 get-hud-state，不合格目标仍返回 INVALID_TARGET；业务背景：阶段 A 放行合格子 Agent RPC；影响范围：tests/server-rpc.test.ts。
       const hudChild = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
         getHudStateRpc,
         { agentId: "child-1" },
         paseo,
       );
-      assert.equal(hudChild.ok, false);
-      assert.equal(hudChild.code, "INVALID_TARGET");
-      assert.equal(hudChild.state, null);
+      assert.equal(hudChild.ok, true);
+      if (hudChild.ok) {
+        assert.equal(hudChild.state.agentId, "child-1");
+      }
 
-      const hudUnknown = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
-        getHudStateRpc,
-        { agentId: "missing-agent" },
-        paseo,
-      );
-      assert.equal(hudUnknown.ok, false);
-      assert.equal(hudUnknown.code, "INVALID_TARGET");
+      for (const badId of ["child-bad-parent", "bg-1", "internal-1", "helper-1", "missing-agent"]) {
+        const hudBad = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+          getHudStateRpc,
+          { agentId: badId },
+          paseo,
+        );
+        assert.equal(hudBad.ok, false, `${badId} getHudState 应返回 false`);
+        assert.equal(hudBad.code, "INVALID_TARGET");
+        assert.equal(hudBad.state, null);
+      }
 
       // ③ trigger-steer 全分支校验
       const steerOk = await harness.invokeRpc<ReturnType<typeof TriggerSteerOutputSchema.parse>>(
@@ -332,10 +358,22 @@ test("TC-SD001-10: 3 条注册 RPC handler 合法/非法/子 Agent/异步切回�
       // 手动 Steer 不消耗自动配额
       assert.equal(steerOk.autoSteer?.count, 0);
 
+      // 原因：合格子 Agent child-1 允许手动 trigger-steer，不合格父会话 child-bad-parent 仍返回 INVALID_TARGET；业务背景：支持行内手动 Steer 合格子 Agent；影响范围：tests/server-rpc.test.ts。
+      const steerChildOk = await harness.invokeRpc<ReturnType<typeof TriggerSteerOutputSchema.parse>>(
+        triggerSteerRpc,
+        { agentId: "child-1", expectedTurnId: "turn-1" },
+        paseo,
+      );
+      assert.equal(steerChildOk.ok, true);
+      assert.equal(steerChildOk.code, "OK");
+      assert.equal(sendCalls.length, 2);
+      assert.equal(sendCalls[1]!.agentId, "child-1");
+      assert.equal("sourceAgentId" in (sendCalls[1]!.options ?? {}), false);
+
       assert.equal(
         (await harness.invokeRpc<ReturnType<typeof TriggerSteerOutputSchema.parse>>(
           triggerSteerRpc,
-          { agentId: "child-1", expectedTurnId: "turn-1" },
+          { agentId: "child-bad-parent", expectedTurnId: "turn-1" },
           paseo,
         )).code,
         "INVALID_TARGET",
@@ -363,7 +401,7 @@ test("TC-SD001-10: 3 条注册 RPC handler 合法/非法/子 Agent/异步切回�
         paseo,
       );
       assert.equal(staleRes.code, "STALE_TURN");
-      assert.equal(sendCalls.length, 1);
+      assert.equal(sendCalls.length, 2);
 
       // 仅旧回合存在告警 -> NO_ACTIVE_ISSUE
       assert.equal(
@@ -386,10 +424,11 @@ test("TC-SD001-10: 3 条注册 RPC handler 合法/非法/子 Agent/异步切回�
       );
 
       // ④ refresh-summary 五分支完整校验
+      // 原因：改用不合格子 Agent child-bad-parent 校验 refresh-summary 的 INVALID_TARGET 分支；业务背景：合格子 Agent child-1 已放行刷新摘要；影响范围：tests/server-rpc.test.ts。
       // 分支 (2) INVALID_TARGET
       const refInvalid = await harness.invokeRpc<ReturnType<typeof RefreshSummaryOutputSchema.parse>>(
         refreshSummaryRpc,
-        { agentId: "child-1" },
+        { agentId: "child-bad-parent" },
         paseo,
       );
       assert.equal(refInvalid.ok, false);
@@ -708,6 +747,392 @@ test("CR P1-01 & P1-05: 手动 trigger-steer 在阻塞读状态期间换回合/�
         await Promise.allSettled([...pendingSummaryCloses, ...pendingStoreOps]);
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// 原因：新增主会话 getHudState 聚合 subagentSummaries、子 Agent Hook/15s 巡检摘要触发及自动 Steer 隔离 TDD 用例；业务背景：验收阶段 A 服务端全部契约；影响范围：server/rpc.ts、index.server.ts。
+test("主会话 getHudState 返回 subagentSummaries 且 Hook 与 15s 巡检仅对合格子 Agent 触发摘要（不触发自动 Steer）", async (t) => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sd001-subagent-hud-"));
+  const nowMs = 1_796_000_100_000;
+  try {
+    const store = new SessionDockStateStore(tmpDir);
+    const sendCalls: Array<{ agentId: string; prompt: string }> = [];
+    const summaryPrompts: Array<string | undefined> = [];
+    let spawnCount = 0;
+
+    const agents: Record<string, { snapshot: AutoSteerAgentSnapshotLike; entries: AutoSteerTimelineEntryLike[] }> = {
+      "main-1": {
+        snapshot: makeRpcAgentSnapshot({ id: "main-1", status: "idle", activeTurn: null }),
+        entries: [{ turnId: "t-m", timestamp: new Date(nowMs - 10_000).toISOString(), item: { type: "assistant_message", text: "主控待命" } }],
+      },
+      "child-ok": {
+        snapshot: makeRpcAgentSnapshot({ id: "child-ok", parentAgentId: "main-1", status: "running" }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+      "child-archived": {
+        snapshot: makeRpcAgentSnapshot({
+          id: "child-archived",
+          parentAgentId: "main-1",
+          archivedAt: "2026-11-29T09:00:00.000Z",
+        }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+      "child-bg": {
+        snapshot: makeRpcAgentSnapshot({ id: "child-bg", parentAgentId: "main-1", background: true }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+      "child-internal": {
+        snapshot: makeRpcAgentSnapshot({ id: "child-internal", parentAgentId: "main-1", internal: true }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+      "child-helper": {
+        snapshot: makeRpcAgentSnapshot({
+          id: "child-helper",
+          parentAgentId: "main-1",
+          title: "[Handoff Writer] child",
+        }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+      "child-other-main": {
+        snapshot: makeRpcAgentSnapshot({ id: "child-other-main", parentAgentId: "main-2" }),
+        entries: makeLoopingEntries("turn-1", nowMs - 10_000),
+      },
+    };
+
+    const paseo = {
+      agents: {
+        ref(id: string) {
+          const row = agents[id];
+          return {
+            get archivedAt() {
+              return row?.snapshot.archivedAt ?? null;
+            },
+            get activeTurn() {
+              return row?.snapshot.activeTurn ?? null;
+            },
+            current() {
+              return row ? row.snapshot : null;
+            },
+            async refresh() {
+              return row ? { agent: row.snapshot } : null;
+            },
+            timeline: {
+              async refetch() {
+                return { entries: row ? row.entries : [] };
+              },
+              async append() {
+                return { seq: 1, epoch: "e1" };
+              },
+            },
+            async send(prompt: string) {
+              sendCalls.push({ agentId: id, prompt });
+            },
+          };
+        },
+        async list() {
+          return {
+            entries: Object.values(agents).map((row) => ({ agent: row.snapshot })),
+          };
+        },
+      },
+    };
+
+    t.mock.timers.enable({ apis: ["setInterval"], now: nowMs });
+    const harness = createMockServerHarness(
+      sessionDockSettingsSchema.parse({
+        autoSteerEnabled: true,
+        summaryEnabled: true,
+        summaryIntervalSec: 60,
+      }),
+    );
+
+    const cleanup = createSessionDockServer(harness.server, {
+      store,
+      now: () => nowMs,
+      pollIntervalMs: 15_000,
+      summarizerOptions: {
+        turnDebounceMs: 10,
+        spawnRunner: (_cmd, _args, options) => {
+          spawnCount += 1;
+          summaryPrompts.push(options.prompt);
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const emitter = Object.assign(new EventEmitter(), {
+            stdout,
+            stderr,
+            pid: 9000 + spawnCount,
+            killed: false,
+            kill: () => true,
+          }) as EventEmitter & SummaryChildProcessLike;
+          queueMicrotask(() => {
+            stdout.write(JSON.stringify({ goal: "子任务摘要已更新", progress_current: "正在修复", review_findings: [] }));
+            stdout.end();
+            stderr.end();
+            emitter.emit("close", 0, null);
+          });
+          return emitter;
+        },
+      },
+    });
+
+    try {
+      // ① 触发子 Agent Hook（turn.before / permission.after）-> 推进摘要活动，但绝不触发自动 Steer
+      const turnBeforeHandlers = harness.hookHandlers.get("agent.turn.before") ?? [];
+      const permAfterHandlers = harness.hookHandlers.get("agent.permission.after") ?? [];
+      for (const h of turnBeforeHandlers) {
+        await h({ agent: agents["child-ok"]!.snapshot, turnId: "turn-1" }, { paseo, signal: new AbortController().signal });
+      }
+      for (const h of permAfterHandlers) {
+        await h({ agent: agents["child-ok"]!.snapshot }, { paseo, signal: new AbortController().signal });
+      }
+      assert.equal(sendCalls.length, 0, "permission.after 不得对子 Agent 触发自动 Steer");
+
+      // ② 推进 15s 巡检 -> 合格子 Agent 触发摘要，仍不触发自动 Steer
+      t.mock.timers.tick(15_000);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(sendCalls.length, 0, "15s 巡检不得对子 Agent 触发自动 Steer");
+      assert.ok(spawnCount >= 1, "合格子 Agent 应由 15s 巡检触发周期摘要");
+
+      // ③ 主会话 getHudState 返回 subagentSummaries，仅包含合格未归档直属子 Agent child-ok
+      const hudMain = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1" },
+        paseo,
+      );
+      assert.equal(hudMain.ok, true);
+      if (hudMain.ok) {
+        const subs = hudMain.state.subagentSummaries ?? {};
+        assert.ok("child-ok" in subs, "应包含合格直属子 Agent child-ok");
+        assert.equal(subs["child-ok"]?.agentId, "child-ok");
+        assert.equal(subs["child-ok"]?.summary?.goal, "子任务摘要已更新");
+        assert.equal(subs["child-ok"]?.summaryRunning, false);
+        for (const excludedId of ["main-1", "child-archived", "child-bg", "child-internal", "child-helper", "child-other-main"]) {
+          assert.equal(excludedId in subs, false, `subagentSummaries 不应包含 ${excludedId}`);
+        }
+      }
+
+      // ④ 子 Agent 归档 Hook 清理并使 refreshSummary 返回 INVALID_TARGET（当 snapshot 也标记归档）
+      agents["child-ok"]!.snapshot = makeRpcAgentSnapshot({
+        id: "child-ok",
+        parentAgentId: "main-1",
+        archivedAt: "2026-11-29T09:05:00.000Z",
+      });
+      const archiveHandlers = harness.hookHandlers.get("agent.archive.after") ?? [];
+      for (const h of archiveHandlers) {
+        await h({ agent: agents["child-ok"]!.snapshot }, { paseo, signal: new AbortController().signal });
+      }
+      const hudAfterArchive = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1" },
+        paseo,
+      );
+      assert.equal(hudAfterArchive.ok, true);
+      if (hudAfterArchive.ok) {
+        assert.equal("child-ok" in (hudAfterArchive.state.subagentSummaries ?? {}), false);
+      }
+    } finally {
+      t.mock.timers.reset();
+      await cleanup();
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CR P1-2 & P1-3 RPC: trigger-steer 端到端对齐慢工具时间戳/跨回合 Todo/lastActivityAt stuck 且父刷新期间子变更拒绝发送", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sd001-rpc-p1-2-3-"));
+  const nowMs = 1_796_000_000_000;
+  try {
+    const sendCalls: Array<{ agentId: string; prompt: string }> = [];
+    let mutateChildOnNextParentRefresh: (() => void) | null = null;
+    const agents: Record<
+      string,
+      {
+        snapshot: AutoSteerAgentSnapshotLike;
+        entries: AutoSteerTimelineEntryLike[];
+      }
+    > = {
+      "main-1": {
+        snapshot: makeRpcAgentSnapshot({ id: "main-1" }),
+        entries: [],
+      },
+      "child-slow": {
+        snapshot: makeRpcAgentSnapshot({
+          id: "child-slow",
+          parentAgentId: "main-1",
+          activeTurn: { turnId: "turn-slow", startedAt: null },
+        }),
+        entries: [
+          {
+            turnId: "turn-slow",
+            timestamp: new Date(nowMs - 25_000).toISOString(),
+            item: {
+              type: "tool_call",
+              callId: "c-slow-1",
+              name: "shell",
+              status: "running",
+              error: null,
+              detail: { type: "shell", command: "npm run build" },
+            } as AgentTimelineItem,
+          },
+        ],
+      },
+      "child-todo": {
+        snapshot: makeRpcAgentSnapshot({
+          id: "child-todo",
+          parentAgentId: "main-1",
+          activeTurn: { turnId: "turn-2", startedAt: null },
+        }),
+        entries: [
+          {
+            turnId: "turn-1",
+            timestamp: new Date(nowMs - 60_000).toISOString(),
+            item: {
+              type: "todo",
+              items: [{ text: "修复支付回调", completed: false, status: "in_progress", activeForm: "修复支付回调" }],
+            } as AgentTimelineItem,
+          },
+          {
+            turnId: "turn-2",
+            timestamp: new Date(nowMs - 5_000).toISOString(),
+            item: {
+              type: "tool_call",
+              callId: "c-read-1",
+              name: "read",
+              status: "completed",
+              error: null,
+              detail: { type: "read", filePath: "README.md" },
+            } as AgentTimelineItem,
+          },
+        ],
+      },
+      "child-stuck": {
+        snapshot: makeRpcAgentSnapshot({
+          id: "child-stuck",
+          parentAgentId: "main-1",
+          activeTurn: { turnId: "turn-stuck", startedAt: null },
+          updatedAt: undefined,
+          lastActivityAt: new Date(nowMs - 11 * 60_000).toISOString(),
+        }),
+        entries: [],
+      },
+      "child-race": {
+        snapshot: makeRpcAgentSnapshot({
+          id: "child-race",
+          parentAgentId: "main-1",
+          activeTurn: { turnId: "turn-race", startedAt: null },
+        }),
+        entries: makeLoopingEntries("turn-race", nowMs - 10_000),
+      },
+    };
+
+    const paseo = {
+      agents: {
+        ref(id: string) {
+          const row = agents[id];
+          return {
+            get archivedAt() {
+              return row?.snapshot.archivedAt ?? null;
+            },
+            get activeTurn() {
+              return row?.snapshot.activeTurn ?? null;
+            },
+            current() {
+              return row ? row.snapshot : null;
+            },
+            async refresh() {
+              if (!row) return null;
+              if (id === "main-1" && mutateChildOnNextParentRefresh) {
+                const fn = mutateChildOnNextParentRefresh;
+                mutateChildOnNextParentRefresh = null;
+                fn();
+              }
+              return { agent: row.snapshot };
+            },
+            timeline: {
+              async refetch() {
+                return { entries: row ? row.entries : [] };
+              },
+              async append() {
+                return { seq: 1, epoch: "e1" };
+              },
+            },
+            async send(prompt: string) {
+              sendCalls.push({ agentId: id, prompt });
+            },
+          };
+        },
+      },
+    };
+
+    const harness = createMockServerHarness(sessionDockSettingsSchema.parse({ summaryEnabled: false }));
+    const cleanup = createSessionDockServer(harness.server, {
+      store: new SessionDockStateStore(tmpDir),
+      now: () => nowMs,
+      pollIntervalMs: 0,
+    });
+
+    try {
+      const slowRes = await harness.invokeRpc<ReturnType<typeof TriggerSteerOutputSchema.parse>>(
+        triggerSteerRpc,
+        { agentId: "child-slow", expectedTurnId: "turn-slow", issueKey: "slow_tool:c-slow-1" },
+        paseo,
+      );
+      assert.equal(slowRes.ok, true);
+
+      const todoRes = await harness.invokeRpc<ReturnType<typeof TriggerSteerOutputSchema.parse>>(
+        triggerSteerRpc,
+        { agentId: "child-todo", expectedTurnId: "turn-2", issueKey: "todo_drift" },
+        paseo,
+      );
+      assert.equal(todoRes.ok, true);
+
+      const stuckRes = await harness.invokeRpc<ReturnType<typeof TriggerSteerOutputSchema.parse>>(
+        triggerSteerRpc,
+        { agentId: "child-stuck", expectedTurnId: "turn-stuck", issueKey: "stuck:idle" },
+        paseo,
+      );
+      assert.equal(stuckRes.ok, true);
+
+      // 父刷新第2次（即 postRead 阶段）将 child-race 置为权限等待 -> 必须拦截
+      let parentRefreshCount = 0;
+      const origMainRef = paseo.agents.ref("main-1");
+      const racePaseo = {
+        agents: {
+          ref(id: string) {
+            if (id !== "main-1") return paseo.agents.ref(id);
+            return {
+              ...origMainRef,
+              async refresh() {
+                parentRefreshCount += 1;
+                if (parentRefreshCount === 2) {
+                  agents["child-race"]!.snapshot = makeRpcAgentSnapshot({
+                    id: "child-race",
+                    parentAgentId: "main-1",
+                    activeTurn: { turnId: "turn-race", startedAt: null },
+                    pendingPermissions: [{ id: "p-race", status: "pending" }],
+                  });
+                }
+                return { agent: agents["main-1"]!.snapshot };
+              },
+            };
+          },
+        },
+      };
+
+      const raceRes = await harness.invokeRpc<ReturnType<typeof TriggerSteerOutputSchema.parse>>(
+        triggerSteerRpc,
+        { agentId: "child-race", expectedTurnId: "turn-race" },
+        racePaseo,
+      );
+      assert.equal(raceRes.ok, false);
+      assert.equal(raceRes.code, "PERMISSION_PENDING");
+      assert.equal(sendCalls.length, 3);
+    } finally {
+      await cleanup();
     }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });

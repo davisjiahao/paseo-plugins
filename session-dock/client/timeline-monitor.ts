@@ -3,6 +3,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { ZodType, output as ZodOutput } from "zod";
 import {
+  buildActiveTurnEvaluationEntries,
   evaluateSessionHud,
   toEpochMs,
   type HudTimelineEntry,
@@ -14,11 +15,13 @@ import {
   triggerSteerRpc,
   type AutoSteerInfo,
   type SessionHudRemoteState,
+  type SubagentSummaryState,
 } from "../shared/rpc";
 import type { SubagentSnapshotLike } from "../shared/subagents";
 
 // 原因：锁定客户端时间线最大窗口与定时刷新频率；业务背景：控制评估复杂度 <= 5ms 且在阈值到达后 <= 6s 呈现在 UI；影响范围：SessionTimelineMonitor。
 export const MAX_MONITOR_ENTRIES = 200;
+export const MAX_ENDED_TURN_IDS = 32;
 export const DEFAULT_RULE_POLL_INTERVAL_MS = 5_000;
 export const DEFAULT_REMOTE_POLL_INTERVAL_MS = 10_000;
 
@@ -106,12 +109,35 @@ export interface MonitorClientLike {
   readonly rpc: PluginClientContext["rpc"];
 }
 
+// 原因：扩展子 Agent 元信息可选字段以支持直接从列表快照获取停滞时间与活跃回合；业务背景：阶段 B 子 Agent 监工需独立评估 stuck 与活跃回合；影响范围：MonitoredAgentMeta 与 subMonitors。
+export interface MonitoredSubagentMeta
+  extends Pick<SubagentSnapshotLike, "id" | "status" | "archivedAt" | "background"> {
+  readonly updatedAt?: string | number | null;
+  readonly lastActivityAt?: string | number | null;
+  readonly activeTurn?: { readonly turnId: string; readonly startedAt?: string | null } | null;
+}
+
 export interface MonitoredAgentMeta {
   readonly status?: "initializing" | "idle" | "running" | "error" | "closed";
   readonly updatedAt?: string | number | null;
   readonly lastActivityAt?: string | number | null;
   readonly activeTurn?: { readonly turnId: string; readonly startedAt?: string | null } | null;
-  readonly activeSubagents?: readonly Pick<SubagentSnapshotLike, "id" | "status" | "archivedAt" | "background">[];
+  readonly activeSubagents?: readonly MonitoredSubagentMeta[];
+}
+
+// 原因：定义单个直属子 Agent 的时间线监控快照结构，供展示层读取告警与行内 Steer 状态；业务背景：主会话统一聚合展示子任务异常；影响范围：SessionMonitorSnapshot、web.ts 与 index.client.tsx。
+export interface SubagentMonitorSnapshot {
+  readonly agentId: string;
+  readonly activeTurnId: string | null;
+  readonly evaluation: SessionHudEvaluation | null;
+  readonly evaluationError: string | null;
+  readonly steerPending: boolean;
+  readonly steerError: string | null;
+  readonly summaryRefreshPending: boolean;
+  readonly summaryRefreshError: string | null;
+  readonly lastTimelineCount: number;
+  readonly epoch: string | null;
+  readonly resyncing: boolean;
 }
 
 export interface SessionMonitorSnapshot {
@@ -128,6 +154,8 @@ export interface SessionMonitorSnapshot {
   readonly lastTimelineCount: number;
   readonly epoch: string | null;
   readonly resyncing: boolean;
+  // 原因：按子 Agent agentId 暴露独立规则评估与手动 Steer 状态快照；业务背景：主会话卡片展示各子任务告警与操作按钮；影响范围：SessionTimelineMonitor、web.ts 与 index.client.tsx。
+  readonly subagentEvaluations: Readonly<Record<string, SubagentMonitorSnapshot>>;
 }
 
 export interface SessionTimelineMonitorOptions {
@@ -148,6 +176,57 @@ interface StoredTimelineEntry {
 interface BufferedTimelineEvent {
   readonly entry: StoredTimelineEntry;
   readonly epoch: string | null;
+}
+
+// 原因：抽取主会话与子 Agent 共用的单条时间线监控槽状态；业务背景：消除双份流处理/补拉/规则评估逻辑并隔离代次；影响范围：SessionTimelineMonitor。
+interface TimelineSlotState {
+  readonly agentId: string;
+  readonly isMain: boolean;
+  meta: MonitoredAgentMeta;
+  authoritativeTurnId: string | null;
+  turnVersion: number;
+  streamTurnActive: boolean;
+  streamTurnObservedAtMs: number | null;
+  readonly endedTurnIds: Set<string>;
+  // 原因：拆分订阅实例代次（subEpochGen）、补拉代次（refetchGen）与手动 Steer 请求代次（steerRequestGen）；业务背景：replacement/restored 仅递增 refetchGen 而不断开当前流，释放/重建递增 subEpochGen，triggerSteer 递增 steerRequestGen 拦截停/重启后迟到回包；影响范围：三代次守卫。
+  subEpochGen: number;
+  refetchGen: number;
+  steerRequestGen: number;
+  currentEpoch: string | null;
+  resyncing: boolean;
+  entries: StoredTimelineEntry[];
+  readonly firstSeenAt: Map<string, number>;
+  bufferedEvents: BufferedTimelineEvent[];
+  evaluation: SessionHudEvaluation | null;
+  evaluationError: string | null;
+  steerPending: boolean;
+  steerError: string | null;
+  summaryRefreshPending: boolean;
+  summaryRefreshError: string | null;
+  activeSubscription: MonitorTimelineSubscription | null;
+  subscribed: boolean;
+}
+
+// 原因：使用有界 FIFO Set 登记已结束/已切换回合 ID，上限 32 条防内存无限增长同时拦截陈旧快照；业务背景：CR P1-1 残留收口；影响范围：endedTurnIds。
+function recordEndedTurnId(endedTurnIds: Set<string>, turnId: string | null | undefined): void {
+  const normalized = typeof turnId === "string" ? turnId.trim() : "";
+  if (!normalized) return;
+  if (endedTurnIds.has(normalized)) {
+    endedTurnIds.delete(normalized);
+  }
+  endedTurnIds.add(normalized);
+  while (endedTurnIds.size > MAX_ENDED_TURN_IDS) {
+    const oldest = endedTurnIds.values().next().value;
+    if (oldest === undefined) break;
+    endedTurnIds.delete(oldest);
+  }
+}
+
+// 原因：统一判定子 Agent 是否需要建立/保持实时流监控；业务背景：仅 running/initializing 且非后台未归档直属子 Agent 订阅；影响范围：syncSubagentMonitors。
+function isEligibleSubagentForMonitor(
+  sub: Pick<MonitoredSubagentMeta, "status" | "archivedAt" | "background">,
+): boolean {
+  return !sub.archivedAt && !sub.background && (sub.status === "running" || sub.status === "initializing");
 }
 
 function makeCallKey(turnId: string | null, item: AgentTimelineItem): string | null {
@@ -231,33 +310,13 @@ export class SessionTimelineMonitor {
 
   private disposed = false;
   private activeAgentId: string | null = null;
-  private agentMeta: MonitoredAgentMeta = {};
-  // 原因：合并 agentMeta.activeTurn 与流事件回合状态为单一权威状态机；业务背景：防止初始 null 压流及迟到尾窗快照覆写新回合；影响范围：SessionTimelineMonitor 回合追踪。
-  private authoritativeTurnId: string | null = null;
-  private turnVersion = 0;
-  private streamTurnActive = false;
-  // 原因：记录流式 turn_started 的观测时间戳；业务背景：用于判定后续元数据快照是否携带明确更新的 startedAt；影响范围：setActiveAgent。
-  private streamTurnObservedAtMs: number | null = null;
-  private endedTurnIds = new Set<string>();
-
   private sessionGeneration = 0;
-  private subscriptionGeneration = 0;
-  private currentEpoch: string | null = null;
-  private resyncing = false;
 
-  private entries: StoredTimelineEntry[] = [];
-  private firstSeenAt = new Map<string, number>();
-  private bufferedEvents: BufferedTimelineEvent[] = [];
-
-  private evaluation: SessionHudEvaluation | null = null;
-  private evaluationError: string | null = null;
+  // 原因：将主会话与各直属子 Agent 分别收拢为统一 TimelineSlotState；业务背景：消除重复的流/补拉/评估代码并支持多子槽隔离；影响范围：SessionTimelineMonitor。
+  private mainSlot: TimelineSlotState | null = null;
+  private readonly subMonitors = new Map<string, TimelineSlotState>();
   private remoteState: SessionHudRemoteState | null = null;
-  private steerPending = false;
-  private steerError: string | null = null;
-  private summaryRefreshPending = false;
-  private summaryRefreshError: string | null = null;
 
-  private activeSubscription: MonitorTimelineSubscription | null = null;
   private ruleTimer: ReturnType<typeof setInterval> | null = null;
   private remoteTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -283,31 +342,63 @@ export class SessionTimelineMonitor {
     }
   }
 
-  // 原因：统一从权威回合字段解析 activeTurnId，非运行态显式收口为 null；业务背景：消除双字段优先级冲突；影响范围：getSnapshot 与 reevaluate。
-  private resolveActiveTurnId(): string | null {
-    if (this.agentMeta.status && this.agentMeta.status !== "running" && this.agentMeta.status !== "initializing") {
+  // 原因：构造单条时间线监控槽初始态（主槽与子槽共用）；业务背景：统一回合状态、缓冲与规则结果初始化；影响范围：setActiveAgent 与 syncSubagentMonitors。
+  private createSlot(agentId: string, isMain: boolean, meta: MonitoredAgentMeta): TimelineSlotState {
+    return {
+      agentId,
+      isMain,
+      meta,
+      authoritativeTurnId: meta.activeTurn?.turnId?.trim() || null,
+      turnVersion: 0,
+      streamTurnActive: false,
+      streamTurnObservedAtMs: null,
+      endedTurnIds: new Set<string>(),
+      subEpochGen: 0,
+      refetchGen: 0,
+      steerRequestGen: 0,
+      currentEpoch: null,
+      resyncing: false,
+      entries: [],
+      firstSeenAt: new Map<string, number>(),
+      bufferedEvents: [],
+      evaluation: null,
+      evaluationError: null,
+      steerPending: false,
+      steerError: null,
+      summaryRefreshPending: false,
+      summaryRefreshError: null,
+      activeSubscription: null,
+      subscribed: false,
+    };
+  }
+
+  // 原因：统一从权威回合字段解析 activeTurnId，非运行态显式收口为 null；业务背景：消除双字段优先级冲突；影响范围：getSnapshot 与 reevaluateSlot。
+  private resolveSlotActiveTurnId(slot: TimelineSlotState): string | null {
+    if (slot.meta.status && slot.meta.status !== "running" && slot.meta.status !== "initializing") {
       return null;
     }
-    return this.authoritativeTurnId;
+    return slot.authoritativeTurnId;
   }
 
   /** 返回当前监测主会话的权威活跃回合 ID（非运行态返回 null）。 */
   getActiveTurnId(): string | null {
-    return this.resolveActiveTurnId();
+    return this.mainSlot ? this.resolveSlotActiveTurnId(this.mainSlot) : null;
   }
 
   /** 返回供只读调试与单测核对的规范化时间线条目快照。 */
   getEntries(): readonly HudTimelineEntry[] {
-    return this.entries.map((entry) => ({
+    if (!this.mainSlot) return [];
+    return this.mainSlot.entries.map((entry) => ({
       item: entry.item,
       turnId: entry.turnId,
       timestamp: entry.timestamp,
     }));
   }
 
-  /** 返回当前主会话融合后的 HUD 快照，含旧回合 `autoSteer` 徽标隔离。 */
+  /** 返回当前主会话融合后的 HUD 快照，含旧回合 `autoSteer` 徽标隔离及直属子 Agent 评估快照。 */
   getSnapshot(): SessionMonitorSnapshot {
-    const activeTurnId = this.resolveActiveTurnId();
+    const main = this.mainSlot;
+    const activeTurnId = main ? this.resolveSlotActiveTurnId(main) : null;
     const rawAutoSteer = this.remoteState?.autoSteer ?? null;
     // 原因：仅当远端 autoSteer.turnId 严格匹配当前活跃回合且 count > 0 时暴露给展示层；业务背景：防止旧回合 1/2 徽标串入新回合；影响范围：activeTurnAutoSteer。
     const activeTurnAutoSteer =
@@ -318,99 +409,126 @@ export class SessionTimelineMonitor {
         ? rawAutoSteer
         : null;
 
+    // 原因：从 subMonitors 构建不可变快照字典供 UI 层只读消费；业务背景：主卡片统一展示子 Agent 告警与行内 Steer 状态；影响范围：SessionMonitorSnapshot.subagentEvaluations。
+    const subagentEvaluations: Record<string, SubagentMonitorSnapshot> = {};
+    for (const [subId, slot] of this.subMonitors.entries()) {
+      subagentEvaluations[subId] = {
+        agentId: slot.agentId,
+        activeTurnId: this.resolveSlotActiveTurnId(slot),
+        evaluation: slot.evaluation,
+        evaluationError: slot.evaluationError,
+        steerPending: slot.steerPending,
+        steerError: slot.steerError,
+        summaryRefreshPending: slot.summaryRefreshPending,
+        summaryRefreshError: slot.summaryRefreshError,
+        lastTimelineCount: slot.entries.length,
+        epoch: slot.currentEpoch,
+        resyncing: slot.resyncing,
+      };
+    }
+
     return {
       agentId: this.activeAgentId,
       activeTurnId,
-      evaluation: this.evaluation,
-      evaluationError: this.evaluationError,
+      evaluation: main?.evaluation ?? null,
+      evaluationError: main?.evaluationError ?? null,
       remoteState: this.remoteState,
       activeTurnAutoSteer,
-      steerPending: this.steerPending,
-      steerError: this.steerError,
-      summaryRefreshPending: this.summaryRefreshPending,
-      summaryRefreshError: this.summaryRefreshError,
-      lastTimelineCount: this.entries.length,
-      epoch: this.currentEpoch,
-      resyncing: this.resyncing,
+      steerPending: main?.steerPending ?? false,
+      steerError: main?.steerError ?? null,
+      summaryRefreshPending: main?.summaryRefreshPending ?? false,
+      summaryRefreshError: main?.summaryRefreshError ?? null,
+      lastTimelineCount: main?.entries.length ?? 0,
+      epoch: main?.currentEpoch ?? null,
+      resyncing: main?.resyncing ?? false,
+      subagentEvaluations,
     };
   }
 
-  /** 切换或更新当前监测的主会话；切走时立即递增代次并清理旧会话订阅与定时器。 */
+  // 原因：统一将最新元信息合并至指定监控槽，保护流式确立的权威回合不被迟到快照覆写；业务背景：主槽与子槽共用元信息同步；影响范围：setActiveAgent 与 syncSubagentMonitors。
+  private applyMetaToSlot(slot: TimelineSlotState, meta: MonitoredAgentMeta): void {
+    const prevActiveSubagents = slot.meta.activeSubagents;
+    const nextTurnId = meta.activeTurn?.turnId?.trim() || null;
+    const snapStartedAtMs = toEpochMs(meta.activeTurn?.startedAt);
+    // 原因：流已确立活跃回合且仍在运行态时，仅当元数据快照携带明确晚于流观测时间的 startedAt 才允许切换；业务背景：闭合 P1-03 迟到未结束旧回合 A 快照覆盖流式回合 B；影响范围：applyMetaToSlot。
+    const canOverrideStreamTurn =
+      !slot.streamTurnActive ||
+      (snapStartedAtMs !== null &&
+        slot.streamTurnObservedAtMs !== null &&
+        snapStartedAtMs > slot.streamTurnObservedAtMs);
+    // 原因：若实时流已确立权威运行回合，禁止来自旧快照的 activeTurn/status 覆写；业务背景：避免子 Agent upsert、初始空快照或迟到旧回合快照压掉流式新回合；影响范围：applyMetaToSlot。
+    const isStaleEndedTurn = Boolean(nextTurnId && slot.endedTurnIds.has(nextTurnId));
+    if (
+      nextTurnId &&
+      !isStaleEndedTurn &&
+      nextTurnId !== slot.authoritativeTurnId &&
+      canOverrideStreamTurn
+    ) {
+      if (slot.authoritativeTurnId) {
+        recordEndedTurnId(slot.endedTurnIds, slot.authoritativeTurnId);
+      }
+      slot.authoritativeTurnId = nextTurnId;
+      slot.turnVersion += 1;
+      slot.streamTurnActive = false;
+      slot.streamTurnObservedAtMs = null;
+      slot.meta = { ...slot.meta, ...meta };
+    } else if (meta.activeTurn === null && !slot.streamTurnActive) {
+      if (slot.authoritativeTurnId) {
+        recordEndedTurnId(slot.endedTurnIds, slot.authoritativeTurnId);
+        slot.authoritativeTurnId = null;
+        slot.turnVersion += 1;
+      }
+      slot.meta = { ...slot.meta, ...meta };
+    } else {
+      const { activeTurn: _ignoredTurn, status: _ignoredStatus, ...restMeta } = meta;
+      if (slot.streamTurnActive) {
+        slot.meta = { ...slot.meta, ...restMeta };
+      } else if (isStaleEndedTurn) {
+        // 原因：当元信息快照携带已结束回合 ID 时，禁止将状态回写为 running/initializing 或恢复陈旧 activeTurn；业务背景：CR P1-1 残留收口；影响范围：applyMetaToSlot。
+        const isRunningStatus = meta.status === "running" || meta.status === "initializing";
+        slot.meta = {
+          ...slot.meta,
+          ...restMeta,
+          ...(meta.status !== undefined && !isRunningStatus ? { status: meta.status } : {}),
+        };
+      } else {
+        slot.meta = { ...slot.meta, ...meta };
+      }
+    }
+
+    if (meta.activeSubagents === undefined && prevActiveSubagents !== undefined) {
+      slot.meta = { ...slot.meta, activeSubagents: prevActiveSubagents };
+    }
+  }
+
+  /** 切换或更新当前监测的主会话；切走时立即递增代次并清理主与全部子 Agent 订阅与定时器。 */
   setActiveAgent(agentId: string | null, meta: MonitoredAgentMeta = {}): void {
     if (this.disposed) return;
     const normalizedId = agentId?.trim() || null;
 
     if (normalizedId === this.activeAgentId) {
-      const nextTurnId = meta.activeTurn?.turnId?.trim() || null;
-      const snapStartedAtMs = toEpochMs(meta.activeTurn?.startedAt);
-      // 原因：流已确立活跃回合且仍在运行态时，仅当元数据快照携带明确晚于流观测时间的 startedAt 才允许切换；业务背景：闭合 P1-03 迟到未结束旧回合 A 快照覆盖流式回合 B；影响范围：setActiveAgent。
-      const canOverrideStreamTurn =
-        !this.streamTurnActive ||
-        (snapStartedAtMs !== null &&
-          this.streamTurnObservedAtMs !== null &&
-          snapStartedAtMs > this.streamTurnObservedAtMs);
-      // 原因：若实时流已确立权威运行回合，禁止来自旧快照的 activeTurn/status 覆写；业务背景：避免子 Agent upsert、初始空快照或迟到旧回合快照压掉流式新回合；影响范围：updateAgentMeta。
-      if (
-        nextTurnId &&
-        !this.endedTurnIds.has(nextTurnId) &&
-        nextTurnId !== this.authoritativeTurnId &&
-        canOverrideStreamTurn
-      ) {
-        if (this.authoritativeTurnId) {
-          this.endedTurnIds.add(this.authoritativeTurnId);
+      if (this.activeAgentId && this.mainSlot) {
+        this.applyMetaToSlot(this.mainSlot, meta);
+        if (meta.activeSubagents !== undefined) {
+          this.syncSubagentMonitors(this.sessionGeneration, meta.activeSubagents);
         }
-        this.authoritativeTurnId = nextTurnId;
-        this.turnVersion += 1;
-        this.streamTurnActive = false;
-        this.streamTurnObservedAtMs = null;
-        this.agentMeta = { ...this.agentMeta, ...meta };
-      } else if (meta.activeTurn === null && !this.streamTurnActive) {
-        if (this.authoritativeTurnId) {
-          this.endedTurnIds.add(this.authoritativeTurnId);
-          this.authoritativeTurnId = null;
-          this.turnVersion += 1;
-        }
-        this.agentMeta = { ...this.agentMeta, ...meta };
-      } else {
-        const { activeTurn: _ignoredTurn, status: _ignoredStatus, ...restMeta } = meta;
-        this.agentMeta = {
-          ...this.agentMeta,
-          ...(this.streamTurnActive ? restMeta : meta),
-        };
-      }
-      if (this.activeAgentId) {
-        this.reevaluate();
+        this.reevaluateSlot(this.mainSlot);
         this.notify();
       }
       return;
     }
 
-    // 原因：切换会话时同步递增 sessionGeneration/subscriptionGeneration 并立即清理旧订阅与状态；业务背景：防止旧会话迟到回包串写新会话；影响范围：双代次守卫。
+    // 原因：切换主会话时递增 sessionGeneration 并立即释放主槽与全部子槽订阅、定时器；业务背景：禁止旧会话主/子迟到回包串写新会话；影响范围：双代次守卫。
     this.sessionGeneration += 1;
-    this.subscriptionGeneration += 1;
     this.stopTimers();
-    releaseTimelineSub(this.activeSubscription);
-    this.activeSubscription = null;
+    if (this.mainSlot) {
+      this.releaseSlotSubscription(this.mainSlot);
+      this.mainSlot = null;
+    }
+    this.clearSubagentMonitors();
 
     this.activeAgentId = normalizedId;
-    this.agentMeta = meta;
-    this.authoritativeTurnId = meta.activeTurn?.turnId?.trim() || null;
-    this.turnVersion = 0;
-    this.streamTurnActive = false;
-    this.streamTurnObservedAtMs = null;
-    this.endedTurnIds.clear();
-    this.currentEpoch = null;
-    this.resyncing = false;
-    this.entries = [];
-    this.firstSeenAt.clear();
-    this.bufferedEvents = [];
-    this.evaluation = null;
-    this.evaluationError = null;
     this.remoteState = null;
-    this.steerPending = false;
-    this.steerError = null;
-    this.summaryRefreshPending = false;
-    this.summaryRefreshError = null;
 
     if (!normalizedId) {
       this.notify();
@@ -418,14 +536,15 @@ export class SessionTimelineMonitor {
     }
 
     const sGen = this.sessionGeneration;
-    const subGen = this.subscriptionGeneration;
-    this.resyncing = true;
-    this.bufferedEvents = [];
-    this.startSubscription(normalizedId, sGen);
+    const mainSlot = this.createSlot(normalizedId, true, meta);
+    this.mainSlot = mainSlot;
+    this.startSlotSubscription(mainSlot, sGen);
     this.startTimers(normalizedId, sGen);
-    void this.runRefetch(normalizedId, sGen, subGen, { mode: "initial", expectedEpoch: null });
-    void this.fetchRemoteState(normalizedId, sGen, subGen);
-    this.reevaluate();
+    void this.fetchRemoteState(normalizedId, sGen, mainSlot.refetchGen);
+    if (meta.activeSubagents !== undefined) {
+      this.syncSubagentMonitors(sGen, meta.activeSubagents);
+    }
+    this.reevaluateSlot(mainSlot);
     this.notify();
   }
 
@@ -433,6 +552,67 @@ export class SessionTimelineMonitor {
   updateAgentMeta(agentId: string, meta: MonitoredAgentMeta): void {
     if (this.disposed || agentId !== this.activeAgentId) return;
     this.setActiveAgent(agentId, meta);
+  }
+
+  // 原因：清理并释放全部直属子 Agent 订阅槽；业务背景：切换主会话或 dispose 时确保零订阅泄漏与结果清空；影响范围：setActiveAgent 与 dispose。
+  private clearSubagentMonitors(): void {
+    for (const slot of this.subMonitors.values()) {
+      this.releaseSlotSubscription(slot);
+    }
+    this.subMonitors.clear();
+  }
+
+  // 原因：按主会话最新直属子 Agent 列表增量对齐订阅槽：仅对 running/initializing 非后台未归档订阅，结束释放但保留评估结果，归档/移除则销毁；业务背景：控制订阅数并保留排障现场；影响范围：subMonitors。
+  private syncSubagentMonitors(sGen: number, subagents: readonly MonitoredSubagentMeta[]): void {
+    if (this.disposed || sGen !== this.sessionGeneration) return;
+
+    const nextById = new Map<string, MonitoredSubagentMeta>();
+    for (const sub of subagents) {
+      const id = sub.id?.trim();
+      if (!id || id === this.activeAgentId) continue;
+      nextById.set(id, sub);
+    }
+
+    for (const [id, slot] of this.subMonitors.entries()) {
+      const nextSub = nextById.get(id);
+      if (!nextSub || nextSub.archivedAt || nextSub.background) {
+        this.releaseSlotSubscription(slot);
+        this.subMonitors.delete(id);
+        continue;
+      }
+      if (!isEligibleSubagentForMonitor(nextSub)) {
+        // 原因：子 Agent 转为 idle/error/closed 时立即释放订阅但保留最后一次 evaluation；业务背景：TC-SD001-20 (2/2)；影响范围：subMonitors。
+        if (slot.subscribed) {
+          this.releaseSlotSubscription(slot);
+        }
+        slot.streamTurnActive = false;
+        slot.streamTurnObservedAtMs = null;
+        this.applyMetaToSlot(slot, nextSub);
+        continue;
+      }
+
+      const nextTurnId = nextSub.activeTurn?.turnId?.trim() || null;
+      if (nextTurnId && slot.endedTurnIds.has(nextTurnId)) {
+        // 原因：子槽已权威结束的回合若在列表快照中仍以陈旧 running 出现，直接跳过不重订阅且不覆写保留的末次评估；业务背景：CR P1-1 残留收口；影响范围：syncSubagentMonitors。
+        continue;
+      }
+
+      this.applyMetaToSlot(slot, nextSub);
+      if (!slot.subscribed) {
+        this.startSlotSubscription(slot, sGen);
+      }
+      this.reevaluateSlot(slot);
+    }
+
+    for (const [id, nextSub] of nextById.entries()) {
+      if (this.subMonitors.has(id) || !isEligibleSubagentForMonitor(nextSub)) {
+        continue;
+      }
+      const slot = this.createSlot(id, false, nextSub);
+      this.subMonitors.set(id, slot);
+      this.startSlotSubscription(slot, sGen);
+      this.reevaluateSlot(slot);
+    }
   }
 
   private stopTimers(): void {
@@ -449,93 +629,135 @@ export class SessionTimelineMonitor {
   private startTimers(agentId: string, sGen: number): void {
     if (this.pollIntervalMs > 0) {
       this.ruleTimer = setInterval(() => {
-        if (this.disposed || sGen !== this.sessionGeneration || agentId !== this.activeAgentId) {
+        if (this.disposed || sGen !== this.sessionGeneration || agentId !== this.activeAgentId || !this.mainSlot) {
           return;
         }
-        this.reevaluate();
+        this.reevaluateSlot(this.mainSlot);
+        // 原因：5s 规则定时器同步重算所有活跃订阅中子 Agent 的规则（含停滞时间推进）；业务背景：TC-SD001-20 (1/2)；影响范围：ruleTimer。
+        for (const subSlot of this.subMonitors.values()) {
+          if (subSlot.subscribed) {
+            this.reevaluateSlot(subSlot);
+          }
+        }
         this.notify();
       }, this.pollIntervalMs);
     }
     if (this.remotePollIntervalMs > 0) {
       this.remoteTimer = setInterval(() => {
-        if (this.disposed || sGen !== this.sessionGeneration || agentId !== this.activeAgentId) {
+        if (this.disposed || sGen !== this.sessionGeneration || agentId !== this.activeAgentId || !this.mainSlot) {
           return;
         }
-        void this.fetchRemoteState(agentId, sGen, this.subscriptionGeneration);
+        void this.fetchRemoteState(agentId, sGen, this.mainSlot.refetchGen);
       }, this.remotePollIntervalMs);
     }
   }
 
-  private startSubscription(agentId: string, sGen: number): void {
+  // 原因：校验监控槽在当前主会话与自身映射中仍有效；业务背景：主槽与子槽统一防串写守卫；影响范围：流事件与补拉回调。
+  private isSlotBound(slot: TimelineSlotState, sGen: number): boolean {
+    if (this.disposed || sGen !== this.sessionGeneration) return false;
+    if (slot.isMain) {
+      return slot.agentId === this.activeAgentId && this.mainSlot === slot;
+    }
+    return this.subMonitors.get(slot.agentId) === slot;
+  }
+
+  private releaseSlotSubscription(slot: TimelineSlotState): void {
+    // 原因：释放订阅时同步递增 subEpochGen/refetchGen/steerRequestGen 并清空挂起态；业务背景：确保停止后的槽位不再被迟到补拉、流事件或 Steer 回包修改；影响范围：releaseSlotSubscription。
+    slot.subEpochGen += 1;
+    slot.refetchGen += 1;
+    slot.steerRequestGen += 1;
+    slot.subscribed = false;
+    slot.resyncing = false;
+    slot.steerPending = false;
+    slot.summaryRefreshPending = false;
+    releaseTimelineSub(slot.activeSubscription);
+    slot.activeSubscription = null;
+  }
+
+  private startSlotSubscription(slot: TimelineSlotState, sGen: number): void {
+    releaseTimelineSub(slot.activeSubscription);
+    slot.activeSubscription = null;
+    slot.subEpochGen += 1;
+    slot.refetchGen += 1;
+    slot.subscribed = true;
+    slot.resyncing = true;
+    slot.bufferedEvents = [];
+
+    const boundSubEpochGen = slot.subEpochGen;
+    const initialRefetchGen = slot.refetchGen;
+
     try {
-      const handle = this.client.paseo.agents.ref(agentId);
-      this.activeSubscription = handle.timeline.subscribe((msg) => {
-        this.handleStreamMessage(agentId, sGen, msg);
+      const handle = this.client.paseo.agents.ref(slot.agentId);
+      slot.activeSubscription = handle.timeline.subscribe((msg) => {
+        this.handleSlotStreamMessage(slot, sGen, boundSubEpochGen, msg);
       });
     } catch (error) {
       this.logger.warn("[session-dock] 订阅时间线失败:", error instanceof Error ? error.message : String(error));
     }
+
+    void this.runSlotRefetch(slot, sGen, initialRefetchGen, { mode: "initial", expectedEpoch: null });
   }
 
-  private recordFirstSeenIfRunning(entry: StoredTimelineEntry): void {
+  private recordFirstSeenIfRunning(slot: TimelineSlotState, entry: StoredTimelineEntry): void {
     if (
       entry.item.type === "tool_call" &&
       entry.item.status === "running" &&
       entry.callKey &&
-      !this.firstSeenAt.has(entry.callKey)
+      !slot.firstSeenAt.has(entry.callKey)
     ) {
       // 原因：仅对实时流中观测到的 running 工具写入数值毫秒 firstSeenAt；业务背景：避免历史 refetch 条目误报 ⏱ 慢工具；影响范围：firstSeenAt。
-      this.firstSeenAt.set(entry.callKey, entry.timestamp ?? this.now());
+      slot.firstSeenAt.set(entry.callKey, entry.timestamp ?? this.now());
     }
   }
 
-  private handleStreamMessage(
-    boundAgentId: string,
+  private handleSlotStreamMessage(
+    slot: TimelineSlotState,
     sGen: number,
+    boundSubEpochGen: number,
     msg: MonitorTimelineEventLike,
   ): void {
-    if (this.disposed || sGen !== this.sessionGeneration || boundAgentId !== this.activeAgentId) {
+    if (!this.isSlotBound(slot, sGen) || !slot.subscribed || boundSubEpochGen !== slot.subEpochGen) {
       return;
     }
-    if (msg.agentId && msg.agentId !== boundAgentId) {
+    if (msg.agentId && msg.agentId !== slot.agentId) {
       return;
     }
 
     const evt = msg.event as { type?: string; epoch?: string; turnId?: string; item?: AgentTimelineItem };
     if (!evt || typeof evt.type !== "string") return;
 
-    // 原因：replacement 分支——收到新 epoch 立即递增 subscriptionGeneration 并重置摘要刷新挂起/错误态；业务背景：03 §3.1.1 及重连防卡死；影响范围：replacement 重连。
+    // 原因：replacement 分支——收到新 epoch 立即递增 refetchGen 并重置摘要刷新挂起/错误态；业务背景：03 §3.1.1 及重连防卡死；影响范围：replacement 重连。
     if (evt.type === "replacement") {
       const newEpoch = typeof evt.epoch === "string" ? evt.epoch : null;
-      this.subscriptionGeneration += 1;
-      const subGen = this.subscriptionGeneration;
-      this.currentEpoch = newEpoch;
-      this.resyncing = true;
-      this.summaryRefreshPending = false;
-      this.summaryRefreshError = null;
-      this.entries = [];
-      this.firstSeenAt.clear();
-      this.bufferedEvents = [];
-      void this.runRefetch(boundAgentId, sGen, subGen, {
+      slot.refetchGen += 1;
+      const refetchGen = slot.refetchGen;
+      slot.currentEpoch = newEpoch;
+      slot.resyncing = true;
+      slot.summaryRefreshPending = false;
+      slot.summaryRefreshError = null;
+      slot.entries = [];
+      slot.firstSeenAt.clear();
+      slot.bufferedEvents = [];
+      void this.runSlotRefetch(slot, sGen, refetchGen, {
         mode: "replacement",
         expectedEpoch: newEpoch,
       });
-      this.reevaluate();
+      this.reevaluateSlot(slot);
       this.notify();
       return;
     }
 
-    // 原因：subscription_restored 分支——递增 subscriptionGeneration、重置挂起摘要态并在补拉期间缓冲实时事件；业务背景：03 §3.1.1；影响范围：断线重连恢复。
+    // 原因：subscription_restored 分支——递增 refetchGen、重置挂起摘要态并在补拉期间缓冲实时事件；业务背景：03 §3.1.1；影响范围：断线重连恢复。
     if (evt.type === "subscription_restored") {
-      this.subscriptionGeneration += 1;
-      const subGen = this.subscriptionGeneration;
-      this.resyncing = true;
-      this.summaryRefreshPending = false;
-      this.summaryRefreshError = null;
-      this.bufferedEvents = [];
-      void this.runRefetch(boundAgentId, sGen, subGen, {
+      slot.refetchGen += 1;
+      const refetchGen = slot.refetchGen;
+      slot.resyncing = true;
+      slot.summaryRefreshPending = false;
+      slot.summaryRefreshError = null;
+      slot.bufferedEvents = [];
+      void this.runSlotRefetch(slot, sGen, refetchGen, {
         mode: "subscription_restored",
-        expectedEpoch: this.currentEpoch,
+        expectedEpoch: slot.currentEpoch,
       });
       this.notify();
       return;
@@ -545,16 +767,16 @@ export class SessionTimelineMonitor {
       const nextTurnId = typeof evt.turnId === "string" && evt.turnId.trim() ? evt.turnId.trim() : null;
       if (nextTurnId) {
         // 原因：turn_started 将新回合设为权威态并把旧回合写入 endedTurnIds；业务背景：防止迟到尾窗或旧结束事件误清当前回合；影响范围：authoritativeTurnId。
-        if (this.authoritativeTurnId && this.authoritativeTurnId !== nextTurnId) {
-          this.endedTurnIds.add(this.authoritativeTurnId);
+        if (slot.authoritativeTurnId && slot.authoritativeTurnId !== nextTurnId) {
+          recordEndedTurnId(slot.endedTurnIds, slot.authoritativeTurnId);
         }
-        this.endedTurnIds.delete(nextTurnId);
-        this.authoritativeTurnId = nextTurnId;
-        this.streamTurnActive = true;
-        this.streamTurnObservedAtMs = toEpochMs((msg as { timestamp?: unknown }).timestamp) ?? this.now();
-        this.turnVersion += 1;
-        this.agentMeta = {
-          ...this.agentMeta,
+        slot.endedTurnIds.delete(nextTurnId);
+        slot.authoritativeTurnId = nextTurnId;
+        slot.streamTurnActive = true;
+        slot.streamTurnObservedAtMs = toEpochMs((msg as { timestamp?: unknown }).timestamp) ?? this.now();
+        slot.turnVersion += 1;
+        slot.meta = {
+          ...slot.meta,
           status: "running",
           activeTurn: {
             turnId: nextTurnId,
@@ -564,7 +786,7 @@ export class SessionTimelineMonitor {
                 : null,
           },
         };
-        this.reevaluate();
+        this.reevaluateSlot(slot);
         this.notify();
       }
       return;
@@ -573,29 +795,36 @@ export class SessionTimelineMonitor {
     if (evt.type === "turn_completed" || evt.type === "turn_failed" || evt.type === "turn_canceled") {
       const evtTurnId = typeof evt.turnId === "string" && evt.turnId.trim() ? evt.turnId.trim() : null;
       if (evtTurnId) {
-        this.endedTurnIds.add(evtTurnId);
+        recordEndedTurnId(slot.endedTurnIds, evtTurnId);
       }
       // 原因：仅当结束事件匹配当前权威回合时才清空回合与切为非运行态；业务背景：防止 A->B 切换后 A 的迟到结束事件清空 B；影响范围：authoritativeTurnId。
       const matchesCurrent =
-        (evtTurnId !== null && evtTurnId === this.authoritativeTurnId) ||
-        (evtTurnId === null && this.authoritativeTurnId !== null);
+        (evtTurnId !== null && evtTurnId === slot.authoritativeTurnId) ||
+        (evtTurnId === null && slot.authoritativeTurnId !== null);
       if (matchesCurrent) {
-        if (this.authoritativeTurnId) {
-          this.endedTurnIds.add(this.authoritativeTurnId);
+        if (slot.authoritativeTurnId) {
+          recordEndedTurnId(slot.endedTurnIds, slot.authoritativeTurnId);
         }
-        this.authoritativeTurnId = null;
-        this.streamTurnActive = false;
-        this.streamTurnObservedAtMs = null;
-        this.turnVersion += 1;
-        this.agentMeta = {
-          ...this.agentMeta,
+        slot.authoritativeTurnId = null;
+        slot.streamTurnActive = false;
+        slot.streamTurnObservedAtMs = null;
+        slot.turnVersion += 1;
+        slot.meta = {
+          ...slot.meta,
           activeTurn: null,
           status: evt.type === "turn_failed" ? "error" : "idle",
         };
-        this.reevaluate();
+        if (slot.isMain) {
+          this.reevaluateSlot(slot);
+        } else {
+          // 原因：子槽收到权威回合结束事件时先立即释放时间线订阅，并保留最后一次 evaluation 不重算清空；业务背景：CR P1-1 防止 turn_completed 把末次 stuck 结果重算成空且避免等到 idle upsert 才退订；影响范围：subMonitors 生命周期。
+          this.releaseSlotSubscription(slot);
+        }
         this.notify();
       }
-      void this.fetchRemoteState(boundAgentId, sGen, this.subscriptionGeneration);
+      if (slot.isMain) {
+        void this.fetchRemoteState(slot.agentId, sGen, slot.refetchGen);
+      }
       return;
     }
 
@@ -605,7 +834,7 @@ export class SessionTimelineMonitor {
     const streamMsg = msg as Extract<MonitorTimelineEventLike, { timestamp: string | number }>;
     const msgEpoch = typeof streamMsg.epoch === "string" ? streamMsg.epoch : null;
     // 原因：若本地已切入明确的新 epoch，则坚决丢弃任何旧 epoch 残留流事件；业务背景：TC-SD001-14 3a；影响范围：epoch 隔离。
-    if (this.currentEpoch !== null && msgEpoch !== null && msgEpoch !== this.currentEpoch) {
+    if (slot.currentEpoch !== null && msgEpoch !== null && msgEpoch !== slot.currentEpoch) {
       return;
     }
 
@@ -616,45 +845,40 @@ export class SessionTimelineMonitor {
     });
     if (!normalized) return;
 
-    this.recordFirstSeenIfRunning(normalized);
+    this.recordFirstSeenIfRunning(slot, normalized);
 
-    if (this.resyncing) {
-      this.bufferedEvents.push({
+    if (slot.resyncing) {
+      slot.bufferedEvents.push({
         entry: normalized,
-        epoch: msgEpoch ?? this.currentEpoch,
+        epoch: msgEpoch ?? slot.currentEpoch,
       });
       return;
     }
 
-    mergeTimelineEntry(this.entries, normalized);
-    if (this.entries.length > MAX_MONITOR_ENTRIES) {
-      this.entries = this.entries.slice(-MAX_MONITOR_ENTRIES);
+    mergeTimelineEntry(slot.entries, normalized);
+    if (slot.entries.length > MAX_MONITOR_ENTRIES) {
+      slot.entries = slot.entries.slice(-MAX_MONITOR_ENTRIES);
     }
-    this.reevaluate();
+    this.reevaluateSlot(slot);
     this.notify();
   }
 
-  private async runRefetch(
-    agentId: string,
+  private async runSlotRefetch(
+    slot: TimelineSlotState,
     sGen: number,
-    subGen: number,
+    refetchGen: number,
     opts: { mode: "initial" | "replacement" | "subscription_restored"; expectedEpoch: string | null },
   ): Promise<void> {
-    // 原因：发前捕获 turnVersion；业务背景：若 refetch 期间流式回合已推进，拒绝迟到快照的 activeTurn/status 覆写；影响范围：runRefetch。
-    const capturedTurnVersion = this.turnVersion;
+    // 原因：发前捕获 turnVersion；业务背景：若 refetch 期间流式回合已推进，拒绝迟到快照的 activeTurn/status 覆写；影响范围：runSlotRefetch。
+    const capturedTurnVersion = slot.turnVersion;
     try {
-      const res = await this.client.paseo.agents.ref(agentId).timeline.refetch({
+      const res = await this.client.paseo.agents.ref(slot.agentId).timeline.refetch({
         direction: "tail",
         limit: 120,
         wholeTurns: true,
       });
-      // 原因：双代次与 agentId 校验，丢弃已切走或被更新代次取代的迟到快照；业务背景：防跨会话串写；影响范围：runRefetch。
-      if (
-        this.disposed ||
-        sGen !== this.sessionGeneration ||
-        subGen !== this.subscriptionGeneration ||
-        agentId !== this.activeAgentId
-      ) {
+      // 原因：双代次与槽绑定校验，丢弃已切走、已结束释放或被更新代次取代的迟到快照；业务背景：防跨会话/跨子槽串写；影响范围：runSlotRefetch。
+      if (!this.isSlotBound(slot, sGen) || refetchGen !== slot.refetchGen || !slot.subscribed) {
         return;
       }
 
@@ -663,17 +887,17 @@ export class SessionTimelineMonitor {
         return;
       }
       if (respEpoch) {
-        this.currentEpoch = respEpoch;
+        slot.currentEpoch = respEpoch;
       }
 
       if (res.agent) {
         const snapTurnId = res.agent.activeTurn?.turnId?.trim() || null;
         // 原因：仅在 turnVersion 未变化且快照 turnId 不属于已结束集合时才采纳快照 activeTurn/status；业务背景：防迟到尾窗覆写新回合 B 及初始 null 压流；影响范围：authoritativeTurnId。
         const canAdoptTurnState =
-          this.turnVersion === capturedTurnVersion &&
-          !(snapTurnId && this.endedTurnIds.has(snapTurnId));
-        this.agentMeta = {
-          ...this.agentMeta,
+          slot.turnVersion === capturedTurnVersion &&
+          !(snapTurnId && slot.endedTurnIds.has(snapTurnId));
+        slot.meta = {
+          ...slot.meta,
           ...(res.agent.updatedAt !== undefined ? { updatedAt: res.agent.updatedAt } : {}),
           ...(res.agent.lastActivityAt !== undefined ? { lastActivityAt: res.agent.lastActivityAt } : {}),
           ...(canAdoptTurnState && res.agent.status !== undefined ? { status: res.agent.status } : {}),
@@ -682,9 +906,9 @@ export class SessionTimelineMonitor {
             : {}),
         };
         if (canAdoptTurnState && res.agent.activeTurn !== undefined) {
-          this.authoritativeTurnId = snapTurnId;
-          this.streamTurnActive = false;
-          this.streamTurnObservedAtMs = null;
+          slot.authoritativeTurnId = snapTurnId;
+          slot.streamTurnActive = false;
+          slot.streamTurnObservedAtMs = null;
         }
       }
 
@@ -696,37 +920,38 @@ export class SessionTimelineMonitor {
         mergeTimelineEntry(nextEntries, normalized);
       }
 
-      for (const buffered of this.bufferedEvents) {
-        if (this.currentEpoch !== null && buffered.epoch !== null && buffered.epoch !== this.currentEpoch) {
+      for (const buffered of slot.bufferedEvents) {
+        if (slot.currentEpoch !== null && buffered.epoch !== null && buffered.epoch !== slot.currentEpoch) {
           continue;
         }
         mergeTimelineEntry(nextEntries, buffered.entry);
       }
 
-      this.entries = nextEntries.slice(-MAX_MONITOR_ENTRIES);
-      this.bufferedEvents = [];
-      this.resyncing = false;
-      this.reevaluate();
+      slot.entries = nextEntries.slice(-MAX_MONITOR_ENTRIES);
+      slot.bufferedEvents = [];
+      slot.resyncing = false;
+      this.reevaluateSlot(slot);
       this.notify();
     } catch (error) {
-      if (this.disposed || sGen !== this.sessionGeneration || agentId !== this.activeAgentId) {
+      if (!this.isSlotBound(slot, sGen)) {
         return;
       }
-      if (subGen === this.subscriptionGeneration) {
-        this.resyncing = false;
+      if (refetchGen === slot.refetchGen) {
+        slot.resyncing = false;
       }
       this.logger.warn("[session-dock] 拉取时间线快照失败:", error instanceof Error ? error.message : String(error));
     }
   }
 
-  private async fetchRemoteState(agentId: string, sGen: number, subGen: number): Promise<void> {
+  private async fetchRemoteState(agentId: string, sGen: number, refetchGen: number): Promise<void> {
     try {
       const res = await this.client.rpc(getHudStateRpc, { agentId });
-      // 原因：校验 sGen、subGen、activeAgentId 及返回负载内的 agentId 一致性；业务背景：防止重连或切换后旧代次远端状态覆写当前视图；影响范围：fetchRemoteState。
+      // 原因：校验 sGen、refetchGen、activeAgentId 及返回负载内的 agentId 一致性；业务背景：防止重连或切换后旧代次远端状态覆写当前视图；影响范围：fetchRemoteState。
       if (
         this.disposed ||
         sGen !== this.sessionGeneration ||
-        subGen !== this.subscriptionGeneration ||
+        !this.mainSlot ||
+        refetchGen !== this.mainSlot.refetchGen ||
         agentId !== this.activeAgentId
       ) {
         return;
@@ -740,42 +965,59 @@ export class SessionTimelineMonitor {
     }
   }
 
-  private reevaluate(): void {
+  private reevaluateSlot(slot: TimelineSlotState): void {
     try {
-      const items: HudTimelineEntry[] = this.entries.map((entry) => ({
+      const activeTurnId = this.resolveSlotActiveTurnId(slot);
+      const rawItems: HudTimelineEntry[] = slot.entries.map((entry) => ({
         item: entry.item,
         turnId: entry.turnId,
         timestamp: entry.timestamp,
       }));
-      this.evaluation = evaluateSessionHud({
+      // 原因：当存在权威 activeTurnId 时与服务端复用同一活跃回合取证窗口（当前回合工具/失败 + 最近跨回合 todo），消除前端行内 Steer 与服务端 NO_ACTIVE_ISSUE 失配；业务背景：CR P1-2 残留收口；影响范围：reevaluateSlot。
+      const items = buildActiveTurnEvaluationEntries(rawItems, activeTurnId);
+      slot.evaluation = evaluateSessionHud({
         items,
-        firstSeenAt: this.firstSeenAt,
-        activeSubagents: this.agentMeta.activeSubagents,
-        agentStatus: this.agentMeta.status,
-        updatedAt: this.agentMeta.updatedAt ?? null,
-        lastActivityAt: this.agentMeta.lastActivityAt ?? null,
-        activeTurnId: this.resolveActiveTurnId(),
+        firstSeenAt: slot.firstSeenAt,
+        // 原因：子 Agent 评估强制传空 activeSubagents；业务背景：子 Agent 不应受自身或兄弟子任务存在而抑制 stuck 规则；影响范围：reevaluateSlot。
+        activeSubagents: slot.isMain ? slot.meta.activeSubagents : [],
+        agentStatus: slot.meta.status,
+        updatedAt: slot.meta.updatedAt ?? null,
+        lastActivityAt: slot.meta.lastActivityAt ?? null,
+        activeTurnId,
         nowMs: this.now(),
       });
-      this.evaluationError = null;
+      slot.evaluationError = null;
     } catch {
-      // 原因：规则评估异常必须隔离降级，绝不对外泄漏堆栈或阻断列表渲染；业务背景：TC-SD001-15；影响范围：reevaluate。
-      this.evaluation = null;
-      this.evaluationError = "状态监控暂不可用";
+      // 原因：规则评估异常必须隔离降级，绝不对外泄漏堆栈或阻断列表渲染；业务背景：TC-SD001-15；影响范围：reevaluateSlot。
+      slot.evaluation = null;
+      slot.evaluationError = "状态监控暂不可用";
       this.logger.warn("[session-dock] HUD 规则评估降级");
     }
   }
 
-  /** 手动 Steer 唯一入口：仅通过 `session-dock.trigger-steer` RPC 触发，严禁前端直调 `send`。 */
+  // 原因：根据 agentId 定位当前主槽或已注册子 Agent 槽；业务背景：triggerSteer 与 refreshSummary 统一放行主会话及直属子 Agent；影响范围：triggerSteer 与 refreshSummary。
+  private resolveTargetSlot(agentId: string): TimelineSlotState | null {
+    if (this.disposed) return null;
+    if (agentId === this.activeAgentId && this.mainSlot) {
+      return this.mainSlot;
+    }
+    return this.subMonitors.get(agentId) ?? null;
+  }
+
+  /** 手动 Steer 唯一入口（支持主会话及已监测直属子 Agent）：仅通过 `session-dock.trigger-steer` RPC 触发，严禁前端直调 `send`。 */
   async triggerSteer(
     agentId: string,
     expectedTurnId: string,
     issueKey?: string,
   ): Promise<ZodOutput<typeof triggerSteerRpc.output> | null> {
-    if (this.disposed || agentId !== this.activeAgentId) return null;
+    const slot = this.resolveTargetSlot(agentId);
+    if (!slot) return null;
     const sGen = this.sessionGeneration;
-    this.steerPending = true;
-    this.steerError = null;
+    // 原因：捕获 subEpochGen 与递增 steerRequestGen 作为手动 Steer 请求代次守卫；业务背景：CR P2 防止子槽停止或重启后迟到 triggerSteer 回包覆盖当前槽位状态；影响范围：triggerSteer。
+    const subEpochGen = slot.subEpochGen;
+    const steerReqGen = (slot.steerRequestGen += 1);
+    slot.steerPending = true;
+    slot.steerError = null;
     this.notify();
 
     try {
@@ -784,88 +1026,119 @@ export class SessionTimelineMonitor {
         expectedTurnId,
         ...(issueKey ? { issueKey } : {}),
       });
-      if (this.disposed || sGen !== this.sessionGeneration || agentId !== this.activeAgentId) {
+      if (
+        !this.isSlotBound(slot, sGen) ||
+        subEpochGen !== slot.subEpochGen ||
+        steerReqGen !== slot.steerRequestGen
+      ) {
         return null;
       }
-      this.steerPending = false;
-      if (res.autoSteer && this.remoteState) {
+      slot.steerPending = false;
+      // 原因：仅主会话手动 Steer 回写主会话 autoSteer 状态，避免子 Agent 纠偏计数污染主头部自动纠偏徽标；业务背景：TC-SD001-21；影响范围：triggerSteer。
+      if (slot.isMain && res.autoSteer && this.remoteState) {
         this.remoteState = {
           ...this.remoteState,
           autoSteer: res.autoSteer,
         };
       }
-      this.steerError = res.ok ? null : res.message;
+      slot.steerError = res.ok ? null : res.message;
       this.notify();
       return res;
     } catch (error) {
-      if (this.disposed || sGen !== this.sessionGeneration || agentId !== this.activeAgentId) {
+      if (
+        !this.isSlotBound(slot, sGen) ||
+        subEpochGen !== slot.subEpochGen ||
+        steerReqGen !== slot.steerRequestGen
+      ) {
         return null;
       }
-      this.steerPending = false;
-      this.steerError = error instanceof Error ? error.message : String(error);
+      slot.steerPending = false;
+      slot.steerError = error instanceof Error ? error.message : String(error);
       this.notify();
       return null;
     }
   }
 
-  /** 手动刷新摘要入口：走 `session-dock.refresh-summary` RPC，并带双代次防迟到回包覆盖守卫。 */
+  /** 手动刷新摘要入口（支持主会话及已监测直属子 Agent）：走 `session-dock.refresh-summary` RPC，并带双代次防迟到回包覆盖守卫。 */
   async refreshSummary(
     agentId: string,
   ): Promise<ZodOutput<typeof refreshSummaryRpc.output> | null> {
-    if (this.disposed || agentId !== this.activeAgentId) return null;
+    const slot = this.resolveTargetSlot(agentId);
+    if (!slot) return null;
     const sGen = this.sessionGeneration;
-    // 原因：同时捕获 subscriptionGeneration；业务背景：replacement/subscription_restored 后必须丢弃旧代次 RPC 回包；影响范围：refreshSummary。
-    const subGen = this.subscriptionGeneration;
-    this.summaryRefreshPending = true;
-    this.summaryRefreshError = null;
+    // 原因：同时捕获 refetchGen；业务背景：replacement/subscription_restored 或状态切换后必须丢弃旧代次 RPC 回包；影响范围：refreshSummary。
+    const refetchGen = slot.refetchGen;
+    slot.summaryRefreshPending = true;
+    slot.summaryRefreshError = null;
     this.notify();
 
     try {
       const res = await this.client.rpc(refreshSummaryRpc, { agentId });
-      if (
-        this.disposed ||
-        sGen !== this.sessionGeneration ||
-        subGen !== this.subscriptionGeneration ||
-        agentId !== this.activeAgentId
-      ) {
+      if (!this.isSlotBound(slot, sGen) || refetchGen !== slot.refetchGen) {
         return null;
       }
-      this.summaryRefreshPending = false;
+      slot.summaryRefreshPending = false;
       if (res.state && res.state.agentId === agentId) {
-        this.remoteState = res.state;
+        if (slot.isMain) {
+          // 原因：主摘要刷新响应可能省略 subagentSummaries，缺省时保留既有聚合子摘要字段；业务背景：CR P2 防止手动刷新主摘要抹除子任务摘要；影响范围：remoteState.subagentSummaries。
+          const nextSubagentSummaries =
+            res.state.subagentSummaries ?? this.remoteState?.subagentSummaries;
+          this.remoteState =
+            nextSubagentSummaries !== undefined
+              ? { ...res.state, subagentSummaries: nextSubagentSummaries }
+              : res.state;
+        } else if (this.activeAgentId) {
+          // 原因：子 Agent 手动刷新摘要成功后增量合入 remoteState.subagentSummaries[agentId]；业务背景：无需等待下次主轮询即可见最新子摘要；影响范围：remoteState.subagentSummaries。
+          const nextSubSummary: SubagentSummaryState = {
+            agentId,
+            summary: res.state.summary,
+            summaryRunning: res.state.summaryRunning,
+          };
+          const prevRemote = this.remoteState;
+          this.remoteState = prevRemote
+            ? {
+                ...prevRemote,
+                subagentSummaries: {
+                  ...prevRemote.subagentSummaries,
+                  [agentId]: nextSubSummary,
+                },
+              }
+            : {
+                agentId: this.activeAgentId,
+                summary: null,
+                summaryRunning: false,
+                autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+                subagentSummaries: { [agentId]: nextSubSummary },
+              };
+        }
       }
-      this.summaryRefreshError = res.ok ? null : res.message;
+      slot.summaryRefreshError = res.ok ? null : res.message;
       this.notify();
       return res;
     } catch (error) {
-      if (
-        this.disposed ||
-        sGen !== this.sessionGeneration ||
-        subGen !== this.subscriptionGeneration ||
-        agentId !== this.activeAgentId
-      ) {
+      if (!this.isSlotBound(slot, sGen) || refetchGen !== slot.refetchGen) {
         return null;
       }
-      this.summaryRefreshPending = false;
-      this.summaryRefreshError = error instanceof Error ? error.message : String(error);
+      slot.summaryRefreshPending = false;
+      slot.summaryRefreshError = error instanceof Error ? error.message : String(error);
       this.notify();
       return null;
     }
   }
 
-  /** 彻底销毁监控器并清理当前订阅、定时器与监听回调。 */
+  /** 彻底销毁监控器并清理主与全部子 Agent 订阅、定时器与监听回调。 */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.sessionGeneration += 1;
-    this.subscriptionGeneration += 1;
     this.stopTimers();
-    releaseTimelineSub(this.activeSubscription);
-    this.activeSubscription = null;
+    if (this.mainSlot) {
+      this.releaseSlotSubscription(this.mainSlot);
+      this.mainSlot = null;
+    }
+    this.clearSubagentMonitors();
     this.activeAgentId = null;
-    this.entries = [];
-    this.firstSeenAt.clear();
-    this.bufferedEvents = [];
+    this.remoteState = null;
     this.listeners.clear();
   }
 }
