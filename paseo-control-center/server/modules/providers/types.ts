@@ -1,0 +1,77 @@
+import type { SecretRef } from "../../../shared/types"; // 引入 T0 共享凭据逻辑键类型
+
+// 改动原因：定义 M1 Providers 模块内部持久化、热缓存与测试接缝类型；业务背景：支撑多账号池、路由组、冷却封顶与三厂商 OAuth 配置（03 §3.2/§4.5/§5.1）；影响范围：server/modules/providers/
+
+export type ProviderProtocol = "openai_chat" | "openai_responses" | "anthropic_messages" | "gemini"; // 支持的四类 LLM 线协议
+export type OAuthProviderId = "codex" | "claude" | "antigravity"; // 支持 OAuth 登录的三厂商标识
+export type AccountRuntimeState = "active" | "cooldown" | "auth_expired" | "disabled"; // 账号四态运行状态
+
+export const COOLDOWN_POLICY_VERSION = "pcc-cooldown-v1" as const; // 冷却策略版本常量（供测试采集核验）
+export const BASE_COOLDOWN_MS = 5_000; // 首次瞬态失败基础冷却时间（5s）
+export const MAX_COOLDOWN_MS = 300_000; // 单次冷却最大封顶上限（5m，防 429 风暴锁死账号）
+export const OAUTH_SESSION_TTL_MS = 10 * 60 * 1000; // OAuth 授权会话默认有效期（10 分钟）
+export const OAUTH_REFRESH_WINDOW_MS = 5 * 60 * 1000; // OAuth Access Token 提前刷新窗口（到期前 5 分钟）
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000; // 上游建连默认超时（10s，03 §4.5）
+export const DEFAULT_READ_TIMEOUT_MS = 120_000; // 上游读响应默认超时（120s，03 §4.5）
+
+export interface StoredUpstreamAccount { // 持久化于 config.json providers.accounts 的非敏感账号结构（严禁存明文密钥）
+  accountId: string; // 账号唯一 ID
+  label: string; // 用户展示标签
+  protocol: ProviderProtocol; // 上游线协议类型
+  authType: "api_key" | "oauth"; // 鉴权模式
+  oauthProvider?: OAuthProviderId; // OAuth 厂商标识（仅 authType === "oauth"）
+  baseUrl: string; // 上游基础 URL
+  secretRef: SecretRef; // API Key 或 OAuth Access Token 在 SecretsVault 中的引用键
+  refreshSecretRef?: SecretRef; // OAuth Refresh Token 在 SecretsVault 中的引用键
+  tokenExpiresAt?: number | null; // OAuth Access Token 过期毫秒时间戳（按注入 Clock 判定）
+  oauthMetadata?: Record<string, string>; // 脱敏 OAuth 附加元数据（如 chatgptAccountId、projectId）
+  disabled: boolean; // 是否人工禁用
+  state: AccountRuntimeState; // 运行态（active/cooldown/auth_expired/disabled）
+  cooldownUntil: number | null; // 冷却截止毫秒时间戳（无冷却时为 null）
+  consecutiveFailures: number; // 连续限流/5xx 失败计数（用于指数退避）
+  credentialEpoch: number; // 单调递增凭据纪元（防旧 OAuth 刷新覆盖新凭据或误标失效）
+  models: string[]; // 账号声明支持的模型列表
+}
+
+export interface StoredRoutingGroup { // 持久化于 config.json providers.groups 的路由组结构
+  groupId: string; // 路由组唯一 ID
+  name: string; // 路由组唯一名称（重名拒绝）
+  modelAlias: string; // 对外暴露的统一模型别名
+  members: Array<{ accountId: string; upstreamModel: string }>; // 按优先级排列的成员账号与上游模型映射
+}
+
+export interface ProvidersConfigSection { // ConfigStore 中 "providers" 分区的完整结构
+  accounts: StoredUpstreamAccount[]; // 上游账号集合
+  groups: StoredRoutingGroup[]; // 路由组集合
+}
+
+export interface OAuthProviderEndpointConfig { // 单厂商 OAuth 端点配置（支持测试注入本地确定性 Mock）
+  authorizeUrl: string; // 浏览器授权入口 URL
+  tokenUrl: string; // 换取与刷新 Token 的端点 URL
+  clientId: string; // OAuth Client ID
+  clientSecret?: string; // 可选 OAuth Client Secret
+  redirectUri: string; // 回调 URI
+  callbackPort?: number; // 可选本地环回回调端口（如 Codex 1455）
+  callbackPath?: string; // 本地回调路径（默认 /auth/callback）
+  defaultBaseUrl: string; // 登录成功后默认关联的上游 API Base URL
+  codeAssistBaseUrl?: string; // Antigravity 专用 Cloud Code Assist 端点（loadCodeAssist/onboardUser）
+  bootstrapUrl?: string; // Claude 专用可选 bootstrap 端点
+}
+
+export interface ProvidersModuleOptions { // 测试与可观测接缝注入选项（生产全量省略）
+  connectTimeoutMs?: number; // 覆盖建连超时预算
+  readTimeoutMs?: number; // 覆盖读响应超时预算（如 TC-012 注入 80ms）
+  oauthEndpoints?: Partial<Record<OAuthProviderId, Partial<OAuthProviderEndpointConfig>>>; // 覆盖 OAuth 端点指向本地 Mock
+  onCommitDecision?: (event: { // 记录 OAuth 刷新提交裁决便于 TC-015 断言顺序与原因
+    accountId: string;
+    startEpoch: number;
+    currentEpoch: number | null;
+    outcome: "refresh_success" | "refresh_failure";
+    applied: boolean;
+    reason: string;
+  }) => void;
+  onGatewayRequestStart?: (event: { // 记录网关 handler 入口单调时间戳（供 TC-011 采时）
+    pathname: string;
+    monotonicStartMs: number;
+  }) => void;
+}
