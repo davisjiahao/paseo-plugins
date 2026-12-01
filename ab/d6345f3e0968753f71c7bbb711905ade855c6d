@@ -1,0 +1,97 @@
+paseo-multi-repo/shared/schema.ts
+  s_c91d7ac525cf22::t_277bdc1de4b2d7 69-109,122-123,125,228,231,244-246,249,788-945
+docs/specs/multi-repo-service-lifecycle/05-tickets.md
+  s_c91d7ac525cf22::t_a97cea67dd542b 1-320
+paseo-multi-repo/client/wizard/detach-repo-model.ts
+  s_c91d7ac525cf22::t_286d37903398b3 1-744
+paseo-multi-repo/tests/provisioner.test.ts
+  s_c91d7ac525cf22::t_297d7585f303a1 7-12,14,25,30-34,62,102-111,294,371,375,610-611,626,818,993-994,1003,1279,1402-3064
+paseo-multi-repo/index.server.ts
+  s_c91d7ac525cf22::t_bc687d7bd96746 15-17,20,23,25,39-40,55-57,60,135,140,144-148,153,164-201,290-308
+paseo-multi-repo/tests/git-engine-watcher.test.ts
+  s_c91d7ac525cf22::t_992328f489981b 11-14,16,433,443-452,476-481,495-499,506-511,514-532
+docs/specs/multi-repo-service-lifecycle/04-test-plan.md
+  s_c91d7ac525cf22::t_fabd390d6469a0 1-243
+paseo-multi-repo/tests/upgrade-to-multi-repo-modal.test.ts
+  s_c91d7ac525cf22::t_33a713b1da3445 1-691
+paseo-multi-repo/client/wizard/CreateWorkspaceScreen.tsx
+  s_c91d7ac525cf22::t_89c0d9408e2b85 727-728,791
+paseo-multi-repo/client/wizard/repo-utils.ts
+  s_c91d7ac525cf22::t_f75b4d7c1dcff7 40-50,53-59
+docs/specs/multi-repo-service-lifecycle/02-impact-analysis.md
+  s_c91d7ac525cf22::t_bae5b455802e56 1-152
+paseo-multi-repo/server/provisioner.ts
+  s_c91d7ac525cf22::t_903a32fff7e6f4 4,7-8,11,20,24,30-35,38-44,51-57,60-64,146-154,156-158,166-218,230-274,282-292,1044-1046,1053,1068-1083,1095-1104,1364-1369,1722-2139,2142,2146,2162-2181,2192-2200,2216-2229,2232-2233,2257-2262,2273-2276,2280,2283-2286,2290-2293,2300-2324,2326-2373,2375-2378,2380-2381,2383,2389,2394,2399,2414,2416-2421,2708-2713,2720-2721,2729,2733,2954-3660
+paseo-multi-repo/tests/detach-repo-modal.test.ts
+  s_c91d7ac525cf22::t_abc69ec2186494 1-524
+paseo-multi-repo/client/sidebar/sidebar-model.ts
+  s_c91d7ac525cf22::t_9ffe9009bc55ea 205,211-212,214-216,220,222-225,1198-1240,1308-1309,1312,1314-1315,1398,1401,1404-1414,1419-1424,1426
+paseo-multi-repo/tests/handoff-bridge.test.ts
+  s_c91d7ac525cf22::t_eba74129927b22 1-884
+paseo-multi-repo/client/wizard/upgrade-to-multi-repo-model.ts
+  s_c91d7ac525cf22::t_a147c5e6e2e2aa 1-1032
+docs/specs/multi-repo-service-lifecycle/README.md
+  s_c91d7ac525cf22::t_0a4ae53547acfb 1-66
+paseo-multi-repo/tests/agent-bridge.test.ts
+  s_c91d7ac525cf22::t_b3997f442f922a 2,8-21,208,213-215,772,777-779,939-1949
+paseo-multi-repo/client/wizard/DetachRepoConfirmModal.tsx
+  s_c91d7ac525cf22::t_ffe30fcb655578 1-819
+paseo-multi-repo/tests/e2e/paseo-multi-repo.e2e.mjs
+  s_c91d7ac525cf22::t_3be826a00e1a6a 19,36,38-44,46,58,60,64,67,71-72,717,807-817,819-820,830,834-835,845,902-909,933,950-955,966-969,1019-1038,1040,1046,1048-1057,1154-1157,1191-1195,2037-2041,2091-2093,2146-2150,2161-2163,2250-2255,2422-2423,2493-2500,2505
+paseo-multi-repo/server/multi-repo-index.ts
+  s_c91d7ac525cf22::t_0ed39cfe249b7f 1,161,165-168,170-173,186-202
+paseo-multi-repo/client/changes/MultiRepoChangesPanel.tsx
+  s_c91d7ac525cf22::t_c3e5940fc80c39 59,65,74,1146-1188,1302,1304-1311,1313,1315-1317,1320,1326,1355,1574-1579,1612,1617,1645,1655,1660,1663,1742-1746,1776,1816-1817,1821-1822,1824,1826-1827,1831,1833,1835,1837-1840,1842-1844,1848-1849,1853-1856,1858,1862,1866,1873-1877,1888
+paseo-multi-repo/client/wizard/UpgradeToMultiRepoModal.tsx
+  s_c91d7ac525cf22::t_5280c919958e46 1-1151
+paseo-multi-repo/server/handoff-bridge.ts
+  s_c91d7ac525cf22::t_7db78035d42bfd 1-914
+paseo-multi-repo/tests/repo-utils.test.ts
+  s_c91d7ac525cf22::t_8e4ef500d381b6 240-247
+paseo-multi-repo/tests/schema.test.ts
+  s_c91d7ac525cf22::t_4c8eab383b5f02 7-8,16,23,27-30,39-40,45,50-53,71-72,75,78,80,82,570-811
+paseo-multi-repo/server/agent-bridge.ts
+  s_c91d7ac525cf22::t_ec28004a29090b 1,10,15-27,30-38,45-47,50-61,306,440-761,766-768,968-1256,1262-1264,1273-1274,1276,1278-1284,1286,1376-1386,1434,1436-1439
+paseo-multi-repo/tests/create-workspace-flow.test.ts
+  s_c91d7ac525cf22::t_a904f1271b5f77 109-111,114,124-125,128-130,132-137,146-149,151-160,162,164,173,175,182-184,186-187,190-195,204-207,342,623,710-712,714-715,717-718,720-726,729,741-744,746,758-760,794,800,803-806,808-812,926,928,930,935,938-939,945-948,973-974,1038-1151
+paseo-multi-repo/tests/sidebar-model.test.ts
+  s_c91d7ac525cf22::t_3ada8c4e228405 21-24,100,549,1174,1206,1923-2090
+paseo-multi-repo/shared/rpc.ts
+  s_c91d7ac525cf22::t_2c45e5bf5f0a7f 22-25,31-32,37-39,209-253
+paseo-multi-repo/client/wizard/AddProjectModal.tsx
+  s_c91d7ac525cf22::t_7ce4c30c61e6b4 99,237,240,270,460-461
+paseo-multi-repo/client/wizard/AttachRepoModal.tsx
+  s_c91d7ac525cf22::t_80eccaa29299eb 20-33,80,84-89,94-95,99-101,107,109,112-131,203-206,218-221,234,237,245-253,256,262-264,270-288,291-296,329,395-396,399-404,409-410,414-416,421,423,426-445,550,556-596,728-742,746,779-800
+paseo-multi-repo/tests/ui-store.test.ts
+  s_c91d7ac525cf22::t_ff406358866f5e 1219-1446
+paseo-multi-repo/tests/e2e/mrs001-cases.mjs
+  s_c91d7ac525cf22::t_110c3d3ae16435 1-854
+docs/specs/multi-repo-service-lifecycle/01-prd.md
+  s_c91d7ac525cf22::t_14c1afc5d6fdb5 1-215
+paseo-multi-repo/client/store/ui-store.ts
+  s_c91d7ac525cf22::t_0d5a455208ac54 680-846
+docs/specs/multi-repo-service-lifecycle/03-tech-spec.md
+  s_c91d7ac525cf22::t_e625212fe3479a 1-572
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_c91d7ac525cf22::t_22d1b568a535ad 26,29-35,47,59-61,96-98,115,234,555,576-580,949,955-964,1243-1244,1264-1265,1274-1275,1429-1436,1443,1581-1588,1594,1767-1769,1771-1775,1873,1875,1891,1893-1894,1901-1903,1906-1911,1966-1977,2001,2024-2032,2369-2388,2410-2411,2422,2430,2465,2797-2800,2830-2831,2834-2836,2888-2970,2976,3020-3048,3069-3153
+paseo-multi-repo/tests/e2e/mrw001-cases.mjs
+  s_c91d7ac525cf22::t_dee5d8245a8966 1039,1192,1220,1290-1300,1544,1690,1742,1822,1825,1840,1843,1882-1883,1940,1999,2021,2104-2106,2108,2110,2114-2115,2153,2240-2241,2405-2418,2437,2449
+paseo-multi-repo/client/wizard/create-workspace-model.ts
+  s_c91d7ac525cf22::t_fc9b90c0020297 13,15,24,107,109,113,116,309-313,315-327,610,659-660,663-776
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612011236.39",
+  "base_commit_sha": "abd6345f3e0968753f71c7bbb711905ade855c6d",
+  "prompts": {},
+  "sessions": {
+    "s_c91d7ac525cf22": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "fe3bf7a9-65fc-4a49-aa6f-ea367a586c16",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
