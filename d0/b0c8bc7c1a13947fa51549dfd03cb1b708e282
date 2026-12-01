@@ -1,0 +1,57 @@
+paseo-multi-repo/client/wizard/AiWorkspacePanel.tsx
+  s_033b2b22984d6e::t_aa598c1b4ec6e1 1-2131
+paseo-multi-repo/client/wizard/CreateWorkspaceScreen.tsx
+  s_033b2b22984d6e::t_6b69595c78fbc2 1,52-59,375-391,890-891,903,907-948,950-951,955-957,959-995,999-1040,1867-1868,2190-2211
+paseo-multi-repo/client/wizard/ai-workspace-model.ts
+  s_033b2b22984d6e::t_a8f340decf1175 1-751
+paseo-multi-repo/index.server.ts
+  s_033b2b22984d6e::t_e4b1cbd3373a60 3-7,34-40,46,83-84,250-299,323-324
+paseo-multi-repo/server/agent-bridge.ts
+  s_033b2b22984d6e::t_838f5cec5e9699 1-2,15,20,618-1153,1160,1174-1250,1389,1391
+paseo-multi-repo/server/ai-planner.ts
+  s_033b2b22984d6e::t_935c74f895163e 1-1479
+paseo-multi-repo/server/ai-provisioner.ts
+  s_033b2b22984d6e::t_50bb1cd7b217b9 1-1688
+paseo-multi-repo/server/git-engine.ts
+  s_033b2b22984d6e::t_93f50f1120dc42 575-724,735-757,761-764,774-776,788,790
+paseo-multi-repo/server/plan-hydrator.ts
+  s_033b2b22984d6e::t_8df5dca3bd4364 1-689
+paseo-multi-repo/server/provisioner.ts
+  s_033b2b22984d6e::t_0e6f8f15aebf02 2,30-31,59,70-74,76-77,90-95,99,105-150,152-162,166-167,171-173,175-189,192-333,343-344,356-357,817-830,874-875,878-879,1111-1121,1127-1128,1131-1144,1163-1166,1168,1173,1189-1253,1261,1264-1265,1271-1272,1279,1282-1283,1295-1412,1472-1478,1527,1530-1532,1577,1581-1589,1609,1615-1616,1647,1663-1679,1681-1682,1684,2445-2449,2453-2454,2456-2457
+paseo-multi-repo/server/secret-sanitizer.ts
+  s_033b2b22984d6e::t_c7fa313efb90bc 1-105
+paseo-multi-repo/shared/schema.ts
+  s_033b2b22984d6e::t_9293b9ae1c3f2d 54-323,351-352,387-388,476-477,1066-1473
+paseo-multi-repo/tests/agent-bridge.test.ts
+  s_033b2b22984d6e::t_a60513111609fd 3,9-14,928-1266,1268-1273
+paseo-multi-repo/tests/ai-planner.test.ts
+  s_033b2b22984d6e::t_59c32ce1887343 1-1338
+paseo-multi-repo/tests/ai-provisioner.test.ts
+  s_033b2b22984d6e::t_1660330cf50150 1-1505
+paseo-multi-repo/tests/ai-workspace-model.test.ts
+  s_033b2b22984d6e::t_bca6012a294a3b 1-614
+paseo-multi-repo/tests/e2e/mra001-cases.mjs
+  s_033b2b22984d6e::t_b685513e75acc6 1-676
+paseo-multi-repo/tests/e2e/paseo-multi-repo.e2e.mjs
+  s_033b2b22984d6e::t_52be8f3beb15fe 14,33-35,41-44,46,60-61,63,68,79-94,239-242,769,828,843-844,849,911-914,957,966-971,1021-1023,1025-1027,1029,1034,1230-1233,1942-1944,2095,2186-2188,2333-2338,2373-2374,2383-2392,2446-2447
+paseo-multi-repo/tests/provisioner.test.ts
+  s_033b2b22984d6e::t_ac585dcbc55618 7,20,24,1373-1786
+paseo-multi-repo/tests/schema.test.ts
+  s_033b2b22984d6e::t_3d1688fe7b2b5a 5,8-18,25,27,45,50,55,57-58,60,63-67,574-859
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612011236.39",
+  "base_commit_sha": "d0b0c8bc7c1a13947fa51549dfd03cb1b708e282",
+  "prompts": {},
+  "sessions": {
+    "s_033b2b22984d6e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d6bcd56b-e235-4a8a-bca7-ee73f6855d07",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
