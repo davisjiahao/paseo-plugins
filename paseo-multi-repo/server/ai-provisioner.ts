@@ -38,6 +38,7 @@ import { // 复用 T1 安全克隆、注册错误类与远端 fetch 同步
 } from "./git-clone"; // 指向 T1 克隆模块
 import { // 复用受控无 shell Git 执行器与路径安全校验工具
   expandHomeDir, // 展开 ~ 前缀为真实家目录
+  readWorktreeHead, // 记录原生工作树检查前后的 HEAD
   mapWithConcurrency, // 有界并发执行器（fetch 并发 <=4）
   resolveSafeWorkspaceDir, // 解析防路径穿越的聚合工作区目录
   resolveSafeWorktreeDir, // 解析防路径穿越的子仓 worktree 目录
@@ -61,6 +62,7 @@ import { // 复用既有 PASEO_HOME fail-closed 项目注册实现
 import { // 复用 T1 扩展底座原语（原子排他建 ref、受管 AGENTS.md v2、镜像落盘与分支枚举）
   MULTI_REPO_AGENTS_FILENAME, // 聚合根受管 AGENTS.md 文件名常量
   MULTI_REPO_META_FILENAME, // 聚合根 .multi-repo.json 文件名常量
+  archiveWorkspaceWithConfirmation, // 与手动建区共用宿主归档确认
   buildManagedAgentsMd, // 生成带 SHA-256 注释头的受管 AGENTS.md v2 内容
   createSingleWorktree, // 三态 branchMode + 原子排他建 ref 挂载单仓 worktree
   listBranches, // 读取本地/远端分支与 worktree 占用映射
@@ -519,28 +521,17 @@ async function compensateHostWorkspaceArchive( // 改动原因：收紧宿主归
         if (!info.isDirectory()) throw new Error("原生工作树路径类型异常，保留工作区"); // 保留软链或非目录现场
         const top = (await runGit(directory, ["rev-parse", "--show-toplevel"])).trim(); // 避免向上查找到无关 Git 仓库
         if (await fs.realpath(top) !== await fs.realpath(directory)) throw new Error("原生工作树 Git 根身份无法确认"); // 必须准确命中即将归档的目录
+        const verifiedHeadSha = await readWorktreeHead(directory); // 在安全探测前记录目标提交
         const state = await inspectGitState(directory, null); // 同时检查已跟踪、未跟踪和上游领先
         if (state.dirtyCount || state.untrackedCount || state.unpushedCount) throw new Error("原生工作树存在本地改动或未推送提交，保留工作区"); // 自动补偿不可强制放行
+        const current = await fs.lstat(directory); // 复核安全检查前后的物理工作树
+        if (!current.isDirectory() || current.dev !== info.dev || current.ino !== info.ino || await readWorktreeHead(directory) !== verifiedHeadSha) { // Git 写入或目录替换发生在安全探测期间
+          throw new Error("原生工作树身份或 HEAD 已变化，保留工作区"); // 明确记录漂移原因
+        } // 完成原生目标复验
+        throw new Error("宿主未提供原生工作树原子删除保护，保留工作区"); // 即使复验通过也不能让未协调的宿主删除现存工作树
       } // 完成原生工作树磁盘检查
     } // 结束单仓补偿预检
-    let res: PaseoWorkspaceArchiveResult; // 严格接收真实归档确认体（移除 | void）
-    if (typeof createdHandle.archive === "function") { // 句柄暴露归档方法
-      res = await createdHandle.archive(); // 执行句柄级归档
-    } else if (typeof paseo.workspaces.archive === "function") { // 命名空间暴露归档方法
-      res = await paseo.workspaces.archive(createdHandle.id); // 执行 ID 级归档
-    } else { // 宿主未暴露归档接口时绝不能谎报 clean
-      return { ok: false, error: `宿主未提供工作区归档补偿接口 (orphanedWorkspaceId=${createdHandle.id})` }; // 明确返回补偿失败
-    } // 结束方法分发
-
-    if (!res || typeof res !== "object") { // 缺失返回对象（含 undefined / null / 非对象）绝不判补偿成功
-      return { ok: false, error: sanitizeSecrets(`宿主工作区归档补偿缺少确认返回 (orphanedWorkspaceId=${createdHandle.id})`) }; // 保留孤儿 ID 并报错
-    } // 结束返回对象存在性校验
-    if (res.workspaceId !== createdHandle.id) { // 校验归档确认的 workspaceId 与已建句柄严格一致
-      return { ok: false, error: sanitizeSecrets(`宿主工作区归档补偿返回工作区 ID 不匹配 (expected=${createdHandle.id}, actual=${String(res.workspaceId)})`) }; // ID 不符判补偿失败并保留孤儿 ID
-    } // 结束工作区 ID 一致性校验
-    if (res.error !== null) { // 仅 res.error === null 才视为成功（拦截 undefined / 空串 "" / 非空错误）
-      return { ok: false, error: sanitizeSecrets(`宿主工作区归档补偿返回错误 (orphanedWorkspaceId=${createdHandle.id}): ${String(res.error)}`) }; // 非 null error 均判补偿失败并保留孤儿 ID
-    } // 结束 error === null 严格核验
+    await archiveWorkspaceWithConfirmation(paseo.workspaces, createdHandle); // 对不存在的原生工作树和已本地清理的多仓核对宿主确认
     return { ok: true, error: null }; // 唯一确认路径：返回对象有效、ID 一致且 error === null
   } catch (err) { // 归档抛错绝不报 clean
     return { ok: false, error: sanitizeSecrets(`宿主工作区归档补偿异常 (orphanedWorkspaceId=${createdHandle.id}): ${formatErrorMessage(err)}`) }; // 返回脱敏异常

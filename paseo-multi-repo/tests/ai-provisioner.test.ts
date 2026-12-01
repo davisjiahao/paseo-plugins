@@ -1037,6 +1037,22 @@ describe("MRA-001 T3 ai-provisioner 三步解耦落盘、回滚与 Lead 联动",
     const protectedRollback = protectedResult.events.find((event) => event.type === "rolled_back"); // 读取实际回滚终态
     assert.ok(protectedRollback?.type === "rolled_back" && !protectedRollback.rollbackClean && protectedRollback.orphanedWorkspaceId); // 反馈保留的工作区 ID 和未完成补偿
 
+    const unguardedHost = createMockProvisionerHost({ projects: [{ id: "proj_a", rootDir: repoA.repoRoot, name: "orders" }], persistMetadataOnCreate: false, failSetMetadata: true }); // 模拟缺少原子前置保护接口的宿主
+    const unguardedResult = await collectProvisionEvents( // 真实 AI 补偿入口应保守保留任何现存原生工作树
+      { jobId: "job-retro-native", plan: { ...planSingle, slug: "retro-native-unique" }, startLead: false }, // 使用独立原生工作树路径
+      { paseo: unguardedHost.paseo, settings: buildSettings(path.join(root, "ws41-retro"), path.join(root, "cl41-retro")), index: new MultiRepoIndex(), // 独立建区回滚场景
+        onAfterWorkspaceCreateBeforeMetadata: async (_id, handle) => { // 在写 Meta 失败前模拟宿主真实工作树已创建
+          const directory = handle.directory!; // 使用新建工作区的真实磁盘目标
+          await fs.mkdir(path.dirname(directory), { recursive: true }); // 创建夹具专属父目录
+          await git(repoA.repoRoot, ["worktree", "add", "-b", "retro-native", directory, "HEAD"]); // 创建当前干净但宿主删除无法锁定的工作树
+          await git(directory, ["branch", "--set-upstream-to=main"]); // 保证普通 Git 检查得到零未推送提交
+        }, // 完成无宿主前置保护的夹具
+      }, // 完成依赖装配
+    ); // 执行自动补偿
+    assert.equal(unguardedHost.archiveCalls.length, 0, "存在工作树且宿主无法锁定 HEAD 时须保留现场"); // 防止宿主复验后的移除窗口
+    const unguardedRollback = unguardedResult.events.find((event) => event.type === "rolled_back"); // 读取真实补偿终态
+    assert.ok(unguardedRollback?.type === "rolled_back" && !unguardedRollback.rollbackClean && unguardedRollback.orphanedWorkspaceId); // 返回可定位的保留结果
+
     // 场景 3（TC-MRA001-41 多仓 + 窗口取消 + 宿主 archive 返回 error -> 必报 orphanedWorkspaceId & rollbackClean=false）
     const hostMultiCompFail = createMockProvisionerHost({ // 模拟多仓 create 未存 metadata、窗口取消且 archive 返回非空 error
       projects: [{ id: "proj_a", rootDir: repoA.repoRoot, name: "orders" }], // 注册 A

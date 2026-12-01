@@ -3,7 +3,7 @@ import fs from "node:fs/promises"; // 引入异步文件系统用于只读检查
 import path from "node:path"; // 引入路径工具拼接目标目录 .git 标记路径（P0-S2）
 import type { SingleWorkspaceArchiveInspect } from "../shared/rpc"; // 引入前后端共享的单仓预检输出类型
 import { parsePorcelainStatusDetailedZ } from "./git-engine"; // 复用既有 porcelain -z -uall 精确解析器
-import { runGit, runGitRaw } from "./git-exec"; // 复用无 shell 注入的只读 Git 子进程执行器
+import { parseGitCommitCount, runGit, runGitRaw } from "./git-exec"; // 复用无 shell 注入的只读 Git 子进程执行器
 
 // 改动原因：定义兼容真实 PaseoApi 与轻量单测替身的最小工作区快照接口；业务背景：同时兼容 Paseo 协议字段 workspaceDirectory/workspaceKind 与快照别名 directory/kind；影响范围：inspectSingleWorkspaceArchive
 export interface InspectableWorkspaceSnapshot { // 服务端工作区最小只读快照结构
@@ -60,7 +60,6 @@ const MAX_LIST_PAGES = 50; // 分页拉取安全上限，防止异常游标导�
 const PAGE_LIMIT = 200; // 单页拉取条数，减少往返次数
 const HEX_SHA_PATTERN = /^[0-9a-f]{40,64}$/i; // 校验完整 SHA-1 / SHA-256 十六进制提交号格式（P0-S2）
 const SHORT_SHA_PATTERN = /^[0-9a-f]{4,64}$/i; // 校验 detached HEAD 短提交号格式（P0-S2）
-const INTEGER_COUNT_PATTERN = /^\d+$/; // 校验 git rev-list --count 严格非负整数输出（P0-S2）
 
 // 改动原因：封装分页游标异常检测与推进辅助函数；业务背景：消除 hasMore 缺游标或重复游标导致静默截断（P1-S4）；影响范围：resolveWorkspaceSnapshot 与 collectWorkspaceAgentCounts
 function advancePaginationCursor( // 严格校验分页响应游标完整性
@@ -371,10 +370,7 @@ export async function inspectGitState( // 给服务端原生单仓归档补偿�
   if (hasHead) { // 仅存在本地提交时统计未推送数量
     if (hasUpstream) { // 已配置 upstream 时直接精确统计 @{u}..HEAD
       const countOut = (await runGit(directory, ["--no-optional-locks", "rev-list", "--count", "@{u}..HEAD"])).trim(); // 失败直接抛错触发 fail-closed
-      if (!INTEGER_COUNT_PATTERN.test(countOut)) { // P0-S2：非整数输出严禁 || 0 吞错
-        throw new Error(`解析 Git 未推送提交数格式异常: ${countOut || "empty"}`); // 上抛格式异常
-      } // 结束整数校验
-      unpushedCount = Number.parseInt(countOut, 10); // 解析未推送提交整数
+      unpushedCount = parseGitCommitCount(countOut); // 与多仓共用严格计数校验，异常直接阻断
     } else { // 未配置 upstream 时，优先与 origin/<branch> 比对，否则统计未推送到任何远端分支的提交数
       const originBranchRef = branch && !branch.startsWith("-") && !branch.startsWith("detached@")
         ? `refs/remotes/origin/${branch}` // 同名 origin 跟踪分支引用
@@ -399,10 +395,7 @@ export async function inspectGitState( // 给服务端原生单仓归档补偿�
         ? ["--no-optional-locks", "rev-list", "--count", `${baseRemoteRef}..HEAD`] // 统计相对 origin/<branch> 的未推送提交
         : ["--no-optional-locks", "rev-list", "--count", "HEAD", "--not", "--remotes"]; // 无同名远端分支时统计全部未推至任何远端的提交
       const countOut = (await runGit(directory, revListArgs)).trim(); // 失败直接抛错触发 fail-closed
-      if (!INTEGER_COUNT_PATTERN.test(countOut)) { // P0-S2：非整数输出严禁 || 0 吞错
-        throw new Error(`解析 Git 未推送提交数格式异常: ${countOut || "empty"}`); // 上抛格式异常
-      } // 结束整数校验
-      unpushedCount = Number.parseInt(countOut, 10); // 解析未推送提交整数
+      unpushedCount = parseGitCommitCount(countOut); // 与多仓共用严格计数校验，异常直接阻断
     } // 结束无 upstream 分支
   } // 结束 hasHead 判断
 

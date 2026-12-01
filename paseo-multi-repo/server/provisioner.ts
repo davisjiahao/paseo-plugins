@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fsSync from "node:fs"; // 改动原因：引入流式读取能力 createReadStream（DEC-MRA001-05 / P1-06）；业务背景：对受管 AGENTS.md v2 执行 1 MiB 有界流式 SHA-256 校验，超限立即销毁流防 OOM；影响范围：isUnmodifiedManagedAgentsMdFile / cleanupArchivedMultiRepo
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { PaseoWorkspaceAgentCreateOptions, PaseoWorkspaceCreateOptions } from "@getpaseo/client"; // 改动原因：引入真实 PaseoWorkspaceAgentCreateOptions 对齐 SDK 0.18.1 建会话签名（P0-03）；业务背景：消除 handoff 与 provisioner 间手写任意 Record 漂移；影响范围：server/provisioner.ts
+import type { PaseoWorkspaceAgentCreateOptions, PaseoWorkspaceArchiveResult, PaseoWorkspaceCreateOptions } from "@getpaseo/client"; // 改动原因：引入真实 PaseoWorkspaceAgentCreateOptions 对齐 SDK 0.18.1 建会话签名（P0-03）；业务背景：消除 handoff 与 provisioner 间手写任意 Record 漂移；影响范围：server/provisioner.ts
 import type { PluginHookWorkspace } from "@getpaseo/plugin/server";
 import {
   type ActiveBlockingAgent, // 改动原因：引入 MRS-001 活跃阻断会话类型；业务背景：供 inspectActiveRepoResources 与 preDetachCheck 使用；影响范围：server/provisioner.ts
@@ -75,6 +75,9 @@ import {
   expandHomeDir,
   isPathInside,
   mapWithConcurrency,
+  parseGitCommitCount, // 沿用单仓提交计数的严格输入约束
+  probeGitCommit, // 区分确实缺少基准和 Git 探测失败
+  readWorktreeHead, // 从已验证 SHA 或明确 unborn 获取 HEAD
   resolveSafeWorkspaceDir,
   resolveSafeWorktreeDir,
   runGit,
@@ -362,6 +365,21 @@ export function isUnmodifiedManagedAgentsMdFile( // 基于有界可读流校验�
 /**
  * Provisioner 依赖的 Paseo 服务端 API 最小子集，兼容真实 `@getpaseo/client` 与单测 mock。
  */
+type WorkspaceArchiveConfirmation = Pick<PaseoWorkspaceArchiveResult, "workspaceId" | "error"> | void; // 只消费宿主归档回包中判定成功必需的字段
+
+export async function archiveWorkspaceWithConfirmation( // 手动与 AI 建区补偿共用同一宿主确认门禁
+  workspaces: Pick<ProvisionerPaseoApi["workspaces"], "archive">, // 保留缺少命名空间归档的宿主兼容
+  handle: Pick<ProvisionerWorkspaceHandle, "id" | "archive">, // 校验此次创建的真实工作区 ID
+): Promise<void> { // 只有显式成功才正常返回
+  let result: WorkspaceArchiveConfirmation; // 保存实际归档回包
+  if (typeof handle.archive === "function") result = await handle.archive(); // 优先使用绑定当前工作区的接口
+  else if (typeof workspaces.archive === "function") result = await workspaces.archive(handle.id); // 兼容按 ID 归档的宿主
+  else throw new Error("宿主未提供工作区归档补偿接口"); // 缺方法时必须留下孤儿诊断
+  if (!result || typeof result !== "object") throw new Error("宿主工作区归档补偿缺少确认返回"); // 拒绝空回包
+  if (result.workspaceId !== handle.id) throw new Error("宿主工作区归档补偿返回工作区 ID 不匹配"); // 其他工作区确认不可复用
+  if (result.error !== null) throw new Error("宿主工作区归档补偿返回错误: " + String(result.error)); // 仅 null 表示明确成功
+} // 完成归档确认共用逻辑
+
 export interface ProvisionerWorkspaceHandle {
   readonly id: string;
   readonly directory: string | null;
@@ -377,7 +395,7 @@ export interface ProvisionerWorkspaceHandle {
   } | null>; // 结束 refresh 签名扩展
   setMetadata(patch: Record<string, unknown>): Promise<void>;
   /** 改动原因：新增可选宿主归档补偿方法签名（DEC-MRA001-06 / P1-05）；业务背景：`workspaces.create` 成功后若 `setMetadata` 抛错，须同步触发宿主 `archive()` 补偿防止孤儿工作区；影响范围：createMultiRepoWorkspace 与 T3 ai-provisioner.ts。 */
-  archive?(): Promise<void>; // 可选句柄级归档方法
+  archive?(): Promise<WorkspaceArchiveConfirmation>; // 补偿必须验证真实返回内容
   readonly agents?: { // 改动原因：扩展工作区句柄可选 agents.create 能力并对齐真实 SDK 参数类型（P0-03）；业务背景：供 T4 跨工作区 Handoff 在新多仓创建目标 Lead 会话；影响范围：ProvisionerWorkspaceHandle
     create?(options: PaseoWorkspaceAgentCreateOptions & { cwd?: string }): Promise<{ readonly id: string }>; // 幂等创建目标会话接口
   }; // 结束 agents 子接口扩展
@@ -446,7 +464,7 @@ export interface ProvisionerPaseoApi {
     create(options: PaseoWorkspaceCreateOptions): Promise<ProvisionerWorkspaceHandle>;
     ref(workspace: string): ProvisionerWorkspaceHandle;
     /** 改动原因：新增可选 workspaces.archive(workspaceId) 兜底补偿签名（DEC-MRA001-06 / P1-05）；业务背景：句柄无 archive() 时回退调用命名空间级归档补偿；影响范围：createMultiRepoWorkspace。 */
-    archive?(workspaceId: string): Promise<void>; // 可选工作区级归档方法
+    archive?(workspaceId: string): Promise<WorkspaceArchiveConfirmation>; // 缺确认将被运行时归类为补偿不完整
     list?(options?: {
       page?: { limit: number; cursor?: string };
     }): Promise<{
@@ -1593,16 +1611,62 @@ export async function rollbackOwnedBranchAtomically( // 按 expectedSha 执行�
   } // 结束 try/catch
 } // 结束 rollbackOwnedBranchAtomically
 
+async function readWorktreeRemovalIdentity(worktreePath: string) { // 同时记录将被移除的物理目录和 Git 管理目录
+  const directory = await fs.lstat(worktreePath); // 不跟随替换后的目录软链
+  const dotGit = await fs.lstat(path.join(worktreePath, ".git")); // 受管 linked worktree 只能使用普通指针文件
+  if (!directory.isDirectory() || !dotGit.isFile()) throw new Error("工作树目录身份异常，保留现场"); // 拒绝非预期路径类型
+  const realPath = await fs.realpath(worktreePath); // 规范化 /tmp 等可信祖先路径
+  const [adminPath, top, ...extra] = (await runGit(worktreePath, ["rev-parse", "--absolute-git-dir", "--show-toplevel"])).trimEnd().split("\n"); // 同一 Git 调用核对 admin 与顶层
+  if (!adminPath || !top || extra.length || await fs.realpath(top) !== realPath) throw new Error("工作树 Git 根身份异常，保留现场"); // 防止误解析父级仓库
+  const admin = await fs.lstat(adminPath); // 确认 Git 管理目录的物理身份
+  if (!admin.isDirectory()) throw new Error("工作树 Git 管理目录异常，保留现场"); // 拒绝软链和非目录
+  const identity = [directory.dev, directory.ino, admin.dev, admin.ino].join(":"); // 防止相同名字的替换路径误通过
+  return { realPath, adminPath, identity }; // 进入删除前复核使用这份快照
+} // 完成物理身份取证
+
+async function removeVerifiedWorktree( // 为插件自己控制的 Git 删除提供跨进程 HEAD 写保护
+  { repoRoot, worktreePath }: Pick<WorktreeAttempt, "repoRoot" | "worktreePath">, // 使用同一受管绑定作为删除目标
+  validate: (verifiedHeadSha: string | null) => Promise<void>, // 先完成当前操作的业务安全检查
+  force = false, // 保留原有经确认的强删参数
+): Promise<void> { // Git 删除前最后核对工作树身份与 HEAD
+  const target = await readWorktreeRemovalIdentity(worktreePath); // 在检查前冻结目录身份
+  const registered = await resolveRegisteredWorktreeIdentity(repoRoot, target.realPath); // 用源仓注册表证明锁文件的归属
+  if (registered.expectedAdminDir !== target.adminPath) throw new Error("工作树管理目录与源仓注册不符，保留现场"); // 禁止在非受管 Git 目录加锁
+  const verifiedHeadSha = await readWorktreeHead(worktreePath); // 冻结安全检查对应的 HEAD
+  await validate(verifiedHeadSha); // 复用归档、卸载或建区补偿的原安全条件
+  const refStorage = (await runGit(repoRoot, ["config", "--local", "--get", "extensions.refStorage"], { allowExit: [1] })).trim(); // 确认当前仓库使用 Git 文件引用锁协议
+  if (refStorage && refStorage !== "files") throw new Error("无法锁定当前 Git 引用格式的 HEAD，保留现场"); // 未知引用后端不能自动删除
+  const lockPath = path.join(target.adminPath, "HEAD.lock"); // 使用 Git 自己更新游离 HEAD 的排他锁路径
+  const lock = await fs.open(lockPath, "wx"); // 外部 Git 已持有同一锁时立即保留现场
+  try { // 将锁持有到真正的 worktree remove 退出
+    const current = await readWorktreeRemovalIdentity(worktreePath); // 检测安全检查期间的物理目录替换
+    if (current.realPath !== target.realPath || current.adminPath !== target.adminPath || current.identity !== target.identity) throw new Error("工作树身份已变化，保留现场"); // 不在替换目标上执行删除
+    const branch = (await runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"], { allowExit: [1] })).trim(); // 识别当前 HEAD 是否依赖工作树自身的引用
+    if (!branch && verifiedHeadSha) { // 游离提交必须能从工作树之外的持久引用找回
+      const durable = await runGit(worktreePath, ["for-each-ref", "--contains", verifiedHeadSha, "--count=1", "refs/heads", "refs/remotes", "refs/tags"]); // 独立验证已观察提交的可恢复性
+      if (!durable.trim()) throw new Error("detached HEAD 缺少持久引用，保留现场"); // 即使文件干净也禁止丢失提交
+    } // 完成游离提交保护
+    if (await readWorktreeHead(worktreePath) !== verifiedHeadSha) throw new Error("工作树 HEAD 已变化，保留现场"); // 持 Git 锁复核刚通过检查的 SHA
+    const args = ["worktree", "remove", ...(force ? ["--force"] : []), worktreePath]; // 普通移除保留 Git 自身脏文件保护
+    await runGit(repoRoot, args); // 在 HEAD 写保护仍生效时实际移除
+  } finally { // Git 成功移除时管理目录连锁文件一起消失
+    try { // 失败时只能回收本次加上的锁
+      const owned = await lock.stat(); // 用打开的句柄证明本次锁文件的身份
+      const remaining = await lstatOrNull(lockPath); // 不跟随换入的文件
+      if (remaining && remaining.dev === owned.dev && remaining.ino === owned.ino) await fs.unlink(lockPath); // 避免删除其他 Git 进程的锁
+    } finally { // 所有路径释放文件描述符
+      await lock.close(); // 保持 Git 退出后才释放锁
+    } // 完成锁释放
+  } // 完成安全移除
+} // 结束插件受管工作树删除门禁
+
 export async function removeUnchangedWorktree(attempt: WorktreeAttempt): Promise<void> { // 对两类建区补偿使用同一 Git 写入门禁
-  const { repoRoot, worktreePath, baseCommitSha } = attempt; // 使用建区时冻结的提交判断补偿窗口内的前移
-  const [status, head] = await Promise.all([ // 只读检查同时失败即保留现场
-    runGit(worktreePath, ["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching", "--ignore-submodules=none"]), // 覆盖 tracked、untracked 和本地 ignored 文件
-    runGit(worktreePath, ["rev-parse", "--verify", "HEAD^{commit}"]), // 解析将被移除工作树的真实 HEAD
-  ]); // 完成 Git 状态检查
-  if (status || head.trim() !== baseCommitSha) { // 文件或提交变化都不属于本次创建事务
-    throw new Error("worktree 存在本地文件或提交变化，保留现场"); // 明确补偿未完成的业务原因
-  } // 完成数据留存判断
-  await runGit(repoRoot, ["worktree", "remove", worktreePath]); // 由 Git 在真正移除时再次保护新出现的脏文件
+  await removeVerifiedWorktree(attempt, async (head) => { // 检查完成后仍须持 Git 锁核对 HEAD
+    const status = await runGit(attempt.worktreePath, ["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching", "--ignore-submodules=none"]); // 保留 tracked、untracked 和本地 ignored 文件
+    if (status || head !== attempt.baseCommitSha) { // 文件或提交变化都不属于本次创建事务
+      throw new Error("worktree 存在本地文件或提交变化，保留现场"); // 通知调用方补偿未完成
+    } // 完成数据留存判断
+  }); // 同一门禁覆盖工作树检查与删除之间的外部 Git 写入
 } // 结束自动补偿移除门禁
 
 /**
@@ -1852,14 +1916,10 @@ export async function createMultiRepoWorkspace(
     if (createdHandle) { // 改动原因：workspaces.create 已成功但后续 setMetadata 失败时执行宿主 archive() 补偿（DEC-MRA001-06 / TC-MRA001-41）；业务背景：防止宿主残留无多仓元数据的孤儿工作区；影响范围：createMultiRepoWorkspace
       try { // 优先调用 handle.archive()，回退 paseo.workspaces.archive(id)
         if (!rollbackResult.clean) throw new Error("本地补偿未完成，保留宿主工作区以便恢复"); // 防止归档回调再次触及未保留充分证据的工作树
-        if (createdHandle.archive) { // 句柄暴露归档方法
-          await createdHandle.archive(); // 执行句柄级归档补偿
-        } else if (paseo.workspaces.archive) { // 命名空间暴露归档方法
-          await paseo.workspaces.archive(createdHandle.id); // 执行工作区 ID 级归档补偿
-        } // 结束归档调用分发
+        await archiveWorkspaceWithConfirmation(paseo.workspaces, createdHandle); // 只有显式成功且 ID 对应才能确认宿主补偿完成
       } catch (archiveErr) { // 宿主补偿失败绝不报 clean，记录 orphanedWorkspaceId 阻断自动重试
         orphanedWorkspaceId = createdHandle.id; // 记录孤儿工作区 ID
-        combinedCleanupErrors.push(`宿主工作区归档补偿失败 (orphanedWorkspaceId=${createdHandle.id}): ${formatErrorMessage(archiveErr)}`); // 登记补偿失败摘要
+        combinedCleanupErrors.push(redactSecrets(`宿主工作区归档补偿失败 (orphanedWorkspaceId=${createdHandle.id}): ${formatErrorMessage(archiveErr)}`)); // 宿主错误消息脱敏后登记孤儿诊断
       } // 结束宿主补偿异常捕获
     } // 结束宿主补偿分支
 
@@ -2030,60 +2090,31 @@ export function parsePorcelainStatusZ(statusOutput: string): {
   return { dirtyCount, untrackedCount, sensitiveIgnoredFiles };
 }
 
-async function hasHeadCommitInWorktree(worktreePath: string): Promise<boolean> {
-  try {
-    await runGit(worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 计算当前 worktree 相对于 upstream 或基准分支的未推送/未合入提交数。
- * 当仓库有提交但 upstream 与 baseBranch 均不可解析时，标记 `unpushedUnknown = true`（fail-closed）。
- */
-async function countUnpushedCommits(
-  worktreePath: string,
-  baseBranch: string,
-  hasHead: boolean,
-): Promise<{ unpushedCount: number; unpushedUnknown: boolean; warning?: string }> {
-  if (!hasHead) {
-    return { unpushedCount: 0, unpushedUnknown: false };
-  }
-
-  try {
-    const out = await runGit(worktreePath, ["rev-list", "--count", "@{u}..HEAD"]);
-    return { unpushedCount: Number.parseInt(out.trim(), 10) || 0, unpushedUnknown: false };
-  } catch {
-    const candidates = [
-      `refs/remotes/origin/${baseBranch}`,
-      `refs/heads/${baseBranch}`,
-      baseBranch,
-    ];
-    for (const ref of candidates) {
-      try {
-        await runGit(worktreePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-        const out = await runGit(worktreePath, ["rev-list", "--count", `${ref}..HEAD`]);
-        return { unpushedCount: Number.parseInt(out.trim(), 10) || 0, unpushedUnknown: false };
-      } catch {
-        // 尝试下一个候选基线
-      }
-    }
-    return {
-      unpushedCount: 0,
-      unpushedUnknown: true,
-      warning: `未配置 upstream 且无法解析基准分支 ${baseBranch}，未推送状态未知（保留现场）`,
-    };
-  }
-}
+async function countUnpushedCommits( // 读取归档依赖的未推送状态
+  worktreePath: string, // 受管工作树目录
+  baseBranch: string, // 无上游时使用的业务基线
+  head: string | null | undefined, // SHA、明确 unborn、未知
+): Promise<{ unpushedCount: number; unpushedUnknown: boolean; warning?: string }> { // 保留原有风险字段
+  if (head === null) return { unpushedCount: 0, unpushedUnknown: false }; // 只有已证实无初始提交才直接返回零
+  try { // 任一真实失败都必须阻断删除
+    if (head === undefined) throw new Error("无法确认 HEAD 提交"); // 保留 HEAD 故障诊断
+    for (const ref of ["@{u}", `refs/remotes/origin/${baseBranch}`, `refs/heads/${baseBranch}`, baseBranch]) { // 仅在引用确实缺失时按原优先级尝试后备
+      if (!await probeGitCommit(worktreePath, ref)) continue; // 阻止将执行错误或异常输出吞为无 upstream
+      const output = await runGit(worktreePath, ["rev-list", "--count", `${ref}..${head}`]); // 固定被检查的提交而非动态读取 HEAD
+      return { unpushedCount: parseGitCommitCount(output), unpushedUnknown: false }; // 非法计数由 catch 转为明确未知
+    } // 完成基准候选探测
+    throw new Error(`未配置 upstream 且无法解析基准分支 ${baseBranch}`); // 没有可用对照时保留现场
+  } catch (error) { // 暴露可诊断的未知来源，禁止回退为安全
+    return { unpushedCount: 0, unpushedUnknown: true, warning: `${formatErrorMessage(error)}，未推送状态未知（保留现场）` }; // 沿用归档风险字段
+  } // 完成失败归因
+} // 完成未推送计数
 
 /**
  * S3: 统一归档安全判定（供 `preArchiveCheck` 与 `cleanupArchivedMultiRepo` 复用）：
  * 覆盖 dirty、untracked、未推送提交、upstream/base 未知（fail-closed）、
  * detached HEAD 不可达提交、已初始化 submodule 以及 `.env*`/`*.local`/`*.key`/`*.pem`/`*.secret` 等敏感 ignored 文件。
  */
-export async function evaluateRepoArchiveSafety(repo: RepoBinding): Promise<RepoArchiveCheckItem> {
+export async function evaluateRepoArchiveSafety(repo: RepoBinding, verifiedHeadSha?: string | null): Promise<RepoArchiveCheckItem> { // 删除路径可复用事务固定的 HEAD
   if (!(await pathExists(repo.worktreePath))) {
     return {
       repoId: repo.id,
@@ -2103,14 +2134,14 @@ export async function evaluateRepoArchiveSafety(repo: RepoBinding): Promise<Repo
     };
   }
 
-  const hasHead = await hasHeadCommitInWorktree(repo.worktreePath);
+  const head = verifiedHeadSha === undefined ? await readWorktreeHead(repo.worktreePath).catch(() => undefined) : verifiedHeadSha; // 删除路径的计数与最终复验绑定同一个提交
   const [statusOut, lsFilesOut, unpushed, headSymRef, submoduleOut] = await Promise.all([
     runGit(repo.worktreePath, ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"]), // 归档预检覆盖本地 Git 配置隐藏的改动
     runGit(repo.worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).catch(
       () => null,
     ),
-    countUnpushedCommits(repo.worktreePath, repo.baseBranch, hasHead),
-    hasHead
+    countUnpushedCommits(repo.worktreePath, repo.baseBranch, head), // 固定安全检查期间的 HEAD
+    head // 只有已验证提交才需要检查 detached 状态
       ? runGit(repo.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"])
           .then((s) => s.trim())
           .catch(() => null)
@@ -2123,15 +2154,15 @@ export async function evaluateRepoArchiveSafety(repo: RepoBinding): Promise<Repo
   const sensitiveIgnoredFiles = lsFilesOut !== null ? findSensitiveIgnoredFiles(lsFilesOut) : [];
   const sensitiveIgnoredCount = sensitiveIgnoredFiles.length;
 
-  const detachedHead = hasHead && headSymRef === null;
+  const detachedHead = Boolean(head) && headSymRef === null; // 未知 HEAD 已由 unpushedUnknown 单独阻断
   let unreachableCommit = false;
-  if (detachedHead) {
+  if (detachedHead && head) { // 仅核验已确认的游离提交
     try {
       const refsContainingHead = (
         await runGit(repo.worktreePath, [
           "for-each-ref",
           "--contains",
-          "HEAD",
+          head, // 检查刚验证的提交，防止读取漂移后的 HEAD
           "--count=1",
           "refs/heads",
           "refs/remotes",
@@ -2250,8 +2281,8 @@ export interface RepoDetachSafetyEvaluation { // 定义双维度成员卸载安�
   readonly reasons: readonly string[]; // 不安全时的结构化可读原因列表
 } // 结束 RepoDetachSafetyEvaluation 定义
 
-export async function evaluateRepoDetachSafety(target: RepoBinding): Promise<RepoDetachSafetyEvaluation> { // 执行双维度成员卸载安全判定
-  const safety = await evaluateRepoArchiveSafety(target); // 维度一：完整复用归档安全检查（dirty/untracked/unpushed/detached/submodule/.env*）
+export async function evaluateRepoDetachSafety(target: RepoBinding, verifiedHeadSha?: string | null): Promise<RepoDetachSafetyEvaluation> { // 两维计数可共用删除事务的 HEAD
+  const safety = await evaluateRepoArchiveSafety(target, verifiedHeadSha); // 维度一：完整复用归档安全检查（dirty/untracked/unpushed/detached/submodule/.env*）
   const reasons: string[] = []; // 收集全量不安全原因
   if (safety.warning) { // 保留维度一既有告警摘要
     reasons.push(safety.warning); // 追加维度一原因
@@ -2267,46 +2298,23 @@ export async function evaluateRepoDetachSafety(target: RepoBinding): Promise<Rep
     }; // 结束缺失目录返回
   } // 结束缺失目录分支
 
-  const hasHead = await hasHeadCommitInWorktree(target.worktreePath); // 判断当前 worktree 是否已有 HEAD 提交
-  let aheadOfBaseCount: number | null = 0; // 默认领先基准分支提交数为 0
-  let aheadOfBaseUnknown = false; // 默认基准分支可解析
-
-  if (hasHead) { // 维度二：只要存在 HEAD 提交，必须独立核验相对 target.baseBranch 的领先提交（绝不因 upstream 可解析短路）
-    const baseCandidates = [ // 严格按 03-tech-spec §4.1 顺序解析候选基准引用
-      `refs/remotes/origin/${target.baseBranch}`, // 优先远端跟踪基准分支
-      `refs/heads/${target.baseBranch}`, // 其次本地基准分支
-      target.baseBranch, // 最后按原始引用名解析
-    ]; // 结束候选基准数组
-    let resolvedBaseRef: string | null = null; // 记录首个解析成功的基准引用
-    for (const candidate of baseCandidates) { // 依次校验候选引用是否指向有效提交
-      try { // 静默校验提交对象存在性
-        await runGit(target.worktreePath, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`]); // 核验基准引用有效
-        resolvedBaseRef = candidate; // 锁定命中的基准引用
-        break; // 命中后终止探测
-      } catch { // 当前候选不存在时继续尝试下一候选
-      } // 结束单候选尝试
-    } // 结束基准引用探测循环
-
-    if (resolvedBaseRef) { // 基准引用解析成功时独立计算 rev-list --count <baseRef>..HEAD
-      try { // 执行提交计数
-        const countOut = await runGit(target.worktreePath, ["rev-list", "--count", `${resolvedBaseRef}..HEAD`]); // 计算领先提交数
-        const parsedCount = Number.parseInt(countOut.trim(), 10); // 解析为整数
-        if (Number.isFinite(parsedCount) && parsedCount >= 0) { // 合法非负整数
-          aheadOfBaseCount = parsedCount; // 写入精确领先提交数
-          aheadOfBaseUnknown = false; // 明确已知
-        } else { // 异常非数字输出走 fail-closed
-          aheadOfBaseCount = null; // 置空未知
-          aheadOfBaseUnknown = true; // 标记基准领先状态未知
-        } // 结束解析结果判定
-      } catch { // rev-list 执行失败走 fail-closed
-        aheadOfBaseCount = null; // 置空未知
-        aheadOfBaseUnknown = true; // 标记基准领先状态未知
-      } // 结束提交计数捕获
-    } else { // 所有候选基准引用均无法解析时必须 fail-closed
-      aheadOfBaseCount = null; // 置空未知
-      aheadOfBaseUnknown = true; // 标记未知
-    } // 结束基准解析分支
-  } // 结束 hasHead 独立核验
+  let aheadOfBaseCount: number | null = null; // 缺少可信计数时保留未知
+  try { // 严格固定领先计数使用的 HEAD
+    const head = verifiedHeadSha === undefined ? await readWorktreeHead(target.worktreePath) : verifiedHeadSha; // 领先检查同样绑定待移除的提交
+    if (head === null) { // 仅有明确的 unborn 证明时可视作零提交
+      aheadOfBaseCount = 0; // 已确认无领先提交
+    } else { // 有提交时独立核对基准，即使配置了 upstream
+      for (const ref of [`refs/remotes/origin/${target.baseBranch}`, `refs/heads/${target.baseBranch}`, target.baseBranch]) { // 沿用基准优先级
+        if (!await probeGitCommit(target.worktreePath, ref)) continue; // 确实缺失才继续寻找基准
+        const output = await runGit(target.worktreePath, ["rev-list", "--count", `${ref}..${head}`]); // 固定对比端提交
+        aheadOfBaseCount = parseGitCommitCount(output); // 非法输出不得用零代替
+        break; // 已得到唯一首选基准的精确计数
+      } // 结束候选基准探测
+    } // 结束提交判定
+  } catch (error) { // 探测、计数或解析失败均保持未知
+    reasons.push(formatErrorMessage(error)); // 保留可定位的失败原因
+  } // 结束领先计数检查
+  const aheadOfBaseUnknown = aheadOfBaseCount === null; // 精确区分零与未知
 
   if ((aheadOfBaseCount ?? 0) > 0) { // 命中领先 baseBranch 提交时追加明确中文原因
     reasons.push(`领先基准分支 ${target.baseBranch} 存在 ${aheadOfBaseCount} 个本地提交`); // 明确指出基准分支名与领先数量
@@ -2872,16 +2880,13 @@ export async function detachRepo(
 
     // 7. 冻结提交序 ②：再移除 Git worktree（缺失则 prune；失败时双向补偿回滚 prevMeta 至远端与镜像，零索引/事件）
     if (wtExists) {
-      const removeArgs = input.force
-        ? ["worktree", "remove", "--force", target.worktreePath]
-        : ["worktree", "remove", target.worktreePath];
       try {
         await opts.hooks?.beforeWorktreeRemove?.(); // 可选测试账本与故障注入钩子
-        if (!input.force) { // 双写期间外部 Git 操作可能改变目标状态
-          const finalSafety = await evaluateRepoDetachSafety(target); // 在不可逆写入前重读工作树与领先提交
+        await removeVerifiedWorktree(target, async (verifiedHeadSha) => { // Meta 双写以后冻结工作树并复验，以便失败时恢复
+          if (input.force) return; // 显式强删已通过人工确认，仍须通过 Git 身份与 HEAD 门禁
+          const finalSafety = await evaluateRepoDetachSafety(target, verifiedHeadSha); // 双写期间外部 Git 操作可能改变目标状态
           if (!finalSafety.detachSafeToRemove) throw new Error(`[REPO_NOT_CLEAN] ${finalSafety.reasons.join("；")}`); // 交给既有双向补偿恢复原 Meta
-        } // 完成普通卸载写入前的检查
-        await runGit(target.repoRoot, removeArgs); // 显式强删仍须经过先前的人工目标确认
+        }, input.force); // 通过复验且 HEAD 无漂移后才允许 Git 删除
       } catch (err) {
         const rollbackErrors: string[] = [];
         try {
@@ -3101,20 +3106,10 @@ export async function cleanupArchivedMultiRepo(
       }
 
       try {
-        const safety = await evaluateRepoArchiveSafety(repo);
-        if (!safety.safeToRemove) {
-          const reason = safety.warning ?? "子仓存在未保存变更或安全风险";
-          console.warn("[paseo-multi-repo] 归档保留子仓现场，禁止强制删除:", {
-            workspaceId: workspace.id,
-            alias: repo.alias,
-            worktreePath: repo.worktreePath,
-            reason,
-          });
-          return { status: "kept" as const, repo, reason };
-        }
-
-        // 严禁传 --force：二次保护防止极短竞态窗口内出现未提交改动被误删
-        await runGit(repo.repoRoot, ["worktree", "remove", repo.worktreePath]);
+        await removeVerifiedWorktree(repo, async (verifiedHeadSha) => { // 借助 Git 排他锁封住归档检查与移除间的 HEAD 写入
+          const safety = await evaluateRepoArchiveSafety(repo, verifiedHeadSha); // 保留原有文件、提交与子模块安全检查
+          if (!safety.safeToRemove) throw new Error(safety.warning ?? "子仓存在未保存变更或安全风险"); // 交给现有保留现场分支
+        }); // 普通归档始终使用 Git 非强制移除
         return { status: "removed" as const, repoId: repo.id };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
@@ -3602,13 +3597,14 @@ async function collectUpgradeCandidateAgents( // 收集并排序源工作区候�
 
         const provider = readNonEmptyString(agent.provider); // 提取可选提供方
         const model = readNonEmptyString(agent.model) ?? readNonEmptyString(agent.runtimeInfo?.model); // 提取可选模型 ID（兼容 runtimeInfo.model）
+        const parentAgentId = readNonEmptyString(agent.parentAgentId) ?? readNonEmptyString(agent.metadata?.parentAgentId) ?? readNonEmptyString(agent.labels?.["paseo.parent-agent-id"]); // 兼容宿主父字段、应用元数据和 Paseo 父标签
         matched.push({ // 投影为标准 UpgradeCandidateAgent
           agentId: agent.id, // 会话 ID
           title: agent.title ?? null, // 会话标题（缺省归一化为 null）
           status: readNonEmptyString(agent.status) ?? "idle", // 会话状态（缺省按 idle）
           ...(provider ? { provider } : {}), // 可选提供方
           ...(model ? { model } : {}), // 可选模型
-          ...(agent.parentAgentId !== undefined ? { parentAgentId: agent.parentAgentId } : {}), // 保留父会话 ID 区分主/子会话
+          ...(parentAgentId ? { parentAgentId } : {}), // 有明确父标记时按子会话排序
           updatedAt: readNonEmptyString(agent.updatedAt) ?? new Date(0).toISOString(), // 最近更新时间（缺省置零纪元）
         }); // 结束候选追加
       } // 结束当页遍历

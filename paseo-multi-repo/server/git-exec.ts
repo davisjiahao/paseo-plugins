@@ -630,6 +630,36 @@ export function runGitRaw( // 导出原始退出码 Git 执行器（永不 rejec
   }); // 结束 Promise 封装
 } // 结束 runGitRaw
 
+// 多仓安全检查复用单仓的严格计数规则，任何截断或溢出输出都不能折算为零。
+export function parseGitCommitCount(output: string): number { // 归档与卸载共用提交计数校验
+  const value = output.trim(); // Git 标准输出允许末尾换行
+  const count = Number(value); // 转换后同时检查 JS 整数精度
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(count)) throw new Error("Git 提交计数格式异常"); // 拒绝混合文本、负数和超大值
+  return count; // 只有严格的非负整数才是安全证据
+} // 完成共享计数解析
+
+export async function probeGitCommit(cwd: string, ref: string): Promise<string | null> { // 用单仓同样的退出码与 SHA 规则探测提交
+  const result = await runGitRaw(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`]); // 保护 ref 参数并保留退出原因
+  const stdout = result.stdout.trim(); // 剥离 Git 末尾换行
+  if (!result.errorMessage && !result.signal && !result.killed && !result.timedOut && !result.stderr.trim()) { // 异常退出或诊断均不能视作缺失
+    if (result.code === 0 && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(stdout)) return stdout; // 接受真实 SHA-1 与 SHA-256 仓库
+    if (result.code === 1 && !stdout) return null; // 只将安静的未解析视作待确认缺项
+  } // 结束严格输出校验
+  throw new Error(`无法确认 Git 提交 ${ref} (code=${String(result.code)})`); // 上交未知状态，禁止将探测错误视为零
+} // 完成提交探测
+
+export async function readWorktreeHead(cwd: string): Promise<string | null> { // 只在明确的 unborn HEAD 情形下返回空提交
+  const head = await probeGitCommit(cwd, "HEAD"); // 验证当前位置是否有有效提交
+  if (head !== null) return head; // 已验证的提交可用于后续安全检查
+  const branchRef = (await runGit(cwd, ["symbolic-ref", "--quiet", "HEAD"])).trim(); // 无提交必须仍有具名本地分支
+  if (!branchRef.startsWith("refs/heads/")) throw new Error("HEAD 无法确认为未出生分支"); // 排除损坏或游离的 HEAD
+  const branch = await runGitRaw(cwd, ["for-each-ref", "--format=%(refname)", "--count=1", branchRef]); // 核实该引用尚不存在
+  if (branch.code !== 0 || branch.errorMessage || branch.signal || branch.killed || branch.timedOut || branch.stdout.trim() || branch.stderr.trim()) { // 现存或损坏引用都不能证明没有初始提交
+    throw new Error("HEAD 分支引用异常，无法确认没有初始提交"); // 阻断归档或卸载
+  } // 完成 unborn 证明
+  return null; // 确认尚无提交
+} // 完成 HEAD 探测
+
 /**
  * 统一 Git CLI 执行器：
  * 复用 `runGitRaw` 的安全参数与 `SIGTERM -> 200ms SIGKILL` 确认退出后再释锁协议（无 shell 注入、默认 15s 超时、32MB 缓冲、windowsHide），
