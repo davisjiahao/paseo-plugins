@@ -1,0 +1,95 @@
+paseo-control-center/client/tabs/mcp/MagpieImportModal.tsx
+  s_13e8a3f1668ff1::t_0a47ad3e29bb2a 1-301
+paseo-control-center/client/tabs/mcp/McpTab.tsx
+  s_13e8a3f1668ff1::t_24f446492d4323 1-874
+paseo-control-center/client/tabs/mcp/index.tsx
+  s_13e8a3f1668ff1::t_f9343f05161e5b 1-2,4,10
+paseo-control-center/server/modules/mcp/authorizer.ts
+  s_bff796d432a1fe::t_d9e2d9d751a3f6 1-181
+paseo-control-center/server/modules/mcp/cache.ts
+  s_bff796d432a1fe::t_30a1e86fc4027c 1-129
+paseo-control-center/server/modules/mcp/http-handler.ts
+  s_9589f3994d71f3::t_d115918f654bf4 1-381
+paseo-control-center/server/modules/mcp/index.ts
+  s_89ab5611b34ba6::t_719627deb63a6c 2-8,10-89
+paseo-control-center/server/modules/mcp/magpie-importer.ts
+  s_89ab5611b34ba6::t_50fc5b56cbcf7b 1-439
+paseo-control-center/server/modules/mcp/meta-tools.ts
+  s_bff796d432a1fe::t_e1013b4f22d875 1-230
+paseo-control-center/server/modules/mcp/pool.ts
+  s_e13dd301702dfa::t_b713feaff38a27 1-685
+paseo-control-center/server/modules/mcp/rpc.ts
+  s_89ab5611b34ba6::t_3990ea48431211 1-387
+paseo-control-center/server/modules/mcp/types.ts
+  s_f430d7fc6062e4::t_4681c1fd1c788c 1-175
+paseo-control-center/tests/mcp/fixtures/http-sse-servers.ts
+  s_13e8a3f1668ff1::t_521a381c3deb63 1-383
+paseo-control-center/tests/mcp/fixtures/stdio-echo-server.ts
+  s_13e8a3f1668ff1::t_325f0e0529e158 1-124
+paseo-control-center/tests/mcp/mcp.test.ts
+  s_200f13720f9261::t_d7c5ba5180313e 1-1674
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "74890b7f28f62f4a81b625260ced022214e517c3",
+  "prompts": {},
+  "sessions": {
+    "s_13e8a3f1668ff1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4b41d1bc-555f-4059-bc98-91cbcb37c19b",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_200f13720f9261": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "38e1d43e-ee73-4155-aaac-d2e49d608c32",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_89ab5611b34ba6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "78b1bfdc-b98d-489e-acfa-a1c751fba1dc",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_9589f3994d71f3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b4236f7e-6460-48af-899f-7d6871ffc665",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bff796d432a1fe": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1351460d-b79a-44bf-a9f8-c67cd342f450",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_e13dd301702dfa": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "528a15d4-e47b-45ac-85cb-7d6e139ba812",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_f430d7fc6062e4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7b688ce5-c430-4e59-9ff0-984225010b80",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
