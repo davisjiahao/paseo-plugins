@@ -14,6 +14,7 @@ import {
   getRepoChangesRpc,
   getWorkspaceSummaryRpc,
   gitActionRpc, // 改动原因：引入 Phase 2 单仓 8 类 Git 写操作独立 RPC 契约；业务背景：注册 multi_repo.git_action；影响范围：index.server.ts
+  inspectSingleWorkspaceArchiveRpc, // 改动原因：引入单仓 / linked worktree 归档只读预检独立 RPC 契约；业务背景：支撑单仓安全归档确认弹窗实时检查 Git 脏状态与会话数；影响范围：index.server.ts
   listBranchesRpc,
   listMultiRepoWorkspacesRpc,
   preArchiveCheckRpc,
@@ -62,6 +63,7 @@ import {
   setFileReviewed, // 改动原因：引入 Phase 2 文件已阅元数据处理器；业务背景：接入 multi_repo.set_file_reviewed；影响范围：index.server.ts
   type ProvisionerPaseoApi,
 } from "./server/provisioner";
+import { inspectSingleWorkspaceArchive } from "./server/single-workspace-archive"; // 改动原因：引入单仓 / linked worktree 归档只读预检处理器；业务背景：独立文件解耦多仓 provisioner.ts；影响范围：index.server.ts
 
 function extractSettings(
   state: PluginSettingsState<typeof MultiRepoSettingsSchema>,
@@ -158,6 +160,11 @@ export default function contribute(server: PluginServerContext) {
       baseDir: settings.workspaceBaseDir,
     });
   });
+
+  // 改动原因：注册单仓 / linked worktree 归档只读预检 RPC；业务背景：直接透传真实宿主 paseo 由编译器校验契约，无双重类型断言；影响范围：index.server.ts
+  server.handle(inspectSingleWorkspaceArchiveRpc, async (input, { paseo }) => { // 处理 multi_repo.inspect_single_workspace_archive 请求
+    return inspectSingleWorkspaceArchive(paseo, input.workspaceId); // 执行只读 Git 脏状态与活跃会话检查
+  }); // 结束 inspectSingleWorkspaceArchiveRpc 接线
 
   server.handle(getWorkspaceSummaryRpc, async (input, { paseo }) => {
     return getWorkspaceSummary(paseo as unknown as ProvisionerPaseoApi, input.workspaceId);

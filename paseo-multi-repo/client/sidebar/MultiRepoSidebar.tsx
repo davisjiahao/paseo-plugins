@@ -51,6 +51,7 @@ import {
 import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 非 Web 端挂载设备级 UI Store 持久化同步桥（Web 端返回 null 零开销）
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
+import { SingleWorkspaceArchiveModal } from "../wizard/SingleWorkspaceArchiveModal"; // 改动原因：引入独立单仓/linked worktree 安全归档确认弹窗；业务背景：解耦多仓弹窗并最小化与并行分支冲突；影响范围：MultiRepoSidebar.tsx
 import { basenameOfPath } from "../wizard/repo-utils";
 import {
   CreateSessionModal, // 多仓工作区顶行 `+` 与子仓行 `+` 共用的选智能体/Profile 弹窗
@@ -85,6 +86,7 @@ import {
   collectSearchExpandedKeys, // MSG-001：复用纯函数计算搜索态下需要临时展开的子仓 ID 与祖先父会话键（CONTRACT-MSG001-05）
   formatSubSessionCaption,
   groupAgentsByWorkspace,
+  isAgentActiveStatus, // 改动原因：引入活跃会话状态判定纯函数；业务背景：向 SingleWorkspaceArchiveModal 透传侧栏运行中会话数兜底；影响范围：MultiRepoSidebar.tsx
   isBotsProject,
   isChatFolderPath,
   matchAgentRepoAlias,
@@ -131,10 +133,16 @@ interface SidebarAgentItem extends AgentLike {
   readonly createdAt: string;
 }
 
-interface WorkspaceActionTarget {
-  readonly workspace: SidebarWorkspaceItem;
-  readonly meta: MultiRepoMeta;
-}
+// 改动原因：拆分多仓必含 meta 目标与统一操作菜单目标类型；业务背景：允许 ActionMenu 同时服务多仓、1-repo 聚合工作区与普通单仓/worktree（meta === null）；影响范围：MultiRepoSidebar.tsx
+interface MultiRepoWorkspaceTarget { // 仅面向多仓/聚合工作区的目标结构（挂载兄弟仓、多仓安全归档弹窗）
+  readonly workspace: SidebarWorkspaceItem; // 目标工作区快照
+  readonly meta: MultiRepoMeta; // 非空聚合工作区元数据
+} // 结束 MultiRepoWorkspaceTarget
+
+interface WorkspaceActionTarget { // 操作菜单通用目标结构（支持多仓与普通单仓）
+  readonly workspace: SidebarWorkspaceItem; // 目标工作区快照
+  readonly meta: MultiRepoMeta | null; // 多仓/1-repo 聚合工作区携带 meta，普通单仓/worktree 为 null
+} // 结束 WorkspaceActionTarget
 
 // 包含 config 能力以支持读取 daemon agentProfiles 默认配置（修复无既有会话时默认模型解析）
 type AgentCreateClient = Pick<PluginPaseoApi, "agents" | "providers" | "config">;
@@ -567,7 +575,7 @@ function MultiRepoWorkspaceSection({
   readonly onCreateWorkspaceRootSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void; // 顶行 `+` 聚合根新建回调
   readonly onCreateRepoSession: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
-  readonly onOpenArchiveModal: (target: WorkspaceActionTarget) => void;
+  readonly onOpenArchiveModal: (target: MultiRepoWorkspaceTarget) => void; // 改动原因：收窄多仓归档弹窗目标为必含 meta 类型；业务背景：配合 WorkspaceActionTarget 支持普通单仓；影响范围：MultiRepoWorkspaceSection
   readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
 }) {
   const queryClient = useQueryClient();
@@ -1199,44 +1207,36 @@ const REMOTE_ARCHIVE_BLOCKED_MESSAGE = "无法确认远程主机的多仓分类�
 /**
  * 统一列表中的单仓工作区行（含 1 repo 聚合特例）：
  * - 复用现有单仓图标（单主会话用 `ProviderMark`，多会话/空工作区用 `FolderGit2`）
- * - 行尾 hover 原地替换为紧凑操作条（新建会话 + 归档 + 存在 meta 时的 `...` 聚合操作菜单），无空白占位
+ * - 改动原因：单根分支 Archive 严格仅归档该会话，非单根分支移除紧邻 Plus 的破坏性工作区 Archive，两分支统一渲染 MoreHorizontal 菜单；业务背景：防止单会话卡片与 Plus 旁误删工作区/worktree；影响范围：SingleWorkspaceRow
  */
 function SingleWorkspaceRow({
   workspace,
   meta,
   capabilities,
-  archiveDecision,
   agentForest,
   expandedParentAgents,
   activeWorkspaceKey,
   activeAgentKey,
-  archiving,
   creatingSession,
   palette,
   onOpenWorkspace,
   onOpenAgent,
   onCreateWorkspaceSession,
-  onArchiveSingleWorkspace,
-  onOpenMultiArchiveModal,
   onOpenActionMenu,
   onArchiveAgent,
 }: {
   readonly workspace: SidebarWorkspaceItem;
   readonly meta: MultiRepoMeta | null;
   readonly capabilities: WorkspaceCapabilities; // P1-4: 1-repo 聚合工作区保持单仓外观但保留聚合操作菜单
-  readonly archiveDecision: WorkspaceArchiveDecision; // P1-2: 多仓分类未就绪时禁用归档，防误走原生 archive()
   readonly agentForest: readonly AgentTreeNode<SidebarAgentItem>[];
   readonly expandedParentAgents: Readonly<Record<string, true>>;
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
-  readonly archiving: boolean;
   readonly creatingSession: boolean;
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onCreateWorkspaceSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
-  readonly onArchiveSingleWorkspace: (workspace: SidebarWorkspaceItem) => void;
-  readonly onOpenMultiArchiveModal: (target: WorkspaceActionTarget) => void;
   readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
 }) {
@@ -1248,31 +1248,6 @@ function SingleWorkspaceRow({
     : null;
   const branchLabel = workspace.branch ?? "HEAD";
   const colorKey = workspace.directory || workspaceKey;
-  const rowTitle = workspace.title?.trim() || workspace.name;
-  // P1-2: 未就绪时禁用归档并展示清晰提示，已确认聚合元数据则走安全归档弹窗
-  const archiveDisabled = archiving || archiveDecision.archiveDisabled;
-  const archiveBlockedLabel = archiveDecision.blockReason === "remote-unverified" // 远程分类缺失时说明禁用原因
-    ? `${REMOTE_ARCHIVE_BLOCKED_MESSAGE} ${rowTitle}` // 禁用按钮的无障碍文案保留工作区标题
-    : `正在确认工作区类型，暂不可归档 ${rowTitle}`; // 本机等待分类时保留原有按钮提示
-  const archiveLabel =
-    archiveDecision.blockReason === "error"
-      ? `多仓元数据查询失败，暂不可归档 ${rowTitle}`
-      : archiveDecision.archiveDisabled
-        ? archiveBlockedLabel // 按分类状态展示远程禁用或本机等待提示
-        : meta
-          ? `安全归档工作区 ${rowTitle}`
-          : `归档工作区 ${rowTitle}`;
-
-  const handleArchive = () => {
-    if (meta) {
-      onOpenMultiArchiveModal({ workspace, meta }); // P1-2/P1-4: 含 1-repo 在内的聚合工作区一律走安全归档确认弹窗
-      return;
-    }
-    if (archiveDecision.archiveDisabled) {
-      return; // P1-2: 元数据分类未就绪或失败时严禁回退宿主原生 archive()
-    }
-    onArchiveSingleWorkspace(workspace);
-  };
 
   // 单主 Agent 时保持 Atrium 风格紧凑卡片，直接展示 ProviderMark + 分支 + 子会话摘要
   if (agentForest.length === 1) {
@@ -1385,22 +1360,24 @@ function SingleWorkspaceRow({
                       palette={palette}
                       onPress={() => onCreateWorkspaceSession(workspace, meta)}
                     />
+                    {/* 改动原因：P0 单会话紧凑卡片严格分离「归档会话」与「归档工作区」；业务背景：点击行尾 Archive 仅归档该会话，不再误删整个工作区或绑定工作区 archiveDisabled；影响范围：SingleWorkspaceRow 单根分支 */}
                     <CompactActionIconButton
                       iconName="Archive"
-                      label={archiveLabel}
-                      disabled={archiveDisabled}
+                      label={`归档会话 ${agent.title?.trim() || agent.provider}`} // 明确标识仅归档当前会话
                       palette={palette}
-                      onPress={handleArchive}
+                      onPress={() => onArchiveAgent(agent)} // 仅触发会话归档，绝不调用工作区归档
                     />
-                    {capabilities.showAggregateMenu && meta ? (
-                      // P1-4: 1-repo 聚合工作区保持单仓外观但保留挂载兄弟仓与 Diff 操作菜单
-                      <CompactActionIconButton
-                        iconName="MoreHorizontal"
-                        label={`聚合工作区 ${title} 操作菜单`}
-                        palette={palette}
-                        onPress={() => onOpenActionMenu({ workspace, meta })}
-                      />
-                    ) : null}
+                    {/* 改动原因：无论 meta 是否存在均渲染 MoreHorizontal 入口；业务背景：将工作区级操作（含安全归档工作区）统一收敛至操作菜单；影响范围：SingleWorkspaceRow 单根分支 */}
+                    <CompactActionIconButton
+                      iconName="MoreHorizontal"
+                      label={
+                        capabilities.showAggregateMenu && meta // 保留 1-repo 聚合工作区原有 aria-label
+                          ? `聚合工作区 ${title} 操作菜单` // 聚合工作区菜单文案
+                          : `工作区 ${title} 操作菜单` // 普通单仓/worktree 菜单文案
+                      }
+                      palette={palette}
+                      onPress={() => onOpenActionMenu({ workspace, meta })} // 透传 workspace 与可选 meta 打开统一操作菜单
+                    />
                   </>
                 }
               />
@@ -1529,22 +1506,17 @@ function SingleWorkspaceRow({
                     palette={palette}
                     onPress={() => onCreateWorkspaceSession(workspace, meta)}
                   />
+                  {/* 改动原因：P1 移除紧邻 Plus 的直接暴露工作区 Archive 按钮，行尾仅保留 Plus 与 MoreHorizontal；业务背景：消除新建会话与破坏性归档工作区紧邻误触；影响范围：SingleWorkspaceRow 非单根分支 */}
                   <CompactActionIconButton
-                    iconName="Archive"
-                    label={archiveLabel}
-                    disabled={archiveDisabled}
+                    iconName="MoreHorizontal"
+                    label={
+                      capabilities.showAggregateMenu && meta // 保留 1-repo 聚合工作区原有 aria-label
+                        ? `聚合工作区 ${title} 操作菜单` // 聚合工作区菜单文案
+                        : `工作区 ${title} 操作菜单` // 普通单仓/worktree 菜单文案
+                    }
                     palette={palette}
-                    onPress={handleArchive}
+                    onPress={() => onOpenActionMenu({ workspace, meta })} // 统一收敛工作区归档至操作菜单
                   />
-                  {capabilities.showAggregateMenu && meta ? (
-                    // P1-4: 1-repo 聚合工作区保持单仓外观但保留挂载兄弟仓与 Diff 操作菜单
-                    <CompactActionIconButton
-                      iconName="MoreHorizontal"
-                      label={`聚合工作区 ${title} 操作菜单`}
-                      palette={palette}
-                      onPress={() => onOpenActionMenu({ workspace, meta })}
-                    />
-                  ) : null}
                 </>
               }
             />
@@ -1723,11 +1695,11 @@ export function MultiRepoSidebar({
 
   const [searchQuery, setSearchQuery] = useState("");
   const [menuTarget, setMenuTarget] = useState<WorkspaceActionTarget | null>(null);
-  const [attachTarget, setAttachTarget] = useState<WorkspaceActionTarget | null>(null);
-  const [archiveTarget, setArchiveTarget] = useState<WorkspaceActionTarget | null>(null);
+  const [attachTarget, setAttachTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 改动原因：使用必含 meta 的多仓目标类型；业务背景：确保挂载兄弟仓仅作用于聚合工作区；影响范围：MultiRepoSidebar
+  const [archiveTarget, setArchiveTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 改动原因：使用必含 meta 的多仓目标类型；业务背景：多仓与单仓归档弹窗分离管理；影响范围：MultiRepoSidebar
+  const [singleArchiveTarget, setSingleArchiveTarget] = useState<SidebarWorkspaceItem | null>(null); // 改动原因：新增单仓/linked worktree 安全归档确认弹窗目标态；业务背景：取代无确认直调 SDK archive()；影响范围：MultiRepoSidebar
   const [createSessionTarget, setCreateSessionTarget] = useState<CreateSessionTarget | null>(null); // 控制多仓新建会话选智能体/Profile 弹窗目标与开关
   const [creatingRepoKey, setCreatingRepoKey] = useState<string | null>(null);
-  const [archivingWorkspaceKey, setArchivingWorkspaceKey] = useState<string | null>(null);
   const [openingChat, setOpeningChat] = useState(false);
 
   // 借助 groupBy 投影从 SDK 公开 Hook 实时提取工作区与 Agent 字段
@@ -2308,43 +2280,31 @@ export function MultiRepoSidebar({
     [agents, creatingRepoKey, currentHostId, handleCreateRepoSession, navigation, paseo, toast],
   );
 
-  // 单仓工作区归档直接走 SDK `paseo.workspaces.ref(ws).archive()`（P1-2 兜底校验分类已就绪且无聚合 meta）
+  // 改动原因：P0 单仓工作区归档不再直调宿主 SDK archive()，改为校验路由门禁后打开 SingleWorkspaceArchiveModal；业务背景：确保所有单仓与 linked worktree 归档前均执行服务端实时 Git 脏状态与会话检查；影响范围：handleArchiveSingleWorkspace
   const handleArchiveSingleWorkspace = useCallback(
-    async (workspace: SidebarWorkspaceItem) => {
-      const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
-      const existingMeta = multiRepoMap.get(wsKey) ?? null;
-      const decision = resolveWorkspaceArchiveDecision({
+    (workspace: SidebarWorkspaceItem) => { // 校验归档门禁后切换至对应确认弹窗
+      const wsKey = toHostScopedKey(workspace.hostId, workspace.id); // 计算 Host 隔离工作区键
+      const existingMeta = multiRepoMap.get(wsKey) ?? null; // 实时复核最新多仓元数据
+      const decision = resolveWorkspaceArchiveDecision({ // 复用纯函数判定多仓/单仓/拦截路由
         workspaceHostId: workspace.hostId,
         currentHostId,
         meta: existingMeta,
         queryStatus: multiRepoQuery.status,
       });
-      if (decision.mode === "multi-modal" && existingMeta) {
-        setArchiveTarget({ workspace, meta: existingMeta }); // 若已出现聚合元数据，切回安全归档弹窗
-        return;
+      if (decision.mode === "multi-modal" && existingMeta) { // 若已识别到聚合元数据则走多仓归档弹窗
+        setArchiveTarget({ workspace, meta: existingMeta }); // 打开多仓安全归档确认弹窗
+        return; // 结束分支
       }
-      if (decision.archiveDisabled) {
-        const blockedMessage = decision.blockReason === "remote-unverified" // 点击兜底拦截也区分远程分类缺失
-          ? REMOTE_ARCHIVE_BLOCKED_MESSAGE // 远程工作区复用按钮的说明
-          : "多仓分类尚未就绪，为防止跳过子仓检查已阻止直接归档"; // 本机分类未就绪仍提示子仓检查
-        toast.show(blockedMessage, { variant: "error" }); // 展示拦截原因，归档请求在此停止
-        return;
+      if (decision.archiveDisabled) { // 远程未验证/加载中/查询失败均严格阻止
+        const blockedMessage = decision.blockReason === "remote-unverified" // 点击兜底拦截区分远程分类缺失
+          ? REMOTE_ARCHIVE_BLOCKED_MESSAGE // 远程工作区复用统一禁用说明
+          : "多仓分类尚未就绪，为防止跳过子仓检查已阻止直接归档"; // 本机分类未就绪提示
+        toast.show(blockedMessage, { variant: "error" }); // 展示拦截原因，归档流程在此停止
+        return; // 阻断后续打开弹窗
       }
-      if (archivingWorkspaceKey) return;
-      setArchivingWorkspaceKey(wsKey);
-      try {
-        const res = await paseo.workspaces.ref(workspace.ref).archive();
-        if (res.error) {
-          toast.show(`归档失败: ${res.error}`, { variant: "error" });
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        toast.show(`归档失败: ${message}`, { variant: "error" });
-      } finally {
-        setArchivingWorkspaceKey(null);
-      }
+      setSingleArchiveTarget(workspace); // 打开单仓 / linked worktree 安全归档确认弹窗
     },
-    [archivingWorkspaceKey, currentHostId, multiRepoMap, multiRepoQuery.status, paseo, toast],
+    [currentHostId, multiRepoMap, multiRepoQuery.status, toast], // 依赖最新多仓元数据与查询状态
   );
 
   // 会话行 hover 归档动作
@@ -2383,17 +2343,11 @@ export function MultiRepoSidebar({
     [navigation, projectRefByKey, projectRefByScopedId],
   );
 
-  // 渲染单个单仓工作区行（含 1-repo 聚合特例：保留 P1-2 安全归档门禁与 P1-4 聚合操作菜单）
+  // 渲染单个单仓工作区行（含 1-repo 聚合特例：保留 P1-4 聚合操作菜单并将工作区归档收敛至操作菜单）
   const renderSingleWorkspaceEntry = useCallback(
     (entry: UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>) => {
       const wsKey = entry.scopedKey;
       const capabilities = resolveWorkspaceCapabilities(entry);
-      const archiveDecision = resolveWorkspaceArchiveDecision({
-        workspaceHostId: entry.workspace.hostId,
-        currentHostId,
-        meta: entry.meta,
-        queryStatus: multiRepoQuery.status,
-      });
       const singleMetaRepo = entry.meta?.repos[0] ?? null;
       const singleCreatingKey = singleMetaRepo ? `${wsKey}:${singleMetaRepo.id}` : wsKey;
 
@@ -2403,19 +2357,15 @@ export function MultiRepoSidebar({
           workspace={entry.workspace}
           meta={entry.meta}
           capabilities={capabilities}
-          archiveDecision={archiveDecision}
           agentForest={entry.agentForest}
           expandedParentAgents={uiState.expandedParentAgents}
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
-          archiving={archivingWorkspaceKey === wsKey}
           creatingSession={creatingRepoKey === singleCreatingKey}
           palette={palette}
           onOpenWorkspace={navigation.openWorkspace}
           onOpenAgent={navigation.openAgent}
           onCreateWorkspaceSession={handleCreateWorkspaceSession}
-          onArchiveSingleWorkspace={handleArchiveSingleWorkspace}
-          onOpenMultiArchiveModal={setArchiveTarget}
           onOpenActionMenu={setMenuTarget}
           onArchiveAgent={handleArchiveAgent}
         />
@@ -2424,13 +2374,9 @@ export function MultiRepoSidebar({
     [
       activeAgentKey,
       activeWorkspaceKey,
-      archivingWorkspaceKey,
       creatingRepoKey,
-      currentHostId,
       handleArchiveAgent,
-      handleArchiveSingleWorkspace,
       handleCreateWorkspaceSession,
-      multiRepoQuery.status,
       navigation.openAgent,
       navigation.openWorkspace,
       palette,
@@ -2838,7 +2784,7 @@ export function MultiRepoSidebar({
         {sidebarModel.unifiedItems.map(renderUnifiedItem)}
       </ScrollView>
 
-      {/* L1 `...` 动作菜单弹窗 */}
+      {/* L1 `...` 动作菜单弹窗（改动原因：扩展支持普通单仓/worktree 与聚合工作区统一入口，实时复算归档门禁防绕过远程/loading/error 拦截；影响范围：ActionMenu） */}
       <Modal
         open={Boolean(menuTarget)}
         onOpenChange={(open) => {
@@ -2846,114 +2792,208 @@ export function MultiRepoSidebar({
         }}
         title={
           menuTarget
-            ? `操作：${menuTarget.workspace.title?.trim() || menuTarget.meta.slug}`
+            ? `操作：${menuTarget.meta ? menuTarget.meta.slug : (menuTarget.workspace.title?.trim() || menuTarget.workspace.name)}` // 聚合工作区取 meta.slug，普通单仓取 title 或 name
             : "工作区操作"
         }
-        icon={<Icon name="Layers" size={16} color={palette.foreground} />}
+        icon={<Icon name={menuTarget?.meta ? "Layers" : "FolderGit2"} size={16} color={palette.foreground} />} // 按聚合/单仓区分白名单图标
       >
         <Modal.Content>
-          {menuTarget ? (
-            <View style={{ gap: 8 }}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  const current = menuTarget;
-                  setMenuTarget(null);
-                  setAttachTarget(current);
-                }}
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  {
-                    borderColor: palette.guide,
-                    backgroundColor: pressed ? palette.pressed : palette.hover,
-                  },
-                ]}
-              >
-                <Icon name="FolderPlus" size={15} color={palette.accent} />
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
-                    挂载兄弟仓
-                  </Text>
-                  <Text style={[styles.menuRowHint, { color: palette.muted }]}>
-                    向当前多仓工作区追加一个新的 Git 仓库 worktree
-                  </Text>
-                </View>
-              </Pressable>
+          {menuTarget
+            ? (() => { // 在弹窗渲染期实时复算最新 meta 与归档路由决策，保证远程/loading/error 门禁不可绕过
+                const liveMeta =
+                  menuTarget.meta ??
+                  multiRepoMap.get(toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.id)) ??
+                  null; // 优先沿用或实时补充最新聚合元数据
+                if (liveMeta) { // 聚合工作区（含 1-repo）：完整保留原有三项行为与文案
+                  const multiTarget: MultiRepoWorkspaceTarget = { workspace: menuTarget.workspace, meta: liveMeta }; // 构造非空 meta 目标
+                  return (
+                    <View style={{ gap: 8 }}>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => {
+                          setMenuTarget(null);
+                          setAttachTarget(multiTarget);
+                        }}
+                        style={({ pressed }) => [
+                          styles.menuRow,
+                          {
+                            borderColor: palette.guide,
+                            backgroundColor: pressed ? palette.pressed : palette.hover,
+                          },
+                        ]}
+                      >
+                        <Icon name="FolderPlus" size={15} color={palette.accent} />
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                            挂载兄弟仓
+                          </Text>
+                          <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                            向当前多仓工作区追加一个新的 Git 仓库 worktree
+                          </Text>
+                        </View>
+                      </Pressable>
 
-              {/* 合并移动端适配：Paseo 0.18.1 compact 端不支持 workspace panel（compactSheet: null），隐藏无效的打开右侧 Diff 面板菜单项，同时保留 main 跨 Host 保护逻辑；影响范围：多仓操作菜单弹窗 */}
-              {canOpenWorkspaceChangesPanel(layout.compact) ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => {
-                    const current = menuTarget;
-                    setMenuTarget(null);
-                    const currentWorkspaceKey = toHostScopedKey(
-                      current.workspace.hostId,
-                      current.workspace.id,
-                    );
-                    const firstRepoId = current.meta.repos[0]?.id ?? null;
-                    if (firstRepoId && !uiState.focusedRepoByWorkspace[currentWorkspaceKey]) {
-                      setFocusedRepo(currentWorkspaceKey, firstRepoId);
-                    }
-                    navigation.openWorkspace(current.workspace.ref);
-                    // openPanel 仅对当前安装 Host 生效，避免向本地面板透传远端 workspaceId
-                    if (
-                      onOpenChangesPanel &&
-                      currentHostId &&
-                      current.workspace.hostId === currentHostId
-                    ) {
-                      onOpenChangesPanel(current.workspace.id);
-                    } else {
-                      toast.show("已聚焦多仓工作区", { variant: "info" });
-                    }
-                  }}
-                  style={({ pressed }) => [
-                    styles.menuRow,
-                    {
-                      borderColor: palette.guide,
-                      backgroundColor: pressed ? palette.pressed : palette.hover,
-                    },
-                  ]}
-                >
-                  <Icon name="GitCompare" size={15} color={palette.foreground} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
-                      聚焦多仓 Diff 面板
-                    </Text>
-                    <Text style={[styles.menuRowHint, { color: palette.muted }]}>
-                      切换并打开右侧 multi-repo-changes 面板查看跨仓变更
-                    </Text>
+                      {/* 合并移动端适配：Paseo 0.18.1 compact 端不支持 workspace panel（compactSheet: null），隐藏无效的打开右侧 Diff 面板菜单项，同时保留 main 跨 Host 保护逻辑；影响范围：多仓操作菜单弹窗 */}
+                      {canOpenWorkspaceChangesPanel(layout.compact) ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            setMenuTarget(null);
+                            const currentWorkspaceKey = toHostScopedKey(
+                              multiTarget.workspace.hostId,
+                              multiTarget.workspace.id,
+                            );
+                            const firstRepoId = multiTarget.meta.repos[0]?.id ?? null;
+                            if (firstRepoId && !uiState.focusedRepoByWorkspace[currentWorkspaceKey]) {
+                              setFocusedRepo(currentWorkspaceKey, firstRepoId);
+                            }
+                            navigation.openWorkspace(multiTarget.workspace.ref);
+                            // openPanel 仅对当前安装 Host 生效，避免向本地面板透传远端 workspaceId
+                            if (
+                              onOpenChangesPanel &&
+                              currentHostId &&
+                              multiTarget.workspace.hostId === currentHostId
+                            ) {
+                              onOpenChangesPanel(multiTarget.workspace.id);
+                            } else {
+                              toast.show("已聚焦多仓工作区", { variant: "info" });
+                            }
+                          }}
+                          style={({ pressed }) => [
+                            styles.menuRow,
+                            {
+                              borderColor: palette.guide,
+                              backgroundColor: pressed ? palette.pressed : palette.hover,
+                            },
+                          ]}
+                        >
+                          <Icon name="GitCompare" size={15} color={palette.foreground} />
+                          <View style={{ flex: 1 }}>
+                            <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                              聚焦多仓 Diff 面板
+                            </Text>
+                            <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                              切换并打开右侧 multi-repo-changes 面板查看跨仓变更
+                            </Text>
+                          </View>
+                        </Pressable>
+                      ) : null}
+
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => {
+                          setMenuTarget(null);
+                          setArchiveTarget(multiTarget);
+                        }}
+                        style={({ pressed }) => [
+                          styles.menuRow,
+                          {
+                            borderColor: palette.danger,
+                            backgroundColor: pressed ? palette.pressed : palette.hover,
+                          },
+                        ]}
+                      >
+                        <Icon name="Archive" size={15} color={palette.danger} />
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.menuRowTitle, { color: palette.danger }]}>
+                            安全归档工作区
+                          </Text>
+                          <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                            扫描所有子仓未提交/未推送状态后安全归档并清理干净 worktree
+                          </Text>
+                        </View>
+                      </Pressable>
+                    </View>
+                  );
+                }
+
+                // 普通单仓 / linked worktree（meta === null）：实时计算门禁并提供「新建会话」与「安全归档工作区...」
+                const singleDecision = resolveWorkspaceArchiveDecision({ // 实时评估远程/loading/error 归档门禁
+                  workspaceHostId: menuTarget.workspace.hostId, // 目标工作区所属 Host
+                  currentHostId, // 当前安装插件 Host
+                  meta: null, // 普通单仓无聚合元数据
+                  queryStatus: multiRepoQuery.status, // 本机多仓列表查询状态
+                }); // 结束实时决策
+                const singleArchiveHint = singleDecision.archiveDisabled // 禁用态给出明确中文禁用原因
+                  ? singleDecision.blockReason === "remote-unverified"
+                    ? REMOTE_ARCHIVE_BLOCKED_MESSAGE // 远程未验证禁用说明
+                    : singleDecision.blockReason === "error"
+                      ? "多仓元数据查询失败，暂不可归档该工作区" // 查询报错禁用说明
+                      : "正在确认工作区类型，暂不可归档该工作区" // 加载中或 Host 未明禁用说明
+                  : menuTarget.workspace.kind === "worktree"
+                    ? "实时检查 Git 脏状态、未推送提交与活跃会话后确认归档（会尝试删除 Worktree 目录）" // P2-S6：严谨表述会尝试删除 Worktree 目录
+                    : "实时检查 Git 状态与活跃会话后安全归档工作区（不删除磁盘目录）"; // 普通本地目录说明
+
+                return ( // 渲染普通单仓 / worktree 操作菜单双行入口（P2-T1）
+                  <View style={{ gap: 8 }}>
+                    {/* 改动原因：普通单仓操作菜单补充「在工作区新建会话」入口（P2-T1 逐行注释）；业务背景：行尾仅保留紧凑入口后，在操作菜单保留统一新建会话通道；影响范围：MultiRepoSidebar 单仓菜单弹窗 */}
+                    <Pressable
+                      accessibilityRole="button" // 在普通单仓工作区新建会话入口
+                      onPress={() => { // 点击后关闭菜单并触发单仓新建会话
+                        const targetWorkspace = menuTarget.workspace; // 捕获目标工作区
+                        setMenuTarget(null); // 关闭操作菜单
+                        void handleCreateWorkspaceSession(targetWorkspace, null); // 在目标工作区新建会话
+                      }} // 结束点击回调
+                      style={({ pressed }) => [ // 动态按压与悬浮背景样式（P2-T1）
+                        styles.menuRow, // 复用操作菜单行样式
+                        {
+                          borderColor: palette.guide, // 常规引导边框色
+                          backgroundColor: pressed ? palette.pressed : palette.hover, // 按压与悬浮反馈色
+                        }, // 结束动态样式对象
+                      ]} // 结束样式回调
+                    >
+                      <Icon name="Plus" size={15} color={palette.accent} /> {/* 新建会话菜单项 Plus 图标，使用强调色突出常用动作（P2-T1） */}
+                      {/* 新建会话文本容器（P2-T1） */}
+                      <View style={{ flex: 1 }}> {/* 占满图标右侧剩余宽度以防文本折行挤压（P2-T1） */}
+                        <Text style={[styles.menuRowTitle, { color: palette.foreground }]}> {/* 单仓新建会话主标题样式（P2-T1） */}
+                          {"在工作区新建会话"} {/* 菜单主标题文案：在目标工作区新建会话（P2-T1） */}
+                        </Text> {/* 结束新建会话标题文本（P2-T1） */}
+                        <Text style={[styles.menuRowHint, { color: palette.muted }]}> {/* 单仓新建会话辅助说明样式，使用次要前景色（P2-T1） */}
+                          {"在当前工作区目录下发起一个新的智能体会话"} {/* 菜单辅助说明文案：提示将在当前工作区启动新会话（P2-T1） */}
+                        </Text> {/* 结束新建会话说明文本（P2-T1） */}
+                      </View> {/* 结束新建会话文本容器（P2-T1） */}
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button" // 普通单仓/worktree 安全归档入口（受门禁控制）
+                      disabled={singleDecision.archiveDisabled} // 远程未验证/loading/error 严格禁用
+                      onPress={() => { // 点击后关闭操作菜单并转入单仓安全归档二次确认弹窗（P2-T1）
+                        const targetWorkspace = menuTarget.workspace; // 捕获目标工作区
+                        setMenuTarget(null); // 关闭操作菜单
+                        handleArchiveSingleWorkspace(targetWorkspace); // 进入单仓安全归档确认弹窗
+                      }} // 结束安全归档点击回调（P2-T1）
+                      style={({ pressed }) => [ // 动态按压、悬浮与禁用态样式（P2-T1）
+                        styles.menuRow, // 复用操作菜单行容器样式（P2-T1）
+                        {
+                          borderColor: singleDecision.archiveDisabled ? palette.guide : palette.danger, // 禁用态置灰边框
+                          backgroundColor: pressed ? palette.pressed : palette.hover, // 按压与悬浮反馈背景色（P2-T1）
+                          opacity: singleDecision.archiveDisabled ? 0.55 : 1, // 禁用态视觉降权
+                        }, // 结束动态样式对象（P2-T1）
+                      ]} // 结束样式回调（P2-T1）
+                    >
+                      <Icon
+                        name="Archive" // 白名单 Archive 图标标识归档操作（P2-T1）
+                        size={15} // 与上方菜单行对齐的 15px 图标尺寸（P2-T1）
+                        color={singleDecision.archiveDisabled ? palette.muted : palette.danger} // 禁用态置灰图标
+                      />
+                      <View style={{ flex: 1 }}> {/* 安全归档文本容器占满剩余宽度（P2-T1） */}
+                        <Text
+                          style={[
+                            styles.menuRowTitle, // 复用菜单主标题字重与字号（P2-T1）
+                            { color: singleDecision.archiveDisabled ? palette.muted : palette.danger }, // 禁用态置灰标题
+                          ]}
+                        >
+                          {"安全归档工作区..."} {/* 菜单主标题文案，省略号提示将打开确认弹窗（P2-T1） */}
+                        </Text> {/* 结束安全归档标题文本（P2-T1） */}
+                        <Text style={[styles.menuRowHint, { color: palette.muted }]}> {/* 安全归档辅助说明样式（P2-T1） */}
+                          {singleArchiveHint} {/* 展示工作区类型影响或禁用阻断原因（P2-T1） */}
+                        </Text> {/* 结束安全归档说明文本（P2-T1） */}
+                      </View> {/* 结束安全归档文本容器（P2-T1） */}
+                    </Pressable>
                   </View>
-                </Pressable>
-              ) : null}
-
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  const current = menuTarget;
-                  setMenuTarget(null);
-                  setArchiveTarget(current);
-                }}
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  {
-                    borderColor: palette.danger,
-                    backgroundColor: pressed ? palette.pressed : palette.hover,
-                  },
-                ]}
-              >
-                <Icon name="Archive" size={15} color={palette.danger} />
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.menuRowTitle, { color: palette.danger }]}>
-                    安全归档工作区
-                  </Text>
-                  <Text style={[styles.menuRowHint, { color: palette.muted }]}>
-                    扫描所有子仓未提交/未推送状态后安全归档并清理干净 worktree
-                  </Text>
-                </View>
-              </Pressable>
-            </View>
-          ) : null}
+                );
+              })()
+            : null}
         </Modal.Content>
       </Modal>
 
@@ -3012,6 +3052,33 @@ export function MultiRepoSidebar({
           }}
         />
       ) : null}
+
+      {/* 改动原因：挂载独立单仓 / linked worktree 安全归档确认弹窗并透传侧栏会话数兜底；业务背景：确保普通单仓与 worktree 归档前经实时 Git 与会话二次确认；影响范围：MultiRepoSidebar */}
+      {singleArchiveTarget
+        ? (() => { // 结合侧栏已归属会话计算未归档与运行中兜底计数
+            const targetKey = toHostScopedKey(singleArchiveTarget.hostId, singleArchiveTarget.id); // 构造 Host 隔离键
+            const targetAgents = groupedAgents.get(targetKey) ?? []; // 提取该工作区在侧栏可见的未归档会话
+            const fallbackRunningAgentCount = targetAgents.filter((a) => isAgentActiveStatus(a.status)).length; // 统计运行中/初始化中会话数
+            return (
+              <SingleWorkspaceArchiveModal
+                open={Boolean(singleArchiveTarget)} // 受控显隐
+                onOpenChange={(open) => { // 关闭时清理目标状态
+                  if (!open) setSingleArchiveTarget(null); // 清空待归档目标
+                }}
+                workspaceId={singleArchiveTarget.id} // 传入工作区 ID 供服务端预检
+                workspaceRef={singleArchiveTarget.ref} // 传入 Host 绑定 WorkspaceRef 供确认归档
+                workspaceTitle={singleArchiveTarget.title?.trim() || singleArchiveTarget.name} // 展示工作区标题
+                isLinkedWorktreeFallback={singleArchiveTarget.kind === "worktree"} // 预检返回前兜底展示 worktree 提示
+                fallbackUnarchivedAgentCount={targetAgents.length} // 透传侧栏未归档会话数兜底
+                fallbackRunningAgentCount={fallbackRunningAgentCount} // 透传侧栏运行中会话数兜底
+                theme={theme as PluginTheme} // 复用当前主题色板
+                onArchived={() => { // 归档完成后刷新工作区状态
+                  refreshMultiRepoWorkspaces(); // 触发元数据查询失效刷新
+                }}
+              />
+            );
+          })()
+        : null}
     </View>
   );
 }

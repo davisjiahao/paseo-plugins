@@ -920,7 +920,7 @@ test("resolveWorkspaceArchiveDecision: 慢查询与失败时禁用归档，确�
     { mode: "blocked", archiveDisabled: true, blockReason: "host-unresolved" },
   );
 
-  // 查询成功且确认无 meta：才允许走宿主原生单仓归档
+  // 改动原因：更新本机普通单仓归档路由断言为 single-modal；业务背景：单仓/worktree 归档统一收口至服务端预检与二次确认弹窗，不再直走原生无确认归档；影响范围：tests/sidebar-model.test.ts
   assert.deepEqual(
     resolveWorkspaceArchiveDecision({
       workspaceHostId: "host-1",
@@ -928,7 +928,7 @@ test("resolveWorkspaceArchiveDecision: 慢查询与失败时禁用归档，确�
       meta: null,
       queryStatus: "success",
     }),
-    { mode: "single-native", archiveDisabled: false, blockReason: null },
+    { mode: "single-modal", archiveDisabled: false, blockReason: null }, // 本机确认无聚合元数据后走单仓安全归档确认弹窗
   );
 });
 

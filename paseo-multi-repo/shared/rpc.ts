@@ -267,3 +267,44 @@ export const aiResendLeadRpc = defineRpc({ // 声明重发 Lead 消息 RPC 契�
   input: AiResendLeadInputSchema, // 绑定 workspaceId / leadAgentId / messageId 入参
   output: AiResendLeadOutputSchema, // 绑定重发结果与脱敏错误出参
 }); // 结束 aiResendLeadRpc 定义
+
+/**
+ * 改动原因：新增普通单仓 / linked worktree 归档前实时只读预检输出 Schema；
+ * 业务背景：客户端 SDK 未暴露 dirty/untracked/unpushed 等 Git 脏状态，需服务端实时扫描并汇总活跃会话与风险提示；
+ * 影响范围：shared/rpc.ts、server/single-workspace-archive.ts 与 client/wizard/SingleWorkspaceArchiveModal.tsx。
+ */
+export const SingleWorkspaceArchiveInspectSchema = z.object({ // 定义单仓归档预检结果结构体
+  workspaceId: z.string().min(1), // 目标工作区 ID
+  workspaceTitle: z.string(), // 工作区展示标题（title 优先，空则回退 name）
+  directory: z.string(), // 工作区本地目录路径
+  workspaceKind: z.string(), // 工作区类型（worktree / checkout / local_checkout / directory）
+  isLinkedWorktree: z.boolean(), // 是否为 Git linked worktree（归档会永久删除磁盘工作树目录）
+  directoryExists: z.boolean(), // 磁盘目录当前是否仍存在
+  isGitRepo: z.boolean(), // 目标目录是否为合法 Git 仓库
+  branch: z.string().nullable(), // 当前分支名（非 Git 或未知时为 null）
+  dirtyCount: z.number().int().nonnegative(), // 已跟踪 staged/unstaged/conflict 去重改动文件数
+  untrackedCount: z.number().int().nonnegative(), // `-uall` 统计的全部未跟踪新文件数
+  unpushedCount: z.number().int().nonnegative(), // 相对 upstream 或远端未推送提交数
+  hasUpstream: z.boolean(), // 当前分支是否配置上游跟踪分支
+  unarchivedAgentCount: z.number().int().nonnegative(), // 该工作区下未归档会话总数
+  runningAgentCount: z.number().int().nonnegative(), // 该工作区下运行中/初始化中会话数
+  hasRisk: z.boolean(), // 是否存在任一需要提示的改动、会话或目录风险
+  requiresRiskAck: z.boolean(), // 高危 linked worktree 是否必须用户显式勾选风险确认
+  warnings: z.array(z.string()), // 中文逐项风险告警明细列表
+  sessionScopeNote: z.string().optional(), // 改动原因：保守披露宿主归档会停止全部会话（含后台及宿主内部会话，P1-S5）；业务背景：0.18.2 宿主目录屏蔽 internal 会话而归档含 internal；影响范围：SingleWorkspaceArchiveModal
+}); // 结束 SingleWorkspaceArchiveInspectSchema
+
+export type SingleWorkspaceArchiveInspect = z.infer<typeof SingleWorkspaceArchiveInspectSchema>; // 导出单仓预检静态类型供前后端共享
+
+/**
+ * 改动原因：新增单仓 / linked worktree 归档只读预检独立具名 RPC（严守 multiRepoContracts 既有 10 项不变）；
+ * 业务背景：在确认弹窗打开时向插件安装 Host 实时查询单仓 Git 脏状态与未归档/运行中会话；
+ * 影响范围：shared/rpc.ts、index.server.ts 与 SingleWorkspaceArchiveModal.tsx。
+ */
+export const inspectSingleWorkspaceArchiveRpc = defineRpc({ // 声明单仓归档只读预检 RPC 契约
+  name: "multi_repo.inspect_single_workspace_archive", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: z.object({ // 入参仅需目标工作区 ID
+    workspaceId: z.string().min(1), // 非空工作区 ID
+  }), // 结束入参定义
+  output: SingleWorkspaceArchiveInspectSchema, // 绑定单仓预检结果输出 Schema
+}); // 结束 inspectSingleWorkspaceArchiveRpc 定义

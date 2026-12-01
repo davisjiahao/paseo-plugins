@@ -987,10 +987,10 @@ export function resolveWorkspaceCapabilities(
 /** 多仓元数据查询状态（对应 TanStack Query 的 pending / error / success）。 */
 export type MultiRepoQueryStatus = "pending" | "error" | "success";
 
-/** 工作区归档路由决策结果（P1-2 防未就绪走原生归档）。 */
+/** 工作区归档路由决策结果（P1-2 防未就绪走原生归档，P0 单仓统一收口确认弹窗）。 */
 export interface WorkspaceArchiveDecision {
-  /** 归档动作模式：multi-modal（安全预检弹窗）、single-native（宿主原生归档）、blocked（未就绪禁用）。 */
-  readonly mode: "multi-modal" | "single-native" | "blocked";
+  /** 改动原因：将普通单仓归档模式由 single-native 改为 single-modal；业务背景：单仓/linked worktree 归档一律经服务端实时检查与确认弹窗；影响范围：resolveWorkspaceArchiveDecision 及调用方。 */
+  readonly mode: "multi-modal" | "single-modal" | "blocked"; // 多仓弹窗 / 单仓确认弹窗 / 禁用拦截
   /** 是否禁用归档按钮。 */
   readonly archiveDisabled: boolean;
   /** 区分本机分类未就绪与远程工作区分类未经确认，用于归档入口提示。 */
@@ -998,10 +998,10 @@ export interface WorkspaceArchiveDecision {
 }
 
 /**
- * 判定工作区点击归档时的安全路由（P1-2）：
- * 原因：多仓元数据查询未返回或失败时，`multiRepoMap` 为空，绝不能将其误判为单仓并调用宿主 `archive()`。
- * 业务背景：宿主原生 `archive()` 会直接归档工作区而跳过子仓未提交/未推送改动确认。
- * 影响范围：`SingleWorkspaceRow` 归档按钮禁用态与 `handleArchiveSingleWorkspace` 兜底拦截。
+ * 判定工作区点击归档时的安全路由（P1-2 + P0 单仓二次确认）：
+ * 原因：多仓元数据查询未返回或失败时，`multiRepoMap` 为空，绝不能跳过分类确认；确认普通单仓后亦须走单仓安全归档弹窗。
+ * 业务背景：防止普通单仓与 linked worktree 绕过 Git 脏状态、未推送提交与活跃会话二次确认。
+ * 影响范围：`ActionMenu` 归档菜单禁用态与 `handleArchiveSingleWorkspace` 路由入口。
  */
 export function resolveWorkspaceArchiveDecision({
   workspaceHostId,
@@ -1033,13 +1033,13 @@ export function resolveWorkspaceArchiveDecision({
   } // 之后仅用本机查询状态判定本机工作区的归档入口
   if (queryStatus !== "success") { // 本机查询未成功时仍需禁用归档
     return {
-      mode: "blocked", // 当前 Host 的多仓元数据仍在加载或查询失败时禁止走原生 archive()
+      mode: "blocked", // 当前 Host 的多仓元数据仍在加载或查询失败时禁止走归档
       archiveDisabled: true,
       blockReason: queryStatus === "error" ? "error" : "loading",
     };
   }
   return {
-    mode: "single-native", // 仅当分类已就绪且确认无聚合元数据时才允许走宿主原生归档
+    mode: "single-modal", // 改动原因：本机确认无聚合元数据后一律走单仓安全归档确认弹窗；业务背景：消除无确认直调 SDK archive() 误删 worktree 风险；影响范围：MultiRepoSidebar 与 sidebar-model.test.ts
     archiveDisabled: false,
     blockReason: null,
   };
