@@ -1,0 +1,71 @@
+paseo-control-center/client/tabs/skills/SkillDocEditorModal.tsx
+  s_9589f3994d71f3::t_41eb017c236848 1-259
+paseo-control-center/client/tabs/skills/SkillsTab.tsx
+  s_14e923284bd0ae::t_3821d6fad7335f 1-618
+paseo-control-center/client/tabs/skills/index.tsx
+  s_14e923284bd0ae::t_628e47c37a7487 1-2,4,7-10,12-14
+paseo-control-center/client/tabs/skills/rpc.ts
+  s_79fcc475926948::t_19e6f52c24085a 1-71
+paseo-control-center/server/modules/skills/doc-editor.ts
+  s_89ab5611b34ba6::t_832a75b93e99e7 1-577
+paseo-control-center/server/modules/skills/index.ts
+  s_89ab5611b34ba6::t_257eba80065f3e 1-2,4-7,9-33
+paseo-control-center/server/modules/skills/rpc.ts
+  s_9589f3994d71f3::t_8dd36b04df17fc 1-74
+paseo-control-center/server/modules/skills/scanner.ts
+  s_89ab5611b34ba6::t_f6ed2424a749fb 1-289
+paseo-control-center/server/modules/skills/symlink-mgr.ts
+  s_89ab5611b34ba6::t_0b3958d0f2e841 1-321
+paseo-control-center/server/modules/skills/types.ts
+  s_89ab5611b34ba6::t_9cb87c48547574 1-169
+paseo-control-center/tests/skills/skills.test.ts
+  s_bff796d432a1fe::t_54ac35296e2832 1-554
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "a02f78a52c6b5372c702548a2e7e2af44ab16712",
+  "prompts": {},
+  "sessions": {
+    "s_14e923284bd0ae": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "501f7273-36d5-405e-9781-6be29710e900",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_79fcc475926948": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1bac8dc0-b06f-438e-9ead-eaa108e33e22",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_89ab5611b34ba6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "78b1bfdc-b98d-489e-acfa-a1c751fba1dc",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_9589f3994d71f3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b4236f7e-6460-48af-899f-7d6871ffc665",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bff796d432a1fe": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1351460d-b79a-44bf-a9f8-c67cd342f450",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
