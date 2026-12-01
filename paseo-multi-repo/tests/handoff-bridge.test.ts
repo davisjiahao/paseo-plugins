@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"; // 改动原因：引入 Node 严格断言库校验 Handoff 契约；业务背景：TC-MRS001-17/19/21 单测基线；影响范围：tests/handoff-bridge.test.ts
 import test from "node:test"; // 改动原因：使用仓库统一 node:test 运行器；业务背景：符合 paseo-multi-repo 测试规范；影响范围：tests/handoff-bridge.test.ts
 import { createPaseoApi } from "@getpaseo/client"; // 改动原因：引入真实 Paseo SDK 0.18.1 createPaseoApi 验证 agents.create 组合 provider/model 参数解析路径（P0-03）；业务背景：杜绝手写 mock 掩盖真实 SDK 契约；影响范围：tests/handoff-bridge.test.ts
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client"; // 用真实 DaemonClient 接口约束测试替换方法
+import { sdkAgent, type SdkTimelineEntry } from "./helpers/sdk-fixtures"; // SDK 快照与时间线使用真实协议类型
 import type { MultiRepoMeta, UpgradedFromHandoff } from "../shared/schema"; // 改动原因：引入多仓元数据与持久化 Handoff 状态类型；业务背景：验证幂等落盘结构；影响范围：tests/handoff-bridge.test.ts
 import { // 改动原因：引入待实现的自包含 handoff-bridge 核心导出；业务背景：TDD RED 先写断言驱动实现；影响范围：tests/handoff-bridge.test.ts
   executeUpgradeHandoff, // 跨工作区 Handoff 主编排函数
@@ -434,68 +436,31 @@ test("MRS-001 T4-A handoff-bridge: TC-MRS001-21 部分成功后的续传（已�
 
 // 改动原因：补齐 MRS-001 F1 真实 SDK 0.18.1 契约单测（P0-03、P1-01、P1-04、P1-05）；业务背景：通过真实 @getpaseo/client createPaseoApi、真实协议 seqStart/seqEnd/sourceSeqRanges 时间线条目、精确定因与 JSON 引号凭据脱敏验证服务端修复闭环；影响范围：tests/handoff-bridge.test.ts
 test("MRS-001 F1 P0-03: 通过真实 @getpaseo/client createPaseoApi 验证组合 provider/model 传参及缺失 model 显式拒绝", async () => { // 验证真实 SDK 参数解析路径
-  const capturedDaemonCreates: Array<Record<string, unknown>> = []; // 记录送达 DaemonClient.createAgent 的真实协议请求
+  const capturedDaemonCreates: Array<Parameters<DaemonClient["createAgent"]>[0]> = []; // 记录送达 DaemonClient.createAgent 的真实协议请求
   const capturedDaemonSends: Array<{ agentId: string; text: string; options?: Record<string, unknown> }> = []; // 记录送达 DaemonClient.sendMessage 的投递记录
-  const fakeDaemonClient = { // 构造最小 DaemonClient 桩供真实 createPaseoApi 驱动
-    getLastServerInfoMessage: () => ({ serverId: "srv-test-1" }), // 返回宿主 serverId
-    async createAgent(opts: Record<string, unknown>) { // 捕获经过真实 toDaemonAgentCreateOptions + parseProviderModel 转换后的请求
+  const daemonClient = new DaemonClient({ url: "ws://127.0.0.1:1/ws", clientId: "sdk-fixture" }); // 实例仅供纯 SDK 转换，测试不与宿主连接
+  Object.assign(daemonClient, { // 仅替换 createHandoff 使用的传输边界方法
+    getLastServerInfoMessage: () => ({ status: "server_info", serverId: "srv-test-1", hostname: null, version: null }), // 返回 SDK 真实服务端信息
+    async createAgent(opts) { // 捕获经过真实 toDaemonAgentCreateOptions + parseProviderModel 转换后的请求
       capturedDaemonCreates.push(opts); // 记录真实请求对象
-      return { // 返回真实 AgentSnapshotPayload 形状供 createAgentHandle 包装
-        id: "lead-sdk-real-1", // 新建 Lead 会话 ID
-        workspaceId: "ws-target", // 目标工作区 ID
-        cwd: "/tmp/multi/pay-rollout", // 工作目录
-        provider: (opts.config as Record<string, unknown>)?.provider ?? "claude", // 解析后的裸 provider
-        model: (opts.config as Record<string, unknown>)?.model ?? "claude-sonnet-4", // 解析后的 model
-        status: "idle", // 状态
-        title: (opts.config as Record<string, unknown>)?.title ?? null, // 标题
-        createdAt: "2026-12-01T00:00:00.000Z", // 创建时间
-        updatedAt: "2026-12-01T00:00:00.000Z", // 更新时间
-        lastUserMessageAt: null, // 最后消息时间
-        capabilities: { supportsStreaming: true, supportsSessionPersistence: true, supportsDynamicModes: true, supportsMcpServers: true, supportsReasoningStream: true, supportsToolInvocations: true }, // 能力集
-        currentModeId: "bypassPermissions", // 当前模式
-        availableModes: [], // 可用模式
-        pendingPermissions: [], // 待审批权限
-        persistence: null, // 持久化句柄
-        labels: {}, // 标签
-      }; // 结束快照返回
+      assert.ok(opts.config); // 断言真实 SDK 已生成 daemon 配置
+      return sdkAgent({ // 用真实 SDK 快照返回已创建 Lead
+        id: "lead-sdk-real-1", workspaceId: "ws-target", cwd: "/tmp/multi/pay-rollout", // 固定 Lead 与工作区归属
+        provider: opts.config.provider, model: opts.config.model ?? null, title: opts.config.title ?? null, // 回显 SDK 拆分后的创建参数
+        currentModeId: "bypassPermissions", // 当前权限模式
+      }); // 返回完整 Agent 快照
     }, // 结束 createAgent
-    async fetchAgent(req: { agentId: string } | string) { // 模拟 agents.ref(id).refresh 底层调用（真实 SDK 传 { agentId, requestId }）
-      const agentId = typeof req === "string" ? req : req.agentId; // 解包真实 SDK 的 { agentId } 入参
-      if (agentId === "ag-missing-model") { // 缺失 model 的异常源会话
-        return { // 返回缺失 model 的协议响应
-          requestId: "req-missing-model", // 请求 ID
-          agent: { // 缺失 model 字段的源会话快照
-            id: agentId, // 会话 ID
-            workspaceId: "ws-source", // 源工作区 ID
-            provider: "codex", // 仅有裸 provider
-            model: null, // 缺失 model
-            archivedAt: null, // 未归档
-            background: false, // 非后台
-            internal: false, // 非内部
-          }, // 结束快照
-          project: null, // 项目信息
-          error: null, // 无错误
-        }; // 结束返回
-      } // 结束缺失 model 分支
-      return { // 正常合法源会话快照
-        requestId: "req-valid-model", // 请求 ID
-        agent: { // 合法源会话快照（provider 与 model 分离）
-          id: agentId, // 会话 ID
-          workspaceId: "ws-source", // 源工作区 ID
-          provider: "claude", // 裸提供方标识
-          model: "claude-sonnet-4", // 独立模型标识
-          currentModeId: "bypassPermissions", // 权限模式
-          thinkingOptionId: "high", // 思考强度
-          options: { fast_mode: true }, // 提供方选项
-          title: "真实 SDK 源会话", // 标题
-          archivedAt: null, // 未归档
-          background: false, // 非后台
-          internal: false, // 非内部
-        }, // 结束快照
-        project: null, // 项目信息
-        error: null, // 无错误
-      }; // 结束正常返回
-    }, // 结束 fetchAgent
+    async fetchAgent(req) { // 模拟真实 fetchAgent 两种参数形式
+      const agentId = typeof req === "string" ? req : req.agentId; // 解开 SDK 刷新请求
+      const missingModel = agentId === "ag-missing-model"; // 构造合法的模型不可用边缘状态
+      return { // 用 SDK 校验真实刷新回包的嵌套字段
+        agent: sdkAgent({ // 同一个 SDK 快照工厂承载正反例
+          id: agentId, workspaceId: "ws-source", provider: missingModel ? "codex" : "claude", model: missingModel ? null : "claude-sonnet-4", // 区分正常与缺模型场景
+          currentModeId: "bypassPermissions", thinkingOptionId: "high", options: { fast_mode: true }, title: "真实 SDK 源会话", // 验证宿主参数都能透传
+        }), // 结束源会话快照
+        project: null, // 源会话可没有关联项目
+      }; // 返回真实 SDK 刷新结果
+    }, // 结束源会话刷新替身
     async fetchAgentTimeline(_agentId: string) { // 模拟 timeline.refetch 底层调用（真实 seqStart/seqEnd 形状）
       return { // 返回真实 FetchAgentTimelinePayload 形状
         requestId: "req-tl-1", // 请求 ID
@@ -526,23 +491,19 @@ test("MRS-001 F1 P0-03: 通过真实 @getpaseo/client createPaseoApi 验证组�
         error: null, // 无错误
       }; // 结束时间线返回
     }, // 结束 fetchAgentTimeline
-    async sendAgentMessage(agentId: string, text: string, opts?: Record<string, unknown>) { // 模拟 agents.ref(id).send 底层真实 DaemonClient.sendAgentMessage 调用
-      capturedDaemonSends.push({ agentId, text, options: opts }); // 记录投递
-    }, // 结束 sendAgentMessage
-    findWorkspace(workspaceId: string) { // 供真实 createWorkspaceHandleFactory 解析 workspace placement.cwd
-      return { id: workspaceId, workspaceDirectory: "/tmp/multi/pay-rollout", metadata: {} }; // 返回目标工作区快照
-    }, // 结束 findWorkspace
-    async fetchWorkspace(workspaceId: string) { // 供 workspace handle 刷新使用
-      return { id: workspaceId, workspaceDirectory: "/tmp/multi/pay-rollout", metadata: {} }; // 返回最小工作区快照
-    }, // 结束 fetchWorkspace
-    subscribeAgentTimeline: () => ({ release: async () => {} }), // 空订阅释放
-    observeAgentBackgroundWork: () => ({ release: async () => {}, subscribe: () => () => {} }), // 空后台监听释放
-  } as unknown as Parameters<typeof createPaseoApi>[0]; // 转为 createPaseoApi 首参类型交给真实 SDK 驱动
+    async sendAgentMessage(agentId, text, opts) { // 捕获宿主真实投递入参
+      capturedDaemonSends.push({ agentId, text, options: opts ? { ...opts } : undefined }); // 记录发送但不启动 provider
+      return {}; // 成功投递可返回空 receipt
+    }, // 结束投递替身
+    async findWorkspace(workspaceId) { // 按真实 Workspace SDK 字段解析目标 placement
+      return { id: workspaceId, workspaceDirectory: "/tmp/multi/pay-rollout", metadata: {}, projectId: "proj-test", projectDisplayName: "支付", projectRootPath: "/tmp/multi/pay-rollout", projectKind: "directory", workspaceKind: "directory", name: "支付", status: "done", archivingAt: null, statusEnteredAt: "2026-12-01T00:00:00Z", activityAt: null, scripts: [] }; // 已就绪的测试工作区使用 SDK 状态枚举
+    }, // 结束工作区查找替身
+  } satisfies Pick<DaemonClient, "getLastServerInfoMessage" | "createAgent" | "fetchAgent" | "fetchAgentTimeline" | "sendAgentMessage" | "findWorkspace">); // SDK 字段变化直接触发类型检查
 
-  const realPaseoApi = createPaseoApi(fakeDaemonClient); // 使用真实 @getpaseo/client SDK 构造 API
+  const realPaseoApi = createPaseoApi(daemonClient); // 真实 SDK 负责把 provider/model 拆到 daemon 请求
   try { // 确保测试结束释放真实 API 句柄
     const okRes = await executeUpgradeHandoff({ // 通过真实 SDK 执行 Handoff
-      paseo: realPaseoApi as unknown as HandoffBridgePaseoApi, // 传入真实 SDK API
+      paseo: realPaseoApi, // 直接校验真实 SDK 与应用边界的类型兼容
       targetWorkspaceId: "ws-target", // 目标多仓 ID
       targetTitle: "真实 SDK 升级验证", // 标题
       targetMeta: makeTargetMeta(), // 目标元数据
@@ -555,7 +516,8 @@ test("MRS-001 F1 P0-03: 通过真实 @getpaseo/client createPaseoApi 验证组�
     assert.equal(okRes.status, "succeeded", `真实 SDK create 必须成功，实际报错: ${okRes.error ?? ""}`); // 断言通过真实 parseProviderModel 校验并成功
     assert.equal(okRes.newAgentId, "lead-sdk-real-1", "应返回新建 Lead ID"); // 校验新 ID
     assert.equal(capturedDaemonCreates.length, 1, "应向 daemon 发起 1 次 createAgent"); // 校验调用次数
-    const daemonCfg = capturedDaemonCreates[0]!.config as Record<string, unknown>; // 读取 SDK 拆包后发给 daemon 的配置
+    const daemonCfg = capturedDaemonCreates[0]!.config; // 读取 SDK 拆包后发给 daemon 的配置
+    assert.ok(daemonCfg); // 已创建 Lead 必须有真实配置对象
     assert.equal(daemonCfg.provider, "claude", "SDK 解析后发往 daemon 的 provider 必须为 claude"); // 校验拆分后 provider
     assert.equal(daemonCfg.model, "claude-sonnet-4", "SDK 解析后发往 daemon 的 model 必须为 claude-sonnet-4"); // 校验拆分后 model
     assert.equal(daemonCfg.modeId, "bypassPermissions", "应保留 modeId"); // 校验模式透传
@@ -565,7 +527,7 @@ test("MRS-001 F1 P0-03: 通过真实 @getpaseo/client createPaseoApi 验证组�
 
     // 验证源会话缺失 model 时显式报错，绝不向 SDK 传入裸 provider
     const missingModelRes = await executeUpgradeHandoff({ // 缺失 model 的源会话
-      paseo: realPaseoApi as unknown as HandoffBridgePaseoApi, // 真实 SDK API
+      paseo: realPaseoApi, // 真实 SDK API
       targetWorkspaceId: "ws-target-missing", // 目标工作区
       targetTitle: "缺失模型校验", // 标题
       targetMeta: makeTargetMeta(), // 目标元数据
@@ -583,11 +545,11 @@ test("MRS-001 F1 P0-03: 通过真实 @getpaseo/client createPaseoApi 验证组�
 
 test("MRS-001 F1 P1-01: 真实协议 seqStart/seqEnd/sourceSeqRanges 去重排序与 tool_call/todo 抽取", async () => { // 验证真实协议时间线形状不丢消息且无 [#undefined]
   // 构造 510 条真实 AgentTimelineEntryPayload 形状条目（不含 seq，仅含 seqStart/seqEnd/sourceSeqRanges）
-  const protocolEntries: Array<Record<string, unknown>> = []; // 真实协议条目列表
+  const protocolEntries: SdkTimelineEntry[] = []; // 编译期检查每条分页载荷符合 SDK
   for (let n = 1; n <= 510; n++) { // 生成 510 条触发 500 尾 + 补头 15
     const seqStart = n * 2 - 1; // 模拟折叠后非连续起点
     const seqEnd = n === 508 ? seqStart + 1 : seqStart; // 模拟合并跨度条目
-    let item: Record<string, unknown>; // 按序号分布覆盖 4 类真实协议 item
+    let item: SdkTimelineEntry["item"]; // 按序号分布覆盖 4 类真实协议 item
     if (n === 1) { // 头部锚点消息
       item = { type: "user_message", text: "PROTO_HEAD_ANCHOR_1 初始化需求" }; // 用户消息
     } else if (n === 508) { // 真实 tool_call 协议形状（name + detail）
@@ -640,7 +602,7 @@ test("MRS-001 F1 P1-01: 真实协议 seqStart/seqEnd/sourceSeqRanges 去重排�
             const cursor = opts.cursor as { epoch?: string; seq?: number } | undefined; // 游标
             const minSeq = Number(protocolEntries[0]!.seqStart); // 全局最小 seq
             const maxSeq = Number(protocolEntries[protocolEntries.length - 1]!.seqEnd); // 全局最大 seq
-            let slice: Array<Record<string, unknown>> = []; // 当前页切片
+            let slice: SdkTimelineEntry[] = []; // 当前页保留 SDK 元素类型
             if (dir === "tail") { // 尾部首页
               slice = protocolEntries.slice(-limit); // 取尾部
             } else if (dir === "before") { // 向历史翻页并人为重叠边界 2 条
@@ -659,7 +621,7 @@ test("MRS-001 F1 P1-01: 真实协议 seqStart/seqEnd/sourceSeqRanges 去重排�
               endCursor: slice.length > 0 ? { epoch: "ep-proto", seq: lastSeq } : null, // 结束游标
               hasOlder: slice.length > 0 && firstSeq > minSeq, // 是否有更早页
               hasNewer: slice.length > 0 && lastSeq < maxSeq, // 是否有更新页
-              entries: slice as unknown as NonNullable<import("../server/handoff-bridge").HandoffBridgeTimelinePage["entries"]>, // 真实协议条目
+              entries: slice, // 从返回函数上下文校验时间线条目结构
               error: null, // 无错误
             }; // 结束分页响应
           }, // 结束 refetch

@@ -61,7 +61,7 @@ export interface HandoffBridgeTimelineEntry { // 单条时间线条目结构（�
   readonly seqEnd?: number; // 真实协议条目结束序号
   readonly sourceSeqRanges?: readonly HandoffBridgeTimelineSeqRange[]; // 真实协议折叠前的原始序号区间集合
   readonly seq?: number; // 历史单测最小兼容字段（当且仅当 seqStart/seqEnd 均缺失时回退）
-  readonly item?: Record<string, unknown> | null; // 条目原始载荷对象
+  readonly item?: unknown; // 时间线载荷由 SDK 解码，摘要读取前再检查可用字段
   readonly timestamp?: string; // 可选时间戳
   readonly turnId?: string; // 可选回合 ID
 } // 结束 HandoffBridgeTimelineEntry 定义
@@ -102,7 +102,7 @@ export interface HandoffBridgePaseoApi { // Handoff 最小宿主 API 契约
   }; // 结束 workspaces 子接口
   readonly agents?: { // 源/目标会话刷新、时间线拉取与消息投递能力
     ref?(agentId: string): { // 按会话 ID 获取句柄
-      refresh?(options?: { requestId?: string }): Promise< // 刷新单个会话权威快照（兼容包装与扁平格式）
+      refresh?(): Promise< // 按 SDK 无参调用读取单个会话快照（兼容包装与扁平格式）
         | HandoffBridgeAgentSnapshot // 扁平快照格式
         | { readonly agent?: HandoffBridgeAgentSnapshot | null } // Paseo SDK 包装格式
         | null // 不存在返回 null
@@ -420,8 +420,9 @@ function extractTimelineLine(entry: HandoffBridgeTimelineEntry): string | null {
   const bounds = resolveTimelineEntryBounds(entry); // 解析真实协议序列边界
   if (!bounds) return null; // 缺失合法序号跳过防止 [#undefined]
 
-  const item = entry.item; // 读取条目载荷
-  if (!item || typeof item !== "object") return null; // 缺失载荷跳过
+  const payload = entry.item; // 读取原始条目载荷
+  if (!payload || typeof payload !== "object") return null; // 仅从对象中读取字段
+  const item = payload as Record<string, unknown>; // 字段仍为 unknown，按摘要所需逐一校验
   const typeRaw = typeof item.type === "string" ? item.type : ""; // 读取消息类型
   const roleLabel = // 映射精简角色前缀
     typeRaw === "user_message" || typeRaw === "user" // 用户消息

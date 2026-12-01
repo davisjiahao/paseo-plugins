@@ -5,7 +5,7 @@ import http from "node:http"; // 改动原因：引入原生 HTTP 模块启动�
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi, PaseoProjectListResult } from "@getpaseo/client"; // 校验 MRS 生命周期夹具返回真实项目列表
 import type { // 改动原因：双向合并 MRA-001 与 MRS-001 插件服务端类型导入；业务背景：兼容只读核验与 T2 工具分发单测；影响范围：tests/agent-bridge.test.ts
   AgentToolDefinition, // 引入工具定义类型用于 T2 真实分发校验
   PluginHookAgent,
@@ -24,7 +24,7 @@ import {
 import { configureGitExecForTest, runGit } from "../server/git-exec"; // 改动原因：保留 Git 执行测试钩子以精确观测 T1 并发上限 <=4；业务背景：TC-MRS001-10；影响范围：tests/agent-bridge.test.ts
 import { MultiRepoIndex, emitWorkspaceTopologyChanged } from "../server/multi-repo-index"; // 改动原因：保留拓扑事件发射器以验证 watch_topology 订阅与退订清理；业务背景：TC-MRS001-13；影响范围：tests/agent-bridge.test.ts
 import { writeMetaMirrorFile } from "../server/provisioner"; // 改动原因：保留镜像写入工具构造真实可提交/可卸载多仓工作区夹具；业务背景：TC-MRS001-01/04..07/11/12/24；影响范围：tests/agent-bridge.test.ts
-import { watchTopologySubscription } from "../shared/rpc"; // 改动原因：保留具名拓扑订阅契约以在 contribute 测试中精确匹配注册句柄；业务背景：TC-MRS001-13；影响范围：tests/agent-bridge.test.ts
+import { retryUpgradeHandoffRpc, upgradeToMultiRepoRpc, watchTopologySubscription } from "../shared/rpc"; // 通过真实 RPC Schema 验证升级源和重试目标的错误出口
 import {
   DEFAULT_MULTI_REPO_SETTINGS, // 改动原因：保留默认设置与拓扑事件类型供 T2 完整单测使用；业务背景：CONTRACT-MRS001-06/T1..T3；影响范围：tests/agent-bridge.test.ts
   MultiRepoMetaSchema,
@@ -1338,7 +1338,7 @@ async function dispatchAgentTool( // 模拟 Paseo 宿主 Tool 分发链路
 async function createLifecycleHarness( // 创建 MRS-001 T2 生命周期测试上下文
   sandbox: string, // 临时沙箱物理路径
   initialRepos: Array<{ id: string; projectId: string; alias: string; repoRoot: string; baseBranch: string; branch: string }>, // 初始挂载子仓配置
-  registeredProjects: Array<{ id: string; projectKind: string; displayName: string; projectRootPath: string }>, // 当前 Host 已注册项目清单
+  registeredProjects: Array<{ id: string; projectKind: PaseoProjectListResult["projects"][number]["projectKind"]; displayName: string; projectRootPath: string }>, // 从真实项目协议限制类型
 ) { // 返回夹具与可控状态对象
   const baseDir = path.join(sandbox, "multi-workspaces"); // 受管多仓根目录
   const slug = "mrs001-ws"; // 测试工作区 slug
@@ -1431,7 +1431,10 @@ async function createLifecycleHarness( // 创建 MRS-001 T2 生命周期测试�
     }, // 结束 workspaces
     projects: { // 项目列表子接口
       async list() { // 返回当前 Host 已注册项目清单
-        return { entries: registeredProjects }; // 返回全部已注册项（含 git 与非 git）
+        return { // 使用真实项目列表外壳而非旧 entries 路径
+          requestId: "projects-lifecycle-test", // 绑定本次列表请求
+          projects: registeredProjects.map(({ id, displayName, ...project }) => ({ ...project, projectId: id, projectDisplayName: displayName })), // 映射夹具输入到真实项目字段
+        } satisfies PaseoProjectListResult; // SDK 改字段时让编译门禁失败
       }, // 结束 list
     }, // 结束 projects
     agents: { // 会话查询与引用子接口
@@ -1641,7 +1644,7 @@ test("TC-MRS001-10: multi_repo_list_projects 仅列 git 项目、并发 <= 4、�
       { id: "p-dir", projectKind: "directory", displayName: "plain-dir", projectRootPath: nonGitDir },
       ...extraRepos.map((repo, idx) => ({ // 注册 4 个额外仓保证并发探测数量 > 4
         id: `p-extra-${idx + 1}`, // 项目 ID
-        projectKind: "git", // Git 项目类型
+        projectKind: "git" as const, // 保留注册项目的 SDK 枚举类型
         displayName: `svc-${idx + 1}`, // 展示名
         projectRootPath: repo.repoRoot, // 主仓路径
       })), // 结束额外项目映射
@@ -1941,7 +1944,7 @@ test("TC-MRS001-24: 同毫秒 randomUUID 通知防去重、发送失败不回滚
       { id: "p-api", projectKind: "git", displayName: "api", projectRootPath: apiRepo.repoRoot },
       ...svcRepos.map((repo, idx) => ({ // 注册 s1..s5 项目
         id: `p-s${idx + 1}`, // 项目 ID
-        projectKind: "git", // Git 类型
+        projectKind: "git" as const, // 保留注册项目的 SDK 枚举类型
         displayName: `s${idx + 1}`, // 展示名
         projectRootPath: repo.repoRoot, // 主仓路径
       })), // 结束映射
@@ -2023,7 +2026,7 @@ test("TC-MRS001-24: 同毫秒 randomUUID 通知防去重、发送失败不回滚
 }); // 结束 TC-MRS001-24
 
 // 改动原因：新增 MRS-001 watchTopologySubscription 注册、推送与退订零泄漏单测（TC-MRS001-13），并于 T4 收口同步更新 3 个 T4 升级 RPC 正向注册断言；业务背景：T4-A2 已在 index.server.ts 正式注册 pre_upgrade_check/upgrade_to_multi_repo/retry_upgrade_handoff，与 tests/schema.test.ts 保持一致；影响范围：index.server.ts、server/agent-bridge.ts、tests/agent-bridge.test.ts
-test("TC-MRS001-13: index.server 注册 watchTopologySubscription 推送 5 类动作、退订即清理并注册 T4 升级三 RPC", async () => { // 改动原因：按 T4-C 要求同步 TC-MRS001-13 用例标题；业务背景：T4-A 已在 index.server.ts 正式注册单仓升级预检/提交/重试三 RPC；影响范围：仅 tests/agent-bridge.test.ts TC-MRS001-13
+test("TC-MRS001-13: index.server 注册 watchTopologySubscription 推送 5 类动作、退订即清理并注册 T4 升级三 RPC", async (t) => { // 复用真实 RPC 接线检验异步脱敏；改动原因：按 T4-C 要求同步 TC-MRS001-13 用例标题；业务背景：T4-A 已在 index.server.ts 正式注册单仓升级预检/提交/重试三 RPC；影响范围：仅 tests/agent-bridge.test.ts TC-MRS001-13
   const registeredContracts = new Map<string, (...args: unknown[]) => unknown>(); // 记录全部 server.handle 注册映射
   const registeredHooks = new Map<string, (...args: unknown[]) => unknown>(); // 记录全部 server.addHook 注册映射
   const notificationsMock: PluginNotifications = { // 模拟插件通知通道
@@ -2062,6 +2065,34 @@ test("TC-MRS001-13: index.server 注册 watchTopologySubscription 推送 5 类�
     assert.equal(registeredContracts.has("multi_repo.upgrade_to_multi_repo"), true); // 改动原因：T4-A2 已在 index.server.ts 正式注册升级提交 RPC，与 tests/schema.test.ts 正向断言保持一致；业务背景：替代 T2 阶段未注册临时断言；影响范围：tests/agent-bridge.test.ts TC-MRS001-13
     assert.equal(registeredContracts.has("multi_repo.retry_upgrade_handoff"), true); // 改动原因：T4-A2 已在 index.server.ts 正式注册升级 Handoff 重试 RPC，与 tests/schema.test.ts 正向断言保持一致；业务背景：替代 T2 阶段未注册临时断言；影响范围：tests/agent-bridge.test.ts TC-MRS001-13
     assert.equal(registeredHooks.has("agent.open.before"), true); // 断言已注册 agent.open.before 钩子
+
+    await t.test("P1-05：源和目标 refresh 的异步拒绝经真实 RPC 出口脱敏", async () => { // 与 provisioner Service 用例组成四象限
+      const secret = "P1_05_RPC_SYNTHETIC_TOKEN"; // 仅使用合成凭据检验出口
+      const sourceWorkspaceId = "rpc-source"; // 区分触发异常的源句柄
+      const targetWorkspaceId = "rpc-target"; // 区分触发异常的目标句柄
+      const cases = [ // 使用真实 RPC 输入 Schema 生成有效请求
+        { name: upgradeToMultiRepoRpc.name, expectedId: sourceWorkspaceId, input: upgradeToMultiRepoRpc.input.parse({ sourceWorkspaceId, title: "升级脱敏", slug: "rpc-redaction", sourceBranch: "feat/rpc-source", additionalRepos: [{ projectId: "p", repoRoot: "/tmp/svc", alias: "svc", baseBranch: "main", branch: "feat/rpc-svc" }], handoff: { enabled: false } }) }, // 首次升级读取源工作区
+        { name: retryUpgradeHandoffRpc.name, expectedId: targetWorkspaceId, input: retryUpgradeHandoffRpc.input.parse({ sourceWorkspaceId, targetWorkspaceId, sourceAgentId: "rpc-agent" }) }, // 重试读取目标工作区
+      ]; // 结束双通道故障入口表
+      for (const entry of cases) { // 各自检查命中的句柄与脱敏结果
+        const touched: string[] = []; // 记录唯一一次预期的只读刷新
+        const paseo = { // 阻断所有写操作或错误读取
+          workspaces: { // 构造升级入口真正消费的最小宿主能力
+            ref(id: string) { // 绑定当前读取的工作区
+              return { id, directory: null, metadata: null, async refresh() { touched.push(id); throw new Error(`refresh failed token=${secret}`); } }; // 在 Promise 内抛故障，覆盖外层异步 catch
+            }, // 结束工作区句柄替身
+          }, // 结束宿主只读接口
+        }; // 结束 RPC 注入对象
+        const handler = registeredContracts.get(entry.name); // 取贡献端真正注册的处理器
+        assert.ok(handler); // 未注册时直接失败
+        await assert.rejects(async () => handler(entry.input, { paseo }), (error: Error) => { // 检验完整 RPC 出口异常
+          assert.match(error.message, /\[REDACTED\]/); // 保留一致的清洗标记
+          assert.ok(!error.message.includes(secret)); // 哨兵原文不得穿过 RPC
+          return true; // 确认拒绝符合预期
+        }); // 结束当前 RPC 负例
+        assert.deepEqual(touched, [entry.expectedId]); // 确认读取预期工作区且没有后续操作
+      } // 结束源和目标矩阵
+    }); // 结束实际注册 RPC 脱敏回归
 
     // 校验 5 类拓扑变更动作均按顺序原样推送，且退订后即时释放 listener 零后续投递
     const watchHandler = registeredContracts.get(watchTopologySubscription.name)!; // 取出订阅处理器

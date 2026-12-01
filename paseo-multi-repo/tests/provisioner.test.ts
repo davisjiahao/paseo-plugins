@@ -11,6 +11,7 @@ import { // 改动原因：双向合并 MRA-001 与 MRS-001 测试所需 schema 
   type MultiRepoMeta,
   type TopologyChangedEvent, // 结构化拓扑变更事件类型
 } from "../shared/schema";
+import { sdkAgentPage, sdkAgentRow, type SdkTimelineEntry } from "./helpers/sdk-fixtures"; // 分页与并发用例绑定已安装的 SDK
 import { runGit } from "../server/git-exec";
 import { MultiRepoIndex, subscribeWorkspaceTopologyEvents } from "../server/multi-repo-index"; // 改动原因：引入 MultiRepoIndex 与结构化拓扑订阅校验提交后更新与失败零事件；业务背景：TC-MRS001-24；影响范围：tests/provisioner.test.ts
 import { executeCreateWorkspaceSubmission } from "../client/wizard/create-workspace-model"; // P1-5：联调客户端提交编排器验证回滚不完整时绝不自动重试
@@ -3189,37 +3190,16 @@ test("MRS-001 F1 服务端阻塞项契约套件（P0-01、P0-04、P1-02、P1-09�
       agents: { // 覆盖 agents.list 返回真实 { agent, project } 形状
         async list(opts) { // 返回两页真实数据
           if (!opts?.page?.cursor) { // 第 1 页：跨工作区 running、同工作区已归档、目标仓 idle+activeTurn（cwd 匹配）
-            return { // 真实协议第 1 页
-              entries: [ // 每项仅外层含 { agent, project }
-                { // 异工作区运行中会话（应过滤）
-                  agent: { id: "ag-foreign", workspaceId: "ws-other", status: "running", cwd: targetB.worktreePath, title: "Other WS" },
-                  project: { projectKey: "k-b", cwd: targetB.worktreePath },
-                },
-                { // 同工作区已归档会话（应过滤）
-                  agent: { id: "ag-archived", workspaceId: ws.workspaceId, status: "running", archivedAt: "2026-11-30T00:00:00.000Z", cwd: targetB.worktreePath, title: "Archived" },
-                  project: { projectKey: "k-b", cwd: targetB.worktreePath },
-                },
-                { // 目标仓 idle + activeTurn 边缘活跃会话（应命中 cwd 阻断）
-                  agent: { id: "ag-b-turn", workspaceId: ws.workspaceId, status: "idle", activeTurn: { turnId: "t-1" }, cwd: targetB.worktreePath, title: "Idle ActiveTurn Worker" },
-                  project: { projectKey: "k-b", cwd: targetB.worktreePath },
-                },
-              ] as unknown as NonNullable<Awaited<ReturnType<NonNullable<NonNullable<ProvisionerPaseoApi["agents"]>["list"]>>>["entries"]>, // 真实协议数组
-              pageInfo: { hasMore: true, nextCursor: "page-2" }, // 还有第 2 页
-            }; // 结束第 1 页
+            return sdkAgentPage([ // 每项仅外层含 { agent, project }，按真实 SDK 组装
+                sdkAgentRow({ id: "ag-foreign", workspaceId: "ws-other", status: "running", cwd: targetB.worktreePath, title: "Other WS" }, "k-b", targetB.worktreePath), // 跨工作区行应被过滤
+                sdkAgentRow({ id: "ag-archived", workspaceId: ws.workspaceId, status: "running", archivedAt: "2026-11-30T00:00:00.000Z", cwd: targetB.worktreePath, title: "Archived" }, "k-b", targetB.worktreePath), // 同工作区归档行应被过滤
+                sdkAgentRow({ id: "ag-b-turn", workspaceId: ws.workspaceId, status: "idle", activeTurn: { turnId: "t-1", startedAt: null }, cwd: targetB.worktreePath, title: "Idle ActiveTurn Worker" }, "k-b", targetB.worktreePath), // 空闲但有 activeTurn 且重复跨页的会话必须阻断一次
+              ], "page-2"); // 用 SDK pageInfo 验证游标契约
           } // 结束首页分支
-          return { // 真实协议第 2 页：含重复 ag-b-turn（应去重）与按 label 绑定到 svc-b 的 running Worker
-            entries: [ // 第 2 页真实 { agent, project } 条目
-              { // 与首页重复的会话（按 agent.id 去重）
-                agent: { id: "ag-b-turn", workspaceId: ws.workspaceId, status: "idle", activeTurn: { turnId: "t-1" }, cwd: targetB.worktreePath, title: "Idle ActiveTurn Worker" },
-                project: { projectKey: "k-b", cwd: targetB.worktreePath },
-              },
-              { // 第 2 页通过 labels 绑定到 svc-b 的 running Worker（应命中 label_alias 阻断）
-                agent: { id: "ag-b-running", workspaceId: ws.workspaceId, status: "running", cwd: ws.meta.rootDir, labels: { "paseo.multi-repo.repo-alias": "svc-b" }, title: "Running Label Worker" },
-                project: { projectKey: "k-root", cwd: ws.meta.rootDir },
-              },
-            ] as unknown as NonNullable<Awaited<ReturnType<NonNullable<NonNullable<ProvisionerPaseoApi["agents"]>["list"]>>>["entries"]>, // 真实协议数组
-            pageInfo: { hasMore: false, nextCursor: null }, // 最后一页
-          }; // 结束第 2 页
+          return sdkAgentPage([ // 第 2 页真实 { agent, project } 条目，按真实 SDK 组装
+              sdkAgentRow({ id: "ag-b-turn", workspaceId: ws.workspaceId, status: "idle", activeTurn: { turnId: "t-1", startedAt: null }, cwd: targetB.worktreePath, title: "Idle ActiveTurn Worker" }, "k-b", targetB.worktreePath), // 空闲但有 activeTurn 且重复跨页的会话必须阻断一次
+              sdkAgentRow({ id: "ag-b-running", workspaceId: ws.workspaceId, status: "running", cwd: ws.meta.rootDir, labels: { "paseo.multi-repo.repo-alias": "svc-b" }, title: "Running Label Worker" }, "k-root", ws.meta.rootDir), // 以目标服务标签识别占用
+            ], null); // 用 SDK pageInfo 验证游标契约
         }, // 结束 agents.list
       }, // 结束 agents
     }; // 结束 wrappedApi
@@ -3241,7 +3221,7 @@ test("MRS-001 F1 服务端阻塞项契约套件（P0-01、P0-04、P1-02、P1-09�
     assert.equal(await fs.readFile(path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME), "utf8"), mirrorBefore, "阻断时磁盘镜像零写入"); // 校验零写镜像
     await fs.stat(targetB.worktreePath); // 校验目标 worktree 完好存在
 
-    // 验证 preUpgradeCheck 同样正确解包两页真实 { agent, project } 并过滤 archived/background/internal 与排序（主会话优先 + updatedAt 降序）
+    // 验证 preUpgradeCheck 解包两页真实 SDK 回包并排除归档、后台和内部会话。
     const nativeDir = path.join(realSandbox, "native-p001-wt"); // 原生单仓 worktree 目录
     await runGit(repoA, ["worktree", "add", "-b", "feat/native-p001", nativeDir, "main"]); // 创建真实原生单仓
     const nativeApi: ProvisionerPaseoApi = { // 构造原生单仓预检 API
@@ -3259,35 +3239,29 @@ test("MRS-001 F1 服务端阻塞项契约套件（P0-01、P0-04、P1-02、P1-09�
       }, // 结束 workspaces
       agents: { // 两页真实 { agent, project } 候选会话
         async list(opts) { // 返回两页真实协议数据
-          if (!opts?.page?.cursor) { // 第 1 页：子会话（更新时间最新）、归档会话、后台会话
-            return { // 第 1 页
-              entries: [ // 真实 { agent, project } 数组
-                { agent: { id: "ag-child-newest", workspaceId: "ws-native-p001", parentAgentId: "ag-main-old", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T15:00:00.000Z", title: "Child" }, project: { projectKey: "k-a", cwd: nativeDir } },
-                { agent: { id: "ag-archived-up", workspaceId: "ws-native-p001", status: "idle", archivedAt: "2026-11-30T00:00:00.000Z", updatedAt: "2026-12-01T16:00:00.000Z", title: "Archived" }, project: { projectKey: "k-a", cwd: nativeDir } },
-                { agent: { id: "ag-bg-up", workspaceId: "ws-native-p001", status: "idle", background: true, updatedAt: "2026-12-01T16:00:00.000Z", title: "Bg" }, project: { projectKey: "k-a", cwd: nativeDir } },
-                { agent: { id: "ag-int-up", workspaceId: "ws-native-p001", status: "idle", internal: true, updatedAt: "2026-12-01T16:00:00.000Z", title: "Internal" }, project: { projectKey: "k-a", cwd: nativeDir } },
-              ] as unknown as NonNullable<Awaited<ReturnType<NonNullable<NonNullable<ProvisionerPaseoApi["agents"]>["list"]>>>["entries"]>, // 真实数组
-              pageInfo: { hasMore: true, nextCursor: "up-p2" }, // 下一页
-            }; // 结束第 1 页
+          if (!opts?.page?.cursor) { // 第 1 页：最新合法会话、归档、后台和内部会话
+            return sdkAgentPage([ // 真实 { agent, project } 数组，按真实 SDK 组装
+                sdkAgentRow({ id: "ag-eligible-newest", workspaceId: "ws-native-p001", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T15:00:00.000Z", title: "Latest" }, "k-a", nativeDir), // 按真实更新时间排序
+                sdkAgentRow({ id: "ag-archived-up", workspaceId: "ws-native-p001", status: "idle", archivedAt: "2026-11-30T00:00:00.000Z", updatedAt: "2026-12-01T16:00:00.000Z", title: "Archived" }, "k-a", nativeDir), // 归档会话不可升级
+                sdkAgentRow({ id: "ag-bg-up", workspaceId: "ws-native-p001", status: "idle", background: true, updatedAt: "2026-12-01T16:00:00.000Z", title: "Bg" }, "k-a", nativeDir), // 后台会话不可升级
+                sdkAgentRow({ id: "ag-int-up", workspaceId: "ws-native-p001", status: "idle", internal: true, updatedAt: "2026-12-01T16:00:00.000Z", title: "Internal" }, "k-a", nativeDir), // 内部会话不可升级
+              ], "up-p2"); // 用 SDK pageInfo 验证游标契约
           } // 结束首页分支
-          return { // 第 2 页：两个主会话（一旧一新）+ 跨仓会话
-            entries: [ // 第 2 页真实数组
-              { agent: { id: "ag-main-old", workspaceId: "ws-native-p001", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T10:00:00.000Z", title: "Main Old" }, project: { projectKey: "k-a", cwd: nativeDir } },
-              { agent: { id: "ag-main-new", workspaceId: "ws-native-p001", status: "running", provider: "codex", model: "gpt-5", updatedAt: "2026-12-01T14:00:00.000Z", title: "Main New" }, project: { projectKey: "k-a", cwd: nativeDir } },
-              { agent: { id: "ag-other-ws", workspaceId: "ws-other", status: "idle", updatedAt: "2026-12-01T16:00:00.000Z", title: "Other" }, project: { projectKey: "k-a", cwd: nativeDir } },
-            ] as unknown as NonNullable<Awaited<ReturnType<NonNullable<NonNullable<ProvisionerPaseoApi["agents"]>["list"]>>>["entries"]>, // 真实数组
-            pageInfo: { hasMore: false, nextCursor: null }, // 结束页
-          }; // 结束第 2 页
+          return sdkAgentPage([ // 第 2 页真实 SDK 回包包含两条合法会话与一条跨工作区会话
+              sdkAgentRow({ id: "ag-main-old", workspaceId: "ws-native-p001", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T10:00:00.000Z", title: "Main Old" }, "k-a", nativeDir), // 保留较早的合法会话
+              sdkAgentRow({ id: "ag-main-new", workspaceId: "ws-native-p001", status: "running", provider: "codex", model: "gpt-5", updatedAt: "2026-12-01T14:00:00.000Z", title: "Main New" }, "k-a", nativeDir), // 保留活跃的合法会话
+              sdkAgentRow({ id: "ag-other-ws", workspaceId: "ws-other", status: "idle", updatedAt: "2026-12-01T16:00:00.000Z", title: "Other" }, "k-a", nativeDir), // 过滤其他工作区候选
+            ], null); // 用 SDK pageInfo 验证游标契约
         }, // 结束 list
       }, // 结束 agents
     }; // 结束 nativeApi
 
     const preUp = await preUpgradeCheck(nativeApi, { sourceWorkspaceId: "ws-native-p001" }); // 执行升级预检
     assert.equal(preUp.isUpgradable, true, "原生单仓应可升级"); // 校验可升级
-    assert.deepEqual( // 断言严格解包、过滤并按主会话优先 + updatedAt 降序排列
+    assert.deepEqual( // 断言 SDK 快照按更新时间降序排列
       preUp.candidateAgents.map((c) => c.agentId),
-      ["ag-main-new", "ag-main-old", "ag-child-newest"],
-      "preUpgradeCheck 必须解包两页 { agent, project }、排除归档/后台/内部/跨仓并按主会话优先+updatedAt 降序排序",
+      ["ag-eligible-newest", "ag-main-new", "ag-main-old"], // SDK 快照按观察到的更新时间排序
+      "preUpgradeCheck 必须解包两页 { agent, project }、排除归档/后台/内部/跨仓并按 SDK 的 updatedAt 降序排序", // 真实 SDK 回包未提供顶层 parentAgentId
     ); // 结束排序断言
   }); // 结束 P0-01 测试
 
@@ -3410,7 +3384,7 @@ test("MRS-001 F1 服务端阻塞项契约套件（P0-01、P0-04、P1-02、P1-09�
                 endCursor: { epoch: "ep-p004", seq: 1 }, // 游标
                 hasOlder: false, // 无更早页
                 hasNewer: false, // 无更新页
-                entries: [{ seqStart: 1, seqEnd: 1, sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }], item: { type: "user_message", text: "并发交错测试" } }] as unknown as NonNullable<import("../server/handoff-bridge").HandoffBridgeTimelinePage["entries"]>, // 单条消息
+                entries: [{ provider: "claude", timestamp: "2026-12-01T00:00:00Z", collapsed: [], seqStart: 1, seqEnd: 1, sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }], item: { type: "user_message", text: "并发交错测试" } } satisfies SdkTimelineEntry], // 并发夹具在编译期校验完整 SDK 条目
                 error: null, // 无错
               }; // 结束页
             }, // 结束 refetch

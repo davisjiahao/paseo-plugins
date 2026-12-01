@@ -469,7 +469,7 @@ export interface ProvisionerPaseoApi {
       pageInfo?: { hasMore?: boolean; nextCursor?: string | null; prevCursor?: string | null };
     }>;
     ref?(agentId: string): { // 改动原因：扩展 agents.ref 句柄兼容 `{ agent }` 刷新快照、timeline.refetch 与 send；业务背景：供 T4 自包含 Handoff 桥接复用统一 ProvisionerPaseoApi；影响范围：ProvisionerPaseoApi
-      refresh?(options?: { requestId?: string }): Promise< // 刷新单个会话权威快照
+      refresh?(): Promise< // 按 SDK 无参调用读取单个会话快照
         | ProvisionerAgentListEntry // 扁平快照格式
         | { readonly agent?: ProvisionerAgentListEntry | null } // Paseo SDK 包装格式
         | null // 不存在返回 null
