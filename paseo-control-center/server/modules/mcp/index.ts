@@ -7,7 +7,7 @@ import { UpstreamPool } from "./pool"; // 引入共享三传输上游连接池
 import { registerMcpRpcHandlers } from "./rpc"; // 引入 8 条 pcc.mcp.* RPC 注册器
 import type { McpHubTestHooks } from "./types"; // 引入可选测试接缝类型
 
-// 改动原因：装配 M2 MCP Hub 服务端模块 registerMcpModule，替换 T0 占位空壳并暴露按 ModuleContext 绑定的只读测试控制器句柄；业务背景：零修改 index.server.ts 完成数据面 /mcp/ 与管理面 pcc.mcp.* 全链路挂载（03 §2.4/§4.2.1）；影响范围：server/modules/mcp/
+// 改动原因：装配 M2 MCP Hub 服务端模块 registerMcpModule，替换 T0 占位空壳并在首个 await 前同步注册全部 8 条 pcc.mcp.* RPC 与 /mcp/ 数据面路由；业务背景：Paseo 0.18.x 宿主在同步 contribute(server) 返回时冻结插件 RPC 贡献表，若先 await cache.load() 再调 ctx.server.handle 会导致宿主报 "does not contribute RPC pcc.mcp.list"（03 §2.4/§4.2.1 / TC-016 / TC-025）；影响范围：server/modules/mcp/index.ts
 
 export interface McpModuleController { // 暴露给测试层的内部协作控制器（生产运行时无副作用）
   readonly cache: McpMetadataCache; // 元数据缓存实例
@@ -25,7 +25,7 @@ export function getMcpModuleController(ctx: ModuleContext): McpModuleController 
 }
 
 /**
- * M2 MCP Hub 标准模块挂载入口：只读加载既有 mcp-cache.json（0 写盘）、注册 /mcp/ 数据面路由与 8 条 pcc.mcp.* 管理面 RPC。
+ * M2 MCP Hub 标准模块挂载入口：先同步注册 /mcp/ 数据面路由与 8 条 pcc.mcp.* 管理面 RPC，再异步只读加载既有 mcp-cache.json（0 写盘）。
  */
 export const registerMcpModule: ServerModuleRegistrar = async (ctx: ModuleContext): Promise<void> => {
   const cache = new McpMetadataCache({ // 初始化持久化工具元数据缓存（构造阶段零写盘）
@@ -34,7 +34,6 @@ export const registerMcpModule: ServerModuleRegistrar = async (ctx: ModuleContex
     redactor: ctx.redactor,
     fsOptions: ctx.fsOptions,
   });
-  await cache.load(); // 启动阶段严格只读加载已有 mcp-cache.json（文件不存在 0 写入，满足 TC-001）
 
   const authorizer = new EndpointAuthorizer(ctx.config, cache); // 初始化按端点统一授权与预算评估器
 
@@ -70,16 +69,14 @@ export const registerMcpModule: ServerModuleRegistrar = async (ctx: ModuleContex
     redactor: ctx.redactor,
   });
 
-  // 挂载本地数据面 /mcp/ 前缀（由 LocalHttpServer 统一先完成 127.0.0.1 回环校验与每请求 Bearer 校验）
-  ctx.httpRouter.registerPrefix("/mcp/", async (req, res, meta) => {
-    await hub.handleHttpRequest(req, res, meta);
+  // 必须在首个 await 之前同步挂载数据面路由与全部 8 条管理面 RPC，确保 Paseo contribute(server) 同步返回前完成注册
+  ctx.httpRouter.registerPrefix("/mcp/", async (req, res, meta) => { // 挂载本地数据面 /mcp/ 前缀（由 LocalHttpServer 统一先做回环与 Bearer 校验）
+    await hub.handleHttpRequest(req, res, meta); // 转发至多端点 MCP Hub 处理
   });
 
-  // 注册 8 条 pcc.mcp.* 管理面 RPC
-  registerMcpRpcHandlers({ ctx, cache, authorizer, pool, hub, importer });
+  registerMcpRpcHandlers({ ctx, cache, authorizer, pool, hub, importer }); // 同步注册全部 8 条 pcc.mcp.* 管理面 RPC
 
-  // 登记按 ctx 隔离的控制器引用（供测试接缝使用，随 ctx GC 自动释放）
-  controllerRegistry.set(ctx, {
+  controllerRegistry.set(ctx, { // 同步登记按 ctx 隔离的控制器引用（供测试接缝使用，随 ctx GC 自动释放）
     cache,
     authorizer,
     pool,
@@ -87,4 +84,6 @@ export const registerMcpModule: ServerModuleRegistrar = async (ctx: ModuleContex
     importer,
     setTestHooks: (hooks) => pool.setTestHooks(hooks),
   });
+
+  await cache.load(); // 在同步注册完成后执行启动只读加载 mcp-cache.json（由 index.server.ts readyPromise 统一等待收敛，文件不存在 0 写入）
 };

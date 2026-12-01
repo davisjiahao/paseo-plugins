@@ -39,6 +39,7 @@ export interface ModuleContext { // T0 冻结并注入 M1–M4 的全部核心�
   readonly fsOptions: AtomicFsOptions; // 含沙箱可写根守卫与写观测的原子文件选项
   readonly getRuntimeStatus: () => RuntimeStatusView; // 读取当前最新运行态快照
   readonly emitEvent: (kind: PccEventKind, summary: string) => void; // 向 pcc.events.stream 推送脱敏事件
+  readonly waitForReady?: () => Promise<void>; // 等待启动阶段异步配置/凭据水合完成（供 contribute 同步注册的 addHook 分发器首事件等待，修复 S13）
 }
 
 export type ServerModuleRegistrar = (ctx: ModuleContext) => void | Promise<void>; // 4 个服务端模块统一导出签名（03 §4.2.1）

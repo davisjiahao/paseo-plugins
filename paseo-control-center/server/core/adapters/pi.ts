@@ -15,10 +15,12 @@ import {
   collectAnchors,
   computeEffectiveFingerprint,
   readJsonObjectSafe,
+  resolveTokenFromConfigValue,
   writeManagedTargetFile,
   type ClientAdapter,
+  type EffectiveProbeDescriptor,
   type TakeoverWriteContext,
-} from "./types"; // 引入适配器通用基线
+} from "./types"; // 引入适配器通用基线（含凭据解析与探测描述符，服务 S04/S12）
 
 // 改动原因：实现 Pi (1.6.0) 三文件适配器（providers 同事务同步 models.json + settings.json 活跃与回退模型，mcp 管 mcp.json）；业务背景：闭合 03 §2.5 / TC-002..004 Pi 双文件 providers 接管与 fallback 退场扫描；影响范围：server/core/adapters/
 
@@ -423,7 +425,9 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
   async verifyEffectiveConfig(
     dims: TakeoverDimension[],
     activePort: number,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回强语义校验 Pi models.json / settings.json / mcp.json
+    gatewayToken?: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回强语义校验 Pi models.json / settings.json / mcp.json 及解析后凭据一致性（修复 S04）
+    const envMap = this.paths.getEnv(); // 读取注入环境用于解析 ${PASEO_CC_GATEWAY_TOKEN}
     if (dims.includes("providers")) {
       const [modelsRes, settingsRes] = await Promise.all([
         readJsonObjectSafe(this.paths.piModelsPath()),
@@ -437,6 +441,10 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       const expectedBase = `http://127.0.0.1:${activePort}/v1`;
       if (!pcc || pcc.baseUrl !== expectedBase || pcc.authHeader !== true || typeof pcc.apiKey !== "string" || !pcc.apiKey) {
         return { ok: false, reason: `读回校验失败：Pi models.json providers.pcc 未生效指向 ${expectedBase}` };
+      }
+      const resolvedProv = resolveTokenFromConfigValue(pcc.apiKey, envMap); // 解析 Pi providers 实际生效 Token（修复 S04）
+      if (gatewayToken && resolvedProv?.token !== gatewayToken) { // 严禁过期或不匹配 env 引用通过读回
+        return { ok: false, reason: "读回校验失败：Pi models.json providers.pcc.apiKey 解析结果与当前网关 Token 不匹配" };
       }
       const settingsMagpie = collectPiSettingsMagpieRefs(settingsRes.data, this.paths.piSettingsPath());
       if (settingsMagpie.length > 0) {
@@ -461,6 +469,10 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       if (!pcc || pcc.url !== expectedUrl || !auth.startsWith("Bearer ")) {
         return { ok: false, reason: `读回校验失败：Pi mcp.json mcpServers.pcc 未生效指向 ${expectedUrl}` };
       }
+      const resolvedMcp = resolveTokenFromConfigValue(auth, envMap); // 解析 Pi MCP 实际生效 Token（修复 S04）
+      if (gatewayToken && resolvedMcp?.token !== gatewayToken) { // 严禁不匹配凭据通过读回
+        return { ok: false, reason: "读回校验失败：Pi mcp.json mcpServers.pcc.headers.Authorization 解析结果与当前网关 Token 不匹配" };
+      }
       if (servers) {
         for (const [name, entry] of Object.entries(servers)) {
           const rec = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null;
@@ -472,5 +484,57 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     }
 
     return { ok: true };
+  }
+
+  async resolveEffectiveProbes(activePort: number): Promise<EffectiveProbeDescriptor[]> { // 按 Pi 磁盘三文件解析退场探测端点与真实凭据（修复 S12）
+    const envMap = this.paths.getEnv(); // 读取注入环境
+    const [modelsRes, settingsRes, mcpRes] = await Promise.all([
+      readJsonObjectSafe(this.paths.piModelsPath()),
+      readJsonObjectSafe(this.paths.piSettingsPath()),
+      readJsonObjectSafe(this.paths.piMcpPath()),
+    ]); // 并行读取 Pi 配置文件
+    const mcpPingBody = JSON.stringify({ jsonrpc: "2.0", id: "retire-probe", method: "ping" }); // MCP ping 载荷
+
+    const providers = modelsRes.kind === "ok" && modelsRes.data.providers && typeof modelsRes.data.providers === "object"
+      ? (modelsRes.data.providers as Record<string, unknown>)
+      : undefined;
+    const pccProv = providers?.pcc && typeof providers.pcc === "object" ? (providers.pcc as Record<string, unknown>) : undefined;
+    const pointsToPcc =
+      settingsRes.kind === "ok" &&
+      (settingsRes.data.defaultProvider === "pcc" ||
+        (typeof settingsRes.data.defaultModel === "string" && settingsRes.data.defaultModel.startsWith("pcc/"))); // 核对默认模型指向 pcc
+    const provEndpointOk = pccProv?.baseUrl === `http://127.0.0.1:${activePort}/v1` && pccProv?.authHeader === true && pointsToPcc;
+    const resolvedProv = resolveTokenFromConfigValue(typeof pccProv?.apiKey === "string" ? pccProv.apiKey : undefined, envMap);
+
+    const servers = mcpRes.kind === "ok" && mcpRes.data.mcpServers && typeof mcpRes.data.mcpServers === "object"
+      ? (mcpRes.data.mcpServers as Record<string, unknown>)
+      : undefined;
+    const pccMcp = servers?.pcc && typeof servers.pcc === "object" ? (servers.pcc as Record<string, unknown>) : undefined;
+    const mcpHeaders = pccMcp?.headers && typeof pccMcp.headers === "object" ? (pccMcp.headers as Record<string, unknown>) : undefined;
+    const mcpEndpointOk = pccMcp?.url === `http://127.0.0.1:${activePort}/mcp/pi`;
+    const rawMcpAuth = typeof mcpHeaders?.Authorization === "string" ? mcpHeaders.Authorization : undefined;
+    const resolvedMcp = rawMcpAuth && /^Bearer\s+/i.test(rawMcpAuth) ? resolveTokenFromConfigValue(rawMcpAuth, envMap) : null;
+
+    return [
+      {
+        dimension: "providers",
+        endpointPath: "/v1/models",
+        method: "GET",
+        token: provEndpointOk && resolvedProv ? resolvedProv.token : "",
+        source: resolvedProv?.source ?? "none",
+        envVar: resolvedProv?.envVar,
+        reason: !provEndpointOk ? "Pi models/settings 未指向当前活跃端口" : !resolvedProv?.token ? "Pi providers 缺少有效 Token" : undefined,
+      },
+      {
+        dimension: "mcp",
+        endpointPath: "/mcp/pi",
+        method: "POST",
+        body: mcpPingBody,
+        token: mcpEndpointOk && resolvedMcp ? resolvedMcp.token : "",
+        source: resolvedMcp?.source ?? "none",
+        envVar: resolvedMcp?.envVar,
+        reason: !mcpEndpointOk ? "Pi mcp.json 未指向当前活跃端口" : !resolvedMcp?.token ? "Pi mcp 缺少有效 Token" : undefined,
+      },
+    ];
   }
 }

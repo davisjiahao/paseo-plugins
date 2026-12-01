@@ -6,12 +6,13 @@ import type { PathResolver } from "../../core/paths"; // 引入可注入路径�
 import type { Redactor } from "../../core/redactor"; // 引入统一脱敏器
 import type { SecretsVault } from "../../core/secrets-vault"; // 引入凭据库存入敏感 env/headers
 import {
+  allocateNextServerRevision,
   DEFAULT_REGISTERED_MCP_AGENTS,
   normalizeMcpStoredConfig,
   type McpEndpointServerPolicy,
   type McpStoredServer,
   type McpTransportKind,
-} from "./types"; // 引入内部存储与端点常量
+} from "./types"; // 引入内部存储、单调代数分配与端点常量
 
 // 改动原因：实现严格只读的 Magpie 24 MCP 导入器 MagpieImporter；业务背景：只读扫描 ~/.config/magpie/library.json 预览/分类（新增/冲突/坏项/3425 依赖）、敏感 env/headers 落 SecretsVault 替换为 secretRef、冲突默认跳过或显式覆盖复用原 serverId 且满足重复导入幂等与源目录 0 变化（REQ-009/AC-012/TC-020）；影响范围：server/modules/mcp/
 
@@ -341,8 +342,7 @@ export class MagpieImporter { // Magpie library.json 严格只读扫描与导入
       for (const plan of planned) {
         const { targetServerId, item } = plan;
         const existingIdx = serverIndexById.get(targetServerId);
-        const prevRev = existingIdx !== undefined ? next.servers[existingIdx].configRevision : 0;
-        const nextRev = prevRev + 1; // 新增从 1 起，覆盖严格递增 configRevision
+        const nextRev = allocateNextServerRevision(next, targetServerId); // 跨删除/覆盖严格单调递增 configRevision（修复 S09）
 
         // 指向 Magpie 3425 的项（如 minimax）强制默认禁用；源标记 hidden 的项默认禁用，其余默认启用
         const enabled = item.dependsOnMagpie ? false : !item.hidden;

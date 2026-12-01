@@ -242,7 +242,7 @@ interface OAuthSessionRecord { // 内存维护的单次 OAuth 授权会话状态
   authorizeUrl: string;
   callbackMode: "local" | "paste";
   expiresAt: number;
-  status: "pending" | "completed" | "cancelled" | "expired" | "failed";
+  status: "pending" | "exchanging" | "committing" | "completed" | "cancelled" | "expired" | "failed"; // 增加 exchanging 与不可取消提交态 committing，确保取消与落盘原子裁决（修复 S06）
   accountId?: string;
   error?: string;
   localServer?: HttpServer;
@@ -262,6 +262,7 @@ export class OAuthService { // 三厂商 OAuth 授权会话、本地回调监听
   private readonly store: ProvidersStore; // 共享 ProvidersStore（含 AccountCommitMutex）
   private readonly options: ProvidersModuleOptions; // 可注入端点覆盖与提交观测钩子
   private readonly sessions = new Map<string, OAuthSessionRecord>(); // 活跃与历史 OAuth 会话映射
+  private readonly sessionMutex = new AccountCommitMutex(); // 按 sessionId 隔离的会话状态互斥锁，仲裁 cancelSession 与 committing 提交边界（修复 S06）
   private readonly inflightRefresh = new Map<string, Promise<RefreshCommitResult>>(); // Singleflight 表（键：`${accountId}:${startEpoch}`）
 
   constructor(ctx: ModuleContext, store: ProvidersStore, options: ProvidersModuleOptions = {}) { // 初始化 OAuth 服务
@@ -446,25 +447,34 @@ export class OAuthService { // 三厂商 OAuth 授权会话、本地回调监听
     }
     return {
       sessionId: session.sessionId,
-      status: session.status,
+      status: session.status === "exchanging" || session.status === "committing" ? "pending" : session.status, // 对外 RPC 契约将 exchanging/committing 映射为 pending，保持既有枚举兼容（修复 S06）
       ...(session.accountId ? { accountId: session.accountId } : {}),
       ...(session.error ? { error: session.error } : {}),
     };
   }
 
-  async cancelSession(sessionId: string): Promise< // 取消在途 OAuth 会话并关闭回调监听
+  async cancelSession(sessionId: string): Promise< // 在会话互斥锁内原子裁决取消与 committing 边界，进入提交态后取消必须返回失败（修复 S06）
     { ok: true; status: "cancelled" } | { ok: false; code: "SESSION_NOT_FOUND" | "ALREADY_COMPLETED" }
   > {
-    const session = this.sessions.get(sessionId);
-    if (!session) {
-      return { ok: false, code: "SESSION_NOT_FOUND" };
+    const decision = await this.sessionMutex.run<
+      | { ok: true; session: OAuthSessionRecord }
+      | { ok: false; code: "SESSION_NOT_FOUND" | "ALREADY_COMPLETED" }
+    >(sessionId, async () => { // 共享会话级互斥锁与回调 committing 裁决点
+      const session = this.sessions.get(sessionId); // 读取会话记录
+      if (!session) { // 会话不存在
+        return { ok: false, code: "SESSION_NOT_FOUND" };
+      }
+      if (session.status === "completed" || session.status === "committing") { // 已进入不可取消提交态或已完成，禁止取消返回成功（修复 S06）
+        return { ok: false, code: "ALREADY_COMPLETED" };
+      }
+      session.status = "cancelled"; // 在进入 committing 前原子置为 cancelled，阻断后续 Vault/账号提交
+      return { ok: true, session };
+    });
+    if (!decision.ok) { // 返回未找到或不可取消错误
+      return decision;
     }
-    if (session.status === "completed") {
-      return { ok: false, code: "ALREADY_COMPLETED" };
-    }
-    session.status = "cancelled";
-    await this.closeSessionServer(session);
-    return { ok: true, status: "cancelled" };
+    await this.closeSessionServer(decision.session); // 锁外异步关闭本地回调监听防阻塞
+    return { ok: true, status: "cancelled" }; // 仅确认原子置 cancelled 后返回取消成功
   }
 
   private extractCodeAndState( // 从完整回调 URL 或裸授权码解析 code 与 state（绝不打印原文至日志）
@@ -505,29 +515,54 @@ export class OAuthService { // 三厂商 OAuth 授权会话、本地回调监听
         message: string;
       }
   > {
-    const session = this.sessions.get(input.sessionId);
-    if (!session) {
-      return { ok: false, code: "SESSION_EXPIRED", message: "OAuth 会话不存在或已失效" };
+    // 在会话互斥锁内原子校验并由 pending 切换为 exchanging，确保并发二次回调零网络请求且与 cancelSession 互斥（修复 S06）
+    const claimDecision = await this.sessionMutex.run<
+      | { ok: true; session: OAuthSessionRecord; code: string; state: string }
+      | {
+          ok: false;
+          code: "STATE_MISMATCH" | "SESSION_EXPIRED" | "SESSION_ALREADY_CONSUMED" | "EXCHANGE_FAILED";
+          message: string;
+          closeServerSession?: OAuthSessionRecord;
+        }
+    >(input.sessionId, async () => {
+      const session = this.sessions.get(input.sessionId); // 读取目标会话
+      if (!session) {
+        return { ok: false, code: "SESSION_EXPIRED", message: "OAuth 会话不存在或已失效" };
+      }
+      if (
+        session.status === "completed" ||
+        session.status === "exchanging" ||
+        session.status === "committing" ||
+        session.status === "failed"
+      ) { // 拦截已消费、正在换票/提交或已失败的并发/重复回调（修复 S06）
+        return { ok: false, code: "SESSION_ALREADY_CONSUMED", message: "OAuth 回调已消费或正在交换中，禁止重复提交" };
+      }
+      if (session.status === "cancelled" || session.status === "expired" || this.ctx.clock.now() >= session.expiresAt) {
+        session.status = session.status === "cancelled" ? "cancelled" : "expired";
+        return {
+          ok: false,
+          code: "SESSION_EXPIRED",
+          message: "OAuth 会话已过期或已取消",
+          closeServerSession: session,
+        };
+      }
+      const { code, state } = this.extractCodeAndState(input.callbackUrlOrCode, input.state); // 提取授权码与 state
+      if (!state || state !== session.state) {
+        return { ok: false, code: "STATE_MISMATCH", message: "OAuth state 校验失败，已拒绝写入" };
+      }
+      if (!code) {
+        return { ok: false, code: "EXCHANGE_FAILED", message: "回调中缺少授权码" };
+      }
+      session.status = "exchanging"; // 原子认领换票权
+      return { ok: true, session, code, state };
+    });
+    if (!claimDecision.ok) { // 未能认领换票权时清理监听并返回结构化失败
+      if (!deferCloseServer && claimDecision.closeServerSession) {
+        await this.closeSessionServer(claimDecision.closeServerSession);
+      }
+      return { ok: false, code: claimDecision.code, message: claimDecision.message };
     }
-    if (session.status === "completed") {
-      return { ok: false, code: "SESSION_ALREADY_CONSUMED", message: "OAuth 回调已消费，禁止重复提交" };
-    }
-    if (session.status === "cancelled" || session.status === "expired" || this.ctx.clock.now() >= session.expiresAt) {
-      session.status = session.status === "cancelled" ? "cancelled" : "expired";
-      if (!deferCloseServer) await this.closeSessionServer(session);
-      return { ok: false, code: "SESSION_EXPIRED", message: "OAuth 会话已过期或已取消" };
-    }
-
-    const { code, state } = this.extractCodeAndState(input.callbackUrlOrCode, input.state);
-    if (!state || state !== session.state) {
-      return { ok: false, code: "STATE_MISMATCH", message: "OAuth state 校验失败，已拒绝写入" };
-    }
-    if (!code) {
-      return { ok: false, code: "EXCHANGE_FAILED", message: "回调中缺少授权码" };
-    }
-
-    // 锁定为单次消费，防止并发重复提交同一 session
-    session.status = "failed";
+    const { session, code, state } = claimDecision; // 解构已认领的会话与授权参数
     if (!deferCloseServer) await this.closeSessionServer(session);
 
     const endpoint = this.resolveEndpoint(session.provider);
@@ -559,7 +594,11 @@ export class OAuthService { // 三厂商 OAuth 授权会话、本地回调监听
         bodyText = form.toString();
       }
       const res = await httpRequestJson(endpoint.tokenUrl, { method: "POST", headers: tokenHeaders, body: bodyText });
+      if (session.status !== "exchanging") { // 换票在途若已被取消则保持原状直接退出（修复 S06）
+        return { ok: false, code: "SESSION_EXPIRED", message: "OAuth 会话在换票期间已取消或过期" };
+      }
       if (res.statusCode < 200 || res.statusCode >= 300) {
+        session.status = "failed"; // 仅在仍处于 exchanging 态时落为 failed
         session.error = `HTTP_${res.statusCode}`;
         return {
           ok: false,
@@ -569,7 +608,10 @@ export class OAuthService { // 三厂商 OAuth 授权会话、本地回调监听
       }
       tokenData = JSON.parse(res.bodyText) as Record<string, unknown>;
     } catch (err) {
-      session.error = "EXCHANGE_NETWORK_ERROR";
+      if (session.status === "exchanging") { // 仅未取消时标记为 failed，避免覆盖 cancelled（修复 S06）
+        session.status = "failed";
+        session.error = "EXCHANGE_NETWORK_ERROR";
+      }
       return {
         ok: false,
         code: "EXCHANGE_FAILED",
@@ -581,7 +623,10 @@ export class OAuthService { // 三厂商 OAuth 授权会话、本地回调监听
     const refreshToken = typeof tokenData.refresh_token === "string" ? tokenData.refresh_token : "";
     const expiresInSec = typeof tokenData.expires_in === "number" ? tokenData.expires_in : 3600;
     if (!accessToken) {
-      session.error = "MISSING_ACCESS_TOKEN";
+      if (session.status === "exchanging") { // 仅未取消时标记失败（修复 S06）
+        session.status = "failed";
+        session.error = "MISSING_ACCESS_TOKEN";
+      }
       return { ok: false, code: "EXCHANGE_FAILED", message: "OAuth 响应缺少 access_token" };
     }
 
@@ -637,59 +682,89 @@ export class OAuthService { // 三厂商 OAuth 授权会话、本地回调监听
     const refreshSecretRef = `provider:${accountId}:oauth_refresh`;
     const expiresAt = this.ctx.clock.now() + expiresInSec * 1000;
 
-    // 严格在 AccountCommitMutex[accountId] 内原子提交凭据与推进 credentialEpoch（03 §3.2B）
-    const committedEpoch = await this.store.mutex.run(accountId, async () => {
-      await this.ctx.secrets.set(secretRef, "oauth_access", accessToken);
-      if (refreshToken) {
-        await this.ctx.secrets.set(refreshSecretRef, "oauth_refresh", refreshToken);
-      }
-      let finalEpoch = 1;
-      await this.store.mutate((section) => {
-        const idx = section.accounts.findIndex((a) => a.accountId === accountId);
-        if (idx >= 0) {
-          const prev = section.accounts[idx]!;
-          finalEpoch = prev.credentialEpoch + 1; // 重授权推进 epoch，令所有旧 epoch 在途刷新失效
-          section.accounts[idx] = {
-            ...prev,
-            secretRef,
-            refreshSecretRef: refreshToken ? refreshSecretRef : prev.refreshSecretRef,
-            tokenExpiresAt: expiresAt,
-            oauthMetadata: { ...(prev.oauthMetadata ?? {}), ...metadata },
-            disabled: false,
-            state: "active",
-            cooldownUntil: null,
-            consecutiveFailures: 0,
-            credentialEpoch: finalEpoch,
-          };
-        } else {
-          finalEpoch = 1;
-          section.accounts.push({
-            accountId,
-            label: session.accountLabel,
-            protocol: defaultProtocolForOAuth(session.provider),
-            authType: "oauth",
-            oauthProvider: session.provider,
-            baseUrl: endpoint.defaultBaseUrl,
-            secretRef,
-            ...(refreshToken ? { refreshSecretRef } : {}),
-            tokenExpiresAt: expiresAt,
-            ...(Object.keys(metadata).length > 0 ? { oauthMetadata: metadata } : {}),
-            disabled: false,
-            state: "active",
-            cooldownUntil: null,
-            consecutiveFailures: 0,
-            credentialEpoch: finalEpoch,
-            models: [],
-          });
+    // 严格在 AccountCommitMutex[accountId] 与会话级互斥锁共同仲裁下原子进入不可取消态 committing 再写 Vault 与账号（修复 S06）
+    const committedEpoch = await this.store.mutex.run<number | null>(accountId, async () => {
+      const enteredCommitting = await this.sessionMutex.run<boolean>(session.sessionId, async () => { // 首个 Vault 写前在会话锁内完成取消与提交的原子裁决（修复 S06）
+        if (session.status !== "exchanging" || this.ctx.clock.now() >= session.expiresAt) { // 锁内确认已取消或过期则 0 写 Vault、0 改配置
+          if (session.status === "exchanging") { // 仅超时场景由 exchanging 转为 expired，绝不覆盖 cancelled
+            session.status = "expired";
+          }
+          return false; // 中止提交
         }
-        return section;
+        session.status = "committing"; // 原子进入不可取消提交态，此后并发 cancelSession 必返 ALREADY_COMPLETED
+        return true; // 获准执行 Vault 与账号持久化
       });
-      return finalEpoch;
+      if (!enteredCommitting) { // 已被取消或过期：零写入直接中止
+        return null;
+      }
+
+      try {
+        await this.ctx.secrets.set(secretRef, "oauth_access", accessToken);
+        if (refreshToken) {
+          await this.ctx.secrets.set(refreshSecretRef, "oauth_refresh", refreshToken);
+        }
+        let finalEpoch = 1;
+        await this.store.mutate((section) => {
+          const idx = section.accounts.findIndex((a) => a.accountId === accountId);
+          if (idx >= 0) {
+            const prev = section.accounts[idx]!;
+            finalEpoch = prev.credentialEpoch + 1; // 重授权推进 epoch，令所有旧 epoch 在途刷新失效
+            section.accounts[idx] = {
+              ...prev,
+              secretRef,
+              refreshSecretRef: refreshToken ? refreshSecretRef : prev.refreshSecretRef,
+              tokenExpiresAt: expiresAt,
+              oauthMetadata: { ...(prev.oauthMetadata ?? {}), ...metadata },
+              disabled: false,
+              state: "active",
+              cooldownUntil: null,
+              consecutiveFailures: 0,
+              credentialEpoch: finalEpoch,
+            };
+          } else {
+            finalEpoch = 1;
+            section.accounts.push({
+              accountId,
+              label: session.accountLabel,
+              protocol: defaultProtocolForOAuth(session.provider),
+              authType: "oauth",
+              oauthProvider: session.provider,
+              baseUrl: endpoint.defaultBaseUrl,
+              secretRef,
+              ...(refreshToken ? { refreshSecretRef } : {}),
+              tokenExpiresAt: expiresAt,
+              ...(Object.keys(metadata).length > 0 ? { oauthMetadata: metadata } : {}),
+              disabled: false,
+              state: "active",
+              cooldownUntil: null,
+              consecutiveFailures: 0,
+              credentialEpoch: finalEpoch,
+              models: [],
+            });
+          }
+          return section;
+        });
+        await this.sessionMutex.run(session.sessionId, async () => { // 持久化全部成功后原子切为 completed（修复 S06）
+          session.status = "completed";
+          session.accountId = accountId;
+          session.error = undefined;
+        });
+        return finalEpoch;
+      } catch (err) { // 提交异常时退出 committing 态避免悬挂
+        await this.sessionMutex.run(session.sessionId, async () => {
+          if (session.status === "committing") {
+            session.status = "failed";
+            session.error = "COMMIT_FAILED";
+          }
+        });
+        throw err;
+      }
     });
 
-    session.status = "completed";
-    session.accountId = accountId;
-    session.error = undefined;
+    if (committedEpoch === null) { // 换票期间已被取消或过期：返回明确拒绝且保证零写入（修复 S06）
+      return { ok: false, code: "SESSION_EXPIRED", message: "OAuth 会话已取消或过期，已放弃凭据写入" };
+    }
+
     this.ctx.emitEvent("providers_changed", `oauth_committed:${session.provider}:${accountId}:epoch=${committedEpoch}`);
     return { ok: true, accountId, credentialEpoch: committedEpoch };
   }

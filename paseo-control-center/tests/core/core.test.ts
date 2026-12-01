@@ -6,6 +6,7 @@ import test from "node:test"; // 引入 Node 原生测试运行器
 import { parse as parseToml } from "smol-toml"; // 引入独立 TOML 解析器核对 Codex 接管后有效配置
 import { readFileAnchor, sha256Buffer, statPermissionMode, writeFileAtomic } from "../../server/core/atomic-fs"; // 引入原子写与只读哈希/权限探测工具
 import { LocalHttpServer } from "../../server/core/http-server"; // 引入本地数据面 HTTP Server 测非回环拒绝
+import { buildRedactedDiff } from "../../server/core/adapters/types"; // 引入预览脱敏 Diff 函数用于 S03 未知格式反例单测
 import { Redactor } from "../../server/core/redactor"; // 引入统一脱敏器
 import { VaultError } from "../../server/core/secrets-vault"; // 引入 Vault 结构化错误类
 import { reconcileUnknownTransaction } from "../../server/core/takeover-tx"; // 引入 UI Unknown 对账纯函数
@@ -177,6 +178,7 @@ test("TC-PCC-pcc-002 · 六目标全维度接管读回、阶段序与 6/6 按源
     // 2) 逐目标：预览零写 -> 取消一轮 -> 新预览确认接管 -> 验证快照先于目标 rename
     const snapshotIds = new Map<ManagedTargetId, string>(); // 收集 6 目标源快照 ID
     const gatewayToken = runtime.ctx.secrets.getGatewayToken().token; // 读取本轮网关 Token（仅内存断言）
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = gatewayToken; // 对齐 S04：env 必须与当前 Vault 网关 Token 严格相等才会启用原生 env 引用模式
 
     for (const targetId of ["agy", "codex", "claude", "pi", "opencode", "paseo"] as const) {
       const dims = allApplicable[targetId];
@@ -1497,5 +1499,271 @@ test("TC-PCC-pcc-008 · 3460/3425 占位冲突 <2s fail-fast、Settings 边界�
     assert.equal(cl2.report.remainingErrors.length, 0);
   } finally {
     await sandbox.cleanup();
+  }
+});
+
+// ============================================================================
+// CR 回归单测 · S03 / S04 / S05
+// ============================================================================
+test("CR-S03 · 接管预览结构化预脱敏：未导入 Vault 的无前缀旧凭据与未知格式 0 回显", async () => {
+  const sandbox = await createTestSandbox({ runId: "cr-s03" }); // 创建独立沙箱
+  try {
+    const legacyPlainSecret = "custom-legacy-pass-98765"; // 无 sk- 前缀且未导入 Vault 的合成旧明文凭据
+    const legacyHeaderSecret = "opaque-vendor-header-43210"; // 自定义敏感头中的未登记明文凭据
+    const numericPassword = 987654321; // 非字符串数值型敏感值（修复 S03）
+    const arraySecretToken = "arr-secret-val-654321"; // 数组型敏感字段中的明文凭据（修复 S03）
+    const nestedSecretPin = 555666777; // 嵌套对象敏感字段中的数值凭据（修复 S03）
+    const argFlagToken = "cli-arg-tok-888999"; // args 中 --token 后续凭据值（修复 S03）
+    const argEqKey = "cli-arg-eqkey-112233"; // args 中 --api-key= 凭据值（修复 S03）
+    const argKvSecret = "cli-arg-kvsec-445566"; // args 中 KEY=VALUE 敏感值（修复 S03）
+    const argUrlPass = "cliurlpass778899"; // args 中 URL 凭据（修复 S03）
+    await fs.mkdir(path.dirname(sandbox.paths.agyMcpConfigPath()), { recursive: true }); // 创建 AGY 配置目录
+    await fs.writeFile(
+      sandbox.paths.agyMcpConfigPath(),
+      JSON.stringify(
+        {
+          mcpServers: {
+            magpie: {
+              url: "http://127.0.0.1:3425/mcp/agy",
+              apiKey: legacyPlainSecret,
+              password: numericPassword, // 数值型敏感键（无前缀、非字符串）
+              tokens: [arraySecretToken, 222333444], // 数组型敏感键
+              credentials: { pin: nestedSecretPin }, // 对象型敏感键
+              args: [
+                "--token",
+                argFlagToken,
+                `--api-key=${argEqKey}`,
+                `MY_SECRET=${argKvSecret}`,
+                `https://svc:${argUrlPass}@proxy.example.test/mcp?token=${argFlagToken}`,
+              ], // 命令参数中的多形态凭据
+              headers: {
+                "X-Custom-Tenant-Auth": legacyHeaderSecret,
+                Authorization: `CustomScheme ${legacyPlainSecret}`,
+              },
+            },
+            keepOther: {
+              url: "https://keep.example.com/mcp",
+              headers: {
+                "X-Partner-Key": legacyHeaderSecret,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    ); // 写入含旧明文凭据（含非字符串数值/数组/对象与 args 凭据）与待删 magpie 项的 AGY 配置
+
+    const runtime = sandbox.createServer({ initialPort: 0 }); // 启动数据面
+    await runtime.readyPromise; // 等待就绪
+
+    const preview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "agy",
+      dimensions: ["mcp"],
+    }); // 触发接管预览（删 magpie 项并重排 JSON）
+    assert.equal(preview.allowed, true); // 预览允许
+    const serialized = JSON.stringify(preview); // 序列化整个 preview RPC 响应做零回显检查
+    assert.equal(serialized.includes(legacyPlainSecret), false, "preview RPC 严禁回显未导入 Vault 的旧明文凭据");
+    assert.equal(serialized.includes(legacyHeaderSecret), false, "preview RPC 严禁回显自定义敏感头明文凭据");
+    assert.equal(serialized.includes(String(numericPassword)), false, "preview RPC 严禁回显数值型 password");
+    assert.equal(serialized.includes(arraySecretToken), false, "preview RPC 严禁回显数组型敏感字段值");
+    assert.equal(serialized.includes("222333444"), false, "preview RPC 严禁回显数组型敏感字段中的数值项");
+    assert.equal(serialized.includes(String(nestedSecretPin)), false, "preview RPC 严禁回显对象型敏感字段中的嵌套数值");
+    assert.equal(serialized.includes(argFlagToken), false, "preview RPC 严禁回显 args 中的 --token 凭据");
+    assert.equal(serialized.includes(argEqKey), false, "preview RPC 严禁回显 args 中的 --api-key= 凭据");
+    assert.equal(serialized.includes(argKvSecret), false, "preview RPC 严禁回显 args 中的 KEY=VALUE 凭据");
+    assert.equal(serialized.includes(argUrlPass), false, "preview RPC 严禁回显 args 中的 URL 密码");
+
+    // 未知不可解析格式必须保守返回摘要，严禁回显原文
+    const redactor = new Redactor(); // 创建空脱敏器模拟未登记凭据
+    const unknownDiff = buildRedactedDiff(
+      `<<<CUSTOM_BINARY_LIKE_FORMAT>>>\nsecret_line: ${legacyPlainSecret}\n<<<END>>>`,
+      `<<<CUSTOM_BINARY_LIKE_FORMAT>>>\nsecret_line: next-secret-value\n<<<END>>>`,
+      redactor,
+    ); // 构造无法解析为 JSON/TOML/KV 的未知配置格式
+    assert.equal(unknownDiff.includes(legacyPlainSecret), false, "未知配置格式 Diff 严禁回显原文凭据");
+    assert.equal(unknownDiff.includes("next-secret-value"), false, "未知配置格式 Diff 严禁回显目标原文");
+    assert.ok(unknownDiff.includes("未知配置格式"), "未知配置格式应返回保守操作摘要");
+  } finally {
+    await sandbox.cleanup(); // 清理沙箱
+  }
+});
+
+test("CR-S03-R3 · OpenCode 本地 MCP command 删除行不回显未登记凭据", async () => { // 覆盖 OpenCode 实际预览 RPC
+  const sandbox = await createTestSandbox({ runId: "cr-s03-r3" }); // 仅使用隔离配置
+  try { // 保证失败时也清理沙箱
+    const secret = "opencode-cmd-raw-secret-771"; // 未登记且无已知前缀的合成凭据
+    const configPath = sandbox.paths.opencodeConfigPath(); // 定位沙箱内 opencode.json
+    await fs.mkdir(path.dirname(configPath), { recursive: true }); // 创建 OpenCode 配置目录
+    await fs.writeFile(configPath, JSON.stringify({ mcp: { magpie: { type: "local", command: ["node", "srv.js", "--api-key", secret, "APP_TOKEN=opencode-kv-value-771", "https://svc:opencode-url-value-771@example.test"] } } }, null, 2)); // 模拟待移除的旧本地 MCP
+    const runtime = sandbox.createServer({ initialPort: 0 }); // 启动隔离的 RPC 服务
+    await runtime.readyPromise; // 确保预览入口就绪
+    const preview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", { targetId: "opencode", dimensions: ["mcp"] }); // 预览移除旧 Magpie 项
+    assert.ok(preview.allowed && preview.files.some((file) => /^-.*"magpie"/m.test(file.redactedDiff)), "必须确实生成旧 MCP 删除行"); // 确保扫描有效 diff
+    for (const value of [secret, "opencode-kv-value-771", "opencode-url-value-771"]) { // 覆盖分列参数、键值参数及 URL 密码
+      assert.equal(JSON.stringify(preview).includes(value), false, "OpenCode 预览不得回显 command 向量凭据"); // 扫描完整 RPC 响应
+    } // 完成三种格式的检查
+  } finally { // 统一清理本轮隔离目录
+    await sandbox.cleanup(); // 释放监听端口与沙箱
+  } // 结束沙箱生命周期
+}); // 结束 OpenCode 回归测试
+
+test("CR-S04 · env 引用须与当前 Vault 网关 Token 严格相等，不匹配回退局部 Token 且支持轮换后再接管", async () => {
+  const sandbox = await createTestSandbox({
+    runId: "cr-s04",
+    extraEnv: { [GATEWAY_TOKEN_ENV_VAR]: "stale-mismatched-env-token-000" }, // 故意注入与 Vault 不一致的过期 env 值
+  });
+  try {
+    await seedData001MigratableAll(sandbox.paths); // 初始化受管目标配置
+    const runtime = sandbox.createServer({ initialPort: 0 }); // 动态回环端口启动
+    await runtime.readyPromise; // 等待就绪
+    const port = runtime.getStatus().activePort!; // 获取监听端口
+    assert.ok(port > 0);
+
+    // 1) env 存在但与 Vault 不匹配：必须回退局部 Token 交付，严禁写入过期 env_key 引用
+    const p1 = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "codex",
+      dimensions: ["providers", "mcp"],
+    });
+    assert.equal(p1.allowed, true);
+    if (!p1.allowed) throw new Error("unexpected");
+    const t1 = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-s04-mismatch-fallback",
+      targetId: "codex",
+      dimensions: ["providers", "mcp"],
+      expectedFiles: p1.expectedFiles,
+    });
+    assert.equal(t1.status, "committed", "env 不匹配时应回退局部 Token 并提交成功");
+
+    // 按 Codex 真实规则从生成 config.toml 解析凭据并向数据面发起请求
+    const parsed1 = parseToml(await fs.readFile(sandbox.paths.codexConfigPath(), "utf8")) as Record<string, any>;
+    assert.equal(parsed1.model_providers.pcc.env_key, undefined, "env 不匹配时禁止写入 env_key");
+    const extractedToken1 = parsed1.model_providers.pcc.experimental_bearer_token as string;
+    assert.ok(extractedToken1 && extractedToken1.length > 0, "回退模式必须写入当前有效局部 Token");
+    const res1 = await requestLocalHttp(port, "/v1/models", { Authorization: `Bearer ${extractedToken1}` });
+    assert.equal(res1.statusCode, 200, "按生成配置解析出的凭据请求数据面必须返回 200");
+
+    // 2) 将 env 同步为当前 Vault Token 后重新接管：启用 env_key 且真实解析凭据通过数据面鉴权
+    const tokenBeforeRotate = runtime.ctx.secrets.getGatewayToken().token;
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = tokenBeforeRotate;
+    const p2 = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "codex",
+      dimensions: ["providers", "mcp"],
+    });
+    assert.equal(p2.allowed, true);
+    if (!p2.allowed) throw new Error("unexpected");
+    const t2 = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-s04-matching-env",
+      targetId: "codex",
+      dimensions: ["providers", "mcp"],
+      expectedFiles: p2.expectedFiles,
+    });
+    assert.equal(t2.status, "committed");
+    const parsed2 = parseToml(await fs.readFile(sandbox.paths.codexConfigPath(), "utf8")) as Record<string, any>;
+    assert.equal(parsed2.model_providers.pcc.env_key, GATEWAY_TOKEN_ENV_VAR, "env 与 Vault 相等时应启用 env_key");
+    const envResolved2 = sandbox.paths.getEnv()[parsed2.model_providers.pcc.env_key as string]!;
+    const res2 = await requestLocalHttp(port, "/v1/models", { Authorization: `Bearer ${envResolved2}` });
+    assert.equal(res2.statusCode, 200, "匹配 env 解析出的凭据请求数据面必须返回 200");
+
+    // 3) 轮换 Vault Token 但不更新 env：旧 env 读回校验必须拒绝，重新接管后自动回退为新局部 Token 并返回 200
+    await sandbox.host.invokeRpc("pcc.runtime.rotate_token", {});
+    const tokenAfterRotate = runtime.ctx.secrets.getGatewayToken().token;
+    assert.notEqual(tokenAfterRotate, tokenBeforeRotate);
+    const codexAdapter = runtime.ctx.adapters.get("codex")!;
+    const staleVerify = await codexAdapter.verifyEffectiveConfig(["providers", "mcp"], port, tokenAfterRotate);
+    assert.equal(staleVerify.ok, false, "轮换后过期 env 引用禁止通过 verifyEffectiveConfig 读回校验");
+    const resStale = await requestLocalHttp(port, "/v1/models", { Authorization: `Bearer ${envResolved2}` });
+    assert.equal(resStale.statusCode, 401, "旧 env Token 在数据面必须返回 401");
+
+    const p3 = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "codex",
+      dimensions: ["providers", "mcp"],
+    });
+    assert.equal(p3.allowed, true);
+    if (!p3.allowed) throw new Error("unexpected");
+    const t3 = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-s04-after-rotate",
+      targetId: "codex",
+      dimensions: ["providers", "mcp"],
+      expectedFiles: p3.expectedFiles,
+    });
+    assert.equal(t3.status, "committed");
+    const parsed3 = parseToml(await fs.readFile(sandbox.paths.codexConfigPath(), "utf8")) as Record<string, any>;
+    assert.equal(parsed3.model_providers.pcc.env_key, undefined, "轮换后 env 已过期，再次接管必须切换为新局部 Token");
+    const extractedToken3 = parsed3.model_providers.pcc.experimental_bearer_token as string;
+    const res3 = await requestLocalHttp(port, "/v1/models", { Authorization: `Bearer ${extractedToken3}` });
+    assert.equal(res3.statusCode, 200, "轮换后再次接管提取出的新凭据必须通过数据面 200 鉴权");
+  } finally {
+    await sandbox.cleanup(); // 清理沙箱
+  }
+});
+
+test("CR-S05 · AGY 统一兼容 serverUrl：非 magpie 名称 3425 条目贯穿扫描、接管清理与读回/退场阻断", async () => {
+  const sandbox = await createTestSandbox({ runId: "cr-s05" }); // 创建独立沙箱
+  try {
+    await fs.mkdir(path.dirname(sandbox.paths.agyMcpConfigPath()), { recursive: true }); // 创建 AGY 配置目录
+    await fs.writeFile(
+      sandbox.paths.agyMcpConfigPath(),
+      JSON.stringify(
+        {
+          mcpServers: {
+            "custom-legacy-hub": {
+              serverUrl: "http://127.0.0.1:3425/mcp/agy",
+            },
+            keepSafe: {
+              serverUrl: "https://safe.example.com/mcp",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    ); // 写入仅使用 serverUrl 且非 magpie 命名的 3425 条目
+
+    const runtime = sandbox.createServer({ initialPort: 0 }); // 启动数据面
+    await runtime.readyPromise; // 等待就绪
+    const port = runtime.getStatus().activePort!;
+
+    // 1) 只读扫描必须检出 serverUrl 的 3425 引用并判为 Magpie-Managed
+    const scan1 = await sandbox.host.invokeRpc<unknown, { ok: true; targets: TargetInspection[] }>("pcc.cli.scan", {
+      targetId: "agy",
+    });
+    assert.equal(scan1.targets[0]?.status, "Magpie-Managed", "非 magpie 名称的 serverUrl 3425 必须被扫描识别");
+    assert.ok(
+      scan1.targets[0]?.magpieRefs.some((r) => r.location === "mcpServers.custom-legacy-hub.serverUrl"),
+      "扫描结果必须精确报告 serverUrl 位置",
+    );
+
+    // 2) 接管后必须自动清理该 serverUrl 3425 条目并保留无关 serverUrl 条目
+    const preview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "agy",
+      dimensions: ["mcp"],
+    });
+    assert.equal(preview.allowed, true);
+    if (!preview.allowed) throw new Error("unexpected");
+    const takeover = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-s05-agy-serverurl",
+      targetId: "agy",
+      dimensions: ["mcp"],
+      expectedFiles: preview.expectedFiles,
+    });
+    assert.equal(takeover.status, "committed");
+    const afterJson = JSON.parse(await fs.readFile(sandbox.paths.agyMcpConfigPath(), "utf8"));
+    assert.equal(afterJson.mcpServers["custom-legacy-hub"], undefined, "接管后非 magpie 名称的 3425 serverUrl 条目必须被清理");
+    assert.equal(afterJson.mcpServers.keepSafe.serverUrl, "https://safe.example.com/mcp", "无关安全 serverUrl 条目必须保留");
+
+    // 3) 若磁盘再次引入仅用 serverUrl 的 3425 残留，verifyEffectiveConfig 与退场扫描均必须阻断
+    afterJson.mcpServers["reinjected-3425"] = { serverUrl: "http://127.0.0.1:3425/mcp/legacy" };
+    await fs.writeFile(sandbox.paths.agyMcpConfigPath(), JSON.stringify(afterJson, null, 2), "utf8");
+    const agyAdapter = runtime.ctx.adapters.get("agy")!;
+    const verifyRes = await agyAdapter.verifyEffectiveConfig(["mcp"], port, runtime.ctx.secrets.getGatewayToken().token);
+    assert.equal(verifyRes.ok, false, "含 serverUrl 3425 残留时读回校验必须失败");
+    const scanAfterInject = await agyAdapter.inspect(port, runtime.ctx.secrets.getGatewayToken().epoch);
+    assert.equal(scanAfterInject.status, "Drifted", "含 serverUrl 3425 残留时六态必须降级为 Drifted");
+    assert.ok(scanAfterInject.magpieRefs.length > 0, "含 serverUrl 3425 残留时 magpieRefs 必须非空以阻断退场");
+  } finally {
+    await sandbox.cleanup(); // 清理沙箱
   }
 });

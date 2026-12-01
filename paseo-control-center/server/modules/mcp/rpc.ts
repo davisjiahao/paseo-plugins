@@ -6,9 +6,10 @@ import {
   mcpListRpc,
   mcpRestartServerRpc,
   mcpSetEndpointModeRpc,
+  mcpSetServerEnabledRpc,
   mcpSetToolPolicyRpc,
   mcpUpsertServerRpc,
-} from "../../../shared/rpc"; // 引入 T0 冻结的 8 条 MCP 管理面 RPC 契约
+} from "../../../shared/rpc"; // 引入全部 MCP 管理面 RPC 契约（含仅切换启停的 set_server_enabled，修复 S01）
 import type { ModuleContext } from "../../core/module-context"; // 引入 T0 冻结模块上下文
 import type { EndpointAuthorizer } from "./authorizer"; // 引入端点授权与预算评估器
 import type { McpMetadataCache } from "./cache"; // 引入元数据缓存
@@ -16,10 +17,11 @@ import type { McpHttpHub } from "./http-handler"; // 引入本地 MCP HTTP Hub
 import { buildMcpSecretRef, isSensitiveKeyValue, type MagpieImporter } from "./magpie-importer"; // 引入 Magpie 只读导入器与敏感项拆分函数
 import type { UpstreamPool } from "./pool"; // 引入共享上游连接池
 import {
+  allocateNextServerRevision,
   DEFAULT_REGISTERED_MCP_AGENTS,
   normalizeMcpStoredConfig,
   type McpStoredServer,
-} from "./types"; // 引入内部配置规整与常量
+} from "./types"; // 引入内部配置规整、单调代数分配与常量
 
 // 改动原因：注册并实现 8 条 pcc.mcp.* 管理面 RPC；业务背景：串联配置写盘、Vault 凭据隔离、configRevision 淘汰、活跃会话通知与 Magpie 只读导入（CONTRACT-002/004/007 / TC-016..020）；影响范围：server/modules/mcp/
 
@@ -139,7 +141,7 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       const existingIdx = next.servers.findIndex((s) => s.serverId === input.serverId);
       const isNew = existingIdx < 0;
       const prevServer = existingIdx >= 0 ? next.servers[existingIdx] : undefined;
-      nextRevision = (prevServer?.configRevision ?? 0) + 1; // 每次 upsert 严格递增 configRevision
+      nextRevision = allocateNextServerRevision(next, input.serverId); // 跨删除单调递增 configRevision，防同名重建撞旧 fetchRevision（修复 S09）
 
       savedServer = {
         serverId: input.serverId,
@@ -188,17 +190,55 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
     return { ok: true as const, serverId: input.serverId, configRevision: nextRevision };
   });
 
-  // 3. pcc.mcp.delete_server：删除上游（递增修订、立刻关闭旧连接、清缓存、清理对应 Vault 凭据并推送 list_changed）
+  // 2b. pcc.mcp.set_server_enabled：仅修改单个上游全局 enabled 状态，完整保留 args/cwd/env/headers/Vault 引用并单调递增 configRevision（修复 S01/S09）
+  ctx.server.handle(mcpSetServerEnabledRpc, async (input) => {
+    let nextRevision = 0; // 更新后的单调修订号
+    let updatedServer: McpStoredServer | null = null; // 保留原字段后的最新配置对象
+    await ctx.config.update<unknown>("mcp", (prevRaw) => {
+      const next = normalizeMcpStoredConfig(prevRaw);
+      const idx = next.servers.findIndex((s) => s.serverId === input.serverId);
+      if (idx < 0) return next; // 未找到时不修改配置
+      nextRevision = allocateNextServerRevision(next, input.serverId); // 严格单调递增代数
+      updatedServer = {
+        ...next.servers[idx]!, // 100% 保留原有 args/cwd/env/envSecretRefs/headers/headerSecretRefs/source 等全部字段
+        enabled: input.enabled,
+        configRevision: nextRevision,
+      };
+      next.servers[idx] = updatedServer;
+      return next;
+    });
+
+    if (!updatedServer) { // 未找到目标上游返回结构化错误
+      return { ok: false as const, code: "SERVER_NOT_FOUND", message: `未找到 MCP 上游 '${input.serverId}'` };
+    }
+
+    await pool.invalidateServer(input.serverId, { clearCache: true, resetReconnectCount: true }); // 停用或重新启用均先淘汰旧连接、旧进程树与旧缓存
+    if ((updatedServer as McpStoredServer).enabled) { // 重新启用后立即有界拉取新版本工具列表
+      await pool.ensureConnectedAndSynced(updatedServer as McpStoredServer, { forceRefreshTools: true }).catch(() => undefined);
+    }
+    await hub.notifyToolsListChanged(); // 通知活跃下游客户端同步最新工具列表
+    ctx.emitEvent("mcp_changed", `set_server_enabled:${input.serverId}:${input.enabled ? "on" : "off"}:rev=${nextRevision}`);
+
+    return {
+      ok: true as const,
+      serverId: input.serverId,
+      enabled: input.enabled,
+      configRevision: nextRevision,
+    };
+  });
+
+  // 3. pcc.mcp.delete_server：删除上游（跨删除持久化递增代数、立刻关闭旧连接、清缓存、清理对应 Vault 凭据并推送 list_changed，修复 S09）
   ctx.server.handle(mcpDeleteServerRpc, async (input) => {
     const current = normalizeMcpStoredConfig(ctx.config.read<unknown>("mcp"));
     const target = current.servers.find((s) => s.serverId === input.serverId);
     if (!target) {
       return { ok: false as const, code: "SERVER_NOT_FOUND", message: `未找到 MCP 上游 '${input.serverId}'` };
     }
-    const deletedRevision = target.configRevision + 1; // 递增修订号以便回报审计
+    let deletedRevision = target.configRevision + 1; // 递增修订号并持久化跨删除高水位
 
     await ctx.config.update<unknown>("mcp", (prevRaw) => {
       const next = normalizeMcpStoredConfig(prevRaw);
+      deletedRevision = allocateNextServerRevision(next, input.serverId); // 持久化跨删除代数高水位，确保后续同名重建 revision 严格更高（修复 S09）
       next.servers = next.servers.filter((s) => s.serverId !== input.serverId);
       for (const ep of Object.values(next.endpoints)) {
         delete ep.servers[input.serverId]; // 同步移除各端点下残留策略
@@ -236,7 +276,7 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       const next = normalizeMcpStoredConfig(prevRaw);
       const idx = next.servers.findIndex((s) => s.serverId === input.serverId);
       if (idx >= 0) {
-        nextRevision = next.servers[idx].configRevision + 1;
+        nextRevision = allocateNextServerRevision(next, input.serverId); // 同步推进跨删除单调高水位（修复 S09）
         next.servers[idx] = { ...next.servers[idx], configRevision: nextRevision };
         updatedServer = next.servers[idx];
       }
@@ -365,9 +405,9 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       for (const overwrittenId of result.overwrittenServerIds) {
         await pool.invalidateServer(overwrittenId, { clearCache: true, resetReconnectCount: true });
       }
-      if (result.imported.length > 0) {
-        await hub.notifyToolsListChanged(); // 通知活跃客户端刷新
-        ctx.emitEvent("mcp_changed", `import_magpie:imported=${result.imported.length}:skipped=${result.skipped.length}`);
+      if (result.imported.length > 0) { // 导入或覆盖落盘后保持旧缓存清零，由首次 tools/list 或 find_tools 按当前 revision 有界按需加载（兼顾 TC-019 与 S08）
+        await hub.notifyToolsListChanged(); // 通知活跃客户端发起发现，触发按需有界同步（修复 S08）
+        ctx.emitEvent("mcp_changed", `import_magpie:imported=${result.imported.length}:skipped=${result.skipped.length}`); // 广播管理面配置变更事件
       }
 
       return {

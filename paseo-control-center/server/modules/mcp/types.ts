@@ -44,6 +44,7 @@ export interface McpStoredEndpoint { // 存入 ConfigStore("mcp").endpoints[agen
 export interface McpStoredConfig { // ConfigStore "mcp" 分区完整持久化结构
   servers: McpStoredServer[]; // 上游服务清单（同时供 T0 ConfigStore.getEnabledMcpUpstreams 读取）
   endpoints: Record<string, McpStoredEndpoint>; // 已注册端点策略映射（未注册 agentId 一律 HTTP 404）
+  serverRevisions?: Record<string, number>; // 按 serverId 跨删除持久化的单调最高代数表（防止删除后同名重建撞旧 fetchRevision，修复 S09）
 }
 
 export interface McpCachedServerEntry { // mcp-cache.json 单上游缓存记录（零秘钥）
@@ -158,7 +159,33 @@ export function normalizeMcpStoredConfig(raw: unknown): McpStoredConfig { // 将
     }
   }
 
-  return { servers, endpoints }; // 返回完整规整后的配置对象
+  const serverRevisions: Record<string, number> = {}; // 规整跨删除单调代数高水位映射（修复 S09）
+  if (obj.serverRevisions && typeof obj.serverRevisions === "object" && !Array.isArray(obj.serverRevisions)) {
+    for (const [sid, rev] of Object.entries(obj.serverRevisions as Record<string, unknown>)) {
+      if (sid.trim() && typeof rev === "number" && Number.isInteger(rev) && rev >= 0) {
+        serverRevisions[sid.trim()] = rev; // 保留历史最高代数
+      }
+    }
+  }
+  for (const s of servers) { // 确保高水位不低于现存上游记录的 configRevision
+    const cur = serverRevisions[s.serverId] ?? 0;
+    if (s.configRevision > cur) {
+      serverRevisions[s.serverId] = s.configRevision;
+    }
+  }
+
+  return { servers, endpoints, serverRevisions }; // 返回完整规整后的配置对象
+}
+
+export function allocateNextServerRevision(cfg: McpStoredConfig, serverId: string): number { // 为指定 serverId 分配跨删除严格单调递增的新 configRevision（修复 S09）
+  const liveRev = cfg.servers.find((s) => s.serverId === serverId)?.configRevision ?? 0; // 当前活跃记录代数
+  const historyRev = cfg.serverRevisions?.[serverId] ?? 0; // 跨删除持久化的历史高水位代数
+  const nextRev = Math.max(liveRev, historyRev) + 1; // 严格递增 1，杜绝同名重建撞旧 fetchRevision
+  cfg.serverRevisions = {
+    ...(cfg.serverRevisions ?? {}),
+    [serverId]: nextRev,
+  }; // 回写持久化高水位
+  return nextRev; // 返回新分配的单调代数
 }
 
 export function buildQualifiedToolName(serverId: string, toolName: string): string { // 统一构造 <serverId>__<toolName> 聚合工具名

@@ -47,7 +47,7 @@ export interface ControlCenterServerOverrides extends AtomicFsOptions { // 测�
   initialPort?: number; // 显式覆盖初始监听端口（如 3461 或动态 0）
   bindHost?: string; // 仅用于负面测试验证非回环绑定拒绝（默认 127.0.0.1）
   autoStartHttp?: boolean; // 是否在启动阶段自动监听本地 HTTP 数据面（默认 true）
-  hasGatewayTokenEnv?: () => boolean; // 自定义检测网关 Token 环境变量是否存在
+  hasGatewayTokenEnv?: (expectedGatewayToken?: string) => boolean; // 自定义检测网关 Token 环境变量是否与当前 Vault 一致（修复 S04）
   modules?: readonly ServerModuleRegistrar[]; // 可选覆盖挂载模块列表
 }
 
@@ -176,13 +176,19 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     adapters,
     getActivePort: () => httpServer.getActivePort(), // 实时查询本地数据面是否就绪
     hasGatewayTokenEnv:
-      overrides.hasGatewayTokenEnv ?? (() => Boolean(paths.getEnv()[GATEWAY_TOKEN_ENV_VAR]?.trim())), // 从可注入环境检测网关 Token 环境变量
+      overrides.hasGatewayTokenEnv ??
+      ((expectedGatewayToken?: string) => { // 仅当环境变量存在且严格等于当前 Vault 网关 Token 时才启用 env 引用模式（修复 S04）
+        const envToken = paths.getEnv()[GATEWAY_TOKEN_ENV_VAR]?.trim(); // 读取注入环境中的网关 Token 值
+        if (!envToken) return false; // 环境变量为空时禁止使用 env 引用
+        return Boolean(expectedGatewayToken) && envToken === expectedGatewayToken; // 与当前 Vault 网关 Token 严格相等才放行 env 引用
+      }),
     onTxUpdated: (entry) => { // 事务状态变更时广播脱敏事件
       emitEvent("tx_updated", `${entry.kind}:${entry.targetId}:${entry.state}`); // 仅发状态摘要不带文件内容
     },
     ...fsOptions,
   });
 
+  let readyPromise: Promise<void> = Promise.resolve(); // 提前声明启动引导屏障引用，供 ctx.waitForReady() 与同步注册的 addHook 共享（修复 S13）
   const ctx: ModuleContext = { // 组装冻结给 M1–M4 的只读 ModuleContext
     server,
     paths,
@@ -199,6 +205,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     fsOptions,
     getRuntimeStatus: getStatus,
     emitEvent,
+    waitForReady: () => readyPromise, // 暴露启动异步水合屏障，防止 contribute 同步注册的 Hook 在配置就绪前丢弃首事件（修复 S13）
   };
 
   const settingsHandle = server.registerSettings(controlCenterSettings); // 注册 Host 级轻量三字段设置
@@ -366,7 +373,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
   }
 
   // ==================== 启动阶段只读引导（严格 0 磁盘写入） ====================
-  const readyPromise = (async () => { // 启动时只读加载配置与凭据，按需拉起回环数据面
+  readyPromise = (async () => { // 启动时只读加载配置与凭据，按需拉起回环数据面（绑定到前置声明供 addHook 等待，修复 S13）
     await Promise.all(modulePromises); // 等待全部模块完成路由与 RPC 挂载
     await config.load(); // 只读加载 config.json（文件不存在零写盘）
     const vaultRes = await secrets.reload(); // 只读加载 secrets.json（仅已存在且权限过宽时收紧）

@@ -1,5 +1,5 @@
 import { z } from "zod"; // 引入 Zod 定义前后端共享数据结构与校验 Schema
-import type { ComponentType } from "react"; // 引入 React 组件类型供 ClientTabDefinition 复用
+// 改动原因：移除 shared/types.ts 对 client-only 模块 react 的 import type，改用结构化函数组件签名；业务背景：Paseo 0.18.1 插件打包器禁止 shared bundle 导入 react；影响范围：paseo-control-center/shared/types.ts
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入 Paseo 主题类型定义客户端 Tab 属性
 
 // 改动原因：冻结 T0 全局共享领域类型与 Zod Schema；业务背景：供 T0 Core 与 M1–M4 零冲突复用；影响范围：shared/、server/、client/、tests/
@@ -188,5 +188,6 @@ export interface ClientTabDefinition { // 4 个前端 Tab 模块统一导出契�
   id: TabId; // Tab 唯一标识
   title: string; // Tab 展示标题
   icon: "KeyRound" | "Plug" | "Sparkles" | "Webhook"; // 严格 PascalCase Lucide 图标名
-  Component: ComponentType<ClientTabProps>; // Tab 主视图组件
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- 避免在 shared bundle 引入 client-only 的 react 类型，同时保持与 React 函数组件及 JSX 渲染完全兼容
+  Component: (props: ClientTabProps) => any; // Tab 主视图组件（零 react 依赖以兼容 Paseo shared bundle 校验）
 }

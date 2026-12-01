@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"; // 引入 React 状态与生命周期钩子
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态、引用与生命周期钩子
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native"; // 引入纯 React Native 交互与输入组件（严禁 DOM 标签）
 import { useRpc, useSubscription } from "@getpaseo/plugin/client"; // 引入 Paseo 客户端 RPC 与事件订阅钩子
 import { Icon, useToast } from "@getpaseo/plugin/client/ui"; // 引入 Paseo Lucide 图标与吐司提示
@@ -11,42 +11,22 @@ import {
   mcpListRpc,
   mcpRestartServerRpc,
   mcpSetEndpointModeRpc,
+  mcpSetServerEnabledRpc,
   mcpSetToolPolicyRpc,
   mcpUpsertServerRpc,
-} from "../../../shared/rpc"; // 引入 T0 冻结的 8 条 MCP RPC 与事件流契约
+} from "../../../shared/rpc"; // 引入全部 MCP RPC（含仅切启停的 set_server_enabled，修复 S01）与事件流契约
 import type { ClientTabProps } from "../../../shared/types"; // 引入 T0 冻结的 Tab 属性契约
 import { MagpieImportModal, type MagpiePreviewStateView } from "./MagpieImportModal"; // 引入 Magpie 只读预览确认弹窗
+import {
+  createInitialMcpTabState,
+  makeMcpPolicyDraftKey,
+  mountMcpTabController,
+  type McpServerItemView,
+  type McpTabState,
+  type McpTabStateController,
+} from "./mcp-tab-state"; // 引入带 operationId 守卫、草稿保护、串行保存锁与 effect 生命周期挂载的纯状态控制器（修复 E01 / R2-01）
 
 // 改动原因：实现 M2 MCP Hub 纯 React Native 主 Tab 面板 McpTab；业务背景：提供上游状态监测与行内故障重启、多端点暴露模式与字节预算徽标、工具级细粒度权限策略管理及 Magpie 24 MCP 只读导入闭环（REQ-007..009/AC-009..012/TC-016..020/TC-025）；影响范围：client/tabs/mcp/
-
-interface McpServerItemView { // 服务端 pcc.mcp.list 返回的单条上游视图
-  readonly serverId: string; // 上游唯一 ID
-  readonly name: string; // 展示名称
-  readonly transport: "stdio" | "http" | "sse"; // 传输类型
-  readonly enabled: boolean; // 全局启停态
-  readonly url?: string; // HTTP/SSE URL
-  readonly command?: string; // stdio 命令
-  readonly status: "ready" | "connecting" | "degraded" | "offline" | "disabled"; // 运行态状态
-  readonly configRevision: number; // 当前配置修订号
-  readonly toolCount: number; // 缓存工具数
-  readonly dependsOnMagpie: boolean; // 是否依赖 Magpie 3425
-  readonly lastError: string | null; // 脱敏后的最近故障摘要
-}
-
-interface McpEndpointPolicyView { // 端点对单上游的细粒度授权策略视图
-  readonly serverId: string; // 上游 ID
-  readonly enabled: boolean; // 在当前端点是否启用
-  readonly disabledTools: readonly string[]; // 当前端点细粒度禁用工具名清单
-}
-
-interface McpEndpointItemView { // 服务端返回的按端点隔离视图
-  readonly agentId: string; // 端点名称
-  readonly mode: "transparent" | "meta-tool"; // 当前暴露模式
-  readonly toolCount: number; // 暴露工具数量
-  readonly utf8Bytes: number; // 精确 UTF-8 字节开销
-  readonly overBudget: boolean; // 是否超当前模式预算阈值
-  readonly serverPolicies: readonly McpEndpointPolicyView[]; // 该端点对所有上游的策略列表
-}
 
 const styles = StyleSheet.create({ // 纯 React Native 样式表（零 DOM CSS）
   root: { // Tab 根容器
@@ -169,6 +149,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
   const toast = useToast(); // 宿主吐司提示工具
   const fetchMcpList = useRpc(mcpListRpc); // 查询上游与端点列表 RPC
   const upsertServer = useRpc(mcpUpsertServerRpc); // 新增或更新上游 RPC
+  const setServerEnabled = useRpc(mcpSetServerEnabledRpc); // 仅切换单上游全局启停态 RPC（保留原字段与 Vault 引用，修复 S01）
   const deleteServer = useRpc(mcpDeleteServerRpc); // 删除上游 RPC
   const restartServer = useRpc(mcpRestartServerRpc); // 重启故障上游 RPC
   const setEndpointMode = useRpc(mcpSetEndpointModeRpc); // 切换端点模式 RPC
@@ -176,12 +157,18 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
   const previewMagpie = useRpc(mcpImportMagpiePreviewRpc); // 只读预览 Magpie 导入 RPC
   const applyMagpie = useRpc(mcpImportMagpieApplyRpc); // 应用 Magpie 导入 RPC
 
-  const [servers, setServers] = useState<McpServerItemView[]>([]); // 上游服务清单
-  const [endpoints, setEndpoints] = useState<McpEndpointItemView[]>([]); // 端点视图清单
-  const [selectedAgentId, setSelectedAgentId] = useState<string>("agy"); // 当前查看的受管端点（默认 agy）
-  const [loading, setLoading] = useState(false); // 列表拉取状态
+  const unmountedRef = useRef(false); // 组件卸载守卫（阻止卸载后异步回包写 React 状态，修复 E01）
+  const fetchMcpListRef = useRef(fetchMcpList); // 保存最新 fetchMcpList 引用供纯控制器调用
+  fetchMcpListRef.current = fetchMcpList; // 同步最新引用
+  const setToolPolicyRef = useRef(setToolPolicy); // 保存最新 setToolPolicy 引用供纯控制器调用
+  setToolPolicyRef.current = setToolPolicy; // 同步最新引用
+  const toastRef = useRef(toast); // 保存最新 toast 引用供错误提示回调调用
+  toastRef.current = toast; // 同步最新引用
+
+  const controllerRef = useRef<McpTabStateController | null>(null); // 持有当前活跃 effect 创建的控制器引用（修复 R2-01）
+  const [tabState, setTabState] = useState<McpTabState>(() => createInitialMcpTabState()); // 初始空视图状态，由每次 effect setup 挂载的新控制器驱动（修复 R2-01）
+  const { servers, endpoints, selectedAgentId, loading, savingPolicy, disabledInputs } = tabState; // 解构列表、端点、加载态与草稿状态
   const [restartingId, setRestartingId] = useState<string | null>(null); // 正在重启的上游 ID
-  const [disabledInputs, setDisabledInputs] = useState<Record<string, string>>({}); // 细粒度禁用工具名编辑框缓存
 
   // 新增上游轻量表单状态
   const [showAddForm, setShowAddForm] = useState(false); // 是否展开新增上游表单
@@ -198,31 +185,39 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
   const [magpiePreview, setMagpiePreview] = useState<MagpiePreviewStateView | null>(null); // 预览结果
   const [magpieStrategy, setMagpieStrategy] = useState<"skip" | "overwrite">("skip"); // 冲突处置策略（默认 skip）
   const [magpieError, setMagpieError] = useState<string | null>(null); // 弹窗错误文本
+  const magpieOpRef = useRef(0); // Magpie 预览弹窗操作序号守卫，防慢预览覆盖关闭态或新预览
 
-  const loadList = useCallback(async () => { // 只读刷新上游状态与各端点预算
-    setLoading(true); // 标记刷新中
-    try {
-      const res = await fetchMcpList({}); // 调用 pcc.mcp.list
-      setServers(res.servers); // 更新上游列表
-      setEndpoints(res.endpoints); // 更新端点列表
-      setSelectedAgentId((prev) => { // 保持当前选中端点或回退首个有效端点
-        if (res.endpoints.some((ep) => ep.agentId === prev)) return prev;
-        return res.endpoints[0]?.agentId ?? "agy";
-      });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "加载 MCP Hub 列表失败"); // 展示错误提示
-    } finally {
-      setLoading(false); // 结束刷新状态
-    }
-  }, [fetchMcpList, toast]);
+  const loadList = useCallback(async () => { // 只读刷新上游状态与各端点预算（经纯控制器按 operationId 丢弃过期回包，修复 E01）
+    await controllerRef.current?.refresh(); // 委托控制器执行带序号守卫的刷新
+  }, []);
 
-  useEffect(() => { // 挂载时触发初始加载
-    void loadList(); // 读取只读视图
-  }, [loadList]);
+  useEffect(() => { // 每次 effect setup 新建并发布独立控制器，cleanup 仅销毁本次实例，兼容 StrictMode 重连（修复 E01 / R2-01）
+    unmountedRef.current = false; // 标记当前已挂载
+    const mounted = mountMcpTabController(
+      controllerRef,
+      {
+        fetchList: () => fetchMcpListRef.current({}), // 调用 pcc.mcp.list 拉取最新视图
+        setToolPolicy: (input) => setToolPolicyRef.current(input), // 调用 pcc.mcp.set_tool_policy 保存策略
+        onRefreshError: (err) => { // 仅在最新刷新失败时弹出错误吐司
+          toastRef.current.error(err instanceof Error ? err.message : "加载 MCP Hub 列表失败");
+        },
+      },
+      (next) => { // 监听本次控制器状态推送
+        if (!unmountedRef.current) { // 卸载后严禁写 React 状态
+          setTabState(next);
+        }
+      },
+    );
+    void mounted.initialRefresh; // 忽略未处理 Promise 告警（错误由 onRefreshError 兜底）
+    return () => { // 卸载或重连前仅退订并销毁本次 effect 创建的控制器
+      unmountedRef.current = true; // 置卸载守卫
+      mounted.cleanup(); // 退订并销毁本次控制器实例
+    };
+  }, []);
 
   useSubscription(eventsStreamSubscription, {}, (event) => { // 监听后端 mcp_changed / runtime 变更事件即时刷新
     if (event.kind === "mcp_changed" || event.kind === "runtime_changed") {
-      void loadList(); // 收到变更后同步视图
+      void loadList(); // 收到变更后同步视图（并发回包由 operationId 守卫有序收敛）
     }
   });
 
@@ -230,20 +225,12 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
     return endpoints.find((ep) => ep.agentId === selectedAgentId) ?? endpoints[0] ?? null;
   }, [endpoints, selectedAgentId]);
 
-  useEffect(() => { // 当切换端点或列表刷新时同步禁用工具编辑草稿
-    if (!activeEndpoint) return;
-    const nextDrafts: Record<string, string> = {};
-    for (const pol of activeEndpoint.serverPolicies) {
-      nextDrafts[`${activeEndpoint.agentId}:${pol.serverId}`] = pol.disabledTools.join(", ");
-    }
-    setDisabledInputs(nextDrafts); // 更新草稿映射
-  }, [activeEndpoint]);
-
   const handleRestartServer = useCallback( // 执行单上游行内重启并刷新运行态
     async (serverId: string) => {
       setRestartingId(serverId); // 锁定当前行重启状态
       try {
         const res = await restartServer({ serverId }); // 调用 pcc.mcp.restart_server
+        if (unmountedRef.current) return; // 卸载后不更新状态或弹吐司
         if (res.ok) {
           toast.show(`已重启上游 ${serverId}（rev ${res.configRevision}）`, { variant: "success" }); // 成功提示
         } else {
@@ -251,9 +238,13 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
         }
         await loadList(); // 立即拉取最新健康状态
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "重启上游失败"); // 异常提示
+        if (!unmountedRef.current) {
+          toast.error(err instanceof Error ? err.message : "重启上游失败"); // 异常提示
+        }
       } finally {
-        setRestartingId(null); // 解除按钮锁定
+        if (!unmountedRef.current) {
+          setRestartingId(null); // 解除按钮锁定
+        }
       }
     },
     [loadList, restartServer, toast],
@@ -263,6 +254,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
     async (serverId: string) => {
       try {
         const res = await deleteServer({ serverId }); // 调用 pcc.mcp.delete_server
+        if (unmountedRef.current) return; // 卸载后中止写回
         if (res.ok) {
           toast.show(`已删除上游 ${serverId}`, { variant: "success" }); // 成功反馈
           await loadList(); // 刷新列表
@@ -271,34 +263,36 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
           toast.error(`[${res.code}] ${res.message}`); // 错误提示
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "删除上游失败"); // 异常提示
+        if (!unmountedRef.current) {
+          toast.error(err instanceof Error ? err.message : "删除上游失败"); // 异常提示
+        }
       }
     },
     [deleteServer, loadList, onRefreshRuntime, toast],
   );
 
-  const handleToggleGlobalEnabled = useCallback( // 切换单上游全局启停开关
+  const handleToggleGlobalEnabled = useCallback( // 切换单上游全局启停开关（调用专用 set_server_enabled，完整保留 args/cwd/env/headers 与 Vault 引用，修复 S01）
     async (server: McpServerItemView) => {
+      const nextEnabled = !server.enabled; // 目标启停状态
       try {
-        const res = await upsertServer({
+        const res = await setServerEnabled({ // 严禁拿脱敏列表摘要调用 upsert_server，防止覆盖丢失私有字段与凭据引用
           serverId: server.serverId,
-          name: server.name,
-          transport: server.transport,
-          enabled: !server.enabled,
-          ...(server.url !== undefined ? { url: server.url } : {}),
-          ...(server.command !== undefined ? { command: server.command } : {}),
+          enabled: nextEnabled,
         });
+        if (unmountedRef.current) return; // 卸载后中止写回
         if (res.ok) {
-          toast.show(`${server.serverId} 已${!server.enabled ? "启用" : "停用"}（rev ${res.configRevision}）`, { variant: "success" });
-          await loadList(); // 刷新状态
+          toast.show(`${server.serverId} 已${nextEnabled ? "启用" : "停用"}（rev ${res.configRevision}）`, { variant: "success" }); // 反馈新版本
+          await loadList(); // 刷新运行态
         } else {
           toast.error(`[${res.code}] ${res.message}`); // 错误提示
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "更新上游启停态失败");
+        if (!unmountedRef.current) {
+          toast.error(err instanceof Error ? err.message : "更新上游启停态失败"); // 异常提示
+        }
       }
     },
-    [loadList, toast, upsertServer],
+    [loadList, setServerEnabled, toast],
   );
 
   const handleSaveNewServer = useCallback(async () => { // 提交新增/更新上游表单
@@ -319,6 +313,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
         enabled: true,
         ...(formTransport === "stdio" ? { command: endpointVal, ...(args ? { args } : {}) } : { url: endpointVal }),
       });
+      if (unmountedRef.current) return; // 卸载后中止写回
       if (res.ok) {
         toast.show(`已保存上游 ${res.serverId}（rev ${res.configRevision}）`, { variant: "success" });
         setShowAddForm(false); // 收起表单
@@ -331,9 +326,13 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
         toast.error(`[${res.code}] ${res.message}`); // 显示拒绝原因
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存上游失败");
+      if (!unmountedRef.current) {
+        toast.error(err instanceof Error ? err.message : "保存上游失败");
+      }
     } finally {
-      setSavingServer(false); // 释放锁
+      if (!unmountedRef.current) {
+        setSavingServer(false); // 释放锁
+      }
     }
   }, [formArgsText, formEndpointVal, formName, formServerId, formTransport, loadList, toast, upsertServer]);
 
@@ -341,6 +340,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
     async (agentId: string, mode: "transparent" | "meta-tool") => {
       try {
         const res = await setEndpointMode({ agentId, mode }); // 调用 pcc.mcp.set_endpoint_mode
+        if (unmountedRef.current) return; // 卸载后中止写回
         if (res.ok) {
           toast.show(`端点 ${agentId} 已切换至 ${mode}（${res.utf8Bytes} B）`, { variant: "success" });
           await loadList(); // 刷新最新预算与状态
@@ -348,34 +348,40 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
           toast.error(`[${res.code}] ${res.message}`);
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "切换暴露模式失败");
+        if (!unmountedRef.current) {
+          toast.error(err instanceof Error ? err.message : "切换暴露模式失败");
+        }
       }
     },
     [loadList, setEndpointMode, toast],
   );
 
-  const handleSaveToolPolicy = useCallback( // 保存单端点对某上游的分配启停与细粒度禁用工具名单
+  const handleSaveToolPolicy = useCallback( // 通过纯控制器串行队列保存单端点策略，防止并发保存与旧刷新覆盖（修复 E01）
     async (agentId: string, serverId: string, enabled: boolean, disabledRawText: string) => {
-      const disabledTools = disabledRawText
-        .split(",")
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0); // 解析逗号分隔工具名
       try {
-        const res = await setToolPolicy({ agentId, serverId, enabled, disabledTools }); // 调用 pcc.mcp.set_tool_policy
+        const res = await controllerRef.current?.saveToolPolicy({ // 进入串行互斥队列提交 pcc.mcp.set_tool_policy
+          agentId,
+          serverId,
+          enabled,
+          disabledRawText,
+        });
+        if (!res || unmountedRef.current) return; // 已卸载时跳过提示
         if (res.ok) {
-          toast.show(`已更新 ${agentId}/${serverId} 策略（${res.utf8Bytes} B）`, { variant: "success" });
-          await loadList(); // 同步预算与策略视图
+          toast.show(`已更新 ${agentId}/${serverId} 策略（${res.utf8Bytes} B）`, { variant: "success" }); // 成功提示
         } else {
-          toast.error(`[${res.code}] ${res.message}`);
+          toast.error(`[${res.code}] ${res.message}`); // 错误提示
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "更新工具策略失败");
+        if (!unmountedRef.current) {
+          toast.error(err instanceof Error ? err.message : "更新工具策略失败"); // 异常提示
+        }
       }
     },
-    [loadList, setToolPolicy, toast],
+    [toast],
   );
 
   const handleOpenMagpieModal = useCallback(async () => { // 打开 Magpie 只读预览弹窗并触发零写入扫描
+    const opId = (magpieOpRef.current += 1); // 递增弹窗操作序号防止旧预览回包覆盖
     setMagpieModalOpen(true); // 打开弹窗
     setMagpieLoading(true); // 标记加载中
     setMagpiePreview(null); // 清空旧预览
@@ -383,6 +389,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
     setMagpieStrategy("skip"); // 每次打开默认回到安全的 skip 策略
     try {
       const res = await previewMagpie({}); // 调用 pcc.mcp.import_magpie_preview
+      if (unmountedRef.current || opId !== magpieOpRef.current) return; // 校验卸载与最新弹窗序号
       if (res.ok) {
         setMagpiePreview({
           totalCount: res.totalCount,
@@ -393,17 +400,23 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
         setMagpieError(`[${res.code}] ${res.message}`); // 显示预览失败原因
       }
     } catch (err) {
-      setMagpieError(err instanceof Error ? err.message : "预览 Magpie 配置失败");
+      if (!unmountedRef.current && opId === magpieOpRef.current) {
+        setMagpieError(err instanceof Error ? err.message : "预览 Magpie 配置失败");
+      }
     } finally {
-      setMagpieLoading(false); // 结束加载
+      if (!unmountedRef.current && opId === magpieOpRef.current) {
+        setMagpieLoading(false); // 结束加载
+      }
     }
   }, [previewMagpie]);
 
   const handleConfirmMagpieImport = useCallback(async () => { // 确认执行 Magpie 导入并刷新视图
+    const opId = (magpieOpRef.current += 1); // 递增弹窗操作序号
     setMagpieLoading(true); // 锁定提交按钮
     setMagpieError(null); // 清除旧错误
     try {
       const res = await applyMagpie({ conflictStrategy: magpieStrategy }); // 调用 pcc.mcp.import_magpie_apply
+      if (unmountedRef.current || opId !== magpieOpRef.current) return; // 校验卸载与操作序号
       if (res.ok) {
         toast.show(
           `Magpie 导入完成：成功 ${res.imported.length}、跳过 ${res.skipped.length}、坏项 ${res.invalid.length}`,
@@ -417,9 +430,13 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
         setMagpieError(`[${res.code}] ${res.message}`); // 显示应用错误
       }
     } catch (err) {
-      setMagpieError(err instanceof Error ? err.message : "执行 Magpie 导入失败");
+      if (!unmountedRef.current && opId === magpieOpRef.current) {
+        setMagpieError(err instanceof Error ? err.message : "执行 Magpie 导入失败");
+      }
     } finally {
-      setMagpieLoading(false); // 解除锁定
+      if (!unmountedRef.current && opId === magpieOpRef.current) {
+        setMagpieLoading(false); // 解除锁定
+      }
     }
   }, [applyMagpie, loadList, magpieStrategy, onRefreshRuntime, toast]);
 
@@ -589,7 +606,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
                 testID={`pcc-mcp-endpoint-${ep.agentId}`} // 端点切换测试标识
                 accessibilityRole="tab" // Tab 语义
                 accessibilityState={{ selected }} // 选中态
-                onPress={() => setSelectedAgentId(ep.agentId)} // 切换当前查看端点
+                onPress={() => controllerRef.current?.setSelectedAgentId(ep.agentId)} // 经状态控制器切换当前查看端点并保留脏草稿
                 style={[
                   styles.button,
                   {
@@ -676,7 +693,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
               端点 /{activeEndpoint.agentId} 授权策略（修改即时生效并推送 notifications/tools/list_changed）：
             </Text>
             {activeEndpoint.serverPolicies.map((pol) => { // 逐上游渲染分配开关与禁用工具列表
-              const draftKey = `${activeEndpoint.agentId}:${pol.serverId}`; // 输入草稿键
+              const draftKey = makeMcpPolicyDraftKey(activeEndpoint.agentId, pol.serverId); // 输入草稿键
               const draftVal = disabledInputs[draftKey] ?? pol.disabledTools.join(", "); // 当前禁用工具串
               return (
                 <View
@@ -690,6 +707,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
                       testID={`pcc-mcp-policy-toggle-${activeEndpoint.agentId}-${pol.serverId}`} // 分配开关标识
                       accessibilityRole="switch" // 开关语义
                       accessibilityState={{ checked: pol.enabled }} // 启用态
+                      disabled={savingPolicy} // 串行保存中避免连点交错
                       onPress={() => {
                         void handleSaveToolPolicy(activeEndpoint.agentId, pol.serverId, !pol.enabled, draftVal); // 立即翻转启停
                       }}
@@ -711,7 +729,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
                     <TextInput // 细粒度禁用工具名输入框（逗号分隔）
                       testID={`pcc-mcp-disabled-tools-input-${activeEndpoint.agentId}-${pol.serverId}`} // 输入框标识
                       value={draftVal} // 绑定草稿值
-                      onChangeText={(text) => setDisabledInputs((prev) => ({ ...prev, [draftKey]: text }))} // 更新草稿
+                      onChangeText={(text) => controllerRef.current?.editDisabledToolsDraft(activeEndpoint.agentId, pol.serverId, text)} // 标记编辑态草稿防后台刷新覆盖（修复 E01）
                       placeholder="禁用工具名（逗号分隔，如 echo, danger_op）" // 占位文案
                       placeholderTextColor={theme.colors.foregroundMuted} // 占位色
                       style={[styles.input, { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 }]}
@@ -719,12 +737,13 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
                     <Pressable // 保存细粒度禁用策略按钮
                       testID={`pcc-mcp-policy-save-${activeEndpoint.agentId}-${pol.serverId}`} // 保存策略按钮标识
                       accessibilityRole="button" // 按钮语义
+                      disabled={savingPolicy} // 串行保存中锁定
                       onPress={() => {
                         void handleSaveToolPolicy(activeEndpoint.agentId, pol.serverId, pol.enabled, draftVal); // 提交 pcc.mcp.set_tool_policy
                       }}
                       style={[styles.button, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}
                     >
-                      <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>应用工具策略</Text>
+                      <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>{savingPolicy ? "保存中..." : "应用工具策略"}</Text>
                     </Pressable>
                   </View>
                 </View>
@@ -864,6 +883,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
           void handleConfirmMagpieImport(); // 确认应用导入
         }}
         onClose={() => {
+          magpieOpRef.current += 1; // 推进弹窗序号使关闭前在途预览回包失活
           setMagpieModalOpen(false); // 关闭弹窗（取消 0 写入）
           setMagpiePreview(null); // 清空预览
           setMagpieError(null); // 清空错误

@@ -551,4 +551,93 @@ describe("M3 Skills 治理：5-CLI 软链矩阵、冲突零覆写保护与 SKILL
       await sandbox.cleanup(); // 清理沙箱并断言根外哨兵 0 字节变动
     }
   });
+
+  it("CR-S14：严格递归校验未知嵌套 YAML（未闭合流集合/引号/缩进/重复键/非字符串必填字段）拒写且原文件零变动", async () => {
+    const sandbox = await createTestSandbox({ runId: "cr-s14-yaml" }); // 初始化独立隔离沙箱
+    try {
+      const seeded = await seedData009Authority(sandbox); // 预置权威源 DATA-009
+      const server = sandbox.createServer({ autoStartHttp: false }); // 创建服务端运行时
+      await server.readyPromise; // 等待挂载就绪
+
+      const origSha = sha256Buffer(await fs.readFile(seeded.qaS1SkillMd)); // 记录原 SKILL.md SHA-256
+
+      // 构造 6 类嵌套/类型非法 YAML 载荷，全部必须返回 INVALID_FRONT_MATTER 且原文件 0 字节变动
+      const invalidCases: Array<{ label: string; body: string }> = [
+        {
+          label: "嵌套未知字段含未闭合流数组",
+          body: "---\nname: qa-s1\ndescription: ok\nmetadata:\n  broken: [a, b\n---\nbody\n",
+        },
+        {
+          label: "嵌套未知字段含未闭合流对象",
+          body: "---\nname: qa-s1\ndescription: ok\nmetadata:\n  nested:\n    obj: {k: 1\n---\nbody\n",
+        },
+        {
+          label: "嵌套序列项含未闭合双引号",
+          body: '---\nname: qa-s1\ndescription: ok\ntags:\n  - "unclosed-quote\n---\nbody\n',
+        },
+        {
+          label: "嵌套子树含同级重复键",
+          body: "---\nname: qa-s1\ndescription: ok\nmetadata:\n  owner: a\n  owner: b\n---\nbody\n",
+        },
+        {
+          label: "嵌套映射子树含非法裸文本行",
+          body: "---\nname: qa-s1\ndescription: ok\nmetadata:\n  owner: a\n  not-a-kv-or-seq\n---\nbody\n",
+        },
+        {
+          label: "嵌套未知字段含非法紧凑映射 label: one: two",
+          body: "---\nname: qa-s1\ndescription: ok\nmetadata:\n  label: one: two\n---\nbody\n",
+        },
+        {
+          label: "必填 name 为非字符串数值标量",
+          body: "---\nname: 12345\ndescription: ok\n---\nbody\n",
+        },
+        {
+          label: "必填 description 为布尔标量",
+          body: "---\nname: qa-s1\ndescription: true\n---\nbody\n",
+        },
+      ];
+
+      for (const tc of invalidCases) { // 逐项验证严拒与原哈希零变动
+        const res = await sandbox.host.invokeRpc<{ slug: string; body: string }, { ok: boolean; code?: string }>(
+          "pcc.skills.save_doc",
+          { slug: "qa-s1", body: tc.body },
+        );
+        assert.equal(res.ok, false, `CR-S14 [${tc.label}] 必须拒绝写入`);
+        assert.equal(res.code, "INVALID_FRONT_MATTER", `CR-S14 [${tc.label}] 必须返回 INVALID_FRONT_MATTER`);
+        assert.equal(
+          sha256Buffer(await fs.readFile(seeded.qaS1SkillMd)),
+          origSha,
+          `CR-S14 [${tc.label}] 拒写后原文件 SHA-256 必须 0 变动`,
+        );
+      }
+
+      // 正例：合法深层嵌套映射 + 闭合多行流数组 + 行内映射序列应正常通过，且再次仅编辑正文时 100% 字节保真
+      const validComplexFm = [
+        "name: qa-s1",
+        'description: "valid nested yaml"',
+        "metadata:",
+        "  inline_arr: [alpha, beta]",
+        "  nested_map:",
+        "    obj: {a: 1, b: [true, 'x']}",
+        "  rules:",
+        "    - id: r1",
+        "      enabled: true",
+      ].join("\n");
+      const saveValid = await sandbox.host.invokeRpc<{ slug: string; body: string }, { ok: boolean }>(
+        "pcc.skills.save_doc",
+        { slug: "qa-s1", body: `---\n${validComplexFm}\n---\ninitial-body\n` },
+      );
+      assert.equal(saveValid.ok, true, "CR-S14：合法复杂嵌套 YAML 必须允许保存");
+
+      const saveBodyOnly = await sandbox.host.invokeRpc<{ slug: string; body: string }, { ok: boolean }>(
+        "pcc.skills.save_doc",
+        { slug: "qa-s1", body: "updated-body-only\n" },
+      );
+      assert.equal(saveBodyOnly.ok, true, "CR-S14：仅改正文应成功");
+      const finalDisk = await fs.readFile(seeded.qaS1SkillMd, "utf8");
+      assert.equal(finalDisk, `---\n${validComplexFm}\n---\nupdated-body-only\n`, "CR-S14：原始 front matter 字节必须 100% 原样保留");
+    } finally {
+      await sandbox.cleanup(); // 清理沙箱并断言根外哨兵 0 字节变动
+    }
+  });
 });

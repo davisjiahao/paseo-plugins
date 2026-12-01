@@ -36,7 +36,7 @@ export interface TakeoverTransactionOptions extends AtomicFsOptions { // Takeove
   snapshots: SnapshotService; // 快照服务
   adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 6 目标适配器映射表
   getActivePort: () => number | null; // 动态查询当前活跃监听端口（null 表示网关未就绪）
-  hasGatewayTokenEnv?: () => boolean; // 检测进程环境是否已设 PASEO_CC_GATEWAY_TOKEN
+  hasGatewayTokenEnv?: (expectedGatewayToken?: string) => boolean; // 检测进程环境 PASEO_CC_GATEWAY_TOKEN 是否与当前 Vault Token 严格一致（修复 S04）
   onTxUpdated?: (entry: TxJournalEntry) => void; // 事务状态变更事件回调
 }
 
@@ -188,7 +188,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
   private readonly snapshots: SnapshotService; // 快照服务
   private readonly adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 6 目标适配器
   private readonly getActivePort: () => number | null; // 活跃端口回调
-  private readonly hasGatewayTokenEnv: () => boolean; // 环境变量检测回调
+  private readonly hasGatewayTokenEnv: (expectedGatewayToken?: string) => boolean; // 环境变量一致性检测回调（修复 S04）
   private readonly onTxUpdated?: (entry: TxJournalEntry) => void; // 变更事件回调
   private readonly fsOptions: AtomicFsOptions; // 文件系统接缝选项
 
@@ -204,7 +204,13 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     this.snapshots = options.snapshots; // 保存快照服务
     this.adapters = options.adapters; // 保存适配器表
     this.getActivePort = options.getActivePort; // 保存活跃端口回调
-    this.hasGatewayTokenEnv = options.hasGatewayTokenEnv ?? (() => Boolean(this.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR])); // 默认查注入环境变量
+    this.hasGatewayTokenEnv =
+      options.hasGatewayTokenEnv ??
+      ((expectedGatewayToken?: string) => { // 仅当 env[PASEO_CC_GATEWAY_TOKEN] 存在且严格等于当前 Vault Token 时启用 env 引用（修复 S04）
+        const envToken = this.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR]?.trim(); // 读取当前注入环境中的网关 Token
+        if (!envToken) return false; // 环境变量缺失或空白时回退局部 Token 交付
+        return Boolean(expectedGatewayToken) && envToken === expectedGatewayToken; // 严禁过期或不匹配 env 值冒充有效引用
+      });
     this.onTxUpdated = options.onTxUpdated; // 保存事件回调
     this.fsOptions = {
       writableRootGuard: options.writableRootGuard,
@@ -227,7 +233,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
       activePort,
       gatewayToken: tokenInfo.token,
       gatewayTokenEpoch: tokenInfo.epoch,
-      useEnvRef: this.hasGatewayTokenEnv(),
+      useEnvRef: Boolean(tokenInfo.token) && this.hasGatewayTokenEnv(tokenInfo.token), // 传入当前 Vault 网关 Token 做严格相等校验（修复 S04）
       envVarName: GATEWAY_TOKEN_ENV_VAR,
       redactor: this.redactor,
       opId,

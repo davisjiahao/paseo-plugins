@@ -14,10 +14,12 @@ import {
   collectAnchors,
   computeEffectiveFingerprint,
   readJsonObjectSafe,
+  resolveTokenFromConfigValue,
   writeManagedTargetFile,
   type ClientAdapter,
+  type EffectiveProbeDescriptor,
   type TakeoverWriteContext,
-} from "./types"; // 引入适配器通用基线
+} from "./types"; // 引入适配器通用基线（含凭据解析与探测描述符，服务 S04/S12）
 
 // 改动原因：实现 OpenCode (1.19.6) 单文件双维度适配器（~/.config/opencode/opencode.json）；业务背景：按 03 §2.5 写入 provider.pcc.options + 顶层/agents.*.model 与 mcp.pcc，优先使用 {env:PASEO_CC_GATEWAY_TOKEN} 语法（TC-001..002）；影响范围：server/core/adapters/
 
@@ -323,11 +325,13 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
   async verifyEffectiveConfig(
     dims: TakeoverDimension[],
     activePort: number,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    gatewayToken?: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回校验 OpenCode 双维配置及解析后凭据一致性（修复 S04）
     const filePath = this.paths.opencodeConfigPath();
     const readRes = await readJsonObjectSafe(filePath);
     if (readRes.kind !== "ok") return { ok: false, reason: "读回校验失败：OpenCode 配置不存在或语法损坏" };
     const data = readRes.data;
+    const envMap = this.paths.getEnv(); // 读取注入环境用于解析 {env:PASEO_CC_GATEWAY_TOKEN}
 
     if (dims.includes("providers")) {
       const providerMap = data.provider as Record<string, unknown> | undefined;
@@ -336,6 +340,10 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       const expectedBase = `http://127.0.0.1:${activePort}/v1`;
       if (!opts || opts.baseURL !== expectedBase || typeof opts.apiKey !== "string" || !opts.apiKey) {
         return { ok: false, reason: `读回校验失败：OpenCode provider.pcc.options 未生效指向 ${expectedBase}` };
+      }
+      const resolved = resolveTokenFromConfigValue(opts.apiKey, envMap); // 按 OpenCode {env:VAR} 或静态规则解析凭据（修复 S04）
+      if (gatewayToken && resolved?.token !== gatewayToken) { // 严禁过期/不匹配 env 引用通过读回
+        return { ok: false, reason: "读回校验失败：OpenCode provider.pcc.options.apiKey 解析结果与当前网关 Token 不匹配" };
       }
       if (typeof data.model !== "string" || !data.model.startsWith("pcc/")) {
         return { ok: false, reason: "读回校验失败：OpenCode 顶层 model 未切换至 pcc/..." };
@@ -355,6 +363,10 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       if (!pcc || pcc.enabled !== true || pcc.url !== expectedUrl || !auth.startsWith("Bearer ")) {
         return { ok: false, reason: `读回校验失败：OpenCode mcp.pcc 未启用或未指向 ${expectedUrl}` };
       }
+      const resolvedMcp = resolveTokenFromConfigValue(auth, envMap); // 按 OpenCode Bearer {env:VAR} 或静态规则解析 MCP 凭据（修复 S04）
+      if (gatewayToken && resolvedMcp?.token !== gatewayToken) { // 严禁不匹配凭据通过读回
+        return { ok: false, reason: "读回校验失败：OpenCode mcp.pcc.headers.Authorization 解析结果与当前网关 Token 不匹配" };
+      }
       if (mcpMap) {
         for (const [name, entry] of Object.entries(mcpMap)) {
           const rec = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null;
@@ -366,5 +378,52 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
     }
 
     return { ok: true };
+  }
+
+  async resolveEffectiveProbes(activePort: number): Promise<EffectiveProbeDescriptor[]> { // 按 OpenCode 磁盘配置解析退场探测端点与真实凭据（修复 S12）
+    const envMap = this.paths.getEnv(); // 读取注入环境
+    const readRes = await readJsonObjectSafe(this.paths.opencodeConfigPath()); // 读取 opencode.json
+    const mcpPingBody = JSON.stringify({ jsonrpc: "2.0", id: "retire-probe", method: "ping" }); // MCP ping 载荷
+    if (readRes.kind !== "ok") { // 文件缺失或损坏
+      return [
+        { dimension: "providers", endpointPath: "/v1/models", method: "GET", token: "", source: "none", reason: "OpenCode 配置缺失或语法错误" },
+        { dimension: "mcp", endpointPath: "/mcp/opencode", method: "POST", body: mcpPingBody, token: "", source: "none", reason: "OpenCode 配置缺失或语法错误" },
+      ];
+    }
+    const data = readRes.data; // 顶层对象
+    const providerMap = data.provider as Record<string, unknown> | undefined;
+    const pccProv = providerMap?.pcc as Record<string, unknown> | undefined;
+    const opts = pccProv?.options as Record<string, unknown> | undefined;
+    const provEndpointOk = opts?.baseURL === `http://127.0.0.1:${activePort}/v1` && typeof data.model === "string" && data.model.startsWith("pcc/"); // 校验端点与活动模型指针
+    const resolvedProv = resolveTokenFromConfigValue(typeof opts?.apiKey === "string" ? opts.apiKey : undefined, envMap); // 解析 providers 凭据
+
+    const mcpMap = data.mcp as Record<string, unknown> | undefined;
+    const pccMcp = mcpMap?.pcc as Record<string, unknown> | undefined;
+    const headers = pccMcp?.headers as Record<string, unknown> | undefined;
+    const mcpEndpointOk = pccMcp?.enabled === true && pccMcp?.url === `http://127.0.0.1:${activePort}/mcp/opencode`; // 校验 MCP 端点
+    const rawMcpAuth = typeof headers?.Authorization === "string" ? headers.Authorization : undefined;
+    const resolvedMcp = rawMcpAuth && /^Bearer\s+/i.test(rawMcpAuth) ? resolveTokenFromConfigValue(rawMcpAuth, envMap) : null; // 解析 MCP 凭据
+
+    return [
+      {
+        dimension: "providers",
+        endpointPath: "/v1/models",
+        method: "GET",
+        token: provEndpointOk && resolvedProv ? resolvedProv.token : "",
+        source: resolvedProv?.source ?? "none",
+        envVar: resolvedProv?.envVar,
+        reason: !provEndpointOk ? "OpenCode providers 未指向当前活跃端口" : !resolvedProv?.token ? "OpenCode providers 缺少有效 Token" : undefined,
+      },
+      {
+        dimension: "mcp",
+        endpointPath: "/mcp/opencode",
+        method: "POST",
+        body: mcpPingBody,
+        token: mcpEndpointOk && resolvedMcp ? resolvedMcp.token : "",
+        source: resolvedMcp?.source ?? "none",
+        envVar: resolvedMcp?.envVar,
+        reason: !mcpEndpointOk ? "OpenCode mcp 未指向当前活跃端口" : !resolvedMcp?.token ? "OpenCode mcp 缺少有效 Token" : undefined,
+      },
+    ];
   }
 }

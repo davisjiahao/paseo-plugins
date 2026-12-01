@@ -433,6 +433,23 @@ export const mcpUpsertServerRpc = defineRpc({ // 新增或替换 MCP 上游（�
   ]),
 });
 
+export const mcpSetServerEnabledRpc = defineRpc({ // 仅切换单个 MCP 上游全局启停态（保留 args/cwd/env/headers 与 Vault 引用，递增 configRevision，修复 S01）
+  name: "pcc.mcp.set_server_enabled",
+  input: z.object({
+    serverId: z.string().min(1),
+    enabled: z.boolean(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      serverId: z.string(),
+      enabled: z.boolean(),
+      configRevision: z.number().int().positive(),
+    }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
 export const mcpDeleteServerRpc = defineRpc({ // 删除 MCP 上游并淘汰连接/缓存
   name: "pcc.mcp.delete_server",
   input: z.object({ serverId: z.string().min(1) }),

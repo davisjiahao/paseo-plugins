@@ -1588,4 +1588,291 @@ describe("M1 Providers & LLM Gateway (TC-PCC-pcc-010..015)", () => {
       await harness.cleanup();
     }
   });
+
+  it("CR-S06: OAuth 回调原子转 exchanging（并发双回调仅 1 次换票）且在途取消 0 写 Vault 保持 cancelled", async () => {
+    const exchangeEntered = createDeferred<void>(); // 换票请求进入屏障
+    const exchangeRelease = createDeferred<void>(); // 换票响应放行屏障
+    let exchangeRequestCount = 0; // 记录真实网络换票请求次数
+
+    const gatedTokenServer = http.createServer((req, res) => { // 构造带可控屏障的本地 OAuth 换票桩
+      if (req.url === "/oauth/token" && req.method === "POST") {
+        exchangeRequestCount += 1; // 累加换票次数
+        exchangeEntered.resolve(); // 通知测试已进入网络换票
+        void exchangeRelease.promise.then(() => { // 等待测试释放门闩后返回有效 Token
+          res.statusCode = 200;
+          res.setHeader("content-type", "application/json");
+          res.end(
+            JSON.stringify({
+              access_token: "should_never_be_persisted_tok",
+              refresh_token: "should_never_be_persisted_rt",
+              expires_in: 3600,
+            }),
+          );
+        });
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    await new Promise<void>((resolve) => gatedTokenServer.listen(0, "127.0.0.1", () => resolve())); // 绑定随机回环端口
+    const addr = gatedTokenServer.address() as net.AddressInfo;
+    const tokenBaseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const harness = await createGatewayHarness({
+      oauthEndpoints: {
+        codex: {
+          authorizeUrl: `${tokenBaseUrl}/codex/auth`,
+          tokenUrl: `${tokenBaseUrl}/oauth/token`,
+          defaultBaseUrl: `${tokenBaseUrl}/api`,
+          callbackPort: 0,
+        },
+      },
+    });
+
+    try {
+      const started = await harness.sandbox.host.invokeRpc<
+        unknown,
+        { ok: true; sessionId: string; state: string }
+      >("pcc.oauth.start", { provider: "codex", accountLabel: "s06-race-acct" }); // 启动 OAuth 会话
+      assert.equal(started.ok, true);
+
+      // 并发提交两次相同合法回调：仅第一次原子领取并进入网络换票，第二次立即被拦截拒绝
+      const firstCbPromise = harness.sandbox.host.invokeRpc<
+        unknown,
+        { ok: boolean; code?: string }
+      >("pcc.oauth.submit_callback", {
+        sessionId: started.sessionId,
+        callbackUrlOrCode: `http://127.0.0.1/cb?code=code_s06&state=${started.state}`,
+      });
+      await exchangeEntered.promise; // 确保首次回调已进入网络换票阶段
+
+      const secondCbResult = await harness.sandbox.host.invokeRpc<
+        unknown,
+        { ok: boolean; code?: string }
+      >("pcc.oauth.submit_callback", {
+        sessionId: started.sessionId,
+        callbackUrlOrCode: `http://127.0.0.1/cb?code=code_s06&state=${started.state}`,
+      }); // 在首次换票在途时并发触发二次回调
+      assert.equal(secondCbResult.ok, false, "并发二次回调必须被拒绝");
+      assert.equal(secondCbResult.code, "SESSION_ALREADY_CONSUMED", "并发二次回调须返回 SESSION_ALREADY_CONSUMED");
+      assert.equal(exchangeRequestCount, 1, "并发双回调全链路只允许发出 1 次网络换票请求");
+
+      // 在途取消会话，然后放行换票成功响应：必须 0 写 Vault、0 建账号、状态保持 cancelled
+      const cancelRes = await harness.sandbox.host.invokeRpc<unknown, { ok: boolean; status?: string }>(
+        "pcc.oauth.cancel",
+        { sessionId: started.sessionId },
+      );
+      assert.equal(cancelRes.ok, true);
+      assert.equal(cancelRes.status, "cancelled");
+
+      exchangeRelease.resolve(); // 放行已发出的换票网络响应
+      const firstCbResult = await firstCbPromise;
+      assert.equal(firstCbResult.ok, false, "在途取消后换票返回必须放弃提交");
+      assert.equal(firstCbResult.code, "SESSION_EXPIRED");
+
+      const statusAfter = await harness.sandbox.host.invokeRpc<unknown, { status: string }>("pcc.oauth.status", {
+        sessionId: started.sessionId,
+      });
+      assert.equal(statusAfter.status, "cancelled", "在途取消后状态必须保持 cancelled 不被覆写为 completed");
+      assert.equal(
+        harness.runtime.ctx.secrets.listRefs().filter((ref) => ref.includes("oauth")).length,
+        0,
+        "在途取消后换票返回必须 0 写入 Vault",
+      );
+      assert.equal(harness.handle.store.getHotSection().accounts.length, 0, "在途取消后不得创建 OAuth 账号");
+    } finally {
+      await new Promise<void>((resolve) => {
+        gatedTokenServer.closeAllConnections?.();
+        gatedTokenServer.close(() => resolve());
+      });
+      await harness.cleanup();
+    }
+  });
+
+  it("CR-S06-R2: 首个 Vault 持久化屏障处并发 cancelSession 必须返回失败，取消结果、会话终态、账号与 Vault 100% 一致", async () => {
+    const tokenServer = http.createServer((req, res) => { // 本地即时换票桩
+      if (req.url === "/oauth/token" && req.method === "POST") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            access_token: "committed_s06_r2_access_tok",
+            refresh_token: "committed_s06_r2_refresh_tok",
+            expires_in: 3600,
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    await new Promise<void>((resolve) => tokenServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = tokenServer.address() as net.AddressInfo;
+    const tokenBaseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const harness = await createGatewayHarness({
+      oauthEndpoints: {
+        codex: {
+          authorizeUrl: `${tokenBaseUrl}/codex/auth`,
+          tokenUrl: `${tokenBaseUrl}/oauth/token`,
+          defaultBaseUrl: `${tokenBaseUrl}/api`,
+          callbackPort: 0,
+        },
+      },
+    });
+
+    const vaultWriteEntered = createDeferred<void>(); // 首个 Vault 写进入屏障
+    const vaultWriteRelease = createDeferred<void>(); // 放行 Vault 写屏障
+    const secrets = harness.runtime.ctx.secrets;
+    const origSet = secrets.set.bind(secrets);
+    let interceptedFirstVaultWrite = false;
+    secrets.set = async (ref, kind, plaintext) => { // 在首个 OAuth Vault 持久化调用处挂起屏障验证不可取消态 committing（修复 S06）
+      if (!interceptedFirstVaultWrite && ref.includes(":oauth_access")) {
+        interceptedFirstVaultWrite = true;
+        vaultWriteEntered.resolve();
+        await vaultWriteRelease.promise;
+      }
+      return origSet(ref, kind, plaintext);
+    };
+
+    try {
+      const started = await harness.sandbox.host.invokeRpc<
+        unknown,
+        { ok: true; sessionId: string; state: string }
+      >("pcc.oauth.start", { provider: "codex", accountLabel: "s06-commit-barrier" });
+      assert.equal(started.ok, true);
+
+      const submitPromise = harness.sandbox.host.invokeRpc<
+        unknown,
+        { ok: true; accountId: string; credentialEpoch: number } | { ok: false; code: string }
+      >("pcc.oauth.submit_callback", {
+        sessionId: started.sessionId,
+        callbackUrlOrCode: `http://127.0.0.1/cb?code=code_commit_r2&state=${started.state}`,
+      });
+
+      await vaultWriteEntered.promise; // 此时回调已在会话锁内进入不可取消态 committing 并停在首个 Vault 写
+
+      // 在持久化屏障处并发调用 cancelSession：必须观测到已不可取消并返回失败（严禁返回 ok:true）
+      const cancelDuringCommit = await harness.sandbox.host.invokeRpc<
+        unknown,
+        { ok: true; status: string } | { ok: false; code: string }
+      >("pcc.oauth.cancel", { sessionId: started.sessionId });
+      assert.equal(cancelDuringCommit.ok, false, "进入 committing 后 cancelSession 必须返回失败，禁止假成功");
+      assert.equal(cancelDuringCommit.code, "ALREADY_COMPLETED");
+
+      vaultWriteRelease.resolve(); // 放行持久化写入
+      const submitRes = await submitPromise;
+      assert.equal(submitRes.ok, true, "进入 committing 后回调必须完成提交");
+      if (!submitRes.ok) throw new Error("unreachable");
+
+      const statusAfter = await harness.sandbox.host.invokeRpc<unknown, { status: string; accountId?: string }>(
+        "pcc.oauth.status",
+        { sessionId: started.sessionId },
+      );
+      assert.equal(statusAfter.status, "completed", "最终会话态必须为 completed");
+      assert.equal(statusAfter.accountId, submitRes.accountId);
+      assert.equal(
+        harness.handle.store.getHotSection().accounts.some((a) => a.accountId === submitRes.accountId),
+        true,
+        "账号必须已一致写入配置",
+      );
+      assert.equal(
+        secrets.get(`provider:${submitRes.accountId}:oauth_access`),
+        "committed_s06_r2_access_tok",
+        "Vault 必须持有已提交的 access_token",
+      );
+    } finally {
+      secrets.set = origSet; // 恢复原 secrets.set
+      await new Promise<void>((resolve) => {
+        tokenServer.closeAllConnections?.();
+        tokenServer.close(() => resolve());
+      });
+      await harness.cleanup();
+    }
+  });
+
+  it("CR-S07: 网关 AuthExpired 与 Cooldown 持久化失败时有界收口、无 unhandledRejection 且后续请求继续服务", async () => {
+    const mockA = new MockLlmUpstream("openai_chat");
+    const mockB = new MockLlmUpstream("openai_chat");
+    await Promise.all([mockA.start(), mockB.start()]);
+    mockB.setDefaultBehavior({ mode: "fast_text", includeTools: false });
+
+    const harness = await createGatewayHarness();
+    const unhandledErrors: unknown[] = []; // 捕获进程级未处理 Promise 拒绝
+    const onUnhandled = (reason: unknown) => {
+      unhandledErrors.push(reason); // 记录任何逃逸的 unhandledRejection
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "s07_acct_a",
+        label: "s07-a",
+        protocol: "openai_chat",
+        baseUrl: mockA.baseUrl,
+        apiKey: "sk-s07-account-a-12345678",
+        models: ["gpt-test"],
+      });
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "s07_acct_b",
+        label: "s07-b",
+        protocol: "openai_chat",
+        baseUrl: mockB.baseUrl,
+        apiKey: "sk-s07-account-b-12345678",
+        models: ["gpt-test"],
+      });
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_group", {
+        groupId: "s07-group",
+        name: "s07-group",
+        modelAlias: "s07-model",
+        strategy: "priority",
+        members: [
+          { accountId: "s07_acct_a", upstreamModel: "gpt-test", priority: 1 },
+          { accountId: "s07_acct_b", upstreamModel: "gpt-test", priority: 2 },
+        ],
+      });
+
+      // 注入 ProvidersStore.mutate 写盘故障（模拟磁盘满 ENOSPC），覆盖 401 AuthExpired 与 429 Cooldown 两条异步持久化路径
+      const origMutate = harness.handle.store.mutate.bind(harness.handle.store);
+      let failPersistCount = 0;
+      (harness.handle.store as unknown as { mutate: typeof origMutate }).mutate = async (...args) => {
+        failPersistCount += 1; // 记录被拦截的持久化次数
+        throw new Error("ENOSPC: simulated disk full during account state persistence"); // 抛出持久化失败
+      };
+
+      // 1) 401 AuthExpired 持久化抛错：不得挂起连接或泄漏 unhandledRejection，正常切备号 B 返回 200
+      mockA.enqueueBehavior({ mode: "http_error", httpStatus: 401, httpBody: { error: { message: "bad auth" } } });
+      const res401 = await httpJsonPost(harness.port, "/v1/chat/completions", harness.gatewayToken, {
+        model: "s07-model",
+        messages: [{ role: "user", content: "ping-401" }],
+      });
+      assert.equal(res401.status, 200, "401 持久化抛错后应有界收口并切备号成功返回 200");
+
+      // 2) 429 Cooldown 持久化抛错且备号 B 返回 503：两个账号状态写盘均失败时仍须有界返回 503 JSON
+      mockA.enqueueBehavior({ mode: "http_error", httpStatus: 429, httpHeaders: { "retry-after": "5" } });
+      mockB.enqueueBehavior({ mode: "http_error", httpStatus: 503 });
+      const res429 = await httpJsonPost(harness.port, "/v1/chat/completions", harness.gatewayToken, {
+        model: "s07-model",
+        messages: [{ role: "user", content: "ping-429" }],
+      });
+      assert.equal(res429.status, 503, "双号持久化均失败时仍应在有界时间内返回 503 错误响应");
+      assert.ok(failPersistCount >= 3, "故障注入必须实际命中 AuthExpired 与 Cooldown 持久化路径");
+
+      // 3) 恢复正常持久化后，后续请求继续正常服务
+      (harness.handle.store as unknown as { mutate: typeof origMutate }).mutate = origMutate;
+      mockA.enqueueBehavior({ mode: "fast_text", includeTools: false });
+      const resHealthy = await httpJsonPost(harness.port, "/v1/chat/completions", harness.gatewayToken, {
+        model: "s07-model",
+        messages: [{ role: "user", content: "ping-recovered" }],
+      });
+      assert.equal(resHealthy.status, 200, "异常收口后后续请求必须继续正常服务");
+
+      await new Promise((r) => setImmediate(r)); // 等待一轮事件循环核验无逃逸拒绝
+      assert.equal(unhandledErrors.length, 0, `进程不允许出现任何 unhandledRejection，实际=${String(unhandledErrors[0])}`);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await Promise.all([mockA.close(), mockB.close()]);
+      await harness.cleanup();
+    }
+  });
 });

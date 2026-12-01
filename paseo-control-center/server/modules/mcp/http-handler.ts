@@ -87,16 +87,38 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
     });
   }
 
+  private async hydrateMissingEnabledCaches(agentId: string): Promise<void> { // 首次发现时为当前端点已分配且启用的空缓存上游按需有界拉取工具（已有缓存则 0 网络 I/O 跳过，修复 S08）
+    const cfg = this.authorizer.readConfig(); // 纯内存热读当前配置
+    const endpoint = cfg.endpoints[agentId]; // 读取端点策略
+    if (!endpoint) return;
+    const candidates = cfg.servers.filter((server) => { // 筛选已启用、已分配给本端点且尚无匹配 revision 缓存的上游
+      if (!server.enabled) return false;
+      const pol = endpoint.servers[server.serverId];
+      return Boolean(pol?.enabled);
+    });
+    if (candidates.length === 0) return;
+    // 仅在存在空缓存上游时触发有界并发按需加载（pool 内部按 serverId:configRevision 共享在途 Promise，且失败后清除在途态支持后续有界重试，修复 S08）
+    const concurrency = 4;
+    for (let i = 0; i < candidates.length; i += concurrency) {
+      const batch = candidates.slice(i, i + concurrency);
+      await Promise.allSettled(batch.map((srv) => this.pool.ensureDiscoveredForRevision(srv, 3_000)));
+    }
+  }
+
   private createAgentMcpServer(agentId: string): Server { // 为单条客户端会话创建动态授权的 MCP Server 实例
     const server = new Server(
       { name: `paseo-control-center-mcp-${agentId}`, version: "0.1.0" },
       { capabilities: { tools: { listChanged: true } } }, // 声明支持动态 tools/list_changed 通知
     );
 
-    // 1. tools/list：完全从内存热缓存实时按端点模式与策略组装（0 磁盘/0 网络 I/O，保障 TC-017 <= 100ms）
+    // 1. tools/list：透明模式下对空缓存启用上游按需有界加载，已有缓存则 0 磁盘/0 网络 I/O 即时返回（保障 TC-017 <= 100ms 且关闭 S08）
     server.setRequestHandler(ListToolsRequestSchema, async () => {
-      if (!this.authorizer.isRegisteredAgent(agentId)) { // 防御性复核端点有效性
+      const endpoint = this.authorizer.getEndpoint(agentId); // 实时读取端点配置
+      if (!endpoint) { // 防御性复核端点有效性
         throw new McpError(ErrorCode.InvalidRequest, `Endpoint '${agentId}' is not registered`);
+      }
+      if (endpoint.mode === "transparent") { // 透明代理模式按需补齐空缓存启用上游的工具列表
+        await this.hydrateMissingEnabledCaches(agentId);
       }
       const tools = this.authorizer.buildExposedTools(agentId); // 与预算评估共享同一工具构造方法
       return { tools }; // 返回精准工具列表
@@ -114,9 +136,10 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
 
       // 分支 A：Meta-Tool Mode 下的 find_tools / call_tool 路径
       if (endpoint.mode === "meta-tool") {
-        if (rawName === META_FIND_TOOLS_NAME) { // 元工具 1：仅在当前端点已授权集合内搜索，绝不泄露未授权工具
+        if (rawName === META_FIND_TOOLS_NAME) { // 元工具 1：仅在当前端点已授权集合内搜索，空缓存按需有界加载（修复 S08）
           const query = typeof rawArgs.query === "string" ? rawArgs.query : "";
           const serverFilter = typeof rawArgs.server === "string" ? rawArgs.server : undefined;
+          await this.hydrateMissingEnabledCaches(agentId); // 首次检索前补齐空缓存启用上游
           const authorized = this.authorizer.resolveAllowed(agentId); // 实时拉取已授权工具集
           const payload = searchAuthorizedTools(authorized, query, serverFilter); // 执行含 CJK 分词检索
           return {

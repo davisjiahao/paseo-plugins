@@ -15,10 +15,12 @@ import {
   buildRedactedDiff,
   collectAnchors,
   computeEffectiveFingerprint,
+  resolveTokenFromConfigValue,
   writeManagedTargetFile,
   type ClientAdapter,
+  type EffectiveProbeDescriptor,
   type TakeoverWriteContext,
-} from "./types"; // 引入适配器统一接口与通用工具
+} from "./types"; // 引入适配器统一接口与通用工具（含凭据解析与探测描述符，服务 S04/S12）
 
 // 改动原因：实现 Codex (0.172.0) 客户端适配器；业务背景：节级保注释补丁 ~/.codex/config.toml、切换顶层 model_provider="pcc"、停用旧 3425 MCP 且严禁写 bearer_token，保留 [hooks.state] 并提示用户信任（03 §2.5 / TC-001..002）；影响范围：server/core/adapters/
 
@@ -281,13 +283,15 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
   async verifyEffectiveConfig(
     dims: TakeoverDimension[],
     activePort: number,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 强语义读回校验（smol-toml 全量解析 + 活动指针 + 禁 bearer_token + 零活动 3425）
+    gatewayToken?: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 强语义读回校验（smol-toml 全量解析 + 活动指针 + 凭据解析匹配 + 禁 bearer_token + 零活动 3425，修复 S04）
     const filePath = this.paths.codexConfigPath(); // 读回磁盘 config.toml
     const readRes = await readTomlSafe(filePath);
     if (readRes.kind !== "ok") {
       return { ok: false, reason: "读回校验失败：Codex config.toml 不存在或 TOML 语法损坏" };
     }
     const data = readRes.data; // 顶层表对象
+    const env = this.paths.getEnv(); // 读取目标实际进程环境用于解析 env_key / bearer_token_env_var（修复 S04）
 
     if (dims.includes("providers")) { // 校验 providers 维度实际生效
       if (data.model_provider !== "pcc") {
@@ -299,11 +303,14 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       if (!pcc || pcc.base_url !== expectedBaseUrl || pcc.wire_api !== "responses") {
         return { ok: false, reason: `读回校验失败：[model_providers.pcc] 未指向 ${expectedBaseUrl} (responses)` };
       }
-      const hasAuth =
-        (typeof pcc.env_key === "string" && pcc.env_key.length > 0) ||
-        (typeof pcc.experimental_bearer_token === "string" && pcc.experimental_bearer_token.length > 0);
-      if (!hasAuth) {
+      const envKey = typeof pcc.env_key === "string" ? pcc.env_key.trim() : ""; // 读取 env_key 引用名
+      const inlineToken = typeof pcc.experimental_bearer_token === "string" ? pcc.experimental_bearer_token.trim() : ""; // 读取内联实验性 Bearer 令牌
+      const resolvedToken = envKey ? (env[envKey]?.trim() ?? "") : inlineToken; // 按 Codex 真实规则解析最终生效 Token（修复 S04）
+      if (!envKey && !inlineToken) {
         return { ok: false, reason: "读回校验失败：[model_providers.pcc] 缺少 env_key 或 experimental_bearer_token" };
+      }
+      if (gatewayToken && resolvedToken !== gatewayToken) { // 严禁过期或不匹配的 env 引用/内联 Token 通过读回（修复 S04）
+        return { ok: false, reason: "读回校验失败：[model_providers.pcc] 解析出的有效 Token 与当前本地网关 Token 不匹配" };
       }
     }
 
@@ -318,11 +325,15 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
         return { ok: false, reason: "读回校验失败：[mcp_servers.pcc] 包含禁止字段 bearer_token" };
       }
       const headers = pcc.http_headers as Record<string, unknown> | undefined;
-      const hasAuth =
-        (typeof pcc.bearer_token_env_var === "string" && pcc.bearer_token_env_var.length > 0) ||
-        (typeof headers?.Authorization === "string" && headers.Authorization.startsWith("Bearer "));
-      if (!hasAuth) {
+      const bearerEnvVar = typeof pcc.bearer_token_env_var === "string" ? pcc.bearer_token_env_var.trim() : ""; // 读取 bearer_token_env_var 引用名
+      const headerAuth = typeof headers?.Authorization === "string" ? headers.Authorization : ""; // 读取 http_headers.Authorization
+      const resolvedHeader = headerAuth.startsWith("Bearer ") ? resolveTokenFromConfigValue(headerAuth, env) : null; // 解析内联 Bearer 令牌
+      const resolvedMcpToken = bearerEnvVar ? (env[bearerEnvVar]?.trim() ?? "") : (resolvedHeader?.token ?? ""); // 按 Codex 真实规则解析 MCP 鉴权令牌（修复 S04）
+      if (!bearerEnvVar && !resolvedHeader) {
         return { ok: false, reason: "读回校验失败：[mcp_servers.pcc] 缺少 bearer_token_env_var 或 http_headers.Authorization" };
+      }
+      if (gatewayToken && resolvedMcpToken !== gatewayToken) { // 严格校验 MCP 凭据与当前网关 Token 相等（修复 S04）
+        return { ok: false, reason: "读回校验失败：[mcp_servers.pcc] 解析出的有效 Token 与当前本地网关 Token 不匹配" };
       }
       if (mcpServers) {
         for (const [name, entry] of Object.entries(mcpServers)) {
@@ -336,5 +347,55 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
     }
 
     return { ok: true }; // 双维有效配置语义校验通过
+  }
+
+  async resolveEffectiveProbes(activePort: number): Promise<EffectiveProbeDescriptor[]> { // 按 Codex config.toml 真实配置与环境变量解析退场探测凭据（修复 S12）
+    const readRes = await readTomlSafe(this.paths.codexConfigPath()); // 只读读取 Codex 配置
+    const env = this.paths.getEnv(); // 读取注入环境
+    const mcpPingBody = JSON.stringify({ jsonrpc: "2.0", id: "retire-probe", method: "ping" }); // MCP 最小连通性探测载荷
+    if (readRes.kind !== "ok") { // 配置缺失或损坏直接返回失败探测描述符
+      return [
+        { dimension: "providers", endpointPath: "/v1/models", method: "GET", token: "", source: "none", reason: "Codex config.toml 缺失或语法错误" },
+        { dimension: "mcp", endpointPath: "/mcp/codex", method: "POST", body: mcpPingBody, token: "", source: "none", reason: "Codex config.toml 缺失或语法错误" },
+      ];
+    }
+    const data = readRes.data; // 顶层表
+    const providers = data.model_providers as Record<string, unknown> | undefined; // 读取模型提供方表
+    const pccProvider = providers?.pcc as Record<string, unknown> | undefined; // 读取 pcc 提供方节
+    const envKey = typeof pccProvider?.env_key === "string" ? pccProvider.env_key.trim() : ""; // 提取 env_key
+    const inlineProviderToken = typeof pccProvider?.experimental_bearer_token === "string" ? pccProvider.experimental_bearer_token.trim() : ""; // 提取内联 Token
+    const providerToken = envKey ? (env[envKey]?.trim() ?? "") : inlineProviderToken; // 按实际配置解析 providers 凭据
+    const providerEndpointOk = data.model_provider === "pcc" && pccProvider?.base_url === `http://127.0.0.1:${activePort}/v1`; // 核对端点指向当前端口
+
+    const mcpServers = data.mcp_servers as Record<string, unknown> | undefined; // 读取 MCP 表
+    const pccMcp = mcpServers?.pcc as Record<string, unknown> | undefined; // 读取 pcc MCP 节
+    const headers = pccMcp?.http_headers as Record<string, unknown> | undefined; // 读取 http_headers
+    const bearerEnvVar = typeof pccMcp?.bearer_token_env_var === "string" ? pccMcp.bearer_token_env_var.trim() : ""; // 提取 bearer_token_env_var
+    const headerAuth = typeof headers?.Authorization === "string" ? headers.Authorization : ""; // 提取内联 Authorization
+    const resolvedHeader = headerAuth.startsWith("Bearer ") ? resolveTokenFromConfigValue(headerAuth, env) : null; // 解析内联头
+    const mcpToken = bearerEnvVar ? (env[bearerEnvVar]?.trim() ?? "") : (resolvedHeader?.token ?? ""); // 按实际配置解析 MCP 凭据
+    const mcpEndpointOk = pccMcp?.enabled !== false && pccMcp?.url === `http://127.0.0.1:${activePort}/mcp/codex`; // 核对 MCP 端点指向当前端口
+
+    return [
+      {
+        dimension: "providers",
+        endpointPath: "/v1/models",
+        method: "GET",
+        token: providerEndpointOk ? providerToken : "", // 端点偏离时置空以触发拒绝
+        source: envKey ? "env" : inlineProviderToken ? "inline" : "none",
+        envVar: envKey || undefined,
+        reason: !providerEndpointOk ? "Codex providers 未指向当前活跃端口" : !providerToken ? "Codex providers 缺少有效 Token" : undefined,
+      },
+      {
+        dimension: "mcp",
+        endpointPath: "/mcp/codex",
+        method: "POST",
+        body: mcpPingBody,
+        token: mcpEndpointOk ? mcpToken : "", // 端点偏离时置空以触发拒绝
+        source: bearerEnvVar ? "env" : resolvedHeader ? resolvedHeader.source : "none",
+        envVar: bearerEnvVar || resolvedHeader?.envVar,
+        reason: !mcpEndpointOk ? "Codex mcp 未指向当前活跃端口" : !mcpToken ? "Codex mcp 缺少有效 Token" : undefined,
+      },
+    ];
   }
 }

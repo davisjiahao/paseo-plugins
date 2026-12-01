@@ -26,6 +26,7 @@ export interface MockMcpServerOptions { // 本地 HTTP / SSE MCP 桩构造参数
   toolName?: string; // 默认暴露的 echo 工具名
   description?: string; // 默认工具描述
   tools?: Tool[]; // 可选自定义完整工具列表
+  toolPages?: Tool[][]; // 可选多页 tools/list 分页数据（供 CR-S10 验证 nextCursor 消费）
   expectedAuthHeader?: string; // 可选校验服务端透传的 Authorization 头
 }
 
@@ -44,6 +45,8 @@ export interface MockMcpServerHandle { // 本地测试上游控制与观测句�
   setTools(tools: Tool[]): void; // 动态替换暴露工具集（如驱动精确字节边界或切换 old_echo/new_echo）
   setHangCall(enabled: boolean, onAccepted?: () => void): void; // 注入或解除 tools/call 挂起故障（TC-016 80ms 超时隔离）
   setListGate(gate: DeferredGate | null, onEntered?: () => void): void; // 注入或解除 tools/list 阻塞门闩（TC-019 迟到回包）
+  setOffline?(offline: boolean): void; // 模拟上游短暂离线返回 HTTP 503 并支持恢复（供 CR-S08）
+  setToolPages?(pages: Tool[][] | null, options?: { duplicateCursorOnPage?: number }): void; // 动态切换多页或重复游标分页数据（供 CR-S10）
   resetCounts(): void; // 清零统计计数器
   close(): Promise<void>; // 彻底关闭所有 socket、传输与 HTTP 监听端口
 }
@@ -75,6 +78,9 @@ function createSharedRuntimeState(options: MockMcpServerOptions, transportKind: 
   let currentTools: Tool[] = options.tools
     ? structuredClone(options.tools)
     : [buildDefaultEchoTool(options.serverId, options.toolName ?? "echo", options.description)]; // 当前暴露工具表
+  let currentToolPages: Tool[][] | null = options.toolPages ? structuredClone(options.toolPages) : null; // 动态多页分页数据（供 CR-S10）
+  let duplicateCursorOnPage: number | undefined; // 可选在指定页返回重复游标触发循环错误（供 CR-S10）
+  let offline = false; // 模拟上游短暂离线开关（供 CR-S08）
   let hangCall = false; // 是否挂起 tools/call
   let onCallAccepted: (() => void) | undefined; // 收到挂起调用时的通知回调
   let listGate: DeferredGate | null = null; // 可选 tools/list 延迟门闩
@@ -95,11 +101,28 @@ function createSharedRuntimeState(options: MockMcpServerOptions, transportKind: 
       { capabilities: { tools: {} } },
     );
 
-    server.setRequestHandler(ListToolsRequestSchema, async () => { // 处理 tools/list（支持延迟门闩）
+    server.setRequestHandler(ListToolsRequestSchema, async (request) => { // 处理 tools/list（支持延迟门闩与多页 nextCursor 分页）
       counts.listTools += 1; // 累加列表查询计数
       if (listGate) { // 若配置了迟到列表门闩则等待放行
         onListEntered?.(); // 通知测试已进入列表抓取
         await listGate.promise; // 等待门闩打开
+      }
+      if (currentToolPages && currentToolPages.length > 0) { // 若配置多页夹具则按 cursor 逐页返回并附 nextCursor（供 CR-S10）
+        const rawCursor = request.params?.cursor; // 提取客户端传入游标
+        const pageIdx = typeof rawCursor === "string" && rawCursor.startsWith("page-") ? Number(rawCursor.slice(5)) : 0; // 解析页码索引
+        const safeIdx = Number.isInteger(pageIdx) && pageIdx >= 0 && pageIdx < currentToolPages.length ? pageIdx : 0; // 越界保护
+        const pageTools = structuredClone(currentToolPages[safeIdx]!); // 深拷贝当前页工具
+        if (duplicateCursorOnPage !== undefined && safeIdx === duplicateCursorOnPage) { // 注入重复游标反例（CR-S10）
+          return {
+            tools: pageTools,
+            nextCursor: "page-1", // 刻意重复返回已出现过的 page-1 游标
+          };
+        }
+        const hasNext = safeIdx + 1 < currentToolPages.length; // 是否存在下一页
+        return {
+          tools: pageTools,
+          ...(hasNext ? { nextCursor: `page-${safeIdx + 1}` } : {}), // 存在后续页时返回下一页游标
+        };
       }
       return { tools: structuredClone(currentTools) }; // 返回深拷贝工具集
     });
@@ -161,6 +184,16 @@ function createSharedRuntimeState(options: MockMcpServerOptions, transportKind: 
       listGate = gate; // 设置门闩
       onListEntered = cb; // 绑定进入回调
     },
+    isOffline() { // 查询当前是否模拟离线（CR-S08）
+      return offline;
+    },
+    setOffline(next: boolean) { // 切换上游短暂离线/恢复状态（CR-S08）
+      offline = next;
+    },
+    setToolPages(pages: Tool[][] | null, pageOpts?: { duplicateCursorOnPage?: number }) { // 动态切换分页与重复游标夹具（CR-S10）
+      currentToolPages = pages ? structuredClone(pages) : null;
+      duplicateCursorOnPage = pageOpts?.duplicateCursorOnPage;
+    },
     resetCounts() {
       counts.initialize = 0; // 清零初始化计数
       counts.listTools = 0; // 清零列表计数
@@ -186,6 +219,11 @@ export async function createHttpMcpFixture(options: MockMcpServerOptions): Promi
   const httpServer: HttpServer = http.createServer((req: IncomingMessage, res: ServerResponse) => { // 处理 Streamable HTTP 路由
     void (async () => {
       shared.receivedHeaders.push({ ...req.headers }); // 记录请求头
+      if (shared.isOffline()) { // 模拟上游短暂离线返回 503（CR-S08）
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "temporary_offline" }));
+        return;
+      }
       if (options.expectedAuthHeader && req.headers.authorization !== options.expectedAuthHeader) { // 可选校验认证头透传
         res.statusCode = 401;
         res.end(JSON.stringify({ error: "unauthorized" }));
@@ -262,6 +300,8 @@ export async function createHttpMcpFixture(options: MockMcpServerOptions): Promi
     setTools: shared.setTools,
     setHangCall: shared.setHangCall,
     setListGate: shared.setListGate,
+    setOffline: shared.setOffline,
+    setToolPages: shared.setToolPages,
     resetCounts: shared.resetCounts,
     async close() { // 彻底释放挂起调用、会话、socket 与监听端口
       shared.releaseAllHangs();
@@ -293,6 +333,11 @@ export async function createSseMcpFixture(options: MockMcpServerOptions): Promis
   const httpServer: HttpServer = http.createServer((req: IncomingMessage, res: ServerResponse) => { // 处理 /sse 与 /messages 路由
     void (async () => {
       shared.receivedHeaders.push({ ...req.headers }); // 记录请求头
+      if (shared.isOffline()) { // 模拟上游短暂离线返回 503（CR-S08）
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "temporary_offline" }));
+        return;
+      }
       if (options.expectedAuthHeader && req.headers.authorization !== options.expectedAuthHeader) { // 可选校验认证头
         res.statusCode = 401;
         res.end(JSON.stringify({ error: "unauthorized" }));
@@ -362,6 +407,8 @@ export async function createSseMcpFixture(options: MockMcpServerOptions): Promis
     setTools: shared.setTools,
     setHangCall: shared.setHangCall,
     setListGate: shared.setListGate,
+    setOffline: shared.setOffline,
+    setToolPages: shared.setToolPages,
     resetCounts: shared.resetCounts,
     async close() { // 清理全部挂起、SSE 会话、socket 与监听端口
       shared.releaseAllHangs();

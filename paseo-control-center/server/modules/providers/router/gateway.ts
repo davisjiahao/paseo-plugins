@@ -342,7 +342,11 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
         }
 
         if (!token) {
-          await this.markAccountAuthExpired(candidate.account.accountId, startEpoch);
+          try { // 持久化 AuthExpired 失败时吞错保活，确保不泄漏 unhandledRejection（修复 S07）
+            await this.markAccountAuthExpired(candidate.account.accountId, startEpoch);
+          } catch {
+            // 写盘故障不影响本次故障转移与有界收口
+          }
           failureSummary.push({ accountId: candidate.account.accountId, code: "MISSING_CREDENTIAL", status: 401 });
           continue;
         }
@@ -413,6 +417,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
 
     return new Promise((resolve) => {
       let settled = false;
+      let failureClaimed = false; // 保证单次上游尝试仅进入一次异步失败收口路径，防重入竞态（修复 S07）
       let requestSent = false; // 标记请求字节是否已发出/送达上游
       let connected = false; // 标记 TCP 连接是否已建立
       let emittedSemantic = false; // 标记是否已向客户端发出不可撤回语义输出（首非空文本或首 tool 片段）
@@ -460,12 +465,12 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
         if (readTimer) clearTimeout(readTimer);
         readTimer = setTimeout(() => {
           upstreamReq.destroy();
-          void handleFailure({ readTimedOut: true, errorMessage: "上游读取响应超时" });
+          triggerFailure({ readTimedOut: true, errorMessage: "上游读取响应超时" }); // 经有界异常收口包装派发（修复 S07）
         }, readTimeoutMs);
         readTimer.unref?.();
       };
 
-      const handleFailure = async (fault: { // 按互斥 5 级决策树执行唯一裁决与状态变更
+      const handleFailure = async (fault: { // 按互斥 5 级决策树执行唯一裁决与状态变更（全程 try/catch 保底收口，修复 S07）
         connectFailedBeforeSend?: boolean;
         readTimedOut?: boolean;
         httpStatus?: number;
@@ -473,7 +478,6 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
         bodyText?: string;
         errorMessage?: string;
       }) => {
-        if (settled) return;
         clearTimers();
         if (signal.aborted) {
           finish({ completed: true });
@@ -504,14 +508,28 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
           return;
         }
 
-        if (decision.accountMutation === "auth_expired") { // ④ 401 -> 经互斥锁+epoch 标 AuthExpired 后切备号
-          await this.markAccountAuthExpired(account.accountId, startEpoch);
+        if (decision.accountMutation === "auth_expired") { // ④ 401 -> 经互斥锁+epoch 标 AuthExpired 后切备号，持久化异常绝不挂起连接（修复 S07）
+          try {
+            await this.markAccountAuthExpired(account.accountId, startEpoch);
+          } catch (persistErr) {
+            this.ctx.emitEvent(
+              "providers_changed",
+              `persist_auth_expired_failed:${account.accountId}:${this.ctx.redactor.redactString((persistErr as Error)?.message ?? String(persistErr))}`,
+            ); // 仅记录脱敏事件不抛出 unhandledRejection
+          }
           finish({ completed: false, code: decision.code, httpStatus: decision.httpStatus });
           return;
         }
 
-        if (decision.accountMutation === "cooldown") { // ⑤ 前置失败/真实 429/500/502/503 -> 冷却合并后切备号
-          await this.markAccountCooldown(account.accountId, startEpoch, decision.cooldownMs);
+        if (decision.accountMutation === "cooldown") { // ⑤ 前置失败/真实 429/500/502/503 -> 冷却合并后切备号，持久化异常绝不挂起连接（修复 S07）
+          try {
+            await this.markAccountCooldown(account.accountId, startEpoch, decision.cooldownMs);
+          } catch (persistErr) {
+            this.ctx.emitEvent(
+              "providers_changed",
+              `persist_cooldown_failed:${account.accountId}:${this.ctx.redactor.redactString((persistErr as Error)?.message ?? String(persistErr))}`,
+            ); // 仅记录脱敏事件不抛出 unhandledRejection
+          }
           finish({ completed: false, code: decision.code, httpStatus: decision.httpStatus });
           return;
         }
@@ -530,6 +548,20 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
         finish({ completed: true });
       };
 
+      const triggerFailure = (fault: Parameters<typeof handleFailure>[0]): void => { // 共享单次失败收口包装，杜绝裸 void 异步调用泄漏 unhandledRejection 或挂起 Promise（修复 S07）
+        if (settled || failureClaimed) return; // 单次尝试仅执行一次失败收口
+        failureClaimed = true; // 同步抢占失败收口权
+        void handleFailure(fault).catch((unexpectedErr) => { // 兜底捕获任何意外异常，确保写回错误响应并 resolve 外层 Promise
+          const safeMsg = this.ctx.redactor.redactString((unexpectedErr as Error)?.message ?? "网关失败处理异常");
+          if (!res.headersSent && !res.writableEnded) { // 未发响应头时写回 500 JSON 错误
+            writeJsonResponse(res, 500, encodeClientHttpError(clientProtocol, 500, "GATEWAY_INTERNAL_ERROR", safeMsg));
+          } else if (!res.writableEnded) { // 已开流时安全关闭连接防客户端挂起
+            res.end();
+          }
+          finish({ completed: true }); // 强制 resolve 外层 Promise 杜绝永久挂起
+        });
+      };
+
       let streamEncoder: ClientStreamEncoder | null = null;
 
       upstreamReq.on("socket", (socket) => {
@@ -540,7 +572,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
         connectTimer = setTimeout(() => { // 建连阶段超时属于发包前失败，允许切备号
           if (!connected && !requestSent) {
             upstreamReq.destroy();
-            void handleFailure({ connectFailedBeforeSend: true, errorMessage: "上游建连超时" });
+            triggerFailure({ connectFailedBeforeSend: true, errorMessage: "上游建连超时" }); // 经统一收口包装派发（修复 S07）
           }
         }, connectTimeoutMs);
         connectTimer.unref?.();
@@ -568,11 +600,11 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
           err.code === "EHOSTUNREACH" ||
           err.code === "EAI_AGAIN";
         if (isConnectErr && !emittedSemantic) {
-          void handleFailure({ connectFailedBeforeSend: true, errorMessage: err.message });
+          triggerFailure({ connectFailedBeforeSend: true, errorMessage: err.message }); // 经统一收口包装派发（修复 S07）
         } else if (emittedSemantic) {
-          void handleFailure({ errorMessage: err.message });
+          triggerFailure({ errorMessage: err.message }); // 经统一收口包装派发（修复 S07）
         } else {
-          void handleFailure({ readTimedOut: true, errorMessage: err.message });
+          triggerFailure({ readTimedOut: true, errorMessage: err.message }); // 经统一收口包装派发（修复 S07）
         }
       });
 
@@ -593,7 +625,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
           });
           upstreamRes.on("end", () => {
             const bodyText = Buffer.concat(errChunks).toString("utf8");
-            void handleFailure({
+            triggerFailure({ // 经统一收口包装派发（修复 S07）
               httpStatus: status,
               respHeaders: upstreamRes.headers,
               bodyText,
@@ -601,7 +633,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
             });
           });
           upstreamRes.on("error", (err) => {
-            void handleFailure({ httpStatus: status, errorMessage: err.message });
+            triggerFailure({ httpStatus: status, errorMessage: err.message }); // 经统一收口包装派发（修复 S07）
           });
           return;
         }
@@ -623,11 +655,11 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
               writeJsonResponse(res, 200, clientBody);
               finish({ completed: true });
             } catch (err) {
-              void handleFailure({ errorMessage: `解析上游响应失败: ${(err as Error).message}` });
+              triggerFailure({ errorMessage: `解析上游响应失败: ${(err as Error).message}` }); // 经统一收口包装派发（修复 S07）
             }
           });
           upstreamRes.on("error", (err) => {
-            void handleFailure({ readTimedOut: true, errorMessage: err.message });
+            triggerFailure({ readTimedOut: true, errorMessage: err.message }); // 经统一收口包装派发（修复 S07）
           });
           return;
         }
@@ -695,11 +727,11 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
 
           if (!decoder.isTerminated()) { // 上游提前 EOF 未发终结事件
             if (emittedSemantic) { // 已发首语义后 EOF：按第 1 级发协议内错误帧中止，严禁伪造正常结束，备号 = 0
-              void handleFailure({ errorMessage: "上游流在输出语义片段后提前断开 (EOF)" });
+              triggerFailure({ errorMessage: "上游流在输出语义片段后提前断开 (EOF)" }); // 经统一收口包装派发（修复 S07）
               return;
             }
             // 未发语义即 EOF：结果未知，返回 504 UPSTREAM_RESULT_UNKNOWN，备号 = 0
-            void handleFailure({ readTimedOut: true, errorMessage: "上游流未输出任何有效内容即提前断开" });
+            triggerFailure({ readTimedOut: true, errorMessage: "上游流未输出任何有效内容即提前断开" }); // 经统一收口包装派发（修复 S07）
             return;
           }
 
@@ -708,7 +740,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
         });
 
         upstreamRes.on("error", (err) => {
-          void handleFailure({ readTimedOut: !emittedSemantic, errorMessage: err.message });
+          triggerFailure({ readTimedOut: !emittedSemantic, errorMessage: err.message }); // 经统一收口包装派发（修复 S07）
         });
       });
 

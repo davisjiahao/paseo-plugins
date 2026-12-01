@@ -15,10 +15,12 @@ import {
   collectAnchors,
   computeEffectiveFingerprint,
   readJsonObjectSafe,
+  resolveTokenFromConfigValue,
   writeManagedTargetFile,
   type ClientAdapter,
+  type EffectiveProbeDescriptor,
   type TakeoverWriteContext,
-} from "./types"; // 引入适配器基线工具
+} from "./types"; // 引入适配器基线工具（含凭据解析与探测描述符，服务 S04/S12）
 
 // 改动原因：实现 Claude Code (2.1.332) 双文件适配器（~/.claude/settings.json 管 providers、~/.claude.json 管 mcp）；业务背景：支持双维/单维独立接管与多文件原子回滚（03 §2.5 / TC-001..004）；影响范围：server/core/adapters/
 
@@ -288,7 +290,9 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
   async verifyEffectiveConfig(
     dims: TakeoverDimension[],
     activePort: number,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回校验 Claude 对应维度有效语义
+    gatewayToken?: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回校验 Claude 对应维度有效语义与解析后凭据一致性（修复 S04）
+    const envMap = this.paths.getEnv(); // 读取注入环境用于解析 ${PASEO_CC_GATEWAY_TOKEN}
     if (dims.includes("providers")) {
       const readRes = await readJsonObjectSafe(this.paths.claudeSettingsPath());
       if (readRes.kind !== "ok") return { ok: false, reason: "读回校验失败：Claude settings.json 不存在或语法损坏" };
@@ -296,6 +300,10 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       const expectedBase = `http://127.0.0.1:${activePort}`;
       if (!env || env.ANTHROPIC_BASE_URL !== expectedBase || typeof env.ANTHROPIC_AUTH_TOKEN !== "string" || env.ANTHROPIC_AUTH_TOKEN.length === 0) {
         return { ok: false, reason: `读回校验失败：Claude settings.json 未生效指向 ${expectedBase}` };
+      }
+      const resolved = resolveTokenFromConfigValue(env.ANTHROPIC_AUTH_TOKEN, envMap); // 按 Claude ${VAR} 或静态规则解析生效令牌（修复 S04）
+      if (gatewayToken && resolved?.token !== gatewayToken) { // 禁止过期或不匹配的 env 引用通过读回
+        return { ok: false, reason: "读回校验失败：Claude settings.json ANTHROPIC_AUTH_TOKEN 解析结果与当前网关 Token 不匹配" };
       }
     }
 
@@ -310,6 +318,10 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       if (!pcc || pcc.type !== "http" || pcc.url !== expectedUrl || !auth.startsWith("Bearer ")) {
         return { ok: false, reason: `读回校验失败：Claude .claude.json mcpServers.pcc 未生效指向 ${expectedUrl}` };
       }
+      const resolved = resolveTokenFromConfigValue(auth, envMap); // 按 Claude Bearer ${VAR} 或静态规则解析生效令牌（修复 S04）
+      if (gatewayToken && resolved?.token !== gatewayToken) { // 禁止过期或不匹配的 MCP Token 通过读回
+        return { ok: false, reason: "读回校验失败：Claude .claude.json Authorization 解析结果与当前网关 Token 不匹配" };
+      }
       if (servers) {
         for (const [name, entry] of Object.entries(servers)) {
           const rec = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null;
@@ -321,5 +333,54 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
     }
 
     return { ok: true }; // 双维读回语义通过
+  }
+
+  async resolveEffectiveProbes(activePort: number): Promise<EffectiveProbeDescriptor[]> { // 按 Claude 磁盘双文件解析退场探测端点与真实凭据（修复 S12）
+    const envMap = this.paths.getEnv(); // 读取注入环境
+    const [settingsRes, mcpRes] = await Promise.all([
+      readJsonObjectSafe(this.paths.claudeSettingsPath()),
+      readJsonObjectSafe(this.paths.claudeJsonPath()),
+    ]); // 并行读取 Claude 双配置文件
+    const mcpPingBody = JSON.stringify({ jsonrpc: "2.0", id: "retire-probe", method: "ping" }); // MCP ping 载荷
+
+    const settingsEnv = settingsRes.kind === "ok" && settingsRes.data.env && typeof settingsRes.data.env === "object"
+      ? (settingsRes.data.env as Record<string, unknown>)
+      : undefined; // 提取 settings.env
+    const providerEndpointOk = settingsEnv?.ANTHROPIC_BASE_URL === `http://127.0.0.1:${activePort}`; // 校验端点端口一致
+    const resolvedProvider = resolveTokenFromConfigValue(
+      typeof settingsEnv?.ANTHROPIC_AUTH_TOKEN === "string" ? settingsEnv.ANTHROPIC_AUTH_TOKEN : undefined,
+      envMap,
+    ); // 解析真实生效 Token
+
+    const servers = mcpRes.kind === "ok" && mcpRes.data.mcpServers && typeof mcpRes.data.mcpServers === "object"
+      ? (mcpRes.data.mcpServers as Record<string, unknown>)
+      : undefined; // 提取 mcpServers
+    const pccMcp = servers?.pcc && typeof servers.pcc === "object" ? (servers.pcc as Record<string, unknown>) : undefined; // 提取 pcc 条目
+    const mcpHeaders = pccMcp?.headers && typeof pccMcp.headers === "object" ? (pccMcp.headers as Record<string, unknown>) : undefined; // 提取请求头
+    const mcpEndpointOk = pccMcp?.type === "http" && pccMcp?.url === `http://127.0.0.1:${activePort}/mcp/claude`; // 校验 MCP 端点
+    const rawMcpAuth = typeof mcpHeaders?.Authorization === "string" ? mcpHeaders.Authorization : undefined; // 提取授权头
+    const resolvedMcp = rawMcpAuth && /^Bearer\s+/i.test(rawMcpAuth) ? resolveTokenFromConfigValue(rawMcpAuth, envMap) : null; // 解析 MCP Token
+
+    return [
+      {
+        dimension: "providers",
+        endpointPath: "/v1/models",
+        method: "GET",
+        token: providerEndpointOk && resolvedProvider ? resolvedProvider.token : "",
+        source: resolvedProvider?.source ?? "none",
+        envVar: resolvedProvider?.envVar,
+        reason: !providerEndpointOk ? "Claude settings.json 未指向当前活跃端口" : !resolvedProvider?.token ? "Claude providers 缺少有效 Token" : undefined,
+      },
+      {
+        dimension: "mcp",
+        endpointPath: "/mcp/claude",
+        method: "POST",
+        body: mcpPingBody,
+        token: mcpEndpointOk && resolvedMcp ? resolvedMcp.token : "",
+        source: resolvedMcp?.source ?? "none",
+        envVar: resolvedMcp?.envVar,
+        reason: !mcpEndpointOk ? "Claude .claude.json 未指向当前活跃端口" : !resolvedMcp?.token ? "Claude mcp 缺少有效 Token" : undefined,
+      },
+    ];
   }
 }

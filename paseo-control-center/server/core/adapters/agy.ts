@@ -14,12 +14,26 @@ import {
   collectAnchors,
   computeEffectiveFingerprint,
   readJsonObjectSafe,
+  resolveTokenFromConfigValue,
   writeManagedTargetFile,
   type ClientAdapter,
+  type EffectiveProbeDescriptor,
   type TakeoverWriteContext,
-} from "./types"; // 引入适配器统一接口与通用工具
+} from "./types"; // 引入适配器统一接口与通用工具（含 S12 凭据解析辅助）
 
-// 改动原因：实现 Antigravity (AGY 1.5.20) 客户端适配器；业务背景：AGY 仅适用 mcp 维度（providers 固定 not_applicable，保留原生 oauth-personal），接管 ~/.gemini/config/mcp_config.json 并移除活动 3425 条目（03 §2.5 / TC-001..002）；影响范围：server/core/adapters/
+// 改动原因：实现 Antigravity (AGY 1.5.20) 客户端适配器并统一兼容 url/serverUrl（修复 S05/S12）；业务背景：AGY 仅适用 mcp 维度（providers 固定 not_applicable，保留原生 oauth-personal），接管 ~/.gemini/config/mcp_config.json 并移除活动 3425 条目（03 §2.5 / TC-001..002）；影响范围：server/core/adapters/
+
+export function resolveAgyServerUrl(entry: unknown): { url: string; field: "url" | "serverUrl" } | null { // 共享解析 AGY MCP 条目的有效 URL（统一兼容 url 与 serverUrl，修复 S05）
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null; // 非普通对象条目无有效 URL
+  const rec = entry as Record<string, unknown>; // 窄化为对象记录
+  if (typeof rec.url === "string" && rec.url.trim().length > 0) { // 优先读取标准 url 字段
+    return { url: rec.url, field: "url" }; // 返回 url 字段及其位置名
+  }
+  if (typeof rec.serverUrl === "string" && rec.serverUrl.trim().length > 0) { // 兼容 AGY serverUrl 写法（02 §1.2）
+    return { url: rec.serverUrl, field: "serverUrl" }; // 返回 serverUrl 字段及其位置名
+  }
+  return null; // 未配置任何 URL 字段
+}
 
 export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户端适配器
   readonly targetId = "agy" as const; // 目标 ID
@@ -40,12 +54,11 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
         ? { ...(rawServers as Record<string, unknown>) }
         : {}; // 规范化 mcpServers 对象
 
-    // 移除指向 Magpie 3425 的活动条目（如 mcpServers.magpie），原内容已完整保留在快照中
+    // 移除指向 Magpie 3425 的活动条目（兼容 url 与 serverUrl 及任意自定义条目名，修复 S05）
     for (const [name, entry] of Object.entries(servers)) {
       if (name === "pcc") continue; // 保留待更新的 pcc 槽
-      const rec = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : null;
-      const url = typeof rec?.url === "string" ? rec.url : undefined;
-      if (isMagpieUrl(url) || name.toLowerCase() === "magpie") {
+      const resolvedUrl = resolveAgyServerUrl(entry); // 统一解析 url 或 serverUrl
+      if (isMagpieUrl(resolvedUrl?.url) || name.toLowerCase() === "magpie") {
         delete servers[name]; // 移除活动 Magpie 项
       }
     }
@@ -84,18 +97,20 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
       let hasPccEntry = false; // 是否存在 pcc 条目
       let pccMatchesCurrent = false; // pcc 条目是否指向当前端口并带合法 Bearer 头
 
-      for (const [name, val] of Object.entries(servers)) { // 逐项检测 PCC 与 Magpie 3425 引用
+      for (const [name, val] of Object.entries(servers)) { // 逐项检测 PCC 与 Magpie 3425 引用（兼容 url 与 serverUrl，修复 S05）
         if (!val || typeof val !== "object" || Array.isArray(val)) continue;
         const rec = val as Record<string, unknown>;
-        const url = typeof rec.url === "string" ? rec.url : undefined;
+        const resolvedUrl = resolveAgyServerUrl(rec); // 通过共享 helper 解析有效 URL 字段
+        const url = resolvedUrl?.url; // 提取有效 URL 字符串
+        const urlField = resolvedUrl?.field ?? "url"; // 记录命中的字段名用于定位
         const headers = rec.headers && typeof rec.headers === "object" ? (rec.headers as Record<string, unknown>) : undefined;
         const auth = typeof headers?.Authorization === "string" ? headers.Authorization : "";
 
-        if (isMagpieUrl(url)) { // 命中活动 Magpie 3425 引用
+        if (isMagpieUrl(url)) { // 命中活动 Magpie 3425 引用（含 serverUrl 与非 magpie 名称，修复 S05）
           magpieRefs.push({
             dimension: "mcp",
             filePath,
-            location: `mcpServers.${name}.url`,
+            location: `mcpServers.${name}.${urlField}`, // 精确报告命中的 url 或 serverUrl 字段
             value: url ?? "",
           });
         }
@@ -110,8 +125,8 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
           ) {
             pccMatchesCurrent = true; // 精确指向当前活跃端口且含 Bearer 授权头
           }
-        } else if (typeof url === "string" && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/agy/.test(url)) {
-          hasPccEntry = true; // 指向旧 PCC 端口触发 Drifted
+        } else if (typeof url === "string" && !isMagpieUrl(url) && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/agy/.test(url)) {
+          hasPccEntry = true; // 仅非 3425 的旧 PCC 本地端口才触发 Drifted，避免误把 Magpie 3425 判为 Drifted（修复 S05）
         }
       }
 
@@ -239,20 +254,63 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
     }
     const pcc = servers.pcc as Record<string, unknown> | undefined; // 核对 pcc 条目
     const expectedUrl = `http://127.0.0.1:${activePort}/mcp/agy`; // 预期本地端点
-    if (!pcc || pcc.url !== expectedUrl) {
-      return { ok: false, reason: `读回校验失败：mcpServers.pcc.url 未指向 ${expectedUrl}` };
+    const pccUrl = resolveAgyServerUrl(pcc)?.url; // 统一解析 pcc 的 url 或 serverUrl（修复 S05）
+    if (!pcc || pccUrl !== expectedUrl) {
+      return { ok: false, reason: `读回校验失败：mcpServers.pcc 有效端点未指向 ${expectedUrl}` };
     }
     const headers = pcc.headers as Record<string, unknown> | undefined;
     const auth = typeof headers?.Authorization === "string" ? headers.Authorization : "";
-    if (!auth.startsWith("Bearer ") || (gatewayToken && auth !== `Bearer ${gatewayToken}`)) {
+    const resolvedAuth = resolveTokenFromConfigValue(auth, this.paths.getEnv()); // 解析 AGY 实际生效 Bearer 凭据
+    if (!auth.startsWith("Bearer ") || !resolvedAuth?.token || (gatewayToken && resolvedAuth.token !== gatewayToken)) {
       return { ok: false, reason: "读回校验失败：mcpServers.pcc.headers.Authorization 未匹配当前本地网关 Token" };
     }
-    for (const [name, entry] of Object.entries(servers)) { // 核对零活动 3425 残留
-      const rec = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null;
-      if (isMagpieUrl(typeof rec?.url === "string" ? rec.url : undefined)) {
-        return { ok: false, reason: `读回校验失败：残留活动 Magpie 3425 MCP 条目 (${name})` };
+    for (const [name, entry] of Object.entries(servers)) { // 核对零活动 3425 残留（兼容 url 与 serverUrl，修复 S05）
+      const resolvedUrl = resolveAgyServerUrl(entry); // 统一解析条目有效 URL
+      if (isMagpieUrl(resolvedUrl?.url)) {
+        return { ok: false, reason: `读回校验失败：残留活动 Magpie 3425 MCP 条目 (${name}.${resolvedUrl?.field ?? "url"})` };
       }
     }
     return { ok: true }; // 语义与语法双重校验通过
+  }
+
+  async resolveEffectiveProbes(activePort: number): Promise<EffectiveProbeDescriptor[]> { // 解析 AGY 实际磁盘配置中的 MCP 端点与静态/环境凭据（修复 S12）
+    const readRes = await readJsonObjectSafe(this.paths.agyMcpConfigPath()); // 只读读取 AGY MCP 配置
+    const expectedUrl = `http://127.0.0.1:${activePort}/mcp/agy`; // 期望指向当前活跃端口
+    if (readRes.kind !== "ok") { // 文件缺失或损坏直接返回不可探测描述
+      return [
+        {
+          dimension: "mcp",
+          endpointPath: "/mcp/agy",
+          method: "POST",
+          body: JSON.stringify({ jsonrpc: "2.0", id: "retire-probe", method: "ping" }),
+          token: "",
+          source: "none",
+          reason: "AGY mcp_config.json 缺失或解析失败",
+        },
+      ];
+    }
+    const servers =
+      readRes.data.mcpServers && typeof readRes.data.mcpServers === "object" && !Array.isArray(readRes.data.mcpServers)
+        ? (readRes.data.mcpServers as Record<string, unknown>)
+        : {}; // 提取 mcpServers 对象
+    const pcc = servers.pcc && typeof servers.pcc === "object" && !Array.isArray(servers.pcc)
+      ? (servers.pcc as Record<string, unknown>)
+      : null; // 提取 pcc 条目
+    const pccUrl = resolveAgyServerUrl(pcc)?.url; // 统一解析 url/serverUrl（对齐 S05）
+    const headers = pcc?.headers && typeof pcc.headers === "object" ? (pcc.headers as Record<string, unknown>) : undefined; // 提取请求头
+    const auth = typeof headers?.Authorization === "string" ? headers.Authorization : undefined; // 读取静态或占位 Authorization 头
+    const resolved = auth && /^Bearer\s+/i.test(auth) ? resolveTokenFromConfigValue(auth, this.paths.getEnv()) : null; // 提取真实生效 Bearer Token
+    return [
+      {
+        dimension: "mcp",
+        endpointPath: "/mcp/agy",
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: "retire-probe", method: "ping" }),
+        token: pccUrl === expectedUrl && resolved ? resolved.token : "", // 端点或凭据缺失时置空以触发真实 401/阻断
+        source: resolved?.source ?? "none",
+        envVar: resolved?.envVar,
+        reason: pccUrl !== expectedUrl ? `AGY mcpServers.pcc 未指向 ${expectedUrl}` : !resolved?.token ? "AGY 缺少有效 Bearer Token" : undefined,
+      },
+    ];
   }
 }

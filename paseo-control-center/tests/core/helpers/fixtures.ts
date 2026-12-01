@@ -436,10 +436,14 @@ export const DATA_004_PORT_CASES = { // 对齐 04 §3.1 与 TC-008
 /**
  * DATA-PCC-pcc-011：已检查可退场基线（OpenCode Missing，其余全部指向 PCC）。
  */
-export async function seedData011RetireReady(paths: PathResolver, activePort: number): Promise<void> { // 供 M4/T0 共享复用
+export async function seedData011RetireReady( // 供 M4/T0 共享复用：支持写入与当前本地网关匹配的静态 AGY Token（配合 S12 真实凭据探针）
+  paths: PathResolver,
+  activePort: number,
+  agyInlineToken = "local-tok",
+): Promise<void> {
   await writeSeedFile(
     paths.agyMcpConfigPath(),
-    JSON.stringify({ mcpServers: { pcc: { url: `http://127.0.0.1:${activePort}/mcp/agy`, headers: { Authorization: "Bearer local-tok" } } } }),
+    JSON.stringify({ mcpServers: { pcc: { url: `http://127.0.0.1:${activePort}/mcp/agy`, headers: { Authorization: `Bearer ${agyInlineToken}` } } } }),
   );
   await writeSeedFile(
     paths.codexConfigPath(),
