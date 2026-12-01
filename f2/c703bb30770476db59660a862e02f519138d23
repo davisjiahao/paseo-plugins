@@ -1,0 +1,83 @@
+.gitignore
+  s_416512eebb14b5::t_2b6c30b69fb574 3
+paseo-multi-repo/client/changes/MultiRepoChangesPanel.tsx
+  s_ba769073b0204d::t_955be6861f26f6 72-75,78-83,3023-3036
+paseo-multi-repo/client/sidebar/CreateSessionModal.tsx
+  s_13cc78b41592eb::t_d9b9508c4198db 1-274
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_416512eebb14b5::t_003d87999e64e0 39,42,51,55-59,84,545,566,635,737-744,1726,1784,2106-2213,2465-2466,2505-2506,2936-2952
+paseo-multi-repo/client/sidebar/create-session-model.ts
+  s_13cc78b41592eb::t_f9c104a137432b 1-154
+paseo-multi-repo/client/sidebar/sidebar-model.ts
+  s_ba769073b0204d::t_4935868b4443bd 51-52,473-488,1401-1450,1458-1460,1467,1475,1496-1502,1504-1511,1513-1544,1610-1611,1614-1617,1625-1628,1630,1633-1634,1643,1645,1679,1761-1869,1873,1875-1877,1925-1929,1949-1953
+paseo-multi-repo/client/store/ui-store.ts
+  s_ba769073b0204d::t_86e49e40d1b3a9 2-3,29,32,35,54,68,76,85-89,116,118-120,138-140,177,294-325,343-345,489-1230,1260-1261,1263-1264,1268-1269,1271,1274,1279-1288,1290,1361-1381,1566-1587,1942-1954
+paseo-multi-repo/client/store/use-device-ui-store-sync.ts
+  s_d45a0e7d49503e::t_8c6298b2e860d4 1-90
+paseo-multi-repo/client/wizard/CreateWorkspaceScreen.tsx
+  s_416512eebb14b5::t_15866947de3ed6 30,863-864
+paseo-multi-repo/shared/schema.ts
+  s_416512eebb14b5::t_e69130e2d686a7 131-181
+paseo-multi-repo/tests/create-session-model.test.ts
+  s_ad480abff01116::t_c5d20349e66f3e 1-90
+paseo-multi-repo/tests/device-ui-store-sync.test.ts
+  s_ba769073b0204d::t_e01240fdff6989 1-1080
+paseo-multi-repo/tests/e2e/msg001-cases.mjs
+  s_416512eebb14b5::t_f22c3b166799cd 288-299
+paseo-multi-repo/tests/e2e/paseo-multi-repo.e2e.mjs
+  s_ba769073b0204d::t_27fb308358bf55 51-52
+paseo-multi-repo/tests/sidebar-icon-chevron-order.test.ts
+  s_416512eebb14b5::t_2eb93a90b47836 10-11,16,29-30,48-50,52-53,70-72,75-77,83,113-119,124-126,129-132,134-137,144-146,151-154,158,162-163,171-173,175-177,182,187,197-199,201-203,206-208,212-214,219-223,227,230,237-239,244-249,251,253,256,262,265,277-278,286,295-297,300-302,306-308,313,316,325,328-331
+paseo-multi-repo/tests/sidebar-model.test.ts
+  s_416512eebb14b5::t_a9a300e89b147c 7-8,13-16,1922-2261
+paseo-multi-repo/tests/ui-store.test.ts
+  s_ba769073b0204d::t_c8f09fd39f576b 482,1219-1308
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "f2c703bb30770476db59660a862e02f519138d23",
+  "prompts": {},
+  "sessions": {
+    "s_13cc78b41592eb": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f8bd7021-89d6-4a48-a5b8-017db9279c77",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_416512eebb14b5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e1afaf21-7bfc-452c-975c-aba1bc4f15f1",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_ad480abff01116": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "acdb4378-8625-41ad-8652-c51b3dccd7ce",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_ba769073b0204d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "db07d0cc-e0bf-4cfc-86da-b2870cb9c626",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_d45a0e7d49503e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "69dc65e5-09fa-4893-b0e6-5d0b9256478b",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
