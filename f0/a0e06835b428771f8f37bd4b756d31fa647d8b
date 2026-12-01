@@ -1,0 +1,87 @@
+session-dock/client/ui-state.ts
+  s_bbc89f20db51bf::t_5c9dc0b8608560 8,98-103,114,159-161,163,190-194,197,282,288-297,300,374-392,411,413-418
+session-dock/client/web.ts
+  s_bbc89f20db51bf::t_8a9ec158ee6a18 6,16,37,48,67-70,93-94,110-111,137-141,145,157-186,188,190-193,195-220,506,508,516-561,569-576,578-587,590-596,598-618,621-623,628,634-643,645,649,653,656-661,706,770-791,975-976,986-990,1002-1019,1092-1194,1196-1197,1199-1201,1203-1212,1222-1223,1230-1241,1412-1428,1432,1438-1450,1454-1455,1457-1529,1710-1740,1746-1750,1756-1757,1764-1767,1769-1777,1788,1790-1817,1819-1852,1857-1859,1873-1875,1969-1972,1974,1989,1998-2250,2260,2263,2267-2269,2271-2272,2278-2279,2282-2283,2286-2289,2314-2315,2318,2323,2333,2345,2356,2380-2382,2391-2393,2399-2439,2441-2445,2447,2450-2454,2456-2493,2532-2533,2535-2536,2539-2540,2542-2543,2545-2547,2557-2559,2564,2567-2568,2570-2574,2578,2580-2581,2591,2594-2595,2598,2601,2605-2610,2612,2614-2615,2618,2623,2629-2637,2642,2646-2647,2652-2653,2655-2657,2663,2667-2668,2675-2677,2685,2690-2702,2707-2716,2718-2740
+session-dock/index.client.tsx
+  s_8aed204fece7b2::t_b195440dd5080c 26,34,41-42,77-81,180,187-211,247,250-260,475,477,481-483,518,525,531-533,548,576-594,614-618,652-653,781
+session-dock/server/summarizer.ts
+  s_033b2b22984d6e::t_6f1599bff60fd4 13-14,143,145,147,155-157,327-328
+session-dock/shared/hud-rules.ts
+  s_46c479bb5a0a98::t_7432f75b0a38c9 159-161,163-171,173-174,176-205,211,214-228,230,232-742,830-832,840,881,885,904,1186-1189,1309-1310
+session-dock/shared/rpc.ts
+  s_033b2b22984d6e::t_c6ef15f88b3833 63-64
+session-dock/shared/subagents.ts
+  s_033b2b22984d6e::t_677f824d67b531 98-103,105-106,108-113,116-117,123-124,129-142,144,147,158,160,260-281
+session-dock/tests/client-hud-web.test.ts
+  s_46c479bb5a0a98::t_681056db0fc28d 6-12,25-28,37,129,137-138,140-143,250,260,355,359,1033-2036
+session-dock/tests/hud-rules.test.ts
+  s_46c479bb5a0a98::t_49bba698440052 9,12,375-618
+session-dock/tests/index-client-lifecycle.test.ts
+  s_deb45bd2b619a2::t_ac1a6d1178ad7b 54-57,59,123-126,533,622,837,872,1109,1147,1452,1472,1620-1711
+session-dock/tests/subagents.test.ts
+  s_033b2b22984d6e::t_632bd2d45366f7 9,17,65-66,80-85,100-101,103-104,106-126
+session-dock/tests/summarizer.test.ts
+  s_1737b684a40ea6::t_de2c0e9083744f 601-677
+session-dock/tests/timeline-and-server.test.ts
+  s_bbc89f20db51bf::t_44d2fa15ba1d37 984-985
+session-dock/tests/ui-state.test.ts
+  s_bbc89f20db51bf::t_ea42c1136a6c52 245-249,252-254,270-326,449-475
+session-dock/tsconfig.json
+  s_1737b684a40ea6::t_2a6a26fc3c7a77 23-25
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612011236.39",
+  "base_commit_sha": "f0a0e06835b428771f8f37bd4b756d31fa647d8b",
+  "prompts": {},
+  "sessions": {
+    "s_033b2b22984d6e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d6bcd56b-e235-4a8a-bca7-ee73f6855d07",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_1737b684a40ea6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "84ee4cc4-1c1b-4382-be1f-f2b6a79b7db2",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_46c479bb5a0a98": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2a0b9fd2-875b-4a4d-8b06-a6cb99fc25c3",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_8aed204fece7b2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1f217535-697f-42af-8601-61ddf7958598",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bbc89f20db51bf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d8e2ccb7-d66e-4782-a480-18f590dc210f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_deb45bd2b619a2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d86f9394-9da0-45d3-b2f5-e110ab349b62",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
