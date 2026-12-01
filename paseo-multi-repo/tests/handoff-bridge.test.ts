@@ -704,6 +704,9 @@ test("MRS-001 F1 P1-04: isUnsupportedThinkingOptionError 精确归因且无关�
     { field: "model", message: "invalid value (thinkingOptionId was high)" }, // 结构化明确指向 model 而非 thinkingOptionId
     { message: "request failed", issues: [{ path: ["thinkingOptionId"], message: "temporary timeout" }] }, // F3 P1-04 反例：issues 命中路径但原因仅为临时超时
     { message: "thinkingOptionId is not supported", issues: [{ path: ["thinkingOptionId"], message: "unsupported" }, { path: ["model"], message: "invalid" }] }, // F3 P1-04 反例：存在非 thinkingOptionId 的其他字段错误时禁止仅降级 thinkingOptionId
+    { code: "UNSUPPORTED_THINKING_OPTION", message: "unsupported", issues: [{ path: ["thinkingOptionId"], message: "unsupported" }, { path: ["model"], message: "invalid" }] }, // 改动原因：补充 R2 P1-04 混合错误+顶层 code 反例；业务背景：防止顶层 code 抢跑触发误降级；影响范围：tests/handoff-bridge.test.ts
+    { field: "thinkingOptionId", message: "unsupported", issues: [{ path: ["thinkingOptionId"], message: "unsupported" }, { path: ["model"], message: "invalid" }] }, // 改动原因：补充 R2 P1-04 混合错误+顶层 field 反例；业务背景：防止顶层 field 抢跑触发误降级；影响范围：tests/handoff-bridge.test.ts
+    { code: "UNSUPPORTED_THINKING_OPTION", message: "request failed", issues: [{ path: ["thinkingOptionId"], message: "temporary timeout" }] }, // 改动原因：补充 R2 P1-04 临时超时 issues+顶层 code 反例；业务背景：防止超时借顶层 code 绕过结构化核验；影响范围：tests/handoff-bridge.test.ts
   ]; // 结束反例列表
   for (const err of unrelatedErrors) { // 逐一断言返回 false
     assert.equal(isUnsupportedThinkingOptionError(err), false, `无关错误不应被归因为 thinkingOptionId 不支持: ${JSON.stringify(err)}`); // 断言 false
@@ -731,6 +734,8 @@ test("MRS-001 F1 P1-04: isUnsupportedThinkingOptionError 精确归因且无关�
     new Error("model is invalid (request payload included thinkingOptionId)"), // 反例 1：外层模型错误附带字段名
     new Error("thinkingOptionId is valid but model is invalid"), // 反例 2（F3 P1-04）：跨子句换主语
     { message: "request failed", issues: [{ path: ["thinkingOptionId"], message: "temporary timeout" }] }, // 反例 3（F3 P1-04）：issues 仅路径命中但原因为临时超时
+    { code: "UNSUPPORTED_THINKING_OPTION", message: "unsupported", issues: [{ path: ["thinkingOptionId"], message: "unsupported" }, { path: ["model"], message: "invalid" }] }, // 改动原因：端到端验证 R2 P1-04 混合 issues+顶层 code 反例仅调用 1 次 create；业务背景：封堵 T5-B3 实测误降级路径；影响范围：tests/handoff-bridge.test.ts
+    { field: "thinkingOptionId", message: "unsupported", issues: [{ path: ["thinkingOptionId"], message: "unsupported" }, { path: ["model"], message: "invalid" }] }, // 改动原因：端到端验证 R2 P1-04 混合 issues+顶层 field 反例仅调用 1 次 create；业务背景：封堵 T5-B3 实测误降级路径；影响范围：tests/handoff-bridge.test.ts
   ]; // 结束端到端反例数组
   for (const negErr of e2eNegativeErrors) { // 逐一跑 executeUpgradeHandoff 端到端验证
     const { api, ledger } = createMockHandoffEnv({ // 构造注入反例错误的测试桩
@@ -754,27 +759,35 @@ test("MRS-001 F1 P1-04: isUnsupportedThinkingOptionError 精确归因且无关�
     assert.equal(ledger.createCalls.length, 1, `反例错误绝不得触发第二次 -no-thinking create: ${JSON.stringify(negErr)}`); // 校验仅 1 次 create
   } // 结束端到端反例循环
 
-  // 端到端正例：明确不支持 thinkingOptionId 时允许触发唯一一次 -no-thinking 降级并成功
-  const positiveEnv = createMockHandoffEnv({ // 构造合法不支持降级正例桩
-    timelineEntries: [{ seq: 1, item: { type: "user_message", text: "校验合法降级正例" } }], // 最小时间线
-    createScript: [ // 首次报 thinkingOptionId 不支持，二次剥离 thinkingOptionId 成功
-      { kind: "throw", error: new Error("thinkingOptionId: invalid value") }, // 合法正例错误
-      { kind: "ok", agentId: "ag-fallback-ok" }, // 降级创建成功
-    ], // 结束脚本
-  }); // 结束桩构造
-  const posRes = await executeUpgradeHandoff({ // 执行正例 Handoff
-    paseo: positiveEnv.api, // 注入桩
-    targetWorkspaceId: "ws-target-p104-ok", // 目标工作区
-    targetTitle: "正例降级验证", // 标题
-    targetMeta: makeTargetMeta(), // 元数据
-    sourceWorkspaceId: "ws-source", // 源工作区
-    sourceAgentId: "ag-main-1", // 源会话
-    isRetry: false, // 首次
-    persistHandoffState: async () => {}, // 空持久化
-  }); // 结束执行
-  assert.equal(posRes.status, "succeeded", "合法不支持错误应通过 -no-thinking 降级成功"); // 断言成功
-  assert.equal(positiveEnv.ledger.createCalls.length, 2, "合法降级应恰好调用 2 次 create"); // 断言 2 次调用
-  assert.ok(String(positiveEnv.ledger.createCalls[1]!.idempotencyKey ?? "").endsWith("-no-thinking"), "第 2 次 create 必须使用 -no-thinking 幂等键"); // 断言幂等键后缀
+  // 端到端正例：明确不支持 thinkingOptionId 时（文本/顶层 code/顶层 field/纯 thinking issues）均允许触发唯一一次 -no-thinking 降级并成功
+  const e2ePositiveErrors: unknown[] = [ // 改动原因：扩展 R2 P1-04 端到端正例覆盖顶层 code/field 与纯 thinking issues（P1-04）；业务背景：确保 issues 提前后原有合法降级通道全部完好；影响范围：tests/handoff-bridge.test.ts
+    new Error("thinkingOptionId: invalid value"), // 合法文本正例错误
+    { code: "UNSUPPORTED_THINKING_OPTION", message: "Bad request" }, // 改动原因：验证无 issues 顶层 code 仍正常降级；业务背景：保留结构化错误码降级通道；影响范围：tests/handoff-bridge.test.ts
+    { field: "thinkingOptionId", message: "unsupported value" }, // 改动原因：验证无 issues 顶层 field 仍正常降级；业务背景：保留结构化字段降级通道；影响范围：tests/handoff-bridge.test.ts
+    { message: "validation failed", issues: [{ path: ["thinkingOptionId"], message: "Invalid option" }] }, // 改动原因：验证纯 thinkingOptionId issues 仍正常降级；业务背景：保留校验列表降级通道；影响范围：tests/handoff-bridge.test.ts
+  ]; // 结束端到端正例集合
+  for (const posErr of e2ePositiveErrors) { // 改动原因：逐一端到端校验正例触发唯一一次 -no-thinking create；业务背景：回归保障；影响范围：tests/handoff-bridge.test.ts
+    const positiveEnv = createMockHandoffEnv({ // 构造合法不支持降级正例桩
+      timelineEntries: [{ seq: 1, item: { type: "user_message", text: "校验合法降级正例" } }], // 最小时间线
+      createScript: [ // 首次报 thinkingOptionId 不支持，二次剥离 thinkingOptionId 成功
+        { kind: "throw", error: posErr as Error }, // 合法正例错误
+        { kind: "ok", agentId: "ag-fallback-ok" }, // 降级创建成功
+      ], // 结束脚本
+    }); // 结束桩构造
+    const posRes = await executeUpgradeHandoff({ // 执行正例 Handoff
+      paseo: positiveEnv.api, // 注入桩
+      targetWorkspaceId: "ws-target-p104-ok", // 目标工作区
+      targetTitle: "正例降级验证", // 标题
+      targetMeta: makeTargetMeta(), // 元数据
+      sourceWorkspaceId: "ws-source", // 源工作区
+      sourceAgentId: "ag-main-1", // 源会话
+      isRetry: false, // 首次
+      persistHandoffState: async () => {}, // 空持久化
+    }); // 结束执行
+    assert.equal(posRes.status, "succeeded", `合法不支持错误应通过 -no-thinking 降级成功: ${JSON.stringify(posErr)}`); // 断言成功
+    assert.equal(positiveEnv.ledger.createCalls.length, 2, `合法降级应恰好调用 2 次 create: ${JSON.stringify(posErr)}`); // 断言 2 次调用
+    assert.ok(String(positiveEnv.ledger.createCalls[1]!.idempotencyKey ?? "").endsWith("-no-thinking"), "第 2 次 create 必须使用 -no-thinking 幂等键"); // 断言幂等键后缀
+  } // 结束端到端正例循环
 }); // 结束 P1-04 测试
 
 test("MRS-001 F1 P1-05: 结构化 JSON 引号凭据脱敏与首次 refresh 异常响应/落盘统一清洗", async () => { // 验证 JSON 字段脱敏与全失败路径脱敏

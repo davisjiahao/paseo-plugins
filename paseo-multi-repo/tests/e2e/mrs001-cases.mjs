@@ -156,6 +156,74 @@ export function observeMrsBrowser(page, port) { // 收集隔离连接的生命�
   return records; // 逐例证据引用此运行时账本。
 } // 结束浏览器监听。
 
+/**
+ * 改动原因：新增并导出 TC22 隔离桌面通知驱动实调与展示/点击/导航硬断言纯辅助函数（R2 P1-08）；
+ * 业务背景：遵守 04-test-plan.md:210，防止 desktopConnected=true 且设置 MRS_DESKTOP_NOTIFICATION_DRIVER 时跳过驱动调用而误报 PASS；
+ * 影响范围：tests/e2e/mrs001-cases.mjs（TC-MRS001-22）、tests/tc22-desktop-driver.test.ts。
+ */
+export async function verifyDesktopNotificationsWithDriver({ // 导出 TC22 桌面通知驱动实调与硬断言纯辅助函数
+  desktopConnected, // 隔离端口是否接入真实 Paseo 桌面进程
+  driverPath, // 隔离桌面通知点击驱动模块绝对路径
+  client, // 隔离宿主 DaemonClient 实例
+  page, // 隔离 Playwright 页面实例
+  manifest, // 本轮隔离运行清单
+  workspaceId, // 预期点击后导航目标多仓 workspaceId
+  notifications, // TC22 捕获的真实 plugin.notification 帧列表
+  block: onBlocked = block, // 环境缺能力回调（默认复用模块内 block 标记 BLOCKED）
+}) { // 开始驱动探测与硬断言校验
+  if (!desktopConnected) { // 隔离端口未接入桌面进程时保持 BLOCKED
+    onBlocked("真实终端 UI/RPC 与两次 Agent plugin.notification 载荷（<=1024B & open.workspaceId）均已闭环，隔离回环端口未绑定 Paseo 桌面观察端"); // 记为环境阻塞
+    return null; // 若自定义回调未抛错则安全终止后续驱动调用
+  } // 结束桌面连接判断
+  const normalizedDriverPath = typeof driverPath === "string" ? driverPath.trim() : ""; // 规范化驱动路径字符串
+  if (!normalizedDriverPath) { // 未配置桌面通知点击驱动时保持 BLOCKED
+    onBlocked("真实终端 UI/RPC 与两次 Agent plugin.notification 载荷（<=1024B & open.workspaceId）均已闭环；检测到桌面进程连接但未接入可驱动 macOS 原生通知点击导航的隔离桌面观察器"); // 记为环境阻塞
+    return null; // 安全终止后续驱动调用
+  } // 结束驱动路径空值判断
+  assert.ok(path.isAbsolute(normalizedDriverPath), "桌面通知驱动须指定绝对路径"); // 阻止相对路径解析到工作区外模块
+  const mod = await import(pathToFileURL(normalizedDriverPath).href); // 以 file URL 形式动态加载指定隔离桌面驱动
+  const driver = mod.default ?? mod; // 兼容 default 导出与命名导出两种模块形态
+  assert.equal(typeof driver?.probe, "function", "桌面通知驱动缺少 probe 方法"); // 强制驱动提供连通性探针
+  assert.equal(typeof driver?.verifyNotifications, "function", "桌面通知驱动缺少 verifyNotifications 方法"); // 强制驱动提供展示与点击导航核验方法
+  const ready = await driver.probe({ client, manifest, workspaceId }); // 先实调探针确认隔离桌面观察端真实就绪
+  if (ready !== true) { // 驱动探针未就绪时仍按环境缺能力记为 BLOCKED
+    onBlocked("隔离桌面通知驱动未就绪"); // 保持环境阻塞而非伪造 PASS/FAIL
+    return null; // 安全终止后续核验
+  } // 结束驱动探针就绪判断
+  const result = await driver.verifyNotifications({ client, page, manifest, workspaceId, notifications, expectedActions: ["attach", "detach"] }); // 实调驱动观测桌面展示、点击与实际导航目标
+  assert.ok(Array.isArray(result?.records), "桌面通知驱动 verifyNotifications 必须返回 records 数组"); // 断言返回结构化核验记录数组
+  assert.ok(result.records.length >= 2, `桌面通知驱动核验记录不足 2 条，实际 ${result.records.length}`); // 断言至少覆盖增删两条通知
+  for (const expectedAction of ["attach", "detach"]) { // 逐项校验 attach 与 detach 两条通知均真实闭环
+    const matched = result.records.filter((rec) => rec && rec.action === expectedAction); // 筛出当前动作对应的核验记录
+    assert.ok(matched.length >= 1, `桌面通知驱动核验记录缺少 ${expectedAction} 动作`); // 缺失任一动作立即失败（FAIL）
+    for (const rec of matched) { // 对该动作下的每条核验记录执行展示、点击与导航硬断言
+      assert.equal(rec.displayed, true, `${expectedAction} 桌面通知未实际展示（displayed !== true）`); // 断言通知确已在桌面展示
+      assert.equal(rec.clicked, true, `${expectedAction} 桌面通知未完成实际点击（clicked !== true）`); // 断言确已执行通知点击
+      assert.equal(rec.navigatedWorkspaceId, workspaceId, `${expectedAction} 桌面通知点击后导航目标错误：期望 ${workspaceId}，实际 ${String(rec.navigatedWorkspaceId)}`); // 断言点击后实际导航到当前多仓 workspaceId
+    } // 结束单条记录硬断言
+  } // 结束 attach/detach 动作覆盖校验
+  const expectedNotificationIds = Array.isArray(notifications) // 提取传入通知帧中的非空 notificationId 集合
+    ? notifications.map((item) => item?.notificationId).filter((id) => typeof id === "string" && id.trim().length > 0) // 过滤有效字符串 ID
+    : []; // 非数组时退回空集合
+  if (expectedNotificationIds.length > 0) { // 当捕获的通知帧带有 notificationId 时确认驱动核验记录非空且对齐
+    assert.ok(result.records.length > 0, "带有 notificationId 的通知必须产生非空驱动核验记录"); // 断言驱动核验记录不为空
+    const recordedIds = result.records.map((rec) => rec?.notificationId).filter((id) => typeof id === "string" && id.trim().length > 0); // 收集驱动返回记录中的 notificationId
+    if (recordedIds.length > 0) { // 若驱动记录附带 notificationId 则逐条核对覆盖
+      for (const expectedId of expectedNotificationIds) { // 遍历预期通知 ID
+        assert.ok(recordedIds.includes(expectedId), `桌面通知驱动核验记录缺少 notificationId=${expectedId}`); // 断言每条真实通知 ID 均被核验
+      } // 结束预期 ID 核对
+    } // 结束记录 ID 校验
+  } // 结束 notificationId 校验
+  return { // 返回完整取证对象供调用方落盘到 evidence.desktopNotificationVerification
+    driverPath: normalizedDriverPath, // 记录实际加载的驱动绝对路径
+    ready: true, // 记录探针就绪状态
+    workspaceId, // 记录期望导航目标工作区 ID
+    expectedNotificationIds, // 记录待核验的真实通知 ID 集合
+    records: result.records, // 保存驱动实测返回的展示/点击/导航记录
+    verifiedAt: new Date().toISOString(), // 记录取证完成时间戳
+  }; // 结束取证对象返回
+} // 结束 verifyDesktopNotificationsWithDriver
+
 export async function runMrsCases({ options, manifest, page, report, frames, tracePath, execSafe, paseoArgs, closeSettingsToMain }) { // 用真实浏览器和隔离 SDK 运行独立用例。
   const client = new DaemonClient({ url: `ws://127.0.0.1:${manifest.daemon.port}/ws`, clientId: randomUUID(), clientType: "cli", connectTimeoutMs: 8000, reconnect: { enabled: false } }); // 禁止连向本机正式实例或自动换目标。
   const cli = (...args) => JSON.parse(execSafe("paseo", paseoArgs([...args, "--json"]), { cwd: manifest.root, timeout: 15_000 })); // 本轮 daemon 的机器可读入口。
@@ -760,10 +828,19 @@ export async function runMrsCases({ options, manifest, page, report, frames, tra
       const connections = spawnSync("lsof", ["-nP", "-iTCP:" + manifest.daemon.port, "-sTCP:ESTABLISHED", "-Fpc"], { encoding: "utf8" }); // 查本轮回环端口是否实际接入原生桌面观察者。
       const clients = (connections.stdout ?? "").split("\n").filter((line) => line.startsWith("c")).map((line) => line.slice(1)); // 只记录进程名，避免保存命令行或配置。
       const desktopConnected = clients.some((name) => /^Paseo(?:$| )/.test(name) && name !== "Paseo Helper"); // 后台 daemon helper 与真实桌面观察端分别识别。
-      const desktopDriverConfigured = Boolean(process.env.MRS_DESKTOP_NOTIFICATION_DRIVER); // 区分是否接入可驱动原生通知点击导航的隔离桌面观察器
+      const driverPath = process.env.MRS_DESKTOP_NOTIFICATION_DRIVER ?? ""; // 改动原因：读取可控桌面通知驱动路径交由 verifyDesktopNotificationsWithDriver 实调核验（R2 P1-08）；业务背景：消除仅判非空即通过的假阳性；影响范围：TC-MRS001-22
+      const desktopDriverConfigured = Boolean(driverPath.trim()); // 标记是否配置桌面通知驱动路径
       evidence.desktopProbe = { pluginNotifications: features?.pluginNotifications === true, clients, exitCode: connections.status, desktopConnected, desktopDriverConfigured, notificationPermission: evidence.notificationPermission }; // 落盘宿主功能和真实桌面消费者探测。
-      if (!desktopConnected) block("真实终端 UI/RPC 与两次 Agent plugin.notification 载荷（<=1024B & open.workspaceId）均已闭环，隔离回环端口未绑定 Paseo 桌面观察端"); // 无桌面连接时保持环境阻塞。
-      if (!desktopDriverConfigured) block("真实终端 UI/RPC 与两次 Agent plugin.notification 载荷（<=1024B & open.workspaceId）均已闭环；检测到桌面进程连接但未接入可驱动 macOS 原生通知点击导航的隔离桌面观察器"); // 检测到本机桌面进程但缺可控原生通知点击驱动时按环境阻塞记账，既不死路 assert.fail 也不误判通过。
+      evidence.desktopNotificationVerification = await verifyDesktopNotificationsWithDriver({ // 改动原因：实调隔离桌面通知驱动并执行展示/点击/导航硬断言（R2 P1-08）；业务背景：遵守 04-test-plan.md:210，缺能力保持 BLOCKED、错误目标抛 AssertionError 记 FAIL、全真才落盘取证并 PASS；影响范围：TC-MRS001-22
+        desktopConnected, // 传递隔离回环端口桌面连接探测结果
+        driverPath, // 传递环境变量配置的桌面通知驱动绝对路径
+        client, // 传递隔离宿主 DaemonClient 实例
+        page, // 传递隔离浏览器 Playwright 页面实例
+        manifest, // 传递本轮隔离运行清单
+        workspaceId: ws.workspaceId, // 传递期望通知点击导航的目标 workspaceId
+        notifications: notifFrames, // 传递已捕获的两条真实 plugin.notification 帧
+        block, // 传递环境阻塞标记回调
+      }); // 落盘完整桌面通知驱动核验取证对象
     }, // 结束 TC22。
     async "23"(evidence) { // 从锁定基线取旧版 schema，确认真实旧资产对新字段的写回限制。
       seed("23"); // 使用初始 1-repo 与真实追加事件构造新 meta。

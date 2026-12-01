@@ -217,29 +217,10 @@ const REASON_BEFORE_THINKING_RE = /\b(?:unsupported|not\s+supported|does\s+not\s
  * 影响范围：server/handoff-bridge.ts、tests/handoff-bridge.test.ts。
  */
 export function isUnsupportedThinkingOptionError(err: unknown): boolean { // 导出精确 thinkingOptionId 降级错误判定纯函数
-  if (err && typeof err === "object") { // 优先检查结构化错误对象中的显式字段或错误码
+  if (err && typeof err === "object") { // 改动原因：结构化错误优先核验 issues/details 列表再评估顶层 code/field（P1-04）；业务背景：防止混合错误或超时 issues 借顶层字段误触发二次 -no-thinking create；影响范围：server/handoff-bridge.ts
     const record = err as Record<string, unknown>; // 读取结构化属性
-    const rawCode = typeof record.code === "string" ? record.code.trim() : ""; // 提取错误码
-    if (rawCode && THINKING_ERROR_CODE_RE.test(rawCode)) { // 命中明确的 thinkingOption 不支持错误码
-      return true; // 结构化确诊
-    } // 结束错误码判定
-
-    const explicitField = // 提取结构化显式指明的出错字段名（field / param）
-      typeof record.field === "string"
-        ? record.field.trim()
-        : typeof record.param === "string"
-          ? record.param.trim()
-          : ""; // 无显式字段名时为空串
-    if (explicitField) { // 结构化错误已明确归因到具体字段时，仅当该字段为 thinkingOptionId 才允许返回 true
-      if (!THINKING_FIELD_TOKEN_RE.test(explicitField)) { // 明确指向 model 等其他字段时立刻短路返回 false
-        return false; // 拒绝误降级
-      } // 结束其他字段短路
-      const msg = formatUnknownError(err); // 提取关联描述
-      return THINKING_REASON_SEMANTIC_RE.test(msg); // 复用统一语义正则核验存在不支持/无效语义
-    } // 结束显式字段判定
-
-    const issues = Array.isArray(record.issues) ? record.issues : Array.isArray(record.details) ? record.details : null; // 兼容 Zod/校验数组 issues/details
-    if (issues && issues.length > 0) { // 结构化问题列表存在时逐条核验字段归属与单项自身语义，杜绝外层串味与其他字段误降级（P1-04 F3）
+    const issues = Array.isArray(record.issues) ? record.issues : Array.isArray(record.details) ? record.details : null; // 改动原因：提前提取 Zod/校验数组 issues/details（P1-04）；业务背景：混合包装错误下 issues 必须优先于顶层 code/field 排他生效；影响范围：isUnsupportedThinkingOptionError
+    if (issues && issues.length > 0) { // 改动原因：先于顶层 rawCode/explicitField 核验结构化问题列表（P1-04）；业务背景：避免外层 UNSUPPORTED_THINKING_OPTION 或 field=thinkingOptionId 掩盖 model 等其他字段错误；影响范围：isUnsupportedThinkingOptionError
       let hasFieldScopedIssue = false; // 标记列表中是否存在字段级结构化校验项
       let hasOtherFieldIssue = false; // 标记是否存在非 thinkingOptionId 字段错误
       let matchedThinkingIssue = false; // 标记是否存在明确归因且语义不支持的 thinkingOptionId 项
@@ -262,13 +243,32 @@ export function isUnsupportedThinkingOptionError(err: unknown): boolean { // 导
           hasOtherFieldIssue = true; // 存在其他字段错误时绝不允许仅剥离 thinkingOptionId 重试
         } // 结束字段分流
       } // 结束 issues 遍历
-      if (hasOtherFieldIssue) { // 存在非 thinkingOptionId 字段错误立即短路拒绝降级
+      if (hasOtherFieldIssue) { // 改动原因：存在非 thinkingOptionId 字段错误时无视顶层 code/field 立即返回 false（P1-04）；业务背景：混合错误严禁误降级；影响范围：isUnsupportedThinkingOptionError
         return false; // 防止其他字段错误触发无效二次 create
       } // 结束其他字段短路
-      if (hasFieldScopedIssue) { // 字段级结构化列表已给出明确归因时，以该列表单项语义核验结果为唯一依据
+      if (hasFieldScopedIssue) { // 改动原因：存在字段级结构化项时以单项语义校验结果为唯一依据（P1-04）；业务背景：防止仅含 temporary timeout 的 issues 借顶层 code 绕过；影响范围：isUnsupportedThinkingOptionError
         return matchedThinkingIssue; // 仅当单项语义确为不支持/无效时返回 true
       } // 结束字段级结构化列表短路
     } // 结束 issues 判定
+
+    const rawCode = typeof record.code === "string" ? record.code.trim() : ""; // 改动原因：仅在不存在字段级结构化问题列表后评估顶层错误码（P1-04）；业务背景：保留纯顶层 code 合法降级能力；影响范围：isUnsupportedThinkingOptionError
+    if (rawCode && THINKING_ERROR_CODE_RE.test(rawCode)) { // 命中明确的 thinkingOption 不支持错误码
+      return true; // 结构化确诊
+    } // 结束错误码判定
+
+    const explicitField = // 改动原因：仅在不存在字段级结构化问题列表与顶层错误码后评估顶层显式字段（P1-04）；业务背景：保留纯顶层 field 合法降级能力；影响范围：isUnsupportedThinkingOptionError
+      typeof record.field === "string" // 读取 field 属性
+        ? record.field.trim() // 去除首尾空白
+        : typeof record.param === "string" // 兼容 param 属性
+          ? record.param.trim() // 去除首尾空白
+          : ""; // 无显式字段名时为空串
+    if (explicitField) { // 结构化错误已明确归因到具体字段时，仅当该字段为 thinkingOptionId 才允许返回 true
+      if (!THINKING_FIELD_TOKEN_RE.test(explicitField)) { // 明确指向 model 等其他字段时立刻短路返回 false
+        return false; // 拒绝误降级
+      } // 结束其他字段短路
+      const msg = formatUnknownError(err); // 提取关联描述
+      return THINKING_REASON_SEMANTIC_RE.test(msg); // 复用统一语义正则核验存在不支持/无效语义
+    } // 结束显式字段判定
   } // 结束结构化判定
 
   const message = formatUnknownError(err); // 提取错误描述文本
