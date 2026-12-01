@@ -113,13 +113,14 @@ test("移动端设备级 UI Store 持久化与 Paseo 版本要求降级", async 
   const store = await import("../client/store/ui-store"); // 动态加载真实 ui-store 模块
   const syncBridge = await import("../client/store/use-device-ui-store-sync"); // 动态加载 React 桥接模块
 
-  await t.test("(b) 非 Web 端水合恢复全部 11 个持久化字段、不改写 hostHeaderNavCollapsed 且零保存死循环", async () => { // 验证非 Web 水合完整性与防回环保护
+  await t.test("(b) 非 Web 水合恢复 11 个设备字段，保留内存排序与导航偏好且不回写", async () => { // 验证通用设备文档的水合边界与防回环保护。
     mockPlatformOs = "ios"; // 切换模拟平台为 iOS 移动端
     const fakeWin = installFakeWindow(); // 注入伪造 window 用于监控是否误写 localStorage
     store.resetDeviceUiStoreSyncForTest(); // 清空设备同步调度器状态
     store.resetUiStoreForTest(); // 重置内存快照至默认态
 
     store.setHostHeaderNavCollapsed(true); // 预设仅 Web 有效的内存值，验证设备水合绝不覆盖该字段
+    store.setSidebarSortMode("recent_activity"); // 预设内存排序值，验证通用设备文档与独立排序隔离。
     let saveCalls = 0; // 记录水合期间是否误触发 save
     const binding = store.bindDeviceUiStorePersistence({ // 绑定一个活跃持久化端点监控写盘
       getState: () => ({ // 返回 ready 状态 mock
@@ -154,6 +155,7 @@ test("移动端设备级 UI Store 持久化与 Paseo 版本要求降级", async 
         toolbarCollapsed: true, // 折叠工具栏
         singleRepoIsolationMode: "local", // 单仓本地直开模式
         lastSessionSelection: { kind: "custom", provider: "codex", model: "gpt-5" }, // 上次会话选型
+        sidebarSortMode: "name", // 旧试验文档的排序字段不可覆盖内存状态。
         hostHeaderNavCollapsed: false, // 刻意夹带 Web 字段测试隔离保护
       }); // 完成设备水合
 
@@ -170,11 +172,13 @@ test("移动端设备级 UI Store 持久化与 Paseo 版本要求降级", async 
       assert.equal(snap.toolbarCollapsed, true); // 校验字段 9 恢复
       assert.equal(snap.singleRepoIsolationMode, "local"); // 校验字段 10 恢复
       assert.deepEqual(snap.lastSessionSelection, { kind: "custom", provider: "codex", model: "gpt-5" }); // 校验字段 11 恢复
+      assert.equal(snap.sidebarSortMode, "recent_activity"); // 通用设备水合保留内存排序值。
       assert.equal(snap.hostHeaderNavCollapsed, true); // 校验 Web 专属字段未被水合覆写
       assert.equal(fakeWin.writes.length, 0); // 非 Web 水合绝不调用 localStorage.setItem
 
       const serialized = store.serializeDeviceUiState(snap); // 测试 serializeDeviceUiState 输出结构
       assert.equal("hostHeaderNavCollapsed" in serialized, false); // 序列化结果不含 Web 专属字段
+      assert.equal("sidebarSortMode" in serialized, false); // 通用设备持久化只写原来十一项偏好。
       assert.equal(serialized.diffViewMode, "split"); // 序列化结果准确反映最新设备偏好
 
       await waitMs(320); // 等待超过防抖周期确认纯净水合不会触发保存死循环

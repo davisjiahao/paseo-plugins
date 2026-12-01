@@ -16,9 +16,9 @@ import { // 引入 ui-store 模块级水合与单一写盘调度器接口
 /**
  * 运行时安全读取宿主注入的 `useSettings`（与 `useSafeHosts` 同理：Node `tsx` 下 `dist/client/index.js` 未直接导出该 Hook，避免模块加载崩溃）。
  * 原因：既保证真实 Paseo 客户端（iOS/Android/Web）正常调用宿主提供的 `useSettings`，又保证在 Node 单测与缺能力旧宿主上安全降级为内存态。
- * 影响范围：`NativeDeviceUiStoreSync` 内部设备设置读取与持久化写盘。
+ * 影响范围：通用设备偏好与原生侧栏排序的设备设置读取与持久化写盘。
  */
-const useSafeSettings: <Schema extends ZodType>( // 定义带降级兜底的安全 useSettings 包装器
+export const useSafeSettings: <Schema extends ZodType>( // 供两个原生设备文档复用宿主能力检测。
   definition: SettingsDefinition<Schema>, // 接收 defineSettings 声明的设置契约
 ) => SettingsState<Schema> | null = // 宿主缺失该 Hook 时返回 null 触发安全内存降级
   typeof (pluginClient as { useSettings?: unknown }).useSettings === "function" // 运行时检测宿主是否注入 useSettings

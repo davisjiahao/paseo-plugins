@@ -1534,4 +1534,50 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
     } // 结束外层 finally
   }); // 结束 P1-06 对账清理单测
 
+  await t.test("sidebarSortMode: 默认值、立即持久化、重启恢复、坏值清洗及跨标签同步", () => {
+    mockPlatformOs = "web";
+    const fakeWin = installFakeWindow();
+    store.resetUiStoreForTest();
+
+    assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "default");
+
+    let notifyCount = 0;
+    const unsub = store.subscribeUiStore(() => {
+      notifyCount += 1;
+    });
+    try {
+      store.setSidebarSortMode("recent_activity");
+      assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "recent_activity");
+      assert.equal(notifyCount, 1);
+      assert.equal(
+        web.readLocalJson<{ sidebarSortMode?: string }>(store.UI_STORE_STORAGE_KEY, {}).sidebarSortMode,
+        "recent_activity",
+      );
+
+      // 相同值幂等不重复通知
+      store.setSidebarSortMode("recent_activity");
+      assert.equal(notifyCount, 1);
+
+      // 切换为按名称并模拟重启重载
+      store.setSidebarSortMode("name");
+      const reloaded = store.reloadUiStoreFromStorage();
+      assert.equal(reloaded.sidebarSortMode, "name");
+
+      // 非法枚举与旧快照缺字段均安全回退 "default"
+      assert.equal(store.sanitizeUiStoreState({ sidebarSortMode: "invalid-mode" }).sidebarSortMode, "default");
+      assert.equal(store.sanitizeUiStoreState({ toolbarCollapsed: true }).sidebarSortMode, "default");
+      assert.equal(store.sanitizeUiStoreState({ sidebarSortMode: "newest" }).sidebarSortMode, "newest");
+
+      // 跨标签 storage 事件同步
+      fakeWin.localStorage.setItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ sidebarSortMode: "newest" }),
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY);
+      assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "newest");
+    } finally {
+      unsub();
+    }
+  });
+
 });

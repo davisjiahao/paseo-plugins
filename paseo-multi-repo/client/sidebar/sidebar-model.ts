@@ -2,6 +2,8 @@ import type { MultiRepoMeta, RepoBinding } from "../../shared/schema";
 // 复用路径末级提取纯函数，供无 git 仓库归属的工作区回退显示工作区目录名（basename of cwd）
 import { basenameOfPath } from "../wizard/repo-utils";
 
+export type SidebarSortMode = "default" | "recent_activity" | "newest" | "name";
+
 /**
  * 侧边栏工作区最小视图快照结构（兼容 `PluginWorkspaceSnapshot` 与单测 mock）。
  */
@@ -20,6 +22,8 @@ export interface WorkspaceLike {
   readonly branch: string | null;
   readonly indicator: "needs_input" | "failed" | "running" | "attention" | "done";
   readonly diffStat: { readonly additions: number; readonly deletions: number } | null;
+  readonly createdAt?: string | null;
+  readonly lastPromptAt?: string | null;
   readonly background?: boolean;
   readonly archivingAt?: string | null;
   readonly project?: { readonly key: string };
@@ -59,6 +63,8 @@ export interface AgentLike {
   readonly parentAgentId?: string | null;
   readonly background?: boolean;
   readonly labels?: Readonly<Record<string, string>>;
+  readonly createdAt?: string | null;
+  readonly lastActivityAt?: string | null;
   /** S1-cli: 用于读取服务端写入的结构化 `multiRepoRepoAlias` 字段。 */
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
@@ -296,12 +302,111 @@ function buildAcyclicParentMap<A extends AgentLike>( // 抽离公共无环父边
   return parentOf; // 返回无环父边表
 } // 结束 buildAcyclicParentMap
 
+const SIDEBAR_NAME_COLLATOR = new Intl.Collator(["zh-Hans-CN", "zh-CN", "en"], {
+  numeric: true,
+  sensitivity: "base",
+});
+
+function parseTimestampMs(raw: string | null | undefined): number | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function maxTimestampMs(values: readonly (number | null)[]): number | null {
+  let max: number | null = null;
+  for (const val of values) {
+    if (val !== null && (max === null || val > max)) {
+      max = val;
+    }
+  }
+  return max;
+}
+
+function compareOptionalDesc(
+  a: number | null,
+  b: number | null,
+  aIdx: number,
+  bIdx: number,
+): number {
+  if (a === null && b === null) return aIdx - bIdx;
+  if (a === null) return 1; // 缺失时间排在同级末尾
+  if (b === null) return -1;
+  if (a !== b) return b - a;
+  return aIdx - bIdx; // 相同值沿用原顺序
+}
+
+function compareNamesAsc(aTitle: string, bTitle: string, aIdx: number, bIdx: number): number {
+  const cmp = SIDEBAR_NAME_COLLATOR.compare(aTitle, bTitle);
+  return cmp !== 0 ? cmp : aIdx - bIdx;
+}
+
+function sortWithOriginalOrder<T>(
+  items: readonly T[],
+  compare: (a: { readonly item: T; readonly index: number }, b: { readonly item: T; readonly index: number }) => number,
+): T[] {
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort(compare)
+    .map((entry) => entry.item);
+}
+
+function resolveAgentCreatedMs(agent: AgentLike): number | null {
+  return parseTimestampMs(agent.createdAt);
+}
+
+function resolveAgentActivityMs(agent: AgentLike): number | null {
+  return parseTimestampMs(agent.lastActivityAt) ?? parseTimestampMs(agent.createdAt);
+}
+
+function resolveAgentDisplayTitle(agent: AgentLike): string {
+  return agent.title?.trim() || agent.provider;
+}
+
+function sortAgentsAtSiblingLevel<A extends AgentLike>(
+  list: readonly A[],
+  sortMode: SidebarSortMode,
+): A[] {
+  if (sortMode === "default" || list.length <= 1) {
+    return [...list];
+  }
+  return sortWithOriginalOrder(list, (a, b) => {
+    if (sortMode === "newest") {
+      return compareOptionalDesc(
+        resolveAgentCreatedMs(a.item),
+        resolveAgentCreatedMs(b.item),
+        a.index,
+        b.index,
+      );
+    }
+    if (sortMode === "recent_activity") {
+      return compareOptionalDesc(
+        resolveAgentActivityMs(a.item),
+        resolveAgentActivityMs(b.item),
+        a.index,
+        b.index,
+      );
+    }
+    return compareNamesAsc(
+      resolveAgentDisplayTitle(a.item),
+      resolveAgentDisplayTitle(b.item),
+      a.index,
+      b.index,
+    );
+  });
+}
+
 /**
  * 按 `parentAgent`（兼容跨层嵌套）构建父子会话树，统计每个父节点的总后代子会话数与运行中子会话数。
  * 遇到缺失父节点或循环引用时自动断环提升为根节点，防止死循环或丢失会话。
  * S6: 内部 Map 键与 `node.key` 全部使用 `toHostScopedKey(agent.hostId, agent.id)`，隔离不同 Host 的同裸 ID。
  */
-export function buildAgentForest<A extends AgentLike>(agents: readonly A[]): AgentTreeNode<A>[] {
+export function buildAgentForest<A extends AgentLike>(
+  agents: readonly A[],
+  sortMode: SidebarSortMode = "default",
+): AgentTreeNode<A>[] {
   // 复用无环父边映射，确保与多仓分区算法使用完全一致的同 Host 父链断环语义
   const parentOf = buildAcyclicParentMap(agents);
 
@@ -336,7 +441,7 @@ export function buildAgentForest<A extends AgentLike>(agents: readonly A[]): Age
       };
     }
     visiting.add(selfKey);
-    const directChildren = childrenMap.get(selfKey) ?? [];
+    const directChildren = sortAgentsAtSiblingLevel(childrenMap.get(selfKey) ?? [], sortMode);
     const childNodes = directChildren.map(buildNode);
     visiting.delete(selfKey);
 
@@ -357,7 +462,7 @@ export function buildAgentForest<A extends AgentLike>(agents: readonly A[]): Age
     };
   };
 
-  return roots.map(buildNode);
+  return sortAgentsAtSiblingLevel(roots, sortMode).map(buildNode);
 }
 
 /**
@@ -623,6 +728,7 @@ export function matchAgentRepoAlias(
 export function partitionMultiRepoAgents<A extends AgentLike>( // 多仓工作区会话唯一归位纯函数
   agents: readonly A[], // 当前多仓工作区下的全部会话
   repos: readonly RepoBinding[], // 当前多仓工作区子仓定义（保留原始顺序）
+  sortMode: SidebarSortMode = "default", // 同级会话排序方式，默认维持原顺序
 ): MultiRepoAgentPartition<A> { // 返回互斥划分后的聚合区森林与每仓分组
   const validAliases = new Set(repos.map((r) => r.alias).filter((alias) => alias.length > 0)); // 构造当前有效子仓 alias 集合
   const parentOf = buildAcyclicParentMap(agents); // 复用同 Host 无环父边映射防环与防跨主机串扰
@@ -726,14 +832,14 @@ export function partitionMultiRepoAgents<A extends AgentLike>( // 多仓工作�
       return { ...node, children }; // 无归位后代保持可选字段缺省
     }); // 结束 attachDelegatedCounts
 
-  const rawUnassignedForest = buildAgentForest(unassignedAgents); // 构建聚合区父子森林
+  const rawUnassignedForest = buildAgentForest(unassignedAgents, sortMode); // 构建聚合区父子森林
   const unassignedForest = attachDelegatedCounts(rawUnassignedForest); // 回填聚合区祖先归位计数
   const repoGroups: MultiRepoSessionGroup<A>[] = repos.map((repo) => { // 严格按 meta.repos 顺序构建每仓独立森林
     const bucket = agentsByAlias.get(repo.alias) ?? []; // 读取对应子仓桶
     return {
       repo, // 保留完整 RepoBinding 供 UI 渲染子仓行与操作菜单
       agents: bucket, // 该子仓归位会话扁平列表
-      agentForest: buildAgentForest(bucket), // 该子仓内部独立父子会话树
+      agentForest: buildAgentForest(bucket, sortMode), // 该子仓内部独立父子会话树
     };
   }); // 结束每仓分组构建
 
@@ -1256,6 +1362,126 @@ export function resolveSingleWorkspaceBranchLabel( // 导出分支标签兜底�
   return resolveSingleWorkspaceBranch(workspace, meta) ?? "HEAD"; // 缺失回退 HEAD
 } // 结束分支标签兜底函数
 
+function resolveWorkspaceEntryCreatedMs<W extends WorkspaceLike, A extends AgentLike>(
+  entry: UnifiedWorkspaceEntry<W, A>,
+): number | null {
+  return parseTimestampMs(entry.workspace.createdAt);
+}
+
+function resolveWorkspaceEntryActivityMs<W extends WorkspaceLike, A extends AgentLike>(
+  entry: UnifiedWorkspaceEntry<W, A>,
+): number | null {
+  const activityCandidates: (number | null)[] = [
+    parseTimestampMs(entry.workspace.lastPromptAt),
+    ...entry.agents.map(resolveAgentActivityMs),
+  ];
+  // 有活动数据时取工作区 lastPromptAt 与全部会话活动的最大值；无活动数据时回退工作区创建时间
+  return maxTimestampMs(activityCandidates) ?? parseTimestampMs(entry.workspace.createdAt);
+}
+
+function resolveWorkspaceEntryDisplayTitle<W extends WorkspaceLike, A extends AgentLike>(
+  entry: UnifiedWorkspaceEntry<W, A>,
+): string {
+  if (entry.isMultiRepo) {
+    return entry.workspace.title?.trim() || entry.meta?.slug?.trim() || entry.workspace.name;
+  }
+  const soleRootTitle = entry.agentForest.length === 1 ? entry.agentForest[0]!.agent.title?.trim() : "";
+  return entry.workspace.title?.trim() || soleRootTitle || entry.workspace.name;
+}
+
+function sortWorkspaceEntries<W extends WorkspaceLike, A extends AgentLike>(
+  entries: readonly UnifiedWorkspaceEntry<W, A>[],
+  sortMode: SidebarSortMode,
+): UnifiedWorkspaceEntry<W, A>[] {
+  if (sortMode === "default" || entries.length <= 1) {
+    return [...entries];
+  }
+  return sortWithOriginalOrder(entries, (a, b) => {
+    if (sortMode === "newest") {
+      return compareOptionalDesc(
+        resolveWorkspaceEntryCreatedMs(a.item),
+        resolveWorkspaceEntryCreatedMs(b.item),
+        a.index,
+        b.index,
+      );
+    }
+    if (sortMode === "recent_activity") {
+      return compareOptionalDesc(
+        resolveWorkspaceEntryActivityMs(a.item),
+        resolveWorkspaceEntryActivityMs(b.item),
+        a.index,
+        b.index,
+      );
+    }
+    return compareNamesAsc(
+      resolveWorkspaceEntryDisplayTitle(a.item),
+      resolveWorkspaceEntryDisplayTitle(b.item),
+      a.index,
+      b.index,
+    );
+  });
+}
+
+function resolveUnifiedItemCreatedMs<W extends WorkspaceLike, A extends AgentLike>(
+  item: UnifiedSidebarItem<W, A>,
+): number | null {
+  if (item.kind === "multi-repo") {
+    return resolveWorkspaceEntryCreatedMs(item.entry);
+  }
+  return maxTimestampMs(item.entries.map(resolveWorkspaceEntryCreatedMs));
+}
+
+function resolveUnifiedItemActivityMs<W extends WorkspaceLike, A extends AgentLike>(
+  item: UnifiedSidebarItem<W, A>,
+): number | null {
+  if (item.kind === "multi-repo") {
+    return resolveWorkspaceEntryActivityMs(item.entry);
+  }
+  return maxTimestampMs(item.entries.map(resolveWorkspaceEntryActivityMs));
+}
+
+function resolveUnifiedItemDisplayTitle<W extends WorkspaceLike, A extends AgentLike>(
+  item: UnifiedSidebarItem<W, A>,
+): string {
+  if (item.kind === "project-group") {
+    return item.displayName;
+  }
+  return resolveWorkspaceEntryDisplayTitle(item.entry);
+}
+
+function sortUnifiedSidebarItems<W extends WorkspaceLike, A extends AgentLike>(
+  items: readonly UnifiedSidebarItem<W, A>[],
+  sortMode: SidebarSortMode,
+): UnifiedSidebarItem<W, A>[] {
+  if (sortMode === "default" || items.length <= 1) {
+    return [...items];
+  }
+  return sortWithOriginalOrder(items, (a, b) => {
+    if (sortMode === "newest") {
+      return compareOptionalDesc(
+        resolveUnifiedItemCreatedMs(a.item),
+        resolveUnifiedItemCreatedMs(b.item),
+        a.index,
+        b.index,
+      );
+    }
+    if (sortMode === "recent_activity") {
+      return compareOptionalDesc(
+        resolveUnifiedItemActivityMs(a.item),
+        resolveUnifiedItemActivityMs(b.item),
+        a.index,
+        b.index,
+      );
+    }
+    return compareNamesAsc(
+      resolveUnifiedItemDisplayTitle(a.item),
+      resolveUnifiedItemDisplayTitle(b.item),
+      a.index,
+      b.index,
+    );
+  });
+}
+
 /**
  * 构建统一侧边栏视图模型（合并单仓按项目分组与多仓工作区、固定置顶 `.paseo-chat` 与 `Bots`、默认隐藏单仓空工作区）。
  */
@@ -1268,6 +1494,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
   ownChatDir = null,
   activeWorkspaceKey = null,
   searchQuery = "",
+  sortMode = "default",
 }: {
   readonly workspaces: readonly W[];
   readonly multiRepoMap: ReadonlyMap<string, MultiRepoMeta> | Readonly<Record<string, MultiRepoMeta>>;
@@ -1280,6 +1507,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
   // 决策 C：移除 showEmptyWorkspaces 参数，改为按多仓/单仓/固定项规则直接收敛
   readonly activeWorkspaceKey?: string | null;
   readonly searchQuery?: string;
+  readonly sortMode?: SidebarSortMode;
 }): UnifiedSidebarModel<W, A> {
   const groupedAgents = groupAgentsByWorkspace(workspaces, multiRepoMap, agents);
   const projectByScopedId = new Map<string, ProjectSnapshotLike>();
@@ -1316,9 +1544,11 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     const scopedKey = toHostScopedKey(workspace.hostId, workspace.id);
     const meta = lookupMultiMeta(multiRepoMap, scopedKey) ?? null;
     const wsAgents = groupedAgents.get(scopedKey) ?? [];
-    const agentForest = buildAgentForest(wsAgents);
     const isChatWorkspace = isChatFolderPath(workspace.projectRootPath, ownChatDir);
     const isBotsWorkspace = !isChatWorkspace && isBotsProject(workspace);
+    const isPinnedWorkspace = isChatWorkspace || isBotsWorkspace;
+    // 固定对话与 Bots 整段保留既有行为，不应用侧栏排序
+    const agentForest = buildAgentForest(wsAgents, isPinnedWorkspace ? "default" : sortMode);
     const repos = meta?.repos ?? [];
     // 单仓为多仓特例：仅当实际包含 >=2 个子仓时按多仓图标/拓扑区分展示
     const isMultiRepo = repos.length > 1;
@@ -1352,7 +1582,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     }
 
     // MSG-001：多仓（>=2 repos）按唯一归位分区拆分聚合区与各子仓森林；单仓（含 1-repo）保持与现网完全一致
-    const multiPartition = isMultiRepo ? partitionMultiRepoAgents(wsAgents, repos) : null; // 仅多仓触发唯一归位分区
+    const multiPartition = isMultiRepo ? partitionMultiRepoAgents(wsAgents, repos, sortMode) : null; // 仅多仓触发唯一归位分区
     const unassignedAgentForest = multiPartition ? multiPartition.unassignedForest : agentForest; // 单仓直接复用原 agentForest
     const repoSessionGroups = multiPartition ? multiPartition.repoGroups : []; // 单仓与 1-repo 子仓分组为空数组
 
@@ -1450,11 +1680,23 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     group.entries.push(entry);
   }
 
+  const sortedUnifiedItems =
+    sortMode === "default"
+      ? unifiedItems
+      : sortUnifiedSidebarItems(
+          unifiedItems.map((item) =>
+            item.kind === "project-group"
+              ? { ...item, entries: sortWorkspaceEntries(item.entries, sortMode) }
+              : item,
+          ),
+          sortMode,
+        );
+
   return {
     chatEntries,
     botsEntries,
     workspaceEntries,
-    unifiedItems,
+    unifiedItems: sortedUnifiedItems,
     hiddenEmptyCount,
     allParentKeys,
   };

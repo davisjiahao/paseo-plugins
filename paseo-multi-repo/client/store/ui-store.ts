@@ -1,10 +1,10 @@
 import { useSyncExternalStore } from "react";
 import { Platform } from "react-native"; // 合并保留本地未提交：引入平台判断，隔离 Web 同步 localStorage 与移动端异步设备级持久化通道
 import type { FileDiffScope, UiDeviceSettings } from "../../shared/schema"; // 合并双边类型导入：Phase 2 批注作用域 FileDiffScope 与本地设备级 11 字段 UiDeviceSettings
-import { toHostScopedKey } from "../sidebar/sidebar-model";
+import { toHostScopedKey, type SidebarSortMode } from "../sidebar/sidebar-model"; // 复用侧边栏排序模式类型避免循环导入
 import { readLocalJson, subscribeLocalStorage, writeLocalJson } from "../web";
 
-export { toHostScopedKey };
+export { toHostScopedKey, type SidebarSortMode };
 
 export const UI_STORE_STORAGE_KEY = "paseo-multi-repo.ui-state.v1";
 
@@ -110,6 +110,8 @@ export interface UiStoreState {
   /** 顶部工具栏与搜索区是否折叠（持久化保存，折叠后为会话列表腾出更多纵向空间）。 */
   readonly toolbarCollapsed: boolean;
   readonly hostHeaderNavCollapsed: boolean; // 独立保存宿主顶部导航折叠偏好。
+  /** 侧栏工作区与会话排序偏好（设备级持久化，默认 `"default"` 维持原顺序）。 */
+  readonly sidebarSortMode: SidebarSortMode; // 改动原因：新增设备级侧栏排序模式偏好；业务背景：支持设置页配置并即时持久化；影响范围：ui-store.ts、RepoSetsScreen.tsx、MultiRepoSidebar.tsx
   /** MRW-001：新建工作区向导中单仓模式的默认隔离策略，默认 `"branch-off"`（DEC-MRW001-06）。 */
   readonly singleRepoIsolationMode: SingleRepoIsolationMode; // 持久化设备级单仓隔离模式偏好，避免污染 host 级 pluginSettings
   /** MRP2-001：按 Host-qualified workspaceKey 严格隔离的行级 Review 批注集合（默认 {}，兼容旧 v1 快照）。 */
@@ -134,6 +136,7 @@ function createEmptyState(): UiStoreState {
     // 顶部工具栏默认展开，供用户按需收起（决策 C 已移除 showEmptyWorkspaces 开关）
     toolbarCollapsed: false,
     hostHeaderNavCollapsed: false, // 首次使用仍显示宿主顶部导航。
+    sidebarSortMode: "default", // 默认当前顺序，保持零行为变化
     singleRepoIsolationMode: "branch-off", // 默认新建 Worktree 分支模式，与既有单仓行为保持安全一致
     reviewCommentsByWorkspace: {}, // 合并保留 Phase 2：默认空对象兼容旧 v1 快照
     storageDegraded: false, // 合并保留 Phase 2：纯内存降级标志默认 false
@@ -173,6 +176,13 @@ function sanitizeSingleRepoIsolationMode(raw: unknown): SingleRepoIsolationMode 
   } // 结束合法枚举判定
   return "branch-off"; // 旧版 v1 快照缺失或包含非法值时安全回退默认 "branch-off"
 } // 结束单仓模式清洗辅助
+
+function sanitizeSidebarSortMode(raw: unknown): SidebarSortMode { // 校验并清洗侧栏排序模式持久化值，兼容旧快照与非法枚举
+  if (raw === "default" || raw === "recent_activity" || raw === "newest" || raw === "name") {
+    return raw;
+  }
+  return "default"; // 缺失或非法值安全回退默认 "default"
+}
 
 function isValidDiffScope(raw: unknown): raw is FileDiffScope { // 合并保留 Phase 2：校验 Diff 作用域合法枚举（CONTRACT-MRP2001-06）
   return raw === "staged" || raw === "unstaged" || raw === "untracked" || raw === "commit"; // 仅放行四类已冻结作用域
@@ -339,6 +349,7 @@ function sanitizeState(raw: unknown): UiStoreState {
     // 兼容旧版 localStorage 快照：缺省字段安全回退默认值，旧快照若含冗余字段则自动忽略（决策 D）
     toolbarCollapsed: typeof raw.toolbarCollapsed === "boolean" ? raw.toolbarCollapsed : false,
     hostHeaderNavCollapsed: raw.hostHeaderNavCollapsed === true, // 旧 v1 快照缺少该字段时保持展开。
+    sidebarSortMode: sanitizeSidebarSortMode(raw.sidebarSortMode), // 兼容旧 v1 快照与非法排序值，安全回退默认排序
     singleRepoIsolationMode: sanitizeSingleRepoIsolationMode(raw.singleRepoIsolationMode), // 兼容旧 v1 快照与非法枚举值，保留其余全部有效偏好
     reviewCommentsByWorkspace: sanitizeReviewCommentsByWorkspace(raw.reviewCommentsByWorkspace), // 合并保留 Phase 2：清洗并兼容旧 v1 快照缺失或非法批注字段
     storageDegraded: false, // 合并保留 Phase 2：storageDegraded 仅维护在内存态，从存储加载初始化为 false
@@ -683,6 +694,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
   baseRawValues: unknown, // 来自磁盘水合、冲突 reload 或新就绪端点的原始文档
   patch: PendingDevicePatch, // 尚未落盘确认的按键/按字段本地增量
   hostHeaderNavCollapsed: boolean, // 当前内存中的 Web 专属宿主导航折叠态（绝不被覆盖）
+  sidebarSortMode: SidebarSortMode, // 原生 ui_state 合并时保留内存中的排序值。
   reviewCommentsByWorkspace: Readonly<Record<string, readonly DiffReviewComment[]>>, // 合并保留 Phase 2：设备设置不含批注字段，水合/重载时保留当前内存批注集合
   storageDegraded: boolean, // 合并保留 Phase 2：纯内存降级态不被非 Web 设备水合覆写
 ): UiStoreState { // 返回合并后的完整合法 UiStoreState 快照
@@ -708,7 +720,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
     } // 结束单键操作分支
   } // 结束聚焦子仓重放
 
-  return { // 组装最终合并后的 12 字段内存快照
+  return { // 以原有 11 个设备偏好和其余内存字段组装快照。
     collapsedProjects: applyBooleanMap(cleaned.collapsedProjects, patch.flagMaps.collapsedProjects), // 基底 + 按键增量重放项目折叠表
     collapsedProjectGroups: applyBooleanMap(cleaned.collapsedProjectGroups, patch.flagMaps.collapsedProjectGroups), // 基底 + 按键增量重放项目分组折叠表
     collapsedMultiWorkspaces: applyBooleanMap(cleaned.collapsedMultiWorkspaces, patch.flagMaps.collapsedMultiWorkspaces), // 基底 + 按键增量重放多仓工作区折叠表
@@ -719,6 +731,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
     diffWrapLines: patch.diffWrapLines !== undefined ? patch.diffWrapLines : cleaned.diffWrapLines, // 重放或保留磁盘 Diff 折行偏好
     toolbarCollapsed: patch.toolbarCollapsed !== undefined ? patch.toolbarCollapsed : cleaned.toolbarCollapsed, // 重放或保留磁盘工具栏折叠偏好
     hostHeaderNavCollapsed, // 显式保持 Web 专属宿主导航折叠态原样不动
+    sidebarSortMode, // ui_state 的历史数据不能覆盖内存排序值。
     singleRepoIsolationMode: // 重放或保留磁盘单仓隔离模式
       patch.singleRepoIsolationMode !== undefined ? patch.singleRepoIsolationMode : cleaned.singleRepoIsolationMode, // 取增量值或基底值
     reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存中的工作区行级批注集合（避免被 11 字段设备文档覆盖清空）
@@ -821,6 +834,7 @@ function syncBaseWithEndpointStateIfNeeded(settingsState: DeviceUiSettingsStateL
     settingsState.values, // 最新磁盘文档
     combinedPatch, // 全部未确认本地增量
     currentState.hostHeaderNavCollapsed, // 保持 Web 专属宿主导航折叠态原样不动
+    currentState.sidebarSortMode, // 端点重新同步时保留内存排序值。
     currentState.reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存态行级批注集合不被设备基底覆写
     currentState.storageDegraded, // 合并保留 Phase 2：保留当前内存态存储降级标记
   ); // 完成基底合并计算
@@ -1192,6 +1206,7 @@ export function hydrateUiStoreFromDeviceSettings(values: unknown): void { // 导
     values, // 磁盘持久化文档基底
     pendingDevicePatch, // 水合前用户抢先执行的精确增量（保留而不清空，供后续若遇冲突时继续无损重放）
     currentState.hostHeaderNavCollapsed, // 显式保持 Web 专属宿主导航折叠态原样不动
+    currentState.sidebarSortMode, // 首次水合时保留内存排序值。
     currentState.reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存态行级批注集合不被设备水合覆写
     currentState.storageDegraded, // 合并保留 Phase 2：保留当前内存态存储降级标记
   ); // 完成基底合并快照构造
@@ -1718,6 +1733,17 @@ export function setHostHeaderNavCollapsed(collapsed: boolean): void { // 显式�
     return { ...prev, hostHeaderNavCollapsed: collapsed }; // 保留其余插件偏好。
   }); // 完成状态提交。
 } // 结束宿主导航状态设置。
+
+/**
+ * 切换并持久化侧栏排序偏好（保存即刷新，非法值安全回退 `"default"`）。
+ */
+export function setSidebarSortMode(mode: SidebarSortMode): void {
+  const safeMode = sanitizeSidebarSortMode(mode);
+  updateState((prev) => {
+    if (prev.sidebarSortMode === safeMode) return prev;
+    return { ...prev, sidebarSortMode: safeMode };
+  });
+}
 
 /**
  * MRW-001：显式切换并持久化单仓工作区隔离模式（DEC-MRW001-06），影响新建工作区向导单仓默认选项。

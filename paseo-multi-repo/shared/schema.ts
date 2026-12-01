@@ -496,6 +496,17 @@ export const deviceUiSettings = defineSettings({ // 声明设备级持久化设�
   schema: UiDeviceSettingsSchema, // 绑定全默认值兜底的 11 字段设备 UI Schema
 }); // 结束 deviceUiSettings 定义
 
+export const SidebarSortModeSchema = z.enum(["default", "recent_activity", "newest", "name"]); // 校验原生侧栏支持的四种排序方式。
+export const SidebarSortSettingsSchema = z.object({ // 排序作为单独的设备文档保存。
+  sidebarSortMode: SidebarSortModeSchema.default("default"), // 新设备首次打开时维持当前顺序。
+}); // 结束排序文档 Schema。
+export const sidebarSortSettings = defineSettings({ // 原生设置页和侧栏共用同一 SDK 文档定义。
+  id: "sidebar_sort", // 使用独立于 ui_state 的存储键与 revision。
+  scope: "device", // 仅通过客户端 SDK 读写当前设备。
+  version: 1, // 独立文档的初始版本。
+  schema: SidebarSortSettingsSchema, // 首次读取允许空文档。
+}); // 结束客户端排序设置定义。
+
 /**
  * `listBranches` 返回结构：包含默认分支、本地/远端分支与已被 worktree 占用的分支映射。
  */
