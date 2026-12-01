@@ -27,6 +27,7 @@ import {
   useUiStore, // 订阅设备级 UI Store，跨刷新恢复上次单仓模式
   type SingleRepoIsolationMode, // 单仓隔离模式枚举
 } from "../store/ui-store"; // 从插件 UI Store 导入
+import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 非 Web 端挂载设备级 UI Store 持久化同步桥（Web 端返回 null 零开销）
 import {
   AddProjectModal, // 复用 T2 公共「现场新增本地项目」弹窗组件（AC-MRW001-08）
   filterPendingAddedProjects, // 复用待同步项目过滤函数，快照推送前立即可见、推送到达自动去重
@@ -859,6 +860,8 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
 
   return ( // 渲染重构后的极简新建工作区向导
     <>
+      {/* 非 Web 端挂载设备级 UI Store 持久化同步桥（跨重启保留单仓隔离模式偏好，Web 端返回 null） */}
+      <DeviceUiStoreSync />
       {/* 后台分支探测挂件：单仓 local 模式完全不挂载，其余模式即使高级区折叠也实时探测冲突 */}
       {shouldProbeBranches
         ? selectedRepos.map((repo) => (

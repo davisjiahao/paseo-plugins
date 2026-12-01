@@ -129,6 +129,57 @@ export const pluginSettings = defineSettings({
 });
 
 /**
+ * 设备级上次新建会话智能体选型 Schema（支持预设 Profile 与自定义 Provider/Model 两种模式）。
+ * 原因：为移动端非 Web 宿主提供结构化设备级 UI 状态校验与反序列化，避免与宿主设置混存。
+ * 业务背景：对应 `ui-store.ts` 的 `LastSessionSelection`，跨重启保留新建会话弹窗默认选型。
+ * 影响范围：`UiDeviceSettingsSchema`、`client/store/ui-store.ts` 与 `client/store/use-device-ui-store-sync.ts`。
+ */
+export const LastSessionSelectionSchema = z.discriminatedUnion("kind", [ // 按 kind 区分预设 Profile 与自定义 Provider 两种选型
+  z.object({ // 预设 Profile 选型分支
+    kind: z.literal("profile"), // 固定判别字面量 profile
+    profileId: z.string().trim().min(1), // 必填非空 Profile 标识符
+  }), // 结束 profile 分支
+  z.object({ // 自定义 Provider/Model 选型分支
+    kind: z.literal("custom"), // 固定判别字面量 custom
+    provider: z.string().trim().min(1), // 必填非空 Provider 名称
+    model: z.string().trim().min(1).optional(), // 可选非空模型标识
+  }), // 结束 custom 分支
+]); // 结束 LastSessionSelectionSchema 定义
+
+/**
+ * 设备级 UI Store 持久化 Schema（涵盖全部 11 个跨端 UI 偏好字段，不包含仅限 Web DOM 的 `hostHeaderNavCollapsed`）。
+ * 原因：Paseo 宿主 `createDeviceSettings` 在全新设备无数据时向 `schema.parseAsync({})` 传入空对象 `{}`，全字段配置 `.default(...)` 可确保零数据启动不报 invalid。
+ * 业务背景：iOS/Android 原生端无浏览器 `localStorage`，改由 Paseo SDK `scope: "device"` 经客户端 AsyncStorage 持久化 UI 偏好。
+ * 影响范围：`deviceUiSettings`、`client/store/ui-store.ts` 与 `client/store/use-device-ui-store-sync.ts`（不注册于服务端 `index.server.ts`）。
+ */
+export const UiDeviceSettingsSchema = z.object({ // 定义 11 个移动端设备级持久化字段并全部提供默认值
+  collapsedProjects: z.record(z.string(), z.literal(true)).default(() => ({})), // 折叠的项目分组键集合，默认空对象（每次解析生成独立实例）
+  collapsedProjectGroups: z.record(z.string(), z.literal(true)).default(() => ({})), // 统一侧边栏项目分组折叠集合，默认空对象全展开
+  collapsedMultiWorkspaces: z.record(z.string(), z.literal(true)).default(() => ({})), // 折叠子仓列表的多仓工作区键集合，默认空对象
+  collapsedMultiRepos: z.record(z.string(), z.literal(true)).default(() => ({})), // 折叠子会话列表的多仓子仓键集合，默认空对象全展开
+  expandedParentAgents: z.record(z.string(), z.literal(true)).default(() => ({})), // 显式展开子会话的父 Agent 键集合，默认空对象全折叠
+  focusedRepoByWorkspace: z.record(z.string(), z.string()).default(() => ({})), // 各多仓工作区当前聚焦子仓 ID 映射，默认空对象
+  diffViewMode: z.enum(["unified", "split"]).default("unified"), // Diff 视图模式偏好，默认 unified 统一视图
+  diffWrapLines: z.boolean().default(true), // Diff 代码行是否自动折行，默认开启折行
+  toolbarCollapsed: z.boolean().default(false), // 侧边栏顶部工具栏是否折叠，默认展开
+  singleRepoIsolationMode: z.enum(["branch-off", "local", "checkout-branch"]).default("branch-off"), // 单仓新建工作区默认隔离策略，默认 branch-off
+  lastSessionSelection: LastSessionSelectionSchema.nullable().default(null), // 最近一次新建会话的智能体选型记忆，默认 null
+}); // 结束 UiDeviceSettingsSchema 定义
+export type UiDeviceSettings = z.output<typeof UiDeviceSettingsSchema>; // 导出设备级 UI 设置输出类型供客户端序列化与持久化接口复用
+
+/**
+ * 客户端设备级 UI 状态设置定义（`scope: "device"`，仅由客户端宿主 AsyncStorage 管理，严禁在 `index.server.ts` 中注册）。
+ * 原因：解决移动端重启后侧边栏折叠态、聚焦子仓与向导偏好丢失问题，同时保持 Web 端 `localStorage` 零退化。
+ * 影响范围：`client/store/use-device-ui-store-sync.ts` 与 `tests/device-ui-store-sync.test.ts`。
+ */
+export const deviceUiSettings = defineSettings({ // 声明设备级持久化设置契约
+  id: "ui_state", // 满足 SDK 命名规范的设备设置 ID
+  scope: "device", // 设备作用域：仅驻留当前客户端设备本地存储，不经服务端同步
+  version: 1, // 初始 Schema 版本 1，预留后续 migrate 升级能力
+  schema: UiDeviceSettingsSchema, // 绑定全默认值兜底的 11 字段设备 UI Schema
+}); // 结束 deviceUiSettings 定义
+
+/**
  * `listBranches` 返回结构：包含默认分支、本地/远端分支与已被 worktree 占用的分支映射。
  */
 export const BranchListSchema = z.object({

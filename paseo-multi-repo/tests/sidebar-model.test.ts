@@ -4,10 +4,16 @@ import {
   buildAgentForest,
   // 新增导入：覆盖统一列表、repo 新建会话入参及子会话跨工作区归属单测
   buildRepoSessionCreateOptions,
+  // 新增导入：覆盖聚合根新建会话入参构造（不附带任何子仓标签/metadata/前缀）
+  buildWorkspaceRootSessionCreateOptions,
   buildUnifiedSidebarModel,
   collectParentAgentIds,
   // 新增导入（MSG-001）：覆盖搜索三级临时展开计算纯函数单测
   collectSearchExpandedKeys,
+  // P1-3：新增导入覆盖聚合根标题子仓前缀冲突校验
+  findConflictingWorkspaceRootTitleRepoAlias,
+  // P1-2：新增导入覆盖三类模型（裸模型、同前缀、带其他命名空间斜杠）格式化校验
+  formatProviderModelSelection,
   formatSubSessionCaption,
   groupAgentsByWorkspace,
   // 新增导入（MSG-001）：覆盖双仓歧义标题前缀判定与唯一归位分区模型单测
@@ -1913,3 +1919,343 @@ test("TC-MSG001-05: 搜索命中临时展开计算、单仓/1-repo/.paseo-chat/B
   assert.equal(createOpts.labels["paseo.multi-repo.repo-id"], "repo-uranus");
   assert.equal(createOpts.labels["paseo.multi-repo.repo-alias"], "uranus");
 }); // 结束 TC-MSG001-05
+
+test("resolveDefaultProviderModel: 支持裸 provider + model 历史会话并严格按历史与 Profile 配置顺序加权排序", async () => {
+  // 场景 A：providers.snapshot() 中 codex 排在 antigravity 前面，但 daemon agentProfiles 中 antigravity 排在前面 -> 必须选中 antigravity
+  const byProfileOrder = await resolveDefaultProviderModel(
+    {
+      providers: {
+        async snapshot() {
+          return {
+            entries: [
+              {
+                provider: "codex",
+                status: "ready",
+                enabled: true,
+                models: [{ id: "gpt-5.4", isSelectable: true, isDefault: true }],
+              },
+              {
+                provider: "antigravity",
+                status: "ready",
+                enabled: true,
+                models: [{ id: "claude-opus-5-5", isSelectable: true, isDefault: true }],
+              },
+            ],
+          };
+        },
+      },
+      config: {
+        async get() {
+          return {
+            config: {
+              agentProfiles: [
+                { provider: "antigravity", model: "claude-opus-5-5" },
+                { provider: "codex", model: "gpt-5.4" },
+              ],
+            },
+          };
+        },
+      },
+    },
+    "/tmp/repo-profile-order",
+    [],
+  );
+  assert.equal(byProfileOrder, "antigravity/claude-opus-5-5");
+
+  // 场景 B：Paseo 运行时真实 PluginAgentSnapshot 裸 provider + 独立 model 字段应被识别并按首次出现顺序优先于 codex
+  const byBareProviderAndModel = await resolveDefaultProviderModel(
+    {
+      providers: {
+        async snapshot() {
+          return {
+            entries: [
+              {
+                provider: "codex",
+                status: "ready",
+                enabled: true,
+                models: [{ id: "gpt-5.4", isSelectable: true, isDefault: true }],
+              },
+              {
+                provider: "antigravity",
+                status: "ready",
+                enabled: true,
+                models: [
+                  { id: "claude-opus-5-5", isSelectable: true, isDefault: true },
+                  { id: "gemini-4-neon", isSelectable: true },
+                ],
+              },
+            ],
+          };
+        },
+      },
+    },
+    "/tmp/repo-bare-history",
+    [
+      { provider: "antigravity", model: "gemini-4-neon" },
+      { provider: "codex", model: "gpt-5.4" },
+    ],
+  );
+  assert.equal(byBareProviderAndModel, "antigravity/gemini-4-neon");
+
+  // 场景 C：历史会话仅有裸 provider 且 model 为 null 时，仍须将有效 provider 记入 historyProviders 并按顺序优先选中
+  const byBareProviderNullModel = await resolveDefaultProviderModel(
+    {
+      providers: {
+        async snapshot() {
+          return {
+            entries: [
+              {
+                provider: "codex",
+                status: "ready",
+                enabled: true,
+                models: [{ id: "gpt-5.4", isSelectable: true, isDefault: true }],
+              },
+              {
+                provider: "antigravity",
+                status: "ready",
+                enabled: true,
+                models: [{ id: "claude-opus-5-5", isSelectable: true, isDefault: true }],
+              },
+            ],
+          };
+        },
+      },
+    },
+    "/tmp/repo-bare-null-model",
+    [
+      { provider: "antigravity", model: null },
+      { provider: "codex", model: "gpt-5.4" },
+    ],
+  );
+  assert.equal(byBareProviderNullModel, "antigravity/claude-opus-5-5");
+});
+
+test("buildRepoSessionCreateOptions 透传配置选项与 buildWorkspaceRootSessionCreateOptions 隔离聚合根入参", () => {
+  const repo = { id: "r-api", alias: "api", worktreePath: "/multi/order/api" };
+
+  // 子仓入参：传入 modeId/thinkingOptionId/options 时透传至 config；未传时不写入多余键
+  const repoWithExtras = buildRepoSessionCreateOptions({
+    workspaceId: "ws-order",
+    repo,
+    providerModel: "antigravity/claude-opus-5-5",
+    modeId: "auto",
+    thinkingOptionId: "high",
+    options: { fast_mode: true },
+    title: "修复订单",
+  });
+  assert.deepEqual(repoWithExtras.config, {
+    provider: "antigravity/claude-opus-5-5",
+    modeId: "auto",
+    thinkingOptionId: "high",
+    options: { fast_mode: true },
+  });
+  assert.equal(repoWithExtras.title, "[api] 修复订单");
+
+  // 聚合根入参：严禁包含任何子仓 labels/metadata/cwd 或 [子仓] 标题前缀
+  const rootDefault = buildWorkspaceRootSessionCreateOptions({
+    providerModel: "antigravity/claude-opus-5-5",
+  });
+  assert.deepEqual(rootDefault, {
+    config: { provider: "antigravity/claude-opus-5-5" },
+  });
+  assert.equal("labels" in rootDefault, false);
+  assert.equal("metadata" in rootDefault, false);
+  assert.equal("title" in rootDefault, false);
+
+  const rootWithExtras = buildWorkspaceRootSessionCreateOptions({
+    providerModel: "antigravity/claude-opus-5-5",
+    modeId: "auto",
+    thinkingOptionId: "high",
+    options: { service_tier: "priority" },
+    title: "  跨仓架构梳理  ",
+  });
+  assert.deepEqual(rootWithExtras, {
+    config: {
+      provider: "antigravity/claude-opus-5-5",
+      modeId: "auto",
+      thinkingOptionId: "high",
+      options: { service_tier: "priority" },
+    },
+    title: "跨仓架构梳理",
+  });
+});
+
+test("P1-2: formatProviderModelSelection 与 resolveDefaultProviderModel 正确保留带命名空间斜杠模型的所选 Provider", async () => {
+  // 1) formatProviderModelSelection 直接校验三类模型：裸模型、已带当前 Provider 前缀、带其他命名空间斜杠
+  assert.equal(
+    formatProviderModelSelection("antigravity", "gemini-4-neon"),
+    "antigravity/gemini-4-neon", // 裸模型正常拼接 provider/model
+  );
+  assert.equal(
+    formatProviderModelSelection("pi", "pi/custom-v1"),
+    "pi/custom-v1", // 已带当前 provider/ 前缀时不重复拼接
+  );
+  assert.equal(
+    formatProviderModelSelection("opencode", "anthropic/claude-sonnet"),
+    "opencode/anthropic/claude-sonnet", // 带其他命名空间斜杠的模型必须保留 opencode 前缀，防止 SDK 误判为 anthropic
+  );
+
+  // 2) resolveDefaultProviderModel：快照模型带命名空间斜杠（opencode + anthropic/claude-sonnet）
+  const fromSnapshotNamespace = await resolveDefaultProviderModel(
+    {
+      providers: {
+        async snapshot() {
+          return {
+            entries: [
+              {
+                provider: "opencode",
+                status: "ready",
+                enabled: true,
+                models: [{ id: "anthropic/claude-sonnet", isSelectable: true, isDefault: true }],
+              },
+            ],
+          };
+        },
+      },
+    },
+    "/tmp/repo-opencode-snapshot",
+    [],
+  );
+  assert.equal(fromSnapshotNamespace, "opencode/anthropic/claude-sonnet"); // 首段严格为 opencode
+
+  // 3) resolveDefaultProviderModel：agentProfiles 显式配置带命名空间斜杠的模型
+  const fromProfileNamespace = await resolveDefaultProviderModel(
+    {
+      providers: {
+        async snapshot() {
+          return {
+            entries: [
+              {
+                provider: "opencode",
+                status: "loading",
+                enabled: true,
+              },
+            ],
+          };
+        },
+      },
+      config: {
+        async get() {
+          return {
+            config: {
+              agentProfiles: [
+                {
+                  id: "oc-sonnet",
+                  name: "OpenCode Sonnet",
+                  provider: "opencode",
+                  model: "anthropic/claude-sonnet",
+                },
+              ],
+            },
+          };
+        },
+      },
+    },
+    "/tmp/repo-opencode-profile",
+    [],
+  );
+  assert.equal(fromProfileNamespace, "opencode/anthropic/claude-sonnet"); // 保留 opencode Provider 与完整子模型 ID
+
+  // 4) resolveDefaultProviderModel：已带当前 Provider 前缀的 defaultModel（pi/custom-v1）不重复拼接
+  const fromSamePrefixDefault = await resolveDefaultProviderModel(
+    {
+      providers: {
+        async snapshot() {
+          return {
+            entries: [
+              {
+                provider: "pi",
+                status: "ready",
+                enabled: true,
+                defaultModel: "pi/custom-v1",
+              },
+            ],
+          };
+        },
+      },
+    },
+    "/tmp/repo-pi-default",
+    [],
+  );
+  assert.equal(fromSamePrefixDefault, "pi/custom-v1"); // 兼容已含当前 Provider 前缀的模型
+});
+
+test("P1-3: findConflictingWorkspaceRootTitleRepoAlias 与 buildWorkspaceRootSessionCreateOptions 拦截误落子仓标题并验证合法标题留在聚合区", () => {
+  const repos = [
+    {
+      id: "r-a", // 子仓 A 唯一标识
+      projectId: "proj-a", // 子仓 A 项目标识
+      alias: "svc-a", // 子仓 A 展示别名
+      repoRoot: "/repos/svc-a", // 子仓 A 主仓路径
+      worktreePath: "/multi/ws-1/svc-a", // 子仓 A 工作树路径
+      baseBranch: "main", // 子仓 A 基线分支
+      branch: "feat/a", // 子仓 A 当前分支
+    },
+    {
+      id: "r-b", // 子仓 B 唯一标识
+      projectId: "proj-b", // 子仓 B 项目标识
+      alias: "svc-b", // 子仓 B 展示别名
+      repoRoot: "/repos/svc-b", // 子仓 B 主仓路径
+      worktreePath: "/multi/ws-1/svc-b", // 子仓 B 工作树路径
+      baseBranch: "main", // 子仓 B 基线分支
+      branch: "feat/b", // 子仓 B 当前分支
+    },
+  ];
+
+  // 1) 单仓前缀与带角色前缀的已知子仓标题必须被拦截并准确指出冲突 alias
+  assert.equal(findConflictingWorkspaceRootTitleRepoAlias("[svc-a] 排查", repos), "svc-a");
+  assert.equal(findConflictingWorkspaceRootTitleRepoAlias("[rd] [svc-a] 排查", repos), "svc-a");
+  assert.throws(
+    () =>
+      buildWorkspaceRootSessionCreateOptions({
+        providerModel: "antigravity/claude-opus-5-5",
+        title: "[svc-a] 排查",
+        repos,
+      }),
+    /svc-a/, // 构参防御校验抛出含冲突子仓名的明确错误
+  );
+  assert.throws(
+    () =>
+      buildWorkspaceRootSessionCreateOptions({
+        providerModel: "antigravity/claude-opus-5-5",
+        title: "[rd] [svc-a] 排查",
+        repos,
+      }),
+    /svc-a/, // 带前导角色前缀同样被拦截
+  );
+
+  // 2) 普通自定义标题、非子仓方括号前缀与双仓前缀放行
+  const allowedTitles = ["跨仓架构梳理", "[需求] 排查", "[svc-a][svc-b] 联调"] as const;
+  for (const title of allowedTitles) {
+    assert.equal(findConflictingWorkspaceRootTitleRepoAlias(title, repos), null); // 全部合法放行
+  }
+
+  // 3) 用 buildWorkspaceRootSessionCreateOptions 构参生成的聚合根会话，经 partitionMultiRepoAgents 真实断言全部留在聚合区
+  const rootAgents: AgentLike[] = allowedTitles.map((title, idx) => {
+    const built = buildWorkspaceRootSessionCreateOptions({
+      providerModel: "antigravity/claude-opus-5-5",
+      title,
+      repos,
+    });
+    assert.equal(built.title, title); // 原样保留合法标题
+    return {
+      id: `root-agent-${idx + 1}`,
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      provider: "antigravity",
+      model: "claude-opus-5-5",
+      status: "idle",
+      cwd: "/multi/ws-1", // 聚合根目录，无任何子仓 labels/metadata
+      title: built.title,
+      createdAt: "2026-11-30T12:00:00.000Z",
+    };
+  });
+
+  const partition = partitionMultiRepoAgents(rootAgents, repos); // 真实调用分区函数验证归位结果
+  assert.deepEqual(
+    partition.unassignedAgents.map((a) => a.id),
+    ["root-agent-1", "root-agent-2", "root-agent-3"], // 3 个放行标题的聚合根会话全部留在聚合区
+  );
+  assert.equal(partition.repoGroups[0]?.agents.length, 0); // svc-a 子仓桶必须为 0
+  assert.equal(partition.repoGroups[1]?.agents.length, 0); // svc-b 子仓桶必须为 0
+});

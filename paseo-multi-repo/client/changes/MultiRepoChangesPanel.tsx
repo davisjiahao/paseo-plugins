@@ -69,17 +69,18 @@ import {
   updateReviewComment, // 改动原因：接入编辑单条批注正文动作；业务背景：DiffViewer 行内编辑保存；影响范围：DiffViewer 回调
   useUiStore,
 } from "../store/ui-store";
-import { BranchPicker } from "../wizard/BranchPicker"; // 改动原因：复用公共可搜索分支选择器；业务背景：REQ-MRP2001-05 切换对比基准分支；影响范围：切 Base 弹窗
-import { BatchCommitModal } from "./BatchCommitModal"; // 改动原因：接入跨仓批量提交弹窗；业务背景：REQ-MRP2001-04；影响范围：MultiRepoChangesBody
-import { ConfirmDiscardModal, type DiscardTarget } from "./ConfirmDiscardModal"; // 改动原因：接入安全二次确认 Discard 弹窗；业务背景：REQ-MRP2001-02；影响范围：文件/Hunk Discard
+import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 合并保留本地未提交：非 Web 端挂载设备级 UI Store 持久化同步桥（Web 端返回 null 零开销）
+import { BranchPicker } from "../wizard/BranchPicker"; // 合并保留 Phase 2（MRP2-001）：复用公共可搜索分支选择器用于切 Base 弹窗
+import { BatchCommitModal } from "./BatchCommitModal"; // 合并保留 Phase 2（MRP2-001）：接入跨仓批量提交弹窗（REQ-MRP2001-04）
+import { ConfirmDiscardModal, type DiscardTarget } from "./ConfirmDiscardModal"; // 合并保留 Phase 2（MRP2-001）：接入安全二次确认 Discard 弹窗（REQ-MRP2001-02）
 import {
   DiffViewer,
-  type DiffAddReviewCommentPayload, // 改动原因：引入新增行级批注回调载荷类型；业务背景：类型化透传至 DiffViewer；影响范围：MultiRepoChangesBody
-  type DiffHunkActionPayload,
-} from "./DiffViewer"; // 改动原因：引入 DiffHunkActionPayload 类型；业务背景：透传 Hunk 级写操作回调；影响范围：MultiRepoChangesBody
-import { FixCommentsModal } from "./FixCommentsModal"; // 改动原因：挂载 Fix comments 跨仓批注派修确认弹窗；业务背景：REQ-MRP2001-08 / TC-MRP2001-23..26；影响范围：MultiRepoChangesBody
-import { RepoCommitBox, type RepoCommitFeedback } from "./RepoCommitBox"; // 改动原因：接入单仓提交与推送区；业务背景：REQ-MRP2001-03；影响范围：RepoChangesSection
-import type { FixCommentAgentSnapshot, FixCommentsDispatchSdk } from "./review-comments-model"; // 改动原因：引入 Agent 快照投影与 Paseo 0.18.1 SDK 最小投递接口类型；业务背景：FixCommentsModal 路由与投递；影响范围：MultiRepoChangesBody
+  type DiffAddReviewCommentPayload, // 合并保留 Phase 2（MRP2-001）：引入新增行级批注回调载荷类型
+  type DiffHunkActionPayload, // 合并保留 Phase 2（MRP2-001）：透传 Hunk 级写操作回调类型
+} from "./DiffViewer"; // 复用统一 DiffViewer 组件及 Phase 2 扩展类型
+import { FixCommentsModal } from "./FixCommentsModal"; // 合并保留 Phase 2（MRP2-001）：挂载 Fix comments 跨仓批注派修确认弹窗
+import { RepoCommitBox, type RepoCommitFeedback } from "./RepoCommitBox"; // 合并保留 Phase 2（MRP2-001）：接入单仓提交与推送区
+import type { FixCommentAgentSnapshot, FixCommentsDispatchSdk } from "./review-comments-model"; // 合并保留 Phase 2（MRP2-001）：引入 Agent 快照投影与最小 SDK 投递接口类型
 import {
   NARROW_TOUCH_TARGET_SIZE, // 改动原因：引入 44px 窄屏触控热区常量；业务背景：NFR-MRP2001-03；影响范围：窄屏主操作按钮
   WIDE_LAYOUT_BREAKPOINT, // 改动原因：复用统一的 680px 宽窄屏断点常量；业务背景：REQ-MRP2001-09；影响范围：MultiRepoChangesBody
@@ -3019,8 +3020,20 @@ function MultiRepoChangesBody({
 
 /**
  * Phase 2（MRP2-001）：多仓按仓 Changes / Diff 与写操作主面板（同时服务窄屏 Explorer 与宽屏 Workspace Tab）。
- */ // 改动原因：更新主面板注释同步 Phase 2 写操作与已阅能力；业务背景：消除 Phase 1 只读描述；影响范围：MultiRepoChangesPanel
-export function MultiRepoChangesPanel(props: MultiRepoChangesPanelProps) {
+ * 合并保留本地未提交：在非 Web 端平级挂载 `DeviceUiStoreSync` 完成设备级 UI 状态水合与防抖落盘。
+ */ // 合并背景：整合 Phase 2 写操作/已阅主面板与本地移动端设备级 UI 同步桥；双边意图：Phase 2 面板能力与非 Web 同步桥均零损保留
+export function MultiRepoChangesPanel(props: MultiRepoChangesPanelProps) { // 导出多仓变更主面板并在非 Web 端挂载设备级 UI 同步桥
+  return ( // 保持与面板内容平级挂载，确保加载态早返回分支也能提前完成移动端 UI 状态水合且不影响布局
+    <>
+      {/* 非 Web 端挂载设备级 UI Store 持久化同步桥（模块级去重，Web 端返回 null 零副作用） */}
+      <DeviceUiStoreSync />
+      {/* 透传全部 Props 至 Phase 2 面板内容主体，完整保留写操作、已阅与远端主机守卫 */}
+      <MultiRepoChangesPanelContent {...props} />
+    </>
+  ); // 结束包装返回
+} // 结束 MultiRepoChangesPanel 外层同步桥包装
+
+function MultiRepoChangesPanelContent(props: MultiRepoChangesPanelProps) { // 内部面板内容主体（承载全部 Phase 2 能力并确保同步桥跨状态稳定挂载）
   const { workspaceId, host, theme, onOpenCreateScreen } = props;
   const paseo = usePaseo();
   const configuredHosts = useSafeHosts();

@@ -1,5 +1,6 @@
 # Third-party reference / local plugins not tracked in this monorepo
 beautiful-chat/
+token-ledger/
 
 # Dependencies & build outputs
 node_modules/

@@ -285,6 +285,18 @@ export async function verifyMsg001({ page, context, report, runId, root, workspa
       const before = new Set((await agentList()).map((entry) => entry.id));
       const beforeUi = await read();
       await action();
+      // 点击/轻触子仓 `+` 后打开选智能体/Profile 弹窗，等待「创建会话」按钮就绪后确认提交
+      const confirmCreate = labelled("创建会话");
+      await visible(confirmCreate);
+      await page.waitForFunction(
+        () => {
+          const btn = document.querySelector('[aria-label="创建会话"]');
+          return Boolean(btn) && btn.getAttribute("aria-disabled") !== "true" && !btn.hasAttribute("disabled");
+        },
+        null,
+        { timeout: 10000 },
+      );
+      await click(confirmCreate);
       const compact = page.viewportSize().width <= 390;
       if (compact) {
         await hidden(repoRow(alias));

@@ -48,6 +48,8 @@ export interface AgentLike {
   readonly hostId: string;
   readonly workspaceId: string;
   readonly provider: string;
+  /** Paseo 运行时 `PluginAgentSnapshot` 独立暴露的模型 ID（裸 `provider` + 独立 `model` 场景下供默认选型提取）。 */
+  readonly model?: string | null; // 兼容运行时真实快照与旧单测 mock，支持无斜杠 provider 的历史模型提取
   readonly status: "initializing" | "idle" | "running" | "error" | "closed";
   readonly title: string | null;
   readonly cwd: string;
@@ -467,6 +469,22 @@ export function hasAmbiguousMultiRepoTitlePrefix( // 检测标题前导方括号
       : new Set(validAliasesOrRepos.map((r) => r.alias).filter((alias) => alias.length > 0)); // 数组形态提取非空 alias 集合
   return extractLeadingRepoAliasHits(title, validAliases).size >= 2; // 至少命中 2 个不同子仓即判定为双仓歧义
 } // 结束 hasAmbiguousMultiRepoTitlePrefix
+
+/**
+ * P1-3：校验聚合根会话标题是否会因前导 `[alias]` 前缀被 `partitionMultiRepoAgents` 误分回单个已知子仓。
+ * 原因：聚合根会话无显式子仓标签/元数据，若标题前导方括号唯一命中已知子仓（如 `[svc-a] 排查`、`[rd] [svc-a] 排查`），分组第 7 步会将其分回对应子仓。
+ * 业务背景：严格复用与 `partitionMultiRepoAgents` 一致的 `matchRepoAliasFromTitlePrefix` 语义；普通标题、`[需求] 排查` 与双仓前缀 `[svc-a][svc-b] 联调` 返回 `null` 放行。
+ * 影响范围：`buildWorkspaceRootSessionCreateOptions` 防御校验、`CreateSessionModal.tsx` 聚合根标题实时校验与 `sidebar-model.test.ts`。
+ */
+export function findConflictingWorkspaceRootTitleRepoAlias( // 检测聚合根标题是否与已知子仓前缀冲突
+  title: string | null | undefined, // 待校验的聚合根会话标题
+  repos: readonly Pick<RepoBinding, "alias">[], // 当前多仓工作区已知子仓定义列表
+): string | null { // 命中单个已知子仓返回其 alias，否则返回 null
+  const validAliases = new Set( // 构造与 partitionMultiRepoAgents 完全一致的合法子仓 alias 集合
+    repos.map((repo) => repo.alias).filter((alias) => alias.length > 0), // 过滤空 alias 避免误判
+  ); // 结束合法 alias 集合构造
+  return matchRepoAliasFromTitlePrefix(title, validAliases); // 仅唯一命中 1 个已知子仓 alias 时返回冲突标识
+} // 结束 findConflictingWorkspaceRootTitleRepoAlias
 
 /**
  * MSG-001：执行步骤 1–6 的显式归属解析（metadata -> labels 标准/旧键 -> repoId -> cwd 最长目录边界），不含标题兜底。
@@ -1380,8 +1398,56 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
 }
 
 /**
- * 构造在多仓工作区指定子仓下直连新建会话的入参（供 repo 子行 `+` 按钮与单测复用）。
- * 原因：尽量传入子仓 `cwd` 与 `workspaceId`，并写入 `paseo.multi-repo.repo-alias` 等标签/元数据维持侧栏归属。
+ * 会话创建可选配置扩展字段（对应 `PaseoAgentConfig` 的模式、思考档位与扩展选项）。
+ * 原因：使新建子仓与聚合根会话支持透传 Profile 的 `modeId`、`thinkingOptionId`、`options`。
+ * 业务背景：避免用户选择预设 Profile 时丢失模式或思考强度配置，同时保持无值时不写多余键的向后兼容性。
+ * 影响范围：`buildRepoSessionCreateOptions` 与 `buildWorkspaceRootSessionCreateOptions`。
+ */
+export interface SessionConfigExtras {
+  readonly modeId?: string; // 可选会话模式 ID（如 auto / full-access / plan）
+  readonly thinkingOptionId?: string; // 可选思考强度档位 ID（如 low / medium / high / xhigh）
+  readonly options?: Readonly<Record<string, unknown>>; // 可选 Provider 扩展配置项
+}
+
+/**
+ * 构造干净的 `PaseoAgentConfig` 对象：仅在可选字段有实际值时才写入对应键。
+ * 原因：保持未传扩展字段时的输出结构与历史契约完全一致，不引入 `undefined` 脏键。
+ * 影响范围：`buildRepoSessionCreateOptions` 与 `buildWorkspaceRootSessionCreateOptions`。
+ */
+function buildAgentSessionConfig(
+  providerModel: string,
+  extras?: SessionConfigExtras,
+): {
+  provider: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+  options?: Record<string, unknown>;
+} {
+  const config: {
+    provider: string;
+    modeId?: string;
+    thinkingOptionId?: string;
+    options?: Record<string, unknown>;
+  } = {
+    provider: providerModel, // 写入标准化 "provider/model" 标识
+  };
+  const cleanModeId = extras?.modeId?.trim(); // 清洗可选 modeId 首尾空白
+  if (cleanModeId) {
+    config.modeId = cleanModeId; // 仅在非空时透传 modeId
+  }
+  const cleanThinkingId = extras?.thinkingOptionId?.trim(); // 清洗可选 thinkingOptionId 首尾空白
+  if (cleanThinkingId) {
+    config.thinkingOptionId = cleanThinkingId; // 仅在非空时透传 thinkingOptionId
+  }
+  if (extras?.options && Object.keys(extras.options).length > 0) {
+    config.options = { ...extras.options }; // 仅在非空对象时浅拷贝透传 providerOptions
+  }
+  return config; // 返回满足 PaseoAgentConfig 契约的干净配置对象
+}
+
+/**
+ * 构造在多仓工作区指定子仓下直连新建会话的入参（供 repo 子行 `+` 按钮、弹窗提交与单测复用）。
+ * 原因：尽量传入子仓 `cwd` 与 `workspaceId`，并写入 `paseo.multi-repo.repo-alias` 等标签/元数据维持侧栏归属，同时支持透传 Profile 配置。
  * 业务背景：受 Paseo 0.18.1 宿主限制，绑定 `workspaceId` 时 Daemon 可能将进程 `cwd` 覆写为工作区根，故不承诺子仓进程 `cwd`。
  * 影响范围：`MultiRepoSidebar.tsx` 子仓/单仓新建会话入参构造及单测。
  */
@@ -1389,13 +1455,16 @@ export function buildRepoSessionCreateOptions({
   workspaceId,
   repo,
   providerModel,
+  modeId,
+  thinkingOptionId,
+  options,
   title,
 }: {
   readonly workspaceId: string;
   readonly repo: Pick<RepoBinding, "id" | "alias" | "worktreePath">;
   readonly providerModel: string;
   readonly title?: string;
-}) {
+} & SessionConfigExtras) {
   const cleanTitle = title?.trim();
   const resolvedTitle = cleanTitle
     ? cleanTitle.startsWith(`[${repo.alias}]`)
@@ -1403,9 +1472,7 @@ export function buildRepoSessionCreateOptions({
       : `[${repo.alias}] ${cleanTitle}`
     : `[${repo.alias}] 会话`;
   return {
-    config: {
-      provider: providerModel,
-    },
+    config: buildAgentSessionConfig(providerModel, { modeId, thinkingOptionId, options }), // 构造基础 provider 配置并按需透传 Profile 扩展字段
     cwd: repo.worktreePath,
     workspaceId,
     title: resolvedTitle,
@@ -1426,30 +1493,55 @@ export function buildRepoSessionCreateOptions({
 }
 
 /**
- * MRP2-001：构造多仓工作区聚合根（Lead）会话新建入参（03 §4.8 / CONTRACT-MRP2001-06）。
- * 原因：严格区分聚合 Lead 与子仓 Worker，仅透传 `config` 与 `title`，绝不写入 `multiRepoRole: "service-worker"` 或任何子仓 `metadata`/`labels`。
- * 业务背景：Fix comments 弹窗允许显式新建聚合 Lead 会话，防止 Lead 被错误归入子仓并丧失多仓总控权限。
- * 影响范围：`client/changes/review-comments-model.ts`、`FixCommentsModal.tsx` 与 `TC-MRP2001-24`。
+ * 构造多仓工作区聚合根（Lead）会话新建入参（合并整合本地侧边栏弹窗与 Phase 2 Fix comments 双边调用）。
+ * 合并背景：`39f3610`（MRP2-001）与本地未提交均新增同名函数 `buildWorkspaceRootSessionCreateOptions`。
+ * 双边保留意图：
+ * 1) 严禁写入任何子仓 `metadata`/`labels`/`cwd`/`workspaceId` 或 `[子仓]` 标题前缀，保障归属聚合根；
+ * 2) 保留本地 `modeId`/`thinkingOptionId`/`options` 配置透传及 `repos` 冲突子仓前缀防御性校验，未传 `title` 且未传 `workspaceName` 时仅返回 `{ config }` 交由宿主命名；
+ * 3) 保留 Phase 2 `workspaceName` 默认聚合标题生成语义（传入 `workspaceName` 且未显式填 `title` 时生成 `${workspaceName} 聚合会话` 或 `"多仓聚合会话"`）。
+ * 影响范围：`MultiRepoSidebar.tsx`、`client/changes/review-comments-model.ts`、`FixCommentsModal.tsx`、`sidebar-model.test.ts` 与 `review-comments-model.test.ts`。
  */
-export function buildWorkspaceRootSessionCreateOptions({ // 导出聚合 Lead 会话根构造器
-  providerModel, // 已解析的 "provider/model" 标识
-  title, // 可选自定义标题
-  workspaceName, // 可选工作区展示名用于生成默认标题
+export function buildWorkspaceRootSessionCreateOptions({ // 合并双边签名：同时支持本地 SessionConfigExtras/repos 与 Phase 2 workspaceName
+  providerModel, // 目标模型配置（provider/model）
+  modeId, // 本地保留：可选会话模式 ID
+  thinkingOptionId, // 本地保留：可选思考强度 ID
+  options, // 本地保留：可选扩展选项映射
+  title, // 双边共有：可选自定义会话标题
+  workspaceName, // Phase 2 保留：可选工作区名称（传入时在无自定义 title 时生成默认聚合会话标题）
+  repos, // 本地保留（P1-3）：可选工作区子仓列表，用于拦截误落子仓的冲突标题前缀
 }: {
-  readonly providerModel: string; // 目标模型配置
-  readonly title?: string; // 可选标题
-  readonly workspaceName?: string; // 可选工作区名称
-}) {
-  const cleanTitle = title?.trim(); // 去除标题首尾空白
-  const cleanWorkspaceName = workspaceName?.trim(); // 去除工作区名首尾空白
-  const resolvedTitle =
-    cleanTitle || (cleanWorkspaceName ? `${cleanWorkspaceName} 聚合会话` : "多仓聚合会话"); // 生成不带子仓前缀的 Lead 标题
-  return { // 严格仅返回 config 与 title，不含任何子仓 metadata/labels/cwd/workspaceId
-    config: { // Paseo 0.18.1 Agent 配置对象
-      provider: providerModel, // 传入 provider/model
-    }, // 结束 config
-    title: resolvedTitle, // 返回规范化聚合会话标题
-  }; // 结束返回
+  readonly providerModel: string; // 必填模型标识
+  readonly title?: string; // 可选自定义标题
+  readonly workspaceName?: string; // Phase 2 可选工作区名，用于 Fix comments 新建聚合 Lead 会话默认命名
+  readonly repos?: readonly Pick<RepoBinding, "alias">[]; // 本地可选子仓列表，开启防御性标题冲突校验
+} & SessionConfigExtras): {
+  readonly config: {
+    readonly provider: string; // 目标 provider/model
+    readonly modeId?: string; // 可选模式
+    readonly thinkingOptionId?: string; // 可选思考选项
+    readonly options?: Record<string, unknown>; // 可选附加选项
+  };
+  readonly title?: string; // 显式传入 title 或 workspaceName 时返回规范化标题，否则省略交由宿主默认命名
+} {
+  const cleanTitle = title?.trim(); // 去除自定义标题首尾空白，严禁拼接任何子仓前缀
+  if (cleanTitle && repos && repos.length > 0) { // 本地 P1-3：有标题且提供已知子仓列表时执行防御性前缀冲突校验
+    const conflictingAlias = findConflictingWorkspaceRootTitleRepoAlias(cleanTitle, repos); // 复用与分组一致的前缀解析语义检测冲突
+    if (conflictingAlias) { // 标题会触发误归入对应子仓，立即阻断
+      throw new Error( // 抛出清晰中文错误信息，防止任何调用方绕过弹窗误建错落子仓的聚合根会话
+        `聚合根会话标题不可使用子仓前缀 [${conflictingAlias}]，否则会被归入子仓「${conflictingAlias}」，请修改标题`,
+      ); // 结束冲突错误抛出
+    } // 结束冲突拦截分支
+  } // 结束防御性校验
+  const config = buildAgentSessionConfig(providerModel, { modeId, thinkingOptionId, options }); // 复用标准化会话配置构造器（仅在传入扩展项时写入对应字段）
+  if (cleanTitle) { // 优先使用调用方显式提供的非空标题
+    return { config, title: cleanTitle }; // 严禁附加任何子仓 labels/metadata
+  } // 结束显式标题分支
+  if (workspaceName !== undefined) { // Phase 2 语义：调用方显式传入 workspaceName（如 FixCommentsModal）时按工作区名生成聚合 Lead 默认标题
+    const cleanWorkspaceName = workspaceName.trim(); // 去除工作区名首尾空白
+    const resolvedTitle = cleanWorkspaceName ? `${cleanWorkspaceName} 聚合会话` : "多仓聚合会话"; // 生成不带子仓前缀的 Lead 标题
+    return { config, title: resolvedTitle }; // 返回带默认聚合标题的纯聚合根入参
+  } // 结束 Phase 2 默认聚合标题分支
+  return { config }; // 本地侧边栏 `+` 留空标题且未传 workspaceName 时仅返回 config，由宿主按默认规则命名且归属聚合根
 } // 结束 buildWorkspaceRootSessionCreateOptions
 
 /**
@@ -1515,8 +1607,14 @@ export interface ProviderResolveClient {
     get?(): Promise<{
       readonly config?: {
         readonly agentProfiles?: readonly {
+          readonly id?: string; // 可选 Profile ID（兼容真实 daemon 配置与最小单测 mock）
+          readonly name?: string; // 可选 Profile 展示名称
           readonly provider: string;
           readonly model?: string;
+          readonly modeId?: string; // 可选会话模式 ID
+          readonly thinkingOptionId?: string; // 可选思考档位 ID
+          readonly options?: Readonly<Record<string, unknown>>; // 可选 Provider 扩展配置
+          readonly notes?: string; // 可选 Profile 备注说明
         }[];
       };
     }>;
@@ -1524,15 +1622,16 @@ export interface ProviderResolveClient {
 }
 
 /**
- * 规范化拼接 `"provider/model"` 标识（若模型 ID 已带斜杠则保留原值）。
- * 原因：`agents.create` 校验要求 `config.provider` 严格满足 `"provider/model"` 格式。
- * 业务背景：部分 Provider（如 pi）模型 ID 本身含 `/` 前缀，不可重复拼接。
- * 影响范围：`resolveDefaultProviderModel` 返回值格式化。
+ * 规范化拼接 `"provider/model"` 标识（P1-2：仅当模型 ID 已带当前 Provider 前缀时保留原值）。
+ * 原因：SDK `@getpaseo/client` 按首个 `/` 拆分 Provider 与模型；若对带命名空间斜杠的模型（如 `opencode` + `anthropic/claude-sonnet`）仅因含 `/` 就跳过拼接，会错误篡改用户选择的 Provider 为 `anthropic`。
+ * 业务背景：同时兼容裸模型（`gemini-4-neon`）、已带当前 Provider 前缀模型（`pi/custom-v1`）与带其他命名空间斜杠的模型（`opencode` + `anthropic/claude-sonnet` -> `opencode/anthropic/claude-sonnet`）。
+ * 影响范围：`resolveDefaultProviderModel`、`pickModelFromList`、`create-session-model.ts` 与 `CreateSessionModal.tsx`。
  */
-function formatProviderModelSelection(provider: string, modelId: string): string {
+export function formatProviderModelSelection(provider: string, modelId: string): string {
   const cleanProvider = provider.trim(); // 去除 Provider 首尾空白，防止非法分隔符
   const cleanModel = modelId.trim(); // 去除模型 ID 首尾空白
-  return cleanModel.includes("/") ? cleanModel : `${cleanProvider}/${cleanModel}`; // 避免对已含 "/" 的模型 ID 重复拼接前缀
+  const providerPrefix = `${cleanProvider}/`; // P1-2：构造当前选中 Provider 的专属前缀用于精确判重
+  return cleanModel.startsWith(providerPrefix) ? cleanModel : `${providerPrefix}${cleanModel}`; // P1-2：仅复用当前 provider/ 前缀，完整保留模型自身命名空间斜杠
 }
 
 /**
@@ -1541,9 +1640,9 @@ function formatProviderModelSelection(provider: string, modelId: string): string
  * 2) 否则在可选模型中优先选 `isDefault === true`，再回退首个可用模型。
  * 原因：与 Paseo 原生新建 Agent 表单的模型默认选择语义保持一致。
  * 业务背景：避免直接取数组第 0 项导致忽略 Provider 声明的默认模型或选中不可选条目。
- * 影响范围：`resolveDefaultProviderModel` 模型挑选阶段。
+ * 影响范围：`resolveDefaultProviderModel` 与 `create-session-model.ts` 模型挑选阶段。
  */
-function pickModelFromList(
+export function pickModelFromList(
   provider: string,
   models: readonly ProviderModelLike[],
   preferredModelId?: string,
@@ -1577,7 +1676,7 @@ function pickModelFromList(
  * 业务背景：解决无已有会话时点 repo `+` 误报「未找到可用模型」的 P1 缺陷。
  * 影响范围：`resolveDefaultProviderModel` 候选过滤阶段。
  */
-function isUsableProviderEntry(
+export function isUsableProviderEntry(
   entry: ProviderSnapshotEntryLike,
   availabilityMap: ReadonlyMap<string, boolean>,
 ): boolean {
@@ -1659,29 +1758,123 @@ function isEntryActiveInSnapshot(entry: ProviderSnapshotEntryLike): boolean {
  * 业务背景：保证 Provider 全禁用时正确报错，同时避免冷启动阶段误判无可用模型。
  * 影响范围：`MultiRepoSidebar.tsx` 新建子仓会话与新建工作区会话两条入口。
  */
+/**
+ * 从历史会话列表中提取 Provider 顺序与首个有效模型偏好。
+ * 原因：Paseo 运行时 `PluginAgentSnapshot` 的 `provider` 常为裸名称（如 `"antigravity"`）且模型在独立 `model` 字段中，
+ *       旧逻辑仅识别 `"provider/model"` 导致历史会话全部被丢弃。
+ * 业务背景：同时兼容 `"provider/model"` 与裸 `provider` + 可选 `model`（含 `model: null`）两种格式，供默认选型与弹窗预选共用。
+ * 影响范围：`resolveDefaultProviderModel` 与 `create-session-model.ts`。
+ */
+export function extractHistoryProviderPreferences(
+  candidateAgents: readonly Pick<AgentLike, "provider" | "model">[],
+): {
+  readonly historyProviders: readonly string[];
+  readonly historyModelByProvider: ReadonlyMap<string, string>;
+} {
+  const historyProviders: string[] = []; // 按首次出现顺序记录历史 Provider 列表
+  const historyModelByProvider = new Map<string, string>(); // 记录每个历史 Provider 首次出现的有效模型 ID
+  for (const agent of candidateAgents) { // 逐条扫描候选历史会话
+    const raw = agent.provider?.trim(); // 清洗 provider 字段首尾空白
+    if (!raw) continue; // 空 provider 直接跳过
+    const slashIdx = raw.indexOf("/"); // 检查是否为传统 "provider/model" 复合串
+    if (slashIdx >= 0) { // 包含斜杠时按复合格式解析
+      if (slashIdx === 0 || slashIdx >= raw.length - 1) continue; // 忽略 "/model" 或 "provider/" 等畸形斜杠串
+      const providerPart = raw.slice(0, slashIdx).trim(); // 拆分 provider 段
+      const modelPart = raw.slice(slashIdx + 1).trim(); // 拆分 model 段
+      if (!providerPart || !modelPart) continue; // 任一段为空时忽略
+      if (!historyProviders.includes(providerPart)) {
+        historyProviders.push(providerPart); // 保留首次出现的历史 Provider 顺序
+      }
+      if (!historyModelByProvider.has(providerPart)) {
+        historyModelByProvider.set(providerPart, modelPart); // 仅记录首个合法历史模型偏好
+      }
+      continue; // 复合格式处理完成，继续下一条
+    }
+    // 裸 provider 格式（如 PluginAgentSnapshot: provider="antigravity", model="claude-opus-5-5" | null）
+    if (!historyProviders.includes(raw)) {
+      historyProviders.push(raw); // 即使 model 为 null 也要将有效裸 provider 记入优先序列
+    }
+    const rawModel = agent.model?.trim(); // 读取独立 model 字段并去除首尾空白
+    if (rawModel && !historyModelByProvider.has(raw)) { // 存在非空模型且尚未登记该 Provider 的模型偏好
+      const normalizedModel = rawModel.startsWith(`${raw}/`) ? rawModel.slice(raw.length + 1).trim() : rawModel; // 若带同名前缀则提取裸模型 ID 便于与 models 列表精确匹配
+      if (normalizedModel) {
+        historyModelByProvider.set(raw, normalizedModel); // 记录首个有效模型偏好
+      }
+    }
+  }
+  return { historyProviders, historyModelByProvider }; // 返回不可变视图供排序与选型消费
+}
+
+/**
+ * 计算单个 Provider 条目的就绪度权重（值越小越优先）：
+ * `ready + 有模型/defaultModel` (0) < `ready` (1) < `loading/其他` (2)。
+ * 原因：在同等归属层级下优先使用已就绪且可直接选模型的条目，避免不必要的按需拉取延迟。
+ * 影响范围：`resolveDefaultProviderModel` 候选条目排序。
+ */
+function getEntryReadinessRank(entry: ProviderSnapshotEntryLike): number {
+  if (entry.status === "ready" && ((entry.models?.length ?? 0) > 0 || Boolean(entry.defaultModel?.trim()))) {
+    return 0; // 已就绪且已具备模型信息的条目最优先
+  }
+  if (entry.status === "ready") {
+    return 1; // 已就绪待按需拉模型的条目其次
+  }
+  return 2; // loading 等尚在发现中的条目兜底
+}
+
+/**
+ * 按多级优先级对候选 Provider 条目进行排序：
+ * 1) 命中 `historyProviders` 优先，内部按 `historyProviders.indexOf(provider)` 升序；
+ * 2) 其次命中 `profileProviders`，内部按 `profileProviders.indexOf(provider)` 升序；
+ * 3) 其余按就绪度优先，同就绪度保留 `providers.snapshot()` 原始顺序；
+ * 4) 同等归属与顺位下保持 `ready + 有模型/defaultModel` > `ready` > `loading`。
+ * 原因：修复旧 `entryPriority` 对全部历史或 Profile 条目打同分导致退化为 snapshot 顺序（`codex` 排在 `antigravity` 前）的 Bug。
+ * 影响范围：`resolveDefaultProviderModel` 主排序与 `waitForReady` 兜底排序。
+ */
+function sortProviderEntriesByPriority(
+  entries: readonly ProviderSnapshotEntryLike[],
+  historyProviders: readonly string[],
+  profileProviders: readonly string[],
+): ProviderSnapshotEntryLike[] {
+  const indexed = entries.map((entry, originalIndex) => { // 绑定原始下标确保排序完全确定性
+    const historyRank = historyProviders.indexOf(entry.provider); // 查询历史会话顺序索引
+    const profileRank = profileProviders.indexOf(entry.provider); // 查询 agentProfiles 配置顺序索引
+    const tier = historyRank >= 0 ? 0 : profileRank >= 0 ? 1 : 2; // 0=历史会话, 1=Profile 配置, 2=其余快照
+    const tierRank = tier === 0 ? historyRank : tier === 1 ? profileRank : originalIndex; // 历史与 Profile 内严格按配置/历史顺序排列
+    return {
+      entry, // 原始快照条目
+      tier, // 归属大档
+      tierRank, // 归属档内顺序索引
+      readiness: getEntryReadinessRank(entry), // 就绪度细分权重
+      originalIndex, // 原始 snapshot 下标兜底
+    };
+  });
+  indexed.sort((a, b) => { // 严格执行四级确定性比较
+    if (a.tier !== b.tier) return a.tier - b.tier; // 第 1 级：历史 > Profile > 其余
+    if (a.tier < 2 && a.tierRank !== b.tierRank) return a.tierRank - b.tierRank; // 第 2 级：历史与 Profile 严格按各自出现顺序升序（如 antigravity 优先于 codex）
+    if (a.readiness !== b.readiness) return a.readiness - b.readiness; // 第 3 级：同等归属下保持 ready+models > ready > loading
+    return a.originalIndex - b.originalIndex; // 第 4 级：保持 providers.snapshot() 原始顺序
+  });
+  return indexed.map((item) => item.entry); // 解包返回排序后的快照列表
+}
+
+/**
+ * 解析新建子仓/工作区会话所需的 `"provider/model"` 配置：
+ * 1) 先提取 `candidateAgents` 历史会话偏好（兼容 `"provider/model"` 与裸 `provider` + `model` 字段，不跳过启用核验）；
+ * 2) 并发查询 `providers.snapshot`、`providers.listAvailable` 与 `config.get`（profile 默认）；
+ *    若所有条目 `enabled === false` 直接返回 `null`；否则按历史顺序 > Profile 配置顺序 > 快照就绪顺序选型；
+ * 3) 对启用且仍处于 `loading` 的条目（哪怕被早期 `listAvailable` 过滤），限时调用 `waitForReady` 后仅按新快照选模型。
+ * 原因：修复历史裸 provider 被忽略以及 `entryPriority` 同分退化为 `codex` 排在 `antigravity` 之前的默认选型缺陷。
+ * 业务背景：保证新建会话自动对齐用户最近会话或 `~/.paseo/config.json` 首选 Profile，不再错误回落到 `codex`。
+ * 影响范围：`MultiRepoSidebar.tsx` 单仓新建入口与 `CreateSessionModal` 默认推荐逻辑。
+ */
 export async function resolveDefaultProviderModel(
   client: ProviderResolveClient,
   cwd: string,
-  candidateAgents: readonly Pick<AgentLike, "provider">[],
+  candidateAgents: readonly Pick<AgentLike, "provider" | "model">[],
 ): Promise<string | null> {
-  // 1. 仅将既有会话的合法 `provider/model` 记为候选偏好，绝不跳过当前 snapshot/enabled 核验
-  const historyProviders: string[] = [];
-  const historyModelByProvider = new Map<string, string>();
-  for (const agent of candidateAgents) {
-    const raw = agent.provider?.trim();
-    if (!raw) continue;
-    const slashIdx = raw.indexOf("/");
-    if (slashIdx <= 0 || slashIdx >= raw.length - 1) continue; // 必须同时存在非空 provider 与 model 段
-    const providerPart = raw.slice(0, slashIdx).trim();
-    const modelPart = raw.slice(slashIdx + 1).trim();
-    if (!providerPart || !modelPart) continue;
-    if (!historyProviders.includes(providerPart)) {
-      historyProviders.push(providerPart); // 保留首次出现的历史 Provider 优先级
-    }
-    if (!historyModelByProvider.has(providerPart)) {
-      historyModelByProvider.set(providerPart, modelPart); // 仅记录首个合法历史模型偏好
-    }
-  }
+  // 1. 提取历史会话 Provider 顺序与模型偏好（兼容 "provider/model" 与裸 provider + 独立 model 字段），绝不跳过 enabled 核验
+  const { historyProviders, historyModelByProvider } =
+    extractHistoryProviderPreferences(candidateAgents);
 
   // 2. 并发拉取 snapshot、本机可用性与 daemon 配置，避免串行放大新建延迟
   const [snapshot, availability, daemonConfig] = await Promise.all([
@@ -1728,23 +1921,12 @@ export async function resolveDefaultProviderModel(
   const getPreferredModel = (provider: string): string | undefined =>
     historyModelByProvider.get(provider) ?? profileModelByProvider.get(provider); // 历史会话模型偏好优先于 Profile 默认偏好
 
-  const entryPriority = (entry: ProviderSnapshotEntryLike): number => {
-    const tierBonus = historyProviders.includes(entry.provider)
-      ? 0 // 已验证当前可用的历史会话 Provider 最优先
-      : profileProviders.includes(entry.provider)
-        ? 10 // 有原生 Profile 配置的 Provider 其次
-        : 20;
-    if (entry.status === "ready" && ((entry.models?.length ?? 0) > 0 || entry.defaultModel)) {
-      return tierBonus + 0; // 已就绪且自带模型信息的条目最优先
-    }
-    if (entry.status === "ready") {
-      return tierBonus + 1; // 已就绪待按需拉模型的条目其次
-    }
-    return tierBonus + 2; // loading 等尚在发现中的条目兜底按需拉取
-  };
-
   if (usableEntries.length > 0) {
-    const orderedEntries = [...usableEntries].sort((a, b) => entryPriority(a) - entryPriority(b)); // 保持同类条目原始顺序，绝不硬编码 Provider 名
+    const orderedEntries = sortProviderEntriesByPriority(
+      usableEntries,
+      historyProviders,
+      profileProviders,
+    ); // 严格按历史顺序 -> Profile 配置顺序 -> 快照就绪度与原序排列，绝不退化为硬编码或无序快照
     for (const entry of orderedEntries) {
       const resolved = await resolveModelForEntry(
         client,
@@ -1764,9 +1946,11 @@ export async function resolveDefaultProviderModel(
     try {
       const readySnapshot = await client.providers.waitForReady({ cwd, timeoutMs: 8_000 }); // 限时等待惰性发现完成，防止永久卡死
       const readyEntries = (readySnapshot?.entries ?? []).filter(isEntryActiveInSnapshot); // P1-3: 仅按新快照状态过滤，不沿用旧 availabilityMap
-      const orderedReadyEntries = [...readyEntries].sort(
-        (a, b) => entryPriority(a) - entryPriority(b),
-      );
+      const orderedReadyEntries = sortProviderEntriesByPriority(
+        readyEntries,
+        historyProviders,
+        profileProviders,
+      ); // 等待就绪后的新快照同样严格遵守历史与 Profile 顺序加权
       for (const entry of orderedReadyEntries) {
         const picked = await resolveModelForEntry(
           client,

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
-import type { FileDiffScope } from "../../shared/schema"; // 改动原因：引入 FileDiffScope 联合类型；业务背景：CONTRACT-MRP2001-06 批注作用域强类型约束；影响范围：DiffReviewComment 与 sanitizeState
+import { Platform } from "react-native"; // 合并保留本地未提交：引入平台判断，隔离 Web 同步 localStorage 与移动端异步设备级持久化通道
+import type { FileDiffScope, UiDeviceSettings } from "../../shared/schema"; // 合并双边类型导入：Phase 2 批注作用域 FileDiffScope 与本地设备级 11 字段 UiDeviceSettings
 import { toHostScopedKey } from "../sidebar/sidebar-model";
 import { readLocalJson, subscribeLocalStorage, writeLocalJson } from "../web";
 
@@ -25,13 +26,13 @@ export type DiffViewMode = "unified" | "split";
 export type SingleRepoIsolationMode = "branch-off" | "local" | "checkout-branch"; // 支持新建 Worktree 分支、直开本地目录与检出已有分支三种模式
 
 /** MRP2-001：行级 Review 批注锚点侧（旧行或新行，CONTRACT-MRP2001-06）。 */
-export type DiffReviewCommentSide = "old" | "new"; // 对齐 Unified/Split 增删行及上下文行锚点
+export type DiffReviewCommentSide = "old" | "new"; // 合并保留 Phase 2：对齐 Unified/Split 增删行及上下文行锚点
 
 /** MRP2-001：行级 Review 批注生命周期状态（草稿或已派修，CONTRACT-MRP2001-06）。 */
-export type DiffReviewCommentStatus = "draft" | "sent"; // 草稿参与 Fix comments，已发可重开或清空
+export type DiffReviewCommentStatus = "draft" | "sent"; // 合并保留 Phase 2：草稿参与 Fix comments，已发可重开或清空
 
 /** MRP2-001：行级 Diff Review 批注持久化数据结构（CONTRACT-MRP2001-06）。 */
-export interface DiffReviewComment { // 导出行级批注契约供 DiffViewer、FixCommentsModal 与 review-comments-model 复用
+export interface DiffReviewComment { // 合并保留 Phase 2：导出行级批注契约供 DiffViewer、FixCommentsModal 与 review-comments-model 复用
   readonly id: string; // 唯一批注 ID（格式 rc_<timestamp>_<rand>）
   readonly workspaceKey: string; // Host-qualified 工作区键（toHostScopedKey(hostId, workspaceId)）
   readonly repoId: string; // 所属子仓 ID
@@ -50,7 +51,7 @@ export interface DiffReviewComment { // 导出行级批注契约供 DiffViewer�
 } // 结束 DiffReviewComment 接口
 
 /** MRP2-001：新增行级批注入参结构。 */
-export interface AddReviewCommentInput { // 导出新增批注参数类型
+export interface AddReviewCommentInput { // 合并保留 Phase 2：导出新增批注参数类型
   readonly workspaceKey: string; // Host-qualified 工作区作用域键
   readonly repoId: string; // 子仓 ID
   readonly repoAlias: string; // 子仓别名
@@ -64,7 +65,7 @@ export interface AddReviewCommentInput { // 导出新增批注参数类型
 } // 结束 AddReviewCommentInput 接口
 
 /** MRP2-001：批注增改动作受控错误码枚举。 */
-export type ReviewCommentMutationErrorCode = // 区分前端可恢复校验失败类型
+export type ReviewCommentMutationErrorCode = // 合并保留 Phase 2：区分前端可恢复校验失败类型
   | "INVALID_INPUT" // 锚点或基础元数据缺失/非法
   | "EMPTY_BODY" // 纯空白批注正文
   | "BODY_TOO_LONG" // 超出 4000 字符上限
@@ -72,7 +73,7 @@ export type ReviewCommentMutationErrorCode = // 区分前端可恢复校验失�
   | "NOT_FOUND"; // 目标批注不存在
 
 /** MRP2-001：批注新增/编辑统一返回结构（不抛未捕获异常，保留调用方编辑框原文）。 */
-export interface ReviewCommentMutationResult { // 导出结构化写入结果
+export interface ReviewCommentMutationResult { // 合并保留 Phase 2：导出结构化写入结果
   readonly ok: boolean; // 是否写入内存态成功
   readonly comment?: DiffReviewComment; // 成功时返回最新批注快照
   readonly code?: ReviewCommentMutationErrorCode; // 失败时的受控错误码
@@ -80,6 +81,11 @@ export interface ReviewCommentMutationResult { // 导出结构化写入结果
   readonly persisted: boolean; // 本次是否已真实落盘 localStorage
   readonly storageDegraded: boolean; // 当前 store 是否处于存储降级态
 } // 结束 ReviewCommentMutationResult 接口
+
+/** 新建会话选智能体弹窗的上次选择记忆（支持预设 Profile 与自定义 Provider/Model 两种模式）。 */
+export type LastSessionSelection = // 合并保留本地未提交：供多仓聚合根与子仓 `+` 弹窗复用上次选型，避免每次重复切回常用智能体
+  | { readonly kind: "profile"; readonly profileId: string } // 记住上次使用的预设 Profile ID
+  | { readonly kind: "custom"; readonly provider: string; readonly model?: string }; // 记住上次使用的自定义 Provider 与可选模型 ID
 
 export interface UiStoreState {
   /** 折叠的项目分组 key 集合（已按 Host 作用域隔离）。 */
@@ -107,9 +113,11 @@ export interface UiStoreState {
   /** MRW-001：新建工作区向导中单仓模式的默认隔离策略，默认 `"branch-off"`（DEC-MRW001-06）。 */
   readonly singleRepoIsolationMode: SingleRepoIsolationMode; // 持久化设备级单仓隔离模式偏好，避免污染 host 级 pluginSettings
   /** MRP2-001：按 Host-qualified workspaceKey 严格隔离的行级 Review 批注集合（默认 {}，兼容旧 v1 快照）。 */
-  readonly reviewCommentsByWorkspace: Readonly<Record<string, readonly DiffReviewComment[]>>; // 改动原因：持久化行级 Review 批注；业务背景：CONTRACT-MRP2001-06；影响范围：ui-store 与 Changes 面板
+  readonly reviewCommentsByWorkspace: Readonly<Record<string, readonly DiffReviewComment[]>>; // 合并保留 Phase 2：持久化行级 Review 批注
   /** MRP2-001：纯内存态存储降级标志（不落盘）；当 writeLocalJson 返回 false 时置 true，下次成功落盘自动清零。 */
-  readonly storageDegraded: boolean; // 改动原因：透出 Web localStorage 配额溢出/隐私模式降级态；业务背景：TC-MRP2001-22；影响范围：MultiRepoChangesPanel 降级横幅
+  readonly storageDegraded: boolean; // 合并保留 Phase 2：透出 Web localStorage 配额溢出/隐私模式降级态
+  /** 新建会话弹窗最近一次成功创建所用的智能体/Profile 偏好，默认 `null`。 */
+  readonly lastSessionSelection: LastSessionSelection | null; // 合并保留本地未提交：持久化设备级会话选型记忆，影响 CreateSessionModal 默认预选
   // 决策 C：移除多余的 showEmptyWorkspaces 开关字段，空工作区规则由侧边栏模型固定收敛
 }
 
@@ -127,8 +135,9 @@ function createEmptyState(): UiStoreState {
     toolbarCollapsed: false,
     hostHeaderNavCollapsed: false, // 首次使用仍显示宿主顶部导航。
     singleRepoIsolationMode: "branch-off", // 默认新建 Worktree 分支模式，与既有单仓行为保持安全一致
-    reviewCommentsByWorkspace: {}, // 改动原因：默认空对象兼容旧 v1 快照；业务背景：TC-MRP2001-20；影响范围：初始状态
-    storageDegraded: false, // 改动原因：纯内存降级标志默认 false；业务背景：TC-MRP2001-22；影响范围：初始状态
+    reviewCommentsByWorkspace: {}, // 合并保留 Phase 2：默认空对象兼容旧 v1 快照
+    storageDegraded: false, // 合并保留 Phase 2：纯内存降级标志默认 false
+    lastSessionSelection: null, // 合并保留本地未提交：首次使用无记忆时交由弹窗按历史会话与 agentProfiles 顺序推导
   };
 }
 
@@ -165,7 +174,7 @@ function sanitizeSingleRepoIsolationMode(raw: unknown): SingleRepoIsolationMode 
   return "branch-off"; // 旧版 v1 快照缺失或包含非法值时安全回退默认 "branch-off"
 } // 结束单仓模式清洗辅助
 
-function isValidDiffScope(raw: unknown): raw is FileDiffScope { // 校验 Diff 作用域合法枚举（CONTRACT-MRP2001-06）
+function isValidDiffScope(raw: unknown): raw is FileDiffScope { // 合并保留 Phase 2：校验 Diff 作用域合法枚举（CONTRACT-MRP2001-06）
   return raw === "staged" || raw === "unstaged" || raw === "untracked" || raw === "commit"; // 仅放行四类已冻结作用域
 } // 结束作用域枚举校验
 
@@ -282,6 +291,38 @@ function sanitizeReviewCommentsByWorkspace(
   return result; // 返回清洗后的批注字典
 } // 结束 sanitizeReviewCommentsByWorkspace
 
+/** 清洗并校验新建会话上次选择持久化值，兼容旧版 v1 localStorage 快照与异常脏数据。 */
+function sanitizeLastSessionSelection(raw: unknown): LastSessionSelection | null { // 合并保留本地未提交：防止旧快照缺字段或损坏结构导致弹窗初始化异常
+  if (!isPlainRecord(raw)) return null; // 非普通对象直接回退 null
+  if (raw.kind === "profile") { // 校验预设 Profile 模式结构
+    const profileId = typeof raw.profileId === "string" ? raw.profileId.trim() : ""; // 读取并去除首尾空白
+    return profileId ? { kind: "profile", profileId } : null; // 非空 profileId 才视为合法记忆
+  } // 结束 profile 分支
+  if (raw.kind === "custom") { // 校验自定义智能体模式结构
+    const provider = typeof raw.provider === "string" ? raw.provider.trim() : ""; // 读取并清洗 provider 名称
+    if (!provider) return null; // 缺失 provider 时丢弃脏记录
+    const model = typeof raw.model === "string" ? raw.model.trim() : ""; // 读取可选模型名
+    return model ? { kind: "custom", provider, model } : { kind: "custom", provider }; // 仅在模型非空时写入 model 键保持结构整洁
+  } // 结束 custom 分支
+  return null; // 未知 kind 安全回退 null
+} // 结束上次选择清洗辅助
+
+/** 判断两个 LastSessionSelection 值是否等价，供 setLastSessionSelection 幂等短路避免多余写盘与通知。 */
+function isSameSessionSelection( // 合并保留本地未提交：避免重复写入相同偏好触发无意义重渲染
+  a: LastSessionSelection | null, // 原状态值
+  b: LastSessionSelection | null, // 待写入新值
+): boolean { // 返回是否完全一致
+  if (a === b) return true; // 同为 null 或同引用直接相等
+  if (!a || !b || a.kind !== b.kind) return false; // 任一为 null 或模式不同则不等
+  if (a.kind === "profile" && b.kind === "profile") { // 比较 profileId
+    return a.profileId === b.profileId; // profile 模式比对 ID
+  } // 结束 profile 比较
+  if (a.kind === "custom" && b.kind === "custom") { // 比较自定义 provider 与可选 model
+    return a.provider === b.provider && (a.model ?? "") === (b.model ?? ""); // 自定义模式比对 provider 与模型
+  } // 结束 custom 比较
+  return false; // 兜底返回不等
+} // 结束等值比较辅助
+
 function sanitizeState(raw: unknown): UiStoreState {
   if (!isPlainRecord(raw)) {
     return createEmptyState();
@@ -299,8 +340,9 @@ function sanitizeState(raw: unknown): UiStoreState {
     toolbarCollapsed: typeof raw.toolbarCollapsed === "boolean" ? raw.toolbarCollapsed : false,
     hostHeaderNavCollapsed: raw.hostHeaderNavCollapsed === true, // 旧 v1 快照缺少该字段时保持展开。
     singleRepoIsolationMode: sanitizeSingleRepoIsolationMode(raw.singleRepoIsolationMode), // 兼容旧 v1 快照与非法枚举值，保留其余全部有效偏好
-    reviewCommentsByWorkspace: sanitizeReviewCommentsByWorkspace(raw.reviewCommentsByWorkspace), // 改动原因：清洗并兼容旧 v1 快照缺失或非法批注字段；业务背景：TC-MRP2001-20/21；影响范围：反序列化恢复
-    storageDegraded: false, // 改动原因：storageDegraded 仅维护在内存态，从存储加载初始化为 false；业务背景：TC-MRP2001-22；影响范围：重载状态
+    reviewCommentsByWorkspace: sanitizeReviewCommentsByWorkspace(raw.reviewCommentsByWorkspace), // 合并保留 Phase 2：清洗并兼容旧 v1 快照缺失或非法批注字段
+    storageDegraded: false, // 合并保留 Phase 2：storageDegraded 仅维护在内存态，从存储加载初始化为 false
+    lastSessionSelection: sanitizeLastSessionSelection(raw.lastSessionSelection), // 合并保留本地未提交：兼容旧 v1 快照与坏值，保留其余全部 UI 偏好
   };
 }
 
@@ -444,6 +486,748 @@ function mergeExternalStateWithPendingComments(external: UiStoreState): UiStoreS
   }; // 结束合并状态返回
 } // 结束 mergeExternalStateWithPendingComments
 
+/** 非 Web 端需要按「键级增量」追踪的 5 个布尔标志 Map 字段，防止水合或冲突重试时整张 Map 覆写磁盘其他键。 */
+const BOOLEAN_FLAG_MAP_KEYS = [ // 枚举全部 `Record<string, true>` 设备级映射字段，供增量 diff 与基底重放统一遍历
+  "collapsedProjects", // 项目分组折叠映射
+  "collapsedProjectGroups", // 统一侧边栏单仓项目分组折叠映射
+  "collapsedMultiWorkspaces", // 多仓工作区折叠映射
+  "collapsedMultiRepos", // 多仓子仓折叠映射
+  "expandedParentAgents", // 父会话子列表展开映射
+] as const; // 冻结为只读元组以派生精确键联合类型
+
+type BooleanFlagMapKey = (typeof BOOLEAN_FLAG_MAP_KEYS)[number]; // 5 个布尔标志 Map 字段联合键类型
+
+/** 结构化的未确认本地设备设置增量：Map 字段按键记录 set/delete，标量字段按字段记录最新值。 */
+interface PendingDevicePatch { // 同时支撑冷启动水合合并（P1-1）、冲突重试基底重放（P1-2）与卸载/故障保底续写（P1-3/P1-4）
+  readonly flagMaps: { // 5 个布尔标志 Map 字段的按键增量表（true 表示显式设置，null 表示显式删除）
+    readonly [K in BooleanFlagMapKey]: Map<string, true | null>; // 使用 Map 规避原型链键冲突并清晰表达删除意图
+  }; // 结束布尔标志 Map 增量集合
+  readonly focusedRepoByWorkspace: Map<string, string | null>; // 聚焦子仓 Map 按键增量（非空串表示设置，null 表示显式删除）
+  diffViewMode?: DiffViewMode; // 未确认的 Diff 视图模式修改（undefined 表示本地未改动）
+  diffWrapLines?: boolean; // 未确认的 Diff 自动折行修改（undefined 表示本地未改动）
+  toolbarCollapsed?: boolean; // 未确认的顶部工具栏折叠修改（undefined 表示本地未改动）
+  singleRepoIsolationMode?: SingleRepoIsolationMode; // 未确认的单仓隔离模式修改（undefined 表示本地未改动）
+  lastSessionSelection?: LastSessionSelection | null; // 未确认的会话选型记忆修改（null 表示显式清空，undefined 表示未改动）
+} // 结束 PendingDevicePatch 定义
+
+const DEVICE_PERSIST_DEBOUNCE_MS = 250; // 250ms 防抖合批间隔（落在 250-300ms 区间），降低移动端高频交互 AsyncStorage 写入放大
+const SAME_REVISION_RETRY_DELAY_MS = 100; // 临时写失败后 reload 返回同一 revision 时的短退避间隔，兼顾 React 异步提交与有界恢复
+const MAX_CONFLICT_RETRIES = 2; // 遇到 revision 并发冲突或临时写失败时最多自动 reload + 重放 2 次，避免死循环重试
+
+/** 与 Paseo SDK `SettingsState<typeof UiDeviceSettingsSchema>` 对齐的最小运行时状态接口，便于桥接层与单测无耦合注入。 */
+export interface DeviceUiSettingsStateLike { // 抽象设备设置状态形状，供 ui-store 调度器直接驱动 save / reload 与状态降级
+  readonly status: "loading" | "error" | "invalid" | "ready"; // 当前设置生命周期状态（与 contracts.d.ts 精确对齐）
+  readonly values?: unknown; // ready 状态下的已持久化设置文档
+  readonly revision?: string; // ready / invalid 状态下的乐观锁文档版本号
+  readonly error?: string; // error / invalid 状态下的错误描述
+  readonly saving?: boolean; // 是否处于宿主保存中标记
+  readonly saveError?: string | null; // 最近一次 save 失败错误信息
+  readonly save: (values: UiDeviceSettings, revision: string) => Promise<boolean>; // 按当前 revision 整文档保存，返回是否成功
+  readonly reload: () => Promise<void>; // 重新加载设备端最新文档与 revision 供冲突重试
+} // 结束 DeviceUiSettingsStateLike 定义
+
+/** 桥接层注册到模块级调度器的持久化端点接口（通过实时读取 ref 保证拿到最新 revision 与方法）。 */
+export interface DeviceUiPersistenceEndpoint { // 供单个挂载入口（Sidebar / ChangesPanel / CreateWorkspaceScreen）提供实时设置句柄
+  getState(): DeviceUiSettingsStateLike | null; // 读取该挂载点最新的 SettingsState 快照
+} // 结束 DeviceUiPersistenceEndpoint 定义
+
+/** 绑定持久化端点后返回的生命周期控制句柄（支持状态推进通知与卸载释放）。 */
+export interface DeviceUiPersistenceBinding { // 供 React 桥接层在设置状态变更时唤醒调度器并在卸载时触发主端点交接
+  notifyUpdated(): void; // 当 useSettings 状态或 revision 变化时通知调度器推进待写/重试队列
+  dispose(): void; // 端点卸载时注销并自动将写盘权交接给剩余已注册端点
+} // 结束 DeviceUiPersistenceBinding 定义
+
+interface RegisteredDeviceEndpoint { // 内部登记项：为每个挂载端点分配自增唯一 ID 以实现严格去重与卸载交接
+  readonly id: number; // 端点唯一标识
+  readonly endpoint: DeviceUiPersistenceEndpoint; // 桥接层提供的实时状态访问器
+} // 结束 RegisteredDeviceEndpoint 定义
+
+interface AwaitingReloadRetryState { // 当 reload() 触发 React 异步重渲染尚未提交新 revision 或同 revision 退避重试时的挂起上下文
+  readonly prevRevision: string; // 失败前的旧 revision，用于识别新 revision 到达或同 revision 退避触发
+  readonly retryCount: number; // 已消耗的重试次数，确保跨挂起总重试次数严格不突破上限
+} // 结束 AwaitingReloadRetryState 定义
+
+function createEmptyPendingDevicePatch(): PendingDevicePatch { // 创建一份干净的空增量补丁对象，避免共享 Map 引用
+  return { // 返回独立初始化的各 Map 字段补丁
+    flagMaps: { // 为 5 个布尔标志 Map 分别创建空 Map
+      collapsedProjects: new Map<string, true | null>(), // 项目折叠按键增量
+      collapsedProjectGroups: new Map<string, true | null>(), // 项目分组折叠按键增量
+      collapsedMultiWorkspaces: new Map<string, true | null>(), // 多仓工作区折叠按键增量
+      collapsedMultiRepos: new Map<string, true | null>(), // 多仓子仓折叠按键增量
+      expandedParentAgents: new Map<string, true | null>(), // 父会话展开按键增量
+    }, // 结束布尔标志 Map 初始化
+    focusedRepoByWorkspace: new Map<string, string | null>(), // 聚焦子仓按键增量
+  }; // 结束空补丁对象返回
+} // 结束 createEmptyPendingDevicePatch
+
+function isEmptyPendingDevicePatch(patch: PendingDevicePatch): boolean { // 判断增量补丁是否为空（作为是否有未确认待写修改的唯一事实源）
+  for (const key of BOOLEAN_FLAG_MAP_KEYS) { // 逐一检查 5 个布尔标志 Map 增量
+    if (patch.flagMaps[key].size > 0) { // 存在任意按键设置或删除记录即非空
+      return false; // 返回非空
+    } // 结束单 Map 检查
+  } // 结束 5 个布尔 Map 遍历
+  if (patch.focusedRepoByWorkspace.size > 0) { // 检查聚焦子仓 Map 增量
+    return false; // 存在按键变更即非空
+  } // 结束聚焦子仓检查
+  return ( // 当且仅当 5 个标量/对象字段均未记录修改时视为空补丁
+    patch.diffViewMode === undefined && // Diff 视图模式未改
+    patch.diffWrapLines === undefined && // Diff 折行开关未改
+    patch.toolbarCollapsed === undefined && // 工具栏折叠开关未改
+    patch.singleRepoIsolationMode === undefined && // 单仓隔离模式未改
+    patch.lastSessionSelection === undefined // 上次会话选型未改
+  ); // 结束标量检查
+} // 结束 isEmptyPendingDevicePatch
+
+function mergePendingDevicePatches( // 合并两份未确认增量：较新的 newer 意图覆盖较旧的 older（用于 save 失败回滚与在途新改动合成）
+  older: PendingDevicePatch, // 较早产生的增量（例如刚失败的 inFlightPatch）
+  newer: PendingDevicePatch, // 较晚产生的增量（例如 await save 期间新发生的本地修改）
+): PendingDevicePatch { // 返回全新合并后的增量对象
+  const merged = createEmptyPendingDevicePatch(); // 创建独立目标补丁避免原地污染
+  for (const key of BOOLEAN_FLAG_MAP_KEYS) { // 合并 5 个布尔标志 Map 的按键意图
+    for (const [entryKey, op] of older.flagMaps[key]) { // 先写入较旧的按键设置/删除记录
+      merged.flagMaps[key].set(entryKey, op); // 复制旧记录
+    } // 结束旧 Map 遍历
+    for (const [entryKey, op] of newer.flagMaps[key]) { // 再以较新的按键意图覆盖同键（实现 set->delete->set 折叠）
+      merged.flagMaps[key].set(entryKey, op); // 新意图覆盖旧意图
+    } // 结束新 Map 遍历
+  } // 结束 5 个布尔 Map 合并
+  for (const [wsKey, op] of older.focusedRepoByWorkspace) { // 先写入较旧的聚焦子仓按键记录
+    merged.focusedRepoByWorkspace.set(wsKey, op); // 复制旧记录
+  } // 结束旧聚焦子仓遍历
+  for (const [wsKey, op] of newer.focusedRepoByWorkspace) { // 再以较新的聚焦子仓意图覆盖同键
+    merged.focusedRepoByWorkspace.set(wsKey, op); // 新意图覆盖旧意图
+  } // 结束新聚焦子仓遍历
+  merged.diffViewMode = newer.diffViewMode !== undefined ? newer.diffViewMode : older.diffViewMode; // 合并 Diff 视图模式（新优先）
+  merged.diffWrapLines = newer.diffWrapLines !== undefined ? newer.diffWrapLines : older.diffWrapLines; // 合并 Diff 折行开关（新优先）
+  merged.toolbarCollapsed = newer.toolbarCollapsed !== undefined ? newer.toolbarCollapsed : older.toolbarCollapsed; // 合并工具栏折叠开关（新优先）
+  merged.singleRepoIsolationMode = // 合并单仓隔离模式（新优先）
+    newer.singleRepoIsolationMode !== undefined ? newer.singleRepoIsolationMode : older.singleRepoIsolationMode; // 取新值或保留旧值
+  merged.lastSessionSelection = // 合并上次会话选型（显式区分 undefined 未改与 null 清空）
+    newer.lastSessionSelection !== undefined ? newer.lastSessionSelection : older.lastSessionSelection; // 取新值或保留旧值
+  return merged; // 返回合成增量
+} // 结束 mergePendingDevicePatches
+
+function recordDeviceStateDiffIntoPatch( // 计算 prev -> next 在 11 个设备持久化字段上的精确差异并折叠写入目标 patch
+  target: PendingDevicePatch, // 待累加写入的未确认增量容器
+  prev: UiStoreState, // 变更前的内存状态快照
+  next: UiStoreState, // 变更后的内存状态快照
+): boolean { // 返回本次变更是否触及任一设备级持久化字段（自动忽略 hostHeaderNavCollapsed）
+  let changed = false; // 记录是否命中至少一处设备字段差异
+  for (const key of BOOLEAN_FLAG_MAP_KEYS) { // 逐一按「键粒度」比对 5 个布尔标志 Map 字段
+    const prevMap = prev[key]; // 读取变更前映射
+    const nextMap = next[key]; // 读取变更后映射
+    if (prevMap === nextMap) continue; // 引用未变时直接跳过
+    for (const [entryKey, rawVal] of Object.entries(nextMap)) { // 扫描新映射中新增或变为 true 的键
+      const nextTruthy = rawVal === true; // 规范化新值
+      const prevTruthy = Object.prototype.hasOwnProperty.call(prevMap, entryKey) && prevMap[entryKey] === true; // 规范化旧值
+      if (nextTruthy !== prevTruthy) { // 仅记录真实发生变化的键，未动过的键不写入 patch
+        target.flagMaps[key].set(entryKey, nextTruthy ? true : null); // 设为 true 记 set，否则记 delete
+        changed = true; // 标记命中设备字段变更
+      } // 结束单键变化判定
+    } // 结束新映射遍历
+    for (const [entryKey, rawVal] of Object.entries(prevMap)) { // 扫描旧映射中被移除的键
+      const prevTruthy = rawVal === true; // 仅关注原本有效的 true 键
+      const nextTruthy = Object.prototype.hasOwnProperty.call(nextMap, entryKey) && nextMap[entryKey] === true; // 检查新映射是否仍为 true
+      if (prevTruthy && !nextTruthy) { // 原本存在现已移除则记录显式 delete 标记
+        target.flagMaps[key].set(entryKey, null); // 写入删除意图（覆盖此前同键 set）
+        changed = true; // 标记命中设备字段变更
+      } // 结束移除键判定
+    } // 结束旧映射遍历
+  } // 结束 5 个布尔标志 Map 扫描
+
+  if (prev.focusedRepoByWorkspace !== next.focusedRepoByWorkspace) { // 按键粒度比对工作区聚焦子仓 Map
+    for (const [wsKey, repoId] of Object.entries(next.focusedRepoByWorkspace)) { // 扫描新增或变更指向的工作区键
+      const prevRepoId = Object.prototype.hasOwnProperty.call(prev.focusedRepoByWorkspace, wsKey) // 防原型键读取旧值
+        ? prev.focusedRepoByWorkspace[wsKey] // 取得旧聚焦子仓 ID
+        : undefined; // 原先无记录
+      if (repoId && repoId !== prevRepoId) { // 聚焦子仓发生变化时记录显式 set 意图
+        target.focusedRepoByWorkspace.set(wsKey, repoId); // 写入新子仓 ID
+        changed = true; // 标记命中设备字段变更
+      } // 结束单键新增/修改判定
+    } // 结束新聚焦表遍历
+    for (const [wsKey, prevRepoId] of Object.entries(prev.focusedRepoByWorkspace)) { // 扫描被清空的工作区键
+      const nextRepoId = Object.prototype.hasOwnProperty.call(next.focusedRepoByWorkspace, wsKey) // 防原型键读取新值
+        ? next.focusedRepoByWorkspace[wsKey] // 取得新聚焦子仓 ID
+        : undefined; // 已被移除
+      if (prevRepoId && !nextRepoId) { // 原本有聚焦现已清空则记录显式 delete 意图
+        target.focusedRepoByWorkspace.set(wsKey, null); // 写入删除标记
+        changed = true; // 标记命中设备字段变更
+      } // 结束删除判定
+    } // 结束旧聚焦表遍历
+  } // 结束 focusedRepoByWorkspace 比对
+
+  if (prev.diffViewMode !== next.diffViewMode) { // 比对 Diff 视图模式标量
+    target.diffViewMode = next.diffViewMode; // 记录最新 Diff 视图模式
+    changed = true; // 标记命中变更
+  } // 结束 diffViewMode 比对
+  if (prev.diffWrapLines !== next.diffWrapLines) { // 比对 Diff 自动折行标量
+    target.diffWrapLines = next.diffWrapLines; // 记录最新折行偏好
+    changed = true; // 标记命中变更
+  } // 结束 diffWrapLines 比对
+  if (prev.toolbarCollapsed !== next.toolbarCollapsed) { // 比对工具栏折叠标量
+    target.toolbarCollapsed = next.toolbarCollapsed; // 记录最新工具栏折叠偏好
+    changed = true; // 标记命中变更
+  } // 结束 toolbarCollapsed 比对
+  if (prev.singleRepoIsolationMode !== next.singleRepoIsolationMode) { // 比对单仓隔离模式标量
+    target.singleRepoIsolationMode = next.singleRepoIsolationMode; // 记录最新单仓隔离模式
+    changed = true; // 标记命中变更
+  } // 结束 singleRepoIsolationMode 比对
+  if (!isSameSessionSelection(prev.lastSessionSelection, next.lastSessionSelection)) { // 比对上次新建会话选型对象
+    target.lastSessionSelection = next.lastSessionSelection; // 记录最新选型（含显式 null 清空）
+    changed = true; // 标记命中变更
+  } // 结束 lastSessionSelection 比对
+  return changed; // 返回是否需要进入设备持久化队列
+} // 结束 recordDeviceStateDiffIntoPatch
+
+function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘文档为基底重放 11 字段本地增量，同时保留 Web 导航态与 Phase 2 内存批注/降级态
+  baseRawValues: unknown, // 来自磁盘水合、冲突 reload 或新就绪端点的原始文档
+  patch: PendingDevicePatch, // 尚未落盘确认的按键/按字段本地增量
+  hostHeaderNavCollapsed: boolean, // 当前内存中的 Web 专属宿主导航折叠态（绝不被覆盖）
+  reviewCommentsByWorkspace: Readonly<Record<string, readonly DiffReviewComment[]>>, // 合并保留 Phase 2：设备设置不含批注字段，水合/重载时保留当前内存批注集合
+  storageDegraded: boolean, // 合并保留 Phase 2：纯内存降级态不被非 Web 设备水合覆写
+): UiStoreState { // 返回合并后的完整合法 UiStoreState 快照
+  const cleaned = sanitizeState(baseRawValues); // 清洗基底文档过滤非法脏数据并补齐缺省值
+  const applyBooleanMap = (baseMap: Readonly<Record<string, boolean>>, delta: Map<string, true | null>): Record<string, true> => { // 辅助：在单个布尔 Map 基底上重放按键 set/delete
+    const merged: Record<string, true> = sanitizeBooleanFlags(baseMap); // 拷贝并规范化磁盘基底 Map，完整保留未动过的其他键
+    for (const [entryKey, op] of delta) { // 仅重放本地显式操作过的键
+      if (op === true) { // 显式设置该键为 true
+        merged[entryKey] = true; // 写入本地设置值
+      } else { // 显式删除该键
+        delete merged[entryKey]; // 从磁盘基底移除该键
+      } // 结束单键操作分支
+    } // 结束按键增量重放
+    return merged; // 返回合并后的布尔标志 Map
+  }; // 结束 applyBooleanMap 辅助
+
+  const mergedFocusedRepo: Record<string, string> = { ...cleaned.focusedRepoByWorkspace }; // 拷贝磁盘基底聚焦子仓 Map
+  for (const [wsKey, op] of patch.focusedRepoByWorkspace) { // 仅重放本地显式改动的聚焦工作区键
+    if (op !== null && op.length > 0) { // 显式设置为非空子仓 ID
+      mergedFocusedRepo[wsKey] = op; // 覆盖或新增该工作区聚焦子仓
+    } else { // 显式清空聚焦状态
+      delete mergedFocusedRepo[wsKey]; // 从基底移除该工作区键
+    } // 结束单键操作分支
+  } // 结束聚焦子仓重放
+
+  return { // 组装最终合并后的 12 字段内存快照
+    collapsedProjects: applyBooleanMap(cleaned.collapsedProjects, patch.flagMaps.collapsedProjects), // 基底 + 按键增量重放项目折叠表
+    collapsedProjectGroups: applyBooleanMap(cleaned.collapsedProjectGroups, patch.flagMaps.collapsedProjectGroups), // 基底 + 按键增量重放项目分组折叠表
+    collapsedMultiWorkspaces: applyBooleanMap(cleaned.collapsedMultiWorkspaces, patch.flagMaps.collapsedMultiWorkspaces), // 基底 + 按键增量重放多仓工作区折叠表
+    collapsedMultiRepos: applyBooleanMap(cleaned.collapsedMultiRepos, patch.flagMaps.collapsedMultiRepos), // 基底 + 按键增量重放多仓子仓折叠表
+    expandedParentAgents: applyBooleanMap(cleaned.expandedParentAgents, patch.flagMaps.expandedParentAgents), // 基底 + 按键增量重放父会话展开表
+    focusedRepoByWorkspace: mergedFocusedRepo, // 基底 + 按键增量重放聚焦子仓表
+    diffViewMode: patch.diffViewMode !== undefined ? patch.diffViewMode : cleaned.diffViewMode, // 重放或保留磁盘 Diff 视图模式
+    diffWrapLines: patch.diffWrapLines !== undefined ? patch.diffWrapLines : cleaned.diffWrapLines, // 重放或保留磁盘 Diff 折行偏好
+    toolbarCollapsed: patch.toolbarCollapsed !== undefined ? patch.toolbarCollapsed : cleaned.toolbarCollapsed, // 重放或保留磁盘工具栏折叠偏好
+    hostHeaderNavCollapsed, // 显式保持 Web 专属宿主导航折叠态原样不动
+    singleRepoIsolationMode: // 重放或保留磁盘单仓隔离模式
+      patch.singleRepoIsolationMode !== undefined ? patch.singleRepoIsolationMode : cleaned.singleRepoIsolationMode, // 取增量值或基底值
+    reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存中的工作区行级批注集合（避免被 11 字段设备文档覆盖清空）
+    storageDegraded, // 合并保留 Phase 2：保留当前内存态存储降级标记
+    lastSessionSelection: // 重放或保留磁盘上次新建会话选型
+      patch.lastSessionSelection !== undefined ? patch.lastSessionSelection : cleaned.lastSessionSelection, // 取增量值或基底值
+  }; // 结束合并快照构造
+} // 结束 applyPendingDevicePatchToBase
+
+let hasHydratedFromDeviceSettings = false; // 标记非 Web 端是否已完成首次设备设置水合，防止未水合前写盘覆盖历史数据
+let pendingDevicePatch: PendingDevicePatch = createEmptyPendingDevicePatch(); // 尚未进入在途 save 的本地未确认增量（兼作水合前脏增量与待写队列）
+let inFlightDevicePatch: PendingDevicePatch | null = null; // 当前正在 await save 提交中的增量快照，失败时无损合回 pendingDevicePatch
+let lastSyncedDeviceRevision: string | null = null; // 最近一次已完成水合、基底合并或保存确认的文档 revision，用于识别新端点/冲突文档变化
+let nextDeviceEndpointId = 1; // 端点登记自增编号，确保每个挂载实例可精确注销
+const devicePersistenceEndpoints: RegisteredDeviceEndpoint[] = []; // 当前已挂载的全部设备持久化端点队列（支持多入口去重与故障交接）
+let activeDeviceEndpointId: number | null = null; // 当前唯一持有写盘权的活跃端点 ID，防止多入口重复写盘
+let devicePersistTimer: ReturnType<typeof setTimeout> | null = null; // 模块级单一防抖定时器句柄
+let sameRevisionRetryTimer: ReturnType<typeof setTimeout> | null = null; // 临时写失败后同 revision 有界重试短退避定时器句柄
+let inFlightDeviceSave = false; // 串行写盘互斥标记，确保任意时刻至多一个 save/reload 流程在执行
+let awaitingReloadRetry: AwaitingReloadRetryState | null = null; // 冲突 reload 后等待 React 提交新 revision 或短退避重试的挂起状态
+let devicePersistPausedAfterExhaustion = false; // 重试上限耗尽或降级暂停自动重试标记（防死循环，同时保留 pendingDevicePatch 不丢弃）
+let exhaustedDeviceRevision: string | null = null; // 触发自动重试暂停时的版本号，防止同版本 saveError 重渲染导致无限重试
+let deviceSyncGeneration = 0; // 测试重置代数标记，使旧异步写盘流程在 reset 后立即失效不污染新用例
+
+function isWebPlatform(): boolean { // 判断当前运行平台是否为 Web，确保 Web 端全程维持同步 localStorage 零退化
+  return Platform.OS === "web"; // 仅当 Platform.OS 严格等于 "web" 时走浏览器同步存储通道
+} // 结束 isWebPlatform
+
+/**
+ * 将完整 `UiStoreState` 序列化为设备级持久化文档 `UiDeviceSettings`（仅含 11 个跨端字段，显式剔除 `hostHeaderNavCollapsed`）。
+ * 原因：保证提交给 `deviceUiSettings.save` 的载荷严格符合 `UiDeviceSettingsSchema` 且不泄漏 Web DOM 专属字段。
+ * 影响范围：移动端设备级防抖写盘调度器与 `tests/device-ui-store-sync.test.ts`。
+ */
+export function serializeDeviceUiState(state: UiStoreState): UiDeviceSettings { // 导出设备级状态序列化函数
+  return { // 返回全量清洗后的独立普通对象，满足 JSON 序列化与 Schema 约束
+    collapsedProjects: sanitizeBooleanFlags(state.collapsedProjects), // 清洗并浅拷贝项目折叠映射
+    collapsedProjectGroups: sanitizeBooleanFlags(state.collapsedProjectGroups), // 清洗并浅拷贝项目分组折叠映射
+    collapsedMultiWorkspaces: sanitizeBooleanFlags(state.collapsedMultiWorkspaces), // 清洗并浅拷贝多仓工作区折叠映射
+    collapsedMultiRepos: sanitizeBooleanFlags(state.collapsedMultiRepos), // 清洗并浅拷贝多仓子仓折叠映射
+    expandedParentAgents: sanitizeBooleanFlags(state.expandedParentAgents), // 清洗并浅拷贝父会话展开映射
+    focusedRepoByWorkspace: sanitizeStringMap(state.focusedRepoByWorkspace), // 清洗并浅拷贝工作区聚焦子仓映射
+    diffViewMode: state.diffViewMode === "split" ? "split" : "unified", // 兜底校验 Diff 视图模式枚举
+    diffWrapLines: typeof state.diffWrapLines === "boolean" ? state.diffWrapLines : true, // 兜底校验 Diff 折行开关
+    toolbarCollapsed: typeof state.toolbarCollapsed === "boolean" ? state.toolbarCollapsed : false, // 兜底校验工具栏折叠开关
+    singleRepoIsolationMode: sanitizeSingleRepoIsolationMode(state.singleRepoIsolationMode), // 兜底校验单仓隔离模式枚举
+    lastSessionSelection: sanitizeLastSessionSelection(state.lastSessionSelection), // 兜底校验上次新建会话选型
+  }; // 结束序列化对象构造
+} // 结束 serializeDeviceUiState
+
+/** 查询非 Web 端是否已完成首次设备级设置水合，供多挂载入口跳过重复水合避免覆盖待落盘改动。 */
+export function hasHydratedDeviceUiStore(): boolean { // 导出只读水合完成状态查询
+  return hasHydratedFromDeviceSettings; // 返回当前模块级水合标记
+} // 结束 hasHydratedDeviceUiStore
+
+function clearDevicePersistTimer(): void { // 安全清理模块级单一防抖定时器，防止组件全卸载或单测结束时泄漏句柄
+  if (devicePersistTimer !== null) { // 仅当存在活动定时器时执行清理
+    clearTimeout(devicePersistTimer); // 取消待触发的防抖任务
+    devicePersistTimer = null; // 置空句柄便于后续重新调度
+  } // 结束定时器存在判定
+} // 结束 clearDevicePersistTimer
+
+function clearSameRevisionRetryTimer(): void { // 安全清理同 revision 短退避重试定时器，防止新 revision 到达、卸载或单测重置时误触发
+  if (sameRevisionRetryTimer !== null) { // 仅当存在活动退避定时器时执行清理
+    clearTimeout(sameRevisionRetryTimer); // 取消挂起的同 revision 退避重试
+    sameRevisionRetryTimer = null; // 置空句柄
+  } // 结束退避定时器存在判定
+} // 结束 clearSameRevisionRetryTimer
+
+function getActiveDevicePersistenceEndpoint(): DeviceUiPersistenceEndpoint | null { // 获取当前唯一拥有写盘权的活跃端点
+  if (activeDeviceEndpointId !== null) { // 优先沿用既定活跃端点，保持多入口同时挂载时的确定性去重
+    const active = devicePersistenceEndpoints.find((item) => item.id === activeDeviceEndpointId); // 按 ID 查找活跃端点
+    if (active) { // 命中仍在挂载中的活跃端点
+      return active.endpoint; // 直接返回该端点执行写盘
+    } // 结束命中判断
+  } // 结束既有活跃端点查找
+  const readyCandidate = devicePersistenceEndpoints.find((item) => item.endpoint.getState()?.status === "ready"); // 无活跃端点时优先挑选已 ready 的端点接管
+  const chosen = readyCandidate ?? devicePersistenceEndpoints[0] ?? null; // 退而选择最早注册的可用端点
+  activeDeviceEndpointId = chosen ? chosen.id : null; // 锁定新晋活跃端点 ID
+  return chosen ? chosen.endpoint : null; // 返回选中的端点或 null
+} // 结束 getActiveDevicePersistenceEndpoint
+
+function syncBaseWithEndpointStateIfNeeded(settingsState: DeviceUiSettingsStateLike): void { // 当端点 revision 已推进至未合并版本时，以新文档为基底重放本地未确认增量并同步更新内存态
+  if (isWebPlatform() || !hasHydratedFromDeviceSettings) { // Web 端或尚未完成首次水合时不执行冲突/重挂载基底合并
+    return; // 直接短路
+  } // 结束前置守卫
+  if (settingsState.status !== "ready" || !settingsState.revision) { // 仅在 ready 且携带有效 revision 时具备可信磁盘基底
+    return; // 暂不合并
+  } // 结束状态守卫
+  if (settingsState.revision === lastSyncedDeviceRevision) { // 已基于该 revision 同步过，无需重复合并与广播
+    return; // 幂等短路
+  } // 结束 revision 幂等守卫
+  if (!isPlainRecord(settingsState.values)) { // 兼容未填充 values 字段的极简测试桩：仅记录 revision 推进，不清空现有内存态
+    lastSyncedDeviceRevision = settingsState.revision; // 记录已同步版本号
+    return; // 安全返回
+  } // 结束 values 形状检查
+  const combinedPatch = inFlightDevicePatch // 若存在在途补丁则与最新待写补丁合并后再重放，确保零增量丢失
+    ? mergePendingDevicePatches(inFlightDevicePatch, pendingDevicePatch) // 较新改动覆盖旧在途改动
+    : pendingDevicePatch; // 无在途补丁时直接重放 pendingDevicePatch
+  const nextState = applyPendingDevicePatchToBase( // 以磁盘最新文档为基底重放本地增量（保留另一写入者偏好、Web 导航态与 Phase 2 批注内存态）
+    settingsState.values, // 最新磁盘文档
+    combinedPatch, // 全部未确认本地增量
+    currentState.hostHeaderNavCollapsed, // 保持 Web 专属宿主导航折叠态原样不动
+    currentState.reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存态行级批注集合不被设备基底覆写
+    currentState.storageDegraded, // 合并保留 Phase 2：保留当前内存态存储降级标记
+  ); // 完成基底合并计算
+  lastSyncedDeviceRevision = settingsState.revision; // 标记已吸收该 revision 磁盘基底
+  currentState = nextState; // 同步更新内存快照以反映磁盘最新偏好与本地增量
+  emitChange(); // 通知订阅者刷新界面
+} // 结束 syncBaseWithEndpointStateIfNeeded
+
+function scheduleSameRevisionRetry(): void { // 启动同 revision 短退避重试定时器，避免临时 I/O 写失败后永久停等
+  if (sameRevisionRetryTimer !== null || !awaitingReloadRetry || isWebPlatform() || !hasHydratedFromDeviceSettings) { // 已有定时器或状态不满足时避免重复建表
+    return; // 直接返回
+  } // 结束前置守卫
+  const scheduledGeneration = deviceSyncGeneration; // 捕获当前测试代数，防止 reset 后旧定时器误触
+  sameRevisionRetryTimer = setTimeout(() => { // 安排短退避到期后检查状态并发起有界同 revision 重试
+    sameRevisionRetryTimer = null; // 到期后清空句柄
+    if (scheduledGeneration !== deviceSyncGeneration) { // 若期间发生测试重置则立即放弃
+      return; // 直接返回
+    } // 结束代数校验
+    if (!awaitingReloadRetry || inFlightDeviceSave || isWebPlatform() || !hasHydratedFromDeviceSettings) { // 状态已变更时不再触发
+      return; // 直接返回
+    } // 结束状态守卫
+    if (isEmptyPendingDevicePatch(pendingDevicePatch)) { // 无待写增量时直接清理挂起
+      awaitingReloadRetry = null; // 清空挂起状态
+      return; // 直接返回
+    } // 结束空增量守卫
+    const state = getActiveDevicePersistenceEndpoint()?.getState(); // 读取最新活跃端点状态
+    if (!state) { // P1-4：若期间全部入口卸载，保留 pendingDevicePatch 等新端点挂载补写
+      awaitingReloadRetry = null; // 清理旧端点挂起上下文
+      return; // 不丢弃 pendingDevicePatch
+    } // 结束无端点分支
+    if (state.status !== "ready" || !state.revision) { // 非 ready 态暂不发起写盘（loading 等待 notifyUpdated，error/invalid 保持降级）
+      if (state.status === "error" || state.status === "invalid") { // 异常态退出等待态
+        awaitingReloadRetry = null; // 清理挂起上下文
+      } // 结束异常态清理
+      return; // 直接返回
+    } // 结束非 ready 守卫
+    const nextRetryCount = awaitingReloadRetry.retryCount; // 取出已消耗的重试计数确保严格有界
+    awaitingReloadRetry = null; // 清除挂起上下文进入正式重试
+    syncBaseWithEndpointStateIfNeeded(state); // 若期间 revision 实际已推进则先合入最新磁盘基底
+    void flushDevicePersist(nextRetryCount); // 在同一 revision 或新 revision 上执行有界重试
+  }, SAME_REVISION_RETRY_DELAY_MS); // 使用短退避时间窗口
+} // 结束 scheduleSameRevisionRetry
+
+function scheduleDevicePersist(): void { // 调度模块级单一防抖写盘（非 Web、已水合、存在活跃 ready 端点且有未确认增量时生效）
+  if (isWebPlatform() || !hasHydratedFromDeviceSettings || isEmptyPendingDevicePatch(pendingDevicePatch)) { // Web 端、未水合前或无待写增量时严禁启动写盘定时器
+    return; // 直接短路不建定时器
+  } // 结束前置守卫
+  if (devicePersistPausedAfterExhaustion) { // 重试上限耗尽暂停自动重试期间不再重新调度防死循环
+    return; // 保持 pendingDevicePatch 待后续新操作或恢复唤醒
+  } // 结束耗尽暂停守卫
+  const active = getActiveDevicePersistenceEndpoint(); // 检查是否存在可用写盘端点
+  if (!active) { // P1-4：当前没有任何入口组件挂载时保留 pendingDevicePatch 等待下次挂载补写
+    return; // 暂不启动定时器
+  } // 结束端点可用性判定
+  const activeState = active.getState(); // 读取活跃端点当前生命周期状态
+  if (!activeState || activeState.status !== "ready") { // loading 等待 notifyUpdated 唤醒，error/invalid 保持静默降级不建无效定时器
+    return; // 暂缓调度
+  } // 结束端点就绪态检查
+  if (inFlightDeviceSave) { // 若当前正有写盘流程在途，等其 finally 结束后再自动串行续调
+    return; // 保证绝不并发执行两次 save
+  } // 结束在途互斥判定
+  clearDevicePersistTimer(); // 重置防抖窗口实现高频操作 250ms 合批
+  devicePersistTimer = setTimeout(() => { // 安排防抖到期后的串行落盘任务
+    devicePersistTimer = null; // 到期后清空定时器句柄
+    void flushDevicePersist(0); // 启动新一轮带重试上限的串行写盘
+  }, DEVICE_PERSIST_DEBOUNCE_MS); // 使用 250ms 防抖间隔
+} // 结束 scheduleDevicePersist
+
+async function flushDevicePersist(initialRetryCount: number): Promise<void> { // 串行执行设备级 save，支持冲突基底合并重放、同 revision 退避重试与卸载保底
+  if (isWebPlatform()) { // Web 端安全守卫：绝不执行移动端异步持久化
+    pendingDevicePatch = createEmptyPendingDevicePatch(); // 清理非 Web 增量缓存
+    inFlightDevicePatch = null; // 清理在途增量
+    awaitingReloadRetry = null; // 清理挂起重试上下文
+    clearSameRevisionRetryTimer(); // 清理退避定时器
+    devicePersistPausedAfterExhaustion = false; // 重置暂停标记
+    exhaustedDeviceRevision = null; // 重置耗尽版本记录
+    return; // 立即返回
+  } // 结束 Web 守卫
+  if (!hasHydratedFromDeviceSettings || inFlightDeviceSave || isEmptyPendingDevicePatch(pendingDevicePatch)) { // 未水合、已有在途写盘或无待写增量时直接退出
+    return; // 直接退出
+  } // 结束水合与并发守卫
+  const initialEndpoint = getActiveDevicePersistenceEndpoint(); // 获取当前活跃写盘端点
+  if (!initialEndpoint) { // P1-4：若已全部卸载则保留 pendingDevicePatch 等待下次挂载补写
+    return; // 直接返回
+  } // 结束端点检查
+  const initialState = initialEndpoint.getState(); // 读取端点最新设置状态
+  if (!initialState || initialState.status === "loading") { // 端点仍在加载时保留 pendingDevicePatch 等待 notifyUpdated 唤醒
+    return; // 暂缓落盘
+  } // 结束 loading 判定
+  if (initialState.status === "error" || initialState.status === "invalid") { // 宿主设置处于异常/损坏态时静默降级为内存态不写盘
+    awaitingReloadRetry = null; // 清理重试挂起
+    clearSameRevisionRetryTimer(); // 清理退避定时器
+    return; // 不抛异常安全退出
+  } // 结束异常态降级
+
+  inFlightDeviceSave = true; // 获取模块级串行写盘锁
+  awaitingReloadRetry = null; // 进入正式执行后清除旧的挂起标记
+  clearSameRevisionRetryTimer(); // 清除旧的退避定时器
+  devicePersistPausedAfterExhaustion = false; // 开始新一轮写盘流程时解除旧暂停标记
+  exhaustedDeviceRevision = null; // 清空旧耗尽版本记录
+  const runGeneration = deviceSyncGeneration; // 捕获当前测试代数用于识别 reset 中断
+  let retryCount = initialRetryCount; // 继承冲突/故障重试计数，严格限制跨挂起总重试次数
+
+  try { // 全程捕获并确保 finally 释放串行锁与续调尾随变更
+    while (runGeneration === deviceSyncGeneration) { // 仅在同一运行代内循环，测试重置后立即退出
+      if (isEmptyPendingDevicePatch(pendingDevicePatch)) { // 无未确认增量时立即结束
+        return; // 安全退出
+      } // 结束空增量守卫
+      const endpoint = getActiveDevicePersistenceEndpoint(); // 每轮重取活跃端点，兼容重试期间主端点卸载交接
+      if (!endpoint) { // P1-4：所有端点已卸载时安全中止且严禁清空 pendingDevicePatch
+        return; // 保留 pendingDevicePatch 供后续挂载补写
+      } // 结束端点校验
+      const startEndpoint = endpoint; // P1-4：保留发起本次保存的端点引用，用于在 save 成功后识别期间是否发生端点卸载或切换
+      const settingsState = startEndpoint.getState(); // 读取发起本次写盘时的最新 SettingsState 快照
+      if (!settingsState || settingsState.status === "loading") { // 若重新进入 loading 则暂停等待 notifyUpdated
+        return; // 退出本轮
+      } // 结束 loading 判定
+      if (settingsState.status === "error" || settingsState.status === "invalid") { // 异常或无效态立即静默降级停止写盘
+        return; // 安全退出
+      } // 结束降级判定
+      const revision = settingsState.revision; // 读取当前文档乐观锁版本号
+      if (!revision) { // 防御性守卫：缺少 revision 时无法安全提交
+        return; // 安全退出
+      } // 结束 revision 守卫
+
+      syncBaseWithEndpointStateIfNeeded(settingsState); // P1-2/P1-4：发车前若端点 revision 已推进则先以新磁盘文档为基底重放本地增量
+
+      const batchPatch = pendingDevicePatch; // 拍下本轮即将提交的未确认增量作为 inFlightPatch
+      inFlightDevicePatch = batchPatch; // 记录在途增量以便 save 失败或卸载时无损合回
+      pendingDevicePatch = createEmptyPendingDevicePatch(); // 清空 pendingDevicePatch 以独立承接 await save 期间产生的新本地改动
+
+      const snapshot = serializeDeviceUiState(currentState); // 序列化已完成基底合并的 11 字段完整设备快照
+      let saved = false; // 标记本次 save 调用是否成功落盘
+      let saveThrew = false; // 标记 save 是否意外抛错
+      try { // 即使宿主声明 save 不抛错，仍做防御性捕获防止未捕获 Promise 拒绝
+        saved = await settingsState.save(snapshot, revision); // 按当前 revision 提交整份 11 字段设备快照
+      } catch { // 意外抛错时记录标志，交由下方统一回滚增量并安全降级
+        saveThrew = true; // 标记本次调用抛错
+      } // 结束 save 捕获
+
+      if (runGeneration !== deviceSyncGeneration) { // 若在 await 期间发生测试重置，立即丢弃结果
+        return; // 直接退出
+      } // 结束代数校验
+
+      if (saved) { // 保存成功：仅确认旧保存对应的在途增量，若期间发生端点卸载或切换则严禁误标新端点 revision 已同步
+        inFlightDevicePatch = null; // 确认本批增量已落盘，释放 inFlightPatch 避免后续基底合并重复重放
+        const currentEndpoint = getActiveDevicePersistenceEndpoint(); // 重新读取当前活跃端点，判断 await save 期间是否发生卸载或切换为新端点
+        const postSuccessState = currentEndpoint?.getState(); // 读取当前活跃端点状态用于同步版本号或合并新端点磁盘基底
+        if (currentEndpoint === startEndpoint) { // 仍是同一端点时沿用原逻辑，直接记录本次保存确认后的最新 revision
+          lastSyncedDeviceRevision = // 记录已同步 revision，避免后续同版本重复合并
+            postSuccessState?.status === "ready" && postSuccessState.revision // 优先采用宿主同步推进后的新 revision
+              ? postSuccessState.revision // 记录新 revision
+              : revision; // 若宿主异步推进则先记录本次确认 revision
+        } else { // P1-4：保存期间旧端点已卸载或切换为新端点，严禁直接把新端点 revision 标为已同步
+          lastSyncedDeviceRevision = null; // 先清零已同步版本，确保新端点的磁盘基底不会被跳过
+          if (postSuccessState?.status === "ready") { // 若新端点已处于 ready 态则立即合入其实际 values 与待确认的 pendingDevicePatch
+            syncBaseWithEndpointStateIfNeeded(postSuccessState); // 合并新端点实际 values 与 pendingDevicePatch 到 currentState 并广播，同时仅在合并完成后标记新端点 revision 已同步
+          } // 若新端点仍在 loading 或暂无活跃端点，保持 lastSyncedDeviceRevision 为 null，待其就绪时由正常流程合并基底
+        } // 结束保存成功后的端点一致性判定
+        return; // 若 await save 期间产生了新本地改动，pendingDevicePatch 非空，将由 finally 续调下一轮串行写盘
+      } // 结束保存成功分支
+
+      // P1-2/P1-3/P1-4：save 返回 false 或抛错，将 inFlightPatch 无损合回 pendingDevicePatch（期间新本地改动覆盖旧在途改动）
+      pendingDevicePatch = mergePendingDevicePatches(batchPatch, pendingDevicePatch); // 合并旧在途增量与期间新本地增量
+      inFlightDevicePatch = null; // 释放已合回的在途快照
+
+      const postSaveState = getActiveDevicePersistenceEndpoint()?.getState(); // 保存失败后检查当前是否仍有活跃端点
+      if (!postSaveState) { // P1-4：最后一个入口在 await save 期间卸载，严禁清空 pendingDevicePatch
+        awaitingReloadRetry = null; // 复位挂起上下文与重试计数，待新端点挂载重新起跑
+        clearSameRevisionRetryTimer(); // 清理退避定时器
+        return; // 保留 pendingDevicePatch 等待新端点挂载自动补写
+      } // 结束无端点保底分支
+      if (saveThrew || postSaveState.status === "error" || postSaveState.status === "invalid") { // 异常抛错或进入 error/invalid 态时停止本轮重试
+        devicePersistPausedAfterExhaustion = true; // 暂停自动重试防止异常风暴
+        exhaustedDeviceRevision = postSaveState.revision ?? revision; // 记录暂停时版本
+        return; // 保留 pendingDevicePatch 且不抛错
+      } // 结束异常态检查
+      if (postSaveState.status === "loading") { // 若 await save 期间切换至仍在 loading 的端点，暂不调用 reload，保留 pendingDevicePatch 等待 ready 唤醒
+        return; // 退出本轮，由后续 notifyUpdated 转为 ready 后合并基底并补写
+      } // 结束 loading 暂缓检查
+
+      if (retryCount >= MAX_CONFLICT_RETRIES) { // P1-3：重试次数耗尽（最多自动重试 2 次）时停止本轮自动重试，但保留 pendingDevicePatch
+        devicePersistPausedAfterExhaustion = true; // 标记本轮自动重试已耗尽，阻断 finally 死循环续调
+        exhaustedDeviceRevision = postSaveState.revision ?? revision; // 记录耗尽时版本防止 saveError 重渲染循环触发
+        return; // 绝不抛错且不静默丢弃 pendingDevicePatch
+      } // 结束重试上限判定
+
+      if (postSaveState.status === "ready" && postSaveState.revision && postSaveState.revision !== revision) { // 若 await save 期间端点已切换或推进到新 revision，直接合并基底后重试
+        retryCount += 1; // 消耗一次重试额度
+        syncBaseWithEndpointStateIfNeeded(postSaveState); // 以新文档为基底重放合并后的 pendingDevicePatch
+        continue; // 直接进入下一轮 save 重试
+      } // 结束快速推进分支
+
+      retryCount += 1; // 消耗一次冲突/故障重试额度
+      let reloadThrew = false; // 标记 reload 是否意外抛错
+      try { // 调用 reload 拉取最新磁盘版本与 revision
+        await postSaveState.reload(); // 触发宿主重新加载设置文档
+      } catch { // reload 异常时静默降级不抛未捕获错误
+        reloadThrew = true; // 记录 reload 抛错标志
+      } // 结束 reload 捕获
+
+      if (runGeneration !== deviceSyncGeneration) { // 若在 reload 期间发生测试重置，立即中止
+        return; // 直接退出
+      } // 结束代数校验
+
+      const afterReloadState = getActiveDevicePersistenceEndpoint()?.getState(); // 读取 reload 完成后的端点状态
+      if (!afterReloadState) { // P1-4：最后一个入口在 await reload 期间卸载，严禁清空 pendingDevicePatch
+        awaitingReloadRetry = null; // 复位挂起上下文，待新端点挂载后以新计数重跑
+        clearSameRevisionRetryTimer(); // 清理退避定时器
+        return; // 保留 pendingDevicePatch 等待新端点挂载自动补写
+      } // 结束 reload 期间卸载保底分支
+      if (reloadThrew || afterReloadState.status === "error" || afterReloadState.status === "invalid") { // 重载失败或进入异常/无效态时停止本轮重试
+        devicePersistPausedAfterExhaustion = true; // 暂停自动重试防止异常风暴
+        exhaustedDeviceRevision = afterReloadState.revision ?? revision; // 记录暂停时版本
+        return; // 保留 pendingDevicePatch 且不抛错
+      } // 结束重载后状态检查
+
+      if (afterReloadState.status === "ready" && afterReloadState.revision && afterReloadState.revision !== revision) { // P1-2：reload 同步返回新 revision，立即以新文档为基底重放本地增量
+        syncBaseWithEndpointStateIfNeeded(afterReloadState); // 同步合并 r2 磁盘文档与 pendingDevicePatch 并更新内存态
+        continue; // 立即用合并后的最新文档与新 revision 发起重试保存
+      } // 结束同步新 revision 分支
+
+      // P1-3：status 为 loading 或 reload 返回同一 revision（可能是 React 异步提交新 revision，也可能是临时 I/O 故障）
+      awaitingReloadRetry = { // 记录挂起恢复所需的失败前版本与已用重试次数
+        prevRevision: revision, // 待对比的失败前版本号
+        retryCount, // 透传已消耗的重试计数确保有界
+      }; // 结束挂起对象构造
+      if (afterReloadState.status === "ready" && afterReloadState.revision === revision) { // 已是 ready 且版本未变时启动短退避重试，避免临时写失败后永久停等
+        scheduleSameRevisionRetry(); // 启动短退避定时器（若期间收到新 revision 的 notifyUpdated 将提前取消并立即重放）
+      } // 结束同 revision 短退避分支
+      return; // 释放串行锁等待新 revision 通知或短退避定时器唤醒
+    } // 结束重试循环
+  } finally { // 无论成功、挂起还是降级均释放串行互斥锁
+    if (runGeneration === deviceSyncGeneration) { // 仅在未被测试重置中断时更新模块锁
+      inFlightDeviceSave = false; // 释放串行写盘锁
+      inFlightDevicePatch = null; // 防御性清空在途引用（异常退出前已全部合回）
+      if ( // 仅当存在未确认增量、未处于挂起等待态且未因上限耗尽暂停时续调下一轮防抖写盘
+        !isEmptyPendingDevicePatch(pendingDevicePatch) && // 存在在途期间新产生的待写增量
+        !awaitingReloadRetry && // 当前未在等待 reload 结果或短退避重试
+        !devicePersistPausedAfterExhaustion // 未达到重试上限暂停态
+      ) { // 满足续调条件
+        scheduleDevicePersist(); // 触发尾随变更防抖调度
+      } // 结束尾随变更续调
+    } // 结束代数守卫
+  } // 结束 finally
+} // 结束 flushDevicePersist
+
+function handleDevicePersistenceUpdated(): void { // 当桥接层观测到 SettingsState 状态或 revision 更新时推进调度器
+  if (isWebPlatform() || !hasHydratedFromDeviceSettings || inFlightDeviceSave) { // Web 端、未水合或正在写盘时无需额外干预
+    return; // 直接返回
+  } // 结束前置守卫
+  const state = getActiveDevicePersistenceEndpoint()?.getState(); // 读取当前活跃端点状态
+  if (!state) { // 无活跃端点时忽略（保留 pendingDevicePatch）
+    return; // 直接返回
+  } // 结束空端点判断
+  if (state.status === "error" || state.status === "invalid") { // 端点进入错误/无效态时停止定时器与挂起等待，但不丢弃 pendingDevicePatch
+    awaitingReloadRetry = null; // 清除挂起重试
+    clearSameRevisionRetryTimer(); // 取消短退避定时器
+    clearDevicePersistTimer(); // 取消任何未触发防抖定时器
+    return; // 安全退出
+  } // 结束降级分支
+  if (state.status !== "ready") { // 仍在 loading 时继续等待
+    return; // 暂不处理
+  } // 结束 loading 判定
+  if (awaitingReloadRetry) { // 若正处于 reload 后的挂起等待态，区分新 revision 立即重放与同 revision 短退避重试
+    if (state.revision && state.revision !== awaitingReloadRetry.prevRevision) { // P1-2/P1-3：确认拿到了更新后的 revision，取消退避定时器并立即合并重放
+      const nextRetryCount = awaitingReloadRetry.retryCount; // 取出已用重试次数
+      awaitingReloadRetry = null; // 清空挂起状态避免重复唤醒
+      clearSameRevisionRetryTimer(); // 提前取消同 revision 短退避定时器
+      syncBaseWithEndpointStateIfNeeded(state); // 以最新磁盘文档为基底重放未确认本地增量并同步更新内存态
+      void flushDevicePersist(nextRetryCount); // 立即重放合并后的快照完成冲突恢复
+      return; // 完成冲突恢复触发
+    } // 结束新 revision 判定
+    if (state.revision === awaitingReloadRetry.prevRevision && sameRevisionRetryTimer === null) { // P1-3：从 loading 回到 ready 且仍是同一 revision 时启动短退避有界重试
+      scheduleSameRevisionRetry(); // 启动同 revision 短退避重试
+    } // 结束同 revision ready 补偿分支
+    return; // 挂起期间不走常规防抖分支
+  } // 结束冲突挂起恢复分支
+  if (isEmptyPendingDevicePatch(pendingDevicePatch)) { // 无未确认本地增量时无需写盘
+    return; // 直接返回
+  } // 结束空增量检查
+  if (devicePersistPausedAfterExhaustion) { // 若此前因上限耗尽暂停，仅当观测到新 revision 时才解除暂停恢复调度
+    if (!state.revision || state.revision === exhaustedDeviceRevision) { // 同版本下保持暂停，防止 saveError 重渲染触发死循环
+      return; // 继续保持暂停
+    } // 结束同版本拦截
+    devicePersistPausedAfterExhaustion = false; // 新 revision 到达说明磁盘状态已更新，解除暂停
+    exhaustedDeviceRevision = null; // 清空耗尽版本记录
+  } // 结束耗尽恢复判断
+  syncBaseWithEndpointStateIfNeeded(state); // P1-4：若就绪端点携带未合并的新 revision，先以磁盘文档为基底重放 pendingDevicePatch
+  if (!devicePersistTimer) { // 若之前因 loading 或卸载暂缓落盘且尚无活动定时器，现在恢复防抖调度
+    scheduleDevicePersist(); // 启动防抖落盘
+  } // 结束待写唤醒
+} // 结束 handleDevicePersistenceUpdated
+
+/**
+ * 注册移动端设备级 UI Store 持久化执行端点（支持多入口挂载去重与主端点卸载自动交接）。
+ * 原因：Sidebar / ChangesPanel / CreateWorkspaceScreen 三个顶层入口可能同时挂载，需在模块级收敛为单一写盘者。
+ * 影响范围：`client/store/use-device-ui-store-sync.ts` 与 `tests/device-ui-store-sync.test.ts`。
+ */
+export function bindDeviceUiStorePersistence(endpoint: DeviceUiPersistenceEndpoint): DeviceUiPersistenceBinding { // 导出端点注册函数
+  const id = nextDeviceEndpointId++; // 分配本挂载实例唯一 ID
+  devicePersistenceEndpoints.push({ id, endpoint }); // 加入已挂载端点队列
+  if (activeDeviceEndpointId === null) { // 首个注册端点（或全部卸载后重挂载的新端点）自动获得唯一写盘权
+    activeDeviceEndpointId = id; // 锁定当前活跃端点
+  } // 结束首端点锁定
+  if (!isWebPlatform() && hasHydratedFromDeviceSettings && !isEmptyPendingDevicePatch(pendingDevicePatch)) { // P1-4：挂载新端点且存在未确认增量时恢复写盘调度
+    devicePersistPausedAfterExhaustion = false; // 新端点挂载时复位历史重试耗尽暂停状态
+    exhaustedDeviceRevision = null; // 清空历史耗尽版本记录
+    if (!inFlightDeviceSave) { // 仅当当前无在途写盘时立即检查基底合并与调度补写
+      const activeState = getActiveDevicePersistenceEndpoint()?.getState(); // 读取当前活跃端点状态
+      if (activeState?.status === "ready") { // 新端点已就绪时先按需基于新 revision 合并基底再调度补写
+        syncBaseWithEndpointStateIfNeeded(activeState); // 避免以旧内存快照覆写磁盘最新偏好
+        if (!devicePersistTimer && !awaitingReloadRetry) { // 尚无待执行定时任务时启动补写调度
+          scheduleDevicePersist(); // 触发防抖补写
+        } // 结束定时器检查
+      } // 结束 ready 态检查
+    } // 结束非在途检查
+  } // 结束待写补调度
+  let disposed = false; // 幂等卸载保护标记，防止重复调用 dispose 误伤其他端点
+  return { // 返回端点生命周期控制句柄
+    notifyUpdated: () => { // 桥接层渲染后通知状态更新
+      if (disposed) return; // 已卸载端点忽略通知
+      handleDevicePersistenceUpdated(); // 唤醒调度器处理 ready/revision 更新
+    }, // 结束 notifyUpdated
+    dispose: () => { // 端点卸载清理与写盘权交接
+      if (disposed) return; // 重复释放幂等短路
+      disposed = true; // 标记已释放
+      const index = devicePersistenceEndpoints.findIndex((item) => item.id === id); // 查找当前端点索引
+      if (index !== -1) { // 从活跃队列移除当前端点
+        devicePersistenceEndpoints.splice(index, 1); // 删除已卸载端点
+      } // 结束移除
+      if (activeDeviceEndpointId === id) { // 若卸载的是当前唯一活跃写盘者，必须立刻交接给剩余端点
+        activeDeviceEndpointId = null; // 释放原活跃锁
+        const nextActive = getActiveDevicePersistenceEndpoint(); // 挑选剩余端点接管写盘权
+        awaitingReloadRetry = null; // 清除绑定于旧端点的挂起重试上下文
+        clearSameRevisionRetryTimer(); // 取消绑定于旧端点的同 revision 短退避定时器
+        if (!nextActive) { // P1-4：全部入口卸载后清理定时器避免泄漏，但严禁清空 pendingDevicePatch
+          clearDevicePersistTimer(); // 清除挂起防抖定时器
+        } else if (!isWebPlatform() && hasHydratedFromDeviceSettings && !isEmptyPendingDevicePatch(pendingDevicePatch)) { // 有新端点接管且存在未落盘增量时交接补写
+          devicePersistPausedAfterExhaustion = false; // 新端点接管时复位重试耗尽暂停态
+          exhaustedDeviceRevision = null; // 清空耗尽版本记录
+          if (!inFlightDeviceSave) { // 无在途写盘时立即按需同步基底并调度
+            const nextState = nextActive.getState(); // 读取接管端点最新状态
+            if (nextState?.status === "ready") { // 接管端点已就绪时先合并最新基底再写盘
+              syncBaseWithEndpointStateIfNeeded(nextState); // 防止旧快照覆写新端点磁盘偏好
+              if (!devicePersistTimer) { // 尚无活动防抖定时器时发起调度
+                scheduleDevicePersist(); // 交给新活跃端点落盘
+              } // 结束定时器检查
+            } // 结束 ready 态检查
+          } // 结束非在途检查
+        } // 结束交接判定
+      } // 结束活跃端点交接
+    }, // 结束 dispose
+  }; // 结束绑定句柄返回
+} // 结束 bindDeviceUiStorePersistence
+
+/**
+ * 使用移动端设备级 Settings 文档水合 UI Store（仅非 Web 端生效；按键/按字段重放 `pendingDevicePatch` 且不改写 `hostHeaderNavCollapsed`）。
+ * 原因：冷启动异步读取 AsyncStorage 完成时，需恢复全部 11 个持久化字段，同时按键保留水合前用户抢先修改与磁盘同 Map 其他键。
+ * 业务背景：严禁触发 `writeLocalJson` 或无增量回写造成保存死循环；若水合前存在未确认增量，则以磁盘为基底重放后自动补写一次落盘。
+ * 影响范围：`client/store/use-device-ui-store-sync.ts` 与 `tests/device-ui-store-sync.test.ts`。
+ */
+export function hydrateUiStoreFromDeviceSettings(values: unknown): void { // 导出非 Web 设备级水合入口
+  if (isWebPlatform()) { // Web 端严禁被设备级异步存储覆盖，保证 localStorage 同步权威与零退化
+    return; // Web 端直接无操作返回
+  } // 结束 Web 守卫
+  const hadPendingPatch = !isEmptyPendingDevicePatch(pendingDevicePatch); // 记录水合前是否存在用户抢先修改的未确认增量
+  const nextState = applyPendingDevicePatchToBase( // P1-1：以清洗后的磁盘文档为基底，仅按键/按字段重放 pendingDevicePatch 并保留 Phase 2 内存批注
+    values, // 磁盘持久化文档基底
+    pendingDevicePatch, // 水合前用户抢先执行的精确增量（保留而不清空，供后续若遇冲突时继续无损重放）
+    currentState.hostHeaderNavCollapsed, // 显式保持 Web 专属宿主导航折叠态原样不动
+    currentState.reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存态行级批注集合不被设备水合覆写
+    currentState.storageDegraded, // 合并保留 Phase 2：保留当前内存态存储降级标记
+  ); // 完成基底合并快照构造
+  hasHydratedFromDeviceSettings = true; // 标记首次设备水合已完成，后续用户修改可正常防抖写盘
+  const activeState = getActiveDevicePersistenceEndpoint()?.getState(); // 读取当前活跃端点以记录首次水合对应的 revision 基线
+  lastSyncedDeviceRevision = activeState?.status === "ready" && activeState.revision ? activeState.revision : null; // 锁定当前磁盘版本基线
+  currentState = nextState; // 提交合并后的内存快照（严禁调用 writeLocalJson）
+  emitChange(); // 通知所有 React 订阅者以恢复后的偏好重渲染
+  if (hadPendingPatch) { // 仅当水合前存在用户抢先修改时，触发一次补写调度将合并后的完整最新状态落盘
+    devicePersistPausedAfterExhaustion = false; // 确保水合补写不受旧暂停态影响
+    exhaustedDeviceRevision = null; // 清空耗尽版本记录
+    awaitingReloadRetry = null; // 清理可能残留的旧挂起上下文
+    clearSameRevisionRetryTimer(); // 清理旧退避定时器
+    scheduleDevicePersist(); // 调度一次防抖持久化写盘（无增量时不触发，彻底杜绝保存死循环）
+  } // 结束抢先修改补写分支
+} // 结束 hydrateUiStoreFromDeviceSettings
+
+/**
+ * 单测专用：彻底重置设备级异步持久化调度器、定时器、未确认增量与已注册端点，防止跨用例状态或定时器泄漏。
+ */
+export function resetDeviceUiStoreSyncForTest(): void { // 导出设备同步测试清理函数
+  deviceSyncGeneration += 1; // 推进运行代数使任何遗留在途 Promise 立即失效
+  clearDevicePersistTimer(); // 清理所有挂起的防抖定时器
+  clearSameRevisionRetryTimer(); // 清理所有挂起的同 revision 退避定时器
+  hasHydratedFromDeviceSettings = false; // 恢复未水合初始状态
+  pendingDevicePatch = createEmptyPendingDevicePatch(); // 清空未确认本地增量
+  inFlightDevicePatch = null; // 清空在途增量快照
+  lastSyncedDeviceRevision = null; // 清空已同步版本号记录
+  devicePersistenceEndpoints.length = 0; // 清空全部已注册持久化端点
+  activeDeviceEndpointId = null; // 释放活跃端点占用
+  inFlightDeviceSave = false; // 重置在途互斥锁
+  awaitingReloadRetry = null; // 清空冲突重载挂起上下文
+  devicePersistPausedAfterExhaustion = false; // 重置重试上限暂停标记
+  exhaustedDeviceRevision = null; // 重置耗尽版本号记录
+} // 结束 resetDeviceUiStoreSyncForTest
+
 function emitChange(): void {
   for (const listener of listeners) {
     listener();
@@ -473,27 +1257,37 @@ function teardownStorageSubscriptionIfIdle(): void {
   }
 }
 
-function updateState(updater: (prev: UiStoreState) => UiStoreState): boolean { // 改动原因：增加单工作区 200 条可无损重载校验，杜绝超限截断态误判落盘成功并丢失本地草稿（P1-04）；业务背景：03 §4.8 / TC-MRP2001-22 / R2 P1-04；影响范围：全部 UI 状态写动作
-  const prev = currentState; // 记录更新前状态供未落盘时提取批注差集
+function updateState(updater: (prev: UiStoreState) => UiStoreState): boolean { // 合并整合：保留 Phase 2 无损落盘校验/降级台账与 boolean 返回值，同时保留本地非 Web 端 11 字段防抖设备持久化调度
+  const prev = currentState; // 记录更新前状态供未落盘批注差集与设备字段差异提取复用
   const next = updater(prev); // 计算下一状态快照
-  if (next === prev) return !prev.storageDegraded; // 未变更时短路返回当前持久化健康态
-  // 改动原因：若合并后任一工作区批注总数超过 200 条硬上限，直接写入会导致冷启动重载截断末尾本地草稿（P1-04）；业务背景：保持内存完整可见、维持待写台账与 storageDegraded=true，直至用户清理空间到 <=200 条后才真正落盘并清零降级态；影响范围：updateState
+  if (next === prev) return !prev.storageDegraded; // 未变更时幂等短路并返回当前持久化健康态
+  // 合并保留 Phase 2（P1-04）：若任一工作区批注超过 200 条硬上限，保持内存完整与降级态，严禁截断写入
   const overflowed = hasOverflowedCommentWorkspace(next.reviewCommentsByWorkspace); // 检测是否存在超过 200 条无法无损重载的工作区
   const persisted = overflowed
     ? false // 超限冲突期间严禁把会被截断的状态视作成功持久化
-    : writeLocalJson(UI_STORE_STORAGE_KEY, toPersistedState(next)); // 仅在全部工作区 <=200 条可完整无损重载时执行落盘
-  if (persisted) { // 仅当包含全部本地未落盘改动的完整可无损重载快照真正写入成功时，才清空待写台账并清零 storageDegraded
+    : writeLocalJson(UI_STORE_STORAGE_KEY, toPersistedState(next)); // Web 端写入剥离 storageDegraded 的快照（非 Web 端内部自动 no-op 并返回 true）
+  if (persisted) { // 完整无损落盘成功后清空未落盘批注台账并允许清零降级态
     clearPendingCommentChanges(); // 清空降级待写批注集合
-  } else { // 写入失败或处于超限冲突：增量记录本次批注差集，保留本地草稿与删除意图以抵御后续跨标签页 storage 事件
+  } else { // 写入失败或超限冲突：增量记录批注差集抵御跨标签页 storage 事件覆盖
     recordPendingCommentDiff(prev.reviewCommentsByWorkspace, next.reviewCommentsByWorkspace); // 累积未落盘批注变更
   } // 结束台账维护
-  const nextDegraded = !persisted; // 失败或超限维持 true（保内存草稿），仅完整无损落盘成功后清零 false
+  const nextDegraded = !persisted; // 失败或超限维持 true，仅完整无损落盘成功后清零 false
   currentState =
     next.storageDegraded === nextDegraded
       ? next // 降级态无变化复用对象
       : { ...next, storageDegraded: nextDegraded }; // 同步刷新内存态 storageDegraded 驱动面板横幅显隐
+  if (!isWebPlatform()) { // 合并保留本地未提交：非 Web 端将 11 个设备持久化字段差异折叠写入 pendingDevicePatch（自动忽略 hostHeaderNavCollapsed）
+    const hasDeviceFieldChange = recordDeviceStateDiffIntoPatch(pendingDevicePatch, prev, currentState); // 计算 prev->currentState 键级/字段级增量并合并进待写补丁
+    if (hasDeviceFieldChange) { // 仅当设备字段实际变更时解除暂停态并调度 250ms 防抖写盘
+      devicePersistPausedAfterExhaustion = false; // 新本地改动启动全新写盘周期，解除历史上限耗尽暂停态
+      exhaustedDeviceRevision = null; // 清空历史耗尽版本号记录
+      awaitingReloadRetry = null; // 新的用户操作开始全新写盘周期，清理旧冲突挂起
+      clearSameRevisionRetryTimer(); // 取消旧周期的同 revision 退避定时器
+      scheduleDevicePersist(); // 触发 250ms 防抖合批调度（未水合前内部自动暂缓等待水合合并）
+    } // 结束设备字段调度分支
+  } // 结束非 Web 设备持久化分支
   emitChange(); // 通知全部订阅组件刷新
-  return persisted; // 返回本次是否真实完整无损落盘
+  return persisted; // 返回本次是否真实完整无损落盘（供 Phase 2 批注写动作回传 persisted）
 } // 结束 updateState
 
 function toggleFlagRecord(
@@ -563,6 +1357,27 @@ export function toggleMultiWorkspace(workspaceId: string): void {
     collapsedMultiWorkspaces: toggleFlagRecord(prev.collapsedMultiWorkspaces, workspaceId),
   }));
 }
+
+/**
+ * 显式展开指定多仓工作区（若当前本就展开则幂等 no-op 不写存储也不通知订阅者）。
+ * 原因：在折叠状态的多仓工作区顶行点击 `+` 创建聚合根会话后，需自动展开该工作区让新建会话立即可见。
+ * 业务背景：与 `expandMultiRepo` 保持一致的幂等语义，不干扰其他工作区折叠态。
+ * 影响范围：`MultiRepoSidebar.tsx` 聚合根创建成功回调与 `ui-store.test.ts`。
+ */
+export function expandMultiWorkspace(workspaceId: string): void { // 显式展开指定多仓工作区
+  if (!workspaceId) return; // 空工作区键安全忽略
+  updateState((prev) => { // 走统一持久化与广播通道
+    if (!Object.prototype.hasOwnProperty.call(prev.collapsedMultiWorkspaces, workspaceId)) { // 本就处于展开态时直接短路
+      return prev; // 返回原引用避免多余写入和重渲染
+    } // 结束幂等短路判断
+    const next: Record<string, true> = { ...prev.collapsedMultiWorkspaces }; // 浅拷贝剩余工作区折叠表
+    delete next[workspaceId]; // 移除当前工作区的折叠标记恢复展开
+    return { // 构造新状态快照
+      ...prev, // 保留其余 UI 状态
+      collapsedMultiWorkspaces: next, // 写入更新后的折叠映射
+    };
+  }); // 完成提交
+} // 结束 expandMultiWorkspace
 
 /**
  * MSG-001：切换并持久化单个多仓子仓的会话列表折叠状态（CONTRACT-MSG001-04）。
@@ -747,6 +1562,28 @@ export function setSingleRepoIsolationMode(mode: SingleRepoIsolationMode): void 
     return { ...prev, singleRepoIsolationMode: safeMode }; // 保留其余全部 UI 状态字段
   }); // 结束状态更新
 } // 结束单仓模式持久化函数
+
+/**
+ * 读取最近一次通过新建会话弹窗创建的智能体/Profile 偏好。
+ * 原因：供 `CreateSessionModal` 打开时优先预选上次成功使用的配置。
+ * 影响范围：`MultiRepoSidebar.tsx`、`CreateSessionModal.tsx` 与 `ui-store.test.ts`。
+ */
+export function getLastSessionSelection(): LastSessionSelection | null { // 导出便捷读取入口
+  return currentState.lastSessionSelection; // 直接返回当前内存快照中的记忆值
+} // 结束读取函数
+
+/**
+ * 持久化记录最近一次新建会话弹窗选用的智能体/Profile 偏好（值未变时幂等 no-op）。
+ * 原因：修复用户每次新建会话都被强制重置为固定默认智能体的体验痛点。
+ * 影响范围：`MultiRepoSidebar.tsx` 弹窗创建成功回调与 `ui-store.test.ts`。
+ */
+export function setLastSessionSelection(selection: LastSessionSelection | null): void { // 导出上次选型持久化写入入口
+  const safeSelection = selection === null ? null : sanitizeLastSessionSelection(selection); // 写入前清洗空白与非法字段
+  updateState((prev) => { // 复用统一持久化与跨标签同步通道
+    if (isSameSessionSelection(prev.lastSessionSelection, safeSelection)) return prev; // 值等价时短路不触发写盘和通知
+    return { ...prev, lastSessionSelection: safeSelection }; // 保留其余全部 UI 状态字段
+  }); // 结束状态更新
+} // 结束上次选型持久化函数
 
 // 决策 C：已移除 toggleShowEmptyWorkspaces / setShowEmptyWorkspaces，保持 UI Store 最小够用
 
@@ -1102,9 +1939,18 @@ export function reloadUiStoreFromStorage(): UiStoreState { // 改动原因：提
  * 单测专用：重置内存态并同步清理持久化存储，恢复默认全折叠初始状态。
  */
 export function resetUiStoreForTest(): void {
-  clearPendingCommentChanges(); // 复位未落盘批注台账保障测试隔离
-  const empty = createEmptyState(); // 生成干净默认态
-  const persisted = writeLocalJson(UI_STORE_STORAGE_KEY, toPersistedState(empty)); // 写入纯持久化字段
-  currentState = persisted ? empty : { ...empty, storageDegraded: true }; // 同步内存态降级标志
+  clearPendingCommentChanges(); // 合并保留 Phase 2：复位未落盘批注台账保障测试隔离
+  clearDevicePersistTimer(); // 合并保留本地未提交：同步取消挂起防抖定时器，防止跨用例异步写盘泄漏
+  clearSameRevisionRetryTimer(); // 合并保留本地未提交：同步取消同 revision 短退避定时器防止泄漏
+  pendingDevicePatch = createEmptyPendingDevicePatch(); // 合并保留本地未提交：清空未确认本地增量恢复干净起点
+  inFlightDevicePatch = null; // 合并保留本地未提交：清空在途增量快照
+  lastSyncedDeviceRevision = null; // 合并保留本地未提交：清空已同步版本基线
+  hasHydratedFromDeviceSettings = false; // 合并保留本地未提交：重置首次设备水合状态
+  awaitingReloadRetry = null; // 合并保留本地未提交：清空冲突重载挂起状态
+  devicePersistPausedAfterExhaustion = false; // 合并保留本地未提交：重置重试耗尽暂停标记
+  exhaustedDeviceRevision = null; // 合并保留本地未提交：重置耗尽版本号记录
+  const empty = createEmptyState(); // 合并保留 Phase 2：生成干净默认态
+  const persisted = writeLocalJson(UI_STORE_STORAGE_KEY, toPersistedState(empty)); // 合并保留 Phase 2：写入剥离 storageDegraded 的纯持久化字段
+  currentState = persisted ? empty : { ...empty, storageDegraded: true }; // 合并保留 Phase 2：同步内存态降级标志
   emitChange();
 }

@@ -36,8 +36,10 @@ import {
   expandAllMultiRepos, // MSG-001：工具栏「展开子会话」同步展开已折叠子仓（CONTRACT-MSG001-04/05）
   expandAllSubAgents,
   expandMultiRepo, // MSG-001：新建子仓会话成功后自动展开目标子仓（CONTRACT-MSG001-04/05）
+  expandMultiWorkspace, // 多仓聚合根新建会话成功后自动展开已折叠的多仓工作区
   getUiStoreSnapshot, // 安装宿主导航控制器时读取最新的持久化偏好。
   setFocusedRepo,
+  setLastSessionSelection, // 弹窗创建成功后持久化记住用户上次选用的 Profile/自定义智能体
   toggleMultiRepo, // MSG-001：点击子仓行左侧折叠箭头切换子仓会话折叠态（CONTRACT-MSG001-04/05）
   toggleMultiWorkspace,
   toggleParentAgent,
@@ -46,9 +48,15 @@ import {
   toggleHostHeaderNavCollapsed, // 两种工具栏布局共用宿主导航偏好切换。
   useUiStore,
 } from "../store/ui-store";
+import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 非 Web 端挂载设备级 UI Store 持久化同步桥（Web 端返回 null 零开销）
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { basenameOfPath } from "../wizard/repo-utils";
+import {
+  CreateSessionModal, // 多仓工作区顶行 `+` 与子仓行 `+` 共用的选智能体/Profile 弹窗
+  type CreateSessionSubmitPayload,
+  type CreateSessionTarget,
+} from "./CreateSessionModal";
 import { createHostHeaderNavCollapseController } from "./host-nav-collapse"; // 统一管理宿主导航的 DOM 标记和卸载清理。
 import {
   ProviderMark,
@@ -73,6 +81,7 @@ import {
   CHAT_DIR_NAME,
   buildRepoSessionCreateOptions,
   buildUnifiedSidebarModel,
+  buildWorkspaceRootSessionCreateOptions,
   collectSearchExpandedKeys, // MSG-001：复用纯函数计算搜索态下需要临时展开的子仓 ID 与祖先父会话键（CONTRACT-MSG001-05）
   formatSubSessionCaption,
   groupAgentsByWorkspace,
@@ -533,6 +542,7 @@ function MultiRepoWorkspaceSection({
   palette,
   onOpenWorkspace,
   onOpenAgent,
+  onCreateWorkspaceRootSession, // 多仓工作区顶行 `+` 触发聚合根选智能体弹窗回调
   onCreateRepoSession,
   onArchiveAgent,
   onOpenArchiveModal,
@@ -553,6 +563,7 @@ function MultiRepoWorkspaceSection({
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
+  readonly onCreateWorkspaceRootSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void; // 顶行 `+` 聚合根新建回调
   readonly onCreateRepoSession: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
   readonly onOpenArchiveModal: (target: WorkspaceActionTarget) => void;
@@ -621,8 +632,7 @@ function MultiRepoWorkspaceSection({
   const tempExpandedParentKeys = searchTempExpansion.parentAgentKeys; // 搜索命中时需临时展开的祖先父会话键集合
   const effectiveWorkspaceCollapsed = hasSearchQuery ? false : collapsed; // 搜索命中展示的工作区在渲染期临时展开，清空后自动恢复持久化折叠态
   const displayTitle = workspace.title?.trim() || meta.slug || workspace.name;
-  const primaryRepo =
-    meta.repos.find((repo) => repo.id === focusedRepoId) ?? meta.repos[0] ?? null;
+  // 方案 A：移除 primaryRepo 强制落到首个子仓的逻辑，工作区顶行 `+` 改为在聚合根打开选智能体/Profile 弹窗
 
   return (
     <View style={{ marginBottom: 8 }}>
@@ -724,15 +734,14 @@ function MultiRepoWorkspaceSection({
           palette={palette}
           actions={
             <>
-              {primaryRepo ? (
-                <CompactActionIconButton
-                  iconName="Plus"
-                  label={`在 ${displayTitle} 新建会话`}
-                  disabled={creatingRepoKey === `${workspaceKey}:${primaryRepo.id}`}
-                  palette={palette}
-                  onPress={() => onCreateRepoSession(workspace, primaryRepo)}
-                />
-              ) : null}
+              {/* 方案 A：工作区顶行 `+` 打开聚合根（Lead）选智能体/Profile 弹窗，不再强制落入第一个子仓 */}
+              <CompactActionIconButton
+                iconName="Plus"
+                label={`在 ${displayTitle} 新建会话`}
+                disabled={creatingRepoKey === workspaceKey}
+                palette={palette}
+                onPress={() => onCreateWorkspaceRootSession(workspace, meta)}
+              />
               <CompactActionIconButton
                 iconName="Archive"
                 label={`安全归档工作区 ${displayTitle}`}
@@ -1714,6 +1723,7 @@ export function MultiRepoSidebar({
   const [menuTarget, setMenuTarget] = useState<WorkspaceActionTarget | null>(null);
   const [attachTarget, setAttachTarget] = useState<WorkspaceActionTarget | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<WorkspaceActionTarget | null>(null);
+  const [createSessionTarget, setCreateSessionTarget] = useState<CreateSessionTarget | null>(null); // 控制多仓新建会话选智能体/Profile 弹窗目标与开关
   const [creatingRepoKey, setCreatingRepoKey] = useState<string | null>(null);
   const [archivingWorkspaceKey, setArchivingWorkspaceKey] = useState<string | null>(null);
   const [openingChat, setOpeningChat] = useState(false);
@@ -1771,6 +1781,7 @@ export function MultiRepoSidebar({
         hostId: a.hostId,
         workspaceId: a.workspaceId,
         provider: a.provider,
+        model: a.model, // 透传 PluginAgentSnapshot 独立 model 字段，供 resolveDefaultProviderModel 与弹窗默认预选提取真实历史模型
         status: a.status,
         title: a.title,
         cwd: a.cwd,
@@ -2092,7 +2103,114 @@ export function MultiRepoSidebar({
     toast.show("尚未启用 Bots 目录项目", { variant: "info" });
   }, [botsProjects, currentHostId, navigation, sidebarModel.botsEntries, toast]);
 
-  // 在多仓指定子仓下直接新建会话（调用 buildRepoSessionCreateOptions + paseo.agents.create）
+  // 父侧新建会话提交序号防竞态：打开/切目标/关闭/卸载时作废旧请求，防止旧提交回写状态或误解新锁
+  const createSessionSubmitSeqRef = useRef(0);
+  const cancelCreateSessionSubmit = useCallback(() => {
+    createSessionSubmitSeqRef.current += 1;
+    setCreatingRepoKey(null);
+  }, []);
+  useEffect(() => () => { createSessionSubmitSeqRef.current += 1; }, []);
+
+  // 打开多仓工作区聚合根（Lead）新建会话弹窗
+  const handleOpenCreateWorkspaceRootModal = useCallback(
+    (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => {
+      cancelCreateSessionSubmit();
+      setCreateSessionTarget({ kind: "workspace-root", workspace, meta });
+    },
+    [cancelCreateSessionSubmit],
+  );
+
+  // 打开多仓指定子仓新建会话弹窗
+  const handleOpenCreateRepoModal = useCallback(
+    (workspace: SidebarWorkspaceItem, repo: RepoBinding) => {
+      cancelCreateSessionSubmit();
+      setCreateSessionTarget({ kind: "repo", workspace, repo });
+    },
+    [cancelCreateSessionSubmit],
+  );
+
+  // 弹窗确认创建会话回调：带提交序号防竞态地创建会话、落盘选型偏好、展开聚焦并导航
+  const handleConfirmCreateSession = useCallback(
+    async (payload: CreateSessionSubmitPayload): Promise<boolean> => {
+      const seq = ++createSessionSubmitSeqRef.current;
+      const { target } = payload;
+      const wsKey = toHostScopedKey(target.workspace.hostId, target.workspace.id);
+      const actionKey = target.kind === "repo" ? `${wsKey}:${target.repo.id}` : wsKey;
+      setCreatingRepoKey(actionKey);
+      try {
+        if (target.kind === "workspace-root") {
+          const created = await paseo.workspaces.ref(target.workspace.ref).agents.create(
+            buildWorkspaceRootSessionCreateOptions({
+              providerModel: payload.providerModel,
+              modeId: payload.modeId,
+              thinkingOptionId: payload.thinkingOptionId,
+              options: payload.options,
+              title: payload.title,
+              repos: target.meta.repos,
+            }),
+          );
+          if (createSessionSubmitSeqRef.current !== seq) return false;
+          setLastSessionSelection(payload.selection);
+          expandMultiWorkspace(wsKey);
+          navigation.openAgent({
+            kind: "agent",
+            key: toHostScopedKey(target.workspace.hostId, created.id),
+            hostId: target.workspace.hostId,
+            id: created.id,
+          });
+          return true;
+        }
+        const client = resolveHostClient(paseo, currentHostId, target.workspace.hostId);
+        const repoOptions = buildRepoSessionCreateOptions({
+          workspaceId: target.workspace.id,
+          repo: target.repo,
+          providerModel: payload.providerModel,
+          modeId: payload.modeId,
+          thinkingOptionId: payload.thinkingOptionId,
+          options: payload.options,
+          title: payload.title,
+        });
+        const created = await client.agents.create(
+          repoOptions as Parameters<typeof client.agents.create>[0] & { workspaceId: string },
+        );
+        if (createSessionSubmitSeqRef.current !== seq) return false;
+        setLastSessionSelection(payload.selection);
+        expandMultiRepo(actionKey);
+        setFocusedRepo(wsKey, target.repo.id);
+        navigation.openAgent({
+          kind: "agent",
+          key: toHostScopedKey(target.workspace.hostId, created.id),
+          hostId: target.workspace.hostId,
+          id: created.id,
+        });
+        return true;
+      } catch (error) {
+        if (createSessionSubmitSeqRef.current !== seq) return false;
+        throw error;
+      } finally {
+        if (createSessionSubmitSeqRef.current === seq) setCreatingRepoKey(null);
+      }
+    },
+    [currentHostId, navigation, paseo],
+  );
+
+  // 为当前弹窗目标提取同 Host 客户端与历史会话候选列表，供默认选型与按需拉取模型复用
+  const createSessionClient = useMemo(
+    () =>
+      createSessionTarget
+        ? resolveHostClient(paseo, currentHostId, createSessionTarget.workspace.hostId)
+        : null, // 按弹窗目标所属 Host 解析客户端
+    [createSessionTarget, currentHostId, paseo],
+  );
+  const createSessionCandidateAgents = useMemo(() => {
+    if (!createSessionTarget) return []; // 弹窗未打开时返回空数组
+    const { hostId, id } = createSessionTarget.workspace; // 提取目标 Host 与工作区 ID
+    const wsAgents = agents.filter((a) => a.hostId === hostId && a.workspaceId === id); // 优先排本工作区历史会话
+    const hostAgents = agents.filter((a) => a.hostId === hostId && a.workspaceId !== id); // 其次排同 Host 其他历史会话
+    return [...wsAgents, ...hostAgents]; // 合并历史会话供默认选型顺序提取
+  }, [agents, createSessionTarget]);
+
+  // 在 1-repo 特例单仓工作区下直接新建会话（保留普通单仓与 1-repo 原有直建交互，自动受益于修复后的默认选型）
   const handleCreateRepoSession = useCallback(
     async (workspace: SidebarWorkspaceItem, repo: RepoBinding) => {
       const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
@@ -2344,7 +2462,8 @@ export function MultiRepoSidebar({
           palette={palette}
           onOpenWorkspace={navigation.openWorkspace}
           onOpenAgent={navigation.openAgent}
-          onCreateRepoSession={handleCreateRepoSession}
+          onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal} // 方案 A：多仓工作区顶行 `+` 打开聚合根新建弹窗
+          onCreateRepoSession={handleOpenCreateRepoModal} // 方案 A：多仓子仓行 `+` 打开子仓新建弹窗
           onArchiveAgent={handleArchiveAgent}
           onOpenArchiveModal={setArchiveTarget}
           onOpenActionMenu={setMenuTarget}
@@ -2383,6 +2502,8 @@ export function MultiRepoSidebar({
 
   return (
     <View style={[styles.root, { backgroundColor: palette.background }]}>
+      {/* 非 Web 端挂载设备级 UI Store 持久化同步桥（与 ChangesPanel / CreateWorkspaceScreen 共享去重调度器，Web 端返回 null） */}
+      <DeviceUiStoreSync />
       {/* 需求 2：顶部工具栏支持折叠；折叠后仅保留单行紧凑操作栏，最大化会话列表空间 */}
       {uiState.toolbarCollapsed ? (
         <View style={[styles.toolbarCollapsedRow, { borderBottomColor: palette.guide }]}>
@@ -2811,6 +2932,23 @@ export function MultiRepoSidebar({
           }}
         />
       ) : null}
+
+      {/* 方案 A：多仓工作区顶行 `+`（聚合根）与子仓行 `+` 共用的选智能体/Profile 新建会话弹窗 */}
+      <CreateSessionModal
+        open={Boolean(createSessionTarget)}
+        onOpenChange={(open) => {
+          if (!open) {
+            cancelCreateSessionSubmit();
+            setCreateSessionTarget(null);
+          }
+        }}
+        target={createSessionTarget}
+        client={createSessionClient}
+        candidateAgents={createSessionCandidateAgents}
+        lastSelection={uiState.lastSessionSelection}
+        theme={theme as PluginTheme}
+        onConfirm={handleConfirmCreateSession}
+      />
 
       {/* 复用 Wave 3A-1 的安全归档确认 Modal */}
       {archiveTarget ? (

@@ -479,7 +479,7 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
     } // 结束 finally
   }); // 结束 TC-MSG001-06 测试
 
-  await t.test("12. TC-MRP2001-20: 旧 v1 兼容、非法记录清洗、跨工作区隔离、CRUD/重开/清空 sent 与待发计数", async () => { // 覆盖 CONTRACT-MRP2001-06 与 TC-MRP2001-20
+  await t.test("12. TC-MRP2001-20: 旧 v1 兼容、非法记录清洗、跨工作区隔离、CRUD/重开/清空 sent 与待发计数", async () => { // 合并保留 Phase 2（MRP2-001）12–16 组批注持久化与降级单测
     store.resetUiStoreForTest(); // 从全新默认态开始校验
     assert.deepEqual(store.getUiStoreSnapshot().reviewCommentsByWorkspace, {}); // 默认批注字典为空对象
     assert.equal(store.getUiStoreSnapshot().storageDegraded, false); // 默认未进入持久化降级态
@@ -1215,5 +1215,95 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
       fakeWin.localStorage.setItem = origSetItem; // 还原底层 setItem
     } // 结束 finally
   }); // 结束 P1-04-R2 回归单测
+
+  await t.test("17. lastSessionSelection 与 expandMultiWorkspace 持久化、坏值清洗、旧快照兼容与幂等性", () => { // 合并保留本地未提交：验证选智能体弹窗记忆与聚合根创建后自动展开工作区（顺延编号 17）
+    store.resetUiStoreForTest(); // 从全新默认态开始
+    assert.equal(store.getUiStoreSnapshot().lastSessionSelection, null); // 默认未记录上次选择
+    assert.equal(store.getLastSessionSelection(), null); // getter 默认返回 null
+
+    let notifyCount = 0; // 记录通知次数校验幂等短路
+    const unsub = store.subscribeUiStore(() => { // 订阅变更并启用 storage 监听
+      notifyCount += 1; // 递增变更计数
+    }); // 结束订阅
+    try { // 确保测试结束释放监听
+      // 1) 写入 profile 选择并校验持久化与幂等短路
+      store.setLastSessionSelection({ kind: "profile", profileId: "  lead-agy-opus  " }); // 含前后空白时自动 trim 清洗
+      assert.deepEqual(store.getLastSessionSelection(), { kind: "profile", profileId: "lead-agy-opus" }); // 内存态保存清洗后值
+      const afterProfileCount = notifyCount; // 记录首次写入后的通知计数
+      store.setLastSessionSelection({ kind: "profile", profileId: "lead-agy-opus" }); // 重复写入相同 profile 应 no-op
+      assert.equal(notifyCount, afterProfileCount); // 确认无冗余通知
+
+      // 2) 写入 custom 选择（带/不带 model）并校验持久化与刷新读回
+      store.setLastSessionSelection({ kind: "custom", provider: "antigravity", model: "claude-opus-5-5" }); // 切换为自定义模型
+      assert.deepEqual(store.getLastSessionSelection(), {
+        kind: "custom",
+        provider: "antigravity",
+        model: "claude-opus-5-5",
+      }); // 验证带 model 的 custom 记录
+      const afterCustomCount = notifyCount; // 记录自定义写入后的通知次数
+      store.setLastSessionSelection({ kind: "custom", provider: "antigravity", model: "claude-opus-5-5" }); // 重复同值 no-op
+      assert.equal(notifyCount, afterCustomCount); // 确认无冗余通知
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 模拟从 localStorage 重新加载
+      assert.deepEqual(store.getLastSessionSelection(), {
+        kind: "custom",
+        provider: "antigravity",
+        model: "claude-opus-5-5",
+      }); // 刷新后仍保留自定义选择
+
+      store.setLastSessionSelection({ kind: "custom", provider: "codex" }); // 不带 model 的 custom 记录
+      assert.deepEqual(store.getLastSessionSelection(), { kind: "custom", provider: "codex" }); // 不应写入 undefined model 键
+      assert.equal("model" in (store.getLastSessionSelection() as object), false); // 确认键集合干净
+
+      // 3) 旧版 v1 快照缺失与损坏字段容错清洗
+      fakeWin.localStorage.setItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ toolbarCollapsed: true }), // 缺少 lastSessionSelection 的旧快照
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发反序列化
+      assert.equal(store.getLastSessionSelection(), null); // 旧快照缺字段安全回退 null
+      assert.equal(store.getUiStoreSnapshot().toolbarCollapsed, true); // 保留其他旧字段
+
+      for (const badSelection of [
+        "bad-string",
+        { kind: "profile", profileId: "   " },
+        { kind: "custom", provider: "" },
+        { kind: "unknown", profileId: "x" },
+      ]) {
+        fakeWin.localStorage.setItem(
+          store.UI_STORE_STORAGE_KEY,
+          JSON.stringify({ lastSessionSelection: badSelection }), // 写入非法值测试清洗兜底
+        );
+        fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发清洗
+        assert.equal(store.getLastSessionSelection(), null); // 所有坏值一律安全回退 null
+      }
+
+      // 4) custom 中 model 为非字符串或空串时仅保留合法 provider
+      fakeWin.localStorage.setItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ lastSessionSelection: { kind: "custom", provider: "claude", model: "   " } }),
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY);
+      assert.deepEqual(store.getLastSessionSelection(), { kind: "custom", provider: "claude" });
+
+      // 5) 清空选择与 expandMultiWorkspace 幂等展开
+      store.setLastSessionSelection(null); // 显式清空选择
+      assert.equal(store.getLastSessionSelection(), null); // 确认已清空
+      const countAfterClear = notifyCount; // 记录清空后计数
+      store.setLastSessionSelection(null); // 重复清空 no-op
+      assert.equal(notifyCount, countAfterClear); // 无冗余通知
+
+      const wsKeyA = store.toHostScopedKey("host-a", "ws-1"); // 多仓工作区键 A
+      const wsKeyB = store.toHostScopedKey("host-a", "ws-2"); // 多仓工作区键 B
+      store.expandMultiWorkspace(wsKeyA); // 本就展开时应 no-op
+      assert.equal(notifyCount, countAfterClear); // 确认无冗余通知
+      store.toggleMultiWorkspace(wsKeyA); // 折叠工作区 A
+      store.toggleMultiWorkspace(wsKeyB); // 折叠工作区 B
+      store.expandMultiWorkspace(wsKeyA); // 仅展开工作区 A
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiWorkspaces[wsKeyA], undefined); // A 已展开
+      assert.equal(store.getUiStoreSnapshot().collapsedMultiWorkspaces[wsKeyB], true); // B 保持折叠
+    } finally { // 释放监听
+      unsub(); // 清理订阅
+    } // 结束 finally
+  }); // 结束第 17 组单测（合并保留本地 lastSessionSelection 与 expandMultiWorkspace 回归）
 
 });

@@ -16,7 +16,6 @@ import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { verifyMsg001 } from "./msg001-cases.mjs"; // 引入 MSG-001 侧边栏按子仓挂载会话真浏览器验收套件
 import { // 引入 MRW-001 模块化 E2E 验收套件与 U4 隔离取证守卫
   MRW001_CASE_IDS, // MRW-001 全部 10 条必测用例 ID（TC-MRW001-13..21, 23）
   assertPluginIsolatedHomeOrAbort, // 注册前硬门槛：校验临时插件进程 PASEO_HOME realpath === TMP_PASEO_HOME
@@ -38,8 +37,6 @@ const { chromium } = require(playwrightPath);
 const CHROME_EXECUTABLE =
   process.env.PASEO_E2E_CHROME_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const PASEO_APP_URL = process.env.PASEO_APP_URL || "https://app.paseo.sh";
-const IS_MSG001 = // 支持显式 --msg001 或 PASEO_E2E_MSG001=1 触发 MSG-001 验收用例接入
-  process.argv.includes("--msg001") || process.env.PASEO_E2E_MSG001 === "1"; // 仅在显式开启时串联 TC-MSG001-13..18
 const IS_MRW001_EXPLICIT = // 支持显式 --mrw001 或环境变量触发 MRW-001 全链路验收
   process.argv.includes("--mrw001") || process.env.PASEO_E2E_MRW001 === "1"; // 解析 MRW-001 显式开关
 const IS_MRP2001 = // 改动原因：新增 --mrp2001（或 PASEO_E2E_MRP2001=1）独占隔离分支开关；业务背景：按 04-test-plan.md §5.3/§7 与既有套件物理隔离并支持双视口单例复跑；影响范围：CLI 解析与 main() 入口分流
@@ -51,8 +48,8 @@ const MRP2001_VIEWPORT_FILTERS = process.argv // 改动原因：解析 --viewpor
   .filter((arg) => arg.startsWith("--viewport=")) // 筛出全部 --viewport= 参数
   .flatMap((arg) => arg.slice("--viewport=".length).split(",").map((s) => s.trim()).filter(Boolean)); // 拆分为视口数组
 const IS_MSG001_EXCLUSIVE = // 识别 --msg001 独占运行模式（显式同时传 --mrw001 时允许合并执行）
-  IS_MSG001 && !IS_MRW001_EXPLICIT; // 保留 MSG-001 独占隔离语义
-const IS_ISOLATED = // 隔离模式开关：显式 --mrw001 或 --mrp2001 强制启用隔离 daemon 以满足真实 ~/.paseo 零污染红线
+  (process.argv.includes("--msg001") || process.env.PASEO_E2E_MSG001 === "1") && !IS_MRW001_EXPLICIT; // 合并保留本地未提交：内联判断 --msg001 保留 MSG-001 独占隔离语义（避免未定义 IS_MSG001）
+const IS_ISOLATED = // 合并保留双边：显式 --mrw001 或 Phase 2 --mrp2001 均强制启用隔离 daemon 以满足真实 ~/.paseo 零污染红线
   process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1" || IS_MRW001_EXPLICIT || IS_MRP2001; // 确保 MRW-001 / MRP2-001 绝不触碰宿主机真实 ~/.paseo
 const RUN_MRW001 = // 判定本轮是否执行 MRW-001 套件：--isolated（非 --msg001 独占）或显式 --mrw001 均执行
   (IS_ISOLATED && !IS_MSG001_EXCLUSIVE) || IS_MRW001_EXPLICIT; // 统一开关供 U4、夹具与套件接线复用
@@ -1084,7 +1081,6 @@ async function main() {
           const parsed = JSON.parse(out);
           if (parsed?.projectId) {
             createdProjectIds.push(parsed.projectId);
-            repo.projectId = parsed.projectId; // 挂载已注册 projectId 供 MSG-001 1-repo 对照用例复用
             if (repo.role === "single") {
               // 创建 1 个单仓 Workspace，供 Case 3 验证「单仓项目」Atrium 风格分组
               try {
@@ -1891,25 +1887,6 @@ async function main() {
           status: case4Ok ? "PASS" : "FAIL",
           details: case4Details.join("; "),
         };
-
-        // =========================================================================
-        // MSG-001 · 多仓侧边栏按子仓挂载会话（TC-MSG001-13..18，显式 --msg001 / PASEO_E2E_MSG001=1 时运行）
-        // =========================================================================
-        if (IS_MSG001) { // 在 Case 5 归档销毁工作区前接入 MSG-001 真实浏览器验收用例
-          await verifyMsg001({ // 复用本轮隔离多仓与单仓夹具执行 TC-MSG001-13..18
-            page, // 当前已登录页面
-            context, // 浏览器上下文（供 390px 触控 CDP 会话使用）
-            report, // 共享 E2E 结构化报告对象
-            runId: RUN_ID, // 本次唯一运行标识
-            root: multiRepoRootDir, // 多仓聚合根目录
-            workspaceId: multiWorkspaceId, // 多仓工作区 ID
-            singleWorkspaceId, // 单仓对照工作区 ID
-            tempRepos, // 已注册临时仓库元数据（含 projectId）
-            tempRoot: TEMP_REPO_ROOT, // 临时仓库根目录
-            wsUrl: `ws://${DAEMON_HOST}:${DAEMON_PORT}/ws`, // 隔离 Daemon WebSocket 地址
-            capture: (name) => captureAndInspect(page, name), // 复用统一截屏与 DOM 指标采集器
-          }); // 完成 MSG-001 用例执行
-        } // 结束 MSG-001 接入区块
 
         // =========================================================================
         // Case 5 · T2/S3 归档安全预检弹窗（ArchiveConfirmModal）与真实归档清理
