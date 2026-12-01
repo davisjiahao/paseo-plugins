@@ -1,0 +1,628 @@
+import crypto from "node:crypto"; // 引入随机后缀构造 hook_edit 快照 opId
+import fs from "node:fs/promises"; // 引入只读读取与权限查询 API
+import path from "node:path"; // 引入路径拼接工具
+import { parse as parseToml } from "smol-toml"; // 引入 smol-toml 只读检测 Codex [hooks.state]
+import { writeFileAtomic } from "../../core/atomic-fs"; // 引入带沙箱根守卫的原子写工具
+import type { ModuleContext } from "../../core/module-context"; // 引入 T0 模块上下文
+import { HookOwnershipClassifier } from "./classifier"; // 引入 5 类归属分类器
+import type { CliHookGroupView, CliHookTargetId, CliHookUpdateResult, HookClassificationResult } from "./types"; // 引入 CLI Hooks 契约类型
+
+// 改动原因：实现 5 CLI 本地 Hooks 只读扫描、UI/RPC 双层硬锁（PROTECTED_HOOK_LOCKED）、混存 JSON 写前 Takeover Snapshot 与 100% 结构保真编辑；业务背景：闭合 DEC-PCC-pcc-008 / RISK-002 / TC-PCC-pcc-023；影响范围：server/modules/hooks/
+
+const CODEX_HOOKS_STATE_NOTICE =
+  "检测到 Codex config.toml [hooks.state]：修改用户组时将原样保留 [hooks.state] 不篡改，请在 Codex CLI 中确认钩子信任状态"; // UNK-PCC-002 固定提示文案
+
+const INTERNAL_ENTRY_META_KEYS = new Set(["__event", "__index", "__groupKey", "__wasString"]); // 内部定位辅助键（落盘前必须剥离）
+
+interface JsonFileRead { // 只读 JSON 文件解析结果
+  kind: "missing" | "ok" | "parse_error"; // 文件存在性与合法态
+  data: Record<string, unknown> | null; // 合法顶层对象
+  mode: number | null; // 原文件权限位（存在时保留）
+  error?: string; // 语法错误摘要
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> { // 判断值是否为非数组普通对象
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+async function readJsonFileReadOnly(filePath: string): Promise<JsonFileRead> { // 严格只读读取 JSON 对象与文件权限
+  try {
+    const [raw, stat] = await Promise.all([fs.readFile(filePath, "utf8"), fs.stat(filePath)]); // 并发读取文本与权限
+    const parsed = JSON.parse(raw) as unknown; // 解析 JSON
+    if (!isPlainObject(parsed)) { // 顶层必须为对象
+      return { kind: "parse_error", data: null, mode: stat.mode & 0o777, error: "配置文件顶层必须为 JSON 对象" };
+    }
+    return { kind: "ok", data: parsed, mode: stat.mode & 0o777 }; // 返回合法对象与权限
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") { // 缺失文件属正常态
+      return { kind: "missing", data: null, mode: null };
+    }
+    return { kind: "parse_error", data: null, mode: null, error: (err as Error)?.message ?? String(err) }; // 语法或读取异常
+  }
+}
+
+function stripInternalKeys(entry: Record<string, unknown>): Record<string, unknown> { // 克隆条目并剥离内部定位辅助键（绝不写入用户文件）
+  const out: Record<string, unknown> = {}; // 构造干净副本
+  for (const [k, v] of Object.entries(entry)) {
+    if (INTERNAL_ENTRY_META_KEYS.has(k)) continue; // 跳过内部辅助字段
+    out[k] = structuredClone(v); // 深拷贝保留所有原始与未知字段
+  }
+  return out;
+}
+
+function eventGroupKeyForItem(item: unknown, classification: HookClassificationResult): string { // 为事件数组内的单条目生成稳定的分组键
+  if (classification.detailedOwner === "herdr") return "herdr"; // herdr 固定归入 herdr 组
+  if (classification.detailedOwner === "user") return "user"; // user 固定归入 user 组
+  if (classification.detailedOwner === "personal-core") return "personal-core"; // personal-core 独立分组
+  if (classification.detailedOwner === "paseo") return "paseo"; // paseo 独立分组
+  if (isPlainObject(item)) { // external-unknown 若含显式来源名则细分展示便于定位
+    for (const key of ["_source", "source", "owner"] as const) {
+      const val = item[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return `external:${val.trim()}`;
+      }
+    }
+  }
+  return "external-unknown"; // 无显式来源统一归入 external-unknown
+}
+
+function deepEqualJson(a: unknown, b: unknown): boolean { // 严格比较两棵 JSON 解析树的结构、键值与顺序是否 100% 相同
+  if (a === b) return true; // 原始值严格相等
+  if (typeof a !== typeof b || a === null || b === null) return false; // 类型或 null 不一致
+  if (Array.isArray(a) || Array.isArray(b)) { // 数组逐位顺序比较
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqualJson(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false; // 键数量必须相同
+  for (let i = 0; i < keysA.length; i += 1) { // 保持键名、顺序与对应值一致
+    if (keysA[i] !== keysB[i]) return false;
+    if (!deepEqualJson(objA[keysA[i]!], objB[keysB[i]!])) return false;
+  }
+  return true;
+}
+
+export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混存编辑器
+  readonly classifier = new HookOwnershipClassifier(); // 复用统一归属分类器
+
+  constructor(private readonly ctx: ModuleContext) {} // 注入冻结的 T0 ModuleContext
+
+  private async hasCodexHooksState(): Promise<boolean> { // 只读检测 ~/.codex/config.toml 是否存在 [hooks.state]
+    try {
+      const raw = await fs.readFile(this.ctx.paths.codexConfigPath(), "utf8"); // 只读读取 TOML
+      const parsed = parseToml(raw) as Record<string, unknown>; // 解析 TOML
+      const hooks = parsed.hooks; // 提取 hooks 表
+      return isPlainObject(hooks) && "state" in hooks; // 存在 [hooks.state] 即返回 true
+    } catch {
+      return false; // 文件缺失或不可解析时不阻断 hooks 扫描
+    }
+  }
+
+  private async scanAgyGroups(): Promise<CliHookGroupView[]> { // 只读扫描 AGY ~/.gemini/config/hooks.json（按顶层来源键分组）
+    const filePath = this.ctx.paths.agyHooksConfigPath(); // 解析 AGY hooks.json 路径
+    const readRes = await readJsonFileReadOnly(filePath); // 只读解析
+    if (readRes.kind !== "ok" || !readRes.data) return []; // 缺失或损坏时返回空列表（写操作会单独报 PARSE_ERROR）
+
+    const groups: CliHookGroupView[] = []; // 收集分组视图
+    for (const [key, val] of Object.entries(readRes.data)) { // 遍历顶层键保持原始顺序
+      if (key.startsWith("$") || (!isPlainObject(val) && !Array.isArray(val))) continue; // 跳过 $schema 等非钩子标量字段
+      const cls = this.classifier.classify({ targetId: "agy", groupKey: key, entry: val }); // 判定该顶层组归属与锁定态
+      const entries: Array<Record<string, unknown>> = []; // 扁平化展示条目
+      if (Array.isArray(val)) { // 兼容数组形态组
+        val.forEach((item, idx) => {
+          entries.push(
+            isPlainObject(item)
+              ? { ...structuredClone(item), __index: idx }
+              : { value: structuredClone(item), __index: idx },
+          );
+        });
+      } else { // 标准事件映射对象形态 { PreInvocation: [...], PreToolUse: [...] }
+        for (const [eventName, eventItems] of Object.entries(val)) {
+          if (!Array.isArray(eventItems)) continue; // 非事件数组元数据保留在原对象中
+          eventItems.forEach((item, idx) => {
+            if (isPlainObject(item)) {
+              entries.push({ ...structuredClone(item), event: eventName, __event: eventName, __index: idx });
+            } else {
+              entries.push({ event: eventName, value: structuredClone(item), __event: eventName, __index: idx });
+            }
+          });
+        }
+      }
+      groups.push({
+        groupId: `agy:${key}`,
+        targetId: "agy",
+        filePath,
+        owner: cls.rpcOwner,
+        locked: cls.locked,
+        ...(cls.reason ? { reason: cls.reason } : {}),
+        entries: this.ctx.redactor.redactUnknown(entries),
+      });
+    }
+    return groups; // 返回 AGY 全部组
+  }
+
+  private async scanEventMapFileGroups( // 只读扫描按事件数组混存的 hooks 文件（Codex hooks.json 与 Claude settings.json）
+    targetId: "codex" | "claude",
+    filePath: string,
+    extraNote?: string,
+  ): Promise<CliHookGroupView[]> {
+    const readRes = await readJsonFileReadOnly(filePath); // 只读解析 JSON
+    if (readRes.kind !== "ok" || !readRes.data) return []; // 缺失或语法错不写盘
+    const hooksRoot = readRes.data.hooks; // 提取顶层 hooks 事件映射表
+    if (!isPlainObject(hooksRoot)) return []; // 无 hooks 对象返回空
+
+    const bucketMap = new Map< // 按 groupKey 聚合同属一组的所有事件条目
+      string,
+      {
+        cls: HookClassificationResult;
+        entries: Array<Record<string, unknown>>;
+      }
+    >();
+
+    for (const [eventName, rawList] of Object.entries(hooksRoot)) { // 遍历每个事件键
+      if (!Array.isArray(rawList)) continue; // 跳过非数组配置项
+      rawList.forEach((item, idx) => { // 逐项分类（同一事件数组内可能混存 H / U / X）
+        const cls = this.classifier.classify({ targetId, entry: item }); // 判定单条目归属
+        const gKey = eventGroupKeyForItem(item, cls); // 计算分组键
+        let bucket = bucketMap.get(gKey);
+        if (!bucket) {
+          bucket = { cls, entries: [] };
+          bucketMap.set(gKey, bucket);
+        }
+        const cloned = isPlainObject(item)
+          ? { ...structuredClone(item), __event: eventName, __index: idx }
+          : { value: structuredClone(item), __event: eventName, __index: idx };
+        bucket.entries.push(cloned); // 保存含事件与原始下标的条目副本
+      });
+    }
+
+    const groups: CliHookGroupView[] = []; // 汇总输出组列表
+    for (const [gKey, bucket] of bucketMap.entries()) {
+      const combinedReason = [bucket.cls.reason, extraNote].filter(Boolean).join("；"); // 拼接锁原因与 Codex [hooks.state] 提醒
+      groups.push({
+        groupId: `${targetId}:${gKey}`,
+        targetId,
+        filePath,
+        owner: bucket.cls.rpcOwner,
+        locked: bucket.cls.locked,
+        ...(combinedReason ? { reason: combinedReason } : {}),
+        entries: this.ctx.redactor.redactUnknown(bucket.entries),
+      });
+    }
+    return groups;
+  }
+
+  private async scanPiGroups(): Promise<CliHookGroupView[]> { // 只读扫描 Pi ~/.pi/agent/extensions/ 独立扩展脚本（全量物理只读）
+    const extDir = this.ctx.paths.piExtensionsDir(); // 扩展目录路径
+    let names: string[];
+    try {
+      names = await fs.readdir(extDir); // 列出扩展文件
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return []; // 目录不存在返回空
+      return [];
+    }
+
+    const groups: CliHookGroupView[] = [];
+    for (const name of names.sort()) { // 按文件名稳定排序
+      if (!name.endsWith(".ts") && !name.endsWith(".js") && !name.endsWith(".mjs")) continue; // 仅识别扩展脚本文件
+      const fullPath = path.join(extDir, name); // 扩展文件绝对路径
+      let rawContent = "";
+      try {
+        const stat = await fs.lstat(fullPath); // 跳过子目录
+        if (!stat.isFile() && !stat.isSymbolicLink()) continue;
+        rawContent = await fs.readFile(fullPath, "utf8"); // 只读读取脚本头用于识别 HERDR_INTEGRATION_ID
+      } catch {
+        continue;
+      }
+      const cls = this.classifier.classify({ targetId: "pi", fileName: name, rawContent }); // 归属判定（Pi 必返回 locked=true）
+      groups.push({
+        groupId: `pi:${name}`,
+        targetId: "pi",
+        filePath: fullPath,
+        owner: cls.rpcOwner,
+        locked: true, // Pi 独立扩展文件物理只读硬锁
+        ...(cls.reason ? { reason: cls.reason } : {}),
+        entries: [
+          {
+            fileName: name,
+            readOnly: true,
+            integrationHeader: this.ctx.redactor.redactString(rawContent.split("\n").slice(0, 3).join(" | ")),
+          },
+        ],
+      });
+    }
+    return groups;
+  }
+
+  private async scanOpenCodeGroups(): Promise<CliHookGroupView[]> { // 只读扫描 OpenCode ~/.config/opencode/cli.json plugins 数组
+    const filePath = this.ctx.paths.opencodeCliConfigPath(); // cli.json 路径
+    const readRes = await readJsonFileReadOnly(filePath); // 只读解析
+    if (readRes.kind !== "ok" || !readRes.data) return [];
+    const plugins = readRes.data.plugins; // 读取 plugins 数组
+    if (!Array.isArray(plugins)) return [];
+
+    const bucketMap = new Map<string, { cls: HookClassificationResult; entries: Array<Record<string, unknown>> }>();
+    plugins.forEach((item, idx) => { // 逐项分类 plugins 条目（识别 "./herdr-opencode"）
+      const cls = this.classifier.classify({ targetId: "opencode", entry: item });
+      const gKey =
+        cls.detailedOwner === "herdr"
+          ? "herdr"
+          : cls.detailedOwner === "user"
+            ? "user"
+            : cls.detailedOwner === "personal-core"
+              ? "personal-core"
+              : "external-unknown";
+      let bucket = bucketMap.get(gKey);
+      if (!bucket) {
+        bucket = { cls, entries: [] };
+        bucketMap.set(gKey, bucket);
+      }
+      if (isPlainObject(item)) {
+        bucket.entries.push({ ...structuredClone(item), __index: idx });
+      } else {
+        bucket.entries.push({ plugin: structuredClone(item), __index: idx, __wasString: typeof item === "string" });
+      }
+    });
+
+    const groups: CliHookGroupView[] = [];
+    for (const [gKey, bucket] of bucketMap.entries()) {
+      groups.push({
+        groupId: `opencode:${gKey}`,
+        targetId: "opencode",
+        filePath,
+        owner: bucket.cls.rpcOwner,
+        locked: bucket.cls.locked,
+        ...(bucket.cls.reason ? { reason: bucket.cls.reason } : {}),
+        entries: this.ctx.redactor.redactUnknown(bucket.entries),
+      });
+    }
+    return groups;
+  }
+
+  async listGroups(): Promise<CliHookGroupView[]> { // 聚合只读扫描全部 5 CLI 本地 Hooks（严格 0 磁盘写入）
+    const codexHasState = await this.hasCodexHooksState(); // 检测 Codex [hooks.state]
+    const codexNote = codexHasState ? CODEX_HOOKS_STATE_NOTICE : undefined;
+    const [agy, codex, claude, pi, opencode] = await Promise.all([
+      this.scanAgyGroups(),
+      this.scanEventMapFileGroups("codex", this.ctx.paths.codexHooksConfigPath(), codexNote),
+      this.scanEventMapFileGroups("claude", this.ctx.paths.claudeSettingsPath()),
+      this.scanPiGroups(),
+      this.scanOpenCodeGroups(),
+    ]);
+    return [...agy, ...codex, ...claude, ...pi, ...opencode]; // 按固定 5 CLI 顺序输出
+  }
+
+  private createHookEditOpId(targetId: CliHookTargetId): string { // 生成唯一 hook_edit 快照操作 ID
+    return `hook-edit-${targetId}-${crypto.randomBytes(4).toString("hex")}`;
+  }
+
+  private getCurrentPort(): number { // 获取当前端口元数据供 Takeover Snapshot 记录
+    const status = this.ctx.getRuntimeStatus();
+    return status.activePort ?? status.configuredPort;
+  }
+
+  async updateCliGroup(params: { // 受控编辑用户组本地 Hooks（受保护组硬拒绝、混存写前快照与结构保真）
+    groupId: string;
+    targetId: CliHookTargetId;
+    entries: Array<Record<string, unknown>>;
+    action?: "update" | "delete";
+  }): Promise<CliHookUpdateResult> {
+    const { groupId, targetId } = params;
+    const nextEntries = params.action === "delete" ? [] : params.entries; // 支持显式 delete 动作
+
+    // 1) Pi 独立扩展文件物理只读硬锁：无论 groupId 为何，一律零写盘硬拒绝
+    if (targetId === "pi") {
+      return {
+        ok: false,
+        code: "PROTECTED_HOOK_LOCKED",
+        message: "Pi 独立扩展文件（含 herdr-agent-state.ts）为物理只读受保护资源，拒绝编辑或删除",
+      };
+    }
+
+    // 2) 扫描当前组并执行后端 RPC 硬锁裁决（任何 herdr / external-unknown / paseo 均立即 0 字节拒写）
+    const allGroups = await this.listGroups();
+    const matched = allGroups.find((g) => g.groupId === groupId && g.targetId === targetId);
+    if (!matched) {
+      if (groupId.toLowerCase().includes("herdr") || groupId.toLowerCase().includes("external") || groupId.toLowerCase().includes("paseo")) {
+        return {
+          ok: false,
+          code: "PROTECTED_HOOK_LOCKED",
+          message: `受保护钩子组 ${groupId} 已锁定，禁止编辑或删除`,
+        };
+      }
+      return {
+        ok: false,
+        code: "HOOK_GROUP_NOT_FOUND",
+        message: `未找到目标 ${targetId} 下的钩子组 ${groupId}`,
+      };
+    }
+
+    if (matched.locked || matched.owner === "herdr" || matched.owner === "external-unknown") { // 双重核对锁定态与归属
+      return {
+        ok: false,
+        code: "PROTECTED_HOOK_LOCKED",
+        message: `钩子组 ${groupId}（归属 ${matched.owner}）已启用只读硬锁，严禁编辑或删除`,
+      };
+    }
+
+    // 3) 拒绝在用户组更新载荷中夹带 herdr 或 paseo 受保护特征，防止跨组污染
+    for (const incoming of nextEntries) {
+      const incomingCls = this.classifier.classify({ targetId, entry: incoming });
+      if (incomingCls.detailedOwner === "herdr" || incomingCls.detailedOwner === "paseo") {
+        return {
+          ok: false,
+          code: "PROTECTED_HOOK_LOCKED",
+          message: `禁止在用户组 ${groupId} 中写入受保护归属（${incomingCls.detailedOwner}）特征条目`,
+        };
+      }
+    }
+
+    // 4) 按目标文件格式执行混存手术式更新 + 写前 Takeover Snapshot (kind: "hook_edit")
+    if (targetId === "agy") {
+      return this.applyAgyUserGroupUpdate(groupId, nextEntries);
+    }
+    if (targetId === "codex" || targetId === "claude") {
+      const filePath = targetId === "codex" ? this.ctx.paths.codexHooksConfigPath() : this.ctx.paths.claudeSettingsPath();
+      return this.applyEventMapUserGroupUpdate(targetId, filePath, groupId, nextEntries);
+    }
+    if (targetId === "opencode") {
+      return this.applyOpenCodeUserGroupUpdate(groupId, nextEntries);
+    }
+
+    return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: `不支持的目标: ${String(targetId)}` };
+  }
+
+  private async applyAgyUserGroupUpdate( // AGY hooks.json 混存更新：仅替换目标用户顶层键，其余顶层键（含 herdr 与外部键）逐字原样保留
+    groupId: string,
+    nextEntries: Array<Record<string, unknown>>,
+  ): Promise<CliHookUpdateResult> {
+    const filePath = this.ctx.paths.agyHooksConfigPath();
+    const readRes = await readJsonFileReadOnly(filePath);
+    if (readRes.kind !== "ok" || !readRes.data) {
+      return { ok: false, code: "PARSE_ERROR", message: readRes.error ?? "AGY hooks.json 缺失或语法损坏" };
+    }
+
+    const groupKey = groupId.slice("agy:".length); // 提取原顶层分组键
+    if (!(groupKey in readRes.data)) {
+      return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: `AGY hooks.json 中不存在组 ${groupKey}` };
+    }
+    const existingGroupVal = readRes.data[groupKey]; // 读取原组形态（对象或数组）
+    const nextDoc = structuredClone(readRes.data); // 深拷贝全文件保留所有顶层键及顺序
+
+    if (Array.isArray(existingGroupVal)) { // 原组为数组时直接替换为干净条目数组
+      nextDoc[groupKey] = nextEntries.map((item) => stripInternalKeys(item));
+    } else if (isPlainObject(existingGroupVal)) { // 原组为事件映射对象时按 event 重新分桶，并保留非数组未知元数据
+      const rebuilt: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(existingGroupVal)) {
+        if (!Array.isArray(v)) {
+          rebuilt[k] = structuredClone(v); // 保留组级非数组未知字段
+        }
+      }
+      for (const item of nextEntries) {
+        const eventName =
+          typeof item.__event === "string" && item.__event.length > 0
+            ? item.__event
+            : typeof item.event === "string" && item.event.length > 0
+              ? item.event
+              : "PreToolUse";
+        const cleaned = stripInternalKeys(item);
+        delete cleaned.event; // 还原为原 AGY hooks.json 事件桶下不含冗余 event 包装键的结构
+        if (!Array.isArray(rebuilt[eventName])) {
+          rebuilt[eventName] = [];
+        }
+        (rebuilt[eventName] as unknown[]).push(cleaned);
+      }
+      nextDoc[groupKey] = rebuilt;
+    }
+
+    // 写前强制核对所有非目标顶层键（含 herdr / external-unknown）100% 未变
+    for (const [k, origVal] of Object.entries(readRes.data)) {
+      if (k === groupKey) continue;
+      if (!deepEqualJson(nextDoc[k], origVal)) {
+        return { ok: false, code: "PROTECTED_HOOK_LOCKED", message: `结构保真校验失败：检测到非目标键 ${k} 发生意外变动` };
+      }
+    }
+
+    return this.snapshotAndWrite("agy", filePath, nextDoc, readRes.mode);
+  }
+
+  private async applyEventMapUserGroupUpdate( // Codex hooks.json & Claude settings.json 混存更新：同事件数组内手术式替换用户组槽位，受保护条目位置/顺序/未知字段 100% 不变
+    targetId: "codex" | "claude",
+    filePath: string,
+    groupId: string,
+    nextEntries: Array<Record<string, unknown>>,
+  ): Promise<CliHookUpdateResult> {
+    const readRes = await readJsonFileReadOnly(filePath);
+    if (readRes.kind !== "ok" || !readRes.data) {
+      return { ok: false, code: "PARSE_ERROR", message: readRes.error ?? `${targetId} 配置文件缺失或语法损坏` };
+    }
+    const origHooks = readRes.data.hooks;
+    if (!isPlainObject(origHooks)) {
+      return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: `${targetId} 配置文件缺少 hooks 对象` };
+    }
+
+    const targetGroupKey = groupId.slice(`${targetId}:`.length); // 例如 "user" 或 "personal-core"
+    const nextDoc = structuredClone(readRes.data); // 深拷贝保留所有非 hooks 顶层字段（如 Claude env/model、Codex version/unknownRootNote）
+    const nextHooks = nextDoc.hooks as Record<string, unknown>;
+
+    // 按事件分桶待写入的新用户条目
+    const incomingByEvent = new Map<string, Array<{ preferredIndex?: number; clean: Record<string, unknown> }>>();
+    for (const item of nextEntries) {
+      const eventName =
+        typeof item.__event === "string" && item.__event.length > 0
+          ? item.__event
+          : typeof item.event === "string" && item.event.length > 0
+            ? item.event
+            : "PreToolUse";
+      const preferredIndex = typeof item.__index === "number" && Number.isInteger(item.__index) ? item.__index : undefined;
+      const clean = stripInternalKeys(item);
+      if (typeof clean._source !== "string" && typeof clean.source !== "string" && typeof clean.owner !== "string") {
+        clean._source = targetGroupKey; // 确保写回条目继续明确归属该用户组，防止降级误锁
+      }
+      const list = incomingByEvent.get(eventName) ?? [];
+      list.push({ preferredIndex, clean });
+      incomingByEvent.set(eventName, list);
+    }
+
+    // 逐事件数组原位替换属于 targetGroupKey 的槽位，其余受保护条目 100% 原样保留
+    const handledEvents = new Set<string>();
+    for (const [eventName, rawList] of Object.entries(origHooks)) {
+      handledEvents.add(eventName);
+      if (!Array.isArray(rawList)) continue;
+      const incomingList = [...(incomingByEvent.get(eventName) ?? [])];
+      const rebuiltList: unknown[] = [];
+
+      rawList.forEach((origItem, idx) => {
+        const cls = this.classifier.classify({ targetId, entry: origItem });
+        const itemGroupKey = eventGroupKeyForItem(origItem, cls);
+        if (itemGroupKey !== targetGroupKey) {
+          rebuiltList.push(structuredClone(origItem)); // 非目标组（herdr / external-unknown / paseo）逐字节结构原样保留
+          return;
+        }
+        // 目标用户组槽位：优先匹配原下标，否则按序消费下一个新条目
+        let matchIdx = incomingList.findIndex((cand) => cand.preferredIndex === idx);
+        if (matchIdx < 0 && incomingList.length > 0) matchIdx = 0;
+        if (matchIdx >= 0) {
+          const [picked] = incomingList.splice(matchIdx, 1);
+          rebuiltList.push(picked!.clean);
+        }
+      });
+
+      // 追加该事件下新增的额外用户条目
+      for (const extra of incomingList) {
+        rebuiltList.push(extra.clean);
+      }
+      nextHooks[eventName] = rebuiltList;
+    }
+
+    // 处理新增的事件名
+    for (const [eventName, incomingList] of incomingByEvent.entries()) {
+      if (handledEvents.has(eventName)) continue;
+      nextHooks[eventName] = incomingList.map((item) => item.clean);
+    }
+
+    // 写前结构保真自检：核对所有事件下非目标组受保护条目序列与原文件 100% 一致
+    for (const [eventName, origRaw] of Object.entries(origHooks)) {
+      if (!Array.isArray(origRaw)) continue;
+      const origProtected = origRaw.filter((it) => eventGroupKeyForItem(it, this.classifier.classify({ targetId, entry: it })) !== targetGroupKey);
+      const nextRaw = Array.isArray(nextHooks[eventName]) ? (nextHooks[eventName] as unknown[]) : [];
+      const nextProtected = nextRaw.filter((it) => eventGroupKeyForItem(it, this.classifier.classify({ targetId, entry: it })) !== targetGroupKey);
+      if (!deepEqualJson(origProtected, nextProtected)) {
+        return { ok: false, code: "PROTECTED_HOOK_LOCKED", message: `结构保真校验失败：事件 ${eventName} 下的受保护条目发生偏移` };
+      }
+    }
+
+    return this.snapshotAndWrite(targetId, filePath, nextDoc, readRes.mode);
+  }
+
+  private async applyOpenCodeUserGroupUpdate( // OpenCode cli.json 混存更新：plugins 数组内保留 "./herdr-opencode" 与未知外部插件原位不变
+    groupId: string,
+    nextEntries: Array<Record<string, unknown>>,
+  ): Promise<CliHookUpdateResult> {
+    const filePath = this.ctx.paths.opencodeCliConfigPath();
+    const readRes = await readJsonFileReadOnly(filePath);
+    if (readRes.kind !== "ok" || !readRes.data) {
+      return { ok: false, code: "PARSE_ERROR", message: readRes.error ?? "OpenCode cli.json 缺失或语法损坏" };
+    }
+    const origPlugins = readRes.data.plugins;
+    if (!Array.isArray(origPlugins)) {
+      return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: "OpenCode cli.json 缺少 plugins 数组" };
+    }
+
+    const targetGroupKey = groupId.slice("opencode:".length); // "user" 或 "personal-core"
+    const nextDoc = structuredClone(readRes.data); // 保留 theme、keybinds 等所有未知字段
+
+    const incomingQueue = nextEntries.map((item) => {
+      const preferredIndex = typeof item.__index === "number" && Number.isInteger(item.__index) ? item.__index : undefined;
+      const wasString = item.__wasString === true;
+      const cleaned = stripInternalKeys(item);
+      const value: unknown = wasString && typeof cleaned.plugin === "string" ? cleaned.plugin : cleaned;
+      return { preferredIndex, value };
+    });
+
+    const rebuiltPlugins: unknown[] = [];
+    origPlugins.forEach((origItem, idx) => {
+      const cls = this.classifier.classify({ targetId: "opencode", entry: origItem });
+      const itemKey =
+        cls.detailedOwner === "herdr"
+          ? "herdr"
+          : cls.detailedOwner === "user"
+            ? "user"
+            : cls.detailedOwner === "personal-core"
+              ? "personal-core"
+              : "external-unknown";
+      if (itemKey !== targetGroupKey) {
+        rebuiltPlugins.push(structuredClone(origItem)); // 原位 100% 保留 "./herdr-opencode" 与外部未知插件
+        return;
+      }
+      let matchIdx = incomingQueue.findIndex((cand) => cand.preferredIndex === idx);
+      if (matchIdx < 0 && incomingQueue.length > 0) matchIdx = 0;
+      if (matchIdx >= 0) {
+        const [picked] = incomingQueue.splice(matchIdx, 1);
+        rebuiltPlugins.push(picked!.value);
+      }
+    });
+    for (const extra of incomingQueue) {
+      rebuiltPlugins.push(extra.value);
+    }
+    nextDoc.plugins = rebuiltPlugins;
+
+    // 写前核对所有非目标组插件顺序与内容 100% 一致
+    const origProtected = origPlugins.filter((it) => {
+      const d = this.classifier.classify({ targetId: "opencode", entry: it }).detailedOwner;
+      return d !== targetGroupKey;
+    });
+    const nextProtected = rebuiltPlugins.filter((it) => {
+      const d = this.classifier.classify({ targetId: "opencode", entry: it }).detailedOwner;
+      return d !== targetGroupKey;
+    });
+    if (!deepEqualJson(origProtected, nextProtected)) {
+      return { ok: false, code: "PROTECTED_HOOK_LOCKED", message: "结构保真校验失败：OpenCode 受保护插件发生意外变动" };
+    }
+
+    return this.snapshotAndWrite("opencode", filePath, nextDoc, readRes.mode);
+  }
+
+  private async snapshotAndWrite( // 统一写前生成 hook_edit Takeover Snapshot + 原子写盘 + 读回合法校验（失败自动回滚）
+    targetId: CliHookTargetId,
+    filePath: string,
+    nextDoc: Record<string, unknown>,
+    originalMode: number | null,
+  ): Promise<CliHookUpdateResult> {
+    const opId = this.createHookEditOpId(targetId); // 生成独立操作 ID
+    const manifest = await this.ctx.snapshots.create(targetId, [filePath], {
+      opId,
+      kind: "hook_edit",
+      port: this.getCurrentPort(),
+    }); // 写前强制生成不可变 Takeover Snapshot
+
+    const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`; // 格式化 JSON 输出
+    try {
+      await writeFileAtomic(filePath, serialized, {
+        ...this.ctx.fsOptions,
+        fileMode: originalMode ?? 0o600,
+        opId,
+      }); // 受沙箱根守卫保护的原子写盘
+      // 读回校验 JSON 合法性
+      const verify = await readJsonFileReadOnly(filePath);
+      if (verify.kind !== "ok") {
+        throw new Error(verify.error ?? "写后 JSON 读回校验失败");
+      }
+      this.ctx.emitEvent("hooks_changed", `cli_hook_updated:${targetId}:${manifest.snapshotId}`); // 广播脱敏变更事件
+      return { ok: true, snapshotId: manifest.snapshotId }; // 返回快照 ID
+    } catch (err) {
+      await this.ctx.snapshots.restoreFiles(manifest.snapshotId, { opId, isRollback: true }).catch(() => undefined); // 写失败自动回滚至写前快照
+      return {
+        ok: false,
+        code: "HOOK_WRITE_FAILED",
+        message: this.ctx.redactor.redactString(`保存用户钩子组失败并已回滚: ${(err as Error)?.message ?? String(err)}`),
+      };
+    }
+  }
+}
