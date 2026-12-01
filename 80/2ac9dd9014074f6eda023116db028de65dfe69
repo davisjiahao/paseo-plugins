@@ -1,0 +1,63 @@
+paseo-control-center/client/tabs/hooks/HooksTab.tsx
+  s_1737b684a40ea6::t_244277c08307b2 1-605
+paseo-control-center/client/tabs/hooks/RetirementPanel.tsx
+  s_6b346bd8b9caec::t_4bbe94d965a15f 1-362
+paseo-control-center/client/tabs/hooks/index.tsx
+  s_6b346bd8b9caec::t_2b6b16303fba4e 1-2,4,10,12-14
+paseo-control-center/server/modules/hooks/classifier.ts
+  s_89ab5611b34ba6::t_71905608681e93 1-160
+paseo-control-center/server/modules/hooks/cli-hooks.ts
+  s_89ab5611b34ba6::t_e1344ca9ae25c6 1-628
+paseo-control-center/server/modules/hooks/index.ts
+  s_89ab5611b34ba6::t_70c30bfa3b5c1e 1-5,7-19,21-26
+paseo-control-center/server/modules/hooks/paseo-hooks.ts
+  s_89ab5611b34ba6::t_17be4fa462d560 1-241
+paseo-control-center/server/modules/hooks/retirement.ts
+  s_89ab5611b34ba6::t_1f16fd7b176ccd 1-372
+paseo-control-center/server/modules/hooks/rpc.ts
+  s_89ab5611b34ba6::t_7e1d4109df9315 1-111
+paseo-control-center/server/modules/hooks/types.ts
+  s_f5015e0d9e0b75::t_799e40d3a0a7ed 1-96
+paseo-control-center/tests/hooks/hooks-retirement.test.ts
+  s_89ab5611b34ba6::t_693f552b30c234 1-988
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "802ac9dd9014074f6eda023116db028de65dfe69",
+  "prompts": {},
+  "sessions": {
+    "s_1737b684a40ea6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "84ee4cc4-1c1b-4382-be1f-f2b6a79b7db2",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_6b346bd8b9caec": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7b688ce5-c430-4e59-9ff0-984225010b80",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_89ab5611b34ba6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "78b1bfdc-b98d-489e-acfa-a1c751fba1dc",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_f5015e0d9e0b75": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "b4236f7e-6460-48af-899f-7d6871ffc665",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
