@@ -1,0 +1,99 @@
+paseo-control-center/client/tabs/providers/ProvidersTab.tsx
+  s_13e8a3f1668ff1::t_c5331b775580fc 1-923
+paseo-control-center/client/tabs/providers/index.tsx
+  s_13e8a3f1668ff1::t_36a46606ed695b 1-2,4,10
+paseo-control-center/server/modules/providers/helpers/edge-sanitizers.ts
+  s_f430d7fc6062e4::t_f2f59d409383f8 1-374
+paseo-control-center/server/modules/providers/index.ts
+  s_31041f33c62afc::t_5cfc8469250413 2-5,7-33
+paseo-control-center/server/modules/providers/ir/codecs.ts
+  s_200f13720f9261::t_68d0415886f569 1-2056
+paseo-control-center/server/modules/providers/ir/types.ts
+  s_bff796d432a1fe::t_0cfd4dfa68a3d5 1-76
+paseo-control-center/server/modules/providers/oauth/service.ts
+  s_41063f56134bf9::t_f7f419c9e1bcb4 1-854
+paseo-control-center/server/modules/providers/router/cooldown.ts
+  s_89ab5611b34ba6::t_2df15f391be68e 1-271
+paseo-control-center/server/modules/providers/router/gateway.ts
+  s_13e8a3f1668ff1::t_8615a445c595f9 1-719
+paseo-control-center/server/modules/providers/rpc.ts
+  s_14e923284bd0ae::t_a492b6dadd6208 1-294
+paseo-control-center/server/modules/providers/types.ts
+  s_bff796d432a1fe::t_e04276fe4f998a 1-77
+paseo-control-center/tests/providers/fixtures/mock-upstream.ts
+  s_200f13720f9261::t_37fc324ced5b19 1-810
+paseo-control-center/tests/providers/gateway.test.ts
+  s_41063f56134bf9::t_4331ba8eafa0dd 1-1591
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "ffe71c6f59601fcc1270c9117a34fcac9c263a4d",
+  "prompts": {},
+  "sessions": {
+    "s_13e8a3f1668ff1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4b41d1bc-555f-4059-bc98-91cbcb37c19b",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_14e923284bd0ae": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "501f7273-36d5-405e-9781-6be29710e900",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_200f13720f9261": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "38e1d43e-ee73-4155-aaac-d2e49d608c32",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_31041f33c62afc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "29d3007f-7b89-4204-8077-c85ffe1c50e6",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_41063f56134bf9": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "38e1d43e-ee73-4155-aaac-d2e49d608c32",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_89ab5611b34ba6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "78b1bfdc-b98d-489e-acfa-a1c751fba1dc",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bff796d432a1fe": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1351460d-b79a-44bf-a9f8-c67cd342f450",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_f430d7fc6062e4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7b688ce5-c430-4e59-9ff0-984225010b80",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
