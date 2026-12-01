@@ -132,7 +132,7 @@ test("MRS-001 R2 P1-08: TC22 verifyDesktopNotificationsWithDriver 完整覆盖 B
       { // 违规 2：通知未实际展示
         name: "not-displayed", // 场景名
         records: [ // 驱动返回记录
-          { action: "attach", notificationId: "notif-attach-01", displayed: false, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // displayed=false
+          { action: "attach", notificationId: "notif-attach-01", displayed: false, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // attach 通知未实际展示（displayed 为 false 反例）
           { action: "detach", notificationId: "notif-detach-02", displayed: true, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // detach 正常
         ], // 结束记录
       }, // 结束违规 2
@@ -140,7 +140,7 @@ test("MRS-001 R2 P1-08: TC22 verifyDesktopNotificationsWithDriver 完整覆盖 B
         name: "not-clicked", // 场景名
         records: [ // 驱动返回记录
           { action: "attach", notificationId: "notif-attach-01", displayed: true, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // attach 正常
-          { action: "detach", notificationId: "notif-detach-02", displayed: true, clicked: false, navigatedWorkspaceId: fakeWorkspaceId }, // clicked=false
+          { action: "detach", notificationId: "notif-detach-02", displayed: true, clicked: false, navigatedWorkspaceId: fakeWorkspaceId }, // detach 通知未实际点击（clicked 为 false 反例）
         ], // 结束记录
       }, // 结束违规 3
     ]; // 结束违规列表
@@ -223,3 +223,75 @@ test("MRS-001 R2 P1-08: TC22 verifyDesktopNotificationsWithDriver 完整覆盖 B
     fs.rmSync(tempDir, { recursive: true, force: true }); // 删除临时目录
   } // 结束 finally
 }); // 结束 TC22 桌面驱动五分支单测
+
+/**
+ * 改动原因：补充 TC22 捕获通知 ID 与动作同记录强绑定 3 个反例测试（R3 P1-08）；
+ * 业务背景：直接复现 T5-B4 审查发现的“无关 ID 顶替 + actual-detach 错跳/unknown 动作”与“省略/错配 ID”误报漏洞，确保一律抛 AssertionError（FAIL）；
+ * 影响范围：tests/tc22-desktop-driver.test.ts。
+ */
+test("MRS-001 R3 P1-08: TC22 按捕获通知 ID 与动作同记录强绑定反例均必须 FAIL", async () => { // 覆盖 T5-B4 三类强绑定反例
+  const verifyDesktopNotificationsWithDriver = await loadVerifyHelper(); // 加载真实被测辅助函数
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mrs001-tc22-r3-neg-")); // 创建隔离临时驱动夹具目录
+  const fakeWorkspaceId = "wks_tc22_r3_target"; // 定义预期导航目标工作区 ID
+  const capturedNotifications = [ // 构造带实际捕获 ID 的 attach/detach 通知样本
+    { notificationId: "actual-attach", dataAction: "attach" }, // 真实捕获到的挂载通知 ID
+    { notificationId: "actual-detach", dataAction: "detach" }, // 真实捕获到的移除通知 ID
+  ]; // 结束捕获通知样本构造
+
+  try { // 确保测试结束回收临时夹具目录
+    const negativeCases = [ // 定义 3 个精确复现 T5-B4 探针的反例场景
+      { // 反例 1：无关 unrelated-detach 顶替动作、actual-detach 动作伪装 unknown 且跳错目标
+        name: "t5-b4-unrelated-substitute-and-wrong-target", // 场景标识
+        records: [ // 驱动返回记录
+          { notificationId: "actual-attach", action: "attach", displayed: true, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // 正确的 actual-attach 记录
+          { notificationId: "unrelated-detach", action: "detach", displayed: true, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // 目标正确的无关 unrelated-detach 记录（严禁顶替 actual-detach）
+          { notificationId: "actual-detach", action: "unknown", displayed: true, clicked: true, navigatedWorkspaceId: "wks_wrong_t5b4" }, // actual-detach 实为 unknown 动作且跳转错目标
+        ], // 结束记录数组
+      }, // 结束反例 1
+      { // 反例 2：捕获帧带不同 notificationId，驱动返回两条记录省略 notificationId
+        name: "omitted-notification-ids", // 场景标识
+        records: [ // 驱动返回记录
+          { action: "attach", displayed: true, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // 省略 notificationId 的 attach 记录
+          { action: "detach", displayed: true, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // 省略 notificationId 的 detach 记录
+        ], // 结束记录数组
+      }, // 结束反例 2
+      { // 反例 3：驱动返回的 detach 记录 notificationId 错配（非捕获到的 actual-detach）
+        name: "mismatched-detach-notification-id", // 场景标识
+        records: [ // 驱动返回记录
+          { notificationId: "actual-attach", action: "attach", displayed: true, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // 正确的 actual-attach 记录
+          { notificationId: "wrong-detach-999", action: "detach", displayed: true, clicked: true, navigatedWorkspaceId: fakeWorkspaceId }, // notificationId 错配的 detach 记录
+        ], // 结束记录数组
+      }, // 结束反例 3
+    ]; // 结束 3 个反例场景定义
+
+    for (const scenario of negativeCases) { // 逐一执行反例并断言必须抛 AssertionError（绝不走 BLOCKED）
+      const driverFile = path.join(tempDir, `driver-r3-${scenario.name}.mjs`); // 定义反例驱动文件路径
+      fs.writeFileSync( // 写入当前反例的隔离驱动模块
+        driverFile, // 模块路径
+        [ // 模块源码行
+          "export default {", // 默认导出驱动对象
+          "  async probe() { return true; },", // 探针就绪
+          `  async verifyNotifications() { return { records: ${JSON.stringify(scenario.records)} }; },`, // 返回当前反例驱动记录
+          "};", // 结束导出
+        ].join("\n"), // 拼接模块源码
+      ); // 完成驱动写入
+      const { reasons, block } = makeBlockRecorder(); // 创建独立阻塞记录器
+      await assert.rejects( // 断言同记录强绑定核验必须抛 AssertionError 失败
+        () => verifyDesktopNotificationsWithDriver({ // 调用真实被测辅助函数
+          desktopConnected: true, // 桌面已连接
+          driverPath: driverFile, // 传入反例驱动绝对路径
+          client: {}, // 占位 client
+          page: {}, // 占位 page
+          manifest: {}, // 占位 manifest
+          workspaceId: fakeWorkspaceId, // 目标工作区 ID
+          notifications: capturedNotifications, // 传入带 actual-attach/actual-detach 的捕获帧
+          block, // 注入阻塞回调
+        }), // 结束被测调用
+        (err: Error & { blocked?: boolean }) => err instanceof assert.AssertionError && (err as Error & { blocked?: boolean }).blocked !== true, // 改动原因：兼容 TS 类型收窄后校验非阻塞态（R3 P1-08）；业务背景：确保强绑定反例抛 AssertionError FAIL 而非 BLOCKED；影响范围：tests/tc22-desktop-driver.test.ts
+      ); // 结束失败断言
+      assert.equal(reasons.length, 0, `反例 ${scenario.name} 不得触发 block 降级，必须 FAIL`); // 校验未触发 block
+    } // 结束反例循环
+  } finally { // 统一清理临时夹具目录
+    fs.rmSync(tempDir, { recursive: true, force: true }); // 递归删除临时目录
+  } // 结束 finally
+}); // 结束 R3 同记录强绑定反例测试

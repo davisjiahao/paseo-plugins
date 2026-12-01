@@ -190,30 +190,53 @@ export async function verifyDesktopNotificationsWithDriver({ // 导出 TC22 桌�
     onBlocked("隔离桌面通知驱动未就绪"); // 保持环境阻塞而非伪造 PASS/FAIL
     return null; // 安全终止后续核验
   } // 结束驱动探针就绪判断
-  const result = await driver.verifyNotifications({ client, page, manifest, workspaceId, notifications, expectedActions: ["attach", "detach"] }); // 实调驱动观测桌面展示、点击与实际导航目标
+  const expectedActions = ["attach", "detach"]; // 改动原因：声明 TC22 必验的增删双动作常量（R3 P1-08）；业务背景：统一驱动入参与同记录原子绑定校验；影响范围：verifyDesktopNotificationsWithDriver
+  const result = await driver.verifyNotifications({ client, page, manifest, workspaceId, notifications, expectedActions }); // 实调驱动观测桌面展示、点击与实际导航目标
   assert.ok(Array.isArray(result?.records), "桌面通知驱动 verifyNotifications 必须返回 records 数组"); // 断言返回结构化核验记录数组
   assert.ok(result.records.length >= 2, `桌面通知驱动核验记录不足 2 条，实际 ${result.records.length}`); // 断言至少覆盖增删两条通知
-  for (const expectedAction of ["attach", "detach"]) { // 逐项校验 attach 与 detach 两条通知均真实闭环
-    const matched = result.records.filter((rec) => rec && rec.action === expectedAction); // 筛出当前动作对应的核验记录
-    assert.ok(matched.length >= 1, `桌面通知驱动核验记录缺少 ${expectedAction} 动作`); // 缺失任一动作立即失败（FAIL）
-    for (const rec of matched) { // 对该动作下的每条核验记录执行展示、点击与导航硬断言
-      assert.equal(rec.displayed, true, `${expectedAction} 桌面通知未实际展示（displayed !== true）`); // 断言通知确已在桌面展示
-      assert.equal(rec.clicked, true, `${expectedAction} 桌面通知未完成实际点击（clicked !== true）`); // 断言确已执行通知点击
-      assert.equal(rec.navigatedWorkspaceId, workspaceId, `${expectedAction} 桌面通知点击后导航目标错误：期望 ${workspaceId}，实际 ${String(rec.navigatedWorkspaceId)}`); // 断言点击后实际导航到当前多仓 workspaceId
-    } // 结束单条记录硬断言
-  } // 结束 attach/detach 动作覆盖校验
-  const expectedNotificationIds = Array.isArray(notifications) // 提取传入通知帧中的非空 notificationId 集合
-    ? notifications.map((item) => item?.notificationId).filter((id) => typeof id === "string" && id.trim().length > 0) // 过滤有效字符串 ID
-    : []; // 非数组时退回空集合
-  if (expectedNotificationIds.length > 0) { // 当捕获的通知帧带有 notificationId 时确认驱动核验记录非空且对齐
-    assert.ok(result.records.length > 0, "带有 notificationId 的通知必须产生非空驱动核验记录"); // 断言驱动核验记录不为空
-    const recordedIds = result.records.map((rec) => rec?.notificationId).filter((id) => typeof id === "string" && id.trim().length > 0); // 收集驱动返回记录中的 notificationId
-    if (recordedIds.length > 0) { // 若驱动记录附带 notificationId 则逐条核对覆盖
-      for (const expectedId of expectedNotificationIds) { // 遍历预期通知 ID
-        assert.ok(recordedIds.includes(expectedId), `桌面通知驱动核验记录缺少 notificationId=${expectedId}`); // 断言每条真实通知 ID 均被核验
-      } // 结束预期 ID 核对
-    } // 结束记录 ID 校验
-  } // 结束 notificationId 校验
+  const capturedNotifications = Array.isArray(notifications) ? notifications : []; // 改动原因：规范化捕获通知列表（R3 P1-08）；业务背景：按动作逐条绑定真实捕获通知与驱动返回记录；影响范围：verifyDesktopNotificationsWithDriver
+  const readNotifId = (item) => (typeof item?.notificationId === "string" && item.notificationId.trim().length > 0 ? item.notificationId : ""); // 改动原因：提取非空字符串 notificationId（R3 P1-08）；业务背景：保证仅按显式精确 ID 做强绑定，不允许空串绕过；影响范围：verifyDesktopNotificationsWithDriver
+  const readNotifAction = (item) => (typeof item?.dataAction === "string" && item.dataAction.trim().length > 0 ? item.dataAction.trim() : typeof item?.action === "string" && item.action.trim().length > 0 ? item.action.trim() : ""); // 改动原因：统一读取 dataAction 与 action 字段（R3 P1-08）；业务背景：同时兼容真实观察帧与单测夹具结构；影响范围：verifyDesktopNotificationsWithDriver
+  const assertMatchedRecord = (rec, expectedAction, labelText) => { // 改动原因：封装同记录四重原子硬断言（R3 P1-08）；业务背景：确保同一条记录同时满足动作、展示、点击与导航目标；影响范围：verifyDesktopNotificationsWithDriver
+    assert.equal(rec.action, expectedAction, `${labelText} 桌面通知动作不匹配：期望 ${expectedAction}，实际 ${String(rec.action)}`); // 同一条记录的动作必须精确等于预期动作（拦截 action=unknown 等伪装）
+    assert.equal(rec.displayed, true, `${labelText} 桌面通知未实际展示（displayed !== true）`); // 断言通知确已在桌面展示
+    assert.equal(rec.clicked, true, `${labelText} 桌面通知未完成实际点击（clicked !== true）`); // 断言确已执行通知点击
+    assert.equal(rec.navigatedWorkspaceId, workspaceId, `${labelText} 桌面通知点击后导航目标错误：期望 ${workspaceId}，实际 ${String(rec.navigatedWorkspaceId)}`); // 断言点击后实际导航到当前多仓 workspaceId
+  }; // 结束同记录四重硬断言辅助函数
+  const expectedNotificationIds = []; // 改动原因：收集本轮已强绑定核验的非空 notificationId 列表（R3 P1-08）；业务背景：同步写入取证对象；影响范围：verifyDesktopNotificationsWithDriver
+  for (const expectedAction of expectedActions) { // 逐项将捕获通知与驱动记录做按 ID+动作同记录原子绑定校验
+    const actionNotifs = capturedNotifications.filter((item) => readNotifAction(item) === expectedAction); // 找出当前动作对应的全部捕获通知列表
+    const targets = actionNotifs.length > 0 ? actionNotifs : [{ dataAction: expectedAction }]; // 未传入该动作捕获通知时按 expectedAction 兜底校验
+    for (const expected of targets) { // 对每一条需要核验的捕获通知执行同记录强绑定
+      const expectedId = readNotifId(expected); // 提取当前捕获通知的精确 notificationId
+      if (expectedId) { // 捕获通知含 notificationId 时严禁省略或错配 ID，更禁止拿 unrelated-* 顶替
+        expectedNotificationIds.push(expectedId); // 记入已核验的预期通知 ID 集合
+        const byId = result.records.filter((rec) => rec && rec.notificationId === expectedId); // 在驱动返回记录中按 notificationId 精确查找同一条记录
+        assert.ok(byId.length >= 1, `桌面通知驱动核验记录缺少 notificationId=${expectedId}（动作 ${expectedAction}）`); // 省略或错配 notificationId 必须立即抛 AssertionError 失败
+        for (const rec of byId) { // 若同 ID 出现多条记录，所有匹配记录都必须全量通过四重断言，杜绝重复伪造覆盖
+          assertMatchedRecord(rec, expectedAction, `${expectedAction}(${expectedId})`); // 在同一条 rec 上核验 action/displayed/clicked/navigatedWorkspaceId
+        } // 结束同 ID 全记录校验
+      } else { // 当捕获通知未提供 notificationId 时按 expectedAction 兜底查找记录
+        const byAction = result.records.filter((rec) => rec && rec.action === expectedAction); // 筛出当前动作对应的核验记录
+        assert.ok(byAction.length >= 1, `桌面通知驱动核验记录缺少 ${expectedAction} 动作`); // 缺失任一动作立即失败（FAIL）
+        for (const rec of byAction) { // 对该动作下的每条核验记录执行展示、点击与导航硬断言
+          assertMatchedRecord(rec, expectedAction, expectedAction); // 在同一条 rec 上核验 action/displayed/clicked/navigatedWorkspaceId
+        } // 结束按动作兜底记录硬断言
+      } // 结束单条捕获通知分支
+    } // 结束当前动作下全部捕获通知遍历
+  } // 结束 attach/detach 同记录原子绑定校验
+  for (const extraNotif of capturedNotifications) { // 改动原因：兜底核验未归入 attach/detach 的带 ID 捕获通知（R3 P1-08）；业务背景：确保传入的每条含 notificationId 捕获通知都绝不被遗漏；影响范围：verifyDesktopNotificationsWithDriver
+    const extraId = readNotifId(extraNotif); // 提取捕获通知 ID
+    if (!extraId || expectedNotificationIds.includes(extraId)) continue; // 已在 attach/detach 循环强绑定的 ID 直接跳过
+    expectedNotificationIds.push(extraId); // 补充记入预期通知 ID 集合
+    const byExtraId = result.records.filter((rec) => rec && rec.notificationId === extraId); // 查找同 ID 驱动记录
+    assert.ok(byExtraId.length >= 1, `桌面通知驱动核验记录缺少 notificationId=${extraId}`); // 缺 ID 或错配立即失败
+    for (const rec of byExtraId) { // 校验同 ID 全记录均不得存在展示/点击/目标违规
+      assert.equal(rec.displayed, true, `${extraId} 桌面通知未实际展示（displayed !== true）`); // 校验展示状态
+      assert.equal(rec.clicked, true, `${extraId} 桌面通知未完成实际点击（clicked !== true）`); // 校验点击状态
+      assert.equal(rec.navigatedWorkspaceId, workspaceId, `${extraId} 桌面通知点击后导航目标错误：期望 ${workspaceId}，实际 ${String(rec.navigatedWorkspaceId)}`); // 校验导航目标
+    } // 结束同 ID 记录校验
+  } // 结束兜底带 ID 通知校验
   return { // 返回完整取证对象供调用方落盘到 evidence.desktopNotificationVerification
     driverPath: normalizedDriverPath, // 记录实际加载的驱动绝对路径
     ready: true, // 记录探针就绪状态
