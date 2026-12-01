@@ -18,12 +18,17 @@ import {
   listBranchesRpc,
   listMultiRepoWorkspacesRpc,
   preArchiveCheckRpc,
-  probeGitRepoRpc, // 引入 Git 仓库探测独立 RPC 契约，供前端防抖实时校验路径
+  preDetachCheckRpc, // 改动原因：引入 MRS-001 移除成员前安全预检独立 RPC（CONTRACT-MRS001-03）；业务背景：T1 仅注册 preDetachCheckRpc 不提前注册 T2/T4 契约；影响范围：index.server.ts
+  preUpgradeCheckRpc, // 改动原因：引入 MRS-001 单仓升级前只读权威预检独立 RPC（CONTRACT-MRS001-07）；业务背景：T4-A 注册 multi_repo.pre_upgrade_check；影响范围：index.server.ts
+  probeGitRepoRpc, // 引入 Git 探测独立 RPC 契约，供前端防抖实时校验路径
   registerProjectRpc, // 引入本地 Git 项目注册独立 RPC 契约，供三处入口现场注册项目
   resolveGitProjectsRpc, // 注册服务端 git 归属项目批量解析只读 RPC
+  retryUpgradeHandoffRpc, // 改动原因：引入 MRS-001 升级 Handoff 幂等重试独立 RPC（CONTRACT-MRS001-05）；业务背景：T4-A 注册 multi_repo.retry_upgrade_handoff；影响范围：index.server.ts
   setBaseBranchRpc, // 改动原因：引入 Phase 2 切换对比基准独立 RPC 契约；业务背景：注册 multi_repo.set_base_branch；影响范围：index.server.ts
   setFileReviewedRpc, // 改动原因：引入 Phase 2 文件已阅标记独立 RPC 契约；业务背景：注册 multi_repo.set_file_reviewed；影响范围：index.server.ts
+  upgradeToMultiRepoRpc, // 改动原因：引入 MRS-001 存量单仓升级多仓独立 RPC（CONTRACT-MRS001-05）；业务背景：T4-A 注册 multi_repo.upgrade_to_multi_repo；影响范围：index.server.ts
   watchSummarySubscription,
+  watchTopologySubscription, // 改动原因：引入 MRS-001 全局轻量拓扑变更订阅契约（CONTRACT-MRS001-06）；业务背景：T2 注册零 FS Watcher 实时拓扑推送；影响范围：index.server.ts
 } from "./shared/rpc";
 import {
   DEFAULT_MULTI_REPO_SETTINGS,
@@ -43,7 +48,8 @@ import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
 import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
 import { MultiRepoWatcherRegistry } from "./server/git-watcher";
-import { MultiRepoIndex, defaultMultiRepoIndex } from "./server/multi-repo-index";
+import { redactSecrets } from "./server/handoff-bridge"; // 改动原因：引入统一凭据脱敏纯函数供升级/重试 RPC 边界异常兜底清洗（P1-05 F3）；业务背景：确保任意异常越过 RPC 出口绝不泄露 Bearer/token/api_key/cookie/password 原值；影响范围：index.server.ts
+import { MultiRepoIndex, defaultMultiRepoIndex, subscribeWorkspaceTopologyEvents } from "./server/multi-repo-index"; // 改动原因：引入内存拓扑事件订阅入口供 watchTopologySubscription 消费；业务背景：CONTRACT-MRS001-06 零额外 FS Watcher；影响范围：index.server.ts
 import { hydrateWorkspacePlan } from "./server/plan-hydrator"; // 改动原因：移除未使用的 PlanHydratorPaseoApi 强转导入（QA-P0-01）；业务背景：直接透传真实 paseo 由编译器校验契约；影响范围：index.server.ts
 import { // 引入 MRW-001 服务端项目浏览/探测/注册处理器及 Paseo API 类型
   browseDirectory, // 目录浏览处理函数
@@ -59,8 +65,12 @@ import {
   listBranches,
   listMultiRepoWorkspaces,
   preArchiveCheck,
+  preDetachCheck, // 改动原因：引入移除成员前安全预检服务端处理器；业务背景：接线 multi_repo.pre_detach_check；影响范围：index.server.ts
+  preUpgradeCheck, // 改动原因：引入原生单仓升级前只读权威预检服务端处理器；业务背景：接线 multi_repo.pre_upgrade_check；影响范围：index.server.ts
+  retryUpgradeHandoff, // 改动原因：引入升级 Handoff 幂等重试服务端处理器；业务背景：接线 multi_repo.retry_upgrade_handoff；影响范围：index.server.ts
   setBaseBranch, // 改动原因：引入 Phase 2 切换对比基准元数据处理器；业务背景：接入 multi_repo.set_base_branch；影响范围：index.server.ts
   setFileReviewed, // 改动原因：引入 Phase 2 文件已阅元数据处理器；业务背景：接入 multi_repo.set_file_reviewed；影响范围：index.server.ts
+  upgradeSingleWorkspaceToMultiRepo, // 改动原因：引入原生单仓升级多仓服务端处理器；业务背景：接线 multi_repo.upgrade_to_multi_repo；影响范围：index.server.ts
   type ProvisionerPaseoApi,
 } from "./server/provisioner";
 import { inspectSingleWorkspaceArchive } from "./server/single-workspace-archive"; // 改动原因：引入单仓 / linked worktree 归档只读预检处理器；业务背景：独立文件解耦多仓 provisioner.ts；影响范围：index.server.ts
@@ -138,19 +148,25 @@ export default function contribute(server: PluginServerContext) {
     );
   });
 
-  server.handle(attachRepoRpc, async (input, { paseo }) => {
+  server.handle(attachRepoRpc, async (input, { paseo }) => { // 改动原因：接线支持同源去重与审计日志的 attachRepoRpc；业务背景：CONTRACT-MRS001-02；影响范围：index.server.ts
     const settings = await readLatestSettings();
     return attachRepo(paseo as unknown as ProvisionerPaseoApi, input, {
       baseDir: settings.workspaceBaseDir,
       index: multiRepoIndex,
+      actor: { type: "human" }, // RPC 入口显式标记为人工操作来源
     });
   });
 
-  server.handle(detachRepoRpc, async (input, { paseo }) => {
+  server.handle(preDetachCheckRpc, async (input, { paseo }) => { // 改动原因：注册 MRS-001 移除成员前安全预检 RPC（CONTRACT-MRS001-03）；业务背景：供 UI 预检双维度 Git 安全与活跃会话/终端；影响范围：index.server.ts
+    return preDetachCheck(paseo as unknown as ProvisionerPaseoApi, input); // 执行只读安全预检
+  }); // 结束 preDetachCheckRpc 接线
+
+  server.handle(detachRepoRpc, async (input, { paseo }) => { // 改动原因：接线支持锁内复验/强删别名/终端告警确认与冻结提交序的 detachRepoRpc；业务背景：CONTRACT-MRS001-04；影响范围：index.server.ts
     const settings = await readLatestSettings();
     return detachRepo(paseo as unknown as ProvisionerPaseoApi, input, {
       baseDir: settings.workspaceBaseDir,
       index: multiRepoIndex,
+      actor: { type: "human" }, // RPC 入口显式标记为人工操作来源
     });
   });
 
@@ -165,6 +181,44 @@ export default function contribute(server: PluginServerContext) {
   server.handle(inspectSingleWorkspaceArchiveRpc, async (input, { paseo }) => { // 处理 multi_repo.inspect_single_workspace_archive 请求
     return inspectSingleWorkspaceArchive(paseo, input.workspaceId); // 执行只读 Git 脏状态与活跃会话检查
   }); // 结束 inspectSingleWorkspaceArchiveRpc 接线
+
+  // 改动原因：注册 MRS-001 存量原生单仓升级前只读权威预检 RPC（CONTRACT-MRS001-07）；业务背景：供 T4 升级向导实时读取脏状态/HEAD/建议分支/候选会话；影响范围：index.server.ts
+  server.handle(preUpgradeCheckRpc, async (input, { paseo }) => { // 处理 multi_repo.pre_upgrade_check 请求
+    return preUpgradeCheck(paseo as unknown as ProvisionerPaseoApi, input); // 执行只读权威预检
+  }); // 结束 preUpgradeCheckRpc 接线
+
+  // 改动原因：注册 MRS-001 存量原生单仓升级多仓 RPC 并在 RPC 边界统一脱敏未捕获异常（CONTRACT-MRS001-05 / P1-05 F3）；业务背景：锁内复验并原子新建多仓后在独立容错边界执行 Handoff，且防止任意异常泄露凭据；影响范围：index.server.ts
+  server.handle(upgradeToMultiRepoRpc, async (input, { paseo }) => { // 处理 multi_repo.upgrade_to_multi_repo 请求
+    try { // 在 RPC 边界统一捕获并脱敏异常
+      const settings = await readLatestSettings(); // 读取最新工作区根目录配置
+      return await upgradeSingleWorkspaceToMultiRepo( // 执行原生单仓升级多仓并显式 await 以便 catch 拦截异步拒绝
+        paseo as unknown as ProvisionerPaseoApi, // 透传宿主 paseo 上下文
+        settings, // 透传工作区配置
+        input, // 透传升级参数
+        { // 传入受管目录与多仓内存索引
+          baseDir: settings.workspaceBaseDir, // 受管根目录
+          index: multiRepoIndex, // 同步刷新内存拓扑索引
+        }, // 结束选项
+      ); // 结束调用
+    } catch (err) { // 统一清洗越界 RPC 异常中的敏感凭据
+      const msg = err instanceof Error ? err.message : String(err ?? "升级多仓工作区失败"); // 提取异常文本
+      throw new Error(redactSecrets(msg)); // 脱敏后重新上抛并保留业务错误码前缀
+    } // 结束 RPC 异常脱敏
+  }); // 结束 upgradeToMultiRepoRpc 接线
+
+  // 改动原因：注册 MRS-001 升级 Handoff 幂等重试 RPC 并在 RPC 边界统一脱敏未捕获异常（CONTRACT-MRS001-05 / P1-05 F3）；业务背景：锁内严格核验持久化源绑定并断点续传，同时封堵任意异常凭据泄露；影响范围：index.server.ts
+  server.handle(retryUpgradeHandoffRpc, async (input, { paseo }) => { // 处理 multi_repo.retry_upgrade_handoff 请求
+    try { // 在 RPC 边界统一捕获并脱敏异常
+      const settings = await readLatestSettings(); // 读取最新工作区根目录配置
+      return await retryUpgradeHandoff(paseo as unknown as ProvisionerPaseoApi, input, { // 执行幂等重试并显式 await 以便 catch 拦截异步拒绝
+        baseDir: settings.workspaceBaseDir, // 透传受管目录用于写前所有权校验
+        index: multiRepoIndex, // 同步刷新内存拓扑索引
+      }); // 结束调用
+    } catch (err) { // 统一清洗越界 RPC 异常中的敏感凭据
+      const msg = err instanceof Error ? err.message : String(err ?? "重试升级交接失败"); // 提取异常文本
+      throw new Error(redactSecrets(msg)); // 脱敏后重新上抛并保留 [UPGRADE_SOURCE_MISMATCH] 等错误码前缀
+    } // 结束 RPC 异常脱敏
+  }); // 结束 retryUpgradeHandoffRpc 接线
 
   server.handle(getWorkspaceSummaryRpc, async (input, { paseo }) => {
     return getWorkspaceSummary(paseo as unknown as ProvisionerPaseoApi, input.workspaceId);
@@ -298,11 +352,28 @@ export default function contribute(server: PluginServerContext) {
     }); // 结束重发调用
   }); // 结束 aiResendLeadRpc 接线
 
+  // 改动原因：注册 MRS-001 零 FS Watcher 全局拓扑变更订阅（CONTRACT-MRS001-06 / DEC-MRS001-03）；业务背景：供侧栏顶层单一订阅实时失效多仓查询缓存并在退订时即时释放 listener；影响范围：index.server.ts
+  server.handle(watchTopologySubscription, (_input, context) => { // 同步返回 void 保持订阅长连接直至 signal.abort
+    const unsubscribe = subscribeWorkspaceTopologyEvents((event) => { // 仅订阅进程内 MultiRepoIndex 内存事件，零额外 FS Watcher
+      if (context.signal.aborted) { // 订阅已取消时直接忽略残留事件
+        return; // 终止推送
+      } // 结束取消态判断
+      void context.push(event).catch(() => {}); // 异步推送结构化 TopologyChangedEvent，单次断连异常不污染事件总线
+    }); // 结束内存总线订阅
+    if (context.signal.aborted) { // 注册瞬间已中止时立即清理防止 listener 泄漏
+      unsubscribe(); // 立即释放 listener
+      return; // 结束处理
+    } // 结束即时中止保护
+    context.signal.addEventListener("abort", unsubscribe, { once: true }); // 退订或断开时即时移除 listener 保证零泄漏
+  }); // 结束 watchTopologySubscription 接线
+
   const mcpReadonlyVerifier = createCachedMcpReadonlyVerifier(); // 改动原因：创建进程级带实例配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：生产 plan 模式按实际 MCP Server 配置实时核验工具只读注解，无法证明者默认剥离；影响范围：index.server.ts
-  const removeOpenBeforeHook = registerAgentBridge(server, multiRepoIndex, { // 改动原因：向 agent.open.before 透传最新 AI 设置、实例级 MCP 只读核验器与强制权限能力核验器（CR-P0-01 / CR-P1-07）；业务背景：为生产 plan 模式提供服务端控制的纯只读 MCP 正向来源并严格按可信 (providerId, modeId) 复核强制权限门控；影响范围：index.server.ts
+  const removeOpenBeforeHook = registerAgentBridge(server, multiRepoIndex, { // 改动原因：合并向 agent.open.before 透传 MRA-001 AI 只读核验器/门控核验器与 MRS-001 通知通道/最新配置读取器；业务背景：保证 Planner 只读隔离与 Lead T2/T3 受管操作及桌面通知同时生效；影响范围：index.server.ts
     getAiSettings: () => cachedSettings.ai, // 返回最新缓存的 AI 工作区配置
     verifyMcpServerReadonly: mcpReadonlyVerifier, // 绑定实际宿主 MCP Server 实例的只读能力核验正向来源
     verifyEnforcedPermissionGate: (providerId, modeId) => isVerifiedEnforcedPermissionGateMode(providerId, modeId), // 严格复核 (providerId, modeId) 强制权限拦截能力
+    notifications: server.notifications, // 注入宿主通知通道
+    readLatestSettings, // 注入最新工作区配置读取器
   }); // 结束 agent-bridge 注册
 
   const removeCreateHook = server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {

@@ -37,12 +37,26 @@ export function slugifyTitle(title: string): string {
 }
 
 /**
- * 为待加入的仓库生成唯一子仓别名（大小写不敏感去重，冲突时自动追加 `-2`、`-3`）。
+ * 改动原因：定义与服务端 `provisioner.ts` 对齐的聚合根目录保留文件名小写集合（TC-MRS001-15）。
+ * 业务背景：在大小写不敏感文件系统下防止 1-repo 容器或多仓自动生成的子仓别名覆盖 `.multi-repo.json` 或受管 `AGENTS.md`（方案 C 不占 `claude.md`）。
+ * 影响范围：`suggestUniqueAlias` 与向导 1-repo/多仓默认别名推导。
+ */
+export const RESERVED_ROOT_FILENAMES: ReadonlySet<string> = new Set([ // 导出聚合根保留文件名集合供单测与别名推导复用
+  ".multi-repo.json", // 保留多仓元数据镜像文件名（小写归一化）
+  "agents.md", // 保留受管根引导文件名（小写归一化，大小写不敏感拦截 AGENTS.md）
+]); // 结束保留文件名集合
+
+/**
+ * 为待加入的仓库生成唯一子仓别名（大小写不敏感去重并避让聚合根保留文件名，冲突时自动追加 `-2`、`-3`）。
  */
 export function suggestUniqueAlias(rawName: string, usedAliases: readonly string[]): string {
-  const usedLower = new Set(
-    Array.from(usedAliases, (alias) => alias.trim().toLowerCase()).filter(Boolean),
-  );
+  const usedLower = new Set<string>(RESERVED_ROOT_FILENAMES); // 改动原因：预置保留文件名至避让集；业务背景：确保建议别名绝不命中 .multi-repo.json 或 AGENTS.md；影响范围：suggestUniqueAlias
+  for (const alias of usedAliases) { // 改动原因：合并已有子仓别名（大小写不敏感）；业务背景：保持既有去重语义；影响范围：suggestUniqueAlias
+    const normalized = alias.trim().toLowerCase(); // 规范化已占别名
+    if (normalized) { // 忽略空别名
+      usedLower.add(normalized); // 写入避让集合
+    } // 结束空别名判断
+  } // 结束已有别名合并
 
   const base = toSafeSegment(rawName, "repo");
   if (!usedLower.has(base.toLowerCase())) {

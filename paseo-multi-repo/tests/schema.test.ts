@@ -5,7 +5,9 @@ import path from "node:path";
 import { performance } from "node:perf_hooks"; // 改动原因：引入高精度计时器（CR-P1-10）；业务背景：量化验证 20,000 字符深层嵌套方括号线性时间复杂度；影响范围：tests/schema.test.ts
 import test from "node:test";
 import {
-  AiCancelJobInputSchema, // 改动原因：引入 MRA-001 取消任务入参 Schema（CONTRACT-MRA001-04）；业务背景：校验 T1 共享契约；影响范围：tests/schema.test.ts
+  // 改动原因：双向合并保留 MRA-001 与 MRS-001 共享契约 Schema 导入；业务背景：同时覆盖 AI 规划与服务生命周期契约单测；影响范围：tests/schema.test.ts
+  ActiveBlockingAgentSchema, // 引入 MRS-001 活跃阻断 Agent Schema（TC-MRS001-23/CONTRACT-MRS001-03）
+  AiCancelJobInputSchema, // 引入 MRA-001 取消任务入参 Schema（CONTRACT-MRA001-04）
   AiCancelJobOutputSchema, // 引入取消任务出参 Schema
   AiPlanEventSchema, // 引入规划流事件 Schema（CONTRACT-MRA001-01）
   AiPlanHydrateInputSchema, // 引入水合入参 Schema（CONTRACT-MRA001-02）
@@ -16,6 +18,7 @@ import {
   AiResendLeadInputSchema, // 引入重发 Lead 入参 Schema（CONTRACT-MRA001-05）
   AiResendLeadOutputSchema, // 引入重发 Lead 出参 Schema
   AiWorkspaceSettingsSchema, // 引入 AI 工作区设置 Schema（CONTRACT-MRA001-06）
+  AttachRepoInputSchema, // 引入 MRS-001 扩展后的 AttachRepoInputSchema
   BranchListSchema,
   BatchCommitInputSchema, // 引入 Phase 2 跨仓批量提交入参 Schema（TC-MRP2001-27）
   BatchCommitOutputSchema, // 引入 Phase 2 跨仓批量提交出参 Schema（TC-MRP2001-27）
@@ -24,16 +27,22 @@ import {
   CommitMessageSchema, // 引入 Phase 2 提交说明边界校验 Schema（TC-MRP2001-27）
   CreateRepoSpecSchema, // 改动原因：引入单仓创建规格 Schema；业务背景：校验 branchMode 缺省无 Zod default 兼容旧分流；影响范围：tests/schema.test.ts
   CreateWorkspaceInputSchema,
-  DEFAULT_CLONE_BASE_DIR, // 引入默认克隆根目录常量
+  DEFAULT_CLONE_BASE_DIR, // 引入默认克隆根目录常量（双向保留）
+  DetachRepoInputSchema, // 引入 MRS-001 扩展后的 DetachRepoInputSchema
   FileDiffSchema,
   GitActionErrorCodeSchema, // 引入 Phase 2 受控错误码枚举 Schema（TC-MRP2001-27）
   GitActionInputSchema, // 引入 Phase 2 单仓 Git 写操作入参 Schema（TC-MRP2001-27）
   GitActionOutputSchema, // 引入 Phase 2 单仓 Git 写操作出参 Schema（TC-MRP2001-27）
   ListMultiRepoWorkspacesInputSchema,
   ListMultiRepoWorkspacesOutputSchema,
+  MAX_SERVICE_AUDIT_LOG_ENTRIES, // 改动原因：引入 MRS-001 审计滚动上限常量；业务背景：TC-MRS001-23 校验上限固定为 50；影响范围：tests/schema.test.ts
   MultiRepoMetaSchema,
   MultiRepoSettingsSchema,
   PreArchiveCheckSchema,
+  PreDetachCheckInputSchema, // 改动原因：引入 MRS-001 移除前安全预检入参 Schema；业务背景：CONTRACT-MRS001-03 校验；影响范围：tests/schema.test.ts
+  PreDetachCheckOutputSchema, // 改动原因：引入 MRS-001 移除前安全预检出参 Schema；业务背景：CONTRACT-MRS001-03 校验；影响范围：tests/schema.test.ts
+  PreUpgradeCheckInputSchema, // 改动原因：引入 MRS-001 单仓升级预检入参 Schema；业务背景：CONTRACT-MRS001-07 校验；影响范围：tests/schema.test.ts
+  PreUpgradeCheckOutputSchema, // 改动原因：引入 MRS-001 单仓升级预检出参 Schema；业务背景：CONTRACT-MRS001-07 校验；影响范围：tests/schema.test.ts
   ProbeGitRepoInputSchema, // 引入 Git 探测入参 Schema 校验空白与超长路径拦截
   ProbeGitRepoOutputSchema, // 引入 Git 探测出参 Schema 校验错误码枚举
   RegisterProjectInputSchema, // 引入项目注册入参 Schema 校验 useGitRoot 默认值
@@ -42,16 +51,23 @@ import {
   RepoChangesItemSchema, // 引入单仓变更条目 Schema 校验 6 个 Phase 2 可选字段（TC-MRP2001-27）
   RepoChangesSchema,
   RepositorySetSchema,
-  RequirementContextSchema, // 引入需求上下文 Schema（CONTRACT-MRA001-06）
+  RequirementContextSchema, // 引入需求上下文 Schema（CONTRACT-MRA001-06，双向保留）
+  RetryUpgradeHandoffInputSchema, // 引入 MRS-001 重试 Handoff 入参 Schema
+  RetryUpgradeHandoffOutputSchema, // 引入 MRS-001 重试 Handoff 出参 Schema
   SafeAliasSchema,
   SafeBranchNameSchema,
   SafeRelativeRepoPathSchema, // 引入仓库内相对路径 Schema 校验越界/绝对路径/NUL 拦截（TC-MRP2001-27）
   SafeSlugSchema,
+  ServiceAuditEntrySchema, // 引入 MRS-001 服务增删审计条目 Schema（双向保留）
   ServiceCatalogEntrySchema, // 引入服务目录条目 Schema
   SetBaseBranchInputSchema, // 引入 Phase 2 切换对比基准入参 Schema（TC-MRP2001-27）
   SetBaseBranchOutputSchema, // 引入 Phase 2 切换对比基准出参 Schema（TC-MRP2001-27）
   SetFileReviewedInputSchema, // 引入 Phase 2 文件已阅标记入参 Schema（TC-MRP2001-27）
   SetFileReviewedOutputSchema, // 引入 Phase 2 文件已阅标记出参 Schema（TC-MRP2001-27）
+  TopologyChangedEventSchema, // 引入 MRS-001 结构化拓扑事件 Schema（双向保留）
+  UpgradeToMultiRepoInputSchema, // 引入 MRS-001 原生单仓升级入参 Schema
+  UpgradeToMultiRepoOutputSchema, // 引入 MRS-001 原生单仓升级出参 Schema
+  UpgradedFromHandoffSchema, // 引入 MRS-001 嵌套 Handoff 状态 Schema
   WorkspacePlanSchema, // 引入工作区规划方案 Schema
   WorkspaceSummarySchema,
   detectHasSubstantiveRequirementText, // 改动原因：引入实质正文确定性判定函数（CR-P1-10）；业务背景：直接验证 20,000 字符嵌套方括号无链接目标时的线性耗时与判定语义；影响范围：tests/schema.test.ts
@@ -78,12 +94,18 @@ import {
   listMultiRepoWorkspacesRpc,
   multiRepoContracts,
   preArchiveCheckRpc,
+  preDetachCheckRpc, // 改动原因：引入 MRS-001 移除前安全预检独立 RPC；业务背景：CONTRACT-MRS001-03 与 T1 注册核验；影响范围：tests/schema.test.ts
+  preUpgradeCheckRpc, // 改动原因：引入 MRS-001 原生单仓升级预检独立 RPC；业务背景：CONTRACT-MRS001-07 契约核验；影响范围：tests/schema.test.ts
   probeGitRepoRpc, // 引入 Git 探测独立具名 RPC 契约
   registerProjectRpc, // 引入项目注册独立具名 RPC 契约
+  retryUpgradeHandoffRpc, // 改动原因：引入 MRS-001 重试 Handoff 独立 RPC；业务背景：CONTRACT-MRS001-05 契约核验；影响范围：tests/schema.test.ts
   setBaseBranchRpc, // 引入 Phase 2 独立具名切换对比基准 RPC（TC-MRP2001-27）
   setFileReviewedRpc, // 引入 Phase 2 独立具名文件已阅 RPC（TC-MRP2001-27）
+  upgradeToMultiRepoRpc, // 改动原因：引入 MRS-001 原生单仓升级独立 RPC；业务背景：CONTRACT-MRS001-05 契约核验；影响范围：tests/schema.test.ts
   watchSummarySubscription,
+  watchTopologySubscription, // 改动原因：引入 MRS-001 轻量全局拓扑订阅；业务背景：CONTRACT-MRS001-06 契约核验；影响范围：tests/schema.test.ts
 } from "../shared/rpc";
+import { z } from "zod"; // 改动原因：引入 zod 构造旧版 MultiRepoMetaSchema 对照回滚兼容；业务背景：TC-MRS001-23 验证新数据被旧版安全剥离；影响范围：tests/schema.test.ts
 import {
   expandHomeDir,
   mapWithConcurrency,
@@ -857,3 +879,245 @@ test("TC-MRA001-17/25/36/38: MRA-001 共享契约、5 新独立 RPC、URL 校验
   assert.equal(hasTextOnNestedContent, true, "深层嵌套方括号内含实质正文时仍应正确判定为 true"); // 校验无链接目标时不误吞内部正文
   assert.ok(elapsedTextMs < 100, `深层嵌套方括号含正文应满足线性耗时 < 100ms，实测 ${elapsedTextMs.toFixed(2)}ms`); // 校验含正文路径同样为 O(n)
 }); // 结束 MRA-001 T1 共享契约单测
+// 改动原因：双向合并保留 MRA-001 与 MRS-001 全量契约单测；业务背景：确保 rebase 零用例丢失；影响范围：tests/schema.test.ts
+// 改动原因：新增 TC-MRS001-23 与 TC-MRS001-13 共享契约、向后兼容及 T1 服务端接线单测；业务背景：确保 CONTRACT-MRS001-01..07 全量 Schema 与 5 个独立具名 RPC/Subscription 符合规范、旧版 Meta 无损互通且 index.server.ts 仅注册 T1 范围；影响范围：shared/schema.ts、shared/rpc.ts、index.server.ts
+test("TC-MRS001-23 & TC-MRS001-13: MRS-001 共享契约、Meta v1 新旧兼容、5 独立具名 RPC/Sub 与 T1 服务端接线", () => { // 验证 MRS-001 共享契约与兼容边界
+  assert.equal(MAX_SERVICE_AUDIT_LOG_ENTRIES, 50); // 确认审计日志滚动上限常量精确为 50（CONTRACT-MRS001-01）
+  assert.equal(Object.keys(multiRepoContracts).length, 10); // 确认一期聚合契约仍严格保持 10 项不破坏既有接口（TC-MRS001-13）
+
+  const newContracts = [ // 收集 MRS-001 新增的 5 个独立具名契约
+    preDetachCheckRpc, // 移除前安全预检 RPC
+    preUpgradeCheckRpc, // 原生单仓升级预检 RPC
+    upgradeToMultiRepoRpc, // 原生单仓升级 RPC
+    retryUpgradeHandoffRpc, // 重试升级 Handoff RPC
+    watchTopologySubscription, // 轻量全局拓扑订阅
+  ]; // 结束新契约集合
+  assert.deepEqual( // 严格核对 5 个契约传输名称
+    newContracts.map((item) => item.name), // 提取契约传输名列表
+    [
+      "multi_repo.pre_detach_check", // CONTRACT-MRS001-03
+      "multi_repo.pre_upgrade_check", // CONTRACT-MRS001-07
+      "multi_repo.upgrade_to_multi_repo", // CONTRACT-MRS001-05
+      "multi_repo.retry_upgrade_handoff", // CONTRACT-MRS001-05
+      "multi_repo.watch_topology", // CONTRACT-MRS001-06
+    ],
+  ); // 结束传输名断言
+  for (const contract of newContracts) { // 逐一校验符合 SDK 传输命名正则
+    assert.match(contract.name, /^multi_repo\.[a-z][a-z0-9_]*$/); // 仅允许小写蛇形命名
+  } // 结束命名校验循环
+
+  // 1. TC-MRS001-23：新 Schema 读取旧版 Meta v1（不含 serviceAuditLog / upgradedFrom）无损兼容并自动补齐默认值
+  const legacyRawMeta = { // 模拟旧版持久化在磁盘/宿主上的 MultiRepoMeta v1
+    version: 1 as const, // 固定 version 1
+    kind: "multi-repo" as const, // 固定 multi-repo
+    slug: "legacy-ws", // 工作区目录名
+    rootDir: "/tmp/multi/legacy-ws", // 工作区根路径
+    repos: [ // 既有子仓数组
+      {
+        id: "r-1", // 子仓 ID
+        projectId: "p-1", // 项目 ID
+        alias: "api", // 别名
+        repoRoot: "/repos/api", // 主仓根
+        worktreePath: "/tmp/multi/legacy-ws/api", // worktree 路径
+        baseBranch: "main", // 基准分支
+        branch: "feat/legacy", // 当前分支
+      },
+    ],
+    reviewedHashes: { "r-1:app.txt": "0123456789abcdef" }, // 保留 MRP2-001 既有已阅映射
+  }; // 结束旧版样本构造
+  const parsedLegacy = MultiRepoMetaSchema.parse(legacyRawMeta); // 用新版 Schema 解析旧版样本
+  assert.equal(parsedLegacy.version, 1); // version 保持 1
+  assert.deepEqual(parsedLegacy.serviceAuditLog, []); // 缺省自动补空数组
+  assert.equal(parsedLegacy.upgradedFrom, undefined); // 缺省为 undefined
+  assert.deepEqual(parsedLegacy.reviewedHashes, legacyRawMeta.reviewedHashes); // 既有已阅映射零损失
+
+  // 2. TC-MRS001-23：含新字段的 Meta v1 被模拟旧版 Schema 读取时自动剥离新增键且旧键全等
+  const auditEntry = ServiceAuditEntrySchema.parse({ // 构造合法审计条目
+    id: "aud-1", // 审计条目唯一 ID
+    at: "2026-12-01T00:00:00.000Z", // UTC 时间戳
+    action: "attach", // 操作类型
+    actorType: "agent", // 操作者角色
+    actorAgentId: "lead-1", // 代理 ID
+    repoId: "r-1", // 子仓 ID
+    alias: "api", // 别名
+    repoRoot: "/repos/api", // 主仓根
+    branch: "feat/legacy", // 分支
+    reason: "需要联调 API", // 原因说明
+  }); // 结束审计条目解析
+  const handoffState = UpgradedFromHandoffSchema.parse({ // 构造嵌套 Handoff 持久化状态
+    status: "succeeded", // 终态
+    sourceAgentId: "src-agent-1", // 源会话 ID
+    targetAgentId: "dst-agent-1", // 目标会话 ID
+    idempotencyKey: "upgrade-handoff:ws-2:src-agent-1", // 幂等键
+    messageId: "msg-1", // 投递消息 ID
+    updatedAt: "2026-12-01T00:00:01.000Z", // 更新时间
+  }); // 结束嵌套 Handoff 状态解析
+  const newMeta = MultiRepoMetaSchema.parse({ // 构造含全部新增字段的新版 Meta v1
+    ...legacyRawMeta, // 复用旧键
+    serviceAuditLog: [auditEntry], // 写入审计日志
+    upgradedFrom: { // 写入升级来源与嵌套幂等状态
+      sourceWorkspaceId: "ws-native-1", // 源单仓 ID
+      sourceAgentId: "src-agent-1", // 顶层源会话 ID
+      upgradedAt: "2026-12-01T00:00:00.000Z", // 升级时间
+      handoff: handoffState, // 嵌套 Handoff 状态
+    },
+  }); // 结束新版 Meta 解析
+  const SimulatedOldMetaSchema = z.object({ // 构造与旧版本完全等价的 Meta v1 Schema（不含新增键）
+    version: z.literal(1), // 旧版 version
+    kind: z.literal("multi-repo"), // 旧版 kind
+    slug: SafeSlugSchema, // 旧版 slug
+    rootDir: z.string().min(1), // 旧版 rootDir
+    setId: z.string().min(1).optional(), // 旧版 setId
+    repos: z.array(RepoBindingSchema), // 旧版 repos
+    reviewedHashes: z.record(z.string(), z.string()).default({}), // 旧版 reviewedHashes
+  }); // 结束旧版对照 Schema
+  const strippedByOld = SimulatedOldMetaSchema.parse(newMeta); // 模拟旧版只读解析新版数据
+  assert.deepEqual(strippedByOld, legacyRawMeta); // 断言旧键全等且未知新键被 Zod 默认剥离不报错
+  assert.equal("serviceAuditLog" in strippedByOld, false); // 记录回滚限制：旧版写回会丢失新增审计键
+  assert.equal("upgradedFrom" in strippedByOld, false); // 记录回滚限制：旧版写回会丢失升级溯源键
+
+  // 3. CONTRACT-MRS001-02 / 03 / 04：Attach/Detach/PreDetach 契约边界校验
+  const attachWithReason = AttachRepoInputSchema.parse({ // 校验 AttachRepoInputSchema 接受可选 reason
+    workspaceId: "ws-1", // 工作区 ID
+    repo: { projectId: "p-1", repoRoot: "/repos/api", alias: "api", baseBranch: "main", branch: "feat/x" }, // 子仓配置
+    reason: "  新增服务联调  ", // 带首尾空白由 trim 规范化
+  }); // 结束 attach 入参解析
+  assert.equal(attachWithReason.reason, "新增服务联调"); // 断言 trim 生效
+  assert.equal( // 校验超过 500 字符的 reason 被拒绝
+    AttachRepoInputSchema.safeParse({ ...attachWithReason, reason: "a".repeat(501) }).success,
+    false,
+  ); // 结束超长 reason 断言
+
+  const detachDefaults = DetachRepoInputSchema.parse({ workspaceId: "ws-1", repoId: "r-1" }); // 校验省略可选项时的默认值
+  assert.equal(detachDefaults.force, false); // force 默认 false
+  assert.equal(detachDefaults.acknowledgeTerminalCheckWarning, false); // acknowledgeTerminalCheckWarning 默认 false
+  assert.equal(detachDefaults.confirmAlias, undefined); // confirmAlias 默认 undefined
+  assert.equal( // 校验非法 confirmAlias 被 SafeAliasSchema 拦截
+    DetachRepoInputSchema.safeParse({ workspaceId: "ws-1", repoId: "r-1", force: true, confirmAlias: "../api" }).success,
+    false,
+  ); // 结束非法 confirmAlias 断言
+
+  const activeTurnAgent = ActiveBlockingAgentSchema.parse({ // 校验 active_turn 与 label_alias 枚举
+    agentId: "a-1", // 会话 ID
+    title: "Worker", // 标题
+    status: "active_turn", // idle + activeTurn 边缘态映射
+    matchReason: "label_alias", // 含 legacy multi-repo-alias 映射
+  }); // 结束活跃 Agent 校验
+  assert.equal(activeTurnAgent.status, "active_turn"); // 断言边缘态合法
+  assert.equal(PreDetachCheckInputSchema.parse({ workspaceId: "ws-1", repoId: "r-1" }).repoId, "r-1"); // 校验预检入参
+  const preDetachOut = PreDetachCheckOutputSchema.parse({ // 校验 PreDetachCheckOutputSchema 全字段
+    workspaceId: "ws-1", // 工作区 ID
+    repoId: "r-1", // 子仓 ID
+    alias: "api", // 别名
+    repoCount: 2, // 当前子仓数
+    isLastRepo: false, // 非末仓
+    safety: { // 完整归档安全指标
+      repoId: "r-1", // 子仓 ID
+      alias: "api", // 别名
+      worktreePath: "/tmp/multi/ws-1/api", // worktree 路径
+      branch: "feat/x", // 分支
+      dirtyCount: 0, // 脏文件数
+      untrackedCount: 0, // 未跟踪数
+      unpushedCount: 0, // 未推送数
+      safeToRemove: true, // 归档安全
+    },
+    aheadOfBaseCount: 1, // 独立核验领先 baseBranch 的提交数
+    aheadOfBaseUnknown: false, // baseBranch 可解析
+    detachSafeToRemove: false, // 因领先 baseBranch 故不可安全移除
+    blockingAgents: [], // 无活跃会话阻断
+    blockingTerminals: [], // 无活跃终端阻断
+    rootTerminalsCount: 1, // 聚合根终端仅提示不阻断
+    terminalCheckStatus: "ok", // 终端检测可用
+    terminalCheckVerified: true, // 终端检查已验证
+    canDetachClean: false, // 不可直接干净移除
+    canDetachWithTerminalWarning: false, // 非终端告警分支
+    canForceDetach: true, // 允许走强删逃生舱
+  }); // 结束预检出参解析
+  assert.equal(preDetachOut.detachSafeToRemove, false); // 断言双维度结果
+
+  // 4. CONTRACT-MRS001-05 / 06 / 07：升级、重试与拓扑事件 Schema 校验
+  assert.equal(PreUpgradeCheckInputSchema.parse({ sourceWorkspaceId: "ws-native", slug: "pay-up" }).slug, "pay-up"); // 校验升级预检入参
+  const preUpOut = PreUpgradeCheckOutputSchema.parse({ // 校验升级预检出参
+    isUpgradable: true, // 允许升级
+    sourceWorkspaceId: "ws-native", // 源工作区 ID
+    projectId: "proj-api", // 项目 ID
+    repoRoot: "/repos/api", // 主仓根
+    currentBranch: null, // detached HEAD 返回 null
+    headSha: "a".repeat(40), // 40 位 SHA
+    defaultBranch: "main", // 默认分支
+    isDirty: false, // 工作树干净
+    stagedCount: 0, // 暂存数
+    unstagedCount: 0, // 未暂存数
+    untrackedCount: 0, // 未跟踪数
+    suggestedSourceBranch: "feat/pay-up", // 建议分支
+    candidateAgents: [ // 候选活跃会话列表
+      {
+        agentId: "ag-1", // 会话 ID
+        title: "主会话", // 标题
+        status: "idle", // 状态
+        parentAgentId: null, // 主会话无父 ID
+        updatedAt: "2026-12-01T00:00:00.000Z", // 更新时间
+      },
+    ],
+    defaultSourceAgentId: "ag-1", // 默认选中首项
+  }); // 结束升级预检出参解析
+  assert.equal(preUpOut.currentBranch, null); // 断言 detached HEAD 允许 null
+
+  const upIn = UpgradeToMultiRepoInputSchema.parse({ // 校验升级入参含 40 位 expectedHeadSha 与 handoff 默认值
+    sourceWorkspaceId: "ws-native", // 源工作区 ID
+    title: "升级多仓", // 标题
+    slug: "pay-up", // 目录名
+    sourceBranch: "feat/pay-up", // 源仓新分支
+    expectedHeadSha: "0123456789abcdef0123456789abcdef01234567", // 合法 40 位 hex SHA
+    additionalRepos: [{ projectId: "p-2", repoRoot: "/repos/web", alias: "web", baseBranch: "main", branch: "feat/pay-up" }], // 追加仓
+  }); // 结束升级入参解析
+  assert.equal(upIn.handoff.enabled, true); // 校验 handoff 默认启用
+  assert.equal( // 校验非 40 位 hex 的 expectedHeadSha 被拒绝
+    UpgradeToMultiRepoInputSchema.safeParse({ ...upIn, expectedHeadSha: "not-a-sha" }).success,
+    false,
+  ); // 结束非法 expectedHeadSha 断言
+  assert.equal( // 校验升级出参与重试入出参解析通过
+    UpgradeToMultiRepoOutputSchema.parse({ workspaceId: "ws-2", meta: newMeta, handoff: { status: "skipped" } }).handoff.status,
+    "skipped",
+  ); // 结束升级出参断言
+  assert.equal(
+    RetryUpgradeHandoffInputSchema.parse({ targetWorkspaceId: "ws-2", sourceWorkspaceId: "ws-native", sourceAgentId: "ag-1" }).sourceAgentId,
+    "ag-1",
+  ); // 结束重试入参断言
+  assert.equal(
+    RetryUpgradeHandoffOutputSchema.parse({ targetWorkspaceId: "ws-2", handoff: { status: "failed", error: "[UPGRADE_SOURCE_MISMATCH] mismatch" } }).handoff.status,
+    "failed",
+  ); // 结束重试出参断言
+  assert.equal( // 校验结构化拓扑事件 5 类 action 合法
+    TopologyChangedEventSchema.parse({
+      workspaceId: "ws-2", // 工作区 ID
+      action: "upgraded", // 升级动作
+      repoCount: 2, // 子仓数
+      updatedAt: "2026-12-01T00:00:00.000Z", // 时间戳
+    }).action,
+    "upgraded",
+  ); // 结束拓扑事件校验
+
+  // 5. 校验 index.server.ts 严格按 T1 边界仅注册 preDetachCheckRpc，不提前注册 T2/T4 契约
+  const t1Registered = new Set<string>(); // 捕获服务端已注册契约名
+  const fakeT1Server = { // 构造最小假 PluginServerContext
+    registerSettings() { // 模拟设置注册
+      return {
+        async read() { return { status: "ready" as const, revision: "1", values: {} }; }, // 返回默认设置
+        subscribe() { return () => {}; }, // 返回空退订函数
+      };
+    },
+    handle(contract: { name: string }) { t1Registered.add(contract.name); }, // 记录注册名
+    addHook() { return () => {}; }, // 返回空钩子注销函数
+  }; // 结束假服务端对象
+  const t1Cleanup = contribute(fakeT1Server as unknown as Parameters<typeof contribute>[0]); // 执行服务端接线
+  try { // 确保释放资源
+    assert.ok(t1Registered.has(preDetachCheckRpc.name), "T1 必须注册 multi_repo.pre_detach_check"); // 校验 T1 预检 RPC 已注册
+    assert.equal(t1Registered.has(watchTopologySubscription.name), true, "T2 必须注册 multi_repo.watch_topology 拓扑订阅"); // 改动原因：T2 已完成 watchTopologySubscription 注册；业务背景：TC-MRS001-13 服务端契约注册校验；影响范围：tests/schema.test.ts 阶段性接线断言
+    assert.equal(t1Registered.has(preUpgradeCheckRpc.name), true, "T4 必须注册 multi_repo.pre_upgrade_check"); // 改动原因：T4-A 完成单仓升级只读预检 RPC 服务端接线；业务背景：CONTRACT-MRS001-07 权威预检入口注册校验；影响范围：tests/schema.test.ts 服务端契约注册断言
+    assert.equal(t1Registered.has(upgradeToMultiRepoRpc.name), true, "T4 必须注册 multi_repo.upgrade_to_multi_repo"); // 改动原因：T4-A 完成原生单仓升级多仓 RPC 服务端接线；业务背景：CONTRACT-MRS001-05 升级提交入口注册校验；影响范围：tests/schema.test.ts 服务端契约注册断言
+    assert.equal(t1Registered.has(retryUpgradeHandoffRpc.name), true, "T4 必须注册 multi_repo.retry_upgrade_handoff"); // 改动原因：T4-A 完成升级 Handoff 幂等重试 RPC 服务端接线；业务背景：CONTRACT-MRS001-05 重试入口注册校验；影响范围：tests/schema.test.ts 服务端契约注册断言
+  } finally { // 回收资源
+    t1Cleanup(); // 清理注册的 watcher 与 hooks
+  } // 结束 T1 接线范围校验
+}); // 结束 TC-MRS001-23 & TC-MRS001-13 测试

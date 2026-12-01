@@ -1,20 +1,36 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process"; // 改动原因：引入原生 spawn 用于包装测试并发观测钩子；业务背景：TC-MRS001-10 实测 T1 项目探测并发峰值 <= 4；影响范围：tests/agent-bridge.test.ts
 import fs from "node:fs/promises";
 import http from "node:http"; // 改动原因：引入原生 HTTP 模块启动本地回环 MCP 测试桩（CR-P1-07）；业务背景：端到端验证真实 HTTP Streamable MCP 只读探针与分页工具注解校验；影响范围：tests/agent-bridge.test.ts
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
-import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type { // 改动原因：双向合并 MRA-001 与 MRS-001 插件服务端类型导入；业务背景：兼容只读核验与 T2 工具分发单测；影响范围：tests/agent-bridge.test.ts
+  AgentToolDefinition, // 引入工具定义类型用于 T2 真实分发校验
+  PluginHookAgent,
+  PluginNotifications, // 引入通知接口类型供模拟桌面通知与去重/容错测试
+  PluginServerContext, // 引入服务端插件上下文类型用于测试 index.server.ts 注册 watchTopologySubscription
+  PluginSessionOpenRequest,
+} from "@getpaseo/plugin/server";
+import contribute from "../index.server"; // 导入服务端插件入口以真实测试 watchTopologySubscription 注册与退订
 import {
   createAgentOpenBeforeHandler,
-  createCachedMcpReadonlyVerifier, // 改动原因：引入带配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：验证生产正向来源在 plan 模式下保留纯只读、剥离混合与白名单外 MCP；影响范围：tests/agent-bridge.test.ts
-  evaluateMcpToolsReadonly, // 改动原因：引入 MCP 工具注解纯只读判定函数（CR-P1-07）；业务背景：覆盖无注解/破坏性标记 Fail-Closed 边界；影响范围：tests/agent-bridge.test.ts
-  probeMcpServerReadonlyCapability, // 改动原因：引入真实 HTTP/Stdio MCP 探针函数（CR-P1-07）；业务背景：测试真实进程与 HTTP 探针三对照；影响范围：tests/agent-bridge.test.ts
+  createCachedMcpReadonlyVerifier, // 改动原因：保留带配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：验证生产正向来源在 plan 模式下保留纯只读、剥离混合与白名单外 MCP；影响范围：tests/agent-bridge.test.ts
+  evaluateMcpToolsReadonly, // 改动原因：保留 MCP 工具注解纯只读判定函数（CR-P1-07）；业务背景：覆盖无注解/破坏性标记 Fail-Closed 边界；影响范围：tests/agent-bridge.test.ts
+  probeMcpServerReadonlyCapability, // 改动原因：保留真实 HTTP/Stdio MCP 探针函数（CR-P1-07）；业务背景：测试真实进程与 HTTP 探针三对照；影响范围：tests/agent-bridge.test.ts
+  registerAgentBridge, // 改动原因：保留 registerAgentBridge 一并覆盖完整接线单测；业务背景：TC-MRS001-09/13；影响范围：tests/agent-bridge.test.ts
 } from "../server/agent-bridge";
-import { runGit } from "../server/git-exec";
-import { MultiRepoIndex } from "../server/multi-repo-index";
-import { MultiRepoMetaSchema, type MultiRepoMeta } from "../shared/schema";
+import { configureGitExecForTest, runGit } from "../server/git-exec"; // 改动原因：保留 Git 执行测试钩子以精确观测 T1 并发上限 <=4；业务背景：TC-MRS001-10；影响范围：tests/agent-bridge.test.ts
+import { MultiRepoIndex, emitWorkspaceTopologyChanged } from "../server/multi-repo-index"; // 改动原因：保留拓扑事件发射器以验证 watch_topology 订阅与退订清理；业务背景：TC-MRS001-13；影响范围：tests/agent-bridge.test.ts
+import { writeMetaMirrorFile } from "../server/provisioner"; // 改动原因：保留镜像写入工具构造真实可提交/可卸载多仓工作区夹具；业务背景：TC-MRS001-01/04..07/11/12/24；影响范围：tests/agent-bridge.test.ts
+import { watchTopologySubscription } from "../shared/rpc"; // 改动原因：保留具名拓扑订阅契约以在 contribute 测试中精确匹配注册句柄；业务背景：TC-MRS001-13；影响范围：tests/agent-bridge.test.ts
+import {
+  DEFAULT_MULTI_REPO_SETTINGS, // 改动原因：保留默认设置与拓扑事件类型供 T2 完整单测使用；业务背景：CONTRACT-MRS001-06/T1..T3；影响范围：tests/agent-bridge.test.ts
+  MultiRepoMetaSchema,
+  type MultiRepoMeta,
+  type TopologyChangedEvent,
+} from "../shared/schema";
 
 async function initRepoWithWorktree(baseDir: string, alias: string): Promise<{
   repoRoot: string;
@@ -201,11 +217,14 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
     assert.match(promptJoined, /svc-b/);
 
     const toolNames = res.tools.map((tool) => tool.name);
-    assert.deepEqual(toolNames, [
+    assert.deepEqual(toolNames, [ // 改动原因：T2 对全部容器 Lead 统一注入 3 个服务生命周期工具（DEC-MRS001-02）；业务背景：Lead 工具总数由 4 扩展为 7；影响范围：tests/agent-bridge.test.ts 既有 Lead 断言
       "multi_repo_list",
       "multi_repo_git_status",
       "multi_repo_spawn_service_agent",
       "multi_repo_open_terminal",
+      "multi_repo_list_projects", // 改动原因：新增 T1 项目发现工具；业务背景：CONTRACT-MRS001-T1；影响范围：Lead 工具断言
+      "multi_repo_attach_service", // 改动原因：新增 T2 动态挂载服务工具；业务背景：CONTRACT-MRS001-T2；影响范围：Lead 工具断言
+      "multi_repo_detach_service", // 改动原因：新增 T3 安全移除服务工具；业务背景：CONTRACT-MRS001-T3；影响范围：Lead 工具断言
     ]);
 
     const toolCtx = {
@@ -762,11 +781,14 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
       const leadRes = await hookHandler(makeBaseOpenRequest(reqCase), mockPaseo);
       assert.ok(leadRes);
       assert.equal(leadRes.env.PASEO_MULTI_REPO_ROLE, "lead");
-      assert.deepEqual(leadRes.tools.map((tool) => tool.name), [
+      assert.deepEqual(leadRes.tools.map((tool) => tool.name), [ // 改动原因：对齐 T2 全部容器 Lead 7 工具清单（DEC-MRS001-02）；业务背景：显式 Lead 同样具备服务生命周期 3 工具；影响范围：TC-MSG001-08 回归用例
         "multi_repo_list",
         "multi_repo_git_status",
         "multi_repo_spawn_service_agent",
         "multi_repo_open_terminal",
+        "multi_repo_list_projects", // 改动原因：校验 T1 工具注入；业务背景：CONTRACT-MRS001-T1；影响范围：显式 Lead 断言
+        "multi_repo_attach_service", // 改动原因：校验 T2 工具注入；业务背景：CONTRACT-MRS001-T2；影响范围：显式 Lead 断言
+        "multi_repo_detach_service", // 改动原因：校验 T3 工具注入；业务背景：CONTRACT-MRS001-T3；影响范围：显式 Lead 断言
       ]);
     }
 
@@ -1271,3 +1293,1014 @@ function defaultIndexForPlannerTest(meta: MultiRepoMeta): MultiRepoIndex { // �
   idx.set("ws-multi-1", meta); // 写入多仓工作区元数据
   return idx; // 返回测试索引
 } // 结束 defaultIndexForPlannerTest
+// 改动原因：双向合并保留 defaultIndexForPlannerTest 与 MRS-001 T2 完整测试套件；业务背景：确保 MRA-001 planner 单测与 MRS-001 工具单测共存；影响范围：tests/agent-bridge.test.ts
+// 改动原因：构造真实带 bare origin 的 Git 仓库初始化辅助函数；业务背景：支撑 T2（TC-MRS001-01/04..07/09..13/24）真实 Git worktree 与远端分支测试；影响范围：tests/agent-bridge.test.ts
+async function initGitRepoWithOrigin( // 初始化本地 Git 仓并绑定 bare origin
+  baseDir: string, // 测试临时沙箱目录
+  name: string, // 仓库目录名
+  defaultBranch = "main", // 默认主干分支名
+): Promise<{ repoRoot: string; bareOrigin: string }> { // 返回真实解析后的主仓路径与裸远端路径
+  const bareOrigin = path.join(baseDir, "origins", `${name}.git`); // 裸远端仓库路径
+  const repoRoot = path.join(baseDir, "repos", name); // 本地主仓路径
+  await fs.mkdir(bareOrigin, { recursive: true }); // 创建裸远端目录
+  await fs.mkdir(repoRoot, { recursive: true }); // 创建本地主仓目录
+  await runGit(bareOrigin, ["init", "--bare", "-b", defaultBranch]); // 初始化 bare 仓库
+  await runGit(repoRoot, ["init", "-b", defaultBranch]); // 初始化本地工作仓
+  await runGit(repoRoot, ["config", "user.name", "MRS001 Tester"]); // 设置测试提交用户名
+  await runGit(repoRoot, ["config", "user.email", "mrs001@example.com"]); // 设置测试提交邮箱
+  await fs.writeFile(path.join(repoRoot, "README.md"), `# ${name}\n`, "utf8"); // 写入初始 README 文件
+  await runGit(repoRoot, ["add", "README.md"]); // 暂存初始文件
+  await runGit(repoRoot, ["commit", "-m", `init ${name}`]); // 创建首个提交
+  await runGit(repoRoot, ["remote", "add", "origin", bareOrigin]); // 关联本地 bare 远端
+  await runGit(repoRoot, ["push", "-u", "origin", defaultBranch]); // 推送默认分支并设置跟踪
+  await runGit(repoRoot, ["remote", "set-head", "origin", defaultBranch]); // 设置 origin/HEAD 供默认分支探测
+  return { // 返回规范化实路径避免 macOS /var 与 /private/var 偏差
+    repoRoot: await fs.realpath(repoRoot), // 主仓规范实路径
+    bareOrigin: await fs.realpath(bareOrigin), // 裸远端规范实路径
+  }; // 结束返回
+} // 结束 initGitRepoWithOrigin
+
+// 改动原因：构造贴近真实宿主 Tool 分发器的测试辅助函数（先经 Zod Schema 校验再调 execute）；业务背景：TC-MRS001-12 要求在真实 Tool 入口验证 .strict() 拒收多余字段且 handler 调用为 0；影响范围：tests/agent-bridge.test.ts
+async function dispatchAgentTool( // 模拟 Paseo 宿主 Tool 分发链路
+  tool: AgentToolDefinition, // 待调用的工具定义
+  rawInput: unknown, // 原始未解析输入对象
+  ctx: { agent: PluginHookAgent; paseo: PaseoApi; signal: AbortSignal }, // 工具执行上下文
+): Promise<{ schemaRejected: true; error: string } | { schemaRejected: false; result: Awaited<ReturnType<AgentToolDefinition["execute"]>> }> { // 返回是否被 Schema 拦截或执行结果
+  const parsed = tool.input.safeParse(rawInput); // 先按工具声明的 Zod Schema 严格校验
+  if (!parsed.success) { // Schema 校验失败时直接拒收，不进入 execute handler
+    return { schemaRejected: true, error: parsed.error.message }; // 返回拦截详情
+  } // 结束 Schema 校验判断
+  const result = await tool.execute(parsed.data, ctx); // 校验通过后执行真实 handler
+  return { schemaRejected: false, result }; // 返回执行结果
+} // 结束 dispatchAgentTool
+
+// 改动原因：构造完整可读写多仓测试夹具（含可追踪 reload/agents/terminals/projects/notifications 的受控 Paseo Mock）；业务背景：复用于 TC-MRS001-01/04..07/09..12/24；影响范围：tests/agent-bridge.test.ts
+async function createLifecycleHarness( // 创建 MRS-001 T2 生命周期测试上下文
+  sandbox: string, // 临时沙箱物理路径
+  initialRepos: Array<{ id: string; projectId: string; alias: string; repoRoot: string; baseBranch: string; branch: string }>, // 初始挂载子仓配置
+  registeredProjects: Array<{ id: string; projectKind: string; displayName: string; projectRootPath: string }>, // 当前 Host 已注册项目清单
+) { // 返回夹具与可控状态对象
+  const baseDir = path.join(sandbox, "multi-workspaces"); // 受管多仓根目录
+  const slug = "mrs001-ws"; // 测试工作区 slug
+  const rootDir = path.join(baseDir, slug); // 聚合工作区物理目录
+  await fs.mkdir(rootDir, { recursive: true }); // 创建聚合根目录
+  const realBaseDir = await fs.realpath(baseDir); // 规范化受管根目录
+  const realRootDir = await fs.realpath(rootDir); // 规范化聚合工作区目录
+
+  const repos = []; // 收集真实创建后的 RepoBinding
+  for (const item of initialRepos) { // 逐仓创建真实 Git worktree
+    const wtPath = path.join(realRootDir, item.alias); // 子仓 worktree 路径
+    await runGit(item.repoRoot, ["worktree", "add", "-b", item.branch, wtPath, item.baseBranch]); // 创建真实特性分支 worktree
+    repos.push({ // 组装标准 RepoBinding
+      id: item.id, // 子仓 ID
+      projectId: item.projectId, // 项目 ID
+      alias: item.alias, // 子仓别名
+      repoRoot: item.repoRoot, // 主仓实路径
+      worktreePath: await fs.realpath(wtPath), // 子仓 worktree 实路径
+      baseBranch: item.baseBranch, // 基准分支
+      branch: item.branch, // 当前特性分支
+    }); // 结束绑定追加
+  } // 结束初始 worktree 构建
+
+  const workspaceId = "ws-mrs001-1"; // 测试多仓工作区 ID
+  let currentMeta: MultiRepoMeta = MultiRepoMetaSchema.parse({ // 构造权威初始 MultiRepoMeta
+    version: 1, // Schema 版本
+    kind: "multi-repo", // 多仓标识
+    slug, // 工作区 slug
+    rootDir: realRootDir, // 聚合根实路径
+    repos, // 初始子仓数组
+  }); // 结束初始 Meta 解析
+  await writeMetaMirrorFile(realRootDir, currentMeta); // 落盘磁盘镜像 .multi-repo.json
+
+  const index = new MultiRepoIndex(); // 隔离测试用进程内多仓索引
+  index.set(workspaceId, currentMeta); // 写入初始索引缓存
+
+  let reloadCount = 0; // 记录任何非法 reload() 调用次数（必须恒为 0）
+  let agentsPages: Array<{ entries: Array<Record<string, unknown>>; nextCursor?: string | null; fail?: Error }> = [ // 默认空活跃会话列表
+    { entries: [], nextCursor: null }, // 单页空结果
+  ]; // 结束默认会话页配置
+  let terminalsMode: "ok" | "unsupported" | "error" = "ok"; // 控制 terminals.list 模拟行为
+  let terminalsEntries: Array<{ id: string; name?: string; cwd?: string }> = []; // 模拟活跃终端列表
+  const notificationsSent: Array<Record<string, unknown>> = []; // 记录全部发送通知载荷
+  const seenNotificationKeys = new Set<string>(); // 模拟 60s 窗口内按 key 去重集合
+  let failNotificationError: Error | null = null; // 注入通知发送失败错误
+
+  const notifications: PluginNotifications = { // 模拟 server.notifications
+    async send(input) { // 捕获并校验每次通知发送
+      if (failNotificationError) { // 若注入失败错误则抛错验证非致命容错
+        throw failNotificationError; // 抛出模拟发送异常
+      } // 结束故障注入分支
+      notificationsSent.push(input as unknown as Record<string, unknown>); // 记录发送载荷
+      if (input.key && seenNotificationKeys.has(input.key)) { // 模拟 60s 同 key 去重
+        return { status: "deduplicated" as const }; // 返回去重结果
+      } // 结束去重检查
+      if (input.key) { // 记录已发送 key
+        seenNotificationKeys.add(input.key); // 写入去重集合
+      } // 结束 key 登记
+      return { status: "sent" as const, notificationId: `ntf-${notificationsSent.length}` }; // 返回发送成功结果
+    }, // 结束 send 实现
+  }; // 结束 notifications Mock
+
+  const mockPaseo = { // 组装满足 ProvisionerPaseoApi 与 PaseoApi 的测试 Mock
+    workspaces: { // 工作区句柄子接口
+      ref(id: string) { // 按 ID 返回工作区句柄
+        if (id === workspaceId) { // 命中测试多仓工作区
+          return { // 返回可变权威元数据句柄
+            id, // 工作区 ID
+            directory: realRootDir, // 宿主目录指向聚合根
+            get metadata() { // 动态读取最新 metadata
+              return { multiRepo: currentMeta }; // 返回当前权威 Meta
+            }, // 结束 getter
+            async refresh() { // 模拟宿主 refresh
+              return { id, directory: realRootDir, metadata: { multiRepo: currentMeta } }; // 返回最新快照
+            }, // 结束 refresh
+            async setMetadata(next: Record<string, unknown>) { // 模拟宿主 setMetadata 持久化
+              currentMeta = MultiRepoMetaSchema.parse(next.multiRepo); // 校验并更新权威 Meta
+            }, // 结束 setMetadata
+          }; // 结束句柄对象
+        } // 结束多仓分支
+        return { // 其他工作区（如原生单仓）返回空多仓元数据
+          id, // 工作区 ID
+          directory: registeredProjects[0]?.projectRootPath ?? sandbox, // 原生目录
+          metadata: {}, // 无 multiRepo 元数据
+          async refresh() { // 模拟原生工作区刷新
+            return { id, directory: registeredProjects[0]?.projectRootPath ?? sandbox, metadata: {} }; // 返回原生快照
+          }, // 结束 refresh
+        }; // 结束原生句柄
+      }, // 结束 ref
+    }, // 结束 workspaces
+    projects: { // 项目列表子接口
+      async list() { // 返回当前 Host 已注册项目清单
+        return { entries: registeredProjects }; // 返回全部已注册项（含 git 与非 git）
+      }, // 结束 list
+    }, // 结束 projects
+    agents: { // 会话查询与引用子接口
+      async list(opts?: { page?: { cursor?: string } }) { // 支持分页与故障注入的 agents.list
+        const pageIndex = opts?.page?.cursor ? Number(opts.page.cursor.replace("p", "")) - 1 : 0; // 解析页码游标
+        const page = agentsPages[pageIndex] ?? { entries: [], nextCursor: null }; // 取目标页数据
+        if (page.fail) { // 模拟翻页异常
+          throw page.fail; // 抛出异常验证 fail-closed
+        } // 结束异常注入
+        return { // 返回标准分页结构
+          entries: page.entries, // 本页会话列表
+          pageInfo: { // 分页元数据
+            hasMore: Boolean(page.nextCursor), // 是否有下一页
+            nextCursor: page.nextCursor ?? null, // 下一页游标
+          }, // 结束 pageInfo
+        }; // 结束返回
+      }, // 结束 list
+      ref(agentId: string) { // 会话句柄引用（附带 reload 哨兵）
+        return { // 返回受控句柄
+          id: agentId, // 会话 ID
+          async reload() { // 严禁调用的 reload 哨兵方法
+            reloadCount += 1; // 递增非法调用计数
+            throw new Error("严禁在服务增删链路调用 reload()"); // 主动暴露违规
+          }, // 结束 reload 哨兵
+          async refresh() { // 常规只读刷新
+            return { agent: { id: agentId, provider: "agy", model: "gemini-4-neon" } }; // 返回模型快照
+          }, // 结束 refresh
+        }; // 结束句柄
+      }, // 结束 ref
+    }, // 结束 agents
+    terminals: { // 终端列表子接口
+      async list(_opts: { workspaceId: string }) { // 按模式返回活跃终端或异常
+        if (terminalsMode === "unsupported") { // 模拟低版本宿主缺失 workspaceTerminals 能力
+          throw new Error("Host feature workspaceTerminals is not supported"); // 抛出能力不支持异常
+        } // 结束 unsupported 分支
+        if (terminalsMode === "error") { // 模拟终端查询一般异常
+          throw new Error("terminal rpc timeout"); // 抛出一般异常
+        } // 结束 error 分支
+        return terminalsEntries; // 正常返回当前终端列表
+      }, // 结束 list
+    }, // 结束 terminals
+  } as unknown as PaseoApi; // 转换为 PaseoApi 类型
+
+  const readLatestSettings = async () => ({ // 提供最新工作区根目录设置读取器
+    ...DEFAULT_MULTI_REPO_SETTINGS, // 继承默认配置
+    workspaceBaseDir: realBaseDir, // 指向测试沙箱受管根目录
+  }); // 结束 readLatestSettings
+
+  const hookHandler = createAgentOpenBeforeHandler(index, undefined, { // 构造注入通知与设置的 agent.open.before 处理器
+    notifications, // 注入模拟通知通道
+    readLatestSettings, // 注入受管根目录读取器
+  }); // 结束 handler 创建
+
+  const leadAgent: PluginHookAgent = { // 构造位于聚合根的 Lead 会话上下文
+    id: "agent-lead-1", // Lead ID
+    workspaceId, // 绑定当前多仓工作区
+    parentAgentId: null, // 无父会话
+    provider: "agy", // 模型提供方
+    cwd: realRootDir, // 进程位于聚合根目录
+    title: "Lead", // 标题
+    background: false, // 前台交互会话
+    metadata: {}, // 默认无 worker 标记
+  }; // 结束 leadAgent 定义
+
+  return { // 返回完整测试夹具操作句柄
+    workspaceId, // 工作区 ID
+    baseDir: realBaseDir, // 受管多仓根目录
+    rootDir: realRootDir, // 聚合工作区目录
+    index, // 内存索引实例
+    mockPaseo, // 受控 Paseo API
+    hookHandler, // agent.open.before 处理器
+    leadAgent, // Lead 上下文
+    notifications, // 通知通道对象
+    notificationsSent, // 已发送通知记录
+    getMeta: () => currentMeta, // 读取最新权威 Meta
+    getReloadCount: () => reloadCount, // 读取 reload 调用计数
+    setAgentsPages: (pages: typeof agentsPages) => { // 注入活跃会话分页响应
+      agentsPages = pages; // 更新会话页
+    }, // 结束 setter
+    setTerminalsState: (mode: typeof terminalsMode, entries: typeof terminalsEntries = []) => { // 注入终端检查状态与列表
+      terminalsMode = mode; // 更新终端检查模式
+      terminalsEntries = entries; // 更新终端列表
+    }, // 结束 setter
+    setFailNotification: (err: Error | null) => { // 注入或清除通知发送异常
+      failNotificationError = err; // 更新异常对象
+    }, // 结束 setter
+  }; // 结束返回
+} // 结束 createLifecycleHarness
+
+// 改动原因：新增 MRS-001 T2 权限边界单测（TC-MRS001-09）；业务背景：验证 1-repo/多仓 Lead 统一注入 3 工具、Worker 剥离历史配置工具+dispatch 兜底拒绝、原生单仓零注入；影响范围：server/agent-bridge.ts
+test("TC-MRS001-09: 1-repo/多仓 Lead 统一注入 3 工具，Worker 剥离历史配置与 dispatch 拒绝，原生单仓零注入", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-t09-")); // 创建隔离临时目录
+  const realSandbox = await fs.realpath(sandbox); // 解析真实路径
+  t.after(async () => { // 用例结束自动清理临时沙箱
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 递归删除临时目录
+  }); // 结束清理钩子
+
+  const apiRepo = await initGitRepoWithOrigin(realSandbox, "api"); // 初始化真实 api 仓
+  const harness = await createLifecycleHarness( // 构造 1-repo 容器工作区夹具
+    realSandbox, // 沙箱目录
+    [{ id: "repo-api", projectId: "p-api", alias: "api", repoRoot: apiRepo.repoRoot, baseBranch: "main", branch: "feat/pay" }], // 仅含 1 个成员仓
+    [{ id: "p-api", projectKind: "git", displayName: "api", projectRootPath: apiRepo.repoRoot }], // 注册 api 项目
+  ); // 结束夹具创建
+
+  // 1. 验证 1-repo 容器 Lead 同样统一注入全部 7 工具（含 T1–T3），且提示词声明以实时 multi_repo_list 为准
+  const lead1RepoRes = await harness.hookHandler( // 触发 1-repo Lead 打开钩子
+    makeBaseOpenRequest({ workspaceId: harness.workspaceId, cwd: harness.rootDir }), // 聚合根 Lead 请求
+    harness.mockPaseo, // 注入受控 Paseo API
+  ); // 结束钩子调用
+  assert.ok(lead1RepoRes); // 断言 1-repo Lead 命中注入
+  assert.deepEqual(lead1RepoRes.tools.map((item) => item.name), [ // 断言 1-repo Lead 获得完整 7 工具
+    "multi_repo_list",
+    "multi_repo_git_status",
+    "multi_repo_spawn_service_agent",
+    "multi_repo_open_terminal",
+    "multi_repo_list_projects",
+    "multi_repo_attach_service",
+    "multi_repo_detach_service",
+  ]); // 结束工具列表断言
+  const leadPrompt = (lead1RepoRes.appendSystemPrompt ?? []).join("\n"); // 拼接 Lead 提示词
+  assert.match(leadPrompt, /multi_repo_list/); // 断言提示词指引以实时 multi_repo_list 为准
+  assert.match(leadPrompt, /multi_repo_attach_service/); // 断言提示词涵盖动态新增服务工具
+  assert.match(leadPrompt, /multi_repo_detach_service/); // 断言提示词涵盖安全移除服务工具
+
+  // 2. 验证历史配置预载了 3 个新工具的 Worker 打开时被彻底剥离，仅保留只读 multi_repo_list
+  const preloadedTools = lead1RepoRes.tools.filter((item) => // 从 Lead 工具中取出 3 个新工具模拟历史配置预载
+    ["multi_repo_list_projects", "multi_repo_attach_service", "multi_repo_detach_service"].includes(item.name), // 仅选 3 新工具
+  ); // 结束预载工具筛选
+  const workerRes = await harness.hookHandler( // 触发 Worker 打开钩子
+    makeBaseOpenRequest({ // 构造携带历史预载工具的 Worker 请求
+      agentId: "agent-worker-1", // Worker ID
+      workspaceId: harness.workspaceId, // 当前工作区 ID
+      cwd: harness.rootDir, // 模拟宿主 cwd 覆写回聚合根
+      metadata: { multiRepoRole: "service-worker", multiRepoRepoAlias: "api" }, // 显式 Worker 标记
+      tools: preloadedTools, // 预载 3 个新工具模拟历史残留配置
+    }), // 结束请求构造
+    harness.mockPaseo, // 注入受控 Paseo API
+  ); // 结束钩子调用
+  assert.ok(workerRes); // 断言 Worker 命中剥离重写
+  assert.deepEqual(workerRes.tools.map((item) => item.name), ["multi_repo_list"]); // 断言 3 个新工具被彻底剥离仅剩 multi_repo_list
+
+  // 3. 验证 Worker 绕过剥离直接走 Tool dispatch 调用 3 新工具一律拒绝且零副作用
+  const workerAgent: PluginHookAgent = { // 构造 Worker 运行时上下文
+    id: "agent-worker-1", // Worker ID
+    workspaceId: harness.workspaceId, // 工作区 ID
+    parentAgentId: harness.leadAgent.id, // 父会话为 Lead
+    provider: "agy", // 模型提供方
+    cwd: harness.getMeta().repos[0]!.worktreePath, // 位于子仓工作树目录
+    title: "[api] Worker", // 标题
+    background: false, // 前台会话
+    metadata: { multiRepoRole: "service-worker", multiRepoRepoAlias: "api" }, // 显式 Worker 元数据
+  }; // 结束 Worker 上下文
+  const workerToolCtx = { agent: workerAgent, paseo: harness.mockPaseo, signal: new AbortController().signal }; // 组装 Worker 工具调用上下文
+  const listProjTool = lead1RepoRes.tools.find((item) => item.name === "multi_repo_list_projects")!; // 获取 T1 工具
+  const attachTool = lead1RepoRes.tools.find((item) => item.name === "multi_repo_attach_service")!; // 获取 T2 工具
+  const detachTool = lead1RepoRes.tools.find((item) => item.name === "multi_repo_detach_service")!; // 获取 T3 工具
+
+  const d1 = await dispatchAgentTool(listProjTool, {}, workerToolCtx); // Worker 直调 T1
+  assert.equal(d1.schemaRejected, false); // Schema 通过后由角色门禁拒绝
+  assert.equal(d1.result.isError, true); // 断言拒绝
+  const d2 = await dispatchAgentTool(attachTool, { projectId: "p-api", reason: "worker try" }, workerToolCtx); // Worker 直调 T2
+  assert.equal(d2.schemaRejected, false); // Schema 通过后由角色门禁拒绝
+  assert.equal(d2.result.isError, true); // 断言拒绝
+  const d3 = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "worker try" }, workerToolCtx); // Worker 直调 T3
+  assert.equal(d3.schemaRejected, false); // Schema 通过后由角色门禁拒绝
+  assert.equal(d3.result.isError, true); // 断言拒绝
+  assert.equal(harness.getMeta().repos.length, 1); // 断言拓扑零副作用
+  assert.equal(harness.notificationsSent.length, 0); // 断言拒绝调用零通知
+
+  // 4. 验证原生单仓工作区零注入（返回 undefined）
+  const nativeRes = await harness.hookHandler( // 触发原生单仓请求
+    makeBaseOpenRequest({ workspaceId: "ws-native-single", cwd: apiRepo.repoRoot }), // 非多仓工作区
+    harness.mockPaseo, // 注入受控 Paseo API
+  ); // 结束钩子调用
+  assert.equal(nativeRes, undefined); // 断言原生单仓零干扰
+}); // 结束 TC-MRS001-09
+
+// 改动原因：新增 MRS-001 T1 项目发现工具单测（TC-MRS001-10）；业务背景：验证仅列 git 项目、并发上限 <=4、主仓/软链/linked worktree 同源 alreadyAttached 与 includeBranches；影响范围：server/agent-bridge.ts
+test("TC-MRS001-10: multi_repo_list_projects 仅列 git 项目、并发 <= 4、同源实路径/软链/linked worktree 标注与可选分支", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-t10-")); // 创建隔离沙箱
+  const realSandbox = await fs.realpath(sandbox); // 解析沙箱实路径
+  t.after(async () => { // 测试后恢复钩子并清理目录
+    configureGitExecForTest(); // 恢复 git-exec 测试钩子至默认实现
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 清理临时目录
+  }); // 结束清理钩子
+
+  const apiRepo = await initGitRepoWithOrigin(realSandbox, "api", "main"); // 创建 api 仓（已挂载）
+  const billingRepo = await initGitRepoWithOrigin(realSandbox, "billing", "develop"); // 创建 billing 仓（默认分支 develop）
+  const extraRepos = await Promise.all( // 创建 4 个额外 git 仓使总数 >= 6 以真实压测并发上限 <= 4
+    ["svc-1", "svc-2", "svc-3", "svc-4"].map((name) => initGitRepoWithOrigin(realSandbox, name, "main")), // 初始化 4 个测试仓
+  ); // 结束额外仓创建
+  const apiSymlink = path.join(realSandbox, "api-link"); // 创建指向 api 的软链路径
+  await fs.symlink(apiRepo.repoRoot, apiSymlink); // 建立软链目录
+  const apiLinkedWt = path.join(realSandbox, "api-linked"); // 创建 api 的独立 linked worktree
+  await runGit(apiRepo.repoRoot, ["worktree", "add", "-b", "feat/linked-probe", apiLinkedWt, "main"]); // 挂载独立 linked worktree
+  const nonGitDir = path.join(realSandbox, "plain-dir"); // 创建非 Git 普通目录
+  await fs.mkdir(nonGitDir, { recursive: true }); // 创建普通目录
+
+  const harness = await createLifecycleHarness( // 构造含 1 仓 api 与 8 个注册项目的夹具
+    realSandbox, // 沙箱目录
+    [{ id: "repo-api", projectId: "p-api", alias: "api", repoRoot: apiRepo.repoRoot, baseBranch: "main", branch: "feat/pay" }], // 已挂载 api
+    [ // 注册项目包含主仓、软链、linked worktree、billing、4 个额外仓与 1 个非 Git 目录
+      { id: "p-api", projectKind: "git", displayName: "api", projectRootPath: apiRepo.repoRoot },
+      { id: "p-api-link", projectKind: "git", displayName: "api-link", projectRootPath: apiSymlink },
+      { id: "p-api-linked", projectKind: "git", displayName: "api-linked", projectRootPath: await fs.realpath(apiLinkedWt) },
+      { id: "p-billing", projectKind: "git", displayName: "billing", projectRootPath: billingRepo.repoRoot },
+      { id: "p-dir", projectKind: "directory", displayName: "plain-dir", projectRootPath: nonGitDir },
+      ...extraRepos.map((repo, idx) => ({ // 注册 4 个额外仓保证并发探测数量 > 4
+        id: `p-extra-${idx + 1}`, // 项目 ID
+        projectKind: "git", // Git 项目类型
+        displayName: `svc-${idx + 1}`, // 展示名
+        projectRootPath: repo.repoRoot, // 主仓路径
+      })), // 结束额外项目映射
+    ], // 结束项目列表
+  ); // 结束夹具构造
+
+  const leadRes = await harness.hookHandler(makeBaseOpenRequest({ workspaceId: harness.workspaceId, cwd: harness.rootDir }), harness.mockPaseo); // 获取 Lead 工具集
+  assert.ok(leadRes); // 断言注入成功
+  const listProjectsTool = leadRes.tools.find((item) => item.name === "multi_repo_list_projects")!; // 取出 T1 工具
+  const toolCtx = { agent: harness.leadAgent, paseo: harness.mockPaseo, signal: new AbortController().signal }; // 组装 Lead 上下文
+
+  // 通过 git-exec spawnFn 测试钩子观测默认分支探测时的真实 Git 并发峰值（<= 4）
+  let inFlightGit = 0; // 当前在飞 git 子进程计数
+  let maxConcurrentGit = 0; // 观测到的最大并发子进程峰值
+  configureGitExecForTest({ // 包装原生 spawn 统计真实并发峰值
+    spawnFn: ((command: string, args?: readonly string[], options?: Record<string, unknown>) => { // 拦截 git 子进程启动
+      inFlightGit += 1; // 递增在飞并发计数
+      if (inFlightGit > maxConcurrentGit) { // 更新峰值
+        maxConcurrentGit = inFlightGit; // 记录观测峰值
+      } // 结束峰值更新
+      const child = spawn(command, args ?? [], options as Parameters<typeof spawn>[2]); // 派生真实 git 子进程
+      child.once("close", () => { // 子进程关闭时递减计数
+        inFlightGit -= 1; // 释放并发槽位
+      }); // 结束关闭监听
+      return child; // 返回真实子进程句柄
+    }) as typeof spawn, // 结束 spawnFn 包装
+  }); // 结束测试钩子配置
+
+  const defaultOut = await dispatchAgentTool(listProjectsTool, {}, toolCtx); // 1. 默认 includeBranches=false 调用
+  assert.equal(defaultOut.schemaRejected, false); // 断言 Schema 通过
+  assert.equal(defaultOut.result.isError, undefined); // 断言成功返回
+  assert.ok(maxConcurrentGit >= 1 && maxConcurrentGit <= 4, `T1 探测并发峰值必须 <= 4，实测为 ${maxConcurrentGit}`); // 断言真实并发峰值严格 <= 4
+
+  const defaultProjects = (defaultOut.result.structuredContent as { projects: Array<Record<string, unknown>> }).projects; // 提取结构化项目数组
+  assert.equal(defaultProjects.some((p) => p.projectId === "p-dir"), false); // 断言非 Git 项目已过滤
+  const byId = new Map(defaultProjects.map((p) => [String(p.projectId), p])); // 建立按 ID 索引映射
+  assert.equal(byId.get("p-api")?.alreadyAttached, true); // 断言主仓标记已挂载
+  assert.equal(byId.get("p-api")?.attachedAlias, "api"); // 断言主仓返回已挂别名
+  assert.equal(byId.get("p-api-link")?.alreadyAttached, true); // 断言软链同源标记已挂载
+  assert.equal(byId.get("p-api-link")?.attachedAlias, "api"); // 断言软链返回已挂别名
+  assert.equal(byId.get("p-api-linked")?.alreadyAttached, true); // 断言 linked worktree 同源标记已挂载
+  assert.equal(byId.get("p-api-linked")?.attachedAlias, "api"); // 断言 linked worktree 返回已挂别名
+  assert.equal(byId.get("p-billing")?.alreadyAttached, false); // 断言未挂载 billing 标记 false
+  assert.equal(byId.get("p-billing")?.defaultBranch, "develop"); // 断言准确探测 billing 默认分支 develop
+  assert.equal("localBranches" in (byId.get("p-billing") ?? {}), false); // 断言默认不包含 localBranches
+
+  configureGitExecForTest(); // 关闭测试钩子恢复原生 spawn
+  const withBranchesOut = await dispatchAgentTool(listProjectsTool, { includeBranches: true }, toolCtx); // 2. includeBranches=true 调用
+  assert.equal(withBranchesOut.schemaRejected, false); // 断言 Schema 通过
+  assert.equal(withBranchesOut.result.isError, undefined); // 断言执行成功
+  const branchProjects = (withBranchesOut.result.structuredContent as { projects: Array<Record<string, unknown>> }).projects; // 提取含分支项目列表
+  const billingWithBranches = branchProjects.find((p) => p.projectId === "p-billing"); // 查找 billing 项
+  assert.ok(Array.isArray(billingWithBranches?.localBranches)); // 断言包含本地分支数组
+  assert.ok((billingWithBranches?.localBranches as string[]).includes("develop")); // 断言本地分支含 develop
+  assert.ok(Array.isArray(billingWithBranches?.remoteBranches)); // 断言包含远端分支数组
+  assert.ok((billingWithBranches?.remoteBranches as string[]).includes("origin/develop")); // 断言远端分支含 origin/develop
+}); // 结束 TC-MRS001-10
+
+// 改动原因：新增 MRS-001 T2 Agent 挂载服务单测（TC-MRS001-01/11）；业务背景：验证项目白名单、reason 约束、受保护主干拦截、分支对齐与冲突后缀、同源去重、索引/事件/通知与 reload=0；影响范围：server/agent-bridge.ts
+test("TC-MRS001-01/11: multi_repo_attach_service 白名单/主干/同源拦截、分支对齐补后缀、审计通知与 reload=0", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-t11-")); // 创建隔离沙箱
+  const realSandbox = await fs.realpath(sandbox); // 解析真实沙箱路径
+  t.after(async () => { // 用例结束自动清理
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 删除临时沙箱
+  }); // 结束清理钩子
+
+  const apiRepo = await initGitRepoWithOrigin(realSandbox, "api", "main"); // 初始化 api 仓
+  const billingRepo = await initGitRepoWithOrigin(realSandbox, "billing", "develop"); // 初始化 billing 仓（默认分支 develop）
+  await runGit(billingRepo.repoRoot, ["branch", "feat/pay"]); // 在 billing 预建与工作区同名的 feat/pay 分支以测试自动补后缀 -2
+  const apiSymlink = path.join(realSandbox, "api-link"); // 建立 api 软链
+  await fs.symlink(apiRepo.repoRoot, apiSymlink); // 写入软链
+  const apiLinkedWt = path.join(realSandbox, "api-linked"); // 建立 api linked worktree
+  await runGit(apiRepo.repoRoot, ["worktree", "add", "-b", "feat/linked-a", apiLinkedWt, "main"]); // 创建 linked worktree
+  const nonGitDir = path.join(realSandbox, "plain-dir"); // 创建非 Git 目录
+  await fs.mkdir(nonGitDir, { recursive: true }); // 创建普通目录
+
+  const harness = await createLifecycleHarness( // 构造初始 1-repo 容器夹具
+    realSandbox, // 沙箱路径
+    [{ id: "repo-api", projectId: "p-api", alias: "api", repoRoot: apiRepo.repoRoot, baseBranch: "main", branch: "feat/pay" }], // 初始挂载 api（分支 feat/pay）
+    [ // 注册当前 Host 项目
+      { id: "p-api", projectKind: "git", displayName: "api", projectRootPath: apiRepo.repoRoot },
+      { id: "p-api-link", projectKind: "git", displayName: "api-link", projectRootPath: apiSymlink },
+      { id: "p-api-linked", projectKind: "git", displayName: "api-linked", projectRootPath: await fs.realpath(apiLinkedWt) },
+      { id: "p-billing", projectKind: "git", displayName: "billing", projectRootPath: billingRepo.repoRoot },
+      { id: "p-dir", projectKind: "directory", displayName: "plain-dir", projectRootPath: nonGitDir },
+    ], // 结束项目列表
+  ); // 结束夹具构造
+
+  const leadRes = await harness.hookHandler(makeBaseOpenRequest({ workspaceId: harness.workspaceId, cwd: harness.rootDir }), harness.mockPaseo); // 获取 Lead 工具集
+  assert.ok(leadRes); // 断言注入成功
+  const attachTool = leadRes.tools.find((item) => item.name === "multi_repo_attach_service")!; // 获取 T2 工具
+  const toolCtx = { agent: harness.leadAgent, paseo: harness.mockPaseo, signal: new AbortController().signal }; // 组装 Lead 上下文
+
+  // 1. 拒绝未注册项目 ID、非 Git 项目、裸路径及非法 reason
+  for (const badProjectId of ["p-foreign", "p-dir", billingRepo.repoRoot]) { // 逐一校验白名单拦截
+    const badRes = await dispatchAgentTool(attachTool, { projectId: badProjectId, reason: "need service" }, toolCtx); // 发起挂载
+    assert.equal(badRes.schemaRejected, false); // 由业务逻辑拒绝
+    assert.equal(badRes.result.isError, true); // 断言错误
+    assert.match(badRes.result.text ?? "", /\[PROJECT_NOT_REGISTERED\]/); // 断言精确错误码
+  } // 结束白名单校验
+  const emptyReason = await dispatchAgentTool(attachTool, { projectId: "p-billing", reason: "   " }, toolCtx); // 空白 reason
+  assert.equal(emptyReason.schemaRejected, true); // 断言 Schema 拦截空白 reason
+  const longReason = await dispatchAgentTool(attachTool, { projectId: "p-billing", reason: "a".repeat(501) }, toolCtx); // 超长 reason
+  assert.equal(longReason.schemaRejected, true); // 断言 Schema 拦截 501 字 reason
+
+  // 2. 拒绝受保护主干（defaultBranch/main/master/develop/release/*）及显式已存在本地分支
+  for (const protectedBranch of ["develop", "main", "master", "release/1.0"]) { // 逐一校验受保护分支
+    const protRes = await dispatchAgentTool(attachTool, { projectId: "p-billing", reason: "try main", branch: protectedBranch }, toolCtx); // 尝试挂载主干
+    assert.equal(protRes.schemaRejected, false); // 由业务门禁拒绝
+    assert.equal(protRes.result.isError, true); // 断言拒绝
+    assert.match(protRes.result.text ?? "", /\[PROTECTED_BRANCH_FORBIDDEN\]/); // 断言受保护分支错误码
+  } // 结束主干校验
+  const existingBranchRes = await dispatchAgentTool(attachTool, { projectId: "p-billing", reason: "dup branch", branch: "feat/pay" }, toolCtx); // 显式传已存在本地分支
+  assert.equal(existingBranchRes.schemaRejected, false); // 由业务门禁拒绝
+  assert.equal(existingBranchRes.result.isError, true); // 断言拒绝
+  assert.match(existingBranchRes.result.text ?? "", /\[BRANCH_ALREADY_EXISTS\]/); // 断言已存在分支错误码
+
+  // 3. TC-MRS001-01：同源主仓、软链、linked worktree 均拒绝 [REPO_ALREADY_ATTACHED] 且零通知
+  for (const dupProjectId of ["p-api", "p-api-link", "p-api-linked"]) { // 逐一校验同源重复挂载
+    const dupRes = await dispatchAgentTool(attachTool, { projectId: dupProjectId, alias: "api2", reason: "dup test" }, toolCtx); // 尝试别名 api2 挂载
+    assert.equal(dupRes.schemaRejected, false); // 由同源校验拒绝
+    assert.equal(dupRes.result.isError, true); // 断言拒绝
+    assert.match(dupRes.result.text ?? "", /\[REPO_ALREADY_ATTACHED\]/); // 断言同源错误码
+    assert.match(dupRes.result.text ?? "", /api/); // 断言指出已有别名 api
+  } // 结束同源去重校验
+  assert.equal(harness.notificationsSent.length, 0); // 断言全部业务拒绝均零通知
+
+  // 4. 合法挂载 p-billing：自动对齐工作区分支 feat/pay 并因冲突自动补后缀 feat/pay-2，更新索引/审计/通知且 reload=0
+  const okRes = await dispatchAgentTool(attachTool, { projectId: "p-billing", reason: "need billing" }, toolCtx); // 发起合法挂载
+  assert.equal(okRes.schemaRejected, false); // 断言 Schema 通过
+  assert.equal(okRes.result.isError, undefined, `预期挂载成功，实际报错: ${okRes.result.text}`); // 断言成功
+  const okData = okRes.result.structuredContent as { workspaceId: string; added: { alias: string; branch: string; baseBranch: string; worktreePath: string }; repos: Array<{ alias: string }>; notice: string }; // 解析结构化结果
+  assert.equal(okData.workspaceId, harness.workspaceId); // 断言工作区 ID 一致
+  assert.equal(okData.added.alias, "billing"); // 断言自动推导别名 billing
+  assert.equal(okData.added.baseBranch, "develop"); // 断言默认基准分支取自 detectDefaultBranch
+  assert.equal(okData.added.branch, "feat/pay-2"); // 断言对齐 feat/pay 冲突后自动追加 -2 后缀
+  assert.deepEqual(okData.repos.map((r) => r.alias), ["api", "billing"]); // 断言返回最新全量 repos[]
+  assert.ok(okData.notice.length > 0); // 断言返回非空 notice
+  const baseSha = (await runGit(billingRepo.repoRoot, ["rev-parse", "refs/heads/develop"])).trim(); // 读取基准分支 SHA
+  const newHeadSha = (await runGit(okData.added.worktreePath, ["rev-parse", "HEAD"])).trim(); // 读取新 worktree HEAD SHA
+  assert.equal(newHeadSha, baseSha); // 断言新特性分支精确基于 defaultBranch 创建
+  assert.equal(harness.index.get(harness.workspaceId)?.repos.length, 2); // 断言进程内索引同步更新
+  const lastAudit = harness.getMeta().serviceAuditLog.at(-1); // 读取最新审计条目
+  assert.equal(lastAudit?.action, "attach"); // 断言审计动作 attach
+  assert.equal(lastAudit?.actorType, "agent"); // 断言操作者为 agent
+  assert.equal(lastAudit?.actorAgentId, harness.leadAgent.id); // 断言记录 Lead ID
+  assert.equal(lastAudit?.reason, "need billing"); // 断言落盘业务原因
+  assert.equal(harness.notificationsSent.length, 1); // 断言提交后发送 1 条通知
+  assert.equal(harness.getReloadCount(), 0); // 断言全链路 reload=0
+}); // 结束 TC-MRS001-01/11
+
+// 改动原因：新增 MRS-001 T3 严格入参、全护栏与成功移除单测（TC-MRS001-04/05/06/07/12）；业务背景：验证 .strict() 拒收 force/acknowledgeTerminalCheckWarning、handler 双保险、末仓/Git安全/活跃会话/终端非ok拦截及干净成功卸载；影响范围：server/agent-bridge.ts
+test("TC-MRS001-04/05/06/07/12: multi_repo_detach_service 严格 Schema、双保险与全安全护栏及成功卸载", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-t12-")); // 创建隔离沙箱
+  const realSandbox = await fs.realpath(sandbox); // 解析真实路径
+  t.after(async () => { // 自动清理沙箱
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 递归删除
+  }); // 结束清理钩子
+
+  const apiRepo = await initGitRepoWithOrigin(realSandbox, "api", "main"); // 初始化 api 仓
+  const webRepo = await initGitRepoWithOrigin(realSandbox, "web", "main"); // 初始化 web 仓
+  const harness = await createLifecycleHarness( // 构造双仓工作区夹具
+    realSandbox, // 沙箱目录
+    [ // 初始挂载 api 与 web 双仓
+      { id: "repo-api", projectId: "p-api", alias: "api", repoRoot: apiRepo.repoRoot, baseBranch: "main", branch: "feat/pay" },
+      { id: "repo-web", projectId: "p-web", alias: "web", repoRoot: webRepo.repoRoot, baseBranch: "main", branch: "feat/pay" },
+    ], // 结束双仓配置
+    [ // 注册两个项目
+      { id: "p-api", projectKind: "git", displayName: "api", projectRootPath: apiRepo.repoRoot },
+      { id: "p-web", projectKind: "git", displayName: "web", projectRootPath: webRepo.repoRoot },
+    ], // 结束项目列表
+  ); // 结束夹具构造
+
+  const leadRes = await harness.hookHandler(makeBaseOpenRequest({ workspaceId: harness.workspaceId, cwd: harness.rootDir }), harness.mockPaseo); // 获取 Lead 工具集
+  assert.ok(leadRes); // 断言注入成功
+  const detachTool = leadRes.tools.find((item) => item.name === "multi_repo_detach_service")!; // 获取 T3 工具
+  const toolCtx = { agent: harness.leadAgent, paseo: harness.mockPaseo, signal: new AbortController().signal }; // 组装 Lead 上下文
+
+  // 1. TC-MRS001-12：真实 Tool 分发 .strict() 直接拒收多余 force 与 acknowledgeTerminalCheckWarning，且空白/501 字 reason 拒绝
+  const strictForce = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "cleanup", force: true }, toolCtx); // 携带多余 force 字段
+  assert.equal(strictForce.schemaRejected, true); // 断言 .strict() 直接拒收
+  const strictAck = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "cleanup", acknowledgeTerminalCheckWarning: true }, toolCtx); // 携带多余告警确认字段
+  assert.equal(strictAck.schemaRejected, true); // 断言 .strict() 直接拒收
+  const emptyReason = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "   " }, toolCtx); // 空白 reason
+  assert.equal(emptyReason.schemaRejected, true); // 断言拒收
+  const overlongReason = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "x".repeat(501) }, toolCtx); // 501 字 reason
+  assert.equal(overlongReason.schemaRejected, true); // 断言拒收
+  assert.equal(harness.getMeta().repos.length, 2); // 断言零副作用（未进入 handler/detachRepo）
+
+  // 2. TC-MRS001-12：绕过 Schema 直测 handler，携 force:true 返回 [FORCE_FORBIDDEN_FOR_AGENT] 双保险
+  const bypassOut = await detachTool.execute({ repoAlias: "api", reason: "bypass", force: true } as unknown as { repoAlias: string; reason: string }, toolCtx); // 绕过 Schema 直调
+  assert.equal(bypassOut.isError, true); // 断言被 handler 双保险拦截
+  assert.match(bypassOut.text ?? "", /\[FORCE_FORBIDDEN_FOR_AGENT\]/); // 断言精确错误码
+  assert.equal((bypassOut.structuredContent as { ok: boolean; code: string }).code, "FORCE_FORBIDDEN_FOR_AGENT"); // 断言结构化错误码
+
+  // 3. TC-MRS001-06：活跃 idle+activeTurn Worker 拦截 [ACTIVE_AGENT_BLOCKED]；agents.list 翻页失败拦截 [ACTIVE_AGENT_CHECK_UNAVAILABLE]
+  harness.setAgentsPages([ // 构造两页活跃会话（第 1 页聚合根 Lead 豁免，第 2 页绑定 api 的 idle+activeTurn Worker）
+    { entries: [{ id: harness.leadAgent.id, workspaceId: harness.workspaceId, status: "running", cwd: harness.rootDir, metadata: {} }], nextCursor: "p2" },
+    { entries: [{ id: "worker-api-1", workspaceId: harness.workspaceId, status: "idle", activeTurn: { id: "turn-1" }, cwd: harness.rootDir, labels: { "multi-repo-alias": "api" } }], nextCursor: null },
+  ]); // 结束会话页设置
+  const activeAgentBlocked = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "remove busy api" }, toolCtx); // 尝试移除被占用的 api
+  assert.equal(activeAgentBlocked.schemaRejected, false); // Schema 通过
+  assert.equal(activeAgentBlocked.result.isError, true); // 断言阻断
+  assert.match(activeAgentBlocked.result.text ?? "", /\[ACTIVE_AGENT_BLOCKED\]/); // 断言活跃会话错误码
+  const activeAgentDetails = (activeAgentBlocked.result.structuredContent as { details?: { blockingAgents?: Array<{ agentId: string; status: string; matchReason: string }> } }).details; // 读取结构化详情
+  assert.equal(activeAgentDetails?.blockingAgents?.[0]?.agentId, "worker-api-1"); // 断言透出占用 Worker ID
+  assert.equal(activeAgentDetails?.blockingAgents?.[0]?.status, "active_turn"); // 断言 idle+activeTurn 映射为 active_turn
+
+  harness.setAgentsPages([ // 模拟第 2 页拉取失败
+    { entries: [], nextCursor: "p2" },
+    { entries: [], fail: new Error("agents rpc unavailable") },
+  ]); // 结束失败页注入
+  const agentCheckUnavailable = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "remove when agents fail" }, toolCtx); // 尝试移除
+  assert.equal(agentCheckUnavailable.schemaRejected, false); // Schema 通过
+  assert.equal(agentCheckUnavailable.result.isError, true); // 断言 fail-closed 阻断
+  assert.match(agentCheckUnavailable.result.text ?? "", /\[ACTIVE_AGENT_CHECK_UNAVAILABLE\]/); // 断言枚举失败错误码
+  harness.setAgentsPages([{ entries: [{ id: harness.leadAgent.id, workspaceId: harness.workspaceId, status: "running", cwd: harness.rootDir, metadata: {} }], nextCursor: null }]); // 恢复仅聚合根 Lead（应豁免）
+
+  // 4. TC-MRS001-07：子仓/子目录终端拦截 [ACTIVE_TERMINAL_BLOCKED]；unsupported/error 严格拦截 [TERMINAL_CHECK_UNAVAILABLE] 并保留 details
+  const apiWt = harness.getMeta().repos.find((r) => r.alias === "api")!.worktreePath; // 获取 api 工作树实路径
+  const apiSubDir = path.join(apiWt, "nested"); // 创建子目录路径
+  await fs.mkdir(apiSubDir, { recursive: true }); // 创建子目录
+  harness.setTerminalsState("ok", [{ id: "t-api-sub", name: "api-shell", cwd: apiSubDir }]); // 注入子目录终端
+  const termBlocked = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "remove with terminal" }, toolCtx); // 尝试移除
+  assert.equal(termBlocked.schemaRejected, false); // Schema 通过
+  assert.equal(termBlocked.result.isError, true); // 断言阻断
+  assert.match(termBlocked.result.text ?? "", /\[ACTIVE_TERMINAL_BLOCKED\]/); // 断言终端占用码
+
+  for (const badTermMode of ["unsupported", "error"] as const) { // 逐一验证两种终端不可用状态
+    harness.setTerminalsState(badTermMode); // 设置终端检查失败模式
+    const termUnknownRes = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: `term ${badTermMode}` }, toolCtx); // 尝试移除
+    assert.equal(termUnknownRes.schemaRejected, false); // Schema 通过
+    assert.equal(termUnknownRes.result.isError, true); // 断言 fail-closed 拒绝
+    assert.match(termUnknownRes.result.text ?? "", /\[TERMINAL_CHECK_UNAVAILABLE\]/); // 断言终端不可用码
+    const termDetails = (termUnknownRes.result.structuredContent as { details?: { terminalCheckStatus?: string } }).details; // 读取结构化 details
+    assert.equal(termDetails?.terminalCheckStatus, badTermMode); // 断言结构化 details 保留真实 terminalCheckStatus
+  } // 结束终端不可用校验
+  harness.setTerminalsState("ok", [{ id: "t-root", name: "root", cwd: harness.rootDir }]); // 恢复仅聚合根终端（非阻断）
+
+  // 5. TC-MRS001-05：已推送但领先 baseBranch 的提交拦截 [REPO_NOT_CLEAN] 并附结构化 details
+  await fs.writeFile(path.join(apiWt, "pushed.txt"), "ahead of base\n", "utf8"); // 写入新文件
+  await runGit(apiWt, ["add", "pushed.txt"]); // 暂存文件
+  await runGit(apiWt, ["commit", "-m", "ahead commit"]); // 提交至特性分支
+  await runGit(apiWt, ["push", "-u", "origin", "feat/pay"]); // 推送至远端确保 unpushed=0 但 aheadOfBase=1
+  const notCleanRes = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "remove ahead api" }, toolCtx); // 尝试移除已推送领先 base 分支
+  assert.equal(notCleanRes.schemaRejected, false); // Schema 通过
+  assert.equal(notCleanRes.result.isError, true); // 断言阻断
+  assert.match(notCleanRes.result.text ?? "", /\[REPO_NOT_CLEAN\]/); // 断言不干净错误码
+  const safetyDetails = (notCleanRes.result.structuredContent as { details?: { aheadOfBaseCount?: number; detachSafeToRemove?: boolean } }).details; // 读取安全详情
+  assert.equal(safetyDetails?.aheadOfBaseCount, 1); // 断言识别领先 baseBranch 提交数 1
+  assert.equal(safetyDetails?.detachSafeToRemove, false); // 断言不可安全移除
+  assert.equal(harness.notificationsSent.length, 0); // 断言全部拒绝操作零通知
+
+  // 6. TC-MRS001-12：干净子仓 web 成功卸载（聚合根 Lead 自动豁免、根终端非阻断）
+  const cleanDetachRes = await dispatchAgentTool(detachTool, { repoAlias: "web", reason: "web scope done" }, toolCtx); // 移除干净子仓 web
+  assert.equal(cleanDetachRes.schemaRejected, false); // Schema 通过
+  assert.equal(cleanDetachRes.result.isError, undefined, `预期干净卸载成功，实际报错: ${cleanDetachRes.result.text}`); // 断言成功
+  const detachData = cleanDetachRes.result.structuredContent as { ok: boolean; workspaceId: string; removedAlias: string; removedRepoId: string; repos: Array<{ alias: string }>; notice: string }; // 读取结构化响应
+  assert.equal(detachData.ok, true); // 断言 ok=true
+  assert.equal(detachData.removedAlias, "web"); // 断言移除别名 web
+  assert.equal(detachData.removedRepoId, "repo-web"); // 断言移除 repoId
+  assert.deepEqual(detachData.repos.map((r) => r.alias), ["api"]); // 断言返回最新剩余 repos[]
+  assert.ok(detachData.notice.length > 0); // 断言返回非空 notice
+  assert.equal(harness.index.get(harness.workspaceId)?.repos.length, 1); // 断言内存索引同步减至 1 仓
+  assert.equal(harness.getMeta().serviceAuditLog.at(-1)?.action, "detach"); // 断言写入 detach 审计
+  assert.equal(harness.getMeta().serviceAuditLog.at(-1)?.reason, "web scope done"); // 断言审计记录业务原因
+  assert.equal(harness.notificationsSent.length, 1); // 断言发送 1 条通知
+  assert.equal(harness.getReloadCount(), 0); // 断言 reload=0
+
+  // 7. TC-MRS001-04：剩最后一仓 api 时实时拦截 [LAST_REPO_FORBIDDEN] 并引导安全归档
+  const lastRepoRes = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "try remove last" }, toolCtx); // 尝试移除末仓
+  assert.equal(lastRepoRes.schemaRejected, false); // Schema 通过
+  assert.equal(lastRepoRes.result.isError, true); // 断言末仓拒绝
+  assert.match(lastRepoRes.result.text ?? "", /\[LAST_REPO_FORBIDDEN\]/); // 断言末仓错误码
+  const lastDetails = (lastRepoRes.result.structuredContent as { details?: { isLastRepo?: boolean } }).details; // 读取结构化详情
+  assert.equal(lastDetails?.isLastRepo, true); // 断言结构化 details 标注 isLastRepo=true
+  assert.equal(harness.notificationsSent.length, 1); // 断言拒绝零新增通知
+}); // 结束 TC-MRS001-04/05/06/07/12
+
+// 改动原因：新增 MRS-001 通知去重/失败不回滚、5 次 attach/detach Git 耗时 <2s 与 reload=0 单测（TC-MRS001-24）；业务背景：覆盖 DEC-MRS001-02/03 稳定性与性能门禁；影响范围：server/agent-bridge.ts
+test("TC-MRS001-24: 同毫秒 randomUUID 通知防去重、发送失败不回滚、5 次 attach/detach Git 耗时 < 2s 与 reload=0", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-t24-")); // 创建隔离沙箱
+  const realSandbox = await fs.realpath(sandbox); // 解析真实路径
+  t.after(async () => { // 清理沙箱
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 递归删除
+  }); // 结束清理钩子
+
+  const apiRepo = await initGitRepoWithOrigin(realSandbox, "api", "main"); // 初始化初始仓 api
+  const svcRepos = await Promise.all( // 初始化 5 个待循环 attach/detach 的真实服务仓
+    ["s1", "s2", "s3", "s4", "s5"].map((name) => initGitRepoWithOrigin(realSandbox, name, "main")), // 创建 5 个独立 Git 仓
+  ); // 结束服务仓初始化
+
+  const harness = await createLifecycleHarness( // 构造 1-repo 容器初始夹具（模拟同回合 1->2->1 扩缩容）
+    realSandbox, // 沙箱目录
+    [{ id: "repo-api", projectId: "p-api", alias: "api", repoRoot: apiRepo.repoRoot, baseBranch: "main", branch: "feat/bench" }], // 初始 1-repo 容器
+    [ // 注册全部 6 个 Git 项目
+      { id: "p-api", projectKind: "git", displayName: "api", projectRootPath: apiRepo.repoRoot },
+      ...svcRepos.map((repo, idx) => ({ // 注册 s1..s5 项目
+        id: `p-s${idx + 1}`, // 项目 ID
+        projectKind: "git", // Git 类型
+        displayName: `s${idx + 1}`, // 展示名
+        projectRootPath: repo.repoRoot, // 主仓路径
+      })), // 结束映射
+    ], // 结束注册列表
+  ); // 结束夹具构造
+
+  const leadRes = await harness.hookHandler(makeBaseOpenRequest({ workspaceId: harness.workspaceId, cwd: harness.rootDir }), harness.mockPaseo); // 获取 1-repo Lead 工具
+  assert.ok(leadRes); // 断言注入成功
+  const attachTool = leadRes.tools.find((item) => item.name === "multi_repo_attach_service")!; // 获取 T2 工具
+  const detachTool = leadRes.tools.find((item) => item.name === "multi_repo_detach_service")!; // 获取 T3 工具
+  const toolCtx = { agent: harness.leadAgent, paseo: harness.mockPaseo, signal: new AbortController().signal }; // 组装 Lead 上下文
+
+  // 1. 固定同毫秒时钟验证连续成功 T2 与 T3 生成不同 randomUUID key、open 指向工作区且 data <= 1024B
+  const originalDateNow = Date.now; // 暂存原始 Date.now
+  Date.now = () => 1796101800000; // 锁死同一毫秒时间戳
+  try { // 在同毫秒窗口内执行连续挂载与卸载
+    const a1 = await dispatchAgentTool(attachTool, { projectId: "p-s1", reason: "same-ms attach" }, toolCtx); // 挂载 s1
+    assert.equal(a1.schemaRejected, false); // Schema 通过
+    assert.equal(a1.result.isError, undefined); // 挂载成功
+    const d1 = await dispatchAgentTool(detachTool, { repoAlias: "s1", reason: "same-ms detach" }, toolCtx); // 立即卸载 s1
+    assert.equal(d1.schemaRejected, false); // Schema 通过
+    assert.equal(d1.result.isError, undefined); // 卸载成功
+  } finally { // 务必恢复原始时钟
+    Date.now = originalDateNow; // 恢复 Date.now
+  } // 结束同毫秒验证
+
+  assert.equal(harness.notificationsSent.length, 2); // 断言两次均进入通知发送
+  const key1 = String(harness.notificationsSent[0]?.key ?? ""); // 提取首条通知 key
+  const key2 = String(harness.notificationsSent[1]?.key ?? ""); // 提取次条通知 key
+  assert.notEqual(key1, key2); // 断言同毫秒下 key 严格不同防 60s 去重
+  assert.match(key1, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i); // 断言 key 含标准 UUID
+  assert.match(key2, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i); // 断言 key 含标准 UUID
+  for (const ntf of harness.notificationsSent) { // 逐条核对 open 目标与 data 字节上限
+    assert.deepEqual(ntf.open, { type: "workspace", workspaceId: harness.workspaceId }); // 断言点击打开工作区
+    const dataBytes = Buffer.byteLength(JSON.stringify(ntf.data ?? {}), "utf8"); // 计算 UTF-8 字节数
+    assert.ok(dataBytes <= 1024, `通知 data UTF-8 字节数超过 1024B: ${dataBytes}`); // 断言 <= 1024B
+  } // 结束通知载荷核对
+
+  // 2. 注入通知发送失败：T2 与 T3 仅降级写 notice 与日志，绝不回滚已提交拓扑状态
+  harness.setFailNotification(new Error("desktop notification bus offline")); // 注入通知发送异常
+  const attachFailNtf = await dispatchAgentTool(attachTool, { projectId: "p-s2", reason: "attach despite ntf err" }, toolCtx); // 挂载 s2
+  assert.equal(attachFailNtf.schemaRejected, false); // Schema 通过
+  assert.equal(attachFailNtf.result.isError, undefined); // 断言挂载结果仍成功不回滚
+  assert.equal(harness.getMeta().repos.some((r) => r.alias === "s2"), true); // 断言权威 Meta 保留 s2
+  assert.equal(harness.index.get(harness.workspaceId)?.repos.some((r) => r.alias === "s2"), true); // 断言内存索引保留 s2
+  assert.match((attachFailNtf.result.structuredContent as { notice: string }).notice, /通知/); // 断言 notice 提示通知降级
+
+  const detachFailNtf = await dispatchAgentTool(detachTool, { repoAlias: "s2", reason: "detach despite ntf err" }, toolCtx); // 卸载 s2
+  assert.equal(detachFailNtf.schemaRejected, false); // Schema 通过
+  assert.equal(detachFailNtf.result.isError, undefined); // 断言卸载结果仍成功不回滚
+  assert.equal(harness.getMeta().repos.some((r) => r.alias === "s2"), false); // 断言权威 Meta 已移除 s2
+  assert.equal(harness.index.get(harness.workspaceId)?.repos.some((r) => r.alias === "s2"), false); // 断言索引已同步移除 s2
+  assert.match((detachFailNtf.result.structuredContent as { notice: string }).notice, /通知/); // 断言 notice 提示通知降级
+  harness.setFailNotification(null); // 清除故障注入
+
+  // 3. 连续 5 次 attach/detach Git 耗时实测（每次 < 2000ms）且 reload=0
+  const benchSamples: Array<{ round: number; attachMs: number; detachMs: number }> = []; // 收集 5 轮耗时样本
+  for (let i = 0; i < 5; i++) { // 执行 5 次完整 attach + detach 闭环
+    const projectId = `p-s${i + 1}`; // 目标项目 ID
+    const alias = `bench-s${i + 1}`; // 目标唯一别名
+    const tAttachStart = performance.now(); // 记录挂载开始时间
+    const aRes = await dispatchAgentTool(attachTool, { projectId, alias, reason: `bench attach ${i + 1}` }, toolCtx); // 执行挂载
+    const attachMs = performance.now() - tAttachStart; // 计算挂载耗时
+    assert.equal(aRes.schemaRejected, false); // Schema 通过
+    assert.equal(aRes.result.isError, undefined, `第 ${i + 1} 轮 attach 失败: ${aRes.result.text}`); // 断言成功
+
+    const tDetachStart = performance.now(); // 记录卸载开始时间
+    const dRes = await dispatchAgentTool(detachTool, { repoAlias: alias, reason: `bench detach ${i + 1}` }, toolCtx); // 执行卸载
+    const detachMs = performance.now() - tDetachStart; // 计算卸载耗时
+    assert.equal(dRes.schemaRejected, false); // Schema 通过
+    assert.equal(dRes.result.isError, undefined, `第 ${i + 1} 轮 detach 失败: ${dRes.result.text}`); // 断言成功
+
+    benchSamples.push({ round: i + 1, attachMs: Number(attachMs.toFixed(1)), detachMs: Number(detachMs.toFixed(1)) }); // 记录本轮样本
+    assert.ok(attachMs < 2000, `第 ${i + 1} 轮 attach 耗时超 2s: ${attachMs.toFixed(1)}ms`); // 断言挂载耗时 < 2s
+    assert.ok(detachMs < 2000, `第 ${i + 1} 轮 detach 耗时超 2s: ${detachMs.toFixed(1)}ms`); // 断言卸载耗时 < 2s
+  } // 结束 5 轮性能基准循环
+  console.info("[MRS001-T2-BENCH]", JSON.stringify(benchSamples)); // 输出实测 5 次样本供验收摘要引用
+  assert.equal(harness.getReloadCount(), 0); // 断言全程 0 次 reload 调用
+}); // 结束 TC-MRS001-24
+
+// 改动原因：新增 MRS-001 watchTopologySubscription 注册、推送与退订零泄漏单测（TC-MRS001-13），并于 T4 收口同步更新 3 个 T4 升级 RPC 正向注册断言；业务背景：T4-A2 已在 index.server.ts 正式注册 pre_upgrade_check/upgrade_to_multi_repo/retry_upgrade_handoff，与 tests/schema.test.ts 保持一致；影响范围：index.server.ts、server/agent-bridge.ts、tests/agent-bridge.test.ts
+test("TC-MRS001-13: index.server 注册 watchTopologySubscription 推送 5 类动作、退订即清理并注册 T4 升级三 RPC", async () => { // 改动原因：按 T4-C 要求同步 TC-MRS001-13 用例标题；业务背景：T4-A 已在 index.server.ts 正式注册单仓升级预检/提交/重试三 RPC；影响范围：仅 tests/agent-bridge.test.ts TC-MRS001-13
+  const registeredContracts = new Map<string, (...args: unknown[]) => unknown>(); // 记录全部 server.handle 注册映射
+  const registeredHooks = new Map<string, (...args: unknown[]) => unknown>(); // 记录全部 server.addHook 注册映射
+  const notificationsMock: PluginNotifications = { // 模拟插件通知通道
+    async send() { // 模拟通知发送成功
+      return { status: "sent", notificationId: "ntf-sub-1" }; // 返回成功态
+    }, // 结束 send
+  }; // 结束 notificationsMock
+
+  const fakeServer = { // 构造最小 PluginServerContext 桩以测试 contribute 接线
+    notifications: notificationsMock, // 挂接通知通道
+    registerSettings() { // 模拟配置句柄
+      return { // 返回就绪态默认配置
+        async read() { // 读取默认配置
+          return { status: "ready", revision: "1", values: DEFAULT_MULTI_REPO_SETTINGS }; // 返回配置快照
+        }, // 结束 read
+        subscribe() { // 订阅配置变更
+          return () => {}; // 返回空清理函数
+        }, // 结束 subscribe
+      }; // 结束配置句柄
+    }, // 结束 registerSettings
+    handle(contract: { name: string }, handler: (...args: unknown[]) => unknown) { // 捕获全部 RPC 与订阅处理器
+      registeredContracts.set(contract.name, handler); // 按契约名登记处理器
+    }, // 结束 handle
+    addHook(name: string, handler: (...args: unknown[]) => unknown) { // 捕获全部生命周期钩子
+      registeredHooks.set(name, handler); // 按钩子名登记
+      return () => { // 返回移除清理函数
+        registeredHooks.delete(name); // 清理钩子
+      }; // 结束清理函数
+    }, // 结束 addHook
+  } as unknown as PluginServerContext; // 转为服务端上下文类型
+
+  const disposePlugin = contribute(fakeServer); // 执行插件服务端注册入口
+  try { // 验证注册表与订阅行为并在结束时释放插件资源
+    assert.equal(registeredContracts.has(watchTopologySubscription.name), true); // 断言已注册 multi_repo.watch_topology
+    assert.equal(registeredContracts.has("multi_repo.pre_upgrade_check"), true); // 改动原因：T4-A2 已在 index.server.ts 正式注册升级预检 RPC，与 tests/schema.test.ts 正向断言保持一致；业务背景：替代 T2 阶段未注册临时断言；影响范围：tests/agent-bridge.test.ts TC-MRS001-13
+    assert.equal(registeredContracts.has("multi_repo.upgrade_to_multi_repo"), true); // 改动原因：T4-A2 已在 index.server.ts 正式注册升级提交 RPC，与 tests/schema.test.ts 正向断言保持一致；业务背景：替代 T2 阶段未注册临时断言；影响范围：tests/agent-bridge.test.ts TC-MRS001-13
+    assert.equal(registeredContracts.has("multi_repo.retry_upgrade_handoff"), true); // 改动原因：T4-A2 已在 index.server.ts 正式注册升级 Handoff 重试 RPC，与 tests/schema.test.ts 正向断言保持一致；业务背景：替代 T2 阶段未注册临时断言；影响范围：tests/agent-bridge.test.ts TC-MRS001-13
+    assert.equal(registeredHooks.has("agent.open.before"), true); // 断言已注册 agent.open.before 钩子
+
+    // 校验 5 类拓扑变更动作均按顺序原样推送，且退订后即时释放 listener 零后续投递
+    const watchHandler = registeredContracts.get(watchTopologySubscription.name)!; // 取出订阅处理器
+    const controller = new AbortController(); // 创建订阅取消控制器
+    const received: TopologyChangedEvent[] = []; // 收集推送事件
+    const ret = watchHandler({}, { // 启动订阅（不返回已 resolve Promise 以保持长连）
+      paseo: {} as PaseoApi, // 零额外 FS Watcher 无需访问 paseo
+      signal: controller.signal, // 绑定取消信号
+      async push(event: TopologyChangedEvent) { // 捕获推送事件
+        received.push(event); // 记录事件
+      }, // 结束 push
+    }); // 结束订阅启动
+    assert.equal(ret, undefined); // 断言 handler 同步返回 void 保持订阅打开直至 signal.abort
+
+    const actions: Array<TopologyChangedEvent["action"]> = ["created", "attached", "detached", "archived", "upgraded"]; // 覆盖 5 类标准拓扑动作
+    for (let i = 0; i < actions.length; i++) { // 依次发射 5 类事件
+      emitWorkspaceTopologyChanged({ // 经进程内内存总线广播
+        workspaceId: `ws-${i + 1}`, // 工作区 ID
+        action: actions[i]!, // 动作类型
+        repoCount: i + 1, // 成员仓数
+        updatedAt: `2026-12-01T00:00:0${i}Z`, // 时间戳
+      }); // 结束广播
+    } // 结束循环
+    assert.deepEqual(received.map((e) => e.action), actions); // 断言 5 类事件全部精准送达
+
+    controller.abort(); // 触发退订清理
+    emitWorkspaceTopologyChanged({ // 退订后继续广播新事件验证零泄漏
+      workspaceId: "ws-after-abort", // 退订后事件 ID
+      action: "attached", // 动作
+      repoCount: 2, // 成员数
+      updatedAt: "2026-12-01T00:01:00Z", // 时间戳
+    }); // 结束广播
+    assert.equal(received.length, 5); // 断言退订后零新增推送，listener 已即时释放
+  } finally { // 清理插件资源
+    disposePlugin(); // 调用插件释放函数
+  } // 结束 try/finally
+}); // 结束 TC-MRS001-13
+
+// 改动原因：补齐 MRS-001 F1 服务端阻塞项单测（P0-02 真实 projects.list 协议形状、P1-03 统一正向 Lead 归属判定、P1-09 Agent T2 原子仅新建分支防 TOCTOU）；业务背景：按真实 @getpaseo/protocol 0.18.1 与 @getpaseo/plugin 0.18.1 契约闭环验证；影响范围：tests/agent-bridge.test.ts
+test("MRS-001 F1 P0-02: 真实 SDK projects.list { requestId, projects } 与 projectId/projectDisplayName/projectRootPath/projectKind 白名单", async (t) => { // 验证真实协议项目列表形状下 T1 发现与 T2 挂载
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-p002-")); // 创建隔离沙箱
+  const realSandbox = await fs.realpath(sandbox); // 解析真实路径
+  t.after(async () => { // 清理临时沙箱
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 递归删除
+  }); // 结束清理钩子
+
+  const apiRepo = await initGitRepoWithOrigin(realSandbox, "api", "main"); // 已挂载仓
+  const webRepo = await initGitRepoWithOrigin(realSandbox, "web", "main"); // 待挂载合法 Git 仓
+  const nonGitDir = path.join(realSandbox, "notes-dir"); // 非 Git 普通目录
+  await fs.mkdir(nonGitDir, { recursive: true }); // 创建普通目录
+
+  const harness = await createLifecycleHarness( // 构造基础 1-repo 容器夹具
+    realSandbox, // 沙箱目录
+    [{ id: "repo-api", projectId: "proj-api", alias: "api", repoRoot: apiRepo.repoRoot, baseBranch: "main", branch: "feat/sdk" }], // 初始挂载 api
+    [], // 清空旧字段数组，改为下方严格真实协议响应
+  ); // 结束基础夹具
+
+  // 覆写 projects.list 为严格 @getpaseo/protocol 0.18.1 ProjectListResponseMessage["payload"] 形状（严禁含 entries/id/displayName）
+  const protocolPaseo = { // 构造严格协议形状 PaseoApi
+    ...(harness.mockPaseo as unknown as Record<string, unknown>), // 继承其余真实能力
+    projects: { // 严格真实协议 projects.list
+      async list() { // 返回 { requestId, projects }
+        return { // 严格对齐 ProjectListResponseMessageSchema.shape.payload
+          requestId: "req-proj-list-0181", // 请求 ID
+          projects: [ // 真实 WorkspaceProjectDescriptorPayload 列表
+            { projectId: "proj-api", projectDisplayName: "API Service", projectRootPath: apiRepo.repoRoot, projectKind: "git" }, // 已挂载 Git 项目
+            { projectId: "proj-web", projectDisplayName: "Web App", projectRootPath: webRepo.repoRoot, projectKind: "git" }, // 待挂载 Git 项目
+            { projectId: "proj-notes", projectDisplayName: "Plain Notes", projectRootPath: nonGitDir, projectKind: "non_git" }, // 非 Git 项目应过滤
+            { projectId: "proj-dir", projectDisplayName: "Plain Dir", projectRootPath: nonGitDir, projectKind: "directory" }, // 目录项目应过滤
+          ], // 结束真实项目数组
+        }; // 结束真实协议响应
+      }, // 结束 list
+    }, // 结束 projects
+  } as unknown as PaseoApi; // 转为 PaseoApi
+
+  const leadRes = await harness.hookHandler(makeBaseOpenRequest({ workspaceId: harness.workspaceId, cwd: harness.rootDir }), protocolPaseo); // 触发聚合根 Lead 工具注入
+  assert.ok(leadRes); // 断言注入成功
+  const listProjectsTool = leadRes.tools.find((item) => item.name === "multi_repo_list_projects")!; // 取出 T1 工具
+  const attachTool = leadRes.tools.find((item) => item.name === "multi_repo_attach_service")!; // 取出 T2 工具
+  const toolCtx = { agent: harness.leadAgent, paseo: protocolPaseo, signal: new AbortController().signal }; // Lead 调用上下文
+
+  // 1. T1 应准确发现两个合法 Git 项目（proj-api/proj-web）并过滤 non_git/directory
+  const listOut = await dispatchAgentTool(listProjectsTool, {}, toolCtx); // 调用 T1
+  assert.equal(listOut.schemaRejected, false); // Schema 通过
+  assert.equal(listOut.result.isError, undefined, `T1 应成功，实际报错: ${listOut.result.text}`); // 断言成功
+  const projects = (listOut.result.structuredContent as { projects: Array<Record<string, unknown>> }).projects; // 提取结果项目
+  assert.deepEqual(projects.map((p) => p.projectId).sort(), ["proj-api", "proj-web"], "T1 必须基于真实 { projects } 返回全部 Git 项目并排除非 Git"); // 校验精确列表
+  assert.equal(projects.find((p) => p.projectId === "proj-web")?.displayName, "Web App", "应读取 projectDisplayName"); // 校验展示名
+
+  // 2. T2 对合法 Git 项目挂载成功，对非 Git / 未注册项目拒绝 [PROJECT_NOT_REGISTERED]
+  for (const rejectedId of ["proj-notes", "proj-dir", "proj-unknown"]) { // 遍历非法项目 ID
+    const badRes = await dispatchAgentTool(attachTool, { projectId: rejectedId, reason: "should reject" }, toolCtx); // 尝试挂载
+    assert.equal(badRes.schemaRejected, false); // 收窄联合类型为业务执行结果
+    assert.equal(badRes.result.isError, true); // 断言失败
+    assert.match(badRes.result.text ?? "", /\[PROJECT_NOT_REGISTERED\]/); // 断言精准错误码
+  } // 结束非法校验
+  const okAttach = await dispatchAgentTool(attachTool, { projectId: "proj-web", reason: "attach real sdk project" }, toolCtx); // 挂载合法 proj-web
+  assert.equal(okAttach.schemaRejected, false); // Schema 通过
+  assert.equal(okAttach.result.isError, undefined, `T2 合法项目挂载应成功，实际报错: ${okAttach.result.text}`); // 断言挂载成功
+  assert.equal(harness.getMeta().repos.some((r) => r.projectId === "proj-web"), true, "元数据中应已挂载 proj-web"); // 校验已落盘
+}); // 结束 P0-02 测试
+
+test("MRS-001 F1 P1-03: Tool dispatch 与 open hook 复用同一正向 Lead 归属判定，非聚合根/缺上下文/伪造 lead 一律零副作用拒绝", async (t) => { // 验证正向 Lead 归属判定
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-p103-")); // 创建隔离沙箱
+  const realSandbox = await fs.realpath(sandbox); // 解析真实路径
+  t.after(async () => { // 自动清理
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 删除目录
+  }); // 结束清理钩子
+
+  const apiRepo = await initGitRepoWithOrigin(realSandbox, "api", "main"); // 初始仓
+  const webRepo = await initGitRepoWithOrigin(realSandbox, "web", "main"); // 候选仓
+  const outsideDir = path.join(realSandbox, "outside-dir"); // 聚合根之外的外部目录
+  await fs.mkdir(outsideDir, { recursive: true }); // 创建外部目录
+
+  const harness = await createLifecycleHarness( // 构造双仓测试夹具
+    realSandbox, // 沙箱目录
+    [ // 初始挂载 api 与 web
+      { id: "repo-api", projectId: "proj-api", alias: "api", repoRoot: apiRepo.repoRoot, baseBranch: "main", branch: "feat/p103" },
+    ], // 结束成员
+    [], // 空旧数组
+  ); // 结束夹具
+
+  const protocolPaseo = { // 使用真实协议项目响应
+    ...(harness.mockPaseo as unknown as Record<string, unknown>), // 继承能力
+    projects: { // 真实协议 projects.list
+      async list() { // 返回注册项目
+        return { // 真实响应结构
+          requestId: "req-p103", // 请求 ID
+          projects: [ // 项目列表
+            { projectId: "proj-api", projectDisplayName: "api", projectRootPath: apiRepo.repoRoot, projectKind: "git" }, // api
+            { projectId: "proj-web", projectDisplayName: "web", projectRootPath: webRepo.repoRoot, projectKind: "git" }, // web
+          ], // 结束项目列表
+        }; // 结束返回
+      }, // 结束 list
+    }, // 结束 projects
+  } as unknown as PaseoApi; // 转为 PaseoApi
+
+  const leadRes = await harness.hookHandler(makeBaseOpenRequest({ workspaceId: harness.workspaceId, cwd: harness.rootDir }), protocolPaseo); // 获取 Lead 工具集
+  assert.ok(leadRes); // 断言注入成功
+  const listTool = leadRes.tools.find((item) => item.name === "multi_repo_list_projects")!; // T1 工具
+  const attachTool = leadRes.tools.find((item) => item.name === "multi_repo_attach_service")!; // T2 工具
+  const detachTool = leadRes.tools.find((item) => item.name === "multi_repo_detach_service")!; // T3 工具
+
+  const apiWorktreePath = harness.getMeta().repos[0]!.worktreePath; // 读取子仓目录路径
+  const unauthorizedCallers: Array<{ label: string; agent: PluginHookAgent }> = [ // 覆盖全部非法归属调用方（严禁依赖 PluginHookAgent 不存在的 labels 放行）
+    { label: "外部非聚合根目录调用方", agent: { ...harness.leadAgent, id: "ag-outside", cwd: outsideDir, metadata: {} } }, // 非聚合根 cwd
+    { label: "缺失 cwd 上下文调用方", agent: { ...harness.leadAgent, id: "ag-empty-cwd", cwd: "", metadata: {} } }, // 空 cwd
+    { label: "伪造显式 lead 但在外部目录", agent: { ...harness.leadAgent, id: "ag-fake-lead-out", cwd: outsideDir, metadata: { multiRepoRole: "lead" } } }, // 显式 lead 不可绕过 cwd
+    { label: "伪造显式 lead 但在子仓目录", agent: { ...harness.leadAgent, id: "ag-fake-lead-sub", cwd: apiWorktreePath, metadata: { multiRepoRole: "lead" } } }, // 子仓内显式 lead 也必须拒
+    { label: "子仓目录无标记调用方", agent: { ...harness.leadAgent, id: "ag-sub-unmarked", cwd: apiWorktreePath, metadata: {} } }, // 子仓目录
+    { label: "聚合根但显式 service-worker", agent: { ...harness.leadAgent, id: "ag-root-worker", cwd: harness.rootDir, metadata: { multiRepoRole: "service-worker" } } }, // 显式 worker
+  ]; // 结束非法调用方集合
+
+  for (const caller of unauthorizedCallers) { // 逐一验证 T1/T2/T3 全拒且零副作用
+    const ctx = { agent: caller.agent, paseo: protocolPaseo, signal: new AbortController().signal }; // 构造上下文
+    const r1 = await dispatchAgentTool(listTool, {}, ctx); // 调用 T1
+    assert.equal(r1.schemaRejected, false); // 收窄联合类型
+    assert.equal(r1.result.isError, true, `${caller.label} 调 T1 必须拒绝`); // 断言拒绝
+    assert.match(r1.result.text ?? "", /\[LEAD_ONLY_TOOL\]/, `${caller.label} 调 T1 必须返回 [LEAD_ONLY_TOOL]`); // 断言错误码
+
+    const r2 = await dispatchAgentTool(attachTool, { projectId: "proj-web", reason: "unauthorized attach" }, ctx); // 调用 T2
+    assert.equal(r2.schemaRejected, false); // 收窄联合类型
+    assert.equal(r2.result.isError, true, `${caller.label} 调 T2 必须拒绝`); // 断言拒绝
+    assert.match(r2.result.text ?? "", /\[LEAD_ONLY_TOOL\]/, `${caller.label} 调 T2 必须返回 [LEAD_ONLY_TOOL]`); // 断言错误码
+
+    const r3 = await dispatchAgentTool(detachTool, { repoAlias: "api", reason: "unauthorized detach" }, ctx); // 调用 T3
+    assert.equal(r3.schemaRejected, false); // 收窄联合类型
+    assert.equal(r3.result.isError, true, `${caller.label} 调 T3 必须拒绝`); // 断言拒绝
+    assert.match(r3.result.text ?? "", /\[LEAD_ONLY_TOOL\]/, `${caller.label} 调 T3 必须返回 [LEAD_ONLY_TOOL]`); // 断言错误码
+  } // 结束非法调用方循环
+
+  assert.equal(harness.getMeta().repos.length, 1, "全部非法调用必须零业务副作用（未挂载也未移除）"); // 校验零拓扑变化
+  assert.equal(harness.notificationsSent.length, 0, "全部非法调用必须零通知"); // 校验零通知
+
+  // 正向核验：聚合根正常无 labels 的 Lead 放行 T1 并成功返回项目列表
+  const validLeadRes = await dispatchAgentTool(listTool, {}, { agent: harness.leadAgent, paseo: protocolPaseo, signal: new AbortController().signal }); // 聚合根 Lead 调用 T1
+  assert.equal(validLeadRes.schemaRejected, false); // 收窄联合类型
+  assert.equal(validLeadRes.result.isError, undefined, "聚合根正常 Lead 必须放行"); // 校验放行
+}); // 结束 P1-03 测试
+
+test("MRS-001 F1 P1-09: Agent T2 原子仅新建分支防 TOCTOU 竞态（间隙建分支失败、零挂载、零通知且不误删他人分支）", async (t) => { // 验证 T2 在前置检查与 git worktree add 间隙分支被新建时原子拒绝
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-p109-")); // 创建隔离沙箱
+  const realSandbox = await fs.realpath(sandbox); // 解析真实路径
+  t.after(async () => { // 清理测试钩子与沙箱
+    configureGitExecForTest(); // 恢复默认 spawn
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 清理目录
+  }); // 结束清理钩子
+
+  const apiRepo = await initGitRepoWithOrigin(realSandbox, "api", "main"); // 初始仓
+  const webRepo = await initGitRepoWithOrigin(realSandbox, "web", "main"); // 待挂载仓
+  const harness = await createLifecycleHarness( // 构造夹具
+    realSandbox, // 沙箱目录
+    [{ id: "repo-api", projectId: "proj-api", alias: "api", repoRoot: apiRepo.repoRoot, baseBranch: "main", branch: "feat/base" }], // 初始成员
+    [], // 清空旧字段数组
+  ); // 结束夹具
+
+  const protocolPaseo = { // 真实协议 projects.list
+    ...(harness.mockPaseo as unknown as Record<string, unknown>), // 继承能力
+    projects: { // 项目列表
+      async list() { // 返回合法 Git 项目
+        return { // 真实协议响应
+          requestId: "req-p109", // 请求 ID
+          projects: [ // 合法项目数组
+            { projectId: "proj-api", projectDisplayName: "api", projectRootPath: apiRepo.repoRoot, projectKind: "git" }, // api
+            { projectId: "proj-web", projectDisplayName: "web", projectRootPath: webRepo.repoRoot, projectKind: "git" }, // web
+          ], // 结束数组
+        }; // 结束响应
+      }, // 结束 list
+    }, // 结束 projects
+  } as unknown as PaseoApi; // 转为 PaseoApi
+
+  const leadRes = await harness.hookHandler(makeBaseOpenRequest({ workspaceId: harness.workspaceId, cwd: harness.rootDir }), protocolPaseo); // 注入 Lead 工具
+  assert.ok(leadRes); // 断言注入成功
+  const attachTool = leadRes.tools.find((item) => item.name === "multi_repo_attach_service")!; // 取出 T2 工具
+
+  // 利用 git-exec spawnFn 同步注入精确 TOCTOU 竞态：当 T2 刚通过外层 localBranchExists 后、在真正执行 git worktree add 前同步抢先创建该本地分支
+  const raceBranch = "feat/race-branch"; // 竞态目标分支名
+  let raceInjected = false; // 保证仅触发一次抢先建分支
+  const { execFileSync } = await import("node:child_process"); // 引入同步执行辅助以保证 100% 确定性竞态时序
+  configureGitExecForTest({ // 包装 spawn 注入确定性 TOCTOU 竞态
+    spawnFn: ((command: string, args?: readonly string[], options?: Record<string, unknown>) => { // 拦截 git 子进程
+      const argList = args ?? []; // 读取参数
+      if (!raceInjected && argList.includes("worktree") && argList.includes("add") && argList.includes(raceBranch)) { // 在 T2 通过外层检查、即将落盘 worktree add -b 的精确间隙同步建分支
+        raceInjected = true; // 标记已注入竞态
+        execFileSync("git", ["branch", raceBranch, "main"], { cwd: webRepo.repoRoot, stdio: "ignore" }); // 同步模拟另一操作在检查与写入间隙抢先创建同名分支
+      } // 结束确定性竞态注入
+      return spawn(command, argList, options as Parameters<typeof spawn>[2]); // 启动真实 git worktree add -b
+    }) as typeof spawn, // 结束 spawnFn
+  }); // 结束测试钩子配置
+
+  const toolCtx = { agent: harness.leadAgent, paseo: protocolPaseo, signal: new AbortController().signal }; // Lead 上下文
+  const raceRes = await dispatchAgentTool(attachTool, { projectId: "proj-web", branch: raceBranch, reason: "toctou race test" }, toolCtx); // 执行 T2 挂载
+  configureGitExecForTest(); // 立即恢复原生 spawn
+
+  assert.equal(raceRes.schemaRejected, false); // Schema 通过
+  assert.equal(raceRes.result.isError, true, "TOCTOU 间隙分支已存在时 T2 必须原子拒绝，绝不回退 checkout 既有分支"); // 断言拒绝
+  assert.match(raceRes.result.text ?? "", /\[BRANCH_ALREADY_EXISTS\]/, "必须返回 [BRANCH_ALREADY_EXISTS] 错误码"); // 断言错误码
+  assert.equal(harness.getMeta().repos.some((r) => r.projectId === "proj-web"), false, "竞态失败必须零挂载"); // 校验零挂载
+  assert.equal(harness.notificationsSent.length, 0, "竞态失败必须零通知"); // 校验零通知
+  const branchRefAfter = (await runGit(webRepo.repoRoot, ["rev-parse", "--verify", `refs/heads/${raceBranch}`])).trim(); // 验证并发方创建的已有分支完好未被误删
+  assert.ok(branchRefAfter.length > 0, "回滚严禁误删竞态前已由他人创建的本地分支"); // 校验分支完好
+}); // 结束 P1-09 测试

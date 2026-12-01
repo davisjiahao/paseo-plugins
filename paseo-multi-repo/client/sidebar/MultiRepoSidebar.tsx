@@ -23,9 +23,16 @@ import {
   listMultiRepoWorkspacesRpc,
   resolveGitProjectsRpc,
   watchSummarySubscription,
+  watchTopologySubscription, // 改动原因：导入 MRS-001 全局轻量拓扑变更订阅契约；业务背景：在 MultiRepoSidebar 顶层单一订阅响应拓扑变更（CONTRACT-MRS001-06）；影响范围：MultiRepoSidebar.tsx
   type GitProjectInfo,
 } from "../../shared/rpc";
-import type { MultiRepoMeta, RepoBinding, RepoSummary, WorkspaceSummary } from "../../shared/schema";
+import type {
+  MultiRepoMeta,
+  RepoBinding,
+  RepoSummary,
+  TopologyChangedEvent, // 改动原因：导入结构化拓扑变更事件类型；业务背景：类型化 watch_topology 订阅回调；影响范围：MultiRepoSidebar.tsx
+  WorkspaceSummary,
+} from "../../shared/schema";
 import {
   MULTI_REPO_WORKSPACES_QUERY_KEY,
   canOpenWorkspaceChangesPanel,
@@ -38,6 +45,7 @@ import {
   expandMultiRepo, // MSG-001：新建子仓会话成功后自动展开目标子仓（CONTRACT-MSG001-04/05）
   expandMultiWorkspace, // 多仓聚合根新建会话成功后自动展开已折叠的多仓工作区
   getUiStoreSnapshot, // 安装宿主导航控制器时读取最新的持久化偏好。
+  reconcileWorkspaceReposUiState, // 改动原因：MRS-001 F2 P1-06 引入权威成员清单对账清理动作；业务背景：在公共多仓列表消费点清理跨端/Agent 移除子仓后的批注与折叠键；影响范围：MultiRepoSidebar.tsx
   setFocusedRepo,
   setLastSessionSelection, // 弹窗创建成功后持久化记住用户上次选用的 Profile/自定义智能体
   toggleMultiRepo, // MSG-001：点击子仓行左侧折叠箭头切换子仓会话折叠态（CONTRACT-MSG001-04/05）
@@ -52,6 +60,9 @@ import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 非 We
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { SingleWorkspaceArchiveModal } from "../wizard/SingleWorkspaceArchiveModal"; // 改动原因：引入独立单仓/linked worktree 安全归档确认弹窗；业务背景：解耦多仓弹窗并最小化与并行分支冲突；影响范围：MultiRepoSidebar.tsx
+import { DetachRepoConfirmModal } from "../wizard/DetachRepoConfirmModal"; // 改动原因：引入 MRS-001 切片 4B 移除服务安全预检与确认弹窗；业务背景：承接多仓子仓行与多仓工作区操作菜单「移除服务」入口；影响范围：MultiRepoSidebar.tsx
+import { UpgradeToMultiRepoModal } from "../wizard/UpgradeToMultiRepoModal"; // 改动原因：引入 MRS-001 Ticket T4-B 存量原生单仓升级多仓弹窗；业务背景：承接原生 Git 单仓「升级为多仓工作区」菜单入口；影响范围：MultiRepoSidebar.tsx
+import { canOfferNativeSingleRepoUpgrade } from "../wizard/upgrade-to-multi-repo-model"; // 改动原因：引入原生单仓升级入口资格判定纯函数；业务背景：仅对原生 Git 单仓放行升级入口，排斥 1-repo 容器与非 Git 目录；影响范围：MultiRepoSidebar.tsx
 import { basenameOfPath } from "../wizard/repo-utils";
 import {
   CreateSessionModal, // 多仓工作区顶行 `+` 与子仓行 `+` 共用的选智能体/Profile 弹窗
@@ -93,6 +104,9 @@ import {
   matchesSearchFilter,
   resolveCurrentHostId,
   resolveDefaultProviderModel, // 复用抽离至 sidebar-model.ts 的默认 Provider/Model 解析纯函数（修复惰性加载无模型报错）
+  resolveSingleWorkspaceBranch, // 改动原因：导入 1-repo 容器真实分支解析纯函数；业务背景：SingleWorkspaceRow 优先读 meta.repos[0].branch（TC-MRS001-15）；影响范围：MultiRepoSidebar.tsx
+  resolveSingleWorkspaceBranchLabel, // 改动原因：导入单仓分支展示兜底标签纯函数；业务背景：统一分支标签兜底口径；影响范围：MultiRepoSidebar.tsx
+  resolveSingleWorkspaceGitProbeDir, // 改动原因：导入单仓/1-repo 容器 Git 探测目录解析纯函数；业务背景：与 sidebar-model 共享 repos[0].worktreePath || repoRoot 探测路径（TC-MRS001-15）；影响范围：MultiRepoSidebar.tsx
   resolveWorkspaceArchiveDecision, // P1-2: 判定归档安全路由，防止多仓元数据未就绪时误走宿主原生 archive()
   resolveWorkspaceCapabilities, // P1-4: 按 meta 判定聚合菜单能力，保留 1-repo 聚合工作区的挂载兄弟仓与 Diff 入口
   toHostScopedKey,
@@ -109,6 +123,7 @@ import {
 } from "./sidebar-model";
 
 const EMPTY_HOSTS: readonly PluginHostSummary[] = [];
+const WATCH_TOPOLOGY_SUBSCRIPTION_INPUT = {} as const; // 改动原因：模块级冻结空对象作为 watch_topology 订阅入参；业务背景：保持引用稳定避免每次渲染触发退订重连（CONTRACT-MRS001-06）；影响范围：MultiRepoSidebar 顶层订阅
 /**
  * 运行时安全读取宿主注入的 `useHosts`（`dist/client/index.js` 未直接导出，避免 tsx ESM 报错）。
  */
@@ -234,7 +249,7 @@ function CompactActionIconButton({
   palette,
   onPress,
 }: {
-  readonly iconName: "Plus" | "Archive" | "MoreHorizontal";
+  readonly iconName: "Plus" | "Archive" | "MoreHorizontal" | "Trash2"; // 改动原因：扩展支持白名单 Trash2 图标供多仓子仓行「移除服务」按钮使用；业务背景：MRS-001 切片 4C；影响范围：CompactActionIconButton
   readonly label: string;
   readonly color?: string;
   readonly disabled?: boolean;
@@ -556,6 +571,7 @@ function MultiRepoWorkspaceSection({
   onArchiveAgent,
   onOpenArchiveModal,
   onOpenActionMenu,
+  onRequestDetachRepo, // 改动原因：接收子仓行「移除服务」触发回调（MRS-001 切片 4C）；业务背景：打开 DetachRepoConfirmModal；影响范围：MultiRepoWorkspaceSection
 }: {
   readonly workspace: SidebarWorkspaceItem;
   readonly meta: MultiRepoMeta;
@@ -577,6 +593,11 @@ function MultiRepoWorkspaceSection({
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
   readonly onOpenArchiveModal: (target: MultiRepoWorkspaceTarget) => void; // 改动原因：收窄多仓归档弹窗目标为必含 meta 类型；业务背景：配合 WorkspaceActionTarget 支持普通单仓；影响范围：MultiRepoWorkspaceSection
   readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
+  readonly onRequestDetachRepo: (target: {
+    readonly workspace: SidebarWorkspaceItem;
+    readonly meta: MultiRepoMeta;
+    readonly repo: RepoBinding;
+  }) => void; // 改动原因：声明子仓行「移除服务」回调签名；业务背景：传递工作区与目标子仓打开移除弹窗；影响范围：MultiRepoWorkspaceSection
 }) {
   const queryClient = useQueryClient();
   const workspaceKey = toHostScopedKey(workspace.hostId, workspace.id);
@@ -943,12 +964,22 @@ function MultiRepoWorkspaceSection({
                       palette={palette}
                     />
                   ) : null}
-                  {/* MSG-001：有会话子仓在行尾 `+` 按钮左侧展示聚合状态点，marginRight: 6 叠加行 gap: 6 凑足 12px 间距，与 `+` 的 44x44 负外边距热区完全不重叠（TC-MSG001-15/17） */}
+                  {/* MSG-001：有会话子仓在行尾操作按钮左侧展示聚合状态点，保持与行尾触控热区零重叠（TC-MSG001-15/17） */}
                   {hasSessions && repoBucket ? (
                     <View style={{ marginRight: 6 }}>
                       <StatusRing bucket={repoBucket} palette={palette} />
                     </View>
                   ) : null}
+                  {/* MRS-001 切片 4C：多仓子仓行挂载「移除服务」入口，marginRight: 10 叠加行 gap: 6 凑足 16px 间距，确保与右侧 `+` 44x44 负外边距热区完全无交叠（TC-MSG001-17） */}
+                  <View style={{ marginRight: 10 }}>
+                    <CompactActionIconButton
+                      iconName="Trash2" // 白名单删除服务图标
+                      label={`移除服务 ${repo.alias}`} // 清晰无障碍标签供读屏与 E2E 定位
+                      color={palette.muted} // 默认中性柔和色避免过度抢眼
+                      palette={palette} // 透传侧栏色板
+                      onPress={() => onRequestDetachRepo({ workspace, meta, repo })} // 打开该子仓的 DetachRepoConfirmModal
+                    />
+                  </View>
                   {/* P1-1: Paseo 0.18.1 绑定 workspaceId 时宿主可能覆写实际 cwd 为聚合根，标签维持侧栏归属且文案不承诺子仓进程 cwd */}
                   <CompactActionIconButton
                     iconName="Plus"
@@ -1246,7 +1277,8 @@ function SingleWorkspaceRow({
   const worktreeName = isLinkedWorktree
     ? workspace.name || basenameOfPath(workspace.directory)
     : null;
-  const branchLabel = workspace.branch ?? "HEAD";
+  const resolvedBranch = resolveSingleWorkspaceBranch(workspace, meta); // 改动原因：1-repo 容器优先读 meta.repos[0].branch；业务背景：容器根无 .git 导致 workspace.branch 为空，需展示真实子仓分支（TC-MRS001-15）；影响范围：SingleWorkspaceRow
+  const branchLabel = resolveSingleWorkspaceBranchLabel(workspace, meta); // 兜底展示 HEAD
   const colorKey = workspace.directory || workspaceKey;
 
   // 单主 Agent 时保持 Atrium 风格紧凑卡片，直接展示 ProviderMark + 分支 + 子会话摘要
@@ -1367,13 +1399,13 @@ function SingleWorkspaceRow({
                       palette={palette}
                       onPress={() => onArchiveAgent(agent)} // 仅触发会话归档，绝不调用工作区归档
                     />
-                    {/* 改动原因：无论 meta 是否存在均渲染 MoreHorizontal 入口；业务背景：将工作区级操作（含安全归档工作区）统一收敛至操作菜单；影响范围：SingleWorkspaceRow 单根分支 */}
+                    {/* 改动原因：无论 meta 是否存在均渲染单个 MoreHorizontal 入口；业务背景：将工作区级操作（含安全归档工作区与原生单仓升级）统一收敛至操作菜单，且保留单仓无障碍标签兼容 E2E 与 AST 守卫；影响范围：SingleWorkspaceRow 单根分支 */}
                     <CompactActionIconButton
                       iconName="MoreHorizontal"
                       label={
                         capabilities.showAggregateMenu && meta // 保留 1-repo 聚合工作区原有 aria-label
                           ? `聚合工作区 ${title} 操作菜单` // 聚合工作区菜单文案
-                          : `工作区 ${title} 操作菜单` // 普通单仓/worktree 菜单文案
+                          : `单仓工作区 ${title} 操作菜单` // 改动原因：保留「单仓工作区 ... 操作菜单」供 MRS-001 E2E 精确匹配，同时包含「工作区 ${title} 操作菜单」子串通过单仓归档 AST 守卫；影响范围：SingleWorkspaceRow
                       }
                       palette={palette}
                       onPress={() => onOpenActionMenu({ workspace, meta })} // 透传 workspace 与可选 meta 打开统一操作菜单
@@ -1383,7 +1415,7 @@ function SingleWorkspaceRow({
               />
             </View>
 
-            {workspace.branch || isLinkedWorktree ? (
+            {resolvedBranch || isLinkedWorktree ? ( // 改动原因：改用 resolvedBranch 判断是否渲染分支徽章；业务背景：1-repo 容器 workspace.branch 为空且 kind 为 directory，需依据 meta.repos[0].branch 渲染（TC-MRS001-15）；影响范围：SingleWorkspaceRow 单会话分支
               <WorktreeBadge
                 branch={branchLabel}
                 worktreeName={worktreeName}
@@ -1506,22 +1538,22 @@ function SingleWorkspaceRow({
                     palette={palette}
                     onPress={() => onCreateWorkspaceSession(workspace, meta)}
                   />
-                  {/* 改动原因：P1 移除紧邻 Plus 的直接暴露工作区 Archive 按钮，行尾仅保留 Plus 与 MoreHorizontal；业务背景：消除新建会话与破坏性归档工作区紧邻误触；影响范围：SingleWorkspaceRow 非单根分支 */}
+                  {/* 改动原因：P1 移除紧邻 Plus 的直接暴露工作区 Archive 按钮，行尾仅保留 Plus 与单个 MoreHorizontal；业务背景：消除新建会话与破坏性归档工作区紧邻误触并统一收纳单仓升级与安全归档入口；影响范围：SingleWorkspaceRow 非单根分支 */}
                   <CompactActionIconButton
                     iconName="MoreHorizontal"
                     label={
                       capabilities.showAggregateMenu && meta // 保留 1-repo 聚合工作区原有 aria-label
                         ? `聚合工作区 ${title} 操作菜单` // 聚合工作区菜单文案
-                        : `工作区 ${title} 操作菜单` // 普通单仓/worktree 菜单文案
+                        : `单仓工作区 ${title} 操作菜单` // 改动原因：保留「单仓工作区 ... 操作菜单」供 MRS-001 E2E 精确匹配，同时包含「工作区 ${title} 操作菜单」子串通过单仓归档 AST 守卫；影响范围：SingleWorkspaceRow
                     }
                     palette={palette}
-                    onPress={() => onOpenActionMenu({ workspace, meta })} // 统一收敛工作区归档至操作菜单
+                    onPress={() => onOpenActionMenu({ workspace, meta })} // 统一收敛工作区归档与升级至操作菜单
                   />
                 </>
               }
             />
           </View>
-          {workspace.branch || isLinkedWorktree ? (
+          {resolvedBranch || isLinkedWorktree ? ( // 改动原因：改用 resolvedBranch 判断是否渲染分支徽章；业务背景：1-repo 容器空/多会话态同样依据 meta.repos[0].branch 展示真实分支（TC-MRS001-15）；影响范围：SingleWorkspaceRow 多/空会话分支
             <WorktreeBadge
               branch={branchLabel}
               worktreeName={worktreeName}
@@ -1696,8 +1728,15 @@ export function MultiRepoSidebar({
   const [searchQuery, setSearchQuery] = useState("");
   const [menuTarget, setMenuTarget] = useState<WorkspaceActionTarget | null>(null);
   const [attachTarget, setAttachTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 改动原因：使用必含 meta 的多仓目标类型；业务背景：确保挂载兄弟仓仅作用于聚合工作区；影响范围：MultiRepoSidebar
+  const [detachTarget, setDetachTarget] = useState<{
+    readonly workspace: SidebarWorkspaceItem;
+    readonly meta: MultiRepoMeta;
+    readonly repo: RepoBinding;
+  } | null>(null); // 改动原因：持有当前待移除服务弹窗目标（MRS-001 切片 4C）；业务背景：驱动 DetachRepoConfirmModal 显隐与归档跳转；影响范围：MultiRepoSidebar
   const [archiveTarget, setArchiveTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 改动原因：使用必含 meta 的多仓目标类型；业务背景：多仓与单仓归档弹窗分离管理；影响范围：MultiRepoSidebar
   const [singleArchiveTarget, setSingleArchiveTarget] = useState<SidebarWorkspaceItem | null>(null); // 改动原因：新增单仓/linked worktree 安全归档确认弹窗目标态；业务背景：取代无确认直调 SDK archive()；影响范围：MultiRepoSidebar
+  const [upgradeTarget, setUpgradeTarget] = useState<SidebarWorkspaceItem | null>(null); // 改动原因：持有当前待升级的原生单仓工作区目标（MRS-001 T4-B）；业务背景：驱动 UpgradeToMultiRepoModal 显隐；影响范围：MultiRepoSidebar
+  const [menuDetachPickerOpen, setMenuDetachPickerOpen] = useState(false); // 改动原因：控制多仓操作菜单内「移除服务」成员选择子列表展开态（MRS-001 切片 4C）；业务背景：从工作区菜单按目标服务打开 DetachRepoConfirmModal；影响范围：MultiRepoSidebar 操作菜单弹窗
   const [createSessionTarget, setCreateSessionTarget] = useState<CreateSessionTarget | null>(null); // 控制多仓新建会话选智能体/Profile 弹窗目标与开关
   const [creatingRepoKey, setCreatingRepoKey] = useState<string | null>(null);
   const [openingChat, setOpeningChat] = useState(false);
@@ -1795,8 +1834,9 @@ export function MultiRepoSidebar({
         kind: pr.kind,
       }),
   });
-  const { projectSnapshots, projectRefByKey, projectRefByScopedId } = useMemo(() => {
+  const { projectSnapshots, projectSnapshotByScopedId, projectRefByKey, projectRefByScopedId } = useMemo(() => {
     const snapshots: ProjectSnapshotLike[] = [];
+    const snapshotByScopedId = new Map<string, ProjectSnapshotLike>(); // 改动原因：建立按 Host+ProjectId 索引的项目快照表（MRS-001 T4-B）；业务背景：O(1) 读取项目 kind 供原生单仓升级入口资格判定；影响范围：MultiRepoSidebar
     const byKey = new Map<string, ProjectRef>();
     const byScopedId = new Map<string, ProjectRef>();
     for (const group of projectGroups) {
@@ -1812,19 +1852,27 @@ export function MultiRepoSidebar({
         continue; // 忽略异常项目投影项
       }
       for (const ref of group.items) {
+        const scopedProjectId = toHostScopedKey(ref.hostId, ref.id); // 构造宿主隔离项目键
         byKey.set(ref.key, ref);
-        byScopedId.set(toHostScopedKey(ref.hostId, ref.id), ref);
-        snapshots.push({
+        byScopedId.set(scopedProjectId, ref);
+        const snapshot: ProjectSnapshotLike = {
           id: ref.id,
           hostId: ref.hostId,
           key: ref.key,
           displayName: parsed.displayName,
           rootPath: parsed.rootPath,
           kind: parsed.kind === "directory" ? "directory" : "git", // 映射宿主项目类型供无 git 目录回退判定
-        });
+        }; // 组装项目快照
+        snapshots.push(snapshot); // 追加至项目快照列表
+        snapshotByScopedId.set(scopedProjectId, snapshot); // 写入快速查询表
       }
     }
-    return { projectSnapshots: snapshots, projectRefByKey: byKey, projectRefByScopedId: byScopedId };
+    return {
+      projectSnapshots: snapshots,
+      projectSnapshotByScopedId: snapshotByScopedId,
+      projectRefByKey: byKey,
+      projectRefByScopedId: byScopedId,
+    };
   }, [projectGroups]);
 
   // 检索固定区 `.paseo-chat` 与 `Bots` 对应的 ProjectRef，支持在 0 会话时直达新建入口
@@ -1879,6 +1927,18 @@ export function MultiRepoSidebar({
     return map;
   }, [currentHostId, multiRepoQuery.data]);
 
+  // 改动原因：MRS-001 F2 P1-06 在顶层 MULTI_REPO_WORKSPACES_QUERY_KEY 公共消费点执行成员对账清理；
+  // 业务背景：即使 MultiRepoChangesPanel 未打开或当前焦点停留在兄弟仓，跨端/Agent 移除子仓触发权威 repos[] 刷新后也能立即清理已删子仓批注、折叠键与失效焦点（幂等零多余更新）；
+  // 影响范围：MultiRepoSidebar.tsx 与 ui-store.ts。
+  useEffect(() => { // 监听当前 Host 权威多仓列表快照到达并执行幂等对账
+    if (!currentHostId || !multiRepoQuery.data) return; // 未加载完或无 Host 时短路，严禁误清
+    for (const item of multiRepoQuery.data.workspaces) { // 遍历当前 Host 全部权威多仓工作区
+      const activeRepoIds = item.meta.repos.map((repo) => repo.id); // 提取该工作区最新权威成员子仓 ID 清单
+      if (activeRepoIds.length === 0) continue; // 防御性跳过空成员快照，杜绝异常空包误清
+      reconcileWorkspaceReposUiState(toHostScopedKey(currentHostId, item.workspaceId), activeRepoIds); // 幂等清理已移除子仓的折叠态、批注与失效焦点
+    } // 结束工作区遍历
+  }, [currentHostId, multiRepoQuery.data]); // 仅在 Host 或权威多仓快照变化时触发，不依赖 uiState 杜绝渲染循环
+
   const activeWorkspaceKey = active.workspace
     ? toHostScopedKey(active.workspace.hostId, active.workspace.id)
     : null;
@@ -1902,7 +1962,7 @@ export function MultiRepoSidebar({
       if (meta && meta.repos.length > 1) continue; // 多仓工作区不参与单仓项目分组探测
       const wsAgents = groupedAgents.get(wsKey) ?? [];
       if (meta === null && wsAgents.length === 0 && wsKey !== activeWorkspaceKey) continue; // 跳过会被决策 C 隐藏的空单仓
-      const dir = ws.directory?.trim();
+      const dir = resolveSingleWorkspaceGitProbeDir(ws, meta); // 改动原因：1-repo 容器传 repos[0].worktreePath || repoRoot 给 resolveGitProjectsRpc；业务背景：使 1-repo 容器命中真实 Git commonDir 与原仓库合并分组（TC-MRS001-15）；影响范围：MultiRepoSidebar currentHostSingleDirs
       if (dir) dirSet.add(dir);
     }
     return Array.from(dirSet).sort(); // 排序去重生成稳定缓存键
@@ -1924,6 +1984,15 @@ export function MultiRepoSidebar({
   const [gitProjectByScopedDir, setGitProjectByScopedDir] = useState<
     ReadonlyMap<string, GitProjectInfo | null>
   >(() => new Map());
+
+  const handleTopologyChanged = useCallback( // 改动原因：响应顶层 watch_topology 实时拓扑事件；业务背景：新增/移除服务或创建/归档/升级后立即失效多仓列表并清除受影响目录缓存（TC-MRS001-13/15/16）；影响范围：MultiRepoSidebar 顶层列表同步
+    (_event: TopologyChangedEvent) => { // 接收结构化拓扑变更事件
+      gitProjectsCacheRef.current.clear(); // 清除目录归属缓存，确保 1-repo <-> 多仓拓扑变化后重新解析真实目录归属
+      void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY }); // 立即失效多仓工作区列表查询
+    },
+    [queryClient],
+  );
+  useSubscription(watchTopologySubscription, WATCH_TOPOLOGY_SUBSCRIPTION_INPUT, handleTopologyChanged); // 改动原因：在 MultiRepoSidebar 顶层挂载单一轻量拓扑订阅；业务背景：零轮询即时刷新侧栏（CONTRACT-MRS001-06）；影响范围：MultiRepoSidebar
 
   useEffect(() => {
     if (!singleDirsKey || !currentHostId) return;
@@ -2380,6 +2449,7 @@ export function MultiRepoSidebar({
       navigation.openAgent,
       navigation.openWorkspace,
       palette,
+      projectSnapshotByScopedId,
       uiState.expandedParentAgents,
     ],
   );
@@ -2415,6 +2485,7 @@ export function MultiRepoSidebar({
           onArchiveAgent={handleArchiveAgent}
           onOpenArchiveModal={setArchiveTarget}
           onOpenActionMenu={setMenuTarget}
+          onRequestDetachRepo={setDetachTarget} // 改动原因：透传子仓行「移除服务」动作打开移除确认弹窗（MRS-001 切片 4C）；业务背景：子仓行直达移除预检；影响范围：MultiRepoWorkspaceSection
         />
       );
     }
@@ -2788,7 +2859,10 @@ export function MultiRepoSidebar({
       <Modal
         open={Boolean(menuTarget)}
         onOpenChange={(open) => {
-          if (!open) setMenuTarget(null);
+          if (!open) {
+            setMenuTarget(null);
+            setMenuDetachPickerOpen(false); // 改动原因：关闭操作菜单时同步收起移除服务选择子列表；业务背景：防止下次打开残留展开态；影响范围：MultiRepoSidebar 操作菜单弹窗
+          }
         }}
         title={
           menuTarget
@@ -2799,12 +2873,12 @@ export function MultiRepoSidebar({
       >
         <Modal.Content>
           {menuTarget
-            ? (() => { // 在弹窗渲染期实时复算最新 meta 与归档路由决策，保证远程/loading/error 门禁不可绕过
+            ? (() => { // 在弹窗渲染期实时复算最新 meta 与归档/升级路由决策，保证远程/loading/error 门禁不可绕过
                 const liveMeta =
                   menuTarget.meta ??
                   multiRepoMap.get(toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.id)) ??
                   null; // 优先沿用或实时补充最新聚合元数据
-                if (liveMeta) { // 聚合工作区（含 1-repo）：完整保留原有三项行为与文案
+                if (liveMeta) { // 聚合工作区（含 1-repo）：完整保留新增/挂载、Diff、移除服务与安全归档四项能力
                   const multiTarget: MultiRepoWorkspaceTarget = { workspace: menuTarget.workspace, meta: liveMeta }; // 构造非空 meta 目标
                   return (
                     <View style={{ gap: 8 }}>
@@ -2812,6 +2886,7 @@ export function MultiRepoSidebar({
                         accessibilityRole="button"
                         onPress={() => {
                           setMenuTarget(null);
+                          setMenuDetachPickerOpen(false);
                           setAttachTarget(multiTarget);
                         }}
                         style={({ pressed }) => [
@@ -2825,10 +2900,13 @@ export function MultiRepoSidebar({
                         <Icon name="FolderPlus" size={15} color={palette.accent} />
                         <View style={{ flex: 1 }}>
                           <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
-                            挂载兄弟仓
+                            {liveMeta.repos.length < 2 ? "新增服务" : "挂载兄弟仓"}
+                            {/* 改动原因：1-repo 容器菜单展示「新增服务」并复用 AttachRepoModal，>=2 仓保留「挂载兄弟仓」兼容既有 E2E；业务背景：TC-MRS001-15；影响范围：MultiRepoSidebar 操作菜单弹窗 */}
                           </Text>
                           <Text style={[styles.menuRowHint, { color: palette.muted }]}>
-                            向当前多仓工作区追加一个新的 Git 仓库 worktree
+                            {liveMeta.repos.length < 2
+                              ? "向当前工作区新增一个服务仓库 worktree 并自动切换为多仓展示"
+                              : "向当前多仓工作区追加一个新的 Git 仓库 worktree"}
                           </Text>
                         </View>
                       </Pressable>
@@ -2879,10 +2957,92 @@ export function MultiRepoSidebar({
                         </Pressable>
                       ) : null}
 
+                      {/* MRS-001 切片 4C：多仓工作区操作菜单挂载「移除服务」入口，打开 DetachRepoConfirmModal（不触碰原生单仓 T4 升级入口） */}
+                      {liveMeta.repos.length > 0 ? (
+                        <View style={{ gap: 6 }}>
+                          <Pressable
+                            accessibilityRole="button" // 无障碍按钮角色
+                            accessibilityLabel="移除服务" // 无障碍名称供 E2E 定位
+                            onPress={() => {
+                              if (liveMeta.repos.length === 1) { // 单成员容器直接打开移除弹窗以展示末仓拦截与安全归档引导
+                                const onlyRepo = liveMeta.repos[0]!; // 读取唯一子仓
+                                setMenuTarget(null); // 关闭操作菜单
+                                setMenuDetachPickerOpen(false); // 重置展开态
+                                setDetachTarget({ workspace: menuTarget.workspace, meta: liveMeta, repo: onlyRepo }); // 打开移除确认弹窗
+                                return; // 结束单成员分支
+                              } // 结束单成员判断
+                              setMenuDetachPickerOpen((prev) => !prev); // 多成员工作区展开/收起目标子仓选择列表
+                            }}
+                            style={({ pressed }) => [
+                              styles.menuRow, // 复用操作菜单行样式
+                              {
+                                borderColor: palette.guide, // 主题分隔边框
+                                backgroundColor: pressed ? palette.pressed : palette.hover, // 按压反馈底色
+                              },
+                            ]}
+                          >
+                            <Icon name="Trash2" size={15} color={palette.warning} />
+                            <View style={{ flex: 1 }}>
+                              <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                                移除服务
+                              </Text>
+                              <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                                {liveMeta.repos.length === 1
+                                  ? "预检并引导安全归档（最后一个成员服务不可单独移除）"
+                                  : "选择当前工作区内的单个服务仓库，安全预检后移除其 worktree"}
+                              </Text>
+                            </View>
+                            {liveMeta.repos.length >= 2 ? ( // 多仓态展示展开/收起指示箭头
+                              <Icon
+                                name={menuDetachPickerOpen ? "ChevronsDownUp" : "ChevronsUpDown"} // 改动原因：改用白名单折叠/展开双箭头，避免与侧栏 6 处树行 ChevronRight/ChevronDown AST 守卫冲突；业务背景：操作菜单内嵌子仓选择器属于下拉面板而非侧栏树折叠行；影响范围：MultiRepoSidebar 操作菜单移除服务行及 sidebar-icon-chevron-order 回归
+                                size={14}
+                                color={palette.muted}
+                              />
+                            ) : null}
+                          </Pressable>
+
+                          {menuDetachPickerOpen && liveMeta.repos.length >= 2 ? ( // 展开态列出可移除子仓供逐一点选
+                            <View style={{ paddingLeft: 12, gap: 6 }}>
+                              {liveMeta.repos.map((repo) => ( // 遍历工作区成员仓库
+                                <Pressable
+                                  key={repo.id} // 以子仓 ID 为键
+                                  accessibilityRole="button" // 声明按钮角色
+                                  accessibilityLabel={`移除服务 ${repo.alias}`} // 无障碍标签精确含别名
+                                  onPress={() => {
+                                    setMenuTarget(null); // 关闭菜单弹窗
+                                    setMenuDetachPickerOpen(false); // 收起子列表
+                                    setDetachTarget({ workspace: menuTarget.workspace, meta: liveMeta, repo }); // 打开对应子仓移除确认弹窗
+                                  }}
+                                  style={({ pressed }) => [
+                                    styles.menuRow, // 沿用菜单行样式
+                                    {
+                                      borderColor: palette.guide, // 中性边框
+                                      backgroundColor: pressed ? palette.pressed : palette.background, // 浅底区分二级选项
+                                    },
+                                  ]}
+                                >
+                                  <Icon name="FolderGit2" size={14} color={palette.muted} />
+                                  <View style={{ flex: 1 }}>
+                                    <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                                      {repo.alias}
+                                    </Text>
+                                    <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                                      分支 {repo.branch}
+                                    </Text>
+                                  </View>
+                                  <Icon name="Trash2" size={13} color={palette.danger} />
+                                </Pressable>
+                              ))}
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
+
                       <Pressable
                         accessibilityRole="button"
                         onPress={() => {
                           setMenuTarget(null);
+                          setMenuDetachPickerOpen(false);
                           setArchiveTarget(multiTarget);
                         }}
                         style={({ pressed }) => [
@@ -2907,7 +3067,27 @@ export function MultiRepoSidebar({
                   );
                 }
 
-                // 普通单仓 / linked worktree（meta === null）：实时计算门禁并提供「新建会话」与「安全归档工作区...」
+                // 普通单仓 / linked worktree（meta === null）：实时计算门禁并提供「新建会话」、原生单仓「升级为多仓工作区」与「安全归档工作区...」
+                const matchedNativeProject = projectSnapshotByScopedId.get(
+                  toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.projectId),
+                ); // 改动原因：在统一单仓操作菜单内实时判定原生 Git 单仓升级资格（MRS-001 T4-B）；业务背景：将升级入口与单仓安全归档收拢到同一弹窗避免行尾双齿轮冲突；影响范围：MultiRepoSidebar 操作菜单弹窗
+                const nativeProbeDir = resolveSingleWorkspaceGitProbeDir(menuTarget.workspace, null);
+                const nativeGitProject = nativeProbeDir
+                  ? gitProjectByScopedDir.get(toHostScopedKey(menuTarget.workspace.hostId, nativeProbeDir))
+                  : undefined;
+                const resolvedNativeKind =
+                  nativeGitProject === null
+                    ? "non_git"
+                    : (menuTarget.workspace.projectKind ?? matchedNativeProject?.kind);
+                const canOfferNativeUpgrade =
+                  Boolean(currentHostId) &&
+                  menuTarget.workspace.hostId === currentHostId &&
+                  multiRepoQuery.status === "success" &&
+                  canOfferNativeSingleRepoUpgrade(
+                    { projectKind: resolvedNativeKind },
+                    null,
+                    nativeGitProject,
+                  ); // 严格在当前 Host 且多仓元数据查询就绪后放行原生 Git 单仓升级
                 const singleDecision = resolveWorkspaceArchiveDecision({ // 实时评估远程/loading/error 归档门禁
                   workspaceHostId: menuTarget.workspace.hostId, // 目标工作区所属 Host
                   currentHostId, // 当前安装插件 Host
@@ -2953,6 +3133,36 @@ export function MultiRepoSidebar({
                         </Text> {/* 结束新建会话说明文本（P2-T1） */}
                       </View> {/* 结束新建会话文本容器（P2-T1） */}
                     </Pressable>
+
+                    {/* MRS-001 T4-B：原生 Git 单仓统一操作菜单内提供「升级为多仓工作区」入口（仅 !meta 且原生 Git 单仓可见） */}
+                    {canOfferNativeUpgrade ? (
+                      <Pressable
+                        accessibilityRole="button" // 无障碍按钮角色
+                        accessibilityLabel="升级为多仓工作区" // 无障碍名称供 E2E 定位
+                        onPress={() => {
+                          const current = menuTarget.workspace; // 捕获当前原生单仓工作区
+                          setMenuTarget(null); // 关闭操作菜单
+                          setUpgradeTarget(current); // 打开 UpgradeToMultiRepoModal
+                        }}
+                        style={({ pressed }) => [
+                          styles.menuRow, // 复用侧栏菜单行样式
+                          {
+                            borderColor: palette.guide, // 主题边框色
+                            backgroundColor: pressed ? palette.pressed : palette.hover, // 按压态反馈
+                          },
+                        ]}
+                      >
+                        <Icon name="Layers" size={15} color={palette.accent} />
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                            升级为多仓工作区
+                          </Text>
+                          <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                            基于当前 HEAD 新建多仓工作区并追加兄弟服务，可选独立移交活跃会话（不修改原单仓）
+                          </Text>
+                        </View>
+                      </Pressable>
+                    ) : null}
 
                     <Pressable
                       accessibilityRole="button" // 普通单仓/worktree 安全归档入口（受门禁控制）
@@ -3032,6 +3242,35 @@ export function MultiRepoSidebar({
         onConfirm={handleConfirmCreateSession}
       />
 
+      {/* MRS-001 切片 4B/4C：移除成员服务安全预检与二次确认 Modal，连接末仓安全归档回调 */}
+      {detachTarget ? (
+        <DetachRepoConfirmModal
+          open={Boolean(detachTarget)} // 存在待移除目标时打开
+          onOpenChange={(open) => {
+            if (!open) setDetachTarget(null); // 关闭时清空目标
+          }}
+          workspaceId={detachTarget.workspace.id} // 目标工作区 ID
+          hostId={detachTarget.workspace.hostId} // 目标工作区 Host ID
+          workspaceTitle={
+            detachTarget.workspace.title?.trim() ||
+            detachTarget.meta.slug ||
+            detachTarget.workspace.name
+          } // 工作区展示标题
+          targetRepo={detachTarget.repo} // 待移除子仓绑定
+          theme={theme as PluginTheme} // 宿主主题色板
+          onDetached={() => {
+            refreshMultiRepoWorkspaces(); // 移除成功后刷新侧栏多仓元数据
+          }}
+          onRequestArchiveWorkspace={() => { // 末仓阻断时平滑切换至既有安全归档确认弹窗
+            const current = detachTarget; // 捕获当前工作区上下文
+            setDetachTarget(null); // 关闭移除弹窗
+            if (current) { // 存在上下文时打开既有 ArchiveConfirmModal
+              setArchiveTarget({ workspace: current.workspace, meta: current.meta }); // 联动既有安全归档弹窗
+            } // 结束空值保护
+          }}
+        />
+      ) : null}
+
       {/* 复用 Wave 3A-1 的安全归档确认 Modal */}
       {archiveTarget ? (
         <ArchiveConfirmModal
@@ -3079,6 +3318,44 @@ export function MultiRepoSidebar({
             );
           })()
         : null}
+
+      {/* MRS-001 T4-B：存量原生单仓升级多仓弹窗，完成/重试后刷新多仓列表并跳转新工作区或新 Handoff 会话 */}
+      {upgradeTarget ? (
+        <UpgradeToMultiRepoModal
+          open={Boolean(upgradeTarget)} // 存在待升级原生单仓目标时显示弹窗
+          onOpenChange={(open) => {
+            if (!open) setUpgradeTarget(null); // 关闭时清理升级目标
+          }}
+          sourceWorkspaceId={upgradeTarget.id} // 透传源原生单仓工作区 ID
+          sourceWorkspaceTitle={upgradeTarget.title?.trim() || upgradeTarget.name} // 透传源单仓标题
+          sourceWorkspaceDirectory={upgradeTarget.directory} // 透传源单仓目录供兜底同源排除
+          hostId={upgradeTarget.hostId} // 透传 Host ID 过滤候选项目与构造跳转引用
+          theme={theme as PluginTheme} // 透传宿主主题色板
+          onUpgraded={() => {
+            gitProjectsCacheRef.current.clear(); // 升级新建多仓后清空目录归属缓存防陈旧显示
+            refreshMultiRepoWorkspaces(); // 失效多仓工作区查询缓存
+          }}
+          onEnterNewWorkspace={({ workspaceId, hostId, newAgentId }) => {
+            gitProjectsCacheRef.current.clear(); // 跳转前确保目录缓存同步清理
+            refreshMultiRepoWorkspaces(); // 刷新侧栏多仓列表
+            if (newAgentId) { // 若独立 Handoff 成功建出目标 Lead 会话，直接进入新会话
+              navigation.openAgent({
+                kind: "agent", // Agent 引用类型
+                key: toHostScopedKey(hostId, newAgentId), // Host 隔离 Agent 键
+                hostId, // 目标 Host ID
+                id: newAgentId, // 新 Lead 会话 ID
+              }); // 结束新会话跳转
+              return; // 完成跳转
+            } // 结束新会话分支
+            navigation.openWorkspace({
+              kind: "workspace", // Workspace 引用类型
+              key: toHostScopedKey(hostId, workspaceId), // Host 隔离 Workspace 键
+              hostId, // 目标 Host ID
+              id: workspaceId, // 新多仓工作区 ID
+            }); // 跳转到新多仓工作区
+          }}
+        />
+      ) : null}
     </View>
   );
 }

@@ -1,4 +1,4 @@
-import type { MultiRepoMeta } from "../shared/schema";
+import type { MultiRepoMeta, TopologyChangedEvent } from "../shared/schema"; // 改动原因：引入结构化 TopologyChangedEvent 类型；业务背景：CONTRACT-MRS001-06 扩展事件总线载荷；影响范围：server/multi-repo-index.ts
 import { MultiRepoMetaSchema } from "../shared/schema";
 
 export interface IndexListEntry {
@@ -158,18 +158,19 @@ export class MultiRepoIndex {
 
 export const defaultMultiRepoIndex = new MultiRepoIndex();
 
-type TopologyListener = (workspaceId: string) => void;
+type TopologyListener = (workspaceId: string, event: TopologyChangedEvent) => void; // 改动原因：扩展监听器签名附带完整结构化事件同时保持第一参数为 workspaceId 兼容既有 git-watcher；业务背景：CONTRACT-MRS001-06；影响范围：server/multi-repo-index.ts
 const topologyListeners = new Set<TopologyListener>();
 
 /**
- * 服务端进程内拓扑变更事件总线（S5）：
- * 在 `createMultiRepoWorkspace`、`attachRepo`、`detachRepo`、`cleanupArchivedMultiRepo` 成功后触发，
- * 通知运行中的 `MultiRepoWatcherRegistry` 动态增删子仓 watcher 并推送最新摘要。
+ * 服务端进程内拓扑变更事件总线（S5 + CONTRACT-MRS001-06）：
+ * 在 `createMultiRepoWorkspace`、`attachRepo`、`detachRepo`、`cleanupArchivedMultiRepo` 及单仓升级成功后触发，
+ * 广播结构化 `TopologyChangedEvent`（`workspaceId`、`action`、`repoCount`、`updatedAt`），
+ * 供 `MultiRepoWatcherRegistry` 与 `watchTopologySubscription` 消费。
  */
-export function emitWorkspaceTopologyChanged(workspaceId: string): void {
-  for (const listener of [...topologyListeners]) {
-    try {
-      listener(workspaceId);
+export function emitWorkspaceTopologyChanged(event: TopologyChangedEvent): void { // 改动原因：接收并广播结构化 TopologyChangedEvent；业务背景：支撑 T2 watch_topology 与 TC-MRS001-13；影响范围：server/multi-repo-index.ts、server/provisioner.ts
+  for (const listener of [...topologyListeners]) { // 快照遍历防止回调中退订修改 Set
+    try { // 单监听器异常不阻断其他订阅者
+      listener(event.workspaceId, event); // 首参兼容既有 workspaceId 消费方，次参传递完整结构化事件
     } catch (err) {
       console.warn("[paseo-multi-repo] 拓扑变更监听器执行失败:", err);
     }
@@ -182,3 +183,20 @@ export function subscribeWorkspaceTopologyChanged(listener: TopologyListener): (
     topologyListeners.delete(listener);
   };
 }
+
+/**
+ * 改动原因：提供直接按结构化 TopologyChangedEvent 消费的便捷订阅入口（CONTRACT-MRS001-06）。
+ * 业务背景：供 T2 `watchTopologySubscription` 与测试直接消费结构化载荷并在退订时彻底清理底层 listener。
+ * 影响范围：server/multi-repo-index.ts、tests/git-engine-watcher.test.ts、tests/provisioner.test.ts。
+ */
+export function subscribeWorkspaceTopologyEvents( // 订阅完整结构化拓扑变更事件
+  listener: (event: TopologyChangedEvent) => void, // 仅接收结构化事件载荷的回调
+): () => void { // 返回幂等退订清理函数
+  const wrapped: TopologyListener = (_workspaceId, event) => { // 包装为底层总线监听器
+    listener(event); // 转发完整结构化事件
+  }; // 结束包装函数
+  topologyListeners.add(wrapped); // 注册到统一监听器集合
+  return () => { // 退订时即时从 Set 中移除防止内存泄漏
+    topologyListeners.delete(wrapped); // 彻底清理 listener
+  }; // 结束退订函数
+} // 结束 subscribeWorkspaceTopologyEvents

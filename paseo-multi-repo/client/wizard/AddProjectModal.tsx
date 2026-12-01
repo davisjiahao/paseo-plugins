@@ -96,6 +96,7 @@ export function AddProjectModal({ // 导出公共现场新增项目弹窗组件
   const visibleRef = useRef(visible); // 弹窗最新可见性 Ref，防止关闭后旧回包写入或触发回调
   const browseOpIdRef = useRef(0); // 目录浏览递增序号，阻断旧目录回包覆盖新目录
   const userEditedPathRef = useRef(false); // 追踪用户是否已手动输入/粘贴路径，阻断晚到的默认主目录回包覆盖输入框（TC-MRW001-19）
+  const pathInputFocusedRef = useRef(false); // 改动原因：追踪路径框聚焦态防止初始默认浏览回包与聚焦粘贴竞态拼接（F3 TC-MRW001-19）；业务背景：弹窗打开瞬间聚焦粘贴时禁止默认主目录回填打断选区；影响范围：AddProjectModal
   const probeOpIdRef = useRef(0); // Git 探测递增序号，阻断旧路径探测覆盖新路径结果
   const submitOpIdRef = useRef(0); // 注册提交递增序号，阻断关闭后或过期提交误回调
   const probeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null); // 250ms 探测防抖定时器句柄
@@ -233,10 +234,10 @@ export function AddProjectModal({ // 导出公共现场新增项目弹窗组件
         currentBrowsePathRef.current = result.currentPath; // 记录当前浏览目录供子目录过滤复用
         setBrowseLoading(false); // 结束加载态
         if (
-          shouldSyncPathFromBrowse({ // 写 pathInput 与触发 probeGitRepoRpc 前再核 userEditedPathRef，杜绝默认回包覆盖用户输入（TC-MRW001-19）
+          shouldSyncPathFromBrowse({ // 写 pathInput 与触发 probeGitRepoRpc 前再核 userEditedPathRef 与聚焦态，杜绝默认回包覆盖或拼接用户输入（F3 TC-MRW001-19）
             syncPathAndProbe: Boolean(options.syncPathAndProbe), // 本次浏览是否需要同步输入框与探测
             isInitialDefaultBrowse: Boolean(options.isInitialDefaultBrowse), // 是否为初始默认主目录加载
-            userEditedPath: userEditedPathRef.current, // 用户是否已手动输入/粘贴路径
+            userEditedPath: userEditedPathRef.current || pathInputFocusedRef.current, // 用户已编辑或已聚焦输入框时禁止初始默认浏览覆写
           })
         ) { // 仅在未被用户手动输入取代时同步顶部输入框并立即探测
           setPathInput(result.currentPath); // 同步当前路径至顶部输入框
@@ -266,6 +267,7 @@ export function AddProjectModal({ // 导出公共现场新增项目弹窗组件
     if (!visible) { // 弹窗关闭时清理所有进行中任务与表单缓存
       browseOpIdRef.current += 1; // 作废未完成目录浏览
       userEditedPathRef.current = false; // 弹窗关闭时复位手动编辑标记，避免残留至下次打开（TC-MRW001-19）
+      pathInputFocusedRef.current = false; // 改动原因：弹窗关闭时复位聚焦态标记（F3 TC-MRW001-19）；业务背景：避免跨弹窗周期残留聚焦态；影响范围：AddProjectModal
       probeOpIdRef.current += 1; // 作废未完成 Git 探测
       submitOpIdRef.current += 1; // 作废未完成项目注册
       clearTimers(); // 清理防抖定时器
@@ -455,6 +457,8 @@ export function AddProjectModal({ // 导出公共现场新增项目弹窗组件
               <TextInput
                 value={pathInput} // 受控路径值，失败时完整保留
                 onChangeText={handlePathChange} // 触发 250ms 防抖探测
+                onFocus={() => { pathInputFocusedRef.current = true; }} // 改动原因：记录路径框获焦阻止初始默认浏览回包打断输入（F3 TC-MRW001-19）；业务背景：消除聚焦粘贴与默认主目录回填竞态；影响范围：AddProjectModal
+                onBlur={() => { pathInputFocusedRef.current = false; }} // 改动原因：失焦后复位路径框聚焦态标记（F3 TC-MRW001-19）；业务背景：恢复正常目录跳转同步；影响范围：AddProjectModal
                 onSubmitEditing={handleLocatePath} // 按回车立即定位浏览并探测
                 editable={!submitting} // P1-3：注册等待期间禁用路径编辑，防止修改为新路径被旧回包关闭弹窗
                 placeholder="例如：~/projects/my-service 或 /abs/path/to/repo" // 路径格式示例提示

@@ -29,15 +29,24 @@ import {
   ListMultiRepoWorkspacesInputSchema,
   ListMultiRepoWorkspacesOutputSchema,
   PreArchiveCheckSchema,
+  PreDetachCheckInputSchema, // 改动原因：引入 MRS-001 移除前安全预检入参 Schema（CONTRACT-MRS001-03）；业务背景：定义 preDetachCheckRpc；影响范围：shared/rpc.ts
+  PreDetachCheckOutputSchema, // 改动原因：引入 MRS-001 移除前安全预检出参 Schema（CONTRACT-MRS001-03）；业务背景：定义 preDetachCheckRpc；影响范围：shared/rpc.ts
+  PreUpgradeCheckInputSchema, // 改动原因：引入 MRS-001 单仓升级预检入参 Schema（CONTRACT-MRS001-07）；业务背景：定义 preUpgradeCheckRpc；影响范围：shared/rpc.ts
+  PreUpgradeCheckOutputSchema, // 改动原因：引入 MRS-001 单仓升级预检出参 Schema（CONTRACT-MRS001-07）；业务背景：定义 preUpgradeCheckRpc；影响范围：shared/rpc.ts
   ProbeGitRepoInputSchema, // 引入 Git 探测入参 Schema（CONTRACT-MRW001-02）
   ProbeGitRepoOutputSchema, // 引入 Git 探测出参 Schema（CONTRACT-MRW001-02）
   RegisterProjectInputSchema, // 引入项目注册入参 Schema（CONTRACT-MRW001-03）
   RegisterProjectOutputSchema, // 引入项目注册出参 Schema（CONTRACT-MRW001-03）
   RepoChangesSchema,
+  RetryUpgradeHandoffInputSchema, // 改动原因：引入 MRS-001 重试 Handoff 入参 Schema（CONTRACT-MRS001-05）；业务背景：定义 retryUpgradeHandoffRpc；影响范围：shared/rpc.ts
+  RetryUpgradeHandoffOutputSchema, // 改动原因：引入 MRS-001 重试 Handoff 出参 Schema（CONTRACT-MRS001-05）；业务背景：定义 retryUpgradeHandoffRpc；影响范围：shared/rpc.ts
   SetBaseBranchInputSchema, // 引入 Phase 2 切换对比基准入参 Schema（CONTRACT-MRP2001-03）
   SetBaseBranchOutputSchema, // 引入 Phase 2 切换对比基准出参 Schema（CONTRACT-MRP2001-03）
   SetFileReviewedInputSchema, // 引入 Phase 2 文件已阅标记入参 Schema（CONTRACT-MRP2001-04）
   SetFileReviewedOutputSchema, // 引入 Phase 2 文件已阅标记出参 Schema（CONTRACT-MRP2001-04）
+  TopologyChangedEventSchema, // 改动原因：引入 MRS-001 结构化拓扑变更事件 Schema（CONTRACT-MRS001-06）；业务背景：定义 watchTopologySubscription；影响范围：shared/rpc.ts
+  UpgradeToMultiRepoInputSchema, // 改动原因：引入 MRS-001 单仓升级入参 Schema（CONTRACT-MRS001-05）；业务背景：定义 upgradeToMultiRepoRpc；影响范围：shared/rpc.ts
+  UpgradeToMultiRepoOutputSchema, // 改动原因：引入 MRS-001 单仓升级出参 Schema（CONTRACT-MRS001-05）；业务背景：定义 upgradeToMultiRepoRpc；影响范围：shared/rpc.ts
   WorkspaceSummarySchema,
 } from "./schema";
 
@@ -206,6 +215,51 @@ export const setFileReviewedRpc = defineRpc({ // 声明文件已阅标记独立 
   input: SetFileReviewedInputSchema, // 绑定文件已阅入参 Schema
   output: SetFileReviewedOutputSchema, // 绑定最新 reviewedHashes 出参 Schema
 }); // 结束 setFileReviewedRpc 定义
+
+/**
+ * CONTRACT-MRS001-03：移除成员服务前安全预检独立具名 RPC（不动 multiRepoContracts 原 10 项）。
+ */
+export const preDetachCheckRpc = defineRpc({ // 改动原因：声明移除成员前安全预检独立 RPC 契约；业务背景：支撑 DetachRepoConfirmModal 预检双维度 Git 安全与活跃进程占用；影响范围：shared/rpc.ts、index.server.ts
+  name: "multi_repo.pre_detach_check", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: PreDetachCheckInputSchema, // 绑定移除预检入参 Schema
+  output: PreDetachCheckOutputSchema, // 绑定移除预检出参 Schema
+}); // 结束 preDetachCheckRpc 定义
+
+/**
+ * CONTRACT-MRS001-07：存量原生单仓升级前只读权威预检独立具名 RPC。
+ */
+export const preUpgradeCheckRpc = defineRpc({ // 改动原因：声明原生单仓升级只读预检独立 RPC 契约；业务背景：供 T4 升级弹窗获取权威脏状态/HEAD/分支建议/候选会话；影响范围：shared/rpc.ts
+  name: "multi_repo.pre_upgrade_check", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: PreUpgradeCheckInputSchema, // 绑定升级预检入参 Schema
+  output: PreUpgradeCheckOutputSchema, // 绑定升级预检出参 Schema
+}); // 结束 preUpgradeCheckRpc 定义
+
+/**
+ * CONTRACT-MRS001-05：存量原生单仓升级为多仓工作区独立具名 RPC。
+ */
+export const upgradeToMultiRepoRpc = defineRpc({ // 改动原因：声明原生单仓升级多仓独立 RPC 契约；业务背景：供 T4 升级链路锁内复验并新建多仓与独立 Handoff；影响范围：shared/rpc.ts
+  name: "multi_repo.upgrade_to_multi_repo", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: UpgradeToMultiRepoInputSchema, // 绑定升级提交入参 Schema
+  output: UpgradeToMultiRepoOutputSchema, // 绑定升级提交出参 Schema
+}); // 结束 upgradeToMultiRepoRpc 定义
+
+/**
+ * CONTRACT-MRS001-05：原生单仓升级失败后幂等重试 Handoff 独立具名 RPC。
+ */
+export const retryUpgradeHandoffRpc = defineRpc({ // 改动原因：声明升级 Handoff 幂等重试独立 RPC 契约；业务背景：供 T4 重试失败交接并严格校验持久化源绑定；影响范围：shared/rpc.ts
+  name: "multi_repo.retry_upgrade_handoff", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: RetryUpgradeHandoffInputSchema, // 绑定重试入参 Schema
+  output: RetryUpgradeHandoffOutputSchema, // 绑定重试出参 Schema
+}); // 结束 retryUpgradeHandoffRpc 定义
+
+/**
+ * CONTRACT-MRS001-06：零 FS Watcher 全局轻量拓扑变更订阅独立具名契约。
+ */
+export const watchTopologySubscription = defineSubscription({ // 改动原因：声明全局拓扑变更订阅契约；业务背景：供 T2 注册并供 T3 侧栏单一订阅实时刷新多仓列表；影响范围：shared/rpc.ts
+  name: "multi_repo.watch_topology", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: z.object({}), // 全局轻量订阅无需入参
+  event: TopologyChangedEventSchema, // 推送结构化 TopologyChangedEvent
+}); // 结束 watchTopologySubscription 定义
 
 /**
  * 一期聚合导出契约集合，保持既有 10 个核心多仓契约；新增辅助只读 RPC（如 `resolveGitProjectsRpc`）按独立具名导出使用。

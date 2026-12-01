@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"; // 改动原因：引入无 shell 子进程启动能力（CR-P1-07）；业务背景：用于按实际 stdio MCP Server 配置执行只读工具清单探针；影响范围：server/agent-bridge.ts
-import crypto from "node:crypto"; // 改动原因：引入哈希工具（CR-P1-07）；业务背景：为实际 MCP Server 实例配置生成只读核验缓存指纹，绑定具体实例且绝不泄露凭据原文；影响范围：server/agent-bridge.ts
+import crypto from "node:crypto"; // 改动原因：同时引入哈希与 randomUUID（CR-P1-07 / DEC-MRS001-03）；业务背景：用于 MCP 实例缓存指纹生成及通知去重 nonce key；影响范围：server/agent-bridge.ts
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { PaseoAgentCreateOptions, PaseoApi } from "@getpaseo/client";
@@ -8,15 +8,36 @@ import {
   type AgentToolDefinition,
   defineAgentTool,
   type PluginHookAgent,
+  type PluginNotifications, // 改动原因：引入通知通道接口类型供 T2/T3 提交后非致命发送通知；业务背景：DEC-MRS001-03；影响范围：server/agent-bridge.ts
   type PluginServerContext,
   type PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { type AiWorkspaceSettings, type MultiRepoMeta, MultiRepoMetaSchema, type RepoBinding } from "../shared/schema"; // 改动原因：引入 AiWorkspaceSettings 类型；业务背景：MRA-001 T2 读取 readonlyMcpServers 白名单供 ai-planner 过滤外部 MCP；影响范围：server/agent-bridge.ts
-import { isPathInside } from "./git-exec";
+import {
+  type AiWorkspaceSettings, // 改动原因：引入 AiWorkspaceSettings 类型；业务背景：MRA-001 T2 读取 readonlyMcpServers 白名单供 ai-planner 过滤外部 MCP；影响范围：server/agent-bridge.ts
+  DEFAULT_MULTI_REPO_SETTINGS, // 改动原因：缺省配置回退值用于取 workspaceBaseDir；业务背景：T2/T3 调用 attachRepo/detachRepo 归属校验；影响范围：server/agent-bridge.ts
+  isSafeBranchName, // 改动原因：校验自动生成特性分支名合法性；业务背景：CONTRACT-MRS001-T2 分支对齐与避冲突后缀；影响范围：server/agent-bridge.ts
+  isSafePathSegment, // 改动原因：校验自动推导子仓别名路径安全；业务背景：CONTRACT-MRS001-T2 自动别名生成；影响范围：server/agent-bridge.ts
+  type MultiRepoMeta,
+  MultiRepoMetaSchema,
+  type MultiRepoSettings, // 改动原因：引入宿主配置类型以透传 readLatestSettings；业务背景：IMP-MRS001-03；影响范围：server/agent-bridge.ts
+  type PreDetachCheckOutput, // 改动原因：引入移除预检结构化详情类型透出至 T3 拒绝响应；业务背景：CONTRACT-MRS001-T3；影响范围：server/agent-bridge.ts
+  type RepoBinding,
+  SafeAliasSchema, // 改动原因：T2/T3 别名入参复用共享安全别名 Schema；业务背景：CONTRACT-MRS001-T2/T3；影响范围：server/agent-bridge.ts
+  SafeBranchNameSchema, // 改动原因：T2 分支入参复用共享安全分支 Schema；业务背景：CONTRACT-MRS001-T2；影响范围：server/agent-bridge.ts
+} from "../shared/schema";
+import { isPathInside, mapWithConcurrency, runGit } from "./git-exec"; // 改动原因：复用 mapWithConcurrency（并发 <=4）与 runGit 探测默认分支/common-dir；业务背景：CONTRACT-MRS001-T1/T2；影响范围：server/agent-bridge.ts
 import { getRepoChanges, getWorkspaceSummary } from "./git-engine";
 import { MultiRepoIndex, defaultMultiRepoIndex } from "./multi-repo-index";
-import { MULTI_REPO_META_FILENAME, type ProvisionerPaseoApi } from "./provisioner";
+import {
+  attachRepo, // 改动原因：复用 T1 锁内同源去重与审计落盘的 attachRepo 处理器；业务背景：CONTRACT-MRS001-T2；影响范围：server/agent-bridge.ts
+  detachRepo, // 改动原因：复用 T1 全护栏与冻结提交序的 detachRepo 处理器；业务背景：CONTRACT-MRS001-T3；影响范围：server/agent-bridge.ts
+  listBranches, // 改动原因：T1 includeBranches=true 复用权威分支列表枚举；业务背景：CONTRACT-MRS001-T1；影响范围：server/agent-bridge.ts
+  MULTI_REPO_META_FILENAME,
+  preDetachCheck, // 改动原因：T3 卸载被拒时返回结构化 PreDetachCheckOutput details；业务背景：CONTRACT-MRS001-T3；影响范围：server/agent-bridge.ts
+  type ProvisionerPaseoApi,
+  type ProvisionerProjectListEntry, // 改动原因：引入已注册项目清单项类型；业务背景：CONTRACT-MRS001-T1/T2；影响范围：server/agent-bridge.ts
+} from "./provisioner";
 import { sanitizeSecrets } from "./secret-sanitizer"; // 改动原因：引入统一脱敏器（CR-P1-07）；业务背景：对 MCP 只读探针错误原因脱敏避免头/环境变量凭据外泄；影响范围：server/agent-bridge.ts
 
 const MULTI_REPO_TOOL_NAMES = new Set([
@@ -24,7 +45,22 @@ const MULTI_REPO_TOOL_NAMES = new Set([
   "multi_repo_git_status",
   "multi_repo_spawn_service_agent",
   "multi_repo_open_terminal",
+  "multi_repo_list_projects", // 改动原因：将 T1 纳入受管多仓工具名集合确保 Worker 剥离历史预载工具（DEC-MRS001-02）；业务背景：TC-MRS001-09；影响范围：MULTI_REPO_TOOL_NAMES
+  "multi_repo_attach_service", // 改动原因：将 T2 纳入受管多仓工具名集合确保 Worker 剥离历史预载工具（DEC-MRS001-02）；业务背景：TC-MRS001-09；影响范围：MULTI_REPO_TOOL_NAMES
+  "multi_repo_detach_service", // 改动原因：将 T3 纳入受管多仓工具名集合确保 Worker 剥离历史预载工具（DEC-MRS001-02）；业务背景：TC-MRS001-09；影响范围：MULTI_REPO_TOOL_NAMES
 ]);
+
+const PROJECT_PROBE_CONCURRENCY = 4; // 改动原因：冻结 T1 项目默认分支探测最大并发上限为 4（CONTRACT-MRS001-T1）；业务背景：TC-MRS001-10 防多项目并发打满子进程；影响范围：multi_repo_list_projects
+const MAX_NOTIFICATION_DATA_BYTES = 1024; // 改动原因：冻结桌面通知 data 载荷 UTF-8 字节上限 1024B（DEC-MRS001-03）；业务背景：TC-MRS001-24 对齐 Paseo 协议约束；影响范围：sendLifecycleNotification
+const RESERVED_AGENT_ALIASES = new Set([".multi-repo.json", "agents.md", "claude.md", ".git"]); // 改动原因：自动推导子仓别名时避开聚合根受管保留文件名；业务背景：防止 T2 自动别名撞车受管根文件；影响范围：suggestAgentRepoAlias
+
+/**
+ * 改动原因：定义 agent-bridge 可选外部依赖（通知通道与最新配置读取器）；业务背景：由 index.server.ts 注入且保持旧测试无参调用向后兼容（IMP-MRS001-03）；影响范围：createAgentOpenBeforeHandler / registerAgentBridge。
+ */
+export interface AgentBridgeOptions { // 导出桥接可选项供服务端入口与测试注入
+  notifications?: PluginNotifications; // 宿主通知发送接口（缺省时降级仅返回 notice）
+  readLatestSettings?: () => Promise<MultiRepoSettings>; // 读取最新 Host 配置（缺省回退 DEFAULT_MULTI_REPO_SETTINGS）
+} // 结束 AgentBridgeOptions 定义
 
 const OPEN_BEFORE_META_TIMEOUT_MS = 150;
 
@@ -270,6 +306,7 @@ function buildLeadInstruction(meta: MultiRepoMeta): string {
     "1. 跨服务需求应先在本层对齐接口契约（DTO/API/事件结构），再使用 `multi_repo_spawn_service_agent` 按 `repoAlias` 派发隔离的子仓 Service Worker 执行具体代码改动与单仓自测；",
     "2. 可通过 `multi_repo_list`、`multi_repo_git_status` 与 `multi_repo_open_terminal` 查看各子仓拓扑、实时 Git 变更或在指定子仓打开终端。",
     "3. 规则隔离：由于当前进程 cwd 位于聚合根目录，宿主不会自动加载各子仓规则；调研子仓或派发 Service Worker 时，必须先读取并要求遵循目标子仓的 `AGENTS.md`、`CLAUDE.md`（若存在）及待操作子目录局部规则，严禁以父目录或其他兄弟仓规则替代。", // 改动原因：方案 C 补强 Lead 规则隔离提示；业务背景：多仓聚合根 cwd 下宿主不会自动加载各子仓规则，需提醒 Lead 调研与派发时显式读取目标子仓规范；影响范围：buildLeadInstruction 纯同步输出
+    "4. 动态拓扑与服务增删：可通过 `multi_repo_list_projects`、`multi_repo_attach_service` 与 `multi_repo_detach_service` 动态扩缩容成员服务；当前服务拓扑以实时 `multi_repo_list` 或工具最新返回的 `repos[]` 为准，严禁尝试触发会话 `reload()`。", // 改动原因：MRS-001 T2 提示 Lead 以实时 multi_repo_list 为拓扑权威并禁 reload（DEC-MRS001-02）；业务背景：1-repo 原地扩缩容后同回合不刷新会话；影响范围：buildLeadInstruction
   ].join("\n");
 }
 
@@ -403,11 +440,335 @@ async function resolveNormalizedProviderModel(
   };
 }
 
-function createMultiRepoTools(index: MultiRepoIndex = defaultMultiRepoIndex): {
+function extractErrorCode(message: string): string { // 改动原因：从受控异常文本提取 `[CODE]` 前缀供 T2/T3 结构化返回；业务背景：CONTRACT-MRS001-T2/T3；影响范围：server/agent-bridge.ts
+  const match = message.match(/^\[([A-Z0-9_]+)\]/); // 匹配标准错误码前缀
+  return match?.[1] ?? "UNKNOWN_ERROR"; // 未匹配时返回兜底码
+} // 结束 extractErrorCode
+
+async function resolveGitCommonDirSafe(repoDir: string): Promise<string | null> { // 改动原因：安全解析绝对规范化 --git-common-dir 识别软链与 linked worktree 同源性；业务背景：CONTRACT-MRS001-T1 同源 alreadyAttached 标注；影响范围：multi_repo_list_projects
+  try { // 执行绝对路径 common-dir 查询
+    const raw = (await runGit(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(); // 调用 git rev-parse
+    if (!raw) return null; // 空输出返回 null
+    return await realpathSafe(raw); // 归一化实路径消除软链差异
+  } catch { // 非法仓或探测失败静默回退 null
+    return null; // 返回 null
+  } // 结束 try/catch
+} // 结束 resolveGitCommonDirSafe
+
+async function detectProjectDefaultBranch(repoRoot: string): Promise<string | null> { // 改动原因：轻量探测已注册 Git 项目默认分支；业务背景：CONTRACT-MRS001-T1/T2 默认 baseBranch 与项目发现；影响范围：server/agent-bridge.ts
+  try { // 优先读 origin/HEAD
+    const originHead = (await runGit(repoRoot, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])).trim(); // 查询远端 HEAD 符号引用
+    if (originHead) { // 命中远端默认分支
+      return originHead.startsWith("origin/") ? originHead.slice("origin/".length) : originHead; // 剥离 origin/ 前缀
+    } // 结束非空判定
+  } catch { // 无 origin/HEAD 时回退
+    // 忽略异常继续探测本地 HEAD
+  } // 结束 origin/HEAD 查询
+
+  try { // 回退读取当前本地 HEAD 分支名
+    const currentHead = (await runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"])).trim(); // 读取当前检出分支
+    if (currentHead && currentHead !== "HEAD") { // 排除 detached HEAD
+      return currentHead; // 返回当前分支名
+    } // 结束非 detached 判定
+  } catch { // 异常时继续兜底
+    // 忽略异常继续遍历本地分支
+  } // 结束本地 HEAD 查询
+
+  try { // 最终回退扫描 refs/heads（main -> master -> 首分支）
+    const refsRaw = await runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]); // 列出本地分支
+    const branches = refsRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean); // 清洗分支列表
+    if (branches.includes("main")) return "main"; // 优先 main
+    if (branches.includes("master")) return "master"; // 其次 master
+    return branches[0] ?? null; // 回退首个分支或 null
+  } catch { // 失败返回 null
+    return null; // 返回 null
+  } // 结束兜底查询
+} // 结束 detectProjectDefaultBranch
+
+async function localBranchExists(repoRoot: string, branch: string): Promise<boolean> { // 改动原因：检查目标本地分支是否已存在；业务背景：CONTRACT-MRS001-T2 强制新建特性分支禁复用已有分支；影响范围：multi_repo_attach_service
+  try { // 验证 refs/heads/<branch> 是否存在
+    await runGit(repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]); // 精确检查本地分支 ref
+    return true; // 存在则返回 true
+  } catch { // 不存在或失败返回 false
+    return false; // 返回 false
+  } // 结束 try/catch
+} // 结束 localBranchExists
+
+function isProtectedBranchName(branch: string, defaultBranch: string | null): boolean { // 改动原因：判定分支是否属于受保护主干（defaultBranch/main/master/develop/release/*）；业务背景：CONTRACT-MRS001-T2 拒绝 Agent 直检受保护主干；影响范围：multi_repo_attach_service
+  const trimmed = branch.trim(); // 去除首尾空白
+  if (trimmed === "main" || trimmed === "master" || trimmed === "develop") { // 固定受保护主干清单
+    return true; // 命中受保护主干
+  } // 结束固定清单判断
+  if (defaultBranch && trimmed === defaultBranch.trim()) { // 动态命中当前仓库默认分支
+    return true; // 命中受保护主干
+  } // 结束默认分支判断
+  if (trimmed.startsWith("release/")) { // 命中 release/* 发布分支前缀
+    return true; // 命中受保护主干
+  } // 结束 release/* 判断
+  return false; // 允许作为特性分支
+} // 结束 isProtectedBranchName
+
+function suggestAgentRepoAlias(rawName: string, usedAliases: readonly string[]): string { // 改动原因：为 T2 省略 alias 的自动挂载生成安全唯一子仓别名；业务背景：CONTRACT-MRS001-T2 避开重名与聚合根保留文件名；影响范围：multi_repo_attach_service
+  const usedLower = new Set(usedAliases.map((item) => item.trim().toLowerCase()).filter(Boolean)); // 构造大小写不敏感已用别名集合
+  const cleaned = rawName // 清洗原始目录名或项目名
+    .trim() // 去空白
+    .toLowerCase() // 统一小写
+    .replace(/[^a-z0-9._-]+/g, "-") // 替换非法路径字符为连字符
+    .replace(/\.{2,}/g, "-") // 消除连续点号防止目录穿越
+    .replace(/^[._-]+/, "") // 去除前导非字母数字
+    .replace(/-+$/, "") // 去除尾部连字符
+    .slice(0, 64); // 限制最大长度 64
+  const base = isSafePathSegment(cleaned) ? cleaned : "service"; // 非法清洗结果安全回退 service
+  if (!usedLower.has(base.toLowerCase()) && !RESERVED_AGENT_ALIASES.has(base.toLowerCase())) { // 基准名可用且非保留名
+    return base; // 直接返回基准别名
+  } // 结束基准别名检查
+  for (let i = 2; i < 1000; i++) { // 冲突时依次追加 -2..-999 后缀
+    const suffix = `-${i}`; // 生成递增后缀
+    const prefix = base.slice(0, Math.max(1, 64 - suffix.length)).replace(/-+$/, "") || "service"; // 截断保留长度预算
+    const candidate = `${prefix}${suffix}`; // 拼接候选别名
+    if (isSafePathSegment(candidate) && !usedLower.has(candidate.toLowerCase()) && !RESERVED_AGENT_ALIASES.has(candidate.toLowerCase())) { // 校验安全且唯一
+      return candidate; // 返回可用候选别名
+    } // 结束候选校验
+  } // 结束冲突循环
+  return `${base.slice(0, 56)}-${Date.now().toString(36).slice(-6)}`; // 极端兜底唯一别名
+} // 结束 suggestAgentRepoAlias
+
+async function resolveDefaultAttachBranch( // 改动原因：为 T2 省略 branch 时自动对齐当前工作区需求分支并在冲突时追后缀；业务背景：CONTRACT-MRS001-T2 强制新建非主干特性分支；影响范围：multi_repo_attach_service
+  meta: MultiRepoMeta, // 当前工作区权威多仓元数据
+  repoRoot: string, // 目标仓库实路径
+  defaultBranch: string | null, // 目标仓库探测出的默认分支
+): Promise<string> { // 返回非受保护且本地不存在的新特性分支名
+  const existingFeatureBranch = meta.repos // 优先复用工作区已有子仓的非主干需求分支名
+    .map((repo) => repo.branch.trim()) // 提取子仓分支名
+    .find((branch) => branch.length > 0 && isSafeBranchName(branch) && !isProtectedBranchName(branch, defaultBranch)); // 排除受保护主干
+  const fallbackSlugBranch = `feat/${meta.slug}`; // 无可用需求分支时回退 feat/<slug>
+  const baseBranchName = existingFeatureBranch ?? (isProtectedBranchName(fallbackSlugBranch, defaultBranch) ? `feat/${meta.slug}-service` : fallbackSlugBranch); // 确定基准目标分支名
+
+  if (isSafeBranchName(baseBranchName) && !isProtectedBranchName(baseBranchName, defaultBranch) && !(await localBranchExists(repoRoot, baseBranchName))) { // 基准名未冲突直接采用
+    return baseBranchName; // 返回对齐后的分支名
+  } // 结束基准名检查
+
+  for (let i = 2; i < 1000; i++) { // 冲突时自动追加 -2..-999 后缀
+    const candidate = `${baseBranchName}-${i}`; // 构造避冲突分支名
+    if (isSafeBranchName(candidate) && !isProtectedBranchName(candidate, defaultBranch) && !(await localBranchExists(repoRoot, candidate))) { // 校验合法且未占用
+      return candidate; // 返回可用新分支名
+    } // 结束候选校验
+  } // 结束避冲突循环
+
+  return `feat/${meta.slug}-${crypto.randomUUID().slice(0, 8)}`; // 极端兜底随机特性分支
+} // 结束 resolveDefaultAttachBranch
+
+/**
+ * 改动原因：抽出统一的正向 Lead 归属判定供 `agent.open.before` 与 Tool `execute` 复用（P1-03）；
+ * 业务背景：`PluginHookAgent` 契约不提供 `labels`，且任何显式 role 均不得绕过 `cwd === meta.rootDir` 边界校验；缺上下文/非聚合根/子仓/Worker 一律拒绝；
+ * 影响范围：assertLeadCallerForLifecycleTool、createAgentOpenBeforeHandler。
+ */
+async function evaluatePositiveLeadAuthority( // 统一正向 Lead 归属判定（open hook 与 tool dispatch 共享唯一事实源）
+  subject: { // 统一输入视图
+    readonly cwd?: string | null; // 调用方当前工作目录（必填正向归属依据）
+    readonly metadata?: Readonly<Record<string, unknown>> | null; // 会话元数据
+    readonly labels?: Readonly<Record<string, unknown>> | null; // 可选标签（open hook 提供；tool dispatch 仅作否定检查，绝不用于绕过 cwd）
+    readonly env?: Readonly<Record<string, string>> | null; // 可选环境变量（open hook 提供）
+  }, // 结束输入视图
+  meta: MultiRepoMeta, // 当前工作区权威元数据
+): Promise<{ readonly allowed: boolean; readonly reason?: string }> { // 返回是否允许作为 Lead 及拒绝原因
+  const rawCwd = typeof subject.cwd === "string" ? subject.cwd.trim() : ""; // 读取并修剪工作目录
+  if (!rawCwd) { // 缺少 cwd 归属上下文一律 fail-closed 拒绝
+    return { allowed: false, reason: "[LEAD_ONLY_TOOL] 缺少当前会话工作目录归属上下文，拒绝执行服务拓扑操作。" }; // 拒绝缺上下文调用
+  } // 结束空 cwd 检查
+
+  const metaRole = getStringField(subject.metadata ?? undefined, "multiRepoRole"); // 读取元数据角色
+  const labelRole = // 读取标签角色（仅用于校验，不用于绕过 cwd）
+    getStringField(subject.labels ?? undefined, "paseo.multi-repo.role") ??
+    getStringField(subject.labels ?? undefined, "multi-repo-role");
+  const envRole = getStringField(subject.env ?? undefined, "PASEO_MULTI_REPO_ROLE"); // 读取环境变量角色
+  const isExplicitLead = metaRole === "lead" || labelRole === "lead" || envRole === "lead"; // 是否显式声明 lead
+  const hasRepoHint = Boolean( // 是否携带任意子仓定位标记
+    getStringField(subject.metadata ?? undefined, "multiRepoRepoAlias") ||
+      getStringField(subject.metadata ?? undefined, "multiRepoRepoId") ||
+      getStringField(subject.metadata ?? undefined, "multiRepoWorktreePath") ||
+      getStringField(subject.labels ?? undefined, "paseo.multi-repo.repo-alias") ||
+      getStringField(subject.labels ?? undefined, "multi-repo-alias") ||
+      getStringField(subject.labels ?? undefined, "paseo.multi-repo.repo-id"),
+  ); // 结束子仓标记检查
+
+  if (metaRole === "service-worker" || labelRole === "service-worker" || envRole === "service-worker") { // 显式 Service Worker 一律拒绝
+    return { allowed: false, reason: "[LEAD_ONLY_TOOL] 仅多仓 Lead 会话可执行此服务拓扑操作，Service Worker 禁止调用。" }; // 返回拒绝说明
+  } // 结束显式 Worker 拒绝
+  if (!isExplicitLead && hasRepoHint) { // 未显式声明 lead 但携带子仓标记按 fail-closed 拒绝
+    return { allowed: false, reason: "[LEAD_ONLY_TOOL] 当前会话绑定了子仓标记且非显式 Lead，禁止执行服务拓扑操作。" }; // 返回拒绝说明
+  } // 结束子仓标记拒绝
+  if (
+    (metaRole !== null && metaRole !== "lead") ||
+    (labelRole !== null && labelRole !== "lead") ||
+    (envRole !== null && envRole !== "lead")
+  ) { // 任何非 lead 角色标记一律拒绝
+    return { allowed: false, reason: "[LEAD_ONLY_TOOL] 当前会话角色不是 Lead，禁止执行服务拓扑操作。" }; // 返回拒绝说明
+  } // 结束非 lead 角色拒绝
+
+  // 严禁任何显式 lead 标记绕过 cwd 校验：必须确认不在任意子仓内且规范化 cwd 严格等于聚合根 meta.rootDir
+  const inSubRepo = await matchRepoByCwd(rawCwd, meta.repos); // 检查是否位于任一子仓 worktree 内
+  if (inSubRepo) { // 处于子仓目录一律拒绝
+    return { allowed: false, reason: `[LEAD_ONLY_TOOL] 当前会话目录位于子仓 "${inSubRepo.alias}"，禁止执行服务拓扑操作。` }; // 返回子仓拒绝说明
+  } // 结束子仓目录拒绝
+
+  const [normCwd, normRootDir] = await Promise.all([ // 并发归一化 cwd 与聚合根物理路径
+    realpathSafe(rawCwd), // 归一化会话目录
+    realpathSafe(meta.rootDir), // 归一化聚合根目录
+  ]); // 结束路径归一化
+  if (normCwd !== normRootDir) { // 正向归属判定：仅当规范化 cwd 严格等于当前聚合根目录才放行
+    return { allowed: false, reason: "[LEAD_ONLY_TOOL] 当前会话目录未位于当前多仓聚合根目录，拒绝执行服务拓扑操作。" }; // 返回非聚合根拒绝说明
+  } // 结束正向聚合根校验
+
+  return { allowed: true }; // 全部正向归属与角色检查通过
+} // 结束 evaluatePositiveLeadAuthority
+
+async function assertLeadCallerForLifecycleTool( // 改动原因：复用统一正向 Lead 归属判定，彻底收紧 dispatch 权限边界与 open hook 对齐（P1-03）；业务背景：DEC-MRS001-02 防提权双保险；影响范围：multi_repo_list_projects / attach_service / detach_service
+  agent: PluginHookAgent, // 调用方 Agent 元数据（正式契约含 cwd 与 metadata，不含保证存在的 labels）
+  meta: MultiRepoMeta, // 当前工作区权威元数据
+): Promise<string | null> { // 允许调用返回 null，拒绝返回中文错误说明
+  const maybeRuntimeLabels = // 仅检测运行时可能附带的 labels 中的否定标记，绝不依赖其放行
+    "labels" in agent && (agent as { labels?: unknown }).labels && typeof (agent as { labels?: unknown }).labels === "object"
+      ? ((agent as { labels?: Readonly<Record<string, unknown>> }).labels ?? undefined)
+      : undefined; // 无 labels 时为 undefined
+  const decision = await evaluatePositiveLeadAuthority( // 复用与 agent.open.before 完全一致的正向 Lead 判定
+    {
+      cwd: agent.cwd, // 正向核验 cwd === meta.rootDir
+      metadata: agent.metadata, // 核验正式契约 metadata
+      labels: maybeRuntimeLabels, // 仅用于拒绝非 Lead/Worker 标签
+    },
+    meta,
+  ); // 结束统一判定
+  return decision.allowed ? null : (decision.reason ?? "[LEAD_ONLY_TOOL] 仅当前多仓聚合根 Lead 可执行此操作。"); // 透传明确中文拒绝说明
+} // 结束 assertLeadCallerForLifecycleTool
+
+async function listRegisteredGitProjects( // 改动原因：按 `@getpaseo/protocol` 0.18.1 真实 `{ requestId, projects }` 与 `projectId/projectDisplayName/projectRootPath/projectKind` 构建白名单（P0-02）；业务背景：CONTRACT-MRS001-T1/T2 统一白名单权威来源，修复正常宿主合法项目全部被排除；影响范围：multi_repo_list_projects / multi_repo_attach_service
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API
+): Promise<Array<{ id: string; displayName: string; repoRoot: string }>> { // 返回归一化后的已注册 Git 项目数组
+  const raw = await paseo.projects?.list?.(); // 查询当前 Host 注册项目
+  const entries: readonly ProvisionerProjectListEntry[] = Array.isArray(raw) // 主路径优先读取真实协议 `raw.projects`，最小兼容数组与旧 `raw.entries`
+    ? raw // 兼容直接数组形态
+    : raw && "projects" in raw && Array.isArray(raw.projects) // 真实 `@getpaseo/protocol` 0.18.1 `{ requestId, projects }` 主路径
+      ? raw.projects // 读取权威 projects 数组
+      : raw && "entries" in raw && Array.isArray(raw.entries) // 历史单测最小兼容路径
+        ? raw.entries // 读取兼容 entries 数组
+        : []; // 无能力或空响应回退空数组
+
+  const result: Array<{ id: string; displayName: string; repoRoot: string }> = []; // 收集有效 Git 项目
+  for (const entry of entries) { // 过滤仅保留 projectKind === "git" 且含合法项目 ID 与权威根目录的条目
+    if (entry.projectKind !== "git") continue; // 严格排除 non_git / directory 等非 Git 项目
+    const projectId = (entry.projectId ?? entry.id ?? "").trim(); // 主路径读取真实协议 projectId（兼容旧 id）
+    const repoRoot = (entry.projectRootPath ?? entry.rootPath ?? "").trim(); // 读取服务端权威项目根路径
+    if (!projectId || !repoRoot) continue; // 跳过残缺条目
+    const displayName = // 优先读取 projectCustomName / projectDisplayName（兼容旧 displayName），兜底目录名与 ID
+      (entry.projectCustomName ?? entry.projectDisplayName ?? entry.displayName ?? "").trim() ||
+      path.basename(repoRoot) ||
+      projectId;
+    result.push({ // 追加规范化项目项
+      id: projectId, // 权威项目 ID
+      displayName, // 规范展示名
+      repoRoot, // 权威主仓路径
+    }); // 结束追加
+  } // 结束遍历
+  return result; // 返回过滤后的 Git 项目列表
+} // 结束 listRegisteredGitProjects
+
+function buildBoundedNotificationData( // 改动原因：构造严格 <= 1024 UTF-8 字节的通知 data 载荷（DEC-MRS001-03）；业务背景：满足 Paseo notifications.send 协议硬限与 TC-MRS001-24 断言；影响范围：sendLifecycleNotification
+  payload: { workspaceId: string; action: "attach" | "detach"; alias: string; branch: string; actorAgentId: string }, // 原始通知数据
+): Record<string, string> { // 返回保证 JSON UTF-8 长度 <= 1024B 的纯键值对象
+  const full: Record<string, string> = { // 优先携带完整定位字段
+    workspaceId: payload.workspaceId, // 工作区 ID
+    action: payload.action, // 动作类型
+    alias: payload.alias, // 子仓别名
+    branch: payload.branch, // 目标分支
+    actorAgentId: payload.actorAgentId, // 发起 Agent ID
+  }; // 结束完整对象构造
+  if (Buffer.byteLength(JSON.stringify(full), "utf8") <= MAX_NOTIFICATION_DATA_BYTES) { // 未超 1024B 直接返回
+    return full; // 返回完整数据
+  } // 结束上限检查
+  const compact: Record<string, string> = { // 超限时缩减至核心标识并截断长字段
+    workspaceId: payload.workspaceId.slice(0, 128), // 截断工作区 ID
+    action: payload.action, // 动作类型
+    alias: payload.alias.slice(0, 64), // 截断子仓别名
+    branch: payload.branch.slice(0, 128), // 截断分支名
+  }; // 结束精简对象
+  if (Buffer.byteLength(JSON.stringify(compact), "utf8") <= MAX_NOTIFICATION_DATA_BYTES) { // 精简后满足上限直接返回
+    return compact; // 返回精简数据
+  } // 结束二次检查
+  return { workspaceId: payload.workspaceId.slice(0, 128), action: payload.action }; // 最终兜底极简载荷
+} // 结束 buildBoundedNotificationData
+
+async function sendLifecycleNotification( // 改动原因：在主状态提交成功后发送非致命桌面通知（DEC-MRS001-03）；业务背景：key 含 randomUUID 防 60s/同毫秒去重，失败仅写日志与 notice 绝不回滚；影响范围：multi_repo_attach_service / multi_repo_detach_service
+  notifications: PluginNotifications | undefined, // 可选宿主通知通道
+  params: { // 通知内容参数
+    workspaceId: string; // 目标工作区 ID
+    action: "attach" | "detach"; // 增删动作
+    alias: string; // 目标子仓别名
+    branch: string; // 目标分支
+    reason: string; // 业务原因
+    actorAgentId: string; // 发起 Lead ID
+  }, // 结束参数定义
+): Promise<string> { // 返回供工具写入结果的中文 notice 文本
+  if (!notifications) { // 未注入通知通道时直接返回成功提示
+    return `服务 "${params.alias}" ${params.action === "attach" ? "挂载" : "移除"}已提交（当前环境未配置通知通道，无需 reload）。`; // 返回无通知通道提示
+  } // 结束通道判空
+
+  const nonce = crypto.randomUUID(); // 生成唯一 UUID 防同毫秒及 60s 窗口去重
+  const key = `multi-repo:${params.action}:${params.workspaceId}:${params.alias}:${nonce}`; // 构造唯一通知键
+  const data = buildBoundedNotificationData({ // 构造严格 <= 1024B 的结构化 data
+    workspaceId: params.workspaceId, // 工作区 ID
+    action: params.action, // 动作
+    alias: params.alias, // 子仓别名
+    branch: params.branch, // 分支名
+    actorAgentId: params.actorAgentId, // 发起 Agent ID
+  }); // 结束 data 构造
+  const title = params.action === "attach" ? `多仓工作区已新增服务：${params.alias}` : `多仓工作区已移除服务：${params.alias}`; // 通知标题
+  const body = `${params.action === "attach" ? "Lead 已新增服务" : "Lead 已安全移除服务"} "${params.alias}"（分支 ${params.branch}），原因：${params.reason.slice(0, 120)}`; // 通知摘要正文
+
+  try { // 非致命发送桌面通知
+    const sendRes = await notifications.send({ // 调用 Paseo 通知接口
+      title, // 标题
+      body, // 正文
+      key, // 含 randomUUID 的去重键
+      open: { type: "workspace", workspaceId: params.workspaceId }, // 点击直达目标工作区
+      data, // <= 1024B 附加数据
+    }); // 结束发送
+    return `服务 "${params.alias}" ${params.action === "attach" ? "挂载" : "移除"}已提交，桌面通知状态：${sendRes.status}（无需 reload）。`; // 返回成功 notice
+  } catch (err) { // 通知发送失败绝不回滚已提交状态，仅记录告警日志并透出降级 notice
+    const errMsg = err instanceof Error ? err.message : String(err); // 提取错误消息
+    console.warn(`[paseo-multi-repo] ${params.action} 服务 "${params.alias}" 桌面通知发送失败（已降级，不影响已提交状态）:`, err); // 写入服务端告警日志
+    return `服务 "${params.alias}" ${params.action === "attach" ? "挂载" : "移除"}已提交，但桌面通知发送失败（已降级，不影响已提交状态）：${errMsg}`; // 返回降级 notice
+  } // 结束异常捕获
+} // 结束 sendLifecycleNotification
+
+// 改动原因：独立定义 T3 严格入参 Schema（CONTRACT-MRS001-T3）；业务背景：在真实 Tool 入口即直接拒收多余 force 与 acknowledgeTerminalCheckWarning，绝不静默剥离；影响范围：multi_repo_detach_service
+const DetachServiceToolInputSchema = z // 构造严格模式入参校验器
+  .object({ // 仅允许 repoAlias 与 reason 两个字段
+    repoAlias: SafeAliasSchema.describe("待移除子仓库别名"), // 安全子仓别名
+    reason: z.string().trim().min(1, "移除原因不能为空").max(500, "移除原因不能超过 500 字").describe("移除服务的业务原因（1-500 字）"), // 必填移除原因
+  }) // 结束字段声明
+  .strict(); // 严格模式：多余字段（含 force 与 acknowledgeTerminalCheckWarning）直接失败
+
+// 改动原因：独立定义 T2 入参 Schema（CONTRACT-MRS001-T2）；业务背景：同时支持真实 Tool 分发校验与 handler 兜底校验；影响范围：multi_repo_attach_service
+const AttachServiceToolInputSchema = z.object({ // 定义挂载服务工具入参
+  projectId: z.string().trim().min(1, "projectId 不能为空").describe("当前 Host 已注册的 Git 项目 ID"), // 已注册 Git 项目 ID
+  reason: z.string().trim().min(1, "挂载原因不能为空").max(500, "挂载原因不能超过 500 字").describe("新增服务的业务原因（1-500 字）"), // 必填挂载原因
+  alias: SafeAliasSchema.optional().describe("可选：子仓库目录别名，省略则自动推导"), // 可选安全别名
+  baseBranch: SafeBranchNameSchema.optional().describe("可选：基准分支，省略默认取项目默认分支"), // 可选基准分支
+  branch: SafeBranchNameSchema.optional().describe("可选：新建特性分支名，省略自动对齐工作区需求分支，禁止受保护主干"), // 可选新特性分支
+}); // 结束 AttachServiceToolInputSchema 定义
+
+function createMultiRepoTools(
+  index: MultiRepoIndex = defaultMultiRepoIndex,
+  options: AgentBridgeOptions = {}, // 改动原因：接收通知与设置依赖供 T2/T3 工具复用（IMP-MRS001-03）；业务背景：支持 index.server.ts 注入与单测隔离；影响范围：createMultiRepoTools
+): {
   listTool: AgentToolDefinition;
   gitStatusTool: AgentToolDefinition;
   spawnWorkerTool: AgentToolDefinition;
   openTerminalTool: AgentToolDefinition;
+  listProjectsTool: AgentToolDefinition; // 改动原因：新增 T1 项目发现工具导出；业务背景：CONTRACT-MRS001-T1；影响范围：createMultiRepoTools 返回结构
+  attachServiceTool: AgentToolDefinition; // 改动原因：新增 T2 挂载服务工具导出；业务背景：CONTRACT-MRS001-T2；影响范围：createMultiRepoTools 返回结构
+  detachServiceTool: AgentToolDefinition; // 改动原因：新增 T3 安全移除服务工具导出；业务背景：CONTRACT-MRS001-T3；影响范围：createMultiRepoTools 返回结构
 } {
   const listTool = defineAgentTool({
     name: "multi_repo_list",
@@ -607,11 +968,303 @@ function createMultiRepoTools(index: MultiRepoIndex = defaultMultiRepoIndex): {
     },
   });
 
+  const listProjectsTool = defineAgentTool({ // 改动原因：实现 CONTRACT-MRS001-T1 `multi_repo_list_projects`；业务背景：供容器 Lead 发现当前 Host 已注册 Git 项目、默认分支与同源已挂载状态；影响范围：server/agent-bridge.ts
+    name: "multi_repo_list_projects", // 契约工具名
+    title: "List Registered Git Projects", // 工具标题
+    description: "列出当前 Host 已注册的 Git 项目，并发探测默认分支（可选含本地/远端分支列表），并标注是否已挂载到当前多仓工作区。", // 工具描述
+    input: z.object({ // 声明入参 Schema
+      includeBranches: z.boolean().default(false).describe("可选：是否一并返回 localBranches 与 remoteBranches（默认 false）"), // 可选是否展开完整分支列表
+    }), // 结束入参定义
+    async execute(rawInput, { agent, paseo }: AgentToolContext) { // 执行项目发现
+      const workspaceId = requireMultiRepoWorkspace(agent); // 校验工作区绑定
+      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index); // 读取当前多仓元数据
+      if (!meta) { // 非多仓工作区直接拒收
+        return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
+      } // 结束非多仓校验
+      const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权直调
+      if (roleError) { // 非 Lead 直接拒绝
+        return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
+      } // 结束角色校验
+
+      const includeBranches = Boolean((rawInput as { includeBranches?: boolean } | undefined)?.includeBranches); // 解析是否需要返回完整分支列表
+      const api = paseo as unknown as ProvisionerPaseoApi; // 转为服务端接口视图
+      const gitProjects = await listRegisteredGitProjects(api); // 仅获取 projectKind==="git" 的已注册项目
+
+      // 预先建立当前工作区已挂载成员的 realpath 与 --git-common-dir 映射，用于 O(1) 同源标注
+      const attachedByRealRoot = new Map<string, string>(); // 物理主仓路径 -> 已挂别名
+      const attachedByCommonDir = new Map<string, string>(); // 物理 common-dir -> 已挂别名
+      await mapWithConcurrency(meta.repos, PROJECT_PROBE_CONCURRENCY, async (repo) => { // 同样受 <=4 并发保护解析已挂仓身份
+        const realRoot = await realpathSafe(repo.repoRoot); // 解析已挂主仓物理路径
+        attachedByRealRoot.set(realRoot, repo.alias); // 登记主仓映射
+        const commonDir = (await resolveGitCommonDirSafe(repo.repoRoot)) ?? (await resolveGitCommonDirSafe(repo.worktreePath)); // 解析已挂仓 common-dir
+        if (commonDir) { // 成功解析时登记同源映射
+          attachedByCommonDir.set(commonDir, repo.alias); // 登记 common-dir 映射
+        } // 结束 common-dir 登记
+      }); // 结束已挂仓身份预计算
+
+      // 并发上限严格 <= 4 探测每个项目的默认分支（或完整分支列表）及同源挂载标记
+      const projects = await mapWithConcurrency(gitProjects, PROJECT_PROBE_CONCURRENCY, async (project) => { // 按并发度 4 探测各已注册 Git 项目
+        const candidateRealRoot = await realpathSafe(project.repoRoot); // 归一化候选项目实路径
+        const candidateCommonDir = await resolveGitCommonDirSafe(project.repoRoot); // 解析候选项目 common-dir（识别 linked worktree）
+        const attachedAlias = // 按 realpath 与 common-dir 双维度匹配已挂载别名
+          attachedByRealRoot.get(candidateRealRoot) ?? // 先比对主仓物理路径（含软链）
+          (candidateCommonDir ? attachedByCommonDir.get(candidateCommonDir) : undefined); // 再比对同源 common-dir
+        const alreadyAttached = Boolean(attachedAlias); // 是否已挂载至当前工作区
+
+        if (includeBranches) { // 需要完整分支列表时复用 listBranches
+          const branchInfo = await listBranches(project.repoRoot).catch(async () => ({ // 探测失败时降级仅探默认分支
+            defaultBranch: await detectProjectDefaultBranch(project.repoRoot), // 回退默认分支探测
+            localBranches: [] as string[], // 空本地分支数组
+            remoteBranches: [] as string[], // 空远端分支数组
+          })); // 结束降级处理
+          return { // 返回带分支清单的项目条目
+            projectId: project.id, // 项目 ID
+            displayName: project.displayName, // 展示名
+            repoRoot: project.repoRoot, // 项目根目录
+            defaultBranch: branchInfo.defaultBranch, // 默认分支
+            alreadyAttached, // 同源已挂载标记
+            ...(attachedAlias ? { attachedAlias } : {}), // 命中时返回已挂载别名
+            localBranches: branchInfo.localBranches, // 本地分支数组
+            remoteBranches: branchInfo.remoteBranches, // 远端分支数组
+          }; // 结束条目构造
+        } // 结束 includeBranches=true 分支
+
+        const defaultBranch = await detectProjectDefaultBranch(project.repoRoot); // 默认轻量模式仅探测 defaultBranch
+        return { // 返回轻量项目条目
+          projectId: project.id, // 项目 ID
+          displayName: project.displayName, // 展示名
+          repoRoot: project.repoRoot, // 项目根目录
+          defaultBranch, // 默认分支
+          alreadyAttached, // 同源已挂载标记
+          ...(attachedAlias ? { attachedAlias } : {}), // 命中时返回已挂载别名
+        }; // 结束轻量条目构造
+      }); // 结束受限并发项目探测
+
+      return { // 返回结构化项目列表
+        text: JSON.stringify({ projects }, null, 2), // JSON 文本输出
+        structuredContent: { projects }, // 结构化载荷
+      }; // 结束返回
+    }, // 结束 execute
+  }); // 结束 listProjectsTool 定义
+
+  const attachServiceTool = defineAgentTool({ // 改动原因：实现 CONTRACT-MRS001-T2 `multi_repo_attach_service`；业务背景：供容器 Lead 安全动态挂载已注册 Git 服务、强制新特性分支、写审计并发非致命通知；影响范围：server/agent-bridge.ts
+    name: "multi_repo_attach_service", // 契约工具名
+    title: "Attach Multi-Repo Service", // 工具标题
+    description: "将当前 Host 已注册的 Git 项目作为新服务挂载到当前多仓工作区（强制新建非主干特性分支，不触发 reload）。", // 工具描述
+    input: AttachServiceToolInputSchema, // 绑定标准入参 Schema
+    async execute(rawInput, { agent, paseo }: AgentToolContext) { // 执行动态服务挂载
+      const parsedInput = AttachServiceToolInputSchema.safeParse(rawInput); // handler 内兜底校验入参合法性（含 reason 1..500）
+      if (!parsedInput.success) { // 入参非法直接拒绝
+        const msg = parsedInput.error.issues.map((issue) => issue.message).join("；") || "入参校验失败"; // 拼接中文错误说明
+        return { isError: true, text: msg, structuredContent: { ok: false, code: "INVALID_INPUT", message: msg } }; // 零副作用拒绝
+      } // 结束入参校验
+      const input = parsedInput.data; // 取出规范化后的入参
+
+      const workspaceId = requireMultiRepoWorkspace(agent); // 校验工作区绑定
+      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index); // 读取当前工作区权威元数据
+      if (!meta) { // 非多仓工作区直接拒收
+        return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
+      } // 结束非多仓校验
+      const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权调用
+      if (roleError) { // 非 Lead 直接拒绝
+        return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
+      } // 结束角色校验
+
+      const api = paseo as unknown as ProvisionerPaseoApi; // 转为服务端 API 视图
+      const gitProjects = await listRegisteredGitProjects(api); // 获取当前 Host 权威已注册 Git 项目白名单
+      const project = gitProjects.find((item) => item.id === input.projectId); // 仅按 projectId 精确命中已注册 Git 项目（拒裸路径与非 Git）
+      if (!project) { // 未在当前 Host 注册或非 Git 项目一律拒绝
+        const msg = `[PROJECT_NOT_REGISTERED] 项目 "${input.projectId}" 未在当前 Host 注册为 Git 项目，请先在 Paseo 中注册后再挂载。`; // 构造标准错误码文本
+        return { isError: true, text: msg, structuredContent: { ok: false, code: "PROJECT_NOT_REGISTERED", message: msg } }; // 零副作用零通知拒绝
+      } // 结束白名单校验
+
+      const defaultBranch = await detectProjectDefaultBranch(project.repoRoot); // 探测项目默认分支
+      const baseBranch = input.baseBranch ?? defaultBranch ?? "main"; // 省略 baseBranch 时默认取项目默认分支（空仓兜底 main）
+
+      let targetBranch: string; // 待创建的新特性分支名
+      if (input.branch) { // 显式指定目标分支时严格校验受保护主干与本地已存在分支
+        if (isProtectedBranchName(input.branch, defaultBranch)) { // 禁止受保护主干（defaultBranch/main/master/develop/release/*）
+          const msg = `[PROTECTED_BRANCH_FORBIDDEN] 禁止 Agent 直接检出受保护分支 "${input.branch}"，请改用新的特性分支名（如 feat/...）。`; // 构造受保护分支错误码
+          return { isError: true, text: msg, structuredContent: { ok: false, code: "PROTECTED_BRANCH_FORBIDDEN", message: msg } }; // 零副作用拒绝
+        } // 结束受保护主干拦截
+        if (await localBranchExists(project.repoRoot, input.branch)) { // 禁止复用已存在的本地分支
+          const msg = `[BRANCH_ALREADY_EXISTS] 本地分支 "${input.branch}" 已存在，请更换新的特性分支名。`; // 构造已存在分支错误码
+          return { isError: true, text: msg, structuredContent: { ok: false, code: "BRANCH_ALREADY_EXISTS", message: msg } }; // 零副作用拒绝
+        } // 结束已存在分支拦截
+        targetBranch = input.branch; // 校验通过采用显式分支名
+      } else { // 省略 branch 时自动对齐当前工作区需求分支并在冲突时自动追加后缀
+        targetBranch = await resolveDefaultAttachBranch(meta, project.repoRoot, defaultBranch); // 生成对齐且无冲突的新特性分支名
+      } // 结束目标分支解析
+
+      const targetAlias = input.alias ?? suggestAgentRepoAlias(path.basename(project.repoRoot) || project.displayName || project.id, meta.repos.map((r) => r.alias)); // 省略 alias 时自动生成安全唯一别名
+      const settings = options.readLatestSettings ? await options.readLatestSettings() : DEFAULT_MULTI_REPO_SETTINGS; // 读取最新受管工作区根目录配置
+
+      try { // 调用 T1 锁内安全挂载逻辑（含同源去重、原子双写、滚动审计、更新索引与发射拓扑事件）
+        const attached = await attachRepo( // 执行核心挂载
+          api, // 服务端 API
+          { // 构造 AttachRepoRawInput
+            workspaceId, // 工作区 ID
+            repo: { // 目标子仓配置
+              projectId: project.id, // 服务端权威项目 ID
+              repoRoot: project.repoRoot, // 服务端权威主仓路径
+              alias: targetAlias, // 安全唯一别名
+              baseBranch, // 基准分支
+              branch: targetBranch, // 新特性分支
+            }, // 结束子仓配置
+            reason: input.reason, // 写入滚动审计的业务原因
+          }, // 结束入参
+          { // 构造突变选项
+            baseDir: settings.workspaceBaseDir, // 受管工作区根目录
+            index, // 同步更新进程内索引
+            actor: { type: "agent", agentId: agent.id }, // 显式标记 Agent 来源与会话 ID
+            createBranchOnly: true, // 改动原因：Agent T2 路径强制锁内原子仅新建分支防 TOCTOU 回退检出既有分支（P1-09）；业务背景：CONTRACT-MRS001-T2 强制新建非主干特性分支；影响范围：attachServiceTool
+          }, // 结束选项
+        ); // 结束 attachRepo 调用
+
+        const notice = await sendLifecycleNotification(options.notifications, { // 仅在主状态已提交后非致命发送通知（失败绝不回滚）
+          workspaceId, // 工作区 ID
+          action: "attach", // 挂载动作
+          alias: attached.added.alias, // 新挂别名
+          branch: attached.added.branch, // 新建分支
+          reason: input.reason, // 业务原因
+          actorAgentId: agent.id, // 发起 Lead ID
+        }); // 结束通知发送
+
+        const payload = { // 组装 CONTRACT-MRS001-T2 约定输出（绝不调用 reload）
+          workspaceId, // 工作区 ID
+          added: attached.added, // 新增成员绑定
+          repos: attached.meta.repos, // 最新全量拓扑数组
+          notice, // 非致命通知与状态提示
+        }; // 结束载荷组装
+        return { // 返回成功结果
+          text: JSON.stringify(payload, null, 2), // JSON 文本
+          structuredContent: payload, // 结构化载荷
+        }; // 结束返回
+      } catch (err) { // 业务拒绝或挂载失败绝不发送通知
+        const message = err instanceof Error ? err.message : String(err); // 提取异常文本
+        const code = extractErrorCode(message); // 提取标准错误码
+        return { // 返回受控错误结果
+          isError: true, // 标记错误
+          text: message, // 透传原始含错误码文本
+          structuredContent: { ok: false, code, message }, // 结构化错误响应
+        }; // 结束错误返回
+      } // 结束异常捕获
+    }, // 结束 execute
+  }); // 结束 attachServiceTool 定义
+
+  const detachServiceTool = defineAgentTool({ // 改动原因：实现 CONTRACT-MRS001-T3 `multi_repo_detach_service`；业务背景：严格 .strict() 禁 force/acknowledgeTerminalCheckWarning + handler 双保险 + 实时全护栏与非致命通知；影响范围：server/agent-bridge.ts
+    name: "multi_repo_detach_service", // 契约工具名
+    title: "Detach Multi-Repo Service", // 工具标题
+    description: "从当前多仓工作区安全移除指定成员服务（严禁 force 与跳过终端检查，受末仓/活跃会话/终端/Git 安全护栏保护，不触发 reload）。", // 工具描述
+    input: DetachServiceToolInputSchema, // 绑定 .strict() 严格入参 Schema
+    async execute(rawInput, { agent, paseo }: AgentToolContext) { // 执行安全移除
+      // handler 层双保险：即使调用方绕过 Zod Schema 直调 execute，也立即拒收任何 force 字段
+      const rawRecord = rawInput && typeof rawInput === "object" ? (rawInput as Record<string, unknown>) : null; // 检查原始入参对象
+      if (rawRecord && Object.prototype.hasOwnProperty.call(rawRecord, "force") && rawRecord.force !== undefined) { // 拦截任意显式传入的 force 字段
+        const msg = "[FORCE_FORBIDDEN_FOR_AGENT] Agent 严禁强制移除成员服务，请由用户确认后在 UI 操作"; // 标准禁止强删错误码
+        return { // 零副作用拒绝
+          isError: true, // 标记错误
+          text: msg, // 错误文本
+          structuredContent: { ok: false, code: "FORCE_FORBIDDEN_FOR_AGENT", message: msg }, // 结构化错误
+        }; // 结束拒绝
+      } // 结束 force 双保险拦截
+
+      const parsedInput = DetachServiceToolInputSchema.safeParse(rawInput); // handler 内再经 .strict() 校验防绕过传入多余字段或非法 reason
+      if (!parsedInput.success) { // 校验失败立即拒绝
+        const msg = parsedInput.error.issues.map((issue) => issue.message).join("；") || "入参校验失败"; // 拼接错误说明
+        return { isError: true, text: msg, structuredContent: { ok: false, code: "INVALID_INPUT", message: msg } }; // 零副作用拒绝
+      } // 结束二次校验
+      const input = parsedInput.data; // 取出严格校验后的入参
+
+      const workspaceId = requireMultiRepoWorkspace(agent); // 校验工作区绑定
+      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index); // 读取当前权威元数据
+      if (!meta) { // 非多仓工作区直接拒收
+        return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
+      } // 结束非多仓校验
+      const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权直调
+      if (roleError) { // 非 Lead 直接拒绝
+        return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
+      } // 结束角色校验
+
+      const target = meta.repos.find((repo) => repo.alias === input.repoAlias); // 按别名查找目标成员仓
+      if (!target) { // 未找到目标子仓直接拒绝
+        const msg = `未找到别名为 "${input.repoAlias}" 的子仓库（可用别名：${meta.repos.map((r) => r.alias).join(", ")}）`; // 构造可读错误
+        return { isError: true, text: msg, structuredContent: { ok: false, code: "REPO_NOT_FOUND", message: msg } }; // 零副作用拒绝
+      } // 结束目标查找
+
+      const api = paseo as unknown as ProvisionerPaseoApi; // 转为服务端 API 视图
+      const settings = options.readLatestSettings ? await options.readLatestSettings() : DEFAULT_MULTI_REPO_SETTINGS; // 读取受管工作区根目录配置
+
+      try { // 固定 force: false、acknowledgeTerminalCheckWarning: false 调用 T1 核心安全卸载
+        const detached = await detachRepo( // 执行带锁全护栏卸载
+          api, // 服务端 API
+          { // 固定不可覆盖的安全入参
+            workspaceId, // 工作区 ID
+            repoId: target.id, // 目标子仓 ID
+            force: false, // 严格固定禁止强删
+            acknowledgeTerminalCheckWarning: false, // 严格固定禁止跳过终端能力告警
+            reason: input.reason, // 写入审计日志的业务原因
+          }, // 结束入参
+          { // 构造 Agent 突变选项
+            baseDir: settings.workspaceBaseDir, // 受管工作区根目录
+            index, // 同步更新进程内索引
+            actor: { type: "agent", agentId: agent.id }, // 显式标记 Agent 操作者触发终端非 ok fail-closed
+            callerAgentId: agent.id, // 透传调用方 Lead ID 用于聚合根豁免
+          }, // 结束选项
+        ); // 结束 detachRepo 调用
+
+        const notice = await sendLifecycleNotification(options.notifications, { // 主状态已提交后非致命发送通知（失败绝不回滚）
+          workspaceId, // 工作区 ID
+          action: "detach", // 卸载动作
+          alias: target.alias, // 被移除子仓别名
+          branch: target.branch, // 被移除子仓分支
+          reason: input.reason, // 业务原因
+          actorAgentId: agent.id, // 发起 Lead ID
+        }); // 结束通知发送
+
+        const payload = { // 组装 CONTRACT-MRS001-T3 成功输出（绝不调用 reload）
+          ok: true, // 成功标志
+          workspaceId, // 工作区 ID
+          removedAlias: target.alias, // 已移除子仓别名
+          removedRepoId: detached.removedRepoId, // 已移除子仓 ID
+          repos: detached.meta.repos, // 最新全量剩余拓扑
+          notice, // 通知与状态说明
+        }; // 结束载荷组装
+        return { // 返回成功结果
+          text: JSON.stringify(payload, null, 2), // JSON 文本
+          structuredContent: payload, // 结构化载荷
+        }; // 结束返回
+      } catch (err) { // 任一安全护栏拒绝时补充结构化 details（PreDetachCheckOutput）且零通知
+        const message = err instanceof Error ? err.message : String(err); // 提取错误消息
+        const code = extractErrorCode(message); // 提取标准错误码
+        const details: PreDetachCheckOutput | undefined = await preDetachCheck( // 尽力查询结构化预检详情供 Lead 汇报用户
+          api, // 服务端 API
+          { workspaceId, repoId: target.id }, // 目标工作区与子仓
+          { callerAgentId: agent.id }, // 保持与卸载一致的调用方豁免语义
+        ).catch(() => undefined); // 若因枚举失败本身无法预检则安全省略 details
+        const payload = { // 组装 CONTRACT-MRS001-T3 失败输出
+          ok: false, // 失败标志
+          code, // 标准错误码
+          message, // 详细错误原因
+          ...(details ? { details } : {}), // 透出完整 PreDetachCheckOutput 供 Lead 汇报
+        }; // 结束失败载荷
+        return { // 返回受控错误结果
+          isError: true, // 标记错误
+          text: message, // 透传含错误码消息文本
+          structuredContent: payload, // 结构化拒绝载荷
+        }; // 结束错误返回
+      } // 结束异常捕获
+    }, // 结束 execute
+  }); // 结束 detachServiceTool 定义
+
   return {
     listTool,
     gitStatusTool,
     spawnWorkerTool,
     openTerminalTool,
+    listProjectsTool, // 改动原因：导出 T1 工具供 Lead 注入；业务背景：DEC-MRS001-02；影响范围：createMultiRepoTools
+    attachServiceTool, // 改动原因：导出 T2 工具供 Lead 注入；业务背景：DEC-MRS001-02；影响范围：createMultiRepoTools
+    detachServiceTool, // 改动原因：导出 T3 工具供 Lead 注入；业务背景：DEC-MRS001-02；影响范围：createMultiRepoTools
   };
 }
 
@@ -644,7 +1297,7 @@ export type McpServerReadonlyVerifier = ( // 改动原因：为服务端实例�
   context?: { readonly sessionId?: string }, // 可选当前 Planner 会话标识，严禁跨会话复用缓存正结果
 ) => Promise<McpReadonlyVerificationResult>; // 返回核验结论
 
-export interface AgentOpenBeforeOptions { // 改动原因：扩展 agent.open.before 可选配置对象（CR-P0-01 / CR-P1-07）；业务背景：注入最新 AI 设置读取器、服务端实例级 MCP 只读核验器、强制权限门控核验器与剥离审计回调；影响范围：createAgentOpenBeforeHandler / registerAgentBridge / index.server.ts
+export interface AgentOpenBeforeOptions extends AgentBridgeOptions { // 改动原因：合并 MRA-001 与 MRS-001 的桥接可选项（继承 AgentBridgeOptions）；业务背景：同时支持 AI 规划只读 MCP 核验、强制权限门控以及 MRS-001 通知与最新配置读取，向后兼容旧签名；影响范围：createAgentOpenBeforeHandler / registerAgentBridge / index.server.ts
   getAiSettings?: () => AiWorkspaceSettings | Promise<AiWorkspaceSettings>; // 可选读取最新 AI 设置（获取 readonlyMcpServers）
   onPlannerMcpStripped?: (info: PlannerMcpFilterAudit) => void; // 可选剥离审计回调
   verifyMcpServerReadonly?: McpServerReadonlyVerifier; // 改动原因：生产 plan 模式服务端控制的实例级 MCP 只读能力核验正向来源（CR-P1-07）；业务背景：按实际 MCP Server 配置与工具注解判定纯只读，无法证明者默认剥离；影响范围：createAgentOpenBeforeHandler
@@ -1156,16 +1809,20 @@ export function filterPlannerMcpServers( // 对 Planner 会话的候选 mcpServe
  */
 export function createAgentOpenBeforeHandler(
   index: MultiRepoIndex = defaultMultiRepoIndex,
-  tools = createMultiRepoTools(index),
-  options?: AgentOpenBeforeOptions, // 改动原因：追加可选第三参数注入 AI 设置读取器与剥离审计钩子（完全向后兼容）；业务背景：MRA-001 T2；影响范围：createAgentOpenBeforeHandler
+  tools?: ReturnType<typeof createMultiRepoTools>, // 改动原因：保留可选延迟构造并联合 MRA-001 与 MRS-001 选项；业务背景：兼容旧三参/两参测试同时注入 AI 只读 MCP 过滤与 T2/T3 通知/设置依赖；影响范围：createAgentOpenBeforeHandler
+  options: AgentOpenBeforeOptions = {}, // 改动原因：统一接纳 MRA-001 规划隔离钩子与 MRS-001 通知/配置依赖；业务背景：确保双侧能力在同一 hook 中完整协同；影响范围：createAgentOpenBeforeHandler
 ) {
+  const resolvedTools = tools ?? createMultiRepoTools(index, options); // 改动原因：缺省时以最新 index 与 options 构造 7 个多仓工具；业务背景：DEC-MRS001-02；影响范围：createAgentOpenBeforeHandler
   const leadTools: AgentToolDefinition[] = [
-    tools.listTool,
-    tools.gitStatusTool,
-    tools.spawnWorkerTool,
-    tools.openTerminalTool,
+    resolvedTools.listTool,
+    resolvedTools.gitStatusTool,
+    resolvedTools.spawnWorkerTool,
+    resolvedTools.openTerminalTool,
+    resolvedTools.listProjectsTool, // 改动原因：向全部容器 Lead（含 1-repo）统一注入 T1 项目发现工具；业务背景：DEC-MRS001-02；影响范围：leadTools
+    resolvedTools.attachServiceTool, // 改动原因：向全部容器 Lead（含 1-repo）统一注入 T2 动态挂载工具；业务背景：DEC-MRS001-02；影响范围：leadTools
+    resolvedTools.detachServiceTool, // 改动原因：向全部容器 Lead（含 1-repo）统一注入 T3 安全卸载工具；业务背景：DEC-MRS001-02；影响范围：leadTools
   ];
-  const workerTools: AgentToolDefinition[] = [tools.listTool];
+  const workerTools: AgentToolDefinition[] = [resolvedTools.listTool]; // Service Worker 严格仅保留只读 multi_repo_list
 
   return async (
     request: PluginSessionOpenRequest,
@@ -1332,13 +1989,17 @@ export function createAgentOpenBeforeHandler(
       };
     }
 
-    const [normCwd, normRootDir] = await Promise.all([
-      realpathSafe(request.cwd),
-      realpathSafe(meta.rootDir),
-    ]);
-
-    // S1: 仅当 normCwd === normRootDir 且无 Worker / 非 Lead 标记时才授予 Lead 工具
-    if (normCwd === normRootDir && !markers.hasNonLeadRoleMarker) {
+    // S1 + P1-03: 与 Tool dispatch 复用同一正向 Lead 归属判定，仅当 normCwd === normRootDir 且无非 Lead/Worker 标记时授予 Lead 工具
+    const leadAuthority = await evaluatePositiveLeadAuthority( // 调用统一正向 Lead 判定
+      {
+        cwd: request.cwd, // 会话启动目录
+        metadata: request.metadata, // 会话元数据
+        labels: request.labels, // 会话标签
+        env: request.env, // 会话环境变量
+      },
+      meta,
+    ); // 结束统一正向判定
+    if (leadAuthority.allowed) { // 仅正向判定通过才授予 Lead 工具与提示词
       return {
         ...request,
         appendSystemPrompt: [...(request.appendSystemPrompt ?? []), buildLeadInstruction(meta)],
@@ -1386,9 +2047,12 @@ export function createAgentOpenBeforeHandler(
 export function registerAgentBridge(
   server: PluginServerContext,
   index: MultiRepoIndex = defaultMultiRepoIndex,
-  options?: AgentOpenBeforeOptions, // 改动原因：透传 AgentOpenBeforeOptions 供 index.server.ts 注入 AI 设置读取器；业务背景：MRA-001 T2；影响范围：registerAgentBridge
+  options: AgentOpenBeforeOptions = {}, // 改动原因：合并透传 MRA-001 规划隔离选项与 MRS-001 通知/配置依赖（CR-P0-01 / CR-P1-07 / IMP-MRS001-03）；业务背景：同时为 Planner 提供只读 MCP 核验并为 Lead T2/T3 提供通知与配置读取；影响范围：registerAgentBridge
 ): () => void {
-  const handleOpenBefore = createAgentOpenBeforeHandler(index, undefined, options); // 透传可选配置构建处理器
+  const handleOpenBefore = createAgentOpenBeforeHandler(index, undefined, { // 改动原因：合并显式 options 与默认 server.notifications；业务背景：保留全部 MRA-001 钩子且确保即使省略 notifications 也能自动使用宿主通知通道；影响范围：registerAgentBridge
+    ...options, // 保留 getAiSettings / onPlannerMcpStripped / verifyMcpServerReadonly / verifyEnforcedPermissionGate / readLatestSettings
+    notifications: options.notifications ?? server.notifications, // 优先采用显式注入，缺省回退 server.notifications
+  }); // 结束处理器构造
   return server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     return handleOpenBefore(request, paseo);
   });

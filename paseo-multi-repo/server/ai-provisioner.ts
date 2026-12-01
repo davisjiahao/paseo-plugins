@@ -1390,7 +1390,12 @@ export async function runAiProvisionJob( // 执行一次完整的 AI 工作区�
       } // 结束最终窗口检查
 
       multiRepoIndex.set(handle.id, meta); // 同步写入多仓内存索引
-      emitWorkspaceTopologyChanged(handle.id); // 广播拓扑变更
+      emitWorkspaceTopologyChanged({ // 改动原因：适配 MRS-001 结构化 TopologyChangedEvent 契约（CONTRACT-MRS001-06）；业务背景：MRA-001 建区落盘后同步广播创建事件；影响范围：server/ai-provisioner.ts
+        workspaceId: handle.id, // 新建多仓工作区 ID
+        action: "created", // 建区拓扑动作
+        repoCount: bindings.length, // 成员子仓数量
+        updatedAt: new Date().toISOString(), // ISO-8601 UTC 时间戳
+      }); // 广播结构化拓扑变更
       committedWorkspaceId = handle.id; // 锁定已提交工作区 ID
       committedRootDir = rootDir; // 锁定聚合根目录
       committedRepoBindings = bindings; // 锁定子仓绑定列表供 Lead 标题冲突校验

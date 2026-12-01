@@ -750,11 +750,8 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
       form: formState, // 传入完整受控表单快照
       branchStates, // 传入分支探测状态
       deps: { // 注入真实宿主 SDK 与插件 RPC
-        findProjectRefById: (projectId) => projectRefs.find((ref) => ref.id === projectId), // 从实时快照按 ID 查找 ProjectRef
-        openWorkspace: (cwd) => paseo.workspaces.open(cwd), // 单仓 local 直开或导航兜底
-        createSingleWorkspaceByRef: (projectRef, input) => paseo.projects.ref(projectRef).createWorkspace(input), // 单仓官方 ProjectRef 创建入口
-        createSingleWorkspaceDirect: (input) => paseo.workspaces.create(input), // 单仓推送竞态降级创建入口（TC-MRW001-04）
-        createMultiWorkspace: (input) => createWorkspace(input), // 多仓聚合创建 RPC
+        openWorkspace: (cwd) => paseo.workspaces.open(cwd), // 单仓 local 原生直开或容器导航兜底（TC-MRS001-15）
+        createMultiWorkspace: (input) => createWorkspace(input), // 改动原因：单仓 branch-off/checkout-branch 与多仓统一走 createWorkspaceRpc 创建容器；业务背景：TC-MRS001-15；影响范围：CreateWorkspaceScreen 提交入口
         saveRepositorySet: // 可选保存新仓库组模板回调
           settings.status === "ready"
             ? async ({ name, repos }: { readonly name: string; readonly repos: readonly CreateRepoSpec[] }) => {
@@ -817,9 +814,7 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
     formState,
     host.id,
     navigation,
-    paseo.projects,
-    paseo.workspaces,
-    projectRefs,
+    paseo.workspaces, // 改动原因：移除不再于 handleSubmit 内引用的 paseo.projects/projectRefs 依赖；业务背景：单仓 Worktree 统一走 createWorkspaceRpc（TC-MRS001-15）；影响范围：CreateWorkspaceScreen handleSubmit
     settings,
     singleIsolationMode,
     submitting,

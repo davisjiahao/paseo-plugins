@@ -4,8 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { PaseoWorkspaceCreateOptions } from "@getpaseo/client";
-import { MultiRepoSettingsSchema, RequirementContextSchema, type MultiRepoMeta } from "../shared/schema"; // 改动原因：引入 RequirementContextSchema；业务背景：MRA-001 T1 构造多字节满载上下文校验 AGENTS.md v2；影响范围：tests/provisioner.test.ts
+import { // 改动原因：双向合并 MRA-001 与 MRS-001 测试所需 schema 导入；业务背景：同时保留 RequirementContextSchema 与审计/拓扑类型；影响范围：tests/provisioner.test.ts
+  MAX_SERVICE_AUDIT_LOG_ENTRIES, // 服务审计日志最大保留条数 50
+  MultiRepoSettingsSchema,
+  RequirementContextSchema, // 改动原因：引入 RequirementContextSchema；业务背景：MRA-001 T1 构造多字节满载上下文校验 AGENTS.md v2；影响范围：tests/provisioner.test.ts
+  type MultiRepoMeta,
+  type TopologyChangedEvent, // 结构化拓扑变更事件类型
+} from "../shared/schema";
 import { runGit } from "../server/git-exec";
+import { MultiRepoIndex, subscribeWorkspaceTopologyEvents } from "../server/multi-repo-index"; // 改动原因：引入 MultiRepoIndex 与结构化拓扑订阅校验提交后更新与失败零事件；业务背景：TC-MRS001-24；影响范围：tests/provisioner.test.ts
 import { executeCreateWorkspaceSubmission } from "../client/wizard/create-workspace-model"; // P1-5：联调客户端提交编排器验证回滚不完整时绝不自动重试
 import { isRetryableSlugOrBranchConflictError } from "../client/wizard/repo-utils"; // P1-5：校验客户端错误可重试契约
 import {
@@ -16,12 +23,18 @@ import {
   cleanupArchivedMultiRepo,
   createMultiRepoWorkspace,
   detachRepo,
+  evaluateRepoDetachSafety, // 改动原因：导入双维度成员卸载安全判定函数；业务背景：TC-MRS001-05 验证领先 baseBranch 不因 upstream 短路；影响范围：tests/provisioner.test.ts
   isUnmodifiedManagedAgentsMd, // 改动原因：导入受管 AGENTS.md 未修改校验函数；业务背景：验证 CRLF 归一化与修改检测；影响范围：provisioner.test.ts
   isUnmodifiedManagedAgentsMdFile, // 改动原因：导入 1 MiB 流式校验函数；业务背景：验证 TC-MRA001-25 有界流式校验与超限销毁流行为；影响范围：tests/provisioner.test.ts
   listBranches,
   listMultiRepoWorkspaces,
   preArchiveCheck,
-  rollbackOwnedBranchAtomically, // 改动原因：引入原子 CAS 分支回滚助手（CR-P1-06）；业务背景：覆盖并发推进保护与本地跟踪配置清理；影响范围：tests/provisioner.test.ts
+  preDetachCheck, // 改动原因：导入成员移除前安全预检函数；业务背景：TC-MRS001-04/05/06/07/08；影响范围：tests/provisioner.test.ts
+  preUpgradeCheck, // 改动原因：导入存量原生单仓升级只读预检函数；业务背景：TC-MRS001-17/18 单测断言；影响范围：tests/provisioner.test.ts
+  retryUpgradeHandoff, // 改动原因：导入升级 Handoff 幂等重试函数；业务背景：TC-MRS001-21 严格源绑定与并发幂等单测；影响范围：tests/provisioner.test.ts
+  rollbackOwnedBranchAtomically, // 改动原因：双向合并保留原子 CAS 分支回滚助手（CR-P1-06）；业务背景：覆盖并发推进保护与本地跟踪配置清理；影响范围：tests/provisioner.test.ts
+  setFileReviewed, // 改动原因：导入文件已阅标记函数以验证首次 Handoff 并发交错不丢 reviewedHashes（P0-04）；业务背景：F1 P0-04 并发交错单测；影响范围：tests/provisioner.test.ts
+  upgradeSingleWorkspaceToMultiRepo, // 改动原因：导入存量原生单仓升级多仓提交函数；业务背景：TC-MRS001-17/18/21 升级全链路单测；影响范围：tests/provisioner.test.ts
   type ProvisionerPaseoApi,
   type ProvisionerWorkspaceHandle,
 } from "../server/provisioner";
@@ -49,7 +62,7 @@ function createMockPaseoApi(options?: { failOnCreate?: Error }): {
       metadata: rec?.metadata ?? null,
       async refresh() {
         const latest = store.get(id);
-        return latest ? { metadata: latest.metadata } : null;
+        return latest ? { directory: latest.directory, metadata: latest.metadata } : null; // 改动原因：补齐 refresh 返回最新 directory 绑定；业务背景：对齐 T1 detachRepo 复用 strictRefresh 所有权校验；影响范围：tests/provisioner.test.ts
       },
       async setMetadata(patch: Record<string, unknown>) {
         const current = store.get(id);
@@ -89,6 +102,16 @@ function createMockPaseoApi(options?: { failOnCreate?: Error }): {
         };
       },
     },
+    agents: { // 改动原因：默认提供空活跃会话枚举以对齐真实 Paseo 0.18.1 宿主环境；业务背景：T1 detachRepo 锁内复查活跃 Agent；影响范围：tests/provisioner.test.ts
+      async list() { // 返回空活跃会话列表
+        return { entries: [], pageInfo: { hasMore: false, nextCursor: null } }; // 默认无占用
+      }, // 结束默认 agents.list
+    }, // 结束默认 agents 模拟
+    terminals: { // 改动原因：默认提供空活跃终端枚举以对齐支持 workspaceTerminals 的宿主；业务背景：T1 detachRepo 锁内复查终端状态；影响范围：tests/provisioner.test.ts
+      async list() { // 返回空活跃终端列表
+        return { entries: [] }; // 默认 terminalCheckStatus="ok" 且无占用
+      }, // 结束默认 terminals.list
+    }, // 结束默认 terminals 模拟
   };
 
   return {
@@ -271,6 +294,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
       rootDir: path.join(workspaceBaseDir, "existing-kept-ws"), // 既有工作区根目录
       repos: [], // 空子仓列表仅作元数据清单占位
       reviewedHashes: {}, // 审阅哈希映射默认空对象
+      serviceAuditLog: [], // 改动原因：对齐 MRS-001 MultiRepoMetaSchema 默认字段；业务背景：消除 TS2741 缺字段报错；影响范围：tests/provisioner.test.ts
     }; // 结束既有工作区元数据构造
     failMock.store.set("ws-existing-keep", { // 将既有工作区写入 store 模拟回滚前已有数据
       id: "ws-existing-keep", // 既有工作区 ID
@@ -347,10 +371,11 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     );
 
     // 清理后或使用 force=true 移除成功，且 .multi-repo.json 同步更新
-    const detached = await detachRepo(activeMock.api, {
+    const detached = await detachRepo(activeMock.api, { // 改动原因：按 T1 强删契约传入 confirmAlias；业务背景：CONTRACT-MRS001-04 要求强删精确匹配子仓别名；影响范围：tests/provisioner.test.ts
       workspaceId: seeded.workspaceId,
       repoId: attached.added.id,
       force: true,
+      confirmAlias: "svc-d", // 精确匹配待强删子仓别名
     });
     assert.equal(detached.meta.repos.length, 2);
     await assert.rejects(() => fs.access(attached.added.worktreePath));
@@ -585,6 +610,8 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
           };
         },
       },
+      agents: t2Mock.api.agents, // 改动原因：透传 agents 能力以便到达 setMetadata 故障注入点；业务背景：T1 锁内先检活跃资源；影响范围：tests/provisioner.test.ts
+      terminals: t2Mock.api.terminals, // 改动原因：透传 terminals 能力以便到达 setMetadata 故障注入点；业务背景：T1 锁内先检终端状态；影响范围：tests/provisioner.test.ts
     };
     await assert.rejects(
       () =>
@@ -599,7 +626,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
 
     // detachRepo 在 setMetadata 失败时保持 Git worktree 与 metadata 均不被破坏
     await assert.rejects(
-      () => detachRepo(failingSetApi, { workspaceId: t2Ws.workspaceId, repoId: a1.added.id, force: true }),
+      () => detachRepo(failingSetApi, { workspaceId: t2Ws.workspaceId, repoId: a1.added.id, force: true, confirmAlias: "svc-e" }), // 改动原因：补齐 confirmAlias 使其到达 setMetadata 注入点；业务背景：CONTRACT-MRS001-04；影响范围：tests/provisioner.test.ts
       /metadata write boom/,
     );
     await fs.access(a1.added.worktreePath);
@@ -791,6 +818,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
         },
       ],
       reviewedHashes: {},
+      serviceAuditLog: [], // 改动原因：对齐 MRS-001 MultiRepoMetaSchema 默认字段；业务背景：消除 TS2741 缺字段报错；影响范围：tests/provisioner.test.ts
     };
 
     const ghostApi: ProvisionerPaseoApi = {
@@ -965,6 +993,8 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
           };
         },
       },
+      agents: baseMock.api.agents, // 改动原因：透传 agents 能力以便测试抵达双写故障点；业务背景：T1 锁内安全复查；影响范围：tests/provisioner.test.ts
+      terminals: baseMock.api.terminals, // 改动原因：透传 terminals 能力以便测试抵达双写故障点；业务背景：T1 锁内安全复查；影响范围：tests/provisioner.test.ts
     };
     try {
       await assert.rejects(
@@ -973,6 +1003,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
             workspaceId: ws.workspaceId,
             repoId: metaAfterAttachFail.repos[1]!.id,
             force: true,
+            confirmAlias: metaAfterAttachFail.repos[1]!.alias, // 改动原因：补齐 confirmAlias 使其通过强删别名校验；业务背景：CONTRACT-MRS001-04；影响范围：tests/provisioner.test.ts
           }),
         /detach compensation boom/,
       );
@@ -1248,7 +1279,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
       repo: { projectId: "proj-d", repoRoot: repoD, alias: "svc-d", baseBranch: "main", branch: "feat/agents-guide-d" }, // 追加合法子仓
     }); // 执行 attachRepo
     assert.equal(await fs.readFile(agentsPath, "utf8"), customAgentsContent); // 断言 attachRepo 未重写 AGENTS.md
-    await detachRepo(guideMock.api, { workspaceId: created.workspaceId, repoId: attachedD.added.id, force: true }); // 执行 detachRepo
+    await detachRepo(guideMock.api, { workspaceId: created.workspaceId, repoId: attachedD.added.id, force: true, confirmAlias: "svc-d" }); // 改动原因：补齐强删 confirmAlias；业务背景：CONTRACT-MRS001-04；影响范围：tests/provisioner.test.ts
     assert.equal(await fs.readFile(agentsPath, "utf8"), customAgentsContent); // 断言 detachRepo 未重写 AGENTS.md
 
     // 恢复原版内容以便干净归档清理本次测试工作区
@@ -1785,3 +1816,1666 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal((await runGit(repoCas, ["config", "--local", "--get", "branch.feat/cas-wt-list-err.merge"])).trim(), "refs/heads/feat/cas-wt-list-err", "恢复保留分支时必须完整保留 branch.<name>.merge 跟踪配置"); // merge 配置保留断言
   }); // 结束用例 26
 });
+
+// 改动原因：新增 MRS-001 Ticket T1 完整服务端安全护栏、同源去重、双维度判定与冻结提交序 TDD 测试套件；业务背景：覆盖 TC-MRS001-01/02/04/05/06/07/08/24 与 MRP2-001 reviewedHashes 清理衔接；影响范围：tests/provisioner.test.ts
+test("MRS-001 T1: provisioner 同源去重、双维度安全核验、活跃资源阻断与冻结卸载事务", async (t) => { // 独立沙箱避免污染既有集成套件
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-t1-")); // 创建隔离临时根目录
+  t.after(async () => { // 用例结束强制清理临时沙箱
+    await fs.rm(sandbox, { recursive: true, force: true }); // 递归清理全部临时夹具
+  }); // 结束清理钩子
+
+  // 辅助函数：按 04-test-plan.md §3.2 初始化带 bare origin 与 .env* 忽略规则的真实 Git 仓
+  async function initRepoWithOrigin(name: string): Promise<{ repoDir: string; originDir: string }> { // 构造标准 DATA-MRS001-01/02 仓库
+    const repoDir = path.join(sandbox, "git", name); // 主仓路径
+    const originDir = path.join(sandbox, "git", `${name}-origin.git`); // bare 远端路径
+    await fs.mkdir(repoDir, { recursive: true }); // 创建主仓目录
+    await fs.mkdir(originDir, { recursive: true }); // 创建 bare 目录
+    await runGit(repoDir, ["init", "-b", "main"]); // 初始化 main 分支
+    await runGit(originDir, ["init", "--bare", "-b", "main"]); // 初始化 bare 远端
+    await runGit(repoDir, ["config", "user.name", "MRS001 QA"]); // 设置提交者姓名
+    await runGit(repoDir, ["config", "user.email", "mrs001-qa@example.invalid"]); // 设置提交者邮箱
+    await fs.writeFile(path.join(repoDir, ".gitignore"), ".env*\n", "utf8"); // 写入 .env* 忽略规则
+    await fs.writeFile(path.join(repoDir, "app.txt"), "seed\n", "utf8"); // 写入种子业务文件
+    await runGit(repoDir, ["add", ".gitignore", "app.txt"]); // 暂存种子文件
+    await runGit(repoDir, ["commit", "-m", "seed"]); // 创建初始提交
+    await runGit(repoDir, ["remote", "add", "origin", originDir]); // 绑定 bare 远端
+    await runGit(repoDir, ["push", "-u", "origin", "main"]); // 推送 main 建立 refs/remotes/origin/main
+    return { repoDir: await fs.realpath(repoDir), originDir: await fs.realpath(originDir) }; // 返回规范化路径
+  } // 结束仓库初始化辅助函数
+
+  const workspaceBaseDir = path.join(sandbox, "multi-workspaces"); // 受管多仓根目录
+  const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir }); // 构造默认插件配置
+
+  await t.test("TC-MRS001-01: 同源 repoRoot（实路径/软链/linked worktree）attach 去重抛 [REPO_ALREADY_ATTACHED]", async () => { // 验证同源三类路径均被去重拦截
+    const apiRepo = await initRepoWithOrigin("tc01-api"); // 初始化主仓 api
+    const apiLink = path.join(sandbox, "git", "tc01-api-link"); // 构造软链路径
+    await fs.symlink(apiRepo.repoDir, apiLink); // 创建指向主仓的符号链接
+    const apiLinked = path.join(sandbox, "git", "tc01-api-linked"); // 构造真实 linked worktree 路径
+    await runGit(apiRepo.repoDir, ["worktree", "add", "-b", "feat/linked-src", apiLinked, "main"]); // 创建同源 linked worktree
+
+    const mock = createMockPaseoApi(); // 创建隔离 mock
+    const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建已挂 api 的多仓工作区
+      title: "TC01 同源去重", // 标题
+      slug: "tc01-dedup", // slug
+      repos: [{ projectId: "p-api", repoRoot: apiRepo.repoDir, alias: "api", baseBranch: "main", branch: "feat/tc01-api" }], // 初始成员 api
+    }); // 结束工作区创建
+    const wtListBefore = await runGit(apiRepo.repoDir, ["worktree", "list", "--porcelain"]); // 记录拒绝前 worktree 列表
+
+    for (const [label, candidateRoot] of [ // 依次验证主仓实路径、软链与 linked worktree
+      ["实路径", apiRepo.repoDir],
+      ["软链", apiLink],
+      ["linked worktree", apiLinked],
+    ] as const) {
+      await assert.rejects( // 断言均抛出 REPO_ALREADY_ATTACHED 且指出已挂别名 api
+        () =>
+          attachRepo(mock.api, {
+            workspaceId: ws.workspaceId, // 目标工作区 ID
+            repo: {
+              projectId: "p-api-2", // 不同项目 ID
+              repoRoot: candidateRoot, // 同源候选路径
+              alias: "api2", // 新别名 api2
+              baseBranch: "main", // 基准分支
+              branch: `feat/tc01-dup-${label.length}`, // 新分支名
+            },
+          }),
+        (err: unknown) => { // 严格校验错误码与已挂别名信息
+          assert.ok(err instanceof Error); // 必须为 Error 实例
+          assert.match(err.message, /\[REPO_ALREADY_ATTACHED\]/); // 必须包含错误码
+          assert.match(err.message, /\bapi\b/); // 详情必须指出已挂别名 api
+          return true; // 校验通过
+        },
+        `${label} 重复挂载必须被同源去重拦截`,
+      ); // 结束去重断言
+    } // 结束三类同源路径循环
+
+    assert.equal(await runGit(apiRepo.repoDir, ["worktree", "list", "--porcelain"]), wtListBefore); // 拒绝后 Git worktree 列表零变更
+    assert.equal((mock.store.get(ws.workspaceId)!.metadata.multiRepo as MultiRepoMeta).repos.length, 1); // 元数据成员数不变
+  }); // 结束 TC-MRS001-01
+
+  await t.test("TC-MRS001-02: attachRepo 合法新分支审计落盘、已占用分支/非法与重复 alias 拒绝及写失败回滚", async () => { // 验证 attach 全边界与回滚
+    const apiRepo = await initRepoWithOrigin("tc02-api"); // 初始化 api
+    const webRepo = await initRepoWithOrigin("tc02-web"); // 初始化 web
+    const billingRepo = await initRepoWithOrigin("tc02-billing"); // 初始化 billing
+    const occupiedWt = path.join(sandbox, "git", "tc02-web-occupied"); // 预建占用分支的 worktree
+    await runGit(webRepo.repoDir, ["worktree", "add", "-b", "feat/occupied", occupiedWt, "main"]); // 占用 feat/occupied
+
+    const mock = createMockPaseoApi(); // 创建隔离 mock
+    const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建初始单仓工作区
+      title: "TC02 Attach 边界", // 标题
+      slug: "tc02-attach", // slug
+      repos: [{ projectId: "p-api", repoRoot: apiRepo.repoDir, alias: "api", baseBranch: "main", branch: "feat/tc02-api" }], // 初始仓 api
+    }); // 结束创建
+
+    const attached = await attachRepo(mock.api, { // 合法新分支追加 web 并附 reason
+      workspaceId: ws.workspaceId, // 工作区 ID
+      repo: { projectId: "p-web", repoRoot: webRepo.repoDir, alias: "web", baseBranch: "main", branch: "feat/pay" }, // 合法配置
+      reason: "联调支付前端", // 审计原因
+    }); // 结束 attach
+    assert.equal(attached.meta.repos.length, 2); // 成员增至 2
+    assert.equal(attached.meta.serviceAuditLog.length, 1); // 审计记录新增 1 条
+    assert.equal(attached.meta.serviceAuditLog[0]!.action, "attach"); // 动作类型为 attach
+    assert.equal(attached.meta.serviceAuditLog[0]!.reason, "联调支付前端"); // 原因完整落盘
+
+    await assert.rejects( // 校验已占用分支拒绝
+      () => attachRepo(mock.api, { workspaceId: ws.workspaceId, repo: { projectId: "p-web", repoRoot: billingRepo.repoDir, alias: "bill-dup-alias", baseBranch: "main", branch: "feat/ok" } }).then(() =>
+        attachRepo(mock.api, { workspaceId: ws.workspaceId, repo: { projectId: "p-web2", repoRoot: webRepo.repoDir, alias: "web2", baseBranch: "main", branch: "feat/occupied" } }),
+      ),
+      /\[REPO_ALREADY_ATTACHED\]|占用/, // 校验冲突拦截
+    ); // 结束占用分支断言
+
+    const extraRepo = await initRepoWithOrigin("tc02-extra"); // 独立仓专测已占用分支（避开同源去重）
+    const extraOccupiedWt = path.join(sandbox, "git", "tc02-extra-occ"); // 预占用 worktree
+    await runGit(extraRepo.repoDir, ["worktree", "add", "-b", "feat/extra-occ", extraOccupiedWt, "main"]); // 预占用分支
+    await assert.rejects( // 传已占用分支必须拒绝
+      () => attachRepo(mock.api, { workspaceId: ws.workspaceId, repo: { projectId: "p-extra", repoRoot: extraRepo.repoDir, alias: "extra", baseBranch: "main", branch: "feat/extra-occ" } }),
+      /占用/, // 命中分支占用错误
+    ); // 结束分支占用断言
+    await assert.rejects( // 传非法 alias ../api 必须被 Schema 拒绝
+      () => attachRepo(mock.api, { workspaceId: ws.workspaceId, repo: { projectId: "p-extra", repoRoot: extraRepo.repoDir, alias: "../api", baseBranch: "main", branch: "feat/extra-new" } }),
+      /仓库别名/, // 命中路径安全别名校验
+    ); // 结束非法 alias 断言
+    await assert.rejects( // 传重复 alias api 必须拒绝
+      () => attachRepo(mock.api, { workspaceId: ws.workspaceId, repo: { projectId: "p-extra", repoRoot: extraRepo.repoDir, alias: "api", baseBranch: "main", branch: "feat/extra-new" } }),
+      /已存在别名/, // 命中重名拦截
+    ); // 结束重复 alias 断言
+
+    const failMetaApi: ProvisionerPaseoApi = { // 构造 setMetadata 写失败替身验证仅撤本次临时产物
+      ...mock.api,
+      workspaces: {
+        ...mock.api.workspaces,
+        ref(id: string) {
+          const orig = mock.api.workspaces.ref(id); // 获取原句柄
+          return { ...orig, async setMetadata() { throw new Error("attach meta fail"); } }; // 注入元数据写失败
+        },
+      },
+    }; // 结束故障替身构造
+    await assert.rejects( // 注入失败后回滚新 worktree 与新分支，且既有 api/web 完好
+      () => attachRepo(failMetaApi, { workspaceId: ws.workspaceId, repo: { projectId: "p-extra", repoRoot: extraRepo.repoDir, alias: "extra-rb", baseBranch: "main", branch: "feat/extra-rb" } }),
+      /attach meta fail/, // 原样上抛错误
+    ); // 结束失败回滚断言
+    assert.equal((await runGit(extraRepo.repoDir, ["worktree", "list", "--porcelain"])).includes("extra-rb"), false); // 本次临时 worktree 已撤
+    assert.equal((await runGit(extraRepo.repoDir, ["branch", "--list", "feat/extra-rb"])).trim(), ""); // 本次临时分支已撤
+    await fs.access(attached.added.worktreePath); // 既有兄弟仓 web 完好无损
+  }); // 结束 TC-MRS001-02
+
+  await t.test("TC-MRS001-04: 仅剩末仓预检/普通删/强删/Agent 卸载一律 [LAST_REPO_FORBIDDEN]", async () => { // 验证末仓保护全入口一致
+    const apiRepo = await initRepoWithOrigin("tc04-api"); // 初始化单仓
+    const mock = createMockPaseoApi(); // 创建 mock
+    const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建 1-repo 容器
+      title: "TC04 末仓保护", // 标题
+      slug: "tc04-last-repo", // slug
+      repos: [{ projectId: "p-api", repoRoot: apiRepo.repoDir, alias: "api", baseBranch: "main", branch: "feat/tc04-api" }], // 仅 1 个子仓
+    }); // 结束创建
+    const onlyRepoId = ws.meta.repos[0]!.id; // 记录末仓 ID
+
+    const check = await preDetachCheck(mock.api, { workspaceId: ws.workspaceId, repoId: onlyRepoId }); // 执行移除前预检
+    assert.equal(check.isLastRepo, true); // 必须识别为末仓
+    assert.equal(check.canDetachClean, false); // 普通移除资格必须为 false
+    assert.equal(check.canDetachWithTerminalWarning, false); // 终端告警确认资格必须为 false
+    assert.equal(check.canForceDetach, false); // 强删资格必须为 false
+
+    await assert.rejects( // 普通移除必须拒 LAST_REPO_FORBIDDEN
+      () => detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: onlyRepoId, force: false }),
+      /\[LAST_REPO_FORBIDDEN\]/,
+    );
+    await assert.rejects( // 即使强删带正确 confirmAlias 也必须拒 LAST_REPO_FORBIDDEN
+      () => detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: onlyRepoId, force: true, confirmAlias: "api" }),
+      /\[LAST_REPO_FORBIDDEN\]/,
+    );
+    await assert.rejects( // Agent 入口同样拒 LAST_REPO_FORBIDDEN
+      () => detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: onlyRepoId, force: false, reason: "cleanup" }, { actor: { type: "agent", agentId: "lead-1" }, callerAgentId: "lead-1" }),
+      /\[LAST_REPO_FORBIDDEN\]/,
+    );
+  }); // 结束 TC-MRS001-04
+
+  await t.test("TC-MRS001-05: 双维度安全核验（含已推送但领先 baseBranch 不因 upstream 短路）、强删别名与 Agent 禁 force", async () => { // 全面覆盖 §3.2 Git 风险变体
+    async function seedPair(slugSuffix: string) { // 独立构造一对干净 api/web 双仓
+      const apiRepo = await initRepoWithOrigin(`tc05-api-${slugSuffix}`); // 主仓 api
+      const webRepo = await initRepoWithOrigin(`tc05-web-${slugSuffix}`); // 主仓 web
+      const mock = createMockPaseoApi(); // 隔离 mock
+      const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建双仓工作区
+        title: `TC05-${slugSuffix}`, // 标题
+        slug: `tc05-${slugSuffix}`, // slug
+        repos: [
+          { projectId: "p-api", repoRoot: apiRepo.repoDir, alias: "api", baseBranch: "main", branch: `feat/tc05-a-${slugSuffix}` }, // 待删仓 api
+          { projectId: "p-web", repoRoot: webRepo.repoDir, alias: "web", baseBranch: "main", branch: `feat/tc05-w-${slugSuffix}` }, // 保留仓 web
+        ],
+      }); // 结束创建
+      return { apiRepo, webRepo, mock, ws, apiBinding: ws.meta.repos[0]! }; // 返回夹具句柄
+    } // 结束双仓构造器
+
+    // 变体 1：已推送到远端 upstream 但领先 baseBranch（核心 P1-01 回归：绝不因 upstream 可解析短路）
+    const ahead = await seedPair("ahead-base"); // 创建独立双仓
+    await runGit(ahead.apiBinding.worktreePath, ["commit", "--allow-empty", "-m", "pushed-ahead-of-base"]); // 在成员分支提交 1 个 commit
+    await runGit(ahead.apiBinding.worktreePath, ["push", "-u", "origin", "HEAD"]); // 推送到 origin 建立 upstream（@{u}..HEAD = 0）
+    assert.equal((await runGit(ahead.apiBinding.worktreePath, ["rev-list", "--count", "@{u}..HEAD"])).trim(), "0"); // 确认 upstream..HEAD = 0
+    assert.equal((await runGit(ahead.apiBinding.worktreePath, ["rev-list", "--count", "refs/remotes/origin/main..HEAD"])).trim(), "1"); // 确认 baseBranch..HEAD = 1
+
+    const aheadEval = await evaluateRepoDetachSafety(ahead.apiBinding); // 直接验证双维度判定函数
+    assert.equal(aheadEval.safety.unpushedCount, 0); // upstream 侧未推送计数为 0
+    assert.equal(aheadEval.aheadOfBaseCount, 1); // 独立核验领先 baseBranch 为 1
+    assert.equal(aheadEval.aheadOfBaseUnknown, false); // baseBranch 可解析
+    assert.equal(aheadEval.detachSafeToRemove, false); // 综合判定不可安全移除
+
+    const aheadPre = await preDetachCheck(ahead.mock.api, { workspaceId: ahead.ws.workspaceId, repoId: ahead.apiBinding.id }); // 预检验证
+    assert.equal(aheadPre.aheadOfBaseCount, 1); // 透传 aheadOfBaseCount
+    assert.equal(aheadPre.aheadOfBaseUnknown, false); // 透传 aheadOfBaseUnknown
+    assert.equal(aheadPre.detachSafeToRemove, false); // 透传 detachSafeToRemove
+    assert.equal(aheadPre.canDetachClean, false); // 不可普通移除
+    assert.equal(aheadPre.canForceDetach, true); // 允许人工走强删逃生舱
+
+    await assert.rejects( // 人工普通移除必拒 [REPO_NOT_CLEAN] 且指出领先基准分支
+      () => detachRepo(ahead.mock.api, { workspaceId: ahead.ws.workspaceId, repoId: ahead.apiBinding.id, force: false }),
+      (err: unknown) => err instanceof Error && /\[REPO_NOT_CLEAN\]/.test(err.message) && /main/.test(err.message),
+    );
+    await assert.rejects( // Agent 入口普通移除同拒 [REPO_NOT_CLEAN]
+      () => detachRepo(ahead.mock.api, { workspaceId: ahead.ws.workspaceId, repoId: ahead.apiBinding.id, force: false, reason: "done" }, { actor: { type: "agent", agentId: "lead-1" }, callerAgentId: "lead-1" }),
+      /\[REPO_NOT_CLEAN\]/,
+    );
+    await assert.rejects( // Agent 传 force: true 必拒 [FORCE_FORBIDDEN_FOR_AGENT]
+      () => detachRepo(ahead.mock.api, { workspaceId: ahead.ws.workspaceId, repoId: ahead.apiBinding.id, force: true, confirmAlias: "api", reason: "force" }, { actor: { type: "agent", agentId: "lead-1" }, callerAgentId: "lead-1" }),
+      /\[FORCE_FORBIDDEN_FOR_AGENT\]/,
+    );
+    // 强删缺 alias / 大小写错 API / 错 web 均拒 [CONFIRM_ALIAS_MISMATCH]，仅精确 api 通过
+    for (const badAlias of [undefined, "API", "web"] as const) {
+      await assert.rejects(
+        () => detachRepo(ahead.mock.api, { workspaceId: ahead.ws.workspaceId, repoId: ahead.apiBinding.id, force: true, ...(badAlias ? { confirmAlias: badAlias } : {}) }),
+        /\[CONFIRM_ALIAS_MISMATCH\]/,
+      );
+    }
+    const forcedAhead = await detachRepo(ahead.mock.api, { workspaceId: ahead.ws.workspaceId, repoId: ahead.apiBinding.id, force: true, confirmAlias: "api" }); // 精确别名强删通过
+    assert.equal(forcedAhead.meta.repos.length, 1); // 强删后仅剩 web
+
+    // 变体 2：upstream 可解析但 baseBranch 无法解析 -> aheadOfBaseCount=null, aheadOfBaseUnknown=true, detachSafeToRemove=false
+    const baseUnknown = await seedPair("base-unknown"); // 创建独立双仓
+    await runGit(baseUnknown.apiBinding.worktreePath, ["push", "-u", "origin", "HEAD"]); // 建立有效 upstream
+    const mutatedMeta: MultiRepoMeta = { // 将绑定 baseBranch 设为不存在分支模拟基准不可解析
+      ...baseUnknown.ws.meta,
+      repos: baseUnknown.ws.meta.repos.map((r) => (r.id === baseUnknown.apiBinding.id ? { ...r, baseBranch: "nonexistent-base-branch" } : r)),
+    };
+    await baseUnknown.mock.api.workspaces.ref(baseUnknown.ws.workspaceId).setMetadata({ multiRepo: mutatedMeta }); // 更新元数据
+    const baseUnknownPre = await preDetachCheck(baseUnknown.mock.api, { workspaceId: baseUnknown.ws.workspaceId, repoId: baseUnknown.apiBinding.id }); // 预检
+    assert.equal(baseUnknownPre.safety.unpushedUnknown, false); // upstream 侧已知
+    assert.equal(baseUnknownPre.aheadOfBaseCount, null); // 基准不可解析为 null
+    assert.equal(baseUnknownPre.aheadOfBaseUnknown, true); // 未知标志为 true
+    assert.equal(baseUnknownPre.detachSafeToRemove, false); // fail-closed 不可安全移除
+    await assert.rejects( // 非强删必拒 [REPO_NOT_CLEAN]
+      () => detachRepo(baseUnknown.mock.api, { workspaceId: baseUnknown.ws.workspaceId, repoId: baseUnknown.apiBinding.id, force: false }),
+      /\[REPO_NOT_CLEAN\]/,
+    );
+
+    // 变体 3：staged / unstaged / untracked / detached-unreachable / .env* 敏感 ignored 均拒 [REPO_NOT_CLEAN]
+    const staged = await seedPair("staged"); // staged 变体
+    await fs.appendFile(path.join(staged.apiBinding.worktreePath, "app.txt"), "x\n", "utf8"); // 改文件
+    await runGit(staged.apiBinding.worktreePath, ["add", "app.txt"]); // 仅 git add
+    assert.equal((await preDetachCheck(staged.mock.api, { workspaceId: staged.ws.workspaceId, repoId: staged.apiBinding.id })).detachSafeToRemove, false);
+    await assert.rejects(() => detachRepo(staged.mock.api, { workspaceId: staged.ws.workspaceId, repoId: staged.apiBinding.id, force: false }), /\[REPO_NOT_CLEAN\]/);
+
+    const detachedUnreach = await seedPair("detached-unreach"); // detached-unreachable 变体
+    await runGit(detachedUnreach.apiBinding.worktreePath, ["switch", "--detach", "HEAD"]); // 切换至 detached HEAD
+    await runGit(detachedUnreach.apiBinding.worktreePath, ["commit", "--allow-empty", "-m", "detached-only"]); // 创建不可达提交
+    const detachedPre = await preDetachCheck(detachedUnreach.mock.api, { workspaceId: detachedUnreach.ws.workspaceId, repoId: detachedUnreach.apiBinding.id });
+    assert.equal(detachedPre.safety.unreachableCommit, true); // 识别不可达提交
+    assert.equal(detachedPre.detachSafeToRemove, false); // 阻断普通删除
+
+    const sensitive = await seedPair("env-secret"); // .env* 敏感 ignored 变体
+    await fs.writeFile(path.join(sensitive.apiBinding.worktreePath, ".env.local"), "SECRET=1\n", "utf8"); // 写忽略的敏感文件
+    const sensitivePre = await preDetachCheck(sensitive.mock.api, { workspaceId: sensitive.ws.workspaceId, repoId: sensitive.apiBinding.id });
+    assert.equal(sensitivePre.safety.sensitiveIgnoredCount, 1); // 识别敏感忽略文件
+    assert.equal(sensitivePre.detachSafeToRemove, false); // 阻断普通删除
+  }); // 结束 TC-MRS001-05
+
+  await t.test("TC-MRS001-06: 活跃 Agent 不传 statuses 两页枚举、7 级绑定、idle+activeTurn 对照、Lead 豁免与翻页失败 fail-closed", async () => { // 验证 inspectActiveRepoResources 全规则
+    const apiRepo = await initRepoWithOrigin("tc06-api"); // 初始化 api
+    const webRepo = await initRepoWithOrigin("tc06-web"); // 初始化 web
+    const mock = createMockPaseoApi(); // 创建 mock
+    const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建干净双仓
+      title: "TC06 活跃 Agent", // 标题
+      slug: "tc06-agents", // slug
+      repos: [
+        { projectId: "p-api", repoRoot: apiRepo.repoDir, alias: "api", baseBranch: "main", branch: "feat/tc06-api" }, // 待删仓 api
+        { projectId: "p-web", repoRoot: webRepo.repoDir, alias: "web", baseBranch: "main", branch: "feat/tc06-web" }, // 保留仓 web
+      ],
+    }); // 结束创建
+    const apiBinding = ws.meta.repos[0]!; // 待删子仓
+    const webBinding = ws.meta.repos[1]!; // 兄弟子仓
+
+    // 构造严格按入参过滤的 MOCK-MRS001-02：若误传 statuses 预筛则会过滤掉 idle + activeTurn 导致测试立即失败
+    const observedListCalls: Array<Record<string, unknown>> = []; // 记录全部 agents.list 入参
+    let page2Error: Error | null = null; // 可控第二页故障注入
+    let mockAgents: Array<Record<string, unknown>> = []; // 当前测试用会话列表
+
+    const apiWithAgents: ProvisionerPaseoApi = { // 组合支持分页 agents.list 的 API
+      ...mock.api,
+      agents: {
+        async list(opts) { // 模拟严格服务端过滤与两页分页
+          observedListCalls.push((opts ?? {}) as Record<string, unknown>); // 记录原始调用入参
+          const filter = opts?.filter ?? {}; // 读取过滤条件
+          // 严格模拟服务端过滤逻辑：含 includeArchived/includeBackground/includeInternal 及误传 statuses 过滤
+          const filtered = mockAgents.filter((ag) => {
+            if (filter.includeArchived === false && ag.archivedAt) return false; // 过滤已归档
+            if (filter.includeBackground === false && ag.background) return false; // 过滤 background
+            if (filter.includeInternal === false && ag.internal) return false; // 过滤 internal
+            if (filter.statuses && filter.statuses.length > 0 && !filter.statuses.includes(String(ag.status))) return false; // 模拟服务端 statuses 预筛
+            if (filter.workspaceId && ag.workspaceId !== filter.workspaceId) return false; // 模拟 workspaceId 过滤
+            return true;
+          });
+          const cursor = opts?.page?.cursor; // 读取翻页游标
+          if (!cursor) { // 第一页放前 2 条
+            return {
+              entries: filtered.slice(0, 2) as never[],
+              pageInfo: filtered.length > 2 ? { hasMore: true, nextCursor: "p2" } : { hasMore: false, nextCursor: null },
+            };
+          }
+          if (page2Error) throw page2Error; // 注入第二页翻页失败
+          return {
+            entries: filtered.slice(2) as never[],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    }; // 结束 apiWithAgents 构造
+
+    // 1. 测试两页枚举 + 不传 statuses + 7 级绑定优先级 + legacy multi-repo-alias + 0.18.1 cwd 覆写 + running/initializing/active_turn
+    mockAgents = [
+      { id: "lead-1", workspaceId: ws.workspaceId, status: "running", cwd: ws.meta.rootDir, title: "Lead" }, // 聚合根 Lead（未绑子仓）
+      { id: "worker-other", workspaceId: "ws-other", status: "running", cwd: apiBinding.worktreePath, title: "OtherWS" }, // 异 workspace 排除
+      { id: "worker-archived", workspaceId: ws.workspaceId, status: "running", archivedAt: "2026-12-01T00:00:00Z", metadata: { multiRepoRepoAlias: "api" }, title: "Archived" }, // 已归档排除
+      { id: "worker-priority-web", workspaceId: ws.workspaceId, status: "running", metadata: { multiRepoRepoAlias: "web" }, labels: { "multi-repo-alias": "api" }, title: "HighPrioWeb" }, // 高优先级标记指向 web，不得误判绑定 api
+      { id: "w-1", workspaceId: ws.workspaceId, status: "running", cwd: ws.meta.rootDir, metadata: { multiRepoRepoAlias: "api" }, title: "MetaAlias" }, // 级别 1 + 0.18.1 cwd 回聚合根仍阻断
+      { id: "w-2", workspaceId: ws.workspaceId, status: "initializing", labels: { "paseo.multi-repo.repo-alias": "api" }, title: "LabelAlias" }, // 级别 2 + initializing
+      { id: "w-3", workspaceId: ws.workspaceId, status: "idle", activeTurn: { id: "t-1" }, labels: { "multi-repo-alias": "api" }, title: "LegacyAlias" }, // 级别 3 legacy + idle+activeTurn -> active_turn
+      { id: "w-4", workspaceId: ws.workspaceId, status: "running", metadata: { multiRepoRepoId: apiBinding.id }, title: "MetaId" }, // 级别 4
+      { id: "w-5", workspaceId: ws.workspaceId, status: "running", labels: { "paseo.multi-repo.repo-id": apiBinding.id }, title: "LabelId" }, // 级别 5
+      { id: "w-6", workspaceId: ws.workspaceId, status: "running", cwd: path.join(apiBinding.worktreePath, "src"), title: "CwdMatch" }, // 级别 6 子目录 cwd
+      { id: "w-7", workspaceId: ws.workspaceId, status: "running", metadata: { multiRepoWorktreePath: apiBinding.worktreePath }, title: "MetaWt" }, // 级别 7 metadata worktree
+    ];
+
+    const check7 = await preDetachCheck(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id }); // 执行预检
+    assert.equal(observedListCalls.length, 2); // 验证确有两页翻页调用
+    const firstFilter = observedListCalls[0]!.filter as Record<string, unknown>; // 核对首屏入参
+    assert.equal(firstFilter.includeArchived, false); // 必传 includeArchived: false
+    assert.equal(firstFilter.includeBackground, true); // 必传 includeBackground: true
+    assert.equal(firstFilter.includeInternal, true); // 必传 includeInternal: true
+    assert.equal("statuses" in firstFilter, false, "严禁传 statuses 服务端预筛"); // 绝不传 statuses
+    assert.equal("workspaceId" in firstFilter, false, "严禁传 workspaceId 服务端预筛"); // 绝不传 workspaceId
+    assert.deepEqual(observedListCalls[0]!.page, { limit: 100 }); // 核对首屏 limit 100
+    assert.deepEqual(observedListCalls[1]!.page, { limit: 100, cursor: "p2" }); // 核对次屏 cursor
+
+    assert.deepEqual( // 核对 7 级匹配结果与 status 映射
+      check7.blockingAgents.map((a) => [a.agentId, a.status, a.matchReason]),
+      [
+        ["w-1", "running", "metadata_alias"],
+        ["w-2", "initializing", "label_alias"],
+        ["w-3", "active_turn", "label_alias"],
+        ["w-4", "running", "metadata_repo_id"],
+        ["w-5", "running", "label_repo_id"],
+        ["w-6", "running", "cwd"],
+        ["w-7", "running", "metadata_worktree"],
+      ],
+    );
+    assert.equal(check7.canForceDetach, false); // 有活跃会话时强删也必须禁止
+
+    // 2. 一对一验证同一绑定 Worker：idle + activeTurn 阻断三入口，idle + activeTurn: null 放行，且聚合根 Lead 自调豁免而绑定目标的 Lead 阻断
+    mockAgents = [
+      { id: "lead-1", workspaceId: ws.workspaceId, status: "running", cwd: ws.meta.rootDir, title: "Lead" }, // 聚合根 Lead
+      { id: "worker-1", workspaceId: ws.workspaceId, status: "idle", activeTurn: { id: "turn-99" }, metadata: { multiRepoRepoAlias: "api" }, title: "Worker1" }, // idle + activeTurn
+    ];
+    await assert.rejects(() => detachRepo(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id, force: false }), /\[ACTIVE_AGENT_BLOCKED\]/);
+    await assert.rejects(() => detachRepo(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id, force: true, confirmAlias: "api" }), /\[ACTIVE_AGENT_BLOCKED\]/);
+    await assert.rejects(
+      () => detachRepo(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id, force: false, reason: "rm" }, { actor: { type: "agent", agentId: "lead-1" }, callerAgentId: "lead-1" }),
+      /\[ACTIVE_AGENT_BLOCKED\]/,
+    );
+
+    // 绑定到目标子仓的 Lead 自调必须阻断，不得豁免
+    mockAgents = [{ id: "lead-bound", workspaceId: ws.workspaceId, status: "running", metadata: { multiRepoRepoAlias: "api" }, title: "BoundLead" }];
+    await assert.rejects(
+      () => detachRepo(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id, force: false, reason: "rm" }, { actor: { type: "agent", agentId: "lead-bound" }, callerAgentId: "lead-bound" }),
+      /\[ACTIVE_AGENT_BLOCKED\]/,
+    );
+
+    // 3. 第二页翻页抛错：预检、普通删、强删与 Agent 一律 fail-closed [ACTIVE_AGENT_CHECK_UNAVAILABLE]
+    mockAgents = [
+      { id: "lead-1", workspaceId: ws.workspaceId, status: "running", cwd: ws.meta.rootDir, title: "Lead" },
+      { id: "other-1", workspaceId: "ws-other", status: "idle", title: "Other" },
+      { id: "page2-agent", workspaceId: ws.workspaceId, status: "idle", title: "P2" },
+    ];
+    page2Error = new Error("agents list page 2 failed"); // 注入第二页异常
+    await assert.rejects(() => preDetachCheck(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id }), /\[ACTIVE_AGENT_CHECK_UNAVAILABLE\]/);
+    await assert.rejects(() => detachRepo(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id, force: false }), /\[ACTIVE_AGENT_CHECK_UNAVAILABLE\]/);
+    await assert.rejects(() => detachRepo(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id, force: true, confirmAlias: "api" }), /\[ACTIVE_AGENT_CHECK_UNAVAILABLE\]/);
+    page2Error = null; // 恢复翻页正常
+
+    // 4. idle + activeTurn: null 不进入阻断列表 + 聚合根 Lead 自调豁免放行
+    mockAgents = [
+      { id: "lead-1", workspaceId: ws.workspaceId, status: "running", cwd: ws.meta.rootDir, title: "Lead" },
+      { id: "worker-1", workspaceId: ws.workspaceId, status: "idle", activeTurn: null, metadata: { multiRepoRepoAlias: "api" }, title: "IdleWorker" },
+    ];
+    const cleanPre = await preDetachCheck(apiWithAgents, { workspaceId: ws.workspaceId, repoId: apiBinding.id });
+    assert.equal(cleanPre.blockingAgents.length, 0); // idle + activeTurn: null 不阻断
+    assert.equal(cleanPre.canDetachClean, true); // 放行普通移除
+    const detachedByLead = await detachRepo(
+      apiWithAgents,
+      { workspaceId: ws.workspaceId, repoId: apiBinding.id, force: false, reason: "lead cleanup" },
+      { actor: { type: "agent", agentId: "lead-1" }, callerAgentId: "lead-1" },
+    );
+    assert.equal(detachedByLead.meta.repos.length, 1); // 仅剩 web
+    assert.equal(detachedByLead.meta.repos[0]!.id, webBinding.id); // 兄弟仓完好
+  }); // 结束 TC-MRS001-06
+
+  await t.test("TC-MRS001-07 & TC-MRS001-08: 终端检测、告警确认、锁内状态漂移复验与并发互删保护", async () => { // 覆盖终端全矩阵与竞态复验
+    async function seedCleanOrDirty(suffix: string, dirty: boolean) { // 构造干净或脏双仓夹具
+      const apiRepo = await initRepoWithOrigin(`tc07-api-${suffix}`); // 主仓 api
+      const webRepo = await initRepoWithOrigin(`tc07-web-${suffix}`); // 主仓 web
+      const mock = createMockPaseoApi(); // 隔离 mock
+      const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建双仓
+        title: `TC07-${suffix}`, // 标题
+        slug: `tc07-${suffix}`, // slug
+        repos: [
+          { projectId: "p-api", repoRoot: apiRepo.repoDir, alias: "api", baseBranch: "main", branch: `feat/tc07-a-${suffix}` },
+          { projectId: "p-web", repoRoot: webRepo.repoDir, alias: "web", baseBranch: "main", branch: `feat/tc07-w-${suffix}` },
+        ],
+      });
+      if (dirty) { // 按需写入未跟踪脏文件
+        await fs.writeFile(path.join(ws.meta.repos[0]!.worktreePath, "dirty.txt"), "unsaved\n", "utf8");
+      }
+      return { mock, ws, apiBinding: ws.meta.repos[0]!, webBinding: ws.meta.repos[1]! };
+    }
+
+    // 1. 终端 cwd 命中子仓及子目录硬阻断 [ACTIVE_TERMINAL_BLOCKED]；仅聚合根终端不阻断且 rootTerminalsCount=1
+    const tFixture = await seedCleanOrDirty("cwd-check", false); // 创建干净双仓
+    const subDir = path.join(tFixture.apiBinding.worktreePath, "sub"); // 创建子仓子目录
+    await fs.mkdir(subDir, { recursive: true }); // 确保子目录存在
+    let terminalEntries: Array<{ id: string; name: string; cwd: string }> = [ // 配置命中子仓、子目录、根与兄弟仓终端
+      { id: "t-api", name: "api-sh", cwd: tFixture.apiBinding.worktreePath },
+      { id: "t-api-sub", name: "api-sub-sh", cwd: subDir },
+      { id: "t-root", name: "root-sh", cwd: tFixture.ws.meta.rootDir },
+      { id: "t-web", name: "web-sh", cwd: tFixture.webBinding.worktreePath },
+    ];
+    const termApi: ProvisionerPaseoApi = { // 构造可控终端列表 API
+      ...tFixture.mock.api,
+      terminals: { async list() { return { entries: terminalEntries }; } },
+    };
+    const blockedPre = await preDetachCheck(termApi, { workspaceId: tFixture.ws.workspaceId, repoId: tFixture.apiBinding.id });
+    assert.deepEqual(blockedPre.blockingTerminals.map((t) => t.terminalId), ["t-api", "t-api-sub"]); // 仅子仓与子目录入阻断列表
+    assert.equal(blockedPre.rootTerminalsCount, 1); // 聚合根终端仅计数提醒
+    assert.equal(blockedPre.terminalCheckVerified, true); // 检查已核实
+    assert.equal(blockedPre.canDetachClean, false); // 禁止普通移除
+    assert.equal(blockedPre.canDetachWithTerminalWarning, false); // 禁止告警确认移除
+    assert.equal(blockedPre.canForceDetach, false); // 禁止强删
+    await assert.rejects(() => detachRepo(termApi, { workspaceId: tFixture.ws.workspaceId, repoId: tFixture.apiBinding.id, force: true, confirmAlias: "api" }), /\[ACTIVE_TERMINAL_BLOCKED\]/);
+
+    terminalEntries = [{ id: "t-root", name: "root-sh", cwd: tFixture.ws.meta.rootDir }]; // 仅留聚合根终端
+    const rootOnlyPre = await preDetachCheck(termApi, { workspaceId: tFixture.ws.workspaceId, repoId: tFixture.apiBinding.id });
+    assert.equal(rootOnlyPre.blockingTerminals.length, 0); // 无子仓终端阻断
+    assert.equal(rootOnlyPre.rootTerminalsCount, 1); // 聚合根终端数 1
+    assert.equal(rootOnlyPre.canDetachClean, true); // 干净允许直接移除
+    assert.equal(rootOnlyPre.canDetachWithTerminalWarning, false); // 非告警态
+    assert.equal(rootOnlyPre.canForceDetach, true); // 允许强删
+
+    // 2. 预检 ok -> 提交锁内复查分别漂移为 error / unsupported：普通移除与强删首次均拒 [TERMINAL_CHECK_WARNING_REQUIRED]，确认 true 后通过，Agent 严拒 [TERMINAL_CHECK_UNAVAILABLE]
+    for (const mode of ["error", "unsupported"] as const) { // 分别测试 error 与 unsupported 两种未知态
+      for (const isForce of [false, true] as const) { // 分别测试 TC-07 普通移除（干净）与 TC-08 强删（脏仓）
+        const fx = await seedCleanOrDirty(`${mode}-${isForce ? "force" : "clean"}`, isForce); // 构造独立夹具
+        let drift = false; // 预检期返回 ok，提交期切换为未知态
+        const driftingApi: ProvisionerPaseoApi = {
+          ...fx.mock.api,
+          terminals: {
+            async list() {
+              if (!drift) return { entries: [] }; // 预检阶段正常返回 ok
+              if (mode === "unsupported") { // 模拟宿主缺 workspaceTerminals 能力
+                const err = new Error("Feature workspaceTerminals is unsupported");
+                (err as { code?: string }).code = "UNSUPPORTED";
+                throw err;
+              }
+              throw new Error("terminal rpc connection failed"); // 模拟一般查询错误
+            },
+          },
+        };
+        const preOk = await preDetachCheck(driftingApi, { workspaceId: fx.ws.workspaceId, repoId: fx.apiBinding.id });
+        assert.equal(preOk.terminalCheckStatus, "ok"); // 预检确认 ok
+
+        drift = true; // 模拟预检后提交前终端能力漂移
+        const preDrifted = await preDetachCheck(driftingApi, { workspaceId: fx.ws.workspaceId, repoId: fx.apiBinding.id });
+        assert.equal(preDrifted.terminalCheckStatus, mode); // 保留真实状态
+        assert.equal(preDrifted.terminalCheckVerified, false); // 未验证
+        assert.equal(preDrifted.canDetachClean, false); // 不可无告警直接删
+        assert.equal(preDrifted.canDetachWithTerminalWarning, !isForce); // 仅干净仓允许走普通告警确认
+        assert.equal(preDrifted.canForceDetach, true); // 均允许强删路径（需告警确认）
+
+        // Agent 入口严格 fail-closed [TERMINAL_CHECK_UNAVAILABLE]
+        await assert.rejects(
+          () => detachRepo(driftingApi, { workspaceId: fx.ws.workspaceId, repoId: fx.apiBinding.id, force: false, reason: "agent rm" }, { actor: { type: "agent", agentId: "lead-1" }, callerAgentId: "lead-1" }),
+          /\[TERMINAL_CHECK_UNAVAILABLE\]/,
+        );
+
+        // 人工首次提交未传 acknowledgeTerminalCheckWarning: true -> 拒 [TERMINAL_CHECK_WARNING_REQUIRED] 且附最新状态、零写入
+        await assert.rejects(
+          () => detachRepo(driftingApi, {
+            workspaceId: fx.ws.workspaceId,
+            repoId: fx.apiBinding.id,
+            force: isForce,
+            ...(isForce ? { confirmAlias: "api" } : {}),
+            acknowledgeTerminalCheckWarning: false,
+          }),
+          (err: unknown) => err instanceof Error && /\[TERMINAL_CHECK_WARNING_REQUIRED\]/.test(err.message) && err.message.includes(mode),
+        );
+        await fs.access(fx.apiBinding.worktreePath); // 断言零磁盘写入/删除
+
+        // 人工显式确认 acknowledgeTerminalCheckWarning: true 后重试成功
+        const retried = await detachRepo(driftingApi, {
+          workspaceId: fx.ws.workspaceId,
+          repoId: fx.apiBinding.id,
+          force: isForce,
+          ...(isForce ? { confirmAlias: "api" } : {}),
+          acknowledgeTerminalCheckWarning: true,
+        });
+        assert.equal(retried.meta.repos.length, 1); // 确认后成功移除
+      }
+    }
+
+    // 3. TC-MRS001-08：两个成员并发互删，锁内复验保证最多一次成功且最少剩 1 仓
+    const race = await seedCleanOrDirty("concurrent-mutual", false); // 创建双仓夹具
+    const [r1, r2] = await Promise.allSettled([ // 同时卸载两个成员
+      detachRepo(race.mock.api, { workspaceId: race.ws.workspaceId, repoId: race.apiBinding.id, force: false }),
+      detachRepo(race.mock.api, { workspaceId: race.ws.workspaceId, repoId: race.webBinding.id, force: false }),
+    ]);
+    const succeeded = [r1, r2].filter((r) => r.status === "fulfilled"); // 统计成功次数
+    const rejected = [r1, r2].filter((r): r is PromiseRejectedResult => r.status === "rejected"); // 统计拒绝次数
+    assert.equal(succeeded.length, 1); // 最多一次成功
+    assert.equal(rejected.length, 1); // 另一次必须被末仓保护拦截
+    assert.match(String(rejected[0]!.reason), /\[LAST_REPO_FORBIDDEN\]/); // 确认为末仓拒绝
+    assert.equal((race.mock.store.get(race.ws.workspaceId)!.metadata.multiRepo as MultiRepoMeta).repos.length, 1); // 终态最少剩 1 仓
+  }); // 结束 TC-MRS001-07 & TC-MRS001-08
+
+  await t.test("TC-MRS001-24 & MRP2-001: 同源并发去重、强删冻结提交序三故障点双向补偿、reviewedHashes 清理与 51 次审计滚动", async () => { // 校验冻结提交序与审计容量
+    // 1. 同源并发 attach 仅一次成功
+    const dupApi = await initRepoWithOrigin("tc24-dup-api"); // 初始仓
+    const dupWeb = await initRepoWithOrigin("tc24-dup-web"); // 同源并发挂载仓
+    const dupMock = createMockPaseoApi(); // 隔离 mock
+    const dupWs = await createMultiRepoWorkspace(dupMock.api, settings, {
+      title: "TC24 同源并发",
+      slug: "tc24-concurrent-dup",
+      repos: [{ projectId: "p-api", repoRoot: dupApi.repoDir, alias: "api", baseBranch: "main", branch: "feat/tc24-api" }],
+    });
+    const [c1, c2] = await Promise.allSettled([ // 同源并发 attach 两个不同 alias
+      attachRepo(dupMock.api, { workspaceId: dupWs.workspaceId, repo: { projectId: "p-w1", repoRoot: dupWeb.repoDir, alias: "web1", baseBranch: "main", branch: "feat/tc24-w1" } }),
+      attachRepo(dupMock.api, { workspaceId: dupWs.workspaceId, repo: { projectId: "p-w2", repoRoot: dupWeb.repoDir, alias: "web2", baseBranch: "main", branch: "feat/tc24-w2" } }),
+    ]);
+    assert.equal([c1, c2].filter((r) => r.status === "fulfilled").length, 1); // 仅一次提交成功
+    assert.match(String([c1, c2].find((r): r is PromiseRejectedResult => r.status === "rejected")!.reason), /\[REPO_ALREADY_ATTACHED\]/); // 另一次被同源去重拦截
+
+    // 2. 强删冻结提交序账本 + MRP2-001 reviewedHashes 清理（仅清 ${target.id}:*，保留兄弟仓）
+    async function seedDirtyPairWithReviewed(tag: string) { // 构造带脏文件与双仓已阅映射的夹具
+      const a = await initRepoWithOrigin(`tc24-a-${tag}`); // 主仓 api
+      const w = await initRepoWithOrigin(`tc24-w-${tag}`); // 主仓 web
+      const m = createMockPaseoApi(); // 隔离 mock
+      const idx = new MultiRepoIndex(); // 隔离内存索引
+      const created = await createMultiRepoWorkspace(m.api, settings, {
+        title: `TC24-${tag}`,
+        slug: `tc24-${tag}`,
+        repos: [
+          { projectId: "p-a", repoRoot: a.repoDir, alias: "api", baseBranch: "main", branch: `feat/tc24-a-${tag}` },
+          { projectId: "p-w", repoRoot: w.repoDir, alias: "web", baseBranch: "main", branch: `feat/tc24-w-${tag}` },
+        ],
+      }, idx);
+      const targetRepo = created.meta.repos[0]!; // 待删仓 api
+      const siblingRepo = created.meta.repos[1]!; // 保留仓 web
+      const dirtyMarker = `SYNTHETIC_DIRTY_MARKER_${tag}\n`; // 脏文件合成内容
+      const dirtyFilePath = path.join(targetRepo.worktreePath, "app.txt"); // 修改已跟踪 app.txt
+      await fs.writeFile(dirtyFilePath, dirtyMarker, "utf8"); // 落盘未提交脏内容
+      const seededMeta: MultiRepoMeta = { // 写入双仓已阅映射用于校验 MRP2-001 衔接清理
+        ...created.meta,
+        reviewedHashes: {
+          [`${targetRepo.id}:app.txt`]: "1111111111111111", // 待删仓条目 1
+          [`${targetRepo.id}:src/a.ts`]: "2222222222222222", // 待删仓条目 2
+          [`${siblingRepo.id}:app.txt`]: "3333333333333333", // 兄弟仓条目（必须保留）
+        },
+      };
+      await m.api.workspaces.ref(created.workspaceId).setMetadata({ multiRepo: seededMeta }); // 同步到宿主
+      await fs.writeFile(path.join(created.meta.rootDir, MULTI_REPO_META_FILENAME), `${JSON.stringify(seededMeta, null, 2)}\n`, "utf8"); // 同步到镜像
+      idx.set(created.workspaceId, seededMeta); // 同步到内存索引
+      return { m, idx, wsId: created.workspaceId, prevMeta: seededMeta, targetRepo, siblingRepo, dirtyFilePath, dirtyMarker };
+    }
+
+    // 2a. 成功组：按统一账本核对 setMetadata -> writeMetaMirrorFile -> git worktree remove -> index -> event 冻结顺序，且清理 ${target.id}:* 已阅映射
+    const okFx = await seedDirtyPairWithReviewed("order-ok");
+    const ledger: string[] = []; // 统一执行顺序账本
+    const okEvents: TopologyChangedEvent[] = []; // 收集拓扑事件
+    const unsubOk = subscribeWorkspaceTopologyEvents((evt) => {
+      if (evt.workspaceId === okFx.wsId) {
+        ledger.push("topology_event"); // 记录事件发布时刻
+        okEvents.push(evt);
+      }
+    });
+    const trackedApi: ProvisionerPaseoApi = {
+      ...okFx.m.api,
+      workspaces: {
+        ...okFx.m.api.workspaces,
+        ref(id: string) {
+          const orig = okFx.m.api.workspaces.ref(id);
+          return {
+            ...orig,
+            async setMetadata(patch: Record<string, unknown>) {
+              ledger.push("setMetadata"); // 记录远端元数据写入
+              await orig.setMetadata(patch);
+            },
+          };
+        },
+      },
+    };
+    try {
+      const res = await detachRepo(
+        trackedApi,
+        { workspaceId: okFx.wsId, repoId: okFx.targetRepo.id, force: true, confirmAlias: "api", reason: "force-ok" },
+        {
+          index: okFx.idx,
+          hooks: { // 通过测试接缝按序记账镜像写与 git worktree remove
+            beforeMirrorWrite: () => { ledger.push("writeMetaMirrorFile"); }, // 记账镜像写入阶段
+            beforeWorktreeRemove: () => { ledger.push("gitWorktreeRemove"); }, // 记账移除 worktree 阶段
+          },
+        },
+      );
+      assert.deepEqual(ledger, ["setMetadata", "writeMetaMirrorFile", "gitWorktreeRemove", "topology_event"]); // 严格核对冻结提交序
+      assert.deepEqual(res.meta.reviewedHashes, { [`${okFx.siblingRepo.id}:app.txt`]: "3333333333333333" }); // 断言仅清除了 ${target.id}:* 且完整保留兄弟仓已阅映射
+      assert.equal(res.meta.serviceAuditLog.length, 1); // 审计记录新增 1 条
+      assert.equal(res.meta.serviceAuditLog[0]!.force, true); // 记录 force 标志
+      assert.equal(okEvents.length, 1); // 仅发布 1 次拓扑事件
+      assert.equal(okFx.idx.get(okFx.wsId)?.repos.length, 1); // 索引已同步
+    } finally {
+      unsubOk(); // 清理订阅
+    }
+
+    // 2b. 故障点 1（setMetadata 失败）与故障点 2（镜像写失败）：零 remove 调用、脏文件字节完好、两处 meta 等于 prevMeta、零索引/事件
+    for (const failPoint of ["setMetadata", "mirror"] as const) {
+      const fFx = await seedDirtyPairWithReviewed(`fail-${failPoint}`);
+      let removeCalled = 0; // 记录 git worktree remove 调用次数
+      let eventCount = 0; // 记录拓扑事件次数
+      const unsubFail = subscribeWorkspaceTopologyEvents((evt) => {
+        if (evt.workspaceId === fFx.wsId) eventCount++;
+      });
+      const failApi: ProvisionerPaseoApi = failPoint === "setMetadata"
+        ? {
+            ...fFx.m.api,
+            workspaces: {
+              ...fFx.m.api.workspaces,
+              ref(id: string) {
+                const orig = fFx.m.api.workspaces.ref(id);
+                return { ...orig, async setMetadata() { throw new Error("injected setMetadata boom"); } };
+              },
+            },
+          }
+        : fFx.m.api;
+      try {
+        await assert.rejects(
+          () => detachRepo(
+            failApi,
+            { workspaceId: fFx.wsId, repoId: fFx.targetRepo.id, force: true, confirmAlias: "api" },
+            {
+              index: fFx.idx,
+              hooks: {
+                beforeMirrorWrite: () => {
+                  if (failPoint === "mirror") throw new Error("injected mirror write boom");
+                },
+                beforeWorktreeRemove: () => { removeCalled++; },
+              },
+            },
+          ),
+          failPoint === "setMetadata" ? /injected setMetadata boom/ : /injected mirror write boom/,
+        );
+        assert.equal(removeCalled, 0, `${failPoint} 失败时绝不得调用 git worktree remove`); // 断言零 remove 调用
+        assert.equal(await fs.readFile(fFx.dirtyFilePath, "utf8"), fFx.dirtyMarker); // 脏文件字节 100% 完好
+        assert.deepEqual(fFx.m.store.get(fFx.wsId)!.metadata.multiRepo, fFx.prevMeta); // 宿主 metadata 等于 prevMeta
+        assert.deepEqual(JSON.parse(await fs.readFile(path.join(fFx.prevMeta.rootDir, MULTI_REPO_META_FILENAME), "utf8")), fFx.prevMeta); // 镜像等于 prevMeta
+        assert.deepEqual(fFx.idx.get(fFx.wsId), fFx.prevMeta); // 索引零变更
+        assert.equal(eventCount, 0); // 零拓扑事件
+      } finally {
+        unsubFail();
+      }
+    }
+
+    // 2c. 故障点 3（双写成功后 git worktree remove 失败）：双向补偿回写 prevMeta 至远端与镜像、审计未落账、零索引/事件
+    const rmFailFx = await seedDirtyPairWithReviewed("fail-remove");
+    let rmFailEvents = 0;
+    const unsubRmFail = subscribeWorkspaceTopologyEvents((evt) => {
+      if (evt.workspaceId === rmFailFx.wsId) rmFailEvents++;
+    });
+    try {
+      await assert.rejects(
+        () => detachRepo(
+          rmFailFx.m.api,
+          { workspaceId: rmFailFx.wsId, repoId: rmFailFx.targetRepo.id, force: true, confirmAlias: "api", reason: "should-rollback" },
+          {
+            index: rmFailFx.idx,
+            hooks: {
+              beforeWorktreeRemove: () => { throw new Error("injected git worktree remove boom"); },
+            },
+          },
+        ),
+        /injected git worktree remove boom/,
+      );
+      assert.equal(await fs.readFile(rmFailFx.dirtyFilePath, "utf8"), rmFailFx.dirtyMarker); // 脏文件完好
+      assert.deepEqual(rmFailFx.m.store.get(rmFailFx.wsId)!.metadata.multiRepo, rmFailFx.prevMeta); // 宿主 metadata 已双向补偿回滚为 prevMeta
+      assert.deepEqual(JSON.parse(await fs.readFile(path.join(rmFailFx.prevMeta.rootDir, MULTI_REPO_META_FILENAME), "utf8")), rmFailFx.prevMeta); // 镜像已双向补偿回滚为 prevMeta
+      assert.equal((rmFailFx.m.store.get(rmFailFx.wsId)!.metadata.multiRepo as MultiRepoMeta).serviceAuditLog.length, 0); // 本次审计未落账
+      assert.deepEqual(rmFailFx.idx.get(rmFailFx.wsId), rmFailFx.prevMeta); // 索引零变更
+      assert.equal(rmFailEvents, 0); // 零拓扑事件
+    } finally {
+      unsubRmFail();
+    }
+
+    // 3. 51 次成功操作滚动截断仅留最近 50 条审计（远端/镜像/索引三方一致）
+    const rollApi = await initRepoWithOrigin("tc24-roll-api"); // 固定保留仓
+    const rollWeb = await initRepoWithOrigin("tc24-roll-web"); // 循环挂卸仓
+    const rollMock = createMockPaseoApi(); // 隔离 mock
+    const rollIdx = new MultiRepoIndex(); // 隔离索引
+    const rollWs = await createMultiRepoWorkspace(rollMock.api, settings, {
+      title: "TC24 滚动审计",
+      slug: "tc24-audit-rolling",
+      repos: [{ projectId: "p-a", repoRoot: rollApi.repoDir, alias: "api", baseBranch: "main", branch: "feat/roll-api" }],
+    }, rollIdx);
+    // 预置 49 条历史审计条目后连续执行 1 次 attach + 1 次 detach（累计第 50、51 次操作）快速验证严格 50 条滚动截断
+    const seeded49 = Array.from({ length: 49 }, (_, i) => ({
+      id: `seed-aud-${i + 1}`,
+      at: `2026-12-01T00:00:${String(i).padStart(2, "0")}.000Z`,
+      action: "attach" as const,
+      actorType: "human" as const,
+      repoId: "r-seed",
+      alias: "seed",
+      repoRoot: rollApi.repoDir,
+      branch: "feat/seed",
+      reason: `op-${i + 1}`,
+    }));
+    const meta49: MultiRepoMeta = { ...rollWs.meta, serviceAuditLog: seeded49 }; // 注入 49 条历史记录
+    await rollMock.api.workspaces.ref(rollWs.workspaceId).setMetadata({ multiRepo: meta49 });
+    await fs.writeFile(path.join(rollWs.meta.rootDir, MULTI_REPO_META_FILENAME), `${JSON.stringify(meta49, null, 2)}\n`, "utf8");
+    rollIdx.set(rollWs.workspaceId, meta49);
+
+    const op50 = await attachRepo(rollMock.api, { // 第 50 次操作：正好满 50 条
+      workspaceId: rollWs.workspaceId,
+      repo: { projectId: "p-w", repoRoot: rollWeb.repoDir, alias: "web", baseBranch: "main", branch: "feat/roll-web-50" },
+      reason: "op-50",
+    }, { index: rollIdx });
+    assert.equal(op50.meta.serviceAuditLog.length, MAX_SERVICE_AUDIT_LOG_ENTRIES); // 精确 50 条
+    assert.equal(op50.meta.serviceAuditLog[0]!.reason, "op-1"); // 第 1 条仍在
+    assert.equal(op50.meta.serviceAuditLog[49]!.reason, "op-50"); // 末条为 op-50
+
+    const op51 = await detachRepo(rollMock.api, { // 第 51 次操作：滚动挤掉 op-1，保留 op-2..op-51
+      workspaceId: rollWs.workspaceId,
+      repoId: op50.added.id,
+      force: false,
+      reason: "op-51",
+    }, { index: rollIdx });
+    assert.equal(op51.meta.serviceAuditLog.length, MAX_SERVICE_AUDIT_LOG_ENTRIES); // 严格维持 50 条上限
+    assert.equal(op51.meta.serviceAuditLog[0]!.reason, "op-2"); // 最旧一条 op-1 已被滚动淘汰
+    assert.equal(op51.meta.serviceAuditLog[49]!.reason, "op-51"); // 最新一条为 op-51
+    assert.deepEqual(rollMock.store.get(rollWs.workspaceId)!.metadata.multiRepo, op51.meta); // 远端一致
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(rollWs.meta.rootDir, MULTI_REPO_META_FILENAME), "utf8")), op51.meta); // 镜像一致
+    assert.deepEqual(rollIdx.get(rollWs.workspaceId), op51.meta); // 索引一致
+  }); // 结束 TC-MRS001-24 & MRP2-001 衔接测试
+}); // 结束 MRS-001 T1 套件
+
+test("MRS-001 T4-A: 存量原生单仓升级预检、linked worktree、锁内复验与严格源绑定幂等重试", async (t) => { // 覆盖 TC-MRS001-17/18/21 服务端全链路测试
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-t4a-")); // 创建隔离临时目录避免污染宿主机
+  t.after(async () => { // 用例结束自动回收全部临时目录与 git 仓
+    await fs.rm(sandbox, { recursive: true, force: true }); // 递归删除临时沙箱
+  }); // 结束沙箱回收钩子
+
+  const baseDir = path.join(sandbox, "multi-workspaces"); // 定义测试专用多仓工作区根目录
+  const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: baseDir }); // 构造合法插件配置
+  const apiRepo = await initRealGitRepo(path.join(sandbox, "repos/api"), "main"); // 初始化源服务主仓 api
+  const webRepo = await initRealGitRepo(path.join(sandbox, "repos/web"), "main"); // 初始化追加兄弟服务仓 web
+  const nonGitDir = path.join(sandbox, "plain-dir"); // 初始化非 Git 普通目录对照
+  await fs.mkdir(nonGitDir, { recursive: true }); // 创建普通目录
+
+  // 为 api 创建真实 linked worktree（DATA-MRS001-05：api-linked）并推进一个未推送本地提交
+  const linkedWorktreeDir = path.join(sandbox, "worktrees/api-linked"); // 定义 linked worktree 路径
+  await fs.mkdir(path.dirname(linkedWorktreeDir), { recursive: true }); // 确保父目录存在
+  await runGit(apiRepo, ["worktree", "add", "-b", "feat/pay", linkedWorktreeDir, "main"]); // 检出特性分支 feat/pay 到 linked worktree
+  await fs.writeFile(path.join(linkedWorktreeDir, "unpushed.txt"), "local unpushed feature\n", "utf8"); // 写入未推送提交文件
+  await runGit(linkedWorktreeDir, ["add", "unpushed.txt"]); // 暂存新文件
+  await runGit(linkedWorktreeDir, ["commit", "-m", "feat: local unpushed commit"]); // 提交到本地但不 push
+  const linkedHeadSha = (await runGit(linkedWorktreeDir, ["rev-parse", "HEAD"])).trim(); // 记录当前 linked worktree HEAD SHA
+  await runGit(apiRepo, ["branch", "feat/pay-multi", "main"]); // 预建同名分支验证 -2 避让规则
+
+  // 构造支持原生单仓、多页 agents.list 与持久化 Handoff 账本的受控 Mock Paseo API
+  interface UpgradeMockWorkspace { // 模拟工作区持久化记录结构
+    id: string; // 工作区 ID
+    projectId: string; // 所属项目 ID
+    projectKind: string; // 项目类型（git / non_git）
+    directory: string | null; // 工作区目录路径
+    metadata: Record<string, unknown>; // 工作区元数据
+  } // 结束记录结构定义
+
+  interface UpgradeMockAgent { // 模拟会话快照记录结构
+    id: string; // 会话 ID
+    workspaceId: string; // 所属工作区 ID
+    title: string | null; // 会话标题
+    status: string; // 运行状态
+    provider: string; // 提供方
+    model?: string | null; // 模型名
+    currentModeId?: string | null; // 当前模式
+    thinkingOptionId?: string | null; // 思考强度
+    options?: Record<string, unknown> | null; // 提供方扩展选项
+    parentAgentId?: string | null; // 父会话 ID
+    updatedAt: string; // 更新时间
+    archivedAt?: string | null; // 归档时间
+    background?: boolean; // 后台标记
+    internal?: boolean; // 内部标记
+  } // 结束会话记录定义
+
+  const createUpgradeMockEnv = () => { // 构造共享持久化账本（支持重建服务端实例后复用）
+    const workspaces = new Map<string, UpgradeMockWorkspace>(); // 持久化工作区存储
+    const agents = new Map<string, UpgradeMockAgent>(); // 持久化会话存储
+    let wsSeq = 0; // 新建多仓自增序号
+    let createAgentSeq = 0; // 唯一创建目标 Lead 计数
+    const ledger = { // 全链路调用与服务端幂等对账账本
+      refreshCalls: [] as string[], // agents.ref(id).refresh 调用记录
+      refetchCalls: [] as string[], // timeline.refetch 调用记录
+      createCalls: [] as Array<Record<string, unknown>>, // agents.create 调用记录
+      sendCalls: [] as Array<{ agentId: string; messageId?: string; text: string }>, // agents.send 调用记录
+      consumedCreateByKey: new Map<string, string>(), // 按 idempotencyKey 去重后的实际 Lead 映射
+      consumedSendByMessageId: new Map<string, { agentId: string; text: string }>(), // 按 messageId 去重后的实际消费摘要
+      sourceWorkspaceWrites: 0, // 源工作区写操作计数（必须恒为 0）
+      sourceAgentWrites: 0, // 源会话写/归档计数（必须恒为 0）
+    }; // 结束账本定义
+    let nextRefetchError: Error | null = null; // 一次性 timeline.refetch 故障注入
+    let nextCreateBehavior: null | "consume_then_throw" = null; // 一次性 create 消费后丢回包故障注入
+    let nextSendFailCount = 0; // 连续 send 失败次数注入
+
+    const makeApi = (): ProvisionerPaseoApi => { // 每次调用可构造新服务端连接视图但共享底层持久化存储
+      const makeWorkspaceHandle = (id: string): ProvisionerWorkspaceHandle => ({ // 构造工作区句柄
+        id, // 绑定工作区 ID
+        get directory() { // 实时读取目录
+          return workspaces.get(id)?.directory ?? null; // 返回目录
+        }, // 结束 getter
+        get metadata() { // 实时读取元数据
+          return workspaces.get(id)?.metadata ?? null; // 返回元数据
+        }, // 结束 getter
+        async refresh() { // 返回完整刷新快照
+          const rec = workspaces.get(id); // 读取存储记录
+          if (!rec) return null; // 不存在返 null
+          return { // 返回含 workspaceDirectory/projectKind/projectId/metadata 的权威快照
+            workspaceDirectory: rec.directory, // 真实目录路径
+            directory: rec.directory, // 兼容目录字段
+            projectKind: rec.projectKind, // 项目类型
+            projectId: rec.projectId, // 项目 ID
+            metadata: rec.metadata, // 最新元数据
+          }; // 结束快照返回
+        }, // 结束 refresh
+        async setMetadata(patch: Record<string, unknown>) { // 写入工作区元数据
+          const rec = workspaces.get(id); // 查找目标工作区
+          if (!rec) throw new Error(`Workspace ${id} not found`); // 缺失抛错
+          if (id.startsWith("ws-native-")) { // 监控原单仓只读不变性
+            ledger.sourceWorkspaceWrites += 1; // 若误写源单仓则立刻记账触发断言失败
+          } // 结束只读守卫
+          rec.metadata = { ...rec.metadata, ...patch }; // 浅合并顶层键
+        }, // 结束 setMetadata
+        agents: { // 目标多仓下创建新 Lead 会话接口
+          async create(opts: Record<string, unknown>) { // 模拟 workspaces.ref(id).agents.create
+            ledger.createCalls.push({ workspaceId: id, ...opts }); // 记录 create 调用
+            const key = String(opts.idempotencyKey ?? ""); // 读取幂等键
+            if (nextCreateBehavior === "consume_then_throw") { // 模拟服务端已消费该幂等键但丢回包
+              nextCreateBehavior = null; // 消耗本次注入
+              if (!ledger.consumedCreateByKey.has(key)) { // 首次遇到幂等键实际创建 Lead
+                const createdId = `lead-created-${++createAgentSeq}`; // 生成新 Lead ID
+                ledger.consumedCreateByKey.set(key, createdId); // 落账幂等键
+              } // 结束幂等落账
+              throw new Error("network response lost after create"); // 模拟丢回包异常
+            } // 结束故障注入
+            if (key && ledger.consumedCreateByKey.has(key)) { // 命中既有幂等键直接幂等返回
+              return { id: ledger.consumedCreateByKey.get(key)! }; // 返回已建 Lead ID
+            } // 结束幂等命中
+            const createdId = `lead-created-${++createAgentSeq}`; // 正常创建新 Lead
+            if (key) { // 登记幂等键
+              ledger.consumedCreateByKey.set(key, createdId); // 持久化幂等键映射
+            } // 结束登记
+            return { id: createdId }; // 返回新建句柄
+          }, // 结束 create
+        }, // 结束 agents
+      }); // 结束 makeWorkspaceHandle
+
+      return { // 返回完整 ProvisionerPaseoApi 测试实例
+        workspaces: { // 工作区操作集
+          async create(createOpts: PaseoWorkspaceCreateOptions) { // 创建新多仓工作区
+            const id = `ws-multi-${++wsSeq}`; // 分配新多仓 ID
+            const dir = createOpts.source.kind === "directory" ? createOpts.source.path : null; // 提取目录
+            workspaces.set(id, { // 持久化新多仓记录
+              id, // 工作区 ID
+              projectId: "proj-multi", // 多仓目录项目 ID
+              projectKind: "directory", // 聚合目录类型
+              directory: dir, // 聚合目录路径
+              metadata: { ...(createOpts.metadata ?? {}) }, // 写入初始元数据
+            }); // 结束写入
+            return makeWorkspaceHandle(id); // 返回新句柄
+          }, // 结束 workspaces.create
+          ref(id: string) { // 引用工作区句柄
+            return makeWorkspaceHandle(id); // 返回实时句柄
+          }, // 结束 workspaces.ref
+          async list() { // 枚举全部工作区
+            return { // 返回单页列表
+              entries: Array.from(workspaces.values()).map((w) => ({ id: w.id, metadata: w.metadata })), // 投影列表项
+              pageInfo: { hasMore: false, nextCursor: null }, // 无更多页
+            }; // 结束返回
+          }, // 结束 workspaces.list
+        }, // 结束 workspaces
+        agents: { // 会话操作集（两页乱序分页验证应用侧筛选排序）
+          async list(opts) { // 分页列出全部会话
+            const all = Array.from(agents.values()); // 收集当前全部会话
+            const cursor = opts?.page?.cursor; // 读取分页游标
+            const pageSize = 3; // 强制小页宽覆盖多页翻页逻辑
+            const start = cursor ? Number.parseInt(cursor, 10) : 0; // 解析起始下标
+            const slice = all.slice(start, start + pageSize); // 截取当前页
+            const nextStart = start + pageSize; // 计算下一页起始
+            return { // 返回分页响应
+              entries: slice, // 当前页条目
+              pageInfo: { // 分页元信息
+                hasMore: nextStart < all.length, // 是否还有下一页
+                nextCursor: nextStart < all.length ? String(nextStart) : null, // 下一页游标
+              }, // 结束分页元信息
+            }; // 结束返回
+          }, // 结束 agents.list
+          ref(agentId: string) { // 引用会话句柄
+            return { // 返回会话句柄
+              async refresh() { // 刷新单个会话快照
+                ledger.refreshCalls.push(agentId); // 记录 refresh 调用
+                const found = agents.get(agentId); // 查找目标会话
+                return found ? { agent: found } : null; // 返回包装快照或 null
+              }, // 结束 refresh
+              timeline: { // 时间线子接口
+                async refetch() { // 拉取源会话时间线
+                  ledger.refetchCalls.push(agentId); // 记录 refetch 调用
+                  if (nextRefetchError) { // 若注入 refetch 失败则抛错
+                    const err = nextRefetchError; // 取出注入异常
+                    nextRefetchError = null; // 消耗本次故障
+                    throw err; // 抛出故障
+                  } // 结束故障注入
+                  return { // 返回最小合法时间线页
+                    epoch: "ep-1", // 纪元
+                    window: { minSeq: 1, maxSeq: 2, nextSeq: 3 }, // 窗口
+                    startCursor: { epoch: "ep-1", seq: 1 }, // 起始游标
+                    endCursor: { epoch: "ep-1", seq: 2 }, // 结束游标
+                    hasOlder: false, // 无更早页
+                    hasNewer: false, // 无更新页
+                    entries: [ // 两条上下文消息
+                      { seq: 1, item: { type: "user_message", text: "请将 api 单仓升级为 api+web 多仓" } }, // 用户需求
+                      { seq: 2, item: { type: "assistant_message", text: "已完成方案梳理，token=QA_FAKE_TOKEN_001" } }, // 含敏感词响应
+                    ], // 结束条目
+                    error: null, // 无错误
+                  }; // 结束时间线返回
+                }, // 结束 refetch
+              }, // 结束 timeline
+              async send(text: string, sendOpts?: { messageId?: string }) { // 投递摘要消息
+                if (agentId.startsWith("ag-src-")) { // 监控旧会话只读不变性
+                  ledger.sourceAgentWrites += 1; // 严禁向源会话写入
+                } // 结束只读守卫
+                const messageId = sendOpts?.messageId; // 读取幂等消息 ID
+                ledger.sendCalls.push({ agentId, messageId, text }); // 记录 send 调用
+                if (nextSendFailCount > 0) { // 若注入 send 失败计数则抛错
+                  nextSendFailCount -= 1; // 扣减失败次数
+                  throw new Error("transient send failure"); // 抛出临时投递失败
+                } // 结束故障注入
+                if (!messageId || !ledger.consumedSendByMessageId.has(messageId)) { // 按 messageId 幂等消费
+                  if (messageId) { // 登记已消费消息 ID
+                    ledger.consumedSendByMessageId.set(messageId, { agentId, text }); // 落账
+                  } // 结束登记
+                } // 结束幂等消费
+              }, // 结束 send
+            }; // 结束句柄返回
+          }, // 结束 agents.ref
+        }, // 结束 agents
+      }; // 结束 api 对象
+    }; // 结束 makeApi 工厂
+
+    return { // 返回夹具控制器
+      workspaces, // 暴露工作区表
+      agents, // 暴露会话表
+      ledger, // 暴露对账账本
+      makeApi, // 暴露新建服务端实例工厂
+      setNextRefetchError(err: Error | null) { nextRefetchError = err; }, // 设置下次 refetch 故障
+      setNextCreateConsumeThenThrow() { nextCreateBehavior = "consume_then_throw"; }, // 设置下次 create 消费后丢包
+      setNextSendFailCount(count: number) { nextSendFailCount = count; }, // 设置连续 send 失败次数
+    }; // 结束返回
+  }; // 结束 createUpgradeMockEnv
+
+  await t.test("TC-MRS001-17 & 18: 预检不可升级对照、linked worktree 还原、分支建议/避让、脏仓(含仅 git add)与 HEAD 漂移", async () => { // 验证预检与提交锁内双权威校验
+    const env = createUpgradeMockEnv(); // 创建隔离测试环境
+    const api = env.makeApi(); // 创建服务端 API 视图
+
+    // 登记非 Git、已多仓、linked worktree 原生单仓与 main 主干原生单仓
+    env.workspaces.set("ws-nongit", { id: "ws-nongit", projectId: "p-ng", projectKind: "non_git", directory: nonGitDir, metadata: {} }); // 非 Git 工作区
+    env.workspaces.set("ws-already-multi", { // 已有 multiRepo 元数据工作区
+      id: "ws-already-multi", // ID
+      projectId: "p-m", // 项目 ID
+      projectKind: "git", // 类型
+      directory: apiRepo, // 目录
+      metadata: { multiRepo: { version: 1, kind: "multi-repo", slug: "dup", rootDir: baseDir, repos: [], reviewedHashes: {} } }, // 已含多仓元数据
+    }); // 结束登记
+    env.workspaces.set("ws-native-linked", { id: "ws-native-linked", projectId: "proj-api", projectKind: "git", directory: linkedWorktreeDir, metadata: {} }); // linked worktree 原生单仓
+    env.workspaces.set("ws-native-main", { id: "ws-native-main", projectId: "proj-api", projectKind: "git", directory: apiRepo, metadata: {} }); // main 主干原生单仓
+
+    // 注入乱序多页候选会话对照（主会话优先、同级按 updatedAt 降序、过滤异 ws/归档/background/internal）
+    env.agents.set("ag-src-sub-newest", { id: "ag-src-sub-newest", workspaceId: "ws-native-linked", title: "最新子会话", status: "idle", provider: "claude", parentAgentId: "ag-src-main-old", updatedAt: "2026-12-01T12:00:00.000Z" }); // 子会话更新更晚但优先级低于主会话
+    env.agents.set("ag-other-ws", { id: "ag-other-ws", workspaceId: "ws-other", title: "异仓会话", status: "idle", provider: "claude", updatedAt: "2026-12-01T13:00:00.000Z" }); // 异 workspace 排除
+    env.agents.set("ag-src-archived", { id: "ag-src-archived", workspaceId: "ws-native-linked", title: "归档会话", status: "idle", provider: "claude", archivedAt: "2026-11-30T00:00:00.000Z", updatedAt: "2026-12-01T13:00:00.000Z" }); // 已归档排除
+    env.agents.set("ag-src-bg", { id: "ag-src-bg", workspaceId: "ws-native-linked", title: "后台会话", status: "idle", provider: "claude", background: true, updatedAt: "2026-12-01T13:00:00.000Z" }); // background 排除
+    env.agents.set("ag-src-internal", { id: "ag-src-internal", workspaceId: "ws-native-linked", title: "内部会话", status: "idle", provider: "claude", internal: true, updatedAt: "2026-12-01T13:00:00.000Z" }); // internal 排除
+    env.agents.set("ag-src-main-old", { id: "ag-src-main-old", workspaceId: "ws-native-linked", title: "较早主会话", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T10:00:00.000Z" }); // 较早主会话
+    env.agents.set("ag-src-main-new", { id: "ag-src-main-new", workspaceId: "ws-native-linked", title: "最新主会话", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T11:00:00.000Z" }); // 最新主会话（应排第 1）
+
+    // 1. 非 Git 与已多仓均不可升级
+    const nonGitCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-nongit" }); // 预检非 Git
+    assert.equal(nonGitCheck.isUpgradable, false, "非 Git 工作区必须不可升级"); // 校验不可升级
+    assert.ok(nonGitCheck.reason, "不可升级必须返回明确原因"); // 校验原因非空
+    const alreadyMultiCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-already-multi" }); // 预检已多仓
+    assert.equal(alreadyMultiCheck.isUpgradable, false, "已含 multiRepo 的工作区必须不可升级"); // 校验不可升级
+
+    // 2. linked worktree 预检：--git-common-dir 还原真实 repoRoot、feat/pay-multi 避让为 feat/pay-multi-2、候选排序正确
+    const linkedCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-native-linked" }); // 预检 linked worktree
+    assert.equal(linkedCheck.isUpgradable, true, "原生 linked worktree 应可升级"); // 校验可升级
+    assert.equal(linkedCheck.repoRoot, apiRepo, "linked worktree 必须通过 --git-common-dir 还原真实主仓根"); // 校验主仓根还原
+    assert.equal(linkedCheck.currentBranch, "feat/pay", "应读取当前分支名 feat/pay"); // 校验分支名
+    assert.equal(linkedCheck.headSha, linkedHeadSha, "应返回精确 40 位 HEAD SHA"); // 校验 HEAD SHA
+    assert.equal(linkedCheck.isDirty, false, "干净工作树 isDirty 应为 false"); // 校验干净态
+    assert.equal(linkedCheck.suggestedSourceBranch, "feat/pay-multi-2", "feat/pay-multi 已被占时应自动避让为 feat/pay-multi-2"); // 校验分支避让
+    assert.deepEqual(linkedCheck.candidateAgents.map((a) => a.agentId), ["ag-src-main-new", "ag-src-main-old", "ag-src-sub-newest"], "候选会话须主会话优先、同级按 updatedAt 降序且排除异仓/归档/后台/内部"); // 校验候选过滤与排序
+    assert.equal(linkedCheck.defaultSourceAgentId, "ag-src-main-new", "默认源会话应取排序首项"); // 校验默认候选
+
+    // 3. 主干 main 与 detached HEAD 分支建议（支持动态 slug、省略 slug 按目录推导、已占追加 -2）
+    const mainDefaultSlugCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-native-main" }); // 省略 slug 预检主干
+    assert.equal(mainDefaultSlugCheck.suggestedSourceBranch, "feat/api", "主干分支省略 slug 应按目录名推导 feat/api"); // 校验省略 slug 推导
+    assert.equal(mainDefaultSlugCheck.defaultSourceAgentId, undefined, "无候选会话时 defaultSourceAgentId 应为 undefined"); // 校验无候选默认空
+    const mainCustomSlugCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-native-main", slug: "pay-rollout" }); // 传入新 slug
+    assert.equal(mainCustomSlugCheck.suggestedSourceBranch, "feat/pay-rollout", "传入 slug 应刷新建议为 feat/pay-rollout"); // 校验动态刷新
+    await runGit(apiRepo, ["branch", "feat/pay-rollout", "main"]); // 预占 feat/pay-rollout
+    const mainAvoidCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-native-main", slug: "pay-rollout" }); // 再次预检
+    assert.equal(mainAvoidCheck.suggestedSourceBranch, "feat/pay-rollout-2", "feat/pay-rollout 已被占时应避让为 feat/pay-rollout-2"); // 校验主干建议避让
+
+    const detachedDir = path.join(sandbox, "worktrees/api-detached"); // 创建 detached HEAD worktree
+    await runGit(apiRepo, ["worktree", "add", "--detach", detachedDir, "main"]); // 检出游离 HEAD
+    env.workspaces.set("ws-native-detached", { id: "ws-native-detached", projectId: "proj-api", projectKind: "git", directory: detachedDir, metadata: {} }); // 登记 detached 工作区
+    const detachedCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-native-detached", slug: "detach-fix" }); // 预检 detached
+    assert.equal(detachedCheck.currentBranch, null, "detached HEAD 的 currentBranch 必须为 null"); // 校验 null 分支
+    assert.equal(detachedCheck.suggestedSourceBranch, "feat/detach-fix", "detached HEAD 应建议 feat/<slug>"); // 校验游离态建议
+
+    // 4. 脏仓检测（仅 git add / unstaged / untracked）与锁内拦截 [SOURCE_WORKSPACE_DIRTY]
+    await fs.writeFile(path.join(linkedWorktreeDir, "staged-only.txt"), "staged\n", "utf8"); // 造新文件
+    await runGit(linkedWorktreeDir, ["add", "staged-only.txt"]); // 仅 git add 形成 staged 脏态
+    const stagedDirtyCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-native-linked" }); // 预检仅 git add
+    assert.equal(stagedDirtyCheck.isDirty, true, "仅 git add 必须判定 isDirty=true"); // 校验仅暂存为脏
+    assert.equal(stagedDirtyCheck.stagedCount, 1, "stagedCount 必须为 1"); // 校验 stagedCount
+    assert.equal(stagedDirtyCheck.unstagedCount, 0, "unstagedCount 必须为 0"); // 校验 unstagedCount
+    assert.equal(stagedDirtyCheck.untrackedCount, 0, "untrackedCount 必须为 0"); // 校验 untrackedCount
+    await assert.rejects( // 仅 git add 脏态提交升级必须拒 [SOURCE_WORKSPACE_DIRTY]
+      () => upgradeSingleWorkspaceToMultiRepo(api, settings, {
+        sourceWorkspaceId: "ws-native-linked", // 源单仓 ID
+        title: "脏仓拒绝测试", // 标题
+        slug: "dirty-blocked", // slug
+        sourceBranch: "feat/pay-multi-2", // 目标分支
+        additionalRepos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/pay-multi-2" }], // 追加仓
+        handoff: { enabled: false }, // 关闭 handoff 聚焦脏仓校验
+      }),
+      /\[SOURCE_WORKSPACE_DIRTY\]/, // 断言脏仓错误码
+    ); // 结束仅 git add 拦截断言
+    await runGit(linkedWorktreeDir, ["reset", "HEAD", "staged-only.txt"]); // 撤销暂存变为 untracked
+    await fs.writeFile(path.join(linkedWorktreeDir, "README.md"), "# modified\n", "utf8"); // 制造 unstaged 改动
+    const mixedDirtyCheck = await preUpgradeCheck(api, { sourceWorkspaceId: "ws-native-linked" }); // 预检 unstaged+untracked
+    assert.equal(mixedDirtyCheck.isDirty, true, "混合改动必须为脏"); // 校验脏态
+    assert.equal(mixedDirtyCheck.unstagedCount, 1, "unstagedCount 必须为 1"); // 校验未暂存计数
+    assert.equal(mixedDirtyCheck.untrackedCount, 1, "untrackedCount 必须为 1"); // 校验未跟踪计数
+    await runGit(linkedWorktreeDir, ["checkout", "--", "README.md"]); // 还原 unstaged
+    await fs.rm(path.join(linkedWorktreeDir, "staged-only.txt")); // 删除 untracked 恢复干净
+
+    // 5. 预检后目标分支被占 -> 锁内拒 [BRANCH_ALREADY_EXISTS] 且不建新目录
+    await runGit(apiRepo, ["branch", "feat/occupied-later", "main"]); // 预检后占用分支
+    await assert.rejects( // 提交占用分支应拒 [BRANCH_ALREADY_EXISTS]
+      () => upgradeSingleWorkspaceToMultiRepo(api, settings, {
+        sourceWorkspaceId: "ws-native-linked", // 源单仓
+        title: "分支占用拒绝", // 标题
+        slug: "branch-occupied", // slug
+        sourceBranch: "feat/occupied-later", // 已被占用分支
+        expectedHeadSha: linkedHeadSha, // 期望 HEAD
+        additionalRepos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/occupied-later" }], // 追加仓
+        handoff: { enabled: false }, // 跳过 handoff
+      }),
+      /\[BRANCH_ALREADY_EXISTS\]/, // 断言分支占用错误码
+    ); // 结束分支占用拦截断言
+    await assert.rejects(() => fs.stat(path.join(baseDir, "branch-occupied")), /ENOENT/, "分支占用拒绝不得遗留新工作区目录"); // 校验零新目录
+
+    // 6. 预检后原仓推进干净新提交 -> expectedHeadSha 漂移拒 [SOURCE_HEAD_CHANGED] 且零新目录
+    await fs.writeFile(path.join(linkedWorktreeDir, "commit-2.txt"), "second unpushed\n", "utf8"); // 造第二个本地提交文件
+    await runGit(linkedWorktreeDir, ["add", "commit-2.txt"]); // 暂存
+    await runGit(linkedWorktreeDir, ["commit", "-m", "feat: second unpushed commit"]); // 提交推进 HEAD
+    const newHeadSha = (await runGit(linkedWorktreeDir, ["rev-parse", "HEAD"])).trim(); // 读取新 HEAD SHA
+    await assert.rejects( // 携带旧 expectedHeadSha 必须拒 [SOURCE_HEAD_CHANGED]
+      () => upgradeSingleWorkspaceToMultiRepo(api, settings, {
+        sourceWorkspaceId: "ws-native-linked", // 源单仓
+        title: "HEAD 漂移拒绝", // 标题
+        slug: "head-drifted", // slug
+        sourceBranch: "feat/pay-multi-2", // 新分支
+        expectedHeadSha: linkedHeadSha, // 过期旧 HEAD
+        additionalRepos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/pay-multi-2" }], // 追加仓
+        handoff: { enabled: false }, // 跳过 handoff
+      }),
+      /\[SOURCE_HEAD_CHANGED\]/, // 断言 HEAD 漂移错误码
+    ); // 结束漂移拒绝断言
+    await assert.rejects(() => fs.stat(path.join(baseDir, "head-drifted")), /ENOENT/, "HEAD 漂移拒绝不得遗留新工作区目录"); // 校验零新目录
+
+    // 7. 刷新预检拿最新 headSha 后升级：完整保留未推送 commit、发射 upgraded 事件且原单仓/旧会话只读完好
+    const topologyEvents: TopologyChangedEvent[] = []; // 收集拓扑变更事件
+    const unsubTopology = subscribeWorkspaceTopologyEvents((evt) => topologyEvents.push(evt)); // 订阅事件总线
+    const localIdx = new MultiRepoIndex(); // 构造独立索引实例
+    try { // 确保退订清理
+      const upgraded = await upgradeSingleWorkspaceToMultiRepo(api, settings, { // 使用最新 HEAD 执行升级
+        sourceWorkspaceId: "ws-native-linked", // 源单仓
+        title: "支付重构多仓", // 新多仓标题
+        slug: "pay-upgraded", // slug
+        sourceAlias: "api", // 源仓别名
+        sourceBranch: "feat/pay-multi-2", // 自定义新分支
+        expectedHeadSha: newHeadSha, // 最新 HEAD SHA
+        additionalRepos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/pay-multi-2" }], // 追加 web
+        handoff: { enabled: true, sourceAgentId: "ag-src-main-new" }, // 启用 Handoff 移交最新主会话
+      }, { index: localIdx }); // 传入索引
+
+      assert.equal(upgraded.handoff.status, "succeeded", "合法源会话 Handoff 应成功"); // 校验交接成功
+      assert.ok(upgraded.handoff.newAgentId, "应返回新建目标 Lead ID"); // 校验新 Lead ID
+      assert.equal(upgraded.meta.repos.length, 2, "新多仓应包含源仓与追加仓共 2 个成员"); // 校验成员数
+      assert.equal(upgraded.meta.upgradedFrom?.sourceWorkspaceId, "ws-native-linked", "应记录来源工作区 ID"); // 校验来源记录
+      assert.equal(upgraded.meta.upgradedFrom?.handoff?.status, "succeeded", "应持久化 handoff 成功状态"); // 校验持久化终态
+      const upgradedApiWt = upgraded.meta.repos.find((r) => r.alias === "api")!.worktreePath; // 读取新多仓 api worktree
+      const upgradedApiHead = (await runGit(upgradedApiWt, ["rev-parse", "HEAD"])).trim(); // 读取新 worktree HEAD
+      assert.equal(upgradedApiHead, newHeadSha, "新多仓源子仓必须完整保留未推送本地提交 HEAD"); // 校验未推送提交保留
+      assert.equal((await runGit(linkedWorktreeDir, ["rev-parse", "HEAD"])).trim(), newHeadSha, "原单仓 HEAD 必须保持不变"); // 校验原单仓只读
+      assert.equal(env.ledger.sourceWorkspaceWrites, 0, "升级严禁修改原单仓元数据"); // 校验原工作区零写入
+      assert.equal(env.ledger.sourceAgentWrites, 0, "升级严禁写入或归档旧会话"); // 校验旧会话零写入
+      assert.ok(topologyEvents.some((e) => e.workspaceId === upgraded.workspaceId && e.action === "upgraded" && e.repoCount === 2), "升级成功必须发射 action=upgraded 拓扑事件"); // 校验拓扑事件
+    } finally { // 退订事件监听
+      unsubTopology(); // 清理监听器
+    } // 结束升级成功验证
+  }); // 结束 TC-MRS001-17 & 18 测试
+
+  await t.test("TC-MRS001-17 & 21: 首次选错来源不绑定、严格双一致源绑定负例、部分成功与重建实例并发幂等重试", async () => { // 验证 P1-03 首次与重试双校验及并发幂等重试
+    const env = createUpgradeMockEnv(); // 创建独立测试环境
+    const api = env.makeApi(); // 创建初始服务端 API
+    const cleanDir = path.join(sandbox, "worktrees/api-retry"); // 创建干净源 worktree
+    await runGit(apiRepo, ["worktree", "add", "-b", "feat/retry-src", cleanDir, "main"]); // 检出分支
+    env.workspaces.set("ws-native-retry", { id: "ws-native-retry", projectId: "proj-api", projectKind: "git", directory: cleanDir, metadata: {} }); // 注册源单仓
+    env.agents.set("ag-src-valid", { id: "ag-src-valid", workspaceId: "ws-native-retry", title: "合法源会话", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T12:00:00.000Z" }); // 合法活跃会话
+    env.agents.set("ag-cross-ws", { id: "ag-cross-ws", workspaceId: "ws-foreign", title: "跨仓会话", status: "idle", provider: "claude", updatedAt: "2026-12-01T12:00:00.000Z" }); // 跨工作区非法会话
+    env.agents.set("ag-archived-src", { id: "ag-archived-src", workspaceId: "ws-native-retry", title: "归档会话", status: "idle", provider: "claude", archivedAt: "2026-11-30T00:00:00.000Z", updatedAt: "2026-12-01T12:00:00.000Z" }); // 归档非法会话
+    env.agents.set("ag-bg-src", { id: "ag-bg-src", workspaceId: "ws-native-retry", title: "后台会话", status: "idle", provider: "claude", background: true, updatedAt: "2026-12-01T12:00:00.000Z" }); // 后台非法会话
+
+    // 1. 首次升级直接传跨工作区/归档/后台 sourceAgentId：保留新多仓、零 refetch/create/send、不持久化非法 ID
+    let idx = 0; // 用例序号避免分支/slug 碰撞
+    for (const badAgentId of ["ag-cross-ws", "ag-archived-src", "ag-bg-src"]) { // 逐一验证三类非法首传会话
+      idx += 1; // 递增序号
+      const refetchBefore = env.ledger.refetchCalls.length; // 记录调用前 refetch 计数
+      const createBefore = env.ledger.createCalls.length; // 记录调用前 create 计数
+      const sendBefore = env.ledger.sendCalls.length; // 记录调用前 send 计数
+      const badRes = await upgradeSingleWorkspaceToMultiRepo(api, settings, { // 执行首次升级
+        sourceWorkspaceId: "ws-native-retry", // 源工作区
+        title: `非法源会话对照-${idx}`, // 标题
+        slug: `bad-src-${idx}`, // 唯一 slug
+        sourceBranch: `feat/bad-src-${idx}`, // 唯一分支
+        additionalRepos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: `feat/bad-src-${idx}` }], // 追加仓
+        handoff: { enabled: true, sourceAgentId: badAgentId }, // 传入非法源会话 ID
+      }); // 结束升级调用
+      assert.equal(badRes.handoff.status, "failed", `${badAgentId} 必须返回 failed`); // 校验 Handoff 失败
+      assert.match(badRes.handoff.error ?? "", /\[UPGRADE_SOURCE_MISMATCH\]/, `${badAgentId} 必须报 [UPGRADE_SOURCE_MISMATCH]`); // 校验错误码
+      assert.ok(env.workspaces.has(badRes.workspaceId), `${badAgentId} 容错边界必须保留已建新多仓`); // 校验新多仓保留
+      assert.equal(env.ledger.refetchCalls.length, refetchBefore, `${badAgentId} 零 timeline.refetch`); // 校验零 refetch
+      assert.equal(env.ledger.createCalls.length, createBefore, `${badAgentId} 零 agents.create`); // 校验零 create
+      assert.equal(env.ledger.sendCalls.length, sendBefore, `${badAgentId} 零 agents.send`); // 校验零 send
+      const storedMeta = env.workspaces.get(badRes.workspaceId)!.metadata.multiRepo as MultiRepoMeta; // 读回持久化元数据
+      assert.equal(storedMeta.upgradedFrom?.sourceAgentId, undefined, `${badAgentId} 严禁写入顶层 upgradedFrom.sourceAgentId`); // 校验顶层未绑定
+      assert.equal(storedMeta.upgradedFrom?.handoff?.sourceAgentId, undefined, `${badAgentId} 严禁写入嵌套 handoff.sourceAgentId`); // 校验嵌套未绑定
+
+      // 即使后续重试传入源工作区合法会话 ag-src-valid，因首次未持久化有效绑定，必须拒绝 [UPGRADE_SOURCE_MISMATCH]
+      await assert.rejects( // 未绑定目标重试必须拒
+        () => retryUpgradeHandoff(api, { targetWorkspaceId: badRes.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-src-valid" }),
+        /\[UPGRADE_SOURCE_MISMATCH\]/, // 断言来源失配
+      ); // 结束未绑定重试断言
+    } // 结束三类非法首传验证
+
+    // 2. skipped（用户跳过）与无候选目标重试同样拒 [UPGRADE_SOURCE_MISMATCH] 且零 refetch/create/send
+    const skippedRes = await upgradeSingleWorkspaceToMultiRepo(api, settings, { // 构造 skipped 升级目标
+      sourceWorkspaceId: "ws-native-retry", // 源工作区
+      title: "跳过交接对照", // 标题
+      slug: "skipped-handoff", // slug
+      sourceBranch: "feat/skipped-handoff", // 分支
+      additionalRepos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/skipped-handoff" }], // 追加仓
+      handoff: { enabled: false }, // 用户主动跳过
+    }); // 结束升级
+    assert.equal(skippedRes.handoff.status, "skipped", "禁用 handoff 应返回 skipped"); // 校验 skipped
+    const noCandRes = await upgradeSingleWorkspaceToMultiRepo(api, settings, { // 构造未提供候选源会话的升级目标
+      sourceWorkspaceId: "ws-native-retry", // 源工作区
+      title: "无候选对照", // 标题
+      slug: "no-cand-handoff", // slug
+      sourceBranch: "feat/no-cand-handoff", // 分支
+      additionalRepos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/no-cand-handoff" }], // 追加仓
+      handoff: { enabled: true }, // 启用但无 sourceAgentId
+    }); // 结束升级
+    assert.equal(noCandRes.handoff.status, "skipped", "无候选源会话应返回 skipped"); // 校验 skipped
+
+    // 构造无 upgradedFrom 的普通多仓对照
+    const plainMulti = await createMultiRepoWorkspace(api, settings, { // 新建普通多仓（无 upgradedFrom）
+      title: "无来源普通多仓", // 标题
+      slug: "plain-no-source", // slug
+      repos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/plain-no-source" }], // 单仓即可
+    }); // 结束创建
+
+    // 构造顶层 upgradedFrom.sourceAgentId 与嵌套 handoff.sourceAgentId 冲突的 P1-03 负例
+    const conflictTarget = await createMultiRepoWorkspace(api, settings, { // 新建目标多仓并写入顶层冲突元数据
+      title: "顶层冲突对照", // 标题
+      slug: "top-level-conflict", // slug
+      repos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/top-conflict" }], // 单仓
+    }); // 结束创建
+    const conflictMeta: MultiRepoMeta = { // 构造顶层与嵌套冲突的 upgradedFrom
+      ...conflictTarget.meta, // 保留既有字段
+      upgradedFrom: { // 注入顶层与嵌套不一致绑定
+        sourceWorkspaceId: "ws-native-retry", // 源工作区一致
+        sourceAgentId: "ag-top-different", // 顶层绑定了另一个 Agent ID（P1-03 核心校验）
+        upgradedAt: "2026-12-01T00:00:00.000Z", // 时间戳
+        handoff: { // 嵌套绑定与入参一致但顶层冲突
+          status: "failed", // 失败态
+          sourceAgentId: "ag-src-valid", // 嵌套等于入参
+          updatedAt: "2026-12-01T00:00:00.000Z", // 时间戳
+        }, // 结束嵌套
+      }, // 结束溯源
+    }; // 结束冲突元数据
+    await api.workspaces.ref(conflictTarget.workspaceId).setMetadata({ multiRepo: conflictMeta }); // 写回冲突元数据
+
+    const negRefetchBefore = env.ledger.refetchCalls.length; // 记录负例前 refetch 数
+    const negCreateBefore = env.ledger.createCalls.length; // 记录负例前 create 数
+    const negSendBefore = env.ledger.sendCalls.length; // 记录负例前 send 数
+    for (const neg of [ // 逐一执行 6 类严格源绑定负例
+      { targetWorkspaceId: plainMulti.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-src-valid" }, // 无来源
+      { targetWorkspaceId: skippedRes.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-src-valid" }, // skipped 缺绑定
+      { targetWorkspaceId: noCandRes.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-src-valid" }, // 无候选缺绑定
+      { targetWorkspaceId: conflictTarget.workspaceId, sourceWorkspaceId: "ws-other", sourceAgentId: "ag-src-valid" }, // 源 workspace 不符
+      { targetWorkspaceId: conflictTarget.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-wrong" }, // 嵌套 sourceAgentId 不符
+      { targetWorkspaceId: conflictTarget.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-src-valid" }, // P1-03 顶层 sourceAgentId 冲突
+    ]) { // 断言每类负例均拒 [UPGRADE_SOURCE_MISMATCH]
+      await assert.rejects(() => retryUpgradeHandoff(api, neg), /\[UPGRADE_SOURCE_MISMATCH\]/); // 校验严格拒收
+    } // 结束 6 类负例验证
+    assert.equal(env.ledger.refetchCalls.length, negRefetchBefore, "全部源绑定负例零 timeline.refetch"); // 校验零 refetch
+    assert.equal(env.ledger.createCalls.length, negCreateBefore, "全部源绑定负例零 agents.create"); // 校验零 create
+    assert.equal(env.ledger.sendCalls.length, negSendBefore, "全部源绑定负例零 agents.send"); // 校验零 send
+
+    // 3. 部分成功阶梯恢复：refetch 失败 -> create 消费后丢回包 -> send 两次失败 -> 重建服务端实例后并发重试幂等收敛
+    env.setNextRefetchError(new Error("temporary refetch error")); // 阶段 1：首次升级注入 refetch 失败
+    const partialRes = await upgradeSingleWorkspaceToMultiRepo(api, settings, { // 执行首次升级
+      sourceWorkspaceId: "ws-native-retry", // 源工作区
+      title: "部分成功与并发幂等重试", // 标题
+      slug: "partial-idempotent", // slug
+      sourceBranch: "feat/partial-idempotent", // 分支
+      additionalRepos: [{ projectId: "proj-web", repoRoot: webRepo, alias: "web", baseBranch: "main", branch: "feat/partial-idempotent" }], // 追加仓
+      handoff: { enabled: true, sourceAgentId: "ag-src-valid" }, // 合法源会话
+    }); // 结束首次升级
+    assert.equal(partialRes.handoff.status, "failed", "refetch 失败后应部分成功保留新多仓"); // 校验部分成功
+    assert.ok(env.workspaces.has(partialRes.workspaceId), "新多仓必须保留可进入"); // 校验新多仓存在
+    const persistedKey = partialRes.meta.upgradedFrom?.handoff?.idempotencyKey; // 读取持久化幂等键
+    const persistedMsgId = partialRes.meta.upgradedFrom?.handoff?.messageId; // 读取持久化 messageId
+    assert.equal(persistedKey, `upgrade-handoff:${partialRes.workspaceId}:ag-src-valid`, "refetch 失败前必须已持久化稳定 idempotencyKey"); // 校验持久化 key
+    assert.ok(persistedMsgId, "refetch 失败前必须已持久化 messageId"); // 校验持久化 messageId
+
+    // 重建服务端实例（新 API 句柄 + 新 MultiRepoIndex）进入阶段 2：create 消费后丢回包
+    const rebuiltApi1 = env.makeApi(); // 模拟重启/重建后的服务端实例 1
+    const rebuiltIdx1 = new MultiRepoIndex(); // 全新内存索引
+    env.setNextCreateConsumeThenThrow(); // 注入 create 服务端已消费但响应丢失
+    const retryAfterLostCreate = await retryUpgradeHandoff(rebuiltApi1, { // 执行重试 1
+      targetWorkspaceId: partialRes.workspaceId, // 目标多仓
+      sourceWorkspaceId: "ws-native-retry", // 源单仓
+      sourceAgentId: "ag-src-valid", // 源会话
+    }, { index: rebuiltIdx1 }); // 传入新索引
+    assert.equal(retryAfterLostCreate.handoff.status, "failed", "create 丢回包应返回 failed 并保留原 idempotencyKey"); // 校验失败态
+    assert.equal(env.ledger.consumedCreateByKey.size, 1, "服务端已按稳定 key 实际建好 1 个 Lead"); // 校验服务端已消费 1 次
+
+    // 重建服务端实例进入阶段 3：复用原 key 命中幂等 Lead，但注入 send 两次失败
+    const rebuiltApi2 = env.makeApi(); // 模拟重启/重建后的服务端实例 2
+    const rebuiltIdx2 = new MultiRepoIndex(); // 全新内存索引
+    env.setNextSendFailCount(2); // 注入 send 首次+自动重试均失败
+    const retryAfterSendFail = await retryUpgradeHandoff(rebuiltApi2, { // 执行重试 2
+      targetWorkspaceId: partialRes.workspaceId, // 目标多仓
+      sourceWorkspaceId: "ws-native-retry", // 源单仓
+      sourceAgentId: "ag-src-valid", // 源会话
+    }, { index: rebuiltIdx2 }); // 传入新索引
+    assert.equal(retryAfterSendFail.handoff.status, "failed", "send 两次失败后应返回 failed 且已落盘 targetAgentId"); // 校验失败态
+    const expectedLeadId = retryAfterSendFail.handoff.newAgentId; // 读取已落盘的目标 Lead ID
+    assert.ok(expectedLeadId, "create 恢复后必须已持久化 targetAgentId"); // 校验 targetAgentId 存在
+    assert.equal(env.ledger.consumedCreateByKey.size, 1, "复用原 idempotencyKey 不得产生第二个 Lead"); // 校验唯一 Lead
+
+    // 重建服务端实例进入阶段 4：对同一目标并发发起 3 次重试，验证锁内跳过 create、复用 messageId、已成功直接幂等返回
+    const rebuiltApi3 = env.makeApi(); // 模拟重启/重建后的服务端实例 3
+    const rebuiltIdx3 = new MultiRepoIndex(); // 全新内存索引
+    const createCountBeforeConcurrent = env.ledger.createCalls.length; // 记录并发前 create 调用数
+    const sendCountBeforeConcurrent = env.ledger.sendCalls.length; // 记录并发前 send 调用数
+    const [c1, c2, c3] = await Promise.all([ // 并发发起 3 次重试校验 withWorkspaceLock 串行幂等
+      retryUpgradeHandoff(rebuiltApi3, { targetWorkspaceId: partialRes.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-src-valid" }, { index: rebuiltIdx3 }), // 并发重试 1
+      retryUpgradeHandoff(rebuiltApi3, { targetWorkspaceId: partialRes.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-src-valid" }, { index: rebuiltIdx3 }), // 并发重试 2
+      retryUpgradeHandoff(rebuiltApi3, { targetWorkspaceId: partialRes.workspaceId, sourceWorkspaceId: "ws-native-retry", sourceAgentId: "ag-src-valid" }, { index: rebuiltIdx3 }), // 并发重试 3
+    ]); // 结束并发重试
+
+    for (const res of [c1, c2, c3]) { // 三次并发调用全部返回同一成功结果
+      assert.equal(res.handoff.status, "succeeded", "并发重试全部应收敛为 succeeded"); // 校验状态
+      assert.equal(res.handoff.newAgentId, expectedLeadId, "并发重试全部应返回同一个目标 Lead ID"); // 校验目标 ID 一致
+    } // 结束并发结果校验
+    assert.equal(env.ledger.createCalls.length, createCountBeforeConcurrent, "已有 targetAgentId 的并发重试必须 0 新增 create"); // 校验零新增 create
+    assert.equal(env.ledger.sendCalls.length, sendCountBeforeConcurrent + 1, "并发重试仅首位执行 1 次 send，其余 2 次命中 succeeded 幂等直返 0 新增 send"); // 校验仅 1 次实际投递
+    assert.equal(env.ledger.sendCalls[env.ledger.sendCalls.length - 1]!.messageId, persistedMsgId, "最终投递必须复用最初持久化的 messageId"); // 校验 messageId 一致
+    assert.equal(env.ledger.consumedSendByMessageId.size, 1, "全链路消费端最终严格只有 1 条已投递摘要"); // 校验唯一摘要
+    assert.equal(env.ledger.sourceWorkspaceWrites, 0, "全链路对源单仓零写入"); // 校验原工作区只读
+    assert.equal(env.ledger.sourceAgentWrites, 0, "全链路对旧会话零写入/零归档"); // 校验旧会话只读
+  }); // 结束 TC-MRS001-17 & 21 套件
+}); // 结束 MRS-001 T4-A 测试套件
+
+// 改动原因：补齐 MRS-001 F1 服务端阻塞项单测（P0-01、P0-04、P1-02、P1-09、P2-02）；业务背景：以真实 @getpaseo/protocol 0.18.1 `{ agent, project }` 形状、不完整分页 fail-closed、首次 Handoff 锁与并发交错、createBranchOnly 原子竞态及同源优先错误码闭环验证；影响范围：tests/provisioner.test.ts
+test("MRS-001 F1 服务端阻塞项契约套件（P0-01、P0-04、P1-02、P1-09、P2-02）", async (t) => { // 覆盖 5 项 provisioner 核心修复
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mrs001-f1-prov-")); // 创建隔离临时沙箱
+  const realSandbox = await fs.realpath(sandbox); // 解析沙箱物理路径
+  t.after(async () => { // 自动清理沙箱
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); // 递归删除
+  }); // 结束清理钩子
+
+  const baseDir = path.join(realSandbox, "multi-workspaces"); // 受管多仓根目录
+  const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: baseDir, repositorySets: [] }); // 改动原因：通过 MultiRepoSettingsSchema.parse 补齐融合后的默认 ai 字段；业务背景：对齐 MRA-001 扩展后的 MultiRepoSettings 契约；影响范围：tests/provisioner.test.ts
+  const repoA = await initRealGitRepo(path.join(realSandbox, "repo-a"), "main"); // 初始化真实仓 A
+  const repoB = await initRealGitRepo(path.join(realSandbox, "repo-b"), "main"); // 初始化真实仓 B
+  const repoC = await initRealGitRepo(path.join(realSandbox, "repo-c"), "main"); // 初始化真实仓 C
+
+  await t.test("P0-01: 真实 SDK { agent, project } 两页数据阻断卸载零写入并恢复升级候选排序", async () => { // 验证真实协议行解包
+    const mock = createMockPaseoApi(); // 创建多仓模拟宿主
+    const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建双仓多仓工作区
+      title: "P0-01 Real Agent Wrapper", // 标题
+      slug: "p001-wrapper", // slug
+      repos: [ // 双成员仓
+        { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/p001-a" }, // 仓 A
+        { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/p001-b" }, // 仓 B
+      ], // 结束成员
+    }); // 结束创建
+    const targetB = ws.meta.repos.find((r) => r.alias === "svc-b")!; // 目标子仓 B
+
+    // 构造两页严格符合 @getpaseo/protocol 0.18.1 FetchAgentsResponseMessage 的 { agent, project } 列表（外层严禁带 id/workspaceId）
+    const wrappedApi: ProvisionerPaseoApi = { // 包装两页真实协议 agents.list
+      ...mock.api, // 继承工作区与终端能力
+      agents: { // 覆盖 agents.list 返回真实 { agent, project } 形状
+        async list(opts) { // 返回两页真实数据
+          if (!opts?.page?.cursor) { // 第 1 页：跨工作区 running、同工作区已归档、目标仓 idle+activeTurn（cwd 匹配）
+            return { // 真实协议第 1 页
+              entries: [ // 每项仅外层含 { agent, project }
+                { // 异工作区运行中会话（应过滤）
+                  agent: { id: "ag-foreign", workspaceId: "ws-other", status: "running", cwd: targetB.worktreePath, title: "Other WS" },
+                  project: { projectKey: "k-b", cwd: targetB.worktreePath },
+                },
+                { // 同工作区已归档会话（应过滤）
+                  agent: { id: "ag-archived", workspaceId: ws.workspaceId, status: "running", archivedAt: "2026-11-30T00:00:00.000Z", cwd: targetB.worktreePath, title: "Archived" },
+                  project: { projectKey: "k-b", cwd: targetB.worktreePath },
+                },
+                { // 目标仓 idle + activeTurn 边缘活跃会话（应命中 cwd 阻断）
+                  agent: { id: "ag-b-turn", workspaceId: ws.workspaceId, status: "idle", activeTurn: { turnId: "t-1" }, cwd: targetB.worktreePath, title: "Idle ActiveTurn Worker" },
+                  project: { projectKey: "k-b", cwd: targetB.worktreePath },
+                },
+              ] as unknown as NonNullable<Awaited<ReturnType<NonNullable<NonNullable<ProvisionerPaseoApi["agents"]>["list"]>>>["entries"]>, // 真实协议数组
+              pageInfo: { hasMore: true, nextCursor: "page-2" }, // 还有第 2 页
+            }; // 结束第 1 页
+          } // 结束首页分支
+          return { // 真实协议第 2 页：含重复 ag-b-turn（应去重）与按 label 绑定到 svc-b 的 running Worker
+            entries: [ // 第 2 页真实 { agent, project } 条目
+              { // 与首页重复的会话（按 agent.id 去重）
+                agent: { id: "ag-b-turn", workspaceId: ws.workspaceId, status: "idle", activeTurn: { turnId: "t-1" }, cwd: targetB.worktreePath, title: "Idle ActiveTurn Worker" },
+                project: { projectKey: "k-b", cwd: targetB.worktreePath },
+              },
+              { // 第 2 页通过 labels 绑定到 svc-b 的 running Worker（应命中 label_alias 阻断）
+                agent: { id: "ag-b-running", workspaceId: ws.workspaceId, status: "running", cwd: ws.meta.rootDir, labels: { "paseo.multi-repo.repo-alias": "svc-b" }, title: "Running Label Worker" },
+                project: { projectKey: "k-root", cwd: ws.meta.rootDir },
+              },
+            ] as unknown as NonNullable<Awaited<ReturnType<NonNullable<NonNullable<ProvisionerPaseoApi["agents"]>["list"]>>>["entries"]>, // 真实协议数组
+            pageInfo: { hasMore: false, nextCursor: null }, // 最后一页
+          }; // 结束第 2 页
+        }, // 结束 agents.list
+      }, // 结束 agents
+    }; // 结束 wrappedApi
+
+    const check = await preDetachCheck(wrappedApi, { workspaceId: ws.workspaceId, repoId: targetB.id }); // 执行只读预检
+    assert.equal(check.blockingAgents.length, 2, "必须解包 { agent, project } 并精准检出两页中的 2 个活跃阻断会话且按 agent.id 去重"); // 校验检出数
+    assert.deepEqual(check.blockingAgents.map((a) => a.agentId).sort(), ["ag-b-running", "ag-b-turn"], "必须检出 running 与 idle+activeTurn 两个会话"); // 校验精确 ID
+    assert.equal(check.blockingAgents.find((a) => a.agentId === "ag-b-turn")?.status, "active_turn", "idle+activeTurn 必须映射为 active_turn"); // 校验状态映射
+    assert.equal(check.canForceDetach, false, "存在活跃会话时严禁强删"); // 校验硬阻断
+
+    // 锁内 detachRepo 即使 force=true 也必须硬阻断且零写入（metadata / 镜像 / worktree 均完好）
+    const metaBefore = JSON.stringify(mock.store.get(ws.workspaceId)?.metadata.multiRepo); // 卸载前 metadata 快照
+    const mirrorBefore = await fs.readFile(path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME), "utf8"); // 卸载前镜像快照
+    await assert.rejects( // 断言锁内卸载硬阻断
+      () => detachRepo(wrappedApi, { workspaceId: ws.workspaceId, repoId: targetB.id, force: true, confirmAlias: "svc-b" }, { baseDir }),
+      /\[ACTIVE_AGENT_BLOCKED\]/, // 必须报活跃会话阻断码
+    ); // 结束断言
+    assert.equal(JSON.stringify(mock.store.get(ws.workspaceId)?.metadata.multiRepo), metaBefore, "阻断时 metadata 零写入"); // 校验零写入
+    assert.equal(await fs.readFile(path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME), "utf8"), mirrorBefore, "阻断时磁盘镜像零写入"); // 校验零写镜像
+    await fs.stat(targetB.worktreePath); // 校验目标 worktree 完好存在
+
+    // 验证 preUpgradeCheck 同样正确解包两页真实 { agent, project } 并过滤 archived/background/internal 与排序（主会话优先 + updatedAt 降序）
+    const nativeDir = path.join(realSandbox, "native-p001-wt"); // 原生单仓 worktree 目录
+    await runGit(repoA, ["worktree", "add", "-b", "feat/native-p001", nativeDir, "main"]); // 创建真实原生单仓
+    const nativeApi: ProvisionerPaseoApi = { // 构造原生单仓预检 API
+      workspaces: { // 工作区接口
+        create: mock.api.workspaces.create, // 复用
+        ref: (id: string) => ({ // 返回原生单仓句柄
+          id, // 工作区 ID
+          directory: nativeDir, // 原生目录
+          metadata: {}, // 非多仓
+          async refresh() { // 权威刷新快照
+            return { workspaceDirectory: nativeDir, projectId: "p-a", projectKind: "git", name: "Native A", metadata: {} }; // 返回原生 Git 单仓快照
+          }, // 结束 refresh
+          async setMetadata() {}, // 空实现
+        }), // 结束 ref
+      }, // 结束 workspaces
+      agents: { // 两页真实 { agent, project } 候选会话
+        async list(opts) { // 返回两页真实协议数据
+          if (!opts?.page?.cursor) { // 第 1 页：子会话（更新时间最新）、归档会话、后台会话
+            return { // 第 1 页
+              entries: [ // 真实 { agent, project } 数组
+                { agent: { id: "ag-child-newest", workspaceId: "ws-native-p001", parentAgentId: "ag-main-old", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T15:00:00.000Z", title: "Child" }, project: { projectKey: "k-a", cwd: nativeDir } },
+                { agent: { id: "ag-archived-up", workspaceId: "ws-native-p001", status: "idle", archivedAt: "2026-11-30T00:00:00.000Z", updatedAt: "2026-12-01T16:00:00.000Z", title: "Archived" }, project: { projectKey: "k-a", cwd: nativeDir } },
+                { agent: { id: "ag-bg-up", workspaceId: "ws-native-p001", status: "idle", background: true, updatedAt: "2026-12-01T16:00:00.000Z", title: "Bg" }, project: { projectKey: "k-a", cwd: nativeDir } },
+                { agent: { id: "ag-int-up", workspaceId: "ws-native-p001", status: "idle", internal: true, updatedAt: "2026-12-01T16:00:00.000Z", title: "Internal" }, project: { projectKey: "k-a", cwd: nativeDir } },
+              ] as unknown as NonNullable<Awaited<ReturnType<NonNullable<NonNullable<ProvisionerPaseoApi["agents"]>["list"]>>>["entries"]>, // 真实数组
+              pageInfo: { hasMore: true, nextCursor: "up-p2" }, // 下一页
+            }; // 结束第 1 页
+          } // 结束首页分支
+          return { // 第 2 页：两个主会话（一旧一新）+ 跨仓会话
+            entries: [ // 第 2 页真实数组
+              { agent: { id: "ag-main-old", workspaceId: "ws-native-p001", status: "idle", provider: "claude", model: "claude-sonnet-4", updatedAt: "2026-12-01T10:00:00.000Z", title: "Main Old" }, project: { projectKey: "k-a", cwd: nativeDir } },
+              { agent: { id: "ag-main-new", workspaceId: "ws-native-p001", status: "running", provider: "codex", model: "gpt-5", updatedAt: "2026-12-01T14:00:00.000Z", title: "Main New" }, project: { projectKey: "k-a", cwd: nativeDir } },
+              { agent: { id: "ag-other-ws", workspaceId: "ws-other", status: "idle", updatedAt: "2026-12-01T16:00:00.000Z", title: "Other" }, project: { projectKey: "k-a", cwd: nativeDir } },
+            ] as unknown as NonNullable<Awaited<ReturnType<NonNullable<NonNullable<ProvisionerPaseoApi["agents"]>["list"]>>>["entries"]>, // 真实数组
+            pageInfo: { hasMore: false, nextCursor: null }, // 结束页
+          }; // 结束第 2 页
+        }, // 结束 list
+      }, // 结束 agents
+    }; // 结束 nativeApi
+
+    const preUp = await preUpgradeCheck(nativeApi, { sourceWorkspaceId: "ws-native-p001" }); // 执行升级预检
+    assert.equal(preUp.isUpgradable, true, "原生单仓应可升级"); // 校验可升级
+    assert.deepEqual( // 断言严格解包、过滤并按主会话优先 + updatedAt 降序排列
+      preUp.candidateAgents.map((c) => c.agentId),
+      ["ag-main-new", "ag-main-old", "ag-child-newest"],
+      "preUpgradeCheck 必须解包两页 { agent, project }、排除归档/后台/内部/跨仓并按主会话优先+updatedAt 降序排序",
+    ); // 结束排序断言
+  }); // 结束 P0-01 测试
+
+  await t.test("P1-02: agents.list 能力缺失、空游标、重复游标与页上限截断均严格 fail-closed 抛 [ACTIVE_AGENT_CHECK_UNAVAILABLE]", async () => { // 验证不完整枚举 fail-closed
+    const mock = createMockPaseoApi(); // 创建多仓模拟宿主
+    const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建双仓工作区
+      title: "P1-02 Fail Closed", // 标题
+      slug: "p102-fail-closed", // slug
+      repos: [ // 双仓
+        { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/p102-a" }, // 仓 A
+        { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/p102-b" }, // 仓 B
+      ], // 结束双仓
+    }); // 结束创建
+    const targetB = ws.meta.repos.find((r) => r.alias === "svc-b")!; // 目标子仓
+
+    // 1. 宿主缺失 agents.list 能力
+    const noAgentsApi: ProvisionerPaseoApi = { workspaces: mock.api.workspaces, terminals: mock.api.terminals }; // 缺失 agents
+    await assert.rejects( // 断言直接抛不可用错误
+      () => preDetachCheck(noAgentsApi, { workspaceId: ws.workspaceId, repoId: targetB.id }),
+      /\[ACTIVE_AGENT_CHECK_UNAVAILABLE\]/, // 严格 fail-closed
+    ); // 结束能力缺失断言
+
+    // 2. hasMore=true 但 nextCursor=null
+    const nullCursorApi: ProvisionerPaseoApi = { // 构造空游标异常分页
+      ...mock.api, // 继承基础能力
+      agents: { // 覆盖 list
+        async list() { // 返回缺失游标的 hasMore=true
+          return { entries: [], pageInfo: { hasMore: true, nextCursor: null } }; // 不完整分页
+        }, // 结束 list
+      }, // 结束 agents
+    }; // 结束 nullCursorApi
+    await assert.rejects( // 断言 fail-closed
+      () => preDetachCheck(nullCursorApi, { workspaceId: ws.workspaceId, repoId: targetB.id }),
+      /\[ACTIVE_AGENT_CHECK_UNAVAILABLE\]/, // 严格 fail-closed
+    ); // 结束空游标断言
+
+    // 3. 游标无进展（重复游标）
+    const stuckCursorApi: ProvisionerPaseoApi = { // 构造重复游标死循环页
+      ...mock.api, // 继承基础能力
+      agents: { // 覆盖 list
+        async list() { // 永远返回同一个游标
+          return { entries: [], pageInfo: { hasMore: true, nextCursor: "same-cursor" } }; // 无进展游标
+        }, // 结束 list
+      }, // 结束 agents
+    }; // 结束 stuckCursorApi
+    await assert.rejects( // 断言 fail-closed
+      () => preDetachCheck(stuckCursorApi, { workspaceId: ws.workspaceId, repoId: targetB.id }),
+      /\[ACTIVE_AGENT_CHECK_UNAVAILABLE\]/, // 严格 fail-closed
+    ); // 结束重复游标断言
+
+    // 4. 达到 50 页上限仍有 hasMore=true
+    let pageCounter = 0; // 递增游标计数器
+    const overflowPagesApi: ProvisionerPaseoApi = { // 构造超过 50 页的无限分页
+      ...mock.api, // 继承基础能力
+      agents: { // 覆盖 list
+        async list() { // 每次返回递增游标且永不结束
+          pageCounter += 1; // 递增页号
+          return { entries: [], pageInfo: { hasMore: true, nextCursor: `cursor-${pageCounter}` } }; // 超过上限仍有下一页
+        }, // 结束 list
+      }, // 结束 agents
+    }; // 结束 overflowPagesApi
+    await assert.rejects( // 断言达到上限未完成枚举时 fail-closed
+      () => preDetachCheck(overflowPagesApi, { workspaceId: ws.workspaceId, repoId: targetB.id }),
+      /\[ACTIVE_AGENT_CHECK_UNAVAILABLE\]/, // 严格 fail-closed
+    ); // 结束上限截断断言
+  }); // 结束 P1-02 测试
+
+  await t.test("P0-04: 首次 Handoff send 在途并发 attachRepo 与 setFileReviewed，最终双持久化、索引与 worktree 全保留不丢数据", async () => { // 验证首次 Handoff 锁内严格刷新合并
+    const nativeDir = path.join(realSandbox, "native-p004-wt"); // 原生单仓目录
+    await runGit(repoA, ["worktree", "add", "-b", "feat/native-p004", nativeDir, "main"]); // 准备原生单仓
+    const workspaces = new Map<string, { id: string; directory: string; projectId?: string; projectKind?: string; metadata: Record<string, unknown> }>(); // 模拟宿主工作区存储
+    workspaces.set("ws-native-p004", { id: "ws-native-p004", directory: nativeDir, projectId: "p-a", projectKind: "git", metadata: {} }); // 注册源原生工作区
+
+    let wsSeq = 0; // 目标工作区 ID 递增器
+    let notifySendStarted!: () => void; // 通知外部测试 send 已进入在途
+    const sendStarted = new Promise<void>((resolve) => { notifySendStarted = resolve; }); // 等待 send 启动信号
+    let releaseSend!: () => void; // 放行在途 send 的闸门
+    const sendGate = new Promise<void>((resolve) => { releaseSend = resolve; }); // 控制 send 暂停
+
+    const makeWsHandle = (id: string): ProvisionerWorkspaceHandle => ({ // 构造支持严格刷新的工作区句柄
+      id, // 工作区 ID
+      get directory() { return workspaces.get(id)?.directory ?? null; }, // 实时目录
+      get metadata() { return workspaces.get(id)?.metadata ?? null; }, // 实时元数据
+      async refresh() { // 严格刷新返回最新状态副本
+        const rec = workspaces.get(id); // 读取当前记录
+        return rec ? { workspaceDirectory: rec.directory, projectId: rec.projectId, projectKind: rec.projectKind, metadata: structuredClone(rec.metadata) } : null; // 返回权威副本
+      }, // 结束 refresh
+      async setMetadata(patch: Record<string, unknown>) { // 写入权威元数据
+        const rec = workspaces.get(id); // 读取记录
+        if (!rec) throw new Error(`Workspace ${id} not found`); // 缺失抛错
+        rec.metadata = { ...rec.metadata, ...structuredClone(patch) }; // 持久化合并
+      }, // 结束 setMetadata
+      agents: { // 目标工作区建会话接口
+        async create() { return { id: "lead-p004-1" }; }, // 返回目标 Lead ID
+      }, // 结束 agents
+    }); // 结束 makeWsHandle
+
+    const concurrentApi: ProvisionerPaseoApi = { // 构造支持并发交错验证的宿主 API
+      workspaces: { // 工作区子接口
+        async create(createOpts: PaseoWorkspaceCreateOptions) { // 创建新多仓工作区
+          const id = `ws-p004-target-${++wsSeq}`; // 生成新工作区 ID
+          const dir = createOpts.source.kind === "directory" ? createOpts.source.path : ""; // 解析聚合目录
+          workspaces.set(id, { id, directory: dir, metadata: structuredClone(createOpts.metadata ?? {}) }); // 写入权威存储
+          return makeWsHandle(id); // 返回句柄
+        }, // 结束 create
+        ref: (id: string) => makeWsHandle(id), // 返回动态句柄
+      }, // 结束 workspaces
+      agents: { // 会话子接口
+        async list() { return { entries: [], pageInfo: { hasMore: false, nextCursor: null } }; }, // 空占用
+        ref: (agentId: string) => ({ // 源/目标会话句柄
+          async refresh() { // 返回合法源会话
+            return { agent: { id: agentId, workspaceId: "ws-native-p004", provider: "claude", model: "claude-sonnet-4", archivedAt: null, background: false, internal: false } }; // 合法源快照
+          }, // 结束 refresh
+          timeline: { // 最小真实协议时间线
+            async refetch() { // 返回单条记录
+              return { // 真实协议页
+                epoch: "ep-p004", // 纪元
+                window: { minSeq: 1, maxSeq: 1, nextSeq: 2 }, // 窗口
+                startCursor: { epoch: "ep-p004", seq: 1 }, // 游标
+                endCursor: { epoch: "ep-p004", seq: 1 }, // 游标
+                hasOlder: false, // 无更早页
+                hasNewer: false, // 无更新页
+                entries: [{ seqStart: 1, seqEnd: 1, sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }], item: { type: "user_message", text: "并发交错测试" } }] as unknown as NonNullable<import("../server/handoff-bridge").HandoffBridgeTimelinePage["entries"]>, // 单条消息
+                error: null, // 无错
+              }; // 结束页
+            }, // 结束 refetch
+          }, // 结束 timeline
+          async send() { // 在途挂起等待并发写完成后再放行
+            notifySendStarted(); // 通知外部进入 send 在途期
+            await sendGate; // 等待并发 attachRepo 与 setFileReviewed 落盘
+          }, // 结束 send
+        }), // 结束 ref
+      }, // 结束 agents
+      terminals: { async list() { return { entries: [] }; } }, // 空终端列表
+    }; // 结束 concurrentApi
+
+    const localIndex = new MultiRepoIndex(); // 独立内存索引
+    const upgradePromise = upgradeSingleWorkspaceToMultiRepo(concurrentApi, settings, { // 启动首次升级（含 Handoff）
+      sourceWorkspaceId: "ws-native-p004", // 源原生工作区
+      title: "P0-04 并发交错多仓", // 标题
+      slug: "p004-concurrent", // slug
+      sourceAlias: "svc-a", // 源仓别名
+      sourceBranch: "feat/p004-src", // 源仓新分支
+      additionalRepos: [{ projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/p004-b" }], // 追加仓 B
+      handoff: { enabled: true, sourceAgentId: "ag-src-p004" }, // 启用 Handoff
+    }, { index: localIndex }); // 传入索引
+
+    await sendStarted; // 等待首次 Handoff 进入 send 在途阶段（此时新多仓已公开、targetAgentId 已落盘）
+    const targetWorkspaceId = "ws-p004-target-1"; // 已公开的新多仓 ID
+
+    // 在 send 在途期间，并发执行 attachRepo 追加第 3 个成员仓 svc-c，并调用 setFileReviewed 写入已阅记录
+    const attachedC = await attachRepo(concurrentApi, { // 并发追加仓 C
+      workspaceId: targetWorkspaceId, // 目标多仓 ID
+      repo: { projectId: "p-c", repoRoot: repoC, alias: "svc-c", baseBranch: "main", branch: "feat/p004-c" }, // 仓 C 规格
+      reason: "concurrent attach during handoff send", // 审计原因
+    }, { baseDir, index: localIndex }); // 复用目标锁与索引
+    assert.equal(attachedC.meta.repos.length, 3, "并发 attachRepo 应成功将成员数增至 3"); // 校验追加成功
+
+    const repoAWorktree = attachedC.meta.repos.find((r) => r.alias === "svc-a")!.worktreePath; // 读取 svc-a worktree
+    await fs.writeFile(path.join(repoAWorktree, "concurrent-note.txt"), "hello p004\n", "utf8"); // 制造一个待标记已阅的新文件
+    await setFileReviewed(concurrentApi, { // 并发标记文件已阅
+      workspaceId: targetWorkspaceId, // 目标多仓 ID
+      repoId: attachedC.meta.repos.find((r) => r.alias === "svc-a")!.id, // svc-a ID
+      path: "concurrent-note.txt", // 文件路径
+      reviewed: true, // 标记已阅
+    }, { baseDir, index: localIndex }); // 复用目标锁与索引
+
+    releaseSend(); // 放行在途 send，触发最终 succeeded 持久化写回
+    const upgraded = await upgradePromise; // 等待升级与首次 Handoff 全部完成
+
+    assert.equal(upgraded.handoff.status, "succeeded", "首次 Handoff 应最终成功"); // 校验 Handoff 成功
+    const hostMeta = workspaces.get(targetWorkspaceId)!.metadata.multiRepo as MultiRepoMeta; // 读宿主 metadata
+    const mirrorMeta = JSON.parse(await fs.readFile(path.join(hostMeta.rootDir, MULTI_REPO_META_FILENAME), "utf8")) as MultiRepoMeta; // 读磁盘 .multi-repo.json 镜像
+    const indexedMeta = localIndex.get(targetWorkspaceId)!; // 读进程内索引
+    const svcAId = hostMeta.repos.find((r) => r.alias === "svc-a")!.id; // svc-a ID
+    const reviewedKey = `${svcAId}:concurrent-note.txt`; // 预期已阅键名
+
+    for (const [label, m] of [["宿主 metadata", hostMeta], ["磁盘镜像", mirrorMeta], ["MultiRepoIndex", indexedMeta], ["返回值 meta", upgraded.meta]] as const) { // 四处一致性逐一核验
+      assert.equal(m.repos.length, 3, `${label} 必须完整保留并发追加的第 3 个成员仓 svc-c`); // 校验成员未丢失
+      assert.equal(m.repos.some((r) => r.alias === "svc-c"), true, `${label} 必须包含 svc-c`); // 校验 svc-c 存在
+      assert.equal(m.serviceAuditLog.some((a) => a.alias === "svc-c" && a.action === "attach"), true, `${label} 必须保留 svc-c 挂载审计`); // 校验审计未丢失
+      assert.ok(m.reviewedHashes[reviewedKey], `${label} 必须完整保留并发写入的 reviewedHashes`); // 校验已阅记录未丢失
+      assert.equal(m.upgradedFrom?.handoff?.status, "succeeded", `${label} 必须同时持久化 handoff.status === succeeded`); // 校验 handoff 终态
+    } // 结束四处一致性核验
+    await fs.stat(attachedC.added.worktreePath); // 校验磁盘 svc-c worktree 完好存在
+  }); // 结束 P0-04 测试
+
+  await t.test("P1-09 & P2-02: createBranchOnly 原子防 TOCTOU、人工 attach 保留检出既有分支，且同源同别名稳定返回 [REPO_ALREADY_ATTACHED]", async () => { // 验证 P1-09 底层与 P2-02 错误码顺序
+    const mock = createMockPaseoApi(); // 创建多仓模拟宿主
+    const ws = await createMultiRepoWorkspace(mock.api, settings, { // 创建单仓工作区
+      title: "P1-09 & P2-02", // 标题
+      slug: "p109-p202", // slug
+      repos: [{ projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/p109-a" }], // 初始成员 A
+    }); // 结束创建
+
+    // P2-02：同源且同别名挂载必须稳定返回 [REPO_ALREADY_ATTACHED]（而非通用“工作区已存在别名”）
+    await assert.rejects( // 断言同源同别名返回标准错误码
+      () => attachRepo(mock.api, { workspaceId: ws.workspaceId, repo: { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/p202-dup" } }, { baseDir }),
+      /\[REPO_ALREADY_ATTACHED\]/, // 同源检查置于同别名检查之前
+    ); // 结束 P2-02 断言
+
+    // 预建一个 repoB 本地已有分支供对比人工模式与 Agent createBranchOnly 模式
+    await runGit(repoB, ["branch", "feat/existing-human", "main"]); // 预建本地分支
+    // Agent createBranchOnly=true 遇本地已存在分支必须原子失败返回 [BRANCH_ALREADY_EXISTS] 且不删该已有分支
+    await assert.rejects( // 断言 createBranchOnly 拒绝既有分支
+      () => attachRepo(mock.api, { workspaceId: ws.workspaceId, repo: { projectId: "p-b", repoRoot: repoB, alias: "svc-b-agent", baseBranch: "main", branch: "feat/existing-human" } }, { baseDir, createBranchOnly: true }),
+      /\[BRANCH_ALREADY_EXISTS\]/, // 原子拒绝错误码
+    ); // 结束 createBranchOnly 断言
+    assert.ok((await runGit(repoB, ["rev-parse", "--verify", "refs/heads/feat/existing-human"])).trim().length > 0, "失败回滚严禁误删已有分支"); // 校验分支完好
+
+    // 人工模式（默认不传 createBranchOnly）仍保留检出已有本地分支能力
+    const humanAttach = await attachRepo(mock.api, { // 人工挂载既有分支
+      workspaceId: ws.workspaceId, // 工作区 ID
+      repo: { projectId: "p-b", repoRoot: repoB, alias: "svc-b-human", baseBranch: "main", branch: "feat/existing-human" }, // 检出已有分支
+    }, { baseDir }); // 默认人工模式
+    assert.equal(humanAttach.added.branch, "feat/existing-human", "人工 attachRepo 必须继续支持检出既有本地分支"); // 校验人工模式回归
+  }); // 结束 P1-09 & P2-02 测试
+}); // 结束 MRS-001 F1 服务端阻塞项测试套件

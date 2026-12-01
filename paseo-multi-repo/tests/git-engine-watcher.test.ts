@@ -8,8 +8,12 @@ import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import { runGit } from "../server/git-exec";
 import { collectRepoSnapshot, getFileDiff, getRepoChanges, getWorkspaceSummary } from "../server/git-engine"; // 改动原因：引入 collectRepoSnapshot 直测 reftable 与大 packed-refs 回退（CR-P1-11 / CR-P2-01）；业务背景：验证 summaryOnly 与完整采集下分支与 Amend 准确性；影响范围：tests/git-engine-watcher.test.ts
 import { MultiRepoWatcherRegistry, resolveRealGitDir } from "../server/git-watcher";
+import { // 改动原因：引入结构化拓扑事件发射与订阅 API 验证 TC-MRS001-13；业务背景：确保结构化事件总线正常广播并在退订时彻底清理 listener；影响范围：tests/git-engine-watcher.test.ts
+  emitWorkspaceTopologyChanged, // 结构化拓扑事件发射函数
+  subscribeWorkspaceTopologyEvents, // 结构化拓扑事件订阅函数
+} from "../server/multi-repo-index"; // 指向多仓内存索引与事件总线模块
 import { attachRepo, detachRepo, type ProvisionerPaseoApi } from "../server/provisioner";
-import { MultiRepoMetaSchema, type MultiRepoMeta, type WorkspaceSummary } from "../shared/schema";
+import { MultiRepoMetaSchema, type MultiRepoMeta, type TopologyChangedEvent, type WorkspaceSummary } from "../shared/schema"; // 改动原因：引入 TopologyChangedEvent 类型校验事件载荷；业务背景：TC-MRS001-13；影响范围：tests/git-engine-watcher.test.ts
 
 async function waitFor<T>(
   predicate: () => T | undefined | false,
@@ -426,7 +430,7 @@ test("git-engine 与 git-watcher 真实 Git Worktree 集成测试", async (t) =>
             directory: dynRoot,
             metadata: { multiRepo: dynamicMeta },
             async refresh() {
-              return { metadata: { multiRepo: dynamicMeta } };
+              return { directory: dynRoot, metadata: { multiRepo: dynamicMeta } }; // 改动原因：补齐 refresh 快照 directory 绑定；业务背景：兼容 T1 detachRepo 复用 strictRefresh 归属核验；影响范围：tests/git-engine-watcher.test.ts
             },
             async setMetadata(patch: Record<string, unknown>) {
               if (patch.multiRepo) {
@@ -436,6 +440,16 @@ test("git-engine 与 git-watcher 真实 Git Worktree 集成测试", async (t) =>
           };
         },
       },
+      agents: { // 改动原因：为动态拓扑测试提供空活跃会话列表；业务背景：T1 detachRepo 锁内复查活跃 Agent；影响范围：tests/git-engine-watcher.test.ts
+        async list() { // 返回空活跃会话列表
+          return { entries: [], pageInfo: { hasMore: false, nextCursor: null } }; // 无活跃占用
+        }, // 结束 list 模拟
+      }, // 结束 agents 模拟
+      terminals: { // 改动原因：为动态拓扑测试提供空活跃终端列表；业务背景：T1 detachRepo 锁内复查活跃终端；影响范围：tests/git-engine-watcher.test.ts
+        async list() { // 返回空活跃终端列表
+          return { entries: [] }; // 终端检查通过且无占用
+        }, // 结束 list 模拟
+      }, // 结束 terminals 模拟
     };
 
     const registry = new MultiRepoWatcherRegistry();
@@ -459,6 +473,12 @@ test("git-engine 与 git-watcher 真实 Git Worktree 集成测试", async (t) =>
       await waitFor(() => pushed.length >= 1);
       assert.equal(pushed[pushed.length - 1]!.repos.length, 1);
 
+      // 改动原因：同步监听结构化拓扑事件并校验 attach/detach 的结构化载荷（TC-MRS001-13）；业务背景：确认仅提交后发布、退订彻底释放 listener；影响范围：tests/git-engine-watcher.test.ts
+      const topologyEvents: TopologyChangedEvent[] = []; // 收集本段操作发射的结构化拓扑事件
+      const unsubscribeTopologyEvents = subscribeWorkspaceTopologyEvents((evt) => { // 订阅结构化拓扑事件
+        topologyEvents.push(evt); // 记录收到的事件载荷
+      }); // 结束拓扑事件订阅
+
       // 动态 attach svc-b：应立刻收到包含 2 个 repo 的摘要推送，且编辑 svc-b 能触发新推送
       const attached = await attachRepo(dynPaseo, {
         workspaceId: "ws-dyn",
@@ -472,15 +492,44 @@ test("git-engine 与 git-watcher 真实 Git Worktree 集成测试", async (t) =>
       });
       await waitFor(() => pushed[pushed.length - 1]!.repos.length === 2);
       const countAfterAttach = pushed.length;
+      assert.equal(topologyEvents.length, 1); // 断言 attach 成功后发射 1 次结构化拓扑事件
+      assert.equal(topologyEvents[0]!.workspaceId, "ws-dyn"); // 校验工作区 ID
+      assert.equal(topologyEvents[0]!.action, "attached"); // 校验动作类型
+      assert.equal(topologyEvents[0]!.repoCount, 2); // 校验变更后子仓数量
+      assert.ok(Date.parse(topologyEvents[0]!.updatedAt) > 0); // 校验有效 ISO 时间戳
 
       await new Promise((r) => setTimeout(r, 150));
       await fs.writeFile(path.join(attached.added.worktreePath, "dyn-edit.txt"), "hi\n", "utf8");
       await waitFor(() => pushed.length > countAfterAttach);
 
       // 动态 detach svc-a：应收到 1 个 repo 的摘要，且旧目录编辑不再触发推送
-      await detachRepo(dynPaseo, { workspaceId: "ws-dyn", repoId: "dyn-a", force: true });
+      await detachRepo(dynPaseo, { // 改动原因：按 T1 强删契约补齐 confirmAlias；业务背景：CONTRACT-MRS001-04 要求 force=true 必须精确匹配别名；影响范围：tests/git-engine-watcher.test.ts
+        workspaceId: "ws-dyn", // 目标工作区 ID
+        repoId: "dyn-a", // 待移除子仓 ID
+        force: true, // 强删模式
+        confirmAlias: "svc-a", // 精确确认别名
+      }); // 结束 detachRepo 调用
       await waitFor(() => pushed[pushed.length - 1]!.repos.length === 1);
       assert.equal(pushed[pushed.length - 1]!.repos[0]!.alias, "svc-b");
+      assert.equal(topologyEvents.length, 2); // 断言 detach 成功后发射第 2 次结构化拓扑事件
+      assert.equal(topologyEvents[1]!.action, "detached"); // 校验动作类型
+      assert.equal(topologyEvents[1]!.repoCount, 1); // 校验剩余子仓数量
+
+      // 校验被拒绝的末仓 detach 不得发射任何拓扑事件，退订后不再接收新事件（TC-MRS001-13）
+      await assert.rejects( // 仅剩 1 仓时强删必须被 LAST_REPO_FORBIDDEN 拦截
+        () => detachRepo(dynPaseo, { workspaceId: "ws-dyn", repoId: attached.added.id, force: true, confirmAlias: "svc-b" }),
+        /\[LAST_REPO_FORBIDDEN\]/, // 断言抛出末仓禁止错误码
+      ); // 结束末仓拦截断言
+      assert.equal(topologyEvents.length, 2); // 断言拒绝操作零事件
+
+      unsubscribeTopologyEvents(); // 退订清理 listener
+      emitWorkspaceTopologyChanged({ // 模拟归档/升级隔离发射事件验证退订后不再收到推送
+        workspaceId: "ws-dyn", // 工作区 ID
+        action: "archived", // 归档动作
+        repoCount: 0, // 归档后数量归零
+        updatedAt: new Date().toISOString(), // 当前时间
+      }); // 结束隔离事件发射
+      assert.equal(topologyEvents.length, 2); // 退订后不得收到任何新事件
     } finally {
       controller.abort();
       registry.disposeAll();

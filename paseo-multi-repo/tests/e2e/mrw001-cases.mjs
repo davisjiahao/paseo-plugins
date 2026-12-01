@@ -1036,7 +1036,7 @@ async function openWizardViaCommandCenter(targetPage, timeoutMs = 10_000) { // �
  * 业务背景：保障 TC-MRW001-13..21 每轮重新打开向导都能 100% 命中插件向导。
  * 影响范围：runMrw001E2eCases。
  */
-async function openWizardFromPluginSidebar(page, closeSettingsToMain) { // 定义从插件侧栏打开向导辅助
+export async function openWizardFromPluginSidebar(page, closeSettingsToMain) { // 定义从插件侧栏打开向导辅助
   if (closeSettingsToMain) await closeSettingsToMain(page); // 先确保离开 Settings 页面
   const scopedBtn = onlyVisible( // 仅匹配可见工具栏容器下的插件「新建工作区」按钮
     page, // 当前页面对象
@@ -1189,7 +1189,7 @@ async function setAdvancedSectionExpanded(page, desiredExpanded) { // 定义高�
  * 业务背景：确保勾选状态准确可断言且不误点其他仓库。
  * 影响范围：TC-MRW001-13..21。
  */
-async function setWizardRepoChecked(page, { displayName, pathSubstring, checked }) { // 定义向导仓库行勾选控制辅助
+export async function setWizardRepoChecked(page, { displayName, pathSubstring, checked }) { // 定义向导仓库行勾选控制辅助
   let row; // 目标复选框定位器
   if (pathSubstring) { // 提供路径子串时精准按路径文本限定当前可见行（用于同名双仓消歧）
     row = vis(page, `[role="checkbox"][aria-label="选择仓库 ${displayName}"]`, { hasText: pathSubstring }).last(); // 仅匹配活跃可见屏幕内同名指定路径行
@@ -1217,7 +1217,7 @@ async function setWizardRepoChecked(page, { displayName, pathSubstring, checked 
  * 业务背景：BranchPicker 加载中显示「正在加载分支列表...」，仅检测可见节点的加载提示避免隐藏历史屏幕干扰。
  * 影响范围：TC-MRW001-15/17。
  */
-async function waitForWizardBranchesIdle(page, timeoutMs = 10_000) { // 定义分支加载完成等待辅助
+export async function waitForWizardBranchesIdle(page, timeoutMs = 10_000) { // 定义分支加载完成等待辅助
   await visText(page, "正在加载分支列表...", { exact: false }) // 仅监控当前可见屏幕内的分支加载文案
     .first() // 任意可见加载文案消失即完成
     .waitFor({ state: "hidden", timeout: timeoutMs }) // 等待加载文案变为不可见
@@ -1286,6 +1286,17 @@ async function resolveWorkspaceProjectId({ daemonClient, tmpPaseoHome, workspace
   } // 结束文件遍历
   return null; // 未找到返回 null 交由上层强断言报错
 } // 结束真实 projectId 解析辅助
+
+function oneRepoWorktree(ws, expectedRepoRoot) { // MRS-001 单仓隔离工作区从聚合镜像解析子仓，而不是对聚合根执行 Git。
+  const root = ws.cwd || ws.directory; // CLI 返回的 cwd 现在是 1-repo 容器根。
+  const meta = JSON.parse(fs.readFileSync(path.join(root, ".multi-repo.json"), "utf8")); // 容器必须持久化真实 Meta v1 镜像。
+  assert.equal(meta.version, 1, "单仓隔离工作区必须使用 Meta v1"); // 保留版本兼容性门禁。
+  assert.equal(meta.repos.length, 1, "单仓隔离工作区必须恰有一个服务"); // 严格验证本轮形态变更。
+  const repo = meta.repos[0]; // 分支和 HEAD 断言仍从真实 Git 子仓读取。
+  assert.equal(resolveRealPathSafe(repo.repoRoot), expectedRepoRoot, "容器唯一成员必须来自手选仓库"); // 确保并非同名或其他仓。
+  assert.equal(path.dirname(resolveRealPathSafe(repo.worktreePath)), resolveRealPathSafe(root)); // 成员必须在聚合根直属目录内。
+  return repo.worktreePath; // 供现有 branch-off 与 checkout-branch 回归复用。
+} // 结束单成员镜像校验。
 
 /**
  * 内部辅助：在 Multi-Repo 侧边栏对目标多仓工作区行执行 hover 后点击其「操作菜单」按钮。
@@ -1530,7 +1541,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
             ); // 结束点击
             if (panelTabClicked) { // 面板打开后点击空态引导创建按钮
               await page.waitForTimeout(600); // 等待空态卡片渲染
-              const emptyBtn = visRole(page, "button", { name: /新建(多仓)?工作区/ }).last(); // 仅定位当前可见单仓空态卡片按钮
+              const emptyBtn = visRole(page, "button", { name: "新建多仓工作区", exact: true }).last(); // TC13 只命中 Changes 空态 CTA；侧栏项目行的「在…新建工作区」会打开原生向导。
               if (await emptyBtn.isVisible().catch(() => false)) { // 找到空态创建按钮
                 await emptyBtn.click({ timeout: 5000 }); // 点击打开向导
                 await waitForWizardReady(page, 9000); // 验证打开同一重构向导
@@ -1676,7 +1687,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
             assert.equal(wsTitle, "single-svc", `单仓留空标题创建后工作区标题应为仓库名 single-svc，实际：${wsTitle}`); // 断言标题为仓库名
             const wsDir = createdWs.cwd || createdWs.directory; // 读取新 worktree 目录
             assert.ok(wsDir && fs.existsSync(wsDir), `新单仓 worktree 目录应存在：${wsDir}`); // 断言目录存在
-            const actualBranch = execSafe("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: wsDir }).trim(); // 读取真实 Git 分支名
+            const actualBranch = execSafe("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: oneRepoWorktree(createdWs, fixtures.singleSvc.realPath) }).trim(); // MRS 容器根内的唯一子仓持有真实分支。
             assert.match(actualBranch, AUTO_BRANCH_REGEX, `自动创建的 Git 分支应符合 feat/ws-MMDD-xxxx，实际：${actualBranch}`); // 断言分支格式
             assert.notEqual(actualBranch, fixtures.singleSvc.occupiedBranch, "自动创建分支不得与已占用分支冲突"); // 断言非占用分支
             evidence.observations.tc14 = { workspaceId: createdWs.workspaceId, title: wsTitle, cwd: wsDir, branch: actualBranch }; // 留存观测值
@@ -1728,7 +1739,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
             trackCreatedWorkspace(ws); // 登记清理
             const wsDir = ws.cwd || ws.directory; // 读取目录路径
             const dirBase = path.basename(wsDir); // 提取工作区目录名
-            const branch = execSafe("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: wsDir }).trim(); // 读取实际 Git 分支
+            const branch = execSafe("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: oneRepoWorktree(ws, fixtures.singleSvc.realPath) }).trim(); // TC15 隔离单仓使用聚合容器，中文标题分支断言读取唯一真实子仓。
             assert.match(dirBase, AUTO_SLUG_REGEX, `单仓中文标题第 ${i + 1} 次目录名应严格符合 ws-MMDD-xxxx，实际：${dirBase}`); // 校验目录名
             assert.match(branch, AUTO_BRANCH_REGEX, `单仓中文标题第 ${i + 1} 次分支应严格符合 feat/ws-MMDD-xxxx，实际：${branch}`); // 校验分支名
             singleRuns.push({ workspaceId: ws.workspaceId, dirBase, branch }); // 记录本次结果
@@ -1808,9 +1819,10 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           const singleSubmit = vis(page, '[aria-label="创建并打开工作区"]').last(); // 定位可见主按钮
           assert.equal(await isElementDisabled(singleSubmit), true, "单仓折叠态存在分支占用冲突时主按钮必须禁用"); // 断言禁用
           const singleAvoidBtn = vis(page, '[aria-label="一键避冲突"]').last(); // 定位外露可见一键避冲突按钮
+          await singleAvoidBtn.waitFor({ state: "visible", timeout: 10_000 }); // 等真实分支占用探测返回再核验折叠区冲突入口。
           assert.equal(await singleAvoidBtn.isVisible(), true, "单仓折叠态必须在主按钮上方外露「一键避冲突」"); // 断言冲突外露
           await singleAvoidBtn.click({ timeout: 5000 }); // 点击一键避冲突
-          await page.waitForTimeout(300); // 等待新分支生成
+          await singleSubmit.and(page.locator(':not([aria-disabled="true"]):not(:disabled)')).waitFor({ state: "visible", timeout: 10_000 }); // 等避冲突后新候选分支探测完成并真实恢复可提交。
           assert.equal(await isElementDisabled(singleSubmit), false, "单仓点击「一键避冲突」后主按钮必须恢复可用"); // 断言解锁
 
           // 双仓验证：对 svc-a 覆写占用分支 feat/occupied-a 后折叠高级区
@@ -1825,9 +1837,10 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           const multiSubmit = vis(page, '[aria-label="创建并打开工作区"]').last(); // 定位可见主按钮
           assert.equal(await isElementDisabled(multiSubmit), true, "双仓某仓覆写占用分支折叠后主按钮必须禁用"); // 断言禁用
           const multiAvoidBtn = vis(page, '[aria-label="一键避冲突"]').last(); // 定位可见一键避冲突按钮
+          await multiAvoidBtn.waitFor({ state: "visible", timeout: 10_000 }); // 等真实分支占用探测返回再核验折叠区冲突入口。
           assert.equal(await multiAvoidBtn.isVisible(), true, "双仓折叠态必须外露冲突告警与「一键避冲突」"); // 断言外露
           await multiAvoidBtn.click({ timeout: 5000 }); // 点击一键避冲突
-          await page.waitForTimeout(300); // 等待恢复
+          await multiSubmit.and(page.locator(':not([aria-disabled="true"]):not(:disabled)')).waitFor({ state: "visible", timeout: 10_000 }); // 等避冲突后新候选分支探测完成并真实恢复可提交。
           assert.equal(await isElementDisabled(multiSubmit), false, "双仓点击「一键避冲突」后主按钮必须恢复可用"); // 断言恢复
         }); // 结束折叠冲突校验
       },
@@ -1866,6 +1879,8 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           const wsRec1 = wsList1.find((w) => w.workspaceId === wsId1); // 查找对应记录
           assert.ok(wsRec1, `临时 daemon 列表应包含本地工作区 ${wsId1}`); // 断言存在
           assert.equal(resolveRealPathSafe(wsRec1.cwd || wsRec1.directory), fixtures.singleSvc.realPath, "直开本地工作区 cwd 必须等于原仓根路径"); // 断言 cwd 为仓根
+          const nativeAggregateList = await daemonClient.invokePluginRpc("paseo-multi-repo", "multi_repo.list_multi_repo_workspaces", { workspaceIds: [wsId1] }); // 从隔离插件的权威聚合索引核验 Direct/Open。
+          assert.equal(nativeAggregateList.workspaces.some((entry) => entry.workspaceId === wsId1), false, "直开 local 应保持原生且没有 multiRepo"); // MRS 仅转换隔离 Worktree，保持 local 原生对照。
           trackCreatedWorkspace(wsRec1); // 登记（若为新 ID）
 
           // 第二次打开向导验证模式恢复 + 再次打开复用同一 ID + 零新增 worktree
@@ -1922,7 +1937,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           await vis(page, '[aria-label="创建并打开工作区"]').last().click({ timeout: 6000 }); // 提交创建
           const ws = await waitForNewWorkspaceRecord({ page, knownIds: knownWorkspaceIds, paseoArgs, execSafe, realTmpDir }); // 捕获新工作区
           trackCreatedWorkspace(ws); // 登记清理
-          const headSha = execSafe("git", ["rev-parse", "HEAD"], { cwd: ws.cwd || ws.directory }).trim(); // 读取新 worktree 初始 HEAD
+          const headSha = execSafe("git", ["rev-parse", "HEAD"], { cwd: oneRepoWorktree(ws, fixtures.singleSvc.realPath) }).trim(); // 基准覆写 HEAD 位于 1-repo 容器的唯一子仓。
           assert.equal(headSha, fixtures.singleSvc.baseCustomSha, `单仓基准分支起点 SHA 不符：${headSha} !== ${fixtures.singleSvc.baseCustomSha}`); // 强断言真实起点
           assert.notEqual(headSha, fixtures.singleSvc.mainSha, "验证起点确实不同于 main"); // 确认区别于 main
           evidence.observations.tc17SingleBase = { workspaceId: ws.workspaceId, headSha }; // 留存证据
@@ -1981,7 +1996,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           await vis(page, '[aria-label="创建并打开工作区"]').last().click({ timeout: 6000 }); // 提交检出
           const wsLocal = await waitForNewWorkspaceRecord({ page, knownIds: knownWorkspaceIds, paseoArgs, execSafe, realTmpDir }); // 捕获检出工作区
           trackCreatedWorkspace(wsLocal); // 登记清理
-          const localDir = wsLocal.cwd || wsLocal.directory; // 读取目录
+          const localDir = oneRepoWorktree(wsLocal, fixtures.singleSvc.realPath); // checkout-branch 的真实工作目录为容器子仓。
           const localBranch = execSafe("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: localDir }).trim(); // 读取检出分支名
           const localSha = execSafe("git", ["rev-parse", "HEAD"], { cwd: localDir }).trim(); // 读取检出提交哈希
           assert.equal(localBranch, "feat/local-only", `检出本地分支名应为 feat/local-only，实际：${localBranch}`); // 断言分支一致
@@ -2003,7 +2018,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
             await vis(page, '[aria-label="创建并打开工作区"]').last().click({ timeout: 6000 }); // 提交检出
             const wsRemote = await waitForNewWorkspaceRecord({ page, knownIds: knownWorkspaceIds, paseoArgs, execSafe, realTmpDir }); // 捕获工作区
             trackCreatedWorkspace(wsRemote); // 登记清理
-            const remoteSha = execSafe("git", ["rev-parse", "HEAD"], { cwd: wsRemote.cwd || wsRemote.directory }).trim(); // 读取真实 HEAD
+            const remoteSha = execSafe("git", ["rev-parse", "HEAD"], { cwd: oneRepoWorktree(wsRemote, fixtures.singleSvc.realPath) }).trim(); // TC17 远端检出的真实 HEAD 位于 1-repo 容器的唯一子仓。
             assert.equal(remoteSha, fixtures.singleSvc.remoteOnlySha, `检出远端分支 HEAD 不符：${remoteSha} !== ${fixtures.singleSvc.remoteOnlySha}`); // 断言真实起点
             evidence.observations.tc17CheckoutRemote = { workspaceId: wsRemote.workspaceId, remoteSha }; // 留存证据
           }); // 结束远端检出校验
@@ -2086,16 +2101,18 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           createdProjectIds.push(registeredNewProjectId); // 纳入清理删除清单
           evidence.uniqueTokens.push(registeredNewProjectId); // 加入 U4 泄露排查 token 集
           evidence.u4TmpHomeProjectCheck = tmpCheck; // 记录唯一落点证据
-          const actualWorkspaceProjectId = // Paseo 0.18.1 CLI 投影省略 projectId，改由隔离 DaemonClient / TMP_PASEO_HOME workspaces.json 读取真实归属（TC-MRW001-18/23）
-            ws.projectId || (await resolveWorkspaceProjectId({ daemonClient, tmpPaseoHome, workspaceId: ws.workspaceId })); // 解析真实 projectId
+          oneRepoWorktree(ws, fixtures.unregistered.newRepo.realPath); // TC18 要求新注册仓是聚合容器的唯一真实子仓，先验证仓根和工作树。
+          const { repos: [binding] } = JSON.parse(fs.readFileSync(path.join(ws.cwd || ws.directory, ".multi-repo.json"), "utf8")); // TC18 从容器 Meta v1 读取唯一仓库绑定以验证源项目归属。
+          const hostContainerProjectId = ws.projectId || (await resolveWorkspaceProjectId({ daemonClient, tmpPaseoHome, workspaceId: ws.workspaceId })); // TC18 保留宿主容器 ID 观测以区分真实宿主与源仓项目。
           assert.equal(
-            actualWorkspaceProjectId, // 实际工作区持久化 projectId
+            binding.projectId, // TC18 用唯一仓绑定的项目 ID 校验登记归属。
             registeredNewProjectId, // 期望归属刚注册的新项目 ID
-            `立即创建的工作区应归属新注册项目 ${registeredNewProjectId}，实际：${actualWorkspaceProjectId}`, // 归属不一致时输出真实值
+            `立即创建的容器子仓应绑定新注册项目 ${registeredNewProjectId}，实际：${binding.projectId}`, // TC18 失败时报告值便于核对实际仓库映射。
           ); // 断言归属一致
           evidence.observations.tc18 = {
             projectId: registeredNewProjectId, // 新注册项目 ID
-            workspaceProjectId: actualWorkspaceProjectId, // 实测工作区归属 projectId
+            workspaceProjectId: binding.projectId, // TC18 的实际源仓项目归属取持久化绑定。
+            hostContainerProjectId, // TC18 另记宿主容器项目 ID 便于和源仓归属对账。
             workspaceId: ws.workspaceId, // 新建工作区 ID
             rootRealPath: tmpCheck.rootRealPath, // 规范仓根路径
           }; // 留存证据
@@ -2133,6 +2150,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
             { label: "普通文件", value: fixtures.invalid.plainFile, expectedHint: /不是目录|文件夹/ }, // 普通文件
           ]; // 结束矩阵定义
           for (const item of invalidCases) { // 逐项粘贴定位并断言
+            await pathInput.clear(); // 改动原因：填充前显式清空路径框消除初始默认目录回填残留前缀（F3 TC-MRW001-19）；业务背景：防止 /Users/didi 与目标绝对路径拼接；影响范围：TC-MRW001-19
             await pathInput.fill(item.value); // 粘贴非法路径
             await locateBtn.click({ timeout: 5000 }); // 立即触发探测
             await page.waitForTimeout(550); // 等待探测回包渲染
@@ -2219,7 +2237,8 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
 
           // 断言回到 AttachRepoModal 且已自动选中（出现第 2 步别名/分支配置区）
           await visText(page, "2. 配置子仓别名与分支", { exact: false }).last().waitFor({ state: "visible", timeout: 7000 }); // 确认自动选中生效
-          await visText(page, "确认追加", { exact: true }).last().click({ timeout: 6000 }); // 提交追加子仓
+          await visText(page, "正在检查分支占用状态...", { exact: true }).last().waitFor({ state: "hidden", timeout: 10_000 }); // TC20 注册新仓后先等默认分支占用探测收口。
+          await visText(page, "确认追加", { exact: true }).last().locator('xpath=parent::*[not(@aria-disabled="true") and not(@disabled)]').click({ timeout: 10_000 }); // TC20 显式等待无按钮角色的 RN Web Pressable 可提交。
           await visText(page, "追加子仓库到工作区", { exact: false }).first().waitFor({ state: "hidden", timeout: 15_000 }); // 等待追加完成关闭
 
           // 通过真实 DaemonClient 插件 RPC 与真实 git worktree list 核验（list_multi_repo_workspaces 返回 { workspaceId, meta: { repos } }）
@@ -2383,14 +2402,20 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           await openMultiWorkspaceActionMenu(page, dupWorkspace.title); // 打开干净多仓操作菜单
           await visText(page, "安全归档工作区", { exact: false }).last().click({ timeout: 6000 }); // 打开 ArchiveConfirmModal
           await visText(page, "所有子仓均干净且无未推送提交", { exact: false }).last().waitFor({ state: "visible", timeout: 12_000 }); // 断言识别为完全安全
-          await visText(page, "确认归档", { exact: true }).last().click({ timeout: 6000 }); // 执行归档
-          await visText(page, "确认归档", { exact: true }).first().waitFor({ state: "hidden", timeout: 15_000 }); // 等待归档弹窗关闭
-          // 异步 cleanupArchivedMultiRepo 清理目录可能超过 800ms，改为最多 10s 轮询等待目录移除
-          const dupCleanupDeadline = Date.now() + 10_000; // 设定最多 10s 的异步清理等待上限
-          while (Date.now() < dupCleanupDeadline && fs.existsSync(dupWorkspace.rootDir)) { // 轮询直至干净聚合目录删除
-            await page.waitForTimeout(300); // 每 300ms 复检一次
-          } // 结束轮询等待
-          assert.equal(fs.existsSync(dupWorkspace.rootDir), false, "干净且已推送的多仓归档后聚合目录应被自动移除"); // 断言彻底清理
+          const allowArchiveWrite = report.runMrs001 !== true; // MRS QA 票禁止真实归档写入，独立 MRW 继续覆盖原有归档路径。
+          if (allowArchiveWrite) { // 只在非 MRS 回归使用工作区归档写接口。
+            await visText(page, "确认归档", { exact: true }).last().click({ timeout: 6000 }); // 执行归档
+            await visText(page, "确认归档", { exact: true }).first().waitFor({ state: "hidden", timeout: 15_000 }); // 等待归档弹窗关闭
+            // 异步 cleanupArchivedMultiRepo 清理目录可能超过 800ms，改为最多 10s 轮询等待目录移除
+            const dupCleanupDeadline = Date.now() + 10_000; // 设定最多 10s 的异步清理等待上限
+            while (Date.now() < dupCleanupDeadline && fs.existsSync(dupWorkspace.rootDir)) { // 轮询直至干净聚合目录删除
+              await page.waitForTimeout(300); // 每 300ms 复检一次
+            } // 结束轮询等待
+            assert.equal(fs.existsSync(dupWorkspace.rootDir), false, "干净且已推送的多仓归档后聚合目录应被自动移除"); // 断言彻底清理
+          } else { // MRS 回归仅采集真实可归档预检与取消效果。
+            await visText(page, "取消", { exact: true }).last().click({ timeout: 5000 }); // 关闭已验证的可归档弹窗。
+            assert.equal(fs.existsSync(dupWorkspace.rootDir), true); // 验证取消后隔离工作区仍存活。
+          } // 结束归档写入选择。
 
           // 路径 B：在 attachHostWorkspace 的 svc-a 写入一个未推送本地提交，验证归档弹窗拦截标记「保留现场」且原状态保留
           const svcADir = path.join(attachHostWorkspace.rootDir, "svc-a"); // 定位 svc-a worktree
@@ -2409,7 +2434,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           await page.waitForTimeout(400); // 等待关闭
           assert.equal(fs.existsSync(unpushedFile), true, "取消归档后未推送文件必须完整保留"); // 断言现场完好
           assert.equal(execSafe("git", ["rev-parse", "HEAD"], { cwd: svcADir }).trim(), unpushedSha, "取消归档后未推送提交 HEAD 必须保持不变"); // 断言提交未丢
-          evidence.observations.tc21Archive = { cleanArchivedRootRemoved: true, unpushedGuardedSha: unpushedSha }; // 留存证据
+          evidence.observations.tc21Archive = { cleanArchivedRootRemoved: allowArchiveWrite ? true : null, archiveWriteExcluded: !allowArchiveWrite, unpushedGuardedSha: unpushedSha }; // 留存证据
         }); // 结束归档双路径校验
 
         // 4) 核对一期 Case 1–5 基础回归状态（侧栏、Diff、主题与安全归档联检）
@@ -2421,7 +2446,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
             "case4_changesDiffAndTheme", // Case 4 Diff 实时推送与主题
             "case5_archiveSafetyAndCleanup", // Case 5 归档安全预检与清理
           ]; // 结束一期用例键列表
-          const failed = phase1Ids.filter((k) => report.cases[k]?.status !== "PASS"); // 筛选非 PASS 项
+          const failed = phase1Ids.filter((k) => report.cases[k]?.status !== "PASS" && !(k === "case5_archiveSafetyAndCleanup" && report.cases[k]?.archiveWriteExcluded === true && report.cases[k]?.preflightPassed === true)); // 筛选非 PASS 项
           assert.equal(failed.length, 0, `一期既有回归用例未全绿：${failed.join(", ")}`); // 断言一期不退化
         }); // 结束一期联检
       },

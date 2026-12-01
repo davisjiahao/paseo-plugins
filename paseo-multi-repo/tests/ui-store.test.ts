@@ -1305,5 +1305,233 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
       unsub(); // 清理订阅
     } // 结束 finally
   }); // 结束第 17 组单测（合并保留本地 lastSessionSelection 与 expandMultiWorkspace 回归）
+  // 改动原因：双向合并保留本地 lastSessionSelection 与 MRS-001 清理/对账单测并顺延编号；业务背景：避免单测编号冲突同时完整保留双侧用例；影响范围：tests/ui-store.test.ts
+  await t.test("18. TC-MRS001-03: cleanupDetachedRepoUiState 同步清理已删子仓折叠态、回退聚焦并清除该仓行级批注（保留兄弟仓与其他工作区并兼容降级态）", async () => { // 改动原因：新增 MRS-001 T3 局部 UI 状态清理单测；业务背景：覆盖 TC-MRS001-03 与 MRP2-001 批注清理衔接；影响范围：tests/ui-store.test.ts
+    store.resetUiStoreForTest(); // 重置 UI Store 至干净基线
+    const wsA = store.toHostScopedKey("host-1", "ws-multi-a"); // 构造目标工作区键
+    const wsB = store.toHostScopedKey("host-1", "ws-multi-b"); // 构造独立对照工作区键
+
+    // 1) 为目标工作区 A 准备折叠态、聚焦态及 api/web 两仓行级批注，并为工作区 B 准备同名 repo-api 键作隔离对照
+    store.toggleMultiRepo(`${wsA}:repo-api`); // 折叠目标仓 repo-api
+    store.toggleMultiRepo(`${wsA}:repo-web`); // 折叠兄弟仓 repo-web
+    store.toggleMultiRepo(`${wsB}:repo-api`); // 折叠对照工作区 B 的同名 repo-api
+    store.setFocusedRepo(wsA, "repo-api"); // 聚焦工作区 A 的待删仓 repo-api
+    store.setFocusedRepo(wsB, "repo-api"); // 聚焦工作区 B 的同名仓 repo-api
+
+    const cApiA1 = store.addReviewComment({ // 写入工作区 A 待删仓 repo-api 草稿批注
+      workspaceKey: wsA, // 目标工作区键
+      repoId: "repo-api", // 待删子仓 ID
+      repoAlias: "api", // 待删子仓别名
+      filePath: "src/app.txt", // 变更文件路径
+      scope: "unstaged", // 未暂存作用域
+      side: "new", // 新行侧
+      lineNumber: 3, // 行号
+      contextLines: ["+line3"], // 上下文
+      body: "待删仓批注 A1", // 批注正文
+    }); // 结束写入
+    const cWebA1 = store.addReviewComment({ // 写入工作区 A 兄弟仓 repo-web 草稿批注
+      workspaceKey: wsA, // 目标工作区键
+      repoId: "repo-web", // 兄弟仓 ID
+      repoAlias: "web", // 兄弟仓别名
+      filePath: "src/ui.tsx", // 变更文件路径
+      scope: "unstaged", // 未暂存作用域
+      side: "new", // 新行侧
+      lineNumber: 5, // 行号
+      contextLines: ["+ui"], // 上下文
+      body: "兄弟仓批注 W1", // 批注正文
+    }); // 结束写入
+    const cApiB1 = store.addReviewComment({ // 写入对照工作区 B 同名 repo-api 批注
+      workspaceKey: wsB, // 对照工作区键
+      repoId: "repo-api", // 同名仓 ID
+      repoAlias: "api", // 同名仓别名
+      filePath: "src/app.txt", // 同名文件路径
+      scope: "unstaged", // 未暂存作用域
+      side: "new", // 新行侧
+      lineNumber: 3, // 行号
+      contextLines: ["+other"], // 上下文
+      body: "其他工作区批注 B1", // 批注正文
+    }); // 结束写入
+    assert.equal(cApiA1.ok && cWebA1.ok && cApiB1.ok, true); // 确认三条批注均写入成功
+
+    // 2) 移除工作区 A 的 repo-api（剩余 repo-web）：应清 repo-api 折叠、焦点回退 repo-web、删 repo-api 批注且完整保留 repo-web 与 wsB
+    store.cleanupDetachedRepoUiState(wsA, "repo-api", ["repo-web"]); // 调用 T3 新增清理动作
+    const snapAfterFirst = store.getUiStoreSnapshot(); // 读取清理后快照
+    assert.equal(snapAfterFirst.collapsedMultiRepos[`${wsA}:repo-api`], undefined, "已删仓折叠键应移除"); // 验证折叠清理
+    assert.equal(snapAfterFirst.collapsedMultiRepos[`${wsA}:repo-web`], true, "兄弟仓折叠态应保留"); // 验证兄弟仓保留
+    assert.equal(snapAfterFirst.collapsedMultiRepos[`${wsB}:repo-api`], true, "其他工作区同名折叠键不得误伤"); // 验证跨工作区隔离
+    assert.equal(snapAfterFirst.focusedRepoByWorkspace[wsA], "repo-web", "聚焦应自动回退至首个剩余子仓"); // 验证焦点回退
+    assert.equal(snapAfterFirst.focusedRepoByWorkspace[wsB], "repo-api", "其他工作区聚焦不得受影响"); // 验证跨工作区聚焦隔离
+    const commentsWsA = store.getWorkspaceReviewComments(snapAfterFirst, wsA); // 读取工作区 A 剩余批注
+    assert.equal(commentsWsA.length, 1, "工作区 A 应仅剩兄弟仓 1 条批注"); // 验证批注数量
+    assert.equal(commentsWsA[0]?.repoId, "repo-web", "工作区 A 应保留兄弟仓批注"); // 验证保留目标
+    const commentsWsB = store.getWorkspaceReviewComments(snapAfterFirst, wsB); // 读取工作区 B 批注
+    assert.equal(commentsWsB.length, 1, "其他工作区 B 同名 repoId 批注不得被清理"); // 验证跨工作区批注隔离
+
+    // 3) 移除工作区 A 最后一个剩余仓 repo-web（无剩余仓）：删除 focusedRepoByWorkspace[wsA] 与 reviewCommentsByWorkspace[wsA] 空键
+    store.cleanupDetachedRepoUiState(wsA, "repo-web", []); // 无剩余仓清理
+    const snapAfterSecond = store.getUiStoreSnapshot(); // 读取快照
+    assert.equal(Object.prototype.hasOwnProperty.call(snapAfterSecond.focusedRepoByWorkspace, wsA), false, "无剩余仓时应删除聚焦键"); // 验证删除聚焦键
+    assert.equal(Object.prototype.hasOwnProperty.call(snapAfterSecond.reviewCommentsByWorkspace, wsA), false, "批注清空后应删除工作区批注空键"); // 验证删除批注空键
+    assert.equal(snapAfterSecond.collapsedMultiRepos[`${wsA}:repo-web`], undefined, "repo-web 折叠键应移除"); // 验证折叠键清理
+
+    // 4) 降级态兼容（衔接 MRP2-001 39f3610 pendingCommentChanges）：配额失败期间清理已删仓批注，收到外部 storage 事件后删除意图不回滚
+    const origSetItem = fakeWin.localStorage.setItem; // 保存原始 setItem
+    let failWrites = false; // 故障开关
+    const unsubscribe = store.subscribeUiStore(() => {}); // 挂载订阅激活 storage 监听
+    fakeWin.localStorage.setItem = (k: string, v: string) => { // 注入配额失败
+      if (k === store.UI_STORE_STORAGE_KEY && failWrites) { // 仅拦截目标存储键
+        const err = new Error("QuotaExceededError"); // 构造配额异常
+        err.name = "QuotaExceededError"; // 标准名称
+        throw err; // 抛出异常进入降级态
+      } // 结束故障注入
+      origSetItem(k, v); // 放行其余写入
+    }; // 结束包装
+    try { // 确保还原底层写入函数与监听
+      failWrites = true; // 打开写入故障开关
+      store.cleanupDetachedRepoUiState(wsB, "repo-api", []); // 在写入失败期间清理 wsB 的 repo-api
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, true, "写入失败应标记 storageDegraded=true"); // 验证降级标记
+      assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsB).length, 0, "内存态应已清除 wsB 的 repo-api 批注"); // 验证内存态已清
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 模拟跨标签页 storage 事件回放旧盘面（盘面仍含 B1）
+      assert.equal(
+        store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsB).length,
+        0,
+        "降级态下经 pendingCommentChanges 合并后，已删仓批注删除意图不得被旧盘面复活",
+      ); // 验证与 39f3610 pendingCommentChanges 100% 一致
+    } finally { // 清理测试替身
+      unsubscribe(); // 卸载监听
+      fakeWin.localStorage.setItem = origSetItem; // 还原 setItem
+    } // 结束 finally
+  }); // 结束 TC-MRS001-03 UI Store 单测
+
+  await t.test("19. MRS-001 F2 P1-06: reconcileWorkspaceReposUiState 清理跨端/Agent 移除的非聚焦子仓批注与折叠态且幂等隔离", () => { // 改动原因：新增 P1-06 跨端移除非聚焦子仓对账清理 TDD 单测（顺延编号 19）；业务背景：防止 MultiRepoChangesPanel 未打开且焦点仍在 A 时，移除 B 后残留 B 的批注与折叠键；影响范围：tests/ui-store.test.ts
+    store.resetUiStoreForTest(); // 重置 UI Store 至干净基线状态
+    const wsA = store.toHostScopedKey("host-1", "ws-reconcile-a"); // 构造目标多仓工作区键
+    const wsB = store.toHostScopedKey("host-1", "ws-reconcile-b"); // 构造独立对照工作区键
+
+    store.setFocusedRepo(wsA, "repo-a"); // 聚焦工作区 A 的子仓 A（保持 A 不被移除）
+    store.setFocusedRepo(wsB, "repo-b"); // 聚焦对照工作区 B 的同名子仓 B
+    store.toggleMultiRepo(`${wsA}:repo-a`); // 折叠工作区 A 的保留子仓 A
+    store.toggleMultiRepo(`${wsA}:repo-b`); // 折叠工作区 A 的待移除非聚焦子仓 B
+    store.toggleMultiRepo(`${wsB}:repo-b`); // 折叠对照工作区 B 的同名子仓 B
+
+    const commentA = store.addReviewComment({ // 给保留聚焦仓 A 添加批注
+      workspaceKey: wsA, // 目标工作区键
+      repoId: "repo-a", // 保留子仓 A
+      repoAlias: "svc-a", // 子仓 A 别名
+      filePath: "src/a.ts", // 变更文件路径
+      scope: "unstaged", // 未暂存作用域
+      side: "new", // 新行侧
+      lineNumber: 10, // 行号
+      contextLines: ["+keepA()"], // 上下文行
+      body: "保留仓 A 批注", // 批注正文
+    }); // 结束写入 A 批注
+    const commentB = store.addReviewComment({ // 给待移除的非聚焦仓 B 添加批注
+      workspaceKey: wsA, // 目标工作区键
+      repoId: "repo-b", // 待移除非聚焦子仓 B
+      repoAlias: "svc-b", // 子仓 B 别名
+      filePath: "src/b.ts", // 变更文件路径
+      scope: "unstaged", // 未暂存作用域
+      side: "new", // 新行侧
+      lineNumber: 20, // 行号
+      contextLines: ["+dropB()"], // 上下文行
+      body: "跨端移除仓 B 批注", // 批注正文
+    }); // 结束写入 B 批注
+    const commentOtherWs = store.addReviewComment({ // 给对照工作区 B 同名仓 B 添加批注
+      workspaceKey: wsB, // 对照工作区键
+      repoId: "repo-b", // 同名子仓 B
+      repoAlias: "svc-b", // 子仓 B 别名
+      filePath: "src/b.ts", // 变更文件路径
+      scope: "unstaged", // 未暂存作用域
+      side: "new", // 新行侧
+      lineNumber: 22, // 行号
+      contextLines: ["+otherWs()"], // 上下文行
+      body: "其他工作区 B 批注", // 批注正文
+    }); // 结束写入对照工作区批注
+    assert.equal(commentA.ok && commentB.ok && commentOtherWs.ok, true); // 确认三条批注均已写入
+
+    // 1) 空快照/未加载保护：activeRepoIds 为空数组时严禁误清任何状态
+    const emptyChanged = store.reconcileWorkspaceReposUiState(wsA, []); // 模拟尚未加载完的空成员清单
+    assert.equal(emptyChanged, false, "空 activeRepoIds 必须短路返回 false 不误清"); // 验证空快照短路
+    assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).length, 2, "空快照不得误清已有批注"); // 验证批注完好
+    assert.equal(store.getUiStoreSnapshot().collapsedMultiRepos[`${wsA}:repo-b`], true, "空快照不得误清折叠键"); // 验证折叠键完好
+
+    // 2) 模拟跨端/Agent 移除非聚焦子仓 B（Changes 面板未打开），权威清单刷新为 ["repo-a"]
+    let listenerCalls = 0; // 记录状态变更通知次数以验证幂等零重渲染
+    const unsub = store.subscribeUiStore(() => { // 订阅 UI Store 变化计数
+      listenerCalls += 1; // 递增通知计数
+    }); // 结束订阅
+    try { // 确保释放订阅并还原底层 storage
+      const changedFirst = store.reconcileWorkspaceReposUiState(wsA, ["repo-a"]); // 用权威非空清单 ["repo-a"] 对账清理
+      assert.equal(changedFirst, true, "存在失效子仓 B 批注与折叠键时应返回 true"); // 验证首次命中清理
+      assert.equal(listenerCalls, 1, "首次对账清理应仅触发 1 次原子状态通知"); // 验证单次原子更新
+
+      const snap1 = store.getUiStoreSnapshot(); // 读取对账后快照
+      assert.equal(snap1.collapsedMultiRepos[`${wsA}:repo-b`], undefined, "已移除非聚焦仓 B 的折叠键应彻底清除"); // 验证 B 折叠键已清
+      assert.equal(snap1.collapsedMultiRepos[`${wsA}:repo-a`], true, "保留仓 A 的折叠态不得误伤"); // 验证 A 折叠态保留
+      assert.equal(snap1.collapsedMultiRepos[`${wsB}:repo-b`], true, "其他工作区 B 同名折叠键不得误伤"); // 验证跨工作区隔离
+      assert.equal(snap1.focusedRepoByWorkspace[wsA], "repo-a", "保留仓 A 的焦点应原样维持"); // 验证 A 焦点保留
+      assert.equal(snap1.focusedRepoByWorkspace[wsB], "repo-b", "其他工作区 B 焦点不得误伤"); // 验证跨工作区焦点隔离
+
+      const wsAComments = store.getWorkspaceReviewComments(snap1, wsA); // 读取工作区 A 剩余批注
+      assert.equal(wsAComments.length, 1, "工作区 A 应仅剩保留仓 A 的 1 条批注"); // 验证 B 批注已清
+      assert.equal(wsAComments[0]?.repoId, "repo-a", "保留仓 A 批注应完好保留"); // 验证 A 批注保留
+      assert.equal(store.getWorkspaceReviewComments(snap1, wsB).length, 1, "其他工作区 B 批注零误伤"); // 验证跨工作区批注隔离
+
+      // 3) 重复对账幂等：无变更时不触发写盘与 listener 通知
+      const changedSecond = store.reconcileWorkspaceReposUiState(wsA, ["repo-a"]); // 重复以相同权威清单对账
+      assert.equal(changedSecond, false, "无失效键时重复对账应返回 false"); // 验证幂等返回
+      assert.equal(listenerCalls, 1, "幂等对账严禁触发额外 listener 通知或重渲染循环"); // 验证零额外通知
+
+      // 4) 焦点指向失效仓且工作区批注全部清空时：回退至首个剩余仓并删除工作区批注空键
+      store.setFocusedRepo(wsA, "repo-ghost"); // 模拟聚焦停留在已被移除的子仓
+      const changedThird = store.reconcileWorkspaceReposUiState(wsA, ["repo-c"]); // 仅剩新仓 repo-c（原 repo-a 批注也失效）
+      assert.equal(changedThird, true, "焦点与全部批注均失效时应执行清理"); // 验证命中清理
+      const snap3 = store.getUiStoreSnapshot(); // 读取清理后快照
+      assert.equal(snap3.focusedRepoByWorkspace[wsA], "repo-c", "失效焦点应回退至首个剩余仓 repo-c"); // 验证焦点回退
+      assert.equal(Object.prototype.hasOwnProperty.call(snap3.reviewCommentsByWorkspace, wsA), false, "批注清空后应删除 workspaceKey 键"); // 验证删除空键
+
+      // 5) storageDegraded 降级态兼容：保留有效仓草稿同时持久化清理已删仓批注删除意图
+      const origSetItem = fakeWin.localStorage.setItem; // 保存原始 setItem
+      let failWrites = false; // 控制写入失败故障开关
+      fakeWin.localStorage.setItem = (k: string, v: string) => { // 注入配额失败替身
+        if (k === store.UI_STORE_STORAGE_KEY && failWrites) { // 仅拦截 UI Store 存储键
+          const err = new Error("QuotaExceededError"); // 构造配额异常
+          err.name = "QuotaExceededError"; // 设置标准错误名
+          throw err; // 抛出异常进入降级态
+        } // 结束故障注入判断
+        origSetItem(k, v); // 放行其他键写入
+      }; // 结束 setItem 替身
+      try { // 确保还原 setItem
+        failWrites = true; // 开启写入失败模拟 storageDegraded
+        const draftKeep = store.addReviewComment({ // 降级期间给 wsB 的保留仓 repo-keep 写草稿
+          workspaceKey: wsB, // 工作区 B
+          repoId: "repo-keep", // 保留仓 ID
+          repoAlias: "keep", // 保留仓别名
+          filePath: "src/keep.ts", // 文件路径
+          scope: "unstaged", // 作用域
+          side: "new", // 新行侧
+          lineNumber: 8, // 行号
+          contextLines: ["+draftKeep()"], // 上下文
+          body: "降级态本地草稿", // 正文
+        }); // 结束草稿写入
+        assert.equal(draftKeep.ok, true); // 确认草稿写入内存成功
+        assert.equal(store.getUiStoreSnapshot().storageDegraded, true); // 确认已进入存储降级态
+
+        const changedDegraded = store.reconcileWorkspaceReposUiState(wsB, ["repo-keep"]); // 降级态对账移除 wsB 的 repo-b
+        assert.equal(changedDegraded, true, "降级态下仍应清理已移除仓 repo-b"); // 验证清理生效
+        fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 模拟跨标签页回放旧盘面（含已删 repo-b 且不含本地 draftKeep）
+        const mergedWsBComments = store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsB); // 读取合并后批注
+        assert.deepEqual(
+          mergedWsBComments.map((c) => c.repoId),
+          ["repo-keep"],
+          "降级态跨标签合并后必须保留本地有效草稿 repo-keep 且不复活已删仓 repo-b 批注",
+        ); // 验证降级合并零误伤
+      } finally { // 还原 setItem
+        fakeWin.localStorage.setItem = origSetItem; // 恢复底层 localStorage.setItem
+      } // 结束内层 finally
+    } finally { // 释放订阅
+      unsub(); // 注销 UI Store 监听
+    } // 结束外层 finally
+  }); // 结束 P1-06 对账清理单测
 
 });

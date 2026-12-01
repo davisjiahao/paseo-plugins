@@ -106,11 +106,12 @@ test("TC-MRW001-04: 新注册项目快照推送竞态时回退 workspaces.create
     "/repos/new-svc": { data: makeBranchList({ defaultBranch: "main" }), isLoading: false }, // 默认分支 main
   }; // 结束分支状态
 
-  const refCalls: Array<{ ref: { readonly id: string }; input: unknown }> = []; // 记录 projectRef.createWorkspace 调用
-  const directCalls: unknown[] = []; // 记录回退 workspaces.create 调用
+  const refCalls: Array<{ ref: { readonly id: string }; input: unknown }> = []; // 记录已废弃原生 projectRef.createWorkspace 调用（不应触发）
+  const directCalls: unknown[] = []; // 记录已废弃原生 workspaces.create 调用（不应触发）
+  const multiCalls: CreateWorkspaceInput[] = []; // 改动原因：记录单仓 branch-off 走 1-repo 容器创建 RPC 的真实入参；业务背景：MRS-001 统一单仓 Worktree 通过 createWorkspaceRpc 创建 1-repo 容器（TC-MRS001-15）；影响范围：TC-MRW001-04 回归测试
   const navCalls: Array<{ workspaceId: string; serverId: string }> = []; // 记录跳转工作区调用
 
-  // 2. 在 projectRefs 尚未包含 proj-new 时立即提交单仓 branch-off -> 自动回退 paseo.workspaces.create
+  // 2. 在 projectRefs 尚未包含 proj-new 时立即提交单仓 branch-off -> 直接走 createWorkspaceRpc 创建 1-repo 容器（不依赖 projectRef 同步）
   const fallbackRes = await executeCreateWorkspaceSubmission({ // 执行提交编排
     hostId: "host-local", // 当前主机 ID
     form: makeFormState({ selectedRepos }), // 仅勾选刚新增的 1 个仓，标题/slug/分支均自动
@@ -120,16 +121,20 @@ test("TC-MRW001-04: 新注册项目快照推送竞态时回退 workspaces.create
       openWorkspace: async () => { // local 模式入口，本场景不应触发
         throw new Error("unexpected openWorkspace"); // 误调用立即报错
       },
-      createSingleWorkspaceByRef: async (ref, input) => { // projectRef 路径，本场景不应触发
-        refCalls.push({ ref, input }); // 记录调用
+      createSingleWorkspaceByRef: async (ref, input) => { // 改动原因：单仓 branch-off 改为 1-repo 容器后不应触发原生 ref 创建；业务背景：TC-MRS001-15；影响范围：TC-MRW001-04
+        refCalls.push({ ref, input }); // 记录误调用
         return { id: "wks-by-ref" }; // 返回 ID
       },
-      createSingleWorkspaceDirect: async (input) => { // 回退 workspaces.create 路径
-        directCalls.push(input); // 记录完整入参
-        return { id: "wks-direct-new" }; // 返回新建工作区 ID
+      createSingleWorkspaceDirect: async (input) => { // 改动原因：单仓 branch-off 改为 1-repo 容器后不应触发原生 direct 创建；业务背景：TC-MRS001-15；影响范围：TC-MRW001-04
+        directCalls.push(input); // 记录误调用
+        return { id: "wks-direct-new" }; // 返回 ID
       },
-      createMultiWorkspace: async () => { // 多仓路径，本场景不应触发
-        throw new Error("unexpected createMultiWorkspace"); // 误调用立即报错
+      createMultiWorkspace: async (input) => { // 改动原因：1-repo 容器通过 createWorkspaceRpc 创建；业务背景：TC-MRS001-15；影响范围：TC-MRW001-04
+        multiCalls.push(input); // 记录完整 1-repo 容器入参
+        return { // 返回模拟 1-repo 容器创建结果
+          workspaceId: "wks-1repo-new", // 新工作区 ID
+          meta: { version: 1, kind: "multi-repo", slug: input.slug, rootDir: `/tmp/multi/${input.slug}`, repos: [], reviewedHashes: {}, serviceAuditLog: [] }, // 合法容器元数据
+        }; // 结束返回
       },
       navigateToWorkspace: (target) => { // 记录导航目标
         navCalls.push(target); // 记录跳转参数
@@ -138,24 +143,25 @@ test("TC-MRW001-04: 新注册项目快照推送竞态时回退 workspaces.create
   }); // 结束提交
 
   assert.equal(fallbackRes.ok, true); // 提交必须成功
-  assert.equal(refCalls.length, 0); // projectRef 尚未同步时不得强行调 ref 入口
-  assert.equal(directCalls.length, 1); // 精准回退调用一次 workspaces.create
-  assert.deepEqual(directCalls[0], { // 校验回退入参包含完整 cwd、projectId 与 refName
+  assert.equal(refCalls.length, 0); // 绝不触发原生 projectRef.createWorkspace
+  assert.equal(directCalls.length, 0); // 绝不触发原生 workspaces.create
+  assert.equal(multiCalls.length, 1); // 精准调用一次 createWorkspaceRpc 创建 1-repo 容器
+  assert.deepEqual(multiCalls[0], { // 改动原因：断言 1-repo 容器入参包含自动建议别名与默认标题/分支；业务背景：TC-MRS001-15；影响范围：TC-MRW001-04
     title: "new-svc", // 自动默认标题为仓库名
-    source: { // worktree 源
-      kind: "worktree", // worktree 类型
-      cwd: "/repos/new-svc", // 规范化仓根
-      projectId: "proj-new", // 服务端注册的 Project ID
-      action: "branch-off", // 默认新建分支模式
-      refName: "main", // 补齐宿主读取的 refName
-      baseBranch: "main", // 保留 baseBranch
-      branchName: "feat/ws-1130-a1b2", // 自动无冲突分支
-      worktreeSlug: "ws-1130-a1b2", // 自动 4 位后缀目录名
-    }, // 结束 source
+    slug: "ws-1130-a1b2", // 自动 4 位后缀目录名
+    repos: [ // 单子仓列表
+      {
+        projectId: "proj-new", // 服务端注册的 Project ID
+        repoRoot: "/repos/new-svc", // 规范化仓根
+        alias: "new-svc", // suggestUniqueAlias(basename(repoRoot) || displayName, [])
+        baseBranch: "main", // 基准分支
+        branch: "feat/ws-1130-a1b2", // 自动无冲突分支
+      },
+    ], // 结束子仓列表
   }); // 结束入参断言
-  assert.deepEqual(navCalls, [{ workspaceId: "wks-direct-new", serverId: "host-local" }]); // 成功跳转至 SDK 返回的工作区
+  assert.deepEqual(navCalls, [{ workspaceId: "wks-1repo-new", serverId: "host-local" }]); // 成功跳转至新建 1-repo 容器
 
-  // 3. 模拟随后 useProjects 快照推送到达包含 proj-new -> 列表去重唯一，再次提交优先走 projectRef.createWorkspace
+  // 3. 模拟随后 useProjects 快照推送到达包含 proj-new -> 列表去重唯一，再次提交仍稳定走 createWorkspaceRpc 创建 1-repo 容器
   assert.equal(filterPendingAddedProjects(localAdded, new Set(["proj-old", "proj-new"])).length, 0); // 推送到达后临时项自动消去，列表中仅唯一一条
   const mergedAfter = mergeAddedProjectSelection(
     [...snapshotBefore, { projectId: "proj-new", rootPath: "/repos/new-svc", displayName: "new-svc" }], // 快照已包含 proj-new
@@ -164,25 +170,29 @@ test("TC-MRW001-04: 新注册项目快照推送竞态时回退 workspaces.create
   assert.equal(mergedAfter.filter((p) => p.projectId === "proj-new").length, 1); // 严格唯一一条
 
   const syncedRef = { id: "proj-new", key: "host-local:proj-new" }; // 快照到达后的真实 ProjectRef
-  const byRefRes = await executeCreateWorkspaceSubmission({ // 再次提交验证优先走 projectRef 路径
+  const byRefRes = await executeCreateWorkspaceSubmission({ // 再次提交验证仍统一走 1-repo 容器创建
     hostId: "host-local", // 主机 ID
-    form: makeFormState({ selectedRepos }), // 沿用已勾选草稿（即使草稿内未缓存 ref，也能按 ID 从最新 projectRefs 命中）
+    form: makeFormState({ selectedRepos }), // 沿用已勾选草稿
     branchStates, // 分支状态
     deps: { // 注入最新快照已同步的替身
       findProjectRefById: (id) => (id === "proj-new" ? syncedRef : undefined), // 快照已命中 syncedRef
       openWorkspace: async () => {
         throw new Error("unexpected openWorkspace");
       },
-      createSingleWorkspaceByRef: async (ref, input) => { // 应命中官方 projectRef 创建入口
-        refCalls.push({ ref, input }); // 记录调用
-        return { id: "wks-by-ref-2" }; // 返回工作区 ID
+      createSingleWorkspaceByRef: async (ref, input) => { // 绝不应再走原生 ref 路径
+        refCalls.push({ ref, input }); // 记录误调用
+        return { id: "wks-by-ref-2" }; // 不应到达
       },
-      createSingleWorkspaceDirect: async (input) => { // 此时不应再走降级路径
-        directCalls.push(input); // 记录调用
+      createSingleWorkspaceDirect: async (input) => { // 绝不应再走原生 direct 路径
+        directCalls.push(input); // 记录误调用
         return { id: "unexpected" }; // 不应到达
       },
-      createMultiWorkspace: async () => {
-        throw new Error("unexpected createMultiWorkspace");
+      createMultiWorkspace: async (input) => { // 改动原因：快照同步后单仓 branch-off 仍统一走 createWorkspaceRpc；业务背景：TC-MRS001-15；影响范围：TC-MRW001-04
+        multiCalls.push(input); // 记录第二次容器创建
+        return { // 返回容器结果
+          workspaceId: "wks-1repo-2", // 工作区 ID
+          meta: { version: 1, kind: "multi-repo", slug: input.slug, rootDir: `/tmp/multi/${input.slug}`, repos: [], reviewedHashes: {}, serviceAuditLog: [] }, // 元数据
+        }; // 结束返回
       },
       navigateToWorkspace: (target) => {
         navCalls.push(target);
@@ -191,10 +201,10 @@ test("TC-MRW001-04: 新注册项目快照推送竞态时回退 workspaces.create
   }); // 结束提交
 
   assert.equal(byRefRes.ok, true); // 提交成功
-  assert.equal(refCalls.length, 1); // 精准调用一次 projectRef.createWorkspace
-  assert.equal(refCalls[0]?.ref, syncedRef); // 传入正确的 syncedRef
-  assert.equal(directCalls.length, 1); // 降级路径调用次数保持 1（未再触发）
-  assert.deepEqual(navCalls[1], { workspaceId: "wks-by-ref-2", serverId: "host-local" }); // 导航至新工作区
+  assert.equal(refCalls.length, 0); // 原生 ref 创建调用保持 0
+  assert.equal(directCalls.length, 0); // 原生 direct 创建调用保持 0
+  assert.equal(multiCalls.length, 2); // 两次提交均走 1-repo 容器 RPC
+  assert.deepEqual(navCalls[1], { workspaceId: "wks-1repo-2", serverId: "host-local" }); // 导航至新工作区
 }); // 结束 TC-MRW001-04 测试
 
 test("TC-MRW001-05: 单仓 local 模式在 listBranchesRpc 永久 pending 时立即打开本地目录并导航，零 worktree 创建调用", async () => { // 验证 TC-MRW001-05 零分支阻塞
@@ -329,6 +339,7 @@ test("TC-MRW001-01/15: 多仓自动命名遇目录 EEXIST/分支占用最多重�
             rootDir: `/tmp/multi-workspaces/${input.slug}`,
             repos: [],
             reviewedHashes: {},
+            serviceAuditLog: [], // 改动原因：适配 MRS-001 MultiRepoMetaSchema 新增 serviceAuditLog 字段；业务背景：多仓创建重试单测夹具需满足最新类型契约；影响范围：create-workspace-flow.test.ts 单元测试
           },
         }; // 结束成功回包
       },
@@ -609,6 +620,7 @@ test("TC-MRW001-24: 向导提交失败完整保留标题、选仓与高级配置
           rootDir: `/tmp/multi-workspaces/${input.slug}`,
           repos: [],
           reviewedHashes: {},
+          serviceAuditLog: [], // 改动原因：适配 MRS-001 MultiRepoMetaSchema 新增 serviceAuditLog 字段；业务背景：提交失败恢复单测夹具需满足最新类型契约；影响范围：create-workspace-flow.test.ts 单元测试
         },
       };
     },
@@ -695,24 +707,26 @@ test("TC-MRW001-17 回归：单仓 checkout-branch 检出远端分支剥离 <rem
     }, // 结束仓库条目
   }; // 结束分支状态表
 
-  const receivedPayloads: Array<{ readonly source: { readonly action: string; readonly refName?: string } }> = []; // 收集传给宿主的全部入参
-  const makeDeps = () => ({ // 构造最小替身依赖，利用上下文类型推导保持零多余导入
-    findProjectRefById: () => undefined, // 走 direct 回调便于断言
+  const receivedPayloads: CreateWorkspaceInput[] = []; // 改动原因：收集传给 createWorkspaceRpc 的 1-repo 容器入参；业务背景：MRS-001 单仓 checkout-branch 改为创建 1-repo 容器并拆解远端跟踪分支（TC-MRS001-15）；影响范围：TC-MRW001-17 回归测试
+  const makeDeps = () => ({ // 构造最小替身依赖，确保不触发原生单仓创建
+    findProjectRefById: () => undefined, // 占位
     openWorkspace: async () => ({ id: "unexpected" }), // 不应触发
-    createSingleWorkspaceByRef: async (_ref: unknown, input: { readonly source: { readonly action: string; readonly refName?: string } }) => { // 记录 ref 调用
-      receivedPayloads.push(input); // 保存入参
-      return { id: "wks-ref" }; // 返回模拟 ID
+    createSingleWorkspaceByRef: async () => { // 绝不应触发原生 ref 创建
+      throw new Error("unexpected single by ref"); // 阻断误调用
     }, // 结束 ref 回调
-    createSingleWorkspaceDirect: async (input: { readonly source: { readonly action: string; readonly refName?: string } }) => { // 记录 direct 调用
-      receivedPayloads.push(input); // 保存入参
-      return { id: "wks-direct" }; // 返回模拟 ID
+    createSingleWorkspaceDirect: async () => { // 绝不应触发原生 direct 创建
+      throw new Error("unexpected single direct"); // 阻断误调用
     }, // 结束 direct 回调
-    createMultiWorkspace: async () => { // 不应触发多仓
-      throw new Error("unexpected multi"); // 阻断误调用
-    }, // 结束多仓回调
+    createMultiWorkspace: async (input: CreateWorkspaceInput): Promise<CreateWorkspaceOutput> => { // 改动原因：收集 1-repo 容器创建请求；业务背景：TC-MRS001-15；影响范围：TC-MRW001-17
+      receivedPayloads.push(input); // 保存入参
+      return { // 返回容器结果
+        workspaceId: `wks-1repo-${receivedPayloads.length}`, // 模拟 ID
+        meta: { version: 1, kind: "multi-repo", slug: input.slug, rootDir: `/tmp/multi/${input.slug}`, repos: [], reviewedHashes: {}, serviceAuditLog: [] }, // 元数据
+      }; // 结束返回
+    }, // 结束容器创建回调
   }); // 结束依赖构造
 
-  // 1. 检出仅远端分支 origin/feat/remote-only -> refName 必须剥离 origin/ 为 feat/remote-only
+  // 1. 检出仅远端分支 origin/feat/remote-only -> 拆解为 baseBranch="origin/feat/remote-only" + branch="feat/remote-only"
   const remoteRes = await executeCreateWorkspaceSubmission({ // 执行远端检出提交
     hostId: "host-local", // 主机 ID
     form: makeFormState({ // 构造检出远端表单
@@ -724,10 +738,12 @@ test("TC-MRW001-17 回归：单仓 checkout-branch 检出远端分支剥离 <rem
     deps: makeDeps(), // 注入替身
   }); // 结束远端检出
   assert.equal(remoteRes.ok, true); // 提交成功
-  assert.equal(receivedPayloads[0]?.source.action, "checkout"); // 动作应为 checkout
-  assert.equal(receivedPayloads[0]?.source.refName, "feat/remote-only"); // 远端前缀 origin/ 必须剥离以匹配宿主 ensureLocalBranch
+  assert.equal(receivedPayloads[0]?.repos.length, 1); // 创建 1-repo 容器
+  assert.equal(receivedPayloads[0]?.repos[0]?.alias, "single-svc"); // 自动推导子仓别名
+  assert.equal(receivedPayloads[0]?.repos[0]?.baseBranch, "origin/feat/remote-only"); // 远端跟踪分支作为创建起点 baseBranch
+  assert.equal(receivedPayloads[0]?.repos[0]?.branch, "feat/remote-only"); // 本地短名经 resolveCheckoutBranchRefName 剥离 origin/
 
-  // 2. 检出带斜杠本地分支 feat/local-only -> refName 必须保持原样 feat/local-only，绝不误剥离 feat/
+  // 2. 检出带斜杠本地分支 feat/local-only -> baseBranch 回退默认分支 main，branch 保持原样 feat/local-only 绝不误剥离
   const localRes = await executeCreateWorkspaceSubmission({ // 执行本地检出提交
     hostId: "host-local", // 主机 ID
     form: makeFormState({ // 构造检出本地表单
@@ -739,8 +755,9 @@ test("TC-MRW001-17 回归：单仓 checkout-branch 检出远端分支剥离 <rem
     deps: makeDeps(), // 注入替身
   }); // 结束本地检出
   assert.equal(localRes.ok, true); // 提交成功
-  assert.equal(receivedPayloads[1]?.source.action, "checkout"); // 动作应为 checkout
-  assert.equal(receivedPayloads[1]?.source.refName, "feat/local-only"); // 本地分支带斜杠不得被误剥离
+  assert.equal(receivedPayloads[1]?.repos.length, 1); // 创建 1-repo 容器
+  assert.equal(receivedPayloads[1]?.repos[0]?.baseBranch, "main"); // 本地分支检出沿用仓库默认分支作为对比基准
+  assert.equal(receivedPayloads[1]?.repos[0]?.branch, "feat/local-only"); // 本地分支带斜杠不得被误剥离
 }); // 结束远端与本地检出回归测试
 
 test("P1-1 回归: ASCII 标题 Billing 与手填 slug 下点击一键避冲突后可提交且实际提交目标分支等于新分支", async () => { // 覆盖 CR P1-1 阻塞项
@@ -774,24 +791,25 @@ test("P1-1 回归: ASCII 标题 Billing 与手填 slug 下点击一键避冲突�
   assert.equal(revalidated.canSubmit, true); // 重算后必须允许提交
   assert.equal(revalidated.hasBranchConflict, false); // 分支冲突必须已解除
 
-  const submittedBranches: string[] = []; // 记录实际提交给宿主的目标分支
+  const submittedBranches: string[] = []; // 记录实际提交给 1-repo 容器的目标分支
   const submitRes = await executeCreateWorkspaceSubmission({ // 提交避冲突后的表单
     hostId: "host-local", // 主机 ID
     form: avoided.nextForm, // 传入新表单
     branchStates, // 分支状态
     deps: { // 注入替身记录提交分支
-      findProjectRefById: () => undefined, // 走 direct 便于断言
+      findProjectRefById: () => undefined, // 占位
       openWorkspace: async () => ({ id: "unused" }), // 不应触发
       createSingleWorkspaceByRef: async () => ({ id: "unused" }), // 不应触发
-      createSingleWorkspaceDirect: async (input) => { // 捕获实际提交目标分支
-        if ("branchName" in input.source && input.source.branchName) { // branch-off 分支名
-          submittedBranches.push(input.source.branchName); // 记录目标分支
+      createSingleWorkspaceDirect: async () => ({ id: "unused" }), // 不应触发
+      createMultiWorkspace: async (input) => { // 改动原因：捕获 1-repo 容器实际提交的目标分支；业务背景：MRS-001 单仓 branch-off 走 createWorkspaceRpc；影响范围：P1-1 回归测试
+        if (input.repos[0]?.branch) { // 提取单子仓目标分支
+          submittedBranches.push(input.repos[0].branch); // 记录目标分支
         } // 结束分支名捕获
-        return { id: "wks-p1-1" }; // 返回工作区 ID
-      }, // 结束 direct 回调
-      createMultiWorkspace: async () => { // 不应触发多仓
-        throw new Error("unexpected multi"); // 防御
-      }, // 结束多仓回调
+        return { // 返回容器结果
+          workspaceId: "wks-p1-1", // 工作区 ID
+          meta: { version: 1, kind: "multi-repo", slug: input.slug, rootDir: `/tmp/multi/${input.slug}`, repos: [], reviewedHashes: {}, serviceAuditLog: [] }, // 元数据
+        }; // 结束返回
+      }, // 结束容器创建回调
     }, // 结束依赖
   }); // 结束提交
   assert.equal(submitRes.ok, true); // 提交成功
@@ -905,26 +923,29 @@ test("P1-4 回归: 等待响应期间离开创建向导（isActive=false）时�
   assert.equal(resLocal.ok, true); // 工作区打开本身不撤销
   assert.equal(navCalls1.length, 0); // 已离开页面严禁触发导航
 
-  // 2. 路径 2（single-worktree）：延迟 create 期间离开 -> 导航 0 次；未离开 -> 导航 1 次
+  // 2. 路径 2（single-worktree 1-repo 容器）：延迟 createMultiWorkspace 期间离开 -> 导航 0 次
   let active2 = true; // 存活标志
-  let resolveSingle!: (v: { readonly id: string }) => void; // 延迟句柄
+  let resolveSingle!: (v: CreateWorkspaceOutput) => void; // 改动原因：适配单仓 branch-off 走 createMultiWorkspace 返回 CreateWorkspaceOutput；业务背景：TC-MRS001-15；影响范围：P1-4 回归测试
   const navCalls2: Array<{ workspaceId: string; serverId: string }> = []; // 导航记录
-  const pendingSingle = executeCreateWorkspaceSubmission({ // 发起单仓 worktree 提交
+  const pendingSingle = executeCreateWorkspaceSubmission({ // 发起单仓 1-repo 容器提交
     hostId: "host-local", // 主机 ID
     form: makeFormState({ selectedRepos: [singleRepo], singleIsolationMode: "branch-off" }), // branch-off 表单
     branchStates, // 分支就绪
     deps: { // 注入延迟替身
-      findProjectRefById: () => undefined, // 走 direct
+      findProjectRefById: () => undefined, // 占位
       openWorkspace: async () => ({ id: "unused" }), // 占位
       createSingleWorkspaceByRef: async () => ({ id: "unused" }), // 占位
-      createSingleWorkspaceDirect: () => new Promise((r) => { resolveSingle = r; }), // 挂起等待
-      createMultiWorkspace: async () => { throw new Error("unused"); }, // 占位
+      createSingleWorkspaceDirect: async () => ({ id: "unused" }), // 占位
+      createMultiWorkspace: () => new Promise((r) => { resolveSingle = r; }), // 挂起等待 1-repo 容器响应
       navigateToWorkspace: (t) => navCalls2.push(t), // 记录导航
       isActive: () => active2, // 存活守卫
     }, // 结束依赖
   }); // 结束发起
   active2 = false; // 离开向导
-  resolveSingle({ id: "wks-late-single" }); // 迟到响应
+  resolveSingle({ // 迟到响应抵达
+    workspaceId: "wks-late-single",
+    meta: { version: 1, kind: "multi-repo", slug: "ws-1130-a1b2", rootDir: "/tmp/ws-one", repos: [], reviewedHashes: {}, serviceAuditLog: [] },
+  }); // 结束响应
   assert.equal((await pendingSingle).ok, true); // 成功返回
   assert.equal(navCalls2.length, 0); // 导航次数必须为 0
 
@@ -949,7 +970,8 @@ test("P1-4 回归: 等待响应期间离开创建向导（isActive=false）时�
   active3 = false; // 离开向导
   resolveMulti({ // 迟到响应抵达
     workspaceId: "wks-late-multi",
-    meta: { version: 1, kind: "multi-repo", slug: "ws-1130-a1b2", rootDir: "/tmp/ws", repos: [], reviewedHashes: {} },
+    // 改动原因：适配 MRS-001 MultiRepoMetaSchema 新增 serviceAuditLog 字段；业务背景：迟到响应不跳转单测夹具需满足最新类型契约；影响范围：create-workspace-flow.test.ts 单元测试
+    meta: { version: 1, kind: "multi-repo", slug: "ws-1130-a1b2", rootDir: "/tmp/ws", repos: [], reviewedHashes: {}, serviceAuditLog: [] },
   }); // 结束响应
   assert.equal((await pendingMulti).ok, true); // 创建本身不撤销
   assert.equal(navCalls3.length, 0); // 已离开时严禁跳转
@@ -1013,3 +1035,117 @@ test("TC-MRW001-13 回归: resolveInitialSetIdParam 兼容 params.setId 与 URL 
   }); // 结束三次判定
   assert.equal(thirdAttempt, null); // 同一 setId 绝不重复强制覆盖用户取消
 }); // 结束 TC-MRW001-13 URL 参数与延迟同步回归测试
+
+test("TC-MRS001-15: 单仓 branch-off/checkout-branch 走 1-repo 容器、远端 origin/feat-x 拆解、保留名别名避让与 local 原生对照", async () => { // 改动原因：新增 MRS-001 1-repo 容器向导端到端单测；业务背景：验证 1-repo 创建契约、远端分支拆解及单仓 local 对照不变；影响范围：create-workspace-model.ts 与 repo-utils.ts
+  const reservedNameRepo = makeRepoDraft({ // 构造目录名撞受管根文件 AGENTS.md 的单仓草稿
+    projectId: "proj-agents", // 项目 ID
+    repoRoot: "/repos/AGENTS.md", // 目录末级名命中保留文件名 AGENTS.md
+    displayName: "AGENTS.md", // 展示名
+  }); // 结束草稿
+  const normalRepo = makeRepoDraft({ // 构造普通单仓草稿
+    projectId: "proj-order", // 项目 ID
+    repoRoot: "/repos/order-center", // 普通目录名
+    displayName: "Order Center", // 展示名
+  }); // 结束草稿
+  const branchStates: Record<string, BranchQueryEntry> = { // 构造两仓分支快照
+    "/repos/AGENTS.md": { // 保留名仓分支
+      isLoading: false,
+      data: makeBranchList({ defaultBranch: "main", localBranches: ["main"], remoteBranches: ["origin/main"] }),
+    },
+    "/repos/order-center": { // 普通仓分支（含远端跟踪分支 origin/feat-x）
+      isLoading: false,
+      data: makeBranchList({
+        defaultBranch: "main",
+        localBranches: ["main", "feat/local-a"],
+        remoteBranches: ["origin/main", "origin/feat-x"],
+        occupiedByWorktrees: { main: "/repos/order-center" },
+      }),
+    },
+  }; // 结束分支状态表
+
+  const multiCalls: CreateWorkspaceInput[] = []; // 收集 1-repo 容器创建入参
+  const openCalls: string[] = []; // 收集 local 原生直开入参
+  const baseDeps = { // 共享测试依赖（不提供旧单仓原生回调以验证完全解耦）
+    openWorkspace: async (cwd: string) => { // 记录 local 打开路径
+      openCalls.push(cwd); // 登记打开路径
+      return { id: "wks-local-native" }; // 返回原生工作区 ID
+    },
+    createMultiWorkspace: async (input: CreateWorkspaceInput): Promise<CreateWorkspaceOutput> => { // 记录容器创建入参
+      multiCalls.push(input); // 登记入参
+      return { // 返回模拟容器
+        workspaceId: `wks-container-${multiCalls.length}`, // 唯一 ID
+        meta: { version: 1, kind: "multi-repo", slug: input.slug, rootDir: `/tmp/multi/${input.slug}`, repos: [], reviewedHashes: {}, serviceAuditLog: [] }, // 元数据
+      }; // 结束返回
+    },
+    navigateToWorkspace: () => {}, // 改动原因：提供导航回调防止容器创建成功后回退 openWorkspace(rootDir) 干扰 local 对照断言；业务背景：TC-MRS001-15；影响范围：create-workspace-flow.test.ts
+  }; // 结束共享依赖
+
+  // 1) 单仓 branch-off：目录名为 AGENTS.md 时经 suggestUniqueAlias 自动避让为 agents.md-2 并走 createWorkspaceRpc
+  const branchOffRes = await executeCreateWorkspaceSubmission({ // 执行单仓新建分支提交
+    hostId: "host-local", // 主机 ID
+    form: makeFormState({ // 构造单仓 branch-off 表单
+      selectedRepos: [reservedNameRepo], // 仅 1 仓
+      singleIsolationMode: "branch-off", // 新建分支模式
+    }), // 结束表单
+    branchStates, // 分支状态
+    deps: baseDeps, // 注入依赖
+  }); // 结束提交
+  assert.equal(branchOffRes.ok, true); // 创建必须成功
+  assert.equal(branchOffRes.kind, "single-worktree"); // 保持 single-worktree 路径标识
+  assert.equal(multiCalls.length, 1); // 走 createWorkspaceRpc
+  assert.equal(multiCalls[0]?.repos.length, 1); // 严格 1-repo 容器
+  assert.equal(multiCalls[0]?.repos[0]?.alias, "agents.md-2"); // 避让保留根文件名 AGENTS.md
+  assert.equal(multiCalls[0]?.repos[0]?.baseBranch, "main"); // 基准分支 main
+  assert.equal(multiCalls[0]?.repos[0]?.branch, "feat/ws-1130-a1b2"); // 自动新分支
+
+  // 2) 单仓 checkout-branch 选中远端跟踪分支 origin/feat-x -> 拆解为 baseBranch="origin/feat-x" + branch="feat-x"
+  const remoteCheckoutRes = await executeCreateWorkspaceSubmission({ // 执行远端分支检出提交
+    hostId: "host-local", // 主机 ID
+    form: makeFormState({ // 构造单仓检出表单
+      selectedRepos: [normalRepo], // 仅 1 仓
+      singleIsolationMode: "checkout-branch", // 检出已有分支模式
+      checkoutBranch: "origin/feat-x", // 远端跟踪分支（不在 localBranches 中）
+    }), // 结束表单
+    branchStates, // 分支状态
+    deps: baseDeps, // 注入依赖
+  }); // 结束提交
+  assert.equal(remoteCheckoutRes.ok, true); // 提交成功
+  assert.equal(multiCalls.length, 2); // 第二次调用 createWorkspaceRpc
+  assert.deepEqual(multiCalls[1]?.repos, [ // 校验 1-repo 远端分支拆解结构
+    {
+      projectId: "proj-order", // 原项目 ID
+      repoRoot: "/repos/order-center", // 原仓根
+      alias: "order-center", // 优先取 basename(repoRoot) 生成合法别名
+      baseBranch: "origin/feat-x", // 保留远端跟踪分支作为起点
+      branch: "feat-x", // 本地短名由 resolveCheckoutBranchRefName 拆解
+    },
+  ]); // 结束拆解断言
+
+  // 3) 单仓 checkout-branch 手动清空 slug 时表单校验阻断（createWorkspaceRpc 强依赖合法 slug）
+  const invalidSlugValidation = validateCreateWorkspaceForm( // 校验空 slug
+    makeFormState({
+      selectedRepos: [normalRepo],
+      singleIsolationMode: "checkout-branch",
+      checkoutBranch: "origin/feat-x",
+      slugEdited: true,
+      slug: "   ",
+    }),
+    branchStates,
+  ); // 结束校验
+  assert.equal(invalidSlugValidation.canSubmit, false); // 空 slug 必须拦截
+
+  // 4) 单仓 local 对照：仍直接走 openWorkspace 原生单仓，不触发 createWorkspaceRpc
+  const localRes = await executeCreateWorkspaceSubmission({ // 执行本地直开提交
+    hostId: "host-local", // 主机 ID
+    form: makeFormState({ // 构造 local 表单
+      selectedRepos: [normalRepo], // 仅 1 仓
+      singleIsolationMode: "local", // 直接打开本地目录
+    }), // 结束表单
+    branchStates: {}, // 无需分支查询
+    deps: baseDeps, // 注入依赖
+  }); // 结束提交
+  assert.equal(localRes.ok, true); // 直开成功
+  assert.equal(localRes.kind, "single-local"); // 保持 single-local 标识
+  assert.deepEqual(openCalls, ["/repos/order-center"]); // 精准走 openWorkspace
+  assert.equal(multiCalls.length, 2); // 未额外调用 createWorkspaceRpc
+}); // 结束 TC-MRS001-15 测试

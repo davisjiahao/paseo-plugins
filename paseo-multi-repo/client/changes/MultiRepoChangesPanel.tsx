@@ -56,12 +56,13 @@ import {
 } from "../sidebar/sidebar-model";
 import {
   addReviewComment, // 改动原因：接入新增行级 Review 批注动作；业务背景：REQ-MRP2001-07；影响范围：DiffViewer 回调
+  cleanupDetachedRepoUiState, // 改动原因：引入移除子仓局部状态原子清理动作（MRS-001 切片 5）；业务背景：跨端或 Agent 移除聚焦仓时同步回退焦点并清理残留批注与折叠态；影响范围：MultiRepoChangesBody
   clearSentReviewComments, // 改动原因：接入清空已发批注动作；业务背景：允许用户清理已派修记录释放 200 条额度；影响范围：顶栏清理入口
-  countDraftReviewComments, // 改动原因：接入待发草稿计数函数；业务背景：驱动顶栏 Fix comments (N) 按钮徽标与禁用态；影响范围：宽/窄屏顶栏
   deleteReviewComment, // 改动原因：接入单条批注删除动作；业务背景：DiffViewer 批注卡片删除按钮；影响范围：DiffViewer 回调
   getFileReviewComments, // 改动原因：按 repoId/filePath/scope/commitSha 读取当前文件批注；业务背景：向 DiffViewer 透传行级批注；影响范围：MultiRepoChangesBody
   getWorkspaceReviewComments, // 改动原因：读取工作区全量批注列表；业务背景：驱动 FixCommentsModal 与已发计数；影响范围：MultiRepoChangesBody
   markReviewCommentsSent, // 改动原因：单仓投递成功后标记对应批注为 sent 并记录真实 Agent ID；业务背景：FixCommentsModal 回调；影响范围：MultiRepoChangesBody
+  reconcileWorkspaceReposUiState, // 改动原因：MRS-001 F2 P1-06 引入权威成员清单对账清理动作；业务背景：覆盖跨端/Agent 移除非聚焦子仓时同步清理该仓批注与折叠键；影响范围：MultiRepoChangesBody
   reopenReviewComment, // 改动原因：接入已发批注重开为草稿动作；业务背景：DiffViewer 已发批注卡片重开按钮；影响范围：DiffViewer 回调
   setDiffViewMode,
   setDiffWrapLines,
@@ -70,9 +71,10 @@ import {
   useUiStore,
 } from "../store/ui-store";
 import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 合并保留本地未提交：非 Web 端挂载设备级 UI Store 持久化同步桥（Web 端返回 null 零开销）
-import { BranchPicker } from "../wizard/BranchPicker"; // 合并保留 Phase 2（MRP2-001）：复用公共可搜索分支选择器用于切 Base 弹窗
-import { BatchCommitModal } from "./BatchCommitModal"; // 合并保留 Phase 2（MRP2-001）：接入跨仓批量提交弹窗（REQ-MRP2001-04）
-import { ConfirmDiscardModal, type DiscardTarget } from "./ConfirmDiscardModal"; // 合并保留 Phase 2（MRP2-001）：接入安全二次确认 Discard 弹窗（REQ-MRP2001-02）
+import { BranchPicker } from "../wizard/BranchPicker"; // 改动原因：复用公共可搜索分支选择器；业务背景：REQ-MRP2001-05 切换对比基准分支；影响范围：切 Base 弹窗
+import { reconcileChangesPanelReposState } from "../wizard/detach-repo-model"; // 改动原因：引入 Diff 面板子仓移除状态回退纯函数（MRS-001 切片 5）；业务背景：移除聚焦子仓后回退过滤/焦点并清空失效选区与弹窗；影响范围：MultiRepoChangesBody
+import { BatchCommitModal } from "./BatchCommitModal"; // 改动原因：接入跨仓批量提交弹窗；业务背景：REQ-MRP2001-04；影响范围：MultiRepoChangesBody
+import { ConfirmDiscardModal, type DiscardTarget } from "./ConfirmDiscardModal"; // 改动原因：接入安全二次确认 Discard 弹窗；业务背景：REQ-MRP2001-02；影响范围：文件/Hunk Discard
 import {
   DiffViewer,
   type DiffAddReviewCommentPayload, // 合并保留 Phase 2（MRP2-001）：引入新增行级批注回调载荷类型
@@ -1142,6 +1144,49 @@ function MultiRepoChangesBody({
     }
   }, [focusedRepoId]);
 
+  // 改动原因：MRS-001 切片 5 加固——当工作区成员缩减（侧栏移除、跨端或 Agent 卸载子仓）时自动回退焦点/过滤并清理失效选区与 Phase 2 弹窗；
+  // 业务背景：防止已移除子仓在 filterRepoId、focusedRepoByWorkspace、selection、discardTarget、baseBranchRepo 中残留引发报错或幽灵选区；
+  // 影响范围：MultiRepoChangesBody。
+  useEffect(() => {
+    const remainingRepoIds = meta.repos.map((repo) => repo.id); // 提取当前仍有效的全部子仓 ID
+    const reconciled = reconcileChangesPanelReposState({ // 复用纯函数判定所有维度失效状态
+      remainingRepoIds, // 剩余子仓 ID 列表
+      focusedRepoId, // 全局持久化聚焦子仓
+      filterRepoId, // 面板局部过滤子仓
+      selectionRepoId: selection?.repoId ?? null, // 当前选区所属子仓
+      discardTargetRepoId: discardTarget?.repoId ?? null, // 当前 Discard 弹窗所属子仓
+      baseBranchRepoId: baseBranchRepo?.id ?? null, // 当前切 Base 弹窗所属子仓
+    }); // 结束对齐计算
+    if (remainingRepoIds.length > 0) { // 改动原因：MRS-001 F2 P1-06 用权威非空成员清单对账清理本工作区全部已移除子仓（含非聚焦兄弟仓）的批注、折叠键与失效焦点；业务背景：补齐原先仅焦点失效才清理的缺口，且幂等无变更时不触发多余重渲染；影响范围：MultiRepoChangesBody
+      reconcileWorkspaceReposUiState(workspaceKey, remainingRepoIds); // 一次性原子对账清理所有已不在权威清单中的子仓残留状态
+    } else if (reconciled.focusedRepoStale && focusedRepoId) { // 兜底空清单且原聚焦失效场景，仅精准清理原聚焦子仓
+      cleanupDetachedRepoUiState(workspaceKey, focusedRepoId, remainingRepoIds); // 清理原聚焦仓残留键
+    } // 结束权威成员对账清理
+    if (reconciled.filterRepoStale) { // 局部过滤条指向已移除子仓时立即回退首剩余仓或 null
+      setFilterRepoId(reconciled.nextFilterRepoId); // 同步刷新面板过滤态
+    } // 结束过滤回退
+    if (reconciled.shouldClearSelection) { // 选区指向已移除子仓时立即清零并关闭窄屏预览防幽灵 Diff
+      setSelection(null); // 清空失效选区
+      setNarrowPreviewOpen(false); // 关闭窄屏失效预览
+    } // 结束选区清理
+    if (reconciled.shouldClearDiscardTarget) { // Discard 确认弹窗指向已移除子仓时自动关闭
+      setDiscardTarget(null); // 清空失效目标
+      setDiscardError(null); // 清空报错
+    } // 结束 Discard 弹窗清理
+    if (reconciled.shouldClearBaseBranchRepo) { // 切 Base 弹窗指向已移除子仓时自动关闭
+      setBaseBranchRepo(null); // 清空失效目标仓
+      setBaseBranchError(null); // 清空报错
+    } // 结束切 Base 弹窗清理
+  }, [
+    baseBranchRepo?.id,
+    discardTarget?.repoId,
+    filterRepoId,
+    focusedRepoId,
+    meta.repos,
+    selection?.repoId,
+    workspaceKey,
+  ]); // 监听成员列表与所有按仓局部态变化
+
   const summaryQueryKey = useMemo( // 改动原因：复用 buildSummaryQueryKey 统一摘要查询键；业务背景：与 computeCacheInvalidationKeys 精确对齐；影响范围：summaryQuery 与订阅回写
     () => [...buildSummaryQueryKey(host.id, workspaceId)], // 生成 [multiRepo, summary, hostId, workspaceId]
     [host.id, workspaceId], // 依赖 host 与工作区 ID
@@ -1255,21 +1300,31 @@ function MultiRepoChangesBody({
     [repoChangesList], // 依赖全量子仓变更
   ); // 结束可批量提交仓计数
 
-  // 自动定位初始选中文件，并在当前聚焦/列表更新时保持选中合法
+  // 自动定位初始选中文件，并在当前聚焦/列表更新时保持选中合法（MRS-001 切片 5 加固：跳过已移除的过期焦点/过滤仓）
   useEffect(() => {
-    const valid = isSelectionPresentInRepos(selection, repoChangesList);
+    const safePreferredRepoId = // 仅采信仍存在于当前工作区成员列表中的聚焦或过滤仓，否则回退首剩余仓
+      (focusedRepoId && repoMetaMap.has(focusedRepoId) ? focusedRepoId : null) ?? // 优先有效聚焦仓
+      (filterRepoId && repoMetaMap.has(filterRepoId) ? filterRepoId : null) ?? // 其次有效过滤仓
+      meta.repos[0]?.id ?? // 回退首个剩余子仓
+      null; // 无剩余仓为 null
+    const valid =
+      Boolean(selection && repoMetaMap.has(selection.repoId)) && // 改动原因：显式校验选区所属子仓仍在最新 meta.repos 中；业务背景：防移除子仓瞬态帧残留幽灵选区；影响范围：selection 校准
+      isSelectionPresentInRepos(selection, repoChangesList);
     if (!valid) {
-      const next = pickInitialSelection(visibleRepos, focusedRepoId ?? filterRepoId);
+      const next = pickInitialSelection(visibleRepos, safePreferredRepoId);
       setSelection(next);
+      if (!next) { // 若无任何可选文件则同步收起窄屏预览避免空壳残留
+        setNarrowPreviewOpen(false);
+      }
       return;
     }
-    if (filterRepoId && selection && selection.repoId !== filterRepoId) {
+    if (filterRepoId && repoMetaMap.has(filterRepoId) && selection && selection.repoId !== filterRepoId) {
       const nextInFiltered = pickInitialSelection(visibleRepos, filterRepoId);
       if (nextInFiltered) {
         setSelection(nextInFiltered);
       }
     }
-  }, [filterRepoId, focusedRepoId, repoChangesList, selection, visibleRepos]);
+  }, [filterRepoId, focusedRepoId, meta.repos, repoChangesList, repoMetaMap, selection, visibleRepos]);
 
   // 切换文件后重置 maxLines 为默认 1500 行
   const selectionKey = selection
@@ -1298,7 +1353,7 @@ function MultiRepoChangesBody({
       selectedRepoFingerprint,
       maxLines,
     ] as const,
-    enabled: Boolean(selection),
+    enabled: Boolean(selection && repoMetaMap.has(selection.repoId)), // 改动原因：选区所属子仓已移除时立即禁用 getFileDiff 查询（MRS-001 切片 5）；业务背景：避免过渡帧对已移除子仓发起注定失败的 RPC；影响范围：fileDiffQuery
     queryFn: () => {
       if (!selection) {
         throw new Error("未选择文件");
@@ -1517,6 +1572,12 @@ function MultiRepoChangesBody({
 
   const handleConfirmDiscard = useCallback( // 改动原因：用户二次确认后执行文件或 Hunk Discard；业务背景：AC-MRP2001-03；影响范围：ConfirmDiscardModal
     async (target: DiscardTarget) => {
+      if (!repoMetaMap.has(target.repoId)) { // 改动原因：确认瞬间目标子仓已被移除时安全关闭弹窗不抛错（MRS-001 切片 5）；业务背景：防并发卸载导致无效 RPC；影响范围：handleConfirmDiscard
+        setDiscardTarget(null); // 关闭失效弹窗
+        setDiscardError(null); // 清空报错
+        toast.show("目标子仓已从工作区移除，操作已取消", { variant: "info" }); // 友好提示
+        return; // 安全短路
+      } // 结束移除守卫
       setDiscardSubmitting(true); // 锁定确认按钮防重复提交
       setDiscardError(null); // 清空旧错误
       try {
@@ -1549,12 +1610,12 @@ function MultiRepoChangesBody({
         setDiscardSubmitting(false); // 释放提交态
       } // 结束 try/finally
     },
-    [runGitAction, workspaceId], // 依赖执行器与工作区 ID
+    [repoMetaMap, runGitAction, toast, workspaceId], // 依赖成员表、执行器、通知与工作区 ID
   ); // 结束 handleConfirmDiscard
 
   const handleHunkAction = useCallback( // 改动原因：承接 DiffViewer 派发的 Hunk 级 Stage/Unstage/Discard 回调；业务背景：REQ-MRP2001-01/02；影响范围：DiffViewer
     (payload: DiffHunkActionPayload) => {
-      if (!selection) return; // 无选中文件时防御返回
+      if (!selection || !repoMetaMap.has(selection.repoId)) return; // 改动原因：选区所属子仓已移除时安全短路不抛错（MRS-001 切片 5）；业务背景：避免过期 DiffViewer 回调触发失效写操作；影响范围：handleHunkAction
       if (payload.action === "discardHunk") { // Discard Hunk 必须走二次确认弹窗
         const repoAlias = repoMetaMap.get(selection.repoId)?.alias ?? selection.repoId; // 解析子仓别名
         handleRequestDiscard({ // 构造 Hunk 级确认目标
@@ -1582,6 +1643,7 @@ function MultiRepoChangesBody({
 
   const handleRepoCommit = useCallback( // 改动原因：承接 RepoCommitBox 单仓 Commit/Amend/Commit&Push 回调；业务背景：REQ-MRP2001-03；影响范围：RepoCommitBox
     (repoId: string, params: { readonly message: string; readonly amend: boolean; readonly push: boolean }) => {
+      if (!repoMetaMap.has(repoId)) return; // 改动原因：子仓已移除时忽略残留 RepoCommitBox 提交回调（MRS-001 切片 5）；业务背景：防卸载过渡帧提交框报错；影响范围：handleRepoCommit
       void runGitAction({
         action: "commit", // 单仓提交动作
         workspaceId, // 工作区 ID
@@ -1591,14 +1653,15 @@ function MultiRepoChangesBody({
         push: params.push, // 是否提交后顺带 Push
       }); // 执行单仓提交
     },
-    [runGitAction, workspaceId], // 依赖执行器与工作区 ID
+    [repoMetaMap, runGitAction, workspaceId], // 依赖成员表、执行器与工作区 ID
   ); // 结束 handleRepoCommit
 
   const handleRepoPush = useCallback( // 改动原因：承接 RepoCommitBox 独立 Push 与半成功恢复「仅重试 Push」；业务背景：AC-MRP2001-05；影响范围：RepoCommitBox
     (repoId: string) => {
+      if (!repoMetaMap.has(repoId)) return; // 改动原因：子仓已移除时忽略残留推送回调（MRS-001 切片 5）；业务背景：防卸载过渡帧报错；影响范围：handleRepoPush
       void runGitAction({ action: "push", workspaceId, repoId }); // 仅执行独立 Push，绝不重复 commit
     },
-    [runGitAction, workspaceId], // 依赖执行器与工作区 ID
+    [repoMetaMap, runGitAction, workspaceId], // 依赖成员表、执行器与工作区 ID
   ); // 结束 handleRepoPush
 
   const handleDismissRepoFeedback = useCallback((repoId: string) => { // 改动原因：关闭单仓提交反馈条；业务背景：交互清理；影响范围：RepoCommitBox
@@ -1677,7 +1740,11 @@ function MultiRepoChangesBody({
   }, [baseBranchSubmitting]); // 结束 handleCloseBaseBranchPicker
 
   const handleConfirmBaseBranch = useCallback(async () => { // 改动原因：确认切换子仓对比基准分支并即时回写与刷新；业务背景：CONTRACT-MRP2001-03 / AC-MRP2001-07；影响范围：Base 分支弹窗
-    if (!baseBranchRepo) return; // 防御空目标仓
+    if (!baseBranchRepo || !repoMetaMap.has(baseBranchRepo.id)) { // 改动原因：确认切 Base 瞬间目标子仓已移除时安全关闭弹窗（MRS-001 切片 5）；业务背景：防对已移除子仓调用 setBaseBranchRpc；影响范围：handleConfirmBaseBranch
+      setBaseBranchRepo(null); // 关闭失效弹窗
+      setBaseBranchError(null); // 清空报错
+      return; // 安全短路
+    } // 结束移除守卫
     const nextBase = baseBranchDraft.trim(); // 规范化分支名
     if (!nextBase) { // 拒绝空分支名
       setBaseBranchError("请选择有效的对比基准分支"); // 提示用户选择
@@ -1707,7 +1774,7 @@ function MultiRepoChangesBody({
     } finally {
       setBaseBranchSubmitting(false); // 释放提交态
     } // 结束 try/finally
-  }, [baseBranchDraft, baseBranchRepo, invalidateForAction, setBaseBranch, toast, updateMetaDetailCache, workspaceId]); // 依赖弹窗状态与 RPC
+  }, [baseBranchDraft, baseBranchRepo, invalidateForAction, repoMetaMap, setBaseBranch, toast, updateMetaDetailCache, workspaceId]); // 依赖弹窗状态、成员表与 RPC
 
   const handleRefreshAll = useCallback(() => {
     void summaryQuery.refetch();
@@ -1747,67 +1814,68 @@ function MultiRepoChangesBody({
   const isWideMode = panelWidth >= WIDE_LAYOUT_BREAKPOINT;
   const isAnyRepoFetching = repoQueries.some((q) => q.isFetching) || summaryQuery.isFetching;
 
-  const selectedRepoMeta = selection ? repoMetaMap.get(selection.repoId) : undefined;
+  const activeSelection = selection && repoMetaMap.has(selection.repoId) ? selection : null; // 改动原因：渲染期实时屏蔽已移除子仓的瞬态选区（MRS-001 切片 5）；业务背景：防止 useEffect 生效前出现幽灵选区或批注越界；影响范围：MultiRepoChangesBody Diff 头与行级批注
+  const selectedRepoMeta = activeSelection ? repoMetaMap.get(activeSelection.repoId) : undefined;
   const selectedRepoColor = selectedRepoMeta
     ? worktreeColor(selectedRepoMeta.worktreePath || selectedRepoMeta.id, palette)
     : theme.colors.accent;
-  const selectedRepoChanges = selection ? repoChangesById.get(selection.repoId) : undefined; // 改动原因：读取当前选中文件所属子仓快照；业务背景：解析 Diff 头部文件已阅状态；影响范围：宽/窄 Diff 头
-  const selectedCanToggleReview = Boolean(selection && canToggleFileReview(selection.scope)); // 改动原因：判定当前选中文件作用域是否允许切换已阅；业务背景：历史 Commit 禁用；影响范围：宽/窄 Diff 头
+  const selectedRepoChanges = activeSelection ? repoChangesById.get(activeSelection.repoId) : undefined; // 改动原因：读取当前有效选中文件所属子仓快照；业务背景：解析 Diff 头部文件已阅状态；影响范围：宽/窄 Diff 头
+  const selectedCanToggleReview = Boolean(activeSelection && canToggleFileReview(activeSelection.scope)); // 改动原因：判定当前有效选中文件作用域是否允许切换已阅；业务背景：历史 Commit 与已删仓禁用；影响范围：宽/窄 Diff 头
   const selectedReviewStatus: FileReviewStatus = useMemo(() => { // 改动原因：计算当前打开 Diff 文件的三态已阅状态；业务背景：Diff 头已阅按钮实时联动；影响范围：宽/窄 Diff 头
-    if (!selection || !selectedCanToggleReview) return "unreviewed"; // 未选中或历史提交回退默认态
+    if (!activeSelection || !selectedCanToggleReview) return "unreviewed"; // 未选中、已删仓或历史提交回退默认态
     return resolveFileReviewStatus({ // 复用纯函数判定三态
-      repoId: selection.repoId, // 选中文件所属子仓 ID
-      filePath: selection.path, // 选中文件路径
+      repoId: activeSelection.repoId, // 选中文件所属子仓 ID
+      filePath: activeSelection.path, // 选中文件路径
       reviewedHashes: meta.reviewedHashes, // 持久化已阅映射
       worktreeHashes: selectedRepoChanges?.worktreeHashes, // 服务端最新组合指纹
     }); // 结束计算
-  }, [meta.reviewedHashes, selectedCanToggleReview, selectedRepoChanges?.worktreeHashes, selection]); // 依赖选中项与指纹
+  }, [activeSelection, meta.reviewedHashes, selectedCanToggleReview, selectedRepoChanges?.worktreeHashes]); // 依赖有效选中项与指纹
   const selectedReviewBusy = Boolean( // 改动原因：判定当前选中文件已阅请求忙碌态；业务背景：防重复点击；影响范围：宽/窄 Diff 头
-    selection && busyReviewKeys[toReviewedFileKey(selection.repoId, selection.path)], // 查单文件锁表
+    activeSelection && busyReviewKeys[toReviewedFileKey(activeSelection.repoId, activeSelection.path)], // 查单文件锁表
   ); // 结束忙碌态判定
-  const selectedRepoBusy = Boolean(selection && busyRepoIds[selection.repoId]); // 改动原因：判定当前打开 Diff 所属子仓是否忙碌；业务背景：禁用 DiffViewer Hunk 写按钮防连点；影响范围：宽/窄 DiffViewer
+  const selectedRepoBusy = Boolean(activeSelection && busyRepoIds[activeSelection.repoId]); // 改动原因：判定当前打开 Diff 所属子仓是否忙碌；业务背景：禁用 DiffViewer Hunk 写按钮防连点；影响范围：宽/窄 DiffViewer
 
-  // 改动原因：接入当前工作区行级 Review 批注状态与 CRUD 回调；业务背景：REQ-MRP2001-07 / REQ-MRP2001-08；影响范围：顶栏按钮、DiffViewer 与 FixCommentsModal
-  const workspaceReviewComments = useMemo( // 读取当前工作区全部行级批注（按 workspaceKey 隔离）
-    () => getWorkspaceReviewComments(uiState, workspaceKey),
-    [uiState, workspaceKey],
+  // 改动原因：接入当前工作区行级 Review 批注状态与 CRUD 回调，并过滤已移除子仓的残留批注（MRS-001 切片 5）；业务背景：REQ-MRP2001-07 / REQ-MRP2001-08；影响范围：顶栏按钮、DiffViewer 与 FixCommentsModal
+  const workspaceReviewComments = useMemo( // 读取当前工作区仍存在成员仓的有效行级批注（排除已删子仓防幽灵计数与错投）
+    () => getWorkspaceReviewComments(uiState, workspaceKey).filter((item) => repoMetaMap.has(item.repoId)),
+    [repoMetaMap, uiState, workspaceKey],
   );
-  const draftReviewCommentsCount = useMemo( // 统计当前工作区待发 draft 批注数量
-    () => countDraftReviewComments(uiState, workspaceKey),
-    [uiState, workspaceKey],
+  const draftReviewCommentsCount = useMemo( // 仅统计当前有效成员仓的待发 draft 批注数量
+    () => workspaceReviewComments.filter((item) => item.status === "draft").length,
+    [workspaceReviewComments],
   );
   const sentReviewCommentsCount = workspaceReviewComments.length - draftReviewCommentsCount; // 统计当前工作区已发 sent 批注数量
 
-  const selectedFileReviewComments = useMemo(() => { // 提取当前选中文件+作用域对应的行级批注列表透传给 DiffViewer
-    if (!selection) return []; // 未选中文件返回空列表
+  const selectedFileReviewComments = useMemo(() => { // 提取当前有效选中文件+作用域对应的行级批注列表透传给 DiffViewer
+    if (!activeSelection) return []; // 未选中文件或目标子仓已移除返回空列表
     return getFileReviewComments( // 改动原因：按位置参数签名调用 getFileReviewComments 精确匹配当前文件与作用域；业务背景：对齐 ui-store.ts L639 导出签名；影响范围：MultiRepoChangesBody
       uiState, // 当前 UI Store 快照
       workspaceKey, // 工作区隔离键
-      selection.repoId, // 当前子仓 ID
-      selection.path, // 当前相对路径
-      selection.scope, // 当前 Diff 作用域
-      selection.commitSha ?? null, // 历史提交 SHA（若适用）
+      activeSelection.repoId, // 当前有效子仓 ID
+      activeSelection.path, // 当前相对路径
+      activeSelection.scope, // 当前 Diff 作用域
+      activeSelection.commitSha ?? null, // 历史提交 SHA（若适用）
     );
-  }, [selection, uiState, workspaceKey]);
+  }, [activeSelection, uiState, workspaceKey]);
 
   const handleAddReviewComment = useCallback( // 在 DiffViewer 行内保存新批注（失败返回结构化错误，由 DiffViewer 保留原文）
     (payload: DiffAddReviewCommentPayload) => {
-      if (!selection) { // 防御未选中文件
+      if (!activeSelection || !selectedRepoMeta) { // 改动原因：目标子仓已移除或无有效选区时返回结构化错误绝不抛错（MRS-001 切片 5）；业务背景：防止向已移除子仓写入孤立批注；影响范围：handleAddReviewComment
         return {
           ok: false,
           code: "INVALID_INPUT" as const,
-          error: "当前未选中有效变更文件",
+          error: "目标子仓已移除或当前未选中有效变更文件",
           persisted: false,
           storageDegraded: uiState.storageDegraded,
         };
       }
       const res = addReviewComment({ // 写入 ui-store 并经 web.ts writeLocalJson 落盘
         workspaceKey, // 工作区键
-        repoId: selection.repoId, // 子仓 ID
-        repoAlias: selectedRepoMeta?.alias ?? selection.repoId, // 子仓别名
-        filePath: selection.path, // 文件路径
-        scope: selection.scope, // Diff 作用域
-        commitSha: selection.commitSha ?? undefined, // 来源提交 SHA
+        repoId: activeSelection.repoId, // 子仓 ID
+        repoAlias: selectedRepoMeta.alias, // 子仓别名
+        filePath: activeSelection.path, // 文件路径
+        scope: activeSelection.scope, // Diff 作用域
+        commitSha: activeSelection.commitSha ?? undefined, // 来源提交 SHA
         side: payload.side, // 锚点侧
         lineNumber: payload.lineNumber, // 1-based 行号
         contextLines: payload.contextLines, // 前后最多 3 行代码上下文
@@ -1818,7 +1886,7 @@ function MultiRepoChangesBody({
       }
       return res; // 回传结构化结果给 DiffViewer
     },
-    [selectedRepoMeta?.alias, selection, toast, uiState.storageDegraded, workspaceKey],
+    [activeSelection, selectedRepoMeta, toast, uiState.storageDegraded, workspaceKey],
   );
 
   const handleUpdateReviewComment = useCallback( // 保存单条批注行内编辑

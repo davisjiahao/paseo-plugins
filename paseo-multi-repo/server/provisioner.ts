@@ -2,12 +2,14 @@ import crypto from "node:crypto";
 import fsSync from "node:fs"; // 改动原因：引入流式读取能力 createReadStream（DEC-MRA001-05 / P1-06）；业务背景：对受管 AGENTS.md v2 执行 1 MiB 有界流式 SHA-256 校验，超限立即销毁流防 OOM；影响范围：isUnmodifiedManagedAgentsMdFile / cleanupArchivedMultiRepo
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { PaseoWorkspaceCreateOptions } from "@getpaseo/client";
+import type { PaseoWorkspaceAgentCreateOptions, PaseoWorkspaceCreateOptions } from "@getpaseo/client"; // 改动原因：引入真实 PaseoWorkspaceAgentCreateOptions 对齐 SDK 0.18.1 建会话签名（P0-03）；业务背景：消除 handoff 与 provisioner 间手写任意 Record 漂移；影响范围：server/provisioner.ts
 import type { PluginHookWorkspace } from "@getpaseo/plugin/server";
 import {
+  type ActiveBlockingAgent, // 改动原因：引入 MRS-001 活跃阻断会话类型；业务背景：供 inspectActiveRepoResources 与 preDetachCheck 使用；影响范围：server/provisioner.ts
+  type ActiveBlockingTerminal, // 改动原因：引入 MRS-001 活跃阻断终端类型；业务背景：供 inspectActiveRepoResources 与 preDetachCheck 使用；影响范围：server/provisioner.ts
   AttachRepoInputSchema,
-  type AttachRepoInput,
   type AttachRepoOutput,
+  type AttachRepoRawInput, // 改动原因：引入原始 attach 入参类型兼容省略可选字段；业务背景：CONTRACT-MRS001-02；影响范围：server/provisioner.ts
   type BranchList,
   CreateRepoSpecSchema,
   type CreateRepoSpec,
@@ -15,28 +17,54 @@ import {
   type CreateWorkspaceInput,
   type CreateWorkspaceOutput,
   DetachRepoInputSchema,
-  type DetachRepoInput,
   type DetachRepoOutput,
+  type DetachRepoRawInput, // 改动原因：引入原始 detach 入参类型兼容省略 default 字段；业务背景：CONTRACT-MRS001-04；影响范围：server/provisioner.ts
   ListMultiRepoWorkspacesInputSchema,
   type ListMultiRepoWorkspacesInput,
   type ListMultiRepoWorkspacesOutput,
+  MAX_SERVICE_AUDIT_LOG_ENTRIES, // 改动原因：引入审计日志上限常量 50；业务背景：CONTRACT-MRS001-01 滚动截断；影响范围：server/provisioner.ts
   type MultiRepoMeta,
   MultiRepoMetaSchema,
   type MultiRepoSettings,
   type MultiRepoWorkspaceItem,
   type PreArchiveCheck,
+  type PreDetachCheckInput, // 改动原因：引入移除前安全预检入参类型；业务背景：CONTRACT-MRS001-03；影响范围：server/provisioner.ts
+  PreDetachCheckInputSchema, // 改动原因：引入移除前安全预检入参校验 Schema；业务背景：CONTRACT-MRS001-03；影响范围：server/provisioner.ts
+  type PreDetachCheckOutput, // 改动原因：引入移除前安全预检出参类型；业务背景：CONTRACT-MRS001-03；影响范围：server/provisioner.ts
+  type PreUpgradeCheckInput, // 改动原因：引入 MRS-001 单仓升级预检入参类型；业务背景：CONTRACT-MRS001-07；影响范围：server/provisioner.ts
+  PreUpgradeCheckInputSchema, // 改动原因：引入 MRS-001 单仓升级预检入参校验 Schema；业务背景：CONTRACT-MRS001-07；影响范围：server/provisioner.ts
+  type PreUpgradeCheckOutput, // 改动原因：引入 MRS-001 单仓升级预检出参类型；业务背景：CONTRACT-MRS001-07；影响范围：server/provisioner.ts
   type RepoArchiveCheckItem,
   type RepoBinding,
   type RequirementContext, // 改动原因：引入 MRA-001 需求上下文类型（CONTRACT-MRA001-06）；业务背景：供多仓元数据与受管 AGENTS.md v2 持久化脱敏需求上下文；影响范围：server/provisioner.ts
   RequirementContextSchema, // 引入需求上下文 Zod Schema 执行写前校验
+  type RetryUpgradeHandoffInput, // 改动原因：引入 MRS-001 升级 Handoff 幂等重试入参类型；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
+  RetryUpgradeHandoffInputSchema, // 改动原因：引入 MRS-001 升级 Handoff 幂等重试入参 Schema；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
+  type RetryUpgradeHandoffOutput, // 改动原因：引入 MRS-001 升级 Handoff 幂等重试出参类型；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
+  SafeAliasSchema, // 改动原因：引入安全别名 Schema 校验推导出的默认源仓别名；业务背景：TC-MRS001-17/18 单仓升级；影响范围：server/provisioner.ts
+  SafeBranchNameSchema, // 改动原因：引入安全分支名 Schema 校验建议分支名；业务背景：CONTRACT-MRS001-07；影响范围：server/provisioner.ts
+  SafeSlugSchema, // 改动原因：引入安全 slug Schema 校验默认推导 slug；业务背景：CONTRACT-MRS001-07；影响范围：server/provisioner.ts
+  type ServiceAuditEntry, // 改动原因：引入服务变更审计条目类型；业务背景：CONTRACT-MRS001-01；影响范围：server/provisioner.ts
   type SetBaseBranchInput, // 改动原因：引入 Phase 2 切换对比基准入参类型；业务背景：供 setBaseBranch 校验入参；影响范围：server/provisioner.ts
   SetBaseBranchInputSchema, // 引入切换对比基准入参 Zod Schema
   type SetBaseBranchOutput, // 引入切换对比基准出参类型
   type SetFileReviewedInput, // 改动原因：引入 Phase 2 文件已阅标记入参类型；业务背景：供 setFileReviewed 校验入参；影响范围：server/provisioner.ts
   SetFileReviewedInputSchema, // 引入文件已阅标记入参 Zod Schema
   type SetFileReviewedOutput, // 引入文件已阅标记出参类型
+  type TerminalCheckStatus, // 改动原因：引入终端能力检查状态枚举类型；业务背景：DEC-MRS001-01；影响范围：server/provisioner.ts
+  type UpgradeCandidateAgent, // 改动原因：引入源单仓候选活跃会话类型；业务背景：CONTRACT-MRS001-07；影响范围：server/provisioner.ts
+  type UpgradeHandoffResult, // 改动原因：引入单仓升级 Handoff 结果类型；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
+  UpgradeToMultiRepoInputSchema, // 改动原因：引入单仓升级提交入参校验 Schema；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
+  type UpgradeToMultiRepoOutput, // 改动原因：引入单仓升级提交出参类型；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
+  type UpgradeToMultiRepoRawInput, // 改动原因：引入单仓升级提交原始入参类型（兼容省略默认字段）；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
+  type UpgradedFromHandoff, // 改动原因：引入持久化升级 Handoff 状态类型；业务背景：CONTRACT-MRS001-01；影响范围：server/provisioner.ts
   isSafePathSegment,
 } from "../shared/schema";
+import { // 改动原因：引入自包含跨工作区 Handoff 桥接能力（零 context-handoff/ 依赖）；业务背景：TC-MRS001-17/19/21；影响范围：server/provisioner.ts
+  executeUpgradeHandoff, // 跨工作区 Handoff 状态机主入口
+  redactSecrets, // 敏感凭据脱敏辅助函数
+  type HandoffBridgeTimelinePage, // 时间线分页响应类型
+} from "./handoff-bridge"; // 指向新建自包含 handoff-bridge 模块
 import { computeSingleWorktreeHash, isManagedGitlinkPath } from "./git-actions"; // 改动原因：引入单文件流式组合指纹计算与受管 gitlink (160000) 校验；业务背景：P1-08 支撑 setFileReviewed 仅对受管子模块放行目录计算指纹；影响范围：server/provisioner.ts
 import { // 改动原因：引入 git-engine 严格基准分支解析、状态解析与叶子路径安全校验；业务背景：供 setBaseBranch 与 setFileReviewed 复用统一安全与解析规则；影响范围：server/provisioner.ts
   parsePorcelainStatusDetailedZ, // 解析工作区三态变更集合
@@ -338,16 +366,80 @@ export interface ProvisionerWorkspaceHandle {
   readonly id: string;
   readonly directory: string | null;
   readonly metadata: Record<string, unknown> | null;
-  refresh?(options?: { requestId?: string }): Promise<{ workspaceDirectory?: string | null; directory?: string | null; metadata?: Record<string, unknown> | null } | null>; // 改动原因：补充 Paseo 0.18.1 真实快照字段 workspaceDirectory 并保留 directory 兼容；业务背景：P1-01-R3 写前归属校验需严格读取本次刷新快照的有效目录，禁止回退缓存 handle.directory；影响范围：readWorkspaceMultiRepoMeta / verifyWorkspaceOwnership
+  refresh?(options?: { requestId?: string }): Promise<{ // 改动原因：扩展 refresh 快照补充 projectKind/projectId/name/title；业务背景：CONTRACT-MRS001-07 权威单仓升级预检与提交复验；影响范围：ProvisionerWorkspaceHandle
+    workspaceDirectory?: string | null; // Paseo 0.18.1 真实目录字段
+    directory?: string | null; // 兼容目录字段
+    projectKind?: string | null; // 项目类型（如 git / non_git / directory）
+    projectId?: string | null; // 所属项目 ID
+    name?: string | null; // 可选工作区名称
+    title?: string | null; // 可选工作区展示标题
+    metadata?: Record<string, unknown> | null; // 工作区最新元数据
+  } | null>; // 结束 refresh 签名扩展
   setMetadata(patch: Record<string, unknown>): Promise<void>;
   /** 改动原因：新增可选宿主归档补偿方法签名（DEC-MRA001-06 / P1-05）；业务背景：`workspaces.create` 成功后若 `setMetadata` 抛错，须同步触发宿主 `archive()` 补偿防止孤儿工作区；影响范围：createMultiRepoWorkspace 与 T3 ai-provisioner.ts。 */
   archive?(): Promise<void>; // 可选句柄级归档方法
+  readonly agents?: { // 改动原因：扩展工作区句柄可选 agents.create 能力并对齐真实 SDK 参数类型（P0-03）；业务背景：供 T4 跨工作区 Handoff 在新多仓创建目标 Lead 会话；影响范围：ProvisionerWorkspaceHandle
+    create?(options: PaseoWorkspaceAgentCreateOptions & { cwd?: string }): Promise<{ readonly id: string }>; // 幂等创建目标会话接口
+  }; // 结束 agents 子接口扩展
 }
 
 export interface ProvisionerWorkspaceListEntry {
   readonly id: string;
   readonly metadata?: Record<string, unknown> | null;
 }
+
+/**
+ * 改动原因：新增 Paseo agents / terminals / projects 最小可选 API 契约并严格对齐 `@getpaseo/protocol` 0.18.1 真实形状（P0-01 / P0-02）。
+ * 业务背景：真实 `agents.list()` 返回 `{ agent, project }` 目录行，真实 `projects.list()` 返回 `{ requestId, projects }` 与 `projectId/projectDisplayName/projectRootPath/projectKind`。
+ * 影响范围：server/provisioner.ts、server/agent-bridge.ts。
+ */
+export interface ProvisionerAgentListEntry { // 定义宿主 AgentSnapshotPayload 最小会话字段子集
+  readonly id: string; // 会话唯一 ID
+  readonly workspaceId?: string | null; // 所属工作区 ID
+  readonly status?: string | null; // 会话运行状态（running/initializing/idle 等）
+  readonly activeTurn?: unknown; // 活跃回合标记（idle 但非空时仍视为活跃）
+  readonly title?: string | null; // 会话展示标题
+  readonly cwd?: string | null; // 会话工作目录
+  readonly archivedAt?: string | null; // 归档时间戳（非空表示已归档）
+  readonly background?: boolean | null; // 后台会话标记
+  readonly internal?: boolean | null; // 内部会话标记
+  readonly parentAgentId?: string | null; // 父会话 ID
+  readonly updatedAt?: string | null; // 最近更新时间
+  readonly provider?: string | null; // 提供方标识
+  readonly model?: string | null; // 模型标识
+  readonly runtimeInfo?: { readonly model?: string | null } | null; // 改动原因：补充 SDK 0.18.1 runtimeInfo.model 字段（P0-03）；业务背景：兼容源会话快照模型读取；影响范围：ProvisionerAgentListEntry
+  readonly currentModeId?: string | null; // 改动原因：补充源会话权限模式字段；业务背景：T4 Handoff 继承源会话模式；影响范围：ProvisionerAgentListEntry
+  readonly thinkingOptionId?: string | null; // 改动原因：补充源会话思考强度字段；业务背景：T4 Handoff 继承并按需降级思考强度；影响范围：ProvisionerAgentListEntry
+  readonly effectiveThinkingOptionId?: string | null; // 改动原因：补充源会话实际生效思考强度兜底字段；业务背景：T4 Handoff 兼容 SDK 生效值；影响范围：ProvisionerAgentListEntry
+  readonly options?: Record<string, unknown> | null; // 改动原因：补充提供方扩展选项字段；业务背景：T4 Handoff 透传源会话扩展配置；影响范围：ProvisionerAgentListEntry
+  readonly labels?: Record<string, unknown> | null; // 会话标签映射
+  readonly metadata?: Record<string, unknown> | null; // 会话元数据映射
+} // 结束 ProvisionerAgentListEntry 定义
+
+export interface ProvisionerAgentDirectoryEntry { // 改动原因：定义 `@getpaseo/protocol` 0.18.1 真实 `AgentDirectoryResponseEntrySchema` 目录行 `{ agent, project }`（P0-01）；业务背景：防止消费外层字段导致 workspaceId/id 全为 undefined；影响范围：inspectActiveRepoResources、collectUpgradeCandidateAgents
+  readonly agent: ProvisionerAgentListEntry; // 真实会话快照对象
+  readonly project?: { // 真实项目落位元数据（可选读取）
+    readonly projectKey?: string | null; // 项目键
+    readonly cwd?: string | null; // 项目目录
+  } | null; // 允许为空
+} // 结束 ProvisionerAgentDirectoryEntry 定义
+
+export interface ProvisionerTerminalListEntry { // 定义宿主 terminals.list 返回的最小终端字段子集
+  readonly id: string; // 终端 ID
+  readonly name?: string | null; // 终端名称
+  readonly cwd?: string | null; // 终端启动工作目录
+} // 结束 ProvisionerTerminalListEntry 定义
+
+export interface ProvisionerProjectListEntry { // 改动原因：以 `@getpaseo/protocol` 0.18.1 真实 `WorkspaceProjectDescriptorPayloadSchema` 字段为主契约（P0-02）；业务背景：修复 T1/T2 误读 `id`/`displayName` 导致合法项目全被过滤的阻断缺陷；影响范围：listRegisteredGitProjects
+  readonly projectId?: string; // 真实协议项目 ID 字段
+  readonly projectDisplayName?: string | null; // 真实协议展示名字段
+  readonly projectCustomName?: string | null; // 真实协议自定义名称字段
+  readonly projectRootPath?: string | null; // 真实协议主仓根路径字段
+  readonly projectKind?: string | null; // 真实协议项目类型字段（git / non_git / directory）
+  readonly id?: string; // 历史单测最小兼容字段（主路径优先 projectId）
+  readonly displayName?: string | null; // 历史单测最小兼容字段（主路径优先 projectDisplayName）
+  readonly rootPath?: string | null; // 历史单测最小兼容字段（主路径优先 projectRootPath）
+} // 结束 ProvisionerProjectListEntry 定义
 
 export interface ProvisionerPaseoApi {
   readonly workspaces: {
@@ -362,6 +454,51 @@ export interface ProvisionerPaseoApi {
       pageInfo?: { hasMore?: boolean; nextCursor?: string | null };
     }>;
   };
+  readonly agents?: { // 可选宿主会话枚举与引用接口（主契约采用真实 `{ agent, project }` 列表项，兼顾最小裸快照适配）
+    list?(options?: {
+      filter?: {
+        includeArchived?: boolean;
+        includeBackground?: boolean;
+        includeInternal?: boolean;
+        statuses?: readonly string[];
+        workspaceId?: string;
+      };
+      page?: { limit: number; cursor?: string };
+    }): Promise<{
+      entries: readonly (ProvisionerAgentDirectoryEntry | ProvisionerAgentListEntry)[];
+      pageInfo?: { hasMore?: boolean; nextCursor?: string | null; prevCursor?: string | null };
+    }>;
+    ref?(agentId: string): { // 改动原因：扩展 agents.ref 句柄兼容 `{ agent }` 刷新快照、timeline.refetch 与 send；业务背景：供 T4 自包含 Handoff 桥接复用统一 ProvisionerPaseoApi；影响范围：ProvisionerPaseoApi
+      refresh?(options?: { requestId?: string }): Promise< // 刷新单个会话权威快照
+        | ProvisionerAgentListEntry // 扁平快照格式
+        | { readonly agent?: ProvisionerAgentListEntry | null } // Paseo SDK 包装格式
+        | null // 不存在返回 null
+      >; // 结束 refresh 签名
+      readonly timeline?: { // 时间线只读子接口
+        refetch?(options?: Record<string, unknown>): Promise<HandoffBridgeTimelinePage | null>; // 分页拉取时间线
+      }; // 结束 timeline 子接口
+      send?(text: string, options?: { messageId?: string }): Promise<unknown>; // 幂等投递摘要消息接口
+    }; // 结束 agents.ref 句柄扩展
+  }; // 结束 agents 可选子接口
+  readonly terminals?: { // 可选宿主工作区终端查询接口（支持返回数组、entries 或 terminals 结构）
+    list?(options: { workspaceId: string }): Promise<
+      | readonly ProvisionerTerminalListEntry[]
+      | {
+          entries?: readonly ProvisionerTerminalListEntry[];
+          terminals?: readonly ProvisionerTerminalListEntry[];
+        }
+    >;
+  }; // 结束 terminals 可选子接口
+  readonly projects?: { // 改动原因：对齐真实 `@getpaseo/protocol` 0.18.1 `ProjectListResponseMessage["payload"]` 的 `{ requestId, projects }` 主形状（P0-02）；业务背景：修复 T1/T2 无法读取真实项目清单；影响范围：server/agent-bridge.ts
+    list?(options?: Record<string, unknown>): Promise<
+      | {
+          readonly requestId?: string; // 协议请求关联 ID
+          readonly projects?: readonly ProvisionerProjectListEntry[]; // 真实协议主数组字段
+          readonly entries?: readonly ProvisionerProjectListEntry[]; // 历史单测兼容字段
+        }
+      | readonly ProvisionerProjectListEntry[]
+    >;
+  }; // 结束 projects 可选子接口
 }
 
 export interface ProvisionerMutationOptions {
@@ -369,6 +506,17 @@ export interface ProvisionerMutationOptions {
   index?: MultiRepoIndex;
   /** 可选宿主句柄，用于归档锁内复读最新权威 metadata */
   paseo?: ProvisionerPaseoApi;
+  /** 改动原因：记录本次服务增删的操作者类型与代理 ID（CONTRACT-MRS001-01/04）；业务背景：区分人工与 Agent 安全护栏并写入审计日志；影响范围：attachRepo / detachRepo */
+  actor?: { type: "human" | "agent"; agentId?: string }; // 操作者来源信息，缺省按 human 处理
+  /** 改动原因：内部选项声明仅允许原子新建分支（P1-09）；业务背景：供 Agent T2 在锁内原子执行 `git worktree add -b` 杜绝 TOCTOU 回退 checkout 既有分支，且不破坏人工 attachRepo 公共契约；影响范围：attachRepo / createSingleWorktree */
+  createBranchOnly?: boolean; // 为 true 时严禁检出已有本地分支，冲突即原子返回 [BRANCH_ALREADY_EXISTS]
+  /** 改动原因：透传发起卸载的调用方 Agent ID（DEC-MRS001-01）；业务背景：豁免未绑定目标子仓的聚合根 Lead 避免自锁；影响范围：preDetachCheck / detachRepo */
+  callerAgentId?: string; // 可选调用方会话 ID
+  /** 改动原因：提供可选测试接缝用于精准验证冻结提交序与三故障点回滚（TC-MRS001-24）；业务背景：零生产侵入、默认未配置；影响范围：detachRepo */
+  hooks?: {
+    beforeMirrorWrite?: () => void | Promise<void>; // 镜像写入前回调（仅单测账本与故障注入用）
+    beforeWorktreeRemove?: () => void | Promise<void>; // git worktree remove 执行前回调（仅单测账本与故障注入用）
+  }; // 结束可选测试接缝定义
 }
 
 function formatErrorMessage(err: unknown): string {
@@ -1160,17 +1308,20 @@ class BranchConflictError extends Error { // 定义内部结构化分支占用�
 } // 结束分支占用异常类定义
 
 /**
- * S2 + DEC-MRA001-05: 在主仓库下为子仓挂载 worktree，支持三态 `branchMode` 分流与原子排他建 ref 所有权登记：
- * - `branchMode === undefined`：100% 保留既有兼容分流（本地已有未占用分支直接检出；否则从 `baseBranch` 原子排他建新分支再挂载）；
+ * S2 + DEC-MRA001-05 + P1-09: 在主仓库下为子仓挂载 worktree，完整兼容三态 `branchMode`、原子排他建 ref 所有权登记与 Agent T2 `createBranchOnly` 原子 `-b` 保护：
+ * - `options.createBranchOnly === true`（Agent T2 路径）：严禁检出既有分支，原子执行 `git worktree add -b` 并在并发重名时清除 `ownedNewBranch` 抛出 `[BRANCH_ALREADY_EXISTS]`，绝不误删他人分支；
  * - `branchMode === "branch-off"`：严格拒绝本地与远端 `origin` 已存在的同名分支，原子排他 `git branch -- <branch> <baseCommitSha>` 成功后才登记 `ownedNewBranch` 再 `git worktree add`；
- * - `branchMode === "checkout-branch"`：检出既有本地分支，或对仅存在 `origin/<branch>` 的远端分支执行原子排他 `git branch --track -- <branch> origin/<branch>` 成功后登记 `ownedNewBranch` 再 `git worktree add`。
+ * - `branchMode === "checkout-branch"`：检出既有本地分支，或对仅存在 `origin/<branch>` 的远端分支执行原子排他 `git branch --track -- <branch> origin/<branch>` 成功后登记 `ownedNewBranch` 再 `git worktree add`；
+ * - `branchMode === undefined`（非 `createBranchOnly`）：100% 保留既有兼容分流（本地已有未占用分支直接检出；否则从 `baseBranch` 原子排他建新分支再挂载）。
  */
-export async function createSingleWorktree( // 改动原因：导出并扩展三态 branchMode 与原子排他建 ref（DEC-MRA001-05）；业务背景：兼顾旧接口兼容、AI 显式分支策略与竞态回滚安全；影响范围：createMultiRepoWorkspace / attachRepo / T3 ai-provisioner
+export async function createSingleWorktree( // 改动原因：融合 MRA-001 三态 branchMode / 原子排他建 ref 与 MRS-001 P1-09 createBranchOnly 原子 `-b` 语义；业务背景：保证 AI 规划落盘、人工建区与 Agent T2 动态扩仓在并发竞态下均零回退与零误删；影响范围：createMultiRepoWorkspace / attachRepo / T3 ai-provisioner
   repoRoot: string,
   worktreePath: string,
   spec: CreateRepoSpec,
   onAttempt?: (attempt: WorktreeAttempt) => void,
-  hooks?: Pick<CreateMultiRepoWorkspaceOptions, "onBeforeExclusiveBranchCreate" | "onBeforeWorktreeAdd">, // 可选测试屏障钩子
+  hooksOrOptions?: Pick<CreateMultiRepoWorkspaceOptions, "onBeforeExclusiveBranchCreate" | "onBeforeWorktreeAdd"> & {
+    readonly createBranchOnly?: boolean; // 改动原因：合并接收内部仅新建分支标记（P1-09）与测试屏障钩子（DEC-MRA001-05）；业务背景：同时兼容 MRA-001 与 MRS-001 全部调用方；影响范围：createSingleWorktree / attachRepo / ai-provisioner
+  },
 ): Promise<WorktreeAttempt> {
   if (await pathExists(worktreePath)) {
     throw new Error(`目标 worktree 目录已存在: ${worktreePath}`);
@@ -1185,7 +1336,39 @@ export async function createSingleWorktree( // 改动原因：导出并扩展三
     throw new BranchConflictError(spec.branch, existingHolder);
   }
 
+  const createBranchOnly = Boolean(hooksOrOptions?.createBranchOnly); // 改动原因：判断是否启用 Agent T2 原子仅新建分支语义（P1-09）；业务背景：区分 Agent T2 原子建分支与人工/MRA 分支策略；影响范围：createSingleWorktree
   const existsLocally = await localBranchExists(repoRoot, spec.branch);
+
+  // Agent T2 严格仅新建分支路径（P1-09）：绝不回退检出既有本地分支，使用原子 `git worktree add -b` 并在竞态重名时保留外部已有分支
+  if (createBranchOnly) {
+    if (existsLocally) {
+      throw new Error(`[BRANCH_ALREADY_EXISTS] 本地分支 "${spec.branch}" 已存在，请更换新的特性分支名。`);
+    }
+    const baseRef = await resolveBaseRef(repoRoot, spec.baseBranch);
+    const baseCommitSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
+    const attempt: WorktreeAttempt = {
+      repoRoot,
+      worktreePath,
+      branch: spec.branch,
+      createdNewBranch: true,
+      baseCommitSha,
+      ownedNewBranch: { branch: spec.branch, expectedSha: baseCommitSha }, // 登记新建分支归属以便后续失败回滚清理
+    };
+    onAttempt?.(attempt);
+    try { // 改动原因：捕获 `git worktree add -b` 因分支已存在失败的竞态并阻断回滚误删他人分支（P1-09）；业务背景：防止 TOCTOU 间隙中他人新建分支后被误删或错误检出；影响范围：createSingleWorktree
+      await hooksOrOptions?.onBeforeWorktreeAdd?.(repoRoot, spec); // 可选测试钩子
+      await runGit(repoRoot, ["worktree", "add", "-b", spec.branch, worktreePath, baseRef]); // 原子新建分支并挂载 worktree
+    } catch (err) {
+      const errText = formatErrorMessage(err);
+      if (/already exists/i.test(errText) || (await localBranchExists(repoRoot, spec.branch))) {
+        attempt.createdNewBranch = false; // 关键保护：该分支非本次事务新建，严禁回滚将其删除
+        attempt.ownedNewBranch = null; // 清除所有权避免 rollbackOwnedBranchAtomically 误删并发方分支
+        throw new Error(`[BRANCH_ALREADY_EXISTS] 本地分支 "${spec.branch}" 已存在，请更换新的特性分支名。`);
+      }
+      throw err;
+    }
+    return attempt;
+  }
 
   // 分支策略 1：显式 branch-off（AI 建新分支模式，严禁覆盖既有本地或远端同名分支，TC-MRA001-38）
   if (spec.branchMode === "branch-off") { // 显式新建分支模式
@@ -1197,7 +1380,7 @@ export async function createSingleWorktree( // 改动原因：导出并扩展三
     } // 结束远端重名拦截
     const baseRef = await resolveBaseRef(repoRoot, spec.baseBranch); // 解析基线分支
     const baseCommitSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim(); // 锁定基线提交 SHA
-    await hooks?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：预检后排他建 ref 前
+    await hooksOrOptions?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：预检后排他建 ref 前
     await runGit(repoRoot, ["branch", "--", spec.branch, baseCommitSha]); // 原子排他创建本地 ref（不带 -f，外部竞态先建时必失败且绝不登记所有权）
     const attempt: WorktreeAttempt = { // 仅在 git branch 返回 0 后才登记 ownedNewBranch
       repoRoot,
@@ -1208,7 +1391,7 @@ export async function createSingleWorktree( // 改动原因：导出并扩展三
       ownedNewBranch: { branch: spec.branch, expectedSha: baseCommitSha }, // 登记排他新建分支所有权
     };
     onAttempt?.(attempt); // 在 worktree add 之前注册以便后续失败或 worktree 失败均能回收该 ref
-    await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试屏障：自建 ref 成功后 worktree add 前
+    await hooksOrOptions?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试屏障：自建 ref 成功后 worktree add 前
     await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 将已排他创建的分支挂载到目标 worktree
     return attempt; // 返回尝试记录
   } // 结束 branch-off 模式
@@ -1225,14 +1408,14 @@ export async function createSingleWorktree( // 改动原因：导出并扩展三
         ownedNewBranch: null, // 既有本地分支绝不归属本次新建
       };
       onAttempt?.(attempt); // 注册尝试记录
-      await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
+      await hooksOrOptions?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
       await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 检出既有本地分支
       return attempt; // 返回尝试记录
     } // 结束本地已有分支检出
     if (await remoteBranchExists(repoRoot, spec.branch)) { // 仅存在 origin/<branch> 时排他创建跟踪分支
       const remoteRef = `refs/remotes/origin/${spec.branch}`; // 远端引用全称
       const remoteSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${remoteRef}^{commit}`])).trim(); // 锁定远端分支提交 SHA
-      await hooks?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：排他建跟踪分支前
+      await hooksOrOptions?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：排他建跟踪分支前
       await runGit(repoRoot, ["branch", "--track", "--", spec.branch, `origin/${spec.branch}`]); // 原子排他创建本地跟踪分支并绑定 upstream
       const attempt: WorktreeAttempt = { // 仅在 git branch --track 退出码 0 后登记所有权（回滚时移除新建本地跟踪分支并保留远端引用）
         repoRoot,
@@ -1243,7 +1426,7 @@ export async function createSingleWorktree( // 改动原因：导出并扩展三
         ownedNewBranch: { branch: spec.branch, expectedSha: remoteSha }, // 登记排他新建跟踪分支所有权
       };
       onAttempt?.(attempt); // 注册尝试记录
-      await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
+      await hooksOrOptions?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
       await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 挂载新建跟踪分支
       return attempt; // 返回尝试记录
     } // 结束远端-only 跟踪分支检出
@@ -1261,14 +1444,14 @@ export async function createSingleWorktree( // 改动原因：导出并扩展三
       ownedNewBranch: null, // 既有本地分支绝不归属本次新建
     };
     onAttempt?.(attempt);
-    await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
+    await hooksOrOptions?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
     await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 挂载既有本地分支
     return attempt;
   }
 
   const baseRef = await resolveBaseRef(repoRoot, spec.baseBranch);
   const baseCommitSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
-  await hooks?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：排他建 ref 前
+  await hooksOrOptions?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：排他建 ref 前
   await runGit(repoRoot, ["branch", "--", spec.branch, baseCommitSha]); // 改动原因：改用原子排他 git branch 退出 0 后再登记 ownedNewBranch（DEC-MRA001-05）；业务背景：修复旧实现提前置位导致外部同 SHA 竞态分支被误删缺陷；影响范围：createSingleWorktree / rollbackWorktrees
   const attempt: WorktreeAttempt = {
     repoRoot,
@@ -1279,7 +1462,7 @@ export async function createSingleWorktree( // 改动原因：导出并扩展三
     ownedNewBranch: { branch: spec.branch, expectedSha: baseCommitSha }, // 仅排他创建成功后登记所有权
   };
   onAttempt?.(attempt);
-  await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
+  await hooksOrOptions?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
   await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 挂载已排他创建的本地分支
   return attempt;
 }
@@ -1652,7 +1835,12 @@ export async function createMultiRepoWorkspace(
     }
 
     index.set(handle.id, meta);
-    emitWorkspaceTopologyChanged(handle.id);
+    emitWorkspaceTopologyChanged({ // 改动原因：发射结构化创建拓扑事件（CONTRACT-MRS001-06）；业务背景：供全局拓扑订阅实时刷新侧栏；影响范围：createMultiRepoWorkspace
+      workspaceId: handle.id, // 新建工作区 ID
+      action: "created", // 拓扑动作为 created
+      repoCount: meta.repos.length, // 初始子仓数量
+      updatedAt: new Date().toISOString(), // ISO-8601 UTC 时间戳
+    }); // 结束结构化拓扑事件发射
 
     return {
       workspaceId: handle.id,
@@ -2023,12 +2211,430 @@ export async function evaluateRepoArchiveSafety(repo: RepoBinding): Promise<Repo
 }
 
 /**
+ * 改动原因：按 CONTRACT-MRS001-01 滚动追加服务增删审计条目并严格截断至最近 50 条。
+ * 业务背景：避免运行期长期挂卸导致 workspace.metadata.multiRepo 无限膨胀。
+ * 影响范围：attachRepo / detachRepo。
+ */
+function appendServiceAuditLog( // 追加单条服务审计日志并保持有界容量
+  prevLog: readonly ServiceAuditEntry[] | undefined, // 原审计数组（兼容缺省）
+  entry: ServiceAuditEntry, // 本次新增审计条目
+): ServiceAuditEntry[] { // 返回截断后的最新审计数组
+  return [...(prevLog ?? []), entry].slice(-MAX_SERVICE_AUDIT_LOG_ENTRIES); // 仅保留最近 50 条
+} // 结束 appendServiceAuditLog
+
+/**
+ * 改动原因：解析任意 Git 目录或 linked worktree 的绝对物理 `--git-common-dir`（DEC-MRS001-06 / CONTRACT-MRS001-02）。
+ * 业务背景：用于 attachRepo 同源去重，准确识别主仓实路径、符号链接及同一主仓派生出的 linked worktree。
+ * 影响范围：attachRepo。
+ */
+async function resolveGitCommonDirSafe(repoDir: string): Promise<string | null> { // 安全解析规范化 common-dir
+  try { // 执行 git rev-parse 读取绝对路径格式的公共 .git 目录
+    const raw = (await runGit(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(); // 获取绝对路径
+    if (!raw) return null; // 空输出视为不可解析
+    return await realpathSafe(raw); // 归一化软链消除 macOS /var 与 /private/var 偏差
+  } catch { // 非法或不可访问目录安全回退 null
+    return null; // 不中断调用方后续逻辑
+  } // 结束异常捕获
+} // 结束 resolveGitCommonDirSafe
+
+/**
+ * 改动原因：新增双维度成员卸载安全判定 `evaluateRepoDetachSafety`（DEC-MRS001-06 / CONTRACT-MRS001-03）。
+ * 业务背景：现有 `evaluateRepoArchiveSafety` 在 upstream 可解析时会短路，漏检「已推送但领先 baseBranch」的提交；
+ * 本函数在复用 `evaluateRepoArchiveSafety` 基础上，独立核验相对 `target.baseBranch` 的领先提交数且绝不因 upstream 短路。
+ * 影响范围：preDetachCheck / detachRepo / TC-MRS001-05。
+ */
+export interface RepoDetachSafetyEvaluation { // 定义双维度成员卸载安全判定结果结构
+  readonly safety: RepoArchiveCheckItem; // 既有完整归档安全指标
+  readonly aheadOfBaseCount: number | null; // 相对 target.baseBranch 的领先提交数，无法解析时为 null
+  readonly aheadOfBaseUnknown: boolean; // target.baseBranch 不可解析时为 true（fail-closed）
+  readonly detachSafeToRemove: boolean; // 双维度综合判定是否可安全无损移除
+  readonly reasons: readonly string[]; // 不安全时的结构化可读原因列表
+} // 结束 RepoDetachSafetyEvaluation 定义
+
+export async function evaluateRepoDetachSafety(target: RepoBinding): Promise<RepoDetachSafetyEvaluation> { // 执行双维度成员卸载安全判定
+  const safety = await evaluateRepoArchiveSafety(target); // 维度一：完整复用归档安全检查（dirty/untracked/unpushed/detached/submodule/.env*）
+  const reasons: string[] = []; // 收集全量不安全原因
+  if (safety.warning) { // 保留维度一既有告警摘要
+    reasons.push(safety.warning); // 追加维度一原因
+  } // 结束维度一原因收集
+
+  if (!(await pathExists(target.worktreePath))) { // worktree 目录已物理缺失时无需再查相对 baseBranch 领先提交
+    return { // 返回缺失目录对应判定结果
+      safety, // 维度一结果
+      aheadOfBaseCount: 0, // 缺失目录计为 0
+      aheadOfBaseUnknown: false, // 不标记未知
+      detachSafeToRemove: safety.safeToRemove, // 沿用维度一安全状态
+      reasons, // 附带原因列表
+    }; // 结束缺失目录返回
+  } // 结束缺失目录分支
+
+  const hasHead = await hasHeadCommitInWorktree(target.worktreePath); // 判断当前 worktree 是否已有 HEAD 提交
+  let aheadOfBaseCount: number | null = 0; // 默认领先基准分支提交数为 0
+  let aheadOfBaseUnknown = false; // 默认基准分支可解析
+
+  if (hasHead) { // 维度二：只要存在 HEAD 提交，必须独立核验相对 target.baseBranch 的领先提交（绝不因 upstream 可解析短路）
+    const baseCandidates = [ // 严格按 03-tech-spec §4.1 顺序解析候选基准引用
+      `refs/remotes/origin/${target.baseBranch}`, // 优先远端跟踪基准分支
+      `refs/heads/${target.baseBranch}`, // 其次本地基准分支
+      target.baseBranch, // 最后按原始引用名解析
+    ]; // 结束候选基准数组
+    let resolvedBaseRef: string | null = null; // 记录首个解析成功的基准引用
+    for (const candidate of baseCandidates) { // 依次校验候选引用是否指向有效提交
+      try { // 静默校验提交对象存在性
+        await runGit(target.worktreePath, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`]); // 核验基准引用有效
+        resolvedBaseRef = candidate; // 锁定命中的基准引用
+        break; // 命中后终止探测
+      } catch { // 当前候选不存在时继续尝试下一候选
+      } // 结束单候选尝试
+    } // 结束基准引用探测循环
+
+    if (resolvedBaseRef) { // 基准引用解析成功时独立计算 rev-list --count <baseRef>..HEAD
+      try { // 执行提交计数
+        const countOut = await runGit(target.worktreePath, ["rev-list", "--count", `${resolvedBaseRef}..HEAD`]); // 计算领先提交数
+        const parsedCount = Number.parseInt(countOut.trim(), 10); // 解析为整数
+        if (Number.isFinite(parsedCount) && parsedCount >= 0) { // 合法非负整数
+          aheadOfBaseCount = parsedCount; // 写入精确领先提交数
+          aheadOfBaseUnknown = false; // 明确已知
+        } else { // 异常非数字输出走 fail-closed
+          aheadOfBaseCount = null; // 置空未知
+          aheadOfBaseUnknown = true; // 标记基准领先状态未知
+        } // 结束解析结果判定
+      } catch { // rev-list 执行失败走 fail-closed
+        aheadOfBaseCount = null; // 置空未知
+        aheadOfBaseUnknown = true; // 标记基准领先状态未知
+      } // 结束提交计数捕获
+    } else { // 所有候选基准引用均无法解析时必须 fail-closed
+      aheadOfBaseCount = null; // 置空未知
+      aheadOfBaseUnknown = true; // 标记未知
+    } // 结束基准解析分支
+  } // 结束 hasHead 独立核验
+
+  if ((aheadOfBaseCount ?? 0) > 0) { // 命中领先 baseBranch 提交时追加明确中文原因
+    reasons.push(`领先基准分支 ${target.baseBranch} 存在 ${aheadOfBaseCount} 个本地提交`); // 明确指出基准分支名与领先数量
+  } // 结束领先提交原因追加
+  if (aheadOfBaseUnknown) { // 命中基准分支不可解析时追加明确中文原因
+    reasons.push(`无法解析基准分支 ${target.baseBranch}，领先提交状态未知`); // 提示基准分支不可解析
+  } // 结束未知基准原因追加
+
+  const detachSafeToRemove = safety.safeToRemove && (aheadOfBaseCount ?? 0) === 0 && !aheadOfBaseUnknown; // 双维度综合安全判定
+  return { // 返回完整双维度安全评估对象
+    safety, // 归档安全明细
+    aheadOfBaseCount, // 领先 baseBranch 计数
+    aheadOfBaseUnknown, // baseBranch 未知标记
+    detachSafeToRemove, // 最终是否可安全移除
+    reasons, // 综合原因列表
+  }; // 结束返回
+} // 结束 evaluateRepoDetachSafety
+
+/**
+ * 改动原因：新增活跃资源检测器 `inspectActiveRepoResources`（DEC-MRS001-01 / §4.1）。
+ * 业务背景：
+ * 1) `agents.list` 绝不传 `statuses` 或 `workspaceId` 预筛，全量分页后在内存识别 `running`/`initializing`/`activeTurn != null`（映射 `active_turn`），
+ *    任意翻页异常 fail-closed 抛 `[ACTIVE_AGENT_CHECK_UNAVAILABLE]`；按 7 级优先级匹配目标子仓并豁免未绑目标子仓的 `callerAgentId`；
+ * 2) `terminals.list({ workspaceId })` 以 `realpathSafe` 判定子仓/子目录终端硬阻断与聚合根终端计数，并区分 `ok`/`unsupported`/`error`。
+ * 影响范围：preDetachCheck / detachRepo / TC-MRS001-06 / TC-MRS001-07 / TC-MRS001-08。
+ */
+export interface ActiveRepoResourcesInspection { // 定义目标子仓活跃资源检测结果结构
+  readonly blockingAgents: ActiveBlockingAgent[]; // 占用目标子仓的活跃会话清单
+  readonly blockingTerminals: ActiveBlockingTerminal[]; // 占用目标子仓或其子目录的活跃终端清单
+  readonly rootTerminalsCount: number; // 位于聚合根目录的非阻断终端数量
+  readonly terminalCheckStatus: TerminalCheckStatus; // 终端能力检测状态（ok/unsupported/error）
+  readonly terminalCheckVerified: boolean; // 是否已成功验证终端占用（status === "ok"）
+  readonly terminalCheckMessage?: string; // 终端检测不可用或异常时的说明文本
+} // 结束 ActiveRepoResourcesInspection 定义
+
+function readNonEmptyString(value: unknown): string | null { // 安全提取非空字符串字段
+  if (typeof value !== "string") return null; // 非字符串直接忽略
+  const trimmed = value.trim(); // 去除首尾空白
+  return trimmed.length > 0 ? trimmed : null; // 仅返回非空值
+} // 结束 readNonEmptyString
+
+function isTerminalUnsupportedError(err: unknown): boolean { // 判断终端查询异常是否属于宿主缺少 workspaceTerminals 能力
+  const code = typeof err === "object" && err !== null && "code" in err ? String((err as { code?: unknown }).code ?? "") : ""; // 提取可选错误码
+  const message = formatErrorMessage(err); // 提取错误消息文本
+  return /unsupported|not[_ -]?supported|not[_ -]?implemented|workspaceTerminals/i.test(`${code} ${message}`); // 精确匹配不支持特征
+} // 结束 isTerminalUnsupportedError
+
+async function matchAgentToTargetRepo( // 按 03-tech-spec §4.1 严格 7 级优先级判定单个活跃会话是否绑定到目标子仓
+  agent: ProvisionerAgentListEntry, // 待判定的活跃会话条目
+  target: RepoBinding, // 目标子仓绑定
+  realTargetWt: string, // 目标子仓物理 realpath
+  realRootDir: string, // 聚合工作区根目录物理 realpath
+): Promise<ActiveBlockingAgent["matchReason"] | null> { // 命中则返回对应 matchReason，否则返回 null
+  const metadata = agent.metadata ?? undefined; // 读取会话 metadata 映射
+  const labels = agent.labels ?? undefined; // 读取会话 labels 映射
+
+  // 级别 1：metadata.multiRepoRepoAlias（最高优先级，若明确指向其他子仓则直接短路不再降级匹配）
+  const metaAlias = readNonEmptyString(metadata?.multiRepoRepoAlias); // 提取 metadata 别名
+  if (metaAlias !== null) { // 存在显式 metadata 别名绑定
+    return metaAlias === target.alias ? "metadata_alias" : null; // 精确匹配目标返回 metadata_alias，指向兄弟仓则不匹配
+  } // 结束级别 1 判定
+
+  // 级别 2：labels["paseo.multi-repo.repo-alias"]
+  const labelAlias = readNonEmptyString(labels?.["paseo.multi-repo.repo-alias"]); // 提取标准标签别名
+  if (labelAlias !== null) { // 存在标准标签别名绑定
+    return labelAlias === target.alias ? "label_alias" : null; // 命中返回 label_alias，指向兄弟仓则不匹配
+  } // 结束级别 2 判定
+
+  // 级别 3：labels["multi-repo-alias"]（历史 legacy 别名标签，映射到 "label_alias"）
+  const legacyLabelAlias = readNonEmptyString(labels?.["multi-repo-alias"]); // 提取 legacy 标签别名
+  if (legacyLabelAlias !== null) { // 存在 legacy 标签别名绑定
+    return legacyLabelAlias === target.alias ? "label_alias" : null; // 命中映射到 label_alias，指向兄弟仓则不匹配
+  } // 结束级别 3 判定
+
+  // 级别 4：metadata.multiRepoRepoId
+  const metaRepoId = readNonEmptyString(metadata?.multiRepoRepoId); // 提取 metadata 子仓 ID
+  if (metaRepoId !== null) { // 存在显式 metadata 子仓 ID 绑定
+    return metaRepoId === target.id ? "metadata_repo_id" : null; // 命中返回 metadata_repo_id，指向兄弟仓则不匹配
+  } // 结束级别 4 判定
+
+  // 级别 5：labels["paseo.multi-repo.repo-id"]
+  const labelRepoId = readNonEmptyString(labels?.["paseo.multi-repo.repo-id"]); // 提取标签子仓 ID
+  if (labelRepoId !== null) { // 存在显式标签子仓 ID 绑定
+    return labelRepoId === target.id ? "label_repo_id" : null; // 命中返回 label_repo_id，指向兄弟仓则不匹配
+  } // 结束级别 5 判定
+
+  // 级别 6：canonicalizePath(agent.cwd) 等于或位于 realpath(target.worktreePath) 子目录内（若 cwd 在聚合根目录则继续检查级别 7 兼容 0.18.1 覆写）
+  const rawCwd = readNonEmptyString(agent.cwd); // 提取会话 cwd
+  if (rawCwd !== null) { // 存在 cwd 时做物理路径比对
+    const realCwd = await canonicalizePath(rawCwd); // 改动原因：改用 canonicalizePath 消除 macOS /var 与 /private/var 在不存在子目录上的偏差；业务背景：TC-MRS001-06 子目录 cwd 匹配；影响范围：matchAgentToTargetRepo
+    if (realCwd === realTargetWt || isPathInside(realTargetWt, realCwd)) { // 命中目标子仓或子目录
+      return "cwd"; // 返回 cwd 归属
+    } // 结束目标命中判断
+    if (realCwd !== realRootDir && isPathInside(realRootDir, realCwd)) { // cwd 明确位于聚合根下其他子仓目录内时说明归属兄弟仓
+      // 继续放行级别 7 以免特殊元数据工作树漏检（一般兄弟仓不会同时写目标 worktreePath）
+    } // 结束非聚合根提示
+  } // 结束级别 6 判定
+
+  // 级别 7：canonicalizePath(metadata.multiRepoWorktreePath) 等于或位于 realpath(target.worktreePath) 内
+  const rawMetaWt = readNonEmptyString(metadata?.multiRepoWorktreePath); // 提取 metadata 记录的 worktree 路径
+  if (rawMetaWt !== null) { // 存在 metadata 工作树路径
+    const realMetaWt = await canonicalizePath(rawMetaWt); // 改动原因：改用 canonicalizePath 归一化工作树路径；业务背景：兼容缺失目录软链归一；影响范围：matchAgentToTargetRepo
+    if (realMetaWt === realTargetWt || isPathInside(realTargetWt, realMetaWt)) { // 命中目标子仓工作树
+      return "metadata_worktree"; // 返回 metadata_worktree 归属
+    } // 结束目标命中判断
+  } // 结束级别 7 判定
+
+  return null; // 未命中任何归属级别（如聚合根 Lead 自身）
+} // 结束 matchAgentToTargetRepo
+
+/**
+ * 改动原因：统一解包 `@getpaseo/protocol` 0.18.1 `agents.list()` 目录行 `{ agent, project }`（P0-01）；
+ * 业务背景：真实协议将 `AgentSnapshotPayload` 包裹在 `entry.agent` 中，直接读外层 `id`/`workspaceId` 会令全部活跃会话与升级候选被静默跳过；
+ * 影响范围：inspectActiveRepoResources、collectUpgradeCandidateAgents。
+ */
+function unwrapAgentDirectoryEntry( // 解包真实 `{ agent, project }` 条目并最小兼容裸快照
+  rawEntry: ProvisionerAgentDirectoryEntry | ProvisionerAgentListEntry | null | undefined, // 原始列表项
+): ProvisionerAgentListEntry | null { // 返回归一化会话快照或 null
+  if (!rawEntry || typeof rawEntry !== "object") return null; // 空值或非对象跳过
+  if ("agent" in rawEntry && rawEntry.agent && typeof rawEntry.agent === "object") { // 优先按真实协议解包 entry.agent
+    return rawEntry.agent; // 返回真实 AgentSnapshotPayload
+  } // 结束真实协议解包
+  if ("id" in rawEntry && typeof rawEntry.id === "string" && rawEntry.id.length > 0) { // 历史测试桩最小兼容适配
+    return rawEntry as ProvisionerAgentListEntry; // 返回裸快照
+  } // 结束裸快照兼容
+  return null; // 残缺条目忽略
+} // 结束 unwrapAgentDirectoryEntry
+
+export async function inspectActiveRepoResources( // 检测目标子仓当前是否存在活跃会话或活跃终端占用
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
+  workspaceId: string, // 所属多仓工作区 ID
+  meta: MultiRepoMeta, // 当前权威多仓元数据
+  target: RepoBinding, // 待检目标子仓绑定
+  callerAgentId?: string, // 可选调用方 Agent ID（未绑定目标子仓时自动豁免）
+): Promise<ActiveRepoResourcesInspection> { // 返回活跃会话与终端检测明细
+  const realTargetWt = await canonicalizePath(target.worktreePath); // 归一化目标子仓物理路径（兼容缺失目录）
+  const realRootDir = await canonicalizePath(meta.rootDir); // 归一化聚合根目录物理路径
+
+  // 1. 活跃 Agent 枚举（P0-01 解包 { agent, project } + P1-02 不完整枚举一律 fail-closed 抛 [ACTIVE_AGENT_CHECK_UNAVAILABLE]）
+  const blockingAgents: ActiveBlockingAgent[] = []; // 收集占用目标子仓的活跃会话
+  if (typeof paseo.agents?.list !== "function") { // 改动原因：宿主缺失 agents.list 能力时严禁静默返回 0 阻断（P1-02）；业务背景：DEC-MRS001-01 要求活跃会话检查必须完整完成才放行卸载；影响范围：inspectActiveRepoResources
+    throw new Error( // 能力缺失严格 fail-closed
+      `[ACTIVE_AGENT_CHECK_UNAVAILABLE] 当前 Paseo 宿主缺少 agents.list 能力，无法校验工作区 (${workspaceId}) 的活跃会话`,
+    ); // 结束错误构造
+  } // 结束能力缺失 fail-closed
+
+  const seenAgentIds = new Set<string>(); // 跨页去重防止重复记录同一会话
+  const seenCursors = new Set<string>(); // 改动原因：追踪历史分页游标以检测重复/无进展游标（P1-02）；业务背景：防止异常游标静默提前退出漏检活跃会话；影响范围：inspectActiveRepoResources
+  let cursor: string | undefined; // 当前分页游标
+  let enumerationCompleted = false; // 标记是否真实到达末页（hasMore !== true）
+  try { // 任意翻页、游标异常或超页上限一律 fail-closed
+    for (let page = 0; page < 50; page++) { // 设安全页数上限避免无限循环，超限且仍有后页将 fail-closed
+      const pageOpt = cursor ? { limit: 100, cursor } : { limit: 100 }; // 严格按 DEC-MRS001-01 构造分页参数
+      const res = await paseo.agents.list({ // 显式传 includeArchived/includeBackground/includeInternal 且绝不传 statuses/workspaceId
+        filter: {
+          includeArchived: false, // 排除已归档会话
+          includeBackground: true, // 包含后台会话避免漏检
+          includeInternal: true, // 包含内部会话避免漏检
+        },
+        page: pageOpt, // 每页 100 条
+      }); // 结束单页拉取
+      if (!res || !Array.isArray(res.entries)) { // 响应缺少有效 entries 数组视为不完整枚举
+        throw new Error("agents.list 返回缺少有效 entries 数组"); // 进入外层统一 fail-closed
+      } // 结束响应结构校验
+      for (const rawEntry of res.entries) { // 先解包真实 { agent, project }，再在内存精确过滤并执行 7 级归属判定
+        const agent = unwrapAgentDirectoryEntry(rawEntry); // 改动原因：解包 entry.agent 修复外层 workspaceId/id 未定义导致阻断失效（P0-01）；业务背景：对齐 FetchAgentsResponseMessageSchema；影响范围：inspectActiveRepoResources
+        if (!agent || !agent.id) continue; // 忽略无效空条目
+        if (seenAgentIds.has(agent.id)) continue; // 跳过重复条目
+        seenAgentIds.add(agent.id); // 登记已处理 ID
+        if (agent.workspaceId !== workspaceId) continue; // 排除异工作区会话
+        if (agent.archivedAt) continue; // 排除已归档会话
+        const isRunning = agent.status === "running"; // 正在运行态
+        const isInitializing = agent.status === "initializing"; // 正在初始化态
+        const hasActiveTurn = Boolean(agent.activeTurn); // 边缘态：status 为 idle 但仍有活跃回合
+        if (!isRunning && !isInitializing && !hasActiveTurn) continue; // 非活跃会话跳过
+
+        const matchReason = await matchAgentToTargetRepo(agent, target, realTargetWt, realRootDir); // 执行 7 级优先级归属判定
+        if (!matchReason) { // 未绑定到目标子仓（含聚合根 Lead 自身 callerAgentId）自然豁免不阻断
+          void callerAgentId; // 显式标注未绑定目标子仓的调用方已在此豁免
+          continue; // 跳过非目标子仓会话
+        } // 结束非目标豁免判断
+
+        const mappedStatus: ActiveBlockingAgent["status"] = isRunning // 映射至 ActiveBlockingAgentSchema.status
+          ? "running" // 运行中
+          : isInitializing // 初始化中
+            ? "initializing" // 初始化态
+            : "active_turn"; // idle + activeTurn 非空映射为 active_turn
+        blockingAgents.push({ // 记录阻断会话
+          agentId: agent.id, // 会话 ID
+          title: agent.title ?? null, // 标题（缺省归一化为 null）
+          status: mappedStatus, // 映射后的活跃状态
+          matchReason, // 7 级归属命中原因
+        }); // 结束阻断条目追加
+      } // 结束当前页遍历
+
+      if (!res.pageInfo?.hasMore) { // 确认已枚举至最后一页才允许标记完整完成
+        enumerationCompleted = true; // 记录完整枚举完成
+        break; // 正常退出循环
+      } // 结束末页判断
+
+      const nextCursor = readNonEmptyString(res.pageInfo.nextCursor); // 提取下一页游标
+      if (!nextCursor) { // hasMore===true 但缺少有效 nextCursor 必须 fail-closed（P1-02）
+        throw new Error("agents.list 响应声明 hasMore=true 但缺少有效 nextCursor"); // 拒绝不完整分页
+      } // 结束空游标拦截
+      if (nextCursor === cursor || seenCursors.has(nextCursor)) { // 游标无进展或回环重复必须 fail-closed（P1-02）
+        throw new Error(`agents.list 分页游标无进展或重复 (${nextCursor})`); // 拒绝异常游标
+      } // 结束重复游标拦截
+      seenCursors.add(nextCursor); // 记录已消费游标
+      cursor = nextCursor; // 推进游标至下一页
+    } // 结束分页循环
+    if (!enumerationCompleted) { // 达到最大 50 页上限仍有 hasMore===true 必须 fail-closed（P1-02）
+      throw new Error("agents.list 达到最大分页上限 (50 页) 仍有未枚举会话"); // 拒绝截断枚举
+    } // 结束页上限截断拦截
+  } catch (err) { // 任何页面查询失败、游标异常或分页截断一律 fail-closed 阻断 UI 与 Agent
+    const rawMsg = formatErrorMessage(err); // 提取原始错误
+    throw new Error( // 抛出标准受控错误码 [ACTIVE_AGENT_CHECK_UNAVAILABLE]
+      rawMsg.includes("[ACTIVE_AGENT_CHECK_UNAVAILABLE]")
+        ? rawMsg
+        : `[ACTIVE_AGENT_CHECK_UNAVAILABLE] 无法枚举工作区 (${workspaceId}) 的活跃会话: ${rawMsg}`,
+    ); // 结束错误构造
+  } // 结束 fail-closed 异常捕获
+
+  // 2. 活跃 Terminal 检测（命中子仓或子目录硬阻断；命中聚合根计入 rootTerminalsCount；异常区分 unsupported / error）
+  const blockingTerminals: ActiveBlockingTerminal[] = []; // 收集占用目标子仓及子目录的终端
+  let rootTerminalsCount = 0; // 统计位于聚合根目录的非阻断终端数
+  let terminalCheckStatus: TerminalCheckStatus = "ok"; // 默认终端检查可用
+  let terminalCheckMessage: string | undefined; // 不可用或出错时的提示消息
+
+  if (typeof paseo.terminals?.list !== "function") { // 宿主接口缺少 terminals.list 能力
+    terminalCheckStatus = "unsupported"; // 标记为不支持
+    terminalCheckMessage = "当前宿主未启用 workspaceTerminals 能力，无法校验子仓活跃终端"; // 提供明确告警信息
+  } else { // 调用 terminals.list({ workspaceId }) 实时检查
+    try { // 捕获能力缺失或运行时连接错误
+      const rawRes = await paseo.terminals.list({ workspaceId }); // 精确传 { workspaceId }
+      const entries: readonly ProvisionerTerminalListEntry[] = Array.isArray(rawRes) // 兼容数组 / entries / terminals 返回形态
+        ? rawRes // 直接数组
+        : ((rawRes as { entries?: readonly ProvisionerTerminalListEntry[]; terminals?: readonly ProvisionerTerminalListEntry[] } | null)?.entries ?? // 优先读取 entries 字段
+            (rawRes as { entries?: readonly ProvisionerTerminalListEntry[]; terminals?: readonly ProvisionerTerminalListEntry[] } | null)?.terminals ?? // 其次兼容 terminals 字段
+            []); // 缺省回退空数组
+      for (const term of entries) { // 逐一比对终端启动 cwd 物理路径
+        const rawCwd = readNonEmptyString(term.cwd); // 读取终端启动目录
+        if (!rawCwd) continue; // 无目录信息跳过
+        const realTermCwd = await canonicalizePath(rawCwd); // 改动原因：将终端 cwd 归一由 realpathSafe 统一为 canonicalizePath，与 matchAgentToTargetRepo 保持一致；业务背景：避免 macOS /var 与 /private/var 在不存在子目录上比对失配漏判活跃终端；影响范围：inspectActiveRepoResources 终端占用校验
+        if (realTermCwd === realTargetWt || isPathInside(realTargetWt, realTermCwd)) { // 等于或位于目标子仓子目录内一律硬阻断
+          blockingTerminals.push({ // 加入阻断终端列表
+            terminalId: term.id, // 终端 ID
+            name: term.name ?? term.id, // 终端名称（缺省回退 ID）
+            cwd: rawCwd, // 保留原始启动目录供 UI 展示
+          }); // 结束阻断终端追加
+        } else if (realTermCwd === realRootDir) { // 等于聚合根目录仅计数作非阻断提醒
+          rootTerminalsCount += 1; // 递增聚合根终端计数
+        } // 结束终端路径分类
+      } // 结束终端列表遍历
+    } catch (err) { // 区分能力缺失 unsupported 与一般查询异常 error
+      terminalCheckStatus = isTerminalUnsupportedError(err) ? "unsupported" : "error"; // 精准归类状态
+      terminalCheckMessage = formatErrorMessage(err); // 记录最新错误详情
+    } // 结束终端异常捕获
+  } // 结束终端检查分支
+
+  return { // 返回完整活跃资源检测结果
+    blockingAgents, // 活跃会话阻断清单
+    blockingTerminals, // 活跃终端阻断清单
+    rootTerminalsCount, // 聚合根终端数
+    terminalCheckStatus, // 终端检测状态
+    terminalCheckVerified: terminalCheckStatus === "ok", // 仅 ok 时视为已核实
+    ...(terminalCheckMessage ? { terminalCheckMessage } : {}), // 按需附带告警详情
+  }; // 结束返回
+} // 结束 inspectActiveRepoResources
+
+/**
+ * 改动原因：新增移除成员服务前安全预检入口 `preDetachCheck`（CONTRACT-MRS001-03）。
+ * 业务背景：在只读路径下聚合末仓判定、双维度 Git 安全、活跃会话与终端占用，精准拆分 `canDetachClean`、`canDetachWithTerminalWarning`、`canForceDetach`。
+ * 影响范围：index.server.ts (`multi_repo.pre_detach_check`)、T2/T3 与 TC-MRS001-04..08。
+ */
+export async function preDetachCheck( // 执行单子仓移除前只读安全预检
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
+  rawInput: PreDetachCheckInput, // 预检入参（workspaceId + repoId）
+  opts: { callerAgentId?: string } = {}, // 可选调用方 Agent ID
+): Promise<PreDetachCheckOutput> { // 返回结构化预检结果
+  const input = PreDetachCheckInputSchema.parse(rawInput); // 校验入参合法性
+  const { meta } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId); // 读取当前工作区权威元数据
+  const target = meta.repos.find((item) => item.id === input.repoId); // 查找目标子仓绑定
+  if (!target) { // 目标子仓不存在时抛出明确错误
+    throw new Error(`未在工作区 (${input.workspaceId}) 中找到子仓 ${input.repoId}`); // 拒绝未知 repoId
+  } // 结束子仓存在校验
+
+  const [detachSafety, resources] = await Promise.all([ // 并发执行双维度 Git 安全判定与活跃资源检测
+    evaluateRepoDetachSafety(target), // 双维度 Git 安全评估
+    inspectActiveRepoResources(paseo, input.workspaceId, meta, target, opts.callerAgentId), // 活跃 Agent/Terminal 检测
+  ]); // 结束并发检测
+
+  const repoCount = meta.repos.length; // 当前工作区成员仓总数
+  const isLastRepo = repoCount <= 1; // 仅剩 1 仓时禁止移除
+  const noHardBlockers = !isLastRepo && resources.blockingAgents.length === 0 && resources.blockingTerminals.length === 0; // 硬阻断前置门禁
+  const canDetachClean = noHardBlockers && detachSafety.detachSafeToRemove && resources.terminalCheckStatus === "ok"; // 无阻断 + 双维度安全 + 终端已核实
+  const canDetachWithTerminalWarning = noHardBlockers && detachSafety.detachSafeToRemove && resources.terminalCheckStatus !== "ok"; // 无阻断 + 双维度安全 + 终端未核实（需人工确认告警）
+  const canForceDetach = noHardBlockers; // 非末仓且无活跃会话/终端阻断时允许走强删逃生舱
+
+  return { // 组装符合 PreDetachCheckOutputSchema 的返回体
+    workspaceId: input.workspaceId, // 工作区 ID
+    repoId: target.id, // 目标子仓 ID
+    alias: target.alias, // 目标子仓别名
+    repoCount, // 成员总数
+    isLastRepo, // 末仓标记
+    safety: detachSafety.safety, // 完整归档安全指标
+    aheadOfBaseCount: detachSafety.aheadOfBaseCount, // 领先 baseBranch 提交数
+    aheadOfBaseUnknown: detachSafety.aheadOfBaseUnknown, // baseBranch 未知标记
+    detachSafeToRemove: detachSafety.detachSafeToRemove, // 双维度安全综合结果
+    blockingAgents: resources.blockingAgents, // 阻断活跃会话
+    blockingTerminals: resources.blockingTerminals, // 阻断活跃终端
+    rootTerminalsCount: resources.rootTerminalsCount, // 聚合根终端数
+    terminalCheckStatus: resources.terminalCheckStatus, // 终端检测状态
+    terminalCheckVerified: resources.terminalCheckVerified, // 终端检查已验证标记
+    ...(resources.terminalCheckMessage ? { terminalCheckMessage: resources.terminalCheckMessage } : {}), // 透传终端告警说明
+    canDetachClean, // 可直接干净移除
+    canDetachWithTerminalWarning, // 需确认终端告警后干净移除
+    canForceDetach, // 允许强删
+  }; // 结束预检结果返回
+} // 结束 preDetachCheck
+
+/**
  * 运行期向已有多仓工作区动态追加一个兄弟仓 worktree，同步更新 metadata、`.multi-repo.json` 与 `MultiRepoIndex`。
- * T2 + T3: 通过 `withWorkspaceLock` 串行化并复读权威元数据，持久化失败时回滚 worktree/branch/metadata。
+ * T2 + T3 + MRS-001: 锁内执行同源 `realpath` + `--git-common-dir` 去重、滚动 50 条审计日志与结构化拓扑事件发布。
  */
 export async function attachRepo(
   paseo: ProvisionerPaseoApi,
-  rawInput: AttachRepoInput,
+  rawInput: AttachRepoRawInput, // 改动原因：接收 AttachRepoRawInput 兼容省略可选 reason 字段；业务背景：CONTRACT-MRS001-02；影响范围：attachRepo
   opts: ProvisionerMutationOptions = {},
 ): Promise<AttachRepoOutput> {
   const input = AttachRepoInputSchema.parse(rawInput);
@@ -2044,21 +2650,45 @@ export async function attachRepo(
       throw new Error(`子仓别名与多仓工作区保留文件冲突: ${spec.alias}`); // 抛出清晰中文冲突错误
     } // 结束保留别名拦截
 
-    const duplicateAlias = meta.repos.some(
+    const repoRoot = await assertValidGitRepo(spec.repoRoot); // 改动原因：将同源去重校验前置于同别名校验之前（P2-02）；业务背景：同源且同别名重复挂载稳定返回 [REPO_ALREADY_ATTACHED] 便于调用方精准识别；影响范围：attachRepo
+    // 改动原因：同源去重双校验（realpathSafe + --git-common-dir）拦截主仓/软链/同源 linked worktree 重复挂载（CONTRACT-MRS001-02 / P2-02）；业务背景：TC-MRS001-01 防止同一 Git 仓以不同路径重复挂入工作区；影响范围：attachRepo
+    const candidateRealRoot = await realpathSafe(repoRoot); // 解析候选仓物理路径（穿透软链）
+    const candidateCommonDir = await resolveGitCommonDirSafe(repoRoot); // 解析候选仓绝对物理 common-dir（识别 linked worktree）
+    for (const existing of meta.repos) { // 逐一比对当前工作区已挂载成员仓
+      const existingRealRoot = await realpathSafe(existing.repoRoot); // 解析已有成员主仓物理路径
+      if (existingRealRoot === candidateRealRoot) { // 物理主仓路径完全一致（含软链）
+        throw new Error(`[REPO_ALREADY_ATTACHED] 该 Git 仓库已以别名 "${existing.alias}" 挂载到当前工作区`); // 抛出受控错误码并指出已挂别名
+      } // 结束 realpath 比对
+      if (candidateCommonDir) { // 候选仓可解析 common-dir 时执行同源 Git 仓库比对
+        const existingCommonDir =
+          (await resolveGitCommonDirSafe(existing.repoRoot)) ?? // 优先解析主仓 common-dir
+          (await resolveGitCommonDirSafe(existing.worktreePath)); // 回退解析 worktree common-dir
+        if (existingCommonDir && existingCommonDir === candidateCommonDir) { // 同一 Git 公共仓（含 linked worktree）
+          throw new Error(`[REPO_ALREADY_ATTACHED] 同源 Git 仓库已以别名 "${existing.alias}" 挂载到当前工作区`); // 抛出受控错误码并指出已挂别名
+        } // 结束 common-dir 比对
+      } // 结束同源 common-dir 校验
+    } // 结束同源去重循环
+
+    const duplicateAlias = meta.repos.some( // 确认非同源后再校验不同仓间的别名冲突
       (item) => item.alias.toLowerCase() === normalizedAlias, // 复用已归一化的别名进行重名校验
     );
     if (duplicateAlias) {
       throw new Error(`工作区已存在别名 "${spec.alias}"`);
     }
 
-    const repoRoot = await assertValidGitRepo(spec.repoRoot);
     const worktreePath = resolveSafeWorktreeDir(meta.rootDir, spec.alias);
 
     const attempts: WorktreeAttempt[] = [];
     try {
-      await createSingleWorktree(repoRoot, worktreePath, spec, (attempt) => {
-        attempts.push(attempt);
-      });
+      await createSingleWorktree( // 改动原因：透传内部 createBranchOnly 语义至 Git 写入点（P1-09）；业务背景：Agent T2 路径在锁内原子使用 -b 防 TOCTOU，人工路径保持默认 false；影响范围：attachRepo
+        repoRoot,
+        worktreePath,
+        spec,
+        (attempt) => {
+          attempts.push(attempt);
+        },
+        { createBranchOnly: opts.createBranchOnly }, // 透传原子仅新建分支选项
+      );
     } catch (err) {
       await rollbackWorktrees(attempts, meta.rootDir, false, []); // 改动原因：对齐 rollbackWorktrees 新签名传入空根文件数组；业务背景：attachRepo 未创建或改写受管根文件；影响范围：attachRepo 失败回滚
       throw err;
@@ -2074,10 +2704,24 @@ export async function attachRepo(
       branch: spec.branch,
     };
 
-    const nextMeta: MultiRepoMeta = {
+    const auditEntry: ServiceAuditEntry = { // 改动原因：构造本次挂载审计条目并滚动写入最近 50 条（CONTRACT-MRS001-01）；业务背景：记录人/代理挂载来源与原因；影响范围：attachRepo
+      id: crypto.randomUUID(), // 唯一审计条目 ID
+      at: new Date().toISOString(), // ISO-8601 UTC 时间戳
+      action: "attach", // 挂载动作
+      actorType: opts.actor?.type ?? "human", // 缺省为人工操作
+      ...(opts.actor?.agentId ? { actorAgentId: opts.actor.agentId } : {}), // 代理操作附带会话 ID
+      repoId: added.id, // 新挂子仓 ID
+      alias: added.alias, // 新挂子仓别名
+      repoRoot: added.repoRoot, // 新挂子仓主仓路径
+      branch: added.branch, // 新挂子仓分支
+      ...(input.reason ? { reason: input.reason } : {}), // 可选挂载原因
+    }; // 结束挂载审计条目构造
+
+    const nextMeta = MultiRepoMetaSchema.parse({ // 改动原因：以 MultiRepoMetaSchema 产出规范化新元数据含滚动 50 条审计；业务背景：保证 AttachRepoOutput 契约与磁盘镜像完全一致；影响范围：attachRepo
       ...meta,
       repos: [...meta.repos, added],
-    };
+      serviceAuditLog: appendServiceAuditLog(meta.serviceAuditLog, auditEntry), // 滚动截断至 50 条
+    }); // 结束 nextMeta 构造
 
     let metadataCommitted = false;
     try {
@@ -2101,7 +2745,12 @@ export async function attachRepo(
     }
 
     index.set(input.workspaceId, nextMeta);
-    emitWorkspaceTopologyChanged(input.workspaceId);
+    emitWorkspaceTopologyChanged({ // 改动原因：提交成功后发射结构化 attached 拓扑事件（CONTRACT-MRS001-06）；业务背景：实时驱动侧栏与 watcher 刷新；影响范围：attachRepo
+      workspaceId: input.workspaceId, // 工作区 ID
+      action: "attached", // 挂载动作
+      repoCount: nextMeta.repos.length, // 挂载后成员数
+      updatedAt: new Date().toISOString(), // 变更时间
+    }); // 结束结构化拓扑事件发射
 
     return {
       workspaceId: input.workspaceId,
@@ -2112,71 +2761,133 @@ export async function attachRepo(
 }
 
 /**
- * 运行期从多仓工作区移除一个子仓 worktree；默认先校验工作区是否干净，非 force 拒绝移除脏仓。
- * T2 + T3: 先提交持久层（失败无副作用），再移除 Git worktree（失败回滚 metadata 与镜像），保证持久层与 Git 一致。
+ * 运行期从多仓工作区移除一个子仓 worktree。
+ * 改动原因：落地 MRS-001 锁内全量复验、双维度安全护栏、MRP2-001 `reviewedHashes` 同步清理与冻结先双写后删 worktree 提交序（DEC-MRS001-01/06）。
+ * 业务背景：严防末仓孤立、误删活跃会话/终端占用或领先 baseBranch 提交，并确保三类故障点下脏文件与持久层双向一致。
+ * 影响范围：index.server.ts (`multi_repo.detach_repo`)、TC-MRS001-04..08/24。
  */
 export async function detachRepo(
   paseo: ProvisionerPaseoApi,
-  rawInput: DetachRepoInput,
+  rawInput: DetachRepoRawInput, // 改动原因：接收 DetachRepoRawInput 兼容省略 force/acknowledgeTerminalCheckWarning；业务背景：CONTRACT-MRS001-04；影响范围：detachRepo
   opts: ProvisionerMutationOptions = {},
 ): Promise<DetachRepoOutput> {
-  const input = DetachRepoInputSchema.parse(rawInput);
+  const input = DetachRepoInputSchema.parse(rawInput); // 解析并应用默认值（force=false, acknowledgeTerminalCheckWarning=false）
+  if (opts.actor?.type === "agent" && input.force) { // 改动原因：Agent 严禁强制卸载双保险护栏（DEC-MRS001-06）；业务背景：防绕过 Schema 直接携带 force=true；影响范围：detachRepo
+    throw new Error("[FORCE_FORBIDDEN_FOR_AGENT] Agent 严禁强制移除成员服务，请由用户确认后在 UI 操作"); // 立即拒绝且零副作用
+  } // 结束 Agent 禁 force 校验
   const index = opts.index ?? defaultMultiRepoIndex;
 
   return withWorkspaceLock(input.workspaceId, async () => {
-    const { handle, meta } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId);
-    await verifyWorkspaceOwnership(handle, meta, opts.baseDir);
+    // 1. 复用 MRP2-001 既有的 strictRefresh 复读权威元数据与最新宿主目录绑定
+    const { handle, meta, workspaceDirectory } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId, { // 锁内强制刷新权威快照
+      strictRefresh: true, // 禁止回退陈旧缓存句柄
+    }); // 结束严格刷新
 
     const target = meta.repos.find((item) => item.id === input.repoId);
     if (!target) {
       throw new Error(`未在工作区 (${input.workspaceId}) 中找到子仓 ${input.repoId}`);
     }
 
-    const wtExists = await pathExists(target.worktreePath);
-    if (wtExists && !input.force) {
-      const statusOut = await runGit(target.worktreePath, ["status", "--porcelain=v1", "-z", "-uall"]);
-      const { dirtyCount, untrackedCount } = parsePorcelainStatusZ(statusOut);
-      if (dirtyCount > 0 || untrackedCount > 0) {
-        throw new Error(
-          `子仓 "${target.alias}" 存在未提交改动 (dirty=${dirtyCount}, untracked=${untrackedCount})，非 force 模式下拒绝移除`,
-        );
-      }
-    }
+    const wtExists = await pathExists(target.worktreePath); // 探测目标工作树是否物理存在（缺失时走 prune 路径）
+    await verifyWorkspaceOwnership( // 复用 39f3610 双向归属核验；目标物理存在时强制 requireExistingRepoIds
+      { directory: workspaceDirectory }, // 仅采信本次 strictRefresh 返回的最新宿主目录
+      meta, // 最新权威元数据
+      opts.baseDir, // 受管多仓根目录边界
+      wtExists ? { requireExistingRepoIds: [target.id] } : undefined, // 目录存在时强制双向 worktree 身份校验
+    ); // 结束所有权核验
 
-    const nextMeta: MultiRepoMeta = {
+    // 2. 末仓保护（不可移除最后一个成员服务，统一引导安全归档）
+    if (meta.repos.length <= 1) { // 末仓硬阻断
+      throw new Error("[LAST_REPO_FORBIDDEN] 最后一个成员服务不可移除，请改用「安全归档工作区」"); // 明确末仓错误码与引导
+    } // 结束末仓保护
+
+    // 3. 锁内复查活跃 Agent 与活跃 Terminal（防预检与提交之间状态漂移）
+    const resources = await inspectActiveRepoResources(paseo, input.workspaceId, meta, target, opts.callerAgentId); // 全量复查活跃资源
+    if (resources.blockingAgents.length > 0) { // 存在绑定到目标子仓的活跃会话一律硬阻断
+      const summary = resources.blockingAgents.map((a) => `${a.agentId}(${a.status}/${a.matchReason})`).join(", "); // 拼装占用摘要
+      throw new Error(`[ACTIVE_AGENT_BLOCKED] 子仓 "${target.alias}" 存在活跃会话占用，拒绝移除：${summary}`); // 抛出活跃会话阻断码
+    } // 结束活跃会话阻断
+    if (resources.blockingTerminals.length > 0) { // 存在位于目标子仓或其子目录的活跃终端一律硬阻断
+      const summary = resources.blockingTerminals.map((t) => `${t.terminalId}(${t.cwd})`).join(", "); // 拼装终端占用摘要
+      throw new Error(`[ACTIVE_TERMINAL_BLOCKED] 子仓 "${target.alias}" 存在活跃终端占用，拒绝移除：${summary}`); // 抛出活跃终端阻断码
+    } // 结束活跃终端阻断
+    if (resources.terminalCheckStatus !== "ok") { // 终端能力不可用或出错时按人工/Agent 差异化裁决
+      if (opts.actor?.type === "agent") { // Agent 路径一律 fail-closed 严拒
+        throw new Error(
+          `[TERMINAL_CHECK_UNAVAILABLE] 终端检查状态为 ${resources.terminalCheckStatus}（${resources.terminalCheckMessage ?? "无法校验活跃终端"}），Agent 拒绝自动卸载`,
+        ); // 抛出 Agent 终端不可用码
+      } // 结束 Agent 分支
+      if (!input.acknowledgeTerminalCheckWarning) { // 人工路径未显式确认终端能力告警时拒绝并附带最新状态详情
+        throw new Error(
+          `[TERMINAL_CHECK_WARNING_REQUIRED] 锁内终端复查状态为 ${resources.terminalCheckStatus}（${resources.terminalCheckMessage ?? "无法校验子仓活跃终端"}），请确认告警后重试`,
+        ); // 抛出需人工确认告警码（零文件/元数据写入）
+      } // 结束人工告警未确认拦截
+    } // 结束终端非 ok 状态裁决
+
+    // 4. 非强删执行双维度安全判定；强删精确核验 confirmAlias === target.alias
+    if (input.force) { // 人工强删逃生舱路径
+      if (input.confirmAlias !== target.alias) { // 严格区分大小写精确匹配目标子仓别名
+        throw new Error(`[CONFIRM_ALIAS_MISMATCH] 强删确认别名不匹配，请输入精确别名 "${target.alias}"`); // 抛出别名不匹配码
+      } // 结束强删别名校验
+    } else { // 普通安全移除路径
+      const detachSafety = await evaluateRepoDetachSafety(target); // 双维度独立核验（含领先 baseBranch 不因 upstream 短路）
+      if (!detachSafety.detachSafeToRemove) { // 任一维度不安全均拒绝移除并附具体原因
+        throw new Error(
+          `[REPO_NOT_CLEAN] 子仓 "${target.alias}" 不满足安全移除条件，非 force 模式下拒绝移除：${detachSafety.reasons.join("；")}`,
+        ); // 抛出标准不干净错误码与结构化原因
+      } // 结束双维度安全判定
+    } // 结束安全/强删分支
+
+    // 5. 构造同一份 nextMeta：移除目标仓 + 同步清理 MRP2-001 `${target.id}:*` 已阅映射（保留兄弟仓）+ 滚动追加审计日志
+    const reviewedPrefix = `${target.id}:`; // 目标子仓在 reviewedHashes 中的唯一前缀
+    const nextReviewedHashes: Record<string, string> = {}; // 构造清理后的已阅映射
+    for (const [key, hash] of Object.entries(meta.reviewedHashes ?? {})) { // 遍历既有已阅条目
+      if (!key.startsWith(reviewedPrefix)) { // 仅剔除目标子仓前缀条目，完整保留兄弟仓记录
+        nextReviewedHashes[key] = hash; // 保留兄弟仓已阅哈希
+      } // 结束前缀过滤
+    } // 结束已阅映射清理循环
+
+    const auditEntry: ServiceAuditEntry = { // 构造本次卸载审计条目
+      id: crypto.randomUUID(), // 审计条目唯一 ID
+      at: new Date().toISOString(), // ISO-8601 UTC 时间戳
+      action: "detach", // 卸载动作
+      actorType: opts.actor?.type ?? "human", // 操作者类型
+      ...(opts.actor?.agentId ? { actorAgentId: opts.actor.agentId } : {}), // 代理操作附带 ID
+      repoId: target.id, // 被移除子仓 ID
+      alias: target.alias, // 被移除子仓别名
+      repoRoot: target.repoRoot, // 被移除子仓主仓路径
+      branch: target.branch, // 被移除子仓分支
+      ...(input.reason ? { reason: input.reason } : {}), // 可选移除原因
+      ...(input.force ? { force: true } : {}), // 强删操作显式记录 force=true
+    }; // 结束卸载审计条目构造
+
+    const nextMeta = MultiRepoMetaSchema.parse({ // 产出规范化新元数据快照
       ...meta,
-      repos: meta.repos.filter((item) => item.id !== input.repoId),
-    };
+      repos: meta.repos.filter((item) => item.id !== input.repoId), // 移除目标子仓
+      reviewedHashes: nextReviewedHashes, // 写入已清理残留前缀的已阅映射确保 metaFingerprint 无污染
+      serviceAuditLog: appendServiceAuditLog(meta.serviceAuditLog, auditEntry), // 滚动保留最近 50 条审计
+    }); // 结束 nextMeta 构造
 
-    await handle.setMetadata({ multiRepo: nextMeta });
-    try {
-      await writeMetaMirrorFile(meta.rootDir, nextMeta);
-    } catch (err) {
-      try {
-        await handle.setMetadata({ multiRepo: meta });
-      } catch (rollbackErr) {
-        throw new Error(
-          `detachRepo 写入镜像失败 (${formatErrorMessage(err)})，且回滚远端 metadata 失败 (${formatErrorMessage(rollbackErr)})；工作区元数据可能不一致`,
-        );
-      }
-      throw err;
-    }
+    // 6. 冻结提交序 ①：先原子双写远端 metadata 与磁盘镜像（直接复用 39f3610 persistWorkspaceMetaWithRollback，任一失败中止且 worktree 完好）
+    await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "detachRepo", opts.hooks?.beforeMirrorWrite); // 先双写持久层再动磁盘工作树
 
+    // 7. 冻结提交序 ②：再移除 Git worktree（缺失则 prune；失败时双向补偿回滚 prevMeta 至远端与镜像，零索引/事件）
     if (wtExists) {
       const removeArgs = input.force
         ? ["worktree", "remove", "--force", target.worktreePath]
         : ["worktree", "remove", target.worktreePath];
       try {
+        await opts.hooks?.beforeWorktreeRemove?.(); // 可选测试账本与故障注入钩子
         await runGit(target.repoRoot, removeArgs);
       } catch (err) {
         const rollbackErrors: string[] = [];
         try {
-          await handle.setMetadata({ multiRepo: meta });
+          await handle.setMetadata({ multiRepo: meta }); // 双向补偿恢复远端权威 prevMeta
         } catch (rollbackErr) {
           rollbackErrors.push(`metadata 回滚失败: ${formatErrorMessage(rollbackErr)}`);
         }
         try {
-          await writeMetaMirrorFile(meta.rootDir, meta);
+          await writeMetaMirrorFile(meta.rootDir, meta); // 双向补偿恢复磁盘镜像 prevMeta
         } catch (mirrorErr) {
           rollbackErrors.push(`镜像回滚失败: ${formatErrorMessage(mirrorErr)}`);
         }
@@ -2191,8 +2902,14 @@ export async function detachRepo(
       await pruneSingleMissingWorktreeAdmin(target.repoRoot, target.worktreePath).catch(() => {});
     }
 
+    // 8. 冻结提交序 ③：仅前两步均成功后更新内存索引并发射结构化拓扑事件
     index.set(input.workspaceId, nextMeta);
-    emitWorkspaceTopologyChanged(input.workspaceId);
+    emitWorkspaceTopologyChanged({ // 发射结构化 detached 拓扑事件（CONTRACT-MRS001-06）
+      workspaceId: input.workspaceId, // 工作区 ID
+      action: "detached", // 卸载动作
+      repoCount: nextMeta.repos.length, // 剩余成员仓数量
+      updatedAt: new Date().toISOString(), // 变更时间
+    }); // 结束结构化拓扑事件发射
 
     return {
       workspaceId: input.workspaceId,
@@ -2478,15 +3195,20 @@ export async function cleanupArchivedMultiRepo(
 
   if (result.handled) {
     index.delete(workspace.id);
-    emitWorkspaceTopologyChanged(workspace.id);
+    emitWorkspaceTopologyChanged({ // 改动原因：归档清理成功后发射结构化 archived 拓扑事件（CONTRACT-MRS001-06）；业务背景：供全局拓扑订阅实时移除工作区；影响范围：cleanupArchivedMultiRepo
+      workspaceId: workspace.id, // 被归档工作区 ID
+      action: "archived", // 归档动作
+      repoCount: 0, // 归档后归零
+      updatedAt: new Date().toISOString(), // 归档时间
+    }); // 结束归档拓扑事件发射
   }
 
   return result;
 }
 
 /**
- * 改动原因：抽出多仓元数据与磁盘镜像的原子双写及失败补偿回滚辅助函数（Phase 2 / DEC-MRP2001-02）。
- * 业务背景：统一供 `setBaseBranch`、`setFileReviewed`、`pruneRepoReviewedHashes` 复用，确保镜像写入失败时补偿回滚远端 metadata，双失败抛出明确中文告警。
+ * 改动原因：抽出多仓元数据与磁盘镜像的原子双写及失败补偿回滚辅助函数（Phase 2 / DEC-MRP2001-02 + MRS-001 复用）。
+ * 业务背景：统一供 `detachRepo`、`setBaseBranch`、`setFileReviewed`、`pruneRepoReviewedHashes` 复用，确保镜像写入失败时补偿回滚远端 metadata，双失败抛出明确中文告警。
  * 影响范围：server/provisioner.ts。
  */
 async function persistWorkspaceMetaWithRollback( // 双写远端 metadata 与磁盘镜像，失败时执行补偿回滚
@@ -2494,9 +3216,11 @@ async function persistWorkspaceMetaWithRollback( // 双写远端 metadata 与磁
   prevMeta: MultiRepoMeta, // 写入前的旧权威元数据（用于失败补偿）
   nextMeta: MultiRepoMeta, // 待落盘的新权威元数据
   actionLabel: string, // 调用方动作名用于清晰错误归因
+  beforeMirrorWrite?: () => void | Promise<void>, // 改动原因：增加可选镜像写入前测试钩子；业务背景：供 TC-MRS001-24 账本校验与镜像写故障注入；影响范围：persistWorkspaceMetaWithRollback
 ): Promise<void> { // 双写成功返回，任一失败按规补偿并抛错
   await handle.setMetadata({ multiRepo: nextMeta }); // 1. 先提交远端权威 metadata
   try { // 2. 再原子替换聚合根目录 `.multi-repo.json` 镜像
+    await beforeMirrorWrite?.(); // 可选测试账本/故障注入钩子
     await writeMetaMirrorFile(prevMeta.rootDir, nextMeta); // 原子写镜像文件
   } catch (err) { // 镜像写失败时强制补偿回滚远端 metadata 至旧快照
     try { // 尝试回滚远端 metadata
@@ -2717,3 +3441,720 @@ export async function pruneRepoReviewedHashes( // 自动回收单仓已无改动
     return prunedCount; // 返回本次实际清理的 key 数量
   }); // 结束工作区写锁临界区
 } // 结束 pruneRepoReviewedHashes
+
+// 改动原因：定义单仓升级主干分支识别集合；业务背景：处于主干分支或 detached HEAD 时统一按 feat/<slug> 推导建议分支名；影响范围：suggestUpgradeSourceBranch
+const UPGRADE_TRUNK_BRANCHES = new Set<string>(["main", "master", "develop", "dev", "trunk"]); // 常见主干分支名集合
+
+/**
+ * 改动原因：通过 `git rev-parse --path-format=absolute --git-common-dir` 还原真实主仓根路径（兼容 linked worktree）；
+ * 业务背景：TC-MRS001-17/18 要求对原生单仓的 linked worktree（如 `api-linked`）还原出真实主仓 `apiRepo` 而非 worktree 目录本身；
+ * 影响范围：preUpgradeCheck / upgradeSingleWorkspaceToMultiRepo。
+ */
+async function resolveRealRepoRootFromWorktree(workspaceDir: string): Promise<string | null> { // 从任意工作树目录解析真实主仓根目录
+  try { // 验证目录处于合法 Git 工作树内
+    const inside = (await runGit(workspaceDir, ["rev-parse", "--is-inside-work-tree"])).trim(); // 检查是否为 Git 工作树
+    if (inside !== "true") return null; // 非工作树目录返回 null
+  } catch { // 非 Git 目录或不可访问直接返回 null
+    return null; // 安全回退 null
+  } // 结束工作树合法性检查
+
+  try { // 通过 --git-common-dir 获取公共 .git 目录绝对路径
+    const rawCommonDir = (await runGit(workspaceDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(); // 读取公共 gitdir
+    if (!rawCommonDir) return null; // 空结果返回 null
+    const realCommonDir = await realpathSafe(rawCommonDir); // 展开符号链接消除 macOS /var 与 /private/var 偏差
+    if (path.basename(realCommonDir) === ".git") { // 标准非裸主仓：<repoRoot>/.git
+      return await realpathSafe(path.dirname(realCommonDir)); // 剥离 /.git 并返回物理主仓根路径
+    } // 结束标准 .git 分支
+    const toplevel = (await runGit(workspaceDir, ["rev-parse", "--show-toplevel"])).trim(); // 非标准 gitdir 回退至顶层目录
+    return toplevel ? await realpathSafe(toplevel) : null; // 返回规范化物理路径
+  } catch { // 命令失败安全返回 null
+    return null; // 避免中断只读预检
+  } // 结束公共目录还原
+} // 结束 resolveRealRepoRootFromWorktree
+
+/**
+ * 改动原因：从目录名清洗推导出合法的 `SafeSlugSchema` 字符串；
+ * 业务背景：CONTRACT-MRS001-07 要求主干/detached 分支在调用方省略 `slug` 时按目录名推导 `feat/<slug>`；
+ * 影响范围：preUpgradeCheck。
+ */
+function deriveSafeSlugFromDirName(dirName: string): string { // 将仓库目录名归一化为合法 slug
+  const cleaned = dirName // 清洗目录名字符集
+    .trim() // 去首尾空白
+    .toLowerCase() // 转为小写
+    .replace(/[^a-z0-9._-]+/g, "-") // 将非法字符替换为连字符
+    .replace(/^[._-]+|[._-]+$/g, ""); // 去除首尾特殊字符
+  if (cleaned && SafeSlugSchema.safeParse(cleaned).success) { // 命中合法 slug 直接返回
+    return cleaned; // 返回清洗后的目录 slug
+  } // 结束合法校验
+  return "multi-repo"; // 极端目录名兜底安全 slug
+} // 结束 deriveSafeSlugFromDirName
+
+/**
+ * 改动原因：在未显式提供 `sourceAlias` 时从真实主仓根目录派生合法安全子仓别名；
+ * 业务背景：确保自动派生的源仓别名满足 `SafeAliasSchema` 且不撞上聚合根保留文件名（`.multi-repo.json`/`AGENTS.md`）；
+ * 影响范围：upgradeSingleWorkspaceToMultiRepo。
+ */
+function deriveSafeAliasFromRepoRoot(repoRoot: string): string { // 从主仓根路径派生安全子仓别名
+  const rawBase = path.basename(repoRoot).trim(); // 取主仓目录名
+  let candidate = rawBase // 归一化字符集
+    .replace(/[^a-zA-Z0-9._-]+/g, "-") // 替换非法字符
+    .replace(/^[._-]+|[._-]+$/g, ""); // 去除首尾特殊符号
+  if (!candidate || !SafeAliasSchema.safeParse(candidate).success) { // 不合法时使用安全兜底名
+    candidate = "source-repo"; // 兜底源仓别名
+  } // 结束合法性兜底
+  if (RESERVED_ROOT_FILENAMES.has(candidate.toLowerCase())) { // 避免与受管根文件重名
+    candidate = `${candidate}-repo`; // 追加后缀避让保留名
+  } // 结束保留名避让
+  return candidate; // 返回最终安全别名
+} // 结束 deriveSafeAliasFromRepoRoot
+
+/**
+ * 改动原因：根据源仓当前分支、默认分支、可选 slug 与已存在分支集合推导建议新分支名（含 `-2` 递增避让）；
+ * 业务背景：TC-MRS001-17/18 要求特性分支推导 `<branch>-multi`、主干/detached 推导 `feat/<slug>`，已占自动递增 `-2`/`-3`；
+ * 影响范围：preUpgradeCheck。
+ */
+function suggestUpgradeSourceBranch(params: { // 推导并避让冲突的建议升级源分支名
+  repoRoot: string; // 真实主仓根路径（省略 slug 时用于推导目录名）
+  currentBranch: string | null; // 当前分支名（detached HEAD 为 null）
+  defaultBranch: string | null; // 主仓默认分支名
+  slug?: string; // 可选前端传入的当前 slug
+  localBranches: readonly string[]; // 本地已有分支列表
+  occupiedByWorktrees: Readonly<Record<string, string>>; // worktree 占用分支映射
+}): string { // 返回保证合法且不与本地分支冲突的建议分支名
+  const trunkSet = new Set(UPGRADE_TRUNK_BRANCHES); // 复制默认主干分支集合
+  if (params.defaultBranch) { // 将仓库自身识别的 defaultBranch 视为主干
+    trunkSet.add(params.defaultBranch); // 追加默认分支
+  } // 结束主干集合构造
+
+  const isFeatureBranch = Boolean(params.currentBranch && !trunkSet.has(params.currentBranch)); // 判断当前是否处于非主干特性分支
+  let baseCandidate: string; // 建议分支基准名
+  if (isFeatureBranch) { // 特性分支按 <currentBranch>-multi 推导
+    baseCandidate = `${params.currentBranch}-multi`; // 拼接 -multi 后缀
+  } else { // 主干分支或 detached HEAD 统一按 feat/<slug> 推导
+    const effectiveSlug = params.slug ?? deriveSafeSlugFromDirName(path.basename(params.repoRoot)); // 优先用动态传入 slug，否则按主仓目录名推导
+    baseCandidate = `feat/${effectiveSlug}`; // 组装 feat/<slug> 建议名
+  } // 结束基准名推导
+
+  if (!SafeBranchNameSchema.safeParse(baseCandidate).success) { // 异常分支字符兜底安全名
+    const fallbackSlug = params.slug ?? deriveSafeSlugFromDirName(path.basename(params.repoRoot)); // 使用安全 slug
+    baseCandidate = `feat/${fallbackSlug}`; // 回退至安全分支名
+  } // 结束合法性兜底
+
+  const occupied = new Set<string>([ // 合并本地已有分支与 worktree 占用分支
+    ...params.localBranches, // 全部本地分支
+    ...Object.keys(params.occupiedByWorktrees), // 全部 worktree 占用分支
+  ]); // 结束已占用集合
+
+  if (!occupied.has(baseCandidate)) { // 基准名未被占用时直接采用
+    return baseCandidate; // 返回无冲突建议分支
+  } // 结束直接命中分支
+
+  for (let suffix = 2; suffix < 1000; suffix++) { // 已被占用时从 -2 起顺序递增避让
+    const nextCandidate = `${baseCandidate}-${suffix}`; // 生成递增候选分支名
+    if (!occupied.has(nextCandidate)) { // 找到首个未占用分支名
+      return nextCandidate; // 返回避让后的建议分支
+    } // 结束空闲判定
+  } // 结束避让循环
+  return `${baseCandidate}-${Date.now()}`; // 极端情况时间戳兜底
+} // 结束 suggestUpgradeSourceBranch
+
+/**
+ * 改动原因：分页枚举源工作区可移交候选活跃会话并在应用侧严格筛选排序；
+ * 业务背景：TC-MRS001-17 要求支持乱序多页 `agents.list`、过滤异 workspace/已归档/background/internal，并按「主会话优先 + 同级 updatedAt 降序」稳定排序；
+ * 影响范围：preUpgradeCheck。
+ */
+async function collectUpgradeCandidateAgents( // 收集并排序源工作区候选活跃会话
+  paseo: ProvisionerPaseoApi, // 宿主 API 句柄
+  sourceWorkspaceId: string, // 目标源原生单仓工作区 ID
+): Promise<UpgradeCandidateAgent[]> { // 返回过滤排序后的候选会话列表
+  if (typeof paseo.agents?.list !== "function") { // 宿主不支持会话枚举时返回空列表
+    return []; // 返回空候选集
+  } // 结束能力判定
+
+  const seenIds = new Set<string>(); // 跨页去重集合
+  const matched: UpgradeCandidateAgent[] = []; // 收集符合条件的候选会话
+  let cursor: string | undefined; // 当前分页游标
+
+  try { // 分页拉取全部会话并在内存精确过滤（不依赖宿主服务端排序或单字段过滤）
+    for (let page = 0; page < 50; page++) { // 设置安全页数上限防止异常游标死循环
+      const pageOpt = cursor ? { limit: 100, cursor } : { limit: 100 }; // 构造分页参数
+      const res = await paseo.agents.list({ // 请求单页会话列表
+        filter: { // 显式排除归档/后台/内部（内存仍做二次强制过滤以兼容未过滤 mock）
+          includeArchived: false, // 排除已归档
+          includeBackground: false, // 排除后台会话
+          includeInternal: false, // 排除内部会话
+        }, // 结束过滤参数
+        page: pageOpt, // 分页游标
+      }); // 结束单页拉取
+
+      for (const rawEntry of res.entries ?? []) { // 先解包真实 { agent, project }，再在应用侧执行严格归属与资格过滤（P0-01）
+        const agent = unwrapAgentDirectoryEntry(rawEntry); // 改动原因：解包 entry.agent 修复升级预检把全部候选滤空走 skipped 的缺陷（P0-01）；业务背景：对齐 FetchAgentsResponseMessageSchema；影响范围：collectUpgradeCandidateAgents
+        if (!agent || !agent.id) continue; // 忽略无效空条目
+        if (seenIds.has(agent.id)) continue; // 跨页去重
+        seenIds.add(agent.id); // 登记已见 ID
+        if (agent.workspaceId !== sourceWorkspaceId) continue; // 严格仅限源单仓工作区
+        if (agent.archivedAt) continue; // 排除已归档会话
+        if (agent.background) continue; // 排除后台会话
+        if (agent.internal) continue; // 排除内部会话
+
+        const provider = readNonEmptyString(agent.provider); // 提取可选提供方
+        const model = readNonEmptyString(agent.model) ?? readNonEmptyString(agent.runtimeInfo?.model); // 提取可选模型 ID（兼容 runtimeInfo.model）
+        matched.push({ // 投影为标准 UpgradeCandidateAgent
+          agentId: agent.id, // 会话 ID
+          title: agent.title ?? null, // 会话标题（缺省归一化为 null）
+          status: readNonEmptyString(agent.status) ?? "idle", // 会话状态（缺省按 idle）
+          ...(provider ? { provider } : {}), // 可选提供方
+          ...(model ? { model } : {}), // 可选模型
+          ...(agent.parentAgentId !== undefined ? { parentAgentId: agent.parentAgentId } : {}), // 保留父会话 ID 区分主/子会话
+          updatedAt: readNonEmptyString(agent.updatedAt) ?? new Date(0).toISOString(), // 最近更新时间（缺省置零纪元）
+        }); // 结束候选追加
+      } // 结束当页遍历
+
+      if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) { // 无下一页时终止分页
+        break; // 退出循环
+      } // 结束翻页终止判断
+      cursor = res.pageInfo.nextCursor; // 推进游标
+    } // 结束分页循环
+  } catch { // 只读预检遇到会话枚举异常时降级为空候选列表，不阻塞用户跳过 Handoff 直接升级
+    return []; // 返回空列表
+  } // 结束容错捕获
+
+  matched.sort((a, b) => { // 排序：主会话（无 parentAgentId）优先，同级按 updatedAt 降序，再按 agentId 稳定兜底
+    const aRank = a.parentAgentId ? 1 : 0; // 主会话权重 0，子会话权重 1
+    const bRank = b.parentAgentId ? 1 : 0; // 主会话权重 0，子会话权重 1
+    if (aRank !== bRank) return aRank - bRank; // 主会话恒排在子会话之前
+
+    const aTime = Date.parse(a.updatedAt); // 解析时间戳比较
+    const bTime = Date.parse(b.updatedAt); // 解析时间戳比较
+    if (!Number.isNaN(aTime) && !Number.isNaN(bTime) && aTime !== bTime) { // 有效时间戳按降序排列
+      return bTime - aTime; // 更新更晚的排在前
+    } // 结束时间戳降序
+    if (a.updatedAt !== b.updatedAt) { // 非标准日期字符串按字典序降序
+      return b.updatedAt.localeCompare(a.updatedAt); // 字符串降序兜底
+    } // 结束字符串降序
+    return a.agentId.localeCompare(b.agentId); // 最终按 agentId 升序保持确定性
+  }); // 结束排序
+
+  return matched; // 返回排序后的候选会话数组
+} // 结束 collectUpgradeCandidateAgents
+
+/**
+ * 改动原因：实现 CONTRACT-MRS001-07 存量原生单仓升级前只读权威预检（`preUpgradeCheck`）；
+ * 业务背景：实时校验源工作区是否为可升级的原生 Git 单仓、经 `--git-common-dir` 还原真实主仓根、实时统计脏工作区计数（含仅 `git add`）、推导动态建议新分支与排序候选活跃会话；
+ * 影响范围：index.server.ts (`multi_repo.pre_upgrade_check`)、T4 客户端升级向导、TC-MRS001-17/18。
+ */
+export async function preUpgradeCheck( // 导出原生单仓升级前只读权威预检入口
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
+  rawInput: PreUpgradeCheckInput, // 升级预检入参
+): Promise<PreUpgradeCheckOutput> { // 返回权威预检快照
+  const input = PreUpgradeCheckInputSchema.parse(rawInput); // 校验入参合法性
+
+  const buildNotUpgradable = (reason: string): PreUpgradeCheckOutput => ({ // 构造统一不可升级返回结构
+    isUpgradable: false, // 不可升级标记
+    reason, // 不可升级明确原因
+    sourceWorkspaceId: input.sourceWorkspaceId, // 源工作区 ID
+    isDirty: false, // 脏状态置 false
+    stagedCount: 0, // 已暂存计数置 0
+    unstagedCount: 0, // 未暂存计数置 0
+    untrackedCount: 0, // 未跟踪计数置 0
+    candidateAgents: [], // 空候选会话列表
+  }); // 结束不可升级响应构造
+
+  const handle = paseo.workspaces.ref(input.sourceWorkspaceId); // 获取源工作区句柄
+  let snapshot: Awaited<ReturnType<NonNullable<ProvisionerWorkspaceHandle["refresh"]>>> = null; // 存放权威刷新快照
+  if (typeof handle.refresh === "function") { // 优先调用 refresh 获取最新宿主快照
+    try { // 捕获刷新异常
+      snapshot = await handle.refresh(); // 刷新源工作区快照
+    } catch (err) { // 刷新异常按不可访问处理
+      return buildNotUpgradable(`无法读取源工作区快照: ${formatErrorMessage(err)}`); // 返回不可升级原因
+    } // 结束刷新异常捕获
+    if (!snapshot) { // 刷新返回空表示源工作区不存在
+      return buildNotUpgradable("源工作区不存在或已被移除"); // 返回不可升级原因
+    } // 结束空快照判定
+  } // 结束 refresh 流程
+
+  const metadata = snapshot?.metadata ?? handle.metadata ?? null; // 读取源工作区元数据
+  if (metadata && "multiRepo" in metadata && metadata.multiRepo !== undefined && metadata.multiRepo !== null) { // 已有 multiRepo 元数据禁止重复升级
+    return buildNotUpgradable("该工作区已是多仓库工作区，无需再次升级"); // 返回不可升级原因
+  } // 结束已多仓拦截
+
+  const projectKind = readNonEmptyString(snapshot?.projectKind); // 提取宿主项目类型
+  if (projectKind && projectKind.toLowerCase() !== "git") { // 非 Git 项目类型直接拒绝升级
+    return buildNotUpgradable(`该工作区项目类型 (${projectKind}) 不是原生 Git 仓库，不支持升级为多仓`); // 返回不可升级原因
+  } // 结束非 Git 类型拦截
+
+  const workspaceDir = // 提取权威工作区目录路径
+    readNonEmptyString(snapshot?.workspaceDirectory) ?? // 优先 Paseo 0.18.1 真实字段
+    readNonEmptyString(snapshot?.directory) ?? // 其次兼容 directory 字段
+    readNonEmptyString(handle.directory); // 最后回退句柄目录
+  if (!workspaceDir) { // 缺少有效目录不可升级
+    return buildNotUpgradable("源工作区缺少有效目录路径，无法升级"); // 返回不可升级原因
+  } // 结束空目录拦截
+
+  const repoRoot = await resolveRealRepoRootFromWorktree(workspaceDir); // 经 --git-common-dir 还原真实主仓根（兼容 linked worktree）
+  if (!repoRoot) { // 非合法 Git 工作树不可升级
+    return buildNotUpgradable("源工作区目录不是有效的 Git 仓库工作树，无法升级"); // 返回不可升级原因
+  } // 结束非 Git 工作树拦截
+
+  let headSha: string; // 源工作区当前 40 位 HEAD SHA
+  try { // 读取精确 40 位 HEAD 提交 SHA
+    headSha = (await runGit(workspaceDir, ["rev-parse", "--verify", "HEAD"])).trim(); // 校验并解析 HEAD
+  } catch { // unborn 仓库尚无 HEAD 提交时不可基于 HEAD 派生新分支
+    return buildNotUpgradable("源 Git 工作区尚无任何提交（HEAD 不存在），请先创建初始提交后再升级"); // 返回不可升级原因
+  } // 结束 HEAD 解析
+
+  const [currentBranchRaw, statusOut, branchInfo, candidateAgents] = await Promise.all([ // 并发读取当前分支、脏状态、主仓分支列表与候选会话
+    runGit(workspaceDir, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => ""), // detached HEAD 时安全返回空串
+    runGit(workspaceDir, ["status", "--porcelain=v1", "-z", "-uall"]), // 实时扫描工作树全部暂存/未暂存/未跟踪改动
+    listBranches(repoRoot), // 枚举主仓默认分支、本地分支与 worktree 占用映射
+    collectUpgradeCandidateAgents(paseo, input.sourceWorkspaceId), // 分页过滤并排序候选活跃会话
+  ]); // 结束并发采集
+
+  const currentBranch = currentBranchRaw.trim() || null; // detached HEAD 归一化为 null
+  const parsedStatus = parsePorcelainStatusDetailedZ(statusOut); // 精确拆分 staged / unstaged / untracked
+  const stagedCount = parsedStatus.staged.length; // 已暂存文件数（仅 git add 即 >= 1）
+  const unstagedCount = parsedStatus.unstaged.length; // 未暂存变更文件数
+  const untrackedCount = parsedStatus.untracked.length; // 未跟踪文件数
+  const isDirty = stagedCount > 0 || unstagedCount > 0 || untrackedCount > 0; // 任一维度非空即判脏
+
+  const suggestedSourceBranch = suggestUpgradeSourceBranch({ // 推导动态且自动避让冲突的建议新分支
+    repoRoot, // 真实主仓根
+    currentBranch, // 当前分支或 null
+    defaultBranch: branchInfo.defaultBranch, // 主仓默认分支
+    slug: input.slug, // 可选用户已填 slug
+    localBranches: branchInfo.localBranches, // 本地已有分支
+    occupiedByWorktrees: branchInfo.occupiedByWorktrees, // worktree 占用映射
+  }); // 结束分支建议推导
+
+  const projectId = readNonEmptyString(snapshot?.projectId); // 提取可选项目 ID
+  const defaultSourceAgentId = candidateAgents[0]?.agentId; // 默认推荐排序首项候选会话（无候选时为 undefined）
+
+  return { // 返回权威预检结果
+    isUpgradable: true, // 符合原生单仓升级条件
+    sourceWorkspaceId: input.sourceWorkspaceId, // 源工作区 ID
+    ...(projectId ? { projectId } : {}), // 可选项目 ID
+    repoRoot, // 真实主仓根路径
+    currentBranch, // 当前分支名或 null
+    headSha, // 当前 40 位 HEAD SHA
+    ...(branchInfo.defaultBranch ? { defaultBranch: branchInfo.defaultBranch } : {}), // 可选默认分支
+    isDirty, // 实时工作区脏标志
+    stagedCount, // 已暂存文件数
+    unstagedCount, // 未暂存文件数
+    untrackedCount, // 未跟踪文件数
+    suggestedSourceBranch, // 建议新分支名
+    candidateAgents, // 过滤排序后的候选会话列表
+    ...(defaultSourceAgentId ? { defaultSourceAgentId } : {}), // 默认推荐源会话 ID
+  }; // 结束预检结果返回
+} // 结束 preUpgradeCheck
+
+/**
+ * 改动原因：实现 CONTRACT-MRS001-05 存量原生单仓升级为多仓工作区（`upgradeSingleWorkspaceToMultiRepo`）；
+ * 业务背景：
+ * 1. 在源工作区互斥锁内重新验证 `refresh`/脏状态（含仅 `git add` 拒 `[SOURCE_WORKSPACE_DIRTY]`）/`expectedHeadSha`（`[SOURCE_HEAD_CHANGED]`）/分支占用（`[BRANCH_ALREADY_EXISTS]`）；
+ * 2. 基于实时 `headSha` 创建源仓新分支 worktree 完整保留未推送本地提交，并创建全部追加兄弟仓 worktree，任一步失败全量逆序回滚；
+ * 3. 新多仓建好后立即更新 `MultiRepoIndex` 并发射 `action: "upgraded"` 结构化拓扑事件，绝不修改原单仓与旧会话；
+ * 4. 在独立 `try/catch` 容错边界执行 `executeUpgradeHandoff`，Handoff 失败绝不回滚新多仓，且仅在 `next.sourceAgentId` 经正向校验合法时才同步写入顶层 `upgradedFrom.sourceAgentId`；
+ * 影响范围：index.server.ts (`multi_repo.upgrade_to_multi_repo`)、TC-MRS001-17/18/21。
+ */
+export async function upgradeSingleWorkspaceToMultiRepo( // 导出原生单仓升级为多仓工作区主入口
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
+  settings: MultiRepoSettings, // 插件设置（含 workspaceBaseDir）
+  rawInput: UpgradeToMultiRepoRawInput, // 升级提交原始入参
+  opts: ProvisionerMutationOptions = {}, // 可选多仓内存索引等配置
+): Promise<UpgradeToMultiRepoOutput> { // 返回新建多仓信息与独立容错 Handoff 结果
+  try { // 改动原因：升级入口外层统一脱敏全部越界抛错（P1-05 F3）；业务背景：保留业务错误码与可读性同时杜绝任何阶段异常夹带凭据原值泄露；影响范围：upgradeSingleWorkspaceToMultiRepo
+  const input = UpgradeToMultiRepoInputSchema.parse(rawInput); // 解析并校验全部升级入参
+  const index = opts.index ?? defaultMultiRepoIndex; // 获取目标多仓内存索引
+
+  // 阶段 A：在源工作区串行锁内完成权威复验并原子创建新多仓工作区（失败全量回滚、零残留目录）
+  const createdPhase = await withWorkspaceLock(input.sourceWorkspaceId, async () => { // 锁内串行防并发竞态漂移
+    const sourceHandle = paseo.workspaces.ref(input.sourceWorkspaceId); // 获取源单仓工作区句柄
+    let snapshot: Awaited<ReturnType<NonNullable<ProvisionerWorkspaceHandle["refresh"]>>> = null; // 源工作区权威快照
+    if (typeof sourceHandle.refresh === "function") { // 写路径强制刷新源工作区最新状态
+      snapshot = await sourceHandle.refresh(); // 刷新源快照
+      if (!snapshot) { // 源工作区不存在时立即拒绝
+        throw new Error(`源工作区 (${input.sourceWorkspaceId}) 不存在或已被移除`); // 抛出明确错误
+      } // 结束空快照检查
+    } // 结束刷新流程
+
+    const sourceMetadata = snapshot?.metadata ?? sourceHandle.metadata ?? null; // 读取源工作区元数据
+    if (sourceMetadata && "multiRepo" in sourceMetadata && sourceMetadata.multiRepo !== undefined && sourceMetadata.multiRepo !== null) { // 防止重复升级已多仓工作区
+      throw new Error(`源工作区 (${input.sourceWorkspaceId}) 已是多仓库工作区，拒绝重复升级`); // 抛出冲突错误
+    } // 结束已多仓检查
+
+    const projectKind = readNonEmptyString(snapshot?.projectKind); // 读取源项目类型
+    if (projectKind && projectKind.toLowerCase() !== "git") { // 非 Git 工作区禁止升级
+      throw new Error(`源工作区 (${input.sourceWorkspaceId}) 类型为 ${projectKind}，不是原生 Git 仓库`); // 抛出类型错误
+    } // 结束类型检查
+
+    const sourceWorkspaceDir = // 提取权威源工作区目录
+      readNonEmptyString(snapshot?.workspaceDirectory) ?? // 优先 Paseo 0.18.1 字段
+      readNonEmptyString(snapshot?.directory) ?? // 兼容 directory 字段
+      readNonEmptyString(sourceHandle.directory); // 兜底句柄目录
+    if (!sourceWorkspaceDir) { // 缺失目录拒绝升级
+      throw new Error(`源工作区 (${input.sourceWorkspaceId}) 缺少有效目录路径`); // 抛出目录缺失错误
+    } // 结束空目录拦截
+
+    const sourceRepoRoot = await resolveRealRepoRootFromWorktree(sourceWorkspaceDir); // 经 --git-common-dir 还原真实主仓根
+    if (!sourceRepoRoot) { // 非法 Git 工作树拒绝升级
+      throw new Error(`源工作区目录 (${sourceWorkspaceDir}) 不是有效的 Git 仓库工作树`); // 抛出非法仓错误
+    } // 结束主仓还原校验
+
+    // 1. 锁内复查工作区脏状态（含仅 git add 暂存、未暂存与未跟踪文件），脏仓零副作用拒 [SOURCE_WORKSPACE_DIRTY]
+    const statusOut = await runGit(sourceWorkspaceDir, ["status", "--porcelain=v1", "-z", "-uall"]); // 实时检查工作树状态
+    const parsedStatus = parsePorcelainStatusDetailedZ(statusOut); // 拆分暂存/未暂存/未跟踪
+    if (parsedStatus.staged.length > 0 || parsedStatus.unstaged.length > 0 || parsedStatus.untracked.length > 0) { // 任一维度脏即硬阻断
+      throw new Error( // 抛出标准错误码 [SOURCE_WORKSPACE_DIRTY]
+        `[SOURCE_WORKSPACE_DIRTY] 源工作区 (${input.sourceWorkspaceId}) 存在未提交改动（staged=${parsedStatus.staged.length}, unstaged=${parsedStatus.unstaged.length}, untracked=${parsedStatus.untracked.length}），请先提交或暂存后再升级`,
+      ); // 结束脏仓异常
+    } // 结束脏仓复验
+
+    // 2. 锁内复查当前 HEAD SHA，若与预检 expectedHeadSha 漂移则零副作用拒 [SOURCE_HEAD_CHANGED]
+    const currentHeadSha = (await runGit(sourceWorkspaceDir, ["rev-parse", "--verify", "HEAD"])).trim(); // 读取实时 40 位 HEAD SHA
+    if (input.expectedHeadSha && currentHeadSha.toLowerCase() !== input.expectedHeadSha.toLowerCase()) { // HEAD 发生漂移时阻断升级
+      throw new Error( // 抛出标准错误码 [SOURCE_HEAD_CHANGED]
+        `[SOURCE_HEAD_CHANGED] 源工作区 HEAD 已从 ${input.expectedHeadSha} 变为 ${currentHeadSha}，请刷新预检后再确认升级`,
+      ); // 结束漂移异常
+    } // 结束 HEAD 漂移复验
+
+    // 3. 锁内复查源目标分支是否已在主仓存在或被 worktree 占用，冲突零副作用拒 [BRANCH_ALREADY_EXISTS]
+    const [sourceBranchInfo, sourceBranchExistsLocally, currentBranchRaw] = await Promise.all([ // 并发读取主仓分支与当前分支信息
+      listBranches(sourceRepoRoot), // 读取默认分支与 worktree 占用映射
+      localBranchExists(sourceRepoRoot, input.sourceBranch), // 检查 refs/heads/<sourceBranch> 是否已存在
+      runGit(sourceWorkspaceDir, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => ""), // 读取当前分支名供 baseBranch 兜底
+    ]); // 结束分支并发检查
+    if (sourceBranchExistsLocally || Object.hasOwn(sourceBranchInfo.occupiedByWorktrees, input.sourceBranch)) { // 目标分支已存在或已被占用
+      throw new Error( // 抛出标准错误码 [BRANCH_ALREADY_EXISTS]
+        `[BRANCH_ALREADY_EXISTS] 源仓库目标分支 "${input.sourceBranch}" 已存在或已被现有 worktree 占用，请更换分支名`,
+      ); // 结束分支占用异常
+    } // 结束源分支占用复验
+
+    // 4. 校验源仓与追加兄弟仓的别名唯一性、保留文件名与同源主仓去重（全部在 mkdir 前执行零副作用校验）
+    const sourceAlias = input.sourceAlias ?? deriveSafeAliasFromRepoRoot(sourceRepoRoot); // 确定源仓子目录别名
+    const seenAliases = new Set<string>(); // 维护大小写不敏感别名集合
+    const registerAliasOrThrow = (alias: string) => { // 校验单个别名不撞保留名且不重复
+      const key = alias.trim().toLowerCase(); // 小写归一化
+      if (RESERVED_ROOT_FILENAMES.has(key)) { // 拦截命中 .multi-repo.json / AGENTS.md
+        throw new Error(`子仓别名与多仓工作区保留文件冲突: ${alias}`); // 抛出保留文件冲突错误
+      } // 结束保留名拦截
+      if (seenAliases.has(key)) { // 拦截重复别名
+        throw new Error(`子仓别名重复（忽略大小写）: ${alias}`); // 抛出重名错误
+      } // 结束重复拦截
+      seenAliases.add(key); // 登记已占用别名
+    }; // 结束别名校验辅助
+    registerAliasOrThrow(sourceAlias); // 校验源仓别名
+
+    const seenCommonDirs = new Set<string>(); // 维护公共 .git 目录集合防止同一主仓重复纳入
+    const sourceCommonDir = await resolveGitCommonDirSafe(sourceRepoRoot); // 解析源主仓 common-dir
+    if (sourceCommonDir) seenCommonDirs.add(sourceCommonDir); // 登记源主仓标识
+
+    const baseDir = expandHomeDir(settings.workspaceBaseDir); // 展开配置根目录
+    const rootDir = resolveSafeWorkspaceDir(settings.workspaceBaseDir, input.slug); // 计算并校验新多仓聚合目录
+    const sourceWorktreePath = resolveSafeWorktreeDir(rootDir, sourceAlias); // 计算源仓子 worktree 路径
+
+    const preparedAdditional: Array<{ spec: CreateRepoSpec; repoRoot: string; worktreePath: string }> = []; // 存放预校验通过的追加兄弟仓
+    for (const spec of input.additionalRepos) { // 逐一校验每个追加兄弟仓
+      registerAliasOrThrow(spec.alias); // 校验别名不冲突
+      const repoRoot = await assertValidGitRepo(spec.repoRoot); // 校验追加仓为合法 Git 仓
+      const commonDir = await resolveGitCommonDirSafe(repoRoot); // 解析追加仓 common-dir
+      if (commonDir && seenCommonDirs.has(commonDir)) { // 禁止重复纳入源仓或彼此同源的仓库
+        throw new Error(`仓库 (${spec.repoRoot}) 与源仓库或已有追加仓库属于同一 Git 主仓，禁止重复挂载`); // 抛出同源重复错误
+      } // 结束同源去重拦截
+      if (commonDir) seenCommonDirs.add(commonDir); // 登记追加仓标识
+      const worktreePath = resolveSafeWorktreeDir(rootDir, spec.alias); // 计算追加仓子 worktree 路径
+      preparedAdditional.push({ spec, repoRoot, worktreePath }); // 收录预校验结果
+    } // 结束追加仓预校验
+
+    // 5. 独占创建新多仓聚合目录 rootDir 并基于 currentHeadSha 派生源仓 worktree + 创建追加仓 worktree
+    await fs.mkdir(baseDir, { recursive: true }); // 确保受管根目录存在
+    try { // 非递归独占认领 rootDir 防止同名并发覆盖
+      await fs.mkdir(rootDir); // 独占创建聚合目录
+    } catch (err) { // 目录已存在抛标准可重试冲突前缀
+      if ((err as { code?: string }).code === "EEXIST") { // 命中 EEXIST
+        throw new Error(`[SLUG_CONFLICT] 工作区目录已存在，拒绝覆盖: ${rootDir}`); // 抛出标准目录冲突错误
+      } // 结束 EEXIST 处理
+      throw err; // 其余文件系统异常原样上抛
+    } // 结束独占创建
+
+    const claimedRootDir = true; // 标记本事务独占认领了 rootDir
+    const attempts: WorktreeAttempt[] = []; // 记录全部已尝试创建的 worktree 供失败逆序回滚
+    const bindings: RepoBinding[] = []; // 收集新多仓成员绑定列表
+    const wroteRootFiles: string[] = []; // 记录已落盘的受管根文件清单供失败回滚
+
+    try { // 进入事务性创建临界区（任一步失败完整回滚全部 worktree、分支与 rootDir）
+      // 5.1 先基于源仓实时 currentHeadSha 创建新分支 worktree，完整保留全部未推送本地提交
+      const sourceAttempt: WorktreeAttempt = { // 在执行 git worktree add 前登记尝试记录供异常回滚
+        repoRoot: sourceRepoRoot, // 真实主仓根
+        worktreePath: sourceWorktreePath, // 新多仓内源子仓路径
+        branch: input.sourceBranch, // 新建分支名
+        createdNewBranch: true, // 本次新建本地分支
+        baseCommitSha: currentHeadSha, // 基准提交即源工作区当前 HEAD
+        ownedNewBranch: { branch: input.sourceBranch, expectedSha: currentHeadSha }, // 改动原因：补充原子 CAS 分支回滚所有权凭证；业务背景：对齐 WorktreeAttempt 契约；影响范围：server/provisioner.ts
+      }; // 结束源仓尝试记录
+      attempts.push(sourceAttempt); // 登记源仓尝试
+      try { // 改动原因：捕获并发重名建分支异常并撤销归属标记；业务背景：防止 rollbackWorktrees 误删外部同名分支；影响范围：server/provisioner.ts
+        await runGit(sourceRepoRoot, ["worktree", "add", "-b", input.sourceBranch, sourceWorktreePath, currentHeadSha]); // 基于 currentHeadSha 建新分支 worktree
+      } catch (worktreeErr) { // 处理 worktree add -b 失败竞态
+        const errText = formatErrorMessage(worktreeErr); // 提取错误文本
+        if (/already exists/i.test(errText) || (await localBranchExists(sourceRepoRoot, input.sourceBranch))) { // 命中重名分支
+          sourceAttempt.createdNewBranch = false; // 撤销新建标记
+          sourceAttempt.ownedNewBranch = null; // 清除 CAS 分支所有权凭证
+        } // 结束重名保护
+        throw worktreeErr; // 原样上抛错误
+      } // 结束源仓建 worktree 异常保护
+
+      const sourceProjectId = readNonEmptyString(snapshot?.projectId) ?? path.basename(sourceRepoRoot); // 读取源项目 ID（缺省回退目录名）
+      const sourceBaseBranch = sourceBranchInfo.defaultBranch ?? (currentBranchRaw.trim() || input.sourceBranch); // 确定源子仓对比基准分支
+      bindings.push({ // 登记源子仓成员绑定
+        id: crypto.randomUUID(), // 分配子仓唯一 ID
+        projectId: sourceProjectId, // 源项目 ID
+        alias: sourceAlias, // 源子仓别名
+        repoRoot: sourceRepoRoot, // 真实主仓根
+        worktreePath: sourceWorktreePath, // 新 worktree 路径
+        baseBranch: sourceBaseBranch, // 对比基准分支
+        branch: input.sourceBranch, // 新建特性分支
+      }); // 结束源子仓绑定
+
+      // 5.2 逐一创建追加兄弟仓 worktree
+      for (const item of preparedAdditional) { // 遍历追加兄弟仓
+        await createSingleWorktree(item.repoRoot, item.worktreePath, item.spec, (attempt) => { // 复用统一建 worktree 逻辑
+          attempts.push(attempt); // 实时登记尝试项
+        }); // 结束单仓创建
+        bindings.push({ // 登记追加子仓成员绑定
+          id: crypto.randomUUID(), // 分配唯一 ID
+          projectId: item.spec.projectId, // 项目 ID
+          alias: item.spec.alias, // 子仓别名
+          repoRoot: item.repoRoot, // 主仓根路径
+          worktreePath: item.worktreePath, // worktree 路径
+          baseBranch: item.spec.baseBranch, // 基准分支
+          branch: item.spec.branch, // 目标分支
+        }); // 结束追加子仓绑定
+      } // 结束追加仓创建循环
+
+      // 5.3 构造新多仓初始元数据（严禁预先将未经校验的 sourceAgentId 写入顶层或嵌套 upgradedFrom）
+      const upgradedAt = new Date().toISOString(); // 记录升级完成 UTC 时间戳
+      const shouldRunHandoff = Boolean(input.handoff.enabled && input.handoff.sourceAgentId); // 判断是否执行后续 Handoff
+      const initialHandoff: UpgradedFromHandoff = shouldRunHandoff // 构造初始 Handoff 状态（绝不写入未校验 sourceAgentId）
+        ? { status: "failed", updatedAt: upgradedAt } // 启用态先置未完成失败态，待正向校验通过后再落盘合法 sourceAgentId
+        : { status: "skipped", updatedAt: upgradedAt }; // 禁用或无候选时直接落盘 skipped
+
+      const meta: MultiRepoMeta = MultiRepoMetaSchema.parse({ // 校验并生成权威多仓元数据
+        version: 1, // Schema v1
+        kind: "multi-repo", // 多仓标识
+        slug: input.slug, // 工作区 slug
+        rootDir, // 聚合目录路径
+        repos: bindings, // 源仓 + 追加兄弟仓完整列表
+        reviewedHashes: {}, // 初始化空已阅映射
+        upgradedFrom: { // 写入升级溯源（顶层 sourceAgentId 此时保持 undefined，仅校验通过后才写）
+          sourceWorkspaceId: input.sourceWorkspaceId, // 记录源原生单仓工作区 ID
+          upgradedAt, // 记录升级时间
+          handoff: initialHandoff, // 写入嵌套初始 Handoff 状态
+        }, // 结束升级溯源
+      }); // 结束元数据构造
+
+      await writeMetaMirrorFile(rootDir, meta); // 原子写入 .multi-repo.json 镜像
+      wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME)); // 登记镜像文件供回滚清理
+
+      const agentsPath = await writeManagedAgentsFile(rootDir); // 原子写入根目录受管 AGENTS.md
+      wroteRootFiles.push(agentsPath); // 登记 AGENTS.md 供回滚清理
+
+      const createOptions: PaseoWorkspaceCreateOptions = { // 构造 Paseo 目录型新多仓工作区创建参数
+        title: input.title, // 新多仓展示标题
+        source: { kind: "directory", path: rootDir }, // 绑定到新聚合目录
+        metadata: { multiRepo: meta }, // 携带权威多仓元数据
+      }; // 结束创建参数构造
+
+      const targetHandle = await paseo.workspaces.create(createOptions); // 创建新多仓工作区（原单仓零写入）
+      if (!targetHandle.metadata?.multiRepo) { // 兼容部分宿主 create 未透传 metadata 时补写一次
+        await targetHandle.setMetadata({ multiRepo: meta }); // 补写元数据
+      } // 结束补写判断
+
+      index.set(targetHandle.id, meta); // 立即写入进程内多仓内存索引
+      emitWorkspaceTopologyChanged({ // 发射结构化 action=upgraded 拓扑事件通知侧栏实时刷新
+        workspaceId: targetHandle.id, // 新多仓工作区 ID
+        action: "upgraded", // 升级动作标识
+        repoCount: meta.repos.length, // 新多仓成员总数
+        updatedAt: new Date().toISOString(), // ISO-8601 UTC 时间戳
+      }); // 结束拓扑事件发射
+
+      return { targetHandle, meta, shouldRunHandoff }; // 返回已落盘的新多仓句柄与元数据
+    } catch (err) { // 创建阶段任一步失败则全量逆序回滚，保证原单仓与宿主机零污染
+      const rollbackResult = await rollbackWorktrees(attempts, rootDir, claimedRootDir, wroteRootFiles); // 逆序清理全部 worktree/新建分支/根文件/目录
+      if (!rollbackResult.clean) { // 回滚存在残留时抛不可重试错误
+        const rawOriginal = formatErrorMessage(err).trim(); // 提取原始失败原因
+        const cleanupSummary = rollbackResult.errors.slice(0, 3).join("; "); // 汇总清理失败项
+        const sanitizedMessage = // 剥离可重试冲突标签防止上层误重试
+          `[ROLLBACK_INCOMPLETE] 升级多仓工作区失败且回滚清理未完全成功，请检查残留目录或分支。原始错误：${rawOriginal}；清理失败摘要：${cleanupSummary}`
+            .replace(/\[SLUG_CONFLICT\]/g, "") // 剥离目录冲突标签
+            .replace(/\[BRANCH_CONFLICT\]/g, "") // 剥离分支冲突标签
+            .trim(); // 清理空白
+        throw new Error(sanitizedMessage); // 抛出不可重试回滚失败错误
+      } // 结束回滚不完整拦截
+      if (err instanceof BranchConflictError) { // 追加仓分支被 worktree 占用且回滚干净时抛出标准错误码
+        throw new Error(`[BRANCH_ALREADY_EXISTS] ${err.message}`); // 抛出分支占用错误
+      } // 结束追加仓分支冲突处理
+      throw err; // 其余创建失败异常原样上抛
+    } // 结束创建事务异常捕获
+  }); // 结束阶段 A 源工作区锁临界区
+
+  // 阶段 B：独立容错边界执行 Handoff（绝不回滚阶段 A 已创建的新多仓工作区）
+  const { targetHandle, shouldRunHandoff } = createdPhase; // 解构新建多仓句柄与执行标记
+  let currentMeta = createdPhase.meta; // 追踪目标多仓最新权威元数据
+
+  if (!shouldRunHandoff || !input.handoff.sourceAgentId) { // 用户禁用 Handoff 或未提供候选源会话时返回 skipped
+    return { // 返回新多仓信息与 skipped 结果
+      workspaceId: targetHandle.id, // 新多仓 ID
+      meta: currentMeta, // 最新元数据
+      handoff: { status: "skipped" }, // 跳过交接
+    }; // 结束 skipped 返回
+  } // 结束 skipped 分支
+
+  const persistHandoffState = async (nextHandoff: UpgradedFromHandoff): Promise<void> => { // 改动原因：首次 Handoff 每次持久化与 retryUpgradeHandoff/attachRepo/setFileReviewed 共用 withWorkspaceLock(targetHandle.id) 并严格刷新合并（P0-04）；业务背景：防止 send 在途期间并发新增成员或写入 reviewedHashes 被旧 currentMeta 整份覆盖丢失；影响范围：upgradeSingleWorkspaceToMultiRepo
+    await withWorkspaceLock(targetHandle.id, async () => { // 获取目标工作区互斥锁串行化全部并发写入
+      const { handle: latestHandle, meta: latestMeta } = await readWorkspaceMultiRepoMeta(paseo, targetHandle.id, { // 持锁后严格刷新最新权威目标元数据
+        strictRefresh: true, // 禁止回退创建时旧缓存
+      }); // 结束权威元数据刷新
+      const prevUpgradedFrom = latestMeta.upgradedFrom ?? currentMeta.upgradedFrom!; // 基于最新快照提取溯源块
+      const nextUpgradedFrom = { // 仅合并 upgradedFrom（handoff 与经正向校验的合法 sourceAgentId），完整保留最新 repos/audit/reviewedHashes
+        sourceWorkspaceId: prevUpgradedFrom.sourceWorkspaceId, // 保留源工作区 ID
+        ...(nextHandoff.sourceAgentId
+          ? { sourceAgentId: nextHandoff.sourceAgentId } // 同步写入合法源会话绑定
+          : prevUpgradedFrom.sourceAgentId
+            ? { sourceAgentId: prevUpgradedFrom.sourceAgentId } // 保留已有合法源会话绑定
+            : {}), // 非法 ID 永不落盘
+        upgradedAt: prevUpgradedFrom.upgradedAt, // 保留升级时间戳
+        handoff: nextHandoff, // 写入最新嵌套 Handoff 状态
+      }; // 结束新溯源对象构造
+      const nextMeta: MultiRepoMeta = MultiRepoMetaSchema.parse({ // 校验合并后的最新多仓元数据
+        ...latestMeta, // 完整保留最新 repos / serviceAuditLog / reviewedHashes 等并发改动
+        upgradedFrom: nextUpgradedFrom, // 仅更新升级溯源与 handoff 状态
+      }); // 结束新元数据构造
+      await persistWorkspaceMetaWithRollback(latestHandle, latestMeta, nextMeta, "upgradeHandoff"); // 双写远端 metadata 与磁盘镜像
+      currentMeta = nextMeta; // 推进本地最新元数据指针
+      index.set(targetHandle.id, nextMeta); // 同步刷新进程内多仓内存索引
+    }); // 结束目标工作区锁临界区
+  }; // 结束持久化回调定义
+
+  let handoffResult: UpgradeHandoffResult; // 接收独立容错边界返回的 Handoff 结果
+  try { // 独立 try/catch 隔离 Handoff 异常，任何失败绝不回滚新多仓
+    handoffResult = await executeUpgradeHandoff({ // 执行自包含跨工作区 Handoff 状态机
+      paseo, // 宿主 API 句柄
+      targetWorkspaceId: targetHandle.id, // 目标新多仓 ID
+      targetTitle: input.title, // 目标新多仓标题
+      targetMeta: currentMeta, // 目标多仓元数据
+      sourceWorkspaceId: input.sourceWorkspaceId, // 源原生单仓 ID
+      sourceAgentId: input.handoff.sourceAgentId, // 待校验并移交的源会话 ID
+      isRetry: false, // 首次升级路径
+      persistHandoffState, // 注入加锁且严格刷新的状态双写回调
+    }); // 结束 Handoff 执行
+  } catch (err) { // 兜底捕获未预期异常，保持新多仓完好并返回 failed
+    const safeError = redactSecrets(formatErrorMessage(err)); // 脱敏错误文本
+    handoffResult = { status: "failed", error: safeError }; // 返回受控失败态
+  } // 结束独立容错边界
+
+  const finalMeta = index.get(targetHandle.id) ?? currentMeta; // 改动原因：优先返回最新内存索引元数据确保包含并发提交状态（P0-04）；业务背景：避免极端异常路径回传过时快照；影响范围：upgradeSingleWorkspaceToMultiRepo
+  return { // 返回新多仓工作区 ID、最新元数据与 Handoff 结果
+    workspaceId: targetHandle.id, // 新多仓 ID
+    meta: finalMeta, // 含最终 Handoff 状态与并发变更的最新元数据
+    handoff: handoffResult, // Handoff 结果
+  }; // 结束 upgradeSingleWorkspaceToMultiRepo 返回
+  } catch (err) { // 改动原因：统一清洗升级异常文本后再抛越服务边界（P1-05 F3）；业务背景：防止阶段 A 或持久化异常携带 token/Bearer/api_key 原文；影响范围：upgradeSingleWorkspaceToMultiRepo
+    throw new Error(redactSecrets(formatErrorMessage(err))); // 保留错误码前缀并脱敏全部敏感凭据
+  } // 结束升级入口异常脱敏兜底
+} // 结束 upgradeSingleWorkspaceToMultiRepo
+
+/**
+ * 改动原因：实现 CONTRACT-MRS001-05 升级失败后的严格源绑定幂等重试（`retryUpgradeHandoff`）；
+ * 业务背景：
+ * 1. 在目标多仓 `withWorkspaceLock` 内严格刷新权威元数据，串行化并发重试防双建/双发；
+ * 2. 强制校验 P1-03 顶层 `upgradedFrom.sourceAgentId` 与嵌套 `upgradedFrom.handoff.sourceAgentId` 双一致源绑定谓词，任意缺失/冲突/skipped 立即零外部调用拒 `[UPGRADE_SOURCE_MISMATCH]`；
+ * 3. 已 `succeeded` 且有 `targetAgentId` 直接幂等返回（零 refetch/create/send/写盘）；否则复用持久化 `idempotencyKey`/`targetAgentId`/`messageId` 断点续传；
+ * 影响范围：index.server.ts (`multi_repo.retry_upgrade_handoff`)、TC-MRS001-21。
+ */
+export async function retryUpgradeHandoff( // 导出升级 Handoff 幂等重试主入口
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
+  rawInput: RetryUpgradeHandoffInput, // 重试入参
+  opts: ProvisionerMutationOptions = {}, // 可选 baseDir 与多仓内存索引
+): Promise<RetryUpgradeHandoffOutput> { // 返回重试后的目标 ID 与 Handoff 结果
+  try { // 改动原因：重试入口外层统一脱敏全部越界抛错（P1-05 F3）；业务背景：封堵 readWorkspaceMultiRepoMeta/verifyWorkspaceOwnership/executeUpgradeHandoff 任一异常透传敏感凭据；影响范围：retryUpgradeHandoff
+  const input = RetryUpgradeHandoffInputSchema.parse(rawInput); // 校验重试入参
+  const index = opts.index ?? defaultMultiRepoIndex; // 获取目标多仓内存索引
+
+  return withWorkspaceLock(input.targetWorkspaceId, async () => { // 锁内串行化同一目标多仓的并发重试
+    const { handle, meta, workspaceDirectory } = await readWorkspaceMultiRepoMeta(paseo, input.targetWorkspaceId, { // 严格刷新目标多仓权威元数据
+      strictRefresh: true, // 禁止回退陈旧缓存
+    }); // 结束权威元数据读取
+
+    const upgradedFrom = meta.upgradedFrom; // 提取升级溯源块
+    const nestedHandoff = upgradedFrom?.handoff; // 提取嵌套 Handoff 状态块
+
+    // P1-03 严格顶层 + 嵌套双一致源绑定谓词校验（零 refetch / 零 create / 零 send）
+    const isSourceBoundValid = Boolean( // 全部 5 项条件必须同时满足才放行重试
+      upgradedFrom && // 目标工作区必须由原生单仓升级而来
+        upgradedFrom.sourceWorkspaceId === input.sourceWorkspaceId && // 源工作区 ID 必须严格匹配
+        nestedHandoff && // 必须存在嵌套 Handoff 状态记录
+        nestedHandoff.status !== "skipped" && // 已主动跳过的目标禁止伪造重试
+        nestedHandoff.sourceAgentId && // 首次正向校验通过后必须已持久化合法 sourceAgentId
+        nestedHandoff.sourceAgentId === input.sourceAgentId && // 嵌套 sourceAgentId 必须与入参完全一致
+        (upgradedFrom.sourceAgentId === undefined || upgradedFrom.sourceAgentId === input.sourceAgentId), // P1-03：顶层 sourceAgentId 若存在则必须与入参一致，绝不放行顶层冲突
+    ); // 结束双一致绑定校验
+
+    if (!isSourceBoundValid) { // 任一源绑定条件不满足时零副作用拒绝
+      throw new Error( // 抛出标准错误码 [UPGRADE_SOURCE_MISMATCH]
+        `[UPGRADE_SOURCE_MISMATCH] 目标工作区 (${input.targetWorkspaceId}) 的持久化升级来源绑定与请求 (sourceWorkspaceId=${input.sourceWorkspaceId}, sourceAgentId=${input.sourceAgentId}) 不一致或未建立有效绑定`,
+      ); // 结束源失配异常
+    } // 结束源绑定拦截
+
+    // 已成功终态直接锁内幂等返回，零所有权写盘、零 refresh/refetch/create/send
+    if (nestedHandoff!.status === "succeeded" && nestedHandoff!.targetAgentId) { // 命中已完成终态
+      return { // 直接幂等返回既有结果
+        targetWorkspaceId: input.targetWorkspaceId, // 目标工作区 ID
+        handoff: { // 返回既有成功结果
+          status: "succeeded", // 成功态
+          sourceAgentId: nestedHandoff!.sourceAgentId, // 源会话 ID
+          newAgentId: nestedHandoff!.targetAgentId, // 既有目标 Lead ID
+        }, // 结束 handoff 结果
+      }; // 结束幂等直返
+    } // 结束已完成短路
+
+    // 写前核验目标多仓所有权边界（兼容单测未传 opts.baseDir 场景）
+    await verifyWorkspaceOwnership({ directory: workspaceDirectory }, meta, opts.baseDir); // 校验目标目录归属与物理路径安全
+
+    let currentMeta = meta; // 追踪本轮重试中的最新元数据快照
+    const persistHandoffState = async (nextHandoff: UpgradedFromHandoff): Promise<void> => { // 封装重试状态双写回调
+      const prevUpgradedFrom = currentMeta.upgradedFrom!; // 读取既有溯源对象
+      const nextMeta: MultiRepoMeta = MultiRepoMetaSchema.parse({ // 构造更新后的多仓元数据
+        ...currentMeta, // 保留其他元数据字段
+        upgradedFrom: { // 同步维护顶层与嵌套源会话绑定一致
+          sourceWorkspaceId: prevUpgradedFrom.sourceWorkspaceId, // 保留源工作区 ID
+          ...(nextHandoff.sourceAgentId ? { sourceAgentId: nextHandoff.sourceAgentId } : prevUpgradedFrom.sourceAgentId ? { sourceAgentId: prevUpgradedFrom.sourceAgentId } : {}), // 保持顶层 sourceAgentId 与嵌套一致
+          upgradedAt: prevUpgradedFrom.upgradedAt, // 保留升级时间戳
+          handoff: nextHandoff, // 写入最新嵌套 Handoff 状态
+        }, // 结束溯源更新
+      }); // 结束新元数据构造
+      await persistWorkspaceMetaWithRollback(handle, currentMeta, nextMeta, "retryUpgradeHandoff"); // 原子双写 metadata 与磁盘镜像
+      currentMeta = nextMeta; // 更新内存最新快照
+      index.set(input.targetWorkspaceId, nextMeta); // 同步刷新进程内多仓索引
+    }; // 结束持久化回调
+
+    const handoff = await executeUpgradeHandoff({ // 基于既有持久化状态执行断点续传
+      paseo, // 宿主 API 句柄
+      targetWorkspaceId: input.targetWorkspaceId, // 目标多仓 ID
+      targetTitle: currentMeta.slug, // 使用工作区 slug 作为兜底展示标题
+      targetMeta: currentMeta, // 目标多仓元数据
+      sourceWorkspaceId: input.sourceWorkspaceId, // 源单仓 ID
+      sourceAgentId: input.sourceAgentId, // 经绑定校验的源会话 ID
+      isRetry: true, // 重试路径
+      existingHandoff: nestedHandoff!, // 传入已持久化状态（含 idempotencyKey/targetAgentId/messageId）
+      persistHandoffState, // 注入双写持久化回调
+    }); // 结束续传执行
+
+    return { // 返回本次重试结果
+      targetWorkspaceId: input.targetWorkspaceId, // 目标工作区 ID
+      handoff, // Handoff 执行结果
+    }; // 结束返回
+  }); // 结束目标工作区互斥锁临界区
+  } catch (err) { // 改动原因：统一清洗重试异常文本后再抛越服务边界（P1-05 F3）；业务背景：保留 [UPGRADE_SOURCE_MISMATCH] 等错误码且零凭据原值泄露；影响范围：retryUpgradeHandoff
+    throw new Error(redactSecrets(formatErrorMessage(err))); // 保留错误码前缀并脱敏全部敏感凭据
+  } // 结束重试入口异常脱敏兜底
+} // 结束 retryUpgradeHandoff

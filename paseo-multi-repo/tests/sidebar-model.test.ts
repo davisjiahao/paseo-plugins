@@ -24,6 +24,10 @@ import {
   partitionMultiRepoAgents,
   resolveCurrentHostId,
   resolveDefaultProviderModel,
+  // 改动原因：新增导入 1-repo 容器分支与 Git 探测目录辅助函数；业务背景：覆盖 TC-MRS001-15 侧栏 1-repo 归组与真实分支单测；影响范围：sidebar-model.test.ts
+  resolveSingleWorkspaceBranch,
+  resolveSingleWorkspaceBranchLabel,
+  resolveSingleWorkspaceGitProbeDir,
   // 新增导入：覆盖 P1-2 归档门禁与 P1-4 1-repo 聚合能力回归单测
   resolveWorkspaceArchiveDecision,
   resolveWorkspaceCapabilities,
@@ -99,6 +103,7 @@ function makeMeta(slug: string): MultiRepoMeta {
       },
     ],
     reviewedHashes: {},
+    serviceAuditLog: [], // 改动原因：适配 MRS-001 MultiRepoMetaSchema 新增 serviceAuditLog 字段；业务背景：makeMeta 侧边栏单测夹具需满足最新类型契约；影响范围：sidebar-model.test.ts 单元测试
   };
 }
 
@@ -547,6 +552,7 @@ test("buildUnifiedSidebarModel: 统一列表（单仓特例/多仓标记）与�
     rootDir: "/multi/one-repo",
     repos: [multiMeta.repos[0]!],
     reviewedHashes: {},
+    serviceAuditLog: [], // 改动原因：适配 MRS-001 MultiRepoMetaSchema 新增 serviceAuditLog 字段；业务背景：oneRepoMeta 单测夹具需满足最新类型契约；影响范围：sidebar-model.test.ts 单元测试
   };
   const multiMap = new Map<string, MultiRepoMeta>([
     [toHostScopedKey("host-1", "ws-multi-empty"), multiMeta],
@@ -1171,7 +1177,7 @@ test("resolveGitProjects: 真实目录探测（git 仓返回 commonDir/repoName�
     assert.equal(res.projects["/"], null);
   } finally {
     clearGitProjectCacheForTest();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); // 改动原因：补充重试与间隔参数缓解 macOS 异步 git 子进程收尾导致的偶发 ENOTEMPTY（F3）；业务背景：保证 sidebar-model 单测清理稳定；影响范围：tests/sidebar-model.test.ts
   }
 });
 
@@ -1203,6 +1209,7 @@ function makeMsg001Meta(slug = "msg001-stack"): MultiRepoMeta { // 封装 MSG-00
       }, // 结束 uranus 定义
     ], // 结束 repos 数组
     reviewedHashes: {}, // 空审阅记录
+    serviceAuditLog: [], // 改动原因：适配 MRS-001 MultiRepoMetaSchema 新增 serviceAuditLog 字段；业务背景：makeMsg001Meta 单测夹具需满足最新类型契约；影响范围：sidebar-model.test.ts 单元测试
   }; // 结束返回对象
 } // 结束 makeMsg001Meta
 
@@ -2259,3 +2266,171 @@ test("P1-3: findConflictingWorkspaceRootTitleRepoAlias 与 buildWorkspaceRootSes
   assert.equal(partition.repoGroups[0]?.agents.length, 0); // svc-a 子仓桶必须为 0
   assert.equal(partition.repoGroups[1]?.agents.length, 0); // svc-b 子仓桶必须为 0
 });
+// 改动原因：双向合并保留 MRA-001 选型/标题隔离单测与 MRS-001 1-repo 分组切换单测；业务背景：确保 rebase 零测试丢失；影响范围：tests/sidebar-model.test.ts
+test("TC-MRS001-15/13/16: 1-repo 容器按 repos[0].worktreePath/projectId 归组、真实分支展示与 1→2 自动切多仓分组", () => { // 改动原因：补充 MRS-001 侧栏 1-repo 归组、分支与 1→2 拓扑切换单测；业务背景：确保新建 1-repo 容器无缝归属原项目分组且挂载第 2 仓后自动升入多仓分组；影响范围：sidebar-model.ts
+  const repoOrder: MultiRepoMeta["repos"][number] = { // 构造 1-repo 容器的唯一子仓元数据
+    id: "repo-order",
+    projectId: "proj-order-real",
+    alias: "order-center",
+    repoRoot: "/repos/order-center",
+    worktreePath: "/multi/ws-order-one/order-center",
+    baseBranch: "main",
+    branch: "feat/order-lifecycle",
+  }; // 结束首仓元数据
+  const repoPay: MultiRepoMeta["repos"][number] = { // 构造挂载后新增的第二子仓元数据
+    id: "repo-pay",
+    projectId: "proj-pay-real",
+    alias: "pay-center",
+    repoRoot: "/repos/pay-center",
+    worktreePath: "/multi/ws-order-one/pay-center",
+    baseBranch: "main",
+    branch: "feat/order-lifecycle",
+  }; // 结束次仓元数据
+
+  const oneRepoMeta: MultiRepoMeta = { // 1-repo 容器元数据
+    version: 1,
+    kind: "multi-repo",
+    slug: "ws-order-one",
+    rootDir: "/multi/ws-order-one",
+    repos: [repoOrder],
+    reviewedHashes: {},
+    serviceAuditLog: [],
+  }; // 结束 1-repo 元数据
+
+  const wsNativeOrder = makeWorkspace({ // 同仓库的原生单仓工作区
+    id: "ws-native-order",
+    projectId: "proj-order-real",
+    projectDisplayName: "order-center",
+    projectRootPath: "/repos/order-center",
+    directory: "/repos/order-center",
+    branch: "main",
+    title: "Native Order",
+  }); // 结束原生单仓
+  const wsOneRepoContainer = makeWorkspace({ // 1-repo 容器工作区（宿主侧为普通 directory，branch 为空，projectId 为合成目录 ID）
+    id: "ws-container-one",
+    projectId: "proj-synthetic-dir",
+    projectDisplayName: "ws-order-one",
+    projectRootPath: "/multi/ws-order-one",
+    projectKind: "directory",
+    directory: "/multi/ws-order-one",
+    kind: "directory",
+    branch: undefined,
+    title: "Order Lifecycle",
+  }); // 结束 1-repo 容器工作区
+
+  const oneRepoMap = new Map<string, MultiRepoMeta>([
+    [toHostScopedKey("host-1", wsOneRepoContainer.id), oneRepoMeta],
+  ]);
+
+  // 1) splitMultiAndSingleWorkspaces：1-repo 容器归入单仓组并与同 projectId 原生单仓合并
+  const splitOne = splitMultiAndSingleWorkspaces([wsNativeOrder, wsOneRepoContainer], oneRepoMap);
+  assert.equal(splitOne.multiWorkspaces.length, 0); // 1-repo 不落入多仓列表
+  assert.deepEqual(
+    splitOne.singleWorkspaces.map((w) => w.id),
+    ["ws-native-order", "ws-container-one"],
+  ); // 两个工作区均在单仓列表
+  assert.equal(splitOne.singleGroups.length, 1); // 经 repos[0].projectId 合并进同一项目分组
+  assert.equal(splitOne.singleGroups[0]!.projectId, "proj-order-real"); // 保留真实项目 ID
+
+  // 2) resolveSingleWorkspaceGitProbeDir：1-repo 传 repos[0].worktreePath（空时回退 repoRoot），原生单仓传 directory
+  assert.equal(
+    resolveSingleWorkspaceGitProbeDir(wsOneRepoContainer, oneRepoMeta),
+    "/multi/ws-order-one/order-center",
+  ); // 优先使用 repos[0].worktreePath
+  assert.equal(
+    resolveSingleWorkspaceGitProbeDir(wsOneRepoContainer, {
+      ...oneRepoMeta,
+      repos: [{ ...repoOrder, worktreePath: "" }],
+    }),
+    "/repos/order-center",
+  ); // worktreePath 为空时安全回退 repos[0].repoRoot
+  assert.equal(resolveSingleWorkspaceGitProbeDir(wsNativeOrder, null), "/repos/order-center"); // 原生单仓不变
+
+  // 3) resolveSingleWorkspaceBranch / Label：1-repo 优先读取 repos[0].branch，避免宿主 directory 无 branch 显示空白/HEAD
+  assert.equal(resolveSingleWorkspaceBranch(wsOneRepoContainer, oneRepoMeta), "feat/order-lifecycle"); // 展示真实子仓分支
+  assert.equal(resolveSingleWorkspaceBranchLabel(wsOneRepoContainer, oneRepoMeta), "feat/order-lifecycle"); // 标签与真实分支一致
+  assert.equal(resolveSingleWorkspaceBranchLabel(wsNativeOrder, null), "main"); // 原生单仓读取 workspace.branch
+  assert.equal(
+    resolveSingleWorkspaceBranchLabel(makeWorkspace({ id: "ws-no-branch", branch: undefined }), null),
+    "HEAD",
+  ); // 均缺失时回退 HEAD
+
+  // 4) buildUnifiedSidebarModel（gitInfo 已就绪）：用 repos[0].worktreePath 命中 gitProjectByScopedDir，与原生单仓合并同一项目分组
+  const gitMap = new Map<string, GitProjectResolution | null>([
+    [
+      toHostScopedKey("host-1", "/repos/order-center"),
+      { commonDir: "/repos/order-center/.git", repoName: "order-center" },
+    ],
+    [
+      toHostScopedKey("host-1", "/multi/ws-order-one/order-center"),
+      { commonDir: "/repos/order-center/.git", repoName: "order-center" },
+    ],
+  ]); // 结束 git 映射
+  const projects = [
+    {
+      id: "proj-order-real",
+      hostId: "host-1",
+      key: "host-1:proj-order-real",
+      displayName: "order-center",
+      rootPath: "/repos/order-center",
+      kind: "git" as const, // 改动原因：收窄字面量类型以匹配 ProjectSnapshotLike；业务背景：消除 tsc 严格类型告警；影响范围：sidebar-model.test.ts
+    },
+  ]; // 结束项目快照
+  const agNative = makeAgent({ id: "ag-native", workspaceId: wsNativeOrder.id }); // 确保原生单仓不被空工作区规则隐藏
+
+  const unifiedWithGit = buildUnifiedSidebarModel({
+    workspaces: [wsNativeOrder, wsOneRepoContainer],
+    multiRepoMap: oneRepoMap,
+    agents: [agNative],
+    projects,
+    gitProjectByScopedDir: gitMap,
+  }); // 构建含 gitInfo 的统一模型
+  assert.equal(unifiedWithGit.unifiedItems.length, 1); // 合并为唯一 1 个项目分组
+  assert.equal(unifiedWithGit.unifiedItems[0]!.kind, "project-group"); // 归属项目分组
+  if (unifiedWithGit.unifiedItems[0]!.kind === "project-group") {
+    assert.equal(unifiedWithGit.unifiedItems[0]!.displayName, "order-center"); // 展示真实 Git 仓名
+    assert.equal(unifiedWithGit.unifiedItems[0]!.projectId, "proj-order-real"); // 分组绑定真实项目 ID
+    assert.deepEqual(
+      unifiedWithGit.unifiedItems[0]!.entries.map((e) => e.workspace.id),
+      ["ws-native-order", "ws-container-one"],
+    ); // 原生单仓与 1-repo 容器同组展示
+  }
+
+  // 5) buildUnifiedSidebarModel（gitInfo 尚未返回）：通过 repos[0].projectId 匹配项目快照归入同组，不落入合成目录名
+  const unifiedPendingGit = buildUnifiedSidebarModel({
+    workspaces: [wsOneRepoContainer, wsNativeOrder],
+    multiRepoMap: oneRepoMap,
+    agents: [agNative],
+    projects,
+  }); // 不传 gitProjectByScopedDir 模拟探测进行中
+  assert.equal(unifiedPendingGit.unifiedItems.length, 1); // 依然合并为同一项目分组
+  if (unifiedPendingGit.unifiedItems[0]!.kind === "project-group") {
+    assert.equal(unifiedPendingGit.unifiedItems[0]!.projectId, "proj-order-real"); // 用 repos[0].projectId 而非合成目录 projectId
+    assert.equal(unifiedPendingGit.unifiedItems[0]!.displayName, "order-center"); // 展示真实项目名而非 ws-order-one
+  }
+
+  // 6) 1→2 拓扑变更：挂载第二服务后自动从单仓项目分组切换为多仓工作区分组
+  const twoRepoMeta: MultiRepoMeta = { ...oneRepoMeta, repos: [repoOrder, repoPay] }; // 1→2 拓扑升级
+  const twoRepoMap = new Map<string, MultiRepoMeta>([
+    [toHostScopedKey("host-1", wsOneRepoContainer.id), twoRepoMeta],
+  ]);
+  const splitTwo = splitMultiAndSingleWorkspaces([wsNativeOrder, wsOneRepoContainer], twoRepoMap);
+  assert.equal(splitTwo.multiWorkspaces.length, 1); // 升入多仓列表
+  assert.equal(splitTwo.multiWorkspaces[0]!.workspace.id, wsOneRepoContainer.id); // 精准命中目标容器
+  assert.equal(splitTwo.singleWorkspaces.length, 1); // 单仓仅剩原生单仓
+
+  const unifiedTwo = buildUnifiedSidebarModel({
+    workspaces: [wsNativeOrder, wsOneRepoContainer],
+    multiRepoMap: twoRepoMap,
+    agents: [agNative],
+    projects,
+    gitProjectByScopedDir: gitMap,
+  }); // 构建 1→2 后统一模型
+  assert.equal(unifiedTwo.unifiedItems.length, 2); // 拆分为 1 个单仓项目组 + 1 个多仓工作区
+  assert.equal(unifiedTwo.unifiedItems[0]!.kind, "project-group"); // 原生单仓留在项目组
+  assert.equal(unifiedTwo.unifiedItems[1]!.kind, "multi-repo"); // 容器自动切换为多仓分组
+  if (unifiedTwo.unifiedItems[1]!.kind === "multi-repo") {
+    assert.equal(unifiedTwo.unifiedItems[1]!.entry.workspace.id, wsOneRepoContainer.id); // ID 精确一致
+    assert.equal(unifiedTwo.unifiedItems[1]!.entry.isMultiRepo, true); // 标记为多仓形态
+  }
+}); // 结束 TC-MRS001-15/13/16 侧栏单测

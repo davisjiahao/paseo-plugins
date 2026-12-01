@@ -10,8 +10,9 @@ import {
 import type { SingleRepoIsolationMode } from "../store/ui-store"; // 引入持久化单仓隔离模式联合类型
 import type { ProjectListItem } from "./add-project-model"; // 引入轻量项目描述符类型
 import {
+  basenameOfPath, // 改动原因：导入路径末级名提取函数；业务背景：1-repo 容器通过 suggestUniqueAlias(basename(repoRoot) || displayName, []) 推导默认别名（TC-MRS001-15）；影响范围：create-workspace-model.ts
   buildMultiRepoWorkspaceCreateInput, // 复用多仓创建标准入参构造函数
-  buildSingleRepoWorkspaceCreateInput, // 复用单仓 branch-off / checkout-branch 标准入参构造函数
+  buildSingleRepoWorkspaceCreateInput, // 保留单仓标准化入参类型以兼容历史可选回调签名
   deriveWorkspaceKind, // 复用单/多仓自动形态推导函数（CONTRACT-MRW001-04）
   isRetryableAutoSlugError, // 复用目录 EEXIST / 分支占用可重试错误判定函数
   resolveCheckoutBranchOccupiedPath, // P1-2：复用统一 checkout 占用路径判定函数，与 BranchPicker 保持一致
@@ -20,6 +21,7 @@ import {
   resolveDefaultWorkspaceTitle, // 复用默认工作区标题生成函数
   resolveUniqueAutoSlug, // 复用严格 4 位后缀有限次避冲突 slug 解析函数
   resolveWorkspaceSlug, // 复用标题优先、纯中文/空串回退 autoSlug 函数
+  suggestUniqueAlias, // 改动原因：导入避让保留根文件名的唯一别名建议函数；业务背景：单仓 1-repo 容器自动生成合法子仓别名（TC-MRS001-15）；影响范围：create-workspace-model.ts
   type WorkspaceDerivedKind, // 引入工作区形态联合类型
 } from "./repo-utils"; // 从零 RN 依赖命名工具模块导入
 
@@ -102,16 +104,16 @@ export type AvoidConflictResult<TProjectRef = unknown> = // 定义避冲突结�
  * 提交编排器可注入的外部副作用依赖（便于单测以纯替身覆盖全部 SDK 与 RPC 分支）。
  */
 export interface CreateWorkspaceSubmissionDeps<TProjectRef = unknown> { // 导出提交编排依赖接口
-  readonly findProjectRefById: (projectId: string) => TProjectRef | undefined; // 按 ID 查找最新 useProjects 快照中的 ProjectRef
+  readonly findProjectRefById?: (projectId: string) => TProjectRef | undefined; // 改动原因：改为可选兼容字段；业务背景：单仓 branch-off/checkout-branch 统一走 createWorkspaceRpc 后不再依赖宿主 ProjectRef（TC-MRS001-15）；影响范围：CreateWorkspaceSubmissionDeps
   readonly openWorkspace: (cwd: string) => Promise<{ readonly id: string }>; // 单仓 local 直开或多仓导航兜底
-  readonly createSingleWorkspaceByRef: (
+  readonly createSingleWorkspaceByRef?: ( // 改动原因：改为可选兼容字段；业务背景：MRS-001 单仓 Worktree 统一走 1-repo 容器 RPC 不再走原生单仓创建；影响范围：CreateWorkspaceSubmissionDeps
     projectRef: TProjectRef, // 命中同步快照时的项目引用
     input: ReturnType<typeof buildSingleRepoWorkspaceCreateInput>, // 标准化单仓入参
   ) => Promise<{ readonly id: string }>; // 返回新建工作区句柄
-  readonly createSingleWorkspaceDirect: (
+  readonly createSingleWorkspaceDirect?: ( // 改动原因：改为可选兼容字段；业务背景：MRS-001 单仓 Worktree 统一走 1-repo 容器 RPC 不再走原生单仓创建；影响范围：CreateWorkspaceSubmissionDeps
     input: ReturnType<typeof buildSingleRepoWorkspaceCreateInput>, // 推送竞态缺失 projectRef 时的降级创建入参
   ) => Promise<{ readonly id: string }>; // 返回新建工作区句柄
-  readonly createMultiWorkspace: (input: CreateWorkspaceInput) => Promise<CreateWorkspaceOutput>; // 多仓创建 RPC
+  readonly createMultiWorkspace: (input: CreateWorkspaceInput) => Promise<CreateWorkspaceOutput>; // 1-repo 容器与多仓统一创建 RPC
   readonly saveRepositorySet?: (input: { // 可选保存仓库组回调（失败仅轻提示不阻断主流程）
     readonly name: string; // 模板名
     readonly repos: readonly CreateRepoSpec[]; // 仓库配置列表
@@ -304,15 +306,25 @@ export function validateCreateWorkspaceForm<TProjectRef = unknown>( // 导出表
         conflictingRepoRoots: [repo.repoRoot],
       };
     }
-    if (form.slugEdited && effective.effectiveSlug && !SafeSlugSchema.safeParse(effective.effectiveSlug).success) { // 校验折叠高级区中手改的目录名
-      return {
-        canSubmit: false,
-        problem: "高级设置中的目录名 (slug) 格式不合法",
-        hasBranchConflict: false,
+    if (!SafeSlugSchema.safeParse(effective.effectiveSlug).success) { // 改动原因：单仓 checkout-branch 统一走 createWorkspaceRpc 创建 1-repo 容器，必须强校验非空合法目录 slug；业务背景：避免用户手改清空或填非法 slug 穿透到服务端（TC-MRS001-15）；影响范围：validateCreateWorkspaceForm 单仓检出校验
+      return { // 返回目录名非法阻断结果
+        canSubmit: false, // 禁用提交
+        problem: "工作区目录名 (slug) 格式不合法（仅允许字母/数字/._-）", // 明确中文提示
+        hasBranchConflict: false, // 非分支冲突
         hasHiddenAdvancedIssue: !form.advancedExpanded, // 折叠态外露高级区错误
-        conflictingRepoRoots: [],
-      };
-    }
+        conflictingRepoRoots: [], // 无冲突仓库
+      }; // 结束拦截返回
+    } // 结束 slug 校验
+    const resolvedShortBranch = resolveCheckoutBranchRefName(targetCheckout, branchState.data); // 改动原因：提前校验远端分支剥离后的本地短分支名合法性；业务背景：确保拆解后的 branch 符合 SafeBranchNameSchema（TC-MRS001-15）；影响范围：validateCreateWorkspaceForm
+    if (!SafeBranchNameSchema.safeParse(resolvedShortBranch).success) { // 校验拆解后本地短分支名
+      return { // 返回短分支名非法阻断结果
+        canSubmit: false, // 禁用提交
+        problem: "所选检出分支解析后的本地分支名格式不合法", // 提示文案
+        hasBranchConflict: false, // 非占用冲突
+        hasHiddenAdvancedIssue: false, // 主区可见
+        conflictingRepoRoots: [], // 无冲突仓库
+      }; // 结束返回
+    } // 结束短分支名校验
     return { // 单仓检出校验通过
       canSubmit: true,
       problem: null,
@@ -595,7 +607,7 @@ export function avoidBranchConflicts<TProjectRef = unknown>( // 导出「一键�
 /**
  * MRW-001：统一执行工作区创建/打开提交流程（供 `CreateWorkspaceScreen` 与单测共享同一核心路径）：
  * 1) 单仓 `local`：跳过全部分支检查，直调 `openWorkspace(repoRoot)` + 跳转（TC-MRW001-05）；
- * 2) 单仓 `branch-off`/`checkout-branch`：优先 `projectRef.createWorkspace`，推送竞态缺失 `projectRef` 时无缝降级 `workspaces.create`（TC-MRW001-04）；
+ * 2) 单仓 `branch-off`/`checkout-branch`：统一走 `createWorkspaceRpc` 创建 1-repo 容器（支持后续无缝新增服务，含远端跟踪分支拆解及自动换后缀避冲突重试，TC-MRS001-15）； // 改动原因：同步更新 P2-01 过时注释；业务背景：单仓 worktree 路径已由旧 projectRef.createWorkspace 迁移为 createWorkspaceRpc 1-repo 容器；影响范围：create-workspace-model.ts 注释文档
  * 3) 多仓：仅当 slug 与分支均为自动生成且遇目录 EEXIST / 分支占用时，最多自动换合法 4 位后缀重试 3 次，耗尽则停止并保留全部输入（TC-MRW001-01/15/24）。
  */
 export async function executeCreateWorkspaceSubmission<TProjectRef = unknown>(params: { // 导出统一提交编排函数
@@ -644,63 +656,124 @@ export async function executeCreateWorkspaceSubmission<TProjectRef = unknown>(pa
     } // 结束异常捕获
   } // 结束单仓 local 路径
 
-  // 路径 2：单仓 Worktree（branch-off 或 checkout-branch），支持 projectRef 缺失时回退 workspaces.create（TC-MRW001-04）
-  if (effective.derivedKind === "single") { // 命中单仓 Worktree 路径
+  // 路径 2：单仓 Worktree（branch-off 或 checkout-branch）统一走 createWorkspaceRpc 创建 1-repo 容器（TC-MRS001-15）
+  if (effective.derivedKind === "single") { // 改动原因：单仓 branch-off 与 checkout-branch 统一创建 1-repo 容器以支持后续无缝新增服务；业务背景：MRS-001 消除新建单仓工作区后再升级迁移的割裂；影响范围：executeCreateWorkspaceSubmission 路径 2
     const singleRepo = form.selectedRepos[0]!; // 取唯一仓库
     const branchState = branchStates[singleRepo.repoRoot]; // 读取已加载的分支信息
-    const targetProjectRef = singleRepo.projectRef ?? deps.findProjectRefById(singleRepo.projectId); // 优先草稿引用，其次按 ID 查找最新快照引用
+    const singleAlias = suggestUniqueAlias( // 改动原因：按 basename(repoRoot) || displayName 推导 1-repo 唯一别名并避让保留根文件名；业务背景：保留 MRW-001 单仓极简表单不暴露别名输入框（TC-MRS001-15）；影响范围：1-repo 容器创建
+      basenameOfPath(singleRepo.repoRoot) || singleRepo.displayName, // 优先仓目录末级名，空时回退展示名
+      [], // 单仓初始无兄弟别名冲突，仅避让 RESERVED_ROOT_FILENAMES
+    ); // 结束别名推导
+    const isCheckoutMode = form.singleIsolationMode === "checkout-branch"; // 区分检出已有分支与新建分支模式
+    const maxRetries = Math.max(0, retryOptions?.maxRetries ?? MAX_AUTO_SLUG_SUBMIT_RETRIES); // 沿用最多 3 次自动换后缀上限
+    const takenBranches = collectTakenBranches(form.selectedRepos, branchStates); // 收集已占/既有分支用于 branch-off 自动重试避让
+    const takenSlugs = new Set<string>(); // 记录本轮已撞名的容器目录 slug
+    let currentSlug = effective.effectiveSlug; // 当前待提交容器目录 slug
+    let currentUnifiedBranch = effective.effectiveUnifiedBranch; // 当前待提交新分支（仅 branch-off 使用）
+    let retryCount = 0; // 已执行自动重试次数
 
-    const checkoutRefName = resolveCheckoutBranchRefName(form.checkoutBranch, branchState?.data); // 将远端跟踪分支（如 origin/feat/remote-only）规整为宿主 checkout 所需的纯分支名（feat/remote-only）
-    const payload = // 按隔离模式构造标准化单仓 SDK 入参（DEC-MRW001-04）
-      form.singleIsolationMode === "checkout-branch"
-        ? buildSingleRepoWorkspaceCreateInput({ // 检出已有分支模式：action="checkout", refName=checkoutRefName
-            title: effective.effectiveTitle, // 标题（默认「仓库名 · 分支」）
-            slug: form.slugEdited ? effective.effectiveSlug : undefined, // 仅手填目录名时透传 worktreeSlug
-            repoRoot: singleRepo.repoRoot, // 仓库根路径
-            projectId: singleRepo.projectId, // 项目 ID
-            branch: checkoutRefName, // 传入经远端前缀归一化后的检出目标分支名，防止宿主报 Unknown branch
-            isolationMode: "checkout-branch", // 显式检出枚举
-          })
-        : buildSingleRepoWorkspaceCreateInput({ // 新建 Worktree 分支模式：action="branch-off", refName=baseBranch
-            title: effective.effectiveTitle, // 标题（默认仓库名）
-            slug: effective.effectiveSlug, // 透传无冲突 4 位目录名
-            repoRoot: singleRepo.repoRoot, // 仓库根路径
-            projectId: singleRepo.projectId, // 项目 ID
-            baseBranch: (singleRepo.baseBranchOverride ?? branchState?.data?.defaultBranch ?? "main").trim(), // 基准分支
-            branch: (singleRepo.branchOverride ?? effective.effectiveUnifiedBranch).trim(), // 目标新分支
-            isolationMode: "branch-off", // 新建分支枚举
-          }); // 结束入参构造
+    const resolveSingleRepoSpec = (branchForAuto: string): CreateRepoSpec => { // 改动原因：按隔离模式构造 1-repo 容器子仓入参，并在 checkout-branch 远端跟踪分支时拆解 baseBranch + 本地短 branch；业务背景：TC-MRS001-15；影响范围：1-repo 容器创建
+      if (isCheckoutMode) { // 检出已有分支模式
+        const rawCheckoutBranch = form.checkoutBranch.trim(); // 用户选中的原始分支展示名
+        const localBranchSet = new Set( // 构造本地分支查找集以精确区分带斜杠本地分支与远端跟踪分支
+          (branchState?.data?.localBranches ?? []).map((b) => b.trim()).filter(Boolean),
+        ); // 结束本地分支集合
+        const resolvedShortBranch = resolveCheckoutBranchRefName(rawCheckoutBranch, branchState?.data); // 沿用既有纯函数剥离远端 <remote>/ 前缀
+        const isRemoteTracking = !localBranchSet.has(rawCheckoutBranch) && resolvedShortBranch !== rawCheckoutBranch; // 不在 localBranches 且剥离后产生本地短名即判定为远端跟踪分支
+        const baseBranch = isRemoteTracking // 远端跟踪分支以原始 origin/<name> 作为起点，本地分支沿用仓库默认分支作为 Diff 对比基准
+          ? rawCheckoutBranch // 例如 origin/feat-x
+          : (singleRepo.baseBranchOverride ?? branchState?.data?.defaultBranch ?? "main").trim(); // 本地分支默认基准
+        return { // 返回 checkout-branch 1-repo 子仓入参
+          projectId: singleRepo.projectId, // 项目 ID
+          repoRoot: singleRepo.repoRoot, // 仓根路径
+          alias: singleAlias, // 自动避让保留名的子仓别名
+          baseBranch, // 远端跟踪分支或默认基准分支
+          branch: resolvedShortBranch, // 拆解后的本地短分支名（本地带斜杠分支原样保留）
+        }; // 结束 checkout-branch 子仓入参
+      } // 结束 checkout-branch 分支
+      return { // 新建 Worktree 分支模式（branch-off）
+        projectId: singleRepo.projectId, // 项目 ID
+        repoRoot: singleRepo.repoRoot, // 仓根路径
+        alias: singleAlias, // 自动避让保留名的子仓别名
+        baseBranch: (singleRepo.baseBranchOverride ?? branchState?.data?.defaultBranch ?? "main").trim(), // 新建分支基准起点
+        branch: (singleRepo.branchOverride ?? branchForAuto).trim(), // 目标新分支名
+      }; // 结束 branch-off 子仓入参
+    }; // 结束单子仓入参构造
 
-    try { // 执行创建并支持快照推送竞态无缝回退
-      const created = targetProjectRef // 已同步 ProjectRef 走官方 ref 入口；未同步时回退 workspaces.create
-        ? await deps.createSingleWorkspaceByRef(targetProjectRef, payload) // 走 projects.ref(ref).createWorkspace
-        : await deps.createSingleWorkspaceDirect(payload); // 推送竞态回退 workspaces.create（含完整 cwd/projectId）
-      if (canNavigate()) { // P1-4：await 恢复后确认当前向导未卸载再导航，避免离开向导后迟到响应拉回页面
-        deps.navigateToWorkspace?.({ workspaceId: created.id, serverId: hostId }); // 创建成功立即导航
-      } // 结束存活导航守卫
-      return { // 返回单仓 Worktree 成功结果
-        ok: true, // 成功
-        kind: "single-worktree", // 路径标识
-        workspaceId: created.id, // 工作区 ID
-        finalTitle: effective.effectiveTitle, // 最终标题
-        finalSlug: effective.effectiveSlug, // 最终 slug
-        finalUnifiedBranch: // 记录最终分支名
-          form.singleIsolationMode === "checkout-branch"
-            ? form.checkoutBranch.trim()
-            : (singleRepo.branchOverride ?? effective.effectiveUnifiedBranch).trim(),
-        usedProjectRefFallback: !targetProjectRef, // 记录是否命中竞态回退路径
-        retryCount: 0, // 单仓无重试
-      }; // 结束成功返回
-    } catch (err) { // 创建失败保留全部用户输入允许原地重试（TC-MRW001-24）
-      return { // 返回失败结果
-        ok: false, // 失败
-        kind: "single-worktree", // 路径标识
-        usedProjectRefFallback: !targetProjectRef, // 透传回退标记
-        retryCount: 0, // 无重试
-        error: err instanceof Error ? err.message : String(err ?? "创建工作区失败"), // 提取错误文案
-      }; // 结束失败返回
-    } // 结束异常捕获
-  } // 结束单仓 Worktree 路径
+    while (true) { // 初次尝试 + 有限次自动换后缀重试循环
+      const repoSpec = resolveSingleRepoSpec(currentUnifiedBranch); // 构造本轮 1-repo 子仓入参
+      try { // 统一调用 createWorkspaceRpc 创建 1-repo 容器
+        const result = await deps.createMultiWorkspace( // 复用多仓创建 RPC 构造 1-repo 容器
+          buildMultiRepoWorkspaceCreateInput({ // 构造标准 CreateWorkspaceInput
+            title: effective.effectiveTitle, // 沿用自动或手填标题
+            slug: currentSlug, // 本轮容器目录 slug
+            repos: [repoSpec], // 严格 1-repo 容器成员清单
+          }), // 结束入参构造
+        ); // 结束 RPC 调用
+        if (canNavigate()) { // P1-4：await 恢复后确认向导仍存活再触发导航，阻断离开后的迟到跳转
+          if (deps.navigateToWorkspace) { // 优先走宿主导航进入新容器工作区
+            deps.navigateToWorkspace({ workspaceId: result.workspaceId, serverId: hostId }); // 立即跳转
+          } else { // 导航回调缺失时兜底打开聚合根目录
+            await deps.openWorkspace(result.meta.rootDir).catch(() => {}); // 兜底直开
+          } // 结束导航分支
+        } // 结束存活导航守卫
+        return { // 返回 1-repo 容器创建成功结果
+          ok: true, // 成功
+          kind: "single-worktree", // 保持单仓 Worktree 路径标识兼容上层提示
+          workspaceId: result.workspaceId, // 新建 1-repo 容器工作区 ID
+          finalTitle: effective.effectiveTitle, // 最终标题
+          finalSlug: currentSlug, // 最终落盘目录 slug
+          finalUnifiedBranch: repoSpec.branch, // 记录实际检出或新建的本地分支名
+          retryCount, // 实际自动重试次数
+        }; // 结束成功返回
+      } catch (err) { // 捕获容器创建异常：按模式决定是否执行有限次自动换后缀重试
+        const message = err instanceof Error ? err.message : String(err ?? "创建工作区失败"); // 提取错误文案
+        const canRetryCheckoutSlug = // checkout-branch 仅在未手改 slug 且命中目录 [SLUG_CONFLICT] 时允许换目录重试（绝不改动用户所选检出分支）
+          isCheckoutMode && !form.slugEdited && isRetryableAutoSlugError(err) && message.includes("[SLUG_CONFLICT]");
+        const canRetryBranchOff = // branch-off 在 slug 与分支均自动生成且命中可重试冲突时自动换 4 位后缀重试
+          !isCheckoutMode && effective.canAutoRetrySlugAndBranch && isRetryableAutoSlugError(err);
+        if (canRetryCheckoutSlug || canRetryBranchOff) { // 命中自动换名重试条件
+          if (retryCount >= maxRetries) { // 耗尽全部 3 次自动重试后停止并保留表单
+            return { // 返回耗尽错误
+              ok: false, // 失败
+              kind: "single-worktree", // 路径标识
+              retryCount, // 已达重试上限
+              error: `已自动更换 ${maxRetries} 次后缀仍存在目录或分支冲突，请展开高级设置手动指定分支或目录名（${message}）`, // 中文引导
+            }; // 结束耗尽返回
+          } // 结束耗尽检查
+          takenSlugs.add(currentSlug); // 将冲突目录 slug 加入避让集合
+          if (!isCheckoutMode) { // branch-off 同步避让冲突分支
+            takenBranches.add(currentUnifiedBranch); // 记录冲突分支
+          } // 结束分支避让记录
+          const nextCandidate = resolveUniqueAutoSlug(takenBranches, { // 生成严格 4 位新后缀候选
+            now: retryOptions?.now, // 透传时钟
+            nextSuffix: retryOptions?.nextSuffix, // 透传后缀生成器
+            takenSlugs, // 传入累积冲突目录集合
+          }); // 结束候选解析
+          if (!nextCandidate.ok) { // 候选空间耗尽立即返回
+            return { // 返回候选耗尽错误
+              ok: false, // 失败
+              kind: "single-worktree", // 路径标识
+              retryCount, // 当前重试次数
+              error: nextCandidate.error, // 透传中文提示
+            }; // 结束返回
+          } // 结束候选检查
+          retryCount += 1; // 递增重试计数
+          currentSlug = nextCandidate.slug; // 切换新目录 slug
+          if (!isCheckoutMode) { // 仅 branch-off 同步更新自动分支名
+            currentUnifiedBranch = resolveDefaultBranchName(nextCandidate.slug); // 更新 feat/<slug>
+          } // 结束分支同步
+          continue; // 发起下一轮重试
+        } // 结束自动重试分支
+        return { // 不可重试或非冲突异常：保留用户输入并原样透出错误
+          ok: false, // 失败
+          kind: "single-worktree", // 路径标识
+          retryCount, // 重试次数
+          error: message, // 错误文案
+        }; // 结束失败返回
+      } // 结束异常捕获
+    } // 结束重试循环
+  } // 结束单仓 1-repo 容器创建路径
 
   // 路径 3：多仓聚合模式（支持自动生成 slug/分支遇目录 EEXIST 或分支占用最多重试 3 次，TC-MRW001-01/15）
   const maxRetries = Math.max(0, retryOptions?.maxRetries ?? MAX_AUTO_SLUG_SUBMIT_RETRIES); // 默认上限 3 次

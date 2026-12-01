@@ -204,22 +204,27 @@ export function splitMultiAndSingleWorkspaces<W extends WorkspaceLike>(
     // S6: 仅通过 host-qualified key 匹配多仓元数据，远端同名工作区自然落入普通单仓展示
     const scopedWorkspaceKey = toHostScopedKey(workspace.hostId, workspace.id);
     const meta = lookupMultiMeta(multiRepoMap, scopedWorkspaceKey);
-    if (meta) {
+    if (meta && meta.repos.length >= 2) { // 改动原因：严格按 repos.length >= 2 分流多仓与单仓；业务背景：1-repo 容器归入单仓组展示，待挂载第 2 服务后自动切入多仓组（TC-MRS001-15）；影响范围：splitMultiAndSingleWorkspaces
       multiWorkspaces.push({ workspace, meta });
       continue;
     }
 
     singleWorkspaces.push(workspace);
+    const soleRepo = meta && meta.repos.length === 1 ? meta.repos[0]! : null; // 改动原因：提取 1-repo 容器唯一子仓元数据；业务背景：让 1-repo 容器按原仓库 projectId 归入对应单仓项目组（TC-MRS001-15）；影响范围：splitMultiAndSingleWorkspaces
+    const effectiveProjectId = soleRepo?.projectId?.trim() || workspace.projectId; // 1-repo 优先使用 repos[0].projectId
     // S6: 单仓项目分组使用 Host 隔离的 projectKey，防止不同 Host 同 projectId 被合并到同一组
-    const projectGroupKey =
-      workspace.project?.key || toHostScopedKey(workspace.hostId, workspace.projectId);
+    const projectGroupKey = soleRepo?.projectId
+      ? toHostScopedKey(workspace.hostId, effectiveProjectId) // 1-repo 容器按原项目 Host 隔离键与同仓单仓合并
+      : workspace.project?.key || toHostScopedKey(workspace.hostId, workspace.projectId);
     let group = groupMap.get(projectGroupKey);
     if (!group) {
       group = {
-        projectId: workspace.projectId,
+        projectId: effectiveProjectId, // 保留真实项目 ID
         projectKey: projectGroupKey,
-        projectDisplayName: workspace.projectDisplayName,
-        projectRootPath: workspace.projectRootPath,
+        projectDisplayName: soleRepo
+          ? basenameOfPath(soleRepo.repoRoot) || soleRepo.alias || workspace.projectDisplayName // 1-repo 容器回退真实仓名而非合成目录 slug
+          : workspace.projectDisplayName,
+        projectRootPath: soleRepo?.repoRoot || workspace.projectRootPath, // 1-repo 容器回退真实仓根路径
         hostId: workspace.hostId,
         workspaces: [],
       };
@@ -1209,6 +1214,49 @@ export function resolveProjectGroupDisplayName<W extends WorkspaceLike>({
 }
 
 /**
+ * 改动原因：抽离单仓/1-repo 容器传给 `resolveGitProjectsRpc` 与查找 `gitProjectByScopedDir` 的统一探测目录解析函数。
+ * 业务背景：1-repo 容器根目录本身不是 Git 仓，需改用 `meta.repos[0].worktreePath || meta.repos[0].repoRoot` 以归入真实 Git 项目组（TC-MRS001-15）。
+ * 影响范围：`buildUnifiedSidebarModel`、`MultiRepoSidebar.tsx` `currentHostSingleDirs` 及单测。
+ */
+export function resolveSingleWorkspaceGitProbeDir( // 导出单仓 Git 归属探测目录纯函数
+  workspace: Pick<WorkspaceLike, "directory">, // 工作区目录快照
+  meta: MultiRepoMeta | null, // 可选多仓/1-repo 元数据
+): string { // 返回裁剪后的探测目录路径（无可用目录返回空串）
+  if (meta && meta.repos.length === 1) { // 1-repo 容器优先探测唯一子仓 worktreePath，空时回退 repoRoot
+    const soleRepo = meta.repos[0]!; // 取唯一成员仓
+    return (soleRepo.worktreePath?.trim() || soleRepo.repoRoot?.trim() || workspace.directory?.trim() || ""); // 返回真实子仓 Git 路径
+  } // 结束 1-repo 分支
+  return workspace.directory?.trim() ?? ""; // 普通单仓沿用工作区自身目录
+} // 结束探测目录解析函数
+
+/**
+ * 改动原因：抽离单仓/1-repo 容器真实分支解析纯函数（`meta?.repos[0]?.branch ?? workspace.branch`）。
+ * 业务背景：1-repo 容器宿主目录无 `.git` 导致 `workspace.branch` 为空，需读取 `meta.repos[0].branch` 展示真实分支（TC-MRS001-15）。
+ * 影响范围：`MultiRepoSidebar.tsx` `SingleWorkspaceRow` 与 `sidebar-model.test.ts`。
+ */
+export function resolveSingleWorkspaceBranch( // 导出单仓真实分支解析纯函数
+  workspace: Pick<WorkspaceLike, "branch">, // 工作区分支快照
+  meta: MultiRepoMeta | null, // 可选 1-repo 容器元数据
+): string | null { // 存在真实分支时返回分支名，否则返回 null
+  const fromMeta = meta?.repos[0]?.branch?.trim(); // 优先读取 1-repo 容器子仓真实分支
+  if (fromMeta) return fromMeta; // 命中子仓分支直接返回
+  const fromWorkspace = workspace.branch?.trim(); // 其次读取原生单仓分支
+  return fromWorkspace || null; // 无分支返回 null
+} // 结束真实分支解析函数
+
+/**
+ * 改动原因：封装单仓行分支展示兜底文案（缺失分支回退 `"HEAD"`）。
+ * 业务背景：保证 `SingleWorkspaceRow` 与单测共享一致分支展示口径（TC-MRS001-15）。
+ * 影响范围：`MultiRepoSidebar.tsx` 与 `sidebar-model.test.ts`。
+ */
+export function resolveSingleWorkspaceBranchLabel( // 导出分支标签兜底纯函数
+  workspace: Pick<WorkspaceLike, "branch">, // 工作区分支快照
+  meta: MultiRepoMeta | null, // 可选容器元数据
+): string { // 返回分支展示标签
+  return resolveSingleWorkspaceBranch(workspace, meta) ?? "HEAD"; // 缺失回退 HEAD
+} // 结束分支标签兜底函数
+
+/**
  * 构建统一侧边栏视图模型（合并单仓按项目分组与多仓工作区、固定置顶 `.paseo-chat` 与 `Bots`、默认隐藏单仓空工作区）。
  */
 export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends AgentLike>({
@@ -1275,10 +1323,14 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     // 单仓为多仓特例：仅当实际包含 >=2 个子仓时按多仓图标/拓扑区分展示
     const isMultiRepo = repos.length > 1;
     const hasAggregateMeta = meta !== null; // P1-4: 1-repo 聚合工作区保持单仓外观但保留聚合元数据标记
-    const trimmedDir = workspace.directory?.trim() ?? "";
+    const soleRepo = !isMultiRepo && repos.length === 1 ? repos[0]! : null; // 改动原因：识别 1-repo 容器唯一子仓用于 Git 归属与项目分组；业务背景：TC-MRS001-15；影响范围：buildUnifiedSidebarModel
+    const trimmedDir = resolveSingleWorkspaceGitProbeDir(workspace, meta); // 改动原因：1-repo 容器改用 repos[0].worktreePath || repoRoot 查 gitProjectByScopedDir；业务背景：与 currentHostSingleDirs 口径一致；影响范围：buildUnifiedSidebarModel
     const scopedDirKey = trimmedDir ? toHostScopedKey(workspace.hostId, trimmedDir) : "";
     const gitInfo = scopedDirKey ? gitProjectByScopedDir?.get(scopedDirKey) : undefined; // undefined=待返回，null=非git
+    const effectiveProjectId = soleRepo?.projectId?.trim() || workspace.projectId; // 改动原因：1-repo 容器用 repos[0].projectId 匹配宿主已注册项目；业务背景：避免落入合成容器目录分组（TC-MRS001-15）；影响范围：buildUnifiedSidebarModel
     const matchedProject =
+      projectByScopedId.get(toHostScopedKey(workspace.hostId, effectiveProjectId)) ??
+      (!soleRepo && workspace.project?.key ? projectByKey.get(workspace.project.key) : undefined) ??
       projectByScopedId.get(toHostScopedKey(workspace.hostId, workspace.projectId)) ??
       (workspace.project?.key ? projectByKey.get(workspace.project.key) : undefined) ??
       null;
@@ -1361,24 +1413,35 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       continue;
     }
 
-    // 单仓工作区（含 1-repo 聚合特例）按 git 归属 commonDir 或 Paseo projectId 聚合进同一项目分组
+    // 单仓工作区（含 1-repo 聚合特例）按 git 归属 commonDir 或真实项目 effectiveProjectId 聚合进同一项目分组
     const groupKey = gitInfo
       ? toHostScopedKey(workspace.hostId, `git:${gitInfo.commonDir}`)
-      : toHostScopedKey(workspace.hostId, `project:${workspace.projectId}`);
+      : toHostScopedKey(workspace.hostId, `project:${effectiveProjectId}`); // 改动原因：1-repo 容器在 gitInfo 未就绪时按 repos[0].projectId 归组；业务背景：避免与原仓库单仓拆分成两个分组（TC-MRS001-15）；影响范围：buildUnifiedSidebarModel
     let group = projectGroupByKey.get(groupKey);
     if (!group) {
+      const resolvedDisplayName = soleRepo // 改动原因：1-repo 容器根为非 Git 目录，避免 resolveProjectGroupDisplayName 误用容器 slug 目录名；业务背景：优先展示 gitInfo.repoName / 原项目名 / repoRoot basename（TC-MRS001-15）；影响范围：buildUnifiedSidebarModel
+        ? gitInfo?.repoName?.trim() ||
+          matchedProject?.displayName?.trim() ||
+          basenameOfPath(soleRepo.repoRoot) ||
+          soleRepo.alias ||
+          resolveProjectGroupDisplayName({ workspace, gitInfo, project: matchedProject })
+        : resolveProjectGroupDisplayName({
+            workspace,
+            gitInfo,
+            project: matchedProject,
+          });
       group = {
         kind: "project-group",
         groupKey,
         hostId: workspace.hostId,
-        projectId: workspace.projectId, // 保留组内首个可见工作区的 projectId 供分组头 `+` 按钮新建工作区
-        projectKey: workspace.project?.key ?? toHostScopedKey(workspace.hostId, workspace.projectId),
+        projectId: effectiveProjectId, // 改动原因：保留真实项目 ID 供分组头 `+` 按钮直开原仓库向导；业务背景：TC-MRS001-15；影响范围：buildUnifiedSidebarModel
+        projectKey:
+          matchedProject?.key ??
+          (soleRepo
+            ? toHostScopedKey(workspace.hostId, effectiveProjectId)
+            : workspace.project?.key ?? toHostScopedKey(workspace.hostId, workspace.projectId)),
         project: matchedProject,
-        displayName: resolveProjectGroupDisplayName({
-          workspace,
-          gitInfo,
-          project: matchedProject,
-        }),
+        displayName: resolvedDisplayName,
         entries: [],
       };
       projectGroupByKey.set(groupKey, group);

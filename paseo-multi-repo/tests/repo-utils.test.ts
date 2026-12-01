@@ -237,3 +237,11 @@ test("repo-utils 路径与别名辅助函数：中文回退、大小写不敏感
   assert.equal(suggestUniqueAlias("Api", ["api", "API-2"]), "api-3");
   assert.equal(formatWorkspacePreviewPath("/tmp/multi/", "demo"), "/tmp/multi/demo");
 });
+
+test("TC-MRS001-15: suggestUniqueAlias 大小写不敏感避让聚合根保留文件名（.multi-repo.json、AGENTS.md）且不误伤 claude.md", () => { // 改动原因：验证 1-repo 与多仓子仓别名避开受管根目录保留文件；业务背景：防止 macOS APFS 大小写不敏感下子仓目录覆盖 AGENTS.md 或 .multi-repo.json；影响范围：repo-utils.ts suggestUniqueAlias
+  assert.equal(suggestUniqueAlias("AGENTS.md", []), "agents.md-2"); // 大写 AGENTS.md 命中保留名自动递延 -2
+  assert.equal(suggestUniqueAlias("agents.md", []), "agents.md-2"); // 小写 agents.md 命中保留名自动递延 -2
+  assert.equal(suggestUniqueAlias("Agents.MD", ["AGENTS.md-2"]), "agents.md-3"); // 叠加已占别名时继续递延至 -3
+  assert.equal(suggestUniqueAlias(".multi-repo.json", []), "multi-repo.json"); // 保留元数据文件名前导点被规整为安全片段，绝不产出 .multi-repo.json
+  assert.equal(suggestUniqueAlias("CLAUDE.md", []), "claude.md"); // 方案 C 仅保留 AGENTS.md，不误占 claude.md
+}); // 结束 TC-MRS001-15 suggestUniqueAlias 保留文件名避让测试

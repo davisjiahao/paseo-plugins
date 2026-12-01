@@ -1493,6 +1493,173 @@ export function setFocusedRepo(workspaceId: string, repoId: string | null): void
 }
 
 /**
+ * MRS-001 (DEC-MRS001-07 / 衔接 MRP2-001 @ 39f3610)：移除工作区内指定子仓后，原子清理对应局部 UI 状态。
+ * 改动原因：避免已删子仓在 collapsedMultiRepos、focusedRepoByWorkspace 与 reviewCommentsByWorkspace 中残留孤立键导致焦点/批注异常。
+ * 业务背景：覆盖 TC-MRS001-03 与 Phase 2 行级批注清理，走统一 updateState 保证与 storageDegraded/pendingCommentChanges 降级合并 100% 一致。
+ * 影响范围：ui-store.ts、DetachRepoConfirmModal.tsx 及 MultiRepoChangesPanel.tsx。
+ */
+export function cleanupDetachedRepoUiState( // 导出移除子仓后的局部 UI 状态清理动作
+  workspaceKey: string, // Host-qualified 工作区键（`${hostId}:${workspaceId}`）
+  removedRepoId: string, // 已被移除的目标子仓 ID
+  remainingRepoIds?: readonly string[], // 可选剩余子仓 ID 列表，用于回退聚焦首剩余仓
+): void { // 无返回值，通过 updateState 通知订阅方
+  const normalizedWorkspaceKey = workspaceKey.trim(); // 规范化工作区键
+  const normalizedRemovedId = removedRepoId.trim(); // 规范化待删子仓 ID
+  if (!normalizedWorkspaceKey || !normalizedRemovedId) return; // 空键安全短路
+
+  const collapseKey = `${normalizedWorkspaceKey}:${normalizedRemovedId}`; // 拼装子仓折叠态复合键
+  const fallbackRepoId = // 解析首个合法且不同于已删仓的剩余子仓 ID 作为回退焦点
+    (remainingRepoIds ?? []) // 缺省视为无剩余仓
+      .map((id) => id.trim()) // 裁剪空白
+      .find((id) => Boolean(id) && id !== normalizedRemovedId) ?? null; // 取首剩余仓或 null
+
+  updateState((prev) => { // 复用统一 updateState 触发持久化及降级 pendingCommentChanges 差集追踪
+    let changed = false; // 追踪是否发生实际状态变更，无变更时短路不写盘
+
+    // 1) 清理目标子仓折叠黑名单键，严禁影响兄弟仓与其他工作区键
+    let nextCollapsed = prev.collapsedMultiRepos; // 默认复用原折叠映射引用
+    if (Object.prototype.hasOwnProperty.call(prev.collapsedMultiRepos, collapseKey)) { // 命中待删子仓折叠键
+      const copy = { ...prev.collapsedMultiRepos }; // 浅拷贝折叠映射
+      delete copy[collapseKey]; // 删除目标子仓折叠键
+      nextCollapsed = copy; // 切换新映射引用
+      changed = true; // 标记发生变更
+    } // 结束折叠键清理
+
+    // 2) 若当前聚焦恰好命中已删子仓，则回退至首剩余仓或删除工作区聚焦键
+    let nextFocused = prev.focusedRepoByWorkspace; // 默认复用原聚焦映射引用
+    if (prev.focusedRepoByWorkspace[normalizedWorkspaceKey] === normalizedRemovedId) { // 仅当当前聚焦正是已删仓时调整
+      const copy = { ...prev.focusedRepoByWorkspace }; // 浅拷贝聚焦映射
+      if (fallbackRepoId) { // 存在剩余子仓时回退聚焦首剩余仓
+        copy[normalizedWorkspaceKey] = fallbackRepoId; // 写入回退子仓 ID
+      } else { // 无剩余子仓时移除空聚焦键
+        delete copy[normalizedWorkspaceKey]; // 删除工作区聚焦键
+      } // 结束回退分支
+      nextFocused = copy; // 切换新映射引用
+      changed = true; // 标记发生变更
+    } // 结束聚焦清理
+
+    // 3) 衔接 MRP2-001：同步清除目标工作区内已删仓的全部行级 Review 批注，保留兄弟仓与其他工作区
+    let nextComments = prev.reviewCommentsByWorkspace; // 默认复用原批注映射引用
+    const prevWsComments = prev.reviewCommentsByWorkspace[normalizedWorkspaceKey]; // 读取当前工作区批注列表
+    if (prevWsComments && prevWsComments.length > 0) { // 仅当目标工作区存在批注时检查过滤
+      const keptComments = prevWsComments.filter((item) => item.repoId !== normalizedRemovedId); // 仅剔除 repoId 命中已删仓的批注
+      if (keptComments.length !== prevWsComments.length) { // 确有批注被剔除时才写回
+        const copy = { ...prev.reviewCommentsByWorkspace }; // 浅拷贝工作区批注映射
+        if (keptComments.length === 0) { // 若该工作区已无剩余批注则删除工作区空键
+          delete copy[normalizedWorkspaceKey]; // 移除空键保持存储精简
+        } else { // 仍有兄弟仓批注时原样保留
+          copy[normalizedWorkspaceKey] = keptComments; // 写回兄弟仓剩余批注
+        } // 结束空列表判断
+        nextComments = copy; // 切换新批注映射引用
+        changed = true; // 标记发生变更
+      } // 结束过滤命中判断
+    } // 结束行级批注清理
+
+    if (!changed) return prev; // 三项均无变化时短路返回 prev，避免冗余写盘与通知
+    return { // 返回原子更新后的完整状态快照
+      ...prev, // 保留其余 UI 状态字段
+      collapsedMultiRepos: nextCollapsed, // 写回清理后的折叠映射
+      focusedRepoByWorkspace: nextFocused, // 写回回退后的聚焦映射
+      reviewCommentsByWorkspace: nextComments, // 写回清理后的工作区批注映射
+    }; // 结束快照构造
+  }); // 结束 updateState 调用
+} // 结束 cleanupDetachedRepoUiState
+
+/**
+ * 改动原因：MRS-001 F2 P1-06 新增工作区成员权威清单对账清理动作，闭环跨端/Agent 移除非聚焦子仓后的批注与折叠态残留。
+ * 业务背景：当 MultiRepoChangesPanel 未打开或用户焦点仍在兄弟仓 A 时，另一端或 Agent 移除子仓 B 后仅会刷新 MULTI_REPO_WORKSPACES_QUERY_KEY；
+ * 通过统一 updateState 一次性移除该工作区下所有不在权威非空 activeRepoIds 中的折叠键、批注及失效焦点，完整兼容 pendingCommentChanges 与 storageDegraded 降级合并。
+ * 影响范围：ui-store.ts、MultiRepoSidebar.tsx、MultiRepoChangesPanel.tsx 及 tests/ui-store.test.ts。
+ */
+export function reconcileWorkspaceReposUiState( // 导出权威成员清单对账清理动作
+  workspaceKey: string, // Host-qualified 工作区键（`${hostId}:${workspaceId}`）
+  activeRepoIds: readonly string[], // 服务端已加载的权威非空当前成员子仓 ID 清单
+): boolean { // 返回本次对账是否实际清理了失效状态（幂等无变更返回 false）
+  const normalizedWorkspaceKey = workspaceKey.trim(); // 规范化目标工作区键
+  if (!normalizedWorkspaceKey) return false; // 空工作区键安全短路，防误清
+
+  const normalizedActiveIds: string[] = []; // 按服务端权威顺序收集有效非空子仓 ID（首项作为焦点回退目标）
+  const activeSet = new Set<string>(); // 构建 O(1) 权威成员查找集合
+  for (const rawId of activeRepoIds) { // 遍历入参权威子仓 ID
+    const id = rawId.trim(); // 裁剪空白
+    if (!id || activeSet.has(id)) continue; // 忽略空串与重复项
+    activeSet.add(id); // 登记有效子仓 ID
+    normalizedActiveIds.push(id); // 保留有序清单用于回退聚焦首剩余仓
+  } // 结束权威集合构造
+  if (activeSet.size === 0) return false; // 严禁在未加载或空快照时误清任何本地批注/折叠/聚焦态
+
+  const collapsePrefix = `${normalizedWorkspaceKey}:`; // 目标工作区在 collapsedMultiRepos 中的隔离键前缀
+  const fallbackRepoId = normalizedActiveIds[0] ?? null; // 焦点指向已删仓时的回退目标（首个剩余有效子仓）
+  let reconciled = false; // 记录本次是否产生真实清理变更供调用方观测与单测校验
+
+  updateState((prev) => { // 复用统一 updateState 通道，确保持久化及 storageDegraded/pendingCommentChanges 差集追踪完全一致
+    let changed = false; // 追踪当前原子更新是否发生任意维度变更，无变更时短路返回 prev 防多余通知与渲染循环
+
+    // 1) 清理目标工作区下所有 repoId 不在 activeSet 中的 collapsedMultiRepos 键（严禁误伤兄弟仓与其他工作区键）
+    let nextCollapsed = prev.collapsedMultiRepos; // 默认复用原折叠映射引用
+    let collapsedCopy: Record<string, true> | null = null; // 按需浅拷贝避免无变更时分配新对象
+    for (const key of Object.keys(prev.collapsedMultiRepos)) { // 遍历全部子仓折叠键
+      if (!key.startsWith(collapsePrefix)) continue; // 仅扫描当前目标 workspaceKey 下的键，保障跨工作区严格隔离
+      const repoId = key.slice(collapsePrefix.length); // 提取复合键后缀对应的子仓 ID
+      if (!activeSet.has(repoId)) { // 命中已不在权威清单中的失效子仓折叠键
+        if (!collapsedCopy) { // 首次命中时初始化浅拷贝
+          collapsedCopy = { ...prev.collapsedMultiRepos }; // 浅拷贝原折叠表保留兄弟仓与其他工作区
+        } // 结束惰性拷贝
+        delete collapsedCopy[key]; // 删除失效子仓折叠键
+        changed = true; // 标记发生实际变更
+      } // 结束失效判定
+    } // 结束折叠键扫描
+    if (collapsedCopy) { // 若有清理则替换为新折叠映射
+      nextCollapsed = collapsedCopy; // 切换新折叠映射引用
+    } // 结束折叠映射赋值
+
+    // 2) 若当前工作区聚焦仓已不在权威清单中，回退至首个剩余子仓（若为空则删键）
+    let nextFocused = prev.focusedRepoByWorkspace; // 默认复用原聚焦映射引用
+    if (Object.prototype.hasOwnProperty.call(prev.focusedRepoByWorkspace, normalizedWorkspaceKey)) { // 仅当当前工作区存在聚焦键时校验
+      const currentFocusedRepoId = prev.focusedRepoByWorkspace[normalizedWorkspaceKey]; // 读取当前聚焦子仓 ID
+      if (!currentFocusedRepoId || !activeSet.has(currentFocusedRepoId)) { // 聚焦子仓已不在权威成员清单中
+        const copy = { ...prev.focusedRepoByWorkspace }; // 浅拷贝聚焦表保留其他工作区
+        if (fallbackRepoId) { // 存在剩余有效子仓时回退聚焦首个剩余仓
+          copy[normalizedWorkspaceKey] = fallbackRepoId; // 写入回退聚焦子仓 ID
+        } else { // 兜底无剩余仓时删除空聚焦键
+          delete copy[normalizedWorkspaceKey]; // 删除失效聚焦键
+        } // 结束回退判断
+        nextFocused = copy; // 切换新聚焦映射引用
+        changed = true; // 标记发生实际变更
+      } // 结束聚焦失效判断
+    } // 结束聚焦检查
+
+    // 3) 清理当前工作区下所有 repoId 不在 activeSet 中的行级 Review 批注（若清空则删除 workspaceKey 空键）
+    let nextComments = prev.reviewCommentsByWorkspace; // 默认复用原批注映射引用
+    const prevWsComments = prev.reviewCommentsByWorkspace[normalizedWorkspaceKey]; // 读取目标工作区批注列表
+    if (prevWsComments && prevWsComments.length > 0) { // 仅当目标工作区存在批注时对账过滤
+      const keptComments = prevWsComments.filter((item) => activeSet.has(item.repoId)); // 仅保留仍属于权威成员的批注
+      if (keptComments.length !== prevWsComments.length) { // 存在已移除子仓残留批注时才写回
+        const copy = { ...prev.reviewCommentsByWorkspace }; // 浅拷贝批注映射保留其他工作区
+        if (keptComments.length === 0) { // 该工作区批注被全部清空时移除空键保持存储精简
+          delete copy[normalizedWorkspaceKey]; // 删除 workspaceKey 空键
+        } else { // 仍有保留仓批注时原样写回
+          copy[normalizedWorkspaceKey] = keptComments; // 写回剩余有效批注
+        } // 结束空列表判定
+        nextComments = copy; // 切换新批注映射引用
+        changed = true; // 标记发生实际变更
+      } // 结束批注差异判定
+    } // 结束批注对账
+
+    if (!changed) return prev; // 无任何失效键时直接返回原引用，确保 100% 幂等且零多余写盘/重渲染
+    reconciled = true; // 标记本次对账完成有效清理
+    return { // 返回原子清理后的完整状态快照
+      ...prev, // 保留其余所有 UI 偏好字段
+      collapsedMultiRepos: nextCollapsed, // 写回清理后的折叠表
+      focusedRepoByWorkspace: nextFocused, // 写回对齐后的聚焦表
+      reviewCommentsByWorkspace: nextComments, // 写回对账后的工作区批注表
+    }; // 结束新快照构造
+  }); // 结束 updateState 调用
+
+  return reconciled; // 返回是否执行了真实状态清理
+} // 结束 reconcileWorkspaceReposUiState
+
+/**
  * 切换并持久化 Diff 视图模式（Unified / Split）。
  */
 export function setDiffViewMode(mode: DiffViewMode): void {

@@ -337,6 +337,47 @@ export const RepoBindingSchema = z.object({
 export type RepoBinding = z.output<typeof RepoBindingSchema>;
 
 /**
+ * 改动原因：新增 MRS-001 审计日志最大条数常量与服务变更/升级溯源 Schema（CONTRACT-MRS001-01）。
+ * 业务背景：保持 MultiRepoMetaSchema version: 1 向后兼容，新增有界审计与跨调用幂等 Handoff 状态。
+ * 影响范围：shared/schema.ts、server/provisioner.ts 及后续 T2–T4 消费方。
+ */
+export const MAX_SERVICE_AUDIT_LOG_ENTRIES = 50; // 滚动审计日志上限常量，写入时强制 .slice(-50)
+
+export const ServiceAuditEntrySchema = z.object({ // 定义服务增删与升级审计条目 Schema（CONTRACT-MRS001-01）
+  id: z.string().min(1), // 审计条目唯一 ID
+  at: z.string().min(1), // ISO-8601 UTC 发生时间
+  action: z.enum(["attach", "detach", "upgrade"]), // 变更动作类型
+  actorType: z.enum(["human", "agent"]), // 操作来源类型
+  actorAgentId: z.string().min(1).optional(), // 代理触发时的调用方 Agent ID
+  repoId: z.string().min(1), // 目标子仓 ID
+  alias: SafeAliasSchema, // 目标子仓别名
+  repoRoot: z.string().min(1), // 目标子仓主仓路径
+  branch: z.string().min(1), // 目标子仓分支名
+  reason: z.string().max(500).optional(), // 操作原因说明
+  force: z.boolean().optional(), // 强删操作标记
+}); // 结束 ServiceAuditEntrySchema 定义
+export type ServiceAuditEntry = z.output<typeof ServiceAuditEntrySchema>; // 导出审计条目类型
+
+export const UpgradedFromHandoffSchema = z.object({ // 定义单仓升级 Handoff 持久化幂等状态 Schema（CONTRACT-MRS001-01）
+  status: z.enum(["succeeded", "skipped", "failed"]), // Handoff 最终或中间状态
+  sourceAgentId: z.string().min(1).optional(), // 正向校验通过后绑定的源会话 ID
+  targetAgentId: z.string().min(1).optional(), // 已创建的目标多仓 Lead 会话 ID
+  idempotencyKey: z.string().min(1).optional(), // 创建目标会话使用的稳定幂等键
+  messageId: z.string().min(1).optional(), // 投递摘要消息使用的稳定消息 ID
+  lastError: z.string().max(1000).optional(), // 最近一次失败脱敏错误信息
+  updatedAt: z.string().min(1), // 状态最近更新时间（ISO-8601 UTC）
+}); // 结束 UpgradedFromHandoffSchema 定义
+export type UpgradedFromHandoff = z.output<typeof UpgradedFromHandoffSchema>; // 导出嵌套 Handoff 状态类型
+
+export const UpgradedFromSchema = z.object({ // 定义单仓升级溯源元数据 Schema（CONTRACT-MRS001-01）
+  sourceWorkspaceId: z.string().min(1), // 原始原生单仓工作区 ID
+  sourceAgentId: z.string().min(1).optional(), // 顶层可选源会话 ID（用于重试冲突校验）
+  upgradedAt: z.string().min(1), // 升级完成时间（ISO-8601 UTC）
+  handoff: UpgradedFromHandoffSchema.optional(), // 嵌套持久化跨调用幂等 Handoff 状态
+}); // 结束 UpgradedFromSchema 定义
+export type UpgradedFrom = z.output<typeof UpgradedFromSchema>; // 导出升级溯源类型
+
+/**
  * 持久化在 `workspace.metadata.multiRepo` 与 `<rootDir>/.multi-repo.json` 的权威多仓元数据。
  */
 export const MultiRepoMetaSchema = z.object({
@@ -350,8 +391,10 @@ export const MultiRepoMetaSchema = z.object({
   reviewedHashes: z.record(z.string(), z.string()).default({}),
   /** 改动原因：扩展多仓元数据可选需求上下文（CONTRACT-MRA001-06）；业务背景：供 AI 生成的多仓工作区持久化脱敏需求摘要与选仓依据，向后兼容旧元数据；影响范围：MultiRepoMetaSchema 与 server/provisioner.ts。 */
   requirementContext: RequirementContextSchema.optional(), // 可选结构化需求上下文（旧数据缺省保持 undefined）
+  serviceAuditLog: z.array(ServiceAuditEntrySchema).default([]), // 改动原因：向后兼容新增有界服务变更审计数组（CONTRACT-MRS001-01）；业务背景：旧数据缺失自动补空数组；影响范围：MultiRepoMetaSchema
+  upgradedFrom: UpgradedFromSchema.optional(), // 改动原因：向后兼容新增原生单仓升级溯源与幂等状态（CONTRACT-MRS001-01）；业务背景：未升级工作区保持 undefined；影响范围：MultiRepoMetaSchema
 });
-export type MultiRepoMeta = z.output<typeof MultiRepoMetaSchema>;
+export type MultiRepoMeta = z.output<typeof MultiRepoMetaSchema>; // 改动原因：与 MultiRepoMetaSchema 运行时输出保持单一事实源；业务背景：消除 MultiRepoChangesPanel 与 provisioner 的类型分叉；影响范围：shared/schema.ts
 
 /**
  * Repository Set 中单个仓库模板项。
@@ -509,8 +552,10 @@ export type CreateWorkspaceOutput = z.output<typeof CreateWorkspaceOutputSchema>
 export const AttachRepoInputSchema = z.object({
   workspaceId: z.string().min(1),
   repo: CreateRepoSpecSchema,
+  reason: z.string().trim().max(500).optional(), // 改动原因：新增可选 reason 字段记录服务挂载原因（CONTRACT-MRS001-02）；业务背景：写入 serviceAuditLog 供审计追溯；影响范围：AttachRepoInputSchema
 });
 export type AttachRepoInput = z.output<typeof AttachRepoInputSchema>;
+export type AttachRepoRawInput = z.input<typeof AttachRepoInputSchema>; // 导出原始入参类型以兼容省略可选字段调用
 
 export const AttachRepoOutputSchema = z.object({
   workspaceId: z.string().min(1),
@@ -523,8 +568,12 @@ export const DetachRepoInputSchema = z.object({
   workspaceId: z.string().min(1),
   repoId: z.string().min(1),
   force: z.boolean().default(false),
+  confirmAlias: SafeAliasSchema.optional(), // 改动原因：强删逃生舱必须显式传入待删子仓别名（CONTRACT-MRS001-04）；业务背景：防止误强删脏仓；影响范围：DetachRepoInputSchema
+  acknowledgeTerminalCheckWarning: z.boolean().default(false), // 改动原因：人工终端复查非 ok 时的显式告警确认标志（CONTRACT-MRS001-04）；业务背景：锁内复查非 ok 且未确认时拒 [TERMINAL_CHECK_WARNING_REQUIRED]；影响范围：DetachRepoInputSchema
+  reason: z.string().trim().max(500).optional(), // 改动原因：新增可选 reason 字段记录移除原因（CONTRACT-MRS001-04）；业务背景：写入 serviceAuditLog；影响范围：DetachRepoInputSchema
 });
 export type DetachRepoInput = z.output<typeof DetachRepoInputSchema>;
+export type DetachRepoRawInput = z.input<typeof DetachRepoInputSchema>; // 导出原始入参类型以兼容省略 default 字段调用
 
 export const DetachRepoOutputSchema = z.object({
   workspaceId: z.string().min(1),
@@ -1471,3 +1520,161 @@ export const AiResendLeadOutputSchema = z.object({ // 重发 Lead 首条需求�
   error: z.string().nullable(), // 失败时的脱敏错误文案
 }); // 结束 AiResendLeadOutputSchema
 export type AiResendLeadOutput = z.output<typeof AiResendLeadOutputSchema>; // 导出重发出参类型
+
+/**
+ * CONTRACT-MRS001-03：移除成员服务前安全预检（活跃 Agent、活跃 Terminal、双维度 Git 安全与移除资格）。
+ */
+export const ActiveBlockingAgentSchema = z.object({ // 定义阻断移除的活跃会话描述 Schema
+  agentId: z.string().min(1), // 阻断会话 ID
+  title: z.string().nullable(), // 阻断会话标题
+  status: z.enum(["running", "initializing", "active_turn"]), // active_turn 覆盖 idle 但 activeTurn 非空边缘态
+  matchReason: z.enum([ // 7 级归属判定命中的原因枚举（legacy multi-repo-alias 映射为 label_alias）
+    "metadata_alias",
+    "label_alias",
+    "metadata_repo_id",
+    "label_repo_id",
+    "cwd",
+    "metadata_worktree",
+  ]),
+}); // 结束 ActiveBlockingAgentSchema 定义
+export type ActiveBlockingAgent = z.output<typeof ActiveBlockingAgentSchema>; // 导出活跃阻断 Agent 类型
+
+export const ActiveBlockingTerminalSchema = z.object({ // 定义阻断移除的活跃终端描述 Schema
+  terminalId: z.string().min(1), // 终端 ID
+  name: z.string(), // 终端名称
+  cwd: z.string(), // 终端启动目录
+}); // 结束 ActiveBlockingTerminalSchema 定义
+export type ActiveBlockingTerminal = z.output<typeof ActiveBlockingTerminalSchema>; // 导出活跃阻断终端类型
+
+export const TerminalCheckStatusSchema = z.enum(["ok", "unsupported", "error"]); // 定义终端能力检测状态枚举
+export type TerminalCheckStatus = z.output<typeof TerminalCheckStatusSchema>; // 导出终端检测状态类型
+
+export const PreDetachCheckInputSchema = z.object({ // 定义移除前预检入参 Schema（CONTRACT-MRS001-03）
+  workspaceId: z.string().min(1), // 所属多仓工作区 ID
+  repoId: z.string().min(1), // 待评估子仓 ID
+}); // 结束 PreDetachCheckInputSchema 定义
+export type PreDetachCheckInput = z.output<typeof PreDetachCheckInputSchema>; // 导出预检入参类型
+
+export const PreDetachCheckOutputSchema = z.object({ // 定义移除前预检出参 Schema（CONTRACT-MRS001-03）
+  workspaceId: z.string().min(1), // 所属多仓工作区 ID
+  repoId: z.string().min(1), // 目标子仓 ID
+  alias: SafeAliasSchema, // 目标子仓别名
+  repoCount: z.number().int().nonnegative(), // 当前工作区成员总数
+  isLastRepo: z.boolean(), // 是否仅剩最后一个成员（true 时禁止移除）
+  safety: RepoArchiveCheckItemSchema, // 完整 evaluateRepoArchiveSafety 指标
+  aheadOfBaseCount: z.number().int().nonnegative().nullable(), // evaluateRepoDetachSafety 独立核验领先 baseBranch 的提交数，不可解析时为 null
+  aheadOfBaseUnknown: z.boolean(), // 无法解析 target.baseBranch 时为 true（绝不因 upstream 短路）
+  detachSafeToRemove: z.boolean(), // safety.safeToRemove && (aheadOfBaseCount ?? 0) === 0 && !aheadOfBaseUnknown
+  blockingAgents: z.array(ActiveBlockingAgentSchema), // 占用目标子仓的活跃会话清单
+  blockingTerminals: z.array(ActiveBlockingTerminalSchema), // 占用目标子仓或其子目录的活跃终端清单
+  rootTerminalsCount: z.number().int().nonnegative(), // 位于聚合根目录的非阻断终端数量
+  terminalCheckStatus: TerminalCheckStatusSchema, // 终端能力检查状态（ok/unsupported/error）
+  terminalCheckVerified: z.boolean(), // terminalCheckStatus === "ok" 时为 true
+  terminalCheckMessage: z.string().optional(), // 终端能力不可用或出错时的脱敏提示说明
+  canDetachClean: z.boolean(), // 无阻断、非末仓、双维度安全且终端已验证时为 true
+  canDetachWithTerminalWarning: z.boolean(), // 无已知阻断、非末仓、双维度安全但终端未验证时为 true
+  canForceDetach: z.boolean(), // 非末仓且无活跃会话/终端阻断时为 true
+}); // 结束 PreDetachCheckOutputSchema 定义
+export type PreDetachCheckOutput = z.output<typeof PreDetachCheckOutputSchema>; // 导出移除前预检出参类型
+
+/**
+ * CONTRACT-MRS001-05：存量原生单仓升级多仓与幂等 Handoff 重试 Schema。
+ */
+export const UpgradeHandoffResultSchema = z.object({ // 定义单仓升级 Handoff 结果 Schema
+  status: z.enum(["succeeded", "skipped", "failed"]), // Handoff 执行结果状态
+  sourceAgentId: z.string().min(1).optional(), // 源会话 ID
+  newAgentId: z.string().min(1).optional(), // 新建目标 Lead 会话 ID
+  error: z.string().optional(), // 失败时的脱敏错误原因
+}); // 结束 UpgradeHandoffResultSchema 定义
+export type UpgradeHandoffResult = z.output<typeof UpgradeHandoffResultSchema>; // 导出升级 Handoff 结果类型
+
+export const UpgradeToMultiRepoInputSchema = z.object({ // 定义原生单仓升级多仓入参 Schema（CONTRACT-MRS001-05）
+  sourceWorkspaceId: z.string().min(1), // 源原生单仓工作区 ID
+  title: z.string().trim().min(1).max(120), // 新多仓工作区展示标题
+  slug: SafeSlugSchema, // 新多仓工作区目录名
+  sourceAlias: SafeAliasSchema.optional(), // 可选源仓别名覆盖
+  sourceBranch: SafeBranchNameSchema, // 基于源 HEAD 新建的特性分支名
+  expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i).optional(), // 来自预检的 40 位 HEAD SHA，锁内漂移拒 [SOURCE_HEAD_CHANGED]
+  additionalRepos: z.array(CreateRepoSpecSchema).min(1), // 至少追加 1 个兄弟服务仓
+  handoff: z // 上下文交接配置（默认启用）
+    .object({
+      enabled: z.boolean().default(true), // 是否执行独立 Handoff
+      sourceAgentId: z.string().min(1).optional(), // 指定源会话 ID
+    })
+    .default({ enabled: true }), // 缺省启用 Handoff
+}); // 结束 UpgradeToMultiRepoInputSchema 定义
+export type UpgradeToMultiRepoInput = z.output<typeof UpgradeToMultiRepoInputSchema>; // 导出升级入参输出类型
+export type UpgradeToMultiRepoRawInput = z.input<typeof UpgradeToMultiRepoInputSchema>; // 导出升级原始入参类型
+
+export const UpgradeToMultiRepoOutputSchema = z.object({ // 定义原生单仓升级多仓出参 Schema（CONTRACT-MRS001-05）
+  workspaceId: z.string().min(1), // 新建多仓工作区 ID
+  meta: MultiRepoMetaSchema, // 新多仓元数据（含 upgradedFrom）
+  handoff: UpgradeHandoffResultSchema, // 独立容错边界返回的 Handoff 结果
+}); // 结束 UpgradeToMultiRepoOutputSchema 定义
+export type UpgradeToMultiRepoOutput = z.output<typeof UpgradeToMultiRepoOutputSchema>; // 导出升级出参类型
+
+export const RetryUpgradeHandoffInputSchema = z.object({ // 定义重试升级 Handoff 入参 Schema（CONTRACT-MRS001-05）
+  targetWorkspaceId: z.string().min(1), // 目标多仓工作区 ID
+  sourceWorkspaceId: z.string().min(1), // 源单仓工作区 ID（用于锁内严格源绑定校验）
+  sourceAgentId: z.string().min(1), // 源会话 ID（必须命中已持久化源绑定）
+}); // 结束 RetryUpgradeHandoffInputSchema 定义
+export type RetryUpgradeHandoffInput = z.output<typeof RetryUpgradeHandoffInputSchema>; // 导出重试入参类型
+
+export const RetryUpgradeHandoffOutputSchema = z.object({ // 定义重试升级 Handoff 出参 Schema（CONTRACT-MRS001-05）
+  targetWorkspaceId: z.string().min(1), // 目标多仓工作区 ID
+  handoff: UpgradeHandoffResultSchema, // 本次幂等重试结果
+}); // 结束 RetryUpgradeHandoffOutputSchema 定义
+export type RetryUpgradeHandoffOutput = z.output<typeof RetryUpgradeHandoffOutputSchema>; // 导出重试出参类型
+
+/**
+ * CONTRACT-MRS001-06：零 FS Watcher 全局轻量拓扑变更事件 Schema。
+ */
+export const TopologyChangedActionSchema = z.enum(["created", "attached", "detached", "archived", "upgraded"]); // 定义 5 类拓扑变更动作枚举
+export type TopologyChangedAction = z.output<typeof TopologyChangedActionSchema>; // 导出拓扑动作类型
+
+export const TopologyChangedEventSchema = z.object({ // 定义结构化拓扑变更事件 Schema（CONTRACT-MRS001-06）
+  workspaceId: z.string().min(1), // 发生变更的多仓工作区 ID
+  action: TopologyChangedActionSchema, // 拓扑变更动作
+  repoCount: z.number().int().nonnegative(), // 变更后的成员仓数量
+  updatedAt: z.string().min(1), // ISO-8601 UTC 发生时间
+}); // 结束 TopologyChangedEventSchema 定义
+export type TopologyChangedEvent = z.output<typeof TopologyChangedEventSchema>; // 导出结构化拓扑事件类型
+
+/**
+ * CONTRACT-MRS001-07：存量原生单仓升级前只读权威预检 Schema。
+ */
+export const UpgradeCandidateAgentSchema = z.object({ // 定义可移交的源单仓候选活跃会话 Schema
+  agentId: z.string().min(1), // 候选会话 ID
+  title: z.string().nullable(), // 候选会话标题
+  status: z.string().min(1), // 候选会话当前状态
+  provider: z.string().min(1).optional(), // 候选会话模型提供方
+  model: z.string().min(1).optional(), // 候选会话模型 ID
+  parentAgentId: z.string().min(1).nullable().optional(), // 父会话 ID（null/undefined 表示主会话优先）
+  updatedAt: z.string().min(1), // 最近更新时间（用于同级降序排序）
+}); // 结束 UpgradeCandidateAgentSchema 定义
+export type UpgradeCandidateAgent = z.output<typeof UpgradeCandidateAgentSchema>; // 导出候选会话类型
+
+export const PreUpgradeCheckInputSchema = z.object({ // 定义单仓升级预检入参 Schema（CONTRACT-MRS001-07）
+  sourceWorkspaceId: z.string().min(1), // 待预检源工作区 ID
+  slug: SafeSlugSchema.optional(), // 可选用户已输入的 slug，用于动态刷新主干/detached 建议分支
+}); // 结束 PreUpgradeCheckInputSchema 定义
+export type PreUpgradeCheckInput = z.output<typeof PreUpgradeCheckInputSchema>; // 导出单仓升级预检入参类型
+
+export const PreUpgradeCheckOutputSchema = z.object({ // 定义单仓升级预检出参 Schema（CONTRACT-MRS001-07）
+  isUpgradable: z.boolean(), // 是否符合原生 Git 单仓升级条件
+  reason: z.string().optional(), // 不可升级时的明确原因
+  sourceWorkspaceId: z.string().min(1), // 源工作区 ID
+  projectId: z.string().min(1).optional(), // 所属注册项目 ID
+  repoRoot: z.string().min(1).optional(), // 经 --git-common-dir 还原的真实主仓根路径
+  currentBranch: z.string().min(1).nullable().optional(), // 当前分支名，detached HEAD 为 null
+  headSha: z.string().min(1).optional(), // 当前 40 位 HEAD 提交 SHA
+  defaultBranch: z.string().min(1).optional(), // 主仓默认分支名
+  isDirty: z.boolean(), // 实时工作区是否存在未提交改动
+  stagedCount: z.number().int().nonnegative(), // 已暂存文件数
+  unstagedCount: z.number().int().nonnegative(), // 未暂存改动文件数
+  untrackedCount: z.number().int().nonnegative(), // 未跟踪文件数
+  suggestedSourceBranch: SafeBranchNameSchema.optional(), // 自动避让本地已占分支的建议新分支名
+  candidateAgents: z.array(UpgradeCandidateAgentSchema), // 过滤并排序后的候选源会话列表
+  defaultSourceAgentId: z.string().min(1).optional(), // 默认推荐移交的源会话 ID
+}); // 结束 PreUpgradeCheckOutputSchema 定义
+export type PreUpgradeCheckOutput = z.output<typeof PreUpgradeCheckOutputSchema>; // 导出单仓升级预检出参类型
