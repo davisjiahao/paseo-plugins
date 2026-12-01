@@ -1,0 +1,19 @@
+paseo-multi-repo/paseo-plugin.json
+  s_416512eebb14b5::t_d95266600ea7f5 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "536266fa406116fdb268e130db992aa6d26e1dd7",
+  "prompts": {},
+  "sessions": {
+    "s_416512eebb14b5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e1afaf21-7bfc-452c-975c-aba1bc4f15f1",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
