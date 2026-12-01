@@ -1,0 +1,55 @@
+context-handoff/client/settings-screen.tsx
+  s_27d7a3cd991044::t_a8762947d7c718 1-2,12-13,15-16,19-20,25-47,66,72-75,79-203,205-213,215,217-227,229-250,314-334,362,364,366-372,374-375,377-378,380-382,386-389,393-416,418-444,446-474,478-479,481-491,495,497-498,503,507-510,513-573,589,591-592,595-596,598-599,612-614,618-627,629-630,633-637,639,641-642,644-659,693,695-696,699-700,702-703,720,722-723,726-727,729-730,733-741,756-758,762-771,773-774,777-781,783,785-786,788-803,837,839-840,843-844,846-847,864,866-867,870-871,873-874,877-885
+context-handoff/client/threshold-sync-state.ts
+  s_27d7a3cd991044::t_5ef3c55c1ba64d 1-724
+context-handoff/index.server.ts
+  s_1737b684a40ea6::t_9f0d0a1977c6f1 17-32,50-57,81-97,103-104,142,160-266
+context-handoff/server/env-thresholds.ts
+  s_27d7a3cd991044::t_1fdd7b8480fe71 1-5,49-148,293,297-298,302-303,312,314-315,465-466,468-469,502-515,532-1137
+context-handoff/shared/rpc.ts
+  s_1737b684a40ea6::t_9aa1b5abd6ee73 1-87
+context-handoff/tests/env-thresholds.test.ts
+  s_27d7a3cd991044::t_dd04bacead3413 3-4,7-10,19-23,26,30,35-38,968-969,1072-2913
+context-handoff/tests/settings-screen-sync.test.ts
+  s_27d7a3cd991044::t_64e7f707e28972 1-2097
+docs/specs/context-handoff-threshold-sync/01-prd.md
+  s_27d7a3cd991044::t_bb5a159cb9016d 1-136
+docs/specs/context-handoff-threshold-sync/02-impact-analysis.md
+  s_27d7a3cd991044::t_1e810ed85b5b0e 1-104
+docs/specs/context-handoff-threshold-sync/03-tech-spec.md
+  s_27d7a3cd991044::t_5a2a3cab580a2d 1-303
+docs/specs/context-handoff-threshold-sync/04-test-plan.md
+  s_27d7a3cd991044::t_61ef27530d7438 1-212
+docs/specs/context-handoff-threshold-sync/README.md
+  s_27d7a3cd991044::t_40f86789237d16 1-54
+docs/specs/context-handoff-threshold-sync/tickets/README.md
+  s_27d7a3cd991044::t_9cd853445d83d3 1-24
+docs/specs/context-handoff-threshold-sync/tickets/T01-backend-script-rpc.md
+  s_27d7a3cd991044::t_3b655717968dea 1-59
+docs/specs/context-handoff-threshold-sync/tickets/T02-client-settings-ui.md
+  s_27d7a3cd991044::t_5ad68d8cb11b9d 1-44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612011236.39",
+  "base_commit_sha": "214af5ae71daa2cece4d27b80d8ce999b4520213",
+  "prompts": {},
+  "sessions": {
+    "s_1737b684a40ea6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "84ee4cc4-1c1b-4382-be1f-f2b6a79b7db2",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_27d7a3cd991044": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1de8e4ac-6c39-403e-88ea-6d1533ba61a6",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
