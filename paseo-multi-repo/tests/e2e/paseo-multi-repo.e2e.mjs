@@ -29,14 +29,12 @@ import { // 引入 MRW-001 模块化 E2E 验收套件与 U4 隔离取证守卫
   setupMrw001Fixtures, // 构造 MRW-001 多分支、未注册 3 仓、非法路径与同名双仓夹具
   verifyRealHomeUnpolluted, // 清理后只读复核真实 ~/.paseo 零污染状态
 } from "./mrw001-cases.mjs"; // 复用模块化 MRW-001 套件避免主脚本膨胀
-import { // 改动原因：引入 Phase 2（MRP2-001）独占隔离 E2E 套件入口；业务背景：支持 --mrp2001 / --case= / --viewport= 独立执行与单例复跑；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
-  runMrp2001Runner, // MRP2-001 独占隔离总控入口（返回标准退出码 0/1/2）
-} from "./mrp2001-cases.mjs"; // 引入 MRP2-001 模块化 E2E 用例集
 import { MRA_CASES, attachMraWire, readMraPlannerSessions, runMra001Cases, scanMraMarkers, runMraFixtureCommand } from "./mra001-cases.mjs"; // 双向合并保留 MRA-001 独立 AI 浏览器、真实 Provider 选型与隔离证据套件
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client"; // 只连接本轮隔离宿主执行桌面握手
+import { finishPreflight, inspectCapabilities, listAgentMcpTools, probeDesktopDriver, sharedConfigDigest, startPreflight } from "./capability-preflight.mjs"; // 复用独立可测的隔离能力门禁
 const require = createRequire(import.meta.url);
 const playwrightPath =
   process.env.PASEO_E2E_PLAYWRIGHT_PATH || "/opt/homebrew/lib/node_modules/playwright";
-const { chromium } = require(playwrightPath);
 
 // 改动原因：双向合并 MRA-001 与 MRS-001 专项开关与独立浏览器路径配置；业务背景：确保 --mra001 与 --mrs001 入口均可独立触发且互不串扰；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
 const RUN_MRA001 = process.argv.includes("--mra001"); // 专项入口强制隔离并使用独立浏览器
@@ -840,6 +838,11 @@ async function revealAndClickMultiWsMenuBtn(page, wsTitle) { // 定义 hover 显
 } // 结束多仓操作菜单打开辅助
 
 async function main() {
+  if (IS_ISOLATED) { // 隔离 daemon 就绪检查与 MCP 回包只走本机回环
+    for (const key of ["NO_PROXY", "no_proxy"]) { // 子进程工具采用两种代理变量大小写
+      process.env[key] = [process.env[key], "127.0.0.1", "localhost"].filter(Boolean).join(","); // 保留原有代理规则，仅补本轮回环范围
+    } // 完成隔离进程代理设置
+  } // 结束本地能力探针代理配置
   // 改动原因：双向合并 MRA-001 入口校验与 MRS-001 独立恢复/清理入口；业务背景：保证各专项入口互不干扰；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
   if (RUN_MRA001 && (IS_MRP2001 || DAEMON_HOST !== "127.0.0.1" || process.env.PASEO_DAEMON_PORT)) throw new Error("MRA-001 requires an exclusive dynamically allocated loopback Daemon port"); // 禁止冲突套件及复用宿主端口
   if (!MRS_CLEANUP && (MRS_RECOVERY_CHECK || (MRS_ONLY && MRS.filter.size === 1 && MRS.filter.has("25") && !MRS_INTERRUPT))) { // TC25 可独立复验，无需先运行全部 UI 用例。
@@ -878,7 +881,10 @@ async function main() {
   const u4BeforeSnapshot = IS_ISOLATED ? captureRealHomeSnapshot() : null; // 隔离/MRW-001 模式启动前采集只读对照基线
   const configBefore = RUN_MRA001 ? readU4Config(u4BeforeSnapshot.realHomePath) : null; // 用内存基线定位主配置 SHA 变化
 
+  const sharedConfigFile = path.join(os.homedir(), ".paseo", "config.json"); // 共享配置只用于摘要对照
+  const sharedConfigBefore = IS_ISOLATED ? sharedConfigDigest(sharedConfigFile) : null; // 在任何隔离 daemon 写入前采集基线
   const report = {
+    ...(IS_ISOLATED ? { preflight: startPreflight(sharedConfigBefore) } : {}), // 提前初始化以覆盖启动失败的报告
     startedAt: new Date().toISOString(),
     mode: IS_ISOLATED ? "isolated" : "attached", // 严格按规范输出字面运行模式（isolated / attached）
     mrw001Enabled: RUN_MRW001, // 显式标注本轮是否启用 MRW-001 模块化验收套件
@@ -995,8 +1001,44 @@ async function main() {
         MRS_MANIFEST.daemon.port = Number(DAEMON_PORT); // 保存本轮回环端口。
         writeMrsJson(MRS.manifestPath, MRS_MANIFEST); // 原子更新 daemon 分配检查点。
       } // 完成 daemon 分配检查点。
-      const isolatedInfo = await startIsolatedDaemon(DAEMON_PORT); // 启动临时隔离 daemon 并保留真实插件列表。
+      const isolatedInfo = await startIsolatedDaemon(DAEMON_PORT).catch((error) => { // 将 daemon 未就绪和具体探针失败区分记账
+        report.preflight.missing.push("DAEMON_NOT_READY"); // 保留尚无法观测 MCP 与桌面能力的原因
+        report.overallStatus = "BLOCKED"; // 缺少可用隔离宿主时停止测试
+        report.blocker = { reason: "BLOCKED(env)", summary: `DAEMON_NOT_READY: ${redactSecrets(error.message, secretCandidates).slice(0, 450)}` }; // 诊断细节统一脱敏
+        throw error; // 交给既有清理分支保存总账
+      }); // 启动临时隔离 daemon 并保留真实插件列表
       if (RUN_MRS) report.mrsPluginList = isolatedInfo.pluginLs; // TC20 确认没有加载 context-handoff。
+
+      const mcpConfig = readU4Config(TMP_PASEO_HOME).value?.daemon?.mcp; // 回读本轮真实隔离配置的注入开关
+      const desktopRequired = RUN_MRS && (!MRS.filter.size || MRS.filter.has("22")); // 仅选中 TC22 时硬要求桌面驾驶能力
+      report.preflight = await inspectCapabilities({ // 并行完成隔离能力检查后才启动浏览器
+        mcpConfigured: mcpConfig?.enabled === true && mcpConfig.injectIntoAgents === true, // 同时要求 MCP 与注入开关
+        listTools: (signal) => listAgentMcpTools(DAEMON_PORT, signal), // 以实际 tools/list 回包证明宿主能力
+        desktopRequired, // 通过筛选结果决定是否要求驱动
+        desktopProbe: async (signal) => { // 让驱动在真实隔离宿主上执行会话前握手
+          const driverPath = process.env.MRS_DESKTOP_NOTIFICATION_DRIVER?.trim(); // 仅读显式配置的驱动
+          if (!driverPath) return false; // 无驱动时无需开启 WebSocket
+          const client = new DaemonClient({ url: `ws://127.0.0.1:${DAEMON_PORT}/ws`, clientId: `e2e-preflight-${RUN_ID}`, clientType: "cli", connectTimeoutMs: 4500, reconnect: { enabled: false } }); // 连接仅限本轮回环端口
+          const close = () => { void client.close().catch(() => {}); }; // 超时时释放握手连接
+          signal.addEventListener("abort", close, { once: true }); // 将探针连接绑到共享 5 秒预算
+          try { // 驱动须在工作区创建前支持就绪检测
+            await client.connect(); // 确认隔离宿主可连
+            return await probeDesktopDriver(driverPath, { client, manifest: MRS_MANIFEST, workspaceId: null, signal }); // 预检不产生桌面点击或通知
+          } finally { // 成功、失败和超时都释放连接
+            signal.removeEventListener("abort", close); // 解除预检取消监听
+            await client.close(); // 归还短连接
+          } // 完成桌面握手
+        }, // 结束驱动探针
+        shaBefore: sharedConfigBefore, // 绑定启动前摘要
+      }); // 结束隔离能力预检
+      if (report.preflight.missing.length) { // 关键能力缺失时转清理并输出诊断
+        report.overallStatus = "BLOCKED"; // 保持 runner 既有退出码 2 语义
+        report.blocker = { reason: "BLOCKED(env)", summary: report.preflight.missing.join(", ") }; // 总账保留精确缺项
+        for (const key of Object.keys(report.cases)) { // 选中用例统一记录预检阻塞
+          if (report.cases[key]?.status !== "SKIPPED") report.cases[key] = { status: "BLOCKED", details: report.blocker.summary }; // 保留筛选跳过态
+        } // 完成用例标记
+        throw new Error(report.blocker.summary); // 进 finally 回收本轮资源并落盘
+      } // 结束能力阻塞分支
 
       if (RUN_MRW001 || RUN_MRA001) { // U4 步骤 2（首次任何注册前硬门槛）：校验插件进程 PASEO_HOME realpath === TMP_PASEO_HOME
         try { // 执行严格进程环境取证，失败或错配立即中止绝不继续任何项目注册
@@ -1096,6 +1138,7 @@ async function main() {
         : appProxy
           ? { server: appProxy.origin, bypass: "localhost,127.0.0.1,[::1]" }
           : undefined;
+      const { chromium } = require(playwrightPath); // 环境预检通过后才加载 Playwright
       browser = await chromium.launch({
         executablePath: chromeLauncher, // 经启动器或指定路径执行真实 Chrome
         ...(RUN_MRA001 ? { env: { ...process.env, PASEO_E2E_REAL_CHROME: CHROME_EXECUTABLE } } : {}), // 不向全局环境写入启动器参数
@@ -2565,7 +2608,7 @@ async function main() {
     // 改动原因：双向合并 MRA-001 终核门禁与 MRS-001 TC25 恢复校验；业务背景：两套专项均需在 finally 中完成各自终态结算；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
     if (RUN_MRA001 && (report.mraMarkerScan?.matches > 0 || report.cleanup.isolatedPluginPidsExited.some(({ exited }) => !exited) || report.cleanup.chromePids?.some(({ exited }) => !exited) || report.u4.postCleanup?.status === "FAIL")) report.overallStatus = "FAIL"; // 合成凭据、残留进程或宿主污染核验失败不得放行
     if (RUN_MRA001 && report.overallStatus === "PASS" && (report.mraMarkerScan.errors.length || report.u4.postCleanup?.status !== "PASS" || !report.cleanup.isolatedPortFreed)) report.overallStatus = "BLOCKED"; // 没有完整扫描或清理比对证据不能放行
-    if (RUN_MRS && !MRS_INTERRUPT && (!MRS.filter.size || MRS.filter.has("25")) && report.cleanup.tmpHomeRemoved === true) { // 常规宿主释放后再启动 TC25 探针，避免并行浏览器。
+    if (RUN_MRS && !MRS_INTERRUPT && report.blocker?.reason !== "BLOCKED(env)" && (!MRS.filter.size || MRS.filter.has("25")) && report.cleanup.tmpHomeRemoved === true) { // 常规宿主释放后再启动 TC25 探针，避免并行浏览器。
       const recovered = await runMrsRecovery(MRS, process.argv[1]); // 使用不同 manifest 验证两类真实中断。
       report.cases[recovered.id] = recovered; // 汇入固定总账。
       if (recovered.status === "FAIL") report.overallStatus = "FAIL"; // 恢复断言失败保留失败状态。
@@ -2574,6 +2617,10 @@ async function main() {
     } // 结束 TC25 接线。
     report.cleanup.executed = true;
 
+    if (report.preflight && !finishPreflight(report.preflight, sharedConfigFile)) { // 资源清理后实证共享配置保持原字节
+      report.overallStatus = "BLOCKED"; // 配置变化或证据不可用时整个运行无法验收
+      report.blocker ??= { reason: "BLOCKED(env)", summary: "SHARED_CONFIG_CHANGED_OR_UNREADABLE" }; // 保留先前阻塞原因和独立摘要字段
+    } // 完成隔离共享配置核销
     report.finishedAt = new Date().toISOString();
     fs.writeFileSync(LOG_PATH, JSON.stringify(report, null, 2), "utf8");
     if (RUN_MRS) writeMrsJson(path.join(MRS.dir, "run.json"), report); // 固定总账路径供独立归档和复核。

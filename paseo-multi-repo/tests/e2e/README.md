@@ -34,6 +34,14 @@
      node ~/paseo-plugins/paseo-multi-repo/tests/e2e/paseo-multi-repo.e2e.mjs
    ```
 
+## 隔离运行的 Capability Preflight
+
+主 runner 在隔离 daemon 就绪后、加载 Playwright 和创建业务夹具前，给 MCP 与桌面探针共用 5 秒。预检读取隔离配置中的启用和注入开关，并通过本轮回环端点实际调用 MCP `tools/list`。关键工具为 `create_agent`、`list_agents`、`send_agent_prompt`。MRS-001 用例仍用本轮 Lead 的真实工具调用验证插件工具注入。
+
+选中 TC22（包括 MRS-001 全量）时，`MRS_DESKTOP_NOTIFICATION_DRIVER` 须指向驱动模块的绝对路径。驱动在预检时执行 `probe({ client, manifest, workspaceId: null, signal })`，并提供用例阶段使用的 `verifyNotifications`。预检只验证驱动就绪，TC22 继续按实际捕获的通知 ID 核验展示、点击和导航。
+
+MRS-001 的 `run.json` 与主 runner 的时间戳报告均记录 `preflight`，包括 `mcpEnabled`、`agentToolsCount`、`desktopDriverReady`、`durationMs`、`missing` 和共享 `config.json` 的 `sharedConfigSha256Before`、`sharedConfigSha256After`。未要求桌面能力或尚未进入探针时，相关字段为 `null`。缺少必选能力时报告 `BLOCKED(env)` 并返回 2。共享配置的摘要在清理后复核，读取失败或两次摘要不一致同样阻断验收。
+
 ## 安全与清理保证
 - 脚本绝不打印任何密码、token、pairing URL 或 `Authorization` 内容；Playwright trace 仅在登录成功进入主界面后才开启。
 - 脚本绝不修改 `~/.paseo/config.json` 或插件业务源码。
