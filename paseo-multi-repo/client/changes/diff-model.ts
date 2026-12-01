@@ -459,3 +459,20 @@ export function paginateDiffRows<T>(
     hasNext: page < totalPages,
   };
 }
+
+// 改动原因：从 diff-model 聚合重导出 Phase 2 纯逻辑辅助函数；业务背景：方便前端组件与单测统一从 changes 模型入口消费；影响范围：client/changes 内部导入与测试
+export { // 重导出 Phase 2 纯状态机与缓存失效辅助函数
+  MAX_COMMIT_MESSAGE_LENGTH, // 导出提交说明字符上限常量
+  NARROW_TOUCH_TARGET_SIZE, // 导出窄屏 44px 触控热区常量
+  WIDE_LAYOUT_BREAKPOINT, // 导出 680px 宽窄屏断点常量
+  computeCacheInvalidationKeys, // 导出 03 §4.7 缓存失效矩阵函数
+  countRepoReviewStats, // 导出子仓已阅统计函数
+  evaluateHunkWriteEligibility, // 导出 Hunk 写操作资格函数
+  evaluateMetaFingerprintUpdate, // 导出冷启动与跨端 metaFingerprint 状态机
+  resolveFileReviewStatus, // 导出单文件已阅/已变更状态判定函数
+  resolveSafeRepoCommitCapabilities, // 导出旧服务端兼容的单仓提交能力解析函数
+  toReviewedFileKey, // 导出 `${repoId}:${filePath}` 键构造器
+  type FileReviewStatus, // 导出三态已阅类型
+  type HunkWriteEligibility, // 导出 Hunk 写操作资格类型
+  type MetaFingerprintTransitionResult, // 导出指纹变迁结果类型
+} from "./changes-actions-model"; // 指向同目录零依赖纯逻辑模块

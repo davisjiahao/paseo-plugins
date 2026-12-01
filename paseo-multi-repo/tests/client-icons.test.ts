@@ -20,6 +20,7 @@ const VERIFIED_PASEO_0_18_1_LUCIDE_ICONS = new Set<string>([
   "AlertTriangle",
   "Archive",
   "Bot",
+  "Check", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：内联批注草稿保存确认图标；影响范围：客户端图标白名单校验
   "CheckCircle",
   "CheckCircle2",
   "CheckSquare",
@@ -32,26 +33,34 @@ const VERIFIED_PASEO_0_18_1_LUCIDE_ICONS = new Set<string>([
   "CircleCheck",
   "Edit2",
   "Ellipsis",
+  "Eye", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：文件未阅态「标为已阅」入口图标；影响范围：客户端图标白名单校验
   "FileCode",
   "FileDiff",
   "FolderGit2",
   "FolderPlus",
   "GitBranch",
+  "GitCommitHorizontal", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：单仓 Commit/Amend 与批量提交图标；影响范围：客户端图标白名单校验
   "GitCompare",
   "Info",
   "Layers",
   "Maximize2",
+  "MessageSquarePlus", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：Diff 代码行新增 Review 批注图标；影响范围：客户端图标白名单校验
+  "MessageSquareText", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：Fix comments 入口与已有批注图标；影响范围：客户端图标白名单校验
+  "Minus", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：文件级与 Hunk 级 Unstage 图标；影响范围：客户端图标白名单校验
   "MoreHorizontal",
   "MoveHorizontal",
   "Pencil",
   "Plus",
   "RefreshCw",
   "Search",
+  "Send", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：Fix comments 确认发送与单条重发图标；影响范围：客户端图标白名单校验
   "Square",
   "SquareCheck",
   "SquarePen",
   "Trash2",
   "TriangleAlert",
+  "Undo2", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：已追踪文件与 Hunk Discard 还原图标；影响范围：客户端图标白名单校验
+  "Upload", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：独立 Push 与 Commit & Push 图标；影响范围：客户端图标白名单校验
   "WrapText",
   "X",
 ]);

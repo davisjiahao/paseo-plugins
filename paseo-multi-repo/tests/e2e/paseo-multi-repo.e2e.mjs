@@ -26,6 +26,9 @@ import { // 引入 MRW-001 模块化 E2E 验收套件与 U4 隔离取证守卫
   setupMrw001Fixtures, // 构造 MRW-001 多分支、未注册 3 仓、非法路径与同名双仓夹具
   verifyRealHomeUnpolluted, // 清理后只读复核真实 ~/.paseo 零污染状态
 } from "./mrw001-cases.mjs"; // 复用模块化 MRW-001 套件避免主脚本膨胀
+import { // 改动原因：引入 Phase 2（MRP2-001）独占隔离 E2E 套件入口；业务背景：支持 --mrp2001 / --case= / --viewport= 独立执行与单例复跑；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
+  runMrp2001Runner, // MRP2-001 独占隔离总控入口（返回标准退出码 0/1/2）
+} from "./mrp2001-cases.mjs"; // 引入 MRP2-001 模块化 E2E 用例集
 
 const require = createRequire(import.meta.url);
 const playwrightPath =
@@ -39,10 +42,18 @@ const IS_MSG001 = // 支持显式 --msg001 或 PASEO_E2E_MSG001=1 触发 MSG-001
   process.argv.includes("--msg001") || process.env.PASEO_E2E_MSG001 === "1"; // 仅在显式开启时串联 TC-MSG001-13..18
 const IS_MRW001_EXPLICIT = // 支持显式 --mrw001 或环境变量触发 MRW-001 全链路验收
   process.argv.includes("--mrw001") || process.env.PASEO_E2E_MRW001 === "1"; // 解析 MRW-001 显式开关
+const IS_MRP2001 = // 改动原因：新增 --mrp2001（或 PASEO_E2E_MRP2001=1）独占隔离分支开关；业务背景：按 04-test-plan.md §5.3/§7 与既有套件物理隔离并支持双视口单例复跑；影响范围：CLI 解析与 main() 入口分流
+  process.argv.includes("--mrp2001") || process.env.PASEO_E2E_MRP2001 === "1"; // 解析 Phase 2 独占开关
+const MRP2001_CASE_FILTERS = process.argv // 改动原因：解析 --case=TC-MRP2001-XX（支持多次传参或逗号分隔）实现单用例精确复跑；业务背景：T4 调试与按用例回归取证；影响范围：--mrp2001 分支
+  .filter((arg) => arg.startsWith("--case=")) // 筛出全部 --case= 参数
+  .flatMap((arg) => arg.slice("--case=".length).split(",").map((s) => s.trim()).filter(Boolean)); // 拆分为非空用例编号数组
+const MRP2001_VIEWPORT_FILTERS = process.argv // 改动原因：解析 --viewport=1280x800|390x844 实现单/双视口精确复跑；业务背景：04-test-plan.md §5.3 双视口验收；影响范围：--mrp2001 分支
+  .filter((arg) => arg.startsWith("--viewport=")) // 筛出全部 --viewport= 参数
+  .flatMap((arg) => arg.slice("--viewport=".length).split(",").map((s) => s.trim()).filter(Boolean)); // 拆分为视口数组
 const IS_MSG001_EXCLUSIVE = // 识别 --msg001 独占运行模式（显式同时传 --mrw001 时允许合并执行）
   IS_MSG001 && !IS_MRW001_EXPLICIT; // 保留 MSG-001 独占隔离语义
-const IS_ISOLATED = // 隔离模式开关：显式 --mrw001 强制启用隔离 daemon 以满足 U4 真实 ~/.paseo 零污染红线
-  process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1" || IS_MRW001_EXPLICIT; // 确保 MRW-001 绝不触碰宿主机真实 ~/.paseo
+const IS_ISOLATED = // 隔离模式开关：显式 --mrw001 或 --mrp2001 强制启用隔离 daemon 以满足真实 ~/.paseo 零污染红线
+  process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1" || IS_MRW001_EXPLICIT || IS_MRP2001; // 确保 MRW-001 / MRP2-001 绝不触碰宿主机真实 ~/.paseo
 const RUN_MRW001 = // 判定本轮是否执行 MRW-001 套件：--isolated（非 --msg001 独占）或显式 --mrw001 均执行
   (IS_ISOLATED && !IS_MSG001_EXCLUSIVE) || IS_MRW001_EXPLICIT; // 统一开关供 U4、夹具与套件接线复用
 const PLUGIN_ROOT_DIR = path.resolve(import.meta.dirname, "../..");
@@ -788,6 +799,15 @@ async function revealAndClickMultiWsMenuBtn(page, wsTitle) { // 定义 hover 显
 } // 结束多仓操作菜单打开辅助
 
 async function main() {
+  if (IS_MRP2001) { // 改动原因：--mrp2001 在 main() 头部走独占隔离分支；业务背景：严禁与既有 Case 1-5 / MRW-001 混跑且产物严格落 tests/e2e/artifacts/mrp2001/<runId>/；影响范围：main() 独占分流
+    const exitCode = await runMrp2001Runner({ // 调度 Phase 2 独立双视口 E2E 运行器
+      artifactsBaseDir: path.join(ARTIFACTS_DIR, "mrp2001"), // 固定 MRP2-001 独立产物根目录
+      caseFilters: MRP2001_CASE_FILTERS, // 透传 --case= 过滤列表（空则全量）
+      viewportFilters: MRP2001_VIEWPORT_FILTERS, // 透传 --viewport= 过滤列表（空则双视口）
+    }); // 结束 MRP2-001 运行
+    process.exit(exitCode); // 严格按约定退出（0=全绿+清理完，1=断言失败，2=环境/接缝阻塞）
+  } // 结束 --mrp2001 独占分流
+
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
   cleanStaleArtifacts();
 

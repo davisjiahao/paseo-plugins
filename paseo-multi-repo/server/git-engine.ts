@@ -6,6 +6,7 @@ import type {
   ChangedFileStatus,
   FileDiff,
   FileDiffScope,
+  MultiRepoMeta, // 改动原因：引入多仓元数据类型；业务背景：供 computeMetaFingerprint 计算元数据指纹；影响范围：server/git-engine.ts
   RepoBinding,
   RepoChanges,
   RepoChangesItem,
@@ -14,7 +15,8 @@ import type {
   WorkspaceSummary,
 } from "../shared/schema";
 import { parseUnifiedDiff } from "./diff-parser";
-import { isPathInside, mapWithConcurrency, runGit, runGitBounded } from "./git-exec";
+import { type AmendProbeResult, computeRepoWorktreeHashes, probeCanAmend, probeUpstreamRef } from "./git-actions"; // 改动原因：引入三态 upstream 探针、Amend 探针与批量组合指纹；业务背景：P1-06 区分正常缺项与探测故障且避免重复 fork；影响范围：server/git-engine.ts
+import { type RunGitBoundedResult, isPathInside, mapWithConcurrency, runGit, runGitBounded } from "./git-exec"; // 改动原因：引入 RunGitBoundedResult 类型标注 getFileDiff 的 bounded 变量；业务背景：兼容 Node 22 Buffer<ArrayBufferLike> 泛型类型推断；影响范围：server/git-engine.ts
 import { type ProvisionerPaseoApi, readWorkspaceMultiRepoMeta } from "./provisioner";
 
 /** 空仓库无 HEAD commit 时的 Git 内置空树 SHA，用于兼容空仓 diff/校验 */
@@ -34,9 +36,19 @@ interface NumstatEntry {
 }
 
 /**
+ * 改动原因：导出叶子路径安全校验结果结构。
+ * 业务背景：区分常规文件、叶子符号链接、已删除缺失文件与其他条目，支持安全删链与流式哈希。
+ * 影响范围：server/git-engine.ts、server/git-actions.ts、server/provisioner.ts。
+ */
+export interface SafeLeafResolution { // 导出工作树叶子路径安全解析结果类型
+  absPath: string; // 词法解析后的工作树内绝对路径
+  kind: "file" | "symlink" | "missing" | "other"; // 经 lstat 判定的真实条目类型
+} // 结束 SafeLeafResolution 定义
+
+/**
  * 校验客户端传入的相对路径严格落在 worktree 目录内部，拦截 `../` 或绝对路径穿越。
  */
-async function resolveSafeFileInWorktree(worktreePath: string, relPath: string): Promise<string> {
+export async function resolveSafeFileInWorktree(worktreePath: string, relPath: string): Promise<string> { // 改动原因：导出 resolveSafeFileInWorktree；业务背景：供外部模块复用读文件边界校验；影响范围：server/git-engine.ts 及调用方
   if (!relPath || relPath.includes("\0") || path.isAbsolute(relPath)) {
     throw new Error(`非法文件路径: ${relPath}`);
   }
@@ -59,6 +71,108 @@ async function resolveSafeFileInWorktree(worktreePath: string, relPath: string):
   }
   return resolved;
 }
+
+/**
+ * 改动原因：新增并导出 `resolveSafeLeafInWorktree`（对齐 03-tech-spec §4.2 / P1-01）。
+ * 业务背景：校验父目录（或最近存在祖先）真实路径严格在 worktree 内，拒绝目录并放行叶子 symlink 本身而不调 realpath，防止外指叶子 symlink 误拒或被跟随越界读写。
+ * 影响范围：server/git-actions.ts 与 server/provisioner.ts (`setFileReviewed`)。
+ */
+export async function resolveSafeLeafInWorktree( // 导出叶子路径安全校验函数
+  worktreePath: string, // 子仓 worktree 根目录
+  relPath: string, // 仓库内相对路径
+  opts?: { allowGitlinkDirectory?: boolean }, // 改动原因：允许调用方仅在已核验 Git mode 160000 的受管 gitlink 场景显式放行目录；业务背景：P1-08 支撑子模块已阅指纹计算，普通目录默认仍拒绝；影响范围：computeWorktreeHashWithHeadOid / setFileReviewed
+): Promise<SafeLeafResolution> { // 返回规范路径与条目类型
+  if ( // 第一道门禁：拦截空串、NUL 字节与任意平台绝对路径
+    !relPath || // 拒绝空路径
+    relPath.includes("\0") || // 拒绝 NUL 注入
+    path.isAbsolute(relPath) || // 拒绝 POSIX/平台绝对路径
+    relPath.startsWith("\\") || // 拒绝 Windows 反斜杠根路径
+    /^[a-zA-Z]:[\\/]/.test(relPath) // 拒绝 Windows 盘符绝对路径
+  ) { // 命中非法词法路径
+    throw new Error(`非法文件路径: ${relPath}`); // 抛出路径非法错误
+  } // 结束词法格式检查
+
+  const base = path.resolve(worktreePath); // 规范化 worktree 根目录绝对路径
+  const resolved = path.resolve(base, relPath); // 词法解析目标绝对路径
+  if (!isPathInside(base, resolved)) { // 拦截 `..` 穿越或指向 worktree 根目录本身
+    throw new Error(`路径越界，禁止访问 worktree 之外的文件: ${relPath}`); // 抛出词法越界错误
+  } // 结束词法边界检查
+
+  const realBase = await fs.realpath(base); // 解析 worktree 根真实物理路径（消除 /var -> /private/var 等软链偏差）
+
+  // 第二道门禁：仅沿父目录向上查找最近存在祖先并校验其 realpath 严格落在 realBase 内（含 realBase 本身）
+  let ancestor = path.dirname(resolved); // 从直接父目录开始向上回溯
+  while (true) { // 逐级寻找最近存在的祖先目录
+    let ancestorStat: Awaited<ReturnType<typeof fs.lstat>> | null = null; // 暂存祖先目录 lstat
+    try { // 使用 lstat 检查祖先目录是否存在（可捕获悬空符号链接目录）
+      ancestorStat = await fs.lstat(ancestor); // 不跟随链接探测祖先节点
+    } catch (err) { // ENOENT 表示该祖先目录不存在，继续向上回溯
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") { // 非 ENOENT 权限或 IO 异常直接上抛
+        throw err; // 传播异常
+      } // 结束非 ENOENT 检查
+    } // 结束 lstat 探测
+
+    if (ancestorStat) { // 找到最近存在祖先（可能是目录或符号链接）
+      let realAncestor: string; // 保存解析后的祖先物理路径
+      try { // 解析祖先目录真实路径以识别软链穿越
+        realAncestor = await fs.realpath(ancestor); // 展开祖先链中所有符号链接
+      } catch { // 悬空符号链接祖先直接按越界非法拒绝
+        throw new Error(`符号链接越界，禁止访问 worktree 之外的文件: ${relPath}`); // 拒绝悬空软链祖先
+      } // 结束祖先 realpath 解析
+      if (realAncestor !== realBase && !isPathInside(realBase, realAncestor)) { // 校验祖先物理路径未逃逸出 realBase
+        throw new Error(`符号链接越界，禁止访问 worktree 之外的文件: ${relPath}`); // 拦截越界祖先符号链接
+      } // 结束祖先边界断言
+      break; // 最近存在祖先校验通过，退出回溯循环
+    } // 结束祖先存在分支
+
+    if (ancestor === base) { // 已退回到 worktree 根目录本身
+      break; // 根目录已由 realBase 保证安全
+    } // 结束根目录终止判断
+    const parent = path.dirname(ancestor); // 计算上一级父目录
+    if (parent === ancestor) { // 防止抵达文件系统根死循环
+      break; // 退出循环
+    } // 结束文件系统根保护
+    ancestor = parent; // 继续向上一级检查
+  } // 结束祖先目录真实路径校验
+
+  // 第三道门禁：使用 lstat 检查目标节点本身（拒绝目录；放行叶子 symlink 不调 realpath；常规文件再验 realpath）
+  let leafStat: Awaited<ReturnType<typeof fs.lstat>>; // 保存目标叶子节点 lstat
+  try { // 读取目标节点自身元信息
+    leafStat = await fs.lstat(resolved); // 严禁跟随叶子符号链接
+  } catch (err) { // 目标不存在视为已删除文件
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") { // 仅放行 ENOENT
+      return { absPath: resolved, kind: "missing" }; // 返回缺失类型供已删文件 Stage/Hash 使用
+    } // 结束 ENOENT 判定
+    throw err; // 其余文件系统异常原样上抛
+  } // 结束目标 lstat 检查
+
+  if (leafStat.isDirectory()) { // 默认明确拒绝目录路径，仅对调用方已确认的受管 gitlink (mode 160000) 在验完物理边界后放行
+    if (opts?.allowGitlinkDirectory) { // P1-08：仅受管子模块已阅计算显式开启
+      let realTarget: string; // 保存子模块目录真实物理路径
+      try { // 展开真实路径防范软链越界
+        realTarget = await fs.realpath(resolved); // 解析目录真实路径
+      } catch { // 无法解析视为越界非法
+        throw new Error(`符号链接越界，禁止访问 worktree 之外的文件: ${relPath}`); // 抛出越界错误
+      } // 结束 realpath 解析
+      if (!isPathInside(realBase, realTarget)) { // 核验子模块真实目录严格落在 realBase 内
+        throw new Error(`符号链接越界，禁止访问 worktree 之外的文件: ${relPath}`); // 拦截目录越界
+      } // 结束边界校验
+      return { absPath: resolved, kind: "other" }; // 放行受管 gitlink 交由上层按 160000 子模块 HEAD 计算指纹
+    } // 结束受管 gitlink 分支
+    throw new Error(`路径指向目录而非单文件: ${relPath}`); // 普通目录与文件级写操作继续严格拒绝
+  } // 结束目录拦截
+  if (leafStat.isSymbolicLink()) { // 放行工作树内叶子符号链接本身（绝不调 realpath 或读取外部目标）
+    return { absPath: resolved, kind: "symlink" }; // 返回 symlink 类型
+  } // 结束叶子符号链接放行
+  if (leafStat.isFile()) { // 常规文件额外复核 realpath 确在 realBase 内
+    const realTarget = await fs.realpath(resolved); // 解析常规文件真实物理路径
+    if (!isPathInside(realBase, realTarget)) { // 防御并发替换或硬/软链越界
+      throw new Error(`符号链接越界，禁止访问 worktree 之外的文件: ${relPath}`); // 抛出越界错误
+    } // 结束常规文件边界校验
+    return { absPath: resolved, kind: "file" }; // 返回常规文件类型
+  } // 结束常规文件处理
+  return { absPath: resolved, kind: "other" }; // 其余特殊条目归类为 other
+} // 结束 resolveSafeLeafInWorktree
 
 /**
  * 校验 commit SHA / ref 参数，防止以 `-` 开头触发 Git 参数注入。
@@ -277,33 +391,66 @@ async function hasHeadCommit(worktreePath: string): Promise<boolean> {
 }
 
 /**
- * 解析基准分支 ref，依次尝试本地分支、origin 远端分支与裸名，均不存在时返回 null（不抛错）。
+ * 改动原因：收紧并导出基准分支严格解析函数（P1-05 / QA-02）。
+ * 业务背景：删除裸 `baseBranch` 回退，仅允许匹配本地/远端真实分支（refs/heads -> refs/remotes -> refs/remotes/origin），杜绝纯 tag 与裸 SHA 被误当作基准分支，并确保同名 branch 优先于 tag。
+ * 影响范围：server/git-engine.ts (`collectBranchCommits` / `countRepoUnpushed`) 与 server/provisioner.ts (`setBaseBranch`)。
  */
-async function resolveOptionalBaseRef(worktreePath: string, baseBranch: string): Promise<string | null> {
-  const candidates = [
-    `refs/heads/${baseBranch}`,
-    `refs/remotes/origin/${baseBranch}`,
-    baseBranch,
-  ];
-  for (const ref of candidates) {
-    try {
-      await runGit(worktreePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-      return ref;
-    } catch {
+export async function resolveOptionalBaseRef(worktreePath: string, baseBranch: string): Promise<string | null> { // 导出严格基准分支解析函数
+  const trimmed = baseBranch.trim(); // 清理首尾空白
+  if (!trimmed || trimmed.startsWith("-")) { // 拦截空名或以连字符开头的参数注入
+    return null; // 非法分支名直接返回 null
+  } // 结束前置参数防注入检查
+  const candidates = [ // 仅保留 3 项严格分支 ref 候选，严禁回退裸名（避免误命中 tag 或裸 SHA）
+    `refs/heads/${trimmed}`, // 1. 优先匹配本地真实分支（同名 branch 优先于 tag）
+    `refs/remotes/${trimmed}`, // 2. 匹配显式带远端前缀的远端跟踪分支（如 origin/review-base）
+    `refs/remotes/origin/${trimmed}`, // 3. 回退匹配 origin 同名远端跟踪分支
+  ]; // 结束严格候选列表
+  for (const ref of candidates) { // 顺序探测首个可解析为 commit 的真实分支 ref
+    try { // 校验该分支 ref 存在且指向有效提交
+      await runGit(worktreePath, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]); // 严格验证提交对象
+      return ref; // 命中后立即返回完整分支 ref
+    } catch { // 未命中则继续尝试下一个分支候选
       // 继续尝试下一个候选 ref
-    }
-  }
-  return null;
-}
+    } // 结束单候选探测
+  } // 结束候选遍历
+  return null; // 均未命中真实分支时返回 null
+} // 结束 resolveOptionalBaseRef
+
+/**
+ * 改动原因：新增并导出多仓元数据 16 位指纹计算函数（CONTRACT-MRP2001-05 / P1-04）。
+ * 业务背景：仅覆盖各子仓 `id:baseBranch` 与 `reviewedHashes` 排序摘要，确保仅修改基准分支或已阅态时驱动 `WorkspaceSummary.metaFingerprint` 变更广播。
+ * 影响范围：server/git-engine.ts (`getWorkspaceSummary`)、server/git-watcher.ts 与 TC-MRP2001-16。
+ */
+export function computeMetaFingerprint( // 导出工作区元数据指纹计算函数
+  meta: Pick<MultiRepoMeta, "repos" | "reviewedHashes">, // 仅依赖子仓列表与已阅哈希映射
+): string { // 返回 16 位小写 hex 摘要
+  const basePart = meta.repos // 提取各子仓 ID 与对比基准分支
+    .map((r) => `${r.id}:${r.baseBranch}`) // 拼装确定性键值对
+    .sort() // 按字典序稳定排序
+    .join("\n"); // 按换行拼接基准段
+  const reviewedPart = Object.entries(meta.reviewedHashes ?? {}) // 提取全部已阅哈希条目
+    .sort(([a], [b]) => a.localeCompare(b)) // 按键稳定排序
+    .map(([k, v]) => `${k}=${v}`) // 拼装 k=v 条目
+    .join("\n"); // 按换行拼接已阅段
+  return crypto // 计算带版本域分隔的 SHA-256 前 16 位
+    .createHash("sha256") // 创建 SHA-256 哈希器
+    .update(`meta:v1\x00${basePart}\x00${reviewedPart}`, "utf8") // 使用 NUL 分隔防拼接碰撞
+    .digest("hex") // 输出小写 hex
+    .slice(0, 16); // 截取前 16 位紧凑指纹
+} // 结束 computeMetaFingerprint
 
 /**
  * 解析最近 50 条相对于 `baseBranch` 的本地提交记录，空仓或基线不存在时安全降级为空列表。
  */
-async function collectBranchCommits(worktreePath: string, baseBranch: string): Promise<RepoCommitItem[]> {
-  const hasHead = await hasHeadCommit(worktreePath);
+async function collectBranchCommits(
+  worktreePath: string,
+  baseBranch: string,
+  precomputed?: { hasHead: boolean; baseRef: string | null }, // 改动原因：支持复用快照阶段已算好的 hasHead 与 baseRef；业务背景：消除 collectRepoSnapshot 内重复启动 git rev-parse 子进程以压低 watcher 推送延迟；影响范围：collectBranchCommits / collectRepoSnapshot
+): Promise<RepoCommitItem[]> {
+  const hasHead = precomputed ? precomputed.hasHead : await hasHeadCommit(worktreePath); // 复用预判结果避免重复探测 HEAD
   if (!hasHead) return [];
 
-  const baseRef = await resolveOptionalBaseRef(worktreePath, baseBranch);
+  const baseRef = precomputed ? precomputed.baseRef : await resolveOptionalBaseRef(worktreePath, baseBranch); // 复用已解析基准分支 ref
   const rangeArgs = baseRef ? [`${baseRef}..HEAD`] : ["-n", "50", "HEAD"];
   const args = [
     "log",
@@ -332,22 +479,66 @@ async function collectBranchCommits(worktreePath: string, baseBranch: string): P
 /**
  * 统计未合入/未推送提交数（用于 Summary 徽标），空仓或无基线时安全回退 0。
  */
-async function countRepoUnpushed(worktreePath: string, baseBranch: string): Promise<number> {
-  if (!(await hasHeadCommit(worktreePath))) return 0;
-  try {
-    const out = await runGit(worktreePath, ["rev-list", "--count", "@{u}..HEAD"]);
-    return Number.parseInt(out.trim(), 10) || 0;
-  } catch {
-    const baseRef = await resolveOptionalBaseRef(worktreePath, baseBranch);
-    if (!baseRef) return 0;
-    try {
-      const out = await runGit(worktreePath, ["rev-list", "--count", `${baseRef}..HEAD`]);
-      return Number.parseInt(out.trim(), 10) || 0;
-    } catch {
-      return 0;
-    }
-  }
+async function countRepoUnpushed(
+  worktreePath: string,
+  baseBranch: string,
+  precomputed?: { // 改动原因：支持复用预探测的 hasHead / baseRef / upstreamRef 及已知 commits 长度；业务背景：无 upstream 时跳过必然失败的 @{u}..HEAD 子进程并在提交数 <50 时零子进程得出未推数，消除并发抖动；影响范围：countRepoUnpushed / collectRepoSnapshot
+    hasHead: boolean; // 是否存在 HEAD 提交
+    baseRef: string | null; // 已解析的基准分支完整 ref
+    upstreamRef?: string; // 可选已探测的上游分支引用（空串表示无 upstream）
+    commitsUnderLimitCount?: number; // 可选：当 baseRef 存在且 git log -n 50 返回数 <50 时精确等于 baseRef..HEAD 的提交数
+  }, // 结束 precomputed 类型
+): Promise<number> {
+  const hasHead = precomputed ? precomputed.hasHead : await hasHeadCommit(worktreePath); // 复用预判结果避免重复探测 HEAD
+  if (!hasHead) return 0;
+  const skipUpstreamProbe = precomputed !== undefined && precomputed.upstreamRef === ""; // 已知无 upstream 时直接跳过必然报错的 @{u}..HEAD 子进程
+  if (!skipUpstreamProbe) { // 仅当存在或未知 upstream 时尝试 @{u}..HEAD
+    try { // 计算相对 upstream 的未推提交数
+      const out = await runGit(worktreePath, ["rev-list", "--count", "@{u}..HEAD"]); // 统计 @{u}..HEAD
+      return Number.parseInt(out.trim(), 10) || 0; // 返回解析后的计数
+    } catch { // 未配置或不可达时回退到 baseRef 口径
+      // 走下方 baseRef 回退分支
+    } // 结束 upstream 统计
+  } // 结束 upstream 分支
+  const baseRef = precomputed ? precomputed.baseRef : await resolveOptionalBaseRef(worktreePath, baseBranch); // 复用已解析基准分支 ref
+  if (!baseRef) return 0; // 无可用基准分支回退 0
+  if (typeof precomputed?.commitsUnderLimitCount === "number") { // 已知 baseRef..HEAD 提交数未触达 50 上限时直接复用结果，零额外 git fork
+    return precomputed.commitsUnderLimitCount; // 精确返回未推提交数
+  } // 结束快速复用分支
+  try { // 满 50 条或未传预计算值时回退精确 rev-list --count
+    const out = await runGit(worktreePath, ["rev-list", "--count", `${baseRef}..HEAD`]); // 统计相对 baseRef 的完整提交数
+    return Number.parseInt(out.trim(), 10) || 0; // 返回未推计数
+  } catch { // 异常保守回退 0
+    return 0; // 异常降级返回 0
+  } // 结束 baseRef 计数
 }
+
+/**
+ * 改动原因：新增纯文件系统零子进程 .git 目录解析快速路径；业务背景：消除 collectRepoSnapshot 每次刷新多起一次 git rev-parse --git-dir 子进程的开销；影响范围：collectRepoSnapshot。
+ */
+async function resolveGitDirFast(worktreePath: string): Promise<string | null> { // 纯 fs 快速解析 .git 目录或 worktree gitdir 指针
+  const dotGit = path.join(worktreePath, ".git"); // 拼接工作树根下 .git 路径
+  try { // 优先通过本地 stat/readFile 零子进程解析
+    const st = await fs.stat(dotGit); // 读取 .git 文件系统元数据
+    if (st.isDirectory()) return path.resolve(dotGit); // 普通仓库直接返回 .git 绝对路径
+    if (st.isFile()) { // git worktree 模式下 .git 为指向真实 gitdir 的文本文件
+      const content = await fs.readFile(dotGit, "utf8"); // 读取 gitdir 指针行
+      const m = content.match(/^gitdir:\s*(.+)$/m); // 提取 gitdir 目标路径
+      if (m?.[1]) { // 匹配到有效指针时按工作树根目录解析
+        const target = m[1].trim(); // 清理首尾空白
+        return path.isAbsolute(target) ? path.resolve(target) : path.resolve(worktreePath, target); // 返回规范化绝对路径
+      } // 结束指针匹配
+    } // 结束文件分支
+  } catch { // 非标准布局（例如子目录）时回退 git rev-parse --git-dir
+    // 走下方 git 回退
+  } // 结束快速路径
+  return runGit(worktreePath, ["rev-parse", "--git-dir"]) // 兜底调用原生 git 解析真实 gitDir
+    .then((raw) => { // 规范化返回路径
+      const trimmed = raw.trim(); // 去除换行
+      return path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(worktreePath, trimmed); // 转为绝对路径
+    }) // 结束路径规范化
+    .catch(() => null); // 异常降级返回 null
+} // 结束 resolveGitDirFast
 
 async function resolveCurrentBranch(worktreePath: string, fallbackBranch: string): Promise<string> {
   try {
@@ -386,38 +577,66 @@ export interface CollectedRepoSnapshot {
  * S4: 在 fingerprint 计算中纳入 `git diff --cached --raw -z` blob SHA、工作区变更/未跟踪文件 `fs.stat`
  * (`size + mtimeMs + ctimeMs`) 以及 `<gitDir>/HEAD` 与 `<gitDir>/index` 的 `mtimeMs`，确保同行数等长编辑立即失效缓存。
  */
-export async function collectRepoSnapshot(repo: RepoBinding): Promise<CollectedRepoSnapshot> {
+export async function collectRepoSnapshot(
+  repo: RepoBinding,
+  opts?: { summaryOnly?: boolean }, // 改动原因：新增可选 summaryOnly 标记；业务背景：getWorkspaceSummary 无需 lastCommitMessage 与 worktreeHashes，可减少冗余 git 子进程保障高并发下推送 <300ms；影响范围：collectRepoSnapshot / getWorkspaceSummary
+): Promise<CollectedRepoSnapshot> {
   try {
-    const [
-      branch,
-      statusOut,
-      stagedNumstatOut,
-      stagedRawOut,
-      unstagedNumstatOut,
-      commits,
-      unpushedCount,
-      headSha,
-      gitDir,
-    ] = await Promise.all([
-      resolveCurrentBranch(repo.worktreePath, repo.branch),
-      runGit(repo.worktreePath, ["status", "--porcelain=v1", "-z", "-uall"]),
-      runGit(repo.worktreePath, ["diff", "--cached", "--numstat", "-z", "-M"]).catch(() => ""),
-      runGit(repo.worktreePath, ["diff", "--cached", "--raw", "-z", "-M"]).catch(() => ""),
-      runGit(repo.worktreePath, ["diff", "--numstat", "-z", "-M"]).catch(() => ""),
-      collectBranchCommits(repo.worktreePath, repo.baseBranch),
-      countRepoUnpushed(repo.worktreePath, repo.baseBranch),
-      runGit(repo.worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD"]).catch(() => EMPTY_TREE),
-      runGit(repo.worktreePath, ["rev-parse", "--git-dir"])
-        .then((raw) => {
-          const trimmed = raw.trim();
-          return path.isAbsolute(trimmed)
-            ? path.resolve(trimmed)
-            : path.resolve(repo.worktreePath, trimmed);
-        })
-        .catch(() => null),
-    ]);
+    // 改动原因：阶段 1 合并采集 status/HEAD/symbolic-ref/@{u}/baseRef 与零子进程 gitDir，阶段 2 将 probeCanAmend 与 commits/diff/unpushed 完全并发并复用阶段 1 结果；业务背景：将空干净仓 git 子进程从 12 个/4 轮串行压降至 7 个/2 轮，彻底消除全量并发测试下 TC-MRP2001-16 推送 >300ms 抖动；影响范围：collectRepoSnapshot
+    const [statusOut, headSha, symbolicBranch, upstreamProbe, gitDir, baseRef] = await Promise.all([ // 阶段 1：并发采集基础状态与全部可复用锚点（5 路 git + 1 路纯 fs）
+      runGit(repo.worktreePath, ["status", "--porcelain=v1", "-z", "-uall"]), // 一次拉取权威三态文件状态
+      runGit(repo.worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).catch(() => EMPTY_TREE), // 单次探测同时获得 headSha 与 hasHead
+      runGit(repo.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]) // 单次 symbolic-ref 同时得到具名分支名与 isNamedBranch
+        .then((s) => s.trim()) // 清理尾换行
+        .catch(() => ""), // detached HEAD 或异常时返回空串
+      probeUpstreamRef(repo.worktreePath), // 改动原因：改用三态 upstream 探针区分 configured/none/error；业务背景：P1-06 禁止把 upstream 探测故障当成未配置而放行 Amend；影响范围：collectRepoSnapshot / probeCanAmend / countRepoUnpushed
+      resolveGitDirFast(repo.worktreePath), // 纯 Node fs 零子进程解析真实 gitDir 供 mtime 指纹
+      resolveOptionalBaseRef(repo.worktreePath, repo.baseBranch), // 单次解析基准分支 ref 供 commits 与 unpushed 共用
+    ]); // 结束阶段 1
 
-    const statusSplit = parsePorcelainStatusDetailedZ(statusOut);
+    const hasHead = headSha !== EMPTY_TREE; // 复用阶段 1 结果判定是否存在 HEAD 提交
+    const isNamedBranch = symbolicBranch.length > 0; // symbolic-ref 非空即位于具名分支
+    const branch = isNamedBranch // 具名分支直接零子进程使用 symbolicBranch
+      ? symbolicBranch // 直接采用具名分支名
+      : hasHead // detached HEAD 且存在提交时用短 SHA 拼装 detached@<sha>
+        ? `detached@${headSha.trim().slice(0, 7)}` // 复用已采集 headSha 避免再起 git rev-parse --short
+        : repo.branch; // 兜底回退绑定分支名
+    const statusSplit = parsePorcelainStatusDetailedZ(statusOut); // 提前拆分状态以按需跳过空区域的 diff 子进程
+    const precomputed = { hasHead, baseRef }; // 复用预解析的 HEAD 与基准分支结果
+
+    const commitsPromise = collectBranchCommits(repo.worktreePath, repo.baseBranch, precomputed); // 阶段 2：先启动 commits 拉取供 unpushed 在 <50 时零子进程复用
+    const [stagedNumstatOut, stagedRawOut, unstagedNumstatOut, commits, amendProbe, unpushedCount] = await Promise.all([ // 阶段 2：全量并发执行按需 diff、commits、probeCanAmend 与 unpushed 统计
+      statusSplit.staged.length > 0 // 仅当存在暂存变更时才起 staged numstat 子进程
+        ? runGit(repo.worktreePath, ["diff", "--cached", "--numstat", "-z", "-M"]).catch(() => "")
+        : Promise.resolve(""), // 无暂存时零子进程开销
+      statusSplit.staged.length > 0 // 仅当存在暂存变更时才起 staged raw 子进程
+        ? runGit(repo.worktreePath, ["diff", "--cached", "--raw", "-z", "-M"]).catch(() => "")
+        : Promise.resolve(""), // 无暂存时零子进程开销
+      statusSplit.unstaged.length > 0 // 仅当存在已追踪未暂存变更时才起 unstaged numstat 子进程
+        ? runGit(repo.worktreePath, ["diff", "--numstat", "-z", "-M"]).catch(() => "")
+        : Promise.resolve(""), // 无未暂存时零子进程开销
+      commitsPromise, // 复用 hasHead 与 baseRef 拉取提交列表
+      probeCanAmend(repo.worktreePath, { // 与阶段 2 并发探测 Amend 资格并复用阶段 1 三项探测结果
+        skipCommitMessage: opts?.summaryOnly, // 摘要模式跳过提交说明子进程
+        precomputed: { hasHead, isNamedBranch, upstreamProbe }, // 改动原因：透传三态 upstreamProbe（0 额外 fork）；业务背景：P1-06 确保探测异常时保守禁用 Amend；影响范围：collectRepoSnapshot
+      }).catch((): AmendProbeResult => ({ // 异常局部 fail-closed
+        hasHead: false, // 保守标记无 HEAD
+        detachedHead: false, // 保守标记非 detached
+        canAmend: false, // 异常一律禁用 Amend
+        amendDisabledReason: "无法确认远端状态，已保守禁用 Amend", // 中文保守提示
+      })), // 结束 amendProbe 并发采集
+      upstreamProbe.status === "configured" // 仅明确存在 upstream 时并发统计 @{u}..HEAD；无 upstream 或探测异常走 commits 回退
+        ? countRepoUnpushed(repo.worktreePath, repo.baseBranch, { hasHead, baseRef, upstreamRef: upstreamProbe.ref }) // 并发计算 upstream 未推数
+        : commitsPromise.then((list) => // 无 upstream 或异常时等待 commits 并在不足 50 条时零子进程复用数量
+            countRepoUnpushed(repo.worktreePath, repo.baseBranch, { // 传入复用上下文
+              hasHead, // 复用 hasHead
+              baseRef, // 复用 baseRef
+              upstreamRef: "", // 跳过必然失败的 @{u}..HEAD
+              commitsUnderLimitCount: baseRef && list.length < 50 ? list.length : undefined, // 未触及 50 上限时零子进程复用计数
+            }), // 结束 countRepoUnpushed
+          ), // 结束无 upstream 复用路径
+    ]); // 结束阶段 2
+
     const stagedStats = parseNumstatZ(stagedNumstatOut);
     const unstagedStats = parseNumstatZ(unstagedNumstatOut);
 
@@ -487,6 +706,14 @@ export async function collectRepoSnapshot(repo: RepoBinding): Promise<CollectedR
       deletions += item.deletions ?? 0;
     }
 
+    // 改动原因：批量计算当前工作区变更文件的 16 位流式组合 worktreeHashes（summaryOnly 摘要路径跳过以避免无用文件 IO）；业务背景：供 getRepoChanges 透出前端判定已阅态；影响范围：collectRepoSnapshot
+    const worktreeHashes = opts?.summaryOnly // 摘要路径无需 worktreeHashes，直接跳过磁盘流式哈希
+      ? {} // 摘要路径返回空对象
+      : await computeRepoWorktreeHashes( // 并发上限 8 流式哈希计算
+          repo.worktreePath, // 当前子仓 worktree 路径
+          Array.from(uniquePaths), // 覆盖 staged ∪ unstaged ∪ untracked 全部去重路径
+        ).catch(() => ({})); // 异常时安全降级为空对象
+
     const fingerprint = buildRepoFingerprint({
       headSha: headSha.trim(),
       branch,
@@ -498,6 +725,7 @@ export async function collectRepoSnapshot(repo: RepoBinding): Promise<CollectedR
       headMtimeMs: gitMetaMtimes[1],
       unpushedCount,
       commits: commits.map((c) => c.hash),
+      canAmend: amendProbe.canAmend, // 改动原因：将 canAmend 纳入单仓指纹；业务背景：远端同步使 canAmend 翻转时即时触发推送与前端刷新；影响范围：collectRepoSnapshot / git-watcher
     });
 
     return {
@@ -511,6 +739,12 @@ export async function collectRepoSnapshot(repo: RepoBinding): Promise<CollectedR
         commits,
         fingerprint,
         error: null,
+        canAmend: amendProbe.canAmend, // 透出当前 HEAD 是否允许 Amend
+        ...(amendProbe.amendDisabledReason !== undefined ? { amendDisabledReason: amendProbe.amendDisabledReason } : {}), // 仅禁用时附带中文原因
+        hasHead: amendProbe.hasHead, // 透出是否存在 HEAD 提交
+        detachedHead: amendProbe.detachedHead, // 透出是否处于 detached HEAD
+        ...(amendProbe.canAmend && amendProbe.lastCommitMessage !== undefined ? { lastCommitMessage: amendProbe.lastCommitMessage } : {}), // 仅允许 Amend 时透出最近提交说明供预填
+        worktreeHashes, // 透出与 setFileReviewed 同源的 16 位组合指纹映射
       },
       summary: {
         repoId: repo.id,
@@ -542,6 +776,11 @@ export async function collectRepoSnapshot(repo: RepoBinding): Promise<CollectedR
         commits: [],
         fingerprint,
         error: message,
+        canAmend: false, // 改动原因：异常降级分支保守禁用 Amend；业务背景：严格遵循 fail-closed 安全边界；影响范围：collectRepoSnapshot
+        amendDisabledReason: "无法读取仓库状态，已保守禁用 Amend", // 提供明确的中文禁用说明
+        hasHead: false, // 异常态保守标记无 HEAD
+        detachedHead: false, // 异常态保守标记非 detached
+        worktreeHashes: {}, // 异常态返回空指纹映射
       },
       summary: {
         repoId: repo.id,
@@ -570,7 +809,9 @@ export async function getWorkspaceSummary(
   workspaceId: string,
 ): Promise<WorkspaceSummary> {
   const { meta } = await readWorkspaceMultiRepoMeta(paseo, workspaceId);
-  const snapshots = await mapWithConcurrency(meta.repos, 4, (repo) => collectRepoSnapshot(repo));
+  const snapshots = await mapWithConcurrency(meta.repos, 4, (repo) =>
+    collectRepoSnapshot(repo, { summaryOnly: true }), // 改动原因：摘要入口启用 summaryOnly 轻采集；业务背景：跳过仅 changes 需要的提交说明与流式哈希，显著降低 watcher 刷新延迟；影响范围：getWorkspaceSummary
+  );
   const repos = snapshots.map((item) => item.summary);
 
   let totalChangedFiles = 0;
@@ -591,6 +832,7 @@ export async function getWorkspaceSummary(
     totalAdditions,
     totalDeletions,
     updatedAt: new Date().toISOString(),
+    metaFingerprint: computeMetaFingerprint(meta), // 改动原因：挂接 16 位元数据指纹（P1-04）；业务背景：驱动 baseBranch 与 reviewedHashes 变更跨端广播；影响范围：getWorkspaceSummary / git-watcher
   };
 }
 
@@ -640,8 +882,9 @@ export async function getFileDiff(
   const absPath = await resolveSafeFileInWorktree(repo.worktreePath, input.path);
 
   try {
-    let bounded = {
+    let bounded: RunGitBoundedResult = { // 显式标注 RunGitBoundedResult 以兼容 Buffer<ArrayBufferLike>
       stdout: "",
+      stdoutBuffer: Buffer.alloc(0), // 改动原因：初始化原始 stdout Buffer 字段对齐 RunGitBoundedResult；业务背景：供原始字节同源 diffHash 计算；影响范围：getFileDiff
       stdoutBytes: 0,
       truncatedByBytes: false,
       hasNullByte: false,
@@ -651,13 +894,13 @@ export async function getFileDiff(
     if (input.scope === "staged") {
       bounded = await runGitBounded(
         repo.worktreePath,
-        ["diff", "--cached", "-M", "--", input.path],
+        ["--literal-pathspecs", "-c", "diff.noprefix=false", "diff", "--no-ext-diff", "--cached", "-M", "--", input.path], // 改动原因：强制字面路径、标准前缀与禁用外部 diff；业务背景：保证与 git-actions Hunk 原始 Diff 100% 同源并防通配符展开；影响范围：getFileDiff(staged)
         { maxBytes: MAX_UNTRACKED_DIFF_BYTES },
       );
     } else if (input.scope === "unstaged") {
       bounded = await runGitBounded(
         repo.worktreePath,
-        ["diff", "-M", "--", input.path],
+        ["--literal-pathspecs", "-c", "diff.noprefix=false", "diff", "--no-ext-diff", "-M", "--", input.path], // 改动原因：强制字面路径、标准前缀与禁用外部 diff；业务背景：保证与 git-actions Hunk 原始 Diff 100% 同源并防通配符展开；影响范围：getFileDiff(unstaged)
         { maxBytes: MAX_UNTRACKED_DIFF_BYTES },
       );
     } else if (input.scope === "untracked") {
@@ -713,14 +956,14 @@ export async function getFileDiff(
 
       bounded = await runGitBounded(
         repo.worktreePath,
-        ["diff", "--no-index", "--", "/dev/null", input.path],
+        ["--literal-pathspecs", "-c", "diff.noprefix=false", "diff", "--no-ext-diff", "--no-index", "--", "/dev/null", input.path], // 改动原因：强制字面路径、标准前缀与禁用外部 diff；业务背景：隔离宿主机 diff.noprefix/diff.external 配置；影响范围：getFileDiff(untracked)
         { maxBytes: MAX_UNTRACKED_DIFF_BYTES, allowExit: [1] },
       );
     } else {
       commitSha = assertSafeCommitSha(input.commitSha);
       bounded = await runGitBounded(
         repo.worktreePath,
-        ["show", "--format=", "-M", commitSha, "--", input.path],
+        ["--literal-pathspecs", "-c", "diff.noprefix=false", "show", "--no-ext-diff", "--format=", "-M", commitSha, "--", input.path], // 改动原因：强制字面路径、标准前缀与禁用外部 diff；业务背景：隔离宿主机 diff.noprefix/diff.external 配置并防通配符展开；影响范围：getFileDiff(commit)
         { maxBytes: MAX_UNTRACKED_DIFF_BYTES },
       );
     }
@@ -729,6 +972,10 @@ export async function getFileDiff(
       truncatedByBytes: bounded.truncatedByBytes,
       hasNullByte: bounded.hasNullByte,
     });
+    // 改动原因：未发生字节截断时直接对原始 stdoutBuffer 计算 16 位 SHA-256 diffHash；业务背景：与 git-actions Hunk 新鲜度校验 100% 同源，保真 CRLF 与无尾换行字节；影响范围：getFileDiff / stageHunk / unstageHunk / discardHunk
+    const diffHash = !bounded.truncatedByBytes // 完整输出时基于原始字节求哈希，字节截断时回退解析器摘要
+      ? crypto.createHash("sha256").update(bounded.stdoutBuffer).digest("hex").slice(0, 16) // 原始字节 16 位 hex 摘要
+      : parsed.diffHash; // 截断场景沿用解析器摘要
     return {
       repoId: repo.id,
       path: input.path,
@@ -737,7 +984,7 @@ export async function getFileDiff(
       isBinary: parsed.isBinary,
       truncated: parsed.truncated,
       totalLines: parsed.totalLines,
-      diffHash: parsed.diffHash,
+      diffHash, // 返回与 git-actions 100% 同源的 diffHash
       hunks: parsed.hunks,
       error: null,
     };

@@ -479,4 +479,741 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
     } // 结束 finally
   }); // 结束 TC-MSG001-06 测试
 
+  await t.test("12. TC-MRP2001-20: 旧 v1 兼容、非法记录清洗、跨工作区隔离、CRUD/重开/清空 sent 与待发计数", async () => { // 覆盖 CONTRACT-MRP2001-06 与 TC-MRP2001-20
+    store.resetUiStoreForTest(); // 从全新默认态开始校验
+    assert.deepEqual(store.getUiStoreSnapshot().reviewCommentsByWorkspace, {}); // 默认批注字典为空对象
+    assert.equal(store.getUiStoreSnapshot().storageDegraded, false); // 默认未进入持久化降级态
+
+    const wsA = store.toHostScopedKey("host-1", "ws-a"); // 工作区 A 作用域键
+    const wsB = store.toHostScopedKey("host-1", "ws-b"); // 工作区 B 作用域键
+
+    // 1) 读取旧 v1 快照：原折叠/视图/单仓偏好一致，新字段默认 {}
+    const unsub = store.subscribeUiStore(() => {}); // 激活 storage 事件监听
+    try { // 确保异常时也清理订阅
+      fakeWin.localStorage.setItem( // 写入不含 reviewCommentsByWorkspace 的旧 v1 快照
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({
+          collapsedProjects: { "host-1:proj-1": true },
+          collapsedMultiRepos: { "host-1:ws-a:repo-api": true },
+          diffViewMode: "split",
+          singleRepoIsolationMode: "local",
+          toolbarCollapsed: true,
+        }),
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发反序列化清洗
+      const v1Snap = store.getUiStoreSnapshot(); // 读取清洗后快照
+      assert.deepEqual(v1Snap.collapsedProjects, { "host-1:proj-1": true }); // 保留原折叠偏好
+      assert.deepEqual(v1Snap.collapsedMultiRepos, { "host-1:ws-a:repo-api": true }); // 保留原多仓子仓折叠偏好
+      assert.equal(v1Snap.diffViewMode, "split"); // 保留原 Diff 视图模式
+      assert.equal(v1Snap.singleRepoIsolationMode, "local"); // 保留原单仓隔离偏好
+      assert.equal(v1Snap.toolbarCollapsed, true); // 保留原工具栏折叠态
+      assert.deepEqual(v1Snap.reviewCommentsByWorkspace, {}); // 缺失新字段安全回退 {}
+
+      // 2) 非对象字段、非法记录与旧偏好同时出现时：只剔非法记录，保留旧偏好与合法记录
+      fakeWin.localStorage.setItem( // 写入非对象 reviewCommentsByWorkspace
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({
+          diffViewMode: "split",
+          singleRepoIsolationMode: "checkout-branch",
+          reviewCommentsByWorkspace: "not-an-object",
+        }),
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发反序列化
+      assert.deepEqual(store.getUiStoreSnapshot().reviewCommentsByWorkspace, {}); // 非对象安全回退 {}
+      assert.equal(store.getUiStoreSnapshot().diffViewMode, "split"); // 保留既有偏好
+      assert.equal(store.getUiStoreSnapshot().singleRepoIsolationMode, "checkout-branch"); // 保留既有偏好
+
+      fakeWin.localStorage.setItem( // 写入混含合法与非法记录的快照
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({
+          diffViewMode: "split",
+          reviewCommentsByWorkspace: {
+            [wsA]: [
+              { // 合法记录应完整保留
+                id: "rc_valid_1",
+                workspaceKey: wsA,
+                repoId: "repo-api",
+                repoAlias: "api",
+                filePath: "src/a.ts",
+                scope: "unstaged",
+                side: "new",
+                lineNumber: 12,
+                contextLines: ["+const a = 1;"],
+                body: "保留此合法批注",
+                status: "draft",
+                updatedAt: "2026-12-01T00:00:00.000Z",
+              },
+              { // 纯空白 body 非法应剔除
+                id: "rc_blank_body",
+                workspaceKey: wsA,
+                repoId: "repo-api",
+                repoAlias: "api",
+                filePath: "src/a.ts",
+                scope: "unstaged",
+                side: "new",
+                lineNumber: 13,
+                contextLines: [],
+                body: "   \n\t ",
+                status: "draft",
+                updatedAt: "2026-12-01T00:00:00.000Z",
+              },
+              { // 非法枚举 scope 应剔除
+                id: "rc_bad_scope",
+                workspaceKey: wsA,
+                repoId: "repo-api",
+                repoAlias: "api",
+                filePath: "src/a.ts",
+                scope: "invalid-scope",
+                side: "new",
+                lineNumber: 14,
+                contextLines: [],
+                body: "非法 scope",
+                status: "draft",
+                updatedAt: "2026-12-01T00:00:00.000Z",
+              },
+              { // 行号 <= 0 非法应剔除
+                id: "rc_bad_line",
+                workspaceKey: wsA,
+                repoId: "repo-api",
+                repoAlias: "api",
+                filePath: "src/a.ts",
+                scope: "unstaged",
+                side: "old",
+                lineNumber: 0,
+                contextLines: [],
+                body: "非法行号",
+                status: "draft",
+                updatedAt: "2026-12-01T00:00:00.000Z",
+              },
+              "raw-invalid-entry", // 非对象记录应剔除
+            ],
+            "host-1:ws-bad-array": "not-an-array", // 非数组工作区项应剔除
+          },
+        }),
+      );
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发清洗
+      assert.equal(store.getUiStoreSnapshot().diffViewMode, "split"); // 保留旧偏好
+      const cleanedA = store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA); // 读取清洗后的 A 列表
+      assert.equal(cleanedA.length, 1); // 仅保留唯一合法记录
+      assert.equal(cleanedA[0]?.id, "rc_valid_1"); // 合法记录 ID 精确一致
+
+      // 3) 保存 A/B 工作区草稿，重新创建 store（动态新模块实例）恢复本工作区且严格隔离
+      store.resetUiStoreForTest(); // 清空准备写入 A/B 草稿
+      const addA1 = store.addReviewComment({ // 在 A 新增草稿 1
+        workspaceKey: wsA,
+        repoId: "repo-api",
+        repoAlias: "api",
+        filePath: "src/api.ts",
+        scope: "unstaged",
+        side: "new",
+        lineNumber: 10,
+        contextLines: ["+return ok;"],
+        body: "工作区 A 批注 1",
+      });
+      const addA2 = store.addReviewComment({ // 在 A 新增草稿 2
+        workspaceKey: wsA,
+        repoId: "repo-api",
+        repoAlias: "api",
+        filePath: "src/api.ts",
+        scope: "staged",
+        side: "old",
+        lineNumber: 5,
+        contextLines: ["-oldCall();"],
+        body: "工作区 A 批注 2",
+      });
+      const addB1 = store.addReviewComment({ // 在 B 新增草稿 1
+        workspaceKey: wsB,
+        repoId: "repo-web",
+        repoAlias: "web",
+        filePath: "src/web.tsx",
+        scope: "unstaged",
+        side: "new",
+        lineNumber: 20,
+        contextLines: ["+render()"],
+        body: "工作区 B 批注 1",
+      });
+      assert.equal(addA1.ok, true); // 确认新增成功
+      assert.equal(addA2.ok, true); // 确认新增成功
+      assert.equal(addB1.ok, true); // 确认新增成功
+      assert.equal(store.countDraftReviewComments(store.getUiStoreSnapshot(), wsA), 2); // A 待发为 2
+      assert.equal(store.countDraftReviewComments(store.getUiStoreSnapshot(), wsB), 1); // B 待发为 1
+
+      // 通过独立 query 参数重新加载模块模拟全新页面/store 实例恢复
+      const freshStore = (await import(`../client/store/ui-store.ts?tc20_reload=${Date.now()}`)) as typeof store;
+      assert.equal(freshStore.getWorkspaceReviewComments(freshStore.getUiStoreSnapshot(), wsA).length, 2); // 新实例完整恢复 A
+      assert.equal(freshStore.getWorkspaceReviewComments(freshStore.getUiStoreSnapshot(), wsB).length, 1); // 新实例完整恢复 B
+
+      // 4) 编辑 / 标记已发 / 重新打开 / 删除 / 清空 sent 仅影响目标项且待发计数一致
+      const idA1 = addA1.comment!.id; // A 草稿 1 ID
+      const idA2 = addA2.comment!.id; // A 草稿 2 ID
+      const idB1 = addB1.comment!.id; // B 草稿 1 ID
+
+      const editRes = store.updateReviewComment(wsA, idA1, "工作区 A 批注 1（已编辑）"); // 编辑 A1
+      assert.equal(editRes.ok, true); // 编辑成功
+      assert.equal(editRes.comment?.body, "工作区 A 批注 1（已编辑）"); // 正文已更新
+      assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).find((c) => c.id === idA2)?.body, "工作区 A 批注 2"); // A2 未受影响
+      assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsB).find((c) => c.id === idB1)?.body, "工作区 B 批注 1"); // B1 未受影响
+
+      // 标记 A1 为 sent（含 sentToAgentId 与 sentAt）
+      const sentCount = store.markReviewCommentsSent(wsA, [idA1], "ag-target-1"); // 标记已发
+      assert.equal(sentCount, 1); // 仅更新 1 条
+      const sentItem = store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).find((c) => c.id === idA1); // 读取已发条目
+      assert.equal(sentItem?.status, "sent"); // 状态转为 sent
+      assert.equal(sentItem?.sentToAgentId, "ag-target-1"); // 记录目标 Agent ID
+      assert.ok(sentItem?.sentAt && sentItem.sentAt.length > 0); // 记录发送时间
+      assert.equal(store.countDraftReviewComments(store.getUiStoreSnapshot(), wsA), 1); // A 待发降至 1
+      assert.equal(store.countDraftReviewComments(store.getUiStoreSnapshot(), wsB), 1); // B 待发不变
+
+      // 重新打开 A1（sent -> draft）
+      const reopened = store.reopenReviewComment(wsA, idA1); // 重开为草稿
+      assert.equal(reopened?.status, "draft"); // 恢复 draft
+      assert.equal(reopened?.sentToAgentId, undefined); // 清除历史 sentToAgentId
+      assert.equal(reopened?.sentAt, undefined); // 清除历史 sentAt
+      assert.equal(store.countDraftReviewComments(store.getUiStoreSnapshot(), wsA), 2); // A 待发恢复 2
+
+      // 再次标记 A1 已发后执行清空 sent：仅清理 A 中已发条目，保留 A2 draft 与 B 全部条目
+      store.markReviewCommentsSent(wsA, [idA1], "ag-target-2"); // 再次标记 A1 已发
+      const clearedCount = store.clearSentReviewComments(wsA); // 清空 A 已发批注
+      assert.equal(clearedCount, 1); // 清理 1 条
+      assert.deepEqual(
+        store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).map((c) => c.id),
+        [idA2],
+      ); // 仅剩 A2 draft
+      assert.equal(store.countDraftReviewComments(store.getUiStoreSnapshot(), wsA), 1); // 待发计数一致
+      assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsB).length, 1); // B 不受影响
+
+      // 删除 A2 仅影响目标项
+      assert.equal(store.deleteReviewComment(wsA, idA2), true); // 删除成功
+      assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).length, 0); // A 清空
+      assert.equal(store.countDraftReviewComments(store.getUiStoreSnapshot(), wsA), 0); // 待发归零
+      assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsB).length, 1); // B 完好
+    } finally { // 释放监听
+      unsub(); // 清理跨标签监听
+    } // 结束 finally
+  }); // 结束 TC-MRP2001-20 测试
+
+  await t.test("13. TC-MRP2001-21: 空白拒绝、4000/4001 字符前台拒绝与历史脏快照确定性截断、200 条单工作区上限", () => { // 覆盖 TC-MRP2001-21 全量边界
+    store.resetUiStoreForTest(); // 清空基线状态
+    const wsA = store.toHostScopedKey("host-1", "ws-limit-a"); // 工作区 A
+    const wsB = store.toHostScopedKey("host-1", "ws-limit-b"); // 工作区 B
+
+    // 1) 纯空白拒绝保存
+    const blankRes = store.addReviewComment({ // 尝试写入纯空白批注
+      workspaceKey: wsA,
+      repoId: "repo-a",
+      repoAlias: "api",
+      filePath: "src/x.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 1,
+      contextLines: [],
+      body: "   \n\t  ",
+    });
+    assert.equal(blankRes.ok, false); // 必须拒绝
+    assert.equal(blankRes.code, "EMPTY_BODY"); // 明确空内容错误码
+    assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).length, 0); // 未落库
+
+    // 2) 精确 4000 字符接受保存
+    const body4000 = "x".repeat(4000); // 构造精确 4000 字符正文
+    const ok4000 = store.addReviewComment({ // 新增 4000 字符批注
+      workspaceKey: wsA,
+      repoId: "repo-a",
+      repoAlias: "api",
+      filePath: "src/x.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 2,
+      contextLines: ["+line2"],
+      body: body4000,
+    });
+    assert.equal(ok4000.ok, true); // 4000 字符应允许保存
+    assert.equal(ok4000.comment?.body.length, 4000); // 完整保存 4000 字符
+    const persistedId = ok4000.comment!.id; // 记录合法批注 ID
+
+    // 3) 4001 字符前台新增与编辑均拒绝保存并提示超限，保留原持久稿（调用方编辑器原文不被截断）
+    const editorText4001 = `${"a".repeat(4000)}Z`; // 4001 字符含唯一尾字符 Z
+    const add4001 = store.addReviewComment({ // 尝试前台新增 4001 字符
+      workspaceKey: wsA,
+      repoId: "repo-a",
+      repoAlias: "api",
+      filePath: "src/x.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 3,
+      contextLines: [],
+      body: editorText4001,
+    });
+    assert.equal(add4001.ok, false); // 前台新增必须拒绝
+    assert.equal(add4001.code, "BODY_TOO_LONG"); // 超限错误码
+    assert.match(add4001.error ?? "", /4000/); // 明确提示 4000 上限
+    assert.equal(editorText4001.length, 4001); // 编辑器原文未被静默改写
+    assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).length, 1); // 仅保留原持久稿
+
+    const edit4001 = store.updateReviewComment(wsA, persistedId, editorText4001); // 尝试前台编辑为 4001 字符
+    assert.equal(edit4001.ok, false); // 前台编辑必须拒绝
+    assert.equal(edit4001.code, "BODY_TOO_LONG"); // 超限错误码
+    assert.match(edit4001.error ?? "", /4000/); // 提示超限
+    assert.equal(
+      store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).find((c) => c.id === persistedId)?.body,
+      body4000,
+    ); // 原持久稿纹丝不动
+
+    // 4) 历史脏快照含 4001 字符正文（带唯一尾字符）：重载后同一 ID 与其余字段保留，正文精确等于 body.slice(0, 4000)
+    const dirtyBody4001 = `${"h".repeat(3999)}Q!`; // 4001 字符，前 4000 尾字符为 Q，第 4001 位为唯一尾字符 !
+    assert.equal(dirtyBody4001.length, 4001); // 核验长度 4001
+    fakeWin.localStorage.setItem( // 写入含超长正文的历史脏快照
+      store.UI_STORE_STORAGE_KEY,
+      JSON.stringify({
+        reviewCommentsByWorkspace: {
+          [wsA]: [
+            {
+              id: "rc_legacy_dirty_4001",
+              workspaceKey: wsA,
+              repoId: "repo-a",
+              repoAlias: "api",
+              filePath: "src/legacy.ts",
+              scope: "staged",
+              side: "old",
+              lineNumber: 77,
+              contextLines: ["-legacyLine()"],
+              body: dirtyBody4001,
+              status: "draft",
+              updatedAt: "2026-11-30T10:00:00.000Z",
+            },
+          ],
+        },
+      }),
+    );
+    const reloadedSnap = store.reloadUiStoreFromStorage(); // 从持久层重新加载触发 sanitizeState
+    const legacyRecord = store.getWorkspaceReviewComments(reloadedSnap, wsA)[0]; // 取出清洗后记录
+    assert.ok(legacyRecord); // 记录不得被丢弃
+    assert.equal(legacyRecord.id, "rc_legacy_dirty_4001"); // 保留同一 ID
+    assert.equal(legacyRecord.repoId, "repo-a"); // 保留其余字段
+    assert.equal(legacyRecord.filePath, "src/legacy.ts"); // 保留文件路径
+    assert.equal(legacyRecord.lineNumber, 77); // 保留行号
+    assert.equal(legacyRecord.scope, "staged"); // 保留 scope
+    assert.equal(legacyRecord.body.length, 4000); // 确定性截断至 4000 字符
+    assert.equal(legacyRecord.body, dirtyBody4001.slice(0, 4000)); // 精确等于原 body.slice(0, 4000)
+
+    // 5) 单工作区上限 200 条：199 -> 200 接受，200 -> 201 拒绝并提示清理已发，B 工作区仍可新增
+    store.resetUiStoreForTest(); // 清空准备压测 200 条边界
+    for (let i = 1; i <= 199; i++) { // 先写入 199 条
+      const r = store.addReviewComment({
+        workspaceKey: wsA,
+        repoId: "repo-a",
+        repoAlias: "api",
+        filePath: "src/bulk.ts",
+        scope: "unstaged",
+        side: "new",
+        lineNumber: i,
+        contextLines: [],
+        body: `comment-${i}`,
+      });
+      assert.equal(r.ok, true); // 前 199 条全部成功
+    }
+    const at200 = store.addReviewComment({ // 第 199 -> 200 条必须接受
+      workspaceKey: wsA,
+      repoId: "repo-a",
+      repoAlias: "api",
+      filePath: "src/bulk.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 200,
+      contextLines: [],
+      body: "comment-200",
+    });
+    assert.equal(at200.ok, true); // 第 200 条接受
+    assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).length, 200); // A 达到 200
+
+    const at201 = store.addReviewComment({ // 第 200 -> 201 条必须拒绝并提示清理已发
+      workspaceKey: wsA,
+      repoId: "repo-a",
+      repoAlias: "api",
+      filePath: "src/bulk.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 201,
+      contextLines: [],
+      body: "comment-201",
+    });
+    assert.equal(at201.ok, false); // 第 201 条拒绝
+    assert.equal(at201.code, "WORKSPACE_LIMIT_EXCEEDED"); // 上限错误码
+    assert.match(at201.error ?? "", /200/); // 提示 200 上限
+    assert.match(at201.error ?? "", /清理|清空/); // 引导清理已发批注
+    assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsA).length, 200); // 总数仍为 200
+
+    // 另一工作区 B 不受 A 上限影响，仍可正常新增
+    const inWsB = store.addReviewComment({
+      workspaceKey: wsB,
+      repoId: "repo-b",
+      repoAlias: "web",
+      filePath: "src/b.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 1,
+      contextLines: [],
+      body: "B 工作区不受影响",
+    });
+    assert.equal(inWsB.ok, true); // B 新增成功
+    assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsB).length, 1); // B 计为 1
+  }); // 结束 TC-MRP2001-21 测试
+
+  await t.test("14. TC-MRP2001-22: 真实 writeLocalJson 注入 QuotaExceededError 降级保留内存草稿，恢复后自动清零 storageDegraded", async () => { // 覆盖 TC-MRP2001-22 全链路
+    store.resetUiStoreForTest(); // 从干净状态开始
+    const wsKey = store.toHostScopedKey("host-1", "ws-quota"); // 测试工作区键
+
+    // 1) 先正常保存第 1 条草稿作为上次成功持久快照基线
+    const baseline = store.addReviewComment({
+      workspaceKey: wsKey,
+      repoId: "repo-api",
+      repoAlias: "api",
+      filePath: "src/q.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 10,
+      contextLines: ["+const ok = 1;"],
+      body: "基线成功草稿",
+    });
+    assert.equal(baseline.ok, true); // 写入成功
+    assert.equal(baseline.persisted, true); // 真实持久化成功
+    assert.equal(store.getUiStoreSnapshot().storageDegraded, false); // 未降级
+    assert.equal(web.writeLocalJson("probe-ok", { a: 1 }), true); // 直接验证真实 writeLocalJson 成功返回 true
+
+    // 2) 仅让底层目标键 UI_STORE_STORAGE_KEY 的 localStorage.setItem 抛一次 QuotaExceededError，统计调用次数验证零后台重试
+    const origSetItem = fakeWin.localStorage.setItem; // 保存原始 setItem
+    let failRemaining = 1; // 仅抛一次配额异常
+    let targetSetCalls = 0; // 记录目标键写入调用次数
+    fakeWin.localStorage.setItem = (k: string, v: string) => { // 包装底层 localStorage.setItem
+      if (k === store.UI_STORE_STORAGE_KEY) { // 仅拦截目标存储键
+        targetSetCalls += 1; // 递增写入调用计数
+        if (failRemaining > 0) { // 命中配额异常注入
+          failRemaining -= 1; // 消耗本次故障注入
+          const quotaErr = new Error("QuotaExceededError: storage quota exceeded"); // 构造标准配额异常
+          quotaErr.name = "QuotaExceededError"; // 设置标准错误名
+          throw quotaErr; // 抛出异常由真实 client/web.ts writeLocalJson 捕获
+        } // 结束故障注入
+      } // 结束目标键判断
+      origSetItem(k, v); // 其他键或恢复后透传原实现
+    }; // 结束包装
+
+    try { // 确保无论断言结果如何都恢复底层 setItem
+      // 验证直接调用真实 writeLocalJson 遇到异常返回 false（先设 failRemaining 测独立调用不干扰，再设 1 测 store 动作）
+      const prevFail = failRemaining; // 记录当前配额计数
+      failRemaining = 1; // 触发一次
+      const directRes = web.writeLocalJson(store.UI_STORE_STORAGE_KEY, { probe: true }); // 直接走真实 writeLocalJson
+      assert.equal(directRes, false); // 必须返回 false 而非抛出未捕获异常
+      failRemaining = prevFail; // 恢复故障计数为 1 供下面 store 编辑动作触发
+      targetSetCalls = 0; // 清零计数观测 store 单次编辑写入次数
+
+      // 通过 store 编辑动作进入真实 client/web.ts writeLocalJson -> 触发 QuotaExceededError
+      const degradedAdd = store.addReviewComment({
+        workspaceKey: wsKey,
+        repoId: "repo-api",
+        repoAlias: "api",
+        filePath: "src/q.ts",
+        scope: "unstaged",
+        side: "new",
+        lineNumber: 11,
+        contextLines: ["+const draft = 2;"],
+        body: "配额受限期间保留在内存的草稿",
+      });
+      assert.equal(degradedAdd.ok, true); // 内存写入成功不丢草稿
+      assert.equal(degradedAdd.persisted, false); // 明确回报未落盘
+      assert.equal(degradedAdd.storageDegraded, true); // 明确回报已降级
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, true); // store 快照置位 storageDegraded=true
+      assert.equal(targetSetCalls, 1); // 严格单次尝试，绝无后台重试循环
+      assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsKey).length, 2); // 内存保留全部 2 条草稿
+
+      // 用独立存储快照反序列化与清洗证明此时持久层仍是上次成功状态（仅含第 1 条基线草稿，不含 storageDegraded 字段，且不污染原内存 store 实例）
+      const persistedRaw = fakeWin.localStorage.getItem(store.UI_STORE_STORAGE_KEY); // 读取当前持久层快照
+      assert.ok(persistedRaw); // 上次成功快照完好无损
+      const persistedObj = JSON.parse(persistedRaw) as Record<string, unknown>; // 反序列化校验
+      assert.equal("storageDegraded" in persistedObj, false); // storageDegraded 为纯内存态不落盘
+      const reloadedOutageState = store.sanitizeUiStoreState(persistedObj); // 改动原因：改用无副作用 sanitizeUiStoreState 校验持久层快照；业务背景：修复 tsx 动态 import query 仍命中模块缓存导致的伪重载误判；影响范围：TC-MRP2001-22
+      assert.equal(reloadedOutageState.storageDegraded, false); // 冷启动清洗后降级标记为 false
+      const reloadedOutageComments = store.getWorkspaceReviewComments(reloadedOutageState, wsKey); // 读取独立反序列化结果
+      assert.equal(reloadedOutageComments.length, 1); // 持久层仍为上次成功状态的 1 条
+      assert.equal(reloadedOutageComments[0]?.body, "基线成功草稿"); // 精确匹配上次成功草稿
+
+      // 3) 恢复底层存储后，在原 store 下一次有效编辑：writeLocalJson 返回 true，storageDegraded 自动清零，重载恢复最新稿件
+      const recoveredEdit = store.updateReviewComment(
+        wsKey,
+        degradedAdd.comment!.id,
+        "存储恢复后成功落盘的最新稿件",
+      );
+      assert.equal(recoveredEdit.ok, true); // 编辑成功
+      assert.equal(recoveredEdit.persisted, true); // 真实 writeLocalJson 返回 true
+      assert.equal(recoveredEdit.storageDegraded, false); // storageDegraded 自动清零
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, false); // 快照横幅状态消失
+
+      const reloadedRecoveredState = store.reloadUiStoreFromStorage(); // 改动原因：经真实 readLocalJson + sanitizeState 从 localStorage 重载最新持久快照；业务背景：验证恢复落盘后跨重载完整找回 2 条稿件；影响范围：TC-MRP2001-22
+      const recoveredComments = store.getWorkspaceReviewComments(reloadedRecoveredState, wsKey); // 读取重载恢复后的工作区批注
+      assert.equal(recoveredComments.length, 2); // 最新 2 条全部落盘可恢复
+      assert.equal(recoveredComments[1]?.body, "存储恢复后成功落盘的最新稿件"); // 正文精确一致
+    } finally { // 恢复原始 localStorage.setItem
+      fakeWin.localStorage.setItem = origSetItem; // 还原底层实现
+    } // 结束 finally
+  }); // 结束 TC-MRP2001-22 测试
+
+  await t.test("15. P1-04: 降级态下跨标签页 storage 事件合并保留本页未落盘批注与 storageDegraded=true，恢复写入后才清零", async () => { // 改动原因：补充 P1-04 回归单测；业务背景：防止另一标签页写入侧栏偏好时清空本页降级期间的内存草稿或提前清零降级横幅；影响范围：client/store/ui-store.ts
+    store.resetUiStoreForTest(); // 从干净状态开始
+    const unsubscribe = store.subscribeUiStore(() => {}); // 改动原因：激活 ui-store 订阅以挂载 window storage 跨标签页事件监听；业务背景：ensureStorageSubscription 仅在存在活跃订阅者时绑定 storage 监听；影响范围：15. P1-04
+    const wsKey = store.toHostScopedKey("host-1", "ws-p104"); // 当前工作区键
+    const otherWsKey = store.toHostScopedKey("host-1", "ws-other-tab"); // 另一标签页改动的工作区键
+
+    // 1) 基线成功落盘 2 条批注（c1 用于测试降级编辑，cDel 用于测试降级删除）
+    const c1 = store.addReviewComment({
+      workspaceKey: wsKey,
+      repoId: "repo-api",
+      repoAlias: "api",
+      filePath: "src/a.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 5,
+      contextLines: ["+const a = 1;"],
+      body: "基线批注 c1",
+    });
+    const cDel = store.addReviewComment({
+      workspaceKey: wsKey,
+      repoId: "repo-api",
+      repoAlias: "api",
+      filePath: "src/a.ts",
+      scope: "unstaged",
+      side: "new",
+      lineNumber: 9,
+      contextLines: ["+const b = 2;"],
+      body: "基线待删批注",
+    });
+    assert.equal(c1.ok && c1.persisted, true); // 基线 c1 已落盘
+    assert.equal(cDel.ok && cDel.persisted, true); // 基线 cDel 已落盘
+    assert.equal(store.getUiStoreSnapshot().storageDegraded, false); // 初始未降级
+
+    // 2) 注入配额写入失败，进入降级态并产生本地未落盘编辑、新增与删除
+    const origSetItem = fakeWin.localStorage.setItem; // 保存原始 setItem
+    let failWrites = true; // 控制持续失败直至手动恢复
+    fakeWin.localStorage.setItem = (k: string, v: string) => { // 包装 setItem 注入配额异常
+      if (k === store.UI_STORE_STORAGE_KEY && failWrites) { // 拦截目标键写入
+        const err = new Error("QuotaExceededError: disk full"); // 构造配额异常
+        err.name = "QuotaExceededError"; // 标明错误名
+        throw err; // 触发降级
+      } // 结束拦截
+      origSetItem(k, v); // 恢复后透传原实现
+    }; // 结束包装
+
+    try { // 保证异常退出也恢复 setItem
+      const editRes = store.updateReviewComment(wsKey, c1.comment!.id, "降级期间本地编辑 c1"); // 本地未落盘编辑
+      assert.equal(editRes.ok, true); // 内存更新成功
+      assert.equal(editRes.persisted, false); // 落盘失败
+      assert.equal(editRes.storageDegraded, true); // 置位降级
+
+      const addRes = store.addReviewComment({ // 本地未落盘新增
+        workspaceKey: wsKey,
+        repoId: "repo-api",
+        repoAlias: "api",
+        filePath: "src/a.ts",
+        scope: "unstaged",
+        side: "new",
+        lineNumber: 12,
+        contextLines: ["+const c = 3;"],
+        body: "降级期间本地新增 c2",
+      });
+      assert.equal(addRes.ok, true); // 内存新增成功
+      assert.equal(addRes.persisted, false); // 未落盘
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, true); // 保持降级
+
+      const delRes = store.deleteReviewComment(wsKey, cDel.comment!.id); // 本地未落盘删除
+      assert.equal(delRes, true); // 内存删除成功
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, true); // 仍处于未落盘降级态
+
+      // 3) 模拟另一标签页成功写入存储（切换侧栏折叠 + 在另一工作区新增批注 + 保持磁盘上旧的 c1/cDel）并触发 storage 事件
+      const diskRaw = fakeWin.localStorage.getItem(store.UI_STORE_STORAGE_KEY); // 读取当前磁盘旧快照
+      assert.ok(diskRaw); // 磁盘仍有基线快照
+      const externalPayload = JSON.parse(diskRaw) as Record<string, unknown>; // 反序列化外部待写快照
+      externalPayload.toolbarCollapsed = true; // 模拟另一标签页切换工具栏折叠
+      const externalComments = {
+        ...((externalPayload.reviewCommentsByWorkspace as Record<string, unknown[]>) ?? {}),
+        [otherWsKey]: [ // 模拟另一标签页在别的工作区新增批注
+          {
+            id: "rc-other-tab-1", // 外部标签页批注 ID
+            workspaceKey: otherWsKey, // 改动原因：补齐必填 workspaceKey；业务背景：sanitizeReviewComment 强校验 record.workspaceKey === wsKey 防跨工作区串台；影响范围：15. P1-04
+            repoId: "repo-web",
+            repoAlias: "web",
+            filePath: "src/other.ts",
+            scope: "unstaged",
+            side: "new",
+            lineNumber: 3,
+            contextLines: [],
+            body: "另一标签页的新批注",
+            status: "draft",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      }; // 组装外部批注映射
+      externalPayload.reviewCommentsByWorkspace = externalComments; // 写入外部快照
+      origSetItem(store.UI_STORE_STORAGE_KEY, JSON.stringify(externalPayload)); // 绕过拦截模拟另一标签页落盘
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 派发跨标签页 storage 事件
+
+      // 4) 断言：外部标签页改动生效 + 本页未落盘新增/编辑/删除全部保留 + storageDegraded 仍为 true
+      const mergedSnap = store.getUiStoreSnapshot(); // 读取合并后快照
+      assert.equal(mergedSnap.storageDegraded, true, "未成功落盘前绝不可提前清除 storageDegraded"); // 维持降级
+      assert.equal(mergedSnap.toolbarCollapsed, true, "另一标签页的偏好改动必须保留"); // 外部偏好保留
+      const mergedOtherComments = store.getWorkspaceReviewComments(mergedSnap, otherWsKey); // 读取外部工作区批注
+      assert.equal(mergedOtherComments.length, 1); // 外部标签页批注保留
+      assert.equal(mergedOtherComments[0]?.body, "另一标签页的新批注"); // 内容匹配
+      const mergedLocalComments = store.getWorkspaceReviewComments(mergedSnap, wsKey); // 读取本工作区合并结果
+      assert.equal(mergedLocalComments.length, 2, "c1 编辑保留、c2 新增保留、cDel 删除生效"); // 精确剩余 2 条
+      assert.equal(mergedLocalComments.find((c) => c.id === c1.comment!.id)?.body, "降级期间本地编辑 c1"); // 本地编辑未丢
+      assert.equal(mergedLocalComments.find((c) => c.id === addRes.comment!.id)?.body, "降级期间本地新增 c2"); // 本地新增未丢
+      assert.equal(mergedLocalComments.some((c) => c.id === cDel.comment!.id), false); // 本地删除未被复活
+
+      // 5) 恢复底层存储后触发一次成功写入：storageDegraded 清零且磁盘同时包含本页与外部全部改动
+      failWrites = false; // 恢复底层存储可写
+      store.setToolbarCollapsed(false); // 触发一次任意状态写盘
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, false, "恢复落盘后自动清零 storageDegraded"); // 降级清零
+
+      const reloaded = store.reloadUiStoreFromStorage(); // 从持久层重新加载验证最终一致性
+      assert.equal(reloaded.storageDegraded, false); // 重载非降级
+      assert.equal(store.getWorkspaceReviewComments(reloaded, otherWsKey).length, 1); // 外部批注已持久保留
+      const reloadedLocal = store.getWorkspaceReviewComments(reloaded, wsKey); // 本页批注已全部持久落盘
+      assert.equal(reloadedLocal.length, 2); // 共 2 条
+      assert.equal(reloadedLocal.find((c) => c.id === c1.comment!.id)?.body, "降级期间本地编辑 c1"); // c1 持久化一致
+      assert.equal(reloadedLocal.find((c) => c.id === addRes.comment!.id)?.body, "降级期间本地新增 c2"); // c2 持久化一致
+    } finally { // 确保恢复底层 setItem 与取消订阅避免监听泄漏
+      unsubscribe(); // 释放本用例挂载的 storage 监听订阅
+      fakeWin.localStorage.setItem = origSetItem; // 还原原方法
+    } // 结束 finally
+  }); // 结束 P1-04 回归单测
+
+  await t.test("16. P1-04-R2: 同工作区 199 条并发达 200 上限合并后不丢本地草稿、超限不误清 storageDegraded，且无待写降级态遇 storage 不提前清零", async () => { // 改动原因：补齐 R2 P1-04 精确回归单测；业务背景：防止 199+1(本页失败)+1(他页成功)=201 恢复写入被 200 上限截断永久丢稿，并确保无待写降级态遇 storage 事件不提前清零；影响范围：client/store/ui-store.ts
+    store.resetUiStoreForTest(); // 从干净状态开始
+    const unsubscribe = store.subscribeUiStore(() => {}); // 挂载 window storage 监听
+    const wsKey = store.toHostScopedKey("host-1", "ws-p104-cap200"); // 独占工作区键
+
+    // 1) 构造 199 条基线批注成功落盘
+    const baseIds: string[] = []; // 记录基线批注 ID 供后续释放空间删除使用
+    for (let i = 1; i <= 199; i += 1) { // 写入 199 条基线批注
+      const res = store.addReviewComment({
+        workspaceKey: wsKey,
+        repoId: "repo-api",
+        repoAlias: "api",
+        filePath: "src/cap.ts",
+        scope: "unstaged",
+        side: "new",
+        lineNumber: i,
+        contextLines: [`+line ${i}`],
+        body: `基线批注 #${i}`,
+      });
+      assert.equal(res.ok && res.persisted, true, `基线第 ${i} 条必须成功落盘`); // 校验落盘
+      baseIds.push(res.comment!.id); // 收集 ID
+    } // 结束 199 条基线准备
+    assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsKey).length, 199); // 确认基线 199 条
+    assert.equal(store.getUiStoreSnapshot().storageDegraded, false); // 初始非降级
+
+    const origSetItem = fakeWin.localStorage.setItem; // 保存原始 setItem
+    let failWrites = true; // 写入故障开关
+    fakeWin.localStorage.setItem = (k: string, v: string) => { // 注入配额写入失败
+      if (k === store.UI_STORE_STORAGE_KEY && failWrites) { // 拦截目标键
+        const err = new Error("QuotaExceededError: disk full"); // 构造配额异常
+        err.name = "QuotaExceededError"; // 标记错误名
+        throw err; // 抛出配额异常
+      } // 结束拦截
+      origSetItem(k, v); // 放行原实现
+    }; // 结束包装
+
+    try { // 保证恢复 setItem 与取消订阅
+      // 2) 本页新增第 200 条且写盘失败进入降级态
+      const localDraftRes = store.addReviewComment({
+        workspaceKey: wsKey,
+        repoId: "repo-api",
+        repoAlias: "api",
+        filePath: "src/cap.ts",
+        scope: "unstaged",
+        side: "new",
+        lineNumber: 200,
+        contextLines: ["+line 200 local"],
+        body: "本页未落盘关键本地草稿 #200",
+      });
+      assert.equal(localDraftRes.ok, true); // 内存写入成功
+      assert.equal(localDraftRes.persisted, false); // 写盘失败
+      assert.equal(localDraftRes.storageDegraded, true); // 进入降级态
+      const localDraftId = localDraftRes.comment!.id; // 记录本地草稿 ID
+
+      // 3) 另一标签页绕过本页故障，成功写入自己的第 200 条并派发 storage 事件
+      const diskRaw = fakeWin.localStorage.getItem(store.UI_STORE_STORAGE_KEY); // 读取磁盘上 199 条快照
+      assert.ok(diskRaw); // 磁盘快照存在
+      const externalPayload = JSON.parse(diskRaw) as Record<string, unknown>; // 解析外部快照
+      const externalMap = { ...((externalPayload.reviewCommentsByWorkspace as Record<string, unknown[]>) ?? {}) }; // 浅拷贝批注映射
+      const externalList = [...(externalMap[wsKey] ?? [])]; // 浅拷贝 199 条基线
+      assert.equal(externalList.length, 199); // 确认磁盘确实为 199 条
+      externalList.push({ // 另一标签页写入自己的第 200 条
+        id: "rc-other-tab-200",
+        workspaceKey: wsKey,
+        repoId: "repo-api",
+        repoAlias: "api",
+        filePath: "src/cap.ts",
+        scope: "unstaged",
+        side: "new",
+        lineNumber: 201,
+        contextLines: ["+line 201 other tab"],
+        body: "另一标签页写入的第 200 条批注",
+        status: "draft",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      }); // 结束外部第 200 条构造
+      externalMap[wsKey] = externalList; // 写回外部映射
+      externalPayload.reviewCommentsByWorkspace = externalMap; // 写回外部快照
+      origSetItem(store.UI_STORE_STORAGE_KEY, JSON.stringify(externalPayload)); // 模拟另一标签页落盘 200 条
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 触发跨标签页 storage 事件
+
+      // 断言合并后内存完整保留 201 条（含本地草稿与他页第 200 条），且 storageDegraded=true
+      const mergedSnap = store.getUiStoreSnapshot(); // 读取合并态
+      assert.equal(mergedSnap.storageDegraded, true, "合并达 201 条超限时必须维持 storageDegraded=true"); // 维持降级
+      const mergedList = store.getWorkspaceReviewComments(mergedSnap, wsKey); // 读取合并列表
+      assert.equal(mergedList.length, 201, "内存中必须完整保留 201 条供用户查看与清理空间"); // 201 条均可见
+      assert.ok(mergedList.some((c) => c.id === localDraftId), "合并后本地草稿必须在内存中保留"); // 本地草稿保留
+      assert.ok(mergedList.some((c) => c.id === "rc-other-tab-200"), "另一标签页第 200 条必须保留"); // 外部第 200 条保留
+
+      // 4) 恢复存储可写后触发写盘（尚未释放空间，仍为 201 条）：严禁视作成功持久化或清除待写台账与 storageDegraded！
+      failWrites = false; // 恢复底层 localStorage 可写
+      store.setToolbarCollapsed(true); // 触发非释放空间的写操作
+      const overflowSnap = store.getUiStoreSnapshot(); // 读取写入后快照
+      assert.equal(overflowSnap.storageDegraded, true, "201 条超限态绝不可误判落盘成功并清零 storageDegraded"); // 维持降级
+      assert.equal(store.getWorkspaceReviewComments(overflowSnap, wsKey).length, 201, "本地草稿仍保留在内存中"); // 仍为 201 条
+      assert.ok(store.getWorkspaceReviewComments(overflowSnap, wsKey).some((c) => c.id === localDraftId), "本地草稿不得丢失"); // 本地草稿仍在
+
+      // 再次收到外部 storage 事件时，待写台账未被提前清空，本地草稿依然不会被冲掉
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 再次派发 storage 事件
+      const afterSecondStorage = store.getUiStoreSnapshot(); // 读取快照
+      assert.equal(afterSecondStorage.storageDegraded, true, "待写台账未落盘前再次收到 storage 仍保持降级"); // 保持降级
+      assert.ok(store.getWorkspaceReviewComments(afterSecondStorage, wsKey).some((c) => c.id === localDraftId), "再次收到 storage 后本地草稿仍完整保留"); // 本地草稿未丢
+
+      // 5) 用户删除 1 条旧批注释放空间（201 -> 200 条）：本次可无损落盘成功，清零 storageDegraded，且重载 100% 保留本地草稿！
+      const freed = store.deleteReviewComment(wsKey, baseIds[0]!); // 删除 1 条基线释放空间
+      assert.equal(freed, true, "删除 1 条旧批注释放空间应成功"); // 断言删除成功
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, false, "释放空间至 200 条成功无损写盘后应清零 storageDegraded"); // 降级清零
+      assert.equal(store.getWorkspaceReviewComments(store.getUiStoreSnapshot(), wsKey).length, 200); // 精确 200 条
+
+      const reloaded = store.reloadUiStoreFromStorage(); // 从持久层冷启动重载验证无损恢复
+      assert.equal(reloaded.storageDegraded, false); // 重载非降级
+      const reloadedComments = store.getWorkspaceReviewComments(reloaded, wsKey); // 读取重载后的批注
+      assert.equal(reloadedComments.length, 200, "重载后精确保留 200 条无截断丢失"); // 精确 200 条
+      assert.equal(reloadedComments.find((c) => c.id === localDraftId)?.body, "本页未落盘关键本地草稿 #200", "重载后 100% 保留本页本地草稿"); // 本地草稿完整恢复
+      assert.ok(reloadedComments.some((c) => c.id === "rc-other-tab-200"), "重载后另一标签页批注同样保留"); // 外部批注完整恢复
+      assert.equal(reloadedComments.some((c) => c.id === baseIds[0]), false, "被用户删除释放空间的旧批注已移除"); // 删除生效
+
+      // 6) 额外场景：无待写批注但处于 storageDegraded === true 的降级态遇外部 storage 事件不得提前清零
+      failWrites = true; // 再次注入写入故障
+      store.setDiffWrapLines(false); // 仅修改非批注偏好触发降级（此时无任何待写批注）
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, true, "非批注写盘失败应进入降级态"); // 确认已降级
+      fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 收到外部 storage 事件（磁盘 diffWrapLines 为 true，同步后内存变为 true 但降级态不得清零）
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, true, "无待写批注的降级态收到 storage 事件也不得提前清零 storageDegraded"); // 维持降级
+      failWrites = false; // 恢复可写
+      store.setDiffWrapLines(false); // 改动原因：外部同步已将 diffWrapLines 恢复为 true，此处写入不同值 false 以真正触发本页写盘；业务背景：验证仅本页成功写入返回 true 后才清零 storageDegraded；影响范围：16. P1-04-R2
+      assert.equal(store.getUiStoreSnapshot().storageDegraded, false, "仅本页成功写入返回 true 后才清零 storageDegraded"); // 清零降级
+    } finally { // 确保还原 setItem 与监听
+      unsubscribe(); // 解除监听
+      fakeWin.localStorage.setItem = origSetItem; // 还原底层 setItem
+    } // 结束 finally
+  }); // 结束 P1-04-R2 回归单测
+
 });

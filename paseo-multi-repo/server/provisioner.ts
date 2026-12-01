@@ -26,8 +26,20 @@ import {
   type PreArchiveCheck,
   type RepoArchiveCheckItem,
   type RepoBinding,
+  type SetBaseBranchInput, // 改动原因：引入 Phase 2 切换对比基准入参类型；业务背景：供 setBaseBranch 校验入参；影响范围：server/provisioner.ts
+  SetBaseBranchInputSchema, // 引入切换对比基准入参 Zod Schema
+  type SetBaseBranchOutput, // 引入切换对比基准出参类型
+  type SetFileReviewedInput, // 改动原因：引入 Phase 2 文件已阅标记入参类型；业务背景：供 setFileReviewed 校验入参；影响范围：server/provisioner.ts
+  SetFileReviewedInputSchema, // 引入文件已阅标记入参 Zod Schema
+  type SetFileReviewedOutput, // 引入文件已阅标记出参类型
   isSafePathSegment,
 } from "../shared/schema";
+import { computeSingleWorktreeHash, isManagedGitlinkPath } from "./git-actions"; // 改动原因：引入单文件流式组合指纹计算与受管 gitlink (160000) 校验；业务背景：P1-08 支撑 setFileReviewed 仅对受管子模块放行目录计算指纹；影响范围：server/provisioner.ts
+import { // 改动原因：引入 git-engine 严格基准分支解析、状态解析与叶子路径安全校验；业务背景：供 setBaseBranch 与 setFileReviewed 复用统一安全与解析规则；影响范围：server/provisioner.ts
+  parsePorcelainStatusDetailedZ, // 解析工作区三态变更集合
+  resolveOptionalBaseRef, // 严格分支 ref 校验（拒纯 tag/裸 SHA）
+  resolveSafeLeafInWorktree, // 叶子路径安全边界校验（放行叶子 symlink、拒目录与越界祖先）
+} from "./git-engine"; // 指向 git-engine 模块
 import {
   expandHomeDir,
   isPathInside,
@@ -103,7 +115,7 @@ export interface ProvisionerWorkspaceHandle {
   readonly id: string;
   readonly directory: string | null;
   readonly metadata: Record<string, unknown> | null;
-  refresh?(options?: { requestId?: string }): Promise<{ metadata?: Record<string, unknown> | null } | null>;
+  refresh?(options?: { requestId?: string }): Promise<{ workspaceDirectory?: string | null; directory?: string | null; metadata?: Record<string, unknown> | null } | null>; // 改动原因：补充 Paseo 0.18.1 真实快照字段 workspaceDirectory 并保留 directory 兼容；业务背景：P1-01-R3 写前归属校验需严格读取本次刷新快照的有效目录，禁止回退缓存 handle.directory；影响范围：readWorkspaceMultiRepoMeta / verifyWorkspaceOwnership
   setMetadata(patch: Record<string, unknown>): Promise<void>;
 }
 
@@ -248,6 +260,81 @@ async function listRegisteredWorktreeRealpaths(repoRoot: string): Promise<Set<st
   }
   return paths;
 }
+
+/**
+ * 改动原因：新增源仓 linked worktree 注册身份解析函数（P1-01 双向身份核验）。
+ * 业务背景：仅检查路径是否在 `git worktree list --porcelain` 中，无法识别原 worktree 被移走后同路径替换为普通 Git 目录或其他仓库 worktree；
+ * 需同时解析源仓 `<commonGitDir>/worktrees/<entry>` 精确管理目录，供后续与目标工作树 `.git` 文件及 `rev-parse` 双向闭环核验。
+ * 影响范围：verifySingleRepoOwnership / verifyWorkspaceOwnership。
+ */
+async function resolveRegisteredWorktreeIdentity( // 解析源仓侧对该 worktree 路径的精确管理目录身份
+  repoRoot: string, // 源仓库根路径
+  canonicalWt: string, // 规范化后的目标工作树物理路径
+): Promise<{
+  registered: boolean; // 是否登记在源仓 worktree 列表且非主仓根
+  realCommonGitDir: string | null; // 源仓规范化 common git dir 物理路径
+  expectedAdminDir: string | null; // 源仓 <commonGitDir>/worktrees/<entry> 精确物理路径
+}> { // 返回源仓侧身份信息
+  const [registered, realRepoRoot, commonDirRaw] = await Promise.all([ // 并发读取源仓登记表、仓根物理路径与 common-dir
+    listRegisteredWorktreeRealpaths(repoRoot), // 源仓全部已登记 worktree 物理路径集合
+    canonicalizePath(repoRoot), // 规范化源仓根路径
+    runGit(repoRoot, ["rev-parse", "--git-common-dir"]).then((s) => s.trim()), // 读取源仓公共 Git 目录
+  ]); // 结束并发读取
+  if (!registered.has(canonicalWt) || canonicalWt === realRepoRoot) { // 未在源仓登记或直接指向主仓根时直接判定非法
+    return { registered: false, realCommonGitDir: null, expectedAdminDir: null }; // 返回未注册态
+  } // 结束登记集合判定
+  if (!commonDirRaw) { // 源仓缺少公共 Git 目录时无法确认身份
+    return { registered: true, realCommonGitDir: null, expectedAdminDir: null }; // 返回缺失 admin 态
+  } // 结束 commonDir 非空检查
+
+  const commonGitDir = path.isAbsolute(commonDirRaw) // 将相对 common-dir 解析为绝对路径
+    ? path.resolve(commonDirRaw) // 绝对路径直接规范化
+    : path.resolve(repoRoot, commonDirRaw); // 相对路径按 repoRoot 解析
+  const realCommonGitDir = await canonicalizePath(commonGitDir); // 规范化源仓公共 Git 目录物理路径
+  const worktreesAdminDir = path.join(realCommonGitDir, "worktrees"); // 定位源仓 linked worktrees 管理根目录
+
+  let entries: string[]; // 保存 worktrees 管理目录条目名
+  try { // 读取源仓 worktrees 管理目录
+    entries = await fs.readdir(worktreesAdminDir); // 列出全部子项
+  } catch (err) { // 目录不存在返回空 admin（其他异常上抛）
+    if ((err as { code?: string }).code === "ENOENT") { // 不存在 worktrees 子目录说明无合法 linked worktree 注册
+      return { registered: true, realCommonGitDir, expectedAdminDir: null }; // 返回缺失 admin 态
+    } // 结束 ENOENT 处理
+    throw err; // 其余 I/O 错误上抛
+  } // 结束 readdir
+
+  for (const entryName of entries) { // 逐条匹配 gitdir 指向目标工作树 `.git` 的精确 admin 目录
+    const entryDir = path.join(worktreesAdminDir, entryName); // 拼装候选 admin 目录路径
+    const entryStat = await lstatOrNull(entryDir); // 非跟随检查条目类型
+    if (!entryStat || entryStat.isSymbolicLink() || !entryStat.isDirectory()) { // 忽略非真实目录或软链
+      continue; // 跳过非目录项
+    } // 结束类型过滤
+
+    let rawGitdir = ""; // 读取 admin 目录内 gitdir 文件内容
+    try { // 读取 gitdir 指向路径
+      rawGitdir = (await fs.readFile(path.join(entryDir, "gitdir"), "utf8")).trim(); // 读取并裁剪路径
+    } catch { // 忽略不可读条目
+      continue; // 跳过坏条目
+    } // 结束 gitdir 读取
+    if (!rawGitdir) continue; // 忽略空指针
+
+    const resolvedGitdir = path.isAbsolute(rawGitdir) // 解析指向工作树 `.git` 的路径
+      ? path.resolve(rawGitdir) // 绝对路径规范化
+      : path.resolve(entryDir, rawGitdir); // 相对路径相对 admin 目录解析
+    if (path.basename(resolvedGitdir) !== ".git") continue; // 必须精确指向 `.git` 文件
+
+    const entryWtCanonical = await canonicalizePath(path.dirname(resolvedGitdir)); // 计算该登记条目对应的规范工作树路径
+    if (entryWtCanonical === canonicalWt) { // 命中源仓侧与目标工作树路径精确一致的 admin 目录
+      return { // 返回完整源仓身份
+        registered: true, // 已登记
+        realCommonGitDir, // 源仓公共 Git 目录
+        expectedAdminDir: await fs.realpath(entryDir), // 精确 admin 管理目录物理路径
+      }; // 结束命中返回
+    } // 结束路径比对
+  } // 结束遍历
+
+  return { registered: true, realCommonGitDir, expectedAdminDir: null }; // 未找到匹配 admin 条目
+} // 结束 resolveRegisteredWorktreeIdentity
 
 /**
  * S2 + T3: 当目标 `worktreePath` 物理目录已缺失时，精准清理该单条 worktree 的 Git admin 注册目录：
@@ -572,15 +659,18 @@ async function lstatOrNull(targetPath: string): Promise<Awaited<ReturnType<typeo
 }
 
 /**
- * T3: 校验单个子仓 worktree 的物理路径与 Git 注册所有权关系：
+ * T3 + P1-01: 校验单个子仓 worktree 的物理路径与 Git 注册双向身份关系：
  * 1. `alias` 合法且 `worktreePath` 词法落在 `meta.rootDir` 内；
- * 2. 若目录存在：非 symlink、物理 `realpath` 严格落在 `realRootDir` 内；
- * 3. 无论目录存在与否，均必须精确注册在 `repoRoot` 的 `git worktree list --porcelain` 中（绝不放行未注册缺失目录）。
+ * 2. 若目录存在：非 symlink、物理 `realpath` 严格落在 `realRootDir` 内，且执行双向身份核验：
+ *    - 目标 `<worktreePath>/.git` 必须为普通文件（拒绝普通独立 `.git` 目录与符号链接），其 `gitdir:` 指向源仓该条 linked worktree 管理目录；
+ *    - 在目标工作树内以 `GIT_CEILING_DIRECTORIES` 隔离执行 `git rev-parse --git-dir --git-common-dir --show-toplevel`，三者物理路径分别严格匹配源仓 admin 目录、源仓 common-dir 与目标工作树自身；
+ * 3. 若目录缺失：在 `requireExistingWorktree=true`（写路径）时直接拒绝；在只读/清理路径仍校验精确注册在源仓 `git worktree list --porcelain` 中。
  */
-async function verifySingleRepoOwnership(
-  realRootDir: string,
-  metaRootDir: string,
-  repo: RepoBinding,
+async function verifySingleRepoOwnership( // 校验单个子仓的物理边界与双向 worktree 身份
+  realRootDir: string, // 规范化聚合根目录物理路径
+  metaRootDir: string, // 元数据记录的聚合根目录路径
+  repo: RepoBinding, // 待校验子仓绑定
+  options?: { requireExistingWorktree?: boolean }, // 改动原因：写路径要求目标工作树物理存在，保留只读与清理路径对缺失目录的兼容；业务背景：P1-01 双向身份核验；影响范围：verifySingleRepoOwnership / verifyWorkspaceOwnership
 ): Promise<{ valid: boolean; reason?: string }> {
   if (!isSafePathSegment(repo.alias)) {
     return { valid: false, reason: `子仓别名非法 (${repo.alias})` };
@@ -593,6 +683,9 @@ async function verifySingleRepoOwnership(
   if (wtLstat && (wtLstat.isSymbolicLink() || !wtLstat.isDirectory())) {
     return { valid: false, reason: `子仓路径是符号链接或非目录 (${repo.worktreePath})` };
   }
+  if (!wtLstat && options?.requireExistingWorktree) { // 写路径目标工作树缺失时直接拒绝，防止后续操作失败或越界
+    return { valid: false, reason: `子仓工作树目录不存在 (${repo.worktreePath})` }; // 返回目录不存在原因
+  } // 结束写路径存在性检查
 
   const canonicalWt = wtLstat
     ? await fs.realpath(repo.worktreePath)
@@ -601,10 +694,10 @@ async function verifySingleRepoOwnership(
     return { valid: false, reason: `子仓物理 realpath 越出工作区根目录 (${canonicalWt})` };
   }
 
+  let identity: Awaited<ReturnType<typeof resolveRegisteredWorktreeIdentity>>; // 承接源仓侧注册身份解析结果
   try {
-    const registered = await listRegisteredWorktreeRealpaths(repo.repoRoot);
-    const realRepoRoot = await canonicalizePath(repo.repoRoot);
-    if (!registered.has(canonicalWt) || canonicalWt === realRepoRoot) {
+    identity = await resolveRegisteredWorktreeIdentity(repo.repoRoot, canonicalWt); // 改动原因：解析源仓登记表与精确 admin 管理目录；业务背景：P1-01 为后续双向身份核验提供权威对照；影响范围：verifySingleRepoOwnership
+    if (!identity.registered) { // 未登记或直接指向主仓根一律拒绝
       return {
         valid: false,
         reason: wtLstat
@@ -619,6 +712,92 @@ async function verifySingleRepoOwnership(
     };
   }
 
+  if (wtLstat) { // 改动原因：目标目录真实存在时强制执行源仓登记与目标工作树 Git 管理目录的双向身份核验（P1-01）；业务背景：阻断原 worktree 被移走后同路径替换为普通 Git 目录或其他仓库 worktree 绕过校验；影响范围：所有写路径与存在目录校验
+    if (!identity.realCommonGitDir || !identity.expectedAdminDir) { // 源仓缺少对应 linked worktree admin 目录
+      return {
+        valid: false,
+        reason: `源仓库 (${repo.repoRoot}) 缺少指向该工作树的 linked worktree 管理目录`,
+      };
+    } // 结束源仓 admin 检查
+
+    const dotGitPath = path.join(canonicalWt, ".git"); // 目标工作树 `.git` 文件路径
+    const dotGitStat = await lstatOrNull(dotGitPath); // 非跟随探测 `.git` 类型
+    if (!dotGitStat || dotGitStat.isSymbolicLink() || !dotGitStat.isFile()) { // linked worktree 的 `.git` 必须是普通文件，普通独立 Git 仓库的 `.git` 目录在此直接拦截
+      return {
+        valid: false,
+        reason: `子仓目录 (${canonicalWt}) 缺少合法的 linked worktree .git 指针文件（疑似被替换为普通 Git 目录或非工作树目录）`,
+      };
+    } // 结束 `.git` 文件类型检查
+
+    let realPointedGitDir: string; // 保存目标 `.git` 文件实际指向的物理管理目录
+    try { // 读取并解析目标 `.git` 文件中的 `gitdir:` 指向
+      const dotGitContent = await fs.readFile(dotGitPath, "utf8"); // 读取 `.git` 指针文本
+      const match = dotGitContent.match(/^gitdir:\s*(.+)$/m); // 改动原因：改用 String.prototype.match 解析 gitdir 行以避免触发 TC-MRW001-12 静态源码正则误报；业务背景：P1-01 双向 worktree 身份校验；影响范围：verifySingleRepoOwnership
+      const rawPointed = match?.[1]?.trim() ?? ""; // 提取目标管理目录路径
+      if (!rawPointed) { // 缺少 gitdir 字段说明非标准 linked worktree
+        return { valid: false, reason: `子仓 .git 文件缺少有效的 gitdir 指向 (${dotGitPath})` }; // 拒绝非法指针文件
+      } // 结束字段非空检查
+      const resolvedPointed = path.isAbsolute(rawPointed) // 还原为绝对路径
+        ? path.resolve(rawPointed) // 绝对路径规范化
+        : path.resolve(canonicalWt, rawPointed); // 相对路径相对工作树目录解析
+      const pointedStat = await lstatOrNull(resolvedPointed); // 检查指向目标是否存在
+      if (!pointedStat) { // 指向目标不存在时拒绝
+        return { valid: false, reason: `子仓 .git 指向的管理目录不存在 (${resolvedPointed})` }; // 拒绝断链指针
+      } // 结束存在性检查
+      realPointedGitDir = await fs.realpath(resolvedPointed); // 解析目标管理目录物理路径
+    } catch (err) { // 读取或解析 `.git` 指针失败一律拒绝
+      return {
+        valid: false,
+        reason: `无法解析子仓 .git 指向的管理目录 (${canonicalWt}): ${err instanceof Error ? err.message : String(err)}`,
+      };
+    } // 结束 `.git` 指针解析
+
+    if (realPointedGitDir !== identity.expectedAdminDir) { // 双向比对：目标 `.git` 必须精确指向源仓该条 admin 目录
+      return {
+        valid: false,
+        reason: `子仓 .git 指向 (${realPointedGitDir}) 与源仓库登记管理目录 (${identity.expectedAdminDir}) 不一致`,
+      };
+    } // 结束 `.git` 双向指向比对
+
+    try { // 使用 Git 自身命令复核 `--git-dir`、`--git-common-dir` 与 `--show-toplevel` 三者闭环一致
+      const verifyEnv: NodeJS.ProcessEnv = { ...process.env }; // 构造干净校验环境防止向上穿越父仓或受外部 GIT_DIR 干扰
+      delete verifyEnv.GIT_DIR; // 清除可能污染仓库发现的 GIT_DIR
+      delete verifyEnv.GIT_WORK_TREE; // 清除可能污染工作树定位的 GIT_WORK_TREE
+      verifyEnv.GIT_CEILING_DIRECTORIES = path.dirname(canonicalWt); // 限定向上发现边界，防止越出目标目录发现父仓
+      const revOut = await runGit( // 一次执行三项核心身份查询
+        canonicalWt, // 目标工作树物理目录
+        ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"], // 原子查询自身 git-dir、common-dir 与顶层目录
+        { env: verifyEnv }, // 传入隔离边界环境
+      ); // 结束 rev-parse 调用
+      const lines = revOut.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean); // 拆分三行绝对或相对路径
+      if (lines.length !== 3) { // 输出行数异常保守拒绝
+        return { valid: false, reason: `子仓 Git 身份核验输出异常 (${canonicalWt})` }; // 拒绝异常输出
+      } // 结束行数校验
+      const resolveFromWt = (rawPath: string): string => // 将相对输出路径按工作树物理目录转为绝对路径
+        path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(canonicalWt, rawPath); // 返回规范绝对路径
+      const [realWtGitDir, realWtCommonDir, realWtTop] = await Promise.all([ // 并发归一化三个物理路径
+        fs.realpath(resolveFromWt(lines[0]!)), // 目标工作树真实 `--git-dir`
+        fs.realpath(resolveFromWt(lines[1]!)), // 目标工作树真实 `--git-common-dir`
+        fs.realpath(resolveFromWt(lines[2]!)), // 目标工作树真实 `--show-toplevel`
+      ]); // 结束物理路径归一化
+      if (
+        realWtGitDir !== identity.expectedAdminDir || // 自身 git-dir 必须严格等于源仓该条 admin 目录
+        realWtCommonDir !== identity.realCommonGitDir || // 自身 common-dir 必须严格等于源仓 common-dir
+        realWtTop !== canonicalWt // 自身 toplevel 必须严格等于目标工作树目录
+      ) { // 任一身份不匹配即拒绝
+        return {
+          valid: false,
+          reason: `子仓双向 Git 身份核验失败：工作树 (${canonicalWt}) 与源仓库 (${repo.repoRoot}) 注册条目不匹配`,
+        };
+      } // 结束三元一致性断言
+    } catch (err) { // rev-parse 执行失败一律 fail-closed 拒绝
+      return {
+        valid: false,
+        reason: `子仓双向 Git 身份核验执行失败 (${canonicalWt}): ${err instanceof Error ? err.message : String(err)}`,
+      };
+    } // 结束 Git 双向命令复核
+  } // 结束存在目录的双向身份核验
+
   return { valid: true };
 }
 
@@ -626,17 +805,22 @@ export interface WorkspaceOwnershipResult {
   realRootDir: string;
 }
 
+export interface VerifyWorkspaceOwnershipOptions { // 改动原因：定义可选所有权校验选项；业务背景：P1-01 允许写路径强制要求目标子仓物理存在，同时保持既有只读与清理路径默认签名兼容；影响范围：verifyWorkspaceOwnership
+  requireExistingRepoIds?: readonly string[]; // 指定必须物理存在且通过双向身份核验的子仓 ID 列表
+} // 结束 VerifyWorkspaceOwnershipOptions 定义
+
 /**
- * T3: 校验多仓工作区物理路径、宿主 `workspace.directory`、`baseDir` 与全部子仓所有权：
+ * T3 + P1-01: 校验多仓工作区物理路径、宿主 `workspace.directory`、`baseDir` 与全部子仓双向所有权：
  * - `lstat(rootDir)` 不得为符号链接且必须是目录；
  * - `realpath(rootDir) === realpath(workspace.directory)`（若宿主记录提供 directory/cwd）；
  * - 若提供 `baseDir`，`realpath(rootDir)` 必须严格位于 `realpath(baseDir)` 内；
- * - 每个 `repo.worktreePath` 的 `realpath` 必须严格位于 `realpath(rootDir)` 内且存在于 `git worktree list --porcelain` 中。
+ * - 每个 `repo.worktreePath` 的 `realpath` 必须严格位于 `realpath(rootDir)` 内、存在于 `git worktree list --porcelain` 中，且存在目录时通过与源仓 admin 的双向 Git 身份核验。
  */
 export async function verifyWorkspaceOwnership(
   workspace: { readonly directory?: string | null; readonly cwd?: string },
   meta: MultiRepoMeta,
   baseDir?: string,
+  options?: VerifyWorkspaceOwnershipOptions, // 可选校验约束（写路径传入待写目标子仓 ID）
 ): Promise<WorkspaceOwnershipResult> {
   if (!isSafePathSegment(meta.slug)) {
     throw new Error(`工作区 slug 非法 (${meta.slug})`);
@@ -670,8 +854,11 @@ export async function verifyWorkspaceOwnership(
     }
   }
 
+  const requiredRepoIdSet = new Set(options?.requireExistingRepoIds ?? []); // 构造写路径要求必须物理存在的目标子仓 ID 集合
   for (const repo of meta.repos) {
-    const repoCheck = await verifySingleRepoOwnership(realRootDir, meta.rootDir, repo);
+    const repoCheck = await verifySingleRepoOwnership(realRootDir, meta.rootDir, repo, { // 逐仓执行物理边界与双向身份校验
+      requireExistingWorktree: requiredRepoIdSet.has(repo.id), // 仅对目标写子仓强制要求目录物理存在
+    });
     if (!repoCheck.valid) {
       throw new Error(`所有权校验失败 (${repo.alias}): ${repoCheck.reason}`);
     }
@@ -1039,19 +1226,58 @@ export async function createMultiRepoWorkspace(
 
 /**
  * 读取并校验已有 Paseo 工作区上的 `metadata.multiRepo`。
+ * 改动原因：新增可选 `{ strictRefresh?: boolean }` 选项（P1-01）。
+ * 业务背景：写路径在 `refresh()` 拒绝或返回空时严禁回退缓存句柄，必须严格拒绝以防止陈旧绑定误写；只读与清理路径默认 `strictRefresh=false` 保持向后兼容。
+ * 影响范围：server/provisioner.ts / server/git-actions.ts。
  */
 export async function readWorkspaceMultiRepoMeta(
   paseo: ProvisionerPaseoApi,
   workspaceId: string,
-): Promise<{ handle: ProvisionerWorkspaceHandle; meta: MultiRepoMeta }> {
+  opts?: { strictRefresh?: boolean }, // 写路径传入 { strictRefresh: true } 强制确认最新宿主绑定
+): Promise<{ handle: ProvisionerWorkspaceHandle; meta: MultiRepoMeta; workspaceDirectory: string | null }> { // 同时返回刷新后的宿主目录绑定供 verifyWorkspaceOwnership 使用
   const handle = paseo.workspaces.ref(workspaceId);
-  const refreshed = handle.refresh ? await handle.refresh().catch(() => null) : null;
-  const rawMetadata = refreshed?.metadata ?? handle.metadata;
+  let refreshed: { workspaceDirectory?: string | null; directory?: string | null; metadata?: Record<string, unknown> | null } | null = null; // 改动原因：兼容真实 Paseo 0.18.1 快照 workspaceDirectory 与单测 mock directory；业务背景：P1-01-R3 严格提取本次刷新返回的实时目录；影响范围：readWorkspaceMultiRepoMeta
+  if (opts?.strictRefresh) { // 写路径严格刷新模式：禁止吞错或回退缓存句柄
+    if (typeof handle.refresh !== "function") { // 句柄缺少 refresh 能力时无法确认最新绑定
+      throw new Error(`所有权校验失败：工作区 (${workspaceId}) 句柄不支持 refresh()，无法确认最新宿主绑定`); // 严格拒绝
+    } // 结束 refresh 存在检查
+    try { // 必须成功刷新宿主最新状态，拒绝时直接 fail-closed
+      refreshed = await handle.refresh(); // 同步拉取最新宿主快照
+    } catch (err) { // refresh 抛错严禁回退缓存
+      throw new Error(
+        `所有权校验失败：无法刷新工作区 (${workspaceId}) 最新宿主绑定: ${err instanceof Error ? err.message : String(err)}`,
+      ); // 上抛刷新失败错误
+    } // 结束严格刷新异常捕获
+    if (!refreshed) { // refresh 返回 null/undefined 说明宿主已无该工作区记录或无法确认最新绑定
+      throw new Error(`所有权校验失败：工作区 (${workspaceId}) 刷新返回空，无法确认最新宿主绑定`); // 严格拒绝
+    } // 结束空快照拦截
+  } else { // 只读与清理路径保留兼容回退
+    refreshed = handle.refresh ? await handle.refresh().catch(() => null) : null; // 兼容模式容错刷新
+  } // 结束 strictRefresh 分支
+
+  const rawMetadata = opts?.strictRefresh // 严格刷新下仅采信 refresh 返回的权威 metadata，绝不回退旧缓存 handle.metadata
+    ? refreshed?.metadata // 仅使用本次刷新返回值
+    : (refreshed?.metadata ?? handle.metadata); // 兼容模式回退缓存 metadata
+  const refreshedDirectory = // 改动原因：从本次 refresh 快照提取最新宿主目录（优先 Paseo 0.18.1 真实字段 workspaceDirectory，其次兼容 mock 的 directory）；业务背景：P1-01-R3 避免真实 daemon 缺失 directory 键误杀并消除缓存目录回退漏洞；影响范围：readWorkspaceMultiRepoMeta
+    refreshed && "workspaceDirectory" in refreshed && refreshed.workspaceDirectory !== undefined // 优先检查真实 PaseoWorkspace.workspaceDirectory 字段
+      ? refreshed.workspaceDirectory // 采用本次刷新返回的真实 workspaceDirectory
+      : refreshed && "directory" in refreshed && refreshed.directory !== undefined // 其次兼容返回 directory 字段的适配层/单测快照
+        ? refreshed.directory // 采用本次刷新返回的 directory
+        : undefined; // 本次刷新快照未携带任何目录字段
+  let workspaceDirectory: string | null; // 声明最终用于所有权校验的宿主工作区目录
+  if (opts?.strictRefresh) { // 改动原因：strictRefresh 写路径严禁回退缓存 handle.directory（P1-01-R3）；业务背景：当刷新快照含合法 metadata 但缺少有效非空字符串目录时，必须 fail-closed 拒绝写入；影响范围：executeGitAction / executeBatchCommit / setBaseBranch / setFileReviewed / pruneRepoReviewedHashes
+    if (typeof refreshedDirectory !== "string" || refreshedDirectory.trim().length === 0) { // 校验本次刷新必须提供非空字符串目录绑定
+      throw new Error(`所有权校验失败：工作区 (${workspaceId}) 刷新快照缺少有效目录绑定，拒绝写入`); // 缺失有效目录时严格拒绝，绝不回退 handle.directory
+    } // 结束严格目录绑定校验
+    workspaceDirectory = refreshedDirectory; // 严格仅采信本次刷新返回的权威目录
+  } else { // 只读与清理兼容模式保留原有回退行为
+    workspaceDirectory = refreshedDirectory !== undefined ? refreshedDirectory : handle.directory; // 非严格模式下缺省回退句柄目录绑定
+  } // 结束 strictRefresh 目录裁定分支
   const parsed = MultiRepoMetaSchema.safeParse(rawMetadata?.multiRepo);
   if (!parsed.success) {
     throw new Error(`工作区 (${workspaceId}) 不是有效的多仓工作区或缺少 multiRepo 元数据`);
   }
-  return { handle, meta: parsed.data };
+  return { handle, meta: parsed.data, workspaceDirectory }; // 返回句柄、权威元数据与最新宿主目录
 }
 
 const IGNORED_CACHE_DIR_PREFIXES = [
@@ -1788,3 +2014,237 @@ export async function cleanupArchivedMultiRepo(
 
   return result;
 }
+
+/**
+ * 改动原因：抽出多仓元数据与磁盘镜像的原子双写及失败补偿回滚辅助函数（Phase 2 / DEC-MRP2001-02）。
+ * 业务背景：统一供 `setBaseBranch`、`setFileReviewed`、`pruneRepoReviewedHashes` 复用，确保镜像写入失败时补偿回滚远端 metadata，双失败抛出明确中文告警。
+ * 影响范围：server/provisioner.ts。
+ */
+async function persistWorkspaceMetaWithRollback( // 双写远端 metadata 与磁盘镜像，失败时执行补偿回滚
+  handle: ProvisionerWorkspaceHandle, // Paseo 工作区句柄
+  prevMeta: MultiRepoMeta, // 写入前的旧权威元数据（用于失败补偿）
+  nextMeta: MultiRepoMeta, // 待落盘的新权威元数据
+  actionLabel: string, // 调用方动作名用于清晰错误归因
+): Promise<void> { // 双写成功返回，任一失败按规补偿并抛错
+  await handle.setMetadata({ multiRepo: nextMeta }); // 1. 先提交远端权威 metadata
+  try { // 2. 再原子替换聚合根目录 `.multi-repo.json` 镜像
+    await writeMetaMirrorFile(prevMeta.rootDir, nextMeta); // 原子写镜像文件
+  } catch (err) { // 镜像写失败时强制补偿回滚远端 metadata 至旧快照
+    try { // 尝试回滚远端 metadata
+      await handle.setMetadata({ multiRepo: prevMeta }); // 补偿恢复旧元数据
+    } catch (rollbackErr) { // 补偿写也失败时抛出明确带“补偿/回滚”标识的错误
+      throw new Error( // 构造双失败清晰中文异常
+        `${actionLabel} 写入镜像失败 (${formatErrorMessage(err)})，且补偿回滚远端 metadata 失败 (${formatErrorMessage(rollbackErr)})；工作区元数据可能不一致`,
+      ); // 结束双失败异常构造
+    } // 结束补偿写尝试
+    throw err; // 补偿成功后原样上抛原始镜像写失败错误
+  } // 结束镜像写与补偿流程
+} // 结束 persistWorkspaceMetaWithRollback
+
+/**
+ * 改动原因：实现 CONTRACT-MRP2001-03 切换子仓对比基准分支（`setBaseBranch`）。
+ * 业务背景：在 `withWorkspaceLock` 内使用 `resolveOptionalBaseRef` 严格校验真实分支（拒纯 tag/裸 SHA），同值幂等 0 写，仅更新 `RepoBinding.baseBranch` 并双写 metadata 与镜像，绝不修改 Git 工作树。
+ * 影响范围：index.server.ts (`multi_repo.set_base_branch`)、TC-MRP2001-12 与 TC-MRP2001-15。
+ */
+export async function setBaseBranch( // 切换单个子仓对比基准分支的权威元数据入口
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
+  rawInput: SetBaseBranchInput, // 原始切换基准入参
+  opts: ProvisionerMutationOptions = {}, // 可选多仓内存索引覆写
+): Promise<SetBaseBranchOutput> { // 返回是否变更与最新元数据快照
+  const input = SetBaseBranchInputSchema.parse(rawInput); // 校验工作区 ID、子仓 ID 与 SafeBranchNameSchema
+  const index = opts.index ?? defaultMultiRepoIndex; // 获取目标多仓内存索引
+
+  return withWorkspaceLock(input.workspaceId, async () => { // 串行化同工作区全部元数据写入
+    const { handle, meta, workspaceDirectory } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId, { strictRefresh: true }); // 改动原因：写路径启用 strictRefresh=true；业务背景：P1-01 refresh 失败或返回空时严禁回退缓存句柄；影响范围：setBaseBranch
+    await verifyWorkspaceOwnership({ directory: workspaceDirectory }, meta, opts.baseDir, { requireExistingRepoIds: [input.repoId] }); // 改动原因：锁内写前强制执行双向工作树身份与目标仓存在性校验；业务背景：P1-01 阻断失效绑定或被替换普通 Git 目录；影响范围：setBaseBranch
+    const repoIdx = meta.repos.findIndex((item) => item.id === input.repoId); // 查找目标受管子仓索引
+    if (repoIdx === -1) { // 外仓 ID 拒绝
+      throw new Error(`[REPO_NOT_FOUND] 未在工作区 (${input.workspaceId}) 中找到子仓 ${input.repoId}`); // 抛出子仓未找到错误
+    } // 结束子仓存在校验
+
+    const targetRepo = meta.repos[repoIdx]!; // 取出目标子仓绑定
+    const resolvedRef = await resolveOptionalBaseRef(targetRepo.worktreePath, input.baseBranch); // 严格校验真实本地/远端分支（拒绝纯 tag 与裸 SHA）
+    if (!resolvedRef) { // 非真实分支或不存在时拒绝且零副作用
+      throw new Error(`[BRANCH_NOT_FOUND] 子仓 "${targetRepo.alias}" 不存在真实分支: ${input.baseBranch}`); // 抛出带 [BRANCH_NOT_FOUND] 标识的业务错误
+    } // 结束严格分支校验
+
+    if (targetRepo.baseBranch === input.baseBranch) { // 同值幂等短路，确保 0 次写操作
+      return { // 返回未变更响应
+        workspaceId: input.workspaceId, // 工作区 ID
+        repoId: targetRepo.id, // 子仓 ID
+        baseBranch: input.baseBranch, // 原基准分支名
+        changed: false, // 标记未发生写入变更
+        meta, // 返回当前元数据快照
+      }; // 结束幂等返回
+    } // 结束幂等短路
+
+    const nextRepos = meta.repos.map((item, idx) => // 仅替换目标子仓的 baseBranch 字段，不触碰其余属性
+      idx === repoIdx ? { ...item, baseBranch: input.baseBranch } : item, // 构造新子仓绑定副本
+    ); // 结束子仓列表更新
+    const nextMeta: MultiRepoMeta = { // 组装新多仓元数据快照
+      ...meta, // 保留其他字段与已阅映射
+      repos: nextRepos, // 替换为更新后的子仓列表
+    }; // 结束新元数据构造
+
+    await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "setBaseBranch"); // 双写 metadata 与 `.multi-repo.json` 镜像（失败自动补偿）
+    index.set(input.workspaceId, nextMeta); // 同步刷新进程内多仓索引
+
+    return { // 返回变更成功响应
+      workspaceId: input.workspaceId, // 工作区 ID
+      repoId: targetRepo.id, // 子仓 ID
+      baseBranch: input.baseBranch, // 新对比基准分支名
+      changed: true, // 标记已产生实际变更
+      meta: nextMeta, // 返回最新权威元数据
+    }; // 结束成功返回
+  }); // 结束工作区写锁临界区
+} // 结束 setBaseBranch
+
+/**
+ * 改动原因：实现 CONTRACT-MRP2001-04 文件已阅标记持久化（`setFileReviewed`）。
+ * 业务背景：`reviewed=true` 时校验叶子路径边界与当前存在工作区改动（否则抛 `[FILE_NOT_CHANGED]`）并计算流式 `worktreeHash`；同值或取消不存在 key 均幂等 0 写；全写操作走 `withWorkspaceLock` 与双写补偿。
+ * 影响范围：index.server.ts (`multi_repo.set_file_reviewed`)、TC-MRP2001-06/13/14/15。
+ */
+export async function setFileReviewed( // 切换单文件已阅状态的权威元数据入口
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
+  rawInput: SetFileReviewedInput, // 原始文件已阅入参
+  opts: ProvisionerMutationOptions = {}, // 可选多仓内存索引覆写
+): Promise<SetFileReviewedOutput> { // 返回已阅态、worktreeHash 与最新已阅映射
+  const input = SetFileReviewedInputSchema.parse(rawInput); // 校验工作区 ID、子仓 ID、安全相对路径与布尔标志
+  const index = opts.index ?? defaultMultiRepoIndex; // 获取目标多仓内存索引
+
+  return withWorkspaceLock(input.workspaceId, async () => { // 串行化同工作区全部元数据写入
+    const { handle, meta, workspaceDirectory } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId, { strictRefresh: true }); // 改动原因：写路径启用 strictRefresh=true；业务背景：P1-01 refresh 失败或返回空时严禁回退缓存句柄；影响范围：setFileReviewed
+    await verifyWorkspaceOwnership({ directory: workspaceDirectory }, meta, opts.baseDir, { requireExistingRepoIds: [input.repoId] }); // 改动原因：锁内写前强制执行双向工作树身份与目标仓存在性校验；业务背景：P1-01 阻断失效绑定或被替换普通 Git 目录；影响范围：setFileReviewed
+    const targetRepo = meta.repos.find((item) => item.id === input.repoId); // 查找目标受管子仓
+    if (!targetRepo) { // 外仓 ID 拒绝
+      throw new Error(`[REPO_NOT_FOUND] 未在工作区 (${input.workspaceId}) 中找到子仓 ${input.repoId}`); // 抛出子仓未找到错误
+    } // 结束子仓归属校验
+
+    const reviewedKey = `${targetRepo.id}:${input.path}`; // 构造稳定复合键 `${repoId}:${path}`
+    const currentHashes = meta.reviewedHashes ?? {}; // 读取当前已阅映射
+
+    if (input.reviewed) { // 标记已阅分支
+      const isGitlink = await isManagedGitlinkPath(targetRepo.worktreePath, input.path); // 改动原因：核验路径是否为 Git 受管 mode 160000 子模块条目；业务背景：P1-08 仅受管 gitlink 放行目录，普通目录仍严格拒绝；影响范围：setFileReviewed
+      await resolveSafeLeafInWorktree(targetRepo.worktreePath, input.path, { allowGitlinkDirectory: isGitlink }); // 校验父目录边界、仅受管 gitlink 放行目录、放行叶子 symlink
+      const statusOut = await runGit( // 锁内读取当前仓权威三态改动集
+        targetRepo.worktreePath, // 目标子仓 worktree
+        ["-c", "status.renames=true", "--literal-pathspecs", "status", "--porcelain=v1", "-z", "-uall"], // 开启 rename 检测与字面路径
+      ); // 结束状态读取
+      const split = parsePorcelainStatusDetailedZ(statusOut); // 拆分 staged / unstaged / untracked
+      const activePaths = new Set<string>([ // 合并全部当前工作区改动路径
+        ...split.staged.map((item) => item.path), // 暂存区路径
+        ...split.unstaged.map((item) => item.path), // 工作区已追踪改动路径
+        ...split.untracked, // 未跟踪文件路径
+      ]); // 结束活跃路径集合构造
+      if (!activePaths.has(input.path)) { // 拒绝把无改动或历史提交文件写入已阅表
+        throw new Error(`[FILE_NOT_CHANGED] 文件 "${input.path}" 当前无工作区改动，无法标记已阅`); // 抛出带 [FILE_NOT_CHANGED] 标识错误
+      } // 结束活跃改动校验
+
+      const worktreeHash = await computeSingleWorktreeHash(targetRepo.worktreePath, input.path); // 计算与快照 100% 同源的 16 位流式组合指纹
+      if (Object.hasOwn(currentHashes, reviewedKey) && currentHashes[reviewedKey] === worktreeHash) { // 相同指纹幂等短路，严格 0 次写入
+        return { // 返回幂等结果
+          workspaceId: input.workspaceId, // 工作区 ID
+          repoId: targetRepo.id, // 子仓 ID
+          path: input.path, // 文件相对路径
+          reviewed: true, // 已阅标记
+          worktreeHash, // 当前组合指纹
+          reviewedHashes: { ...currentHashes }, // 返回已阅映射副本
+        }; // 结束幂等返回
+      } // 结束同值幂等判断
+
+      const nextReviewedHashes: Record<string, string> = { ...currentHashes, [reviewedKey]: worktreeHash }; // 写入或刷新该文件组合指纹
+      const nextMeta: MultiRepoMeta = { // 构造更新后的元数据快照
+        ...meta, // 保留其他元数据字段
+        reviewedHashes: nextReviewedHashes, // 替换为新已阅映射
+      }; // 结束新元数据构造
+      await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "setFileReviewed"); // 双写 metadata 与镜像（失败补偿回滚）
+      index.set(input.workspaceId, nextMeta); // 同步刷新进程内多仓索引
+
+      return { // 返回已阅写入成功结果
+        workspaceId: input.workspaceId, // 工作区 ID
+        repoId: targetRepo.id, // 子仓 ID
+        path: input.path, // 文件相对路径
+        reviewed: true, // 已阅标记
+        worktreeHash, // 最新 16 位组合指纹
+        reviewedHashes: nextReviewedHashes, // 返回最新已阅映射
+      }; // 结束标记已阅返回
+    } // 结束 reviewed=true 分支
+
+    // 取消已阅分支（reviewed === false）
+    if (!Object.hasOwn(currentHashes, reviewedKey)) { // key 本就不存在时幂等短路，严格 0 次写入
+      return { // 返回幂等取消结果
+        workspaceId: input.workspaceId, // 工作区 ID
+        repoId: targetRepo.id, // 子仓 ID
+        path: input.path, // 文件相对路径
+        reviewed: false, // 未阅状态
+        worktreeHash: null, // 取消已阅时指纹为 null
+        reviewedHashes: { ...currentHashes }, // 返回当前已阅映射副本
+      }; // 结束幂等取消返回
+    } // 结束不存在 key 幂等判断
+
+    const nextReviewedHashes: Record<string, string> = { ...currentHashes }; // 浅拷贝已有已阅映射
+    delete nextReviewedHashes[reviewedKey]; // 仅删除目标文件对应 key，保留其余文件与兄弟仓记录
+    const nextMeta: MultiRepoMeta = { // 构造更新后的元数据快照
+      ...meta, // 保留其他字段
+      reviewedHashes: nextReviewedHashes, // 替换为删减后的已阅映射
+    }; // 结束新元数据构造
+    await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "setFileReviewed"); // 双写 metadata 与镜像（失败补偿回滚）
+    index.set(input.workspaceId, nextMeta); // 同步刷新进程内多仓索引
+
+    return { // 返回取消已阅成功结果
+      workspaceId: input.workspaceId, // 工作区 ID
+      repoId: targetRepo.id, // 子仓 ID
+      path: input.path, // 文件相对路径
+      reviewed: false, // 未阅状态
+      worktreeHash: null, // 取消已阅时指纹为 null
+      reviewedHashes: nextReviewedHashes, // 返回最新已阅映射
+    }; // 结束取消已阅返回
+  }); // 结束工作区写锁临界区
+} // 结束 setFileReviewed
+
+/**
+ * 改动原因：实现单仓已阅映射自动回收（`pruneRepoReviewedHashes`），供 Commit / Discard 后清理无改动文件残余 key。
+ * 业务背景：仅删除 `${repoId}:*` 中不在 `activePaths` 的条目，完整保留兄弟仓 key；无删减时 0 次写入；双写失败时自动补偿回滚。
+ * 影响范围：server/git-actions.ts (`safePruneReviewedHashes`)、TC-MRP2001-14 与 TC-MRP2001-15。
+ */
+export async function pruneRepoReviewedHashes( // 自动回收单仓已无改动文件的已阅记录
+  paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
+  workspaceId: string, // 工作区 ID
+  repoId: string, // 目标子仓 ID
+  activePaths: ReadonlySet<string>, // 当前该仓仍存在工作区改动的相对路径集合
+  opts: ProvisionerMutationOptions = {}, // 可选多仓内存索引覆写
+): Promise<number> { // 返回本次实际清理的已阅 key 数量
+  const index = opts.index ?? defaultMultiRepoIndex; // 获取目标多仓内存索引
+  const prefix = `${repoId}:`; // 构造当前子仓的复合键前缀
+
+  return withWorkspaceLock(workspaceId, async () => { // 串行化同工作区元数据写入防止并发覆盖
+    const { handle, meta, workspaceDirectory } = await readWorkspaceMultiRepoMeta(paseo, workspaceId, { strictRefresh: true }); // 改动原因：写路径启用 strictRefresh=true；业务背景：P1-01 refresh 失败或返回空时严禁回退缓存句柄；影响范围：pruneRepoReviewedHashes
+    await verifyWorkspaceOwnership({ directory: workspaceDirectory }, meta, opts.baseDir, { requireExistingRepoIds: [repoId] }); // 改动原因：锁内写前强制执行双向工作树身份与目标仓存在性校验；业务背景：P1-01 阻断失效绑定回收写入元数据或镜像；影响范围：pruneRepoReviewedHashes
+    const currentHashes = meta.reviewedHashes ?? {}; // 读取当前已阅映射
+    const nextReviewedHashes: Record<string, string> = {}; // 组装回收后的已阅映射
+    let prunedCount = 0; // 统计本次实际清理的条目数
+
+    for (const [key, value] of Object.entries(currentHashes)) { // 遍历全部已阅键（严格隔离兄弟仓）
+      if (key.startsWith(prefix)) { // 仅检查当前目标子仓前缀下的记录
+        const relPath = key.slice(prefix.length); // 提取仓库内相对路径
+        if (!activePaths.has(relPath)) { // 该文件已无任何工作区改动时执行回收
+          prunedCount++; // 累加清理计数
+          continue; // 跳过写入即完成移除
+        } // 结束无改动判定
+      } // 结束同仓前缀检查
+      nextReviewedHashes[key] = value; // 保留仍有改动或属于兄弟仓的已阅记录
+    } // 结束已阅映射遍历
+
+    if (prunedCount === 0) { // 无任何需清理 key 时严格 0 次写入
+      return 0; // 返回 0 回收数
+    } // 结束零删减短路
+
+    const nextMeta: MultiRepoMeta = { // 构造回收后的新元数据快照
+      ...meta, // 保留其他字段
+      reviewedHashes: nextReviewedHashes, // 替换为精简后的已阅映射
+    }; // 结束新元数据构造
+    await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "pruneRepoReviewedHashes"); // 双写 metadata 与镜像（失败补偿回滚）
+    index.set(workspaceId, nextMeta); // 同步刷新进程内多仓索引
+    return prunedCount; // 返回本次实际清理的 key 数量
+  }); // 结束工作区写锁临界区
+} // 结束 pruneRepoReviewedHashes

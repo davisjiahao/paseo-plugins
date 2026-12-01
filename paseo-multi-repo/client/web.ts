@@ -52,21 +52,24 @@ export function readLocalJson<T>(key: string, fallback: T): T {
 }
 
 /**
- * 在 Web 端安全写入 localStorage JSON；非 Web 端或无痕/配额受限场景静默降级无操作。
+ * 在 Web 端安全写入 localStorage JSON；向后兼容返回 boolean 标识是否成功持久化（CONTRACT-MRP2001-06）：
+ * 非 Web 端返回 `true`（无 Web 配额限制）；Web 端写入成功返回 `true`，缺失存储或捕获配额/隐私模式异常时返回 `false`。
  */
-export function writeLocalJson(key: string, value: unknown): void {
-  if (Platform.OS !== "web") {
-    return;
-  }
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return;
-    }
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // 忽略浏览器隐私模式或配额溢出错误，保持内存态可用
-  }
-}
+export function writeLocalJson(key: string, value: unknown): boolean { // 改动原因：向后兼容返回持久化结果布尔值；业务背景：TC-MRP2001-22 配额溢出降级透出；影响范围：client/web.ts 与 ui-store.ts
+  if (Platform.OS !== "web") { // 非 Web 端无浏览器 localStorage
+    return true; // 按 03 §4.8 语义返回 true，防止非 Web 端误触发配额降级横幅
+  } // 结束非 Web 平台判断
+  try { // 尝试序列化并写入浏览器 localStorage
+    if (typeof window === "undefined" || !window.localStorage) { // Web 端缺少可用 localStorage 实例
+      return false; // 无法落盘时返回 false，由上层置位 storageDegraded
+    } // 结束可用性检查
+    window.localStorage.setItem(key, JSON.stringify(value)); // 写入序列化后的 JSON 快照
+    return true; // 写入成功返回 true，供 ui-store 自动清零 storageDegraded
+  } catch { // 捕获 QuotaExceededError 或浏览器隐私模式禁用存储异常
+    // 忽略浏览器隐私模式或配额溢出错误，保持内存态可用并返回 false 通知上层降级
+    return false; // 绝不向外抛出未捕获异常
+  } // 结束异常捕获
+} // 结束 writeLocalJson
 
 /**
  * 在 Web 端订阅跨标签页 `storage` 变更事件；非 Web 端返回空清理函数。

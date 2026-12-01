@@ -1426,6 +1426,33 @@ export function buildRepoSessionCreateOptions({
 }
 
 /**
+ * MRP2-001：构造多仓工作区聚合根（Lead）会话新建入参（03 §4.8 / CONTRACT-MRP2001-06）。
+ * 原因：严格区分聚合 Lead 与子仓 Worker，仅透传 `config` 与 `title`，绝不写入 `multiRepoRole: "service-worker"` 或任何子仓 `metadata`/`labels`。
+ * 业务背景：Fix comments 弹窗允许显式新建聚合 Lead 会话，防止 Lead 被错误归入子仓并丧失多仓总控权限。
+ * 影响范围：`client/changes/review-comments-model.ts`、`FixCommentsModal.tsx` 与 `TC-MRP2001-24`。
+ */
+export function buildWorkspaceRootSessionCreateOptions({ // 导出聚合 Lead 会话根构造器
+  providerModel, // 已解析的 "provider/model" 标识
+  title, // 可选自定义标题
+  workspaceName, // 可选工作区展示名用于生成默认标题
+}: {
+  readonly providerModel: string; // 目标模型配置
+  readonly title?: string; // 可选标题
+  readonly workspaceName?: string; // 可选工作区名称
+}) {
+  const cleanTitle = title?.trim(); // 去除标题首尾空白
+  const cleanWorkspaceName = workspaceName?.trim(); // 去除工作区名首尾空白
+  const resolvedTitle =
+    cleanTitle || (cleanWorkspaceName ? `${cleanWorkspaceName} 聚合会话` : "多仓聚合会话"); // 生成不带子仓前缀的 Lead 标题
+  return { // 严格仅返回 config 与 title，不含任何子仓 metadata/labels/cwd/workspaceId
+    config: { // Paseo 0.18.1 Agent 配置对象
+      provider: providerModel, // 传入 provider/model
+    }, // 结束 config
+    title: resolvedTitle, // 返回规范化聚合会话标题
+  }; // 结束返回
+} // 结束 buildWorkspaceRootSessionCreateOptions
+
+/**
  * Provider 模型条目最小结构（兼容 `@getpaseo/protocol` 与单测 mock）。
  * 原因：将解析逻辑从 UI 组件抽离为纯异步函数，便于单测覆盖并减少运行时耦合。
  * 业务背景：新建子仓/工作区会话前需解析合法 `"provider/model"` 字符串。

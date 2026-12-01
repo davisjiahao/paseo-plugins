@@ -1,4 +1,5 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process"; // 改动原因：统一改用 spawn 驱动受控 Git 子进程；业务背景：P1-05/P1-06 需要所有执行器一致支持 SIGTERM->SIGKILL 升级并待进程退出后再释锁；影响范围：runGitBounded / runGitRaw / runGit / runGitWithStdin
+import fsSync from "node:fs"; // 改动原因：引入同步 fs.realpathSync；业务背景：withRepoLock 需在入队前同步归一化仓根路径以保证并发调用严格 FIFO 且消除软链差异；影响范围：withRepoLock
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -28,20 +29,130 @@ export interface RunGitBoundedOptions {
 
 export interface RunGitBoundedResult {
   stdout: string;
+  stdoutBuffer: Buffer; // 改动原因：暴露未解码原始 stdout Buffer；业务背景：Hunk 级写操作与 getFileDiff 需基于原始字节计算同源 diffHash 并保真 CRLF；影响范围：runGitBounded / git-engine / git-actions
   stdoutBytes: number;
   truncatedByBytes: boolean;
   hasNullByte: boolean;
 }
 
+/**
+ * 改动原因：新增统一 Git 错误脱敏工具函数（Phase 2 安全基线）。
+ * 业务背景：阻断 Git stderr/异常中的 URL user:pass、token-only URL 与 HTTP Authorization 头向 RPC/UI/日志泄漏。
+ * 影响范围：runGit、runGitBounded、runGitWithStdin、git-actions 与 provisioner 错误出口。
+ */
+export function sanitizeGitErrorMessage(raw: string): string { // 统一遮盖 Git 错误文本中的敏感凭据并保留可读原因
+  if (!raw) return ""; // 空串直接返回避免无意义正则开销
+  return raw // 依次执行 URL 凭据与 HTTP 认证头整值脱敏
+    .replace(/:\/\/[^/\s:@]+(?::[^/\s@]+)?@/g, "://***@") // 将 URL 内嵌 user:pass@ 与 token-only@ 统一替换为 ://***@
+    .replace(/Authorization\s*:\s*[^\r\n]+/gi, "Authorization: [REDACTED]"); // 将任意大小写 Authorization 头整值替换为 [REDACTED]
+} // 结束 sanitizeGitErrorMessage
+
+const repoLocks = new Map<string, Promise<void>>(); // 改动原因：维护按规范仓根索引的进程内串行互斥锁队列；业务背景：串行化同仓 Git 写操作防止内部 .git/index.lock 竞态；影响范围：withRepoLock
+
+/**
+ * 改动原因：同步归一化仓库根目录路径作为锁键。
+ * 业务背景：消除 macOS /var -> /private/var 等软链偏差，且同步求键保证并发调用严格按 FIFO 排队。
+ * 影响范围：withRepoLock。
+ */
+function normalizeRepoLockKey(repoRoot: string): string { // 解析仓库根目录物理路径作为唯一锁键
+  const resolved = path.resolve(repoRoot); // 先转为标准绝对路径
+  try { // 优先通过 realpathSync 归一化物理路径
+    return fsSync.realpathSync(resolved); // 返回真实物理路径
+  } catch { // 目录尚不存在或不可访问时安全回退绝对路径
+    return resolved; // 回退规范绝对路径
+  } // 结束物理路径解析
+} // 结束 normalizeRepoLockKey
+
+/**
+ * 改动原因：新增按 `repoRoot` 归一化串行化的异步互斥锁（DEC-MRP2001-03）。
+ * 业务背景：保证同仓并发 Git 写操作互不重叠、跨仓互不阻塞，且异常/超时后必定释锁不卡死队列。
+ * 影响范围：server/git-actions.ts 全部 8 类写操作与跨仓批量提交。
+ */
+export async function withRepoLock<T>( // 仓级异步串行锁入口
+  repoRoot: string, // 目标仓库根目录（允许传入符号链接路径）
+  fn: () => Promise<T>, // 临界区内待执行的异步任务
+): Promise<T> { // 原样透传任务返回值或异常
+  const key = normalizeRepoLockKey(repoRoot); // 同步归一化锁键确保并发排队严格 FIFO
+  const prev = repoLocks.get(key) ?? Promise.resolve(); // 读取当前队尾 Promise
+  let release!: () => void; // 声明本轮释放信号函数
+  const gate = new Promise<void>((resolve) => { // 构造本轮独占门闩
+    release = resolve; // 绑定释放回调
+  }); // 结束门闩构造
+  const tail = prev.then( // 将本轮门闩串联到队尾
+    () => gate, // 前序成功时进入本轮门闩
+    () => gate, // 前序失败时依然按序推进本轮门闩
+  ); // 结束队尾串联
+  repoLocks.set(key, tail); // 立即登记为最新队尾
+
+  await prev.catch(() => {}); // 等待前序持锁任务彻底释放
+  try { // 进入临界区执行受保护任务
+    return await fn(); // 执行目标异步操作并返回结果
+  } finally { // 无论成功、抛错或超时均确保释放锁与清理空键
+    release(); // 放行下一个排队任务
+    if (repoLocks.get(key) === tail) { // 仅当自身仍为队尾时清理 Map 防止内存泄漏
+      repoLocks.delete(key); // 移除空闲锁条目
+    } // 结束尾节点清理检查
+  } // 结束临界区保护
+} // 结束 withRepoLock
+
+export interface RunGitRawResult { // 改动原因：导出原始退出码 Git 探测结果接口（P1-06）；业务背景：供 upstream 与 git config 探测严格区分正常缺项与超时/故障；影响范围：runGitRaw / server/git-actions.ts
+  code: number | null; // 子进程退出码（被信号终止或启动失败时为 null）
+  signal: NodeJS.Signals | null; // 终止信号名（正常退出时为 null）
+  stdout: string; // UTF-8 解码后的 stdout 输出
+  stderr: string; // UTF-8 解码后的 stderr 输出
+  killed: boolean; // 是否由本执行器因超时或超缓冲主动终止
+  timedOut: boolean; // 是否由超时触发终止（用于精确归类 GIT_TIMEOUT）
+  errorMessage?: string; // 仅在超时、超缓冲、启动失败或外部信号终止时提供的脱敏错误说明
+} // 结束 RunGitRawResult 定义
+
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024;
 const DEFAULT_BOUNDED_BYTES = 512 * 1024;
 const MAX_BOUNDED_STDERR_BYTES = 64 * 1024;
+const DEFAULT_KILL_ESCALATION_DELAY_MS = 200; // 改动原因：定义 SIGTERM 到首次 SIGKILL 升级的默认等待窗口（P1-05）；业务背景：忽略 SIGTERM 的挂起子进程需在 200ms 后被升级强杀；影响范围：runGitBounded / runGitRaw / runGitWithStdin
+const DEFAULT_KILL_RETRY_INTERVAL_MS = 5_000; // 改动原因：定义未收到进程退出确认前周期性重发 SIGKILL 的默认间隔（P1-05 / P2-01）；业务背景：严禁定时器在进程未确认退出前提前 settle 释锁，改为每 5s 重试强杀并记录超时诊断直至 exit/close；影响范围：runGitBounded / runGitRaw / runGitWithStdin
+
+interface GitExecTestHooks { // 改动原因：定义测试专用执行器钩子接口（P1-05 / P1-06）；业务背景：允许单测注入受控子进程事件与短定时窗口以确定性验证超过 5.2s 未退出前仓锁持续阻塞；影响范围：configureGitExecForTest
+  spawnFn: typeof spawn | null; // 可覆写的子进程派生函数（null 表示直接走原生 spawn("git", [...args])）
+  killEscalationDelayMs: number; // 可覆写的 SIGTERM -> SIGKILL 升级间隔（默认 200ms）
+  killRetryIntervalMs: number; // 可覆写的周期重发 SIGKILL 间隔（默认 5000ms）
+} // 结束 GitExecTestHooks 接口
+
+const activeGitExecHooks: GitExecTestHooks = { // 运行期生效的底层执行参数（默认保持生产常量）
+  spawnFn: null, // 默认为 null，生产路径直接调用原生 spawn("git", [...args])
+  killEscalationDelayMs: DEFAULT_KILL_ESCALATION_DELAY_MS, // 默认 200ms 升级窗口
+  killRetryIntervalMs: DEFAULT_KILL_RETRY_INTERVAL_MS, // 默认 5000ms 周期重发窗口
+}; // 结束默认钩子初始化
 
 /**
- * S7: 有界流式 Git CLI 执行器：
- * 使用 `spawn` 流式收集 stdout，一旦达到 `maxBytes`（默认 512KB）立即停止读取并终止子进程，
- * 返回 `{ stdout, stdoutBytes, truncatedByBytes: true, hasNullByte }`，避免单行超大 diff 或历史大 blob 触发 32MB 通用异常。
+ * 改动原因：导出仅限测试使用的执行器配置钩子 `configureGitExecForTest`（P1-05 / P1-06）。
+ * 业务背景：支持在不修改公共执行函数签名的前提下注入受控 ChildProcess 事件与短重试周期，验证超过 5.2s 未退出前绝不提前 settle 释锁，不传参调用恢复生产默认值。
+ * 影响范围：仅 tests/git-actions.test.ts。
+ */
+export function configureGitExecForTest( // 覆写或恢复测试用 spawn 与终止重试定时间隔
+  overrides?: Partial<GitExecTestHooks>, // 传入局部覆写项；省略或传 undefined 恢复全部默认值
+): void { // 原地刷新活动钩子
+  activeGitExecHooks.spawnFn = overrides?.spawnFn ?? null; // 恢复或覆写 spawn 实现
+  activeGitExecHooks.killEscalationDelayMs = overrides?.killEscalationDelayMs ?? DEFAULT_KILL_ESCALATION_DELAY_MS; // 恢复或覆写升级间隔
+  activeGitExecHooks.killRetryIntervalMs = overrides?.killRetryIntervalMs ?? DEFAULT_KILL_RETRY_INTERVAL_MS; // 恢复或覆写周期重发间隔
+} // 结束 configureGitExecForTest
+
+function spawnGitProcess( // 统一派生受控 git 子进程：生产直接调用原生 spawn("git", [...args])，仅测试显式注入时走钩子
+  args: readonly string[], // 独立 argv 参数数组（无 shell 拼接）
+  options: Parameters<typeof spawn>[2], // spawn 选项对象
+) { // 返回 ChildProcess 实例
+  if (activeGitExecHooks.spawnFn) { // 仅测试显式注入钩子时委托测试桩
+    return activeGitExecHooks.spawnFn("git", [...args], options); // 调用测试受控子进程工厂
+  } // 结束测试分支
+  return spawn("git", [...args], options); // 生产路径直调原生无 shell spawn("git", [...args])
+} // 结束 spawnGitProcess
+
+/**
+ * 改动原因：集中加固 `runGitBounded` 的终止与收口时序（P1-05 / P2-01）。
+ * 业务背景：严格区分 `terminationRequested`（已请求终止）与 `settled`（子进程已确认退出或未 spawn 启动失败）：
+ * 超时或达到 `maxBytes` 截断上限时先销毁管道、发送 `SIGTERM`，并在 200ms 后升级 `SIGKILL`、之后每 5000ms 周期重发 `SIGKILL` 并输出脱敏超时诊断；
+ * 绝不在任何定时器中提前 settle；仅在收到 `exit`/`close` 确认子进程已退出（或未 spawn 成功触发 `error`）后才清理全部定时器并 settle 返回。
+ * 影响范围：server/git-engine.ts (`getFileDiff`) 与 server/git-actions.ts (`executeHunkAction`)。
  */
 export function runGitBounded(
   cwd: string,
@@ -53,7 +164,7 @@ export function runGitBounded(
   const allowExit = opts.allowExit ?? [];
 
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...args], {
+    const child = spawnGitProcess(args, { // 经统一入口派生受控无 shell git 子进程
       cwd,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -66,52 +177,124 @@ export function runGitBounded(
     let stderrBytes = 0;
     let truncatedByBytes = false;
     let hasNullByte = false;
-    let timedOut = false;
+    let spawned = typeof child.pid === "number" && child.pid > 0; // 改动原因：区分未 spawn 成功与已启动子进程（P1-05）；业务背景：仅未启动成功时允许 error 立即 settle，已启动进程必须等 exit/close；影响范围：runGitBounded
+    let terminationRequested = false; // 区分已发起终止与已确认退出（P1-05）
+    let pendingTerminationError: string | null = null; // 暂存超时终止待抛出文案直到子进程退出
     let settled = false;
     let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+    let killRetryTimer: ReturnType<typeof setInterval> | null = null; // 改动原因：将 5.2s 提前 settle 兜底改为周期重发 SIGKILL（P1-05 / P2-01）；业务背景：未确认进程退出前严禁 settle 释放仓锁；影响范围：runGitBounded
+    let loggedKillRetryWarning = false; // 避免周期重发时重复刷屏告警
+    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`;
 
-    const cleanupTimers = (): void => {
+    child.once("spawn", () => { // 监听 spawn 事件确保异步场景准确标记已启动子进程
+      spawned = true; // 确认子进程已真实派生
+    }); // 结束 spawn 监听
+
+    const cleanupTimers = (): void => { // 仅在 Promise 真正 settle 时统一清理全部定时器，严禁在 requestTermination 中提前调用
       clearTimeout(timeoutTimer);
       if (killEscalationTimer) {
         clearTimeout(killEscalationTimer);
         killEscalationTimer = null;
       }
+      if (killRetryTimer) { // 改动原因：收口时回收周期性 SIGKILL 重发定时器；业务背景：P1-05 完整定时器生命周期管理；影响范围：runGitBounded
+        clearInterval(killRetryTimer); // 停止周期重发
+        killRetryTimer = null; // 置空引用
+      } // 结束周期定时器清理
     };
 
-    const terminateChild = (): void => {
+    const settleResolve = (result: RunGitBoundedResult): void => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      resolve(result);
+    };
+
+    const settleReject = (message: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      reject(new Error(sanitizeGitErrorMessage(message)));
+    };
+
+    const settleAfterTermination = (): void => { // 仅在确认子进程已退出后调用的终止态收口逻辑（P1-05）
+      if (pendingTerminationError !== null) {
+        settleReject(pendingTerminationError);
+        return;
+      }
+      const stdoutBuffer = Buffer.concat(stdoutChunks);
+      settleResolve({
+        stdout: stdoutBuffer.toString("utf8"),
+        stdoutBuffer,
+        stdoutBytes,
+        truncatedByBytes: true,
+        hasNullByte,
+      });
+    };
+
+    const requestTermination = (errorMessage?: string): void => { // 改动原因：彻底禁止定时器提前 settle（P1-05 / P2-01）；业务背景：SIGTERM -> 200ms SIGKILL -> 每 5000ms 周期重发 SIGKILL，直至收到 exit/close 确认子进程退出才收口；影响范围：runGitBounded
+      if (settled || terminationRequested) return;
+      terminationRequested = true;
+      clearTimeout(timeoutTimer);
+      if (errorMessage) {
+        pendingTerminationError = errorMessage;
+      }
       try {
         child.stdout?.destroy();
         child.stderr?.destroy();
       } catch {
         // 忽略销毁流异常
       }
+      if (child.exitCode !== null || child.signalCode !== null) { // 子进程若已在发信号前退出则直接收口
+        settleAfterTermination();
+        return;
+      }
       try {
         child.kill("SIGTERM");
       } catch {
         // 忽略已退出进程异常
       }
-      killEscalationTimer = setTimeout(() => {
+      killEscalationTimer = setTimeout(() => { // 200ms 后进程仍未退出则升级 SIGKILL 并启动周期重发（绝不提前 settle）
+        if (settled) return; // 已收口直接返回
+        if (child.exitCode !== null || child.signalCode !== null) { // 定时触发瞬间若已确认退出则收口
+          settleAfterTermination(); // 安全收口
+          return; // 结束分支
+        } // 结束已退出检查
         try {
-          child.kill("SIGKILL");
+          child.kill("SIGKILL"); // 首次升级强杀
         } catch {
-          // ignore
+          // 忽略已退出进程异常
         }
-      }, 200);
+        killRetryTimer = setInterval(() => { // 改动原因：每 5000ms 周期重发 SIGKILL 直至确认退出（P1-05）；业务背景：杜绝子进程未退出即释锁导致并发污染；影响范围：runGitBounded
+          if (settled) return; // 已收口忽略
+          if (child.exitCode !== null || child.signalCode !== null) { // 仅当确认退出状态已落位才允许收口
+            settleAfterTermination(); // 确认退出后收口
+            return; // 结束分支
+          } // 结束退出状态检查
+          if (!loggedKillRetryWarning) { // 首次周期重发输出脱敏超时诊断
+            loggedKillRetryWarning = true; // 仅记一次防刷屏
+            console.warn(
+              sanitizeGitErrorMessage(
+                `[paseo-multi-repo] [${cmdPreview}] SIGKILL 后子进程仍未确认退出，持续重发 SIGKILL 并保持等待 (cwd=${cwd})`,
+              ),
+            ); // 输出脱敏诊断告警
+          } // 结束首次告警
+          try { // 周期性重发 SIGKILL
+            child.kill("SIGKILL"); // 重发强杀信号
+          } catch { // 忽略进程已退出异常
+            // ignore
+          } // 结束重发
+        }, activeGitExecHooks.killRetryIntervalMs); // 绑定 5000ms 默认周期重试间隔
+        killRetryTimer.unref?.(); // 不阻塞 Node 主进程自然退出
+      }, activeGitExecHooks.killEscalationDelayMs); // 绑定 200ms 默认升级窗口
       killEscalationTimer.unref?.();
     };
 
-    const timeoutTimer = setTimeout(() => {
-      if (settled || truncatedByBytes) return;
-      timedOut = true;
-      terminateChild();
-      settled = true;
-      cleanupTimers();
-      const cmdPreview = `git ${args.slice(0, 4).join(" ")}`;
-      reject(new Error(`[${cmdPreview}] 执行超时 (${timeoutMs}ms, cwd=${cwd})`));
+    const timeoutTimer = setTimeout(() => { // 改动原因：超时仅请求终止而不立即 reject（P1-05）；业务背景：防止子进程未死即释放上层资源或锁；影响范围：runGitBounded
+      requestTermination(`[${cmdPreview}] 执行超时 (${timeoutMs}ms, cwd=${cwd})`); // 发起 SIGTERM->SIGKILL 回收并在退出后拒绝
     }, timeoutMs);
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (truncatedByBytes || settled) return;
+      if (truncatedByBytes || terminationRequested || settled) return; // 改动原因：终止等待态下忽略残余分片；业务背景：保证截断切片精确不超过 maxBytes；影响范围：runGitBounded
       if (!hasNullByte && chunk.includes(0)) {
         hasNullByte = true;
       }
@@ -123,7 +306,7 @@ export function runGitBounded(
           stdoutBytes += remaining;
         }
         truncatedByBytes = true;
-        terminateChild();
+        requestTermination(); // 改动原因：超限后发起受控终止并等待进程退出再返回；业务背景：P1-05 回收未退出的 git diff 子进程；影响范围：runGitBounded
         return;
       }
 
@@ -132,31 +315,45 @@ export function runGitBounded(
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBytes >= MAX_BOUNDED_STDERR_BYTES) return;
+      if (terminationRequested || settled || stderrBytes >= MAX_BOUNDED_STDERR_BYTES) return; // 改动原因：终止等待态下停止收集 stderr；业务背景：避免已销毁流继续分配内存；影响范围：runGitBounded
       const remaining = MAX_BOUNDED_STDERR_BYTES - stderrBytes;
       const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
       stderrChunks.push(slice);
       stderrBytes += slice.length;
     });
 
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      cleanupTimers();
-      const cmdPreview = `git ${args.slice(0, 4).join(" ")}`;
-      reject(new Error(`[${cmdPreview}] 执行失败 (cwd=${cwd}): ${err.message}`));
+    child.on("error", (err) => { // 改动原因：明确区分未 spawn 成功与已启动子进程的 error 事件（P1-05）；业务背景：未启动成功无存活进程可立即收口，已启动子进程出错不得在未退出前提前 settle；影响范围：runGitBounded
+      const errMsg = `[${cmdPreview}] 执行失败 (cwd=${cwd}): ${err.message}`; // 构造待脱敏错误文案
+      if (!spawned || child.exitCode !== null || child.signalCode !== null) { // 确认无存活子进程时立即收口
+        settleReject(errMsg); // 立即清理定时器并拒绝
+        return; // 结束未启动分支
+      } // 结束存活状态判定
+      if (!terminationRequested) { // 已启动子进程触发 error 时发起受控终止并等待 exit/close 再收口
+        requestTermination(errMsg); // 转入 SIGTERM -> SIGKILL 终止等待流程
+      } else if (pendingTerminationError === null) { // 若此前为截断终止且尚无错误文案则记录错误
+        pendingTerminationError = errMsg; // 保存错误待退出后上抛
+      } // 结束已启动进程 error 处理
     });
+
+    child.on("exit", () => { // 改动原因：监听 exit 在终止态立即收口（P1-05）；业务背景：确认子进程本身已退出即释锁，防止孤儿孙进程占用管道拖延 close；影响范围：runGitBounded
+      if (terminationRequested) { // 正常退出仍留待 close 确保 stdout/stderr 刷新完毕，仅终止态在 exit 立即收口
+        settleAfterTermination(); // 确认进程退出后清理定时器并 settle
+      } // 结束终止态判断
+    }); // 结束 exit 监听
 
     child.on("close", (code) => {
       if (settled) return;
-      settled = true;
-      cleanupTimers();
-      if (timedOut) return;
+      if (terminationRequested) { // 改动原因：兜底处理 close 先于或替代 exit 到达的终止态；业务背景：P1-05 保证终止结果必定落地；影响范围：runGitBounded
+        settleAfterTermination(); // 收口终止态结果
+        return; // 结束终止分支
+      } // 结束终止态兜底
 
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stdoutBuffer = Buffer.concat(stdoutChunks); // 改动原因：保留合并后的原始 stdout Buffer；业务背景：供 getFileDiff 与 Hunk 写操作计算原始字节同源 diffHash；影响范围：runGitBounded
+      const stdout = stdoutBuffer.toString("utf8"); // 将原始 Buffer 解码为 UTF-8 字符串兼容既有调用方
       if (truncatedByBytes || code === 0 || (code !== null && allowExit.includes(code))) {
-        resolve({
+        settleResolve({ // 改动原因：复用统一成功收口函数；业务背景：确保收口与清理定时器原子一致；影响范围：runGitBounded
           stdout,
+          stdoutBuffer, // 返回原始字节 Buffer 供上层字节级切分与哈希
           stdoutBytes,
           truncatedByBytes,
           hasNullByte,
@@ -165,52 +362,430 @@ export function runGitBounded(
       }
 
       const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
-      const cmdPreview = `git ${args.slice(0, 4).join(" ")}`;
-      reject(
-        new Error(
-          `[${cmdPreview}] 执行失败 (cwd=${cwd}, code=${String(code)}): ${stderrText || "git exit non-zero"}`,
-        ),
-      );
+      settleReject(`[${cmdPreview}] 执行失败 (cwd=${cwd}, code=${String(code)}): ${stderrText || "git exit non-zero"}`); // 改动原因：复用统一脱敏拒绝入口；业务背景：满足全出口零凭据泄漏；影响范围：runGitBounded
     });
   });
 }
 
 /**
- * 统一 Git CLI 执行器：
- * 复用 git-tree 的安全参数约定（execFile 防 shell 注入、15s 超时、32MB 缓冲、windowsHide），
- * 并在错误时附带明确的子命令上下文便于排查。
+ * 改动原因：新增原始退出码 Git 探测执行器 `runGitRaw`（P1-06 + P1-05 / P2-01）。
+ * 业务背景：向调用方暴露完整 `{ code, signal, stdout, stderr, killed, timedOut, errorMessage }`，
+ * 以便精确区分正常缺项（如 `git config --get` 退出码 1 且无 stderr、或 `rev-parse @{u}` 无 upstream）与超时/配置损坏/执行故障；
+ * 终止与释锁协议与 `runGitBounded`/`runGitWithStdin` 完全一致：`SIGTERM` -> 200ms `SIGKILL` -> 每 5000ms 周期重发 `SIGKILL` 并记录诊断，
+ * 严禁任何定时器在确认进程退出前提前 settle；仅在收到 `exit`/`close`（或未 spawn 启动失败触发 `error`）后才清理定时器并 resolve。
+ * 影响范围：runGit、server/git-actions.ts (`probeUpstreamRef` / `readOptionalGitConfig` / `resolveExplicitPushTarget`)。
  */
-export function runGit(cwd: string, args: readonly string[], opts: RunGitOptions = {}): Promise<string> {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const maxBuffer = opts.maxBuffer ?? DEFAULT_MAX_BUFFER;
-  const allowExit = opts.allowExit ?? [];
+export function runGitRaw( // 导出原始退出码 Git 执行器（永不 reject，统一返回结构化状态）
+  cwd: string, // Git 工作目录
+  args: readonly string[], // Git 参数数组
+  opts: RunGitOptions = {}, // 可选超时、缓冲上限与环境变量
+): Promise<RunGitRawResult> { // 返回包含原始退出码与终止标志的完整结果
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS; // 默认 15s 超时
+  const maxBuffer = opts.maxBuffer ?? DEFAULT_MAX_BUFFER; // 默认 32MB 输出上限
+
+  return new Promise((resolve) => { // 封装 spawn 生命周期与确认退出后收口
+    const child = spawnGitProcess(args, { // 经统一入口直接拉起 git 二进制杜绝 shell 注入
+      cwd, // 绑定工作目录
+      windowsHide: true, // Windows 隐藏控制台窗口
+      stdio: ["ignore", "pipe", "pipe"], // 关闭 stdin 防止非交互探测误阻塞
+      ...(opts.env ? { env: opts.env } : {}), // 透传隔离环境变量
+    }); // 结束 spawn
+
+    const stdoutChunks: Buffer[] = []; // 收集 stdout 分片
+    const stderrChunks: Buffer[] = []; // 收集 stderr 分片
+    let stdoutBytes = 0; // 已收集 stdout 字节数
+    let stderrBytes = 0; // 已收集 stderr 字节数
+    let spawned = typeof child.pid === "number" && child.pid > 0; // 改动原因：区分未 spawn 成功与已启动子进程（P1-05）；业务背景：防止已启动子进程收到 error 时未等退出即 settle；影响范围：runGitRaw
+    let terminationRequested = false; // 标记是否已发起超时/超限终止
+    let timedOut = false; // 标记是否因超时触发终止
+    let pendingTerminationError: string | null = null; // 暂存超时/超限脱敏文案
+    let settled = false; // 幂等收口守卫
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null; // 200ms SIGKILL 升级定时器
+    let killRetryTimer: ReturnType<typeof setInterval> | null = null; // 改动原因：改 5.2s 提前 settle 为周期重发 SIGKILL（P1-05 / P2-01）；业务背景：子进程未确认退出前绝不提前释锁；影响范围：runGitRaw
+    let loggedKillRetryWarning = false; // 避免周期重发日志重复刷屏
+    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`; // 命令预览摘要
+
+    child.once("spawn", () => { // 确认子进程已真实派生
+      spawned = true; // 置位已启动标志
+    }); // 结束 spawn 监听
+
+    const cleanupTimers = (): void => { // 仅在真正 settle 时回收全部定时器
+      clearTimeout(timeoutTimer); // 清除主超时定时器
+      if (killEscalationTimer) { // 清理 SIGKILL 升级定时器
+        clearTimeout(killEscalationTimer); // 取消定时器
+        killEscalationTimer = null; // 置空引用
+      } // 结束升级定时器检查
+      if (killRetryTimer) { // 清理周期重发 SIGKILL 定时器
+        clearInterval(killRetryTimer); // 停止周期重发
+        killRetryTimer = null; // 置空引用
+      } // 结束周期定时器检查
+    }; // 结束 cleanupTimers
+
+    const settle = (result: RunGitRawResult): void => { // 统一幂等收口入口
+      if (settled) return; // 防止重复 resolve
+      settled = true; // 锁定最终态
+      cleanupTimers(); // 回收全部定时器
+      resolve(result); // 返回原始执行结果
+    }; // 结束 settle
+
+    const settleAfterTermination = (code: number | null, signal: NodeJS.Signals | null): void => { // 终止态确认进程退出后的收口函数
+      settle({ // 汇总终止结果并脱敏错误说明
+        code, // 记录退出码
+        signal, // 记录终止信号
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"), // 返回已采集 stdout
+        stderr: Buffer.concat(stderrChunks).toString("utf8"), // 返回已采集 stderr
+        killed: true, // 明确标示进程系主动终止
+        timedOut, // 传递是否由超时触发
+        errorMessage: sanitizeGitErrorMessage( // 统一凭据脱敏
+          pendingTerminationError ?? `[${cmdPreview}] 子进程被主动终止 (cwd=${cwd})`, // 兜底错误文案
+        ), // 结束脱敏
+      }); // 结束 settle 调用
+    }; // 结束 settleAfterTermination
+
+    const requestTermination = (errorMessage: string, isTimeout: boolean): void => { // 改动原因：彻底禁止 5.2s 定时器无条件 settle（P1-05 / P2-01）；业务背景：SIGTERM -> 200ms SIGKILL -> 每 5000ms 重发 SIGKILL 直至收到 exit/close 才 settle；影响范围：runGitRaw
+      if (settled || terminationRequested) return; // 幂等防重入
+      terminationRequested = true; // 标记进入终止等待态
+      timedOut = isTimeout; // 记录是否超时
+      pendingTerminationError = errorMessage; // 暂存错误说明
+      clearTimeout(timeoutTimer); // 仅停止主超时定时器，保留升级与周期重发定时器
+      try { // 立即关闭管道解除子进程写阻塞
+        child.stdout?.destroy(); // 销毁 stdout 流
+        child.stderr?.destroy(); // 销毁 stderr 流
+      } catch { // 忽略已销毁流异常
+        // 忽略销毁流异常
+      } // 结束流清理
+      if (child.exitCode !== null || child.signalCode !== null) { // 若子进程已退出则直接收口
+        settleAfterTermination(child.exitCode, child.signalCode); // 立即安全收口
+        return; // 结束早退
+      } // 结束已退出检查
+      try { // 先发优雅终止信号
+        child.kill("SIGTERM"); // 发送 SIGTERM
+      } catch { // 忽略进程已退出异常
+        // 忽略已退出进程异常
+      } // 结束 SIGTERM
+      killEscalationTimer = setTimeout(() => { // 200ms 后若未退出升级强杀并启动周期重试（绝不提前 settle）
+        if (settled) return; // 已收口直接返回
+        if (child.exitCode !== null || child.signalCode !== null) { // 已确认退出时立即收口
+          settleAfterTermination(child.exitCode, child.signalCode); // 安全收口
+          return; // 结束分支
+        } // 结束已退出检查
+        try { // 强制回收忽略 SIGTERM 的进程
+          child.kill("SIGKILL"); // 发送 SIGKILL
+        } catch { // 忽略进程已退出异常
+          // 忽略已退出进程异常
+        } // 结束 SIGKILL
+        killRetryTimer = setInterval(() => { // 改动原因：以周期性重发 SIGKILL 替代提前 settle（P1-05）；业务背景：未确认退出前保持持锁阻断同仓并发写；影响范围：runGitRaw
+          if (settled) return; // 已收口忽略
+          if (child.exitCode !== null || child.signalCode !== null) { // 仅当确认退出状态已落位才收口
+            settleAfterTermination(child.exitCode, child.signalCode); // 确认退出后收口
+            return; // 结束分支
+          } // 结束退出检查
+          if (!loggedKillRetryWarning) { // 首次周期重发输出脱敏超时诊断
+            loggedKillRetryWarning = true; // 避免重复告警
+            console.warn(
+              sanitizeGitErrorMessage(
+                `[paseo-multi-repo] [${cmdPreview}] SIGKILL 后子进程仍未确认退出，持续重发 SIGKILL 并保持等待 (cwd=${cwd})`,
+              ),
+            ); // 输出脱敏诊断告警
+          } // 结束首次告警
+          try { // 周期性重发 SIGKILL
+            child.kill("SIGKILL"); // 发送强杀信号
+          } catch { // 忽略已退出异常
+            // ignore
+          } // 结束重发
+        }, activeGitExecHooks.killRetryIntervalMs); // 绑定 5000ms 默认周期重试间隔
+        killRetryTimer.unref?.(); // 不阻塞主进程自然退出
+      }, activeGitExecHooks.killEscalationDelayMs); // 绑定 200ms 默认升级窗口
+      killEscalationTimer.unref?.(); // 不阻塞主进程退出
+    }; // 结束 requestTermination
+
+    const timeoutTimer = setTimeout(() => { // 超时看门狗：发起受控终止并等待进程退出
+      requestTermination(`[${cmdPreview}] 执行超时 (${timeoutMs}ms, cwd=${cwd})`, true); // 标记超时并触发回收
+    }, timeoutMs); // 绑定超时时长
+
+    child.stdout?.on("data", (chunk: Buffer) => { // 收集 stdout 并强制 maxBuffer 防护
+      if (settled || terminationRequested) return; // 终止或收口后丢弃尾包
+      stdoutBytes += chunk.length; // 累加字节数
+      if (stdoutBytes > maxBuffer) { // 超出上限立即发起受控终止
+        requestTermination(`[${cmdPreview}] stdout 超过最大缓冲限制 (${maxBuffer} bytes, cwd=${cwd})`, false); // 非超时超限终止
+        return; // 中断收集
+      } // 结束上限检查
+      stdoutChunks.push(chunk); // 保存有效分片
+    }); // 结束 stdout 监听
+
+    child.stderr?.on("data", (chunk: Buffer) => { // 收集 stderr 并强制 maxBuffer 防护
+      if (settled || terminationRequested) return; // 终止或收口后丢弃尾包
+      stderrBytes += chunk.length; // 累加字节数
+      if (stderrBytes > maxBuffer) { // 超出上限立即发起受控终止
+        requestTermination(`[${cmdPreview}] stderr 超过最大缓冲限制 (${maxBuffer} bytes, cwd=${cwd})`, false); // 非超时超限终止
+        return; // 中断收集
+      } // 结束上限检查
+      stderrChunks.push(chunk); // 保存有效分片
+    }); // 结束 stderr 监听
+
+    child.on("error", (err) => { // 改动原因：区分未 spawn 成功与已启动子进程的 error 事件（P1-05）；业务背景：仅未启动成功或已退出时立即收口，已启动进程出错须确认退出后再返回；影响范围：runGitRaw
+      const errMsg = `[${cmdPreview}] 执行失败 (cwd=${cwd}): ${err.message}`; // 构造错误说明
+      if (!spawned || child.exitCode !== null || child.signalCode !== null) { // 未 spawn 成功或进程已退出时直接收口
+        settle({ // 返回结构化启动故障
+          code: child.exitCode, // 保留已有退出码或 null
+          signal: child.signalCode, // 保留已有信号或 null
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"), // 保留已有 stdout
+          stderr: Buffer.concat(stderrChunks).toString("utf8"), // 保留已有 stderr
+          killed: terminationRequested, // 保留是否已请求终止
+          timedOut, // 保留是否超时
+          errorMessage: sanitizeGitErrorMessage(errMsg), // 脱敏启动错误
+        }); // 结束 settle
+        return; // 结束未启动分支
+      } // 结束存活检查
+      if (!terminationRequested) { // 已启动子进程触发 error 时发起受控终止并等待 exit/close
+        requestTermination(errMsg, false); // 转入受控终止等待退出
+      } else if (pendingTerminationError === null) { // 补记错误文案
+        pendingTerminationError = errMsg; // 保存待返回错误
+      } // 结束已启动进程 error 处理
+    }); // 结束 error 监听
+
+    child.on("exit", (code, signal) => { // 终止态下收到 exit 即确认子进程退出并立刻收口，防孙进程占管道卡 close
+      if (terminationRequested) { // 仅终止态在 exit 立即收口
+        settleAfterTermination(code, signal); // 清理定时器并返回终止结果
+      } // 结束终止态检查
+    }); // 结束 exit 监听
+
+    child.on("close", (code, signal) => { // 正常退出等待 close 确保 stdout/stderr 全部刷完后再返回
+      if (settled) return; // 已收口直接忽略
+      if (terminationRequested) { // 兜底处理未触发 exit 的终止态
+        settleAfterTermination(code, signal); // 收口终止结果
+        return; // 结束分支
+      } // 结束终止态兜底
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8"); // 合并完整 stdout
+      const stderr = Buffer.concat(stderrChunks).toString("utf8"); // 合并完整 stderr
+      const errorMessage = signal // 若被外部信号杀死则附带脱敏说明
+        ? sanitizeGitErrorMessage(`[${cmdPreview}] 执行被信号终止 (signal=${signal}, cwd=${cwd})`) // 外部信号终止说明
+        : undefined; // 正常退出码交由上层判定
+      settle({ // 返回完整原始状态
+        code, // 退出码
+        signal, // 终止信号
+        stdout, // 完整 stdout
+        stderr, // 完整 stderr
+        killed: false, // 非本执行器主动终止
+        timedOut: false, // 非超时
+        ...(errorMessage ? { errorMessage } : {}), // 按需附带信号终止错误
+      }); // 结束 settle
+    }); // 结束 close 监听
+  }); // 结束 Promise 封装
+} // 结束 runGitRaw
+
+/**
+ * 统一 Git CLI 执行器：
+ * 复用 `runGitRaw` 的安全参数与 `SIGTERM -> 200ms SIGKILL` 确认退出后再释锁协议（无 shell 注入、默认 15s 超时、32MB 缓冲、windowsHide），
+ * 并在错误时附带脱敏后的子命令上下文便于排查。
+ */
+export async function runGit(cwd: string, args: readonly string[], opts: RunGitOptions = {}): Promise<string> { // 改动原因：改由 runGitRaw 驱动（P1-05）；业务背景：让所有常规 Git 写命令同样具备 200ms SIGKILL 升级与退出后再释锁保证；影响范围：runGit 全部调用方
+  const allowExit = opts.allowExit ?? []; // 允许按正常结果返回的非零退出码列表
+  const res = await runGitRaw(cwd, args, opts); // 委托 runGitRaw 执行并等待子进程退出
+  if (!res.killed && !res.timedOut && !res.errorMessage && (res.code === 0 || (res.code !== null && allowExit.includes(res.code)))) { // 改动原因：三标志同时校验 fail-closed（P1-06）；业务背景：防止被终止或超时但退出码为 0 的截断结果被当作成功返回；影响范围：runGit
+    return res.stdout; // 返回标准输出
+  } // 结束成功分支
+  const cmdPreview = `git ${args.slice(0, 4).join(" ")}`; // 构造命令预览前缀
+  const stderrTrimmed = res.stderr.trim(); // 提取裁剪后的 stderr
+  const rawMessage = res.errorMessage // 若已有超时/超限/启动/信号错误则保留其结构化前缀
+    ? (stderrTrimmed && !res.errorMessage.includes(stderrTrimmed) ? `${res.errorMessage}: ${stderrTrimmed}` : res.errorMessage) // 按需追加非重复 stderr 详情
+    : `[${cmdPreview}] 执行失败 (cwd=${cwd}): ${stderrTrimmed || "git exit non-zero"}`; // 常规非零退出保持原格式
+  throw new Error(sanitizeGitErrorMessage(rawMessage)); // 统一脱敏后抛出异常
+} // 结束 runGit
+
+/**
+ * 改动原因：新增并加固支持原始 Buffer stdin 的受控 Git 子进程执行器（DEC-MRP2001-03 / P1-05 / P2-01）。
+ * 业务背景：支撑 Hunk `git apply` 原始字节补丁投递与 `git commit -F -` 多行/特殊字符提交说明传递。
+ * 终止与释锁协议（P1-05 / P2-01）：严格区分 `terminationRequested`（已请求终止）与 `settled`（子进程已确认退出并允许释放上层仓锁）：
+ * 超时或超 maxBuffer 仅先关闭管道、发送 `SIGTERM`，并在 200ms 后升级 `SIGKILL`、之后每 5000ms 周期重发 `SIGKILL` 并输出脱敏超时诊断；
+ * 严禁在任何定时器中提前 `cleanupTimers()` 或提前 `reject`；仅在监听到 `exit`/`close` 确认子进程已退出（或未 spawn 启动失败触发 `error`）后才清理全部定时器并 reject 释锁。
+ * 影响范围：server/git-actions.ts 与 TC-MRP2001-17/19 及 P1-05 回归单测。
+ */
+export function runGitWithStdin( // 以 stdin 管道执行 Git 子进程并在确认退出后才收口
+  cwd: string, // Git 工作目录
+  args: readonly string[], // Git 参数数组（spawn 直调无 shell 注入）
+  stdin: Buffer | string, // 原始字节或 UTF-8 文本 stdin 载荷
+  opts: RunGitOptions = {}, // 可选超时、允许退出码、缓冲上限与环境变量
+): Promise<string> { // 返回 UTF-8 stdout 文本
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS; // 默认 15s 超时预算
+  const maxBuffer = opts.maxBuffer ?? DEFAULT_MAX_BUFFER; // 默认 32MB 输出上限
+  const allowExit = opts.allowExit ?? []; // 允许按成功返回的额外退出码列表
+  const stdinBuf = Buffer.isBuffer(stdin) ? stdin : Buffer.from(stdin, "utf8"); // 归一化为原始 Buffer 保真字节
 
   return new Promise((resolve, reject) => {
-    execFile(
-      "git",
-      [...args],
-      {
-        cwd,
-        timeout: timeoutMs,
-        maxBuffer,
-        windowsHide: true,
-        ...(opts.env ? { env: opts.env } : {}),
-      },
-      (err, stdout, stderr) => {
-        if (!err) {
-          resolve(stdout);
-          return;
+    const child = spawnGitProcess(args, { // 经统一入口派生受控无 shell git 子进程
+      cwd,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(opts.env ? { env: opts.env } : {}),
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let spawned = typeof child.pid === "number" && child.pid > 0; // 改动原因：区分未 spawn 成功与已启动子进程（P1-05）；业务背景：已启动进程收到 error 不得在确认退出前释锁；影响范围：runGitWithStdin
+    let terminationRequested = false; // 与 settled 分离：记录已发起终止但尚未确认子进程退出的中间态
+    let pendingTerminationError: string | null = null; // 暂存超时/超限错误直至进程退出后再 reject
+    let settled = false; // 终态幂等锁：置为 true 后才允许清定时器并 settle
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null; // 200ms SIGKILL 升级定时器
+    let killRetryTimer: ReturnType<typeof setInterval> | null = null; // 改动原因：将 5.2s 提前 settle 改为每 5000ms 周期重发 SIGKILL（P1-05 / P2-01）；业务背景：防止子进程未死即释锁引发同仓并发写；影响范围：runGitWithStdin
+    let loggedKillRetryWarning = false; // 仅首次周期重发输出诊断告警
+    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`;
+
+    child.once("spawn", () => { // 监听 spawn 事件标记子进程已真实启动
+      spawned = true; // 置位已启动标志
+    }); // 结束 spawn 监听
+
+    const cleanupTimers = (): void => { // 仅在真正 settle 时回收全部定时器，严禁在 requestTermination 中提前调用
+      clearTimeout(timeoutTimer);
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
+      if (killRetryTimer) { // 改动原因：收口时回收周期重发 SIGKILL 定时器；业务背景：P1-05 完整定时器生命周期；影响范围：runGitWithStdin
+        clearInterval(killRetryTimer); // 停止周期重发
+        killRetryTimer = null; // 置空引用
+      } // 结束周期定时器清理
+    };
+
+    const settleResolve = (stdout: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      resolve(stdout);
+    };
+
+    const settleReject = (message: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      reject(new Error(sanitizeGitErrorMessage(message)));
+    };
+
+    const settleAfterTermination = (): void => { // 仅在确认子进程退出后调用的终止态收口
+      settleReject(pendingTerminationError ?? `[${cmdPreview}] 子进程被主动终止 (cwd=${cwd})`);
+    };
+
+    const requestTermination = (errorMessage: string): void => { // 改动原因：彻底禁止定时器提前 settle（P1-05 / P2-01）；业务背景：发 SIGTERM -> 200ms SIGKILL -> 每 5000ms 重发 SIGKILL 直至收到 exit/close 确认退出才释锁；影响范围：runGitWithStdin
+      if (settled || terminationRequested) return;
+      terminationRequested = true;
+      pendingTerminationError = errorMessage;
+      clearTimeout(timeoutTimer);
+      try {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      } catch {
+        // 忽略流已销毁异常
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        settleAfterTermination();
+        return;
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // 忽略已退出进程异常
+      }
+      killEscalationTimer = setTimeout(() => { // 200ms 后子进程仍未退出则升级 SIGKILL 并启动周期重发（绝不提前 settle）
+        if (settled) return; // 已收口直接返回
+        if (child.exitCode !== null || child.signalCode !== null) { // 已确认退出时立即收口
+          settleAfterTermination(); // 安全收口
+          return; // 结束分支
+        } // 结束已退出检查
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // 忽略已退出进程异常
         }
-        const code = (err as { code?: unknown }).code;
-        if (typeof code === "number" && allowExit.includes(code)) {
-          resolve(stdout);
-          return;
-        }
-        const detail = stderr.trim() || err.message;
-        const cmdPreview = `git ${args.slice(0, 4).join(" ")}`;
-        reject(new Error(`[${cmdPreview}] 执行失败 (cwd=${cwd}): ${detail}`));
-      },
-    );
+        killRetryTimer = setInterval(() => { // 改动原因：以周期重发 SIGKILL 替代提前 settle（P1-05）；业务背景：未确认退出前保持仓锁阻断下一次同仓写；影响范围：runGitWithStdin
+          if (settled) return; // 已收口忽略
+          if (child.exitCode !== null || child.signalCode !== null) { // 仅当退出状态已落位才收口释锁
+            settleAfterTermination(); // 确认退出后收口
+            return; // 结束分支
+          } // 结束退出状态检查
+          if (!loggedKillRetryWarning) { // 首次周期重发输出脱敏超时诊断
+            loggedKillRetryWarning = true; // 仅记一次防刷屏
+            console.warn(
+              sanitizeGitErrorMessage(
+                `[paseo-multi-repo] [${cmdPreview}] SIGKILL 后子进程仍未确认退出，持续重发 SIGKILL 并保持持锁等待 (cwd=${cwd})`,
+              ),
+            ); // 输出脱敏诊断告警
+          } // 结束首次告警
+          try { // 周期性重发 SIGKILL
+            child.kill("SIGKILL"); // 重发强杀信号
+          } catch { // 忽略已退出异常
+            // ignore
+          } // 结束重发
+        }, activeGitExecHooks.killRetryIntervalMs); // 绑定 5000ms 默认周期重试间隔
+        killRetryTimer.unref?.(); // 不阻塞 Node 自然退出
+      }, activeGitExecHooks.killEscalationDelayMs); // 绑定 200ms 默认升级窗口
+      killEscalationTimer.unref?.();
+    };
+
+    const timeoutTimer = setTimeout(() => { // 超时仅触发受控终止，待 exit/close 确认子进程死亡后再 reject 释锁
+      requestTermination(`[${cmdPreview}] 执行超时 (${timeoutMs}ms, cwd=${cwd})`); // 改动原因：不再立即 fail/cleanupTimers（P1-05）；业务背景：让 200ms SIGKILL 升级真正生效并保障释锁前进程已死；影响范围：runGitWithStdin
+    }, timeoutMs);
+
+    child.stdin?.on("error", () => { // 吞掉子进程提前退出产生的 EPIPE 避免未捕获流异常
+      // 子进程提前关闭 stdin 属于正常竞态，由 exit/close 统一处理
+    });
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled || terminationRequested) return; // 终止等待态忽略尾包
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxBuffer) {
+        requestTermination(`[${cmdPreview}] stdout 超过最大缓冲限制 (${maxBuffer} bytes, cwd=${cwd})`); // 改动原因：超限改走受控终止并等待进程退出再释锁（P1-05）；业务背景：避免超限后旧进程仍在写盘时释锁；影响范围：runGitWithStdin
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (settled || terminationRequested) return; // 终止等待态忽略尾包
+      stderrBytes += chunk.length;
+      if (stderrBytes > maxBuffer) {
+        requestTermination(`[${cmdPreview}] stderr 超过最大缓冲限制 (${maxBuffer} bytes, cwd=${cwd})`); // 改动原因：超限改走受控终止并等待进程退出再释锁（P1-05）；业务背景：避免超限后旧进程仍在写盘时释锁；影响范围：runGitWithStdin
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
+
+    child.on("error", (err) => { // 改动原因：明确区分未 spawn 成功与已启动子进程的 error 事件（P1-05）；业务背景：仅确认无存活子进程时才立即收口释锁，已启动进程出错转入受控终止等待退出；影响范围：runGitWithStdin
+      const errMsg = `[${cmdPreview}] 执行失败 (cwd=${cwd}): ${err.message}`; // 构造错误说明
+      if (!spawned || child.exitCode !== null || child.signalCode !== null) { // 未 spawn 成功或子进程已退出时立即收口
+        settleReject(errMsg); // 清理定时器并脱敏拒绝
+        return; // 结束未启动分支
+      } // 结束存活状态判定
+      if (!terminationRequested) { // 已启动子进程触发 error 时发起受控终止并等待 exit/close
+        requestTermination(errMsg); // 转入 SIGTERM -> SIGKILL 终止等待流程
+      } else if (pendingTerminationError === null) { // 补记待抛错误
+        pendingTerminationError = errMsg; // 保存错误待退出后上抛
+      } // 结束已启动进程 error 处理
+    });
+
+    child.on("exit", () => { // 改动原因：新增 exit 监听处理终止态立即收口（P1-05）；业务背景：确认写进程退出即释锁，避免孙进程占管道导致 close 永久阻塞；影响范围：runGitWithStdin
+      if (terminationRequested) { // 正常执行仍等 close 确保输出流刷完，终止态在 exit 确认进程已死即收口
+        settleAfterTermination(); // 清理定时器并 reject 释锁
+      } // 结束终止态检查
+    }); // 结束 exit 监听
+
+    child.on("close", (code) => { // 正常退出等待 close 收齐 stdout/stderr 后按退出码裁定
+      if (settled) return;
+      if (terminationRequested) { // 改动原因：兜底处理终止态 close 到达场景（P1-05）；业务背景：确保任何路径下终止态均能安全收口；影响范围：runGitWithStdin
+        settleAfterTermination(); // 清理定时器并 reject 释锁
+        return; // 结束终止分支
+      } // 结束终止态兜底
+      if (code === 0 || (code !== null && allowExit.includes(code))) {
+        settleResolve(Buffer.concat(stdoutChunks).toString("utf8")); // 改动原因：复用统一成功收口函数；业务背景：确保清定时器与 resolve 同步；影响范围：runGitWithStdin
+        return;
+      }
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+      settleReject(`[${cmdPreview}] 执行失败 (cwd=${cwd}, code=${String(code)}): ${stderrText || "git exit non-zero"}`); // 改动原因：复用统一脱敏拒绝函数；业务背景：满足全出口凭据脱敏；影响范围：runGitWithStdin
+    });
+
+    child.stdin?.end(stdinBuf);
   });
 }
 

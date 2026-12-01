@@ -3,6 +3,8 @@ import { z } from "zod";
 import {
   AttachRepoInputSchema,
   AttachRepoOutputSchema,
+  BatchCommitInputSchema, // 引入 Phase 2 跨仓批量提交入参 Schema（CONTRACT-MRP2001-02）
+  BatchCommitOutputSchema, // 引入 Phase 2 跨仓批量提交出参 Schema（CONTRACT-MRP2001-02）
   BranchListSchema,
   BrowseDirectoryInputSchema, // 引入目录浏览入参 Schema（CONTRACT-MRW001-01）
   BrowseDirectoryOutputSchema, // 引入目录浏览出参 Schema（CONTRACT-MRW001-01）
@@ -12,6 +14,8 @@ import {
   DetachRepoOutputSchema,
   FileDiffSchema,
   FileDiffScopeSchema,
+  GitActionInputSchema, // 引入 Phase 2 单仓 Git 写操作入参 Schema（CONTRACT-MRP2001-01）
+  GitActionOutputSchema, // 引入 Phase 2 单仓 Git 写操作出参 Schema（CONTRACT-MRP2001-01）
   ListMultiRepoWorkspacesInputSchema,
   ListMultiRepoWorkspacesOutputSchema,
   PreArchiveCheckSchema,
@@ -20,6 +24,10 @@ import {
   RegisterProjectInputSchema, // 引入项目注册入参 Schema（CONTRACT-MRW001-03）
   RegisterProjectOutputSchema, // 引入项目注册出参 Schema（CONTRACT-MRW001-03）
   RepoChangesSchema,
+  SetBaseBranchInputSchema, // 引入 Phase 2 切换对比基准入参 Schema（CONTRACT-MRP2001-03）
+  SetBaseBranchOutputSchema, // 引入 Phase 2 切换对比基准出参 Schema（CONTRACT-MRP2001-03）
+  SetFileReviewedInputSchema, // 引入 Phase 2 文件已阅标记入参 Schema（CONTRACT-MRP2001-04）
+  SetFileReviewedOutputSchema, // 引入 Phase 2 文件已阅标记出参 Schema（CONTRACT-MRP2001-04）
   WorkspaceSummarySchema,
 } from "./schema";
 
@@ -152,6 +160,42 @@ export const registerProjectRpc = defineRpc({ // 声明项目注册 RPC 契约�
   input: RegisterProjectInputSchema, // 绑定注册入参 Schema
   output: RegisterProjectOutputSchema, // 绑定注册出参 Schema
 }); // 结束 registerProjectRpc 定义
+
+/**
+ * CONTRACT-MRP2001-01：单仓 Git 写操作独立具名 RPC（Stage/Unstage/Discard 文件与 Hunk、Commit/Amend/Push），不改动 multiRepoContracts 既有 10 项。
+ */
+export const gitActionRpc = defineRpc({ // 声明单仓 Git 写操作独立 RPC 契约（DEC-MRP2001-01）
+  name: "multi_repo.git_action", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: GitActionInputSchema, // 绑定 8 类写动作判别联合入参 Schema
+  output: GitActionOutputSchema, // 绑定含分步 Commit/Push 结果的出参 Schema
+}); // 结束 gitActionRpc 定义
+
+/**
+ * CONTRACT-MRP2001-02：跨仓批量提交独立具名 RPC（逐仓独立执行、不跨仓回滚、不隐式 Push）。
+ */
+export const batchCommitRpc = defineRpc({ // 声明跨仓批量提交独立 RPC 契约（DEC-MRP2001-01）
+  name: "multi_repo.batch_commit", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: BatchCommitInputSchema, // 绑定批量提交入参 Schema
+  output: BatchCommitOutputSchema, // 绑定逐仓明细结果出参 Schema
+}); // 结束 batchCommitRpc 定义
+
+/**
+ * CONTRACT-MRP2001-03：切换子仓对比基准分支独立具名 RPC（仅改元数据不动工作树并广播 metaFingerprint）。
+ */
+export const setBaseBranchRpc = defineRpc({ // 声明切换对比基准独立 RPC 契约（DEC-MRP2001-01）
+  name: "multi_repo.set_base_branch", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: SetBaseBranchInputSchema, // 绑定切换对比基准入参 Schema
+  output: SetBaseBranchOutputSchema, // 绑定最新元数据快照出参 Schema
+}); // 结束 setBaseBranchRpc 定义
+
+/**
+ * CONTRACT-MRP2001-04：文件已阅状态切换独立具名 RPC（流式 worktreeHash 双写并广播 metaFingerprint）。
+ */
+export const setFileReviewedRpc = defineRpc({ // 声明文件已阅标记独立 RPC 契约（DEC-MRP2001-01）
+  name: "multi_repo.set_file_reviewed", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: SetFileReviewedInputSchema, // 绑定文件已阅入参 Schema
+  output: SetFileReviewedOutputSchema, // 绑定最新 reviewedHashes 出参 Schema
+}); // 结束 setFileReviewedRpc 定义
 
 /**
  * 一期聚合导出契约集合，保持既有 10 个核心多仓契约；新增辅助只读 RPC（如 `resolveGitProjectsRpc`）按独立具名导出使用。

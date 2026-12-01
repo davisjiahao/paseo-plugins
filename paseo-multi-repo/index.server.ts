@@ -1,18 +1,22 @@
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
   attachRepoRpc,
+  batchCommitRpc, // 改动原因：引入 Phase 2 跨仓批量提交独立 RPC 契约；业务背景：注册 multi_repo.batch_commit；影响范围：index.server.ts
   browseDirectoryRpc, // 引入目录浏览独立 RPC 契约，供前端 AddProjectModal 浏览主机目录
   createWorkspaceRpc,
   detachRepoRpc,
   getFileDiffRpc,
   getRepoChangesRpc,
   getWorkspaceSummaryRpc,
+  gitActionRpc, // 改动原因：引入 Phase 2 单仓 8 类 Git 写操作独立 RPC 契约；业务背景：注册 multi_repo.git_action；影响范围：index.server.ts
   listBranchesRpc,
   listMultiRepoWorkspacesRpc,
   preArchiveCheckRpc,
   probeGitRepoRpc, // 引入 Git 仓库探测独立 RPC 契约，供前端防抖实时校验路径
   registerProjectRpc, // 引入本地 Git 项目注册独立 RPC 契约，供三处入口现场注册项目
   resolveGitProjectsRpc, // 注册服务端 git 归属项目批量解析只读 RPC
+  setBaseBranchRpc, // 改动原因：引入 Phase 2 切换对比基准独立 RPC 契约；业务背景：注册 multi_repo.set_base_branch；影响范围：index.server.ts
+  setFileReviewedRpc, // 改动原因：引入 Phase 2 文件已阅标记独立 RPC 契约；业务背景：注册 multi_repo.set_file_reviewed；影响范围：index.server.ts
   watchSummarySubscription,
 } from "./shared/rpc";
 import {
@@ -23,6 +27,7 @@ import {
   pluginSettings,
 } from "./shared/schema";
 import { registerAgentBridge } from "./server/agent-bridge";
+import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 改动原因：引入 Phase 2 单仓写操作与跨仓批量提交处理器；业务背景：接入服务端 RPC 路由；影响范围：index.server.ts
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
 import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
 import { MultiRepoWatcherRegistry } from "./server/git-watcher";
@@ -41,6 +46,8 @@ import {
   listBranches,
   listMultiRepoWorkspaces,
   preArchiveCheck,
+  setBaseBranch, // 改动原因：引入 Phase 2 切换对比基准元数据处理器；业务背景：接入 multi_repo.set_base_branch；影响范围：index.server.ts
+  setFileReviewed, // 改动原因：引入 Phase 2 文件已阅元数据处理器；业务背景：接入 multi_repo.set_file_reviewed；影响范围：index.server.ts
   type ProvisionerPaseoApi,
 } from "./server/provisioner";
 
@@ -169,6 +176,54 @@ export default function contribute(server: PluginServerContext) {
   server.handle(registerProjectRpc, async (input, { paseo }) => { // 处理 multi_repo.register_project 请求
     return registerProject(input, { paseo: paseo as unknown as ProjectBrowserPaseoApi }); // 透传宿主 paseo 上下文
   }); // 结束 registerProjectRpc 接线
+
+  // MRP2-001：注册单仓 8 类 Git 写操作 RPC，透传 baseDir 供归属校验，成功或 Commit&Push 本地提交落盘后立即加急通知 Watcher
+  server.handle(gitActionRpc, async (input, { paseo }) => { // 处理 multi_repo.git_action 请求
+    const settings = await readLatestSettings(); // 改动原因：读取最新工作区根目录配置；业务背景：P1-01 供 executeGitAction 写前执行完整 verifyWorkspaceOwnership；影响范围：gitActionRpc
+    const result = await executeGitAction(paseo as unknown as ProvisionerPaseoApi, input, { // 执行仓锁保护的单仓写操作
+      baseDir: settings.workspaceBaseDir, // 透传受管工作区根目录用于归属边界校验
+    }); // 结束单仓写操作调用
+    if (result.ok || result.commit?.ok) { // 全成功或 Commit&Push 半成功（本地已提交）均触发加急广播
+      watcherRegistry.notifyWorkspace(input.workspaceId); // 经 urgentRerun <300ms 刷新全部订阅端
+    } // 结束写后通知判定
+    return result; // 返回结构化写操作结果
+  }); // 结束 gitActionRpc 接线
+
+  // MRP2-001：注册跨仓批量提交 RPC，透传 baseDir 供写前归属校验，至少有 1 仓提交成功时触发工作区加急通知
+  server.handle(batchCommitRpc, async (input, { paseo }) => { // 处理 multi_repo.batch_commit 请求
+    const settings = await readLatestSettings(); // 改动原因：读取最新工作区根目录配置；业务背景：P1-01 供 executeBatchCommit 首仓写入前校验全部子仓归属；影响范围：batchCommitRpc
+    const result = await executeBatchCommit(paseo as unknown as ProvisionerPaseoApi, input, { // 执行逐仓独立批量提交
+      baseDir: settings.workspaceBaseDir, // 透传受管工作区根目录用于归属边界校验
+    }); // 结束批量提交调用
+    if (result.succeededCount > 0) { // 任一子仓提交成功即推送摘要与已阅回收状态
+      watcherRegistry.notifyWorkspace(input.workspaceId); // 触发加急通知
+    } // 结束成功仓通知判定
+    return result; // 返回逐仓明细汇总
+  }); // 结束 batchCommitRpc 接线
+
+  // MRP2-001：注册切换对比基准分支 RPC，透传 baseDir 校验归属，仅实际变更时加急广播新 metaFingerprint
+  server.handle(setBaseBranchRpc, async (input, { paseo }) => { // 处理 multi_repo.set_base_branch 请求
+    const settings = await readLatestSettings(); // 改动原因：读取最新工作区根目录配置；业务背景：P1-01 供 setBaseBranch 写前校验宿主目录与根目录边界；影响范围：setBaseBranchRpc
+    const result = await setBaseBranch(paseo as unknown as ProvisionerPaseoApi, input, { // 执行严格分支校验与双写
+      baseDir: settings.workspaceBaseDir, // 透传受管工作区根目录
+      index: multiRepoIndex, // 同步更新进程内多仓内存索引
+    }); // 结束 setBaseBranch 执行
+    if (result.changed) { // 仅非幂等实际变更时广播新 metaFingerprint
+      watcherRegistry.notifyWorkspace(input.workspaceId); // 驱动双端即时刷新 Base 与 Commits
+    } // 结束变更判定
+    return result; // 返回切换结果与最新元数据
+  }); // 结束 setBaseBranchRpc 接线
+
+  // MRP2-001：注册文件已阅标记 RPC，透传 baseDir 校验归属，写后加急广播新 metaFingerprint 实现跨客户端同步
+  server.handle(setFileReviewedRpc, async (input, { paseo }) => { // 处理 multi_repo.set_file_reviewed 请求
+    const settings = await readLatestSettings(); // 改动原因：读取最新工作区根目录配置；业务背景：P1-01 供 setFileReviewed 写前校验工作区归属；影响范围：setFileReviewedRpc
+    const result = await setFileReviewed(paseo as unknown as ProvisionerPaseoApi, input, { // 执行已阅哈希计算与双写
+      baseDir: settings.workspaceBaseDir, // 透传受管工作区根目录
+      index: multiRepoIndex, // 同步更新进程内多仓内存索引
+    }); // 结束 setFileReviewed 执行
+    watcherRegistry.notifyWorkspace(input.workspaceId); // 经 urgentRerun <300ms 同步全部订阅端已阅态
+    return result; // 返回已阅状态与最新映射
+  }); // 结束 setFileReviewedRpc 接线
 
   server.handle(watchSummarySubscription, (input, context) => {
     watcherRegistry.watchWorkspace(

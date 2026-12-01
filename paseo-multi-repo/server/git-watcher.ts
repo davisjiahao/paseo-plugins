@@ -48,7 +48,9 @@ function shouldIgnoreGitDirEvent(filename: string | null): boolean {
 }
 
 function computeSummarySignature(summary: WorkspaceSummary): string {
-  return summary.repos.map((r) => `${r.repoId}:${r.branch}:${r.fingerprint}`).join("|");
+  // 改动原因：在摘要签名中纳入 metaFingerprint 与各仓 baseBranch（P1-04）；业务背景：仅修改 baseBranch 或 reviewedHashes 时也能可靠识别变化并推送；影响范围：MultiRepoWatcherRegistry 去重推送判定
+  const repoSig = summary.repos.map((r) => `${r.repoId}:${r.branch}:${r.baseBranch}:${r.fingerprint}`).join("|"); // 拼接各仓 ID/分支/基准分支/指纹
+  return `${summary.metaFingerprint ?? ""}|${repoSig}`; // 前置 16 位元数据指纹确保元数据变更必不漏推
 }
 
 export interface WatchWorkspaceOptions {
@@ -56,6 +58,8 @@ export interface WatchWorkspaceOptions {
   resolveGitDir?: (worktreePath: string) => Promise<string>;
   /** 测试注入点：覆写 `fsSync.watch` 以便模拟低 FD / `EMFILE` 降级场景 */
   watchFs?: typeof fsSync.watch;
+  /** 改动原因：新增可选摘要采集接缝（MOCK-MRP2001-02）；业务背景：供 TC-MRP2001-16 注入 inFlight 屏障验证 urgentRerun <300ms 行为；影响范围：WatchWorkspaceOptions */
+  getSummary?: (paseo: ProvisionerPaseoApi, workspaceId: string) => Promise<WorkspaceSummary>; // 可选覆写默认 getWorkspaceSummary
 }
 
 function isEmfileOrWatchLimitError(err: unknown): boolean {
@@ -74,6 +78,8 @@ function isEmfileOrWatchLimitError(err: unknown): boolean {
 export class MultiRepoWatcherRegistry {
   private readonly activeStops = new Set<() => void>();
   private readonly liveWatchers = new Set<FSWatcher>();
+  private readonly sessionsByWorkspace = new Map<string, Set<() => void>>(); // 改动原因：按 workspaceId 登记活跃订阅的加急刷新回调（DEC-MRP2001-04 / P1-04）；业务背景：支持 notifyWorkspace 绕过 350ms 防抖即时唤醒全订阅端；影响范围：watchWorkspace / notifyWorkspace / disposeAll
+  private readonly sharedSummaryFetches = new Map<string, Promise<WorkspaceSummary>>(); // 改动原因：按 workspaceId 合流同批活跃订阅的默认 getWorkspaceSummary 请求；业务背景：同一工作区在侧栏/Diff面板/多端同时订阅时（4 订阅×3 仓）可避免重复 fork 数十个 git 子进程，保障跨端推送稳定 <300ms；影响范围：MultiRepoWatcherRegistry.watchWorkspace / notifyWorkspace / disposeAll
 
   /**
    * 为指定多仓工作区建立基于真实 `gitDir` + 工作树的防抖监听流，仅在 fingerprint 变化时推送。
@@ -91,11 +97,26 @@ export class MultiRepoWatcherRegistry {
     const debounceMs = opts.debounceMs ?? WATCH_DEBOUNCE_MS;
     const resolveGitDir = opts.resolveGitDir ?? resolveRealGitDir;
     const watchFs = opts.watchFs ?? fsSync.watch;
+    const customGetSummary = opts.getSummary; // 改动原因：区分单测自定义 getSummary 接缝与生产默认采集；业务背景：仅对生产默认 getWorkspaceSummary 启用同工作区在途合流，绝不干扰单测 inFlight 屏障；影响范围：refreshAndMaybePush
+    const getSummary = customGetSummary // 若调用方注入自定义采集器则原样透传
+      ? customGetSummary // 保留自定义接缝行为
+      : (p: ProvisionerPaseoApi, wsId: string): Promise<WorkspaceSummary> => { // 生产默认路径按 workspaceId 合流并发摘要采集
+          const existing = this.sharedSummaryFetches.get(wsId); // 查询是否已有新鲜的在途同工作区摘要任务
+          if (existing) return existing; // 复用在途 Promise，避免多面板/多端重复 fork git
+          const pending = getWorkspaceSummary(p, wsId).finally(() => { // 发起单次权威摘要采集并在完成后清理当前槽位
+            if (this.sharedSummaryFetches.get(wsId) === pending) { // 仅当槽位仍指向本次任务时才删除，避免误清后续 notifyWorkspace 启动的新任务
+              this.sharedSummaryFetches.delete(wsId); // 释放合流槽位
+            } // 结束身份校验
+          }); // 结束 finally 清理
+          this.sharedSummaryFetches.set(wsId, pending); // 登记本次在途摘要 Promise
+          return pending; // 返回共享 Promise
+        }; // 结束生产合流采集包装
 
     let closed = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let inFlight = false;
     let rerunPending = false;
+    let urgentRerun = false; // 改动原因：记录在途期间是否收到加急通知；业务背景：inFlight 结束时绕过防抖定时器立即重跑（<300ms）；影响范围：triggerUrgentRefresh / refreshAndMaybePush
     let lastSignature: string | null = null;
     let syncInFlight = false;
     let resyncPending = false;
@@ -172,6 +193,20 @@ export class MultiRepoWatcherRegistry {
       return true;
     };
 
+    const triggerUrgentRefresh = (): void => { // 改动原因：定义单订阅加急刷新入口（DEC-MRP2001-04）；业务背景：写操作后清空防抖定时器并走签名去重立即推送，在途时合并为单次 urgentRerun；影响范围：notifyWorkspace 与拓扑变更回调
+      if (closed || context.signal.aborted) return; // 已关闭或已取消订阅直接忽略
+      if (debounceTimer) { // 若存在待触发的防抖定时器则立即撤销
+        clearTimeout(debounceTimer); // 取消防抖等待
+        debounceTimer = null; // 复位定时器引用
+      } // 结束防抖撤销
+      if (inFlight) { // 当前已有刷新在途时置 urgentRerun，结束后跳过防抖直接重扫
+        rerunPending = true; // 标记待重跑
+        urgentRerun = true; // 标记走加急重跑路径
+        return; // 合并多次在途通知为单次重扫
+      } // 结束在途合并
+      void refreshAndMaybePush(false); // 传 false 保持签名去重，避免连续加急通知造成重复推送
+    }; // 结束 triggerUrgentRefresh
+
     const cleanup = (): void => {
       if (closed) return;
       closed = true;
@@ -185,9 +220,22 @@ export class MultiRepoWatcherRegistry {
       }
       closeAllWatchers();
       this.activeStops.delete(cleanup);
+      const wsSessions = this.sessionsByWorkspace.get(workspaceId); // 改动原因：退订时同步从 sessionsByWorkspace 摘除回调；业务背景：保证退订后 notifyWorkspace 零残留零触发；影响范围：cleanup
+      if (wsSessions) { // 若该工作区存在会话集合则执行清理
+        wsSessions.delete(triggerUrgentRefresh); // 移除当前订阅的加急刷新回调
+        if (wsSessions.size === 0) { // 集合为空时释放 Map 键防止内存泄漏
+          this.sessionsByWorkspace.delete(workspaceId); // 删除空工作区映射
+        } // 结束空集合检查
+      } // 结束会话注销
     };
 
     this.activeStops.add(cleanup);
+    let workspaceSessions = this.sessionsByWorkspace.get(workspaceId); // 改动原因：登记当前订阅到 workspace 维度的加急通知表；业务背景：使 notifyWorkspace 可精准广播至同工作区全部订阅端且跨工作区零串扰；影响范围：watchWorkspace
+    if (!workspaceSessions) { // 首次订阅该工作区时创建集合
+      workspaceSessions = new Set<() => void>(); // 初始化会话回调集合
+      this.sessionsByWorkspace.set(workspaceId, workspaceSessions); // 写入注册表
+    } // 结束集合初始化
+    workspaceSessions.add(triggerUrgentRefresh); // 注册加急刷新回调
     if (context.signal.aborted) {
       cleanup();
       return cleanup;
@@ -202,7 +250,7 @@ export class MultiRepoWatcherRegistry {
       }
       inFlight = true;
       try {
-        const summary = await getWorkspaceSummary(paseo, workspaceId);
+        const summary = await getSummary(paseo, workspaceId); // 改动原因：经可注入的 getSummary 采集摘要；业务背景：支持单测注入屏障同时生产默认走 getWorkspaceSummary；影响范围：refreshAndMaybePush
         if (closed || context.signal.aborted) return;
 
         const sig = computeSummarySignature(summary);
@@ -216,10 +264,16 @@ export class MultiRepoWatcherRegistry {
         }
       } finally {
         inFlight = false;
-        if (rerunPending && !closed && !context.signal.aborted) {
-          rerunPending = false;
-          scheduleRefresh();
-        }
+        if (!closed && !context.signal.aborted) { // 改动原因：区分加急重跑与常规防抖重跑；业务背景：inFlight 期间收到 notifyWorkspace 时立即绕过 350ms 防抖重扫（<300ms）且保持签名去重；影响范围：refreshAndMaybePush
+          if (urgentRerun) { // 命中加急重跑标记
+            urgentRerun = false; // 复位加急标记
+            rerunPending = false; // 合并清空常规待重跑标记
+            void refreshAndMaybePush(false); // 立即重扫且保持签名去重防止重复推送
+          } else if (rerunPending) { // 仅普通文件事件待重跑时沿用防抖合并
+            rerunPending = false; // 复位常规重跑标记
+            scheduleRefresh(); // 走常规防抖调度
+          } // 结束重跑分流
+        } // 结束关闭态检查
       }
     };
 
@@ -479,7 +533,7 @@ export class MultiRepoWatcherRegistry {
       if (changedWorkspaceId !== workspaceId || closed || context.signal.aborted) return;
       void (async () => {
         await syncRepoWatchers();
-        await refreshAndMaybePush(true);
+        triggerUrgentRefresh(); // 改动原因：拓扑变更后统一走 triggerUrgentRefresh（03-tech-spec §4.7.3）；业务背景：消除普通在途分支阻塞，确保新拓扑即时推送；影响范围：subscribeWorkspaceTopologyChanged 回调
       })();
     });
 
@@ -499,12 +553,28 @@ export class MultiRepoWatcherRegistry {
     return this.liveWatchers.size;
   }
 
+  /**
+   * 改动原因：新增 `notifyWorkspace` 写后加急广播入口（DEC-MRP2001-04 / P1-04）。
+   * 业务背景：服务端写操作成功后立即触发目标工作区全部活跃订阅绕过 350ms 防抖推送最新摘要与 `metaFingerprint`，不影响其他工作区。
+   * 影响范围：index.server.ts (`gitActionRpc` / `batchCommitRpc` / `setBaseBranchRpc` / `setFileReviewedRpc`) 与 TC-MRP2001-16。
+   */
+  notifyWorkspace(workspaceId: string): void { // 导出工作区维度加急刷新广播方法
+    this.sharedSummaryFetches.delete(workspaceId); // 改动原因：加急通知前立即作废旧合流槽位；业务背景：确保写后广播绝不复用写前已启动的旧快照，同时让本批全部空闲订阅共享同一次全新采集；影响范围：notifyWorkspace
+    const sessions = this.sessionsByWorkspace.get(workspaceId); // 查找目标工作区的全部活跃订阅回调
+    if (!sessions || sessions.size === 0) return; // 无订阅时零开销直接返回
+    for (const trigger of [...sessions]) { // 拷贝快照后逐一触发，防止回调内退订修改集合
+      trigger(); // 唤醒单订阅加急刷新
+    } // 结束广播循环
+  } // 结束 notifyWorkspace
+
   /** 在插件停止/重载时统一回收所有活跃 watcher 与定时器。 */
   disposeAll(): void {
     for (const stop of [...this.activeStops]) {
       stop();
     }
     this.activeStops.clear();
+    this.sessionsByWorkspace.clear(); // 改动原因：重载/停机时兜底清空工作区会话映射；业务背景：保证插件销毁零引用残留；影响范围：disposeAll
+    this.sharedSummaryFetches.clear(); // 改动原因：停机时清空合流 Promise 映射避免残余引用；业务背景：保障插件重载零内存泄漏；影响范围：disposeAll
     for (const w of [...this.liveWatchers]) {
       this.liveWatchers.delete(w);
       try {

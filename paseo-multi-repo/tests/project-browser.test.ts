@@ -870,7 +870,7 @@ test("TC-MRW001-12: 含空格/引号/shell 元字符路径安全传递 argv、�
   await assert.rejects(() => fs.access(probeMarkerFile), "runGit 独立 argv 传递分支参数严禁触发 shell 命令执行"); // 强断言探针文件绝未被创建
   const gitExecSrc = await fs.readFile(path.resolve(import.meta.dirname, "../server/git-exec.ts"), "utf8"); // 读取 git-exec.ts 源码核验执行方式
   const provisionerSrc = await fs.readFile(path.resolve(import.meta.dirname, "../server/provisioner.ts"), "utf8"); // 读取 provisioner.ts 源码核验分支调用方式
-  assert.match(gitExecSrc, /execFile\(\s*"git",\s*\[\.\.\.args\]/, "git-exec.ts 必须经 execFile(\"git\", [...args]) 传递独立 argv"); // 断言 runGit 使用 execFile 独立 argv
+  assert.match(gitExecSrc, /(?:execFile|spawn)\(\s*"git",\s*\[\.\.\.args\]/, "git-exec.ts 必须经 execFile/spawn(\"git\", [...args]) 传递独立 argv"); // 改动原因：P1-05 将 git-exec.ts 统一升级为无 shell 的 spawn(\"git\", [...args]) 以支持受控强杀；业务背景：保持独立 argv 无命令注入等价校验；影响范围：TC-MRW001-12
   assert.equal(/\bshell\s*:\s*true\b/.test(gitExecSrc), false, "git-exec.ts 严禁开启 shell: true"); // 断言 git-exec.ts 未开启 shell
   assert.equal(/\bexec\s*\(/.test(gitExecSrc), false, "git-exec.ts 严禁使用 shell 字符串拼接 exec()"); // 断言无 exec() 调用
   assert.equal(/\bexec\s*\(|\bshell\s*:\s*true\b/.test(provisionerSrc), false, "provisioner.ts 严禁使用 shell 拼接执行分支命令"); // 断言 provisioner.ts 无 shell 拼接

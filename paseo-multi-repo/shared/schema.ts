@@ -289,6 +289,8 @@ export const WorkspaceSummarySchema = z.object({
   totalAdditions: z.number().int().nonnegative(),
   totalDeletions: z.number().int().nonnegative(),
   updatedAt: z.string(),
+  /** Phase 2 可选元数据指纹（基于 repos[].baseBranch 与排序后 reviewedHashes 计算，驱动跨端刷新；向后兼容旧消费方）。 */
+  metaFingerprint: z.string().optional(), // 改动原因：追加可选 metaFingerprint；业务背景：支持 setBaseBranch/setFileReviewed 跨端即时失效缓存；影响范围：WorkspaceSummary 与 git-watcher
 });
 export type WorkspaceSummary = z.output<typeof WorkspaceSummarySchema>;
 
@@ -335,6 +337,18 @@ export const RepoChangesItemSchema = z.object({
   commits: z.array(RepoCommitItemSchema),
   fingerprint: z.string(),
   error: z.string().nullable().default(null),
+  /** Phase 2 可选字段：当前 HEAD 是否允许安全 Amend（异常 fail-closed 为 false，缺失时前端按 false 降级）。 */
+  canAmend: z.boolean().optional(), // 改动原因：透出精确 Amend 资格；业务背景：防止改写已推送公共历史；影响范围：RepoChangesItem 与前端提交区
+  /** Phase 2 可选字段：禁用 Amend 时的中文说明原因（仅 canAmend === false 时提供）。 */
+  amendDisabledReason: z.string().optional(), // 改动原因：透出禁用 Amend 提示原因；业务背景：帮助开发者理解为何不可 Amend；影响范围：RepoChangesItem 与前端提交区
+  /** Phase 2 可选字段：当前仓库是否已存在至少一个 HEAD 提交（unborn 空仓为 false）。 */
+  hasHead: z.boolean().optional(), // 改动原因：显式标示是否存在 HEAD；业务背景：区分 unborn 空仓与常规仓库；影响范围：RepoChangesItem 与单仓提交/Unstage 逻辑
+  /** Phase 2 可选字段：当前仓库是否处于 detached HEAD 状态。 */
+  detachedHead: z.boolean().optional(), // 改动原因：显式标示 detached HEAD；业务背景：阻断 detached 态 Amend 与 Push；影响范围：RepoChangesItem 与前端提交区
+  /** Phase 2 可选字段：最近一次提交说明（仅 canAmend === true 时返回，截断至 16384 字符供 Amend 预填）。 */
+  lastCommitMessage: z.string().optional(), // 改动原因：仅在可安全 Amend 时透出最近提交说明；业务背景：避免不可 Amend 时泄漏或误用历史说明；影响范围：RepoChangesItem 与前端 Amend 预填
+  /** Phase 2 可选字段：按当前工作区变更路径索引的 16 位流式组合 worktreeHash 映射。 */
+  worktreeHashes: z.record(z.string(), z.string()).optional(), // 改动原因：随单仓快照同步透出全量变更文件组合指纹；业务背景：支撑 Stage/Unstage 0 误失效与大文件 0 漏失的已阅判定；影响范围：RepoChangesItem 与已阅状态机
 });
 export type RepoChangesItem = z.output<typeof RepoChangesItemSchema>;
 
@@ -505,3 +519,220 @@ export const RegisterProjectOutputSchema = z.object({ // 定义项目注册出�
   resolvedFromSubdirectory: z.boolean(), // 是否由 Git 子目录自动切根解析得到
 }); // 结束 RegisterProjectOutputSchema 定义
 export type RegisterProjectOutput = z.output<typeof RegisterProjectOutputSchema>; // 导出注册出参类型
+
+/**
+ * CONTRACT-MRP2001-01..04：Phase 2 统一受控业务错误码枚举。
+ * 原因：为前端精准分支处置提供结构化错误码，避免依赖脆弱的自然语言 stderr 匹配。
+ * 业务背景：涵盖多仓 Git 写操作、Hunk 级操作、跨仓批量提交、切换对比基准与文件已阅标记的全部拒绝与失败路径。
+ * 影响范围：`shared/schema.ts`、`server/git-actions.ts`、`server/provisioner.ts` 及前端变更面板错误处理。
+ */
+export const GitActionErrorCodeSchema = z.enum([ // 定义 Phase 2 全量 15 个受控错误码枚举
+  "WORKSPACE_NOT_FOUND", // 工作区不存在或非受管多仓工作区
+  "REPO_NOT_FOUND", // repoId 不属于该多仓工作区
+  "INVALID_PATH", // 路径为空、含 NUL、绝对路径、目录路径、不在变更集单一条目或祖先/后代路径冲突
+  "HUNK_STALE", // diffHash 失配、hunkIndex 越界或 git apply --check 失败
+  "BINARY_OR_TRUNCATED", // 二进制文件、字节截断(>512KB)/行数截断(>maxLines)大文件，或纯 rename/纯 chmod 无内容 Hunk
+  "NOTHING_TO_COMMIT", // 暂存区无改动（非 amend 空提交）或提交说明空白
+  "AMEND_FORBIDDEN", // 无 HEAD、detached HEAD、HEAD 已推送至 upstream 或已存在于任意远端分支
+  "PUSH_CONFIG_UNSUPPORTED", // detached HEAD、remote.<r>.mirror=true、多 pushurl 或无法唯一解析目标远端/分支配置
+  "PUSH_REJECTED", // non-fast-forward 或远端拒绝推送（严禁自动 --force）
+  "NO_UPSTREAM", // 仓库未配置任何可用远端（git remote 为空）
+  "BRANCH_NOT_FOUND", // 切换 baseBranch 时无法解析为真实本地/远端分支（拒绝纯 tag 与裸 SHA）
+  "FILE_NOT_CHANGED", // 尝试对无工作区改动的文件写入 reviewedHashes
+  "GIT_LOCKED", // 外部进程占用 .git/index.lock
+  "GIT_TIMEOUT", // Git 子进程执行超时
+  "GIT_ERROR", // 其余脱敏后的 Git 执行错误（如 pre-commit hook 失败、认证失败）
+]); // 结束错误码枚举定义
+export type GitActionErrorCode = z.output<typeof GitActionErrorCodeSchema>; // 导出 Phase 2 受控错误码联合类型
+
+/**
+ * 相对工作树路径校验（shared 层零 Node 依赖；服务端叠加 resolveSafeLeafInWorktree 真实路径边界校验）。
+ * 原因：在 RPC 入口即拒绝空路径、超长路径、NUL 控制字符与 POSIX/Windows 绝对路径。
+ * 业务背景：所有单文件/Hunk 写操作与已阅标记共享同一相对路径边界校验。
+ * 影响范围：`GitActionInputSchema` 与 `SetFileReviewedInputSchema`。
+ */
+export const SafeRelativeRepoPathSchema = z // 定义仓库内相对路径 Schema
+  .string() // 必须为字符串类型
+  .min(1, "文件路径不能为空") // 拒绝空路径
+  .max(4096, "文件路径过长") // 限制单路径最大长度防内存与参数溢出
+  .refine( // 叠加安全字符与相对路径前缀校验
+    (v) => !v.includes("\0") && !v.startsWith("/") && !v.startsWith("\\") && !/^[a-zA-Z]:[\\/]/.test(v), // 拒绝 NUL 字节及任意 POSIX/Windows 绝对路径
+    "必须为仓库内相对路径", // 校验失败中文提示
+  ); // 结束相对路径 Schema 定义
+
+/**
+ * 提交说明校验 Schema：拒绝纯空白且限制最大长度 16384 字符（供单仓提交与跨仓批量提交复用）。
+ * 原因：统一前后端提交说明边界，允许保留多行换行并配合 stdin `-F -` 传递。
+ * 业务背景：覆盖单仓 Commit/Amend 与跨仓 BatchCommit。
+ * 影响范围：`GitActionInputSchema`（commit 分支）与 `BatchCommitInputSchema`。
+ */
+export const CommitMessageSchema = z // 定义提交说明边界校验 Schema
+  .string() // 必须为字符串
+  .refine((v) => v.trim().length >= 1, "提交说明不能为空") // 拒绝纯空白提交说明
+  .refine((v) => v.length <= 16_384, "提交说明不能超过 16384 字符"); // 限制提交说明不超过 16384 字符
+
+const GitActionBaseSchema = z.object({ // 抽取单仓 Git 写操作公共路由字段
+  workspaceId: z.string().min(1), // 所属多仓工作区 ID
+  repoId: z.string().min(1), // 目标子仓 ID
+}); // 结束公共路由字段定义
+
+/**
+ * CONTRACT-MRP2001-01：单仓 Git 写操作入参 Schema（判别联合覆盖 8 类写动作）。
+ */
+export const GitActionInputSchema = z.discriminatedUnion("action", [ // 按 action 字面量精确区分 8 类写动作入参
+  GitActionBaseSchema.extend({ // 动作 1：文件级 Stage
+    action: z.literal("stageFile"), // 暂存单个文件
+    path: SafeRelativeRepoPathSchema, // 目标文件相对路径
+  }), // 结束 stageFile 分支
+  GitActionBaseSchema.extend({ // 动作 2：文件级 Unstage
+    action: z.literal("unstageFile"), // 取消暂存单个文件
+    path: SafeRelativeRepoPathSchema, // 目标文件相对路径
+  }), // 结束 unstageFile 分支
+  GitActionBaseSchema.extend({ // 动作 3：文件级 Discard
+    action: z.literal("discardFile"), // 还原已追踪工作树改动或删除 Untracked 文件
+    path: SafeRelativeRepoPathSchema, // 目标文件相对路径
+    /** 前端明确标示当前文件类型用于日志与防误判；服务端仍以真实 git status / lstat 为准。 */
+    isUntracked: z.boolean().optional(), // 可选前端提示标记，服务端严禁信任
+  }), // 结束 discardFile 分支
+  GitActionBaseSchema.extend({ // 动作 4：Hunk 级 Stage
+    action: z.literal("stageHunk"), // 仅暂存目标 Hunk
+    path: SafeRelativeRepoPathSchema, // 目标文件相对路径
+    hunkIndex: z.number().int().nonnegative(), // 0-based Hunk 下标
+    expectedDiffHash: z.string().min(1).max(64), // 前端持有的原始 Diff 指纹（防过期误写）
+  }), // 结束 stageHunk 分支
+  GitActionBaseSchema.extend({ // 动作 5：Hunk 级 Unstage
+    action: z.literal("unstageHunk"), // 仅从暂存区撤出目标 Hunk
+    path: SafeRelativeRepoPathSchema, // 目标文件相对路径
+    hunkIndex: z.number().int().nonnegative(), // 0-based Hunk 下标
+    expectedDiffHash: z.string().min(1).max(64), // 前端持有的原始 Diff 指纹
+  }), // 结束 unstageHunk 分支
+  GitActionBaseSchema.extend({ // 动作 6：Hunk 级 Discard
+    action: z.literal("discardHunk"), // 仅还原工作区目标 Hunk
+    path: SafeRelativeRepoPathSchema, // 目标文件相对路径
+    hunkIndex: z.number().int().nonnegative(), // 0-based Hunk 下标
+    expectedDiffHash: z.string().min(1).max(64), // 前端持有的原始 Diff 指纹
+  }), // 结束 discardHunk 分支
+  GitActionBaseSchema.extend({ // 动作 7：单仓提交（支持未推 Amend 与分步 Push）
+    action: z.literal("commit"), // 单仓提交动作
+    message: CommitMessageSchema, // 提交说明文本
+    amend: z.boolean().optional().default(false), // 是否修改最近一次未推送提交（默认 false）
+    push: z.boolean().optional().default(false), // 提交成功后是否顺带执行显式单分支快进 Push（默认 false）
+  }), // 结束 commit 分支
+  GitActionBaseSchema.extend({ // 动作 8：独立 Push
+    action: z.literal("push"), // 单仓显式单分支快进推送动作
+  }), // 结束 push 分支
+]); // 结束 GitActionInputSchema 定义
+export type GitActionInput = z.output<typeof GitActionInputSchema>; // 导出补全默认值后的 Git 写操作入参类型
+export type GitActionRawInput = z.input<typeof GitActionInputSchema>; // 导出允许省略默认字段的原始入参类型
+
+export const CommitStepResultSchema = z.object({ // 定义提交分步结构化结果 Schema
+  ok: z.boolean(), // 本地提交是否成功
+  sha: z.string().min(1).optional(), // 成功后的完整 40 位 HEAD SHA
+  shortSha: z.string().min(1).optional(), // 成功后的短 SHA
+  error: z.string().optional(), // 失败时的脱敏错误说明
+  code: GitActionErrorCodeSchema.optional(), // 失败时的受控错误码
+}); // 结束 CommitStepResultSchema 定义
+export type CommitStepResult = z.output<typeof CommitStepResultSchema>; // 导出提交分步结果类型
+
+export const PushStepResultSchema = z.object({ // 定义推送分步结构化结果 Schema
+  ok: z.boolean(), // 远端快进推送是否成功
+  remote: z.string().optional(), // 实际解析出的唯一目标远端名
+  branch: z.string().optional(), // 实际解析出的单一目标分支名
+  error: z.string().optional(), // 失败时的脱敏错误说明
+  code: GitActionErrorCodeSchema.optional(), // 失败时的受控错误码
+}); // 结束 PushStepResultSchema 定义
+export type PushStepResult = z.output<typeof PushStepResultSchema>; // 导出推送分步结果类型
+
+export const GitActionOutputSchema = z.object({ // 定义 CONTRACT-MRP2001-01 结构化出参 Schema
+  ok: z.boolean(), // 整体动作是否成功（Commit 成功而 Push 失败时为 false）
+  action: z.enum([ // 回显执行的写动作类型
+    "stageFile", // 文件级 Stage
+    "unstageFile", // 文件级 Unstage
+    "discardFile", // 文件级 Discard
+    "stageHunk", // Hunk 级 Stage
+    "unstageHunk", // Hunk 级 Unstage
+    "discardHunk", // Hunk 级 Discard
+    "commit", // 单仓 Commit/Amend/Commit&Push
+    "push", // 单仓独立 Push
+  ]), // 结束动作枚举
+  repoId: z.string().min(1), // 目标子仓 ID
+  /** action === "commit" 时返回（含 push: true 场景的分步提交结果）。 */
+  commit: CommitStepResultSchema.optional(), // 可选提交分步结果
+  /** action === "push" 或 (action === "commit" && input.push === true 且 commit 成功) 时返回。 */
+  push: PushStepResultSchema.optional(), // 可选推送分步结果
+  /** 自动清理的 reviewedHashes key 数量（仅 commit/discard 时出现）。 */
+  prunedReviewedCount: z.number().int().nonnegative().optional(), // 可选已回收已阅记录计数
+  code: GitActionErrorCodeSchema.optional(), // 顶层受控失败码
+  error: z.string().optional(), // 顶层脱敏失败信息
+}); // 结束 GitActionOutputSchema 定义
+export type GitActionOutput = z.output<typeof GitActionOutputSchema>; // 导出单仓 Git 写操作出参类型
+
+/**
+ * CONTRACT-MRP2001-02：跨仓批量提交入参与出参 Schema（逐仓独立执行、不跨仓回滚、不包含 Push）。
+ */
+export const BatchCommitInputSchema = z.object({ // 定义跨仓批量提交入参 Schema
+  workspaceId: z.string().min(1), // 所属多仓工作区 ID
+  message: CommitMessageSchema, // 统一提交说明
+  repoIds: z.array(z.string().min(1)).min(1, "请至少选择一个仓库").max(50), // 待提交子仓 ID 列表（1..50，服务端去重保序）
+}); // 结束 BatchCommitInputSchema 定义
+export type BatchCommitInput = z.output<typeof BatchCommitInputSchema>; // 导出批量提交入参类型
+
+export const BatchCommitRepoResultSchema = z.object({ // 定义跨仓批量提交单仓明细结果 Schema
+  repoId: z.string().min(1), // 子仓 ID
+  alias: z.string().min(1), // 子仓展示别名
+  ok: z.boolean(), // 该仓是否提交成功
+  sha: z.string().min(1).optional(), // 成功时的完整提交 SHA
+  shortSha: z.string().min(1).optional(), // 成功时的短提交 SHA
+  error: z.string().optional(), // 失败时的脱敏错误原因
+  code: GitActionErrorCodeSchema.optional(), // 失败时的受控错误码
+}); // 结束单仓明细 Schema 定义
+export type BatchCommitRepoResult = z.output<typeof BatchCommitRepoResultSchema>; // 导出单仓明细类型
+
+export const BatchCommitOutputSchema = z.object({ // 定义跨仓批量提交整体出参 Schema
+  workspaceId: z.string().min(1), // 所属工作区 ID
+  allSucceeded: z.boolean(), // 是否全部去重子仓均成功
+  succeededCount: z.number().int().nonnegative(), // 成功子仓数量
+  failedCount: z.number().int().nonnegative(), // 失败子仓数量
+  results: z.array(BatchCommitRepoResultSchema), // 按去重后顺序排列的逐仓结果列表
+}); // 结束 BatchCommitOutputSchema 定义
+export type BatchCommitOutput = z.output<typeof BatchCommitOutputSchema>; // 导出跨仓批量提交出参类型
+
+/**
+ * CONTRACT-MRP2001-03：切换子仓对比基准分支入参与出参 Schema（仅改元数据不动工作树）。
+ */
+export const SetBaseBranchInputSchema = z.object({ // 定义切换对比基准入参 Schema
+  workspaceId: z.string().min(1), // 所属工作区 ID
+  repoId: z.string().min(1), // 目标子仓 ID
+  baseBranch: SafeBranchNameSchema, // 目标对比基准分支名（服务端按严格分支 ref 校验）
+}); // 结束 SetBaseBranchInputSchema 定义
+export type SetBaseBranchInput = z.output<typeof SetBaseBranchInputSchema>; // 导出切换对比基准入参类型
+
+export const SetBaseBranchOutputSchema = z.object({ // 定义切换对比基准出参 Schema
+  workspaceId: z.string().min(1), // 所属工作区 ID
+  repoId: z.string().min(1), // 目标子仓 ID
+  baseBranch: SafeBranchNameSchema, // 生效后的基准分支名
+  changed: z.boolean(), // 是否产生实际变更（幂等同值返回 false）
+  meta: MultiRepoMetaSchema, // 双写完成后的最新工作区元数据快照
+}); // 结束 SetBaseBranchOutputSchema 定义
+export type SetBaseBranchOutput = z.output<typeof SetBaseBranchOutputSchema>; // 导出切换对比基准出参类型
+
+/**
+ * CONTRACT-MRP2001-04：文件已阅标记切换入参与出参 Schema（双写 reviewedHashes 并广播 metaFingerprint）。
+ */
+export const SetFileReviewedInputSchema = z.object({ // 定义文件已阅标记入参 Schema
+  workspaceId: z.string().min(1), // 所属工作区 ID
+  repoId: z.string().min(1), // 目标子仓 ID
+  path: SafeRelativeRepoPathSchema, // 目标文件仓库内相对路径
+  reviewed: z.boolean(), // true 写入当前 worktreeHash，false 取消已阅删除对应 key
+}); // 结束 SetFileReviewedInputSchema 定义
+export type SetFileReviewedInput = z.output<typeof SetFileReviewedInputSchema>; // 导出文件已阅标记入参类型
+
+export const SetFileReviewedOutputSchema = z.object({ // 定义文件已阅标记出参 Schema
+  workspaceId: z.string().min(1), // 所属工作区 ID
+  repoId: z.string().min(1), // 目标子仓 ID
+  path: z.string().min(1), // 目标文件相对路径
+  reviewed: z.boolean(), // 生效后的已阅状态
+  worktreeHash: z.string().nullable(), // reviewed=true 时为 16 位组合指纹，false 时为 null
+  reviewedHashes: z.record(z.string(), z.string()), // 双写完成后的最新全工作区 reviewedHashes 映射
+}); // 结束 SetFileReviewedOutputSchema 定义
+export type SetFileReviewedOutput = z.output<typeof SetFileReviewedOutputSchema>; // 导出文件已阅标记出参类型
