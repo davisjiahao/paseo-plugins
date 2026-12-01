@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"; // 在原生设置页卸载时同步关闭提交回调。
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native"; // 根据平台选择侧栏排序的持久化来源。
 import {
   usePaseo, // 改动原因：读取主机 config.get 与 providers.snapshot 填充 AI Profile 选择器；业务背景：MRA-001 设置页配置；影响范围：RepoSetsScreen.tsx
   useProject,
@@ -19,9 +19,17 @@ import {
   type SettingsInputHandle,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
+import {
+  setSidebarSortMode,
+  useUiStore,
+  type SidebarSortMode,
+} from "../store/ui-store"; // 改动原因：接入设备级侧栏排序偏好读写；业务背景：设置页提供侧栏排序选择器；影响范围：RepoSetsScreen
+import { useSafeSettings } from "../store/use-device-ui-store-sync"; // 复用设备设置的 SDK 能力检测。
+import { submitSidebarSort } from "./sidebar-sort-submit"; // 在选择事件内发起原生设备排序的 revision 保存。
 import {
   AiWorkspaceSettingsSchema, // 改动原因：补齐与校验主机级 AI 工作区规划默认配置；业务背景：MRA-001 设置页；影响范围：RepoSetsScreen.tsx
   DEFAULT_CLONE_BASE_DIR, // 公共克隆目录默认常量 ~/paseo-repos
@@ -31,6 +39,7 @@ import {
   SafeAliasSchema,
   SafeBranchNameSchema,
   pluginSettings,
+  sidebarSortSettings, // 原生排序使用专用设备文档。
   type MultiRepoSettings,
   type RepositorySet,
   type RepositorySetItem,
@@ -128,6 +137,64 @@ function GitProjectCheckRow({
 function createSetId(): string {
   return `set-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
+
+const SIDEBAR_SORT_OPTIONS: readonly { readonly label: string; readonly value: SidebarSortMode }[] = [
+  { value: "default", label: "当前顺序" },
+  { value: "recent_activity", label: "最近活跃" },
+  { value: "newest", label: "最新创建" },
+  { value: "name", label: "按名称" },
+];
+
+function SidebarSortSelect({ value, onValueChange, disabled }: { // 两端沿用相同选项、文案及 SDK 选择器。
+  readonly value: SidebarSortMode; // 由当前平台的偏好提供选中值。
+  readonly onValueChange: (value: SidebarSortMode) => void; // 选择事件交给对应平台处理。
+  readonly disabled?: boolean; // 原生文档未就绪或提交期间禁止变更。
+}) { // 渲染既有侧栏排序设置行。
+  return (
+    <SettingsSelect
+      label="侧栏排序"
+      hint="选择左侧工作区与会话列表的排序方式，保存后即时生效并保存在当前设备"
+      value={value}
+      options={SIDEBAR_SORT_OPTIONS}
+      onValueChange={onValueChange}
+      disabled={disabled}
+    />
+  ); // 结束共用设置行。
+} // 结束共用排序选择器。
+
+function WebSidebarSortSection() { // Web 继续读写原本的 localStorage 偏好。
+  const uiState = useUiStore(); // 订阅本地 UI 状态。
+  return <SidebarSortSelect value={uiState.sidebarSortMode} onValueChange={setSidebarSortMode} />; // 沿用 Web 排序读写动作。
+} // 结束 Web 分支。
+
+function NativeSidebarSortSection() { // 只有原生端挂载 SDK 排序文档订阅。
+  const settings = useSafeSettings(sidebarSortSettings); // 订阅侧栏消费的同一设备文档。
+  const toast = useToast(); // 保存失败时在仍挂载的页面提示用户。
+  const [busy, setBusy] = useState(false); // 锁定交互直到保存及失败恢复完成。
+  const inFlightRef = useRef(false); // 防止 React 下一次渲染前重复提交。
+  const isMountedRef = useRef(false); // 异步恢复前确认当前实例仍挂载。
+  useLayoutEffect(() => { // 在提交和卸载时同步记录生命周期。
+    isMountedRef.current = true; // 允许已挂载选择器发起保存。
+    return () => { isMountedRef.current = false; }; // 阻止退出后重载或写入 React 状态。
+  }, []); // 作用范围仅当前设置页实例。
+
+  const readySettings = settings?.status === "ready" ? settings : null; // 只有 ready 状态可读取排序值与 revision。
+  const handleValueChange = (value: SidebarSortMode) => { // 原生选择事件直接发起保存。
+    void submitSidebarSort(readySettings, value, { // 在事件返回前触发 SDK 写入。
+      isMountedRef, // 跟踪退出设置页后的生命周期。
+      inFlightRef, // 保护同渲染提交间隙。
+      onBusyChange: setBusy, // 仅在仍挂载时恢复选择器。
+      onSaveError: () => toast.error("侧栏排序保存失败，请重试"), // 保存失败后允许重试。
+    }); // 结束原生排序提交。
+  }; // 结束选择事件处理。
+  return (
+    <SidebarSortSelect
+      value={readySettings?.values.sidebarSortMode ?? "default"}
+      disabled={!readySettings || readySettings.saving || busy || inFlightRef.current}
+      onValueChange={handleValueChange}
+    />
+  ); // 结束原生设置行。
+} // 结束原生排序设置。
 
 /**
  * Repository Sets 与基础工作区路径设置页（注册于 `addSettingsScreen`）。
@@ -561,6 +628,13 @@ export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
               void handleSaveBaseDir();
             }}
           />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="侧栏显示">
+        <SettingsCard>
+          {/* 按平台挂载排序设置，Web 使用本地 UI 状态，原生使用 SDK 设备文档。 */}
+          {Platform.OS === "web" ? <WebSidebarSortSection /> : <NativeSidebarSortSection />}
         </SettingsCard>
       </SettingsSection>
 

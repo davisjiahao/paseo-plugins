@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"; // 在侧栏提交绘制前同步已加载的设备排序。
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native"; // MSG-001 TC-17：引入 Platform 与 ViewStyle，在 Web 端解除子仓行容器的堆叠上下文锁定以释放真实触控热区；影响范围：MultiRepoSidebar.tsx 内部样式定义
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PluginAgentSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
@@ -33,6 +33,7 @@ import type {
   TopologyChangedEvent, // 改动原因：导入结构化拓扑变更事件类型；业务背景：类型化 watch_topology 订阅回调；影响范围：MultiRepoSidebar.tsx
   WorkspaceSummary,
 } from "../../shared/schema";
+import { sidebarSortSettings } from "../../shared/schema"; // 原生侧栏订阅设置页写入的独立设备文档。
 import {
   MULTI_REPO_WORKSPACES_QUERY_KEY,
   canOpenWorkspaceChangesPanel,
@@ -56,7 +57,7 @@ import {
   toggleHostHeaderNavCollapsed, // 两种工具栏布局共用宿主导航偏好切换。
   useUiStore,
 } from "../store/ui-store";
-import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 非 Web 端挂载设备级 UI Store 持久化同步桥（Web 端返回 null 零开销）
+import { DeviceUiStoreSync, useSafeSettings } from "../store/use-device-ui-store-sync"; // 保留通用设备偏好桥接，并为原生排序订阅复用 SDK 能力检测。
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { SingleWorkspaceArchiveModal } from "../wizard/SingleWorkspaceArchiveModal"; // 改动原因：引入独立单仓/linked worktree 安全归档确认弹窗；业务背景：解耦多仓弹窗并最小化与并行分支冲突；影响范围：MultiRepoSidebar.tsx
@@ -115,6 +116,7 @@ import {
   type AgentTreeNode,
   type MultiRepoSessionGroup, // MSG-001：多仓单子仓归位会话分组类型（CONTRACT-MSG001-02/05）
   type ProjectSnapshotLike,
+  type SidebarSortMode, // 复用现有排序模型的输入类型。
   type UnifiedProjectGroupItem,
   type UnifiedSidebarItem,
   type UnifiedWorkspaceEntry,
@@ -142,11 +144,13 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
 interface SidebarWorkspaceItem extends WorkspaceLike {
   readonly ref: WorkspaceRef;
   readonly createdAt: string | null;
+  readonly lastPromptAt: string | null; // 改动原因：投影 SDK 工作区最近提示时间供最近活跃排序复用；业务背景：侧栏可配置排序；影响范围：MultiRepoSidebar
 }
 
 interface SidebarAgentItem extends AgentLike {
   readonly ref: AgentRef;
   readonly createdAt: string;
+  readonly lastActivityAt: string; // 改动原因：投影 SDK 会话最近活跃时间供最近活跃排序复用；业务背景：侧栏可配置排序；影响范围：MultiRepoSidebar
 }
 
 // 改动原因：拆分多仓必含 meta 目标与统一操作菜单目标类型；业务背景：允许 ActionMenu 同时服务多仓、1-repo 聚合工作区与普通单仓/worktree（meta === null）；影响范围：MultiRepoSidebar.tsx
@@ -1667,6 +1671,15 @@ function ProjectGroupSection({
   );
 }
 
+function NativeSidebarSortSync({ onChange }: { readonly onChange: (mode: SidebarSortMode) => void }): null { // 在原生侧栏订阅设备排序。
+  const settings = useSafeSettings(sidebarSortSettings); // 读取设置页保存后由 SDK 推送的同一文档。
+  const mode = settings?.status === "ready" ? settings.values.sidebarSortMode : undefined; // 重载时继续展示最后一次就绪值。
+  useLayoutEffect(() => { // 冷启动读取及后续保存成功时同步排序。
+    if (mode !== undefined) onChange(mode); // 仅应用 SDK 校验过的值。
+  }, [mode, onChange]); // 只处理排序模式发生变化的文档更新。
+  return null; // 不在侧栏布局中占位。
+} // 结束原生排序订阅。
+
 /**
  * 统一工作区侧边栏（Wave 3A-3 重构 + 按项目分组恢复）：
  * 1. 合并单仓按项目分组与多仓工作区为单一列表（使用 `buildUnifiedSidebarModel`，移除双板块与空态卡片）
@@ -1684,6 +1697,8 @@ export function MultiRepoSidebar({
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
   const uiState = useUiStore();
+  const [nativeSortMode, setNativeSortMode] = useState<SidebarSortMode>("default"); // 原生冷启动时先沿用当前顺序。
+  const sortMode = Platform.OS === "web" ? uiState.sidebarSortMode : nativeSortMode; // 模型使用当前平台对应的排序偏好。
   const [hostNavState, setHostNavState] = useState({ available: false, itemCount: 0 }); // 默认隐藏入口，直到宿主导航可定位。
   const hostNavController = useRef<ReturnType<typeof createHostHeaderNavCollapseController> | null>(null); // 保存当前视图实例的控制器。
 
@@ -1763,6 +1778,7 @@ export function MultiRepoSidebar({
         indicator: w.indicator,
         diffStat: w.diffStat,
         createdAt: w.createdAt,
+        lastPromptAt: w.lastPromptAt,
       }),
   });
 
@@ -1807,6 +1823,7 @@ export function MultiRepoSidebar({
         labels: a.labels,
         metadata: a.metadata,
         createdAt: a.createdAt,
+        lastActivityAt: a.lastActivityAt,
       }),
   });
 
@@ -2058,6 +2075,7 @@ export function MultiRepoSidebar({
         gitProjectByScopedDir,
         activeWorkspaceKey,
         searchQuery,
+        sortMode, // 向既有模型传入平台对应的排序模式。
       }),
     [
       activeWorkspaceKey,
@@ -2066,6 +2084,7 @@ export function MultiRepoSidebar({
       multiRepoMap,
       projectSnapshots,
       searchQuery,
+      sortMode, // 排序选择变化时重新构建列表。
       workspaces,
     ],
   );
@@ -2525,6 +2544,8 @@ export function MultiRepoSidebar({
     <View style={[styles.root, { backgroundColor: palette.background }]}>
       {/* 非 Web 端挂载设备级 UI Store 持久化同步桥（与 ChangesPanel / CreateWorkspaceScreen 共享去重调度器，Web 端返回 null） */}
       <DeviceUiStoreSync />
+      {/* 只有原生侧栏挂载独立排序文档订阅。 */}
+      {Platform.OS !== "web" ? <NativeSidebarSortSync onChange={setNativeSortMode} /> : null}
       {/* 需求 2：顶部工具栏支持折叠；折叠后仅保留单行紧凑操作栏，最大化会话列表空间 */}
       {uiState.toolbarCollapsed ? (
         <View style={[styles.toolbarCollapsedRow, { borderBottomColor: palette.guide }]}>
