@@ -16,6 +16,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "check": "tsc --noEmit && for file in tests/e2e/*.mjs; do node --check \"$file\" || exit $?; done && npm test",
     "test": "node --import tsx --test --test-concurrency=2 tests/*.test.ts"
   },
   "devDependencies": {
