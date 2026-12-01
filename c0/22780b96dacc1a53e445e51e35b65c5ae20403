@@ -1,0 +1,37 @@
+docs/specs/multi-repo-ai-workspace/01-prd.md
+  s_d45a0e7d49503e::t_a4cf9f82365d08 1-247
+docs/specs/multi-repo-ai-workspace/02-impact-analysis.md
+  s_416512eebb14b5::t_21313529b7e5f0 1-213
+docs/specs/multi-repo-ai-workspace/03-tech-spec.md
+  s_416512eebb14b5::t_4a309b67740315 1-457
+docs/specs/multi-repo-ai-workspace/04-test-plan.md
+  s_416512eebb14b5::t_d835967b5f5c48 1-248
+docs/specs/multi-repo-ai-workspace/05-tickets.md
+  s_416512eebb14b5::t_0524a6ba3a9246 1-105
+docs/specs/multi-repo-ai-workspace/README.md
+  s_416512eebb14b5::t_8492959f0f54c5 1-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "c022780b96dacc1a53e445e51e35b65c5ae20403",
+  "prompts": {},
+  "sessions": {
+    "s_416512eebb14b5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e1afaf21-7bfc-452c-975c-aba1bc4f15f1",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_d45a0e7d49503e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "69dc65e5-09fa-4893-b0e6-5d0b9256478b",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
