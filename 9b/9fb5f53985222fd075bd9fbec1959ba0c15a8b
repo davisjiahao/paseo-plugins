@@ -1,0 +1,23 @@
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_f426343e1df7a2::t_c14d79f39e1a5e 103,166-167
+paseo-multi-repo/client/sidebar/sidebar-model.ts
+  s_f426343e1df7a2::t_c441e1be5a72df 875-905,910-912,914
+paseo-multi-repo/tests/sidebar-model.test.ts
+  s_f426343e1df7a2::t_3d844a9a63e85a 2-3,23-25,2442-2602
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612012045.42",
+  "base_commit_sha": "9b9fb5f53985222fd075bd9fbec1959ba0c15a8b",
+  "prompts": {},
+  "sessions": {
+    "s_f426343e1df7a2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b533c9f9-bf07-44a8-9c50-b25a6a282d3d",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
