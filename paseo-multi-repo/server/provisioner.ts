@@ -1642,11 +1642,15 @@ async function removeVerifiedWorktree( // 为插件自己控制的 Git 删除提
     const current = await readWorktreeRemovalIdentity(worktreePath); // 检测安全检查期间的物理目录替换
     if (current.realPath !== target.realPath || current.adminPath !== target.adminPath || current.identity !== target.identity) throw new Error("工作树身份已变化，保留现场"); // 不在替换目标上执行删除
     const branch = (await runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"], { allowExit: [1] })).trim(); // 识别当前 HEAD 是否依赖工作树自身的引用
-    if (!branch && verifiedHeadSha) { // 游离提交必须能从工作树之外的持久引用找回
-      const durable = await runGit(worktreePath, ["for-each-ref", "--contains", verifiedHeadSha, "--count=1", "refs/heads", "refs/remotes", "refs/tags"]); // 独立验证已观察提交的可恢复性
-      if (!durable.trim()) throw new Error("detached HEAD 缺少持久引用，保留现场"); // 即使文件干净也禁止丢失提交
-    } // 完成游离提交保护
+    if (!branch && verifiedHeadSha && !force) { // 普通移除仍要求游离提交已有共享引用，人工确认的强删可保留不可达提交后移除
+      const durable = await runGit(worktreePath, ["for-each-ref", "--contains", verifiedHeadSha, "--count=1", "refs/heads", "refs/remotes", "refs/tags"]); // 校验普通移除当时的共享可达性
+      if (!durable.trim()) throw new Error("detached HEAD 缺少持久引用，保留现场"); // 普通移除拒绝没有共享引用的游离提交
+    } // 完成普通移除的共享引用检查
     if (await readWorktreeHead(worktreePath) !== verifiedHeadSha) throw new Error("工作树 HEAD 已变化，保留现场"); // 持 Git 锁复核刚通过检查的 SHA
+    if (!branch && verifiedHeadSha) { // 普通和强制移除都要在共享引用可变时保护已复核的游离提交
+      const preservedRef = `refs/paseo/preserved-detached/${Date.now()}-${crypto.randomUUID()}-${verifiedHeadSha.slice(0, 12)}`; // 以时间、随机值和短 SHA 生成合法且可定位的恢复引用名
+      await runGit(repoRoot, ["update-ref", "--no-deref", preservedRef, verifiedHeadSha, ""]); // 原子新建源仓直接引用且禁止覆盖，写入失败即停止删盘并保留 Git 诊断
+    } // 独立引用在工作树移除后继续保留提交
     const args = ["worktree", "remove", ...(force ? ["--force"] : []), worktreePath]; // 普通移除保留 Git 自身脏文件保护
     await runGit(repoRoot, args); // 在 HEAD 写保护仍生效时实际移除
   } finally { // Git 成功移除时管理目录连锁文件一起消失
@@ -2883,7 +2887,7 @@ export async function detachRepo(
       try {
         await opts.hooks?.beforeWorktreeRemove?.(); // 可选测试账本与故障注入钩子
         await removeVerifiedWorktree(target, async (verifiedHeadSha) => { // Meta 双写以后冻结工作树并复验，以便失败时恢复
-          if (input.force) return; // 显式强删已通过人工确认，仍须通过 Git 身份与 HEAD 门禁
+          if (input.force) return; // 显式强删已通过人工确认，仍须核验 Git 身份和 HEAD，并为游离提交建立保护引用
           const finalSafety = await evaluateRepoDetachSafety(target, verifiedHeadSha); // 双写期间外部 Git 操作可能改变目标状态
           if (!finalSafety.detachSafeToRemove) throw new Error(`[REPO_NOT_CLEAN] ${finalSafety.reasons.join("；")}`); // 交给既有双向补偿恢复原 Meta
         }, input.force); // 通过复验且 HEAD 无漂移后才允许 Git 删除

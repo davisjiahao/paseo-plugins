@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type SpawnOptions } from "node:child_process"; // 用独立 Git 进程制造移除竞态并注入探测故障
+import { existsSync } from "node:fs"; // 用 Git 的实际锁文件定位最终可达性检查
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -3766,3 +3767,76 @@ test("Retro P1-2 执行受管移除时 Git HEAD 锁仍阻止外部切换", async
     configureGitExecForTest(); // 清除本用例的故障注入
   } // 完成补偿入口验证
 }); // 结束 Git HEAD 锁反例
+
+for (const force of [false, true]) { // 普通与人工强删入口分别生成一组回归
+  test(`Retro R3 ${force ? "强删不可达" : "最后共享分支消失"}仍保护 detached 提交`, async (t) => { // 分别验证成功保护和失败补偿
+    for (const failProtection of [false, true]) { // 同一入口分别验证真实写引用和注入非零退出
+      await t.test(failProtection ? "保护引用写入失败时回滚 Meta 并保留工作树" : "移除前写保护引用且移除后提交仍可达", async (sub) => { // 单独记录每条红绿证据
+        const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "mrs-retro-preserve-")); // 隔离每个真实 Git 夹具
+        sub.after(() => fs.rm(sandbox, { recursive: true, force: true })); // 只清理本例创建的目录
+        const repoA = await initRealGitRepo(path.join(sandbox, "repo-a")); // 目标工作树的源仓
+        const repoB = await initRealGitRepo(path.join(sandbox, "repo-b")); // 保留第二个成员以通过末仓护栏
+        const mock = createMockPaseoApi(); // 提供无会话和终端占用的宿主
+        const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: path.join(sandbox, "workspaces") }); // 绑定本例受管聚合根
+        const ws = await createMultiRepoWorkspace(mock.api, settings, { title: "Retro R3", slug: "retro-r3", repos: [ // 经正常建区入口注册两棵工作树
+          { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/retro-a" }, // 普通卸载以 main 为对比基准
+          { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/retro-b" }, // 兄弟成员独立保留
+        ] }); // 完成真实工作区建档
+        const target = ws.meta.repos[0]!; // 只对目标成员注入 Git 竞态
+        await runGit(target.worktreePath, ["switch", "--detach"]); // 使目标 HEAD 独立于原特性分支
+        await runGit(target.worktreePath, ["commit", "--allow-empty", "-m", "detached-only commit"]); // 生成无脏文件的新游离提交
+        const sha = (await runGit(target.worktreePath, ["rev-parse", "HEAD"])).trim(); // 记录必须保护的真实 SHA
+        const sharedRefs = ["for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"]; // 查询普通检查承认的全部共享引用
+        if (!force) { // 普通路径需在检查时同时满足可达性和领先计数为零
+          await runGit(repoA, ["switch", "-c", "source-base"]); // 源仓主工作树留在旧提交，使 main 可被独立删除
+          await runGit(repoA, ["update-ref", "refs/heads/main", sha]); // 仅 main 持有游离提交并充当普通卸载基准
+        } // 强删夹具保留无共享引用的初始状态
+        assert.equal((await runGit(repoA, sharedRefs)).trim(), force ? "" : "refs/heads/main"); // 确认共享引用的初始条件真实成立
+        assert.equal(await runGit(target.worktreePath, ["status", "--porcelain"]), ""); // 两组均为干净工作树
+        const lockPath = (await runGit(target.worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "HEAD.lock"])).trim(); // 只在最终持锁阶段触发删除屏障
+        const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME); // 读取待回滚的磁盘 Meta
+        const beforeMirror = await fs.readFile(mirrorPath, "utf8"); // 保存镜像原始字节
+        const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保存宿主原始 Meta
+        const protectedRefs = ["for-each-ref", "--format=%(objectname)", "refs/paseo/preserved-detached"]; // 同时核对保护命名空间与引用对象
+        const sourceGit = (...args: string[]) => spawnSync("git", ["-C", repoA, ...args], { encoding: "utf8" }); // 使用独立 Git 进程绕过注入
+        let deleteStatus: number | null | undefined; // 区分屏障未命中和真实删除退出码
+        let removeArgs: readonly string[] | undefined; // 记录真正进入移除调用的参数
+        let protectedBeforeRemove: string | undefined; // 在 Git 删除前读取已落盘的引用对象
+        configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 拦截最窄的 Git 调用边界
+          if (args[0] === "update-ref" && args.some((arg) => arg.startsWith("refs/paseo/preserved-detached/")) && failProtection) { // 只阻断本次独立保护引用写入
+            return spawn(process.execPath, ["-e", "process.stderr.write('preserved ref write denied'); process.exitCode = 1"], opts); // 模拟 Git 非零退出并保留诊断
+          } // 完成保护写入故障注入
+          if (args[0] === "worktree" && args[1] === "remove" && args.includes(target.worktreePath)) { // 观察目标工作树真正的删除调用
+            removeArgs = args; // 保存普通或强制删除参数
+            protectedBeforeRemove = sourceGit(...protectedRefs).stdout.trim(); // 在启动删除前读取源仓持久引用
+          } // 完成移除前取证
+          const child = spawn(command, args, opts); // 其余命令仍执行真实 Git
+          if (!force && opts.cwd === target.worktreePath && args[0] === "for-each-ref" && args.includes("--contains") && existsSync(lockPath)) { // 只拦截 HEAD 锁下的最后一次可达性检查
+            child.prependOnceListener("close", () => { // Git 已返回旧结果，生产端尚未收到完成回调
+              deleteStatus = sourceGit("update-ref", "-d", "refs/heads/main", sha).status; // 外部进程用 CAS 删除最后一个共享分支
+            }); // 删除后才让生产端处理旧检查结果
+          } // 完成确定性并发屏障安装
+          return child; // 将原子进程交回执行器等待
+        }) as typeof spawn }); // 适配执行器使用的三参数重载
+        sub.after(() => configureGitExecForTest()); // 失败时也恢复 Git 执行器
+        const input = { workspaceId: ws.workspaceId, repoId: target.id, ...(force ? { force, confirmAlias: target.alias } : {}) }; // 强删提交精确别名确认
+        if (failProtection) { // 保护失败后禁止进入不可逆移除
+          await assert.rejects(detachRepo(mock.api, input), /preserved ref write denied/); // 验证调用方收到实际 Git 写入诊断
+          assert.equal(removeArgs, undefined); // 失败路径不发出 worktree remove
+          assert.equal(await readWorktreeHead(target.worktreePath), sha); // 原工作树仍保有游离提交
+          assert.deepEqual(mock.store.get(ws.workspaceId)!.metadata, beforeMeta); // 宿主 Meta 完整回滚
+          assert.equal(await fs.readFile(mirrorPath, "utf8"), beforeMirror); // 磁盘 Meta 逐字节回滚
+        } else { // 保护成功后允许普通或经确认的强制删除
+          const result = await detachRepo(mock.api, input); // 走正常卸载入口与硬护栏
+          assert.equal(result.removedRepoId, target.id); // 验证移除的是目标成员
+          assert.deepEqual(removeArgs, ["worktree", "remove", ...(force ? ["--force"] : []), target.worktreePath]); // 确认实际 Git 移除模式
+          if (!force) assert.equal(deleteStatus, 0, "必须在最终可达性检查后成功删除最后一个共享分支"); // 先确认真实竞态发生，再核对保护引用
+          assert.equal(protectedBeforeRemove, sha, "移除命令启动前即应有独立持久引用"); // 顺序错或遗漏会使普通路径报红
+          await assert.rejects(fs.access(target.worktreePath), { code: "ENOENT" }); // 确认目标工作树实际移除
+          assert.equal((await runGit(repoA, protectedRefs)).trim(), sha); // 移除后源仓保护引用仍指向原提交
+        } // 完成成功或补偿行为核验
+        assert.equal(await runGit(repoA, sharedRefs), ""); // 最终确认原有分支、远端和标签均无法到达提交
+      }); // 收尾单个真实用例
+    } // 完成保护成功和失败的对照
+  }); // 完成当前移除入口的回归组
+} // 完成两组 detached 保护回归
