@@ -1,0 +1,37 @@
+paseo-multi-repo/client/settings/RepoSetsScreen.tsx
+  s_0c42e7a5dbf7bd::t_ff56509bd3c4f9 1-2,22,26-32,42,141-198,634-640
+paseo-multi-repo/client/settings/sidebar-sort-submit.ts
+  s_0c42e7a5dbf7bd::t_1ec2a3dd5b7e98 1-40
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_0c42e7a5dbf7bd::t_d79e968f44d31b 1,36,60,118,146,152,1672-1680,1698-1699,1779,1824,2076,2085,2545-2546
+paseo-multi-repo/client/sidebar/sidebar-model.ts
+  s_0c42e7a5dbf7bd::t_c21e473b676a5c 5-6,25-26,66-67,305-400,406-409,444,465,731,835,842,1365-1484,1497,1510,1549-1551,1585,1683-1694,1699
+paseo-multi-repo/client/store/ui-store.ts
+  s_0c42e7a5dbf7bd::t_ef06a8fd513432 4,7,113-114,139,180-186,352,697,723,734,837,1209,1737-1747
+paseo-multi-repo/client/store/use-device-ui-store-sync.ts
+  s_0c42e7a5dbf7bd::t_df9969ffab35d4 19,21
+paseo-multi-repo/shared/schema.ts
+  s_0c42e7a5dbf7bd::t_67b9b4c0a120af 499-509
+paseo-multi-repo/tests/device-ui-store-sync.test.ts
+  s_0c42e7a5dbf7bd::t_75073b0e940b55 116,123,158,175,181
+paseo-multi-repo/tests/sidebar-sort.test.ts
+  s_0c42e7a5dbf7bd::t_5636a17fab833d 1-781
+paseo-multi-repo/tests/ui-store.test.ts
+  s_0c42e7a5dbf7bd::t_34bc25a3cf2a5c 1537-1582
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612012045.42",
+  "base_commit_sha": "a39b44c695315af731797c138a45c9d7e93d9d1f",
+  "prompts": {},
+  "sessions": {
+    "s_0c42e7a5dbf7bd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f5955b54-019a-4b6f-ad68-068ebf401607",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
