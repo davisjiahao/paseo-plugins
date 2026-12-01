@@ -1,0 +1,177 @@
+paseo-control-center/.gitignore
+  s_1737b684a40ea6::t_17925e52df9c67 1-2
+paseo-control-center/GLOSSARY.md
+  s_c0389d13221811::t_a2dee71499dd37 1-65
+paseo-control-center/client/shell/ControlCenterScreen.tsx
+  s_033b2b22984d6e::t_6a03802cf4dcc3 1-547
+paseo-control-center/client/shell/SettingsScreen.tsx
+  s_033b2b22984d6e::t_fdb4df34a94cf0 1-230
+paseo-control-center/client/shell/TakeoverModal.tsx
+  s_033b2b22984d6e::t_238598934955dd 1-184
+paseo-control-center/client/shell/styles.tsx
+  s_033b2b22984d6e::t_05d39a7fac2613 1-150
+paseo-control-center/client/tabs/hooks/index.tsx
+  s_033b2b22984d6e::t_954a6a6afe9cfd 1-38
+paseo-control-center/client/tabs/mcp/index.tsx
+  s_033b2b22984d6e::t_280204f9f4eaa6 1-39
+paseo-control-center/client/tabs/providers/index.tsx
+  s_033b2b22984d6e::t_750f720ac42b2e 1-39
+paseo-control-center/client/tabs/skills/index.tsx
+  s_033b2b22984d6e::t_4ff136b66fed5e 1-38
+paseo-control-center/index.client.tsx
+  s_033b2b22984d6e::t_a4a4de63476f00 1-52
+paseo-control-center/index.server.ts
+  s_033b2b22984d6e::t_03d48f75cfc9c9 1-413
+paseo-control-center/package-lock.json
+  s_4637a5b91fb36f::t_4fe2aa5d69e377 1-5533
+paseo-control-center/package.json
+  s_c0389d13221811::t_5c6eb41b8d4510 1-34
+paseo-control-center/paseo-plugin.json
+  s_c0389d13221811::t_afb8801f39bfce 1-9
+paseo-control-center/server/core/adapters/agy.ts
+  s_b4115b7612acaa::t_a49e8a407b25db 1-258
+paseo-control-center/server/core/adapters/claude.ts
+  s_b425a5ec134d55::t_f09afca43a8747 1-325
+paseo-control-center/server/core/adapters/codex.ts
+  s_b4115b7612acaa::t_0946f6254f93c0 1-340
+paseo-control-center/server/core/adapters/index.ts
+  s_b425a5ec134d55::t_ddc14229516e8b 1-39
+paseo-control-center/server/core/adapters/opencode.ts
+  s_b425a5ec134d55::t_63340cb0644538 1-370
+paseo-control-center/server/core/adapters/paseo.ts
+  s_b425a5ec134d55::t_d6f3f867ea9ea7 1-240
+paseo-control-center/server/core/adapters/pi.ts
+  s_b425a5ec134d55::t_9a0dd4f2caed26 1-476
+paseo-control-center/server/core/adapters/toml-patcher.ts
+  s_b4115b7612acaa::t_e5133aaac2f003 1-218
+paseo-control-center/server/core/adapters/types.ts
+  s_b4115b7612acaa::t_22d82b62d9cca3 1-156
+paseo-control-center/server/core/atomic-fs.ts
+  s_e2070a58c1d74b::t_1b0aefd2db72a5 1-171
+paseo-control-center/server/core/clock.ts
+  s_e2070a58c1d74b::t_3028d5009b13fa 1-51
+paseo-control-center/server/core/config-store.ts
+  s_4637a5b91fb36f::t_f23e085dee1524 1-164
+paseo-control-center/server/core/faults.ts
+  s_e2070a58c1d74b::t_19963a631101b4 1-81
+paseo-control-center/server/core/http-server.ts
+  s_b425a5ec134d55::t_66525c1de23159 1-230
+paseo-control-center/server/core/lifecycle.ts
+  s_e2070a58c1d74b::t_10a1fdda5946e3 1-89
+paseo-control-center/server/core/module-context.ts
+  s_b4115b7612acaa::t_16063018963ece 1-44
+paseo-control-center/server/core/paths.ts
+  s_e2070a58c1d74b::t_971b267e3be988 1-153
+paseo-control-center/server/core/redactor.ts
+  s_e2070a58c1d74b::t_3a7362a5dae13b 1-112
+paseo-control-center/server/core/secrets-vault.ts
+  s_4637a5b91fb36f::t_ee609093fd6ba0 1-404
+paseo-control-center/server/core/snapshot-service.ts
+  s_4637a5b91fb36f::t_1c31d2d959f3bd 1-298
+paseo-control-center/server/core/takeover-tx.ts
+  s_b4115b7612acaa::t_d5e7e71808510b 1-711
+paseo-control-center/server/modules/hooks/index.ts
+  s_bff796d432a1fe::t_9d995baf61caea 1-7
+paseo-control-center/server/modules/mcp/index.ts
+  s_bff796d432a1fe::t_5d6fbcddb68e78 1-7
+paseo-control-center/server/modules/providers/index.ts
+  s_bff796d432a1fe::t_8be46c98c7363f 1-7
+paseo-control-center/server/modules/skills/index.ts
+  s_bff796d432a1fe::t_92dddd2f9e0628 1-7
+paseo-control-center/shared/budget.ts
+  s_c0389d13221811::t_ddbd52e1907c0b 1-71
+paseo-control-center/shared/constants.ts
+  s_c0389d13221811::t_99474b2122cbaa 1-28
+paseo-control-center/shared/magpie-detect.ts
+  s_c0389d13221811::t_d653eaccf6f4d5 1-51
+paseo-control-center/shared/rpc.ts
+  s_b4115b7612acaa::t_28e7e4afa024d9 1-745
+paseo-control-center/shared/settings.ts
+  s_b4115b7612acaa::t_428bb65fe5a51a 1-86
+paseo-control-center/shared/types.ts
+  s_b4115b7612acaa::t_46095df6ef5daa 1-192
+paseo-control-center/tests/core/core.test.ts
+  s_b425a5ec134d55::t_6c37095aa706c2 1-1501
+paseo-control-center/tests/core/helpers/SandboxPathGuard.ts
+  s_b4115b7612acaa::t_5dc5767857250b 1-69
+paseo-control-center/tests/core/helpers/fixtures.ts
+  s_b425a5ec134d55::t_a54898d083abf5 1-561
+paseo-control-center/tests/core/helpers/runner.ts
+  s_b4115b7612acaa::t_48d078f667a511 1-280
+paseo-control-center/tests/core/helpers/sandbox.ts
+  s_b425a5ec134d55::t_5dd820da89604c 1-462
+paseo-control-center/tsconfig.json
+  s_c0389d13221811::t_503cf3a1dc45a4 1-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "7a1c6d1589247b53dfc0f4a82443b561d8569d2e",
+  "prompts": {},
+  "sessions": {
+    "s_033b2b22984d6e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d6bcd56b-e235-4a8a-bca7-ee73f6855d07",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_1737b684a40ea6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "84ee4cc4-1c1b-4382-be1f-f2b6a79b7db2",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_4637a5b91fb36f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92cc5042-81b5-4b09-89b3-1e751f44a9e0",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_b4115b7612acaa": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bb2774ed-922a-4f23-b02a-ed7d950f2425",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_b425a5ec134d55": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "145ae4a1-2e33-40d3-915b-87a0c2c62a70",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bff796d432a1fe": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1351460d-b79a-44bf-a9f8-c67cd342f450",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_c0389d13221811": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a655b416-af97-4c6a-978b-8518a9ff4500",
+        "model": "gemini-4-hydrogen-low"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_e2070a58c1d74b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3a33b624-c00a-4fcc-b6ee-bc282bb9fde1",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
