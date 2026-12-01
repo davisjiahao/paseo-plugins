@@ -10,7 +10,12 @@ import { View } from "react-native";
 import {
   clearTrackedAgents,
   createPersistedUsageRpcFetcher,
+  // 原因：引入主会话合并后 Token 缓存、回合计时读取与 LRU 保护 pin/unpin 方法，避免流式丢 I/O、冻结耗时漂移与无关写入驱逐；业务背景：Dock 顶栏展示主会话耗时与 Token 及修复 CR P1-3；影响范围：index.client.tsx。
+  getTrackedAgentLastKnownUsage,
+  getTrackedAgentTurnTiming,
+  pinTrackedAgent,
   removeTrackedAgent,
+  unpinTrackedAgent,
   upsertTrackedAgent,
 } from "./client/agent-store";
 import { SessionDockSettingsScreen } from "./client/settings-screen";
@@ -33,6 +38,8 @@ import {
 } from "./client/web";
 import {
   getSubagentDockList,
+  // 原因：引入统一快照单调新鲜度判定函数，与 TrackedAgentStore 共用口径拦截乱序旧快照；业务背景：修复 CR P1-1 展示快照与计时/用量同步防倒退；影响范围：index.client.tsx。
+  isStaleAgentSnapshot,
   type SubagentSnapshotLike,
 } from "./shared/subagents";
 import {
@@ -80,6 +87,21 @@ export default function contribute(client: PluginClientContext) {
       reconcilePills();
     }
   });
+
+  // 原因：统一封装 Agent 快照写入入口，前置结合最新回合计时记录执行单调新鲜度校验，确保展示快照 agentsById 与 trackedAgentStore 原子接受同一更新并杜绝展示/用量/计时脑裂；业务背景：修复 CR P1-1 及定向复核组合边界 1/2；影响范围：startAgentSync。
+  function applyAgentSnapshot(agent: SubagentSnapshotLike): boolean {
+    // 原因：先读取当前已缓存的最新快照与全局 TrackedAgentStore 回合计时记录用于权威新鲜度比对；业务背景：共享高水位时间戳与已忽略滞留旧回合元数据，防止旧帧重放或无消息时间旧终态击穿入口；影响范围：applyAgentSnapshot。
+    const prev = agentsById.get(agent.id) ?? null;
+    const prevTurnTiming = getTrackedAgentTurnTiming(agent.id);
+    // 原因：严格早于高水位、已结算同回合重放或命中已忽略滞留旧回合的乱序帧直接忽略且不触达 trackedAgentStore；业务背景：保证展示层与计时/用量层一致；影响范围：applyAgentSnapshot。
+    if (isStaleAgentSnapshot(prev, agent, prevTurnTiming)) {
+      return false;
+    }
+    // 原因：通过新鲜度校验后原子写入本地展示映射与全局 TrackedAgentStore；业务背景：统一实时流与分页同步写入路径；影响范围：applyAgentSnapshot。
+    agentsById.set(agent.id, agent);
+    upsertTrackedAgent(agent);
+    return true;
+  }
 
   function notifyListeners(): void {
     for (const listener of listeners) {
@@ -266,13 +288,17 @@ export default function contribute(client: PluginClientContext) {
     const currentAgent = agentId ? agentsById.get(agentId) : undefined;
     const isCurrentMainSession = Boolean(agentId && isMainDockAgent(currentAgent));
 
-    // 原因：将 SessionTimelineMonitor 生命周期绑定到 Web 环境且当前挂载的主会话 owner，原生端或非主会话不激活监控，切走/卸载时按当前 owner 释放全部订阅与定时器；业务背景：合并移动端 P0 修复与 CR P1-1 第 1 项；影响范围：setActiveAgent 生命周期。
+    // 原因：将 SessionTimelineMonitor 生命周期及 TrackedAgentStore 主会话 LRU 保护绑定到 Web 环境且当前挂载的主会话 owner，原生端或非主会话不激活，切走/卸载时按当前 owner 与引用计数精确释放；业务背景：合并移动端 P0、CR P1-1 与 CR P1-3 修复；影响范围：DockControllerIcon。
     useEffect(() => {
       if (!agentId || !webSupported || !isCurrentMainSession) return;
+      // 原因：挂载当前打开的主会话时递增 LRU 保护引用计数，防止无关 Agent 写入驱逐其冻结计时与合并用量；业务背景：修复 CR P1-3；影响范围：DockControllerIcon。
+      pinTrackedAgent(agentId);
       const owner = Symbol("dock-monitor-owner");
       activeMonitorOwner = owner;
       monitor.setActiveAgent(agentId, buildAgentMeta(agentId));
       return () => {
+        // 原因：面板卸载或切换主会话时递减对应 agentId 的 LRU 保护引用计数，不误解除其他仍在挂载同一会话的面板；业务背景：修复 CR P1-3 多面板安全释放；影响范围：DockControllerIcon。
+        unpinTrackedAgent(agentId);
         if (activeMonitorOwner === owner) {
           activeMonitorOwner = null;
           monitor.setActiveAgent(null);
@@ -314,6 +340,9 @@ export default function contribute(client: PluginClientContext) {
         unmountSubagentDock(platform, agentId);
         return;
       }
+      // 原因：读取主会话经 agent-store 合并后的最新 Token 用量与回合计时记录并透传给 Web Dock 顶栏；业务背景：防止流式刷新丢失 I/O 明细且支持多轮本轮/总耗时展示；影响范围：syncSubagentDock。
+      const mainAgentUsage = getTrackedAgentLastKnownUsage(agentId);
+      const mainAgentTurnTiming = getTrackedAgentTurnTiming(agentId);
       syncSubagentDock({
         platform,
         anchorEl: anchorRef.current,
@@ -329,6 +358,9 @@ export default function contribute(client: PluginClientContext) {
               remoteState: monitorSnap.remoteState,
               activeTurnId: monitorSnap.activeTurnId,
               mainAgentStatus: agent?.status,
+              mainAgent: agent ?? null,
+              mainAgentUsage,
+              mainAgentTurnTiming,
               steerPending: monitorSnap.steerPending,
               steerError: monitorSnap.steerError,
               summaryRefreshPending: monitorSnap.summaryRefreshPending,
@@ -338,6 +370,9 @@ export default function contribute(client: PluginClientContext) {
             }
           : {
               mainAgentStatus: agent?.status,
+              mainAgent: agent ?? null,
+              mainAgentUsage,
+              mainAgentTurnTiming,
             },
         onSteer: async (issueKey) => {
           // 原因：点击瞬间实时读取 monitor.getSnapshot().activeTurnId 而非渲染闭包旧值；业务背景：防止跨回合点击发错 turnId；影响范围：手动 Steer 回调。
@@ -525,15 +560,29 @@ export default function contribute(client: PluginClientContext) {
   }
 
   async function startAgentSync() {
+    // 原因：记录初始分页拉取期间已由实时 subscribe 更新或删除过的 agentId 集合，避免迟到的首屏/后续分页回包覆盖较新实时事件或复活已删 Agent；业务背景：修复 CR P1-1 首次同步竞态；影响范围：startAgentSync。
+    const subscribedIdsDuringInitialSync = new Set<AgentId>();
+    // 原因：标记是否处于初始分页同步追踪窗口内，无论成功完成、提前 disposed 返回还是 agents.list 拒绝抛错，均在 finally 中关闭并清空去重集合以防内存持续累积；业务背景：修复 CR P2 异常路径清理；影响范围：startAgentSync。
+    let trackingInitialSubscribeIds = true;
     try {
       unsubscribeAgentUpdates = client.paseo.agents.subscribe((update) => {
         if (disposed) return;
         if (update.kind === "upsert") {
-          agentsById.set(update.agent.id, update.agent);
-          upsertTrackedAgent(update.agent);
+          // 原因：初始分页追踪窗口内登记该实时更新 ID，供后续合并分页时跳过旧条目；业务背景：修复 CR P1-1；影响范围：startAgentSync。
+          if (trackingInitialSubscribeIds) {
+            subscribedIdsDuringInitialSync.add(update.agent.id);
+          }
+          // 原因：经统一新鲜度入口写入，若为严格过期的乱序旧帧则跳过且不触发多余重算与重绘；业务背景：修复 CR P1-1 实时流乱序保护；影响范围：startAgentSync。
+          if (!applyAgentSnapshot(update.agent)) {
+            return;
+          }
           // 原因：upsert 后立即对齐当前活跃主槽与子槽元信息及资格；业务背景：CR P1-1 保持列表状态与监控槽一致；影响范围：startAgentSync。
           syncActiveMonitorAfterStoreChange();
         } else if (update.kind === "remove") {
+          // 原因：初始分页追踪窗口内登记该已删 ID，阻断迟到分页把已删 Agent 重新写回；业务背景：修复 CR P1-1；影响范围：startAgentSync。
+          if (trackingInitialSubscribeIds) {
+            subscribedIdsDuringInitialSync.add(update.agentId);
+          }
           agentsById.delete(update.agentId);
           removeTrackedAgent(update.agentId);
           // 原因：Agent 列表 remove 后立即同步监控槽释放已删除的主会话或子 Agent 订阅；业务背景：CR P1-1 第 2 项；影响范围：startAgentSync。
@@ -559,8 +608,11 @@ export default function contribute(client: PluginClientContext) {
 
       agentSubscription = firstPage.subscription;
       for (const entry of firstPage.entries) {
-        agentsById.set(entry.agent.id, entry.agent);
-        upsertTrackedAgent(entry.agent);
+        // 原因：首屏分页合并时跳过期间已由实时订阅更新或删除的 Agent，防旧列表快照覆写实时态；业务背景：修复 CR P1-1；影响范围：startAgentSync。
+        if (subscribedIdsDuringInitialSync.has(entry.agent.id)) {
+          continue;
+        }
+        applyAgentSnapshot(entry.agent);
       }
 
       let cursor = firstPage.pageInfo.hasMore ? firstPage.pageInfo.nextCursor : null;
@@ -573,11 +625,23 @@ export default function contribute(client: PluginClientContext) {
           },
           page: { limit: AGENT_PAGE_SIZE, cursor },
         });
+        // 原因：每次分页异步 await 返回后立即复查 disposed，防止插件销毁清空 store 后迟到分页回包再次写入污染状态；业务背景：修复 CR P2 销毁期分页回写边界；影响范围：startAgentSync。
+        if (disposed) {
+          return;
+        }
         for (const entry of nextPage.entries) {
-          agentsById.set(entry.agent.id, entry.agent);
-          upsertTrackedAgent(entry.agent);
+          // 原因：后续分页合并时同样跳过期间已由实时订阅处理过的 Agent；业务背景：修复 CR P1-1；影响范围：startAgentSync。
+          if (subscribedIdsDuringInitialSync.has(entry.agent.id)) {
+            continue;
+          }
+          applyAgentSnapshot(entry.agent);
         }
         cursor = nextPage.pageInfo.hasMore ? nextPage.pageInfo.nextCursor : null;
+      }
+
+      // 原因：全量分页收尾前再复查 disposed，避免销毁后触发多余同步；业务背景：防止销毁后触发多余重绘；影响范围：startAgentSync。
+      if (disposed) {
+        return;
       }
 
       // 原因：分页初始同步完成后对齐当前已挂载主会话监控槽元信息；业务背景：补齐分页加载期间新增的子 Agent 监控；影响范围：startAgentSync。
@@ -585,6 +649,10 @@ export default function contribute(client: PluginClientContext) {
       reconcilePills();
     } catch (error) {
       console.warn("[session-dock] Failed to initialize agent sync", error);
+    } finally {
+      // 原因：无论初始化分页成功、提前 disposed 返回还是 agents.list 拒绝抛错，统一关闭初始订阅追踪开关并清空临时去重集合；业务背景：修复 CR P2 异常路径下 subscribedIdsDuringInitialSync 持续累积的问题；影响范围：startAgentSync。
+      trackingInitialSubscribeIds = false;
+      subscribedIdsDuringInitialSync.clear();
     }
   }
 

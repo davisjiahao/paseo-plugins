@@ -1,18 +1,28 @@
 import assert from "node:assert/strict";
+// 原因：引入 node:module 以在隔离单测中拦截原生 UI 依赖并直接验证 index.client.tsx 的 applyAgentSnapshot 入口；业务背景：定向复核组合边界端到端回归；影响范围：tests/agent-store.test.ts。
+import Module from "node:module";
 import test from "node:test";
 import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginPaseoApi } from "@getpaseo/plugin/client";
 // 原因：引入 React 以通过轻量状态槽/效果分发器桩在 Node 单测中直接驱动真实 useTrackedSubagent；业务背景：覆盖 P1-2 ref.refresh/ref.current 经 refState 泄漏链路；影响范围：tests/agent-store.test.ts。
 import React from "react";
 import {
+  clearTrackedAgents,
   createPersistedUsageRpcFetcher,
   createTrackedAgentStore,
   fetchAgentSnapshotFromRef,
+  getTrackedAgent,
+  getTrackedAgentLastKnownUsage,
+  getTrackedAgentTurnTiming,
   resolveSubagentResultCardMeta,
   resolveSubagentTaskCardMeta,
   useTrackedSubagent,
 } from "../client/agent-store";
-import type { SubagentSnapshotLike } from "../shared/subagents";
+import {
+  getMainSessionMetrics,
+  getMainSessionTurnElapsedText,
+  type SubagentSnapshotLike,
+} from "../shared/subagents";
 
 function makeLivePluginAgent(overrides: Partial<PluginAgentSnapshot> & { id: string }): PluginAgentSnapshot {
   return {
@@ -1025,4 +1035,487 @@ test("P1-2 边界 2 回归：result-card -> ref -> 旧 result-card 顺序下不�
     lastKnownUsage: store.getLastKnownUsage(childId),
   });
   assert.equal(meta.tokenSummaryText, "入 1k · 出 750");
+});
+
+test("TrackedAgentStore 追踪主会话回合计时与流式 Token 合并，并在 remove/clear/LRU 上限时正确清理避免泄漏", () => {
+  const store = createTrackedAgentStore({ maxLastKnownUsageEntries: 2 });
+
+  // 原因：验证主会话首轮完整结算 -> 流式二轮仅推 ctx 时保留 I/O 明细并更新 ctx，且同步追踪各轮回合计时；业务背景：主会话顶栏耗时与 Token 稳定性；影响范围：createTrackedAgentStore。
+  store.upsert(
+    {
+      id: "main-1",
+      provider: "antigravity",
+      status: "running",
+      createdAt: "2026-12-01T10:00:00.000Z",
+      activeTurn: { turnId: "t1", startedAt: "2026-12-01T10:01:00.000Z" },
+      updatedAt: "2026-12-01T10:01:30.000Z",
+      lastUsage: {
+        contextWindowUsedTokens: 82_000,
+        inputTokens: 1_800,
+        cachedInputTokens: 87_000,
+        outputTokens: 164,
+      },
+    },
+    Date.parse("2026-12-01T10:01:40.000Z"),
+  );
+  assert.equal(store.getTurnTiming("main-1")?.active, true);
+  assert.equal(store.getTurnTiming("main-1")?.startedAtMs, Date.parse("2026-12-01T10:01:00.000Z"));
+
+  // 转空闲锁定 t1 结束时间，随后无关 idle 刷新不得漂移
+  store.upsert(
+    {
+      id: "main-1",
+      provider: "antigravity",
+      status: "idle",
+      createdAt: "2026-12-01T10:00:00.000Z",
+      activeTurn: null,
+      updatedAt: "2026-12-01T10:02:15.000Z",
+      lastUsage: null,
+    },
+    Date.parse("2026-12-01T10:02:16.000Z"),
+  );
+  const lockedTiming = store.getTurnTiming("main-1");
+  assert.equal(lockedTiming?.active, false);
+  assert.equal(lockedTiming?.endedAtMs, Date.parse("2026-12-01T10:02:15.000Z"));
+
+  store.upsert(
+    {
+      id: "main-1",
+      provider: "antigravity",
+      status: "idle",
+      title: "无关标题更新",
+      createdAt: "2026-12-01T10:00:00.000Z",
+      activeTurn: null,
+      updatedAt: "2026-12-01T10:10:00.000Z",
+    },
+    Date.parse("2026-12-01T10:10:05.000Z"),
+  );
+  assert.equal(store.getTurnTiming("main-1")?.endedAtMs, Date.parse("2026-12-01T10:02:15.000Z"));
+
+  // 新回合流式仅推 ctx：保留上轮 I/O 明细且重置为新回合计时
+  store.upsert(
+    {
+      id: "main-1",
+      provider: "antigravity",
+      status: "running",
+      createdAt: "2026-12-01T10:00:00.000Z",
+      activeTurn: { turnId: "t2", startedAt: "2026-12-01T10:12:00.000Z" },
+      updatedAt: "2026-12-01T10:12:10.000Z",
+      lastUsage: {
+        contextWindowMaxTokens: 200_000,
+        contextWindowUsedTokens: 89_000,
+      },
+    },
+    Date.parse("2026-12-01T10:12:15.000Z"),
+  );
+  assert.equal(store.getTurnTiming("main-1")?.turnId, "t2");
+  assert.equal(store.getTurnTiming("main-1")?.active, true);
+  assert.deepEqual(store.getLastKnownUsage("main-1"), {
+    contextWindowUsedTokens: 89_000,
+    inputTokens: 1_800,
+    cachedInputTokens: 87_000,
+    outputTokens: 164,
+  });
+
+  // 原因：验证 LRU 上限裁剪与 remove()/clear() 及时清理回合计时状态避免内存泄漏；业务背景：资源边界防护；影响范围：createTrackedAgentStore。
+  store.upsert({
+    id: "main-2",
+    provider: "codex",
+    status: "running",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:01:00.000Z",
+  });
+  store.upsert({
+    id: "main-3",
+    provider: "codex",
+    status: "running",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:02:00.000Z",
+  });
+  assert.equal(store.getTurnTiming("main-1"), null, "超出 maxLastKnownUsageEntries 时最旧回合计时应被 LRU 淘汰");
+  assert.ok(store.getTurnTiming("main-2"));
+  assert.ok(store.getTurnTiming("main-3"));
+
+  store.remove("main-2");
+  assert.equal(store.getTurnTiming("main-2"), null, "remove 应清理回合计时状态");
+  assert.ok(store.getTurnTiming("main-3"));
+
+  store.clear();
+  assert.equal(store.getTurnTiming("main-3"), null, "clear 应彻底清空全部回合计时状态");
+});
+
+test("CR P1-1 回归：TrackedAgentStore.upsert 拒绝乱序旧快照覆盖展示快照、冻结计时与较新 Token 用量", () => {
+  // 原因：固定基准时间构造确定性乱序序列；业务背景：CR P1-1 Store 入口单调新鲜度验证；影响范围：createTrackedAgentStore。
+  const baseMs = Date.parse("2026-12-01T10:00:00.000Z");
+  const iso = (sec: number) => new Date(baseMs + sec * 1000).toISOString();
+  const store = createTrackedAgentStore();
+
+  // 原因：先建立 running A(30s) 并推进到 idle(60s) 冻结为 1m 同时写入较新用量；业务背景：复现 CR P1-1 场景；影响范围：TrackedAgentStore.upsert。
+  const runningA: SubagentSnapshotLike = {
+    id: "main-stale",
+    provider: "antigravity",
+    status: "running",
+    createdAt: iso(0),
+    lastUserMessageAt: iso(0),
+    activeTurn: { turnId: "A", startedAt: iso(0) },
+    updatedAt: iso(30),
+    lastUsage: { contextWindowUsedTokens: 40_000, inputTokens: 1_000, outputTokens: 100 },
+  };
+  const idleA60: SubagentSnapshotLike = {
+    id: "main-stale",
+    provider: "antigravity",
+    status: "idle",
+    createdAt: iso(0),
+    lastUserMessageAt: iso(0),
+    activeTurn: null,
+    updatedAt: iso(60),
+    lastUsage: { contextWindowUsedTokens: 88_000, inputTokens: 2_000, outputTokens: 300 },
+  };
+  const idleMeta300: SubagentSnapshotLike = {
+    id: "main-stale",
+    provider: "antigravity",
+    status: "idle",
+    title: "无关标题刷新",
+    createdAt: iso(0),
+    lastUserMessageAt: iso(0),
+    activeTurn: null,
+    updatedAt: iso(300),
+    lastUsage: null,
+  };
+
+  store.upsert(runningA, baseMs + 30_000);
+  store.upsert(idleA60, baseMs + 60_000);
+  // 原因：重放早于 idleA60 的旧 runningA，必须被整体拦截，不得重开回合或用 40k 覆盖 88k 用量；业务背景：CR P1-1；影响范围：TrackedAgentStore.upsert。
+  store.upsert(runningA, baseMs + 70_000);
+  assert.equal(store.get("main-stale")?.status, "idle");
+  assert.equal(store.getTurnTiming("main-stale")?.active, false);
+  assert.equal(store.getLastKnownUsage("main-stale")?.contextWindowUsedTokens, 88_000);
+  assert.equal(store.getLastKnownUsage("main-stale")?.outputTokens, 300);
+
+  // 原因：后续 300s idle 元数据刷新到达后，本轮冻结耗时仍严格保持 1m 而非跳变 5m；业务背景：CR P1-1；影响范围：getMainSessionMetrics。
+  store.upsert(idleMeta300, baseMs + 300_000);
+  const frozenMetrics = getMainSessionMetrics({
+    agent: store.get("main-stale")!,
+    lastKnownUsage: store.getLastKnownUsage("main-stale"),
+    turnTiming: store.getTurnTiming("main-stale"),
+    nowMs: baseMs + 300_000,
+  });
+  assert.equal(frozenMetrics.turnElapsedText, "1m");
+
+  // 原因：启动新回合 running B(125s) 后收到旧 idle A(60s)，必须拒收不得把 B 提前结算为 0s；业务背景：CR P1-1 反方向乱序；影响范围：TrackedAgentStore.upsert。
+  const runningB: SubagentSnapshotLike = {
+    id: "main-stale",
+    provider: "antigravity",
+    status: "running",
+    createdAt: iso(0),
+    lastUserMessageAt: iso(320),
+    activeTurn: { turnId: "B", startedAt: iso(320) },
+    updatedAt: iso(325),
+    lastUsage: { contextWindowUsedTokens: 92_000 },
+  };
+  store.upsert(runningB, baseMs + 325_000);
+  store.upsert(idleA60, baseMs + 326_000);
+  assert.equal(store.get("main-stale")?.status, "running");
+  assert.equal(store.getTurnTiming("main-stale")?.active, true);
+  assert.equal(store.getTurnTiming("main-stale")?.turnId, "B");
+  assert.equal(store.getLastKnownUsage("main-stale")?.contextWindowUsedTokens, 92_000);
+});
+
+test("CR P1-3 回归：低容量下 pinAgent 保护当前打开主会话不被无关写入 LRU 驱逐，多面板计数释放后可正常回收", () => {
+  // 原因：构造极低容量（2 条）验证受 pin 主会话在多次无关 Agent 写入后仍完整保留冻结计时与合并用量；业务背景：修复 CR P1-3 驱逐后 1m 跳变 5m；影响范围：createTrackedAgentStore。
+  const baseMs = Date.parse("2026-12-01T10:00:00.000Z");
+  const iso = (sec: number) => new Date(baseMs + sec * 1000).toISOString();
+  const store = createTrackedAgentStore({ maxLastKnownUsageEntries: 2 });
+
+  // 原因：模拟双面板同时挂载 main-open（引用计数=2）；业务背景：验证多面板安全计数保护；影响范围：pinAgent/unpinAgent。
+  store.pinAgent("main-open");
+  store.pinAgent("main-open");
+
+  store.upsert(
+    {
+      id: "main-open",
+      provider: "antigravity",
+      status: "running",
+      createdAt: iso(0),
+      lastUserMessageAt: iso(0),
+      activeTurn: { turnId: "t1", startedAt: iso(0) },
+      updatedAt: iso(30),
+      lastUsage: { contextWindowUsedTokens: 82_000, inputTokens: 1_800, outputTokens: 164 },
+    },
+    baseMs + 30_000,
+  );
+  store.upsert(
+    {
+      id: "main-open",
+      provider: "antigravity",
+      status: "idle",
+      createdAt: iso(0),
+      lastUserMessageAt: iso(0),
+      activeTurn: null,
+      updatedAt: iso(60),
+      lastUsage: null,
+    },
+    baseMs + 60_000,
+  );
+
+  // 原因：连续写入 3 个无关会话远超容量 2，普通旧会话应被 LRU 淘汰，而被 pin 的 main-open 必须保留；业务背景：CR P1-3；影响范围：setBoundedLruMap。
+  for (const idx of [1, 2, 3]) {
+    store.upsert(
+      {
+        id: `other-${idx}`,
+        provider: "codex",
+        status: "running",
+        createdAt: iso(0),
+        updatedAt: iso(60 + idx * 10),
+        lastUsage: { contextWindowUsedTokens: idx * 1_000 },
+      },
+      baseMs + (60 + idx * 10) * 1000,
+    );
+  }
+
+  assert.equal(store.getTurnTiming("other-1"), null, "未 pin 的最旧普通会话应按 LRU 正常淘汰");
+  assert.equal(store.getTurnTiming("other-2"), null, "未 pin 的次旧普通会话在容量 2 且占 1 个 pin 槽时应被淘汰");
+  assert.ok(store.getTurnTiming("other-3"), "最新普通会话应保留");
+  assert.ok(store.getTurnTiming("main-open"), "受 pin 的当前打开主会话绝不可被驱逐");
+  assert.deepEqual(store.getLastKnownUsage("main-open"), {
+    contextWindowUsedTokens: 82_000,
+    inputTokens: 1_800,
+    outputTokens: 164,
+  });
+
+  // 原因：收到晚 5 分钟的 idle 元数据刷新时，因冻结计时完好保留，主会话指标仍应精确展示 1m 而非回退成 5m；业务背景：CR P1-3 端到端结果校验；影响范围：getMainSessionMetrics。
+  const idleMeta300: SubagentSnapshotLike = {
+    id: "main-open",
+    provider: "antigravity",
+    status: "idle",
+    title: "5 分钟后刷新",
+    createdAt: iso(0),
+    lastUserMessageAt: iso(0),
+    activeTurn: null,
+    updatedAt: iso(300),
+  };
+  store.upsert(idleMeta300, baseMs + 300_000);
+  const metrics = getMainSessionMetrics({
+    agent: idleMeta300,
+    lastKnownUsage: store.getLastKnownUsage("main-open"),
+    turnTiming: store.getTurnTiming("main-open"),
+    nowMs: baseMs + 300_000,
+  });
+  assert.equal(metrics.turnElapsedText, "1m");
+  assert.equal(metrics.tokenText, "ctx 82k · 入 1.8k · 出 164");
+
+  // 原因：仅卸载其中一个面板（unpin 一次，计数 2 -> 1）时仍应维持保护；业务背景：多面板切走其一不误解除；影响范围：unpinAgent。
+  store.unpinAgent("main-open");
+  store.upsert(
+    {
+      id: "other-4",
+      provider: "codex",
+      status: "running",
+      createdAt: iso(0),
+      updatedAt: iso(310),
+    },
+    baseMs + 310_000,
+  );
+  assert.ok(store.getTurnTiming("main-open"), "引用计数仍 >0 时应继续受保护");
+
+  // 原因：最后一个面板卸载（unpin 归 0）后再写入新会话，main-open 应可正常按 LRU 淘汰回收；业务背景：避免内存永久滞留；影响范围：unpinAgent。
+  store.unpinAgent("main-open");
+  store.upsert(
+    {
+      id: "other-5",
+      provider: "codex",
+      status: "running",
+      createdAt: iso(0),
+      updatedAt: iso(320),
+    },
+    baseMs + 320_000,
+  );
+  store.upsert(
+    {
+      id: "other-6",
+      provider: "codex",
+      status: "running",
+      createdAt: iso(0),
+      updatedAt: iso(330),
+    },
+    baseMs + 330_000,
+  );
+  assert.equal(store.getTurnTiming("main-open"), null, "全部面板 unpin 后应可正常按 LRU 回收");
+});
+
+test("定向复核组合边界回归：TrackedAgentStore.upsert 与 index.client.tsx applyAgentSnapshot 透传 prevTurnTiming 防止展示/用量/计时脑裂", async () => {
+  // 原因：构造与定向复核组合边界探针完全一致的时间轴与帧序列，分别覆盖 TrackedAgentStore.upsert 与真实 index.client.tsx applyAgentSnapshot 入口；业务背景：确保两处入口同步拒绝旧 B 重放与暂定重入后的无消息时间旧 idle A；影响范围：client/agent-store.ts、index.client.tsx。
+  const baseMs = Date.UTC(2026, 0, 1);
+  const isoMs = (sec: number) => new Date(baseMs + Math.round(sec * 1000)).toISOString();
+  const turnA = { turnId: "A", startedAt: isoMs(0) };
+  const turnB = { turnId: "B", startedAt: isoMs(121) };
+
+  const makeFrame = (
+    id: string,
+    status: SubagentSnapshotLike["status"],
+    sec: number,
+    msgSec: number | undefined,
+    activeTurn: SubagentSnapshotLike["activeTurn"],
+    usage?: SubagentSnapshotLike["lastUsage"],
+  ): SubagentSnapshotLike => ({
+    id,
+    workspaceId: "ws-boundary",
+    provider: "codex",
+    status,
+    createdAt: isoMs(0),
+    updatedAt: isoMs(sec),
+    ...(msgSec !== undefined ? { lastUserMessageAt: isoMs(msgSec) } : { lastUserMessageAt: undefined }),
+    activeTurn,
+    lastUsage: usage,
+  });
+
+  // 原因：第一段验证独立 TrackedAgentStore.upsert 两条组合边界均保持展示快照、计时状态与用量三者一致；业务背景：定向复核阻塞项 1/2；影响范围：TrackedAgentStore.upsert。
+  const s1 = createTrackedAgentStore({ maxLastKnownUsageEntries: 2 });
+  const liveB = makeFrame("main-store-1", "running", 125, 120, turnB, { outputTokens: 7 });
+  const idleBMinus1ms = makeFrame("main-store-1", "idle", 124.999, 120, turnB, { outputTokens: 99 });
+  s1.upsert(liveB, Date.parse(liveB.updatedAt!));
+  s1.upsert(idleBMinus1ms, Date.parse(idleBMinus1ms.updatedAt!));
+  s1.upsert(liveB, Date.parse(liveB.updatedAt!));
+  assert.deepEqual(
+    [
+      s1.get("main-store-1")?.status,
+      s1.getTurnTiming("main-store-1")?.active,
+      getMainSessionTurnElapsedText(s1.get("main-store-1")!, s1.getTurnTiming("main-store-1"), baseMs + 300_000),
+      s1.getLastKnownUsage("main-store-1")?.outputTokens,
+    ],
+    ["idle", false, "3s", 99],
+  );
+
+  const s2 = createTrackedAgentStore({ maxLastKnownUsageEntries: 2 });
+  for (const frame of [
+    makeFrame("main-store-2", "running", 30, 0, turnA, { outputTokens: 1 }),
+    makeFrame("main-store-2", "idle", 60, 0, null, { outputTokens: 60 }),
+    makeFrame("main-store-2", "idle", 120, 120, null),
+    makeFrame("main-store-2", "running", 122, 120, turnA),
+    makeFrame("main-store-2", "idle", 60, undefined, turnA, { outputTokens: 17 }),
+  ]) {
+    s2.upsert(frame, Date.parse(frame.updatedAt!));
+  }
+  assert.deepEqual(
+    [
+      s2.get("main-store-2")?.status,
+      s2.getTurnTiming("main-store-2")?.active,
+      getMainSessionTurnElapsedText(s2.get("main-store-2")!, s2.getTurnTiming("main-store-2"), baseMs + 125_000),
+      s2.getLastKnownUsage("main-store-2")?.outputTokens,
+    ],
+    ["running", true, "5s", 60],
+  );
+
+  // 原因：第二段通过最小 Module._load 桩加载真实 index.client.tsx 并向 subscribe 实时入口注入上述两条组合边界序列，验证 applyAgentSnapshot 透传 prevTurnTiming 后在入口层直接拒收，既不污染本地 agentsById 也不污染全局 Store；业务背景：补齐 index.client.tsx applyAgentSnapshot 入口覆盖；影响范围：index.client.tsx。
+  type LoadFn = (request: string, parent: unknown, isMain: boolean) => unknown;
+  const moduleAny = Module as unknown as { _load: LoadFn };
+  const originalLoad = moduleAny._load;
+  let disposePlugin: (() => void) | null = null;
+  try {
+    moduleAny._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
+      if (request === "react-native") {
+        return { View: () => null };
+      }
+      if (request === "@getpaseo/plugin/client/ui") {
+        return {
+          Icon: () => null,
+          useToast: () => ({ show: () => {}, error: () => {} }),
+        };
+      }
+      return originalLoad.apply(this, [request, parent, isMain]);
+    };
+    const indexMod = (await import("../index.client")) as {
+      default: (client: PluginClientContext) => () => void;
+    };
+    type AgentUpdate = { kind: "upsert"; agent: SubagentSnapshotLike } | { kind: "remove"; agentId: string };
+    let emitUpdate: ((update: AgentUpdate) => void) | null = null;
+    const pillUpdateCounts = new Map<string, number>();
+
+    const mockClient = {
+      addSettingsScreen: () => () => {},
+      addTimelineRenderer: () => () => {},
+      addComposerPill: (reg: { agentId: string }) => ({
+        update: () => {
+          pillUpdateCounts.set(reg.agentId, (pillUpdateCounts.get(reg.agentId) ?? 0) + 1);
+        },
+        remove: () => {},
+      }),
+      paseo: {
+        agents: {
+          subscribe: (fn: (update: AgentUpdate) => void) => {
+            emitUpdate = fn;
+            return () => {
+              emitUpdate = null;
+            };
+          },
+          list: async () => ({
+            entries: [],
+            pageInfo: { hasMore: false, nextCursor: null },
+            subscription: { release: async () => {} },
+          }),
+        },
+      },
+    } as unknown as PluginClientContext;
+
+    disposePlugin = indexMod.default(mockClient);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(emitUpdate, "subscribe 回调应已注册");
+    const emit = emitUpdate as (update: AgentUpdate) => void;
+
+    // 原因：经 index.client.tsx applyAgentSnapshot 投递场景 1（liveB -> idleB(-1ms) -> 重放 liveB），验证重放帧在入口即被拦截，pill.update 次数不递增且全局快照/计时/用量保持 idle / 3s / 99；业务背景：验证 index.client.tsx 本地 agentsById 与全局 Store 均未脑裂；影响范围：index.client.tsx applyAgentSnapshot。
+    const clientLiveB = makeFrame("main-client-1", "running", 125, 120, turnB, { outputTokens: 7 });
+    const clientIdleB = makeFrame("main-client-1", "idle", 124.999, 120, turnB, { outputTokens: 99 });
+    emit({ kind: "upsert", agent: clientLiveB });
+    emit({ kind: "upsert", agent: clientIdleB });
+    const updatesBeforeReplay1 = pillUpdateCounts.get("main-client-1") ?? 0;
+    emit({ kind: "upsert", agent: clientLiveB });
+    assert.equal(
+      pillUpdateCounts.get("main-client-1") ?? 0,
+      updatesBeforeReplay1,
+      "applyAgentSnapshot 拦截重放 liveB 后不得继续触发胶囊刷新",
+    );
+    assert.deepEqual(
+      [
+        getTrackedAgent("main-client-1")?.status,
+        getTrackedAgentTurnTiming("main-client-1")?.active,
+        getMainSessionTurnElapsedText(
+          getTrackedAgent("main-client-1")!,
+          getTrackedAgentTurnTiming("main-client-1"),
+          baseMs + 300_000,
+        ),
+        getTrackedAgentLastKnownUsage("main-client-1")?.outputTokens,
+      ],
+      ["idle", false, "3s", 99],
+    );
+
+    // 原因：经 index.client.tsx applyAgentSnapshot 投递场景 2（A -> end -> idle(120s) -> run(122s, A) -> 缺消息时间旧 idle A），验证旧 idle A 在入口即被拦截，pill.update 不递增且状态/计时/用量保持 running / 5s / 60；业务背景：验证 index.client.tsx 入口与计时层一致性；影响范围：index.client.tsx applyAgentSnapshot。
+    emit({ kind: "upsert", agent: makeFrame("main-client-2", "running", 30, 0, turnA, { outputTokens: 1 }) });
+    emit({ kind: "upsert", agent: makeFrame("main-client-2", "idle", 60, 0, null, { outputTokens: 60 }) });
+    emit({ kind: "upsert", agent: makeFrame("main-client-2", "idle", 120, 120, null) });
+    emit({ kind: "upsert", agent: makeFrame("main-client-2", "running", 122, 120, turnA) });
+    const updatesBeforeReplay2 = pillUpdateCounts.get("main-client-2") ?? 0;
+    emit({ kind: "upsert", agent: makeFrame("main-client-2", "idle", 60, undefined, turnA, { outputTokens: 17 }) });
+    assert.equal(
+      pillUpdateCounts.get("main-client-2") ?? 0,
+      updatesBeforeReplay2,
+      "applyAgentSnapshot 拦截旧 idle A 后不得继续触发胶囊刷新",
+    );
+    assert.deepEqual(
+      [
+        getTrackedAgent("main-client-2")?.status,
+        getTrackedAgentTurnTiming("main-client-2")?.active,
+        getMainSessionTurnElapsedText(
+          getTrackedAgent("main-client-2")!,
+          getTrackedAgentTurnTiming("main-client-2"),
+          baseMs + 125_000,
+        ),
+        getTrackedAgentLastKnownUsage("main-client-2")?.outputTokens,
+      ],
+      ["running", true, "5s", 60],
+    );
+  } finally {
+    disposePlugin?.();
+    clearTrackedAgents();
+    moduleAny._load = originalLoad;
+  }
 });

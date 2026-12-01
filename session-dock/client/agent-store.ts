@@ -15,7 +15,12 @@ import {
   getSubagentThinkingOption,
   getSubagentTokenDetails,
   getUsedContextTokens,
+  // 原因：引入统一快照单调新鲜度判定函数，拦截乱序旧快照覆盖展示快照、用量与计时状态机；业务背景：修复 CR P1-1；影响范围：client/agent-store.ts。
+  isStaleAgentSnapshot,
   mergeTokenUsage,
+  // 原因：引入回合计时纯函数与类型供 store 按 agentId 跟踪并冻结单轮耗时；业务背景：主会话顶栏展示本轮耗时；影响范围：client/agent-store.ts。
+  updateAgentTurnTiming,
+  type AgentTurnTimingRecord,
   type PersistedTokenUsage,
   type SubagentSnapshotLike,
   type SubagentStatusMeta,
@@ -68,9 +73,12 @@ export interface TrackedAgentStore {
   get(agentId: string): SubagentSnapshotLike | null;
   // 原因：暴露按 agentId 查询最后已知 Token 用量缓存接口；业务背景：归档移除活跃快照后保留并读取最后用量；影响范围：TrackedAgentStore。
   getLastKnownUsage(agentId: string): PersistedTokenUsage | null;
+  // 原因：暴露按 agentId 查询活跃/末轮回合计时记录接口；业务背景：供主会话顶栏展示冻结的末轮耗时与实时本轮耗时；影响范围：TrackedAgentStore。
+  getTurnTiming(agentId: string): AgentTurnTimingRecord | null;
   // 原因：暴露按 agentId 读取用量单调版本号，供异步 ref.refresh 返回前校验期间是否已有更新；业务背景：防止迟到 refresh 快照覆盖更新的实时用量；影响范围：TrackedAgentStore 与 useTrackedSubagent。
   getUsageVersion(agentId: string): number;
-  upsert(agent: SubagentSnapshotLike): void;
+  // 原因：允许可选传入 nowMs 以便单测确定性推进回合计时；业务背景：向后兼容原有 upsert(agent) 调用；影响范围：TrackedAgentStore。
+  upsert(agent: SubagentSnapshotLike, nowMs?: number): void;
   // 原因：允许完成卡、ref 或只读 RPC 携带来源/时间/期望代次写入有效 Token 用量并通知订阅者重渲染；业务背景：实现防倒退回填与实时优先保护；影响范围：TrackedAgentStore。
   recordUsage(
     agentId: string,
@@ -82,22 +90,52 @@ export interface TrackedAgentStore {
     agentId: string,
     fetcher: PersistedUsageFetcher,
   ): Promise<PersistedTokenUsage | null>;
+  // 原因：暴露按 agentId 增减活跃主会话保护引用计数的接口，防止无关 Agent LRU 驱逐当前打开主会话的计时与用量；业务背景：修复 CR P1-3；影响范围：TrackedAgentStore 与 index.client.tsx。
+  pinAgent(agentId: string): void;
+  // 原因：暴露按 agentId 释放活跃主会话保护引用计数的接口，卸载或切换面板时归还容量回收权；业务背景：修复 CR P1-3；影响范围：TrackedAgentStore 与 index.client.tsx。
+  unpinAgent(agentId: string): void;
   remove(agentId: string): void;
   clear(): void;
   subscribe(agentId: string, listener: ListenerFn): () => void;
 }
 
-// 原因：封装有上限的 Map LRU 写入辅助函数（写入移至队尾，超上限删除最旧键）；业务背景：控制 lastKnownUsageByAgentId 内存边界；影响范围：createTrackedAgentStore。
-function setBoundedLruMap<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+// 原因：裁剪超出容量上限的 Map 中最旧的非受保护条目；业务背景：支持在 LRU 写入及解除 pin 保护后回收普通会话条目同时绝不驱逐当前打开主会话；影响范围：createTrackedAgentStore。
+function pruneBoundedLruMap<V>(
+  map: Map<string, V>,
+  maxEntries: number,
+  protectedKeys?: ReadonlyMap<string, number>,
+): void {
+  // 原因：仅在条目数超过上限时按插入/访问顺序扫描并淘汰最早的非受保护键；业务背景：保证内存有界且保护受 pin 主会话；影响范围：pruneBoundedLruMap。
+  while (map.size > maxEntries) {
+    let evictedKey: string | undefined;
+    // 原因：跳过引用计数大于 0 的受保护主会话键，定位第一个可淘汰的普通键；业务背景：修复 CR P1-3 当前打开主会话被无关 Agent 写入驱逐；影响范围：pruneBoundedLruMap。
+    for (const candidateKey of map.keys()) {
+      if (!protectedKeys || (protectedKeys.get(candidateKey) ?? 0) <= 0) {
+        evictedKey = candidateKey;
+        break;
+      }
+    }
+    // 原因：若全部条目均处于活跃保护态则停止淘汰避免死循环；业务背景：多面板同时挂载边界保护；影响范围：pruneBoundedLruMap。
+    if (evictedKey === undefined) break;
+    map.delete(evictedKey);
+  }
+}
+
+// 原因：封装支持受保护键豁免的有上限 Map LRU 写入辅助函数（写入移至队尾，超上限仅删除最旧非受保护键）；业务背景：控制 lastKnownUsageByAgentId 与 turnTimingByAgentId 内存边界且修复 CR P1-3；影响范围：createTrackedAgentStore。
+function setBoundedLruMap<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  maxEntries: number,
+  protectedKeys?: ReadonlyMap<string, number>,
+): void {
+  // 原因：已有键先删后插以刷新其在 Map 中的 LRU 队尾位置；业务背景：标准 LRU 排序；影响范围：setBoundedLruMap。
   if (map.has(key)) {
     map.delete(key);
   }
   map.set(key, value);
-  while (map.size > maxEntries) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey === undefined) break;
-    map.delete(oldestKey);
-  }
+  // 原因：写入后立即按受保护集合裁剪超额普通条目；业务背景：保证容量上限与当前打开主会话保护并存；影响范围：setBoundedLruMap。
+  pruneBoundedLruMap(map, maxEntries, protectedKeys);
 }
 
 // 原因：封装有上限的 Set FIFO 写入辅助函数；业务背景：防止持久化 RPC 去重集合无界增长；影响范围：createTrackedAgentStore。
@@ -124,6 +162,10 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
   const agentsById = new Map<string, SubagentSnapshotLike>();
   // 原因：独立维护有上限的最后已知 Token 用量条目（含来源与 finishedAtMs），使 remove() 仅清理活跃态且防旧回填覆盖；业务背景：修复归档空白与回填倒退；影响范围：createTrackedAgentStore。
   const lastKnownUsageByAgentId = new Map<string, StoredUsageEntry>();
+  // 原因：按 agentId 维护有界回合计时记录，追踪活跃回合起点并在转空闲时锁定结束时间；业务背景：多轮主会话精确展示本轮耗时并防止内存无界增长；影响范围：createTrackedAgentStore。
+  const turnTimingByAgentId = new Map<string, AgentTurnTimingRecord>();
+  // 原因：维护当前已挂载打开主会话的引用计数表，供 LRU 淘汰时豁免当前活跃会话并在多面板切走时防误解除；业务背景：修复 CR P1-3 无关 Agent 写入驱逐当前打开主会话计时与用量；影响范围：createTrackedAgentStore。
+  const pinnedAgentRefCounts = new Map<string, number>();
   // 原因：维护每个 agentId 的单调代次版本号及全局 clear 纪元，用于校验异步 RPC/ref.refresh 期间是否已有新写入；业务背景：防止迟到回包覆盖实时用量；影响范围：createTrackedAgentStore。
   const usageVersionByAgentId = new Map<string, number>();
   let globalUsageSeq = 0;
@@ -142,10 +184,16 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
     }
   }
 
-  // 原因：统一递增并记录 agentId 的单调代次版本号；业务背景：确保每次有效写入都能被在途异步请求感知；影响范围：mergeAndStoreUsage。
+  // 原因：统一递增并记录 agentId 的单调代次版本号，并传入受保护集合避免当前主会话版本号被无关写入挤出；业务背景：确保每次有效写入都能被在途异步请求感知；影响范围：mergeAndStoreUsage。
   function bumpUsageVersion(agentId: string): void {
     globalUsageSeq += 1;
-    setBoundedLruMap(usageVersionByAgentId, agentId, globalUsageSeq, maxUsageEntries);
+    setBoundedLruMap(
+      usageVersionByAgentId,
+      agentId,
+      globalUsageSeq,
+      maxUsageEntries,
+      pinnedAgentRefCounts,
+    );
   }
 
   // 原因：按来源优先级与 finishedAt/usageVersion 校验并合并有效 Token 用量；业务背景：保证实时 live 优先、历史完成卡按时间单调更新且迟到异步回填不覆盖新值；影响范围：upsert/recordUsage/fetchPersistedUsageOnce。
@@ -185,6 +233,7 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
         agentId,
         { usage: merged, source: "result-card", finishedAtMs: nextFinishedAt },
         maxUsageEntries,
+        pinnedAgentRefCounts,
       );
       if (changed || !prev || nextFinishedAt > prev.finishedAtMs) {
         bumpUsageVersion(agentId);
@@ -200,6 +249,7 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
         agentId,
         { usage: validNext, source: "rpc", finishedAtMs: 0 },
         maxUsageEntries,
+        pinnedAgentRefCounts,
       );
       bumpUsageVersion(agentId);
       return true;
@@ -214,6 +264,7 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
         agentId,
         { usage: validNext, source: "ref", finishedAtMs: 0 },
         maxUsageEntries,
+        pinnedAgentRefCounts,
       );
       bumpUsageVersion(agentId);
       return true;
@@ -228,6 +279,7 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
       agentId,
       { usage: merged, source: "live", finishedAtMs: prev?.finishedAtMs ?? 0 },
       maxUsageEntries,
+      pinnedAgentRefCounts,
     );
     bumpUsageVersion(agentId);
     return changed;
@@ -242,14 +294,37 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
       const id = agentId.trim();
       return id ? (lastKnownUsageByAgentId.get(id)?.usage ?? null) : null;
     },
+    getTurnTiming(agentId: string): AgentTurnTimingRecord | null {
+      const id = agentId.trim();
+      return id ? (turnTimingByAgentId.get(id) ?? null) : null;
+    },
     getUsageVersion(agentId: string): number {
       const id = agentId.trim();
       return id ? (usageVersionByAgentId.get(id) ?? 0) : 0;
     },
-    upsert(agent: SubagentSnapshotLike): void {
+    upsert(agent: SubagentSnapshotLike, nowMs?: number): void {
       const id = agent.id.trim();
       if (!id) return;
+      // 原因：写入边界同时读取当前已接收的最新快照与回合计时记录并透传给统一新鲜度校验，确保展示快照、Token 用量与回合计时服从同一高水位及有效回合裁决，杜绝组合边界脑裂；业务背景：修复 CR P1-1 及定向复核组合边界 1/2；影响范围：TrackedAgentStore.upsert。
+      const prevAgent = agentsById.get(id) ?? null;
+      const prevTurnTiming = turnTimingByAgentId.get(id) ?? null;
+      if (isStaleAgentSnapshot(prevAgent, agent, prevTurnTiming)) {
+        return;
+      }
       agentsById.set(id, agent);
+      // 原因：随活跃快照同步推进或冻结该 agentId 的回合计时记录，并传入 pinnedAgentRefCounts 豁免当前已打开主会话免被无关写入驱逐；业务背景：修复 CR P1-3 并支撑主会话本轮耗时展示；影响范围：upsert。
+      const nextTiming = updateAgentTurnTiming(prevTurnTiming, agent, nowMs);
+      if (nextTiming) {
+        setBoundedLruMap(
+          turnTimingByAgentId,
+          id,
+          nextTiming,
+          maxUsageEntries,
+          pinnedAgentRefCounts,
+        );
+      } else {
+        turnTimingByAgentId.delete(id);
+      }
       // 原因：在活跃快照更新时以 live 来源同步刷新有界 Token 缓存并递增代次；业务背景：确保实时用量受保护且归档前已落内存缓存；影响范围：upsert。
       mergeAndStoreUsage(id, agent.lastUsage, { source: "live" });
       notify(id);
@@ -314,11 +389,36 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
       persistedUsageInflightById.set(id, task);
       return task;
     },
+    pinAgent(agentId: string): void {
+      // 原因：去除空白并校验有效 agentId；业务背景：防御空字符串进入保护集合；影响范围：pinAgent。
+      const id = agentId.trim();
+      if (!id) return;
+      // 原因：对同一主会话采用引用计数累加，确保多面板同时挂载时切走其一不误解除保护；业务背景：修复 CR P1-3 多面板主会话保护；影响范围：pinAgent。
+      pinnedAgentRefCounts.set(id, (pinnedAgentRefCounts.get(id) ?? 0) + 1);
+    },
+    unpinAgent(agentId: string): void {
+      // 原因：去除空白并校验有效 agentId；业务背景：防御空字符串；影响范围：unpinAgent。
+      const id = agentId.trim();
+      if (!id) return;
+      const currentCount = pinnedAgentRefCounts.get(id) ?? 0;
+      if (currentCount <= 1) {
+        // 原因：引用计数归零时移除保护标记并立即按容量上限回收可能暂存的超额条目；业务背景：保证面板卸载后普通内存可正常回收；影响范围：unpinAgent。
+        pinnedAgentRefCounts.delete(id);
+        pruneBoundedLruMap(turnTimingByAgentId, maxUsageEntries, pinnedAgentRefCounts);
+        pruneBoundedLruMap(lastKnownUsageByAgentId, maxUsageEntries, pinnedAgentRefCounts);
+        pruneBoundedLruMap(usageVersionByAgentId, maxUsageEntries, pinnedAgentRefCounts);
+      } else {
+        // 原因：仍有其他面板挂载同一主会话时仅递减引用计数并维持保护；业务背景：多面板并发挂载安全；影响范围：unpinAgent。
+        pinnedAgentRefCounts.set(id, currentCount - 1);
+      }
+    },
     remove(agentId: string): void {
       const id = agentId.trim();
       if (!id) return;
+      // 原因：移除会话时同步清理回合计时状态避免内存泄漏；业务背景：仅活跃/未移除会话需要内存回合计时；影响范围：remove。
+      const removedTiming = turnTimingByAgentId.delete(id);
       // 原因：仅删除活跃快照以让状态徽标准确切换为“已结束/已归档”，同时保留 lastKnownUsageByAgentId 供派发卡回退展示；业务背景：修复归档瞬间 Token 消失；影响范围：remove。
-      if (agentsById.delete(id)) {
+      if (agentsById.delete(id) || removedTiming) {
         notify(id);
       }
     },
@@ -326,19 +426,23 @@ export function createTrackedAgentStore(options?: TrackedAgentStoreOptions): Tra
       const affectedIds = new Set<string>([
         ...agentsById.keys(),
         ...lastKnownUsageByAgentId.keys(),
+        ...turnTimingByAgentId.keys(),
       ]);
       if (
         affectedIds.size === 0 &&
         persistedUsageRequestedIds.size === 0 &&
-        usageVersionByAgentId.size === 0
+        usageVersionByAgentId.size === 0 &&
+        pinnedAgentRefCounts.size === 0
       ) {
         return;
       }
-      // 原因：清空状态时递增纪元并清理代次映射，使清空前在途异步请求自动作废；业务背景：防止跨生命周期迟到回包污染新会话；影响范围：clear。
+      // 原因：清空状态时递增纪元并清理代次、保护计数与回合计时映射，使清空前在途异步请求自动作废且无状态残留；业务背景：防止跨生命周期迟到回包与旧 pin 计数污染新会话；影响范围：clear。
       storeEpoch += 1;
       agentsById.clear();
       lastKnownUsageByAgentId.clear();
+      turnTimingByAgentId.clear();
       usageVersionByAgentId.clear();
+      pinnedAgentRefCounts.clear();
       persistedUsageRequestedIds.clear();
       persistedUsageInflightById.clear();
       for (const id of affectedIds) {
@@ -397,6 +501,21 @@ export function recordTrackedAgentUsage(
 
 export function getTrackedAgentLastKnownUsage(agentId: string): PersistedTokenUsage | null {
   return trackedAgentStore.getLastKnownUsage(agentId);
+}
+
+// 原因：导出默认单例 store 的回合计时读取与主会话 LRU 保护封装；业务背景：供 index.client.tsx 读取主会话本轮计时并在挂载/卸载时 pin/unpin 当前主会话；影响范围：index.client.tsx。
+export function getTrackedAgentTurnTiming(agentId: string): AgentTurnTimingRecord | null {
+  return trackedAgentStore.getTurnTiming(agentId);
+}
+
+// 原因：导出默认单例 store 的主会话引用计数 pin 接口；业务背景：修复 CR P1-3 防止无关 Agent 写入驱逐当前打开主会话的冻结计时与用量；影响范围：index.client.tsx。
+export function pinTrackedAgent(agentId: string): void {
+  trackedAgentStore.pinAgent(agentId);
+}
+
+// 原因：导出默认单例 store 的主会话引用计数 unpin 接口；业务背景：修复 CR P1-3 在主会话面板切走/卸载时释放保护；影响范围：index.client.tsx。
+export function unpinTrackedAgent(agentId: string): void {
+  trackedAgentStore.unpinAgent(agentId);
 }
 
 export function subscribeTrackedAgent(agentId: string, listener: ListenerFn): () => void {

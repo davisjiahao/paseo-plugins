@@ -3,7 +3,7 @@ import test from "node:test";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 // 原因：在 T4 TDD RED 阶段导入 web.ts 单卡片渲染与 HUD 扩展接口；业务背景：闭合 TC-SD001-12 与 TC-SD001-15；影响范围：client/web.ts。
-import { syncSubagentDock, unmountSubagentDock } from "../client/web";
+import { DOCK_STYLES_CSS, syncSubagentDock, unmountSubagentDock } from "../client/web";
 import type { SessionHudEvaluation } from "../shared/hud-rules";
 import type { SessionHudRemoteState } from "../shared/rpc";
 import type { SubagentSnapshotLike } from "../shared/subagents";
@@ -792,5 +792,224 @@ test("CR P1-2 残留: hud.timelineItems 含旧回合重复失败且当前活跃�
     assert.ok(steerBtn, "跨回合 todo_drift 在新回合仍应渲染 Steer 按钮");
     steerBtn.click();
     assert.deepEqual(mainSteers, ["todo_drift"]);
+  });
+});
+
+test("顶栏 .sd-main-metrics 在有/无子 Agent 场景准确占位、区分运行/空闲态样式、保留完整 tooltip 且不挤压告警与操作按钮", () => {
+  withDom((root, anchor) => {
+    const nowMs = Date.parse("2026-12-01T10:18:30.000Z");
+    const runningMain: SubagentSnapshotLike = {
+      id: "main-1",
+      workspaceId: "ws-1",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      status: "running",
+      createdAt: "2026-12-01T10:00:00.000Z",
+      activeTurn: { turnId: "turn-live", startedAt: "2026-12-01T10:14:18.000Z" },
+      updatedAt: "2026-12-01T10:18:00.000Z",
+      lastUsage: {
+        contextWindowMaxTokens: 200_000,
+        contextWindowUsedTokens: 89_000,
+      },
+    };
+    const child1: SubagentSnapshotLike = {
+      id: "child-1",
+      workspaceId: "ws-1",
+      parentAgentId: "main-1",
+      provider: "codex",
+      model: "gpt-5",
+      status: "running",
+      createdAt: "2026-12-01T10:15:00.000Z",
+      updatedAt: "2026-12-01T10:18:00.000Z",
+    };
+    const highEval = makeEvaluation();
+    const remoteState: SessionHudRemoteState = {
+      agentId: "main-1",
+      summary: null,
+      summaryRunning: false,
+      autoSteer: {
+        turnId: "turn-live",
+        count: 1,
+        maxPerTurn: 2,
+        lastSteerAt: "2026-12-01T10:17:00.000Z",
+        lastIssueKey: "looping:same:read_foo",
+      },
+      subagentSummaries: {},
+    };
+
+    // 原因：验证有子 Agent + 高危告警 + 自动纠偏 + 右侧操作按钮共存时，.sd-main-metrics 严格位于 .sd-count-badge 之后、.sd-alert-badge 与 .sd-autosteer-badge 之前；业务背景：顶栏 DOM 顺序与空间保护；影响范围：client/web.ts。
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [child1],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        evaluation: highEval,
+        remoteState,
+        activeTurnId: "turn-live",
+        mainAgentStatus: "running",
+        mainAgent: runningMain,
+        mainAgentUsage: {
+          contextWindowUsedTokens: 82_000,
+          inputTokens: 1_800,
+          cachedInputTokens: 87_000,
+          outputTokens: 164,
+        },
+        nowMs,
+      },
+      onSteer: () => {},
+      onRefreshSummary: () => {},
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    const titleEl = root.querySelector(".sd-header-title");
+    assert.ok(titleEl, "应渲染 .sd-header-title");
+    assert.deepEqual(
+      titleEl.children.map((c) => c.className),
+      [
+        "sd-header-dot",
+        "sd-header-label",
+        "sd-count-badge",
+        "sd-main-metrics",
+        "sd-alert-badge",
+        "sd-autosteer-badge",
+      ],
+    );
+
+    const metricsEl = root.querySelector(".sd-main-metrics");
+    const elapsedEl = root.querySelector(".sd-main-elapsed");
+    const tokensEl = root.querySelector(".sd-main-tokens");
+    assert.ok(metricsEl && elapsedEl && tokensEl);
+    assert.equal(elapsedEl.className, "sd-main-elapsed sd-main-elapsed-running");
+    assert.equal(elapsedEl.textContent, "本轮 4m12s · 总 18m30s");
+    assert.equal(tokensEl.textContent, "ctx 89k · 入 88.8k · 出 164 · 缓存 98%");
+    assert.equal(
+      metricsEl.title,
+      "主会话：本轮 4m12s · 总 18m30s · ctx 89k · 入 88.8k · 出 164 · 缓存 98%",
+    );
+    // 原因：验证内层 .sd-main-elapsed 与 .sd-main-tokens 不再设置局部 title，避免遮蔽父容器 .sd-main-metrics 的完整合并 tooltip；业务背景：修复 CR P2 窄宽 tooltip 继承；影响范围：client/web.ts。
+    assert.equal(elapsedEl.title ?? "", "");
+    assert.equal(tokensEl.title ?? "", "");
+
+    // 确认高危告警与右侧按钮完好存在
+    assert.equal(root.querySelector(".sd-alert-badge")?.textContent, "1 告警");
+    assert.equal(root.querySelector(".sd-autosteer-badge")?.textContent, "已自动纠偏 1/2");
+    assert.ok(root.querySelector(".sd-steer-btn"));
+    assert.ok(root.querySelector(".sd-refresh-btn"));
+    assert.ok(root.querySelector(".sd-collapse-btn"));
+
+    // 原因：验证 0 子 Agent + 空闲态时 .sd-main-metrics 紧贴 .sd-header-label 之后、使用柔和中性样式 .sd-main-elapsed-idle 并保留冻结末轮耗时，且无 I/O 明细时回退 ctx；业务背景：空闲态保留展示与 0 子 Agent 布局；影响范围：client/web.ts。
+    const idleMain: SubagentSnapshotLike = {
+      id: "main-1",
+      workspaceId: "ws-1",
+      provider: "codex",
+      status: "idle",
+      createdAt: "2026-12-01T10:00:00.000Z",
+      updatedAt: "2026-12-01T10:25:00.000Z",
+      lastUsage: { contextWindowUsedTokens: 82_400 },
+    };
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        mainAgentStatus: "idle",
+        mainAgent: idleMain,
+        mainAgentTurnTiming: {
+          turnId: "turn-live",
+          startedAtMs: Date.parse("2026-12-01T10:14:18.000Z"),
+          endedAtMs: Date.parse("2026-12-01T10:18:30.000Z"),
+          lastUserMessageAtMs: Date.parse("2026-12-01T10:14:00.000Z"),
+          active: false,
+        },
+        nowMs: Date.parse("2026-12-01T10:30:00.000Z"),
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    const idleTitleEl = root.querySelector(".sd-header-title");
+    assert.ok(idleTitleEl);
+    assert.deepEqual(
+      idleTitleEl.children.map((c) => c.className),
+      ["sd-header-dot", "sd-header-label", "sd-main-metrics"],
+    );
+    const idleElapsedEl = root.querySelector(".sd-main-elapsed");
+    const idleTokensEl = root.querySelector(".sd-main-tokens");
+    assert.equal(idleElapsedEl?.className, "sd-main-elapsed sd-main-elapsed-idle");
+    assert.equal(idleElapsedEl?.textContent, "本轮 4m12s · 总 25m");
+    assert.equal(idleTokensEl?.textContent, "ctx 82.4k");
+
+    // 原因：验证无 Token 用量时仅隐藏 .sd-main-tokens，完全无指标数据时隐藏 .sd-main-metrics 且不破坏原有结构；业务背景：空态优雅隐藏；影响范围：client/web.ts。
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        mainAgentStatus: "idle",
+        mainAgent: {
+          id: "main-1",
+          provider: "codex",
+          status: "idle",
+          createdAt: "2026-12-01T10:00:00.000Z",
+          updatedAt: "2026-12-01T10:05:00.000Z",
+          lastUsage: null,
+        },
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+    assert.ok(root.querySelector(".sd-main-metrics"));
+    assert.ok(root.querySelector(".sd-main-elapsed"));
+    assert.equal(root.querySelector(".sd-main-tokens"), null);
+
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        mainAgentStatus: "idle",
+        mainAgent: {
+          id: "main-1",
+          provider: "codex",
+          status: "idle",
+          updatedAt: "invalid-iso",
+          lastUsage: null,
+        },
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+    assert.equal(root.querySelector(".sd-main-metrics"), null);
+    assert.deepEqual(
+      root.querySelector(".sd-header-title")?.children.map((c) => c.className),
+      ["sd-header-dot", "sd-header-label"],
+    );
+
+    // 原因：校验样式表保护固定徽标/按钮 flex-shrink: 0 且主指标在窄宽时可省略；业务背景：桌面空间保护与主题变量兼容；影响范围：DOCK_STYLES_CSS。
+    assert.ok(DOCK_STYLES_CSS.includes(".sd-main-metrics"));
+    assert.ok(DOCK_STYLES_CSS.includes(".sd-main-elapsed-running"));
+    assert.ok(DOCK_STYLES_CSS.includes(".sd-main-elapsed-idle"));
+    assert.ok(DOCK_STYLES_CSS.includes(".sd-main-tokens"));
   });
 });

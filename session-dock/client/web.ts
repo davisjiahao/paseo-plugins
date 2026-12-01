@@ -15,11 +15,16 @@ import {
   formatContextTokens,
   formatProviderModel,
   formatSubagentStatusWithElapsed,
+  // 原因：引入主会话指标计算纯函数与回合计时/用量类型，支撑顶栏渲染本轮/总耗时与 Token；业务背景：Dock 顶栏展示主会话状态指标；影响范围：client/web.ts。
+  getMainSessionMetrics,
   getSubagentDisplayTitle,
   getSubagentStatusMeta,
   getSubagentThinkingOption,
   getSubagentTokenDetails,
+  type AgentTurnTimingRecord,
+  type MainSessionMetrics,
   type SubagentSnapshotLike,
+  type SubagentUsageLike,
 } from "../shared/subagents";
 
 // 本地声明最小 DOM 接口，使插件无需修改 tsconfig.json 的 lib 即可在 Web/Desktop 端安全操作 DOM。
@@ -268,6 +273,7 @@ export const DOCK_STYLES_CSS = `
       display: flex;
       align-items: center;
       gap: 6px;
+      flex: 1 1 auto;
       font-weight: 600;
       min-width: 0;
       overflow: hidden;
@@ -284,6 +290,8 @@ export const DOCK_STYLES_CSS = `
       color: var(--sd-fg);
       font-weight: 600;
       letter-spacing: -0.01em;
+      flex-shrink: 0;
+      white-space: nowrap;
     }
     [${DOCK_HOST_ATTR}] .sd-count-badge {
       padding: 1px 7px;
@@ -295,7 +303,55 @@ export const DOCK_STYLES_CSS = `
       font-weight: 600;
       line-height: 1.4;
       font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
       white-space: nowrap;
+    }
+    /* 原因：新增主会话顶栏耗时与 Token 轻量指标样式，桌面窄宽时优先收缩省略自身并保护左右固定徽标与按钮不被挤掉；业务背景：Dock 顶栏主会话指标展示；影响范围：DOCK_STYLES_CSS。 */
+    [${DOCK_HOST_ATTR}] .sd-main-metrics {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      font-weight: 400;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-main-elapsed {
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 500;
+      line-height: 1.4;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-main-elapsed-running {
+      color: var(--sd-accent);
+      background: color-mix(in srgb, var(--sd-accent) 11%, transparent);
+      border: 1px solid color-mix(in srgb, var(--sd-accent) 26%, transparent);
+    }
+    [${DOCK_HOST_ATTR}] .sd-main-elapsed-idle {
+      color: var(--sd-fg-muted);
+      background: var(--sd-surface0);
+      border: 1px solid color-mix(in srgb, var(--sd-border) 75%, transparent);
+    }
+    [${DOCK_HOST_ATTR}] .sd-main-tokens {
+      flex: 0 10 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--sd-fg-muted);
+      font-size: 10.5px;
+      font-weight: 400;
+      line-height: 1.35;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
     }
     [${DOCK_HOST_ATTR}] .sd-collapse-btn {
       appearance: none;
@@ -329,6 +385,7 @@ export const DOCK_STYLES_CSS = `
       color: var(--sd-danger);
       font-size: 10.5px;
       font-weight: 600;
+      flex-shrink: 0;
       white-space: nowrap;
     }
     [${DOCK_HOST_ATTR}] .sd-autosteer-badge {
@@ -338,6 +395,7 @@ export const DOCK_STYLES_CSS = `
       color: var(--sd-warning);
       font-size: 10.5px;
       font-weight: 600;
+      flex-shrink: 0;
       white-space: nowrap;
     }
     [${DOCK_HOST_ATTR}] .sd-steer-btn,
@@ -625,6 +683,40 @@ export const DOCK_STYLES_CSS = `
       opacity: 0.55;
       cursor: default;
     }
+    /* 原因：在 <=680px 窄桌面宽度下放开顶栏自适应换行并将主会话指标移至标题区次行独立展示，保持宽桌面(>680px)单行 32px 不变；业务背景：修复 QA P2 560px 窄桌面告警+三按钮并存时 .sd-main-tokens 被压成 0px 不可见；影响范围：DOCK_STYLES_CSS。 */
+    @media (max-width: 680px) {
+      [${DOCK_HOST_ATTR}] .sd-header {
+        height: auto;
+        min-height: 32px;
+        padding: 5px 12px;
+        flex-wrap: wrap;
+        row-gap: 4px;
+      }
+      [${DOCK_HOST_ATTR}] .sd-header-title {
+        flex: 1 1 220px;
+        flex-wrap: wrap;
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
+      }
+      /* 原因：窄桌面下通过 flex: 1 0 100% 与 order: 10 让主会话耗时与 Token 指标自然落至标题区次行独享整行宽度，不改变 DOM 顺序且避免告警徽标被挤落第三行；业务背景：修复 QA P2 560px Token 压扁问题；影响范围：@media (max-width: 680px)。 */
+      [${DOCK_HOST_ATTR}] .sd-main-metrics {
+        order: 10;
+        flex: 1 0 100%;
+        max-width: 100%;
+        min-width: 0;
+      }
+      [${DOCK_HOST_ATTR}] .sd-main-elapsed {
+        flex: 0 1 auto;
+      }
+      [${DOCK_HOST_ATTR}] .sd-main-tokens {
+        flex: 1 1 80px;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
     /* 原因：仅在 <=430px 移动 Web 窄屏放开顶栏/HUD/子行摘要换行并将所有交互按钮（含新增行内 Steer）扩至 >=44px 触控热区，桌面样式保持不变；业务背景：合并 dfc296d 移动 Web P1 修复与子 Agent 行内监工；影响范围：DOCK_STYLES_CSS。 */
     @media (max-width: 430px) {
       [${DOCK_HOST_ATTR}] .sd-header {
@@ -640,6 +732,23 @@ export const DOCK_STYLES_CSS = `
         white-space: normal;
         overflow: visible;
         text-overflow: clip;
+      }
+      /* 原因：移动端窄屏放开主会话耗时与 Token 指标自然换行且限制不超出卡片宽度；业务背景：移动端响应式适配；影响范围：@media (max-width: 430px)。 */
+      [${DOCK_HOST_ATTR}] .sd-main-metrics {
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        gap: 4px 6px;
+        max-width: 100%;
+        overflow: visible;
+        white-space: normal;
+      }
+      [${DOCK_HOST_ATTR}] .sd-main-elapsed,
+      [${DOCK_HOST_ATTR}] .sd-main-tokens {
+        flex: 0 1 auto;
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
+        overflow-wrap: anywhere;
       }
       [${DOCK_HOST_ATTR}] .sd-header-actions,
       [${DOCK_HOST_ATTR}] .sd-row-actions {
@@ -916,6 +1025,11 @@ export interface DockHudViewModel {
   readonly remoteState?: SessionHudRemoteState | null;
   readonly activeTurnId?: string | null;
   readonly mainAgentStatus?: "initializing" | "idle" | "running" | "error" | "closed";
+  // 原因：向后兼容新增主会话快照、合并后 Token 用量、回合计时记录与可选基准时间戳，驱动顶栏本轮/总耗时与 Token 展示；业务背景：Dock 顶栏主会话指标展示；影响范围：DockHudViewModel。
+  readonly mainAgent?: SubagentSnapshotLike | null;
+  readonly mainAgentUsage?: SubagentUsageLike | null;
+  readonly mainAgentTurnTiming?: AgentTurnTimingRecord | null;
+  readonly nowMs?: number;
   readonly steerPending?: boolean;
   readonly steerError?: string | null;
   readonly summaryRefreshPending?: boolean;
@@ -1263,6 +1377,8 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     summaryRefreshError: string | null;
     // 原因：将子 Agent 评估映射纳入 hudResolved 并受 try-catch 保护，防止异常 getter 影响 .sd-list；业务背景：阶段 B2；影响范围：hudResolved。
     subagentEvaluations: Readonly<Record<string, DockSubagentHudState | undefined>> | null;
+    // 原因：将主会话耗时与 Token 解析结果纳入 hudResolved 受同一异常隔离块保护；业务背景：防止异常主会话快照拖垮顶栏与子列表；影响范围：hudResolved。
+    mainMetrics: MainSessionMetrics | null;
   } = {
     degraded: false,
     evaluation: null,
@@ -1274,33 +1390,45 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     summaryRefreshPending: false,
     summaryRefreshError: null,
     subagentEvaluations: null,
+    mainMetrics: null,
   };
 
   if (hasHudMode) {
     try {
       const hud = options.hud!;
       const activeTurnId = hud.activeTurnId ?? null;
+      const resolvedMainStatus = hud.mainAgentStatus ?? hud.mainAgent?.status;
       let evaluation = hud.evaluation ?? null;
       if (!evaluation && hud.timelineItems && !hud.evaluationError) {
         // 原因：兜底基于 timelineItems 评估时同步裁剪至与服务端一致的活跃回合取证窗口（保留跨回合最新 todo）；业务背景：CR P1-2 残留收口；影响范围：web.ts。
         evaluation = evaluateSessionHud({
           items: buildActiveTurnEvaluationEntries(hud.timelineItems, activeTurnId),
-          agentStatus: hud.mainAgentStatus,
+          agentStatus: resolvedMainStatus,
           activeSubagents: options.subagents,
           activeTurnId,
         });
       }
+      // 原因：仅当调用方传入 mainAgent 时计算主会话耗时与 Token 指标，兼容既有不传该字段的旧调用方；业务背景：Dock 顶栏展示主会话指标；影响范围：syncSubagentDock。
+      const mainMetrics = hud.mainAgent
+        ? getMainSessionMetrics({
+            agent: hud.mainAgent,
+            lastKnownUsage: hud.mainAgentUsage,
+            turnTiming: hud.mainAgentTurnTiming,
+            nowMs: hud.nowMs,
+          })
+        : null;
       hudResolved = {
         degraded: Boolean(hud.evaluationError),
         evaluation,
         remoteState: hud.remoteState ?? null,
         activeTurnId,
-        mainAgentStatus: hud.mainAgentStatus,
+        mainAgentStatus: resolvedMainStatus,
         steerPending: Boolean(hud.steerPending),
         steerError: hud.steerError ?? null,
         summaryRefreshPending: Boolean(hud.summaryRefreshPending),
         summaryRefreshError: hud.summaryRefreshError ?? null,
         subagentEvaluations: hud.subagentEvaluations ?? null,
+        mainMetrics,
       };
     } catch {
       console.warn("[session-dock] HUD 数据解析降级");
@@ -1309,6 +1437,7 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
         degraded: true,
         evaluation: null,
         subagentEvaluations: null,
+        mainMetrics: null,
       };
     }
   }
@@ -1373,6 +1502,35 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
         ? `${options.subagents.length} · ${activeCount} 进行中`
         : `${options.subagents.length}`;
     headerTitleEl.appendChild(countBadgeEl);
+  }
+
+  // 原因：在顶栏计数徽章（或 0 子 Agent 时的“会话状态”标签）右侧、告警/自动纠偏徽标之前渲染主会话耗时与 Token 指标；业务背景：实时直观查看主会话本轮/总耗时与上下文用量，无指标时优雅隐藏；影响范围：.sd-header-title。
+  const mainMetrics = hudResolved.mainMetrics;
+  if (hasHudMode && mainMetrics && (mainMetrics.elapsedSummaryText || mainMetrics.tokenText)) {
+    // 原因：创建指标容器并仅在父节点挂载完整合并 title，子元素不再设置局部 title 以确保鼠标悬停任意子项均展示全量耗时与 Token 提示；业务背景：修复 CR P2 内层局部 title 遮蔽完整 tooltip；影响范围：.sd-main-metrics。
+    const mainMetricsEl = document.createElement("span");
+    mainMetricsEl.className = "sd-main-metrics";
+    if (mainMetrics.tooltipText) {
+      // 原因：父容器挂载包含本轮/总耗时与全量 Token 明细的合并 tooltip；业务背景：窄宽省略时悬停可读全部信息；影响范围：.sd-main-metrics。
+      mainMetricsEl.title = mainMetrics.tooltipText;
+    }
+    if (mainMetrics.elapsedSummaryText) {
+      // 原因：渲染主会话本轮/总耗时胶囊并根据运行态切换高亮或中性样式；业务背景：区分运行中与空闲态视觉层次；影响范围：.sd-main-elapsed。
+      const elapsedEl = document.createElement("span");
+      elapsedEl.className = mainMetrics.isRunning
+        ? "sd-main-elapsed sd-main-elapsed-running"
+        : "sd-main-elapsed sd-main-elapsed-idle";
+      elapsedEl.textContent = mainMetrics.elapsedSummaryText;
+      mainMetricsEl.appendChild(elapsedEl);
+    }
+    if (mainMetrics.tokenText) {
+      // 原因：渲染主会话合并后 Token 明细文本，继承父容器完整 tooltip；业务背景：实时查看上下文与 I/O 缓存消耗；影响范围：.sd-main-tokens。
+      const tokensEl = document.createElement("span");
+      tokensEl.className = "sd-main-tokens";
+      tokensEl.textContent = mainMetrics.tokenText;
+      mainMetricsEl.appendChild(tokensEl);
+    }
+    headerTitleEl.appendChild(mainMetricsEl);
   }
 
   // 原因：顶栏 .sd-alert-badge 汇总主+子高危告警数（仅主会话无告警时仍可显示子任务汇总计数）；业务背景：TC-SD001-21；影响范围：.sd-alert-badge。
