@@ -10,6 +10,8 @@ import path from "node:path"; // 将测试资源和证据限定在指定临时�
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client"; // 读回真实宿主及终端状态。
 import { openWizardFromPluginSidebar, setWizardRepoChecked, waitForWizardBranchesIdle } from "./mrw001-cases.mjs"; // 复用已验证的向导定位器。
 
+import { isolatedPortListenerPids, stopOwnedIsolatedDaemon } from "./isolated-daemon.mjs"; // 中断恢复同样只停止本轮启动的进程。
+
 export const MRS_CASES = ["14", "15", "16", "20", "21", "22", "23", "25"]; // 只有八例需要本浏览器 runner。
 const tmp = fs.realpathSync("/tmp"); // 保证 macOS /tmp 软链统一为物理路径。
 const configPath = path.join(os.homedir(), ".paseo", "config.json"); // 真实配置仅用于计算隔离前后摘要。
@@ -98,18 +100,14 @@ export async function cleanupMrsRun(options, { ownerMayBeAlive = false } = {}) {
   for (const { pid, started } of browsers.values()) { // 仅停止仍具原身份的已认领 Chrome 进程。
     if (processInfo(pid) === started) { try { process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") stopErrors.push(error.message); } } // 清除中断残留，跳过已退出或重用 PID。
   } // 结束浏览器回收。
-  if (fs.existsSync(path.join(daemon.home, "config.json"))) { // 按归属明确的 home 停 daemon。
-    assert.equal(fs.realpathSync(daemon.home), daemon.home); // 路径替换后拒绝停服。
-    const homeConfig = JSON.parse(fs.readFileSync(path.join(daemon.home, "config.json"), "utf8")); // 验证记录端口和真实配置吻合。
-    assert.equal(homeConfig.daemon?.listen, `127.0.0.1:${daemon.port}`); // 防止使用变更后的配置停止无关 daemon。
-    try { execFileSync("paseo", ["--home", daemon.home, "daemon", "stop"], { cwd: root, stdio: "pipe", timeout: 20_000 }); } catch (error) { if (processInfo(daemon.pid)) stopErrors.push(error.message); } // 已停服时允许幂等恢复。
-  } // 结束 daemon 停服。
+  const stopped = await stopOwnedIsolatedDaemon(daemon); // 只有清单记录的 spawn PID 和启动归属仍然匹配才停止。
+  if (stopped.error) stopErrors.push(stopped.error); // 没法证明进程归属时保留现场供人工核对。
   const ports = await portChecks(daemon.port); // 真实回环拒连和重绑必须同时成立。
   const remainingBrowsers = [...browsers.values()].filter(({ pid, started }) => processInfo(pid) === started).map(({ pid }) => pid); // 确认已认领 Chrome 进程全部退出。
-  const daemonExited = !daemon.pid || !processInfo(daemon.pid); // 只读取 daemon PID，不对未证实身份的进程发信号。
+  const daemonExited = stopped.exited; // 仅核销本轮记录的启动进程。
   const released = daemonExited && remainingBrowsers.length === 0 && (!daemon.port || (ports.connectionRefused && ports.portRebound)) && stopErrors.length === 0; // 进程和端口都核销后才删除夹具。
   if (released) fs.rmSync(root, { recursive: true, force: true }); // 只删除经物理路径及 marker 双校验的本轮专属根。
-  const cleanup = { root, port: daemon.port, daemonPid: daemon.pid, daemonExited, remainingBrowsers, ...ports, rootRemoved: !fs.existsSync(root), configUnchanged: configDigest() === manifest.configDigest, stopErrors }; // 明示实际核销状态和真实配置对照。
+  const cleanup = { root, port: daemon.port, daemonPid: daemon.pid, daemonExited, remainingBrowsers, ...ports, portListenerPids: ports.portRebound === false ? isolatedPortListenerPids(daemon.port) : [], rootRemoved: !fs.existsSync(root), configUnchanged: configDigest() === manifest.configDigest, stopErrors }; // 明示实际核销状态和真实配置对照。
   writeMrsJson(ledger, cleanup); // 先持久化结果，再提交清理检查点。
   manifest.cleanupCheckpoint = cleanup.rootRemoved ? "done" : "pending"; // 未回收时保持可恢复入口。
   writeMrsJson(options.manifestPath, manifest); // 同步最终核销状态。

@@ -10,8 +10,8 @@
  *    并在 try/finally 中强清理临时工作区、临时项目、临时 Repository Set、还原原 Sidebar 视图与主题。
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto"; // 为 U4 JSON 差异中的非时间戳值保留摘要
+import { execFileSync, spawn, spawnSync } from "node:child_process"; // 前台 spawn 可精确登记隔离 daemon PID
+import { createHash, randomUUID } from "node:crypto"; // 为 U4 JSON 差异中的非时间戳值保留摘要
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -31,7 +31,8 @@ import { // 引入 MRW-001 模块化 E2E 验收套件与 U4 隔离取证守卫
 } from "./mrw001-cases.mjs"; // 复用模块化 MRW-001 套件避免主脚本膨胀
 import { MRA_CASES, attachMraWire, readMraPlannerSessions, runMra001Cases, scanMraMarkers, runMraFixtureCommand } from "./mra001-cases.mjs"; // 双向合并保留 MRA-001 独立 AI 浏览器、真实 Provider 选型与隔离证据套件
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client"; // 只连接本轮隔离宿主执行桌面握手
-import { finishPreflight, inspectCapabilities, listAgentMcpTools, probeDesktopDriver, sharedConfigDigest, startPreflight } from "./capability-preflight.mjs"; // 复用独立可测的隔离能力门禁
+import { finalizePreflightReport, inspectCapabilities, listAgentMcpTools, probeDesktopDriver, sharedConfigDigest, startPreflight } from "./capability-preflight.mjs"; // 复用独立可测的隔离能力门禁
+import { canBindIsolatedPort, isolatedPortListenerPids, isOwnedDaemonListening, stopOwnedIsolatedDaemon } from "./isolated-daemon.mjs"; // 端口诊断与进程终止使用不同证据来源
 const require = createRequire(import.meta.url);
 const playwrightPath =
   process.env.PASEO_E2E_PLAYWRIGHT_PATH || "/opt/homebrew/lib/node_modules/playwright";
@@ -737,7 +738,7 @@ async function waitForWorkspaceCreated(page, titleMatch, timeoutMs = 15_000, opt
 /**
  * 方案 A：初始化并启动完全隔离的无密码临时 Paseo Daemon（仅加载被测插件，零触碰 ~/.paseo）。
  */
-async function startIsolatedDaemon(port) {
+async function startIsolatedDaemon(port, recordDaemon) { // 在启动过程中及时登记直接创建的进程
   fs.mkdirSync(path.join(TMP_PASEO_HOME, "plugin-settings", "paseo-multi-repo"), { recursive: true });
   fs.mkdirSync(EFFECTIVE_WORKSPACE_BASE_DIR, { recursive: true });
 
@@ -776,27 +777,33 @@ async function startIsolatedDaemon(port) {
     "utf8",
   );
 
-  execSafe("paseo", ["daemon", "start", "--home", TMP_PASEO_HOME, "--timeout", "30"], {
-    cwd: REAL_TMP_DIR, // 固定 cwd 为 REAL_TMP_DIR，避免依赖调用方目录
-    timeout: 35_000,
-    ...(RUN_MRA001 ? { env: { ...process.env, PASEO_HOME: TMP_PASEO_HOME } } : {}), // 同时以进程环境和 CLI 参数锁定隔离 home
-  });
+  const owner = randomUUID(); // 每次 spawn 都有专属进程归属凭据
+  const child = spawn("paseo", ["daemon", "run", "--home", TMP_PASEO_HOME], { // 前台运行以取得由本进程直接创建的 PID
+    cwd: REAL_TMP_DIR, // 固定临时目录，避免依赖真实工作区
+    env: { ...process.env, PASEO_HOME: TMP_PASEO_HOME, PASEO_E2E_DAEMON_OWNER: owner }, // 绑定隔离 home 与本轮启动身份
+    stdio: "ignore", // 插件与 daemon 诊断从隔离 API 和本轮报告读取
+  }); // 等待插件就绪由下方有界探活承担
+  let startupError; // 捕获 spawn 失败，确保进入已有环境阻塞结算
+  child.once("error", (error) => { startupError = error; }); // 防止未处理进程错误跳过清理
+  recordDaemon({ pid: child.pid ?? null, home: TMP_PASEO_HOME, owner }); // 在任何异步探活前记录真实 spawn PID
+  child.unref(); // 归属无法核实时保留现场和报告，runner 可正常退出
 
-  // 等待插件在临时 Daemon 上报 running 且 enabled=yes
-  const deadline = Date.now() + 12_000;
-  let pluginStatus = "";
-  while (Date.now() < deadline) {
-    try {
-      const out = execSafe("paseo", ["--home", TMP_PASEO_HOME, "plugin", "ls"], { cwd: REAL_TMP_DIR }); // 固定 cwd 为 REAL_TMP_DIR
-      pluginStatus = out;
-      if (/paseo-multi-repo\s+running\s+yes/i.test(out)) {
-        return { ok: true, pluginLs: out.trim() };
-      }
-    } catch {
-      // retry until deadline
-    }
-    await new Promise((r) => setTimeout(r, 400));
-  }
+  const deadline = Date.now() + 35_000; // 保留独立的宿主启动预算
+  let pluginStatus = ""; // 记录最近一次成功查询的插件状态
+  while (Date.now() < deadline) { // 等待本轮前台 daemon 完成插件加载
+    if (startupError) throw startupError; // spawn 失败立即进入诊断和清理
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`隔离 daemon 提前退出 (code=${child.exitCode}, signal=${child.signalCode})`); // 保护启动失败分支
+    try { // 单次 CLI 探活也必须有独立硬超时
+      const out = execSafe("paseo", ["--home", TMP_PASEO_HOME, "plugin", "ls"], { cwd: REAL_TMP_DIR, timeout: Math.min(10_000, Math.max(1, deadline - Date.now())), killSignal: "SIGKILL" }); // 慢调用不能突破整体启动预算
+      pluginStatus = out; // 保存状态，超时后保留定位证据
+      if (/paseo-multi-repo\s+running\s+yes/i.test(out) && isOwnedDaemonListening(port, child.pid)) { // CLI 就绪必须来自本轮实际监听进程
+        return { ok: true, pluginLs: out.trim() }; // 向主 runner 提供当前隔离插件清单
+      } // 完成真实就绪检查
+    } catch { // 探活暂时不可用时仍在启动预算内重试
+      // 下一轮先检查自建进程是否仍有机会就绪。
+    } // 结束有界探活
+    await new Promise((resolve) => setTimeout(resolve, 400)); // 为前台 daemon 释放启动时间
+  } // 完成启动预算
   throw new Error(`Isolated daemon started but paseo-multi-repo not running: ${pluginStatus}`);
 }
 
@@ -870,8 +877,7 @@ async function main() {
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
   if (!RUN_MRS) cleanStaleArtifacts(); // MRS 保留固定目录内既有证据及历史运行文件。
 
-  let isolatedDaemonStarted = false; // 标记临时隔离 daemon 是否已进入启动流程（供 finally 决定是否停服）
-  let isolatedDaemonPid = null; // 保存临时隔离 daemon PID（供 finally 校验进程彻底退出）
+  let isolatedDaemon = null; // 清理仅使用 spawn 时登记的 PID 和归属令牌
   // 改动原因：双向合并 MRA-001 与 MRS-001 无密码/禁配对隔离鉴权边界；业务背景：保证两套专项在隔离 daemon 下均不读宿主凭据；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
   let daemonPassword = (RUN_MRA001 || RUN_MRS) ? "" : process.env.PASEO_DAEMON_PASSWORD || ""; // 隔离验收忽略宿主认证变量
   const envPairingUrl = (RUN_MRA001 || RUN_MRS) ? "" : process.env.PASEO_PAIRING_URL || ""; // 隔离验收忽略宿主配对链接
@@ -982,7 +988,12 @@ async function main() {
     if (IS_ISOLATED) { // 隔离模式：动态探测空闲回环端口并启动仅加载被测插件的无密码临时 daemon
       if (RUN_MRS || !process.env.PASEO_DAEMON_PORT) { // 未显式指定端口时自动探测空闲回环端口
         const freePort = await probeFreeLoopbackPort(16767, 16899); // 优先在 16767–16899 区间选端口
-        if (!freePort) throw new Error("无法找到空闲回环端口启动隔离 Daemon"); // 无可用端口抛错走 finally
+        if (!freePort) { // 端口资源耗尽是可诊断的环境阻塞
+          report.preflight.missing.push("NO_FREE_LOOPBACK_PORT"); // 记录未进入能力探针的原因
+          report.overallStatus = "BLOCKED"; // 保留环境问题退出码 2
+          report.blocker = { reason: "BLOCKED(env)", summary: "NO_FREE_LOOPBACK_PORT: 无法找到空闲回环端口" }; // 供 CI 或调用者区分断言失败
+          throw new Error(report.blocker.summary); // 通过既有 finally 结算运行
+        } // 结束端口耗尽分支
         DAEMON_PORT = String(freePort); // 更新隔离监听端口
       } // 结束端口探测
       report.daemonTarget = `${DAEMON_HOST}:${DAEMON_PORT}`; // 同步实际监听目标到报告
@@ -996,12 +1007,17 @@ async function main() {
         passwordIsBcrypt: false,
         relayEnabled: false,
       }; // 结束配置摘要
-      isolatedDaemonStarted = true; // 先置位再启动，确保半途启动失败时 finally 仍尝试停服并回收临时目录
       if (RUN_MRS) { // 在启动之前记账，支持 daemon 启动过程中中断。
         MRS_MANIFEST.daemon.port = Number(DAEMON_PORT); // 保存本轮回环端口。
         writeMrsJson(MRS.manifestPath, MRS_MANIFEST); // 原子更新 daemon 分配检查点。
       } // 完成 daemon 分配检查点。
-      const isolatedInfo = await startIsolatedDaemon(DAEMON_PORT).catch((error) => { // 将 daemon 未就绪和具体探针失败区分记账
+      const isolatedInfo = await startIsolatedDaemon(DAEMON_PORT, (daemon) => { // 同步保存本轮自建进程身份
+        isolatedDaemon = daemon; // 常规隔离 finally 仅从此处读取 PID
+        if (RUN_MRS) { // 中断恢复也必须使用相同归属边界
+          Object.assign(MRS_MANIFEST.daemon, daemon); // 保存 PID、隔离 home 与启动身份
+          writeMrsJson(MRS.manifestPath, MRS_MANIFEST); // 在探活和中断检查点之前持久化
+        } // 完成恢复凭据登记
+      }).catch((error) => { // 将 daemon 未就绪和具体探针失败区分记账
         report.preflight.missing.push("DAEMON_NOT_READY"); // 保留尚无法观测 MCP 与桌面能力的原因
         report.overallStatus = "BLOCKED"; // 缺少可用隔离宿主时停止测试
         report.blocker = { reason: "BLOCKED(env)", summary: `DAEMON_NOT_READY: ${redactSecrets(error.message, secretCandidates).slice(0, 450)}` }; // 诊断细节统一脱敏
@@ -1056,15 +1072,9 @@ async function main() {
             u4GateEvidence.daemonHomeMatches = launchHome ? fs.realpathSync(launchHome) === fs.realpathSync(TMP_PASEO_HOME) : null; // 记录 launcher 未导出变量的情况，插件仍须通过原有 U4
             if (u4GateEvidence.daemonHomeMatches === false) throw Object.assign(new Error("U4 daemon PASEO_HOME mismatch"), { u4Status: "FAIL", u4Evidence: { ...u4GateEvidence, ok: false, status: "FAIL" } }); // 环境有值且指向其他目录时立即中止
           } // 完成 daemon 本体隔离检查
-          if (RUN_MRS) { // 保存经过 U4 核对的 daemon PID。
-            MRS_MANIFEST.daemon.pid = u4GateEvidence.daemonPid; // TC25 用于检查进程退出。
-            writeMrsJson(MRS.manifestPath, MRS_MANIFEST); // 在创建应用资源前持久化。
-          } // 完成 daemon PID 检查点。
-          isolatedDaemonPid = u4GateEvidence.daemonPid ?? null; // 记录精确 daemon PID 供 finally 校验退出
         } catch (u4Err) { // U4 硬门槛未通过：记录状态并阻断后续全部注册与浏览器步骤
           const gateStatus = u4Err?.u4Status === "FAIL" ? "FAIL" : "BLOCKED"; // 区分路径错配(FAIL)与取证失败(BLOCKED)
           report.u4.gate = u4Err?.u4Evidence ?? { ok: false, status: gateStatus, reason: String(u4Err?.message || u4Err) }; // 记录失败取证
-          isolatedDaemonPid = u4Err?.u4Evidence?.daemonPid ?? isolatedDaemonPid; // 保留已定位的 PID 供清理
           report.overallStatus = gateStatus; // 同步整体状态
           report.blocker = { // 写入顶层阻塞说明
             reason: "U4_ISOLATED_HOME_GATE_FAILED", // 明确错误码
@@ -2347,8 +2357,8 @@ async function main() {
     if (RUN_MRS) { // 独立 QA 仅删除本轮专属临时根，跳过旧路径的 workspace archive CLI。
       const cleanup = await cleanupMrsRun(MRS, { ownerMayBeAlive: true }).catch((error) => ({ stopErrors: [error.message], rootRemoved: false })); // 正常退出复用 TC25 的 manifest 归属校验。
       writeMrsJson(path.join(MRS.dir, "cleanup.json"), cleanup); // 核销失败保留独立诊断和可恢复清单。
-      Object.assign(report.cleanup, { isolatedDaemonPid: cleanup.daemonPid, isolatedDaemonPidExited: cleanup.daemonExited, isolatedDaemonStopped: cleanup.daemonExited, isolatedPortFreed: cleanup.portRebound, tempReposRemoved: cleanup.rootRemoved, tmpHomeRemoved: cleanup.rootRemoved }); // 保持 MRW-23 原清理检查所需字段。
-      if (!cleanup.rootRemoved || !cleanup.configUnchanged) report.overallStatus = "BLOCKED"; // 归属、停服或真实配置无法核销时保留门禁。
+      Object.assign(report.cleanup, { isolatedDaemonPid: cleanup.daemonPid, isolatedDaemonPidExited: cleanup.daemonExited, isolatedDaemonStopped: cleanup.daemonExited, isolatedPortFreed: cleanup.portRebound, isolatedPortListenerPids: cleanup.portListenerPids, tempReposRemoved: cleanup.rootRemoved, tmpHomeRemoved: cleanup.rootRemoved }); // 保持 MRW-23 原清理检查所需字段。
+      if ((!cleanup.rootRemoved || !cleanup.configUnchanged) && report.overallStatus !== "FAIL") report.overallStatus = "BLOCKED"; // 清理问题不可覆盖断言失败。
     } else { // 现有独立回归入口沿用原清理逻辑。
     // 3. 物理与 Daemon 清理（严格按序：MRW-001 夹具与 worktree -> workspace archive -> project delete -> daemon stop 与 PID/端口核验 -> safeRmUnder 删临时目录 -> U4 零污染终核）
     if (mrw001Fixtures) { // 优先卸载 MRW-001 临时占用 worktree 并经安全守卫清理预置撞名目录
@@ -2399,96 +2409,17 @@ async function main() {
       }
     }
 
-    // 再停止隔离 Daemon 并确认 PID 彻底退出与端口可重绑，确保无残留进程占用临时目录句柄
-    if (IS_ISOLATED && TMP_PASEO_HOME) {
-      if (isolatedDaemonStarted) {
-        let stopOk = false;
-        // 优先复用运行期 U4 硬门槛捕获的精确 daemon PID，再兜底读取 TMP_PASEO_HOME 下 daemon.pid / daemon.json
-        let daemonPid = isolatedDaemonPid; // 继承已知 PID 避免 daemon stop 删 pid 文件后丢失校验目标
-        if (!daemonPid) { // 运行期未捕获时尝试从隔离目录文件读取
-          for (const pidFile of ["daemon.pid", "daemon.json"]) {
-            const fp = path.join(TMP_PASEO_HOME, pidFile);
-            if (fs.existsSync(fp)) {
-              try {
-                const raw = fs.readFileSync(fp, "utf8").trim();
-                if (pidFile === "daemon.pid") {
-                  const n = Number(raw);
-                  if (Number.isInteger(n) && n > 0) daemonPid = n;
-                } else {
-                  const parsed = JSON.parse(raw);
-                  if (Number.isInteger(parsed?.pid) && parsed.pid > 0) daemonPid = parsed.pid;
-                }
-              } catch {
-                // ignore
-              }
-            }
-          }
-        } // 结束 PID 文件兜底查找
-        if (!daemonPid && DAEMON_PORT) { // 若仍未取到 PID，尝试在 stop 前经 lsof 查临时端口监听 PID
-          try { // 精确查监听回环端口的 PID
-            const lsofOut = execSafe("lsof", ["-nP", `-iTCP:${Number(DAEMON_PORT)}`, "-sTCP:LISTEN", "-Fp"]); // 输出 p<PID>
-            const m = lsofOut.match(/^p(\d+)$/m); // 解析 PID
-            if (m) daemonPid = Number(m[1]); // 保存供退出核验
-          } catch { // 无监听进程或 lsof 失败时忽略
-            // ignore
-          } // 结束 lsof 查询
-        } // 结束 lsof 兜底
-        report.cleanup.isolatedDaemonPid = daemonPid; // 记录待核验的临时 daemon PID
-
-        try {
-          execSafe("paseo", ["--home", TMP_PASEO_HOME, "daemon", "stop"], {
-            cwd: REAL_TMP_DIR, // 固定 cwd 为 REAL_TMP_DIR
-            timeout: 20_000,
-          });
-          stopOk = true;
-        } catch (stopErr) {
-          report.cleanup.isolatedDaemonStopError = String(stopErr?.message || stopErr).slice(0, 200);
-          if (daemonPid) {
-            try {
-              process.kill(daemonPid, "SIGTERM");
-              stopOk = true;
-            } catch {
-              // ignore
-            }
-          }
-        }
-
-        // 确认端口可重绑且 daemon PID 进程已完全退出（最多等待 8s）
-        const portNum = Number(DAEMON_PORT);
-        let portFreed = false;
-        let pidExited = isPidExited(daemonPid); // 初始检查 PID 退出态
-        const portDeadline = Date.now() + 8000;
-        while (Date.now() < portDeadline) {
-          portFreed = await new Promise((resolve) => {
-            const srv = net.createServer();
-            srv.once("error", () => resolve(false));
-            srv.listen(portNum, "127.0.0.1", () => srv.close(() => resolve(true)));
-          });
-          pidExited = isPidExited(daemonPid); // 同步校验 PID 退出态
-          if (portFreed && pidExited) break; // 端口可重绑且 PID 彻底退出才提前结束等待
-          await new Promise((r) => setTimeout(r, 250));
-        }
-        if ((!portFreed || !pidExited) && daemonPid) { // 超时仍有残留时 SIGKILL 强制收口并二次核验
-          try {
-            process.kill(daemonPid, "SIGKILL");
-            await new Promise((r) => setTimeout(r, 300));
-            portFreed = await new Promise((resolve) => {
-              const srv = net.createServer();
-              srv.once("error", () => resolve(false));
-              srv.listen(portNum, "127.0.0.1", () => srv.close(() => resolve(true)));
-            });
-            pidExited = isPidExited(daemonPid); // 二次确认进程退出
-          } catch {
-            pidExited = isPidExited(daemonPid); // ESRCH 时确认已退出
-          }
-        }
-        report.cleanup.isolatedDaemonPidExited = pidExited; // 落盘 PID 退出校验结论
-        report.cleanup.isolatedDaemonStopped = (stopOk || portFreed) && pidExited; // 双重确认临时 daemon 彻底停止
-        report.cleanup.isolatedPortFreed = portFreed;
-        // 留出短暂落盘静默期，确保守护进程退出后不再回写临时目录
-        await new Promise((r) => setTimeout(r, 300));
-      }
-    }
+    if (IS_ISOLATED && (isolatedDaemon || report.preflight?.missing.includes("DAEMON_NOT_READY"))) { // 启动失败也落盘端口占用诊断
+      const stop = await stopOwnedIsolatedDaemon(isolatedDaemon ?? {}); // 只允许对本次已登记并仍能核验归属的 PID 发信号
+      const portFreed = await canBindIsolatedPort(Number(DAEMON_PORT)); // 端口归还和进程归属分别取证
+      report.cleanup.isolatedDaemonPid = isolatedDaemon?.pid ?? null; // 不从 pidfile 或 lsof 提升信号目标
+      report.cleanup.isolatedDaemonPidExited = stop.exited; // 保存自建进程核销情况
+      report.cleanup.isolatedDaemonStopped = stop.exited && portFreed; // 只有自建进程退出且端口释放才完整核销
+      report.cleanup.isolatedPortFreed = portFreed; // 记录端口是否可再次使用
+      if (!portFreed) report.cleanup.isolatedPortListenerPids = isolatedPortListenerPids(Number(DAEMON_PORT)); // 外部监听 PID 仅用于诊断
+      if (stop.error) report.cleanup.isolatedDaemonStopError = stop.error; // 归属不足时保留原因
+      if ((!stop.exited || !portFreed) && report.overallStatus === "PASS") report.overallStatus = "BLOCKED"; // 禁止把未能核销的成功用例计为全绿
+    } // 完成隔离 daemon 清理证据
 
     if (RUN_MRA001) report.cleanup.isolatedPluginPidsExited = (u4GateEvidence?.pluginPids ?? []).map((pid) => ({ pid, exited: isPidExited(pid) })); // 守护进程停止后复核本轮插件 PID
     if (report.mra001) { // 停止回环 Daemon 后从临时 home 读回真实 Planner 只读会话
@@ -2514,7 +2445,7 @@ async function main() {
       [REAL_TMP_DIR], // TEMP_REPO_ROOT 仅允许在 REAL_TMP_DIR 下删除
       "TEMP_REPO_ROOT",
     );
-    if (IS_ISOLATED && TMP_PASEO_HOME) {
+    if (IS_ISOLATED && TMP_PASEO_HOME && report.cleanup.isolatedDaemonPidExited !== false) { // 仍有本轮进程可能运行时保留其临时 home
       report.cleanup.tmpHomeRemoved = safeRmUnder(
         TMP_PASEO_HOME,
         [REAL_TMP_DIR], // TMP_PASEO_HOME 仅允许在 REAL_TMP_DIR 下删除
@@ -2617,10 +2548,7 @@ async function main() {
     } // 结束 TC25 接线。
     report.cleanup.executed = true;
 
-    if (report.preflight && !finishPreflight(report.preflight, sharedConfigFile)) { // 资源清理后实证共享配置保持原字节
-      report.overallStatus = "BLOCKED"; // 配置变化或证据不可用时整个运行无法验收
-      report.blocker ??= { reason: "BLOCKED(env)", summary: "SHARED_CONFIG_CHANGED_OR_UNREADABLE" }; // 保留先前阻塞原因和独立摘要字段
-    } // 完成隔离共享配置核销
+    finalizePreflightReport(report, sharedConfigFile); // 留存配置异常详情，同时保留断言 FAIL 的退出优先级
     report.finishedAt = new Date().toISOString();
     fs.writeFileSync(LOG_PATH, JSON.stringify(report, null, 2), "utf8");
     if (RUN_MRS) writeMrsJson(path.join(MRS.dir, "run.json"), report); // 固定总账路径供独立归档和复核。

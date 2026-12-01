@@ -95,3 +95,9 @@ export function finishPreflight(preflight, sharedConfigFile) { // 所有隔离�
   preflight.sharedConfigVerified &&= shaAfter !== undefined && shaAfter === preflight.sharedConfigSha256Before; // 只有两次可读且摘要一致才放行
   return preflight.sharedConfigVerified; // runner 据此阻断验收状态
 } // 结束共享配置结算
+
+export function finalizePreflightReport(report, sharedConfigFile) { // 将配置证据和断言失败级别一起结算
+  if (!report.preflight || finishPreflight(report.preflight, sharedConfigFile) || report.overallStatus === "FAIL") return; // 配置异常留在 preflight，断言 FAIL 保留退出码 1
+  report.overallStatus = "BLOCKED"; // 仅将尚无断言失败的运行归类为环境阻塞
+  report.blocker ??= { reason: "BLOCKED(env)", summary: "SHARED_CONFIG_CHANGED_OR_UNREADABLE" }; // 保留已有环境阻塞原因
+} // 完成总账结算
