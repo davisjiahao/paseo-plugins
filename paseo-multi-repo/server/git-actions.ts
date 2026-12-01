@@ -430,7 +430,12 @@ export async function probeCanAmend( // 精准探测当前 HEAD 的安全 Amend 
     env?: NodeJS.ProcessEnv; // 可选自定义环境变量
     timeoutMs?: number; // 可选超时毫秒数
     skipCommitMessage?: boolean; // 摘要路径跳过读取提交说明
-    precomputed?: { hasHead: boolean; isNamedBranch: boolean; upstreamProbe: UpstreamRefProbeResult }; // 可选预采集三项基础状态，未传时保持原探测逻辑不变
+    precomputed?: { // 可选预采集基础状态，未传时保持原探测逻辑不变
+      hasHead: boolean; // 是否存在 HEAD 提交
+      isNamedBranch: boolean; // 是否位于具名本地分支
+      upstreamProbe: UpstreamRefProbeResult; // 三态 upstream 探测结果
+      remoteContainsHeadProbe?: { ok: true; output: string } | { ok: false }; // 改动原因：支持复用 collectRepoSnapshot 阶段 1 并发采集的 git branch -r --contains HEAD 结果；业务背景：消除干净仓摘要采集的第二轮串行 git fork，保障高并发与高负载下 watcher 推送 <300ms；影响范围：probeCanAmend / collectRepoSnapshot
+    }; // 结束 precomputed 类型定义
   }, // 结束 opts 类型定义
 ): Promise<AmendProbeResult> { // 返回包含 5 项状态与原因的探测结果
   const gitOpts = { env: opts?.env, timeoutMs: opts?.timeoutMs ?? GIT_WRITE_TIMEOUT_MS }; // 组装 Git 执行选项
@@ -508,8 +513,16 @@ export async function probeCanAmend( // 精准探测当前 HEAD 的安全 Amend 
   } // 结束 hasUpstream 分支
 
   // 4. 扫描全部远端跟踪分支是否包含 HEAD（拦截 backup/review 等非 upstream 远端已包含当前提交的 QA-01 向量）
-  try { // 执行全远端分支包含检查
-    const remoteBranchesContainingHead = (await runGit(worktreePath, ["branch", "-r", "--contains", "HEAD"], gitOpts)).trim(); // 查询包含 HEAD 的远端分支列表
+  try { // 执行或复用全远端分支包含检查
+    let remoteBranchesContainingHead: string; // 保存包含 HEAD 的远端分支列表输出
+    if (opts?.precomputed?.remoteContainsHeadProbe) { // 改动原因：优先复用阶段 1 并发预探测的 branch -r --contains HEAD 结果；业务背景：消除阶段 2 串行等待同时保持异常 fail-closed 语义完全一致；影响范围：probeCanAmend
+      if (!opts.precomputed.remoteContainsHeadProbe.ok) { // 预探测失败时抛出异常进入统一 fail-closed 分支
+        throw new Error("remote branch contains HEAD probe failed"); // 触发保守禁用
+      } // 结束失败检查
+      remoteBranchesContainingHead = opts.precomputed.remoteContainsHeadProbe.output.trim(); // 复用已采集结果
+    } else { // 未预探测时按原逻辑实时执行
+      remoteBranchesContainingHead = (await runGit(worktreePath, ["branch", "-r", "--contains", "HEAD"], gitOpts)).trim(); // 查询包含 HEAD 的远端分支列表
+    } // 结束预探测分支
     if (remoteBranchesContainingHead.length > 0) { // 只要任意远端跟踪分支包含 HEAD 即禁止 Amend
       return { // 返回已推送禁用态
         hasHead: true, // 存在 HEAD

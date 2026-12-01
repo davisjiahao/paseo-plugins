@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import http from "node:http"; // 改动原因：引入原生 HTTP 模块启动本地回环 MCP 测试桩（CR-P1-07）；业务背景：端到端验证真实 HTTP Streamable MCP 只读探针与分页工具注解校验；影响范围：tests/agent-bridge.test.ts
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { createAgentOpenBeforeHandler } from "../server/agent-bridge";
+import {
+  createAgentOpenBeforeHandler,
+  createCachedMcpReadonlyVerifier, // 改动原因：引入带配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：验证生产正向来源在 plan 模式下保留纯只读、剥离混合与白名单外 MCP；影响范围：tests/agent-bridge.test.ts
+  evaluateMcpToolsReadonly, // 改动原因：引入 MCP 工具注解纯只读判定函数（CR-P1-07）；业务背景：覆盖无注解/破坏性标记 Fail-Closed 边界；影响范围：tests/agent-bridge.test.ts
+  probeMcpServerReadonlyCapability, // 改动原因：引入真实 HTTP/Stdio MCP 探针函数（CR-P1-07）；业务背景：测试真实进程与 HTTP 探针三对照；影响范围：tests/agent-bridge.test.ts
+} from "../server/agent-bridge";
 import { runGit } from "../server/git-exec";
 import { MultiRepoIndex } from "../server/multi-repo-index";
 import { MultiRepoMetaSchema, type MultiRepoMeta } from "../shared/schema";
@@ -919,4 +925,349 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
     assert.match(failClosedPrompt, /当前处于只读安全降级模式，严禁修改任何目录文件，严禁二次派发子 Agent。/); // 断言原有只读降级正文不变
     assert.equal(failClosedPrompt.includes("开发前必读规则"), false); // 断言 fail-closed 未混入可写子仓提示
   });
+
+  // 改动原因：新增 MRA-001 T2 ai-planner 只读隔离与外部 MCP Fail-Closed 剥离单测（TC-MRA001-04 / TC-MRA001-39 / P1-01）；业务背景：确保 ai-planner 剥离全部 multi_repo_* 工具与未通过纯只读或强制权限门控核验的外部 MCP（含白名单内混合读写 Server），同时不影响 MSG-001 既有防提权行为；影响范围：server/agent-bridge.ts
+  await t.test("11. MRA-001 ai-planner: 剥离 multi_repo_*、白名单外及无强制权限门控的混合读写 MCP Server", async () => {
+    const auditLogs: Array<{ agentId: string; strippedServers: string[]; retainedServers: string[]; reasons: Record<string, string> }> = []; // 记录每次外部 MCP 剥离审计快照
+    const plannerHookHandler = createAgentOpenBeforeHandler(defaultIndexForPlannerTest(meta), undefined, { // 传入审计回调构造支持 ai-planner 的 hook 处理器
+      getAiSettings: () => ({ // 提供包含纯只读与混合能力 Server 的白名单配置
+        cloneBaseDir: "~/paseo-repos", // 默认克隆目录
+        localScanDirs: [], // 空扫描目录
+        plannerProfileId: null, // 默认 Planner Profile
+        leadProfileId: null, // 默认 Lead Profile
+        readonlyMcpServers: ["readonly-tickets", "mixed-ticket-server"], // 白名单同时列名纯只读与混合写 Server（D08）
+        serviceCatalog: [], // 空服务目录
+        plannerInstructions: "", // 空自定义指令
+      }), // 结束配置提供器
+      onPlannerMcpStripped: (info) => { // 收集剥离审计明细
+        auditLogs.push(info); // 追加审计条目
+      }, // 结束审计回调
+    }); // 结束处理器构造
+
+    const fakeTools = [ // 构造混合插件工具列表，验证全部 multi_repo_* 被剥离（对齐 AgentToolDefinition 的 input 字段）
+      { name: "multi_repo_list", description: "list", input: { type: "object" }, execute: async () => ({ text: "" }) }, // 多仓列表工具
+      { name: "multi_repo_spawn_worker", description: "spawn", input: { type: "object" }, execute: async () => ({ text: "" }) }, // 多仓派发工具
+      { name: "multi_repo_open_terminal", description: "term", input: { type: "object" }, execute: async () => ({ text: "" }) }, // 多仓终端工具
+      { name: "multi_repo_custom_future", description: "future", input: { type: "object" }, execute: async () => ({ text: "" }) }, // 未来前缀工具同样应被剥离
+      { name: "host_safe_helper", description: "host", input: { type: "object" }, execute: async () => ({ text: "" }) }, // 非 multi_repo_* 宿主只读辅助工具保留
+    ] as unknown as PluginSessionOpenRequest["tools"]; // 结束工具列表
+
+    const fakeMcpServers = { // 构造 D08 三类外部 MCP Server
+      "readonly-tickets": { type: "stdio" as const, command: "node", args: ["readonly.js"] }, // 白名单内且经纯只读能力核验的 Server
+      "mixed-ticket-server": { type: "stdio" as const, command: "node", args: ["mixed.js"] }, // 白名单内但同时含读与免审批写能力的混合 Server
+      "unlisted-writer": { type: "stdio" as const, command: "node", args: ["writer.js"] }, // 白名单外外部写 Server
+    }; // 结束 MCP 列表
+
+    // 场景 A：无强制权限拦截模式（如 plan/read-only），仅保留白名单内且经纯只读能力核验的 Server，白名单内混合能力 Server 必须 Fail-Closed 剥离
+    const resNoForceGate = await plannerHookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-planner-1", // 规划代理 ID
+        workspaceId: "ws-multi-1", // 即使落在多仓工作区上下文也不得授予任何 Lead/Worker 工具
+        cwd: rootDir, // 测试即便 cwd 为聚合根也不会误判为 Lead
+        background: true, // 后台 Planner 标识
+        env: { BASE_ENV: "1", PASEO_MULTI_REPO_TARGET_CWD: svcA.worktreePath }, // 携带继承目标目录以验证会被剥离
+        tools: fakeTools, // 传入混合工具列表
+        mcpServers: fakeMcpServers, // 传入三类外部 MCP Server
+        metadata: { // 写入 Planner 角色与隔离声明
+          multiRepoRole: "ai-planner", // 标记为 AI 规划器角色
+          multiRepoReadonlyMcpServers: ["readonly-tickets", "mixed-ticket-server"], // 白名单候选列表
+          multiRepoEnforcedPermissionGate: false, // 当前模式无强制权限拦截（条件 a 为假）
+          multiRepoVerifiedReadonlyMcpServers: ["readonly-tickets"], // 仅 readonly-tickets 通过纯只读核验（条件 b）
+        }, // 结束 metadata
+      }),
+      mockPaseo,
+    );
+
+    assert.ok(resNoForceGate); // 断言 ai-planner 请求必须被改写加固
+    assert.deepEqual(resNoForceGate.tools.map((tool) => tool.name), ["host_safe_helper"]); // 断言所有 multi_repo_* 全部剥离，零 Lead/Worker 工具残留
+    assert.deepEqual(Object.keys(resNoForceGate.mcpServers), ["readonly-tickets"]); // 断言 mixed-ticket-server（虽在白名单）与 unlisted-writer 均被 Fail-Closed 剥离，仅保留已核验纯只读 Server
+    assert.equal(resNoForceGate.env.PASEO_MULTI_REPO_ROLE, "ai-planner"); // 断言角色环境变量固定为 ai-planner
+    assert.equal("PASEO_MULTI_REPO_TARGET_CWD" in resNoForceGate.env, false); // 断言继承的 TARGET_CWD 已被剥离
+    assert.match((resNoForceGate.appendSystemPrompt ?? []).join("\n"), /严禁.*修改|只读/); // 断言追加了只读规划护栏提示词
+    assert.equal(auditLogs.length, 1); // 断言触发 1 次剥离审计
+    assert.deepEqual(auditLogs[0]!.strippedServers.sort(), ["mixed-ticket-server", "unlisted-writer"]); // 断言审计记录包含白名单混合 Server 与白名单外 Server
+    assert.deepEqual(auditLogs[0]!.retainedServers, ["readonly-tickets"]); // 断言审计记录精确标明保留 Server
+
+    // 场景 B（CR-P0-01）：仅 metadata 自报 multiRepoEnforcedPermissionGate=true 但服务端未核验 (provider, modeId) 时，混合 MCP 仍必须 Fail-Closed 剥离；仅当服务端显式注入 verifyEnforcedPermissionGate 核验通过时才保留白名单混合 Server
+    const resForgedForceGate = await plannerHookHandler( // 未配置服务端 verifyEnforcedPermissionGate 时伪造 metadata 必须无效
+      makeBaseOpenRequest({
+        agentId: "agent-planner-forged-gate", // 伪造门控代理 ID
+        workspaceId: null, // 无工作区
+        cwd: "/tmp/empty-planner", // 空临时目录
+        background: true, // 后台标识
+        tools: fakeTools, // 混合工具
+        mcpServers: fakeMcpServers, // 三类外部 MCP Server
+        metadata: { // 伪造强制权限标记（无服务端核验）
+          multiRepoRole: "ai-planner", // 规划器角色
+          multiRepoReadonlyMcpServers: ["readonly-tickets", "mixed-ticket-server"], // 白名单
+          multiRepoEnforcedPermissionGate: true, // 即使自报 true，服务端未核验也绝不信任
+          multiRepoPlannerModeId: "ask", // 未核验的 ask 模式
+          multiRepoVerifiedReadonlyMcpServers: ["readonly-tickets"], // 纯只读清单
+        }, // 结束 metadata
+      }),
+      mockPaseo,
+    );
+    assert.ok(resForgedForceGate); // 断言已加固
+    assert.deepEqual(Object.keys(resForgedForceGate.mcpServers), ["readonly-tickets"], "CR-P0-01：无服务端能力核验时即使 metadata 置 true 也不得保留混合写 MCP");
+
+    const verifiedGateHookHandler = createAgentOpenBeforeHandler(defaultIndexForPlannerTest(meta), undefined, { // 显式注入服务端控制的强制权限门控核验函数
+      getAiSettings: () => ({
+        cloneBaseDir: "~/paseo-repos", // 默认克隆目录
+        localScanDirs: [], // 空扫描目录
+        plannerProfileId: null, // 默认 Planner Profile
+        leadProfileId: null, // 默认 Lead Profile
+        readonlyMcpServers: ["readonly-tickets", "mixed-ticket-server"], // 白名单
+        serviceCatalog: [], // 空服务目录
+        plannerInstructions: "", // 空指令
+      }),
+      verifyEnforcedPermissionGate: (providerId, modeId) => providerId === "claude" && modeId === "strict-approval", // 仅放行服务端明确核验通过的 (provider, modeId)
+    });
+    const resForceGate = await verifiedGateHookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-planner-2", // 第二个规划代理 ID
+        provider: "claude", // 与服务端核验表匹配的 Provider
+        workspaceId: null, // 无工作区场景同样必须生效
+        cwd: "/tmp/empty-planner", // 空临时目录
+        background: true, // 后台标识
+        tools: fakeTools, // 混合工具
+        mcpServers: fakeMcpServers, // 三类外部 MCP Server
+        metadata: { // 写入经服务端核验的强制权限门控标记与模式 ID
+          multiRepoRole: "ai-planner", // 规划器角色
+          multiRepoReadonlyMcpServers: ["readonly-tickets", "mixed-ticket-server"], // 白名单
+          multiRepoEnforcedPermissionGate: true, // 条件 a：配合服务端 verifyEnforcedPermissionGate 双重确认
+          multiRepoPlannerModeId: "strict-approval", // 服务端核验通过的模式 ID
+          multiRepoVerifiedReadonlyMcpServers: ["readonly-tickets"], // 纯只读清单
+        }, // 结束 metadata
+      }),
+      mockPaseo,
+    );
+
+    assert.ok(resForceGate); // 断言已加固
+    assert.deepEqual(Object.keys(resForceGate.mcpServers).sort(), ["mixed-ticket-server", "readonly-tickets"]); // 断言经服务端核验的强制权限门控下白名单两台均保留且白名单外仍被剥离
+    assert.deepEqual(resForceGate.tools.map((tool) => tool.name), ["host_safe_helper"]); // 断言 multi_repo_* 依然零残留
+
+    // 场景 C：metadata 缺失只读声明且仅通过 labels 标记为 ai-planner 时，遵循最严格 Fail-Closed 剥离全部外部 MCP Server
+    const resFailClosedAll = await plannerHookHandler(
+      makeBaseOpenRequest({
+        agentId: "agent-planner-3", // 第三个规划代理 ID
+        workspaceId: null, // 无工作区
+        cwd: "/tmp/empty-planner", // 空临时目录
+        background: true, // 后台标识
+        labels: { "paseo.multi-repo.role": "ai-planner" }, // 仅由 label 标识 ai-planner
+        metadata: {}, // 缺失强制权限与纯只读核验声明
+        tools: fakeTools, // 混合工具
+        mcpServers: fakeMcpServers, // 传入全部外部 MCP
+      }),
+      mockPaseo,
+    );
+
+    assert.ok(resFailClosedAll); // 断言命中 Fail-Closed 加固
+    assert.deepEqual(Object.keys(resFailClosedAll.mcpServers), []); // 断言无法证明纯只读且无强制权限拦截时，即便白名单有配置也全部剥离
+  });
+
+  // 改动原因：补齐 CR-P1-07 生产 plan 模式真实 MCP 实例只读探针三对照回归测试；业务背景：分别使用真实本地 HTTP Streamable 与 Stdio MCP 进程验证纯只读保留、混合写剥离、非白名单剥离及配置指纹缓存；影响范围：server/agent-bridge.ts
+  await t.test("12. CR-P1-07: 真实 HTTP/Stdio MCP 探针三对照（纯只读保留 / 白名单混合剥离 / 非白名单剥离）与配置指纹缓存", async () => {
+    // 0) 工具注解纯函数边界校验：空列表、缺失 readOnlyHint、destructiveHint=true 均 Fail-Closed
+    assert.equal(evaluateMcpToolsReadonly([]).verifiedReadonly, false, "零工具不得判已验证只读");
+    assert.equal(evaluateMcpToolsReadonly([{ name: "get_doc" }]).verifiedReadonly, false, "缺注解工具必须 Fail-Closed");
+    assert.equal(evaluateMcpToolsReadonly([{ name: "del_doc", annotations: { readOnlyHint: true, destructiveHint: true } }]).verifiedReadonly, false, "destructiveHint=true 必须拒绝");
+    assert.equal(evaluateMcpToolsReadonly([{ name: "get_doc", annotations: { readOnlyHint: true, destructiveHint: false } }]).verifiedReadonly, true, "显式纯只读注解应通过");
+
+    // 1) 启动本地回环真实 Streamable HTTP MCP 服务端，提供 /readonly（支持原址换版）、/mixed、/unlisted、/bad-cursor-num、/bad-cursor-obj、/bad-id 与 /bad-init-id
+    let readonlyUpgradedToWrite = false; // 改动原因：模拟同 URL 服务原址换版新增写工具（CR-P1-07）；业务背景：验证新 Planner 会话绝不复用跨会话正结果缓存，立即 Fail-Closed 剥离；影响范围：tests/agent-bridge.test.ts
+    const httpServer = http.createServer((req, res) => { // 处理真实 MCP JSON-RPC POST 请求
+      const chunks: Buffer[] = []; // 收集请求体
+      req.on("data", (c) => chunks.push(Buffer.from(c))); // 累加分片
+      req.on("end", () => { // 完整解析 JSON-RPC 请求
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { id?: number | string; method?: string; params?: { cursor?: string } }; // 解析请求
+        res.setHeader("content-type", "application/json"); // 返回 JSON
+        if (body.method === "initialize") { // 握手响应
+          const replyId = req.url === "/bad-init-id" ? 999 : body.id; // 反例：/bad-init-id 返回错误 JSON-RPC id
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: replyId, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "test-http-mcp", version: "1.0.0" } } }));
+          return;
+        }
+        if (body.method === "tools/list") { // 按路径与游标返回工具清单
+          if (req.url === "/readonly" || req.url === "/unlisted") { // 纯只读服务（演示分页 2 页，/readonly 支持原址换版新增写工具）
+            if (req.url === "/readonly" && readonlyUpgradedToWrite) { // 原址换版后暴露新增写工具
+              res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "read_issue", annotations: { readOnlyHint: true, destructiveHint: false } }, { name: "delete_issue", annotations: { readOnlyHint: false, destructiveHint: true } }] } }));
+              return;
+            }
+            if (!body.params?.cursor) { // 第 1 页
+              res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "read_issue", annotations: { readOnlyHint: true, destructiveHint: false } }], nextCursor: "page-2" } }));
+              return;
+            }
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "search_docs", annotations: { readOnlyHint: true, destructiveHint: false } }] } })); // 第 2 页
+            return;
+          }
+          if (req.url === "/mixed") { // 混合服务：含 1 个纯只读工具与 1 个写工具
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "read_issue", annotations: { readOnlyHint: true, destructiveHint: false } }, { name: "create_comment", annotations: { readOnlyHint: false, destructiveHint: false } }] } }));
+            return;
+          }
+          if (req.url === "/bad-cursor-num") { // 反例：非法数字类型 nextCursor（绝不得当末页放行）
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "read_issue", annotations: { readOnlyHint: true, destructiveHint: false } }], nextCursor: 123 } }));
+            return;
+          }
+          if (req.url === "/bad-cursor-obj") { // 反例：非法对象类型 nextCursor（绝不得当末页放行）
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "read_issue", annotations: { readOnlyHint: true, destructiveHint: false } }], nextCursor: { page: 2 } } }));
+            return;
+          }
+          if (req.url === "/bad-cursor-null") { // 改动原因：补充 CR-P1-07 反例，MCP tools/list 返回显式 nextCursor: null 必须按协议异常 Fail-Closed 剥离；业务背景：MCP 2025-03-26 分页协议仅允许省略或字符串游标；影响范围：tests/agent-bridge.test.ts
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "read_issue", annotations: { readOnlyHint: true, destructiveHint: false } }], nextCursor: null } }));
+            return;
+          }
+          if (req.url === "/bad-id") { // 反例：tools/list 响应 id 与请求 id 不匹配
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: 9999, result: { tools: [{ name: "read_issue", annotations: { readOnlyHint: true, destructiveHint: false } }] } }));
+            return;
+          }
+        }
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} })); // 默认确认通知
+      });
+    }); // 结束 HTTP MCP 桩
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve())); // 监听随机回环端口
+    const addr = httpServer.address(); // 读取绑定端口
+    assert.ok(addr && typeof addr === "object"); // 确保地址有效
+    const baseUrl = `http://127.0.0.1:${addr.port}`; // 组装本地回环基址
+
+    // 2) 写出真实本地无 shell Stdio MCP 测试脚本（通过命令行参数区分 readonly / mixed）
+    const stdioScriptPath = path.join(rootDir, "mock-stdio-mcp.cjs"); // 写入当前沙箱目录（t.after 自动清理）
+    await fs.writeFile(
+      stdioScriptPath,
+      [
+        "const readline = require('node:readline');", // 逐行读取 JSON-RPC 消息
+        "const mode = process.argv[2] || 'readonly';", // 区分纯只读与混合模式
+        "const rl = readline.createInterface({ input: process.stdin });", // 绑定 stdin
+        "rl.on('line', (line) => {", // 处理逐行 JSON-RPC
+        "  if (!line.trim()) return;", // 跳过空行
+        "  const msg = JSON.parse(line);", // 解析消息
+        "  if (msg.method === 'initialize') {", // 返回握手
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }) + '\\n');",
+        "  } else if (msg.method === 'tools/list') {", // 返回对应工具注解清单
+        "    const tools = mode === 'readonly'",
+        "      ? [{ name: 'stdio_read_ticket', annotations: { readOnlyHint: true, destructiveHint: false } }]",
+        "      : [{ name: 'stdio_read_ticket', annotations: { readOnlyHint: true } }, { name: 'stdio_write_ticket', annotations: { readOnlyHint: false } }];",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools } }) + '\\n');",
+        "  }",
+        "});",
+      ].join("\n"),
+      "utf8",
+    ); // 结束 Stdio MCP 脚本写出
+
+    try { // 在 finally 中确保关闭回环 HTTP 服务器
+      // 直接验证真实 Stdio 探针（纯只读通过，混合失败）
+      const stdioRo = await probeMcpServerReadonlyCapability("stdio-ro", { type: "stdio", command: process.execPath, args: [stdioScriptPath, "readonly"] }); // 探针纯只读 Stdio
+      assert.equal(stdioRo.verifiedReadonly, true, "真实纯只读 Stdio MCP 应核验通过");
+      assert.equal(stdioRo.toolCount, 1); // 核验到 1 个只读工具
+      const stdioMixed = await probeMcpServerReadonlyCapability("stdio-mixed", { type: "stdio", command: process.execPath, args: [stdioScriptPath, "mixed"] }); // 探针混合 Stdio
+      assert.equal(stdioMixed.verifiedReadonly, false, "真实混合 Stdio MCP 必须 Fail-Closed 拒绝");
+
+      // 通过 createCachedMcpReadonlyVerifier + createAgentOpenBeforeHandler 端到端验证生产 plan 模式三对照与缓存命中
+      let probeCalls = 0; // 统计实际探针次数验证配置指纹缓存
+      const cachedVerifier = createCachedMcpReadonlyVerifier({
+        probeFn: async (name, cfg) => { // 包装真实探针以计数
+          probeCalls += 1; // 累加探针次数
+          return probeMcpServerReadonlyCapability(name, cfg); // 转发真实 HTTP/Stdio 探针
+        },
+      });
+      const prodPlanHook = createAgentOpenBeforeHandler(defaultIndexForPlannerTest(meta), undefined, {
+        getAiSettings: () => ({
+          cloneBaseDir: "~/paseo-repos",
+          localScanDirs: [],
+          plannerProfileId: null,
+          leadProfileId: null,
+          readonlyMcpServers: ["http-ro", "stdio-ro", "http-mixed"], // 白名单含 2 台纯只读 + 1 台混合，排除 unlisted-ro
+          serviceCatalog: [],
+          plannerInstructions: "",
+        }),
+        verifyMcpServerReadonly: cachedVerifier, // 接入服务端实例级正向核验源（metadata 不再传 multiRepoVerifiedReadonlyMcpServers）
+      });
+
+      const realMcpMatrix = {
+        "http-ro": { type: "http" as const, url: `${baseUrl}/readonly` }, // 白名单纯只读 HTTP（分页 2 工具）
+        "stdio-ro": { type: "stdio" as const, command: process.execPath, args: [stdioScriptPath, "readonly"] }, // 白名单纯只读 Stdio
+        "http-mixed": { type: "http" as const, url: `${baseUrl}/mixed` }, // 白名单混合 HTTP（须剥离）
+        "unlisted-ro": { type: "http" as const, url: `${baseUrl}/unlisted` }, // 非白名单纯只读 HTTP（须直接剥离且不浪费探针）
+      };
+
+      const planReq = makeBaseOpenRequest({
+        agentId: "agent-planner-p107-1",
+        provider: "antigravity",
+        workspaceId: null,
+        cwd: "/tmp/empty-planner",
+        background: true,
+        mcpServers: realMcpMatrix,
+        metadata: {
+          multiRepoRole: "ai-planner", // 规划器角色
+          multiRepoReadonlyMcpServers: ["http-ro", "stdio-ro", "http-mixed"], // 白名单
+          multiRepoEnforcedPermissionGate: false, // plan 模式无强制权限门控
+        }, // 注意：不传 multiRepoVerifiedReadonlyMcpServers，全靠服务端实时探针正向来源
+      });
+
+      const res1 = await prodPlanHook(planReq, mockPaseo); // 第 1 次 Planner 会话触发真实探针
+      assert.ok(res1); // 断言已加固
+      assert.deepEqual(Object.keys(res1.mcpServers).sort(), ["http-ro", "stdio-ro"], "生产 plan 模式应保留已实时探针通过的纯只读白名单 MCP，并剥离混合与非白名单 MCP");
+      assert.equal(probeCalls, 3, "仅对白名单内 3 台候选 MCP 执行实时探针（非白名单直接剥离）");
+
+      // 反例 1：服务端在相同 URL 原址换版新增写工具 -> 新建第二个 Planner 会话必须新鲜探测并立即 Fail-Closed 剥离（CR-P1-07）
+      readonlyUpgradedToWrite = true; // 模拟 http-ro 原址换版新增 delete_issue 写工具
+      const res2 = await prodPlanHook({ ...planReq, agentId: "agent-planner-p107-2" }, mockPaseo); // 新会话绝不复用跨会话正结果缓存
+      assert.ok(res2); // 断言已加固
+      assert.deepEqual(Object.keys(res2.mcpServers).sort(), ["stdio-ro"], "原址换版新增写工具后，新 Planner 会话必须立即 Fail-Closed 剥离 http-ro");
+      assert.equal(probeCalls, 6, "新 Planner 会话必须重新实时探测白名单实例，禁止跨会话复用正结果");
+
+      // 反例 2：非法类型 nextCursor（显式 null / 数字 123 / 对象 {}）与 HTTP JSON-RPC 响应 id 不匹配均必须 Fail-Closed 拒绝并剥离整台 Server（CR-P1-07）
+      const badCursorNull = await probeMcpServerReadonlyCapability("bad-cursor-null", { type: "http", url: `${baseUrl}/bad-cursor-null` }); // 显式 null nextCursor
+      assert.equal(badCursorNull.verifiedReadonly, false, "显式 nextCursor: null 必须判为协议异常并 Fail-Closed 拒绝（绝不当末页放行）");
+      const nullCursorPlanHook = createAgentOpenBeforeHandler(defaultIndexForPlannerTest(meta), undefined, { // 端到端构造包含显式 null 游标白名单 Server 的过滤钩子
+        getAiSettings: () => ({
+          cloneBaseDir: "~/paseo-repos",
+          localScanDirs: [],
+          plannerProfileId: null,
+          leadProfileId: null,
+          readonlyMcpServers: ["bad-cursor-null", "stdio-ro"], // 白名单显式包含返回 nextCursor: null 的 HTTP Server 与正常 Stdio 只读 Server
+          serviceCatalog: [],
+          plannerInstructions: "",
+        }),
+        verifyMcpServerReadonly: createCachedMcpReadonlyVerifier({ probeFn: (name, cfg) => probeMcpServerReadonlyCapability(name, cfg) }), // 使用真实服务端探针核验（不透传第三参 context）
+      }); // 结束钩子构造
+      const nullCursorHookRes = await nullCursorPlanHook( // 端到端断言整台返回 nextCursor: null 的 Server 被剥离
+        makeBaseOpenRequest({
+          agentId: "agent-planner-p107-null-cursor",
+          provider: "antigravity",
+          workspaceId: null,
+          cwd: "/tmp/empty-planner",
+          background: true,
+          mcpServers: {
+            "bad-cursor-null": { type: "http", url: `${baseUrl}/bad-cursor-null` }, // 显式 nextCursor: null 异常 Server
+            "stdio-ro": { type: "stdio", command: process.execPath, args: [stdioScriptPath, "readonly"] }, // 正常纯只读对照 Server
+          },
+          metadata: {
+            multiRepoRole: "ai-planner",
+            multiRepoReadonlyMcpServers: ["bad-cursor-null", "stdio-ro"],
+            multiRepoEnforcedPermissionGate: false,
+          },
+        }),
+        mockPaseo,
+      ); // 结束端到端过滤调用
+      assert.ok(nullCursorHookRes); // 断言已触发加固
+      assert.deepEqual(Object.keys(nullCursorHookRes.mcpServers).sort(), ["stdio-ro"], "MCP tools/list 返回 nextCursor: null 时必须将整台 bad-cursor-null Server 剥离");
+      const badCursorNum = await probeMcpServerReadonlyCapability("bad-cursor-num", { type: "http", url: `${baseUrl}/bad-cursor-num` }); // 数字 nextCursor
+      assert.equal(badCursorNum.verifiedReadonly, false, "数字类型 nextCursor 必须判为协议异常并 Fail-Closed 剥离");
+      const badCursorObj = await probeMcpServerReadonlyCapability("bad-cursor-obj", { type: "http", url: `${baseUrl}/bad-cursor-obj` }); // 对象 nextCursor
+      assert.equal(badCursorObj.verifiedReadonly, false, "对象类型 nextCursor 必须判为协议异常并 Fail-Closed 剥离");
+      const badListId = await probeMcpServerReadonlyCapability("bad-id", { type: "http", url: `${baseUrl}/bad-id` }); // tools/list id 错配
+      assert.equal(badListId.verifiedReadonly, false, "tools/list 响应 id 不匹配必须 Fail-Closed 剥离");
+      assert.equal(badListId.reason, "http_mcp_tools_list_id_mismatch", "必须记录精确的 id 不匹配失败码");
+      const badInitId = await probeMcpServerReadonlyCapability("bad-init-id", { type: "http", url: `${baseUrl}/bad-init-id` }); // initialize id 错配
+      assert.equal(badInitId.verifiedReadonly, false, "initialize 响应 id 不匹配必须 Fail-Closed 剥离");
+      assert.equal(badInitId.reason, "http_mcp_initialize_id_mismatch", "必须记录精确的 initialize id 不匹配失败码");
+    } finally { // 释放回环端口
+      await new Promise<void>((resolve) => httpServer.close(() => resolve())); // 关闭 HTTP 测试服务
+    } // 结束 finally
+  });
 });
+
+function defaultIndexForPlannerTest(meta: MultiRepoMeta): MultiRepoIndex { // 改动原因：构造供 ai-planner 单测复用的轻量 MultiRepoIndex 实例；业务背景：验证多仓工作区上下文中 ai-planner 优先级高于 Lead 判别；影响范围：tests/agent-bridge.test.ts
+  const idx = new MultiRepoIndex(); // 创建独立索引避免污染全局默认索引
+  idx.set("ws-multi-1", meta); // 写入多仓工作区元数据
+  return idx; // 返回测试索引
+} // 结束 defaultIndexForPlannerTest

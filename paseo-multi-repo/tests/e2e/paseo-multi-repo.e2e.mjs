@@ -11,6 +11,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto"; // 为 U4 JSON 差异中的非时间戳值保留摘要
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -29,14 +30,20 @@ import { // 改动原因：引入 Phase 2（MRP2-001）独占隔离 E2E 套件�
   runMrp2001Runner, // MRP2-001 独占隔离总控入口（返回标准退出码 0/1/2）
 } from "./mrp2001-cases.mjs"; // 引入 MRP2-001 模块化 E2E 用例集
 
+import { MRA_CASES, attachMraWire, readMraPlannerSessions, runMra001Cases, scanMraMarkers, runMraFixtureCommand } from "./mra001-cases.mjs"; // 独立 AI 浏览器、真实 Provider 选型与隔离证据
+import { verifyMsg001 } from "./msg001-cases.mjs"; // 合并运行显式调用 MSG-001 原有浏览器套件
+
 const require = createRequire(import.meta.url);
 const playwrightPath =
   process.env.PASEO_E2E_PLAYWRIGHT_PATH || "/opt/homebrew/lib/node_modules/playwright";
 const { chromium } = require(playwrightPath);
 
-const CHROME_EXECUTABLE =
-  process.env.PASEO_E2E_CHROME_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const RUN_MRA001 = process.argv.includes("--mra001"); // 专项入口强制隔离并使用独立浏览器
+const CHROME_EXECUTABLE = process.env.PASEO_E2E_CHROME_PATH || (RUN_MRA001 // 允许显式路径，R2 默认独立测试浏览器
+  ? "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" // 按浏览器约定默认使用 Chrome for Testing
+  : "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"); // 通用入口保留既有配置
 const PASEO_APP_URL = process.env.PASEO_APP_URL || "https://app.paseo.sh";
+const RUN_COMBINED_MSG001 = RUN_MRA001 && process.argv.includes("--msg001"); // 组合验收运行既有 MSG 用例
 const IS_MRW001_EXPLICIT = // 支持显式 --mrw001 或环境变量触发 MRW-001 全链路验收
   process.argv.includes("--mrw001") || process.env.PASEO_E2E_MRW001 === "1"; // 解析 MRW-001 显式开关
 const IS_MRP2001 = // 改动原因：新增 --mrp2001（或 PASEO_E2E_MRP2001=1）独占隔离分支开关；业务背景：按 04-test-plan.md §5.3/§7 与既有套件物理隔离并支持双视口单例复跑；影响范围：CLI 解析与 main() 入口分流
@@ -50,14 +57,15 @@ const MRP2001_VIEWPORT_FILTERS = process.argv // 改动原因：解析 --viewpor
 const IS_MSG001_EXCLUSIVE = // 识别 --msg001 独占运行模式（显式同时传 --mrw001 时允许合并执行）
   (process.argv.includes("--msg001") || process.env.PASEO_E2E_MSG001 === "1") && !IS_MRW001_EXPLICIT; // 合并保留本地未提交：内联判断 --msg001 保留 MSG-001 独占隔离语义（避免未定义 IS_MSG001）
 const IS_ISOLATED = // 合并保留双边：显式 --mrw001 或 Phase 2 --mrp2001 均强制启用隔离 daemon 以满足真实 ~/.paseo 零污染红线
-  process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1" || IS_MRW001_EXPLICIT || IS_MRP2001; // 确保 MRW-001 / MRP2-001 绝不触碰宿主机真实 ~/.paseo
+  process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1" || IS_MRW001_EXPLICIT || IS_MRP2001 || RUN_MRA001; // 确保 MRW-001 / MRP2-001 绝不触碰宿主机真实 ~/.paseo
+const RUN_MRA_ONLY = RUN_MRA001 && !IS_MRW001_EXPLICIT && !RUN_COMBINED_MSG001; // 单独验收时仅运行 MRA 专项
 const RUN_MRW001 = // 判定本轮是否执行 MRW-001 套件：--isolated（非 --msg001 独占）或显式 --mrw001 均执行
-  (IS_ISOLATED && !IS_MSG001_EXCLUSIVE) || IS_MRW001_EXPLICIT; // 统一开关供 U4、夹具与套件接线复用
+  (IS_ISOLATED && !IS_MSG001_EXCLUSIVE && !RUN_MRA_ONLY) || IS_MRW001_EXPLICIT; // 统一开关供 U4、夹具与套件接线复用
 const PLUGIN_ROOT_DIR = path.resolve(import.meta.dirname, "../..");
 const DAEMON_HOST = process.env.PASEO_DAEMON_HOST || "127.0.0.1";
 let DAEMON_PORT = process.env.PASEO_DAEMON_PORT || "6767";
 
-const ARTIFACTS_DIR = path.resolve(import.meta.dirname, "artifacts");
+const ARTIFACTS_DIR = RUN_MRA001 ? path.join("/tmp/opencode/mra001-t5-r2-artifacts", String(Date.now())) : path.resolve(import.meta.dirname, "artifacts"); // R2 证据按独立运行目录归档
 const TIMESTAMP = new Date().toISOString().replace(/[:.]/g, "-");
 const RUN_ID = `${Date.now()}`;
 const REAL_TMP_DIR = fs.realpathSync("/tmp");
@@ -68,6 +76,22 @@ const EFFECTIVE_WORKSPACE_BASE_DIR = IS_ISOLATED
   : path.join(os.homedir(), ".paseo", "multi-workspaces");
 const LOG_PATH = path.join(ARTIFACTS_DIR, `e2e-run-${TIMESTAMP}.json`);
 const TRACE_PATH = path.join(ARTIFACTS_DIR, `trace-post-login-${TIMESTAMP}.zip`);
+const readU4Config = (home) => { // 只在内存读取真实主配置以定位宿主并发写
+  try { return { value: JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8")) }; } // 原始配置永不落盘
+  catch (error) { return { error: error.code ?? error.name }; } // 只报告读取失败类型
+}; // 完成主配置快照读取
+function diffU4Config(before, after, pointer = "") { // 按 JSON Pointer 递归标注变化位置
+  if (JSON.stringify(before) === JSON.stringify(after)) return []; // 相同节点不输出
+  if (before && after && typeof before === "object" && typeof after === "object" && Array.isArray(before) === Array.isArray(after)) { // 同类容器继续比较子节点
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap((key) => diffU4Config(before[key], after[key], pointer + "/" + key.replaceAll("~", "~0").replaceAll("/", "~1"))); // 采用 JSON Pointer 转义规则
+  } // 处理叶子与类型变化
+  const summarize = (value) => { // 宿主配置的普通值仅输出摘要
+    if (value === undefined) return { missing: true }; // 区分新增和移除
+    if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(value)) return { timestamp: value }; // ISO 时间可直接核对更新时段
+    return { type: value === null ? "null" : typeof value, sha256: createHash("sha256").update(JSON.stringify(value)).digest("hex") }; // 非时间值保留可验证摘要
+  }; // 结束值脱敏
+  return [{ pointer, before: summarize(before), after: summarize(after) }]; // 分别标注两端值
+} // 完成配置差异取证
 
 /**
  * 为隔离模式探测空闲回环端口（优先 16767–16899，若均占用则回退系统临时端口）。
@@ -212,6 +236,10 @@ function redactSecrets(text, secretCandidates) {
  * 安全执行本地命令（绝不传入密码）。
  */
 function execSafe(cmd, args, opts = {}) {
+  if (RUN_MRA001) { // 三套组合跑时约束 runner 的 Git/CLI 夹具变更
+    const fixtureResult = runMraFixtureCommand(cmd, args, opts, [TEMP_REPO_ROOT, TMP_PASEO_HOME]); // 将遗留提交和推送操作改为本地对象构建与回环读取
+    if (fixtureResult !== undefined) return fixtureResult; // 已处理的夹具命令不再执行原命令
+  } // 其他命令走既有进程调用
   return execFileSync(cmd, args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -738,6 +766,7 @@ async function startIsolatedDaemon(port) {
   execSafe("paseo", ["daemon", "start", "--home", TMP_PASEO_HOME, "--timeout", "30"], {
     cwd: REAL_TMP_DIR, // 固定 cwd 为 REAL_TMP_DIR，避免依赖调用方目录
     timeout: 35_000,
+    ...(RUN_MRA001 ? { env: { ...process.env, PASEO_HOME: TMP_PASEO_HOME } } : {}), // 同时以进程环境和 CLI 参数锁定隔离 home
   });
 
   // 等待插件在临时 Daemon 上报 running 且 enabled=yes
@@ -796,6 +825,7 @@ async function revealAndClickMultiWsMenuBtn(page, wsTitle) { // 定义 hover 显
 } // 结束多仓操作菜单打开辅助
 
 async function main() {
+  if (RUN_MRA001 && (IS_MRP2001 || DAEMON_HOST !== "127.0.0.1" || process.env.PASEO_DAEMON_PORT)) throw new Error("MRA-001 requires an exclusive dynamically allocated loopback Daemon port"); // 禁止冲突套件及复用宿主端口
   if (IS_MRP2001) { // 改动原因：--mrp2001 在 main() 头部走独占隔离分支；业务背景：严禁与既有 Case 1-5 / MRW-001 混跑且产物严格落 tests/e2e/artifacts/mrp2001/<runId>/；影响范围：main() 独占分流
     const exitCode = await runMrp2001Runner({ // 调度 Phase 2 独立双视口 E2E 运行器
       artifactsBaseDir: path.join(ARTIFACTS_DIR, "mrp2001"), // 固定 MRP2-001 独立产物根目录
@@ -810,12 +840,13 @@ async function main() {
 
   let isolatedDaemonStarted = false; // 标记临时隔离 daemon 是否已进入启动流程（供 finally 决定是否停服）
   let isolatedDaemonPid = null; // 保存临时隔离 daemon PID（供 finally 校验进程彻底退出）
-  let daemonPassword = process.env.PASEO_DAEMON_PASSWORD || "";
-  const envPairingUrl = process.env.PASEO_PAIRING_URL || "";
+  let daemonPassword = RUN_MRA001 ? "" : process.env.PASEO_DAEMON_PASSWORD || ""; // 隔离验收忽略宿主认证变量
+  const envPairingUrl = RUN_MRA001 ? "" : process.env.PASEO_PAIRING_URL || ""; // 隔离验收忽略宿主配对链接
   const secretCandidates = [envPairingUrl].filter(Boolean);
 
   // U4 步骤 1：在启动临时隔离 daemon 前纯本地只读采集真实 ~/.paseo 摘要基线（绝不修改或暴露敏感内容）
   const u4BeforeSnapshot = IS_ISOLATED ? captureRealHomeSnapshot() : null; // 隔离/MRW-001 模式启动前采集只读对照基线
+  const configBefore = RUN_MRA001 ? readU4Config(u4BeforeSnapshot.realHomePath) : null; // 用内存基线定位主配置 SHA 变化
 
   const report = {
     startedAt: new Date().toISOString(),
@@ -877,6 +908,10 @@ async function main() {
     } // 结束槽位初始化
   } // 结束 MRW-001 槽位预分配
 
+  if (RUN_MRA_ONLY) report.cases = {}; // 专项报告仅登记 MRA 用例
+  if (RUN_MRA001) for (const id of MRA_CASES) report.cases[id] = { status: "NOT_RUN", details: "等待隔离浏览器前置" }; // 启动失败时也保留 MRA 验收槽位
+  if (RUN_COMBINED_MSG001) for (const id of [13, 14, 15, 16, 17, 18]) report.cases[`TC-MSG001-${id}`] = { status: "NOT_RUN", details: "等待真实多仓夹具" }; // 记录组合回归的独立槽位
+  let mraWire = null; // 保存仅作用于本轮浏览器的确定性接缝
   const createdProjectIds = [];
   const createdWorkspaceIds = [];
   let singleWorkspaceId = null; // 记录 Case 3 对照用单仓工作区 ID，供 Case 2 精确排除防误命中
@@ -919,7 +954,7 @@ async function main() {
       isolatedDaemonStarted = true; // 先置位再启动，确保半途启动失败时 finally 仍尝试停服并回收临时目录
       await startIsolatedDaemon(DAEMON_PORT); // 启动临时隔离 daemon 并等待 paseo-multi-repo running
 
-      if (RUN_MRW001) { // U4 步骤 2（首次任何注册前硬门槛）：校验插件进程 PASEO_HOME realpath === TMP_PASEO_HOME
+      if (RUN_MRW001 || RUN_MRA001) { // U4 步骤 2（首次任何注册前硬门槛）：校验插件进程 PASEO_HOME realpath === TMP_PASEO_HOME
         try { // 执行严格进程环境取证，失败或错配立即中止绝不继续任何项目注册
           u4GateEvidence = assertPluginIsolatedHomeOrAbort({ // 调用 MRW-001 套件 U4 硬门槛函数
             tmpPaseoHome: TMP_PASEO_HOME, // 期望隔离 TMP_PASEO_HOME
@@ -928,6 +963,12 @@ async function main() {
             execSafe, // 安全无 shell 命令执行器
           }); // 结束硬门槛校验
           report.u4.gate = u4GateEvidence; // 记录脱敏通过证据（仅 PID、路径与布尔相等结果）
+          if (RUN_MRA001) { // 对隔离 daemon 本体补充一次运行时 home 对照
+            const daemonEnv = execSafe("ps", ["eww", "-p", String(u4GateEvidence.daemonPid), "-o", "command="]); // 只在内存提取环境变量
+            const launchHome = daemonEnv.match(/(?:^|\s)PASEO_HOME=(\S+)/)?.[1]; // 仅解析隔离 home 路径
+            u4GateEvidence.daemonHomeMatches = launchHome ? fs.realpathSync(launchHome) === fs.realpathSync(TMP_PASEO_HOME) : null; // 记录 launcher 未导出变量的情况，插件仍须通过原有 U4
+            if (u4GateEvidence.daemonHomeMatches === false) throw Object.assign(new Error("U4 daemon PASEO_HOME mismatch"), { u4Status: "FAIL", u4Evidence: { ...u4GateEvidence, ok: false, status: "FAIL" } }); // 环境有值且指向其他目录时立即中止
+          } // 完成 daemon 本体隔离检查
           isolatedDaemonPid = u4GateEvidence.daemonPid ?? null; // 记录精确 daemon PID 供 finally 校验退出
         } catch (u4Err) { // U4 硬门槛未通过：记录状态并阻断后续全部注册与浏览器步骤
           const gateStatus = u4Err?.u4Status === "FAIL" ? "FAIL" : "BLOCKED"; // 区分路径错配(FAIL)与取证失败(BLOCKED)
@@ -977,14 +1018,20 @@ async function main() {
     }
 
     if (report.overallStatus === "RUNNING") { // 仅当前置 U4 门禁与鉴权均正常时才启动浏览器执行用例
+      const chromeLauncher = RUN_MRA001 ? path.join(TMP_PASEO_HOME, "qa-chrome") : CHROME_EXECUTABLE; // 隔离 Chrome 启动器随临时 home 回收
+      if (RUN_MRA001) fs.writeFileSync(chromeLauncher, '#!/bin/sh\nexec "$PASEO_E2E_REAL_CHROME" "$@" >/dev/null 2>&1\n', { mode: 0o700 }); // 阻止 macOS updater 继承标准流，保留 DevTools 专用文件描述符
+      const browserProxy = RUN_MRA001 ? process.env.PASEO_E2E_R2_BROWSER_PROXY : null; // Chrome 公网首屏超时时仅允许专项显式选用宿主网络代理
       browser = await chromium.launch({
-        executablePath: CHROME_EXECUTABLE,
+        executablePath: chromeLauncher, // 经启动器执行同一真实 Google Chrome
+        ...(RUN_MRA001 ? { env: { ...process.env, PASEO_E2E_REAL_CHROME: CHROME_EXECUTABLE } } : {}), // 不向全局环境写入启动器参数
+        ...(browserProxy ? { proxy: { server: browserProxy, bypass: "127.0.0.1,localhost" } } : {}), // 公网页面通过代理，测试 Daemon WebSocket 始终走直接回环
         headless: true,
-        args: ["--disable-features=LocalNetworkAccessChecks", "--allow-insecure-localhost"],
+        args: ["--disable-features=LocalNetworkAccessChecks", "--allow-insecure-localhost", ...(RUN_MRA001 ? ["--disable-crashpad-for-testing"] : [])], // 隔离 Chrome 禁用继承 runner 管道的 crashpad 子进程
       });
 
       context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       page = await context.newPage();
+      if (RUN_MRA001) mraWire = await attachMraWire(page, DAEMON_PORT); // 首次连接前仅拦截该回环 Daemon 的 AI 帧
 
       page.on("console", (msg) => {
         const text = redactSecrets(msg.text(), secretCandidates);
@@ -1180,6 +1227,10 @@ async function main() {
           switchedSidebar = true;
         }
 
+        if (RUN_MRA001) { // 先独立验证 AI 流程，避免既有回归失败遮蔽 MRA 实测
+          await runMra001Cases({ page, context, report, runId: RUN_ID, tempRepos, tmpHome: TMP_PASEO_HOME, port: DAEMON_PORT, wire: mraWire, artifactsDir: ARTIFACTS_DIR, tracePath: TRACE_PATH, openSettingsSubPage, closeSettingsToMain, capture: (name) => captureAndInspect(page, name) }); // 复用隔离浏览器、夹具、截图和设置路由
+        } // 完成 AI 专项
+        if (!RUN_MRA_ONLY) { // 单独 MRA 模式跳过既有手动创建与分组回归
         // 打开 Settings > Plugins > Multi-Repo (RepoSetsScreen)
         const openedPlugins = await openSettingsSubPage(page, [/^插件$|^Plugins$/i, /插件|Plugins/i]);
         let openedMultiRepoSettings = false;
@@ -1888,6 +1939,9 @@ async function main() {
           details: case4Details.join("; "),
         };
 
+        if (RUN_COMBINED_MSG001) { // 显式组合回归不得只解析 MSG 开关
+          await verifyMsg001({ page, context, report, runId: RUN_ID, root: multiRepoRootDir, workspaceId: multiWorkspaceId, singleWorkspaceId, tempRepos, tempRoot: TEMP_REPO_ROOT, wsUrl: `ws://127.0.0.1:${DAEMON_PORT}/ws`, capture: (name) => captureAndInspect(page, name) }); // 在同一隔离 Daemon 执行现有 MSG 用例
+        } // 完成 MSG 回归
         // =========================================================================
         // Case 5 · T2/S3 归档安全预检弹窗（ArchiveConfirmModal）与真实归档清理
         // =========================================================================
@@ -2038,6 +2092,7 @@ async function main() {
           }); // 结束 MRW-001 套件执行
         } // 结束 MRW-001 接线区块
 
+        } // 结束既有套件执行范围
         // 汇总运行期全部用例状态（TC-MRW001-23 清理与 U4 postCleanup 将在 finally 最终定稿并复算 overallStatus）
         const caseStatuses = Object.values(report.cases).map((c) => c.status); // 收集全部已登记用例状态
         report.overallStatus = caseStatuses.some((s) => s === "FAIL")
@@ -2128,8 +2183,9 @@ async function main() {
       await context.tracing.stop({ path: TRACE_PATH }).catch(() => {});
     }
     if (browser) {
-      await browser.close().catch(() => {});
-      report.cleanup.browserClosed = true; // 记录浏览器实例已显式关闭
+      const chromeProcesses = RUN_MRA001 ? await browser.newBrowserCDPSession().then((session) => session.send("SystemInfo.getProcessInfo")).then(({ processInfo }) => processInfo.map(({ id, type }) => ({ pid: id, type }))).catch(() => []) : []; // 只获取本次隔离 Chrome 进程 ID
+      report.cleanup.browserClosed = await browser.close().then(() => true, () => false); // 校验关闭请求实际完成
+      if (RUN_MRA001) report.cleanup.chromePids = chromeProcesses.map((item) => ({ ...item, exited: isPidExited(item.pid) })); // 保留浏览器及子进程退出证据
     } else {
       report.cleanup.browserClosed = true; // 未启动浏览器亦视为无残留浏览器进程
     }
@@ -2274,6 +2330,12 @@ async function main() {
       }
     }
 
+    if (RUN_MRA001) report.cleanup.isolatedPluginPidsExited = (u4GateEvidence?.pluginPids ?? []).map((pid) => ({ pid, exited: isPidExited(pid) })); // 守护进程停止后复核本轮插件 PID
+    if (report.mra001) { // 停止回环 Daemon 后从临时 home 读回真实 Planner 只读会话
+      try { report.mra001.plannerSessions = readMraPlannerSessions(TMP_PASEO_HOME, report.mra001.requests.filter(({ injected }) => !injected).map(({ jobId }) => jobId)); } // 只按真实 WS 任务 ID 关联会话
+      catch (error) { report.mra001.plannerSessionReadError = error.code ?? error.name; } // 取证失败仍必须完成隔离清理
+    } // 完成应用层只读模式与归档取证
+    if (RUN_MRA001) report.mraMarkerScan = scanMraMarkers([TMP_PASEO_HOME, TEMP_REPO_ROOT, ARTIFACTS_DIR]); // 归档前扫描隔离产物、日志和压缩追踪
     // 最后经 safeRmUnder 白名单守卫物理清理全部临时目录（含 MRW-001 聚合目录，严禁裸 rmSync）
     if (multiRepoRootDir) {
       report.cleanup.multiRepoRootRemoved = safeRmUnder(
@@ -2308,6 +2370,8 @@ async function main() {
           TEMP_REPO_ROOT, // 临时仓根目录路径
           TMP_PASEO_HOME, // 临时隔离 home 路径
           ...createdProjectIds, // 本次隔离实例注册的全部 Project ID
+          ...(report.mra001?.workspaces ?? []).map(({ workspaceId }) => workspaceId), // 追踪 AI 真落盘生成的工作区标识
+          ...(report.mra001?.requests ?? []).map(({ jobId }) => jobId), // 将 AI 前后台任务纳入真实宿主污染扫描
           ...(report.mrw001?.uniqueTokens || []), // 合并 MRW-001 套件收集的唯一标识
         ].filter(Boolean)), // 过滤空值
       ); // 结束标识集合
@@ -2316,6 +2380,16 @@ async function main() {
         uniqueTokens: u4Tokens, // 本次测试唯一标识集
         phaseLabel: "postCleanup", // 清理后复核阶段
       }); // 结束复核
+      if (RUN_MRA001) { // 额外保存终核 SHA-256 证据，按要求对变化严格标记
+        const after = captureRealHomeSnapshot(); // 清理后只读采集真实 home
+        report.u4.afterSnapshot = { trackedFiles: after.trackedFiles, multiWorkspacesEntries: after.multiWorkspacesEntries, error: after.error }; // 保存终核文件哈希及工作区目录清单
+        if (postCleanupRes.changedFiles.includes("config.json")) { // 字节基线不同时仅落盘脱敏字段差异
+          const configAfter = readU4Config(after.realHomePath); // 只读重新解析宿主配置
+          report.u4.configDiff = { beforeError: configBefore.error, afterError: configAfter.error, changes: configBefore.error || configAfter.error ? null : diffU4Config(configBefore.value, configAfter.value) }; // 留下精确字段位置及时间戳或值摘要
+        } // 配置变化继续由终核证据判定
+        if (postCleanupRes.changedFiles.some((file) => file.endsWith("workspaces.json"))) postCleanupRes.status = "FAIL"; // 工作区清单 SHA 漂移严格判失败
+        if (postCleanupRes.status === "PASS" && !postCleanupRes.unchanged) postCleanupRes.status = "BLOCKED"; // 存在并发变化时不宣称 SHA 完全一致
+      } // 完成 MRA 严格隔离终核
       report.u4.postCleanup = postCleanupRes; // 写入顶层 U4 报告
       report.cleanup.u4PostCleanupStatus = postCleanupRes.status; // 同步写入 cleanup 摘要
       if (report.mrw001) { // 同步挂入 MRW-001 证据区
@@ -2369,6 +2443,8 @@ async function main() {
       } // 结束 TC-MRW001-23 闭环结算
     } // 结束 U4 清理后复核
 
+    if (RUN_MRA001 && (report.mraMarkerScan?.matches > 0 || report.cleanup.isolatedPluginPidsExited.some(({ exited }) => !exited) || report.cleanup.chromePids?.some(({ exited }) => !exited) || report.u4.postCleanup?.status === "FAIL")) report.overallStatus = "FAIL"; // 合成凭据、残留进程或宿主污染核验失败不得放行
+    if (RUN_MRA001 && report.overallStatus === "PASS" && (report.mraMarkerScan.errors.length || report.u4.postCleanup?.status !== "PASS" || !report.cleanup.isolatedPortFreed)) report.overallStatus = "BLOCKED"; // 没有完整扫描或清理比对证据不能放行
     report.cleanup.executed = true;
 
     report.finishedAt = new Date().toISOString();

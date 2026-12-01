@@ -2033,6 +2033,7 @@ test("CR-P1-05: 忽略 SIGTERM 子进程超时经 SIGKILL 强杀，reject 释锁
     stubScript,
     [
       'const fs = require("node:fs");', // 引入同步文件写入
+      'if (process.env.STUB_WARMUP === "1") process.exit(0);', // 改动原因：支持夹具预热早退；业务背景：消除宿主机安全扫描对新建包装脚本首次 exec 的 400-700ms 冷启动抖动，不改任何测试超时与断言；影响范围：CR-P1-05
       'process.on("SIGTERM", () => {});', // 显式忽略 SIGTERM 迫使执行器升级至 SIGKILL
       'fs.writeFileSync(process.env.STUB_PID_FILE, String(process.pid), "utf8");', // 同步记录自身真实 PID
       "setInterval(() => {}, 1000);", // 保持进程常驻直至被 SIGKILL 强杀
@@ -2045,6 +2046,7 @@ test("CR-P1-05: 忽略 SIGTERM 子进程超时经 SIGKILL 强杀，reject 释锁
     sandbox,
     `exec "${process.execPath}" "${stubScript}"`,
   ); // 结束包装脚本构造
+  await runGitRaw(repo, ["--version"], { env: { ...wrapper.env, STUB_WARMUP: "1" }, timeoutMs: 5_000 }); // 改动原因：预热新建包装脚本消除首启冷扫抖动；业务背景：确保 500ms 超时预算内 stub 稳定落盘 PID 并注册 SIGTERM 忽略器；影响范围：CR-P1-05
 
   // 1. 验证 runGitWithStdin 在 withRepoLock 下超时后，catch 释锁瞬间 PID 已彻底退出（ESRCH）
   const pidFile1 = `${pidFile}.stdin`; // 独立 PID 文件 1
@@ -2559,6 +2561,7 @@ test("CR-P1-05-R2: 受控子进程超过 5.2s 重试窗口未退出前持续持�
     stubScript,
     [
       'const fs = require("node:fs");',
+      'if (process.env.STUB_WARMUP === "1") process.exit(0);', // 改动原因：支持夹具预热早退；业务背景：消除新建脚本首次执行冷启动抖动，不改 500ms 超时与任何断言；影响范围：CR-P1-05-R2
       'process.on("SIGTERM", () => {});',
       'fs.writeFileSync(process.env.STUB_PID_FILE, String(process.pid), "utf8");',
       "setInterval(() => {}, 1000);",
@@ -2567,6 +2570,7 @@ test("CR-P1-05-R2: 受控子进程超过 5.2s 重试窗口未退出前持续持�
     "utf8",
   ); // 结束脚本写入
   const wrapper = await createGitWrapperDir(sandbox, `exec "${process.execPath}" "${stubScript}"`); // 包装为 git
+  await runGitRaw(repo, ["--version"], { env: { ...wrapper.env, STUB_WARMUP: "1" }, timeoutMs: 5_000 }); // 改动原因：预热新建包装脚本消除首启冷扫抖动；业务背景：确保 500ms 超时触发前 stub 已完成 PID 落盘与 SIGTERM 忽略注册；影响范围：CR-P1-05-R2
   const realRawRes = await runGitRaw(repo, ["status"], { env: { ...wrapper.env, STUB_PID_FILE: rawPidFile }, timeoutMs: 500 }); // 直接调用 runGitRaw 超时强杀
   const realPid = Number.parseInt((await fs.readFile(rawPidFile, "utf8")).trim(), 10); // 读取真实子进程 PID
   assert.equal(realRawRes.killed, true, "真实 runGitRaw 超时强杀必须返回 killed=true"); // 校验 killed
@@ -2608,6 +2612,7 @@ test("CR-P1-06-R2: killed=true 或带 errorMessage 与 code=0 同时成立时，
   await fs.writeFile( // 写出脚本：收到 SIGTERM 时按环境变量输出并 exit(0)
     termExitZeroScript,
     [
+      'if (process.env.STUB_WARMUP === "1") process.exit(0);', // 改动原因：支持夹具预热早退；业务背景：消除新建包装脚本首次执行冷扫延迟导致未注册 SIGTERM 处理器即被默认终止；影响范围：CR-P1-06-R2
       'process.on("SIGTERM", () => {',
       '  if (process.env.EXIT_ZERO_STDOUT) process.stdout.write(process.env.EXIT_ZERO_STDOUT);',
       "  process.exit(0);",
@@ -2628,6 +2633,7 @@ test("CR-P1-06-R2: killed=true 或带 errorMessage 与 code=0 同时成立时，
       "esac",
     ].join("\n"),
   ); // 结束包装构造
+  await runGitRaw(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { env: { ...upstreamTermZeroWrapper.env, STUB_WARMUP: "1" }, timeoutMs: 5_000 }); // 改动原因：预热 upstream 包装脚本消除首次执行冷扫抖动；业务背景：确保 800ms 超时触发前子进程已稳定注册 SIGTERM->exit(0) 处理器；影响范围：CR-P1-06-R2
 
   const rawCheck1 = await runGitRaw(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], { env: upstreamTermZeroWrapper.env, timeoutMs: 800 }); // 改动原因：预留 800ms 充足启动窗口确保子进程稳定安装 SIGTERM 处理器后再超时；业务背景：消除并发测试下 Node 启动抖动导致未安装处理器即被默认 SIGTERM 终止；影响范围：CR-P1-06-R2
   assert.equal(rawCheck1.killed, true, "前置验证：runGitRaw 必须返回 killed=true"); // 确认 killed=true
@@ -2655,6 +2661,7 @@ test("CR-P1-06-R2: killed=true 或带 errorMessage 与 code=0 同时成立时，
       "esac",
     ].join("\n"),
   ); // 结束包装构造
+  await runGitRaw(repo, ["config", "--get", "branch.main.pushRemote"], { env: { ...configTermZeroWrapper.env, STUB_WARMUP: "1" }, timeoutMs: 5_000 }); // 改动原因：预热 config 包装脚本消除首次执行冷扫抖动；业务背景：确保 800ms 超时触发前子进程已稳定注册 SIGTERM->exit(0) 处理器；影响范围：CR-P1-06-R2
 
   const rawCheck2 = await runGitRaw(repo, ["config", "--get", "branch.main.pushRemote"], { env: configTermZeroWrapper.env, timeoutMs: 800 }); // 预留充足启动窗口确保命中 SIGTERM->exit(0)
   assert.equal(rawCheck2.killed, true); // 确认 killed=true

@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isSafePathSegment } from "../shared/schema";
+import { sanitizeSecrets } from "./secret-sanitizer"; // 改动原因：引入统一凭据脱敏函数（DEC-MRA001-04）；业务背景：让 git-exec 错误出口同时脱敏 query/Bearer/token 与 URL userinfo；影响范围：sanitizeGitErrorMessage
 
 export interface RunGitOptions {
   /** 命令超时毫秒数，默认 15_000ms。 */
@@ -14,6 +15,8 @@ export interface RunGitOptions {
   maxBuffer?: number;
   /** 额外环境变量覆盖。 */
   env?: NodeJS.ProcessEnv;
+  /** 改动原因：新增可选 AbortSignal（DEC-MRA001-04）；业务背景：支持 MRA-001 取消规划/克隆/fetch 时立即向底层 Git 子进程发起受控终止；影响范围：runGitRaw / runGit / runGitWithStdin。 */
+  signal?: AbortSignal; // 可选外部取消信号
 }
 
 export interface RunGitBoundedOptions {
@@ -25,6 +28,8 @@ export interface RunGitBoundedOptions {
   allowExit?: number[];
   /** 额外环境变量覆盖 */
   env?: NodeJS.ProcessEnv;
+  /** 改动原因：新增可选 AbortSignal；业务背景：与 RunGitOptions 对齐支持外部取消中止子进程；影响范围：runGitBounded。 */
+  signal?: AbortSignal; // 可选外部取消信号
 }
 
 export interface RunGitBoundedResult {
@@ -41,11 +46,20 @@ export interface RunGitBoundedResult {
  * 影响范围：runGit、runGitBounded、runGitWithStdin、git-actions 与 provisioner 错误出口。
  */
 export function sanitizeGitErrorMessage(raw: string): string { // 统一遮盖 Git 错误文本中的敏感凭据并保留可读原因
-  if (!raw) return ""; // 空串直接返回避免无意义正则开销
-  return raw // 依次执行 URL 凭据与 HTTP 认证头整值脱敏
-    .replace(/:\/\/[^/\s:@]+(?::[^/\s@]+)?@/g, "://***@") // 将 URL 内嵌 user:pass@ 与 token-only@ 统一替换为 ://***@
-    .replace(/Authorization\s*:\s*[^\r\n]+/gi, "Authorization: [REDACTED]"); // 将任意大小写 Authorization 头整值替换为 [REDACTED]
+  return sanitizeSecrets(raw); // 改动原因：委托统一脱敏器 sanitizeSecrets（DEC-MRA001-04）；业务背景：保持既有 ://***@ 与 Authorization: [REDACTED] 语义同时覆盖凭据 query/Bearer/token；影响范围：全部 Git 错误出口
 } // 结束 sanitizeGitErrorMessage
+
+/**
+ * 改动原因：构造 Git 子进程安全环境变量，强制默认注入 `GIT_TERMINAL_PROMPT=0`（DEC-MRA001-04）。
+ * 业务背景：阻断远端 401/未知主机认证时 Git 挂起等待终端交互输入，且保留调用方显式传入的隔离 env。
+ * 影响范围：runGitBounded / runGitRaw / runGitWithStdin。
+ */
+function buildGitChildEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv { // 生成默认禁用终端交互提示的环境变量副本
+  return { // 基于调用方传入 env 或当前进程 env 构造副本
+    ...(env ?? process.env), // 保持调用方隔离环境语义不变
+    GIT_TERMINAL_PROMPT: env?.GIT_TERMINAL_PROMPT ?? "0", // 默认强制注入 GIT_TERMINAL_PROMPT=0 禁用终端密码提示
+  }; // 结束环境变量构造
+} // 结束 buildGitChildEnv
 
 const repoLocks = new Map<string, Promise<void>>(); // 改动原因：维护按规范仓根索引的进程内串行互斥锁队列；业务背景：串行化同仓 Git 写操作防止内部 .git/index.lock 竞态；影响范围：withRepoLock
 
@@ -164,11 +178,17 @@ export function runGitBounded(
   const allowExit = opts.allowExit ?? [];
 
   return new Promise((resolve, reject) => {
+    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`; // 提前构造命令预览用于预中止错误文案
+    if (opts.signal?.aborted) { // 改动原因：支持已触发的 AbortSignal 零派生立即拒绝（DEC-MRA001-04）；业务背景：避免已取消任务仍派生子进程；影响范围：runGitBounded
+      reject(new Error(sanitizeGitErrorMessage(`[${cmdPreview}] 执行已取消 (cwd=${cwd})`))); // 立即脱敏拒绝
+      return; // 不派生任何子进程
+    } // 结束预中止检查
+
     const child = spawnGitProcess(args, { // 经统一入口派生受控无 shell git 子进程
       cwd,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      ...(opts.env ? { env: opts.env } : {}),
+      env: buildGitChildEnv(opts.env), // 改动原因：默认注入 GIT_TERMINAL_PROMPT=0（DEC-MRA001-04）；业务背景：防止 Git 挂起等待终端交互；影响范围：runGitBounded
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -184,7 +204,7 @@ export function runGitBounded(
     let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
     let killRetryTimer: ReturnType<typeof setInterval> | null = null; // 改动原因：将 5.2s 提前 settle 兜底改为周期重发 SIGKILL（P1-05 / P2-01）；业务背景：未确认进程退出前严禁 settle 释放仓锁；影响范围：runGitBounded
     let loggedKillRetryWarning = false; // 避免周期重发时重复刷屏告警
-    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`;
+    let onAbort: (() => void) | null = null; // 改动原因：保存 AbortSignal 监听句柄供收口时解除绑定防内存泄漏；业务背景：支持取消中止；影响范围：runGitBounded
 
     child.once("spawn", () => { // 监听 spawn 事件确保异步场景准确标记已启动子进程
       spawned = true; // 确认子进程已真实派生
@@ -200,6 +220,10 @@ export function runGitBounded(
         clearInterval(killRetryTimer); // 停止周期重发
         killRetryTimer = null; // 置空引用
       } // 结束周期定时器清理
+      if (opts.signal && onAbort) { // 改动原因：收口时解绑 AbortSignal 监听；业务背景：防止长生命周期信号累积监听器；影响范围：runGitBounded
+        opts.signal.removeEventListener("abort", onAbort); // 移除取消监听
+        onAbort = null; // 置空引用
+      } // 结束取消监听清理
     };
 
     const settleResolve = (result: RunGitBoundedResult): void => {
@@ -293,6 +317,13 @@ export function runGitBounded(
       requestTermination(`[${cmdPreview}] 执行超时 (${timeoutMs}ms, cwd=${cwd})`); // 发起 SIGTERM->SIGKILL 回收并在退出后拒绝
     }, timeoutMs);
 
+    if (opts.signal) { // 改动原因：挂载 AbortSignal 触发受控终止（DEC-MRA001-04）；业务背景：确保取消时子进程先退出再收口；影响范围：runGitBounded
+      onAbort = () => { // 取消回调
+        requestTermination(`[${cmdPreview}] 执行已取消 (cwd=${cwd})`); // 触发 SIGTERM->SIGKILL 回收
+      }; // 结束回调
+      opts.signal.addEventListener("abort", onAbort, { once: true }); // 注册一次性监听
+    } // 结束取消监听挂载
+
     child.stdout?.on("data", (chunk: Buffer) => {
       if (truncatedByBytes || terminationRequested || settled) return; // 改动原因：终止等待态下忽略残余分片；业务背景：保证截断切片精确不超过 maxBytes；影响范围：runGitBounded
       if (!hasNullByte && chunk.includes(0)) {
@@ -384,11 +415,25 @@ export function runGitRaw( // 导出原始退出码 Git 执行器（永不 rejec
   const maxBuffer = opts.maxBuffer ?? DEFAULT_MAX_BUFFER; // 默认 32MB 输出上限
 
   return new Promise((resolve) => { // 封装 spawn 生命周期与确认退出后收口
+    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`; // 命令预览摘要
+    if (opts.signal?.aborted) { // 改动原因：支持已触发的 AbortSignal 零进程派生立即返回终止态（DEC-MRA001-04）；业务背景：避免已取消任务仍拉起 git clone/ls-remote；影响范围：runGitRaw / runGit
+      resolve({ // 返回结构化取消结果
+        code: null, // 无退出码
+        signal: null, // 无终止信号
+        stdout: "", // 空 stdout
+        stderr: "", // 空 stderr
+        killed: true, // 标记已主动中止
+        timedOut: false, // 非超时
+        errorMessage: sanitizeGitErrorMessage(`[${cmdPreview}] 执行已取消 (cwd=${cwd})`), // 脱敏取消文案
+      }); // 结束立即返回
+      return; // 不派生子进程
+    } // 结束预中止检查
+
     const child = spawnGitProcess(args, { // 经统一入口直接拉起 git 二进制杜绝 shell 注入
       cwd, // 绑定工作目录
       windowsHide: true, // Windows 隐藏控制台窗口
       stdio: ["ignore", "pipe", "pipe"], // 关闭 stdin 防止非交互探测误阻塞
-      ...(opts.env ? { env: opts.env } : {}), // 透传隔离环境变量
+      env: buildGitChildEnv(opts.env), // 改动原因：强制默认注入 GIT_TERMINAL_PROMPT=0（DEC-MRA001-04）；业务背景：阻断 401/未知认证挂起等待终端输入；影响范围：runGitRaw / runGit / git-clone
     }); // 结束 spawn
 
     const stdoutChunks: Buffer[] = []; // 收集 stdout 分片
@@ -403,7 +448,7 @@ export function runGitRaw( // 导出原始退出码 Git 执行器（永不 rejec
     let killEscalationTimer: ReturnType<typeof setTimeout> | null = null; // 200ms SIGKILL 升级定时器
     let killRetryTimer: ReturnType<typeof setInterval> | null = null; // 改动原因：改 5.2s 提前 settle 为周期重发 SIGKILL（P1-05 / P2-01）；业务背景：子进程未确认退出前绝不提前释锁；影响范围：runGitRaw
     let loggedKillRetryWarning = false; // 避免周期重发日志重复刷屏
-    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`; // 命令预览摘要
+    let onAbort: (() => void) | null = null; // 改动原因：保存 AbortSignal 监听句柄供收口解绑；业务背景：支持运行中取消；影响范围：runGitRaw
 
     child.once("spawn", () => { // 确认子进程已真实派生
       spawned = true; // 置位已启动标志
@@ -419,6 +464,10 @@ export function runGitRaw( // 导出原始退出码 Git 执行器（永不 rejec
         clearInterval(killRetryTimer); // 停止周期重发
         killRetryTimer = null; // 置空引用
       } // 结束周期定时器检查
+      if (opts.signal && onAbort) { // 改动原因：收口时移除取消监听避免泄漏；业务背景：DEC-MRA001-04 完整生命周期清理；影响范围：runGitRaw
+        opts.signal.removeEventListener("abort", onAbort); // 解除监听
+        onAbort = null; // 置空引用
+      } // 结束监听清理
     }; // 结束 cleanupTimers
 
     const settle = (result: RunGitRawResult): void => { // 统一幂等收口入口
@@ -502,6 +551,13 @@ export function runGitRaw( // 导出原始退出码 Git 执行器（永不 rejec
     const timeoutTimer = setTimeout(() => { // 超时看门狗：发起受控终止并等待进程退出
       requestTermination(`[${cmdPreview}] 执行超时 (${timeoutMs}ms, cwd=${cwd})`, true); // 标记超时并触发回收
     }, timeoutMs); // 绑定超时时长
+
+    if (opts.signal) { // 改动原因：挂载 AbortSignal 触发运行中 Git 子进程受控终止（DEC-MRA001-04）；业务背景：支持取消 clone/ls-remote/fetch 及时回收子进程；影响范围：runGitRaw
+      onAbort = () => { // 取消回调
+        requestTermination(`[${cmdPreview}] 执行已取消 (cwd=${cwd})`, false); // 非超时主动中止
+      }; // 结束回调
+      opts.signal.addEventListener("abort", onAbort, { once: true }); // 注册一次性取消监听
+    } // 结束取消监听挂载
 
     child.stdout?.on("data", (chunk: Buffer) => { // 收集 stdout 并强制 maxBuffer 防护
       if (settled || terminationRequested) return; // 终止或收口后丢弃尾包
@@ -613,11 +669,17 @@ export function runGitWithStdin( // 以 stdin 管道执行 Git 子进程并在�
   const stdinBuf = Buffer.isBuffer(stdin) ? stdin : Buffer.from(stdin, "utf8"); // 归一化为原始 Buffer 保真字节
 
   return new Promise((resolve, reject) => {
+    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`; // 提前构造命令预览用于预中止文案
+    if (opts.signal?.aborted) { // 改动原因：支持已中止 signal 零派生拒绝（DEC-MRA001-04）；业务背景：防止取消后继续启动写子进程；影响范围：runGitWithStdin
+      reject(new Error(sanitizeGitErrorMessage(`[${cmdPreview}] 执行已取消 (cwd=${cwd})`))); // 脱敏拒绝
+      return; // 不派生子进程
+    } // 结束预中止检查
+
     const child = spawnGitProcess(args, { // 经统一入口派生受控无 shell git 子进程
       cwd,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
-      ...(opts.env ? { env: opts.env } : {}),
+      env: buildGitChildEnv(opts.env), // 改动原因：默认注入 GIT_TERMINAL_PROMPT=0（DEC-MRA001-04）；业务背景：禁用终端交互提示；影响范围：runGitWithStdin
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -631,7 +693,7 @@ export function runGitWithStdin( // 以 stdin 管道执行 Git 子进程并在�
     let killEscalationTimer: ReturnType<typeof setTimeout> | null = null; // 200ms SIGKILL 升级定时器
     let killRetryTimer: ReturnType<typeof setInterval> | null = null; // 改动原因：将 5.2s 提前 settle 改为每 5000ms 周期重发 SIGKILL（P1-05 / P2-01）；业务背景：防止子进程未死即释锁引发同仓并发写；影响范围：runGitWithStdin
     let loggedKillRetryWarning = false; // 仅首次周期重发输出诊断告警
-    const cmdPreview = `git ${args.slice(0, 4).join(" ")}`;
+    let onAbort: (() => void) | null = null; // 改动原因：记录取消监听句柄用于收口清理；业务背景：支持 AbortSignal；影响范围：runGitWithStdin
 
     child.once("spawn", () => { // 监听 spawn 事件标记子进程已真实启动
       spawned = true; // 置位已启动标志
@@ -647,6 +709,10 @@ export function runGitWithStdin( // 以 stdin 管道执行 Git 子进程并在�
         clearInterval(killRetryTimer); // 停止周期重发
         killRetryTimer = null; // 置空引用
       } // 结束周期定时器清理
+      if (opts.signal && onAbort) { // 改动原因：收口解绑 AbortSignal 监听；业务背景：防止监听器泄漏；影响范围：runGitWithStdin
+        opts.signal.removeEventListener("abort", onAbort); // 解绑监听
+        onAbort = null; // 置空引用
+      } // 结束监听清理
     };
 
     const settleResolve = (stdout: string): void => {
@@ -727,6 +793,13 @@ export function runGitWithStdin( // 以 stdin 管道执行 Git 子进程并在�
     const timeoutTimer = setTimeout(() => { // 超时仅触发受控终止，待 exit/close 确认子进程死亡后再 reject 释锁
       requestTermination(`[${cmdPreview}] 执行超时 (${timeoutMs}ms, cwd=${cwd})`); // 改动原因：不再立即 fail/cleanupTimers（P1-05）；业务背景：让 200ms SIGKILL 升级真正生效并保障释锁前进程已死；影响范围：runGitWithStdin
     }, timeoutMs);
+
+    if (opts.signal) { // 改动原因：挂载 AbortSignal 触发运行中子进程受控终止；业务背景：与 runGitRaw/runGitBounded 一致支持取消；影响范围：runGitWithStdin
+      onAbort = () => { // 取消回调
+        requestTermination(`[${cmdPreview}] 执行已取消 (cwd=${cwd})`); // 发起受控终止
+      }; // 结束回调
+      opts.signal.addEventListener("abort", onAbort, { once: true }); // 注册一次性监听
+    } // 结束取消监听挂载
 
     child.stdin?.on("error", () => { // 吞掉子进程提前退出产生的 EPIPE 避免未捕获流异常
       // 子进程提前关闭 stdin 属于正常竞态，由 exit/close 统一处理

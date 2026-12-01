@@ -573,6 +573,156 @@ export interface CollectedRepoSnapshot {
 }
 
 /**
+ * 改动原因：限制 files-backend 快速路径下 `packed-refs` 与 `config` 的最大直读字节数（CR-P2-01 / CR-P1-11）；
+ * 业务背景：超大 `packed-refs`（如大量打包 tag）若整文件读入字符串会放大快照订阅热路径的分配与 I/O，超过阈值直接回退原生 Git 探针。
+ * 影响范围：server/git-engine.ts（readFastFilesBackendHints / isConfirmedFilesBackend）。
+ */
+const PACKED_REFS_FAST_MAX_BYTES = 256 * 1024; // packed-refs 纯 fs 扫描上限 256 KiB，超限回退原生 git
+const GIT_CONFIG_FAST_MAX_BYTES = 256 * 1024; // config 纯 fs 检测上限 256 KiB，超限回退原生 git
+const HEX_SHA_REGEX = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i; // 合法 SHA-1 / SHA-256 十六进制提交哈希正则
+
+function isSafeLooseBranchName(branchName: string): boolean { // 校验 HEAD 解析出的分支名是否为常规有效分支（拦截 .invalid 占位与畸形引用，CR-P1-11）
+  if (!branchName || branchName === ".invalid") return false; // 空串与 reftable 占位名 .invalid 严禁走快速路径
+  if (branchName.startsWith("/") || branchName.endsWith("/") || branchName.startsWith(".") || branchName.endsWith(".")) { // 拦截首尾非法分隔符与隐藏占位段
+    return false; // 交由原生 git symbolic-ref 判定
+  } // 结束首尾检查
+  if (branchName.includes("..") || branchName.includes("//") || branchName.includes("@{") || branchName.includes("/.") || branchName.endsWith(".lock")) { // 拦截 Git 非法引用片段
+    return false; // 交由原生 git 判定
+  } // 结束片段检查
+  if (/[\x00-\x20\x7f~^:?*\[\\]/.test(branchName)) { // 拦截控制字符、空白与 Git 保留字符
+    return false; // 交由原生 git 判定
+  } // 结束字符集检查
+  return true; // 确认为常规安全本地分支名
+} // 结束 isSafeLooseBranchName
+
+async function resolveCommonGitDirFast(gitDir: string | null): Promise<string | null> { // 改动原因：仅在 commondir 明确返回 ENOENT 时视作普通仓（CR-P1-11）；业务背景：防止 EACCES/EIO/EISDIR 等读取异常被静默吞掉误判为普通仓；影响范围：collectRepoSnapshot
+  if (!gitDir) return null; // 无 gitDir 返回 null 回退原生 git
+  try { // 读取 worktree 下的 commondir 指针
+    const raw = (await fs.readFile(path.join(gitDir, "commondir"), "utf8")).trim(); // 提取相对或绝对公共目录
+    if (raw) { // 命中有效 commondir 指针时解析绝对路径
+      return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(gitDir, raw); // 返回主仓 .git 目录
+    } // 结束非空判断
+    return null; // 空 commondir 文件属异常布局，保守回退原生 git
+  } catch (err) { // 区分普通仓无 commondir（ENOENT）与真实文件系统异常
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") { // 仅确认文件不存在时视作主仓自身即 commonDir
+      return gitDir; // 返回主仓 gitDir
+    } // 结束 ENOENT 判定
+    return null; // 权限/I/O 等非 ENOENT 异常保守返回 null 强制回退原生 git
+  } // 结束读取
+} // 结束 resolveCommonGitDirFast
+
+async function isConfirmedFilesBackend(commonDir: string | null): Promise<boolean> { // 改动原因：先严格确认仓库为常规 files ref 后端再启用任何纯 fs 快速路径（CR-P1-11）；业务背景：拦截 reftable 及未知 refStorage 后端，防止将占位 HEAD `ref: refs/heads/.invalid` 误判为具名分支导致 detached HEAD 放行 Amend；影响范围：collectRepoSnapshot
+  if (!commonDir) return false; // 缺失 commonDir 一律回退原生 git
+  const reftableCheck = await fs.access(path.join(commonDir, "reftable")) // 探测 reftable 目录是否存在
+    .then(() => "exists" as const) // 存在 reftable 目录说明非 files 后端
+    .catch((err: NodeJS.ErrnoException) => (err?.code === "ENOENT" ? ("absent" as const) : ("error" as const))); // 非 ENOENT 异常保守视为不可确认
+  if (reftableCheck !== "absent") return false; // reftable 或探测异常均回退原生 git
+
+  const configPath = path.join(commonDir, "config"); // 拼接仓库主配置文件路径
+  try { // 校验仓库格式版本与 extensions.refStorage 声明
+    const cfgStat = await fs.stat(configPath); // 读取配置元数据检查体积
+    if (!cfgStat.isFile() || cfgStat.size > GIT_CONFIG_FAST_MAX_BYTES) return false; // 非常规文件或超大配置保守回退原生 git
+    const rawConfig = await fs.readFile(configPath, "utf8"); // 读取仓库本地配置文本
+    let currentSection = ""; // 跟踪当前 INI 配置节名（小写归一化）
+    for (const rawLine of rawConfig.split(/\r?\n/)) { // 逐行解析 [core] 与 [extensions] 关键字段
+      const trimmed = rawLine.trim(); // 清理首尾空白
+      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";")) continue; // 跳过空行与注释
+      const sectionMatch = trimmed.match(/^\[([^\s\]]+)(?:\s+"[^"]*")?\]$/); // 匹配 INI 节头
+      if (sectionMatch?.[1]) { // 切换当前节名
+        currentSection = sectionMatch[1].toLowerCase(); // 归一化为小写
+        continue; // 继续读取下一行
+      } // 结束节头匹配
+      const kvMatch = trimmed.match(/^([A-Za-z0-9-]+)\s*=\s*(.+?)(?:\s*[#;].*)?$/); // 解析键值对并剥离行尾注释
+      if (!kvMatch) continue; // 非键值行跳过
+      const key = kvMatch[1]!.toLowerCase(); // 键名归一化
+      const value = kvMatch[2]!.trim().replace(/^["']|["']$/g, "").toLowerCase(); // 值清理引号并归一化
+      if (currentSection === "core" && key === "repositoryformatversion") { // 仅接受已知 format 0/1
+        if (value !== "0" && value !== "1") return false; // 未知高版本仓库格式保守回退原生 git
+      } else if (currentSection === "extensions" && key === "refstorage") { // 检查显式声明的 ref 存储后端
+        if (value !== "files") return false; // reftable 或其他未知后端一律回退原生 git
+      } // 结束键值判定
+    } // 结束配置逐行解析
+    return true; // 已确认无 reftable 且格式版本与 refStorage 均兼容 files 后端
+  } catch { // 读取配置失败时绝不猜测，保守回退原生 git
+    return false; // 触发原生 git 探针
+  } // 结束 config 检测
+} // 结束 isConfirmedFilesBackend
+
+/**
+ * 改动原因：将纯文件系统读取 `<gitDir>/HEAD` 限定在已确认的 files-backend，并拦截 `.invalid` 等占位/异常 HEAD（CR-P1-11）；业务背景：防止 reftable 仓下 `ref: refs/heads/.invalid` 被误判为具名分支导致 detached HEAD 放行 Amend；影响范围：collectRepoSnapshot。
+ */
+async function readSymbolicBranchFast( // 仅在已确认 files-backend 且 HEAD 合法时直读，否则回退原生 git symbolic-ref
+  worktreePath: string, // 工作树路径
+  gitDir: string | null, // 真实 gitDir
+  confirmedFilesBackend: boolean, // 是否已确认常规 files 后端
+): Promise<string> { // 返回当前具名分支短名，detached 返回空串
+  if (gitDir && confirmedFilesBackend) { // 仅在已确认 files 后端下启用纯 fs HEAD 快速路径
+    try { // 纯 fs 读取 HEAD（0 子进程）
+      const raw = (await fs.readFile(path.join(gitDir, "HEAD"), "utf8")).trim(); // 读取 HEAD 内容
+      if (raw.startsWith("ref:")) { // 符号引用指向分支
+        const target = raw.slice(4).trim(); // 提取引用全名
+        if (target.startsWith("refs/heads/")) { // 仅接受明确合法的 refs/heads/<branch>
+          const branchName = target.slice("refs/heads/".length); // 提取本地分支短名
+          if (isSafeLooseBranchName(branchName)) { // 拦截 .invalid 占位与畸形分支名
+            return branchName; // 确认具名本地分支直接返回
+          } // 结束分支名安全校验
+        } // 非 refs/heads/ 或非法占位引用继续回退原生 git
+      } else if (HEX_SHA_REGEX.test(raw)) { // 仅当内容是合法裸 SHA 时确认 detached HEAD
+        return ""; // detached HEAD 返回空串
+      } // 其余异常或未知 HEAD 内容继续回退原生 git
+    } catch { // 读失败时回退原生 git
+      // 走下方原生 git symbolic-ref 回退
+    } // 结束快速路径
+  } // 结束 files-backend 守卫
+  return runGit(worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]) // 兜底执行原生 git symbolic-ref
+    .then((s) => s.trim()) // 清理尾换行
+    .catch(() => ""); // detached 或异常返回空串
+} // 结束 readSymbolicBranchFast
+
+async function readFastFilesBackendHints( // 纯 fs 探测已确认 files-backend 下的松散 HEAD SHA 与有界 packed-refs 零远端判定（CR-P1-11 / CR-P2-01）
+  commonDir: string | null, // 主仓 .git 目录
+  symbolicBranch: string, // 当前具名分支名
+  confirmedFilesBackend: boolean, // 是否已确认 files 后端
+): Promise<{ headSha: string | null; definitelyNoRemoteRefs: boolean }> { // 返回可零子进程复用的确定性提示
+  if (!commonDir || !confirmedFilesBackend) return { headSha: null, definitelyNoRemoteRefs: false }; // 未确认 files 后端一律回退原生 git
+
+  let headSha: string | null = null; // 默认未知 HEAD SHA
+  if (symbolicBranch.length > 0 && isSafeLooseBranchName(symbolicBranch)) { // 仅合法具名分支尝试读取松散 refs/heads/<branch>
+    try { // 纯 fs 读松散分支指针
+      const rawSha = (await fs.readFile(path.join(commonDir, "refs", "heads", symbolicBranch), "utf8")).trim(); // 读取提交哈希
+      if (HEX_SHA_REGEX.test(rawSha)) { // 仅接受完整 SHA-1 / SHA-256 十六进制提交哈希
+        headSha = rawSha; // 确认当前 HEAD 提交 SHA
+      } // 结束格式校验
+    } catch { // 未落松散文件（unborn 或 packed-refs）时回退 git rev-parse
+      // 走原生 git 兜底
+    } // 结束松散分支读取
+  } // 结束 HEAD 探测
+
+  let definitelyNoRemoteRefs = false; // 保守默认可能存在远端引用
+  try { // 检查 refs/remotes 目录与有界体积 packed-refs 是否全无 refs/remotes/ 条目
+    const remoteEntries = await fs.readdir(path.join(commonDir, "refs", "remotes")).catch((err: NodeJS.ErrnoException) => (err?.code === "ENOENT" ? [] : null)); // ENOENT 视为空，其余异常保守回退
+    if (remoteEntries !== null && remoteEntries.length === 0) { // 无松散远端目录时再检查有界 packed-refs
+      const packedPath = path.join(commonDir, "packed-refs"); // 拼接 packed-refs 绝对路径
+      const packedStat = await fs.stat(packedPath) // 改动原因：读取 packed-refs 前先 stat 校验体积阈值（CR-P2-01）；业务背景：防止大 packed-refs 仓每次快照把整文件读入内存放大 I/O 与分配；影响范围：readFastFilesBackendHints
+        .then((st) => ({ kind: "file" as const, size: st.size, isFile: st.isFile() })) // 记录文件体积与类型
+        .catch((err: NodeJS.ErrnoException) => (err?.code === "ENOENT" ? { kind: "missing" as const } : { kind: "error" as const })); // 区分缺失与异常
+      if (packedStat.kind === "missing") { // 不存在 packed-refs 且无松散远端目录即确定零远端引用
+        definitelyNoRemoteRefs = true; // 数学确定 git branch -r --contains HEAD 必为空
+      } else if (packedStat.kind === "file" && packedStat.isFile && packedStat.size <= PACKED_REFS_FAST_MAX_BYTES) { // 仅当 packed-refs 不超过 256 KiB 阈值时执行纯 fs 扫描
+        const packed = await fs.readFile(packedPath, "utf8"); // 读取有界体积 packed-refs 内容
+        if (!packed.includes(" refs/remotes/")) { // 确认 packed-refs 中同样无任何远端跟踪分支
+          definitelyNoRemoteRefs = true; // 数学确定 git branch -r --contains HEAD 必为空
+        } // 结束 packed-refs 内容检查
+      } // 超出阈值或读取异常时保持 false 自动回退原生 git 探针
+    } // 结束松散远端目录检查
+  } catch { // 任意异常保守回退原生 git
+    definitelyNoRemoteRefs = false; // 保守不跳过
+  } // 结束远端探测
+
+  return { headSha, definitelyNoRemoteRefs }; // 返回确定性提示
+} // 结束 readFastFilesBackendHints
+
+/**
  * 采集单个子仓库 worktree 的只读 Git 变更全貌（Staged / Unstaged / Untracked / Commits / Summary）。
  * S4: 在 fingerprint 计算中纳入 `git diff --cached --raw -z` blob SHA、工作区变更/未跟踪文件 `fs.stat`
  * (`size + mtimeMs + ctimeMs`) 以及 `<gitDir>/HEAD` 与 `<gitDir>/index` 的 `mtimeMs`，确保同行数等长编辑立即失效缓存。
@@ -582,19 +732,36 @@ export async function collectRepoSnapshot(
   opts?: { summaryOnly?: boolean }, // 改动原因：新增可选 summaryOnly 标记；业务背景：getWorkspaceSummary 无需 lastCommitMessage 与 worktreeHashes，可减少冗余 git 子进程保障高并发下推送 <300ms；影响范围：collectRepoSnapshot / getWorkspaceSummary
 ): Promise<CollectedRepoSnapshot> {
   try {
-    // 改动原因：阶段 1 合并采集 status/HEAD/symbolic-ref/@{u}/baseRef 与零子进程 gitDir，阶段 2 将 probeCanAmend 与 commits/diff/unpushed 完全并发并复用阶段 1 结果；业务背景：将空干净仓 git 子进程从 12 个/4 轮串行压降至 7 个/2 轮，彻底消除全量并发测试下 TC-MRP2001-16 推送 >300ms 抖动；影响范围：collectRepoSnapshot
-    const [statusOut, headSha, symbolicBranch, upstreamProbe, gitDir, baseRef] = await Promise.all([ // 阶段 1：并发采集基础状态与全部可复用锚点（5 路 git + 1 路纯 fs）
-      runGit(repo.worktreePath, ["status", "--porcelain=v1", "-z", "-uall"]), // 一次拉取权威三态文件状态
-      runGit(repo.worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).catch(() => EMPTY_TREE), // 单次探测同时获得 headSha 与 hasHead
-      runGit(repo.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]) // 单次 symbolic-ref 同时得到具名分支名与 isNamedBranch
-        .then((s) => s.trim()) // 清理尾换行
-        .catch(() => ""), // detached HEAD 或异常时返回空串
-      probeUpstreamRef(repo.worktreePath), // 改动原因：改用三态 upstream 探针区分 configured/none/error；业务背景：P1-06 禁止把 upstream 探测故障当成未配置而放行 Amend；影响范围：collectRepoSnapshot / probeCanAmend / countRepoUnpushed
-      resolveGitDirFast(repo.worktreePath), // 纯 Node fs 零子进程解析真实 gitDir 供 mtime 指纹
-      resolveOptionalBaseRef(repo.worktreePath, repo.baseBranch), // 单次解析基准分支 ref 供 commits 与 unpushed 共用
+    // 改动原因：先确认仓库为常规 files 后端再按需启用 HEAD/松散 SHA/有界 packed-refs 快速路径（CR-P1-11 / CR-P2-01）；业务背景：防止 reftable 仓 `.invalid` 占位 HEAD 污染具名分支与 Amend 资格判定，同时在大 packed-refs 仓回退原生探针；影响范围：collectRepoSnapshot
+    const gitDir = await resolveGitDirFast(repo.worktreePath); // 纯 fs 零子进程解析真实 gitDir
+    const commonDir = await resolveCommonGitDirFast(gitDir); // 纯 fs 解析 worktree 公共 gitDir（非 ENOENT 异常回退 null）
+    const confirmedFilesBackend = await isConfirmedFilesBackend(commonDir); // 严格核验是否为常规 files 后端（拦截 reftable 与未知扩展）
+    const symbolicBranch = await readSymbolicBranchFast(repo.worktreePath, gitDir, confirmedFilesBackend); // 仅在已确认 files 后端且 HEAD 合法时零子进程解析具名分支，否则回退原生 git symbolic-ref
+    const fastHints = await readFastFilesBackendHints(commonDir, symbolicBranch, confirmedFilesBackend); // 读取确定性松散 HEAD 与有界 packed-refs 零远端引用提示
+    const trimmedBaseBranch = repo.baseBranch.trim(); // 清理基准分支首尾空白
+    const canReuseHeadAsBaseRef = symbolicBranch.length > 0 && symbolicBranch === trimmedBaseBranch && !trimmedBaseBranch.startsWith("-"); // 当前具名分支与 baseBranch 同名且合法时，存在 HEAD 即等价 refs/heads/<baseBranch>
+
+    const [statusOut, headSha, upstreamProbe, remoteContainsHeadProbe, resolvedBaseRef] = await Promise.all([ // 阶段 1：单轮并发采集剩余必要状态
+      runGit(repo.worktreePath, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"]), // 改动原因：只读快照启用 --no-optional-locks；业务背景：防止并发 watcher 刷新期间 git status 重写 .git/index stat 缓存导致 indexMtimeMs 虚变引起重复推送或与写操作争抢 index.lock；影响范围：collectRepoSnapshot / MultiRepoWatcherRegistry
+      fastHints.headSha !== null // 松散 HEAD 已确定时零子进程复用，否则调用 git rev-parse
+        ? Promise.resolve(fastHints.headSha) // 直接复用松散 refs/heads/<branch> 提交 SHA
+        : runGit(repo.worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).catch(() => EMPTY_TREE), // 回退原生 git 探测 HEAD
+      probeUpstreamRef(repo.worktreePath), // 三态 upstream 探针区分 configured/none/error（P1-06）
+      fastHints.definitelyNoRemoteRefs // 确定零远端引用时跳过冗余 branch -r 子进程，否则并发探测
+        ? Promise.resolve({ ok: true as const, output: "" }) // 零远端跟踪分支时必然无包含 HEAD 的远端分支
+        : runGit(repo.worktreePath, ["branch", "-r", "--contains", "HEAD"]) // 并发预探测远端包含状态供 probeCanAmend 复用
+            .then((output) => ({ ok: true as const, output })) // 记录成功输出
+            .catch(() => ({ ok: false as const })), // 失败标记交由 probeCanAmend 按 fail-closed 处理
+      canReuseHeadAsBaseRef // 仅当当前分支与 baseBranch 不同时才起 resolveOptionalBaseRef 子进程
+        ? Promise.resolve<string | null>(null) // 同分支稍后结合 hasHead 零子进程推导
+        : resolveOptionalBaseRef(repo.worktreePath, repo.baseBranch), // 解析跨分支基准 ref
     ]); // 结束阶段 1
 
     const hasHead = headSha !== EMPTY_TREE; // 复用阶段 1 结果判定是否存在 HEAD 提交
+    const baseRef = canReuseHeadAsBaseRef // 若当前具名分支即 baseBranch 且存在 HEAD，refs/heads/<baseBranch> 恒等于 HEAD
+      ? (hasHead ? `refs/heads/${trimmedBaseBranch}` : null) // 零子进程推导基准分支 ref
+      : resolvedBaseRef; // 否则采用阶段 1 解析结果
+    const baseRefEqualsHead = canReuseHeadAsBaseRef && hasHead; // 标记 baseRef 与 HEAD 同提交，baseRef..HEAD 必为空集
     const isNamedBranch = symbolicBranch.length > 0; // symbolic-ref 非空即位于具名分支
     const branch = isNamedBranch // 具名分支直接零子进程使用 symbolicBranch
       ? symbolicBranch // 直接采用具名分支名
@@ -604,7 +771,9 @@ export async function collectRepoSnapshot(
     const statusSplit = parsePorcelainStatusDetailedZ(statusOut); // 提前拆分状态以按需跳过空区域的 diff 子进程
     const precomputed = { hasHead, baseRef }; // 复用预解析的 HEAD 与基准分支结果
 
-    const commitsPromise = collectBranchCommits(repo.worktreePath, repo.baseBranch, precomputed); // 阶段 2：先启动 commits 拉取供 unpushed 在 <50 时零子进程复用
+    const commitsPromise = baseRefEqualsHead // 改动原因：baseRef 与 HEAD 指向同一提交时 baseRef..HEAD 恒为空；业务背景：跳过冗余 git log 子进程，使干净同分支仓阶段 2 零 git fork；影响范围：collectRepoSnapshot
+      ? Promise.resolve<RepoCommitItem[]>([]) // 零子进程返回空提交列表
+      : collectBranchCommits(repo.worktreePath, repo.baseBranch, precomputed); // 跨分支时拉取提交列表
     const [stagedNumstatOut, stagedRawOut, unstagedNumstatOut, commits, amendProbe, unpushedCount] = await Promise.all([ // 阶段 2：全量并发执行按需 diff、commits、probeCanAmend 与 unpushed 统计
       statusSplit.staged.length > 0 // 仅当存在暂存变更时才起 staged numstat 子进程
         ? runGit(repo.worktreePath, ["diff", "--cached", "--numstat", "-z", "-M"]).catch(() => "")
@@ -616,9 +785,9 @@ export async function collectRepoSnapshot(
         ? runGit(repo.worktreePath, ["diff", "--numstat", "-z", "-M"]).catch(() => "")
         : Promise.resolve(""), // 无未暂存时零子进程开销
       commitsPromise, // 复用 hasHead 与 baseRef 拉取提交列表
-      probeCanAmend(repo.worktreePath, { // 与阶段 2 并发探测 Amend 资格并复用阶段 1 三项探测结果
+      probeCanAmend(repo.worktreePath, { // 与阶段 2 并发探测 Amend 资格并复用阶段 1 四项探测结果
         skipCommitMessage: opts?.summaryOnly, // 摘要模式跳过提交说明子进程
-        precomputed: { hasHead, isNamedBranch, upstreamProbe }, // 改动原因：透传三态 upstreamProbe（0 额外 fork）；业务背景：P1-06 确保探测异常时保守禁用 Amend；影响范围：collectRepoSnapshot
+        precomputed: { hasHead, isNamedBranch, upstreamProbe, remoteContainsHeadProbe }, // 改动原因：透传阶段 1 并发预探测的 remoteContainsHeadProbe（0 额外 fork）；业务背景：保证无 upstream 时阶段 2 零串行延迟且保持 fail-closed；影响范围：collectRepoSnapshot
       }).catch((): AmendProbeResult => ({ // 异常局部 fail-closed
         hasHead: false, // 保守标记无 HEAD
         detachedHead: false, // 保守标记非 detached

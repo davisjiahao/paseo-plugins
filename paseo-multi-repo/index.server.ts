@@ -1,5 +1,10 @@
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
+  aiCancelJobRpc, // 改动原因：引入 MRA-001 取消活跃 AI 任务独立 RPC 契约；业务背景：T2/T3 共用注册 multi_repo.ai_cancel_job；影响范围：index.server.ts
+  aiPlanHydrateRpc, // 改动原因：引入 MRA-001 预览水合与门控重算独立 RPC 契约；业务背景：T2 注册 multi_repo.ai_plan_hydrate；影响范围：index.server.ts
+  aiPlanWatchSubscription, // 改动原因：引入 MRA-001 AI 规划流独立订阅契约；业务背景：T2 注册 multi_repo.ai_plan_watch；影响范围：index.server.ts
+  aiProvisionWatchSubscription, // 改动原因：引入 MRA-001 T3 落盘与 Lead 联动实时流独立订阅契约（CONTRACT-MRA001-03）；业务背景：挂载 multi_repo.ai_provision_watch；影响范围：index.server.ts
+  aiResendLeadRpc, // 改动原因：引入 MRA-001 T3 分界点后幂等重发 Lead 首条消息独立 RPC 契约（CONTRACT-MRA001-05）；业务背景：挂载 multi_repo.ai_resend_lead；影响范围：index.server.ts
   attachRepoRpc,
   batchCommitRpc, // 改动原因：引入 Phase 2 跨仓批量提交独立 RPC 契约；业务背景：注册 multi_repo.batch_commit；影响范围：index.server.ts
   browseDirectoryRpc, // 引入目录浏览独立 RPC 契约，供前端 AddProjectModal 浏览主机目录
@@ -26,12 +31,19 @@ import {
   MultiRepoSettingsSchema,
   pluginSettings,
 } from "./shared/schema";
-import { registerAgentBridge } from "./server/agent-bridge";
+import { createCachedMcpReadonlyVerifier, registerAgentBridge } from "./server/agent-bridge"; // 改动原因：引入服务端实例级 MCP 只读核验器工厂（CR-P1-07）；业务背景：为生产 plan 模式提供受服务端控制、绑定实际 MCP 实例配置的只读能力核验正向来源；影响范围：index.server.ts
+import { AiJobRegistry, isVerifiedEnforcedPermissionGateMode, runAiPlanJob } from "./server/ai-planner"; // 改动原因：引入服务端可信强制权限门控核验函数（CR-P0-01）；业务背景：确保 agent.open.before 与 ai-planner 共用可信 (providerId, modeId) 口径；影响范围：index.server.ts
+import { // 改动原因：移除未使用的 AiProvisionerPaseoApi 强转导入（QA-P1-02）；业务背景：直接透传真实 context.paseo 消除双重类型断言；影响范围：index.server.ts
+  LeadResendCache, // 分界点后 Lead 重发 10 分钟 TTL 缓存
+  resendLeadInitialPrompt, // 分界点后幂等重发首条 Lead 消息处理器
+  runAiProvisionJob, // ProvisionCommitPoint 三步解耦落盘编排入口
+} from "./server/ai-provisioner"; // 指向 T3 新增服务端落盘编排模块
 import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 改动原因：引入 Phase 2 单仓写操作与跨仓批量提交处理器；业务背景：接入服务端 RPC 路由；影响范围：index.server.ts
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
 import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
 import { MultiRepoWatcherRegistry } from "./server/git-watcher";
 import { MultiRepoIndex, defaultMultiRepoIndex } from "./server/multi-repo-index";
+import { hydrateWorkspacePlan } from "./server/plan-hydrator"; // 改动原因：移除未使用的 PlanHydratorPaseoApi 强转导入（QA-P0-01）；业务背景：直接透传真实 paseo 由编译器校验契约；影响范围：index.server.ts
 import { // 引入 MRW-001 服务端项目浏览/探测/注册处理器及 Paseo API 类型
   browseDirectory, // 目录浏览处理函数
   probeGitRepo, // Git 仓库探测处理函数
@@ -68,6 +80,8 @@ function extractSettings(
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(pluginSettings);
   const watcherRegistry = new MultiRepoWatcherRegistry();
+  const aiJobRegistry = new AiJobRegistry(); // 改动原因：创建 MRA-001 活跃 AI 任务注册表（CONTRACT-MRA001-04）；业务背景：统一管理 ai_plan_watch 与 ai_provision_watch 取消、分界点前/后语义与插件卸载清理；影响范围：index.server.ts
+  const leadResendCache = new LeadResendCache(); // 改动原因：创建 MRA-001 T3 分界点后 Lead 重发内存缓存（10 分钟 TTL，上限 50）；业务背景：支撑 ai_resend_lead 幂等重发与 dispose 统一清理；影响范围：index.server.ts
   const multiRepoIndex: MultiRepoIndex = defaultMultiRepoIndex;
   let cachedSettings: MultiRepoSettings = DEFAULT_MULTI_REPO_SETTINGS;
 
@@ -233,7 +247,56 @@ export default function contribute(server: PluginServerContext) {
     );
   });
 
-  const removeOpenBeforeHook = registerAgentBridge(server, multiRepoIndex);
+  // 改动原因：注册 MRA-001 T2 AI 规划与水合实时流订阅（CONTRACT-MRA001-01 / QA-P0-01）；业务背景：消除 as unknown as 双重类型断言，直接透传真实 context.paseo 由 TypeScript 守护 SDK 契约；影响范围：index.server.ts
+  server.handle(aiPlanWatchSubscription, async (input, context) => { // 处理 multi_repo.ai_plan_watch 订阅
+    const settings = await readLatestSettings(); // 读取最新插件设置（含 ai 配置与 repoSets）
+    await runAiPlanJob(input, context, { // 启动受控只读 PlannerJob 并在推完终态后自然关流
+      paseo: context.paseo, // 直接透传真实宿主 PaseoApi，杜绝绕开 SDK 字段类型检查
+      settings, // 透传最新插件设置
+      registry: aiJobRegistry, // 绑定任务注册表支持取消与单活跃互斥
+    }); // 结束规划任务执行
+  }); // 结束 aiPlanWatchSubscription 接线
+
+  // 改动原因：注册 MRA-001 T2 确定性方案水合与门控重算只读 RPC（CONTRACT-MRA001-02）；业务背景：支撑预览页编辑后 250ms 防抖重新核验本地与远端分支冲突；影响范围：index.server.ts
+  server.handle(aiPlanHydrateRpc, async (input, { paseo }) => { // 处理 multi_repo.ai_plan_hydrate 请求
+    const settings = await readLatestSettings(); // 读取最新插件设置（含 cloneBaseDir / localScanDirs / serviceCatalog）
+    return hydrateWorkspacePlan(input.plan, input.autoCreate, { // 执行确定性水合预检并返回最新方案与门控
+      paseo, // 改动原因：消除双重断言直接透传真实宿主 PaseoApi（QA-P0-01）；业务背景：确保 projects.list 字段受编译期校验；影响范围：index.server.ts
+      settings, // 透传最新插件设置
+    }); // 结束水合执行
+  }); // 结束 aiPlanHydrateRpc 接线
+
+  // 改动原因：注册 MRA-001 T2 幂等取消活跃 AI 任务独立 RPC（CONTRACT-MRA001-04）；业务背景：允许客户端在规划或落盘分界点前/后按 jobId 安全取消并接收精确状态反馈；影响范围：index.server.ts
+  server.handle(aiCancelJobRpc, async (input) => { // 处理 multi_repo.ai_cancel_job 请求
+    return aiJobRegistry.cancel(input.jobId); // 按 jobId 幂等触发取消并返回 cancelling / post_commit_lead_only / not_found_or_finished
+  }); // 结束 aiCancelJobRpc 接线
+
+  // 改动原因：注册 MRA-001 T3 落盘编排与 Lead 联动实时流订阅（CONTRACT-MRA001-03 / QA-P1-02）；业务背景：消除 as unknown as 双重断言直接透传真实 context.paseo 校验 SDK 契约；影响范围：index.server.ts
+  server.handle(aiProvisionWatchSubscription, async (input, context) => { // 处理 multi_repo.ai_provision_watch 订阅
+    const settings = await readLatestSettings(); // 读取最新插件设置（含 workspaceBaseDir 与 ai 配置）
+    await runAiProvisionJob(input, context, { // 启动 ProvisionJob 并在推完唯一终态后自然关流
+      paseo: context.paseo, // 直接透传真实宿主 PaseoApi，杜绝 provider/snapshot 字段错配
+      settings, // 透传最新插件设置
+      registry: aiJobRegistry, // 绑定统一任务注册表以保证分界点前/后取消与 dispose 一致性
+      resendCache: leadResendCache, // 绑定 Lead 首条消息重发缓存
+      index: multiRepoIndex, // 绑定多仓内存索引以便多仓建区后即时同步
+    }); // 结束落盘编排执行
+  }); // 结束 aiProvisionWatchSubscription 接线
+
+  // 改动原因：注册 MRA-001 T3 分界点后单点幂等重发 Lead 首条消息 RPC（CONTRACT-MRA001-05 / QA-P1-02）；业务背景：直接透传真实 paseo 消除双重断言；影响范围：index.server.ts
+  server.handle(aiResendLeadRpc, async (input, { paseo }) => { // 处理 multi_repo.ai_resend_lead 请求
+    return resendLeadInitialPrompt(input, { // 执行三元组校验与并发去重幂等重发
+      paseo, // 直接透传真实宿主 PaseoApi（仅使用 agents.ref）
+      resendCache: leadResendCache, // 传入重发缓存实例
+    }); // 结束重发调用
+  }); // 结束 aiResendLeadRpc 接线
+
+  const mcpReadonlyVerifier = createCachedMcpReadonlyVerifier(); // 改动原因：创建进程级带实例配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：生产 plan 模式按实际 MCP Server 配置实时核验工具只读注解，无法证明者默认剥离；影响范围：index.server.ts
+  const removeOpenBeforeHook = registerAgentBridge(server, multiRepoIndex, { // 改动原因：向 agent.open.before 透传最新 AI 设置、实例级 MCP 只读核验器与强制权限能力核验器（CR-P0-01 / CR-P1-07）；业务背景：为生产 plan 模式提供服务端控制的纯只读 MCP 正向来源并严格按可信 (providerId, modeId) 复核强制权限门控；影响范围：index.server.ts
+    getAiSettings: () => cachedSettings.ai, // 返回最新缓存的 AI 工作区配置
+    verifyMcpServerReadonly: mcpReadonlyVerifier, // 绑定实际宿主 MCP Server 实例的只读能力核验正向来源
+    verifyEnforcedPermissionGate: (providerId, modeId) => isVerifiedEnforcedPermissionGateMode(providerId, modeId), // 严格复核 (providerId, modeId) 强制权限拦截能力
+  }); // 结束 agent-bridge 注册
 
   const removeCreateHook = server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
     const parsed = MultiRepoMetaSchema.safeParse(workspace.metadata?.multiRepo);
@@ -257,6 +320,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    aiJobRegistry.disposeAll(); // 改动原因：插件卸载时中止所有活跃 AI 规划与落盘任务并触发回收；业务背景：MRA-001 T2/T3 资源防泄漏；影响范围：index.server.ts
+    leadResendCache.clear(); // 改动原因：插件卸载时清空分界点后 Lead 重发内存缓存；业务背景：MRA-001 T3 避免跨生命周期残留提示词缓存；影响范围：index.server.ts
     watcherRegistry.disposeAll();
     removeOpenBeforeHook();
     removeCreateHook();

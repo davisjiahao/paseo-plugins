@@ -52,6 +52,276 @@ export const SafeBranchNameSchema = z
   .refine(isSafeBranchName, "非法 Git 分支名");
 
 /**
+ * 改动原因：新增 MRA-001 默认公共克隆目录常量（CONTRACT-MRA001-06）。
+ * 业务背景：为无本地副本的远端仓库提供统一默认克隆落点。
+ * 影响范围：AiWorkspaceSettingsSchema、server/git-clone.ts 与客户端设置页。
+ */
+export const DEFAULT_CLONE_BASE_DIR = "~/paseo-repos"; // 默认公共克隆目录
+
+/**
+ * 改动原因：定义 Git Clone URL 中严禁出现的凭据查询参数键集合（DEC-MRA001-04 / P1-09）。
+ * 业务背景：防止凭据经 query 参数写入设置、水合载荷或 `.git/config`，命中时精确归类 `credential_in_git_url`。
+ * 影响范围：validateGitUrlBase 与 server/git-clone.ts。
+ */
+const CREDENTIAL_QUERY_KEYS = new Set<string>([ // 16 个大小写不敏感的凭据查询键白名单
+  "token", // 通用令牌
+  "access_token", // OAuth 访问令牌
+  "private_token", // GitLab 私有令牌
+  "oauth_token", // OAuth 令牌
+  "auth", // 认证参数
+  "password", // 明文密码
+  "passwd", // 密码缩写
+  "pwd", // 密码短写
+  "secret", // 密钥
+  "api_key", // API Key 下划线形式
+  "apikey", // API Key 连写形式
+  "key", // 通用 Key
+  "sig", // 签名缩写
+  "signature", // 签名全称
+  "credential", // 凭据参数
+  "jwt", // JWT 令牌
+]); // 结束凭据查询键集合
+
+/**
+ * 改动原因：定义基础 Git URL 校验结果联合类型（DEC-MRA001-04）。
+ * 业务背景：供 shared 与 server 复用统一成功/失败判别结构，且错误文案绝不回显原始 URL。
+ * 影响范围：validateGitUrlBase、ServiceCatalogEntrySchema 与 server/git-clone.ts。
+ */
+export type GitUrlValidationResult = // 基础 Git URL 校验结果联合类型
+  | { ok: true; normalizedUrl: string; protocol: "https" | "ssh" | "scp" } // 生产放行的三种无凭据协议
+  | { ok: false; code: "invalid_git_url" | "credential_in_git_url"; message: string }; // 失败精确归类两类阻断码
+
+/**
+ * 改动原因：检查原始 URL 是否携带查询串 `?` 或片段 `#`，并区分凭据 query 与普通 query/fragment（DEC-MRA001-04）。
+ * 业务背景：统一覆盖 `https://`、`ssh://`、`git@` 及测试回环 HTTP 的 `?`/`#` 拦截，避免凭据写入 `.git/config`。
+ * 影响范围：validateGitUrlBase 与 server/git-clone.ts。
+ */
+export function inspectGitUrlQueryAndFragment( // 导出供 server/git-clone.ts 复用同一 `?`/`#` 判定逻辑
+  raw: string, // 待检查原始 URL
+): { ok: true } | { ok: false; code: "invalid_git_url" | "credential_in_git_url"; message: string } { // 返回检查结论
+  const qIdx = raw.indexOf("?"); // 查找查询串起始位置
+  const hIdx = raw.indexOf("#"); // 查找片段起始位置
+  if (qIdx === -1 && hIdx === -1) { // 无任何 query 与 fragment 直接放行
+    return { ok: true }; // 通过检查
+  } // 结束无 query/fragment 分支
+  if (qIdx !== -1 && (hIdx === -1 || qIdx < hIdx)) { // 存在位于 fragment 之前的查询串时逐键核查是否命中凭据键
+    const queryPart = hIdx === -1 ? raw.slice(qIdx + 1) : raw.slice(qIdx + 1, hIdx); // 截取纯查询串片段
+    for (const pair of queryPart.split("&")) { // 按 & 拆分键值对
+      if (!pair) continue; // 忽略空段
+      const eqIdx = pair.indexOf("="); // 查找键值分隔符
+      const rawKey = eqIdx === -1 ? pair : pair.slice(0, eqIdx); // 提取原始键名
+      let decodedKey = rawKey; // 默认取原键名
+      try { // 尝试解码百分号编码防止绕过
+        decodedKey = decodeURIComponent(rawKey); // 解码键名
+      } catch { // 非法百分号编码保持原键名
+        decodedKey = rawKey; // 回退原键名
+      } // 结束解码
+      if (CREDENTIAL_QUERY_KEYS.has(decodedKey.trim().toLowerCase())) { // 大小写不敏感命中凭据键
+        return { // 归类 credential_in_git_url 且绝不回显原始 URL
+          ok: false, // 校验不通过
+          code: "credential_in_git_url", // 精确阻断码
+          message: "Git 仓库地址禁止携带凭据查询参数，请改用本机凭证助手或 SSH 密钥认证", // 安全中文提示
+        }; // 结束凭据 query 拦截
+      } // 结束凭据键命中检查
+    } // 结束键值对遍历
+  } // 结束 query 检查
+  return { // 其他非凭据 query 或任意 fragment 均归类 invalid_git_url
+    ok: false, // 校验不通过
+    code: "invalid_git_url", // 精确阻断码
+    message: "Git 仓库地址禁止包含查询参数（?）或片段（#）", // 安全中文提示
+  }; // 结束 query/fragment 拦截
+} // 结束 inspectGitUrlQueryAndFragment
+
+/**
+ * 改动原因：新增跨端共享的基础 Git URL 安全校验函数 `validateGitUrlBase`（DEC-MRA001-04 / CONTRACT-MRA001-06）。
+ * 业务背景：生产环境严禁 `file://`、`ext::`、`http://`、`-` 开头、空白/控制字符、HTTPS `userinfo@`、SSH `:password@` 与任意 `?`/`#`；仅放行无凭据的 `https://`、`ssh://` 与 `git@<host>:<path>`。
+ * 影响范围：shared/schema.ts (`ServiceCatalogEntrySchema`)、server/git-clone.ts 与客户端设置页/预览页校验。
+ */
+export function validateGitUrlBase(raw: string): GitUrlValidationResult { // 生产基线 Git URL 校验函数
+  if (typeof raw !== "string" || raw.length === 0) { // 拒绝非字符串或空串
+    return { ok: false, code: "invalid_git_url", message: "Git 仓库地址不能为空" }; // 空地址错误
+  } // 结束空串检查
+  if (/[\s\x00-\x1f\x7f]/.test(raw)) { // 拒绝任何空白字符与 ASCII 控制字符
+    return { ok: false, code: "invalid_git_url", message: "Git 仓库地址不能包含空白或控制字符" }; // 非法字符错误
+  } // 结束空白/控制字符检查
+  if (raw.startsWith("-")) { // 拒绝 `-` 开头以杜绝 Git 参数注入
+    return { ok: false, code: "invalid_git_url", message: "Git 仓库地址不能以 - 开头" }; // 选项注入拦截
+  } // 结束前导短横线检查
+  const lower = raw.toLowerCase(); // 小写副本用于协议前缀判别
+  if (lower.startsWith("file://") || lower.startsWith("ext::")) { // 显式拦截危险本地/命令执行协议
+    return { ok: false, code: "invalid_git_url", message: "禁止使用 file:// 或 ext:: 协议的 Git 地址" }; // 危险协议拦截
+  } // 结束危险协议检查
+
+  const qfCheck = inspectGitUrlQueryAndFragment(raw); // 优先校验 `?`/`#` 并识别凭据 query
+  if (!qfCheck.ok) { // 命中凭据 query 或其他 query/fragment 直接拒绝
+    return qfCheck; // 返回精确错误码
+  } // 结束 query/fragment 检查
+
+  // 1. HTTPS 协议校验：禁止任意 userinfo@（含 user:pass@ 与 token@）
+  if (lower.startsWith("https://")) { // 处理 https:// 地址
+    const authority = raw.slice("https://".length).split("/")[0] ?? ""; // 提取原始 authority 片段
+    if (authority.includes("@")) { // 只要 authority 含 @ 即视为内嵌 userinfo 凭据
+      return { // 精确归类 credential_in_git_url
+        ok: false, // 校验失败
+        code: "credential_in_git_url", // 凭据阻断码
+        message: "HTTPS Git 地址禁止内嵌用户名、密码或令牌，请改用本机凭证助手", // 安全提示
+      }; // 结束 userinfo 拦截
+    } // 结束 authority 检查
+    let parsed: URL; // 解析标准 URL 结构
+    try { // 使用标准 URL 解析器校验主机与路径合法性
+      parsed = new URL(raw); // 解析 URL
+    } catch { // 语法非法直接拒绝
+      return { ok: false, code: "invalid_git_url", message: "HTTPS Git 地址格式无效" }; // 格式错误
+    } // 结束解析捕获
+    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) { // 再次防御校验协议、主机与凭据
+      return { // 根据是否含凭据返回精确码
+        ok: false, // 校验失败
+        code: parsed.username || parsed.password ? "credential_in_git_url" : "invalid_git_url", // 精确分类
+        message: parsed.username || parsed.password ? "HTTPS Git 地址禁止内嵌凭据" : "HTTPS Git 地址缺少有效主机名", // 安全提示
+      }; // 结束防御返回
+    } // 结束主机与凭据复核
+    const cleanPath = parsed.pathname.replace(/^\/+|\/+$/g, ""); // 去除首尾斜杠检查仓库路径非空
+    if (!cleanPath || cleanPath.includes("..")) { // 拒绝空仓库路径或含目录穿越段
+      return { ok: false, code: "invalid_git_url", message: "HTTPS Git 地址缺少有效仓库路径" }; // 路径非法
+    } // 结束路径检查
+    return { ok: true, normalizedUrl: raw, protocol: "https" }; // 放行合法无凭据 HTTPS 地址
+  } // 结束 HTTPS 分支
+
+  // 2. SSH URL 协议校验（ssh://[git@]<host>[:port]/<path>）：允许无密码用户，严禁 :password@
+  if (lower.startsWith("ssh://")) { // 处理 ssh:// 地址
+    const authority = raw.slice("ssh://".length).split("/")[0] ?? ""; // 提取 authority 段
+    const atIdx = authority.lastIndexOf("@"); // 查找 userinfo 分隔符
+    if (atIdx !== -1) { // 存在 userinfo 时严禁出现冒号密码（含空密码 git:@）
+      const userinfo = authority.slice(0, atIdx); // 提取 userinfo 段
+      if (userinfo.includes(":")) { // 含冒号即视为内嵌密码
+        return { // 精确归类 credential_in_git_url
+          ok: false, // 校验失败
+          code: "credential_in_git_url", // 凭据阻断码
+          message: "SSH Git 地址禁止内嵌密码，请改用 SSH 密钥认证", // 安全提示
+        }; // 结束密码拦截
+      } // 结束冒号检查
+    } // 结束 userinfo 检查
+    let parsed: URL; // 解析标准 URL 结构
+    try { // 校验主机与路径
+      parsed = new URL(raw); // 解析 URL
+    } catch { // 语法非法拒绝
+      return { ok: false, code: "invalid_git_url", message: "SSH Git 地址格式无效" }; // 格式错误
+    } // 结束解析捕获
+    if (parsed.protocol !== "ssh:" || !parsed.hostname) { // 确认协议与主机非空
+      return { ok: false, code: "invalid_git_url", message: "SSH Git 地址缺少有效主机名" }; // 主机非法
+    } // 结束协议/主机检查
+    if (parsed.password) { // 防御性复核无密码
+      return { ok: false, code: "credential_in_git_url", message: "SSH Git 地址禁止内嵌密码" }; // 凭据拦截
+    } // 结束密码复核
+    const cleanPath = parsed.pathname.replace(/^\/+|\/+$/g, ""); // 校验仓库路径非空
+    if (!cleanPath || cleanPath.includes("..")) { // 拒绝空路径或目录穿越
+      return { ok: false, code: "invalid_git_url", message: "SSH Git 地址缺少有效仓库路径" }; // 路径非法
+    } // 结束路径检查
+    return { ok: true, normalizedUrl: raw, protocol: "ssh" }; // 放行合法无密码 SSH 地址
+  } // 结束 SSH URL 分支
+
+  // 3. SCP 风格 SSH 地址校验：先拦截带密码形式 user:pass@host:path，再仅放行 git@<host>:<path>
+  if (/^[^/:@\s]+:[^@\s]*@[^/:@\s]+:/.test(raw)) { // 拦截 SCP 风格内嵌密码（含空密码）
+    return { // 精确归类 credential_in_git_url
+      ok: false, // 校验失败
+      code: "credential_in_git_url", // 凭据阻断码
+      message: "SSH Git 地址禁止内嵌密码，请改用 SSH 密钥认证", // 安全提示
+    }; // 结束 SCP 密码拦截
+  } // 结束 SCP 密码检查
+  const scpMatch = /^git@([a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?):([^\s?#]+)$/.exec(raw); // 匹配合法 git@<host>:<path>
+  if (scpMatch) { // 命中 SCP 语法
+    const repoPath = scpMatch[2]!.replace(/^\/+|\/+$/g, ""); // 去除首尾斜杠检查非空
+    if (!repoPath || repoPath.includes("..")) { // 拒绝空路径或含 ..
+      return { ok: false, code: "invalid_git_url", message: "SSH Git 地址缺少有效仓库路径" }; // 路径非法
+    } // 结束路径检查
+    return { ok: true, normalizedUrl: raw, protocol: "scp" }; // 放行合法 SCP 地址
+  } // 结束 SCP 分支
+
+  return { // 其余协议（含生产 http://、ftp://、纯本地路径等）一律拒绝
+    ok: false, // 校验失败
+    code: "invalid_git_url", // 归类非法 URL
+    message: "仅支持无内嵌凭据且无查询参数/片段的 https://、ssh:// 或 git@ 仓库地址", // 安全提示
+  }; // 结束兜底拒绝
+} // 结束 validateGitUrlBase
+
+/**
+ * 改动原因：新增 MRA-001 仓库来源四态与分支模式枚举（CONTRACT-MRA001-01..06）。
+ * 业务背景：统一前后端规划方案、水合状态与落盘分支行为契约。
+ * 影响范围：shared/schema.ts、server/provisioner.ts 及后续 T2–T4 模块。
+ */
+export const RepoSourceKindSchema = z.enum(["registered", "local_unregistered", "remote_clone", "unresolved"]); // 仓库来源四态
+export type RepoSourceKind = z.output<typeof RepoSourceKindSchema>; // 导出仓库来源类型
+
+export const RepoBranchModeSchema = z.enum(["branch-off", "checkout-branch"]); // 显式分支模式枚举
+export type RepoBranchMode = z.output<typeof RepoBranchModeSchema>; // 导出分支模式类型
+
+export const ExternalRefSchema = z.object({ // 外部需求引用条目（单号/文档/链接）
+  raw: z.string().min(1).max(1024), // 原始引用标识或 URL（上限 1024）
+  kind: z.enum(["issue", "doc", "url", "other"]).default("other"), // 引用分类
+  status: z.enum(["fetched", "failed"]), // 读取结果状态
+  title: z.string().max(240).optional(), // 可选引用标题（上限 240）
+  error: z.string().max(500).optional(), // 可选脱敏失败原因（上限 500）
+}); // 结束 ExternalRefSchema
+export type ExternalRef = z.output<typeof ExternalRefSchema>; // 导出外部引用类型
+
+/**
+ * 改动原因：新增结构化需求上下文 Schema（CONTRACT-MRA001-06 / P1-06）。
+ * 业务背景：用于多仓 `metadata.multiRepo.requirementContext` / `.multi-repo.json` / `AGENTS.md` v2 与单仓 `metadata.requirementContext`，显式限定 `repos.max(50)` 与 `externalRefs.max(50)` 以确保受管 `AGENTS.md` v2 体积有界（< 1 MiB）。
+ * 影响范围：MultiRepoMetaSchema、server/provisioner.ts 与后续 T3/T4 模块。
+ */
+export const RequirementContextSchema = z.object({ // 结构化需求上下文持久化模型
+  version: z.literal(1).default(1), // 固定版本号 1
+  createdAt: z.string().min(1), // ISO 8601 创建时间戳
+  requirementText: z.string().max(20_000), // 脱敏后的原始需求文本（上限 20000）
+  requirementSummary: z.string().max(4000), // 脱敏后的需求摘要（上限 4000）
+  externalRefs: z.array(ExternalRefSchema).max(50).default([]), // 外部引用列表（显式上限 50）
+  repos: z
+    .array(
+      z.object({ // 选中子仓需求元数据快照
+        alias: z.string().min(1).max(64), // 子仓别名
+        serviceName: z.string().min(1).max(120), // 服务业务名
+        branchMode: RepoBranchModeSchema, // 生效分支模式
+        baseBranch: z.string().max(200).nullable(), // 基线分支（checkout-branch 时可为 null）
+        branch: z.string().min(1).max(200), // 目标工作分支
+        reason: z.string().max(600), // 选仓理由说明
+      }),
+    )
+    .max(50), // 显式限定最大 50 仓（满足 AGENTS.md v2 1 MiB 数学上界证明）
+}); // 结束 RequirementContextSchema
+export type RequirementContext = z.output<typeof RequirementContextSchema>; // 导出需求上下文类型
+
+/**
+ * 改动原因：新增 AI 服务目录条目与 AI 工作区设置 Schema（CONTRACT-MRA001-06）。
+ * 业务背景：支持用户在 Host 插件设置中配置克隆根目录、本地扫描目录、默认 Planner/Lead Profile、只读 MCP 候选白名单与服务目录（校验无凭据 URL）。
+ * 影响范围：MultiRepoSettingsSchema、server/git-clone.ts 与后续 T2/T4 模块。
+ */
+export const ServiceCatalogEntrySchema = z.object({ // 服务目录单条配置
+  alias: SafeAliasSchema, // 合法安全别名
+  name: z.string().trim().min(1).max(120), // 服务展示名
+  description: z.string().trim().max(600).default(""), // 服务职责描述（默认空串）
+  gitUrl: z
+    .string()
+    .trim()
+    .max(2048)
+    .refine((v) => v === "" || validateGitUrlBase(v).ok, "仅支持无内嵌凭据且无查询参数/片段的 https://、ssh:// 或 git@ 地址") // 拦截含凭据或 query/fragment 的 URL
+    .optional(), // 可选远端克隆地址
+  defaultBaseBranch: SafeBranchNameSchema.optional(), // 可选默认基线分支
+  localPath: z.string().trim().max(4096).refine(hasNoNullByte, "路径不能包含 NUL 字符").optional(), // 可选本地仓路径提示
+}); // 结束 ServiceCatalogEntrySchema
+export type ServiceCatalogEntry = z.output<typeof ServiceCatalogEntrySchema>; // 导出服务目录条目类型
+
+export const AiWorkspaceSettingsSchema = z.object({ // Host 级 AI 工作区规划设置
+  cloneBaseDir: z.string().trim().min(1).max(4096).default(DEFAULT_CLONE_BASE_DIR), // 公共克隆目录，默认 ~/paseo-repos
+  localScanDirs: z.array(z.string().trim().min(1).max(4096)).max(20).default([]), // 本地附加扫描目录上限 20
+  plannerProfileId: z.string().trim().min(1).max(128).nullable().default(null), // 默认只读 Planner Profile ID
+  leadProfileId: z.string().trim().min(1).max(128).nullable().default(null), // 默认 Lead Profile ID
+  readonlyMcpServers: z.array(z.string().trim().min(1).max(128)).max(50).default([]), // 仅作候选服务名白名单，绝不单独放行混合写能力 Server
+  serviceCatalog: z.array(ServiceCatalogEntrySchema).max(200).default([]), // 服务目录映射上限 200
+  plannerInstructions: z.string().max(4000).default(""), // 附加给 Planner 的自定义指令（上限 4000）
+}); // 结束 AiWorkspaceSettingsSchema
+export type AiWorkspaceSettings = z.output<typeof AiWorkspaceSettingsSchema>; // 导出 AI 设置类型
+
+/**
  * 单个子仓库在多仓工作区中的绑定元数据。
  */
 export const RepoBindingSchema = z.object({
@@ -78,6 +348,8 @@ export const MultiRepoMetaSchema = z.object({
   repos: z.array(RepoBindingSchema),
   /** 预留给 Phase 2 的按仓已阅 commit/diff 摘要映射。 */
   reviewedHashes: z.record(z.string(), z.string()).default({}),
+  /** 改动原因：扩展多仓元数据可选需求上下文（CONTRACT-MRA001-06）；业务背景：供 AI 生成的多仓工作区持久化脱敏需求摘要与选仓依据，向后兼容旧元数据；影响范围：MultiRepoMetaSchema 与 server/provisioner.ts。 */
+  requirementContext: RequirementContextSchema.optional(), // 可选结构化需求上下文（旧数据缺省保持 undefined）
 });
 export type MultiRepoMeta = z.output<typeof MultiRepoMetaSchema>;
 
@@ -112,6 +384,8 @@ export const DEFAULT_WORKSPACE_BASE_DIR = "~/.paseo/multi-workspaces";
 export const MultiRepoSettingsSchema = z.object({
   workspaceBaseDir: z.string().trim().min(1).default(DEFAULT_WORKSPACE_BASE_DIR),
   repositorySets: z.array(RepositorySetSchema).default([]),
+  /** 改动原因：扩展 Host 设置可选 AI 规划配置（CONTRACT-MRA001-06）；业务背景：旧 JSON 缺 `ai` 字段时自动补齐全部默认值零破坏兼容；影响范围：MultiRepoSettingsSchema 与设置页。 */
+  ai: AiWorkspaceSettingsSchema.default(() => AiWorkspaceSettingsSchema.parse({})), // 每次解析生成独立默认对象实例
 });
 export type MultiRepoSettings = z.output<typeof MultiRepoSettingsSchema>;
 
@@ -199,6 +473,8 @@ export const CreateRepoSpecSchema = z.object({
   alias: SafeAliasSchema,
   baseBranch: SafeBranchNameSchema,
   branch: SafeBranchNameSchema,
+  /** 改动原因：新增可选显式分支模式字段且严禁设 Zod `.default(...)`（DEC-MRA001-05 / P1-03）；业务背景：缺省时保留 provisioner 既有兼容分流（本地已有未占用分支直接检出），AI 落盘显式传 branch-off 或 checkout-branch；影响范围：CreateRepoSpecSchema 与 server/provisioner.ts。 */
+  branchMode: RepoBranchModeSchema.optional(), // 严禁设置 .default()，确保缺省保持 undefined
 });
 export type CreateRepoSpec = z.output<typeof CreateRepoSpecSchema>;
 
@@ -787,3 +1063,411 @@ export const SetFileReviewedOutputSchema = z.object({ // 定义文件已阅标�
   reviewedHashes: z.record(z.string(), z.string()), // 双写完成后的最新全工作区 reviewedHashes 映射
 }); // 结束 SetFileReviewedOutputSchema 定义
 export type SetFileReviewedOutput = z.output<typeof SetFileReviewedOutputSchema>; // 导出文件已阅标记出参类型
+
+/**
+ * 改动原因：新增 MRA-001 规划方案、水合阻断码、门控决策与 5 个新 RPC/Subscription 的完整共享 DTO 与纯函数 `evaluatePlanGate`（CONTRACT-MRA001-01..05 / DEC-MRA001-03）。
+ * 业务背景：保证 Client 与 Server 共用唯一 Zod 契约与 D-01..D-04 门控口径，严守零 `node:`/`react` 依赖。
+ * 影响范围：shared/schema.ts、shared/rpc.ts 及 T2–T4 全部模块。
+ */
+export const PlanBlockingCodeSchema = z.enum([ // 17 个结构化规划阻断码枚举
+  "no_repos_selected", // 未选择任何仓库
+  "external_only_fetch_failed", // 仅提供外链且读取失败（未人工解除）
+  "invalid_slug", // 非法工作区 slug
+  "unresolved_repo", // 无法解析本地或远端来源的仓库
+  "invalid_git_url", // 非法 Git URL（含非凭据 query/fragment、禁协议、- 开头等）
+  "credential_in_git_url", // Git URL 内嵌凭据或凭据 query 参数
+  "remote_branch_probe_failed", // 远端 git ls-remote 探测失败（离线/鉴权/超时）
+  "remote_default_branch_unresolved", // 远端无 HEAD symref 或 detached 且未指定 baseBranch
+  "invalid_alias", // 非法子仓别名
+  "duplicate_alias", // 重复子仓别名（忽略大小写）
+  "invalid_branch_name", // 非法分支名
+  "base_branch_missing", // 基线分支不存在
+  "target_branch_exists_local", // branch-off 目标分支本地已存在
+  "target_branch_exists_remote", // branch-off 目标分支远端已存在
+  "checkout_branch_missing", // checkout-branch 待检出分支本地与远端均不存在
+  "branch_occupied_by_worktree", // 目标分支已被其他 worktree 占用
+  "clone_base_dir_not_directory", // 克隆根目录已存在但不是目录
+]); // 结束 PlanBlockingCodeSchema
+export type PlanBlockingCode = z.output<typeof PlanBlockingCodeSchema>; // 导出阻断码类型
+
+export const PlanBlockingIssueSchema = z.object({ // 单条规划阻断条目
+  code: PlanBlockingCodeSchema, // 结构化阻断码
+  message: z.string().min(1), // 面向用户的脱敏中文提示
+  repoKey: z.string().optional(), // 仓级阻断时绑定所属仓库 key
+}); // 结束 PlanBlockingIssueSchema
+export type PlanBlockingIssue = z.output<typeof PlanBlockingIssueSchema>; // 导出阻断条目类型
+
+export const WorkspacePlanRepoSchema = z.object({ // 规划方案中的单仓条目
+  key: z.string().min(1).max(128), // 方案内稳定唯一键
+  selected: z.boolean().default(true), // 是否勾选纳入创建
+  serviceName: z.string().min(1).max(120), // 服务名称
+  alias: z.string().max(64), // 建议子仓别名（可待水合/用户修正）
+  sourceKind: RepoSourceKindSchema, // 水合判定后的仓库来源四态
+  projectId: z.string().min(1).nullable().default(null), // 已注册项目 ID
+  repoRoot: z.string().min(1).nullable().default(null), // 本地已解析 Git 仓根路径
+  gitUrl: z.string().max(2048).nullable().default(null), // 远端克隆地址
+  branchMode: RepoBranchModeSchema.default("branch-off"), // 规划分支模式
+  baseBranch: z.string().max(200).nullable().default(null), // 建议基线分支（可省略由水合按 HEAD symref 补齐）
+  branch: z.string().max(200), // 目标工作分支名
+  reason: z.string().max(600).default(""), // 选仓理由说明
+  availableLocalBranches: z.array(z.string()).default([]), // 水合探测到的本地分支列表
+  availableRemoteBranches: z.array(z.string()).default([]), // 水合探测到的远端分支列表
+  occupiedByWorktrees: z.record(z.string(), z.string()).default({}), // 已被 worktree 占用的分支映射
+  blockingIssues: z.array(PlanBlockingIssueSchema).default([]), // 仓级阻断列表
+}); // 结束 WorkspacePlanRepoSchema
+export type WorkspacePlanRepo = z.output<typeof WorkspacePlanRepoSchema>; // 导出规划单仓类型
+
+export const WorkspacePlanSchema = z.object({ // 完整工作区规划方案 DTO
+  requirementText: z.string().max(20_000), // 脱敏后的原始需求输入（上限 20000）
+  requirementSummary: z.string().max(4000), // 脱敏后的结构化需求摘要（上限 4000）
+  hasSubstantiveText: z.boolean(), // 是否包含实质性需求正文（区分纯外链输入）
+  externalOnlyFailedResolvedByUser: z.boolean().default(false), // 纯外链失败时是否已由用户主动手选/勾选/新增仓解除阻断（P1-02）
+  externalRefs: z.array(ExternalRefSchema).max(50).default([]), // 外部引用列表（显式上限 50）
+  title: z.string().trim().min(1).max(120), // 建议工作区标题
+  slug: z.string().trim().min(1).max(64), // 建议工作区 slug
+  workspaceKind: z.enum(["single", "multi"]), // 单仓原生模式或聚合多仓模式
+  workspaceKindLockedMulti: z.boolean().default(false), // 是否由用户在单仓时手切锁定为 multi
+  repos: z.array(WorkspacePlanRepoSchema).max(50), // 候选/选中仓库列表（显式上限 50）
+  globalBlockingIssues: z.array(PlanBlockingIssueSchema).default([]), // 全局级阻断列表
+  warnings: z.array(z.string()).default([]), // 非阻断告警提示列表
+}); // 结束 WorkspacePlanSchema
+export type WorkspacePlan = z.output<typeof WorkspacePlanSchema>; // 导出规划方案类型
+
+export const PlanGateDecisionSchema = z.object({ // 规划门控裁定结果（对应 D-01..D-04）
+  targetState: z.enum(["PreviewReady", "PreviewBlocked", "Provisioning"]), // 目标前端状态
+  canConfirm: z.boolean(), // 当前是否允许点击确认创建
+  downgradedFromAutoCreate: z.boolean(), // 是否由免确认模式降级停留在预览页
+  hasFailedExternalRefs: z.boolean(), // 是否存在读取失败的外部引用
+  totalBlockingCount: z.number().int().nonnegative(), // 汇总有效阻断总数
+  downgradeReason: z.string().nullable(), // 免确认降级时的脱敏中文原因
+}); // 结束 PlanGateDecisionSchema
+export type PlanGateDecision = z.output<typeof PlanGateDecisionSchema>; // 导出门控裁定类型
+
+const MARKDOWN_EXTERNAL_LINK_DEST_REGEX = // 改动原因：将外链目标括号段正则改为 sticky（/iy）原地锚定匹配（CR-P1-10）；业务背景：消除每次检查时的 text.slice(j) 拷贝开销，保证 stripMarkdownExternalLinks 严格 O(n) 时间复杂度；影响范围：shared/schema.ts
+  /\(\s*<?(?:https?:\/\/|www\.)[^)\s<>]+>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/iy; // 仅在指定 lastIndex 原地匹配 http(s)/www 外部目标与可选标题
+
+function stripMarkdownExternalLinks(text: string): string { // 改动原因：升级为两遍严格 O(n) 栈配对表剥除含嵌套成对方括号的 Markdown 外链（CR-P1-10）；业务背景：解决每遇 `[` 重扫内层导致的深层无链接嵌套 `[[[...]]]` Θ(n²) 退化，同时保留嵌套链接阻断与未闭合外层不吞内层链接语义；影响范围：detectHasSubstantiveRequirementText
+  const len = text.length; // 缓存输入长度避免循环内重复属性访问
+  if (len === 0) return text; // 空串直接原样返回
+
+  // 第一遍严格 O(n) 栈配对：单遍记录同行内每个 `[` 唯一对应的闭合 `]` 索引
+  const matchClose = new Int32Array(len).fill(-1); // 预分配定长配对表，-1 表示无有效闭合方括号
+  const openStack: number[] = []; // 维护当前行未闭合 `[` 索引栈
+  let k = 0; // 第一遍线性扫描游标
+  while (k < len) { // 单遍遍历全文，每字符最多访问一次
+    const ch = text[k]; // 读取当前字符
+    if (ch === "\r" || ch === "\n") { // Markdown 链接显示名不跨行，遇换行清空未闭合栈
+      openStack.length = 0; // 重置当前行左方括号栈
+      k += 1; // 步进 1 字符
+      continue; // 进入下一字符
+    } // 结束换行重置处理
+    if (ch === "\\" && k + 1 < len) { // 跳过反斜杠转义字符（如 \[、\] 或 \\）
+      const nextCh = text[k + 1]; // 检查紧随转义符后的字符
+      if (nextCh === "\r" || nextCh === "\n") { // 若转义后紧跟换行仍需阻断跨行方括号配对
+        openStack.length = 0; // 清空未闭合栈防止跨行匹配
+      } // 结束转义换行保护
+      k += 2; // 越过转义对步进 2 字符
+      continue; // 进入下一字符
+    } // 结束反斜杠转义跳过
+    if (ch === "[") { // 遇到左方括号入栈等待同行右方括号配对
+      openStack.push(k); // 记录当前 `[` 位置
+    } else if (ch === "]" && openStack.length > 0) { // 遇到右方括号且栈非空时建立 O(1) 配对映射
+      const openIdx = openStack.pop()!; // 弹出最近未闭合 `[` 索引
+      matchClose[openIdx] = k; // 记录该 `[` 对应的闭合 `]` 位置
+    } // 结束方括号栈配对分支
+    k += 1; // 游标步进 1
+  } // 结束第一遍栈配对扫描
+
+  // 第二遍严格 O(n) 线性输出：O(1) 查配对表跳过完整外链，绝不对未命中目标的 `[` 重扫内层
+  const lastCloseParenIdx = text.lastIndexOf(")"); // 预扫最后一个 `)` 位置，无闭合圆括号时 O(1) 跳过正则校验
+  const chunks: string[] = []; // 按切片收集保留片段，避免高频逐字符拼接开销
+  let cursor = 0; // 上次切出保留文本的起始偏移
+  let i = 0; // 第二遍线性扫描游标
+  while (i < len) { // 线性推进游标，每字符最多访问一次
+    if (text[i] === "[") { // 命中潜在 Markdown 链接显示名起始 `[`
+      const closeIdx = matchClose[i]; // O(1) 读取预先配对好的闭合 `]` 位置
+      const destStart = closeIdx + 1; // 外链目标括号段的预期起始位置
+      if (closeIdx !== -1 && destStart < lastCloseParenIdx && text[destStart] === "(") { // 仅当存在配对 `]` 且紧邻 `(`（且后续存在 `)`）时才检查外链目标
+        MARKDOWN_EXTERNAL_LINK_DEST_REGEX.lastIndex = destStart; // 将 sticky 正则锚定到 `(` 原地匹配，零切片拷贝
+        const destMatch = MARKDOWN_EXTERNAL_LINK_DEST_REGEX.exec(text); // 校验是否为 `(https?://...)` 或 `(www....)` 外链目标
+        if (destMatch) { // 完整命中 `[...](https://...)`（含任意层嵌套成对方括号）
+          if (i > cursor) chunks.push(text.slice(cursor, i)); // 追加当前链接前未输出的保留文本
+          chunks.push(" "); // 用单空格整段替换完整外链引用
+          i = destStart + destMatch[0].length; // 游标直接越过闭合 `)` 继续扫描
+          cursor = i; // 同步更新保留文本起始偏移
+          continue; // 跳至链接之后继续扫描
+        } // 结束外链目标命中处理
+      } // 结束闭合方括号与 `(` 前置校验
+    } // 结束 `[` 分支判断
+    i += 1; // 未命中外链时仅步进 1 字符，保留外层未配对或无目标 `[` 以便继续检测内层链接
+  } // 结束第二遍线性扫描
+  if (cursor === 0) return text; // 全文无 Markdown 外链剥离时零拷贝直接返回原串
+  if (cursor < len) chunks.push(text.slice(cursor)); // 追加尾部剩余保留文本
+  return chunks.join(""); // 合并切片返回已完整剥除嵌套 Markdown 外链的文本
+} // 结束 stripMarkdownExternalLinks
+
+/**
+ * 改动原因：新增从原始需求文本确定性判定实质需求正文的共享纯函数（CR-P1-10 / D-03）；
+ * 业务背景：防止模型对纯单号或纯外链输入自报 `hasSubstantiveText: true` 绕过 D-03 强阻断；剥离 URL、外链原文、常见单号与纯引导词后仅当仍含实质需求描述时才返回 true。
+ * 影响范围：shared/schema.ts、server/ai-planner.ts 与 server/plan-hydrator.ts。
+ */
+export function detectHasSubstantiveRequirementText( // 从原始需求文本与外链列表确定性判定是否包含实质需求正文
+  requirementText: string, // 原始需求输入文本
+  externalRefs: ReadonlyArray<{ readonly raw: string }> = [], // 外链引用列表（用于剥离已识别外链原文）
+): boolean { // 返回确定性布尔值：纯单号/纯链接返回 false，含实质需求描述返回 true
+  let remaining = requirementText.trim(); // 清理首尾空白
+  if (!remaining) return false; // 空白文本直接判定无实质正文
+
+  // 1. 改动原因：通过平衡方括号扫描整体剥除支持嵌套方括号显示名的 Markdown 链接及裸尖括号链接（CR-P1-10）；业务背景：防止纯 Markdown 外链（如 `[[MRA-100] 订单重构](https://...)`）残留显示名称被误判为实质需求正文，绕过 D-03 纯外链失败强阻断；影响范围：shared/schema.ts、server/ai-planner.ts、server/plan-hydrator.ts
+  remaining = stripMarkdownExternalLinks(remaining); // 整段剥除含嵌套成对方括号显示名的 Markdown 外链引用
+  remaining = remaining.replace(/<\s*(?:https?:\/\/|www\.)[^>\s]+\s*>/gi, " "); // 整段剥除尖括号包裹的裸外部链接
+
+  // 2. 剥离所有 HTTP(S) 与 www 链接
+  remaining = remaining.replace(/(?:https?:\/\/|www\.)[^\s<>()\[\]"']+/gi, " "); // 移除纯 URL 文本
+
+  // 3. 剥离已登记的 externalRefs[].raw 原文（长串优先避免短串截断长串）
+  const sortedRaws = externalRefs
+    .map((ref) => ref.raw.trim()) // 清理空白
+    .filter((raw) => raw.length > 0) // 过滤空串
+    .sort((a, b) => b.length - a.length); // 按长度降序排列
+  for (const raw of sortedRaws) { // 逐项从原文中剔除
+    const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); // 转义正则元字符
+    remaining = remaining.replace(new RegExp(escaped, "gi"), " "); // 忽略大小写剔除外链原文
+  } // 结束外链原文剥离
+
+  // 4. 剥离常见工单号 / Issue / PR / MR 编号与纯数字单号
+  remaining = remaining
+    .replace(/\b[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+[#!]?\d+\b/g, " ") // 剥离 org/repo#123 形式引用
+    .replace(/\b(?:PR|MR|ISSUE|BUG|REQ|TASK|TICKET|JIRA|TAPD|STORY)[#!:\s-]*\d+\b/gi, " ") // 剥离 PR#123、REQ-404 等显式单号
+    .replace(/\b[A-Za-z]{2,12}-\d{1,10}\b/g, " ") // 剥离 MRA-001、PAY-1234 等通用项目单号
+    .replace(/(?:^|[\s([{:：,，;；])[#!]\d+\b/g, " ") // 剥离 #404、!123 等短引用号
+    .replace(/(?:^|[\s([{:：,，;；])\d{4,12}(?=$|[\s)\]}:：,，;；.。])/g, " "); // 剥离独立 4-12 位纯数字单号
+
+  // 5. 剥离不含业务语义的礼貌/引用引导短语与标点符号
+  remaining = remaining
+    .replace(
+      /(?:需求单号|需求链接|需求文档|工单号|单号|工单|需求|链接如下|见链接|链接|文档|详情|请查看|请看|帮我看一下|帮我处理一下|帮我看下|看下|看一下|参考|详见|处理一下|处理|查看|如下|please\s+check|please\s+see|see\s+also|see|check|ref|reference|ticket|issue|link|url|doc|pr|mr)/gi,
+      " ",
+    ) // 移除纯引用引导词
+    .replace(/[\s\p{P}\p{S}]+/gu, ""); // 移除空白、标点与符号字符
+
+  return remaining.length >= 2; // 仅当剥离外链、单号与纯引导词后仍有实质正文字符时返回 true
+} // 结束 detectHasSubstantiveRequirementText
+
+/**
+ * 改动原因：新增前后端共享纯函数门控判定 `evaluatePlanGate`（DEC-MRA001-03 / D-01..D-04 / P1-02 / CR-P1-10）。
+ * 业务背景：统一汇总全局阻断与已选仓阻断，从原始需求文本确定性复核 `hasSubstantiveText` 并强制执行 D-03 纯外链失败阻断（不可被模型自报 `hasSubstantiveText=true` 或预选 `selected=true` 绕过，仅可由 `externalOnlyFailedResolvedByUser=true` 或真实实质正文解除）及 D-04 外链失败免确认降级。
+ * 影响范围：shared/schema.ts、server/plan-hydrator.ts 与 client/wizard/ai-workspace-model.ts。
+ */
+export function evaluatePlanGate(plan: WorkspacePlan, autoCreate: boolean): PlanGateDecision { // 确定性评估规划方案门控状态
+  const selectedRepos = plan.repos.filter((repo) => repo.selected); // 仅统计已勾选仓库的阻断项
+  const hasFailedExternalRefs = plan.externalRefs.some((ref) => ref.status === "failed"); // 判断是否存在读取失败的外链
+  const effectiveHasSubstantiveText = // 改动原因：结合原始需求文本确定性复核实质正文标记（CR-P1-10）；业务背景：阻断模型对纯单号/纯链接撒谎返回 hasSubstantiveText=true 绕过 D-03；影响范围：evaluatePlanGate
+    plan.hasSubstantiveText && detectHasSubstantiveRequirementText(plan.requirementText, plan.externalRefs); // 仅当文本确实含实质正文时才视为有效正文
+
+  // 剥离动态派生类全局阻断码后按当前事实重新计算，确保前端置 externalOnlyFailedResolvedByUser 或增删选仓后立即一致
+  const staticGlobalBlockingCount = plan.globalBlockingIssues.filter( // 保留其余全局阻断（如 invalid_slug/duplicate_alias/clone_base_dir_not_directory）
+    (issue) => issue.code !== "no_repos_selected" && issue.code !== "external_only_fetch_failed", // 排除由本函数权威判定的两类动态全局阻断
+  ).length; // 计算静态全局阻断数
+
+  const needNoRepoBlock = selectedRepos.length === 0 ? 1 : 0; // 0 选中仓强制记 no_repos_selected
+  const needExternalOnlyBlock = // D-03：无实质正文 + 存在失败外链 + 未被用户显式解除，即使模型自报 hasSubstantiveText=true 或预选 selected=true 也必须强制阻断
+    !effectiveHasSubstantiveText && hasFailedExternalRefs && !plan.externalOnlyFailedResolvedByUser ? 1 : 0; // 计算纯外链失败阻断
+
+  let selectedRepoBlockingCount = 0; // 累计已选仓的仓级阻断数（含 remote_branch_probe_failed / remote_default_branch_unresolved 等）
+  for (const repo of selectedRepos) { // 遍历已勾选仓库
+    selectedRepoBlockingCount += repo.blockingIssues.length; // 累加仓级阻断条目数
+  } // 结束仓级阻断统计
+
+  const totalBlockingCount = staticGlobalBlockingCount + needNoRepoBlock + needExternalOnlyBlock + selectedRepoBlockingCount; // 汇总有效阻断总数
+
+  if (totalBlockingCount > 0) { // D-03：存在任一阻断 -> 强制 PreviewBlocked 且禁确认
+    const reasonText = needExternalOnlyBlock > 0 // 优先说明纯外链失败原因
+      ? "外部需求引用读取失败且缺少实质需求正文，请手动选仓或补充需求说明后再确认" // 纯外链失败降级说明
+      : "当前方案存在阻塞项，已降级停留在预览页请修正后再确认"; // 通用阻塞降级说明
+    return { // 返回阻断裁定
+      targetState: "PreviewBlocked", // 阻断预览态
+      canConfirm: false, // 禁止确认创建
+      downgradedFromAutoCreate: autoCreate, // 免确认模式下标记降级
+      hasFailedExternalRefs, // 透传外链失败标志
+      totalBlockingCount, // 返回阻断总数
+      downgradeReason: autoCreate ? reasonText : null, // 仅免确认降级时提供降级文案
+    }; // 结束阻断返回
+  } // 结束 D-03 阻断分支
+
+  if (hasFailedExternalRefs) { // D-04：0 阻断但存在失败外链 -> PreviewReady（可人工确认，免确认必降级）
+    return { // 返回外链告警降级裁定
+      targetState: "PreviewReady", // 停留预览页等待人工确认
+      canConfirm: true, // 允许用户核对后手动确认
+      downgradedFromAutoCreate: autoCreate, // 免确认模式强制降级
+      hasFailedExternalRefs: true, // 高亮外链失败告警
+      totalBlockingCount: 0, // 无阻断项
+      downgradeReason: autoCreate ? "部分外部引用读取失败，已降级停留在预览页请人工核对后确认" : null, // 降级说明
+    }; // 结束 D-04 返回
+  } // 结束 D-04 分支
+
+  return { // D-02 / D-01：0 阻断且 0 失败外链且 >=1 选中仓
+    targetState: autoCreate ? "Provisioning" : "PreviewReady", // 免确认直建或默认停预览
+    canConfirm: true, // 允许确认
+    downgradedFromAutoCreate: false, // 未发生降级
+    hasFailedExternalRefs: false, // 无失败外链
+    totalBlockingCount: 0, // 零阻断
+    downgradeReason: null, // 无降级原因
+  }; // 结束正常裁定返回
+} // 结束 evaluatePlanGate
+
+// CONTRACT-MRA001-01: multi_repo.ai_plan_watch (Subscription)
+export const AiPlanWatchInputSchema = z.object({ // AI 规划流订阅入参
+  jobId: z.string().trim().min(1).max(64), // 客户端生成的唯一任务 ID
+  requirementText: z.string().trim().min(1).max(20_000), // 需求文本（trim 后 1..20000 字符）
+  autoCreate: z.boolean().default(false), // 是否勾选免确认直建
+  plannerProfileIdOverride: z.string().min(1).optional(), // 可选按次覆写 Planner Profile ID
+  timeoutMs: z.number().int().min(10_000).max(300_000).optional(), // 可选规划超时毫秒数（服务端默认 90_000）
+}); // 结束 AiPlanWatchInputSchema
+export type AiPlanWatchInput = z.output<typeof AiPlanWatchInputSchema>; // 导出规划入参类型
+
+export const AiPlanEventSchema = z.discriminatedUnion("type", [ // AI 规划流事件判别联合
+  z.object({ // 阶段进度事件
+    type: z.literal("progress"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    stage: z.enum(["validating", "indexing", "spawning_planner", "planning", "mcp_reading", "parsing", "repairing", "hydrating"]), // 规划阶段枚举
+    message: z.string(), // 脱敏进度说明
+    timestamp: z.string(), // ISO 时间戳
+  }), // 结束 progress 事件
+  z.object({ // 非阻断告警事件
+    type: z.literal("warning"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    code: z.enum(["profile_fallback", "readonly_profile_fallback", "mcp_server_stripped", "index_truncated", "permission_denied", "write_tool_observed"]), // 告警码枚举
+    message: z.string(), // 脱敏告警说明
+  }), // 结束 warning 事件
+  z.object({ // 规划与水合成功终态事件
+    type: z.literal("plan_ready"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    plan: WorkspacePlanSchema, // 已水合规划方案
+    gate: PlanGateDecisionSchema, // 服务端权威门控裁定
+    usedProvider: z.string(), // 实际执行规划的 Provider
+    usedModeId: z.string().min(1), // 实际生效的已验证只读/受限模式 ID
+  }), // 结束 plan_ready 事件
+  z.object({ // 主动取消终态事件
+    type: z.literal("cancelled"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    message: z.string(), // 取消说明
+  }), // 结束 cancelled 事件
+  z.object({ // 规划失败终态事件
+    type: z.literal("failed"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    code: z.enum(["no_available_provider", "readonly_isolation_unavailable", "timeout", "invalid_plan_output", "planner_error", "internal_error"]), // 失败码枚举
+    message: z.string(), // 脱敏失败说明
+  }), // 结束 failed 事件
+]); // 结束 AiPlanEventSchema
+export type AiPlanEvent = z.output<typeof AiPlanEventSchema>; // 导出规划事件类型
+
+// CONTRACT-MRA001-02: multi_repo.ai_plan_hydrate (RPC)
+export const AiPlanHydrateInputSchema = z.object({ // 预览编辑后的确定性水合入参
+  plan: WorkspacePlanSchema, // 待水合方案
+  autoCreate: z.boolean().default(false), // 当前是否勾选免确认直建
+}); // 结束 AiPlanHydrateInputSchema
+export type AiPlanHydrateInput = z.output<typeof AiPlanHydrateInputSchema>; // 导出水合入参类型
+
+export const AiPlanHydrateOutputSchema = z.object({ // 确定性水合出参
+  plan: WorkspacePlanSchema, // 水合后的权威方案
+  gate: PlanGateDecisionSchema, // 最新门控裁定
+}); // 结束 AiPlanHydrateOutputSchema
+export type AiPlanHydrateOutput = z.output<typeof AiPlanHydrateOutputSchema>; // 导出水合出参类型
+
+// CONTRACT-MRA001-03: multi_repo.ai_provision_watch (Subscription)
+export const AiProvisionWatchInputSchema = z.object({ // AI 落盘流订阅入参
+  jobId: z.string().trim().min(1).max(64), // 客户端唯一落盘任务 ID
+  plan: WorkspacePlanSchema, // 用户确认或免确认直建的规划方案
+  startLead: z.boolean().default(true), // 是否在建区后启动 Lead 会话
+  leadProfileIdOverride: z.string().min(1).optional(), // 可选按次覆写 Lead Profile ID
+}); // 结束 AiProvisionWatchInputSchema
+export type AiProvisionWatchInput = z.output<typeof AiProvisionWatchInputSchema>; // 导出落盘入参类型
+
+export const LeadDeliveryStatusSchema = z.enum(["skipped", "sent", "create_failed", "send_failed", "send_cancelled"]); // Lead 建/发结果五态
+export type LeadDeliveryStatus = z.output<typeof LeadDeliveryStatusSchema>; // 导出 Lead 投递状态类型
+
+export const AiProvisionEventSchema = z.discriminatedUnion("type", [ // AI 落盘流事件判别联合
+  z.object({ // 分阶段进度事件
+    type: z.literal("progress"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    stage: z.enum(["preflight", "cloning", "registering", "fetching", "creating_worktrees", "creating_workspace", "creating_lead", "sending_lead_prompt"]), // 落盘阶段枚举
+    repoKey: z.string().optional(), // 当前处理的仓库 key
+    message: z.string(), // 脱敏进度说明
+    completedRepos: z.number().int().nonnegative(), // 已完成仓库数
+    totalRepos: z.number().int().nonnegative(), // 总仓库数
+    timestamp: z.string(), // ISO 时间戳
+  }), // 结束 progress 事件
+  z.object({ // 落盘期非阻断告警事件
+    type: z.literal("warning"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    code: z.enum(["lead_profile_fallback", "metadata_fallback_applied"]), // 告警码枚举
+    message: z.string(), // 脱敏告警说明
+  }), // 结束 warning 事件
+  z.object({ // 越过 ProvisionCommitPoint 事件（workspaces.create 与 metadata 持久化均已确认）
+    type: z.literal("committed"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    workspaceId: z.string().min(1), // 新建工作区 ID
+    workspaceKind: z.enum(["single", "multi"]), // 工作区形态
+    rootDir: z.string().min(1), // 工作区根目录
+  }), // 结束 committed 事件
+  z.object({ // Lead 会话已创建事件（首条消息发送前发出）
+    type: z.literal("lead_created"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    workspaceId: z.string().min(1), // 所属工作区 ID
+    leadAgentId: z.string().min(1), // 新建唯一 Lead Agent ID
+  }), // 结束 lead_created 事件
+  z.object({ // 落盘完成终态事件（含分界点后 Lead 异常告警态）
+    type: z.literal("completed"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    workspaceId: z.string().min(1), // 工作区 ID
+    workspaceKind: z.enum(["single", "multi"]), // 工作区形态
+    rootDir: z.string().min(1), // 工作区根目录
+    leadStatus: LeadDeliveryStatusSchema, // Lead 投递状态
+    leadAgentId: z.string().nullable(), // Lead Agent ID（跳过或创建失败时为 null）
+    leadMessageId: z.string().nullable(), // 固定幂等消息 ID（供失败重发复用）
+    leadWarning: z.string().nullable(), // 非阻断告警文案
+  }), // 结束 completed 事件
+  z.object({ // 分界点前失败或取消后的回滚终态事件
+    type: z.literal("rolled_back"), // 事件类型
+    jobId: z.string(), // 任务 ID
+    reason: z.enum(["cancelled", "clone_failed", "register_failed", "fetch_failed", "post_fetch_branch_conflict", "worktree_failed", "workspace_create_failed", "metadata_persist_failed", "preflight_blocked"]), // 回滚原因枚举
+    failedRepoKey: z.string().nullable(), // 触发失败的仓库 key
+    message: z.string(), // 脱敏失败说明
+    rollbackClean: z.boolean(), // 是否全部本地回滚与宿主 archive 补偿均零失败
+    orphanedWorkspaceId: z.string().nullable().default(null), // 宿主 archive() 补偿失败时暴露的孤儿工作区 ID（P1-05）
+    cleanupErrors: z.array(z.string()), // 回滚或补偿失败明细列表
+    preservedClonedPaths: z.array(z.string()), // 已保留的有效公共克隆目录路径列表
+    rehydratedPlan: WorkspacePlanSchema, // 回滚后自动重新水合的最新方案
+    rehydratedGate: PlanGateDecisionSchema, // 回滚后自动重算的最新门控裁定
+  }), // 结束 rolled_back 事件
+]); // 结束 AiProvisionEventSchema
+export type AiProvisionEvent = z.output<typeof AiProvisionEventSchema>; // 导出落盘事件类型
+
+// CONTRACT-MRA001-04 & 05: multi_repo.ai_cancel_job & multi_repo.ai_resend_lead (RPC)
+export const AiCancelJobInputSchema = z.object({ // 取消活跃 AI 任务入参
+  jobId: z.string().trim().min(1).max(64), // 目标任务 ID
+}); // 结束 AiCancelJobInputSchema
+export type AiCancelJobInput = z.output<typeof AiCancelJobInputSchema>; // 导出取消入参类型
+
+export const AiCancelJobOutputSchema = z.object({ // 取消活跃 AI 任务出参
+  jobId: z.string(), // 目标任务 ID
+  accepted: z.boolean(), // 是否成功受理取消请求
+  state: z.enum(["cancelling", "post_commit_lead_only", "not_found_or_finished"]), // 当前取消状态反馈
+}); // 结束 AiCancelJobOutputSchema
+export type AiCancelJobOutput = z.output<typeof AiCancelJobOutputSchema>; // 导出取消出参类型
+
+export const AiResendLeadInputSchema = z.object({ // 分界点后单点重发 Lead 首条需求消息入参
+  workspaceId: z.string().min(1), // 已提交工作区 ID
+  leadAgentId: z.string().min(1), // 已创建唯一 Lead Agent ID
+  messageId: z.string().min(1).max(128), // 固定幂等消息 ID
+}); // 结束 AiResendLeadInputSchema
+export type AiResendLeadInput = z.output<typeof AiResendLeadInputSchema>; // 导出重发入参类型
+
+export const AiResendLeadOutputSchema = z.object({ // 重发 Lead 首条需求消息出参
+  sent: z.boolean(), // 是否投递成功
+  leadAgentId: z.string(), // Lead Agent ID
+  messageId: z.string(), // 固定消息 ID
+  error: z.string().nullable(), // 失败时的脱敏错误文案
+}); // 结束 AiResendLeadOutputSchema
+export type AiResendLeadOutput = z.output<typeof AiResendLeadOutputSchema>; // 导出重发出参类型

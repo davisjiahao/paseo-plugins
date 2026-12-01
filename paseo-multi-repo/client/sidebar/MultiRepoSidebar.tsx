@@ -117,6 +117,7 @@ const useSafeHosts: () => readonly PluginHostSummary[] =
 
 export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
   readonly onOpenCreateScreen: () => void;
+  readonly onOpenAiCreateScreen?: () => void; // 改动原因：新增可选「AI 建区」直达回调；业务背景：MRA-001 T4 侧边栏快速入口；影响范围：MultiRepoSidebar
   readonly onOpenChangesPanel?: (workspaceId: string) => void;
 }
 
@@ -1672,6 +1673,7 @@ export function MultiRepoSidebar({
   active,
   navigation,
   onOpenCreateScreen,
+  onOpenAiCreateScreen, // 改动原因：解构「AI 建区」回调；业务背景：MRA-001 T4；影响范围：MultiRepoSidebar 工具栏
   onOpenChangesPanel,
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
@@ -2507,22 +2509,42 @@ export function MultiRepoSidebar({
       {/* 需求 2：顶部工具栏支持折叠；折叠后仅保留单行紧凑操作栏，最大化会话列表空间 */}
       {uiState.toolbarCollapsed ? (
         <View style={[styles.toolbarCollapsedRow, { borderBottomColor: palette.guide }]}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="新建工作区"
-            onPress={onOpenCreateScreen}
-            style={({ pressed }) => [
-              styles.compactNewBtn,
-              {
-                backgroundColor: pressed ? palette.pressed : palette.accent,
-              },
-            ]}
-          >
-            <Icon name="FolderPlus" size={12} color={palette.accentForeground} />
-            <Text style={[styles.compactNewBtnText, { color: palette.accentForeground }]}>
-              新建工作区
-            </Text>
-          </Pressable>
+          <View style={styles.toolbarLeftActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="新建工作区"
+              onPress={onOpenCreateScreen}
+              style={({ pressed }) => [
+                styles.compactNewBtn,
+                {
+                  backgroundColor: pressed ? palette.pressed : palette.accent,
+                },
+              ]}
+            >
+              <Icon name="FolderPlus" size={12} color={palette.accentForeground} />
+              <Text style={[styles.compactNewBtnText, { color: palette.accentForeground }]}>
+                新建工作区
+              </Text>
+            </Pressable>
+            {onOpenAiCreateScreen ? ( // 改动原因：折叠工具栏补充紧凑「AI 建区」直达按钮；业务背景：MRA-001 T4；影响范围：折叠态侧边栏工具栏
+              <Pressable
+                testID="sidebar-compact-ai-create-btn" // 折叠态 AI 建区按钮标识
+                accessibilityRole="button" // 按钮角色
+                accessibilityLabel="AI 建区" // 稳定无障碍名
+                onPress={onOpenAiCreateScreen} // 直达新建页 AI 模式
+                style={({ pressed }) => [
+                  styles.compactAiBtn, // 紧凑次按钮样式
+                  {
+                    borderColor: palette.guide, // 边框色
+                    backgroundColor: pressed ? palette.pressed : palette.hover, // 按压态背景
+                  },
+                ]}
+              >
+                <Icon name="Bot" size={12} color={palette.accent} />
+                <Text style={[styles.compactAiBtnText, { color: palette.foreground }]}>AI 建区</Text>
+              </Pressable>
+            ) : null}
+          </View>
 
           <View style={styles.collapsedRightGroup}>
             {/* 插件工具栏折叠时仍可直接恢复已收起的宿主菜单。 */}
@@ -2564,23 +2586,43 @@ export function MultiRepoSidebar({
       ) : (
         <View style={[styles.toolbar, { borderBottomColor: palette.guide }]}>
           <View style={styles.toolbarActions}>
-            {/* 需求 1：统一「新建工作区」入口，直达已有 create-multi-repo 向导路由 */}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="新建工作区"
-              onPress={onOpenCreateScreen}
-              style={({ pressed }) => [
-                styles.newMultiBtn,
-                {
-                  backgroundColor: pressed ? palette.pressed : palette.accent,
-                },
-              ]}
-            >
-              <Icon name="FolderPlus" size={13} color={palette.accentForeground} />
-              <Text style={[styles.newMultiBtnText, { color: palette.accentForeground }]}>
-                新建工作区
-              </Text>
-            </Pressable>
+            <View style={styles.toolbarLeftActions}>
+              {/* 需求 1：统一「新建工作区」入口，直达已有 create-multi-repo 向导路由 */}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="新建工作区"
+                onPress={onOpenCreateScreen}
+                style={({ pressed }) => [
+                  styles.newMultiBtn,
+                  {
+                    backgroundColor: pressed ? palette.pressed : palette.accent,
+                  },
+                ]}
+              >
+                <Icon name="FolderPlus" size={13} color={palette.accentForeground} />
+                <Text style={[styles.newMultiBtnText, { color: palette.accentForeground }]}>
+                  新建工作区
+                </Text>
+              </Pressable>
+              {onOpenAiCreateScreen ? ( // 改动原因：展开工具栏补充「AI 建区」直达入口；业务背景：MRA-001 T4；影响范围：展开态侧边栏工具栏（不动 6 处折叠行）
+                <Pressable
+                  testID="sidebar-ai-create-btn" // 供 T5 E2E 定位的 AI 建区按钮标识
+                  accessibilityRole="button" // 按钮角色
+                  accessibilityLabel="AI 建区" // 稳定无障碍名
+                  onPress={onOpenAiCreateScreen} // 直达 AI 智能生成模式
+                  style={({ pressed }) => [
+                    styles.aiQuickBtn, // 描边快捷按钮样式
+                    {
+                      borderColor: palette.guide, // 边框色
+                      backgroundColor: pressed ? palette.pressed : palette.hover, // 按压态底色
+                    },
+                  ]}
+                >
+                  <Icon name="Bot" size={13} color={palette.accent} />
+                  <Text style={[styles.aiQuickBtnText, { color: palette.foreground }]}>AI 建区</Text>
+                </Pressable>
+              ) : null}
+            </View>
 
             <View style={styles.toolbarRightActions}>
               {hasAnyExpanded ? (
@@ -3035,6 +3077,37 @@ const styles = StyleSheet.create({
   compactNewBtnText: {
     fontSize: 11,
     fontWeight: "600",
+  },
+  toolbarLeftActions: { // 改动原因：并排承载「新建工作区」与「AI 建区」按钮；业务背景：MRA-001 T4；影响范围：侧边栏工具栏
+    flexDirection: "row", // 水平排列
+    alignItems: "center", // 垂直居中
+    gap: 6, // 按钮间距
+  },
+  aiQuickBtn: { // 展开工具栏「AI 建区」快捷按钮样式
+    flexDirection: "row", // 图标与文字横排
+    alignItems: "center", // 垂直居中
+    gap: 4, // 图标文字间距
+    borderWidth: 1, // 边框
+    borderRadius: 6, // 圆角
+    paddingHorizontal: 8, // 左右内边距
+    paddingVertical: 5, // 上下内边距
+  },
+  aiQuickBtnText: { // 展开态「AI 建区」文字样式
+    fontSize: 12, // 字号
+    fontWeight: "600", // 半粗体
+  },
+  compactAiBtn: { // 折叠工具栏紧凑「AI 建区」按钮样式
+    flexDirection: "row", // 水平排列
+    alignItems: "center", // 垂直居中
+    gap: 3, // 紧凑间距
+    borderWidth: 1, // 边框
+    borderRadius: 5, // 圆角
+    paddingHorizontal: 6, // 左右内边距
+    paddingVertical: 3, // 上下内边距
+  },
+  compactAiBtnText: { // 折叠态「AI 建区」文字样式
+    fontSize: 11, // 字号
+    fontWeight: "600", // 半粗体
   },
   compactIconBtn: {
     width: 24,

@@ -1,6 +1,16 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
+  AiCancelJobInputSchema, // 改动原因：引入 MRA-001 取消任务入参 Schema（CONTRACT-MRA001-04）；业务背景：定义独立具名 RPC；影响范围：shared/rpc.ts
+  AiCancelJobOutputSchema, // 引入取消任务出参 Schema（CONTRACT-MRA001-04）
+  AiPlanEventSchema, // 引入规划流事件 Schema（CONTRACT-MRA001-01）
+  AiPlanHydrateInputSchema, // 引入水合入参 Schema（CONTRACT-MRA001-02）
+  AiPlanHydrateOutputSchema, // 引入水合出参 Schema（CONTRACT-MRA001-02）
+  AiPlanWatchInputSchema, // 引入规划订阅入参 Schema（CONTRACT-MRA001-01）
+  AiProvisionEventSchema, // 引入落盘流事件 Schema（CONTRACT-MRA001-03）
+  AiProvisionWatchInputSchema, // 引入落盘订阅入参 Schema（CONTRACT-MRA001-03）
+  AiResendLeadInputSchema, // 引入重发 Lead 入参 Schema（CONTRACT-MRA001-05）
+  AiResendLeadOutputSchema, // 引入重发 Lead 出参 Schema（CONTRACT-MRA001-05）
   AttachRepoInputSchema,
   AttachRepoOutputSchema,
   BatchCommitInputSchema, // 引入 Phase 2 跨仓批量提交入参 Schema（CONTRACT-MRP2001-02）
@@ -212,3 +222,48 @@ export const multiRepoContracts = {
   getRepoChanges: getRepoChangesRpc,
   getFileDiff: getFileDiffRpc,
 } as const;
+
+/**
+ * CONTRACT-MRA001-01：AI 需求规划与水合实时流订阅（末尾独立具名导出，严守 multiRepoContracts 既有 10 项不变）。
+ */
+export const aiPlanWatchSubscription = defineSubscription({ // 声明 AI 规划流订阅契约（DEC-MRA001-07）
+  name: "multi_repo.ai_plan_watch", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: AiPlanWatchInputSchema, // 绑定规划入参 Schema（1..20000 字符）
+  event: AiPlanEventSchema, // 绑定全脱敏规划流事件 Schema
+}); // 结束 aiPlanWatchSubscription 定义
+
+/**
+ * CONTRACT-MRA001-02：预览页编辑后确定性水合与门控重算独立只读 RPC（本地扫描 + 远端零落盘 ls-remote）。
+ */
+export const aiPlanHydrateRpc = defineRpc({ // 声明方案水合 RPC 契约（DEC-MRA001-07）
+  name: "multi_repo.ai_plan_hydrate", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: AiPlanHydrateInputSchema, // 绑定待水合方案与 autoCreate 入参
+  output: AiPlanHydrateOutputSchema, // 绑定最新权威方案与门控裁定出参
+}); // 结束 aiPlanHydrateRpc 定义
+
+/**
+ * CONTRACT-MRA001-03：AI 多仓/单仓工作区落盘、分界点回滚与 Lead 联动实时流订阅。
+ */
+export const aiProvisionWatchSubscription = defineSubscription({ // 声明 AI 落盘流订阅契约（DEC-MRA001-07）
+  name: "multi_repo.ai_provision_watch", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: AiProvisionWatchInputSchema, // 绑定落盘订阅入参 Schema
+  event: AiProvisionEventSchema, // 绑定全阶段与终态落盘事件 Schema
+}); // 结束 aiProvisionWatchSubscription 定义
+
+/**
+ * CONTRACT-MRA001-04：按 jobId 幂等取消活跃 AI 规划或落盘任务的独立 RPC。
+ */
+export const aiCancelJobRpc = defineRpc({ // 声明取消 AI 任务 RPC 契约（DEC-MRA001-07）
+  name: "multi_repo.ai_cancel_job", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: AiCancelJobInputSchema, // 绑定 jobId 入参
+  output: AiCancelJobOutputSchema, // 绑定受理结果与状态反馈出参
+}); // 结束 aiCancelJobRpc 定义
+
+/**
+ * CONTRACT-MRA001-05：分界点后对已创建唯一 Lead Agent 幂等重发首条需求消息的独立 RPC。
+ */
+export const aiResendLeadRpc = defineRpc({ // 声明重发 Lead 消息 RPC 契约（DEC-MRA001-07）
+  name: "multi_repo.ai_resend_lead", // 严格遵循 multi_repo.<snake_case> 传输命名规范
+  input: AiResendLeadInputSchema, // 绑定 workspaceId / leadAgentId / messageId 入参
+  output: AiResendLeadOutputSchema, // 绑定重发结果与脱敏错误出参
+}); // 结束 aiResendLeadRpc 定义

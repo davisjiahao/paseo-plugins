@@ -2,15 +2,29 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks"; // 改动原因：引入高精度计时器（CR-P1-10）；业务背景：量化验证 20,000 字符深层嵌套方括号线性时间复杂度；影响范围：tests/schema.test.ts
 import test from "node:test";
 import {
+  AiCancelJobInputSchema, // 改动原因：引入 MRA-001 取消任务入参 Schema（CONTRACT-MRA001-04）；业务背景：校验 T1 共享契约；影响范围：tests/schema.test.ts
+  AiCancelJobOutputSchema, // 引入取消任务出参 Schema
+  AiPlanEventSchema, // 引入规划流事件 Schema（CONTRACT-MRA001-01）
+  AiPlanHydrateInputSchema, // 引入水合入参 Schema（CONTRACT-MRA001-02）
+  AiPlanHydrateOutputSchema, // 引入水合出参 Schema
+  AiPlanWatchInputSchema, // 引入规划订阅入参 Schema
+  AiProvisionEventSchema, // 引入落盘流事件 Schema（CONTRACT-MRA001-03）
+  AiProvisionWatchInputSchema, // 引入落盘订阅入参 Schema
+  AiResendLeadInputSchema, // 引入重发 Lead 入参 Schema（CONTRACT-MRA001-05）
+  AiResendLeadOutputSchema, // 引入重发 Lead 出参 Schema
+  AiWorkspaceSettingsSchema, // 引入 AI 工作区设置 Schema（CONTRACT-MRA001-06）
   BranchListSchema,
   BatchCommitInputSchema, // 引入 Phase 2 跨仓批量提交入参 Schema（TC-MRP2001-27）
   BatchCommitOutputSchema, // 引入 Phase 2 跨仓批量提交出参 Schema（TC-MRP2001-27）
   BrowseDirectoryInputSchema, // 引入目录浏览入参 Schema 校验 MRW-001 契约边界
   BrowseDirectoryOutputSchema, // 引入目录浏览出参 Schema 校验 MRW-001 契约结构
   CommitMessageSchema, // 引入 Phase 2 提交说明边界校验 Schema（TC-MRP2001-27）
+  CreateRepoSpecSchema, // 改动原因：引入单仓创建规格 Schema；业务背景：校验 branchMode 缺省无 Zod default 兼容旧分流；影响范围：tests/schema.test.ts
   CreateWorkspaceInputSchema,
+  DEFAULT_CLONE_BASE_DIR, // 引入默认克隆根目录常量
   FileDiffSchema,
   GitActionErrorCodeSchema, // 引入 Phase 2 受控错误码枚举 Schema（TC-MRP2001-27）
   GitActionInputSchema, // 引入 Phase 2 单仓 Git 写操作入参 Schema（TC-MRP2001-27）
@@ -28,18 +42,29 @@ import {
   RepoChangesItemSchema, // 引入单仓变更条目 Schema 校验 6 个 Phase 2 可选字段（TC-MRP2001-27）
   RepoChangesSchema,
   RepositorySetSchema,
+  RequirementContextSchema, // 引入需求上下文 Schema（CONTRACT-MRA001-06）
   SafeAliasSchema,
   SafeBranchNameSchema,
   SafeRelativeRepoPathSchema, // 引入仓库内相对路径 Schema 校验越界/绝对路径/NUL 拦截（TC-MRP2001-27）
   SafeSlugSchema,
+  ServiceCatalogEntrySchema, // 引入服务目录条目 Schema
   SetBaseBranchInputSchema, // 引入 Phase 2 切换对比基准入参 Schema（TC-MRP2001-27）
   SetBaseBranchOutputSchema, // 引入 Phase 2 切换对比基准出参 Schema（TC-MRP2001-27）
   SetFileReviewedInputSchema, // 引入 Phase 2 文件已阅标记入参 Schema（TC-MRP2001-27）
   SetFileReviewedOutputSchema, // 引入 Phase 2 文件已阅标记出参 Schema（TC-MRP2001-27）
+  WorkspacePlanSchema, // 引入工作区规划方案 Schema
   WorkspaceSummarySchema,
+  detectHasSubstantiveRequirementText, // 改动原因：引入实质正文确定性判定函数（CR-P1-10）；业务背景：直接验证 20,000 字符嵌套方括号无链接目标时的线性耗时与判定语义；影响范围：tests/schema.test.ts
+  evaluatePlanGate, // 引入共享纯函数门控判定（DEC-MRA001-03）
   pluginSettings,
+  validateGitUrlBase, // 引入共享基础 Git URL 校验函数（DEC-MRA001-04）
 } from "../shared/schema";
 import {
+  aiCancelJobRpc, // 改动原因：引入 MRA-001 独立具名取消任务 RPC；业务背景：校验 CONTRACT-MRA001-04 与 10 项基线零退化；影响范围：tests/schema.test.ts
+  aiPlanHydrateRpc, // 引入 MRA-001 独立具名水合 RPC（CONTRACT-MRA001-02）
+  aiPlanWatchSubscription, // 引入 MRA-001 独立具名规划订阅（CONTRACT-MRA001-01）
+  aiProvisionWatchSubscription, // 引入 MRA-001 独立具名落盘订阅（CONTRACT-MRA001-03）
+  aiResendLeadRpc, // 引入 MRA-001 独立具名重发 Lead RPC（CONTRACT-MRA001-05）
   attachRepoRpc,
   batchCommitRpc, // 引入 Phase 2 独立具名跨仓批量提交 RPC（TC-MRP2001-27）
   browseDirectoryRpc, // 引入目录浏览独立具名 RPC 契约
@@ -546,3 +571,289 @@ test("TC-MRP2001-27: Phase 2 四新 RPC 独立导出、10 项基线零破坏、�
     cleanup(); // 回收 watcher 与 hooks
   } // 结束服务端注册核验
 }); // 结束 TC-MRP2001-27 契约测试
+
+test("TC-MRA001-17/25/36/38: MRA-001 共享契约、5 新独立 RPC、URL 校验、门控决策与 50 项上限校验", () => { // 改动原因：新增 MRA-001 T1 共享层全量契约单测；业务背景：覆盖 CONTRACT-MRA001-01..06、validateGitUrlBase 与 evaluatePlanGate；影响范围：tests/schema.test.ts
+  // 1. 严守一期 10 项聚合契约零变更，并校验 5 个新独立具名契约名称
+  assert.equal(Object.keys(multiRepoContracts).length, 10); // 一期聚合契约保持 10 项
+  assert.equal(aiPlanWatchSubscription.name, "multi_repo.ai_plan_watch"); // CONTRACT-MRA001-01
+  assert.equal(aiPlanHydrateRpc.name, "multi_repo.ai_plan_hydrate"); // CONTRACT-MRA001-02
+  assert.equal(aiProvisionWatchSubscription.name, "multi_repo.ai_provision_watch"); // CONTRACT-MRA001-03
+  assert.equal(aiCancelJobRpc.name, "multi_repo.ai_cancel_job"); // CONTRACT-MRA001-04
+  assert.equal(aiResendLeadRpc.name, "multi_repo.ai_resend_lead"); // CONTRACT-MRA001-05
+  for (const c of [aiPlanWatchSubscription, aiPlanHydrateRpc, aiProvisionWatchSubscription, aiCancelJobRpc, aiResendLeadRpc]) { // 遍历校验 SDK 命名规范
+    assert.match(c.name, /^multi_repo\.[a-z][a-z0-9_]*$/); // 符合 snake_case 规则
+  } // 结束命名检查
+
+  // 2. CreateRepoSpecSchema.branchMode 严禁设 Zod 默认值，保留缺省兼容分流
+  const legacySpec = CreateRepoSpecSchema.parse({ // 缺省 branchMode 的旧调用入参
+    projectId: "p1", // 项目 ID
+    repoRoot: "/tmp/orders", // 仓根路径
+    alias: "orders", // 别名
+    baseBranch: "main", // 基线分支
+    branch: "feat/existing", // 目标分支
+  }); // 结束解析
+  assert.equal(legacySpec.branchMode, undefined, "CreateRepoSpecSchema.branchMode 缺省时必须保持 undefined"); // 断言无默认覆盖
+  const explicitSpec = CreateRepoSpecSchema.parse({ ...legacySpec, branchMode: "branch-off" }); // 显式 branch-off
+  assert.equal(explicitSpec.branchMode, "branch-off"); // 断言显式值透传
+
+  // 3. MultiRepoSettingsSchema.ai 向后兼容旧 JSON 补默认值与 ServiceCatalog URL 凭据拦截（TC-MRA001-36）
+  const legacySettings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: "/tmp/ws", repositorySets: [] }); // 缺 ai 的旧设置
+  assert.equal(legacySettings.ai.cloneBaseDir, DEFAULT_CLONE_BASE_DIR); // 自动补默认 ~/paseo-repos
+  assert.deepEqual(legacySettings.ai.localScanDirs, []); // 默认空扫描目录
+  assert.deepEqual(legacySettings.ai.readonlyMcpServers, []); // 默认空只读 MCP 候选白名单
+  assert.equal(legacySettings.ai.plannerProfileId, null); // 默认 null
+  assert.equal(legacySettings.ai.leadProfileId, null); // 默认 null
+  assert.deepEqual(AiWorkspaceSettingsSchema.parse({}).serviceCatalog, []); // 默认空服务目录
+  assert.equal( // 服务目录拒绝含凭据查询串的 gitUrl
+    ServiceCatalogEntrySchema.safeParse({
+      alias: "orders", // 合法别名
+      name: "订单服务", // 合法服务名
+      gitUrl: "https://example.invalid/a.git?access_token=SYNTHETIC_01", // 含凭据 query
+    }).success,
+    false,
+  ); // 结束凭据拦截断言
+  assert.equal( // 服务目录拒绝含 fragment 的 gitUrl
+    ServiceCatalogEntrySchema.safeParse({
+      alias: "orders", // 合法别名
+      name: "订单服务", // 合法服务名
+      gitUrl: "https://example.invalid/a.git#frag", // 含 fragment
+    }).success,
+    false,
+  ); // 结束 fragment 拦截断言
+  assert.equal( // 服务目录允许合法无凭据 gitUrl
+    ServiceCatalogEntrySchema.safeParse({
+      alias: "orders", // 合法别名
+      name: "订单服务", // 合法服务名
+      gitUrl: "https://github.com/org/orders.git", // 合法地址
+    }).success,
+    true,
+  ); // 结束合法放行断言
+
+  // 4. validateGitUrlBase 严格拦截禁协议、凭据与任意 ?/#（TC-MRA001-17）
+  assert.equal(validateGitUrlBase("https://user:pass@example.invalid/a.git").ok, false); // 拒 HTTPS user:pass
+  const qCred = validateGitUrlBase("https://example.invalid/a.git?ACCESS_TOKEN=SYNTHETIC_01"); // 大写凭据 query
+  assert.equal(qCred.ok, false); // 断言拒绝
+  if (!qCred.ok) assert.equal(qCred.code, "credential_in_git_url"); // 断言归类凭据错误
+  const qOther = validateGitUrlBase("https://example.invalid/a.git?ref=main"); // 非凭据 query
+  assert.equal(qOther.ok, false); // 断言拒绝
+  if (!qOther.ok) assert.equal(qOther.code, "invalid_git_url"); // 断言归类非法 URL
+  const frag = validateGitUrlBase("https://example.invalid/a.git#top"); // fragment
+  assert.equal(frag.ok, false); // 断言拒绝
+  if (!frag.ok) assert.equal(frag.code, "invalid_git_url"); // 断言归类非法 URL
+  assert.equal(validateGitUrlBase("file:///etc/passwd").ok, false); // 拒 file://
+  assert.equal(validateGitUrlBase("ext::sh -c id").ok, false); // 拒 ext::
+  assert.equal(validateGitUrlBase("-u=evil").ok, false); // 拒前导 -
+  assert.equal(validateGitUrlBase("http://127.0.0.1:8080/a.git").ok, false); // 生产基线拒 http://
+  assert.equal(validateGitUrlBase("git@github.com:org/orders.git").ok, true); // 放行 scp 风格
+
+  // 5. TC-MRA001-25: WorkspacePlanSchema 与 RequirementContextSchema 的 50 项上限（50 过、51 拒）
+  const makeRepoPlan = (idx: number) => ({ // 构造第 idx 个合法规划子仓
+    key: `r-${idx}`, // 唯一键
+    selected: true, // 选中
+    serviceName: `服务-${idx}`, // 服务名
+    alias: `svc-${idx}`, // 合法唯一别名
+    sourceKind: "registered" as const, // 已注册
+    branchMode: "branch-off" as const, // 切新分支
+    baseBranch: "main", // 基线
+    branch: `feat/mra-${idx}`, // 目标分支
+  }); // 结束规划仓构造
+  const makeExtRef = (idx: number) => ({ // 构造第 idx 个合法外链
+    raw: `https://docs.example.invalid/item/${idx}`, // 原始外链
+    kind: "other" as const, // 类型
+    status: "fetched" as const, // 状态
+  }); // 结束外链构造
+  const plan50 = WorkspacePlanSchema.safeParse({ // 50 仓 + 50 外链边界应通过
+    requirementText: "需".repeat(20_000), // 最大合法正文长度
+    requirementSummary: "摘".repeat(4_000), // 最大合法摘要长度
+    hasSubstantiveText: true, // 有实质正文
+    externalRefs: Array.from({ length: 50 }, (_, i) => makeExtRef(i)), // 恰 50 条外链
+    title: "50 仓边界工作区", // 标题
+    slug: "mra-50-repos", // slug
+    workspaceKind: "multi", // 多仓
+    repos: Array.from({ length: 50 }, (_, i) => makeRepoPlan(i)), // 恰 50 个仓库
+  }); // 结束 50 边界解析
+  assert.equal(plan50.success, true, "50 仓 + 50 外链最大合法样本必须通过 WorkspacePlanSchema"); // 断言 50 通过
+  assert.equal( // 51 仓必须拒绝
+    WorkspacePlanSchema.safeParse({
+      requirementText: "需求", // 正文
+      requirementSummary: "摘要", // 摘要
+      hasSubstantiveText: true, // 有正文
+      title: "51 仓越界", // 标题
+      slug: "mra-51-repos", // slug
+      workspaceKind: "multi", // 多仓
+      repos: Array.from({ length: 51 }, (_, i) => makeRepoPlan(i)), // 51 仓越界
+    }).success,
+    false,
+  ); // 结束 51 仓断言
+  assert.equal( // 51 外链必须拒绝
+    WorkspacePlanSchema.safeParse({
+      requirementText: "需求", // 正文
+      requirementSummary: "摘要", // 摘要
+      hasSubstantiveText: true, // 有正文
+      externalRefs: Array.from({ length: 51 }, (_, i) => makeExtRef(i)), // 51 外链越界
+      title: "51 外链越界", // 标题
+      slug: "mra-51-refs", // slug
+      workspaceKind: "multi", // 多仓
+      repos: [makeRepoPlan(0)], // 1 仓
+    }).success,
+    false,
+  ); // 结束 51 外链断言
+  const reqCtx50 = RequirementContextSchema.safeParse({ // 校验 RequirementContextSchema 50 项边界
+    createdAt: "2026-12-01T02:00:00Z", // 固定时间
+    requirementText: "需".repeat(20_000), // 20000 字
+    requirementSummary: "摘".repeat(4_000), // 4000 字
+    externalRefs: Array.from({ length: 50 }, (_, i) => makeExtRef(i)), // 50 外链
+    repos: Array.from({ length: 50 }, (_, i) => ({ // 50 仓
+      alias: `svc-${i}`, // 别名
+      serviceName: `服务-${i}`, // 服务名
+      branchMode: "branch-off" as const, // 分支模式
+      baseBranch: "main", // 基线
+      branch: `feat/mra-${i}`, // 目标分支
+      reason: "理由", // 选仓理由
+    })), // 结束 50 仓数组
+  }); // 结束解析
+  assert.equal(reqCtx50.success, true); // 断言 50 通过
+  assert.equal( // 51 仓被 RequirementContextSchema 拒绝
+    RequirementContextSchema.safeParse({
+      createdAt: "2026-12-01T02:00:00Z", // 固定时间
+      requirementText: "需求", // 正文
+      requirementSummary: "摘要", // 摘要
+      repos: Array.from({ length: 51 }, (_, i) => ({ // 51 仓越界
+        alias: `svc-${i}`, // 别名
+        serviceName: `服务-${i}`, // 服务名
+        branchMode: "branch-off" as const, // 模式
+        baseBranch: "main", // 基线
+        branch: `feat/mra-${i}`, // 目标分支
+        reason: "理由", // 理由
+      })), // 结束越界数组
+    }).success,
+    false,
+  ); // 结束 RequirementContext 越界断言
+
+  // 6. evaluatePlanGate 严格验证 D-01..D-04 与 externalOnlyFailedResolvedByUser 解除规则
+  const basePlan = WorkspacePlanSchema.parse({ // 构造有效单仓基础方案
+    requirementText: "MRA-404", // 仅外链单号
+    requirementSummary: "外链单号", // 摘要
+    hasSubstantiveText: false, // 无实质正文
+    externalOnlyFailedResolvedByUser: false, // 尚未人工解除
+    externalRefs: [{ raw: "MRA-404", kind: "issue", status: "failed", error: "404" }], // 失败外链
+    title: "订单需求", // 标题
+    slug: "mra-404", // slug
+    workspaceKind: "single", // 单仓
+    repos: [makeRepoPlan(0)], // 模型预选 selected: true 且分支合法
+  }); // 结束基础方案
+  // D-03: 即使模型预选 selected: true 且无其他阻塞，仍必须强制 PreviewBlocked
+  const gateBlocked = evaluatePlanGate(basePlan, true); // 免确认打开也必须阻断
+  assert.equal(gateBlocked.targetState, "PreviewBlocked"); // 阻断
+  assert.equal(gateBlocked.canConfirm, false); // 禁确认
+  assert.equal(gateBlocked.downgradedFromAutoCreate, true); // 标降级
+  assert.ok(gateBlocked.totalBlockingCount >= 1); // 计入 external_only_fetch_failed
+  // 人工手选/勾选置 externalOnlyFailedResolvedByUser=true -> 解除阻断落入 D-04 PreviewReady（免确认仍降级）
+  const gateUserResolved = evaluatePlanGate({ ...basePlan, externalOnlyFailedResolvedByUser: true }, true); // 人工解除
+  assert.equal(gateUserResolved.targetState, "PreviewReady"); // 降级停留预览可确认
+  assert.equal(gateUserResolved.canConfirm, true); // 允许人工确认
+  assert.equal(gateUserResolved.downgradedFromAutoCreate, true); // 免确认被外链失败降级
+  assert.equal(gateUserResolved.hasFailedExternalRefs, true); // 保留外链告警
+  // D-02: 实质正文 + 0 阻断 + 0 失败外链 + autoCreate=true -> Provisioning
+  const cleanPlan = WorkspacePlanSchema.parse({
+    ...basePlan,
+    hasSubstantiveText: true,
+    externalRefs: [{ raw: "MRA-4821", kind: "issue", status: "fetched", title: "订单优化" }],
+  });
+  assert.equal(evaluatePlanGate(cleanPlan, true).targetState, "Provisioning"); // D-02 免确认直建
+  assert.equal(evaluatePlanGate(cleanPlan, false).targetState, "PreviewReady"); // D-01 默认停预览
+
+  // 7. 校验新增 5 个 RPC/Subscription 输入输出与事件 Schema 最小合法解析
+  assert.equal(AiPlanWatchInputSchema.safeParse({ jobId: "j1", requirementText: "   " }).success, false); // 空白需求拒
+  assert.equal(AiPlanWatchInputSchema.safeParse({ jobId: "j1", requirementText: "测".repeat(20_000) }).success, true); // 20000 边界过
+  assert.equal(AiPlanWatchInputSchema.safeParse({ jobId: "j1", requirementText: "测".repeat(20_001) }).success, false); // 20001 越界拒
+  AiPlanEventSchema.parse({ type: "failed", jobId: "j1", code: "readonly_isolation_unavailable", message: "无只读隔离" });
+  AiPlanHydrateInputSchema.parse({ plan: cleanPlan });
+  AiPlanHydrateOutputSchema.parse({ plan: cleanPlan, gate: evaluatePlanGate(cleanPlan, false) });
+  AiProvisionWatchInputSchema.parse({ jobId: "j2", plan: cleanPlan });
+  AiProvisionEventSchema.parse({
+    type: "rolled_back",
+    jobId: "j2",
+    reason: "metadata_persist_failed",
+    failedRepoKey: null,
+    message: "补写 metadata 失败",
+    rollbackClean: false,
+    orphanedWorkspaceId: "ws-orphan-1",
+    cleanupErrors: ["archive failed"],
+    preservedClonedPaths: [],
+    rehydratedPlan: cleanPlan,
+    rehydratedGate: evaluatePlanGate(cleanPlan, false),
+  });
+  AiCancelJobInputSchema.parse({ jobId: "j2" });
+  AiCancelJobOutputSchema.parse({ jobId: "j2", accepted: true, state: "cancelling" });
+  AiResendLeadInputSchema.parse({ workspaceId: "ws-1", leadAgentId: "ag-1", messageId: "mra-lead-j2" });
+  AiResendLeadOutputSchema.parse({ sent: true, leadAgentId: "ag-1", messageId: "mra-lead-j2", error: null });
+  const metaWithCtx = MultiRepoMetaSchema.parse({ // 校验 MultiRepoMetaSchema 可选 requirementContext
+    version: 1, // 版本 1
+    kind: "multi-repo", // 多仓类型
+    slug: "mra-meta", // slug
+    rootDir: "/tmp/mra-meta", // 根目录
+    repos: [], // 空仓列表
+    requirementContext: reqCtx50.success ? reqCtx50.data : undefined, // 写入需求上下文
+  }); // 结束解析
+  assert.ok(metaWithCtx.requirementContext); // 断言保留需求上下文
+
+  // 8. CR-P1-10 反例：纯 Markdown 链接与尖括号裸链整体剥除，显示名称绝不误判为实质正文
+  const mdOnlyPlan = WorkspacePlanSchema.parse({ // 构造纯 Markdown 外链 + 模型谎报 hasSubstantiveText=true + 有效预选仓的方案
+    requirementText: "[订单中心重构需求](https://cooper.example.com/doc/123)", // 仅含带业务名称的 Markdown 链接
+    requirementSummary: "外链读取失败", // 摘要
+    hasSubstantiveText: true, // 模型撒谎声称含实质正文
+    externalOnlyFailedResolvedByUser: false, // 用户未手动解锁
+    externalRefs: [{ raw: "https://cooper.example.com/doc/123", kind: "doc", status: "failed", error: "403" }], // 外链查询失败
+    title: "订单重构", // 标题
+    slug: "mra-md-only", // slug
+    workspaceKind: "single", // 单仓
+    repos: [makeRepoPlan(0)], // 含有效预选仓
+  }); // 结束构造
+  const mdGateBlocked = evaluatePlanGate(mdOnlyPlan, true); // 门控必须强制阻断
+  assert.equal(mdGateBlocked.targetState, "PreviewBlocked", "纯 Markdown 链接外链失败时即使模型撒谎也必须 PreviewBlocked");
+  assert.equal(mdGateBlocked.canConfirm, false, "纯 Markdown 链接外链失败未人工解锁前严禁确认");
+  const angleLinkBlocked = evaluatePlanGate({ ...mdOnlyPlan, requirementText: "<https://cooper.example.com/doc/123>" }, true); // 裸尖括号链接同样必须阻断
+  assert.equal(angleLinkBlocked.targetState, "PreviewBlocked", "纯尖括号链接外链失败必须强制 PreviewBlocked");
+  const mdWithRealText = evaluatePlanGate({ ...mdOnlyPlan, requirementText: "新增超时自动关单定时任务，参考 [订单中心重构需求](https://cooper.example.com/doc/123)" }, false); // 补充实质正文后解锁为 PreviewReady
+  assert.equal(mdWithRealText.targetState, "PreviewReady", "用户显式补充实质正文后应解除纯外链阻断");
+  assert.equal(mdWithRealText.canConfirm, true, "补充实质正文后允许确认");
+  const mdManualUnlock = evaluatePlanGate({ ...mdOnlyPlan, externalOnlyFailedResolvedByUser: true }, true); // 手动解锁亦放行但保持降级停留预览
+  assert.equal(mdManualUnlock.targetState, "PreviewReady", "用户手动解锁后允许停留预览确认");
+  assert.equal(mdManualUnlock.canConfirm, true, "手动解锁后可确认");
+
+  // 9. CR-P1-10 R3 反例：显示名含嵌套成对方括号的 Markdown 链接整体剥除，外链失败且模型撒谎 hasSubstantiveText=true 时仍强制 PreviewBlocked
+  const nestedTicketMdBlocked = evaluatePlanGate(
+    { ...mdOnlyPlan, requirementText: "[[MRA-100] 订单重构](https://cooper.example.com/doc/1)", externalRefs: [{ raw: "https://cooper.example.com/doc/1", kind: "doc", status: "failed", error: "403" }] },
+    true,
+  ); // 测试 [[MRA-100] 订单重构](https://...)
+  assert.equal(nestedTicketMdBlocked.targetState, "PreviewBlocked", "嵌套方括号 [[MRA-100] 订单重构](https://...) 外链失败时即使模型撒谎也必须 PreviewBlocked");
+  assert.equal(nestedTicketMdBlocked.canConfirm, false, "嵌套方括号 Markdown 链接未解锁前严禁确认");
+  const nestedInnerMdBlocked = evaluatePlanGate(
+    { ...mdOnlyPlan, requirementText: "[外[内]标](https://cooper.example.com/doc/2)", externalRefs: [{ raw: "https://cooper.example.com/doc/2", kind: "doc", status: "failed", error: "403" }] },
+    true,
+  ); // 测试 [外[内]标](https://...)
+  assert.equal(nestedInnerMdBlocked.targetState, "PreviewBlocked", "嵌套方括号 [外[内]标](https://...) 外链失败时即使模型撒谎也必须 PreviewBlocked");
+  assert.equal(nestedInnerMdBlocked.canConfirm, false, "内嵌方括号 Markdown 链接未解锁前严禁确认");
+  const nestedMdWithRealText = evaluatePlanGate(
+    { ...mdOnlyPlan, requirementText: "新增超时自动关单定时任务，详见 [[MRA-100] 订单重构](https://cooper.example.com/doc/1)", externalRefs: [{ raw: "https://cooper.example.com/doc/1", kind: "doc", status: "failed", error: "403" }] },
+    false,
+  ); // 附带实质正文 + 嵌套方括号 Markdown 链接应放行 PreviewReady
+  assert.equal(nestedMdWithRealText.targetState, "PreviewReady", "附带实质正文与嵌套方括号 Markdown 链接时应解除纯外链阻断");
+  assert.equal(nestedMdWithRealText.canConfirm, true, "附带实质正文后允许确认");
+
+  // 10. CR-P1-10 R4 线性复杂度反例：20,000 字符无链接目标深层嵌套方括号严守 O(n)，防止 Θ(n²) DoS 退化
+  const deepNestedBracketsOnly = "[".repeat(10_000) + "]".repeat(10_000); // 构造 20,000 字符纯嵌套方括号反例（无链接目标）
+  const startOnlyMs = performance.now(); // 记录纯嵌套方括号判定起始时间
+  const hasTextOnPureBrackets = detectHasSubstantiveRequirementText(deepNestedBracketsOnly); // 执行实质正文判定（触发 stripMarkdownExternalLinks）
+  const elapsedOnlyMs = performance.now() - startOnlyMs; // 计算 20,000 字符纯嵌套方括号耗时（毫秒）
+  assert.equal(hasTextOnPureBrackets, false, "20,000 字符无链接目标纯嵌套方括号不应判定为实质正文"); // 校验判定语义正确
+  assert.ok(elapsedOnlyMs < 100, `20,000 字符深层嵌套方括号应满足线性耗时 < 100ms，实测 ${elapsedOnlyMs.toFixed(2)}ms`); // 校验无 Θ(n²) 退化
+
+  const deepNestedWithSubstantiveText = "[".repeat(10_000) + "订单超时自动关单" + "]".repeat(10_000); // 构造深层嵌套方括号包裹实质正文的正例
+  const startTextMs = performance.now(); // 记录深层嵌套含正文判定起始时间
+  const hasTextOnNestedContent = detectHasSubstantiveRequirementText(deepNestedWithSubstantiveText); // 执行实质正文判定
+  const elapsedTextMs = performance.now() - startTextMs; // 计算深层嵌套含正文耗时（毫秒）
+  assert.equal(hasTextOnNestedContent, true, "深层嵌套方括号内含实质正文时仍应正确判定为 true"); // 校验无链接目标时不误吞内部正文
+  assert.ok(elapsedTextMs < 100, `深层嵌套方括号含正文应满足线性耗时 < 100ms，实测 ${elapsedTextMs.toFixed(2)}ms`); // 校验含正文路径同样为 O(n)
+}); // 结束 MRA-001 T1 共享契约单测

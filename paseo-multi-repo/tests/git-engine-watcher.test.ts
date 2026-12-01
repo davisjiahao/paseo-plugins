@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import { runGit } from "../server/git-exec";
-import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "../server/git-engine";
+import { collectRepoSnapshot, getFileDiff, getRepoChanges, getWorkspaceSummary } from "../server/git-engine"; // 改动原因：引入 collectRepoSnapshot 直测 reftable 与大 packed-refs 回退（CR-P1-11 / CR-P2-01）；业务背景：验证 summaryOnly 与完整采集下分支与 Amend 准确性；影响范围：tests/git-engine-watcher.test.ts
 import { MultiRepoWatcherRegistry, resolveRealGitDir } from "../server/git-watcher";
 import { attachRepo, detachRepo, type ProvisionerPaseoApi } from "../server/provisioner";
 import { MultiRepoMetaSchema, type MultiRepoMeta, type WorkspaceSummary } from "../shared/schema";
@@ -29,7 +29,7 @@ test("git-engine 与 git-watcher 真实 Git Worktree 集成测试", async (t) =>
   const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mr-engine-"));
   const realSandbox = await fs.realpath(sandbox);
   t.after(async () => {
-    await fs.rm(sandbox, { recursive: true, force: true });
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); // 改动原因：补充 maxRetries/retryDelay 避免 macOS 下清理刚创建裸仓目录的瞬态 ENOTEMPTY；业务背景：确保测试退出阶段清理稳定可靠；影响范围：tests/git-engine-watcher.test.ts
   });
 
   // 1. 准备非空仓库 repo-a（含中文文件名、空格文件名、重命名基线文件）与空仓库 repo-empty
@@ -614,5 +614,102 @@ test("git-engine 与 git-watcher 真实 Git Worktree 集成测试", async (t) =>
     }
     assert.equal(allEmfileRegistry.activeCount, 0);
     assert.equal(allEmfileRegistry.activeWatcherCount, 0);
+  });
+
+  await t.test("8. CR-P1-11 & CR-P2-01: reftable 仓具名/detached HEAD 绝非 .invalid 且 canAmend 准确；>256KiB packed-refs 回退原生探针", async () => { // 改动原因：补齐 CR-P1-11 reftable 后端识别与 CR-P2-01 超大 packed-refs 体积门禁回归测试；业务背景：防止 reftable 占位 HEAD `.invalid` 污染分支名与 detached Amend 判定，以及超大 packed-refs 跳过远端检查或放大热路径内存；影响范围：server/git-engine.ts
+    // 场景 1（CR-P1-11）：真实 git init --ref-format=reftable 仓库在具名分支 main 与 detached HEAD 下分别调用 collectRepoSnapshot
+    const reftableRoot = path.join(realSandbox, "repos/reftable-repo"); // 独立 reftable 测试仓路径
+    await fs.mkdir(reftableRoot, { recursive: true }); // 创建目录
+    await runGit(reftableRoot, ["init", "--ref-format=reftable", "-b", "main"]); // 使用 Git 2.48+ 原生 reftable 后端初始化
+    await runGit(reftableRoot, ["config", "user.name", "Test User"]); // 设置提交者
+    await runGit(reftableRoot, ["config", "user.email", "test@example.invalid"]); // 设置邮箱
+    await fs.writeFile(path.join(reftableRoot, "rt.txt"), "reftable v1\n", "utf8"); // 写入首提交文件
+    await runGit(reftableRoot, ["add", "."]); // 暂存
+    await runGit(reftableRoot, ["commit", "-m", "reftable init"]); // 提交
+
+    // 确认本测试仓确实落盘 reftable 目录与占位 .invalid HEAD，保证真正覆盖 CR-P1-11 路径
+    const rawHead = (await fs.readFile(path.join(reftableRoot, ".git", "HEAD"), "utf8")).trim(); // 读取物理占位 HEAD
+    assert.match(rawHead, /\.invalid/, "reftable 测试仓物理 HEAD 应为 .invalid 占位符"); // 证实命中 reftable 形态
+
+    const rtBinding = { // 构造单仓绑定描述
+      id: "repo-rt", // 仓 ID
+      projectId: "proj-rt", // 项目 ID
+      alias: "svc-rt", // 别名
+      repoRoot: reftableRoot, // 仓根
+      worktreePath: reftableRoot, // 工作树路径
+      baseBranch: "main", // 基线分支
+      branch: "main", // 分支
+    }; // 结束绑定
+
+    // 1a. reftable 具名分支 main（summaryOnly=true 与完整采集）
+    const rtNamedSummary = await collectRepoSnapshot(rtBinding, { summaryOnly: true }); // 轻量摘要采集
+    const rtNamedFull = await collectRepoSnapshot(rtBinding); // 完整变更采集
+    assert.equal(rtNamedSummary.summary.branch, "main", "reftable 具名分支 summaryOnly 必须解析为真实分支 main 而非 .invalid"); // 具名分支断言
+    assert.notEqual(rtNamedSummary.summary.branch, ".invalid", "严禁返回占位名 .invalid"); // 禁 .invalid 断言
+    assert.equal(rtNamedFull.summary.branch, "main", "reftable 完整采集必须解析为真实分支 main"); // 完整采集分支断言
+    assert.equal(rtNamedFull.changes.canAmend, true, "reftable 具名本地未推提交应允许 Amend"); // 具名 Amend 断言
+
+    // 1b. reftable 切入 detached HEAD -> 严禁误判为具名分支放行 Amend
+    await runGit(reftableRoot, ["checkout", "--detach", "HEAD"]); // 切换至 detached HEAD
+    const rtDetachedSummary = await collectRepoSnapshot(rtBinding, { summaryOnly: true }); // detached 摘要采集
+    const rtDetachedFull = await collectRepoSnapshot(rtBinding); // detached 完整采集
+    assert.notEqual(rtDetachedSummary.summary.branch, ".invalid", "reftable detached HEAD 绝不得返回 .invalid"); // 禁 .invalid 断言
+    assert.equal(rtDetachedSummary.changes.canAmend, false, "reftable detached HEAD 在 summaryOnly 下必须 fail-closed 禁用 Amend"); // 摘要 Amend 断言
+    assert.equal(rtDetachedFull.changes.canAmend, false, "reftable detached HEAD 完整采集必须 fail-closed 禁用 Amend"); // 完整 Amend 断言
+
+    // 场景 2（CR-P2-01）：files-backend 仓在 packed-refs > 256 KiB 且无松散 refs/remotes 时回退原生 Git 探针，精确识别已推送与未推送提交
+    const bareUp = path.join(realSandbox, "repos/big-packed-up.git"); // 创建本地裸上游
+    await fs.mkdir(bareUp, { recursive: true }); // 创建裸上游目录
+    await runGit(bareUp, ["init", "--bare", "-b", "main"]); // 初始化裸仓
+    const bigRepo = path.join(realSandbox, "repos/big-packed-repo"); // 创建本地测试仓
+    await fs.mkdir(bigRepo, { recursive: true }); // 创建目录
+    await runGit(bigRepo, ["init", "-b", "main"]); // 默认 files 后端初始化
+    await runGit(bigRepo, ["config", "user.name", "Test User"]); // 提交者
+    await runGit(bigRepo, ["config", "user.email", "test@example.invalid"]); // 邮箱
+    await runGit(bigRepo, ["remote", "add", "origin", bareUp]); // 绑定远端
+    await fs.writeFile(path.join(bigRepo, "base.txt"), "pushed\n", "utf8"); // 写入首提交
+    await runGit(bigRepo, ["add", "."]); // 暂存
+    await runGit(bigRepo, ["commit", "-m", "pushed base"]); // 提交
+    await runGit(bigRepo, ["push", "-u", "origin", "main"]); // 推送到 origin/main
+    const pushedSha = (await runGit(bigRepo, ["rev-parse", "HEAD"])).trim(); // 读取已推 SHA
+    await runGit(bigRepo, ["pack-refs", "--all", "--prune"]); // 将全部引用（含 refs/remotes/origin/main）打包进 packed-refs 并移除松散远端文件
+    await fs.rm(path.join(bigRepo, ".git", "refs", "remotes"), { recursive: true, force: true }); // 清空松散 refs/remotes 目录，确保唯一远端信息位于 packed-refs 中
+    await fs.mkdir(path.join(bigRepo, ".git", "refs", "remotes"), { recursive: true }); // 重建空 refs/remotes 目录命中快速路径分支
+
+    // 将 packed-refs 合法扩充至 > 256 KiB（通过合法 packed tag 行，保留原 refs/remotes/origin/main 行）
+    const packedPath = path.join(bigRepo, ".git", "packed-refs"); // 定位 packed-refs 文件
+    const originalPacked = await fs.readFile(packedPath, "utf8"); // 读取原始 packed-refs
+    const padLines: string[] = []; // 构造超 256 KiB 的合法 tag 填充行
+    for (let i = 0; i < 4500; i += 1) { // 每行 ~64 字节，4500 行约 288 KiB > 256 KiB 阈值
+      padLines.push(`${pushedSha} refs/tags/cr-p201-pad-${String(i).padStart(5, "0")}`); // 合法 packed-refs 记录
+    } // 结束填充构造
+    await fs.writeFile(packedPath, `${originalPacked.trimEnd()}\n${padLines.join("\n")}\n`, "utf8"); // 写回超大 packed-refs
+    const packedSize = (await fs.stat(packedPath)).size; // 读取写入后体积
+    assert.ok(packedSize > 256 * 1024, `测试前置条件：packed-refs 体积 (${packedSize}) 必须大于 256 KiB 阈值`); // 校验触发回退阈值
+
+    const bigBinding = { // 构造单仓绑定
+      id: "repo-big", // 仓 ID
+      projectId: "proj-big", // 项目 ID
+      alias: "svc-big", // 别名
+      repoRoot: bigRepo, // 仓根
+      worktreePath: bigRepo, // 工作树路径
+      baseBranch: "main", // 基线
+      branch: "main", // 分支
+    }; // 结束绑定
+
+    // 2a. HEAD 已被 origin/main 包含 -> 超 256 KiB 时必须回退原生 git 探针并准确识别已推送（canAmend=false, unpushedCount=0）
+    const snapPushedSummary = await collectRepoSnapshot(bigBinding, { summaryOnly: true }); // 轻量摘要采集
+    const snapPushedFull = await collectRepoSnapshot(bigBinding); // 完整采集
+    assert.equal(snapPushedSummary.summary.branch, "main", "超大 packed-refs 仓必须正确识别具名分支 main"); // 分支断言
+    assert.equal(snapPushedSummary.summary.unpushedCount, 0, "回退原生探针后已推送提交 unpushedCount 必须为 0"); // 未推数断言
+    assert.equal(snapPushedFull.changes.canAmend, false, "超大 packed-refs 回退原生探针必须识别 origin/main 包含 HEAD 并禁止 Amend"); // 已推禁 Amend 断言
+
+    // 2b. 追加一个本地未推送提交（仍保持 packed-refs > 256 KiB）-> 原生探针准确识别 unpushedCount=1 且允许 Amend
+    await fs.writeFile(path.join(bigRepo, "local-only.txt"), "unpushed\n", "utf8"); // 写入本地改动
+    await runGit(bigRepo, ["add", "."]); // 暂存
+    await runGit(bigRepo, ["commit", "-m", "local unpushed commit"]); // 本地提交
+    const snapUnpushed = await collectRepoSnapshot(bigBinding); // 完整采集
+    assert.equal(snapUnpushed.summary.unpushedCount, 1, "本地新增未推提交后 unpushedCount 必须为 1"); // 未推计数断言
+    assert.equal(snapUnpushed.changes.canAmend, true, "本地未推提交即使 packed-refs > 256 KiB 回退原生探针后也必须允许 Amend"); // 未推允许 Amend 断言
   });
 });

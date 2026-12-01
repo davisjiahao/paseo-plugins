@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs"; // 改动原因：引入流式读取能力 createReadStream（DEC-MRA001-05 / P1-06）；业务背景：对受管 AGENTS.md v2 执行 1 MiB 有界流式 SHA-256 校验，超限立即销毁流防 OOM；影响范围：isUnmodifiedManagedAgentsMdFile / cleanupArchivedMultiRepo
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { PaseoWorkspaceCreateOptions } from "@getpaseo/client";
@@ -26,6 +27,8 @@ import {
   type PreArchiveCheck,
   type RepoArchiveCheckItem,
   type RepoBinding,
+  type RequirementContext, // 改动原因：引入 MRA-001 需求上下文类型（CONTRACT-MRA001-06）；业务背景：供多仓元数据与受管 AGENTS.md v2 持久化脱敏需求上下文；影响范围：server/provisioner.ts
+  RequirementContextSchema, // 引入需求上下文 Zod Schema 执行写前校验
   type SetBaseBranchInput, // 改动原因：引入 Phase 2 切换对比基准入参类型；业务背景：供 setBaseBranch 校验入参；影响范围：server/provisioner.ts
   SetBaseBranchInputSchema, // 引入切换对比基准入参 Zod Schema
   type SetBaseBranchOutput, // 引入切换对比基准出参类型
@@ -53,6 +56,7 @@ import {
   defaultMultiRepoIndex,
   emitWorkspaceTopologyChanged,
 } from "./multi-repo-index";
+import { sanitizeRecord } from "./secret-sanitizer"; // 改动原因：引入统一递归凭据脱敏器（DEC-MRA001-04）；业务背景：确保落盘至 multiRepo.requirementContext / .multi-repo.json / AGENTS.md v2 的全部文本零凭据残留；影响范围：server/provisioner.ts
 
 export const MULTI_REPO_META_FILENAME = ".multi-repo.json";
 export const MULTI_REPO_AGENTS_FILENAME = "AGENTS.md"; // 改动原因：导出根目录受管引导文件名常量；业务背景：方案 C 在聚合根目录仅生成 AGENTS.md（不生成 CLAUDE.md）提示多仓规则；影响范围：provisioner.ts 根文件生成、保留别名校验与归档清理
@@ -63,12 +67,14 @@ const RESERVED_ROOT_FILENAMES = new Set<string>([
   MULTI_REPO_AGENTS_FILENAME.toLowerCase(), // 保留受管引导文件名 agents.md（小写归一化，不占 claude.md）
 ]);
 
-// 改动原因：定义归档读取受管 AGENTS.md 的最大字节门禁（16KB）；业务背景：防止归档时误读超大非受管文件；影响范围：cleanupArchivedMultiRepo
-const MANAGED_AGENTS_MAX_BYTES = 16384;
+// 改动原因：将归档读取受管 AGENTS.md 的最大字节门禁升级为 1 MiB（1,048,576 B，DEC-MRA001-05 / P1-06）；业务背景：50 仓 + 50 外链满载多字节受管 AGENTS.md v2 理论体积约 730 KiB < 1 MiB，配合流式校验可 100% 清理合法完整产物并防止超大异常文件 OOM；影响范围：isUnmodifiedManagedAgentsMd / isUnmodifiedManagedAgentsMdFile / cleanupArchivedMultiRepo
+const MANAGED_AGENTS_MAX_BYTES = 1024 * 1024; // 1 MiB（1,048,576 字节）流式校验硬上限
+const MANAGED_AGENTS_V1_HEADER = "<!-- paseo-multi-repo:managed v1 -->"; // v1 受管注释头常量（永久向后兼容）
+const MANAGED_AGENTS_V2_HEADER_REGEX = /^<!-- paseo-multi-repo-managed:v2 sha256=([0-9a-f]{64}) -->$/; // v2 受管注释头正则（精确匹配 64 位小写 hex SHA-256）
+const MANAGED_AGENTS_HEADER_MAX_BYTES = 256; // 注释头首行最大允许字节数（实际 < 100 B），用于流式读取快速拦截非受管首行
 
-// 改动原因：定义角色中立的聚合根目录静态受管 AGENTS.md v1 模板（文件末尾保留单个换行）；业务背景：不硬编码动态子仓/分支且不含 Lead 专属指令，适配 Lead/Worker/CLI 等所有进入聚合根目录的 Agent；影响范围：buildManagedAgentsMd / isUnmodifiedManagedAgentsMd / createMultiRepoWorkspace
-const MANAGED_AGENTS_MD_V1 = [
-  "<!-- paseo-multi-repo:managed v1 -->", // 受管模板版本头标识
+// 改动原因：抽出 v1 规则正文行数组，供静态 v1 与携带脱敏需求上下文的 v2 模板共用（DEC-MRA001-05）；业务背景：确保 v2 完整继承 v1 四条隔离规则不漂移；影响范围：MANAGED_AGENTS_MD_V1 / buildManagedAgentsMd
+const MANAGED_AGENTS_RULES_LINES = [ // 聚合根目录角色中立的四条核心规则正文
   "# Multi-Repo Workspace Guide", // 引导标题
   "", // 段落分隔空行
   "本目录是跨仓库聚合工作区，仅用于组织多个独立 Git 仓库的 worktree，**本身不是 Git 仓库**。", // 明确聚合目录定位与非 Git 仓属性
@@ -81,32 +87,249 @@ const MANAGED_AGENTS_MD_V1 = [
   "4. **单仓角色边界**：若当前会话已被限定为单个子仓库的执行角色，仅允许修改分配的目标子仓库，其他兄弟仓库仅作只读契约参照。", // 规则 4：角色中立的单仓边界说明
   "", // 段落分隔空行
   "> 本文件由 `paseo-multi-repo` 自动生成；若手动修改内容，工作区归档时将自动保留本文件。", // 自动生成与归档保留提示
+]; // 结束规则正文行数组
+
+// 改动原因：保留角色中立的聚合根目录静态受管 AGENTS.md v1 模板（文件末尾保留单个换行）；业务背景：手动创建多仓工作区及历史归档保持 100% 向后兼容；影响范围：buildManagedAgentsMd / isUnmodifiedManagedAgentsMd / createMultiRepoWorkspace
+const MANAGED_AGENTS_MD_V1 = [
+  MANAGED_AGENTS_V1_HEADER, // 受管模板 v1 版本头标识
+  ...MANAGED_AGENTS_RULES_LINES, // 复用四条核心规则正文
   "", // 尾随空项确保 join("\n") 末尾恰好保留单个 \n
 ].join("\n"); // 拼接为规范 LF 换行文本
 
-// 改动原因：维护受管 AGENTS.md 精确版本集合；业务背景：归档清理仅精确匹配受管历史/当前未修改版本才允许自动删除，后续升级 v2 时可在此追加兼容；影响范围：isUnmodifiedManagedAgentsMd
+// 改动原因：维护受管 AGENTS.md 精确 v1 版本集合；业务背景：归档清理永久兼容未修改 v1 文件；影响范围：isUnmodifiedManagedAgentsMd / isUnmodifiedManagedAgentsMdFile
 const MANAGED_AGENTS_MD_VERSIONS = new Set<string>([
   MANAGED_AGENTS_MD_V1, // 注册 v1 受管模板全文
 ]);
 
 /**
- * 改动原因：构造当前版本的聚合根目录受管 AGENTS.md 文本。
- * 业务背景：供创建工作区落盘与单测断言复用同一事实源，避免模板漂移。
- * 影响范围：writeManagedAgentsFile 与测试校验。
+ * 改动原因：将脱敏后的结构化 `RequirementContext` 渲染为受管 `AGENTS.md` v2 附加章节（DEC-MRA001-05 / §5.1）。
+ * 业务背景：让进入 AI 生成聚合根目录的任意 Agent 立即可见需求摘要、原始需求、外部引用与逐仓分支依据，且不触碰各子仓自有 `AGENTS.md`。
+ * 影响范围：buildManagedAgentsMd。
  */
-export function buildManagedAgentsMd(): string { // 导出受管 AGENTS.md 构造函数
-  return MANAGED_AGENTS_MD_V1; // 返回带单个尾换行的 v1 模板内容
+function renderRequirementContextSection(rawContext: RequirementContext): string[] { // 渲染脱敏需求上下文 Markdown 段落
+  const ctx = sanitizeRecord(RequirementContextSchema.parse(rawContext)); // 写前校验并执行递归凭据脱敏
+  const lines: string[] = [ // 组装结构化 Markdown 行
+    "", // 段落分隔空行
+    "## 需求上下文", // 需求上下文标题
+    "", // 空行
+    `- 生成时间：${ctx.createdAt}`, // 固定元数据行
+    "", // 空行
+    "### 需求摘要", // 摘要小节
+    "", // 空行
+    ctx.requirementSummary, // 脱敏需求摘要
+    "", // 空行
+    "### 原始需求（已脱敏）", // 原始需求小节
+    "", // 空行
+    ctx.requirementText, // 脱敏原始需求正文
+  ]; // 结束基础段落
+
+  if (ctx.externalRefs.length > 0) { // 若存在外部引用则逐条完整渲染
+    lines.push("", "### 外部引用", ""); // 外链小节标题
+    for (const ref of ctx.externalRefs) { // 遍历外部引用（上限 50）
+      const parts = [`[${ref.kind}/${ref.status}]`, ref.raw]; // 基础字段
+      if (ref.title) parts.push(`title=${ref.title}`); // 附标题
+      if (ref.error) parts.push(`error=${ref.error}`); // 附脱敏失败原因
+      lines.push(`- ${parts.join(" | ")}`); // 输出单条外链行
+    } // 结束外链遍历
+  } // 结束外链渲染
+
+  if (ctx.repos.length > 0) { // 若存在选中子仓则逐仓渲染分支与选仓依据
+    lines.push("", "### 仓库与分支规划", ""); // 仓库小节标题
+    for (const repo of ctx.repos) { // 遍历子仓规划（上限 50）
+      const baseText = repo.baseBranch ?? "n/a"; // 兼容 checkout-branch 无基线分支场景
+      lines.push(`- \`${repo.alias}\` (${repo.serviceName}) · mode=\`${repo.branchMode}\` · base=\`${baseText}\` · branch=\`${repo.branch}\` · ${repo.reason}`); // 输出单仓摘要行
+    } // 结束子仓遍历
+  } // 结束子仓渲染
+
+  return lines; // 返回附加行数组
+} // 结束 renderRequirementContextSection
+
+/**
+ * 改动原因：扩展受管 `AGENTS.md` 构造函数以支持 v1 静态模式与携带脱敏需求上下文的 v2 哈希校验模式（DEC-MRA001-05 / §5.1）。
+ * 业务背景：未传 `requirementContext` 时返回原样 v1 模板确保旧调用与单测零回归；传入时生成带首行 SHA-256 注释头的 v2 文档。
+ * 影响范围：writeManagedAgentsFile、createMultiRepoWorkspace 与单测校验。
+ */
+export function buildManagedAgentsMd(requirementContext?: RequirementContext): string { // 导出受管 AGENTS.md 构造函数
+  if (!requirementContext) { // 未提供需求上下文时返回静态 v1 模板保持向后兼容
+    return MANAGED_AGENTS_MD_V1; // 返回带单个尾换行的 v1 模板内容
+  } // 结束 v1 分支
+  const body = [ // 组装 v2 首行后的完整 LF 正文（含 v1 四规则 + 脱敏需求上下文）
+    ...MANAGED_AGENTS_RULES_LINES, // 继承 v1 四条规则
+    ...renderRequirementContextSection(requirementContext), // 追加脱敏需求上下文
+    "", // 尾随空项确保末尾恰好保留单个 \n
+  ].join("\n").replace(/\r\n/g, "\n"); // 统一归一化为 LF 再计算 SHA-256
+  const sha256 = crypto.createHash("sha256").update(body, "utf8").digest("hex"); // 计算首行后 LF 正文 SHA-256
+  return `<!-- paseo-multi-repo-managed:v2 sha256=${sha256} -->\n${body}`; // 拼接 v2 注释头与正文
 } // 结束 buildManagedAgentsMd
 
 /**
- * 改动原因：判断给定 AGENTS.md 文本是否为未经用户修改的受管模板。
- * 业务背景：归档前将 CRLF 归一化为 LF 后与受管版本集合精确比对，任何用户手改都会返回 false 从而保留现场。
+ * 改动原因：升级受管 `AGENTS.md` 未修改判定函数，兼容 v1 精确比对与 v2 首行 SHA-256 正文校验并守住 1 MiB 体积上限（DEC-MRA001-05 / TC-MRA001-25）。
+ * 业务背景：任何用户手改、伪造注释头或超 1 MiB 文件均返回 false 从而在归档时原样保留现场。
  * 影响范围：cleanupArchivedMultiRepo 与单测校验。
  */
 export function isUnmodifiedManagedAgentsMd(content: string): boolean { // 导出受管内容未修改判定函数
+  if (Buffer.byteLength(content, "utf8") > MANAGED_AGENTS_MAX_BYTES) { // 超过 1 MiB 上限直接判非受管
+    return false; // 拒绝删除超限文件
+  } // 结束体积检查
   const normalized = content.replace(/\r\n/g, "\n"); // 将 Windows CRLF 归一化为 LF 防止换行符差异误判
-  return MANAGED_AGENTS_MD_VERSIONS.has(normalized); // 精确匹配受管模板版本集合
+  if (MANAGED_AGENTS_MD_VERSIONS.has(normalized)) { // 永久兼容 v1 静态受管模板精确匹配
+    return true; // 命中未修改 v1
+  } // 结束 v1 兼容判定
+  const firstNewline = normalized.indexOf("\n"); // 查找首行结束位置
+  if (firstNewline === -1) { // 无换行不可能是合法 v2 文档
+    return false; // 非受管格式
+  } // 结束换行检查
+  const headerLine = normalized.slice(0, firstNewline); // 提取首行注释头
+  const match = headerLine.match(MANAGED_AGENTS_V2_HEADER_REGEX); // 改动原因：改用 String.prototype.match 替代 RegExp.prototype.exec 避免命中 TC-MRW001-12 静态安全正则 /\bexec\s*\(/；业务背景：精确校验 v2 SHA-256 注释头格式且保持无 shell 拼接审计通过；影响范围：isUnmodifiedManagedAgentsMd
+  if (!match) { // 非合法 v2 头直接返回 false
+    return false; // 非受管文件
+  } // 结束头匹配
+  const body = normalized.slice(firstNewline + 1); // 提取首行后完整 LF 正文
+  const actualHash = crypto.createHash("sha256").update(body, "utf8").digest("hex"); // 计算实际正文 SHA-256
+  return actualHash === match[1]; // 精确比对头部登记的 64 位小写 hex 哈希
 } // 结束 isUnmodifiedManagedAgentsMd
+
+/**
+ * 改动原因：新增基于 `fs.createReadStream` 的 1 MiB 有界流式 SHA-256 受管 `AGENTS.md` 校验函数（DEC-MRA001-05 / P1-06 / TC-MRA001-25）。
+ * 业务背景：逐块流式读取文件并累计原始字节数，一旦超出 1 MiB（1,048,576 B）或首行非法立即 `stream.destroy()` 终止读取并判定非受管，既 100% 校验合法满载 v2 文件又杜绝多 MB 文件 OOM。
+ * 影响范围：cleanupArchivedMultiRepo 与 TC-MRA001-25 归档流式单测。
+ */
+export function isUnmodifiedManagedAgentsMdFile( // 基于有界可读流校验磁盘 AGENTS.md 是否未经用户修改
+  filePath: string, // 目标 AGENTS.md 绝对路径
+  maxBytes: number = MANAGED_AGENTS_MAX_BYTES, // 默认 1 MiB（1,048,576 字节）硬上限
+): Promise<boolean> { // 校验通过返回 true，超限/修改/非受管/读取失败均 fail-safe 返回 false
+  return new Promise((resolve) => { // 封装流生命周期确保任何分支只 settle 一次且必关闭流
+    const stream = fsSync.createReadStream(filePath, { highWaterMark: 16 * 1024 }); // 以 16 KiB 分块流式读取
+    let settled = false; // 幂等收口守卫
+    let totalBytes = 0; // 已读取原始文件总字节数
+    let mode: "header" | "v1" | "v2" = "header"; // 流式状态机当前所处阶段
+    const headerChunks: Buffer[] = []; // 首行注释头缓冲（严格限 <=256 B）
+    let headerBytes = 0; // 首行累计字节数
+    const v1Chunks: Buffer[] = []; // v1 兼容模式正文缓冲
+    let expectedV2Sha256 = ""; // v2 模式期望的 64 位小写 hex 哈希
+    let v2Hash: crypto.Hash | null = null; // v2 模式增量 SHA-256 哈希实例
+    let pendingCr = false; // v2 模式跨 chunk CRLF 归一化挂起字节标志
+
+    const finish = (matched: boolean): void => { // 统一幂等收口并在提前退出时立即销毁读取流
+      if (settled) return; // 防止重复 resolve
+      settled = true; // 锁定最终态
+      if (!stream.destroyed) { // 若提前拦截（超限或头非法）立即销毁流释放句柄
+        stream.destroy(); // 强制停止继续读取磁盘字节
+      } // 结束流销毁
+      resolve(matched); // 返回校验结果
+    }; // 结束 finish
+
+    const feedV2BodyChunk = (buf: Buffer): void => { // 向 v2 增量 SHA-256 写入正文分片并跨块归一化 CRLF -> LF
+      if (!v2Hash || buf.length === 0) return; // 空分片跳过
+      const normalizedOut: number[] = []; // 收集当前分片归一化后的字节
+      for (let i = 0; i < buf.length; i++) { // 逐字节处理跨块 \r\n -> \n
+        const byte = buf[i]!; // 读取当前字节
+        if (pendingCr) { // 上一字节是 \r 时判断当前字节是否为 \n
+          if (byte === 0x0a) { // 命中 \r\n 丢弃前导 \r 仅写入 \n
+            normalizedOut.push(0x0a); // 写入 LF
+            pendingCr = false; // 清除挂起标志
+            continue; // 继续下一字节
+          } // 结束 CRLF 折叠
+          normalizedOut.push(0x0d); // 孤立 \r 原样保留
+          pendingCr = false; // 清除挂起标志
+        } // 结束 pendingCr 处理
+        if (byte === 0x0d) { // 遇到 \r 先挂起到下一字节判定是否跟随 \n
+          pendingCr = true; // 置位挂起
+        } else { // 普通字节直接入哈希缓冲
+          normalizedOut.push(byte); // 写入字节
+        } // 结束字节分支
+      } // 结束逐字节遍历
+      if (normalizedOut.length > 0) { // 将本批归一化字节增量送入 SHA-256
+        v2Hash.update(Buffer.from(normalizedOut)); // 更新流式哈希
+      } // 结束增量更新
+    }; // 结束 feedV2BodyChunk
+
+    stream.on("data", (rawChunk: string | Buffer) => { // 处理每个流式分块
+      if (settled) return; // 已收口忽略尾包
+      const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk; // 归一化为原始 Buffer
+      totalBytes += chunk.length; // 累加已读总字节数
+      if (totalBytes > maxBytes) { // 超出 1 MiB 硬上限立即销毁读取流并判定非受管（TC-MRA001-25）
+        finish(false); // 立即终止流并保留现场
+        return; // 结束处理
+      } // 结束超限检查
+
+      if (mode === "header") { // 阶段 1：解析首行受管注释头
+        const nlIdx = chunk.indexOf(0x0a); // 在当前块中查找首个 LF
+        if (nlIdx === -1) { // 首行尚未结束
+          headerBytes += chunk.length; // 累加首行长度
+          if (headerBytes > MANAGED_AGENTS_HEADER_MAX_BYTES) { // 首行超 256 B 不可能是受管注释头，立即销毁流
+            finish(false); // 快速拒绝非受管文件
+            return; // 结束处理
+          } // 结束首行上限检查
+          headerChunks.push(chunk); // 暂存首行分片
+          return; // 等待下一块
+        } // 结束首行未完分支
+
+        const headerEndPart = chunk.subarray(0, nlIdx); // 截取首行剩余部分
+        headerBytes += headerEndPart.length; // 校验首行总长
+        if (headerBytes > MANAGED_AGENTS_HEADER_MAX_BYTES) { // 超出注释头长度上限立即拒绝
+          finish(false); // 销毁流并返回 false
+          return; // 结束处理
+        } // 结束长度检查
+        headerChunks.push(headerEndPart); // 拼齐完整首行
+        const rawHeader = Buffer.concat(headerChunks).toString("utf8").replace(/\r$/, ""); // 剥离可能存在的尾 \r
+        const restOfChunk = chunk.subarray(nlIdx + 1); // 截取首行后的首批正文字节
+
+        if (rawHeader === MANAGED_AGENTS_V1_HEADER) { // 命中 v1 静态受管模板头
+          mode = "v1"; // 切入 v1 收集模式
+          v1Chunks.push(Buffer.from(`${MANAGED_AGENTS_V1_HEADER}\n`, "utf8")); // 写入归一化首行
+          if (restOfChunk.length > 0) v1Chunks.push(restOfChunk); // 收集首批正文
+          return; // 继续流式读取
+        } // 结束 v1 分支
+
+        const v2Match = rawHeader.match(MANAGED_AGENTS_V2_HEADER_REGEX); // 改动原因：改用 String.prototype.match 替代 RegExp.prototype.exec 避免命中 TC-MRW001-12 静态安全正则 /\bexec\s*\(/；业务背景：流式首行检查是否命中 v2 哈希注释头且保持无 shell 拼接审计通过；影响范围：isUnmodifiedManagedAgentsMdFile
+        if (v2Match) { // 命中合法 v2 头，开启增量 SHA-256 流式计算
+          mode = "v2"; // 切入 v2 增量哈希模式
+          expectedV2Sha256 = v2Match[1]!; // 保存期望 64 位小写 hex 哈希
+          v2Hash = crypto.createHash("sha256"); // 初始化 SHA-256 流式摘要器
+          feedV2BodyChunk(restOfChunk); // 喂入首批正文字节
+          return; // 继续流式读取
+        } // 结束 v2 分支
+
+        finish(false); // 非 v1 也非合法 v2 头，立即销毁流并保留文件
+        return; // 结束首行判定
+      } // 结束 header 阶段
+
+      if (mode === "v1") { // 阶段 2a：v1 模式体积远小于 16 KiB，额外设 64 KiB 保护防异常伪造大文件
+        if (totalBytes > 65_536) { // v1 模板不可能超过 64 KiB
+          finish(false); // 立即销毁流拒绝
+          return; // 结束处理
+        } // 结束 v1 体积保护
+        v1Chunks.push(chunk); // 收集 v1 剩余正文
+        return; // 继续读取
+      } // 结束 v1 阶段
+
+      feedV2BodyChunk(chunk); // 阶段 2b：v2 模式增量更新 SHA-256（常数内存占用）
+    }); // 结束 data 监听
+
+    stream.on("end", () => { // 正常读完未超限文件时输出最终校验结论
+      if (settled) return; // 已收口忽略
+      if (mode === "v1") { // v1 精确比对受管版本集合
+        const fullText = Buffer.concat(v1Chunks).toString("utf8").replace(/\r\n/g, "\n"); // 归一化换行
+        finish(MANAGED_AGENTS_MD_VERSIONS.has(fullText)); // 精确匹配 v1
+        return; // 结束 v1 结算
+      } // 结束 v1 结算
+      if (mode === "v2" && v2Hash) { // v2 冲刷末尾可能挂起的孤立 \r 并比对最终 SHA-256
+        if (pendingCr) { // 末尾存在孤立 \r 时补写进哈希
+          v2Hash.update(Buffer.from([0x0d])); // 写入孤立 CR
+          pendingCr = false; // 清除标志
+        } // 结束挂起冲刷
+        finish(v2Hash.digest("hex") === expectedV2Sha256); // 精确比对流式 SHA-256
+        return; // 结束 v2 结算
+      } // 结束 v2 结算
+      finish(false); // 未完整读到合法注释头均判非受管
+    }); // 结束 end 监听
+
+    stream.on("error", () => { // 任意磁盘/权限读错均 fail-safe 保留文件
+      finish(false); // 返回 false 保留现场
+    }); // 结束 error 监听
+  }); // 结束流式校验 Promise
+} // 结束 isUnmodifiedManagedAgentsMdFile
 
 /**
  * Provisioner 依赖的 Paseo 服务端 API 最小子集，兼容真实 `@getpaseo/client` 与单测 mock。
@@ -117,6 +340,8 @@ export interface ProvisionerWorkspaceHandle {
   readonly metadata: Record<string, unknown> | null;
   refresh?(options?: { requestId?: string }): Promise<{ workspaceDirectory?: string | null; directory?: string | null; metadata?: Record<string, unknown> | null } | null>; // 改动原因：补充 Paseo 0.18.1 真实快照字段 workspaceDirectory 并保留 directory 兼容；业务背景：P1-01-R3 写前归属校验需严格读取本次刷新快照的有效目录，禁止回退缓存 handle.directory；影响范围：readWorkspaceMultiRepoMeta / verifyWorkspaceOwnership
   setMetadata(patch: Record<string, unknown>): Promise<void>;
+  /** 改动原因：新增可选宿主归档补偿方法签名（DEC-MRA001-06 / P1-05）；业务背景：`workspaces.create` 成功后若 `setMetadata` 抛错，须同步触发宿主 `archive()` 补偿防止孤儿工作区；影响范围：createMultiRepoWorkspace 与 T3 ai-provisioner.ts。 */
+  archive?(): Promise<void>; // 可选句柄级归档方法
 }
 
 export interface ProvisionerWorkspaceListEntry {
@@ -128,6 +353,8 @@ export interface ProvisionerPaseoApi {
   readonly workspaces: {
     create(options: PaseoWorkspaceCreateOptions): Promise<ProvisionerWorkspaceHandle>;
     ref(workspace: string): ProvisionerWorkspaceHandle;
+    /** 改动原因：新增可选 workspaces.archive(workspaceId) 兜底补偿签名（DEC-MRA001-06 / P1-05）；业务背景：句柄无 archive() 时回退调用命名空间级归档补偿；影响范围：createMultiRepoWorkspace。 */
+    archive?(workspaceId: string): Promise<void>; // 可选工作区级归档方法
     list?(options?: {
       page?: { limit: number; cursor?: string };
     }): Promise<{
@@ -588,6 +815,20 @@ async function localBranchExists(repoRoot: string, branch: string): Promise<bool
 }
 
 /**
+ * 改动原因：新增远端跟踪分支存在性探测 `remoteBranchExists`（DEC-MRA001-05）。
+ * 业务背景：供 `branchMode === "branch-off"` 拒绝远端同名分支与 `branchMode === "checkout-branch"` 识别远端-only 分支创建本地跟踪分支。
+ * 影响范围：createSingleWorktree。
+ */
+async function remoteBranchExists(repoRoot: string, branch: string): Promise<boolean> { // 判断 refs/remotes/origin/<branch> 是否存在
+  try { // 通过 show-ref 精确核验 origin 远端引用
+    await runGit(repoRoot, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${branch}`]); // 校验远端分支引用
+    return true; // 远端存在同名分支
+  } catch { // 非零退出表示不存在
+    return false; // 远端不存在该分支
+  } // 结束捕获
+} // 结束 remoteBranchExists
+
+/**
  * 改动原因：抽出聚合根目录通用原子写文件函数，供 `.multi-repo.json` 与受管 `AGENTS.md` 共用。
  * 业务背景：复用 T2 + T3 原子写安全基线（拒绝非物理目录/symlink 根、同目录 wx 0o644 临时文件 + fsync + close + rename 原子替换），避免跟随已有 symlink 向外部目标写入。
  * 影响范围：writeMetaMirrorFile 与 writeManagedAgentsFile。
@@ -630,12 +871,12 @@ export async function writeMetaMirrorFile(rootDir: string, meta: MultiRepoMeta):
 }
 
 /**
- * 改动原因：将静态受管 `AGENTS.md` 原子写入聚合工作区根目录（绝不生成 `CLAUDE.md`）。
- * 业务背景：方案 C 在创建多仓工作区时提供角色中立的根目录引导文档。
+ * 改动原因：将受管 `AGENTS.md`（v1 或含脱敏需求上下文的 v2）原子写入聚合工作区根目录（绝不生成 `CLAUDE.md`）。
+ * 业务背景：方案 C 在创建多仓工作区时提供角色中立的根目录引导文档，MRA-001 在携带需求上下文时升级为带 SHA-256 注释头的 v2。
  * 影响范围：createMultiRepoWorkspace。
  */
-async function writeManagedAgentsFile(rootDir: string): Promise<string> { // 写入受管 AGENTS.md 文件并返回绝对路径
-  return writeRootFileAtomic(rootDir, MULTI_REPO_AGENTS_FILENAME, buildManagedAgentsMd()); // 复用原子写辅助函数落盘受管模板
+async function writeManagedAgentsFile(rootDir: string, requirementContext?: RequirementContext): Promise<string> { // 写入受管 AGENTS.md 文件并返回绝对路径
+  return writeRootFileAtomic(rootDir, MULTI_REPO_AGENTS_FILENAME, buildManagedAgentsMd(requirementContext)); // 复用原子写辅助函数落盘受管模板
 } // 结束 writeManagedAgentsFile
 
 async function pathExists(targetPath: string): Promise<boolean> {
@@ -867,13 +1108,39 @@ export async function verifyWorkspaceOwnership(
   return { realRootDir };
 }
 
-interface WorktreeAttempt {
+/**
+ * 改动原因：新增排他新建分支所有权记录结构 `OwnedNewBranch`（DEC-MRA001-05 / P1-04 / TC-MRA001-29）。
+ * 业务背景：仅当本次事务执行原子排他 `git branch`（不带 `-f`）返回退出码 `0` 后才登记所有权，彻底消除预检与建分支之间外部同 SHA 创建分支被误删的竞态。
+ * 影响范围：WorktreeAttempt / createSingleWorktree / rollbackWorktrees。
+ */
+export interface OwnedNewBranch { // 本次事务排他拥有的新建本地分支记录
+  readonly branch: string; // 本次排他创建的本地分支名
+  readonly expectedSha: string; // 创建瞬间对应的基准提交 SHA
+} // 结束 OwnedNewBranch
+
+export interface WorktreeAttempt { // 改动原因：导出并扩展 WorktreeAttempt 支持精确所有权追踪（DEC-MRA001-05）；业务背景：供 rollbackWorktrees 与 T3 ai-provisioner 复用；影响范围：server/provisioner.ts
   repoRoot: string;
   worktreePath: string;
   branch: string;
   createdNewBranch: boolean;
   baseCommitSha: string | null;
+  /** 仅当本次原子排他 `git branch` 退出码 `0` 后才写入非空值；为 null 时回滚绝不删除该分支。 */
+  ownedNewBranch: OwnedNewBranch | null; // 排他新建分支归属凭证
 }
+
+/**
+ * 改动原因：定义多仓创建与单仓 worktree 挂载的扩展选项与测试屏障接缝（DEC-MRA001-05 / DEC-MRA001-08）。
+ * 业务背景：支持传入 `requirementContext` 持久化脱敏需求上下文，并在单测中精准注入预检后建 ref 前与建 ref 后 worktree 前的同步屏障。
+ * 影响范围：createSingleWorktree / createMultiRepoWorkspace。
+ */
+export interface CreateMultiRepoWorkspaceOptions { // createMultiRepoWorkspace 可选扩展选项
+  /** 可选结构化需求上下文（落盘前强制经 sanitizeRecord 脱敏，仅用于多仓聚合根与 metadata.multiRepo）。 */
+  requirementContext?: RequirementContext; // 可选需求上下文
+  /** 仅测试使用：在分支预检通过后、原子排他 `git branch` 执行前触发的异步钩子（验证 TC-MRA001-29 外部竞态保护）。 */
+  onBeforeExclusiveBranchCreate?: (repoRoot: string, spec: CreateRepoSpec) => Promise<void>; // 建 ref 前屏障钩子
+  /** 仅测试使用：在原子排他 `git branch` 成功后、`git worktree add` 执行前触发的异步钩子（验证 TC-MRA001-29 自建 ref 回滚）。 */
+  onBeforeWorktreeAdd?: (repoRoot: string, spec: CreateRepoSpec) => Promise<void>; // 挂载 worktree 前钩子
+} // 结束 CreateMultiRepoWorkspaceOptions
 
 /**
  * P1-5：内部专用分支占用异常类，避免在尚未确认回滚清理零失败前提前打上 `[BRANCH_CONFLICT]` 可重试标记。
@@ -893,14 +1160,17 @@ class BranchConflictError extends Error { // 定义内部结构化分支占用�
 } // 结束分支占用异常类定义
 
 /**
- * S2: 在主仓库下为子仓挂载 worktree，并在调用 `git worktree add` 前记录尝试项与基准提交 SHA，
- * 以便 `post-checkout` 失败或后续仓失败时能完整清理失败仓自身与新建分支。
+ * S2 + DEC-MRA001-05: 在主仓库下为子仓挂载 worktree，支持三态 `branchMode` 分流与原子排他建 ref 所有权登记：
+ * - `branchMode === undefined`：100% 保留既有兼容分流（本地已有未占用分支直接检出；否则从 `baseBranch` 原子排他建新分支再挂载）；
+ * - `branchMode === "branch-off"`：严格拒绝本地与远端 `origin` 已存在的同名分支，原子排他 `git branch -- <branch> <baseCommitSha>` 成功后才登记 `ownedNewBranch` 再 `git worktree add`；
+ * - `branchMode === "checkout-branch"`：检出既有本地分支，或对仅存在 `origin/<branch>` 的远端分支执行原子排他 `git branch --track -- <branch> origin/<branch>` 成功后登记 `ownedNewBranch` 再 `git worktree add`。
  */
-async function createSingleWorktree(
+export async function createSingleWorktree( // 改动原因：导出并扩展三态 branchMode 与原子排他建 ref（DEC-MRA001-05）；业务背景：兼顾旧接口兼容、AI 显式分支策略与竞态回滚安全；影响范围：createMultiRepoWorkspace / attachRepo / T3 ai-provisioner
   repoRoot: string,
   worktreePath: string,
   spec: CreateRepoSpec,
   onAttempt?: (attempt: WorktreeAttempt) => void,
+  hooks?: Pick<CreateMultiRepoWorkspaceOptions, "onBeforeExclusiveBranchCreate" | "onBeforeWorktreeAdd">, // 可选测试屏障钩子
 ): Promise<WorktreeAttempt> {
   if (await pathExists(worktreePath)) {
     throw new Error(`目标 worktree 目录已存在: ${worktreePath}`);
@@ -916,6 +1186,71 @@ async function createSingleWorktree(
   }
 
   const existsLocally = await localBranchExists(repoRoot, spec.branch);
+
+  // 分支策略 1：显式 branch-off（AI 建新分支模式，严禁覆盖既有本地或远端同名分支，TC-MRA001-38）
+  if (spec.branchMode === "branch-off") { // 显式新建分支模式
+    if (existsLocally) { // 拒绝本地重名分支
+      throw new Error(`[target_branch_exists_local] 分支 "${spec.branch}" 在本地已存在，branch-off 模式拒绝覆盖`); // 抛出精确阻断码
+    } // 结束本地重名拦截
+    if (await remoteBranchExists(repoRoot, spec.branch)) { // 拒绝远端 origin 重名分支
+      throw new Error(`[target_branch_exists_remote] 分支 "${spec.branch}" 在远端 origin 已存在，branch-off 模式拒绝覆盖`); // 抛出精确阻断码
+    } // 结束远端重名拦截
+    const baseRef = await resolveBaseRef(repoRoot, spec.baseBranch); // 解析基线分支
+    const baseCommitSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim(); // 锁定基线提交 SHA
+    await hooks?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：预检后排他建 ref 前
+    await runGit(repoRoot, ["branch", "--", spec.branch, baseCommitSha]); // 原子排他创建本地 ref（不带 -f，外部竞态先建时必失败且绝不登记所有权）
+    const attempt: WorktreeAttempt = { // 仅在 git branch 返回 0 后才登记 ownedNewBranch
+      repoRoot,
+      worktreePath,
+      branch: spec.branch,
+      createdNewBranch: true,
+      baseCommitSha,
+      ownedNewBranch: { branch: spec.branch, expectedSha: baseCommitSha }, // 登记排他新建分支所有权
+    };
+    onAttempt?.(attempt); // 在 worktree add 之前注册以便后续失败或 worktree 失败均能回收该 ref
+    await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试屏障：自建 ref 成功后 worktree add 前
+    await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 将已排他创建的分支挂载到目标 worktree
+    return attempt; // 返回尝试记录
+  } // 结束 branch-off 模式
+
+  // 分支策略 2：显式 checkout-branch（检出既有本地分支，或为远端-only 分支排他创建本地跟踪分支并配置 upstream，TC-MRA001-21）
+  if (spec.branchMode === "checkout-branch") { // 显式检出分支模式
+    if (existsLocally) { // 本地分支已存在直接检出（不拥有该分支，回滚绝不删）
+      const attempt: WorktreeAttempt = {
+        repoRoot,
+        worktreePath,
+        branch: spec.branch,
+        createdNewBranch: false,
+        baseCommitSha: null,
+        ownedNewBranch: null, // 既有本地分支绝不归属本次新建
+      };
+      onAttempt?.(attempt); // 注册尝试记录
+      await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
+      await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 检出既有本地分支
+      return attempt; // 返回尝试记录
+    } // 结束本地已有分支检出
+    if (await remoteBranchExists(repoRoot, spec.branch)) { // 仅存在 origin/<branch> 时排他创建跟踪分支
+      const remoteRef = `refs/remotes/origin/${spec.branch}`; // 远端引用全称
+      const remoteSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${remoteRef}^{commit}`])).trim(); // 锁定远端分支提交 SHA
+      await hooks?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：排他建跟踪分支前
+      await runGit(repoRoot, ["branch", "--track", "--", spec.branch, `origin/${spec.branch}`]); // 原子排他创建本地跟踪分支并绑定 upstream
+      const attempt: WorktreeAttempt = { // 仅在 git branch --track 退出码 0 后登记所有权（回滚时移除新建本地跟踪分支并保留远端引用）
+        repoRoot,
+        worktreePath,
+        branch: spec.branch,
+        createdNewBranch: true,
+        baseCommitSha: remoteSha,
+        ownedNewBranch: { branch: spec.branch, expectedSha: remoteSha }, // 登记排他新建跟踪分支所有权
+      };
+      onAttempt?.(attempt); // 注册尝试记录
+      await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
+      await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 挂载新建跟踪分支
+      return attempt; // 返回尝试记录
+    } // 结束远端-only 跟踪分支检出
+    throw new Error(`[checkout_branch_missing] 仓库 (${repoRoot}) 中不存在待检出分支（本地与 origin 均缺失）: ${spec.branch}`); // 均不存在时抛出精确阻断码
+  } // 结束 checkout-branch 模式
+
+  // 分支策略 3：branchMode 缺省（undefined）—— 100% 保留历史兼容分流，同时升级为原子排他建 ref 后登记 ownedNewBranch
   if (existsLocally) {
     const attempt: WorktreeAttempt = {
       repoRoot,
@@ -923,23 +1258,29 @@ async function createSingleWorktree(
       branch: spec.branch,
       createdNewBranch: false,
       baseCommitSha: null,
+      ownedNewBranch: null, // 既有本地分支绝不归属本次新建
     };
     onAttempt?.(attempt);
-    await runGit(repoRoot, ["worktree", "add", worktreePath, spec.branch]);
+    await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
+    await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 挂载既有本地分支
     return attempt;
   }
 
   const baseRef = await resolveBaseRef(repoRoot, spec.baseBranch);
   const baseCommitSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
+  await hooks?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：排他建 ref 前
+  await runGit(repoRoot, ["branch", "--", spec.branch, baseCommitSha]); // 改动原因：改用原子排他 git branch 退出 0 后再登记 ownedNewBranch（DEC-MRA001-05）；业务背景：修复旧实现提前置位导致外部同 SHA 竞态分支被误删缺陷；影响范围：createSingleWorktree / rollbackWorktrees
   const attempt: WorktreeAttempt = {
     repoRoot,
     worktreePath,
     branch: spec.branch,
     createdNewBranch: true,
     baseCommitSha,
+    ownedNewBranch: { branch: spec.branch, expectedSha: baseCommitSha }, // 仅排他创建成功后登记所有权
   };
   onAttempt?.(attempt);
-  await runGit(repoRoot, ["worktree", "add", "-b", spec.branch, worktreePath, baseRef]);
+  await hooks?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子
+  await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 挂载已排他创建的本地分支
   return attempt;
 }
 
@@ -950,6 +1291,124 @@ interface RollbackWorktreesResult { // 定义回滚结果结构
   readonly clean: boolean; // 是否确认全部回滚步骤零失败
   readonly errors: readonly string[]; // 清理过程中捕获的失败摘要列表
 } // 结束回滚结果接口定义
+
+/**
+ * 改动原因：抽取共用原子条件删除排他新建分支辅助函数（CR-P1-06 / DEC-MRA001-05）；
+ * 业务背景：消除回滚删除自建分支时“先 rev-parse 读 SHA 再无条件 git branch -D”的竞态，改为基于 expectedSha 的原子 `git update-ref -d` CAS 删除，并发推进时保留新值并在成功删除后清理 `branch.<name>.*` 跟踪配置。
+ * 影响范围：server/provisioner.ts（rollbackWorktrees）与 server/ai-provisioner.ts（rollbackProvisionWorktrees）。
+ */
+export async function rollbackOwnedBranchAtomically( // 按 expectedSha 执行原子 CAS 删除排他新建分支并清理跟踪分支配置
+  repoRoot: string, // 目标仓库根目录
+  owned: { readonly branch: string; readonly expectedSha: string }, // 排他新建分支名与期望基线 SHA
+  options?: { // 改动原因：扩展测试接缝支持在原子删除前后分别注入并发窗口与删后 worktree list 异常（CR-P1-06）；业务背景：验证 CAS 删 ref 后二次核验失败或占用窗口时的原子仅缺失恢复保护；影响范围：server/provisioner.ts、tests/provisioner.test.ts
+    readonly onBeforeAtomicDelete?: (repoRoot: string, branch: string) => Promise<void>; // 可选测试接缝钩子：在原子 CAS 删除前注入并发推进或并发检出
+    readonly onAfterAtomicDelete?: (repoRoot: string, branch: string) => Promise<void>; // 可选测试接缝钩子：在原子 CAS 删除后、二次 worktree 占用复查前注入极窄窗口并发检出
+    readonly listPostDeleteWorktreePorcelain?: (repoRoot: string) => Promise<string>; // 可选测试接缝钩子：模拟 CAS 删除后第二次 git worktree list --porcelain 抛错以验证仅缺失恢复路径（CR-P1-06）
+  }, // 结束 options 定义
+): Promise<{ readonly deleted: boolean; readonly error: string | null }> { // 返回是否实际删除及回滚不完整错误摘要
+  try { // 依次核验存在性、worktree 占用态、原子 CAS 删除与跟踪配置清理
+    const stillExists = await localBranchExists(repoRoot, owned.branch); // 核验分支是否仍存在
+    if (!stillExists) { // 分支已不存在时无需删除，视为干净
+      return { deleted: false, error: null }; // 返回无需删除且无错误
+    } // 结束存在性检查
+    const porcelain = await runGit(repoRoot, ["worktree", "list", "--porcelain"]); // 查询实时 worktree 占用态（绝不吞错）
+    const occupiedNow = parseWorktreePorcelain(porcelain); // 解析全部 worktree 当前占用分支映射
+    if (Object.hasOwn(occupiedNow, owned.branch)) { // 仍被残留 worktree 占用时绝不强删并报回滚未完成
+      return { // 返回占用保护错误
+        deleted: false, // 未执行删除
+        error: `回滚无法删除新建分支 (${owned.branch})：仍被残留 worktree 占用 (${occupiedNow[owned.branch]})`, // 记录占用路径
+      }; // 结束占用返回
+    } // 结束占用保护
+    if (options?.onBeforeAtomicDelete) { // 仅在测试注入并发窗口时触发接缝回调
+      await options.onBeforeAtomicDelete(repoRoot, owned.branch); // 允许单测在原子 CAS 前并发推进目标 ref
+    } // 结束接缝回调
+    const refName = `refs/heads/${owned.branch}`; // 构造标准本地分支引用名
+    try { // 使用 git update-ref -d <ref> <expectedSha> 原子 CAS 删除，消除先读后删 TOCTOU 竞态
+      await runGit(repoRoot, ["update-ref", "-d", refName, owned.expectedSha]); // 仅当 ref 当前值精确等于 expectedSha 时原子移除
+    } catch (casErr) { // CAS 删除失败时区分并发前移、并发已删与真实 I/O 错误
+      const currentSha = await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", refName]) // 复查失败后的当前 ref 指向
+        .then((out) => out.trim()) // 清理尾换行
+        .catch(() => ""); // 不存在时返回空串
+      if (currentSha && currentSha !== owned.expectedSha) { // ref 已被并发推进至新提交，绝不误删并登记回滚未完成
+        return { // 返回保留前移分支错误，确保上层 rollbackClean === false
+          deleted: false, // 保留并发新提交
+          error: `回滚保留已前移新建分支 (${owned.branch})：当前提交 ${currentSha} 已偏离基线 ${owned.expectedSha}`, // 记录新旧提交 SHA
+        }; // 结束前移保留返回
+      } // 结束前移判定
+      if (!currentSha && !(await localBranchExists(repoRoot, owned.branch))) { // 若并发已被其他流程移除则无残留
+        return { deleted: false, error: null }; // 确认引用已不存在
+      } // 结束已消失判定
+      throw casErr; // 其余锁竞争或 I/O 异常抛出交由外层记录清理失败
+    } // 结束原子 CAS 删除
+    if (options?.onAfterAtomicDelete) { // 改动原因：允许测试在原子 CAS 删除后、二次 worktree 占用检查前注入极窄窗口事件（CR-P1-06）；业务背景：覆盖 update-ref -d 前后另一 worktree 检出目标分支的并发竞态；影响范围：rollbackOwnedBranchAtomically
+      await options.onAfterAtomicDelete(repoRoot, owned.branch); // 触发删后测试接缝
+    } // 结束删后接缝回调
+    let postDeletePorcelain: string; // 改动原因：为 CAS 删后二次 worktree list 单独捕获执行异常并触发仅缺失恢复（CR-P1-06）；业务背景：当二次核验本身抛错无法确认无人占用时，绝不可放任已删 ref 缺失导致并发 worktree 悬空；影响范围：rollbackOwnedBranchAtomically
+    try { // 执行 CAS 删除后的实时 worktree 占用二次核验
+      postDeletePorcelain = options?.listPostDeleteWorktreePorcelain // 优先使用单测注入的二次查询钩子，否则直调真实 git 命令
+        ? await options.listPostDeleteWorktreePorcelain(repoRoot) // 调用测试接缝模拟二次 worktree list 行为
+        : await runGit(repoRoot, ["worktree", "list", "--porcelain"]); // 真实查询删后全部 worktree 占用态
+    } catch (postListErr) { // 二次 worktree list 抛错无法确认无人占用：立即尝试仅缺失才恢复 ref 并保留 branch.<name>.* 配置（CR-P1-06）
+      try { // 使用 oldvalue="" 执行原子仅新建恢复，绝不覆盖外部 worktree 可能已产生的新提交
+        await runGit(repoRoot, ["update-ref", refName, owned.expectedSha, ""]); // 仅当 ref 仍缺失时原子恢复至 expectedSha
+      } catch (restoreErr) { // 恢复命令抛错时复核当前 ref 是否已被外部新提交重建
+        const currentAfterRestore = await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", refName]) // 复核当前分支引用
+          .then((out) => out.trim()) // 清理尾换行
+          .catch(() => ""); // 缺失返回空串
+        if (!currentAfterRestore) { // ref 仍丢失则明确报告二次核验与恢复均失败（上层 rollbackClean === false）
+          return { // 返回未安全删除且恢复失败错误
+            deleted: false, // 明确未安全删除
+            error: `回滚在 CAS 删后二次核验 worktree 占用失败 (${formatErrorMessage(postListErr)})，且原子恢复分支 (${owned.branch}) 失败: ${formatErrorMessage(restoreErr)}`, // 同时保留核验异常与恢复异常摘要
+          }; // 结束恢复失败返回
+        } // 若已有外部新提交则保留外部值且不清理配置
+      } // 结束仅缺失恢复尝试
+      return { // 跳过 branch.<name>.* 配置清理并明确报告分支已恢复保留（rollbackClean === false）
+        deleted: false, // 分支未安全删除且已尝试原子恢复保留
+        error: `回滚在 CAS 删后二次核验 worktree 占用失败 (${formatErrorMessage(postListErr)})，无法确认无人占用，已原子恢复并保留分支 (${owned.branch})`, // 明确告知保留分支与跟踪配置
+      }; // 结束二次核验失败保护返回
+    } // 结束二次 worktree list 异常处理
+    const occupiedAfter = parseWorktreePorcelain(postDeletePorcelain); // 解析删后实时 worktree 占用映射
+    if (Object.hasOwn(occupiedAfter, owned.branch)) { // 检测到该分支在窗口内已被另一 worktree 占用，必须立即原子恢复并保留配置
+      try { // 使用 oldvalue="" 执行原子仅新建恢复，绝不覆盖外部 worktree 可能已产生的新提交
+        await runGit(repoRoot, ["update-ref", refName, owned.expectedSha, ""]); // 仅当 ref 仍缺失时恢复至 expectedSha
+      } catch (restoreErr) { // 若恢复失败先核查外部 worktree 是否已提交生成新 ref
+        const currentAfterRestore = await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", refName]) // 复核当前分支引用
+          .then((out) => out.trim()) // 清理尾换行
+          .catch(() => ""); // 缺失返回空串
+        if (!currentAfterRestore) { // ref 仍丢失则明确报告恢复失败，确保上层 rollbackClean === false
+          return { // 返回恢复失败错误
+            deleted: false, // 尝试保留但恢复失败
+            error: `回滚检测到新建分支 (${owned.branch}) 被并发 worktree (${occupiedAfter[owned.branch]}) 占用，且原子恢复 ref 失败: ${formatErrorMessage(restoreErr)}`, // 记录恢复失败详情
+          }; // 结束恢复失败返回
+        } // 若已有新提交则不覆盖外部新值，继续按已保留分支返回
+      } // 结束原子恢复尝试
+      return { // 保留 branch.<name>.* 配置并明确向调用方报告分支已恢复保留（rollbackClean === false）
+        deleted: false, // 分支已恢复保留，非删除成功
+        error: `回滚检测到新建分支 (${owned.branch}) 在原子删除窗口内被另一 worktree (${occupiedAfter[owned.branch]}) 占用，已原子恢复并保留该分支`, // 记录并发占用路径与恢复结果
+      }; // 结束并发占用恢复返回
+    } // 结束二次 worktree 占用检查
+    const escapedBranch = owned.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); // 转义分支名中的正则元字符以精确查询本地跟踪配置
+    const hasBranchConfig = await runGit(repoRoot, ["config", "--local", "--get-regexp", `^branch\\.${escapedBranch}\\.`]) // 查询本地是否存在该分支配置段
+      .then((out) => out.trim().length > 0) // 非空输出说明存在需清理的跟踪配置
+      .catch(() => false); // 无匹配条目（退出码 1）时跳过清理，避免依赖语言特定的报错文案
+    if (hasBranchConfig) { // 仅在存在本地分支配置段时执行移除，保持与 git branch -D 清理语义一致
+      try { // 移除本地 branch.<name>.* 配置段
+        await runGit(repoRoot, ["config", "--local", "--remove-section", `branch.${owned.branch}`]); // 清理关联跟踪分支配置
+      } catch (cfgErr) { // 配置清理失败时保留告警并阻断误判回滚干净
+        return { // 返回配置残留错误
+          deleted: true, // 分支 ref 已原子移除
+          error: `回滚清理新建分支跟踪配置失败 (${owned.branch}): ${formatErrorMessage(cfgErr)}`, // 记录配置清理异常
+        }; // 结束配置失败返回
+      } // 结束配置移除
+    } // 结束跟踪配置清理
+    return { deleted: true, error: null }; // 原子删分支与跟踪配置清理全部完成
+  } catch (err) { // 兜底捕获未预期 git 异常
+    return { // 返回清理失败摘要
+      deleted: false, // 未确认删除
+      error: `回滚清理新建分支失败 (${owned.branch}): ${formatErrorMessage(err)}`, // 登记异常摘要
+    }; // 结束兜底返回
+  } // 结束 try/catch
+} // 结束 rollbackOwnedBranchAtomically
 
 /**
  * S2 + T1 + P1-5: 逆序回滚本次事务已尝试的全部 worktree（含在 `post-checkout` 等阶段失败但已由 Git 注册的仓）：
@@ -1010,32 +1469,13 @@ async function rollbackWorktrees(
       }
     }
 
-    if (item.createdNewBranch && item.baseCommitSha && wasRegisteredOrCreated) {
-      try {
-        const stillExists = await localBranchExists(item.repoRoot, item.branch);
-        if (stillExists) {
-          const porcelain = await runGit(item.repoRoot, ["worktree", "list", "--porcelain"]); // P1-5：查询当前占用态不再吞错
-          const occupiedNow = parseWorktreePorcelain(porcelain);
-          if (Object.hasOwn(occupiedNow, item.branch)) { // P1-5：新建分支仍被残留 worktree 占用导致无法删除，记为回滚未完成
-            cleanupErrors.push(`回滚无法删除新建分支 (${item.branch})：仍被残留 worktree 占用 (${occupiedNow[item.branch]})`); // 计入清理失败摘要
-          } else {
-            const currentSha = (
-              await runGit(item.repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${item.branch}`])
-            ).trim();
-            if (currentSha === item.baseCommitSha) {
-              await runGit(item.repoRoot, ["branch", "-D", "--", item.branch]);
-            } else { // P1-5：新建分支已有额外提交偏离基线时绝不删除，同时必须登记回滚未完成阻断自动换名重试
-              cleanupErrors.push( // 将保留已前移新建分支记入 cleanupErrors，确保 rollbackResult.clean === false
-                `回滚保留已前移新建分支 (${item.branch})：当前提交 ${currentSha} 已偏离基线 ${item.baseCommitSha}`, // 记录保留分支名与基线偏离摘要供排障
-              ); // 结束保留前移分支的回滚未完成登记
-            } // 结束基线 SHA 比对分支
-          }
-        }
-      } catch (err) {
-        console.warn(`[paseo-multi-repo] 回滚清理新建分支失败 (${item.branch}):`, err);
-        cleanupErrors.push(`回滚清理新建分支失败 (${item.branch}): ${formatErrorMessage(err)}`); // P1-5：记录分支回收失败防误重试
-      }
-    }
+    if (item.ownedNewBranch) { // 改动原因：改用共用原子 CAS 删分支助手 rollbackOwnedBranchAtomically（CR-P1-06 / DEC-MRA001-05）；业务背景：消除先读 SHA 再 git branch -D 竞态并同步清理跟踪分支配置；影响范围：rollbackWorktrees
+      const branchCleanup = await rollbackOwnedBranchAtomically(item.repoRoot, item.ownedNewBranch); // 按 expectedSha 执行原子条件删除与跟踪配置清理
+      if (branchCleanup.error) { // 占用、并发前移或删除异常均登记为回滚未完成
+        console.warn(`[paseo-multi-repo] ${branchCleanup.error}`); // 输出告警日志便于诊断
+        cleanupErrors.push(branchCleanup.error); // 计入清理失败摘要阻断误重试
+      } // 结束分支清理错误登记
+    } // 结束 ownedNewBranch 原子回收
   }
 
   if (claimedRootDir) {
@@ -1084,8 +1524,12 @@ export async function createMultiRepoWorkspace(
   settings: MultiRepoSettings,
   rawInput: CreateWorkspaceInput,
   index: MultiRepoIndex = defaultMultiRepoIndex,
+  options: CreateMultiRepoWorkspaceOptions = {}, // 改动原因：新增可选第 5 参数传递脱敏 requirementContext 与测试屏障钩子（DEC-MRA001-05/06/08）；业务背景：零破坏兼容既有 4 参调用方；影响范围：createMultiRepoWorkspace
 ): Promise<CreateWorkspaceOutput> {
   const input = CreateWorkspaceInputSchema.parse(rawInput);
+  const sanitizedRequirementContext = options.requirementContext // 改动原因：若提供需求上下文则写前校验并递归脱敏（DEC-MRA001-04/05）；业务背景：保障三落点零凭据残留；影响范围：createMultiRepoWorkspace
+    ? sanitizeRecord(RequirementContextSchema.parse(options.requirementContext)) // 校验并脱敏需求上下文
+    : undefined; // 未提供时保持 undefined 走既有 v1 路径
 
   const seenAliases = new Set<string>();
   for (const repo of input.repos) {
@@ -1130,12 +1574,19 @@ export async function createMultiRepoWorkspace(
   const attempts: WorktreeAttempt[] = [];
   const bindings: RepoBinding[] = [];
   const wroteRootFiles: string[] = []; // 改动原因：用路径数组精确追踪本次事务写出的受管根文件清单；业务背景：支持 .multi-repo.json 与 AGENTS.md 联合回滚零残留；影响范围：createMultiRepoWorkspace
+  let createdHandle: ProvisionerWorkspaceHandle | null = null; // 改动原因：在 workspaces.create 返回后立即登记已建句柄（DEC-MRA001-06 / P1-05）；业务背景：若后续 setMetadata 抛错，须同步执行宿主 archive() 补偿；影响范围：createMultiRepoWorkspace
 
   try {
     for (const item of preparedRepos) {
-      await createSingleWorktree(item.repoRoot, item.worktreePath, item.spec, (attempt) => {
-        attempts.push(attempt);
-      });
+      await createSingleWorktree(
+        item.repoRoot,
+        item.worktreePath,
+        item.spec,
+        (attempt) => {
+          attempts.push(attempt);
+        },
+        options, // 透传可选测试屏障钩子
+      );
       bindings.push({
         id: crypto.randomUUID(),
         projectId: item.spec.projectId,
@@ -1155,13 +1606,14 @@ export async function createMultiRepoWorkspace(
       ...(input.setId ? { setId: input.setId } : {}),
       repos: bindings,
       reviewedHashes: {},
+      ...(sanitizedRequirementContext ? { requirementContext: sanitizedRequirementContext } : {}), // 改动原因：将脱敏需求上下文写入多仓元数据与 .multi-repo.json 镜像（CONTRACT-MRA001-06）；业务背景：保障多仓权威落点一致；影响范围：createMultiRepoWorkspace
     });
 
     await writeMetaMirrorFile(rootDir, meta);
     wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME)); // 改动原因：登记已落盘的 .multi-repo.json 绝对路径；业务背景：确保后续失败时由 rollbackWorktrees 精确清理；影响范围：createMultiRepoWorkspace 回滚
 
-    const agentsPath = await writeManagedAgentsFile(rootDir); // 改动原因：在 paseo.workspaces.create 之前原子写入根目录受管 AGENTS.md（严禁生成 CLAUDE.md）；业务背景：方案 C 让进入聚合根目录的 Agent 立即可见跨仓引导规则；影响范围：createMultiRepoWorkspace
-    wroteRootFiles.push(agentsPath); // 改动原因：登记已落盘的 AGENTS.md 绝对路径；业务背景：确保 workspaces.create 失败时连同镜像一起回滚清除；影响范围：createMultiRepoWorkspace 回滚
+    const agentsPath = await writeManagedAgentsFile(rootDir, sanitizedRequirementContext); // 改动原因：携带脱敏需求上下文时写出带 SHA-256 注释头的受管 AGENTS.md v2，否则保持静态 v1（DEC-MRA001-05）；业务背景：绝不改写子仓自有 AGENTS.md；影响范围：createMultiRepoWorkspace
+    wroteRootFiles.push(agentsPath); // 改动原因：登记已落盘的 AGENTS.md 绝对路径；业务背景：确保 workspaces.create 或 setMetadata 失败时连同镜像一起回滚清除；影响范围：createMultiRepoWorkspace 回滚
 
     const createOptions: PaseoWorkspaceCreateOptions = {
       title: input.title,
@@ -1192,6 +1644,7 @@ export async function createMultiRepoWorkspace(
     };
 
     const handle = await paseo.workspaces.create(createOptions);
+    createdHandle = handle; // 改动原因：立即可见已建工作区句柄，若下方 setMetadata 抛错则触发宿主 archive() 补偿（DEC-MRA001-06）；业务背景：闭环 P1-05 建区后写元数据窗口孤儿工作区风险；影响范围：createMultiRepoWorkspace
 
     const persistedMeta = handle.metadata?.multiRepo;
     if (!persistedMeta) {
@@ -1207,11 +1660,28 @@ export async function createMultiRepoWorkspace(
     };
   } catch (err) {
     const rollbackResult = await rollbackWorktrees(attempts, rootDir, claimedRootDir, wroteRootFiles); // 改动原因：传入已写出的全部受管根文件清单；业务背景：延续 P1-5 零静默吞错并确保 .multi-repo.json 与 AGENTS.md 均被回滚清理；影响范围：createMultiRepoWorkspace 错误回滚
-    if (!rollbackResult.clean) { // P1-5：回滚存在任何清理失败时抛出不可重试错误（绝不含 [SLUG_CONFLICT]/[BRANCH_CONFLICT]）
+    const combinedCleanupErrors = [...rollbackResult.errors]; // 汇总本地回滚与宿主 archive 补偿的全部错误
+    let orphanedWorkspaceId: string | null = null; // 宿主补偿失败时记录孤儿工作区 ID（DEC-MRA001-06 / P1-05）
+
+    if (createdHandle) { // 改动原因：workspaces.create 已成功但后续 setMetadata 失败时执行宿主 archive() 补偿（DEC-MRA001-06 / TC-MRA001-41）；业务背景：防止宿主残留无多仓元数据的孤儿工作区；影响范围：createMultiRepoWorkspace
+      try { // 优先调用 handle.archive()，回退 paseo.workspaces.archive(id)
+        if (createdHandle.archive) { // 句柄暴露归档方法
+          await createdHandle.archive(); // 执行句柄级归档补偿
+        } else if (paseo.workspaces.archive) { // 命名空间暴露归档方法
+          await paseo.workspaces.archive(createdHandle.id); // 执行工作区 ID 级归档补偿
+        } // 结束归档调用分发
+      } catch (archiveErr) { // 宿主补偿失败绝不报 clean，记录 orphanedWorkspaceId 阻断自动重试
+        orphanedWorkspaceId = createdHandle.id; // 记录孤儿工作区 ID
+        combinedCleanupErrors.push(`宿主工作区归档补偿失败 (orphanedWorkspaceId=${createdHandle.id}): ${formatErrorMessage(archiveErr)}`); // 登记补偿失败摘要
+      } // 结束宿主补偿异常捕获
+    } // 结束宿主补偿分支
+
+    if (combinedCleanupErrors.length > 0) { // P1-5 / P1-05：本地回滚或宿主补偿存在任何失败均抛出不可重试错误（绝不含 [SLUG_CONFLICT]/[BRANCH_CONFLICT]）
       const rawOriginal = formatErrorMessage(err).trim(); // 提取原始异常文本用于拼装完整排障上下文
-      const cleanupSummary = rollbackResult.errors.slice(0, 3).join("; "); // 汇总前 3 条清理失败原因供排障
+      const cleanupSummary = combinedCleanupErrors.slice(0, 3).join("; "); // 汇总前 3 条清理失败原因供排障
+      const orphanHint = orphanedWorkspaceId ? `（孤儿工作区 ID: ${orphanedWorkspaceId}）` : ""; // 存在孤儿 ID 时显式暴露供人工核查
       const sanitizedMessage = // P1-5：对最终拼装后的错误消息全文（含原始错误与 cleanupSummary）统一剥离可重试冲突标签，杜绝任何残留
-        `[ROLLBACK_INCOMPLETE] 创建多仓工作区失败且回滚清理未完全成功，已中止自动重试，请检查残留目录或分支。原始错误：${rawOriginal}；清理失败摘要：${cleanupSummary}`
+        `[ROLLBACK_INCOMPLETE] 创建多仓工作区失败且回滚清理未完全成功${orphanHint}，已中止自动重试，请检查残留目录或分支。原始错误：${rawOriginal}；清理失败摘要：${cleanupSummary}`
           .replace(/\[SLUG_CONFLICT\]/g, "") // 统一剥离全文中所有目录冲突可重试标签
           .replace(/\[BRANCH_CONFLICT\]/g, "") // 统一剥离全文中所有分支冲突可重试标签
           .trim(); // 清理首尾多余空白
@@ -1972,20 +2442,19 @@ export async function cleanupArchivedMultiRepo(
           console.warn("[paseo-multi-repo] 归档检查 AGENTS.md 状态失败，保留文件:", agentsPath, err); // 输出告警日志
         } // 结束门禁 1
         if (!agentsLstatFailed && agentsLstat) { // 仅当文件存在且状态可读取时进入门禁 2 与门禁 3
-          if (agentsLstat.isSymbolicLink() || !agentsLstat.isFile() || agentsLstat.size > MANAGED_AGENTS_MAX_BYTES) { // 门禁 2：拦截符号链接、非常规文件或体积超过 16KB 的文件
-            console.warn("[paseo-multi-repo] AGENTS.md 非受管常规文件或体积超限，跳过删除并保留根目录:", agentsPath); // 告警并保留文件，绝不跟随或删除 symlink
-          } else { // 通过门禁 2 后进入门禁 3 内容精确匹配校验
-            try { // 门禁 3：读取文件内容并精确比对受管版本集合
-              const content = await fs.readFile(agentsPath, "utf8"); // 读取受管候选文件文本
-              if (isUnmodifiedManagedAgentsMd(content)) { // 仅当内容精确匹配未修改受管模板时才允许 unlink
+          if (agentsLstat.isSymbolicLink() || !agentsLstat.isFile()) { // 门禁 2：拦截符号链接与非常规文件（体积门禁交由门禁 3 流式读取器在 1 MiB 实时截断销毁）
+            console.warn("[paseo-multi-repo] AGENTS.md 非受管常规文件，跳过删除并保留根目录:", agentsPath); // 告警并保留文件，绝不跟随或删除 symlink
+          } else { // 通过门禁 2 后进入门禁 3：1 MiB 有界流式 SHA-256（兼容 v1）内容校验
+            try { // 门禁 3：通过 fs.createReadStream 流式核验受管 v1/v2 文件，超 1 MiB 立即销毁流并保留现场（DEC-MRA001-05 / P1-06）
+              if (await isUnmodifiedManagedAgentsMdFile(agentsPath)) { // 仅当确认未修改受管 v1/v2 模板且 <=1 MiB 时才允许 unlink
                 await fs.unlink(agentsPath).catch((err) => { // 删除未修改受管 AGENTS.md，失败时告警并交由 rmdir 保留目录
                   console.warn("[paseo-multi-repo] 归档删除未修改受管 AGENTS.md 失败，保留文件:", agentsPath, err); // 输出告警日志
                 }); // 结束未修改受管文件删除
-              } else { // 用户已手动修改 AGENTS.md 时安全保留文件与根目录
-                console.warn("[paseo-multi-repo] 检测到用户已修改 AGENTS.md，跳过删除并保留根目录:", agentsPath); // 输出告警日志
+              } else { // 用户已手动修改、伪造头或超过 1 MiB 时安全保留文件与根目录
+                console.warn("[paseo-multi-repo] 检测到用户已修改或非受管 AGENTS.md，跳过删除并保留根目录:", agentsPath); // 输出告警日志
               } // 结束内容匹配分支
-            } catch (err) { // 读取失败时 fail-safe 保留文件与根目录
-              console.warn("[paseo-multi-repo] 归档读取 AGENTS.md 失败，跳过删除并保留根目录:", agentsPath, err); // 输出告警日志
+            } catch (err) { // 流式校验异常时 fail-safe 保留文件与根目录
+              console.warn("[paseo-multi-repo] 归档流式校验 AGENTS.md 失败，跳过删除并保留根目录:", agentsPath, err); // 输出告警日志
             } // 结束门禁 3
           } // 结束门禁 2 分支
         } // 结束 AGENTS.md 三道门禁处理

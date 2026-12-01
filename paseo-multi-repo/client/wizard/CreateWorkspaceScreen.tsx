@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态、副作用与异步竞态守卫 Ref
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react"; // 引入 React 状态、Reducer、副作用与异步竞态守卫 Ref
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native"; // 遵循项目统一的 React Native 基础原语
 import { useQuery } from "@tanstack/react-query"; // 引入分支探测缓存查询 Hook
 import {
@@ -49,6 +49,14 @@ import {
   type CreateWorkspaceFormState, // 表单完整状态模型类型
   type SelectedRepoDraft, // 已选仓库草稿项类型
 } from "./create-workspace-model"; // 从 T3 纯逻辑与流程模型导入
+import { AiJobSubscriptionHost, AiWorkspacePanel } from "./AiWorkspacePanel"; // 改动原因：引入脱离模式切换生命周期的顶层订阅宿主 AiJobSubscriptionHost（CR-P1-02）；业务背景：规划/落盘期切换「手动配置」不卸载订阅不丢终态；影响范围：CreateWorkspaceScreen.tsx
+import {
+  aiWorkspaceReducer, // 引入 6 态 AI 向导纯 Reducer（提升状态以切换 Tab 无损保留草稿）
+  createInitialAiWorkspaceState, // 构造初始 AI 向导状态
+  hasActiveAiJob, // 改动原因：引入活跃 AI 任务状态选择器（CR-P1-02）；业务背景：切到手动配置时展示后台 AI 任务仍在运行提示；影响范围：CreateWorkspaceScreen.tsx
+  resolveInitialEntryMode, // 双通道解析入口模式（params.entry + URL ?entry=ai，兼容旧 setId）
+  type CreateScreenEntryMode, // 顶部双模式枚举（manual | ai）
+} from "./ai-workspace-model"; // 从 AI 向导纯逻辑模型导入
 import {
   basenameOfPath, // 提取路径末级目录名
   formatWorkspacePreviewPath, // 拼接多仓聚合路径预览文案
@@ -363,6 +371,23 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
 
   // 静默读取旧 params.mode 仅做兼容性兜底声明，不再据此渲染或锁定显式单/多仓模式按钮（AC-MRW001-01）
   void params.mode; // 显式忽略旧参数防止未用告警且绝不报错
+
+  // MRA-001 顶部双模式切换态与提升的 AI 向导状态：切 Tab 无损保留手动与 AI 双方草稿（TC-MRA001-01 / 02）
+  const [entryMode, setEntryMode] = useState<CreateScreenEntryMode>(() => resolveInitialEntryMode({ params })); // 按 params.entry / URL query 解析初始模式
+  const [aiFocusSeq, setAiFocusSeq] = useState(0); // 改动原因：维护 AI 模式聚焦请求序号（QA-P1-01）；业务背景：每次经侧栏、Command Center 重入或手动切至 AI 模式时递增，驱动需求框可靠自动聚焦；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
+  const [aiWizardState, dispatchAiWizard] = useReducer(aiWorkspaceReducer, undefined, createInitialAiWorkspaceState); // 提升 AI 六态状态机避免切换模式丢失输入与预览
+  const aiNavigatedWorkspaceIdRef = useRef<string | null>(null); // 改动原因：将 AI 自动导航防重 Ref 提升至父屏幕（CR-P1-02）；业务背景：完成态切换手动与 AI 模式再切回时绝不重复触发 openWorkspace；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
+  const aiJobRunning = hasActiveAiJob(aiWizardState); // 改动原因：实时检测后台是否有活跃 AI 规划或落盘订阅（CR-P1-02）；业务背景：切换至手动模式时给出非阻断后台运行提示；影响范围：CreateWorkspaceScreen.tsx
+  useEffect(() => { // 当用户从侧边栏或命令面板携带新 entry 参数重入同一屏幕时同步切换模式并触发需求框聚焦
+    const explicit = params.entry?.trim().toLowerCase(); // 读取显式入口参数
+    if (explicit === "ai" || explicit === "manual") { // 仅在显式指定时切换，避免覆盖用户手工切换
+      setEntryMode(explicit); // 同步至目标模式
+      if (explicit === "ai") { // 直达 AI 模式时递增聚焦序号确保已挂载页面重入也能聚焦（QA-P1-01）
+        setAiFocusSeq((prev) => prev + 1); // 触发需求输入框补焦
+      } // 结束 AI 聚焦触发
+    } // 结束显式参数同步
+  }, [params.entry]); // 仅响应路由 entry 参数变化
+  const aiSettings = settings.status === "ready" ? settings.values.ai : undefined; // 读取主机级 AI 默认配置透传给 AI 面板
 
   // 核心表单状态：默认使用合法 4 位无冲突自动 slug，标题/slug/分支均可不填直接一键创建
   const [autoSlug, setAutoSlug] = useState<string>(() => generateAutoSlug()); // 会话级合法 4 位自动 slug
@@ -862,8 +887,8 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
     <>
       {/* 非 Web 端挂载设备级 UI Store 持久化同步桥（跨重启保留单仓隔离模式偏好，Web 端返回 null） */}
       <DeviceUiStoreSync />
-      {/* 后台分支探测挂件：单仓 local 模式完全不挂载，其余模式即使高级区折叠也实时探测冲突 */}
-      {shouldProbeBranches
+      {/* 后台分支探测挂件：仅手动模式且非单仓 local 模式挂载，其余模式即使高级区折叠也实时探测冲突 */}
+      {entryMode === "manual" && shouldProbeBranches
         ? selectedRepos.map((repo) => (
             <RepoBranchProbe
               key={`probe:${host.id}:${repo.repoRoot}`} // 主机+仓库唯一键
@@ -875,36 +900,144 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
         : null}
 
       <ScrollView contentContainerStyle={styles.container}>
-        {/* 顶部标题栏：仅保留标题 + 动态推导状态徽标（彻底移除显式单/多仓模式按钮） */}
+        {/* 顶部标题栏：标题 + 动态推导状态徽标（手动模式）+ 顶部双模式切换栏（手动配置 / AI 智能生成） */}
         <View style={styles.headerBlock}>
           <View style={styles.rowBetween}>
             <Text style={[styles.screenTitle, { color: theme.colors.foreground }]}>新建工作区</Text>
-            <View
-              accessibilityLabel={`当前形态 ${statusBadge.text}`} // 供 E2E 校验形态推导结果
+            {entryMode === "manual" ? ( // 仅手动模式展示自动推导形态徽标，AI 模式由面板内状态机展示
+              <View
+                accessibilityLabel={`当前形态 ${statusBadge.text}`} // 供 E2E 校验形态推导结果
+                style={[
+                  styles.statusBadge, // 紧凑状态胶囊样式
+                  { borderColor: statusBadge.border, backgroundColor: theme.colors.surface1 }, // 动态边框与底色
+                ]}
+              >
+                <Icon
+                  name={
+                    effective.derivedKind === "multi"
+                      ? "Layers" // 多仓聚合图标
+                      : effective.derivedKind === "single"
+                        ? "FolderGit2" // 单仓图标
+                        : "Circle" // 空态图标
+                  }
+                  size={12} // 紧凑尺寸
+                  color={statusBadge.color} // 语义色
+                />
+                <Text style={[styles.statusBadgeText, { color: statusBadge.color }]}>{statusBadge.text}</Text>
+              </View>
+            ) : null}
+          </View>
+          <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+            {entryMode === "ai"
+              ? `目标主机：${host.label} · 输入需求自动规划涉及仓库与分支，预检确认后一键落盘`
+              : `目标主机：${host.label} · 勾选 1 个仓库即单仓创建，勾选多个或选模板自动进入多仓聚合`}
+          </Text>
+
+          {/* MRA-001 双模式切换分段控件：切换时无损保留手动配置与 AI 规划双方草稿 */}
+          <View
+            style={[
+              styles.modeSwitchBar, // 分段条容器
+              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }, // 表面色
+            ]}
+          >
+            <Pressable
+              testID="workspace-mode-manual" // 供 T5 E2E 定位的手动模式切换标识
+              onPress={() => setEntryMode("manual")} // 切换至手动配置
+              accessibilityRole="tab" // Tab 无障碍语义
+              accessibilityState={{ selected: entryMode === "manual" }} // 选中态
+              accessibilityLabel="手动配置" // 无障碍名称
               style={[
-                styles.statusBadge, // 紧凑状态胶囊样式
-                { borderColor: statusBadge.border, backgroundColor: theme.colors.surface1 }, // 动态边框与底色
+                styles.modeSwitchBtn, // 按钮样式
+                entryMode === "manual" && { backgroundColor: theme.colors.accent }, // 激活态背景
               ]}
             >
               <Icon
-                name={
-                  effective.derivedKind === "multi"
-                    ? "Layers" // 多仓聚合图标
-                    : effective.derivedKind === "single"
-                      ? "FolderGit2" // 单仓图标
-                      : "Circle" // 空态图标
-                }
-                size={12} // 紧凑尺寸
-                color={statusBadge.color} // 语义色
+                name="FolderPlus" // 白名单文件夹加号图标
+                size={14} // 尺寸
+                color={entryMode === "manual" ? theme.colors.accentForeground : theme.colors.foregroundMuted} // 颜色
               />
-              <Text style={[styles.statusBadgeText, { color: statusBadge.color }]}>{statusBadge.text}</Text>
-            </View>
+              <Text
+                style={[
+                  styles.modeSwitchBtnText, // 文字样式
+                  { color: entryMode === "manual" ? theme.colors.accentForeground : theme.colors.foreground }, // 颜色
+                ]}
+              >
+                手动配置
+              </Text>
+            </Pressable>
+            <Pressable
+              testID="workspace-mode-ai" // 供 T5 E2E 定位的 AI 模式切换标识
+              onPress={() => { // 改动原因：切换至 AI 模式同步递增聚焦序号（QA-P1-01）；业务背景：确保手动切回 AI 模式后需求框同样自动聚焦；影响范围：CreateWorkspaceScreen.tsx
+                setEntryMode("ai"); // 切换至 AI 智能生成
+                setAiFocusSeq((prev) => prev + 1); // 触发需求输入框自动聚焦
+              }} // 结束 AI 模式切换回调
+              accessibilityRole="tab" // Tab 无障碍语义
+              accessibilityState={{ selected: entryMode === "ai" }} // 选中态
+              accessibilityLabel="AI 智能生成" // 无障碍名称
+              style={[
+                styles.modeSwitchBtn, // 按钮样式
+                entryMode === "ai" && { backgroundColor: theme.colors.accent }, // 激活态背景
+              ]}
+            >
+              <Icon
+                name="Bot" // 白名单机器人图标
+                size={14} // 尺寸
+                color={entryMode === "ai" ? theme.colors.accentForeground : theme.colors.foregroundMuted} // 颜色
+              />
+              <Text
+                style={[
+                  styles.modeSwitchBtnText, // 文字样式
+                  { color: entryMode === "ai" ? theme.colors.accentForeground : theme.colors.foreground }, // 颜色
+                ]}
+              >
+                AI 智能生成
+              </Text>
+            </Pressable>
           </View>
-          <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
-            目标主机：{host.label} · 勾选 1 个仓库即单仓创建，勾选多个或选模板自动进入多仓聚合
-          </Text>
         </View>
 
+        {/* 改动原因：将活跃 AI 规划/落盘订阅宿主提升至模式切换条件分支之外（CR-P1-02）；业务背景：用户切换「手动配置」时订阅不断连、任务快照不丢且终态唯一消费；影响范围：CreateWorkspaceScreen.tsx */}
+        <AiJobSubscriptionHost state={aiWizardState} dispatch={dispatchAiWizard} />
+
+        {entryMode === "ai" ? ( // AI 智能生成模式：渲染受控 6 态向导面板（草稿与活跃订阅均提升在父组件无损保留）
+          <AiWorkspacePanel
+            state={aiWizardState} // 传入提升的 AI 状态机状态
+            dispatch={dispatchAiWizard} // 传入状态机派发器
+            theme={theme} // 透传宿主主题
+            host={host} // 透传目标主机
+            navigation={navigation} // 透传宿主导航
+            projectRefs={projectRefs} // 透传已注册本地 Git 仓供追加
+            aiSettings={aiSettings} // 透传主机级 AI 默认设置
+            focusRequestSeq={aiFocusSeq} // 改动原因：透传聚焦请求序号（QA-P1-01）；业务背景：驱动需求框在直达与切回 AI 模式时稳定自动聚焦；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
+            navigatedWorkspaceIdRef={aiNavigatedWorkspaceIdRef} // 改动原因：透传跨模式防重自动导航 Ref（CR-P1-02）；业务背景：切模式切回时不重复触发自动导航；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
+          />
+        ) : (
+          <>
+        {aiJobRunning ? ( // 改动原因：在手动配置视图顶部提示后台 AI 任务仍在运行（CR-P1-02）；业务背景：告知用户切换模式未中断规划/落盘，可随时切回查看进度或终态；影响范围：CreateWorkspaceScreen.tsx
+          <View
+            testID="ai-background-job-banner" // 供单测与排障定位的后台任务运行提示条
+            style={[
+              styles.sectionCard, // 沿用卡片容器样式
+              { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface1 }, // 强调边框区分状态
+            ]}
+          >
+            <View style={styles.sectionHeaderRow}>
+              <Text style={[styles.itemHint, { color: theme.colors.foreground, flex: 1 }]}>
+                {aiWizardState.activeProvisionSnapshot
+                  ? "后台 AI 工作区创建任务仍在运行中，切换模式不会中断订阅，切回「AI 智能生成」可查看进度与结果。"
+                  : "后台 AI 规划任务仍在运行中，切换模式不会中断订阅，切回「AI 智能生成」可查看进度与方案。"}
+              </Text>
+              <Pressable
+                testID="ai-background-job-return-btn" // 一键切回 AI 视图查看实时进度按钮
+                onPress={() => setEntryMode("ai")} // 切回 AI 智能生成面板
+                accessibilityRole="button" // 按钮角色
+                accessibilityLabel="返回查看 AI 任务" // 无障碍名称
+              >
+                <Text style={[styles.linkText, { color: theme.colors.accent }]}>查看进度</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
         {/* 第 1 区（置顶核心区）：选择仓库 + 现场新增项目 + 模板 Chip + 实时搜索 */}
         <View
           style={[
@@ -1731,6 +1864,8 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
             <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>{validation.problem}</Text>
           ) : null}
         </View>
+          </>
+        )}
       </ScrollView>
 
       {/* 公共「现场新增本地项目」弹窗（三处复用之一，AC-MRW001-08） */}
@@ -2050,6 +2185,28 @@ const styles = StyleSheet.create({ // 定义紧凑一致的跨端样式表
   },
   submitButtonText: { // 主提交按钮文字
     fontSize: 14, // 字号
+    fontWeight: "600", // 半粗体
+  },
+  modeSwitchBar: { // 顶部双模式分段切换容器
+    flexDirection: "row", // 水平双按钮
+    borderWidth: 1, // 边框
+    borderRadius: 8, // 圆角
+    padding: 3, // 内边距
+    gap: 4, // 按钮间距
+    marginTop: 6, // 与副标题间距
+  },
+  modeSwitchBtn: { // 单枚双模式切换按钮
+    flex: 1, // 等宽均分
+    flexDirection: "row", // 图标与文字横排
+    alignItems: "center", // 垂直居中
+    justifyContent: "center", // 水平居中
+    gap: 6, // 图标文字间距
+    borderRadius: 6, // 内圆角
+    paddingVertical: 7, // 上下内边距
+    paddingHorizontal: 10, // 左右内边距
+  },
+  modeSwitchBtnText: { // 模式切换按钮文字
+    fontSize: 13, // 字号
     fontWeight: "600", // 半粗体
   },
 }); // 结束样式表定义

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  usePaseo, // 改动原因：读取主机 config.get 与 providers.snapshot 填充 AI Profile 选择器；业务背景：MRA-001 设置页配置；影响范围：RepoSetsScreen.tsx
   useProject,
   useProjects,
   useSettings,
@@ -22,6 +23,8 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import {
+  AiWorkspaceSettingsSchema, // 改动原因：补齐与校验主机级 AI 工作区规划默认配置；业务背景：MRA-001 设置页；影响范围：RepoSetsScreen.tsx
+  DEFAULT_CLONE_BASE_DIR, // 公共克隆目录默认常量 ~/paseo-repos
   DEFAULT_WORKSPACE_BASE_DIR,
   MultiRepoSettingsSchema,
   RepositorySetSchema,
@@ -32,6 +35,16 @@ import {
   type RepositorySet,
   type RepositorySetItem,
 } from "../../shared/schema";
+import {
+  aiSettingsToFormDraft, // 改动原因：将持久化 AI 设置转为设置页表单草稿；业务背景：MRA-001 设置页；影响范围：RepoSetsScreen.tsx
+  validateAiSettingsDraft, // 校验并归一化 AI 设置草稿（含 validateGitUrlBase 拦截凭据 URL 且零凭据回显）
+  type AiSettingsFormDraft, // AI 设置表单草稿类型
+} from "../wizard/ai-workspace-model"; // 从 AI 向导纯逻辑模型导入
+import {
+  filterAvailableProfiles, // 改动原因：过滤当前主机可用预设 Profile；业务背景：设置页选择默认 Planner/Lead Profile；影响范围：RepoSetsScreen.tsx
+  filterAvailableProviders, // 过滤可用 Provider
+  type AgentProfileLike, // 预设 Profile 轻量结构
+} from "../sidebar/create-session-model"; // 复用侧边栏同口径过滤函数
 import { basenameOfPath, suggestUniqueAlias } from "../wizard/repo-utils";
 import {
   AddProjectModal, // 引入公共现场新增本地项目弹窗（MRW-001 三处复用之一，AC-MRW001-08）
@@ -120,6 +133,7 @@ function createSetId(): string {
  * Repository Sets 与基础工作区路径设置页（注册于 `addSettingsScreen`）。
  */
 export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
+  const paseo = usePaseo(); // 改动原因：获取宿主 API 以查询可用预设 Profile；业务背景：MRA-001 AI 设置节；影响范围：RepoSetsScreen
   const settings = useSettings(pluginSettings);
   const toast = useToast();
   const baseDirInputRef = useRef<SettingsInputHandle>(null);
@@ -132,6 +146,9 @@ export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
 
   const [baseDirDraft, setBaseDirDraft] = useState(DEFAULT_WORKSPACE_BASE_DIR);
   const [baseDirError, setBaseDirError] = useState(null as string | null);
+  const [availableProfiles, setAvailableProfiles] = useState<readonly AgentProfileLike[]>([]); // 当前主机可用预设 Profile 列表（供 Planner/Lead 下拉选择）
+  const [aiDraft, setAiDraft] = useState<AiSettingsFormDraft>(() => aiSettingsToFormDraft(AiWorkspaceSettingsSchema.parse({}))); // AI 工作区规划表单受控草稿
+  const [aiError, setAiError] = useState<string | null>(null); // AI 配置校验错误提示（零凭据回显）
 
   // Repository Set 编辑弹窗状态
   const [editorOpen, setEditorOpen] = useState(false);
@@ -153,8 +170,32 @@ export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
       setBaseDirDraft(nextDir);
       baseDirInputRef.current?.replaceText(nextDir);
       setBaseDirError(null);
+      const parsedAi = AiWorkspaceSettingsSchema.parse(settings.values.ai ?? {}); // 归一化持久化 AI 设置（兼容旧配置缺省 ai 字段）
+      setAiDraft(aiSettingsToFormDraft(parsedAi)); // 回填 AI 设置草稿
+      setAiError(null); // 清除旧错误
     }
-  }, [settings.status, settings.status === "ready" ? settings.values.workspaceBaseDir : ""]);
+  }, [settings.status, settings.status === "ready" ? settings.values.workspaceBaseDir : "", settings.status === "ready" ? settings.revision : 0]);
+
+  useEffect(() => { // 改动原因：加载当前主机可用 Profile 列表供 AI 设置节选择默认 Planner/Lead；业务背景：MRA-001 T4；影响范围：RepoSetsScreen
+    let cancelled = false; // 卸载取消守卫
+    void (async () => { // 并发拉取 Provider 快照与 daemon 配置
+      try { // 容错拉取
+        const [snapshot, availability, daemonConfig] = await Promise.all([
+          paseo.providers.snapshot({}).catch(() => null), // 拉取 Provider 快照
+          paseo.providers.listAvailable?.().catch(() => null) ?? Promise.resolve(null), // 兼容可用性列表
+          paseo.config?.get?.().catch(() => null) ?? Promise.resolve(null), // 读取 agentProfiles 配置
+        ]); // 结束并发查询
+        if (cancelled) return; // 已卸载丢弃
+        const usableProviders = filterAvailableProviders(snapshot?.entries ?? [], availability?.providers ?? null); // 过滤可用 Provider
+        setAvailableProfiles(filterAvailableProfiles(daemonConfig?.config?.agentProfiles, usableProviders)); // 写入可用 Profile 列表
+      } catch { // 拉取失败时降级为空数组
+        if (!cancelled) setAvailableProfiles([]); // 降级回退
+      } // 结束异常捕获
+    })(); // 立即执行
+    return () => { // 卸载清理
+      cancelled = true; // 置位取消
+    }; // 结束清理
+  }, [host.id, paseo]); // 依赖主机与客户端实例
 
   const saveFullSettings = useCallback(
     async (nextValues: MultiRepoSettings, successMessage: string) => {
@@ -191,6 +232,53 @@ export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
       "已保存工作区基础目录",
     );
   }, [baseDirDraft, saveFullSettings, settings]);
+
+  const handleSaveAiSettings = useCallback(async () => { // 改动原因：新增 AI 工作区规划配置保存逻辑；业务背景：经 validateAiSettingsDraft 严格拦截凭据 URL 且零回显；影响范围：RepoSetsScreen
+    if (settings.status !== "ready") return; // 设置未就绪时忽略
+    const checked = validateAiSettingsDraft(aiDraft); // 执行共享 Schema 与 validateGitUrlBase 安全校验
+    if (!checked.ok) { // 校验失败仅展示脱敏中文报错
+      setAiError(checked.error); // 写回内联错误提示
+      toast.error(checked.error); // 弹出错误轻提示
+      return; // 阻断保存
+    } // 结束校验拦截
+    setAiError(null); // 清除错误态
+    await saveFullSettings(
+      {
+        ...settings.values, // 完整保留既有 workspaceBaseDir 与 repositorySets
+        ai: checked.value, // 写入校验通过的 AI 配置
+      },
+      "已保存 AI 工作区规划配置", // 成功提示文案
+    ); // 复用统一设置持久化管线
+  }, [aiDraft, saveFullSettings, settings, toast]); // 依赖草稿与保存函数
+
+  const handleAddServiceCatalogRow = useCallback(() => { // 改动原因：支持在设置页新增服务目录条目；业务背景：MRA-001 远端仓库映射配置；影响范围：RepoSetsScreen
+    setAiDraft((prev) => ({
+      ...prev,
+      serviceCatalog: [
+        ...prev.serviceCatalog,
+        { alias: "", name: "", description: "", gitUrl: "", defaultBaseBranch: "", localPath: "" }, // 追加空白条目供填写
+      ],
+    })); // 结束追加
+  }, []); // 无外部依赖
+
+  const handleUpdateServiceCatalogRow = useCallback( // 改动原因：支持编辑服务目录单条字段；业务背景：MRA-001 设置页；影响范围：RepoSetsScreen
+    (index: number, patch: Partial<AiSettingsFormDraft["serviceCatalog"][number]>) => {
+      setAiDraft((prev) => ({
+        ...prev,
+        serviceCatalog: prev.serviceCatalog.map((row, i) => (i === index ? { ...row, ...patch } : row)), // 精准更新目标行
+      }));
+      setAiError(null); // 编辑时清除旧错误
+    },
+    [],
+  ); // 结束更新回调
+
+  const handleRemoveServiceCatalogRow = useCallback((index: number) => { // 改动原因：支持删除服务目录条目；业务背景：MRA-001 设置页；影响范围：RepoSetsScreen
+    setAiDraft((prev) => ({
+      ...prev,
+      serviceCatalog: prev.serviceCatalog.filter((_, i) => i !== index), // 按索引移除条目
+    }));
+    setAiError(null); // 清除旧错误
+  }, []); // 结束删除回调
 
   const openCreateSetModal = useCallback(() => {
     setEditingSetId(null);
@@ -575,6 +663,346 @@ export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
             ))}
           </View>
         )}
+      </SettingsSection>
+
+      {/* 改动原因：新增可选「AI 工作区规划」配置节（MRA-001 T4）；业务背景：配置公共克隆目录、本地扫描目录、默认 Planner/Lead Profile、只读 MCP 白名单、服务目录（拦截凭据 URL 零回显）与自定义指令；影响范围：RepoSetsScreen */}
+      <SettingsSection title="AI 工作区规划（可选）">
+        <SettingsCard>
+          <View style={styles.aiSectionBody} testID="ai-settings-section">
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                公共克隆目录 (cloneBaseDir)
+              </Text>
+              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                无本地副本的远端仓库将自动克隆到该目录下并复用（默认 {DEFAULT_CLONE_BASE_DIR}）
+              </Text>
+              <TextInput
+                testID="ai-settings-clone-base-dir" // 供 E2E 定位的克隆目录输入框
+                value={aiDraft.cloneBaseDir} // 受控值
+                onChangeText={(cloneBaseDir) => {
+                  setAiDraft((prev) => ({ ...prev, cloneBaseDir })); // 更新克隆根目录
+                  if (aiError) setAiError(null); // 清除旧错误
+                }}
+                placeholder={DEFAULT_CLONE_BASE_DIR} // 默认占位
+                placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                accessibilityLabel="公共克隆目录" // 无障碍名
+                style={[
+                  styles.textInput,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1, color: theme.colors.foreground },
+                ]}
+              />
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                本地附加扫描目录 (localScanDirs，每行一个)
+              </Text>
+              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                除已注册项目外，规划时额外扫描的本地 Git 仓库父目录列表（上限 20 个）
+              </Text>
+              <TextInput
+                testID="ai-settings-local-scan-dirs" // 供 E2E 定位的扫描目录输入框
+                value={aiDraft.localScanDirsText} // 受控多行文本
+                onChangeText={(localScanDirsText) => {
+                  setAiDraft((prev) => ({ ...prev, localScanDirsText })); // 更新扫描目录文本
+                  if (aiError) setAiError(null); // 清除旧错误
+                }}
+                multiline // 多行输入
+                numberOfLines={3} // 默认 3 行
+                placeholder={"~/workspace\n~/projects"} // 示例占位
+                placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                accessibilityLabel="本地附加扫描目录" // 无障碍名
+                style={[
+                  styles.aiTextarea,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1, color: theme.colors.foreground },
+                ]}
+              />
+            </View>
+
+            {/* 默认 Planner Profile 与 Lead Profile 选择器（由 config.get() + providers.snapshot() + filterAvailableProfiles 动态填充） */}
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                默认只读 Planner Profile (plannerProfileId)
+              </Text>
+              <View style={styles.aiChipWrap}>
+                <Pressable
+                  testID="ai-settings-planner-profile-auto" // 自动选择标识
+                  onPress={() => setAiDraft((prev) => ({ ...prev, plannerProfileId: "" }))} // 设为自动
+                  accessibilityRole="button" // 按钮角色
+                  style={[
+                    styles.aiChip,
+                    {
+                      borderColor: aiDraft.plannerProfileId === "" ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: aiDraft.plannerProfileId === "" ? theme.colors.surface2 : theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.aiChipText, { color: aiDraft.plannerProfileId === "" ? theme.colors.accent : theme.colors.foreground }]}>
+                    自动选择
+                  </Text>
+                </Pressable>
+                {availableProfiles.map((profile) => { // 渲染可用 Profile 胶囊
+                  const active = aiDraft.plannerProfileId === profile.id; // 判断选中
+                  return (
+                    <Pressable
+                      key={`planner-${profile.id}`} // 唯一键
+                      onPress={() => setAiDraft((prev) => ({ ...prev, plannerProfileId: profile.id }))} // 选中 Profile
+                      accessibilityRole="button" // 按钮角色
+                      style={[
+                        styles.aiChip,
+                        {
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.aiChipText, { color: active ? theme.colors.accent : theme.colors.foreground }]}>
+                        {profile.name} ({profile.provider})
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                默认执行 Lead Profile (leadProfileId)
+              </Text>
+              <View style={styles.aiChipWrap}>
+                <Pressable
+                  testID="ai-settings-lead-profile-auto" // 自动选择标识
+                  onPress={() => setAiDraft((prev) => ({ ...prev, leadProfileId: "" }))} // 设为自动
+                  accessibilityRole="button" // 按钮角色
+                  style={[
+                    styles.aiChip,
+                    {
+                      borderColor: aiDraft.leadProfileId === "" ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: aiDraft.leadProfileId === "" ? theme.colors.surface2 : theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.aiChipText, { color: aiDraft.leadProfileId === "" ? theme.colors.accent : theme.colors.foreground }]}>
+                    自动选择
+                  </Text>
+                </Pressable>
+                {availableProfiles.map((profile) => { // 渲染可用 Profile 胶囊
+                  const active = aiDraft.leadProfileId === profile.id; // 判断选中
+                  return (
+                    <Pressable
+                      key={`lead-${profile.id}`} // 唯一键
+                      onPress={() => setAiDraft((prev) => ({ ...prev, leadProfileId: profile.id }))} // 选中 Profile
+                      accessibilityRole="button" // 按钮角色
+                      style={[
+                        styles.aiChip,
+                        {
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.aiChipText, { color: active ? theme.colors.accent : theme.colors.foreground }]}>
+                        {profile.name} ({profile.provider})
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                候选只读 MCP 白名单 (readonlyMcpServers，逗号或换行分隔)
+              </Text>
+              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                仅作规划阶段候选服务名过滤，服务端仍强制按只读工具白名单隔离混合写能力 MCP
+              </Text>
+              <TextInput
+                testID="ai-settings-readonly-mcp" // 只读 MCP 白名单输入框标识
+                value={aiDraft.readonlyMcpServersText} // 受控值
+                onChangeText={(readonlyMcpServersText) => {
+                  setAiDraft((prev) => ({ ...prev, readonlyMcpServersText })); // 更新 MCP 列表
+                  if (aiError) setAiError(null); // 清除旧错误
+                }}
+                placeholder="例如：cooper-readonly, issue-reader" // 示例占位
+                placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                accessibilityLabel="候选只读 MCP 白名单" // 无障碍名
+                style={[
+                  styles.textInput,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1, color: theme.colors.foreground },
+                ]}
+              />
+            </View>
+
+            {/* 服务目录（serviceCatalog）：支持增删改并在保存时严格校验无凭据 Git URL */}
+            <View style={styles.fieldGroup}>
+              <View style={styles.aiCatalogHeader}>
+                <View style={styles.flexOne}>
+                  <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                    服务目录映射 (serviceCatalog，{aiDraft.serviceCatalog.length} 项)
+                  </Text>
+                  <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                    维护业务服务与仓库映射；Git 地址严禁内嵌用户名/密码/令牌或查询参数
+                  </Text>
+                </View>
+                <Pressable
+                  testID="ai-settings-add-catalog-btn" // 添加服务条目按钮标识
+                  onPress={handleAddServiceCatalogRow} // 追加条目
+                  accessibilityRole="button" // 按钮角色
+                  accessibilityLabel="添加服务目录条目" // 无障碍名
+                  style={[styles.addProjectBtn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface1 }]}
+                >
+                  <Icon name="Plus" size={13} color={theme.colors.accent} />
+                  <Text style={[styles.addProjectBtnText, { color: theme.colors.accent }]}>添加服务</Text>
+                </Pressable>
+              </View>
+
+              {aiDraft.serviceCatalog.map((row, idx) => ( // 逐条渲染服务目录配置卡片
+                <View
+                  key={`catalog-${idx}`} // 索引键
+                  testID={`ai-settings-catalog-row-${idx}`} // 稳定行标识
+                  style={[
+                    styles.aiCatalogCard,
+                    { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                  ]}
+                >
+                  <View style={styles.aiCatalogHeader}>
+                    <Text style={[styles.miniLabel, { color: theme.colors.foregroundMuted }]}>
+                      服务 #{idx + 1}
+                    </Text>
+                    <Pressable
+                      testID={`ai-settings-catalog-remove-${idx}`} // 删除行按钮标识
+                      onPress={() => handleRemoveServiceCatalogRow(idx)} // 删除当前条目
+                      accessibilityRole="button" // 按钮角色
+                      accessibilityLabel={`删除服务目录第 ${idx + 1} 项`} // 无障碍名
+                      hitSlop={6} // 扩大热区
+                    >
+                      <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                    </Pressable>
+                  </View>
+                  <View style={[styles.inlineInputs, layout.compact && styles.inlineInputsCompact]}>
+                    <View style={[styles.inlineField, layout.compact && styles.inlineFieldCompact]}>
+                      <Text style={[styles.miniLabel, { color: theme.colors.foregroundMuted }]}>别名 (alias) *</Text>
+                      <TextInput
+                        testID={`ai-settings-catalog-alias-${idx}`} // 别名输入框标识
+                        value={row.alias} // 受控别名
+                        onChangeText={(alias) => handleUpdateServiceCatalogRow(idx, { alias })} // 更新别名
+                        placeholder="order-service" // 占位符
+                        placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                        style={[
+                          styles.textInput,
+                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, color: theme.colors.foreground },
+                        ]}
+                      />
+                    </View>
+                    <View style={[styles.inlineField, layout.compact && styles.inlineFieldCompact]}>
+                      <Text style={[styles.miniLabel, { color: theme.colors.foregroundMuted }]}>服务名称 *</Text>
+                      <TextInput
+                        testID={`ai-settings-catalog-name-${idx}`} // 名称输入框标识
+                        value={row.name} // 受控名称
+                        onChangeText={(name) => handleUpdateServiceCatalogRow(idx, { name })} // 更新名称
+                        placeholder="订单核心服务" // 占位符
+                        placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                        style={[
+                          styles.textInput,
+                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, color: theme.colors.foreground },
+                        ]}
+                      />
+                    </View>
+                  </View>
+                  <TextInput
+                    testID={`ai-settings-catalog-giturl-${idx}`} // Git 地址输入框标识
+                    value={row.gitUrl} // 受控 Git 地址
+                    onChangeText={(gitUrl) => handleUpdateServiceCatalogRow(idx, { gitUrl })} // 更新 Git 地址
+                    placeholder="远端 Git 地址（可选，如 https://github.com/org/repo.git 或 git@host:org/repo.git）" // 占位符
+                    placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                    style={[
+                      styles.textInput,
+                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, color: theme.colors.foreground },
+                    ]}
+                  />
+                  <View style={[styles.inlineInputs, layout.compact && styles.inlineInputsCompact]}>
+                    <View style={[styles.inlineField, layout.compact && styles.inlineFieldCompact]}>
+                      <Text style={[styles.miniLabel, { color: theme.colors.foregroundMuted }]}>默认基准分支（可选）</Text>
+                      <TextInput
+                        value={row.defaultBaseBranch} // 受控基准分支
+                        onChangeText={(defaultBaseBranch) => handleUpdateServiceCatalogRow(idx, { defaultBaseBranch })} // 更新基准分支
+                        placeholder="main" // 占位符
+                        placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                        style={[
+                          styles.textInput,
+                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, color: theme.colors.foreground },
+                        ]}
+                      />
+                    </View>
+                    <View style={[styles.inlineField, layout.compact && styles.inlineFieldCompact]}>
+                      <Text style={[styles.miniLabel, { color: theme.colors.foregroundMuted }]}>本地路径提示（可选）</Text>
+                      <TextInput
+                        value={row.localPath} // 受控本地路径
+                        onChangeText={(localPath) => handleUpdateServiceCatalogRow(idx, { localPath })} // 更新本地路径
+                        placeholder="~/workspace/order-service" // 占位符
+                        placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                        style={[
+                          styles.textInput,
+                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, color: theme.colors.foreground },
+                        ]}
+                      />
+                    </View>
+                  </View>
+                  <TextInput
+                    value={row.description} // 受控描述
+                    onChangeText={(description) => handleUpdateServiceCatalogRow(idx, { description })} // 更新描述
+                    placeholder="职责描述（可选，帮助 AI 精准识别关联服务）" // 占位符
+                    placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                    style={[
+                      styles.textInput,
+                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, color: theme.colors.foreground },
+                    ]}
+                  />
+                </View>
+              ))}
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                附加规划指令 (plannerInstructions，可选)
+              </Text>
+              <TextInput
+                testID="ai-settings-planner-instructions" // 自定义规划指令输入框标识
+                value={aiDraft.plannerInstructions} // 受控指令文本
+                onChangeText={(plannerInstructions) => {
+                  setAiDraft((prev) => ({ ...prev, plannerInstructions })); // 更新自定义指令
+                  if (aiError) setAiError(null); // 清除旧错误
+                }}
+                multiline // 多行输入
+                numberOfLines={3} // 默认 3 行
+                placeholder="例如：支付类需求默认优先关联 payment-gateway 与 order-service，分支命名采用 feat/需求号" // 占位引导
+                placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                accessibilityLabel="附加规划指令" // 无障碍名
+                style={[
+                  styles.aiTextarea,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1, color: theme.colors.foreground },
+                ]}
+              />
+            </View>
+
+            {aiError ? ( // 校验失败错误提示（绝不回显凭据原文）
+              <Text testID="ai-settings-error" style={[styles.errorText, { color: theme.colors.statusDanger }]}>
+                {aiError}
+              </Text>
+            ) : null}
+          </View>
+
+          <SettingsAction
+            label="保存 AI 工作区规划配置"
+            hint={`当前主机：${host.label}`}
+            actionLabel={settings.saving ? "保存中..." : "保存"}
+            disabled={settings.saving}
+            onPress={() => {
+              void handleSaveAiSettings(); // 校验并持久化 AI 配置
+            }}
+          />
+        </SettingsCard>
       </SettingsSection>
 
       <View
@@ -1087,5 +1515,49 @@ const styles = StyleSheet.create({
   footerButtonText: {
     fontSize: 13,
     fontWeight: "600",
+  },
+  aiSectionBody: { // 改动原因：AI 设置节主体间距样式；业务背景：MRA-001 设置页；影响范围：RepoSetsScreen
+    padding: 12, // 内边距
+    gap: 12, // 字段块间距
+  },
+  aiChipWrap: { // Profile 胶囊容器
+    flexDirection: "row", // 横向排列
+    flexWrap: "wrap", // 自动换行
+    gap: 6, // 胶囊间距
+  },
+  aiChip: { // 单枚 Profile 选项胶囊
+    borderWidth: 1, // 边框
+    borderRadius: 999, // 圆角
+    paddingHorizontal: 10, // 左右内边距
+    paddingVertical: 5, // 上下内边距
+  },
+  aiChipText: { // Profile 胶囊文字
+    fontSize: 12, // 字号
+    fontWeight: "500", // 中粗
+  },
+  aiTextarea: { // 多行设置输入框
+    borderWidth: 1, // 边框
+    borderRadius: 6, // 圆角
+    paddingHorizontal: 10, // 左右内边距
+    paddingVertical: 8, // 上下内边距
+    fontSize: 13, // 字号
+    minHeight: 72, // 多行最小高度
+    textAlignVertical: "top", // 顶部对齐
+  },
+  aiCatalogHeader: { // 服务目录标题与操作行
+    flexDirection: "row", // 水平排列
+    alignItems: "center", // 垂直居中
+    justifyContent: "space-between", // 两端分散
+    gap: 8, // 间距
+  },
+  aiCatalogCard: { // 单条服务目录编辑卡片
+    borderWidth: 1, // 边框
+    borderRadius: 8, // 圆角
+    padding: 10, // 内边距
+    gap: 8, // 子项间距
+  },
+  flexOne: { // 自适应剩余宽度
+    flex: 1, // 弹性填充
+    minWidth: 0, // 防止溢出
   },
 });
