@@ -3478,4 +3478,125 @@ test("MRS-001 F1 服务端阻塞项契约套件（P0-01、P0-04、P1-02、P1-09�
     }, { baseDir }); // 默认人工模式
     assert.equal(humanAttach.added.branch, "feat/existing-human", "人工 attachRepo 必须继续支持检出既有本地分支"); // 校验人工模式回归
   }); // 结束 P1-09 & P2-02 测试
+
+  await t.test("P1-05 R1: 直接调用 retryUpgradeHandoff 与 upgradeSingleWorkspaceToMultiRepo 时目标/源工作区 refresh 异步抛错必须经外层 catch 脱敏且零副作用", async () => { // 改动原因：补充服务层异步脱敏回归单测（P1-05 R1）；业务背景：防止 retryUpgradeHandoff 漏 await 导致 targetWorkspace.refresh() 异步 rejection 绕过外层 redactSecrets 脱敏块，同时锁死 upgradeSingleWorkspaceToMultiRepo 源刷新脱敏行为；影响范围：tests/provisioner.test.ts
+    const sentinels = ["PROV_FAKE_TOKEN_R1_4419", "PROV_FAKE_BEARER_R1_7731", "PROV_FAKE_APIKEY_R1_9920"]; // 改动原因：构造三类虚构凭据哨兵（裸 token/Bearer/JSON api_key）；业务背景：模拟上游异常携带敏感凭据；影响范围：P1-05 R1 异步脱敏单测
+    const makeSensitiveRefreshError = () => // 改动原因：统一构造含三类哨兵的异步异常；业务背景：覆盖三类主流凭据脱敏规则；影响范围：P1-05 R1 异步脱敏单测
+      new Error(`upstream refresh fail token=${sentinels[0]} Authorization: Bearer ${sentinels[1]} {"api_key":"${sentinels[2]}"}`); // 改动原因：拼装含三类哨兵的原始错误文本；业务背景：验证 redactSecrets 完整清洗；影响范围：P1-05 R1 异步脱敏单测
+
+    const retryCalls = { workspaceRefresh: 0, sourceRefresh: 0, create: 0, send: 0, setMetadata: 0 }; // 改动原因：记录 retryUpgradeHandoff 异常路径调用计数；业务背景：断言零 create/零 send/零写盘；影响范围：retryUpgradeHandoff 脱敏单测
+    const retryFailApi: ProvisionerPaseoApi = { // 改动原因：构造 targetWorkspace.refresh() 异步抛敏感错误的最小宿主桩；业务背景：精准复现 P1-05 R1 外层漏 await 漏洞；影响范围：retryUpgradeHandoff 脱敏单测
+      workspaces: { // 改动原因：模拟工作区 API；业务背景：拦截目标工作区刷新与写操作；影响范围：retryUpgradeHandoff 脱敏单测
+        async create() { // 改动原因：兜底 create 探针；业务背景：断言异常路径零新建工作区；影响范围：retryUpgradeHandoff 脱敏单测
+          throw new Error("unexpected workspace create"); // 改动原因：阻断意外调用；业务背景：保证测试严格性；影响范围：retryUpgradeHandoff 脱敏单测
+        }, // 改动原因：结束 workspaces.create 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+        ref: () => ({ // 改动原因：返回目标工作区句柄；业务背景：在 refresh 中抛出敏感异常；影响范围：retryUpgradeHandoff 脱敏单测
+          id: "ws-r1-target", // 改动原因：固定测试目标工作区 ID；业务背景：与入参匹配；影响范围：retryUpgradeHandoff 脱敏单测
+          directory: baseDir, // 改动原因：补齐 ProvisionerWorkspaceHandle 必需目录字段；业务背景：满足严格类型检查；影响范围：retryUpgradeHandoff 脱敏单测
+          metadata: null, // 改动原因：补齐 ProvisionerWorkspaceHandle 必需元数据字段；业务背景：满足严格类型检查；影响范围：retryUpgradeHandoff 脱敏单测
+          async refresh() { // 改动原因：异步抛出携带三类哨兵的刷新错误；业务背景：触发 withWorkspaceLock 内部异步拒绝；影响范围：retryUpgradeHandoff 脱敏单测
+            retryCalls.workspaceRefresh += 1; // 改动原因：累加目标刷新计数；业务背景：确认确实命中刷新路径；影响范围：retryUpgradeHandoff 脱敏单测
+            throw makeSensitiveRefreshError(); // 改动原因：抛出含哨兵凭据异常；业务背景：校验外层 await + catch 脱敏生效；影响范围：retryUpgradeHandoff 脱敏单测
+          }, // 改动原因：结束 targetWorkspace.refresh 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+          async setMetadata() { // 改动原因：监控 metadata 写入；业务背景：断言异常路径零写盘；影响范围：retryUpgradeHandoff 脱敏单测
+            retryCalls.setMetadata += 1; // 改动原因：累加写盘计数；业务背景：用于断言为 0；影响范围：retryUpgradeHandoff 脱敏单测
+          }, // 改动原因：结束 setMetadata 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+          agents: { // 改动原因：监控目标工作区会话创建；业务背景：断言异常路径零 create；影响范围：retryUpgradeHandoff 脱敏单测
+            async create() { // 改动原因：记录非法 create 调用；业务背景：断言为 0；影响范围：retryUpgradeHandoff 脱敏单测
+              retryCalls.create += 1; // 改动原因：累加 create 计数；业务背景：用于断言为 0；影响范围：retryUpgradeHandoff 脱敏单测
+              return { id: "ag-should-not-create" }; // 改动原因：占位返回；业务背景：满足类型签名；影响范围：retryUpgradeHandoff 脱敏单测
+            }, // 改动原因：结束 agents.create 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+          }, // 改动原因：结束 agents 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+        }), // 改动原因：结束 workspaces.ref 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+      }, // 改动原因：结束 workspaces 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+      agents: { // 改动原因：监控源会话刷新与消息发送；业务背景：断言异常路径零 sourceRefresh 与零 send；影响范围：retryUpgradeHandoff 脱敏单测
+        ref: () => ({ // 改动原因：返回源会话句柄桩；业务背景：监控意外调用；影响范围：retryUpgradeHandoff 脱敏单测
+          async refresh() { // 改动原因：记录源会话刷新次数；业务背景：断言为 0；影响范围：retryUpgradeHandoff 脱敏单测
+            retryCalls.sourceRefresh += 1; // 改动原因：累加 sourceRefresh 计数；业务背景：用于断言为 0；影响范围：retryUpgradeHandoff 脱敏单测
+            return null; // 改动原因：占位返回；业务背景：满足类型签名；影响范围：retryUpgradeHandoff 脱敏单测
+          }, // 改动原因：结束 sourceAgent.refresh 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+          async send() { // 改动原因：记录消息发送次数；业务背景：断言为 0；影响范围：retryUpgradeHandoff 脱敏单测
+            retryCalls.send += 1; // 改动原因：累加 send 计数；业务背景：用于断言为 0；影响范围：retryUpgradeHandoff 脱敏单测
+          }, // 改动原因：结束 send 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+        }), // 改动原因：结束 agents.ref 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+      }, // 改动原因：结束 agents 桩；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+    }; // 改动原因：结束 retryFailApi 桩构造；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+
+    let retryErr: unknown = null; // 改动原因：捕获 retryUpgradeHandoff 拒绝异常；业务背景：核对脱敏与标记；影响范围：retryUpgradeHandoff 脱敏单测
+    try { // 改动原因：直接调用服务端函数（绕过 index.server.ts RPC 包装层）；业务背景：直接验证 provisioner.ts 服务层边界脱敏；影响范围：retryUpgradeHandoff 脱敏单测
+      await retryUpgradeHandoff(retryFailApi, { // 改动原因：调用 retryUpgradeHandoff；业务背景：触发 targetWorkspace.refresh() 异步拒绝；影响范围：retryUpgradeHandoff 脱敏单测
+        targetWorkspaceId: "ws-r1-target", // 改动原因：传入目标工作区 ID；业务背景：匹配故障桩；影响范围：retryUpgradeHandoff 脱敏单测
+        sourceWorkspaceId: "ws-r1-source", // 改动原因：传入源工作区 ID；业务背景：满足契约入参；影响范围：retryUpgradeHandoff 脱敏单测
+        sourceAgentId: "ag-r1-source", // 改动原因：传入源会话 ID；业务背景：满足契约入参；影响范围：retryUpgradeHandoff 脱敏单测
+      }, { baseDir }); // 改动原因：透传测试 baseDir；业务背景：保持与真实运行一致；影响范围：retryUpgradeHandoff 脱敏单测
+    } catch (err) { // 改动原因：接收预期拒绝异常；业务背景：供下方严格断言；影响范围：retryUpgradeHandoff 脱敏单测
+      retryErr = err; // 改动原因：保存异常对象；业务背景：供后续文本与标记断言；影响范围：retryUpgradeHandoff 脱敏单测
+    } // 改动原因：结束异常捕获；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+    assert.ok(retryErr instanceof Error, "retryUpgradeHandoff 在目标刷新异步抛错时必须 rejected"); // 改动原因：断言返回 rejected Error；业务背景：防止静默吞错；影响范围：retryUpgradeHandoff 脱敏单测
+    const retryMsg = (retryErr as Error).message; // 改动原因：读取脱敏后的异常消息；业务背景：核对错误前缀、脱敏标记与零哨兵泄露；影响范围：retryUpgradeHandoff 脱敏单测
+    assert.ok(retryMsg.includes("无法刷新工作区"), `retryUpgradeHandoff 异常应保留业务错误语义，实际: ${retryMsg}`); // 改动原因：校验可读业务语义未丢失；业务背景：符合排障体验与探针契约；影响范围：retryUpgradeHandoff 脱敏单测
+    assert.ok(retryMsg.includes("[REDACTED]"), `retryUpgradeHandoff 异常必须包含 [REDACTED] 标记，实际: ${retryMsg}`); // 改动原因：校验脱敏标记存在；业务背景：证明外层 catch 真正拦截到异步 rejection；影响范围：retryUpgradeHandoff 脱敏单测
+    for (const s of sentinels) { // 改动原因：遍历校验三类哨兵凭据；业务背景：确保零原值泄露；影响范围：retryUpgradeHandoff 脱敏单测
+      assert.ok(!retryMsg.includes(s), `retryUpgradeHandoff 异常严禁泄露哨兵 ${s}，实际: ${retryMsg}`); // 改动原因：断言不含哨兵原文；业务背景：P1-05 核心安全红线；影响范围：retryUpgradeHandoff 脱敏单测
+    } // 改动原因：结束哨兵遍历；业务背景：结构收尾；影响范围：retryUpgradeHandoff 脱敏单测
+    assert.deepEqual(retryCalls, { workspaceRefresh: 1, sourceRefresh: 0, create: 0, send: 0, setMetadata: 0 }, "retryUpgradeHandoff 目标刷新异常时必须零 create/零 send/零写盘"); // 改动原因：断言精确零副作用；业务背景：确保刷新失败后立即中止；影响范围：retryUpgradeHandoff 脱敏单测
+
+    // 同步覆盖 upgradeSingleWorkspaceToMultiRepo 直接调用时源工作区 refresh() 异步抛敏感异常的服务层脱敏保障
+    const upgradeCalls = { sourceRefresh: 0, workspaceCreate: 0, agentCreate: 0, send: 0, setMetadata: 0 }; // 改动原因：记录 upgradeSingleWorkspaceToMultiRepo 异常路径调用计数；业务背景：断言零 create/零 send/零写盘；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    const upgradeFailApi: ProvisionerPaseoApi = { // 改动原因：构造源工作区 refresh() 异步抛敏感错误的最小宿主桩；业务背景：锁死升级入口服务层异步脱敏回归；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+      workspaces: { // 改动原因：模拟工作区 API；业务背景：拦截源工作区刷新与新建工作区调用；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        async create() { // 改动原因：监控新建多仓工作区；业务背景：断言刷新失败时零创建；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          upgradeCalls.workspaceCreate += 1; // 改动原因：累加创建计数；业务背景：用于断言为 0；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          throw new Error("unexpected workspace create"); // 改动原因：阻断意外调用；业务背景：保证测试严格性；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        }, // 改动原因：结束 workspaces.create 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        ref: () => ({ // 改动原因：返回源工作区句柄桩；业务背景：触发 sourceHandle.refresh() 异步拒绝；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          id: "ws-r1-upgrade-src", // 改动原因：固定源工作区 ID；业务背景：与入参匹配；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          directory: baseDir, // 改动原因：补齐 ProvisionerWorkspaceHandle 必需目录字段；业务背景：满足严格类型检查；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          metadata: null, // 改动原因：补齐 ProvisionerWorkspaceHandle 必需元数据字段；业务背景：满足严格类型检查；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          async refresh() { // 改动原因：异步抛出含三类哨兵的刷新错误；业务背景：验证阶段 A withWorkspaceLock 外层 catch 脱敏；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+            upgradeCalls.sourceRefresh += 1; // 改动原因：累加源刷新计数；业务背景：确认命中刷新路径；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+            throw makeSensitiveRefreshError(); // 改动原因：抛出含三类哨兵的异常；业务背景：验证脱敏效果；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          }, // 改动原因：结束 sourceHandle.refresh 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          async setMetadata() { // 改动原因：监控 metadata 写入；业务背景：断言零写盘；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+            upgradeCalls.setMetadata += 1; // 改动原因：累加写盘计数；业务背景：用于断言为 0；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          }, // 改动原因：结束 setMetadata 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          agents: { // 改动原因：监控会话创建；业务背景：断言零 agentCreate；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+            async create() { // 改动原因：记录非法会话创建；业务背景：用于断言为 0；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+              upgradeCalls.agentCreate += 1; // 改动原因：累加 agentCreate 计数；业务背景：用于断言为 0；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+              return { id: "ag-should-not-create" }; // 改动原因：占位返回；业务背景：满足类型签名；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+            }, // 改动原因：结束 agents.create 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          }, // 改动原因：结束 agents 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        }), // 改动原因：结束 workspaces.ref 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+      }, // 改动原因：结束 workspaces 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+      agents: { // 改动原因：监控源会话消息发送；业务背景：断言零 send；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        ref: () => ({ // 改动原因：返回源会话句柄桩；业务背景：监控意外 send；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          async send() { // 改动原因：记录非法 send；业务背景：用于断言为 0；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+            upgradeCalls.send += 1; // 改动原因：累加 send 计数；业务背景：用于断言为 0；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+          }, // 改动原因：结束 send 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        }), // 改动原因：结束 agents.ref 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+      }, // 改动原因：结束 agents 桩；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    }; // 改动原因：结束 upgradeFailApi 桩构造；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+
+    let upgradeErr: unknown = null; // 改动原因：捕获 upgradeSingleWorkspaceToMultiRepo 拒绝异常；业务背景：核对脱敏与标记；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    try { // 改动原因：直接调用服务端升级入口；业务背景：验证服务层外层 catch 对阶段 A 异步拒绝的脱敏；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+      await upgradeSingleWorkspaceToMultiRepo(upgradeFailApi, settings, { // 改动原因：触发升级流程；业务背景：在源工作区 refresh 阶段抛出敏感异常；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        sourceWorkspaceId: "ws-r1-upgrade-src", // 改动原因：传入源工作区 ID；业务背景：匹配故障桩；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        title: "P1-05 R1 升级脱敏", // 改动原因：传入测试标题；业务背景：满足 Schema 必填校验；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        slug: "p105-r1-upgrade-redact", // 改动原因：传入测试 slug；业务背景：满足 Schema 必填校验；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        sourceAlias: "svc-a", // 改动原因：传入源仓别名；业务背景：满足 Schema 校验；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        sourceBranch: "feat/p105-r1-src", // 改动原因：传入源仓目标分支；业务背景：满足 Schema 校验；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        additionalRepos: [{ projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/p105-r1-b" }], // 改动原因：传入合法追加仓规格；业务背景：满足至少 1 个追加仓 Schema 约束；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+        handoff: { enabled: false }, // 改动原因：关闭 Handoff 聚焦阶段 A 源刷新异常；业务背景：验证阶段 A 异常直达外层 catch 脱敏；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+      }); // 改动原因：结束 upgradeSingleWorkspaceToMultiRepo 调用；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    } catch (err) { // 改动原因：接收预期拒绝异常；业务背景：供下方断言；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+      upgradeErr = err; // 改动原因：保存异常对象；业务背景：供文本与标记校验；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    } // 改动原因：结束异常捕获；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    assert.ok(upgradeErr instanceof Error, "upgradeSingleWorkspaceToMultiRepo 在源刷新异步抛错时必须 rejected"); // 改动原因：断言返回 rejected Error；业务背景：防止静默吞错；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    const upgradeMsg = (upgradeErr as Error).message; // 改动原因：读取脱敏后的异常消息；业务背景：核对脱敏标记与零哨兵泄露；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    assert.ok(upgradeMsg.includes("[REDACTED]"), `upgradeSingleWorkspaceToMultiRepo 异常必须包含 [REDACTED] 标记，实际: ${upgradeMsg}`); // 改动原因：校验包含脱敏标记；业务背景：确认外层 catch 脱敏生效；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    for (const s of sentinels) { // 改动原因：遍历校验三类哨兵凭据；业务背景：确保零原值泄露；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+      assert.ok(!upgradeMsg.includes(s), `upgradeSingleWorkspaceToMultiRepo 异常严禁泄露哨兵 ${s}，实际: ${upgradeMsg}`); // 改动原因：断言不含哨兵原文；业务背景：P1-05 核心安全红线；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    } // 改动原因：结束哨兵遍历；业务背景：结构收尾；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+    assert.deepEqual(upgradeCalls, { sourceRefresh: 1, workspaceCreate: 0, agentCreate: 0, send: 0, setMetadata: 0 }, "upgradeSingleWorkspaceToMultiRepo 源刷新异常时必须零 create/零 send/零写盘"); // 改动原因：断言精确零副作用；业务背景：确保失败路径零残留；影响范围：upgradeSingleWorkspaceToMultiRepo 脱敏单测
+  }); // 改动原因：结束 P1-05 R1 服务层异步脱敏单测；业务背景：结构收尾；影响范围：tests/provisioner.test.ts
 }); // 结束 MRS-001 F1 服务端阻塞项测试套件

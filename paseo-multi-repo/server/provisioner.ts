@@ -4080,7 +4080,7 @@ export async function retryUpgradeHandoff( // 导出升级 Handoff 幂等重试�
   const input = RetryUpgradeHandoffInputSchema.parse(rawInput); // 校验重试入参
   const index = opts.index ?? defaultMultiRepoIndex; // 获取目标多仓内存索引
 
-  return withWorkspaceLock(input.targetWorkspaceId, async () => { // 锁内串行化同一目标多仓的并发重试
+  return await withWorkspaceLock(input.targetWorkspaceId, async () => { // 改动原因：显式 await 锁内异步执行以防止 rejection 绕过外层 try/catch 脱敏（P1-05 R1）；业务背景：修复直接调用 retryUpgradeHandoff 时 targetWorkspace.refresh() 等异步异常泄露凭据原值的问题；影响范围：retryUpgradeHandoff
     const { handle, meta, workspaceDirectory } = await readWorkspaceMultiRepoMeta(paseo, input.targetWorkspaceId, { // 严格刷新目标多仓权威元数据
       strictRefresh: true, // 禁止回退陈旧缓存
     }); // 结束权威元数据读取
