@@ -45,6 +45,19 @@ Multi-project workspace aggregation with Repository Sets, a unified KanDev + Atr
 
 详细说明见 [`paseo-multi-repo/OVERVIEW.md`](./paseo-multi-repo/OVERVIEW.md)。
 
+### 4. `paseo-control-center` — 统一本地控制面（Providers / MCP Hub / Skills / Hooks）
+
+Unified local control plane inside Paseo (`>= 0.18.1`) for managing LLM providers, MCP servers, Skills links, and Hooks across 6 Managed CLIs with transactional takeover and byte-exact restore.
+
+在 Paseo（`>= 0.18.1`）内提供统一本地控制面，覆盖 6 个 Managed CLI 的只读扫描、事务化接管预览与字节级一键还原（默认启动只读零写宿主配置，全链路脱敏与 `0600` 本地凭据库）：
+
+- **Providers & 4+4 LLM 协议网关**：支持多账号池、三厂商 OAuth 与跨协议本地桥接网关（默认回环 `127.0.0.1:3460`）、冷却与自动备号切换。
+- **本地 MCP Hub 与 Magpie 导入**：支持 stdio / HTTP / SSE 上游进程池隔离治理、透明与按需（meta-tools）双模式上下文预算治理，以及 Magpie 只读导入。
+- **Skills 权威源治理**：统一 5-CLI 软链矩阵修复、冲突守卫与 `SKILL.md` 保真编辑。
+- **双层 Hooks 与 Magpie 退场清单**：统一管理 Paseo 与 CLI 双层钩子（内置 `herdr` 保护组硬锁），提供可自检的 Magpie 平滑退场阻断清单。
+
+详细说明与术语定义见 [paseo-control-center/GLOSSARY.md](./paseo-control-center/GLOSSARY.md)。
+
 ---
 
 ## Installation / 安装方式
@@ -58,6 +71,9 @@ paseo plugin add git:davisjiahao/paseo-plugins:session-dock
 
 # 安装 Multi-Repo Workspace
 paseo plugin add git:davisjiahao/paseo-plugins:paseo-multi-repo
+
+# 安装 Control Center
+paseo plugin add git:davisjiahao/paseo-plugins:paseo-control-center
 ```
 
 ---
@@ -68,4 +84,5 @@ paseo plugin add git:davisjiahao/paseo-plugins:paseo-multi-repo
 cd context-handoff && npm install && npm run typecheck && npm test
 cd ../session-dock && npm install && npm run typecheck && npm test
 cd ../paseo-multi-repo && npm install && npm run typecheck && npm test
+cd ../paseo-control-center && npm install && npm run typecheck && npm test
 ```
