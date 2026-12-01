@@ -1,0 +1,97 @@
+docs/specs/multi-repo-phase2/01-prd.md
+  s_23698190c8db02::t_137e267e3525cb 1-273
+docs/specs/multi-repo-phase2/02-impact-analysis.md
+  s_23698190c8db02::t_5afdf5166bfae2 1-213
+docs/specs/multi-repo-phase2/03-tech-spec.md
+  s_23698190c8db02::t_cb46f9ddced2a1 1-992
+docs/specs/multi-repo-phase2/04-test-plan.md
+  s_23698190c8db02::t_ca1173e6a07f97 1-205
+docs/specs/multi-repo-phase2/05-tickets.md
+  s_23698190c8db02::t_1f75918b32b0f4 1-96
+docs/specs/multi-repo-phase2/README.md
+  s_23698190c8db02::t_544b4f6e2befe4 1-70
+paseo-multi-repo/client/changes/BatchCommitModal.tsx
+  s_a1da5d6ab706bc::t_e1276018f25944 1-739
+paseo-multi-repo/client/changes/ConfirmDiscardModal.tsx
+  s_a1da5d6ab706bc::t_5da5dacf6402c8 1-361
+paseo-multi-repo/client/changes/DiffViewer.tsx
+  s_a1da5d6ab706bc::t_2b846a6ba83cb2 13,15-26,30,32,38,46-61,76-89,99-593,598-602,609-613,631-640,649-650,657-658,663-670,686-756,758-764,773-777,780-789,806-815,824-826,829-836,838-868,885-887,890-891,894-915,917-976,979-1002,1004-1061,1064-1070,1075-1076,1078,1093-1099,1101-1125,1145,1150-1155,1190-1324,1326-1365,1369-1413,1518,1541,1561,1595,1609,1730-1748,1752,1783-1787,1794,1800-1839,2009-2141
+paseo-multi-repo/client/changes/FixCommentsModal.tsx
+  s_a1da5d6ab706bc::t_0c4970890b7102 1-1152
+paseo-multi-repo/client/changes/MultiRepoChangesPanel.tsx
+  s_a1da5d6ab706bc::t_75feda0cc80629 1,7,15,17,19,23-24,26-27,31,34-36,53-65,69,72-100,196,199-202,206-209,215,218-221,225-228,233-252,255-259,261-262,266-279,281,285,287,289-290,294-467,470,558-563,570-577,591-596,603-610,615,628-635,657-660,662-664,668-712,714-716,720-722,724-778,780,836-842,848,851-854,858-861,904-910,916,919-922,926-929,978-992,1001-1002,1007-1008,1015,1019,1023-1080,1084-1088,1101-1116,1120-1130,1144-1148,1151,1164-1171,1173,1182,1186-1187,1199,1204-1210,1252-1256,1317-1329,1337-1710,1713,1753-1902,1974-2033,2141-2163,2182-2188,2211-2216,2244-2253,2266-2285,2314-2423,2551-2662,2723,2725,2730-2732,2877-2883,2888-3015,3021-3022,3173-3180,3302,3304-3305,3308-3351,3402-3473,3725-3822
+paseo-multi-repo/client/changes/RepoCommitBox.tsx
+  s_a1da5d6ab706bc::t_c6bc5871be799c 1-538
+paseo-multi-repo/client/changes/changes-actions-model.ts
+  s_a1da5d6ab706bc::t_f6119d841acd78 1-438
+paseo-multi-repo/client/changes/diff-model.ts
+  s_a1da5d6ab706bc::t_280dbc3a7741fc 462-478
+paseo-multi-repo/client/changes/review-comments-model.ts
+  s_a1da5d6ab706bc::t_a062818921466d 1-800
+paseo-multi-repo/client/sidebar/sidebar-model.ts
+  s_a1da5d6ab706bc::t_ea2de4c85f1b50 1428-1454
+paseo-multi-repo/client/store/ui-store.ts
+  s_a1da5d6ab706bc::t_3aea2c16e23aef 2,10-21,27-83,109-112,130-131,168-284,302-303,307-312,321-445,456-464,476-497,753-1100,1105-1108
+paseo-multi-repo/client/web.ts
+  s_a1da5d6ab706bc::t_80a277b7fc4ebc 55-56,58-72
+paseo-multi-repo/index.server.ts
+  s_a1da5d6ab706bc::t_33dce9eef05937 4,11,18-19,30,49-50,180-227
+paseo-multi-repo/server/git-actions.ts
+  s_a1da5d6ab706bc::t_4f9dc382158b73 1-1388
+paseo-multi-repo/server/git-engine.ts
+  s_a1da5d6ab706bc::t_da8d337e84eae0 9,18-19,38-47,51,75-176,394-396,398-412,414-440,445-450,453,482-513,516-542,580-583,585-638,709-716,728,742-747,779-783,812-814,835,885,887,897,903,959,966,975-978,987
+paseo-multi-repo/server/git-exec.ts
+  s_a1da5d6ab706bc::t_62c0e31483bf06 1-2,32,38-107,112-148,151-155,167,180-182,185-187,189-193,199-231,234-240,247-250,256-261,263,265,267-288,292-293,297,309,318,325-335,338-343,346-349,351-352,354,356,365,370-576,579-580,582-613,616-700,702-788
+paseo-multi-repo/server/git-watcher.ts
+  s_a1da5d6ab706bc::t_cd03652f8a4451 51-53,61-62,81-82,100-113,119,196-209,223-229,233-238,253,267-276,536,556-569,576-577
+paseo-multi-repo/server/provisioner.ts
+  s_a1da5d6ab706bc::t_322a2d2779df0b 29-34,37-42,118,264-338,662,664-667,669-673,686-688,697,699-700,715-800,808-811,813,817,823,857,859-861,1229-1231,1236-1237,1239-1275,1280,2017-2250
+paseo-multi-repo/shared/rpc.ts
+  s_23698190c8db02::t_de0fda623bda9f 6-7,17-18,27-30,164-199
+paseo-multi-repo/shared/schema.ts
+  s_23698190c8db02::t_a22caadd5d252d 292-293,340-351,522-738
+paseo-multi-repo/tests/changes-panel-actions.test.ts
+  s_a1da5d6ab706bc::t_8cd53224dc2b82 1-529
+paseo-multi-repo/tests/client-icons.test.ts
+  s_a1da5d6ab706bc::t_b3b611dd1ac50f 23,36,42,47-49,56,62-63
+paseo-multi-repo/tests/e2e/mrp2001-cases.mjs
+  s_a1da5d6ab706bc::t_d53b83e6939d32 1-1482
+paseo-multi-repo/tests/e2e/mrp2001-harness.mjs
+  s_a1da5d6ab706bc::t_3bf9bd8af44589 1-888
+paseo-multi-repo/tests/e2e/paseo-multi-repo.e2e.mjs
+  s_a1da5d6ab706bc::t_b04c5fc64deafd 29-31,45-52,55-56,802-810
+paseo-multi-repo/tests/git-actions.test.ts
+  s_a1da5d6ab706bc::t_109a3a4e4e158a 1-2734
+paseo-multi-repo/tests/project-browser.test.ts
+  s_a1da5d6ab706bc::t_e1c003ea27c25a 873
+paseo-multi-repo/tests/review-comments-model.test.ts
+  s_a1da5d6ab706bc::t_61a79d6862fbd3 1-833
+paseo-multi-repo/tests/schema.test.ts
+  s_23698190c8db02::t_dbadd3fbc63a83 8-9,12,15-17,28,33,35-38,44,51,58-59,68,362-548
+paseo-multi-repo/tests/ui-store.test.ts
+  s_a1da5d6ab706bc::t_e7f00e268d8ad2 482-1218
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2611291255.36",
+  "base_commit_sha": "39f36107fe622aa2d0656b32412c672b179eddce",
+  "prompts": {},
+  "sessions": {
+    "s_23698190c8db02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1fca335d-2872-4b50-a089-93ce99ba30f6",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_a1da5d6ab706bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1d4c5310-5801-4e1b-b91a-53eb10ec6826",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
