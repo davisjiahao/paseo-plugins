@@ -14,8 +14,22 @@ import {
   type PaseoServerLike,
 } from "./server/handoff-engine";
 import { HandoffStateStore } from "./server/state";
-// 引入服务端环境变量阈值解析工具，在插件启动与配置读取路径透传 AGENT_CTX_* 优先覆盖；业务背景：确保插件重载与 Hook 共用统一阈值源；影响范围：index.server.ts。
-import { formatEnvOverridesSummary, resolveEffectiveSettings } from "./server/env-thresholds";
+// 引入双向阈值同步 RPC 契约，向客户端设置页暴露快照查询与按组保存接口；业务背景：DEC-01 双向同步通信契约；影响范围：index.server.ts。
+import { getThresholdSnapshotRpc, saveThresholdGroupRpc } from "./shared/rpc";
+// 引入服务端环境变量阈值解析、快照构建、原子回写与 launchctl 同步工具；业务背景：确保插件重载、RPC 双向保存与 Hook 共用统一阈值源；影响范围：index.server.ts。
+import {
+  buildThresholdSnapshot,
+  formatEnvOverridesSummary,
+  formatSafeEnvFileError,
+  MAX_THRESHOLD_TOKENS,
+  MIN_THRESHOLD_TOKENS,
+  resolveEffectiveSettings,
+  resolveThresholdEnvFilePath,
+  syncLaunchctlKeys,
+  writeThresholdEnvFileAtomic,
+  type RunSyncCommand,
+  type ThresholdEnvVar,
+} from "./server/env-thresholds";
 
 function extractSettings(state: PluginSettingsState<typeof contextHandoffSettingsSchema>): ContextHandoffSettings {
   if (state.status !== "ready") return DEFAULT_SETTINGS;
@@ -33,6 +47,14 @@ export interface ServerContributionOverrides {
   env?: NodeJS.ProcessEnv;
   // 允许测试注入独立阈值 .env 文件路径（传 null 禁用文件读取）；业务背景：服务端入口单测隔离；影响范围：ServerContributionOverrides。
   thresholdEnvFile?: string | null;
+  // 允许测试注入独立同步脚本路径（默认 ~/.agents/scripts/apply-context-thresholds-env.sh）；业务背景：DEC-05 零宿主污染测试接缝；影响范围：ServerContributionOverrides。
+  applyScriptPath?: string;
+  // 允许测试注入独立同步状态文件路径（透传至子进程 AGENT_CTX_SYNC_STATE_FILE）；业务背景：单测与隔离 E2E 零污染；影响范围：ServerContributionOverrides。
+  syncStateFilePath?: string;
+  // 允许测试注入独立 mock launchctl 路径（透传至子进程 AGENT_CTX_LAUNCHCTL_BIN）；业务背景：绝不调用真实 /bin/launchctl；影响范围：ServerContributionOverrides。
+  launchctlBin?: string;
+  // 允许测试注入无副作用同步命令执行器，用于屏障阻塞、超时与失败模拟；业务背景：DEC-05 测试接缝；影响范围：ServerContributionOverrides。
+  runSyncCommand?: RunSyncCommand;
 }
 
 // Paseo 0.18.1 runtime 暂未向 contribute() 传入 paseo，仅用最小类型扩展兼容支持启动挂载的宿主；影响范围：启动恢复检测。
@@ -56,13 +78,30 @@ export default function contribute(
   let cachedSettings: ContextHandoffSettings = DEFAULT_SETTINGS;
   let restorePromise: Promise<void> | null = null;
 
+  // 固定当前插件实例与 handoff-engine 共享的同一 env 对象引用，使保存后原位更新对当前 Daemon 立即生效；业务背景：AC-4/TC-CHTS-14 同引用热生效；影响范围：engineDeps 与 RPC handlers。
+  const effectiveEnv: NodeJS.ProcessEnv = overrides?.env ?? process.env;
+  // 维护进程内串行互斥队列，确保并发 saveThresholdGroup 按 FIFO 顺序执行且单次异常后队尾自动恢复；业务背景：DEC-05/TC-CHTS-27；影响范围：saveThresholdGroupRpc handler。
+  let envSyncQueue: Promise<void> = Promise.resolve();
+  // 将任意异步写入任务压入进程内串行队列，无论成功或抛错均恢复队尾防止后续请求死锁；业务背景：03-tech-spec §4.3 队列自愈契约；影响范围：enqueueEnvSync。
+  const enqueueEnvSync = <T>(task: () => Promise<T>): Promise<T> => {
+    // 将本次任务串联到当前队尾；影响范围：run。
+    const run = envSyncQueue.then(task);
+    // 无论 run 成功或异常都将队列尾重置为已解决空 Promise，保证后续任务不阻塞；影响范围：envSyncQueue。
+    envSyncQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    // 向当前调用方返回其自身任务结果或异常；影响范围：返回值。
+    return run;
+  };
+
   const engineDeps: HandoffEngineDeps = {
     store,
     scheduler,
     ...(overrides?.now ? { now: overrides.now } : {}),
     ...(overrides?.logger ? { logger: overrides.logger } : {}),
-    // 透传可选注入的 env 与 thresholdEnvFile，确保插件入口与 handleAgentTurnAfter 使用同一环境变量覆盖上下文；业务背景：统一运行时与单测注入；影响范围：engineDeps。
-    ...(overrides?.env !== undefined ? { env: overrides.env } : {}),
+    // 透传共享 effectiveEnv 与可选 thresholdEnvFile，确保插件入口、RPC 原位更新与 handleAgentTurnAfter 使用同一对象引用；业务背景：统一运行时热生效与单测注入；影响范围：engineDeps。
+    env: effectiveEnv,
     ...(overrides?.thresholdEnvFile !== undefined ? { thresholdEnvFile: overrides.thresholdEnvFile } : {}),
     getSettings: async () => {
       try {
@@ -100,7 +139,7 @@ export default function contribute(
       // 启动预读完成后检测当前是否生效 AGENT_CTX_* 环境变量覆盖并打印白名单摘要；业务背景：便于确认插件重载后已接管统一阈值配置；影响范围：启动日志。
       const { envOverrides } = resolveEffectiveSettings(
         cachedSettings,
-        overrides?.env,
+        effectiveEnv,
         overrides?.thresholdEnvFile,
       );
       // 仅输出 AGENT_CTX_* 白名单覆盖摘要，绝不打印其他环境变量；影响范围：安全日志。
@@ -117,6 +156,113 @@ export default function contribute(
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
     cachedSettings = extractSettings(state);
   });
+
+  // 注册只读生效阈值快照与按组保存 RPC（传入完整 PluginRpcContract 对象，兼容未实现 handle 的旧测试替身）；业务背景：AC-1~AC-7 双向同步且保持既有测试零破坏；影响范围：getThresholdSnapshotRpc 与 saveThresholdGroupRpc。
+  if (typeof server.handle === "function") {
+    // 注册只读生效阈值快照 RPC（由宿主生命周期自动清理）；业务背景：AC-1 权威生效快照与漂移查询；影响范围：getThresholdSnapshotRpc。
+    server.handle(getThresholdSnapshotRpc, async () => {
+      // 读取最新持久化插件设置作为回退基线；影响范围：storedSettings。
+      const storedSettings = await engineDeps.getSettings();
+      // 复用 buildThresholdSnapshot 生成与 handoff-engine 100% 一致的快照与漂移标志；影响范围：返回值。
+      return buildThresholdSnapshot(storedSettings, effectiveEnv, overrides?.thresholdEnvFile);
+    });
+
+    // 注册按组保存并双向同步阈值 RPC：串行互斥校验、原子回写 .env、原位更新当前 env 并触发 launchctl --force-keys；业务背景：AC-2/3/4/5/7；影响范围：saveThresholdGroupRpc。
+    server.handle(saveThresholdGroupRpc, async (input) =>
+      enqueueEnvSync(async () => {
+        // 1) 服务端二次业务校验：严格要求纯安全整数、[10_000, 10_000_000] 且 handoffTokens < compactTokens，拒绝时零副作用；业务背景：TC-CHTS-05 零副作用门禁；影响范围：validation 阶段。
+        const { group, handoffTokens, compactTokens } = input;
+        if (
+          !Number.isSafeInteger(handoffTokens) ||
+          !Number.isSafeInteger(compactTokens) ||
+          handoffTokens < MIN_THRESHOLD_TOKENS ||
+          handoffTokens > MAX_THRESHOLD_TOKENS ||
+          compactTokens < MIN_THRESHOLD_TOKENS ||
+          compactTokens > MAX_THRESHOLD_TOKENS
+        ) {
+          // 返回参数范围/整数校验失败，零文件/进程/同步副作用；影响范围：validation 错误响应。
+          return {
+            ok: false as const,
+            stage: "validation" as const,
+            error: `阈值必须是 ${MIN_THRESHOLD_TOKENS} 到 ${MAX_THRESHOLD_TOKENS} 之间的整数`,
+          };
+        }
+        if (handoffTokens >= compactTokens) {
+          // 返回倒挂校验失败，零副作用；影响范围：validation 错误响应。
+          return {
+            ok: false as const,
+            stage: "validation" as const,
+            error: "Handoff 阈值必须严格小于 /compact 阈值",
+          };
+        }
+
+        // 2) 解析目标 .env 路径，若显式禁用（null）则拒绝保存并绝不触碰任何外部路径；业务背景：TC-CHTS-13；影响范围：env-file 阶段。
+        const resolvedEnvFilePath = resolveThresholdEnvFilePath(effectiveEnv, overrides?.thresholdEnvFile);
+        if (resolvedEnvFilePath === null) {
+          // 返回路径已禁用错误；影响范围：env-file 错误响应。
+          return {
+            ok: false as const,
+            stage: "env-file" as const,
+            error: "环境变量文件路径已禁用",
+          };
+        }
+
+        // 3) 映射目标分组对应的 2 个白名单环境变量键名，确保仅触碰本组；业务背景：按组隔离保存；影响范围：handoffEnvVar、compactEnvVar。
+        const [handoffEnvVar, compactEnvVar]: [ThresholdEnvVar, ThresholdEnvVar] =
+          group === "main"
+            ? ["AGENT_CTX_MAIN_HANDOFF_TOKENS", "AGENT_CTX_MAIN_COMPACT_TOKENS"]
+            : ["AGENT_CTX_SUB_HANDOFF_TOKENS", "AGENT_CTX_SUB_COMPACT_TOKENS"];
+
+        // 4) 原子回写 .env 文件；若失败立即返回 stage: "env-file" 脱敏错误，阻断后续进程 env 更新、launchctl 同步与 settings.save()；业务背景：DEC-04/TC-CHTS-19；影响范围：.env 持久化。
+        try {
+          writeThresholdEnvFileAtomic(resolvedEnvFilePath, {
+            [handoffEnvVar]: handoffTokens,
+            [compactEnvVar]: compactTokens,
+          });
+        } catch (error) {
+          // 返回脱敏后的中文安全错误消息（含标准错误码，无堆栈）；影响范围：env-file 错误响应。
+          return {
+            ok: false as const,
+            stage: "env-file" as const,
+            error: formatSafeEnvFileError(error),
+          };
+        }
+
+        // 5) .env 原子替换成功后原位更新与 handoff-engine 共享的 effectiveEnv 两键，使当前 Daemon 立即生效；业务背景：TC-CHTS-14；影响范围：当前进程环境。
+        effectiveEnv[handoffEnvVar] = String(handoffTokens);
+        effectiveEnv[compactEnvVar] = String(compactTokens);
+
+        // 6) 调用 apply-context-thresholds-env.sh --force-keys 同步本组 2 键至 launchd（失败不回滚已生效的 .env 与进程 env，降级返回脱敏 warning）；业务背景：DEC-04/TC-CHTS-15/20；影响范围：launchctl 同步。
+        const syncResult = await syncLaunchctlKeys([handoffEnvVar, compactEnvVar], {
+          resolvedEnvFilePath,
+          ...(overrides?.applyScriptPath !== undefined ? { applyScriptPath: overrides.applyScriptPath } : {}),
+          ...(overrides?.syncStateFilePath !== undefined ? { syncStateFilePath: overrides.syncStateFilePath } : {}),
+          ...(overrides?.launchctlBin !== undefined ? { launchctlBin: overrides.launchctlBin } : {}),
+          baseEnv: effectiveEnv,
+          ...(overrides?.runSyncCommand !== undefined ? { runSyncCommand: overrides.runSyncCommand } : {}),
+        });
+
+        // 7) 重新读取持久化设置并生成最新权威快照返回给设置页刷新状态；影响范围：最终快照。
+        const latestStored = await engineDeps.getSettings();
+        const snapshot = buildThresholdSnapshot(latestStored, effectiveEnv, overrides?.thresholdEnvFile);
+
+        // 按 launchctl 同步结果返回全成功或降级 partial success；影响范围：RPC 响应。
+        if (syncResult.synced) {
+          return {
+            ok: true as const,
+            launchctlSynced: true,
+            snapshot,
+          };
+        }
+        return {
+          ok: true as const,
+          launchctlSynced: false,
+          launchctlWarning: syncResult.warning,
+          snapshot,
+        };
+      }),
+    );
+  }
 
   // 扩展非 turn 生命周期钩子兜底，在无回合事件时（如打开会话、新建/关闭工作区或会话）尽早捕获 paseo 恢复待办；影响范围：重启恢复兜底时机。
   const removeOpenBeforeHook = server.addHook("agent.open.before", async (_payload, { paseo }) => {

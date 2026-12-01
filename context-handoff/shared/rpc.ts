@@ -1,0 +1,87 @@
+// 引入 Paseo 插件 RPC 契约定义工具（零 Node 依赖，供客户端设置页与服务端共享）；业务背景：支撑阈值快照读取与双向保存 RPC；影响范围：context-handoff/shared/rpc.ts。
+import { defineRpc } from "@getpaseo/plugin";
+// 引入 Zod 运行时校验库定义输入输出契约；业务背景：确保 RPC 传输层结构类型严格受控；影响范围：RPC schema 定义。
+import { z } from "zod";
+
+// 定义阈值分组枚举（主 Agent / 子 Agent），供保存接口与前端按组独立提交；业务背景：AC-2/AC-3 按组隔离保存；影响范围：thresholdGroupSchema。
+export const thresholdGroupSchema = z.enum(["main", "sub"]);
+// 定义单个阈值字段的生效来源枚举（进程环境变量 / .env 文件 / 插件设置）；业务背景：AC-1 展示真实生效来源；影响范围：thresholdSourceSchema。
+export const thresholdSourceSchema = z.enum(["process.env", "env-file", "plugin-settings"]);
+// 定义合法阈值整数区间 [10_000, 10_000_000]，与 shared/settings.ts 保持一致；业务背景：输出快照严格约束合法整数；影响范围：thresholdTokensSchema。
+export const thresholdTokensSchema = z.number().int().min(10_000).max(10_000_000);
+
+// 定义单组（主或子）阈值生效快照结构，含生效值、逐字段来源与漂移标志；业务背景：AC-1 快照与漂移提示契约；影响范围：thresholdPairSnapshotSchema。
+export const thresholdPairSnapshotSchema = z.object({
+  // 当前生效的 Handoff 阈值（token）；业务背景：与 handoff-engine 运行时判定 100% 一致；影响范围：主/子快照。
+  handoffTokens: thresholdTokensSchema,
+  // 当前生效的 /compact 兜底阈值（token）；业务背景：与 handoff-engine 运行时判定 100% 一致；影响范围：主/子快照。
+  compactTokens: thresholdTokensSchema,
+  // Handoff 字段当前生效来源；业务背景：支持单组内混合来源逐项展示；影响范围：来源徽标展示。
+  handoffSource: thresholdSourceSchema,
+  // /compact 字段当前生效来源；业务背景：支持单组内混合来源逐项展示；影响范围：来源徽标展示。
+  compactSource: thresholdSourceSchema,
+  // 组内任一键满足 procVal !== null && procVal !== fileVal（含 procVal 合法而 .env 缺失或畸形致 fileVal === null）时为 true；业务背景：准确提示进程环境与 .env 漂移；影响范围：漂移横幅提示。
+  hasDrift: z.boolean(),
+});
+
+// 定义完整阈值快照输出结构（含解析后的 .env 路径与主/子两组快照）；业务背景：CONTRACT-CHTS-01 快照响应模型；影响范围：getThresholdSnapshotRpc 与 saveThresholdGroupRpc。
+export const thresholdSnapshotSchema = z.object({
+  // 解析后的阈值 .env 绝对路径（禁用文件读取时为 null）；业务背景：在设置页展示当前事实源路径；影响范围：路径展示与保存门禁。
+  envFilePath: z.string().nullable(),
+  // 主 Agent 生效阈值与漂移快照；业务背景：驱动主分组输入框回填与来源提示；影响范围：主分组 UI。
+  main: thresholdPairSnapshotSchema,
+  // 子 Agent 生效阈值与漂移快照；业务背景：驱动子分组输入框回填与来源提示；影响范围：子分组 UI。
+  sub: thresholdPairSnapshotSchema,
+});
+
+// 定义只读获取当前生效阈值快照的 RPC 契约；业务背景：解决设置页仅读宿主存储与真实生效值不一致问题（AC-1）；影响范围：index.server.ts 与 settings-screen.tsx。
+export const getThresholdSnapshotRpc = defineRpc({
+  // RPC 方法名（@getpaseo/plugin@0.17.5 运行时强制 /^[a-z][a-z0-9._-]*$/，采用 kebab-case 与同仓 session-dock 一致）；业务背景：供 client useRpc 与 server.handle 双向绑定；影响范围：传输协议。
+  name: "get-threshold-snapshot",
+  // 严格空对象入参，拒绝未知多余字段；业务背景：只读无参快照查询；影响范围：入参校验。
+  input: z.object({}).strict(),
+  // 返回完整生效阈值快照；业务背景：统一前端权威数据源；影响范围：出参校验。
+  output: thresholdSnapshotSchema,
+});
+
+// 仅保留基础结构校验（非数字/缺字段由 Zod 层拒绝）；纯整数区间 [10_000, 10_000_000] 与 handoffTokens < compactTokens 由 handler 统一校验并返回 { ok: false, stage: "validation", error }；业务背景：对齐 03-tech-spec v1.3 §4.1；影响范围：saveThresholdGroupRpc 入参校验。
+export const saveThresholdGroupInputSchema = z.object({
+  // 目标保存分组（"main" 或 "sub"）；业务背景：保证保存操作只触碰本组 2 个键；影响范围：分组路由。
+  group: thresholdGroupSchema,
+  // 待保存的 Handoff 阈值（基础 number 结构校验，具体范围与整数语义由 handler 校验）；业务背景：AC-2 分层校验契约；影响范围：handoffTokens。
+  handoffTokens: z.number(),
+  // 待保存的 /compact 阈值（基础 number 结构校验，具体范围与整数语义由 handler 校验）；业务背景：AC-2 分层校验契约；影响范围：compactTokens。
+  compactTokens: z.number(),
+});
+
+// 定义保存分组阈值的判别联合返回结构，明确区分成功（含 launchctl 降级告警）与阶段性失败；业务背景：AC-5 失败分层阻断策略；影响范围：saveThresholdGroupRpc 出参校验。
+export const saveThresholdGroupOutputSchema = z.discriminatedUnion("ok", [
+  z.object({
+    // 表示 .env 原子回写与当前进程 env 更新均已成功；业务背景：允许前端继续调用 settings.save()；影响范围：成功分支。
+    ok: z.literal(true),
+    // 标记 launchctl 强制同步是否成功；业务背景：区分 success toast 与 warning toast；影响范围：AC-4/AC-5。
+    launchctlSynced: z.boolean(),
+    // 仅在 launchctlSynced 为 false 时返回脱敏后的中文告警信息（不含原始输出/堆栈）；业务背景：AC-5 降级提示；影响范围：前端 warning toast。
+    launchctlWarning: z.string().optional(),
+    // 保存并更新进程 env 后重新计算得到的最新权威快照；业务背景：用于刷新来源徽标与漂移状态；影响范围：前端状态刷新。
+    snapshot: thresholdSnapshotSchema,
+  }),
+  z.object({
+    // 表示校验或 .env 原子回写失败，需阻断 settings.save()；业务背景：DEC-04 阻断策略；影响范围：失败分支。
+    ok: z.literal(false),
+    // 失败所处阶段（参数业务校验失败或 .env 文件写入失败）；业务背景：便于前端精准提示与单测断言；影响范围：失败分类。
+    stage: z.enum(["validation", "env-file"]),
+    // 分阶段安全中文错误提示（含标准错误码，绝不泄露原始堆栈或敏感数据）；业务背景：安全错误输出契约；影响范围：前端 error toast。
+    error: z.string(),
+  }),
+]);
+
+// 定义按组保存并双向同步阈值的 RPC 契约；业务背景：统一驱动 .env 原子回写、当前进程 env 更新与 launchctl 同步；影响范围：index.server.ts 与 settings-screen.tsx。
+export const saveThresholdGroupRpc = defineRpc({
+  // RPC 方法名（@getpaseo/plugin@0.17.5 运行时强制 /^[a-z][a-z0-9._-]*$/，采用 kebab-case 与同仓 session-dock 一致）；业务背景：供 client useRpc 与 server.handle 双向绑定；影响范围：传输协议。
+  name: "save-threshold-group",
+  // 基础结构校验入参 schema；业务背景：将数值业务违规交由 handler 返回 stage: "validation"；影响范围：入参校验。
+  input: saveThresholdGroupInputSchema,
+  // 判别联合出参 schema；业务背景：严格约束成功与失败返回结构；影响范围：出参校验。
+  output: saveThresholdGroupOutputSchema,
+});
