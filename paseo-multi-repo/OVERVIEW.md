@@ -1,29 +1,10 @@
-<!--
-OVERVIEW.md is required to list your plugin in the registry. Keep it beside
-paseo-plugin.json in your repository at the pinned commit and in your npm package.
-Replace this comment with useful facts before publishing.
+# Multi-Repo Workspace
 
-This overview is for people choosing a plugin in Paseo, on the plugin page under
-its install command. README assumes a GitHub audience and includes technical
-details, installation instructions, and badges. Long, AI-generated READMEs leave
-people reading past that material to understand what the plugin does.
+在一个 Paseo 工作区中组织前端、后端等多个 Git 仓库。每个成员使用独立的 Git worktree，侧边栏按成员呈现会话，变更面板按仓库展示文件状态和 Diff。
 
-Write these parts in order, including only what helps someone decide to install:
+- 在 **Settings → Multi-Repo** 保存常用 Repository Sets，从侧边栏或命令面板打开创建向导。
+- 在多仓工作区内由用户或受管 Lead 动态新增和移除服务。插件在移除前检查占用和 Git 状态，并保留操作记录。
+- 从单仓工作区发起升级，创建新的多仓工作区并按需向新 Lead 移交会话上下文。
+- 通过插件的安全归档入口检查本地改动和未推送提交。多仓归档清理会保留存在风险的子仓 worktree。
 
-1. Describe what your plugin is and does in plain terms first.
-2. Explain how it works only when it is not obvious.
-3. Explain setup when needed: settings, accounts, tokens, providers, tools, or
-   other plugins. Include applicable daemon version and operating system
-   requirements. Setup guidance is allowed; installation instructions are not.
-4. Explain capabilities and settings worth understanding, what each option does,
-   what the plugin reads or sends and where, permissions, and known limits.
-
-Length follows complexity; a theme needs one paragraph. Choose headings only
-when they help. Use sentence case and plain factual language, with no em dashes.
-Omit installation commands, badges, changelog, contributing or license sections,
-marketing, and unsupported claims. Avoid implementation filler such as empty
-cleanup functions, theme-token field lists, or lists of absent features.
-
-To translate the overview, add a whole copy beside this file named for the
-language, such as OVERVIEW.zh-CN.md. Readers in that language see it instead.
--->
+宿主最低版本以 [插件清单](./paseo-plugin.json) 为准。开发验证见 [E2E 说明](./tests/e2e/README.md)，动态服务和升级流程见 [MRS-001 规格](../docs/specs/multi-repo-service-lifecycle/README.md)。

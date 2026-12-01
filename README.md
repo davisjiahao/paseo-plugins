@@ -34,7 +34,7 @@ Persistent session HUD, progress summary, steer controls, subagent dock & timeli
 
 ### 3. `paseo-multi-repo` — 多项目聚合工作区与按仓只读 Diff
 
-Multi-project workspace aggregation with Repository Sets, a unified KanDev + Atrium sidebar, per-repo read-only Diff viewer, and safe multi-worktree archival (for Paseo `>= 0.18.0`).
+Multi-project workspace aggregation with Repository Sets, a unified KanDev + Atrium sidebar, per-repo read-only Diff viewer, and safe multi-worktree archival. The [plugin manifest](./paseo-multi-repo/paseo-plugin.json) defines the minimum Paseo version.
 
 将多个 Git 仓库（前端、BFF、后端等）聚合成单一 Paseo 多仓工作区并支持同屏协同开发与只读变更审查：
 
