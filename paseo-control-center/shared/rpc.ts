@@ -1,0 +1,745 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin"; // 引入 Paseo 强类型 RPC 与 Subscription 构造器
+import { z } from "zod"; // 引入 Zod 定义全部管理面输入输出契约
+import {
+  FileVersionAnchorSchema,
+  ManagedTargetIdSchema,
+  PreviewTakeoverResultSchema,
+  RuntimeStatusViewSchema,
+  SnapshotSummarySchema,
+  TakeoverDimensionSchema,
+  TargetInspectionSchema,
+  TxJournalEntrySchema,
+} from "./types"; // 引入 T0 核心共享领域 Schema
+
+// 改动原因：冻结 CONTRACT-PCC-pcc-002 全部管理面 RPC 与事件流契约；业务背景：使 T0 与 M1–M4 零冲突对接且确保所有管理操作仅走 Paseo 认证通道；影响范围：index.server.ts、M1–M4 modules、client/
+
+// ==================== 1. CLI 探测、接管、还原与事务对账（T0 Core） ====================
+
+export const cliScanRpc = defineRpc({ // 只读扫描 6 个（或单个）受管目标状态，零写入
+  name: "pcc.cli.scan", // 合规 RPC 传输名
+  input: z.object({
+    targetId: ManagedTargetIdSchema.optional(), // 省略时扫描全部 6 目标
+  }),
+  output: z.object({
+    ok: z.literal(true), // 扫描成功标记
+    activePort: z.number().int(), // 参照的活跃端口
+    gatewayTokenEpoch: z.number().int().nonnegative(), // 参照的本地 Token 纪元
+    targets: z.array(TargetInspectionSchema), // 探测结果列表
+  }),
+});
+
+export const cliPreviewTakeoverRpc = defineRpc({ // 预览接管差异并返回锁内校验锚点 expectedFiles
+  name: "pcc.cli.preview_takeover", // 严格匹配 03 §4.2.2
+  input: z.object({
+    targetId: ManagedTargetIdSchema, // 目标 CLI
+    dimensions: z.array(TakeoverDimensionSchema).min(1), // 选中的接管维度（非空）
+  }),
+  output: PreviewTakeoverResultSchema, // 允许返回锚点与脱敏 Diff，否则返回结构化拒绝码
+});
+
+export const TakeoverOutputSchema = z.discriminatedUnion("status", [ // 接管事务全部确定态与未知态出参（§4.2.2）
+  z.object({ // 成功提交态
+    status: z.literal("committed"),
+    opId: z.string().min(1),
+    snapshotId: z.string().min(1),
+    targetStatus: z.literal("TakenOver"),
+  }),
+  z.object({ // 写前拒绝态（零目标写）
+    status: z.literal("rejected"),
+    opId: z.string().min(1),
+    code: z.enum([
+      "PREVIEW_STALE",
+      "CONCURRENT_OP",
+      "SNAPSHOT_FAILED",
+      "JOURNAL_INIT_FAILED",
+      "GATEWAY_NOT_READY",
+      "PARSE_ERROR",
+      "DIMENSION_NOT_APPLICABLE",
+    ]),
+    message: z.string().min(1),
+  }),
+  z.object({ // 写入或读回失败并已自动回滚至原前像
+    status: z.literal("rolled_back"),
+    opId: z.string().min(1),
+    snapshotId: z.string().min(1),
+    error: z.string().min(1),
+  }),
+  z.object({ // 写入失败且自动回滚亦失败（需人工按 snapshotPath 恢复）
+    status: z.literal("rollback_failed"),
+    opId: z.string().min(1),
+    snapshotId: z.string().min(1),
+    snapshotPath: z.string().min(1),
+    error: z.string().min(1),
+  }),
+  z.object({ // 终态 journal 重试仍失败，需 UI 对账
+    status: z.literal("unknown_journal_persist_failed"),
+    opId: z.string().min(1),
+    attemptedFinalState: z.enum(["committed", "rolled_back", "rollback_failed"]),
+    snapshotId: z.string().min(1),
+    snapshotPath: z.string().min(1),
+    error: z.string().min(1),
+  }),
+]);
+export type TakeoverOutput = z.infer<typeof TakeoverOutputSchema>; // 接管出参类型
+
+export const cliTakeoverRpc = defineRpc({ // 显式确认接管目标配置（强制锁内校验 expectedFiles）
+  name: "pcc.cli.takeover", // 严格匹配 03 §4.2.2
+  input: z.object({
+    opId: z.string().min(1), // 客户端生成的唯一操作 ID
+    targetId: ManagedTargetIdSchema, // 目标 CLI
+    dimensions: z.array(TakeoverDimensionSchema).min(1), // 接管维度
+    expectedFiles: z.array(FileVersionAnchorSchema), // 预览阶段获取的文件版本锚点
+  }),
+  output: TakeoverOutputSchema, // 完整接管结果判别联合
+});
+
+export const RestoreOutputSchema = z.discriminatedUnion("status", [ // 双前像还原事务全部状态出参（§4.2.2）
+  z.object({ // 正常还原完成
+    status: z.literal("restored"),
+    opId: z.string().min(1),
+    sourceSnapshotId: z.string().min(1),
+    preRestoreImageId: z.string().min(1),
+  }),
+  z.object({ // 磁盘已与源快照 100% 一致，幂等跳过零写
+    status: z.literal("idempotent"),
+    opId: z.string().min(1),
+    sourceSnapshotId: z.string().min(1),
+  }),
+  z.object({ // 写前预检拒绝（零目标写）
+    status: z.literal("rejected"),
+    opId: z.string().min(1),
+    code: z.enum(["SNAPSHOT_CORRUPT", "CONCURRENT_OP", "PRE_IMAGE_FAILED", "JOURNAL_INIT_FAILED"]),
+    message: z.string().min(1),
+  }),
+  z.object({ // 还原中途失败并已回滚至还原开始前像 preRestoreImageId
+    status: z.literal("rolled_back_to_pre_restore"),
+    opId: z.string().min(1),
+    sourceSnapshotId: z.string().min(1),
+    preRestoreImageId: z.string().min(1),
+    error: z.string().min(1),
+  }),
+  z.object({ // 还原失败且二次回滚亦失败（返回双快照路径供人工恢复）
+    status: z.literal("rollback_failed"),
+    opId: z.string().min(1),
+    sourceSnapshotId: z.string().min(1),
+    sourceSnapshotPath: z.string().min(1),
+    preRestoreImageId: z.string().min(1),
+    preRestoreImagePath: z.string().min(1),
+    error: z.string().min(1),
+  }),
+  z.object({ // 终态 journal 重试耗尽
+    status: z.literal("unknown_journal_persist_failed"),
+    opId: z.string().min(1),
+    attemptedFinalState: z.enum(["committed", "rolled_back", "rollback_failed"]),
+    sourceSnapshotId: z.string().min(1),
+    sourceSnapshotPath: z.string().min(1),
+    preRestoreImageId: z.string().min(1),
+    preRestoreImagePath: z.string().min(1),
+    error: z.string().min(1),
+  }),
+]);
+export type RestoreOutput = z.infer<typeof RestoreOutputSchema>; // 还原出参类型
+
+export const cliRestoreRpc = defineRpc({ // 按指定 sourceSnapshotId 执行一键双前像还原
+  name: "pcc.cli.restore", // 严格匹配 03 §4.2.2
+  input: z.object({
+    opId: z.string().min(1), // 还原操作独立 opId
+    snapshotId: z.string().min(1), // 目标源快照 ID
+  }),
+  output: RestoreOutputSchema, // 还原结果判别联合
+});
+
+export const cliSnapshotsRpc = defineRpc({ // 查询历史快照清单（支持按 targetId 过滤）
+  name: "pcc.cli.snapshots", // 对应 T0 快照管理入口
+  input: z.object({
+    targetId: ManagedTargetIdSchema.optional(), // 可选目标过滤
+  }),
+  output: z.object({
+    ok: z.literal(true), // 查询成功
+    snapshots: z.array(SnapshotSummarySchema), // 按时间倒序排列的快照摘要列表
+  }),
+});
+
+export const txGetRpc = defineRpc({ // 查询指定 opId 的事务日志与当前进程内活跃状态（UI Unknown 对账）
+  name: "pcc.tx.get", // 严格匹配 03 §4.2.2
+  input: z.object({
+    opId: z.string().min(1), // 待对账操作 ID
+  }),
+  output: z.object({
+    found: z.boolean(), // tx-journal.json 中是否找到该记录
+    activeInProcess: z.boolean(), // 该 opId 是否仍在当前进程互斥锁内执行
+    tx: TxJournalEntrySchema.optional(), // 命中时的事务详情
+  }),
+});
+
+// ==================== 2. Runtime 管理 RPC（T0 Core） ====================
+
+export const runtimeStatusRpc = defineRpc({ // 查询本地数据面运行态、端口冲突与脱敏 Token 纪元
+  name: "pcc.runtime.status",
+  input: z.object({}),
+  output: RuntimeStatusViewSchema,
+});
+
+export const runtimeRestartRpc = defineRpc({ // 应用最新端口或重新尝试绑定数据面监听
+  name: "pcc.runtime.restart",
+  input: z.object({
+    port: z.number().int().min(1024).max(65535).optional(), // 可选指定重启端口（省略时读取当前设置）
+  }),
+  output: RuntimeStatusViewSchema,
+});
+
+export const runtimeRotateTokenRpc = defineRpc({ // 轮换本地数据面 Bearer Token 并递增纪元
+  name: "pcc.runtime.rotate_token",
+  input: z.object({}),
+  output: z.object({
+    ok: z.literal(true),
+    epoch: z.number().int().positive(), // 新 Token 纪元
+    masked: z.string().min(1), // 脱敏后的新 Token 掩码
+  }),
+});
+
+// ==================== 3. Providers & OAuth 契约（M1 接管实现，T0 冻结签名） ====================
+
+export const OAuthProviderSchema = z.enum(["codex", "claude", "antigravity"]); // 支持 OAuth 登录的 3 个厂商
+
+export const oauthStartRpc = defineRpc({ // 启动厂商 OAuth 授权会话（§4.2.2）
+  name: "pcc.oauth.start",
+  input: z.object({
+    provider: OAuthProviderSchema,
+    accountLabel: z.string().trim().min(1),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      sessionId: z.string().min(1),
+      state: z.string().min(1),
+      authorizeUrl: z.string().url(),
+      callbackMode: z.enum(["local", "paste"]),
+      expiresAt: z.number().int(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.literal("OAUTH_CONFIG_INVALID"),
+      message: z.string().min(1),
+    }),
+  ]),
+});
+
+export const oauthSubmitCallbackRpc = defineRpc({ // 提交回调 URL 或授权码完成令牌交换（§4.2.2）
+  name: "pcc.oauth.submit_callback",
+  input: z.object({
+    sessionId: z.string().min(1),
+    callbackUrlOrCode: z.string().min(1),
+    state: z.string().optional(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      accountId: z.string().min(1),
+      credentialEpoch: z.number().int().positive(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.enum(["STATE_MISMATCH", "SESSION_EXPIRED", "SESSION_ALREADY_CONSUMED", "EXCHANGE_FAILED"]),
+      message: z.string().min(1),
+    }),
+  ]),
+});
+
+export const oauthStatusRpc = defineRpc({ // 查询 OAuth 会话状态（§4.2.2）
+  name: "pcc.oauth.status",
+  input: z.object({ sessionId: z.string().min(1) }),
+  output: z.object({
+    sessionId: z.string().min(1),
+    status: z.enum(["pending", "completed", "cancelled", "expired", "failed"]),
+    accountId: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const oauthCancelRpc = defineRpc({ // 取消在途 OAuth 会话（§4.2.2）
+  name: "pcc.oauth.cancel",
+  input: z.object({ sessionId: z.string().min(1) }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), status: z.literal("cancelled") }),
+    z.object({ ok: z.literal(false), code: z.enum(["SESSION_NOT_FOUND", "ALREADY_COMPLETED"]) }),
+  ]),
+});
+
+export const ProviderProtocolSchema = z.enum(["openai_chat", "openai_responses", "anthropic_messages", "gemini"]); // 四类上游协议
+
+export const UpstreamAccountViewSchema = z.object({ // 脱敏后的上游账号只读视图（绝不含明文密钥/Token）
+  accountId: z.string().min(1),
+  label: z.string().min(1),
+  protocol: ProviderProtocolSchema,
+  authType: z.enum(["api_key", "oauth"]),
+  oauthProvider: OAuthProviderSchema.optional(),
+  baseUrl: z.string().min(1),
+  maskedSecret: z.string(),
+  disabled: z.boolean(),
+  state: z.enum(["active", "cooldown", "auth_expired", "disabled"]),
+  cooldownUntil: z.number().int().nullable(),
+  credentialEpoch: z.number().int().nonnegative(),
+  models: z.array(z.string()).default([]),
+});
+
+export const RoutingGroupViewSchema = z.object({ // 路由组只读视图
+  groupId: z.string().min(1),
+  name: z.string().min(1),
+  modelAlias: z.string().min(1),
+  members: z.array(z.object({ accountId: z.string().min(1), upstreamModel: z.string().min(1) })),
+});
+
+export const providersListRpc = defineRpc({ // 列出全部脱敏上游账号与路由组
+  name: "pcc.providers.list",
+  input: z.object({}),
+  output: z.object({
+    ok: z.literal(true),
+    accounts: z.array(UpstreamAccountViewSchema),
+    groups: z.array(RoutingGroupViewSchema),
+  }),
+});
+
+export const providersUpsertAccountRpc = defineRpc({ // 新增或更新 API Key / 中转上游账号
+  name: "pcc.providers.upsert_account",
+  input: z.object({
+    accountId: z.string().min(1).optional(),
+    label: z.string().trim().min(1),
+    protocol: ProviderProtocolSchema,
+    baseUrl: z.string().url(),
+    apiKey: z.string().min(1).optional(),
+    models: z.array(z.string()).optional(),
+    disabled: z.boolean().optional(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), account: UpstreamAccountViewSchema }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const providersDeleteAccountRpc = defineRpc({ // 删除上游账号及其 Vault 凭据
+  name: "pcc.providers.delete_account",
+  input: z.object({ accountId: z.string().min(1) }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), accountId: z.string() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const providersToggleAccountRpc = defineRpc({ // 启停上游账号（走 AccountCommitMutex）
+  name: "pcc.providers.toggle_account",
+  input: z.object({ accountId: z.string().min(1), disabled: z.boolean() }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), account: UpstreamAccountViewSchema }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const providersTestAccountRpc = defineRpc({ // 探测上游账号连通性（不偷偷修改启停态）
+  name: "pcc.providers.test_account",
+  input: z.object({ accountId: z.string().min(1), model: z.string().optional() }),
+  output: z.object({
+    ok: z.boolean(),
+    latencyMs: z.number().nonnegative(),
+    statusCode: z.number().int().optional(),
+    message: z.string(),
+  }),
+});
+
+export const providersUpsertGroupRpc = defineRpc({ // 新增或更新路由组（重名拒绝）
+  name: "pcc.providers.upsert_group",
+  input: z.object({
+    groupId: z.string().min(1).optional(),
+    name: z.string().trim().min(1),
+    modelAlias: z.string().trim().min(1),
+    members: z.array(z.object({ accountId: z.string().min(1), upstreamModel: z.string().min(1) })),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), group: RoutingGroupViewSchema }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const providersDeleteGroupRpc = defineRpc({ // 删除路由组
+  name: "pcc.providers.delete_group",
+  input: z.object({ groupId: z.string().min(1) }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), groupId: z.string() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+// ==================== 4. MCP Hub 与 Magpie 导入契约（M2 接管实现，T0 冻结签名） ====================
+
+export const McpServerInputSchema = z.object({ // MCP 上游服务定义入参
+  serverId: z.string().trim().min(1),
+  name: z.string().trim().min(1),
+  transport: z.enum(["stdio", "http", "sse"]),
+  enabled: z.boolean().default(true),
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  cwd: z.string().optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  url: z.string().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+});
+export type McpServerInput = z.infer<typeof McpServerInputSchema>; // MCP 服务入参类型
+
+export const McpServerViewSchema = z.object({ // 脱敏后的 MCP 上游视图
+  serverId: z.string().min(1),
+  name: z.string().min(1),
+  transport: z.enum(["stdio", "http", "sse"]),
+  enabled: z.boolean(),
+  url: z.string().optional(),
+  command: z.string().optional(),
+  status: z.enum(["ready", "connecting", "degraded", "offline", "disabled"]),
+  configRevision: z.number().int().nonnegative(),
+  toolCount: z.number().int().nonnegative(),
+  dependsOnMagpie: z.boolean(),
+  lastError: z.string().nullable(),
+});
+
+export const McpEndpointViewSchema = z.object({ // 按 agent 隔离的 MCP 端点视图
+  agentId: z.string().min(1),
+  mode: z.enum(["transparent", "meta-tool"]),
+  toolCount: z.number().int().nonnegative(),
+  utf8Bytes: z.number().int().nonnegative(),
+  overBudget: z.boolean(),
+  serverPolicies: z.array(
+    z.object({
+      serverId: z.string().min(1),
+      enabled: z.boolean(),
+      disabledTools: z.array(z.string()),
+    }),
+  ),
+});
+
+export const mcpListRpc = defineRpc({ // 列出全部 MCP 上游服务、缓存工具与各端点预算策略
+  name: "pcc.mcp.list",
+  input: z.object({}),
+  output: z.object({
+    ok: z.literal(true),
+    servers: z.array(McpServerViewSchema),
+    endpoints: z.array(McpEndpointViewSchema),
+  }),
+});
+
+export const mcpUpsertServerRpc = defineRpc({ // 新增或替换 MCP 上游（递增 configRevision 并淘汰旧连接/缓存）
+  name: "pcc.mcp.upsert_server",
+  input: McpServerInputSchema,
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), serverId: z.string(), configRevision: z.number().int().positive() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const mcpDeleteServerRpc = defineRpc({ // 删除 MCP 上游并淘汰连接/缓存
+  name: "pcc.mcp.delete_server",
+  input: z.object({ serverId: z.string().min(1) }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), serverId: z.string(), configRevision: z.number().int().positive() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const mcpRestartServerRpc = defineRpc({ // 重启 MCP 上游服务并刷新工具列表
+  name: "pcc.mcp.restart_server",
+  input: z.object({ serverId: z.string().min(1) }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), serverId: z.string(), configRevision: z.number().int().positive() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const mcpSetEndpointModeRpc = defineRpc({ // 切换单端点透明/元工具模式并下发 list_changed
+  name: "pcc.mcp.set_endpoint_mode",
+  input: z.object({
+    agentId: z.string().min(1),
+    mode: z.enum(["transparent", "meta-tool"]),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      agentId: z.string(),
+      toolCount: z.number().int().nonnegative(),
+      utf8Bytes: z.number().int().nonnegative(),
+      overBudget: z.boolean(),
+    }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const mcpSetToolPolicyRpc = defineRpc({ // 设置单端点下某上游服务与细粒度工具权限
+  name: "pcc.mcp.set_tool_policy",
+  input: z.object({
+    agentId: z.string().min(1),
+    serverId: z.string().min(1),
+    enabled: z.boolean(),
+    disabledTools: z.array(z.string()),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      agentId: z.string(),
+      toolCount: z.number().int().nonnegative(),
+      utf8Bytes: z.number().int().nonnegative(),
+      overBudget: z.boolean(),
+    }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const mcpImportMagpiePreviewRpc = defineRpc({ // 只读扫描 ~/.config/magpie/library.json 预览导入项
+  name: "pcc.mcp.import_magpie_preview",
+  input: z.object({ sourceDir: z.string().optional() }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      totalCount: z.number().int().nonnegative(),
+      items: z.array(
+        z.object({
+          serverId: z.string(),
+          name: z.string(),
+          transport: z.enum(["stdio", "http", "sse"]).optional(),
+          valid: z.boolean(),
+          conflict: z.boolean(),
+          dependsOnMagpie: z.boolean(),
+          warning: z.string().optional(),
+        }),
+      ),
+      unmanagedClients: z.array(z.string()),
+    }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const mcpImportMagpieApplyRpc = defineRpc({ // 应用 Magpie 只读导入（冲突默认 skip，可选 overwrite）
+  name: "pcc.mcp.import_magpie_apply",
+  input: z.object({
+    sourceDir: z.string().optional(),
+    conflictStrategy: z.enum(["skip", "overwrite"]).default("skip"),
+    selectedServerIds: z.array(z.string()).optional(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      imported: z.array(z.string()),
+      skipped: z.array(z.string()),
+      invalid: z.array(z.object({ serverId: z.string(), reason: z.string() })),
+    }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+// ==================== 5. Skills 治理契约（M3 接管实现，T0 冻结签名） ====================
+
+export const skillsListRpc = defineRpc({ // 扫描权威源 ~/.agents/skills/ 及 5-CLI 软链状态矩阵
+  name: "pcc.skills.list",
+  input: z.object({}),
+  output: z.object({
+    ok: z.literal(true),
+    authorityDir: z.string(),
+    skills: z.array(
+      z.object({
+        slug: z.string(),
+        name: z.string(),
+        description: z.string().optional(),
+        skillFilePath: z.string(),
+        links: z.record(
+          z.string(),
+          z.object({
+            state: z.enum(["linked", "unlinked", "broken", "drifted", "conflict_dir", "conflict_file"]),
+            linkPath: z.string(),
+            actualTarget: z.string().nullable(),
+          }),
+        ),
+      }),
+    ),
+  }),
+});
+
+export const skillsToggleLinkRpc = defineRpc({ // 排他创建或移除单个 CLI 的 Skill 软链
+  name: "pcc.skills.toggle_link",
+  input: z.object({
+    slug: z.string().min(1),
+    targetId: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
+    enabled: z.boolean(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), slug: z.string(), targetId: z.string(), state: z.string() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const skillsReadDocRpc = defineRpc({ // 读取指定 Skill 的 SKILL.md 正文与元数据
+  name: "pcc.skills.read_doc",
+  input: z.object({ slug: z.string().min(1) }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), slug: z.string(), rawContent: z.string(), body: z.string() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const skillsSaveDocRpc = defineRpc({ // 校验并保存 SKILL.md（保留原 front matter 未知字段）
+  name: "pcc.skills.save_doc",
+  input: z.object({ slug: z.string().min(1), body: z.string(), name: z.string().optional(), description: z.string().optional() }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), slug: z.string() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+// ==================== 6. Hooks 与 Magpie 退场清单契约（M4 接管实现，T0 冻结签名） ====================
+
+export const hooksListRpc = defineRpc({ // 列出 5 CLI 本地 Hooks（含受保护锁标记）与 Paseo 生命周期规则
+  name: "pcc.hooks.list",
+  input: z.object({}),
+  output: z.object({
+    ok: z.literal(true),
+    cliGroups: z.array(
+      z.object({
+        groupId: z.string(),
+        targetId: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
+        filePath: z.string(),
+        owner: z.enum(["user", "herdr", "external-unknown"]),
+        locked: z.boolean(),
+        reason: z.string().optional(),
+        entries: z.array(z.record(z.string(), z.unknown())),
+      }),
+    ),
+    paseoRules: z.array(
+      z.object({
+        ruleId: z.string(),
+        event: z.string(),
+        enabled: z.boolean(),
+        description: z.string(),
+      }),
+    ),
+    recentLogs: z.array(
+      z.object({
+        ts: z.string(),
+        ruleId: z.string(),
+        event: z.string(),
+        durationMs: z.number(),
+        status: z.enum(["ok", "error"]),
+        detail: z.string().optional(),
+      }),
+    ),
+  }),
+});
+
+export const hooksUpdateCliGroupRpc = defineRpc({ // 编辑用户组本地 CLI Hooks（对 herdr/external-unknown 硬拒绝）
+  name: "pcc.hooks.update_cli_group",
+  input: z.object({
+    groupId: z.string().min(1),
+    targetId: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
+    entries: z.array(z.record(z.string(), z.unknown())),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), snapshotId: z.string() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const hooksTogglePaseoRuleRpc = defineRpc({ // 启停 Paseo 生命周期钩子规则
+  name: "pcc.hooks.toggle_paseo_rule",
+  input: z.object({ ruleId: z.string().min(1), enabled: z.boolean() }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), ruleId: z.string(), enabled: z.boolean() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const retirementSelfCheckRpc = defineRpc({ // 对已接管目标执行绑定有效配置指纹/端口/Token 纪元的连通自检（§4.2.2）
+  name: "pcc.retirement.self_check",
+  input: z.object({ targetId: ManagedTargetIdSchema.optional() }),
+  output: z.object({
+    checkedAt: z.string(),
+    activePort: z.number().int(),
+    gatewayTokenEpoch: z.number().int().nonnegative(),
+    results: z.array(
+      z.object({
+        targetId: ManagedTargetIdSchema,
+        ok: z.boolean(),
+        effectiveConfigFingerprint: z.string(),
+        error: z.string().optional(),
+      }),
+    ),
+  }),
+});
+
+export const retirementStatusRpc = defineRpc({ // 计算 Magpie 安全退场实时清单（§4.2.2/§4.4）
+  name: "pcc.retirement.status",
+  input: z.object({}),
+  output: z.object({
+    safeToRetire: z.boolean(),
+    activePort: z.number().int(),
+    blockers: z.array(
+      z.object({
+        kind: z.enum([
+          "target_magpie_ref",
+          "target_drift_or_unverified",
+          "target_parse_error",
+          "enabled_magpie_mcp",
+        ]),
+        targetOrServerId: z.string(),
+        detail: z.string(),
+      }),
+    ),
+    targets: z.array(TargetInspectionSchema),
+    unmanagedMagpieClients: z.array(z.string()),
+  }),
+});
+
+// ==================== 7. 实时事件推送订阅（T0 Core） ====================
+
+export const eventsStreamSubscription = defineSubscription({ // 统一运行态与状态变更推送流（无明文凭据）
+  name: "pcc.events.stream",
+  input: z.object({}),
+  event: z.object({
+    kind: z.enum(["runtime_changed", "target_changed", "tx_updated", "mcp_changed", "providers_changed", "hooks_changed"]),
+    ts: z.string(),
+    summary: z.string(),
+  }),
+});
+
+export const pccContracts = { // 聚合导出全部 T0+M1..M4 RPC 契约供前后端统一引用
+  cliScan: cliScanRpc,
+  cliPreviewTakeover: cliPreviewTakeoverRpc,
+  cliTakeover: cliTakeoverRpc,
+  cliRestore: cliRestoreRpc,
+  cliSnapshots: cliSnapshotsRpc,
+  txGet: txGetRpc,
+  runtimeStatus: runtimeStatusRpc,
+  runtimeRestart: runtimeRestartRpc,
+  runtimeRotateToken: runtimeRotateTokenRpc,
+  oauthStart: oauthStartRpc,
+  oauthSubmitCallback: oauthSubmitCallbackRpc,
+  oauthStatus: oauthStatusRpc,
+  oauthCancel: oauthCancelRpc,
+  providersList: providersListRpc,
+  providersUpsertAccount: providersUpsertAccountRpc,
+  providersDeleteAccount: providersDeleteAccountRpc,
+  providersToggleAccount: providersToggleAccountRpc,
+  providersTestAccount: providersTestAccountRpc,
+  providersUpsertGroup: providersUpsertGroupRpc,
+  providersDeleteGroup: providersDeleteGroupRpc,
+  mcpList: mcpListRpc,
+  mcpUpsertServer: mcpUpsertServerRpc,
+  mcpDeleteServer: mcpDeleteServerRpc,
+  mcpRestartServer: mcpRestartServerRpc,
+  mcpSetEndpointMode: mcpSetEndpointModeRpc,
+  mcpSetToolPolicy: mcpSetToolPolicyRpc,
+  mcpImportMagpiePreview: mcpImportMagpiePreviewRpc,
+  mcpImportMagpieApply: mcpImportMagpieApplyRpc,
+  skillsList: skillsListRpc,
+  skillsToggleLink: skillsToggleLinkRpc,
+  skillsReadDoc: skillsReadDocRpc,
+  skillsSaveDoc: skillsSaveDocRpc,
+  hooksList: hooksListRpc,
+  hooksUpdateCliGroup: hooksUpdateCliGroupRpc,
+  hooksTogglePaseoRule: hooksTogglePaseoRuleRpc,
+  retirementSelfCheck: retirementSelfCheckRpc,
+  retirementStatus: retirementStatusRpc,
+  eventsStream: eventsStreamSubscription,
+} as const;
