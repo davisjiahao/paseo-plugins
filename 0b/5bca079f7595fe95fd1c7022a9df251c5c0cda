@@ -1,0 +1,45 @@
+context-handoff/client/settings-screen.tsx
+  s_e811f685896e8b::t_fe63d9cfb5f864 271-280,383-392
+context-handoff/index.server.ts
+  s_e811f685896e8b::t_05468a2332ff06 17-18,32-35,64-66,100-111
+context-handoff/server/env-thresholds.ts
+  s_1737b684a40ea6::t_8ea9d613d67a10 1-415
+context-handoff/server/handoff-engine.ts
+  s_64f5fdbd5a3a17::t_8e0a307225ca9d 16-17,21-22,141-144,164-165,337-511,1216-1223,1231-1242,1244-1266,1277-1283,1289-1290,1341-1347
+context-handoff/tests/context-handoff.test.ts
+  s_64f5fdbd5a3a17::t_c5f70ce2b96e93 5-6,33-34,38-47,55-69,71-85,117-125,200-222,224-230,1916-1922,3302-4297
+context-handoff/tests/env-thresholds.test.ts
+  s_1737b684a40ea6::t_154e4376ff1de9 1-1053
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612011236.39",
+  "base_commit_sha": "0b5bca079f7595fe95fd1c7022a9df251c5c0cda",
+  "prompts": {},
+  "sessions": {
+    "s_1737b684a40ea6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "84ee4cc4-1c1b-4382-be1f-f2b6a79b7db2",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_64f5fdbd5a3a17": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9b04af1d-3d87-4540-abc4-740f29c48592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_e811f685896e8b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8cb0e7aa-29ee-4a6d-acb8-7060b2685fed",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
