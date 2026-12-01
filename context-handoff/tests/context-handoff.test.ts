@@ -538,8 +538,26 @@ describe("handleAgentTurnAfter", () => {
 
     assert.equal(creations.length, 1);
     assert.equal(subState.archived, false);
+    // 调整旧断言：关闭归档但本轮刚完成 Handoff 投递时应跳过本轮 /compact，避免同轮交接后误压缩旧会话；业务背景：场景 B；影响范围：旧单测适配。
+    assert.equal(subState.sentMessages.length, 0);
+
+    // 追加次轮对话：未启用自动归档的旧子会话在 Handoff 后的下一轮继续达到 300K 阈值时，才应正常触发 /compact 兜底；业务背景：场景 E；影响范围：旧单测次轮兜底校验。
+    subState.snapshot = { ...subSnap, lastUsage: { contextWindowUsedTokens: 315_000 } };
+    // 追加次轮时间线记录使 tailPage turnId 与事件一致；业务背景：满足 handleAgentTurnAfter 尾回合校验；影响范围：单测夹具。
+    subState.timeline.push(makeTurnEntry(2, "turn-q2", { type: "user_message", text: "继续补跑" }));
+    // 触发旧子会话次轮结束事件验证 /compact 兜底生效；业务背景：场景 E；影响范围：handleAgentTurnAfter 次轮调用。
+    await handleAgentTurnAfter(
+      { store, getSettings: () => settings },
+      makeHookEvent(subState.snapshot, "turn-q2"),
+      paseo,
+    );
+    // 确认次轮不再重复创建接力会话；业务背景：幂等防重复 Handoff；影响范围：创建次数断言。
+    assert.equal(creations.length, 1);
+    // 确认次轮正常发送一次 /compact 兜底命令；业务背景：场景 E；影响范围：压缩兜底断言。
     assert.equal(subState.sentMessages.length, 1);
+    // 校验发送正文为 /compact；业务背景：场景 E；影响范围：压缩命令内容断言。
     assert.equal(subState.sentMessages[0]!.text, "/compact");
+    // 校验压缩兜底沿用 steer 投递模式；业务背景：场景 E；影响范围：压缩投递选项断言。
     assert.equal(subState.sentMessages[0]!.options?.activeTurnBehavior, "steer");
   });
 
@@ -2913,5 +2931,294 @@ describe("subagent dev profile alignment", () => {
     assert.equal(brokenRes.creations[0]!.config.provider, "antigravity/gemini-4-hydrogen");
     assert.equal(brokenRes.creations[0]!.config.modeId, "bypassPermissions");
     assert.equal(brokenRes.creations[0]!.config.thinkingOptionId, "low");
+  });
+});
+
+// 新增 Handoff 成功与延迟归档门控下 /compact 兜底行为回归测试套件；业务背景：修复单轮跨双阈值或已排入延迟归档仍误发 /compact 的问题；影响范围：handleAgentTurnAfter 步骤二门控。
+describe("compact fallback gating after handoff and pending archive", () => {
+  // 辅助构造支持 /compact 的主会话 Mock 状态，减少 5 个边界用例的重复样板；业务背景：隔离验证 /compact 兜底门控；影响范围：本测试套件夹具。
+  function makeCompactableMainAgent(id: string, usedTokens: number, turnId: string): MockAgentState {
+    // 返回初始带单条用户消息且支持 /compact 命令的会话状态对象；业务背景：满足 handleAgentTurnAfter 尾回合与命令探测前置条件；影响范围：单测夹具。
+    return {
+      snapshot: {
+        id, // 会话唯一标识；影响范围：state.json 与 mock 查找键。
+        provider: "antigravity", // 模拟主控 provider；影响范围：目标配置继承。
+        model: "gemini-4-neon", // 模拟主控 model；影响范围：目标配置继承。
+        cwd: "/repo/app", // 模拟工作目录；影响范围：创建接力会话 cwd。
+        workspaceId: "ws-compact-gate", // 模拟工作区 ID；影响范围：同工作区接力创建。
+        title: `Main session ${id}`, // 模拟会话标题；影响范围：交接标题与通知。
+        currentModeId: "auto", // 模拟会话模式；影响范围：模式继承。
+        labels: {}, // 模拟空标签集；影响范围：角色判定默认主会话。
+        lastUsage: { contextWindowUsedTokens: usedTokens }, // 注入超过/达到阈值的上下文用量；影响范围：Handoff 与 compact 阈值触发。
+        archivedAt: null, // 初始未归档；影响范围：回合门禁检查。
+        activeTurn: null, // 初始无进行中回合；影响范围：回合门禁检查。
+      },
+      timeline: [makeTurnEntry(1, turnId, { type: "user_message", text: "继续推进核心任务" })], // 构造首轮时间线以通过 tailPage.turnId 校验；影响范围：handleAgentTurnAfter。
+      commands: [{ name: "compact", kind: "command" }], // 声明会话支持 /compact 命令以验证门控而非命令缺失；影响范围：maybeTriggerCompactFallback。
+      sentMessages: [], // 记录发送到旧会话的 /compact 等消息；影响范围：核心断言目标。
+      appendedItems: [], // 记录时间线通知写入；影响范围：双向通知校验。
+      archived: false, // 初始未归档；影响范围：延迟归档状态校验。
+    };
+  }
+
+  // 场景 A（核心 bug）：开启延迟归档（archiveDelayMinutes=30）且单轮同时跨过 handoffThreshold 与 compactThreshold 时，Handoff 投递成功应跳过 /compact；影响范围：核心缺陷回归。
+  it("Scenario A: skips /compact in the same turn when delayed-archive handoff succeeds above compactThreshold", async () => {
+    // 创建独立临时状态目录避免污染真实状态；业务背景：测试隔离；影响范围：场景 A。
+    const store = await makeTempStore();
+    // 显式启用主会话延迟归档（30 分钟），复现线上默认配置下双阈值同轮命中场景；业务背景：场景 A 复现；影响范围：场景 A 配置。
+    const settings: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS, // 继承默认 300K handoff / 350K compact 阈值；影响范围：场景 A 配置。
+      archiveOldMainOnHandoff: true, // 开启旧主会话自动归档以写入 pendingArchive；影响范围：场景 A 延迟归档路径。
+      archiveDelayMinutes: 30, // 设置 30 分钟延迟归档使 archivedOldNow=false；影响范围：复现原 bug 条件。
+    };
+    // 构造 360K token（同时超过 300K handoff 与 350K compact）的主会话；业务背景：复现单轮跨双阈值；影响范围：场景 A 夹具。
+    const mainState = makeCompactableMainAgent("main-scen-a", 360_000, "t-a1");
+    // 构造 mock Paseo 实例；业务背景：拦截接力创建与消息投递；影响范围：场景 A 执行。
+    const { paseo, creations } = createMockPaseo({ agents: { "main-scen-a": mainState } });
+
+    // 执行首轮结束回调，触发 Handoff 并校验步骤二不误发 /compact；业务背景：场景 A 核心断言；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      { store, getSettings: () => settings }, // 注入测试 store 与延迟归档配置；影响范围：场景 A 依赖。
+      makeHookEvent(mainState.snapshot, "t-a1"), // 构造首轮 completed 事件；影响范围：场景 A 触发。
+      paseo, // 传入 mock Paseo 客户端；影响范围：场景 A 触发。
+    );
+
+    // 校验接力会话已成功创建；业务背景：确认 Handoff 确实执行；影响范围：场景 A 断言。
+    assert.equal(creations.length, 1);
+    // 校验延迟归档路径不会在本轮立即归档旧会话；业务背景：确认命中 archivedOldNow=false 路径；影响范围：场景 A 断言。
+    assert.equal(mainState.archived, false);
+    // 校验 pendingArchives 已记录待归档任务；业务背景：确认延迟归档状态落盘；影响范围：场景 A 断言。
+    assert.ok(await store.getPendingArchive("main-scen-a"));
+    // 核心断言：Handoff 投递成功后严禁在同一回合向即将延迟归档的旧会话发送 /compact；业务背景：修复线上误压缩 bug；影响范围：场景 A 核心断言。
+    assert.equal(mainState.sentMessages.length, 0);
+  });
+
+  // 场景 B：关闭自动归档（archiveOldMainOnHandoff=false 或 archiveDelayMinutes=-1）且单轮达到 compactThreshold 时，本轮刚 Handoff 成功应跳过 /compact；影响范围：关闭归档同轮门控。
+  it("Scenario B: skips /compact in the same turn when handoff succeeds with auto-archive disabled or delay=-1", async () => {
+    // B1：archiveOldMainOnHandoff=false 的同轮验证；业务背景：用户关闭自动归档但刚完成 Handoff；影响范围：场景 B1。
+    const storeB1 = await makeTempStore();
+    // 配置关闭旧主会话自动归档；业务背景：场景 B1；影响范围：场景 B1 配置。
+    const settingsB1: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS, // 继承默认阈值；影响范围：场景 B1 配置。
+      archiveOldMainOnHandoff: false, // 显式关闭自动归档；影响范围：场景 B1。
+    };
+    // 构造 360K 主会话验证同轮不触发 /compact；业务背景：场景 B1；影响范围：场景 B1 夹具。
+    const stateB1 = makeCompactableMainAgent("main-scen-b1", 360_000, "t-b1");
+    // 构造场景 B1 的 mock Paseo；业务背景：场景 B1；影响范围：场景 B1。
+    const mockB1 = createMockPaseo({ agents: { "main-scen-b1": stateB1 } });
+    // 执行首轮结束回调；业务背景：场景 B1；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter({ store: storeB1, getSettings: () => settingsB1 }, makeHookEvent(stateB1.snapshot, "t-b1"), mockB1.paseo);
+    // 校验 Handoff 已创建且无 pendingArchive；业务背景：确认未启用归档路径；影响范围：场景 B1 断言。
+    assert.equal(mockB1.creations.length, 1);
+    assert.equal(await storeB1.getPendingArchive("main-scen-b1"), null);
+    // 核心断言：本轮刚完成 Handoff 投递时跳过 /compact；业务背景：场景 B1；影响范围：步骤二门控。
+    assert.equal(stateB1.sentMessages.length, 0);
+
+    // B2：archiveOldMainOnHandoff=true 但 archiveDelayMinutes=-1（永不归档）的同轮验证；业务背景：-1 语义等价永不自动归档；影响范围：场景 B2。
+    const storeB2 = await makeTempStore();
+    // 配置延迟分钟数为 -1；业务背景：场景 B2；影响范围：场景 B2 配置。
+    const settingsB2: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS, // 继承默认阈值；影响范围：场景 B2 配置。
+      archiveOldMainOnHandoff: true, // 开启开关但以 -1 禁用自动归档；影响范围：场景 B2。
+      archiveDelayMinutes: -1, // 永不自动归档策略；影响范围：场景 B2。
+    };
+    // 构造 360K 主会话；业务背景：场景 B2；影响范围：场景 B2 夹具。
+    const stateB2 = makeCompactableMainAgent("main-scen-b2", 360_000, "t-b2");
+    // 构造场景 B2 的 mock Paseo；业务背景：场景 B2；影响范围：场景 B2。
+    const mockB2 = createMockPaseo({ agents: { "main-scen-b2": stateB2 } });
+    // 执行首轮结束回调；业务背景：场景 B2；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter({ store: storeB2, getSettings: () => settingsB2 }, makeHookEvent(stateB2.snapshot, "t-b2"), mockB2.paseo);
+    // 校验 Handoff 已创建且无 pendingArchive；业务背景：场景 B2；影响范围：场景 B2 断言。
+    assert.equal(mockB2.creations.length, 1);
+    assert.equal(await storeB2.getPendingArchive("main-scen-b2"), null);
+    // 核心断言：archiveDelayMinutes=-1 同轮刚完成 Handoff 时也应跳过 /compact；业务背景：场景 B2；影响范围：步骤二门控。
+    assert.equal(stateB2.sentMessages.length, 0);
+  });
+
+  // 场景 C：已排入延迟归档（有 pendingArchive 且无 pendingInitialPrompt）的旧会话在后续回合再次达到 compactThreshold 时仍跳过 /compact；影响范围：待归档旧会话后续回合门控。
+  it("Scenario C: skips /compact on subsequent turns while old session has an effective pendingArchive", async () => {
+    // 创建隔离临时存储；业务背景：测试隔离；影响范围：场景 C。
+    const store = await makeTempStore();
+    // 固定时钟便于验证 successor 首轮激活延迟归档倒计时；业务背景：确定性时间控制；影响范围：场景 C。
+    const nowMs = new Date("2026-12-01T07:00:00.000Z").getTime();
+    // 构造无真实定时器泄漏的假调度器；业务背景：避免挂起测试进程；影响范围：场景 C。
+    const engineMod = await import("../server/handoff-engine");
+    const scheduler = new engineMod.ArchiveScheduler({
+      now: () => new Date(nowMs), // 固定当前时间；影响范围：场景 C 调度器。
+      setTimeoutFn: () => 1, // 返回占位句柄不挂真实定时器；影响范围：场景 C 调度器。
+      clearTimeoutFn: () => undefined, // 空清理函数；影响范围：场景 C 调度器。
+    });
+    // 配置开启 30 分钟延迟归档；业务背景：场景 C；影响范围：场景 C 配置。
+    const settings: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS, // 继承默认 300K/350K 阈值；影响范围：场景 C 配置。
+      archiveOldMainOnHandoff: true, // 开启主会话延迟归档；影响范围：场景 C。
+      archiveDelayMinutes: 30, // 30 分钟延迟归档；影响范围：场景 C。
+    };
+    // 构造首轮 305K（仅达 handoff 阈值，未达 compact 阈值）的主会话；业务背景：先完成正常 Handoff 并写入 pendingArchive；影响范围：场景 C 夹具。
+    const mainState = makeCompactableMainAgent("main-scen-c", 305_000, "t-c1");
+    // 构造 mock Paseo；业务背景：场景 C；影响范围：场景 C。
+    const { paseo, creations, agents } = createMockPaseo({ agents: { "main-scen-c": mainState } });
+    // 组装引擎依赖；业务背景：场景 C；影响范围：场景 C 依赖。
+    const deps = { store, getSettings: () => settings, now: () => new Date(nowMs), scheduler };
+
+    // 第 1 轮（305K）：成功完成 Handoff，写入 pendingArchive(dueAt=null) 且清除 pendingInitialPrompt；业务背景：准备待归档前提；影响范围：场景 C 步骤 1。
+    await handleAgentTurnAfter(deps, makeHookEvent(mainState.snapshot, "t-c1"), paseo);
+    assert.equal(creations.length, 1); // 确认创建接力会话；影响范围：场景 C 前置断言。
+    assert.equal((await store.getAgentState("main-scen-c")).pendingInitialPrompt, undefined); // 确认首条 Prompt 已投递成功；影响范围：场景 C 前置断言。
+    assert.equal((await store.getPendingArchive("main-scen-c"))?.dueAt, null); // 确认待归档记录已落盘；影响范围：场景 C 前置断言。
+
+    // 第 2 轮（360K，dueAt=null 尚未激活倒计时）：旧会话再次完成回合且跨过 compactThreshold，必须跳过 /compact；业务背景：场景 C 待激活阶段；影响范围：场景 C 步骤 2。
+    mainState.snapshot = { ...mainState.snapshot, lastUsage: { contextWindowUsedTokens: 360_000 } }; // 提升用量跨过 350K 压缩阈值；影响范围：场景 C 步骤 2。
+    mainState.timeline.push(makeTurnEntry(2, "t-c2", { type: "user_message", text: "旧会话追加一轮" })); // 追加第 2 轮时间线；影响范围：场景 C 步骤 2。
+    await handleAgentTurnAfter(deps, makeHookEvent(mainState.snapshot, "t-c2"), paseo); // 执行第 2 轮回调；影响范围：场景 C 步骤 2。
+    assert.equal(mainState.sentMessages.length, 0); // 核心断言：有效待归档状态下跳过 /compact；影响范围：场景 C 断言。
+
+    // 激活延迟归档倒计时：接力会话完成首轮后 dueAt 变为 nowMs + 30m；业务背景：验证倒计时进行中同样跳过 /compact；影响范围：场景 C 步骤 3。
+    agents["new-agent-1"]!.timeline.push(makeTurnEntry(1, "succ-c1", { type: "assistant_message", text: "接力首轮完成" })); // 构造接力首轮时间线；影响范围：场景 C 步骤 3。
+    await handleAgentTurnAfter(deps, makeHookEvent(agents["new-agent-1"]!.snapshot, "succ-c1"), paseo); // 激活延迟归档计时；影响范围：场景 C 步骤 3。
+    assert.equal((await store.getPendingArchive("main-scen-c"))?.dueAt, nowMs + 30 * 60_000); // 确认倒计时已激活；影响范围：场景 C 步骤 3。
+
+    // 第 3 轮（370K，dueAt 已激活但未到期）：旧会话继续有回合完成，仍必须跳过 /compact；业务背景：场景 C 倒计时阶段；影响范围：场景 C 步骤 4。
+    mainState.snapshot = { ...mainState.snapshot, lastUsage: { contextWindowUsedTokens: 370_000 } }; // 进一步提高用量；影响范围：场景 C 步骤 4。
+    mainState.timeline.push(makeTurnEntry(3, "t-c3", { type: "user_message", text: "旧会话倒计时期间再对话" })); // 追加第 3 轮时间线；影响范围：场景 C 步骤 4。
+    await handleAgentTurnAfter(deps, makeHookEvent(mainState.snapshot, "t-c3"), paseo); // 执行第 3 轮回调；影响范围：场景 C 步骤 4。
+    assert.equal(mainState.sentMessages.length, 0); // 核心断言：倒计时期间仍跳过 /compact；影响范围：场景 C 断言。
+    scheduler.dispose(); // 释放假调度器；影响范围：测试清理。
+  });
+
+  // 场景 D：Handoff 创建失败或首条 Prompt 投递双失败（即便已提前写 pendingArchive）必须继续触发 /compact 兜底；恢复重投再失败继续兜底，恢复重投成功则本轮跳过 /compact；影响范围：失败兜底与恢复重投门控。
+  it("Scenario D: preserves /compact fallback on create failure or prompt delivery failure and skips when redelivery succeeds", async () => {
+    // D1：创建接力会话阶段直接抛错，应保留 /compact 兜底；业务背景：场景 D 创建失败分支；影响范围：场景 D1。
+    const storeD1 = await makeTempStore();
+    // 配置开启延迟归档以验证与归档配置无关的创建失败兜底；业务背景：场景 D1；影响范围：场景 D1 配置。
+    const settingsD: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS, // 继承默认 300K/350K 阈值；影响范围：场景 D 配置。
+      archiveOldMainOnHandoff: true, // 开启延迟归档；影响范围：场景 D 配置。
+      archiveDelayMinutes: 30, // 30 分钟延迟归档；影响范围：场景 D 配置。
+    };
+    // 构造 360K 主会话；业务背景：场景 D1；影响范围：场景 D1 夹具。
+    const stateD1 = makeCompactableMainAgent("main-scen-d1", 360_000, "t-d1");
+    // 注入 onCreate 抛错模拟创建接力会话失败；业务背景：场景 D1；影响范围：场景 D1 mock。
+    const mockD1 = createMockPaseo({
+      agents: { "main-scen-d1": stateD1 }, // 注册旧主会话；影响范围：场景 D1 mock。
+      onCreate: async () => {
+        throw new Error("create agent RPC failed"); // 模拟创建接力会话异常；影响范围：场景 D1 故障注入。
+      },
+    });
+    // 执行回合回调，确认创建失败后仍发送 /compact 兜底；业务背景：场景 D1；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter({ store: storeD1, getSettings: () => settingsD }, makeHookEvent(stateD1.snapshot, "t-d1"), mockD1.paseo);
+    assert.equal(stateD1.sentMessages.length, 1); // 断言已触发 1 次 /compact 兜底；影响范围：场景 D1 断言。
+    assert.equal(stateD1.sentMessages[0]!.text, "/compact"); // 断言发送内容为 /compact；影响范围：场景 D1 断言。
+
+    // D2：commitHandoffCreated 已写入 pendingArchive + pendingInitialPrompt，但随后首条 Prompt 投递双失败；业务背景：防止提前写入的 pendingArchive 误拦 /compact 兜底；影响范围：场景 D2。
+    const storeD2 = await makeTempStore();
+    // 构造 360K 主会话；业务背景：场景 D2；影响范围：场景 D2 夹具。
+    const stateD2 = makeCompactableMainAgent("main-scen-d2", 360_000, "t-d2-1");
+    // 控制接力会话投递通道故障开关，依次测试初次双失败、次轮恢复再失败、第三轮恢复成功；业务背景：覆盖全部 D 子场景；影响范围：场景 D2 控制。
+    let successorTransportDown = true;
+    // 构造 mock Paseo，仅拦截接力会话 new-agent-1 的 send 调用，放行旧会话的 /compact 发送；业务背景：场景 D2 故障注入；影响范围：场景 D2 mock。
+    const mockD2 = createMockPaseo({
+      agents: { "main-scen-d2": stateD2 }, // 注册旧主会话；影响范围：场景 D2 mock。
+      onSend: async (id) => {
+        if (id === "new-agent-1" && successorTransportDown) {
+          throw new Error("successor transport down"); // 模拟接力会话首条 Prompt 投递失败；影响范围：场景 D2 故障注入。
+        }
+      },
+    });
+
+    // D2-第 1 轮：commitHandoffCreated 已落盘 pendingArchive + pendingInitialPrompt，但投递双失败 → 必须继续触发 /compact 兜底；业务背景：场景 D 核心边界；影响范围：场景 D2 步骤 1。
+    await handleAgentTurnAfter({ store: storeD2, getSettings: () => settingsD }, makeHookEvent(stateD2.snapshot, "t-d2-1"), mockD2.paseo);
+    assert.ok(await storeD2.getPendingArchive("main-scen-d2"), "pendingArchive should already be persisted"); // 确认 pendingArchive 确实已提前写入；影响范围：场景 D2 断言。
+    assert.ok((await storeD2.getAgentState("main-scen-d2")).pendingInitialPrompt, "pendingInitialPrompt should remain on failure"); // 确认 pendingInitialPrompt 仍存在；影响范围：场景 D2 断言。
+    assert.equal(stateD2.sentMessages.length, 1); // 核心断言：存在 pendingInitialPrompt 时不得因 pendingArchive 误拦 /compact 兜底；影响范围：场景 D2 断言。
+    assert.equal(stateD2.sentMessages[0]!.text, "/compact"); // 断言首轮已发 /compact；影响范围：场景 D2 断言。
+
+    // D2-第 2 轮：pendingInitialPrompt 恢复重投再次双失败 → 必须继续触发 /compact 兜底；业务背景：场景 D 恢复再失败分支；影响范围：场景 D2 步骤 2。
+    stateD2.snapshot = { ...stateD2.snapshot, lastUsage: { contextWindowUsedTokens: 365_000 } }; // 维持高 token 用量；影响范围：场景 D2 步骤 2。
+    stateD2.timeline.push(makeTurnEntry(2, "t-d2-2", { type: "user_message", text: "恢复重投仍失败回合" })); // 追加第 2 轮时间线；影响范围：场景 D2 步骤 2。
+    await handleAgentTurnAfter({ store: storeD2, getSettings: () => settingsD }, makeHookEvent(stateD2.snapshot, "t-d2-2"), mockD2.paseo); // 触发恢复重投（再失败）；影响范围：场景 D2 步骤 2。
+    assert.ok((await storeD2.getAgentState("main-scen-d2")).pendingInitialPrompt, "pendingInitialPrompt should remain after retry failure"); // 确认待投递标记仍保留；影响范围：场景 D2 步骤 2。
+    assert.equal(stateD2.sentMessages.length, 2); // 核心断言：恢复重投再失败时继续触发 /compact 兜底；影响范围：场景 D2 步骤 2。
+    assert.equal(stateD2.sentMessages[1]!.text, "/compact"); // 断言次轮也发了 /compact；影响范围：场景 D2 步骤 2。
+
+    // D2-第 3 轮：传输恢复，pendingInitialPrompt 恢复重投成功 → 本轮必须跳过 /compact；业务背景：场景 D 恢复成功分支；影响范围：场景 D2 步骤 3。
+    successorTransportDown = false; // 恢复接力会话发送通道；影响范围：场景 D2 步骤 3。
+    stateD2.snapshot = { ...stateD2.snapshot, lastUsage: { contextWindowUsedTokens: 370_000 } }; // 维持高 token 用量；影响范围：场景 D2 步骤 3。
+    stateD2.timeline.push(makeTurnEntry(3, "t-d2-3", { type: "user_message", text: "恢复重投成功回合" })); // 追加第 3 轮时间线；影响范围：场景 D2 步骤 3。
+    await handleAgentTurnAfter({ store: storeD2, getSettings: () => settingsD }, makeHookEvent(stateD2.snapshot, "t-d2-3"), mockD2.paseo); // 触发恢复重投（成功）；影响范围：场景 D2 步骤 3。
+    assert.equal((await storeD2.getAgentState("main-scen-d2")).pendingInitialPrompt, undefined); // 确认待投递标记已清除；影响范围：场景 D2 步骤 3。
+    assert.equal(mockD2.agents["new-agent-1"]!.sentMessages.length, 1); // 确认接力首条 Prompt 已成功送达；影响范围：场景 D2 步骤 3。
+    assert.equal(stateD2.sentMessages.length, 2); // 核心断言：恢复重投成功本轮不再新增 /compact（计数保持 2）；影响范围：场景 D2 步骤 3。
+
+    // D3：关闭自动归档（无 pendingArchive）下，验证 pendingInitialPrompt 恢复重投成功仅靠 handoffDeliveredThisTurn 亦能跳过本轮 /compact；业务背景：锁死恢复重投分支的独立门控作用；影响范围：场景 D3。
+    const storeD3 = await makeTempStore();
+    // 配置关闭自动归档使 pendingArchive 恒为 null；业务背景：场景 D3；影响范围：场景 D3 配置。
+    const settingsD3: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS, // 继承默认 300K/350K 阈值；影响范围：场景 D3 配置。
+      archiveOldMainOnHandoff: false, // 关闭自动归档以排除 pendingArchive 影响；影响范围：场景 D3。
+    };
+    // 构造 360K 主会话；业务背景：场景 D3；影响范围：场景 D3 夹具。
+    const stateD3 = makeCompactableMainAgent("main-scen-d3", 360_000, "t-d3-1");
+    // 控制 D3 接力投递通道故障开关；业务背景：场景 D3；影响范围：场景 D3 控制。
+    let transportDownD3 = true;
+    // 构造 D3 mock Paseo；业务背景：场景 D3；影响范围：场景 D3 mock。
+    const mockD3 = createMockPaseo({
+      agents: { "main-scen-d3": stateD3 }, // 注册旧主会话；影响范围：场景 D3 mock。
+      onSend: async (id) => {
+        if (id === "new-agent-1" && transportDownD3) {
+          throw new Error("successor transport down in D3"); // 模拟首轮投递双失败；影响范围：场景 D3 故障注入。
+        }
+      },
+    });
+    // D3-第 1 轮：首条 Prompt 双失败触发 /compact 兜底；业务背景：场景 D3 前置状态；影响范围：场景 D3 步骤 1。
+    await handleAgentTurnAfter({ store: storeD3, getSettings: () => settingsD3 }, makeHookEvent(stateD3.snapshot, "t-d3-1"), mockD3.paseo);
+    assert.equal(await storeD3.getPendingArchive("main-scen-d3"), null); // 确认无 pendingArchive；影响范围：场景 D3 断言。
+    assert.equal(stateD3.sentMessages.length, 1); // 确认失败首轮触发 1 次 /compact；影响范围：场景 D3 断言。
+    // D3-第 2 轮：通道恢复后恢复重投成功，即便无 pendingArchive 本轮也必须跳过 /compact；业务背景：锁死 handoffDeliveredThisTurn 恢复路径；影响范围：场景 D3 步骤 2。
+    transportDownD3 = false; // 恢复接力投递通道；影响范围：场景 D3 步骤 2。
+    stateD3.snapshot = { ...stateD3.snapshot, lastUsage: { contextWindowUsedTokens: 365_000 } }; // 保持高 token 用量；影响范围：场景 D3 步骤 2。
+    stateD3.timeline.push(makeTurnEntry(2, "t-d3-2", { type: "user_message", text: "无归档下恢复重投成功" })); // 追加第 2 轮时间线；影响范围：场景 D3 步骤 2。
+    await handleAgentTurnAfter({ store: storeD3, getSettings: () => settingsD3 }, makeHookEvent(stateD3.snapshot, "t-d3-2"), mockD3.paseo); // 执行恢复重投；影响范围：场景 D3 步骤 2。
+    assert.equal(stateD3.sentMessages.length, 1); // 核心断言：恢复重投成功当轮跳过 /compact（计数保持 1）；影响范围：场景 D3 断言。
+  });
+
+  // 场景 E：未启用自动归档（archiveOldMainOnHandoff=false 或 archiveDelayMinutes=-1，无 pendingArchive）的旧会话，在 Handoff 成功后的下一轮继续对话且 >= compactThreshold 时应正常触发 /compact 兜底；影响范围：无归档后续回合兜底。
+  it("Scenario E: triggers /compact on subsequent turns when auto-archive is disabled and user keeps using old session", async () => {
+    // 分别覆盖 archiveOldMainOnHandoff=false 与 archiveDelayMinutes=-1 两种无 pendingArchive 配置；业务背景：场景 E 全覆盖；影响范围：场景 E。
+    const cases: Array<{ name: string; settings: ContextHandoffSettings }> = [
+      {
+        name: "archive-false", // 关闭自动归档开关；影响范围：场景 E1。
+        settings: { ...DEFAULT_SETTINGS, archiveOldMainOnHandoff: false }, // 构造关闭自动归档配置；影响范围：场景 E1。
+      },
+      {
+        name: "delay-minus-one", // 延迟归档设为 -1（永不归档）；影响范围：场景 E2。
+        settings: { ...DEFAULT_SETTINGS, archiveOldMainOnHandoff: true, archiveDelayMinutes: -1 }, // 构造永不归档配置；影响范围：场景 E2。
+      },
+    ];
+
+    // 逐一验证两种无自动归档配置：首轮跳过、次轮正常 /compact；业务背景：场景 E；影响范围：场景 E 循环验证。
+    for (const tc of cases) {
+      // 为每个子用例创建独立存储；业务背景：测试隔离；影响范围：场景 E。
+      const store = await makeTempStore();
+      // 构造首轮即达 360K 的旧主会话；业务背景：同时验证首轮跳过与次轮恢复兜底；影响范围：场景 E 夹具。
+      const mainState = makeCompactableMainAgent(`main-scen-e-${tc.name}`, 360_000, `t-e1-${tc.name}`);
+      // 构造 mock Paseo；业务背景：场景 E；影响范围：场景 E。
+      const { paseo, creations } = createMockPaseo({ agents: { [`main-scen-e-${tc.name}`]: mainState } });
+
+      // 第 1 轮：刚完成 Handoff 投递，本轮跳过 /compact；业务背景：与场景 B 衔接；影响范围：场景 E 步骤 1。
+      await handleAgentTurnAfter({ store, getSettings: () => tc.settings }, makeHookEvent(mainState.snapshot, `t-e1-${tc.name}`), paseo);
+      assert.equal(creations.length, 1); // 确认首轮完成 Handoff；影响范围：场景 E 断言。
+      assert.equal(await store.getPendingArchive(`main-scen-e-${tc.name}`), null); // 确认未写入 pendingArchive；影响范围：场景 E 断言。
+      assert.equal(mainState.sentMessages.length, 0); // 确认首轮跳过 /compact；影响范围：场景 E 断言。
+
+      // 第 2 轮：用户继续在未启用归档的旧会话对话且仍 >= 350K，必须正常触发 /compact 兜底；业务背景：场景 E 核心目标；影响范围：场景 E 步骤 2。
+      mainState.snapshot = { ...mainState.snapshot, lastUsage: { contextWindowUsedTokens: 365_000 } }; // 提升第 2 轮 token 用量；影响范围：场景 E 步骤 2。
+      mainState.timeline.push(makeTurnEntry(2, `t-e2-${tc.name}`, { type: "user_message", text: "继续在旧会话推进" })); // 追加第 2 轮时间线；影响范围：场景 E 步骤 2。
+      await handleAgentTurnAfter({ store, getSettings: () => tc.settings }, makeHookEvent(mainState.snapshot, `t-e2-${tc.name}`), paseo); // 触发第 2 轮回调；影响范围：场景 E 步骤 2。
+      assert.equal(creations.length, 1); // 确认幂等不重复 Handoff；影响范围：场景 E 断言。
+      assert.equal(mainState.sentMessages.length, 1); // 核心断言：第 2 轮正常触发 /compact 兜底；影响范围：场景 E 断言。
+      assert.equal(mainState.sentMessages[0]!.text, "/compact"); // 断言压缩命令正文正确；影响范围：场景 E 断言。
+      assert.equal(mainState.sentMessages[0]!.options?.activeTurnBehavior, "steer"); // 断言压缩投递模式正确；影响范围：场景 E 断言。
+    }
   });
 });

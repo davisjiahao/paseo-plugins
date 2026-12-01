@@ -1006,7 +1006,7 @@ async function activatePendingArchivesForSuccessor(
  * 处理 `agent.turn.after` 事件：
  * 1) 过滤无效回合、辅助 Agent 与 /compact 回合，并在接力会话首轮完成时启动旧会话延迟归档计时；
  * 2) 区分主/子 Agent 并按阈值执行幂等 Handoff（脱敏落盘、创建接力会话、双向时间线通知、通知父会话与延迟/立即归档策略）；
- * 3) 对未归档且达到压缩阈值的会话触发 /compact 兜底。
+ * 3) 对未归档、本轮未刚完成 Handoff 投递且未有效排入延迟归档、达到压缩阈值的会话触发 /compact 兜底。
  */
 export async function handleAgentTurnAfter(
   deps: HandoffEngineDeps,
@@ -1082,6 +1082,8 @@ export async function handleAgentTurnAfter(
     }
 
     let archivedOldNow = false;
+    // 记录本轮是否成功完成接力首条 Prompt 投递（含首次 Handoff 与 pendingInitialPrompt 恢复重投）；业务背景：防止本轮刚完成交接却在同一回合误发 /compact；影响范围：handleAgentTurnAfter 步骤二压缩兜底门控。
+    let handoffDeliveredThisTurn = false;
 
     // 先于 handoffDone 门禁检查「已建 successor 但首条 Prompt 尚未被宿主接受」的待投递状态，复用同一 successorId + messageId 恢复投递；影响范围：双失败与崩溃后旧会话次轮恢复。
     if (agentState.pendingInitialPrompt) {
@@ -1095,6 +1097,8 @@ export async function handleAgentTurnAfter(
           logger,
         });
         archivedOldNow = deliveryResult.archivedOldNow;
+        // 标记本轮已通过恢复重投成功完成 Handoff 交接，供步骤二跳过同轮 /compact 兜底；业务背景：消除恢复重投成功仍误触发压缩；影响范围：本轮步骤二门控。
+        handoffDeliveredThisTurn = true;
         // 重投并清除标记后刷新内存中的 agentState，保证后续分支看到最新状态；影响范围：本轮后续判断。
         agentState = await deps.store.getAgentState(agent.id);
       } catch (err) {
@@ -1255,14 +1259,27 @@ export async function handleAgentTurnAfter(
           logger,
         });
         archivedOldNow = deliveryResult.archivedOldNow;
+        // 标记本轮首次 Handoff 投递成功，防止延迟归档或关闭自动归档时在同回合继续发送 /compact；业务背景：修复单轮跨双阈值误压缩旧会话；影响范围：本轮步骤二门控。
+        handoffDeliveredThisTurn = true;
       } catch (err) {
         // Handoff 失败不阻断后续 /compact 兜底逻辑
         logger.error(`[context-handoff] ${role} ${agent.id} Handoff 执行失败，将继续检查 /compact 兜底:`, errorText(err));
       }
     }
 
-    // 二、若旧会话未归档且达到压缩阈值，则尝试发送 /compact 作为压缩兜底
-    if (!archivedOldNow) {
+    // 二、若旧会话未立即归档、本轮未刚完成 Handoff 投递且未处于有效延迟归档状态，则在达到压缩阈值时触发 /compact 兜底；业务背景：消除 Handoff 成功或待延迟归档旧会话误发 /compact；影响范围：步骤二压缩兜底触发条件。
+    let shouldSkipCompactFallback = archivedOldNow || handoffDeliveredThisTurn;
+    // 若本轮未立即归档且未刚完成投递，则回读最新持久化状态核对是否已有效排入延迟归档；业务背景：阻止已排入延迟归档的旧会话在后续回合误触发 /compact，同时避免投递双失败仍留有 pendingInitialPrompt 时误拦兜底；影响范围：步骤二压缩兜底门控。
+    if (!shouldSkipCompactFallback) {
+      // 重读最新会话状态以获取准确的 pendingInitialPrompt 标记；业务背景：区分投递失败与有效待归档；影响范围：步骤二门控判定。
+      const latestAgentState = await deps.store.getAgentState(agent.id);
+      // 查询该旧会话的延迟归档待办记录；业务背景：识别已排入延迟归档的旧会话；影响范围：步骤二门控判定。
+      const pendingArchive = await deps.store.getPendingArchive(agent.id);
+      // 仅当存在待归档记录且首条 Prompt 已被宿主接受（无 pendingInitialPrompt）时，才跳过 /compact 兜底；业务背景：保障投递双失败仍保留压缩兜底；影响范围：步骤二门控判定。
+      shouldSkipCompactFallback = Boolean(pendingArchive && !latestAgentState.pendingInitialPrompt);
+    }
+    // 仅在未命中跳过条件时执行 /compact 兜底，避免对已交接或即将延迟归档的旧会话发起无意义压缩；影响范围：maybeTriggerCompactFallback 调用入口。
+    if (!shouldSkipCompactFallback) {
       try {
         await maybeTriggerCompactFallback(
           paseo,
