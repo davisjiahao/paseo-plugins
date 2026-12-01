@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs"; // 改动原因：读取 MultiRepoSidebar.tsx 验证可见性门禁接入（BO-01）；业务背景：确保组件层使用路径白名单过滤后台工作区；影响范围：sidebar-model.test.ts
+import path from "node:path"; // 改动原因：构造侧栏组件源码路径（BO-01）；业务背景：跨工作目录定位 MultiRepoSidebar.tsx；影响范围：sidebar-model.test.ts
 import test from "node:test";
 import {
   buildAgentForest,
@@ -18,6 +20,9 @@ import {
   groupAgentsByWorkspace,
   // 新增导入（MSG-001）：覆盖双仓歧义标题前缀判定与唯一归位分区模型单测
   hasAmbiguousMultiRepoTitlePrefix,
+  // 改动原因：导入 BO-01 侧栏可见工作区过滤与 paseo-bots 托管路径校验函数；业务背景：TDD 覆盖真实 Bots 后台工作区放行与普通后台目录隔离；影响范围：sidebar-model.test.ts
+  isPaseoBotsManagedPath,
+  isVisibleSidebarWorkspace,
   matchAgentRepoAlias,
   matchesSearchFilter,
   normalizeFsPath,
@@ -2434,3 +2439,164 @@ test("TC-MRS001-15/13/16: 1-repo 容器按 repos[0].worktreePath/projectId 归�
     assert.equal(unifiedTwo.unifiedItems[1]!.entry.isMultiRepo, true); // 标记为多仓形态
   }
 }); // 结束 TC-MRS001-15/13/16 侧栏单测
+
+test("BO-01: 仅放行 paseo-bots 真实托管目录后台工作区，严格隔离 displayName 伪装/普通后台/归档项并保持多 Host 隔离", () => { // 改动原因：新增 BO-01 回归测试；业务背景：paseo-bots v0.3.1 将每 Bot 工作区标记为 background:true 导致侧栏 Bots 栏不显示会话；影响范围：isPaseoBotsManagedPath / isVisibleSidebarWorkspace / buildUnifiedSidebarModel / MultiRepoSidebar.tsx
+  const realBotRoot = "/Users/didi/.paseo/plugin-data/paseo-bots/shared/Bots"; // paseo-bots v0.3.1 真实共享 Bots 项目根目录
+  const realBotDirLed = `${realBotRoot}/bot-mwx9dpsm4g5z`; // 真实 led Bot 工作区目录
+  const realBotDirFe = `${realBotRoot}/bot-mwyhrc2jo9ck`; // 真实 fe Bot 工作区目录
+
+  assert.equal(isPaseoBotsManagedPath(realBotRoot), true); // 共享 Bots 根目录本身命中白名单
+  assert.equal(isPaseoBotsManagedPath(realBotDirLed), true); // 单 Bot 子目录命中白名单
+  assert.equal(isPaseoBotsManagedPath("/tmp/custom/Bots"), false); // 同名 Bots 但非 paseo-bots 目录绝不命中
+  assert.equal(isPaseoBotsManagedPath(`${realBotDirLed}/nested/repo`), false); // 更深层嵌套子目录绝不放行
+
+  const wsBotsRealBg = makeWorkspace({ // 真实 paseo-bots v0.3.1 后台工作区（led）
+    id: "wks_shared_bot", // 使用相同裸 ID 测试多 Host 隔离
+    hostId: "host-1",
+    projectId: "prj_bots_1",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: realBotDirLed,
+    kind: "directory",
+    title: "led",
+    background: true,
+    archivingAt: null,
+  });
+  const wsBotsRealHost2 = makeWorkspace({ // host-2 同裸 ID Bots 后台工作区，验证跨 Host 隔离
+    id: "wks_shared_bot",
+    hostId: "host-2",
+    projectId: "prj_bots_2",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: realBotDirFe,
+    kind: "directory",
+    title: "fe",
+    background: true,
+    archivingAt: null,
+  });
+  const wsBotsVisibleLegacy = makeWorkspace({ // 兼容既有非后台可见 Bots 工作区
+    id: "wks_bots_legacy",
+    hostId: "host-1",
+    projectId: "prj_bots_legacy",
+    projectDisplayName: "Bots",
+    projectRootPath: "/Users/me/.paseo/plugins/paseo-bots/shared/Bots",
+    directory: "/Users/me/.paseo/plugins/paseo-bots/shared/Bots",
+    kind: "directory",
+    background: false,
+    archivingAt: null,
+  });
+  const wsBotsArchiving = makeWorkspace({ // 正在归档的 Bots 后台工作区必须保持隐藏
+    id: "wks_bots_archiving",
+    hostId: "host-1",
+    projectId: "prj_bots_1",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: `${realBotRoot}/bot-archiving`,
+    kind: "directory",
+    background: true,
+    archivingAt: "2026-12-01T15:00:00.000Z",
+  });
+  const wsFakeDisplayNameBg = makeWorkspace({ // 仅 displayName === "Bots" 的普通后台目录必须保持隐藏
+    id: "wks_fake_bots_bg",
+    hostId: "host-1",
+    projectId: "prj_fake",
+    projectDisplayName: "Bots",
+    projectRootPath: "/Users/didi/work/Bots",
+    directory: "/Users/didi/work/Bots",
+    kind: "directory",
+    background: true,
+    archivingAt: null,
+  });
+  const wsNormalBg = makeWorkspace({ // 普通后台工作区（非 Bots）必须保持隐藏
+    id: "wks_normal_bg",
+    hostId: "host-1",
+    projectId: "prj_repo",
+    projectDisplayName: "paseo-plugins",
+    projectRootPath: "/Users/didi/paseo-plugins",
+    directory: "/Users/didi/paseo-plugins",
+    kind: "worktree",
+    background: true,
+    archivingAt: null,
+  });
+  const wsBotsNonDirKind = makeWorkspace({ // 非 directory 类型即使路径邻近也不按 Bots 后台放行
+    id: "wks_bots_worktree_bg",
+    hostId: "host-1",
+    projectId: "prj_bots_1",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: realBotDirLed,
+    kind: "worktree",
+    background: true,
+    archivingAt: null,
+  });
+
+  assert.equal(isVisibleSidebarWorkspace(wsBotsRealBg), true); // 放行 host-1 有效 Bots 后台工作区
+  assert.equal(isVisibleSidebarWorkspace(wsBotsRealHost2), true); // 放行 host-2 有效 Bots 后台工作区
+  assert.equal(isVisibleSidebarWorkspace(wsBotsVisibleLegacy), true); // 兼容现有可见 Bots 项
+  assert.equal(isVisibleSidebarWorkspace(wsBotsArchiving), false); // 正在归档项保持隐藏
+  assert.equal(isVisibleSidebarWorkspace(wsFakeDisplayNameBg), false); // 绝不凭 displayName 放开其他后台目录
+  assert.equal(isVisibleSidebarWorkspace(wsNormalBg), false); // 普通后台工作区保持隐藏
+  assert.equal(isVisibleSidebarWorkspace(wsBotsNonDirKind), false); // 非 directory 类型后台工作区保持隐藏
+
+  const filteredWorkspaces = [
+    wsBotsRealBg,
+    wsBotsRealHost2,
+    wsBotsVisibleLegacy,
+    wsBotsArchiving,
+    wsFakeDisplayNameBg,
+    wsNormalBg,
+    wsBotsNonDirKind,
+  ].filter(isVisibleSidebarWorkspace);
+
+  const agHost1Visible = makeAgent({ // host-1 Bot 主会话（background: false，携带 paseo-bots.bot 标签）
+    id: "ag_shared", // 与 host-2 使用同裸 ID 测试隔离
+    hostId: "host-1",
+    workspaceId: "wks_shared_bot",
+    provider: "antigravity/gemini-4-neon",
+    title: "led 调度会话",
+    cwd: realBotDirLed,
+    background: false,
+    labels: { "paseo-bots.bot": "bot-mwx9dpsm4g5z" },
+  });
+  const agHost2Visible = makeAgent({ // host-2 Bot 主会话
+    id: "ag_shared",
+    hostId: "host-2",
+    workspaceId: "wks_shared_bot",
+    provider: "antigravity/gemini-4-hydrogen",
+    title: "fe 开发会话",
+    cwd: realBotDirFe,
+    background: false,
+    labels: { "paseo-bots.bot": "bot-mwyhrc2jo9ck" },
+  });
+  const agHiddenBg = makeAgent({ // 后台 Agent 仍由 visibleAgent 过滤
+    id: "ag_bg_hidden",
+    hostId: "host-1",
+    workspaceId: "wks_shared_bot",
+    cwd: realBotDirLed,
+    background: true,
+  });
+
+  const model = buildUnifiedSidebarModel({ // 构建侧栏模型验证 botsEntries 呈现与 Host 隔离
+    workspaces: filteredWorkspaces,
+    multiRepoMap: new Map(),
+    agents: [agHost1Visible, agHost2Visible].filter((a) => !a.background), // 模拟 MultiRepoSidebar visibleAgent 过滤
+  });
+
+  assert.equal(model.workspaceEntries.length, 0); // Bots 工作区不进入普通项目列表
+  assert.equal(model.unifiedItems.length, 0); // 不污染统一项目分组
+  assert.equal(model.botsEntries.length, 3); // host-1 真实 + host-2 真实 + 既有可见 Bots
+  const host1Entry = model.botsEntries.find((e) => e.scopedKey === toHostScopedKey("host-1", "wks_shared_bot"));
+  const host2Entry = model.botsEntries.find((e) => e.scopedKey === toHostScopedKey("host-2", "wks_shared_bot"));
+  assert.ok(host1Entry, "host-1 Bots 工作区应保留在 botsEntries");
+  assert.ok(host2Entry, "host-2 Bots 工作区应保留在 botsEntries");
+  assert.deepEqual(host1Entry.agentForest.map((n) => n.key), [toHostScopedKey("host-1", "ag_shared")]); // host-1 仅归属自身会话
+  assert.deepEqual(host2Entry.agentForest.map((n) => n.key), [toHostScopedKey("host-2", "ag_shared")]); // host-2 仅归属自身会话
+  assert.equal(Boolean(agHiddenBg.background), true); // 确认后台 Agent 仍被过滤条件排除
+
+  const sidebarSource = fs.readFileSync( // 检查 MultiRepoSidebar.tsx 确实接入 isVisibleSidebarWorkspace 且保留 !a.background
+    path.join(path.dirname(new URL(import.meta.url).pathname), "..", "client", "sidebar", "MultiRepoSidebar.tsx"),
+    "utf8",
+  );
+  assert.match(sidebarSource, /const\s+visibleWorkspace\s*=\s*\([^)]*\)\s*=>\s*isVisibleSidebarWorkspace\(/); // 工作区可见性委托给纯函数
+  assert.match(sidebarSource, /const\s+visibleAgent\s*=\s*\([^)]*\)\s*=>\s*![a-zA-Z0-9_]+\.background\b/); // 维持 Agent 后台过滤不变
+}); // 结束 BO-01 回归单测

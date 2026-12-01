@@ -873,13 +873,45 @@ export function isChatFolderPath(
 }
 
 /**
+ * 判断路径是否属于 `paseo-bots` 插件托管 Bots 目录（`.../paseo-bots/shared/Bots` 或其直接子目录 `.../bot-...`）。
+ * 原因：paseo-bots v0.3.1 将每 Bot 工作区落在 `~/.paseo/plugin-data/paseo-bots/shared/Bots/bot-...` 并置 `background: true`。
+ * 业务背景：仅按真实托管路径白名单放行，严禁凭 `projectDisplayName === "Bots"` 放开任意后台目录。
+ * 影响范围：`isBotsProject`、`isVisibleSidebarWorkspace` 与侧栏单测。
+ */
+export function isPaseoBotsManagedPath(rawPath: string | null | undefined): boolean {
+  if (!rawPath) return false; // 空路径直接拒绝
+  const norm = normalizeFsPath(rawPath); // 复用跨平台路径归一化消解斜杠与 `..`
+  return /(?:^|\/)paseo-bots\/shared\/Bots(?:\/[^/]+)?$/.test(norm); // 仅匹配 shared/Bots 根或其直接 Bot 子目录
+}
+
+/**
+ * 判定侧栏是否应接纳该工作区快照（BO-01）：
+ * 原因：paseo-bots v0.3.1 为每个 Bot 创建 `background: true` 的目录工作区，原 `!w.background` 会整段过滤导致 Bots 栏无会话。
+ * 业务背景：保持正在归档项与普通后台工作区隐藏，兼容既有非后台 Bots 项，且严格拒绝仅靠 `displayName` 伪装的后台目录。
+ * 影响范围：`MultiRepoSidebar.tsx` `visibleWorkspace` 与侧栏可见性单测。
+ */
+export function isVisibleSidebarWorkspace(
+  workspace: Pick<WorkspaceLike, "background" | "archivingAt" | "kind" | "projectRootPath" | "directory">,
+): boolean {
+  if (workspace.archivingAt) {
+    return false; // 正在归档的工作区一律隐藏
+  }
+  if (!workspace.background) {
+    return true; // 非后台工作区（含既有非后台 Bots 与常规项目）保持可见
+  }
+  const targetPath = workspace.directory?.trim() || workspace.projectRootPath; // 优先校验工作区真实目录，空时回退项目根路径
+  return workspace.kind === "directory" && isPaseoBotsManagedPath(targetPath); // 仅放行 paseo-bots 托管的 directory 类型后台工作区
+}
+
+/**
  * 判断工作区或项目是否属于 `paseo-bots` 插件固定目录（`.../paseo-bots/shared/Bots` 或 `Bots` 目录项目）。
  */
 export function isBotsProject(
-  item: Pick<WorkspaceLike, "projectRootPath" | "projectDisplayName" | "kind">,
+  item: Pick<WorkspaceLike, "projectRootPath" | "projectDisplayName" | "kind"> & {
+    readonly directory?: string; // 可选工作区目录，兼容单 Bot 子目录与 useProjects 仅传 rootPath 的调用方
+  },
 ): boolean {
-  const normRoot = normalizeFsPath(item.projectRootPath ?? "");
-  if (normRoot.endsWith("/paseo-bots/shared/Bots")) {
+  if (isPaseoBotsManagedPath(item.projectRootPath) || isPaseoBotsManagedPath(item.directory)) { // 命中 paseo-bots 托管路径（含共享根及直接 Bot 子目录）即归入 Bots 固定区
     return true;
   }
   return item.kind === "directory" && item.projectDisplayName.trim() === "Bots";

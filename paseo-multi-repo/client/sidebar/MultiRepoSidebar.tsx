@@ -100,6 +100,7 @@ import {
   isAgentActiveStatus, // 改动原因：引入活跃会话状态判定纯函数；业务背景：向 SingleWorkspaceArchiveModal 透传侧栏运行中会话数兜底；影响范围：MultiRepoSidebar.tsx
   isBotsProject,
   isChatFolderPath,
+  isVisibleSidebarWorkspace, // 改动原因：引入路径白名单工作区可见性判定（BO-01）；业务背景：放行 paseo-bots 有效后台工作区并保持普通后台/归档项隐藏；影响范围：MultiRepoSidebar.tsx visibleWorkspace
   matchAgentRepoAlias,
   matchesSearchFilter,
   resolveCurrentHostId,
@@ -162,7 +163,8 @@ interface WorkspaceActionTarget { // 操作菜单通用目标结构（支持多�
 // 包含 config 能力以支持读取 daemon agentProfiles 默认配置（修复无既有会话时默认模型解析）
 type AgentCreateClient = Pick<PluginPaseoApi, "agents" | "providers" | "config">;
 
-const visibleWorkspace = (w: PluginWorkspaceSnapshot) => !w.background && !w.archivingAt;
+// 改动原因：委托 sidebar-model 纯函数判定工作区可见性（BO-01）；业务背景：仅放行 paseo-bots 托管后台工作区，普通后台工作区与正在归档项仍隐藏；影响范围：useWorkspaces 过滤条件
+const visibleWorkspace = (w: PluginWorkspaceSnapshot) => isVisibleSidebarWorkspace(w);
 const visibleAgent = (a: PluginAgentSnapshot) => !a.background;
 
 function computeTreeUrgentBucket<A extends SidebarAgentItem>(
