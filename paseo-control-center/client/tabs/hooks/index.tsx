@@ -1,38 +1,14 @@
-import { Text, View } from "react-native"; // 引入 React Native 基础布局与文本组件
-import { Icon } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Lucide 图标组件
-import type { ClientTabDefinition, ClientTabProps } from "../../../shared/types"; // 引入 T0 冻结的前端 Tab 契约类型
+import type { ClientTabDefinition } from "../../../shared/types"; // 引入 T0 冻结的前端 Tab 契约类型
+import { HooksTab } from "./HooksTab"; // 引入 M4 双层 Hooks 与 Magpie 退场主视图组件
 
-// 改动原因：创建 M4 Hooks & Retirement 前端 Tab 强类型空壳占位组件；业务背景：冻结壳层装配边界供 M4 worktree 原地替换（03 §2.4/§4.2.1）；影响范围：client/tabs/hooks/
-
-function HooksTabPlaceholder({ theme, runtimeStatus }: ClientTabProps) { // M4 接管前展示 Hooks 与退场占位提示
-  return (
-    <View // 外层卡片容器
-      testID="pcc-tab-panel-hooks" // 稳定面板测试标识
-      style={{
-        padding: 16,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        gap: 8,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Icon name="Webhook" size={18} color={theme.colors.accent} />
-        <Text style={{ fontSize: 15, fontWeight: "600", color: theme.colors.foreground }}>
-          Hooks &amp; Magpie Retirement
-        </Text>
-      </View>
-      <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
-        M4 模块占位槽已就绪（数据面端口 {runtimeStatus.activePort ?? runtimeStatus.configuredPort}，含 herdr 锁保护与安全退场检查）。
-      </Text>
-    </View>
-  );
-}
+// 改动原因：原地替换 M4 client/tabs/hooks/index.tsx 空壳槽；业务背景：在零修改 index.client.tsx 与 client/shell/ 的前提下装配完整 Hooks & Magpie Retirement Tab（03 §2.4/§4.2.1）；影响范围：client/tabs/hooks/
 
 export const tabDefinition: ClientTabDefinition = { // 导出符合 ClientTabDefinition 契约的 Tab 描述符
   id: "hooks", // 固定 Tab 标识
   title: "Hooks", // 展示标题
   icon: "Webhook", // PascalCase Lucide 图标名（Paseo 0.18.1 强制约束）
-  Component: HooksTabPlaceholder, // 占位组件（M4 原地替换）
+  Component: HooksTab, // M4 正式 Hooks & Retirement 主视图组件
 };
+
+export { HooksTab } from "./HooksTab"; // 导出主视图供测试或组合复用
+export { RetirementPanel } from "./RetirementPanel"; // 导出退场面板组件
