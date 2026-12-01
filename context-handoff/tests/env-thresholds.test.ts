@@ -2226,26 +2226,39 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
         assert.equal(capturedOpts[0]!.env.AGENT_CTX_ENV_FILE, fileA);
         // 断言 AGENT_CTX_ENV_FILE 不含未展开的 ~/ 前缀；影响范围：波浪线展开核验。
         assert.ok(!String(capturedOpts[0]!.env.AGENT_CTX_ENV_FILE).startsWith("~/"));
-        // 断言命令行参数与超时契约；影响范围：args、timeoutMs。
+        // 断言传给执行器的命令行实参精确为 --force-keys 与主分组两个阈值键；影响范围：args。
         assert.deepEqual(capturedOpts[0]!.args, [
+          // 断言首个命令行参数为强制同步旗标 --force-keys；影响范围：args[0]。
           "--force-keys",
+          // 断言第二个命令行参数为逗号拼接的主分组两个阈值键名；影响范围：args[1]。
           "AGENT_CTX_MAIN_HANDOFF_TOKENS,AGENT_CTX_MAIN_COMPACT_TOKENS",
         ]);
+        // 断言子进程同步执行超时上限精确为 5000ms；影响范围：timeoutMs。
         assert.equal(capturedOpts[0]!.timeoutMs, 5_000);
-        // 断言传给子进程的环境键严格位于允许白名单内且无哨兵变量；影响范围：子进程 env 白名单。
+        // 断言传给子进程的环境变量键集合严格限定在最小白名单内；影响范围：子进程 env 白名单。
         assert.deepEqual(Object.keys(capturedOpts[0]!.env).sort(), [
+          // 断言白名单键包含解析后的事实源路径变量 AGENT_CTX_ENV_FILE；影响范围：env 白名单。
           "AGENT_CTX_ENV_FILE",
+          // 断言白名单键包含系统基础变量 HOME；影响范围：env 白名单。
           "HOME",
+          // 断言白名单键包含系统基础变量 PATH；影响范围：env 白名单。
           "PATH",
+          // 断言白名单键包含系统基础变量 TMPDIR；影响范围：env 白名单。
           "TMPDIR",
+          // 断言白名单键包含系统基础变量 USER；影响范围：env 白名单。
           "USER",
         ]);
+        // 断言无关哨兵环境变量 PASEO_TEST_SECRET_SENTINEL 已被彻底剔除、未泄露给子进程；影响范围：零泄露门禁。
         assert.equal(capturedOpts[0]!.env.PASEO_TEST_SECRET_SENTINEL, undefined);
-        // 断言 A 已更新为 330000/380000 而冲突路径 B 的字节哈希与原值严格未变；影响范围：A/B 内容校验。
+        // 解析已写入的目标 .env 文件 A 内容用于逐键核验；影响范围：parsedA。
         const parsedA = parseThresholdEnvFileContent(fsSync.readFileSync(fileA, "utf8"));
+        // 断言文件 A 中主 Handoff 阈值已更新为 330000；影响范围：fileA 主 Handoff。
         assert.equal(parsedA.AGENT_CTX_MAIN_HANDOFF_TOKENS, "330000");
+        // 断言文件 A 中主 /compact 阈值已更新为 380000；影响范围：fileA 主 /compact。
         assert.equal(parsedA.AGENT_CTX_MAIN_COMPACT_TOKENS, "380000");
+        // 断言冲突路径文件 B 的 SHA-256 摘要与写入前完全一致（零交叉污染）；影响范围：fileB 哈希。
         assert.equal(sha256File(fileB), hashB);
+        // 断言冲突路径文件 B 中主 Handoff 阈值仍保持原值 310000 未被改写；影响范围：fileB 内容。
         assert.equal(parseThresholdEnvFileContent(fsSync.readFileSync(fileB, "utf8")).AGENT_CTX_MAIN_HANDOFF_TOKENS, "310000");
       } finally {
         cleanup1();
@@ -2484,6 +2497,7 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
       // 断言 mock launchd 中主 /compact 键已同步写入 380000；影响范围：MC 同步。
       assert.ok(store1bText.includes("AGENT_CTX_MAIN_COMPACT_TOKENS=380000"));
     } finally {
+      // 执行测试夹具清理回调释放临时目录与挂载资源；影响范围：测试隔离。
       cleanup1b();
     }
 

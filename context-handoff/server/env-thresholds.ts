@@ -1114,11 +1114,11 @@ export async function syncLaunchctlKeys(
   // 选择注入的同步执行器或默认 execFile 执行器；影响范围：runner。
   const runner = options.runSyncCommand ?? defaultRunSyncCommand;
   try {
-    // 以数组传参、5000ms 超时与最小白名单环境执行强制同步；影响范围：launchctl 同步。
+    // 以数组传参、5000ms 超时与最小白名单环境调用执行器将指定阈值键强制同步到 launchctl；影响范围：launchctl 同步。
     await runner({
-      // 传入已通过白名单校验的同步脚本绝对路径；影响范围：scriptPath。
+      // 传入默认脚本路径或经 ~ 展开与 path.resolve 规范化的注入同步脚本路径（白名单校验针对的是阈值键名与子进程环境变量）；影响范围：scriptPath。
       scriptPath,
-      // 仅传递本次变更分组的 2 个强制键名，避免无参覆盖外部显式覆盖项；影响范围：--force-keys。
+      // 传入经白名单过滤后的 --force-keys 强制键名列表，用于强制覆盖指定阈值键并同步到 launchctl（与无参模式保留外部显式覆盖的 P1-6 保护区分开）；影响范围：--force-keys。
       args: ["--force-keys", filteredKeys.join(",")],
       // 传入严格收敛的最小白名单子进程环境变量（防敏感凭据泄漏）；影响范围：childEnv。
       env: childEnv,

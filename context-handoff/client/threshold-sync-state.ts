@@ -609,7 +609,9 @@ export async function executeSaveThresholdGroup(deps: SaveThresholdGroupDeps): P
     try {
       // 发起完整文档 settings.save（同步调用阶段亦受 try/catch 保护；即使已卸载或暂非 ready 亦须完成宿主持久化闭环）；影响范围：P1-S4 / P1-S5 / TC-CHTS-25 (3)。
       const savePromise = deps.settingsApi.save(
+        // 传入基于最新就绪或预锁定文档合并当前分组 2 项阈值补丁后的完整设置对象；影响范围：宿主持久化文档。
         { ...docToSave.values, ...groupPatch },
+        // 传入对应配置文档的乐观锁版本号 revision 用于宿主并发冲突校验；影响范围：并发版本校验。
         docToSave.revision,
       );
       // 若发起后组件已卸载，仍放行后台 savePromise 完成持久化并吸收异步 reject，绝不再 await 触发 setState/toast；影响范围：TC-CHTS-25 (3) / P1-S5。
