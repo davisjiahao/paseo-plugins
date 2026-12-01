@@ -89,12 +89,37 @@ while IFS= read -r -d '' file; do # Git 路径可包含空格和换行
 done < "$scratch/paths" # 从已验证成功的 Git 输出读取路径
 
 for spec in ${locked_specs[@]+"${locked_specs[@]}"}; do # 兼容 macOS 自带 Bash 的空数组与 nounset
-  if [[ -z $spec || $spec = /* || /$spec/ = */../* || ! -f $spec || -L $spec ]] || ! git cat-file blob "$branch_sha:$spec" > "$scratch/blob"; then # 要求相对仓根、两侧均可读取
+  if [[ -z $spec || $spec = /* || /$spec/ = */../* || ! -f $spec || -L $spec ]]; then # 要求仓根相对路径上的本地常规文件
     printf 'SHA256_MISMATCH %q (无法读取规格)\n' "$spec" # 将缺失或类型不符归到锁定规格失败
     blocked=1 # 规格缺证据不可放行
     continue # 检查剩余规格文件
   fi # 结束规格输入验证
+  incoming=$(git ls-tree --full-tree "$branch_sha" -- ":(literal)$spec") # 按原始路径查询候选树条目
+  base_entry=$(git ls-tree --full-tree "$base_sha" -- ":(literal)$spec") # 同样从固定基线提交读取树模式和对象
+  incoming=${incoming%%$'\t'*} # 只解析首个制表符前的树条目头，保留路径特殊字符支持
+  base_entry=${base_entry%%$'\t'*} # 将基线树头与显示路径分离
+  regular='^(100644|100755) blob ([a-f0-9]+)$' # 仅允许普通文件的精确 Git 模式和 blob 对象
+  if [[ ! $incoming =~ $regular ]]; then # 同 blob 的软链也不得通过锁定规格检查
+    printf 'LOCKED_SPEC_NOT_REGULAR_FILE %q (candidate)\n' "$spec" # 输出独立于 SHA 的候选类型诊断
+    blocked=1 # 阻止规格在快进时改变类型
+    continue # 类型不符时不报告内容匹配
+  fi # 候选模式验证完成
+  git cat-file blob "${BASH_REMATCH[2]}" > "$scratch/blob" # 根据已核验的对象 ID 读取候选字节
   before=$(shasum -a 256 < "$spec") # 对本地锁定规格的原始字节取指纹
+  if [[ $base_entry ]]; then # 基线允许不存在该规格，保留未跟踪锁定稿的已有工作流
+    if [[ ! $base_entry =~ $regular ]]; then # 已跟踪的基线条目同样必须为普通文件
+      printf 'LOCKED_SPEC_NOT_REGULAR_FILE %q (base)\n' "$spec" # 明确区分基线类型异常
+      blocked=1 # 禁止与非普通文件基线比较
+      continue # 类型不合规不报告 SHA 通过
+    fi # 基线模式验证完成
+    git cat-file blob "${BASH_REMATCH[2]}" > "$scratch/base-blob" # 根据基线对象 ID 读取原始字节
+    base_digest=$(shasum -a 256 < "$scratch/base-blob") # 核验已提交的基线内容
+    if [[ $base_digest != "$before" ]]; then # 本地锁定稿与已提交的版本必须一致
+      printf 'SHA256_MISMATCH %q local=%s base=%s\n' "$spec" "${before%% *}" "${base_digest%% *}" # 记录实际基线漂移
+      blocked=1 # 即使候选与本地一致也禁止覆盖已锁定基线
+      continue # 跳过候选匹配诊断
+    fi # 已跟踪规格的本地与基线一致
+  fi # 完成可选基线核验
   after=$(shasum -a 256 < "$scratch/blob") # 对候选提交的原始 blob 取指纹
   if [[ $before = "$after" ]]; then # 只有摘要完全相等才报告一致
     printf 'SHA256_MATCH %q %s\n' "$spec" "${before%% *}" # 输出用于关闭验收的 64 位十六进制摘要

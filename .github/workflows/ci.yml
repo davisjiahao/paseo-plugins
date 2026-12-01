@@ -16,6 +16,7 @@ jobs: # 独立执行核心插件入口
           node-version: '22' # 满足 React Native 的 Node 最低要求
       - name: 使用锁定的公开 npm 包 # 还原锁文件中由镜像记录的原始 tarball URL
         run: | # 只修改 CI 临时 checkout 中的下载路由
+          # 引用 heredoc 分隔符，避免 shell 展开内嵌 JavaScript。
           node --input-type=commonjs <<'NODE'
           // 保留版本和 integrity，GitHub runner 直接使用锁文件的上游地址。
           const fs = require("node:fs"); // 仅在 CI 临时目录中读写锁文件
@@ -30,6 +31,7 @@ jobs: # 独立执行核心插件入口
             dependency.resolved = upstream; // 完整性仍由 npm ci 验证
           } // 完成下载路由转换
           fs.writeFileSync(file, JSON.stringify(lock, null, 2) + "\n"); // 只写入运行器上的安装输入
+          // 结束内嵌 JavaScript，下一行分隔符将执行权交回 shell。
           NODE
           npm ci --registry=https://registry.npmjs.org # 以公开 registry 安装精确锁定依赖
       - run: npm run check # 顺序执行 tsc、E2E 语法检查及默认测试
