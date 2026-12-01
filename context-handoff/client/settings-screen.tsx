@@ -268,9 +268,16 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <SettingsSection
         title="主 Agent Handoff 与压缩兜底"
         info={
-          <Text style={styles.muted}>
-            达到 Handoff 阈值时在同一工作区创建独立顶层主会话并追加时间线链接；旧会话未归档且达到压缩阈值时自动发送 /compact。
-          </Text>
+          // 在主 Agent 阈值区展示环境变量优先级说明（纯 RN 组件，零 Node 依赖）；业务背景：避免用户误解设置页值被环境变量覆盖；影响范围：设置页主 Agent 说明文案。
+          <View style={{ gap: 4 }}>
+            <Text style={styles.muted}>
+              达到 Handoff 阈值时在同一工作区创建独立顶层主会话并追加时间线链接；旧会话未归档且达到压缩阈值时自动发送 /compact。
+            </Text>
+            {/* 显式说明 AGENT_CTX_* 环境变量与 context-thresholds.env 的运行时最高优先级；影响范围：主 Agent 阈值区提示。 */}
+            <Text style={styles.muted}>
+              提示：若已配置 AGENT_CTX_* 环境变量或 ~/.agents/env/context-thresholds.env，运行时以环境变量优先。
+            </Text>
+          </View>
         }
       >
         <SettingsCard>
@@ -373,9 +380,16 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <SettingsSection
         title="子 Agent Handoff 与压缩兜底"
         info={
-          <Text style={styles.muted}>
-            达到阈值时以相同父 Agent ID 嵌套创建接力子 Agent，通知父 Agent 跟进新 ID，并默认归档旧子会话。
-          </Text>
+          // 在子 Agent 阈值区同步展示环境变量优先级说明（纯 RN 组件，零 Node 依赖）；业务背景：统一主/子设置区口径提示；影响范围：设置页子 Agent 说明文案。
+          <View style={{ gap: 4 }}>
+            <Text style={styles.muted}>
+              达到阈值时以相同父 Agent ID 嵌套创建接力子 Agent，通知父 Agent 跟进新 ID，并默认归档旧子会话。
+            </Text>
+            {/* 显式说明 AGENT_CTX_* 环境变量与 context-thresholds.env 的运行时最高优先级；影响范围：子 Agent 阈值区提示。 */}
+            <Text style={styles.muted}>
+              提示：若已配置 AGENT_CTX_* 环境变量或 ~/.agents/env/context-thresholds.env，运行时以环境变量优先。
+            </Text>
+          </View>
         }
       >
         <SettingsCard>

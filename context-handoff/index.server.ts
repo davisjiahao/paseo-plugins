@@ -14,6 +14,8 @@ import {
   type PaseoServerLike,
 } from "./server/handoff-engine";
 import { HandoffStateStore } from "./server/state";
+// 引入服务端环境变量阈值解析工具，在插件启动与配置读取路径透传 AGENT_CTX_* 优先覆盖；业务背景：确保插件重载与 Hook 共用统一阈值源；影响范围：index.server.ts。
+import { formatEnvOverridesSummary, resolveEffectiveSettings } from "./server/env-thresholds";
 
 function extractSettings(state: PluginSettingsState<typeof contextHandoffSettingsSchema>): ContextHandoffSettings {
   if (state.status !== "ready") return DEFAULT_SETTINGS;
@@ -27,6 +29,10 @@ export interface ServerContributionOverrides {
   scheduler?: ArchiveScheduler;
   now?: () => Date;
   logger?: Pick<Console, "info" | "warn" | "error">;
+  // 允许测试注入独立环境变量映射，避免宿主 AGENT_CTX_* 污染入口集成测试；业务背景：服务端入口单测隔离；影响范围：ServerContributionOverrides。
+  env?: NodeJS.ProcessEnv;
+  // 允许测试注入独立阈值 .env 文件路径（传 null 禁用文件读取）；业务背景：服务端入口单测隔离；影响范围：ServerContributionOverrides。
+  thresholdEnvFile?: string | null;
 }
 
 // Paseo 0.18.1 runtime 暂未向 contribute() 传入 paseo，仅用最小类型扩展兼容支持启动挂载的宿主；影响范围：启动恢复检测。
@@ -55,6 +61,9 @@ export default function contribute(
     scheduler,
     ...(overrides?.now ? { now: overrides.now } : {}),
     ...(overrides?.logger ? { logger: overrides.logger } : {}),
+    // 透传可选注入的 env 与 thresholdEnvFile，确保插件入口与 handleAgentTurnAfter 使用同一环境变量覆盖上下文；业务背景：统一运行时与单测注入；影响范围：engineDeps。
+    ...(overrides?.env !== undefined ? { env: overrides.env } : {}),
+    ...(overrides?.thresholdEnvFile !== undefined ? { thresholdEnvFile: overrides.thresholdEnvFile } : {}),
     getSettings: async () => {
       try {
         const state = await settingsHandle.read();
@@ -88,6 +97,18 @@ export default function contribute(
     .read()
     .then((state) => {
       cachedSettings = extractSettings(state);
+      // 启动预读完成后检测当前是否生效 AGENT_CTX_* 环境变量覆盖并打印白名单摘要；业务背景：便于确认插件重载后已接管统一阈值配置；影响范围：启动日志。
+      const { envOverrides } = resolveEffectiveSettings(
+        cachedSettings,
+        overrides?.env,
+        overrides?.thresholdEnvFile,
+      );
+      // 仅输出 AGENT_CTX_* 白名单覆盖摘要，绝不打印其他环境变量；影响范围：安全日志。
+      const overrideSummary = formatEnvOverridesSummary(envOverrides);
+      // 存在至少一项环境变量覆盖时记录一条启动提示日志；影响范围：运维可观测性。
+      if (overrideSummary) {
+        (overrides?.logger ?? console).info(`[context-handoff] 已启用环境变量阈值覆盖: ${overrideSummary}`);
+      }
     })
     .catch((error) => {
       (overrides?.logger ?? console).warn("[context-handoff] 初始读取设置失败，使用默认配置:", error);

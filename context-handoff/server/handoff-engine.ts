@@ -13,9 +13,13 @@ import {
   buildHandoffPrompt,
   buildHandoffTitle,
   fetchTimelineWindow,
+  // 引入时间线条目类型用于标注跨页尾扫描命中的真实回合页条目；业务背景：CR R3 跨页定位真实回合与 wasCompaction 精确判定；影响范围：scanLatestRealTurnInTail。
+  type TimelineEntryLike,
   type TimelinePageLike,
 } from "./extractor";
 import { redactSecrets } from "./redact";
+// 引入服务端环境变量阈值解析与安全摘要格式化工具，实现 AGENT_CTX_* 优先覆盖插件持久化设置；业务背景：统一插件与 Hook 阈值事实源；影响范围：handleAgentTurnAfter。
+import { formatEnvOverridesSummary, resolveEffectiveSettings } from "./env-thresholds";
 import { HandoffStateStore, type PendingArchiveRecord, type PendingInitialPromptRecord } from "./state";
 
 export interface AgentSnapshotLike {
@@ -134,6 +138,10 @@ export interface HandoffEngineDeps {
   scheduler?: ArchiveScheduler;
   /** 可选注入的 Paseo 配置文件路径；未传时按 PASEO_CONFIG_PATH -> PASEO_HOME -> ~/.paseo/config.json 顺序解析；业务背景：支持单测配置隔离；影响范围：子 Agent 开发 Profile 对齐。 */
   paseoConfigPath?: string;
+  /** 可选注入的环境变量映射（省略时回退 process.env）；业务背景：支持单测无污染测试 AGENT_CTX_* 覆盖；影响范围：handleAgentTurnAfter 阈值解析。 */
+  env?: NodeJS.ProcessEnv;
+  /** 可选注入的阈值 .env 文件路径（传 null 禁用文件读取，省略时按 AGENT_CTX_ENV_FILE -> ~/.agents/env/context-thresholds.env 解析）；业务背景：支持单测与宿主环境隔离；影响范围：handleAgentTurnAfter 阈值解析。 */
+  thresholdEnvFile?: string | null;
 }
 
 const COMPACT_COMMAND = "/compact";
@@ -153,6 +161,8 @@ const DEV_PROFILE_NOTES_RE = /\[(rd|fe)\]/i;
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 /** 旧会话到期时若仍存在 activeTurn，则延后 60s 重试归档；影响范围：executePendingArchive。 */
 const ACTIVE_TURN_RETRY_MS = 60_000;
+// 尾回合扫描允许向前翻页的最大总页数（含首次 tail 页），防止纯插件历史或异常游标触发死循环与过量 RPC；业务背景：CR R3 P1 跨页向前查找真实回合；影响范围：scanLatestRealTurnInTail。
+const MAX_TAIL_TURN_SCAN_PAGES = 10;
 
 export interface ArchiveSchedulerOptions {
   now?: () => Date;
@@ -322,6 +332,181 @@ function isCompactionTurn(
           typeof item.text === "string" &&
           COMPACT_REENTRY_RE.test(item.text.trimStart()))),
   );
+}
+
+// 判断单条时间线条目是否代表真实非插件对话回合；业务背景：过滤尾部 plugin 卡片与无 turnId 系统条目，避免误把插件写入当作新回合；影响范围：findLastRealTurnIdInTail 与 isLatestCompletedTurnInTail。
+function isRealTurnEntry(
+  // 待检时间线条目；业务背景：仅读取 item.type 与 turnId；影响范围：尾回合过滤。
+  entry: { turnId?: string; item?: { type?: string } },
+): entry is { turnId: string; item?: { type?: string } } {
+  // 排除 item.type === "plugin" 及缺少非空 turnId 的条目；业务背景：消除 session-dock/paseo-doc-viewer 等插件尾条目触发静默跳过；影响范围：尾回合校验。
+  return (
+    entry.item?.type !== "plugin" &&
+    typeof entry.turnId === "string" &&
+    entry.turnId.trim().length > 0
+  );
+}
+
+// 从 tailPage.entries 逆序查找最后一个真实非插件且带有效 turnId 的回合 ID；业务背景：兼顾尾回合判定与跳过日志 lastTurnId 展示；影响范围：isLatestCompletedTurnInTail 与 handleAgentTurnAfter。
+export function findLastRealTurnIdInTail(
+  // 尾页条目列表；业务背景：按时间线顺序逆序扫描；影响范围：findLastRealTurnIdInTail。
+  entries: ReadonlyArray<{ turnId?: string; item?: { type?: string } }>,
+): string | null {
+  // 从末尾向前查找首个真实对话条目，跳过末尾插件及无 turnId 条目；业务背景：不放宽并发新 Turn 防抖保护；影响范围：尾回合识别。
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    // 取出当前索引条目；业务背景：兼容严格索引访问；影响范围：尾回合识别。
+    const entry = entries[i];
+    // 命中最后一个有效非插件带 turnId 条目即返回其 turnId；业务背景：确认最新真实落盘回合；影响范围：尾回合识别。
+    if (entry && isRealTurnEntry(entry)) {
+      // 返回最新真实回合 ID；业务背景：供匹配判断与跳过日志输出；影响范围：尾回合识别。
+      return entry.turnId;
+    }
+  }
+  // 尾页不含任何真实非插件带 turnId 条目时返回 null；业务背景：阻止空尾页或纯插件尾页误放行；影响范围：尾回合识别。
+  return null;
+}
+
+// 判定目标 turnId 是否为 tailPage 中最新落盘的真实非插件回合；业务背景：修复 entries.at(-1)?.turnId !== turnId 因尾部插件/无 turnId 条目静默跳过 505K 回合的缺陷；影响范围：handleAgentTurnAfter 尾回合门控。
+export function isLatestCompletedTurnInTail(
+  // 尾页条目列表；业务背景：由 session.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }) 返回；影响范围：handleAgentTurnAfter。
+  entries: ReadonlyArray<{ turnId?: string; item?: { type?: string } }>,
+  // 当前完成事件携带的 turnId；业务背景：与尾页最新真实回合比对；影响范围：handleAgentTurnAfter。
+  turnId: string,
+): boolean {
+  // 空 turnId 直接判为无效，避免误匹配；业务背景：防御空串输入；影响范围：尾回合门控。
+  if (!turnId.trim()) return false;
+  // 要求尾页包含有效真实回合且最后一个真实非插件条目的 turnId 严格等于目标 turnId；业务背景：既免疫尾部插件/无 turnId 干扰又保留并发新 Turn 防抖；影响范围：尾回合门控。
+  return findLastRealTurnIdInTail(entries) === turnId;
+}
+
+// 定义尾回合跨页扫描结果结构，返回命中的最新真实回合 ID、对应页条目及累计扫描统计；业务背景：修复独立 turnId 插件尾页导致真实回合被切入前页而错过 Handoff；影响范围：scanLatestRealTurnInTail 与 handleAgentTurnAfter。
+interface TailTurnScanResult {
+  // 扫描命中的最新真实非插件回合 ID（未找到则为 null）；业务背景：供比对当前 turnId 与跳过日志输出；影响范围：handleAgentTurnAfter。
+  lastRealTurnId: string | null;
+  // 命中真实回合所在页的条目列表（未命中时回落为最后扫描页）；业务背景：确保 isCompactionTurn 读取真实回合所在页而非纯插件末页；影响范围：handleAgentTurnAfter。
+  matchedEntries: readonly TimelineEntryLike[];
+  // 本次扫描累计请求的页数（含首次 tail 页）；业务背景：跨页跳过日志可观测诊断；影响范围：handleAgentTurnAfter 跳过日志。
+  scannedPages: number;
+  // 本次扫描累计检查的条目总数；业务背景：跨页跳过日志可观测诊断并兼容单页 entries=N 断言；影响范围：handleAgentTurnAfter 跳过日志。
+  scannedEntries: number;
+}
+
+// 从时间线尾部起按真实 SDK 分页契约（首次 tail + 后续 before/startCursor）向前查找首个包含真实非插件回合的页面；业务背景：解决 Paseo TimelineProjection 将带独立 turnId 的尾部插件卡切为单独尾页导致错过 Handoff 的 P1 缺陷；影响范围：handleAgentTurnAfter 尾回合校验。
+async function scanLatestRealTurnInTail(
+  // 目标会话的时间线读取句柄；业务背景：执行 tail 与 before 分页查询；影响范围：scanLatestRealTurnInTail。
+  timeline: AgentRefLike["timeline"],
+): Promise<TailTurnScanResult> {
+  // 首次查询严格保持 { direction: "tail", limit: 1, wholeTurns: true } 以 100% 兼容既有契约与单测；业务背景：优先单次 RPC 命中常规尾部真实回合；影响范围：scanLatestRealTurnInTail。
+  let page = await timeline.refetch({
+    // 首次从时间线尾部拉取最新整回合页；业务背景：对齐 Paseo SDK wholeTurns 尾页语义；影响范围：scanLatestRealTurnInTail。
+    direction: "tail",
+    // 每次仅拉 1 个整回合单元以控制 RPC 负载；业务背景：最小开销拉取尾回合；影响范围：scanLatestRealTurnInTail。
+    limit: 1,
+    // 开启整回合扩展确保真实回合的用户与助手条目位于同一页；业务背景：保证 isCompactionTurn 与尾回合识别完整；影响范围：scanLatestRealTurnInTail。
+    wholeTurns: true,
+  });
+  // 记录首次返回页的 epoch，供跨页期间校验时间线未发生重建或跨 epoch 漂移；业务背景：对齐 extractor.ts 分页一致性保护；影响范围：scanLatestRealTurnInTail。
+  const initialEpoch = page.epoch;
+  // 统计累计扫描页数（含首次 tail 页）；业务背景：控制最大页数上限并写入跳过日志；影响范围：scanLatestRealTurnInTail。
+  let scannedPages = 1;
+  // 统计累计扫描条目数；业务背景：写入跳过诊断日志便于排障；影响范围：scanLatestRealTurnInTail。
+  let scannedEntries = page.entries.length;
+  // 尝试在首次尾页中提取最新真实非插件回合 ID；业务背景：常规无独立插件尾页场景直接一次命中；影响范围：scanLatestRealTurnInTail。
+  let lastRealTurnId = findLastRealTurnIdInTail(page.entries);
+  // 记录命中真实回合所在的分页条目（默认先指向首次尾页）；业务背景：供后续 isCompactionTurn 使用命中页；影响范围：scanLatestRealTurnInTail。
+  let matchedEntries: readonly TimelineEntryLike[] = page.entries;
+  // 记录已请求过的游标键（epoch:seq），防止异常服务端返回重复游标导致死循环；业务背景：跨页防死循环保护；影响范围：scanLatestRealTurnInTail。
+  const seenCursors = new Set<string>();
+  // 记录上一次翻页使用的游标 seq，要求后续游标严格向前递减；业务背景：防止非单调游标原地打转或向后回跳；影响范围：scanLatestRealTurnInTail。
+  let prevCursorSeq: number | null = null;
+
+  // 仅当当前页不含任何真实非插件回合且尚有更早历史页、未达页数上限时，按真实 SDK startCursor 向前翻页；业务背景：穿透尾页独立 turnId 插件卡定位真实完成回合；影响范围：scanLatestRealTurnInTail。
+  while (lastRealTurnId === null && scannedPages < MAX_TAIL_TURN_SCAN_PAGES && page.hasOlder === true) {
+    // 读取真实 SDK 返回的上一页起始游标 startCursor；业务背景：核对 @getpaseo/protocol FetchAgentTimelinePayload 契约；影响范围：scanLatestRealTurnInTail。
+    const nextCursor = page.startCursor;
+    // 若游标缺失、epoch/seq 非法或已偏离初始 epoch，立即安全停机不再翻页；业务背景：防异常分页载荷引发无效请求；影响范围：scanLatestRealTurnInTail。
+    if (
+      // 校验上一页起始游标存在，缺失时无法安全构造 before 分页请求；业务背景：防御异常或已触顶但误标 hasOlder=true 的分页载荷；影响范围：scanLatestRealTurnInTail。
+      !nextCursor ||
+      // 校验游标 epoch 为有效字符串类型，阻断非协议格式的畸形游标；业务背景：对齐 FetchAgentTimelineCursor 契约防止运行时异常；影响范围：scanLatestRealTurnInTail。
+      typeof nextCursor.epoch !== "string" ||
+      // 校验游标 seq 为有限数值，排除 NaN/Infinity 导致无效翻页或死循环；业务背景：保障单调递减比较可靠；影响范围：scanLatestRealTurnInTail。
+      !Number.isFinite(nextCursor.seq) ||
+      // 校验游标 epoch 与首次尾页 initialEpoch 一致，防止时间线重建后跨 epoch 翻页错位；业务背景：对齐 extractor.ts 跨页快照一致性保护；影响范围：scanLatestRealTurnInTail。
+      (initialEpoch && nextCursor.epoch !== initialEpoch)
+    ) {
+      // 游标无效时中止扫描并交由上层按跳过处理；业务背景：防死循环与异常游标保护；影响范围：scanLatestRealTurnInTail。
+      break;
+    }
+    // 构造游标唯一键用于去重校验；业务背景：识别重复 startCursor 死循环；影响范围：scanLatestRealTurnInTail。
+    const cursorKey = `${nextCursor.epoch}:${nextCursor.seq}`;
+    // 若游标已访问过或 seq 未严格向前递减，立即安全停机；业务背景：双重防死循环保护；影响范围：scanLatestRealTurnInTail。
+    if (seenCursors.has(cursorKey) || (prevCursorSeq !== null && nextCursor.seq >= prevCursorSeq)) {
+      // 命中游标重复或停滞条件时中止翻页；业务背景：确保任意异常分页均在有限步内停机；影响范围：scanLatestRealTurnInTail。
+      break;
+    }
+    // 登记当前游标键以供后续去重检测；业务背景：维护已访问游标集合；影响范围：scanLatestRealTurnInTail。
+    seenCursors.add(cursorKey);
+    // 更新上次游标 seq 以校验下一次游标严格递减；业务背景：维护单调向前约束；影响范围：scanLatestRealTurnInTail。
+    prevCursorSeq = nextCursor.seq;
+
+    // 按真实 SDK 契约向更早方向拉取上一整回合页；业务背景：在插件独立尾页之前定位最近真实回合；影响范围：scanLatestRealTurnInTail。
+    page = await timeline.refetch({
+      // 指定向更早历史方向翻页；业务背景：对应 FetchAgentTimelineDirection "before"；影响范围：scanLatestRealTurnInTail。
+      direction: "before",
+      // 透传上一页返回的 startCursor；业务背景：对应 FetchAgentTimelineCursor；影响范围：scanLatestRealTurnInTail。
+      cursor: nextCursor,
+      // 维持每页 1 个整回合单元最小开销；业务背景：避免拉取过多无关历史条目；影响范围：scanLatestRealTurnInTail。
+      limit: 1,
+      // 保持整回合扩展确保命中的真实回合条目完整；业务背景：支撑后续 isCompactionTurn 判断；影响范围：scanLatestRealTurnInTail。
+      wholeTurns: true,
+    });
+    // 累加已扫描页数；业务背景：执行 MAX_TAIL_TURN_SCAN_PAGES 上限控制与日志统计；影响范围：scanLatestRealTurnInTail。
+    scannedPages += 1;
+    // 累加已扫描条目数；业务背景：用于跨页跳过诊断日志；影响范围：scanLatestRealTurnInTail。
+    scannedEntries += page.entries.length;
+
+    // 若翻页期间时间线发生 epoch 切换、reset 或 staleCursor 失效，立即停机避免基于不一致快照误判；业务背景：对齐真实协议状态字段保护；影响范围：scanLatestRealTurnInTail。
+    if (page.epoch !== initialEpoch || page.reset === true || page.staleCursor === true) {
+      // 快照不一致时直接中止扫描并交由上层跳过；业务背景：防止跨 epoch 误匹配；影响范围：scanLatestRealTurnInTail。
+      break;
+    }
+
+    // 在新拉取的前页中提取最新真实非插件回合 ID；业务背景：遇到首个含真实回合的页面即刻确定最新真实回合；影响范围：scanLatestRealTurnInTail。
+    const pageRealTurnId = findLastRealTurnIdInTail(page.entries);
+    // 一旦遇到首个包含真实非插件回合的页面立即锁定并停止继续向前扫；业务背景：防止穿透更新真实回合误匹配更早的过期回合；影响范围：scanLatestRealTurnInTail。
+    if (pageRealTurnId !== null) {
+      // 保存命中的最新真实回合 ID；业务背景：供上层严格比对是否等于当前 turnId；影响范围：scanLatestRealTurnInTail。
+      lastRealTurnId = pageRealTurnId;
+      // 保存命中的真实回合所在页 entries，确保 isCompactionTurn 检查正确页；业务背景：修复跨页时末页仅含插件卡导致漏判 /compact；影响范围：scanLatestRealTurnInTail。
+      matchedEntries = page.entries;
+      // 命中首个真实回合页后立刻退出循环；业务背景：短路停机保护并发新 Turn 防抖语义；影响范围：scanLatestRealTurnInTail。
+      break;
+    }
+  }
+
+  // 返回最新真实回合判定结果与累计扫描统计；业务背景：供 handleAgentTurnAfter 完成匹配校验、日志输出与 /compact 识别；影响范围：scanLatestRealTurnInTail。
+  return {
+    // 命中的最新真实非插件回合 ID（或 null）；业务背景：尾回合比对核心值；影响范围：handleAgentTurnAfter。
+    lastRealTurnId,
+    // 命中的真实回合所在页条目列表；业务背景：供 isCompactionTurn 检查；影响范围：handleAgentTurnAfter。
+    matchedEntries,
+    // 累计扫描页数；业务背景：跨页跳过日志诊断字段；影响范围：handleAgentTurnAfter。
+    scannedPages,
+    // 累计扫描条目数；业务背景：跨页跳过日志诊断字段；影响范围：handleAgentTurnAfter。
+    scannedEntries,
+  };
+}
+
+// 汇总会话归档/活跃回合跳过原因标签（仅输出脱敏状态词）；业务背景：统一初检与二次校验的跳过日志格式；影响范围：handleAgentTurnAfter 诊断日志。
+function formatSessionSkipReason(
+  // 是否已归档；业务背景：区分 archived 与 activeTurn；影响范围：跳过诊断日志。
+  isArchived: boolean,
+  // 是否存在活跃回合；业务背景：区分并发新回合跳过；影响范围：跳过诊断日志。
+  hasActiveTurn: boolean,
+): string {
+  // 若同时命中归档与活跃回合则以 + 拼接，否则输出对应单项状态；业务背景：提供精准脱敏排障线索；影响范围：跳过诊断日志。
+  return [isArchived ? "archived" : null, hasActiveTurn ? "activeTurn" : null].filter(Boolean).join("+");
 }
 
 function copyCarriedLabels(
@@ -1028,8 +1213,14 @@ export async function handleAgentTurnAfter(
   if (!settings.enabled) return;
 
   await deps.store.withAgentLock(agent.id, async () => {
-    // 锁内重读最新配置，确保设置页刚修改的开关与阈值立即生效
-    const currentSettings = await deps.getSettings();
+    // 锁内重读最新存储配置并统一合并 AGENT_CTX_* 环境变量覆盖（优先级 process.env > .env > 存储设置 > 默认值）；业务背景：彻底消除设置页与 Hook 阈值分裂；影响范围：本次回合全部阈值判定。
+    const storedSettings = await deps.getSettings();
+    // 调用纯函数解析最终生效阈值及覆盖明细，不读取或打印任何非 AGENT_CTX_* 环境变量；影响范围：handoffThreshold 与 compactThreshold。
+    const { settings: currentSettings, envOverrides } = resolveEffectiveSettings(
+      storedSettings,
+      deps.env,
+      deps.thresholdEnvFile,
+    );
     if (!currentSettings.enabled) return;
 
     const session = paseo.agents.ref(agent.id);
@@ -1037,15 +1228,42 @@ export async function handleAgentTurnAfter(
     const snapshot = refreshed?.agent ?? session.current();
     if (!snapshot) return;
     if (isIgnoredHelperAgent(agent, snapshot)) return;
-    if (snapshot.archivedAt || snapshot.activeTurn || session.archivedAt || session.activeTurn) return;
+    // 初检会话是否已归档或已启动新活跃回合，命中时输出脱敏跳过日志并退出；业务背景：防止高上下文回合静默跳过在 daemon.log 零痕迹；影响范围：handleAgentTurnAfter 初检门控。
+    if (snapshot.archivedAt || snapshot.activeTurn || session.archivedAt || session.activeTurn) {
+      // 汇总脱敏跳过原因（archived / activeTurn）；业务背景：定位初检跳过根因；影响范围：handleAgentTurnAfter 诊断日志。
+      const skipReason = formatSessionSkipReason(
+        Boolean(snapshot.archivedAt || session.archivedAt),
+        Boolean(snapshot.activeTurn || session.activeTurn),
+      );
+      // 记录脱敏初检跳过日志（仅含 agent.id、turnId 与状态原因）；业务背景：消除 daemon.log 零痕迹盲区；影响范围：handleAgentTurnAfter 诊断日志。
+      logger.info(`[context-handoff] ${agent.id} 跳过回合 ${turnId}：初检会话状态为 ${skipReason}`);
+      // 保持原有防抖保护，直接终止本轮处理；业务背景：避免打断并发新回合或操作已归档会话；影响范围：handleAgentTurnAfter。
+      return;
+    }
 
-    const tailPage = await session.timeline.refetch({
-      direction: "tail",
-      limit: 1,
-      wholeTurns: true,
-    });
-    if (tailPage.entries.at(-1)?.turnId !== turnId) return;
-    if (session.archivedAt || session.activeTurn) return;
+    // 从时间线尾部起扫描最新真实非插件回合，若尾页仅含独立 turnId 插件卡则按游标安全向前翻页直至命中首个真实回合页；业务背景：修复 CR R3 P1 真实 TimelineProjection 尾页插件卡切页导致错过 Handoff；影响范围：handleAgentTurnAfter 尾回合门控。
+    const tailScan = await scanLatestRealTurnInTail(session.timeline);
+    // 校验当前 turnId 非空且严格等于跨页定位到的最新真实非插件回合 ID，否则输出含累计页数/条数的脱敏跳过日志并退出；业务背景：穿透纯插件尾页的同时严格保留并发新 Turn 防抖保护；影响范围：handleAgentTurnAfter 尾回合校验。
+    if (!turnId.trim() || tailScan.lastRealTurnId !== turnId) {
+      // 提取跨页定位到的最新真实非插件回合 ID 用于排障日志（无则标 none）；业务背景：清晰呈现过期回合与纯插件停机差异；影响范围：尾回合跳过日志。
+      const lastTurnId = tailScan.lastRealTurnId ?? "none";
+      // 输出脱敏尾回合跳过日志（含 agent.id、turnId、lastTurnId、累计条数与累计扫描页数）；业务背景：保证单页与跨页 stale turn 跳过在 daemon.log 均可追溯；影响范围：尾回合跳过日志。
+      logger.info(
+        // 拼接不含对话正文的脱敏诊断消息，记录会话 ID、当前回合、最新有效回合及跨页扫描条数/页数；业务背景：支撑 daemon.log 排障与单测日志契约；影响范围：尾回合跳过日志。
+        `[context-handoff] ${agent.id} 跳过回合 ${turnId}：tailPage 最新有效回合为 ${lastTurnId}（entries=${tailScan.scannedEntries}, pages=${tailScan.scannedPages}）`,
+      );
+      // 严格跳过过期回合或未找到真实回合的场景，严禁放宽并发新 Turn 防抖保护；业务背景：防止旧回合触发过时 Handoff；影响范围：handleAgentTurnAfter。
+      return;
+    }
+    // 尾页拉取后二次校验归档与活跃回合状态，命中时记录脱敏跳过日志并退出；业务背景：保留并发防抖并补齐可观测日志；影响范围：handleAgentTurnAfter 二次门控。
+    if (session.archivedAt || session.activeTurn) {
+      // 汇总二次校验命中的脱敏状态原因；业务背景：区分竞态归档与竞态新回合；影响范围：二次校验跳过日志。
+      const skipReason = formatSessionSkipReason(Boolean(session.archivedAt), Boolean(session.activeTurn));
+      // 输出脱敏二次校验跳过日志（含 agent.id、turnId 与状态原因）；业务背景：杜绝并发竞态跳过在 daemon.log 零痕迹；影响范围：二次校验跳过日志。
+      logger.info(`[context-handoff] ${agent.id} 跳过回合 ${turnId}：二次校验会话状态为 ${skipReason}`);
+      // 保持二次并发防抖保护直接返回；业务背景：避免新回合已启动时仍执行 Handoff；影响范围：handleAgentTurnAfter。
+      return;
+    }
 
     const usedTokens = snapshot.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
     const parentId = resolveParentAgentId(agent, snapshot);
@@ -1056,12 +1274,20 @@ export async function handleAgentTurnAfter(
       role === "subagent" ? currentSettings.subHandoffTokens : currentSettings.mainHandoffTokens;
     const compactThreshold =
       role === "subagent" ? currentSettings.subCompactTokens : currentSettings.mainCompactTokens;
+    // 若命中任一环境变量阈值覆盖且本轮达到阈值，记录脱敏安全的 AGENT_CTX_* 覆盖摘要便于排障；业务背景：让运行时生效阈值可观测且零敏感泄漏；影响范围：阈值触发日志。
+    const envOverrideSummary = formatEnvOverridesSummary(envOverrides);
+    // 仅在存在覆盖且即将进入 Handoff 或 /compact 判定时输出日志，避免普通回合日志刷屏；影响范围：触发日志噪声控制。
+    if (envOverrideSummary && (usedTokens >= handoffThreshold || usedTokens >= compactThreshold)) {
+      // 打印当前会话角色、ID 与脱敏后的环境变量阈值覆盖摘要；业务背景：让运行时实际生效的 AGENT_CTX_* 阈值在 daemon.log 可追溯；影响范围：阈值触发诊断日志。
+      logger.info(`[context-handoff] ${role} ${agent.id} 阈值判定已应用环境变量覆盖: ${envOverrideSummary}`);
+    }
     const archiveOld =
       role === "subagent"
         ? currentSettings.archiveOldSubagentOnHandoff
         : currentSettings.archiveOldMainOnHandoff;
 
-    const wasCompaction = isCompactionTurn(tailPage.entries, turnId);
+    // 使用跨页扫描命中的真实回合所在页 entries 判定本轮是否为 /compact 回合，避免末页仅含插件卡时漏判；业务背景：CR R3 跨页修复同步修正压缩回合识别数据源；影响范围：handleAgentTurnAfter 压缩复位与防重入。
+    const wasCompaction = isCompactionTurn(tailScan.matchedEntries, turnId);
     let agentState = await deps.store.getAgentState(agent.id);
 
     // 只有经过 /compact（或上下文确实回落至 handoffThreshold * 0.85 以下）且无待投递首条 Prompt 时才解除已 Handoff 标记；影响范围：防止未投递成功前误复位创建第二个 successor。
@@ -1112,6 +1338,13 @@ export async function handleAgentTurnAfter(
 
     // 防止在 /compact 回合自身再次触发 Handoff 或循环压缩
     if (wasCompaction) return;
+    // 若非 /compact 回合且上下文用量缺失或 <= 0，输出脱敏诊断日志并跳过阈值判定；业务背景：避免高上下文回合因 lastUsage 未回传在 daemon.log 零痕迹；影响范围：handleAgentTurnAfter 阈值判定前置门控。
+    if (!Number.isFinite(usedTokens) || usedTokens <= 0) {
+      // 记录脱敏无用量跳过日志（仅含 agent.id、turnId 与 usedTokens）；业务背景：便于快速排查 provider 未上报 usage 导致的未触发；影响范围：用量缺失诊断日志。
+      logger.info(`[context-handoff] ${agent.id} 跳过回合 ${turnId}：上下文用量缺失或无效（usedTokens=${usedTokens}）`);
+      // 安全退出，不进入 Handoff 与 /compact 阈值判断；业务背景：防止无效用量误算或多余存储查询；影响范围：handleAgentTurnAfter。
+      return;
+    }
 
     // 一、达到 Handoff 阈值且当前周期未触发过 Handoff（且无未完成待投递）：执行上下文提取、脱敏落盘并创建接力会话
     if (usedTokens >= handoffThreshold && !agentState.handoffDone && !agentState.pendingInitialPrompt) {

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, it } from "node:test";
+// 引入 beforeEach 用于在每条既有单测前隔离宿主 AGENT_CTX_* 与 ~/.agents/env/context-thresholds.env，避免宿主配置污染历史断言；业务背景：保证既有单测 100% 稳定；影响范围：tests/context-handoff.test.ts。
+import { afterEach, beforeEach, describe, it } from "node:test";
 import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
 import {
   DEFAULT_SETTINGS,
@@ -29,9 +30,21 @@ import {
   buildHandoffTitle,
   extractRolePrefix,
   type TimelineEntryLike,
+  // 引入分页类型以在 createMockPaseo 中支持可选 onRefetch 精确模拟 wholeTurns 尾部返回页；业务背景：覆盖尾部插件/无 turnId 条目测试；影响范围：tests/context-handoff.test.ts。
+  type TimelinePageLike,
 } from "../server/extractor";
 
 const tempDirs: string[] = [];
+// 记录需在既有回归测试期间隔离的 AGENT_CTX_* 环境变量键名，避免宿主机 ~/.zshenv 或 ~/.agents/env/context-thresholds.env 干扰既有默认阈值断言；业务背景：保证既有单测 100% 稳定；影响范围：tests/context-handoff.test.ts。
+const ISOLATED_AGENT_CTX_KEYS = [
+  "AGENT_CTX_MAIN_HANDOFF_TOKENS",
+  "AGENT_CTX_MAIN_COMPACT_TOKENS",
+  "AGENT_CTX_SUB_HANDOFF_TOKENS",
+  "AGENT_CTX_SUB_COMPACT_TOKENS",
+  "AGENT_CTX_ENV_FILE",
+] as const;
+// 保存每条测试前的宿主环境变量原值用于精确还原；影响范围：tests/context-handoff.test.ts 隔离夹具。
+let savedAgentCtxEnv: Record<string, string | undefined> = {};
 
 async function makeTempStore(): Promise<HandoffStateStore> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "context-handoff-test-"));
@@ -39,7 +52,37 @@ async function makeTempStore(): Promise<HandoffStateStore> {
   return new HandoffStateStore(dir);
 }
 
+// 每条既有单测执行前屏蔽宿主 AGENT_CTX_* 变量并将 AGENT_CTX_ENV_FILE 指向不存在路径，防止宿主机 .env 文件污染既有阈值行为；影响范围：全部既有单测。
+beforeEach(() => {
+  // 清空快照对象并记录宿主原始值；影响范围：环境变量还原准备。
+  savedAgentCtxEnv = {};
+  // 遍历需隔离的 AGENT_CTX_* 变量名，保存宿主机原值并清零以避免宿主机环境干扰单测；影响范围：beforeEach 环境隔离循环。
+  for (const key of ISOLATED_AGENT_CTX_KEYS) {
+    // 缓存当前环境变量原始值（含 undefined），供 afterEach 精确还原；业务背景：避免单测污染宿主进程环境变量；影响范围：beforeEach。
+    savedAgentCtxEnv[key] = process.env[key];
+    // 删除进程中该环境变量，使单测默认从干净阈值基线启动；业务背景：消除宿主机已导出的 AGENT_CTX_* 导致断言漂移；影响范围：beforeEach。
+    delete process.env[key];
+  }
+  // 将阈值文件路径指向不存在的临时路径以静默跳过宿主 ~/.agents/env/context-thresholds.env；影响范围：宿主文件隔离。
+  process.env.AGENT_CTX_ENV_FILE = path.join(os.tmpdir(), "context-handoff-isolated-nonexistent.env");
+});
+
 afterEach(async () => {
+  // 还原宿主机原始 AGENT_CTX_* 环境变量，避免跨测试泄漏；影响范围：进程环境还原。
+  // 遍历已缓存的环境变量名逐项恢复宿主机原始状态；影响范围：afterEach 环境还原循环。
+  for (const key of ISOLATED_AGENT_CTX_KEYS) {
+    // 读取该键在测试开始前的原始值快照；业务背景：区分原本未设置与原本有值两种还原路径；影响范围：afterEach。
+    const previous = savedAgentCtxEnv[key];
+    // 若测试前宿主未设置该变量则从进程环境移除，避免残留字符串 "undefined"；业务背景：保持进程环境与测试前完全一致；影响范围：afterEach。
+    if (previous === undefined) {
+      // 删除测试期间临时注入的环境变量键；业务背景：防止变量泄漏到后续测试；影响范围：afterEach。
+      delete process.env[key];
+    // 若测试前宿主已设置该变量则按原值回写；业务背景：保留宿主机原始阈值配置；影响范围：afterEach。
+    } else {
+      // 恢复测试开始前记录的原始环境变量值；业务背景：避免测试副作用影响同进程其他逻辑；影响范围：afterEach。
+      process.env[key] = previous;
+    }
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -71,6 +114,15 @@ function createMockPaseo(options?: {
   ) => Promise<{ agent: AgentSnapshotLike } | null> | { agent: AgentSnapshotLike } | null;
   onSend?: (id: string, text: string, sendOpts?: Record<string, unknown>) => Promise<void> | void;
   onArchive?: (id: string) => Promise<void> | void;
+  // 可选拦截 timeline.refetch 调用以精确模拟宿主 wholeTurns 尾页（含尾部插件或无 turnId 系统条目）；业务背景：不破坏既有 mock 默认切片行为；影响范围：createMockPaseo。
+  onRefetch?: (
+    // 会话 ID；业务背景：区分多会话测试中的目标会话；影响范围：onRefetch 回调参数。
+    id: string,
+    // refetch 请求参数；业务背景：断言保持 { direction: "tail", limit: 1, wholeTurns: true } 契约兼容；影响范围：onRefetch 回调参数。
+    req: Parameters<AgentRefLike["timeline"]["refetch"]>[0],
+    // 默认切片实现回退函数；业务背景：未命中特定场景时沿用既有逻辑；影响范围：onRefetch 回调参数。
+    defaultRefetch: () => TimelinePageLike,
+  ) => Promise<TimelinePageLike> | TimelinePageLike;
 }) {
   const agents = options?.agents ?? {};
   const creations: Array<AgentCreateOptionsLike & { workspaceId?: string | null; cwd?: string }> = [];
@@ -145,18 +197,37 @@ function createMockPaseo(options?: {
       },
       timeline: {
         async refetch(req) {
-          const state = getState();
-          const limit = req?.limit ?? 100;
-          const entries =
-            req?.direction === "after"
-              ? state.timeline.slice(0, limit)
-              : state.timeline.slice(-limit);
-          return {
-            epoch: "epoch-1",
-            hasOlder: false,
-            startCursor: null,
-            entries,
+          // 封装既有默认切片逻辑供 onRefetch 按需回退；业务背景：保持所有历史单测行为零变化；影响范围：timeline.refetch mock。
+          const defaultRefetch = (): TimelinePageLike => {
+            // 读取当前 mock 会话状态；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+            const state = getState();
+            // 沿用默认 100 条上限；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+            const limit = req?.limit ?? 100;
+            // 按 direction 截取头部或尾部条目；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+            const entries =
+              // 区分 after 与 tail/before 方向切片；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+              req?.direction === "after"
+                ? state.timeline.slice(0, limit)
+                : state.timeline.slice(-limit);
+            // 返回标准模拟分页结构；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+            return {
+              // 固定模拟 epoch；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+              epoch: "epoch-1",
+              // 标记无更早历史页；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+              hasOlder: false,
+              // 起始游标置空；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+              startCursor: null,
+              // 返回切片条目列表；业务背景：沿用既有 mock 语义；影响范围：defaultRefetch。
+              entries,
+            };
           };
+          // 若用例注入 onRefetch 钩子则优先委托其返回定制分页；业务背景：模拟宿主 wholeTurns 尾页追加插件或系统条目；影响范围：timeline.refetch mock。
+          if (options?.onRefetch) {
+            // 透传会话 ID、请求参数与默认回退实现；业务背景：支持用例同时断言请求签名与构造尾页；影响范围：timeline.refetch mock。
+            return options.onRefetch(id, req, defaultRefetch);
+          }
+          // 未注入钩子时执行原有默认切片；业务背景：保障全部既有单测向后兼容；影响范围：timeline.refetch mock。
+          return defaultRefetch();
         },
         async append(item) {
           const state = getState();
@@ -1842,7 +1913,13 @@ describe("CR P1 fixes regression", () => {
       { store: storeA, scheduler: schedulerA, now: () => new Date(nowMs) },
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // 定义恢复完成等待上限（1000ms），替代固定 20ms 脆弱延时以消除高负载 I/O 竞态误报；业务背景：CR R3 发现 20ms 固定等待在并发或磁盘繁忙时偶发未完成恢复；影响范围：Case A 异步恢复测试稳定性。
+    const recoveryDeadlineMs = Date.now() + 1_000;
+    // 以 5ms 间隔有界轮询可观察恢复完成条件（过期会话已归档且将来会话定时器已登记）；业务背景：不改变任何业务断言语义，仅等待异步恢复落盘与排程收口；影响范围：Case A 恢复完成等待。
+    while ((!overdueState.archived || !schedulerA.has("startup-future")) && Date.now() < recoveryDeadlineMs) {
+      // 每次让出事件循环 5ms 等待 storeA 读盘与归档/定时回调完成；业务背景：避免忙等占用 CPU 导致恢复协程饥饿；影响范围：Case A 有界轮询步长。
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
     assert.equal(overdueState.archived, true);
     assert.equal(overdueState.archiveCalls, 1);
     assert.equal(schedulerA.has("startup-future"), true);
@@ -3220,5 +3297,1001 @@ describe("compact fallback gating after handoff and pending archive", () => {
       assert.equal(mainState.sentMessages[0]!.text, "/compact"); // 断言压缩命令正文正确；影响范围：场景 E 断言。
       assert.equal(mainState.sentMessages[0]!.options?.activeTurnBehavior, "steer"); // 断言压缩投递模式正确；影响范围：场景 E 断言。
     }
+  });
+});
+
+// 新增回合尾校验与可观测跳过日志测试套件；业务背景：修复尾部插件/无 turnId 条目导致高上下文回合静默跳过并补齐跳过日志；影响范围：handleAgentTurnAfter 尾回合判定与日志可观测性。
+describe("tail turn verification and skip observability", () => {
+  // 构造可捕获全部日志行的测试 logger；业务背景：验证各跳过路径均向 daemon.log 输出脱敏诊断信息；影响范围：本测试套件夹具。
+  function makeLogCapture(): {
+    // 日志收集桶；业务背景：按级别断言日志内容；影响范围：日志夹具。
+    logs: { info: string[]; warn: string[]; error: string[] };
+    // 符合 HandoffEngineDeps 签名的 logger 实现；业务背景：注入 handleAgentTurnAfter；影响范围：日志夹具。
+    logger: Pick<Console, "info" | "warn" | "error">;
+  } {
+    // 初始化三级日志数组；业务背景：隔离每条用例日志；影响范围：makeLogCapture。
+    const logs = { info: [] as string[], warn: [] as string[], error: [] as string[] };
+    // 返回捕获对象与 logger 包装器；业务背景：避免污染测试控制台并支持精确断言；影响范围：makeLogCapture。
+    return {
+      // 暴露日志数组给断言；业务背景：验证诊断输出；影响范围：makeLogCapture。
+      logs,
+      // 实现 info/warn/error 三个受支持方法；业务背景：与 HandoffEngineDeps.logger 类型一致；影响范围：makeLogCapture。
+      logger: {
+        // 捕获 info 日志文本；业务背景：核验跳过原因、turnId、lastTurnId 与 usedTokens；影响范围：makeLogCapture。
+        info: (...args: unknown[]) => logs.info.push(args.map(String).join(" ")),
+        // 捕获 warn 日志文本；业务背景：排查异常告警；影响范围：makeLogCapture。
+        warn: (...args: unknown[]) => logs.warn.push(args.map(String).join(" ")),
+        // 捕获 error 日志文本；业务背景：确认无未预期错误；影响范围：makeLogCapture。
+        error: (...args: unknown[]) => logs.error.push(args.map(String).join(" ")),
+      },
+    };
+  }
+
+  // 辅助构造高上下文主控会话夹具；业务背景：复用 310K 主会话验证 Handoff 触发与跳过边界；影响范围：本测试套件夹具。
+  function makeTailTestMainAgent(
+    // 会话 ID；业务背景：便于在日志中检索断言；影响范围：夹具参数。
+    id: string,
+    // 当前上下文 token 用量（支持传 null 模拟 lastUsage 缺失）；业务背景：覆盖高水位触发与无用量跳过；影响范围：夹具参数。
+    usedTokens: number | null,
+    // 可选快照覆写项（如 activeTurn/archivedAt）；业务背景：覆盖门禁跳过路径；影响范围：夹具参数。
+    overrides?: Partial<AgentSnapshotLike>,
+  ): MockAgentState {
+    // 返回完整 MockAgentState 对象；业务背景：驱动 handleAgentTurnAfter 端到端测试；影响范围：本测试套件夹具。
+    return {
+      // 构造会话快照；业务背景：模拟刷新后的主会话状态；影响范围：makeTailTestMainAgent。
+      snapshot: {
+        // 写入会话唯一标识；业务背景：日志与 state.json 索引键；影响范围：makeTailTestMainAgent。
+        id,
+        // 模拟主控 provider；业务背景：接力目标配置解析；影响范围：makeTailTestMainAgent。
+        provider: "antigravity",
+        // 模拟主控模型；业务背景：接力目标配置解析；影响范围：makeTailTestMainAgent。
+        model: "gemini-4-neon",
+        // 模拟工作目录；业务背景：创建接力会话必填字段；影响范围：makeTailTestMainAgent。
+        cwd: "/repo/app",
+        // 模拟工作区 ID；业务背景：同工作区接力创建；影响范围：makeTailTestMainAgent。
+        workspaceId: "ws-tail-check",
+        // 模拟主控标题；业务背景：交接标题生成；影响范围：makeTailTestMainAgent。
+        title: `Main tail check ${id}`,
+        // 模拟运行模式；业务背景：模式继承；影响范围：makeTailTestMainAgent。
+        currentModeId: "auto",
+        // 显式标注 main 角色；业务背景：按 300K 主控阈值判定；影响范围：makeTailTestMainAgent。
+        labels: { "paseo.session-role": "main" },
+        // 根据入参构造缺失或指定用量的 lastUsage；业务背景：覆盖 310K 触发与 0/缺失跳过；影响范围：makeTailTestMainAgent。
+        lastUsage: usedTokens === null ? null : { contextWindowUsedTokens: usedTokens },
+        // 默认未归档；业务背景：正常回合前置条件；影响范围：makeTailTestMainAgent。
+        archivedAt: null,
+        // 默认无活跃回合；业务背景：正常回合前置条件；影响范围：makeTailTestMainAgent。
+        activeTurn: null,
+        // 合并用例自定义快照字段；业务背景：覆盖 archivedAt/activeTurn 跳过场景；影响范围：makeTailTestMainAgent。
+        ...overrides,
+      },
+      // 默认置空并由各用例按需填充或通过 onRefetch 返回尾页；业务背景：精确控制 tailPage.entries；影响范围：makeTailTestMainAgent。
+      timeline: [],
+      // 声明支持 /compact 以区分跳过与兜底；业务背景：验证跳过时不会误发 /compact；影响范围：makeTailTestMainAgent。
+      commands: [{ name: "compact", kind: "command" }],
+      // 收集发送给旧会话的消息；业务背景：断言未误发 /compact；影响范围：makeTailTestMainAgent。
+      sentMessages: [],
+      // 收集时间线追加条目；业务背景：断言 Handoff 通知；影响范围：makeTailTestMainAgent。
+      appendedItems: [],
+      // 初始未归档；业务背景：状态初始化；影响范围：makeTailTestMainAgent。
+      archived: false,
+    };
+  }
+
+  // 用例 ①：tailPage 包含目标 turnId 且末尾追加 item.type === "plugin" 条目（无 turnId 或带独立 plugin turnId）时不再误跳过并正常触发 Handoff；影响范围：核心根因回归。
+  it("Case 1: triggers handoff when tailPage appends plugin entries without turnId or with independent plugin turnId", async () => {
+    // 覆盖两种插件尾部追加形态：无 turnId 与带独立 plugin turnId；业务背景：还原 session-dock/paseo-doc-viewer 回合尾写时间线；影响范围：用例 ①。
+    const pluginVariants: Array<{
+      // 子场景名称；业务背景：区分日志与会话 ID；影响范围：用例 ①。
+      name: string;
+      // 目标完成回合 ID；业务背景：与 hook 事件 turnId 对齐；影响范围：用例 ①。
+      turnId: string;
+      // 追加在尾部的插件条目；业务背景：模拟插件写入的 timeline entry；影响范围：用例 ①。
+      trailingPluginEntry: TimelineEntryLike;
+    }> = [
+      {
+        // 子场景 1a：尾部插件条目不含 turnId（最常见宿主插件追加形态）；业务背景：复现 505K 主控静默跳过；影响范围：用例 ①a。
+        name: "plugin-no-turnid",
+        // 目标回合 ID；业务背景：模拟 Turn 2 完成事件；影响范围：用例 ①a。
+        turnId: "t-plugin-a",
+        // 构造无 turnId 的 plugin 条目；业务背景：还原 session-dock 追加条目；影响范围：用例 ①a。
+        trailingPluginEntry: {
+          // 排在真实回复之后的序号；业务背景：位于 entries 末尾；影响范围：用例 ①a。
+          seqStart: 3,
+          // 记录插件写入时间戳；业务背景：满足 TimelineEntryLike 结构；影响范围：用例 ①a。
+          timestamp: "2026-12-01T09:00:01.000Z",
+          // 构造 plugin 类型时间线条目；业务背景：触发过滤规则 entry.item?.type === "plugin"；影响范围：用例 ①a。
+          item: {
+            // 插件条目类型标识；业务背景：区分插件卡片与真实对话；影响范围：用例 ①a。
+            type: "plugin",
+            // 所属插件 ID；业务背景：满足 PluginTimelineItem 协议必填字段；影响范围：用例 ①a。
+            pluginId: "session-dock",
+            // 唯一插件条目 ID；业务背景：满足 protocol 类型约束；影响范围：用例 ①a。
+            id: "dock-badge-1",
+            // 模拟 session-dock 插件 kind；业务背景：贴近线上根因；影响范围：用例 ①a。
+            kind: "session-dock.status",
+            // 插件载荷版本；业务背景：满足 protocol 类型约束；影响范围：用例 ①a。
+            version: 1,
+            // 插件载荷数据；业务背景：满足 protocol 类型约束；影响范围：用例 ①a。
+            data: { status: "idle" },
+          },
+        },
+      },
+      {
+        // 子场景 1b：尾部插件条目携带独立的 plugin turnId；业务背景：防止插件自带 turnId 被误判为新对话回合；影响范围：用例 ①b。
+        name: "plugin-own-turnid",
+        // 目标回合 ID；业务背景：模拟主控完成回合；影响范围：用例 ①b。
+        turnId: "t-plugin-b",
+        // 构造带独立 turnId 的 plugin 条目；业务背景：验证过滤条件先忽略 plugin 再比对 turnId；影响范围：用例 ①b。
+        trailingPluginEntry: {
+          // 排在真实回复之后的序号；业务背景：位于 entries 末尾；影响范围：用例 ①b。
+          seqStart: 3,
+          // 显式写入与目标回合不同的 plugin turnId；业务背景：验证非真实回合不抢占尾回合判定；影响范围：用例 ①b。
+          turnId: "plugin-sidecar-turn-99",
+          // 记录插件写入时间戳；业务背景：满足 TimelineEntryLike 结构；影响范围：用例 ①b。
+          timestamp: "2026-12-01T09:00:02.000Z",
+          // 构造 plugin 类型时间线条目；业务背景：还原 paseo-doc-viewer 等插件追加；影响范围：用例 ①b。
+          item: {
+            // 插件条目类型标识；业务背景：触发 plugin 过滤分支；影响范围：用例 ①b。
+            type: "plugin",
+            // 所属插件 ID；业务背景：满足 PluginTimelineItem 协议必填字段；影响范围：用例 ①b。
+            pluginId: "paseo-doc-viewer",
+            // 唯一插件条目 ID；业务背景：满足 protocol 类型约束；影响范围：用例 ①b。
+            id: "doc-preview-1",
+            // 模拟文档预览插件 kind；业务背景：贴近线上多插件生态；影响范围：用例 ①b。
+            kind: "paseo-doc-viewer.card",
+            // 插件载荷版本；业务背景：满足 protocol 类型约束；影响范围：用例 ①b。
+            version: 1,
+            // 插件载荷数据；业务背景：满足 protocol 类型约束；影响范围：用例 ①b。
+            data: { doc: "spec.md" },
+          },
+        },
+      },
+    ];
+
+    // 逐一验证两种插件尾部条目变体均能正常触发 Handoff；业务背景：消除尾部插件条目导致的静默跳过；影响范围：用例 ①。
+    for (const variant of pluginVariants) {
+      // 为每个变体创建独立状态存储；业务背景：避免 state.json 相互干扰；影响范围：用例 ①。
+      const store = await makeTempStore();
+      // 创建日志捕获器；业务背景：确认无误跳过日志；影响范围：用例 ①。
+      const { logger } = makeLogCapture();
+      // 记录首次尾页查询参数以验证保持既有 refetch 签名兼容；业务背景：防破坏既有调用契约；影响范围：用例 ①。
+      let capturedTailReq: Parameters<AgentRefLike["timeline"]["refetch"]>[0] | undefined;
+      // 构造 310K（超过 300K 主控阈值）主控会话；业务背景：满足 Handoff 触发水位；影响范围：用例 ①。
+      const mainState = makeTailTestMainAgent(`main-${variant.name}`, 310_000);
+      // 准备包含目标回合真实消息及尾部插件条目的时间线；业务背景：同时供尾页检查与上下文提取使用；影响范围：用例 ①。
+      const fullEntries: TimelineEntryLike[] = [
+        // 目标回合用户消息；业务背景：构成完整真实回合；影响范围：用例 ①。
+        makeTurnEntry(1, variant.turnId, { type: "user_message", text: "请总结本阶段进展并继续" }),
+        // 目标回合助手回复；业务背景：构成最后一个真实非插件带 turnId 条目；影响范围：用例 ①。
+        makeTurnEntry(2, variant.turnId, { type: "assistant_message", text: "已完成阶段分析" }),
+        // 尾部追加的插件条目；业务背景：触发原代码 entries.at(-1)?.turnId !== turnId 静默跳过 bug；影响范围：用例 ①。
+        variant.trailingPluginEntry,
+      ];
+      // 同步写入会话 timeline 供后续 fetchTimelineWindow 提取上下文；业务背景：模拟真实时间线内容；影响范围：用例 ①。
+      mainState.timeline = fullEntries;
+      // 构造 mock Paseo 并通过 onRefetch 在 wholeTurns 尾查询时返回完整尾页；业务背景：还原宿主 wholeTurns 返回形态；影响范围：用例 ①。
+      const { paseo, creations } = createMockPaseo({
+        // 注册目标主控会话；业务背景：用例 ① 夹具；影响范围：用例 ①。
+        agents: { [mainState.snapshot.id]: mainState },
+        // 拦截 tail + wholeTurns 查询并校验调用参数签名；业务背景：验证兼容 { direction: "tail", limit: 1, wholeTurns: true }；影响范围：用例 ①。
+        onRefetch: (_id, req, defaultRefetch) => {
+          // 命中尾回合校验查询时记录入参并返回含尾部插件条目的整回合尾页；业务背景：精确复现宿主返回页；影响范围：用例 ①。
+          if (req?.direction === "tail" && req?.wholeTurns) {
+            // 留存入参用于后续断言；业务背景：确认未改动 refetch 调用签名；影响范围：用例 ①。
+            capturedTailReq = req;
+            // 返回目标回合全部条目加尾部插件条目；业务背景：模拟 wholeTurns 尾页；影响范围：用例 ①。
+            return { epoch: "epoch-1", hasOlder: false, startCursor: null, entries: fullEntries };
+          }
+          // 其余提取窗口查询走默认实现；业务背景：保持上下文提取路径一致；影响范围：用例 ①。
+          return defaultRefetch();
+        },
+      });
+
+      // 触发目标回合完成回调；业务背景：验证不再因尾部插件条目静默跳过；影响范围：handleAgentTurnAfter。
+      await handleAgentTurnAfter(
+        // 注入隔离 store、默认 300K/350K 配置与日志捕获器；业务背景：用例 ① 执行依赖；影响范围：handleAgentTurnAfter。
+        { store, getSettings: () => DEFAULT_SETTINGS, logger },
+        // 构造目标回合完成 hook 事件；业务背景：用例 ① 触发源；影响范围：handleAgentTurnAfter。
+        makeHookEvent(mainState.snapshot, variant.turnId),
+        // 传入 mock Paseo；业务背景：用例 ① 执行环境；影响范围：handleAgentTurnAfter。
+        paseo,
+      );
+
+      // 断言 tail refetch 调用签名严格保持 { direction: "tail", limit: 1, wholeTurns: true }；业务背景：兼容既有 mock 与宿主契约；影响范围：用例 ① 断言。
+      assert.deepEqual(capturedTailReq, { direction: "tail", limit: 1, wholeTurns: true });
+      // 核心断言：尾部存在 plugin 条目时必须正常触发 Handoff 而非静默跳过；业务背景：验证核心 bug 修复；影响范围：用例 ① 断言。
+      assert.equal(creations.length, 1);
+    }
+  });
+
+  // 用例 ②：tailPage 末尾追加无 turnId 的非插件系统条目时正常触发 Handoff；影响范围：宿主系统条目兼容性回归。
+  it("Case 2: triggers handoff when tailPage appends a non-plugin system entry without turnId", async () => {
+    // 创建独立临时状态存储；业务背景：测试隔离；影响范围：用例 ②。
+    const store = await makeTempStore();
+    // 创建日志捕获器；业务背景：校验运行日志；影响范围：用例 ②。
+    const { logger } = makeLogCapture();
+    // 构造 315K 主控会话；业务背景：超过 300K 主控 Handoff 阈值；影响范围：用例 ②。
+    const mainState = makeTailTestMainAgent("main-sys-noturn", 315_000);
+    // 构造包含目标回合及尾部无 turnId 系统通知条目的时间线；业务背景：模拟宿主在回合末追加系统状态/错误提示；影响范围：用例 ②。
+    const fullEntries: TimelineEntryLike[] = [
+      // 目标回合用户消息；业务背景：构成完整对话回合；影响范围：用例 ②。
+      makeTurnEntry(1, "t-sys-1", { type: "user_message", text: "执行构建并检查状态" }),
+      // 目标回合助手消息；业务背景：最后一个有效非插件带 turnId 条目；影响范围：用例 ②。
+      makeTurnEntry(2, "t-sys-1", { type: "assistant_message", text: "构建已通过" }),
+      // 尾部追加的无 turnId 系统条目（省略 turnId）；业务背景：复现无 turnId 尾条目导致 entries.at(-1)?.turnId 为 undefined 的静默跳过；影响范围：用例 ②。
+      {
+        // 排在真实回复之后的序号；业务背景：位于 entries 末尾；影响范围：用例 ②。
+        seqStart: 3,
+        // 记录条目时间戳；业务背景：满足 TimelineEntryLike 结构；影响范围：用例 ②。
+        timestamp: "2026-12-01T09:05:00.000Z",
+        // 使用真实协议中的非插件条目类型且不附带 turnId；业务背景：模拟宿主写入的无 turnId 系统条目；影响范围：用例 ②。
+        item: { type: "error", message: "system heartbeat notice" },
+      },
+    ];
+    // 填充会话时间线供上下文提取读取；业务背景：支撑 Handoff 摘要生成；影响范围：用例 ②。
+    mainState.timeline = fullEntries;
+    // 构造 mock Paseo 并在 tail wholeTurns 查询时返回完整尾页；业务背景：模拟真实宿主尾页；影响范围：用例 ②。
+    const { paseo, creations } = createMockPaseo({
+      // 注册目标主控会话；业务背景：用例 ② 夹具；影响范围：用例 ②。
+      agents: { "main-sys-noturn": mainState },
+      // 拦截尾回合查询返回含无 turnId 系统条目的尾页；业务背景：触发新尾回合判定逻辑；影响范围：用例 ②。
+      onRefetch: (_id, req, defaultRefetch) => {
+        // 命中尾回合查询时返回完整尾页；业务背景：还原宿主行为；影响范围：用例 ②。
+        if (req?.direction === "tail" && req?.wholeTurns) {
+          // 返回含目标回合与尾部无 turnId 条目的分页；业务背景：用例 ②；影响范围：用例 ②。
+          return { epoch: "epoch-1", hasOlder: false, startCursor: null, entries: fullEntries };
+        }
+        // 其他查询回退默认实现；业务背景：上下文提取正常执行；影响范围：用例 ②。
+        return defaultRefetch();
+      },
+    });
+
+    // 执行回合完成回调；业务背景：验证无 turnId 尾部系统条目不阻断 Handoff；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ②；影响范围：handleAgentTurnAfter。
+      { store, getSettings: () => DEFAULT_SETTINGS, logger },
+      // 派发 t-sys-1 回合完成事件；业务背景：用例 ②；影响范围：handleAgentTurnAfter。
+      makeHookEvent(mainState.snapshot, "t-sys-1"),
+      // 传入 mock Paseo；业务背景：用例 ②；影响范围：handleAgentTurnAfter。
+      paseo,
+    );
+
+    // 核心断言：尾部无 turnId 系统条目被正确忽略并完成 Handoff；业务背景：验证修复生效；影响范围：用例 ② 断言。
+    assert.equal(creations.length, 1);
+  });
+
+  // 用例 ③：tailPage 存在更新的真实非插件 turnId（stale turn）或完全不含目标 turnId 时仍正确跳过并记录含 agent.id/turnId/lastTurnId/条数 的跳过日志；影响范围：并发防抖保护与日志可观测性。
+  it("Case 3: skips stale turn and logs agent.id, turnId, lastTurnId, and entry count when a newer real turn exists or tail lacks target turnId", async () => {
+    // 子场景 3a：tailPage 中已有更新的真实非插件 turnId（即使末尾还跟着 plugin 条目），旧回合必须继续跳过；业务背景：严禁放宽真实并发新 Turn 的防抖保护；影响范围：用例 ③a。
+    const storeStale = await makeTempStore();
+    // 捕获日志验证可观测诊断字段齐全；业务背景：杜绝静默跳过无日志；影响范围：用例 ③a。
+    const captureStale = makeLogCapture();
+    // 构造 320K 主控会话（超过阈值以证明跳过来自 stale turn 门禁而非阈值不足）；业务背景：用例 ③a；影响范围：用例 ③a。
+    const staleState = makeTailTestMainAgent("main-stale-turn", 320_000);
+    // 构造包含旧回合、更新真实回合以及末尾 plugin 条目的尾页；业务背景：验证新真实回合优先于旧回合且不受末尾 plugin 干扰；影响范围：用例 ③a。
+    const staleEntries: TimelineEntryLike[] = [
+      // 旧回合助手消息；业务背景：对应迟到的 hook 事件 turnId；影响范围：用例 ③a。
+      makeTurnEntry(1, "t-old-1", { type: "assistant_message", text: "旧回合回答" }),
+      // 更新的真实用户回合；业务背景：代表用户已发起并发新 Turn；影响范围：用例 ③a。
+      makeTurnEntry(2, "t-new-2", { type: "user_message", text: "新回合继续提问" }),
+      // 末尾附带 plugin 条目，确认穿透插件后识别到的最新真实回合仍是 t-new-2；业务背景：验证边界组合；影响范围：用例 ③a。
+      {
+        // 尾部序号；业务背景：位于 entries 末尾；影响范围：用例 ③a。
+        seqStart: 3,
+        // 条目时间戳；业务背景：满足协议字段；影响范围：用例 ③a。
+        timestamp: "2026-12-01T09:10:00.000Z",
+        // 插件条目；业务背景：验证不会被插件掩盖新真实 turnId；影响范围：用例 ③a。
+        item: { type: "plugin", pluginId: "session-dock", id: "dock-2", kind: "session-dock.status", version: 1, data: {} },
+      },
+    ];
+    // 写入时间线夹具；业务背景：用例 ③a；影响范围：用例 ③a。
+    staleState.timeline = staleEntries;
+    // 构造 mock Paseo；业务背景：用例 ③a；影响范围：用例 ③a。
+    const mockStale = createMockPaseo({
+      // 注册会话；业务背景：用例 ③a；影响范围：用例 ③a。
+      agents: { "main-stale-turn": staleState },
+      // 返回包含更新真实回合的尾页；业务背景：用例 ③a；影响范围：用例 ③a。
+      onRefetch: (_id, req, defaultRefetch) =>
+        req?.direction === "tail" && req?.wholeTurns
+          ? { epoch: "epoch-1", hasOlder: false, startCursor: null, entries: staleEntries }
+          : defaultRefetch(),
+    });
+
+    // 以过期回合 t-old-1 触发回调；业务背景：验证严格跳过旧回合；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖与日志捕获器；业务背景：用例 ③a；影响范围：handleAgentTurnAfter。
+      { store: storeStale, getSettings: () => DEFAULT_SETTINGS, logger: captureStale.logger },
+      // 模拟迟到的旧回合完成事件；业务背景：用例 ③a；影响范围：handleAgentTurnAfter。
+      makeHookEvent(staleState.snapshot, "t-old-1"),
+      // 传入 mock Paseo；业务背景：用例 ③a；影响范围：handleAgentTurnAfter。
+      mockStale.paseo,
+    );
+
+    // 断言未创建接力会话且未发送 /compact；业务背景：确认并发防抖保护未被放宽；影响范围：用例 ③a 断言。
+    assert.equal(mockStale.creations.length, 0);
+    // 断言未向旧会话发送任何消息；业务背景：确认完全跳过本轮；影响范围：用例 ③a 断言。
+    assert.equal(staleState.sentMessages.length, 0);
+    // 核心断言：跳过日志必须包含 agent.id、turnId、尾部 lastTurnId 与条数；业务背景：确保线上排障可观测；影响范围：用例 ③a 断言。
+    assert.ok(
+      captureStale.logs.info.some(
+        // 核验关键诊断字段均出现在同一条跳过日志中；业务背景：日志可观测性契约；影响范围：用例 ③a 断言。
+        (line) =>
+          line.includes("main-stale-turn") &&
+          line.includes("t-old-1") &&
+          line.includes("t-new-2") &&
+          line.includes("entries=3"),
+      ),
+      `expected stale turn skip log with agentId/turnId/lastTurnId/entries, got: ${JSON.stringify(captureStale.logs.info)}`,
+    );
+
+    // 子场景 3b：tailPage 仅含插件条目（完全不含目标真实 turnId）时同样必须跳过并记录 lastTurnId=none；业务背景：防止纯插件尾页误通过；影响范围：用例 ③b。
+    const storePluginOnly = await makeTempStore();
+    // 捕获子场景 3b 日志；业务背景：验证缺真实回合日志；影响范围：用例 ③b。
+    const capturePluginOnly = makeLogCapture();
+    // 构造 320K 主控会话；业务背景：用例 ③b；影响范围：用例 ③b。
+    const pluginOnlyState = makeTailTestMainAgent("main-plugin-only", 320_000);
+    // 构造仅含单条插件条目的尾页；业务背景：验证 entries 中完全不含目标真实 turnId 必须跳过；影响范围：用例 ③b。
+    const pluginOnlyEntries: TimelineEntryLike[] = [
+      {
+        // 单条插件条目序号；业务背景：用例 ③b；影响范围：用例 ③b。
+        seqStart: 1,
+        // 故意赋予相同 turnId 以验证 plugin 类型条目本身不能作为真实回合依据；业务背景：严防伪匹配；影响范围：用例 ③b。
+        turnId: "t-missing-real",
+        // 条目时间戳；业务背景：满足协议字段；影响范围：用例 ③b。
+        timestamp: "2026-12-01T09:11:00.000Z",
+        // 插件条目；业务背景：应被真实回合判定忽略；影响范围：用例 ③b。
+        item: { type: "plugin", pluginId: "session-dock", id: "dock-only", kind: "session-dock.status", version: 1, data: {} },
+      },
+    ];
+    // 写入时间线夹具；业务背景：用例 ③b；影响范围：用例 ③b。
+    pluginOnlyState.timeline = pluginOnlyEntries;
+    // 构造 mock Paseo；业务背景：用例 ③b；影响范围：用例 ③b。
+    const mockPluginOnly = createMockPaseo({
+      // 注册会话；业务背景：用例 ③b；影响范围：用例 ③b。
+      agents: { "main-plugin-only": pluginOnlyState },
+      // 返回仅含插件条目的尾页；业务背景：用例 ③b；影响范围：用例 ③b。
+      onRefetch: (_id, req, defaultRefetch) =>
+        req?.direction === "tail" && req?.wholeTurns
+          ? { epoch: "epoch-1", hasOlder: false, startCursor: null, entries: pluginOnlyEntries }
+          : defaultRefetch(),
+    });
+
+    // 执行回调并验证跳过与日志；业务背景：用例 ③b；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ③b；影响范围：handleAgentTurnAfter。
+      { store: storePluginOnly, getSettings: () => DEFAULT_SETTINGS, logger: capturePluginOnly.logger },
+      // 触发回调；业务背景：用例 ③b；影响范围：handleAgentTurnAfter。
+      makeHookEvent(pluginOnlyState.snapshot, "t-missing-real"),
+      // 传入 mock Paseo；业务背景：用例 ③b；影响范围：handleAgentTurnAfter。
+      mockPluginOnly.paseo,
+    );
+
+    // 断言不触发 Handoff；业务背景：纯插件尾页禁止触发；影响范围：用例 ③b 断言。
+    assert.equal(mockPluginOnly.creations.length, 0);
+    // 断言输出含 none 与 entries=1 的跳过日志；业务背景：诊断缺失真实回合场景；影响范围：用例 ③b 断言。
+    assert.ok(
+      capturePluginOnly.logs.info.some(
+        // 校验诊断字段齐全；业务背景：日志可观测性契约；影响范围：用例 ③b 断言。
+        (line) =>
+          line.includes("main-plugin-only") &&
+          line.includes("t-missing-real") &&
+          line.includes("none") &&
+          line.includes("entries=1"),
+      ),
+      `expected plugin-only skip log, got: ${JSON.stringify(capturePluginOnly.logs.info)}`,
+    );
+  });
+
+  // 用例 ④：lastUsage 缺失或 usedTokens === 0 时不抛错、跳过阈值判定且记录可观测诊断日志；影响范围：用量缺失可观测性。
+  it("Case 4: skips without throwing and logs diagnostic info when lastUsage is missing or usedTokens is 0", async () => {
+    // 分别覆盖 lastUsage 为 null 与 contextWindowUsedTokens 为 0 两种边界；业务背景：排查高上下文回合用量未回传导致无声跳过；影响范围：用例 ④。
+    const usageCases: Array<{
+      // 场景标识；业务背景：区分会话 ID 与回合 ID；影响范围：用例 ④。
+      name: string;
+      // 注入的用量值（null 代表 lastUsage 缺失，0 代表 usedTokens === 0）；业务背景：覆盖两种无有效用量形态；影响范围：用例 ④。
+      usedTokens: number | null;
+    }> = [
+      // 场景 4a：snapshot 与 session 均缺少 lastUsage；业务背景：验证空安全不抛错且记录诊断日志；影响范围：用例 ④a。
+      { name: "missing-usage", usedTokens: null },
+      // 场景 4b：lastUsage 存在但 contextWindowUsedTokens === 0；业务背景：验证 0 用量同样输出诊断日志；影响范围：用例 ④b。
+      { name: "zero-usage", usedTokens: 0 },
+    ];
+
+    // 逐一验证两种无有效用量场景；业务背景：用例 ④；影响范围：用例 ④。
+    for (const tc of usageCases) {
+      // 创建独立状态存储；业务背景：测试隔离；影响范围：用例 ④。
+      const store = await makeTempStore();
+      // 创建日志捕获器；业务背景：核验诊断日志；影响范围：用例 ④。
+      const capture = makeLogCapture();
+      // 构造无有效用量的主控会话；业务背景：用例 ④ 夹具；影响范围：用例 ④。
+      const agentId = `main-${tc.name}`;
+      // 生成对应回合 ID；业务背景：断言日志包含 turnId；影响范围：用例 ④。
+      const turnId = `t-${tc.name}`;
+      // 构造 mock 会话并写入匹配当前回合的时间线条目以通过尾回合检查；业务背景：精确到达 usedTokens <= 0 分支；影响范围：用例 ④。
+      const state = makeTailTestMainAgent(agentId, tc.usedTokens);
+      // 追加目标回合条目确保通过 tailPage 校验；业务背景：聚焦测试 usedTokens <= 0 分支；影响范围：用例 ④。
+      state.timeline = [makeTurnEntry(1, turnId, { type: "assistant_message", text: "回合结束" })];
+      // 构造 mock Paseo；业务背景：用例 ④；影响范围：用例 ④。
+      const { paseo, creations } = createMockPaseo({ agents: { [agentId]: state } });
+
+      // 验证异步执行不抛任何异常；业务背景：满足不抛错要求；影响范围：用例 ④ 断言。
+      await assert.doesNotReject(() =>
+        handleAgentTurnAfter(
+          // 注入测试依赖与日志捕获器；业务背景：用例 ④；影响范围：handleAgentTurnAfter。
+          { store, getSettings: () => DEFAULT_SETTINGS, logger: capture.logger },
+          // 触发目标回合完成回调；业务背景：用例 ④；影响范围：handleAgentTurnAfter。
+          makeHookEvent(state.snapshot, turnId),
+          // 传入 mock Paseo；业务背景：用例 ④；影响范围：handleAgentTurnAfter。
+          paseo,
+        ),
+      );
+
+      // 断言未创建接力会话且未发 /compact；业务背景：确认已安全跳过；影响范围：用例 ④ 断言。
+      assert.equal(creations.length, 0);
+      // 断言未向旧会话发送消息；业务背景：确认无误动作；影响范围：用例 ④ 断言。
+      assert.equal(state.sentMessages.length, 0);
+      // 断言未输出错误日志；业务背景：确认无异常；影响范围：用例 ④ 断言。
+      assert.equal(capture.logs.error.length, 0);
+      // 核心断言：输出含 agent.id、turnId 与 usedTokens=0 的诊断日志；业务背景：确保无用量跳过在 daemon.log 可观测；影响范围：用例 ④ 断言。
+      assert.ok(
+        capture.logs.info.some(
+          // 核验关键诊断字段均被记录；业务背景：日志可观测性契约；影响范围：用例 ④ 断言。
+          (line) => line.includes(agentId) && line.includes(turnId) && line.includes("usedTokens=0"),
+        ),
+        `expected missing/zero usage diagnostic log for ${tc.name}, got: ${JSON.stringify(capture.logs.info)}`,
+      );
+    }
+  });
+
+  // 用例 ⑤：会话处于 archivedAt/activeTurn（初检 :1052 或尾页后二次校验 :1060）时必须继续跳过且输出含原因与 turnId 的可观测诊断日志；影响范围：并发/归档门禁可观测性。
+  it("Case 5: logs diagnostic skip reason when session is archived or has activeTurn before or after tail refetch", async () => {
+    // 子场景 5a：初检阶段 snapshot.activeTurn 为真；业务背景：验证并发新回合保护与可观测跳过日志；影响范围：用例 ⑤a。
+    const storeActive = await makeTempStore();
+    // 捕获日志；业务背景：用例 ⑤a；影响范围：用例 ⑤a。
+    const captureActive = makeLogCapture();
+    // 构造含 activeTurn 的 320K 主控会话；业务背景：触发 :1052 跳过分支；影响范围：用例 ⑤a。
+    const activeState = makeTailTestMainAgent("main-active-pre", 320_000, { activeTurn: { turnId: "t-live" } });
+    // 写入时间线；业务背景：用例 ⑤a；影响范围：用例 ⑤a。
+    activeState.timeline = [makeTurnEntry(1, "t-pre-active", { type: "assistant_message", text: "done" })];
+    // 构造 mock Paseo；业务背景：用例 ⑤a；影响范围：用例 ⑤a。
+    const mockActive = createMockPaseo({ agents: { "main-active-pre": activeState } });
+    // 执行回调；业务背景：用例 ⑤a；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ⑤a；影响范围：handleAgentTurnAfter。
+      { store: storeActive, getSettings: () => DEFAULT_SETTINGS, logger: captureActive.logger },
+      // 触发回调；业务背景：用例 ⑤a；影响范围：handleAgentTurnAfter。
+      makeHookEvent(activeState.snapshot, "t-pre-active"),
+      // 传入 mock Paseo；业务背景：用例 ⑤a；影响范围：handleAgentTurnAfter。
+      mockActive.paseo,
+    );
+    // 断言跳过且输出含 agent.id、turnId 与 activeTurn 的诊断日志；业务背景：用例 ⑤a 断言；影响范围：用例 ⑤a 断言。
+    assert.equal(mockActive.creations.length, 0);
+    assert.ok(
+      captureActive.logs.info.some(
+        // 核验初检 activeTurn 跳过日志；业务背景：日志可观测性契约；影响范围：用例 ⑤a 断言。
+        (line) => line.includes("main-active-pre") && line.includes("t-pre-active") && line.includes("activeTurn"),
+      ),
+      `expected pre-check activeTurn skip log, got: ${JSON.stringify(captureActive.logs.info)}`,
+    );
+
+    // 子场景 5b：初检阶段 snapshot.archivedAt 非空；业务背景：验证已归档跳过与可观测日志；影响范围：用例 ⑤b。
+    const storeArchived = await makeTempStore();
+    // 捕获日志；业务背景：用例 ⑤b；影响范围：用例 ⑤b。
+    const captureArchived = makeLogCapture();
+    // 构造已归档的 320K 主控会话；业务背景：触发 :1052 archivedAt 跳过分支；影响范围：用例 ⑤b。
+    const archivedState = makeTailTestMainAgent("main-archived-pre", 320_000, { archivedAt: "2026-12-01T09:15:00.000Z" });
+    // 写入时间线；业务背景：用例 ⑤b；影响范围：用例 ⑤b。
+    archivedState.timeline = [makeTurnEntry(1, "t-pre-archived", { type: "assistant_message", text: "done" })];
+    // 构造 mock Paseo；业务背景：用例 ⑤b；影响范围：用例 ⑤b。
+    const mockArchived = createMockPaseo({ agents: { "main-archived-pre": archivedState } });
+    // 执行回调；业务背景：用例 ⑤b；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ⑤b；影响范围：handleAgentTurnAfter。
+      { store: storeArchived, getSettings: () => DEFAULT_SETTINGS, logger: captureArchived.logger },
+      // 触发回调；业务背景：用例 ⑤b；影响范围：handleAgentTurnAfter。
+      makeHookEvent(archivedState.snapshot, "t-pre-archived"),
+      // 传入 mock Paseo；业务背景：用例 ⑤b；影响范围：handleAgentTurnAfter。
+      mockArchived.paseo,
+    );
+    // 断言跳过且输出含 archived 的诊断日志；业务背景：用例 ⑤b 断言；影响范围：用例 ⑤b 断言。
+    assert.equal(mockArchived.creations.length, 0);
+    assert.ok(
+      captureArchived.logs.info.some(
+        // 核验初检 archived 跳过日志；业务背景：日志可观测性契约；影响范围：用例 ⑤b 断言。
+        (line) => line.includes("main-archived-pre") && line.includes("t-pre-archived") && line.includes("archived"),
+      ),
+      `expected pre-check archived skip log, got: ${JSON.stringify(captureArchived.logs.info)}`,
+    );
+
+    // 子场景 5c：尾页拉取期间新回合启动导致二次校验（:1060）发现 session.activeTurn 为真；业务背景：验证二次防抖保护与日志可观测性；影响范围：用例 ⑤c。
+    const storePostActive = await makeTempStore();
+    // 捕获日志；业务背景：用例 ⑤c；影响范围：用例 ⑤c。
+    const capturePostActive = makeLogCapture();
+    // 构造初始空闲的 320K 主控会话；业务背景：放行初检后在 refetch 期间注入 activeTurn；影响范围：用例 ⑤c。
+    const postActiveState = makeTailTestMainAgent("main-active-post", 320_000);
+    // 写入匹配当前回合的时间线；业务背景：放行 tailPage 校验直达 :1060；影响范围：用例 ⑤c。
+    postActiveState.timeline = [makeTurnEntry(1, "t-post-active", { type: "assistant_message", text: "done" })];
+    // 构造 mock Paseo 并在 refetch 执行瞬间将 session.activeTurn 置为活跃；业务背景：精准命中 :1060 二次 activeTurn 校验；影响范围：用例 ⑤c。
+    const mockPostActive = createMockPaseo({
+      // 注册会话；业务背景：用例 ⑤c；影响范围：用例 ⑤c。
+      agents: { "main-active-post": postActiveState },
+      // 在尾页拉取期间模拟新回合启动；业务背景：还原并发竞态；影响范围：用例 ⑤c。
+      onRefetch: (_id, req, defaultRefetch) => {
+        // 仅在尾页校验期间切换为活跃回合；业务背景：触发 :1060；影响范围：用例 ⑤c。
+        if (req?.direction === "tail" && req?.wholeTurns) {
+          // 注入新启动的活跃回合；业务背景：触发二次校验跳过；影响范围：用例 ⑤c。
+          postActiveState.snapshot = { ...postActiveState.snapshot, activeTurn: { turnId: "t-racing-new" } };
+        }
+        // 返回默认尾页以通过尾回合匹配；业务背景：直达 :1060 二次校验；影响范围：用例 ⑤c。
+        return defaultRefetch();
+      },
+    });
+    // 执行回调；业务背景：用例 ⑤c；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ⑤c；影响范围：handleAgentTurnAfter。
+      { store: storePostActive, getSettings: () => DEFAULT_SETTINGS, logger: capturePostActive.logger },
+      // 触发回调；业务背景：用例 ⑤c；影响范围：handleAgentTurnAfter。
+      makeHookEvent(postActiveState.snapshot, "t-post-active"),
+      // 传入 mock Paseo；业务背景：用例 ⑤c；影响范围：handleAgentTurnAfter。
+      mockPostActive.paseo,
+    );
+    // 断言跳过且输出含 activeTurn 的二次校验诊断日志；业务背景：用例 ⑤c 断言；影响范围：用例 ⑤c 断言。
+    assert.equal(mockPostActive.creations.length, 0);
+    assert.ok(
+      capturePostActive.logs.info.some(
+        // 核验二次校验 activeTurn 跳过日志；业务背景：日志可观测性契约；影响范围：用例 ⑤c 断言。
+        (line) => line.includes("main-active-post") && line.includes("t-post-active") && line.includes("activeTurn"),
+      ),
+      `expected post-refetch activeTurn skip log, got: ${JSON.stringify(capturePostActive.logs.info)}`,
+    );
+  });
+
+  // 用例 ⑥：真实 TimelineProjection 尾页仅含独立 turnId 插件卡（hasOlder=true + startCursor）时，跨页按 before+cursor 向前定位真实回合（含普通触发、/compact 识别、翻页后二次并发校验）；影响范围：CR R3 P1 核心回归。
+  it("Case 6: paginates backward past plugin-only tail page to match target real turn, detect compaction, and enforce post-scan activeTurn guard", async () => {
+    // 子场景 6a：尾页仅含独立 turnId 插件卡 [plugin/p]，前页返回目标真实回合 t -> 正确匹配并触发 Handoff；业务背景：复现 CR R3 宿主 TimelineProjection 真实分页行为；影响范围：用例 ⑥a。
+    const storeMatch = await makeTempStore();
+    // 捕获日志供断言排障；业务背景：用例 ⑥a；影响范围：用例 ⑥a。
+    const captureMatch = makeLogCapture();
+    // 记录所有 wholeTurns 尾扫描请求参数以校验严格遵循真实 SDK 分页契约；业务背景：确认首次 tail 与次次 before+cursor 参数准确；影响范围：用例 ⑥a。
+    const wholeTurnRequests: Array<Parameters<AgentRefLike["timeline"]["refetch"]>[0]> = [];
+    // 构造 315K 主控会话（超 300K 主控阈值）；业务背景：满足 Handoff 触发水位；影响范围：用例 ⑥a。
+    const matchState = makeTailTestMainAgent("main-cross-page-match", 315_000);
+    // 构造前页中的目标真实回合条目（用户+助手）；业务背景：代表上一页真实完成回合 t；影响范围：用例 ⑥a。
+    const prevTurnEntries: TimelineEntryLike[] = [
+      // 目标真实回合用户消息；业务背景：构成完整真实回合；影响范围：用例 ⑥a。
+      makeTurnEntry(8, "t-real-1", { type: "user_message", text: "请给出本轮排查结论" }),
+      // 目标真实回合助手回复；业务背景：最后一个真实非插件带 turnId 条目；影响范围：用例 ⑥a。
+      makeTurnEntry(9, "t-real-1", { type: "assistant_message", text: "已完成排查并定位根因" }),
+    ];
+    // 构造尾页仅含独立 turnId 插件卡的条目；业务背景：真实 TimelineProjection.selectPage({direction:"tail",limit:1,wholeTurns:true}) 仅返回该页；影响范围：用例 ⑥a。
+    const pluginTailEntries: TimelineEntryLike[] = [
+      {
+        // 插件卡序号位于真实回合之后；业务背景：模拟尾页插件卡；影响范围：用例 ⑥a。
+        seqStart: 10,
+        // 插件卡带独立 turnId，致使宿主按 wholeTurns 切分为单独尾页；业务背景：触发 CR R3 P1 根因；影响范围：用例 ⑥a。
+        turnId: "p-independent-1",
+        // 插件卡时间戳；业务背景：满足 TimelineEntryLike 结构；影响范围：用例 ⑥a。
+        timestamp: "2026-12-01T10:00:01.000Z",
+        // 插件条目内容；业务背景：应被跨页向前跳过；影响范围：用例 ⑥a。
+        item: { type: "plugin", pluginId: "session-dock", id: "dock-page-1", kind: "session-dock.status", version: 1, data: { ok: true } },
+      },
+    ];
+    // 同步完整时间线供上下文提取读取；业务背景：Handoff 触发后 fetchTimelineWindow 使用；影响范围：用例 ⑥a。
+    matchState.timeline = [...prevTurnEntries, ...pluginTailEntries];
+    // 构造模拟真实宿主分页的 mock Paseo；业务背景：精确区分首次 tail 尾页与 before+cursor 前页；影响范围：用例 ⑥a。
+    const mockMatch = createMockPaseo({
+      // 注册测试主控会话；业务背景：用例 ⑥a；影响范围：用例 ⑥a。
+      agents: { "main-cross-page-match": matchState },
+      // 按真实 SDK 分页协议返回尾页与前页；业务背景：验证跨页向前查找；影响范围：用例 ⑥a。
+      onRefetch: (_id, req, defaultRefetch) => {
+        // 拦截所有 wholeTurns 尾回合扫描请求；业务背景：模拟 TimelineProjection.selectPage；影响范围：用例 ⑥a。
+        if (req?.wholeTurns) {
+          // 记录每次 wholeTurns 请求入参；业务背景：断言首次 tail 与翻页 before+cursor；影响范围：用例 ⑥a。
+          wholeTurnRequests.push(req);
+          // 首次 tail 查询仅返回带独立 turnId 的插件尾页并指明 hasOlder=true 与 startCursor；业务背景：复现 CR R3 探针返回；影响范围：用例 ⑥a。
+          if (req.direction === "tail") {
+            // 返回纯插件尾页；业务背景：促使引擎按 startCursor 向前翻页；影响范围：用例 ⑥a。
+            return { epoch: "epoch-1", hasOlder: true, startCursor: { epoch: "epoch-1", seq: 10 }, entries: pluginTailEntries };
+          }
+          // 二次 before 查询携带上一页 startCursor 时返回目标真实回合所在页；业务背景：验证准确命中上一页真实回合；影响范围：用例 ⑥a。
+          if (req.direction === "before" && req.cursor?.epoch === "epoch-1" && req.cursor?.seq === 10) {
+            // 返回目标真实回合页并标记无更早页；业务背景：匹配后立即停止翻页；影响范围：用例 ⑥a。
+            return { epoch: "epoch-1", hasOlder: false, startCursor: { epoch: "epoch-1", seq: 8 }, entries: prevTurnEntries };
+          }
+        }
+        // 非 wholeTurns 请求（如上下文提取窗口）回退默认切片；业务背景：保持提取路径正常；影响范围：用例 ⑥a。
+        return defaultRefetch();
+      },
+    });
+    // 触发目标真实回合 t-real-1 的完成回调；业务背景：验证跨页找到真实回合后正常触发 Handoff；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入隔离 store 与日志捕获器；业务背景：用例 ⑥a；影响范围：handleAgentTurnAfter。
+      { store: storeMatch, getSettings: () => DEFAULT_SETTINGS, logger: captureMatch.logger },
+      // 派发目标真实回合完成事件；业务背景：用例 ⑥a；影响范围：handleAgentTurnAfter。
+      makeHookEvent(matchState.snapshot, "t-real-1"),
+      // 传入 mock Paseo；业务背景：用例 ⑥a；影响范围：handleAgentTurnAfter。
+      mockMatch.paseo,
+    );
+    // 断言精确发出 2 次 wholeTurns 请求：首次保持 tail+limit=1+wholeTurns=true，第二次按 before+startCursor 向前翻页；业务背景：校验真实 SDK 分页契约；影响范围：用例 ⑥a 断言。
+    assert.deepEqual(wholeTurnRequests, [
+      // 预期第 1 次请求严格沿用尾页单回合整页拉取契约（direction=tail, limit=1, wholeTurns=true）；业务背景：保证常规尾部真实回合一次 RPC 命中且兼容既有单测；影响范围：用例 ⑥a 分页契约断言。
+      { direction: "tail", limit: 1, wholeTurns: true },
+      // 预期第 2 次请求携带尾页返回的 startCursor（epoch-1/seq=10）向更早方向翻页（direction=before, limit=1, wholeTurns=true）；业务背景：验证穿透纯插件尾页时按真实 SDK 游标向前查询；影响范围：用例 ⑥a 分页契约断言。
+      { direction: "before", cursor: { epoch: "epoch-1", seq: 10 }, limit: 1, wholeTurns: true },
+    ]);
+    // 核心断言：跨页找到目标真实回合后必须成功触发 Handoff；业务背景：验证 P1 修复生效；影响范围：用例 ⑥a 断言。
+    assert.equal(mockMatch.creations.length, 1);
+
+    // 子场景 6b：尾页仅含 [plugin/p]，前页为 /compact 回合 -> 必须使用命中页 entries 识别 wasCompaction 不误发 Handoff；业务背景：避免把末页空插件条目传给 isCompactionTurn 漏判压缩回合；影响范围：用例 ⑥b。
+    const storeCompact = await makeTempStore();
+    // 捕获日志；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+    const captureCompact = makeLogCapture();
+    // 构造 320K 主控会话；业务背景：若漏判 wasCompaction 将误触发 Handoff；影响范围：用例 ⑥b。
+    const compactState = makeTailTestMainAgent("main-cross-page-compact", 320_000);
+    // 构造前页的 /compact 真实回合条目；业务背景：包含 /compact 用户命令与 compaction 条目；影响范围：用例 ⑥b。
+    const compactPrevEntries: TimelineEntryLike[] = [
+      // /compact 命令用户消息；业务背景：标记本回合为压缩回合；影响范围：用例 ⑥b。
+      makeTurnEntry(20, "t-compact-1", { type: "user_message", text: "/compact" }),
+      // 压缩完成助手回复；业务背景：构成完整真实回合；影响范围：用例 ⑥b。
+      makeTurnEntry(21, "t-compact-1", { type: "assistant_message", text: "上下文已压缩" }),
+    ];
+    // 构造尾页仅含独立 turnId 插件卡的条目；业务背景：模拟 /compact 后插件立刻追加卡片形成新尾页；影响范围：用例 ⑥b。
+    const compactTailPlugin: TimelineEntryLike[] = [
+      {
+        // 插件卡序号；业务背景：位于 /compact 回合之后；影响范围：用例 ⑥b。
+        seqStart: 22,
+        // 插件独立 turnId；业务背景：促使尾页仅含插件卡；影响范围：用例 ⑥b。
+        turnId: "p-after-compact",
+        // 时间戳；业务背景：满足 TimelineEntryLike；影响范围：用例 ⑥b。
+        timestamp: "2026-12-01T10:05:00.000Z",
+        // 插件条目；业务背景：不含任何 /compact 特征；影响范围：用例 ⑥b。
+        item: { type: "plugin", pluginId: "session-dock", id: "dock-compact", kind: "session-dock.status", version: 1, data: {} },
+      },
+    ];
+    // 填充时间线；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+    compactState.timeline = [...compactPrevEntries, ...compactTailPlugin];
+    // 构造 mock Paseo；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+    const mockCompact = createMockPaseo({
+      // 注册会话；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+      agents: { "main-cross-page-compact": compactState },
+      // 尾页返回插件卡，前页返回 /compact 回合；业务背景：验证 isCompactionTurn 读取命中页而非末页；影响范围：用例 ⑥b。
+      onRefetch: (_id, req, defaultRefetch) => {
+        // 尾页返回纯插件页；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+        if (req?.wholeTurns && req.direction === "tail") {
+          // 给出 hasOlder=true 与 startCursor 指向 seq 22；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+          return { epoch: "epoch-1", hasOlder: true, startCursor: { epoch: "epoch-1", seq: 22 }, entries: compactTailPlugin };
+        }
+        // 前页返回 /compact 真实回合；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+        if (req?.wholeTurns && req.direction === "before" && req.cursor?.seq === 22) {
+          // 返回含 /compact 的命中页；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+          return { epoch: "epoch-1", hasOlder: false, startCursor: { epoch: "epoch-1", seq: 20 }, entries: compactPrevEntries };
+        }
+        // 其余查询回退默认实现；业务背景：用例 ⑥b；影响范围：用例 ⑥b。
+        return defaultRefetch();
+      },
+    });
+    // 触发 /compact 回合完成回调；业务背景：验证跨页命中后正确识别 wasCompaction 并静默退出；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ⑥b；影响范围：handleAgentTurnAfter。
+      { store: storeCompact, getSettings: () => DEFAULT_SETTINGS, logger: captureCompact.logger },
+      // 派发 /compact 回合完成事件；业务背景：用例 ⑥b；影响范围：handleAgentTurnAfter。
+      makeHookEvent(compactState.snapshot, "t-compact-1"),
+      // 传入 mock Paseo；业务背景：用例 ⑥b；影响范围：handleAgentTurnAfter。
+      mockCompact.paseo,
+    );
+    // 断言不误创建接力会话；业务背景：wasCompaction 必须阻断 Handoff；影响范围：用例 ⑥b 断言。
+    assert.equal(mockCompact.creations.length, 0);
+    // 断言不循环发送 /compact；业务背景：防止压缩死循环；影响范围：用例 ⑥b 断言。
+    assert.equal(compactState.sentMessages.length, 0);
+
+    // 子场景 6c：跨页翻页期间会话变为 activeTurn -> 翻页完成后二次并发校验必须拦截并记录跳过日志；业务背景：保障异步多页拉取期间并发防抖不失效；影响范围：用例 ⑥c。
+    const storeRace = await makeTempStore();
+    // 捕获日志验证二次校验跳过日志；业务背景：用例 ⑥c；影响范围：用例 ⑥c。
+    const captureRace = makeLogCapture();
+    // 构造初始空闲的 320K 主控会话；业务背景：用例 ⑥c；影响范围：用例 ⑥c。
+    const raceState = makeTailTestMainAgent("main-cross-page-race", 320_000);
+    // 填充时间线；业务背景：用例 ⑥c；影响范围：用例 ⑥c。
+    raceState.timeline = [...prevTurnEntries, ...pluginTailEntries];
+    // 构造 mock Paseo 并在翻页 before 请求期间注入 activeTurn；业务背景：还原跨页期间新回合启动竞态；影响范围：用例 ⑥c。
+    const mockRace = createMockPaseo({
+      // 注册会话；业务背景：用例 ⑥c；影响范围：用例 ⑥c。
+      agents: { "main-cross-page-race": raceState },
+      // 尾页返回纯插件卡，前页返回目标回合同时置位 activeTurn；业务背景：触发跨页后的二次并发门禁；影响范围：用例 ⑥c。
+      onRefetch: (_id, req, defaultRefetch) => {
+        // 尾页返回纯插件卡；业务背景：用例 ⑥c；影响范围：用例 ⑥c。
+        if (req?.wholeTurns && req.direction === "tail") {
+          // 返回纯插件尾页触发翻页；业务背景：用例 ⑥c；影响范围：用例 ⑥c。
+          return { epoch: "epoch-1", hasOlder: true, startCursor: { epoch: "epoch-1", seq: 10 }, entries: pluginTailEntries };
+        }
+        // 在二次 before 拉取瞬间模拟用户发起新回合；业务背景：验证翻页后仍执行 archivedAt/activeTurn 校验；影响范围：用例 ⑥c。
+        if (req?.wholeTurns && req.direction === "before") {
+          // 注入活跃回合状态；业务背景：触发二次校验拦截；影响范围：用例 ⑥c。
+          raceState.snapshot = { ...raceState.snapshot, activeTurn: { turnId: "t-new-live" } };
+          // 返回匹配的目标真实回合页以进入二次并发校验；业务背景：用例 ⑥c；影响范围：用例 ⑥c。
+          return { epoch: "epoch-1", hasOlder: false, startCursor: { epoch: "epoch-1", seq: 8 }, entries: prevTurnEntries };
+        }
+        // 其余查询走默认切片；业务背景：用例 ⑥c；影响范围：用例 ⑥c。
+        return defaultRefetch();
+      },
+    });
+    // 执行回调；业务背景：用例 ⑥c；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ⑥c；影响范围：handleAgentTurnAfter。
+      { store: storeRace, getSettings: () => DEFAULT_SETTINGS, logger: captureRace.logger },
+      // 派发目标真实回合事件；业务背景：用例 ⑥c；影响范围：handleAgentTurnAfter。
+      makeHookEvent(raceState.snapshot, "t-real-1"),
+      // 传入 mock Paseo；业务背景：用例 ⑥c；影响范围：handleAgentTurnAfter。
+      mockRace.paseo,
+    );
+    // 断言翻页后二次并发校验成功阻断 Handoff；业务背景：严禁打断新活跃回合；影响范围：用例 ⑥c 断言。
+    assert.equal(mockRace.creations.length, 0);
+    // 断言输出含 activeTurn 的二次校验跳过日志；业务背景：日志可观测性；影响范围：用例 ⑥c 断言。
+    assert.ok(
+      // 遍历 info 日志列表确认存在跨页后二次校验触发的跳过记录；业务背景：验证并发竞态跳过落盘可查；影响范围：用例 ⑥c 断言。
+      captureRace.logs.info.some(
+        // 核验该日志行同时包含会话 ID（main-cross-page-race）、目标回合 ID（t-real-1）与活跃回合跳过原因（activeTurn）；业务背景：用例 ⑥c 断言；影响范围：用例 ⑥c 断言。
+        (line) => line.includes("main-cross-page-race") && line.includes("t-real-1") && line.includes("activeTurn"),
+      ),
+      // 断言失败时附带完整捕获的 info 日志，便于定位缺失的二次校验跳过输出；业务背景：提升单测失败诊断效率；影响范围：用例 ⑥c 断言。
+      `expected post-pagination activeTurn skip log, got: ${JSON.stringify(captureRace.logs.info)}`,
+    );
+  });
+
+  // 用例 ⑦：尾页仅含 [plugin/p] 且前页返回更新的真实回合 t2（t2 !== t）时，必须正确跳过为过期回合且日志含 lastTurnId=t2 及累计页数/条数；影响范围：跨页过期回合防抖回归。
+  it("Case 7: skips stale turn across pages and logs newer lastTurnId with scanned page/entry counts", async () => {
+    // 创建独立临时状态存储；业务背景：测试隔离；影响范围：用例 ⑦。
+    const store = await makeTempStore();
+    // 捕获日志以核验 lastTurnId 与累计扫描页数/条数；业务背景：用例 ⑦；影响范围：用例 ⑦。
+    const capture = makeLogCapture();
+    // 构造 320K 主控会话；业务背景：确保跳过来自跨页 stale turn 判定而非阈值不足；影响范围：用例 ⑦。
+    const staleCrossState = makeTailTestMainAgent("main-cross-page-stale", 320_000);
+    // 构造前页中的更新真实回合 t2（晚于迟到事件 t1）；业务背景：模拟前页已是更新真实回合；影响范围：用例 ⑦。
+    const newerRealEntries: TimelineEntryLike[] = [
+      // 更新真实回合用户消息；业务背景：t2 !== t1；影响范围：用例 ⑦。
+      makeTurnEntry(30, "t-newer-2", { type: "user_message", text: "继续下一步" }),
+      // 更新真实回合助手回复；业务背景：成为扫描命中的第一个真实回合；影响范围：用例 ⑦。
+      makeTurnEntry(31, "t-newer-2", { type: "assistant_message", text: "正在执行下一步" }),
+    ];
+    // 构造尾页纯插件卡；业务背景：迫使引擎向前翻页；影响范围：用例 ⑦。
+    const tailPluginEntries: TimelineEntryLike[] = [
+      {
+        // 尾部插件序号；业务背景：用例 ⑦；影响范围：用例 ⑦。
+        seqStart: 32,
+        // 独立插件 turnId；业务背景：触发单独尾页；影响范围：用例 ⑦。
+        turnId: "p-tail-stale",
+        // 时间戳；业务背景：满足协议结构；影响范围：用例 ⑦。
+        timestamp: "2026-12-01T10:10:00.000Z",
+        // 插件卡内容；业务背景：不含真实对话回合；影响范围：用例 ⑦。
+        item: { type: "plugin", pluginId: "session-dock", id: "dock-stale", kind: "session-dock.status", version: 1, data: {} },
+      },
+    ];
+    // 记录分页调用次数以确认命中首个真实回合页即刻停止不再继续向前扫；业务背景：验证短路停机语义；影响范围：用例 ⑦。
+    let wholeTurnCalls = 0;
+    // 写入时间线；业务背景：用例 ⑦；影响范围：用例 ⑦。
+    staleCrossState.timeline = [...newerRealEntries, ...tailPluginEntries];
+    // 构造 mock Paseo；业务背景：用例 ⑦；影响范围：用例 ⑦。
+    const { paseo, creations } = createMockPaseo({
+      // 注册会话；业务背景：用例 ⑦；影响范围：用例 ⑦。
+      agents: { "main-cross-page-stale": staleCrossState },
+      // 模拟尾页插件卡 + 前页更新真实回合（且即使标 hasOlder=true 也不得继续翻第三页）；业务背景：验证遇到首个真实回合立刻停止并比对；影响范围：用例 ⑦。
+      onRefetch: (_id, req, defaultRefetch) => {
+        // 拦截 wholeTurns 分页请求；业务背景：用例 ⑦；影响范围：用例 ⑦。
+        if (req?.wholeTurns) {
+          // 累加分页调用次数；业务背景：断言仅调用 2 次；影响范围：用例 ⑦。
+          wholeTurnCalls += 1;
+          // 第 1 页返回纯插件尾页；业务背景：用例 ⑦；影响范围：用例 ⑦。
+          if (req.direction === "tail") {
+            // 指向 seq 32 供 before 翻页；业务背景：用例 ⑦；影响范围：用例 ⑦。
+            return { epoch: "epoch-1", hasOlder: true, startCursor: { epoch: "epoch-1", seq: 32 }, entries: tailPluginEntries };
+          }
+          // 第 2 页返回更新的真实回合 t-newer-2 且故意置 hasOlder=true 验证引擎立即停止不再翻第 3 页；业务背景：防止跨过更新回合误匹配更旧的目标回合；影响范围：用例 ⑦。
+          if (req.direction === "before" && req.cursor?.seq === 32) {
+            // 返回更新真实回合页；业务背景：用例 ⑦；影响范围：用例 ⑦。
+            return { epoch: "epoch-1", hasOlder: true, startCursor: { epoch: "epoch-1", seq: 30 }, entries: newerRealEntries };
+          }
+        }
+        // 其他查询回退默认实现；业务背景：用例 ⑦；影响范围：用例 ⑦。
+        return defaultRefetch();
+      },
+    });
+    // 以较旧的回合 t-old-1 触发回调；业务背景：验证识别到 t-newer-2 后跳过；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ⑦；影响范围：handleAgentTurnAfter。
+      { store, getSettings: () => DEFAULT_SETTINGS, logger: capture.logger },
+      // 派发过期回合事件 t-old-1；业务背景：用例 ⑦；影响范围：handleAgentTurnAfter。
+      makeHookEvent(staleCrossState.snapshot, "t-old-1"),
+      // 传入 mock Paseo；业务背景：用例 ⑦；影响范围：handleAgentTurnAfter。
+      paseo,
+    );
+    // 断言仅调用 2 次 wholeTurns 分页，遇到首个真实回合立即停止；业务背景：严禁继续向前穿透；影响范围：用例 ⑦ 断言。
+    assert.equal(wholeTurnCalls, 2);
+    // 断言未触发 Handoff；业务背景：过期回合必须跳过；影响范围：用例 ⑦ 断言。
+    assert.equal(creations.length, 0);
+    // 断言未向旧会话发送消息；业务背景：确认完全跳过；影响范围：用例 ⑦ 断言。
+    assert.equal(staleCrossState.sentMessages.length, 0);
+    // 核心断言：跳过日志包含 agent.id、turnId、lastTurnId=t-newer-2、累计条数 entries=3 与累计页数 pages=2；业务背景：跨页跳过日志诊断契约；影响范围：用例 ⑦ 断言。
+    assert.ok(
+      // 遍历捕获的 info 日志确认存在符合跨页过期回合格式的跳过日志；业务背景：验证跨页防抖跳过可观测；影响范围：用例 ⑦ 断言。
+      capture.logs.info.some(
+        // 逐项核验跨页过期回合跳过日志中的关键脱敏诊断字段；业务背景：用例 ⑦ 断言；影响范围：用例 ⑦ 断言。
+        (line) =>
+          // 核验日志包含当前会话 ID（main-cross-page-stale），便于按会话检索；业务背景：跨页跳过日志归属标识；影响范围：用例 ⑦ 断言。
+          line.includes("main-cross-page-stale") &&
+          // 核验日志包含被跳过的迟到回合 ID（t-old-1）；业务背景：定位触发事件的过期回合；影响范围：用例 ⑦ 断言。
+          line.includes("t-old-1") &&
+          // 核验日志包含跨页定位到的最新真实回合 ID（t-newer-2）；业务背景：确认短路停机并识别到更新回合；影响范围：用例 ⑦ 断言。
+          line.includes("t-newer-2") &&
+          // 核验日志记录累计扫描条目数为 3（尾页 1 条插件卡 + 前页 2 条真实回合）；业务背景：验证跨页扫描条目统计准确；影响范围：用例 ⑦ 断言。
+          line.includes("entries=3") &&
+          // 核验日志记录累计扫描页数为 2（首次 tail + 一次 before）；业务背景：验证遇到首个真实回合即停止翻页；影响范围：用例 ⑦ 断言。
+          line.includes("pages=2"),
+      ),
+      // 断言失败时输出完整 info 日志以便核对缺失的诊断字段；业务背景：提升单测失败排障效率；影响范围：用例 ⑦ 断言。
+      `expected cross-page stale turn skip log with lastTurnId=t-newer-2, entries=3, pages=2, got: ${JSON.stringify(capture.logs.info)}`,
+    );
+  });
+
+  // 用例 ⑧：连续多页仅含插件卡或游标异常（重复游标/缺少游标/staleCursor）时安全停机跳过不死循环且输出跳过日志；影响范围：跨页翻页安全上限与防死循环保护。
+  it("Case 8: stops safely without infinite loop on plugin-only page cap or abnormal cursor and logs skip info", async () => {
+    // 子场景 8a：连续超过上限（如 15 页）均只返回纯插件卡且 hasOlder=true + 递减 startCursor -> 达到 10 页上限安全停机；业务背景：防极端纯插件历史导致无限 RPC；影响范围：用例 ⑧a。
+    const storeCap = await makeTempStore();
+    // 捕获日志；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+    const captureCap = makeLogCapture();
+    // 构造 320K 主控会话；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+    const capState = makeTailTestMainAgent("main-plugin-cap", 320_000);
+    // 统计实际发起的 wholeTurns 分页次数；业务背景：验证受 MAX_TAIL_TURN_SCAN_PAGES=10 约束；影响范围：用例 ⑧a。
+    let capCalls = 0;
+    // 构造持续返回不同递减游标纯插件页的 mock Paseo；业务背景：模拟超过上限的连续纯插件页；影响范围：用例 ⑧a。
+    const mockCap = createMockPaseo({
+      // 注册会话；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+      agents: { "main-plugin-cap": capState },
+      // 每次 wholeTurns 查询均返回单条纯插件卡并递减 startCursor.seq；业务背景：压测最大页数上限保护；影响范围：用例 ⑧a。
+      onRefetch: (_id, req, defaultRefetch) => {
+        // 仅拦截 wholeTurns 请求；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+        if (req?.wholeTurns) {
+          // 递增调用计数；业务背景：断言停机页数；影响范围：用例 ⑧a。
+          capCalls += 1;
+          // 递减生成不重复的 seq，确保只有页数上限能终止扫描；业务背景：精准验证页数上限；影响范围：用例 ⑧a。
+          const seq = 100 - capCalls;
+          // 返回纯插件页并持续声明有更早页；业务背景：测试上限熔断；影响范围：用例 ⑧a。
+          return {
+            // 固定 epoch；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+            epoch: "epoch-1",
+            // 始终声明还有更早页；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+            hasOlder: true,
+            // 递减游标；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+            startCursor: { epoch: "epoch-1", seq },
+            // 单条纯插件条目；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+            entries: [
+              {
+                // 当前页序号；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+                seqStart: seq,
+                // 独立插件 turnId；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+                turnId: `p-cap-${capCalls}`,
+                // 时间戳；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+                timestamp: "2026-12-01T10:15:00.000Z",
+                // 插件卡片；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+                item: { type: "plugin", pluginId: "session-dock", id: `dock-cap-${capCalls}`, kind: "session-dock.status", version: 1, data: {} },
+              },
+            ],
+          };
+        }
+        // 其他请求回退默认实现；业务背景：用例 ⑧a；影响范围：用例 ⑧a。
+        return defaultRefetch();
+      },
+    });
+    // 执行回调；业务背景：用例 ⑧a；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ⑧a；影响范围：handleAgentTurnAfter。
+      { store: storeCap, getSettings: () => DEFAULT_SETTINGS, logger: captureCap.logger },
+      // 派发目标回合事件；业务背景：用例 ⑧a；影响范围：handleAgentTurnAfter。
+      makeHookEvent(capState.snapshot, "t-cap-target"),
+      // 传入 mock Paseo；业务背景：用例 ⑧a；影响范围：handleAgentTurnAfter。
+      mockCap.paseo,
+    );
+    // 断言恰好在 10 页安全上限处停机不死循环；业务背景：防止无限翻页；影响范围：用例 ⑧a 断言。
+    assert.equal(capCalls, 10);
+    // 断言未触发 Handoff；业务背景：未找到真实回合必须跳过；影响范围：用例 ⑧a 断言。
+    assert.equal(mockCap.creations.length, 0);
+    // 断言跳过日志记录 lastTurnId=none 以及累计 10 页 10 条；业务背景：可观测跳过诊断；影响范围：用例 ⑧a 断言。
+    assert.ok(
+      // 遍历捕获的 info 日志确认页数上限熔断后输出了跳过诊断记录；业务背景：验证上限停机可观测；影响范围：用例 ⑧a 断言。
+      captureCap.logs.info.some(
+        // 逐项核验页数上限熔断跳过日志的脱敏诊断字段；业务背景：用例 ⑧a 断言；影响范围：用例 ⑧a 断言。
+        (line) =>
+          // 核验日志包含当前会话 ID（main-plugin-cap）；业务背景：定位触发页数上限保护的会话；影响范围：用例 ⑧a 断言。
+          line.includes("main-plugin-cap") &&
+          // 核验日志包含被跳过的目标回合 ID（t-cap-target）；业务背景：追踪未命中真实回合的原始事件；影响范围：用例 ⑧a 断言。
+          line.includes("t-cap-target") &&
+          // 核验日志中最新有效回合标记为 none，确认 10 页内未找到真实回合；业务背景：区分未找到真实回合与过期回合跳过；影响范围：用例 ⑧a 断言。
+          line.includes("none") &&
+          // 核验日志记录累计扫描条目数为 10（每页 1 条纯插件卡共 10 页）；业务背景：验证跨页条目累计统计准确；影响范围：用例 ⑧a 断言。
+          line.includes("entries=10") &&
+          // 核验日志记录累计扫描页数为 10（命中 MAX_TAIL_TURN_SCAN_PAGES 上限）；业务背景：验证翻页上限熔断生效；影响范围：用例 ⑧a 断言。
+          line.includes("pages=10"),
+      ),
+      // 断言失败时输出完整 info 日志以便排查缺失的页数上限诊断字段；业务背景：提升单测失败排障效率；影响范围：用例 ⑧a 断言。
+      `expected plugin cap skip log with none/entries=10/pages=10, got: ${JSON.stringify(captureCap.logs.info)}`,
+    );
+
+    // 子场景 8b：游标异常（重复返回同一 startCursor）时在重复处立刻安全停机不死循环；业务背景：防御异常服务端游标原地打转；影响范围：用例 ⑧b。
+    const storeLoop = await makeTempStore();
+    // 捕获日志；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+    const captureLoop = makeLogCapture();
+    // 构造 320K 主控会话；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+    const loopState = makeTailTestMainAgent("main-cursor-loop", 320_000);
+    // 统计分页请求次数；业务背景：验证重复游标不会打满 10 页；影响范围：用例 ⑧b。
+    let loopCalls = 0;
+    // 构造始终返回相同 startCursor 的异常 mock Paseo；业务背景：模拟游标卡死异常；影响范围：用例 ⑧b。
+    const mockLoop = createMockPaseo({
+      // 注册会话；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+      agents: { "main-cursor-loop": loopState },
+      // 每次均返回相同 startCursor={epoch:"epoch-1", seq:50} 的纯插件页；业务背景：验证重复游标停机保护；影响范围：用例 ⑧b。
+      onRefetch: (_id, req, defaultRefetch) => {
+        // 拦截 wholeTurns 请求；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+        if (req?.wholeTurns) {
+          // 累加请求次数；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+          loopCalls += 1;
+          // 返回重复游标与纯插件条目；业务背景：触发游标重复检测；影响范围：用例 ⑧b。
+          return {
+            // 固定 epoch；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+            epoch: "epoch-1",
+            // 错误地持续宣称还有更早页；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+            hasOlder: true,
+            // 反复返回同一游标 seq=50；业务背景：测试游标去重熔断；影响范围：用例 ⑧b。
+            startCursor: { epoch: "epoch-1", seq: 50 },
+            // 纯插件条目；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+            entries: [
+              {
+                // 固定序号；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+                seqStart: 50,
+                // 独立插件 turnId；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+                turnId: "p-stuck",
+                // 时间戳；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+                timestamp: "2026-12-01T10:16:00.000Z",
+                // 插件卡；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+                item: { type: "plugin", pluginId: "session-dock", id: "dock-stuck", kind: "session-dock.status", version: 1, data: {} },
+              },
+            ],
+          };
+        }
+        // 其他请求回退默认实现；业务背景：用例 ⑧b；影响范围：用例 ⑧b。
+        return defaultRefetch();
+      },
+    });
+    // 执行回调；业务背景：用例 ⑧b；影响范围：handleAgentTurnAfter。
+    await handleAgentTurnAfter(
+      // 注入测试依赖；业务背景：用例 ⑧b；影响范围：handleAgentTurnAfter。
+      { store: storeLoop, getSettings: () => DEFAULT_SETTINGS, logger: captureLoop.logger },
+      // 派发目标回合事件；业务背景：用例 ⑧b；影响范围：handleAgentTurnAfter。
+      makeHookEvent(loopState.snapshot, "t-loop-target"),
+      // 传入 mock Paseo；业务背景：用例 ⑧b；影响范围：handleAgentTurnAfter。
+      mockLoop.paseo,
+    );
+    // 断言仅请求 2 页（第 1 页 tail 得 cursor=50，第 2 页 before(50) 再返回 cursor=50 即被去重拦截停机）；业务背景：确认游标重复立即熔断；影响范围：用例 ⑧b 断言。
+    assert.equal(loopCalls, 2);
+    // 断言未触发 Handoff；业务背景：游标异常安全跳过；影响范围：用例 ⑧b 断言。
+    assert.equal(mockLoop.creations.length, 0);
+    // 断言输出含 agent.id、turnId、none、entries=2、pages=2 的跳过日志；业务背景：诊断游标异常停机；影响范围：用例 ⑧b 断言。
+    assert.ok(
+      // 遍历捕获的 info 日志确认重复游标熔断后输出了跳过诊断记录；业务背景：验证游标防死循环停机可观测；影响范围：用例 ⑧b 断言。
+      captureLoop.logs.info.some(
+        // 逐项核验重复游标熔断跳过日志的脱敏诊断字段；业务背景：用例 ⑧b 断言；影响范围：用例 ⑧b 断言。
+        (line) =>
+          // 核验日志包含当前会话 ID（main-cursor-loop）；业务背景：定位触发游标去重熔断的会话；影响范围：用例 ⑧b 断言。
+          line.includes("main-cursor-loop") &&
+          // 核验日志包含被跳过的目标回合 ID（t-loop-target）；业务背景：追踪被游标异常中断的回合事件；影响范围：用例 ⑧b 断言。
+          line.includes("t-loop-target") &&
+          // 核验日志中最新有效回合标记为 none，确认未命中任何真实非插件回合；业务背景：表明因游标异常安全跳过；影响范围：用例 ⑧b 断言。
+          line.includes("none") &&
+          // 核验日志记录累计扫描条目数为 2（tail 与重复 before 各 1 条纯插件卡）；业务背景：验证重复游标触发前扫描条目统计准确；影响范围：用例 ⑧b 断言。
+          line.includes("entries=2") &&
+          // 核验日志记录累计扫描页数为 2（第 2 页复现游标即熔断，未打满 10 页）；业务背景：验证游标去重防死循环保护立即生效；影响范围：用例 ⑧b 断言。
+          line.includes("pages=2"),
+      ),
+      // 断言失败时输出完整 info 日志以便排查缺失的游标异常诊断字段；业务背景：提升单测失败排障效率；影响范围：用例 ⑧b 断言。
+      `expected duplicate-cursor skip log with none/entries=2/pages=2, got: ${JSON.stringify(captureLoop.logs.info)}`,
+    );
   });
 });
