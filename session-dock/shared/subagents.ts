@@ -95,31 +95,56 @@ export function filterSubagents<T extends SubagentSnapshotLike>(
   });
 }
 
-/** 计算状态排序权重：运行中/启动中/需关注(0) -> 异常(1) -> 空闲/已结束(2)。 */
+// 原因：定义子 Agent 排序附加选项，允许调用方透传活跃告警子 Agent ID 集合；业务背景：实现「异常/高危告警/待审批 -> 进行中 -> 已完成」三级排序；影响范围：getSubagentSortRank、sortSubagents、getSubagentDockList。
+export interface SubagentSortOptions {
+  readonly alertAgentIds?: ReadonlySet<string>;
+}
+
+/** 计算状态排序权重：异常/高危告警/待审批/需关注(0) -> 进行中/启动中(1) -> 已完成/已关闭(2)。 */
 export function getSubagentSortRank(
-  agent: Pick<SubagentSnapshotLike, "status" | "requiresAttention">,
+  agent: Pick<SubagentSnapshotLike, "status" | "requiresAttention"> & { readonly id?: string },
+  options?: SubagentSortOptions,
 ): number {
-  if (agent.status === "running" || agent.status === "initializing" || Boolean(agent.requiresAttention)) {
+  // 原因：将异常、需关注/待审批及命中活跃告警集合的子 Agent 稳定置顶到 Rank 0；业务背景：按状态 -> 时间排序（alert-running-done-updated）；影响范围：子 Agent 列表排序。
+  if (
+    agent.status === "error" ||
+    Boolean(agent.requiresAttention) ||
+    Boolean(agent.id && options?.alertAgentIds?.has(agent.id))
+  ) {
     return 0;
   }
-  if (agent.status === "error") {
+  // 原因：将进行中与启动中子 Agent 归入 Rank 1，排在异常/告警之后、已完成之前；业务背景：清晰区分正在执行与终态任务；影响范围：子 Agent 列表排序。
+  if (agent.status === "running" || agent.status === "initializing") {
     return 1;
   }
   return 2;
 }
 
-function parseTimestampMs(iso: string): number {
+function parseTimestampMs(iso: string | undefined | null): number {
+  if (!iso) return 0;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : 0;
 }
 
-/** 按状态优先级升序、最近更新时间倒序排列子 Agent。 */
-export function sortSubagents<T extends SubagentSnapshotLike>(agents: readonly T[]): T[] {
+// 原因：优先使用 updatedAt 参与同状态倒序排序，缺失或非法时安全回退到 createdAt；业务背景：确保无 updatedAt 快照也能稳定按时间倒序排列；影响范围：sortSubagents。
+function getSubagentSortTimestampMs(
+  agent: Pick<SubagentSnapshotLike, "updatedAt" | "createdAt">,
+): number {
+  const updatedMs = parseTimestampMs(agent.updatedAt);
+  if (updatedMs > 0) return updatedMs;
+  return parseTimestampMs(agent.createdAt);
+}
+
+/** 按状态优先级升序（异常/告警 -> 进行中 -> 已完成）、最近更新时间倒序排列子 Agent。 */
+export function sortSubagents<T extends SubagentSnapshotLike>(
+  agents: readonly T[],
+  options?: SubagentSortOptions,
+): T[] {
   return [...agents].sort((left, right) => {
-    const rankDiff = getSubagentSortRank(left) - getSubagentSortRank(right);
+    const rankDiff = getSubagentSortRank(left, options) - getSubagentSortRank(right, options);
     if (rankDiff !== 0) return rankDiff;
 
-    const timeDiff = parseTimestampMs(right.updatedAt) - parseTimestampMs(left.updatedAt);
+    const timeDiff = getSubagentSortTimestampMs(right) - getSubagentSortTimestampMs(left);
     if (timeDiff !== 0) return timeDiff;
 
     return left.id.localeCompare(right.id);
@@ -130,8 +155,9 @@ export function sortSubagents<T extends SubagentSnapshotLike>(agents: readonly T
 export function getSubagentDockList<T extends SubagentSnapshotLike>(
   agents: readonly T[],
   parentAgentId: string,
+  options?: SubagentSortOptions,
 ): T[] {
-  return sortSubagents(filterSubagents(agents, parentAgentId));
+  return sortSubagents(filterSubagents(agents, parentAgentId), options);
 }
 
 /** 提取已用上下文 token 数（优先 contextWindowUsedTokens，缺省时回退到输入/缓存/输出之和）。 */
@@ -229,6 +255,28 @@ export function formatProviderModel(agent: Pick<SubagentSnapshotLike, "provider"
     return `${provider}/${model}`;
   }
   return model || provider || "unknown";
+}
+
+// 原因：匹配常见内置/宿主 provider 首段前缀，供紧凑模型展示剥离冗余 provider/ 段；业务背景：用户明确微调 2——子行 .sd-model 省略 provider 前缀并在 title 保留完整 provider/model；影响范围：formatCompactModelName、client/web.ts。
+const KNOWN_MODEL_PROVIDER_PREFIX_RE =
+  /^(?:antigravity|agy|codex|claude|anthropic|pi|omp|openai|google|gemini-cli)\//i;
+
+/** 返回省略首段 provider/ 前缀的紧凑模型名，用于子行视觉降噪（完整值仍通过 formatProviderModel 保留在 title）。 */
+export function formatCompactModelName(agent: Pick<SubagentSnapshotLike, "provider" | "model">): string {
+  const provider = agent.provider.trim();
+  const model = agent.model?.trim() ?? "";
+  if (!model) {
+    return provider || "unknown";
+  }
+  if (provider && model.toLowerCase().startsWith(`${provider.toLowerCase()}/`)) {
+    const stripped = model.slice(provider.length + 1).trim();
+    if (stripped) return stripped;
+  }
+  if (KNOWN_MODEL_PROVIDER_PREFIX_RE.test(model)) {
+    const stripped = model.replace(KNOWN_MODEL_PROVIDER_PREFIX_RE, "").trim();
+    if (stripped) return stripped;
+  }
+  return model;
 }
 
 /** 返回子 Agent 的展示标题（空标题时截取短 ID）。 */

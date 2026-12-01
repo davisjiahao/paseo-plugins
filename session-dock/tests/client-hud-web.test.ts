@@ -3,7 +3,13 @@ import test from "node:test";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 // 原因：在 T4 TDD RED 阶段导入 web.ts 单卡片渲染与 HUD 扩展接口；业务背景：闭合 TC-SD001-12 与 TC-SD001-15；影响范围：client/web.ts。
-import { DOCK_STYLES_CSS, syncSubagentDock, unmountSubagentDock } from "../client/web";
+import {
+  DOCK_STYLES_CSS,
+  findComposerDockSlot,
+  isSubagentDockMounted,
+  syncSubagentDock,
+  unmountSubagentDock,
+} from "../client/web";
 import type { SessionHudEvaluation } from "../shared/hud-rules";
 import type { SessionHudRemoteState } from "../shared/rpc";
 import type { SubagentSnapshotLike } from "../shared/subagents";
@@ -16,6 +22,10 @@ interface TestEl {
   disabled?: boolean;
   title?: string;
   type?: string;
+  scrollTop?: number;
+  scrollHeight?: number;
+  clientHeight?: number;
+  offsetHeight?: number;
   dataset: Record<string, string | undefined>;
   attrs: Map<string, string>;
   children: TestEl[];
@@ -24,6 +34,7 @@ interface TestEl {
     paddingLeft?: string;
     paddingRight?: string;
     maxWidth?: string;
+    maxHeight?: string;
     order?: string;
     flexDirection?: string;
     setProperty: (name: string, value: string, priority?: string) => void;
@@ -115,6 +126,7 @@ function createTestEl(tagName: string): TestEl {
     },
     querySelectorAll(selector) {
       const hits: TestEl[] = [];
+      const dockValueMatch = selector.match(/^\[data-paseo-subagent-dock="([^"]+)"\]$/);
       function walk(node: TestEl) {
         for (const child of node.children) {
           const matchesClass =
@@ -122,9 +134,13 @@ function createTestEl(tagName: string): TestEl {
           const matchesAttr =
             (selector.includes("agent-controls-toolbar") &&
               child.getAttribute("data-testid") === "agent-controls-toolbar") ||
+            (selector.includes("composer-track-scroll") &&
+              child.getAttribute("data-testid") === "composer-track-scroll") ||
             (selector.includes("textarea") && child.tagName === "textarea") ||
-            (selector.includes("data-paseo-subagent-dock") &&
-              child.getAttribute("data-paseo-subagent-dock") !== null) ||
+            (dockValueMatch
+              ? child.getAttribute("data-paseo-subagent-dock") === dockValueMatch[1]
+              : selector.includes("data-paseo-subagent-dock") &&
+                child.getAttribute("data-paseo-subagent-dock") !== null) ||
             matchesClass;
           if (matchesAttr) hits.push(child);
           walk(child);
@@ -231,7 +247,7 @@ function withDom(fn: (root: TestEl, anchor: TestEl) => void): void {
   }
 }
 
-function makeSubagent(id: string): SubagentSnapshotLike {
+function makeSubagent(id: string, overrides?: Partial<SubagentSnapshotLike>): SubagentSnapshotLike {
   return {
     id,
     workspaceId: "ws-1",
@@ -241,6 +257,7 @@ function makeSubagent(id: string): SubagentSnapshotLike {
     status: "running",
     createdAt: "2026-11-29T08:50:00.000Z",
     updatedAt: "2026-11-29T08:53:00.000Z",
+    ...overrides,
   };
 }
 
@@ -335,11 +352,11 @@ test("TC-SD001-12: 唯一 .sd-card 零叠层、0 子 Agent 无 .sd-list、N/2 �
     );
     assert.equal(root.querySelectorAll(".sd-row").length, 2);
 
-    // 原因：验证渲染 ⛔ 阻塞独立行、⚖AI 评审发现与「已自动纠偏 1/2」徽标，且点击 Steer 按钮触发 onSteer 回调；业务背景：CONTRACT-SD001-03/04；影响范围：web.ts。
+    // 原因：验证渲染 ⛔ 阻塞独立行、方案 A ⚖ AI 复核轻徽标与「已自动纠偏 1/2」徽标，且点击 Steer 按钮触发 onSteer 回调；业务背景：CONTRACT-SD001-03/04 与模块 4 方案 A；影响范围：web.ts。
     const hudText = collectText(root.querySelector(".sd-hud-section"));
     assert.ok(hudText.includes("⛔"));
     assert.ok(hudText.includes("等待真实端口放行"));
-    assert.ok(hudText.includes("⚖AI"));
+    assert.ok(hudText.includes("⚖ AI 复核"));
     assert.ok(hudText.includes("缺少空值保护"));
 
     const headerText = collectText(root.querySelector(".sd-header"));
@@ -1011,5 +1028,1009 @@ test("顶栏 .sd-main-metrics 在有/无子 Agent 场景准确占位、区分运
     assert.ok(DOCK_STYLES_CSS.includes(".sd-main-elapsed-running"));
     assert.ok(DOCK_STYLES_CSS.includes(".sd-main-elapsed-idle"));
     assert.ok(DOCK_STYLES_CSS.includes(".sd-main-tokens"));
+  });
+});
+
+// 原因：覆盖模块 1.1/1.4 槽位降级查找、多帧重试、动态指标原地更新不销毁按钮且保留 scrollTop；业务背景：彻底修复按钮偶发点击无反应与定时刷新吞 click；影响范围：tests/client-hud-web.test.ts。
+test("模块1：findComposerDockSlot 锚点连接后多帧重试及动态指标局部更新复用按钮并保留 scrollTop", () => {
+  // 1) 孤立锚点不能证明窗格归属，连接到消息区后才可定位同窗格 composer。
+  const origDoc = (globalThis as Record<string, unknown>).document;
+  const origWin = (globalThis as Record<string, unknown>).window;
+  try {
+    const docRoot = createTestEl("div");
+    const body = createTestEl("body");
+    const pane = createTestEl("div");
+    const composerBox = createTestEl("div");
+    const toolbar = createTestEl("div");
+    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+    const textarea = createTestEl("textarea");
+    composerBox.appendChild(toolbar);
+    composerBox.appendChild(textarea);
+    pane.appendChild(composerBox);
+    body.appendChild(pane);
+    docRoot.appendChild(body);
+    const messages = createTestEl("div");
+    const delayedAnchor = createTestEl("div");
+    messages.appendChild(delayedAnchor);
+    pane.insertBefore(messages, composerBox);
+
+    const queuedFrames: Array<() => void> = [];
+    (globalThis as Record<string, unknown>).document = {
+      head: createTestEl("head"),
+      body,
+      documentElement: docRoot,
+      createElement: (tag: string) => createTestEl(tag),
+      getElementById: (id: string) => docRoot.querySelector(`#${id}`),
+      querySelector: (sel: string) => docRoot.querySelector(sel),
+      querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
+    };
+    (globalThis as Record<string, unknown>).window = {
+      history: { pushState: () => {} },
+      dispatchEvent: () => true,
+      requestAnimationFrame: (cb: () => void) => {
+        queuedFrames.push(cb);
+        return queuedFrames.length;
+      },
+      cancelAnimationFrame: () => {},
+      getComputedStyle: () => ({}),
+    };
+
+    const initialSlot = findComposerDockSlot(delayedAnchor);
+    assert.equal(initialSlot?.surface, pane);
+    assert.equal(initialSlot?.next, composerBox);
+
+    // 2) 整个窗格暂未连接时仍多帧重试，同一锚点随窗格重连后成功挂载。
+    pane.remove();
+    assert.equal(findComposerDockSlot(delayedAnchor, "main-retry"), null);
+    let collapseClicks = 0;
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: delayedAnchor,
+      parentAgentId: "main-retry",
+      visible: true,
+      subagents: [makeSubagent("c1")],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {
+        collapseClicks += 1;
+      },
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+    assert.equal(isSubagentDockMounted("main-retry"), false);
+    assert.equal(queuedFrames.length, 1);
+
+    // 第 1 帧仍未就绪，应继续排队第 2 帧
+    queuedFrames.shift()!();
+    assert.equal(isSubagentDockMounted("main-retry"), false);
+    assert.equal(queuedFrames.length, 1);
+
+    // 第 2 帧前挂载 composer DOM，触发后成功挂载
+    body.appendChild(pane);
+    queuedFrames.shift()!();
+    assert.equal(isSubagentDockMounted("main-retry"), true);
+
+    unmountSubagentDock("web", "main-retry");
+    assert.equal(isSubagentDockMounted("main-retry"), false);
+  } finally {
+    (globalThis as Record<string, unknown>).document = origDoc;
+    (globalThis as Record<string, unknown>).window = origWin;
+  }
+
+  // 3) 动态耗时/Token 刷新时原地更新文本节点，不销毁按钮实例且保留 .sd-list scrollTop
+  withDom((root, anchor) => {
+    let toggleCalls = 0;
+    const baseSub = makeSubagent("child-1", {
+      status: "running",
+      createdAt: "2026-11-29T08:50:00.000Z",
+      updatedAt: "2026-11-29T08:53:00.000Z",
+      lastUsage: { contextWindowUsedTokens: 10_000 },
+    });
+    const baseMain: SubagentSnapshotLike = {
+      id: "main-1",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      status: "running",
+      createdAt: "2026-11-29T08:00:00.000Z",
+      updatedAt: "2026-11-29T08:53:00.000Z",
+      lastUsage: { contextWindowUsedTokens: 20_000 },
+    };
+
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [baseSub],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        mainAgentStatus: "running",
+        mainAgent: baseMain,
+        nowMs: Date.parse("2026-11-29T08:53:10.000Z"),
+      },
+      onRefreshSummary: () => {},
+      onToggleCollapse: () => {
+        toggleCalls += 1;
+      },
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    const cardBefore = root.querySelector(".sd-card");
+    const collapseBtnBefore = root.querySelector(".sd-collapse-btn");
+    const listBefore = root.querySelector(".sd-list");
+    assert.ok(cardBefore && collapseBtnBefore && listBefore);
+    listBefore.scrollTop = 96;
+
+    // 1 秒后仅耗时与 Token 数值变化，结构未变
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [{ ...baseSub, lastUsage: { contextWindowUsedTokens: 12_500 } }],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        mainAgentStatus: "running",
+        mainAgent: { ...baseMain, lastUsage: { contextWindowUsedTokens: 25_000 } },
+        nowMs: Date.parse("2026-11-29T08:53:11.000Z"),
+      },
+      onRefreshSummary: () => {},
+      onToggleCollapse: () => {
+        toggleCalls += 10;
+      },
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    assert.equal(root.querySelector(".sd-card"), cardBefore, "仅动态指标变化时不得重建 .sd-card");
+    assert.equal(root.querySelector(".sd-collapse-btn"), collapseBtnBefore, "不得销毁重建收起按钮");
+    assert.equal(root.querySelector(".sd-list")?.scrollTop, 96, "不得重置 scrollTop");
+    assert.ok(collectText(root.querySelector(".sd-status")).includes("3m11s"));
+    assert.ok(collectText(root.querySelector(".sd-tokens")).includes("12.5k"));
+
+    // 复用的按钮仍应调用最新回调
+    collapseBtnBefore.click();
+    assert.equal(toggleCalls, 10);
+
+    // 当结构发生变化触发重绘时，仍应保留 .sd-list 的 scrollTop
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-1",
+      visible: true,
+      subagents: [baseSub, makeSubagent("child-2")],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        mainAgentStatus: "running",
+        mainAgent: baseMain,
+        nowMs: Date.parse("2026-11-29T08:53:12.000Z"),
+      },
+      onRefreshSummary: () => {},
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+    assert.equal(root.querySelector(".sd-list")?.scrollTop, 96, "结构重绘前后必须恢复 .sd-list scrollTop");
+  });
+});
+
+// 原因：精确提取目标 CSS 选择器规则块与媒体查询块，防止全表 includes 在目标样式失效时误报通过；业务背景：闭合 CR P2-12；影响范围：tests/client-hud-web.test.ts。
+function extractCssRuleBlock(css: string, selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`, "m");
+  const match = css.match(re);
+  return match?.[1] ?? "";
+}
+
+function extractMediaBlock(css: string, mediaQuery: string): string {
+  const startIdx = css.indexOf(mediaQuery);
+  if (startIdx < 0) return "";
+  const openBrace = css.indexOf("{", startIdx);
+  if (openBrace < 0) return "";
+  let depth = 0;
+  for (let i = openBrace; i < css.length; i += 1) {
+    const ch = css[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return css.slice(openBrace + 1, i);
+      }
+    }
+  }
+  return "";
+}
+
+// 原因：覆盖模块 4 方案 A 样式与交互（精确选择器块断言 flex-shrink:0 / margin-left:auto / 无 smooth / 430px 阻塞条 2 行截断、>3 滑动提示栏/<=3 无、精简模型名+完整 title、内联摘要中、主阻塞条展开/收起跨刷新记忆与假阻塞过滤）；业务背景：模块 4 验收门禁与闭合 CR P2-7/P2-8/P2-12 & QA R1 5B；影响范围：tests/client-hud-web.test.ts。
+test("模块4：方案 A 样式、3 条可视滑动、微调 1/2、内联摘要中、阻塞条展开记忆与假阻塞过滤", () => {
+  const rowRule = extractCssRuleBlock(DOCK_STYLES_CSS, `[data-paseo-subagent-dock] .sd-row`);
+  assert.ok(rowRule.includes("flex-shrink: 0;"), ".sd-row 规则块内必须含 flex-shrink: 0 杜绝重叠");
+
+  const statusRule = extractCssRuleBlock(DOCK_STYLES_CSS, `[data-paseo-subagent-dock] .sd-status`);
+  assert.ok(statusRule.includes("margin-left: auto;"), ".sd-status 规则块内需保持 margin-left: auto 右对齐");
+
+  const listRule = extractCssRuleBlock(DOCK_STYLES_CSS, `[data-paseo-subagent-dock] .sd-list`);
+  assert.equal(listRule.includes("scroll-behavior: smooth"), false, ".sd-list 不得使用 smooth 避免恢复 scrollTop 回弹");
+
+  const mobileMedia = extractMediaBlock(DOCK_STYLES_CSS, "@media (max-width: 430px)");
+  assert.ok(mobileMedia.length > 0, "必须包含 @media (max-width: 430px) 媒体查询");
+  const mobileBlockedCollapsedRule = extractCssRuleBlock(
+    mobileMedia,
+    `[data-paseo-subagent-dock] .sd-hud-blocked-text`,
+  );
+  assert.ok(
+    mobileBlockedCollapsedRule.includes("display: -webkit-box;"),
+    "<=430px 折叠态阻塞条必须保持 -webkit-box",
+  );
+  assert.ok(
+    mobileBlockedCollapsedRule.includes("-webkit-line-clamp: 2;"),
+    "<=430px 折叠态阻塞条必须保留 2 行截断",
+  );
+  assert.ok(
+    mobileBlockedCollapsedRule.includes("overflow: hidden;"),
+    "<=430px 折叠态阻塞条必须保持 overflow: hidden",
+  );
+  const mobileBlockedExpandedRule = extractCssRuleBlock(
+    mobileMedia,
+    `[data-paseo-subagent-dock] .sd-hud-blocked-text.is-expanded`,
+  );
+  assert.ok(
+    mobileBlockedExpandedRule.includes("-webkit-line-clamp: unset;"),
+    "<=430px 仅 .is-expanded 展开态解除 2 行截断",
+  );
+
+  assert.ok(DOCK_STYLES_CSS.includes(".sd-scroll-footer"));
+  assert.ok(DOCK_STYLES_CSS.includes(".sd-hud-tag-goal"));
+  assert.ok(DOCK_STYLES_CSS.includes(".sd-summarizing-tag"));
+
+  withDom((root, anchor) => {
+    const longBlocked = "等待用户正式批准 Gate 1 v0.4 基线（未提前翻为 Approved）；执行证据尚未产生，请确认是否放行后续阶段";
+    const children = [
+      makeSubagent("c1", { provider: "antigravity", model: "antigravity/gemini-4-hydrogen", status: "running" }),
+      makeSubagent("c2", { provider: "codex", model: "gpt-5.3", status: "running" }),
+      makeSubagent("c3", { provider: "claude", model: "claude/claude-sonnet-4", status: "idle" }),
+    ];
+
+    // 1) <=3 条不渲染底部滑动提示栏；校验状态胶囊右对齐顺序、精简模型名+完整 title、内联「· 摘要中」与阻塞条展开态记忆
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-a",
+      visible: true,
+      subagents: children,
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        mainAgentStatus: "running",
+        remoteState: {
+          agentId: "main-a",
+          summaryRunning: false,
+          autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+          summary: {
+            goal: "推进 session-dock 方案 A 落地",
+            progressCurrent: "已完成方案 A 样式调整",
+            blocked: longBlocked,
+            reviewFindings: [{ issue: "补齐单测", severity: "low", fixed: false }],
+            runner: "pi",
+            model: "grok",
+            updatedAt: "2026-11-29T08:53:00.000Z",
+          },
+          subagentSummaries: {
+            c1: { agentId: "c1", summary: null, summaryRunning: true },
+            c2: {
+              agentId: "c2",
+              summaryRunning: false,
+              summary: {
+                blocked: "未观察到明确阻塞；但 PRD 编辑尚未完成，工具仍在运行中",
+                reviewFindings: [],
+                runner: "pi",
+                model: "grok",
+                updatedAt: "2026-11-29T08:53:00.000Z",
+              },
+            },
+          },
+        },
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    assert.equal(root.querySelector(".sd-scroll-footer"), null, "<=3 条不得渲染底部滑动提示栏");
+
+    const rows3 = root.querySelectorAll(".sd-row");
+    assert.equal(rows3.length, 3);
+    // 微调 1：状态胶囊位于标题后（最右侧）
+    const topChildren = rows3[0]!.querySelector(".sd-row-top")!.children.map((c) => c.className);
+    assert.ok(topChildren[1] === "sd-title");
+    assert.ok(topChildren[topChildren.length - 1]!.startsWith("sd-status"));
+
+    // 微调 2：模型名省略 provider 前缀，但 title 保留完整 provider/model
+    const model0 = rows3[0]!.querySelector(".sd-model")!;
+    assert.equal(model0.textContent, "gemini-4-hydrogen");
+    assert.equal(model0.title, "antigravity/gemini-4-hydrogen");
+
+    // 摘要中内联进 .sd-meta，不占第 3 行
+    assert.equal(
+      rows3[0]!.querySelector(".sd-meta")?.querySelector(".sd-summarizing-tag")?.textContent,
+      "· 摘要中",
+    );
+    assert.equal(rows3[0]!.querySelector(".sd-row-summary"), null);
+
+    // 缓存旧摘要中的假阻塞在 Web 渲染层被过滤，不渲染假红字第 3 行
+    assert.equal(rows3[1]!.querySelector(".sd-row-summary"), null);
+
+    // 主阻塞条可点击展开/收起，且跨刷新保持展开态
+    const toggleBtn = root.querySelector(".sd-hud-blocked-toggle");
+    assert.ok(toggleBtn);
+    assert.equal(toggleBtn.textContent, "展开");
+    toggleBtn.click();
+    assert.equal(toggleBtn.textContent, "收起");
+    assert.ok(root.querySelector(".sd-hud-blocked-text")?.className.includes("is-expanded"));
+
+    // 2) >3 条（4 条）触发结构重绘：渲染底部滑动提示栏且保留主阻塞条展开态
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "main-a",
+      visible: true,
+      subagents: [...children, makeSubagent("c4", { provider: "codex", model: "codex/gpt-5", status: "idle" })],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: {
+        mainAgentStatus: "running",
+        remoteState: {
+          agentId: "main-a",
+          summaryRunning: false,
+          autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+          summary: {
+            goal: "推进 session-dock 方案 A 落地",
+            progressCurrent: "已完成方案 A 样式调整",
+            blocked: longBlocked,
+            reviewFindings: [],
+            runner: "pi",
+            model: "grok",
+            updatedAt: "2026-11-29T08:53:00.000Z",
+          },
+        },
+      },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    const scrollFooter = root.querySelector(".sd-scroll-footer");
+    assert.ok(scrollFooter, ">3 条必须渲染底部滑动提示栏");
+    assert.ok(scrollFooter.textContent?.includes("已展示前 3 条"));
+    assert.ok(scrollFooter.textContent?.includes("其余 1 条"));
+    assert.equal(root.querySelector(".sd-hud-blocked-toggle")?.textContent, "收起", "跨刷新应保持主阻塞条展开态");
+  });
+});
+
+// 原因：补充 CR P1-1 双窗格分屏防错挂单测（窗格 A 就绪、窗格 B toolbar 延迟挂载时，B 绝不挂到 A 或公共祖先，待 B 就绪后再挂到 B，且 isSubagentDockMounted 不误认断连节点）；业务背景：闭合 CR P1-1；影响范围：tests/client-hud-web.test.ts。
+test("CR P1-1: 分屏下窗格 A 就绪、窗格 B 延迟挂载时 B 绝不错挂到 A，待 B 就绪后精准挂到 B", () => {
+  const g = globalThis as Record<string, unknown>;
+  const origDoc = g.document;
+  const origWin = g.window;
+  try {
+    const docRoot = createTestEl("html");
+    const head = createTestEl("head");
+    const body = createTestEl("body");
+    const splitRoot = createTestEl("div");
+    body.appendChild(splitRoot);
+    docRoot.appendChild(head);
+    docRoot.appendChild(body);
+
+    const buildPaneShell = (withComposer: boolean) => {
+      const paneContainer = createTestEl("div");
+      const surface = createTestEl("div");
+      const messages = createTestEl("div");
+      const trackScroll = createTestEl("div");
+      trackScroll.setAttribute("data-testid", "composer-track-scroll");
+      const anchor = createTestEl("div");
+      trackScroll.appendChild(anchor);
+      messages.appendChild(trackScroll);
+      surface.appendChild(messages);
+
+      const composer = createTestEl("div");
+      const toolbar = createTestEl("div");
+      toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+      const textarea = createTestEl("textarea");
+      composer.appendChild(toolbar);
+      composer.appendChild(textarea);
+      if (withComposer) {
+        surface.appendChild(composer);
+      }
+
+      paneContainer.appendChild(surface);
+      return { paneContainer, surface, messages, anchor, composer };
+    };
+
+    const paneB = buildPaneShell(false);
+    const paneA = buildPaneShell(true);
+    // 故意把未就绪的 paneB 放在 paneA 之前，验证既不会通过 nextNonDockSibling 抓到 paneA，也不会通过全局 querySelector 抓到 paneA
+    splitRoot.appendChild(paneB.paneContainer);
+    splitRoot.appendChild(paneA.paneContainer);
+
+    g.document = {
+      head,
+      body,
+      documentElement: docRoot,
+      createElement: (tag: string) => createTestEl(tag),
+      getElementById: (id: string) => docRoot.querySelector(`#${id}`),
+      querySelector: (sel: string) => docRoot.querySelector(sel),
+      querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
+    };
+    g.window = {
+      history: { pushState: () => {} },
+      dispatchEvent: () => true,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+      getComputedStyle: () => ({}),
+    };
+
+    const baseOpts = {
+      platform: "web" as const,
+      visible: true,
+      archivingIds: new Set<string>(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    };
+
+    // 先挂载已就绪的窗格 A
+    syncSubagentDock({
+      ...baseOpts,
+      anchorEl: paneA.anchor,
+      parentAgentId: "parent-a",
+      subagents: [makeSubagent("child-a")],
+    });
+    assert.equal(isSubagentDockMounted("parent-a"), true);
+
+    // 窗格 B 尚未挂载 composer：findComposerDockSlot 必须返回 null，绝不错挂到 A 或 splitRoot
+    assert.equal(findComposerDockSlot(paneB.anchor, "parent-b"), null);
+    syncSubagentDock({
+      ...baseOpts,
+      anchorEl: paneB.anchor,
+      parentAgentId: "parent-b",
+      subagents: [makeSubagent("child-b")],
+    });
+    assert.equal(isSubagentDockMounted("parent-b"), false);
+    assert.equal(paneA.surface.querySelector('[data-paseo-subagent-dock="parent-b"]'), null);
+    assert.equal(
+      splitRoot.children.some((c) => c.getAttribute("data-paseo-subagent-dock") === "parent-b"),
+      false,
+    );
+
+    // 当窗格 B 的 composer 延迟出现后，B 精准挂载到 paneB.surface
+    paneB.surface.appendChild(paneB.composer);
+    const slotB = findComposerDockSlot(paneB.anchor, "parent-b");
+    assert.ok(slotB);
+    assert.equal(slotB.surface, paneB.surface);
+    assert.equal(slotB.next, paneB.composer);
+
+    syncSubagentDock({
+      ...baseOpts,
+      anchorEl: paneB.anchor,
+      parentAgentId: "parent-b",
+      subagents: [makeSubagent("child-b")],
+    });
+    assert.equal(isSubagentDockMounted("parent-b"), true);
+    assert.ok(paneB.surface.querySelector('[data-paseo-subagent-dock="parent-b"]'));
+    assert.equal(paneA.surface.querySelector('[data-paseo-subagent-dock="parent-b"]'), null);
+
+    // 断连或失去 composer 兄弟后，isSubagentDockMounted 必须返回 false
+    paneB.composer.remove();
+    assert.equal(isSubagentDockMounted("parent-b"), false);
+  } finally {
+    unmountSubagentDock("web");
+    g.document = origDoc;
+    g.window = origWin;
+  }
+});
+
+// 原因：补充 CR P1-2 单测，验证前 6 帧 rAF 重试不反复重建或关闭 2.5s MutationObserver，跨过第 6 帧后插入 toolbar 仍自动挂载，卸载后再插入无副作用；业务背景：闭合 CR P1-2；影响范围：tests/client-hud-web.test.ts。
+test("CR P1-2: 跨过第 6 帧后 2.5s MutationObserver 仍存活并自动挂载，卸载后再插入无副作用", () => {
+  const g = globalThis as Record<string, unknown>;
+  const origDoc = g.document;
+  const origWin = g.window;
+  const origMO = g.MutationObserver;
+  try {
+    const docRoot = createTestEl("html");
+    const head = createTestEl("head");
+    const body = createTestEl("body");
+    const surface = createTestEl("div");
+    const messages = createTestEl("div");
+    const anchor = createTestEl("div");
+    messages.appendChild(anchor);
+    surface.appendChild(messages);
+    body.appendChild(surface);
+    docRoot.appendChild(head);
+    docRoot.appendChild(body);
+
+    const queuedFrames: Array<() => void> = [];
+    const scheduledTimers = new Map<number, { fn: () => void; ms: number; cleared: boolean }>();
+    let nextTimerId = 1;
+    const observers: Array<{ callback: () => void; disconnected: boolean }> = [];
+
+    class FakeMutationObserver {
+      private entry: { callback: () => void; disconnected: boolean };
+      constructor(callback: () => void) {
+        this.entry = { callback, disconnected: false };
+        observers.push(this.entry);
+      }
+      observe() {}
+      disconnect() {
+        this.entry.disconnected = true;
+      }
+    }
+
+    g.MutationObserver = FakeMutationObserver;
+    g.document = {
+      head,
+      body,
+      documentElement: docRoot,
+      createElement: (tag: string) => createTestEl(tag),
+      getElementById: (id: string) => docRoot.querySelector(`#${id}`),
+      querySelector: (sel: string) => docRoot.querySelector(sel),
+      querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
+    };
+    g.window = {
+      history: { pushState: () => {} },
+      dispatchEvent: () => true,
+      requestAnimationFrame: (cb: () => void) => {
+        queuedFrames.push(cb);
+        return queuedFrames.length;
+      },
+      cancelAnimationFrame: () => {},
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = nextTimerId++;
+        scheduledTimers.set(id, { fn, ms, cleared: false });
+        return id;
+      },
+      clearTimeout: (id: number) => {
+        const rec = scheduledTimers.get(id);
+        if (rec) rec.cleared = true;
+      },
+      getComputedStyle: () => ({}),
+    };
+
+    const opts = {
+      platform: "web" as const,
+      anchorEl: anchor,
+      parentAgentId: "parent-late-mo",
+      visible: true,
+      subagents: [makeSubagent("c1")],
+      archivingIds: new Set<string>(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    };
+
+    syncSubagentDock(opts);
+    assert.equal(observers.length, 1, "仅创建单个 MutationObserver");
+    const deadlineTimer = Array.from(scheduledTimers.values()).find((t) => t.ms === 2500);
+    assert.ok(deadlineTimer && !deadlineTimer.cleared, "必须注册独立的 2.5s 截止定时器");
+
+    // 跑完全部 6 帧 rAF 重试
+    for (let frame = 0; frame < 6; frame += 1) {
+      const fn = queuedFrames.shift();
+      assert.ok(fn, `第 ${frame + 1} 帧应存在`);
+      fn();
+    }
+    assert.equal(queuedFrames.length, 0, "第 6 帧预算耗尽后不再继续排 rAF");
+    assert.equal(observers.length, 1, "前 6 帧重试不得反复重建 MutationObserver");
+    assert.equal(observers[0]!.disconnected, false, "第 6 帧耗尽后仍须保留 2.5s MutationObserver");
+    assert.equal(isSubagentDockMounted("parent-late-mo"), false);
+
+    // 跨过第 6 帧后（模拟 300ms）再插入 composer toolbar，触发 observer 回调自动挂载成功
+    const composer = createTestEl("div");
+    const toolbar = createTestEl("div");
+    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+    const textarea = createTestEl("textarea");
+    composer.appendChild(toolbar);
+    composer.appendChild(textarea);
+    surface.appendChild(composer);
+
+    observers[0]!.callback();
+    assert.equal(isSubagentDockMounted("parent-late-mo"), true, "跨过第 6 帧后插入控件仍须自动挂载");
+    assert.equal(observers[0]!.disconnected, true, "挂载成功后应断开 MutationObserver");
+    assert.equal(deadlineTimer.cleared, true, "挂载成功后应清理 2.5s 截止定时器");
+
+    // 场景 2：卸载后再插入 composer 无任何副作用
+    composer.remove();
+    unmountSubagentDock("web", "parent-late-mo");
+    syncSubagentDock({ ...opts, parentAgentId: "parent-unmounted" });
+    assert.equal(observers.length, 2);
+    unmountSubagentDock("web", "parent-unmounted");
+    assert.equal(observers[1]!.disconnected, true, "卸载后必须立即断开 MutationObserver");
+
+    surface.appendChild(composer);
+    observers[1]!.callback();
+    assert.equal(isSubagentDockMounted("parent-unmounted"), false, "卸载后 DOM 变更不得产生任何挂载副作用");
+
+    unmountSubagentDock("web");
+  } finally {
+    g.document = origDoc;
+    g.window = origWin;
+    g.MutationObserver = origMO;
+  }
+});
+
+// 原因：补充 CR P1-4 前端缓存展示路径、P1-6 前端 DOM 凭据零泄漏、P2-6 第 4+ 条 AI 复核 tooltip 同步更新、P2-10 阻塞条有界清理与 P2-11 快捷路径容器替换重绑 ResizeObserver 单测；业务背景：全量闭合 CR R1 剩余项；影响范围：tests/client-hud-web.test.ts。
+test("CR P1-4/P1-6/P2-6/P2-10/P2-11: 混合阻塞展示、DOM 凭据零泄漏、第 4+ 条复核 tooltip、有界阻塞记忆与快捷路径容器替换重绑 ResizeObserver", () => {
+  const g = globalThis as Record<string, unknown>;
+  const origRO = g.ResizeObserver;
+  const roInstances: Array<{ targets: unknown[]; callback: () => void; disconnected: boolean }> = [];
+  class FakeResizeObserver {
+    private entry: { targets: unknown[]; callback: () => void; disconnected: boolean };
+    constructor(callback: () => void) {
+      this.entry = { targets: [], callback, disconnected: false };
+      roInstances.push(this.entry);
+    }
+    observe(target: unknown) {
+      this.entry.targets.push(target);
+    }
+    disconnect() {
+      this.entry.disconnected = true;
+    }
+  }
+  g.ResizeObserver = FakeResizeObserver;
+
+  try {
+    withDom((root, anchor) => {
+      // P1-4 前端缓存展示路径 + P1-6 前端 DOM 文本/title 凭据零泄漏 + P2-6 第 4+ 条 AI 复核 tooltip
+      const secretShellItem: AgentTimelineItem = {
+        type: "tool_call",
+        callId: "sec-dom-1",
+        name: "shell",
+        status: "completed",
+        detail: {
+          type: "shell",
+          command:
+            'npm test -- --password="domSecA;domSecB" --token domTokSecret99 -p domPwd88 tests/auth.test.ts',
+        },
+        error: null,
+      };
+      const baseFindings = [
+        { issue: "复核项1", severity: "low" as const, fixed: false },
+        { issue: "复核项2", severity: "low" as const, fixed: false },
+        { issue: "复核项3", severity: "low" as const, fixed: false },
+        { issue: "第4条旧结论", severity: "medium" as const, fixed: false },
+      ];
+
+      const makeRemote = (fourthIssue: string): SessionHudRemoteState => ({
+        agentId: "main-polish",
+        summaryRunning: false,
+        autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+        summary: {
+          goal: "验证 CR R1 修复",
+          progressCurrent: "同步校验",
+          blocked: "暂无阻塞，但部署因权限不足失败，等待用户批准",
+          reviewFindings: [...baseFindings.slice(0, 3), { issue: fourthIssue, severity: "medium", fixed: false }],
+          runner: "pi",
+          model: "grok",
+          updatedAt: "2026-12-01T10:00:00.000Z",
+        },
+      });
+
+      const baseSyncOpts = {
+        platform: "web" as const,
+        anchorEl: anchor,
+        parentAgentId: "main-polish",
+        visible: true,
+        subagents: [makeSubagent("c1")],
+        archivingIds: new Set<string>(),
+        theme: TEST_THEME,
+        hud: {
+          mainAgentStatus: "running" as const,
+          timelineItems: [secretShellItem],
+          remoteState: makeRemote("第4条旧结论"),
+        },
+        onToggleCollapse: () => {},
+        onSelectSubagent: () => {},
+        onArchiveSubagent: async () => {},
+      };
+
+      syncSubagentDock(baseSyncOpts);
+
+      // P1-4 前端阻塞条展示真实阻塞
+      const blockedText = root.querySelector(".sd-hud-blocked-text")?.textContent ?? "";
+      assert.ok(blockedText.includes("部署因权限不足失败，等待用户批准"));
+
+      // P1-6 前端 DOM 文本与 title 绝不含任何合成凭据片段
+      const hudLine = root.querySelector(".sd-hud-line");
+      assert.ok(hudLine);
+      const hudLineText = `${hudLine.textContent ?? ""} ${hudLine.title ?? ""}`;
+      for (const secretFrag of ["domSecA", "domSecB", "domTokSecret99", "domPwd88"]) {
+        assert.equal(hudLineText.includes(secretFrag), false, `前端 DOM 不得泄漏 ${secretFrag}`);
+      }
+
+      // P2-6 仅第 4 条复核结论变化时，tooltip 同步刷新为新结论
+      const findingsBefore = root.querySelector(".sd-hud-findings");
+      assert.ok(findingsBefore?.title?.includes("第4条旧结论"));
+
+      syncSubagentDock({
+        ...baseSyncOpts,
+        hud: {
+          ...baseSyncOpts.hud,
+          remoteState: makeRemote("第4条已更新结论"),
+        },
+      });
+      const findingsAfter = root.querySelector(".sd-hud-findings");
+      assert.ok(findingsAfter?.title?.includes("第4条已更新结论"), "仅第 4 条复核变化时 title 必须同步更新");
+      assert.equal(findingsAfter?.title?.includes("第4条旧结论"), false);
+
+      // P2-11 数据完全相同（命中快捷路径）但宿主替换 composer 容器节点时，先解除旧 ResizeObserver 再重绑新目标
+      const cardBeforeSwap = root.querySelector(".sd-card");
+      const roBeforeSwap = roInstances[roInstances.length - 1]!;
+      assert.equal(roBeforeSwap.disconnected, false);
+
+      const surface = anchor.parentElement!.parentElement!.parentElement!;
+      const oldComposer = surface.children[surface.children.length - 1]!;
+      oldComposer.remove();
+
+      const newComposer = createTestEl("div");
+      const newTextarea = createTestEl("textarea");
+      const newToolbar = createTestEl("div");
+      newToolbar.setAttribute("data-testid", "agent-controls-toolbar");
+      newComposer.appendChild(newTextarea);
+      newComposer.appendChild(newToolbar);
+      surface.appendChild(newComposer);
+
+      syncSubagentDock({
+        ...baseSyncOpts,
+        hud: {
+          ...baseSyncOpts.hud,
+          remoteState: makeRemote("第4条已更新结论"),
+        },
+      });
+      assert.equal(root.querySelector(".sd-card"), cardBeforeSwap, "数据未变时应走快捷路径复用 .sd-card");
+      assert.equal(roBeforeSwap.disconnected, true, "composer 节点替换后必须先断开旧 ResizeObserver");
+      const roAfterSwap = roInstances[roInstances.length - 1]!;
+      assert.notEqual(roAfterSwap, roBeforeSwap);
+      assert.equal(roAfterSwap.disconnected, false);
+      assert.ok(roAfterSwap.targets.includes(surface), "新 ResizeObserver 必须观察 surface");
+
+      // P2-10 阻塞条展开/收起清理与 purgeSessionState 销毁清理及 64 上限 LRU 淘汰（先卸载上一主会话避免分屏隔离保护拦截不同 parentAgentId 复用同一 surface）
+      unmountSubagentDock("web", "main-polish");
+      const longBlocked = "等待用户正式批准 Gate 1 v0.4 基线（未提前翻为 Approved），请确认是否继续部署验证流程";
+      const makeBlockedOpts = (pid: string) => ({
+        ...baseSyncOpts,
+        parentAgentId: pid,
+        hud: {
+          mainAgentStatus: "running" as const,
+          remoteState: {
+            ...makeRemote("第4条已更新结论"),
+            agentId: pid,
+            summary: {
+              goal: "测试阻塞记忆",
+              blocked: longBlocked,
+              reviewFindings: [],
+              runner: "pi" as const,
+              model: "grok",
+              updatedAt: "2026-12-01T10:00:00.000Z",
+            },
+          },
+        },
+      });
+
+      syncSubagentDock(makeBlockedOpts("p-mem"));
+      const toggle1 = root.querySelector(".sd-hud-blocked-toggle")!;
+      assert.equal(toggle1.textContent, "展开");
+      toggle1.click();
+      assert.equal(toggle1.textContent, "收起");
+
+      // 普通折叠卸载保留同会话记忆
+      unmountSubagentDock("web", "p-mem");
+      syncSubagentDock(makeBlockedOpts("p-mem"));
+      assert.equal(root.querySelector(".sd-hud-blocked-toggle")?.textContent, "收起");
+
+      // 彻底移除/归档会话（purgeSessionState=true）清理展开记忆
+      unmountSubagentDock("web", "p-mem", { purgeSessionState: true });
+      syncSubagentDock(makeBlockedOpts("p-mem"));
+      assert.equal(root.querySelector(".sd-hud-blocked-toggle")?.textContent, "展开");
+
+      // 连续展开 66 个不同主会话后触发 64 上限 LRU 淘汰（最早的 p-lru-0 被淘汰，最新的 p-lru-65 保留）
+      unmountSubagentDock("web");
+      for (let i = 0; i < 66; i += 1) {
+        const pid = `p-lru-${i}`;
+        syncSubagentDock(makeBlockedOpts(pid));
+        root.querySelector(".sd-hud-blocked-toggle")!.click();
+        unmountSubagentDock("web", pid);
+      }
+      syncSubagentDock(makeBlockedOpts("p-lru-0"));
+      assert.equal(root.querySelector(".sd-hud-blocked-toggle")?.textContent, "展开", "超过 64 上限后最早会话应被 LRU 淘汰");
+      unmountSubagentDock("web", "p-lru-0");
+
+      syncSubagentDock(makeBlockedOpts("p-lru-65"));
+      assert.equal(root.querySelector(".sd-hud-blocked-toggle")?.textContent, "收起", "最新会话应保留在 64 上限缓存中");
+      unmountSubagentDock("web");
+    });
+  } finally {
+    g.ResizeObserver = origRO;
+  }
+});
+
+// A 已就绪但保持折叠时，B 的缺失或断连锚点都无法证明窗格归属。
+test("CR R2 P1-1: 缺失或断连锚点不会错挂到已就绪但收起的另一窗格", () => {
+  withDom((root, anchorA) => {
+    const messages = createTestEl("div");
+    const anchorB = createTestEl("span");
+    messages.appendChild(anchorB);
+    const opts = {
+      platform: "web" as const,
+      parentAgentId: "parent-b",
+      visible: true,
+      subagents: [makeSubagent("child-b")],
+      archivingIds: new Set<string>(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    };
+    assert.ok(findComposerDockSlot(anchorA, "parent-a"));
+    for (const anchorEl of [null, undefined, anchorB]) {
+      syncSubagentDock({ ...opts, anchorEl });
+      assert.equal(isSubagentDockMounted("parent-b"), false);
+      assert.equal(root.querySelector(".sd-card"), null);
+    }
+
+    // 真实卡片旁仍有控件时，已断连的归属锚点也必须使 mounted 立即失效。
+    syncSubagentDock({ ...opts, parentAgentId: "parent-a", anchorEl: anchorA });
+    assert.equal(isSubagentDockMounted("parent-a"), true);
+    anchorA.remove();
+    assert.equal(isSubagentDockMounted("parent-a"), false);
+  });
+});
+
+// 同一 Composer 的隐藏辅助输入可能与主输入共存，面板身份应以控件组为准。
+test("CR R2 P2: 同一 composer 含两个输入时仍挂载到已连接锚点", () => {
+  withDom((root, anchor) => {
+    const slot = findComposerDockSlot(anchor, "parent-a")!;
+    const composer = root.querySelector("textarea")!.parentElement!;
+    const mirror = createTestEl("textarea");
+    mirror.setAttribute("hidden", "");
+    composer.appendChild(mirror);
+    assert.equal(findComposerDockSlot(anchor, "parent-a")?.surface, slot.surface);
+    assert.equal(findComposerDockSlot(anchor, "parent-a")?.next, composer);
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "parent-a",
+      visible: true,
+      subagents: [makeSubagent("child-a")],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+    assert.equal(isSubagentDockMounted("parent-a"), true);
+    assert.ok(composer.previousElementSibling?.querySelector(".sd-card"));
+  });
+});
+
+// 用真实失败 HUD 投影验证长凭据的任何首段都不会进入正文或悬停提示。
+test("CR R2 P1-6: 失败 HUD 的 DOM 正文与 title 均隐藏长凭据", () => {
+  withDom((root, anchor) => {
+    const failure: AgentTimelineItem = {
+      type: "tool_call",
+      callId: "failed-secret-dom",
+      name: "shell",
+      status: "failed",
+      error: null,
+      detail: {
+        type: "shell",
+        command: 'npm test -- --token="SyntheticCommand;PrivateValue"',
+        output: `password="SyntheticDomStart;${"SyntheticDomTail".repeat(180)}"`,
+        exitCode: 1,
+      },
+    };
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "failed-secret-parent",
+      visible: true,
+      subagents: [],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: { mainAgentStatus: "running", timelineItems: [failure] },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+    const line = root.querySelector(".sd-hud-line");
+    const expected = '✓✗ npm test 失败 password="[REDACTED]"';
+    assert.equal(line?.textContent, expected);
+    assert.equal(line?.title, expected);
+  });
+});
+
+// CR 定向复核 P1-6：失败输出里的残缺短选项凭据必须在 HUD 正文和悬停提示中同时遮盖。
+test("CR 定向复核 P1-6: 失败 HUD 正文和 title 遮盖缺右引号的 -p 长凭据", () => {
+  withDom((root, anchor) => {
+    const failure: AgentTimelineItem = {
+      type: "tool_call",
+      callId: "failed-short-secret-dom",
+      name: "shell",
+      status: "failed",
+      error: null,
+      detail: {
+        type: "shell",
+        command: "npm test",
+        output: `-p "SyntheticDomStart;${"SyntheticDomTail".repeat(180)}`,
+        exitCode: 1,
+      },
+    };
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: anchor,
+      parentAgentId: "failed-short-secret-parent",
+      visible: true,
+      subagents: [],
+      archivingIds: new Set(),
+      theme: TEST_THEME,
+      hud: { mainAgentStatus: "running", timelineItems: [failure] },
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+    const line = root.querySelector(".sd-hud-line");
+    const expected = '✓✗ npm test 失败 -p "[REDACTED]"';
+    assert.equal(line?.textContent, expected);
+    assert.equal(line?.title, expected);
+  });
+});
+
+// 第 65 条写入发生前回访第一条，验证被淘汰的是访问最早的第二条。
+test("CR R2 P2-10: 访问已展开会话会刷新 64 项阻塞状态 LRU", () => {
+  withDom((root, anchor) => {
+    const show = (i: number) => {
+      const parentAgentId = `access-lru-${i}`;
+      const remoteState = makeRemoteState();
+      syncSubagentDock({
+        platform: "web",
+        anchorEl: anchor,
+        parentAgentId,
+        visible: true,
+        subagents: [],
+        archivingIds: new Set(),
+        theme: TEST_THEME,
+        hud: {
+          remoteState: {
+            ...remoteState,
+            agentId: parentAgentId,
+            summary: {
+              ...remoteState.summary!,
+              blocked: "部署因权限不足失败，等待负责人审批后继续验证正式环境的完整发布流程",
+            },
+          },
+        },
+        onToggleCollapse: () => {},
+        onSelectSubagent: () => {},
+        onArchiveSubagent: async () => {},
+      });
+      const button = root.querySelector(".sd-hud-blocked-toggle");
+      assert.ok(button);
+      return button;
+    };
+    for (let i = 1; i <= 64; i += 1) {
+      show(i).click();
+      unmountSubagentDock("web", `access-lru-${i}`);
+    }
+    assert.equal(show(1).textContent, "收起");
+    unmountSubagentDock("web", "access-lru-1");
+    show(65).click();
+    unmountSubagentDock("web", "access-lru-65");
+    assert.equal(show(1).textContent, "收起");
+    unmountSubagentDock("web", "access-lru-1");
+    assert.equal(show(2).textContent, "展开");
   });
 });

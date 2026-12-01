@@ -981,11 +981,8 @@ test("web dock mounts per parentAgentId and unmounts independently for Atrium mu
     assert.equal(slotWithoutStyle.surface, paneA.surface);
     assert.equal(slotWithoutStyle.next, paneA.composer);
 
-    // 验证非 DOM anchorEl 回退路径同样返回 ComposerDock 与 M。
-    const fallbackSlot = findComposerDockSlot(null);
-    assert.ok(fallbackSlot);
-    assert.equal(fallbackSlot.surface, paneA.surface);
-    assert.equal(fallbackSlot.next, paneA.composer);
+    // 没有 DOM 锚点就无法证明两个 Pane 中哪个拥有当前会话。
+    assert.equal(findComposerDockSlot(null), null);
     win.getComputedStyle = prevGetComputedStyle;
 
     // 2. 预置旧版热重载残留的 <style> 与错插在 TabHeader 与 ComposerDock 之间的历史残留节点。

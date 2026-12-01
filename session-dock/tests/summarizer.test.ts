@@ -598,7 +598,83 @@ test("CR P1-04 & P1-07: 摘要输入脱敏含空格引号凭据、清洗 DTO 反
   assert.equal(grokDto.goal, "修复 session-dock P1 问题");
   assert.equal(grokDto.progressDone, "完成 7 项源码修复");
   assert.equal(grokDto.progressCurrent, "补充回归测试与真机验证");
-  assert.equal(grokDto.blocked, "无阻塞");
+  // 原因：模块 3 假阻塞清洗要求“无/无阻塞”类否定句在服务端归一为 undefined，不产生假红字阻塞；业务背景：消除假阻塞误报；影响范围：parseAndSanitizeSummaryOutput。
+  assert.equal(piDto.blocked, undefined);
+  assert.equal(grokDto.blocked, undefined);
+});
+
+// 原因：补充模块 3 服务端摘要解析单测，验证 blocked 为 null 或“未观察到明确阻塞”时被清洗，真实阻塞文案原样保留；业务背景：前后端统一假阻塞清洗；影响范围：tests/summarizer.test.ts。
+test("模块3：summarizer 支持 blocked=null、过滤假阻塞否定句并保留真实阻塞", async () => {
+  const settings = sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "pi" });
+  const payloads = [
+    JSON.stringify({
+      goal: "推进 Gate 1",
+      progress_current: "编辑 PRD",
+      blocked: "未观察到明确阻塞；但 PRD 编辑尚未完成，工具仍在运行中",
+      review_findings: [],
+    }),
+    JSON.stringify({
+      goal: "推进 Gate 1",
+      progress_current: "等待签字",
+      blocked: null,
+      review_findings: [],
+    }),
+    JSON.stringify({
+      goal: "推进 Gate 1",
+      progress_current: "等待签字",
+      blocked: "等待用户正式批准 Gate 1 v0.4 基线",
+      review_findings: [],
+    }),
+    JSON.stringify({
+      goal: "推进部署",
+      progress_current: "部署受阻",
+      blocked: "暂无阻塞，但部署因权限不足失败，等待用户批准",
+      review_findings: [],
+    }),
+    JSON.stringify({
+      goal: "推进 PRD",
+      progress_current: "编辑中",
+      blocked: "未观察到明确阻塞；但 PRD 编辑尚未完成，正在对 docs/prd.md 执行 edit_file，尚未返回完成结果",
+      review_findings: [],
+    }),
+  ];
+  let idx = 0;
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => settings,
+    now: () => 1_796_000_000_000,
+    timeoutMs: 5_000,
+    spawnRunner: () => {
+      const handle = createMockChildProcess();
+      const body = payloads[idx++]!;
+      queueMicrotask(() => handle.emitSuccess(body));
+      return handle.child;
+    },
+  });
+
+  const { paseo } = createSummaryMockPaseo([
+    {
+      turnId: "turn-1",
+      timestamp: "2026-11-29T08:00:01.000Z",
+      item: { type: "assistant_message", text: "正在整理 Gate 1 文档" },
+    },
+  ]);
+
+  const dtoFalseBlocked = await summarizer.runOnce(paseo, "main-block-1");
+  assert.equal(dtoFalseBlocked?.blocked, undefined);
+
+  const dtoNullBlocked = await summarizer.runOnce(paseo, "main-block-2");
+  assert.equal(dtoNullBlocked?.blocked, undefined);
+
+  const dtoRealBlocked = await summarizer.runOnce(paseo, "main-block-3");
+  assert.equal(dtoRealBlocked?.blocked, "等待用户正式批准 Gate 1 v0.4 基线");
+
+  // 原因：覆盖 CR P1-4 摘要解析路径：否定前缀后半句含真实阻塞时保留真实阻塞，纯工具运行中过程描述仍清洗为 undefined；业务背景：闭合 CR P1-4；影响范围：tests/summarizer.test.ts。
+  const dtoMixedRealBlocked = await summarizer.runOnce(paseo, "main-block-4");
+  assert.equal(dtoMixedRealBlocked?.blocked, "部署因权限不足失败，等待用户批准");
+
+  const dtoRunningExcuse = await summarizer.runOnce(paseo, "main-block-5");
+  assert.equal(dtoRunningExcuse?.blocked, undefined);
 });
 
 test("CR P1-05: 单长回合工具进展跨多周期自动推进水位，且运行中手动刷新在零增量下放锁重跑 2 次", async () => {

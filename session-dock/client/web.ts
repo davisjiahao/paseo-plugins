@@ -3,6 +3,7 @@ import type { PluginPaseoApi } from "@getpaseo/plugin/client";
 import {
   buildActiveTurnEvaluationEntries,
   evaluateSessionHud,
+  normalizeBlockedText,
   sanitizeHudLine,
   type HudTimelineInputItem,
   type SessionHudEvaluation,
@@ -12,6 +13,7 @@ import { aggregateDockAlertState } from "./ui-state";
 import type { SessionHudRemoteState } from "../shared/rpc";
 import {
   canArchiveSubagent,
+  formatCompactModelName,
   formatContextTokens,
   formatProviderModel,
   formatSubagentStatusWithElapsed,
@@ -32,6 +34,7 @@ interface DomStyleMap {
   paddingLeft?: string;
   paddingRight?: string;
   maxWidth?: string;
+  maxHeight?: string;
   order?: string;
   // 用于读取行内 flexDirection（如 React Native Web 编译出的横排胶囊容器）。
   flexDirection?: string;
@@ -42,6 +45,7 @@ interface DomRect {
   readonly left: number;
   readonly right: number;
   readonly width: number;
+  readonly height?: number;
 }
 
 interface DomEvent {
@@ -60,6 +64,10 @@ interface DomElement {
   disabled?: boolean;
   title?: string;
   type?: string;
+  scrollTop?: number;
+  readonly scrollHeight?: number;
+  readonly clientHeight?: number;
+  readonly offsetHeight?: number;
   readonly style: DomStyleMap;
   readonly dataset: DomDataset;
   readonly parentElement: DomElement | null;
@@ -82,6 +90,8 @@ interface DomElement {
 
 interface DomDocument {
   readonly head: DomElement | null;
+  readonly body?: DomElement | null;
+  readonly documentElement?: DomElement | null;
   createElement(tagName: string): DomElement;
   getElementById(id: string): DomElement | null;
   querySelector(selector: string): DomElement | null;
@@ -97,6 +107,8 @@ interface DomWindow {
   dispatchEvent(event: DomEvent): boolean;
   requestAnimationFrame?(callback: () => void): number;
   cancelAnimationFrame?(id: number): void;
+  setTimeout?(callback: () => void, ms: number): unknown;
+  clearTimeout?(id: unknown): void;
   getComputedStyle?(el: DomElement): {
     readonly flexGrow?: string;
     readonly overflow?: string;
@@ -122,9 +134,15 @@ interface DomResizeObserver {
   disconnect(): void;
 }
 
+interface DomMutationObserver {
+  observe(target: DomElement, options?: { childList?: boolean; subtree?: boolean }): void;
+  disconnect(): void;
+}
+
 declare const document: DomDocument | undefined;
 declare const window: DomWindow | undefined;
 declare const ResizeObserver: { new (callback: () => void): DomResizeObserver } | undefined;
+declare const MutationObserver: { new (callback: () => void): DomMutationObserver } | undefined;
 declare const btoa: ((input: string) => string) | undefined;
 declare const TextEncoder: { new (): { encode(input: string): Uint8Array } } | undefined;
 declare const PopStateEvent: { new (type: string, init?: { state?: unknown }): DomEvent } | undefined;
@@ -136,10 +154,70 @@ export type TimerHandle = ReturnType<typeof setInterval>;
 const STYLE_ELEMENT_ID = "paseo-subagent-dock-styles";
 const LEGACY_DOCK_ID = "paseo-subagent-dock";
 const WORKSPACE_PATH_SAFE_PATTERN = /^[A-Za-z0-9._~-]+$/;
+// 原因：定义槽位查找最大退避帧数、短时 MutationObserver 超时上限及子列表前 3 条完整可见默认回退高度；业务背景：模块 1.1 槽位重试边界与模块 4 3 条可视滑动；影响范围：syncSubagentDock。
+const MAX_SLOT_RETRY_FRAMES = 6;
+const SLOT_OBSERVER_TIMEOUT_MS = 2500;
+const VISIBLE_SUBAGENT_ROWS = 3;
+const DEFAULT_THREE_ROW_MAX_HEIGHT_PX = 204;
+const BLOCKED_EXPAND_THRESHOLD_CHARS = 28;
+// 原因：限制阻塞条展开记忆 Map 的最大容量，避免多会话长跑无限累积；业务背景：闭合 CR P2-10；影响范围：blockedExpandedByParent。
+const MAX_BLOCKED_EXPANDED_ENTRIES = 64;
 
-// 按 parentAgentId 隔离帧级重试与尺寸监听句柄，避免 Atrium 多面板同时挂载时互相取消。
+interface MountedRowNodes {
+  readonly rowEl: DomElement;
+  readonly dotEl: DomElement;
+  readonly statusEl: DomElement;
+  readonly tokenItemEls: readonly DomElement[];
+}
+
+interface MountedCardCache {
+  structureKey: string;
+  readonly cardEl: DomElement;
+  readonly mainMetricsEl: DomElement | null;
+  readonly mainElapsedEl: DomElement | null;
+  readonly mainTokensEl: DomElement | null;
+  readonly listEl: DomElement | null;
+  readonly rowsById: Map<string, MountedRowNodes>;
+  // 原因：分别缓存当前已绑定 ResizeObserver 的 surface、composer 容器与内部卡片节点身份，快捷路径容器替换时及时重绑观察器；业务背景：闭合 CR P2-11；影响范围：syncSubagentDock。
+  observedSurface: DomElement | null;
+  observedComposer: DomElement | null;
+  observedComposerCard: DomElement | null;
+  latestOptions: SyncSubagentDockOptions;
+}
+
+// 按 parentAgentId 隔离帧级重试、重试退避定时、独立 2.5s DOM 监听及其超时定时、尺寸监听、已挂载卡片缓存与有界阻塞条展开态，避免 Atrium 多面板互相干扰。
 const pendingMountFrames = new Map<string, number>();
+const pendingRetryTimers = new Map<string, unknown>();
+const pendingSlotObservers = new Map<string, DomMutationObserver>();
+const pendingSlotObserverTimers = new Map<string, unknown>();
+const latestRetryOptionsByParent = new Map<string, SyncSubagentDockOptions>();
 const dockResizeObservers = new Map<string, DomResizeObserver>();
+const mountedCardsByParent = new Map<string, MountedCardCache>();
+const blockedExpandedByParent = new Map<string, boolean>();
+
+// 刷新命中会话的访问顺序，容量超限时优先淘汰最久未访问的展开状态。
+function getBlockedExpandedState(parentAgentId: string): boolean {
+  if (!blockedExpandedByParent.get(parentAgentId)) return false;
+  blockedExpandedByParent.delete(parentAgentId);
+  blockedExpandedByParent.set(parentAgentId, true);
+  return true;
+}
+
+// 原因：有界维护阻塞条展开态（收起即删除条目、展开按 LRU 最多保留 64 项），防止长跑会话累积泄漏；业务背景：闭合 CR P2-10；影响范围：blockedExpandedByParent。
+function setBlockedExpandedState(parentAgentId: string, expanded: boolean): void {
+  if (!parentAgentId) return;
+  if (!expanded) {
+    blockedExpandedByParent.delete(parentAgentId);
+    return;
+  }
+  blockedExpandedByParent.delete(parentAgentId);
+  blockedExpandedByParent.set(parentAgentId, true);
+  while (blockedExpandedByParent.size > MAX_BLOCKED_EXPANDED_ENTRIES) {
+    const oldestKey = blockedExpandedByParent.keys().next().value;
+    if (oldestKey === undefined) break;
+    blockedExpandedByParent.delete(oldestKey);
+  }
+}
 
 // 原因：导出平台 DOM 能力判定函数，供 index.client.tsx 与 timeline-cards.tsx 复用同一 Web/原生分流边界；业务背景：移动端 P0 修复；影响范围：ComposerPill、Dock 与卡片导航。
 export function isWebEnvironment(platform: "ios" | "android" | "web"): boolean {
@@ -425,9 +503,9 @@ export const DOCK_STYLES_CSS = `
     [${DOCK_HOST_ATTR}] .sd-hud-section {
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 6px;
       padding: 8px 12px;
-      border-bottom: 1px solid color-mix(in srgb, var(--sd-border) 55%, transparent);
+      border-bottom: 1px solid color-mix(in srgb, var(--sd-border) 70%, transparent);
       font-size: 11.5px;
       line-height: 1.4;
       color: var(--sd-fg);
@@ -435,41 +513,151 @@ export const DOCK_STYLES_CSS = `
     [${DOCK_HOST_ATTR}] .sd-hud-section:last-child {
       border-bottom: none;
     }
+    /* 原因：方案 A 主摘要区采用目标/进度/AI 复核轻标签芯片与柔和淡红 2 行可展开阻塞条，全部使用 --sd-* 变量与 color-mix 兼容亮/暗双主题；业务背景：模块 4 视觉层级改造；影响范围：.sd-hud-section。 */
+    [${DOCK_HOST_ATTR}] .sd-hud-kv-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      flex-shrink: 0;
+      line-height: 1.35;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-tag-goal {
+      background: var(--sd-surface2);
+      color: var(--sd-fg);
+      border: 1px solid color-mix(in srgb, var(--sd-border) 85%, transparent);
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-tag-progress {
+      background: color-mix(in srgb, var(--sd-accent) 11%, var(--sd-surface1));
+      color: var(--sd-accent);
+      border: 1px solid color-mix(in srgb, var(--sd-accent) 26%, transparent);
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-tag-review {
+      background: color-mix(in srgb, var(--sd-warning) 12%, var(--sd-surface1));
+      color: var(--sd-warning);
+      border: 1px solid color-mix(in srgb, var(--sd-warning) 28%, transparent);
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--sd-fg);
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-text-muted {
+      color: var(--sd-fg-muted);
+    }
     [${DOCK_HOST_ATTR}] .sd-hud-line,
-    [${DOCK_HOST_ATTR}] .sd-hud-findings,
     [${DOCK_HOST_ATTR}] .sd-hud-degraded {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
       color: var(--sd-fg-muted);
     }
-    [${DOCK_HOST_ATTR}] .sd-hud-blocked {
-      color: var(--sd-danger);
-      font-weight: 500;
+    [${DOCK_HOST_ATTR}] .sd-hud-findings {
+      flex: 0 1 320px;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      color: var(--sd-fg-muted);
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-blocked {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      background: color-mix(in srgb, var(--sd-danger) 8%, var(--sd-surface1));
+      border-left: 2.5px solid var(--sd-danger);
+      border-radius: 0 6px 6px 0;
+      font-size: 11.5px;
+      line-height: 1.42;
+      color: var(--sd-danger);
+      font-weight: 500;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-blocked-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-blocked-text.is-expanded {
+      display: block;
+      -webkit-line-clamp: unset;
+      overflow: visible;
+      white-space: normal;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-blocked-toggle {
+      appearance: none;
+      -webkit-appearance: none;
+      flex-shrink: 0;
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--sd-danger);
+      background: color-mix(in srgb, var(--sd-surface0) 82%, transparent);
+      border: 1px solid color-mix(in srgb, var(--sd-danger) 30%, var(--sd-border));
+      border-radius: 4px;
+      padding: 1px 6px;
+      line-height: 1.4;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    [${DOCK_HOST_ATTR}] .sd-hud-blocked-toggle:hover {
+      background: color-mix(in srgb, var(--sd-danger) 12%, var(--sd-surface0));
     }
     [${DOCK_HOST_ATTR}] .sd-hud-error {
       color: var(--sd-warning);
       font-size: 11px;
     }
+    /* 原因：子 Agent 列表支持超过 3 条时垂直即时滚动（不设 smooth 避免结构刷新恢复 scrollTop 时出现动画回弹），.sd-row 显式设置 flex-shrink: 0 彻底消除 Flex 压缩导致的行间重叠；业务背景：模块 4 方案 A 与闭合 CR P2-7；影响范围：.sd-list 与 .sd-row。 */
     [${DOCK_HOST_ATTR}] .sd-list {
-      max-height: 192px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
     }
+    [${DOCK_HOST_ATTR}] .sd-list::-webkit-scrollbar {
+      width: 6px;
+    }
+    [${DOCK_HOST_ATTR}] .sd-list::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    [${DOCK_HOST_ATTR}] .sd-list::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--sd-fg-muted) 28%, transparent);
+      border-radius: 999px;
+    }
     [${DOCK_HOST_ATTR}] .sd-row {
+      flex-shrink: 0;
       display: flex;
       align-items: center;
       gap: 10px;
-      min-height: 40px;
+      min-height: 52px;
       padding: 8px 12px;
       box-sizing: border-box;
       cursor: pointer;
-      border-bottom: 1px solid color-mix(in srgb, var(--sd-border) 50%, transparent);
+      border-bottom: 1px solid color-mix(in srgb, var(--sd-border) 60%, transparent);
       transition: background-color 120ms ease;
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-attention {
+      background: color-mix(in srgb, var(--sd-warning) 7%, var(--sd-surface1));
+    }
+    [${DOCK_HOST_ATTR}] .sd-row-error {
+      background: color-mix(in srgb, var(--sd-danger) 6%, var(--sd-surface1));
     }
     [${DOCK_HOST_ATTR}] .sd-row:last-child {
       border-bottom: none;
@@ -515,6 +703,7 @@ export const DOCK_STYLES_CSS = `
     }
     [${DOCK_HOST_ATTR}] .sd-status {
       flex: 0 0 auto;
+      margin-left: auto;
       padding: 2px 7px;
       border-radius: 999px;
       font-size: 11px;
@@ -577,6 +766,28 @@ export const DOCK_STYLES_CSS = `
       font-weight: 500;
       line-height: 1.4;
       white-space: nowrap;
+    }
+    /* 原因：在 .sd-meta 行内展示轻量「· 摘要中」灰标，替代原独立第 3 行占位；业务背景：模块 4 收敛摘要生成中占位；影响范围：.sd-meta。 */
+    [${DOCK_HOST_ATTR}] .sd-summarizing-tag {
+      flex: 0 0 auto;
+      color: var(--sd-fg-muted);
+      opacity: 0.78;
+      font-size: 10.5px;
+      white-space: nowrap;
+    }
+    /* 原因：为超过 3 条子 Agent 时卡片底部的滚动提示栏提供 --sd-* 双主题自适应样式；业务背景：模块 4 3 条可视滑动；影响范围：.sd-scroll-footer。 */
+    [${DOCK_HOST_ATTR}] .sd-scroll-footer {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 22px;
+      padding: 2px 10px;
+      background: color-mix(in srgb, var(--sd-surface2) 72%, var(--sd-surface1));
+      border-top: 1px solid color-mix(in srgb, var(--sd-border) 65%, transparent);
+      font-size: 10.5px;
+      color: var(--sd-fg-muted);
+      user-select: none;
     }
     [${DOCK_HOST_ATTR}] .sd-tokens {
       display: inline-flex;
@@ -761,7 +972,8 @@ export const DOCK_STYLES_CSS = `
       [${DOCK_HOST_ATTR}] .sd-row-steer-btn,
       [${DOCK_HOST_ATTR}] .sd-refresh-btn,
       [${DOCK_HOST_ATTR}] .sd-collapse-btn,
-      [${DOCK_HOST_ATTR}] .sd-archive-btn {
+      [${DOCK_HOST_ATTR}] .sd-archive-btn,
+      [${DOCK_HOST_ATTR}] .sd-hud-blocked-toggle {
         display: inline-flex;
         align-items: center;
         justify-content: center;
@@ -771,6 +983,11 @@ export const DOCK_STYLES_CSS = `
         font-size: 12px;
         box-sizing: border-box;
       }
+      [${DOCK_HOST_ATTR}] .sd-hud-kv-row {
+        flex-wrap: wrap;
+        align-items: flex-start;
+      }
+      [${DOCK_HOST_ATTR}] .sd-hud-text,
       [${DOCK_HOST_ATTR}] .sd-hud-line,
       [${DOCK_HOST_ATTR}] .sd-hud-findings,
       [${DOCK_HOST_ATTR}] .sd-hud-degraded,
@@ -781,6 +998,24 @@ export const DOCK_STYLES_CSS = `
         text-overflow: clip;
         overflow-wrap: anywhere;
         word-break: break-word;
+      }
+      [${DOCK_HOST_ATTR}] .sd-hud-findings {
+        flex: 1 1 100%;
+      }
+      /* 原因：移动端 <=430px 阻塞条折叠态保留 2 行截断，仅 .is-expanded 展开态解除截断显示全文；业务背景：闭合 QA R1 5B 失败与 CR P2-8；影响范围：@media (max-width: 430px) .sd-hud-blocked-text。 */
+      [${DOCK_HOST_ATTR}] .sd-hud-blocked-text {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        overflow: hidden;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      [${DOCK_HOST_ATTR}] .sd-hud-blocked-text.is-expanded {
+        display: block;
+        -webkit-line-clamp: unset;
+        overflow: visible;
       }
       [${DOCK_HOST_ATTR}] .sd-hud-error {
         overflow-wrap: anywhere;
@@ -854,23 +1089,127 @@ function hasToolbarAndInput(el: DomElement): boolean {
   );
 }
 
-/**
- * 查找 ComposerDock 的 [G, M, S] 容器及插入点 M：
- * - 当传入 DOM anchorEl（位于 G 内 AgentTracks 胶囊栏）时，向上查找 !hasComposerControls(cur) 且紧邻下一个非 Dock 兄弟同时含 toolbar 与输入区的节点；
- * - 仅当 anchorEl 非 DOM 元素回退时，才从 toolbar/textarea 向上按 previousNonDockSibling 查找。
- */
-export function findComposerDockSlot(anchorEl: unknown): { surface: DomElement; next: DomElement } | null {
+function isElementConnectedToDocument(el: DomElement): boolean {
+  if (typeof document === "undefined") return false;
+  if (typeof (el as { isConnected?: unknown }).isConnected === "boolean") {
+    return Boolean((el as { isConnected?: boolean }).isConnected);
+  }
+  let top: DomElement = el;
+  while (top.parentElement) {
+    top = top.parentElement;
+  }
+  if (document.body || document.documentElement) {
+    return top === document.body || top === document.documentElement;
+  }
+  if (document.head?.parentElement) {
+    return top === document.head.parentElement;
+  }
+  return el.parentElement !== null;
+}
+
+function queryMatchCount(root: DomElement | DomDocument, selector: string): number {
+  if (typeof root.querySelectorAll === "function") {
+    return root.querySelectorAll(selector).length;
+  }
+  return root.querySelector(selector) ? 1 : 0;
+}
+
+function hasOtherParentDock(el: DomElement, parentAgentId?: string): boolean {
+  const docks = findAllDockElements(el);
+  for (const dock of docks) {
+    const owner = dock.getAttribute(DOCK_HOST_ATTR)?.trim() ?? "";
+    if (!owner) continue;
+    if (!parentAgentId || owner !== parentAgentId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasOtherComposerTrack(el: DomElement, anchorEl: DomElement): boolean {
+  if (typeof el.querySelectorAll !== "function") return false;
+  const tracks = el.querySelectorAll('[data-testid="composer-track-scroll"]');
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i];
+    if (track && !elementContains(track, anchorEl)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 原因：判定当前祖先容器是否已越过单窗格边界（触及文档根、包含多个独立 toolbar 控件组、包含其他父会话 Dock 或其他窗格胶囊栏）；业务背景：闭合 CR P1-1 分屏防错挂；影响范围：findComposerDockSlot。
+function isMultiOrForeignPaneContainer(
+  container: DomElement,
+  anchorEl: DomElement | null,
+  parentAgentId?: string,
+): boolean {
+  if (
+    typeof document !== "undefined" &&
+    (container === document.body || container === document.documentElement)
+  ) {
+    return true;
+  }
+  // 用工具栏区分独立控件组，同一 composer 的主输入和辅助输入共享同一组。
+  if (queryMatchCount(container, '[data-testid="agent-controls-toolbar"]') > 1) {
+    return true;
+  }
+  if (hasOtherParentDock(container, parentAgentId)) {
+    return true;
+  }
+  if (anchorEl && hasOtherComposerTrack(container, anchorEl)) {
+    return true;
+  }
+  return false;
+}
+
+// 原因：核验候选 composer 兄弟节点是否实为另一独立窗格（含其他父会话 Dock、多个独立 toolbar 控件组、其他胶囊栏或内部已包含完整消息区+输入区结构）；业务背景：闭合 CR P1-1 分屏防错挂；影响范围：findComposerDockSlot。
+function isForeignPaneCandidate(
+  candidateNext: DomElement,
+  anchorEl: DomElement | null,
+  parentAgentId?: string,
+): boolean {
+  if (hasOtherParentDock(candidateNext, parentAgentId)) return true;
+  if (queryMatchCount(candidateNext, '[data-testid="agent-controls-toolbar"]') > 1) return true;
+  if (anchorEl && hasOtherComposerTrack(candidateNext, anchorEl)) return true;
+
+  const innerToolbar = candidateNext.querySelector('[data-testid="agent-controls-toolbar"]');
+  if (innerToolbar) {
+    let cur: DomElement | null = innerToolbar;
+    while (cur && cur !== candidateNext) {
+      const prev = previousNonDockSibling(cur);
+      if (prev && hasToolbarAndInput(cur) && !hasComposerControls(prev)) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+  }
+  return false;
+}
+
+/** 只在已连接锚点所属窗格内查找 ComposerDock 插槽。缺少可验证的窗格归属时等待宿主提供锚点。 */
+export function findComposerDockSlot(
+  anchorEl: unknown,
+  parentAgentId?: string,
+): { surface: DomElement; next: DomElement } | null {
   if (typeof document === "undefined") return null;
+  // 分屏切换时另一窗格可能是全局唯一就绪的 composer，其控件不能证明当前父会话的归属。
+  if (!isDomElement(anchorEl) || !isElementConnectedToDocument(anchorEl)) return null;
 
-  if (isDomElement(anchorEl)) {
-    let cur: DomElement | null = anchorEl;
-    let fallback: { surface: DomElement; next: DomElement } | null = null;
+  let cur: DomElement | null = anchorEl;
+  let fallback: { surface: DomElement; next: DomElement } | null = null;
+  let relaxedSiblingFallback: { surface: DomElement; next: DomElement } | null = null;
 
-    while (cur && cur.parentElement) {
-      const surface: DomElement = cur.parentElement;
-      if (!hasComposerControls(cur)) {
-        const next = nextNonDockSibling(cur);
-        if (next && hasToolbarAndInput(next)) {
+  while (cur && cur.parentElement) {
+    const surface: DomElement = cur.parentElement;
+    // 原因：向上遍历一旦触及文档根或含多窗格/其他父会话 Dock/其他胶囊栏的公共祖先即立刻停止，防止将候选扩展到兄弟窗格；业务背景：闭合 CR P1-1；影响范围：findComposerDockSlot。
+    if (isMultiOrForeignPaneContainer(surface, anchorEl, parentAgentId)) {
+      break;
+    }
+    if (!hasComposerControls(cur)) {
+      const next = nextNonDockSibling(cur);
+      if (next && !isForeignPaneCandidate(next, anchorEl, parentAgentId)) {
+        if (hasToolbarAndInput(next)) {
           const candidate = { surface, next };
           const curStyle = window?.getComputedStyle?.(cur);
           const surfaceStyle = window?.getComputedStyle?.(surface);
@@ -880,41 +1219,26 @@ export function findComposerDockSlot(anchorEl: unknown): { surface: DomElement; 
           if (!fallback) {
             fallback = candidate;
           }
+        } else if (hasComposerControls(next) && !relaxedSiblingFallback) {
+          relaxedSiblingFallback = { surface, next };
         }
-      }
-      cur = surface;
-    }
-
-    return fallback;
-  }
-
-  const start: DomElement | null =
-    document.querySelector('[data-testid="agent-controls-toolbar"]') ??
-    document.querySelector('textarea, [contenteditable="true"]');
-  if (!start) return null;
-
-  let cur: DomElement | null = start;
-  let fallback: { surface: DomElement; next: DomElement } | null = null;
-
-  while (cur && cur.parentElement) {
-    const surface: DomElement = cur.parentElement;
-    const prev = previousNonDockSibling(cur);
-
-    if (prev && hasToolbarAndInput(cur) && !hasComposerControls(prev)) {
-      const candidate = { surface, next: cur };
-      const prevStyle = window?.getComputedStyle?.(prev);
-      const surfaceStyle = window?.getComputedStyle?.(surface);
-      if (prevStyle?.flexGrow === "1" || surfaceStyle?.overflow === "hidden") {
-        return candidate;
-      }
-      if (!fallback) {
-        fallback = candidate;
       }
     }
     cur = surface;
   }
 
-  return fallback;
+  return fallback ?? relaxedSiblingFallback;
+}
+
+/** 以挂载时同一套锚点归属规则复核指定会话的卡片，防止残留节点让点击误切换为收起。 */
+export function isSubagentDockMounted(parentAgentId: string): boolean {
+  if (typeof document === "undefined" || !parentAgentId.trim()) return false;
+  const cache = mountedCardsByParent.get(parentAgentId);
+  if (!cache) return false;
+  const dockEl = findDockElementByParent(parentAgentId);
+  if (!dockEl || !isElementConnectedToDocument(dockEl) || !dockEl.querySelector(".sd-card")) return false;
+  const slot = findComposerDockSlot(cache.latestOptions.anchorEl, parentAgentId);
+  return Boolean(slot && dockEl.parentElement === slot.surface && nextNonDockSibling(dockEl) === slot.next);
 }
 
 function isAncestorElement(maybeAncestor: DomElement | null, node: DomElement): boolean {
@@ -1085,26 +1409,124 @@ function createSteerButton(
   return btn;
 }
 
-function clearPendingMountFrame(parentAgentId?: string): void {
+function clearTimerHandle(handle: unknown): void {
+  if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+    window.clearTimeout(handle);
+  } else {
+    clearTimeout(handle as ReturnType<typeof setTimeout>);
+  }
+}
+
+function scheduleTimerHandle(callback: () => void, ms: number): unknown {
+  if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
+    return window.setTimeout(callback, ms);
+  }
+  return setTimeout(callback, ms);
+}
+
+// 原因：仅取消帧级 rAF 与 40ms 重试定时器而不销毁活跃的 2.5s MutationObserver，避免前 6 帧重试反复拆建并提前关闭观察窗口；业务背景：闭合 CR P1-2；影响范围：syncSubagentDock。
+function clearPendingRetrySchedule(parentAgentId?: string): void {
   if (typeof window === "undefined" || typeof window.cancelAnimationFrame !== "function") {
     if (parentAgentId) pendingMountFrames.delete(parentAgentId);
     else pendingMountFrames.clear();
-    return;
-  }
-
-  if (parentAgentId) {
+  } else if (parentAgentId) {
     const frameId = pendingMountFrames.get(parentAgentId);
     if (frameId !== undefined) {
       window.cancelAnimationFrame(frameId);
       pendingMountFrames.delete(parentAgentId);
     }
+  } else {
+    for (const frameId of pendingMountFrames.values()) {
+      window.cancelAnimationFrame(frameId);
+    }
+    pendingMountFrames.clear();
+  }
+
+  if (parentAgentId) {
+    const timer = pendingRetryTimers.get(parentAgentId);
+    if (timer !== undefined) {
+      clearTimerHandle(timer);
+      pendingRetryTimers.delete(parentAgentId);
+    }
     return;
   }
 
-  for (const frameId of pendingMountFrames.values()) {
-    window.cancelAnimationFrame(frameId);
+  for (const timer of pendingRetryTimers.values()) {
+    clearTimerHandle(timer);
   }
-  pendingMountFrames.clear();
+  pendingRetryTimers.clear();
+}
+
+// 原因：在挂载成功、2.5s 超时、切页或卸载时统一释放 rAF、重试定时器、2.5s MutationObserver 与截止定时器；业务背景：闭合 CR P1-2 防泄漏与防卸载后副作用；影响范围：syncSubagentDock 与 unmountSubagentDock。
+function clearPendingMountFrame(parentAgentId?: string): void {
+  clearPendingRetrySchedule(parentAgentId);
+
+  if (parentAgentId) {
+    const observerTimer = pendingSlotObserverTimers.get(parentAgentId);
+    if (observerTimer !== undefined) {
+      clearTimerHandle(observerTimer);
+      pendingSlotObserverTimers.delete(parentAgentId);
+    }
+    const observer = pendingSlotObservers.get(parentAgentId);
+    if (observer) {
+      observer.disconnect();
+      pendingSlotObservers.delete(parentAgentId);
+    }
+    latestRetryOptionsByParent.delete(parentAgentId);
+    return;
+  }
+
+  for (const observerTimer of pendingSlotObserverTimers.values()) {
+    clearTimerHandle(observerTimer);
+  }
+  pendingSlotObserverTimers.clear();
+  for (const observer of pendingSlotObservers.values()) {
+    observer.disconnect();
+  }
+  pendingSlotObservers.clear();
+  latestRetryOptionsByParent.clear();
+}
+
+// 原因：在超过 3 条子 Agent 时按前 3 条 .sd-row 实际渲染高度动态设定 .sd-list 的 max-height，无布局或首帧回退 204px；业务背景：模块 4 确保前 3 条完整可见不被半行裁切；影响范围：syncSubagentDock 与 ResizeObserver。
+function applyThreeRowListMaxHeight(listEl: DomElement | null, totalCount: number): void {
+  if (!listEl) return;
+  if (totalCount <= VISIBLE_SUBAGENT_ROWS) {
+    listEl.style.maxHeight = "";
+    return;
+  }
+  const rows = listEl.querySelectorAll?.(".sd-row");
+  let measuredSum = 0;
+  let validCount = 0;
+  if (rows && rows.length >= VISIBLE_SUBAGENT_ROWS) {
+    for (let i = 0; i < VISIBLE_SUBAGENT_ROWS; i += 1) {
+      const row = rows[i];
+      if (!row) continue;
+      const offsetH = typeof row.offsetHeight === "number" ? row.offsetHeight : 0;
+      const rectH = row.getBoundingClientRect?.().height ?? 0;
+      const h = offsetH > 0 ? offsetH : rectH > 0 ? rectH : 0;
+      if (h > 0 && Number.isFinite(h)) {
+        measuredSum += h;
+        validCount += 1;
+      }
+    }
+  }
+  const targetHeight =
+    validCount === VISIBLE_SUBAGENT_ROWS && measuredSum > 0
+      ? Math.ceil(measuredSum)
+      : DEFAULT_THREE_ROW_MAX_HEIGHT_PX;
+  listEl.style.maxHeight = `${targetHeight}px`;
+}
+
+// 原因：根据 .sd-list 滚动位置生成底部滑动提示文案（默认提示剩余条数，滑到底部切换提示）；业务背景：模块 4 >3 条子 Agent 滚动提示栏；影响范围：.sd-scroll-footer。
+function formatScrollFooterText(listEl: DomElement, totalCount: number): string {
+  const remaining = Math.max(0, totalCount - VISIBLE_SUBAGENT_ROWS);
+  const scrollTop = typeof listEl.scrollTop === "number" ? listEl.scrollTop : 0;
+  const clientHeight = typeof listEl.clientHeight === "number" ? listEl.clientHeight : 0;
+  const scrollHeight = typeof listEl.scrollHeight === "number" ? listEl.scrollHeight : 0;
+  if (scrollHeight > clientHeight && clientHeight > 0 && scrollTop + clientHeight >= scrollHeight - 4) {
+    return `按状态 → 时间排序 · 已滑到底部（共 ${totalCount} 条）`;
+  }
+  return `按状态 → 时间排序 · 已展示前 ${VISIBLE_SUBAGENT_ROWS} 条，向下滑动查看其余 ${remaining} 条 ↓`;
 }
 
 function disconnectDockObserver(parentAgentId?: string): void {
@@ -1285,27 +1707,74 @@ function syncDockAlignment(
   dockEl.style.paddingRight = `${offsetRight}px`;
 }
 
-/** 卸载常驻 Dock；传入 agentId 时仅卸载归属该父会话的节点，兼容 Atrium 分屏多会话同开。 */
-export function unmountSubagentDock(platform: "ios" | "android" | "web", agentId?: string): void {
+// 原因：抽取 ResizeObserver 绑定逻辑供结构重绘与快捷路径容器替换复用，保证先解除旧观察再绑定新 surface 与 composer 卡片节点；业务背景：闭合 CR P2-11；影响范围：syncSubagentDock。
+function bindDockResizeObserver(
+  parentAgentId: string,
+  dockEl: DomElement,
+  surface: DomElement,
+  composerContainer: DomElement,
+  listEl: DomElement | null,
+  totalRows: number,
+): DomElement {
+  const composerCardEl = findComposerCardElement(composerContainer, surface);
+  disconnectDockObserver(parentAgentId);
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(() => {
+      syncDockAlignment(dockEl, surface, composerContainer);
+      applyThreeRowListMaxHeight(listEl, totalRows);
+    });
+    observer.observe(surface);
+    if (composerCardEl !== surface) {
+      observer.observe(composerCardEl);
+    }
+    dockResizeObservers.set(parentAgentId, observer);
+  }
+  return composerCardEl;
+}
+
+/** 卸载常驻 Dock；传入 agentId 时仅卸载归属该父会话的节点（兼容 Atrium 分屏多会话同开），仅在彻底移除/归档会话（purgeSessionState=true）或全局卸载时清理阻塞条展开记忆。 */
+export function unmountSubagentDock(
+  platform: "ios" | "android" | "web",
+  agentId?: string,
+  options?: { readonly purgeSessionState?: boolean },
+): void {
   if (!isWebEnvironment(platform) || typeof document === "undefined") return;
   clearPendingMountFrame(agentId);
   disconnectDockObserver(agentId);
 
   if (agentId) {
+    mountedCardsByParent.delete(agentId);
+    if (options?.purgeSessionState) {
+      // 原因：彻底销毁/移除会话时同步回收该会话的阻塞条展开态，保留同会话普通折叠/刷新记忆；业务背景：闭合 CR P2-10；影响范围：unmountSubagentDock。
+      blockedExpandedByParent.delete(agentId);
+    }
     const existing = findDockElementByParent(agentId);
     existing?.remove();
     return;
   }
 
+  mountedCardsByParent.clear();
+  blockedExpandedByParent.clear();
   for (const existing of findAllDockElements()) {
     existing.remove();
   }
 }
 
 /** 在 Web/Desktop 端挂载并同步对应父会话 ComposerDock 上方的唯一单卡片 `.sd-card`（融合 HUD 与子 Agent 列表）。 */
-export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = true): void {
+export function syncSubagentDock(
+  options: SyncSubagentDockOptions,
+  allowRetry: boolean | number = true,
+): void {
   if (!isWebEnvironment(options.platform) || typeof document === "undefined") return;
-  clearPendingMountFrame(options.parentAgentId);
+  const retryAttempt =
+    typeof allowRetry === "number"
+      ? Math.max(0, allowRetry)
+      : allowRetry
+        ? 0
+        : MAX_SLOT_RETRY_FRAMES;
+  const allowDelayedWait = allowRetry !== false;
+  // 原因：每次同步仅取消待执行的帧级重试句柄而不破坏已存在的 2.5s MutationObserver，确保第 6 帧后仍保留完整 2.5s 监听窗口；业务背景：闭合 CR P1-2；影响范围：syncSubagentDock。
+  clearPendingRetrySchedule(options.parentAgentId);
   ensureStyles();
   pinPillFirstInComposerTrack(options.anchorEl);
 
@@ -1316,18 +1785,77 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     return;
   }
 
-  const slot = findComposerDockSlot(options.anchorEl);
+  const slot = findComposerDockSlot(options.anchorEl, options.parentAgentId);
   if (!slot) {
-    // 首次切换会话或打开新分屏时 DOM 可能在下一帧才就绪，按 parentAgentId 补一次帧级重试。
-    if (allowRetry && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      const frameId = window.requestAnimationFrame(() => {
-        pendingMountFrames.delete(options.parentAgentId);
-        syncSubagentDock(options, false);
+    // 归属暂失时保留最新锚点给 mounted 复核，避免上一次的有效锚点误报。
+    const cache = mountedCardsByParent.get(options.parentAgentId);
+    if (cache) cache.latestOptions = options;
+    // 原因：槽位暂未就绪时，先维护最新重试选项与单一带独立 2.5s 截止计时器的 MutationObserver，再执行最多 6 帧 rAF 退避重试；帧预算耗尽后保留 observer 至超时、挂载成功、切页或卸载时统一清理；业务背景：闭合 CR P1-2；影响范围：syncSubagentDock。
+    if (!allowDelayedWait) {
+      clearPendingMountFrame(options.parentAgentId);
+      console.warn("[session-dock] 未找到 Composer Dock 插槽，跳过本次挂载");
+      return;
+    }
+
+    latestRetryOptionsByParent.set(options.parentAgentId, options);
+
+    const observeRoot = document.body ?? document.documentElement ?? null;
+    if (
+      typeof MutationObserver === "function" &&
+      observeRoot &&
+      !pendingSlotObservers.has(options.parentAgentId)
+    ) {
+      const parentId = options.parentAgentId;
+      const observer = new MutationObserver(() => {
+        const latestOpts = latestRetryOptionsByParent.get(parentId);
+        if (!latestOpts) {
+          clearPendingMountFrame(parentId);
+          return;
+        }
+        if (findComposerDockSlot(latestOpts.anchorEl, parentId)) {
+          syncSubagentDock(latestOpts, 0);
+        }
       });
-      pendingMountFrames.set(options.parentAgentId, frameId);
+      observer.observe(observeRoot, { childList: true, subtree: true });
+      pendingSlotObservers.set(parentId, observer);
+
+      const timeoutHandle = scheduleTimerHandle(() => {
+        clearPendingMountFrame(parentId);
+        console.warn("[session-dock] Composer Dock 插槽等待超时，暂停挂载重试");
+      }, SLOT_OBSERVER_TIMEOUT_MS);
+      pendingSlotObserverTimers.set(parentId, timeoutHandle);
+    }
+
+    if (retryAttempt < MAX_SLOT_RETRY_FRAMES) {
+      const nextAttempt = retryAttempt + 1;
+      const parentId = options.parentAgentId;
+      const scheduleNextAttempt = (): void => {
+        const latestOpts = latestRetryOptionsByParent.get(parentId) ?? options;
+        syncSubagentDock(latestOpts, nextAttempt);
+      };
+
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        const frameId = window.requestAnimationFrame(() => {
+          pendingMountFrames.delete(parentId);
+          scheduleNextAttempt();
+        });
+        pendingMountFrames.set(parentId, frameId);
+      } else {
+        const timer = scheduleTimerHandle(() => {
+          pendingRetryTimers.delete(parentId);
+          scheduleNextAttempt();
+        }, 40);
+        pendingRetryTimers.set(parentId, timer);
+      }
+    } else if (!pendingSlotObservers.has(options.parentAgentId)) {
+      latestRetryOptionsByParent.delete(options.parentAgentId);
+      console.warn("[session-dock] 未找到 Composer Dock 插槽，跳过本次挂载");
     }
     return;
   }
+
+  // 原因：已定位到有效槽位，立即统一释放所有延迟等待的 rAF、重试定时器与 2.5s MutationObserver；业务背景：闭合 CR P1-2；影响范围：syncSubagentDock。
+  clearPendingMountFrame(options.parentAgentId);
 
   // 先查找当前 slot.surface 中对应 parentAgentId 的节点，否则查找文档内已有节点并迁移过来。
   let dockEl =
@@ -1342,23 +1870,10 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
   applyThemeVars(dockEl, options.theme.colors);
   syncDockAlignment(dockEl, slot.surface, slot.next);
 
-  disconnectDockObserver(options.parentAgentId);
-  if (typeof ResizeObserver === "function") {
-    const composerCardEl = findComposerCardElement(slot.next, slot.surface);
-    const observer = new ResizeObserver(() => {
-      syncDockAlignment(dockEl, slot.surface, slot.next);
-    });
-    observer.observe(slot.surface);
-    if (composerCardEl !== slot.surface) {
-      observer.observe(composerCardEl);
-    }
-    dockResizeObservers.set(options.parentAgentId, observer);
+  // 原因：先确保 dockEl 在正确 slot 位置，再判断增量更新或结构重建；业务背景：保障对齐计算与 DOM 归属准确；影响范围：syncSubagentDock。
+  if (dockEl.parentElement !== slot.surface || dockEl.nextElementSibling !== slot.next) {
+    slot.surface.insertBefore(dockEl, slot.next);
   }
-
-  // 卡片占满经 paddingLeft/paddingRight 对齐后的内容宽度，与下方输入框 1px 精准对齐。
-  const cardEl = document.createElement("div");
-  cardEl.className = "sd-card";
-  cardEl.style.maxWidth = "none";
 
   const activeCount = options.subagents.filter(
     (item) => item.status === "running" || item.status === "initializing" || Boolean(item.requiresAttention),
@@ -1451,8 +1966,12 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     subagentEvaluations: hudResolved.subagentEvaluations,
   });
   const totalHighIssues = alertSummary.activeHighIssues;
+  // 原因：前后端双重应用 normalizeBlockedText，确保已有缓存旧摘要里的假阻塞否定句在 Web 渲染层也立即消失；业务背景：模块 3；影响范围：主/子阻塞展示与状态灯色。
+  const normalizedMainBlocked = normalizeBlockedText(hudResolved.remoteState?.summary?.blocked);
+  // 阻塞条在复用卡片时也算访问，避免快捷刷新漏掉 LRU 更新。
+  const isBlockedExpanded = Boolean(normalizedMainBlocked) && getBlockedExpandedState(options.parentAgentId);
   const hasSubagentBlocked = options.subagents.some((sub) =>
-    Boolean(hudResolved.remoteState?.subagentSummaries?.[sub.id]?.summary?.blocked),
+    Boolean(normalizeBlockedText(hudResolved.remoteState?.subagentSummaries?.[sub.id]?.summary?.blocked)),
   );
   const remoteAutoSteer = hudResolved.remoteState?.autoSteer ?? null;
   // 原因：仅当前活跃回合的 autoSteer 计数才允许显示「已自动纠偏 N/2」徽标；业务背景：旧回合隔离；影响范围：顶栏徽标。
@@ -1464,19 +1983,10 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
       ? remoteAutoSteer
       : null;
 
-  const headerEl = document.createElement("div");
-  headerEl.className = "sd-header";
-
-  const headerTitleEl = document.createElement("div");
-  headerTitleEl.className = "sd-header-title";
-
-  const headerDotEl = document.createElement("span");
-  headerDotEl.className = "sd-header-dot";
-  // 原因：顶栏状态灯同时感知主+子高危告警与阻塞摘要，确保子任务阻塞/异常也能反映到主卡片头；业务背景：阶段 B2；影响范围：.sd-header-dot。
   const headerDotColor =
     totalHighIssues.length > 0 || hudResolved.mainAgentStatus === "error"
       ? "var(--sd-danger)"
-      : alertSummary.hasActiveAlert || Boolean(hudResolved.remoteState?.summary?.blocked) || hasSubagentBlocked
+      : alertSummary.hasActiveAlert || Boolean(normalizedMainBlocked) || hasSubagentBlocked
         ? "var(--sd-warning)"
         : activeCount > 0 ||
             hudResolved.mainAgentStatus === "running" ||
@@ -1485,6 +1995,259 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
           : hasHudMode
             ? "var(--sd-success)"
             : "var(--sd-fg-muted)";
+
+  const countBadgeText =
+    !hasHudMode || options.subagents.length > 0
+      ? activeCount > 0
+        ? `${options.subagents.length} · ${activeCount} 进行中`
+        : `${options.subagents.length}`
+      : "";
+  const mainMetrics = hudResolved.mainMetrics;
+  const hasMainMetrics = Boolean(
+    hasHudMode && mainMetrics && (mainMetrics.elapsedSummaryText || mainMetrics.tokenText),
+  );
+  const topIssueKey = pickPreferredSteerIssueKey(evalData);
+  const hasMainSteerBtn = Boolean(hasHudMode && liveIssues.length > 0 && topIssueKey && options.onSteer);
+  const summaryBusy =
+    hudResolved.summaryRefreshPending || Boolean(hudResolved.remoteState?.summaryRunning);
+  const hasRefreshBtn = Boolean(hasHudMode && options.onRefreshSummary);
+
+  // 原因：预计算每条子 Agent 的展示模型与动态指标，同时构建用于局部更新判定的结构签名；业务背景：模块 1.4 避免 1s 定时器整卡重建吞 click，并集成模块 4 方案 A 子行视图数据；影响范围：syncSubagentDock。
+  const nowMs = hudResolved.mainMetrics ? (options.hud?.nowMs ?? Date.now()) : Date.now();
+  const childRenderModels = options.subagents.map((child) => {
+    const statusMeta = getSubagentStatusMeta(child);
+    const statusText = formatSubagentStatusWithElapsed(child, nowMs);
+    const title = getSubagentDisplayTitle(child);
+    const fullModelText = formatProviderModel(child);
+    const compactModelText = formatCompactModelName(child);
+    const thinkingOption = getSubagentThinkingOption(child);
+    const modelWithThinking = thinkingOption ? `${fullModelText} · ${thinkingOption}` : fullModelText;
+    const tokenDetails = getSubagentTokenDetails(child.lastUsage, child.provider);
+    const fallbackCtx = !tokenDetails.fullText ? formatContextTokens(child.lastUsage) : "";
+    const tokenTooltip = tokenDetails.fullText || (fallbackCtx ? `ctx ${fallbackCtx}` : "");
+    const tokenParts = [
+      tokenDetails.contextText,
+      tokenDetails.inputText,
+      tokenDetails.outputText,
+      tokenDetails.cacheText,
+    ].filter(Boolean);
+    if (tokenParts.length === 0 && fallbackCtx) {
+      tokenParts.push(`ctx ${fallbackCtx}`);
+    }
+
+    const subHud = hudResolved.subagentEvaluations?.[child.id] ?? null;
+    const subEval = subHud?.evaluation ?? null;
+    const subIssues = subEval?.liveIssues ?? [];
+    const subAlertCount = subIssues.length + (subEval?.testStatus?.status === "failed" ? 1 : 0);
+    const subHasAlert = Boolean(subEval?.hasActiveAlert) || subAlertCount > 0;
+    const subHasHighAlert = (subEval?.activeHighIssues.length ?? 0) > 0;
+    const leadIssue = subIssues[0]?.text ?? subEval?.testStatus?.text ?? "告警";
+    const subAlertText = subHasAlert
+      ? subAlertCount > 1
+        ? `${subAlertCount} 告警 · ${leadIssue}`
+        : leadIssue
+      : "";
+
+    const subSummaryState = hudResolved.remoteState?.subagentSummaries?.[child.id] ?? null;
+    const subSummary = subSummaryState?.summary ?? null;
+    const normalizedSubBlocked = normalizeBlockedText(subSummary?.blocked);
+    const summaryBits: string[] = [];
+    if (subSummary) {
+      if (normalizedSubBlocked) summaryBits.push(`⛔ ${normalizedSubBlocked}`);
+      if (subSummary.progressCurrent) summaryBits.push(subSummary.progressCurrent);
+      else if (subSummary.progressDone) summaryBits.push(subSummary.progressDone);
+      else if (subSummary.goal) summaryBits.push(subSummary.goal);
+      if (subSummary.reviewFindings.length > 0) {
+        const firstFinding = subSummary.reviewFindings[0]!;
+        summaryBits.push(`⚖AI ${firstFinding.fixed ? "✓" : "!"}${firstFinding.issue}`);
+      }
+    }
+    const subSummaryText = summaryBits.join(" · ");
+    const subSummaryRunningInline = Boolean(subSummaryState && !subSummary && subSummaryState.summaryRunning);
+
+    const subTopIssueKey = pickPreferredSteerIssueKey(subEval);
+    const canSteerSubagent =
+      child.status === "running" &&
+      subIssues.length > 0 &&
+      Boolean(subTopIssueKey) &&
+      Boolean(options.onSteerSubagent);
+    const canArchiveChild = canArchiveSubagent(child);
+    const isArchiving = options.archivingIds.has(child.id);
+    const rowTitleAttr = `${title} · ${statusText} · ${modelWithThinking}${tokenTooltip ? ` · ${tokenTooltip}` : ""}`;
+    const rowHighlightClass =
+      statusMeta.tone === "error" || subHasHighAlert
+        ? "sd-row sd-row-error"
+        : statusMeta.tone === "attention" || subHasAlert || Boolean(normalizedSubBlocked)
+          ? "sd-row sd-row-attention"
+          : "sd-row";
+
+    return {
+      child,
+      statusMeta,
+      statusText,
+      title,
+      fullModelText,
+      compactModelText,
+      thinkingOption,
+      tokenParts,
+      rowTitleAttr,
+      rowHighlightClass,
+      subHasAlert,
+      subHasHighAlert,
+      subAlertText,
+      subSummaryText,
+      normalizedSubBlocked,
+      subSummaryRunningInline,
+      subTopIssueKey,
+      canSteerSubagent,
+      subSteerPending: Boolean(subHud?.steerPending),
+      subActiveTurnId: subHud?.activeTurnId ?? null,
+      canArchiveChild,
+      isArchiving,
+    };
+  });
+
+  // 原因：构造不含动态耗时数值与 Token 文本内容的结构签名，允许 1 秒计时器与同结构 Token 数值刷新原地更新文本而不销毁按钮节点；业务背景：模块 1.4 杜绝按钮点击被吞；影响范围：mountedCardsByParent。
+  const summaryForSig = hudResolved.remoteState?.summary ?? null;
+  const todoDoneForSig = evalData
+    ? evalData.todos.filter((t) => Boolean(t.completed) || t.status === "completed").length
+    : 0;
+  const structureKey = JSON.stringify({
+    hasHudMode,
+    headerDotColor,
+    countBadgeText,
+    hasMainMetrics,
+    hasMainElapsed: Boolean(hasMainMetrics && mainMetrics?.elapsedSummaryText),
+    mainElapsedRunning: Boolean(hasMainMetrics && mainMetrics?.isRunning),
+    hasMainTokens: Boolean(hasMainMetrics && mainMetrics?.tokenText),
+    totalHighLen: totalHighIssues.length,
+    autoSteer: matchingAutoSteer ? `${matchingAutoSteer.count}/${matchingAutoSteer.maxPerTurn}` : "",
+    hasMainSteerBtn,
+    mainSteerKey: topIssueKey ?? "",
+    mainSteerDisabled: Boolean(hudResolved.steerPending || !hudResolved.activeTurnId),
+    mainSteerPending: hudResolved.steerPending,
+    hasRefreshBtn,
+    summaryBusy,
+    hud: hasHudMode
+      ? {
+          degraded: hudResolved.degraded,
+          mainAgentStatus: hudResolved.mainAgentStatus ?? "",
+          issues: liveIssues.slice(0, 2).map((i) => i.text),
+          testText: evalData?.testStatus?.text ?? "",
+          todos: evalData ? `${todoDoneForSig}/${evalData.todos.length}` : "",
+          subAlertAgentCount: alertSummary.subAlertAgentCount,
+          subAlertCount: alertSummary.subAlertCount,
+          goal: summaryForSig?.goal ?? "",
+          progressDone: summaryForSig?.progressDone ?? "",
+          progressCurrent: summaryForSig?.progressCurrent ?? "",
+          blocked: normalizedMainBlocked ?? "",
+          // 原因：将全量 reviewFindings 纳入结构签名（覆盖第 4+ 条悬停全文），避免仅第 4+ 条变更时 tooltip 停在旧版本；业务背景：闭合 CR P2-6；影响范围：structureKey。
+          findings: (summaryForSig?.reviewFindings ?? []).map(
+            (f) => `${f.fixed ? "1" : "0"}:${f.issue}`,
+          ),
+          feedbackErr: hudResolved.steerError ?? hudResolved.summaryRefreshError ?? "",
+        }
+      : null,
+    subCountGt3: options.subagents.length > VISIBLE_SUBAGENT_ROWS,
+    rows: childRenderModels.map((m) => ({
+      id: m.child.id,
+      title: m.title,
+      tone: m.statusMeta.tone,
+      label: m.statusMeta.label,
+      pulse: m.statusMeta.pulse,
+      rowHighlightClass: m.rowHighlightClass,
+      compactModelText: m.compactModelText,
+      fullModelText: m.fullModelText,
+      thinkingOption: m.thinkingOption,
+      tokenCount: m.tokenParts.length,
+      subAlertText: m.subAlertText,
+      subHasHighAlert: m.subHasHighAlert,
+      subSummaryText: m.subSummaryText,
+      hasSubBlocked: Boolean(m.normalizedSubBlocked),
+      subSummaryRunningInline: m.subSummaryRunningInline,
+      canSteerSubagent: m.canSteerSubagent,
+      subSteerDisabled: Boolean(m.subSteerPending || !m.subActiveTurnId),
+      subSteerPending: m.subSteerPending,
+      subTopIssueKey: m.subTopIssueKey ?? "",
+      canArchiveChild: m.canArchiveChild,
+      isArchiving: m.isArchiving,
+    })),
+  });
+
+  const existingCache = mountedCardsByParent.get(options.parentAgentId);
+  if (
+    existingCache &&
+    dockEl.firstElementChild === existingCache.cardEl &&
+    existingCache.structureKey === structureKey
+  ) {
+    // 原因：结构未变时仅原地更新动态指标文本与最新回调引用，绝不重建 .sd-card 与交互按钮，且自然保留 .sd-list 滚动位置与阻塞条展开态；业务背景：模块 1.4；影响范围：syncSubagentDock。
+    existingCache.latestOptions = options;
+    if (existingCache.mainMetricsEl && mainMetrics) {
+      existingCache.mainMetricsEl.title = mainMetrics.tooltipText ?? "";
+    }
+    if (existingCache.mainElapsedEl && mainMetrics?.elapsedSummaryText) {
+      existingCache.mainElapsedEl.textContent = mainMetrics.elapsedSummaryText;
+    }
+    if (existingCache.mainTokensEl && mainMetrics?.tokenText) {
+      existingCache.mainTokensEl.textContent = mainMetrics.tokenText;
+    }
+    for (const model of childRenderModels) {
+      const rowNodes = existingCache.rowsById.get(model.child.id);
+      if (!rowNodes) continue;
+      rowNodes.rowEl.title = model.rowTitleAttr;
+      rowNodes.dotEl.title = model.statusText;
+      rowNodes.statusEl.textContent = model.statusText;
+      for (let i = 0; i < rowNodes.tokenItemEls.length; i += 1) {
+        const tokenEl = rowNodes.tokenItemEls[i];
+        const nextText = model.tokenParts[i];
+        if (tokenEl && nextText !== undefined) {
+          tokenEl.textContent = nextText;
+        }
+      }
+    }
+    // 原因：快捷路径命中时仍须比对当前 slot.surface、slot.next 与内部 composer 卡片节点身份，任一节点被宿主替换时立即解除旧 ResizeObserver 并重绑新目标；业务背景：闭合 CR P2-11；影响范围：syncSubagentDock。
+    const currentComposerCard = findComposerCardElement(slot.next, slot.surface);
+    if (
+      existingCache.observedSurface !== slot.surface ||
+      existingCache.observedComposer !== slot.next ||
+      existingCache.observedComposerCard !== currentComposerCard
+    ) {
+      const boundCard = bindDockResizeObserver(
+        options.parentAgentId,
+        dockEl,
+        slot.surface,
+        slot.next,
+        existingCache.listEl,
+        childRenderModels.length,
+      );
+      existingCache.observedSurface = slot.surface;
+      existingCache.observedComposer = slot.next;
+      existingCache.observedComposerCard = boundCard;
+    }
+    return;
+  }
+
+  // 原因：结构重绘前记录旧 .sd-list 滚动位置，重绘完成后立即恢复，防止刷新将用户滚动位置弹回顶部；业务背景：模块 1.4 保护滚动位置；影响范围：.sd-list。
+  const existingListEl = existingCache?.listEl ?? dockEl.querySelector(".sd-list");
+  const prevScrollTop =
+    existingListEl && typeof existingListEl.scrollTop === "number" ? existingListEl.scrollTop : 0;
+
+  // 卡片占满经 paddingLeft/paddingRight 对齐后的内容宽度，与下方输入框 1px 精准对齐。
+  const cardEl = document.createElement("div");
+  cardEl.className = "sd-card";
+  cardEl.style.maxWidth = "none";
+
+  const getLatestOptions = (): SyncSubagentDockOptions =>
+    mountedCardsByParent.get(options.parentAgentId)?.latestOptions ?? options;
+
+  const headerEl = document.createElement("div");
+  headerEl.className = "sd-header";
+
+  const headerTitleEl = document.createElement("div");
+  headerTitleEl.className = "sd-header-title";
+
+  const headerDotEl = document.createElement("span");
+  headerDotEl.className = "sd-header-dot";
   headerDotEl.style.setProperty("background-color", headerDotColor);
 
   const headerLabelEl = document.createElement("span");
@@ -1494,41 +2257,36 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
   headerTitleEl.appendChild(headerDotEl);
   headerTitleEl.appendChild(headerLabelEl);
 
-  if (!hasHudMode || options.subagents.length > 0) {
+  if (countBadgeText) {
     const countBadgeEl = document.createElement("span");
     countBadgeEl.className = "sd-count-badge";
-    countBadgeEl.textContent =
-      activeCount > 0
-        ? `${options.subagents.length} · ${activeCount} 进行中`
-        : `${options.subagents.length}`;
+    countBadgeEl.textContent = countBadgeText;
     headerTitleEl.appendChild(countBadgeEl);
   }
 
+  let mainMetricsEl: DomElement | null = null;
+  let mainElapsedEl: DomElement | null = null;
+  let mainTokensEl: DomElement | null = null;
   // 原因：在顶栏计数徽章（或 0 子 Agent 时的“会话状态”标签）右侧、告警/自动纠偏徽标之前渲染主会话耗时与 Token 指标；业务背景：实时直观查看主会话本轮/总耗时与上下文用量，无指标时优雅隐藏；影响范围：.sd-header-title。
-  const mainMetrics = hudResolved.mainMetrics;
-  if (hasHudMode && mainMetrics && (mainMetrics.elapsedSummaryText || mainMetrics.tokenText)) {
-    // 原因：创建指标容器并仅在父节点挂载完整合并 title，子元素不再设置局部 title 以确保鼠标悬停任意子项均展示全量耗时与 Token 提示；业务背景：修复 CR P2 内层局部 title 遮蔽完整 tooltip；影响范围：.sd-main-metrics。
-    const mainMetricsEl = document.createElement("span");
+  if (hasMainMetrics && mainMetrics) {
+    mainMetricsEl = document.createElement("span");
     mainMetricsEl.className = "sd-main-metrics";
     if (mainMetrics.tooltipText) {
-      // 原因：父容器挂载包含本轮/总耗时与全量 Token 明细的合并 tooltip；业务背景：窄宽省略时悬停可读全部信息；影响范围：.sd-main-metrics。
       mainMetricsEl.title = mainMetrics.tooltipText;
     }
     if (mainMetrics.elapsedSummaryText) {
-      // 原因：渲染主会话本轮/总耗时胶囊并根据运行态切换高亮或中性样式；业务背景：区分运行中与空闲态视觉层次；影响范围：.sd-main-elapsed。
-      const elapsedEl = document.createElement("span");
-      elapsedEl.className = mainMetrics.isRunning
+      mainElapsedEl = document.createElement("span");
+      mainElapsedEl.className = mainMetrics.isRunning
         ? "sd-main-elapsed sd-main-elapsed-running"
         : "sd-main-elapsed sd-main-elapsed-idle";
-      elapsedEl.textContent = mainMetrics.elapsedSummaryText;
-      mainMetricsEl.appendChild(elapsedEl);
+      mainElapsedEl.textContent = mainMetrics.elapsedSummaryText;
+      mainMetricsEl.appendChild(mainElapsedEl);
     }
     if (mainMetrics.tokenText) {
-      // 原因：渲染主会话合并后 Token 明细文本，继承父容器完整 tooltip；业务背景：实时查看上下文与 I/O 缓存消耗；影响范围：.sd-main-tokens。
-      const tokensEl = document.createElement("span");
-      tokensEl.className = "sd-main-tokens";
-      tokensEl.textContent = mainMetrics.tokenText;
-      mainMetricsEl.appendChild(tokensEl);
+      mainTokensEl = document.createElement("span");
+      mainTokensEl.className = "sd-main-tokens";
+      mainTokensEl.textContent = mainMetrics.tokenText;
+      mainMetricsEl.appendChild(mainTokensEl);
     }
     headerTitleEl.appendChild(mainMetricsEl);
   }
@@ -1553,29 +2311,26 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
   const headerActionsEl = document.createElement("div");
   headerActionsEl.className = "sd-header-actions";
 
-  // 原因：仅当存在可被服务端复核的 liveIssues 且提供 onSteer 时渲染手动纠偏按钮，并优先传递高危 issueKey；业务背景：CONTRACT-SD001-03 与 CR P1-2；影响范围：顶栏按钮。
-  const topIssueKey = pickPreferredSteerIssueKey(evalData);
-  if (hasHudMode && liveIssues.length > 0 && topIssueKey && options.onSteer) {
+  // 原因：仅当存在可被服务端复核的 liveIssues 且提供 onSteer 时渲染手动纠偏按钮，回调读取最新 options 防闭包陈旧；业务背景：CONTRACT-SD001-03 与模块 1.4；影响范围：顶栏按钮。
+  if (hasMainSteerBtn && topIssueKey) {
     headerActionsEl.appendChild(
       createSteerButton(document, "sd-steer-btn", hudResolved.steerPending, hudResolved.activeTurnId, () => {
-        void options.onSteer?.(topIssueKey);
+        void getLatestOptions().onSteer?.(topIssueKey);
       }),
     );
   }
 
-  if (hasHudMode && options.onRefreshSummary) {
+  if (hasRefreshBtn) {
     const refreshBtn = document.createElement("button");
     refreshBtn.type = "button";
     refreshBtn.className = "sd-refresh-btn";
-    const summaryBusy =
-      hudResolved.summaryRefreshPending || Boolean(hudResolved.remoteState?.summaryRunning);
     refreshBtn.disabled = summaryBusy;
     refreshBtn.textContent = summaryBusy ? "摘要中..." : "刷新摘要";
     refreshBtn.addEventListener("click", (event) => {
       event.stopPropagation();
       event.preventDefault();
       if (refreshBtn.disabled) return;
-      void options.onRefreshSummary?.();
+      void getLatestOptions().onRefreshSummary?.();
     });
     headerActionsEl.appendChild(refreshBtn);
   }
@@ -1587,7 +2342,7 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
   collapseBtn.addEventListener("click", (event) => {
     event.stopPropagation();
     event.preventDefault();
-    options.onToggleCollapse();
+    getLatestOptions().onToggleCollapse();
   });
 
   if (hasHudMode) {
@@ -1598,7 +2353,7 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
   }
   cardEl.appendChild(headerEl);
 
-  // 原因：渲染中段 .sd-hud-section 并全程包裹 try-catch 降级保护（绝不输出堆栈文本，绝不中断 .sd-list）；业务背景：TC-SD001-12/15；影响范围：.sd-hud-section。
+  // 原因：按方案 A 渲染中段 .sd-hud-section（目标/进度轻标签芯片、Todo 并入进度区、⚖ AI 复核轻徽标、真实阻塞 2 行淡红可展开条），全程包裹 try-catch 降级保护；业务背景：模块 4 与 TC-SD001-12/15；影响范围：.sd-hud-section。
   if (hasHudMode) {
     const hudSectionEl = document.createElement("div");
     hudSectionEl.className = "sd-hud-section";
@@ -1619,16 +2374,12 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
         if (evalData?.testStatus) {
           statusParts.push(evalData.testStatus.text);
         }
-        if (evalData && evalData.todos.length > 0) {
-          const doneCount = evalData.todos.filter(
-            (t) => Boolean(t.completed) || t.status === "completed",
-          ).length;
-          statusParts.push(`Todo ${doneCount}/${evalData.todos.length}`);
-        }
         if (statusParts.length > 0) {
           const lineEl = document.createElement("div");
           lineEl.className = "sd-hud-line";
-          lineEl.textContent = statusParts.join(" · ");
+          const lineText = statusParts.join(" · ");
+          lineEl.textContent = lineText;
+          lineEl.title = lineText;
           hudSectionEl.appendChild(lineEl);
           shouldAppendHud = true;
         }
@@ -1637,41 +2388,109 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
         if (alertSummary.subAlertAgentCount > 0) {
           const subSummaryAlertEl = document.createElement("div");
           subSummaryAlertEl.className = "sd-hud-line";
-          subSummaryAlertEl.textContent = `子 Agent 告警: ${alertSummary.subAlertAgentCount} 个子任务共 ${alertSummary.subAlertCount} 条告警`;
+          const alertText = `子 Agent 告警: ${alertSummary.subAlertAgentCount} 个子任务共 ${alertSummary.subAlertCount} 条告警`;
+          subSummaryAlertEl.textContent = alertText;
+          subSummaryAlertEl.title = alertText;
           hudSectionEl.appendChild(subSummaryAlertEl);
           shouldAppendHud = true;
         }
 
         const summary = hudResolved.remoteState?.summary ?? null;
-        if (summary) {
-          const summaryBits: string[] = [];
-          if (summary.goal) summaryBits.push(`目标: ${summary.goal}`);
-          if (summary.progressDone) summaryBits.push(`已完成: ${summary.progressDone}`);
-          if (summary.progressCurrent) summaryBits.push(`进行中: ${summary.progressCurrent}`);
-          if (summaryBits.length > 0) {
-            const sumEl = document.createElement("div");
-            sumEl.className = "sd-hud-line";
-            sumEl.textContent = summaryBits.join(" · ");
-            hudSectionEl.appendChild(sumEl);
-            shouldAppendHud = true;
+        if (summary?.goal) {
+          const goalRowEl = document.createElement("div");
+          goalRowEl.className = "sd-hud-kv-row";
+          const goalTagEl = document.createElement("span");
+          goalTagEl.className = "sd-hud-tag sd-hud-tag-goal";
+          goalTagEl.textContent = "目标";
+          const goalTextEl = document.createElement("span");
+          goalTextEl.className = "sd-hud-text";
+          goalTextEl.textContent = summary.goal;
+          goalTextEl.title = summary.goal;
+          goalRowEl.appendChild(goalTagEl);
+          goalRowEl.appendChild(goalTextEl);
+          hudSectionEl.appendChild(goalRowEl);
+          shouldAppendHud = true;
+        }
+
+        // 原因：将已完成/进行中进展与 Todo 进度合并至「进度」芯片行，并将「⚖ AI 复核」作为轻徽标+悬停全文辅助文本同区展示；业务背景：模块 4 方案 A 主摘要区层级；影响范围：.sd-hud-section。
+        const progressParts: string[] = [];
+        if (summary?.progressCurrent) progressParts.push(summary.progressCurrent);
+        if (summary?.progressDone) progressParts.push(`已完成 ${summary.progressDone}`);
+        if (evalData && evalData.todos.length > 0) {
+          const doneCount = evalData.todos.filter(
+            (t) => Boolean(t.completed) || t.status === "completed",
+          ).length;
+          progressParts.push(`Todo ${doneCount}/${evalData.todos.length}`);
+        }
+        const findings = summary?.reviewFindings ?? [];
+        if (progressParts.length > 0 || findings.length > 0) {
+          const progressRowEl = document.createElement("div");
+          progressRowEl.className = "sd-hud-kv-row";
+          if (progressParts.length > 0) {
+            const progressTagEl = document.createElement("span");
+            progressTagEl.className = "sd-hud-tag sd-hud-tag-progress";
+            progressTagEl.textContent = "进度";
+            const progressTextEl = document.createElement("span");
+            progressTextEl.className = "sd-hud-text sd-hud-text-muted";
+            const progressText = progressParts.join(" · ");
+            progressTextEl.textContent = progressText;
+            progressTextEl.title = progressText;
+            progressRowEl.appendChild(progressTagEl);
+            progressRowEl.appendChild(progressTextEl);
           }
-          if (summary.blocked) {
-            const blockedEl = document.createElement("div");
-            blockedEl.className = "sd-hud-blocked";
-            blockedEl.textContent = `⛔ ${summary.blocked}`;
-            hudSectionEl.appendChild(blockedEl);
-            shouldAppendHud = true;
-          }
-          if (summary.reviewFindings.length > 0) {
-            const findingsEl = document.createElement("div");
+          if (findings.length > 0) {
+            const reviewTagEl = document.createElement("span");
+            reviewTagEl.className = "sd-hud-tag sd-hud-tag-review";
+            reviewTagEl.textContent = "⚖ AI 复核";
+            const findingsEl = document.createElement("span");
             findingsEl.className = "sd-hud-findings";
-            findingsEl.textContent = `⚖AI ${summary.reviewFindings
+            const findingsText = findings
               .slice(0, 3)
               .map((f) => `${f.fixed ? "✓" : "!"}${f.issue}`)
-              .join("；")}`;
-            hudSectionEl.appendChild(findingsEl);
-            shouldAppendHud = true;
+              .join("；");
+            findingsEl.textContent = findingsText;
+            findingsEl.title = findings.map((f) => `${f.fixed ? "✓" : "!"}${f.issue}`).join("；");
+            progressRowEl.appendChild(reviewTagEl);
+            progressRowEl.appendChild(findingsEl);
           }
+          hudSectionEl.appendChild(progressRowEl);
+          shouldAppendHud = true;
+        }
+
+        // 原因：仅当经过 normalizeBlockedText 清洗后存在真实阻塞时渲染柔和淡红 2 行阻塞条，长文本提供按 parentAgentId 记忆的展开/收起按钮与完整 title；业务背景：模块 3 & 模块 4；影响范围：.sd-hud-blocked。
+        if (normalizedMainBlocked) {
+          const blockedEl = document.createElement("div");
+          blockedEl.className = "sd-hud-blocked";
+          blockedEl.title = normalizedMainBlocked;
+
+          const blockedTextEl = document.createElement("div");
+          blockedTextEl.className = isBlockedExpanded
+            ? "sd-hud-blocked-text is-expanded"
+            : "sd-hud-blocked-text";
+          blockedTextEl.textContent = `⛔ ${normalizedMainBlocked}`;
+          blockedEl.appendChild(blockedTextEl);
+
+          if (normalizedMainBlocked.length >= BLOCKED_EXPAND_THRESHOLD_CHARS) {
+            const toggleBtn = document.createElement("button");
+            toggleBtn.type = "button";
+            toggleBtn.className = "sd-hud-blocked-toggle";
+            toggleBtn.textContent = isBlockedExpanded ? "收起" : "展开";
+            toggleBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              event.preventDefault();
+              const nextExpanded = !getBlockedExpandedState(options.parentAgentId);
+              // 原因：收起时删除条目、展开时走有界 LRU 写入，防止 blockedExpandedByParent 长期累积；业务背景：闭合 CR P2-10；影响范围：.sd-hud-blocked-toggle。
+              setBlockedExpandedState(options.parentAgentId, nextExpanded);
+              blockedTextEl.className = nextExpanded
+                ? "sd-hud-blocked-text is-expanded"
+                : "sd-hud-blocked-text";
+              toggleBtn.textContent = nextExpanded ? "收起" : "展开";
+            });
+            blockedEl.appendChild(toggleBtn);
+          }
+
+          hudSectionEl.appendChild(blockedEl);
+          shouldAppendHud = true;
         }
 
         const feedbackErr = hudResolved.steerError ?? hudResolved.summaryRefreshError;
@@ -1710,35 +2529,22 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
     }
   }
 
+  let listEl: DomElement | null = null;
+  const rowsById = new Map<string, MountedRowNodes>();
   // 原因：仅当存在子 Agent 时渲染 .sd-list；0 子 Agent 时不渲染 .sd-list 节点；业务背景：TC-SD001-12；影响范围：单卡片布局。
-  if (options.subagents.length > 0) {
-    const listEl = document.createElement("div");
+  if (childRenderModels.length > 0) {
+    listEl = document.createElement("div");
     listEl.className = "sd-list";
 
-    const nowMs = Date.now();
-    for (const child of options.subagents) {
+    for (const model of childRenderModels) {
+      const childId = model.child.id;
       const rowEl = document.createElement("div");
-      rowEl.className = "sd-row";
-      const statusMeta = getSubagentStatusMeta(child);
-      const statusText = formatSubagentStatusWithElapsed(child, nowMs);
-      const title = getSubagentDisplayTitle(child);
-      const modelText = formatProviderModel(child);
-      const thinkingOption = getSubagentThinkingOption(child);
-      const modelWithThinking = thinkingOption ? `${modelText} · ${thinkingOption}` : modelText;
-      const tokenDetails = getSubagentTokenDetails(child.lastUsage, child.provider);
-      const fallbackCtx = !tokenDetails.fullText ? formatContextTokens(child.lastUsage) : "";
-      const tokenTooltip = tokenDetails.fullText || (fallbackCtx ? `ctx ${fallbackCtx}` : "");
-      // 原因：读取当前子 Agent 评估与聚合小模型摘要，用于行内告警徽标、摘要展示及 Steer 门控（子行不渲染自动纠偏徽标）；业务背景：TC-SD001-21；影响范围：.sd-row。
-      const subHud = hudResolved.subagentEvaluations?.[child.id] ?? null;
-      const subEval = subHud?.evaluation ?? null;
-      const subIssues = subEval?.liveIssues ?? [];
-      const subAlertCount = subIssues.length + (subEval?.testStatus?.status === "failed" ? 1 : 0);
-      const subHasAlert = Boolean(subEval?.hasActiveAlert) || subAlertCount > 0;
-      const subSummaryState = hudResolved.remoteState?.subagentSummaries?.[child.id] ?? null;
-
-      rowEl.title = `${title} · ${statusText} · ${modelWithThinking}${tokenTooltip ? ` · ${tokenTooltip}` : ""}`;
+      rowEl.className = model.rowHighlightClass;
+      rowEl.title = model.rowTitleAttr;
       rowEl.addEventListener("click", () => {
-        options.onSelectSubagent(child);
+        const latestOpts = getLatestOptions();
+        const latestChild = latestOpts.subagents.find((s) => s.id === childId) ?? model.child;
+        latestOpts.onSelectSubagent(latestChild);
       });
 
       const rowMainEl = document.createElement("div");
@@ -1748,31 +2554,31 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
       rowTopEl.className = "sd-row-top";
 
       const dotEl = document.createElement("span");
-      dotEl.className = statusMeta.pulse ? "sd-dot sd-dot-pulse" : "sd-dot";
-      dotEl.style.setProperty("background-color", getToneColor(statusMeta.tone));
-      dotEl.title = statusText;
+      dotEl.className = model.statusMeta.pulse ? "sd-dot sd-dot-pulse" : "sd-dot";
+      dotEl.style.setProperty("background-color", getToneColor(model.statusMeta.tone));
+      dotEl.title = model.statusText;
       rowTopEl.appendChild(dotEl);
 
       const titleEl = document.createElement("span");
       titleEl.className = "sd-title";
-      titleEl.textContent = title;
+      titleEl.textContent = model.title;
       rowTopEl.appendChild(titleEl);
 
-      // 原因：子任务存在告警时在标题行渲染行内告警徽标，高危用 danger 配色、其余用 warning 配色；业务背景：TC-SD001-21；影响范围：.sd-row-alert-badge。
-      if (subHasAlert) {
+      // 原因：子任务存在告警时在标题与右对齐状态胶囊之间渲染行内告警徽标，高危用 danger 配色、其余用 warning 配色；业务背景：TC-SD001-21 与用户微调 1；影响范围：.sd-row-alert-badge。
+      if (model.subHasAlert) {
         const rowAlertEl = document.createElement("span");
-        rowAlertEl.className =
-          (subEval?.activeHighIssues.length ?? 0) > 0
-            ? "sd-row-alert-badge sd-row-alert-badge-high"
-            : "sd-row-alert-badge";
-        const leadIssue = subIssues[0]?.text ?? subEval?.testStatus?.text ?? "告警";
-        rowAlertEl.textContent = subAlertCount > 1 ? `${subAlertCount} 告警 · ${leadIssue}` : leadIssue;
+        rowAlertEl.className = model.subHasHighAlert
+          ? "sd-row-alert-badge sd-row-alert-badge-high"
+          : "sd-row-alert-badge";
+        rowAlertEl.textContent = model.subAlertText;
+        rowAlertEl.title = model.subAlertText;
         rowTopEl.appendChild(rowAlertEl);
       }
 
+      // 原因：按用户明确微调 1 将子行状态胶囊置于 .sd-row-top 最右侧保持右对齐；业务背景：模块 4 微调 1；影响范围：.sd-status。
       const statusEl = document.createElement("span");
-      statusEl.className = `sd-status sd-status-${statusMeta.tone}`;
-      statusEl.textContent = statusText;
+      statusEl.className = `sd-status sd-status-${model.statusMeta.tone}`;
+      statusEl.textContent = model.statusText;
       rowTopEl.appendChild(statusEl);
       rowMainEl.appendChild(rowTopEl);
 
@@ -1782,113 +2588,93 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
       const modelGroupEl = document.createElement("span");
       modelGroupEl.className = "sd-model-group";
 
+      // 原因：按用户明确微调 2 省略首段 provider 前缀展示精简模型名，同时在 title 保留完整 provider/model；业务背景：模块 4 微调 2；影响范围：.sd-model。
       const modelEl = document.createElement("span");
       modelEl.className = "sd-model";
-      modelEl.textContent = modelText;
+      modelEl.textContent = model.compactModelText;
+      modelEl.title = model.fullModelText;
       modelGroupEl.appendChild(modelEl);
 
-      if (thinkingOption) {
+      if (model.thinkingOption) {
         const thinkingEl = document.createElement("span");
         thinkingEl.className = "sd-thinking";
-        thinkingEl.textContent = thinkingOption;
+        thinkingEl.textContent = model.thinkingOption;
         modelGroupEl.appendChild(thinkingEl);
+      }
+
+      // 原因：将「摘要生成中...」收敛为 .sd-meta 行内轻量灰标「· 摘要中」，不再独立占第 3 行；业务背景：模块 4 收敛空洞占位；影响范围：.sd-meta。
+      if (model.subSummaryRunningInline) {
+        const summarizingEl = document.createElement("span");
+        summarizingEl.className = "sd-summarizing-tag";
+        summarizingEl.textContent = "· 摘要中";
+        modelGroupEl.appendChild(summarizingEl);
       }
       metaEl.appendChild(modelGroupEl);
 
-      const tokenParts = [
-        tokenDetails.contextText,
-        tokenDetails.inputText,
-        tokenDetails.outputText,
-        tokenDetails.cacheText,
-      ].filter(Boolean);
-      if (tokenParts.length === 0 && fallbackCtx) {
-        tokenParts.push(`ctx ${fallbackCtx}`);
-      }
-
-      if (tokenParts.length > 0) {
+      const tokenItemEls: DomElement[] = [];
+      if (model.tokenParts.length > 0) {
         const tokensEl = document.createElement("span");
         tokensEl.className = "sd-tokens";
-        for (const part of tokenParts) {
+        for (const part of model.tokenParts) {
           const itemEl = document.createElement("span");
           itemEl.className = "sd-token-item";
           itemEl.textContent = part;
           tokensEl.appendChild(itemEl);
+          tokenItemEls.push(itemEl);
         }
         metaEl.appendChild(tokensEl);
       }
       rowMainEl.appendChild(metaEl);
 
-      // 原因：从远端聚合 subagentSummaries 读取子任务小模型摘要并在 .sd-row-summary 中展示阻塞/进展/目标；业务背景：TC-SD001-21；影响范围：.sd-row-summary。
-      if (subSummaryState) {
-        const subSummary = subSummaryState.summary;
-        if (subSummary) {
-          const summaryBits: string[] = [];
-          if (subSummary.blocked) summaryBits.push(`⛔ ${subSummary.blocked}`);
-          if (subSummary.progressCurrent) summaryBits.push(subSummary.progressCurrent);
-          else if (subSummary.progressDone) summaryBits.push(subSummary.progressDone);
-          else if (subSummary.goal) summaryBits.push(subSummary.goal);
-          if (subSummary.reviewFindings.length > 0) {
-            const firstFinding = subSummary.reviewFindings[0]!;
-            summaryBits.push(`⚖AI ${firstFinding.fixed ? "✓" : "!"}${firstFinding.issue}`);
-          }
-          if (summaryBits.length > 0) {
-            const rowSummaryEl = document.createElement("div");
-            rowSummaryEl.className = subSummary.blocked
-              ? "sd-row-summary sd-row-summary-blocked"
-              : "sd-row-summary";
-            rowSummaryEl.textContent = summaryBits.join(" · ");
-            rowMainEl.appendChild(rowSummaryEl);
-          }
-        } else if (subSummaryState.summaryRunning) {
-          const rowSummaryEl = document.createElement("div");
-          rowSummaryEl.className = "sd-row-summary";
-          rowSummaryEl.textContent = "摘要生成中...";
-          rowMainEl.appendChild(rowSummaryEl);
-        }
+      // 原因：仅当存在经过假阻塞清洗后的真实阻塞或有效进展/复核摘要时渲染第 3 行，并带 title 悬停全文；业务背景：模块 3 & 模块 4；影响范围：.sd-row-summary。
+      if (model.subSummaryText) {
+        const rowSummaryEl = document.createElement("div");
+        rowSummaryEl.className = model.normalizedSubBlocked
+          ? "sd-row-summary sd-row-summary-blocked"
+          : "sd-row-summary";
+        rowSummaryEl.textContent = model.subSummaryText;
+        rowSummaryEl.title = model.subSummaryText;
+        rowMainEl.appendChild(rowSummaryEl);
       }
 
       rowEl.appendChild(rowMainEl);
 
-      // 原因：仅当子 Agent 处于 running、存在可被服务端复核的 liveIssues 且提供 onSteerSubagent 时渲染行内 Steer 按钮，并与归档按钮统一放在 .sd-row-actions；业务背景：CR P1-2 单纯 testStatus=failed 不渲染无效 Steer 按钮，且优先传高危 issueKey；影响范围：.sd-row-actions。
-      const subTopIssueKey = pickPreferredSteerIssueKey(subEval);
-      const canSteerSubagent =
-        child.status === "running" &&
-        subIssues.length > 0 &&
-        Boolean(subTopIssueKey) &&
-        Boolean(options.onSteerSubagent);
-      const canArchiveChild = canArchiveSubagent(child);
-      if (canSteerSubagent || canArchiveChild) {
+      if (model.canSteerSubagent || model.canArchiveChild) {
         const rowActionsEl = document.createElement("div");
         rowActionsEl.className = "sd-row-actions";
 
-        if (canSteerSubagent) {
+        if (model.canSteerSubagent && model.subTopIssueKey) {
+          const issueKeyForChild = model.subTopIssueKey;
           rowActionsEl.appendChild(
             createSteerButton(
               document,
               "sd-row-steer-btn",
-              Boolean(subHud?.steerPending),
-              subHud?.activeTurnId,
+              model.subSteerPending,
+              model.subActiveTurnId,
               () => {
-                void options.onSteerSubagent?.(child, subTopIssueKey);
+                const latestOpts = getLatestOptions();
+                const latestChild = latestOpts.subagents.find((s) => s.id === childId) ?? model.child;
+                void latestOpts.onSteerSubagent?.(latestChild, issueKeyForChild);
               },
             ),
           );
         }
 
-        if (canArchiveChild) {
+        if (model.canArchiveChild) {
           const archiveBtn = document.createElement("button");
           archiveBtn.type = "button";
           archiveBtn.className = "sd-archive-btn";
-          const isArchiving = options.archivingIds.has(child.id);
-          archiveBtn.disabled = isArchiving;
-          archiveBtn.textContent = isArchiving ? "归档中" : "归档";
+          archiveBtn.disabled = model.isArchiving;
+          archiveBtn.textContent = model.isArchiving ? "归档中" : "归档";
           archiveBtn.addEventListener("click", (event) => {
             event.stopPropagation();
             event.preventDefault();
             if (archiveBtn.disabled) return;
             archiveBtn.disabled = true;
             archiveBtn.textContent = "归档中";
-            void options.onArchiveSubagent(child);
+            const latestOpts = getLatestOptions();
+            const latestChild = latestOpts.subagents.find((s) => s.id === childId) ?? model.child;
+            void latestOpts.onArchiveSubagent(latestChild);
           });
           rowActionsEl.appendChild(archiveBtn);
         }
@@ -1896,17 +2682,62 @@ export function syncSubagentDock(options: SyncSubagentDockOptions, allowRetry = 
         rowEl.appendChild(rowActionsEl);
       }
 
+      rowsById.set(childId, { rowEl, dotEl, statusEl, tokenItemEls });
       listEl.appendChild(rowEl);
     }
 
     cardEl.appendChild(listEl);
+
+    // 原因：当子 Agent 超过 3 条时在列表底部渲染滑动提示栏，并监听 scroll 动态切换底部提示文案；<=3 条时不渲染；业务背景：模块 4 3 条可视滑动；影响范围：.sd-scroll-footer。
+    if (childRenderModels.length > VISIBLE_SUBAGENT_ROWS) {
+      const scrollFooterEl = document.createElement("div");
+      scrollFooterEl.className = "sd-scroll-footer";
+      scrollFooterEl.textContent = formatScrollFooterText(listEl, childRenderModels.length);
+      const boundListEl = listEl;
+      const totalRows = childRenderModels.length;
+      boundListEl.addEventListener("scroll", () => {
+        scrollFooterEl.textContent = formatScrollFooterText(boundListEl, totalRows);
+      });
+      cardEl.appendChild(scrollFooterEl);
+    }
   }
 
   dockEl.replaceChildren(cardEl);
 
-  if (dockEl.parentElement !== slot.surface || dockEl.nextElementSibling !== slot.next) {
-    slot.surface.insertBefore(dockEl, slot.next);
+  // 原因：挂载完成后立即计算前 3 条高度 max-height 并恢复重建前的滚动位置；业务背景：模块 1.4 与模块 4；影响范围：.sd-list。
+  if (listEl) {
+    applyThreeRowListMaxHeight(listEl, childRenderModels.length);
+    if (prevScrollTop > 0) {
+      listEl.scrollTop = prevScrollTop;
+      const scrollFooterEl = cardEl.querySelector(".sd-scroll-footer");
+      if (scrollFooterEl) {
+        scrollFooterEl.textContent = formatScrollFooterText(listEl, childRenderModels.length);
+      }
+    }
   }
+
+  const observedComposerCard = bindDockResizeObserver(
+    options.parentAgentId,
+    dockEl,
+    slot.surface,
+    slot.next,
+    listEl,
+    childRenderModels.length,
+  );
+
+  mountedCardsByParent.set(options.parentAgentId, {
+    structureKey,
+    cardEl,
+    mainMetricsEl,
+    mainElapsedEl,
+    mainTokensEl,
+    listEl,
+    rowsById,
+    observedSurface: slot.surface,
+    observedComposer: slot.next,
+    observedComposerCard,
+    latestOptions: options,
+  });
 }
 
 // 原因：导出语义化别名并保留原有 syncSubagentDock / unmountSubagentDock 兼容旧单测与调用方；业务背景：插件重命名为 session-dock；影响范围：web.ts 导出接口。

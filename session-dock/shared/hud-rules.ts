@@ -156,29 +156,590 @@ const CONTRACT_PATTERNS: readonly { category: string; pattern: RegExp }[] = [
   },
 ];
 
-// 原因：在纯函数层内置轻量脱敏正则以保持 shared/hud-rules.ts 无 server/ 依赖，补齐 pwd 键并支持含转义引号的成对单/双引号凭据；业务背景：防止重复失败告警与命令证据漏出明文凭据；影响范围：HUD 脱敏全链路。
+// 原因：在纯函数层内置轻量脱敏正则（支持 Authorization/Bearer/sk-/带空格分号的成对引号凭据/空格分隔 CLI 敏感旗标与内联 kv），且保留换行以便先于 shell 切分执行；业务背景：闭合 CR P1-6 HUD 凭据脱敏顺序漏洞；影响范围：HUD 脱敏全链路。
+const HUD_AUTH_HEADER_RE =
+  /(\bAuthorization\s*[:=]\s*(?:(?:Bearer|Basic|Token|Digest)\s+)?)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|([^\s"',;}\r\n]+))/gi;
 const HUD_QUOTED_SECRET_KV_RE =
-  /(\b(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|pwd|secret)\b\s*[:=]\s*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)')/gi;
+  /((?:--?)?(?:[A-Za-z0-9_-]*[_-])?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|password|passwd|pwd|secret)\b\s*[:=]\s*)(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')/gi;
+// CR P1-6：普通脱敏、失败回显和命令投影共用敏感选项，避免短选项或请求头只在部分路径被遮盖。
+const HUD_SECRET_FLAG = /(?:--?(?:[A-Za-z0-9_-]*[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|password|passwd|pwd|secret|key|auth|authorization|header|cookie|cred|user)|-[pHu])/;
+// 等号形式优先匹配，避免旗标与等号之间的空白被误认成值的起点。
+const HUD_SECRET_FLAG_PREFIX = "(?:^|[\\s;|&(])" + HUD_SECRET_FLAG.source + "(?:\\s*=\\s*|\\s+)";
+const HUD_FLAG_SECRET_RE = new RegExp(
+  "(" + HUD_SECRET_FLAG_PREFIX + ")" + String.raw`(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(?!--)([^\s"'\x60;&|<>()\r\n]+))`,
+  "gi",
+);
 const HUD_INLINE_REDACT_RE =
-  /(\b(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|pwd|secret)\b\s*[:=]\s*)([^\s"',;}\r\n]{4,})/gi;
-const HUD_BEARER_RE = /(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
+  /((?:--?)?(?:[A-Za-z0-9_-]*[_-])?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|password|passwd|pwd|secret)\b\s*[:=]\s*)([^\s"',;}\r\n]{2,})/gi;
+const HUD_BEARER_RE = /(\bBearer\s+)([A-Za-z0-9._~+/=-]{6,})/gi;
 const HUD_SK_RE = /\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b/g;
+// 失败回显可能在采集端已截短。复用敏感选项前缀，带引号的值缺闭引号时遮盖到输入末尾。
+const HUD_ERROR_QUOTED_SECRET_RE = new RegExp(
+  "(" + HUD_SECRET_FLAG_PREFIX + "|" +
+    /\bAuthorization\s*[:=]\s*(?:(?:Bearer|Basic|Token|Digest)\s+)?|\bBearer\s+|(?:--?)?(?:[A-Za-z0-9_-]*[_-])?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|password|passwd|pwd|secret)\b(?:\s*[:=]\s*|\s+)/.source +
+    ")" + String.raw`(["'])(?:\\(?:[\s\S]|$)|(?!\2)[^\\])*(?:\2|$)`,
+  "gi",
+);
 
-// 原因：导出轻量单行脱敏函数供 shared 与 client/web.ts 复用；业务背景：统一前端错误与命令首行脱敏；影响范围：hud-rules 与 client/web.ts。
-export function sanitizeHudLine(raw: string): string {
-  return raw
+// CR P1-6：在安全投影和摘要截断前遮盖凭据，避免分号或长值的残片进入 HUD。
+function redactHudSecrets(raw: string, isErrorOutput = false): string {
+  const isAlreadyRedacted = (val: string): boolean =>
+    !val || val === "[REDACTED]" || val === "undefined" || val === "null";
+  // 容错只用于展示错误回显，避免给语法不完整的原始 Shell 命令补上闭引号。
+  const source = isErrorOutput ? raw.replace(HUD_ERROR_QUOTED_SECRET_RE, "$1$2[REDACTED]$2") : raw;
+  return source
+    .replace(
+      HUD_AUTH_HEADER_RE,
+      (match, prefix: string, dqVal?: string, sqVal?: string, bareVal?: string) => {
+        if (dqVal !== undefined) {
+          return isAlreadyRedacted(dqVal) ? match : `${prefix}"[REDACTED]"`;
+        }
+        if (sqVal !== undefined) {
+          return isAlreadyRedacted(sqVal) ? match : `${prefix}'[REDACTED]'`;
+        }
+        if (bareVal !== undefined && !isAlreadyRedacted(bareVal)) {
+          return `${prefix}[REDACTED]`;
+        }
+        return match;
+      },
+    )
     .replace(HUD_BEARER_RE, "$1[REDACTED]")
     .replace(HUD_SK_RE, "[REDACTED]")
     .replace(HUD_QUOTED_SECRET_KV_RE, (match, prefix: string, dqVal?: string, sqVal?: string) => {
       const quote = dqVal !== undefined ? '"' : "'";
       const val = dqVal ?? sqVal ?? "";
-      if (!val || val === "[REDACTED]" || val === "undefined" || val === "null") return match;
+      if (isAlreadyRedacted(val)) return match;
       return `${prefix}${quote}[REDACTED]${quote}`;
     })
+    .replace(
+      HUD_FLAG_SECRET_RE,
+      (match, prefix: string, dqVal?: string, sqVal?: string, bareVal?: string) => {
+        if (dqVal !== undefined) {
+          return isAlreadyRedacted(dqVal) ? match : `${prefix}"[REDACTED]"`;
+        }
+        if (sqVal !== undefined) {
+          return isAlreadyRedacted(sqVal) ? match : `${prefix}'[REDACTED]'`;
+        }
+        if (bareVal !== undefined && !isAlreadyRedacted(bareVal)) {
+          return `${prefix}[REDACTED]`;
+        }
+        return match;
+      },
+    )
     .replace(HUD_INLINE_REDACT_RE, (match, prefix: string, val: string) => {
-      if (val === "[REDACTED]" || val === "undefined" || val === "null") return match;
+      if (isAlreadyRedacted(val)) return match;
       return `${prefix}[REDACTED]`;
-    })
+    });
+}
+
+// 原因：匹配纯子 Agent 派发/等待命令与非测试外壳语句，防止参数文本含 test 字样时被误判为测试命令；业务背景：修复主 HUD 首行误报 ✓✓ PROMPT=$(cat <<'EOF' ... 通过；影响范围：extractEffectiveTestCommand。
+const NON_TEST_DISPATCH_COMMAND_RE =
+  /^(?:(?:\S*\/)?paseo-profile-run|(?:\S*\/)?paseo\s+(?:run|send|wait|ls|status|attach|kill|archive))\b/i;
+const SHELL_ENV_ASSIGNMENT_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const NON_TEST_BUILTIN_EXEC_RE = /^(?:export|echo|printf|cat|rg|grep|git|sed|awk|curl|test|\[)$/i;
+const DIRECT_TEST_RUNNER_RE = /^(?:pytest|jest|vitest|mocha|playwright)$/i;
+const GRADLE_EXEC_RE = /^gradle\w*$/i;
+const MAVEN_EXEC_RE = /^mvnw?$/i;
+const PKG_MANAGER_EXEC_RE = /^(?:npm|pnpm|yarn|bun)$/i;
+const PKG_RUNNER_EXEC_RE = /^(?:npx|pnpx|bunx)$/i;
+const PYTHON_EXEC_RE = /^python(?:\d+(?:\.\d+)?)?$/i;
+// HUD 命令投影丢弃与脱敏共用的旗标和它的空格分隔值。
+const SENSITIVE_ARG_FLAG_RE = new RegExp("^" + HUD_SECRET_FLAG.source + "$", "i");
+const SAFE_TEST_VALUE_FLAG_RE =
+  /^(?:--tests?|--filter|--grep|--test-name-pattern|--reporter|-k|-t|-m|-c|--config|--project|-w|--workspace)$/i;
+const SAFE_TEST_BOOL_FLAG_RE =
+  /^(?:--info|--run|--verbose|--bail|--coverage|--watchAll=false|--watch=false|--no-watch|-v|-x|-q)$/i;
+const SAFE_TEST_ARG_TOKEN_RE = /^[A-Za-z0-9._:@/-]+$/;
+const SAFE_TEST_FILE_HINT_RE = /\.(?:test|spec)\.[A-Za-z0-9]+$|^tests?\//i;
+const TEST_COMMAND_MAX_LEN = 60;
+
+// 原因：引号感知剥离 shell 命令中的 << / <<- heredoc 正文，同时严格放行 <<< here-string 单行输入不吞后续行；业务背景：闭合 CR P1-5 here-string 漏报与 heredoc 误报；影响范围：extractEffectiveTestCommand。
+function stripShellHeredocs(raw: string): string | null {
+  const lines = raw.split("\n");
+  const kept: string[] = [];
+  const delimiters: { value: string; stripTabs: boolean }[] = [];
+  let quote: "'" | '"' | null = null;
+  let inBackticks = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, "");
+    const active = delimiters[0];
+    if (active) {
+      // POSIX 仅允许 <<- 剥离行首 Tab，普通 heredoc 的空白与尾部空格均属于正文。
+      if ((active.stripTabs ? line.replace(/^\t+/, "") : line) === active.value) delimiters.shift();
+      continue;
+    }
+
+    let start = 0;
+    let commandLine = "";
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i]!;
+      // 反引号内的文本不属于外层命令，保留原文交给词法器判定完整性。
+      if (inBackticks) {
+        if (ch === "\\") i += 1;
+        else if (ch === "`") inBackticks = false;
+        continue;
+      }
+      if (quote === "'") {
+        if (ch === "'") quote = null;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === "\\" && i + 1 < line.length) {
+          i += 1;
+          continue;
+        }
+        if (ch === '"') quote = null;
+        else if (ch === "`") inBackticks = true;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "`") {
+        inBackticks = true;
+        continue;
+      }
+      if (ch === "#") {
+        // 原因：行内非引号注释后的 << 不构成真实 heredoc；业务背景：防止注释吞后续命令；影响范围：stripShellHeredocs。
+        if (i === 0 || /\s/.test(line[i - 1]!)) {
+          break;
+        }
+      }
+      if (ch === "<") {
+        // 原因：严格区分 <<< here-string 与 << / <<- heredoc，遇到 <<< 跳过整个三字符运算符并保留当前行及后续行；业务背景：闭合 CR P1-5 cat <<<fixture\nnpm test 漏报；影响范围：stripShellHeredocs。
+        if (line[i + 1] === "<" && line[i + 2] === "<") {
+          i += 2;
+          continue;
+        }
+        if (line[i + 1] === "<") {
+          // CR P1-5：终止词可含普通标点，正文中的同名前缀不能提前结束 heredoc。
+          const heredocMatch = line.slice(i).match(/^<<(-?)[ \t]*(?:'([^']+)'|"([^"]+)"|([^ \t;&|<>()'"\\`]+))(?=$|[ \t;&|<>()])/);
+          if (heredocMatch) {
+            // 仅移除重定向本身，同行后缀仍须参与词法校验，终止符只从后续整行匹配。
+            const value = (heredocMatch[2] ?? heredocMatch[3] ?? heredocMatch[4])!;
+            delimiters.push({ value, stripTabs: heredocMatch[1] === "-" });
+            commandLine += `${line.slice(start, i)} `;
+            start = i + heredocMatch[0].length;
+            i = start - 1;
+          }
+        }
+      }
+    }
+
+    kept.push(commandLine + line.slice(start));
+  }
+
+  // 未见终止行时整条记录不完整，省略其中所有测试投影。
+  return delimiters.length > 0 ? null : kept.join("\n");
+}
+
+interface ShellLexToken {
+  readonly value: string;
+  readonly quoted: boolean;
+}
+
+interface ShellLexSegment {
+  readonly tokens: readonly ShellLexToken[];
+  readonly valid: boolean;
+}
+
+// 原因：词法识别单/双引号与引号外 shell 控制运算符（;、&&、||、|、\n），将命令拆分为可信 token 片段并标记未闭合引号等不可靠片段；业务背景：闭合 CR P1-5 引号参数内测试词误报与不可靠片段省略展示；影响范围：extractEffectiveTestCommand。
+function lexShellSegments(raw: string): ShellLexSegment[] | null {
+  const segments: ShellLexSegment[] = [];
+  let currentTokens: ShellLexToken[] = [];
+  let currentBuf = "";
+  let currentTokenStarted = false;
+  let currentTokenQuoted = false;
+  let quote: "'" | '"' | null = null;
+  let inBackticks = false;
+  let segmentValid = true;
+
+  const flushToken = (): void => {
+    if (currentTokenStarted) {
+      currentTokens.push({ value: currentBuf, quoted: currentTokenQuoted });
+      currentBuf = "";
+      currentTokenStarted = false;
+      currentTokenQuoted = false;
+    }
+  };
+
+  const flushSegment = (): void => {
+    flushToken();
+    if (currentTokens.length > 0 || !segmentValid) {
+      segments.push({ tokens: currentTokens, valid: segmentValid });
+      currentTokens = [];
+    }
+    segmentValid = true;
+  };
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    // 反引号内的分隔符不切分外层命令，只有配对后才能继续检查其他片段。
+    if (inBackticks) {
+      if (ch === "\\") i += 1;
+      else if (ch === "`") inBackticks = false;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        currentBuf += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < raw.length) {
+        const next = raw[i + 1]!;
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          currentBuf += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === "`") {
+        inBackticks = true;
+        segmentValid = false;
+      } else {
+        currentBuf += ch;
+      }
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1]!;
+      if (next === "\n") {
+        // 原因：支持反斜杠续行符；业务背景：避免多行测试命令被错误截断；影响范围：lexShellSegments。
+        i += 1;
+        continue;
+      }
+      currentTokenStarted = true;
+      currentBuf += next;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      currentTokenStarted = true;
+      currentTokenQuoted = true;
+      continue;
+    }
+    if (ch === "`") {
+      // 原因：遇到反引号命令替换视为无法可靠解析的复杂片段并标记失效；业务背景：闭合 CR P1-5 不可靠片段省略命令展示；影响范围：lexShellSegments。
+      inBackticks = true;
+      segmentValid = false;
+      currentTokenStarted = true;
+      continue;
+    }
+    if (ch === "#" && !currentTokenStarted) {
+      while (i < raw.length && raw[i] !== "\n") {
+        i += 1;
+      }
+      if (i < raw.length && raw[i] === "\n") {
+        flushSegment();
+      }
+      continue;
+    }
+    if (ch === "\n" || ch === ";") {
+      flushSegment();
+      continue;
+    }
+    if (ch === "&" && raw[i + 1] === "&") {
+      flushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      flushSegment();
+      if (raw[i + 1] === "|") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      flushToken();
+      continue;
+    }
+    currentTokenStarted = true;
+    currentBuf += ch;
+  }
+
+  // 任何未闭合引号使整条命令不可解释，已识别的前段测试也一并省略。
+  if (quote !== null || inBackticks) return null;
+  flushSegment();
+  return segments;
+}
+
+function commandBasename(execToken: string): string {
+  const idx = execToken.lastIndexOf("/");
+  return idx >= 0 ? execToken.slice(idx + 1) : execToken;
+}
+
+function isSafeDisplayToken(token: ShellLexToken): boolean {
+  if (token.quoted) return false;
+  const val = token.value;
+  if (!val || val.includes("[REDACTED]") || val.includes("=")) return false;
+  if (/^sk-|^Bearer$/i.test(val)) return false;
+  return SAFE_TEST_ARG_TOKEN_RE.test(val);
+}
+
+// CR P1-5：按 node --help 识别占用下一词元的常见 Node 选项，避免把值误当成脚本入口。
+const NODE_OPTIONS_WITH_VALUE = new Set([
+  "-r", "-e", "-C", "-p", "--require", "--import", "--loader", "--experimental-loader",
+  "--eval", "--print", "--conditions", "--env-file", "--env-file-if-exists", "--input-type",
+  "--title", "--diagnostic-dir", "--redirect-warnings",
+  "--cpu-prof-dir", "--cpu-prof-name", "--cpu-prof-interval",
+  "--heap-prof-dir", "--heap-prof-name", "--heap-prof-interval",
+  "--report-directory", "--report-dir", "--report-filename", "--report-signal",
+  "--test-name-pattern", "--test-skip-pattern", "--test-reporter", "--test-reporter-destination",
+  "--test-shard", "--test-concurrency", "--test-timeout", "--test-isolation", "--experimental-test-isolation",
+  "--test-coverage-branches", "--test-coverage-functions", "--test-coverage-lines",
+  "--test-coverage-exclude", "--test-coverage-include",
+]);
+
+// 原因：仅投影安全测试程序名、安全子命令与安全路径/测试选择器参数，彻底丢弃敏感旗标与可疑值参数；业务背景：闭合 CR P1-6 安全展示边界；影响范围：extractEffectiveTestCommand。
+function projectSafeTestCommand(rawTokens: readonly ShellLexToken[]): string | null {
+  let idx = 0;
+  // 原因：剥离前置环境变量赋值及 env 包装命令，定位真实可执行程序；业务背景：区分真实测试命令与纯变量赋值；影响范围：projectSafeTestCommand。
+  while (idx < rawTokens.length) {
+    const tok = rawTokens[idx]!;
+    if (!tok.quoted && SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(tok.value)) {
+      idx += 1;
+      continue;
+    }
+    if (!tok.quoted && commandBasename(tok.value) === "env") {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  const tokens = rawTokens.slice(idx);
+  if (tokens.length === 0) return null;
+
+  const execToken = tokens[0]!;
+  if (execToken.quoted || !execToken.value) return null;
+  const execRaw = execToken.value;
+  const base = commandBasename(execRaw);
+  if (NON_TEST_BUILTIN_EXEC_RE.test(base)) return null;
+
+  const headPair = tokens[1] && !tokens[1].quoted ? `${execRaw} ${tokens[1].value}` : execRaw;
+  if (NON_TEST_DISPATCH_COMMAND_RE.test(headPair)) return null;
+
+  let prefix: string[] | null = null;
+  let restStart = 1;
+
+  if (PKG_MANAGER_EXEC_RE.test(base)) {
+    const sub = tokens[1];
+    if (!sub || sub.quoted) return null;
+    if (sub.value === "test") {
+      prefix = [execRaw, "test"];
+      restStart = 2;
+    } else if (sub.value === "run") {
+      const script = tokens[2];
+      if (!script || script.quoted || !/\btest\b|test/i.test(script.value) || !isSafeDisplayToken(script)) {
+        return null;
+      }
+      prefix = [execRaw, "run", script.value];
+      restStart = 3;
+    } else if (sub.value === "exec" || sub.value === "dlx") {
+      const runner = tokens[2];
+      if (!runner || runner.quoted || !DIRECT_TEST_RUNNER_RE.test(commandBasename(runner.value))) {
+        return null;
+      }
+      prefix = [execRaw, sub.value, runner.value];
+      restStart = 3;
+    } else {
+      return null;
+    }
+  } else if (PKG_RUNNER_EXEC_RE.test(base)) {
+    let runnerIdx = 1;
+    while (runnerIdx < tokens.length && !tokens[runnerIdx]!.quoted && /^-(?:y|-yes|-no-install)$/.test(tokens[runnerIdx]!.value)) {
+      runnerIdx += 1;
+    }
+    const runner = tokens[runnerIdx];
+    if (!runner || runner.quoted || !DIRECT_TEST_RUNNER_RE.test(commandBasename(runner.value))) {
+      return null;
+    }
+    prefix = [execRaw, runner.value];
+    restStart = runnerIdx + 1;
+  } else if (DIRECT_TEST_RUNNER_RE.test(base)) {
+    prefix = [execRaw];
+    restStart = 1;
+  } else if (GRADLE_EXEC_RE.test(base)) {
+    const hasTestTask = tokens
+      .slice(1)
+      .some((t) => !t.quoted && !t.value.startsWith("-") && /(?:test|check|compileJava)/i.test(t.value));
+    if (!hasTestTask) return null;
+    prefix = [execRaw];
+    restStart = 1;
+  } else if (MAVEN_EXEC_RE.test(base)) {
+    const hasTestGoal = tokens
+      .slice(1)
+      .some((t) => !t.quoted && !t.value.startsWith("-") && /(?:test|verify|compile)/i.test(t.value));
+    if (!hasTestGoal) return null;
+    prefix = [execRaw];
+    restStart = 1;
+  } else if ((base === "go" || base === "cargo") && tokens[1] && !tokens[1].quoted && tokens[1].value === "test") {
+    prefix = [execRaw, "test"];
+    restStart = 2;
+  } else if (base === "node") {
+    // Node 选项只出现在脚本入口之前。带值选项消耗下一个 token，等号形式已内联值。
+    let testFlagIdx = 1;
+    for (; testFlagIdx < tokens.length; testFlagIdx += 1) {
+      const value = tokens[testFlagIdx]!.value;
+      if (value === "--test") break;
+      if (!value.startsWith("-") || value === "--" || value === "-") return null;
+      // 带值选项的下一个词元即使写作 --test，也仍然属于选项值。
+      if (NODE_OPTIONS_WITH_VALUE.has(value)) {
+        testFlagIdx += 1;
+      }
+    }
+    if (testFlagIdx >= tokens.length) return null;
+    prefix = [execRaw, "--test"];
+    restStart = testFlagIdx + 1;
+  } else if (
+    PYTHON_EXEC_RE.test(base) &&
+    tokens[1] &&
+    !tokens[1].quoted &&
+    tokens[1].value === "-m" &&
+    tokens[2] &&
+    !tokens[2].quoted &&
+    /^(?:pytest|unittest)$/i.test(tokens[2].value)
+  ) {
+    prefix = [execRaw, "-m", tokens[2].value];
+    restStart = 3;
+  } else {
+    return null;
+  }
+
+  const safeParts: string[] = [...prefix];
+  for (let i = restStart; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    const val = tok.value;
+    if (!val || val === "--") continue;
+    if (val.includes("[REDACTED]") || val.includes("=")) continue;
+    if (SENSITIVE_ARG_FLAG_RE.test(val)) {
+      // 原因：丢弃敏感旗标及其空格分隔的参数值，防止凭据残片进入 HUD；业务背景：闭合 CR P1-6；影响范围：projectSafeTestCommand。
+      i += 1;
+      continue;
+    }
+    if (!tok.quoted && SAFE_TEST_BOOL_FLAG_RE.test(val)) {
+      safeParts.push(val);
+      continue;
+    }
+    if (!tok.quoted && SAFE_TEST_VALUE_FLAG_RE.test(val)) {
+      const nextTok = tokens[i + 1];
+      if (nextTok && isSafeDisplayToken(nextTok) && !nextTok.value.startsWith("-")) {
+        safeParts.push(val, nextTok.value);
+        i += 1;
+      }
+      continue;
+    }
+    if (!tok.quoted && val.startsWith("-")) {
+      // 原因：未知选项默认丢弃；若紧随其后的非选项值不像安全测试文件路径，一并丢弃以防未知凭据旗标泄漏值；业务背景：闭合 CR P1-6；影响范围：projectSafeTestCommand。
+      const nextTok = tokens[i + 1];
+      if (nextTok && !nextTok.value.startsWith("-") && !SAFE_TEST_FILE_HINT_RE.test(nextTok.value)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (isSafeDisplayToken(tok)) {
+      safeParts.push(val);
+    }
+  }
+
+  const compact = sanitizeHudLine(safeParts.join(" ")).slice(0, TEST_COMMAND_MAX_LEN).trim();
+  return compact || null;
+}
+
+// CR P1-5/P1-6：先排除 heredoc 正文并校验原始命令，再脱敏和切分，避免替换掩盖不完整的 Shell 语法。
+export function extractEffectiveTestCommand(cmdRaw: string): string | null {
+  if (!cmdRaw || !cmdRaw.trim()) return null;
+  // 正文可包含任意引号。词法器只检查剥离正文后的原始命令，未闭合时省略整条 HUD 测试投影。
+  const withoutHeredoc = stripShellHeredocs(cmdRaw);
+  if (withoutHeredoc === null || lexShellSegments(withoutHeredoc) === null) return null;
+  // 仍以脱敏后的词元构造展示内容，确保凭据内的空格和分号不进入 HUD。
+  const segments = lexShellSegments(redactHudSecrets(withoutHeredoc));
+  if (segments === null) return null;
+  let matchedCommand: string | null = null;
+
+  for (const segment of segments) {
+    if (!segment.valid || segment.tokens.length === 0) continue;
+    const projected = projectSafeTestCommand(segment.tokens);
+    if (projected) {
+      matchedCommand = projected;
+    }
+  }
+
+  return matchedCommand;
+}
+
+// 原因：识别小模型在无真实阻塞时输出的否定/过程性假阻塞分句，按分句/转折拆解剔除假阻塞并保留真实阻塞；业务背景：闭合 CR P1-4 否定前缀吞掉后半句真实阻塞；影响范围：server/summarizer.ts、client/web.ts、index.client.tsx。
+const NO_BLOCKED_EXACT_RE =
+  /^(?:none|null|n\/a|na|nil|no\s+blockers?|no\s+blocking(?:\s+issues?)?|nothing\s+blocked|无|无阻塞|暂无|暂无阻塞|没有|没有阻塞|目前无阻塞|当前无阻塞|尚无阻塞|暂未阻塞|未阻塞)[。！!；;，,.\s]*$/i;
+const NO_BLOCKED_CLAUSE_RE =
+  /^(?:未观察到|未发现|暂未发现|未检测到|未出现|暂无|目前无|当前无|暂时无|尚无|没有|无)(?:任何|明显|明确|实质性?)?(?:阻塞|阻断|卡点)(?:项|点|问题|情况)?$/i;
+const NO_BLOCKED_TRIGGER_RE =
+  /(?:(?:未观察到|未发现|暂未发现|未检测到|未出现|暂无|目前无|当前无|暂时无|尚无|没有|无)(?:任何|明显|明确|实质性?)?(?:阻塞|阻断|卡点)|no\s+blockers?|no\s+blocking(?:\s+issues?)?|nothing\s+blocked)/i;
+const LEADING_TRANSITION_RE =
+  /^(?:但是|但|不过|然而|只是|唯独|并且|且|同时|而|however|but|yet)\s*/i;
+const RUNNING_PROCESS_EXCUSE_RE =
+  /(?:正在对|正在执行|正在运行|正在处理|正在进行|仍在执行|仍在运行|仍在处理|仍在进行|工具仍在|尚未完成|还未完成|编辑尚未完成|尚未返回|还未返回|等待.{0,12}(?:返回|完成结果)|执行中|运行中|处理中|进行中|in\s+progress|still\s+running)/i;
+const REAL_BLOCKED_HINT_RE =
+  /(?:等待用户|待用户|等待批准|待批准|待审批|等待审批|需要确认|请确认|权限不足|无权限|拒绝|报错|失败|超时|缺少凭据|无法连接|不可用|被占用|缺失|403|401|500|502|503|504|waiting\s+for\s+user|approval|permission\s+denied|failed|error|timeout)/i;
+
+/** 清洗摘要中的 blocked 文本：按分句剔除明确无阻塞否定句与纯工具运行过程描述，保留后续分句中的真实阻塞描述。 */
+export function normalizeBlockedText(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!trimmed) return null;
+
+  const core = trimmed.replace(/^(?:⛔|⚠️|⚠|[-•*]+\s*)+/, "").trim();
+  if (!core) return null;
+
+  if (NO_BLOCKED_EXACT_RE.test(core)) {
+    return null;
+  }
+  if (!NO_BLOCKED_TRIGGER_RE.test(core)) {
+    return trimmed;
+  }
+
+  // 原因：在存在无阻塞声明时按句读、括注及紧贴转折词拆分分句，逐句过滤否定句与纯执行过程描述，保留其余真实阻塞分句；业务背景：闭合 CR P1-4；影响范围：normalizeBlockedText。
+  const normalizedSeparators = core
+    .replace(/(阻塞|阻断|卡点)(?=(?:但是|但|不过|然而))/g, "$1；")
+    .replace(/[（(]([^（）()]+)[）)]/g, "；$1；");
+  const rawClauses = normalizedSeparators.split(/[；;。！!，,]+/);
+  const keptClauses: string[] = [];
+
+  for (const rawClause of rawClauses) {
+    const cleaned = rawClause.trim().replace(LEADING_TRANSITION_RE, "").trim();
+    if (!cleaned) continue;
+    if (NO_BLOCKED_EXACT_RE.test(cleaned) || NO_BLOCKED_CLAUSE_RE.test(cleaned)) {
+      continue;
+    }
+    if (RUNNING_PROCESS_EXCUSE_RE.test(cleaned) && !REAL_BLOCKED_HINT_RE.test(cleaned)) {
+      continue;
+    }
+    keptClauses.push(cleaned);
+  }
+
+  if (keptClauses.length === 0) {
+    return null;
+  }
+  return keptClauses.join("，");
+}
+
+// 原因：导出轻量单行脱敏函数供 shared 与 client/web.ts 复用；业务背景：统一前端错误与命令首行脱敏；影响范围：hud-rules 与 client/web.ts。
+export function sanitizeHudLine(raw: string): string {
+  return redactHudSecrets(raw)
     .replace(/[\r\n]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -266,6 +827,9 @@ export function toolStepOf(item: AgentTimelineItem | unknown, at: number, turnId
       ? asString(metadata.kind) || asString(detail.label) || "tool"
       : rawName;
   const type = asString(detail.type);
+  // 失败详情与工具错误都可能回显凭据，先清洗完整来源，再应用各字段长度限制。
+  const rawOutput = type === "shell" ? asString(detail.output) : asText(detail.output);
+  const errorOutput = statusRaw === "failed" ? redactHudSecrets(rawOutput, true) : rawOutput;
 
   let input = "";
   let output = "";
@@ -273,7 +837,7 @@ export function toolStepOf(item: AgentTimelineItem | unknown, at: number, turnId
   switch (type) {
     case "shell":
       input = asString(detail.command);
-      output = `${asText(detail.exitCode)}:${clip(asString(detail.output))}`;
+      output = `${asText(detail.exitCode)}:${clip(errorOutput)}`;
       label = asString(detail.command);
       break;
     case "read":
@@ -314,11 +878,11 @@ export function toolStepOf(item: AgentTimelineItem | unknown, at: number, turnId
       break;
     default:
       input = clip(asText(detail.input));
-      output = clip(asText(detail.output));
+      output = clip(errorOutput);
       label = asString(metadata.title) || rawName;
   }
 
-  const error = raw.error === null || raw.error === undefined ? "" : asText(raw.error);
+  const error = raw.error == null ? "" : redactHudSecrets(asText(raw.error), true);
   const title = rawName === "other" || !rawName ? asString(metadata.title) : "";
   const durationMs =
     typeof detail.durationMs === "number" && Number.isFinite(detail.durationMs)
@@ -337,7 +901,7 @@ export function toolStepOf(item: AgentTimelineItem | unknown, at: number, turnId
       statusRaw === "running" || statusRaw === "failed" || statusRaw === "canceled"
         ? statusRaw
         : "completed",
-    errorText: clip(`${error} ${type === "shell" ? asString(detail.output) : asText(detail.output)}`.trim(), 600),
+    errorText: clip(`${error} ${errorOutput}`.trim(), 600),
     label: oneLine(label || name),
     at,
     durationMs,
@@ -619,8 +1183,10 @@ export function evaluateSessionHud(input: EvaluateSessionHudInput): SessionHudEv
 
     if (item.detail && typeof item.detail === "object" && (item.detail as { type?: unknown }).type === "shell") {
       const cmdRaw = asString((item.detail as { command?: unknown }).command);
-      if (cmdRaw && TEST_COMMAND_RE.test(cmdRaw)) {
-        latestTest = { step, command: sanitizeHudLine(cmdRaw).slice(0, 80) };
+      // 原因：剥离 heredoc 正文并跳过子 Agent 派发/等待命令后再匹配测试命令，且截短为 <=60 字符精简文本；业务背景：彻底消除 PROMPT=$(cat <<'EOF' ...) 误判为测试通过；影响范围：latestTest。
+      const effectiveTestCmd = cmdRaw ? extractEffectiveTestCommand(cmdRaw) : null;
+      if (effectiveTestCmd) {
+        latestTest = { step, command: effectiveTestCmd };
       }
     }
   }
@@ -740,7 +1306,8 @@ export function evaluateSessionHud(input: EvaluateSessionHudInput): SessionHudEv
     if (step.status === "running") {
       testStatus = { command, status: "running", text: `◐ ${command} 运行中` };
     } else if (step.status === "failed") {
-      const errLine = sanitizeHudLine(step.errorText).slice(0, 60);
+      // errorText 已在完整错误源上脱敏，此处仅归一化空白并限制展示宽度。
+      const errLine = oneLine(step.errorText, 600).slice(0, 60);
       testStatus = {
         command,
         status: "failed",

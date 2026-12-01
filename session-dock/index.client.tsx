@@ -23,6 +23,7 @@ import { SubagentResultCard, SubagentTaskCard } from "./client/timeline-cards";
 import { SessionTimelineMonitor } from "./client/timeline-monitor";
 import {
   aggregateDockAlertState,
+  expandDockUiState,
   isMainDockAgent,
   reconcileDockUiState,
   readDockUiState,
@@ -30,12 +31,15 @@ import {
   writeDockUiState,
 } from "./client/ui-state";
 import {
+  isSubagentDockMounted,
   isWebEnvironment,
   navigateToSubagent,
   syncSubagentDock,
   unmountSubagentDock,
   type TimerHandle,
 } from "./client/web";
+// 原因：引入统一假阻塞清洗函数，避免缓存旧摘要中的无阻塞否定句误点亮胶囊黄灯或误置顶子任务；业务背景：模块 3 前后端统一假阻塞清洗；影响范围：index.client.tsx。
+import { normalizeBlockedText } from "./shared/hud-rules";
 import {
   getSubagentDockList,
   // 原因：引入统一快照单调新鲜度判定函数，与 TrackedAgentStore 共用口径拦截乱序旧快照；业务背景：修复 CR P1-1 展示快照与计时/用量同步防倒退；影响范围：index.client.tsx。
@@ -70,6 +74,11 @@ export default function contribute(client: PluginClientContext) {
   let disposed = false;
   const agentsById = new Map<AgentId, SubagentSnapshotLike>();
   const pillsByParentId = new Map<AgentId, PluginButtonRegistration>();
+  // 原因：按 parentAgentId 缓存最近一次提交给宿主胶囊的 { title, label, visible } 签名，仅字段变化时调用 existing.update；业务背景：模块 1.3 防止流式刷新高频重建胶囊吞掉 click；影响范围：reconcilePills。
+  const pillPayloadByParentId = new Map<
+    AgentId,
+    { readonly title: string; readonly label: string; readonly visible: boolean }
+  >();
   const archivingIds = new Set<AgentId>();
   const listeners = new Set<ListenerFn>();
 
@@ -168,14 +177,38 @@ export default function contribute(client: PluginClientContext) {
   function computeAgentVisibility(agentId: string) {
     const allAgents = Array.from(agentsById.values());
     const agent = agentsById.get(agentId);
-    // 原因：严格通过 isMainDockAgent 限制仅合格顶层主会话允许渲染 Dock/胶囊，并用 aggregateDockAlertState 汇总主+子告警；业务背景：阶段 B2 只在主会话展示但监控全部子任务；影响范围：computeAgentVisibility。
+    // 原因：严格通过 isMainDockAgent 限制仅合格顶层主会话允许渲染 Dock/胶囊，并先采集存在活跃告警或真实阻塞的子 Agent ID 集合透传给排序函数；业务背景：模块 2 子 Agent 按状态 -> 时间排序（异常/告警置顶）；影响范围：computeAgentVisibility。
     const isMainSession = isMainDockAgent(agent);
-    const subagents = isMainSession ? getSubagentDockList(allAgents, agentId) : [];
     const monitorSnap = monitor.getSnapshot();
     const isMonitored = isMainSession && monitorSnap.agentId === agentId;
     const evaluation = isMonitored ? monitorSnap.evaluation : null;
     const remoteState = isMonitored ? monitorSnap.remoteState : null;
     const subagentEvaluations = isMonitored ? monitorSnap.subagentEvaluations : null;
+    const alertAgentIds = new Set<string>();
+    if (subagentEvaluations) {
+      for (const [subId, entry] of Object.entries(subagentEvaluations)) {
+        const subEval = entry?.evaluation;
+        if (!subEval) continue;
+        if (
+          subEval.hasActiveAlert ||
+          subEval.activeHighIssues.length > 0 ||
+          subEval.liveIssues.length > 0 ||
+          subEval.testStatus?.status === "failed"
+        ) {
+          alertAgentIds.add(subId);
+        }
+      }
+    }
+    if (remoteState?.subagentSummaries) {
+      for (const [subId, sumState] of Object.entries(remoteState.subagentSummaries)) {
+        if (normalizeBlockedText(sumState?.summary?.blocked)) {
+          alertAgentIds.add(subId);
+        }
+      }
+    }
+    const subagents = isMainSession
+      ? getSubagentDockList(allAgents, agentId, alertAgentIds.size > 0 ? { alertAgentIds } : undefined)
+      : [];
     const alertSummary = aggregateDockAlertState({
       mainEvaluation: evaluation,
       subagents,
@@ -211,15 +244,20 @@ export default function contribute(client: PluginClientContext) {
   }
 
   function toggleCollapsed(parentAgentId: string): void {
-    // 原因：折叠记录需写入主+子聚合高危键（含 subagent:<id>: 前缀），保证按子任务隔离确认；业务背景：阶段 B2；影响范围：toggleCollapsed。
+    // 原因：先核对逻辑展开态与 Web DOM 实际挂载状态，若逻辑为展开但 DOM 尚未挂载（如槽位查找迟滞），严禁反转为 collapsed，应保持 expanded 并立即触发重同步挂载；业务背景：模块 1.2 修复按钮首次点击状态反转无反应；影响范围：toggleCollapsed。
     const { alertSummary, visibility } = computeAgentVisibility(parentAgentId);
     const prev = readDockUiState(parentAgentId);
-    const next = toggleDockUiState(
-      visibility.cardExpanded,
-      prev,
-      alertSummary.activeHighIssues,
-      Date.now(),
-    );
+    const nowMs = Date.now();
+    const isMountedOnWeb = !isWebEnvironment(activePlatform) || isSubagentDockMounted(parentAgentId);
+    const next =
+      visibility.cardExpanded && !isMountedOnWeb
+        ? expandDockUiState(prev, nowMs)
+        : toggleDockUiState(
+            visibility.cardExpanded,
+            prev,
+            alertSummary.activeHighIssues,
+            nowMs,
+          );
     writeDockUiState(parentAgentId, next);
     reconcilePills();
   }
@@ -434,13 +472,15 @@ export default function contribute(client: PluginClientContext) {
       return null;
     }
 
-    // 原因：胶囊内按主+子聚合高危告警/阻塞(红) -> 警告/阻塞/待关注(黄) -> 正常/运行中(绿)展示状态灯；业务背景：收起态直观感知主与子任务健康度；影响范围：胶囊图标。
+    // 原因：胶囊内按主+子聚合高危告警/阻塞(红) -> 警告/真实阻塞/待关注(黄) -> 正常/运行中(绿)展示状态灯，阻塞文本经 normalizeBlockedText 过滤假阻塞；业务背景：收起态直观感知主与子任务健康度且杜绝假黄灯；影响范围：胶囊图标。
     const hasSubBlocked = subagents.some((sub) =>
-      Boolean(remoteState?.subagentSummaries?.[sub.id]?.summary?.blocked),
+      Boolean(normalizeBlockedText(remoteState?.subagentSummaries?.[sub.id]?.summary?.blocked)),
     );
     const hasHigh = alertSummary.activeHighIssues.length > 0 || agent?.status === "error";
     const hasWarn =
-      alertSummary.hasActiveAlert || Boolean(remoteState?.summary?.blocked) || hasSubBlocked;
+      alertSummary.hasActiveAlert ||
+      Boolean(normalizeBlockedText(remoteState?.summary?.blocked)) ||
+      hasSubBlocked;
     const dotColor = hasHigh
       ? props.theme.colors.statusDanger
       : hasWarn
@@ -475,18 +515,22 @@ export default function contribute(client: PluginClientContext) {
         registration.remove();
       }
       pillsByParentId.clear();
+      pillPayloadByParentId.clear();
       syncElapsedTicker();
       notifyListeners();
       return;
     }
     const allAgents = Array.from(agentsById.values());
 
-    // 先移除已归档、转后台或不再具备主会话资格的父 Agent 胶囊。
+    // 先移除已归档、转后台或不再具备主会话资格的父 Agent 胶囊，并清理其 Dock 阻塞展开态记忆。
     for (const [parentId, registration] of pillsByParentId.entries()) {
       const parent = agentsById.get(parentId);
       if (!parent || !isMainDockAgent(parent)) {
         registration.remove();
         pillsByParentId.delete(parentId);
+        pillPayloadByParentId.delete(parentId);
+        // 原因：父会话归档或失去资格时彻底回收对应 Dock 与阻塞条展开记忆；业务背景：闭合 CR P2-10；影响范围：reconcilePills。
+        unmountSubagentDock(activePlatform, parentId, { purgeSessionState: true });
       }
     }
 
@@ -501,6 +545,7 @@ export default function contribute(client: PluginClientContext) {
         if (prevReg) {
           prevReg.remove();
           pillsByParentId.delete(agent.id);
+          pillPayloadByParentId.delete(agent.id);
         }
         continue;
       }
@@ -528,11 +573,25 @@ export default function contribute(client: PluginClientContext) {
 
       const existing = pillsByParentId.get(agent.id);
       if (existing) {
-        existing.update({
-          title,
-          label,
-          visible: visibility.pillVisible,
-        });
+        // 原因：仅当 { title, label, visible } 签名实际变化时才调用 existing.update，避免流式高频订阅反复重绘宿主胶囊吞掉 click；业务背景：模块 1.3；影响范围：reconcilePills。
+        const prevPayload = pillPayloadByParentId.get(agent.id);
+        if (
+          !prevPayload ||
+          prevPayload.title !== title ||
+          prevPayload.label !== label ||
+          prevPayload.visible !== visibility.pillVisible
+        ) {
+          existing.update({
+            title,
+            label,
+            visible: visibility.pillVisible,
+          });
+          pillPayloadByParentId.set(agent.id, {
+            title,
+            label,
+            visible: visibility.pillVisible,
+          });
+        }
       } else {
         const registration = client.addComposerPill({
           id: COMPOSER_PILL_ID,
@@ -552,6 +611,11 @@ export default function contribute(client: PluginClientContext) {
           },
         });
         pillsByParentId.set(agent.id, registration);
+        pillPayloadByParentId.set(agent.id, {
+          title,
+          label,
+          visible: visibility.pillVisible,
+        });
       }
     }
 
@@ -585,6 +649,8 @@ export default function contribute(client: PluginClientContext) {
           }
           agentsById.delete(update.agentId);
           removeTrackedAgent(update.agentId);
+          // 原因：主会话被彻底移除时同步回收对应 Dock 与阻塞条展开记忆；业务背景：闭合 CR P2-10；影响范围：startAgentSync。
+          unmountSubagentDock(activePlatform, update.agentId, { purgeSessionState: true });
           // 原因：Agent 列表 remove 后立即同步监控槽释放已删除的主会话或子 Agent 订阅；业务背景：CR P1-1 第 2 项；影响范围：startAgentSync。
           syncActiveMonitorAfterStoreChange(update.agentId);
         }
@@ -712,6 +778,7 @@ export default function contribute(client: PluginClientContext) {
       registration.remove();
     }
     pillsByParentId.clear();
+    pillPayloadByParentId.clear();
     listeners.clear();
     clearTrackedAgents();
   };

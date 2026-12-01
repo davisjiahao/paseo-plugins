@@ -60,7 +60,8 @@ export const SummaryModelOutputSchema = z
     goal: z.string().max(300).optional(),
     progress_done: z.string().max(400).optional(),
     progress_current: z.string().max(400).optional(),
-    blocked: z.string().max(300).optional(),
+    // 原因：允许小模型在无真实阻塞时按提示词要求直接输出 blocked: null；业务背景：配合假阻塞清洗消除「未观察到明确阻塞」类假红字；影响范围：SummaryModelOutputSchema。
+    blocked: z.string().max(300).nullable().optional(),
     review_findings: z
       .array(
         z.object({

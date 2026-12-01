@@ -20,5 +20,8 @@
   "include": [
     "**/*.ts",
     "**/*.tsx"
+  ],
+  "exclude": [
+    "docs/e2e/**"
   ]
 }

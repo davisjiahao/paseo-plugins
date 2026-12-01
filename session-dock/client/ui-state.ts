@@ -5,7 +5,7 @@ import {
   type SubagentSnapshotLike,
 } from "../shared/subagents";
 
-// 原因：锁定客户端 UI 状态持久化键前缀与去重上限（16 键）；业务背景：03 §2.2/§5 唯一键 session-dock:ui:v1:<agentId>；影响范围：client/ui-state.ts。
+// 原因：锁定客户端 UI 状态持久化键前缀与历史非活跃已确认键上限（16 键）；业务背景：闭合 CR P1-3 当前折叠周期保留全部活跃高危键；影响范围：client/ui-state.ts。
 export const UI_STATE_STORAGE_PREFIX = "session-dock:ui:v1:";
 export const DISMISSED_ISSUE_KEYS_LIMIT = 16;
 
@@ -95,8 +95,12 @@ function createDefaultUiState(): DockUiPersistedState {
   };
 }
 
-// 原因：对已确认告警键去重并保留最近 16 条，防止存储无限膨胀；业务背景：TC-SD001-13 上限校验；影响范围：读写与折叠写入。
-function dedupeCappedIssueKeys(rawKeys: readonly unknown[]): string[] {
+// 原因：对已确认告警键去重并按指定上限保留最近条目（默认 16 条用于历史非活跃键，折叠活跃周期允许保留全部活跃键）；业务背景：闭合 CR P1-3 与 TC-SD001-13 上限校验；影响范围：读写与折叠写入。
+function dedupeCappedIssueKeys(
+  rawKeys: readonly unknown[],
+  limit: number = DISMISSED_ISSUE_KEYS_LIMIT,
+): string[] {
+  if (limit <= 0) return [];
   const deduped: string[] = [];
   const seen = new Set<string>();
   // 原因：从尾部反向遍历去重再还原顺序，确保重复键出现时保留最新的位置；业务背景：近期已确认键优先保留；影响范围：dismissedIssueKeys。
@@ -107,7 +111,7 @@ function dedupeCappedIssueKeys(rawKeys: readonly unknown[]): string[] {
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     deduped.push(trimmed);
-    if (deduped.length >= DISMISSED_ISSUE_KEYS_LIMIT) {
+    if (deduped.length >= limit) {
       break;
     }
   }
@@ -152,9 +156,11 @@ export function readDockUiState(agentId: string, storage?: StorageLike | null): 
       obj.manualState === "auto" || obj.manualState === "collapsed" || obj.manualState === "expanded"
         ? obj.manualState
         : "auto";
-    // 原因：非数组 dismissedIssueKeys 必须规范化为空数组；业务背景：TC-SD001-13 脏数据兼容；影响范围：readDockUiState。
+    // 原因：非数组 dismissedIssueKeys 必须规范化为空数组；collapsed 态完整保留当前折叠周期已确认的键（历史键在收起时已裁剪），其余态按历史上限 16 裁剪；业务背景：闭合 CR P1-3 与 TC-SD001-13；影响范围：readDockUiState。
+    const dismissedLimit =
+      manualState === "collapsed" ? Infinity : DISMISSED_ISSUE_KEYS_LIMIT;
     const dismissedIssueKeys = Array.isArray(obj.dismissedIssueKeys)
-      ? dedupeCappedIssueKeys(obj.dismissedIssueKeys)
+      ? dedupeCappedIssueKeys(obj.dismissedIssueKeys, dismissedLimit)
       : [];
     const updatedAt =
       typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
@@ -181,9 +187,14 @@ export function writeDockUiState(
   if (!store) return false;
 
   try {
+    // 原因：写入 collapsed 状态时完整保留当前折叠周期的活跃高危键，防止持久化往返后丢键立即反弹；业务背景：闭合 CR P1-3；影响范围：writeDockUiState。
+    const dismissedLimit =
+      state.manualState === "collapsed"
+        ? Infinity
+        : DISMISSED_ISSUE_KEYS_LIMIT;
     const normalized: DockUiPersistedState = {
       manualState: state.manualState,
-      dismissedIssueKeys: dedupeCappedIssueKeys(state.dismissedIssueKeys),
+      dismissedIssueKeys: dedupeCappedIssueKeys(state.dismissedIssueKeys, dismissedLimit),
       updatedAt: Number.isFinite(state.updatedAt) ? state.updatedAt : Date.now(),
     };
     store.setItem(getDockUiStorageKey(agentId), JSON.stringify(normalized));
@@ -268,18 +279,25 @@ export function computeDockVisibility(input: ComputeDockVisibilityInput): DockVi
   };
 }
 
-/** 用户主动折叠时，将当前全部活跃高等级告警键一次性写入 `dismissedIssueKeys`（去重上限 16）并置 `manualState = "collapsed"`。 */
+/** 用户主动折叠时，保留当前折叠周期全部活跃高等级告警键，仅对历史非活跃键施加最多 16 键的裁剪上限，并置 `manualState = "collapsed"`。 */
 export function collapseDockUiState(
   prev: DockUiPersistedState,
   activeHighIssues: readonly Pick<LiveIssue, "key">[],
   nowMs: number = Date.now(),
 ): DockUiPersistedState {
+  // 原因：先完整去重收集当前折叠周期的全部活跃高危键，再仅对历史非活跃键施加最多 DISMISSED_ISSUE_KEYS_LIMIT 裁剪；业务背景：闭合 CR P1-3 修复大量并发高危键收起后立刻反弹；影响范围：collapseDockUiState。
+  const activeKeys = dedupeCappedIssueKeys(
+    activeHighIssues.map((issue) => issue.key),
+    Infinity,
+  );
+  const activeKeySet = new Set(activeKeys);
+  const historicalKeys = dedupeCappedIssueKeys(
+    prev.dismissedIssueKeys.filter((key) => !activeKeySet.has(key.trim())),
+    DISMISSED_ISSUE_KEYS_LIMIT,
+  );
   return {
     manualState: "collapsed",
-    dismissedIssueKeys: dedupeCappedIssueKeys([
-      ...prev.dismissedIssueKeys,
-      ...activeHighIssues.map((issue) => issue.key),
-    ]),
+    dismissedIssueKeys: [...historicalKeys, ...activeKeys],
     updatedAt: nowMs,
   };
 }
@@ -353,9 +371,25 @@ export function isMainDockAgent(agent: DockAgentEligibilityLike | null | undefin
  * 影响范围：client/ui-state.ts、index.client.tsx 与 client/web.ts。
  */
 export function aggregateDockAlertState(input: AggregateDockAlertStateInput): DockAlertAggregation {
-  const activeHighIssues: Array<Pick<LiveIssue, "key">> = (input.mainEvaluation?.activeHighIssues ?? []).map(
-    (issue) => ({ key: issue.key }),
-  );
+  // 原因：使用去重集合合并主与全部直属子 Agent 的高危告警键（同时兜底 liveIssues 中 severity==="high" 条目），确保点击收起时所有活跃高危告警一次写入 dismissedIssueKeys 不漏键回弹；业务背景：模块 1.5 高危告警收起保护；影响范围：aggregateDockAlertState。
+  const activeHighIssues: Array<Pick<LiveIssue, "key">> = [];
+  const seenHighKeys = new Set<string>();
+  const pushHighKey = (key: string): void => {
+    const trimmed = key.trim();
+    if (!trimmed || seenHighKeys.has(trimmed)) return;
+    seenHighKeys.add(trimmed);
+    activeHighIssues.push({ key: trimmed });
+  };
+
+  for (const issue of input.mainEvaluation?.activeHighIssues ?? []) {
+    pushHighKey(issue.key);
+  }
+  for (const issue of input.mainEvaluation?.liveIssues ?? []) {
+    if (issue.severity === "high") {
+      pushHighKey(issue.key);
+    }
+  }
+
   const seenSubIds = new Set<string>();
   let subHighCount = 0;
   let subAlertCount = 0;
@@ -374,9 +408,14 @@ export function aggregateDockAlertState(input: AggregateDockAlertStateInput): Do
     if (subEval.hasActiveAlert || subAlerts > 0) {
       subAlertAgentCount += 1;
     }
-    // 原因：为每个子 Agent 高危告警键加 subagent:<id>: 前缀；业务背景：折叠确认按子任务隔离，避免 child-1 折叠掩盖 child-2 同类告警；影响范围：Priority 1 破窗展开。
+    // 原因：为每个子 Agent 高危告警键加 subagent:<id>: 前缀并同步兜底 liveIssues 高危项；业务背景：折叠确认按子任务隔离，避免收起瞬间被未记入的高危键弹回；影响范围：Priority 1 破窗展开。
     for (const issue of subEval.activeHighIssues) {
-      activeHighIssues.push({ key: `subagent:${sub.id}:${issue.key}` });
+      pushHighKey(`subagent:${sub.id}:${issue.key}`);
+    }
+    for (const issue of subEval.liveIssues) {
+      if (issue.severity === "high") {
+        pushHighKey(`subagent:${sub.id}:${issue.key}`);
+      }
     }
   }
 

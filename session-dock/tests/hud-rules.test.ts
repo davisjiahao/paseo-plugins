@@ -6,8 +6,10 @@ import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import {
   detectLoop,
   evaluateSessionHud,
+  extractEffectiveTestCommand,
   hasIncompleteTodo,
   isHighSeverityIssue,
+  normalizeBlockedText,
   toEpochMs,
   toolStepOf,
   type HudTimelineEntry,
@@ -369,4 +371,248 @@ test("CR P1-04: 重复失败告警与打转证据对含空格引号凭据与裸 
   const pwdFailText = pwdFailEval.repeatedFails[0]!.text;
   assert.equal(pwdFailText.includes("mock abc"), false, "重复失败告警不得泄漏 pwd 引号凭据");
   assert.equal(pwdFailText.includes("secret"), false, "重复失败告警不得泄漏转义引号后半段凭据");
+});
+
+// 原因：补充模块 3 TDD 单测，覆盖 heredoc 派发误判过滤、真实测试命令精简提取与假阻塞文本清洗；业务背景：消除 ✓✓ PROMPT=... 误报与“未观察到明确阻塞”假红字；影响范围：tests/hud-rules.test.ts。
+test("模块3：剥离 heredoc 与子 Agent 派发命令不误判测试，真实测试命令精简命中，并清洗假阻塞文案", () => {
+  // 1) PROMPT=$(cat <<'EOF' ... npm test ... EOF) + paseo-profile-run 不得误判为测试命令
+  const dispatchWithHeredoc = [
+    "PROMPT=$(cat <<'EOF'",
+    "请运行 npm test && ./gradlew test 并汇报结果",
+    "EOF",
+    ")",
+    'paseo-profile-run --profile worker-agy-neon --prompt "$PROMPT"',
+  ].join("\n");
+  assert.equal(extractEffectiveTestCommand(dispatchWithHeredoc), null);
+
+  const dispatchEval = evaluateSessionHud({
+    items: [
+      makeShellEntry("d1", dispatchWithHeredoc, "completed", NOW_MS - 3_000),
+      makeShellEntry("d2", 'paseo run --workspace ws-1 "run pytest tests/a.py"', "completed", NOW_MS - 2_000),
+      makeShellEntry("d3", "paseo wait agent-123 --timeout 600 --json", "completed", NOW_MS - 1_000),
+    ],
+    agentStatus: "running",
+    nowMs: NOW_MS,
+  });
+  assert.equal(dispatchEval.testStatus, null, "heredoc 提示词与 paseo 派发/等待命令绝不能误判为 testStatus");
+
+  // 2) 真实测试命令正常命中且保留精简命令（<=60 字符）
+  const realCmd = "cd /Users/didi/repo && ./gradlew :app:test --tests com.example.LongVeryLongServiceIntegrationTest --info";
+  const extracted = extractEffectiveTestCommand(realCmd);
+  assert.ok(extracted);
+  assert.ok(extracted.startsWith("./gradlew :app:test"));
+  assert.ok(extracted.length <= 60);
+
+  const realEval = evaluateSessionHud({
+    items: [makeShellEntry("t-real", "cd /repo && npm test", "completed", NOW_MS - 1_000)],
+    agentStatus: "running",
+    nowMs: NOW_MS,
+  });
+  assert.equal(realEval.testStatus?.command, "npm test");
+  assert.equal(realEval.testStatus?.text, "✓✓ npm test 通过");
+
+  // 3) 假阻塞清洗：无阻塞否定句返回 null，真实阻塞原样保留
+  assert.equal(normalizeBlockedText(null), null);
+  assert.equal(normalizeBlockedText(undefined), null);
+  assert.equal(normalizeBlockedText("   "), null);
+  assert.equal(normalizeBlockedText("未观察到明确阻塞；但 PRD 编辑尚未完成，工具仍在运行中"), null);
+  assert.equal(normalizeBlockedText("未发现阻塞"), null);
+  assert.equal(normalizeBlockedText("暂无明确阻塞，工具仍在运行中"), null);
+  assert.equal(normalizeBlockedText("无阻塞"), null);
+  assert.equal(normalizeBlockedText("目前无阻塞"), null);
+  assert.equal(normalizeBlockedText("没有明确阻塞"), null);
+  assert.equal(normalizeBlockedText("none"), null);
+  assert.equal(normalizeBlockedText("null"), null);
+  assert.equal(normalizeBlockedText("N/A"), null);
+
+  assert.equal(
+    normalizeBlockedText("等待用户正式批准 Gate 1 v0.4 基线（未提前翻为 Approved）"),
+    "等待用户正式批准 Gate 1 v0.4 基线（未提前翻为 Approved）",
+  );
+  assert.equal(
+    normalizeBlockedText("无权限访问生产集群，导致发布失败"),
+    "无权限访问生产集群，导致发布失败",
+  );
+});
+
+// 原因：补充 CR P1-4/P1-5/P1-6 回归单测，覆盖否定前缀后半句真实阻塞保留、引号内测试词不误报、<<< here-string 不漏报与凭据全量前置脱敏及安全投影；业务背景：闭合 CR R1 P1-4/5/6；影响范围：tests/hud-rules.test.ts。
+test("CR P1-4/P1-5/P1-6: 分句保留真实阻塞、引号与 <<< here-string 词法解析、凭据前置脱敏零泄漏", () => {
+  // P1-4: 否定前缀 + 转折真实阻塞必须保留真实阻塞；纯工具运行中过程描述仍归 null
+  assert.equal(
+    normalizeBlockedText("暂无阻塞，但部署因权限不足失败，等待用户批准"),
+    "部署因权限不足失败，等待用户批准",
+  );
+  assert.equal(
+    normalizeBlockedText("没有阻塞。但是上游接口返回 503 无法连接"),
+    "上游接口返回 503 无法连接",
+  );
+  assert.equal(
+    normalizeBlockedText(
+      "未观察到明确阻塞；但 PRD 编辑尚未完成，正在对 docs/prd.md 执行 edit_file，尚未返回完成结果",
+    ),
+    null,
+  );
+
+  // P1-5 (1): 引号内包含分号与测试词的派发命令绝不能拆段误报为测试命令
+  const quotedDispatch = 'paseo-profile-run --profile worker-agy-neon --prompt "inspect; npm test"';
+  assert.equal(extractEffectiveTestCommand(quotedDispatch), null);
+  const quotedEval = evaluateSessionHud({
+    items: [makeShellEntry("q-dispatch", quotedDispatch, "completed", NOW_MS - 2_000)],
+    agentStatus: "running",
+    nowMs: NOW_MS,
+  });
+  assert.equal(quotedEval.testStatus, null, "引号参数里的 inspect; npm test 不得误报为测试通过");
+
+  // P1-5 (2): 未闭合引号等无法可靠解析的片段省略命令展示
+  assert.equal(extractEffectiveTestCommand('npm test "unterminated'), null);
+
+  // P1-5 (3): <<< here-string 为单行输入不吞后续行，后续 npm test 必须正常命中
+  const hereStringCmd = "cat <<<fixture\nnpm test";
+  assert.equal(extractEffectiveTestCommand(hereStringCmd), "npm test");
+  const hereStringEval = evaluateSessionHud({
+    items: [makeShellEntry("hs-1", hereStringCmd, "completed", NOW_MS - 1_000)],
+    agentStatus: "running",
+    nowMs: NOW_MS,
+  });
+  assert.equal(hereStringEval.testStatus?.command, "npm test");
+  assert.equal(hereStringEval.testStatus?.text, "✓✓ npm test 通过");
+
+  // P1-6: 含分号引号密码、空格分隔 --token / -p / --api-key / Authorization Bearer 的测试命令绝不能在 command 或 text 残留任一凭据片段
+  const secretTestCmd =
+    'npm test -- --password="secPartOne;secPartTwo" --token tokSpaceSecret999 -p pwdShort888 --api-key apiKey777 -H "Authorization: Bearer bearerVal666" tests/auth.test.ts';
+  const secretEval = evaluateSessionHud({
+    items: [makeShellEntry("sec-t1", secretTestCmd, "completed", NOW_MS - 500)],
+    agentStatus: "running",
+    nowMs: NOW_MS,
+  });
+  assert.ok(secretEval.testStatus, "合法测试命令应命中 testStatus");
+  assert.equal(secretEval.testStatus.command, "npm test tests/auth.test.ts");
+  for (const leakedFragment of [
+    "secPartOne",
+    "secPartTwo",
+    "tokSpaceSecret999",
+    "pwdShort888",
+    "apiKey777",
+    "bearerVal666",
+  ]) {
+    assert.equal(
+      secretEval.testStatus.command.includes(leakedFragment),
+      false,
+      `testStatus.command 不得泄漏凭据片段 ${leakedFragment}`,
+    );
+    assert.equal(
+      secretEval.testStatus.text.includes(leakedFragment),
+      false,
+      `testStatus.text 不得泄漏凭据片段 ${leakedFragment}`,
+    );
+  }
+});
+
+// 前段已识别的测试也应被后段不完整的词法结构作废。
+test("CR R2 P1-5: 任一段引号或反引号未闭合就省略整条命令", () => {
+  for (const suffix of ['echo "unfinished', "echo 'unfinished", "echo `unfinished", 'echo "before `unfinished"']) {
+    assert.equal(extractEffectiveTestCommand(`npm test; ${suffix}`), null);
+  }
+  assert.equal(extractEffectiveTestCommand("echo `printf 'npm test'`; npm test"), "npm test");
+});
+
+// 普通 heredoc 的前导空白属于正文，只有 <<- 的前导 Tab 可在匹配终止行时剥离。
+test("CR R2 P1-5: heredoc 仅在合法的完整终止行结束", () => {
+  for (const delimiter of ["EOF", "'EOF'", '"EOF"']) {
+    for (const falseEnd of ["  EOF", "\tEOF", "EOF "]) {
+      assert.equal(extractEffectiveTestCommand(`cat <<${delimiter}\r\n${falseEnd}\r\nnpm test\r\nEOF\r\n`), null);
+    }
+  }
+  assert.equal(extractEffectiveTestCommand("cat <<-EOF\n EOF\nnpm test\n\tEOF\npytest"), "pytest");
+  assert.equal(extractEffectiveTestCommand("cat <<-EOF\n\tEOF\nnpm test"), "npm test");
+  assert.equal(extractEffectiveTestCommand('npm test; cat <<EOF; echo "unfinished\nEOF'), null);
+});
+
+// Node 自身选项到脚本入口结束，且选项值即便写成 --test 也只是参数值。
+test("CR R2 P1-5: 仅识别脚本路径之前的 Node 测试选项", () => {
+  for (const cmd of [
+    "node script.js --test",
+    'node --loader "loader.mjs" "script.js" --test',
+    "node -- --test",
+    "node - --test",
+    "node -e --test",
+    "node --conditions --test script.js",
+  ]) {
+    assert.equal(extractEffectiveTestCommand(cmd), null, cmd);
+  }
+  assert.equal(extractEffectiveTestCommand("node --import tsx --test tests/a.test.ts"), "node --test tests/a.test.ts");
+  assert.equal(extractEffectiveTestCommand("node -r tsx --loader=loader.mjs --conditions custom --test"), "node --test");
+});
+
+// 完整错误源和历史只剩半边引号的错误源都必须先脱敏，才可进入失败摘要。
+test("CR R2 P1-6: 失败错误先完整脱敏再截断，并遮盖未闭合凭据", () => {
+  const longSecret = `SyntheticHead;${"SyntheticTail".repeat(200)}`;
+  const cases = [
+    { error: `password="${longSecret}"`, output: "" },
+    { error: "", output: `password="${longSecret}"` },
+    ...["password=", "token=", "secret=", "api_key=", "Bearer ", "--token "].map((prefix) => ({
+      error: "",
+      output: `${prefix}'${longSecret}`,
+    })),
+  ];
+  for (const { error, output } of cases) {
+    const { testStatus } = evaluateSessionHud({
+      items: [makeShellEntry(
+        "cr-r2-failed", 'npm test -- --password="SyntheticCommand;SyntheticArg"', "failed",
+        NOW_MS - 500, { error, output },
+      )],
+      nowMs: NOW_MS,
+      agentStatus: "running",
+    });
+    assert.equal(testStatus?.command, "npm test");
+    assert.equal(testStatus?.status, "failed");
+    assert.ok(testStatus.text.includes("[REDACTED]"));
+    assert.doesNotMatch(testStatus.text, /Synthetic/);
+  }
+});
+
+// CR 定向复核 P1-5：必须在密码脱敏前发现未闭合的反引号，否则 HUD 会误报前段测试。
+test("CR 定向复核 P1-5: 密码中未闭合的反引号作废整条命令", () => {
+  assert.equal(extractEffectiveTestCommand('npm test; echo password="fixture`unfinished"'), null);
+  assert.equal(extractEffectiveTestCommand('npm test; echo password="fixture`true`"'), "npm test");
+});
+
+// CR 定向复核 P1-5：完整的未引用终止词决定正文边界，正文中的引号与 npm test 都不参与词法分析。
+test("CR 定向复核 P1-5: heredoc 终止词包含普通标点", () => {
+  assert.equal(extractEffectiveTestCommand("cat <<END-DOC\nEND\nnpm test\nEND-DOC"), null);
+  assert.equal(extractEffectiveTestCommand("cat <<END._/:+@-DOC; npm test\n'`\nEND._/:+@-DOC"), "npm test");
+});
+
+// CR 定向复核 P1-5：跳过 Node 选项值继续查找 --test，到达脚本入口即停止。
+test("CR 定向复核 P1-5: Node 带值选项后识别测试模式", () => {
+  for (const option of [
+    "--title my-suite", "--test-name-pattern smoke", "--test-reporter spec",
+    "--test-reporter-destination stdout", "--test-shard 1/2", "--test-concurrency 2",
+    "--env-file .env", "--env-file-if-exists .env", "--diagnostic-dir tmp", "--redirect-warnings warnings.log",
+    "--cpu-prof-dir tmp", "--cpu-prof-name suite.cpuprofile", "--heap-prof-dir tmp", "--heap-prof-name suite.heapprofile",
+  ]) {
+    assert.equal(extractEffectiveTestCommand(`node ${option} --test tests/a.test.ts`), "node --test tests/a.test.ts", option);
+  }
+  assert.equal(extractEffectiveTestCommand("node --title=my-suite --test tests/a.test.ts"), "node --test tests/a.test.ts");
+  assert.equal(extractEffectiveTestCommand("node --title my-suite script.js --test"), null);
+  assert.equal(extractEffectiveTestCommand("node script.js --test"), null);
+});
+
+// CR 定向复核 P1-6：失败摘要必须在截断前遮盖缺右引号的敏感 CLI 选项值。
+test("CR 定向复核 P1-6: 失败摘要覆盖敏感短选项和长选项", () => {
+  const longSecret = `SyntheticHead;${"SyntheticTail".repeat(180)}`;
+  for (const flag of [
+    "-p", "--password", "--passwd", "--pwd", "--token", "--api-key", "--apikey", "--secret",
+    "--auth", "--authorization", "--cookie", "--header", "-H", "-u", "--access-token", "--client-secret",
+  ]) {
+    for (const [separator, quote] of [[" ", '"'], ["=", "'"]]) {
+      const prefix = `${flag}${separator}${quote}`;
+      const { testStatus } = evaluateSessionHud({
+        items: [makeShellEntry("cr-targeted-failed", "npm test", "failed", NOW_MS, { error: "", output: prefix + longSecret })],
+        nowMs: NOW_MS,
+        agentStatus: "running",
+      });
+      assert.equal(testStatus?.text, `✓✗ npm test 失败 ${prefix}[REDACTED]${quote}`, prefix);
+    }
+  }
 });

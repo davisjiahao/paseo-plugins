@@ -242,16 +242,16 @@ test("TC-SD001-13 (3/3): dismissedIssueKeys 去重上限 16 键与坏 JSON/配�
     updatedAt: 99,
   });
 
-  // 原因：验证超过 16 个键时去重并保留最近 16 个；业务背景：防止 localStorage 无限膨胀；影响范围：DISMISSED_ISSUE_KEYS_LIMIT。
-  const manyIssues = Array.from({ length: 24 }, (_, idx) => ({ key: `issue-${idx}` }));
-  const collapsedMany = collapseDockUiState(
-    { manualState: "auto", dismissedIssueKeys: ["issue-0", "issue-23"], updatedAt: 1 },
-    manyIssues,
+  // 原因：验证历史非活跃键超过 16 个时去重并保留最近 16 个；业务背景：防止 localStorage 无限膨胀且不截断当前折叠活跃键（CR P1-3）；影响范围：DISMISSED_ISSUE_KEYS_LIMIT。
+  const manyHistoricalKeys = Array.from({ length: 24 }, (_, idx) => `hist-${idx}`);
+  const collapsedHistorical = collapseDockUiState(
+    { manualState: "auto", dismissedIssueKeys: manyHistoricalKeys, updatedAt: 1 },
+    [],
     5_000,
   );
-  assert.equal(collapsedMany.dismissedIssueKeys.length, DISMISSED_ISSUE_KEYS_LIMIT);
-  assert.equal(collapsedMany.dismissedIssueKeys[0], "issue-8");
-  assert.equal(collapsedMany.dismissedIssueKeys[15], "issue-23");
+  assert.equal(collapsedHistorical.dismissedIssueKeys.length, DISMISSED_ISSUE_KEYS_LIMIT);
+  assert.equal(collapsedHistorical.dismissedIssueKeys[0], "hist-8");
+  assert.equal(collapsedHistorical.dismissedIssueKeys[15], "hist-23");
 
   // 原因：验证写入抛 QuotaExceededError 时静默捕获返回 false 而不抛出异常；业务背景：隐身模式或配额满降级；影响范围：writeDockUiState。
   const throwingStorage: StorageLike = {
@@ -267,7 +267,63 @@ test("TC-SD001-13 (3/3): dismissedIssueKeys 去重上限 16 键与坏 JSON/配�
     dismissedIssueKeys: [],
     updatedAt: 0,
   });
-  assert.equal(writeDockUiState(agentId, collapsedMany, throwingStorage), false);
+  assert.equal(writeDockUiState(agentId, collapsedHistorical, throwingStorage), false);
+});
+
+// 原因：补充 CR P1-3 TDD 回归单测，验证 17 个并发活跃高危键点击收起（含 localStorage 持久化往返）后保持 cardExpanded=false，仅新增第 18 个未确认键时破窗展开；业务背景：闭合 CR P1-3；影响范围：tests/ui-state.test.ts。
+test("CR P1-3: 17 个并发活跃高危键点击收起保持折叠且仅历史非活跃键受 16 键裁剪，第 18 个新键才破窗展开", () => {
+  const agentId = "main-17-high";
+  const storage = createMemoryStorage();
+  const active17 = Array.from({ length: 17 }, (_, idx) => ({
+    key: idx === 0 ? "looping:same:main" : `subagent:child-${idx}:repeat_fail:${idx}`,
+  }));
+  const prevHistorical20 = Array.from({ length: 20 }, (_, idx) => `old-hist-${idx}`);
+
+  const collapsed = collapseDockUiState(
+    { manualState: "auto", dismissedIssueKeys: prevHistorical20, updatedAt: 1_000 },
+    active17,
+    2_000,
+  );
+  assert.equal(collapsed.manualState, "collapsed");
+  // 历史非活跃键裁剪为最近 16 条，当前 17 条活跃键全量保留（总计 33 条）
+  assert.equal(collapsed.dismissedIssueKeys.length, DISMISSED_ISSUE_KEYS_LIMIT + 17);
+  assert.equal(collapsed.dismissedIssueKeys[0], "old-hist-4");
+  for (const item of active17) {
+    assert.ok(collapsed.dismissedIssueKeys.includes(item.key), `必须保留活跃高危键 ${item.key}`);
+  }
+
+  assert.equal(writeDockUiState(agentId, collapsed, storage), true);
+  const reloaded = readDockUiState(agentId, storage);
+  assert.equal(reloaded.dismissedIssueKeys.length, DISMISSED_ISSUE_KEYS_LIMIT + 17);
+
+  // 同一组 17 个活跃高危键下重算可见性必须保持折叠不反弹
+  const visSame17 = computeDockVisibility({
+    isEligibleParent: true,
+    hasChildren: true,
+    isMainRunning: true,
+    hasActiveAlert: true,
+    hasIncompleteTodo: false,
+    activeHighIssues: active17,
+    persistedState: reloaded,
+  });
+  assert.equal(visSame17.pillVisible, true);
+  assert.equal(visSame17.cardExpanded, false, "17 个已确认活跃高危键收起后绝不能立即反弹");
+
+  // 新增第 18 个未确认高危键时立即破窗展开并重置 manualState
+  const active18 = [...active17, { key: "subagent:child-17:stuck:tool" }];
+  const visWith18th = computeDockVisibility({
+    isEligibleParent: true,
+    hasChildren: true,
+    isMainRunning: true,
+    hasActiveAlert: true,
+    hasIncompleteTodo: false,
+    activeHighIssues: active18,
+    persistedState: reloaded,
+  });
+  assert.equal(visWith18th.cardExpanded, true, "新增第 18 个未确认高危键必须破窗展开");
+  assert.equal(visWith18th.shouldResetManualToAuto, true);
+  assert.equal(visWith18th.nextPersistedState.manualState, "auto");
+  assert.deepEqual(visWith18th.nextPersistedState.dismissedIssueKeys, []);
 });
 
 test("TC-SD001-22: 子 Agent 会话不显示 Dock/胶囊，子 Agent 告警触发主卡片展开与汇总", () => {
@@ -389,4 +445,31 @@ test("TC-SD001-22: 子 Agent 会话不显示 Dock/胶囊，子 Agent 告警触�
     persistedState: collapsed,
   });
   assert.equal(breakThrough.cardExpanded, true);
+});
+
+// 经真实状态机及存储往返验证已确认活跃键超过旧上限时仍保持折叠。
+test("CR R2 P1-3: 513 个活跃高危键持久化后保持折叠，第 514 个新键才展开", () => {
+  const storage = createMemoryStorage();
+  const active = Array.from({ length: 513 }, (_, i) => ({ key: `active-${i}` }));
+  const historical = Array.from({ length: 20 }, (_, i) => `old-${i}`);
+  const collapsed = collapseDockUiState(
+    { manualState: "auto", dismissedIssueKeys: historical, updatedAt: 1000 },
+    [...active, active[0]!],
+    2000,
+  );
+  assert.equal(writeDockUiState("cr-r2-main", collapsed, storage), true);
+  const persistedState = readDockUiState("cr-r2-main", storage);
+  assert.equal(persistedState.dismissedIssueKeys.length, DISMISSED_ISSUE_KEYS_LIMIT + 513);
+  assert.deepEqual(persistedState.dismissedIssueKeys.slice(0, DISMISSED_ISSUE_KEYS_LIMIT), historical.slice(-16));
+  const visibility = (activeHighIssues: typeof active) => computeDockVisibility({
+    isEligibleParent: true,
+    hasChildren: true,
+    isMainRunning: true,
+    hasActiveAlert: true,
+    hasIncompleteTodo: false,
+    activeHighIssues,
+    persistedState,
+  });
+  assert.equal(visibility(active).cardExpanded, false);
+  assert.equal(visibility([...active, { key: "active-513" }]).cardExpanded, true);
 });

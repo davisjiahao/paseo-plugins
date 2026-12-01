@@ -10,6 +10,8 @@ import {
   type RefreshSummaryOutputSchema,
   type SessionSummaryDto,
 } from "../shared/rpc";
+// 原因：复用前后端统一的假阻塞清洗函数，拦截模型输出的“未观察到明确阻塞/无阻塞”等否定句；业务背景：防止假红字进入摘要 DTO 与缓存；影响范围：parseAndSanitizeSummaryOutput。
+import { normalizeBlockedText } from "../shared/hud-rules";
 import {
   resolveEffectiveSummaryModel,
   sessionDockSettingsSchema,
@@ -138,11 +140,11 @@ export interface SessionSummarizerOptions {
   clearTimeoutFn?: (handle: unknown) => void;
 }
 
-// 原因：明确提示词仅输出无 Markdown 围栏严格 JSON 并锁定 allowlist 字段且禁止 code_version/SHA；业务背景：提升真实 pi/grok CLI 非空 JSON 遵循率；影响范围：SUMMARY_SYSTEM_PROMPT。
+// 原因：明确提示词仅输出无 Markdown 围栏严格 JSON 并锁定 allowlist 字段，要求无真实阻塞时 blocked 必须返回 null 且禁止写“未观察到明确阻塞”类解释；业务背景：消除假阻塞红字并提升 JSON 遵循率；影响范围：SUMMARY_SYSTEM_PROMPT。
 const SUMMARY_SYSTEM_PROMPT =
-  '你是严格客观的会话进度总结助手。仅依据脱敏后的近期会话轨迹，只输出单个无 Markdown 围栏的严格 JSON 对象（禁止输出 ``` 或任何额外前后缀说明），仅允许包含以下字段：{"goal": string, "progress_done": string, "progress_current": string, "blocked": string, "review_findings": [{"issue": string, "severity": "high"|"medium"|"low", "fixed": boolean}]}。严禁输出 code_version 字段，也不要编造未在输入中出现的 commit SHA、测试通过或文件修改事实。';
+  '你是严格客观的会话进度总结助手。仅依据脱敏后的近期会话轨迹，只输出单个无 Markdown 围栏的严格 JSON 对象（禁止输出 ``` 或任何额外前后缀说明），仅允许包含以下字段：{"goal": string, "progress_done": string, "progress_current": string, "blocked": string | null, "review_findings": [{"issue": string, "severity": "high"|"medium"|"low", "fixed": boolean}]}。无真实阻塞时 blocked 必须返回 null，严禁填写“未观察到明确阻塞”“暂无阻塞”“无”等否定或过程性解释。严禁输出 code_version 字段，也不要编造未在输入中出现的 commit SHA、测试通过或文件修改事实。';
 
-// 原因：固定 Grok --json-schema 参数结构；业务背景：保证结构化输出贴合 SummaryModelOutputSchema；影响范围：grok runner。
+// 原因：固定 Grok --json-schema 参数结构并允许 blocked 为 string 或 null；业务背景：保证结构化输出贴合 SummaryModelOutputSchema；影响范围：grok runner。
 const SUMMARY_JSON_SCHEMA_STR = JSON.stringify({
   type: "object",
   additionalProperties: false,
@@ -150,7 +152,9 @@ const SUMMARY_JSON_SCHEMA_STR = JSON.stringify({
     goal: { type: "string", maxLength: 300 },
     progress_done: { type: "string", maxLength: 400 },
     progress_current: { type: "string", maxLength: 400 },
-    blocked: { type: "string", maxLength: 300 },
+    blocked: {
+      anyOf: [{ type: "string", maxLength: 300 }, { type: "null" }],
+    },
     review_findings: {
       type: "array",
       maxItems: 8,
@@ -320,7 +324,8 @@ function parseAndSanitizeSummaryOutput(
   const goal = sanitizeField(parsed.goal);
   const progressDone = sanitizeField(parsed.progress_done);
   const progressCurrent = sanitizeField(parsed.progress_current);
-  const blocked = sanitizeField(parsed.blocked);
+  // 原因：对脱敏后的 blocked 叠加 normalizeBlockedText 清洗，过滤无阻塞否定句且兼容模型输出 null；业务背景：服务端源头杜绝假红字阻塞；影响范围：parseAndSanitizeSummaryOutput。
+  const blocked = normalizeBlockedText(sanitizeField(parsed.blocked ?? undefined));
   if (goal) dto.goal = goal;
   if (progressDone) dto.progressDone = progressDone;
   if (progressCurrent) dto.progressCurrent = progressCurrent;

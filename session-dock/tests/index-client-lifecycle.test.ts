@@ -51,8 +51,12 @@ class ReactHookRunner {
   private mounted = false;
   public renderCount = 0;
 
-  constructor(options?: { autoRerender?: boolean }) {
+  // 需要挂载卡片的用例显式提供该窗格的宿主锚点，模拟 React 在 effect 前提交 ref。
+  private readonly anchorEl: unknown;
+
+  constructor(options?: { autoRerender?: boolean; anchorEl?: unknown }) {
     this.autoRerender = Boolean(options?.autoRerender);
+    this.anchorEl = options?.anchorEl;
   }
 
   render<P>(Component: (props: P) => unknown, props: P): void {
@@ -116,7 +120,10 @@ class ReactHookRunner {
     };
 
     try {
-      Component(props);
+      const element = Component(props);
+      if (this.anchorEl && React.isValidElement<{ ref?: (node: unknown) => void }>(element)) {
+        element.props.ref?.(this.anchorEl);
+      }
     } finally {
       internals.H = prevH;
     }
@@ -523,6 +530,7 @@ test("CR P1-1 (2): Agent 列表 remove 与本地归档删除子 Agent 后立即�
   const head = makeEl("head");
   const surface = makeEl("div");
   const composerTrack = makeEl("div");
+  const anchorEl = composerTrack.appendChild(makeEl("span"));
   const composerNext = makeEl("div");
   const toolbar = makeEl("div");
   toolbar.setAttribute("data-testid", "agent-controls-toolbar");
@@ -611,7 +619,7 @@ test("CR P1-1 (2): Agent 列表 remove 与本地归档删除子 Agent 后立即�
     const pill1 = baseHarness.pills.get("main-1");
     assert.ok(pill1);
 
-    const runner = new ReactHookRunner();
+    const runner = new ReactHookRunner({ anchorEl });
     runner.render(pill1.icon, makeIconProps("main-1"));
     await flushMicrotasks();
 
@@ -826,6 +834,7 @@ test("index.client 透传主会话耗时与合并后 Token 至顶栏 .sd-main-me
   const head = makeEl("head");
   const surface = makeEl("div");
   const composerTrack = makeEl("div");
+  const anchorEl = composerTrack.appendChild(makeEl("span"));
   const composerNext = makeEl("div");
   const toolbar = makeEl("div");
   toolbar.setAttribute("data-testid", "agent-controls-toolbar");
@@ -860,7 +869,7 @@ test("index.client 透传主会话耗时与合并后 Token 至顶栏 .sd-main-me
 
   const harness = createIndexClientHarness([mainInitial, secondMain]);
   const disposePlugin = contribute(harness.client);
-  const runner = new ReactHookRunner();
+  const runner = new ReactHookRunner({ anchorEl });
 
   try {
     await flushMicrotasks();
@@ -1097,6 +1106,7 @@ function installMinimalWebDomForLifecycle(t: { after: (fn: () => void) => void }
   const head = makeEl("head");
   const surface = makeEl("div");
   const composerTrack = makeEl("div");
+  const anchorEl = composerTrack.appendChild(makeEl("span"));
   const composerNext = makeEl("div");
   const toolbar = makeEl("div");
   toolbar.setAttribute("data-testid", "agent-controls-toolbar");
@@ -1134,7 +1144,7 @@ function installMinimalWebDomForLifecycle(t: { after: (fn: () => void) => void }
     g.localStorage = prevStorage;
   });
 
-  return { root };
+  return { root, anchorEl };
 }
 
 test("CR P1-1 & CR P2 回归：延迟 agents.list/分页回包不得覆盖实时 subscribe 更新或复活已删 Agent，且 dispose 后迟到分页不得污染已清空 store", async (t) => {
@@ -1439,7 +1449,7 @@ test("CR P1-3 回归：DockControllerIcon 挂载期间自动 pin 主会话防 LR
 });
 
 test("CR P2 回归：假定时器驱动仅主会话运行（0 子 Agent）每秒自动重绘推进秒数，转 idle 与 dispose 后停止定时器", async (t) => {
-  const { root } = installMinimalWebDomForLifecycle(t);
+  const { root, anchorEl } = installMinimalWebDomForLifecycle(t);
   const mod = await import("../index.client");
   const contribute =
     (mod.default as unknown as { default?: (client: PluginClientContext) => () => void }).default ??
@@ -1459,7 +1469,7 @@ test("CR P2 回归：假定时器驱动仅主会话运行（0 子 Agent）每秒
   const harness = createIndexClientHarness([soloRunningMain]);
   const disposePlugin = contribute(harness.client);
   // 原因：开启 autoRerender 让 setTick 真实触发 DockControllerIcon 重绘，杜绝手动调用 render 掩盖定时失效；业务背景：CR P2；影响范围：ReactHookRunner。
-  const runner = new ReactHookRunner({ autoRerender: true });
+  const runner = new ReactHookRunner({ autoRerender: true, anchorEl });
 
   try {
     await flushMicrotasks();
@@ -1605,5 +1615,97 @@ test("CR P2 回归：agents.list 初始化抛错时通过 finally 释放 subscri
     Set.prototype.add = origSetAdd;
     console.warn = origConsoleWarn;
     disposePlugin();
+  }
+});
+
+// 原因：补充模块 1.2/1.3 生命周期单测，验证 Web 端未挂载时点击胶囊不会反转写入 collapsed，且 reconcilePills 签名相同不重复调用 existing.update；业务背景：彻底修复「• ⑂ N 个运行中」按钮偶发点击无反应；影响范围：tests/index-client-lifecycle.test.ts。
+test("模块1：toggleCollapsed 未挂载防状态反转且 reconcilePills 对相同签名去重不重复调用 update", async () => {
+  const mod = await import("../index.client");
+  const contribute =
+    (mod.default as unknown as { default?: (client: PluginClientContext) => () => void }).default ??
+    (mod.default as unknown as (client: PluginClientContext) => () => void);
+  const storageMap = new Map<string, string>();
+  const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+  const origDoc = (globalThis as Record<string, unknown>).document;
+  const origWin = (globalThis as Record<string, unknown>).window;
+
+  const updatePayloads: Array<{ title?: string; label?: string; visible?: boolean }> = [];
+  const mainId = "main-btn-fix";
+  const childId = "child-btn-fix";
+
+  (globalThis as Record<string, unknown>).localStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, v);
+    },
+  };
+  // 模拟 Web 环境但 document 中无任何 composer 控件与已挂载 dock 节点（findComposerDockSlot 返回 null）
+  (globalThis as Record<string, unknown>).document = {
+    head: null,
+    createElement: () => ({}),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  (globalThis as Record<string, unknown>).window = {
+    history: { pushState: () => {} },
+    dispatchEvent: () => true,
+  };
+
+  const harness = createIndexClientHarness([
+    makeAgent(mainId, { status: "running", updatedAt: "2026-12-01T10:00:00.000Z" }),
+    makeAgent(childId, { parentAgentId: mainId, status: "running", updatedAt: "2026-12-01T10:00:05.000Z" }),
+  ]);
+
+  // 包装 addComposerPill 以统计 existing.update 实际调用次数
+  const rawAddPill = harness.client.addComposerPill.bind(harness.client);
+  (harness.client as unknown as { addComposerPill: typeof rawAddPill }).addComposerPill = (reg) => {
+    const inner = rawAddPill(reg);
+    return {
+      update: (payload) => {
+        updatePayloads.push(payload as { title?: string; label?: string; visible?: boolean });
+        inner.update(payload);
+      },
+      remove: () => inner.remove(),
+    };
+  };
+
+  const disposePlugin = contribute(harness.client);
+  try {
+    await flushMicrotasks();
+    const pillEntry = harness.pills.get(mainId);
+    assert.ok(pillEntry, "应注册主会话胶囊");
+    assert.equal(updatePayloads.length, 0, "首次注册不应额外调用 update");
+
+    // 1) 连续触发字段不变的 upsert（同一 running 状态/数量），验证签名去重不重复调用 existing.update
+    harness.emitAgentUpdate({
+      kind: "upsert",
+      agent: makeAgent(childId, { parentAgentId: mainId, status: "running", updatedAt: "2026-12-01T10:00:06.000Z" }),
+    });
+    harness.emitAgentUpdate({
+      kind: "upsert",
+      agent: makeAgent(childId, { parentAgentId: mainId, status: "running", updatedAt: "2026-12-01T10:00:07.000Z" }),
+    });
+    assert.equal(updatePayloads.length, 0, "title/label/visible 均未变化时不得重复调用 existing.update");
+
+    // 2) 当逻辑为展开态但 Web DOM 未挂载时，点击胶囊不得反转为 collapsed，应写入 expanded
+    pillEntry.onPress();
+    const persistedRaw = storageMap.get(`session-dock:ui:v1:${mainId}`);
+    assert.ok(persistedRaw);
+    const persisted = JSON.parse(persistedRaw) as { manualState: string };
+    assert.equal(persisted.manualState, "expanded", "未挂载时点击展开态胶囊不得反转为 collapsed");
+
+    // 3) 当子 Agent 变为 idle 导致 label 变化（1 个运行中 -> 1 个子 Agent），应精确调用 1 次 existing.update
+    harness.emitAgentUpdate({
+      kind: "upsert",
+      agent: makeAgent(childId, { parentAgentId: mainId, status: "idle", updatedAt: "2026-12-01T10:00:08.000Z" }),
+    });
+    assert.equal(updatePayloads.length, 1);
+    assert.equal(updatePayloads[0]?.label, "1 个子 Agent");
+  } finally {
+    disposePlugin();
+    (globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+    (globalThis as Record<string, unknown>).document = origDoc;
+    (globalThis as Record<string, unknown>).window = origWin;
   }
 });

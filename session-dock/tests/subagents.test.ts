@@ -6,6 +6,7 @@ import {
   canArchiveSubagent,
   elapsedText,
   filterSubagents,
+  formatCompactModelName,
   formatContextTokens,
   formatModelWithThinking,
   formatProviderModel,
@@ -13,6 +14,7 @@ import {
   getMainSessionMetrics,
   getMainSessionTurnElapsedText,
   getSubagentDockList,
+  getSubagentSortRank,
   getSubagentDisplayTitle,
   getSubagentElapsedText,
   getSubagentStatusMeta,
@@ -60,7 +62,8 @@ test("filterSubagents matches parentAgentId or label and excludes archived/backg
   );
 });
 
-test("getSubagentDockList sorts running/initializing/attention -> error -> idle, each by updatedAt desc", () => {
+// 原因：更新子 Agent 排序断言以匹配新三级优先级（异常/高危告警/待审批 -> 进行中 -> 已完成，同级按 updatedAt 倒序，缺失回退 createdAt）；业务背景：模块 2 排序细化（alert-running-done-updated）；影响范围：tests/subagents.test.ts。
+test("getSubagentDockList sorts alert/error/attention -> running/initializing -> idle/closed, each by updatedAt desc", () => {
   const parentId = "parent-1";
   const agents: SubagentSnapshotLike[] = [
     makeAgent({ id: "idle-old", parentAgentId: parentId, status: "idle", updatedAt: "2026-11-27T10:01:00.000Z" }),
@@ -73,6 +76,12 @@ test("getSubagentDockList sorts running/initializing/attention -> error -> idle,
       status: "idle",
       requiresAttention: true,
       updatedAt: "2026-11-27T10:04:00.000Z",
+    }),
+    makeAgent({
+      id: "running-alert",
+      parentAgentId: parentId,
+      status: "running",
+      updatedAt: "2026-11-27T10:05:00.000Z",
     }),
     makeAgent({
       id: "running-mid",
@@ -88,11 +97,33 @@ test("getSubagentDockList sorts running/initializing/attention -> error -> idle,
     }),
   ];
 
-  const sorted = getSubagentDockList(agents, parentId);
+  // 无告警集合单参调用向后兼容：error/requiresAttention 置顶，其次 running/initializing，最后 idle
+  const sortedWithoutAlerts = getSubagentDockList(agents, parentId);
   assert.deepEqual(
-    sorted.map((item) => item.id),
-    ["init-newest", "running-mid", "attention-idle", "error-new", "error-old", "idle-new", "idle-old"],
+    sortedWithoutAlerts.map((item) => item.id),
+    ["error-new", "attention-idle", "error-old", "init-newest", "running-mid", "running-alert", "idle-new", "idle-old"],
   );
+
+  // 透传活跃告警子 Agent ID 集合时，running-alert 跃升至 Rank 0 并按 updatedAt 倒序排列
+  const sortedWithAlerts = getSubagentDockList(agents, parentId, {
+    alertAgentIds: new Set(["running-alert"]),
+  });
+  assert.deepEqual(
+    sortedWithAlerts.map((item) => item.id),
+    ["error-new", "running-alert", "attention-idle", "error-old", "init-newest", "running-mid", "idle-new", "idle-old"],
+  );
+
+  // 校验 Rank 数值与 createdAt 回退
+  assert.equal(getSubagentSortRank({ status: "error", requiresAttention: false }), 0);
+  assert.equal(getSubagentSortRank({ status: "running", requiresAttention: false }), 1);
+  assert.equal(getSubagentSortRank({ status: "idle", requiresAttention: false }), 2);
+
+  // 校验精简模型名剥离首段 provider 前缀且保留 formatProviderModel 原语义
+  assert.equal(formatCompactModelName({ provider: "antigravity", model: "gemini-4-hydrogen" }), "gemini-4-hydrogen");
+  assert.equal(formatCompactModelName({ provider: "antigravity", model: "antigravity/gemini-4-hydrogen" }), "gemini-4-hydrogen");
+  assert.equal(formatCompactModelName({ provider: "codex", model: "codex/gpt-5.3" }), "gpt-5.3");
+  assert.equal(formatCompactModelName({ provider: "other", model: "claude/claude-sonnet-4" }), "claude-sonnet-4");
+  assert.equal(formatCompactModelName({ provider: "codex", model: null }), "codex");
 });
 
 test("formatContextTokens prefers contextWindowUsedTokens and falls back to input/cached/output sum", () => {
