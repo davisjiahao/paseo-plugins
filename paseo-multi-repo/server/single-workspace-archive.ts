@@ -278,7 +278,7 @@ async function probeIsGitWorkTree( // 只读探测目录是否位于合法 Git �
 } // 结束 probeIsGitWorkTree
 
 // 改动原因：对已确认为 Git 工作树的目录执行只读状态采集；业务背景：P0-S3 显式覆盖 submodule ignore=all，P0-S2 严格分支校验全部 git 退出码与输出格式；影响范围：inspectSingleWorkspaceArchive
-async function inspectGitState( // 采集单仓只读 Git 脏状态、未跟踪、未推送与上游状态
+export async function inspectGitState( // 给服务端原生单仓归档补偿复用同一只读 Git 门禁
   directory: string, // 目标工作区目录
   fallbackBranch: string | null, // 宿主快照携带的分支兜底值
 ): Promise<{ // 返回完整 Git 预检计数与元信息

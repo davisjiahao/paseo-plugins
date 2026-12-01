@@ -1404,7 +1404,7 @@ export async function createSingleWorktree( // 改动原因：融合 MRA-001 三
         worktreePath,
         branch: spec.branch,
         createdNewBranch: false,
-        baseCommitSha: null,
+        baseCommitSha: (await runGit(repoRoot, ["rev-parse", "--verify", `refs/heads/${spec.branch}^{commit}`])).trim(), // 冻结既有分支的初始提交，回滚时保护并发推进
         ownedNewBranch: null, // 既有本地分支绝不归属本次新建
       };
       onAttempt?.(attempt); // 注册尝试记录
@@ -1440,7 +1440,7 @@ export async function createSingleWorktree( // 改动原因：融合 MRA-001 三
       worktreePath,
       branch: spec.branch,
       createdNewBranch: false,
-      baseCommitSha: null,
+      baseCommitSha: (await runGit(repoRoot, ["rev-parse", "--verify", `refs/heads/${spec.branch}^{commit}`])).trim(), // 冻结既有分支的初始提交，回滚时保护并发推进
       ownedNewBranch: null, // 既有本地分支绝不归属本次新建
     };
     onAttempt?.(attempt);
@@ -1593,9 +1593,21 @@ export async function rollbackOwnedBranchAtomically( // 按 expectedSha 执行�
   } // 结束 try/catch
 } // 结束 rollbackOwnedBranchAtomically
 
+export async function removeUnchangedWorktree(attempt: WorktreeAttempt): Promise<void> { // 对两类建区补偿使用同一 Git 写入门禁
+  const { repoRoot, worktreePath, baseCommitSha } = attempt; // 使用建区时冻结的提交判断补偿窗口内的前移
+  const [status, head] = await Promise.all([ // 只读检查同时失败即保留现场
+    runGit(worktreePath, ["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching", "--ignore-submodules=none"]), // 覆盖 tracked、untracked 和本地 ignored 文件
+    runGit(worktreePath, ["rev-parse", "--verify", "HEAD^{commit}"]), // 解析将被移除工作树的真实 HEAD
+  ]); // 完成 Git 状态检查
+  if (status || head.trim() !== baseCommitSha) { // 文件或提交变化都不属于本次创建事务
+    throw new Error("worktree 存在本地文件或提交变化，保留现场"); // 明确补偿未完成的业务原因
+  } // 完成数据留存判断
+  await runGit(repoRoot, ["worktree", "remove", worktreePath]); // 由 Git 在真正移除时再次保护新出现的脏文件
+} // 结束自动补偿移除门禁
+
 /**
  * S2 + T1 + P1-5: 逆序回滚本次事务已尝试的全部 worktree（含在 `post-checkout` 等阶段失败但已由 Git 注册的仓）：
- * - 目录存在时执行 `git worktree remove --force`，若目录已缺失则精准清理该单条 admin 注册（严禁运行全局 `git worktree prune`）；
+ * - 目录存在时仅移除状态干净且仍在初始提交的 worktree，缺失时精准清理该单条 admin 注册；
  * - 若是本次事务新建的本地分支且当前 ref 仍指向 `baseCommitSha` 且未被其他 worktree 占用，执行 `git branch -D -- <branch>` 回收；
  * - 仅当 `rootDir` 为本次事务独占认领且内容清空后，通过 `fs.rmdir(rootDir)` 移除空目录（绝不误删并发工作区）；
  * - 全程追踪 cleanupErrors 并返回 `{ clean, errors }`，绝不静默吞错掩盖遗留孤儿资源。
@@ -1622,25 +1634,11 @@ async function rollbackWorktrees(
 
     if (wasRegisteredOrCreated) {
       if (existsOnDisk) {
-        let removeErr: unknown = null; // 暂存 git worktree remove 异常用于确认兜底清理是否真正生效
-        try { // 优先通过标准 git worktree remove --force 清理
-          await runGit(item.repoRoot, ["worktree", "remove", "--force", item.worktreePath]); // 移除 worktree 与 admin 注册
-        } catch (err) { // 记录移除失败并继续尝试安全兜底删除
-          removeErr = err; // 保留原始错误
-          console.warn(`[paseo-multi-repo] 回滚移除 worktree 失败 (${item.worktreePath}):`, err); // 输出警告日志
-        } // 结束 git worktree remove 尝试
-        if (claimedRootDir && isPathInside(rootDir, item.worktreePath) && (await pathExists(item.worktreePath))) {
-          try { // 仅对本次独占目录内的残留子目录执行兜底删除
-            await fs.rm(item.worktreePath, { recursive: true, force: true }); // 尝试移除残留目录
-          } catch (rmErr) { // 兜底删除仍失败必须记入 cleanupErrors
-            cleanupErrors.push(`回滚删除 worktree 目录失败 (${item.worktreePath}): ${formatErrorMessage(rmErr)}`); // 计入清理失败
-          } // 结束兜底删除
-        }
-        if (removeErr !== null && (registeredBefore.has(realWtTarget) || (await pathExists(item.worktreePath)))) { // P1-5：已注册 worktree 执行 git worktree remove 失败或兜底后目录仍残留，必须判定回滚未完成（即使目录已删也可能遗留半删 admin 注册目录）
-          cleanupErrors.push(
-            `回滚移除 worktree 未完成 (${item.worktreePath}): ${formatErrorMessage(removeErr)}`,
-          ); // 计入清理失败摘要，阻断上层授予可重试标记
-        } // 结束 worktree 移除失败与残留检查
+        try { // 自动补偿只允许安全移除已建工作树
+          await removeUnchangedWorktree(item); // 检查 Git 文件状态和初始提交后由 Git 移除
+        } catch (err) { // 检查或移除失败时记录原因并保留目录
+          cleanupErrors.push(`回滚移除 worktree 未完成 (${item.worktreePath}): ${formatErrorMessage(err)}`); // 阻止错误授予自动重试
+        } // 结束本地补偿
       }
       if (!(await pathExists(item.worktreePath))) {
         try { // 目录已不在磁盘时精准清理单条 admin 注册
@@ -1853,6 +1851,7 @@ export async function createMultiRepoWorkspace(
 
     if (createdHandle) { // 改动原因：workspaces.create 已成功但后续 setMetadata 失败时执行宿主 archive() 补偿（DEC-MRA001-06 / TC-MRA001-41）；业务背景：防止宿主残留无多仓元数据的孤儿工作区；影响范围：createMultiRepoWorkspace
       try { // 优先调用 handle.archive()，回退 paseo.workspaces.archive(id)
+        if (!rollbackResult.clean) throw new Error("本地补偿未完成，保留宿主工作区以便恢复"); // 防止归档回调再次触及未保留充分证据的工作树
         if (createdHandle.archive) { // 句柄暴露归档方法
           await createdHandle.archive(); // 执行句柄级归档补偿
         } else if (paseo.workspaces.archive) { // 命名空间暴露归档方法
@@ -2106,7 +2105,7 @@ export async function evaluateRepoArchiveSafety(repo: RepoBinding): Promise<Repo
 
   const hasHead = await hasHeadCommitInWorktree(repo.worktreePath);
   const [statusOut, lsFilesOut, unpushed, headSymRef, submoduleOut] = await Promise.all([
-    runGit(repo.worktreePath, ["status", "--porcelain=v1", "-z", "-uall"]),
+    runGit(repo.worktreePath, ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"]), // 归档预检覆盖本地 Git 配置隐藏的改动
     runGit(repo.worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).catch(
       () => null,
     ),
@@ -2857,7 +2856,7 @@ export async function detachRepo(
       alias: target.alias, // 被移除子仓别名
       repoRoot: target.repoRoot, // 被移除子仓主仓路径
       branch: target.branch, // 被移除子仓分支
-      ...(input.reason ? { reason: input.reason } : {}), // 可选移除原因
+      ...(input.force ? { reason: input.reason?.trim() || "人工输入目标别名二次确认强制移除" } : input.reason ? { reason: input.reason } : {}), // 强删未填写说明时记录实际人工确认依据
       ...(input.force ? { force: true } : {}), // 强删操作显式记录 force=true
     }; // 结束卸载审计条目构造
 
@@ -2878,7 +2877,11 @@ export async function detachRepo(
         : ["worktree", "remove", target.worktreePath];
       try {
         await opts.hooks?.beforeWorktreeRemove?.(); // 可选测试账本与故障注入钩子
-        await runGit(target.repoRoot, removeArgs);
+        if (!input.force) { // 双写期间外部 Git 操作可能改变目标状态
+          const finalSafety = await evaluateRepoDetachSafety(target); // 在不可逆写入前重读工作树与领先提交
+          if (!finalSafety.detachSafeToRemove) throw new Error(`[REPO_NOT_CLEAN] ${finalSafety.reasons.join("；")}`); // 交给既有双向补偿恢复原 Meta
+        } // 完成普通卸载写入前的检查
+        await runGit(target.repoRoot, removeArgs); // 显式强删仍须经过先前的人工目标确认
       } catch (err) {
         const rollbackErrors: string[] = [];
         try {

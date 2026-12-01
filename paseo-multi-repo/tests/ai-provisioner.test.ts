@@ -1020,6 +1020,23 @@ describe("MRA-001 T3 ai-provisioner 三步解耦落盘、回滚与 Lead 联动",
     assert.equal(resSingleOk.events.some((e) => e.type === "committed"), false); // 未发 committed
     assert.equal(hostSingleCompOk.createLeadCalls.length, 0); // 0 次 Lead 创建
 
+    const protectedHost = createMockProvisionerHost({ projects: [{ id: "proj_a", rootDir: repoA.repoRoot, name: "orders" }], persistMetadataOnCreate: false, failSetMetadata: true }); // 构造宿主已建单仓但后续元数据落盘失败
+    const protectedResult = await collectProvisionEvents( // 通过 AI 建区真实补偿入口验证不归档脏单仓
+      { jobId: "job-tc41-s-protected", plan: planSingle, startLead: false }, // 复用现有单仓计划
+      { // 插入宿主建区已返回的测试窗口
+        paseo: protectedHost.paseo, settings: buildSettings(path.join(root, "ws41-protected"), path.join(root, "cl41-protected")), index: new MultiRepoIndex(), // 独立补偿场景
+        onAfterWorkspaceCreateBeforeMetadata: async (_id, handle) => { // 模拟原生工作树已接收用户数据
+          const directory = handle.directory!; // 读取宿主已经登记的工作树路径
+          await fs.mkdir(path.dirname(directory), { recursive: true }); // 创建夹具的专属父目录
+          await git(repoA.repoRoot, ["worktree", "add", "--detach", directory, "HEAD"]); // 在该路径生成真实 Git 工作树
+          await fs.writeFile(path.join(directory, "protected-note.txt"), "local data"); // 留下不可自动丢弃的用户文件
+        }, // 结束工作区故障窗口
+      }, // 完成补偿依赖
+    ); // 结束单仓保护场景
+    assert.equal(protectedHost.archiveCalls.length, 0); // 未跟踪文件存在时不得调用宿主归档
+    const protectedRollback = protectedResult.events.find((event) => event.type === "rolled_back"); // 读取实际回滚终态
+    assert.ok(protectedRollback?.type === "rolled_back" && !protectedRollback.rollbackClean && protectedRollback.orphanedWorkspaceId); // 反馈保留的工作区 ID 和未完成补偿
+
     // 场景 3（TC-MRA001-41 多仓 + 窗口取消 + 宿主 archive 返回 error -> 必报 orphanedWorkspaceId & rollbackClean=false）
     const hostMultiCompFail = createMockProvisionerHost({ // 模拟多仓 create 未存 metadata、窗口取消且 archive 返回非空 error
       projects: [{ id: "proj_a", rootDir: repoA.repoRoot, name: "orders" }], // 注册 A

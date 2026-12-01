@@ -38,7 +38,6 @@ import { // 复用 T1 安全克隆、注册错误类与远端 fetch 同步
 } from "./git-clone"; // 指向 T1 克隆模块
 import { // 复用受控无 shell Git 执行器与路径安全校验工具
   expandHomeDir, // 展开 ~ 前缀为真实家目录
-  isPathInside, // 校验子路径位于聚合根边界内
   mapWithConcurrency, // 有界并发执行器（fetch 并发 <=4）
   resolveSafeWorkspaceDir, // 解析防路径穿越的聚合工作区目录
   resolveSafeWorktreeDir, // 解析防路径穿越的子仓 worktree 目录
@@ -71,8 +70,10 @@ import { // 复用 T1 扩展底座原语（原子排他建 ref、受管 AGENTS.m
   type CreateMultiRepoWorkspaceOptions, // 复用测试屏障钩子类型
   type ProvisionerPaseoApi, // 复用 Provisioner 宿主最小接口
   type ProvisionerWorkspaceHandle, // 复用工作区句柄最小接口
+  removeUnchangedWorktree, // 与手动建区共用安全补偿，保留新增文件和前移提交
   type WorktreeAttempt, // 复用排他新建分支所有权记录结构
 } from "./provisioner"; // 指向 T1 底座模块
+import { inspectGitState } from "./single-workspace-archive"; // 原生单仓补偿沿用归档预检的 Git 判定
 import { sanitizeRecord, sanitizeSecrets } from "./secret-sanitizer"; // 复用统一凭据脱敏器保证全链路零密文残留
 
 const FETCH_MAX_CONCURRENCY = 4; // 全仓 git fetch 最大并发数 <=4（03-tech-spec §4.3）
@@ -451,24 +452,13 @@ async function rollbackProvisionWorktrees( // 逆序回滚本次 ProvisionJob �
     const wasRegisteredOrCreated = registeredBefore.has(realWtTarget) || existsOnDisk; // 判定是否需清理 worktree
 
     if (wasRegisteredOrCreated) { // 仅清理确实已建或已注册的 worktree
-      if (existsOnDisk) { // 磁盘目录存在时先用标准 git worktree remove --force
-        let removeErr: unknown = null; // 暂存移除异常
-        try { // 执行标准移除
-          await runGit(item.repoRoot, ["worktree", "remove", "--force", item.worktreePath]); // 移除 worktree 与 admin
-        } catch (err) { // 记录异常并继续尝试安全兜底删除
-          removeErr = err; // 保留原始错误
-        } // 结束标准移除
-        if (claimedRootDir && rootDir && isPathInside(rootDir, item.worktreePath) && (await pathExists(item.worktreePath))) { // 仅删除独占聚合根内残留目录
-          try { // 兜底删除子目录
-            await fs.rm(item.worktreePath, { recursive: true, force: true }); // 移除残留目录
-          } catch (rmErr) { // 删除失败登记错误
-            cleanupErrors.push(`回滚删除 worktree 目录失败 (${item.worktreePath}): ${formatErrorMessage(rmErr)}`); // 登记错误
-          } // 结束兜底删除
-        } // 结束聚合根内清理
-        if (removeErr !== null && (registeredBefore.has(realWtTarget) || (await pathExists(item.worktreePath)))) { // 标准移除失败且曾注册或仍残留即判不完整
-          cleanupErrors.push(`回滚移除 worktree 未完成 (${item.worktreePath}): ${formatErrorMessage(removeErr)}`); // 登记错误
-        } // 结束移除结果判定
-      } // 结束磁盘存在分支
+      if (existsOnDisk) { // 本地目录可能已经接收了用户工作
+        try { // 由共享补偿门禁验证现有内容
+          await removeUnchangedWorktree(item); // 只移除未变化的本次 worktree
+        } catch (err) { // 无法确认安全时保留工作树
+          cleanupErrors.push(`回滚移除 worktree 未完成 (${item.worktreePath}): ${formatErrorMessage(err)}`); // 记入 AI 建区补偿失败
+        } // 结束写入前检查及移除
+      } // 结束已存在目录的补偿
       if (!(await pathExists(item.worktreePath))) { // 目录已消失时精准清理该条 admin 注册
         try { // 单条精准清理
           await pruneSingleMissingWorktreeAdmin(item.repoRoot, item.worktreePath); // 仅删该条 admin
@@ -518,8 +508,21 @@ async function rollbackProvisionWorktrees( // 逆序回滚本次 ProvisionJob �
 async function compensateHostWorkspaceArchive( // 改动原因：收紧宿主归档补偿确认校验（CR-P1-05）；业务背景：仅当返回对象严格满足 res.error === null 且 res.workspaceId === createdHandle.id 时判补偿成功，缺确认/ID不符/非null错误一律判失败并保留 orphanedWorkspaceId；影响范围：server/ai-provisioner.ts
   paseo: AiProvisionerPaseoApi, // 宿主 API
   createdHandle: AiProvisionerWorkspaceHandle, // 已创建的工作区句柄
+  checkNativeWorktree: boolean, // 单仓由宿主删除，调用前在插件侧检查磁盘
 ): Promise<{ ok: boolean; error: string | null }> { // 返回补偿成败与脱敏错误
   try { // 优先调用 handle.archive()，缺失时回退 paseo.workspaces.archive(id)
+    if (checkNativeWorktree) { // 补偿可绕过 UI，直接保护被宿主管理的原生单仓
+      const directory = createdHandle.directory; // 仅检查宿主返回的工作区目标
+      if (!directory || !path.isAbsolute(directory)) throw new Error("无法确定原生工作树目录，保留工作区"); // 缺少绝对路径时不能确认安全
+      const info = await lstatOrNull(directory); // 只将 ENOENT 视为已无磁盘内容
+      if (info) { // 存在的目录必须通过独立 Git 检查
+        if (!info.isDirectory()) throw new Error("原生工作树路径类型异常，保留工作区"); // 保留软链或非目录现场
+        const top = (await runGit(directory, ["rev-parse", "--show-toplevel"])).trim(); // 避免向上查找到无关 Git 仓库
+        if (await fs.realpath(top) !== await fs.realpath(directory)) throw new Error("原生工作树 Git 根身份无法确认"); // 必须准确命中即将归档的目录
+        const state = await inspectGitState(directory, null); // 同时检查已跟踪、未跟踪和上游领先
+        if (state.dirtyCount || state.untrackedCount || state.unpushedCount) throw new Error("原生工作树存在本地改动或未推送提交，保留工作区"); // 自动补偿不可强制放行
+      } // 完成原生工作树磁盘检查
+    } // 结束单仓补偿预检
     let res: PaseoWorkspaceArchiveResult; // 严格接收真实归档确认体（移除 | void）
     if (typeof createdHandle.archive === "function") { // 句柄暴露归档方法
       res = await createdHandle.archive(); // 执行句柄级归档
@@ -897,7 +900,9 @@ export async function runAiProvisionJob( // 执行一次完整的 AI 工作区�
     let orphanedWorkspaceId: string | null = null; // 宿主补偿失败时记录孤儿工作区 ID（TC-MRA001-41）
 
     if (createdHandle) { // workspaces.create 已返回 ID 但尚未越过分界点时必须执行宿主 archive() 补偿
-      const compRes = await compensateHostWorkspaceArchive(deps.paseo, createdHandle); // 执行宿主归档补偿并核验 error===null
+      const compRes = localRb.clean // 本地现场已保留时同步保留宿主工作区入口
+        ? await compensateHostWorkspaceArchive(deps.paseo, createdHandle, effectiveWorkspaceKind === "single") // 本地安全后才能调用宿主归档
+        : { ok: false, error: "本地补偿未完成，保留宿主工作区以便恢复" }; // 避免宿主归档触发后置清理再次碰触风险数据
       if (!compRes.ok) { // 补偿失败绝不谎报 clean，明确回传 orphanedWorkspaceId
         orphanedWorkspaceId = createdHandle.id; // 暴露孤儿工作区 ID 引导人工核查
         cleanupErrors.push(compRes.error ?? `宿主工作区归档补偿失败 (${createdHandle.id})`); // 记入清理失败摘要

@@ -530,6 +530,33 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal((await runGit(repoHook, ["branch", "--list", "feat/hook-fail-b"])).trim(), "");
   });
 
+  await t.test("创建失败补偿保留已改变的 worktree", async (rollbackTest) => { // 通过真实 post-checkout 制造补偿窗口内的数据变化
+    const mutations = { // 同一删除出口分别检验 Git 工作区和提交状态
+      tracked: 'printf "tracked change" >> README.md', // 修改已跟踪文件
+      untracked: 'printf "new file" > local-note.txt', // 写入未跟踪文件
+      unpushed: 'git -c user.name=Test -c user.email=test@example.com commit --allow-empty -m advance', // 推进本地新分支
+    }; // 收束三种风险夹具
+    for (const [kind, mutation] of Object.entries(mutations)) { // 分场景验证互不影响的真实仓
+      await rollbackTest.test(kind, async () => { // 独立报告每类数据保护结果
+        const repoRoot = await initRealGitRepo(path.join(sandbox, "repos", `rollback-${kind}`), "main"); // 创建仅供回归的仓库
+        const slug = `rollback-guard-${kind}`; // 定位补偿所拥有的工作区路径
+        const hook = path.join(repoRoot, ".git", "hooks", "post-checkout"); // 用 Git 真实 Hook 覆盖部分建区成功
+        await fs.writeFile(hook, `#!/bin/sh\n${mutation} || exit 2\nexit 1\n`, { mode: 0o755 }); // 先产生用户数据再中断创建
+        await assert.rejects(() => createMultiRepoWorkspace(createMockPaseoApi().api, settings, { // 通过建区入口触发补偿
+          title: slug, slug, // 每例使用独立聚合根
+          repos: [{ projectId: "p", repoRoot, alias: "api", baseBranch: "main", branch: `feat/${slug}` }], // 从已知 main 提交创建工作树
+        }), /ROLLBACK_INCOMPLETE/); // 数据被保留时必须报告补偿未完成
+        const worktree = path.join(workspaceBaseDir, slug, "api"); // 定位应保留的工作树
+        assert.equal((await fs.stat(worktree)).isDirectory(), true); // 确认补偿没有删除现场
+        if (kind === "unpushed") { // 当前提交必须保持领先基线
+          assert.equal((await runGit(worktree, ["rev-list", "--count", "main..HEAD"])).trim(), "1"); // 核对未推送提交
+        } else { // 文件改动必须仍留在原路径
+          assert.match(await runGit(worktree, ["status", "--porcelain", "-uall"]), kind === "tracked" ? / M README\.md/ : /\?\? local-note.txt/); // 核对对应 Git 状态
+        } // 结束数据核验
+      }); // 结束单类风险回归
+    } // 结束矩阵
+  }); // 结束建区补偿回归
+
   await t.test("9. T1: 双同 slug 并发创建不互删成功工作区", async () => {
     const raceMock = createMockPaseoApi();
     const raceSlug = "concurrent-same-slug";
