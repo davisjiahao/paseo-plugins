@@ -1,0 +1,9 @@
+{
+  "id": "paseo-control-center",
+  "name": "Control Center",
+  "description": "Unified local control plane inside Paseo for managing LLM providers, MCP servers, Skills links, and Hooks across Managed CLIs.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}
