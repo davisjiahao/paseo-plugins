@@ -22,9 +22,11 @@ import type { TimelineEntryLike, TimelinePageLike } from "../server/extractor";
 import {
   ArchiveScheduler,
   executePendingArchive,
+  handleAgentOpenBefore,
   handleAgentTurnAfter,
   restorePendingArchives,
   type AgentCreateOptionsLike,
+  type AgentOpenBeforeRequest,
   type AgentRefLike,
   type AgentSnapshotLike,
   type HandoffEngineDeps,
@@ -76,12 +78,21 @@ interface MockAgentState {
 // 构造轻量级 mock Paseo 服务端接口，支持定制 refresh 序列与发送拦截；影响范围：全部测试。
 function createMockPaseo(options?: {
   agents?: Record<string, MockAgentState>;
+  activeSegmentStartSeq?: Record<string, number | null | undefined>;
+  epochs?: Record<string, string>;
   onRefresh?: (
     id: string,
     callIndex: number,
     defaultRefresh: () => { agent: AgentSnapshotLike } | null,
   ) => Promise<{ agent: AgentSnapshotLike } | null> | { agent: AgentSnapshotLike } | null;
+  onRefetch?: (
+    id: string,
+    req: Parameters<AgentRefLike["timeline"]["refetch"]>[0],
+    callIndex: number,
+    defaultRefetch: () => TimelinePageLike,
+  ) => Promise<TimelinePageLike> | TimelinePageLike;
   onSend?: (id: string, text: string, sendOpts?: Record<string, unknown>) => Promise<void> | void;
+  onArchive?: (id: string, defaultArchive: () => Promise<void>) => Promise<void>;
 }) {
   // 获取 mock 会话映射表；影响范围：createMockPaseo。
   const agents = options?.agents ?? {};
@@ -89,6 +100,10 @@ function createMockPaseo(options?: {
   const creations: Array<AgentCreateOptionsLike & { workspaceId?: string | null; cwd?: string }> = [];
   // 记录每个会话 refresh 调用次数以模拟两次 RPC 间状态竞争；影响范围：onRefresh。
   const refreshCounts = new Map<string, number>();
+  // 记录每个会话 timeline.refetch 调用次数以校验 O(1) 单页读取；影响范围：P1-4。
+  const refetchCounts = new Map<string, number>();
+  // 记录每个会话 ref() 调用次数以校验冷启动 history 不触发恢复读取；影响范围：P2-1。
+  const refCallCounts = new Map<string, number>();
   // 自增接力会话 ID 序号；影响范围：registerCreated。
   let seq = 1;
 
@@ -131,6 +146,7 @@ function createMockPaseo(options?: {
 
   // 为指定会话构造 AgentRefLike 替身；影响范围：paseo.agents.ref。
   const makeRef = (id: string): AgentRefLike => {
+    refCallCounts.set(id, (refCallCounts.get(id) ?? 0) + 1);
     // 获取会话状态并在缺失时抛错；影响范围：内部辅助。
     const getState = (): MockAgentState => {
       const found = agents[id];
@@ -173,35 +189,46 @@ function createMockPaseo(options?: {
         return { commands: getState().commands };
       },
       timeline: {
-        // 模拟标准时间线分页切片（支持 before/startCursor 分页）；影响范围：tailScan 与 provider_switch 扫描。
+        // 模拟标准时间线分页切片（支持 before/startCursor 分页与 activeSegmentStartSeq）；影响范围：tailScan 与 provider_switch 扫描。
         async refetch(req) {
-          const state = getState();
-          const limit = req?.limit ?? 100;
-          const all = state.timeline as TimelineEntryLike[];
-          let slice: TimelineEntryLike[];
-          let hasOlder = false;
-          let startCursor: { epoch: string; seq: number } | null = null;
-          if (req?.direction === "after") {
-            slice = all.slice(0, limit);
-          } else if (req?.direction === "before" && req.cursor) {
-            const older = all.filter((entry) => entry.seqStart < req.cursor!.seq);
-            const startIdx = Math.max(0, older.length - limit);
-            slice = older.slice(startIdx);
-            hasOlder = startIdx > 0;
-            startCursor = slice.length > 0 ? { epoch: "epoch-1", seq: slice[0]!.seqStart } : null;
-          } else {
-            const startIdx = Math.max(0, all.length - limit);
-            slice = all.slice(startIdx);
-            hasOlder = startIdx > 0;
-            startCursor = slice.length > 0 ? { epoch: "epoch-1", seq: slice[0]!.seqStart } : null;
-          }
-          const page: TimelinePageLike = {
-            epoch: "epoch-1",
-            hasOlder,
-            startCursor,
-            entries: slice,
+          const count = (refetchCounts.get(id) ?? 0) + 1;
+          refetchCounts.set(id, count);
+          const defaultRefetch = (): TimelinePageLike => {
+            const state = getState();
+            const epoch = options?.epochs?.[id] ?? "epoch-1";
+            const limit = req?.limit ?? 100;
+            const all = state.timeline as TimelineEntryLike[];
+            let slice: TimelineEntryLike[];
+            let hasOlder = false;
+            let startCursor: { epoch: string; seq: number } | null = null;
+            if (req?.direction === "after") {
+              slice = all.slice(0, limit);
+            } else if (req?.direction === "before" && req.cursor) {
+              const older = all.filter((entry) => entry.seqStart < req.cursor!.seq);
+              const startIdx = Math.max(0, older.length - limit);
+              slice = older.slice(startIdx);
+              hasOlder = startIdx > 0;
+              startCursor = slice.length > 0 ? { epoch, seq: slice[0]!.seqStart } : null;
+            } else {
+              const startIdx = Math.max(0, all.length - limit);
+              slice = all.slice(startIdx);
+              hasOlder = startIdx > 0;
+              startCursor = slice.length > 0 ? { epoch, seq: slice[0]!.seqStart } : null;
+            }
+            const segStart = options?.activeSegmentStartSeq?.[id];
+            const page = {
+              epoch,
+              hasOlder,
+              startCursor,
+              ...(segStart !== undefined ? { activeSegmentStartSeq: segStart } : {}),
+              entries: slice,
+            } as TimelinePageLike;
+            return page;
           };
-          return page;
+          if (options?.onRefetch) {
+            return options.onRefetch(id, req, count, defaultRefetch);
+          }
+          return defaultRefetch();
         },
         // 记录插件追加的时间线通知卡片；影响范围：timeline.append。
         async append(item) {
@@ -218,12 +245,19 @@ function createMockPaseo(options?: {
         }
         getState().sentMessages.push({ text, options: optsRecord });
       },
-      // 模拟归档操作并累计归档调用次数；影响范围：session.archive。
+      // 模拟归档操作并累计归档调用次数（支持阻塞门闩注入）；影响范围：session.archive。
       async archive() {
-        const state = getState();
-        state.archiveCalls += 1;
-        state.archived = true;
-        state.snapshot = { ...state.snapshot, archivedAt: "2026-12-03T00:00:00.000Z" };
+        const defaultArchive = async () => {
+          const state = getState();
+          state.archiveCalls += 1;
+          state.archived = true;
+          state.snapshot = { ...state.snapshot, archivedAt: "2026-12-03T00:00:00.000Z" };
+        };
+        if (options?.onArchive) {
+          await options.onArchive(id, defaultArchive);
+          return;
+        }
+        await defaultArchive();
       },
     };
   };
@@ -257,7 +291,7 @@ function createMockPaseo(options?: {
     },
   };
 
-  return { paseo, creations, agents };
+  return { paseo, creations, agents, refetchCounts, refCallCounts };
 }
 
 // 构造普通对话时间线条目；影响范围：测试数据准备。
@@ -398,8 +432,8 @@ afterEach(async () => {
 });
 
 describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
-  it("tracks lastProvider on first create, ignores history opens, and preserves same-provider resume/refresh", async () => {
-    // 初始化隔离状态存储；影响范围：本用例。
+  it("keeps agent.open.before zero-write, skips ensureRestored on cold history opens, learns lastProvider on turn.after, and preserves same-provider resume/refresh", async () => {
+    // 初始化隔离状态存储；影响范围：P1-2 / P2-1 / P2-2。
     const store = await makeTempStore();
     // 固定时钟以稳定验证创建时间；影响范围：本用例。
     const nowMs = new Date("2026-12-03T01:00:00.000Z").getTime();
@@ -416,44 +450,101 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
     });
     // 挂载插件实例获取 agent.open.before 钩子；影响范围：本用例。
     const { hooks, cleanup } = mountTestPlugin(store, { scheduler, now: () => new Date(nowMs) });
-    // 获取 open.before 钩子函数；影响范围：本用例。
     const openBefore = hooks.get("agent.open.before");
-    // 确认插件已注册 agent.open.before；影响范围：本用例。
+    const turnAfter = hooks.get("agent.turn.after");
     assert.ok(openBefore, "agent.open.before hook must be registered");
-    // 构造空 mock Paseo 上下文；影响范围：本用例。
-    const { paseo } = createMockPaseo();
+    assert.ok(turnAfter, "agent.turn.after hook must be registered");
 
-    // 1) 全新 agentId 首次 create 打开：仅记录 lastProvider，不触发切换清理；影响范围：需求 1 & 4。
-    await openBefore!(
-      {
-        request: {
-          agentId: "fresh-agent-1",
-          workspaceId: "ws-1",
-          provider: "antigravity",
-          cwd: "/repo/app",
-          reason: "create",
-          purpose: "interactive",
-          title: "Fresh Agent",
-          background: false,
-          labels: {},
-          metadata: {},
-          tools: [],
-          env: {},
-          mcpServers: {},
+    // 预置一个带待办的会话状态用于验证冷启动 history 绝不触发 ensureRestored() 或写盘；影响范围：P2-1。
+    const { paseo, agents, refCallCounts } = createMockPaseo({
+      agents: {
+        "cold-history-agent": {
+          snapshot: {
+            id: "cold-history-agent",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Cold History",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "fresh-agent-1": {
+          snapshot: {
+            id: "fresh-agent-1",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Fresh Agent",
+            currentModeId: "auto",
+            lastUsage: { contextWindowUsedTokens: 10_000 },
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [makeTurnEntry(1, "t-fresh-1", { type: "user_message", text: "hi" })],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
         },
       },
-      { paseo },
-    );
-    // 读取持久化 state.json 验证 lastProvider 已准确记录；影响范围：需求 1。
-    const freshState = (await store.getAgentState("fresh-agent-1")) as unknown as {
-      handoffDone: boolean;
-      lastProvider?: string;
-    };
-    // 断言首次创建已持久化 lastProvider="antigravity" 且 handoffDone 仍为 false；影响范围：需求 1 & 4。
-    assert.equal(freshState.lastProvider, "antigravity");
-    assert.equal(freshState.handoffDone, false);
+    });
 
-    // 2) 为已有待归档与待重投记录的会话注入持久化状态；影响范围：验证 history 与同 provider resume/refresh 不误伤。
+    // 1) 冷启动只读 history 打开（v0.19.0-beta.1 合法 reason="resume", purpose="history"）：零写盘且跳过 ensureRestored()；影响范围：P2-1。
+    const historyReq: AgentOpenBeforeRequest = {
+      agentId: "fresh-agent-1",
+      workspaceId: "ws-1",
+      provider: "codex",
+      cwd: "/repo/app",
+      reason: "resume",
+      purpose: "history",
+      title: "Fresh Agent",
+      background: false,
+      labels: {},
+      metadata: {},
+    };
+    await openBefore!({ request: historyReq }, { paseo });
+    assert.equal(
+      await fs.stat(store.stateFilePath).catch(() => null),
+      null,
+      "cold history open must not create state.json",
+    );
+
+    // 2) 全新 agentId 首次 create 打开：open.before 必须保持零写盘，不落盘 lastProvider；影响范围：P1-2 & P2-1。
+    const firstCreateReq: AgentOpenBeforeRequest = {
+      agentId: "fresh-agent-1",
+      workspaceId: "ws-1",
+      provider: "antigravity",
+      cwd: "/repo/app",
+      reason: "create",
+      purpose: "interactive",
+      title: "Fresh Agent",
+      background: false,
+      labels: {},
+      metadata: {},
+    };
+    await openBefore!({ request: firstCreateReq }, { paseo });
+    assert.equal(
+      await fs.stat(store.stateFilePath).catch(() => null),
+      null,
+      "agent.open.before must not write state.json on first create",
+    );
+
+    // 确认进入回合后由非阻塞路径 handleAgentTurnAfter 自动学习并持久化 lastProvider；影响范围：P1-2 & P2-1。
+    await turnAfter!(makeHookEvent(agents["fresh-agent-1"]!.snapshot, "t-fresh-1"), { paseo });
+    const freshAfterTurn = await store.getAgentState("fresh-agent-1");
+    assert.equal(freshAfterTurn.lastProvider, "antigravity");
+    assert.equal(freshAfterTurn.handoffDone, false);
+
+    // 3) 为已有待归档与待重投记录的会话注入持久化状态（同时验证冷启动 history 不触发恢复读取）；影响范围：P2-1。
     await store.commitHandoffCreated({
       agentId: "active-same-1",
       recordUpdater: () =>
@@ -483,60 +574,62 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
         oldAgentId: "active-same-1",
         successorId: "succ-keep-1",
         delayMinutes: 30,
-        dueAt: nowMs + 60_000,
+        dueAt: nowMs - 1_000,
         createdAt: "2026-12-03T00:50:00.000Z",
         sourceProvider: "antigravity",
-        handoffCreatedAt: "2026-12-03T00:50:00.000Z",
-        scheduledAt: "2026-12-03T00:50:00.000Z",
-      } as never,
+      },
     });
-    // 预置内存定时器模拟已激活的延迟归档；影响范围：本用例。
     scheduler.schedule("active-same-1", nowMs + 60_000, () => undefined);
 
-    // 3) 只读 history 打开（即使 payload provider 为 codex）绝不可误判为切换；影响范围：需求 1 & 4。
-    await openBefore!(
+    // 重新挂载全新冷启动插件实例，验证仅 history open 时绝不触发 ensureRestored() 访问待办会话或写盘；影响范围：P2-1。
+    const coldMount = mountTestPlugin(store, { now: () => new Date(nowMs) });
+    const coldOpenBefore = coldMount.hooks.get("agent.open.before")!;
+    const rawBeforeColdHistory = await fs.readFile(store.stateFilePath, "utf8");
+    const refsBefore = refCallCounts.get("active-same-1") ?? 0;
+
+    await coldOpenBefore(
       {
         request: {
-          agentId: "active-same-1",
-          workspaceId: "ws-1",
-          provider: "codex",
-          cwd: "/repo/app",
-          reason: "history",
-          purpose: "history",
-          title: "Active Same",
-          background: false,
-          labels: {},
-          metadata: {},
-          tools: [],
-          env: {},
-          mcpServers: {},
-        },
-      },
-      { paseo },
-    );
-    // 再测试 reason="resume" + purpose="history" 组合同样不得误判为切换；影响范围：需求 1。
-    await openBefore!(
-      {
-        request: {
-          agentId: "active-same-1",
+          agentId: "cold-history-agent",
           workspaceId: "ws-1",
           provider: "codex",
           cwd: "/repo/app",
           reason: "resume",
           purpose: "history",
+          title: "Cold History",
+          background: false,
+          labels: {},
+          metadata: {},
+        } satisfies AgentOpenBeforeRequest,
+      },
+      { paseo },
+    );
+    // 非法/非标 reason="history" 运行时兼容输入同样不得写盘或触发恢复；影响范围：P2-2 独立非法请求校验。
+    await coldOpenBefore(
+      {
+        request: {
+          agentId: "active-same-1",
+          workspaceId: "ws-1",
+          provider: "codex",
+          cwd: "/repo/app",
+          reason: "history" as unknown as AgentOpenBeforeRequest["reason"],
+          purpose: "history",
           title: "Active Same",
           background: false,
           labels: {},
           metadata: {},
-          tools: [],
-          env: {},
-          mcpServers: {},
         },
       },
       { paseo },
     );
+    await Promise.resolve();
+    await Promise.resolve();
+    const rawAfterColdHistory = await fs.readFile(store.stateFilePath, "utf8");
+    assert.equal(rawAfterColdHistory, rawBeforeColdHistory, "history open must perform zero disk writes");
+    assert.equal(refCallCounts.get("active-same-1") ?? 0, refsBefore, "cold history open must skip ensureRestored()");
+    coldMount.cleanup();
 
-    // 4) 同 provider 下的正常 resume 与 refresh 不得误清除 pendingArchives 或 pendingInitialPrompt；影响范围：需求 4。
+    // 4) 同 provider 下的正常 resume 与 refresh 不得写盘也不得误清除 pendingArchives 或 pendingInitialPrompt；影响范围：P2-1 & 需求 4。
     for (const reason of ["resume", "refresh"] as const) {
       await openBefore!(
         {
@@ -551,22 +644,13 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
             background: false,
             labels: {},
             metadata: {},
-            tools: [],
-            env: {},
-            mcpServers: {},
-          },
+          } satisfies AgentOpenBeforeRequest,
         },
         { paseo },
       );
     }
 
-    // 读取最新状态验证全部待办与定时器完好无损；影响范围：本用例断言。
-    const keptState = (await store.getAgentState("active-same-1")) as unknown as {
-      handoffDone: boolean;
-      lastProvider?: string;
-      lastCompactedTurnId?: string;
-      pendingInitialPrompt?: { successorId: string };
-    };
+    const keptState = await store.getAgentState("active-same-1");
     assert.equal(keptState.lastProvider, "antigravity");
     assert.equal(keptState.handoffDone, true);
     assert.equal(keptState.lastCompactedTurnId, "t-comp-1");
@@ -577,18 +661,15 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
     cleanup();
   });
 
-  it("clears pendingArchives, pendingInitialPrompt, handoffDone, and lastCompactedTurnId on native switch via agent.open.before (including legacy state.json)", async () => {
-    // 测试目标：覆盖条件 (a) lastProvider 变更与条件 (b) 老 state.json 兼容（reason==="create" 且非 history）；影响范围：需求 1/2/3/4。
+  it("defers deletion on agent.open.before intent and atomically cleans artifacts only after native switch commits (including legacy state.json)", async () => {
+    // 测试目标：覆盖 P1-1/P1-3 意图记录与提交后原子清理，同时验证老 state.json resume 在 open.before 零写盘；影响范围：P1-1 / P1-3 / P2-1。
     const store = await makeTempStore();
-    // 固定当前时钟；影响范围：本用例。
     const nowMs = new Date("2026-12-03T01:30:00.000Z").getTime();
-    // 创建可控调度器；影响范围：本用例。
     const scheduler = new ArchiveScheduler({
       now: () => new Date(nowMs),
       setTimeoutFn: () => 1,
       clearTimeoutFn: () => undefined,
     });
-    // 预置两个会话：known-switch 具备 lastProvider，legacy-switch 模拟升级前无 lastProvider/sourceProvider 的老 state.json，legacy-resume 模拟老 state.json 同 provider resume；影响范围：本用例。
     await fs.mkdir(store.baseDir, { recursive: true });
     const legacySeed: PersistedHandoffState & {
       agents: Record<string, Record<string, unknown>>;
@@ -684,91 +765,39 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
         },
       },
     };
-    // 写入预置老格式 state.json；影响范围：本用例。
-    await fs.writeFile(store.stateFilePath, JSON.stringify(legacySeed, null, 2), "utf8");
+    const rawSeed = JSON.stringify(legacySeed, null, 2);
+    await fs.writeFile(store.stateFilePath, rawSeed, "utf8");
 
-    // 预置内存定时器；影响范围：验证 open.before 立即取消内存定时器。
     scheduler.schedule("known-switch", nowMs + 10_000, () => undefined);
     scheduler.schedule("legacy-switch", nowMs + 10_000, () => undefined);
     scheduler.schedule("legacy-only-archive", nowMs + 10_000, () => undefined);
     scheduler.schedule("legacy-resume", nowMs + 60_000, () => undefined);
 
-    // 构造各会话与旧 successor mock（先挂载时注意不触发 overdue 归档以免干扰前置清理验证，故设空 paseo 延后到测试后验证）；影响范围：本用例。
     const { hooks, cleanup } = mountTestPlugin(store, { scheduler, now: () => new Date(nowMs) });
-    const openBefore = hooks.get("agent.open.before");
-    assert.ok(openBefore);
-
-    // 准备不带 overdue 的空 paseo，先专心测试 open.before 前置清理；影响范围：本用例。
+    const openBefore = hooks.get("agent.open.before")!;
     const { paseo: emptyPaseo } = createMockPaseo();
 
-    // (a) 已知 lastProvider="antigravity" 经原生切换至 "codex"（reason="create", purpose="interactive"）；影响范围：需求 1a/2/3。
-    await openBefore!(
-      {
-        request: {
-          agentId: "known-switch",
-          workspaceId: "ws-1",
-          provider: "codex",
-          cwd: "/repo/app",
-          reason: "create",
-          purpose: "interactive",
-          title: "Known Switch",
-          background: false,
-          labels: {},
-          metadata: {},
-          tools: [],
-          env: {},
-          mcpServers: {},
+    // open.before 仅记录内存切换意图，绝不提前写盘删除待办或取消定时器；影响范围：P1-1 / P1-2 / P1-3 / P2-1。
+    for (const id of ["known-switch", "legacy-switch", "legacy-only-archive"]) {
+      await openBefore(
+        {
+          request: {
+            agentId: id,
+            workspaceId: "ws-1",
+            provider: "codex",
+            cwd: "/repo/app",
+            reason: "create",
+            purpose: "interactive",
+            title: id,
+            background: false,
+            labels: {},
+            metadata: {},
+          } satisfies AgentOpenBeforeRequest,
         },
-      },
-      { paseo: emptyPaseo },
-    );
-
-    // (b1) 老 state.json 已有 agents[id] 但无 lastProvider，收到 reason="create" 非 history；影响范围：需求 1b/2/3。
-    await openBefore!(
-      {
-        request: {
-          agentId: "legacy-switch",
-          workspaceId: "ws-1",
-          provider: "codex",
-          cwd: "/repo/app",
-          reason: "create",
-          purpose: "interactive",
-          title: "Legacy Switch",
-          background: false,
-          labels: {},
-          metadata: {},
-          tools: [],
-          env: {},
-          mcpServers: {},
-        },
-      },
-      { paseo: emptyPaseo },
-    );
-
-    // (b2) 老 state.json 仅 pendingArchives[id] 存在，收到 reason="create" 非 history；影响范围：需求 1b/2。
-    await openBefore!(
-      {
-        request: {
-          agentId: "legacy-only-archive",
-          workspaceId: "ws-1",
-          provider: "codex",
-          cwd: "/repo/app",
-          reason: "create",
-          purpose: "interactive",
-          title: "Legacy Only Archive",
-          background: false,
-          labels: {},
-          metadata: {},
-          tools: [],
-          env: {},
-          mcpServers: {},
-        },
-      },
-      { paseo: emptyPaseo },
-    );
-
-    // (b3) 老 state.json 无 lastProvider，但只是普通 resume 打开：绝不可误清 pendingArchives/pendingInitialPrompt；影响范围：需求 4。
-    await openBefore!(
+        { paseo: emptyPaseo },
+      );
+    }
+    await openBefore(
       {
         request: {
           agentId: "legacy-resume",
@@ -781,91 +810,104 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
           background: false,
           labels: {},
           metadata: {},
-          tools: [],
-          env: {},
-          mcpServers: {},
-        },
+        } satisfies AgentOpenBeforeRequest,
       },
       { paseo: emptyPaseo },
     );
 
-    // 校验三个切换会话的 pendingArchives 与内存定时器已被全部清理；影响范围：需求 2。
-    assert.equal(await store.getPendingArchive("known-switch"), null);
-    assert.equal(await store.getPendingArchive("legacy-switch"), null);
-    assert.equal(await store.getPendingArchive("legacy-only-archive"), null);
-    assert.equal(scheduler.has("known-switch"), false);
-    assert.equal(scheduler.has("legacy-switch"), false);
-    assert.equal(scheduler.has("legacy-only-archive"), false);
-
-    // 校验三个切换会话的 pendingInitialPrompt 已清除、handoffDone=false、lastCompactedTurnId=undefined、lastProvider="codex"；影响范围：需求 3。
-    for (const id of ["known-switch", "legacy-switch", "legacy-only-archive"]) {
-      const rec = (await store.getAgentState(id)) as unknown as {
-        handoffDone: boolean;
-        lastProvider?: string;
-        lastCompactedTurnId?: string;
-        pendingInitialPrompt?: unknown;
-      };
-      assert.equal(rec.pendingInitialPrompt, undefined, `${id} pendingInitialPrompt must be cleared`);
-      assert.equal(rec.handoffDone, false, `${id} handoffDone must be reset to false`);
-      assert.equal(rec.lastCompactedTurnId, undefined, `${id} lastCompactedTurnId must be reset to undefined`);
-      assert.equal(rec.lastProvider, "codex", `${id} lastProvider must be updated to codex`);
-    }
-
-    // 校验普通 resume 的老记录仅补充了 lastProvider，其余待办与定时器完好保留；影响范围：需求 4。
-    const resumeRec = (await store.getAgentState("legacy-resume")) as unknown as {
-      handoffDone: boolean;
-      lastProvider?: string;
-      pendingInitialPrompt?: { successorId: string };
-    };
-    assert.equal(resumeRec.lastProvider, "antigravity");
-    assert.equal(resumeRec.handoffDone, true);
-    assert.equal(resumeRec.pendingInitialPrompt?.successorId, "succ-old-resume");
-    assert.ok(await store.getPendingArchive("legacy-resume"));
+    // 断言 open.before 期间零磁盘写入且全部待办与定时器均暂留；影响范围：P1-2 & P1-3 & P2-1。
+    assert.equal(await fs.readFile(store.stateFilePath, "utf8"), rawSeed, "open.before must not mutate state.json");
+    assert.equal(scheduler.has("known-switch"), true);
+    assert.equal(scheduler.has("legacy-switch"), true);
+    assert.equal(scheduler.has("legacy-only-archive"), true);
     assert.equal(scheduler.has("legacy-resume"), true);
 
-    // 校验切换到新 provider 后若再次达到阈值，可正常发起新的 handoff 而不被旧状态阻塞；影响范围：需求 3。
-    const switchedSnap: AgentSnapshotLike = {
-      id: "known-switch",
+    // 模拟切换确实提交（snapshot.provider 已变为 codex，且时间线带 provider_switch），执行期核验原子清理；影响范围：P1-3。
+    const makeSwitchedSnap = (id: string, tokens = 120_000): AgentSnapshotLike => ({
+      id,
       provider: "codex",
       model: "gpt-6.2-sol",
       cwd: "/repo/app",
       workspaceId: "ws-1",
-      title: "Known Switch",
+      title: id,
       currentModeId: "auto",
-      lastUsage: { contextWindowUsedTokens: 305_000 },
+      lastUsage: { contextWindowUsedTokens: tokens },
       archivedAt: null,
       activeTurn: null,
-    };
-    const switchedState: MockAgentState = {
-      snapshot: switchedSnap,
-      timeline: [makeTurnEntry(1, "t-new-1", { type: "user_message", text: "new provider turn" })],
-      commands: [],
-      sentMessages: [],
-      appendedItems: [],
-      archived: false,
-      archiveCalls: 0,
-    };
-    const oldSuccState: MockAgentState = {
-      snapshot: { ...switchedSnap, id: "succ-old-known", provider: "antigravity", model: "gemini-4-neon" },
-      timeline: [],
-      commands: [],
-      sentMessages: [],
-      appendedItems: [],
-      archived: false,
-      archiveCalls: 0,
-    };
-    const { paseo: turnPaseo, creations } = createMockPaseo({
-      agents: { "known-switch": switchedState, "succ-old-known": oldSuccState },
     });
-    await handleAgentTurnAfter(
-      { store, getSettings: () => DEFAULT_SETTINGS, now: () => new Date(nowMs), scheduler },
-      makeHookEvent(switchedSnap, "t-new-1"),
-      turnPaseo,
-    );
-    // 确认未向旧 successor 重投，而是为新 provider 创建了新的接力会话；影响范围：需求 3。
-    assert.equal(oldSuccState.sentMessages.length, 0);
+    const switchedAgents: Record<string, MockAgentState> = {
+      "known-switch": {
+        snapshot: makeSwitchedSnap("known-switch", 305_000),
+        timeline: [makeTurnEntry(1, "t-new-1", { type: "user_message", text: "new provider turn" })],
+        commands: [],
+        sentMessages: [],
+        appendedItems: [],
+        archived: false,
+        archiveCalls: 0,
+      },
+      "legacy-switch": {
+        snapshot: makeSwitchedSnap("legacy-switch"),
+        timeline: [makeProviderSwitchEntry(2, "antigravity", "codex", "2026-12-03T01:30:05.000Z")],
+        commands: [],
+        sentMessages: [],
+        appendedItems: [],
+        archived: false,
+        archiveCalls: 0,
+      },
+      "legacy-only-archive": {
+        snapshot: makeSwitchedSnap("legacy-only-archive"),
+        timeline: [makeProviderSwitchEntry(2, "antigravity", "codex", "2026-12-03T01:30:05.000Z")],
+        commands: [],
+        sentMessages: [],
+        appendedItems: [],
+        archived: false,
+        archiveCalls: 0,
+      },
+      "succ-old-known": {
+        snapshot: { ...makeSwitchedSnap("succ-old-known"), provider: "antigravity", model: "gemini-4-neon" },
+        timeline: [],
+        commands: [],
+        sentMessages: [],
+        appendedItems: [],
+        archived: false,
+        archiveCalls: 0,
+      },
+      "succ-old-legacy": {
+        snapshot: { ...makeSwitchedSnap("succ-old-legacy"), provider: "antigravity", model: "gemini-4-neon" },
+        timeline: [],
+        commands: [],
+        sentMessages: [],
+        appendedItems: [],
+        archived: false,
+        archiveCalls: 0,
+      },
+    };
+    const { paseo: commitPaseo, creations } = createMockPaseo({ agents: switchedAgents });
+    const deps: HandoffEngineDeps = { store, getSettings: () => DEFAULT_SETTINGS, now: () => new Date(nowMs), scheduler };
+
+    // 执行归档核验与回合核验，确认全部提交切换被原子清理且不归档、不向旧 successor 重投；影响范围：P1-3 & 需求 3。
+    assert.equal(await executePendingArchive(deps, "legacy-only-archive", commitPaseo), "cleaned");
+    assert.equal(await executePendingArchive(deps, "legacy-switch", commitPaseo), "cleaned");
+    await restorePendingArchives(deps, commitPaseo);
+    await handleAgentTurnAfter(deps, makeHookEvent(switchedAgents["known-switch"]!.snapshot, "t-new-1"), commitPaseo);
+
+    for (const id of ["known-switch", "legacy-switch", "legacy-only-archive"]) {
+      assert.equal(await store.getPendingArchive(id), null);
+      assert.equal(scheduler.has(id), false);
+      assert.equal(switchedAgents[id]!.archiveCalls, 0);
+    }
+    assert.equal(switchedAgents["succ-old-known"]!.sentMessages.length, 0);
+    assert.equal(switchedAgents["succ-old-legacy"]!.sentMessages.length, 0);
+    // known-switch 在清理复位后已可在新 provider (codex) 发起新 handoff；影响范围：需求 3。
     assert.equal(creations.length, 1);
     assert.equal(creations[0]!.config.provider, "codex/gpt-6.2-sol");
+
+    // legacy-resume 仍保持待办与定时器未丢失；影响范围：P2-1 & 需求 4。
+    const resumeRec = await store.getAgentState("legacy-resume");
+    assert.equal(resumeRec.handoffDone, true);
+    assert.equal(resumeRec.pendingInitialPrompt?.successorId, "succ-old-resume");
+    assert.ok(await store.getPendingArchive("legacy-resume"));
+    assert.equal(scheduler.has("legacy-resume"), true);
 
     cleanup();
   });
@@ -896,9 +938,7 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
       dueAt: nowMs - 5_000,
       createdAt: "2026-12-03T01:10:00.000Z",
       sourceProvider: "antigravity",
-      handoffCreatedAt: "2026-12-03T01:10:00.000Z",
-      scheduledAt: "2026-12-03T01:10:00.000Z",
-    } as never);
+    });
     // 场景 A2：曾切换 A->B->A 使 snapshot.provider 仍为 "antigravity"，但时间线存在晚于归档登记时间的 provider_switch 条目；影响范围：需求 2。
     await store.upsertPendingArchive({
       oldAgentId: "exec-timeline-switch",
@@ -907,9 +947,7 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
       dueAt: nowMs - 5_000,
       createdAt: "2026-12-03T01:10:00.000Z",
       sourceProvider: "antigravity",
-      handoffCreatedAt: "2026-12-03T01:10:00.000Z",
-      scheduledAt: "2026-12-03T01:10:00.000Z",
-    } as never);
+    });
     // 场景 A3：Handoff 登记前发生过 provider_switch（timestamp 早于 createdAt），Handoff 后未再切换；必须正常执行归档不误杀；影响范围：需求 2 & 4。
     await store.upsertPendingArchive({
       oldAgentId: "exec-pre-switch-ok",
@@ -918,9 +956,7 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
       dueAt: nowMs - 5_000,
       createdAt: "2026-12-03T01:10:00.000Z",
       sourceProvider: "codex",
-      handoffCreatedAt: "2026-12-03T01:10:00.000Z",
-      scheduledAt: "2026-12-03T01:10:00.000Z",
-    } as never);
+    });
     // 场景 A4：两次 refresh() 之间发生 provider 切换竞争；影响范围：需求 2。
     await store.upsertPendingArchive({
       oldAgentId: "exec-race-switch",
@@ -929,9 +965,7 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
       dueAt: nowMs - 5_000,
       createdAt: "2026-12-03T01:10:00.000Z",
       sourceProvider: "antigravity",
-      handoffCreatedAt: "2026-12-03T01:10:00.000Z",
-      scheduledAt: "2026-12-03T01:10:00.000Z",
-    } as never);
+    });
 
     const agents: Record<string, MockAgentState> = {
       "exec-mismatch": {
@@ -1278,14 +1312,11 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
     scheduler.dispose();
   });
 
-  it("persists sourceProvider, handoffCreatedAt, scheduledAt, and lastProvider during handoff creation", async () => {
-    // 测试目标：验证正常 Handoff 落盘时准确写入 sourceProvider 与时间基准字段，供后续开关与兜底核验；影响范围：需求 1。
+  it("[P2-2] persists sourceProvider, createdAt, lastProvider, and baselineCursor from the same timeline window read (without redundant timestamps)", async () => {
+    // 测试目标：验证 Handoff 落盘使用单一 createdAt 并确保 baselineCursor 来自提取 entries 的同一次读取；影响范围：P2-2。
     const store = await makeTempStore();
-    // 固定当前时钟；影响范围：本用例。
     const now = new Date("2026-12-03T04:00:00.000Z");
-    // 构造调度器；影响范围：本用例。
     const scheduler = new ArchiveScheduler({ now: () => now });
-    // 构造主会话且模拟首条 Prompt 投递失败以保留 pendingInitialPrompt；影响范围：本用例。
     const mainSnap: AgentSnapshotLike = {
       id: "main-persist-meta",
       provider: "antigravity",
@@ -1310,6 +1341,14 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
           archiveCalls: 0,
         },
       },
+      // 模拟 tailScan（wholeTurns:true）读到 epoch-tail，而 fetchTimelineWindow（projection:"projected"）读到重建后的 epoch-window；影响范围：P2-2 同页游标一致性。
+      onRefetch: (_id, req, _callIndex, defaultRefetch) => {
+        const base = defaultRefetch();
+        if (req?.wholeTurns) {
+          return { ...base, epoch: "epoch-tail", entries: [makeTurnEntry(5, "t-persist", { type: "user_message", text: "work" })] };
+        }
+        return { ...base, epoch: "epoch-window", entries: [makeTurnEntry(12, "t-persist", { type: "user_message", text: "work" })] };
+      },
       onSend: async (id) => {
         if (id === "new-agent-1") {
           throw new Error("mock send failed to keep pendingInitialPrompt");
@@ -1328,24 +1367,774 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
       paseo,
     );
 
-    const agentState = (await store.getAgentState("main-persist-meta")) as unknown as {
-      lastProvider?: string;
-      pendingInitialPrompt?: { sourceProvider?: string; createdAt?: string };
-    };
-    const pendingArchive = (await store.getPendingArchive("main-persist-meta")) as unknown as {
-      sourceProvider?: string;
-      handoffCreatedAt?: string;
-      scheduledAt?: string;
-      createdAt?: string;
-    } | null;
+    const agentState = await store.getAgentState("main-persist-meta");
+    const pendingArchive = (await store.getPendingArchive("main-persist-meta")) as unknown as Record<string, unknown> | null;
 
     assert.equal(agentState.lastProvider, "antigravity");
     assert.equal(agentState.pendingInitialPrompt?.sourceProvider, "antigravity");
     assert.equal(agentState.pendingInitialPrompt?.createdAt, now.toISOString());
+    assert.deepEqual(agentState.pendingInitialPrompt?.baselineCursor, { epoch: "epoch-window", seq: 12 });
     assert.ok(pendingArchive);
     assert.equal(pendingArchive!.sourceProvider, "antigravity");
-    assert.equal(pendingArchive!.handoffCreatedAt, now.toISOString());
-    assert.equal(pendingArchive!.scheduledAt, now.toISOString());
+    assert.equal(pendingArchive!.createdAt, now.toISOString());
+    assert.deepEqual(pendingArchive!.baselineCursor, { epoch: "epoch-window", seq: 12 });
+    assert.equal("handoffCreatedAt" in pendingArchive!, false, "redundant handoffCreatedAt must be removed");
+    assert.equal("scheduledAt" in pendingArchive!, false, "redundant scheduledAt must be removed");
+
+    scheduler.dispose();
+  });
+
+  it("[P1-1] lock-free agent.open.before never deadlocks while executePendingArchive holds archive lock across RPC and pending intent blocks premature archive", async () => {
+    // 子场景 A：executePendingArchive 持 withArchiveLock 阻塞在 archive() RPC 时，并发触发 agent.open.before 原生切换必须立即返回不死锁；影响范围：P1-1。
+    const storeA = await makeTempStore();
+    const nowMs = new Date("2026-12-03T05:00:00.000Z").getTime();
+    const schedulerA = new ArchiveScheduler({ now: () => new Date(nowMs), setTimeoutFn: () => 1, clearTimeoutFn: () => undefined });
+    await storeA.updateAgentState("lock-race-a", () => ({ handoffDone: true, lastProvider: "antigravity" }));
+    await storeA.upsertPendingArchive({
+      oldAgentId: "lock-race-a",
+      successorId: "succ-a",
+      delayMinutes: 30,
+      dueAt: nowMs - 1_000,
+      createdAt: "2026-12-03T04:50:00.000Z",
+      sourceProvider: "antigravity",
+    });
+
+    const eventsA: string[] = [];
+    let archiveEntered!: () => void;
+    const archiveEnteredPromise = new Promise<void>((r) => {
+      archiveEntered = r;
+    });
+    let releaseArchive!: () => void;
+    const releaseArchivePromise = new Promise<void>((r) => {
+      releaseArchive = r;
+    });
+
+    const mockA = createMockPaseo({
+      agents: {
+        "lock-race-a": {
+          snapshot: {
+            id: "lock-race-a",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Lock A",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+      },
+      onArchive: async () => {
+        eventsA.push("archive:entered");
+        archiveEntered();
+        await releaseArchivePromise;
+        eventsA.push("archive:rejected_post_switch");
+        throw new Error("host lifecycle aborted archive after native switch");
+      },
+    });
+    const depsA: HandoffEngineDeps = { store: storeA, getSettings: () => DEFAULT_SETTINGS, now: () => new Date(nowMs), scheduler: schedulerA };
+    const archiveTask = executePendingArchive(depsA, "lock-race-a", mockA.paseo);
+    await archiveEnteredPromise;
+
+    // 关键断言：即便 archiveTask 仍持有 withArchiveLock 且卡在 archive()，openBefore 必须不阻塞、先于 releaseArchive 完成；影响范围：P1-1。
+    const openBeforePromise = handleAgentOpenBefore(depsA, {
+      agentId: "lock-race-a",
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+    }).then(() => {
+      eventsA.push("openBefore:resolved");
+    });
+
+    const winner = await Promise.race([
+      openBeforePromise.then(() => "open_finished"),
+      new Promise<string>((r) => setTimeout(() => r("timed_out"), 200)),
+    ]);
+    assert.equal(winner, "open_finished", "agent.open.before must resolve immediately without waiting for archive lock");
+
+    releaseArchive();
+    const archiveOutcome = await archiveTask;
+    assert.equal(archiveOutcome, "deferred");
+    assert.equal(eventsA.indexOf("openBefore:resolved") < eventsA.indexOf("archive:rejected_post_switch"), true);
+    assert.equal(mockA.agents["lock-race-a"]!.archived, false);
+
+    // 子场景 B：executePendingArchive 阻塞在 refresh()（archive() 尚未发出）时并发触发 openBefore，随后 refresh 返回，意图必须阻止误归档；影响范围：P1-1。
+    const storeB = await makeTempStore();
+    const schedulerB = new ArchiveScheduler({ now: () => new Date(nowMs), setTimeoutFn: () => 1, clearTimeoutFn: () => undefined });
+    await storeB.updateAgentState("lock-race-b", () => ({ handoffDone: true, lastProvider: "antigravity" }));
+    await storeB.upsertPendingArchive({
+      oldAgentId: "lock-race-b",
+      successorId: "succ-b",
+      delayMinutes: 30,
+      dueAt: nowMs - 1_000,
+      createdAt: "2026-12-03T04:50:00.000Z",
+      sourceProvider: "antigravity",
+    });
+
+    let refreshEntered!: () => void;
+    const refreshEnteredPromise = new Promise<void>((r) => {
+      refreshEntered = r;
+    });
+    let releaseRefresh!: () => void;
+    const releaseRefreshPromise = new Promise<void>((r) => {
+      releaseRefresh = r;
+    });
+    const mockB = createMockPaseo({
+      agents: {
+        "lock-race-b": {
+          snapshot: {
+            id: "lock-race-b",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Lock B",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+      },
+      onRefresh: async (_id, callIndex, defaultRefresh) => {
+        if (callIndex === 2) {
+          refreshEntered();
+          await releaseRefreshPromise;
+        }
+        return defaultRefresh();
+      },
+    });
+    const depsB: HandoffEngineDeps = { store: storeB, getSettings: () => DEFAULT_SETTINGS, now: () => new Date(nowMs), scheduler: schedulerB };
+    const archiveTaskB = executePendingArchive(depsB, "lock-race-b", mockB.paseo);
+    await refreshEnteredPromise;
+
+    await handleAgentOpenBefore(depsB, {
+      agentId: "lock-race-b",
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+    });
+    releaseRefresh();
+
+    const outcomeB = await archiveTaskB;
+    assert.equal(outcomeB, "deferred");
+    assert.equal(mockB.agents["lock-race-b"]!.archiveCalls, 0, "active switch intent must prevent archive()");
+    assert.equal(mockB.agents["lock-race-b"]!.archived, false);
+    assert.ok(await storeB.getPendingArchive("lock-race-b"), "pendingArchive must remain while switch is indeterminate");
+
+    schedulerA.dispose();
+    schedulerB.dispose();
+  });
+
+  it("[P1-2] never throws or blocks agent.open.before when store path is unwritable and preserves memory intent & scheduler", async () => {
+    // 构造普通文件占用数据目录路径，模拟真实 store 持久化写入必败场景；影响范围：P1-2。
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ch-p1-2-blocker-"));
+    tempDirs.push(tempDir);
+    const blockerFile = path.join(tempDir, "occupied-store-path");
+    await fs.writeFile(blockerFile, "not-a-directory", "utf8");
+    const brokenStore = new HandoffStateStore(blockerFile);
+
+    const nowMs = new Date("2026-12-03T05:10:00.000Z").getTime();
+    const scheduler = new ArchiveScheduler({ now: () => new Date(nowMs), setTimeoutFn: () => 1, clearTimeoutFn: () => undefined });
+    scheduler.schedule("broken-switch", nowMs + 60_000, () => undefined);
+
+    const { logger, logs } = makeLogCapture();
+    const { hooks, cleanup } = mountTestPlugin(brokenStore, { scheduler, now: () => new Date(nowMs), logger });
+    const openBefore = hooks.get("agent.open.before")!;
+    const { paseo } = createMockPaseo();
+
+    // 1) 首次 create 绝不因不可写路径抛错阻断会话打开；影响范围：P1-2。
+    await assert.doesNotReject(async () => {
+      await openBefore(
+        {
+          request: {
+            agentId: "broken-fresh",
+            workspaceId: "ws-1",
+            provider: "antigravity",
+            cwd: "/repo/app",
+            reason: "create",
+            purpose: "interactive",
+            title: "Broken Fresh",
+            background: false,
+            labels: {},
+            metadata: {},
+          } satisfies AgentOpenBeforeRequest,
+        },
+        { paseo },
+      );
+    });
+
+    // 2) 即使 readState 内部抛错，handleAgentOpenBefore 最外层 try/catch 亦吸收并仅记 warn；影响范围：P1-2。
+    const throwingStore = new HandoffStateStore(blockerFile);
+    throwingStore.readState = async () => {
+      throw new Error("EACCES simulated read failure");
+    };
+    await assert.doesNotReject(async () => {
+      await handleAgentOpenBefore(
+        { store: throwingStore, getSettings: () => DEFAULT_SETTINGS, scheduler, logger, now: () => new Date(nowMs) },
+        {
+          agentId: "broken-switch",
+          provider: "codex",
+          reason: "create",
+          purpose: "interactive",
+        },
+      );
+    });
+    assert.ok(logs.warn.some((line) => line.includes("EACCES") || line.includes("agent.open.before")));
+    // 原定时器依然保留，未在不可信异常时丢失调度；影响范围：P1-2。
+    assert.equal(scheduler.has("broken-switch"), true);
+
+    cleanup();
+  });
+
+  it("[P1-3] keeps pendingArchives and pendingInitialPrompt intact when native switch target fails to launch, then resumes after TTL (contrasted with committed switch cleanup)", async () => {
+    const store = await makeTempStore();
+    let nowMs = new Date("2026-12-03T06:00:00.000Z").getTime();
+    const scheduledTimes: number[] = [];
+    const scheduler = new ArchiveScheduler({
+      now: () => new Date(nowMs),
+      setTimeoutFn: (_fn, ms) => {
+        scheduledTimes.push(ms);
+        return scheduledTimes.length;
+      },
+      clearTimeoutFn: () => undefined,
+    });
+
+    // 预置正常进行过 Handoff 的会话状态；影响范围：P1-3。
+    await store.commitHandoffCreated({
+      agentId: "p1-3-fail-launch",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+        pendingInitialPrompt: {
+          successorId: "succ-keep",
+          turnId: "t1",
+          messageId: "context-handoff-init:p1-3-fail-launch:t1",
+          prompt: "handoff prompt",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          sourceProvider: "antigravity",
+          baselineCursor: { epoch: "epoch-1", seq: 2 },
+          usedTokens: 305_000,
+          handoffFilePath: "/tmp/p13.md",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-12-03T05:50:00.000Z",
+        },
+      }),
+      pendingArchive: {
+        oldAgentId: "p1-3-fail-launch",
+        successorId: "succ-keep",
+        delayMinutes: 30,
+        dueAt: nowMs - 1_000,
+        createdAt: "2026-12-03T05:50:00.000Z",
+        sourceProvider: "antigravity",
+        baselineCursor: { epoch: "epoch-1", seq: 2 },
+      },
+    });
+    scheduler.schedule("p1-3-fail-launch", nowMs - 1_000, () => undefined);
+
+    const { logger } = makeLogCapture();
+    const deps: HandoffEngineDeps = {
+      store,
+      getSettings: () => DEFAULT_SETTINGS,
+      now: () => new Date(nowMs),
+      scheduler,
+      logger,
+    };
+
+    // 1) open.before 收到切向 codex 的请求；影响范围：P1-3。
+    await handleAgentOpenBefore(deps, {
+      agentId: "p1-3-fail-launch",
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+    });
+
+    // 2) 模拟 codex 启动失败：会话 snapshot 仍停留在 antigravity 且 activeSegmentStartSeq=0 <= baseline.seq；影响范围：P1-3。
+    const mock = createMockPaseo({
+      activeSegmentStartSeq: { "p1-3-fail-launch": 0 },
+      agents: {
+        "p1-3-fail-launch": {
+          snapshot: {
+            id: "p1-3-fail-launch",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Launch Failed",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [makeTurnEntry(2, "t1", { type: "user_message", text: "still old" }, "2026-12-03T05:50:00.000Z")],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "succ-keep": {
+          snapshot: {
+            id: "succ-keep",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Succ Keep",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+      },
+    });
+
+    // 3) 宽限 TTL 内（+5s）：必须判定为 indeterminate，绝不删待办、绝不归档、绝不重投，并短延迟重试归档；影响范围：P1-3。
+    nowMs += 5_000;
+    const withinTtlArchive = await executePendingArchive(deps, "p1-3-fail-launch", mock.paseo);
+    assert.equal(withinTtlArchive, "deferred");
+    assert.equal(mock.agents["p1-3-fail-launch"]!.archiveCalls, 0);
+    assert.ok(await store.getPendingArchive("p1-3-fail-launch"), "pendingArchive must survive during launch failure grace TTL");
+    assert.ok(scheduledTimes.some((ms) => ms > 0 && ms <= 5_000), "expected short retry delay (3-5s)");
+
+    await restorePendingArchives(deps, mock.paseo);
+    assert.equal(mock.agents["succ-keep"]!.sentMessages.length, 0, "must not redeliver during indeterminate grace window");
+    assert.ok((await store.getAgentState("p1-3-fail-launch")).pendingInitialPrompt, "pendingInitialPrompt must survive");
+
+    // 4) 宽限 TTL 过期后（+35s）：确认未切换（snapshot 仍为 antigravity 且 activeSegmentStartSeq=0），恢复正常重投并归档；影响范围：P1-3。
+    nowMs += 35_000;
+    await restorePendingArchives(deps, mock.paseo);
+    assert.equal(mock.agents["succ-keep"]!.sentMessages.length, 1, "pendingInitialPrompt must recover after TTL expiry");
+    assert.equal((await store.getAgentState("p1-3-fail-launch")).pendingInitialPrompt, undefined);
+    assert.equal(mock.agents["p1-3-fail-launch"]!.archiveCalls, 1, "pendingArchive must resume and archive after TTL expiry");
+    assert.equal(await store.getPendingArchive("p1-3-fail-launch"), null);
+
+    // 5) 对照组：若目标成功启动并提交（snapshot.provider = "codex"），即使在 TTL 内也应立即原子清理且不归档不重投；影响范围：P1-3 对照。
+    await store.commitHandoffCreated({
+      agentId: "p1-3-commit-ok",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+        pendingInitialPrompt: {
+          successorId: "succ-keep",
+          turnId: "t2",
+          messageId: "context-handoff-init:p1-3-commit-ok:t2",
+          prompt: "handoff prompt",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          sourceProvider: "antigravity",
+          usedTokens: 305_000,
+          handoffFilePath: "/tmp/p13b.md",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-12-03T06:00:00.000Z",
+        },
+      }),
+      pendingArchive: {
+        oldAgentId: "p1-3-commit-ok",
+        successorId: "succ-keep",
+        delayMinutes: 30,
+        dueAt: nowMs - 1_000,
+        createdAt: "2026-12-03T06:00:00.000Z",
+        sourceProvider: "antigravity",
+      },
+    });
+    const mockCommit = createMockPaseo({
+      agents: {
+        "p1-3-commit-ok": {
+          snapshot: {
+            id: "p1-3-commit-ok",
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            cwd: "/repo/app",
+            title: "Committed",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "succ-keep": {
+          snapshot: {
+            id: "succ-keep",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Succ Keep",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+      },
+    });
+    await handleAgentOpenBefore(deps, {
+      agentId: "p1-3-commit-ok",
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+    });
+    assert.equal(await executePendingArchive(deps, "p1-3-commit-ok", mockCommit.paseo), "cleaned");
+    const committedState = await store.getAgentState("p1-3-commit-ok");
+    assert.equal(committedState.pendingInitialPrompt, undefined);
+    assert.equal(committedState.handoffDone, false);
+    assert.equal(committedState.lastProvider, "codex");
+    assert.equal(mockCommit.agents["p1-3-commit-ok"]!.archiveCalls, 0);
+
+    scheduler.dispose();
+  });
+
+  it("[P1-4a] detects A->B->A switch beyond 500-row tail window in O(1) via activeSegmentStartSeq > baselineCursor.seq (and confirms not_switched in 1 page when <=)", async () => {
+    const store = await makeTempStore();
+    const nowMs = new Date("2026-12-03T07:00:00.000Z").getTime();
+    const scheduler = new ArchiveScheduler({ now: () => new Date(nowMs), setTimeoutFn: () => 1, clearTimeoutFn: () => undefined });
+    const deps: HandoffEngineDeps = { store, getSettings: () => DEFAULT_SETTINGS, now: () => new Date(nowMs), scheduler };
+
+    // 构造 520 条时间线（provider_switch 落在 seq=2,3，位于 500 条尾页窗口之外，且最后切回原 provider antigravity）；影响范围：P1-4a。
+    const longTimeline: MockAgentState["timeline"] = [
+      makeTurnEntry(1, "t-base", { type: "user_message", text: "base" }, "2026-12-03T06:10:00.000Z"),
+      makeProviderSwitchEntry(2, "antigravity", "codex", "2026-12-03T06:12:00.000Z"),
+      makeProviderSwitchEntry(3, "codex", "antigravity", "2026-12-03T06:13:00.000Z"),
+    ];
+    for (let seq = 4; seq <= 520; seq += 1) {
+      longTimeline.push(makeTurnEntry(seq, `t-${seq}`, { type: "assistant_message", text: `msg-${seq}` }, "2026-12-03T06:50:00.000Z"));
+    }
+
+    await store.commitHandoffCreated({
+      agentId: "aba-archive",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+      }),
+      pendingArchive: {
+        oldAgentId: "aba-archive",
+        successorId: "succ-aba",
+        delayMinutes: 30,
+        dueAt: nowMs - 1_000,
+        createdAt: "2026-12-03T06:11:00.000Z",
+        sourceProvider: "antigravity",
+        baselineCursor: { epoch: "epoch-1", seq: 1 },
+      },
+    });
+    await store.commitHandoffCreated({
+      agentId: "aba-prompt",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+        pendingInitialPrompt: {
+          successorId: "succ-aba",
+          turnId: "t-base",
+          messageId: "context-handoff-init:aba-prompt:t-base",
+          prompt: "stale prompt",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          sourceProvider: "antigravity",
+          baselineCursor: { epoch: "epoch-1", seq: 1 },
+          usedTokens: 305_000,
+          handoffFilePath: "/tmp/aba.md",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-12-03T06:11:00.000Z",
+        },
+      }),
+      pendingArchive: null,
+    });
+    await store.commitHandoffCreated({
+      agentId: "no-switch-fast",
+      recordUpdater: () => ({ handoffDone: true, lastProvider: "antigravity" }),
+      pendingArchive: {
+        oldAgentId: "no-switch-fast",
+        successorId: "succ-aba",
+        delayMinutes: 30,
+        dueAt: nowMs - 1_000,
+        createdAt: "2026-12-03T06:11:00.000Z",
+        sourceProvider: "antigravity",
+        baselineCursor: { epoch: "epoch-1", seq: 10 },
+      },
+    });
+
+    const baseSnap = (id: string): AgentSnapshotLike => ({
+      id,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      title: id,
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    });
+
+    const mock = createMockPaseo({
+      activeSegmentStartSeq: {
+        "aba-archive": 3,
+        "aba-prompt": 3,
+        "no-switch-fast": 0,
+      },
+      agents: {
+        "aba-archive": {
+          snapshot: baseSnap("aba-archive"),
+          timeline: longTimeline,
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "aba-prompt": {
+          snapshot: baseSnap("aba-prompt"),
+          timeline: longTimeline,
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "no-switch-fast": {
+          snapshot: baseSnap("no-switch-fast"),
+          timeline: longTimeline,
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "succ-aba": {
+          snapshot: baseSnap("succ-aba"),
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+      },
+    });
+
+    const archiveRes = await executePendingArchive(deps, "aba-archive", mock.paseo);
+    assert.equal(archiveRes, "cleaned");
+    assert.equal(mock.agents["aba-archive"]!.archiveCalls, 0);
+    assert.equal(mock.refetchCounts.get("aba-archive"), 1, "activeSegmentStartSeq must decide in 1 tail refetch");
+
+    await restorePendingArchives(deps, mock.paseo);
+    assert.equal(mock.agents["succ-aba"]!.sentMessages.length, 0);
+    assert.equal((await store.getAgentState("aba-prompt")).pendingInitialPrompt, undefined);
+    assert.equal(mock.refetchCounts.get("aba-prompt"), 1, "restorePendingArchives must decide in 1 tail refetch");
+
+    // no-switch-fast: activeSegmentStartSeq=0 <= baselineCursor.seq=10 -> 1 次尾页请求确认 not_switched 并正常归档；影响范围：P1-4a。
+    assert.equal(mock.agents["no-switch-fast"]!.archiveCalls, 1);
+    assert.equal(mock.refetchCounts.get("no-switch-fast"), 2, "two-phase archive check uses 1 tail refetch per check (no multi-page scan)");
+
+    scheduler.dispose();
+  });
+
+  it("[P1-4b] returns indeterminate and preserves todos when activeSegmentStartSeq is absent and scan hits page limit, or refetch/refresh fails", async () => {
+    const store = await makeTempStore();
+    const nowMs = new Date("2026-12-03T08:00:00.000Z").getTime();
+    const scheduler = new ArchiveScheduler({ now: () => new Date(nowMs), setTimeoutFn: () => 1, clearTimeoutFn: () => undefined });
+    const { logger } = makeLogCapture();
+    const deps: HandoffEngineDeps = { store, getSettings: () => DEFAULT_SETTINGS, now: () => new Date(nowMs), scheduler, logger };
+
+    // 构造 520 条时间线（无 activeSegmentStartSeq），使 10 页 * 50 条 = 500 条扫描无法触及 seq=1 基准；影响范围：P1-4b。
+    const deepTimeline: MockAgentState["timeline"] = [
+      makeTurnEntry(1, "t-1", { type: "user_message", text: "base" }, "2026-12-03T07:00:00.000Z"),
+    ];
+    for (let seq = 2; seq <= 520; seq += 1) {
+      deepTimeline.push(makeTurnEntry(seq, `t-${seq}`, { type: "assistant_message", text: `m-${seq}` }, "2026-12-03T07:50:00.000Z"));
+    }
+
+    await store.upsertPendingArchive({
+      oldAgentId: "truncated-archive",
+      successorId: "succ-indet",
+      delayMinutes: 30,
+      dueAt: nowMs - 1_000,
+      createdAt: "2026-12-03T07:05:00.000Z",
+      sourceProvider: "antigravity",
+      baselineCursor: { epoch: "epoch-1", seq: 1 },
+    });
+    await store.commitHandoffCreated({
+      agentId: "truncated-prompt",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+        pendingInitialPrompt: {
+          successorId: "succ-indet",
+          turnId: "t-1",
+          messageId: "context-handoff-init:truncated-prompt:t-1",
+          prompt: "p",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          sourceProvider: "antigravity",
+          baselineCursor: { epoch: "epoch-1", seq: 1 },
+          usedTokens: 305_000,
+          handoffFilePath: "/tmp/t.md",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-12-03T07:05:00.000Z",
+        },
+      }),
+      pendingArchive: null,
+    });
+    await store.commitHandoffCreated({
+      agentId: "refetch-err-prompt",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+        pendingInitialPrompt: {
+          successorId: "succ-indet",
+          turnId: "t-1",
+          messageId: "context-handoff-init:refetch-err-prompt:t-1",
+          prompt: "p",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          sourceProvider: "antigravity",
+          usedTokens: 305_000,
+          handoffFilePath: "/tmp/re.md",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-12-03T07:05:00.000Z",
+        },
+      }),
+      pendingArchive: null,
+    });
+    await store.commitHandoffCreated({
+      agentId: "refresh-fail-prompt",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+        pendingInitialPrompt: {
+          successorId: "succ-indet",
+          turnId: "t-1",
+          messageId: "context-handoff-init:refresh-fail-prompt:t-1",
+          prompt: "p",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          sourceProvider: "antigravity",
+          usedTokens: 305_000,
+          handoffFilePath: "/tmp/rf.md",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-12-03T07:05:00.000Z",
+        },
+      }),
+      pendingArchive: null,
+    });
+
+    const baseSnap = (id: string): AgentSnapshotLike => ({
+      id,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      title: id,
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    });
+
+    const mock = createMockPaseo({
+      agents: {
+        "truncated-archive": {
+          snapshot: baseSnap("truncated-archive"),
+          timeline: deepTimeline,
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "truncated-prompt": {
+          snapshot: baseSnap("truncated-prompt"),
+          timeline: deepTimeline,
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "refetch-err-prompt": {
+          snapshot: baseSnap("refetch-err-prompt"),
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "refresh-fail-prompt": {
+          snapshot: baseSnap("refresh-fail-prompt"),
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "succ-indet": {
+          snapshot: baseSnap("succ-indet"),
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+      },
+      onRefresh: (id, _callIndex, defaultRefresh) => {
+        if (id === "refresh-fail-prompt") {
+          throw new Error("refresh network error");
+        }
+        return defaultRefresh();
+      },
+      onRefetch: (id, _req, _callIndex, defaultRefetch) => {
+        if (id === "refetch-err-prompt") {
+          throw new Error("timeline refetch failed");
+        }
+        return defaultRefetch();
+      },
+    });
+
+    await restorePendingArchives(deps, mock.paseo);
+
+    // 1) 扫描触达页数上限（truncated）：不误归档、不误重投，保留全部待办；影响范围：P1-4b。
+    assert.equal(mock.agents["truncated-archive"]!.archiveCalls, 0);
+    assert.ok(await store.getPendingArchive("truncated-archive"), "truncated pendingArchive must be kept");
+    assert.ok((await store.getAgentState("truncated-prompt")).pendingInitialPrompt, "truncated pendingInitialPrompt must be kept");
+
+    // 2) refetch() 抛错 & refresh() 抛错（不得回退 cached snapshot）：均绝不向 succ-indet 重投且保留待办；影响范围：P1-4b。
+    assert.equal(mock.agents["succ-indet"]!.sentMessages.length, 0);
+    assert.ok((await store.getAgentState("refetch-err-prompt")).pendingInitialPrompt);
+    assert.ok((await store.getAgentState("refresh-fail-prompt")).pendingInitialPrompt);
 
     scheduler.dispose();
   });

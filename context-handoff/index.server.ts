@@ -15,7 +15,9 @@ import {
   MidTurnHandoffTracker,
   restorePendingArchives,
   startMidTurnProtection,
+  type AgentOpenBeforeRequest,
   type HandoffEngineDeps,
+  type NativeSwitchIntent,
   type PaseoServerLike,
 } from "./server/handoff-engine";
 import { HandoffStateStore } from "./server/state";
@@ -104,11 +106,16 @@ export default function contribute(
     return run;
   };
 
+  // 维护进程内原生切换内存意图表（仅记录未提交切换意图，随插件卸载清空）；业务背景：P1-1/P1-2/P1-3 消除 open.before 锁环与未提交删待办；影响范围：engineDeps 与 cleanup。
+  const pendingSwitchIntents = new Map<string, NativeSwitchIntent>();
+
   const engineDeps: HandoffEngineDeps = {
     store,
     scheduler,
     // 注入共享盘中防穿仓追踪器；业务背景：打通 agent_update 预警与 turn.after(failed/canceled) 承接；影响范围：engineDeps。
     midTurnTracker,
+    // 注入进程内原生切换意图表；业务背景：P1-1/P1-2/P1-3 消除阻塞锁环与未提交删待办；影响范围：engineDeps。
+    pendingSwitchIntents,
     ...(overrides?.now ? { now: overrides.now } : {}),
     ...(overrides?.logger ? { logger: overrides.logger } : {}),
     // 透传共享 effectiveEnv 与可选 thresholdEnvFile，确保插件入口、RPC 原位更新与 handleAgentTurnAfter 使用同一对象引用；业务背景：统一运行时热生效与单测注入；影响范围：engineDeps。
@@ -282,8 +289,13 @@ export default function contribute(
 
   // 扩展非 turn 生命周期钩子兜底，在无回合事件时（如打开会话、新建/关闭工作区或会话）尽早捕获 paseo 恢复待办；影响范围：重启恢复兜底时机。
   const removeOpenBeforeHook = server.addHook("agent.open.before", async (payload, { paseo }) => {
-    // 先于后台恢复同步完成 provider 身份追踪与同 agentId 原生切换前置清理，防止后台恢复误重投或误归档；影响范围：agent.open.before。
-    await handleAgentOpenBefore(engineDeps, payload.request);
+    const req = payload.request as AgentOpenBeforeRequest;
+    // 只读 history 打开直接跳过（含兼容旧 reason==="history"），绝不触发状态写入或后台 ensureRestored；影响范围：P2-1。
+    if (req?.purpose === "history" || (req as { reason?: unknown })?.reason === "history") {
+      return;
+    }
+    // 先于后台恢复同步登记潜在原生切换的内存意图（零锁、零写盘、异常不阻断打开）；影响范围：agent.open.before。
+    await handleAgentOpenBefore(engineDeps, req);
     // open.before 属于同步阻塞钩子，非阻塞触发恢复以免拖慢会话打开；影响范围：会话打开延迟。
     void ensureRestored(paseo as unknown as PaseoServerLike);
   });
@@ -318,6 +330,7 @@ export default function contribute(
   });
 
   return () => {
+    pendingSwitchIntents.clear();
     removeOpenBeforeHook();
     removeCreateAfterHook();
     removeCloseAfterHook();

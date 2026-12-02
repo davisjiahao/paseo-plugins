@@ -148,14 +148,32 @@ export interface TurnAfterEvent {
 export interface AgentOpenBeforeRequest {
   /** 目标会话 ID；影响范围：锁键与状态读写键。 */
   agentId: string;
+  /** 可选所属工作区 ID（对齐 Paseo 0.19+ PluginSessionOpenRequest）；影响范围：契约兼容。 */
+  workspaceId?: string | null;
   /** 本次打开请求的目标 provider 标识；影响范围：lastProvider 追踪与变更对比。 */
   provider: string;
-  /** 会话打开原因（原生切换固定为 create，另有 resume/refresh/import/history）；影响范围：老 state.json 兼容判定。 */
-  reason: "create" | "resume" | "refresh" | "import" | "history";
+  /** 可选工作目录（对齐 Paseo 0.19+ PluginSessionOpenRequest）；影响范围：契约兼容。 */
+  cwd?: string;
+  /** 会话打开原因（原生切换固定为 create，另有 resume/refresh/import）；影响范围：老 state.json 兼容判定。 */
+  reason: "create" | "resume" | "refresh" | "import";
   /** 打开用途（history 为只读回看，interactive 为交互会话）；影响范围：过滤只读打开不误判为切换。 */
   purpose: "interactive" | "history";
+  /** 可选会话标题；影响范围：契约兼容。 */
+  title?: string | null;
   /** 可选后台辅助会话标记；影响范围：忽略辅助会话。 */
   background?: boolean;
+  /** 可选标签映射；影响范围：契约兼容。 */
+  labels?: Readonly<Record<string, string>>;
+  /** 可选扩展元数据；影响范围：契约兼容。 */
+  metadata?: Readonly<Record<string, unknown>>;
+}
+
+/** 进程内未提交的原生切换意图记录（替代 open.before 阻塞写盘与提前删待办）；业务背景：P1-1/P1-2/P1-3；影响范围：handleAgentOpenBefore 与 detectNativeSwitchForPending。 */
+export interface NativeSwitchIntent {
+  agentId: string;
+  targetProvider: string;
+  reason: AgentOpenBeforeRequest["reason"];
+  recordedAtMs: number;
 }
 
 export interface HandoffEngineDeps {
@@ -173,6 +191,10 @@ export interface HandoffEngineDeps {
   thresholdEnvFile?: string | null;
   /** 可选注入的盘中防穿仓状态追踪器，统一管理按 agentId+turn 去重防抖与 pending 标记；业务背景：关联 subscribe 预警与 turn.after 承接；影响范围：startMidTurnProtection 与 handleAgentTurnAfter。 */
   midTurnTracker?: MidTurnHandoffTracker;
+  /** 可选注入的原生切换内存意图表；未传时按 store 实例在 WeakMap 中自动隔离；影响范围：handleAgentOpenBefore 与 detectNativeSwitchForPending。 */
+  pendingSwitchIntents?: Map<string, NativeSwitchIntent>;
+  /** 原生切换意图宽限 TTL（毫秒，默认 30_000ms），超时未提交则视为切换未发生并恢复正常待办；影响范围：detectNativeSwitchForPending。 */
+  switchIntentTtlMs?: number;
 }
 
 const COMPACT_COMMAND = "/compact";
@@ -211,9 +233,25 @@ export const MAX_TIMEOUT_MS = 2_147_483_647;
 const ACTIVE_TURN_RETRY_MS = 60_000;
 // 尾回合扫描允许向前翻页的最大总页数（含首次 tail 页），防止纯插件历史或异常游标触发死循环与过量 RPC；业务背景：CR R3 P1 跨页向前查找真实回合；影响范围：scanLatestRealTurnInTail。
 const MAX_TAIL_TURN_SCAN_PAGES = 10;
-// 时间线检索 provider_switch 条目时每页最大条目数与翻页上限，避免长会话回溯过深或无限循环；业务背景：原生切换执行期时间线兜底；影响范围：hasProviderSwitchInTimeline。
+// 时间线检索 provider_switch 条目时每页最大条目数与翻页上限，避免长会话回溯过深或无限循环；业务背景：原生切换执行期时间线兜底；影响范围：checkProviderSwitchInTimeline。
 const PROVIDER_SWITCH_SCAN_PAGE_SIZE = 50;
 const MAX_PROVIDER_SWITCH_SCAN_PAGES = 10;
+/** 原生切换意图默认宽限 TTL（30s），覆盖 open.before 到目标启动提交窗口；影响范围：detectNativeSwitchForPending。 */
+const DEFAULT_SWITCH_INTENT_TTL_MS = 30_000;
+/** 状态未决（indeterminate）时延迟归档短重试间隔（4s）；影响范围：executePendingArchive。 */
+const SHORT_INDETERMINATE_ARCHIVE_RETRY_MS = 4_000;
+/** 按 HandoffStateStore 实例隔离默认内存切换意图表，防止跨测试或跨插件实例串扰；影响范围：getSwitchIntentMap。 */
+const storeSwitchIntentMaps = new WeakMap<HandoffStateStore, Map<string, NativeSwitchIntent>>();
+
+function getSwitchIntentMap(deps: HandoffEngineDeps): Map<string, NativeSwitchIntent> {
+  if (deps.pendingSwitchIntents) return deps.pendingSwitchIntents;
+  let map = storeSwitchIntentMaps.get(deps.store);
+  if (!map) {
+    map = new Map<string, NativeSwitchIntent>();
+    storeSwitchIntentMaps.set(deps.store, map);
+  }
+  return map;
+}
 
 export interface ArchiveSchedulerOptions {
   now?: () => Date;
@@ -560,8 +598,8 @@ function normalizeProviderId(provider: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/** 判定打开请求是否为只读 history 打开（reason==="history" 或 purpose==="history"），只读打开绝不触发切换清理；影响范围：handleAgentOpenBefore。 */
-function isHistoryOpenRequest(request: Pick<AgentOpenBeforeRequest, "reason" | "purpose">): boolean {
+/** 判定打开请求是否为只读 history 打开（purpose==="history" 或兼容旧 reason==="history"），只读打开绝不触发切换清理；影响范围：handleAgentOpenBefore。 */
+function isHistoryOpenRequest(request: Pick<AgentOpenBeforeRequest, "purpose"> & { reason?: unknown }): boolean {
   return request.purpose === "history" || request.reason === "history";
 }
 
@@ -612,8 +650,19 @@ function isProviderSwitchEntryAfter(
   return false;
 }
 
-/** 扫描时间线是否存在晚于登记基准的 provider_switch 条目（先检查预取条目，未命中时从尾部有界向前翻页并在越过基准点时提前停机）；影响范围：隐患 A/B 执行期兜底。 */
-async function hasProviderSwitchInTimeline(
+type TimelineSwitchCheckStatus = "switched" | "timeline_clear" | "indeterminate";
+
+export type NativeSwitchCheckResult =
+  | { status: "switched"; reason: string }
+  | { status: "not_switched" }
+  | { status: "indeterminate"; reason: string };
+
+/**
+ * 扫描时间线是否存在晚于登记基准的 provider_switch 条目，并严格区分「确认未切换」与「截断/异常未决」：
+ * 1) 优先用同 epoch 尾页 activeSegmentStartSeq 与 baselineCursor.seq 做 O(1) 判定；
+ * 2) 回退有界翻页扫描时，仅当命中基准点或触及时间线起点（hasOlder !== true）才返回 timeline_clear，达页上限或抛错一律返回 indeterminate。
+ */
+async function checkProviderSwitchInTimeline(
   timeline: AgentRefLike["timeline"] | undefined,
   options: {
     refTimestamp?: string;
@@ -622,12 +671,14 @@ async function hasProviderSwitchInTimeline(
     prefetchedEpoch?: string;
     logger?: Pick<Console, "info" | "warn" | "error">;
   },
-): Promise<boolean> {
+): Promise<{ status: TimelineSwitchCheckStatus; reason?: string }> {
   // 先在已拉取的尾页条目中零开销查找；影响范围：常规无切换场景减少 RPC。
   if (options.prefetchedEntries?.some((entry) => isProviderSwitchEntryAfter(entry, options.prefetchedEpoch, options))) {
-    return true;
+    return { status: "switched", reason: "timeline provider_switch" };
   }
-  if (!timeline || typeof timeline.refetch !== "function") return false;
+  if (!timeline || typeof timeline.refetch !== "function") {
+    return { status: "indeterminate", reason: "timeline unavailable" };
+  }
 
   const refMs = parseIsoTimestampMs(options.refTimestamp);
   const seenCursors = new Set<string>();
@@ -644,52 +695,78 @@ async function hasProviderSwitchInTimeline(
       );
       if (pageIdx === 0) {
         initialEpoch = page.epoch;
+        // 尾页同 epoch 且存在 activeSegmentStartSeq 时直接 O(1) 判定，避免 500+ 行会话多页扫描与截断误判；影响范围：P1-4a。
+        if (
+          options.baselineCursor &&
+          page.epoch === options.baselineCursor.epoch &&
+          typeof page.activeSegmentStartSeq === "number" &&
+          Number.isFinite(page.activeSegmentStartSeq)
+        ) {
+          if (page.activeSegmentStartSeq > options.baselineCursor.seq) {
+            return { status: "switched", reason: "activeSegmentStartSeq > baselineCursor.seq" };
+          }
+          return { status: "timeline_clear" };
+        }
       } else if (page.epoch !== initialEpoch || page.reset === true || page.staleCursor === true) {
-        break;
+        return { status: "indeterminate", reason: "timeline epoch/cursor changed" };
       }
 
       for (const entry of page.entries) {
         if (isProviderSwitchEntryAfter(entry, page.epoch, options)) {
-          return true;
+          return { status: "switched", reason: "timeline provider_switch" };
         }
       }
 
-      // 若当前页最老一条已到达或早于登记游标/登记时间戳，说明更早历史绝不可能含切换后事件，提前终止翻页；影响范围：翻页开销控制。
+      // 若当前页最老一条已到达或早于登记游标/登记时间戳，说明更早历史绝不可能含切换后事件，确认无切换并提前停机；影响范围：翻页开销控制。
       const oldestEntry = page.entries[0];
-      if (!oldestEntry) break;
+      if (!oldestEntry) {
+        return page.hasOlder !== true
+          ? { status: "timeline_clear" }
+          : { status: "indeterminate", reason: "empty page with hasOlder" };
+      }
       if (options.baselineCursor && page.epoch === options.baselineCursor.epoch && oldestEntry.seqStart <= options.baselineCursor.seq) {
-        break;
+        return { status: "timeline_clear" };
       }
       const oldestMs = parseIsoTimestampMs(oldestEntry.timestamp);
       if (refMs !== null && oldestMs !== null && oldestMs <= refMs) {
-        break;
+        return { status: "timeline_clear" };
       }
 
-      if (page.hasOlder !== true || !page.startCursor) break;
+      if (page.hasOlder !== true) {
+        return { status: "timeline_clear" };
+      }
+      if (!page.startCursor) {
+        return { status: "indeterminate", reason: "missing startCursor" };
+      }
       const nextCursor = page.startCursor;
       if (
         typeof nextCursor.epoch !== "string" ||
         !Number.isFinite(nextCursor.seq) ||
         (initialEpoch && nextCursor.epoch !== initialEpoch)
       ) {
-        break;
+        return { status: "indeterminate", reason: "invalid startCursor" };
       }
       const cursorKey = `${nextCursor.epoch}:${nextCursor.seq}`;
       if (seenCursors.has(cursorKey) || (prevCursorSeq !== null && nextCursor.seq >= prevCursorSeq)) {
-        break;
+        return { status: "indeterminate", reason: "non-monotonic cursor" };
       }
       seenCursors.add(cursorKey);
       prevCursorSeq = nextCursor.seq;
       cursor = nextCursor;
     }
+    // 扫描达到最大页数上限仍未抵达基准点或时间线起点，必须返回 indeterminate 保全待办；影响范围：P1-4b。
+    return { status: "indeterminate", reason: "timeline scan page limit reached" };
   } catch (err) {
-    options.logger?.warn?.(`[context-handoff] 扫描时间线 provider_switch 条目失败，回退快照 provider 校验:`, errorText(err));
+    options.logger?.warn?.(`[context-handoff] 扫描时间线 provider_switch 条目失败，判定为未决:`, errorText(err));
+    return { status: "indeterminate", reason: "timeline refetch failed" };
   }
-  return false;
 }
 
-/** 统一检测待归档或待重投记录是否已发生同 agentId 原生 provider 切换（对比实时 provider 与时间线 provider_switch）；影响范围：executePendingArchive、restorePendingArchives、handleAgentTurnAfter。 */
+/** 统一三态检测待归档或待重投记录是否已发生同 agentId 原生 provider 切换（"switched" | "not_switched" | "indeterminate"）；影响范围：executePendingArchive、restorePendingArchives、handleAgentTurnAfter。 */
 async function detectNativeSwitchForPending(params: {
+  deps: HandoffEngineDeps;
+  agentId: string;
+  refreshSucceeded: boolean;
   currentProvider?: string;
   sourceProvider?: string;
   lastProvider?: string;
@@ -699,31 +776,56 @@ async function detectNativeSwitchForPending(params: {
   prefetchedEntries?: readonly TimelineEntryLike[];
   prefetchedEpoch?: string;
   logger?: Pick<Console, "info" | "warn" | "error">;
-}): Promise<{ switched: boolean; reason?: string }> {
+}): Promise<NativeSwitchCheckResult> {
+  // (b) refresh 失败时绝不信任缓存 snapshot，直接判定为 indeterminate 保留待办；影响范围：P1-4b。
+  if (!params.refreshSucceeded) {
+    return { status: "indeterminate", reason: "refresh failed" };
+  }
+
   const current = normalizeProviderId(params.currentProvider);
+  if (!current) {
+    return { status: "indeterminate", reason: "missing current provider" };
+  }
+
   const source = normalizeProviderId(params.sourceProvider);
   const last = normalizeProviderId(params.lastProvider);
 
-  // 先核对实时 snapshot.provider 是否已偏离记录的 sourceProvider 或 lastProvider（零额外 RPC）；影响范围：快速识别切换。
-  if (current && source && current !== source) {
-    return { switched: true, reason: `provider ${source} -> ${current}` };
+  // (a) 先核对实时 snapshot.provider 是否已偏离记录的 sourceProvider 或 lastProvider（零额外 RPC）；影响范围：快速识别已提交切换。
+  if (source && current !== source) {
+    return { status: "switched", reason: `provider ${source} -> ${current}` };
   }
-  if (current && last && current !== last) {
-    return { switched: true, reason: `lastProvider ${last} -> ${current}` };
+  if (last && current !== last) {
+    return { status: "switched", reason: `lastProvider ${last} -> ${current}` };
   }
 
-  // 再扫描时间线是否存在晚于登记基准的 provider_switch 条目（兜底切回原名或老状态无 sourceProvider 场景）；影响范围：隐患 A/B 兜底。
-  const timelineSwitched = await hasProviderSwitchInTimeline(params.timeline, {
+  // (c)/(d) 再检查时间线 activeSegmentStartSeq 与有界回溯，区分 switched / timeline_clear / indeterminate；影响范围：P1-4a/P1-4b。
+  const timelineCheck = await checkProviderSwitchInTimeline(params.timeline, {
     refTimestamp: params.refTimestamp,
     baselineCursor: params.baselineCursor,
     prefetchedEntries: params.prefetchedEntries,
     prefetchedEpoch: params.prefetchedEpoch,
     logger: params.logger,
   });
-  if (timelineSwitched) {
-    return { switched: true, reason: "timeline provider_switch" };
+  if (timelineCheck.status === "switched") {
+    return { status: "switched", reason: timelineCheck.reason ?? "timeline provider_switch" };
   }
-  return { switched: false };
+  if (timelineCheck.status === "indeterminate") {
+    return { status: "indeterminate", reason: timelineCheck.reason ?? "timeline indeterminate" };
+  }
+
+  // (e) 时间线暂未确认切换时，检查是否存在未过期的内存切换意图（防止 open.before -> 目标启动完成期间误归档/误重投）；影响范围：P1-1/P1-3。
+  const intentMap = getSwitchIntentMap(params.deps);
+  const intent = intentMap.get(params.agentId);
+  if (intent) {
+    const ttlMs = params.deps.switchIntentTtlMs ?? DEFAULT_SWITCH_INTENT_TTL_MS;
+    const nowMs = (params.deps.now ? params.deps.now() : new Date()).getTime();
+    if (nowMs - intent.recordedAtMs <= ttlMs) {
+      return { status: "indeterminate", reason: `pending switch intent (${intent.targetProvider})` };
+    }
+    intentMap.delete(params.agentId);
+  }
+
+  return { status: "not_switched" };
 }
 
 // 汇总会话归档/活跃回合跳过原因标签（仅输出脱敏状态词）；业务背景：统一初检与二次校验的跳过日志格式；影响范围：handleAgentTurnAfter 诊断日志。
@@ -1634,10 +1736,13 @@ export async function executePendingArchive(
       return "cleaned";
     }
 
-    // 隐患 A 执行期兜底（初检）：归档前核验实时 snapshot.provider、lastProvider 与时间线 provider_switch，若已原生切换则立即取消归档（即便正在运行新回合）；影响范围：executePendingArchive。
-    const archiveRefTime = record.handoffCreatedAt ?? record.scheduledAt ?? record.createdAt;
+    // 隐患 A 执行期兜底（初检）：三态核验实时 snapshot.provider、lastProvider、时间线 provider_switch 与内存切换意图；影响范围：executePendingArchive。
+    const archiveRefTime = record.createdAt;
     const latestAgentStateForArchive = await deps.store.getAgentState(oldAgentId);
     const firstSwitchCheck = await detectNativeSwitchForPending({
+      deps,
+      agentId: oldAgentId,
+      refreshSucceeded: true,
       currentProvider: snapshot.provider,
       sourceProvider: record.sourceProvider,
       lastProvider: latestAgentStateForArchive.lastProvider,
@@ -1646,13 +1751,28 @@ export async function executePendingArchive(
       timeline: oldSession.timeline,
       logger,
     });
-    if (firstSwitchCheck.switched) {
-      await deps.store.removePendingArchive(oldAgentId);
+    if (firstSwitchCheck.status === "switched") {
+      getSwitchIntentMap(deps).delete(oldAgentId);
       scheduler.cancel(oldAgentId);
+      try {
+        await deps.store.clearProviderSwitchArtifacts(oldAgentId, normalizeProviderId(snapshot.provider));
+      } catch (err) {
+        logger.warn(`[context-handoff] 清理已原生切换会话 ${oldAgentId} 历史待办失败，保留待办并中止归档:`, errorText(err));
+        return "deferred";
+      }
       logger.info(
         `[context-handoff] 检测到旧会话 ${oldAgentId} 已发生原生 provider 切换 (${firstSwitchCheck.reason})，取消延迟归档并清理待办`,
       );
       return "cleaned";
+    }
+    if (firstSwitchCheck.status === "indeterminate") {
+      scheduler.schedule(oldAgentId, nowMs + SHORT_INDETERMINATE_ARCHIVE_RETRY_MS, () =>
+        executePendingArchive(deps, oldAgentId, paseo),
+      );
+      logger.warn(
+        `[context-handoff] 归档初检暂无法确认旧会话 ${oldAgentId} 是否已原生切换 (${firstSwitchCheck.reason})，保留待办并延后 ${SHORT_INDETERMINATE_ARCHIVE_RETRY_MS}ms 重试`,
+      );
+      return "deferred";
     }
 
     if (snapshot.activeTurn || oldSession.activeTurn) {
@@ -1682,8 +1802,11 @@ export async function executePendingArchive(
       return "cleaned";
     }
 
-    // 隐患 A 执行期兜底（归档前紧邻二次核验）：防止两次 refresh RPC 窗口内发生原生切换；影响范围：executePendingArchive。
+    // 隐患 A 执行期兜底（归档前紧邻二次核验）：防止两次 refresh RPC 窗口内发生原生切换或登记内存切换意图；影响范围：executePendingArchive。
     const secondSwitchCheck = await detectNativeSwitchForPending({
+      deps,
+      agentId: oldAgentId,
+      refreshSucceeded: true,
       currentProvider: confirmSnap.provider,
       sourceProvider: record.sourceProvider,
       lastProvider: latestAgentStateForArchive.lastProvider,
@@ -1692,13 +1815,28 @@ export async function executePendingArchive(
       timeline: oldSession.timeline,
       logger,
     });
-    if (secondSwitchCheck.switched) {
-      await deps.store.removePendingArchive(oldAgentId);
+    if (secondSwitchCheck.status === "switched") {
+      getSwitchIntentMap(deps).delete(oldAgentId);
       scheduler.cancel(oldAgentId);
+      try {
+        await deps.store.clearProviderSwitchArtifacts(oldAgentId, normalizeProviderId(confirmSnap.provider));
+      } catch (err) {
+        logger.warn(`[context-handoff] 二次校验清理已切换会话 ${oldAgentId} 历史待办失败，保留待办并中止归档:`, errorText(err));
+        return "deferred";
+      }
       logger.info(
         `[context-handoff] 归档前二次校验发现会话 ${oldAgentId} 已原生切换 (${secondSwitchCheck.reason})，终止归档并清理待办`,
       );
       return "cleaned";
+    }
+    if (secondSwitchCheck.status === "indeterminate") {
+      scheduler.schedule(oldAgentId, preArchiveNowMs + SHORT_INDETERMINATE_ARCHIVE_RETRY_MS, () =>
+        executePendingArchive(deps, oldAgentId, paseo),
+      );
+      logger.warn(
+        `[context-handoff] 归档前二次校验暂无法确认会话 ${oldAgentId} 是否已原生切换 (${secondSwitchCheck.reason})，保留待办并延后 ${SHORT_INDETERMINATE_ARCHIVE_RETRY_MS}ms 重试`,
+      );
+      return "deferred";
     }
 
     if (confirmSnap.activeTurn || oldSession.activeTurn) {
@@ -1710,6 +1848,7 @@ export async function executePendingArchive(
 
     try {
       await oldSession.archive();
+      getSwitchIntentMap(deps).delete(oldAgentId);
       await deps.store.removePendingArchive(oldAgentId);
       scheduler.cancel(oldAgentId);
       logger.info(
@@ -1749,15 +1888,20 @@ export async function restorePendingArchives(
       if (!pending) return;
 
       const oldSession = paseo.agents.ref(oldAgentId);
-      // 启动恢复重投前核验实时 snapshot 与时间线 provider_switch，若已发生同 agentId 原生切换则清理旧待办并跳过重投；影响范围：隐患 B 启动恢复兜底。
+      // 启动恢复重投前严格通过 refresh() 获取实时 snapshot，禁止回退缓存 oldSession.current() 以防 refresh 失败时误重投；影响范围：P1-4b。
       let currentSnap: AgentSnapshotLike | null = null;
+      let refreshSucceeded = false;
       try {
         const refreshed = await oldSession.refresh();
-        currentSnap = refreshed?.agent ?? oldSession.current();
+        currentSnap = refreshed?.agent ?? null;
+        refreshSucceeded = true;
       } catch {
-        currentSnap = oldSession.current();
+        refreshSucceeded = false;
       }
       const switchCheck = await detectNativeSwitchForPending({
+        deps,
+        agentId: oldAgentId,
+        refreshSucceeded,
         currentProvider: currentSnap?.provider,
         sourceProvider: pending.sourceProvider,
         lastProvider: latestAgentState.lastProvider,
@@ -1766,14 +1910,29 @@ export async function restorePendingArchives(
         timeline: oldSession.timeline,
         logger,
       });
-      if (switchCheck.switched) {
+      if (switchCheck.status === "switched") {
         const nextProvider = normalizeProviderId(currentSnap?.provider);
+        getSwitchIntentMap(deps).delete(oldAgentId);
+        let clearedOk = true;
         await deps.store.withArchiveLock(oldAgentId, async () => {
           scheduler.cancel(oldAgentId);
-          await deps.store.clearProviderSwitchArtifacts(oldAgentId, nextProvider);
+          try {
+            await deps.store.clearProviderSwitchArtifacts(oldAgentId, nextProvider);
+          } catch (err) {
+            clearedOk = false;
+            logger.warn(`[context-handoff] 启动恢复清理已切换会话 ${oldAgentId} 历史待办失败，保留待办并跳过重投:`, errorText(err));
+          }
         });
-        logger.info(
-          `[context-handoff] 启动恢复检测到 ${oldAgentId} 已原生切换 (${switchCheck.reason})，已清理 pendingInitialPrompt 并跳过旧 successor (${pending.successorId}) 重投`,
+        if (clearedOk) {
+          logger.info(
+            `[context-handoff] 启动恢复检测到 ${oldAgentId} 已原生切换 (${switchCheck.reason})，已清理 pendingInitialPrompt 并跳过旧 successor (${pending.successorId}) 重投`,
+          );
+        }
+        return;
+      }
+      if (switchCheck.status === "indeterminate") {
+        logger.warn(
+          `[context-handoff] 启动恢复暂无法确认 ${oldAgentId} 是否已原生切换 (${switchCheck.reason})，保留 pendingInitialPrompt 并跳过本次重投`,
         );
         return;
       }
@@ -1813,61 +1972,61 @@ export async function restorePendingArchives(
 }
 
 /**
- * 处理 `agent.open.before` 前置钩子：
+ * 处理 `agent.open.before` 前置钩子（纯内存、零锁、零写盘、异常不阻断宿主打开）：
  * 1) 过滤只读 history 打开与辅助会话，避免误判为切换；
- * 2) 识别同 agentId 原生切换 provider（lastProvider 变更，或老 state.json 已有历史记录且 reason==="create" 非 history）；
- * 3) 切换时在锁内立即清理 pendingArchives（内存定时器+持久化）、pendingInitialPrompt、重置 handoffDone=false 与 lastCompactedTurnId=undefined 并更新 lastProvider；
- * 4) 未切换时持久化有效非空 lastProvider，不影响全新会话与同 provider 的 resume/refresh。
- * 业务背景：修复 Paseo 0.19.0-beta.1 同 agentId 原生切换 provider 的两项兼容性隐患前置清理；影响范围：index.server.ts agent.open.before。
+ * 2) 无锁读取 state.json 识别潜在同 agentId 原生切换意图（lastProvider 变更，或老 state.json 已有历史记录且 reason==="create"）；
+ * 3) 命中时仅在内存意图表登记（不取消 scheduler、不写 lastProvider、不删待办），由执行/恢复路径在确认提交后原子清理；
+ * 4) 任意异常均被外层 try/catch 吸收并仅记录 warn，确保绝不阻断会话打开。
+ * 业务背景：修复 CR P1-1/P1-2/P1-3/P2-1；影响范围：index.server.ts agent.open.before。
  */
 export async function handleAgentOpenBefore(
   deps: HandoffEngineDeps,
   request: AgentOpenBeforeRequest,
 ): Promise<void> {
-  if (!request?.agentId || request.background === true) return;
-  if (isHistoryOpenRequest(request)) return;
-
-  const nextProvider = normalizeProviderId(request.provider);
-  if (!nextProvider) return;
-
   const logger = deps.logger ?? console;
-  const scheduler = getScheduler(deps);
+  try {
+    if (!request?.agentId || request.background === true) return;
+    if (isHistoryOpenRequest(request)) return;
 
-  // 按固定锁序 withAgentLock -> withArchiveLock 串行化切换判断与清理，防止与回合处理或延迟归档并发竞争；影响范围：handleAgentOpenBefore。
-  await deps.store.withAgentLock(request.agentId, async () => {
-    await deps.store.withArchiveLock(request.agentId, async () => {
+    const nextProvider = normalizeProviderId(request.provider);
+    if (!nextProvider) return;
+
+    let shouldRecordIntent = false;
+    try {
       const state = await deps.store.readState();
       const existingAgent = state.agents[request.agentId];
       const existingPendingArchive = state.pendingArchives?.[request.agentId];
       const prevProvider = normalizeProviderId(existingAgent?.lastProvider);
 
-      // 条件 (a)：已有有效 lastProvider 且与本次非 history 打开的 provider 不同；影响范围：常规原生切换识别。
+      // 条件 (a)：已有有效 lastProvider 且与本次非 history 打开的 provider 不同；影响范围：常规原生切换意图识别。
       const switchedByLastProvider = Boolean(prevProvider && nextProvider !== prevProvider);
-      // 条件 (b)：兼容升级前尚无 lastProvider 的老 state.json，非 history 且 reason==="create" 且已有历史记录时判为原生切换；影响范围：老状态迁移兼容。
+      // 条件 (b)：兼容升级前尚无 lastProvider 的老 state.json，非 history 且 reason==="create" 且已有历史记录时判为潜在切换；影响范围：老状态迁移兼容。
       const switchedFromLegacyState = Boolean(
         !prevProvider &&
           request.reason === "create" &&
           (existingAgent !== undefined || existingPendingArchive !== undefined),
       );
+      shouldRecordIntent = switchedByLastProvider || switchedFromLegacyState;
+    } catch (err) {
+      logger.warn(
+        `[context-handoff] agent.open.before 读取状态失败，降级记录内存切换意图:`,
+        errorText(err),
+      );
+      shouldRecordIntent = request.reason === "create";
+    }
 
-      if (switchedByLastProvider || switchedFromLegacyState) {
-        scheduler.cancel(request.agentId);
-        const cleared = await deps.store.clearProviderSwitchArtifacts(request.agentId, nextProvider);
-        logger.info(
-          `[context-handoff] 检测到会话 ${request.agentId} 原生切换 provider (${prevProvider ?? "legacy"} -> ${nextProvider})，已清理待归档=${cleared.clearedPendingArchive}、待重投=${cleared.clearedPendingInitialPrompt} 并复位 Handoff 状态`,
-        );
-        return;
-      }
-
-      // 全新会话首次创建或老会话普通 resume/refresh（无 lastProvider）：仅补充记录有效非空 lastProvider，绝不误清待办；影响范围：provider 身份追踪。
-      if (existingAgent?.lastProvider !== nextProvider) {
-        await deps.store.updateAgentState(request.agentId, (prev) => ({
-          ...prev,
-          lastProvider: nextProvider,
-        }));
-      }
-    });
-  });
+    if (shouldRecordIntent) {
+      const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+      getSwitchIntentMap(deps).set(request.agentId, {
+        agentId: request.agentId,
+        targetProvider: nextProvider,
+        reason: request.reason,
+        recordedAtMs: nowMs,
+      });
+    }
+  } catch (err) {
+    logger.warn(`[context-handoff] agent.open.before 处理异常，已降级放行打开:`, errorText(err));
+  }
 }
 
 /**
@@ -2077,9 +2236,13 @@ export async function handleAgentTurnAfter(
     // 提取当前回合所在会话的有效 provider 标识，供执行期原生切换兜底校验与状态追踪；影响范围：隐患 B 兜底与 lastProvider 持久化。
     const currentProvider = normalizeProviderId(snapshot.provider || agent.provider);
 
-    // 隐患 B 执行期兜底：在重投旧 successor 或判断 handoffDone 前，再次核验实时 provider 与时间线 provider_switch 是否已发生原生切换；影响范围：handleAgentTurnAfter。
+    // 隐患 B 执行期兜底：在重投旧 successor 或判断 handoffDone 前，三态核验实时 provider、时间线 provider_switch 与内存切换意图；影响范围：handleAgentTurnAfter。
+    let skipPendingRedelivery = false;
     if (agentState.pendingInitialPrompt) {
       const pendingSwitchCheck = await detectNativeSwitchForPending({
+        deps,
+        agentId: agent.id,
+        refreshSucceeded: Boolean(refreshed?.agent),
         currentProvider,
         sourceProvider: agentState.pendingInitialPrompt.sourceProvider,
         lastProvider: agentState.lastProvider,
@@ -2090,29 +2253,51 @@ export async function handleAgentTurnAfter(
         prefetchedEpoch: tailScan.epoch,
         logger,
       });
-      if (pendingSwitchCheck.switched) {
+      if (pendingSwitchCheck.status === "switched") {
         const oldSuccessorId = agentState.pendingInitialPrompt.successorId;
+        getSwitchIntentMap(deps).delete(agent.id);
         await deps.store.withArchiveLock(agent.id, async () => {
           scheduler.cancel(agent.id);
-          const cleared = await deps.store.clearProviderSwitchArtifacts(agent.id, currentProvider);
-          agentState = cleared.agentState;
+          try {
+            const cleared = await deps.store.clearProviderSwitchArtifacts(agent.id, currentProvider);
+            agentState = cleared.agentState;
+          } catch (err) {
+            skipPendingRedelivery = true;
+            logger.warn(`[context-handoff] 回合核验清理已切换会话 ${agent.id} 历史待办失败，跳过重投:`, errorText(err));
+          }
         });
-        logger.info(
-          `[context-handoff] 回合核验检测到 ${agent.id} 已原生切换 (${pendingSwitchCheck.reason})，已清理 pendingInitialPrompt 并跳过旧 successor (${oldSuccessorId}) 重投`,
+        if (!skipPendingRedelivery) {
+          logger.info(
+            `[context-handoff] 回合核验检测到 ${agent.id} 已原生切换 (${pendingSwitchCheck.reason})，已清理 pendingInitialPrompt 并跳过旧 successor (${oldSuccessorId}) 重投`,
+          );
+        }
+      } else if (pendingSwitchCheck.status === "indeterminate") {
+        skipPendingRedelivery = true;
+        logger.warn(
+          `[context-handoff] 回合核验暂无法确认 ${agent.id} 是否已原生切换 (${pendingSwitchCheck.reason})，保留 pendingInitialPrompt 并跳过本次重投`,
         );
       }
     } else if (agentState.lastProvider && currentProvider && agentState.lastProvider !== currentProvider) {
       // 保存变更前的 provider 标识用于日志输出，避免复位覆盖后日志打印成新值对新值；影响范围：诊断日志可读性。
       const prevProvider = agentState.lastProvider;
+      getSwitchIntentMap(deps).delete(agent.id);
+      let clearedOk = true;
       // 若绕过 open.before 且上次已完成 Handoff（无 pendingInitialPrompt），同样复位旧周期状态以免阻塞新 provider 后续 Handoff；影响范围：新 provider Handoff 解锁。
       await deps.store.withArchiveLock(agent.id, async () => {
         scheduler.cancel(agent.id);
-        const cleared = await deps.store.clearProviderSwitchArtifacts(agent.id, currentProvider);
-        agentState = cleared.agentState;
+        try {
+          const cleared = await deps.store.clearProviderSwitchArtifacts(agent.id, currentProvider);
+          agentState = cleared.agentState;
+        } catch (err) {
+          clearedOk = false;
+          logger.warn(`[context-handoff] 回合核验复位会话 ${agent.id} provider 状态失败:`, errorText(err));
+        }
       });
-      logger.info(
-        `[context-handoff] 回合核验检测到 ${agent.id} provider 变更 (${prevProvider} -> ${currentProvider})，已复位旧 Handoff 状态`,
-      );
+      if (clearedOk) {
+        logger.info(
+          `[context-handoff] 回合核验检测到 ${agent.id} provider 变更 (${prevProvider} -> ${currentProvider})，已复位旧 Handoff 状态`,
+        );
+      }
     }
 
     // 若当前尚未记录有效 lastProvider 且未触发上述切换清理，补充持久化当前有效 provider；影响范围：老会话升级后自动建立 provider 基线。
@@ -2146,7 +2331,7 @@ export async function handleAgentTurnAfter(
     let handoffAbortedDueToArchive = false;
 
     // 先于 handoffDone 门禁检查「已建 successor 但首条 Prompt 尚未被宿主接受」的待投递状态，复用同一 successorId + messageId 恢复投递；影响范围：双失败与崩溃后旧会话次轮恢复。
-    if (agentState.pendingInitialPrompt) {
+    if (agentState.pendingInitialPrompt && !skipPendingRedelivery) {
       try {
         const deliveryResult = await completeInitialPromptDelivery({
           deps,
@@ -2213,7 +2398,7 @@ export async function handleAgentTurnAfter(
       try {
         const workspaceId = snapshot.workspaceId ?? agent.workspaceId ?? null;
         const cwd = snapshot.cwd || agent.cwd;
-        const { entries, headEntries } = await fetchTimelineWindow(session.timeline);
+        const { entries, headEntries, epoch: windowEpoch } = await fetchTimelineWindow(session.timeline);
 
         const extractionInput = {
           agentId: agent.id,
@@ -2360,12 +2545,12 @@ export async function handleAgentTurnAfter(
         const safeSourceTitle = extractionInput.title?.trim()
           ? redactSecrets(extractionInput.title.trim())
           : undefined;
-        // 统一记录本次 Handoff 创建时间与源时间线最新游标，供隐患 A/B 执行期精准识别其后新增的 provider_switch；影响范围：pendingInitialPrompt 与 pendingArchives。
+        // 统一记录本次 Handoff 创建时间与源时间线最新游标（与 entries 同源 windowEpoch），供隐患 A/B 执行期精准识别其后新增的 provider_switch；影响范围：P2-2、pendingInitialPrompt 与 pendingArchives。
         const handoffCreatedIso = now.toISOString();
-        const baselineCursor = extractTimelineBaselineCursor(
-          tailScan.epoch,
-          entries.length > 0 ? entries : tailScan.matchedEntries,
-        );
+        const baselineCursor =
+          entries.length > 0
+            ? extractTimelineBaselineCursor(windowEpoch, entries)
+            : extractTimelineBaselineCursor(tailScan.epoch, tailScan.matchedEntries);
         // 构造投递前待恢复状态，覆盖重投正文与宿主接受后的通知、归档所需的最小信息；影响范围：state.json agents.pendingInitialPrompt。
         const pendingPromptRecord: PendingInitialPromptRecord = {
           successorId: created.id,
@@ -2397,10 +2582,8 @@ export async function handleAgentTurnAfter(
                 delayMinutes,
                 dueAt: null,
                 createdAt: handoffCreatedIso,
-                // 持久化源 provider、创建/登记时间与基准游标，供延迟归档执行期兜底校验是否发生原生切换；影响范围：PendingArchiveRecord。
+                // 持久化源 provider 与基准游标，供延迟归档执行期兜底校验是否发生原生切换；影响范围：PendingArchiveRecord。
                 ...(currentProvider ? { sourceProvider: currentProvider } : {}),
-                handoffCreatedAt: handoffCreatedIso,
-                scheduledAt: handoffCreatedIso,
                 ...(baselineCursor ? { baselineCursor } : {}),
               }
             : null;

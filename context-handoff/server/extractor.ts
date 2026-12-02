@@ -15,6 +15,8 @@ export interface TimelinePageLike {
   staleCursor?: boolean;
   hasOlder?: boolean;
   startCursor?: { epoch: string; seq: number } | null;
+  /** 当前活跃 provider 段的起始 seq（Paseo 0.19+ 投影响应字段），用于 O(1) 判定是否晚于基准游标发生过原生切换；影响范围：detectNativeSwitchForPending。 */
+  activeSegmentStartSeq?: number | null;
   entries: readonly TimelineEntryLike[];
 }
 
@@ -163,7 +165,7 @@ export function buildHandoffTitle(
  */
 export async function fetchTimelineWindow(
   timeline: TimelineReaderLike,
-): Promise<{ entries: TimelineEntryLike[]; headEntries: TimelineEntryLike[] }> {
+): Promise<{ entries: TimelineEntryLike[]; headEntries: TimelineEntryLike[]; epoch?: string }> {
   let collected: TimelineEntryLike[] = [];
   let cursor: { epoch: string; seq: number } | undefined;
   let epoch: string | null = null;
@@ -218,7 +220,7 @@ export async function fetchTimelineWindow(
     }
   }
 
-  return { entries: collected, headEntries };
+  return { entries: collected, headEntries, ...(epoch ? { epoch } : {}) };
 }
 
 /**

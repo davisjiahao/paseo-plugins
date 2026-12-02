@@ -67,10 +67,6 @@ export interface PendingArchiveRecord {
   createdAt: string;
   /** 触发 Handoff 时源会话的 provider 标识；业务背景：执行期核验是否发生同 agentId 原生切换；影响范围：PendingArchiveRecord。 */
   sourceProvider?: string;
-  /** Handoff 创建时间戳（ISO 字符串）；业务背景：比对时间线 provider_switch 是否晚于本次 Handoff；影响范围：延迟归档执行期兜底。 */
-  handoffCreatedAt?: string;
-  /** 待归档登记时间戳（ISO 字符串）；业务背景：与 handoffCreatedAt/createdAt 共同作为归档防误杀时间基准；影响范围：延迟归档执行期兜底。 */
-  scheduledAt?: string;
   /** 归档登记前源会话时间线的最新游标（epoch + seq）；业务背景：精确识别登记后新增的 provider_switch；影响范围：延迟归档执行期兜底。 */
   baselineCursor?: { epoch: string; seq: number };
 }
