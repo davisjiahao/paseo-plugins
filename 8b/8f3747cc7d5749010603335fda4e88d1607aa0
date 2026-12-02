@@ -1,0 +1,85 @@
+paseo-control-center/client/shell/ControlCenterScreen.tsx
+  s_bf7a34f606dd10::t_deb66af9944723 2,30,34,77-96,120-121,302,312-334,339-345,347-348,351-374,376-388,390-392,395-397,399-400,486,493-500,514-529,538,542-547,549,551,553,556,559-561,563-582,585-588,590-631,634-655,657
+paseo-control-center/client/shell/QuickImportModal.tsx
+  s_bf7a34f606dd10::t_6a2462873b980b 1-863
+paseo-control-center/client/shell/quick-import-operations.ts
+  s_bf7a34f606dd10::t_a89b02203bdb24 1-33
+paseo-control-center/client/shell/styles.tsx
+  s_bf7a34f606dd10::t_aff058cb0fc2c4 13,26,29,31,34,39-85
+paseo-control-center/client/tabs/mcp/McpTab.tsx
+  s_bf7a34f606dd10::t_53a77fe5cc6070 182-185,447-474,834-845,881,908-940
+paseo-control-center/client/tabs/mcp/mcp-tab-state.ts
+  s_bf7a34f606dd10::t_fe69aeec1ff3f8 8-9
+paseo-control-center/client/tabs/providers/ProvidersTab.tsx
+  s_bf7a34f606dd10::t_51617151374829 6,27,104-105,154,172-173,209,221-222,515-520,526,556,658,662
+paseo-control-center/index.server.ts
+  s_bf7a34f606dd10::t_d02c7d6c1d4931 37,361,367
+paseo-control-center/server/core/config-store.ts
+  s_bf7a34f606dd10::t_1a5ebaf5146c17 10-14,17,132,136-138,145
+paseo-control-center/server/core/paths.ts
+  s_bf7a34f606dd10::t_3f446241efa239 150-153
+paseo-control-center/server/core/redactor.ts
+  s_bf7a34f606dd10::t_9a3fdc45614897 48-51
+paseo-control-center/server/modules/imports/index.ts
+  s_bf7a34f606dd10::t_57252a2db64f1f 1-53
+paseo-control-center/server/modules/imports/mcp-readers.ts
+  s_bf7a34f606dd10::t_5046d36c87a4ab 1-721
+paseo-control-center/server/modules/imports/provider-readers.ts
+  s_bf7a34f606dd10::t_86acb2af84f7d1 1-345
+paseo-control-center/server/modules/imports/service.ts
+  s_bf7a34f606dd10::t_e82cbd3e74f021 1-817
+paseo-control-center/server/modules/imports/types.ts
+  s_bf7a34f606dd10::t_e34f1e36ce7fb8 1-80
+paseo-control-center/server/modules/mcp/credentials.ts
+  s_bf7a34f606dd10::t_16095ead19fabf 1-44
+paseo-control-center/server/modules/mcp/inline-credentials.ts
+  s_bf7a34f606dd10::t_0f68bcb22383c5 1-52
+paseo-control-center/server/modules/mcp/magpie-importer.ts
+  s_bf7a34f606dd10::t_83f135053e0f8e 1,284-302,339,348,389-390,421,433,448
+paseo-control-center/server/modules/mcp/pool.ts
+  s_bf7a34f606dd10::t_2648071b2940fc 1,716-718,728,743,1063-1068,1076
+paseo-control-center/server/modules/mcp/rpc.ts
+  s_bf7a34f606dd10::t_89aec229a04f01 1-4,44-46,53,59-61,95-117,119-129,131-142,144-147,149-158,161-168,171-172,178,181-185,196,220,223,246,253
+paseo-control-center/server/modules/mcp/types.ts
+  s_bf7a34f606dd10::t_da99192efbdb43 20,118
+paseo-control-center/server/modules/mcp/write-lock.ts
+  s_bf7a34f606dd10::t_fae016d9894264 1-35
+paseo-control-center/server/modules/providers/index.ts
+  s_bf7a34f606dd10::t_6bb68265e1f89c 15-20,27
+paseo-control-center/server/modules/providers/oauth/service.ts
+  s_bf7a34f606dd10::t_69038ae5095082 4,6,142,147,168,178,180
+paseo-control-center/server/modules/providers/router/gateway.ts
+  s_bf7a34f606dd10::t_655a8d498234e4 1,152,210-211,214,346
+paseo-control-center/server/modules/providers/rpc.ts
+  s_bf7a34f606dd10::t_cd6883e18a847c 1,133-135,216-218,243,255,258-268
+paseo-control-center/shared/rpc.ts
+  s_bf7a34f606dd10::t_5ce9d59ba5922e 280,311,389-398,404-405,442,724-853,865,903-904
+paseo-control-center/tests/core/core.test.ts
+  s_bf7a34f606dd10::t_827fd1390891ba 1350-1361,1364-1372,1382-1384,1422,1428,1430,1433,1437-1441,1443,1455-1456,1458,1460
+paseo-control-center/tests/core/helpers/sandbox.ts
+  s_bf7a34f606dd10::t_11714d9f56aab2 217-219,222,260
+paseo-control-center/tests/e2e/pcc.e2e.mjs
+  s_bf7a34f606dd10::t_1c25d5c324153f 7,18,44,71-73,103,249-255,258-262,690-716,1419-1420,1437-1510,1563,1577,1671-1673,1706,1754-1755,1775-1778,1863-1957
+paseo-control-center/tests/integration/quick-import-operations.test.ts
+  s_bf7a34f606dd10::t_7008fc6bafc34c 1-36
+paseo-control-center/tests/integration/quick-import.test.ts
+  s_bf7a34f606dd10::t_a21a587bf5d99b 1-1147
+paseo-control-center/tests/providers/gateway.test.ts
+  s_bf7a34f606dd10::t_06775882c450c3 1879-1899
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612012045.42",
+  "base_commit_sha": "8b8f3747cc7d5749010603335fda4e88d1607aa0",
+  "prompts": {},
+  "sessions": {
+    "s_bf7a34f606dd10": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "abc279c2-1f17-4172-a591-fef39ef46197",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
