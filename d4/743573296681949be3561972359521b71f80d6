@@ -1,0 +1,25 @@
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_e7795cbc368eb2::t_a851d78eea9eb6 99,108,116,176,1043,1055,1065,1092,1157,1182,1753-1754,2422-2425,2430-2432,2790-2812,2836-2852,2869-2871,2874-2877,2879-2881,2883,2885-2889,2891-2892,2895-2912,3627,3631-3636
+paseo-multi-repo/client/sidebar/sidebar-model.ts
+  s_e7795cbc368eb2::t_ab190528ee0641 1026-1073,1648,1660
+paseo-multi-repo/tests/sidebar-icon-chevron-order.test.ts
+  s_e7795cbc368eb2::t_95e9a0cb5a8012 182,324-375,381-382,385-475
+paseo-multi-repo/tests/sidebar-model.test.ts
+  s_e7795cbc368eb2::t_f8ab06bce152d6 18,31,41,2606-2721
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612012045.42",
+  "base_commit_sha": "d4743573296681949be3561972359521b71f80d6",
+  "prompts": {},
+  "sessions": {
+    "s_e7795cbc368eb2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "da2f1476-ea71-46f2-b9d3-925474ed3f2c",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
