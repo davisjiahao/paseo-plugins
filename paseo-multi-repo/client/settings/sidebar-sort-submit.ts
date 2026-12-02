@@ -8,16 +8,45 @@ export interface SidebarSortOptionMeta { // 改动原因：定义设置页与侧
   readonly description: string; // 快捷菜单展示的排序规则说明。
 } // 结束排序选项元数据定义。
 
-export const SIDEBAR_SORT_OPTIONS: readonly SidebarSortOptionMeta[] = [ // 改动原因：抽离共享排序选项元数据常量；业务背景：设置页选择器与工具栏快捷入口共享同一顺序与文案；影响范围：RepoSetsScreen、MultiRepoSidebar
+export const SIDEBAR_SORT_OPTIONS: readonly SidebarSortOptionMeta[] = [ // 改动原因：将新增「按状态」置顶于五档排序选项首位；业务背景：SSF-001 默认排序档位且保持设置页与工具栏选项一致；影响范围：sidebar-sort-submit.ts、RepoSetsScreen、MultiRepoSidebar
+  { value: "status", label: "按状态", description: "按待审批 / 报错 / 运行中 / 待查看 / 空闲排序，同状态按最近活跃倒序" }, // 改动原因：新增按状态排序元数据；业务背景：置顶默认排序说明；影响范围：SIDEBAR_SORT_OPTIONS
   { value: "default", label: "当前顺序", description: "保持工作区与会话的默认展示顺序" }, // 默认顺序元数据（零行为变化）。
   { value: "recent_activity", label: "最近活跃", description: "按最近对话与提示活跃时间从新到旧排序" }, // 最近活跃排序元数据。
   { value: "newest", label: "最新创建", description: "按工作区与会话创建时间从新到旧排序" }, // 最新创建排序元数据。
   { value: "name", label: "按名称", description: "按展示名称自然排序（支持中文与数字）" }, // 按名称自然排序元数据。
 ] as const; // 冻结数组确保两端只读共享。
 
-export function getSidebarSortLabel(mode: SidebarSortMode): string { // 改动原因：提供按排序值解析展示文案的共用纯函数；业务背景：供工具栏按钮无障碍名与当前状态提示复用；影响范围：MultiRepoSidebar.tsx
-  return SIDEBAR_SORT_OPTIONS.find((option) => option.value === mode)?.label ?? "当前顺序"; // 命中返回对应文案，异常枚举回退默认文案。
+export function getSidebarSortLabel(mode: SidebarSortMode): string { // 改动原因：将未知枚举兜底文案更新为「按状态」；业务背景：对齐 SSF-001 新默认排序标签；影响范围：MultiRepoSidebar.tsx 与 sidebar-sort.test.ts
+  return SIDEBAR_SORT_OPTIONS.find((option) => option.value === mode)?.label ?? "按状态"; // 命中返回对应文案，异常枚举回退新默认文案「按状态」。
 } // 结束排序标签解析函数。
+
+/** 改动原因：抽离原生排序设置读取与兜底解析纯函数；业务背景：供 NativeSidebarSortSection 与 NativeSidebarSortSync 共用并支持纯逻辑单测（TC-SSF001-01/03）；影响范围：sidebar-sort-submit.ts、RepoSetsScreen.tsx、MultiRepoSidebar.tsx */
+export function resolveNativeSortMode( // 解析当前 Native SettingsState 中的有效排序模式
+  settings: // 允许传入真实 SettingsState、loading 桩或 null/undefined
+    | (Pick<SettingsState<typeof SidebarSortSettingsSchema>, "status"> & {
+        readonly values?: { readonly sidebarSortMode?: unknown }; // 仅校验读取所需 values.sidebarSortMode 字段
+      })
+    | null
+    | undefined,
+): SidebarSortMode { // 始终返回合法五档排序模式（未就绪或异常回退 status）
+  if (settings?.status !== "ready") return "status"; // 文档未就绪时统一兜底返回 status
+  const parsed = SidebarSortModeSchema.safeParse(settings.values?.sidebarSortMode); // 校验就绪快照中的排序枚举
+  return parsed.success ? parsed.data : "status"; // 合法枚举原样返回，坏值安全回退 status
+} // 结束 resolveNativeSortMode
+
+/** 改动原因：抽离原生排序设置订阅同步辅助函数；业务背景：确保设置页与侧栏双消费入口按同一 ready 门禁同步最新排序值；影响范围：sidebar-sort-submit.ts、MultiRepoSidebar.tsx */
+export function syncNativeSortSettings( // 将就绪的原生设备排序同步至外部状态回调
+  settings: // 允许传入真实 SettingsState、loading 桩或 null/undefined
+    | (Pick<SettingsState<typeof SidebarSortSettingsSchema>, "status"> & {
+        readonly values?: { readonly sidebarSortMode?: unknown }; // 可选排序文档值
+      })
+    | null
+    | undefined,
+  setMode: (mode: SidebarSortMode) => void, // 外部状态更新回调
+): void { // 仅在 ready 时推送规范化后的排序模式
+  if (settings?.status !== "ready") return; // 非 ready 状态跳过同步，保留当前安全默认值
+  setMode(resolveNativeSortMode(settings)); // 复用统一解析函数向消费方派发最新排序模式
+} // 结束 syncNativeSortSettings
 
 interface SidebarSortSubmission { // 保存由当前设置页实例发起和管理。
   readonly isMountedRef: { current: boolean }; // 组件卸载后屏蔽 React 状态更新与重载。

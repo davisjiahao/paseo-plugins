@@ -2,10 +2,10 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { Animated, Easing, Platform, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import type { AgentLike, WorkspaceLike } from "./sidebar-model";
+import { type Bucket, URGENT, mostUrgent, agentBucket, workspaceBucket } from "./sidebar-status"; // 改动原因：从零 RN 纯模块导入状态桶类型与计算函数并重导出；业务背景：DEC-SSF001-02 消除与 sidebar-model 的重复定义；影响范围：atrium-primitives.tsx 与全部外部引用方
 
 // 几何与配色常量像素级对齐本机 `atrium` 插件（`look.ts` / `marks.tsx` / `provider-icons.ts`）
-export type Bucket = "needs_input" | "failed" | "running" | "attention" | "done";
+export { type Bucket, URGENT, mostUrgent, agentBucket, workspaceBucket }; // 改动原因：原样重导出五符号保持既有组件/调用方导入零破坏；业务背景：DEC-SSF001-02；影响范围：atrium-primitives.tsx 外部消费方
 
 export const TITLE_LINE = 20;
 export const ROW = { minHeight: 36, paddingVertical: 8, gap: 2, lineGap: 4 } as const;
@@ -303,28 +303,7 @@ export function StatusRing({
   );
 }
 
-export const URGENT: readonly Bucket[] = ["needs_input", "failed", "running", "attention"];
-
-export function mostUrgent(...buckets: readonly (Bucket | null | undefined)[]): Bucket {
-  for (const level of URGENT) {
-    if (buckets.includes(level)) return level;
-  }
-  return "done";
-}
-
-export function agentBucket(
-  agent: Pick<AgentLike, "status" | "requiresAttention" | "attentionReason">,
-): Bucket {
-  if (agent.status === "error" || agent.attentionReason === "error") return "failed";
-  if (agent.requiresAttention && agent.attentionReason === "permission") return "needs_input";
-  if (agent.status === "running" || agent.status === "initializing") return "running";
-  if (agent.requiresAttention && agent.attentionReason === "finished") return "attention";
-  return "done";
-}
-
-export function workspaceBucket(indicator: WorkspaceLike["indicator"]): Bucket {
-  return indicator;
-}
+/* 状态分桶实现已迁移至 ./sidebar-status 并于文件顶部原样重导出，保持外部调用零破坏。 */
 
 /** 分支名 + 同色浅底圆角边框 worktree 名称药丸（如 `[exotic-ja...]`）。 */
 export function WorktreeBadge({

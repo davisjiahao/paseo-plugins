@@ -44,6 +44,7 @@ import {
   type AgentLike,
   type AgentTreeNode,
   type GitProjectResolution,
+  type SidebarSortMode, // 改动原因：补充导入 SidebarSortMode 类型供 SSF-001 纯模型单测通过 tsc 校验；业务背景：消除 RED 单测缺导入编译错误；影响范围：tests/sidebar-model.test.ts
   type WorkspaceLike,
 } from "../client/sidebar/sidebar-model";
 import {
@@ -84,13 +85,13 @@ function makeAgent(overrides: Partial<AgentLike> & { id: string }): AgentLike {
   };
 }
 
-function makeMeta(slug: string): MultiRepoMeta {
+function makeMeta(slug: string, reposOverride?: MultiRepoMeta["repos"]): MultiRepoMeta { // 改动原因：支持可选覆盖 repos 夹具供跨仓/非字典序子仓单测复用；业务背景：修复 L2854 双参夹具调用；影响范围：tests/sidebar-model.test.ts
   return {
     version: 1,
     kind: "multi-repo",
     slug,
     rootDir: `/multi/${slug}`,
-    repos: [
+    repos: reposOverride ?? [
       {
         id: "r-api",
         projectId: "p-api",
@@ -2719,3 +2720,222 @@ test("BO-02: Bots 展示受管工作区非空 title（不回退 slug/provider）
   assert.equal(shouldShowPinnedChatSection({ searchQuery: "自由对话", chatEntryCount: 0 }), true);
   assert.equal(shouldShowPinnedChatSection({ searchQuery: "hello", chatEntryCount: 1 }), true);
 }); // 结束 BO-02 回归单测
+
+test("TC-SSF001-04..08: 省参保 default、原型键防御、按状态全层级/跨仓 effectiveBucket 排序、折叠分区、深层穿透与单仓搜索展开", async () => { // 改动原因：补齐 SSF-001 纯模型 RED 反例单测；业务背景：覆盖 TC-SSF001-04..08 纯模型部分；影响范围：sidebar-status.ts、sidebar-model.ts
+  const statusMod = (await import("../client/sidebar/sidebar-status")) as Record<string, unknown>; // 动态导入新增零 RN 状态模块
+  const modelMod = (await import("../client/sidebar/sidebar-model")) as Record<string, unknown>; // 动态读取侧栏模型新增导出
+
+  const normalizeBucket = statusMod.normalizeBucket as ((v: unknown) => string) | undefined; // 归一化函数
+  const getBucketRank = statusMod.getBucketRank as ((v: unknown) => number) | undefined; // 权重函数
+  const isInactiveBucket = statusMod.isInactiveBucket as ((v: unknown) => boolean) | undefined; // 未活跃判定函数
+  assert.equal(typeof normalizeBucket, "function", "必须导出 normalizeBucket"); // 断言状态模块存在
+  assert.equal(typeof getBucketRank, "function", "必须导出 getBucketRank"); // 断言权重函数存在
+  assert.equal(typeof isInactiveBucket, "function", "必须导出 isInactiveBucket"); // 断言未活跃判定存在
+  if (!normalizeBucket || !getBucketRank || !isInactiveBucket) return; // 收窄类型
+
+  // 1. 原型链键防御与 5 档权重排序
+  for (const protoKey of ["constructor", "toString", "__proto__", "valueOf", "unknown", null, undefined]) { // 遍历原型链与坏值
+    assert.equal(normalizeBucket(protoKey), "done"); // 必须安全归一为 done
+    assert.equal(getBucketRank(protoKey), 4); // 权重必须为 4
+    assert.equal(isInactiveBucket(protoKey), true); // 必须视为未活跃
+  } // 结束原型键检查
+  assert.deepEqual(
+    ["done", "attention", "running", "failed", "needs_input"].map((b) => getBucketRank(b)),
+    [4, 3, 2, 1, 0],
+  ); // 校验 5 档优先级顺序
+
+  // 2. 省参保留 default（保护 review-comments-model 等既有调用方）
+  const agOldFail = makeAgent({ id: "ag-old-fail", workspaceId: "ws-1", status: "error", createdAt: "2026-12-02T09:00:00Z", lastActivityAt: "2026-12-02T09:00:00Z" }); // 先插入的失败会话
+  const agNewDone = makeAgent({ id: "ag-new-done", workspaceId: "ws-1", status: "idle", createdAt: "2026-12-02T10:00:00Z", lastActivityAt: "2026-12-02T10:00:00Z" }); // 后插入的空闲会话
+  const omittedForest = buildAgentForest([agNewDone, agOldFail]); // 省参调用
+  const defaultForest = buildAgentForest([agNewDone, agOldFail], "default"); // 显式 default 调用
+  assert.deepEqual(omittedForest.map((n) => n.agent.id), defaultForest.map((n) => n.agent.id)); // 省参必须严格等价于 default
+
+  // 3. status 全层级排序、非法 lastActivityAt 回退 createdAt、双缺失置尾、>=3 层深树与跨仓四态 effectiveBucket 继承
+  const resolveAgentNodeEffectiveBucket = modelMod.resolveAgentNodeEffectiveBucket as ((node: AgentTreeNode<AgentLike>) => string) | undefined; // 节点有效态函数
+  const resolveWorkspaceEntryEffectiveBucket = modelMod.resolveWorkspaceEntryEffectiveBucket as ((entry: unknown) => string) | undefined; // 工作区有效态函数
+  const resolveProjectGroupEffectiveBucket = modelMod.resolveProjectGroupEffectiveBucket as ((group: unknown) => string) | undefined; // 项目组有效态函数
+  const nodeContainsAgentKey = modelMod.nodeContainsAgentKey as ((node: AgentTreeNode<AgentLike>, key: string | null) => boolean) | undefined; // 子树包含判断函数
+  const partitionInactiveItems = modelMod.partitionInactiveItems as (<T>(p: { items: readonly T[]; isInactive: (i: T) => boolean; isExempt: (i: T) => boolean; expanded: boolean }) => { visibleItems: readonly T[]; foldedItems: readonly T[]; collapsibleCount: number; showFoldRow: boolean }) | undefined; // 分区函数
+  const collectActiveSelectionExpandedKeys = modelMod.collectActiveSelectionExpandedKeys as ((p: { model: unknown; activeWorkspaceKey: string | null; activeAgentKey: string | null }) => { projectGroupKeys: ReadonlySet<string>; multiWorkspaceKeys: ReadonlySet<string>; multiRepoKeys: ReadonlySet<string>; parentAgentKeys: ReadonlySet<string> }) | undefined; // 深层穿透函数
+
+  assert.equal(typeof resolveAgentNodeEffectiveBucket, "function"); // 断言导出
+  assert.equal(typeof resolveWorkspaceEntryEffectiveBucket, "function"); // 断言导出
+  assert.equal(typeof resolveProjectGroupEffectiveBucket, "function"); // 断言导出
+  assert.equal(typeof nodeContainsAgentKey, "function"); // 断言导出
+  assert.equal(typeof partitionInactiveItems, "function"); // 断言导出
+  assert.equal(typeof collectActiveSelectionExpandedKeys, "function"); // 断言导出
+  if (!resolveAgentNodeEffectiveBucket || !resolveWorkspaceEntryEffectiveBucket || !resolveProjectGroupEffectiveBucket || !nodeContainsAgentKey || !partitionInactiveItems || !collectActiveSelectionExpandedKeys) return; // 收窄类型
+
+  // 3.1 本地父节点自身 done，3 层子孙含 needs_input / running，且测试非法 lastActivityAt 回退与双缺失置尾
+  const pDoneWithNeed = makeAgent({ id: "p-need", workspaceId: "ws-sort", status: "idle", lastActivityAt: "2026-12-02T08:00:00Z" }); // 自身空闲但孙节点需审批
+  const cMidNeed = makeAgent({ id: "c-mid-need", workspaceId: "ws-sort", parentAgentId: "p-need", status: "idle" }); // 中间层空闲子节点
+  const gGrandNeed = makeAgent({ id: "g-need", workspaceId: "ws-sort", parentAgentId: "c-mid-need", status: "idle", requiresAttention: true, attentionReason: "permission" }); // 3 层孙节点待审批
+  const pDoneOlder = makeAgent({ id: "p-done-older", workspaceId: "ws-sort", status: "idle", lastActivityAt: "2026-12-02T10:00:00Z" }); // 较旧空闲
+  const pDoneNewer = makeAgent({ id: "p-done-newer", workspaceId: "ws-sort", status: "idle", lastActivityAt: "not-a-date", createdAt: "2026-12-02T10:05:00Z" }); // 非法 lastActivityAt 回退 createdAt (较新)
+  const pDoneNoTime = makeAgent({ id: "p-done-notime", workspaceId: "ws-sort", status: "idle", lastActivityAt: undefined, createdAt: undefined }); // 双缺失置尾
+  const pFailed = makeAgent({ id: "p-failed", workspaceId: "ws-sort", status: "error", lastActivityAt: "2026-12-02T07:00:00Z" }); // 报错
+  const pRunning = makeAgent({ id: "p-running", workspaceId: "ws-sort", status: "running", lastActivityAt: "2026-12-02T07:00:00Z" }); // 运行中
+  const pAttention = makeAgent({ id: "p-attn", workspaceId: "ws-sort", status: "idle", requiresAttention: true, attentionReason: "finished", lastActivityAt: "2026-12-02T07:00:00Z" }); // 待查看
+
+  const statusForest = buildAgentForest(
+    [pDoneNoTime, pDoneOlder, pAttention, pDoneNewer, pRunning, pDoneWithNeed, pFailed, cMidNeed, gGrandNeed],
+    "status" as SidebarSortMode,
+  ); // 按状态构树并排序
+  assert.deepEqual(
+    statusForest.map((n) => n.agent.id),
+    ["p-need", "p-failed", "p-running", "p-attn", "p-done-newer", "p-done-older", "p-done-notime"],
+  ); // 验证 5 档顺序 + 孙辈继承 + 非法时间回退 + 双缺失置尾
+  assert.equal(resolveAgentNodeEffectiveBucket(statusForest[0]!), "needs_input"); // 祖父节点继承孙节点 needs_input
+
+  // 3.2 跨仓归位：聚合区 m1 自身 done 且本地 children=[]，但归位至子仓的后代分别为 running / needs_input / failed / attention
+  const crossRepos = [
+    { id: "r-z", projectId: "pz", alias: "repo-z", repoRoot: "/src/z", worktreePath: "/m/repo-z", baseBranch: "main", branch: "main" },
+    { id: "r-a", projectId: "pa", alias: "repo-a", repoRoot: "/src/a", worktreePath: "/m/repo-a", baseBranch: "main", branch: "main" },
+  ]; // 非字典序子仓定义
+  for (const [label, childOverrides, expectedBucket] of [
+    ["running", { status: "running" as const }, "running"],
+    ["needs_input", { status: "idle" as const, requiresAttention: true, attentionReason: "permission" as const }, "needs_input"],
+    ["failed", { status: "error" as const }, "failed"],
+    ["attention", { status: "idle" as const, requiresAttention: true, attentionReason: "finished" as const }, "attention"],
+  ] as const) {
+    const m1 = makeAgent({ id: "m1", workspaceId: "ws-m", status: "idle", title: "Lead", lastActivityAt: "2026-12-02T08:00:00Z" }); // 聚合区空闲父会话
+    const mDone = makeAgent({ id: "m-done", workspaceId: "ws-m", status: "idle", title: "Done Sibling", lastActivityAt: "2026-12-02T11:00:00Z" }); // 时间更新但纯空闲兄弟
+    const m1Child = makeAgent({ id: "m1-child", workspaceId: "ws-m", parentAgentId: "m1", cwd: "/m/repo-z", title: "Delegated Child", ...childOverrides }); // 跨仓归位子仓后代
+    const partitioned = partitionMultiRepoAgents([mDone, m1, m1Child], crossRepos, "status" as SidebarSortMode); // 按状态分区
+    assert.deepEqual(partitioned.repoGroups.map((g) => g.repo.alias), ["repo-z", "repo-a"], `${label}: 保持非字典序子仓顺序`); // 子仓原序不变
+    assert.deepEqual(partitioned.unassignedForest.map((n) => n.agent.id), ["m1", "m-done"], `${label}: m1 继承跨仓后代紧迫度排前`); // m1 必须排在 m-done 之前
+    assert.equal(resolveAgentNodeEffectiveBucket(partitioned.unassignedForest[0]!), expectedBucket, `${label}: effectiveBucket 必须跨仓继承`); // 必须继承跨仓后代状态
+    const folded: { // 改动原因：显式标注返回值与参数类型消除 TS7022 闭包窄化推断循环；业务背景：使 RED 单测通过严格 tsc 校验；影响范围：tests/sidebar-model.test.ts
+      readonly visibleItems: readonly AgentTreeNode<AgentLike>[];
+      readonly foldedItems: readonly AgentTreeNode<AgentLike>[];
+      readonly collapsibleCount: number;
+      readonly showFoldRow: boolean;
+    } = partitionInactiveItems<AgentTreeNode<AgentLike>>({
+      items: partitioned.unassignedForest,
+      isInactive: (n: AgentTreeNode<AgentLike>) => isInactiveBucket(resolveAgentNodeEffectiveBucket(n)),
+      isExempt: () => false,
+      expanded: false,
+    }); // 检验未活跃折叠判定
+    assert.deepEqual(folded.visibleItems.map((n) => n.agent.id), ["m1"], `${label}: m1 绝不进入未活跃折叠条`); // m1 保持可见
+    assert.deepEqual(folded.foldedItems.map((n) => n.agent.id), ["m-done"], `${label}: 纯空闲兄弟被折叠`); // 仅 m-done 折叠
+  }
+
+  // 4. 全部 5 档排序模式下仅 done 默认折叠
+  for (const mode of ["status", "default", "recent_activity", "newest", "name"] as const) {
+    const forest = buildAgentForest([pDoneOlder, pAttention, pRunning, pFailed, pDoneWithNeed, cMidNeed, gGrandNeed], mode as SidebarSortMode); // 按当前模式构建森林
+    const res: { // 改动原因：显式标注返回值与参数类型消除 TS7022 闭包窄化推断循环；业务背景：使 RED 单测通过严格 tsc 校验；影响范围：tests/sidebar-model.test.ts
+      readonly visibleItems: readonly AgentTreeNode<AgentLike>[];
+      readonly foldedItems: readonly AgentTreeNode<AgentLike>[];
+      readonly collapsibleCount: number;
+      readonly showFoldRow: boolean;
+    } = partitionInactiveItems<AgentTreeNode<AgentLike>>({
+      items: forest,
+      isInactive: (n: AgentTreeNode<AgentLike>) => isInactiveBucket(resolveAgentNodeEffectiveBucket(n)),
+      isExempt: () => false,
+      expanded: false,
+    }); // 折叠 done
+    assert.deepEqual(res.foldedItems.map((n) => n.agent.id), ["p-done-older"], `${mode}: 仅纯 done 被折叠`); // 验证仅 done 折叠
+  }
+
+  // 5. partitionInactiveItems 边界矩阵（[1,2,3] 含 2 选中、唯一选中兜底）
+  const items123 = [1, 2, 3]; // 3 条全未活跃样本
+  const collapsed123 = partitionInactiveItems({ items: items123, isInactive: () => true, isExempt: (x) => x === 2, expanded: false }); // 折叠态
+  assert.deepEqual(collapsed123.visibleItems, [2]); // 仅选中豁免项可见
+  assert.deepEqual(collapsed123.foldedItems, [1, 3]); // 其余折叠
+  assert.equal(collapsed123.collapsibleCount, 2); // 可折计数 2
+  assert.equal(collapsed123.showFoldRow, true); // 展示折叠条
+  const expanded123 = partitionInactiveItems({ items: items123, isInactive: () => true, isExempt: (x) => x === 2, expanded: true }); // 展开态
+  assert.deepEqual(expanded123.visibleItems, [1, 2, 3]); // 连续有序零重复
+  assert.deepEqual(expanded123.foldedItems, []); // 无被折叠项
+  assert.equal(expanded123.collapsibleCount, 2); // 计数仍为 2
+  assert.equal(expanded123.showFoldRow, true); // 仍展示收起条
+  const onlySelected = partitionInactiveItems({ items: [2], isInactive: () => true, isExempt: (x) => x === 2, expanded: false }); // 唯一未活跃且选中
+  assert.equal(onlySelected.collapsibleCount, 0); // 可折计数 0
+  assert.equal(onlySelected.showFoldRow, false); // 绝不渲染空壳 · 0 按钮
+
+  // 6. 单/多仓双平级深链穿透、三类切走恢复与单仓父会话搜索展开
+  const wsChat = makeWorkspace({ id: "ws-chat", projectId: "p-chat", projectDisplayName: "Chat", projectRootPath: "/tmp/.paseo-chat", directory: "/tmp/.paseo-chat", kind: "directory" }); // 自由对话工作区
+  const wsSingleB = makeWorkspace({ id: "ws-b", projectId: "proj-1", projectDisplayName: "Proj 1", projectRootPath: "/src/p1", directory: "/src/p1/b" }); // 单仓多根工作区 B
+  const wsSingleSib = makeWorkspace({ id: "ws-sib", projectId: "proj-1", projectDisplayName: "Proj 1", projectRootPath: "/src/p1", directory: "/src/p1/sib" }); // 同项目兄弟工作区
+  const wsSingleOther = makeWorkspace({ id: "ws-other", projectId: "proj-2", projectDisplayName: "Proj 2", projectRootPath: "/src/p2", directory: "/src/p2/o" }); // 另一项目工作区
+  const wsMultiIdle = makeWorkspace({ id: "ws-mr-idle", projectId: "pm", projectDisplayName: "MR Idle", projectRootPath: "/m/idle", directory: "/m/idle" }); // 纯空闲多仓
+  const deepModel = buildUnifiedSidebarModel({
+    workspaces: [wsChat, wsSingleB, wsSingleSib, wsSingleOther, wsMultiIdle],
+    multiRepoMap: new Map([[toHostScopedKey("host-1", "ws-mr-idle"), makeMeta("idle-m", crossRepos)]]),
+    agents: [
+      makeAgent({ id: "chat-1", workspaceId: "ws-chat", status: "idle", title: "Free Chat" }),
+      makeAgent({ id: "b-parent", workspaceId: "ws-b", status: "idle", title: "B Parent" }),
+      makeAgent({ id: "b-grand", workspaceId: "ws-b", parentAgentId: "b-parent", status: "idle", title: "needle-single-grand" }),
+      makeAgent({ id: "b-other-root", workspaceId: "ws-b", status: "idle", title: "B Root 2" }),
+      makeAgent({ id: "sib-parent", workspaceId: "ws-sib", status: "idle", title: "Sib Parent" }),
+      makeAgent({ id: "sib-grand", workspaceId: "ws-sib", parentAgentId: "sib-parent", status: "idle", title: "Sib Grand" }),
+      makeAgent({ id: "other-parent", workspaceId: "ws-other", status: "idle", title: "Other Parent" }),
+      makeAgent({ id: "other-grand", workspaceId: "ws-other", parentAgentId: "other-parent", status: "idle", title: "Other Grand" }),
+      makeAgent({ id: "mr-parent", workspaceId: "ws-mr-idle", cwd: "/m/repo-z", status: "idle", title: "MR Parent" }),
+      makeAgent({ id: "mr-grand", workspaceId: "ws-mr-idle", parentAgentId: "mr-parent", status: "idle", title: "MR Grand" }),
+    ],
+    sortMode: "status" as SidebarSortMode,
+  }); // 构建双深链模型
+
+  // 单仓深链命中 b-grand
+  const singleDeepExp = collectActiveSelectionExpandedKeys({
+    model: deepModel,
+    activeWorkspaceKey: toHostScopedKey("host-1", "ws-b"),
+    activeAgentKey: toHostScopedKey("host-1", "b-grand"),
+  }); // 计算单仓深链展开键
+  assert.equal(singleDeepExp.projectGroupKeys.has(toHostScopedKey("host-1", "project:proj-1")), true); // 展开所属项目组
+  assert.equal(singleDeepExp.parentAgentKeys.has(toHostScopedKey("host-1", "b-parent")), true); // 展开单仓父会话
+  assert.equal(singleDeepExp.multiWorkspaceKeys.size, 0); // 不污染多仓工作区
+  assert.equal(singleDeepExp.multiRepoKeys.size, 0); // 不污染多仓子仓
+
+  // 多仓深链命中 mr-grand（位于 repo-z）
+  const multiDeepExp = collectActiveSelectionExpandedKeys({
+    model: deepModel,
+    activeWorkspaceKey: toHostScopedKey("host-1", "ws-mr-idle"),
+    activeAgentKey: toHostScopedKey("host-1", "mr-grand"),
+  }); // 计算多仓深链展开键
+  assert.equal(multiDeepExp.multiWorkspaceKeys.has(toHostScopedKey("host-1", "ws-mr-idle")), true); // 展开多仓工作区
+  assert.equal(multiDeepExp.multiRepoKeys.has(`${toHostScopedKey("host-1", "ws-mr-idle")}:r-z`), true); // 展开命中的子仓 r-z
+  assert.equal(multiDeepExp.multiRepoKeys.has(`${toHostScopedKey("host-1", "ws-mr-idle")}:r-a`), false); // 不误开未命中子仓 r-a
+  assert.equal(multiDeepExp.parentAgentKeys.has(toHostScopedKey("host-1", "mr-parent")), true); // 展开子仓父会话
+
+  // 切走场景 1：切至同项目共享祖先兄弟 sib-grand（保留 project:proj-1，撤销 b-parent）
+  const switchSibExp = collectActiveSelectionExpandedKeys({
+    model: deepModel,
+    activeWorkspaceKey: toHostScopedKey("host-1", "ws-sib"),
+    activeAgentKey: toHostScopedKey("host-1", "sib-grand"),
+  }); // 复算兄弟深链
+  assert.equal(switchSibExp.projectGroupKeys.has(toHostScopedKey("host-1", "project:proj-1")), true); // 共享祖先项目组保留
+  assert.equal(switchSibExp.parentAgentKeys.has(toHostScopedKey("host-1", "b-parent")), false); // 旧独占父会话退出
+  assert.equal(switchSibExp.parentAgentKeys.has(toHostScopedKey("host-1", "sib-parent")), true); // 新父会话加入
+
+  // 切走场景 2：切至另一折叠项目深链 other-grand（旧路径独占键全退出，全局非空）
+  const switchOtherExp = collectActiveSelectionExpandedKeys({
+    model: deepModel,
+    activeWorkspaceKey: toHostScopedKey("host-1", "ws-other"),
+    activeAgentKey: toHostScopedKey("host-1", "other-grand"),
+  }); // 复算另一项目深链
+  assert.equal(switchOtherExp.projectGroupKeys.has(toHostScopedKey("host-1", "project:proj-1")), false); // 旧项目组退出
+  assert.equal(switchOtherExp.projectGroupKeys.has(toHostScopedKey("host-1", "project:proj-2")), true); // 新项目组加入
+  assert.equal(switchOtherExp.parentAgentKeys.has(toHostScopedKey("host-1", "other-parent")), true); // 新父会话加入
+
+  // 切走场景 3：切至自由对话 chat-1（四集合全局均为空）
+  const switchChatExp = collectActiveSelectionExpandedKeys({
+    model: deepModel,
+    activeWorkspaceKey: toHostScopedKey("host-1", "ws-chat"),
+    activeAgentKey: toHostScopedKey("host-1", "chat-1"),
+  }); // 复算自由对话目标
+  assert.equal(switchChatExp.projectGroupKeys.size, 0); // 全局为空
+  assert.equal(switchChatExp.multiWorkspaceKeys.size, 0); // 全局为空
+  assert.equal(switchChatExp.multiRepoKeys.size, 0); // 全局为空
+  assert.equal(switchChatExp.parentAgentKeys.size, 0); // 全局为空
+
+  // 单仓父会话搜索展开扩展（collectSearchExpandedKeys 支持 agentForest）
+  const singleEntryB = deepModel.workspaceEntries.find((e) => e.workspace.id === "ws-b")!; // 获取单仓 B 条目
+  const singleSearchExp = (collectSearchExpandedKeys as unknown as (p: { searchQuery: string; agentForest?: readonly AgentTreeNode<AgentLike>[] }) => { repoIds: ReadonlySet<string>; parentAgentKeys: ReadonlySet<string> })({
+    searchQuery: "needle-single-grand",
+    agentForest: singleEntryB.agentForest,
+  }); // 调用扩展后的搜索展开函数
+  assert.equal(singleSearchExp.parentAgentKeys.has(toHostScopedKey("host-1", "b-parent")), true); // 单仓命中孙会话必须临时展开其父会话
+}); // 结束 TC-SSF001-04..08 纯模型单测

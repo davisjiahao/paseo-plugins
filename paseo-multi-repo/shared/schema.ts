@@ -496,9 +496,11 @@ export const deviceUiSettings = defineSettings({ // 声明设备级持久化设�
   schema: UiDeviceSettingsSchema, // 绑定全默认值兜底的 11 字段设备 UI Schema
 }); // 结束 deviceUiSettings 定义
 
-export const SidebarSortModeSchema = z.enum(["default", "recent_activity", "newest", "name"]); // 校验原生侧栏支持的四种排序方式。
+export const SidebarSortModeSchema = z.enum(["status", "default", "recent_activity", "newest", "name"]); // 改动原因：将 status 设为五档排序枚举首项并保留严格提交校验；业务背景：SSF-001 默认按状态排序且提交非法值必须拒绝；影响范围：shared/schema.ts、sidebar-sort-submit.ts
 export const SidebarSortSettingsSchema = z.object({ // 排序作为单独的设备文档保存。
-  sidebarSortMode: SidebarSortModeSchema.default("default"), // 新设备首次打开时维持当前顺序。
+  sidebarSortMode: z // 改动原因：读路径用 preprocess 将缺失/损坏持久化值恢复为 status；业务背景：防止 Native 端读到未知值进入 invalid 锁死状态；影响范围：SidebarSortSettingsSchema 与 Native 设置/侧栏订阅
+    .preprocess((value) => (SidebarSortModeSchema.safeParse(value).success ? value : "status"), SidebarSortModeSchema) // 合法枚举原样保留（含历史手选 default），异常/空值安全回退 status 保持 ready
+    .default("status"), // 新设备首次打开时默认按状态排序。
 }); // 结束排序文档 Schema。
 export const sidebarSortSettings = defineSettings({ // 原生设置页和侧栏共用同一 SDK 文档定义。
   id: "sidebar_sort", // 使用独立于 ui_state 的存储键与 revision。

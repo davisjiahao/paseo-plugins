@@ -1534,12 +1534,13 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
     } // 结束外层 finally
   }); // 结束 P1-06 对账清理单测
 
-  await t.test("sidebarSortMode: 默认值、立即持久化、重启恢复、坏值清洗及跨标签同步", () => {
+  await t.test("sidebarSortMode: 默认值、迁移、pendingSortPreference 重试、双标签防覆盖与 11 字段隔离", () => { // 改动原因：扩充为 SSF-001 完整迁移与并发边界回归；业务背景：覆盖 TC-SSF001-02；影响范围：ui-store.ts
     mockPlatformOs = "web";
     const fakeWin = installFakeWindow();
     store.resetUiStoreForTest();
 
-    assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "default");
+    assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "status"); // 改动原因：新默认排序模式为 status；业务背景：SSF-001；影响范围：ui-store.ts
+    assert.equal((store.getUiStoreSnapshot() as { sidebarSortDefaultMigrated?: boolean }).sidebarSortDefaultMigrated, true); // 改动原因：空状态直接标记已迁移；业务背景：消除写出 status/false；影响范围：ui-store.ts
 
     let notifyCount = 0;
     const unsub = store.subscribeUiStore(() => {
@@ -1563,21 +1564,137 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
       const reloaded = store.reloadUiStoreFromStorage();
       assert.equal(reloaded.sidebarSortMode, "name");
 
-      // 非法枚举与旧快照缺字段均安全回退 "default"
-      assert.equal(store.sanitizeUiStoreState({ sidebarSortMode: "invalid-mode" }).sidebarSortMode, "default");
-      assert.equal(store.sanitizeUiStoreState({ toolbarCollapsed: true }).sidebarSortMode, "default");
+      // 非法枚举与旧快照缺字段均安全回退 "status" 并置迁移标记 true
+      assert.equal(store.sanitizeUiStoreState({ sidebarSortMode: "invalid-mode" }).sidebarSortMode, "status"); // 改动原因：坏值回退 status；业务背景：TC-SSF001-02；影响范围：sanitizeUiStoreState
+      assert.equal(store.sanitizeUiStoreState({ toolbarCollapsed: true }).sidebarSortMode, "status"); // 改动原因：缺省字段回退 status；业务背景：TC-SSF001-02；影响范围：sanitizeUiStoreState
+      assert.equal(store.sanitizeUiStoreState({ sidebarSortMode: "default" }).sidebarSortMode, "status"); // 改动原因：历史未迁移 default 内存直迁 status；业务背景：DEC-SSF001-01；影响范围：sanitizeUiStoreState
+      assert.equal(
+        (store.sanitizeUiStoreState({ sidebarSortMode: "default" }) as { sidebarSortDefaultMigrated?: boolean }).sidebarSortDefaultMigrated,
+        true,
+      ); // 改动原因：内存直迁同步置 migrated=true；业务背景：消除 status/false；影响范围：sanitizeUiStoreState
+      assert.equal(
+        store.sanitizeUiStoreState({ sidebarSortMode: "default", sidebarSortDefaultMigrated: true }).sidebarSortMode,
+        "default",
+      ); // 改动原因：显式带 migrated=true 的手选 default 永久保留；业务背景：TC-SSF001-02；影响范围：sanitizeUiStoreState
       assert.equal(store.sanitizeUiStoreState({ sidebarSortMode: "newest" }).sidebarSortMode, "newest");
 
       // 跨标签 storage 事件同步
       fakeWin.localStorage.setItem(
         store.UI_STORE_STORAGE_KEY,
-        JSON.stringify({ sidebarSortMode: "newest" }),
+        JSON.stringify({ sidebarSortMode: "newest", sidebarSortDefaultMigrated: true }), // 携带已迁移标记的外部快照
       );
       fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY);
       assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "newest");
     } finally {
       unsub();
     }
+
+    // 以下为 TC-SSF001-02 专项边界：冷读零写盘、普通折叠落盘、pendingSortPreference 失败重试与双标签合并
+    // 1) 冷读历史未迁移 default：不触发 setItem，随后普通折叠写盘自然落 status + true
+    let setItemCalls = 0; // 统计 setItem 写盘次数
+    const origGetItem = fakeWin.localStorage.getItem; // 备份原 getItem
+    const origSetItem = fakeWin.localStorage.setItem; // 备份原 setItem
+    fakeWin.localStorage.setItem = (k, v) => { // 注入计数包装器
+      setItemCalls += 1; // 记录写盘次数
+      origSetItem(k, v); // 执行真实写入
+    }; // 结束计数包装器
+    try { // 确保恢复 localStorage 方法
+      origSetItem(store.UI_STORE_STORAGE_KEY, JSON.stringify({ sidebarSortMode: "default", toolbarCollapsed: true })); // 预置历史未迁移快照
+      setItemCalls = 0; // 清零计数准备冷读检验
+      const coldSnap = store.reloadUiStoreFromStorage(); // 执行冷启动重载
+      assert.equal(coldSnap.sidebarSortMode, "status"); // 内存中归一为 status
+      assert.equal((coldSnap as { sidebarSortDefaultMigrated?: boolean }).sidebarSortDefaultMigrated, true); // 内存中归一为 migrated=true
+      assert.equal(coldSnap.toolbarCollapsed, true); // 保留其余历史字段
+      assert.equal(setItemCalls, 0, "冷启动纯读绝不触发 localStorage.setItem 写盘"); // 断言冷读零写盘
+
+      store.toggleProjectGroupCollapsed("host-1:proj-a"); // 触发首次正常业务状态写入
+      assert.equal(setItemCalls, 1); // 正常业务写入仅写盘 1 次
+      const persistedAfterFold = JSON.parse(origGetItem(store.UI_STORE_STORAGE_KEY) ?? "{}") as Record<string, unknown>; // 读取落盘原文
+      assert.equal(persistedAfterFold.sidebarSortMode, "status"); // 落盘为 status
+      assert.equal(persistedAfterFold.sidebarSortDefaultMigrated, true); // 落盘为 migrated=true（绝不写出 status/false）
+
+      // 2) pendingSortPreference 写失败保留、同值重试绕开早退、storage 事件与普通写保留
+      let rejectWrites = true; // 控制写失败注入开关
+      fakeWin.localStorage.setItem = (k, v) => { // 注入配额失败替身
+        setItemCalls += 1; // 统计尝试写盘次数
+        if (rejectWrites) throw new Error("QuotaExceededError"); // 模拟配额满写入失败
+        origSetItem(k, v); // 恢复后允许正常写入
+      }; // 结束故障替身
+      const unsubDegraded = store.subscribeUiStore(() => {}); // 激活跨标签事件订阅
+      try { // 确保释放订阅
+        store.setSidebarSortMode("recent_activity"); // 首次切换触发写盘失败
+        assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "recent_activity"); // 内存中保留待提交偏好
+        assert.equal(store.getUiStoreSnapshot().storageDegraded, true); // 进入降级态
+
+        // 降级期间收到外部旧值 storage 事件：不得覆盖 pendingSortPreference
+        origSetItem(store.UI_STORE_STORAGE_KEY, JSON.stringify({ sidebarSortMode: "default", sidebarSortDefaultMigrated: true, toolbarCollapsed: false })); // 写入外部快照
+        fakeWin.dispatchStorage(store.UI_STORE_STORAGE_KEY); // 派发外部 storage 事件
+        assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "recent_activity"); // 待提交排序不得被覆盖
+        assert.equal(store.getUiStoreSnapshot().storageDegraded, true); // 仍保持降级态
+
+        // 降级期间执行普通折叠写盘（先恢复写权限，验证普通写优先保留并落盘 pendingSortPreference）
+        rejectWrites = false; // 恢复存储可用
+        store.toggleProjectGroupCollapsed("host-1:proj-b"); // 触发普通状态写入
+        assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "recent_activity"); // 优先保留并提交 pendingSortPreference
+        assert.equal(store.getUiStoreSnapshot().storageDegraded, false); // 落盘成功后恢复健康态
+        const flushedByNormalWrite = JSON.parse(origGetItem(store.UI_STORE_STORAGE_KEY) ?? "{}") as Record<string, unknown>; // 读取落盘原文
+        assert.equal(flushedByNormalWrite.sidebarSortMode, "recent_activity"); // 待提交排序已一并落盘
+
+        // 再次注入失败并测试「同值重试绕开 :1278 早退」
+        rejectWrites = true; // 再次开启写失败
+        store.setSidebarSortMode("name"); // 切换 name 失败
+        assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "name"); // 内存记录 name
+        assert.equal(store.getUiStoreSnapshot().storageDegraded, true); // 标记降级
+        rejectWrites = false; // 恢复写盘权限
+        const callsBeforeRetry = setItemCalls; // 记录重试前计数
+        store.setSidebarSortMode("name"); // 同值重试调用 setSidebarSortMode("name")
+        assert.equal(setItemCalls > callsBeforeRetry, true, "降级同值重试必须绕开早退并重新写盘"); // 断言绕开早退
+        assert.equal(store.getUiStoreSnapshot().storageDegraded, false); // 写盘成功清除降级态
+        assert.equal(
+          (JSON.parse(origGetItem(store.UI_STORE_STORAGE_KEY) ?? "{}") as Record<string, unknown>).sidebarSortMode,
+          "name",
+        ); // 确认同值重试落盘成功
+      } finally { // 释放订阅
+        unsubDegraded(); // 注销监听
+      } // 结束订阅生命周期
+
+      // 3) 双标签防覆盖：Tab A 已提交 default/true，Tab B 未收事件执行非排序写 -> 写前合并保住 A 的排序
+      store.resetUiStoreForTest(); // Tab B 处于默认 status/true
+      origSetItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ sidebarSortMode: "default", sidebarSortDefaultMigrated: true, toolbarCollapsed: false }),
+      ); // 模拟 Tab A 已在后台提交手选 default/true，Tab B 未收到 storage 事件
+      store.toggleProjectGroupCollapsed("host-1:proj-c"); // Tab B 执行非排序写
+      assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "default", "Tab B 普通写前必须合并 Tab A 已提交排序"); // 内存合并保住 default
+      const mergedDisk = JSON.parse(origGetItem(store.UI_STORE_STORAGE_KEY) ?? "{}") as Record<string, unknown>; // 读取落盘内容
+      assert.equal(mergedDisk.sidebarSortMode, "default"); // 落盘保留 default
+      assert.equal(mergedDisk.sidebarSortDefaultMigrated, true); // 落盘保留 migrated=true
+
+      // 4) 可控读写交错 LWW 与旧版无标记整包写边界
+      const snapBeforeInterleave = store.reloadUiStoreFromStorage(); // 读取当前最新快照（default）
+      origSetItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ ...snapBeforeInterleave, sidebarSortMode: "name", sidebarSortDefaultMigrated: true }),
+      ); // 模拟 Tab A 写入 name
+      origSetItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ ...snapBeforeInterleave, sidebarSortMode: "status", sidebarSortDefaultMigrated: true }),
+      ); // 模拟 Tab B 亚毫秒交错最后写入旧快照（LWW）
+      assert.equal(store.reloadUiStoreFromStorage().sidebarSortMode, "status"); // 遵循 last-write-wins
+
+      // 旧版无标记整包覆盖写 {"sidebarSortMode":"default"} -> 下次重载自动迁移回 status
+      origSetItem(store.UI_STORE_STORAGE_KEY, JSON.stringify({ sidebarSortMode: "default" })); // 模拟旧版整包写入
+      const migratedAgain = store.reloadUiStoreFromStorage(); // 下一次重载
+      assert.equal(migratedAgain.sidebarSortMode, "status"); // 自动迁移回 status
+
+      // 5) serializeDeviceUiState 严格维持 11 字段，不含排序或迁移字段
+      const serialized = store.serializeDeviceUiState(store.getUiStoreSnapshot()); // 序列化设备状态
+      assert.equal(Object.keys(serialized).length, 11); // 严格 11 字段
+      assert.equal("sidebarSortMode" in serialized, false); // 不含 sidebarSortMode
+      assert.equal("sidebarSortDefaultMigrated" in serialized, false); // 不含 sidebarSortDefaultMigrated
+    } finally { // 还原 localStorage 原生方法
+      fakeWin.localStorage.setItem = origSetItem; // 恢复 setItem
+    } // 结束恢复
   });
 
 });

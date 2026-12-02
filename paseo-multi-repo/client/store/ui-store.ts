@@ -110,8 +110,10 @@ export interface UiStoreState {
   /** 顶部工具栏与搜索区是否折叠（持久化保存，折叠后为会话列表腾出更多纵向空间）。 */
   readonly toolbarCollapsed: boolean;
   readonly hostHeaderNavCollapsed: boolean; // 独立保存宿主顶部导航折叠偏好。
-  /** 侧栏工作区与会话排序偏好（设备级持久化，默认 `"default"` 维持原顺序）。 */
-  readonly sidebarSortMode: SidebarSortMode; // 改动原因：新增设备级侧栏排序模式偏好；业务背景：支持设置页配置并即时持久化；影响范围：ui-store.ts、RepoSetsScreen.tsx、MultiRepoSidebar.tsx
+  /** 侧栏工作区与会话排序偏好（设备级持久化，默认 `"status"` 按状态排序）。 */
+  readonly sidebarSortMode: SidebarSortMode; // 改动原因：默认排序由 default 升级为 status；业务背景：SSF-001 侧栏按状态排序；影响范围：ui-store.ts、RepoSetsScreen.tsx、MultiRepoSidebar.tsx
+  /** SSF-001：标记 Web 端是否已完成历史 `"default"` 到 `"status"` 的一次迁移（手选 `"default"` 时保持 `true`）。 */
+  readonly sidebarSortDefaultMigrated: boolean; // 改动原因：新增 Web 端默认排序一次性迁移标记；业务背景：DEC-SSF001-01 区分历史默认与手选 default；影响范围：ui-store.ts 与 ui-store.test.ts
   /** MRW-001：新建工作区向导中单仓模式的默认隔离策略，默认 `"branch-off"`（DEC-MRW001-06）。 */
   readonly singleRepoIsolationMode: SingleRepoIsolationMode; // 持久化设备级单仓隔离模式偏好，避免污染 host 级 pluginSettings
   /** MRP2-001：按 Host-qualified workspaceKey 严格隔离的行级 Review 批注集合（默认 {}，兼容旧 v1 快照）。 */
@@ -136,7 +138,8 @@ function createEmptyState(): UiStoreState {
     // 顶部工具栏默认展开，供用户按需收起（决策 C 已移除 showEmptyWorkspaces 开关）
     toolbarCollapsed: false,
     hostHeaderNavCollapsed: false, // 首次使用仍显示宿主顶部导航。
-    sidebarSortMode: "default", // 默认当前顺序，保持零行为变化
+    sidebarSortMode: "status", // 改动原因：全新空状态默认按状态排序；业务背景：SSF-001 新默认排序档位；影响范围：createEmptyState
+    sidebarSortDefaultMigrated: true, // 改动原因：空状态直接标记已迁移为 true；业务背景：DEC-SSF001-01 消除写出 status/false；影响范围：createEmptyState 与落盘载荷
     singleRepoIsolationMode: "branch-off", // 默认新建 Worktree 分支模式，与既有单仓行为保持安全一致
     reviewCommentsByWorkspace: {}, // 合并保留 Phase 2：默认空对象兼容旧 v1 快照
     storageDegraded: false, // 合并保留 Phase 2：纯内存降级标志默认 false
@@ -177,12 +180,24 @@ function sanitizeSingleRepoIsolationMode(raw: unknown): SingleRepoIsolationMode 
   return "branch-off"; // 旧版 v1 快照缺失或包含非法值时安全回退默认 "branch-off"
 } // 结束单仓模式清洗辅助
 
-function sanitizeSidebarSortMode(raw: unknown): SidebarSortMode { // 校验并清洗侧栏排序模式持久化值，兼容旧快照与非法枚举
-  if (raw === "default" || raw === "recent_activity" || raw === "newest" || raw === "name") {
-    return raw;
-  }
-  return "default"; // 缺失或非法值安全回退默认 "default"
+function sanitizeSidebarSortMode(raw: unknown): SidebarSortMode { // 改动原因：扩充 status 为合法首档并更新非法值兜底；业务背景：SSF-001 五档排序清洗；影响范围：ui-store.ts
+  if (raw === "status" || raw === "default" || raw === "recent_activity" || raw === "newest" || raw === "name") { // 放行五档合法排序枚举
+    return raw; // 原样返回合法排序值
+  } // 结束合法枚举判定
+  return "status"; // 改动原因：缺失或非法值安全回退新默认 "status"；业务背景：TC-SSF001-02；影响范围：sanitizeSidebarSortMode
 }
+
+/** SSF-001：在内存中将未迁移历史 `"default"`、缺失或坏值直接归一为 `status/true`，保留已迁移手选 `"default"` 与其他合法模式。 */
+function resolveMigratedSortState( // 改动原因：抽离 Web 端排序值与迁移标记统一清洗纯函数；业务背景：DEC-SSF001-01 冷读零写盘并在内存中直接归一；影响范围：sanitizeState
+  rawMode: unknown, // 持久化快照中的原始排序字段
+  rawMigrated: unknown, // 持久化快照中的原始迁移标记字段
+): { readonly sidebarSortMode: SidebarSortMode; readonly sidebarSortDefaultMigrated: true } { // 始终返回合法排序值与 true 迁移标记
+  const safeMode = sanitizeSidebarSortMode(rawMode); // 先将非法/缺失值清洗为 status
+  if (safeMode === "default" && rawMigrated !== true) { // 未带迁移标记的历史 default 直接在内存中迁移为 status
+    return { sidebarSortMode: "status", sidebarSortDefaultMigrated: true }; // 冷读内存归一，不写盘
+  } // 结束历史未迁移 default 判断
+  return { sidebarSortMode: safeMode, sidebarSortDefaultMigrated: true }; // 手选 default(true) 及其余合法模式均标记已迁移 true
+} // 结束 resolveMigratedSortState
 
 function isValidDiffScope(raw: unknown): raw is FileDiffScope { // 合并保留 Phase 2：校验 Diff 作用域合法枚举（CONTRACT-MRP2001-06）
   return raw === "staged" || raw === "unstaged" || raw === "untracked" || raw === "commit"; // 仅放行四类已冻结作用域
@@ -337,6 +352,7 @@ function sanitizeState(raw: unknown): UiStoreState {
   if (!isPlainRecord(raw)) {
     return createEmptyState();
   }
+  const migratedSort = resolveMigratedSortState(raw.sidebarSortMode, raw.sidebarSortDefaultMigrated); // 改动原因：冷读时在内存直接完成历史 default 迁移且零写盘；业务背景：DEC-SSF001-01；影响范围：sanitizeState
   return {
     collapsedProjects: sanitizeBooleanFlags(raw.collapsedProjects),
     collapsedProjectGroups: sanitizeBooleanFlags(raw.collapsedProjectGroups), // 兼容旧版 v1 快照：缺失时回退空对象全展开
@@ -349,7 +365,8 @@ function sanitizeState(raw: unknown): UiStoreState {
     // 兼容旧版 localStorage 快照：缺省字段安全回退默认值，旧快照若含冗余字段则自动忽略（决策 D）
     toolbarCollapsed: typeof raw.toolbarCollapsed === "boolean" ? raw.toolbarCollapsed : false,
     hostHeaderNavCollapsed: raw.hostHeaderNavCollapsed === true, // 旧 v1 快照缺少该字段时保持展开。
-    sidebarSortMode: sanitizeSidebarSortMode(raw.sidebarSortMode), // 兼容旧 v1 快照与非法排序值，安全回退默认排序
+    sidebarSortMode: migratedSort.sidebarSortMode, // 改动原因：采用内存归一后的排序模式；业务背景：TC-SSF001-02；影响范围：sanitizeState
+    sidebarSortDefaultMigrated: migratedSort.sidebarSortDefaultMigrated, // 改动原因：始终置为 true 防止后续普通写盘写出 status/false；业务背景：DEC-SSF001-01；影响范围：sanitizeState
     singleRepoIsolationMode: sanitizeSingleRepoIsolationMode(raw.singleRepoIsolationMode), // 兼容旧 v1 快照与非法枚举值，保留其余全部有效偏好
     reviewCommentsByWorkspace: sanitizeReviewCommentsByWorkspace(raw.reviewCommentsByWorkspace), // 合并保留 Phase 2：清洗并兼容旧 v1 快照缺失或非法批注字段
     storageDegraded: false, // 合并保留 Phase 2：storageDegraded 仅维护在内存态，从存储加载初始化为 false
@@ -374,6 +391,8 @@ let unsubscribeStorage: (() => void) | null = null;
 // 改动原因：维护降级期间尚未落盘的批注变更集合（P1-04）；业务背景：跨标签页 storage 事件触发时不能覆盖当前页内存中的新增/编辑/删除草稿，且需保持 storageDegraded=true 直至含本地改动的写入成功；影响范围：ui-store.ts
 const pendingCommentUpserts = new Map<string, Map<string, DiffReviewComment>>(); // workspaceKey -> (commentId -> 最新未落盘批注)
 const pendingCommentDeletes = new Map<string, Set<string>>(); // workspaceKey -> 未落盘删除的批注 ID 集合
+/** SSF-001：记录 Web 端显式切换排序但写盘失败的待提交偏好，防降级期间被 storage 事件或普通写覆盖。 */
+let pendingSortPreference: { readonly mode: SidebarSortMode; readonly migrated: true } | null = null; // 改动原因：新增排序降级待写台账；业务背景：DEC-SSF001-01 支持同值重试、事件保留与后续普通写一并落盘；影响范围：updateState、ensureStorageSubscription、setSidebarSortMode、reloadUiStoreFromStorage、resetUiStoreForTest
 
 function hasPendingCommentChanges(): boolean { // 判断当前是否存在尚未成功落盘的本地批注变更
   for (const map of pendingCommentUpserts.values()) { // 检查待写新增/更新映射
@@ -695,6 +714,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
   patch: PendingDevicePatch, // 尚未落盘确认的按键/按字段本地增量
   hostHeaderNavCollapsed: boolean, // 当前内存中的 Web 专属宿主导航折叠态（绝不被覆盖）
   sidebarSortMode: SidebarSortMode, // 原生 ui_state 合并时保留内存中的排序值。
+  sidebarSortDefaultMigrated: boolean, // 改动原因：原生 ui_state 合并时同步保留内存中的默认排序迁移标记；业务背景：补齐 UiStoreState 新增字段；影响范围：applyPendingDevicePatchToBase
   reviewCommentsByWorkspace: Readonly<Record<string, readonly DiffReviewComment[]>>, // 合并保留 Phase 2：设备设置不含批注字段，水合/重载时保留当前内存批注集合
   storageDegraded: boolean, // 合并保留 Phase 2：纯内存降级态不被非 Web 设备水合覆写
 ): UiStoreState { // 返回合并后的完整合法 UiStoreState 快照
@@ -732,6 +752,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
     toolbarCollapsed: patch.toolbarCollapsed !== undefined ? patch.toolbarCollapsed : cleaned.toolbarCollapsed, // 重放或保留磁盘工具栏折叠偏好
     hostHeaderNavCollapsed, // 显式保持 Web 专属宿主导航折叠态原样不动
     sidebarSortMode, // ui_state 的历史数据不能覆盖内存排序值。
+    sidebarSortDefaultMigrated, // 改动原因：保留当前内存迁移标记不被 ui_state 基底覆盖；业务背景：SSF-001；影响范围：applyPendingDevicePatchToBase
     singleRepoIsolationMode: // 重放或保留磁盘单仓隔离模式
       patch.singleRepoIsolationMode !== undefined ? patch.singleRepoIsolationMode : cleaned.singleRepoIsolationMode, // 取增量值或基底值
     reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存中的工作区行级批注集合（避免被 11 字段设备文档覆盖清空）
@@ -835,6 +856,7 @@ function syncBaseWithEndpointStateIfNeeded(settingsState: DeviceUiSettingsStateL
     combinedPatch, // 全部未确认本地增量
     currentState.hostHeaderNavCollapsed, // 保持 Web 专属宿主导航折叠态原样不动
     currentState.sidebarSortMode, // 端点重新同步时保留内存排序值。
+    currentState.sidebarSortDefaultMigrated, // 改动原因：端点重新同步时同步保留排序迁移标记；业务背景：SSF-001；影响范围：syncBaseWithEndpointStateIfNeeded
     currentState.reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存态行级批注集合不被设备基底覆写
     currentState.storageDegraded, // 合并保留 Phase 2：保留当前内存态存储降级标记
   ); // 完成基底合并计算
@@ -1207,6 +1229,7 @@ export function hydrateUiStoreFromDeviceSettings(values: unknown): void { // 导
     pendingDevicePatch, // 水合前用户抢先执行的精确增量（保留而不清空，供后续若遇冲突时继续无损重放）
     currentState.hostHeaderNavCollapsed, // 显式保持 Web 专属宿主导航折叠态原样不动
     currentState.sidebarSortMode, // 首次水合时保留内存排序值。
+    currentState.sidebarSortDefaultMigrated, // 改动原因：首次水合时同步保留排序迁移标记；业务背景：SSF-001；影响范围：hydrateUiStoreFromDeviceSettings
     currentState.reviewCommentsByWorkspace, // 合并保留 Phase 2：保留内存态行级批注集合不被设备水合覆写
     currentState.storageDegraded, // 合并保留 Phase 2：保留当前内存态存储降级标记
   ); // 完成基底合并快照构造
@@ -1253,11 +1276,19 @@ function ensureStorageSubscription(): void {
   if (unsubscribeStorage || listeners.size === 0) return;
   unsubscribeStorage = subscribeLocalStorage(UI_STORE_STORAGE_KEY, () => {
     const external = loadStateFromStorage(); // 读取其他标签页落盘的最新外部快照
-    // 改动原因：降级期间收到跨标签页 storage 事件时合并保留本地待写批注，且无待写批注的降级态也不得提前清零 storageDegraded（P1-04）；业务背景：必须严格遵守仅本页成功无损写入返回 true 才清零 storageDegraded 的约定；影响范围：ensureStorageSubscription
-    if (currentState.storageDegraded) { // 当前处于降级态时绝不因外部 storage 事件提前清零降级标记
-      currentState = hasPendingCommentChanges()
+    // 改动原因：降级期间收到跨标签页 storage 事件时同时保护本地待写批注与待写排序偏好（pendingSortPreference）；业务背景：DEC-SSF001-01 + P1-04 禁止外部事件覆盖本地未落盘排序选择并保持 storageDegraded=true；影响范围：ensureStorageSubscription
+    if (currentState.storageDegraded || pendingSortPreference !== null) { // 处于存储降级或存在待提交排序偏好时绝不被外部快照直接覆盖或提前清零降级态
+      const mergedBase = hasPendingCommentChanges() // 先按既有机制合并待写批注差集
         ? mergeExternalStateWithPendingComments(external) // 有待写批注时合并保留本地草稿（含超限 201+ 条内存保留）并维持 storageDegraded=true
-        : { ...external, storageDegraded: true }; // 无待写批注的降级态同步外部变更，但保持 storageDegraded=true 直至本页成功写入
+        : { ...external, storageDegraded: true }; // 无待写批注时同步其余外部变更并维持降级标记
+      currentState = pendingSortPreference // 若存在写失败保留的排序偏好，则优先恢复该偏好与迁移标记
+        ? {
+            ...mergedBase,
+            sidebarSortMode: pendingSortPreference.mode, // 保留本地尚未落盘的排序选择
+            sidebarSortDefaultMigrated: pendingSortPreference.migrated, // 保留已迁移标记 true
+            storageDegraded: true, // 真实落盘成功前维持降级状态
+          }
+        : mergedBase; // 无待写排序时直接采用合并结果
     } else { // 正常非降级态直接采用最新外部快照
       currentState = external; // 同步跨标签页快照
     } // 结束降级态分流
@@ -1272,19 +1303,56 @@ function teardownStorageSubscriptionIfIdle(): void {
   }
 }
 
-function updateState(updater: (prev: UiStoreState) => UiStoreState): boolean { // 合并整合：保留 Phase 2 无损落盘校验/降级台账与 boolean 返回值，同时保留本地非 Web 端 11 字段防抖设备持久化调度
+function updateState(
+  updater: (prev: UiStoreState) => UiStoreState,
+  options?: { readonly sortIntent?: SidebarSortMode }, // 改动原因：标记显式排序更新意图以维护 pendingSortPreference 台账；业务背景：DEC-SSF001-01；影响范围：updateState 与 setSidebarSortMode
+): boolean { // 合并整合：保留 Phase 2 无损落盘校验/降级台账与 boolean 返回值，同时保留本地非 Web 端 11 字段防抖设备持久化调度
   const prev = currentState; // 记录更新前状态供未落盘批注差集与设备字段差异提取复用
-  const next = updater(prev); // 计算下一状态快照
+  let next = updater(prev); // 计算下一状态快照
   if (next === prev) return !prev.storageDegraded; // 未变更时幂等短路并返回当前持久化健康态
+  if (options?.sortIntent === undefined) { // 改动原因：非排序写入前协调 pendingSortPreference 与跨标签已提交排序；业务背景：DEC-SSF001-01；影响范围：updateState
+    if (pendingSortPreference !== null) { // 降级待写排序优先保留并随本次普通写一并尝试落盘
+      if (
+        next.sidebarSortMode !== pendingSortPreference.mode ||
+        next.sidebarSortDefaultMigrated !== pendingSortPreference.migrated
+      ) {
+        next = {
+          ...next,
+          sidebarSortMode: pendingSortPreference.mode, // 保持待提交排序偏好不被旧状态冲掉
+          sidebarSortDefaultMigrated: pendingSortPreference.migrated, // 保持已迁移标记
+        };
+      }
+    } else if (
+      isWebPlatform() && // 仅 Web 端从 localStorage 读取最新已提交快照（非 Web 端保留内存排序）
+      next.sidebarSortMode === prev.sidebarSortMode && // 本次更新未主动修改排序模式
+      next.sidebarSortDefaultMigrated === prev.sidebarSortDefaultMigrated // 本次更新未修改迁移标记
+    ) {
+      const rawDisk = readLocalJson(UI_STORE_STORAGE_KEY, null as unknown); // 写前只读核对磁盘最新快照，保护另一标签页已提交的排序选择
+      if (isPlainRecord(rawDisk) && rawDisk.sidebarSortDefaultMigrated === true) { // 仅采信已完成迁移提交的磁盘排序（不回退未迁移历史 default）
+        const diskSort = sanitizeSidebarSortMode(rawDisk.sidebarSortMode); // 清洗磁盘最新排序枚举
+        if (diskSort !== next.sidebarSortMode || next.sidebarSortDefaultMigrated !== true) { // 若磁盘排序与本页不同则先合并再写盘
+          next = {
+            ...next,
+            sidebarSortMode: diskSort, // 合并保住另一标签页最新已提交排序
+            sidebarSortDefaultMigrated: true, // 合并保住迁移标记
+          };
+        }
+      }
+    }
+  } // 结束写前排序合并保护
   // 合并保留 Phase 2（P1-04）：若任一工作区批注超过 200 条硬上限，保持内存完整与降级态，严禁截断写入
   const overflowed = hasOverflowedCommentWorkspace(next.reviewCommentsByWorkspace); // 检测是否存在超过 200 条无法无损重载的工作区
   const persisted = overflowed
     ? false // 超限冲突期间严禁把会被截断的状态视作成功持久化
     : writeLocalJson(UI_STORE_STORAGE_KEY, toPersistedState(next)); // Web 端写入剥离 storageDegraded 的快照（非 Web 端内部自动 no-op 并返回 true）
-  if (persisted) { // 完整无损落盘成功后清空未落盘批注台账并允许清零降级态
+  if (persisted) { // 完整无损落盘成功后清空未落盘批注与排序台账并允许清零降级态
     clearPendingCommentChanges(); // 清空降级待写批注集合
-  } else { // 写入失败或超限冲突：增量记录批注差集抵御跨标签页 storage 事件覆盖
+    pendingSortPreference = null; // 改动原因：真实写盘成功后清空待写排序台账；业务背景：DEC-SSF001-01；影响范围：updateState
+  } else { // 写入失败或超限冲突：增量记录批注差集与待提交排序偏好抵御跨标签页覆盖
     recordPendingCommentDiff(prev.reviewCommentsByWorkspace, next.reviewCommentsByWorkspace); // 累积未落盘批注变更
+    if (options?.sortIntent !== undefined) { // 改动原因：显式切换排序写盘失败时在内存保留待提交偏好；业务背景：DEC-SSF001-01；影响范围：updateState
+      pendingSortPreference = { mode: options.sortIntent, migrated: true }; // 记录最新待提交排序偏好以支持同值重试与后续普通写落盘
+    }
   } // 结束台账维护
   const nextDegraded = !persisted; // 失败或超限维持 true，仅完整无损落盘成功后清零 false
   currentState =
@@ -1735,14 +1803,27 @@ export function setHostHeaderNavCollapsed(collapsed: boolean): void { // 显式�
 } // 结束宿主导航状态设置。
 
 /**
- * 切换并持久化侧栏排序偏好（保存即刷新，非法值安全回退 `"default"`）。
+ * 切换并持久化侧栏排序偏好（保存即刷新，非法值安全回退 `"status"`；降级态下允许同值重试绕开早退）。
  */
 export function setSidebarSortMode(mode: SidebarSortMode): void {
-  const safeMode = sanitizeSidebarSortMode(mode);
-  updateState((prev) => {
-    if (prev.sidebarSortMode === safeMode) return prev;
-    return { ...prev, sidebarSortMode: safeMode };
-  });
+  const safeMode = sanitizeSidebarSortMode(mode); // 改动原因：非法值安全清洗回退 status；业务背景：SSF-001；影响范围：setSidebarSortMode
+  updateState(
+    (prev) => { // 改动原因：当存在 pendingSortPreference 时绕开同值早退强制重试写盘；业务背景：DEC-SSF001-01；影响范围：setSidebarSortMode
+      if (
+        prev.sidebarSortMode === safeMode &&
+        prev.sidebarSortDefaultMigrated === true &&
+        pendingSortPreference === null
+      ) {
+        return prev; // 无变化且无待落盘排序时幂等短路
+      }
+      return {
+        ...prev,
+        sidebarSortMode: safeMode, // 写入目标排序模式
+        sidebarSortDefaultMigrated: true, // 显式标记已完成默认排序迁移（含用户手选 default）
+      };
+    },
+    { sortIntent: safeMode }, // 标记显式排序写意图以便失败时登记 pendingSortPreference
+  );
 }
 
 /**
@@ -2123,6 +2204,7 @@ export function sanitizeUiStoreState(raw: unknown): UiStoreState { // 改动原�
 /** 从底层存储立即重新加载并清洗 UI Store（供恢复同步与单测校验历史快照清洗使用）。 */
 export function reloadUiStoreFromStorage(): UiStoreState { // 改动原因：提供显式重载入口用于清洗历史脏快照与跨端同步；业务背景：TC-MRP2001-21；影响范围：ui-store 与单测
   clearPendingCommentChanges(); // 显式全量重载时清空残留待写批注台账，避免旧测试/状态泄漏
+  pendingSortPreference = null; // 改动原因：全量重载时清空待写排序台账防止旧状态残留；业务背景：DEC-SSF001-01；影响范围：reloadUiStoreFromStorage
   currentState = loadStateFromStorage(); // 重新读取并清洗持久化快照（storageDegraded 归零）
   emitChange(); // 通知订阅方同步最新快照
   return currentState; // 返回重载后的完整快照
@@ -2133,6 +2215,7 @@ export function reloadUiStoreFromStorage(): UiStoreState { // 改动原因：提
  */
 export function resetUiStoreForTest(): void {
   clearPendingCommentChanges(); // 合并保留 Phase 2：复位未落盘批注台账保障测试隔离
+  pendingSortPreference = null; // 改动原因：单测重置时清空待写排序台账保证用例隔离；业务背景：TC-SSF001-02；影响范围：resetUiStoreForTest
   clearDevicePersistTimer(); // 合并保留本地未提交：同步取消挂起防抖定时器，防止跨用例异步写盘泄漏
   clearSameRevisionRetryTimer(); // 合并保留本地未提交：同步取消同 revision 短退避定时器防止泄漏
   pendingDevicePatch = createEmptyPendingDevicePatch(); // 合并保留本地未提交：清空未确认本地增量恢复干净起点

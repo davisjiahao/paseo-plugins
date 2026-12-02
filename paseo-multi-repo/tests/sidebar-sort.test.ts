@@ -16,14 +16,16 @@ import {
 import type { MultiRepoMeta } from "../shared/schema";
 
 test("原生排序独立使用 sidebar_sort，ui_state 仍只有原有设备偏好", async () => { // 锁定两个设备文档的边界。
-  const { UiDeviceSettingsSchema, SidebarSortSettingsSchema, sidebarSortSettings } = await import("../shared/schema"); // 读取生产设置定义。
+  const { UiDeviceSettingsSchema, SidebarSortModeSchema, SidebarSortSettingsSchema, sidebarSortSettings } = await import("../shared/schema"); // 改动原因：同步导入 SidebarSortModeSchema 校验严格提交枚举；业务背景：TC-SSF001-01 区分提交校验与读恢复；影响范围：sidebar-sort.test.ts
   assert.equal(Object.keys(UiDeviceSettingsSchema.parse({})).length, 11); // 既有文档只保留十一项偏好。
   assert.equal("sidebarSortMode" in UiDeviceSettingsSchema.parse({ sidebarSortMode: "name" }), false); // 旧试验字段被忽略。
   assert.equal(sidebarSortSettings.id, "sidebar_sort"); // 读写专用文档。
   assert.equal(sidebarSortSettings.scope, "device"); // 设备间不共享排序偏好。
   assert.equal(sidebarSortSettings.version, 1); // 首个独立文档版本。
-  assert.deepEqual(SidebarSortSettingsSchema.parse({}), { sidebarSortMode: "default" }); // 冷启动缺省保持当前顺序。
-  assert.equal(SidebarSortSettingsSchema.safeParse({ sidebarSortMode: "invalid" }).success, false); // 拦截无效排序值。
+  assert.deepEqual(SidebarSortSettingsSchema.parse({}), { sidebarSortMode: "status" }); // 改动原因：冷启动缺省默认按状态排序；业务背景：SSF-001 将 status 设为新默认；影响范围：schema.ts 与 sidebar-sort.test.ts
+  assert.equal(SidebarSortSettingsSchema.parse({ sidebarSortMode: "invalid" }).sidebarSortMode, "status"); // 改动原因：读取损坏/未知持久化值时安全恢复为 status；业务背景：防止 Native 端进入 invalid 锁死状态；影响范围：SidebarSortSettingsSchema
+  assert.equal(SidebarSortSettingsSchema.parse({ sidebarSortMode: "default" }).sidebarSortMode, "default"); // 改动原因：Native 端历史显式保存的 default 属于合法枚举原样保留；业务背景：TC-SSF001-01 兼容性契约；影响范围：SidebarSortSettingsSchema
+  assert.equal(SidebarSortModeSchema.safeParse("invalid").success, false); // 改动原因：提交校验枚举仍严格拒绝非法值；业务背景：TC-SSF001-01 严格提交校验 vs 读恢复分离；影响范围：SidebarSortModeSchema
 }); // 结束独立文档用例。
 
 test("设置页和侧栏仅在原生端订阅同一排序设置", async () => { // 核对 Web 分支继续使用本地偏好。
@@ -791,21 +793,23 @@ test("设置页与工具栏快捷入口共享 SIDEBAR_SORT_OPTIONS 元数据及�
   assert.deepEqual(
     options.map((o) => ({ value: o.value, label: o.label })),
     [
+      { value: "status", label: "按状态" }, // 改动原因：置顶新增「按状态」排序选项；业务背景：SSF-001 默认排序档位；影响范围：SIDEBAR_SORT_OPTIONS
       { value: "default", label: "当前顺序" },
       { value: "recent_activity", label: "最近活跃" },
       { value: "newest", label: "最新创建" },
       { value: "name", label: "按名称" },
     ],
-    "共享排序选项顺序与中文标签必须精确匹配四档契约",
-  ); // 验证四档顺序与文案
+    "共享排序选项顺序与中文标签必须精确匹配五档契约", // 改动原因：更新为五档契约断言；业务背景：TC-SSF001-01；影响范围：sidebar-sort.test.ts
+  ); // 验证五档顺序与文案
   for (const opt of options) { // 遍历校验每项说明文案非空
     assert.ok(typeof opt.description === "string" && opt.description.trim().length > 0, `${opt.value} 缺少说明文案`); // 确保快捷菜单可展示辅助说明
   } // 结束说明文案检查
+  assert.equal(getLabel("status" as SidebarSortMode), "按状态"); // 改动原因：验证按状态排序标签；业务背景：SSF-001 新增 status 档位；影响范围：getSidebarSortLabel
   assert.equal(getLabel("default"), "当前顺序"); // 验证 default 文案
   assert.equal(getLabel("recent_activity"), "最近活跃"); // 验证 recent_activity 文案
   assert.equal(getLabel("newest"), "最新创建"); // 验证 newest 文案
   assert.equal(getLabel("name"), "按名称"); // 验证 name 文案
-  assert.equal(getLabel("unknown" as SidebarSortMode), "当前顺序"); // 验证非法枚举安全回退
+  assert.equal(getLabel("unknown" as SidebarSortMode), "按状态"); // 改动原因：异常枚举兜底回退「按状态」；业务背景：TC-SSF001-01；影响范围：getSidebarSortLabel
 
   const screen = await readFile(new URL("../client/settings/RepoSetsScreen.tsx", import.meta.url), "utf8"); // 读取设置页源码
   const sidebar = await readFile(new URL("../client/sidebar/MultiRepoSidebar.tsx", import.meta.url), "utf8"); // 读取侧栏源码
@@ -898,3 +902,108 @@ test("侧栏工具栏排序按钮在展开/收起态均仅展示图标、紧贴�
   ); // 校验立即关闭与双端保存路径
   assert.doesNotMatch(submitText, /\b(setTimeout|setInterval|document|window)\b/, "原生提交控制器不得引入定时器或 DOM API"); // 校验无定时器与 DOM 违规
 }); // 结束工具栏排序快捷入口 AST 回归
+
+test("TC-SSF001-01 & 03: 原生双入口纯辅助接缝同步、读恢复、回滚边界与 11 字段隔离", async () => { // 改动原因：新增 SSF-001 原生排序契约与双入口同步单测；业务背景：覆盖 TC-SSF001-01 与 TC-SSF001-03；影响范围：shared/schema.ts、sidebar-sort-submit.ts
+  const { z } = await import("zod"); // 构造旧版 4 档 Schema 验证回滚边界
+  const { SidebarSortModeSchema, SidebarSortSettingsSchema, UiDeviceSettingsSchema } = await import("../shared/schema"); // 导入生产 Schema
+  const submitMod = (await import("../client/settings/sidebar-sort-submit")) as Record<string, unknown>; // 读取新增纯辅助接缝
+  const resolveNativeSortMode = submitMod.resolveNativeSortMode as ((settings: unknown) => SidebarSortMode) | undefined; // 读取原生排序模式解析函数
+  const syncNativeSortSettings = submitMod.syncNativeSortSettings as ((settings: unknown, onChange: (mode: SidebarSortMode) => void) => void) | undefined; // 读取原生排序同步函数
+  const submitSidebarSort = submitMod.submitSidebarSort as typeof import("../client/settings/sidebar-sort-submit").submitSidebarSort; // 读取提交控制器
+  const options = submitMod.SIDEBAR_SORT_OPTIONS as readonly { value: string; label: string; description: string }[]; // 读取选项列表
+
+  assert.equal(typeof resolveNativeSortMode, "function", "sidebar-sort-submit.ts 必须导出 resolveNativeSortMode"); // 断言纯辅助接缝已导出
+  assert.equal(typeof syncNativeSortSettings, "function", "sidebar-sort-submit.ts 必须导出 syncNativeSortSettings"); // 断言同步接缝已导出
+  if (typeof resolveNativeSortMode !== "function" || typeof syncNativeSortSettings !== "function") return; // 收窄类型
+
+  // 1. 首项为按状态且描述准确，读恢复防 invalid 锁死，提交枚举严格拒绝未知值
+  assert.equal(options[0]?.value, "status"); // 首项必须为 status
+  assert.equal(options[0]?.label, "按状态"); // 首项标签必须为「按状态」
+  assert.equal(SidebarSortModeSchema.safeParse("status").success, true); // 提交枚举允许 status
+  assert.equal(SidebarSortModeSchema.safeParse("invalid_mode").success, false); // 提交枚举拒绝非法值
+  assert.equal(SidebarSortSettingsSchema.parse({ sidebarSortMode: "corrupted" }).sidebarSortMode, "status"); // 读恢复将损坏值转为 status
+
+  // 2. 真实 Native 回滚边界（路径 A 可无损切回旧合法值；路径 B 旧版 4 档 Schema 读 status 会进入 invalid）
+  const LegacySidebarSortSettingsSchema = z.object({ // 模拟回滚后的旧版 4 档 Schema
+    sidebarSortMode: z.enum(["default", "recent_activity", "newest", "name"]).default("default"), // 旧版仅支持 4 档
+  }); // 结束旧 Schema 构造
+  assert.equal(LegacySidebarSortSettingsSchema.safeParse({ sidebarSortMode: "recent_activity" }).success, true); // 路径 A：事前切回旧合法值保持 ready
+  assert.equal(LegacySidebarSortSettingsSchema.safeParse({ sidebarSortMode: "status" }).success, false); // 路径 B：未事前切回则旧端读 status 报 invalid
+
+  // 3. 共享可变 SettingsState 桩驱动双消费入口与错误恢复
+  let sharedMode: SidebarSortMode = "status"; // 模拟宿主持久化存储的当前排序值
+  let sharedRevision = "rev-1"; // 模拟 SDK 乐观锁版本号
+  const sectionSynced: SidebarSortMode[] = []; // 记录设置页侧同步轨迹
+  const sidebarSynced: SidebarSortMode[] = []; // 记录侧栏侧同步轨迹
+  let nextSaveResult: boolean | Error = true; // 控制模拟 save 返回值或抛错
+  let reloadCalls = 0; // 统计 reload 调用次数
+  const makeReadySnapshot = (saving = false) => ({ // 构造当前最新 SettingsState 快照
+    status: "ready" as const, // 文档处于就绪态
+    values: { sidebarSortMode: sharedMode }, // 共享同一 sidebar_sort 文档值
+    revision: sharedRevision, // 当前乐观锁版本
+    saving, // 保存中标志
+    saveError: null, // 无保存错误
+    save: async (values: { sidebarSortMode: SidebarSortMode }, revision: string) => { // 模拟 SDK 乐观锁保存
+      if (nextSaveResult instanceof Error) throw nextSaveResult; // 模拟宿主抛错路径
+      if (!nextSaveResult || revision !== sharedRevision) return false; // 模拟返回 false 冲突路径
+      sharedMode = values.sidebarSortMode; // 持久化新排序模式
+      sharedRevision = `rev-${Number(sharedRevision.split("-")[1] ?? 1) + 1}`; // 递增乐观锁版本号
+      return true; // 返回保存成功
+    }, // 结束 save 桩
+    reset: async () => true, // 补齐 SDK 接口
+    reload: async () => { // 模拟从设备存储重载
+      reloadCalls += 1; // 递增重载次数
+      sharedRevision = `rev-${Number(sharedRevision.split("-")[1] ?? 1) + 1}`; // 刷新版本供下次重试
+    }, // 结束 reload 桩
+  }); // 结束快照工厂
+
+  assert.equal(resolveNativeSortMode(null), "status"); // 未就绪时兜底回退 status
+  assert.equal(resolveNativeSortMode({ status: "loading" }), "status"); // 加载中兜底回退 status
+  const initSnap = makeReadySnapshot(); // 获取初始就绪快照
+  assert.equal(resolveNativeSortMode(initSnap), "status"); // 就绪态读取文档值
+  syncNativeSortSettings(initSnap, (m) => sectionSynced.push(m)); // 驱动入口 1（设置页）
+  syncNativeSortSettings(initSnap, (m) => sidebarSynced.push(m)); // 驱动入口 2（侧栏）
+  assert.deepEqual(sectionSynced, ["status"]); // 设置页收到 status
+  assert.deepEqual(sidebarSynced, ["status"]); // 侧栏收到 status
+
+  const busyLog: boolean[] = []; // 记录交互锁状态变化
+  let errorCount = 0; // 记录错误回调触发次数
+  const lifecycle = { // 构造提交控制器生命周期句柄
+    isMountedRef: { current: true }, // 页面已挂载
+    inFlightRef: { current: false }, // 初始空闲
+    onBusyChange: (b: boolean) => busyLog.push(b), // 记录 busy 变化
+    onSaveError: () => { errorCount += 1; }, // 记录错误提示
+  }; // 结束生命周期桩
+
+  // 同值提交短路
+  await submitSidebarSort(initSnap, "status", lifecycle); // 同值提交 status
+  assert.deepEqual(busyLog, []); // 不应触发保存
+
+  // 异值提交递增 revision 并同步双入口
+  await submitSidebarSort(initSnap, "recent_activity", lifecycle); // 提交新排序值
+  assert.equal(sharedMode, "recent_activity"); // 共享文档更新为 recent_activity
+  assert.equal(sharedRevision, "rev-2"); // revision 递增至 rev-2
+  const updatedSnap = makeReadySnapshot(); // 构造更新后快照
+  syncNativeSortSettings(updatedSnap, (m) => sectionSynced.push(m)); // 同步设置页
+  syncNativeSortSettings(updatedSnap, (m) => sidebarSynced.push(m)); // 同步侧栏
+  assert.deepEqual(sectionSynced, ["status", "recent_activity"]); // 双入口一致更新
+  assert.deepEqual(sidebarSynced, ["status", "recent_activity"]); // 双入口一致更新
+
+  // save 返回 false 与抛错均走错误恢复并解锁 busy/inFlightRef
+  nextSaveResult = false; // 注入 false 冲突
+  await submitSidebarSort(updatedSnap, "name", lifecycle); // 尝试切换为 name
+  assert.equal(errorCount, 1); // 触发错误提示
+  assert.equal(reloadCalls, 1); // 触发 reload 刷新 revision
+  assert.equal(lifecycle.inFlightRef.current, false); // 解锁 inFlightRef
+  assert.equal(busyLog[busyLog.length - 1], false); // 解锁 busy
+
+  nextSaveResult = new Error("disk error"); // 注入异常拒绝
+  await submitSidebarSort(makeReadySnapshot(), "newest", lifecycle); // 尝试切换为 newest
+  assert.equal(errorCount, 2); // 再次触发错误提示
+  assert.equal(reloadCalls, 2); // 再次触发 reload
+  assert.equal(lifecycle.inFlightRef.current, false); // 解锁 inFlightRef
+  assert.equal(busyLog[busyLog.length - 1], false); // 解锁 busy
+
+  // 4. 联合反例：11 字段 UiDeviceSettingsSchema 不含 sidebarSortMode
+  assert.equal(Object.keys(UiDeviceSettingsSchema.parse({})).length, 11); // 严格维持 11 字段
+}); // 结束 TC-SSF001-01 & 03 单测

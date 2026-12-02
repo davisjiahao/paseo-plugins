@@ -1,8 +1,16 @@
 import type { MultiRepoMeta, RepoBinding } from "../../shared/schema";
 // 复用路径末级提取纯函数，供无 git 仓库归属的工作区回退显示工作区目录名（basename of cwd）
 import { basenameOfPath } from "../wizard/repo-utils";
+import { // 改动原因：引入零 RN 状态权重与归桶纯函数（DEC-SSF001-02）；业务背景：统一排序与折叠的状态判定并消除与 atrium-primitives 重复；影响范围：sidebar-model.ts
+  type Bucket,
+  agentBucket,
+  computeAgentTreeUrgentBucket,
+  getBucketRank,
+  mostUrgent,
+  workspaceBucket,
+} from "./sidebar-status";
 
-export type SidebarSortMode = "default" | "recent_activity" | "newest" | "name";
+export type SidebarSortMode = "status" | "default" | "recent_activity" | "newest" | "name"; // 改动原因：扩充 status 为五档侧栏排序枚举；业务背景：SSF-001 按状态排序（纯函数省参仍保 default）；影响范围：sidebar-model.ts、ui-store.ts、sidebar-sort-submit.ts
 
 /**
  * 侧边栏工作区最小视图快照结构（兼容 `PluginWorkspaceSnapshot` 与单测 mock）。
@@ -134,6 +142,8 @@ export interface AgentTreeNode<A extends AgentLike = AgentLike> {
   readonly delegatedRepoDescendantCount?: number; // 聚合区祖先感知已归位子仓后代总数，影响副文案展示
   /** MSG-001：被唯一归位至各子仓下且处于活跃运行态的后代子会话数。 */
   readonly delegatedRepoRunningCount?: number; // 聚合区祖先感知已归位子仓运行态数量，影响副文案与运行态配色
+  /** SSF-001：自底向上（含跨仓归位后代）聚合的有效最高紧急度状态桶，驱动按状态排序与未活跃折叠判定。 */
+  readonly effectiveBucket?: Bucket; // 改动原因：在节点上附着跨仓/深树预计算有效状态桶；业务背景：消除 UI 重复计算与跨仓灰点误折（CONTRACT-SSF001-03）；影响范围：buildAgentForest、partitionMultiRepoAgents、MultiRepoSidebar
 }
 
 /**
@@ -365,48 +375,81 @@ function resolveAgentDisplayTitle(agent: AgentLike): string {
   return agent.title?.trim() || agent.provider;
 }
 
-function sortAgentsAtSiblingLevel<A extends AgentLike>(
-  list: readonly A[],
-  sortMode: SidebarSortMode,
-): A[] {
-  if (sortMode === "default" || list.length <= 1) {
-    return [...list];
-  }
-  return sortWithOriginalOrder(list, (a, b) => {
-    if (sortMode === "newest") {
+/**
+ * SSF-001：读取会话树节点的有效状态桶（优先采用构树/跨仓全链预计算结果，缺失时兜底实时汇聚全部子孙节点）。
+ */
+export function resolveAgentNodeEffectiveBucket<A extends AgentLike>( // 改动原因：统一提供排序与折叠共用的节点有效态解析入口；业务背景：CONTRACT-SSF001-03；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+  node: AgentTreeNode<A>, // 目标会话树节点
+): Bucket { // 返回该节点及其全量后代的最高紧急度状态桶
+  if (node.effectiveBucket !== undefined) { // 优先复用跨仓分桶前或构树期预计算好的有效状态
+    return node.effectiveBucket; // O(1) 返回预计算状态桶
+  } // 结束预计算命中分支
+  return mostUrgent(agentBucket(node.agent), computeAgentTreeUrgentBucket(node.children, true)); // 未预计算时沿当前子树汇总含 running 在内的最高紧急度
+} // 结束 resolveAgentNodeEffectiveBucket
+
+/**
+ * SSF-001：判断给定会话树节点或其任意后代是否命中目标 Host-qualified Agent key。
+ */
+export function nodeContainsAgentKey<A extends AgentLike>( // 改动原因：供未活跃折叠选中豁免判定（isExempt）与深层展开复用；业务背景：CONTRACT-SSF001-04；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+  node: AgentTreeNode<A>, // 待检索的根/分支节点
+  agentKey: string | null, // 目标选中会话 Host-scoped key
+): boolean { // 命中自身或任意后代返回 true
+  if (!agentKey) return false; // 未选中任何会话时直接短路
+  if (node.key === agentKey) return true; // 当前节点即目标选中会话
+  return node.children.some((child) => nodeContainsAgentKey(child, agentKey)); // 递归检查所有后代子会话
+} // 结束 nodeContainsAgentKey
+
+function sortAgentNodesAtSiblingLevel<A extends AgentLike>( // 改动原因：改对已构建完成的同级 AgentTreeNode 排序，采用 Schwartzian 投影消除深链重复递归算桶（P1-04）；业务背景：CONTRACT-SSF001-03；影响范围：buildAgentForestInternal
+  nodes: readonly AgentTreeNode<A>[], // 同级已构子节点数组
+  sortMode: SidebarSortMode, // 排序模式
+): AgentTreeNode<A>[] { // 返回排序后的同级节点数组
+  if (sortMode === "default" || nodes.length <= 1) { // 默认顺序或单节点直接浅拷贝保序
+    return [...nodes]; // 保持原插入顺序
+  } // 结束早退判断
+  if (sortMode === "status") { // 按状态优先级升序，同状态按最近活跃时间戳倒序
+    const projected = nodes.map((node, index) => ({ // 预先投影排序键避免比较器内重复算桶或解析时间（O(N)）
+      node, // 保留节点引用
+      rank: getBucketRank(resolveAgentNodeEffectiveBucket(node)), // 五档状态权重（0..4）
+      activityMs: resolveAgentActivityMs(node.agent), // 最近活跃时间（非法回退 createdAt，双缺失为 null）
+      index, // 原数组下标作稳定平局保序键
+    })); // 结束 status 投影
+    projected.sort((a, b) => { // 执行单遍 O(N log N) 比较
+      if (a.rank !== b.rank) return a.rank - b.rank; // 第一关键字：待审批 < 报错 < 运行中 < 待查看 < 空闲
+      return compareOptionalDesc(a.activityMs, b.activityMs, a.index, b.index); // 第二关键字：同状态按时间倒序，缺失置尾
+    }); // 结束排序
+    return projected.map((item) => item.node); // 解包已排序节点
+  } // 结束 status 排序分支
+  return sortWithOriginalOrder(nodes, (a, b) => { // 其余 3 档按既有比较器对节点 agent 字段排序
+    if (sortMode === "newest") { // 按创建时间倒序
       return compareOptionalDesc(
-        resolveAgentCreatedMs(a.item),
-        resolveAgentCreatedMs(b.item),
+        resolveAgentCreatedMs(a.item.agent),
+        resolveAgentCreatedMs(b.item.agent),
         a.index,
         b.index,
       );
     }
-    if (sortMode === "recent_activity") {
+    if (sortMode === "recent_activity") { // 按最近活跃时间倒序
       return compareOptionalDesc(
-        resolveAgentActivityMs(a.item),
-        resolveAgentActivityMs(b.item),
+        resolveAgentActivityMs(a.item.agent),
+        resolveAgentActivityMs(b.item.agent),
         a.index,
         b.index,
       );
     }
-    return compareNamesAsc(
-      resolveAgentDisplayTitle(a.item),
-      resolveAgentDisplayTitle(b.item),
+    return compareNamesAsc( // 按展示名称自然升序
+      resolveAgentDisplayTitle(a.item.agent),
+      resolveAgentDisplayTitle(b.item.agent),
       a.index,
       b.index,
     );
   });
-}
+} // 结束 sortAgentNodesAtSiblingLevel
 
-/**
- * 按 `parentAgent`（兼容跨层嵌套）构建父子会话树，统计每个父节点的总后代子会话数与运行中子会话数。
- * 遇到缺失父节点或循环引用时自动断环提升为根节点，防止死循环或丢失会话。
- * S6: 内部 Map 键与 `node.key` 全部使用 `toHostScopedKey(agent.hostId, agent.id)`，隔离不同 Host 的同裸 ID。
- */
-export function buildAgentForest<A extends AgentLike>(
-  agents: readonly A[],
-  sortMode: SidebarSortMode = "default",
-): AgentTreeNode<A>[] {
+function buildAgentForestInternal<A extends AgentLike>( // 改动原因：先自底向上构树计算 effectiveBucket，再对每层已构节点排序；业务背景：CONTRACT-SSF001-03 支持跨仓预计算桶回填与 O(N log N) 构树；影响范围：buildAgentForest 与 partitionMultiRepoAgents
+  agents: readonly A[], // 待构树的同桶会话列表
+  sortMode: SidebarSortMode = "default", // 排序模式，省参严格维持 default
+  precomputedEffectiveBuckets?: ReadonlyMap<AgentScopedKey, Bucket>, // 可选跨仓全链预计算有效状态桶映射
+): AgentTreeNode<A>[] { // 返回各层已排序的会话森林
   // 复用无环父边映射，确保与多仓分区算法使用完全一致的同 Host 父链断环语义
   const parentOf = buildAcyclicParentMap(agents);
 
@@ -431,6 +474,7 @@ export function buildAgentForest<A extends AgentLike>(
   const visiting = new Set<AgentScopedKey>();
   const buildNode = (agent: A): AgentTreeNode<A> => {
     const selfKey = toHostScopedKey(agent.hostId, agent.id);
+    const precomputed = precomputedEffectiveBuckets?.get(selfKey); // 读取跨仓全链预计算有效状态桶
     if (visiting.has(selfKey)) {
       return {
         key: selfKey,
@@ -438,20 +482,25 @@ export function buildAgentForest<A extends AgentLike>(
         children: [],
         descendantCount: 0,
         runningDescendantCount: 0,
+        effectiveBucket: precomputed ?? agentBucket(agent), // 断环叶节点附着有效状态桶
       };
     }
     visiting.add(selfKey);
-    const directChildren = sortAgentsAtSiblingLevel(childrenMap.get(selfKey) ?? [], sortMode);
-    const childNodes = directChildren.map(buildNode);
+    const rawChildNodes = (childrenMap.get(selfKey) ?? []).map(buildNode); // 先自底向上递归构建全部子树并算出子级 effectiveBucket
     visiting.delete(selfKey);
+    const childNodes = sortAgentNodesAtSiblingLevel(rawChildNodes, sortMode); // 再按预计算后的 effectiveBucket 与时间排序同级子节点
 
     let descendantCount = 0;
     let runningDescendantCount = 0;
+    const childBuckets: Bucket[] = []; // 汇总当前节点所有直接子节点有效状态桶
     for (const child of childNodes) {
       descendantCount += 1 + child.descendantCount;
       runningDescendantCount +=
         (isAgentActiveStatus(child.agent.status) ? 1 : 0) + child.runningDescendantCount;
+      childBuckets.push(child.effectiveBucket ?? agentBucket(child.agent)); // 收集子节点自底向上的有效态
     }
+    const localEffectiveBucket = mostUrgent(agentBucket(agent), ...childBuckets); // 合并当前节点自身与本地子树最高紧急度
+    const effectiveBucket = precomputed ? mostUrgent(precomputed, localEffectiveBucket) : localEffectiveBucket; // 优先并入跨仓全链预计算结果
 
     return {
       key: selfKey,
@@ -459,10 +508,23 @@ export function buildAgentForest<A extends AgentLike>(
       children: childNodes,
       descendantCount,
       runningDescendantCount,
+      effectiveBucket, // 回填有效状态桶供上层排序与未活跃折叠判定复用
     };
   };
 
-  return sortAgentsAtSiblingLevel(roots, sortMode).map(buildNode);
+  return sortAgentNodesAtSiblingLevel(roots.map(buildNode), sortMode); // 先构建完整根森林，再按有效态与时间排序根级同级节点
+}
+
+/**
+ * 按 `parentAgent`（兼容跨层嵌套）构建父子会话树，统计每个父节点的总后代子会话数与运行中子会话数。
+ * 遇到缺失父节点或循环引用时自动断环提升为根节点，防止死循环或丢失会话。
+ * S6: 内部 Map 键与 `node.key` 全部使用 `toHostScopedKey(agent.hostId, agent.id)`，隔离不同 Host 的同裸 ID。
+ */
+export function buildAgentForest<A extends AgentLike>(
+  agents: readonly A[],
+  sortMode: SidebarSortMode = "default", // 改动原因：保持纯函数省参默认 default 保护既有调用方（DEC-SSF001-03）；业务背景：SSF-001；影响范围：buildAgentForest
+): AgentTreeNode<A>[] {
+  return buildAgentForestInternal(agents, sortMode); // 委托内部自底向上构树实现
 }
 
 /**
@@ -733,6 +795,38 @@ export function partitionMultiRepoAgents<A extends AgentLike>( // 多仓工作�
   const validAliases = new Set(repos.map((r) => r.alias).filter((alias) => alias.length > 0)); // 构造当前有效子仓 alias 集合
   const parentOf = buildAcyclicParentMap(agents); // 复用同 Host 无环父边映射防环与防跨主机串扰
 
+  // SSF-001：分桶之前沿完整同 Host 无环父链一次性自底向上计算全量 effectiveBucketByAgentKey（覆盖跨仓归位后代）
+  const fullChildrenByParentKey = new Map<AgentScopedKey, AgentScopedKey[]>(); // 改动原因：记录分桶前完整父子邻接关系；业务背景：让聚合区父节点继承跨仓归位后代的 running/needs_input/failed/attention；影响范围：partitionMultiRepoAgents
+  const fullAgentByKey = new Map<AgentScopedKey, A>(); // 主机作用域键 -> 会话快照索引
+  for (const agent of agents) { // 建立全量无环邻接表
+    const selfKey = toHostScopedKey(agent.hostId, agent.id); // 生成同 Host 唯一键
+    fullAgentByKey.set(selfKey, agent); // 登记会话快照
+    const parentKey = parentOf.get(selfKey); // 读取已断环的合法父键
+    if (parentKey) { // 挂入父节点邻接列表
+      const list = fullChildrenByParentKey.get(parentKey); // 查询既有列表
+      if (list) list.push(selfKey); // 追加子键
+      else fullChildrenByParentKey.set(parentKey, [selfKey]); // 初始化子键列表
+    } // 结束父邻接登记
+  } // 结束全量邻接表构建
+  const effectiveBucketByAgentKey = new Map<AgentScopedKey, Bucket>(); // 记忆化全链有效状态桶映射
+  const visitingBucket = new Set<AgentScopedKey>(); // 递归防环守卫集合
+  const computeEffectiveBucket = (key: AgentScopedKey): Bucket => { // 自底向上记忆化计算完整父链有效状态桶
+    const cached = effectiveBucketByAgentKey.get(key); // 优先命中记忆化结果（每节点至多访问一次）
+    if (cached !== undefined) return cached; // 返回已缓存状态桶
+    const agent = fullAgentByKey.get(key); // 读取节点快照
+    if (!agent) return "done"; // 异常缺失键兜底 done
+    if (visitingBucket.has(key)) return agentBucket(agent); // 防御性成环回退自身状态
+    visitingBucket.add(key); // 标记进入访问栈
+    const childBuckets = (fullChildrenByParentKey.get(key) ?? []).map(computeEffectiveBucket); // 递归收集全量后代（含将跨仓归位的后代）状态
+    visitingBucket.delete(key); // 离开访问栈
+    const resolved = mostUrgent(agentBucket(agent), ...childBuckets); // 合并自身与全部跨仓后代的最高紧急度
+    effectiveBucketByAgentKey.set(key, resolved); // 缓存最终有效状态桶
+    return resolved; // 返回给上层祖先继续汇总
+  }; // 结束 computeEffectiveBucket
+  for (const key of fullAgentByKey.keys()) { // 遍历全量节点完成预计算
+    computeEffectiveBucket(key); // 填充 effectiveBucketByAgentKey
+  } // 结束跨仓全链 effectiveBucket 预计算
+
   const directAliasByKey = new Map<AgentScopedKey, string | null>(); // 记录每个会话自身的直接归属结果
   const ambiguousTitleByKey = new Map<AgentScopedKey, boolean>(); // 记录无显式归属且命中双仓标题歧义的会话
 
@@ -832,14 +926,14 @@ export function partitionMultiRepoAgents<A extends AgentLike>( // 多仓工作�
       return { ...node, children }; // 无归位后代保持可选字段缺省
     }); // 结束 attachDelegatedCounts
 
-  const rawUnassignedForest = buildAgentForest(unassignedAgents, sortMode); // 构建聚合区父子森林
+  const rawUnassignedForest = buildAgentForestInternal(unassignedAgents, sortMode, effectiveBucketByAgentKey); // 改动原因：传入分桶前全链有效态构建聚合区父子森林；业务背景：让含跨仓活跃后代的灰点父节点在 status 排序置前且永不折叠；影响范围：partitionMultiRepoAgents
   const unassignedForest = attachDelegatedCounts(rawUnassignedForest); // 回填聚合区祖先归位计数
   const repoGroups: MultiRepoSessionGroup<A>[] = repos.map((repo) => { // 严格按 meta.repos 顺序构建每仓独立森林
     const bucket = agentsByAlias.get(repo.alias) ?? []; // 读取对应子仓桶
     return {
       repo, // 保留完整 RepoBinding 供 UI 渲染子仓行与操作菜单
       agents: bucket, // 该子仓归位会话扁平列表
-      agentForest: buildAgentForest(bucket, sortMode), // 该子仓内部独立父子会话树
+      agentForest: buildAgentForestInternal(bucket, sortMode, effectiveBucketByAgentKey), // 改动原因：子仓森林同样附着全链有效态并按同级有效态排序；业务背景：CONTRACT-SSF001-03；影响范围：partitionMultiRepoAgents
     };
   }); // 结束每仓分组构建
 
@@ -856,14 +950,16 @@ export function partitionMultiRepoAgents<A extends AgentLike>( // 多仓工作�
  * 业务背景：清空搜索时立即返回空集，组件自动恢复用户持久化折叠态（TC-MSG001-05/18）。
  * 影响范围：`MultiRepoSidebar.tsx` 多仓搜索渲染与 `sidebar-model.test.ts`。
  */
-export function collectSearchExpandedKeys<A extends AgentLike>({ // 计算多仓搜索命中需要临时展开的子仓与父会话集合
+export function collectSearchExpandedKeys<A extends AgentLike>({ // 计算搜索命中需要临时展开的子仓与父会话集合（同时支持多仓与单仓父会话树）
   searchQuery,
-  unassignedAgentForest,
-  repoSessionGroups,
+  agentForest = [], // 改动原因：新增可选单仓会话森林入参以展开命中的单仓父会话树；业务背景：CONTRACT-SSF001-04（TC-SSF001-08）；影响范围：collectSearchExpandedKeys 与 MultiRepoSidebar
+  unassignedAgentForest = [], // 改动原因：设为可选默认空数组兼容纯单仓调用；业务背景：SSF-001；影响范围：collectSearchExpandedKeys
+  repoSessionGroups = [], // 改动原因：设为可选默认空数组兼容纯单仓调用；业务背景：SSF-001；影响范围：collectSearchExpandedKeys
 }: {
   readonly searchQuery: string; // 当前侧边栏搜索关键词
-  readonly unassignedAgentForest: readonly AgentTreeNode<A>[]; // 多仓聚合区会话森林
-  readonly repoSessionGroups: readonly MultiRepoSessionGroup<A>[]; // 各子仓归位会话分组
+  readonly agentForest?: readonly AgentTreeNode<A>[]; // 可选单仓工作区会话森林
+  readonly unassignedAgentForest?: readonly AgentTreeNode<A>[]; // 多仓聚合区会话森林
+  readonly repoSessionGroups?: readonly MultiRepoSessionGroup<A>[]; // 各子仓归位会话分组
 }): SearchTempExpansionResult { // 返回需要渲染期临时展开的 repoIds 与 parentAgentKeys
   const repoIds = new Set<string>(); // 收集命中子仓或含命中会话的子仓 ID
   const parentAgentKeys = new Set<string>(); // 收集含命中后代的祖先父会话 Host-scoped key
@@ -887,7 +983,12 @@ export function collectSearchExpandedKeys<A extends AgentLike>({ // 计算多仓
     return anyMatched; // 返回子树命中布尔值
   }; // 结束 walkTree
 
-  walkTree(unassignedAgentForest); // 扫描聚合区森林，收集需临时展开的聚合区祖先父节点
+  if (agentForest.length > 0) { // 改动原因：扫描单仓会话森林收集需临时展开的单仓祖先父节点；业务背景：SSF-001 单仓父会话搜索展开；影响范围：collectSearchExpandedKeys
+    walkTree(agentForest); // 写入命中的单仓祖先父会话键
+  } // 结束单仓森林扫描
+  if (unassignedAgentForest.length > 0) { // 扫描聚合区森林，收集需临时展开的聚合区祖先父节点
+    walkTree(unassignedAgentForest);
+  }
 
   for (const group of repoSessionGroups) { // 逐子仓检查子仓自身字段与子仓内部会话树
     const repoSelfMatched = matchesSearchFilter(searchQuery, [group.repo.alias, group.repo.branch]); // 按子仓名或分支命中
@@ -1469,12 +1570,48 @@ function resolveWorkspaceEntryDisplayTitle<W extends WorkspaceLike, A extends Ag
   return entry.workspace.title?.trim() || soleRootTitle || entry.workspace.name;
 }
 
+/**
+ * SSF-001：计算单个可见工作区条目的有效紧急度状态桶（覆盖工作区指示灯与全量会话，含多仓聚合与子仓会话）。
+ */
+export function resolveWorkspaceEntryEffectiveBucket< // 改动原因：导出工作区有效态纯函数供按状态排序与项目组未活跃工作区折叠复用；业务背景：CONTRACT-SSF001-03/04；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+  W extends WorkspaceLike,
+  A extends AgentLike,
+>(entry: UnifiedWorkspaceEntry<W, A>): Bucket {
+  return mostUrgent(
+    workspaceBucket(entry.workspace.indicator), // 工作区自身聚合状态指示灯
+    ...entry.agents.map((agent) => agentBucket(agent)), // 工作区内全量会话状态（含聚合区与所有子仓归位会话）
+  ); // 返回最高紧急度状态桶
+} // 结束 resolveWorkspaceEntryEffectiveBucket
+
+/**
+ * SSF-001：计算单仓项目分组条目的有效紧急度状态桶（取组内所有可见工作区的最高紧急度）。
+ */
+export function resolveProjectGroupEffectiveBucket< // 改动原因：导出项目组有效态纯函数供统一列表按状态排序复用；业务背景：CONTRACT-SSF001-03；影响范围：sidebar-model.ts
+  W extends WorkspaceLike,
+  A extends AgentLike,
+>(group: UnifiedProjectGroupItem<W, A>): Bucket {
+  return mostUrgent(...group.entries.map(resolveWorkspaceEntryEffectiveBucket)); // 汇总项目下全部工作区的最高紧急度
+} // 结束 resolveProjectGroupEffectiveBucket
+
 function sortWorkspaceEntries<W extends WorkspaceLike, A extends AgentLike>(
   entries: readonly UnifiedWorkspaceEntry<W, A>[],
   sortMode: SidebarSortMode,
 ): UnifiedWorkspaceEntry<W, A>[] {
   if (sortMode === "default" || entries.length <= 1) {
     return [...entries];
+  }
+  if (sortMode === "status") { // 改动原因：新增按状态排序分支，采用预投影避免比较器重复算桶（O(N log N)）；业务背景：SSF-001；影响范围：sortWorkspaceEntries
+    const projected = entries.map((entry, index) => ({ // 投影状态权重、活跃时间与原索引
+      entry,
+      rank: getBucketRank(resolveWorkspaceEntryEffectiveBucket(entry)), // 工作区有效态权重（0..4）
+      activityMs: resolveWorkspaceEntryActivityMs(entry), // 最近活跃时间戳
+      index, // 保序下标
+    }));
+    projected.sort((a, b) => { // 先状态权重升序，同状态按时间倒序
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return compareOptionalDesc(a.activityMs, b.activityMs, a.index, b.index);
+    });
+    return projected.map((item) => item.entry); // 解包返回有序工作区数组
   }
   return sortWithOriginalOrder(entries, (a, b) => {
     if (sortMode === "newest") {
@@ -1500,6 +1637,15 @@ function sortWorkspaceEntries<W extends WorkspaceLike, A extends AgentLike>(
       b.index,
     );
   });
+}
+
+function resolveUnifiedItemEffectiveBucket<W extends WorkspaceLike, A extends AgentLike>( // 改动原因：统一单仓项目组与多仓工作区的有效状态桶投影；业务背景：SSF-001；影响范围：sortUnifiedSidebarItems
+  item: UnifiedSidebarItem<W, A>,
+): Bucket {
+  if (item.kind === "project-group") {
+    return resolveProjectGroupEffectiveBucket(item); // 单仓项目组取组内工作区最高紧急度
+  }
+  return resolveWorkspaceEntryEffectiveBucket(item.entry); // 多仓工作区取工作区及其全量会话最高紧急度
 }
 
 function resolveUnifiedItemCreatedMs<W extends WorkspaceLike, A extends AgentLike>(
@@ -1536,6 +1682,19 @@ function sortUnifiedSidebarItems<W extends WorkspaceLike, A extends AgentLike>(
   if (sortMode === "default" || items.length <= 1) {
     return [...items];
   }
+  if (sortMode === "status") { // 改动原因：顶层统一列表按状态权重升序、同状态按最近活跃时间倒序（O(N log N)）；业务背景：SSF-001；影响范围：sortUnifiedSidebarItems
+    const projected = items.map((item, index) => ({ // 投影顶层项状态权重与活跃时间
+      item,
+      rank: getBucketRank(resolveUnifiedItemEffectiveBucket(item)), // 顶层项有效态权重（0..4）
+      activityMs: resolveUnifiedItemActivityMs(item), // 最近活跃时间
+      index, // 保序下标
+    }));
+    projected.sort((a, b) => { // 先比状态权重，再比活跃时间倒序
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return compareOptionalDesc(a.activityMs, b.activityMs, a.index, b.index);
+    });
+    return projected.map((entry) => entry.item); // 解包返回有序顶层列表
+  }
   return sortWithOriginalOrder(items, (a, b) => {
     if (sortMode === "newest") {
       return compareOptionalDesc(
@@ -1561,6 +1720,139 @@ function sortUnifiedSidebarItems<W extends WorkspaceLike, A extends AgentLike>(
     );
   });
 }
+
+/** SSF-001：未活跃折叠分区纯函数入参契约（CONTRACT-SSF001-04）。 */
+export interface PartitionInactiveInput<T> { // 改动原因：定义未活跃折叠统一分区入参；业务背景：4 处作用域共享同一分区与计数口径；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+  readonly items: readonly T[]; // 已排好序的同级条目列表
+  readonly isInactive: (item: T) => boolean; // 未活跃判定（done === true）
+  readonly isExempt: (item: T) => boolean; // 选中豁免判定（搜索态与非搜索态必须一致）
+  readonly expanded: boolean; // 是否处于展开态（手动展开或搜索临时展开）
+}
+
+/** SSF-001：未活跃折叠分区纯函数返回值契约（CONTRACT-SSF001-04）。 */
+export interface PartitionInactiveResult<T> { // 改动原因：显式区分 visibleItems、foldedItems、collapsibleCount 与 showFoldRow；业务背景：防止唯一选中项渲染空壳 · 0 按钮；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+  readonly visibleItems: readonly T[]; // 当前应渲染的条目（保序、无重复）
+  readonly foldedItems: readonly T[]; // 折叠态被隐藏的条目列表（展开态为空数组）
+  readonly collapsibleCount: number; // 非豁免未活跃条目数（唯一驱动文案数字与显隐）
+  readonly showFoldRow: boolean; // collapsibleCount > 0 时才渲染折叠条
+}
+
+/**
+ * SSF-001：统一分区同级列表中活跃项、选中豁免未活跃项与可折叠未活跃项（CONTRACT-SSF001-04）。
+ */
+export function partitionInactiveItems<T>({ // 改动原因：抽离零歧义未活跃折叠纯函数；业务背景：覆盖 4 处折叠作用域及搜索/非搜索一致豁免；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+  items,
+  isInactive,
+  isExempt,
+  expanded,
+}: PartitionInactiveInput<T>): PartitionInactiveResult<T> {
+  const collapsibleInactiveItems: T[] = []; // 非豁免的未活跃可折叠条目
+  const collapsedVisibleItems: T[] = []; // 折叠态下可见条目（活跃项 + 选中豁免未活跃项）
+  for (const item of items) { // 单遍遍历严格保持原数组顺序
+    if (isInactive(item) && !isExempt(item)) { // 仅非豁免的未活跃条目允许被折叠
+      collapsibleInactiveItems.push(item); // 计入可折叠列表
+    } else {
+      collapsedVisibleItems.push(item); // 活跃或选中豁免条目直接保留可见
+    }
+  }
+  const collapsibleCount = collapsibleInactiveItems.length; // 唯一计数口径
+  const showFoldRow = collapsibleCount > 0; // 唯一命中选中时 collapsibleCount=0 且不渲染折叠条
+  return {
+    visibleItems: expanded ? [...items] : collapsedVisibleItems, // 展开态按原序全量可见且零重复
+    foldedItems: expanded ? [] : collapsibleInactiveItems, // 展开态清空被隐藏列表
+    collapsibleCount, // 驱动折叠条计数文案
+    showFoldRow, // 驱动折叠条显隐
+  };
+} // 结束 partitionInactiveItems
+
+/** SSF-001：非搜索态深层选中全祖先渲染期临时展开键集合（CONTRACT-SSF001-04）。 */
+export interface ActiveSelectionExpansionResult { // 改动原因：定义单仓/多仓两条平级深链的 4 组临时展开键集合；业务背景：实现无状态切换恢复且绝不写存储；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+  readonly projectGroupKeys: ReadonlySet<string>; // 覆盖 collapsedProjectGroups[group.groupKey]
+  readonly multiWorkspaceKeys: ReadonlySet<string>; // 覆盖 collapsedMultiWorkspaces[entry.scopedKey]
+  readonly multiRepoKeys: ReadonlySet<string>; // 覆盖 collapsedMultiRepos["${wsKey}:${repo.id}"]
+  readonly parentAgentKeys: ReadonlySet<string>; // 覆盖 expandedParentAgents[node.key]
+}
+
+/**
+ * SSF-001：无状态计算当前选中工作区/会话所需的渲染期临时祖先展开键集合（CONTRACT-SSF001-04）。
+ * 支持单仓与多仓两条平级深链；切至兄弟分支保留共享祖先并撤出独占键，切至无需临时展开目标时四集合全空。
+ */
+export function collectActiveSelectionExpandedKeys< // 改动原因：新增深层选中全祖先穿透纯函数；业务背景：确保当前选中会话无论嵌套在几层折叠内都始终可达，切走立即恢复原折叠态；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+  W extends WorkspaceLike,
+  A extends AgentLike,
+>({
+  model,
+  activeWorkspaceKey,
+  activeAgentKey,
+}: {
+  readonly model: UnifiedSidebarModel<W, A>; // 当前构建完成的统一侧栏视图模型
+  readonly activeWorkspaceKey: string | null; // 当前选中的 Host-scoped 工作区键
+  readonly activeAgentKey: string | null; // 当前选中的 Host-scoped 会话键
+}): ActiveSelectionExpansionResult {
+  const projectGroupKeys = new Set<string>(); // 待临时展开的单仓项目分组键集合
+  const multiWorkspaceKeys = new Set<string>(); // 待临时展开的多仓工作区键集合
+  const multiRepoKeys = new Set<string>(); // 待临时展开的多仓子仓键集合
+  const parentAgentKeys = new Set<string>(); // 待临时展开的祖先父会话键集合
+
+  if (!activeWorkspaceKey && !activeAgentKey) { // 无任何选中目标时直接返回四组全空集合
+    return { projectGroupKeys, multiWorkspaceKeys, multiRepoKeys, parentAgentKeys };
+  }
+
+  const collectAncestorParentKeys = ( // 沿树收集命中目标会话的全部祖先父节点键（不强行展开目标自身子树）
+    nodes: readonly AgentTreeNode<A>[], // 当前树层节点列表
+    targetKey: string, // 目标选中会话键
+  ): boolean => { // 命中目标或其后代返回 true
+    for (const node of nodes) {
+      if (node.key === targetKey) { // 命中目标会话自身，不把自身加入 parentAgentKeys
+        return true;
+      }
+      if (collectAncestorParentKeys(node.children, targetKey)) { // 后代命中时把当前祖先父节点写入展开集合
+        if (node.children.length > 0) {
+          parentAgentKeys.add(node.key); // 登记需临时展开的祖先父会话键
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const item of model.unifiedItems) { // 仅扫描统一工作区列表两条平级深链（自由对话/Bots 等置顶项不进入四集合）
+    if (item.kind === "project-group") { // 单仓项目分组深链：projectGroup -> entry -> parentAgents -> activeAgent
+      let groupMatched = false;
+      for (const entry of item.entries) {
+        const agentMatched =
+          activeAgentKey !== null && collectAncestorParentKeys(entry.agentForest, activeAgentKey); // 先遍历整棵树收集全部祖先父节点（不短路）
+        const wsMatched = activeWorkspaceKey !== null && entry.scopedKey === activeWorkspaceKey; // 检查工作区本身是否被选中
+        if (agentMatched || wsMatched) {
+          groupMatched = true; // 命中任一子工作区即需临时展开所属项目分组头
+        }
+      }
+      if (groupMatched) {
+        projectGroupKeys.add(item.groupKey); // 加入待展开项目分组键
+      }
+      continue;
+    }
+
+    const entry = item.entry; // 多仓聚合工作区深链：multiWorkspace -> [multiRepo] -> parentAgents -> activeAgent
+    const wsMatched = activeWorkspaceKey !== null && entry.scopedKey === activeWorkspaceKey; // 检查多仓工作区是否命中
+    const unassignedMatched =
+      activeAgentKey !== null && collectAncestorParentKeys(entry.unassignedAgentForest, activeAgentKey); // 检查聚合区森林（不误开未命中子仓）
+    let anyRepoMatched = false;
+    for (const repoGroup of entry.repoSessionGroups) { // 逐子仓检查归位森林
+      const repoMatched =
+        activeAgentKey !== null && collectAncestorParentKeys(repoGroup.agentForest, activeAgentKey); // 收集子仓内祖先父会话键
+      if (repoMatched) {
+        anyRepoMatched = true;
+        multiRepoKeys.add(`${entry.scopedKey}:${repoGroup.repo.id}`); // 仅临时展开命中的目标子仓
+      }
+    }
+    if (wsMatched || unassignedMatched || anyRepoMatched) {
+      multiWorkspaceKeys.add(entry.scopedKey); // 命中多仓工作区或其任意分区时临时展开该多仓工作区
+    }
+  }
+
+  return { projectGroupKeys, multiWorkspaceKeys, multiRepoKeys, parentAgentKeys }; // 返回四组无状态只读展开集合
+} // 结束 collectActiveSelectionExpandedKeys
 
 /**
  * 构建统一侧边栏视图模型（合并单仓按项目分组与多仓工作区、固定置顶 `.paseo-chat` 与 `Bots`、默认隐藏单仓空工作区）。
