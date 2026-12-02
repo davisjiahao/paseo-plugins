@@ -1,0 +1,45 @@
+context-handoff/client/settings-screen.tsx
+  s_9ff5a7aa4a0f57::t_17b1ab054428d6 632-633,636-637,646-647,650-651,780-781,784-785,794-795,798-799
+context-handoff/index.server.ts
+  s_0a9563ab9eba60::t_238e896a5cac96 12-13,15,81-84,108-109,126,128-132,326-328
+context-handoff/server/handoff-engine.ts
+  s_0a9563ab9eba60::t_9003cd97a56578 42-43,100-108,113-116,160-161,173-174,177-193,615,637,658,676-937,941,952,957-958,960-966,972,1035-1087,1102-1103,1182,1186-1232,1612-1627,1630-1634,1655-1656,1664-1667,1669,1676-1710,1717,1731-1740,1754,1777-1778,1792-1801,1813-1815,1821,1826-1842,1887-1889,1899,1905-1906,1914-1935,1942,1951-1985,1991,1998,2051-2055,2058-2059,2066-2067,2084,2103-2303
+context-handoff/shared/settings.ts
+  s_9ff5a7aa4a0f57::t_263537a8df05ce 12-15,23-26
+context-handoff/tests/context-handoff.test.ts
+  s_dabaac52785ae7::t_dbc2493ee2d158 377-378,390-391,455,458-459,468,471-472,1250,1260-1261,1304,1308-1309,2668,2673-2674,2803-2804,2825-2826,2829-2830,2976,4304-4671
+context-handoff/tests/env-thresholds.test.ts
+  s_dabaac52785ae7::t_ce4c72e38f7090 479,482,485-488,492,496,498,503-506,509-510,516,519,522-525,529,540-543,558-561
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "d691826d252920f52cfd54b86032a8cc908a3ba9",
+  "prompts": {},
+  "sessions": {
+    "s_0a9563ab9eba60": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cbe1b5f2-0aa7-4098-a8f9-fdcde13de3f9",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_9ff5a7aa4a0f57": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1e0b097b-157f-437f-bc94-7c369cd2c809",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_dabaac52785ae7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "df39249b-e71e-4f93-9e0c-36b24b8951c3",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
