@@ -1,0 +1,21 @@
+paseo-multi-repo/client/sidebar/InactiveFoldRow.tsx
+  s_80e4b2e62db642::t_f52cdba83387f0 1-153
+paseo-multi-repo/tests/sidebar-sort.test.ts
+  s_80e4b2e62db642::t_ccf1e7bffe3cc2 39-42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "ba1bf32487aa9cb99b9f6bd1d98e9e1a4a25a08b",
+  "prompts": {},
+  "sessions": {
+    "s_80e4b2e62db642": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f0b10788-443c-4848-9706-cb65a3394822",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
