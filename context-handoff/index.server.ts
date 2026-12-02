@@ -9,7 +9,10 @@ import {
   ArchiveScheduler,
   handleAgentArchiveAfter,
   handleAgentTurnAfter,
+  // 引入盘中防穿仓追踪器与实时订阅挂载函数，在获取到 paseo 句柄后立即挂载 subscribe 监听；业务背景：活跃回合防穿仓保护；影响范围：index.server.ts。
+  MidTurnHandoffTracker,
   restorePendingArchives,
+  startMidTurnProtection,
   type HandoffEngineDeps,
   type PaseoServerLike,
 } from "./server/handoff-engine";
@@ -75,6 +78,10 @@ export default function contribute(
   const store = overrides?.store ?? new HandoffStateStore();
   // 维护当前插件实例的延迟归档定时器调度器，卸载时统一清理防止泄漏；影响范围：延迟归档生命周期。
   const scheduler = overrides?.scheduler ?? new ArchiveScheduler();
+  // 初始化盘中防穿仓内存追踪器，确保实时 subscribe 预警与 turn.after 承接共享状态；业务背景：盘中上下文保护；影响范围：engineDeps 与 startMidTurnProtection。
+  const midTurnTracker = new MidTurnHandoffTracker();
+  // 保存盘中订阅清理句柄，确保仅挂载一次并在插件停机时释放；影响范围：ensureRestored 与 contribute 清理函数。
+  let midTurnCleanup: (() => void) | null = null;
   let cachedSettings: ContextHandoffSettings = DEFAULT_SETTINGS;
   let restorePromise: Promise<void> | null = null;
 
@@ -98,6 +105,8 @@ export default function contribute(
   const engineDeps: HandoffEngineDeps = {
     store,
     scheduler,
+    // 注入共享盘中防穿仓追踪器；业务背景：打通 agent_update 预警与 turn.after(failed/canceled) 承接；影响范围：engineDeps。
+    midTurnTracker,
     ...(overrides?.now ? { now: overrides.now } : {}),
     ...(overrides?.logger ? { logger: overrides.logger } : {}),
     // 透传共享 effectiveEnv 与可选 thresholdEnvFile，确保插件入口、RPC 原位更新与 handleAgentTurnAfter 使用同一对象引用；业务背景：统一运行时热生效与单测注入；影响范围：engineDeps。
@@ -114,8 +123,13 @@ export default function contribute(
     },
   };
 
-  // 当首次拿到 Paseo API 上下文时从 state.json 恢复待归档任务并重新装载定时器（保证只执行一次）；影响范围：插件启动/重载恢复。
+  // 当首次拿到 Paseo API 上下文时从 state.json 恢复待归档任务、重新装载定时器并挂载盘中防穿仓订阅（保证只执行一次）；影响范围：插件启动/重载恢复与盘中保护。
   const ensureRestored = (paseo: PaseoServerLike): Promise<void> => {
+    // 首次拿到运行态 paseo 句柄时立即挂载盘中实时防穿仓订阅（缺失 subscribe 时安全降级 fail-open）；业务背景：活跃回合防穿仓；影响范围：midTurnCleanup。
+    if (!midTurnCleanup) {
+      // 启动盘中订阅并缓存清理函数；影响范围：contribute 清理函数。
+      midTurnCleanup = startMidTurnProtection(engineDeps, paseo);
+    }
     if (!restorePromise) {
       restorePromise = restorePendingArchives(engineDeps, paseo).catch((error) => {
         (overrides?.logger ?? console).warn("[context-handoff] 恢复待归档记录失败:", error);
@@ -309,6 +323,9 @@ export default function contribute(
     removeTurnAfterHook();
     removeArchiveAfterHook();
     unsubscribeSettings();
+    // 插件停机或重载时释放盘中订阅监听器，避免内存或连接泄漏；业务背景：生命周期清理；影响范围：contribute cleanup。
+    midTurnCleanup?.();
+    midTurnCleanup = null;
     scheduler.dispose();
   };
 }

@@ -9,10 +9,10 @@ export const contextHandoffSettingsSchema = z.object({
   /** 插件总开关：关闭后不再在回合结束时自动触发 Handoff 或 /compact 兜底。 */
   enabled: z.boolean().default(true),
 
-  /** 主 Agent 自动 Handoff 阈值（默认 300k tokens）。 */
-  mainHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(300_000),
-  /** 主 Agent 自动 /compact 兜底阈值（默认 350k tokens）。 */
-  mainCompactTokens: z.number().int().min(10_000).max(10_000_000).default(350_000),
+  /** 主 Agent 自动 Handoff 阈值（默认 250k tokens）；业务背景：对齐上下文阈值基线（250K/300K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
+  mainHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(250_000),
+  /** 主 Agent 自动 /compact 兜底阈值（默认 300k tokens）；业务背景：对齐上下文阈值基线（250K/300K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
+  mainCompactTokens: z.number().int().min(10_000).max(10_000_000).default(300_000),
   /** 主 Agent Handoff 目标 provider/model（空字符串表示沿用原会话）。 */
   mainHandoffProviderModel: z.string().default(""),
   /** 主 Agent Handoff 目标权限模式 ID（空字符串表示沿用原会话或目标默认值）。 */
@@ -20,10 +20,10 @@ export const contextHandoffSettingsSchema = z.object({
   /** 主 Agent Handoff 目标思考强度选项 ID（空字符串表示沿用原会话或模型默认值）。 */
   mainHandoffThinkingOptionId: z.string().default(""),
 
-  /** 子 Agent 自动 Handoff 阈值（默认 250k tokens）。 */
-  subHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(250_000),
-  /** 子 Agent 自动 /compact 兜底阈值（默认 300k tokens）。 */
-  subCompactTokens: z.number().int().min(10_000).max(10_000_000).default(300_000),
+  /** 子 Agent 自动 Handoff 阈值（默认 200k tokens）；业务背景：对齐子 Agent 上下文阈值基线（200K/250K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
+  subHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(200_000),
+  /** 子 Agent 自动 /compact 兜底阈值（默认 250k tokens）；业务背景：对齐子 Agent 上下文阈值基线（200K/250K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
+  subCompactTokens: z.number().int().min(10_000).max(10_000_000).default(250_000),
   /** 子 Agent Handoff 目标 provider/model（空字符串表示沿用原会话）。 */
   subHandoffProviderModel: z.string().default(""),
   /** 子 Agent Handoff 目标权限模式 ID（空字符串表示沿用原会话或目标默认值）。 */

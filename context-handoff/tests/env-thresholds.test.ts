@@ -476,57 +476,57 @@ describe("env-thresholds pure resolution", () => {
 
   // 验证 P1-1 成对回退不变量：单键/双键越界分组按 .env 叠加 stored → stored → DEFAULT_SETTINGS 逐级成对回退，且合法单/双键调整正常生效；业务背景：防止 /compact 抢跑在 Handoff 之前；影响范围：resolveEffectiveSettings。
   it("enforces handoff < compact per group via paired rollback while allowing valid single or paired overrides", async () => {
-    // 用例 1：仅设 MAIN_HANDOFF=400000（默认 compact=350000）触发主分组成对回退至 300000/350000，并移出冲突覆盖键；业务背景：P1-1 主会话单键越界；影响范围：主会话分组。
+    // 用例 1：仅设 MAIN_HANDOFF=350000（默认 compact=300000）触发主分组成对回退至 250000/300000，并移出冲突覆盖键；业务背景：P1-1 主会话单键越界且对齐新默认 250K/300K；影响范围：主会话分组。
     const mainSingleHigh = resolveEffectiveSettings(
       DEFAULT_SETTINGS,
-      { AGENT_CTX_MAIN_HANDOFF_TOKENS: "400000" },
+      { AGENT_CTX_MAIN_HANDOFF_TOKENS: "350000" },
       null,
     );
-    // 断言主会话阈值成对回退至合法 300k/350k；影响范围：主会话不变量。
-    assert.equal(mainSingleHigh.settings.mainHandoffTokens, 300_000);
-    // 断言主会话 compact 保持合法 350k；影响范围：主会话不变量。
-    assert.equal(mainSingleHigh.settings.mainCompactTokens, 350_000);
+    // 断言主会话阈值成对回退至合法 250k/300k；影响范围：主会话不变量。
+    assert.equal(mainSingleHigh.settings.mainHandoffTokens, 250_000);
+    // 断言主会话 compact 保持合法 300k；影响范围：主会话不变量。
+    assert.equal(mainSingleHigh.settings.mainCompactTokens, 300_000);
     // 断言冲突被回退的键不再出现在 envOverrides 中；影响范围：覆盖溯源同步。
     assert.deepEqual(mainSingleHigh.envOverrides, {});
 
-    // 用例 2：仅设 SUB_HANDOFF=320000（默认 compact=300000）仅回退子分组至 250000/300000，同组外合法的 MAIN_HANDOFF=280000 正常保留；业务背景：P1-1 子会话单键越界与分组隔离；影响范围：子会话分组。
+    // 用例 2：仅设 SUB_HANDOFF=320000（默认 compact=250000）仅回退子分组至 200000/250000，同组外合法的 MAIN_HANDOFF=280000 正常保留；业务背景：P1-1 子会话单键越界与分组隔离；影响范围：子会话分组。
     const subSingleHigh = resolveEffectiveSettings(
       DEFAULT_SETTINGS,
       {
-        // 合法的主会话单键调整（280k < 350k）应不受子分组冲突影响；影响范围：分组隔离。
+        // 合法的主会话单键调整（280k < 300k）应不受子分组冲突影响；影响范围：分组隔离。
         AGENT_CTX_MAIN_HANDOFF_TOKENS: "280000",
-        // 越界的子会话单键（320k >= 300k）应触发子分组成对回退；影响范围：子会话回退。
+        // 越界的子会话单键（320k >= 250k）应触发子分组成对回退；影响范围：子会话回退。
         AGENT_CTX_SUB_HANDOFF_TOKENS: "320000",
       },
       null,
     );
-    // 断言子会话 Handoff 回退至 250k；影响范围：子会话不变量。
-    assert.equal(subSingleHigh.settings.subHandoffTokens, 250_000);
-    // 断言子会话 compact 保持 300k；影响范围：子会话不变量。
-    assert.equal(subSingleHigh.settings.subCompactTokens, 300_000);
+    // 断言子会话 Handoff 回退至 200k；影响范围：子会话不变量。
+    assert.equal(subSingleHigh.settings.subHandoffTokens, 200_000);
+    // 断言子会话 compact 保持 250k；影响范围：子会话不变量。
+    assert.equal(subSingleHigh.settings.subCompactTokens, 250_000);
     // 断言未冲突的主会话单键调整 280k 正常生效；影响范围：合法单键调整。
     assert.equal(subSingleHigh.settings.mainHandoffTokens, 280_000);
-    // 断言主会话 compact 仍为 350k；影响范围：主会话基线。
-    assert.equal(subSingleHigh.settings.mainCompactTokens, 350_000);
+    // 断言主会话 compact 仍为 300k；影响范围：主会话基线。
+    assert.equal(subSingleHigh.settings.mainCompactTokens, 300_000);
     // 断言 envOverrides 仅保留实际生效的主会话覆盖键，剔除已回退的子会话冲突键；影响范围：envOverrides 同步裁剪。
     assert.deepEqual(subSingleHigh.envOverrides, {
       mainHandoffTokens: { envVar: "AGENT_CTX_MAIN_HANDOFF_TOKENS", source: "process.env", value: 280_000 },
     });
 
-    // 用例 3：仅设 MAIN_COMPACT=250000（低于默认 mainHandoff=300000）触发主分组成对回退；业务背景：P1-1 compact 下调越界；影响范围：主会话分组。
+    // 用例 3：仅设 MAIN_COMPACT=220000（低于默认 mainHandoff=250000）触发主分组成对回退；业务背景：P1-1 compact 下调越界；影响范围：主会话分组。
     const mainCompactTooLow = resolveEffectiveSettings(
       DEFAULT_SETTINGS,
-      { AGENT_CTX_MAIN_COMPACT_TOKENS: "250000" },
+      { AGENT_CTX_MAIN_COMPACT_TOKENS: "220000" },
       null,
     );
-    // 断言主会话 Handoff 保持合法 300k；影响范围：主会话回退。
-    assert.equal(mainCompactTooLow.settings.mainHandoffTokens, 300_000);
-    // 断言主会话 compact 回退至合法 350k；影响范围：主会话回退。
-    assert.equal(mainCompactTooLow.settings.mainCompactTokens, 350_000);
+    // 断言主会话 Handoff 保持合法 250k；影响范围：主会话回退。
+    assert.equal(mainCompactTooLow.settings.mainHandoffTokens, 250_000);
+    // 断言主会话 compact 回退至合法 300k；影响范围：主会话回退。
+    assert.equal(mainCompactTooLow.settings.mainCompactTokens, 300_000);
     // 断言冲突的 MAIN_COMPACT 键已从 envOverrides 移出；影响范围：覆盖溯源同步。
     assert.deepEqual(mainCompactTooLow.envOverrides, {});
 
-    // 用例 4：双设倒挂 MAIN_HANDOFF=400000 + MAIN_COMPACT=350000 与相等 350000/350000 均成对回退；业务背景：P1-1 严格小于校验；影响范围：主会话分组。
+    // 用例 4：双设倒挂 MAIN_HANDOFF=400000 + MAIN_COMPACT=350000 与相等 350000/350000 均成对回退至 250k/300k；业务背景：P1-1 严格小于校验；影响范围：主会话分组。
     const mainPairInverted = resolveEffectiveSettings(
       DEFAULT_SETTINGS,
       {
@@ -537,10 +537,10 @@ describe("env-thresholds pure resolution", () => {
       },
       null,
     );
-    // 断言双设倒挂回退至合法 300k/350k 且清空 envOverrides；影响范围：双设越界断言。
-    assert.equal(mainPairInverted.settings.mainHandoffTokens, 300_000);
-    // 断言 compact 回退至 350k；影响范围：双设越界断言。
-    assert.equal(mainPairInverted.settings.mainCompactTokens, 350_000);
+    // 断言双设倒挂回退至合法 250k/300k 且清空 envOverrides；影响范围：双设越界断言。
+    assert.equal(mainPairInverted.settings.mainHandoffTokens, 250_000);
+    // 断言 compact 回退至 300k；影响范围：双设越界断言。
+    assert.equal(mainPairInverted.settings.mainCompactTokens, 300_000);
     // 断言 envOverrides 清空；影响范围：覆盖溯源同步。
     assert.deepEqual(mainPairInverted.envOverrides, {});
 
@@ -555,10 +555,10 @@ describe("env-thresholds pure resolution", () => {
       },
       null,
     );
-    // 断言相等边界回退至 300k/350k；影响范围：相等边界断言。
-    assert.equal(mainPairEqual.settings.mainHandoffTokens, 300_000);
-    // 断言相等边界 compact 保持 350k；影响范围：相等边界断言。
-    assert.equal(mainPairEqual.settings.mainCompactTokens, 350_000);
+    // 断言相等边界回退至 250k/300k；影响范围：相等边界断言。
+    assert.equal(mainPairEqual.settings.mainHandoffTokens, 250_000);
+    // 断言相等边界 compact 保持 300k；影响范围：相等边界断言。
+    assert.equal(mainPairEqual.settings.mainCompactTokens, 300_000);
     // 断言相等边界不保留失效覆盖键；影响范围：envOverrides 同步裁剪。
     assert.deepEqual(mainPairEqual.envOverrides, {});
 

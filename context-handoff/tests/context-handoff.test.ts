@@ -374,7 +374,8 @@ describe("parseProviderModel", () => {
 });
 
 describe("handleAgentTurnAfter", () => {
-  it("triggers main agent handoff at 300k, prevents duplicates, and triggers /compact fallback at 350k", async () => {
+  // 同步更新用例标题与上下文用量以匹配新主会话默认阈值 250k/300k；业务背景：默认阈值对齐 250K/300K；影响范围：main-1 单测。
+  it("triggers main agent handoff at 250k, prevents duplicates, and triggers /compact fallback at 300k", async () => {
     const store = await makeTempStore();
     const snapshot: AgentSnapshotLike = {
       id: "main-1",
@@ -386,7 +387,8 @@ describe("handleAgentTurnAfter", () => {
       currentModeId: "auto",
       thinkingOptionId: "high",
       labels: { "custom.tag": "keep-me" },
-      lastUsage: { contextWindowUsedTokens: 305_000 },
+      // 对齐新主会话 250k Handoff 阈值（设 255k，低于 300k compact）；影响范围：main-1 首轮触发。
+      lastUsage: { contextWindowUsedTokens: 255_000 },
       archivedAt: null,
       activeTurn: null,
     };
@@ -450,10 +452,11 @@ describe("handleAgentTurnAfter", () => {
     const stat = await fs.stat(handoffRecord.handoffFilePath!);
     assert.equal(stat.mode & 0o777, 0o600);
 
-    // 2. 达到 320K（turn-2）-> 幂等去重，不再创建新会话，也不发 /compact
+    // 2. 达到 270K（turn-2，低于 300K /compact 阈值）-> 幂等去重，不再创建新会话，也不发 /compact；影响范围：幂等校验。
     agents["main-1"]!.snapshot = {
       ...snapshot,
-      lastUsage: { contextWindowUsedTokens: 320_000 },
+      // 使用 270k 验证已 handoff 且未达 300k 压缩线时不发 /compact；影响范围：main-1 次轮。
+      lastUsage: { contextWindowUsedTokens: 270_000 },
     };
     agents["main-1"]!.timeline.push(
       makeTurnEntry(4, "turn-2", { type: "user_message", text: "继续推进" }),
@@ -462,10 +465,11 @@ describe("handleAgentTurnAfter", () => {
     assert.equal(creations.length, 1);
     assert.equal(state.sentMessages.length, 0);
 
-    // 3. 达到 355K（turn-3）-> 不重复 Handoff，发送 /compact 作为压缩兜底
+    // 3. 达到 305K（turn-3，>= 300K /compact 阈值）-> 不重复 Handoff，发送 /compact 作为压缩兜底；影响范围：压缩兜底校验。
     agents["main-1"]!.snapshot = {
       ...snapshot,
-      lastUsage: { contextWindowUsedTokens: 355_000 },
+      // 使用 305k 触发新主会话 300k /compact 兜底；影响范围：main-1 第三轮。
+      lastUsage: { contextWindowUsedTokens: 305_000 },
     };
     agents["main-1"]!.timeline.push(
       makeTurnEntry(5, "turn-3", { type: "user_message", text: "再补一轮验证" }),
@@ -1243,7 +1247,7 @@ describe("paseo.session-role precedence and propagation", () => {
     assert.equal(resolveSessionRole({ labels: {} }, null, null), "main");
 
     const store = await makeTempStore();
-    // 2) 构造带 parentAgentId 但显式标注 paseo.session-role=" Main " 的主控交接会话：260K 不触发，305K 触发主控接力；影响范围：主控接力阈值与产物校验
+    // 2) 构造带 parentAgentId 但显式标注 paseo.session-role=" Main " 的主控交接会话：220K（>200K 子阈值但 <250K 主阈值）不触发，260K 触发主控接力；影响范围：主控接力阈值与产物校验
     const leadWithParentSnap: AgentSnapshotLike = {
       id: "lead-with-parent",
       provider: "antigravity",
@@ -1253,7 +1257,8 @@ describe("paseo.session-role precedence and propagation", () => {
       title: "[led] 跨 Agent 主控交接",
       currentModeId: "auto",
       labels: { "paseo.session-role": " Main ", "paseo.parent-agent-id": "prev-lead" },
-      lastUsage: { contextWindowUsedTokens: 260_000 },
+      // 对齐新主/子默认阈值（250k/200k），设 220k 处于两者之间验证主控不被 200k 误触发；影响范围：主控阈值隔离。
+      lastUsage: { contextWindowUsedTokens: 220_000 },
       archivedAt: null,
       activeTurn: null,
     };
@@ -1296,12 +1301,12 @@ describe("paseo.session-role precedence and propagation", () => {
     });
     const deps = { store, getSettings: () => DEFAULT_SETTINGS };
 
-    // 260K 时主控因显式 main 标签不得按 250K 子 Agent 阈值提前 Handoff；影响范围：250K 阈值隔离
+    // 220K 时主控因显式 main 标签不得按 200K 子 Agent 阈值提前 Handoff；影响范围：200K 阈值隔离
     await handleAgentTurnAfter(deps, makeHookEvent(leadWithParentSnap, "t1", { parentAgentId: "prev-lead" }), paseo);
     assert.equal(creations.length, 0);
 
-    // 升至 305K 后按主控阈值触发 Handoff，创建顶层主会话且写入 paseo.session-role="main"；影响范围：主控接力执行
-    leadWithParentState.snapshot = { ...leadWithParentSnap, lastUsage: { contextWindowUsedTokens: 305_000 } };
+    // 升至 260K 后按主控 250K 阈值触发 Handoff，创建顶层主会话且写入 paseo.session-role="main"；影响范围：主控接力执行
+    leadWithParentState.snapshot = { ...leadWithParentSnap, lastUsage: { contextWindowUsedTokens: 260_000 } };
     leadWithParentState.timeline.push(makeTurnEntry(2, "t2", { type: "user_message", text: "继续分析" }));
     await handleAgentTurnAfter(deps, makeHookEvent(leadWithParentState.snapshot, "t2", { parentAgentId: "prev-lead" }), paseo);
     assert.equal(creations.length, 1);
@@ -2660,12 +2665,13 @@ describe("subagent dev profile alignment", () => {
     return cfgPath;
   }
 
-  // 构造标准 Paseo daemon.agentProfiles 配置文本，包含 worker-agy-neon 与异构角色 profile；业务背景：复现线上真实多模型配置；影响范围：单测基准配置。
+  // 构造标准 Paseo daemon.agentProfiles 配置文本，包含 worker-dev 与异构角色 profile；业务背景：对齐 ~/.paseo/config.json 真实配置；影响范围：单测基准配置。
   const STANDARD_PROFILES_CONFIG = JSON.stringify({
     daemon: {
       agentProfiles: [
         {
-          id: "worker-agy-neon",
+          // 对齐新 DEV_WORKER_PROFILE_ID = "worker-dev"；影响范围：开发 Profile 匹配测试。
+          id: "worker-dev",
           provider: "antigravity",
           model: "gemini-4-neon",
           modeId: "full-access",
@@ -2794,8 +2800,8 @@ describe("subagent dev profile alignment", () => {
     return { creations, parentState, logs };
   }
 
-  // 场景 1：[rd] 旧模型 antigravity/gemini-4-hydrogen 且 subHandoffProviderModel="" 时自动对齐至 worker-agy-neon；影响范围：核心 bug 修复验收。
-  it("aligns [rd] subagent on legacy antigravity/gemini-4-hydrogen to worker-agy-neon when subHandoffProviderModel is empty", async () => {
+  // 场景 1：[rd] 旧模型 antigravity/gemini-4-hydrogen 且 subHandoffProviderModel="" 时自动对齐至 worker-dev；影响范围：核心 bug 修复验收。
+  it("aligns [rd] subagent on legacy antigravity/gemini-4-hydrogen to worker-dev when subHandoffProviderModel is empty", async () => {
     // 写入标准开发 Profile 配置；影响范围：场景 1 隔离配置。
     const cfgPath = await writeTempPaseoConfig(STANDARD_PROFILES_CONFIG);
     // 触发 [rd] 子 Agent 自动接力；影响范围：场景 1 执行。
@@ -2816,12 +2822,12 @@ describe("subagent dev profile alignment", () => {
     assert.equal(creations[0]!.config.thinkingOptionId, "high");
     // 校验未显式配置 subHandoffModeId 时同步对齐为 full-access；影响范围：权限模式对齐断言。
     assert.equal(creations[0]!.config.modeId, "full-access");
-    // 校验接力日志简洁记录模型对齐信息；影响范围：可观测性断言。
-    assert.ok(logs.info.some((line) => line.includes("worker-agy-neon") && line.includes("gemini-4-hydrogen") && line.includes("gemini-4-neon")));
+    // 校验接力日志简洁记录 worker-dev 模型对齐信息；影响范围：可观测性断言。
+    assert.ok(logs.info.some((line) => line.includes("worker-dev") && line.includes("gemini-4-hydrogen") && line.includes("gemini-4-neon")));
     // 校验父会话通知包含对齐后的目标模型与原因摘要；影响范围：父会话通知断言。
     assert.ok(parentState.sentMessages[0]!.text.includes("antigravity/gemini-4-neon"));
-    // 校验父会话通知说明已按 worker-agy-neon 对齐；影响范围：原因摘要断言。
-    assert.ok(parentState.sentMessages[0]!.text.includes("worker-agy-neon"));
+    // 校验父会话通知说明已按 worker-dev 对齐；影响范围：原因摘要断言。
+    assert.ok(parentState.sentMessages[0]!.text.includes("worker-dev"));
   });
 
   // 场景 2：多重前导 [Handoff] + [fe] 标签在旧模型上同样对齐，并验证 PASEO_CONFIG_PATH 环境变量覆盖与 notes 备选匹配；影响范围：多轮接力标题解析与配置覆盖验收。
@@ -2967,7 +2973,7 @@ describe("subagent dev profile alignment", () => {
       settings: explicitSettings,
       paseoConfigPath: cfgPath,
     });
-    // 校验严格使用显式配置的 codex/gpt-6.2-sol 而非 worker-agy-neon；影响范围：显式配置优先级断言。
+    // 校验严格使用显式配置的 codex/gpt-6.2-sol 而非 worker-dev；影响范围：显式配置优先级断言。
     assert.equal(creations[0]!.config.provider, "codex/gpt-6.2-sol");
     // 校验显式 thinkingOptionId=xhigh 生效；影响范围：显式思考强度断言。
     assert.equal(creations[0]!.config.thinkingOptionId, "xhigh");
@@ -4293,5 +4299,373 @@ describe("tail turn verification and skip observability", () => {
       // 断言失败时输出完整 info 日志以便排查缺失的游标异常诊断字段；业务背景：提升单测失败排障效率；影响范围：用例 ⑧b 断言。
       `expected duplicate-cursor skip log with none/entries=2/pages=2, got: ${JSON.stringify(captureLoop.logs.info)}`,
     );
+  });
+});
+
+// 新增 Batch 2b 三项改造全面单元测试：默认阈值对齐、连续接力阶梯降档、盘中防穿仓订阅与 failed/canceled 承接、子 Agent 末轮完结跳过与 6.5s 归档竞态拦截；影响范围：Batch 2b 验收。
+describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and subagent early-kill prevention", () => {
+  it("aligns DEFAULT_SETTINGS to 250k/300k (main) and 200k/250k (sub)", () => {
+    // 校验主 Agent 默认 Handoff/Compact 阈值已对齐 250k/300k；影响范围：shared/settings 默认值。
+    assert.equal(DEFAULT_SETTINGS.mainHandoffTokens, 250_000);
+    assert.equal(DEFAULT_SETTINGS.mainCompactTokens, 300_000);
+    // 校验子 Agent 默认 Handoff/Compact 阈值已对齐 200k/250k；影响范围：shared/settings 默认值。
+    assert.equal(DEFAULT_SETTINGS.subHandoffTokens, 200_000);
+    assert.equal(DEFAULT_SETTINGS.subCompactTokens, 250_000);
+  });
+
+  it("tracks context-handoff.hop and steps down thinkingOptionId (xhigh -> high -> medium) on nextHop >= 2 with capability guard & explicit priority", async () => {
+    const store = await makeTempStore();
+    // 1) 首跳主会话（无 hop/from-agent/[Handoff]）：nextHop=1 写入标签且保留 xhigh 不降档；影响范围：首跳保留。
+    const hop0Snap: AgentSnapshotLike = {
+      id: "main-hop0",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-hop",
+      title: "核心架构重构",
+      currentModeId: "full-access",
+      thinkingOptionId: "xhigh",
+      labels: {},
+      lastUsage: { contextWindowUsedTokens: 255_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    // 2) 第 2 跳（hop="1"，xhigh）：nextHop=2 阶梯降档为 high；影响范围：xhigh -> high。
+    const hop1Snap: AgentSnapshotLike = {
+      ...hop0Snap,
+      id: "main-hop1",
+      title: "[Handoff] 核心架构重构",
+      labels: { "context-handoff.hop": "1", "context-handoff.from-agent": "main-hop0" },
+      thinkingOptionId: "xhigh",
+    };
+    // 3) 第 3 跳（hop="2"，high）：nextHop=3 阶梯降档为 medium；影响范围：high -> medium。
+    const hop2Snap: AgentSnapshotLike = {
+      ...hop0Snap,
+      id: "main-hop2",
+      title: "[Handoff] 核心架构重构",
+      labels: { "context-handoff.hop": "2", "context-handoff.from-agent": "main-hop1" },
+      thinkingOptionId: "high",
+    };
+    // 4) 第 3 跳但目标模型仅支持 ["high", "xhigh"]（不支持 medium，如 codex/gpt-6.2-sol）：必须安全保留受支持的 high 而绝不传 unsupported medium；影响范围：模型能力校验。
+    const unsupportedMediumSnap: AgentSnapshotLike = {
+      id: "main-hop2-codex",
+      provider: "codex",
+      model: "gpt-6.2-sol",
+      cwd: "/repo/app",
+      workspaceId: "ws-hop",
+      title: "[Handoff] Codex 深度评审",
+      currentModeId: "auto-review",
+      thinkingOptionId: "high",
+      labels: { "context-handoff.hop": "2", "context-handoff.from-agent": "prev-codex" },
+      lastUsage: { contextWindowUsedTokens: 255_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    // 5) 显式配置 mainHandoffThinkingOptionId="xhigh" 时保持最高优先级，不被连续降档覆盖；影响范围：显式覆盖优先级。
+    const explicitSnap: AgentSnapshotLike = {
+      ...hop1Snap,
+      id: "main-hop1-explicit",
+    };
+
+    const { paseo, creations } = createMockPaseo({
+      agents: {
+        "main-hop0": { snapshot: hop0Snap, timeline: [makeTurnEntry(1, "t0", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "main-hop1": { snapshot: hop1Snap, timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "main-hop2": { snapshot: hop2Snap, timeline: [makeTurnEntry(1, "t2", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "main-hop2-codex": { snapshot: unsupportedMediumSnap, timeline: [makeTurnEntry(1, "tc2", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "main-hop1-explicit": { snapshot: explicitSnap, timeline: [makeTurnEntry(1, "te1", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+      },
+      providerModels: {
+        antigravity: [
+          { id: "gemini-4-neon", thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }] },
+        ],
+        codex: [
+          { id: "gpt-6.2-sol", thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
+        ],
+      },
+    });
+
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(hop0Snap, "t0"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(hop1Snap, "t1"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(hop2Snap, "t2"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(unsupportedMediumSnap, "tc2"), paseo);
+    await handleAgentTurnAfter(
+      {
+        store,
+        getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffThinkingOptionId: "xhigh" }),
+      },
+      makeHookEvent(explicitSnap, "te1"),
+      paseo,
+    );
+
+    assert.equal(creations.length, 5);
+    assert.equal(creations[0]!.labels?.["context-handoff.hop"], "1");
+    assert.equal(creations[0]!.config.thinkingOptionId, "xhigh");
+    assert.equal(creations[1]!.labels?.["context-handoff.hop"], "2");
+    assert.equal(creations[1]!.config.thinkingOptionId, "high");
+    assert.equal(creations[2]!.labels?.["context-handoff.hop"], "3");
+    assert.equal(creations[2]!.config.thinkingOptionId, "medium");
+    assert.equal(creations[3]!.labels?.["context-handoff.hop"], "3");
+    assert.equal(creations[3]!.config.thinkingOptionId, "high");
+    assert.equal(creations[4]!.config.thinkingOptionId, "xhigh");
+  });
+
+  it("handles mid-turn overflow subscription with dedup, fail-open, and failed/canceled turn handoff recovery", async () => {
+    const engineMod = await import("../server/handoff-engine");
+    const store = await makeTempStore();
+    const tracker = new engineMod.MidTurnHandoffTracker();
+
+    // 1) 运行态不提供 agents.subscribe 时必须安全降级 fail-open；影响范围：startMidTurnProtection 兼容性。
+    const { paseo: noSubPaseo } = createMockPaseo();
+    const noSubCleanup = engineMod.startMidTurnProtection({ store, getSettings: () => DEFAULT_SETTINGS, midTurnTracker: tracker }, noSubPaseo);
+    assert.equal(typeof noSubCleanup, "function");
+    noSubCleanup();
+
+    // 2) 订阅实时 agent_update：达到 1.1x (200k*1.1=220k) 时发出单次 interrupt，同 turn 及后续短 turn 严格去重防循环中断；影响范围：盘中防穿仓。
+    const subSnap: AgentSnapshotLike = {
+      id: "sub-midturn",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo/app",
+      workspaceId: "ws-mid",
+      title: "[rd] 长工具调用",
+      currentModeId: "full-access",
+      labels: { "paseo.session-role": "subagent", "paseo.parent-agent-id": "parent-mid" },
+      lastUsage: { contextWindowUsedTokens: 225_000 },
+      archivedAt: null,
+      activeTurn: { turnId: "t-mid-1", startedAt: "2026-12-02T10:00:00.000Z" },
+    };
+    const parentSnap: AgentSnapshotLike = {
+      id: "parent-mid",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-mid",
+      title: "[led] 主控",
+      currentModeId: "full-access",
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const subState: MockAgentState = {
+      snapshot: subSnap,
+      timeline: [makeTurnEntry(1, "t-mid-1", { type: "user_message", text: "[rd] 排查并修复" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const parentState: MockAgentState = {
+      snapshot: parentSnap,
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const listeners = new Set<(u: { kind: "upsert" | "remove"; agent?: AgentSnapshotLike; agentId?: string }) => void>();
+    const { paseo, creations } = createMockPaseo({
+      agents: { "sub-midturn": subState, "parent-mid": parentState },
+    });
+    // 扩展 mock Paseo 以支持 agents.subscribe 与 list({ subscribe: {} })；影响范围：盘中订阅单测。
+    paseo.agents.subscribe = (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    };
+    let releasedList = false;
+    paseo.agents.list = async () => ({
+      subscription: {
+        release: async () => {
+          releasedList = true;
+        },
+      },
+    });
+    const deps = { store, getSettings: () => DEFAULT_SETTINGS, midTurnTracker: tracker };
+    const cleanup = engineMod.startMidTurnProtection(deps, paseo);
+
+    // 连续推送 3 次（两次同 turnId，一次被中断后新 turnId），仅允许触发 1 次中断信号；影响范围：防循环中断断言。
+    for (const listener of listeners) {
+      await Promise.all([
+        engineMod.handleAgentUpdateForMidTurn(deps, { kind: "upsert", agent: subSnap }, paseo, tracker),
+        engineMod.handleAgentUpdateForMidTurn(deps, { kind: "upsert", agent: subSnap }, paseo, tracker),
+      ]);
+      await engineMod.handleAgentUpdateForMidTurn(
+        deps,
+        { kind: "upsert", agent: { ...subSnap, activeTurn: { turnId: "t-mid-2", startedAt: "2026-12-02T10:00:02.000Z" } } },
+        paseo,
+        tracker,
+      );
+      void listener;
+    }
+    assert.equal(subState.sentMessages.length, 1);
+    assert.equal(subState.sentMessages[0]!.options?.activeTurnBehavior, "interrupt");
+    assert.ok(tracker.getPending("sub-midturn"));
+
+    // 3) 随后回合以 canceled（且即便 turnId=null 依靠 pendingMidTurn 兜底）结束，handleAgentTurnAfter 必须承接并正常建后继；影响范围：1206 缺口修复。
+    subState.snapshot = { ...subSnap, activeTurn: null, lastUsage: { contextWindowUsedTokens: 225_000 } };
+    await handleAgentTurnAfter(
+      deps,
+      {
+        agent: {
+          id: subSnap.id,
+          workspaceId: subSnap.workspaceId ?? null,
+          parentAgentId: "parent-mid",
+          provider: subSnap.provider,
+          cwd: subSnap.cwd,
+          title: subSnap.title,
+          background: false,
+          metadata: {},
+          labels: subSnap.labels,
+        },
+        turnId: null,
+        outcome: { kind: "canceled", reason: "mid-turn handoff" },
+      },
+      paseo,
+    );
+    assert.equal(creations.length, 1);
+    assert.equal(tracker.getPending("sub-midturn"), null);
+
+    // 4) PreToolUse 硬阻断 failed 且低于阈值时不得触发接力，高阈值 failed 正常触发；影响范围：failed 正反例。
+    const lowFailSnap: AgentSnapshotLike = {
+      id: "main-fail-low",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-mid",
+      title: "普通失败",
+      currentModeId: "full-access",
+      lastUsage: { contextWindowUsedTokens: 120_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const highFailSnap: AgentSnapshotLike = {
+      ...lowFailSnap,
+      id: "main-fail-high",
+      title: "PreToolUse 硬阻断逼停",
+      lastUsage: { contextWindowUsedTokens: 260_000 },
+    };
+    const { paseo: failPaseo, creations: failCreations } = createMockPaseo({
+      agents: {
+        "main-fail-low": { snapshot: lowFailSnap, timeline: [makeTurnEntry(1, "tf-low", { type: "user_message", text: "run" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "main-fail-high": { snapshot: highFailSnap, timeline: [makeTurnEntry(1, "tf-high", { type: "user_message", text: "run" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+      },
+    });
+    await handleAgentTurnAfter(
+      deps,
+      { ...makeHookEvent(lowFailSnap, "tf-low"), outcome: { kind: "failed", error: { message: "tool blocked" } } },
+      failPaseo,
+    );
+    await handleAgentTurnAfter(
+      deps,
+      { ...makeHookEvent(highFailSnap, "tf-high"), outcome: { kind: "failed", error: { message: "PreToolUse hard stop" } } },
+      failPaseo,
+    );
+    assert.equal(failCreations.length, 1);
+    assert.equal(failCreations[0]!.title, "[Handoff] PreToolUse 硬阻断逼停");
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(releasedList, true);
+  });
+
+  it("skips handoff when subagent final delivery is completed, and aborts/cleans up on 6.5s archive race", async () => {
+    const store = await makeTempStore();
+    const parentSnap: AgentSnapshotLike = {
+      id: "parent-done",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-done",
+      title: "[led] 主控",
+      currentModeId: "full-access",
+      archivedAt: null,
+      activeTurn: null,
+    };
+    // 正例：子 Agent 末轮明确交付完结且无未完信号，高上下文也不应再建早夭后继；影响范围：末轮完结门控。
+    const finishedSubSnap: AgentSnapshotLike = {
+      id: "sub-finished",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo/app",
+      workspaceId: "ws-done",
+      title: "[rd] Ticket 02 B7 终审收口",
+      currentModeId: "full-access",
+      labels: { "paseo.parent-agent-id": "parent-done", "paseo.session-role": "subagent" },
+      lastUsage: { contextWindowUsedTokens: 286_169 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    // 反例：即使说完成了部分修复，但含“未完待续”/“交接快照”信号时仍必须放行接力；影响范围：负向安全门控。
+    const unfinishedSubSnap: AgentSnapshotLike = {
+      ...finishedSubSnap,
+      id: "sub-unfinished",
+    };
+    // 竞态用例：createAgent 期间父会话被归档（模拟 6.5s 异步窗口），建后继后二次 refresh() 必须立刻归档清理孤儿且不投递首条 Prompt；影响范围：6.5s 异步窗口竞态拦截。
+    const raceSubSnap: AgentSnapshotLike = {
+      ...finishedSubSnap,
+      id: "sub-race",
+    };
+
+    const { paseo, creations, agents } = createMockPaseo({
+      agents: {
+        "parent-done": { snapshot: parentSnap, timeline: [], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "sub-finished": {
+          snapshot: finishedSubSnap,
+          timeline: [
+            makeTurnEntry(1, "t-fin", { type: "user_message", text: "[rd] 完成 Ticket 02 修复" }),
+            makeTurnEntry(2, "t-fin", { type: "assistant_message", text: "已完成 Ticket 02 B7 终审收口全部修复，全部单测通过，已完成本地中文提交。" }),
+          ],
+          commands: [{ name: "compact", kind: "command" }],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+        },
+        "sub-unfinished": {
+          snapshot: unfinishedSubSnap,
+          timeline: [
+            makeTurnEntry(1, "t-unfin", { type: "user_message", text: "[rd] 继续排查" }),
+            makeTurnEntry(2, "t-unfin", { type: "assistant_message", text: "已完成全部前置调研并写入交接快照，未完待续请接力。" }),
+          ],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+        },
+        "sub-race": {
+          snapshot: raceSubSnap,
+          timeline: [
+            makeTurnEntry(1, "t-race", { type: "user_message", text: "[rd] 继续处理" }),
+            makeTurnEntry(2, "t-race", { type: "assistant_message", text: "已完成部分文件检查，仍在排查原因。" }),
+          ],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+        },
+      },
+      onCreate: async (opts) => {
+        // 仅当为 sub-race 创建后继时，模拟在 createAgent 6.5s 异步窗口内父会话被关闭/归档；影响范围：竞态复现。
+        if (opts.idempotencyKey?.includes("sub-race")) {
+          agents["parent-done"]!.archived = true;
+          agents["parent-done"]!.snapshot = { ...parentSnap, archivedAt: "2026-12-02T10:05:00.000Z" };
+          return { id: "orphan-race-1" };
+        }
+        return { id: `succ-${creations.length}` };
+      },
+    });
+
+    const deps = { store, getSettings: () => DEFAULT_SETTINGS };
+    await handleAgentTurnAfter(deps, makeHookEvent(finishedSubSnap, "t-fin", { parentAgentId: "parent-done" }), paseo);
+    await handleAgentTurnAfter(deps, makeHookEvent(unfinishedSubSnap, "t-unfin", { parentAgentId: "parent-done" }), paseo);
+    await handleAgentTurnAfter(deps, makeHookEvent(raceSubSnap, "t-race", { parentAgentId: "parent-done" }), paseo);
+
+    // sub-finished 被跳过，仅创建了 sub-unfinished 和 sub-race（被拦截清理）共 2 次；影响范围：完结跳过断言。
+    assert.equal(creations.length, 2);
+    assert.equal(agents["sub-finished"]!.sentMessages.length, 0);
+    // sub-unfinished 的后继正常收到首条交接 Prompt；影响范围：反例放行断言。
+    assert.equal(agents["succ-1"]!.sentMessages.length, 1);
+    // orphan-race-1 在 createAgent 后二次校验命中父会话归档，被立即归档且未投递首条 Prompt，state 也无 handoffDone 残留；影响范围：6.5s 竞态拦截断言。
+    assert.equal(agents["orphan-race-1"]!.archived, true);
+    assert.equal(agents["orphan-race-1"]!.sentMessages.length, 0);
+    const raceState = await store.getAgentState("sub-race");
+    assert.equal(raceState.handoffDone, false);
   });
 });

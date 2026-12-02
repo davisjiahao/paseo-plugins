@@ -629,10 +629,12 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             // 仅在权威快照回填或干净保存成功时递增 key；影响范围：mainInputRev。
             key={`main-handoff-${mainInputRev}`}
             label="主 Agent Handoff 阈值 (tokens)"
-            hint="默认 300000；达到后自动提取上下文落盘并创建新主会话。"
+            // 对齐主 Agent Handoff 默认显示文案为 250000；业务背景：统一默认阈值基线 250K/300K；影响范围：主 Handoff 提示与占位符。
+            hint="默认 250000；达到后自动提取上下文落盘并创建新主会话。"
             // 绑定实时草稿 mainHandoffDraft，保证早退重挂后可见文本与提交草稿 100% 一致（P1-S7）；影响范围：mainHandoffDraft。
             initialValue={mainHandoffDraft}
-            placeholder={currentSnapshot ? "300000" : "等待生效快照..."}
+            // 对齐主 Agent Handoff 占位符为 250000；业务背景：统一默认阈值基线；影响范围：主 Handoff 输入框。
+            placeholder={currentSnapshot ? "250000" : "等待生效快照..."}
             // 同步更新阈值草稿 ref、实时草稿 state 与脏标记；影响范围：handleThresholdChange。
             onChangeText={(text) => handleThresholdChange("main", "handoff", text)}
           />
@@ -641,10 +643,12 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             // 仅在权威快照回填或干净保存成功时递增 key；影响范围：mainInputRev。
             key={`main-compact-${mainInputRev}`}
             label="主 Agent /compact 兜底阈值 (tokens)"
-            hint="默认 350000；旧主会话未归档且支持 /compact 时触发（须严格大于 Handoff 阈值）。"
+            // 对齐主 Agent /compact 默认显示文案为 300000；业务背景：统一默认阈值基线 250K/300K；影响范围：主 /compact 提示与占位符。
+            hint="默认 300000；旧主会话未归档且支持 /compact 时触发（须严格大于 Handoff 阈值）。"
             // 绑定实时草稿 mainCompactDraft，保证早退重挂后可见文本与提交草稿 100% 一致（P1-S7）；影响范围：mainCompactDraft。
             initialValue={mainCompactDraft}
-            placeholder={currentSnapshot ? "350000" : "等待生效快照..."}
+            // 对齐主 Agent /compact 占位符为 300000；业务背景：统一默认阈值基线；影响范围：主 /compact 输入框。
+            placeholder={currentSnapshot ? "300000" : "等待生效快照..."}
             // 同步更新阈值草稿 ref、实时草稿 state 与脏标记；影响范围：handleThresholdChange。
             onChangeText={(text) => handleThresholdChange("main", "compact", text)}
           />
@@ -773,10 +777,12 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             // 仅在权威快照回填或干净保存成功时递增 key；影响范围：subInputRev。
             key={`sub-handoff-${subInputRev}`}
             label="子 Agent Handoff 阈值 (tokens)"
-            hint="默认 250000；达到后自动创建同父接力子会话并通知父 Agent。"
+            // 对齐子 Agent Handoff 默认显示文案为 200000；业务背景：统一子 Agent 默认阈值基线 200K/250K；影响范围：子 Handoff 提示与占位符。
+            hint="默认 200000；达到后自动创建同父接力子会话并通知父 Agent。"
             // 绑定实时草稿 subHandoffDraft，保证早退重挂后可见文本与提交草稿 100% 一致（P1-S7）；影响范围：subHandoffDraft。
             initialValue={subHandoffDraft}
-            placeholder={currentSnapshot ? "250000" : "等待生效快照..."}
+            // 对齐子 Agent Handoff 占位符为 200000；业务背景：统一子 Agent 默认阈值基线；影响范围：子 Handoff 输入框。
+            placeholder={currentSnapshot ? "200000" : "等待生效快照..."}
             // 同步更新阈值草稿 ref、实时草稿 state 与脏标记；影响范围：handleThresholdChange。
             onChangeText={(text) => handleThresholdChange("sub", "handoff", text)}
           />
@@ -785,10 +791,12 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             // 仅在权威快照回填或干净保存成功时递增 key；影响范围：subInputRev。
             key={`sub-compact-${subInputRev}`}
             label="子 Agent /compact 兜底阈值 (tokens)"
-            hint="默认 300000；当未归档旧子会话或跳过 Handoff 时触发（须严格大于 Handoff 阈值）。"
+            // 对齐子 Agent /compact 默认显示文案为 250000；业务背景：统一子 Agent 默认阈值基线 200K/250K；影响范围：子 /compact 提示与占位符。
+            hint="默认 250000；当未归档旧子会话或跳过 Handoff 时触发（须严格大于 Handoff 阈值）。"
             // 绑定实时草稿 subCompactDraft，保证早退重挂后可见文本与提交草稿 100% 一致（P1-S7）；影响范围：subCompactDraft。
             initialValue={subCompactDraft}
-            placeholder={currentSnapshot ? "300000" : "等待生效快照..."}
+            // 对齐子 Agent /compact 占位符为 250000；业务背景：统一子 Agent 默认阈值基线；影响范围：子 /compact 输入框。
+            placeholder={currentSnapshot ? "250000" : "等待生效快照..."}
             // 同步更新阈值草稿 ref、实时草稿 state 与脏标记；影响范围：handleThresholdChange。
             onChangeText={(text) => handleThresholdChange("sub", "compact", text)}
           />
