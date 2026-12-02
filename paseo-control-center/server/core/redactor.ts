@@ -9,8 +9,8 @@ const COMMON_SECRET_PATTERNS: readonly RegExp[] = [ // 兜底识别常见明文�
 
 const SENSITIVE_KEY_PATTERN = // 结构化配置敏感键名正则（覆盖 apiKey/token/password/secret/authorization/自定义认证头等，修复 S03）
   /(?:authorization|proxy[-_]?authorization|api[-_]?key|x[-_]?api[-_]?key|token|secret|password|passwd|pwd|passphrase|credential|private[-_]?key|access[-_]?key|client[-_]?secret|cookie|auth|bearer|signature|signing[-_]?key)/i; // S03：覆盖常见及自定义敏感键名
-const ENV_REF_POINTER_KEYS = new Set(["env_key", "bearer_token_env_var"]); // 仅存放环境变量名称而非明文值的指针键（修复 S03 防误掩码变量名）
-const SAFE_HTTP_HEADER_NAMES = new Set([ // 明确非敏感的标准 HTTP 头白名单（其余自定义头在预览中一律脱敏，修复 S03）
+export const ENV_REF_POINTER_KEYS = new Set(["env_key", "bearer_token_env_var"]); // 改动原因：导出供 toml-redactor.ts 复用环境变量指针键白名单；影响范围：redactor.ts、toml-redactor.ts
+export const SAFE_HTTP_HEADER_NAMES = new Set([ // 改动原因：导出供 toml-redactor.ts 复用非敏感标准 HTTP 头白名单（其余自定义头强制脱敏）；影响范围：redactor.ts、toml-redactor.ts
   "content-type", // 媒体类型头非凭据
   "accept", // 接受媒体类型头非凭据
   "accept-encoding", // 压缩编码协商头非凭据
@@ -53,13 +53,13 @@ export function isSensitiveConfigKey(key: string): boolean { // 判定配置键�
   return SENSITIVE_KEY_PATTERN.test(key); // 按扩展敏感键名正则匹配
 }
 
-function isSafeEnvConfigKey(key: string): boolean { // 判定 env 字典中的键名是否属于明确安全的非凭据键（修复 S03）
+export function isSafeEnvConfigKey(key: string): boolean { // 改动原因：导出供 toml-redactor.ts 复用 env 容器安全键名白名单判定；影响范围：redactor.ts、toml-redactor.ts
   const upper = key.toUpperCase(); // 统一转大写比对
   if (SAFE_ENV_KEY_EXACT.has(upper)) return true; // 命中基础安全环境变量名
   return SAFE_ENV_KEY_SUFFIXES.some((suffix) => upper.endsWith(suffix)); // 命中安全后缀白名单
 }
 
-function maskStructuredSecretValue(val: string): string { // 对结构化配置中的未登记敏感字段执行全掩码（不暴露任何明文片段，修复 S03）
+export function maskStructuredSecretValue(val: string): string { // 改动原因：导出供 toml-redactor.ts 复用结构化敏感值掩码策略；影响范围：redactor.ts、toml-redactor.ts
   if (isEnvPlaceholderValue(val)) return val; // 纯环境变量占位符不含明文，原样保留便于可读性
   return /^Bearer\s+/i.test(val) ? "Bearer ****" : "****"; // 保留 Bearer 协议头语义并彻底隐藏凭据体
 }
@@ -104,22 +104,55 @@ export function collectSecretVariants(secret: string): string[] { // 改动原�
 }
 
 export class Redactor { // 维护已知敏感值集合并提供字符串/对象深度脱敏
-  private readonly secrets = new Set<string>(); // 内存注册的敏感明文集合（绝不落盘）
+  readonly #secrets = new Set<string>(); // 改动原因：使用私有字段存储敏感明文，防止 JSON.stringify 意外序列化内部凭据；影响范围：redactor.ts
+  #cachedReplacements: Array<{ variant: string; masked: string }> | null = null; // 改动原因：私有缓存已登记凭据变体列表，避免 5000 行大配置重复枚举且零序列化泄露；影响范围：redactor.ts
 
   registerSecret(value: string | undefined | null): void { // 注册一条需要强制拦截的敏感值
     if (typeof value !== "string") return; // 忽略空值
     const trimmed = value.trim(); // 去除首尾空白
     if (trimmed.length === 0) return; // 空串不注册
-    this.secrets.add(trimmed); // 登记明文供多编码形态匹配
+    if (!this.#secrets.has(trimmed)) {
+      this.#secrets.add(trimmed); // 登记明文供多编码形态匹配
+      this.#cachedReplacements = null; // 集合变化时使变体缓存失效
+    }
   }
 
   unregisterSecret(value: string | undefined | null): void { // 移除已销毁或轮换的旧值引用
     if (typeof value !== "string") return; // 忽略空值
-    this.secrets.delete(value.trim()); // 从集合删除
+    if (this.#secrets.delete(value.trim())) {
+      this.#cachedReplacements = null; // 集合变化时使变体缓存失效
+    }
   }
 
   clear(): void { // 清空内存登记表
-    this.secrets.clear();
+    this.#secrets.clear();
+    this.#cachedReplacements = null; // 清空时使变体缓存失效
+  }
+
+  clone(): Redactor { // 改动原因：派生继承当前已登记密钥的独立 Redactor，供双侧 TOML 收集共享而不污染全局实例；影响范围：redactor.ts、toml-redactor.ts
+    const copy = new Redactor(); // 创建新脱敏器实例
+    for (const secret of this.#secrets) { // 复制已有敏感明文集合
+      copy.registerSecret(secret); // 写入新实例私有集合
+    }
+    return copy; // 返回隔离副本
+  }
+
+  redactCommandArgsList(args: readonly unknown[]): unknown[] { // 改动原因：暴露命令参数脱敏辅助方法供 TOML 安全判定复用，避免重复实现；影响范围：redactor.ts、toml-redactor.ts
+    return this.redactCommandArgs(args); // 委托内部命令参数脱敏逻辑
+  }
+
+  private getReplacements(): Array<{ variant: string; masked: string }> { // 懒构建并缓存按变体长度降序排列的脱敏映射表
+    if (this.#cachedReplacements) return this.#cachedReplacements;
+    const replacements: Array<{ variant: string; masked: string }> = []; // 汇总待替换变体与对应掩码
+    for (const secret of this.#secrets) { // 逐个敏感值枚举全部编码变体
+      const masked = maskSecret(secret); // 计算安全掩码（<8 为 ****）
+      for (const variant of collectSecretVariants(secret)) { // 复用统一变体枚举（含短 Key Base64 与大小写 URL 编码）
+        replacements.push({ variant, masked }); // 记录变体与掩码映射
+      }
+    }
+    replacements.sort((a, b) => b.variant.length - a.variant.length); // 按变体长度降序替换
+    this.#cachedReplacements = replacements;
+    return replacements;
   }
 
   /**
@@ -129,16 +162,8 @@ export class Redactor { // 维护已知敏感值集合并提供字符串/对象�
     if (!input) return input; // 空串直接返回
     let output = input; // 初始化脱敏结果
 
-    // 收集全部已登记凭据变体并按变体长度降序替换，防止短串先截断长串导致残余明文或编码泄露
-    const replacements: Array<{ variant: string; masked: string }> = []; // 汇总待替换变体与对应掩码
-    for (const secret of this.secrets) { // 逐个敏感值枚举全部编码变体
-      const masked = maskSecret(secret); // 计算安全掩码（<8 为 ****）
-      for (const variant of collectSecretVariants(secret)) { // 复用统一变体枚举（含短 Key Base64 与大小写 URL 编码）
-        replacements.push({ variant, masked }); // 记录变体与掩码映射
-      }
-    }
-    replacements.sort((a, b) => b.variant.length - a.variant.length); // 按变体长度降序替换
-    for (const { variant, masked } of replacements) { // 替换全部变体
+    // 复用缓存的降序凭据变体表，防止短串先截断长串并避免重复枚举开销
+    for (const { variant, masked } of this.getReplacements()) { // 替换全部变体
       if (output.includes(variant)) { // 快速子串命中后再执行全局替换
         output = output.replace(new RegExp(escapeRegExp(variant), "g"), masked); // 全局脱敏替换
       }

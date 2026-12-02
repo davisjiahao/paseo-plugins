@@ -10,7 +10,7 @@ export type ManagedTargetId = z.infer<typeof ManagedTargetIdSchema>; // 受管�
 export const TakeoverDimensionSchema = z.enum(["providers", "mcp"]); // 接管配置维度枚举
 export type TakeoverDimension = z.infer<typeof TakeoverDimensionSchema>; // 接管维度类型
 
-export const TabIdSchema = z.enum(["providers", "mcp", "skills", "hooks"]); // 4 个主控 Tab 枚举
+export const TabIdSchema = z.enum(["providers", "takeover", "mcp", "skills", "hooks"]); // 改动原因：新增 takeover 一级 Tab 标识以支持 5-Tab 方案 A 壳层重构；影响范围：shared/types.ts 与客户端 Tab 路由
 export type TabId = z.infer<typeof TabIdSchema>; // Tab ID 类型
 
 export const TargetStatusSchema = z.enum([ // 6 种受管目标探测状态（TC-001）
@@ -65,11 +65,49 @@ export const TargetInspectionSchema = z.object({ // 单目标只读探测完整�
 });
 export type TargetInspection = z.infer<typeof TargetInspectionSchema>; // 目标探测结果类型
 
-export const PreviewFileDiffSchema = z.object({ // 预览接管单文件脱敏差异条目
+export const PreviewSummaryItemSchema = z.object({ // 改动原因：新增结构化变更摘要条目契约，支撑接管预览三视图展示；影响范围：shared/types.ts、adapters/types.ts、TakeoverModal
+  kind: z.enum(["add", "update", "remove"]), // 变更动作类型（新增/更新/删除）
+  path: z.string().optional(), // 脱敏后的配置项路径（safe_summary 分支下省略）
+  beforePreview: z.string().optional(), // 脱敏后的变更前值预览
+  afterPreview: z.string().optional(), // 脱敏后的变更后值预览
+});
+export type PreviewSummaryItem = z.infer<typeof PreviewSummaryItemSchema>; // 预览摘要条目类型
+
+export const PreviewDiffLineSchema = z.object({ // 改动原因：新增结构化 Diff 行契约，提供分离双栏行号供前端安全渲染；影响范围：shared/types.ts、server/core/diff.ts
+  type: z.enum(["context", "add", "remove"]), // 行类型（上下文/新增/删除）
+  oldLine: z.number().int().positive().nullable(), // 旧文件 1-based 行号（新增行为 null）
+  newLine: z.number().int().positive().nullable(), // 新文件 1-based 行号（删除行为 null）
+  text: z.string(), // 脱敏后行正文（不含 +/-/空格 前缀）
+});
+export type PreviewDiffLine = z.infer<typeof PreviewDiffLineSchema>; // 预览差异单行类型
+
+export const PreviewDiffHunkSchema = z.object({ // 改动原因：新增结构化 Unified Diff Hunk 契约；影响范围：shared/types.ts、server/core/diff.ts
+  header: z.string().min(1), // 标准 @@ -oldStart,oldCount +newStart,newCount @@ 头部
+  oldStart: z.number().int().nonnegative(), // 旧文件起始行号
+  oldCount: z.number().int().nonnegative(), // 旧文件覆盖行数
+  newStart: z.number().int().nonnegative(), // 新文件起始行号
+  newCount: z.number().int().nonnegative(), // 新文件覆盖行数
+  lines: z.array(PreviewDiffLineSchema), // 含双栏行号的逐行明细
+});
+export type PreviewDiffHunk = z.infer<typeof PreviewDiffHunkSchema>; // 预览差异 Hunk 类型
+
+export const PreviewFileDiffSchema = z.object({ // 预览接管单文件脱敏差异条目（向后兼容扩展结构化 Diff 字段）
   path: z.string().min(1), // 目标文件绝对路径
   existed: z.boolean(), // 当前文件是否存在（false 表示接管时将新建）
   willCreate: z.boolean(), // 本次接管是否新建该文件
-  redactedDiff: z.string(), // 经 Redactor 脱敏后的变更预览文本
+  redactedDiff: z.string(), // 经 Redactor 脱敏后的变更预览文本（向后兼容必填字段）
+  dimension: TakeoverDimensionSchema.optional(), // 改动原因：标识该文件归属接管维度；影响范围：PreviewFileDiff
+  format: z.enum(["json", "toml", "kv", "unknown"]).optional(), // 改动原因：标识识别出的配置文件格式；影响范围：PreviewFileDiff
+  diffMode: z.enum(["unified", "empty", "safe_summary"]).optional(), // 改动原因：显式区分标准 Diff、无变化空态与降级安全摘要；影响范围：PreviewFileDiff
+  hasChanges: z.boolean().optional(), // 改动原因：标记是否存在实质文本变化；影响范围：PreviewFileDiff
+  addedLines: z.number().int().nonnegative().optional(), // 改动原因：统计新增行数；影响范围：PreviewFileDiff
+  removedLines: z.number().int().nonnegative().optional(), // 改动原因：统计删除行数；影响范围：PreviewFileDiff
+  redactedCount: z.number().int().nonnegative().optional(), // 改动原因：统计本次预览脱敏替换次数；影响范围：PreviewFileDiff
+  truncated: z.boolean().optional(), // 改动原因：标记是否触发 4000x4000 有界 LCS 矩阵超界降级；影响范围：PreviewFileDiff
+  hunks: z.array(PreviewDiffHunkSchema).optional(), // 改动原因：提供结构化双栏行号 Hunk（empty 为 []，safe_summary 省略）；影响范围：PreviewFileDiff
+  beforeRedacted: z.string().optional(), // 改动原因：脱敏后变更前全文（empty 与 safe_summary 省略）；影响范围：PreviewFileDiff
+  afterRedacted: z.string().optional(), // 改动原因：脱敏后变更后全文（empty 与 safe_summary 省略）；影响范围：PreviewFileDiff
+  summaryItems: z.array(PreviewSummaryItemSchema).optional(), // 改动原因：提供结构化变更摘要列表（safe_summary 省略）；影响范围：PreviewFileDiff
 });
 export type PreviewFileDiff = z.infer<typeof PreviewFileDiffSchema>; // 预览差异类型
 
@@ -184,10 +222,10 @@ export interface ClientTabProps { // 4 个前端 Tab 组件统一入参（§4.2.
   onRefreshRuntime: () => void; // 触发壳层重新拉取运行态的回调
 }
 
-export interface ClientTabDefinition { // 4 个前端 Tab 模块统一导出契约（§4.2.1）
+export interface ClientTabDefinition { // 前端 Tab 模块统一导出契约（§4.2.1，扩展支持 ShieldCheck）
   id: TabId; // Tab 唯一标识
   title: string; // Tab 展示标题
-  icon: "KeyRound" | "Plug" | "Sparkles" | "Webhook"; // 严格 PascalCase Lucide 图标名
+  icon: "KeyRound" | "ShieldCheck" | "Plug" | "Sparkles" | "Webhook"; // 改动原因：扩展支持 Takeover Tab 盾牌图标；影响范围：shared/types.ts
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- 避免在 shared bundle 引入 client-only 的 react 类型，同时保持与 React 函数组件及 JSX 渲染完全兼容
   Component: (props: ClientTabProps) => any; // Tab 主视图组件（零 react 依赖以兼容 Paseo shared bundle 校验）
 }

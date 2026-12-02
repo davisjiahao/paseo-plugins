@@ -1,17 +1,20 @@
 import fs from "node:fs/promises"; // 引入只读文件读取 API
-import { parse as parseToml } from "smol-toml"; // 引入 smol-toml 用于在预览 Diff 前对 TOML 做结构化脱敏（修复 S03）
 import type {
   DimensionStatus,
   FileVersionAnchor,
   MagpieReference,
   ManagedTargetId,
+  PreviewFileDiff,
+  PreviewSummaryItem,
   PreviewTakeoverResult,
   TakeoverDimension,
   TargetInspection,
   TargetStatus,
-} from "../../../shared/types"; // 引入 T0 共享目标与预览契约类型
+} from "../../../shared/types"; // 引入 T0/T02 共享目标与结构化预览差异契约类型
 import { type AtomicFsOptions, readFileAnchor, sha256Buffer, writeFileAtomic } from "../atomic-fs"; // 引入原子写盘、锚点与哈希工具
+import { buildUnifiedDiff } from "../diff"; // 改动原因：接入纯 TS 有界 LCS Unified Diff 引擎（03 §5.1）；影响范围：adapters/types.ts
 import { isSensitiveConfigKey, type Redactor } from "../redactor"; // 引入统一脱敏器与敏感键名判定（修复 S03）
+import { redactTomlPair } from "../toml-redactor"; // 改动原因：接入原生 TOML 双侧共享保格式脱敏引擎（03 §5.2）；影响范围：adapters/types.ts
 
 // 改动原因：冻结 ClientAdapter 统一接口与 6 适配器共用纯工具（只读 JSON 加载、六态聚合、有效指纹计算与脱敏差异生成）；业务背景：统一 6 目标语义并消除重复样板（03 §2.5/§4.2.1）；影响范围：server/core/adapters/、takeover-tx.ts、M4
 
@@ -149,16 +152,101 @@ export function computeEffectiveFingerprint(params: {
   return sha256Buffer(canonical); // 返回稳定 SHA-256 指纹
 }
 
-interface SanitizedPreviewText { // 预览前结构化脱敏结果（修复 S03）
-  kind: "empty" | "json" | "toml" | "kv" | "unknown"; // 识别出的配置格式类型
+interface SanitizedPreviewSide { // 单侧结构化脱敏结果（用于 JSON / KV 分支）
+  kind: "empty" | "json" | "kv" | "unknown"; // 识别出的配置格式类型
   text: string; // 已完成结构化脱敏的规范文本（unknown 时为空串）
   byteLength: number; // 原文本字节数（用于未知格式保守摘要）
+  structuredData?: unknown; // 已脱敏结构化对象（用于生成 summaryItems）
 }
 
-function sanitizeKvConfigForPreview(rawText: string, redactor: Redactor): string | null { // 尝试按严格 KEY=VALUE 格式解析并脱敏敏感键（修复 S03）
+const MAX_SUMMARY_ITEMS = 64; // 结构化预览摘要条数上限，避免超大文件膨胀 RPC 响应
+
+function formatSummaryPreviewValue(value: unknown, redactor: Redactor): string { // 格式化脱敏后的单值摘要文本（有界截断）
+  if (typeof value === "string") {
+    const safe = redactor.redactString(value);
+    return safe.length > 80 ? `${safe.slice(0, 77)}...` : safe;
+  }
+  const serialized = redactor.redactString(JSON.stringify(value) ?? "null");
+  return serialized.length > 80 ? `${serialized.slice(0, 77)}...` : serialized;
+}
+
+function collectStructuredSummaryItems(
+  beforeVal: unknown,
+  afterVal: unknown,
+  redactor: Redactor,
+  prefix = "",
+  out: PreviewSummaryItem[] = [],
+): PreviewSummaryItem[] { // 基于两侧已脱敏对象递归生成精确变更路径摘要
+  if (out.length >= MAX_SUMMARY_ITEMS) return out;
+  if (Object.is(beforeVal, afterVal)) return out;
+
+  const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+    Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+  if (isPlainObj(beforeVal) && isPlainObj(afterVal)) {
+    const keys = new Set([...Object.keys(beforeVal), ...Object.keys(afterVal)]);
+    for (const key of keys) {
+      if (out.length >= MAX_SUMMARY_ITEMS) break;
+      const nextPath = prefix ? `${prefix}.${key}` : key;
+      const hasBefore = Object.prototype.hasOwnProperty.call(beforeVal, key);
+      const hasAfter = Object.prototype.hasOwnProperty.call(afterVal, key);
+      if (!hasBefore && hasAfter) {
+        out.push({
+          kind: "add",
+          path: redactor.redactString(nextPath),
+          afterPreview: formatSummaryPreviewValue(afterVal[key], redactor),
+        });
+      } else if (hasBefore && !hasAfter) {
+        out.push({
+          kind: "remove",
+          path: redactor.redactString(nextPath),
+          beforePreview: formatSummaryPreviewValue(beforeVal[key], redactor),
+        });
+      } else {
+        collectStructuredSummaryItems(beforeVal[key], afterVal[key], redactor, nextPath, out);
+      }
+    }
+    return out;
+  }
+
+  if (beforeVal === null || beforeVal === undefined) {
+    out.push({
+      kind: "add",
+      path: redactor.redactString(prefix || "$"),
+      afterPreview: formatSummaryPreviewValue(afterVal, redactor),
+    });
+    return out;
+  }
+  if (afterVal === null || afterVal === undefined) {
+    out.push({
+      kind: "remove",
+      path: redactor.redactString(prefix || "$"),
+      beforePreview: formatSummaryPreviewValue(beforeVal, redactor),
+    });
+    return out;
+  }
+
+  const beforeStr = formatSummaryPreviewValue(beforeVal, redactor);
+  const afterStr = formatSummaryPreviewValue(afterVal, redactor);
+  if (beforeStr !== afterStr || JSON.stringify(beforeVal) !== JSON.stringify(afterVal)) {
+    out.push({
+      kind: "update",
+      path: redactor.redactString(prefix || "$"),
+      beforePreview: beforeStr,
+      afterPreview: afterStr,
+    });
+  }
+  return out;
+}
+
+function sanitizeKvConfigForPreview(
+  rawText: string,
+  redactor: Redactor,
+): { text: string; kvMap: Record<string, string> } | null { // 尝试按严格 KEY=VALUE 格式解析并脱敏敏感键（修复 S03）
   const lines = rawText.split(/\r?\n/); // 按行切分文本
   let kvCount = 0; // 统计有效 KV 行数量
   const out: string[] = []; // 收集脱敏后的 KV 行
+  const kvMap: Record<string, string> = {}; // 同步构建脱敏 KV 字典用于生成 summaryItems
   for (const line of lines) { // 逐行校验与脱敏
     const trimmed = line.trim(); // 去除首尾空白
     if (trimmed.length === 0 || trimmed.startsWith("#")) { // 保留空行与注释行（注释亦经 redactString 兜底）
@@ -173,62 +261,300 @@ function sanitizeKvConfigForPreview(rawText: string, redactor: Redactor): string
     const eq = m[3]!; // 保留等号格式
     const rawVal = m[4] ?? ""; // 提取原始值
     const maskedVal = isSensitiveConfigKey(key) ? "****" : redactor.redactString(rawVal); // 敏感键直接全掩码
+    kvMap[key] = maskedVal; // 记录脱敏后的 KV 键值
     out.push(`${prefix}${key}${eq}${maskedVal}`); // 组装安全 KV 行
   }
-  return kvCount > 0 ? out.join("\n") : null; // 至少存在一条有效 KV 才判定为 KV 格式
+  return kvCount > 0 ? { text: out.join("\n"), kvMap } : null; // 至少存在一条有效 KV 才判定为 KV 格式
 }
 
-function sanitizeConfigTextForPreview(rawText: string | null, redactor: Redactor): SanitizedPreviewText { // 生成 Diff 前先对 JSON/TOML/KV 两侧做结构化脱敏（修复 S03）
+function sanitizeJsonOrKvSide(
+  rawText: string | null,
+  redactor: Redactor,
+  options: { allowKv: boolean; allowJson: boolean },
+): SanitizedPreviewSide { // 按显式格式约束对 JSON 或 KV 单侧执行结构化脱敏（绝不对 .toml 回落 KV）
   if (rawText === null) { // 文件原本不存在视为空文本
-    return { kind: "empty", text: "", byteLength: 0 }; // 返回空态
+    return { kind: "empty", text: "", byteLength: 0, structuredData: null }; // 返回空态
   }
   const byteLength = Buffer.byteLength(rawText, "utf8"); // 统计原文字节长度
   if (rawText.trim().length === 0) { // 空文件安全返回空串
-    return { kind: "empty", text: "", byteLength }; // 返回空态
+    return { kind: "empty", text: "", byteLength, structuredData: null }; // 返回空态
   }
-  try {
-    const parsedJson = JSON.parse(rawText) as unknown; // 优先按 JSON 结构解析
-    if (parsedJson && typeof parsedJson === "object") { // JSON 对象或数组走结构化全量脱敏
-      const redactedObj = redactor.redactStructuredConfig(parsedJson); // 按键名、headers、env 容器脱敏所有敏感值
-      return { kind: "json", text: JSON.stringify(redactedObj, null, 2), byteLength }; // 输出脱敏后的规范 JSON
+  if (options.allowJson) {
+    try {
+      const parsedJson = JSON.parse(rawText) as unknown; // 优先按 JSON 结构解析
+      if (parsedJson && typeof parsedJson === "object") { // JSON 对象或数组走结构化全量脱敏
+        const redactedObj = redactor.redactStructuredConfig(parsedJson); // 按键名、headers、env 容器脱敏所有敏感值
+        return {
+          kind: "json",
+          text: JSON.stringify(redactedObj, null, 2),
+          byteLength,
+          structuredData: redactedObj,
+        };
+      }
+    } catch {
+      // 非 JSON 按扩展名边界决定是否允许尝试 KV
     }
-  } catch {
-    // 非 JSON 继续尝试 TOML 解析
   }
-  try {
-    const parsedToml = parseToml(rawText) as Record<string, unknown>; // 尝试按 TOML 结构解析（覆盖 Codex config.toml）
-    const redactedToml = redactor.redactStructuredConfig(parsedToml); // 对 TOML 全部表、http_headers 与 env 做结构化脱敏
-    return { kind: "toml", text: JSON.stringify(redactedToml, null, 2), byteLength }; // 输出脱敏后的结构视图用于安全 Diff
-  } catch {
-    // 非 TOML 继续尝试严格 KV 解析
+  if (options.allowKv) {
+    const sanitizedKv = sanitizeKvConfigForPreview(rawText, redactor); // 尝试按 KEY=VALUE 脱敏
+    if (sanitizedKv !== null) { // 命中 KV 格式返回脱敏文本
+      return {
+        kind: "kv",
+        text: sanitizedKv.text,
+        byteLength,
+        structuredData: sanitizedKv.kvMap,
+      };
+    }
   }
-  const sanitizedKv = sanitizeKvConfigForPreview(rawText, redactor); // 尝试按 KEY=VALUE 脱敏
-  if (sanitizedKv !== null) { // 命中 KV 格式返回脱敏文本
-    return { kind: "kv", text: sanitizedKv, byteLength }; // 返回安全 KV 文本
-  }
-  return { kind: "unknown", text: "", byteLength }; // 无法解析的未知格式严禁回显原文本（修复 S03）
+  return { kind: "unknown", text: "", byteLength }; // 无法解析的未知格式严禁回显原文本
 }
 
-export function buildRedactedDiff(beforeText: string | null, afterText: string, redactor: Redactor): string { // 先结构化脱敏再生成 Diff，未知格式仅输出操作摘要（修复 S03）
-  const beforeSanitized = sanitizeConfigTextForPreview(beforeText, redactor); // 预脱敏变更前文本
-  const afterSanitized = sanitizeConfigTextForPreview(afterText, redactor); // 预脱敏变更后文本
-  if (beforeSanitized.kind === "unknown" || afterSanitized.kind === "unknown") { // 任一侧为未知不可解析格式时保守仅返回摘要
-    const action = beforeText === null ? "create" : "update"; // 标识新建或更新操作
-    return `[已脱敏预览摘要] 未知配置格式（操作=${action}，变更前=${beforeSanitized.byteLength}B，变更后=${afterSanitized.byteLength}B；已省略原文防止未登记凭据泄露）`; // 零原文回显摘要
+function buildSafeSummaryFallback(params: {
+  path: string;
+  existed: boolean;
+  willCreate: boolean;
+  beforeText: string | null;
+  afterText: string;
+  dimension?: TakeoverDimension;
+  truncated?: boolean;
+  addedLines?: number;
+  removedLines?: number;
+  customSummary?: string;
+}): PreviewFileDiff { // 统一构造安全摘要降级 DTO（省略 beforeRedacted/afterRedacted/hunks/summaryItems）
+  const beforeBytes = params.beforeText === null ? 0 : Buffer.byteLength(params.beforeText, "utf8");
+  const afterBytes = Buffer.byteLength(params.afterText, "utf8");
+  const action = params.beforeText === null ? "create" : "update";
+  return {
+    path: params.path,
+    existed: params.existed,
+    willCreate: params.willCreate,
+    redactedDiff:
+      params.customSummary ??
+      `[已脱敏预览摘要] 未知配置格式（操作=${action}，变更前=${beforeBytes}B，变更后=${afterBytes}B；已省略原文防止未登记凭据泄露）`,
+    dimension: params.dimension,
+    format: "unknown",
+    diffMode: "safe_summary",
+    hasChanges: params.beforeText !== params.afterText,
+    addedLines: params.addedLines,
+    removedLines: params.removedLines,
+    truncated: params.truncated ?? false,
+  };
+}
+
+export interface BuildPreviewFileDiffParams { // 结构化预览差异构建入参
+  path: string; // 目标文件绝对路径
+  existed: boolean; // 当前文件是否存在
+  willCreate: boolean; // 本次接管是否新建
+  beforeText: string | null; // 变更前原文
+  afterText: string; // 变更后原文
+  redactor: Redactor; // 共享脱敏器
+  dimension?: TakeoverDimension; // 所属接管维度
+  contextLines?: number; // Diff 上下文行数（默认 3）
+}
+
+/**
+ * 统一预览差异构建入口（03 §5.1 / §5.2 / CONTRACT-005）：
+ * 串联 TOML 保格式脱敏 / JSON / KV 脱敏、有界 LCS Unified Diff 与结构化变更摘要生成。
+ */
+export function buildPreviewFileDiff(params: BuildPreviewFileDiffParams): PreviewFileDiff { // 构建完整 PreviewFileDiff DTO
+  const lowerPath = params.path.toLowerCase();
+  const isExplicitToml = lowerPath.endsWith(".toml");
+  const isExplicitJson = lowerPath.endsWith(".json") || lowerPath.endsWith(".jsonc");
+
+  // 1) 双方均为空文件（含 null -> ""）直接返回 empty 分支并省略双方全文
+  if ((params.beforeText === null || params.beforeText.trim().length === 0) && params.afterText.trim().length === 0) {
+    return {
+      path: params.path,
+      existed: params.existed,
+      willCreate: params.willCreate,
+      redactedDiff: "(无文本变化)",
+      dimension: params.dimension,
+      format: isExplicitToml ? "toml" : isExplicitJson ? "json" : "unknown",
+      diffMode: "empty",
+      hasChanges: false,
+      addedLines: 0,
+      removedLines: 0,
+      redactedCount: 0,
+      truncated: false,
+      hunks: [],
+      summaryItems: [],
+    };
   }
-  const beforeLines = beforeSanitized.kind === "empty" ? [] : beforeSanitized.text.split("\n"); // 拆分已脱敏旧文本行
-  const afterLines = afterSanitized.kind === "empty" ? [] : afterSanitized.text.split("\n"); // 拆分已脱敏新文本行
-  const diffLines: string[] = []; // 收集差异片段
-  const maxLen = Math.max(beforeLines.length, afterLines.length); // 扫描最大行号
-  for (let i = 0; i < maxLen; i += 1) { // 逐行输出脱敏后结构的增删变化
-    const b = beforeLines[i];
-    const a = afterLines[i];
-    if (b === a) continue; // 相同行跳过保持预览紧凑
-    if (b !== undefined) diffLines.push(`- ${b}`); // 输出已脱敏旧行
-    if (a !== undefined) diffLines.push(`+ ${a}`); // 输出已脱敏新行
+
+  // 2) 显式 TOML 路径严格只走原生 TOML 双侧共享脱敏（绝不回落 KV）
+  if (isExplicitToml) {
+    const tomlRes = redactTomlPair(params.beforeText, params.afterText, params.redactor);
+    if (!tomlRes.safe) {
+      return buildSafeSummaryFallback(params);
+    }
+    const diffRes = buildUnifiedDiff(tomlRes.beforeRedacted, tomlRes.afterRedacted, {
+      contextLines: params.contextLines,
+    });
+    if (diffRes.diffMode === "empty") {
+      return {
+        path: params.path,
+        existed: params.existed,
+        willCreate: params.willCreate,
+        redactedDiff: diffRes.redactedDiff,
+        dimension: params.dimension,
+        format: "toml",
+        diffMode: "empty",
+        hasChanges: false,
+        addedLines: 0,
+        removedLines: 0,
+        redactedCount: tomlRes.redactedCount,
+        truncated: false,
+        hunks: [],
+        summaryItems: [],
+      };
+    }
+    if (diffRes.diffMode === "safe_summary") {
+      return {
+        path: params.path,
+        existed: params.existed,
+        willCreate: params.willCreate,
+        redactedDiff: tomlRes.sharedRedactor.redactString(diffRes.redactedDiff),
+        dimension: params.dimension,
+        format: "toml",
+        diffMode: "safe_summary",
+        hasChanges: true,
+        addedLines: diffRes.addedLines,
+        removedLines: diffRes.removedLines,
+        redactedCount: tomlRes.redactedCount,
+        truncated: diffRes.truncated,
+      };
+    }
+
+    const safeBeforeObj = tomlRes.beforeData ? tomlRes.sharedRedactor.redactStructuredConfig(tomlRes.beforeData) : null;
+    const safeAfterObj = tomlRes.afterData ? tomlRes.sharedRedactor.redactStructuredConfig(tomlRes.afterData) : null;
+    const summaryItems = collectStructuredSummaryItems(safeBeforeObj, safeAfterObj, tomlRes.sharedRedactor);
+    return {
+      path: params.path,
+      existed: params.existed,
+      willCreate: params.willCreate,
+      redactedDiff: tomlRes.sharedRedactor.redactString(diffRes.redactedDiff),
+      dimension: params.dimension,
+      format: "toml",
+      diffMode: "unified",
+      hasChanges: true,
+      addedLines: diffRes.addedLines,
+      removedLines: diffRes.removedLines,
+      redactedCount: tomlRes.redactedCount,
+      truncated: false,
+      hunks: diffRes.hunks,
+      beforeRedacted: tomlRes.beforeRedacted,
+      afterRedacted: tomlRes.afterRedacted,
+      summaryItems,
+    };
   }
-  const raw = diffLines.length > 0 ? diffLines.join("\n") : "(无文本变化)"; // 汇总差异文本
-  return redactor.redactString(raw); // 最终再经 Redactor 兜底清洗后返回
+
+  // 3) 显式 JSON 或无扩展名时先按 JSON/KV 规则解析；若无扩展名且均失败，再谨慎尝试原生 TOML
+  const beforeSide = sanitizeJsonOrKvSide(params.beforeText, params.redactor, {
+    allowJson: true,
+    allowKv: !isExplicitJson,
+  });
+  const afterSide = sanitizeJsonOrKvSide(params.afterText, params.redactor, {
+    allowJson: true,
+    allowKv: !isExplicitJson,
+  });
+
+  if ((beforeSide.kind === "unknown" || afterSide.kind === "unknown") && !isExplicitJson) {
+    // 兼容无路径调用 buildRedactedDiff 传入合法 TOML 文本的场景
+    const tryToml = redactTomlPair(params.beforeText, params.afterText, params.redactor);
+    if (tryToml.safe && tryToml.format === "toml") {
+      return buildPreviewFileDiff({ ...params, path: `${params.path}.toml` });
+    }
+  }
+
+  if (beforeSide.kind === "unknown" || afterSide.kind === "unknown") {
+    return buildSafeSummaryFallback(params); // 任一侧为未知不可解析格式时降级安全摘要
+  }
+
+  const format: "json" | "kv" | "unknown" =
+    beforeSide.kind === "json" || afterSide.kind === "json"
+      ? "json"
+      : beforeSide.kind === "kv" || afterSide.kind === "kv"
+        ? "kv"
+        : "unknown";
+
+  const diffRes = buildUnifiedDiff(beforeSide.text, afterSide.text, {
+    contextLines: params.contextLines,
+  });
+
+  if (diffRes.diffMode === "empty") {
+    return {
+      path: params.path,
+      existed: params.existed,
+      willCreate: params.willCreate,
+      redactedDiff: diffRes.redactedDiff,
+      dimension: params.dimension,
+      format,
+      diffMode: "empty",
+      hasChanges: false,
+      addedLines: 0,
+      removedLines: 0,
+      truncated: false,
+      hunks: [],
+      summaryItems: [],
+    };
+  }
+
+  if (diffRes.diffMode === "safe_summary") {
+    return {
+      path: params.path,
+      existed: params.existed,
+      willCreate: params.willCreate,
+      redactedDiff: params.redactor.redactString(diffRes.redactedDiff),
+      dimension: params.dimension,
+      format,
+      diffMode: "safe_summary",
+      hasChanges: true,
+      addedLines: diffRes.addedLines,
+      removedLines: diffRes.removedLines,
+      truncated: diffRes.truncated,
+    };
+  }
+
+  const summaryItems = collectStructuredSummaryItems(
+    beforeSide.structuredData ?? null,
+    afterSide.structuredData ?? null,
+    params.redactor,
+  );
+  return {
+    path: params.path,
+    existed: params.existed,
+    willCreate: params.willCreate,
+    redactedDiff: params.redactor.redactString(diffRes.redactedDiff),
+    dimension: params.dimension,
+    format,
+    diffMode: "unified",
+    hasChanges: true,
+    addedLines: diffRes.addedLines,
+    removedLines: diffRes.removedLines,
+    truncated: false,
+    hunks: diffRes.hunks,
+    beforeRedacted: params.redactor.redactString(beforeSide.text),
+    afterRedacted: params.redactor.redactString(afterSide.text),
+    summaryItems,
+  };
+}
+
+export function buildRedactedDiff(
+  beforeText: string | null,
+  afterText: string,
+  redactor: Redactor,
+  options?: { filePath?: string; dimension?: TakeoverDimension; contextLines?: number },
+): string { // 保持既有字符串签名向后兼容，内部委托 buildPreviewFileDiff 复用统一脱敏与有界 LCS 引擎
+  return buildPreviewFileDiff({
+    path: options?.filePath ?? "__inline_preview__",
+    existed: beforeText !== null,
+    willCreate: beforeText === null,
+    beforeText,
+    afterText,
+    redactor,
+    dimension: options?.dimension,
+    contextLines: options?.contextLines,
+  }).redactedDiff;
 }
 
 export async function collectAnchors(paths: readonly string[]): Promise<FileVersionAnchor[]> { // 批量只读采集目标文件版本锚点
