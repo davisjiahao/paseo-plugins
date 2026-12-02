@@ -81,6 +81,7 @@ import {
   resolveSafeWorkspaceDir,
   resolveSafeWorktreeDir,
   runGit,
+  runGitRaw, // 改动原因：引入原始 Git 执行器以严格校验单次原子快照退出码与 stderr；业务背景：CR-Fix R2 锁内 for-each-ref 须 fail-closed 拦截非零退出或诊断输出；影响范围：server/provisioner.ts
 } from "./git-exec";
 import {
   MultiRepoIndex,
@@ -1624,8 +1625,14 @@ async function readWorktreeRemovalIdentity(worktreePath: string) { // 同时记�
   return { realPath, adminPath, identity }; // 进入删除前复核使用这份快照
 } // 完成物理身份取证
 
-type WorktreeRemovalValidation = void | { // 改动原因：允许移除校验返回锁内复核钩子；业务背景：CR-Fix P1-1 关闭并行基准计数与持锁移除之间的引用漂移窗口；影响范围：removeVerifiedWorktree 与 detachRepo
-  readonly reverifyLocked?: () => Promise<void>; // 在持有 HEAD.lock 且 HEAD SHA 确认不变后执行的二次引用锚点核验
+interface WorktreeRemovalReverifyContext { // 改动原因：向锁内复核回调传入分支、已验证 HEAD 与管理目录路径；业务背景：CR-Fix R2 消除 symbolic-ref 后命名分支未重核 HEAD 的回归，并支持无子进程校验 <adminPath>/HEAD；影响范围：removeVerifiedWorktree 与 detachRepo
+  readonly branch: string; // 当前 symbolic-ref 读取的具名分支完整引用名（游离 HEAD 时为空字符串）
+  readonly verifiedHeadSha: string | null; // 加锁前已验证并冻结的 HEAD 提交 SHA（明确 unborn 时为 null）
+  readonly adminPath: string; // 受管 worktree 的真实 Git 管理目录绝对路径
+} // 结束 WorktreeRemovalReverifyContext 定义
+
+type WorktreeRemovalValidation = void | { // 改动原因：允许移除校验返回锁内复核钩子；业务背景：CR-Fix P1-1/R2 关闭并行基准计数与持锁移除之间的引用漂移窗口；影响范围：removeVerifiedWorktree 与 detachRepo
+  readonly reverifyLocked?: (ctx: WorktreeRemovalReverifyContext) => Promise<void>; // 在持有 HEAD.lock 且完成 symbolic-ref 与游离可达性检查后执行的末尾原子核验
 }; // 结束 WorktreeRemovalValidation 定义
 
 async function removeVerifiedWorktree( // 为插件自己控制的 Git 删除提供跨进程 HEAD 写保护
@@ -1647,14 +1654,16 @@ async function removeVerifiedWorktree( // 为插件自己控制的 Git 删除提
   try { // 将锁持有到真正的 worktree remove 退出
     const current = await readWorktreeRemovalIdentity(worktreePath); // 检测安全检查期间的物理目录替换
     if (current.realPath !== target.realPath || current.adminPath !== target.adminPath || current.identity !== target.identity) throw new Error("工作树身份已变化，保留现场"); // 不在替换目标上执行删除
-    if (await readWorktreeHead(worktreePath) !== verifiedHeadSha) throw new Error("工作树 HEAD 已变化，保留现场"); // 持 Git 锁优先复核刚通过检查的 SHA
-    await validation?.reverifyLocked?.(); // 改动原因：在持 HEAD.lock 且 HEAD 不变后执行引用锚点复核；业务背景：CR-Fix P1-1 拦截并行安全检查期间回退/接管/删除的基准与 @{u}；影响范围：普通卸载移除前门禁
     const branch = (await runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"], { allowExit: [1] })).trim(); // 识别当前 HEAD 是否依赖工作树自身的引用
     if (!branch && verifiedHeadSha && !force) { // 普通移除仍要求游离提交已有共享引用，人工确认的强删可保留不可达提交后移除
       const durable = await runGit(worktreePath, ["for-each-ref", "--contains", verifiedHeadSha, "--count=1", "refs/heads", "refs/remotes", "refs/tags"]); // 校验普通移除当时的共享可达性
       if (!durable.trim()) throw new Error("detached HEAD 缺少持久引用，保留现场"); // 普通移除拒绝没有共享引用的游离提交
-      if (await readWorktreeHead(worktreePath) !== verifiedHeadSha) throw new Error("工作树 HEAD 已变化，保留现场"); // 游离提交持久引用探测后再次核对 HEAD 未变
     } // 完成普通移除的共享引用检查
+    if (validation?.reverifyLocked) { // 改动原因：紧邻保护引用写入与 remove 之前统一执行单次原子锁内复核；业务背景：CR-Fix R2 恢复末尾 HEAD 确认序并消除命名分支绕过回归；影响范围：detachRepo 普通卸载
+      await validation.reverifyLocked({ branch, verifiedHeadSha, adminPath: target.adminPath }); // 由单次原子快照同步核验 HEAD + upstream + 全部基准候选
+    } else { // 改动原因：归档、建区补偿与人工强删在末尾统一执行全路径 HEAD 核验；业务背景：CR-Fix R2 消除命名分支在 symbolic-ref 期间被外部推进绕过；影响范围：cleanupArchivedMultiRepo / removeUnchangedWorktree / detachRepo(force)
+      if (await readWorktreeHead(worktreePath) !== verifiedHeadSha) throw new Error("工作树 HEAD 已变化，保留现场"); // 游离可达性探测与移除前确认 HEAD 未变
+    } // 结束锁内末尾统一确认
     if (!branch && verifiedHeadSha) { // 普通和强制移除都要在共享引用可变时保护已复核的游离提交
       const preservedRef = `refs/paseo/preserved-detached/${Date.now()}-${crypto.randomUUID()}-${verifiedHeadSha.slice(0, 12)}`; // 以时间、随机值和短 SHA 生成合法且可定位的恢复引用名
       await runGit(repoRoot, ["update-ref", "--no-deref", preservedRef, verifiedHeadSha, ""]); // 原子新建源仓直接引用且禁止覆盖，写入失败即停止删盘并保留 Git 诊断
@@ -2102,8 +2111,12 @@ export function parsePorcelainStatusZ(statusOutput: string): {
   return { dirtyCount, untrackedCount, sensitiveIgnoredFiles };
 }
 
-interface RefAnchor { // 改动原因：定义安全检查命中的引用锚点结构；业务背景：CR-Fix P1-1 供锁内复核验证引用名称与 SHA 未变；影响范围：server/provisioner.ts
-  readonly ref: string; // 本轮命中的引用表达式
+const GIT_COMMIT_SHA_REGEX = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/; // 改动原因：校验原子快照中提交 SHA 格式；业务背景：CR-Fix R2 仅接受标准 40 位 SHA-1 与 64 位 SHA-256 小写十六进制；影响范围：parseForEachRefSnapshot
+const GIT_HEX_SHA_INPUT_REGEX = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i; // 改动原因：识别不可变 40/64 位十六进制 SHA 基准输入；业务背景：CR-Fix R2 仅对不可变 SHA 允许 fullRef=null；影响范围：resolveAnchorFullRef 与 resolveWinningBaseFromSnapshot
+
+interface RefAnchor { // 改动原因：扩展安全检查引用锚点结构补齐规范完整引用名；业务背景：CR-Fix R2 供锁内单次 for-each-ref 精确查表核对 @{u} 与基准候选；影响范围：server/provisioner.ts
+  readonly ref: string; // 本轮命中的引用表达式（如 @{u}、refs/remotes/origin/main 或短名）
+  readonly fullRef: string | null; // 规范完整引用名（refs/...，仅不可变 40/64 位原始 SHA 基准允许为 null）
   readonly sha: string; // 探测当时解析出的精确提交 SHA
 } // 结束 RefAnchor 定义
 
@@ -2123,13 +2136,181 @@ function getUnpushedCandidateRefs(baseBranch: string): readonly string[] { // �
   return ["@{u}", ...getAheadOfBaseCandidateRefs(baseBranch)]; // 优先独立 upstream，缺失时依次回退基准分支候选
 } // 结束 getUnpushedCandidateRefs
 
-async function probeFirstCommitRef(worktreePath: string, refs: readonly string[]): Promise<RefAnchor | null> { // 改动原因：提取按优先级探测首存在提交引用的共享助手；业务背景：CR-Fix P1-1 供锁内复核重算当前首选基准引用；影响范围：reverifyLocked
-  for (const ref of refs) { // 按优先级依次探测候选引用
-    const sha = await probeGitCommit(worktreePath, ref); // 命令失败直接抛错，仅安静缺失返回 null
-    if (sha !== null) return { ref, sha }; // 返回首个命中引用的名称与精确 SHA
-  } // 结束候选遍历
-  return null; // 全部候选引用均安静缺失
-} // 结束 probeFirstCommitRef
+function getBaseDwimCandidateFullRefs(baseBranch: string): readonly string[] { // 改动原因：按 Git DWIM 规则展开基准短名完整引用候选序；业务背景：CR-Fix R2 供锁内单次 for-each-ref 精准覆盖全部基准候选并按优先级查表；影响范围：reverifyLockedWithAtomicSnapshot 与 resolveWinningBaseFromSnapshot
+  if (baseBranch.startsWith("refs/")) return [baseBranch]; // 已以 refs/ 开头时仅匹配精确完整引用名
+  return [ // 非 refs/ 开头时依次展开 Git rev-parse 五级完整引用命名空间
+    `refs/${baseBranch}`, // DWIM 规则 2：refs/<name>
+    `refs/tags/${baseBranch}`, // DWIM 规则 3：refs/tags/<name>
+    `refs/heads/${baseBranch}`, // DWIM 规则 4：refs/heads/<name>
+    `refs/remotes/${baseBranch}`, // DWIM 规则 5：refs/remotes/<name>
+    `refs/remotes/${baseBranch}/HEAD`, // DWIM 规则 6：refs/remotes/<name>/HEAD
+  ]; // 结束 DWIM 候选序
+} // 结束 getBaseDwimCandidateFullRefs
+
+async function resolveSymbolicFullName(worktreePath: string, ref: string): Promise<string | null> { // 改动原因：解析短名或 @{u} 的规范完整引用名；业务背景：CR-Fix R2 供锁内单次快照精确查表并识别不可变原始 SHA；影响范围：resolveAnchorFullRef
+  const result = await runGitRaw(worktreePath, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", ref]); // 查询引用对应的规范 refs/... 全名
+  const stdout = result.stdout.trim(); // 剥离末尾换行
+  if (!result.errorMessage && !result.signal && !result.killed && !result.timedOut && !result.stderr.trim()) { // 存在诊断输出或异常终止时严禁当作合法缺失
+    if (result.code === 0) { // 成功退出时区分完整引用名与非符号输入
+      if (!stdout) return null; // 原始 SHA 或游离 HEAD 无符号引用名
+      if (stdout.startsWith("refs/")) return stdout; // 返回规范完整引用名
+    } else if (result.code === 1 && !stdout) { // 安静退出 1 且无输出视为未解析
+      return null; // 交由调用方按上下文决定是否 fail-closed
+    } // 结束退出码分支
+  } // 结束输出安全校验
+  throw new Error(`无法确认引用 ${ref} 的完整引用名 (code=${String(result.code)})`); // 非法输出或探测故障一律 fail-closed 阻断
+} // 结束 resolveSymbolicFullName
+
+async function resolveAnchorFullRef( // 改动原因：补齐命中引用的规范 fullRef 并校验非 SHA 回退；业务背景：CR-Fix R2 保持标准全名零额外 Git 调用且确保短名/@{u} 可精确查表；影响范围：countUnpushedCommits 与 inspectAheadOfBase
+  worktreePath: string, // 目标工作树目录
+  ref: string, // 命中的引用表达式
+  baseBranch: string, // 当前服务配置的基准分支
+): Promise<string | null> { // 返回规范 fullRef（仅不可变原始 SHA 基准允许为 null）
+  if (ref === `refs/remotes/origin/${baseBranch}` || ref === `refs/heads/${baseBranch}`) { // 候选 ①/② 本身已是规范完整引用名
+    return ref; // 直接复用，零额外 Git 子进程开销
+  } // 结束标准全名直通分支
+  if (ref === "@{u}") { // 命中独立上游 @{u} 时必须取得规范完整引用名
+    const fullRef = await resolveSymbolicFullName(worktreePath, "@{u}"); // 解析 @{u} 对应的真实引用全名
+    if (!fullRef) throw new Error("无法解析上游跟踪分支 @{u} 的完整引用名"); // 缺失或失败即 fail-closed 视为未知
+    return fullRef; // 返回规范 upstream 引用名
+  } // 结束 @{u} 完整引用解析
+  const fullRef = await resolveSymbolicFullName(worktreePath, ref); // 仅当回退命中短名 ${baseBranch} 时解析完整引用名
+  if (!fullRef && !GIT_HEX_SHA_INPUT_REGEX.test(ref)) { // 仅允许 40/64 位不可变十六进制 SHA 的 fullRef 为 null
+    throw new Error(`无法解析基准引用 ${ref} 的完整引用名`); // 非 SHA 表达式无法取得 fullRef 时 fail-closed
+  } // 结束短名 fullRef 校验
+  return fullRef; // 返回规范 fullRef 或不可变 SHA 对应的 null
+} // 结束 resolveAnchorFullRef
+
+interface ForEachRefRow { // 改动原因：定义单次原子 for-each-ref 解析后的单条引用状态；业务背景：CR-Fix R2 支撑同快照核对 HEAD、upstream 与基准；影响范围：parseForEachRefSnapshot 与 reverifyLockedWithAtomicSnapshot
+  readonly refname: string; // 完整引用名 %(refname)
+  readonly symref: string; // 符号引用目标 %(symref)（非符号引用为空）
+  readonly commitSha: string | null; // 剥离附注标签后的提交 SHA（非提交指向为 null）
+  readonly upstream: string; // 分支上游跟踪完整引用名 %(upstream)
+  readonly trackshort: string; // 与 locale 无关的上游相对状态 %(upstream:trackshort)
+} // 结束 ForEachRefRow 定义
+
+function parseForEachRefSnapshot(rawStdout: string): Map<string, ForEachRefRow> { // 改动原因：严格解析单次 for-each-ref 8 列输出；业务背景：CR-Fix R2 对任意格式错乱、缺失字段或非法 SHA 一律 fail-closed；影响范围：reverifyLockedWithAtomicSnapshot
+  const rows = new Map<string, ForEachRefRow>(); // 以精确完整引用名为键存储，防止 glob 误匹配
+  if (rawStdout === "") return rows; // 无匹配引用时返回空表由上层校验缺失
+  const lines = rawStdout.replace(/\r?\n$/, "").split(/\r?\n/); // 仅剥离末尾换行避免误裁尾部的空制表列
+  for (const line of lines) { // 逐行解析引用记录
+    if (!line) throw new Error("[REPO_NOT_CLEAN] Git 引用快照存在空行，保留现场"); // 拒绝异常空行
+    const cols = line.split("\t"); // 按单制表符拆分为严格 8 列
+    if (cols.length !== 8) throw new Error("[REPO_NOT_CLEAN] Git 引用快照列数异常，保留现场"); // 列数不符一律 fail-closed
+    const [refname, symref, objecttype, objectname, peeledType, peeledName, upstream, trackshort] = cols as [string, string, string, string, string, string, string, string]; // 解构 8 列快照字段
+    if (!refname.startsWith("refs/") || !objecttype) throw new Error("[REPO_NOT_CLEAN] Git 引用快照字段异常，保留现场"); // 校验引用名与对象类型非空
+    let commitSha: string | null = null; // 初始化剥离后的提交 SHA
+    if (objecttype === "commit") { // 直接指向提交的引用
+      if (!GIT_COMMIT_SHA_REGEX.test(objectname)) throw new Error("[REPO_NOT_CLEAN] Git 引用快照提交 SHA 非法，保留现场"); // 校验 40/64 位十六进制 SHA
+      commitSha = objectname; // 记录有效提交 SHA
+    } else if (objecttype === "tag" && peeledType === "commit") { // 附注标签最终剥离指向提交
+      if (!GIT_COMMIT_SHA_REGEX.test(peeledName)) throw new Error("[REPO_NOT_CLEAN] Git 标签剥离提交 SHA 非法，保留现场"); // 校验剥离后的提交 SHA
+      commitSha = peeledName; // 记录剥离提交 SHA
+    } // 指向 tree/blob 的非提交引用保留 commitSha=null
+    rows.set(refname, { refname, symref, commitSha, upstream, trackshort }); // 以精确 refname 建表
+  } // 结束逐行解析
+  return rows; // 返回精确引用映射表
+} // 结束 parseForEachRefSnapshot
+
+function resolveWinningBaseFromSnapshot( // 改动原因：按与 inspectAheadOfBase 相同优先级从单次原子快照推算胜出基准锚点；业务背景：CR-Fix R2 拦截基准回退、删除与高优先级接管；影响范围：reverifyLockedWithAtomicSnapshot
+  baseBranch: string, // 服务配置的基准分支
+  aheadOfBaseAnchor: RefAnchor, // 写后检查记录的基准锚点
+  rows: ReadonlyMap<string, ForEachRefRow>, // 单次原子 for-each-ref 查找表
+): RefAnchor | null { // 返回当前快照下胜出的基准锚点，全部缺失返回 null
+  const remoteBaseRef = `refs/remotes/origin/${baseBranch}`; // 候选 ①：标准远端跟踪分支
+  const remoteRow = rows.get(remoteBaseRef); // 精确查表匹配候选 ①
+  if (remoteRow?.commitSha) return { ref: remoteBaseRef, fullRef: remoteBaseRef, sha: remoteRow.commitSha }; // 命中远端基准分支
+  const localBaseRef = `refs/heads/${baseBranch}`; // 候选 ②：标准本地分支全名
+  const localRow = rows.get(localBaseRef); // 精确查表匹配候选 ②
+  if (localRow?.commitSha) return { ref: localBaseRef, fullRef: localBaseRef, sha: localRow.commitSha }; // 命中本地基准分支
+  for (const dwimRef of getBaseDwimCandidateFullRefs(baseBranch)) { // 候选 ③：按 Git DWIM 顺序查表
+    const dwimRow = rows.get(dwimRef); // 精确查表匹配当前 DWIM 候选
+    if (dwimRow?.commitSha) { // 命中首个有效提交的 DWIM 候选
+      const resolvedFullRef = dwimRow.symref.startsWith("refs/") ? dwimRow.symref : dwimRow.refname; // 符号引用解引用至目标完整引用名以对齐 symbolic-full-name
+      return { ref: baseBranch, fullRef: resolvedFullRef, sha: dwimRow.commitSha }; // 返回短名基准锚点
+    } // 结束单条 DWIM 候选判断
+  } // 结束 DWIM 顺序遍历
+  if (aheadOfBaseAnchor.ref === baseBranch && aheadOfBaseAnchor.fullRef === null && GIT_HEX_SHA_INPUT_REGEX.test(baseBranch)) { // 全部引用缺失且原锚点为不可变原始 SHA
+    return { ref: baseBranch, fullRef: null, sha: aheadOfBaseAnchor.sha }; // 沿用不可变原始 SHA 基准
+  } // 结束不可变原始 SHA 兜底
+  return null; // 全部基准候选均不存在
+} // 结束 resolveWinningBaseFromSnapshot
+
+async function reverifyLockedWithAtomicSnapshot( // 改动原因：在持有 HEAD.lock 期间通过一次 fs.readFile 与一次 git for-each-ref 完成原子复核；业务背景：CR-Fix R2 关闭锁内双命令窗口、拦截无上游变可用与改向/取消、并恢复具名分支末尾 HEAD 核验；影响范围：detachRepo 普通卸载
+  worktreePath: string, // 受管工作树路径
+  baseBranch: string, // 目标服务基准分支配置
+  ctx: WorktreeRemovalReverifyContext, // 锁内收集的 branch / verifiedHeadSha / adminPath 上下文
+  aheadOfBaseAnchor: RefAnchor | null, // 写后检查命中的基准引用锚点
+  unpushedAnchor: RefAnchor | null, // 写后检查命中的独立 @{u} 锚点
+): Promise<void> { // 校验全部通过正常返回，任一异常或漂移抛错拒删
+  const { branch, verifiedHeadSha, adminPath } = ctx; // 解构锁内上下文
+  if (verifiedHeadSha === null) { // 明确 unborn HEAD 走末尾精确无提交确认
+    if (await readWorktreeHead(worktreePath) !== null) throw new Error("工作树 HEAD 已变化，保留现场"); // 锁前新增提交即立即阻断
+    return; // 确认仍为 unborn HEAD
+  } // 结束 unborn HEAD 分支
+  if (!aheadOfBaseAnchor) { // 非 unborn HEAD 却缺少基准锚点时 fail-closed 阻断
+    throw new Error(`[REPO_NOT_CLEAN] 无法确认基准分支 ${baseBranch} 引用锚点，保留现场`); // 拒绝删盘并进入双向补偿
+  } // 结束基准锚点存在性校验
+  if (branch === "" && unpushedAnchor?.ref === "@{u}") { // 游离 HEAD 不可能拥有 @{u}，说明 HEAD 刚脱离分支
+    throw new Error("[REPO_NOT_CLEAN] 工作树在复验期间脱离分支，保留现场"); // fail-closed 阻断
+  } // 结束游离与 @{u} 互斥守卫
+  const headFileContent = (await fs.readFile(path.join(adminPath, "HEAD"), "utf8")).trim(); // 已持 HEAD.lock 且确认 files 引用后端后无子进程校验 HEAD 原文
+  if (branch !== "") { // 命名分支校验 HEAD 文件指向同一 refs/heads/*
+    if (!branch.startsWith("refs/heads/") || headFileContent !== `ref: ${branch}`) throw new Error("工作树 HEAD 已变化，保留现场"); // HEAD 文件不匹配时拒绝删盘
+  } else if (headFileContent !== verifiedHeadSha) { // 游离 HEAD 校验 HEAD 文件内容严格等于已验证提交 SHA
+    throw new Error("工作树 HEAD 已变化，保留现场"); // 游离 HEAD 变更时拒绝删盘
+  } // 结束 <adminPath>/HEAD 无子进程核对
+
+  const patternSet = new Set<string>([ // 合并去重单次 for-each-ref 查询模式（全部为完整 refs/... 前缀）
+    `refs/remotes/origin/${baseBranch}`, // 基准候选 ①
+    `refs/heads/${baseBranch}`, // 基准候选 ②
+    ...getBaseDwimCandidateFullRefs(baseBranch), // 基准候选 ③ DWIM 全量模式
+  ]); // 结束基准模式收集
+  if (branch !== "") patternSet.add(branch); // 命名分支同步读取当前分支提交与上游跟踪信息
+  if (unpushedAnchor?.ref === "@{u}" && unpushedAnchor.fullRef) patternSet.add(unpushedAnchor.fullRef); // 独立 @{u} 同步读取上游引用提交
+
+  const snapshotResult = await runGitRaw(worktreePath, [ // 唯一的 1 次 git for-each-ref 原子读取全部相关引用状态（兼容 Git 2.34+，禁用 --include-root-refs）
+    "for-each-ref",
+    "--format=%(refname)%09%(symref)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)%09%(upstream)%09%(upstream:trackshort)",
+    "--",
+    ...patternSet,
+  ]); // 完成锁内单次原子快照探测
+  if (snapshotResult.errorMessage || snapshotResult.signal || snapshotResult.killed || snapshotResult.timedOut || snapshotResult.code !== 0 || snapshotResult.stderr.trim().length > 0) { // 任意运行错误、非零退出或 stderr 诊断均 fail-closed
+    throw new Error(`[REPO_NOT_CLEAN] 无法原子核验 Git 引用状态 (code=${String(snapshotResult.code)})，保留现场`); // 阻断删盘并触发释锁与双向补偿
+  } // 结束命令状态核验
+
+  const rows = parseForEachRefSnapshot(snapshotResult.stdout); // 严格校验 8 列格式与 SHA 后建立精确查表映射
+  if (branch !== "") { // 命名分支同快照核对当前分支提交及上游跟踪全状态
+    const branchRow = rows.get(branch); // 精确查找当前分支记录
+    if (!branchRow?.commitSha || branchRow.commitSha !== verifiedHeadSha) { // 确认共享分支未在锁前或 symbolic-ref 期间被外部推进或修改
+      throw new Error("工作树 HEAD 已变化，保留现场"); // 拦截命名分支推进回归
+    } // 结束命名分支 SHA 校验
+    if (unpushedAnchor?.ref === "@{u}") { // 本轮命中独立 @{u} 时全量核对上游配置、相对状态与目标 SHA
+      if (!unpushedAnchor.fullRef || branchRow.upstream !== unpushedAnchor.fullRef) { // 拦截上游改向或取消 upstream
+        throw new Error("[REPO_NOT_CLEAN] 上游跟踪分支 @{u} 配置在复验期间发生变化，保留现场"); // 阻断删盘并补偿
+      } // 结束 upstream 目标一致性校验
+      if (branchRow.trackshort !== "=" && branchRow.trackshort !== "<") { // 拒绝 gone("")、ahead(">") 与 diverged("<>")
+        throw new Error("[REPO_NOT_CLEAN] 上游跟踪分支 @{u} 在复验期间不再同步或已失效，保留现场"); // 阻断删盘并补偿
+      } // 结束与 locale 无关的上游相对状态校验
+      const upstreamRow = rows.get(unpushedAnchor.fullRef); // 精确查找上游引用记录
+      if (!upstreamRow?.commitSha || upstreamRow.commitSha !== unpushedAnchor.sha) { // 拦截上游引用被删除或回退
+        throw new Error("[REPO_NOT_CLEAN] 上游跟踪分支 @{u} 在复验期间发生变化，保留现场"); // 阻断删盘并补偿
+      } // 结束上游 SHA 一致性校验
+    } else if (branchRow.trackshort !== "") { // 本轮无可用 @{u}（未配置或 [gone]）时，一旦锁前新绑定或恢复可用上游，trackshort 必变为非空
+      throw new Error("[REPO_NOT_CLEAN] 分支在复验期间新增或恢复了可用上游跟踪分支，保留现场"); // 拦截缺上游变可用落后上游绕过
+    } // 结束上游跟踪全状态校验
+  } // 结束命名分支检查
+
+  const currentBaseAnchor = resolveWinningBaseFromSnapshot(baseBranch, aheadOfBaseAnchor, rows); // 在同一原子快照内重算胜出基准
+  if ( // 胜出基准的 ref、sha 及（若非 null）fullRef 必须与本轮检查完全一致
+    !currentBaseAnchor ||
+    currentBaseAnchor.ref !== aheadOfBaseAnchor.ref ||
+    currentBaseAnchor.sha !== aheadOfBaseAnchor.sha ||
+    currentBaseAnchor.fullRef !== aheadOfBaseAnchor.fullRef
+  ) {
+    throw new Error(`[REPO_NOT_CLEAN] 基准引用 ${aheadOfBaseAnchor.ref} 在复验期间发生变化，保留现场`); // 阻断删盘并恢复原 Meta
+  } // 结束基准锚点核对
+} // 结束 reverifyLockedWithAtomicSnapshot
 
 async function countCommitsSinceRef(worktreePath: string, ref: string, head: string): Promise<RefCommitCount | null> { // 统一缺失引用、冻结 SHA 计数与有效零计数的区别
   const refSha = await probeGitCommit(worktreePath, ref); // 先探测并锁定该引用当前的精确提交 SHA
@@ -2142,13 +2323,17 @@ async function countUnpushedCommits( // 读取归档依赖的未推送状态与�
   baseBranch: string, // 无上游时使用的业务基线
   head: string | null | undefined, // SHA、明确 unborn、未知
   countSinceRef: CountCommitsSinceRef, // 同一轮没有上游时可复用领先基准的计数
+  resolveFullRef?: (ref: string) => Promise<string | null>, // 改动原因：卸载路径按需解析规范 fullRef；业务背景：CR-Fix R2 供锁内原子快照校验且不增加归档路径 Git 调用；影响范围：countUnpushedCommits
 ): Promise<{ unpushedCount: number; unpushedUnknown: boolean; warning?: string; anchor: RefAnchor | null }> { // 保留原有风险字段并在内部记录锚点
   if (head === null) return { unpushedCount: 0, unpushedUnknown: false, anchor: null }; // 只有已证实无初始提交才直接返回零
   try { // 任一真实失败都必须阻断删除
     if (head === undefined) throw new Error("无法确认 HEAD 提交"); // 保留 HEAD 故障诊断
     for (const ref of getUnpushedCandidateRefs(baseBranch)) { // 仅在引用确实缺失时按原优先级尝试后备
       const result = await countSinceRef(ref, head); // Git 异常由外层捕获并标记未知
-      if (result !== null) return { unpushedCount: result.count, unpushedUnknown: false, anchor: { ref: result.ref, sha: result.refSha } }; // 精确接受有效零计数并记录命中的引用锚点
+      if (result !== null) { // 命中可用对比引用并构造完整锚点
+        const fullRef = resolveFullRef ? await resolveFullRef(result.ref) : null; // 卸载检查解析 @{u} 或短名规范 fullRef
+        return { unpushedCount: result.count, unpushedUnknown: false, anchor: { ref: result.ref, fullRef, sha: result.refSha } }; // 精确接受有效零计数并记录命中的引用锚点
+      } // 结束命中引用处理
     } // 完成基准候选探测
     throw new Error(`未配置 upstream 且无法解析基准分支 ${baseBranch}`); // 没有可用对照时保留现场
   } catch (error) { // 暴露可诊断的未知来源，禁止回退为安全
@@ -2183,27 +2368,28 @@ async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
   repo: RepoBinding, // 当前受管仓绑定
   readHead: () => Promise<string | null>, // 同一轮卸载的两个检查维度共用 HEAD 读取
   countSinceRef: CountCommitsSinceRef = (ref, head) => countCommitsSinceRef(repo.worktreePath, ref, head), // 归档单独计算，卸载注入仅本轮共享的计数
+  resolveFullRef?: (ref: string) => Promise<string | null>, // 改动原因：透传卸载路径的完整引用名解析器；业务背景：CR-Fix R2 补齐 @{u} 规范引用名；影响范围：inspectRepoSafety
 ): Promise<{ item: RepoArchiveCheckItem; unpushedAnchor: RefAnchor | null }> { // 保持归档字段并在内部附带未推送锚点
   if (!(await pathExists(repo.worktreePath))) {
-    return {
-      item: {
-        repoId: repo.id,
-        alias: repo.alias,
-        worktreePath: repo.worktreePath,
-        branch: repo.branch,
-        dirtyCount: 0,
-        untrackedCount: 0,
-        unpushedCount: 0,
-        unpushedUnknown: false,
-        detachedHead: false,
-        unreachableCommit: false,
-        submoduleInitialized: false,
-        sensitiveIgnoredCount: 0,
-        safeToRemove: true,
-        warning: "worktree 目录已不存在，归档时将仅清理 Git 元数据",
-      },
-      unpushedAnchor: null,
-    };
+    return { // 改动原因：补齐缺失目录分支及内部锚点的逐行中文说明；业务背景：CR-Fix R2 P2；影响范围：inspectRepoSafety
+      item: { // 缺失工作树时按仅清理 Git 元数据构建兼容安全明细
+        repoId: repo.id, // 目标服务仓库 ID
+        alias: repo.alias, // 目标服务别名
+        worktreePath: repo.worktreePath, // 已缺失的工作树目录路径
+        branch: repo.branch, // 受管分支名
+        dirtyCount: 0, // 目录已不存在，无未提交改动
+        untrackedCount: 0, // 目录已不存在，无未跟踪文件
+        unpushedCount: 0, // 目录已不存在，无本地未推送计数
+        unpushedUnknown: false, // 已确定目录缺失，不标记为未推送未知
+        detachedHead: false, // 无工作树不处于游离态
+        unreachableCommit: false, // 无工作树不涉及孤立游离提交
+        submoduleInitialized: false, // 无工作树不存在已初始化子模块
+        sensitiveIgnoredCount: 0, // 无工作树不存在敏感 ignored 文件
+        safeToRemove: true, // 允许进入仅 prune 元数据的清理路径
+        warning: "worktree 目录已不存在，归档时将仅清理 Git 元数据", // 向调用方提示目录缺失的降级清理原因
+      }, // 结束缺失目录安全明细
+      unpushedAnchor: null, // 缺失工作树无引用锚点
+    }; // 结束缺失目录返回
   }
 
   const head = await readHead().catch(() => undefined); // HEAD 探测失败仍令未推送状态未知并阻断删除
@@ -2212,7 +2398,7 @@ async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
     runGit(repo.worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).catch(
       () => null,
     ),
-    countUnpushedCommits(repo.baseBranch, head, countSinceRef), // 固定安全检查期间的 HEAD 并保留上游优先级
+    countUnpushedCommits(repo.baseBranch, head, countSinceRef, resolveFullRef), // 固定安全检查期间的 HEAD 并保留上游优先级与规范引用名
     head // 只有已验证提交才需要检查 detached 状态
       ? runGit(repo.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"])
           .then((s) => s.trim())
@@ -2294,25 +2480,25 @@ async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
     !ignoredScanFailed &&
     sensitiveIgnoredCount === 0;
 
-  return {
-    item: {
-      repoId: repo.id,
-      alias: repo.alias,
-      worktreePath: repo.worktreePath,
-      branch: repo.branch,
-      dirtyCount,
-      untrackedCount,
-      unpushedCount: unpushed.unpushedCount,
-      unpushedUnknown: unpushed.unpushedUnknown,
-      detachedHead,
-      unreachableCommit,
-      submoduleInitialized,
-      sensitiveIgnoredCount,
-      safeToRemove,
-      ...(reasons.length > 0 ? { warning: reasons.join("；") } : {}),
-    },
+  return { // 改动原因：补齐安全明细与内部锚点字段逐行中文注释；业务背景：CR-Fix R2 P2；影响范围：inspectRepoSafety
+    item: { // 组装对外完全兼容的 RepoArchiveCheckItem 评估结果
+      repoId: repo.id, // 目标服务仓库 ID
+      alias: repo.alias, // 目标服务别名
+      worktreePath: repo.worktreePath, // 目标工作树物理路径
+      branch: repo.branch, // 目标受管分支名
+      dirtyCount, // 已跟踪脏文件与暂存区变更计数
+      untrackedCount, // 未跟踪文件计数
+      unpushedCount: unpushed.unpushedCount, // 相对上游或基准的未推送提交数
+      unpushedUnknown: unpushed.unpushedUnknown, // 未推送状态是否未知（fail-closed 标记）
+      detachedHead, // 是否处于游离 HEAD 状态
+      unreachableCommit, // 游离提交是否缺少分支/标签持久可达性
+      submoduleInitialized, // 是否存在已初始化子模块或异常索引回退
+      sensitiveIgnoredCount, // 命中敏感模式的可忽略本地文件数
+      safeToRemove, // 归档维度的综合可安全移除标记
+      ...(reasons.length > 0 ? { warning: reasons.join("；") } : {}), // 存在阻断原因时拼接可读告警文本
+    }, // 结束归档维度明细构造
     unpushedAnchor: unpushed.anchor, // 供双维度卸载检查识别是否命中独立 @{u} 锚点
-  };
+  }; // 结束 inspectRepoSafety 返回
 }
 
 /**
@@ -2363,9 +2549,10 @@ interface DetailedRepoDetachSafety { // 改动原因：内部扩展结构携带�
 } // 结束 DetailedRepoDetachSafety 定义
 
 async function inspectAheadOfBase( // 领先基准可与未推送维度共用同一引用范围并记录命中锚点
-  target: RepoBinding,
-  readHead: () => Promise<string | null>,
-  countSinceRef: CountCommitsSinceRef,
+  target: RepoBinding, // 改动原因：补齐参数逐行中文说明；业务背景：CR-Fix R2 P2；影响范围：inspectAheadOfBase
+  readHead: () => Promise<string | null>, // 共用本轮验证并冻结的 worktree HEAD 读取器
+  countSinceRef: CountCommitsSinceRef, // 共用同轮冻结 SHA 的引用计数函数
+  resolveFullRef: (ref: string) => Promise<string | null>, // 解析命中引用的规范完整引用名（标准全名零额外 Git 调用）
 ): Promise<{ count: number | null; warning?: string; anchor: RefAnchor | null }> { // 附带实际命中的基准引用锚点
   if (!(await pathExists(target.worktreePath))) return { count: 0, anchor: null }; // 目录已缺失时保留仅清理 Git 元数据的处理
   try { // 按同一轮安全检查固定的 HEAD 计算领先提交
@@ -2373,7 +2560,10 @@ async function inspectAheadOfBase( // 领先基准可与未推送维度共用同
     if (head === null) return { count: 0, anchor: null }; // 仅明确的 unborn HEAD 可直接视为零
     for (const ref of getAheadOfBaseCandidateRefs(target.baseBranch)) { // 沿用基准优先级，即使已有 upstream 也独立验证
       const result = await countSinceRef(ref, head); // 引用缺失与命令失败仍严格区分
-      if (result !== null) return { count: result.count, anchor: { ref: result.ref, sha: result.refSha } }; // 仅有效计数可用于判断领先状态并保留基准锚点
+      if (result !== null) { // 仅有效计数可用于判断领先状态并保留基准锚点
+        const fullRef = await resolveFullRef(result.ref); // 补齐基准锚点的规范完整引用名（非 SHA 回退缺 fullRef 时 fail-closed）
+        return { count: result.count, anchor: { ref: result.ref, fullRef, sha: result.refSha } }; // 返回领先计数与完整基准锚点
+      } // 结束基准命中处理
     } // 完成基准候选探测
     return { count: null, anchor: null }; // 无可信基准时标记未知并拒绝普通卸载
   } catch (error) { // Git 探测或计数失败时保留未知状态
@@ -2392,7 +2582,15 @@ async function evaluateRepoDetachSafetyDetailed(target: RepoBinding, verifiedHea
     counts.set(ref, pending); // 仅在当前 Meta 写入前或写入后的单轮内复用
     return pending; // 让两种检查各自解释相同的计数
   }; // 结束单轮基准计数复用
-  const [safetyDetail, ahead] = await Promise.all([inspectRepoSafety(target, readHead, countSinceRef), inspectAheadOfBase(target, readHead, countSinceRef)]); // 并行完成两个必须通过的只读维度
+  const fullRefs = new Map<string, Promise<string | null>>(); // 改动原因：同轮缓存相同引用的规范 fullRef 解析；业务背景：CR-Fix R2 避免短名基准回退时双维度重复调用 symbolic-full-name；影响范围：evaluateRepoDetachSafetyDetailed
+  const resolveFullRef = (ref: string): Promise<string | null> => { // 共享并缓存本轮规范完整引用名解析
+    const previous = fullRefs.get(ref); // 查找同轮已启动的解析
+    if (previous) return previous; // 复用已有 Promise（含异常状态）
+    const pending = resolveAnchorFullRef(target.worktreePath, ref, target.baseBranch); // 解析完整引用名
+    fullRefs.set(ref, pending); // 记录本轮缓存
+    return pending; // 返回完整引用名 Promise
+  }; // 结束同轮完整引用名缓存
+  const [safetyDetail, ahead] = await Promise.all([inspectRepoSafety(target, readHead, countSinceRef, resolveFullRef), inspectAheadOfBase(target, readHead, countSinceRef, resolveFullRef)]); // 并行完成两个必须通过的只读维度并收集完整引用锚点
   const safety = safetyDetail.item; // 提取对外兼容的归档安全明细
   const reasons: string[] = []; // 收集两组检查失败原因
   if (safety.warning) reasons.push(safety.warning); // 保留原归档维度告警顺序
@@ -2983,23 +3181,8 @@ export async function detachRepo(
           if (input.force) return; // 显式强删已通过人工确认，仍须核验 Git 身份和 HEAD，并为游离提交建立保护引用
           const finalSafety = await evaluateRepoDetachSafetyDetailed(target, verifiedHeadSha); // 双写期间外部 Git 操作可能改变目标状态并保留引用锚点
           if (!finalSafety.evaluation.detachSafeToRemove) throw new Error(`[REPO_NOT_CLEAN] ${finalSafety.evaluation.reasons.join("；")}`); // 交给既有双向补偿恢复原 Meta
-          return { // 改动原因：返回 HEAD.lock 持锁内引用锚点复核回调；业务背景：CR-Fix P1-1 关闭并行复验与移除间的引用过期窗口；影响范围：detachRepo 普通卸载
-            reverifyLocked: async () => { // 持 HEAD.lock 且 HEAD SHA 复核通过后验证基准与 @{u} 未发生变化
-              if (verifiedHeadSha === null) return; // 明确 unborn HEAD 无可领先基准提交，跳过引用锚点复核
-              if (!finalSafety.aheadOfBaseAnchor) { // 非 unborn HEAD 却缺少基准锚点时 fail-closed 阻断
-                throw new Error(`[REPO_NOT_CLEAN] 无法确认基准分支 ${target.baseBranch} 引用锚点，保留现场`); // 拒绝删盘并进入双向补偿
-              } // 结束基准锚点存在性校验
-              const currentBaseAnchor = await probeFirstCommitRef(target.worktreePath, getAheadOfBaseCandidateRefs(target.baseBranch)); // 按相同优先级重新探测当前首选基准引用及其 SHA
-              if (!currentBaseAnchor || currentBaseAnchor.ref !== finalSafety.aheadOfBaseAnchor.ref || currentBaseAnchor.sha !== finalSafety.aheadOfBaseAnchor.sha) { // 基准变化、消失或被更高优先级引用接管时立即拒绝
-                throw new Error(`[REPO_NOT_CLEAN] 基准引用 ${finalSafety.aheadOfBaseAnchor.ref} 在复验期间发生变化，保留现场`); // 中止删盘并恢复原 Meta
-              } // 结束基准引用锚点复核
-              if (finalSafety.unpushedAnchor?.ref === "@{u}") { // 若本轮命中的 upstream 独立于基准，同步复核 @{u} 提交未变
-                const currentUpstreamSha = await probeGitCommit(target.worktreePath, "@{u}"); // 重新探测当前 @{u} 指向的提交 SHA
-                if (!currentUpstreamSha || currentUpstreamSha !== finalSafety.unpushedAnchor.sha) { // @{u} 消失或回退变化均拒绝卸载
-                  throw new Error("[REPO_NOT_CLEAN] 上游跟踪分支 @{u} 在复验期间发生变化，保留现场"); // 中止删盘并恢复原 Meta
-                } // 结束 @{u} 提交一致性校验
-              } // 结束独立 upstream 锚点复核
-            }, // 结束锁内引用复核
+          return { // 改动原因：返回 HEAD.lock 持锁内单进程原子快照复核回调；业务背景：CR-Fix R2 彻底消除双命令窗口、拦截缺上游变可用与改向/取消、并同步校验具名 HEAD；影响范围：detachRepo 普通卸载
+            reverifyLocked: (ctx) => reverifyLockedWithAtomicSnapshot(target.worktreePath, target.baseBranch, ctx, finalSafety.aheadOfBaseAnchor, finalSafety.unpushedAnchor), // 由单次原子快照同步核验 HEAD + upstream + 全部基准候选
           }; // 结束 validate 返回对象
         }, input.force); // 通过复验、锁内引用核验且 HEAD 无漂移后才允许 Git 删除
       } catch (err) {
