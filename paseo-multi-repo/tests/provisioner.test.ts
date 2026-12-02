@@ -3652,7 +3652,9 @@ test("Retro P1-1 / P1-2 多仓普通归档与卸载保留未知 Git 状态和漂
         const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保留原始远端快照
         let removeCalls = 0; // 记录子仓移除调用而不阻止正常执行
         let driftSha: string | undefined; // 记录外部进程新建的无分支提交
-        let sampled = 0; // 精确卡在卸载第二次基线计数的结果之后
+        let sampled = 0; // 统计实际基准计数，验证按轮复用且写前写后独立取证
+        let finalSafetyStarted = operation === "archive"; // 归档只有删除前复验，卸载以 Meta 双写完成为屏障
+        let recursiveSubmoduleCalls = 0; // 记录无 gitlink 的安全检查是否仍启动递归子模块命令
         const moveHead = () => { // 在删除前由独立 Git 进程改动工作树
           const git = (...args: string[]) => execFileSync("git", ["-C", target.worktreePath, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); // 绕过注入调用真实 Git
           git("switch", "--detach"); // 脱离原工作分支
@@ -3663,11 +3665,14 @@ test("Retro P1-1 / P1-2 多仓普通归档与卸载保留未知 Git 状态和漂
           if (args?.includes("remove") && args.includes(target.worktreePath)) removeCalls++; // 只统计目标成员的删除
           const directory = String(opts?.cwd); // 只影响测试目标工作树
           if (directory === target.worktreePath && args) { // 其余 Git 操作保持真实
+            if (args[0] === "submodule" && args[1] === "status") recursiveSubmoduleCalls++; // 只统计当前工作树的递归探测
             if (fault === "head-128" && args.includes("HEAD^{commit}")) return spawn(process.execPath, ["-e", "process.exit(128)"], opts); // 模拟无输出的 HEAD 致命失败
             if (fault === "invalid-count" && args.includes("--count") && args.includes("rev-list")) return spawn(process.execPath, ["-e", "console.log('0NaN')"], opts); // 模拟成功退出却输出非法计数
             if (fault === "head-128" && ["status", "ls-files", "submodule", "for-each-ref"].some((arg) => args.includes(arg))) return spawn(process.execPath, ["-e", ""], opts); // 其余安全探测返回正常空结果
             const child = spawn(command, args, opts); // Git 先执行并得到原安全状态
-            const atBarrier = args.includes("rev-list") && args.some((arg) => arg.startsWith("refs/heads/main..")) && ++sampled === (operation === "archive" ? 1 : 4); // 在归档最后并行探测或卸载最终基线计数处注入
+            const countedBase = args.includes("rev-list") && args.some((arg) => arg.startsWith("refs/heads/main..")); // 只统计目标基准计数
+            if (countedBase) sampled++; // 保留实际探测次数作为优化证据
+            const atBarrier = finalSafetyStarted && countedBase; // 将外部 HEAD 漂移锁定在卸载写后复验阶段
             if (fault === "detached-drift" && atBarrier && !driftSha) child.prependOnceListener("close", moveHead); // 提交完成以后才把旧探测结果交还给生产端
             return child; // 返回原 Git 子进程
           } // 完成目录过滤
@@ -3682,7 +3687,7 @@ test("Retro P1-1 / P1-2 多仓普通归档与卸载保留未知 Git 状态和漂
             if (preflight) assert.equal(preflight.repos.find(({ repoId }) => repoId === target.id)?.unpushedUnknown, true); // 未推送计数明确未知
           } else { // 验证卸载及远端和磁盘 Meta 补偿
             const preflight = fault === "detached-drift" ? null : await preDetachCheck(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }); // 在执行卸载前记录风险判定
-            await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }), /REPO_NOT_CLEAN|HEAD/); // 普通卸载必须中止
+            await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }, { hooks: { beforeWorktreeRemove: () => { finalSafetyStarted = true; } } }), /REPO_NOT_CLEAN|HEAD/); // 在 Meta 双写完成后才允许注入漂移，且普通卸载必须中止
             if (preflight) assert.equal(preflight.detachSafeToRemove, false); // 预检也必须显示不可普通卸载
             if (preflight) assert.equal(preflight.aheadOfBaseUnknown, true); // 领先计数明确未知
             if (preflight) assert.equal(preflight.safety.unpushedUnknown, true); // 未推送计数同样明确未知
@@ -3694,6 +3699,14 @@ test("Retro P1-1 / P1-2 多仓普通归档与卸载保留未知 Git 状态和漂
           if (fault === "detached-drift") { // 漂移必须真的发生并留在工作树
             assert.ok(driftSha, "屏障必须产生新的 detached 提交"); // 拒绝未命中屏障的假绿
             assert.equal((await runGit(target.worktreePath, ["rev-parse", "HEAD"])).trim(), driftSha); // 证实提交仍有工作树 HEAD 可恢复
+            assert.equal(sampled, operation === "archive" ? 1 : 2); // 卸载两轮各独立执行一次相同基准计数
+            assert.equal(recursiveSubmoduleCalls, 0, "无 gitlink 的工作树应免去递归探测"); // 用进程调用次数验证优化，避免为性能断言引入额外计时噪声
+            if (operation === "detach") { // 在保留现场的目标上对照有 gitlink 的真实情况
+              await runGit(target.worktreePath, ["-c", "protocol.file.allow=always", "submodule", "add", repoB, "nested"]); // 仅在本地夹具创建已初始化的 gitlink
+              const preflight = await preDetachCheck(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }); // 走与实际卸载共用的安全检查
+              assert.equal(preflight.safety.submoduleInitialized, true); // 证实快速探测没有漏掉已初始化子模块
+              assert.equal(recursiveSubmoduleCalls, 1, "有 gitlink 时必须保留递归探测"); // 验证回退确实经过原 Git 检查
+            } // 结束有无 gitlink 的对照
           } // 完成提交存续验证
         } finally { // 故障注入不可污染下一个测试
           configureGitExecForTest(); // 恢复原生 Git 执行器

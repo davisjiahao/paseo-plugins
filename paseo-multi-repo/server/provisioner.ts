@@ -1630,9 +1630,11 @@ async function removeVerifiedWorktree( // 为插件自己控制的 Git 删除提
   force = false, // 保留原有经确认的强删参数
 ): Promise<void> { // Git 删除前最后核对工作树身份与 HEAD
   const target = await readWorktreeRemovalIdentity(worktreePath); // 在检查前冻结目录身份
-  const registered = await resolveRegisteredWorktreeIdentity(repoRoot, target.realPath); // 用源仓注册表证明锁文件的归属
+  const [registered, verifiedHeadSha] = await Promise.all([ // 目录身份已冻结，注册表与 HEAD 各自从 Git 读取
+    resolveRegisteredWorktreeIdentity(repoRoot, target.realPath), // 用源仓注册表证明锁文件的归属
+    readWorktreeHead(worktreePath), // 冻结安全检查对应的 HEAD，持锁后仍须复核
+  ]); // 两项证据齐全后才执行删除前安全检查
   if (registered.expectedAdminDir !== target.adminPath) throw new Error("工作树管理目录与源仓注册不符，保留现场"); // 禁止在非受管 Git 目录加锁
-  const verifiedHeadSha = await readWorktreeHead(worktreePath); // 冻结安全检查对应的 HEAD
   await validate(verifiedHeadSha); // 复用归档、卸载或建区补偿的原安全条件
   const refStorage = (await runGit(repoRoot, ["config", "--local", "--get", "extensions.refStorage"], { allowExit: [1] })).trim(); // 确认当前仓库使用 Git 文件引用锁协议
   if (refStorage && refStorage !== "files") throw new Error("无法锁定当前 Git 引用格式的 HEAD，保留现场"); // 未知引用后端不能自动删除
@@ -2094,18 +2096,25 @@ export function parsePorcelainStatusZ(statusOutput: string): {
   return { dirtyCount, untrackedCount, sensitiveIgnoredFiles };
 }
 
+type CountCommitsSinceRef = (ref: string, head: string) => Promise<number | null>; // 令同一轮检查可共享相同引用范围的严格计数
+
+async function countCommitsSinceRef(worktreePath: string, ref: string, head: string): Promise<number | null> { // 统一缺失引用和有效零计数的区别
+  if (!await probeGitCommit(worktreePath, ref)) return null; // 仅 Git 已确认缺失时寻找后备引用
+  const output = await runGit(worktreePath, ["rev-list", "--count", `${ref}..${head}`]); // 比较固定提交并沿用原引用优先级
+  return parseGitCommitCount(output); // 执行错误和非法计数保留异常供两种检查处置
+} // 完成单引用计数
+
 async function countUnpushedCommits( // 读取归档依赖的未推送状态
-  worktreePath: string, // 受管工作树目录
   baseBranch: string, // 无上游时使用的业务基线
   head: string | null | undefined, // SHA、明确 unborn、未知
+  countSinceRef: CountCommitsSinceRef, // 同一轮没有上游时可复用领先基准的计数
 ): Promise<{ unpushedCount: number; unpushedUnknown: boolean; warning?: string }> { // 保留原有风险字段
   if (head === null) return { unpushedCount: 0, unpushedUnknown: false }; // 只有已证实无初始提交才直接返回零
   try { // 任一真实失败都必须阻断删除
     if (head === undefined) throw new Error("无法确认 HEAD 提交"); // 保留 HEAD 故障诊断
     for (const ref of ["@{u}", `refs/remotes/origin/${baseBranch}`, `refs/heads/${baseBranch}`, baseBranch]) { // 仅在引用确实缺失时按原优先级尝试后备
-      if (!await probeGitCommit(worktreePath, ref)) continue; // 阻止将执行错误或异常输出吞为无 upstream
-      const output = await runGit(worktreePath, ["rev-list", "--count", `${ref}..${head}`]); // 固定被检查的提交而非动态读取 HEAD
-      return { unpushedCount: parseGitCommitCount(output), unpushedUnknown: false }; // 非法计数由 catch 转为明确未知
+      const count = await countSinceRef(ref, head); // Git 异常由外层捕获并标记未知
+      if (count !== null) return { unpushedCount: count, unpushedUnknown: false }; // 精确接受有效零计数
     } // 完成基准候选探测
     throw new Error(`未配置 upstream 且无法解析基准分支 ${baseBranch}`); // 没有可用对照时保留现场
   } catch (error) { // 暴露可诊断的未知来源，禁止回退为安全
@@ -2113,12 +2122,28 @@ async function countUnpushedCommits( // 读取归档依赖的未推送状态
   } // 完成失败归因
 } // 完成未推送计数
 
+async function readRecursiveSubmoduleStatus(worktreePath: string): Promise<string | null> { // 用索引证明普通仓没有子模块，避免每轮启动 Git 子模块脚本
+  const modes = await runGit(worktreePath, ["ls-files", "--format=%(objectmode)", "-z"]).catch(() => null); // 只读取索引模式，探测失败时仍执行完整递归检查
+  if (modes === "" || (modes?.endsWith("\0") && modes.slice(0, -1).split("\0").every((mode) => mode === "100644" || mode === "100755" || mode === "120000"))) { // 仅接受完整的普通文件及符号链接条目作为无 gitlink 的证据
+    return ""; // 与 Git 递归命令在无 gitlink 时的空结果一致
+  } // gitlink、未知模式及异常输出均不能证明仓库没有子模块
+  return runGit(worktreePath, ["submodule", "status", "--recursive"]).catch(() => null); // 保留有子模块时的递归检查和失败即阻断语义
+} // 结束子模块检查
+
 /**
  * S3: 统一归档安全判定（供 `preArchiveCheck` 与 `cleanupArchivedMultiRepo` 复用）：
  * 覆盖 dirty、untracked、未推送提交、upstream/base 未知（fail-closed）、
  * detached HEAD 不可达提交、已初始化 submodule 以及 `.env*`/`*.local`/`*.key`/`*.pem`/`*.secret` 等敏感 ignored 文件。
  */
 export async function evaluateRepoArchiveSafety(repo: RepoBinding, verifiedHeadSha?: string | null): Promise<RepoArchiveCheckItem> { // 删除路径可复用事务固定的 HEAD
+  return inspectRepoSafety(repo, () => verifiedHeadSha === undefined ? readWorktreeHead(repo.worktreePath) : Promise.resolve(verifiedHeadSha)); // 归档继续使用原 HEAD 读取规则，并与卸载共用完整安全检查
+} // 结束归档安全入口
+
+async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
+  repo: RepoBinding, // 当前受管仓绑定
+  readHead: () => Promise<string | null>, // 同一轮卸载的两个检查维度共用 HEAD 读取
+  countSinceRef: CountCommitsSinceRef = (ref, head) => countCommitsSinceRef(repo.worktreePath, ref, head), // 归档单独计算，卸载注入仅本轮共享的计数
+): Promise<RepoArchiveCheckItem> { // 保持归档字段和未知状态的契约
   if (!(await pathExists(repo.worktreePath))) {
     return {
       repoId: repo.id,
@@ -2138,19 +2163,19 @@ export async function evaluateRepoArchiveSafety(repo: RepoBinding, verifiedHeadS
     };
   }
 
-  const head = verifiedHeadSha === undefined ? await readWorktreeHead(repo.worktreePath).catch(() => undefined) : verifiedHeadSha; // 删除路径的计数与最终复验绑定同一个提交
+  const head = await readHead().catch(() => undefined); // HEAD 探测失败仍令未推送状态未知并阻断删除
   const [statusOut, lsFilesOut, unpushed, headSymRef, submoduleOut] = await Promise.all([
     runGit(repo.worktreePath, ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"]), // 归档预检覆盖本地 Git 配置隐藏的改动
     runGit(repo.worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).catch(
       () => null,
     ),
-    countUnpushedCommits(repo.worktreePath, repo.baseBranch, head), // 固定安全检查期间的 HEAD
+    countUnpushedCommits(repo.baseBranch, head, countSinceRef), // 固定安全检查期间的 HEAD 并保留上游优先级
     head // 只有已验证提交才需要检查 detached 状态
       ? runGit(repo.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"])
           .then((s) => s.trim())
           .catch(() => null)
       : Promise.resolve("__UNBORN__"),
-    runGit(repo.worktreePath, ["submodule", "status", "--recursive"]).catch(() => null),
+    readRecursiveSubmoduleStatus(repo.worktreePath), // 先检查 Git 索引，无 gitlink 的常见路径省去递归脚本
   ]);
 
   const { dirtyCount, untrackedCount } = parsePorcelainStatusZ(statusOut);
@@ -2285,39 +2310,37 @@ export interface RepoDetachSafetyEvaluation { // 定义双维度成员卸载安�
   readonly reasons: readonly string[]; // 不安全时的结构化可读原因列表
 } // 结束 RepoDetachSafetyEvaluation 定义
 
-export async function evaluateRepoDetachSafety(target: RepoBinding, verifiedHeadSha?: string | null): Promise<RepoDetachSafetyEvaluation> { // 两维计数可共用删除事务的 HEAD
-  const safety = await evaluateRepoArchiveSafety(target, verifiedHeadSha); // 维度一：完整复用归档安全检查（dirty/untracked/unpushed/detached/submodule/.env*）
-  const reasons: string[] = []; // 收集全量不安全原因
-  if (safety.warning) { // 保留维度一既有告警摘要
-    reasons.push(safety.warning); // 追加维度一原因
-  } // 结束维度一原因收集
-
-  if (!(await pathExists(target.worktreePath))) { // worktree 目录已物理缺失时无需再查相对 baseBranch 领先提交
-    return { // 返回缺失目录对应判定结果
-      safety, // 维度一结果
-      aheadOfBaseCount: 0, // 缺失目录计为 0
-      aheadOfBaseUnknown: false, // 不标记未知
-      detachSafeToRemove: safety.safeToRemove, // 沿用维度一安全状态
-      reasons, // 附带原因列表
-    }; // 结束缺失目录返回
-  } // 结束缺失目录分支
-
-  let aheadOfBaseCount: number | null = null; // 缺少可信计数时保留未知
-  try { // 严格固定领先计数使用的 HEAD
-    const head = verifiedHeadSha === undefined ? await readWorktreeHead(target.worktreePath) : verifiedHeadSha; // 领先检查同样绑定待移除的提交
-    if (head === null) { // 仅有明确的 unborn 证明时可视作零提交
-      aheadOfBaseCount = 0; // 已确认无领先提交
-    } else { // 有提交时独立核对基准，即使配置了 upstream
-      for (const ref of [`refs/remotes/origin/${target.baseBranch}`, `refs/heads/${target.baseBranch}`, target.baseBranch]) { // 沿用基准优先级
-        if (!await probeGitCommit(target.worktreePath, ref)) continue; // 确实缺失才继续寻找基准
-        const output = await runGit(target.worktreePath, ["rev-list", "--count", `${ref}..${head}`]); // 固定对比端提交
-        aheadOfBaseCount = parseGitCommitCount(output); // 非法输出不得用零代替
-        break; // 已得到唯一首选基准的精确计数
-      } // 结束候选基准探测
-    } // 结束提交判定
-  } catch (error) { // 探测、计数或解析失败均保持未知
-    reasons.push(formatErrorMessage(error)); // 保留可定位的失败原因
+async function inspectAheadOfBase(target: RepoBinding, readHead: () => Promise<string | null>, countSinceRef: CountCommitsSinceRef) { // 领先基准可与未推送维度共用同一引用范围
+  if (!(await pathExists(target.worktreePath))) return { count: 0 }; // 目录已缺失时保留仅清理 Git 元数据的处理
+  try { // 按同一轮安全检查固定的 HEAD 计算领先提交
+    const head = await readHead(); // 与未推送检查共用本轮经验证的提交
+    if (head === null) return { count: 0 }; // 仅明确的 unborn HEAD 可直接视为零
+    for (const ref of [`refs/remotes/origin/${target.baseBranch}`, `refs/heads/${target.baseBranch}`, target.baseBranch]) { // 沿用基准优先级，即使已有 upstream 也独立验证
+      const count = await countSinceRef(ref, head); // 引用缺失与命令失败仍严格区分
+      if (count !== null) return { count }; // 仅有效计数可用于判断领先状态
+    } // 完成基准候选探测
+    return { count: null }; // 无可信基准时标记未知并拒绝普通卸载
+  } catch (error) { // Git 探测或计数失败时保留未知状态
+    return { count: null, warning: formatErrorMessage(error) }; // 保留具体错误供卸载诊断
   } // 结束领先计数检查
+} // 结束独立领先检查
+
+export async function evaluateRepoDetachSafety(target: RepoBinding, verifiedHeadSha?: string | null): Promise<RepoDetachSafetyEvaluation> { // 每次调用创建独立快照，Meta 双写后重新取证
+  let head: Promise<string | null> | undefined; // 即使两个维度并行也只启动一次 HEAD 探测
+  const readHead = () => head ??= verifiedHeadSha === undefined ? readWorktreeHead(target.worktreePath) : Promise.resolve(verifiedHeadSha); // 延迟读取 HEAD，缺失目录无需启动 Git
+  const counts = new Map<string, Promise<number | null>>(); // 两维度比较同一个 HEAD，仅在本轮合并相同基准的 Git 查询
+  const countSinceRef: CountCommitsSinceRef = (ref, sha) => { // 上游与基准仍分别选定，引用相同时才共享探测
+    const previous = counts.get(ref); // 两个维度均携带本轮共用的 HEAD
+    if (previous) return previous; // 已启动的探测保留其结果及失败状态
+    const pending = countCommitsSinceRef(target.worktreePath, ref, sha); // 对尚未探测的引用启动严格检查
+    counts.set(ref, pending); // 仅在当前 Meta 写入前或写入后的单轮内复用
+    return pending; // 让两种检查各自解释相同的计数
+  }; // 结束单轮基准计数复用
+  const [safety, ahead] = await Promise.all([inspectRepoSafety(target, readHead, countSinceRef), inspectAheadOfBase(target, readHead, countSinceRef)]); // 并行完成两个必须通过的只读维度
+  const reasons: string[] = []; // 收集两组检查失败原因
+  if (safety.warning) reasons.push(safety.warning); // 保留原归档维度告警顺序
+  if (ahead.warning) reasons.push(ahead.warning); // 保留领先计数失败详情
+  const aheadOfBaseCount = ahead.count; // 沿用零与未知的区别，供预检和卸载统一判定
   const aheadOfBaseUnknown = aheadOfBaseCount === null; // 精确区分零与未知
 
   if ((aheadOfBaseCount ?? 0) > 0) { // 命中领先 baseBranch 提交时追加明确中文原因
