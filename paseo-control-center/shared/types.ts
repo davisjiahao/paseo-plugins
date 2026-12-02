@@ -218,11 +218,12 @@ export const SharedMcpUpstreamViewSchema = z.object({ // M2 写、M4 读的共�
 });
 export type SharedMcpUpstreamView = z.infer<typeof SharedMcpUpstreamViewSchema>; // 共享 MCP 上游只读视图类型
 
-export interface ClientTabProps { // 5 个前端 Tab 组件统一入参（§4.2.1，向后兼容可选统一刷新注册回调）
+export interface ClientTabProps { // 5 个前端 Tab 组件统一入参（§4.2.1，向后兼容可选统一刷新与快速导入回调）
   theme: PluginTheme; // Paseo 宿主注入主题色板
   runtimeStatus: RuntimeStatusView; // 当前运行态快照（端口、冲突、Token 纪元）
   onRefreshRuntime: () => void; // 触发壳层重新拉取运行态的回调
   registerRefresh?: (fn: () => Promise<void> | void) => () => void; // 改动原因：供顶栏单一刷新按钮分发调用当前激活 Tab 自有加载器；影响范围：shared/types.ts 与各 Tab
+  onOpenQuickImport?: () => void; // 改动原因：T04 路由组分段「从 Magpie 导入路由组」复用控制中心单一快速导入弹窗入口；影响范围：shared/types.ts、ControlCenterScreen、ProvidersTab
 }
 
 export interface ClientTabDefinition { // 前端 Tab 模块统一导出契约（§4.2.1，扩展支持 ShieldCheck）

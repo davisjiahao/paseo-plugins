@@ -614,6 +614,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
             void refreshAll();
           }}
           registerRefresh={registerActiveTabRefresh}
+          onOpenQuickImport={() => setQuickImportOpen(true)} // 改动原因：向子 Tab 传递单一快速导入弹窗开启回调；影响范围：ControlCenterScreen 与 ProvidersTab
         />
       )}
 
