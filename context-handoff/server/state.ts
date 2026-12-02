@@ -30,6 +30,10 @@ export interface PendingInitialPromptRecord {
   sourceTitle?: string;
   /** 生效的延迟归档分钟数（-1=不自动归档，0=立即归档，>0=延迟归档）；用于恢复时执行既定归档策略与文案。 */
   effectiveDelayMinutes: number;
+  /** 触发 Handoff 时源会话的 provider 标识；业务背景：识别同 agentId 原生切换 provider 并阻断误重投旧 successor；影响范围：PendingInitialPromptRecord。 */
+  sourceProvider?: string;
+  /** Handoff 登记前源会话时间线的最新游标（epoch + seq）；业务背景：精确判定登记后新增的 provider_switch 条目；影响范围：防旧 successor 重投兜底。 */
+  baselineCursor?: { epoch: string; seq: number };
   /** 原始 Handoff 记录创建时间戳（ISO 字符串）；用于通知 createdAt。 */
   createdAt: string;
 }
@@ -37,6 +41,8 @@ export interface PendingInitialPromptRecord {
 export interface AgentHandoffRecord {
   /** 是否已完成过一次 Handoff；为 true 时禁止在同阈值附近每轮重复创建。 */
   handoffDone: boolean;
+  /** 最近一次已知的有效非空 provider 标识；业务背景：识别 Paseo 0.19+ 同 agentId 原生切换 provider；影响范围：agent.open.before 与兜底检测。 */
+  lastProvider?: string;
   handoffAt?: string;
   handoffTargetAgentId?: string;
   handoffTokens?: number;
@@ -59,6 +65,14 @@ export interface PendingArchiveRecord {
   dueAt: number | null;
   /** 记录创建时间（ISO 字符串）；影响范围：排查与审计。 */
   createdAt: string;
+  /** 触发 Handoff 时源会话的 provider 标识；业务背景：执行期核验是否发生同 agentId 原生切换；影响范围：PendingArchiveRecord。 */
+  sourceProvider?: string;
+  /** Handoff 创建时间戳（ISO 字符串）；业务背景：比对时间线 provider_switch 是否晚于本次 Handoff；影响范围：延迟归档执行期兜底。 */
+  handoffCreatedAt?: string;
+  /** 待归档登记时间戳（ISO 字符串）；业务背景：与 handoffCreatedAt/createdAt 共同作为归档防误杀时间基准；影响范围：延迟归档执行期兜底。 */
+  scheduledAt?: string;
+  /** 归档登记前源会话时间线的最新游标（epoch + seq）；业务背景：精确识别登记后新增的 provider_switch；影响范围：延迟归档执行期兜底。 */
+  baselineCursor?: { epoch: string; seq: number };
 }
 
 export interface PersistedHandoffState {
@@ -320,6 +334,56 @@ export class HandoffStateStore {
     return this.updateAgentState(agentId, (prev) => {
       const { pendingInitialPrompt: _cleared, ...rest } = prev;
       return rest;
+    });
+  }
+
+  /**
+   * 检测到同 agentId 原生切换 provider 时，原子清理旧周期待归档与待重投状态并复位 handoff 状态；
+   * 业务背景：同时阻断隐患 A（误归档活跃会话）与隐患 B（误重投旧 successor），并允许新 provider 后续正常触发 handoff；影响范围：state.json agents 与 pendingArchives。
+   */
+  async clearProviderSwitchArtifacts(
+    agentId: string,
+    nextProvider?: string,
+  ): Promise<{
+    agentState: AgentHandoffRecord;
+    clearedPendingArchive: boolean;
+    clearedPendingInitialPrompt: boolean;
+  }> {
+    // 通过单次 mutateState 原子更新 agents 与 pendingArchives，消除切换清理期间的双写竞争；影响范围：clearProviderSwitchArtifacts。
+    return this.mutateState((state) => {
+      // 读取当前会话历史记录（缺失时回退初始结构）；影响范围：clearProviderSwitchArtifacts。
+      const prev = state.agents[agentId] ?? { handoffDone: false };
+      // 记录切换前是否存在待重投标记以便日志观测；影响范围：clearProviderSwitchArtifacts。
+      const clearedPendingInitialPrompt = Boolean(prev.pendingInitialPrompt);
+      // 剥离旧 provider 的待重投上下文、/compact 去重回合号与旧 provider 标识；影响范围：新 provider 回合接管。
+      const {
+        pendingInitialPrompt: _clearedPending,
+        lastCompactedTurnId: _clearedCompact,
+        lastProvider: _clearedProvider,
+        ...rest
+      } = prev;
+      // 规范化新 provider 字符串，仅写入有效非空值；影响范围：lastProvider 持久化。
+      const trimmedProvider = typeof nextProvider === "string" ? nextProvider.trim() : "";
+      // 构造复位后的会话状态：handoffDone 置 false 并记录新 provider；影响范围：state.agents[agentId]。
+      const agentState: AgentHandoffRecord = {
+        ...rest,
+        handoffDone: false,
+        ...(trimmedProvider ? { lastProvider: trimmedProvider } : {}),
+      };
+      // 回写复位后的会话记录；影响范围：state.agents[agentId]。
+      state.agents[agentId] = agentState;
+      // 检查是否存在对应待归档记录以便日志观测；影响范围：pendingArchives 清理。
+      const clearedPendingArchive = Boolean(state.pendingArchives?.[agentId]);
+      // 删除当前会话的待归档记录，彻底阻断旧定时器或重启恢复误归档；影响范围：state.pendingArchives。
+      if (state.pendingArchives) {
+        delete state.pendingArchives[agentId];
+      }
+      // 返回最新状态与清理明细供上层记录诊断日志；影响范围：clearProviderSwitchArtifacts。
+      return {
+        agentState,
+        clearedPendingArchive,
+        clearedPendingInitialPrompt,
+      };
     });
   }
 

@@ -8,6 +8,8 @@ import {
 import {
   ArchiveScheduler,
   handleAgentArchiveAfter,
+  // 引入会话打开前置处理器，识别同 agentId 原生切换 provider 并立即清理旧待办；业务背景：修复 Paseo 0.19+ 兼容性隐患；影响范围：index.server.ts。
+  handleAgentOpenBefore,
   handleAgentTurnAfter,
   // 引入盘中防穿仓追踪器与实时订阅挂载函数，在获取到 paseo 句柄后立即挂载 subscribe 监听；业务背景：活跃回合防穿仓保护；影响范围：index.server.ts。
   MidTurnHandoffTracker,
@@ -279,7 +281,9 @@ export default function contribute(
   }
 
   // 扩展非 turn 生命周期钩子兜底，在无回合事件时（如打开会话、新建/关闭工作区或会话）尽早捕获 paseo 恢复待办；影响范围：重启恢复兜底时机。
-  const removeOpenBeforeHook = server.addHook("agent.open.before", async (_payload, { paseo }) => {
+  const removeOpenBeforeHook = server.addHook("agent.open.before", async (payload, { paseo }) => {
+    // 先于后台恢复同步完成 provider 身份追踪与同 agentId 原生切换前置清理，防止后台恢复误重投或误归档；影响范围：agent.open.before。
+    await handleAgentOpenBefore(engineDeps, payload.request);
     // open.before 属于同步阻塞钩子，非阻塞触发恢复以免拖慢会话打开；影响范围：会话打开延迟。
     void ensureRestored(paseo as unknown as PaseoServerLike);
   });
