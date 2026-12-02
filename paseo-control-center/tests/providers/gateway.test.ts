@@ -1173,14 +1173,16 @@ describe("M1 Providers & LLM Gateway (TC-PCC-pcc-010..015)", () => {
         assert.equal(bAfterTest.disabled, false, "探测失败不得偷偷禁用账号 B");
         assert.equal(bAfterTest.state, "active");
 
-        // 修正 B Base URL、配置路由组并禁用 A -> 请求同别名严格命中 B=1、A=0
-        await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        // 修正 B Base URL、配置路由组并禁用 A -> 请求同别名严格命中 B=1、A=0（PQS-01 改目标必须重传 apiKey 防止旧凭据跨目标复用）
+        const fixB = await harness.sandbox.host.invokeRpc<any, any>("pcc.providers.upsert_account", {
           accountId: bId,
           label: `${proto}-B`,
           protocol: proto,
           baseUrl: mockB.baseUrl,
+          apiKey: keyB,
           models: [`m-${proto}`],
         });
+        assert.equal(fixB.ok, true);
         await harness.sandbox.host.invokeRpc("pcc.providers.upsert_group", {
           name: `grp-tc13-${proto}`,
           modelAlias: `alias-tc13-${proto}`,
@@ -1896,4 +1898,364 @@ it("QI-03 CR4 · 历史空白 Key 拦截启用、路由组、模型目录和转�
   } finally { // 释放本地网关
     await h.cleanup(); // 仅读写沙箱自身目录
   }
+});
+
+describe("PQS-01 · 完整 API 根、Anthropic Bearer、环回无凭据与跨目标旧 Key 隔离", () => {
+  it("base-relative 四协议完整 API 根：probe 与网关推理均命中精确相对路径且不重复拼 /v1 或 /v1beta", async () => {
+    const h = await createGatewayHarness();
+    const mockOpenAi = new MockLlmUpstream("openai_chat");
+    const mockResponses = new MockLlmUpstream("openai_responses");
+    const mockClaude = new MockLlmUpstream("anthropic_messages");
+    const mockGemini = new MockLlmUpstream("gemini");
+    try {
+      await Promise.all([
+        mockOpenAi.start(),
+        mockResponses.start(),
+        mockClaude.start(),
+        mockGemini.start(),
+      ]);
+      const [p1, p2, p3, p4] = [mockOpenAi.port, mockResponses.port, mockClaude.port, mockGemini.port];
+      const rpc = (name: string, input: object) => h.sandbox.host.invokeRpc<object, any>(name, input);
+
+      const accounts = [
+        {
+          label: "volc-root",
+          protocol: "openai_chat" as const,
+          baseUrl: `http://127.0.0.1:${p1}/api/v3`,
+          pathMode: "base-relative" as const,
+          credentialMode: "protocol-default" as const,
+          apiKey: "sk-pqs-volc",
+          models: ["pqs-chat-v3"],
+          mock: mockOpenAi,
+          expectedPath: "/api/v3/chat/completions",
+          clientEndpoint: "/v1/chat/completions",
+          clientBody: { model: "pqs-chat-v3", stream: false, messages: [{ role: "user", content: "hi" }] },
+        },
+        {
+          label: "qianfan-resp",
+          protocol: "openai_responses" as const,
+          baseUrl: `http://127.0.0.1:${p2}/v2`,
+          pathMode: "base-relative" as const,
+          credentialMode: "protocol-default" as const,
+          apiKey: "sk-pqs-resp",
+          models: ["pqs-resp-v2"],
+          mock: mockResponses,
+          expectedPath: "/v2/responses",
+          clientEndpoint: "/v1/responses",
+          clientBody: { model: "pqs-resp-v2", stream: false, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] },
+        },
+        {
+          label: "claude-root",
+          protocol: "anthropic_messages" as const,
+          baseUrl: `http://127.0.0.1:${p3}/v1`,
+          pathMode: "base-relative" as const,
+          credentialMode: "protocol-default" as const,
+          apiKey: "sk-pqs-claude",
+          models: ["pqs-claude-v1"],
+          mock: mockClaude,
+          expectedPath: "/v1/messages",
+          clientEndpoint: "/v1/messages",
+          clientBody: { model: "pqs-claude-v1", max_tokens: 32, stream: false, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] },
+        },
+        {
+          label: "gemini-root",
+          protocol: "gemini" as const,
+          baseUrl: `http://127.0.0.1:${p4}/v1beta`,
+          pathMode: "base-relative" as const,
+          credentialMode: "protocol-default" as const,
+          apiKey: "sk-pqs-gemini",
+          models: ["pqs-gemini-root"],
+          mock: mockGemini,
+          expectedPath: "/v1beta/models/pqs-gemini-root:generateContent",
+          clientEndpoint: "/v1beta/models/pqs-gemini-root:generateContent",
+          clientBody: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+        },
+      ];
+
+      for (const item of accounts) {
+        const res = await rpc("pcc.providers.upsert_account", {
+          label: item.label,
+          protocol: item.protocol,
+          baseUrl: item.baseUrl,
+          pathMode: item.pathMode,
+          credentialMode: item.credentialMode,
+          apiKey: item.apiKey,
+          models: item.models,
+        });
+        assert.equal(res.ok, true, `${item.label} 保存失败: ${JSON.stringify(res)}`);
+        assert.equal(res.account.pathMode, "base-relative");
+        assert.equal(res.account.credentialMode, "protocol-default");
+
+        item.mock.enqueueBehavior({ mode: "fast_text", includeTools: false });
+        const probeRes = await rpc("pcc.providers.test_account", { accountId: res.account.accountId });
+        assert.equal(probeRes.ok, true, `${item.label} probe 失败: ${probeRes.message}`);
+
+        item.mock.enqueueBehavior({ mode: "fast_text", includeTools: false });
+        const gwRes = await httpJsonPost(h.port, item.clientEndpoint, h.gatewayToken, item.clientBody);
+        assert.equal(gwRes.status, 200, `${item.label} 网关推理失败: ${gwRes.rawText}`);
+
+        assert.equal(item.mock.requests.length, 2);
+        assert.equal(item.mock.requests[0]?.pathname, item.expectedPath);
+        assert.equal(item.mock.requests[1]?.pathname, item.expectedPath);
+      }
+    } finally {
+      await Promise.all([mockOpenAi.close(), mockResponses.close(), mockClaude.close(), mockGemini.close()]);
+      await h.cleanup();
+    }
+  });
+
+  it("Anthropic Bearer 模式使用 Authorization Bearer 且不带 x-api-key，对比 legacy x-api-key，非 Anthropic 拒绝 bearer", async () => {
+    const h = await createGatewayHarness();
+    const mockBearer = new MockLlmUpstream("anthropic_messages");
+    const mockXApiKey = new MockLlmUpstream("anthropic_messages");
+    try {
+      await Promise.all([mockBearer.start(), mockXApiKey.start()]);
+      const [pBearer, pXKey] = [mockBearer.port, mockXApiKey.port];
+      const rpc = (name: string, input: object) => h.sandbox.host.invokeRpc<object, any>(name, input);
+
+      const invalidBearer = await rpc("pcc.providers.upsert_account", {
+        label: "bad-bearer-openai",
+        protocol: "openai_chat",
+        baseUrl: `http://127.0.0.1:${pBearer}/v1`,
+        credentialMode: "bearer",
+        apiKey: "sk-bad",
+        models: ["m-bad"],
+      });
+      assert.equal(invalidBearer.ok, false, "非 Anthropic 协议不允许选择 bearer 模式");
+
+      const bearerAcc = await rpc("pcc.providers.upsert_account", {
+        label: "anthropic-bearer",
+        protocol: "anthropic_messages",
+        baseUrl: `http://127.0.0.1:${pBearer}`,
+        pathMode: "legacy",
+        credentialMode: "bearer",
+        apiKey: "sk-ant-bearer-secret",
+        models: ["m-bearer"],
+      });
+      assert.equal(bearerAcc.ok, true);
+      assert.equal(bearerAcc.account.credentialMode, "bearer");
+
+      const legacyAcc = await rpc("pcc.providers.upsert_account", {
+        label: "anthropic-xkey",
+        protocol: "anthropic_messages",
+        baseUrl: `http://127.0.0.1:${pXKey}`,
+        models: ["m-xkey"],
+        apiKey: "sk-ant-xkey-secret",
+      });
+      assert.equal(legacyAcc.ok, true);
+      assert.equal(legacyAcc.account.credentialMode, "protocol-default");
+      assert.equal(legacyAcc.account.pathMode, "legacy");
+
+      mockBearer.enqueueBehavior({ mode: "fast_text", includeTools: false });
+      mockBearer.enqueueBehavior({ mode: "fast_text", includeTools: false });
+      assert.equal((await rpc("pcc.providers.test_account", { accountId: bearerAcc.account.accountId })).ok, true);
+      const gwBearer = await httpJsonPost(h.port, "/v1/messages", h.gatewayToken, {
+        model: "m-bearer",
+        max_tokens: 32,
+        stream: false,
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      });
+      assert.equal(gwBearer.status, 200);
+
+      for (const req of mockBearer.requests) {
+        assert.equal(req.headers.authorization, "Bearer sk-ant-bearer-secret");
+        assert.equal(req.headers["x-api-key"], undefined, "bearer 模式不得同时发送 x-api-key");
+        assert.equal(req.headers["anthropic-version"], "2023-06-01");
+      }
+
+      mockXApiKey.enqueueBehavior({ mode: "fast_text", includeTools: false });
+      mockXApiKey.enqueueBehavior({ mode: "fast_text", includeTools: false });
+      assert.equal((await rpc("pcc.providers.test_account", { accountId: legacyAcc.account.accountId })).ok, true);
+      const gwXKey = await httpJsonPost(h.port, "/v1/messages", h.gatewayToken, {
+        model: "m-xkey",
+        max_tokens: 32,
+        stream: false,
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      });
+      assert.equal(gwXKey.status, 200);
+
+      for (const req of mockXApiKey.requests) {
+        assert.equal(req.headers["x-api-key"], "sk-ant-xkey-secret");
+        assert.equal(req.headers.authorization, undefined, "protocol-default Anthropic 不得发送 Authorization");
+        assert.equal(req.headers["anthropic-version"], "2023-06-01");
+      }
+    } finally {
+      await Promise.all([mockBearer.close(), mockXApiKey.close()]);
+      await h.cleanup();
+    }
+  });
+
+  for (const localCase of [
+    { name: "Ollama", host: "localhost", model: "qwen3:8b" },
+    { name: "LM Studio", host: "127.0.0.1", model: "qwen2.5-coder" },
+  ]) {
+    it(`loopback-none 参数化 (${localCase.name})：空凭据保存/探测/推理零认证头且非环回地址拒绝`, async () => {
+      const h = await createGatewayHarness();
+      const mockLocal = new MockLlmUpstream("openai_chat");
+      try {
+        await mockLocal.start();
+        const port = mockLocal.port;
+        const rpc = (name: string, input: object) => h.sandbox.host.invokeRpc<object, any>(name, input);
+
+        // 非环回地址必须被拒绝
+        const remoteRejected = await rpc("pcc.providers.upsert_account", {
+          label: `${localCase.name}-remote`,
+          protocol: "openai_chat",
+          baseUrl: "https://api.example.com/v1",
+          pathMode: "base-relative",
+          credentialMode: "loopback-none",
+          models: [localCase.model],
+        });
+        assert.equal(remoteRejected.ok, false, "非环回端点禁止使用 loopback-none");
+
+        // 环回地址无需 apiKey 直接保存并处于 active
+        const saved = await rpc("pcc.providers.upsert_account", {
+          label: `${localCase.name}-local`,
+          protocol: "openai_chat",
+          baseUrl: `http://${localCase.host}:${port}/v1`,
+          pathMode: "base-relative",
+          credentialMode: "loopback-none",
+          models: [localCase.model],
+        });
+        assert.equal(saved.ok, true, `${localCase.name} 无凭据保存失败: ${JSON.stringify(saved)}`);
+        assert.equal(saved.account.state, "active");
+        assert.equal(saved.account.needsCredentials, false);
+        assert.equal(saved.account.credentialMode, "loopback-none");
+
+        // Vault 不得被写入凭据
+        assert.equal(h.runtime.ctx.secrets.get(`provider:${saved.account.accountId}:api_key`), undefined);
+
+        // 探测与推理均不携带任何认证头
+        mockLocal.enqueueBehavior({ mode: "fast_text", includeTools: false });
+        const probeRes = await rpc("pcc.providers.test_account", { accountId: saved.account.accountId });
+        assert.equal(probeRes.ok, true);
+
+        mockLocal.enqueueBehavior({ mode: "fast_text", includeTools: false });
+        const gwRes = await httpJsonPost(h.port, "/v1/chat/completions", h.gatewayToken, {
+          model: localCase.model,
+          stream: false,
+          messages: [{ role: "user", content: "local ping" }],
+        });
+        assert.equal(gwRes.status, 200);
+
+        assert.equal(mockLocal.requests.length, 2);
+        for (const req of mockLocal.requests) {
+          assert.equal(req.headers.authorization, undefined);
+          assert.equal(req.headers["x-api-key"], undefined);
+          assert.equal(req.headers["x-goog-api-key"], undefined);
+        }
+
+        // 将已存环回账号改为非环回地址且未切离 loopback-none 必须被拒绝
+        const editRemoteRejected = await rpc("pcc.providers.upsert_account", {
+          accountId: saved.account.accountId,
+          label: `${localCase.name}-local`,
+          protocol: "openai_chat",
+          baseUrl: "https://remote.example.org/v1",
+          pathMode: "base-relative",
+          credentialMode: "loopback-none",
+          models: [localCase.model],
+        });
+        assert.equal(editRemoteRejected.ok, false, "环回账号修改为非环回端点必须拒绝 loopback-none");
+      } finally {
+        await mockLocal.close();
+        await h.cleanup();
+      }
+    });
+  }
+
+  it("跨目标保存拒绝复用旧 Vault 凭据，同目标更新保留原凭据，换 Key 后只向新目标发新 Key，且兼容缺省老账号", async () => {
+    const h = await createGatewayHarness();
+    const mockOld = new MockLlmUpstream("openai_chat");
+    const mockNew = new MockLlmUpstream("anthropic_messages");
+    try {
+      await Promise.all([mockOld.start(), mockNew.start()]);
+      const [pOld, pNew] = [mockOld.port, mockNew.port];
+      const rpc = (name: string, input: object) => h.sandbox.host.invokeRpc<object, any>(name, input);
+
+      const created = await rpc("pcc.providers.upsert_account", {
+        label: "target-guard",
+        protocol: "openai_chat",
+        baseUrl: `http://127.0.0.1:${pOld}/v1`,
+        apiKey: "sk-old-vault-secret",
+        models: ["guard-m1"],
+      });
+      assert.equal(created.ok, true);
+      const accountId = created.account.accountId;
+
+      // 模拟老版本落盘配置（缺少 pathMode/credentialMode）读回与推理兼容
+      await h.runtime.ctx.config.update("providers", (prev: any) => {
+        const acct = prev.accounts.find((a: any) => a.accountId === accountId);
+        if (acct) {
+          delete acct.pathMode;
+          delete acct.credentialMode;
+        }
+        return prev;
+      });
+      const listed = await rpc("pcc.providers.list", {});
+      const legacyView = listed.accounts.find((a: any) => a.accountId === accountId);
+      assert.equal(legacyView.pathMode, "legacy");
+      assert.equal(legacyView.credentialMode, "protocol-default");
+
+      // 1) 仅改 label 与 models（同目标）省略 apiKey 必须成功并保留原密钥
+      const sameTarget = await rpc("pcc.providers.upsert_account", {
+        accountId,
+        label: "target-guard-renamed",
+        protocol: "openai_chat",
+        baseUrl: `http://127.0.0.1:${pOld}/v1`,
+        models: ["guard-m1", "guard-m2"],
+      });
+      assert.equal(sameTarget.ok, true);
+      assert.equal(h.runtime.ctx.secrets.get(`provider:${accountId}:api_key`), "sk-old-vault-secret");
+
+      // 2) 改 baseUrl / protocol / pathMode / credentialMode 但省略 apiKey 一律拒绝
+      for (const mutation of [
+        { baseUrl: `http://127.0.0.1:${pNew}/v1`, protocol: "openai_chat" },
+        { baseUrl: `http://127.0.0.1:${pOld}/v1`, protocol: "anthropic_messages" },
+        { baseUrl: `http://127.0.0.1:${pOld}/v1`, protocol: "openai_chat", pathMode: "base-relative" },
+        { baseUrl: `http://127.0.0.1:${pOld}/v1`, protocol: "anthropic_messages", credentialMode: "bearer" },
+      ]) {
+        const rejected = await rpc("pcc.providers.upsert_account", {
+          accountId,
+          label: "target-guard-renamed",
+          models: ["guard-m1"],
+          ...mutation,
+        });
+        assert.equal(rejected.ok, false, `改目标省略 apiKey 必须拒绝: ${JSON.stringify(mutation)}`);
+        assert.equal(rejected.code, "API_KEY_REQUIRED");
+      }
+      assert.equal(mockNew.requests.length, 0);
+
+      // 3) 显式提供新 apiKey 切换到新目标：epoch 递增且只向新目标发新 Key
+      const switched = await rpc("pcc.providers.upsert_account", {
+        accountId,
+        label: "target-guard-switched",
+        protocol: "anthropic_messages",
+        baseUrl: `http://127.0.0.1:${pNew}/v1`,
+        pathMode: "base-relative",
+        credentialMode: "bearer",
+        apiKey: "sk-new-target-secret",
+        models: ["guard-m1"],
+      });
+      assert.equal(switched.ok, true);
+      assert.equal(switched.account.credentialEpoch, 2);
+
+      mockNew.enqueueBehavior({ mode: "fast_text", includeTools: false });
+      mockNew.enqueueBehavior({ mode: "fast_text", includeTools: false });
+      assert.equal((await rpc("pcc.providers.test_account", { accountId })).ok, true);
+      const gwRes = await httpJsonPost(h.port, "/v1/messages", h.gatewayToken, {
+        model: "guard-m1",
+        max_tokens: 32,
+        stream: false,
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      });
+      assert.equal(gwRes.status, 200);
+      assert.equal(mockOld.requests.length, 0);
+      for (const req of mockNew.requests) {
+        assert.equal(req.headers.authorization, "Bearer sk-new-target-secret");
+      }
+    } finally {
+      await Promise.all([mockOld.close(), mockNew.close()]);
+      await h.cleanup();
+    }
+  });
 });

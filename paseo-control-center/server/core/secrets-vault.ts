@@ -56,10 +56,19 @@ export interface SecretsVault { // 冻结给 M1–M4 与 T0 消费的最小接�
     { ok: true; warned?: boolean } | { ok: false; code: VaultErrorCode; message: string }
   >; // 校验或收紧目录 0700 / 文件 0600 权限并检测 JSON 完整性
   reload(): Promise<{ ok: true; warned?: boolean } | { ok: false; code: VaultErrorCode; message: string }>; // 重新加载并校验磁盘 secrets.json
+  verifyRefExistsOnDisk(ref: SecretRef): Promise<boolean>; // 复用 Vault 权限与完整性校验核实磁盘旧引用仍合法存在（用于失败补偿）
   has(ref: SecretRef): boolean; // 查询内存热缓存是否存在某键
   listRefs(): SecretRef[]; // 列出全部已存储 SecretRef（绝不返回明文）
   getLastError(): { code: VaultErrorCode; message: string } | null; // 读取最近一次阻断性权限或损坏错误
 }
+
+const VALID_SECRET_KINDS = new Set<SecretKind>([ // 合法凭据分类集合（与 shared/types.ts SecretKind 对齐）
+  "gateway_token",
+  "api_key",
+  "oauth_access",
+  "oauth_refresh",
+  "mcp_secret",
+]);
 
 export class FileSecretsVault implements SecretsVault { // 基于本地 0600 secrets.json 的凭据库实现
   private readonly paths: PathResolver; // 路径解析器
@@ -118,8 +127,14 @@ export class FileSecretsVault implements SecretsVault { // 基于本地 0600 sec
     for (const [ref, entry] of Object.entries(obj.entries as Record<string, unknown>)) {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null; // 单项结构必须合法
       const rec = entry as Record<string, unknown>; // 窄化单条凭据
-      if (typeof rec.kind !== "string" || typeof rec.value !== "string" || typeof rec.updatedAt !== "string") {
-        return null; // 字段类型不符视为损坏
+      if (
+        typeof rec.kind !== "string" ||
+        !VALID_SECRET_KINDS.has(rec.kind as SecretKind) ||
+        typeof rec.value !== "string" ||
+        typeof rec.updatedAt !== "string" ||
+        rec.updatedAt.trim().length === 0
+      ) {
+        return null; // 字段类型、凭据分类或更新时间戳不符视为损坏
       }
       entries[ref] = {
         kind: rec.kind as SecretKind,
@@ -234,20 +249,44 @@ export class FileSecretsVault implements SecretsVault { // 基于本地 0600 sec
     return this.verifyOrTightenPermissions(); // 复用权限与完整性检查流程
   }
 
+  async verifyRefExistsOnDisk(ref: SecretRef): Promise<boolean> { // 复用 Vault 严格权限与完整性校验核实旧引用仍合法存在，用于失败补偿门禁
+    // 改动原因：PQS-05E 修复 check.ok 走 cache.has(ref) 在 ENOENT 缺失文件时误信旧热缓存的问题，统一落入磁盘 readFile + parsePayload 实证；业务背景：防止活跃 secrets.json 缺失时补偿恢复旧绑定并丢弃 pendingRetireSecretRefs；影响范围：secrets-vault.ts、providers/rpc.ts 补偿门禁
+    const check = await this.verifyOrTightenPermissions(); // 执行权限收紧预检与完整性检查（保留 ENOENT 初始化健康态与故障态语义）
+    if (!check.ok && check.code === "SECRETS_CORRUPT") { // 检测到文件或条目损坏时直接拒绝
+      return false; // 文件或条目损坏（缺 kind/updatedAt 或顶层状态异常）保留故障态并禁止恢复旧绑定
+    }
+    // 无论 check.ok（含 ENOENT 缺文件场景）还是 SECRETS_PERM_ERROR（保留 lastError 阻断态），均须读取实际磁盘文件并以 parsePayload 校验
+    try {
+      const rawText = await fs.readFile(this.paths.secretsPath(), "utf8"); // 读取活跃 Vault 磁盘文件（缺失或不可读则抛错拒绝）
+      const payload = this.parsePayload(rawText); // 复用严格结构与条目完整性校验
+      if (!payload) { // 不可解析或字段校验失败
+        return false; // 不可解析或结构校验失败禁止恢复旧绑定
+      }
+      return Object.hasOwn(payload.entries, ref); // 仅以真实磁盘有效载荷中的键存在性作为补偿依据
+    } catch {
+      return false; // 活跃 Vault 文件缺失或不可读时禁止恢复旧绑定
+    }
+  }
+
   private async persistCache(): Promise<void> { // 将当前内存热缓存原子写入 secrets.json 并做权限强校验
     const secretsPath = this.paths.secretsPath(); // 目标路径
     const dirPath = path.dirname(secretsPath); // 父目录路径
     const content = `${JSON.stringify(this.buildPayloadFromCache(), null, 2)}\n`; // 格式化 JSON 便于审计
 
+    let committedOnDisk = false; // 标记原子 rename 是否已将新内容落盘
+    let permissionDriftOnDisk = false; // 标记真实磁盘目录/文件权限校验失败（需阻断后续热读直至 reload）
     try {
       await ensureDirSafe(dirPath, { ...this.fsOptions, mode: 0o700 }); // 确保父目录 0700
       const dirMode = await statPermissionMode(dirPath); // 复核目录权限
       if (dirMode !== 0o700) { // 目录权限不符硬拒绝
+        permissionDriftOnDisk = true; // 实际磁盘目录权限异常需阻断热读
         throw new Error(`Vault 目录权限校验失败: 0${dirMode.toString(8)}`);
       }
       await writeFileAtomic(secretsPath, content, { ...this.fsOptions, dirMode: 0o700, fileMode: 0o600 }); // 原子写并收紧临时文件 0600
+      committedOnDisk = true; // 新版 secrets.json 已通过原子 rename 落盘
       const fileMode = await statPermissionMode(secretsPath); // 写后 stat 复核 0600
       if (fileMode !== 0o600) { // 文件权限不符硬拒绝
+        permissionDriftOnDisk = true; // 已落盘文件权限异常需阻断热读直至 reload 收紧
         throw new Error(`secrets.json 权限校验失败: 0${fileMode.toString(8)}`);
       }
     } catch (err) {
@@ -255,7 +294,9 @@ export class FileSecretsVault implements SecretsVault { // 基于本地 0600 sec
       const rawMsg = (err as Error).message ?? String(err); // 提取原始错误
       if (rawMsg.includes("SANDBOX_ESCAPE_BLOCKED")) throw err; // 沙箱逃逸错误直接透传不吞掉
       const message = this.redactor.redactString(`写入 secrets.json 权限/落盘失败: ${rawMsg}`); // 脱敏错误
-      this.lastError = { code: "SECRETS_PERM_ERROR", message }; // 记录权限错误
+      if (committedOnDisk || permissionDriftOnDisk) { // 仅当新文件已落盘或实际目录/文件权限异常时置阻断态；未落盘原子写失败保持原有健康可重试态
+        this.lastError = { code: "SECRETS_PERM_ERROR", message }; // 记录权限错误
+      }
       throw new VaultError("SECRETS_PERM_ERROR", message); // 转换为 SECRETS_PERM_ERROR
     }
   }
@@ -294,8 +335,10 @@ export class FileSecretsVault implements SecretsVault { // 基于本地 0600 sec
       try {
         await this.persistCache(); // 原子落盘 0600
       } catch (err) {
-        if (prev) this.cache.set(ref, prev); // 写盘失败恢复内存旧值
-        else this.cache.delete(ref); // 原不存在则移除
+        if (!this.lastError) { // 未在落盘后进入阻断态时回滚内存旧值，保持与未变动磁盘一致
+          if (prev) this.cache.set(ref, prev); // 写盘失败恢复内存旧值
+          else this.cache.delete(ref); // 原不存在则移除
+        }
         throw err; // 上抛错误
       }
       this.redactor.registerSecret(value); // 落盘成功后登记脱敏值
@@ -311,7 +354,9 @@ export class FileSecretsVault implements SecretsVault { // 基于本地 0600 sec
       try {
         await this.persistCache(); // 原子落盘
       } catch (err) {
-        this.cache.set(ref, prev); // 失败恢复内存
+        if (!this.lastError) { // 仅当原子写未落盘替换磁盘文件时恢复内存热缓存，确保内存与磁盘一致且可重试
+          this.cache.set(ref, prev); // 失败恢复内存
+        }
         throw err; // 上抛错误
       }
     });

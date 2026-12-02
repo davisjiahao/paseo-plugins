@@ -463,8 +463,9 @@ export function decodeInboundRequest( // 按入站协议将原始 JSON 请求体
 
 // ==================== 二、上游请求编码：CanonicalRequest -> 4 种线协议 ====================
 
-export interface EncodedUpstreamRequest { // 编码后的上游路径、请求头与 JSON 体
-  path: string; // 相对 baseUrl 的目标路径（含查询串）
+export interface EncodedUpstreamRequest { // 编码后的上游路径、协议查询选项、请求头与 JSON 体
+  path: string; // 相对 baseUrl 的纯目标路径（不含查询串）
+  query?: Record<string, string>; // 改动原因：将协议级查询选项（如 Gemini 流式 alt=sse）与 pathname 显式分离；影响范围：codecs.ts 与 gateway.ts
   headers: Record<string, string>; // 协议特有头（不含鉴权头，由网关层统一注入）
   body: Record<string, unknown>; // 序列化前的请求 JSON 对象
 }
@@ -761,9 +762,10 @@ export function encodeUpstreamRequest( // 将 CanonicalRequest 编码为目标�
         }
       : {}),
   };
-  const suffix = req.stream ? ":streamGenerateContent?alt=sse" : ":generateContent";
+  const actionSuffix = req.stream ? ":streamGenerateContent" : ":generateContent"; // 动作后缀仅含纯路径片段
   return {
-    path: `/v1beta/models/${encodeURIComponent(upstreamModel)}${suffix}`,
+    path: `/v1beta/models/${encodeURIComponent(upstreamModel)}${actionSuffix}`, // 纯动作 pathname，避免被拼接转义为 %3F
+    ...(req.stream ? { query: { alt: "sse" } } : {}), // 改动原因：Gemini 流式查询选项 alt=sse 改由 query 字段单独传递；影响范围：codecs.ts
     headers: { "content-type": "application/json" },
     body,
   };

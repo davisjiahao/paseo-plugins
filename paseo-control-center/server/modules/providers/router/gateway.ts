@@ -1,7 +1,16 @@
 import { hasNonBlankSecret } from "../../../core/redactor"; // 与 Vault 管理面统一空白凭据判定
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http"; // 引入原生 HTTP 客户端与连接池
 import https from "node:https"; // 引入原生 HTTPS 客户端与连接池
+import { isLoopbackUrl, validateProviderBaseUrl } from "../../../../shared/provider-presets"; // 改动原因：网关数据面补充存量目标 URL 安全校验；影响范围：gateway.ts
 import type { ModuleContext } from "../../../core/module-context"; // 引入 T0 模块上下文
+import { containsCredentialValue } from "../helpers/model-discovery"; // 改动原因：拦截历史配置地址中内嵌的凭据变体；影响范围：gateway.ts
+import {
+  accountHasUsableCredential,
+  buildAuthHeaders,
+  buildUpstreamUrl,
+  resolveEffectiveCredentialMode,
+  resolveEffectivePathMode,
+} from "../helpers/upstream-request"; // 复用 PQS-01 统一路径与鉴权构造逻辑
 import { SseIncrementalParser, ThinkingSignatureCache } from "../helpers/edge-sanitizers"; // 引入增量 UTF-8 SSE 解析器与签名缓存
 import {
   ClientStreamEncoder,
@@ -52,36 +61,6 @@ async function readRequestBodyJson(req: IncomingMessage): Promise<Record<string,
     throw new Error("INVALID_JSON_OBJECT");
   }
   return parsed as Record<string, unknown>;
-}
-
-function buildUpstreamUrl(baseUrl: string, encodedPath: string): URL { // 拼接上游 baseUrl 与协议路径（去重尾部 /v1 或斜杠）
-  const normalizedBase = baseUrl.replace(/\/+$/, "");
-  let pathPart = encodedPath;
-  if (normalizedBase.endsWith("/v1") && pathPart.startsWith("/v1/")) {
-    pathPart = pathPart.slice(3); // 避免 baseUrl 已带 /v1 时拼出 /v1/v1/...
-  } else if (normalizedBase.endsWith("/v1beta") && pathPart.startsWith("/v1beta/")) {
-    pathPart = pathPart.slice(7); // 避免 baseUrl 已带 /v1beta 时重复拼接
-  }
-  return new URL(`${normalizedBase}${pathPart}`);
-}
-
-function buildAuthHeaders(account: StoredUpstreamAccount, token: string): Record<string, string> { // 按上游协议与鉴权类型构造上游认证头
-  if (account.protocol === "anthropic_messages") {
-    if (account.authType === "oauth") {
-      return {
-        authorization: `Bearer ${token}`,
-        "anthropic-beta": "oauth-2025-04-20",
-      };
-    }
-    return { "x-api-key": token };
-  }
-  if (account.protocol === "gemini") {
-    if (account.authType === "oauth") {
-      return { authorization: `Bearer ${token}` };
-    }
-    return { "x-goog-api-key": token };
-  }
-  return { authorization: `Bearer ${token}` };
 }
 
 function parseGeminiPath(pathname: string): { model: string; stream: boolean } | null { // 解析 /v1beta/models/<model>:generateContent 或 :streamGenerateContent
@@ -149,7 +128,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
       }
     }
     for (const a of section.accounts) {
-      if (a.disabled || !hasNonBlankSecret(this.ctx.secrets.get(a.secretRef))) continue; // 禁用或待补凭据账号不暴露模型目录（QI-02 CONTRACT3）
+      if (a.disabled || !accountHasUsableCredential(a, this.ctx.secrets)) continue; // 禁用或待补凭据账号不暴露模型目录（QI-02 CONTRACT3）
       for (const m of a.models) {
         if (!seen.has(m)) {
           seen.add(m);
@@ -207,11 +186,15 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     const skippedReasons: Array<{ accountId: string; state: string }> = [];
     for (const item of rawList) {
       const effectiveState = this.store.computeEffectiveState(item.account); // 按注入 Clock 判定冷却是否已过期
-      const missingApiKey = item.account.authType === "api_key" && !hasNonBlankSecret(this.ctx.secrets.get(item.account.secretRef)); // 缺 API Key 账号严禁进入候选路由（QI-02 CONTRACT3）
-      if (effectiveState === "active" && !missingApiKey) {
+      const missingApiKey = !accountHasUsableCredential(item.account, this.ctx.secrets); // 缺 API Key 或非环回无凭据账号严禁进入候选路由
+      const validTarget = validateProviderBaseUrl(item.account.baseUrl).ok; // 改动原因：跳过存量不合规目标（含 userinfo/query/fragment/port=0）防数据面转发；影响范围：gateway.ts
+      if (effectiveState === "active" && !missingApiKey && validTarget) {
         candidates.push(item);
       } else {
-        skippedReasons.push({ accountId: item.account.accountId, state: missingApiKey ? "disabled" : effectiveState });
+        skippedReasons.push({
+          accountId: item.account.accountId,
+          state: !validTarget ? "invalid_target" : missingApiKey ? "disabled" : effectiveState,
+        });
       }
     }
     return {
@@ -321,45 +304,77 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
       for (let i = 0; i < maxAttempts; i += 1) {
         if (clientAbort.signal.aborted) return;
         const candidate = resolved.candidates[i]!;
-        const startEpoch = candidate.account.credentialEpoch;
 
-        // 1. 若 OAuth 账号进入刷新窗口，先经 Singleflight(`${accountId}:${startEpoch}`) 刷新凭据
-        let token = this.ctx.secrets.get(candidate.account.secretRef); // 0 磁盘 I/O 热缓存读取
-        if (candidate.account.authType === "oauth" && this.oauth.needsProactiveRefresh(candidate.account)) {
-          const refreshed = await this.oauth.refreshAccountTokenSingleflight(candidate.account.accountId, startEpoch);
+        // 改动原因：每次尝试前同步读取同一快照中的账号配置与对应 secretRef 凭据，防止故障切换或 OAuth 刷新让渡后出现新旧目标与 Key 错配；影响范围：server/modules/providers/router/gateway.ts
+        let activeAccount = this.store.getAccountSnapshot(candidate.account.accountId);
+        if (!activeAccount || activeAccount.disabled) {
+          failureSummary.push({ accountId: candidate.account.accountId, code: "ACCOUNT_DISABLED", status: 503 });
+          continue;
+        }
+        let startEpoch = activeAccount.credentialEpoch;
+
+        // 1. 若 OAuth 账号进入刷新窗口，先经 Singleflight(`${accountId}:${startEpoch}`) 刷新凭据；loopback-none 免读 Vault
+        let isLoopbackNone =
+          activeAccount.authType === "api_key" &&
+          resolveEffectiveCredentialMode(activeAccount) === "loopback-none";
+        let token = isLoopbackNone ? "" : this.ctx.secrets.get(activeAccount.secretRef); // 与 activeAccount 同同步快照配对读取（0 磁盘 I/O）
+        if (activeAccount.authType === "oauth" && this.oauth.needsProactiveRefresh(activeAccount)) {
+          const refreshed = await this.oauth.refreshAccountTokenSingleflight(activeAccount.accountId, startEpoch);
           if (refreshed.ok && refreshed.accessToken) {
-            token = refreshed.accessToken;
-          } else if (refreshed.unrecoverable) { // 刷新不可恢复失败 -> 命中第 4 级 AuthExpired，切下一备号
-            failureSummary.push({ accountId: candidate.account.accountId, code: "AUTH_EXPIRED", status: 401 });
-            continue;
-          } else {
-            // 若旧 epoch 被重授权或禁用，重新读取最新状态决定跳过
-            const latest = this.store.getAccountSnapshot(candidate.account.accountId);
-            if (!latest || latest.disabled) {
-              failureSummary.push({ accountId: candidate.account.accountId, code: "ACCOUNT_DISABLED", status: 503 });
+            const postRefresh = this.store.getAccountSnapshot(activeAccount.accountId);
+            if (!postRefresh || postRefresh.disabled) {
+              failureSummary.push({ accountId: activeAccount.accountId, code: "ACCOUNT_DISABLED", status: 503 });
               continue;
             }
-            token = this.ctx.secrets.get(latest.secretRef);
+            activeAccount = postRefresh;
+            startEpoch = postRefresh.credentialEpoch;
+            token = refreshed.accessToken;
+          } else if (refreshed.unrecoverable) { // 刷新不可恢复失败 -> 命中第 4 级 AuthExpired，切下一备号
+            failureSummary.push({ accountId: activeAccount.accountId, code: "AUTH_EXPIRED", status: 401 });
+            continue;
+          } else {
+            // 若旧 epoch 被重授权或禁用，重新读取最新快照同步配对目标与凭据
+            const latest = this.store.getAccountSnapshot(activeAccount.accountId);
+            if (!latest || latest.disabled) {
+              failureSummary.push({ accountId: activeAccount.accountId, code: "ACCOUNT_DISABLED", status: 503 });
+              continue;
+            }
+            activeAccount = latest;
+            startEpoch = latest.credentialEpoch;
+            isLoopbackNone =
+              activeAccount.authType === "api_key" &&
+              resolveEffectiveCredentialMode(activeAccount) === "loopback-none";
+            token = isLoopbackNone ? "" : this.ctx.secrets.get(activeAccount.secretRef);
           }
         }
 
-        if (!hasNonBlankSecret(token)) { // 取值后再验证，防止并发换成空白值时仍转发
+        if (isLoopbackNone) {
+          if (!isLoopbackUrl(activeAccount.baseUrl)) {
+            failureSummary.push({ accountId: activeAccount.accountId, code: "INVALID_LOOPBACK_TARGET", status: 503 });
+            continue;
+          }
+        } else if (!hasNonBlankSecret(token)) { // 取值后再验证，防止并发换成空白值时仍转发
           try { // 持久化 AuthExpired 失败时吞错保活，确保不泄漏 unhandledRejection（修复 S07）
-            await this.markAccountAuthExpired(candidate.account.accountId, startEpoch);
+            await this.markAccountAuthExpired(activeAccount.accountId, startEpoch);
           } catch {
             // 写盘故障不影响本次故障转移与有界收口
           }
-          failureSummary.push({ accountId: candidate.account.accountId, code: "MISSING_CREDENTIAL", status: 401 });
+          failureSummary.push({ accountId: activeAccount.accountId, code: "MISSING_CREDENTIAL", status: 401 });
           continue;
         }
 
-        // 2. 编码为上游协议并发起流式/非流式调用
+        if (!validateProviderBaseUrl(activeAccount.baseUrl).ok || containsCredentialValue(activeAccount.baseUrl, this.ctx.redactor, [token])) {
+          failureSummary.push({ accountId: activeAccount.accountId, code: "INVALID_TARGET", status: 503 });
+          continue; // 改动原因：重读快照后在发请求前二次拦截存量不合规目标或地址夹带凭据；影响范围：gateway.ts
+        }
+
+        // 2. 编码为上游协议并发起流式/非流式调用（严格使用同一快照的 activeAccount 与 token）
         const outcome = await this.executeSingleUpstreamAttempt({
           clientProtocol,
           canonicalReq,
-          candidate,
+          candidate: { ...candidate, account: activeAccount },
           startEpoch,
-          token,
+          token: token ?? "",
           res,
           signal: clientAbort.signal,
         });
@@ -405,8 +420,11 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
   }): Promise<{ completed: true } | { completed: false; code: string; httpStatus: number }> {
     const { clientProtocol, canonicalReq, candidate, startEpoch, token, res, signal } = params;
     const { account, upstreamModel } = candidate;
+    if (!validateProviderBaseUrl(account.baseUrl).ok) {
+      return { completed: false, code: "INVALID_TARGET", httpStatus: 503 }; // 改动原因：执行单次尝试前兜底拒绝不合规目标，确保零请求发出；影响范围：gateway.ts
+    }
     const encoded = encodeUpstreamRequest(account.protocol, canonicalReq, upstreamModel, this.signatureCache);
-    const upstreamUrl = buildUpstreamUrl(account.baseUrl, encoded.path);
+    const upstreamUrl = buildUpstreamUrl(account.baseUrl, encoded.path, resolveEffectivePathMode(account), encoded.query); // 传入分离后的协议 query（如 Gemini 流式 alt=sse）
     const bodyBuffer = Buffer.from(JSON.stringify(encoded.body), "utf8");
     const headers: Record<string, string> = {
       ...encoded.headers,

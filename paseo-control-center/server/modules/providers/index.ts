@@ -28,7 +28,7 @@ export function createProvidersModuleRegistrar( // 构造带可控测试接缝�
     const oauth = new OAuthService(ctx, store, options); // 初始化三厂商 OAuth 服务
     const gateway = new ProvidersGateway(ctx, store, oauth, options); // 初始化四协议网关
     gateway.registerRoutes(); // 挂载 /v1/chat/completions, /v1/responses, /v1/messages, /v1beta/models, /v1/models
-    registerProvidersRpcHandlers(ctx, store, oauth); // 注册全部 11 条 pcc.providers.* 与 pcc.oauth.* RPC
+    registerProvidersRpcHandlers(ctx, store, oauth, options); // 注册全部 pcc.providers.* 与 pcc.oauth.* RPC
     onReady?.({ store, oauth, gateway }); // 回传测试观测句柄
   };
 }

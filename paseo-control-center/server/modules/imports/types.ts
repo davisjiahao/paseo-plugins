@@ -1,4 +1,5 @@
-import type { ImportItemKind, ImportPreviewStatus, ImportSourceId, ImportSourceStatus } from "../../../shared/rpc"; // 引入共享快速导入来源、类别与状态枚举
+import type { ProviderCredentialMode, ProviderPathMode } from "../../../shared/provider-presets"; // 引入路径与鉴权模式类型
+import type { ImportItemKind, ImportPreviewStatus, ImportSourceId, ImportSourceStatus, ProviderModelMetadata } from "../../../shared/rpc"; // 引入共享快速导入来源、类别与状态枚举及逐模型元数据契约
 import type { PathResolver } from "../../core/paths"; // 引入可注入路径解析器
 import type { Redactor } from "../../core/redactor"; // 引入统一多编码脱敏器
 import type { McpTransportKind } from "../mcp/types"; // 引入 MCP 传输协议类型
@@ -45,9 +46,12 @@ export interface ParsedProviderImportCandidate { // QI-02 解析后的 Provider 
   readonly normalizedKey: string; // 协议 + 规范化标签判重键（${protocol}:${label.trim().toLowerCase()}）
   readonly transportOrProtocol: ProviderProtocol | "unknown"; // 映射后的四协议或未知
   readonly protocol: ProviderProtocol | "unknown"; // 目标上游线协议
+  readonly pathMode?: ProviderPathMode; // PQS-04B：可选路径模式（缺省等价 legacy）
+  readonly credentialMode?: ProviderCredentialMode; // PQS-04B：可选鉴权模式（缺省等价 protocol-default）
   readonly baseUrl?: string; // 规范化后的 HTTP(S) 上游基址（仅服务端持有）
   readonly apiKey?: string; // 静态 API Key 原文（仅服务端写入 SecretsVault，绝不回传前端）
   readonly models: string[]; // 明确声明的模型列表
+  readonly modelMetadata: ProviderModelMetadata[]; // PQS-03：归一化后的逐模型元数据（省略或空等价于 []）
   readonly endpointHint?: string; // 脱敏后的安全端点摘要（剥离 userinfo 与 query）
   readonly sourceDisabled: boolean; // 源工具中是否禁用（如 Magpie off）
   readonly hasSecrets: boolean; // 是否包含可写入 SecretsVault 的静态 API Key

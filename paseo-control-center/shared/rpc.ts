@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin"; // 引入 Paseo 强类型 RPC 与 Subscription 构造器
 import { z } from "zod"; // 引入 Zod 定义全部管理面输入输出契约
+import { validateProviderBaseUrl } from "./provider-presets"; // 改动原因：保存 RPC 与发现/前端共用统一 Base URL 安全校验；影响范围：shared/rpc.ts
 import {
   FileVersionAnchorSchema,
   ManagedTargetIdSchema,
@@ -267,6 +268,45 @@ export const oauthCancelRpc = defineRpc({ // 取消在途 OAuth 会话（§4.2.2
 });
 
 export const ProviderProtocolSchema = z.enum(["openai_chat", "openai_responses", "anthropic_messages", "gemini"]); // 四类上游协议
+export const ProviderPathModeSchema = z.enum(["legacy", "base-relative"]); // PQS-01：上游路径拼接约定
+export const ProviderCredentialModeSchema = z.enum(["protocol-default", "bearer", "loopback-none"]); // PQS-01：上游鉴权约定
+export const ProviderModelModalitySchema = z.enum(["text", "image", "audio", "video", "pdf"]); // PQS-02：明确支持的输入输出模态白名单
+export const PositiveSafeIntSchema = z.number().refine( // PQS-02：Token 限制仅允许正安全整数
+  (value) => Number.isSafeInteger(value) && value > 0,
+  "Token 限制必须为正安全整数",
+);
+
+export const ProviderModelCapabilitiesSchema = z.object({ // PQS-02：明确可映射的逐模型能力标记（缺省与 false 各自保留）
+  imageInput: z.boolean().optional(),
+  reasoning: z.boolean().optional(),
+  toolCalling: z.boolean().optional(),
+  inputModalities: z.array(ProviderModelModalitySchema).optional(),
+  outputModalities: z.array(ProviderModelModalitySchema).optional(),
+});
+
+export const ProviderModelMetadataSchema = z.object({ // PQS-02：逐模型元数据契约（按实际模型 ID 匹配）
+  id: z.string().trim().min(1),
+  displayName: z.string().trim().min(1).optional(),
+  contextWindow: PositiveSafeIntSchema.optional(),
+  maxInputTokens: PositiveSafeIntSchema.optional(),
+  maxOutputTokens: PositiveSafeIntSchema.optional(),
+  capabilities: ProviderModelCapabilitiesSchema.optional(),
+});
+
+export type ProviderModelModality = z.infer<typeof ProviderModelModalitySchema>;
+export type ProviderModelCapabilities = z.infer<typeof ProviderModelCapabilitiesSchema>;
+export type ProviderModelMetadata = z.infer<typeof ProviderModelMetadataSchema>;
+
+export const DiscoverModelsErrorCodeSchema = z.enum([ // PQS-02：只读模型发现结构化脱敏错误码
+  "INVALID_TARGET",
+  "API_KEY_REQUIRED",
+  "UNSUPPORTED",
+  "UPSTREAM_AUTH",
+  "UPSTREAM_TIMEOUT",
+  "UPSTREAM_UNAVAILABLE",
+  "INVALID_RESPONSE",
+]);
+export type DiscoverModelsErrorCode = z.infer<typeof DiscoverModelsErrorCodeSchema>;
 
 export const UpstreamAccountViewSchema = z.object({ // 脱敏后的上游账号只读视图（绝不含明文密钥/Token）
   accountId: z.string().min(1),
@@ -275,6 +315,8 @@ export const UpstreamAccountViewSchema = z.object({ // 脱敏后的上游账号�
   authType: z.enum(["api_key", "oauth"]),
   oauthProvider: OAuthProviderSchema.optional(),
   baseUrl: z.string().min(1),
+  pathMode: ProviderPathModeSchema.default("legacy"), // 缺省兼容老账号 legacy 路径拼接
+  credentialMode: ProviderCredentialModeSchema.default("protocol-default"), // 缺省兼容老账号协议默认鉴权
   maskedSecret: z.string(),
   disabled: z.boolean(),
   needsCredentials: z.boolean().optional(), // QI-02 新增：导入缺少有效凭据时标记为待补凭据禁用态
@@ -282,6 +324,7 @@ export const UpstreamAccountViewSchema = z.object({ // 脱敏后的上游账号�
   cooldownUntil: z.number().int().nullable(),
   credentialEpoch: z.number().int().nonnegative(),
   models: z.array(z.string()).default([]),
+  modelMetadata: z.array(ProviderModelMetadataSchema).default([]), // PQS-02：逐模型元数据只读视图
 });
 
 export const RoutingGroupViewSchema = z.object({ // 路由组只读视图
@@ -301,15 +344,52 @@ export const providersListRpc = defineRpc({ // 列出全部脱敏上游账号与
   }),
 });
 
+export const providersDiscoverModelsRpc = defineRpc({ // PQS-02：只读拉取目标上游模型列表与可用元数据（零落盘、不跟重定向）
+  name: "pcc.providers.discover_models",
+  input: z.object({
+    protocol: ProviderProtocolSchema,
+    baseUrl: z.string().trim().min(1),
+    pathMode: ProviderPathModeSchema.optional(),
+    credentialMode: ProviderCredentialModeSchema.optional(),
+    accountId: z.string().trim().min(1).optional(),
+    apiKey: z.string().optional(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      models: z.array(ProviderModelMetadataSchema),
+      truncated: z.boolean(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: DiscoverModelsErrorCodeSchema,
+      message: z.string().min(1),
+    }),
+  ]),
+});
+
 export const providersUpsertAccountRpc = defineRpc({ // 新增或更新 API Key / 中转上游账号
   name: "pcc.providers.upsert_account",
   input: z.object({
     accountId: z.string().min(1).optional(),
     label: z.string().trim().min(1),
     protocol: ProviderProtocolSchema,
-    baseUrl: z.string().url(),
+    baseUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .superRefine((value, ctx) => {
+        // 改动原因：保存 RPC 在契约层与发现共用 validateProviderBaseUrl，拒绝 userinfo/query/fragment/port=0；影响范围：shared/rpc.ts
+        const checked = validateProviderBaseUrl(value);
+        if (!checked.ok) {
+          ctx.addIssue({ code: "custom", message: checked.message });
+        }
+      }),
+    pathMode: ProviderPathModeSchema.optional(), // PQS-01：显式路径模式，编辑省略时继承既有值
+    credentialMode: ProviderCredentialModeSchema.optional(), // PQS-01：显式鉴权模式，编辑省略时继承既有值
     apiKey: z.string().min(1).refine((value) => value.trim().length > 0).optional(), // 拒绝纯空白且保留有效 Key 原值
     models: z.array(z.string()).optional(),
+    modelMetadata: z.array(ProviderModelMetadataSchema).optional(), // PQS-02：可选逐模型元数据（省略时同目标保留并清理已删模型）
     disabled: z.boolean().optional(),
   }),
   output: z.discriminatedUnion("ok", [
@@ -765,6 +845,7 @@ export const ImportPreviewItemSchema = z.object({ // 单条脱敏预览条目契
   needsCredentials: z.boolean(), // 是否存在未解析环境变量或待补齐凭据
   hasSecrets: z.boolean(), // 是否含需写入 SecretsVault 的敏感字段
   sourceDisabled: z.boolean(), // 源工具中是否处于禁用状态
+  modelMetadata: z.array(ProviderModelMetadataSchema).optional(), // PQS-04B：安全规范化后的逐模型元数据摘要（仅合法 Provider 条目回显）
 });
 export type ImportPreviewItem = z.infer<typeof ImportPreviewItemSchema>; // 预览条目类型
 
@@ -877,6 +958,7 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   oauthStatus: oauthStatusRpc,
   oauthCancel: oauthCancelRpc,
   providersList: providersListRpc,
+  providersDiscoverModels: providersDiscoverModelsRpc,
   providersUpsertAccount: providersUpsertAccountRpc,
   providersDeleteAccount: providersDeleteAccountRpc,
   providersToggleAccount: providersToggleAccountRpc,

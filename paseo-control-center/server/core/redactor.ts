@@ -76,6 +76,33 @@ function escapeRegExp(literal: string): string { // 转义正则元字符防止�
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); // 转义所有正则特殊字符
 }
 
+/** 收集单条凭据的明文及常见转义/URL/Base64 编码变体（按长度降序，覆盖 RPC 接受的全部短 Key） */
+export function collectSecretVariants(secret: string): string[] { // 改动原因：统一脱敏与凭据隔离的编码变体枚举，取消 >=6 长度限制覆盖短 Key；影响范围：redactor.ts 与 model-discovery.ts
+  const raw = secret; // 保留原始输入（含首尾特征）
+  const trimmed = secret.trim(); // 保留去空白形式
+  if (!trimmed) return []; // 空白值不生成变体
+  const candidates = new Set<string>([raw, trimmed]); // 初始化明文集合
+  for (const base of [raw, trimmed]) { // 对原值与去空白值分别生成编码变体
+    if (!base) continue; // 跳过空串
+    const jsonEscaped = JSON.stringify(base).slice(1, -1); // JSON 字符串转义形态
+    if (jsonEscaped) candidates.add(jsonEscaped); // 加入 JSON 转义变体
+    const urlEncoded = encodeURIComponent(base); // 标准大写 URL 百分号编码形态
+    if (urlEncoded) {
+      candidates.add(urlEncoded); // 加入标准 URL 编码变体
+      candidates.add(urlEncoded.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase())); // 同步加入小写十六进制 URL 编码变体
+    }
+    const b64 = Buffer.from(base, "utf8").toString("base64"); // 覆盖任意非空白长度密钥的标准 Base64 形态
+    const b64NoPad = b64.replace(/=+$/, ""); // 无填充 Base64 形态
+    const b64UrlPad = b64.replace(/\+/g, "-").replace(/\//g, "_"); // 带填充 Base64URL 形态
+    const b64Url = b64NoPad.replace(/\+/g, "-").replace(/\//g, "_"); // 无填充 Base64URL 形态
+    if (b64) candidates.add(b64); // 加入标准 Base64
+    if (b64UrlPad) candidates.add(b64UrlPad); // 加入带填充 Base64URL
+    if (b64NoPad) candidates.add(b64NoPad); // 覆盖 RPC 允许的单字符 Key 等任意长度的无填充 Base64 形态
+    if (b64Url) candidates.add(b64Url); // 覆盖 RPC 允许的单字符 Key 等任意长度的无填充 Base64URL 形态
+  }
+  return [...candidates].filter(Boolean).sort((a, b) => b.length - a.length); // 降序排列防短串截断长串
+}
+
 export class Redactor { // 维护已知敏感值集合并提供字符串/对象深度脱敏
   private readonly secrets = new Set<string>(); // 内存注册的敏感明文集合（绝不落盘）
 
@@ -102,26 +129,18 @@ export class Redactor { // 维护已知敏感值集合并提供字符串/对象�
     if (!input) return input; // 空串直接返回
     let output = input; // 初始化脱敏结果
 
-    // 按长度降序替换，防止短串先截断长串导致残余明文
-    const sortedSecrets = [...this.secrets].sort((a, b) => b.length - a.length); // 降序排列注册敏感串
-    for (const secret of sortedSecrets) { // 逐个敏感值扫描全部常见编码形式
+    // 收集全部已登记凭据变体并按变体长度降序替换，防止短串先截断长串导致残余明文或编码泄露
+    const replacements: Array<{ variant: string; masked: string }> = []; // 汇总待替换变体与对应掩码
+    for (const secret of this.secrets) { // 逐个敏感值枚举全部编码变体
       const masked = maskSecret(secret); // 计算安全掩码（<8 为 ****）
-      const variants = new Set<string>([secret]); // 原始明文形态
-      const jsonEscaped = JSON.stringify(secret).slice(1, -1); // JSON 字符串转义形态
-      if (jsonEscaped !== secret) variants.add(jsonEscaped); // 加入 JSON 转义变体
-      const urlEncoded = encodeURIComponent(secret); // URL 百分号编码形态
-      if (urlEncoded !== secret) variants.add(urlEncoded); // 加入 URL 编码变体
-      if (secret.length >= 6) { // 仅对长度 >=6 的值扫描 Base64 变体避免误伤常见普通单词
-        const b64 = Buffer.from(secret, "utf8").toString("base64"); // 标准 Base64 形态
-        variants.add(b64); // 加入标准 Base64
-        const b64NoPad = b64.replace(/=+$/, ""); // 无填充 Base64 形态
-        if (b64NoPad.length >= 8) variants.add(b64NoPad); // 加入无填充 Base64
+      for (const variant of collectSecretVariants(secret)) { // 复用统一变体枚举（含短 Key Base64 与大小写 URL 编码）
+        replacements.push({ variant, masked }); // 记录变体与掩码映射
       }
-      for (const variant of variants) { // 替换全部变体
-        if (!variant) continue; // 跳过空串
-        if (output.includes(variant)) { // 快速子串命中后再执行全局替换
-          output = output.replace(new RegExp(escapeRegExp(variant), "g"), masked); // 全局脱敏替换
-        }
+    }
+    replacements.sort((a, b) => b.variant.length - a.variant.length); // 按变体长度降序替换
+    for (const { variant, masked } of replacements) { // 替换全部变体
+      if (output.includes(variant)) { // 快速子串命中后再执行全局替换
+        output = output.replace(new RegExp(escapeRegExp(variant), "g"), masked); // 全局脱敏替换
       }
     }
 

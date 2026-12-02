@@ -1,3 +1,5 @@
+import type { ProviderCredentialMode, ProviderPathMode } from "../../../shared/provider-presets"; // 引入 PQS-01 显式路径与鉴权模式类型
+import type { ProviderModelMetadata } from "../../../shared/rpc"; // 引入 PQS-02 逐模型元数据共享类型
 import type { SecretRef } from "../../../shared/types"; // 引入 T0 共享凭据逻辑键类型
 
 // 改动原因：定义 M1 Providers 模块内部持久化、热缓存与测试接缝类型；业务背景：支撑多账号池、路由组、冷却封顶与三厂商 OAuth 配置（03 §3.2/§4.5/§5.1）；影响范围：server/modules/providers/
@@ -21,8 +23,11 @@ export interface StoredUpstreamAccount { // 持久化于 config.json providers.a
   authType: "api_key" | "oauth"; // 鉴权模式
   oauthProvider?: OAuthProviderId; // OAuth 厂商标识（仅 authType === "oauth"）
   baseUrl: string; // 上游基础 URL
+  pathMode?: ProviderPathMode; // PQS-01 可选路径模式（缺省等价 legacy）
+  credentialMode?: ProviderCredentialMode; // PQS-01 可选鉴权模式（缺省等价 protocol-default）
   secretRef: SecretRef; // API Key 或 OAuth Access Token 在 SecretsVault 中的引用键
   refreshSecretRef?: SecretRef; // OAuth Refresh Token 在 SecretsVault 中的引用键
+  pendingRetireSecretRefs?: SecretRef[]; // 改动原因：PQS-05D 持久化切入环回免 Key 时尚未完成退役的旧 Vault 引用，供普通与重启重试续作；影响范围：server/modules/providers/
   tokenExpiresAt?: number | null; // OAuth Access Token 过期毫秒时间戳（按注入 Clock 判定）
   oauthMetadata?: Record<string, string>; // 脱敏 OAuth 附加元数据（如 chatgptAccountId、projectId）
   disabled: boolean; // 是否人工禁用
@@ -31,6 +36,7 @@ export interface StoredUpstreamAccount { // 持久化于 config.json providers.a
   consecutiveFailures: number; // 连续限流/5xx 失败计数（用于指数退避）
   credentialEpoch: number; // 单调递增凭据纪元（防旧 OAuth 刷新覆盖新凭据或误标失效）
   models: string[]; // 账号声明支持的模型列表
+  modelMetadata?: ProviderModelMetadata[]; // PQS-02 可选逐模型元数据（缺省兼容老账号）
 }
 
 export interface StoredRoutingGroup { // 持久化于 config.json providers.groups 的路由组结构
@@ -61,6 +67,10 @@ export interface OAuthProviderEndpointConfig { // 单厂商 OAuth 端点配置�
 export interface ProvidersModuleOptions { // 测试与可观测接缝注入选项（生产全量省略）
   connectTimeoutMs?: number; // 覆盖建连超时预算
   readTimeoutMs?: number; // 覆盖读响应超时预算（如 TC-012 注入 80ms）
+  discoveryTimeoutMs?: number; // PQS-02：覆盖模型发现总超时预算（默认 10s）
+  discoveryMaxPages?: number; // PQS-02：覆盖模型发现最大分页页数（默认 10）
+  discoveryMaxBytes?: number; // PQS-02：覆盖模型发现单次发现最大响应字节数（默认 2MiB）
+  discoveryMaxModels?: number; // PQS-02：覆盖模型发现最大保留模型条数（默认 500）
   oauthEndpoints?: Partial<Record<OAuthProviderId, Partial<OAuthProviderEndpointConfig>>>; // 覆盖 OAuth 端点指向本地 Mock
   onCommitDecision?: (event: { // 记录 OAuth 刷新提交裁决便于 TC-015 断言顺序与原因
     accountId: string;

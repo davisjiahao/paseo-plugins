@@ -10,8 +10,10 @@ import type {
   ImportSourcePreview,
 } from "../../../shared/rpc"; // 引入快速导入共享 RPC 契约类型
 import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 Magpie 3425 URL 检测函数
+import { validateProviderBaseUrl } from "../../../shared/provider-presets"; // 改动原因：持久化边界二次复核 Provider 目标 URL 安全；影响范围：imports/service.ts
 import type { ModuleContext } from "../../core/module-context"; // 引入 T0 冻结模块上下文
 import { isEnvPlaceholderValue } from "../../core/redactor"; // 引入环境变量占位符识别
+import { containsCredentialValue, redactCredentialText } from "../providers/helpers/model-discovery"; // 改动原因：持久化边界复核并脱敏名称/地址中的凭据变体；影响范围：imports/service.ts
 import { buildMcpSecretRef, isSensitiveKeyValue } from "../mcp/magpie-importer"; // 复用确定性 SecretRef 构造与敏感项判定
 import {
   allocateNextServerRevision,
@@ -21,7 +23,7 @@ import {
 } from "../mcp/types"; // 复用 MCP 存储规整、单调修订号与端点默认列表
 import { getProvidersStore } from "../providers"; // 使用 Provider 管理 RPC 共用的写入入口
 import type { StoredUpstreamAccount } from "../providers/types"; // 复用持久化账号模型
-import { computeProviderCanonicalHash, normalizeProviderKey } from "./provider-readers"; // 统一判重规则
+import { computeProviderCanonicalHash, normalizeProviderKey, normalizeProviderModelMetadata } from "./provider-readers"; // 统一判重与逐模型元数据归一化规则
 import { computeMcpCanonicalHash, normalizeMcpKey } from "./mcp-readers"; // 引入规范键与语义摘要函数
 import type {
   EvaluatedImportCandidate,
@@ -147,8 +149,10 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
     const hashes = new Map<string, string>(); // 仅缓存键与服务端摘要
     for (const account of accounts) { // 管理页创建的同名旧账号也参与判断
       const key = normalizeProviderKey(account.protocol, account.label); // 使用与来源相同的规范键
-      const apiKey = account.authType === "api_key" ? this.ctx.secrets.get(account.secretRef) : undefined; // OAuth 凭据完全不参与读取
-      const digest = computeProviderCanonicalHash({ ...account, apiKey }); // 按现有持久化语义比较
+      // 改动原因：loopback-none 无凭据账号不读 Vault，computeProviderCanonicalHash 按有效 pathMode/credentialMode 判重；影响范围：imports/service.ts
+      const isLoopbackNone = account.authType === "api_key" && (account.credentialMode ?? "protocol-default") === "loopback-none";
+      const apiKey = account.authType === "api_key" && !isLoopbackNone ? this.ctx.secrets.get(account.secretRef) : undefined; // OAuth 与环回无凭据账号不参与 Vault 读取
+      const digest = computeProviderCanonicalHash({ ...account, apiKey }); // 按现有持久化语义（含有效路径/鉴权模式）比较
       const previous = hashes.get(key); // 已有异构同名项时始终维持冲突
       hashes.set(key, previous !== undefined && previous !== digest ? "" : digest); // 空串代表多条既有配置不一致
     } // 保留现有账号不覆盖
@@ -336,6 +340,11 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
         const transportOrProtocol =
           candidate.kind === "mcp" ? candidate.transport : candidate.transportOrProtocol;
 
+        const previewMetadata =
+          candidate.kind === "provider" && !candidate.unsupportedReason && candidate.modelMetadata.length > 0
+            ? normalizeProviderModelMetadata(candidate.models, candidate.modelMetadata)
+            : [];
+
         previewItems.push({
           itemId: candidate.itemId,
           sourceId: candidate.sourceId,
@@ -351,6 +360,8 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           needsCredentials: candidate.needsCredentials,
           hasSecrets: candidate.hasSecrets,
           sourceDisabled: candidate.sourceDisabled,
+          // 改动原因：向导安全回显规范化的逐模型元数据摘要（不兼容条目不输出）；影响范围：imports/service.ts
+          ...(previewMetadata.length > 0 ? { modelMetadata: previewMetadata } : {}),
         });
 
         sessionItems.set(candidate.itemId, {
@@ -524,10 +535,18 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
         }
 
         if (fresh.kind === "provider") { // Provider 写入复用已有账号数据模型
-          if (!providerStore || fresh.unsupportedReason || fresh.protocol === "unknown" || !fresh.baseUrl) { // 双重校验安全与模块可用性
+          if (
+            !providerStore ||
+            fresh.unsupportedReason ||
+            fresh.protocol === "unknown" ||
+            !fresh.baseUrl ||
+            !validateProviderBaseUrl(fresh.baseUrl).ok ||
+            containsCredentialValue(fresh.baseUrl, this.ctx.redactor, [fresh.apiKey])
+          ) { // 双重校验安全、URL 契约与凭据隔离边界
             recordOutcome(previewEntry, "unsupported", "上游配置无法写入"); // 对单条拒绝
             continue; // 不阻塞其他条目
           }
+          const safeLabel = redactCredentialText(fresh.label, this.ctx.redactor, [fresh.apiKey]) || "****"; // 持久化前再脱敏一次展示标签防漏网凭据
           const batchKey = `provider:${fresh.normalizedKey}`; // 与 MCP 同名项独立
           const hash = existingProviders.get(fresh.normalizedKey) ?? batchSeenKeys.get(batchKey); // 提交锁内与当批计划同时去重
           if (hash !== undefined) { // 已有配置不可覆盖
@@ -537,9 +556,14 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           }
           const accountId = `acct_${crypto.randomBytes(16).toString("hex")}`; // 私有账号 ID 在落盘前对其他写入不可见
           const disabled = fresh.sourceDisabled || fresh.needsCredentials; // 保留 off 并拦截未配 Key 的账号
+          const modelMetadata = normalizeProviderModelMetadata(fresh.models, fresh.modelMetadata); // 仅在有实际字段时写入账号，保持空与省略等价
           plannedProviders.push({ entry: previewEntry, candidate: fresh, account: { // 只将非敏感账号内容写入 ConfigStore
-            accountId, label: fresh.label, protocol: fresh.protocol, baseUrl: fresh.baseUrl, authType: "api_key", // 按现有编辑 RPC 的字段持久化
-            secretRef: `provider:${accountId}:api_key`, models: [...fresh.models], disabled, state: disabled ? "disabled" : "active", // 与手动换密钥的引用命名相同
+            accountId, label: safeLabel, protocol: fresh.protocol, baseUrl: fresh.baseUrl, authType: "api_key", // 写入经再次脱敏的安全展示标签
+            ...(fresh.pathMode !== undefined ? { pathMode: fresh.pathMode } : {}),
+            ...(fresh.credentialMode !== undefined ? { credentialMode: fresh.credentialMode } : {}),
+            secretRef: `provider:${accountId}:api_key`, models: [...fresh.models],
+            ...(modelMetadata.length > 0 ? { modelMetadata } : {}),
+            disabled, state: disabled ? "disabled" : "active", // 与手动换密钥的引用命名相同
             credentialEpoch: 1, cooldownUntil: null, consecutiveFailures: 0, // 新账号初始化运行态
           } }); // 密钥仍只在候选计划里
           batchSeenKeys.set(batchKey, fresh.canonicalHash); // 防止同次重复写入
@@ -720,6 +744,7 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
                 if (plan.candidate.apiKey) skippedProviderRefs.push(plan.account.secretRef); // 提交完成后清理无主 Key
               } else { // 仍然没有同名账号
                 section.accounts.push(plan.account); // 所有新账号在同一原子提交中可见
+                lockedHashes.set(plan.candidate.normalizedKey, plan.candidate.canonicalHash); // 同批锁内保持可见
                 insertedProviders.push(plan); // 仅提交后才生成成功状态
               }
             }

@@ -28,6 +28,7 @@ import {
   trackCdpEventStreamsForAudit, // 用浏览器原请求 ID 跟踪 SSE 字节
   trackHttpResponseForAudit,
 } from "./http-audit.mjs"; // 引入抽离的 HTTP/SSE 零泄露审计纯模块（关闭 S16）
+import { runProviderQuickSetupE2ESuite } from "./provider-quick-setup.e2e.mjs"; // 接入 PQS-01/02 预设、拉取、手填与旧回包守卫浏览器测试套件
 
 const require = createRequire(import.meta.url); // 在 ESM 模块中创建 require 加载 Playwright
 const PLAYWRIGHT_PATH = // 读取 Playwright 模块路径（默认指向本机 Homebrew 全局安装）
@@ -706,7 +707,7 @@ function seedQuickImportSources() { // 仅在隔离 HOME 内生成跨工具夹�
   const library = path.join(magpie, "library.json"); // MCP 源与 Provider 源彼此独立
   const providers = path.join(magpie, "providers.json"); // 不创建 OAuth 登录文件
   fs.writeFileSync(library, JSON.stringify({ mcp: [{ id: "qi-mcp-stdio", name: "qi-mcp-stdio", transport: "stdio", command: "node", args: ["qi-disabled.js"] }] }), { mode: 0o600 }); // 默认禁用，浏览器测试不运行命令
-  fs.writeFileSync(providers, JSON.stringify({ providers: [{ id: "qi-missing", name: "QI Magpie Missing Key", gemini: "https://magpie-qi.fixture.invalid" }] }), { mode: 0o600 }); // 故意省略 Key
+  fs.writeFileSync(providers, JSON.stringify({ providers: [{ id: "qi-missing", name: "QI Magpie Missing Key", gemini: "https://magpie-qi.fixture.invalid", models: ["gemini-2.5-pro"], contexts: { "gemini-2.5-pro": 1000000 } }] }), { mode: 0o600 }); // 改动原因：Magpie reader 读取复数 models 字段；保留模型输入上限供预览与保存读回验收
   return [ccFile, library, providers]; // 仅对合成夹具计算字节级证据
 }
 
@@ -1878,9 +1879,33 @@ async function main() {
       await page.setViewportSize({ width: 1280, height: 800 }); // 设置导航始终使用宿主宽窗入口
       await switchQuickImportTheme(page, colorScheme, screen, sidebarEntry.first()); // 等待实际选择生效
       for (const [size, width, height] of [["wide", 1280, 800], ["narrow", 390, 844]]) { // 当前主题各记录一个宽窗和窄窗
+        const expectedImportLabel = size === "narrow" ? "从本地工具导入配置" : "导入配置"; // 对齐 ControlCenterScreen 当前视口分支唯一按钮文案
         await page.setViewportSize({ width, height }); // 触发宿主紧凑布局
         await assertQuickImportTheme(page, colorScheme); // 截图前再次核对对应宽窄布局中的真实主题
-        await importButton.focus(); // 键盘从导入入口启动
+        await page.waitForFunction(
+          ({ label, expectedWidth }) => {
+            if (window.innerWidth !== expectedWidth) return false;
+            const buttons = [...document.querySelectorAll('[data-testid="pcc-quick-import-btn"]')];
+            if (buttons.length !== 1) return false;
+            const rect = buttons[0].getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && (buttons[0].textContent ?? "").includes(label);
+          },
+          { label: expectedImportLabel, expectedWidth: width },
+          { timeout: 10_000 },
+        ); // 等待视口断点重排完成且当前布局唯一导入按钮已挂载可见
+        await importButton.waitFor({ state: "visible", timeout: 10_000 });
+        await importButton.focus(); // 键盘从当前布局唯一导入入口启动
+        await page.waitForFunction(
+          (label) => {
+            const active = document.activeElement;
+            return (
+              active?.getAttribute("data-testid") === "pcc-quick-import-btn" &&
+              (active.textContent ?? "").includes(label)
+            );
+          },
+          expectedImportLabel,
+          { timeout: 5_000 },
+        ); // 断言当前布局唯一按钮已真实持有焦点后再发送 Enter
         await importButton.press("Enter"); // 键盘激活自动预览
         await importModal.getByText(/QI CC Switch Relay/).waitFor({ state: "visible" }); // 等待真实预览完成
         const panel = await inspectQuickImportPanel(page); // 等待预览和宿主转场稳定后检查完整面板
@@ -1914,7 +1939,11 @@ async function main() {
     if (await importModal.getByTestId("pcc-import-item-kind-mcp").count()) throw new Error("Provider 分类包含 MCP 条目"); // 分类筛选不混杂
     await importModal.getByRole("checkbox").filter({ hasText: "QI CC Switch Relay" }).click(); // 加入 CC Switch Provider
     const missingPreview = importModal.getByRole("checkbox").filter({ hasText: "QI Magpie Missing Key" }); // 定位缺凭据候选
-    if (!(await missingPreview.innerText()).includes("待补凭据")) throw new Error("缺 Key 的 Provider 未显示待补凭据"); // 预览状态明确
+    const missingPreviewText = await missingPreview.innerText();
+    if (!missingPreviewText.includes("待补凭据")) throw new Error("缺 Key 的 Provider 未显示待补凭据"); // 预览状态明确
+    if (!missingPreviewText.includes("gemini-2.5-pro") || !missingPreviewText.includes("输入 1M")) {
+      throw new Error(`Magpie 预览未安全回显逐模型摘要: ${missingPreviewText}`); // 改动原因：验收导入预览安全回显规范化逐模型摘要；影响范围：tests/e2e/pcc.e2e.mjs
+    }
     await missingPreview.click(); // 缺 Key 条目可以禁用导入
     await saveShot(page, "import-preview-providers.png", report.screenshots); // 截取 Provider 筛选状态
     await page.getByTestId("pcc-import-kind-mcp").click(); // 切到 MCP，保留前面两项的勾选
@@ -1941,6 +1970,10 @@ async function main() {
     await scanActiveViewForLeaks(page, "quick-import-providers", screenAudits); // 补齐前检查无 Key 明文
     await saveShot(page, "after-providers-tab.png", report.screenshots); // 证明两种账号状态同时可见
     await missingAccount.getByRole("button", { name: "补全凭据" }).click(); // 回到既有安全表单
+    const importedMetaText = await page.getByTestId("pcc-selected-model-meta-gemini-2.5-pro").innerText(); // 核对 PQS-03 统一导入的公开模型限值在 Providers 编辑界面可读
+    if (!importedMetaText.includes("最大输入：1M") || !importedMetaText.includes("上下文：未提供")) {
+      throw new Error(`统一导入的 Magpie 模型限值在 Providers 编辑界面读回异常: ${importedMetaText}`);
+    }
     const apiKeyInput = page.getByTestId("pcc-account-apikey-input"); // 聚焦目标必须是密钥输入
     if (!(await apiKeyInput.evaluate((input) => input === document.activeElement))) throw new Error("补全凭据后未聚焦 API Key 输入"); // 验证真实焦点
     await apiKeyInput.fill(QI_FILLED_KEY); // 仅填写合成 Key，输入期间不截图
@@ -1954,6 +1987,13 @@ async function main() {
     const qiAfter = captureQuickImportSources(qiSourceFiles); // 字节级核对被测来源
     if (JSON.stringify(qiAfter) !== JSON.stringify(qiBefore)) throw new Error("导入流程改写了源文件"); // DB 及两个 Magpie 文件均只读
     report.steps.quickImport = { status: "PASS", imported: 3, viewportChecks, sourceHashes: qiAfter }; // 报告仅留布局证据和合成夹具摘要
+
+    report.steps.providerQuickSetup = await runProviderQuickSetupE2ESuite({
+      page,
+      saveShot,
+      artifactsDir: ARTIFACTS_DIR,
+      screenshots: report.screenshots,
+    });
 
     const tabOrder = ["providers", "mcp", "skills", "hooks"];
     for (const tabId of tabOrder) {

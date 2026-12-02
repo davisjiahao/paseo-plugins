@@ -4,7 +4,16 @@ import os from "node:os"; // 使用系统临时根存放受限副本
 import path from "node:path"; // 拼接固定的来源路径
 import { parse as parseToml } from "smol-toml"; // 复用 Codex TOML 解析器
 import { isMagpieUrl, isPccLocalUrl } from "../../../shared/magpie-detect"; // 拒绝上游指回本机网关
+import type { ProviderCredentialMode, ProviderPathMode } from "../../../shared/provider-presets"; // 引入路径与鉴权模式类型
+import type { ProviderModelMetadata } from "../../../shared/rpc"; // 引入逐模型元数据契约类型
 import { isEnvPlaceholderValue } from "../../core/redactor"; // 环境引用留给用户重新配置
+import {
+  containsCredentialValue,
+  isolateAccountModelFields,
+  normalizeSelectedModelMetadata,
+  redactCredentialText,
+} from "../providers/helpers/model-discovery"; // 复用 PQS-02/04B/05A 逐模型元数据归一化与全编码凭据隔离
+import { resolveEffectiveCredentialMode, resolveEffectivePathMode } from "../providers/helpers/upstream-request"; // 复用有效路径与鉴权模式默认值解析
 import type { ProviderProtocol } from "../providers/types"; // 限定现有网关四协议
 import { parseJsonObjectStrict, readTextFileSafe } from "./mcp-readers"; // 两类读取复用 JSONC 与只读三态逻辑
 import type { ImportReaderContext, ParsedProviderImportCandidate, SourceReader } from "./types"; // 复用统一导入契约
@@ -12,9 +21,12 @@ import type { ImportReaderContext, ParsedProviderImportCandidate, SourceReader }
 type ConfigRecord = Record<string, unknown>; // 外部配置字段须先收窄
 type ProviderFields = { // 保留解析后的映射字段供统一安全校验
   protocol?: ProviderProtocol; // 缺省表示协议无法映射
+  pathMode?: ProviderPathMode; // 缺省表示沿用 legacy
+  credentialMode?: ProviderCredentialMode; // 缺省表示沿用 protocol-default
   baseUrl?: unknown; // 统一校验上游地址
   apiKey?: unknown; // 仅接受可迁移的静态 Key
   models?: string[]; // 只采集显式模型
+  modelMetadata?: ProviderModelMetadata[]; // 只采集来源明确提供的逐模型元数据
   sourceDisabled?: boolean; // 保留来源禁用态
   unsupportedReason?: string; // 报告固定文案
   revision?: unknown; // 纳入非静态鉴权字段或坏行内容以检查漂移
@@ -44,6 +56,38 @@ function models(raw: unknown): string[] { // 兼容显式列表及按模型 ID �
   return [...new Set(values.flatMap((value) => str(value) ?? []))]; // 去除空项与重复模型
 }
 
+function hasModelMetadataFields(entry: ProviderModelMetadata): boolean { // 仅含 id 的空记录与省略字段语义等价
+  return (
+    entry.displayName !== undefined ||
+    entry.contextWindow !== undefined ||
+    entry.maxInputTokens !== undefined ||
+    entry.maxOutputTokens !== undefined ||
+    entry.capabilities !== undefined
+  );
+}
+
+/** 复用 PQS-02 校验规则归一化逐模型元数据，并丢弃仅含 id 的空记录以保持空与省略等价 */
+export function normalizeProviderModelMetadata(
+  modelIds: readonly string[],
+  rawMetadata: readonly unknown[] | undefined,
+): ProviderModelMetadata[] {
+  return normalizeSelectedModelMetadata(modelIds, rawMetadata).filter(hasModelMetadataFields);
+}
+
+function deriveImageInputFromModalities(entries: ProviderModelMetadata[]): ProviderModelMetadata[] { // 源明确给出输入模态列表时才推导 imageInput（未给出则保持缺省）
+  return entries.map((entry) => {
+    const inputModalities = entry.capabilities?.inputModalities;
+    if (!inputModalities || inputModalities.length === 0) return entry;
+    return {
+      ...entry,
+      capabilities: {
+        ...entry.capabilities,
+        imageInput: inputModalities.includes("image"),
+      },
+    };
+  });
+}
+
 function hash(value: unknown): string { // 摘要只在服务端用于判重与重验
   return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex"); // 固定长度避免返回源数据
 }
@@ -55,11 +99,44 @@ export function normalizeProviderKey(protocol: string, label: string): string { 
 export function computeProviderCanonicalHash(input: { // 同一函数服务于源候选和既有 Vault 账号
   protocol: string; // 四协议之一或未知候选
   baseUrl?: string; // 已校验的上游端点
+  pathMode?: ProviderPathMode; // PQS-04B：有效路径模式（省略等同 legacy）
+  credentialMode?: ProviderCredentialMode; // PQS-04B：有效鉴权模式（省略等同 protocol-default）
   apiKey?: string; // 只参与服务端摘要
   models: string[]; // 模型集合
+  modelMetadata?: readonly unknown[]; // PQS-03：归一化逐模型元数据（省略与空等价）
   authType?: "api_key" | "oauth"; // OAuth 与 API Key 不可同义去重
-}): string { // 忽略运行状态与模型配置顺序
-  return hash([input.protocol, input.baseUrl?.replace(/\/+$/, ""), input.authType ?? "api_key", input.apiKey, [...new Set(input.models)].sort()]); // 保留协议、端点与凭据的差异
+}): string { // 忽略运行状态、模型及模态顺序
+  // 改动原因：按有效 pathMode/credentialMode 判重，省略与默认等价而实际模式变化视为差异；影响范围：imports/provider-readers.ts 与 imports/service.ts
+  const effectivePathMode = resolveEffectivePathMode({ pathMode: input.pathMode });
+  const effectiveCredentialMode = resolveEffectiveCredentialMode({ credentialMode: input.credentialMode });
+  const normalizedModels = [...new Set(input.models.map((m) => m.trim()).filter(Boolean))].sort();
+  const normalizedMeta = normalizeProviderModelMetadata(normalizedModels, input.modelMetadata);
+  const canonicalMeta = normalizedMeta.map((m) => [
+    m.id,
+    m.displayName ?? null,
+    m.contextWindow ?? null,
+    m.maxInputTokens ?? null,
+    m.maxOutputTokens ?? null,
+    m.capabilities
+      ? [
+          m.capabilities.imageInput ?? null,
+          m.capabilities.reasoning ?? null,
+          m.capabilities.toolCalling ?? null,
+          m.capabilities.inputModalities ? [...m.capabilities.inputModalities].sort() : null,
+          m.capabilities.outputModalities ? [...m.capabilities.outputModalities].sort() : null,
+        ]
+      : null,
+  ]);
+  return hash([
+    input.protocol,
+    input.baseUrl?.replace(/\/+$/, ""),
+    effectivePathMode,
+    effectiveCredentialMode,
+    input.authType ?? "api_key",
+    input.apiKey,
+    normalizedModels,
+    canonicalMeta,
+  ]); // 保留协议、端点、有效路径/鉴权模式、凭据、模型及逐模型元数据的持久化语义差异
 }
 
 function protocolOf(value: unknown): ProviderProtocol | undefined { // 只映射有明确网关语义的值
@@ -76,8 +153,8 @@ function candidate(ctx: ImportReaderContext, sourceId: SourceReader["sourceId"],
   const rawKey = str(fields.apiKey); // 仅接受固定文本凭据
   const isManagedPlaceholder = /^(?:oauth(?::|$)|CC_SWITCH_PROXY_MANAGED$|MAGPIE_PROXY_MANAGED$)/i.test(rawKey ?? ""); // 显式托管占位不能作为 Key 导入
   const apiKey = rawKey && !isManagedPlaceholder && !/\s/.test(rawKey) && !isEnvPlaceholderValue(rawKey) && !/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(rawKey) ? rawKey : undefined; // 环境引用不解析，鉴权头全值不作为 Key
-  const redact = (value: string) => ctx.redactor.redactString(rawKey ? value.replaceAll(rawKey, "****") : value); // 不在预览字段暴露候选 Key
-  const label = redact(str(rawLabel) ?? id); // 同一安全标签用于展示与判重
+  const redact = (value: string) => redactCredentialText(value, ctx.redactor, [rawKey]); // 改动原因：预览标签与端点校验需覆盖短 Key Base64 与大小写 URL 编码变体；影响范围：provider-readers.ts
+  const label = redact(str(rawLabel) ?? id) || "****"; // 同一安全标签用于展示与判重（保底非空）
   const protocol = fields.protocol ?? "unknown"; // 明确显示无法映射的记录
   const normalizedKey = normalizeProviderKey(protocol, label); // 与 Providers 配置统一判重
   const rawUrl = str(fields.baseUrl); // 只接受显式地址
@@ -104,13 +181,38 @@ function candidate(ctx: ImportReaderContext, sourceId: SourceReader["sourceId"],
     }
   }
   const itemId = `${sourceId}:provider:${hash(id)}`; // 项目原始标识不进入 RPC
-  const modelIds = fields.models ?? []; // 无显式模型时允许用户补录
-  if (!unsupportedReason && modelIds.some((model) => redact(model) !== model)) unsupportedReason = "模型 ID 包含凭据，无法安全导入"; // 模型字段也不能将 Key 保存到普通配置
+  const rawModelIds = fields.models ?? []; // 无显式模型时允许用户补录
+  const rawModelMetadata = normalizeProviderModelMetadata(rawModelIds, fields.modelMetadata); // 统一归一化并丢弃空记录
+  // 改动原因：用多编码凭据检测拦截模型 ID/显示名中的编码变体并始终隔离候选模型字段，防 preview 泄露；影响范围：imports/provider-readers.ts
+  const hasPoisonedModels =
+    rawModelIds.some((model) => containsCredentialValue(model, ctx.redactor, [rawKey])) ||
+    rawModelMetadata.some((m) => m.displayName !== undefined && containsCredentialValue(m.displayName, ctx.redactor, [rawKey]));
+  if (!unsupportedReason && hasPoisonedModels) {
+    unsupportedReason = "模型 ID 包含凭据，无法安全导入"; // 模型字段也不能将 Key 保存到普通配置
+  }
+  const isolated = isolateAccountModelFields({
+    models: rawModelIds,
+    modelMetadata: rawModelMetadata,
+    redactor: ctx.redactor,
+    secrets: [rawKey],
+  });
+  const modelIds = isolated.models;
+  const modelMetadata = normalizeProviderModelMetadata(modelIds, isolated.modelMetadata);
   const sourceDisabled = fields.sourceDisabled ?? false; // 保留来源禁用态
-  const canonicalHash = computeProviderCanonicalHash({ protocol, baseUrl, apiKey, models: modelIds }); // 比较持久化语义
+  const canonicalHash = computeProviderCanonicalHash({
+    protocol,
+    baseUrl,
+    pathMode: fields.pathMode,
+    credentialMode: fields.credentialMode,
+    apiKey,
+    models: modelIds,
+    modelMetadata,
+  }); // 比较持久化语义
   return { // 原始上游数据留在服务端内存
     itemId, sourceId, kind: "provider", safeName: label, label, normalizedKey, protocol, transportOrProtocol: protocol, // 输出统一候选身份
-    baseUrl, apiKey, models: modelIds, endpointHint, sourceDisabled, hasSecrets: Boolean(apiKey), // 保留安全写入所需数据
+    ...(fields.pathMode !== undefined ? { pathMode: fields.pathMode } : {}),
+    ...(fields.credentialMode !== undefined ? { credentialMode: fields.credentialMode } : {}),
+    baseUrl, apiKey, models: modelIds, modelMetadata, endpointHint, sourceDisabled, hasSecrets: Boolean(apiKey), // 保留安全写入所需数据
     needsCredentials: !apiKey && !unsupportedReason, unsupportedReason, canonicalHash, // 缺静态 Key 时仅允许禁用导入
     itemDigest: hash([itemId, label, canonicalHash, sourceDisabled, unsupportedReason, rawKey, rawUrl, fields.revision]), // 预览后必须重验原始鉴权与可导入状态
   }; // 明文 Key 只允许写 Vault
@@ -146,8 +248,35 @@ function openCodeFields(config: ConfigRecord): ProviderFields { // OpenCode 与 
     "@ai-sdk/openai-compatible": "openai_chat", "@ai-sdk/openai": "openai_responses", // OpenAI 兼容与原生适配器
     "@ai-sdk/anthropic": "anthropic_messages", "@ai-sdk/google": "gemini", // 原生 Messages 与 Gemini
   }; // 未知适配器标为不支持
-  return { // 保留明确模型 ID
-    protocol: protocols[str(config.npm) ?? ""], baseUrl: options.baseURL, apiKey: options.apiKey, models: models(config.models), // 使用适配器声明的字段
+  const modelIds = models(config.models); // 字符串列表与对象键均保留模型 ID
+  const rawModels = config.models && typeof config.models === "object" && !Array.isArray(config.models)
+    ? (config.models as ConfigRecord)
+    : undefined; // 只从 models[id] 对象采集元数据（字符串列表沿用仅 ID）
+  const rawMetadata = rawModels
+    ? Object.entries(rawModels).flatMap(([rawId, rawModel]) => {
+        const id = str(rawId);
+        if (!id || !rawModel || typeof rawModel !== "object" || Array.isArray(rawModel)) return [];
+        const m = rawModel as ConfigRecord;
+        const limit = record(m.limit);
+        const mods = record(m.modalities);
+        const caps: Record<string, unknown> = {}; // 仅采纳明确布尔与模态列表，绝不映射 attachment
+        if (typeof m.reasoning === "boolean") caps.reasoning = m.reasoning;
+        if (typeof m.tool_call === "boolean") caps.toolCalling = m.tool_call;
+        if (Array.isArray(mods.input)) caps.inputModalities = mods.input;
+        if (Array.isArray(mods.output)) caps.outputModalities = mods.output;
+        return [{
+          id,
+          displayName: m.name,
+          contextWindow: limit.context,
+          maxInputTokens: limit.input,
+          maxOutputTokens: limit.output,
+          capabilities: caps,
+        }];
+      })
+    : undefined;
+  return { // 保留明确模型 ID 与逐模型元数据
+    protocol: protocols[str(config.npm) ?? ""], baseUrl: options.baseURL, apiKey: options.apiKey, models: modelIds, // 使用适配器声明的字段
+    modelMetadata: deriveImageInputFromModalities(normalizeProviderModelMetadata(modelIds, rawMetadata)),
     unsupportedReason: Object.keys(record(options.headers)).length ? UNSUPPORTED_AUTH : undefined, // 自定义请求头需要手工配置
   }; // 不访问 OpenCode 账号授权文件
 }
@@ -199,8 +328,28 @@ export const piProviderReader = textReader("pi", "Pi", "models.json", (ctx) => [
   Object.entries(record(jsonObject(text).providers)).map(([id, value]) => { // 按提供方标识拆分条目
     const config = record(value); // 提取 Pi 声明字段
     const apiKey = str(config.apiKey); // 不解析 Pi 变量名及命令引用
+    const modelIds = models(config.models); // 提取模型 ID 列表
+    const rawMetadata = Array.isArray(config.models)
+      ? config.models.flatMap((item) => {
+          if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+          const m = item as ConfigRecord;
+          const modelId = str(m.id);
+          if (!modelId) return [];
+          const caps: Record<string, unknown> = {}; // Pi 仅显式声明 reasoning 与 input 模态
+          if (typeof m.reasoning === "boolean") caps.reasoning = m.reasoning;
+          if (Array.isArray(m.input)) caps.inputModalities = m.input;
+          return [{
+            id: modelId,
+            displayName: m.name,
+            contextWindow: m.contextWindow,
+            maxOutputTokens: m.maxTokens,
+            capabilities: caps,
+          }];
+        })
+      : undefined;
     return candidate(ctx, "pi", id, id, { // 使用已知 api 值匹配线协议
-      protocol: protocolOf(config.api), baseUrl: config.baseUrl, models: models(config.models), // 保留显式模型 ID
+      protocol: protocolOf(config.api), baseUrl: config.baseUrl, models: modelIds, // 保留显式模型 ID
+      modelMetadata: deriveImageInputFromModalities(normalizeProviderModelMetadata(modelIds, rawMetadata)),
       apiKey: apiKey && !/^[A-Z_][A-Z0-9_]*$/.test(apiKey) && !apiKey.startsWith("!") ? apiKey : undefined, revision: apiKey, // 仅静态值可迁移
       unsupportedReason: Object.keys(record(config.headers)).length || config.authHeader === true ? UNSUPPORTED_AUTH : undefined, // 需自定义鉴权的配置留手动处理
     }); // 不执行命令或读取进程环境
@@ -227,6 +376,21 @@ export const magpieProviderReader = textReader("magpie", "Magpie", "providers.js
     const config = record(value); // 同一对象可声明多个协议端点
     const id = str(config.id) ?? String(index); // 首选配置中的稳定 ID
     const label = str(config.name) ?? id; // 展示名缺失时回退到标识
+    const modelIds = models(config.models); // 仅对已识别的实际模型 ID 绑定输入预算
+    const contexts = config.contexts && typeof config.contexts === "object" && !Array.isArray(config.contexts)
+      ? (config.contexts as ConfigRecord)
+      : undefined; // contexts 必须是键值映射
+    const wildcardBudget = contexts && Object.prototype.hasOwnProperty.call(contexts, "*") ? contexts["*"] : undefined;
+    const modelMetadata = contexts && modelIds.length > 0
+      ? normalizeProviderModelMetadata(
+          modelIds,
+          modelIds.map((modelId) => {
+            const explicitBudget = Object.prototype.hasOwnProperty.call(contexts, modelId) ? contexts[modelId] : undefined;
+            const budget = explicitBudget !== undefined && explicitBudget !== null ? explicitBudget : wildcardBudget;
+            return { id: modelId, maxInputTokens: budget }; // 只写入请求输入预算，contextWindow 保持缺省
+          }),
+        )
+      : [];
     const keyList = Array.isArray(config.keys) && config.keys.length ? config.keys.map(record) : [{ id: "legacy", key: config.key, protocol: config.keyProtocol }]; // 兼容 v0.1.0 单 Key
     return keyList.flatMap((key, keyIndex) => { // 单 Key 可能适用多个明确端点
       const keyId = str(key.id) ?? String(keyIndex + 1); // 稳定区分并存的凭据
@@ -238,7 +402,7 @@ export const magpieProviderReader = textReader("magpie", "Magpie", "providers.js
       const incompatibleAuth = (mode && mode !== "off" && mode !== "auto" && !scopedProtocol) || config.authType === "oauth" || key.authType === "oauth" || Object.keys(record(config.headers)).length; // 不解释未知鉴权或 OAuth 记录
       if (!endpoints.length) return [candidate(ctx, "magpie", JSON.stringify([id, mode, keyId]), selectedLabel, { unsupportedReason: "未找到与凭据匹配的协议端点" })]; // 独立报告无法映射项
       return endpoints.map(([field, protocol]) => candidate(ctx, "magpie", JSON.stringify([id, protocol, keyId]), selectedLabel, { // 条目 ID 含来源 Provider、协议和 Key 三个维度
-        protocol, baseUrl: config[field], apiKey: key.key, models: models(config.models), sourceDisabled, revision: mode, // 兼容旧 keyProtocol 与新版 protocol
+        protocol, baseUrl: config[field], apiKey: key.key, models: modelIds, modelMetadata, sourceDisabled, revision: mode, // 兼容旧 keyProtocol 与新版 protocol
         unsupportedReason: incompatibleAuth || (protocol === "anthropic_messages" && config.authHeader === "bearer") ? UNSUPPORTED_AUTH : undefined, // Messages Bearer-only 不可按 x-api-key 迁移
       })); // 每个适用端点生成独立候选
     }); // 单条不兼容不影响同源其他条目

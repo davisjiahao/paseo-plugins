@@ -13,6 +13,7 @@ import {
   type ImportSourceId,
   type ImportSourcePreview,
 } from "../../shared/rpc"; // 引入快速导入共享 RPC 契约
+import { formatModelMetadataSummary } from "../tabs/providers/providerPresetHelpers"; // 复用行式逐模型元数据摘要格式化
 
 // 改动原因：实现跨工具快速导入弹窗 QuickImportModal；业务背景：按方案 A 视觉样例（import.png）支持自动只读扫描、来源筛选、多选批量提交、防连点、失败保留勾选重试与 opSeq 过期回包丢弃（03 CONTRACT1/CONTRACT4 / TC-QI-03/08/09/10）；影响范围：client/shell/
 
@@ -674,6 +675,15 @@ export function QuickImportModal({
                         {item.endpointHint ? ` · ${item.endpointHint}` : ""}
                         {item.detailNote ? ` · ${item.detailNote}` : ""}
                       </Text>
+                      {/* 改动原因：在现有行式样式内安全回显规范化的逐模型元数据摘要；影响范围：QuickImportModal */}
+                      {item.kind === "provider" && item.modelMetadata && item.modelMetadata.length > 0 && (
+                        <Text
+                          testID={`pcc-import-item-metadata-${item.itemId}`}
+                          style={[modalStyles.sourceMeta, { color: theme.colors.foregroundMuted }]}
+                        >
+                          模型元数据：{formatModelMetadataSummary(item.modelMetadata)}
+                        </Text>
+                      )}
                     </View>
                   </Pressable>
                 );

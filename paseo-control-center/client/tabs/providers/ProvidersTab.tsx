@@ -1,8 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react"; // 引入 React 状态、引用与副作用钩子
-import { Linking, Pressable, StyleSheet, Text, TextInput, View } from "react-native"; // 引入纯 React Native 原生组件（严格兼容无 DOM lib 环境）
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态、引用与副作用钩子
+import { Linking, Pressable, StyleSheet, Text, TextInput, useWindowDimensions, View } from "react-native"; // 引入纯 React Native 原生组件与视口尺寸钩子（严格兼容无 DOM lib 环境）
 import { useRpc, useSubscription } from "@getpaseo/plugin/client"; // 引入 Paseo 强类型 RPC 与事件订阅钩子
 import { Icon, useToast } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Lucide 图标与吐司提示组件
 import {
+  isLoopbackUrl,
+  type ProviderCredentialMode,
+  type ProviderPathMode,
+  type ProviderPresetEntry,
+  type ProviderPresetVariant,
+} from "../../../shared/provider-presets"; // 引入共享环回校验与预设类型
+import {
+  type ProviderModelMetadata,
   type UpstreamAccountViewSchema, // 账号视图直接使用共享 RPC Schema
   eventsStreamSubscription,
   oauthCancelRpc,
@@ -11,13 +19,39 @@ import {
   oauthSubmitCallbackRpc,
   providersDeleteAccountRpc,
   providersDeleteGroupRpc,
+  providersDiscoverModelsRpc,
   providersListRpc,
   providersTestAccountRpc,
   providersToggleAccountRpc,
   providersUpsertAccountRpc,
   providersUpsertGroupRpc,
-} from "../../../shared/rpc"; // 引入 T0 冻结的 11 条 Providers/OAuth 管理面 RPC 与实时事件订阅契约
+} from "../../../shared/rpc"; // 引入 T0 冻结及 PQS-02 扩展的 Providers/OAuth 管理面 RPC 与实时事件订阅契约
 import type { ClientTabProps } from "../../../shared/types"; // 引入 T0 冻结的前端 Tab 入参类型
+import { ProviderModelsSection } from "./ProviderModelsSection"; // 引入 PQS-02 模型拉取、手填限制与逐模型元数据分区
+import { ProviderPresetPicker } from "./ProviderPresetPicker"; // 引入同页供应商单一选择与变体下钻组件
+import {
+  applyBaseUrlChangeToEditorState,
+  applyCustomModeToDraft,
+  applyManualModelMetadataToDraft,
+  applyModeChangeToEditorState,
+  applyPresetVariantToEditorState,
+  buildDiscoverModelsPayload,
+  createDiscoveryRequestGuard,
+  createEmptyAccountEditorState,
+  createEmptyManualModelDraft,
+  formatCredentialModeLabel,
+  formatModelMetadataSummary,
+  formatPathModeLabel,
+  formatProtocolLabel,
+  hasFormTargetChanged,
+  mergeDiscoveredModelsIntoDraft,
+  prepareAccountUpsertFromEditorState,
+  toggleDiscoveredModelSelection,
+  type AccountEditorState,
+  type AccountFormDraft,
+  type AccountTargetBaseline,
+  type TargetTransitionResult,
+} from "./providerPresetHelpers"; // 引入纯前端预设状态、模型发现守卫与安全校验辅助（内部含 applyBaseUrlChangeToDraft 目标守卫）
 
 // 改动原因：实现 M1 Providers 前端 RN 交互界面 ProvidersTab；业务背景：在纯 RN 约束下提供 API Key 四协议多账号、路由组与三厂商 OAuth 完整管理闭环且严禁展示明文凭据（03 §2.4/§4.2.2 / TC-013..015 / TC-025）；影响范围：client/tabs/providers/
 
@@ -53,6 +87,17 @@ const PROTOCOL_OPTIONS: readonly { value: ProviderProtocol; label: string }[] = 
   { value: "gemini", label: "Gemini Generate" }, // /v1beta/models
 ];
 
+const PATH_MODE_OPTIONS: readonly { value: ProviderPathMode; label: string }[] = [ // PQS-01 路径拼接约定选项
+  { value: "legacy", label: "标准前缀 (/v1)" },
+  { value: "base-relative", label: "完整 API 根" },
+];
+
+const CREDENTIAL_MODE_OPTIONS: readonly { value: ProviderCredentialMode; label: string }[] = [ // PQS-01 鉴权约定选项
+  { value: "protocol-default", label: "协议默认" },
+  { value: "bearer", label: "Bearer Token" },
+  { value: "loopback-none", label: "环回免 Key" },
+];
+
 const OAUTH_PROVIDERS: readonly { value: OAuthProvider; label: string; hint: string }[] = [ // 三厂商 OAuth 入口描述
   { value: "codex", label: "Codex OAuth", hint: "强制 prompt=login，1455 占口自动降级粘贴" }, // Codex 隔离多号
   { value: "claude", label: "Claude OAuth", hint: "oauth-2025-04-20 PKCE 授权与粘贴回填" }, // Claude 多号
@@ -77,9 +122,12 @@ function accountStateColor( // 按账号四态映射主题语义色
 }
 
 export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProps) { // M1 Providers 管理主面板组件
+  const { width: windowWidth } = useWindowDimensions(); // 监听宿主视口宽度以自适应宽窄双栏与单栏表单
+  const isWideForm = windowWidth >= 640; // 宽窗双栏排布标签与 Key，窄窗自动单栏堆叠
   const toast = useToast(); // 宿主提示吐司
   const listProviders = useRpc(providersListRpc); // 1. 列出账号与路由组
-  const upsertAccount = useRpc(providersUpsertAccountRpc); // 2. 新增/编辑 API Key 账号
+  const discoverModels = useRpc(providersDiscoverModelsRpc); // 2. PQS-02 只读模型发现
+  const upsertAccount = useRpc(providersUpsertAccountRpc); // 3. 新增/编辑 API Key 账号
   const deleteAccount = useRpc(providersDeleteAccountRpc); // 3. 删除账号
   const toggleAccount = useRpc(providersToggleAccountRpc); // 4. 启停账号
   const testAccount = useRpc(providersTestAccountRpc); // 5. 连通性只读探测
@@ -96,17 +144,23 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
   const [loading, setLoading] = useState(false); // 列表加载中标记
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string; latencyMs: number }>>({}); // 按 accountId 记录最近连通探测结果
 
-  // API Key / 中转账号编辑表单状态
+  // API Key / 预设 / 中转账号编辑表单状态
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null); // null 表示新建，非空表示编辑既有账号
-  const [labelDraft, setLabelDraft] = useState(""); // 账号标签输入草稿
-  const [protocolDraft, setProtocolDraft] = useState<ProviderProtocol>("openai_chat"); // 协议选择草稿
-  const [baseUrlDraft, setBaseUrlDraft] = useState(""); // 上游 Base URL 输入草稿
+  const [editingBaseline, setEditingBaseline] = useState<AccountTargetBaseline | null>(null); // 编辑态初始目标快照（用于跨目标禁复用旧 Key）
+  const [editorState, setEditorState] = useState<AccountEditorState>(createEmptyAccountEditorState); // 统一表单草稿与未应用手填模型状态（保证换目标时原子清理）
+  const editorStateRef = useRef<AccountEditorState>(editorState); // 同步持有最新编辑器状态供同 tick 回调读取
+  editorStateRef.current = editorState;
+  const { draft: formDraft, manualOpen, manualDraft, manualError } = editorState;
+  const labelAutoFilledRef = useRef(false); // 标记当前标签是否来自预设自动建议
   const apiKeyInputRef = useRef<TextInput>(null); // 补全凭据入口直接聚焦既有密钥表单
   const [editingNeedsCredentials, setEditingNeedsCredentials] = useState(false); // 区分待补凭据与普通编辑
-  const [apiKeyDraft, setApiKeyDraft] = useState(""); // 临时密钥输入草稿（提交成功后立即清空不留存）
-  const [modelsDraft, setModelsDraft] = useState(""); // 逗号分隔模型列表输入草稿
   const [accountFormError, setAccountFormError] = useState<string | null>(null); // 账号表单可读错误提示
   const [accountSubmitting, setAccountSubmitting] = useState(false); // 账号提交中标记
+  const discoveryGuardRef = useRef(createDiscoveryRequestGuard()); // 异步拉取旧回包与 abort 守卫
+  const [discoveredModels, setDiscoveredModels] = useState<ProviderModelMetadata[] | null>(null); // 最近一次有效拉取返回的模型列表
+  const [discoveryTruncated, setDiscoveryTruncated] = useState(false); // 发现结果是否触发上限截断
+  const [discovering, setDiscovering] = useState(false); // 模型拉取进行中状态
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null); // 拉取错误提示
 
   // 路由组新增表单状态
   const [groupNameDraft, setGroupNameDraft] = useState(""); // 路由组唯一名称草稿
@@ -140,8 +194,12 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
     }
   }, [listProviders, toast]);
 
-  useEffect(() => { // 首次挂载拉取 Providers 状态
+  useEffect(() => { // 首次挂载拉取 Providers 状态；卸载时作废任何在途模型拉取防止旧回包写状态
     void refreshProviders(); // 执行首屏只读查询
+    const guard = discoveryGuardRef.current;
+    return () => {
+      guard.invalidate();
+    };
   }, [refreshProviders]);
 
   useSubscription(eventsStreamSubscription, {}, (event) => { // 监听服务端 providers_changed 事件实时刷新 UI
@@ -150,45 +208,212 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
     }
   });
 
-  const resetAccountForm = useCallback(() => { // 重置 API Key 账号表单并清空任何输入态密钥
-    setEditingNeedsCredentials(false); // 清除待补凭据提示
-    setEditingAccountId(null); // 回到新建态
-    setLabelDraft(""); // 清空标签
-    setProtocolDraft("openai_chat"); // 复位默认协议
-    setBaseUrlDraft(""); // 清空 URL
-    setApiKeyDraft(""); // 立即清空密钥草稿
-    setModelsDraft(""); // 清空模型
-    setAccountFormError(null); // 清空错误
+  const targetChangedWhileEditing = useMemo(
+    () => Boolean(editingAccountId && editingBaseline && hasFormTargetChanged(editingBaseline, formDraft)),
+    [editingAccountId, editingBaseline, formDraft],
+  );
+
+  const invalidateDiscovery = useCallback((clearResults: boolean) => { // 作废在途模型发现请求并按需清理旧目标发现列表
+    discoveryGuardRef.current.invalidate();
+    setDiscovering(false);
+    if (clearResults) {
+      setDiscoveredModels(null);
+      setDiscoveryTruncated(false);
+      setDiscoveryError(null);
+    }
   }, []);
 
-  const handleSaveAccount = useCallback(async () => { // 校验并提交 API Key / 中转账号（绝不在前端持久化明文密钥）
-    const label = labelDraft.trim(); // 清理标签空白
-    const baseUrl = baseUrlDraft.trim(); // 清理 Base URL 空白
-    const apiKey = apiKeyDraft.trim(); // 读取临时输入密钥
-    if (!label || !baseUrl) { // 必填字段校验
-      setAccountFormError("请填写账号标签与合法的上游 Base URL。"); // 提示缺失字段
+  const setFormDraft = useCallback((updater: AccountFormDraft | ((prev: AccountFormDraft) => AccountFormDraft)) => { // 保持局部草稿字段更新不丢失手填状态
+    setEditorState((prev) => {
+      const nextDraft = typeof updater === "function" ? updater(prev.draft) : updater;
+      const nextState = nextDraft === prev.draft ? prev : { ...prev, draft: nextDraft };
+      editorStateRef.current = nextState;
+      return nextState;
+    });
+  }, []);
+
+  const commitTargetTransition = useCallback( // 统一提交目标变更结果：仅当有效目标真实变化时作废发现缓存、清理错误并同步清空未应用手填草稿
+    (result: TargetTransitionResult) => {
+      if (result.labelAutoFilled !== undefined) {
+        labelAutoFilledRef.current = result.labelAutoFilled;
+      }
+      if (result.state !== editorStateRef.current) {
+        editorStateRef.current = result.state;
+        setEditorState(result.state);
+      }
+      if (result.targetChanged) {
+        invalidateDiscovery(true);
+        setAccountFormError(null);
+      }
+    },
+    [invalidateDiscovery],
+  );
+
+  const resetAccountForm = useCallback(() => { // 重置 API Key 账号表单并清空任何输入态密钥与在途发现
+    invalidateDiscovery(true); // 取消/关闭表单时立即作废旧拉取回包
+    setEditingNeedsCredentials(false); // 清除待补凭据提示
+    setEditingAccountId(null); // 回到新建态
+    setEditingBaseline(null); // 清除编辑基线
+    labelAutoFilledRef.current = false; // 清除自动标签标记
+    const emptyState = createEmptyAccountEditorState();
+    editorStateRef.current = emptyState;
+    setEditorState(emptyState); // 清空全部表单草稿、临时密钥与未应用手填模型草稿
+    setAccountFormError(null); // 清空错误
+  }, [invalidateDiscovery]);
+
+  const handleSelectPresetVariant = useCallback( // 选中预设变体（仅在有效目标变化时同步清空未应用手填草稿、旧密钥与旧拉取结果，同目标保留用户编辑）
+    (provider: ProviderPresetEntry, variant: ProviderPresetVariant) => {
+      commitTargetTransition(
+        applyPresetVariantToEditorState(editorStateRef.current, provider, variant, {
+          wasLabelAutoFilled: labelAutoFilledRef.current,
+        }),
+      );
+    },
+    [commitTargetTransition],
+  );
+
+  const handleSelectRestrictedProvider = useCallback( // 选中仅含受限条目的厂商（仅展示说明/OAuth 引导，不自动填充占位 URL）
+    (provider: ProviderPresetEntry) => {
+      invalidateDiscovery(true);
+      setFormDraft((prev) => ({
+        ...applyCustomModeToDraft(prev),
+        presetId: provider.id,
+        variantId: null,
+      }));
+      setAccountFormError(null);
+    },
+    [invalidateDiscovery, setFormDraft],
+  );
+
+  const handleSelectCustomMode = useCallback(() => { // 切换为自定义手动模式并清空临时输入密钥与旧拉取结果
+    invalidateDiscovery(true);
+    setFormDraft((prev) => applyCustomModeToDraft(prev));
+    setAccountFormError(null);
+  }, [invalidateDiscovery, setFormDraft]);
+
+  const handleTriggerDiscovery = useCallback(async () => { // 手动触发只读模型发现（严格遵循 operationId + AbortSignal 旧回包守卫）
+    const built = buildDiscoverModelsPayload({
+      editingAccountId,
+      editingNeedsCredentials,
+      baseline: editingBaseline,
+      draft: formDraft,
+    });
+    if (!built.ok) {
+      invalidateDiscovery(false);
+      setDiscoveryError(built.message);
       return;
     }
-    if ((!editingAccountId || editingNeedsCredentials) && !apiKey) { // 新增和补齐凭据均需要用户填写密钥
-      setAccountFormError(editingNeedsCredentials ? "请填写 API Key。" : "新增 API Key 账号必须填写 API Key。"); // 普通编辑仍可留空
+
+    const op = discoveryGuardRef.current.begin(); // 生成单调 operationId 并中止任何在途旧请求
+    setDiscovering(true);
+    setDiscoveryError(null);
+    try {
+      const res = await discoverModels(built.payload);
+      if (!discoveryGuardRef.current.isActive(op)) return; // 丢弃因关闭/换目标/改 Key/改鉴权/连续拉取而失效的旧回包
+      if (!res.ok) {
+        setDiscoveryError(`[${res.code}] ${res.message}`);
+        return;
+      }
+      setDiscoveredModels(res.models);
+      setDiscoveryTruncated(res.truncated);
+      setFormDraft((prev) => mergeDiscoveredModelsIntoDraft(prev, res.models)); // 仅补齐未知字段，保留已有勾选与手动补充
+    } catch (err) {
+      if (!discoveryGuardRef.current.isActive(op)) return;
+      setDiscoveryError(err instanceof Error ? err.message : "拉取模型列表失败");
+    } finally {
+      if (discoveryGuardRef.current.isActive(op)) {
+        setDiscovering(false);
+      }
+    }
+  }, [discoverModels, editingAccountId, editingBaseline, editingNeedsCredentials, formDraft, invalidateDiscovery]);
+
+  const handleToggleDiscoveredModel = useCallback((model: ProviderModelMetadata, selected: boolean) => { // 勾选或取消勾选发现的模型（不自动提交）
+    setFormDraft((prev) => toggleDiscoveredModelSelection(prev, model, selected));
+    setAccountFormError(null);
+  }, []);
+
+  const handleApplyManualModel = useCallback(() => { // 校验并写入手填模型 ID 及可选限制/能力到当前表单草稿
+    const current = editorStateRef.current;
+    const applied = applyManualModelMetadataToDraft(current.draft, current.manualDraft);
+    if (!applied.ok) {
+      const errState: AccountEditorState = { ...current, manualError: applied.message };
+      editorStateRef.current = errState;
+      setEditorState(errState);
       return;
     }
-    const models = modelsDraft // 按逗号解析声明模型列表
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+    const nextState: AccountEditorState = {
+      ...current,
+      draft: applied.draft,
+      manualDraft: createEmptyManualModelDraft(),
+      manualError: null,
+    };
+    editorStateRef.current = nextState;
+    setEditorState(nextState);
+    setAccountFormError(null);
+  }, []);
+
+  const handleEditModelMetadata = useCallback( // 打开手填面板并回填指定模型的既有元数据供局部编辑
+    (modelId: string) => {
+      const current = editorStateRef.current;
+      const existing = current.draft.modelMetadataMap[modelId];
+      const nextState: AccountEditorState = {
+        ...current,
+        manualOpen: true,
+        manualError: null,
+        manualDraft: {
+          id: modelId,
+          displayName: existing?.displayName ?? "",
+          contextWindowText: existing?.contextWindow !== undefined ? String(existing.contextWindow) : "",
+          maxInputTokensText: existing?.maxInputTokens !== undefined ? String(existing.maxInputTokens) : "",
+          maxOutputTokensText: existing?.maxOutputTokens !== undefined ? String(existing.maxOutputTokens) : "",
+          imageInput: existing?.capabilities?.imageInput,
+          reasoning: existing?.capabilities?.reasoning,
+          toolCalling: existing?.capabilities?.toolCalling,
+          inputModalities: existing?.capabilities?.inputModalities,
+          outputModalities: existing?.capabilities?.outputModalities,
+        },
+      };
+      editorStateRef.current = nextState;
+      setEditorState(nextState);
+    },
+    [],
+  );
+
+  const handleSaveAccount = useCallback(async () => { // 校验并提交 API Key / 预设账号（绝不在前端持久化明文密钥）
+    const current = editorStateRef.current;
+    const prepared = prepareAccountUpsertFromEditorState({
+      editingAccountId,
+      editingNeedsCredentials,
+      baseline: editingBaseline,
+      editorState: current,
+    });
+    if (!prepared.ok) {
+      if (prepared.manualError || prepared.nextDraft) {
+        const nextState: AccountEditorState = {
+          ...current,
+          ...(prepared.nextDraft ? { draft: prepared.nextDraft } : {}),
+          ...(prepared.manualError ? { manualError: prepared.manualError } : {}),
+        };
+        editorStateRef.current = nextState;
+        setEditorState(nextState);
+      }
+      setAccountFormError(prepared.message);
+      return;
+    }
+    if (prepared.nextDraft !== current.draft) {
+      const nextState: AccountEditorState = {
+        ...current,
+        draft: prepared.nextDraft,
+        manualError: null,
+      };
+      editorStateRef.current = nextState;
+      setEditorState(nextState);
+    }
 
     setAccountSubmitting(true); // 锁定提交状态
     setAccountFormError(null); // 清空旧错误
     try {
-      const res = await upsertAccount({ // 调用 pcc.providers.upsert_account
-        ...(editingAccountId ? { accountId: editingAccountId } : {}),
-        label,
-        protocol: protocolDraft,
-        baseUrl,
-        ...(apiKey ? { apiKey } : {}),
-        models,
-      });
+      const res = await upsertAccount(prepared.payload); // 调用 pcc.providers.upsert_account
       if (!res.ok) { // 服务端结构化业务拒绝
         setAccountFormError(`[${res.code}] ${res.message}`); // 展示拒绝原因
         return;
@@ -203,31 +428,59 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
       setAccountSubmitting(false); // 释放提交锁
     }
   }, [
-    apiKeyDraft,
-    baseUrlDraft,
     editingAccountId,
+    editingBaseline,
     editingNeedsCredentials, // 补配模式校验非空 Key
-    labelDraft,
-    modelsDraft,
     onRefreshRuntime,
-    protocolDraft,
     refreshProviders,
     resetAccountForm,
     toast,
     upsertAccount,
   ]);
 
-  const handleStartEditAccount = useCallback((acct: AccountView) => { // 将已有账号非敏感字段回填表单供修改
-    setEditingNeedsCredentials(Boolean(acct.needsCredentials)); // 同一编辑表单显示补齐提示
-    if (acct.needsCredentials) apiKeyInputRef.current?.focus(); // 点击补齐时滚动聚焦安全输入
-    setEditingAccountId(acct.accountId); // 记录待编辑账号 ID
-    setLabelDraft(acct.label); // 回填标签
-    setProtocolDraft(acct.protocol); // 回填协议
-    setBaseUrlDraft(acct.baseUrl); // 回填 Base URL
-    setApiKeyDraft(""); // 密钥始终留空（不回填也不持有明文，留空保持原密钥）
-    setModelsDraft(acct.models.join(", ")); // 回填模型列表
-    setAccountFormError(null); // 清理错误提示
-  }, []);
+  const handleStartEditAccount = useCallback( // 将已有账号非敏感字段、模式与逐模型元数据回填表单供修改
+    (acct: AccountView) => {
+      invalidateDiscovery(true); // 切换编辑目标时立即作废并清理旧发现状态
+      const pathMode: ProviderPathMode = acct.pathMode ?? "legacy";
+      const credentialMode: ProviderCredentialMode = acct.credentialMode ?? "protocol-default";
+      const initialMetadataMap: Record<string, ProviderModelMetadata> = {};
+      for (const item of acct.modelMetadata ?? []) {
+        initialMetadataMap[item.id] = item;
+      }
+      setEditingNeedsCredentials(Boolean(acct.needsCredentials)); // 同一编辑表单显示补齐提示
+      if (acct.needsCredentials) apiKeyInputRef.current?.focus(); // 点击补齐时滚动聚焦安全输入
+      setEditingAccountId(acct.accountId); // 记录待编辑账号 ID
+      setEditingBaseline({
+        protocol: acct.protocol,
+        baseUrl: acct.baseUrl,
+        pathMode,
+        credentialMode,
+      }); // 锁定原目标快照用于跨目标改写校验
+      labelAutoFilledRef.current = false;
+      const editState: AccountEditorState = {
+        draft: {
+          presetId: null,
+          variantId: null,
+          label: acct.label,
+          protocol: acct.protocol,
+          baseUrl: acct.baseUrl,
+          pathMode,
+          credentialMode,
+          apiKey: "", // 密钥始终留空（不回填也不持有明文，同目标留空保持原密钥）
+          modelsText: acct.models.join(", "),
+          modelMetadataMap: initialMetadataMap,
+          baselineMetadataIds: Object.keys(initialMetadataMap),
+        },
+        manualOpen: false,
+        manualDraft: createEmptyManualModelDraft(),
+        manualError: null,
+      };
+      editorStateRef.current = editState;
+      setEditorState(editState);
+      setAccountFormError(null); // 清理错误提示
+    },
+    [invalidateDiscovery],
+  );
 
   const handleToggleAccount = useCallback( // 切换单个账号启用/禁用态（走后端 AccountCommitMutex）
     async (acct: AccountView) => {
@@ -512,6 +765,26 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
                         {acct.authType === "oauth" ? `OAuth:${acct.oauthProvider}` : acct.protocol}
                       </Text>
                     </View>
+                    {acct.pathMode === "base-relative" && (
+                      <View
+                        testID={`pcc-account-pathmode-${acct.accountId}`}
+                        style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
+                      >
+                        <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
+                          {formatPathModeLabel(acct.pathMode)}
+                        </Text>
+                      </View>
+                    )}
+                    {acct.credentialMode && acct.credentialMode !== "protocol-default" && (
+                      <View
+                        testID={`pcc-account-credmode-${acct.accountId}`}
+                        style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
+                      >
+                        <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
+                          {formatCredentialModeLabel(acct.credentialMode)}
+                        </Text>
+                      </View>
+                    )}
                     {/* 待补凭据账号保存后仍显示为可编辑的独立状态。 */}
                     {acct.needsCredentials && (
                       <View testID={`pcc-account-needs-credentials-${acct.accountId}`} style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
@@ -575,6 +848,15 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
                   {acct.models.length > 0 ? ` · 模型: ${acct.models.join(", ")}` : ""}
                 </Text>
 
+                {acct.modelMetadata && acct.modelMetadata.length > 0 && (
+                  <Text
+                    testID={`pcc-account-metadata-${acct.accountId}`}
+                    style={[styles.mutedText, { color: theme.colors.foregroundMuted }]}
+                  >
+                    模型元数据：{formatModelMetadataSummary(acct.modelMetadata)}
+                  </Text>
+                )}
+
                 {probe && (
                   <Text
                     testID={`pcc-account-probe-${acct.accountId}`}
@@ -592,11 +874,11 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
         )}
       </View>
 
-      {/* 2. 四协议 API Key / 中转账号新增与编辑表单 */}
+      {/* 2. 四协议 API Key / 供应商快配与编辑表单（纯 RN + Paseo 主题） */}
       <View style={[styles.card, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
         <View style={styles.rowBetween}>
           <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-            {editingAccountId ? `编辑 API Key 账号 (${editingAccountId})` : "新增 API Key / 中转账号（4 协议）"}
+            {editingAccountId ? `编辑上游账号 (${editingAccountId})` : "新增上游账号 / Provider"}
           </Text>
           {editingAccountId && (
             <Pressable
@@ -610,69 +892,285 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
           )}
         </View>
 
-        <View style={styles.actionRow}>
-          {PROTOCOL_OPTIONS.map((opt) => {
-            const active = protocolDraft === opt.value; // 判断是否选中该协议
-            return (
-              <Pressable
-                key={opt.value}
-                testID={`pcc-protocol-opt-${opt.value}`}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => setProtocolDraft(opt.value)}
-                style={[
-                  styles.btn,
-                  {
-                    borderColor: active ? theme.colors.accent : theme.colors.border,
-                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
-                  },
-                ]}
-              >
-                <Text style={[styles.btnText, { color: active ? theme.colors.accent : theme.colors.foreground }]}>
-                  {opt.label}
-                </Text>
-              </Pressable>
-            );
-          })}
+        <ProviderPresetPicker
+          theme={theme}
+          selectedPresetId={formDraft.presetId}
+          selectedVariantId={formDraft.variantId}
+          onSelectVariant={handleSelectPresetVariant}
+          onSelectRestrictedOnly={handleSelectRestrictedProvider}
+          onSelectCustom={handleSelectCustomMode}
+          onStartOAuth={(oauthProvider) => {
+            void handleStartOAuth(oauthProvider);
+          }}
+        />
+
+        <View style={isWideForm ? styles.twoColRow : styles.stackCol}>
+          <View style={isWideForm ? styles.colFlex : styles.colFull}>
+            <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>账号名称</Text>
+            <TextInput
+              testID="pcc-account-label-input"
+              value={formDraft.label}
+              onChangeText={(text) => {
+                labelAutoFilledRef.current = false;
+                setFormDraft((prev) => ({ ...prev, label: text }));
+              }}
+              placeholder="账号名称（如 openrouter-primary）"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                styles.input,
+                { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 },
+              ]}
+            />
+          </View>
+
+          <View style={isWideForm ? styles.colFlex : styles.colFull}>
+            <View style={styles.rowBetween}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>API Key</Text>
+              <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>
+                {formDraft.credentialMode === "loopback-none" ? "环回免 Key" : "Vault 托管"}
+              </Text>
+            </View>
+            <TextInput
+              testID="pcc-account-apikey-input"
+              ref={apiKeyInputRef} // 复用当前密钥输入焦点
+              value={formDraft.credentialMode === "loopback-none" ? "" : formDraft.apiKey}
+              editable={formDraft.credentialMode !== "loopback-none"}
+              onChangeText={(text) => {
+                invalidateDiscovery(false); // 改 Key 后立即作废在途模型发现旧回包
+                setFormDraft((prev) => ({ ...prev, apiKey: text }));
+              }}
+              secureTextEntry
+              placeholder={
+                formDraft.credentialMode === "loopback-none"
+                  ? "本机环回无凭据模式（无需 API Key）"
+                  : editingNeedsCredentials
+                    ? "填写 API Key"
+                    : editingAccountId && !targetChangedWhileEditing
+                      ? "更换 API Key（同目标留空保持既有密钥）"
+                      : "API Key（仅写入 0600 SecretsVault，界面不留存）"
+              }
+              placeholderTextColor={theme.colors.foregroundMuted}
+              autoCapitalize="none"
+              style={[
+                styles.input,
+                {
+                  borderColor: theme.colors.border,
+                  color: theme.colors.foreground,
+                  backgroundColor: formDraft.credentialMode === "loopback-none" ? theme.colors.surface2 : theme.colors.surface0,
+                  opacity: formDraft.credentialMode === "loopback-none" ? 0.7 : 1,
+                },
+              ]}
+            />
+          </View>
         </View>
 
-        <TextInput
-          testID="pcc-account-label-input"
-          value={labelDraft}
-          onChangeText={setLabelDraft}
-          placeholder="账号名称（如 openai-primary）"
-          placeholderTextColor={theme.colors.foregroundMuted}
-          style={[styles.input, { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 }]}
+        <View style={styles.fieldGroup}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>API URL</Text>
+            <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>可编辑</Text>
+          </View>
+          <TextInput
+            testID="pcc-account-baseurl-input"
+            value={formDraft.baseUrl}
+            onChangeText={(text) => {
+              // 改动原因：通过统一目标切换入口同步处理 URL 变更、清旧 Key/元数据与丢弃未应用手填草稿；影响范围：client/tabs/providers/ProvidersTab.tsx
+              commitTargetTransition(applyBaseUrlChangeToEditorState(editorStateRef.current, text));
+            }}
+            placeholder="上游 Base URL（如 https://openrouter.ai/api/v1 或 http://127.0.0.1:11434/v1）"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            autoCapitalize="none"
+            style={[
+              styles.input,
+              { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 },
+            ]}
+          />
+        </View>
+
+        <ProviderModelsSection
+          theme={theme}
+          isWideForm={isWideForm}
+          modelsText={formDraft.modelsText}
+          modelMetadataMap={formDraft.modelMetadataMap}
+          discoveredModels={discoveredModels}
+          discoveryTruncated={discoveryTruncated}
+          discovering={discovering}
+          discoveryError={discoveryError}
+          manualOpen={manualOpen}
+          manualDraft={manualDraft}
+          manualError={manualError}
+          onChangeModelsText={(text) => setFormDraft((prev) => ({ ...prev, modelsText: text }))}
+          onTriggerDiscovery={() => {
+            void handleTriggerDiscovery();
+          }}
+          onToggleModel={handleToggleDiscoveredModel}
+          onToggleManualOpen={(open) => {
+            setEditorState((prev) => {
+              const nextState: AccountEditorState = {
+                ...prev,
+                manualOpen: open !== undefined ? open : !prev.manualOpen,
+                manualError: null,
+              };
+              editorStateRef.current = nextState;
+              return nextState;
+            });
+          }}
+          onChangeManualDraft={(next) => {
+            setEditorState((prev) => {
+              const nextState: AccountEditorState = {
+                ...prev,
+                manualDraft: next,
+                manualError: prev.manualError ? null : prev.manualError,
+              };
+              editorStateRef.current = nextState;
+              return nextState;
+            });
+          }}
+          onApplyManualDraft={handleApplyManualModel}
+          onEditModelMetadata={handleEditModelMetadata}
         />
-        <TextInput
-          testID="pcc-account-baseurl-input"
-          value={baseUrlDraft}
-          onChangeText={setBaseUrlDraft}
-          placeholder="上游 Base URL（如 http://127.0.0.1:4100/v1）"
-          placeholderTextColor={theme.colors.foregroundMuted}
-          autoCapitalize="none"
-          style={[styles.input, { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 }]}
-        />
-        <TextInput
-          testID="pcc-account-apikey-input"
-          ref={apiKeyInputRef} // 复用当前密钥输入焦点
-          value={apiKeyDraft}
-          onChangeText={setApiKeyDraft}
-          secureTextEntry
-          placeholder={editingNeedsCredentials ? "填写 API Key" : editingAccountId ? "更换 API Key（留空保持 Vault 既有密钥）" : "API Key（仅写入 0600 SecretsVault，界面不留存）"} // 补齐时明确要求填写
-          placeholderTextColor={theme.colors.foregroundMuted}
-          autoCapitalize="none"
-          style={[styles.input, { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 }]}
-        />
-        <TextInput
-          testID="pcc-account-models-input"
-          value={modelsDraft}
-          onChangeText={setModelsDraft}
-          placeholder="模型列表（逗号分隔，如 qa-model, gpt-5）"
-          placeholderTextColor={theme.colors.foregroundMuted}
-          autoCapitalize="none"
-          style={[styles.input, { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 }]}
-        />
+
+        {/* 协议与路径/鉴权模式微调区（选中预设后仍可自由改写） */}
+        <View style={[styles.modeBox, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}>
+          <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>协议（可手动改写）</Text>
+          <View style={styles.actionRow}>
+            {PROTOCOL_OPTIONS.map((opt) => {
+              const active = formDraft.protocol === opt.value;
+              return (
+                <Pressable
+                  key={opt.value}
+                  testID={`pcc-protocol-opt-${opt.value}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => {
+                    commitTargetTransition(applyModeChangeToEditorState(editorStateRef.current, { protocol: opt.value }));
+                  }}
+                  style={[
+                    styles.btn,
+                    {
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.btnText, { color: active ? theme.colors.accent : theme.colors.foreground }]}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={isWideForm ? styles.twoColRow : styles.stackCol}>
+            <View style={isWideForm ? styles.colFlex : styles.colFull}>
+              <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>API 路径约定</Text>
+              <View style={styles.actionRow}>
+                {PATH_MODE_OPTIONS.map((opt) => {
+                  const active = formDraft.pathMode === opt.value;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      testID={`pcc-pathmode-opt-${opt.value}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => {
+                        commitTargetTransition(applyModeChangeToEditorState(editorStateRef.current, { pathMode: opt.value }));
+                      }}
+                      style={[
+                        styles.btn,
+                        {
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.btnText, { color: active ? theme.colors.accent : theme.colors.foreground }]}>
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={isWideForm ? styles.colFlex : styles.colFull}>
+              <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>鉴权模式</Text>
+              <View style={styles.actionRow}>
+                {CREDENTIAL_MODE_OPTIONS.filter(
+                  (opt) => opt.value !== "bearer" || formDraft.protocol === "anthropic_messages",
+                ).map((opt) => {
+                  const active = formDraft.credentialMode === opt.value;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      testID={`pcc-credentialmode-opt-${opt.value}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => {
+                        commitTargetTransition(
+                          applyModeChangeToEditorState(editorStateRef.current, { credentialMode: opt.value }),
+                        );
+                      }}
+                      style={[
+                        styles.btn,
+                        {
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.btnText, { color: active ? theme.colors.accent : theme.colors.foreground }]}>
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          </View>
+        </View>
+
+        {formDraft.credentialMode === "loopback-none" && (
+          <View
+            testID="pcc-account-loopback-notice"
+            style={[
+              styles.noticeBox,
+              {
+                borderColor:
+                  !formDraft.baseUrl.trim() || isLoopbackUrl(formDraft.baseUrl)
+                    ? theme.colors.border
+                    : theme.colors.statusWarning,
+                backgroundColor: theme.colors.surface0,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.mutedText,
+                {
+                  color:
+                    !formDraft.baseUrl.trim() || isLoopbackUrl(formDraft.baseUrl)
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.statusWarning,
+                },
+              ]}
+            >
+              {!formDraft.baseUrl.trim() || isLoopbackUrl(formDraft.baseUrl)
+                ? "环回无凭据直连：保存、探测与推理均不读写 Vault，也不发送任何认证头。"
+                : "警告：环回无凭据模式仅支持 localhost / 127.0.0.1 / ::1 地址，请修改地址或改用凭据模式。"}
+            </Text>
+          </View>
+        )}
+
+        {targetChangedWhileEditing && formDraft.credentialMode !== "loopback-none" && (
+          <View
+            testID="pcc-account-rekey-warning"
+            style={[styles.noticeBox, { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface0 }]}
+          >
+            <Text style={[styles.mutedText, { color: theme.colors.statusWarning }]}>
+              已修改上游目标（URL / 协议 / 路径或鉴权模式），保存前须重新输入 API Key，不会复用原 Vault 密钥。
+            </Text>
+          </View>
+        )}
 
         {accountFormError && (
           <View testID="pcc-account-form-error" accessibilityRole="alert" style={[styles.errorBox, { borderColor: theme.colors.statusDanger }]}>
@@ -680,13 +1178,17 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
           </View>
         )}
 
-        <View style={styles.actionRow}>
+        <View style={styles.rowBetween}>
+          <Text style={[styles.mutedText, { color: theme.colors.foregroundMuted }]}>
+            {formatProtocolLabel(formDraft.protocol)} · {formatPathModeLabel(formDraft.pathMode)} ·{" "}
+            {formatCredentialModeLabel(formDraft.credentialMode)}
+          </Text>
           <Pressable
             testID="pcc-account-save-btn"
             accessibilityRole="button"
             disabled={accountSubmitting}
             onPress={() => {
-              void handleSaveAccount(); // 提交 API Key 账号
+              void handleSaveAccount(); // 提交 API Key / 预设账号
             }}
             style={[styles.btn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}
           >
@@ -920,6 +1422,15 @@ const styles = StyleSheet.create({ // 纯 RN 局部样式表（不依赖 client/
   btn: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1 }, // 标准交互按钮
   btnText: { fontSize: 12, fontWeight: "600" }, // 按钮字体
   input: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7, fontSize: 13 }, // 标准文本输入框
+  twoColRow: { flexDirection: "row", alignItems: "flex-start", gap: 10 }, // 宽屏双栏输入行
+  stackCol: { flexDirection: "column", gap: 10 }, // 窄屏单栏堆叠
+  colFlex: { flex: 1, minWidth: 200, gap: 4 }, // 宽屏自适应等宽列
+  colFull: { width: "100%", gap: 4 }, // 窄屏全宽列
+  fieldGroup: { gap: 4 }, // 单字段标签与输入容器
+  fieldLabel: { fontSize: 12, fontWeight: "600" }, // 字段标题
+  hintTag: { fontSize: 11 }, // 字段右侧轻量提示
+  modeBox: { borderRadius: 10, borderWidth: 1, padding: 10, gap: 8 }, // 协议与路径/鉴权模式容器
+  noticeBox: { borderRadius: 8, borderWidth: 1, padding: 8 }, // 环回免 Key 或重输密钥提示盒
   errorBox: { borderWidth: 1, borderRadius: 8, padding: 8 }, // 可访问性错误提示盒
   errorText: { fontSize: 12, fontWeight: "500" }, // 错误提示文本
 });

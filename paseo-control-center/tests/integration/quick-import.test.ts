@@ -1145,3 +1145,919 @@ test("QI-03 CR1 · MCP 列表隐藏历史 URL 认证信息并保留普通查询"
     await sandbox.cleanup(); // 清理匿名持久配置
   }
 });
+
+test("TC-PQS-05 (PQS-03): OpenCode/CC Switch OpenCode/Pi/Magpie 保留逐模型元数据、重启可读与来源只读", async () => {
+  const runId = crypto.randomBytes(4).toString("hex");
+  const ocKey = `sk-pqs03-oc-${runId}`;
+  const ccOcKey = `sk-pqs03-ccoc-${runId}`;
+  const piKey = `sk-pqs03-pi-${runId}`;
+  const magpieKey = `sk-pqs03-mp-${runId}`;
+  const claudeKey = `sk-pqs03-claude-${runId}`;
+  const allSecrets = [ocKey, ccOcKey, piKey, magpieKey, claudeKey];
+
+  const sandbox = await createTestSandbox({ runId: `pqs03-meta-${runId}` });
+  const ccDir = path.join(sandbox.homeDir, ".cc-switch");
+  try {
+    // 1. OpenCode: 对象模型（含显式 false/正整数/模态/attachment 不映射/非法值/空对象）与字符串列表对偶项
+    await writeFixtureFile(
+      sandbox.paths.opencodeConfigPath(),
+      JSON.stringify({
+        provider: {
+          oc_rich: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "OC Rich Meta",
+            options: { baseURL: "https://oc-rich.fixture.invalid/v1", apiKey: ocKey },
+            models: {
+              "model-full": {
+                name: "Model Full",
+                attachment: true,
+                reasoning: false,
+                tool_call: false,
+                limit: { context: 200000, input: 180000, output: 16000 },
+                modalities: { input: ["text", "pdf", "unknown_mod"], output: ["text"] },
+                unknownExtra: "ignored",
+              },
+              "model-vision": {
+                name: "Model Vision",
+                reasoning: true,
+                tool_call: true,
+                modalities: { input: ["IMAGE", "text"], output: ["text", "audio"] },
+              },
+              "model-attach-only": {
+                attachment: true,
+                reasoning: "true",
+                tool_call: 1,
+                limit: { context: 0, input: -10, output: 12.5 },
+                modalities: { input: [] },
+              },
+              "model-empty": {},
+              "model-over-safe": {
+                limit: { context: Number.MAX_SAFE_INTEGER + 1 },
+              },
+            },
+          },
+          oc_string_list: {
+            npm: "@ai-sdk/anthropic",
+            name: "OC String List",
+            options: { baseURL: "https://oc-str.fixture.invalid", apiKey: ocKey },
+            models: ["claude-3-7-sonnet", "claude-3-5-haiku"],
+          },
+        },
+      }),
+    );
+
+    // 2. CC Switch: OpenCode 对象模型 + Claude 仅 ID 兼容
+    await fs.mkdir(ccDir, { recursive: true });
+    const ccDb = new DatabaseSync(path.join(ccDir, "cc-switch.db"));
+    ccDb.exec("CREATE TABLE providers (id TEXT NOT NULL, app_type TEXT NOT NULL, name TEXT NOT NULL, settings_config TEXT NOT NULL, meta TEXT, PRIMARY KEY (id, app_type));");
+    const insertStmt = ccDb.prepare("INSERT INTO providers (id, app_type, name, settings_config, meta) VALUES (?, ?, ?, ?, ?)");
+    insertStmt.run(
+      "cc-oc-meta",
+      "opencode",
+      "CC OpenCode Meta",
+      JSON.stringify({
+        npm: "@ai-sdk/openai",
+        options: { baseURL: "https://cc-oc-meta.fixture.invalid/v1", apiKey: ccOcKey },
+        models: {
+          "gpt-5": {
+            name: "GPT 5",
+            attachment: true,
+            reasoning: true,
+            tool_call: false,
+            limit: { context: 256000, input: 200000, output: 32768 },
+            modalities: { input: ["text", "image"], output: ["text"] },
+          },
+        },
+      }),
+      null,
+    );
+    insertStmt.run(
+      "cc-claude-id-only",
+      "claude",
+      "CC Claude ID Only",
+      JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: "https://cc-claude-id.fixture.invalid", ANTHROPIC_MODEL: "claude-sonnet-4", ANTHROPIC_API_KEY: claudeKey },
+      }),
+      null,
+    );
+    ccDb.close();
+
+    // 3. Pi: models[] 保留 name/contextWindow/maxTokens/reasoning/input，且保持 maxInputTokens 缺省
+    await writeFixtureFile(
+      sandbox.paths.piModelsPath(),
+      JSON.stringify({
+        providers: {
+          pi_meta: {
+            baseUrl: "https://pi-meta.fixture.invalid/v1",
+            api: "openai-completions",
+            apiKey: piKey,
+            models: [
+              { id: "pi-reason-false", name: "Pi Reason False", contextWindow: 131072, maxTokens: 16384, reasoning: false, input: ["text"] },
+              { id: "pi-vision", contextWindow: 200000, maxTokens: 8192, reasoning: true, input: ["text", "image"] },
+              { id: "pi-id-only" },
+            ],
+          },
+        },
+      }),
+    );
+
+    // 4. Magpie: contexts[modelId] 优先于 contexts["*"]，写入 maxInputTokens（contextWindow 保持缺省），以及无 models 对照项
+    await writeFixtureFile(
+      path.join(sandbox.paths.magpieDir(), "providers.json"),
+      JSON.stringify({
+        providers: [
+          {
+            id: "mp-contexts",
+            name: "Magpie Contexts",
+            key: magpieKey,
+            chat: "https://mp-ctx.fixture.invalid/v1",
+            models: ["m-override", "m-wildcard", "m-invalid-budget"],
+            contexts: {
+              "m-override": 120000,
+              "*": 32000,
+              "m-invalid-budget": 0,
+              "not-in-models": 64000,
+            },
+          },
+          {
+            id: "mp-contexts-no-models",
+            name: "Magpie Contexts No Models",
+            key: magpieKey,
+            responses: "https://mp-ctx-nomodels.fixture.invalid/v1",
+            contexts: { "ghost-model": 64000, "*": 32000 },
+          },
+          {
+            id: "mp-contexts-bad-type",
+            name: "Magpie Bad Contexts",
+            key: magpieKey,
+            chat: "https://mp-ctx-bad.fixture.invalid/v1",
+            models: ["m-plain"],
+            contexts: ["not-a-map"],
+          },
+        ],
+      }),
+    );
+
+    const beforeSourceSnapshot = await snapshotDirHashes(sandbox.homeDir);
+
+    let runtime = sandbox.createServer({ initialPort: 0, autoStartHttp: false });
+    await runtime.readyPromise;
+    try {
+      sandbox.clearWriteEvents();
+      const preview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        kinds: ["provider"],
+      });
+      assert.equal(preview.ok, true);
+      assert.equal(sandbox.writeEvents.length, 0, "preview 必须严格零写入");
+      for (const secret of allSecrets) {
+        assert.equal(JSON.stringify(preview).includes(secret), false, "preview 严禁泄露密钥");
+      }
+
+      const selectedIds = preview.sources.flatMap((s: any) => s.items.filter((i: any) => i.selectable).map((i: any) => i.itemId));
+      const applyRes = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: selectedIds,
+      });
+      assert.equal(applyRes.ok, true);
+      assert.equal(applyRes.summary.imported, selectedIds.length);
+
+      // 核对 pcc.providers.list 视图与进程重启后一致性
+      const checkAccounts = (accounts: any[]) => {
+        const ocRich = accounts.find((a) => a.label === "OC Rich Meta");
+        assert.ok(ocRich);
+        assert.deepEqual(ocRich.models, ["model-full", "model-vision", "model-attach-only", "model-empty", "model-over-safe"]);
+        assert.deepEqual(ocRich.modelMetadata, [
+          {
+            id: "model-full",
+            displayName: "Model Full",
+            contextWindow: 200000,
+            maxInputTokens: 180000,
+            maxOutputTokens: 16000,
+            capabilities: {
+              imageInput: false,
+              reasoning: false,
+              toolCalling: false,
+              inputModalities: ["text", "pdf"],
+              outputModalities: ["text"],
+            },
+          },
+          {
+            id: "model-vision",
+            displayName: "Model Vision",
+            capabilities: {
+              imageInput: true,
+              reasoning: true,
+              toolCalling: true,
+              inputModalities: ["image", "text"],
+              outputModalities: ["text", "audio"],
+            },
+          },
+        ]);
+
+        const ocStr = accounts.find((a) => a.label === "OC String List");
+        assert.ok(ocStr);
+        assert.deepEqual(ocStr.models, ["claude-3-7-sonnet", "claude-3-5-haiku"]);
+        assert.deepEqual(ocStr.modelMetadata, []);
+
+        const ccOc = accounts.find((a) => a.label === "CC OpenCode Meta");
+        assert.ok(ccOc);
+        assert.deepEqual(ccOc.modelMetadata, [
+          {
+            id: "gpt-5",
+            displayName: "GPT 5",
+            contextWindow: 256000,
+            maxInputTokens: 200000,
+            maxOutputTokens: 32768,
+            capabilities: {
+              imageInput: true,
+              reasoning: true,
+              toolCalling: false,
+              inputModalities: ["text", "image"],
+              outputModalities: ["text"],
+            },
+          },
+        ]);
+
+        const ccClaude = accounts.find((a) => a.label === "CC Claude ID Only");
+        assert.ok(ccClaude);
+        assert.deepEqual(ccClaude.models, ["claude-sonnet-4"]);
+        assert.deepEqual(ccClaude.modelMetadata, []);
+
+        const piMeta = accounts.find((a) => a.label === "pi_meta");
+        assert.ok(piMeta);
+        assert.deepEqual(piMeta.models, ["pi-reason-false", "pi-vision", "pi-id-only"]);
+        assert.deepEqual(piMeta.modelMetadata, [
+          {
+            id: "pi-reason-false",
+            displayName: "Pi Reason False",
+            contextWindow: 131072,
+            maxOutputTokens: 16384,
+            capabilities: {
+              imageInput: false,
+              reasoning: false,
+              inputModalities: ["text"],
+            },
+          },
+          {
+            id: "pi-vision",
+            contextWindow: 200000,
+            maxOutputTokens: 8192,
+            capabilities: {
+              imageInput: true,
+              reasoning: true,
+              inputModalities: ["text", "image"],
+            },
+          },
+        ]);
+
+        const mpCtx = accounts.find((a) => a.label === "Magpie Contexts");
+        assert.ok(mpCtx);
+        assert.deepEqual(mpCtx.models, ["m-override", "m-wildcard", "m-invalid-budget"]);
+        assert.deepEqual(mpCtx.modelMetadata, [
+          { id: "m-override", maxInputTokens: 120000 },
+          { id: "m-wildcard", maxInputTokens: 32000 },
+        ]);
+
+        const mpNoModels = accounts.find((a) => a.label === "Magpie Contexts No Models");
+        assert.ok(mpNoModels);
+        assert.deepEqual(mpNoModels.models, []);
+        assert.deepEqual(mpNoModels.modelMetadata, []);
+
+        const mpBadCtx = accounts.find((a) => a.label === "Magpie Bad Contexts");
+        assert.ok(mpBadCtx);
+        assert.deepEqual(mpBadCtx.models, ["m-plain"]);
+        assert.deepEqual(mpBadCtx.modelMetadata, []);
+      };
+
+      const listedImmediate = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      assert.equal(listedImmediate.ok, true);
+      checkAccounts(listedImmediate.accounts);
+
+      // 重复提交同一 previewToken 应幂等返回 existing（不覆盖、不重复新增）
+      const applyOldToken = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: selectedIds,
+      });
+      assert.equal(applyOldToken.ok, true);
+      assert.equal(applyOldToken.summary.imported, 0);
+      assert.equal(applyOldToken.summary.existing, selectedIds.length);
+
+      // 重启进程并验证 ConfigStore 持久化回读一致及再次预览全为 existing
+      await runtime.dispose();
+      runtime = sandbox.createServer({ initialPort: 0, autoStartHttp: false });
+      await runtime.readyPromise;
+      const listedRestart = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      assert.equal(listedRestart.ok, true);
+      checkAccounts(listedRestart.accounts);
+
+      const previewAgain = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        kinds: ["provider"],
+      });
+      const againItems = previewAgain.sources.flatMap((s: any) => s.items);
+      assert.equal(againItems.every((i: any) => i.status === "existing"), true, "全部已导入条目重启后二次预览应为 existing");
+
+      // 验证 config.json 无密钥泄露且源目录只读零变化
+      const rawConfig = await fs.readFile(sandbox.paths.configPath(), "utf8");
+      for (const secret of allSecrets) {
+        assert.equal(rawConfig.includes(secret), false);
+      }
+      const afterSourceSnapshot = await snapshotDirHashes(sandbox.homeDir);
+      assert.deepEqual(
+        afterSourceSnapshot.filter((e) => !e.relPath.startsWith(".paseo/control-center/")),
+        beforeSourceSnapshot.filter((e) => !e.relPath.startsWith(".paseo/control-center/")),
+        "源配置文件全程必须只读零变化",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test("TC-PQS-05 (PQS-03 语义边界): 空与省略等价、仅元数据差异冲突、预览后仅元数据漂移 stale、批内与并发锁判重", async () => {
+  const runId = crypto.randomBytes(4).toString("hex");
+  const sharedKey = `sk-pqs03-sem-${runId}`;
+  const sandbox = await createTestSandbox({ runId: `pqs03-sem-${runId}` });
+  const ccDir = path.join(sandbox.homeDir, ".cc-switch");
+  try {
+    // 1. 预置已有账号：
+    // - "Existing Empty Meta": 无 modelMetadata，用于验证 OpenCode 空记录 {} / attachment-only 与省略等价
+    // - "Existing Meta Diff": 仅含 id="m1" 且无元数据，vs OpenCode 给 m1 补了 limit.context -> conflict
+    // - "Existing Cap False": 含 reasoning: true，vs Pi 给 reasoning: false -> conflict
+    await writeFixtureFile(
+      sandbox.paths.opencodeConfigPath(),
+      JSON.stringify({
+        provider: {
+          equiv_empty: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Existing Empty Meta",
+            options: { baseURL: "https://sem-equiv.fixture.invalid/v1", apiKey: sharedKey },
+            models: { m1: { attachment: true, modalities: { input: [] } } },
+          },
+          meta_diff: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Existing Meta Diff",
+            options: { baseURL: "https://sem-diff.fixture.invalid/v1", apiKey: sharedKey },
+            models: { m1: { limit: { context: 128000 } } },
+          },
+          batch_conflict: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Batch Meta Conflict",
+            options: { baseURL: "https://batch-conflict.fixture.invalid/v1", apiKey: sharedKey },
+            models: { m1: { limit: { context: 100000 } } },
+          },
+          batch_same: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Batch Meta Same",
+            options: { baseURL: "https://batch-same.fixture.invalid/v1", apiKey: sharedKey },
+            models: { m1: { limit: { context: 64000 }, modalities: { input: ["image", "text"] } } },
+          },
+          drift_target: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Drift Meta Target",
+            options: { baseURL: "https://drift-meta.fixture.invalid/v1", apiKey: sharedKey },
+            models: { m1: { limit: { context: 128000, output: 8192 }, reasoning: false } },
+          },
+          concurrent_target: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Concurrent Meta Target",
+            options: { baseURL: "https://concurrent-meta.fixture.invalid/v1", apiKey: sharedKey },
+            models: { m1: { limit: { context: 200000 }, reasoning: false, tool_call: true } },
+          },
+          upsert_race_target: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Upsert Race Target",
+            options: { baseURL: "https://race.fixture.invalid/v1", apiKey: sharedKey },
+            models: { m1: { limit: { context: 200000 } } },
+          },
+        },
+      }),
+    );
+
+    await writeFixtureFile(
+      sandbox.paths.piModelsPath(),
+      JSON.stringify({
+        providers: {
+          "Existing Cap False": {
+            baseUrl: "https://cap-false.fixture.invalid/v1",
+            api: "openai-completions",
+            apiKey: sharedKey,
+            models: [{ id: "m1", reasoning: false }],
+          },
+        },
+      }),
+    );
+
+    // CC Switch OpenCode 与 OpenCode 构成同批仅元数据冲突 + 同批元数据等价（模态顺序不同）
+    await fs.mkdir(ccDir, { recursive: true });
+    const ccDb = new DatabaseSync(path.join(ccDir, "cc-switch.db"));
+    ccDb.exec("CREATE TABLE providers (id TEXT NOT NULL, app_type TEXT NOT NULL, name TEXT NOT NULL, settings_config TEXT NOT NULL, meta TEXT, PRIMARY KEY (id, app_type));");
+    const ins = ccDb.prepare("INSERT INTO providers (id, app_type, name, settings_config, meta) VALUES (?, ?, ?, ?, ?)");
+    ins.run(
+      "cc-batch-conflict",
+      "opencode",
+      "Batch Meta Conflict",
+      JSON.stringify({
+        npm: "@ai-sdk/openai-compatible",
+        options: { baseURL: "https://batch-conflict.fixture.invalid/v1", apiKey: sharedKey },
+        models: { m1: { limit: { context: 200000 } } },
+      }),
+      null,
+    );
+    ins.run(
+      "cc-batch-same",
+      "opencode",
+      "Batch Meta Same",
+      JSON.stringify({
+        npm: "@ai-sdk/openai-compatible",
+        options: { baseURL: "https://batch-same.fixture.invalid/v1", apiKey: sharedKey },
+        models: { m1: { limit: { context: 64000 }, modalities: { input: ["text", "image"] } }, m2_ignored: {} },
+      }),
+      null,
+    );
+    ccDb.close();
+
+    // Wait: remove m2_ignored above so models[] matches! Let's ensure both have models ["m1"]
+    const ccDbFix = new DatabaseSync(path.join(ccDir, "cc-switch.db"));
+    ccDbFix.prepare("UPDATE providers SET settings_config = ? WHERE id = ?").run(
+      JSON.stringify({
+        npm: "@ai-sdk/openai-compatible",
+        options: { baseURL: "https://batch-same.fixture.invalid/v1", apiKey: sharedKey },
+        models: { m1: { limit: { context: 64000 }, modalities: { input: ["text", "image"] } } },
+      }),
+      "cc-batch-same",
+    );
+    ccDbFix.close();
+
+    const runtime = sandbox.createServer({ initialPort: 0, autoStartHttp: false });
+    await runtime.readyPromise;
+    try {
+      // 预置三个既有账号
+      const up1 = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.upsert_account", {
+        label: "Existing Empty Meta",
+        protocol: "openai_chat",
+        baseUrl: "https://sem-equiv.fixture.invalid/v1",
+        apiKey: sharedKey,
+        models: ["m1"],
+      });
+      assert.equal(up1.ok, true);
+
+      const up2 = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.upsert_account", {
+        label: "Existing Meta Diff",
+        protocol: "openai_chat",
+        baseUrl: "https://sem-diff.fixture.invalid/v1",
+        apiKey: sharedKey,
+        models: ["m1"],
+      });
+      assert.equal(up2.ok, true);
+
+      const up3 = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.upsert_account", {
+        label: "Existing Cap False",
+        protocol: "openai_chat",
+        baseUrl: "https://cap-false.fixture.invalid/v1",
+        apiKey: sharedKey,
+        models: ["m1"],
+        modelMetadata: [{ id: "m1", capabilities: { reasoning: true } }],
+      });
+      assert.equal(up3.ok, true);
+
+      // 预览核对五态
+      const preview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        kinds: ["provider"],
+      });
+      const ocItems = preview.sources.find((s: any) => s.sourceId === "opencode").items as any[];
+      const ccItems = preview.sources.find((s: any) => s.sourceId === "cc_switch").items as any[];
+      const piItems = preview.sources.find((s: any) => s.sourceId === "pi").items as any[];
+
+      assert.equal(ocItems.find((i) => i.safeName === "Existing Empty Meta")?.status, "existing", "空记录/未映射字段必须与省略 modelMetadata 等价");
+      assert.equal(ocItems.find((i) => i.safeName === "Existing Meta Diff")?.status, "conflict", "仅 modelMetadata 不同必须标 conflict");
+      assert.equal(piItems.find((i) => i.safeName === "Existing Cap False")?.status, "conflict", "reasoning true vs false 必须标 conflict");
+      assert.equal(ocItems.find((i) => i.safeName === "Batch Meta Conflict")?.status, "conflict", "同批仅元数据不同在 OpenCode 标 conflict");
+      assert.equal(ccItems.find((i) => i.safeName === "Batch Meta Conflict")?.status, "conflict", "同批仅元数据不同在 CC Switch 标 conflict");
+      assert.equal(ocItems.find((i) => i.safeName === "Batch Meta Same")?.status, "new", "同批等价项首条标 new");
+      assert.equal(ccItems.find((i) => i.safeName === "Batch Meta Same")?.status, "existing", "同批模态顺序不同但语义等价应去重为 existing");
+
+      // 1) 修改 drift_target 仅 modelMetadata 触发 stale；并并发插入 upsert_race_target 触发锁内 conflict
+      const ocRaw = JSON.parse(await fs.readFile(sandbox.paths.opencodeConfigPath(), "utf8"));
+      ocRaw.provider.drift_target.models.m1.limit.output = 16384;
+      await writeFixtureFile(sandbox.paths.opencodeConfigPath(), JSON.stringify(ocRaw));
+
+      const raceUpsert = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.upsert_account", {
+        label: "Upsert Race Target",
+        protocol: "openai_chat",
+        baseUrl: "https://race.fixture.invalid/v1",
+        apiKey: sharedKey,
+        models: ["m1"],
+        modelMetadata: [{ id: "m1", contextWindow: 128000 }], // 与预览项 200000 仅元数据不同
+      });
+      assert.equal(raceUpsert.ok, true);
+
+      const driftItem = ocItems.find((i) => i.safeName === "Drift Meta Target");
+      const raceItem = ocItems.find((i) => i.safeName === "Upsert Race Target");
+      const diffItem = ocItems.find((i) => i.safeName === "Existing Meta Diff");
+      const batchSameItem = ocItems.find((i) => i.safeName === "Batch Meta Same");
+
+      const applyCheck = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: [driftItem.itemId, raceItem.itemId, diffItem.itemId, batchSameItem.itemId],
+      });
+      assert.equal(applyCheck.ok, true);
+      assert.equal(applyCheck.summary.stale, 1, "仅元数据漂移必须返回 stale");
+      assert.equal(applyCheck.summary.conflict, 2, "预览冲突与锁内竞态元数据冲突均不得覆盖");
+      assert.equal(applyCheck.summary.imported, 1, "未受影响项 Batch Meta Same 正常导入");
+
+      // 核对既有账号元数据未被覆盖
+      const listMid = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      assert.deepEqual(listMid.accounts.find((a: any) => a.label === "Existing Meta Diff")?.modelMetadata, []);
+      assert.deepEqual(listMid.accounts.find((a: any) => a.label === "Upsert Race Target")?.modelMetadata, [{ id: "m1", contextWindow: 128000 }]);
+
+      // 2) 并发提交同一个含逐模型元数据条目，断言只写一次且落盘完整元数据
+      const concurrentItem = ocItems.find((i) => i.safeName === "Concurrent Meta Target");
+      const [c1, c2] = await Promise.all([
+        sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+          previewToken: preview.previewToken,
+          itemIds: [concurrentItem.itemId],
+        }),
+        sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+          previewToken: preview.previewToken,
+          itemIds: [concurrentItem.itemId],
+        }),
+      ]);
+      assert.equal(c1.ok, true);
+      assert.equal(c2.ok, true);
+      assert.equal(c1.summary.imported + c2.summary.imported, 1, "并发提交只能导入 1 次");
+      assert.equal(c1.summary.existing + c2.summary.existing, 1, "并发后落锁方必须返回 existing");
+
+      const listEnd = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      const concurrentAccounts = listEnd.accounts.filter((a: any) => a.label === "Concurrent Meta Target");
+      assert.equal(concurrentAccounts.length, 1);
+      assert.deepEqual(concurrentAccounts[0].modelMetadata, [
+        {
+          id: "m1",
+          contextWindow: 200000,
+          capabilities: { reasoning: false, toolCalling: true },
+        },
+      ]);
+    } finally {
+      await runtime.dispose();
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test("TC-PQS-04B-03: 导入去重按有效 pathMode/credentialMode 判重、预览回显逐模型摘要、凭据隔离与保存读回", async () => {
+  const runId = crypto.randomBytes(4).toString("hex");
+  const sharedKey = `sk-pqs04b-imp-${runId}`;
+  const specialKey = `tok-imp-${runId}/x+y="z`;
+  const specialB64 = Buffer.from(specialKey, "utf8").toString("base64");
+  const sandbox = await createTestSandbox({ runId: `pqs04b-imp-${runId}` });
+  try {
+    // 1. OpenCode 源：包含默认模式等价、模式差异冲突、富元数据模型与含编码变体凭据的模型
+    await writeFixtureFile(
+      sandbox.paths.opencodeConfigPath(),
+      JSON.stringify({
+        provider: {
+          mode_omit_equiv: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Mode Equiv Omit",
+            options: { baseURL: "https://mode-equiv-omit.fixture.invalid", apiKey: sharedKey },
+            models: { m1: {} },
+          },
+          mode_explicit_equiv: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Mode Equiv Explicit",
+            options: { baseURL: "https://mode-equiv-exp.fixture.invalid", apiKey: sharedKey },
+            models: { m1: {} },
+          },
+          mode_path_diff: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Mode Path Diff",
+            options: { baseURL: "https://mode-path-diff.fixture.invalid", apiKey: sharedKey },
+            models: { m1: {} },
+          },
+          mode_cred_bearer: {
+            npm: "@ai-sdk/anthropic",
+            name: "Mode Cred Bearer",
+            options: { baseURL: "https://mode-cred-bearer.fixture.invalid", apiKey: sharedKey },
+            models: { m1: {} },
+          },
+          rich_preview_save: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Rich Preview Save",
+            options: { baseURL: "https://rich-preview.fixture.invalid/v1", apiKey: sharedKey },
+            models: {
+              "m-rich": {
+                name: "Rich Model",
+                limit: { context: 128000, input: 100000, output: 16384 },
+                reasoning: false,
+                tool_call: true,
+                modalities: { input: ["text", "image"], output: ["text"] },
+              },
+            },
+          },
+          poisoned_model_b64: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Poisoned Model B64",
+            options: { baseURL: "https://poison-b64.fixture.invalid/v1", apiKey: specialKey },
+            models: {
+              "safe-m": { name: `Leak ${specialB64}`, limit: { context: 64000 } },
+            },
+          },
+        },
+      }),
+    );
+
+    // 2. Magpie 源：含缺凭据 + models + contexts，应在预览安全返回 modelMetadata 并在保存后可读回
+    await writeFixtureFile(
+      path.join(sandbox.paths.magpieDir(), "providers.json"),
+      JSON.stringify({
+        providers: [
+          {
+            id: "magpie-meta-missing",
+            name: "Magpie Meta Missing Key",
+            gemini: "https://magpie-meta.fixture.invalid",
+            models: ["gemini-2.5-pro"],
+            contexts: { "gemini-2.5-pro": 1000000 },
+          },
+        ],
+      }),
+    );
+
+    const runtime = sandbox.createServer({ initialPort: 0, autoStartHttp: false });
+    await runtime.readyPromise;
+    try {
+      // 预置 4 个已有账号覆盖：省略默认、显式默认、pathMode 不同、credentialMode 不同
+      for (const payload of [
+        {
+          label: "Mode Equiv Omit",
+          protocol: "openai_chat",
+          baseUrl: "https://mode-equiv-omit.fixture.invalid",
+          pathMode: "legacy",
+          credentialMode: "protocol-default",
+          apiKey: sharedKey,
+          models: ["m1"],
+        },
+        {
+          label: "Mode Equiv Explicit",
+          protocol: "openai_chat",
+          baseUrl: "https://mode-equiv-exp.fixture.invalid",
+          apiKey: sharedKey,
+          models: ["m1"],
+        },
+        {
+          label: "Mode Path Diff",
+          protocol: "openai_chat",
+          baseUrl: "https://mode-path-diff.fixture.invalid",
+          pathMode: "base-relative",
+          credentialMode: "protocol-default",
+          apiKey: sharedKey,
+          models: ["m1"],
+        },
+        {
+          label: "Mode Cred Bearer",
+          protocol: "anthropic_messages",
+          baseUrl: "https://mode-cred-bearer.fixture.invalid",
+          pathMode: "legacy",
+          credentialMode: "bearer",
+          apiKey: sharedKey,
+          models: ["m1"],
+        },
+      ]) {
+        const res = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.upsert_account", payload);
+        assert.equal(res.ok, true);
+      }
+
+      const preview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        kinds: ["provider"],
+      });
+      assert.equal(preview.ok, true);
+      const ocItems = preview.sources.find((s: any) => s.sourceId === "opencode").items as any[];
+      const mpItems = preview.sources.find((s: any) => s.sourceId === "magpie").items as any[];
+
+      // 1) 模式判重断言：省略与显式默认等价 -> existing；实际 pathMode/credentialMode 变化 -> conflict
+      assert.equal(ocItems.find((i) => i.safeName === "Mode Equiv Omit")?.status, "existing", "省略与显式默认模式应判重为 existing");
+      assert.equal(ocItems.find((i) => i.safeName === "Mode Equiv Explicit")?.status, "existing", "既有账号省略模式与默认等价应为 existing");
+      assert.equal(ocItems.find((i) => i.safeName === "Mode Path Diff")?.status, "conflict", "pathMode 不同必须标为 conflict");
+      assert.equal(ocItems.find((i) => i.safeName === "Mode Cred Bearer")?.status, "conflict", "credentialMode 不同必须标为 conflict");
+
+      // 2) 含编码变体凭据的模型字段必须被拒且预览不得泄露凭据或 modelMetadata
+      const poisonedItem = ocItems.find((i) => i.safeName === "Poisoned Model B64");
+      assert.equal(poisonedItem?.status, "unsupported");
+      assert.equal(poisonedItem?.modelMetadata, undefined);
+      const previewJson = JSON.stringify(preview);
+      assert.equal(previewJson.includes(specialKey), false);
+      assert.equal(previewJson.includes(specialB64), false);
+
+      // 3) 预览安全返回规范化逐模型摘要（含 Magpie 缺凭据与 OpenCode 富元数据）
+      const magpiePreview = mpItems.find((i) => i.safeName === "Magpie Meta Missing Key");
+      assert.equal(magpiePreview?.status, "needs_credentials");
+      assert.deepEqual(magpiePreview?.modelMetadata, [{ id: "gemini-2.5-pro", maxInputTokens: 1000000 }]);
+
+      const richPreview = ocItems.find((i) => i.safeName === "Rich Preview Save");
+      assert.equal(richPreview?.status, "new");
+      assert.deepEqual(richPreview?.modelMetadata, [
+        {
+          id: "m-rich",
+          displayName: "Rich Model",
+          contextWindow: 128000,
+          maxInputTokens: 100000,
+          maxOutputTokens: 16384,
+          capabilities: {
+            imageInput: true,
+            reasoning: false,
+            toolCalling: true,
+            inputModalities: ["text", "image"],
+            outputModalities: ["text"],
+          },
+        },
+      ]);
+
+      // 4) 保存与读回一致
+      const applied = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: [magpiePreview.itemId, richPreview.itemId],
+      });
+      assert.equal(applied.ok, true);
+      assert.equal(applied.summary.imported, 2);
+
+      const listed = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      assert.deepEqual(
+        listed.accounts.find((a: any) => a.label === "Magpie Meta Missing Key")?.modelMetadata,
+        [{ id: "gemini-2.5-pro", maxInputTokens: 1000000 }],
+      );
+      assert.deepEqual(
+        listed.accounts.find((a: any) => a.label === "Rich Preview Save")?.modelMetadata,
+        richPreview.modelMetadata,
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+// 改动原因：新增 PQS-05A 导入名称与地址含多编码凭据隔离及无凭据输入兼容性回归；业务背景：关闭 05A 复审残项；影响范围：tests/integration/quick-import.test.ts
+test("TC-PQS-05A-01: 导入名称与地址含编码凭据时严格隔离，无凭据正常条目继续导入", async () => {
+  const runId = crypto.randomBytes(4).toString("hex");
+  const synthKey = `fixture-key-${runId}/with+punc`; // 含特殊符号以触发大小写百分号编码
+  const lowerEncoded = encodeURIComponent(synthKey).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()); // 小写 URL 编码变体
+  const shortKey = "T7j!"; // 短凭据以校验 Base64 编码变体
+  const shortB64 = Buffer.from(shortKey, "utf8").toString("base64"); // 短凭据 Base64 变体
+  const sandbox = await createTestSandbox({ runId: `pqs05a-imp-${runId}` }); // 创建隔离沙箱
+
+  try {
+    await writeFixtureFile(
+      sandbox.paths.opencodeConfigPath(),
+      JSON.stringify({
+        provider: {
+          poisoned_both: {
+            npm: "@ai-sdk/openai-compatible",
+            name: `Fixture ${lowerEncoded}`,
+            options: { baseURL: `https://example.fixture.invalid/api/${lowerEncoded}`, apiKey: synthKey },
+            models: { "safe-model": { name: "Safe model" } },
+          },
+          poisoned_label_only: {
+            npm: "@ai-sdk/openai-compatible",
+            name: `ShortLabel ${shortB64}`,
+            options: { baseURL: "https://clean-label-check.fixture.invalid/v1", apiKey: shortKey },
+            models: { "safe-model": { name: "Safe model" } },
+          },
+          clean_provider: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Clean OpenCode Fixture",
+            options: { baseURL: "https://clean-ok.fixture.invalid/v1", apiKey: synthKey },
+            models: { "safe-model": { name: "Safe model" } },
+          },
+        },
+      }),
+    );
+
+    const runtime = sandbox.createServer({ initialPort: 0, autoStartHttp: false }); // 启动无 HTTP 沙箱服务
+    await runtime.readyPromise;
+    try {
+      const preview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        kinds: ["provider"],
+        sourceIds: ["opencode"],
+      });
+      assert.equal(preview.ok, true);
+      const items = preview.sources.find((s: any) => s.sourceId === "opencode").items as any[];
+      const previewJson = JSON.stringify(preview);
+      assert.equal(previewJson.includes(lowerEncoded), false); // 预览不得回传小写 URL 编码凭据
+      assert.equal(previewJson.includes(shortB64), false); // 预览不得回传短 Key Base64 凭据
+
+      const poisonedBothItem = items.find((i) => !i.endpointHint && i.safeName.startsWith("Fixture "));
+      const poisonedLabelItem = items.find((i) => i.endpointHint === "https://clean-label-check.fixture.invalid/v1");
+      const cleanItem = items.find((i) => i.safeName === "Clean OpenCode Fixture");
+      assert.equal(poisonedBothItem?.status, "unsupported"); // 地址含编码凭据必须拦截导入
+      assert.equal(poisonedLabelItem?.status, "new"); // 仅名称含凭据已脱敏且地址安全时允许导入
+      assert.equal(cleanItem?.status, "new"); // 无凭据同类输入继续正常可用
+
+      const applied = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: [poisonedBothItem.itemId, poisonedLabelItem.itemId, cleanItem.itemId],
+      });
+      assert.equal(applied.ok, true);
+      assert.equal(applied.summary.imported, 2); // cleanItem 与已脱敏 label 条目成功导入
+      assert.equal(applied.summary.unsupported, 1); // 含凭据 URL 条目仍被拒绝
+
+      const listed = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      const rawConfig = await fs.readFile(sandbox.paths.configPath(), "utf8");
+      const listJson = JSON.stringify(listed);
+      assert.equal(listJson.includes(lowerEncoded), false);
+      assert.equal(listJson.includes(shortB64), false);
+      assert.equal(rawConfig.includes(lowerEncoded), false);
+      assert.equal(rawConfig.includes(shortB64), false);
+      assert.ok(listed.accounts.some((a: any) => a.label === "Clean OpenCode Fixture")); // 无凭据输入完整保留
+    } finally {
+      await runtime.dispose(); // 释放服务资源
+    }
+  } finally {
+    await sandbox.cleanup(); // 清理沙箱
+  }
+});
+
+// 改动原因：新增 PQS-05C 单字符 Key 无填充 Base64/Base64URL 导入预览、apply 与普通配置隔离边界回归；业务背景：关闭 05C 第 5 项；影响范围：tests/integration/quick-import.test.ts
+test("TC-PQS-05C-01: 导入单字符 Key 时隔离无填充与有填充 Base64/Base64URL，干净条目正常导入", async () => {
+  const runId = crypto.randomBytes(4).toString("hex");
+  const oneCharKey = "!"; // 1 字符 RPC 允许凭据
+  const encodedNoPad = Buffer.from(oneCharKey, "utf8").toString("base64url"); // "IQ"
+  const encodedPad = Buffer.from(oneCharKey, "utf8").toString("base64"); // "IQ=="
+  const unsafeLabel = `Import Fixture ${encodedNoPad} Label`;
+  const unsafeEndpoint = `http://127.0.0.1:12345/fixture-${encodedNoPad}-path`;
+  const cleanLabel = "Clean OneChar Import Fixture";
+
+  const sandbox = await createTestSandbox({ runId: `pqs05c-imp-${runId}` });
+  try {
+    await writeFixtureFile(
+      sandbox.paths.opencodeConfigPath(),
+      JSON.stringify({
+        provider: {
+          unsafe_endpoint: {
+            npm: "@ai-sdk/openai-compatible",
+            name: unsafeLabel,
+            options: { baseURL: unsafeEndpoint, apiKey: oneCharKey },
+            models: { "clean-model": {} },
+          },
+          unsafe_model: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Poisoned Model OneChar",
+            options: { baseURL: "http://127.0.0.1:12345/safe-model-ep", apiKey: oneCharKey },
+            models: { [`bad-${encodedNoPad}-model`]: {}, "clean-model": {} },
+          },
+          clean_provider: {
+            npm: "@ai-sdk/openai-compatible",
+            name: cleanLabel,
+            options: { baseURL: "http://127.0.0.1:12345/clean", apiKey: oneCharKey },
+            models: { "clean-model": {} },
+          },
+        },
+      }),
+    );
+
+    const runtime = sandbox.createServer({ initialPort: 0, autoStartHttp: false });
+    await runtime.readyPromise;
+    try {
+      const preview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        kinds: ["provider"],
+        sourceIds: ["opencode"],
+      });
+      assert.equal(preview.ok, true);
+      const previewJson = JSON.stringify(preview);
+      assert.equal(previewJson.includes(encodedNoPad), false);
+      assert.equal(previewJson.includes(encodedPad), false);
+
+      const items = preview.sources.find((s: any) => s.sourceId === "opencode").items as any[];
+      const cleanItem = items.find((i) => i.safeName === cleanLabel);
+      const unsafeEndpointItem = items.find((i) => i.safeName !== cleanLabel && !i.endpointHint);
+      const unsafeModelItem = items.find((i) => i.safeName === "Poisoned Model OneChar");
+      assert.equal(cleanItem?.status, "new");
+      assert.equal(unsafeEndpointItem?.status, "unsupported");
+      assert.equal(unsafeModelItem?.status, "unsupported");
+
+      const applied = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: items.map((i) => i.itemId),
+      });
+      assert.equal(applied.ok, true);
+      assert.equal(applied.summary.imported, 1);
+      assert.equal(applied.summary.unsupported, 2);
+
+      const listed = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      const rawConfig = await fs.readFile(sandbox.paths.configPath(), "utf8");
+      const listJson = JSON.stringify(listed);
+      assert.equal(listJson.includes(encodedNoPad), false);
+      assert.equal(listJson.includes(encodedPad), false);
+      assert.equal(rawConfig.includes(encodedNoPad), false);
+      assert.equal(rawConfig.includes(encodedPad), false);
+      assert.ok(listed.accounts.some((a: any) => a.label === cleanLabel));
+      assert.deepEqual(listed.accounts.find((a: any) => a.label === cleanLabel)?.models, ["clean-model"]);
+    } finally {
+      await runtime.dispose();
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});

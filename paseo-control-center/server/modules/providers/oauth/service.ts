@@ -1,9 +1,11 @@
 import crypto from "node:crypto"; // 引入 PKCE S256、state 生成与随机 ID 工具
 import http, { type Server as HttpServer } from "node:http"; // 引入本地回调监听与 OAuth HTTP 交换客户端
 import https from "node:https"; // 引入 HTTPS 上游 OAuth 交换客户端
+import { validateProviderBaseUrl } from "../../../../shared/provider-presets"; // 改动原因：账号只读视图边界校验历史目标 URL 合法性；影响范围：oauth/service.ts
 import type { CompanionConfigUpdate } from "../../../core/config-store"; // 复用混合导入的原子文档写入类型
 import type { ModuleContext } from "../../../core/module-context"; // 引入 T0 冻结模块上下文
 import { hasNonBlankSecret, maskSecret } from "../../../core/redactor"; // 引入统一脱敏掩码函数
+import { containsCredentialValue, isolateAccountModelFields, redactCredentialText } from "../helpers/model-discovery"; // 改动原因：账号视图边界同时隔离标签、地址与模型字段凭据；影响范围：oauth/service.ts
 import {
   OAUTH_REFRESH_WINDOW_MS,
   OAUTH_SESSION_TTL_MS,
@@ -164,24 +166,60 @@ export class ProvidersStore { // 管理 providers 分区热路径内存只读镜
   }
 
   toAccountView(acct: StoredUpstreamAccount) { // 生成严格脱敏的前端/RPC 只读视图（零明文凭据）
-    const rawSecret = this.ctx.secrets.get(acct.secretRef); // 读取热缓存用于计算安全掩码
-    const hasCredential = hasNonBlankSecret(rawSecret); // 判断 Vault 中是否已有非空凭据
+    const credentialMode = acct.credentialMode ?? "protocol-default";
+    const pathMode = acct.pathMode ?? "legacy";
+    const isLoopbackNone = acct.authType === "api_key" && credentialMode === "loopback-none";
+    const rawSecret = isLoopbackNone ? undefined : this.ctx.secrets.get(acct.secretRef); // loopback-none 严禁读取 Vault
+    const hasCredential = isLoopbackNone ? true : hasNonBlankSecret(rawSecret);
     const effectiveState = this.computeEffectiveState(acct);
     const activeCooldown = effectiveState === "cooldown" ? acct.cooldownUntil : null;
+    const refreshSecret = acct.refreshSecretRef ? this.ctx.secrets.get(acct.refreshSecretRef) : undefined;
+    // 改动原因：账号只读视图边界隔离已落盘脏配置中模型 ID/显示名、标签与不合规地址中的凭据信息；影响范围：ProvidersStore.toAccountView
+    const accountSecrets = [rawSecret, refreshSecret]; // 当前账号关联的 Vault 凭据
+    const isolatedModels = isolateAccountModelFields({
+      models: acct.models,
+      modelMetadata: acct.modelMetadata,
+      redactor: this.ctx.redactor,
+      secrets: accountSecrets,
+    });
+    const safeLabel = redactCredentialText(acct.label, this.ctx.redactor, accountSecrets) || "****"; // 脱敏历史标签中可能残留的凭据或编码变体
+    let safeBaseUrl = acct.baseUrl; // 合法目标保持原样兼容老账号
+    if (!validateProviderBaseUrl(acct.baseUrl).ok || containsCredentialValue(acct.baseUrl, this.ctx.redactor, accountSecrets)) {
+      try {
+        const parsed = new URL(acct.baseUrl.trim()); // 解析历史不合规地址以剥离 userinfo/query/fragment 并保留主机路径供定位修正
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname) {
+          parsed.username = ""; // 剥离用户名凭据
+          parsed.password = ""; // 剥离密码凭据
+          parsed.search = ""; // 剥离可能含 token 的查询串
+          parsed.hash = ""; // 剥离可能含凭据的片段
+          if (parsed.port === "0") parsed.port = ""; // 移除无效 port=0
+          const cleanedPath = parsed.pathname.replace(/\/+$/, ""); // 归一化尾部斜杠
+          const rebuilt = `${parsed.protocol}//${parsed.host}${cleanedPath || (parsed.pathname === "/" ? "" : parsed.pathname)}`; // 重建不含凭据的定位地址
+          safeBaseUrl = redactCredentialText(rebuilt, this.ctx.redactor, accountSecrets) || "[invalid-target]"; // 二次兜底清洗路径内编码凭据
+        } else {
+          safeBaseUrl = "[invalid-target]"; // 非 HTTP(S) 历史地址统一占位不回传原文
+        }
+      } catch {
+        safeBaseUrl = "[invalid-target]"; // 不可解析历史地址统一占位不回传原文
+      }
+    }
     return {
       accountId: acct.accountId,
-      label: acct.label,
+      label: safeLabel,
       protocol: acct.protocol,
       authType: acct.authType,
       ...(acct.oauthProvider ? { oauthProvider: acct.oauthProvider } : {}),
-      baseUrl: acct.baseUrl,
-      maskedSecret: hasCredential ? maskSecret(rawSecret) : "****",
+      baseUrl: safeBaseUrl,
+      pathMode,
+      credentialMode,
+      maskedSecret: isLoopbackNone ? "无凭据 (环回)" : hasCredential && rawSecret ? maskSecret(rawSecret) : "****",
       disabled: acct.disabled,
-      needsCredentials: acct.authType === "api_key" && !hasCredential, // 缺少 API Key 凭据时标记待补凭据
+      needsCredentials: acct.authType === "api_key" && !isLoopbackNone && !hasCredential, // loopback-none 无需补凭据
       state: effectiveState,
       cooldownUntil: activeCooldown,
       credentialEpoch: acct.credentialEpoch,
-      models: [...acct.models],
+      models: isolatedModels.models,
+      modelMetadata: isolatedModels.modelMetadata, // PQS-02/04B：输出匹配且不含凭据的逐模型元数据
     };
   }
 }
