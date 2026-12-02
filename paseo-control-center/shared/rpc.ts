@@ -861,7 +861,7 @@ export const ImportSourceIdSchema = z.enum([ // 受支持的外部工具与本�
 ]);
 export type ImportSourceId = z.infer<typeof ImportSourceIdSchema>; // 导入来源 ID 类型
 
-export const ImportItemKindSchema = z.enum(["mcp", "provider"]); // 导入条目类别（QI-01 交付 mcp，预留 provider 给 QI-02）
+export const ImportItemKindSchema = z.enum(["mcp", "provider", "routing_group"]); // 改动原因：扩展导入条目类别支持路由组；业务背景：支持 Magpie 路由组与 zcode 统一预览与提交（T01b）；影响范围：shared/rpc.ts、imports/、QuickImportModal.tsx
 export type ImportItemKind = z.infer<typeof ImportItemKindSchema>; // 导入条目类别类型
 
 export const ImportPreviewStatusSchema = z.enum([ // 预览条目五态判定枚举（CONTRACT1/2）
@@ -876,13 +876,31 @@ export type ImportPreviewStatus = z.infer<typeof ImportPreviewStatusSchema>; // 
 export const ImportSourceStatusSchema = z.enum(["ready", "missing", "error"]); // 来源级扫描状态（就绪/未检测到/读取失败）
 export type ImportSourceStatus = z.infer<typeof ImportSourceStatusSchema>; // 来源级状态类型
 
-export const ImportPreviewItemSchema = z.object({ // 单条脱敏预览条目契约（绝不含命令参数/env/header/query 原文）
+export const ImportPreviewSkipCodeSchema = z.enum([ // 改动原因：结构化预览跳过原因枚举；业务背景：精确区分 zcode on 三态、重复 loginId、路径越界、非白名单目标与非静态凭据（T01b）；影响范围：shared/rpc.ts、imports/
+  "SKIP_DISABLED_OR_UNENABLED",
+  "DUPLICATE_LOGIN_ID",
+  "INVALID_SOURCE_PATH",
+  "UNTRUSTED_TARGET",
+  "NON_STATIC_CREDENTIAL",
+]);
+export type ImportPreviewSkipCode = z.infer<typeof ImportPreviewSkipCodeSchema>; // 预览跳过原因枚举类型
+
+export const ImportApplyItemCodeSchema = z.enum([ // 改动原因：结构化单条目提交错误/跳过码枚举；业务背景：标识冲突跳过、依赖缺失、源漂移及 Vault/Config 写入失败（T01b）；影响范围：shared/rpc.ts、imports/
+  "CONFLICT_SKIPPED",
+  "DEPENDENCY_MISSING",
+  "SOURCE_DRIFT",
+  "VAULT_WRITE_FAILED",
+  "CONFIG_WRITE_FAILED",
+]);
+export type ImportApplyItemCode = z.infer<typeof ImportApplyItemCodeSchema>; // 单条目提交结果码类型
+
+export const ImportPreviewItemSchema = z.object({ // 单条脱敏预览条目契约（绝不含命令参数/env/header/query 原文，严禁 maskedSecret）
   itemId: z.string().min(1), // 预览会期内稳定唯一条目标识
   sourceId: ImportSourceIdSchema, // 所属工具来源 ID
-  kind: ImportItemKindSchema, // 条目类别（mcp / provider）
+  kind: ImportItemKindSchema, // 条目类别（mcp / provider / routing_group）
   safeName: z.string().min(1), // 脱敏后的展示名称
-  normalizedKey: z.string().min(1), // 规范化去重键（MCP 为小写 serverId）
-  transportOrProtocol: z.string().min(1), // 传输或协议标签（stdio/http/sse 或 provider 协议）
+  normalizedKey: z.string().min(1), // 规范化去重键（MCP 为小写 serverId，路由组为小写 modelAlias）
+  transportOrProtocol: z.string().min(1), // 传输或协议标签（stdio/http/sse、provider 协议或 routing_group）
   status: ImportPreviewStatusSchema, // 预览判定状态
   selectable: z.boolean(), // UI 是否允许用户勾选
   defaultSelected: z.boolean(), // UI 打开预览时是否默认勾选
@@ -892,6 +910,9 @@ export const ImportPreviewItemSchema = z.object({ // 单条脱敏预览条目契
   hasSecrets: z.boolean(), // 是否含需写入 SecretsVault 的敏感字段
   sourceDisabled: z.boolean(), // 源工具中是否处于禁用状态
   modelMetadata: z.array(ProviderModelMetadataSchema).optional(), // PQS-04B：安全规范化后的逐模型元数据摘要（仅合法 Provider 条目回显）
+  dependencyIds: z.array(z.string().min(1)).optional(), // 改动原因：路由组依赖的候选账号 itemId 列表；业务背景：前端与服务端据此识别依赖完整性（T01b）；影响范围：shared/rpc.ts、imports/
+  secretStatus: z.enum(["present", "missing"]).optional(), // 改动原因：零明文/零掩码凭据存在性指示；业务背景：替代 maskedSecret 安全标示凭据就绪态（T01b）；影响范围：shared/rpc.ts、imports/
+  skipCode: ImportPreviewSkipCodeSchema.optional(), // 改动原因：结构化跳过原因码；业务背景：供单测与前端精准判定跳过原因（T01b）；影响范围：shared/rpc.ts、imports/
 });
 export type ImportPreviewItem = z.infer<typeof ImportPreviewItemSchema>; // 预览条目类型
 
@@ -900,6 +921,7 @@ export const ImportSourcePreviewSchema = z.object({ // 单个来源工具的扫�
   displayName: z.string().min(1), // 面向用户的工具展示名称
   status: ImportSourceStatusSchema, // 来源状态（单源失败仅标记自身 error）
   fileDisplayHint: z.string().min(1), // 脱敏配置文件路径提示
+  errorCode: z.enum(["INVALID_SOURCE_PATH"]).optional(), // 改动原因：来源级结构化路径校验错误码；业务背景：标识 Magpie 符号链接或 TOCTOU 路径拒绝（T01b）；影响范围：shared/rpc.ts、imports/
   errorMessage: z.string().optional(), // 脱敏后的来源读取/解析错误提示（绝不含原文）
   items: z.array(ImportPreviewItemSchema), // 该来源检出的条目清单
 });
@@ -907,10 +929,12 @@ export type ImportSourcePreview = z.infer<typeof ImportSourcePreviewSchema>; // 
 
 export const importPreviewRpc = defineRpc({ // 严格只读发现与预览多工具可导入配置（零写盘、零敏感原文回传）
   name: "pcc.import.preview",
-  input: z.object({
-    sourceIds: z.array(ImportSourceIdSchema).optional(), // 可选筛选来源列表（省略则扫描全部已注册来源）
-    kinds: z.array(ImportItemKindSchema).optional(), // 可选筛选条目类别（供 QI-02 扩展）
-  }),
+  input: z
+    .object({
+      sourceIds: z.array(ImportSourceIdSchema).optional(), // 可选筛选来源列表（省略则扫描全部已注册来源）
+      kinds: z.array(ImportItemKindSchema).optional(), // 可选筛选条目类别（供 QI-02/T01b 扩展）
+    })
+    .strict(), // 改动原因：启用 strict 严格拒绝未声明键（如 sourceDir）；业务背景：锁死物理路径边界，禁止客户端覆盖扫描目录（T01b）；影响范围：shared/rpc.ts
   output: z.object({
     ok: z.literal(true), // 只读扫描本身始终结构化返回各源独立状态
     previewToken: z.string().min(1), // 5 分钟 TTL、进程内限容淘汰的预览令牌
@@ -953,6 +977,7 @@ export const importApplyRpc = defineRpc({ // 显式确认批量写入所选配�
           kind: ImportItemKindSchema,
           safeName: z.string().min(1),
           outcome: ImportApplyOutcomeSchema,
+          code: ImportApplyItemCodeSchema.optional(), // 改动原因：单条目结构化错误/跳过码；业务背景：区分 CONFLICT_SKIPPED、DEPENDENCY_MISSING、VAULT_WRITE_FAILED 等结果（T01b）；影响范围：shared/rpc.ts、imports/
           message: z.string().optional(),
         }),
       ),
@@ -968,10 +993,21 @@ export const importApplyRpc = defineRpc({ // 显式确认批量写入所选配�
           failed: z.number().int().nonnegative(),
         }),
       ),
+      rollbackWarnings: z.array(z.string()).optional(), // 改动原因：预留成功态可选补偿告警列表（T01b）；影响范围：shared/rpc.ts
     }),
     z.object({
       ok: z.literal(false),
-      code: z.enum(["PREVIEW_EXPIRED", "PREVIEW_NOT_FOUND", "APPLY_WRITE_FAILED", "INVALID_SELECTION"]),
+      code: z.enum([ // 改动原因：扩展批级失败码支持未知 itemId、三文件源漂移与路径越界（T01b）；影响范围：shared/rpc.ts、imports/
+        "PREVIEW_EXPIRED",
+        "PREVIEW_NOT_FOUND",
+        "SOURCE_DRIFT",
+        "INVALID_SELECTION",
+        "UNKNOWN_ITEM_ID",
+        "INVALID_SOURCE_PATH",
+        "APPLY_WRITE_FAILED",
+      ]),
+      invalidItemIds: z.array(z.string().min(1)).optional(), // 改动原因：当 code === UNKNOWN_ITEM_ID 时回传非法或篡改条目 ID 列表（T01b）；影响范围：shared/rpc.ts、imports/
+      rollbackWarnings: z.array(z.string()).optional(), // 改动原因：当 Config 写入失败触发 Vault 补偿时回传残余告警（分支 A 为 []，分支 B 含 vault_cleanup_failed:provider:<accountId>）（T01b）；影响范围：shared/rpc.ts、imports/
       message: z.string().min(1),
     }),
   ]),

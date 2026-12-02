@@ -2,13 +2,14 @@ import { deleteUnreferencedMcpSecrets, runWithMcpWriteLock } from "../mcp/write-
 import { hasInlineMcpCredentials } from "../mcp/inline-credentials"; // 在配置写入边界再次隔离内联凭据
 import crypto from "node:crypto"; // 引入随机令牌生成 previewToken
 import type {
+  ImportApplyItemCode,
   ImportApplyOutcome,
   ImportItemKind,
   ImportPreviewItem,
   ImportPreviewStatus,
   ImportSourceId,
   ImportSourcePreview,
-} from "../../../shared/rpc"; // 引入快速导入共享 RPC 契约类型
+} from "../../../shared/rpc"; // 改动原因：引入 T01b 单条目结构化结果码与路由组类型；影响范围：imports/service.ts
 import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 Magpie 3425 URL 检测函数
 import { validateProviderBaseUrl } from "../../../shared/provider-presets"; // 改动原因：持久化边界二次复核 Provider 目标 URL 安全；影响范围：imports/service.ts
 import type { ModuleContext } from "../../core/module-context"; // 引入 T0 冻结模块上下文
@@ -22,22 +23,34 @@ import {
   type McpStoredServer,
 } from "../mcp/types"; // 复用 MCP 存储规整、单调修订号与端点默认列表
 import { getProvidersStore } from "../providers"; // 使用 Provider 管理 RPC 共用的写入入口
-import type { StoredUpstreamAccount } from "../providers/types"; // 复用持久化账号模型
+import type { StoredRoutingGroup, StoredUpstreamAccount } from "../providers/types"; // 改动原因：引入 StoredRoutingGroup 支撑路由组原子写入与判重（T01b）；影响范围：imports/service.ts
 import { computeProviderCanonicalHash, normalizeProviderKey, normalizeProviderModelMetadata } from "./provider-readers"; // 统一判重与逐模型元数据归一化规则
 import { computeMcpCanonicalHash, normalizeMcpKey } from "./mcp-readers"; // 引入规范键与语义摘要函数
 import type {
   EvaluatedImportCandidate,
   ImportCandidate,
+  ImportsModuleOptions,
   ParsedMcpImportCandidate,
   ParsedProviderImportCandidate, // 计划写入的 Provider 候选只在服务端保留
+  ParsedRoutingGroupImportCandidate,
   SourceReader,
   SourceReadResult,
-} from "./types"; // 引入导入模块内部类型
+} from "./types"; // 改动原因：引入 ImportsModuleOptions 与路由组候选类型（T01b）；影响范围：imports/service.ts
 
 // 改动原因：实现快速导入核心服务 QuickImportService（预览令牌 TTL/LRU 缓存、跨源判重与冲突检测、写锁内漂移复核与孤立 SecretRef 清理）；业务背景：保障预览严格只读、提交原子线性化并发安全、新导入 MCP 默认禁用且零明文泄露（03 CONTRACT1-3 / TC-QI-03/05/06/08/09）；影响范围：server/modules/imports/
 
 const PREVIEW_TTL_MS = 5 * 60 * 1_000; // 预览令牌固定 5 分钟有效期（CONTRACT1）
 const PREVIEW_MAX_SESSIONS = 32; // 进程内最多缓存 32 份预览会话（LRU 淘汰）
+
+function deriveDeterministicImportAccountId(itemId: string): string { // 改动原因：按稳定 itemId 确定性派生导入账号 ID，确保故障恢复重选时复用同一 Vault 键（T01b）；影响范围：imports/service.ts
+  const hex = crypto.createHash("sha256").update(`pcc-import-account:${itemId}`).digest("hex").slice(0, 24);
+  return `acct_imp_${hex}`;
+}
+
+function deriveDeterministicImportGroupId(itemId: string): string { // 改动原因：按稳定 itemId 确定性派生导入路由组 ID（T01b）；影响范围：imports/service.ts
+  const hex = crypto.createHash("sha256").update(`pcc-import-group:${itemId}`).digest("hex").slice(0, 12);
+  return `grp_imp_${hex}`;
+}
 
 interface StoredPreviewEntry { // 缓存在服务端预览会期内的条目快照（仅留摘要，不回传客户端）
   readonly itemId: string;
@@ -52,8 +65,10 @@ interface StoredPreviewEntry { // 缓存在服务端预览会期内的条目快�
 interface PreviewSession { // 单次预览会期元数据
   readonly token: string;
   readonly createdAtMs: number;
+  readonly expiresAtMs: number; // 改动原因：记录可注入业务时钟过期点，配合 monotonicNow 同步支持 FrozenClock.advanceBy TTL 验证（T01b）；影响范围：imports/service.ts
   readonly items: Map<string, StoredPreviewEntry>;
   readonly sourceOrder: readonly { sourceId: ImportSourceId; displayName: string }[];
+  readonly magpieFilesDigest?: string; // 改动原因：记录预览时 Magpie 三文件整源摘要，供 apply 检测整源漂移（T01b）；影响范围：imports/service.ts
 }
 
 export interface QuickImportPreviewResult {
@@ -80,6 +95,7 @@ export type QuickImportApplyResult =
         kind: ImportItemKind;
         safeName: string;
         outcome: ImportApplyOutcome;
+        code?: ImportApplyItemCode; // 改动原因：结构化条目级错误/跳过码（T01b）；影响范围：imports/service.ts
         message?: string;
       }>;
       readonly bySource: Array<{
@@ -92,22 +108,34 @@ export type QuickImportApplyResult =
         unsupported: number;
         failed: number;
       }>;
+      readonly rollbackWarnings?: string[]; // 改动原因：成功态可选补偿告警（T01b）；影响范围：imports/service.ts
       readonly importedServerIds: string[];
     }
   | {
       readonly ok: false;
-      readonly code: "PREVIEW_EXPIRED" | "PREVIEW_NOT_FOUND" | "APPLY_WRITE_FAILED" | "INVALID_SELECTION";
+      readonly code:
+        | "PREVIEW_EXPIRED"
+        | "PREVIEW_NOT_FOUND"
+        | "SOURCE_DRIFT"
+        | "INVALID_SELECTION"
+        | "UNKNOWN_ITEM_ID"
+        | "INVALID_SOURCE_PATH"
+        | "APPLY_WRITE_FAILED"; // 改动原因：扩展批级拒绝码（T01b）；影响范围：imports/service.ts
+      readonly invalidItemIds?: string[]; // 改动原因：UNKNOWN_ITEM_ID 附带非法 itemId 列表（T01b）；影响范围：imports/service.ts
+      readonly rollbackWarnings?: string[]; // 改动原因：Config 写失败补偿告警（分支 A 为 []，分支 B 含残留键）（T01b）；影响范围：imports/service.ts
       readonly message: string;
     };
 
 export class QuickImportService { // 跨工具快速导入只读预览与线性化写入服务
   private readonly ctx: ModuleContext; // T0 模块上下文
   private readonly readers: readonly SourceReader[]; // 注册来源读取器集合（QI-01 为 6 源 MCP，QI-02 可扩展 Provider）
+  private readonly options: ImportsModuleOptions; // 改动原因：保存模块可选测试接缝（T01b）；影响范围：imports/service.ts
   private readonly sessions = new Map<string, PreviewSession>(); // LRU 预览会期缓存
 
-  constructor(deps: { ctx: ModuleContext; readers: readonly SourceReader[] }) {
+  constructor(deps: { ctx: ModuleContext; readers: readonly SourceReader[]; options?: ImportsModuleOptions }) {
     this.ctx = deps.ctx;
     this.readers = deps.readers;
+    this.options = deps.options ?? {};
   }
 
   private resolveExistingMcpHashes(): Map<string, string> { // 读取现有 MCP 配置并还原 Vault 凭据计算语义摘要（只读内存查表）
@@ -159,6 +187,41 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
     return hashes; // 摘要不会序列化给客户端
   }
 
+  private accountHasUsableCredential(acct: StoredUpstreamAccount): boolean { // 改动原因：复刻账号可用凭据判定，确认路由组依赖账号已具备有效凭据（T01b）；影响范围：imports/service.ts
+    if (acct.authType === "api_key" && (acct.credentialMode ?? "protocol-default") === "loopback-none") {
+      return true;
+    }
+    const val = this.ctx.secrets.get(acct.secretRef);
+    return typeof val === "string" && val.trim().length > 0;
+  }
+
+  private isEquivalentRoutingGroup( // 改动原因：比对既有路由组与导入候选是否语义等价（支持幂等 existing 与冲突 conflict 判别）（T01b）；影响范围：imports/service.ts
+    existing: StoredRoutingGroup,
+    candidate: ParsedRoutingGroupImportCandidate,
+    accounts: readonly StoredUpstreamAccount[],
+  ): boolean {
+    if (
+      existing.name !== candidate.groupName ||
+      existing.modelAlias !== candidate.modelAlias ||
+      Boolean(existing.disabled) !== candidate.disabled ||
+      existing.members.length !== candidate.members.length
+    ) {
+      return false;
+    }
+    const accountById = new Map(accounts.map((a) => [a.accountId, a]));
+    return candidate.members.every((member, idx) => {
+      const existingMember = existing.members[idx]!;
+      if (existingMember.upstreamModel !== member.upstreamModel) return false;
+      const acct = accountById.get(existingMember.accountId);
+      if (!acct) return false;
+      const matchesDeterministic = member.targetDependencyIds.some(
+        (depId) => deriveDeterministicImportAccountId(depId) === acct.accountId,
+      );
+      const matchesNormalized = member.targetNormalizedKeys.includes(normalizeProviderKey(acct.protocol, acct.label));
+      return matchesDeterministic || matchesNormalized;
+    });
+  }
+
   private async scanActiveSources(filter?: {
     sourceIds?: readonly ImportSourceId[];
     kinds?: readonly ImportItemKind[];
@@ -171,17 +234,25 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
       redactor: this.ctx.redactor,
       activePort,
       env: this.ctx.paths.getEnv(),
+      onAfterMagpiePathCheck: this.options.onAfterMagpiePathCheck, // 改动原因：透传 Magpie TOCTOU 测试接缝（T01b）；影响范围：imports/service.ts
     };
 
     const selectedReaders = this.readers.filter(
-      (r) => (!sourceFilter || sourceFilter.has(r.sourceId)) && (!kindFilter || kindFilter.has(r.kind)),
+      (r) =>
+        (!sourceFilter || sourceFilter.has(r.sourceId)) &&
+        (!kindFilter ||
+          kindFilter.has(r.kind) ||
+          (r.sourceId === "magpie" && r.kind === "provider" && kindFilter.has("routing_group"))), // 改动原因：Magpie Provider 读取器同时产出 routing_group（T01b）；影响范围：imports/service.ts
     );
 
     const results = await Promise.all(
       selectedReaders.map(async (reader) => {
         try {
-          const readResult = await reader.read(readerCtx);
-          return { reader, readResult };
+          const rawResult = await reader.read(readerCtx);
+          const filteredCandidates = kindFilter
+            ? rawResult.candidates.filter((c) => kindFilter.has(c.kind))
+            : rawResult.candidates;
+          return { reader, readResult: { ...rawResult, candidates: filteredCandidates } };
         } catch {
           return {
             reader,
@@ -200,7 +271,8 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
 
   private evaluateCandidates(allCandidates: readonly ImportCandidate[]): Map<string, EvaluatedImportCandidate> { // 结合既有持久化配置与跨源/同源批内条目评估五态
     const existingMcp = this.resolveExistingMcpHashes();
-    const existingProviders = this.resolveExistingProviderHashes(); // Provider 使用独立的协议与标签键空间
+    const providersSection = getProvidersStore(this.ctx)?.getHotSection() ?? { accounts: [], groups: [] };
+    const existingProviders = this.resolveExistingProviderHashes(providersSection.accounts); // Provider 使用独立的协议与标签键空间
     const evaluated = new Map<string, EvaluatedImportCandidate>();
 
     // 第一轮：判定 unsupported 与与既有持久化配置（ConfigStore）的 existing / conflict
@@ -231,6 +303,19 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
               detailNote: "与现有服务同名但配置不同，默认跳过", // 不回显现有记录的原始字段
             });
           }
+          continue;
+        }
+      } else if (c.kind === "routing_group") { // 改动原因：校验既有路由组名称或模型别名是否已存在或冲突（T01b）；影响范围：imports/service.ts
+        const hit = providersSection.groups.find(
+          (g) => g.name === c.groupName || g.modelAlias === c.modelAlias,
+        );
+        if (hit) {
+          const same = this.isEquivalentRoutingGroup(hit, c, providersSection.accounts);
+          evaluated.set(c.itemId, {
+            candidate: c,
+            status: same ? "existing" : "conflict",
+            detailNote: same ? "与现有路由组一致，默认跳过" : "与现有路由组同名或别名冲突，默认跳过",
+          });
           continue;
         }
       } else { // Provider 判重不与 MCP 同名记录交叉
@@ -286,7 +371,13 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           evaluated.set(c.itemId, {
             candidate: c,
             status: "new",
-            detailNote: c.sourceDisabled ? "源工具已禁用，导入后保持禁用态" : c.kind === "mcp" ? "新导入后默认保存为禁用态" : "可导入到 Providers", // 有凭据的 Provider 继承来源状态
+            detailNote: c.sourceDisabled
+              ? "源工具已禁用，导入后保持禁用态"
+              : c.kind === "mcp"
+                ? "新导入后默认保存为禁用态"
+                : c.kind === "routing_group"
+                  ? "可导入为路由组" // 改动原因：路由组新建预览提示（T01b）；影响范围：imports/service.ts
+                  : "可导入到 Providers", // 有凭据的 Provider 继承来源状态
           });
         }
       }
@@ -310,7 +401,10 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
   private getValidSession(token: string): PreviewSession | "not_found" | "expired" { // 检索并校验 5 分钟 TTL，命中则刷新 LRU 序位
     const session = this.sessions.get(token);
     if (!session) return "not_found";
-    if (this.ctx.clock.monotonicNow() - session.createdAtMs > PREVIEW_TTL_MS) {
+    if (
+      this.ctx.clock.now() > session.expiresAtMs || // 改动原因：结合业务时钟与单调时钟判定 5 分钟过期，兼容 FrozenClock 推进测试（T01b）；影响范围：imports/service.ts
+      this.ctx.clock.monotonicNow() - session.createdAtMs > PREVIEW_TTL_MS
+    ) {
       this.sessions.delete(token);
       return "expired";
     }
@@ -362,6 +456,13 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           sourceDisabled: candidate.sourceDisabled,
           // 改动原因：向导安全回显规范化的逐模型元数据摘要（不兼容条目不输出）；影响范围：imports/service.ts
           ...(previewMetadata.length > 0 ? { modelMetadata: previewMetadata } : {}),
+          ...(candidate.kind === "routing_group" ? { dependencyIds: [...candidate.dependencyIds] } : {}), // 改动原因：输出路由组依赖候选 ID 列表（T01b）；影响范围：imports/service.ts
+          ...(candidate.kind === "provider"
+            ? { secretStatus: candidate.secretStatus ?? (candidate.hasSecrets ? "present" : "missing") }
+            : {}), // 改动原因：输出零明文凭据存在性指示（替代 maskedSecret）（T01b）；影响范围：imports/service.ts
+          ...((candidate.kind === "provider" || candidate.kind === "routing_group") && candidate.skipCode
+            ? { skipCode: candidate.skipCode }
+            : {}), // 改动原因：输出结构化预览跳过原因码（T01b）；影响范围：imports/service.ts
         });
 
         sessionItems.set(candidate.itemId, {
@@ -382,6 +483,7 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           displayName: reader.displayName,
           status: readResult.status,
           fileDisplayHint: reader.fileDisplayHint,
+          ...(readResult.errorCode ? { errorCode: readResult.errorCode } : {}), // 改动原因：保留来源级结构化路径拒绝码（T01b）；影响范围：imports/service.ts
           ...(readResult.errorMessage ? { errorMessage: readResult.errorMessage } : {}),
           items: previewItems,
         });
@@ -394,10 +496,12 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
               ? "error"
               : "missing";
         const mergedError = existingGroup.errorMessage ?? readResult.errorMessage;
+        const mergedErrorCode = existingGroup.errorCode ?? readResult.errorCode; // 改动原因：同源多读取器合并保留 INVALID_SOURCE_PATH（T01b）；影响范围：imports/service.ts
         sourceMap.set(reader.sourceId, {
           ...existingGroup,
           fileDisplayHint: [...new Set([existingGroup.fileDisplayHint, reader.fileDisplayHint])].filter(Boolean).join(" / "), // 同源两类文件均可识别
           status: mergedStatus,
+          ...(mergedErrorCode ? { errorCode: mergedErrorCode } : {}),
           ...(mergedError ? { errorMessage: mergedError } : {}),
           items: [...existingGroup.items, ...previewItems],
         });
@@ -408,12 +512,17 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
     const nowWallMs = this.ctx.clock.now();
     const expiresAt = new Date(nowWallMs + PREVIEW_TTL_MS).toISOString();
     const sources = [...sourceMap.values()];
+    const magpieFilesDigest = scanned.find(
+      (s) => s.reader.sourceId === "magpie" && s.reader.kind === "provider",
+    )?.readResult.magpieFilesDigest; // 改动原因：在预览会话保存 Magpie 三文件整源摘要（T01b）；影响范围：imports/service.ts
 
     this.putSession({
       token,
       createdAtMs: this.ctx.clock.monotonicNow(),
+      expiresAtMs: nowWallMs + PREVIEW_TTL_MS, // 改动原因：记录与 expiresAt 对齐的毫秒过期边界（T01b）；影响范围：imports/service.ts
       items: sessionItems,
       sourceOrder: sources.map((s) => ({ sourceId: s.sourceId, displayName: s.displayName })),
+      ...(magpieFilesDigest ? { magpieFilesDigest } : {}),
     });
 
     return {
@@ -442,14 +551,51 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
         return { ok: false, code: "INVALID_SELECTION", message: "未勾选任何可导入项。" };
       }
 
-      for (const id of uniqueIds) {
-        if (!session.items.has(id)) {
-          return { ok: false, code: "INVALID_SELECTION", message: "所选条目不属于当前预览会话，请重新扫描。" };
-        }
+      const invalidItemIds = uniqueIds.filter((id) => !session.items.has(id)); // 改动原因：入参存在未知或篡改 itemId 时在任何写盘前整批拦截（T01b）；影响范围：imports/service.ts
+      if (invalidItemIds.length > 0) {
+        return {
+          ok: false,
+          code: "UNKNOWN_ITEM_ID",
+          invalidItemIds,
+          message: "所选条目中存在未知或已失效的 itemId，请重新扫描。",
+        };
       }
 
       // 仅重读当前活跃来源以核对选中项是否漂移（未选项变更不阻塞选中项）
       const scanned = await this.scanActiveSources();
+      const selectedMagpieProviderOrGroup = uniqueIds.some((id) => {
+        const entry = session.items.get(id);
+        return entry?.sourceId === "magpie" && entry.kind !== "mcp";
+      });
+      if (selectedMagpieProviderOrGroup) { // 改动原因：Magpie Provider/路由组提交前校验路径安全与三文件整源漂移（T01b）；影响范围：imports/service.ts
+        const magpieScan = scanned.find((s) => s.reader.sourceId === "magpie" && s.reader.kind === "provider");
+        if (magpieScan?.readResult.status === "error") {
+          if (magpieScan.readResult.errorCode === "INVALID_SOURCE_PATH") {
+            return {
+              ok: false,
+              code: "INVALID_SOURCE_PATH",
+              message: magpieScan.readResult.errorMessage ?? "INVALID_SOURCE_PATH: Magpie 源路径校验失败",
+            };
+          }
+          if (session.magpieFilesDigest) {
+            return {
+              ok: false,
+              code: "SOURCE_DRIFT",
+              message: "Magpie 配置文件在预览后不可读取或发生漂移，请重新扫描。",
+            };
+          }
+        }
+        if (
+          session.magpieFilesDigest !== undefined &&
+          magpieScan?.readResult.magpieFilesDigest !== session.magpieFilesDigest
+        ) {
+          return {
+            ok: false,
+            code: "SOURCE_DRIFT",
+            message: "Magpie 配置文件在预览后发生变化，请重新扫描后再试。",
+          };
+        }
+      }
       const freshCandidatesById = new Map<string, ImportCandidate>();
       for (const s of scanned) {
         for (const c of s.readResult.candidates) {
@@ -459,7 +605,8 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
 
       const existingMcp = this.resolveExistingMcpHashes();
       const providerStore = getProvidersStore(this.ctx); // 跨类提交仍使用标准 ProvidersStore
-      const existingProviders = this.resolveExistingProviderHashes(); // 在提交锁内重验 Provider 目标状态
+      const existingProvidersSection = providerStore?.getHotSection() ?? { accounts: [], groups: [] };
+      const existingProviders = this.resolveExistingProviderHashes(existingProvidersSection.accounts); // 在提交锁内重验 Provider 目标状态
       const batchSeenKeys = new Map<string, string>(); // 记录本批次内已计划写入的规范键 -> 语义摘要
       const results: Array<{
         itemId: string;
@@ -467,6 +614,7 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
         kind: ImportItemKind;
         safeName: string;
         outcome: ImportApplyOutcome;
+        code?: ImportApplyItemCode;
         message?: string;
       }> = [];
 
@@ -480,8 +628,22 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
       }
       const plannedWrites: PlannedMcpWrite[] = [];
       const plannedProviders: Array<{ entry: StoredPreviewEntry; candidate: ParsedProviderImportCandidate; account: StoredUpstreamAccount }> = []; // 暂存可写入的 API Key 账号
-      const recordOutcome = (entry: StoredPreviewEntry, outcome: ImportApplyOutcome, message: string) => { // 复用当前预览的脱敏结果信息
-        results.push({ itemId: entry.itemId, sourceId: entry.sourceId, kind: entry.kind, safeName: entry.safeName, outcome, message }); // 不回传账号配置或密钥
+      const plannedGroups: Array<{ entry: StoredPreviewEntry; candidate: ParsedRoutingGroupImportCandidate }> = []; // 改动原因：暂存待依赖校验的路由组候选（T01b）；影响范围：imports/service.ts
+      const recordOutcome = (
+        entry: StoredPreviewEntry,
+        outcome: ImportApplyOutcome,
+        message: string,
+        code?: ImportApplyItemCode,
+      ) => { // 复用当前预览的脱敏结果信息（含可选结构化结果码）
+        results.push({
+          itemId: entry.itemId,
+          sourceId: entry.sourceId,
+          kind: entry.kind,
+          safeName: entry.safeName,
+          outcome,
+          ...(code ? { code } : {}),
+          message,
+        }); // 不回传账号配置或密钥
       }; // 每个所选条目只报告一个结果
 
       for (const itemId of uniqueIds) {
@@ -494,6 +656,7 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
             kind: previewEntry.kind,
             safeName: previewEntry.safeName,
             outcome: "conflict",
+            code: "CONFLICT_SKIPPED", // 改动原因：标注结构化冲突跳过码（T01b）；影响范围：imports/service.ts
             message: "存在同名异构冲突，默认跳过保留原配置",
           });
           continue;
@@ -529,8 +692,18 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
             kind: previewEntry.kind,
             safeName: previewEntry.safeName,
             outcome: "stale",
+            code: "SOURCE_DRIFT", // 改动原因：单项源配置漂移附加结构化 SOURCE_DRIFT 码（T01b）；影响范围：imports/service.ts
             message: "源配置在预览后已发生变更或被移除，请重新扫描后再试",
           });
+          continue;
+        }
+
+        if (fresh.kind === "routing_group") { // 改动原因：收集路由组待依赖解析与原子提交（T01b）；影响范围：imports/service.ts
+          if (!providerStore || fresh.unsupportedReason) {
+            recordOutcome(previewEntry, "unsupported", fresh.unsupportedReason ?? "路由组配置无法写入");
+            continue;
+          }
+          plannedGroups.push({ entry: previewEntry, candidate: fresh });
           continue;
         }
 
@@ -551,10 +724,18 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           const hash = existingProviders.get(fresh.normalizedKey) ?? batchSeenKeys.get(batchKey); // 提交锁内与当批计划同时去重
           if (hash !== undefined) { // 已有配置不可覆盖
             const same = hash === fresh.canonicalHash; // 同键同内容幂等返回
-            recordOutcome(previewEntry, same ? "existing" : "conflict", same ? "已存在相同账号" : "已存在同名异构账号"); // 安全返回写入结果
+            recordOutcome(
+              previewEntry,
+              same ? "existing" : "conflict",
+              same ? "已存在相同账号" : "已存在同名异构账号",
+              same ? undefined : "CONFLICT_SKIPPED",
+            ); // 安全返回写入结果
             continue; // 保留原账号
           }
-          const accountId = `acct_${crypto.randomBytes(16).toString("hex")}`; // 私有账号 ID 在落盘前对其他写入不可见
+          const deterministicId = deriveDeterministicImportAccountId(fresh.itemId); // 改动原因：对同一稳定候选使用确定性 accountId，便于失败补偿重试收敛（T01b）；影响范围：imports/service.ts
+          const accountId = providerStore.getAccountSnapshot(deterministicId)
+            ? `acct_${crypto.randomBytes(16).toString("hex")}`
+            : deterministicId;
           const disabled = fresh.sourceDisabled || fresh.needsCredentials; // 保留 off 并拦截未配 Key 的账号
           const modelMetadata = normalizeProviderModelMetadata(fresh.models, fresh.modelMetadata); // 仅在有实际字段时写入账号，保持空与省略等价
           plannedProviders.push({ entry: previewEntry, candidate: fresh, account: { // 只将非敏感账号内容写入 ConfigStore
@@ -637,11 +818,13 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
 
       // 将计划写入项的敏感 env/headers 隔离写入 0600 SecretsVault，并追踪本次新建 SecretRef 以便失败回滚
       const mcpRefs: string[] = []; // 记录本轮 MCP 独占凭据，供配置失败回收
-      const providerRefs: string[] = []; // Provider 继续用新账号的独占引用
+      const providerRefs: Array<{ accountId: string; secretRef: string }> = []; // 改动原因：同步记录 accountId 与 secretRef 便于构造分支 B 精确补偿告警（T01b）；影响范围：imports/service.ts
       const mcpWrites: PlannedMcpWrite[] = []; // 仅包含成功准备好凭据的条目
       const insertedMcp: PlannedMcpWrite[] = []; // 以实际原子写入为准报告成功
       const providerWrites: typeof plannedProviders = []; // 仅接纳凭据落盘成功或无需静态 Key 的账号
+      const groupWrites: Array<{ entry: StoredPreviewEntry; candidate: ParsedRoutingGroupImportCandidate; group: StoredRoutingGroup }> = []; // 改动原因：存放通过依赖检查待原子提交的路由组（T01b）；影响范围：imports/service.ts
       const insertedProviders: typeof plannedProviders = []; // 记录实际进入 ConfigStore 的条目
+      const insertedGroups: typeof groupWrites = []; // 改动原因：记录实际提交成功的路由组条目（T01b）；影响范围：imports/service.ts
       const skippedProviderRefs: string[] = []; // 记录在配置队列中被并发同名写入淘汰的引用
       try {
         for (const plan of plannedWrites) { // 单条 Vault 失败时只跳过当前条目
@@ -670,7 +853,7 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
             mcpRefs.push(...ownRefs); // 批次写盘失败时统一处理
           } catch {
             await deleteUnreferencedMcpSecrets(this.ctx.config, this.ctx.secrets, ownRefs); // 仅删除配置未引用的本项密钥
-            recordOutcome(plan.entry, "failed", "保存 MCP 凭据失败，请重试"); // 禁止回传 Vault 异常内容
+            recordOutcome(plan.entry, "failed", "保存 MCP 凭据失败，请重试", "VAULT_WRITE_FAILED"); // 禁止回传 Vault 异常内容
           }
         }
 
@@ -679,15 +862,102 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           if (apiKey) { // 待补凭据只保存空引用
             const ref = plan.account.secretRef; // 新 ID 对应独占引用
             try { // 捕获单条 Vault 写入失败
-              providerRefs.push(ref); // ConfigStore 整批失败时回收本批新增引用
               await this.ctx.secrets.set(ref, "api_key", apiKey); // 使用现有 Vault 安全落盘
-            } catch { // 单条失败不影响其他安全可执行项
+              providerRefs.push({ accountId: plan.account.accountId, secretRef: ref }); // 仅实际写盘成功后登记回滚清单
+            } catch { // 单条失败不影响其他安全可执行项，且级联至依赖该账号的路由组
               await this.ctx.secrets.delete(ref).catch(() => undefined); // 清理可能部分写入的孤立引用
-              recordOutcome(plan.entry, "failed", "保存 API Key 失败，请重试"); // 无异常原文泄露
+              recordOutcome(plan.entry, "failed", "保存 API Key 失败，请重试", "VAULT_WRITE_FAILED"); // 改动原因：记录 VAULT_WRITE_FAILED 触发依赖路由组级联（T01b）；影响范围：imports/service.ts
               continue; // 失败账号不进入 ConfigStore
             }
           }
           providerWrites.push(plan); // 只有安全可写条目参与配置提交
+        }
+
+        // 在 Vault 落盘后校验选定路由组成员依赖完整性（缺既有可用或同批有效账号标 DEPENDENCY_MISSING）
+        const latestSection = providerStore ? providerStore.getHotSection() : { accounts: [], groups: [] };
+        const batchSeenGroupKeys = new Map<string, string>();
+        for (const gPlan of plannedGroups) {
+          if (!providerStore) {
+            recordOutcome(gPlan.entry, "failed", "Providers 模块未就绪，无法导入路由组", "CONFIG_WRITE_FAILED");
+            continue;
+          }
+          const existingGroupHit = latestSection.groups.find(
+            (g) => g.name === gPlan.candidate.groupName || g.modelAlias === gPlan.candidate.modelAlias,
+          );
+          if (existingGroupHit) {
+            const same = this.isEquivalentRoutingGroup(existingGroupHit, gPlan.candidate, latestSection.accounts);
+            recordOutcome(
+              gPlan.entry,
+              same ? "existing" : "conflict",
+              same ? "已存在相同路由组" : "已存在同名或同别名路由组",
+              same ? undefined : "CONFLICT_SKIPPED",
+            );
+            continue;
+          }
+          const batchGroupHit = batchSeenGroupKeys.get(gPlan.candidate.normalizedKey);
+          if (batchGroupHit !== undefined) {
+            const same = batchGroupHit === gPlan.candidate.canonicalHash;
+            recordOutcome(
+              gPlan.entry,
+              same ? "existing" : "conflict",
+              same ? "同批内已选中一致路由组" : "同批内存在同名或同别名冲突路由组",
+              same ? undefined : "CONFLICT_SKIPPED",
+            );
+            continue;
+          }
+
+          const resolvedMembers: Array<{ accountId: string; upstreamModel: string }> = [];
+          let missingDep = false;
+          for (const member of gPlan.candidate.members) {
+            const batchMatches = providerWrites.filter(
+              (p) =>
+                member.targetDependencyIds.includes(p.candidate.itemId) &&
+                !p.account.disabled &&
+                !p.candidate.needsCredentials,
+            );
+            if (batchMatches.length > 0) {
+              for (const bm of batchMatches) {
+                resolvedMembers.push({ accountId: bm.account.accountId, upstreamModel: member.upstreamModel });
+              }
+              continue;
+            }
+            const existingMatches = latestSection.accounts.filter(
+              (acct) =>
+                (member.targetDependencyIds.some(
+                  (depId) => deriveDeterministicImportAccountId(depId) === acct.accountId,
+                ) ||
+                  member.targetNormalizedKeys.includes(normalizeProviderKey(acct.protocol, acct.label))) &&
+                this.accountHasUsableCredential(acct),
+            );
+            if (existingMatches.length === 0) {
+              missingDep = true;
+              break;
+            }
+            resolvedMembers.push({ accountId: existingMatches[0]!.accountId, upstreamModel: member.upstreamModel });
+          }
+
+          if (missingDep || resolvedMembers.length === 0) {
+            recordOutcome(
+              gPlan.entry,
+              "failed",
+              "路由组缺少可用成员账号，请先勾选依赖账号或补充凭据",
+              "DEPENDENCY_MISSING",
+            );
+            continue;
+          }
+
+          batchSeenGroupKeys.set(gPlan.candidate.normalizedKey, gPlan.candidate.canonicalHash);
+          groupWrites.push({
+            entry: gPlan.entry,
+            candidate: gPlan.candidate,
+            group: {
+              groupId: deriveDeterministicImportGroupId(gPlan.candidate.itemId),
+              name: gPlan.candidate.groupName,
+              modelAlias: gPlan.candidate.modelAlias,
+              disabled: gPlan.candidate.disabled,
+              members: resolvedMembers,
+            },
+          });
         }
         const updateMcpSection = (prevRaw: unknown) => { // 沿用 QI-01 的规范化与修订号逻辑
           const next = normalizeMcpStoredConfig(prevRaw);
@@ -697,7 +967,7 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           for (const plan of mcpWrites) { // 只追加本次成功准备的条目
             const { candidate } = plan;
             if (serverIdxById.has(candidate.serverId)) { // 最终提交边界也禁止覆盖
-              recordOutcome(plan.entry, "conflict", "已存在同名服务，已跳过"); // 后续回收此项未持久化引用
+              recordOutcome(plan.entry, "conflict", "已存在同名服务，已跳过", "CONFLICT_SKIPPED"); // 后续回收此项未持久化引用
               continue; // 不改变原记录和端点策略
             }
             const nextRev = allocateNextServerRevision(next, candidate.serverId);
@@ -733,14 +1003,19 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
 
           return next;
         }; // 同一函数用于纯 MCP 与混合原子提交
-        if (providerStore && providerWrites.length > 0) { // 交给标准 Provider 管理写入口
+        if (providerStore && (providerWrites.length > 0 || groupWrites.length > 0)) { // 改动原因：在单次 store.mutate 中原子写入账号与路由组（T01b）；影响范围：imports/service.ts
           await providerStore.mutate((section) => { // 写队列内与手动管理操作共用最新配置
             const lockedHashes = this.resolveExistingProviderHashes(section.accounts); // 防止扫描后同名账号被并发创建
             for (const plan of providerWrites) { // 仅追加，不替换任何已有账号
               const hit = lockedHashes.get(plan.candidate.normalizedKey); // 在持久化边界最后重验
               if (hit !== undefined) { // 源配置可能已被另一管理操作保存
                 const same = hit === plan.candidate.canonicalHash; // 同内容为幂等写入
-                recordOutcome(plan.entry, same ? "existing" : "conflict", same ? "已存在相同账号" : "已存在同名异构账号"); // 反馈真实状态
+                recordOutcome(
+                  plan.entry,
+                  same ? "existing" : "conflict",
+                  same ? "已存在相同账号" : "已存在同名异构账号",
+                  same ? undefined : "CONFLICT_SKIPPED",
+                ); // 反馈真实状态
                 if (plan.candidate.apiKey) skippedProviderRefs.push(plan.account.secretRef); // 提交完成后清理无主 Key
               } else { // 仍然没有同名账号
                 section.accounts.push(plan.account); // 所有新账号在同一原子提交中可见
@@ -748,20 +1023,48 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
                 insertedProviders.push(plan); // 仅提交后才生成成功状态
               }
             }
-            return section; // 现有路由组随配置保留
+            const lockedAccountIds = new Set(section.accounts.map((a) => a.accountId));
+            for (const gPlan of groupWrites) { // 锁内再次核验路由组唯一性与成员存在性
+              const existingHit = section.groups.find(
+                (g) => g.name === gPlan.group.name || g.modelAlias === gPlan.group.modelAlias,
+              );
+              if (existingHit) {
+                const same = this.isEquivalentRoutingGroup(existingHit, gPlan.candidate, section.accounts);
+                recordOutcome(
+                  gPlan.entry,
+                  same ? "existing" : "conflict",
+                  same ? "已存在相同路由组" : "已存在同名或同别名路由组",
+                  same ? undefined : "CONFLICT_SKIPPED",
+                );
+                continue;
+              }
+              if (gPlan.group.members.some((m) => !lockedAccountIds.has(m.accountId))) {
+                recordOutcome(gPlan.entry, "failed", "路由组成员账号不存在或已被删除", "DEPENDENCY_MISSING");
+                continue;
+              }
+              section.groups.push(gPlan.group);
+              insertedGroups.push(gPlan);
+            }
+            return section; // 同次原子写入账号与路由组
           }, mcpWrites.length ? { section: "mcp", mutate: updateMcpSection } : undefined); // 混选共用同一原子配置文档
         } else if (mcpWrites.length > 0) { // 仅 MCP 时走原写入入口
           await this.ctx.config.update<unknown>("mcp", updateMcpSection); // 保持纯 MCP 行为
         }
-      } catch { // 落盘异常可能包含源值，只回传固定结果
+      } catch { // 落盘异常可能包含源值，执行双分支补偿并回传确定性告警
         // 落盘失败时立即清理本次新增的孤立 SecretRef，避免凭据库残留无主密钥
         await deleteUnreferencedMcpSecrets(this.ctx.config, this.ctx.secrets, mcpRefs); // 检查实际配置后回收 MCP 引用
-        for (const orphanRef of providerRefs) { // 保持原有 Provider 独占引用回收
-          await this.ctx.secrets.delete(orphanRef).catch(() => undefined);
+        const rollbackWarnings: string[] = [];
+        for (const orphanRef of providerRefs) { // 改动原因：分分支 A（清空返回 []）与分支 B（记录 vault_cleanup_failed:provider:<accountId>）（T01b）；影响范围：imports/service.ts
+          try {
+            await this.ctx.secrets.delete(orphanRef.secretRef);
+          } catch {
+            rollbackWarnings.push(`vault_cleanup_failed:provider:${orphanRef.accountId}`);
+          }
         }
         return {
           ok: false,
           code: "APPLY_WRITE_FAILED",
+          rollbackWarnings,
           message: "导入配置落盘失败，请重试", // 不回传文件系统异常或源值
         };
       }
@@ -772,8 +1075,26 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
       for (const ref of skippedProviderRefs) { // 并发判重后留下的本轮独占引用及时回收
         await this.ctx.secrets.delete(ref).catch(() => undefined); // 不影响已落盘的其他条目
       }
+      // 清理前次补偿失败（分支 B）遗留且本次未选中的确定性导入孤立凭据键，确保 secrets.json 与 config.json 1:1 一致
+      const committedSection = providerStore ? providerStore.getHotSection() : { accounts: [], groups: [] };
+      const liveProviderRefs = new Set<string>();
+      for (const acct of committedSection.accounts) {
+        liveProviderRefs.add(acct.secretRef);
+        if (acct.refreshSecretRef) liveProviderRefs.add(acct.refreshSecretRef);
+        for (const pendingRef of acct.pendingRetireSecretRefs ?? []) {
+          liveProviderRefs.add(pendingRef);
+        }
+      }
+      for (const ref of this.ctx.secrets.listRefs()) {
+        if (/^provider:acct_imp_[0-9a-f]+:/.test(ref) && !liveProviderRefs.has(ref)) {
+          await this.ctx.secrets.delete(ref).catch(() => undefined);
+        }
+      }
       for (const plan of insertedProviders) { // 此时 ConfigStore 与热缓存已经更新
         recordOutcome(plan.entry, "imported", plan.candidate.needsCredentials ? "已导入为禁用态，待补全 API Key" : plan.account.disabled ? "已导入为禁用态" : "已导入到 Providers"); // 呈现实际账号状态
+      }
+      for (const gPlan of insertedGroups) { // 改动原因：报告实际落盘的路由组导入结果（T01b）；影响范围：imports/service.ts
+        recordOutcome(gPlan.entry, "imported", "已导入路由组");
       }
       const importedServerIds: string[] = [];
       for (const plan of insertedMcp) { // 只报告确实写入配置的条目

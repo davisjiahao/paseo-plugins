@@ -1,11 +1,12 @@
 import crypto from "node:crypto"; // 生成内部指纹与稳定条目标识
+import { constants as fsConstants, type BigIntStats } from "node:fs"; // 改动原因：引入 O_RDONLY/O_NOFOLLOW 常量与 BigIntStats 类型以实现无 TOCTOU 句柄绑定校验（T01b）；影响范围：provider-readers.ts
 import fs from "node:fs/promises"; // 只读源配置并管理私有 SQLite 副本
 import os from "node:os"; // 使用系统临时根存放受限副本
 import path from "node:path"; // 拼接固定的来源路径
 import { parse as parseToml } from "smol-toml"; // 复用 Codex TOML 解析器
 import { isMagpieUrl, isPccLocalUrl } from "../../../shared/magpie-detect"; // 拒绝上游指回本机网关
 import type { ProviderCredentialMode, ProviderPathMode } from "../../../shared/provider-presets"; // 引入路径与鉴权模式类型
-import type { ProviderModelMetadata } from "../../../shared/rpc"; // 引入逐模型元数据契约类型
+import type { ImportPreviewSkipCode, ProviderModelMetadata } from "../../../shared/rpc"; // 改动原因：引入结构化预览跳过原因枚举（T01b）；影响范围：provider-readers.ts
 import { isEnvPlaceholderValue } from "../../core/redactor"; // 环境引用留给用户重新配置
 import {
   containsCredentialValue,
@@ -16,7 +17,15 @@ import {
 import { resolveEffectiveCredentialMode, resolveEffectivePathMode } from "../providers/helpers/upstream-request"; // 复用有效路径与鉴权模式默认值解析
 import type { ProviderProtocol } from "../providers/types"; // 限定现有网关四协议
 import { parseJsonObjectStrict, readTextFileSafe } from "./mcp-readers"; // 两类读取复用 JSONC 与只读三态逻辑
-import type { ImportReaderContext, ParsedProviderImportCandidate, SourceReader } from "./types"; // 复用统一导入契约
+import type {
+  ImportCandidate,
+  ImportReaderContext,
+  MagpiePathCheckHookContext,
+  ParsedProviderImportCandidate,
+  ParsedRoutingGroupImportCandidate,
+  ParsedRoutingGroupMemberCandidate,
+  SourceReader,
+} from "./types"; // 改动原因：引入路由组候选与 Magpie TOCTOU 测试接缝上下文类型（T01b）；影响范围：provider-readers.ts
 
 type ConfigRecord = Record<string, unknown>; // 外部配置字段须先收窄
 type ProviderFields = { // 保留解析后的映射字段供统一安全校验
@@ -28,6 +37,9 @@ type ProviderFields = { // 保留解析后的映射字段供统一安全校验
   models?: string[]; // 只采集显式模型
   modelMetadata?: ProviderModelMetadata[]; // 只采集来源明确提供的逐模型元数据
   sourceDisabled?: boolean; // 保留来源禁用态
+  skipCode?: ImportPreviewSkipCode; // 改动原因：结构化跳过码（T01b）；影响范围：provider-readers.ts
+  explicitItemId?: string; // 改动原因：允许 zcode 等使用确定性可读 itemId（T01b）；影响范围：provider-readers.ts
+  extraRedactSecrets?: readonly (string | undefined)[]; // 改动原因：覆盖 OAuth token 等非静态密钥以防在名称中泄露（T01b）；影响范围：provider-readers.ts
   unsupportedReason?: string; // 报告固定文案
   revision?: unknown; // 纳入非静态鉴权字段或坏行内容以检查漂移
 }; // 保持解析字段仅供服务端使用
@@ -153,7 +165,8 @@ function candidate(ctx: ImportReaderContext, sourceId: SourceReader["sourceId"],
   const rawKey = str(fields.apiKey); // 仅接受固定文本凭据
   const isManagedPlaceholder = /^(?:oauth(?::|$)|CC_SWITCH_PROXY_MANAGED$|MAGPIE_PROXY_MANAGED$)/i.test(rawKey ?? ""); // 显式托管占位不能作为 Key 导入
   const apiKey = rawKey && !isManagedPlaceholder && !/\s/.test(rawKey) && !isEnvPlaceholderValue(rawKey) && !/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(rawKey) ? rawKey : undefined; // 环境引用不解析，鉴权头全值不作为 Key
-  const redact = (value: string) => redactCredentialText(value, ctx.redactor, [rawKey]); // 改动原因：预览标签与端点校验需覆盖短 Key Base64 与大小写 URL 编码变体；影响范围：provider-readers.ts
+  const allRedactSecrets = [rawKey, ...(fields.extraRedactSecrets ?? [])]; // 改动原因：同步覆盖 OAuth token 等非静态凭据变体（T01b）；影响范围：provider-readers.ts
+  const redact = (value: string) => redactCredentialText(value, ctx.redactor, allRedactSecrets); // 改动原因：预览标签与端点校验需覆盖短 Key Base64 与大小写 URL 编码变体；影响范围：provider-readers.ts
   const label = redact(str(rawLabel) ?? id) || "****"; // 同一安全标签用于展示与判重（保底非空）
   const protocol = fields.protocol ?? "unknown"; // 明确显示无法映射的记录
   const normalizedKey = normalizeProviderKey(protocol, label); // 与 Providers 配置统一判重
@@ -180,13 +193,13 @@ function candidate(ctx: ImportReaderContext, sourceId: SourceReader["sourceId"],
       unsupportedReason = "上游地址缺失或格式不合法"; // 返回可操作的固定说明
     }
   }
-  const itemId = `${sourceId}:provider:${hash(id)}`; // 项目原始标识不进入 RPC
+  const itemId = fields.explicitItemId ?? `${sourceId}:provider:${hash(id)}`; // 改动原因：支持稳定显式 itemId（如 magpie-login:zcode:<loginId>），其余保持哈希匿名化（T01b）；影响范围：provider-readers.ts
   const rawModelIds = fields.models ?? []; // 无显式模型时允许用户补录
   const rawModelMetadata = normalizeProviderModelMetadata(rawModelIds, fields.modelMetadata); // 统一归一化并丢弃空记录
   // 改动原因：用多编码凭据检测拦截模型 ID/显示名中的编码变体并始终隔离候选模型字段，防 preview 泄露；影响范围：imports/provider-readers.ts
   const hasPoisonedModels =
-    rawModelIds.some((model) => containsCredentialValue(model, ctx.redactor, [rawKey])) ||
-    rawModelMetadata.some((m) => m.displayName !== undefined && containsCredentialValue(m.displayName, ctx.redactor, [rawKey]));
+    rawModelIds.some((model) => containsCredentialValue(model, ctx.redactor, allRedactSecrets)) ||
+    rawModelMetadata.some((m) => m.displayName !== undefined && containsCredentialValue(m.displayName, ctx.redactor, allRedactSecrets));
   if (!unsupportedReason && hasPoisonedModels) {
     unsupportedReason = "模型 ID 包含凭据，无法安全导入"; // 模型字段也不能将 Key 保存到普通配置
   }
@@ -194,7 +207,7 @@ function candidate(ctx: ImportReaderContext, sourceId: SourceReader["sourceId"],
     models: rawModelIds,
     modelMetadata: rawModelMetadata,
     redactor: ctx.redactor,
-    secrets: [rawKey],
+    secrets: allRedactSecrets,
   });
   const modelIds = isolated.models;
   const modelMetadata = normalizeProviderModelMetadata(modelIds, isolated.modelMetadata);
@@ -213,8 +226,10 @@ function candidate(ctx: ImportReaderContext, sourceId: SourceReader["sourceId"],
     ...(fields.pathMode !== undefined ? { pathMode: fields.pathMode } : {}),
     ...(fields.credentialMode !== undefined ? { credentialMode: fields.credentialMode } : {}),
     baseUrl, apiKey, models: modelIds, modelMetadata, endpointHint, sourceDisabled, hasSecrets: Boolean(apiKey), // 保留安全写入所需数据
+    secretStatus: apiKey ? "present" : "missing", // 改动原因：安全标注凭据存在性（零明文、零掩码）（T01b）；影响范围：provider-readers.ts
+    ...(fields.skipCode ? { skipCode: fields.skipCode } : {}), // 改动原因：透传结构化跳过原因码（T01b）；影响范围：provider-readers.ts
     needsCredentials: !apiKey && !unsupportedReason, unsupportedReason, canonicalHash, // 缺静态 Key 时仅允许禁用导入
-    itemDigest: hash([itemId, label, canonicalHash, sourceDisabled, unsupportedReason, rawKey, rawUrl, fields.revision]), // 预览后必须重验原始鉴权与可导入状态
+    itemDigest: hash([itemId, label, canonicalHash, sourceDisabled, unsupportedReason, fields.skipCode, rawKey, rawUrl, fields.revision]), // 预览后必须重验原始鉴权与可导入状态
   }; // 明文 Key 只允许写 Vault
 }
 
@@ -369,45 +384,443 @@ export const paseoProviderReader = textReader("paseo", "Paseo", "config.json", (
   }) : []; // 配置未声明该列表
 }); // 不读取 Paseo 登录状态
 
-export const magpieProviderReader = textReader("magpie", "Magpie", "providers.json", (ctx) => [path.join(ctx.paths.magpieDir(), "providers.json")], (ctx, text) => { // 与 MCP library.json 独立读取
-  const providers = jsonObject(text).providers; // 只读取 Provider 配置，完全避开 logins.json
-  if (!Array.isArray(providers)) throw new Error("Magpie Provider 列表格式无效"); // 独立报告格式错误
-  return providers.flatMap((value, index) => { // 逐个处理 Provider 与独立 Key
-    const config = record(value); // 同一对象可声明多个协议端点
-    const id = str(config.id) ?? String(index); // 首选配置中的稳定 ID
-    const label = str(config.name) ?? id; // 展示名缺失时回退到标识
-    const modelIds = models(config.models); // 仅对已识别的实际模型 ID 绑定输入预算
-    const contexts = config.contexts && typeof config.contexts === "object" && !Array.isArray(config.contexts)
-      ? (config.contexts as ConfigRecord)
-      : undefined; // contexts 必须是键值映射
-    const wildcardBudget = contexts && Object.prototype.hasOwnProperty.call(contexts, "*") ? contexts["*"] : undefined;
-    const modelMetadata = contexts && modelIds.length > 0
-      ? normalizeProviderModelMetadata(
-          modelIds,
-          modelIds.map((modelId) => {
-            const explicitBudget = Object.prototype.hasOwnProperty.call(contexts, modelId) ? contexts[modelId] : undefined;
-            const budget = explicitBudget !== undefined && explicitBudget !== null ? explicitBudget : wildcardBudget;
-            return { id: modelId, maxInputTokens: budget }; // 只写入请求输入预算，contextWindow 保持缺省
-          }),
-        )
-      : [];
-    const keyList = Array.isArray(config.keys) && config.keys.length ? config.keys.map(record) : [{ id: "legacy", key: config.key, protocol: config.keyProtocol }]; // 兼容 v0.1.0 单 Key
-    return keyList.flatMap((key, keyIndex) => { // 单 Key 可能适用多个明确端点
-      const keyId = str(key.id) ?? String(keyIndex + 1); // 稳定区分并存的凭据
-      const mode = str(key.protocol); // 每个 Key 的协议限制单独生效
-      const sourceDisabled = mode === "off" || config.disabled === true; // 保留 off 与来源禁用状态
-      const scopedProtocol = protocolOf(mode); // 确认 Key 明确限定的线协议
-      const selectedLabel = keyList.length > 1 ? `${label} · ${str(key.name) ?? "Key"} [${keyId}]` : label; // 重名 Key 仍独立导入
-      const endpoints = Object.entries(PROTOCOLS).filter(([field, protocol]) => str(config[field]) && (!scopedProtocol || protocol === scopedProtocol)); // 只读取明确存在且与 Key 兼容的端点
-      const incompatibleAuth = (mode && mode !== "off" && mode !== "auto" && !scopedProtocol) || config.authType === "oauth" || key.authType === "oauth" || Object.keys(record(config.headers)).length; // 不解释未知鉴权或 OAuth 记录
-      if (!endpoints.length) return [candidate(ctx, "magpie", JSON.stringify([id, mode, keyId]), selectedLabel, { unsupportedReason: "未找到与凭据匹配的协议端点" })]; // 独立报告无法映射项
-      return endpoints.map(([field, protocol]) => candidate(ctx, "magpie", JSON.stringify([id, protocol, keyId]), selectedLabel, { // 条目 ID 含来源 Provider、协议和 Key 三个维度
-        protocol, baseUrl: config[field], apiKey: key.key, models: modelIds, modelMetadata, sourceDisabled, revision: mode, // 兼容旧 keyProtocol 与新版 protocol
-        unsupportedReason: incompatibleAuth || (protocol === "anthropic_messages" && config.authHeader === "bearer") ? UNSUPPORTED_AUTH : undefined, // Messages Bearer-only 不可按 x-api-key 迁移
-      })); // 每个适用端点生成独立候选
-    }); // 单条不兼容不影响同源其他条目
-  }); // 结果只通过预览白名单输出
-}); // 不读取 MCP 文件或授权文件
+type MagpieSafeFileResult =
+  | { readonly kind: "ok"; readonly text: string }
+  | { readonly kind: "missing" }
+  | { readonly kind: "error"; readonly errorCode: "INVALID_SOURCE_PATH"; readonly errorMessage: string };
+
+const TRUSTED_MAGPIE_ZCODE_URLS = new Set<string>([ // 改动原因：锁定 ZCode 唯一受信任的生产 HTTPS 端点白名单（严禁放入回环地址）（T01b）；影响范围：provider-readers.ts
+  "https://open.bigmodel.cn/api/anthropic/v1",
+  "https://api.z.ai/api/anthropic/v1",
+]);
+
+const MAGPIE_EFFORT_SUFFIX_PATTERN = /:(max|high|medium|low|minimal|xhigh|default|auto)$/i; // 改动原因：识别 Magpie 路由成员末尾推理档位后缀（T01b）；影响范围：provider-readers.ts
+
+async function readMagpieFileSafe( // 改动原因：实现 O_NOFOLLOW + fstat(dev,ino) 句柄绑定安全读盘，彻底消除 TOCTOU 与符号链接逃逸（T01b）；影响范围：provider-readers.ts
+  magpieDirRaw: string,
+  fileName: string,
+  onAfterMagpiePathCheck?: (ctx: MagpiePathCheckHookContext) => Promise<void> | void,
+): Promise<MagpieSafeFileResult> {
+  let root: string;
+  try {
+    root = await fs.realpath(magpieDirRaw); // 先解析并固定 Magpie 配置根目录真实物理路径
+    const rootStat = await fs.lstat(root);
+    if (!rootStat.isDirectory()) {
+      return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: Magpie 配置目录不是有效文件夹" };
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { kind: "missing" };
+    }
+    return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: Magpie 配置目录不可访问" };
+  }
+
+  const candidatePath = path.join(root, fileName);
+  let preLstat: BigIntStats;
+  try {
+    preLstat = await fs.lstat(candidatePath, { bigint: true }); // 获取预检阶段符号链接与 (dev, ino) 基线
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { kind: "missing" };
+    }
+    return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: Magpie 配置文件状态检查失败" };
+  }
+
+  if (preLstat.isSymbolicLink() || !preLstat.isFile()) {
+    return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: 拒绝读取符号链接或非常规 Magpie 配置文件" };
+  }
+
+  try {
+    const preReal = await fs.realpath(candidatePath);
+    const preParentReal = await fs.realpath(path.dirname(preReal));
+    if (preParentReal !== root || path.basename(preReal) !== fileName) {
+      return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: Magpie 配置文件路径超出受控目录" };
+    }
+  } catch {
+    return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: Magpie 配置文件路径解析失败" };
+  }
+
+  if (onAfterMagpiePathCheck) { // 仅测试注入的窗口接缝，验证句柄打开前的并发替换拦截
+    await onAfterMagpiePathCheck({ fileName, filePath: candidatePath });
+  }
+
+  let fh: fs.FileHandle | undefined;
+  try {
+    fh = await fs.open(candidatePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); // 禁止内核跟随符号链接打开文件
+    const fhStat = await fh.stat({ bigint: true });
+    if (!fhStat.isFile()) {
+      return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: 打开的 Magpie 句柄不是常规文件" };
+    }
+    const postParentReal = await fs.realpath(path.dirname(candidatePath));
+    const postReal = await fs.realpath(candidatePath);
+    const postLstat = await fs.lstat(postReal, { bigint: true });
+    if (
+      postParentReal !== root ||
+      postReal !== candidatePath ||
+      fhStat.dev !== preLstat.dev ||
+      fhStat.ino !== preLstat.ino ||
+      fhStat.dev !== postLstat.dev ||
+      fhStat.ino !== postLstat.ino
+    ) { // (dev, ino) 或父目录真实路径变化即判定校验窗口发生替换，绝不读取内容
+      return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: Magpie 配置文件在校验窗口发生替换" };
+    }
+    const text = await fh.readFile("utf8"); // 仅从同一个已验证的文件句柄读取，严禁二次按路径读盘
+    return { kind: "ok", text };
+  } catch {
+    return { kind: "error", errorCode: "INVALID_SOURCE_PATH", errorMessage: "INVALID_SOURCE_PATH: Magpie 配置文件受控打开失败" };
+  } finally {
+    await fh?.close().catch(() => undefined); // 异常或拦截路径均确保立即释放句柄
+  }
+}
+
+function resolveMagpieZcodeTarget( // 改动原因：解析并锁定 ZCode 受信 HTTPS 端点白名单与模型集合（T01b）；影响范围：provider-readers.ts
+  pluginZcode: ConfigRecord,
+  providersZcode: ConfigRecord | undefined,
+): { readonly ok: boolean; readonly baseUrl?: string; readonly models: string[] } {
+  const modelIds = [...new Set([...models(pluginZcode.models), ...models(providersZcode?.models)])];
+  const defaultUrl = (str(record(pluginZcode.options).baseURL) ?? str(pluginZcode.baseURL))?.replace(/\/+$/, "");
+  const modelMap = pluginZcode.models && typeof pluginZcode.models === "object" && !Array.isArray(pluginZcode.models)
+    ? (pluginZcode.models as ConfigRecord)
+    : undefined;
+
+  const effectiveUrls: string[] = [];
+  if (modelIds.length > 0) {
+    for (const modelId of modelIds) {
+      const m = record(modelMap?.[modelId]);
+      const overrideUrl = (str(record(m.options).baseURL) ?? str(m.baseURL))?.replace(/\/+$/, "");
+      const resolved = overrideUrl ?? defaultUrl;
+      if (!resolved || !TRUSTED_MAGPIE_ZCODE_URLS.has(resolved)) {
+        return { ok: false, models: modelIds };
+      }
+      effectiveUrls.push(resolved);
+    }
+  } else if (defaultUrl) {
+    if (!TRUSTED_MAGPIE_ZCODE_URLS.has(defaultUrl)) {
+      return { ok: false, models: modelIds };
+    }
+    effectiveUrls.push(defaultUrl);
+  }
+
+  const distinct = new Set(effectiveUrls);
+  if (distinct.size !== 1) {
+    return { ok: false, models: modelIds };
+  }
+  return { ok: true, baseUrl: [...distinct][0], models: modelIds };
+}
+
+function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugin:zcode"] 三态筛选、稳定排序与静态 Key 绑定（T01b）；影响范围：provider-readers.ts
+  ctx: ImportReaderContext,
+  loginsDoc: ConfigRecord,
+  pluginProvidersDoc: ConfigRecord,
+  providersZcode: ConfigRecord | undefined,
+): ParsedProviderImportCandidate[] {
+  const rawEntries = loginsDoc["plugin:zcode"];
+  if (!Array.isArray(rawEntries)) return [];
+
+  const target = resolveMagpieZcodeTarget(record(pluginProvidersDoc.zcode), providersZcode);
+  const sorted = [...rawEntries].sort((rawA, rawB) => { // 严格按 order 升序 + loginId 字典序确定稳定展示顺序
+    const a = record(rawA);
+    const b = record(rawB);
+    const orderA = typeof a.order === "number" && Number.isFinite(a.order) ? a.order : Number.MAX_SAFE_INTEGER;
+    const orderB = typeof b.order === "number" && Number.isFinite(b.order) ? b.order : Number.MAX_SAFE_INTEGER;
+    if (orderA !== orderB) return orderA - orderB;
+    return (str(a.loginId) ?? "").localeCompare(str(b.loginId) ?? "");
+  });
+
+  const seenLoginIds = new Set<string>();
+  let dupSeq = 0;
+
+  return sorted.map((rawEntry) => {
+    const rec = record(rawEntry);
+    const loginId = str(rec.loginId) ?? "";
+    const rawApiKey = str(rec.apiKey);
+    const rawAccessToken = str(rec.access_token) ?? str(rec.token);
+    const rawLabel = str(rec.name) ?? (loginId || "ZCode");
+
+    let explicitItemId = loginId ? `magpie-login:zcode:${loginId}` : `magpie-login:zcode:missing:${dupSeq + 1}`;
+    let skipCode: ImportPreviewSkipCode | undefined;
+    let unsupportedReason: string | undefined;
+
+    if (!loginId) {
+      dupSeq += 1;
+      skipCode = "NON_STATIC_CREDENTIAL";
+      unsupportedReason = "ZCode 登录记录缺少 loginId，已跳过";
+    } else if (seenLoginIds.has(loginId)) {
+      dupSeq += 1;
+      explicitItemId = `magpie-login:zcode:${loginId}:dup:${dupSeq}`;
+      skipCode = "DUPLICATE_LOGIN_ID";
+      unsupportedReason = "ZCode 登录记录存在重复 loginId，已拒绝冲突项";
+    } else {
+      seenLoginIds.add(loginId);
+    }
+
+    if (!skipCode && (rec.on !== true || rec.hidden === true || rec.disabled === true || rec.off === true)) {
+      skipCode = "SKIP_DISABLED_OR_UNENABLED";
+      unsupportedReason = "ZCode 凭据未启用（on !== true 或已隐藏/禁用）";
+    }
+
+    const isManagedPlaceholder = /^(?:oauth(?::|$)|CC_SWITCH_PROXY_MANAGED$|MAGPIE_PROXY_MANAGED$)/i.test(rawApiKey ?? "");
+    const isStaticKey =
+      Boolean(rawApiKey) &&
+      !isManagedPlaceholder &&
+      !/\s/.test(rawApiKey!) &&
+      !isEnvPlaceholderValue(rawApiKey!) &&
+      !/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(rawApiKey!);
+    const isOAuth = str(rec.authType)?.toLowerCase() === "oauth" || (Boolean(rawAccessToken) && !rawApiKey);
+
+    if (!skipCode && (isOAuth || !isStaticKey)) {
+      skipCode = "NON_STATIC_CREDENTIAL";
+      unsupportedReason = "ZCode 仅支持显式静态 API Key，不支持 OAuth 或环境变量占位符";
+    }
+
+    if (!skipCode && !target.ok) {
+      skipCode = "UNTRUSTED_TARGET";
+      unsupportedReason = "ZCode 目标地址不在受信任 HTTPS 白名单中";
+    }
+
+    if (skipCode) {
+      return candidate(ctx, "magpie", explicitItemId, rawLabel, {
+        explicitItemId,
+        skipCode,
+        unsupportedReason,
+        models: target.models,
+        extraRedactSecrets: [rawApiKey, rawAccessToken],
+        revision: { loginId, order: rec.order, on: rec.on, hidden: rec.hidden, authType: rec.authType },
+      });
+    }
+
+    return candidate(ctx, "magpie", explicitItemId, rawLabel, {
+      explicitItemId,
+      protocol: "anthropic_messages",
+      pathMode: "base-relative",
+      credentialMode: "protocol-default",
+      baseUrl: target.baseUrl,
+      apiKey: rawApiKey,
+      models: target.models,
+      sourceDisabled: false,
+      revision: { loginId, order: rec.order, on: rec.on, hidden: rec.hidden, target: target.baseUrl },
+    });
+  });
+}
+
+function parseMagpieGroupMemberSpec( // 改动原因：解析 Magpie 路由组成员格式（provider/model[:effort]）（T01b）；影响范围：provider-readers.ts
+  rawSpec: unknown,
+  declaredModelsByProvider: ReadonlyMap<string, ReadonlySet<string>>,
+): { readonly providerId: string; readonly upstreamModel: string } | null {
+  const text = str(rawSpec);
+  if (!text) return null;
+  const slashIdx = text.indexOf("/");
+  if (slashIdx <= 0 || slashIdx >= text.length - 1) return null;
+  const providerId = text.slice(0, slashIdx).trim();
+  const modelPart = text.slice(slashIdx + 1).trim();
+  if (!providerId || !modelPart) return null;
+  const declared = declaredModelsByProvider.get(providerId);
+  const upstreamModel =
+    declared && declared.has(modelPart)
+      ? modelPart
+      : modelPart.replace(MAGPIE_EFFORT_SUFFIX_PATTERN, "").trim() || modelPart;
+  return { providerId, upstreamModel };
+}
+
+function parseMagpieRoutingGroups( // 改动原因：解析 Magpie providers.json.groups 为 routing_group 候选（T01b）；影响范围：provider-readers.ts
+  ctx: ImportReaderContext,
+  providersDoc: ConfigRecord,
+  candidatesByProviderId: ReadonlyMap<string, readonly ParsedProviderImportCandidate[]>,
+  declaredModelsByProvider: ReadonlyMap<string, ReadonlySet<string>>,
+): ParsedRoutingGroupImportCandidate[] {
+  const rawGroups = providersDoc.groups;
+  if (!Array.isArray(rawGroups)) return [];
+
+  return rawGroups.map((rawGroup, index) => {
+    const g = record(rawGroup);
+    const rawId = str(g.id) ?? str(g.name) ?? `group-${index}`;
+    const groupName = redactCredentialText(str(g.name) ?? rawId, ctx.redactor) || rawId;
+    const modelAlias = redactCredentialText(str(g.modelAlias) ?? `group/${groupName}`, ctx.redactor) || `group/${groupName}`;
+    const rawMembers = Array.isArray(g.members) ? g.members : [];
+
+    const parsedMembers: ParsedRoutingGroupMemberCandidate[] = [];
+    let invalidMember = false;
+    for (const rawMember of rawMembers) {
+      const spec = parseMagpieGroupMemberSpec(rawMember, declaredModelsByProvider);
+      if (!spec) {
+        invalidMember = true;
+        continue;
+      }
+      const matched = (candidatesByProviderId.get(spec.providerId) ?? []).filter(
+        (c) => !c.unsupportedReason && !c.needsCredentials,
+      );
+      parsedMembers.push({
+        providerId: spec.providerId,
+        upstreamModel: spec.upstreamModel,
+        targetDependencyIds: matched.map((c) => c.itemId),
+        targetNormalizedKeys: matched.map((c) => c.normalizedKey),
+      });
+    }
+
+    const dependencyIds = [...new Set(parsedMembers.flatMap((m) => m.targetDependencyIds))];
+    const sourceDisabled = g.disabled === true;
+    const unsupportedReason =
+      invalidMember || parsedMembers.length === 0
+        ? "路由组成员列表为空或格式不合法，无法导入"
+        : undefined;
+    const itemId = `magpie:routing_group:${hash(rawId)}`;
+    const normalizedKey = modelAlias.trim().toLowerCase();
+    const canonicalHash = hash([
+      groupName,
+      modelAlias,
+      sourceDisabled,
+      parsedMembers.map((m) => [m.providerId, m.upstreamModel]),
+    ]);
+    return {
+      itemId,
+      sourceId: "magpie",
+      kind: "routing_group",
+      safeName: groupName,
+      groupName,
+      modelAlias,
+      normalizedKey,
+      transportOrProtocol: "routing_group",
+      disabled: sourceDisabled,
+      members: parsedMembers,
+      dependencyIds,
+      endpointHint: `${parsedMembers.length} 个成员 · ${modelAlias}`,
+      sourceDisabled,
+      hasSecrets: false,
+      needsCredentials: false,
+      ...(unsupportedReason ? { unsupportedReason } : {}),
+      canonicalHash,
+      itemDigest: hash([itemId, canonicalHash, dependencyIds, rawMembers]),
+    };
+  });
+}
+
+export const magpieProviderReader: SourceReader = { // 改动原因：升级为三文件受控句柄绑定读取，统一输出静态 Provider、zcode 登录凭据与路由组候选（T01b）；影响范围：provider-readers.ts
+  sourceId: "magpie",
+  displayName: "Magpie",
+  kind: "provider",
+  fileDisplayHint: "providers.json / plugin-providers.json / logins.json",
+  async read(ctx) {
+    const magpieDir = ctx.paths.magpieDir();
+    const providersRes = await readMagpieFileSafe(magpieDir, "providers.json", ctx.onAfterMagpiePathCheck);
+    if (providersRes.kind === "error") {
+      return { status: "error", errorCode: providersRes.errorCode, errorMessage: providersRes.errorMessage, candidates: [] };
+    }
+    const pluginProvidersRes = await readMagpieFileSafe(magpieDir, "plugin-providers.json", ctx.onAfterMagpiePathCheck);
+    if (pluginProvidersRes.kind === "error") {
+      return { status: "error", errorCode: pluginProvidersRes.errorCode, errorMessage: pluginProvidersRes.errorMessage, candidates: [] };
+    }
+    const loginsRes = await readMagpieFileSafe(magpieDir, "logins.json", ctx.onAfterMagpiePathCheck);
+    if (loginsRes.kind === "error") {
+      return { status: "error", errorCode: loginsRes.errorCode, errorMessage: loginsRes.errorMessage, candidates: [] };
+    }
+
+    if (providersRes.kind === "missing" && pluginProvidersRes.kind === "missing" && loginsRes.kind === "missing") {
+      return { status: "missing", candidates: [] };
+    }
+
+    const providersDoc = providersRes.kind === "ok" ? jsonObject(providersRes.text) : {};
+    const pluginProvidersDoc = pluginProvidersRes.kind === "ok" ? jsonObject(pluginProvidersRes.text) : {};
+    const loginsDoc = loginsRes.kind === "ok" ? jsonObject(loginsRes.text) : {};
+
+    if (providersRes.kind === "ok" && !Array.isArray(providersDoc.providers)) {
+      throw new Error("Magpie Provider 列表格式无效");
+    }
+
+    const magpieFilesDigest = hash([
+      providersRes.kind === "ok" ? providersRes.text : null,
+      pluginProvidersRes.kind === "ok" ? pluginProvidersRes.text : null,
+      loginsRes.kind === "ok" ? loginsRes.text : null,
+    ]); // 纳入三文件整源摘要用于 apply 阶段精确拦截 SOURCE_DRIFT
+
+    const providersList = Array.isArray(providersDoc.providers) ? providersDoc.providers : [];
+    const candidatesByProviderId = new Map<string, ParsedProviderImportCandidate[]>();
+    const declaredModelsByProvider = new Map<string, ReadonlySet<string>>();
+    let providersZcode: ConfigRecord | undefined;
+
+    const hasZcodePluginSource = Boolean(pluginProvidersDoc.zcode) || Array.isArray(loginsDoc["plugin:zcode"]);
+    const staticCandidates: ParsedProviderImportCandidate[] = providersList.flatMap((value, index) => {
+      const config = record(value);
+      const id = str(config.id) ?? String(index);
+      const label = str(config.name) ?? id;
+      const modelIds = models(config.models);
+      declaredModelsByProvider.set(id, new Set(modelIds));
+      if (id === "zcode") {
+        providersZcode = config;
+      }
+
+      const hasAnyEndpoint = Object.keys(PROTOCOLS).some((field) => Boolean(str(config[field])));
+      if (id === "zcode" && !hasAnyEndpoint && hasZcodePluginSource) {
+        return []; // zcode 凭据与端点由 plugin-providers.json 与 logins.json["plugin:zcode"] 统一解析
+      }
+
+      const contexts = config.contexts && typeof config.contexts === "object" && !Array.isArray(config.contexts)
+        ? (config.contexts as ConfigRecord)
+        : undefined;
+      const wildcardBudget = contexts && Object.prototype.hasOwnProperty.call(contexts, "*") ? contexts["*"] : undefined;
+      const modelMetadata = contexts && modelIds.length > 0
+        ? normalizeProviderModelMetadata(
+            modelIds,
+            modelIds.map((modelId) => {
+              const explicitBudget = Object.prototype.hasOwnProperty.call(contexts, modelId) ? contexts[modelId] : undefined;
+              const budget = explicitBudget !== undefined && explicitBudget !== null ? explicitBudget : wildcardBudget;
+              return { id: modelId, maxInputTokens: budget };
+            }),
+          )
+        : [];
+      const keyList = Array.isArray(config.keys) && config.keys.length
+        ? config.keys.map(record)
+        : [{ id: "legacy", key: config.key, protocol: config.keyProtocol }];
+
+      const produced = keyList.flatMap((key, keyIndex) => {
+        const keyId = str(key.id) ?? String(keyIndex + 1);
+        const mode = str(key.protocol);
+        const sourceDisabled = mode === "off" || config.disabled === true;
+        const scopedProtocol = protocolOf(mode);
+        const selectedLabel = keyList.length > 1 ? `${label} · ${str(key.name) ?? "Key"} [${keyId}]` : label;
+        const endpoints = Object.entries(PROTOCOLS).filter(([field, protocol]) => str(config[field]) && (!scopedProtocol || protocol === scopedProtocol));
+        const incompatibleAuth = (mode && mode !== "off" && mode !== "auto" && !scopedProtocol) || config.authType === "oauth" || key.authType === "oauth" || Object.keys(record(config.headers)).length;
+        if (!endpoints.length) {
+          return [candidate(ctx, "magpie", JSON.stringify([id, mode, keyId]), selectedLabel, { unsupportedReason: "未找到与凭据匹配的协议端点" })];
+        }
+        return endpoints.map(([field, protocol]) => candidate(ctx, "magpie", JSON.stringify([id, protocol, keyId]), selectedLabel, {
+          protocol,
+          baseUrl: config[field],
+          apiKey: key.key,
+          models: modelIds,
+          modelMetadata,
+          sourceDisabled,
+          revision: mode,
+          unsupportedReason: incompatibleAuth || (protocol === "anthropic_messages" && config.authHeader === "bearer") ? UNSUPPORTED_AUTH : undefined,
+        }));
+      });
+
+      const list = candidatesByProviderId.get(id) ?? [];
+      list.push(...produced);
+      candidatesByProviderId.set(id, list);
+      return produced;
+    });
+
+    const zcodeCandidates = parseMagpieZcodeCandidates(ctx, loginsDoc, pluginProvidersDoc, providersZcode);
+    if (zcodeCandidates.length > 0) {
+      const existingZcode = candidatesByProviderId.get("zcode") ?? [];
+      candidatesByProviderId.set("zcode", [...existingZcode, ...zcodeCandidates]);
+      const zcodeModels = new Set<string>([
+        ...(declaredModelsByProvider.get("zcode") ?? []),
+        ...zcodeCandidates.flatMap((c) => c.models),
+      ]);
+      declaredModelsByProvider.set("zcode", zcodeModels);
+    }
+
+    const groupCandidates = parseMagpieRoutingGroups(ctx, providersDoc, candidatesByProviderId, declaredModelsByProvider);
+    const allCandidates: ImportCandidate[] = [...staticCandidates, ...zcodeCandidates, ...groupCandidates];
+
+    return {
+      status: "ready",
+      magpieFilesDigest,
+      candidates: allCandidates,
+    };
+  },
+};
 
 async function fileStat(filename: string) { // 区分文件缺失、权限错误与轮转
   try { // 只读元数据且保留高精度时间戳

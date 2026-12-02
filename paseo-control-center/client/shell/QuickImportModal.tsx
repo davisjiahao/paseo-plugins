@@ -662,9 +662,9 @@ export function QuickImportModal({
                         <Text style={[modalStyles.itemTitle, { color: theme.colors.foreground }]}>
                           {item.safeName} · {item.transportOrProtocol.toUpperCase()}
                         </Text>
-                        {/* 来源内同时列出 MCP 与 Provider，分类徽章说明条目类别。 */}
+                        {/* 来源内同时列出 MCP、Provider 与路由组，分类徽章说明条目类别。 */}
                         <View testID={`pcc-import-item-kind-${item.kind}`} style={[modalStyles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
-                          <Text style={[modalStyles.badgeText, { color: theme.colors.foregroundMuted }]}>{item.kind === "mcp" ? "MCP" : "Provider"}</Text>
+                          <Text style={[modalStyles.badgeText, { color: theme.colors.foregroundMuted }]}>{item.kind === "mcp" ? "MCP" : item.kind === "routing_group" ? "路由组" : "Provider"}</Text>
                         </View>
                         <View style={[modalStyles.badge, { borderColor: meta.color, backgroundColor: theme.colors.surface2 }]}>
                           <Text style={[modalStyles.badgeText, { color: meta.color }]}>{meta.label}</Text>

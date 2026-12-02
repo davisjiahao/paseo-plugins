@@ -1,17 +1,34 @@
 import type { ProviderCredentialMode, ProviderPathMode } from "../../../shared/provider-presets"; // 引入路径与鉴权模式类型
-import type { ImportItemKind, ImportPreviewStatus, ImportSourceId, ImportSourceStatus, ProviderModelMetadata } from "../../../shared/rpc"; // 引入共享快速导入来源、类别与状态枚举及逐模型元数据契约
+import type {
+  ImportItemKind,
+  ImportPreviewSkipCode,
+  ImportPreviewStatus,
+  ImportSourceId,
+  ImportSourceStatus,
+  ProviderModelMetadata,
+} from "../../../shared/rpc"; // 引入共享快速导入来源、类别、跳过码与状态枚举及逐模型元数据契约（T01b）
 import type { PathResolver } from "../../core/paths"; // 引入可注入路径解析器
 import type { Redactor } from "../../core/redactor"; // 引入统一多编码脱敏器
 import type { McpTransportKind } from "../mcp/types"; // 引入 MCP 传输协议类型
 import type { ProviderProtocol } from "../providers/types"; // 引入 Provider 四协议类型
 
-// 改动原因：定义跨工具快速导入服务端抽象接口与扩展点；业务背景：QI-01 落地 MCP 6 源读取，同时预留 kind="provider" 扩展点供 QI-02 无痛接入（03 CONTRACT1/2）；影响范围：server/modules/imports/
+// 改动原因：定义跨工具快速导入服务端抽象接口与扩展点（含 T01b Magpie TOCTOU 测试接缝与 routing_group 候选类型）；业务背景：QI-01 落地 MCP 6 源读取，QI-02 接入 Provider，T01b 扩展 zcode 静态 Key 与路由组安全导入（03 §4.2 C）；影响范围：server/modules/imports/
+
+export interface MagpiePathCheckHookContext { // 改动原因：Magpie 路径预检后测试接缝上下文；业务背景：在 lstat 预检与 O_NOFOLLOW 打开之间验证 TOCTOU 符号链接/硬替换防护（T01b）；影响范围：imports/types.ts、provider-readers.ts
+  readonly fileName: string; // 当前检查的 Magpie 文件名
+  readonly filePath: string; // 受控目录内完整文件路径
+}
+
+export interface ImportsModuleOptions { // 改动原因：导入模块可注入测试接缝选项（生产全量省略）；业务背景：支持单测注入 onAfterMagpiePathCheck 验证 O_NOFOLLOW + fstat(dev,ino) 防护（T01b）；影响范围：imports/types.ts、index.ts、service.ts
+  readonly onAfterMagpiePathCheck?: (ctx: MagpiePathCheckHookContext) => Promise<void> | void; // 路径预检后、句柄打开前的测试钩子
+}
 
 export interface ImportReaderContext { // 传入每个只读源解析器的隔离上下文
   readonly paths: PathResolver; // 沙箱可控路径解析器
   readonly redactor: Redactor; // 统一脱敏器
   readonly activePort: number; // 当前控制中心回环监听端口（用于检测网关自引用）
   readonly env: NodeJS.ProcessEnv; // 当前运行时环境变量快照（用于检测 ${VAR} / {env:VAR} 解析状态）
+  readonly onAfterMagpiePathCheck?: (ctx: MagpiePathCheckHookContext) => Promise<void> | void; // 改动原因：透传 Magpie TOCTOU 测试接缝到读取器（T01b）；影响范围：imports/service.ts、provider-readers.ts
 }
 
 export interface ParsedMcpImportCandidate { // 单条解析后的 MCP 候选配置（严禁直接序列化回客户端）
@@ -56,16 +73,52 @@ export interface ParsedProviderImportCandidate { // QI-02 解析后的 Provider 
   readonly sourceDisabled: boolean; // 源工具中是否禁用（如 Magpie off）
   readonly hasSecrets: boolean; // 是否包含可写入 SecretsVault 的静态 API Key
   readonly needsCredentials: boolean; // 是否缺少静态 Key 或仅为环境变量引用（导入保存为禁用态）
+  readonly secretStatus?: "present" | "missing"; // 改动原因：凭据存在性安全标记（零明文、零掩码）（T01b）；影响范围：imports/types.ts、provider-readers.ts、service.ts
+  readonly skipCode?: ImportPreviewSkipCode; // 改动原因：结构化跳过原因码（T01b）；影响范围：imports/types.ts、provider-readers.ts、service.ts
   readonly unsupportedReason?: string; // 不支持原因（Bearer-only Anthropic、OAuth、userinfo URL、自引用等）
   readonly canonicalHash: string; // 用于跨源与既有账号语义判重/冲突的规范摘要
   readonly itemDigest: string; // 用于校验 apply 阶段预览是否漂移（stale）的完整摘要
 }
 
-export type ImportCandidate = ParsedMcpImportCandidate | ParsedProviderImportCandidate; // 统一候选条目联合类型
+export interface ParsedRoutingGroupMemberCandidate { // 改动原因：Magpie 路由组成员候选映射结构；业务背景：关联源 providerId 与可满足该成员的候选 itemId/normalizedKey（T01b）；影响范围：imports/types.ts、provider-readers.ts、service.ts
+  readonly providerId: string; // 源配置中成员所属 Provider 标识（如 kimi-code、zcode）
+  readonly upstreamModel: string; // 剥离 effort 后缀后的上游模型名（如 k3.1-pro、GLM-5.4）
+  readonly targetDependencyIds: readonly string[]; // 可满足该成员的同源合格 Provider itemId 列表（按优先级排序）
+  readonly targetNormalizedKeys: readonly string[]; // 可满足该成员的 Provider 规范键列表（用于匹配既有 PCC 账号）
+}
+
+export interface ParsedRoutingGroupImportCandidate { // 改动原因：Magpie 路由组导入候选结构；业务背景：支持预览与原子提交 providers.json.groups（T01b）；影响范围：imports/types.ts、provider-readers.ts、service.ts
+  readonly itemId: string; // 同次预览内稳定的路由组条目标识
+  readonly sourceId: ImportSourceId; // 来源工具 ID（magpie）
+  readonly kind: "routing_group"; // 条目类别固定为 routing_group
+  readonly safeName: string; // 脱敏后的路由组展示名称
+  readonly groupName: string; // 目标路由组唯一名称
+  readonly modelAlias: string; // 对外暴露的统一模型别名（如 group/normal）
+  readonly normalizedKey: string; // 小写规范化模型别名（如 group/normal）
+  readonly transportOrProtocol: "routing_group"; // 统一类别标签
+  readonly disabled: boolean; // 路由组默认停用标志
+  readonly members: readonly ParsedRoutingGroupMemberCandidate[]; // 按顺序排列的组成员映射
+  readonly dependencyIds: readonly string[]; // 全部组成员依赖的候选账号 itemId 去重列表
+  readonly endpointHint?: string; // 脱敏摘要（成员模型数说明）
+  readonly sourceDisabled: boolean; // 源工具中是否禁用
+  readonly hasSecrets: false; // 路由组自身不含凭据
+  readonly needsCredentials: false; // 路由组自身无需补配凭据
+  readonly skipCode?: ImportPreviewSkipCode; // 可选跳过码
+  readonly unsupportedReason?: string; // 不支持原因（如成员列表为空或格式无效）
+  readonly canonicalHash: string; // 路由组语义判重摘要
+  readonly itemDigest: string; // 路由组漂移摘要
+}
+
+export type ImportCandidate =
+  | ParsedMcpImportCandidate
+  | ParsedProviderImportCandidate
+  | ParsedRoutingGroupImportCandidate; // 改动原因：统一候选条目联合类型纳入路由组（T01b）；影响范围：server/modules/imports/
 
 export interface SourceReadResult { // 单个来源读取器执行结果
   readonly status: ImportSourceStatus; // ready / missing / error
+  readonly errorCode?: "INVALID_SOURCE_PATH"; // 改动原因：来源级结构化路径校验错误码（T01b）；影响范围：imports/types.ts、provider-readers.ts、service.ts
   readonly errorMessage?: string; // 仅 error 时返回的脱敏安全提示（严禁含原生解析异常正文）
+  readonly magpieFilesDigest?: string; // 改动原因：Magpie 三文件整源 SHA-256 摘要，供 apply 阶段拦截 SOURCE_DRIFT（T01b）；影响范围：imports/types.ts、provider-readers.ts、service.ts
   readonly candidates: ImportCandidate[]; // 检出的候选条目列表
 }
 
