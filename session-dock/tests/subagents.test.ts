@@ -62,20 +62,67 @@ test("filterSubagents matches parentAgentId or label and excludes archived/backg
   );
 });
 
-// 原因：更新子 Agent 排序断言以匹配新三级优先级（异常/高危告警/待审批 -> 进行中 -> 已完成，同级按 updatedAt 倒序，缺失回退 createdAt）；业务背景：模块 2 排序细化（alert-running-done-updated）；影响范围：tests/subagents.test.ts。
-test("getSubagentDockList sorts alert/error/attention -> running/initializing -> idle/closed, each by updatedAt desc", () => {
+// 原因：覆盖「待审批/高危告警(0) -> 运行中(1) -> 失败(2) -> 已结束(3)」四档排序矩阵、createdAt/id 兜底与归档过滤；业务背景：修复已完成未读提醒与失败子 Agent 误排在运行中之前；影响范围：tests/subagents.test.ts。
+test("getSubagentDockList sorts attention/alert(0) -> running/initializing(1) -> error(2) -> idle/closed(3) with time & id fallback", () => {
   const parentId = "parent-1";
   const agents: SubagentSnapshotLike[] = [
-    makeAgent({ id: "idle-old", parentAgentId: parentId, status: "idle", updatedAt: "2026-11-27T10:01:00.000Z" }),
-    makeAgent({ id: "idle-new", parentAgentId: parentId, status: "idle", updatedAt: "2026-11-27T10:09:00.000Z" }),
-    makeAgent({ id: "error-old", parentAgentId: parentId, status: "error", updatedAt: "2026-11-27T10:02:00.000Z" }),
-    makeAgent({ id: "error-new", parentAgentId: parentId, status: "error", updatedAt: "2026-11-27T10:08:00.000Z" }),
     makeAgent({
-      id: "attention-idle",
+      id: "idle-finished-unread",
       parentAgentId: parentId,
       status: "idle",
       requiresAttention: true,
+      attentionReason: "finished",
+      updatedAt: "2026-11-27T10:12:00.000Z",
+    }),
+    makeAgent({
+      id: "idle-old",
+      parentAgentId: parentId,
+      status: "idle",
+      updatedAt: "2026-11-27T10:01:00.000Z",
+    }),
+    makeAgent({
+      id: "closed-mid",
+      parentAgentId: parentId,
+      status: "closed",
+      updatedAt: "2026-11-27T10:03:00.000Z",
+    }),
+    makeAgent({
+      id: "error-old",
+      parentAgentId: parentId,
+      status: "error",
+      updatedAt: "2026-11-27T10:02:00.000Z",
+    }),
+    makeAgent({
+      id: "error-new",
+      parentAgentId: parentId,
+      status: "error",
+      requiresAttention: true,
+      attentionReason: "error",
+      updatedAt: "2026-11-27T10:08:00.000Z",
+    }),
+    makeAgent({
+      id: "idle-reason-error",
+      parentAgentId: parentId,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "error",
+      updatedAt: "2026-11-27T10:05:00.000Z",
+    }),
+    makeAgent({
+      id: "attention-permission",
+      parentAgentId: parentId,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "permission",
       updatedAt: "2026-11-27T10:04:00.000Z",
+    }),
+    makeAgent({
+      id: "attention-unspecified",
+      parentAgentId: parentId,
+      status: "running",
+      requiresAttention: true,
+      attentionReason: null,
+      updatedAt: "2026-11-27T10:02:30.000Z",
     }),
     makeAgent({
       id: "running-alert",
@@ -95,28 +142,100 @@ test("getSubagentDockList sorts alert/error/attention -> running/initializing ->
       status: "initializing",
       updatedAt: "2026-11-27T10:10:00.000Z",
     }),
+    makeAgent({
+      id: "archived-perm",
+      parentAgentId: parentId,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "permission",
+      archivedAt: "2026-11-27T10:15:00.000Z",
+      updatedAt: "2026-11-27T10:15:00.000Z",
+    }),
   ];
 
-  // 无告警集合单参调用向后兼容：error/requiresAttention 置顶，其次 running/initializing，最后 idle
+  // 无告警集合：待审批/未标明需关注(0) -> 运行中/启动中(1) -> 失败(2) -> 已结束含未读完成提醒(3)
   const sortedWithoutAlerts = getSubagentDockList(agents, parentId);
   assert.deepEqual(
     sortedWithoutAlerts.map((item) => item.id),
-    ["error-new", "attention-idle", "error-old", "init-newest", "running-mid", "running-alert", "idle-new", "idle-old"],
+    [
+      "attention-permission",
+      "attention-unspecified",
+      "init-newest",
+      "running-mid",
+      "running-alert",
+      "error-new",
+      "idle-reason-error",
+      "error-old",
+      "idle-finished-unread",
+      "closed-mid",
+      "idle-old",
+    ],
   );
 
-  // 透传活跃告警子 Agent ID 集合时，running-alert 跃升至 Rank 0 并按 updatedAt 倒序排列
+  // 透传高危告警子 Agent ID 集合：running-alert 跃升至 Rank 0 并与待审批按 updatedAt 倒序排列
   const sortedWithAlerts = getSubagentDockList(agents, parentId, {
     alertAgentIds: new Set(["running-alert"]),
   });
   assert.deepEqual(
     sortedWithAlerts.map((item) => item.id),
-    ["error-new", "running-alert", "attention-idle", "error-old", "init-newest", "running-mid", "idle-new", "idle-old"],
+    [
+      "running-alert",
+      "attention-permission",
+      "attention-unspecified",
+      "init-newest",
+      "running-mid",
+      "error-new",
+      "idle-reason-error",
+      "error-old",
+      "idle-finished-unread",
+      "closed-mid",
+      "idle-old",
+    ],
   );
 
-  // 校验 Rank 数值与 createdAt 回退
-  assert.equal(getSubagentSortRank({ status: "error", requiresAttention: false }), 0);
+  // 同档时间回退：缺 updatedAt 时回退 createdAt，同时间戳按 id 升序稳定兜底
+  const fallbackAgents: SubagentSnapshotLike[] = [
+    makeAgent({
+      id: "b-same-ts",
+      parentAgentId: parentId,
+      status: "running",
+      updatedAt: "",
+      createdAt: "2026-11-27T10:05:00.000Z",
+    }),
+    makeAgent({
+      id: "a-same-ts",
+      parentAgentId: parentId,
+      status: "running",
+      updatedAt: "2026-11-27T10:05:00.000Z",
+    }),
+    makeAgent({
+      id: "c-newer-created",
+      parentAgentId: parentId,
+      status: "running",
+      updatedAt: "invalid-date",
+      createdAt: "2026-11-27T10:06:00.000Z",
+    }),
+  ];
+  assert.deepEqual(
+    getSubagentDockList(fallbackAgents, parentId).map((item) => item.id),
+    ["c-newer-created", "a-same-ts", "b-same-ts"],
+  );
+
+  // 校验四档 Rank 精确映射（含 attentionReason 边界）
+  assert.equal(getSubagentSortRank({ status: "idle", requiresAttention: true, attentionReason: "permission" }), 0);
+  assert.equal(getSubagentSortRank({ status: "running", requiresAttention: true, attentionReason: null }), 0);
+  assert.equal(
+    getSubagentSortRank({ id: "sub-alert", status: "running", requiresAttention: false }, { alertAgentIds: new Set(["sub-alert"]) }),
+    0,
+  );
   assert.equal(getSubagentSortRank({ status: "running", requiresAttention: false }), 1);
-  assert.equal(getSubagentSortRank({ status: "idle", requiresAttention: false }), 2);
+  assert.equal(getSubagentSortRank({ status: "initializing", requiresAttention: false }), 1);
+  assert.equal(getSubagentSortRank({ status: "error", requiresAttention: false }), 2);
+  assert.equal(getSubagentSortRank({ status: "error", requiresAttention: true, attentionReason: "error" }), 2);
+  assert.equal(getSubagentSortRank({ status: "idle", requiresAttention: true, attentionReason: "error" }), 2);
+  assert.equal(getSubagentSortRank({ status: "idle", requiresAttention: false }), 3);
+  assert.equal(getSubagentSortRank({ status: "idle", requiresAttention: true, attentionReason: "finished" }), 3);
+  assert.equal(getSubagentSortRank({ status: "closed", requiresAttention: false }), 3);
 
   // 校验精简模型名剥离首段 provider 前缀且保留 formatProviderModel 原语义
   assert.equal(formatCompactModelName({ provider: "antigravity", model: "gemini-4-hydrogen" }), "gemini-4-hydrogen");

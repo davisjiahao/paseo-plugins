@@ -95,29 +95,39 @@ export function filterSubagents<T extends SubagentSnapshotLike>(
   });
 }
 
-// 原因：定义子 Agent 排序附加选项，允许调用方透传活跃告警子 Agent ID 集合；业务背景：实现「异常/高危告警/待审批 -> 进行中 -> 已完成」三级排序；影响范围：getSubagentSortRank、sortSubagents、getSubagentDockList。
+// 原因：定义子 Agent 排序附加选项，允许调用方透传活跃高危告警/阻塞子 Agent ID 集合；业务背景：实现「待审批/高危告警 -> 运行中 -> 失败 -> 已结束」四档排序；影响范围：getSubagentSortRank、sortSubagents、getSubagentDockList。
 export interface SubagentSortOptions {
   readonly alertAgentIds?: ReadonlySet<string>;
 }
 
-/** 计算状态排序权重：异常/高危告警/待审批/需关注(0) -> 进行中/启动中(1) -> 已完成/已关闭(2)。 */
+/** 计算状态排序权重：待审批/高危告警(0) -> 运行中/启动中(1) -> 失败(2) -> 已结束(3)。 */
 export function getSubagentSortRank(
-  agent: Pick<SubagentSnapshotLike, "status" | "requiresAttention"> & { readonly id?: string },
+  // 原因：在排序入参类型中补齐 attentionReason 字段，使状态分档可直接区分 permission 与 finished/error；业务背景：防止带未读完成提醒的已完成子 Agent 误进 Rank 0；影响范围：getSubagentSortRank。
+  agent: Pick<SubagentSnapshotLike, "status" | "requiresAttention" | "attentionReason"> & {
+    readonly id?: string;
+  },
   options?: SubagentSortOptions,
 ): number {
-  // 原因：将异常、需关注/待审批及命中活跃告警集合的子 Agent 稳定置顶到 Rank 0；业务背景：按状态 -> 时间排序（alert-running-done-updated）；影响范围：子 Agent 列表排序。
-  if (
-    agent.status === "error" ||
-    Boolean(agent.requiresAttention) ||
-    Boolean(agent.id && options?.alertAgentIds?.has(agent.id))
-  ) {
+  // 原因：仅将待审批/未标明为 finished 或 error 的需关注及命中高危告警集合的子 Agent 放入 Rank 0；业务背景：确保待审批与高危阻塞优先于运行中，且不把已完成未读提醒或失败误顶到最前；影响范围：子 Agent 列表排序。
+  const needsNonTerminalAttention =
+    Boolean(agent.requiresAttention) &&
+    agent.attentionReason !== "finished" &&
+    agent.attentionReason !== "error";
+  // 原因：命中活跃高危告警/阻塞集合的子 Agent 同样归入 Rank 0 置顶处理；业务背景：与待审批同档并按更新时间倒序排列；影响范围：getSubagentSortRank。
+  const hasActiveAlert = Boolean(agent.id && options?.alertAgentIds?.has(agent.id));
+  if (needsNonTerminalAttention || hasActiveAlert) {
     return 0;
   }
-  // 原因：将进行中与启动中子 Agent 归入 Rank 1，排在异常/告警之后、已完成之前；业务背景：清晰区分正在执行与终态任务；影响范围：子 Agent 列表排序。
+  // 原因：将进行中与启动中子 Agent 归入 Rank 1，排在待审批/高危告警之后、失败与已结束之前；业务背景：保证活跃任务紧随告警之后展示；影响范围：子 Agent 列表排序。
   if (agent.status === "running" || agent.status === "initializing") {
     return 1;
   }
-  return 2;
+  // 原因：将明确失败的子 Agent（status 或 attentionReason 为 error）归入 Rank 2，排在运行中之后、已结束之前；业务背景：按用户确认的「待审批/高危告警 -> 运行中 -> 失败 -> 已结束」排序；影响范围：子 Agent 列表排序。
+  if (agent.status === "error" || agent.attentionReason === "error") {
+    return 2;
+  }
+  // 原因：其余终态（含 idle/closed 及带 finished 未读提醒的已完成任务）统一归入 Rank 3 垫底；业务背景：避免已完成任务压过运行中或失败任务；影响范围：子 Agent 列表排序。
+  return 3;
 }
 
 function parseTimestampMs(iso: string | undefined | null): number {
@@ -135,7 +145,7 @@ function getSubagentSortTimestampMs(
   return parseTimestampMs(agent.createdAt);
 }
 
-/** 按状态优先级升序（异常/告警 -> 进行中 -> 已完成）、最近更新时间倒序排列子 Agent。 */
+/** 按状态优先级升序（待审批/高危告警 -> 运行中 -> 失败 -> 已结束）、最近更新时间倒序排列子 Agent。 */
 export function sortSubagents<T extends SubagentSnapshotLike>(
   agents: readonly T[],
   options?: SubagentSortOptions,

@@ -177,31 +177,43 @@ export default function contribute(client: PluginClientContext) {
   function computeAgentVisibility(agentId: string) {
     const allAgents = Array.from(agentsById.values());
     const agent = agentsById.get(agentId);
-    // 原因：严格通过 isMainDockAgent 限制仅合格顶层主会话允许渲染 Dock/胶囊，并先采集存在活跃告警或真实阻塞的子 Agent ID 集合透传给排序函数；业务背景：模块 2 子 Agent 按状态 -> 时间排序（异常/告警置顶）；影响范围：computeAgentVisibility。
+    // 原因：严格通过 isMainDockAgent 限制仅合格顶层主会话允许渲染 Dock/胶囊，并仅采集运行中/启动中子 Agent 的高危告警或真实阻塞 ID 集合透传给排序函数；业务背景：对齐「待审批/高危告警 -> 运行中 -> 失败 -> 已结束」排序并防止已结束/失败残留历史告警误置顶；影响范围：computeAgentVisibility。
     const isMainSession = isMainDockAgent(agent);
     const monitorSnap = monitor.getSnapshot();
     const isMonitored = isMainSession && monitorSnap.agentId === agentId;
     const evaluation = isMonitored ? monitorSnap.evaluation : null;
     const remoteState = isMonitored ? monitorSnap.remoteState : null;
     const subagentEvaluations = isMonitored ? monitorSnap.subagentEvaluations : null;
+    // 原因：封装活跃子 Agent 判定，仅允许未归档、非后台且处于 running/initializing 的子任务进入 alertAgentIds；业务背景：timeline-monitor 会在终态保留最后一次 evaluation 且远端摘要会保留终态记录，不过滤会将已完成/失败任务误顶到运行中之前；影响范围：computeAgentVisibility。
+    const isActiveSubagentForAlert = (subId: string): boolean => {
+      const sub = agentsById.get(subId);
+      return Boolean(
+        sub &&
+          !sub.archivedAt &&
+          !sub.background &&
+          (sub.status === "running" || sub.status === "initializing"),
+      );
+    };
     const alertAgentIds = new Set<string>();
     if (subagentEvaluations) {
       for (const [subId, entry] of Object.entries(subagentEvaluations)) {
+        // 原因：跳过非运行中子 Agent，杜绝已完成或已失败任务的残留评估将其误顶到 Rank 0；业务背景：防误置顶边界；影响范围：alertAgentIds。
+        if (!isActiveSubagentForAlert(subId)) continue;
         const subEval = entry?.evaluation;
         if (!subEval) continue;
-        if (
-          subEval.hasActiveAlert ||
+        // 原因：仅将存在高危告警（activeHighIssues 或 severity==="high"）的活跃子 Agent 置顶，普通慢工具警告或单次测试失败不压过其他运行中任务；业务背景：收紧 alertAgentIds 为真正高危告警；影响范围：alertAgentIds。
+        const hasHighIssue =
           subEval.activeHighIssues.length > 0 ||
-          subEval.liveIssues.length > 0 ||
-          subEval.testStatus?.status === "failed"
-        ) {
+          subEval.liveIssues.some((issue) => issue.severity === "high");
+        if (hasHighIssue) {
           alertAgentIds.add(subId);
         }
       }
     }
     if (remoteState?.subagentSummaries) {
       for (const [subId, sumState] of Object.entries(remoteState.subagentSummaries)) {
-        if (normalizeBlockedText(sumState?.summary?.blocked)) {
+        // 原因：仅当活跃运行中子 Agent 存在经清洗后的真实阻塞文本时才加入置顶告警集合；业务背景：过滤已完成/失败子任务遗留的阻塞摘要；影响范围：alertAgentIds。
+        if (isActiveSubagentForAlert(subId) && normalizeBlockedText(sumState?.summary?.blocked)) {
           alertAgentIds.add(subId);
         }
       }

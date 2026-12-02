@@ -1709,3 +1709,408 @@ test("模块1：toggleCollapsed 未挂载防状态反转且 reconcilePills 对�
     (globalThis as Record<string, unknown>).window = origWin;
   }
 });
+
+// 原因：集成验证 index.client.tsx alertAgentIds 采集与 Dock 渲染顺序，确保仅运行中高危告警/活跃阻塞置顶，已结束或失败残留告警/阻塞绝不压过进行中；业务背景：修复子 Agent 状态排序顺序；影响范围：tests/index-client-lifecycle.test.ts。
+test("index.client 集成：alertAgentIds 仅置顶运行中高危/活跃阻塞，已结束(含未读完成提醒与历史失败/阻塞)与失败不压过运行中", async (t) => {
+  const mod = await import("../index.client");
+  const contribute =
+    (mod.default as unknown as { default?: (client: PluginClientContext) => () => void }).default ??
+    (mod.default as unknown as (client: PluginClientContext) => () => void);
+
+  const g = globalThis as unknown as { document?: unknown; window?: unknown; localStorage?: unknown };
+  const prevDoc = g.document;
+  const prevWin = g.window;
+  const prevStorage = g.localStorage;
+  const storageMap = new Map<string, string>();
+
+  interface MiniEl {
+    tagName: string;
+    id: string;
+    className: string;
+    textContent: string | null;
+    title?: string;
+    disabled?: boolean;
+    dataset: Record<string, string | undefined>;
+    attrs: Map<string, string>;
+    children: MiniEl[];
+    parentElement: MiniEl | null;
+    style: { setProperty: (n: string, v: string) => void; [k: string]: unknown };
+    listeners: Map<string, Array<(e: { stopPropagation(): void; preventDefault(): void }) => void>>;
+    readonly firstElementChild: MiniEl | null;
+    readonly nextElementSibling: MiniEl | null;
+    readonly previousElementSibling: MiniEl | null;
+    setAttribute(n: string, v: string): void;
+    getAttribute(n: string): string | null;
+    appendChild(c: MiniEl): MiniEl;
+    insertBefore(n: MiniEl, r: MiniEl | null): MiniEl;
+    replaceChildren(...nodes: MiniEl[]): void;
+    remove(): void;
+    querySelector(sel: string): MiniEl | null;
+    querySelectorAll(sel: string): MiniEl[];
+    addEventListener(type: string, fn: (e: { stopPropagation(): void; preventDefault(): void }) => void): void;
+    click(): void;
+    getBoundingClientRect(): { left: number; right: number; width: number };
+  }
+
+  const makeEl = (tagName: string): MiniEl => {
+    const el: MiniEl = {
+      tagName: tagName.toUpperCase(),
+      id: "",
+      className: "",
+      textContent: null,
+      dataset: {},
+      attrs: new Map(),
+      children: [],
+      parentElement: null,
+      style: { setProperty() {} },
+      listeners: new Map(),
+      get firstElementChild() {
+        return el.children[0] ?? null;
+      },
+      get nextElementSibling() {
+        if (!el.parentElement) return null;
+        const idx = el.parentElement.children.indexOf(el);
+        return idx >= 0 ? (el.parentElement.children[idx + 1] ?? null) : null;
+      },
+      get previousElementSibling() {
+        if (!el.parentElement) return null;
+        const idx = el.parentElement.children.indexOf(el);
+        return idx > 0 ? (el.parentElement.children[idx - 1] ?? null) : null;
+      },
+      setAttribute(n, v) {
+        el.attrs.set(n, v);
+      },
+      getAttribute(n) {
+        return el.attrs.get(n) ?? null;
+      },
+      appendChild(c) {
+        c.parentElement = el;
+        el.children.push(c);
+        return c;
+      },
+      insertBefore(n, r) {
+        n.parentElement = el;
+        const idx = r ? el.children.indexOf(r) : -1;
+        if (idx === -1) el.children.push(n);
+        else el.children.splice(idx, 0, n);
+        return n;
+      },
+      replaceChildren(...nodes) {
+        el.children = [];
+        for (const n of nodes) el.appendChild(n);
+      },
+      remove() {
+        if (!el.parentElement) return;
+        const idx = el.parentElement.children.indexOf(el);
+        if (idx >= 0) el.parentElement.children.splice(idx, 1);
+        el.parentElement = null;
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel) {
+        const res: MiniEl[] = [];
+        const parts = sel.split(",").map((s) => s.trim());
+        const matchPart = (node: MiniEl, part: string) => {
+          if (part.startsWith(".")) return node.className.split(/\s+/).includes(part.slice(1));
+          if (part.startsWith("[")) {
+            const m = part.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+            if (!m) return false;
+            const attrVal = node.getAttribute(m[1]!);
+            return m[2] !== undefined ? attrVal === m[2] : attrVal !== null;
+          }
+          return node.tagName.toLowerCase() === part.toLowerCase();
+        };
+        const walk = (node: MiniEl) => {
+          for (const c of node.children) {
+            if (parts.some((p) => matchPart(c, p))) res.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return res;
+      },
+      addEventListener(type, fn) {
+        const list = el.listeners.get(type) ?? [];
+        list.push(fn);
+        el.listeners.set(type, list);
+      },
+      click() {
+        for (const fn of el.listeners.get("click") ?? []) {
+          fn({ stopPropagation() {}, preventDefault() {} });
+        }
+      },
+      getBoundingClientRect() {
+        return { left: 0, right: 320, width: 320 };
+      },
+    };
+    return el;
+  };
+
+  const root = makeEl("div");
+  const head = makeEl("head");
+  const surface = makeEl("div");
+  const composerTrack = makeEl("div");
+  const anchorEl = composerTrack.appendChild(makeEl("span"));
+  const composerNext = makeEl("div");
+  const toolbar = makeEl("div");
+  toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+  composerNext.appendChild(makeEl("textarea"));
+  composerNext.appendChild(toolbar);
+  surface.appendChild(composerTrack);
+  surface.appendChild(composerNext);
+  root.appendChild(surface);
+
+  g.localStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, v);
+    },
+  };
+  g.document = {
+    head,
+    createElement: (tag: string) => makeEl(tag),
+    getElementById: (id: string) => {
+      const stack = [...root.children, ...head.children];
+      while (stack.length > 0) {
+        const cur = stack.shift()!;
+        if (cur.id === id) return cur;
+        stack.push(...cur.children);
+      }
+      return null;
+    },
+    querySelector: (sel: string) => root.querySelector(sel),
+    querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+  };
+  g.window = { history: { pushState() {} }, dispatchEvent() { return true; } };
+  t.after(() => {
+    g.document = prevDoc;
+    g.window = prevWin;
+    g.localStorage = prevStorage;
+  });
+
+  // 原因：基于当前时间戳构造 2 分钟内的相对时间，避免普通 running 子 Agent 触发 10 分钟无进展 stuck 高危告警而干扰验证；业务背景：index.client.tsx alertAgentIds 边界测试；影响范围：tests/index-client-lifecycle.test.ts。
+  const baseNow = Date.now();
+  const isoAgo = (seconds: number) => new Date(baseNow - seconds * 1000).toISOString();
+  const mainId = "main-sort";
+  const mainAgent = makeAgent(mainId, { status: "running", updatedAt: isoAgo(1) });
+  const subPerm = makeAgent("sub-perm", {
+    title: "sub-perm",
+    parentAgentId: mainId,
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    updatedAt: isoAgo(100),
+  });
+  const subRunHigh = makeAgent("sub-run-high", {
+    title: "sub-run-high",
+    parentAgentId: mainId,
+    status: "running",
+    activeTurn: { turnId: "t-high" },
+    updatedAt: isoAgo(80),
+  });
+  const subRunBlocked = makeAgent("sub-run-blocked", {
+    title: "sub-run-blocked",
+    parentAgentId: mainId,
+    status: "running",
+    updatedAt: isoAgo(90),
+  });
+  const subRunOk = makeAgent("sub-run-ok", {
+    title: "sub-run-ok",
+    parentAgentId: mainId,
+    status: "running",
+    updatedAt: isoAgo(20),
+  });
+  const subRunTestFailed = makeAgent("sub-run-test-failed", {
+    title: "sub-run-test-failed",
+    parentAgentId: mainId,
+    status: "running",
+    activeTurn: { turnId: "t-test-fail" },
+    updatedAt: isoAgo(30),
+  });
+  const subError = makeAgent("sub-error", {
+    title: "sub-error",
+    parentAgentId: mainId,
+    status: "error",
+    requiresAttention: true,
+    attentionReason: "error",
+    updatedAt: isoAgo(15),
+  });
+  // 原因：先让 sub-finished-after-fail 以 running 挂载以便 monitor 采集测试失败+打转历史评估，随后转为 idle+finished，验证残留评估与摘要阻塞不会将其顶到运行中前面；业务背景：防误置顶边界；影响范围：index.client.tsx。
+  const subFinishedRunning = makeAgent("sub-finished-after-fail", {
+    title: "sub-finished-after-fail",
+    parentAgentId: mainId,
+    status: "running",
+    activeTurn: { turnId: "t-fin" },
+    updatedAt: isoAgo(110),
+  });
+  const subArchived = makeAgent("sub-archived", {
+    title: "sub-archived",
+    parentAgentId: mainId,
+    status: "running",
+    archivedAt: isoAgo(5),
+    updatedAt: isoAgo(5),
+  });
+
+  const baseHarness = createIndexClientHarness([
+    mainAgent,
+    subPerm,
+    subRunHigh,
+    subRunBlocked,
+    subRunOk,
+    subRunTestFailed,
+    subError,
+    subFinishedRunning,
+    subArchived,
+  ]);
+  const origRef = baseHarness.client.paseo.agents.ref.bind(baseHarness.client.paseo.agents);
+  const customClient = {
+    ...baseHarness.client,
+    rpc: async (_contract: { name: string }, input: { agentId: string }) => ({
+      ok: true as const,
+      code: "OK" as const,
+      message: "ok",
+      state: {
+        agentId: input.agentId,
+        summary: null,
+        summaryRunning: false,
+        autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+        subagentSummaries: {
+          "sub-run-blocked": {
+            agentId: "sub-run-blocked",
+            summaryRunning: false,
+            summary: {
+              blocked: "等待用户确认生产发布权限",
+              reviewFindings: [],
+              runner: "pi",
+              model: "m",
+              updatedAt: isoAgo(90),
+            },
+          },
+          "sub-error": {
+            agentId: "sub-error",
+            summaryRunning: false,
+            summary: {
+              blocked: "历史阻塞：进程异常退出",
+              reviewFindings: [],
+              runner: "pi",
+              model: "m",
+              updatedAt: isoAgo(15),
+            },
+          },
+          "sub-finished-after-fail": {
+            agentId: "sub-finished-after-fail",
+            summaryRunning: false,
+            summary: {
+              blocked: "历史残留阻塞文本",
+              reviewFindings: [],
+              runner: "pi",
+              model: "m",
+              updatedAt: isoAgo(10),
+            },
+          },
+        },
+      },
+    }),
+    paseo: {
+      ...baseHarness.client.paseo,
+      agents: {
+        ...baseHarness.client.paseo.agents,
+        ref(agentId: string) {
+          const baseRef = origRef(agentId);
+          if (agentId === "sub-run-high" || agentId === "sub-finished-after-fail") {
+            const turnId = agentId === "sub-run-high" ? "t-high" : "t-fin";
+            return {
+              ...baseRef,
+              timeline: {
+                ...baseRef.timeline,
+                refetch: async () => ({
+                  epoch: `ep-${agentId}`,
+                  agent: { status: "running", activeTurn: { turnId } },
+                  entries: [1, 2, 3, 4].map((i) => ({
+                    turnId,
+                    timestamp: baseNow - (5 - i) * 1000,
+                    item: {
+                      type: "tool_call",
+                      callId: `${agentId}-c${i}`,
+                      name: "read",
+                      status: "completed",
+                      error: null,
+                      detail: { type: "read", filePath: "dup.ts" },
+                    },
+                  })),
+                }),
+              },
+            };
+          }
+          if (agentId === "sub-run-test-failed") {
+            return {
+              ...baseRef,
+              timeline: {
+                ...baseRef.timeline,
+                refetch: async () => ({
+                  epoch: "ep-test-fail",
+                  agent: { status: "running", activeTurn: { turnId: "t-test-fail" } },
+                  entries: [
+                    {
+                      turnId: "t-test-fail",
+                      timestamp: baseNow - 30_000,
+                      item: {
+                        type: "tool_call",
+                        callId: "c-test-1",
+                        name: "shell",
+                        status: "failed",
+                        error: "exit 1",
+                        detail: { type: "shell", command: "npm test" },
+                      },
+                    },
+                  ],
+                }),
+              },
+            };
+          }
+          return baseRef;
+        },
+      },
+    },
+  } as unknown as PluginClientContext;
+
+  const disposePlugin = contribute(customClient);
+  const runner = new ReactHookRunner({ autoRerender: true, anchorEl });
+  try {
+    await flushMicrotasks();
+    const pill = baseHarness.pills.get(mainId);
+    assert.ok(pill);
+
+    runner.render(pill.icon, makeIconProps(mainId));
+    await flushMicrotasks();
+
+    // 将 sub-finished-after-fail 转为已完成（带未读完成提醒），monitor 会保留其历史 looping 评估
+    baseHarness.emitAgentUpdate({
+      kind: "upsert",
+      agent: makeAgent("sub-finished-after-fail", {
+        title: "sub-finished-after-fail",
+        parentAgentId: mainId,
+        status: "idle",
+        requiresAttention: true,
+        attentionReason: "finished",
+        updatedAt: isoAgo(10),
+      }),
+    });
+    await flushMicrotasks();
+
+    const rowTitles = root.querySelectorAll(".sd-row").map((row) => row.querySelector(".sd-title")?.textContent);
+    assert.deepEqual(rowTitles, [
+      "sub-run-high",
+      "sub-run-blocked",
+      "sub-perm",
+      "sub-run-ok",
+      "sub-run-test-failed",
+      "sub-error",
+      "sub-finished-after-fail",
+    ]);
+  } finally {
+    runner.unmount();
+    disposePlugin();
+  }
+});
