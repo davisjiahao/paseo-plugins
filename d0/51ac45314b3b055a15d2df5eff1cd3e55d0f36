@@ -1,0 +1,19 @@
+paseo-multi-repo/server/provisioner.ts
+  s_470286e0bf52f9::t_e4e57494407db9 1627-1630,1633,1635,1642,1650-1651,1656,2105-2138,2141,2145-2146,2149-2151,2155,2159-2169,2178-2179,2186,2189-2205,2298-2314,2359-2370,2373-2376,2378,2380,2384,2387,2395-2396,2411-2430,2984-3004
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612012045.42",
+  "base_commit_sha": "d051ac45314b3b055a15d2df5eff1cd3e55d0f36",
+  "prompts": {},
+  "sessions": {
+    "s_470286e0bf52f9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3010ab35-eaf8-449f-83df-4d51ea8ee21a",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
