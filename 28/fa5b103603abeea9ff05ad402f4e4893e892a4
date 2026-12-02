@@ -1,0 +1,27 @@
+docs/specs/sidebar-status-sort-and-fold/README.md
+  s_80e4b2e62db642::t_841c8d602c17ba 1-107
+paseo-multi-repo/client/settings/sidebar-sort-submit.ts
+  s_80e4b2e62db642::t_125fdeb8dff9df 11-12,19-20,23-50
+paseo-multi-repo/client/sidebar/atrium-primitives.tsx
+  s_80e4b2e62db642::t_b533e3b860981f 5,8,306
+paseo-multi-repo/client/sidebar/sidebar-status.ts
+  s_80e4b2e62db642::t_690c222ed5b176 1-88
+paseo-multi-repo/shared/schema.ts
+  s_80e4b2e62db642::t_dfcac7a4ea60ec 499,501-503
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "28fa5b103603abeea9ff05ad402f4e4893e892a4",
+  "prompts": {},
+  "sessions": {
+    "s_80e4b2e62db642": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f0b10788-443c-4848-9706-cb65a3394822",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
