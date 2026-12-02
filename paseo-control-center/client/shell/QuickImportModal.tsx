@@ -33,6 +33,7 @@ import { createQuickImportOperations } from "./quick-import-operations"; // 用�
 import {
   PCC_FONT_SIZE,
   PCC_FONT_WEIGHT,
+  PCC_MODAL_BACKDROP_COLOR,
   PCC_RADIUS,
   PCC_SPACING,
   type SemanticTone,
@@ -157,9 +158,11 @@ const modalStyles = StyleSheet.create({ // 纯 RN 弹窗样式表（全量引用
     fontWeight: PCC_FONT_WEIGHT.semibold,
   },
   listBox: {
-    maxHeight: 280,
     borderRadius: PCC_RADIUS.item,
     borderWidth: 1,
+  },
+  listBoxNativeScroll: {
+    maxHeight: 280,
   },
   itemRow: {
     flexDirection: "row",
@@ -433,6 +436,13 @@ export function QuickImportModal({
             .map((d) => d.safeName)
             .join("、")}`,
         );
+      }
+      if (outcome.ambiguousCandidateGroups.length > 0) {
+        for (const group of outcome.ambiguousCandidateGroups) {
+          hints.push(
+            `路由组「${item.safeName}」存在多个候选账号（${group.map((d) => d.safeName).join("、")}），未自动全勾，请仅勾选 1 个目标账号`,
+          );
+        }
       }
       if (outcome.missingOrUnselectableDependencies.length > 0) {
         hints.push(
@@ -808,10 +818,10 @@ export function QuickImportModal({
       <PreviewList
         style={[
           modalStyles.listBox,
+          isWeb ? { overflow: "hidden" } : modalStyles.listBoxNativeScroll,
           {
             borderColor: theme.colors.border,
             backgroundColor: theme.colors.surface0,
-            ...(isWeb ? { maxHeight: undefined } : {}),
           },
         ]}
       >
@@ -836,6 +846,7 @@ export function QuickImportModal({
             const secretColor = secretMeta ? resolveThemeToneColor(theme, secretMeta.tone) : null;
             const skipLabel = formatImportSkipCodeLabel(item.skipCode);
             const isHighlightedDep = dependencySummary.highlightedMissingDepIds.has(item.itemId);
+            const isAmbiguousDep = dependencySummary.ambiguousCandidateIds.has(item.itemId);
             const isUnresolvedGroup = dependencySummary.unresolvedGroupIds.has(item.itemId);
 
             return (
@@ -917,7 +928,7 @@ export function QuickImportModal({
                           ]}
                         >
                           <Text style={[modalStyles.badgeText, { color: theme.colors.statusWarning }]}>
-                            路由组依赖
+                            {isAmbiguousDep ? "候选多选一（仅勾 1 项）" : "路由组依赖"}
                           </Text>
                         </View>
                       )}
@@ -1208,7 +1219,7 @@ export function QuickImportModal({
           color: theme.colors.foreground,
         }}
       >
-        <style>{`dialog[data-pcc-quick-import-dialog]::backdrop { background: rgba(0, 0, 0, 0.55); }`}</style>
+        <style>{`dialog[data-pcc-quick-import-dialog]::backdrop { background: ${PCC_MODAL_BACKDROP_COLOR}; }`}</style>
         {open && (
           <div
             data-testid="pcc-quick-import-modal"
@@ -1226,6 +1237,7 @@ export function QuickImportModal({
                 gap: PCC_SPACING.sm,
                 padding: `${PCC_SPACING.lg}px 24px`,
                 borderBottom: `1px solid ${theme.colors.border}`,
+                flexShrink: 0,
               }}
             >
               <Icon name="Download" size={18} color={theme.colors.accent} />
@@ -1258,6 +1270,7 @@ export function QuickImportModal({
             <div
               data-testid="pcc-import-scroll"
               style={{
+                flex: 1,
                 overflowY: "auto",
                 overscrollBehaviorY: "contain",
                 minHeight: 0,
@@ -1272,6 +1285,7 @@ export function QuickImportModal({
                   ? `${PCC_SPACING.sm}px ${PCC_SPACING.lg}px ${PCC_SPACING.lg}px`
                   : `${PCC_SPACING.sm}px 24px ${PCC_SPACING.lg}px`,
                 borderTop: `1px solid ${theme.colors.border}`,
+                flexShrink: 0,
               }}
             >
               {footer}

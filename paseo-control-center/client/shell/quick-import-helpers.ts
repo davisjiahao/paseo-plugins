@@ -22,6 +22,7 @@ export interface RoutingGroupDependencyAlert { // 单个已选中路由组的依
   readonly groupName: string; // 路由组展示名
   readonly unselectedSelectableDeps: readonly ImportPreviewItem[]; // 可勾选但尚未勾选的同批依赖账号
   readonly unselectableOrMissingDepIds: readonly string[]; // 不可勾选（非 existing）或扫描缺失的依赖账号 ID
+  readonly ambiguousCandidateGroups: ReadonlyArray<readonly ImportPreviewItem[]>; // 存在多候选歧义的依赖账号组（需用户仅择一勾选）
   readonly message: string; // 面向用户的中文清晰提示文案
 }
 
@@ -29,12 +30,14 @@ export interface RoutingGroupDependencySummary { // 全局路由组依赖联动�
   readonly alerts: readonly RoutingGroupDependencyAlert[]; // 需要向用户展示的告警列表
   readonly unresolvedGroupIds: ReadonlySet<string>; // 存在未解决依赖的已选路由组 ID 集合
   readonly highlightedMissingDepIds: ReadonlySet<string>; // 需高亮提示的未选或不可选依赖账号 ID 集合
-  readonly canAutoSyncCount: number; // 可通过「一键同步依赖」自动补选的账号数量
+  readonly ambiguousCandidateIds: ReadonlySet<string>; // 处于多选一歧义中的候选账号 ID 集合（提示仅勾选 1 个目标账号）
+  readonly canAutoSyncCount: number; // 可通过「一键同步依赖」自动补选的账号数量（不含多候选歧义组）
 }
 
 export interface ToggleImportItemResult { // 切换单个导入条目勾选态的完整输出
   readonly nextSelectedIds: Set<string>; // 更新后的跨源勾选集合
   readonly autoSelectedDependencies: readonly ImportPreviewItem[]; // 勾选路由组时自动同步勾选的同批依赖账号
+  readonly ambiguousCandidateGroups: ReadonlyArray<readonly ImportPreviewItem[]>; // 多候选账号歧义组（禁止自动全勾，需用户择一）
   readonly missingOrUnselectableDependencies: readonly ImportPreviewItem[]; // 无法自动勾选的冲突/缺失依赖账号
   readonly missingUnknownDepIds: readonly string[]; // 当前预览批中未出现的缺失依赖 ID
   readonly dependentGroupConflictNotice: string | null; // 取消勾选被选中路由组依赖的账号时生成的清晰提示
@@ -111,7 +114,48 @@ export function collectAllImportItems(sources: readonly ImportSourcePreview[]): 
   return out;
 }
 
-export function toggleImportItemSelection(params: { // 切换单个导入条目勾选，并执行 routing_group 依赖联动勾选或取消依赖警告
+function resolveDependencyCandidateGroupKey(depId: string, dep: ImportPreviewItem | undefined): string { // 将同一来源账号的多条登录候选归为同一消歧组，防止勾选路由组时自动全勾
+  if (depId.startsWith("magpie-login:")) {
+    const parts = depId.split(":");
+    if (parts.length >= 2) {
+      return `login:${parts[0]}:${parts[1]}`; // 如 magpie-login:zcode:* 归入同一 zcode 候选组
+    }
+  }
+  if (dep?.endpointHint) {
+    return `endpoint:${dep.sourceId}:${dep.transportOrProtocol}:${dep.endpointHint}`; // 同源同协议同端点的多 Key 候选归入同一组
+  }
+  return `single:${depId}`; // 独立账号各自成组
+}
+
+function partitionRoutingGroupDependencies( // 按候选组拆分依赖 ID：单候选无歧义 vs 多候选歧义组
+  item: ImportPreviewItem,
+  itemById: ReadonlyMap<string, ImportPreviewItem>,
+): {
+  readonly groups: ReadonlyArray<readonly ImportPreviewItem[]>;
+  readonly unknownDepIds: readonly string[];
+} {
+  const depIds = item.dependencyIds ?? [];
+  const grouped = new Map<string, ImportPreviewItem[]>();
+  const unknownDepIds: string[] = [];
+
+  for (const depId of depIds) {
+    const dep = itemById.get(depId);
+    if (!dep) {
+      unknownDepIds.push(depId);
+      continue;
+    }
+    const key = resolveDependencyCandidateGroupKey(depId, dep);
+    const bucket = grouped.get(key);
+    if (bucket) {
+      bucket.push(dep);
+    } else {
+      grouped.set(key, [dep]);
+    }
+  }
+  return { groups: [...grouped.values()], unknownDepIds };
+}
+
+export function toggleImportItemSelection(params: { // 切换单个导入条目勾选，并执行 routing_group 依赖联动勾选（多候选歧义时不自动全勾）或取消依赖警告
   readonly item: ImportPreviewItem;
   readonly selectedIds: ReadonlySet<string>;
   readonly allItems: readonly ImportPreviewItem[];
@@ -122,6 +166,7 @@ export function toggleImportItemSelection(params: { // 切换单个导入条目�
     return {
       nextSelectedIds,
       autoSelectedDependencies: [],
+      ambiguousCandidateGroups: [],
       missingOrUnselectableDependencies: [],
       missingUnknownDepIds: [],
       dependentGroupConflictNotice: null,
@@ -133,26 +178,41 @@ export function toggleImportItemSelection(params: { // 切换单个导入条目�
   if (!nextSelectedIds.has(item.itemId)) {
     nextSelectedIds.add(item.itemId); // 勾选当前条目
     const autoSelectedDependencies: ImportPreviewItem[] = []; // 记录本次自动联动的依赖账号
+    const ambiguousCandidateGroups: Array<readonly ImportPreviewItem[]> = []; // 记录存在多选一歧义的候选组
     const missingOrUnselectableDependencies: ImportPreviewItem[] = []; // 记录不可自动勾选的依赖账号
     const missingUnknownDepIds: string[] = []; // 记录扫描列表中缺失的依赖 ID
 
     if (item.kind === "routing_group" && item.dependencyIds && item.dependencyIds.length > 0) {
-      for (const depId of item.dependencyIds) {
-        const dep = itemById.get(depId); // 查找同批依赖账号
-        if (!dep) {
-          missingUnknownDepIds.push(depId); // 同批中未扫到该依赖账号
+      const { groups, unknownDepIds } = partitionRoutingGroupDependencies(item, itemById);
+      missingUnknownDepIds.push(...unknownDepIds);
+
+      for (const candidates of groups) {
+        const usableCandidates = candidates.filter((c) => c.selectable || c.status === "existing");
+        if (usableCandidates.length > 1) {
+          // 存在多个可用候选账号时（如 2 条 ZCode 登录记录），若用户尚未明确只选 1 个，绝不自动全勾
+          const alreadyCheckedUsable = usableCandidates.filter(
+            (c) => c.status === "existing" || nextSelectedIds.has(c.itemId),
+          );
+          if (alreadyCheckedUsable.length !== 1) {
+            ambiguousCandidateGroups.push(usableCandidates);
+          }
           continue;
         }
-        if (dep.status === "existing") {
+        if (usableCandidates.length === 0) {
+          missingOrUnselectableDependencies.push(...candidates);
+          continue;
+        }
+        const sole = usableCandidates[0]!;
+        if (sole.status === "existing") {
           continue; // 目标已存在于控制中心，无需重复勾选
         }
-        if (dep.selectable) {
-          if (!nextSelectedIds.has(dep.itemId)) {
-            nextSelectedIds.add(dep.itemId); // 自动同步勾选未选中的同批依赖账号
-            autoSelectedDependencies.push(dep);
+        if (sole.selectable) {
+          if (!nextSelectedIds.has(sole.itemId)) {
+            nextSelectedIds.add(sole.itemId); // 仅当唯一候选无歧义时自动同步勾选
+            autoSelectedDependencies.push(sole);
           }
         } else {
-          missingOrUnselectableDependencies.push(dep); // 冲突/不支持等不可选状态需提示用户
+          missingOrUnselectableDependencies.push(sole);
         }
       }
     }
@@ -160,6 +220,7 @@ export function toggleImportItemSelection(params: { // 切换单个导入条目�
     return {
       nextSelectedIds,
       autoSelectedDependencies,
+      ambiguousCandidateGroups,
       missingOrUnselectableDependencies,
       missingUnknownDepIds,
       dependentGroupConflictNotice: null,
@@ -187,13 +248,14 @@ export function toggleImportItemSelection(params: { // 切换单个导入条目�
   return {
     nextSelectedIds,
     autoSelectedDependencies: [],
+    ambiguousCandidateGroups: [],
     missingOrUnselectableDependencies: [],
     missingUnknownDepIds: [],
     dependentGroupConflictNotice,
   };
 }
 
-export function selectAllVisibleImportItems(params: { // 全选当前可见可导入条目，并自动连带勾选选中路由组依赖的同批可选账号
+export function selectAllVisibleImportItems(params: { // 全选当前可见可导入条目，并仅对无歧义单候选路由组依赖自动补选（多候选歧义组禁止自动全勾）
   readonly visibleItems: readonly ImportPreviewItem[];
   readonly selectedIds: ReadonlySet<string>;
   readonly allItems: readonly ImportPreviewItem[];
@@ -204,10 +266,14 @@ export function selectAllVisibleImportItems(params: { // 全选当前可见可�
     if (!item.selectable) continue; // 跳过不可导入项
     next.add(item.itemId); // 勾选可见条目
     if (item.kind === "routing_group" && item.dependencyIds) {
-      for (const depId of item.dependencyIds) {
-        const dep = itemById.get(depId); // 查找跨分类的同批依赖账号
-        if (dep && dep.selectable && dep.status !== "existing") {
-          next.add(dep.itemId); // 联动补选可选依赖账号防止漏选失败
+      const { groups } = partitionRoutingGroupDependencies(item, itemById);
+      for (const candidates of groups) {
+        const usable = candidates.filter((c) => c.selectable || c.status === "existing");
+        if (usable.length === 1) {
+          const sole = usable[0]!;
+          if (sole.selectable && sole.status !== "existing") {
+            next.add(sole.itemId); // 仅对唯一无歧义依赖自动补选
+          }
         }
       }
     }
@@ -215,7 +281,7 @@ export function selectAllVisibleImportItems(params: { // 全选当前可见可�
   return next;
 }
 
-export function computeRoutingGroupDependencyHints( // 分析当前已选路由组的依赖完整性并生成高亮集合与一键同步计数
+export function computeRoutingGroupDependencyHints( // 分析当前已选路由组的依赖完整性与多候选歧义，生成高亮集合与一键同步计数
   selectedIds: ReadonlySet<string>,
   allItems: readonly ImportPreviewItem[],
 ): RoutingGroupDependencySummary {
@@ -223,37 +289,74 @@ export function computeRoutingGroupDependencyHints( // 分析当前已选路由�
   const alerts: RoutingGroupDependencyAlert[] = []; // 告警详情列表
   const unresolvedGroupIds = new Set<string>(); // 未完全满足依赖的路由组集合
   const highlightedMissingDepIds = new Set<string>(); // 需在列表中高亮的依赖条目集合
-  const syncableIdSet = new Set<string>(); // 去重统计可自动补选的账号数量
+  const ambiguousCandidateIds = new Set<string>(); // 处于多候选歧义中的账号 ID 集合
+  const syncableIdSet = new Set<string>(); // 去重统计可自动补选的无歧义账号数量
 
   for (const item of allItems) {
     if (item.kind !== "routing_group" || !selectedIds.has(item.itemId) || !item.dependencyIds?.length) {
       continue; // 仅检测已勾选且声明了依赖的路由组
     }
+    const { groups, unknownDepIds } = partitionRoutingGroupDependencies(item, itemById);
     const unselectedSelectableDeps: ImportPreviewItem[] = [];
-    const unselectableOrMissingDepIds: string[] = [];
+    const unselectableOrMissingDepIds: string[] = [...unknownDepIds];
+    const ambiguousCandidateGroups: Array<readonly ImportPreviewItem[]> = [];
 
-    for (const depId of item.dependencyIds) {
-      const dep = itemById.get(depId);
-      if (!dep) {
-        unselectableOrMissingDepIds.push(depId); // 扫描列表中未找到
-        highlightedMissingDepIds.add(depId);
+    for (const unknownId of unknownDepIds) {
+      highlightedMissingDepIds.add(unknownId);
+    }
+
+    for (const candidates of groups) {
+      const usable = candidates.filter((c) => c.selectable || c.status === "existing");
+      if (usable.length > 1) {
+        const selectedUsable = usable.filter((c) => c.status === "existing" || selectedIds.has(c.itemId));
+        if (selectedUsable.length !== 1) {
+          ambiguousCandidateGroups.push(usable);
+          for (const cand of usable) {
+            highlightedMissingDepIds.add(cand.itemId);
+            ambiguousCandidateIds.add(cand.itemId);
+          }
+        }
         continue;
       }
-      if (dep.status === "existing" || selectedIds.has(dep.itemId)) {
+
+      if (usable.length === 0) {
+        for (const cand of candidates) {
+          highlightedMissingDepIds.add(cand.itemId);
+          unselectableOrMissingDepIds.push(cand.itemId);
+        }
+        continue;
+      }
+
+      const sole = usable[0]!;
+      if (sole.status === "existing" || selectedIds.has(sole.itemId)) {
         continue; // 已存在控制中心或已同批勾选，视为依赖就绪
       }
-      highlightedMissingDepIds.add(dep.itemId); // 标记需要高亮展示的未就绪依赖
-      if (dep.selectable) {
-        unselectedSelectableDeps.push(dep); // 可自动同步勾选
-        syncableIdSet.add(dep.itemId);
+      highlightedMissingDepIds.add(sole.itemId); // 标记需要高亮展示的未就绪依赖
+      if (sole.selectable) {
+        unselectedSelectableDeps.push(sole); // 仅单候选无歧义项允许一键同步
+        syncableIdSet.add(sole.itemId);
       } else {
-        unselectableOrMissingDepIds.push(dep.itemId); // 不可勾选（冲突/不支持）
+        unselectableOrMissingDepIds.push(sole.itemId);
       }
     }
 
-    if (unselectedSelectableDeps.length > 0 || unselectableOrMissingDepIds.length > 0) {
-      unresolvedGroupIds.add(item.itemId); // 标记该路由组当前存在未满足依赖
+    if (
+      unselectedSelectableDeps.length > 0 ||
+      unselectableOrMissingDepIds.length > 0 ||
+      ambiguousCandidateGroups.length > 0
+    ) {
+      unresolvedGroupIds.add(item.itemId); // 标记该路由组当前存在未满足依赖或歧义
       const parts: string[] = []; // 拼接中文原因说明
+      if (ambiguousCandidateGroups.length > 0) {
+        for (const group of ambiguousCandidateGroups) {
+          const selectedCountInGroup = group.filter(
+            (c) => c.status === "existing" || selectedIds.has(c.itemId),
+          ).length;
+          parts.push(
+            `存在 ${group.length} 个候选账号（${group.map((d) => d.safeName).join("、")}），请仅勾选 1 个目标账号（当前已选 ${selectedCountInGroup} 个）`,
+          );
+        }
+      }
       if (unselectedSelectableDeps.length > 0) {
         parts.push(`未勾选依赖账号：${unselectedSelectableDeps.map((d) => d.safeName).join("、")}`);
       }
@@ -266,6 +369,7 @@ export function computeRoutingGroupDependencyHints( // 分析当前已选路由�
         groupName: item.safeName,
         unselectedSelectableDeps,
         unselectableOrMissingDepIds,
+        ambiguousCandidateGroups,
         message: `路由组「${item.safeName}」${parts.join("；")}`,
       });
     }
@@ -275,6 +379,7 @@ export function computeRoutingGroupDependencyHints( // 分析当前已选路由�
     alerts,
     unresolvedGroupIds,
     highlightedMissingDepIds,
+    ambiguousCandidateIds,
     canAutoSyncCount: syncableIdSet.size,
   };
 }

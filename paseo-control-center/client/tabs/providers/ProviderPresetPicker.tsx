@@ -35,6 +35,7 @@ export interface ProviderPresetPickerProps { // 预设选择器组件属性定�
   onSelectRestrictedOnly: (provider: ProviderPresetEntry) => void;
   onSelectCustom: () => void;
   onStartOAuth: (oauthProvider: ProviderOAuthId) => void;
+  oauthBusy?: boolean; // OAuth 启动或提交期间同步禁用预设入口，防止绕过面板忙态
 }
 
 const MAX_VISIBLE_SEARCH_RESULTS = 18; // 限制单次展开渲染上限以保证宽窄视口滚动流畅
@@ -47,6 +48,7 @@ export function ProviderPresetPicker({
   onSelectRestrictedOnly,
   onSelectCustom,
   onStartOAuth,
+  oauthBusy = false,
 }: ProviderPresetPickerProps) {
   const [searchQuery, setSearchQuery] = useState(""); // 本地搜索词（纯前端零网络过滤）
   const [dropdownOpen, setDropdownOpen] = useState(false); // 全部结果列表展开开关
@@ -537,8 +539,17 @@ export function ProviderPresetPicker({
                         <Pressable
                           testID={`pcc-restricted-oauth-${item.oauthProvider}-${item.id}`}
                           accessibilityRole="button"
+                          accessibilityState={{ disabled: oauthBusy }}
+                          disabled={oauthBusy}
                           onPress={() => onStartOAuth(item.oauthProvider!)}
-                          style={[styles.chip, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}
+                          style={[
+                            styles.chip,
+                            {
+                              borderColor: theme.colors.accent,
+                              backgroundColor: theme.colors.surface2,
+                              opacity: oauthBusy ? 0.5 : 1,
+                            },
+                          ]}
                         >
                           <Text style={[styles.chipText, { color: theme.colors.accent }]}>
                             使用 {item.oauthProvider} OAuth 登录

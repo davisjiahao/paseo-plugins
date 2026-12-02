@@ -145,8 +145,8 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     [],
   );
 
-  const handleAddDraftEntry = useCallback(() => { // 在结构化表单末尾追加一条默认空白 Hook 条目
-    setStructuredDrafts((prev) => [...prev, createEmptyStructuredHookEntryDraft(prev.length)]);
+  const handleAddDraftEntry = useCallback((targetId?: CliHookGroupItem["targetId"]) => { // 在结构化表单末尾追加一条对齐当前 CLI 格式的空白 Hook 条目
+    setStructuredDrafts((prev) => [...prev, createEmptyStructuredHookEntryDraft(prev.length, targetId)]);
     setEditError(null);
   }, []);
 
@@ -581,7 +581,7 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
                         <Pressable
                           testID={`pcc-hook-entry-add-${group.groupId}`}
                           accessibilityRole="button"
-                          onPress={handleAddDraftEntry}
+                          onPress={() => handleAddDraftEntry(group.targetId)}
                           style={[
                             styles.button,
                             { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface0 },
@@ -739,26 +739,53 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
 
                                   <View style={[styles.fieldBlock, { flex: 2, minWidth: isCompact ? undefined : 220 }]}>
                                     <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
-                                      执行命令（command）
+                                      执行命令（{draft.commandSource === "nested_hooks_first" ? "hooks[0].command" : "command"}）
                                     </Text>
-                                    <TextInput
-                                      testID={`pcc-hook-entry-command-${group.groupId}-${idx}`}
-                                      value={draft.command}
-                                      onChangeText={(text) =>
-                                        handleUpdateDraftField(draft.id, { command: text })
-                                      }
-                                      placeholder="输入 Hook 执行命令"
-                                      placeholderTextColor={theme.colors.foregroundMuted}
-                                      style={[
-                                        styles.singleInput,
-                                        styles.monoInput,
-                                        {
-                                          borderColor: theme.colors.border,
-                                          backgroundColor: theme.colors.surface1,
-                                          color: theme.colors.foreground,
-                                        },
-                                      ]}
-                                    />
+                                    {draft.structuredUnsupportedReason ? (
+                                      <View
+                                        testID={`pcc-hook-entry-unsupported-${group.groupId}-${idx}`}
+                                        style={{ gap: PCC_SPACING.xs }}
+                                      >
+                                        <Text style={[styles.captionText, { color: theme.colors.statusWarning }]}>
+                                          {draft.structuredUnsupportedReason}
+                                        </Text>
+                                        <Pressable
+                                          accessibilityRole="button"
+                                          onPress={() => handleSwitchEditorMode("json")}
+                                          style={[
+                                            styles.compactButton,
+                                            {
+                                              alignSelf: "flex-start",
+                                              borderColor: theme.colors.statusWarning,
+                                              backgroundColor: theme.colors.surface1,
+                                            },
+                                          ]}
+                                        >
+                                          <Text style={[styles.captionText, { color: theme.colors.statusWarning }]}>
+                                            切换高级 JSON 编辑
+                                          </Text>
+                                        </Pressable>
+                                      </View>
+                                    ) : (
+                                      <TextInput
+                                        testID={`pcc-hook-entry-command-${group.groupId}-${idx}`}
+                                        value={draft.command}
+                                        onChangeText={(text) =>
+                                          handleUpdateDraftField(draft.id, { command: text })
+                                        }
+                                        placeholder="输入 Hook 执行命令"
+                                        placeholderTextColor={theme.colors.foregroundMuted}
+                                        style={[
+                                          styles.singleInput,
+                                          styles.monoInput,
+                                          {
+                                            borderColor: theme.colors.border,
+                                            backgroundColor: theme.colors.surface1,
+                                            color: theme.colors.foreground,
+                                          },
+                                        ]}
+                                      />
+                                    )}
                                   </View>
                                 </View>
                               </View>

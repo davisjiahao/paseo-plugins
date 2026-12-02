@@ -442,3 +442,131 @@ test("T05b/4 · QuickImport pcc.import.apply 全部错误码与 rollbackWarnings
   assert.match(warnings[0]!, /acc-1/);
   assert.deepEqual(formatRollbackWarnings([]), []);
 });
+
+test("T06/P1-7 · QuickImport 存在 2 个 ZCode 候选与 simple 路由组时不自动全勾并提示择一消歧", () => {
+  const zcodeA = makePreviewItem({
+    itemId: "magpie-login:zcode:login-1",
+    kind: "provider",
+    safeName: "ZCode 账号 A",
+    endpointHint: "https://open.bigmodel.cn/api/anthropic",
+    secretStatus: "present",
+    defaultSelected: false,
+  });
+  const zcodeB = makePreviewItem({
+    itemId: "magpie-login:zcode:login-2",
+    kind: "provider",
+    safeName: "ZCode 账号 B",
+    endpointHint: "https://open.bigmodel.cn/api/anthropic",
+    secretStatus: "present",
+    defaultSelected: false,
+  });
+  const simpleGroup = makePreviewItem({
+    itemId: "magpie:routing_group:simple",
+    kind: "routing_group",
+    safeName: "simple",
+    transportOrProtocol: "routing_group",
+    defaultSelected: false,
+    dependencyIds: [zcodeA.itemId, zcodeB.itemId],
+  });
+  const allItems = [zcodeA, zcodeB, simpleGroup];
+
+  // 1. 勾选 simple 组时绝不自动把两个 ZCode 候选全勾上
+  const checkSimple = toggleImportItemSelection({
+    item: simpleGroup,
+    selectedIds: new Set(),
+    allItems,
+  });
+  assert.equal(checkSimple.nextSelectedIds.has(simpleGroup.itemId), true);
+  assert.equal(checkSimple.nextSelectedIds.has(zcodeA.itemId), false, "多候选歧义下不得自动勾选候选 A");
+  assert.equal(checkSimple.nextSelectedIds.has(zcodeB.itemId), false, "多候选歧义下不得自动勾选候选 B");
+  assert.equal(checkSimple.autoSelectedDependencies.length, 0);
+  assert.equal(checkSimple.ambiguousCandidateGroups.length, 1);
+
+  // 2. 全局依赖提示应高亮两个候选账号，提示「仅勾选 1 个目标账号」，且不得开放一键全同步
+  const hintsBefore = computeRoutingGroupDependencyHints(checkSimple.nextSelectedIds, allItems);
+  assert.equal(hintsBefore.unresolvedGroupIds.has(simpleGroup.itemId), true);
+  assert.equal(hintsBefore.ambiguousCandidateIds.has(zcodeA.itemId), true);
+  assert.equal(hintsBefore.ambiguousCandidateIds.has(zcodeB.itemId), true);
+  assert.equal(hintsBefore.canAutoSyncCount, 0, "多候选歧义组禁止纳入一键同步计数");
+  assert.match(hintsBefore.alerts[0]?.message ?? "", /仅勾选 1 个目标账号/);
+
+  // 3. 全选可见路由组时同样不得自动全勾两个 ZCode 候选
+  const selectAllRes = selectAllVisibleImportItems({
+    visibleItems: [simpleGroup],
+    selectedIds: new Set(),
+    allItems,
+  });
+  assert.equal(selectAllRes.has(simpleGroup.itemId), true);
+  assert.equal(selectAllRes.has(zcodeA.itemId), false);
+  assert.equal(selectAllRes.has(zcodeB.itemId), false);
+
+  // 4. 用户手动仅勾选其中 1 个目标账号（zcodeB）后自动消歧就绪
+  const disambiguatedSelected = new Set([simpleGroup.itemId, zcodeB.itemId]);
+  const hintsAfterOne = computeRoutingGroupDependencyHints(disambiguatedSelected, allItems);
+  assert.equal(hintsAfterOne.unresolvedGroupIds.has(simpleGroup.itemId), false);
+  assert.equal(hintsAfterOne.alerts.length, 0);
+
+  // 5. 若两个候选都被同时勾选，仍属于多选歧义未解决态并提示仅选 1 个
+  const bothSelected = new Set([simpleGroup.itemId, zcodeA.itemId, zcodeB.itemId]);
+  const hintsBoth = computeRoutingGroupDependencyHints(bothSelected, allItems);
+  assert.equal(hintsBoth.unresolvedGroupIds.has(simpleGroup.itemId), true);
+  assert.match(hintsBoth.alerts[0]?.message ?? "", /仅勾选 1 个目标账号/);
+});
+
+test("T06/P1-8 · HooksTab 结构化编辑原生 Claude/Codex hooks[].command 嵌套结构并禁止误写顶层伪 command", () => {
+  // 使用 tests/hooks/preview-and-lock.test.ts 同款真实 Claude/Codex 事件条目夹具（无顶层 command）
+  const nativeClaudeAndCodexEntries: Array<Record<string, unknown>> = [
+    {
+      __event: "PreToolUse",
+      __index: 1,
+      matcher: "Bash",
+      _source: "user",
+      customMeta: "keep-claude",
+      hooks: [{ type: "command", command: "echo claude-user-old", timeout: 3000 }],
+    },
+    {
+      __event: "PreToolUse",
+      __index: 1,
+      matcher: "Bash",
+      xUserField: "keep-codex",
+      hooks: [
+        { type: "command", command: "echo codex-first", _source: "user" },
+        { type: "command", command: "echo codex-second", _source: "user" },
+      ],
+    },
+  ];
+
+  const drafts = hookEntriesToFormDrafts(nativeClaudeAndCodexEntries);
+  assert.equal(drafts.length, 2);
+
+  // 首条单嵌套 hook 必须准确解析出 hooks[0].command
+  assert.equal(drafts[0]!.commandSource, "nested_hooks_first");
+  assert.equal(drafts[0]!.command, "echo claude-user-old");
+  assert.equal(drafts[0]!.structuredUnsupportedReason, undefined);
+
+  // 第二条含多个子 hook 的复杂条目必须标记为需切高级 JSON，禁止误写顶层 command
+  assert.equal(drafts[1]!.commandSource, "unsupported");
+  assert.match(drafts[1]!.structuredUnsupportedReason ?? "", /高级 JSON/);
+
+  // 修改首条嵌套命令后序列化写回：必须精确改写 hooks[0].command 且绝不凭空注入顶层 command
+  const editedDrafts = [
+    {
+      ...drafts[0]!,
+      matcher: "Bash|Edit",
+      command: "echo claude-user-updated",
+    },
+    drafts[1]!,
+  ];
+  const serialized = formDraftsToHookEntries(editedDrafts);
+
+  assert.equal("command" in serialized[0]!, false, "原生 Claude/Codex 条目写回绝不能凭空塞入顶层 command");
+  assert.equal(serialized[0]!.matcher, "Bash|Edit");
+  assert.equal(serialized[0]!.customMeta, "keep-claude");
+  assert.deepEqual(serialized[0]!.hooks, [
+    { type: "command", command: "echo claude-user-updated", timeout: 3000 },
+  ]);
+
+  // 复杂多子 hook 条目经结构化往返后必须 100% 保持原嵌套数组且无顶层 command 污染
+  assert.equal("command" in serialized[1]!, false);
+  assert.deepEqual(serialized[1]!.hooks, nativeClaudeAndCodexEntries[1]!.hooks);
+});

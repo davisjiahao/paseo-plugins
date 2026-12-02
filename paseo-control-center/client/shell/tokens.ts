@@ -37,6 +37,8 @@ export const PCC_FONT_WEIGHT = { // 全站统一字重阶梯
 
 export const PCC_COMPACT_BREAKPOINT = 640; // 窄视口断点阈值（小于 640px 切换紧凑模式）
 
+export const PCC_MODAL_BACKDROP_COLOR = "rgba(0, 0, 0, 0.55)"; // 统一弹窗遮罩语义色 Token，供原生 dialog 等弹窗复用（零组件内散落硬编码）
+
 export type SemanticTone = "success" | "warning" | "danger" | "muted" | "accent"; // 全站语义色调枚举（仅映射 theme.colors.*）
 
 export interface StatusBadgeMeta { // 中文状态徽标统一元数据

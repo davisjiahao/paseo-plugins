@@ -34,11 +34,15 @@ export interface PaseoLogItem { // Paseo 生命周期脱敏执行日志条目
   readonly detail?: string; // 脱敏后的详情摘要
 }
 
+export type StructuredHookCommandSource = "top_level" | "nested_hooks_first" | "unsupported"; // 命令字段来源：顶层 command、Claude/Codex 嵌套 hooks[0].command 或需高级 JSON 编辑的复杂结构
+
 export interface StructuredHookEntryDraft { // 单条 Hook 的结构化编辑表单草稿
   readonly id: string; // 前端渲染稳定标识（写回 JSON 时忽略）
   readonly event: string; // 事件名（如 PreToolUse / PostToolUse）
   readonly matcher: string; // 匹配器表达式（如 * / Bash）
   readonly command: string; // 执行命令字符串
+  readonly commandSource: StructuredHookCommandSource; // 记录命令原始层级，写回时严格对齐原层级不误造顶层 command
+  readonly structuredUnsupportedReason?: string; // 复杂多子项或非标准条目提示切回高级 JSON 的原因
   readonly extraFields: Record<string, unknown>; // 保留的未识别扩展字段与内部定位键（如 __index / customMeta / timeout / hooks）
   readonly hadTopLevelEvent: boolean; // 原条目是否显式携带顶层 event 字段
   readonly hadInternalEvent: boolean; // 原条目是否显式携带 __event 定位字段
@@ -120,15 +124,24 @@ export function getPaseoLogStatusMeta(status: "ok" | "error"): StatusBadgeMeta {
     : { label: "异常", tone: "danger" }; // 单次执行异常
 }
 
-export function createEmptyStructuredHookEntryDraft(indexSeed = 0): StructuredHookEntryDraft { // 创建一条默认可编辑的空白结构化 Hook 草稿
+function isPlainRecord(value: unknown): value is Record<string, unknown> { // 判断值是否为非数组普通对象
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function createEmptyStructuredHookEntryDraft( // 创建一条默认可编辑的空白结构化 Hook 草稿（按目标 CLI 对齐原生层级）
+  indexSeed = 0,
+  targetId?: CliHookTargetId,
+): StructuredHookEntryDraft {
+  const isNestedEventMapTarget = targetId === "claude" || targetId === "codex"; // Claude/Codex 原生事件条目将命令存放在 hooks[0].command
   return {
     id: `hook-entry-${Date.now().toString(36)}-${indexSeed}-${Math.random().toString(36).slice(2, 6)}`, // 生成稳定唯一 React 列表键
     event: "PreToolUse", // 默认事件名
     matcher: "*", // 默认通配匹配器
     command: "", // 默认空命令待用户填写
-    extraFields: {}, // 初始无扩展字段
-    hadTopLevelEvent: true, // 新增条目默认输出顶层 event
-    hadInternalEvent: false, // 新增条目不伪造内部 __event
+    commandSource: isNestedEventMapTarget ? "nested_hooks_first" : "top_level",
+    extraFields: isNestedEventMapTarget ? { hooks: [{ type: "command", command: "" }] } : {},
+    hadTopLevelEvent: !isNestedEventMapTarget, // Claude/Codex 按 __event 分桶写回，不注入冗余顶层 event
+    hadInternalEvent: isNestedEventMapTarget,
   };
 }
 
@@ -142,16 +155,43 @@ export function hookEntriesToFormDrafts(entries: readonly Record<string, unknown
         ? (entry.__event as string)
         : ""; // 优先读取 event，其次回退 __event
     const matcher = typeof entry.matcher === "string" ? entry.matcher : ""; // 仅提取字符串 matcher
-    const command = typeof entry.command === "string" ? entry.command : ""; // 仅提取字符串 command
+
+    let command = "";
+    let commandSource: StructuredHookCommandSource = "top_level";
+    let structuredUnsupportedReason: string | undefined;
+
+    if (typeof entry.command === "string") {
+      command = entry.command; // AGY 或扁平格式：直接读取顶层 command
+      commandSource = "top_level";
+    } else if (Array.isArray(entry.hooks)) {
+      if (
+        entry.hooks.length === 1 &&
+        isPlainRecord(entry.hooks[0]) &&
+        typeof entry.hooks[0].command === "string"
+      ) {
+        // Claude / Codex 原生结构：{ matcher?, hooks: [{ type: "command", command: "..." }], ... }
+        command = entry.hooks[0].command;
+        commandSource = "nested_hooks_first";
+      } else {
+        commandSource = "unsupported";
+        structuredUnsupportedReason =
+          entry.hooks.length > 1
+            ? `该条目包含 ${entry.hooks.length} 条嵌套子 Hook，请切换「高级 JSON」编辑以保留全部子项`
+            : "该条目嵌套 hooks 结构不含标准单条字符串 command，请切换「高级 JSON」编辑";
+      }
+    } else {
+      commandSource = "unsupported";
+      structuredUnsupportedReason = "该条目不含标准 command 结构（如插件对象或扩展字段），请切换「高级 JSON」编辑";
+    }
 
     const extraFields: Record<string, unknown> = {}; // 收集其余未识别扩展字段、非字符串字段及 __index 等定位键
     for (const [key, val] of Object.entries(entry)) {
       if (key === "event" && hadTopLevelEvent) continue; // 字符串 event 由表单字段接管
       if (key === "__event" && hadInternalEvent) continue; // 字符串 __event 由表单字段同步接管
       if (key === "matcher" && typeof val === "string") continue; // 字符串 matcher 由表单字段接管
-      if (key === "command" && typeof val === "string") continue; // 字符串 command 由表单字段接管
+      if (key === "command" && commandSource === "top_level" && typeof val === "string") continue; // 仅 top_level 模式由表单接管顶层 command
       if (val !== undefined) {
-        extraFields[key] = cloneJsonValue(val); // 深拷贝保留其余一切扩展与嵌套字段不丢失
+        extraFields[key] = cloneJsonValue(val); // 深拷贝保留其余一切扩展与嵌套字段（含 hooks[0].type/timeout/_source）不丢失
       }
     }
 
@@ -160,6 +200,8 @@ export function hookEntriesToFormDrafts(entries: readonly Record<string, unknown
       event,
       matcher,
       command,
+      commandSource,
+      ...(structuredUnsupportedReason ? { structuredUnsupportedReason } : {}),
       extraFields,
       hadTopLevelEvent,
       hadInternalEvent,
@@ -167,7 +209,11 @@ export function hookEntriesToFormDrafts(entries: readonly Record<string, unknown
   });
 }
 
-export function formDraftsToHookEntries(drafts: readonly StructuredHookEntryDraft[]): Array<Record<string, unknown>> { // 将结构化表单草稿转换回完整 JSON 条目数组（100% 保留未识别扩展字段）
+export function hasUnsupportedStructuredHookDrafts(drafts: readonly StructuredHookEntryDraft[]): boolean { // 检测是否存在需切换高级 JSON 编辑的复杂条目
+  return drafts.some((draft) => draft.commandSource === "unsupported");
+}
+
+export function formDraftsToHookEntries(drafts: readonly StructuredHookEntryDraft[]): Array<Record<string, unknown>> { // 将结构化表单草稿转换回完整 JSON 条目数组（按原结构层级回写并 100% 保留未识别扩展字段）
   return drafts.map((draft) => {
     const out: Record<string, unknown> = cloneJsonValue(draft.extraFields); // 先还原全部未知扩展字段与内部定位键
     const eventTrimmed = draft.event.trim(); // 规整事件名空白
@@ -185,9 +231,28 @@ export function formDraftsToHookEntries(drafts: readonly StructuredHookEntryDraf
     if (matcherTrimmed.length > 0) {
       out.matcher = matcherTrimmed; // 仅非空时写回 matcher
     }
-    if (commandTrimmed.length > 0) {
-      out.command = commandTrimmed; // 仅非空时写回 command
+
+    if (draft.commandSource === "nested_hooks_first") {
+      // Claude/Codex 嵌套格式：精确写回 hooks[0].command 并保留同级 type/timeout/_source，绝不凭空注入顶层伪 command
+      const existingHooks = Array.isArray(out.hooks) ? (out.hooks as unknown[]) : [];
+      if (existingHooks.length > 0 && isPlainRecord(existingHooks[0])) {
+        out.hooks = [
+          {
+            ...existingHooks[0],
+            command: commandTrimmed,
+          },
+          ...existingHooks.slice(1),
+        ];
+      } else if (commandTrimmed.length > 0) {
+        out.hooks = [{ type: "command", command: commandTrimmed }];
+      }
+      delete out.command; // 确保存储对象不残留顶层伪 command
+    } else if (draft.commandSource === "top_level") {
+      if (commandTrimmed.length > 0) {
+        out.command = commandTrimmed; // 仅 top_level 格式写回顶层 command
+      }
     }
+    // commandSource === "unsupported" 时严禁生成或修改顶层 command / 嵌套 hooks
 
     return out; // 返回完整保留未知字段的标准条目对象
   });

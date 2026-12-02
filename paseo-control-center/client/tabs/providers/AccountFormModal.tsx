@@ -60,6 +60,7 @@ export interface AccountFormModalProps { // 账号新增/编辑弹窗外部属�
   readonly discoveryError: string | null; // 模型发现脱敏错误
   readonly accountFormError: string | null; // 表单校验或提交拒绝错误
   readonly accountSubmitting: boolean; // 正在提交保存标记
+  readonly oauthBusy?: boolean; // OAuth 双入口共享忙态锁（同步禁用预设 OAuth 按钮）
   readonly onSelectVariant: (provider: ProviderPresetEntry, variant: ProviderPresetVariant) => void; // 切换预设变体
   readonly onSelectRestrictedOnly: (provider: ProviderPresetEntry) => void; // 选中仅受限预设
   readonly onSelectCustom: () => void; // 切为自定义手填模式
@@ -96,6 +97,7 @@ export function AccountFormModal({ // 账号新增/编辑弹窗组件
   discoveryError,
   accountFormError,
   accountSubmitting,
+  oauthBusy = false,
   onSelectVariant,
   onSelectRestrictedOnly,
   onSelectCustom,
@@ -151,6 +153,7 @@ export function AccountFormModal({ // 账号新增/编辑弹窗组件
             onSelectRestrictedOnly={onSelectRestrictedOnly}
             onSelectCustom={onSelectCustom}
             onStartOAuth={onStartOAuth}
+            oauthBusy={oauthBusy}
           />
 
           <View style={isWideForm ? modalStyles.twoColRow : modalStyles.stackCol}>

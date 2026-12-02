@@ -4,6 +4,11 @@ import path from "node:path"; // 构造相对源码路径
 import { afterEach, describe, it, mock } from "node:test"; // 引入 Node 原生测试框架与同源 mock.timers
 import { fileURLToPath } from "node:url"; // 将测试模块 URL 转为物理文件路径
 import {
+  createOAuthLaunchCoordinator,
+  createOAuthLaunchGateState,
+  type OAuthStartRpcResponse,
+} from "../../client/tabs/providers/oauth-launch-gate"; // 引入 OAuth 双入口共享同步门禁与代际控制器
+import {
   createOAuthPoller,
   OAUTH_HARD_DEADLINE_MS,
   OAUTH_POLL_INTERVAL_MS,
@@ -494,5 +499,106 @@ describe("T04 · 路由组可视化编排、删除受影响计算与 Token 合�
     );
     assert.equal(mainSource.includes("ConfirmModal"), true, "ProvidersTab 必须接入 ConfirmModal 二次确认");
     assert.equal(mainSource.includes("getAccountStateMeta"), true, "ProvidersTab 必须复用 tokens.ts 全中文状态映射");
+  });
+
+  it("T06/P1-9 · OAuth 面板与预设入口共享同步门禁及代际标记，乱序并发晚返回旧请求零污染", async () => {
+    const gate = createOAuthLaunchGateState();
+    const pendingStarts: Array<{
+      provider: string;
+      accountLabel: string;
+      resolve: (res: OAuthStartRpcResponse) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+
+    let busy = false;
+    let callbackDraft = "user-typed-callback-code";
+    let activeSessionId: string | null = null;
+    let activeProvider: string | null = null;
+    let pollerStartedIds: string[] = [];
+    let errors: string[] = [];
+
+    const coordinator = createOAuthLaunchCoordinator({
+      gate,
+      startOAuth: ({ provider, accountLabel }) =>
+        new Promise<OAuthStartRpcResponse>((resolve, reject) => {
+          pendingStarts.push({ provider, accountLabel, resolve, reject });
+        }),
+      resolveLabel: (provider) => `${provider}-acct`,
+      onBusyChange: (next) => {
+        busy = next;
+      },
+      onSessionStarted: ({ provider, response }) => {
+        activeSessionId = response.sessionId;
+        activeProvider = provider;
+        callbackDraft = "";
+        pollerStartedIds.push(response.sessionId);
+      },
+      onError: (msg) => {
+        if (msg) errors.push(msg);
+      },
+    });
+
+    // 1. 从「OAuth 面板」发起 A（codex）
+    const launchAPromise = coordinator.launch({ provider: "codex", source: "panel" });
+    assert.equal(busy, true, "面板发起 OAuth 后必须立即同步置忙");
+    assert.equal(pendingStarts.length, 1);
+
+    // 2. A 尚在途时从「账号预设」同步并发发起 B（claude）-> 必须被共享门禁拦截且零新请求
+    const blockedB = await coordinator.launch({ provider: "claude", source: "preset" });
+    assert.equal(blockedB, false, "A 启动期间，预设入口必须受共享同步门禁拦截");
+    assert.equal(pendingStarts.length, 1, "被门禁拦截的并发入口不得额外发 RPC");
+
+    // 3. 模拟用户先作废/取消 A 并从「账号预设」启动新请求 B（opId 推进），随后 B 先成功、A 晚返回（乱序）
+    coordinator.invalidate();
+    assert.equal(busy, false);
+
+    const launchBPromise = coordinator.launch({ provider: "claude", source: "preset" });
+    assert.equal(busy, true);
+    assert.equal(pendingStarts.length, 2);
+
+    // B 先返回成功 -> 激活 B 会话并启动 B 轮询
+    pendingStarts[1]!.resolve({
+      ok: true,
+      sessionId: "sess_B_preset",
+      authorizeUrl: "https://example.com/b",
+      callbackMode: "paste",
+      state: "state-b",
+      expiresAt: 1764763200000,
+    });
+    assert.equal(await launchBPromise, true);
+    assert.equal(busy, false);
+    assert.equal(activeSessionId, "sess_B_preset");
+    assert.equal(activeProvider, "claude");
+    assert.deepEqual(pollerStartedIds, ["sess_B_preset"]);
+
+    // 用户在 B 会话下正在输入回调草稿，此时再让预设发起 C 占位中，同时 A 迟到返回成功（与错误）
+    callbackDraft = "fresh-b-callback-draft";
+    const launchCPromise = coordinator.launch({ provider: "codex", source: "panel" });
+    assert.equal(busy, true);
+
+    // 晚返回的旧请求 A 成功回包（opId !== currentOpId）-> 必须静默丢弃：不改会话、不清草稿、不启旧轮询、不错乱解锁 busy
+    pendingStarts[0]!.resolve({
+      ok: true,
+      sessionId: "sess_A_stale",
+      authorizeUrl: "https://example.com/a",
+      callbackMode: "local",
+      state: "state-a",
+      expiresAt: 1764763200000,
+    });
+    assert.equal(await launchAPromise, false);
+    assert.equal(activeSessionId, "sess_B_preset", "晚返回旧请求 A 绝不能覆盖当前活跃会话 B");
+    assert.equal(callbackDraft, "fresh-b-callback-draft", "晚返回旧请求 A 绝不能清空粘贴草稿");
+    assert.deepEqual(pollerStartedIds, ["sess_B_preset"], "晚返回旧请求 A 绝不能启动旧轮询");
+    assert.equal(busy, true, "晚返回旧请求 A 的 finally 绝不能错乱解锁进行中的请求 C");
+    assert.equal(errors.length, 0, "晚返回旧请求 A 绝不能弹出错误提示");
+
+    // 释放 C 收尾
+    pendingStarts[2]!.resolve({
+      ok: false,
+      code: "OAUTH_CANCELLED",
+      message: "cancelled",
+    });
+    await launchCPromise;
+    assert.equal(busy, false);
   });
 });

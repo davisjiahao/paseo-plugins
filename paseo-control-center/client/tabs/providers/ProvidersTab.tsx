@@ -39,6 +39,11 @@ import {
   resolveThemeToneColor,
 } from "../../shell/tokens"; // 复用 T03 全局设计 Token 与全中文状态映射
 import { AccountFormModal } from "./AccountFormModal"; // 引入按需弹窗化的账号新增/编辑表单
+import {
+  createOAuthLaunchCoordinator,
+  createOAuthLaunchGateState,
+  type OAuthLaunchSource,
+} from "./oauth-launch-gate"; // 引入覆盖 OAuth 面板与账号预设双入口的共享同步门禁与单调代际控制器
 import { createOAuthPoller, type OAuthPollerSnapshot } from "./oauth-poller"; // 引入代际防线 OAuth 有界轮询器
 import {
   applyBaseUrlChangeToEditorState,
@@ -232,6 +237,9 @@ export function ProvidersTab({
   const [callbackDraft, setCallbackDraft] = useState(""); // 粘贴回调码输入
   const [oauthError, setOauthError] = useState<string | null>(null); // OAuth 错误提示
   const [oauthBusy, setOauthBusy] = useState(false); // OAuth 提交按钮锁
+  const oauthStartingRef = useRef(false); // 同步门禁镜像标记（防止 React 批处理窗口双入口并发重入）
+  const oauthLaunchOpIdRef = useRef(0); // 单调递增 OAuth 启动代际序号（与共享门禁同步推进）
+  const oauthLaunchGateRef = useRef(createOAuthLaunchGateState()); // 面板与预设共用的底层同步门禁状态
 
   const refreshProviders = useCallback(async () => { // 只读刷新列表（严禁覆盖任何弹窗草稿或 OAuth 输入状态）
     const seq = ++loadSeqRef.current;
@@ -246,11 +254,17 @@ export function ProvidersTab({
     }
   }, [listProviders, toast]);
 
-  useEffect(() => { // 首次挂载拉取列表并在卸载时作废模型发现守卫
+  useEffect(() => { // 首次挂载拉取列表并在卸载时作废模型发现守卫与 OAuth 启动门禁
     void refreshProviders();
     const guard = discoveryGuardRef.current;
+    const gate = oauthLaunchGateRef.current;
     return () => {
       guard.invalidate();
+      gate.currentOpId += 1;
+      gate.activeOwnerOpId = null;
+      gate.starting = false;
+      oauthStartingRef.current = false;
+      oauthLaunchOpIdRef.current = gate.currentOpId;
     };
   }, [refreshProviders]);
 
@@ -801,52 +815,66 @@ export function ProvidersTab({
     toast,
   ]);
 
-  // OAuth 授权发起、手动检查、提交回调与取消操作
-  const handleStartOAuth = useCallback( // 启动指定厂商 OAuth 授权并激活有界自动轮询
-    async (provider: OAuthProvider) => {
-      const label =
-        oauthLabelDraft.trim() ||
-        `${provider}-account-${accounts.filter((a) => a.oauthProvider === provider).length + 1}`;
-      setOauthBusy(true);
-      setOauthError(null);
-      try {
-        const res = await startOAuth({ provider, accountLabel: label });
-        if (!res.ok) {
-          setOauthError(`[${res.code}] ${res.message}`);
-          return;
-        }
-        setActiveSession({
-          sessionId: res.sessionId,
-          provider,
-          accountLabel: label,
-          authorizeUrl: res.authorizeUrl,
-          callbackMode: res.callbackMode,
-          state: res.state,
-          expiresAt: res.expiresAt,
-          status: "pending",
-        });
-        setCallbackDraft("");
-        oauthPoller.startSession({ sessionId: res.sessionId, callbackMode: res.callbackMode }); // 启动 90s 有界代际轮询
-        toast.show(
-          `${provider} OAuth 已发起（${res.callbackMode === "local" ? "自动本地回调 + 轮询" : "粘贴回调 URL"}）`,
-          { variant: "info" },
-        );
-      } catch (err) {
-        setOauthError(err instanceof Error ? err.message : "发起 OAuth 授权失败");
-      } finally {
-        setOauthBusy(false);
-      }
+  // OAuth 授权发起（双入口共享同步门禁）、手动检查、提交回调与取消操作
+  const launchOAuthWithSource = useCallback( // 由「面板按钮」与「账号预设 ProviderPresetPicker」共用的同步门禁启动入口
+    async (provider: OAuthProvider, source: OAuthLaunchSource) => {
+      const gate = oauthLaunchGateRef.current;
+      // 同步同步门禁状态：任一入口已在启动中（oauthStartingRef.current === true）时直接拒绝第二个入口，确保唯一启动写入权
+      const coordinator = createOAuthLaunchCoordinator({
+        gate,
+        startOAuth: (input) => startOAuth(input),
+        resolveLabel: (targetProvider) =>
+          oauthLabelDraft.trim() ||
+          `${targetProvider}-account-${accounts.filter((a) => a.oauthProvider === targetProvider).length + 1}`,
+        onBusyChange: (busy) => {
+          // 仅当前持有 activeOwnerOpId 写入权的票据或显式 invalidate() 允许切换忙态，防止旧请求 finally 错乱解锁
+          oauthStartingRef.current = gate.starting;
+          oauthLaunchOpIdRef.current = gate.currentOpId;
+          setOauthBusy(busy);
+        },
+        onSessionStarted: ({ provider: startedProvider, accountLabel, response: res }) => {
+          // 仅当 ticket.opId === gate.currentOpId 时才会到达此处：安全写入活跃会话、清空草稿并启动新轮询
+          setActiveSession({
+            sessionId: res.sessionId,
+            provider: startedProvider,
+            accountLabel,
+            authorizeUrl: res.authorizeUrl,
+            callbackMode: res.callbackMode,
+            state: res.state,
+            expiresAt: res.expiresAt,
+            status: "pending",
+          });
+          setCallbackDraft("");
+          oauthPoller.startSession({ sessionId: res.sessionId, callbackMode: res.callbackMode }); // 启动 90s 有界代际轮询
+          toast.show(
+            `${startedProvider} OAuth 已发起（${res.callbackMode === "local" ? "自动本地回调 + 轮询" : "粘贴回调 URL"}）`,
+            { variant: "info" },
+          );
+        },
+        onError: (msg) => setOauthError(msg),
+      });
+      await coordinator.launch({ provider, source });
     },
     [accounts, oauthLabelDraft, oauthPoller, startOAuth, toast],
   );
 
-  const handleStartOAuthFromPreset = useCallback( // 从账号弹窗预设点击 OAuth 登录时：关闭弹窗 + 切至 OAuth 分段 + 自动启动聚焦
+  const handleStartOAuth = useCallback( // 从 OAuth 授权分段按钮启动授权（走共享门禁）
+    async (provider: OAuthProvider) => {
+      await launchOAuthWithSource(provider, "panel");
+    },
+    [launchOAuthWithSource],
+  );
+
+  const handleStartOAuthFromPreset = useCallback( // 从账号弹窗预设点击 OAuth 登录时：受共享门禁约束后关窗切分段并启动
     (provider: OAuthProvider) => {
+      if (oauthStartingRef.current || oauthLaunchGateRef.current.starting) {
+        return; // 已有面板或预设入口在途启动，禁止绕过忙态重复发起
+      }
       handleCloseAccountModal(); // 关闭账号弹窗释放遮罩
       setActiveSubTab("oauth"); // 自动切至 OAuth 授权子分段
-      void handleStartOAuth(provider); // 启动并聚焦活跃 OAuth 会话卡
+      void launchOAuthWithSource(provider, "preset"); // 启动并聚焦活跃 OAuth 会话卡
     },
-    [handleCloseAccountModal, handleStartOAuth],
+    [handleCloseAccountModal, launchOAuthWithSource],
   );
 
   const handleSubmitOAuthCallback = useCallback(async () => { // 提交手动粘贴回调 URL/授权码完成换绑
@@ -1663,6 +1691,7 @@ export function ProvidersTab({
         discoveryError={discoveryError}
         accountFormError={accountFormError}
         accountSubmitting={accountSubmitting}
+        oauthBusy={oauthBusy}
         onSelectVariant={handleSelectPresetVariant}
         onSelectRestrictedOnly={handleSelectRestrictedProvider}
         onSelectCustom={handleSelectCustomMode}
