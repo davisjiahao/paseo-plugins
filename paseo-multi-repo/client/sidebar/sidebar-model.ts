@@ -1023,6 +1023,54 @@ export function isBotsProject(
   return item.kind === "directory" && item.projectDisplayName.trim() === "Bots";
 }
 
+/**
+ * 解析受管 Bot 工作区的展示名称（BO-02）：
+ * 原因：paseo-bots v0.3.1 的 ensureBotWorkspace 与 syncBotWorkspaceTitle 会将 bot.name 写入工作区 title，改名会随 snapshot 自动同步。
+ * 业务背景：只取非空 trimmed title 作为 Bot 名称；数据缺失时不回退内部目录 slug（workspace.name）或 provider，防止暴露机器标识。
+ * 影响范围：`MultiRepoSidebar.tsx` 固定 Bots 会话行、`buildUnifiedSidebarModel` 与侧栏单测。
+ */
+export function resolveBotWorkspaceDisplayName( // 导出 Bot 工作区名称解析纯函数
+  workspace: Pick<WorkspaceLike, "title" | "kind" | "directory" | "projectRootPath">, // 校验受管路径与工作区类型，防止普通同名/历史目录误把工作区 title 当 Bot 名称
+): string | null { // 存在有效受管 Bot 名称返回裁剪后字符串，否则返回 null
+  const targetPath = workspace.directory?.trim() || workspace.projectRootPath; // 与 isVisibleSidebarWorkspace 保持同一托管目录回退顺位
+  if (workspace.kind !== "directory" || !isPaseoBotsManagedPath(targetPath)) { // 仅真实 paseo-bots 托管的 directory 工作区才展示 Bot 名称
+    return null; // 普通同名/历史 Bots 目录或非 directory 工作区一律按原会话标题展示
+  }
+  const title = workspace.title?.trim(); // 裁剪前后空白，避免纯空格误判为有效 Bot 名称
+  return title && title.length > 0 ? title : null; // 非空则返回真实 Bot 名称，缺失返回 null
+} // 结束 resolveBotWorkspaceDisplayName
+
+/**
+ * 格式化直属会话行的展示与可访问标题（BO-02）：
+ * 原因：固定 Bots 区下多个不同 Bot 可能拥有同名会话（如多个「hello」），需要以「Bot 名称 · 会话标题」区分展示与无障碍名称。
+ * 业务背景：传入非空 botName 时拼接「Bot 名称 · 会话标题」；无 botName 或 Bot 名称缺失时保持原有「会话标题（回退 provider）」展示。
+ * 影响范围：`DirectWorkspaceAgentRow`、固定 Bots 区与普通/自由对话行兼容。
+ */
+export function formatDirectAgentRowTitle( // 导出直属会话行标题格式化纯函数
+  agent: Pick<AgentLike, "title" | "provider">, // 读取会话标题及缺失标题时的 provider 兜底
+  botName?: string | null, // 可选传入 Bot 展示名（仅固定 Bots 区透传）
+): string { // 返回供 UI 文本与 accessibilityLabel 共用的唯一显示标题
+  const sessionTitle = agent.title?.trim() || agent.provider; // 沿用既有直属会话标题规则：非空 title 优先，否则回退 provider
+  const trimmedBotName = botName?.trim(); // 规范化可选 Bot 名称，忽略空白串
+  return trimmedBotName ? `${trimmedBotName} · ${sessionTitle}` : sessionTitle; // 仅在 Bot 名称有效时拼接「Bot 名称 · 会话标题」
+} // 结束 formatDirectAgentRowTitle
+
+/**
+ * 判定固定「自由对话」区是否展示（BO-02 修正）：
+ * 原因：此前 0 条自由对话时把「新建对话」按钮借位放到 Bots 标题行内，导致自由对话入口与 Bots 混放。
+ * 业务背景：无搜索时即便 0 条自由对话也始终显示标准「自由对话」区及唯一「新建对话」按钮；有搜索时沿用与 Bots 相同的匹配显隐惯例。
+ * 影响范围：`MultiRepoSidebar.tsx` 固定置顶区显隐与 E2E 自由对话入口检查。
+ */
+export function shouldShowPinnedChatSection({ // 导出固定自由对话区显隐判定纯函数
+  searchQuery, // 当前侧栏筛选词
+  chatEntryCount, // 搜索过滤后命中的自由对话工作区数量
+}: {
+  readonly searchQuery: string; // 搜索输入原串
+  readonly chatEntryCount: number; // 匹配自由对话条目数
+}): boolean { // 返回是否渲染标准「自由对话」固定区
+  return !searchQuery.trim() || chatEntryCount > 0 || matchesSearchFilter(searchQuery, ["自由对话"]); // 无搜索常驻显示；搜索态命中会话或标题「自由对话」时显示
+} // 结束 shouldShowPinnedChatSection
+
 export interface UnifiedWorkspaceEntry<
   W extends WorkspaceLike = WorkspaceLike,
   A extends AgentLike = AgentLike,
@@ -1597,6 +1645,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       (workspace.project?.key ? projectByKey.get(workspace.project.key) : undefined) ??
       null;
 
+    const botDisplayName = isBotsWorkspace ? resolveBotWorkspaceDisplayName(workspace) : null; // BO-02：提取受管 Bot 名称供搜索匹配完整「Bot 名称 · 会话标题」
     const searchMatched = matchesSearchFilter(searchQuery, [
       workspace.title,
       workspace.name,
@@ -1608,6 +1657,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       meta?.slug,
       ...repos.flatMap((r) => [r.alias, r.branch]),
       ...wsAgents.map((a) => a.title),
+      ...(botDisplayName ? wsAgents.map((a) => formatDirectAgentRowTitle(a, botDisplayName)) : []), // BO-02：支持直接搜索展示态「Bot 名称 · 会话标题」
     ]);
     if (!searchMatched) {
       continue;

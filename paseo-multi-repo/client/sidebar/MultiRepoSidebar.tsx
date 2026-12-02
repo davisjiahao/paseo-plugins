@@ -96,6 +96,7 @@ import {
   buildUnifiedSidebarModel,
   buildWorkspaceRootSessionCreateOptions,
   collectSearchExpandedKeys, // MSG-001：复用纯函数计算搜索态下需要临时展开的子仓 ID 与祖先父会话键（CONTRACT-MSG001-05）
+  formatDirectAgentRowTitle, // 改动原因：引入 BO-02 直属会话行标题格式化函数；业务背景：Bots 会话展示「Bot 名称 · 会话标题」与可访问名称；影响范围：DirectWorkspaceAgentRow
   formatSubSessionCaption,
   groupAgentsByWorkspace,
   isAgentActiveStatus, // 改动原因：引入活跃会话状态判定纯函数；业务背景：向 SingleWorkspaceArchiveModal 透传侧栏运行中会话数兜底；影响范围：MultiRepoSidebar.tsx
@@ -104,6 +105,7 @@ import {
   isVisibleSidebarWorkspace, // 改动原因：引入路径白名单工作区可见性判定（BO-01）；业务背景：放行 paseo-bots 有效后台工作区并保持普通后台/归档项隐藏；影响范围：MultiRepoSidebar.tsx visibleWorkspace
   matchAgentRepoAlias,
   matchesSearchFilter,
+  resolveBotWorkspaceDisplayName, // 改动原因：引入 BO-02 受管 Bot 名称解析纯函数；业务背景：从 Bots 工作区非空 title 读取真实 Bot 名称；影响范围：MultiRepoSidebar 固定 Bots 区
   resolveCurrentHostId,
   resolveDefaultProviderModel, // 复用抽离至 sidebar-model.ts 的默认 Provider/Model 解析纯函数（修复惰性加载无模型报错）
   resolveSingleWorkspaceBranch, // 改动原因：导入 1-repo 容器真实分支解析纯函数；业务背景：SingleWorkspaceRow 优先读 meta.repos[0].branch（TC-MRS001-15）；影响范围：MultiRepoSidebar.tsx
@@ -111,6 +113,7 @@ import {
   resolveSingleWorkspaceGitProbeDir, // 改动原因：导入单仓/1-repo 容器 Git 探测目录解析纯函数；业务背景：与 sidebar-model 共享 repos[0].worktreePath || repoRoot 探测路径（TC-MRS001-15）；影响范围：MultiRepoSidebar.tsx
   resolveWorkspaceArchiveDecision, // P1-2: 判定归档安全路由，防止多仓元数据未就绪时误走宿主原生 archive()
   resolveWorkspaceCapabilities, // P1-4: 按 meta 判定聚合菜单能力，保留 1-repo 聚合工作区的挂载兄弟仓与 Diff 入口
+  shouldShowPinnedChatSection, // 改动原因：引入 BO-02 固定自由对话区显隐判定纯函数；业务背景：无搜索时 0 会话也保留独立「自由对话」入口；影响范围：MultiRepoSidebar 固定区
   toHostScopedKey,
   type AgentLike,
   type AgentTreeNode,
@@ -170,6 +173,7 @@ type AgentCreateClient = Pick<PluginPaseoApi, "agents" | "providers" | "config">
 // 改动原因：委托 sidebar-model 纯函数判定工作区可见性（BO-01）；业务背景：仅放行 paseo-bots 托管后台工作区，普通后台工作区与正在归档项仍隐藏；影响范围：useWorkspaces 过滤条件
 const visibleWorkspace = (w: PluginWorkspaceSnapshot) => isVisibleSidebarWorkspace(w);
 const visibleAgent = (a: PluginAgentSnapshot) => !a.background;
+const PINNED_CHEVRON_HIT_SLOP = { top: 12, bottom: 12, left: 4, right: 6 } as const; // 改动原因：共享固定区（自由对话/Bots）折叠按钮 44px 纵向触控热区，避免重复常量并防左扩吞噬主图标；影响范围：固定置顶区折叠按钮
 
 function computeTreeUrgentBucket<A extends SidebarAgentItem>(
   nodes: readonly AgentTreeNode<A>[],
@@ -1036,6 +1040,7 @@ function DirectWorkspaceAgentRow({
   last,
   multiRepos,
   hideRepoBadge, // MSG-001：位于子仓分组下方时隐藏冗余 `[alias]` 徽标并透传子分支（CONTRACT-MSG001-05）
+  botName, // BO-02：可选传入固定 Bots 区所属 Bot 展示名，普通项目与 .paseo-chat 不传保持原样
   expandedParentAgents,
   tempExpandedParentKeys, // MSG-001：搜索命中祖先路径时的渲染期临时展开键集合，绝不改写 ui-store
   activeAgentKey,
@@ -1047,6 +1052,7 @@ function DirectWorkspaceAgentRow({
   readonly last: boolean;
   readonly multiRepos?: readonly RepoBinding[];
   readonly hideRepoBadge?: boolean; // 可选隐藏子仓徽标，默认 false 保持 .paseo-chat/Bots/聚合区兼容
+  readonly botName?: string | null; // BO-02：受管 Bot 工作区非空 title，用于拼接「Bot 名称 · 会话标题」
   readonly expandedParentAgents: Readonly<Record<string, true>>;
   readonly tempExpandedParentKeys?: ReadonlySet<string>; // 可选搜索临时展开父键集合，影响渲染期展开与递归透传
   readonly activeAgentKey: string | null;
@@ -1056,6 +1062,7 @@ function DirectWorkspaceAgentRow({
 }) {
   const [hovered, setHovered] = useState(false);
   const { agent, children, descendantCount, runningDescendantCount } = node;
+  const displayTitle = formatDirectAgentRowTitle(agent, botName); // BO-02：统一展示标题与可访问名称，缺失 Bot 名称时自动回退会话标题
   // MSG-001：渲染期合并持久化展开态与搜索临时展开态，清空搜索后自动还原（TC-MSG001-18）
   const expanded =
     Boolean(expandedParentAgents[node.key]) || Boolean(tempExpandedParentKeys?.has(node.key)); // 绝不写入 ui-store
@@ -1082,7 +1089,7 @@ function DirectWorkspaceAgentRow({
     <View>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`会话 ${agent.title ?? agent.provider}`}
+        accessibilityLabel={`会话 ${displayTitle}`} // BO-02：可访问名称同步包含 Bot 名称，避免多 Bot 同名会话难以区分
         onPress={() => onOpenAgent(agent.ref)}
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
@@ -1147,7 +1154,7 @@ function DirectWorkspaceAgentRow({
                 opacity: active ? 1 : 0.9,
               }}
             >
-              {agent.title?.trim() || agent.provider}
+              {displayTitle}
             </Text>
             {repoAlias ? (
               <View
@@ -1172,7 +1179,7 @@ function DirectWorkspaceAgentRow({
               actions={
                 <CompactActionIconButton
                   iconName="Archive"
-                  label={`归档会话 ${agent.title ?? agent.provider}`}
+                  label={`归档会话 ${displayTitle}`} // BO-02：归档按钮标签同步包含 Bot 名称，保持可访问树唯一性
                   palette={palette}
                   onPress={() => onArchiveAgent(agent)}
                 />
@@ -1743,6 +1750,8 @@ export function MultiRepoSidebar({
   );
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [chatCollapsed, setChatCollapsed] = useState(false); // 改动原因：自由对话固定区使用独立侧栏本地会话折叠态（默认展开）；业务背景：BO-02 支持自由对话与 Bots 各自独立折叠/展开且不改持久化契约；影响范围：MultiRepoSidebar 自由对话固定区
+  const [botsCollapsed, setBotsCollapsed] = useState(false); // 改动原因：Bots 固定区使用侧栏本地会话折叠态（默认展开）；业务背景：BO-02 支持折叠/展开 Bots 会话列表且不改 ui-store 持久化契约；影响范围：MultiRepoSidebar 固定 Bots 区
   const [menuTarget, setMenuTarget] = useState<WorkspaceActionTarget | null>(null);
   const [attachTarget, setAttachTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 改动原因：使用必含 meta 的多仓目标类型；业务背景：确保挂载兄弟仓仅作用于聚合工作区；影响范围：MultiRepoSidebar
   const [detachTarget, setDetachTarget] = useState<{
@@ -2410,11 +2419,17 @@ export function MultiRepoSidebar({
     [paseo, toast],
   );
 
-  const showChatSection = sidebarModel.chatEntries.length > 0;
+  const showChatSection = shouldShowPinnedChatSection({ // 改动原因：无搜索时 0 条自由对话也保留独立「自由对话」及「新建对话」入口；业务背景：BO-02 移除 Bots 标题借位按钮；影响范围：MultiRepoSidebar 固定置顶区
+    searchQuery,
+    chatEntryCount: sidebarModel.chatEntries.length,
+  });
   const showBotsSection =
     !searchQuery.trim() ||
     sidebarModel.botsEntries.length > 0 ||
     matchesSearchFilter(searchQuery, ["Bots"]);
+  const hasSearchQuery = searchQuery.trim().length > 0; // 改动原因：统一搜索态标志，临时展开折叠区并禁用折叠按钮防止退出搜索后延迟翻转；业务背景：BO-02 收口修复；影响范围：固定置顶区折叠控制
+  const effectiveChatCollapsed = hasSearchQuery ? false : chatCollapsed; // 改动原因：搜索态临时展开已折叠自由对话区以展示命中会话，清空搜索恢复本地折叠态；业务背景：与 Bots 及多仓折叠搜索行为一致；影响范围：自由对话区会话列表渲染
+  const effectiveBotsCollapsed = hasSearchQuery ? false : botsCollapsed; // 改动原因：搜索态临时展开已折叠 Bots 区以展示命中会话，清空搜索恢复本地折叠态；业务背景：与多仓工作区折叠搜索行为一致；影响范围：固定 Bots 区会话列表渲染
 
   // 项目分组头 `+` 按钮：复用组内首个工作区关联的 ProjectRef 直达该项目新建工作区入口
   const handleNewWorkspaceInProject = useCallback(
@@ -2772,7 +2787,29 @@ export function MultiRepoSidebar({
               <View style={{ marginBottom: showBotsSection ? 6 : 0 }}>
                 <View style={styles.pinnedHeaderRow}>
                   <View style={styles.pinnedTitleGroup}>
-                    <Icon name="SquarePen" size={13} color={palette.muted} />
+                    {/* 统一「先图标再箭头」：先渲染 SquarePen 图标再渲染自由对话独立折叠按钮，复用共享热区与样式；影响范围：自由对话固定区标题行 */}
+                    <View style={styles.leadingIconCluster}>
+                      <Icon name="SquarePen" size={13} color={palette.muted} />
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={effectiveChatCollapsed ? "展开自由对话会话" : "折叠自由对话会话"} // BO-02：保持与 Bots 一致的独立折叠无障碍动作命名
+                        accessibilityState={{ expanded: !effectiveChatCollapsed, disabled: hasSearchQuery }} // BO-02：搜索临时展开期间向辅助技术明确声明 disabled
+                        disabled={hasSearchQuery} // BO-02：搜索态禁用折叠按钮，防止清空搜索后发生延迟状态翻转
+                        hitSlop={PINNED_CHEVRON_HIT_SLOP} // BO-02：复用共享 44px 纵向触控热区
+                        onPress={(e) => {
+                          e.stopPropagation(); // BO-02：阻断冒泡避免影响父容器行为
+                          if (hasSearchQuery) return; // BO-02：搜索态兜底守卫，绝不改写本地折叠态
+                          setChatCollapsed((prev) => !prev); // BO-02：独立切换自由对话区本地折叠状态
+                        }}
+                        style={[styles.leadingChevronBtn, { opacity: hasSearchQuery ? 0.45 : 1 }]} // BO-02：复用共享紧凑箭头容器样式并在禁用态给出视觉弱化反馈
+                      >
+                        <Icon
+                          name={effectiveChatCollapsed ? "ChevronRight" : "ChevronDown"}
+                          size={14}
+                          color={palette.muted}
+                        />
+                      </Pressable>
+                    </View>
                     <Text style={[styles.pinnedTitle, { color: palette.muted }]}>自由对话</Text>
                   </View>
                   <Pressable
@@ -2796,20 +2833,23 @@ export function MultiRepoSidebar({
                   </Pressable>
                 </View>
 
-                {sidebarModel.chatEntries.map((chatEntry) =>
-                  chatEntry.agentForest.map((node, index) => (
-                    <DirectWorkspaceAgentRow
-                      key={node.key}
-                      node={node}
-                      last={index === chatEntry.agentForest.length - 1}
-                      expandedParentAgents={uiState.expandedParentAgents}
-                      activeAgentKey={activeAgentKey}
-                      palette={palette}
-                      onOpenAgent={navigation.openAgent}
-                      onArchiveAgent={handleArchiveAgent}
-                    />
-                  )),
-                )}
+                {/* BO-02：自由对话折叠时仅隐藏其会话行，始终保留「自由对话」标题与唯一「新建对话」入口 */}
+                {!effectiveChatCollapsed
+                  ? sidebarModel.chatEntries.map((chatEntry) =>
+                      chatEntry.agentForest.map((node, index) => (
+                        <DirectWorkspaceAgentRow
+                          key={node.key}
+                          node={node}
+                          last={index === chatEntry.agentForest.length - 1}
+                          expandedParentAgents={uiState.expandedParentAgents}
+                          activeAgentKey={activeAgentKey}
+                          palette={palette}
+                          onOpenAgent={navigation.openAgent}
+                          onArchiveAgent={handleArchiveAgent}
+                        />
+                      )),
+                    )
+                  : null}
               </View>
             ) : null}
 
@@ -2826,49 +2866,50 @@ export function MultiRepoSidebar({
                     },
                   ]}
                 >
-                  <Icon name="Bot" size={14} color={palette.accent} />
-                  <Text style={[styles.botsEntryTitle, { color: palette.foreground }]}>Bots</Text>
-                  {!showChatSection ? (
+                  {/* 统一「先图标再箭头」：先渲染 Bot 图标再渲染独立折叠按钮，阻止冒泡避免误触打开 Bots 入口；影响范围：固定 Bots 标题行 */}
+                  <View style={styles.leadingIconCluster}>
+                    <Icon name="Bot" size={14} color={palette.accent} />
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel="新建对话"
-                      hitSlop={4}
+                      accessibilityLabel={effectiveBotsCollapsed ? "展开 Bots 会话" : "折叠 Bots 会话"} // BO-02：复用现有折叠行无障碍动作命名
+                      accessibilityState={{ expanded: !effectiveBotsCollapsed, disabled: hasSearchQuery }} // BO-02：搜索临时展开期间向辅助技术明确声明 disabled
+                      disabled={hasSearchQuery} // BO-02：搜索态禁用折叠按钮，防止清空搜索后发生延迟状态翻转
+                      hitSlop={PINNED_CHEVRON_HIT_SLOP} // BO-02：复用共享 44px 纵向触控热区且避免左扩吞噬 Bot 图标
                       onPress={(e) => {
-                        e.stopPropagation();
-                        void handleNewChat();
+                        e.stopPropagation(); // BO-02：阻断冒泡，确保折叠/展开绝不误触 handleOpenBots
+                        if (hasSearchQuery) return; // BO-02：搜索态兜底守卫，绝不改写本地折叠态
+                        setBotsCollapsed((prev) => !prev); // BO-02：切换侧栏本地 Bots 会话折叠状态
                       }}
-                      disabled={openingChat}
-                      style={({ pressed }) => [
-                        styles.pinnedActionBtn,
-                        {
-                          borderColor: palette.guide,
-                          backgroundColor: pressed ? palette.pressed : palette.hover,
-                          opacity: openingChat ? 0.5 : 1,
-                        },
-                      ]}
+                      style={[styles.leadingChevronBtn, { opacity: hasSearchQuery ? 0.45 : 1 }]} // BO-02：复用共享紧凑箭头容器样式并在禁用态给出视觉弱化反馈
                     >
-                      <Icon name="Plus" size={12} color={palette.foreground} />
-                      <Text style={[styles.pinnedActionText, { color: palette.foreground }]}>
-                        新建对话
-                      </Text>
+                      <Icon
+                        name={effectiveBotsCollapsed ? "ChevronRight" : "ChevronDown"}
+                        size={14}
+                        color={palette.muted}
+                      />
                     </Pressable>
-                  ) : null}
+                  </View>
+                  <Text style={[styles.botsEntryTitle, { color: palette.foreground }]}>Bots</Text>
                 </Pressable>
 
-                {sidebarModel.botsEntries.map((botsEntry) =>
-                  botsEntry.agentForest.map((node, index) => (
-                    <DirectWorkspaceAgentRow
-                      key={node.key}
-                      node={node}
-                      last={index === botsEntry.agentForest.length - 1}
-                      expandedParentAgents={uiState.expandedParentAgents}
-                      activeAgentKey={activeAgentKey}
-                      palette={palette}
-                      onOpenAgent={navigation.openAgent}
-                      onArchiveAgent={handleArchiveAgent}
-                    />
-                  )),
-                )}
+                {/* BO-02：折叠时仅隐藏 Bots 会话列表，保留自由对话区与 Bots 标题打开入口 */}
+                {!effectiveBotsCollapsed
+                  ? sidebarModel.botsEntries.map((botsEntry) =>
+                      botsEntry.agentForest.map((node, index) => (
+                        <DirectWorkspaceAgentRow
+                          key={node.key}
+                          node={node}
+                          last={index === botsEntry.agentForest.length - 1}
+                          botName={resolveBotWorkspaceDisplayName(botsEntry.workspace)} // BO-02：仅取受管工作区非空 title，透传真实 Bot 名称以展示「Bot 名称 · 会话标题」
+                          expandedParentAgents={uiState.expandedParentAgents}
+                          activeAgentKey={activeAgentKey}
+                          palette={palette}
+                          onOpenAgent={navigation.openAgent}
+                          onArchiveAgent={handleArchiveAgent}
+                        />
+                      )),
+                    )
+                  : null}
               </View>
             ) : null}
           </View>
@@ -3583,9 +3624,15 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   leadingIconCluster: {
-    flexDirection: "row", // 图标与紧邻折叠箭头水平同行排列，统一侧边栏 5 处折叠行「先图标再箭头」视觉语言
+    flexDirection: "row", // 图标与紧邻折叠箭头水平同行排列，统一侧边栏折叠行「先图标再箭头」视觉语言
     alignItems: "center", // 垂直居中对齐主图标与折叠箭头，兼容 14px Icon 与 16x20 ProviderMark/Pressable
     gap: 2, // 缩小图标与折叠箭头内部间距（2px），避免行级 gap: 8/6 与 Chevron SVG 留白叠加导致视觉割裂，且无箭头时宽度与原图标完全一致
+  },
+  leadingChevronBtn: {
+    width: 16, // 与多仓头行、直属会话行一致的 16px 视觉箭头宽度
+    height: TITLE_LINE, // 与 TITLE_LINE(20px) 对齐，保持行内垂直居中
+    alignItems: "center", // 箭头图标水平居中
+    justifyContent: "center", // 箭头图标垂直居中
   },
   projectGroupHeader: {
     minHeight: 28, // 紧凑分组头高度，避免过多占用纵向列表空间
