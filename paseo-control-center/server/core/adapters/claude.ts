@@ -1,4 +1,4 @@
-import { isMagpieUrl, isPccLocalUrl } from "../../../shared/magpie-detect"; // 引入 Magpie 与 PCC 本地端点判定
+import { isMagpieModelRef, isMagpieUrl, isPccLocalUrl } from "../../../shared/magpie-detect"; // 改动原因：引入 magpie/* 模型引用判定以清理 modelPicker 与能力映射残留；业务背景：T02b-1 Claude 适配器增强；影响范围：claude.ts
 import type {
   DimensionStatus,
   MagpieReference,
@@ -10,7 +10,8 @@ import type {
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
-  buildRedactedDiff,
+  buildCatalogMappingIndex, // 改动原因：接入启用目录索引以同步 Claude modelPicker；业务背景：T02b-1；影响范围：claude.ts
+  buildPreviewFileDiff, // 改动原因：接入有界结构化预览 Diff 构建器；业务背景：T02b-1；影响范围：claude.ts
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
@@ -49,7 +50,52 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
 
     env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${ctx.activePort}`; // 切换 Anthropic 网关基址
     env.ANTHROPIC_AUTH_TOKEN = ctx.useEnvRef ? `\${${ctx.envVarName}}` : ctx.gatewayToken; // 优先环境变量占位符，否则局部 Token
+    if (typeof env.CLAUDE_CODE_MODEL_CAPABILITIES === "string") { // 改动原因：清理 CLAUDE_CODE_MODEL_CAPABILITIES 中 magpie/ 键并保留非 Magpie 能力映射（T02b-1）；业务背景：防止遗留 Magpie 模型能力干扰 Claude 选择器；影响范围：claude.ts
+      try { // 安全解析模型能力 JSON 字符串
+        const parsedCaps = JSON.parse(env.CLAUDE_CODE_MODEL_CAPABILITIES) as unknown; // 反序列化模型能力表
+        if (parsedCaps && typeof parsedCaps === "object" && !Array.isArray(parsedCaps)) { // 仅处理普通键值对象
+          const cleanedCaps: Record<string, unknown> = {}; // 收集保留的能力映射
+          for (const [modelKey, capVal] of Object.entries(parsedCaps as Record<string, unknown>)) { // 遍历原能力键
+            if (!isMagpieModelRef(modelKey)) { // 过滤全部 magpie/ 前缀条目并保留用户自定义项
+              cleanedCaps[modelKey] = capVal; // 保留非 Magpie 模型能力
+            }
+          }
+          env.CLAUDE_CODE_MODEL_CAPABILITIES = JSON.stringify(cleanedCaps); // 重新序列化写回环境变量字符串
+        }
+      } catch {
+        // 非法 JSON 原样保留，避免破坏未知用户配置
+      }
+    }
     next.env = env; // 写回 env
+
+    const mapping = buildCatalogMappingIndex(ctx); // 改动原因：读取 PCC 启用目录同步至 modelPicker.options（T02b-1）；业务背景：清旧 via magpie/magpie/* 并补充当前启用模型；影响范围：claude.ts
+    const rawPicker = next.modelPicker; // 读取既有 modelPicker 配置
+    const hasExistingPicker = rawPicker && typeof rawPicker === "object" && !Array.isArray(rawPicker); // 判断原配置是否已包含 modelPicker
+    if (hasExistingPicker || mapping.models.length > 0) { // 仅在已有选择器或启用目录非空时维护 modelPicker
+      const picker: Record<string, unknown> = hasExistingPicker ? { ...(rawPicker as Record<string, unknown>) } : {}; // 浅拷贝原 modelPicker 保留其他字段
+      const rawOptions = Array.isArray(picker.options) ? picker.options : []; // 提取既有选项数组
+      const keptOptions: unknown[] = []; // 收集过滤后保留的用户非 Magpie 选项
+      const seenOptionIds = new Set<string>(); // 防止目录模型与保留项 ID 重复
+      for (const item of rawOptions) { // 逐项清理旧 "via magpie" 与 magpie/* 条目
+        const itemId =
+          item && typeof item === "object" && !Array.isArray(item) && typeof (item as Record<string, unknown>).id === "string"
+            ? ((item as Record<string, unknown>).id as string)
+            : ""; // 提取选项 ID
+        const serializedLower = JSON.stringify(item).toLowerCase(); // 序列化判定是否含 via magpie 标识
+        if (serializedLower.includes("via magpie") || isMagpieModelRef(itemId)) { // 过滤旧 Magpie 残留条目
+          continue; // 丢弃旧 Magpie 项
+        }
+        keptOptions.push(item); // 保留用户自定义或非 Magpie 选项
+        if (itemId) seenOptionIds.add(itemId); // 记录已存在选项 ID
+      }
+      for (const catalogModel of mapping.models) { // 同步启用路由组与启用账号模型至选择器
+        if (seenOptionIds.has(catalogModel.id)) continue; // 跳过已存在条目避免重复
+        seenOptionIds.add(catalogModel.id); // 登记同步模型 ID
+        keptOptions.push({ id: catalogModel.id, label: catalogModel.name || catalogModel.id }); // 写入 PCC 启用模型选项
+      }
+      picker.options = keptOptions; // 写回更新后的选项数组
+      next.modelPicker = picker; // 写回 modelPicker
+    }
     return next; // 返回新配置对象
   }
 
@@ -233,12 +279,17 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
         return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Claude settings.json 语法错误: ${readRes.message}` };
       }
       const nextText = `${JSON.stringify(this.buildNextSettings(readRes.data, ctx), null, 2)}\n`;
-      diffs.push({
-        path: filePath,
-        existed: readRes.kind === "ok",
-        willCreate: readRes.kind === "missing",
-        redactedDiff: buildRedactedDiff(readRes.rawText, nextText, ctx.redactor),
-      });
+      diffs.push(
+        buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出完整 PreviewFileDiff DTO（T02b-1）；业务背景：满足 TC-006.3 与维度标识；影响范围：claude.ts
+          path: filePath, // Claude settings.json 路径
+          existed: readRes.kind === "ok", // 变更前是否存在
+          willCreate: readRes.kind === "missing", // 本次是否新建
+          beforeText: readRes.rawText, // 变更前文本
+          afterText: nextText, // 变更后文本
+          redactor: ctx.redactor, // 共享脱敏器
+          dimension: "providers", // 标注所属 providers 维度
+        }),
+      );
     }
 
     if (dims.includes("mcp")) {
@@ -248,12 +299,17 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
         return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Claude .claude.json 语法错误: ${readRes.message}` };
       }
       const nextText = `${JSON.stringify(this.buildNextClaudeJson(readRes.data, ctx), null, 2)}\n`;
-      diffs.push({
-        path: filePath,
-        existed: readRes.kind === "ok",
-        willCreate: readRes.kind === "missing",
-        redactedDiff: buildRedactedDiff(readRes.rawText, nextText, ctx.redactor),
-      });
+      diffs.push(
+        buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出完整 PreviewFileDiff DTO（T02b-1）；业务背景：满足 TC-006.3 与维度标识；影响范围：claude.ts
+          path: filePath, // Claude .claude.json 路径
+          existed: readRes.kind === "ok", // 变更前是否存在
+          willCreate: readRes.kind === "missing", // 本次是否新建
+          beforeText: readRes.rawText, // 变更前文本
+          afterText: nextText, // 变更后文本
+          redactor: ctx.redactor, // 共享脱敏器
+          dimension: "mcp", // 标注所属 mcp 维度
+        }),
+      );
     }
 
     return {

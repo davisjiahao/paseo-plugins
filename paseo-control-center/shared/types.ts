@@ -119,6 +119,8 @@ export const PreviewTakeoverResultSchema = z.discriminatedUnion("allowed", [ // 
     dimensions: z.array(TakeoverDimensionSchema), // 本次预览覆盖的维度
     expectedFiles: z.array(FileVersionAnchorSchema), // 供 takeover 锁内复核的版本锚点列表
     files: z.array(PreviewFileDiffSchema), // 逐文件脱敏差异列表
+    planFingerprint: z.string().min(1).optional(), // 改动原因：绑定目标、维度、文件锚点、启用目录与网关参数的防漂移指纹；影响范围：PreviewTakeoverResultSchema
+    warnings: z.array(z.string()).optional(), // 改动原因：提示因无映射或组停用而原样保留旧引用的预览告警；影响范围：PreviewTakeoverResultSchema
   }),
   z.object({ // 拒绝接管分支
     ok: z.literal(true), // RPC 正常返回业务拒绝

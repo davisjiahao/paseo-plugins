@@ -10,7 +10,7 @@ import type {
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
-  buildRedactedDiff,
+  buildPreviewFileDiff, // 改动原因：接入结构化有界预览 Diff 引擎（03 §5.1）；业务背景：T02b-1；影响范围：paseo.ts
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
@@ -199,12 +199,15 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
       dimensions: [...dims],
       expectedFiles,
       files: [
-        {
-          path: filePath,
-          existed: readRes.kind === "ok",
-          willCreate: readRes.kind === "missing",
-          redactedDiff: buildRedactedDiff(readRes.rawText, nextText, ctx.redactor),
-        },
+        buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出完整 PreviewFileDiff DTO（T02b-1）；业务背景：满足 TC-006.3 与三视图预览契约；影响范围：paseo.ts
+          path: filePath, // Paseo config.json 路径
+          existed: readRes.kind === "ok", // 变更前是否存在
+          willCreate: readRes.kind === "missing", // 本次是否新建
+          beforeText: readRes.rawText, // 变更前文本
+          afterText: nextText, // 变更后文本
+          redactor: ctx.redactor, // 共享脱敏器
+          dimension: "providers", // Paseo 固定归属 providers 维度
+        }),
       ],
     };
   }

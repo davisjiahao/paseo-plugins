@@ -10,12 +10,14 @@ import type {
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
-  buildRedactedDiff,
+  buildCatalogMappingIndex, // 改动原因：接入同源启用目录索引以构建 pcc.models 与校验保留项（T02b-1）；业务背景：Pi 适配器增强；影响范围：pi.ts
+  buildPreviewFileDiff, // 改动原因：接入有界结构化预览 Diff 构建器（T02b-1）；业务背景：满足 TC-006.3；影响范围：pi.ts
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
+  rewriteMagpieRefWithCatalog, // 改动原因：按启用目录改写或保留 magpie/* 引用并收集告警（T02b-1）；业务背景：Pi 适配器增强；影响范围：pi.ts
   writeManagedTargetFile,
   type ClientAdapter,
   type EffectiveProbeDescriptor,
@@ -24,17 +26,28 @@ import {
 
 // 改动原因：实现 Pi (1.6.0) 三文件适配器（providers 同事务同步 models.json + settings.json 活跃与回退模型，mcp 管 mcp.json）；业务背景：闭合 03 §2.5 / TC-002..004 Pi 双文件 providers 接管与 fallback 退场扫描；影响范围：server/core/adapters/
 
-function rewriteModelRefToPcc(value: unknown): unknown { // 将 magpie/... 模型引用改写为 pcc/...，保持非 magpie 项不变
-  if (typeof value === "string") {
-    return isMagpieModelRef(value) ? `pcc/${value.slice("magpie/".length)}` : value;
+function collectMagpieRefsFromContainer( // 改动原因：统一扫描对象容器中的字符串或字符串数组 magpie/* 引用，消除 jevRouter 与 compaction.modelOverrides 重复扫描逻辑（T02b-1）；影响范围：pi.ts
+  container: unknown,
+  filePath: string,
+  prefix: string,
+  refs: MagpieReference[],
+): void {
+  if (!container || typeof container !== "object" || Array.isArray(container)) return; // 非普通对象直接跳过
+  for (const [k, v] of Object.entries(container as Record<string, unknown>)) { // 遍历容器内所有键值
+    const loc = `${prefix}.${k}`; // 构造精确定位路径
+    if (typeof v === "string" && isMagpieModelRef(v)) { // 命中单值 magpie/* 引用
+      refs.push({ dimension: "providers", filePath, location: loc, value: v }); // 记录引用
+    } else if (Array.isArray(v)) { // 命中数组形如 jevRouter.options
+      v.forEach((item, idx) => { // 逐项检测数组元素
+        if (typeof item === "string" && isMagpieModelRef(item)) { // 命中数组元素 magpie/* 引用
+          refs.push({ dimension: "providers", filePath, location: `${loc}[${idx}]`, value: item }); // 记录引用及下标
+        }
+      });
+    }
   }
-  if (Array.isArray(value)) { // 支持 fallback 数组形态
-    return value.map((item) => rewriteModelRefToPcc(item));
-  }
-  return value; // 其余结构原样保留
 }
 
-function collectPiSettingsMagpieRefs(settings: Record<string, unknown>, filePath: string): MagpieReference[] { // 扫描 Pi settings.json 中所有活跃与回退模型对 magpie/* 的引用
+function collectPiSettingsMagpieRefs(settings: Record<string, unknown>, filePath: string): MagpieReference[] { // 扫描 Pi settings.json 中所有活跃、路由、压缩与回退模型对 magpie/* 的引用
   const refs: MagpieReference[] = []; // 收集命中列表
   if (typeof settings.defaultProvider === "string" && settings.defaultProvider.toLowerCase() === "magpie") {
     refs.push({
@@ -64,6 +77,14 @@ function collectPiSettingsMagpieRefs(settings: Record<string, unknown>, filePath
       });
     }
   }
+  collectMagpieRefsFromContainer(settings.jevRouter, filePath, "jevRouter", refs); // 改动原因：补充扫描 jevRouter.options/fallback 中的 magpie/* 引用（T02b-1）；影响范围：pi.ts
+  const compaction =
+    settings.compaction && typeof settings.compaction === "object" && !Array.isArray(settings.compaction)
+      ? (settings.compaction as Record<string, unknown>)
+      : null; // 改动原因：安全提取 compaction 配置节（T02b-1）；影响范围：pi.ts
+  if (compaction) { // 改动原因：补充扫描 compaction.modelOverrides 中的 magpie/* 引用（T02b-1）；影响范围：pi.ts
+    collectMagpieRefsFromContainer(compaction.modelOverrides, filePath, "compaction.modelOverrides", refs); // 收集压缩模型覆盖项中的 magpie/*
+  }
   return refs; // 返回全部命中引用
 }
 
@@ -86,7 +107,11 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     return files;
   }
 
-  private buildNextModels(existing: Record<string, unknown> | null, ctx: TakeoverWriteContext): Record<string, unknown> { // 构造接管后的 ~/.pi/agent/models.json
+  private buildNextModels( // 改动原因：同源启用目录生成 pcc.models（空目录严谨输出 []），且仅在零剩余 magpie/* 引用时移除 providers.magpie（T02b-1）；业务背景：03 v1.3 P1-04 契约；影响范围：pi.ts
+    existing: Record<string, unknown> | null,
+    ctx: TakeoverWriteContext,
+    hasUnmigratedMagpie: boolean,
+  ): Record<string, unknown> { // 构造接管后的 ~/.pi/agent/models.json
     const next = clonePlainObject(existing); // 复制原对象
     const rawProviders = next.providers;
     const providers: Record<string, unknown> =
@@ -102,11 +127,14 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
         ? (providers.magpie as Record<string, unknown>)
         : {};
 
-    const inheritedModels = Array.isArray(prevPcc.models)
-      ? prevPcc.models
-      : Array.isArray(prevMagpie.models)
-        ? prevMagpie.models
-        : [{ id: "group/normal", name: "PCC Normal" }]; // 继承既有模型列表或写入默认路由别名
+    const mapping = buildCatalogMappingIndex(ctx); // 读取与计划指纹同源的启用目录快照
+    const modelsList = mapping.hasCatalog // 已注入目录时严格按目录生成（空目录 []，禁止伪造 group/normal）
+      ? mapping.models.map((m) => ({ id: m.id, name: m.name })) // 映射启用模型列表
+      : Array.isArray(prevPcc.models)
+        ? prevPcc.models
+        : Array.isArray(prevMagpie.models)
+          ? prevMagpie.models
+          : [{ id: "group/normal", name: "PCC Normal" }]; // 仅未注入目录时走受控兼容回退
 
     providers.pcc = {
       ...prevPcc,
@@ -114,32 +142,100 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       api: typeof prevPcc.api === "string" ? prevPcc.api : typeof prevMagpie.api === "string" ? prevMagpie.api : "openai-completions",
       authHeader: true,
       apiKey: ctx.useEnvRef ? `\${${ctx.envVarName}}` : ctx.gatewayToken,
-      models: inheritedModels,
+      models: modelsList, // 写入同源启用模型清单
     }; // 写入有效 PCC provider 配置
+    if (!hasUnmigratedMagpie) { // 仅当 settings.json 中所有 magpie/* 与 defaultProvider="magpie" 均已零剩余时安全移除 providers.magpie
+      delete providers.magpie; // 清理已完整迁移的旧 Magpie provider 定义
+    }
     next.providers = providers; // 写回 providers
     return next;
   }
 
-  private buildNextSettings(existing: Record<string, unknown> | null): Record<string, unknown> { // 构造接管后的 ~/.pi/agent/settings.json（切换活跃与回退模型）
+  private buildNextSettings( // 改动原因：按启用目录改写有效 magpie/*（覆盖 jevRouter 与 compaction.modelOverrides）、停截断保非 magpie 自定义模型与 defaultProvider 并返回告警（T02b-1）；影响范围：pi.ts
+    existing: Record<string, unknown> | null,
+    ctx: TakeoverWriteContext,
+  ): { nextSettings: Record<string, unknown>; warnings: string[]; hasUnmigratedMagpie: boolean } { // 构造接管后的 ~/.pi/agent/settings.json（切换活跃与回退模型）
     const next = clonePlainObject(existing); // 复制原设置保留无关配置
-    next.defaultProvider = "pcc"; // 将活动默认 provider 指向 pcc
-    if (typeof next.defaultModel === "string") {
-      if (isMagpieModelRef(next.defaultModel)) {
-        next.defaultModel = `pcc/${next.defaultModel.slice("magpie/".length)}`; // 将 magpie/... 切为 pcc/...
-      } else if (!next.defaultModel.startsWith("pcc/")) {
-        const suffix = next.defaultModel.includes("/") ? next.defaultModel.slice(next.defaultModel.indexOf("/") + 1) : next.defaultModel;
-        next.defaultModel = `pcc/${suffix || "group/normal"}`; // 确保默认模型指针实际生效指向 pcc
+    const mapping = buildCatalogMappingIndex(ctx); // 构建当前启用目录映射索引
+    const warnings: string[] = []; // 收集无映射/停用组保留告警
+    let hasUnmigratedMagpie = false; // 标记是否仍有原样保留的 magpie/* 或 magpie 默认项
+
+    const rewriteValue = (val: unknown): unknown => { // 递归改写字符串或数组中的 magpie/* 引用，绝不截断非 magpie 自定义模型
+      if (typeof val === "string") { // 字符串引用处理
+        if (isMagpieModelRef(val)) { // 仅对 magpie/* 前缀执行目录校验与改写
+          const rw = rewriteMagpieRefWithCatalog(val, mapping, warnings); // 按目录决定切换或原样保留并记录告警
+          if (rw.hasUnmigratedMagpie) hasUnmigratedMagpie = true; // 标记仍有未迁移引用
+          return rw.value; // 返回改写或保留值
+        }
+        return val; // 非 magpie/* 自定义模型原样保留，禁止截断前缀
       }
-    } else {
-      next.defaultModel = "pcc/group/normal"; // Missing 或未设时写入默认有效模型别名
+      if (Array.isArray(val)) { // 数组逐项改写
+        return val.map((item) => rewriteValue(item)); // 递归处理每个成员
+      }
+      return val; // 其他类型原样保留
+    };
+
+    if (typeof next.defaultModel === "string") { // 存在 defaultModel 时仅改写 magpie/*，保留用户自定义模型
+      if (isMagpieModelRef(next.defaultModel)) { // 仅改写 magpie/* 前缀
+        next.defaultModel = rewriteValue(next.defaultModel); // 按目录切换或原样保留
+      }
+    } else if (!mapping.hasCatalog || mapping.validTargets.has("group/normal")) { // Missing 或未设时仅在目录存在有效映射或无目录回退时设默认
+      next.defaultModel = "pcc/group/normal"; // 写入默认有效模型别名
+    } else if (mapping.models.length > 0) { // 目录非空但无 group/normal 时取首个启用模型
+      next.defaultModel = `pcc/${mapping.models[0]!.id}`; // 绑定首个可用 PCC 模型
+    }
+
+    if (typeof next.defaultProvider === "string") { // 保留用户自定义 defaultProvider（如 openai），仅迁移 magpie
+      if (next.defaultProvider.toLowerCase() === "magpie") { // 原默认指向 magpie 时决定是否迁移为 pcc
+        if (typeof next.defaultModel === "string" && isMagpieModelRef(next.defaultModel)) { // 若 defaultModel 因停用/缺映射未能迁移则保留 defaultProvider
+          hasUnmigratedMagpie = true; // 保持 magpie 标志防止误删 providers.magpie
+        } else {
+          next.defaultProvider = "pcc"; // 切换活动默认 provider 指向 pcc
+        }
+      }
+    } else if (
+      (typeof next.defaultModel === "string" && next.defaultModel.startsWith("pcc/")) ||
+      !mapping.hasCatalog ||
+      mapping.models.length > 0
+    ) { // 原配置缺失 defaultProvider 且非空目录兜底场景才写入 pcc
+      next.defaultProvider = "pcc"; // 补齐默认 provider 指针
     }
 
     for (const key of ["fallback", "fallbackModels", "models"] as const) { // 同步改写全部回退模型列表中的 magpie/...
       if (key in next) {
-        next[key] = rewriteModelRefToPcc(next[key]);
+        next[key] = rewriteValue(next[key]); // 按目录切换或保留回退项
       }
     }
-    return next;
+
+    if (next.jevRouter && typeof next.jevRouter === "object" && !Array.isArray(next.jevRouter)) { // 改动原因：支持迁移 jevRouter.options/fallback 中的有效 magpie/* 引用（T02b-1）；影响范围：pi.ts
+      const nextJev: Record<string, unknown> = { ...(next.jevRouter as Record<string, unknown>) }; // 浅拷贝 jevRouter 保留其余字段
+      for (const [k, v] of Object.entries(nextJev)) { // 遍历 jevRouter 子字段
+        nextJev[k] = rewriteValue(v); // 改写其中 magpie/* 引用并保留自定义模型
+      }
+      next.jevRouter = nextJev; // 写回 jevRouter
+    }
+
+    if (next.compaction && typeof next.compaction === "object" && !Array.isArray(next.compaction)) { // 改动原因：支持迁移 compaction.modelOverrides 中的有效 magpie/* 引用（T02b-1）；影响范围：pi.ts
+      const nextCompaction: Record<string, unknown> = { ...(next.compaction as Record<string, unknown>) }; // 浅拷贝 compaction
+      if (
+        nextCompaction.modelOverrides &&
+        typeof nextCompaction.modelOverrides === "object" &&
+        !Array.isArray(nextCompaction.modelOverrides)
+      ) {
+        const nextOverrides: Record<string, unknown> = { ...(nextCompaction.modelOverrides as Record<string, unknown>) }; // 浅拷贝 modelOverrides
+        for (const [k, v] of Object.entries(nextOverrides)) { // 遍历压缩模型覆盖键
+          nextOverrides[k] = rewriteValue(v); // 按目录改写有效 magpie/* 并保留停用组与自定义模型
+        }
+        nextCompaction.modelOverrides = nextOverrides; // 写回 modelOverrides
+      }
+      next.compaction = nextCompaction; // 写回 compaction
+    }
+
+    return {
+      nextSettings: next, // 返回新 settings.json 对象
+      warnings: [...new Set(warnings)], // 去重返回保留项告警列表
+      hasUnmigratedMagpie, // 返回是否仍有未迁移 Magpie 引用
+    };
   }
 
   private buildNextMcp(existing: Record<string, unknown> | null, ctx: TakeoverWriteContext): Record<string, unknown> { // 构造接管后的 ~/.pi/agent/mcp.json
@@ -238,8 +334,13 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       const defaultPointsToPcc =
         settingsData.defaultProvider === "pcc" ||
         (typeof settingsData.defaultModel === "string" && settingsData.defaultModel.startsWith("pcc/"));
+      const hasCustomDefault = // 改动原因：非 magpie 自定义 defaultProvider/defaultModel（如 openai/gpt-6.2-sol）视为合法默认指针（T02b-1）；影响范围：pi.ts
+        typeof settingsData.defaultProvider === "string" &&
+        settingsData.defaultProvider.length > 0 &&
+        settingsData.defaultProvider.toLowerCase() !== "magpie" &&
+        (typeof settingsData.defaultModel !== "string" || !isMagpieModelRef(settingsData.defaultModel));
 
-      if (pccModelValid && defaultPointsToPcc && settingsMagpieRefs.length === 0) {
+      if (pccModelValid && (defaultPointsToPcc || hasCustomDefault) && settingsMagpieRefs.length === 0) {
         providersStatus = "taken_over"; // models.json + settings.json 活跃与回退全生效且无 magpie 残留
       } else if (pccDef !== null || defaultPointsToPcc || isPccLocalUrl(activeBaseUrl, activePort)) {
         providersStatus = "drifted"; // 存在 pcc 但端口偏离、未切活跃指针或仍残余 magpie fallback
@@ -328,6 +429,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     const managedFiles = this.getManagedFiles(dims);
     const expectedFiles = await collectAnchors(managedFiles);
     const diffs: PreviewFileDiff[] = [];
+    const warnings: string[] = []; // 改动原因：收集 providers 保留项告警并在允许预览返回时透传（T02b-1）；影响范围：pi.ts
 
     if (dims.includes("providers")) {
       const modelsPath = this.paths.piModelsPath();
@@ -339,21 +441,29 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       if (settingsRes.kind === "parse_error") {
         return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi settings.json 语法错误: ${settingsRes.message}` };
       }
-      const nextModels = `${JSON.stringify(this.buildNextModels(modelsRes.data, ctx), null, 2)}\n`;
-      const nextSettings = `${JSON.stringify(this.buildNextSettings(settingsRes.data), null, 2)}\n`;
+      const settingsPlan = this.buildNextSettings(settingsRes.data, ctx); // 先算 settings 迁移结果以确定是否仍有未迁移 magpie/*
+      warnings.push(...settingsPlan.warnings); // 收集保留项告警
+      const nextModels = `${JSON.stringify(this.buildNextModels(modelsRes.data, ctx, settingsPlan.hasUnmigratedMagpie), null, 2)}\n`;
+      const nextSettings = `${JSON.stringify(settingsPlan.nextSettings, null, 2)}\n`;
       diffs.push(
-        {
-          path: modelsPath,
-          existed: modelsRes.kind === "ok",
-          willCreate: modelsRes.kind === "missing",
-          redactedDiff: buildRedactedDiff(modelsRes.rawText, nextModels, ctx.redactor),
-        },
-        {
-          path: settingsPath,
-          existed: settingsRes.kind === "ok",
-          willCreate: settingsRes.kind === "missing",
-          redactedDiff: buildRedactedDiff(settingsRes.rawText, nextSettings, ctx.redactor),
-        },
+        buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出 models.json 完整 DTO（T02b-1）；影响范围：pi.ts
+          path: modelsPath, // Pi models.json 路径
+          existed: modelsRes.kind === "ok", // 变更前是否存在
+          willCreate: modelsRes.kind === "missing", // 本次是否新建
+          beforeText: modelsRes.rawText, // 变更前文本
+          afterText: nextModels, // 变更后文本
+          redactor: ctx.redactor, // 共享脱敏器
+          dimension: "providers", // 标注所属 providers 维度
+        }),
+        buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出 settings.json 完整 DTO（T02b-1）；影响范围：pi.ts
+          path: settingsPath, // Pi settings.json 路径
+          existed: settingsRes.kind === "ok", // 变更前是否存在
+          willCreate: settingsRes.kind === "missing", // 本次是否新建
+          beforeText: settingsRes.rawText, // 变更前文本
+          afterText: nextSettings, // 变更后文本
+          redactor: ctx.redactor, // 共享脱敏器
+          dimension: "providers", // 标注所属 providers 维度
+        }),
       );
     }
 
@@ -364,14 +474,20 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
         return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi mcp.json 语法错误: ${mcpRes.message}` };
       }
       const nextMcp = `${JSON.stringify(this.buildNextMcp(mcpRes.data, ctx), null, 2)}\n`;
-      diffs.push({
-        path: mcpPath,
-        existed: mcpRes.kind === "ok",
-        willCreate: mcpRes.kind === "missing",
-        redactedDiff: buildRedactedDiff(mcpRes.rawText, nextMcp, ctx.redactor),
-      });
+      diffs.push(
+        buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出 mcp.json 完整 DTO（T02b-1）；影响范围：pi.ts
+          path: mcpPath, // Pi mcp.json 路径
+          existed: mcpRes.kind === "ok", // 变更前是否存在
+          willCreate: mcpRes.kind === "missing", // 本次是否新建
+          beforeText: mcpRes.rawText, // 变更前文本
+          afterText: nextMcp, // 变更后文本
+          redactor: ctx.redactor, // 共享脱敏器
+          dimension: "mcp", // 标注所属 mcp 维度
+        }),
+      );
     }
 
+    const uniqueWarnings = [...new Set(warnings)]; // 去重保留项告警
     return {
       ok: true,
       allowed: true,
@@ -379,6 +495,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       dimensions: [...dims],
       expectedFiles,
       files: diffs,
+      ...(uniqueWarnings.length > 0 ? { warnings: uniqueWarnings } : {}), // 改动原因：透传未迁移保留引用告警供预览展示（T02b-1）；影响范围：pi.ts
     };
   }
 
@@ -392,18 +509,19 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       if (modelsRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${modelsRes.message}`);
       if (settingsRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${settingsRes.message}`);
 
+      const settingsPlan = this.buildNextSettings(settingsRes.data, ctx); // 改动原因：先计算 settings 迁移结果以决定是否保留 providers.magpie（T02b-1）；影响范围：pi.ts
       await writeManagedTargetFile({
         targetId: this.targetId,
         filePath: modelsPath,
         fileIndex: fileIndex++,
-        content: `${JSON.stringify(this.buildNextModels(modelsRes.data, ctx), null, 2)}\n`,
+        content: `${JSON.stringify(this.buildNextModels(modelsRes.data, ctx, settingsPlan.hasUnmigratedMagpie), null, 2)}\n`,
         ctx,
       });
       await writeManagedTargetFile({
         targetId: this.targetId,
         filePath: settingsPath,
         fileIndex: fileIndex++,
-        content: `${JSON.stringify(this.buildNextSettings(settingsRes.data), null, 2)}\n`,
+        content: `${JSON.stringify(settingsPlan.nextSettings, null, 2)}\n`,
         ctx,
       });
     }
@@ -426,8 +544,13 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     dims: TakeoverDimension[],
     activePort: number,
     gatewayToken?: string,
+    ctx?: TakeoverWriteContext, // 改动原因：接收冻结写入上下文按同源启用目录放行合法保留项（T02b-1）；影响范围：pi.ts
   ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回强语义校验 Pi models.json / settings.json / mcp.json 及解析后凭据一致性（修复 S04）
     const envMap = this.paths.getEnv(); // 读取注入环境用于解析 ${PASEO_CC_GATEWAY_TOKEN}
+    const mapping = buildCatalogMappingIndex(ctx); // 改动原因：按同源目录校验合法保留项（T02b-1）；影响范围：pi.ts
+    const isRetainedMagpieAllowed = (val: string): boolean => // 判定 magpie/* 是否属于无映射/停用合法保留
+      mapping.hasCatalog && isMagpieModelRef(val) && !mapping.validTargets.has(val.slice("magpie/".length));
+
     if (dims.includes("providers")) {
       const [modelsRes, settingsRes] = await Promise.all([
         readJsonObjectSafe(this.paths.piModelsPath()),
@@ -446,15 +569,25 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       if (gatewayToken && resolvedProv?.token !== gatewayToken) { // 严禁过期或不匹配 env 引用通过读回
         return { ok: false, reason: "读回校验失败：Pi models.json providers.pcc.apiKey 解析结果与当前网关 Token 不匹配" };
       }
-      const settingsMagpie = collectPiSettingsMagpieRefs(settingsRes.data, this.paths.piSettingsPath());
+      const settingsMagpie = collectPiSettingsMagpieRefs(settingsRes.data, this.paths.piSettingsPath()).filter((ref) => { // 改动原因：放行同源目录下合法保留的停用/无映射项，仍拦截应迁移未迁移项（T02b-1）；影响范围：pi.ts
+        if (ref.location === "defaultProvider") { // 若 defaultModel 为合法保留的 magpie/* 则放行 defaultProvider="magpie"
+          return !(typeof settingsRes.data.defaultModel === "string" && isRetainedMagpieAllowed(settingsRes.data.defaultModel));
+        }
+        return !isRetainedMagpieAllowed(ref.value); // 非保留项一律报错
+      });
       if (settingsMagpie.length > 0) {
-        return { ok: false, reason: `读回校验失败：Pi settings.json 仍残留 magpie/* 引用 (${settingsMagpie[0]!.location})` };
+        return { ok: false, reason: `读回校验失败：Pi settings.json 仍残留可迁移 magpie/* 引用 (${settingsMagpie[0]!.location})` };
       }
-      const pointsToPcc =
-        settingsRes.data.defaultProvider === "pcc" ||
-        (typeof settingsRes.data.defaultModel === "string" && settingsRes.data.defaultModel.startsWith("pcc/"));
-      if (!pointsToPcc) {
-        return { ok: false, reason: "读回校验失败：Pi settings.json 活跃默认模型未指向 pcc" };
+      const defaultProvider = typeof settingsRes.data.defaultProvider === "string" ? settingsRes.data.defaultProvider : ""; // 提取默认 provider
+      const defaultModel = typeof settingsRes.data.defaultModel === "string" ? settingsRes.data.defaultModel : ""; // 提取默认模型
+      const defaultValid = // 改动原因：允许 pcc/*、非 magpie 用户自定义默认（如 openai/gpt-6.2-sol）、合法保留或空目录不伪造（T02b-1）；影响范围：pi.ts
+        defaultProvider === "pcc" ||
+        defaultModel.startsWith("pcc/") ||
+        (defaultProvider.length > 0 && defaultProvider.toLowerCase() !== "magpie" && !isMagpieModelRef(defaultModel)) ||
+        isRetainedMagpieAllowed(defaultModel) ||
+        (mapping.hasCatalog && mapping.models.length === 0 && !defaultProvider && !defaultModel);
+      if (!defaultValid) {
+        return { ok: false, reason: "读回校验失败：Pi settings.json 活跃默认模型未指向有效目标" };
       }
     }
 

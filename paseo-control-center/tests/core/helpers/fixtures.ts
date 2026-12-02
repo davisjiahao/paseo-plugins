@@ -379,6 +379,65 @@ export async function seedData001MigratableAll(paths: PathResolver): Promise<Mig
     ),
   );
 
+  // 7) PCC 控制中心基础启用目录（loopback-none 账号 + group/normal & group/complex，不入 allManagedPaths；T02b-1）
+  const configPath = paths.configPath(); // 改动原因：为可迁移基线预置有效启用路由组与免密环回账号，支撑同源目录迁移（T02b-1）；业务背景：保持 TC-002/compat/cross-module 与目录真值门禁一致；影响范围：tests/core/helpers/fixtures.ts
+  await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 }); // 确保控制中心目录权限为 0700
+  await fs.chmod(path.dirname(configPath), 0o700); // 显式收紧目录权限不受 umask 影响
+  await writeSeedFile(
+    configPath,
+    `${JSON.stringify(
+      {
+        version: 1, // ConfigDocument 版本 1
+        configVersion: 1, // 预置初始配置版本号
+        sections: {
+          providers: {
+            accounts: [
+              {
+                accountId: "seed-loopback-account", // 预置环回免密账号 ID
+                label: "Seed Local Loopback", // 预置账号展示名
+                protocol: "openai_chat", // 标准 OpenAI 协议
+                authType: "api_key", // API Key 鉴权类别
+                baseUrl: "http://127.0.0.1:11434/v1", // 本地环回基址满足 loopback-none 校验
+                credentialMode: "loopback-none", // 环回免密模式避免写 Vault 密钥
+                secretRef: "account:seed-loopback-account:api_key", // 逻辑引用键
+                disabled: false, // 账号启用
+                state: "active", // 账号活跃态
+                cooldownUntil: null, // 无冷却
+                consecutiveFailures: 0, // 零失败
+                credentialEpoch: 1, // 初始凭据纪元
+                models: ["group/normal", "group/complex"], // 声明支持的路由模型
+              },
+            ],
+            groups: [
+              {
+                groupId: "seed-group-normal", // 预置常规路由组 ID
+                name: "Normal Group", // 路由组名称
+                modelAlias: "group/normal", // 对应 DATA-001 magpie/group/normal
+                disabled: false, // 启用状态
+                members: [{ accountId: "seed-loopback-account", upstreamModel: "group/normal" }], // 指向预置环回账号
+              },
+              {
+                groupId: "seed-group-complex", // 预置复杂路由组 ID
+                name: "Complex Group", // 路由组名称
+                modelAlias: "group/complex", // 对应 DATA-001 magpie/group/complex
+                disabled: false, // 启用状态
+                members: [{ accountId: "seed-loopback-account", upstreamModel: "group/complex" }], // 指向预置环回账号
+              },
+            ],
+          },
+          mcp: { servers: [], endpoints: {} }, // 默认空 MCP 分区
+          skills: { notes: {} }, // 默认空 Skills 分区
+          hooks: { paseoRules: [], selfChecks: {} }, // 默认空 Hooks 分区
+          runtime: { lastPort: null }, // 默认运行态分区
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    0o600, // 配置文件 0600 权限
+  );
+  await fs.chmod(configPath, 0o600); // 显式收紧 config.json 为 0600
+
   return {
     codexCommentLines: codex.preservedCommentLines,
     codexUnknownSection: codex.preservedUnknownSection,

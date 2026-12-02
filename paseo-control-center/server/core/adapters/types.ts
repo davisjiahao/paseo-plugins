@@ -18,6 +18,24 @@ import { redactTomlPair } from "../toml-redactor"; // 改动原因：接入原�
 
 // 改动原因：冻结 ClientAdapter 统一接口与 6 适配器共用纯工具（只读 JSON 加载、六态聚合、有效指纹计算与脱敏差异生成）；业务背景：统一 6 目标语义并消除重复样板（03 §2.5/§4.2.1）；影响范围：server/core/adapters/、takeover-tx.ts、M4
 
+export interface ProvidersCatalogGroupEntry { // 改动原因：定义供适配器与计划指纹共用的启用路由组只读摘要；影响范围：adapters/types.ts
+  groupId: string; // 路由组 ID
+  name: string; // 路由组名称
+  modelAlias: string; // 对外统一模型别名
+}
+
+export interface ProvidersCatalogAccountEntry { // 改动原因：定义供适配器与计划指纹共用的启用账号模型只读摘要；影响范围：adapters/types.ts
+  accountId: string; // 账号 ID
+  label: string; // 账号名称
+  protocol: string; // 上游协议
+  models: string[]; // 声明支持的模型 ID 列表
+}
+
+export interface ProvidersCatalogSnapshot { // 改动原因：定义接管与预览共享的只读 PCC 启用目录快照；影响范围：adapters/types.ts、takeover-tx.ts
+  groups: ProvidersCatalogGroupEntry[]; // 已启用路由组列表
+  accounts: ProvidersCatalogAccountEntry[]; // 已启用且具备有效凭据的账号列表
+}
+
 export interface TakeoverWriteContext { // 预览与落盘接管共享的上下文参数
   activePort: number; // 当前 PCC 本地数据面活跃监听端口
   gatewayToken: string; // 当前本地网关 Bearer Token（仅用于原生兼容字段落盘）
@@ -27,6 +45,67 @@ export interface TakeoverWriteContext { // 预览与落盘接管共享的上下�
   redactor: Redactor; // 脱敏器（用于脱敏预览 Diff 与错误提示）
   opId?: string; // 事务操作 ID（用于故障注入与观测追踪）
   fsOptions: AtomicFsOptions; // 原子写、沙箱守卫与故障注入配置
+  getProvidersCatalog?: () => ProvidersCatalogSnapshot; // 改动原因：可选注入冻结后的只读 PCC 启用目录快照（未注入时走受控无目录回退）；影响范围：adapters/types.ts、claude/pi/opencode.ts
+}
+
+export interface CatalogModelEntry { // 改动原因：统一输出至客户端可选列表的 PCC 启用模型条目；影响范围：adapters/types.ts、claude.ts、pi.ts
+  id: string; // 模型 ID 或路由组别名
+  name: string; // 展示名称
+}
+
+export interface CatalogMappingIndex { // 改动原因：收口目录查询索引，消除 claude/pi/opencode 间重复目录匹配逻辑；影响范围：adapters/types.ts
+  hasCatalog: boolean; // 是否已注入真实启用目录（false 仅限未注入的离线测试）
+  validTargets: Set<string>; // 允许直接映射为 pcc/<target> 的目标集合
+  models: CatalogModelEntry[]; // 供 pcc.models 与 modelPicker 同步的去重启用模型清单
+}
+
+export function buildCatalogMappingIndex(ctx?: Pick<TakeoverWriteContext, "getProvidersCatalog">): CatalogMappingIndex { // 改动原因：从冻结目录快照提取唯一去重映射集与展示模型清单；影响范围：adapters/types.ts
+  if (!ctx?.getProvidersCatalog) {
+    return { hasCatalog: false, validTargets: new Set<string>(), models: [] }; // 未注入目录时标记为受控无目录回退模式
+  }
+  const catalog = ctx.getProvidersCatalog(); // 读取当前冻结的只读 PCC 启用目录
+  const validTargets = new Set<string>(); // 记录全部合法目标标识（路由组 alias/name + 启用账号声明模型）
+  const models: CatalogModelEntry[] = []; // 收集去重后的可选模型条目
+  const seenModelIds = new Set<string>(); // 保证输出模型 ID 唯一
+
+  for (const group of catalog.groups) { // 优先登记启用路由组
+    if (group.modelAlias) {
+      validTargets.add(group.modelAlias); // 路由组别名可直接路由
+      if (!seenModelIds.has(group.modelAlias)) {
+        seenModelIds.add(group.modelAlias);
+        models.push({ id: group.modelAlias, name: group.name || group.modelAlias }); // 同步到客户端模型列表
+      }
+    }
+    if (group.name) {
+      validTargets.add(group.name); // 兼容按路由组名称引用
+    }
+  }
+
+  for (const account of catalog.accounts) { // 追加启用且具备有效凭据账号的声明模型
+    for (const modelId of account.models) {
+      if (!modelId) continue;
+      validTargets.add(modelId); // 账号声明模型可直接路由
+      if (!seenModelIds.has(modelId)) {
+        seenModelIds.add(modelId);
+        models.push({ id: modelId, name: modelId }); // 同步到客户端模型列表
+      }
+    }
+  }
+
+  return { hasCatalog: true, validTargets, models }; // 返回完整只读目录索引
+}
+
+export function rewriteMagpieRefWithCatalog( // 改动原因：统一按启用目录改写 magpie/* 引用并在无映射/停用时原样保留并产生告警；影响范围：adapters/types.ts、pi.ts、opencode.ts
+  rawRef: string,
+  mapping: CatalogMappingIndex,
+  warnings: string[],
+): { value: string; hasUnmigratedMagpie: boolean } {
+  const target = rawRef.slice("magpie/".length); // 剥离 magpie/ 前缀取得目标模型名
+  if (!mapping.hasCatalog || mapping.validTargets.has(target)) { // 未注入目录走受控回退，已注入目录必须存在真实有效映射
+    return { value: `pcc/${target}`, hasUnmigratedMagpie: false }; // 安全切换为 pcc/<target>
+  }
+  warnings.push(`未在 PCC 启用目录找到映射或目标组已停用，已原样保留引用: ${rawRef}`); // 记录脱敏提示供预览展示
+  return { value: rawRef, hasUnmigratedMagpie: true }; // 原样保留避免产生死链并阻断误删旧 provider
 }
 
 export interface EffectiveProbeDescriptor { // 目标实际配置解析出的退场/连通性探测描述符（服务 S04 与 S12）
@@ -52,6 +131,7 @@ export interface ClientAdapter { // 6 个受管客户端适配器统一契约（
     dims: TakeoverDimension[],
     activePort: number,
     gatewayToken?: string,
+    ctx?: TakeoverWriteContext, // 改动原因：可选传入冻结写入上下文，使读回校验按同一启用目录快照放行合法保留项；影响范围：adapters/types.ts、pi.ts、opencode.ts
   ): Promise<{ ok: true } | { ok: false; reason: string }>; // 写盘后强语义读回校验（语法合法 + 有效生效点指向 activePort + 凭据解析匹配 + 无活动 3425 残留）
   resolveEffectiveProbes?(activePort: number): Promise<EffectiveProbeDescriptor[]>; // 按目标真实磁盘配置与环境变量解析退场探测端点与凭据（修复 S12）
 }
@@ -156,7 +236,30 @@ interface SanitizedPreviewSide { // 单侧结构化脱敏结果（用于 JSON / 
   kind: "empty" | "json" | "kv" | "unknown"; // 识别出的配置格式类型
   text: string; // 已完成结构化脱敏的规范文本（unknown 时为空串）
   byteLength: number; // 原文本字节数（用于未知格式保守摘要）
+  redactedCount: number; // 改动原因：统计 JSON/KV 单侧脱敏替换次数，补齐 PreviewFileDiff.redactedCount 契约（T02b-1）；影响范围：adapters/types.ts
   structuredData?: unknown; // 已脱敏结构化对象（用于生成 summaryItems）
+}
+
+function countRedactedDifferences(rawVal: unknown, redactedVal: unknown): number { // 改动原因：递归统计 JSON 结构化脱敏前后被替换的字段或字符串数量（T02b-1）；影响范围：adapters/types.ts
+  if (Object.is(rawVal, redactedVal)) return 0; // 未变化不计数
+  if (Array.isArray(rawVal) && Array.isArray(redactedVal)) { // 数组逐项累计
+    let total = 0; // 累计次数
+    const len = Math.min(rawVal.length, redactedVal.length); // 取对齐长度
+    for (let i = 0; i < len; i += 1) {
+      total += countRedactedDifferences(rawVal[i], redactedVal[i]); // 递归累计子项差异
+    }
+    return total; // 返回数组累计脱敏次数
+  }
+  if (rawVal && redactedVal && typeof rawVal === "object" && typeof redactedVal === "object" && !Array.isArray(rawVal) && !Array.isArray(redactedVal)) { // 对象逐键累计
+    let total = 0; // 累计次数
+    const rawObj = rawVal as Record<string, unknown>;
+    const redObj = redactedVal as Record<string, unknown>;
+    for (const key of Object.keys(rawObj)) {
+      total += countRedactedDifferences(rawObj[key], redObj[key]); // 递归累计字段差异
+    }
+    return total; // 返回对象累计脱敏次数
+  }
+  return 1; // 原始值已被脱敏替身覆盖，计 1 次
 }
 
 const MAX_SUMMARY_ITEMS = 64; // 结构化预览摘要条数上限，避免超大文件膨胀 RPC 响应
@@ -242,15 +345,18 @@ function collectStructuredSummaryItems(
 function sanitizeKvConfigForPreview(
   rawText: string,
   redactor: Redactor,
-): { text: string; kvMap: Record<string, string> } | null { // 尝试按严格 KEY=VALUE 格式解析并脱敏敏感键（修复 S03）
+): { text: string; kvMap: Record<string, string>; redactedCount: number } | null { // 尝试按严格 KEY=VALUE 格式解析并脱敏敏感键（修复 S03）
   const lines = rawText.split(/\r?\n/); // 按行切分文本
   let kvCount = 0; // 统计有效 KV 行数量
+  let redactedCount = 0; // 改动原因：统计 KV 行脱敏次数（T02b-1）；影响范围：adapters/types.ts
   const out: string[] = []; // 收集脱敏后的 KV 行
   const kvMap: Record<string, string> = {}; // 同步构建脱敏 KV 字典用于生成 summaryItems
   for (const line of lines) { // 逐行校验与脱敏
     const trimmed = line.trim(); // 去除首尾空白
     if (trimmed.length === 0 || trimmed.startsWith("#")) { // 保留空行与注释行（注释亦经 redactString 兜底）
-      out.push(redactor.redactString(line)); // 脱敏注释内可能残留的已知凭据
+      const safeComment = redactor.redactString(line); // 脱敏注释内可能残留的已知凭据
+      if (safeComment !== line) redactedCount += 1; // 累计注释行脱敏次数
+      out.push(safeComment); // 写入安全注释行
       continue;
     }
     const m = /^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)(.*)$/.exec(line); // 严格匹配 KEY=VALUE 语法
@@ -261,10 +367,11 @@ function sanitizeKvConfigForPreview(
     const eq = m[3]!; // 保留等号格式
     const rawVal = m[4] ?? ""; // 提取原始值
     const maskedVal = isSensitiveConfigKey(key) ? "****" : redactor.redactString(rawVal); // 敏感键直接全掩码
+    if (maskedVal !== rawVal) redactedCount += 1; // 累计 KV 值脱敏次数
     kvMap[key] = maskedVal; // 记录脱敏后的 KV 键值
     out.push(`${prefix}${key}${eq}${maskedVal}`); // 组装安全 KV 行
   }
-  return kvCount > 0 ? { text: out.join("\n"), kvMap } : null; // 至少存在一条有效 KV 才判定为 KV 格式
+  return kvCount > 0 ? { text: out.join("\n"), kvMap, redactedCount } : null; // 至少存在一条有效 KV 才判定为 KV 格式
 }
 
 function sanitizeJsonOrKvSide(
@@ -273,11 +380,11 @@ function sanitizeJsonOrKvSide(
   options: { allowKv: boolean; allowJson: boolean },
 ): SanitizedPreviewSide { // 按显式格式约束对 JSON 或 KV 单侧执行结构化脱敏（绝不对 .toml 回落 KV）
   if (rawText === null) { // 文件原本不存在视为空文本
-    return { kind: "empty", text: "", byteLength: 0, structuredData: null }; // 返回空态
+    return { kind: "empty", text: "", byteLength: 0, redactedCount: 0, structuredData: null }; // 返回空态
   }
   const byteLength = Buffer.byteLength(rawText, "utf8"); // 统计原文字节长度
   if (rawText.trim().length === 0) { // 空文件安全返回空串
-    return { kind: "empty", text: "", byteLength, structuredData: null }; // 返回空态
+    return { kind: "empty", text: "", byteLength, redactedCount: 0, structuredData: null }; // 返回空态
   }
   if (options.allowJson) {
     try {
@@ -288,6 +395,7 @@ function sanitizeJsonOrKvSide(
           kind: "json",
           text: JSON.stringify(redactedObj, null, 2),
           byteLength,
+          redactedCount: countRedactedDifferences(parsedJson, redactedObj), // 统计 JSON 脱敏次数
           structuredData: redactedObj,
         };
       }
@@ -302,11 +410,12 @@ function sanitizeJsonOrKvSide(
         kind: "kv",
         text: sanitizedKv.text,
         byteLength,
+        redactedCount: sanitizedKv.redactedCount, // 透传 KV 脱敏次数
         structuredData: sanitizedKv.kvMap,
       };
     }
   }
-  return { kind: "unknown", text: "", byteLength }; // 无法解析的未知格式严禁回显原文本
+  return { kind: "unknown", text: "", byteLength, redactedCount: 0 }; // 无法解析的未知格式严禁回显原文本
 }
 
 function buildSafeSummaryFallback(params: {
@@ -481,6 +590,8 @@ export function buildPreviewFileDiff(params: BuildPreviewFileDiffParams): Previe
     contextLines: params.contextLines,
   });
 
+  const totalRedactedCount = beforeSide.redactedCount + afterSide.redactedCount; // 改动原因：汇总双侧 JSON/KV 脱敏替换次数（T02b-1）；影响范围：adapters/types.ts
+
   if (diffRes.diffMode === "empty") {
     return {
       path: params.path,
@@ -493,6 +604,7 @@ export function buildPreviewFileDiff(params: BuildPreviewFileDiffParams): Previe
       hasChanges: false,
       addedLines: 0,
       removedLines: 0,
+      redactedCount: totalRedactedCount, // 补充空变化分支脱敏计数
       truncated: false,
       hunks: [],
       summaryItems: [],
@@ -511,6 +623,7 @@ export function buildPreviewFileDiff(params: BuildPreviewFileDiffParams): Previe
       hasChanges: true,
       addedLines: diffRes.addedLines,
       removedLines: diffRes.removedLines,
+      redactedCount: totalRedactedCount, // 补充安全摘要分支脱敏计数
       truncated: diffRes.truncated,
     };
   }
@@ -531,6 +644,7 @@ export function buildPreviewFileDiff(params: BuildPreviewFileDiffParams): Previe
     hasChanges: true,
     addedLines: diffRes.addedLines,
     removedLines: diffRes.removedLines,
+    redactedCount: totalRedactedCount, // 补充 unified 分支脱敏计数（满足 PreviewFileDiff 完整契约）
     truncated: false,
     hunks: diffRes.hunks,
     beforeRedacted: params.redactor.redactString(beforeSide.text),

@@ -1,0 +1,864 @@
+import assert from "node:assert/strict"; // 引入 Node 严格断言库
+import fs from "node:fs/promises"; // 引入异步文件系统 API 校验真实落盘内容与还原哈希
+import http from "node:http"; // 引入原生 HTTP 客户端与本地上游桩验证网关真实路由命中
+import path from "node:path"; // 引入路径拼接工具
+import test from "node:test"; // 引入 Node 原生测试运行器
+import { sha256Buffer } from "../../server/core/atomic-fs"; // 引入字节 SHA-256 哈希工具
+import { DEFAULT_GATEWAY_PORT, GATEWAY_TOKEN_ENV_VAR } from "../../shared/constants"; // 引入默认端口与网关环境变量名常量
+import type { RestoreOutput, TakeoverOutput } from "../../shared/rpc"; // 引入接管与还原出参类型
+import { PreviewFileDiffSchema, type ManagedTargetId, type PreviewTakeoverResult, type TakeoverDimension } from "../../shared/types"; // 引入共享预览差异 Schema 与目标类型
+import { captureFileAnchors } from "./helpers/fixtures"; // 引入多文件锚点采集工具
+import { createTestSandbox, type TestSandbox } from "./helpers/sandbox"; // 引入强隔离测试沙箱
+
+// 改动原因：新增 T02b-1 严格 TDD 单测覆盖 TC-PCCUX-pcc-006（claude/pi/opencode 适配器增强 + 6 适配器结构化 Diff + 网关真实路由 + restore）与 TC-PCCUX-pcc-011（TakeoverTx 完整 planFingerprint 防漂移与旧请求省略兼容）；影响范围：tests/core/adapters-and-tx.test.ts
+
+interface LocalUpstreamStub { // 本地确定性上游 HTTP 桩（零公网请求，验证网关路由真命中）
+  readonly port: number; // 监听端口
+  readonly requests: Array<{ model?: string; path: string }>; // 收到的上游请求记录
+  close(): Promise<void>; // 关闭监听
+}
+
+async function startLocalUpstreamStub(): Promise<LocalUpstreamStub> { // 启动本地 127.0.0.1 OpenAI 兼容上游桩
+  const requests: Array<{ model?: string; path: string }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+      } catch {
+        parsed = {};
+      }
+      const reqPath = req.url ?? "/";
+      const model = typeof parsed.model === "string" ? parsed.model : undefined;
+      requests.push({ model, path: reqPath });
+      const payload = JSON.stringify({
+        id: "chatcmpl-stub",
+        object: "chat.completion",
+        created: 1700000000,
+        model: model ?? "stub-model",
+        choices: [{ index: 0, message: { role: "assistant", content: `ok:${model ?? ""}` }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      });
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json; charset=utf-8");
+      res.end(payload);
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("上游桩未能绑定 TCP 端口");
+  return {
+    port: addr.port,
+    requests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function postGatewayJson(
+  port: number,
+  reqPath: string,
+  gatewayToken: string,
+  body: Record<string, unknown>,
+): Promise<{ statusCode: number; json: Record<string, unknown> }> { // 调用本地 PCC 网关校验真实路由解析与上游转发
+  const raw = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: reqPath,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(raw, "utf8"),
+          authorization: `Bearer ${gatewayToken}`,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            json: text ? (JSON.parse(text) as Record<string, unknown>) : {},
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.write(raw);
+    req.end();
+  });
+}
+
+async function seedJson(filePath: string, data: unknown): Promise<void> { // 写入测试初始 JSON 配置文件
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+}
+
+async function seedDataPccux005(sandbox: TestSandbox): Promise<string[]> { // 按 04-test-plan DATA-PCCUX-005 构造 Claude / Pi / OpenCode 起始文件
+  await seedJson(sandbox.paths.claudeSettingsPath(), {
+    theme: "dark",
+    hooks: { PreToolUse: [{ matcher: "Bash", hooks: [] }] },
+    permissions: { allow: ["Read"] },
+    modelPicker: {
+      options: [
+        { id: "group/legacy-magpie", label: "Legacy Model (via magpie)" },
+        { id: "magpie/group/old", label: "Magpie Direct" },
+        { id: "user/custom-keep", label: "User Custom Model" },
+      ],
+    },
+    env: {
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:3425",
+      ANTHROPIC_AUTH_TOKEN: "magpie-secret-token-value",
+      CUSTOM_KEEP: "preserve-me",
+      CLAUDE_CODE_MODEL_CAPABILITIES: JSON.stringify({
+        "magpie/group/normal": { reasoning: true },
+        "user/custom-keep": { vision: true },
+      }),
+    },
+  });
+
+  await seedJson(sandbox.paths.claudeJsonPath(), {
+    projects: { "/demo": { allowedTools: ["Read"] } },
+    mcpServers: {
+      magpie: { type: "http", url: "http://127.0.0.1:3425/mcp/claude" },
+      keepLocal: { type: "http", url: "https://keep-claude.example.com/mcp" },
+    },
+  });
+
+  await seedJson(sandbox.paths.piModelsPath(), {
+    providers: {
+      magpie: {
+        baseUrl: "http://127.0.0.1:3425/v1",
+        api: "openai-completions",
+        authHeader: true,
+        apiKey: "magpie-pi-secret",
+        models: [
+          { id: "group/normal", name: "Magpie Normal" },
+          { id: "group/simple", name: "Magpie Simple" },
+          { id: "group/off", name: "Magpie Off" },
+        ],
+      },
+      custom: {
+        baseUrl: "https://custom-llm.example.com/v1",
+        api: "openai-completions",
+        models: [{ id: "gpt-6.2-sol", name: "User Custom" }],
+      },
+    },
+  });
+
+  await seedJson(sandbox.paths.piSettingsPath(), {
+    defaultProvider: "openai",
+    defaultModel: "openai/gpt-6.2-sol",
+    jevRouter: {
+      options: ["magpie/group/simple", "magpie/group/off", "anthropic/claude-custom"],
+      fallback: "magpie/group/normal",
+    },
+    compaction: {
+      modelOverrides: {
+        default: "magpie/group/normal",
+        paused: "magpie/group/off",
+        custom: "anthropic/claude-custom",
+      },
+    },
+    fallback: ["magpie/group/simple", "magpie/group/off", "anthropic/claude-custom"],
+    fallbackModels: ["magpie/group/normal"],
+    uiDensity: "compact",
+  });
+
+  await seedJson(sandbox.paths.piMcpPath(), {
+    mcpServers: {
+      magpie: { url: "http://127.0.0.1:3425/mcp/pi" },
+      keepPi: { url: "https://keep-pi.example.com/mcp" },
+    },
+  });
+
+  await seedJson(sandbox.paths.opencodeConfigPath(), {
+    model: "magpie/group/normal",
+    provider: {
+      magpie: {
+        options: {
+          baseURL: "http://127.0.0.1:3425/v1",
+          apiKey: "magpie-oc-secret",
+        },
+      },
+      custom: {
+        options: {
+          baseURL: "https://custom-oc.example.com/v1",
+          apiKey: "custom-oc-secret",
+        },
+      },
+    },
+    agents: {
+      coder: { model: "magpie/group/normal" },
+      fast: { model: "magpie/group/simple" },
+    },
+    agent: {
+      paused: { model: "magpie/group/off" },
+      reviewer: { model: "custom/my-model" },
+    },
+    mcp: {
+      magpie: { type: "remote", url: "http://127.0.0.1:3425/mcp/opencode", enabled: true },
+      keepOc: { type: "remote", url: "https://keep-oc.example.com/mcp", enabled: true },
+    },
+  });
+
+  return [
+    sandbox.paths.claudeSettingsPath(),
+    sandbox.paths.claudeJsonPath(),
+    sandbox.paths.piModelsPath(),
+    sandbox.paths.piSettingsPath(),
+    sandbox.paths.piMcpPath(),
+    sandbox.paths.opencodeConfigPath(),
+  ];
+}
+
+async function seedProvidersCatalog(
+  sandbox: TestSandbox,
+  upstreamPort: number,
+  mode: "full" | "partial_missing_simple" | "empty",
+): Promise<void> { // 通过公开 RPC 写入确定性 Providers 目录（full / partial / empty）
+  if (mode === "empty") return;
+
+  const acctRes = await sandbox.host.invokeRpc<unknown, { ok: true; account: { accountId: string } }>(
+    "pcc.providers.upsert_account",
+    {
+      label: "Local Upstream",
+      protocol: "openai_chat",
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      apiKey: "sk-upstream-stub-key-12345",
+      models: ["upstream-normal", "upstream-simple"],
+    },
+  );
+  assert.equal(acctRes.ok, true);
+  const accountId = acctRes.account.accountId;
+
+  const normalRes = await sandbox.host.invokeRpc<unknown, { ok: true; group: { groupId: string } }>(
+    "pcc.providers.upsert_group",
+    {
+      name: "Normal Group",
+      modelAlias: "group/normal",
+      disabled: false,
+      members: [{ accountId, upstreamModel: "upstream-normal" }],
+    },
+  );
+  assert.equal(normalRes.ok, true);
+
+  if (mode === "full") {
+    const simpleRes = await sandbox.host.invokeRpc<unknown, { ok: true; group: { groupId: string } }>(
+      "pcc.providers.upsert_group",
+      {
+        name: "Simple Group",
+        modelAlias: "group/simple",
+        disabled: false,
+        members: [{ accountId, upstreamModel: "upstream-simple" }],
+      },
+    );
+    assert.equal(simpleRes.ok, true);
+
+    const offRes = await sandbox.host.invokeRpc<unknown, { ok: true; group: { groupId: string } }>(
+      "pcc.providers.upsert_group",
+      {
+        name: "Off Group",
+        modelAlias: "group/off",
+        disabled: true,
+        members: [{ accountId, upstreamModel: "upstream-simple" }],
+      },
+    );
+    assert.equal(offRes.ok, true);
+  }
+}
+
+async function listDirEntriesSafe(dirPath: string): Promise<string[]> { // 读取目录条目，不存在返回空数组
+  try {
+    return (await fs.readdir(dirPath)).sort();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+}
+
+async function readSha256Safe(filePath: string): Promise<string | null> { // 读取文件 SHA-256，不存在返回 null
+  try {
+    return sha256Buffer(await fs.readFile(filePath));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+// ============================================================================
+// TC-PCCUX-pcc-006（完整目录）：公开入口迁移、自定义保留、维度独立、网关路由与还原
+// ============================================================================
+test("TC-PCCUX-pcc-006.1 · 完整目录公开接管：Claude/Pi/OpenCode 授权迁移、停用组保留告警、维度独立、网关真实路由与还原", async () => {
+  const sandbox = await createTestSandbox({ runId: "tc006-full" });
+  const upstream = await startLocalUpstreamStub();
+  try {
+    const managedPaths = await seedDataPccux005(sandbox);
+    const originalAnchors = await captureFileAnchors(managedPaths);
+    const runtime = sandbox.createServer({ initialPort: 3471 });
+    await runtime.readyPromise;
+    await seedProvidersCatalog(sandbox, upstream.port, "full");
+
+    const gatewayToken = runtime.ctx.secrets.getGatewayToken().token;
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = gatewayToken;
+
+    // 阶段 A：仅传 dimensions: ["providers"]
+    const claudePreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "claude",
+      dimensions: ["providers"],
+    });
+    assert.equal(claudePreview.allowed, true);
+    if (!claudePreview.allowed) throw new Error("claude preview failed");
+    assert.ok(typeof claudePreview.planFingerprint === "string" && claudePreview.planFingerprint.length > 0);
+    for (const diffItem of claudePreview.files) {
+      assert.equal(PreviewFileDiffSchema.safeParse(diffItem).success, true);
+      assert.ok(diffItem.diffMode === "unified" || diffItem.diffMode === "empty" || diffItem.diffMode === "safe_summary");
+      assert.equal(diffItem.dimension, "providers");
+    }
+
+    const claudeTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-006-claude-prov",
+      targetId: "claude",
+      dimensions: ["providers"],
+      expectedFiles: claudePreview.expectedFiles,
+      planFingerprint: claudePreview.planFingerprint,
+    });
+    assert.equal(claudeTk.status, "committed", `Claude providers 接管应成功: ${JSON.stringify(claudeTk)}`);
+    if (claudeTk.status !== "committed") throw new Error("unexpected");
+
+    const claudeSettings = JSON.parse(await fs.readFile(sandbox.paths.claudeSettingsPath(), "utf8")) as Record<string, any>;
+    assert.equal(claudeSettings.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:3471");
+    assert.equal(claudeSettings.env.CUSTOM_KEEP, "preserve-me");
+    assert.deepEqual(claudeSettings.hooks, { PreToolUse: [{ matcher: "Bash", hooks: [] }] });
+    assert.deepEqual(claudeSettings.permissions, { allow: ["Read"] });
+    const pickerOptions = (claudeSettings.modelPicker?.options ?? []) as Array<Record<string, unknown>>;
+    assert.equal(
+      pickerOptions.some((item) => JSON.stringify(item).toLowerCase().includes("via magpie") || String(item.id ?? "").startsWith("magpie/")),
+      false,
+      "Claude modelPicker 必须清理旧 via magpie 与 magpie/* 项",
+    );
+    assert.equal(
+      pickerOptions.some((item) => item.id === "user/custom-keep"),
+      true,
+      "Claude modelPicker 必须保留用户非 Magpie 项",
+    );
+    assert.equal(
+      pickerOptions.some((item) => item.id === "group/normal") && pickerOptions.some((item) => item.id === "group/simple"),
+      true,
+      "Claude modelPicker 必须同步启用 PCC 目录模型",
+    );
+    assert.equal(
+      pickerOptions.some((item) => item.id === "group/off"),
+      false,
+      "Claude modelPicker 不得同步已停用组",
+    );
+    const claudeCaps = JSON.parse(String(claudeSettings.env.CLAUDE_CODE_MODEL_CAPABILITIES ?? "{}")) as Record<string, unknown>;
+    assert.equal("magpie/group/normal" in claudeCaps, false, "必须清理 CLAUDE_CODE_MODEL_CAPABILITIES 中的 magpie/ 残留");
+    assert.ok("user/custom-keep" in claudeCaps, "必须保留非 Magpie 模型能力");
+
+    // 维度独立：Claude mcp 配置文件零变化
+    const claudeJsonAfterProv = JSON.parse(await fs.readFile(sandbox.paths.claudeJsonPath(), "utf8")) as Record<string, any>;
+    assert.equal(claudeJsonAfterProv.mcpServers?.magpie?.url, "http://127.0.0.1:3425/mcp/claude");
+
+    // Pi：阶段 A（仅 providers）
+    const piPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "pi",
+      dimensions: ["providers"],
+    });
+    assert.equal(piPreview.allowed, true);
+    if (!piPreview.allowed) throw new Error("pi preview failed");
+    assert.ok(
+      (piPreview.warnings ?? []).some((w) => w.includes("magpie/group/off")),
+      `Pi 预览 warnings 应提示停用组 magpie/group/off: ${JSON.stringify(piPreview.warnings)}`,
+    );
+
+    const piTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-006-pi-prov",
+      targetId: "pi",
+      dimensions: ["providers"],
+      expectedFiles: piPreview.expectedFiles,
+      planFingerprint: piPreview.planFingerprint,
+    });
+    assert.equal(piTk.status, "committed", `Pi providers 接管应成功: ${JSON.stringify(piTk)}`);
+    if (piTk.status !== "committed") throw new Error("unexpected");
+
+    const piSettings = JSON.parse(await fs.readFile(sandbox.paths.piSettingsPath(), "utf8")) as Record<string, any>;
+    const piModels = JSON.parse(await fs.readFile(sandbox.paths.piModelsPath(), "utf8")) as Record<string, any>;
+    const piMcpAfterProv = JSON.parse(await fs.readFile(sandbox.paths.piMcpPath(), "utf8")) as Record<string, any>;
+
+    assert.equal(piSettings.defaultProvider, "openai", "非 magpie 用户自定义 defaultProvider 不得被强制覆写");
+    assert.equal(piSettings.defaultModel, "openai/gpt-6.2-sol", "用户自定义 defaultModel 不得误截前缀或强改为 pcc/");
+    assert.deepEqual(piSettings.jevRouter.options, ["pcc/group/simple", "magpie/group/off", "anthropic/claude-custom"]);
+    assert.equal(piSettings.jevRouter.fallback, "pcc/group/normal");
+    assert.equal(piSettings.compaction.modelOverrides.default, "pcc/group/normal");
+    assert.equal(piSettings.compaction.modelOverrides.paused, "magpie/group/off");
+    assert.equal(piSettings.compaction.modelOverrides.custom, "anthropic/claude-custom");
+    assert.deepEqual(piSettings.fallback, ["pcc/group/simple", "magpie/group/off", "anthropic/claude-custom"]);
+    assert.deepEqual(piSettings.fallbackModels, ["pcc/group/normal"]);
+
+    const piPccModelIds = ((piModels.providers?.pcc?.models ?? []) as Array<{ id: string }>).map((m) => m.id);
+    assert.equal(piPccModelIds.includes("group/normal"), true);
+    assert.equal(piPccModelIds.includes("group/simple"), true);
+    assert.equal(piPccModelIds.includes("group/off"), false, "停用组不得出现在 providers.pcc.models");
+    assert.ok(piModels.providers?.magpie, "仍有未迁移 magpie/group/off 引用时不得移除 providers.magpie");
+    assert.ok(piModels.providers?.custom, "必须保留用户自定义 provider");
+    assert.equal(piMcpAfterProv.mcpServers?.magpie?.url, "http://127.0.0.1:3425/mcp/pi", "仅选 providers 时 Pi mcp.json 零修改");
+
+    // 网关真实路由验证（Pi 生成的 pcc.models 与迁移后的 pcc/* 指针）
+    const routeNormal = await postGatewayJson(3471, "/v1/chat/completions", gatewayToken, {
+      model: String(piSettings.jevRouter.fallback),
+      messages: [{ role: "user", content: "hello" }],
+    });
+    assert.equal(routeNormal.statusCode, 200, `网关应真实路由 ${piSettings.jevRouter.fallback}: ${JSON.stringify(routeNormal)}`);
+    const routeSimple = await postGatewayJson(3471, "/v1/chat/completions", gatewayToken, {
+      model: `pcc/${piPccModelIds.find((id) => id === "group/simple")}`,
+      messages: [{ role: "user", content: "hello" }],
+    });
+    assert.equal(routeSimple.statusCode, 200, "网关应真实路由 pcc/group/simple");
+    const routeOff = await postGatewayJson(3471, "/v1/chat/completions", gatewayToken, {
+      model: "pcc/group/off",
+      messages: [{ role: "user", content: "hello" }],
+    });
+    assert.equal(routeOff.statusCode, 404, "停用组不得被网关路由命中");
+
+    // OpenCode：阶段 A（仅 providers）
+    const ocPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "opencode",
+      dimensions: ["providers"],
+    });
+    assert.equal(ocPreview.allowed, true);
+    if (!ocPreview.allowed) throw new Error("oc preview failed");
+    assert.ok((ocPreview.warnings ?? []).some((w) => w.includes("magpie/group/off")));
+
+    const ocTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-006-oc-prov",
+      targetId: "opencode",
+      dimensions: ["providers"],
+      expectedFiles: ocPreview.expectedFiles,
+      planFingerprint: ocPreview.planFingerprint,
+    });
+    assert.equal(ocTk.status, "committed", `OpenCode providers 接管应成功: ${JSON.stringify(ocTk)}`);
+    if (ocTk.status !== "committed") throw new Error("unexpected");
+
+    const ocAfterProv = JSON.parse(await fs.readFile(sandbox.paths.opencodeConfigPath(), "utf8")) as Record<string, any>;
+    assert.equal(ocAfterProv.model, "pcc/group/normal");
+    assert.equal(ocAfterProv.agents.coder.model, "pcc/group/normal");
+    assert.equal(ocAfterProv.agents.fast.model, "pcc/group/simple");
+    assert.equal(ocAfterProv.agent.paused.model, "magpie/group/off", "停用组引用必须原样保留");
+    assert.equal(ocAfterProv.agent.reviewer.model, "custom/my-model", "用户自定义 agent 模型必须保留");
+    assert.ok(ocAfterProv.provider?.custom, "用户自定义 provider.custom 必须保留");
+    assert.ok(ocAfterProv.provider?.magpie, "仍有未迁移 magpie/group/off 引用时不得移除 provider.magpie");
+    assert.equal(ocAfterProv.mcp?.magpie?.url, "http://127.0.0.1:3425/mcp/opencode", "仅选 providers 时 mcp.magpie 零修改");
+
+    // 阶段 B：仅传 dimensions: ["mcp"] 验证 mcp 维度严格独立
+    const ocMcpPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "opencode",
+      dimensions: ["mcp"],
+    });
+    assert.equal(ocMcpPreview.allowed, true);
+    if (!ocMcpPreview.allowed) throw new Error("oc mcp preview failed");
+    const ocMcpTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-006-oc-mcp",
+      targetId: "opencode",
+      dimensions: ["mcp"],
+      expectedFiles: ocMcpPreview.expectedFiles,
+      planFingerprint: ocMcpPreview.planFingerprint,
+    });
+    assert.equal(ocMcpTk.status, "committed");
+    if (ocMcpTk.status !== "committed") throw new Error("unexpected");
+
+    const ocAfterMcp = JSON.parse(await fs.readFile(sandbox.paths.opencodeConfigPath(), "utf8")) as Record<string, any>;
+    assert.equal(ocAfterMcp.mcp.pcc.enabled, true);
+    assert.equal(ocAfterMcp.mcp.magpie, undefined, "阶段 B 选 mcp 时移除 mcp.magpie");
+    assert.equal(ocAfterMcp.agent.paused.model, "magpie/group/off", "阶段 B 仅选 mcp 不得改动 providers 模型引用");
+    assert.ok(ocAfterMcp.provider?.magpie, "阶段 B 仅选 mcp 不得改动 provider.magpie");
+
+    // 按倒序 restore（OpenCode mcp -> OpenCode prov -> Pi prov -> Claude prov）验证字节级还原
+    for (const [idx, snapId] of [ocMcpTk.snapshotId, ocTk.snapshotId, piTk.snapshotId, claudeTk.snapshotId].entries()) {
+      const res = await sandbox.host.invokeRpc<unknown, RestoreOutput>("pcc.cli.restore", {
+        opId: `op-006-restore-${idx}`,
+        snapshotId: snapId,
+      });
+      assert.equal(res.status, "restored", `restore 失败: ${JSON.stringify(res)}`);
+    }
+    const restoredAnchors = await captureFileAnchors(managedPaths);
+    assert.deepEqual(restoredAnchors, originalAnchors, "全部文件 restore 后必须 SHA-256 字节级一致");
+  } finally {
+    await upstream.close();
+    await sandbox.cleanup();
+  }
+});
+
+// ============================================================================
+// TC-PCCUX-pcc-006（部分缺目标、空目录、零剩余移除 providers.magpie）
+// ============================================================================
+test("TC-PCCUX-pcc-006.2 · 部分缺目标、空目录不伪造模型及零剩余时移除旧 magpie provider", async () => {
+  // 1) 部分缺目标（仅含 group/normal，缺 group/simple）
+  {
+    const sandbox = await createTestSandbox({ runId: "tc006-partial" });
+    const upstream = await startLocalUpstreamStub();
+    try {
+      await seedDataPccux005(sandbox);
+      const runtime = sandbox.createServer({ initialPort: 3472 });
+      await runtime.readyPromise;
+      await seedProvidersCatalog(sandbox, upstream.port, "partial_missing_simple");
+
+      const piPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+        targetId: "pi",
+        dimensions: ["providers"],
+      });
+      assert.equal(piPreview.allowed, true);
+      if (!piPreview.allowed) throw new Error("unexpected");
+      assert.ok((piPreview.warnings ?? []).some((w) => w.includes("magpie/group/simple")));
+      assert.ok((piPreview.warnings ?? []).some((w) => w.includes("magpie/group/off")));
+
+      const piTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId: "op-006-partial-pi",
+        targetId: "pi",
+        dimensions: ["providers"],
+        expectedFiles: piPreview.expectedFiles,
+        planFingerprint: piPreview.planFingerprint,
+      });
+      assert.equal(piTk.status, "committed");
+
+      const piSettings = JSON.parse(await fs.readFile(sandbox.paths.piSettingsPath(), "utf8")) as Record<string, any>;
+      const piModels = JSON.parse(await fs.readFile(sandbox.paths.piModelsPath(), "utf8")) as Record<string, any>;
+      assert.deepEqual(piSettings.jevRouter.options, ["magpie/group/simple", "magpie/group/off", "anthropic/claude-custom"]);
+      assert.equal(piSettings.jevRouter.fallback, "pcc/group/normal");
+      assert.ok(piModels.providers?.magpie, "缺目标引用保留时不得删除 providers.magpie");
+    } finally {
+      await upstream.close();
+      await sandbox.cleanup();
+    }
+  }
+
+  // 2) 空目录：pcc.models 为 []，不伪造 group/normal，全部 magpie/* 原样保留
+  {
+    const sandbox = await createTestSandbox({ runId: "tc006-empty" });
+    try {
+      await seedDataPccux005(sandbox);
+      const runtime = sandbox.createServer({ initialPort: 3473 });
+      await runtime.readyPromise;
+
+      const piPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+        targetId: "pi",
+        dimensions: ["providers"],
+      });
+      assert.equal(piPreview.allowed, true);
+      if (!piPreview.allowed) throw new Error("unexpected");
+      assert.ok((piPreview.warnings ?? []).some((w) => w.includes("magpie/group/normal")));
+
+      const piTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId: "op-006-empty-pi",
+        targetId: "pi",
+        dimensions: ["providers"],
+        expectedFiles: piPreview.expectedFiles,
+        planFingerprint: piPreview.planFingerprint,
+      });
+      assert.equal(piTk.status, "committed");
+      const piModels = JSON.parse(await fs.readFile(sandbox.paths.piModelsPath(), "utf8")) as Record<string, any>;
+      const piSettings = JSON.parse(await fs.readFile(sandbox.paths.piSettingsPath(), "utf8")) as Record<string, any>;
+      assert.deepEqual(piModels.providers.pcc.models, [], "空目录必须产出 []，严禁伪造 group/normal");
+      assert.ok(piModels.providers?.magpie, "空目录不得移除 providers.magpie");
+      assert.equal(piSettings.jevRouter.fallback, "magpie/group/normal");
+
+      const ocPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+        targetId: "opencode",
+        dimensions: ["providers"],
+      });
+      assert.equal(ocPreview.allowed, true);
+      if (!ocPreview.allowed) throw new Error("unexpected");
+      const ocTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId: "op-006-empty-oc",
+        targetId: "opencode",
+        dimensions: ["providers"],
+        expectedFiles: ocPreview.expectedFiles,
+        planFingerprint: ocPreview.planFingerprint,
+      });
+      assert.equal(ocTk.status, "committed");
+      const ocJson = JSON.parse(await fs.readFile(sandbox.paths.opencodeConfigPath(), "utf8")) as Record<string, any>;
+      assert.equal(ocJson.model, "magpie/group/normal");
+      assert.ok(ocJson.provider?.magpie, "空目录不得移除 provider.magpie");
+    } finally {
+      await sandbox.cleanup();
+    }
+  }
+
+  // 3) 全部 magpie/* 均有有效映射且无剩余引用时，安全移除 providers.magpie / provider.magpie
+  {
+    const sandbox = await createTestSandbox({ runId: "tc006-clean-remove" });
+    const upstream = await startLocalUpstreamStub();
+    try {
+      await seedJson(sandbox.paths.piModelsPath(), {
+        providers: {
+          magpie: { baseUrl: "http://127.0.0.1:3425/v1", api: "openai-completions", models: [{ id: "group/normal", name: "N" }] },
+        },
+      });
+      await seedJson(sandbox.paths.piSettingsPath(), {
+        defaultProvider: "magpie",
+        defaultModel: "magpie/group/normal",
+        fallback: ["magpie/group/simple"],
+      });
+      await seedJson(sandbox.paths.opencodeConfigPath(), {
+        model: "magpie/group/normal",
+        provider: {
+          magpie: { options: { baseURL: "http://127.0.0.1:3425/v1", apiKey: "k" } },
+        },
+        agents: { coder: { model: "magpie/group/simple" } },
+      });
+
+      const runtime = sandbox.createServer({ initialPort: 3474 });
+      await runtime.readyPromise;
+      await seedProvidersCatalog(sandbox, upstream.port, "full");
+
+      const piPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+        targetId: "pi",
+        dimensions: ["providers"],
+      });
+      assert.equal(piPreview.allowed, true);
+      if (!piPreview.allowed) throw new Error("unexpected");
+      assert.equal((piPreview.warnings ?? []).length, 0);
+      const piTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId: "op-006-clean-pi",
+        targetId: "pi",
+        dimensions: ["providers"],
+        expectedFiles: piPreview.expectedFiles,
+        planFingerprint: piPreview.planFingerprint,
+      });
+      assert.equal(piTk.status, "committed");
+      const piModels = JSON.parse(await fs.readFile(sandbox.paths.piModelsPath(), "utf8")) as Record<string, any>;
+      assert.equal(piModels.providers.magpie, undefined, "零剩余引用时必须安全移除 providers.magpie");
+
+      const ocPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+        targetId: "opencode",
+        dimensions: ["providers"],
+      });
+      assert.equal(ocPreview.allowed, true);
+      if (!ocPreview.allowed) throw new Error("unexpected");
+      assert.equal((ocPreview.warnings ?? []).length, 0);
+      const ocTk = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId: "op-006-clean-oc",
+        targetId: "opencode",
+        dimensions: ["providers"],
+        expectedFiles: ocPreview.expectedFiles,
+        planFingerprint: ocPreview.planFingerprint,
+      });
+      assert.equal(ocTk.status, "committed");
+      const ocJson = JSON.parse(await fs.readFile(sandbox.paths.opencodeConfigPath(), "utf8")) as Record<string, any>;
+      assert.equal(ocJson.provider.magpie, undefined, "零剩余引用时必须安全移除 provider.magpie");
+    } finally {
+      await upstream.close();
+      await sandbox.cleanup();
+    }
+  }
+});
+
+// ============================================================================
+// TC-PCCUX-pcc-006.3 · 6 适配器结构化 Diff 输出一致性验证
+// ============================================================================
+test("TC-PCCUX-pcc-006.3 · 6 适配器全部接入 buildPreviewFileDiff 结构化 Diff DTO", async () => {
+  const sandbox = await createTestSandbox({ runId: "tc006-6adapters" });
+  const upstream = await startLocalUpstreamStub();
+  try {
+    await seedDataPccux005(sandbox);
+    await seedJson(sandbox.paths.agyMcpConfigPath(), {
+      authMode: "oauth-personal",
+      mcpServers: { magpie: { url: "http://127.0.0.1:3425/mcp/agy" } },
+    });
+    await fs.mkdir(path.dirname(sandbox.paths.codexConfigPath()), { recursive: true });
+    await fs.writeFile(
+      sandbox.paths.codexConfigPath(),
+      '# keep comment\nmodel_provider = "magpie"\n[model_providers.magpie]\nbase_url = "http://127.0.0.1:3425/v1"\n',
+      "utf8",
+    );
+    await seedJson(sandbox.paths.paseoConfigPath(), {
+      agents: { metadataGeneration: { providers: [{ provider: "pi", model: "magpie/group/normal", thinkingOptionId: "high" }] } },
+    });
+
+    const runtime = sandbox.createServer({ initialPort: 3475 });
+    await runtime.readyPromise;
+    await seedProvidersCatalog(sandbox, upstream.port, "full");
+
+    const targets: Array<{ targetId: ManagedTargetId; dims: TakeoverDimension[] }> = [
+      { targetId: "agy", dims: ["mcp"] },
+      { targetId: "codex", dims: ["providers", "mcp"] },
+      { targetId: "claude", dims: ["providers", "mcp"] },
+      { targetId: "pi", dims: ["providers", "mcp"] },
+      { targetId: "opencode", dims: ["providers", "mcp"] },
+      { targetId: "paseo", dims: ["providers"] },
+    ];
+
+    for (const item of targets) {
+      const preview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+        targetId: item.targetId,
+        dimensions: item.dims,
+      });
+      assert.equal(preview.allowed, true, `${item.targetId} 预览失败`);
+      if (!preview.allowed) throw new Error("unexpected");
+      assert.ok(preview.files.length >= 1);
+      for (const fileDiff of preview.files) {
+        assert.equal(PreviewFileDiffSchema.safeParse(fileDiff).success, true);
+        assert.equal(fileDiff.diffMode, "unified", `${item.targetId} 应输出 unified 结构化 Diff`);
+        assert.equal(fileDiff.hasChanges, true);
+        assert.ok(Array.isArray(fileDiff.hunks) && fileDiff.hunks.length >= 1);
+        assert.ok(Array.isArray(fileDiff.summaryItems));
+        assert.ok(typeof fileDiff.addedLines === "number" && fileDiff.addedLines >= 1);
+        assert.ok(typeof fileDiff.removedLines === "number");
+        assert.ok(typeof fileDiff.redactedCount === "number");
+        assert.ok(fileDiff.dimension === "providers" || fileDiff.dimension === "mcp");
+      }
+    }
+  } finally {
+    await upstream.close();
+    await sandbox.cleanup();
+  }
+});
+
+// ============================================================================
+// TC-PCCUX-pcc-011 · L1 planFingerprint 四维漂移 PREVIEW_STALE（零新增写盘）与省略兼容
+// ============================================================================
+test("TC-PCCUX-pcc-011 · L1 planFingerprint 四维独立漂移返 PREVIEW_STALE 零写入，旧省略请求兼容通过", async () => {
+  const sandbox = await createTestSandbox({ runId: "tc011-fingerprint" });
+  const upstream = await startLocalUpstreamStub();
+  try {
+    await seedDataPccux005(sandbox);
+    const runtime = sandbox.createServer({ initialPort: 3476 });
+    await runtime.readyPromise;
+    await seedProvidersCatalog(sandbox, upstream.port, "full");
+
+    const gatewayToken = runtime.ctx.secrets.getGatewayToken().token;
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = gatewayToken;
+
+    const assertZeroSideEffects = async (
+      opId: string,
+      targetId: ManagedTargetId,
+      dimensions: TakeoverDimension[],
+      expectedFiles: Array<{ path: string; existed: boolean; sha256: string | null }>,
+      planFingerprint: string,
+      label: string,
+    ): Promise<void> => {
+      const targetBefore = await Promise.all(expectedFiles.map((f) => readSha256Safe(f.path)));
+      const snapshotsBefore = await listDirEntriesSafe(sandbox.paths.snapshotsDir());
+      const journalBefore = await readSha256Safe(sandbox.paths.txJournalPath());
+      const configBefore = await readSha256Safe(sandbox.paths.configPath());
+      const secretsBefore = await readSha256Safe(sandbox.paths.secretsPath());
+      sandbox.clearWriteEvents();
+
+      const res = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId,
+        targetId,
+        dimensions,
+        expectedFiles,
+        planFingerprint,
+      });
+      assert.equal(res.status, "rejected", `${label} 必须被拒绝: ${JSON.stringify(res)}`);
+      if (res.status !== "rejected") throw new Error("unexpected");
+      assert.equal(res.code, "PREVIEW_STALE", `${label} 必须返回 PREVIEW_STALE`);
+      assert.equal(sandbox.writeEvents.length, 0, `${label} 不得触发任何受管写事件`);
+      assert.deepEqual(await Promise.all(expectedFiles.map((f) => readSha256Safe(f.path))), targetBefore, `${label} 目标文件 SHA-256 不变`);
+      assert.deepEqual(await listDirEntriesSafe(sandbox.paths.snapshotsDir()), snapshotsBefore, `${label} 快照目录零新增`);
+      assert.equal(await readSha256Safe(sandbox.paths.txJournalPath()), journalBefore, `${label} tx-journal.json 零写入`);
+      assert.equal(await readSha256Safe(sandbox.paths.configPath()), configBefore, `${label} config.json 零写入`);
+      assert.equal(await readSha256Safe(sandbox.paths.secretsPath()), secretsBefore, `${label} secrets.json 零写入`);
+    };
+
+    // (a) 仅目标文件漂移 -> PREVIEW_STALE
+    const previewA = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "pi",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewA.allowed, true);
+    if (!previewA.allowed) throw new Error("unexpected");
+    assert.ok(previewA.planFingerprint, "previewTakeover 必须返回 planFingerprint");
+    const piSettingsOrig = await fs.readFile(sandbox.paths.piSettingsPath(), "utf8");
+    await fs.writeFile(sandbox.paths.piSettingsPath(), `${piSettingsOrig.trimEnd()}\n`, "utf8");
+    await fs.writeFile(
+      sandbox.paths.piSettingsPath(),
+      `${JSON.stringify({ ...JSON.parse(piSettingsOrig), externalTouched: true }, null, 2)}\n`,
+      "utf8",
+    );
+    await assertZeroSideEffects("op-011-a", "pi", ["providers"], previewA.expectedFiles, previewA.planFingerprint!, "(a) 目标文件漂移");
+
+    // (b) 仅启用 Providers 目录漂移（目标文件不变） -> PREVIEW_STALE
+    const previewB = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "pi",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewB.allowed, true);
+    if (!previewB.allowed) throw new Error("unexpected");
+    const acctRes = await sandbox.host.invokeRpc<unknown, { ok: true; account: { accountId: string } }>(
+      "pcc.providers.upsert_account",
+      {
+        label: "Extra Upstream",
+        protocol: "openai_chat",
+        baseUrl: `http://127.0.0.1:${upstream.port}/v1`,
+        apiKey: "sk-extra-12345",
+        models: ["extra-model"],
+      },
+    );
+    assert.equal(acctRes.ok, true);
+    await assertZeroSideEffects("op-011-b", "pi", ["providers"], previewB.expectedFiles, previewB.planFingerprint!, "(b) Providers 目录漂移");
+
+    // (c1) 仅网关 Token 轮换漂移（同步更新 env 以隔离仅 Token 变化） -> PREVIEW_STALE
+    const previewC1 = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "claude",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewC1.allowed, true);
+    if (!previewC1.allowed) throw new Error("unexpected");
+    await sandbox.host.invokeRpc("pcc.runtime.rotate_token", {});
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = runtime.ctx.secrets.getGatewayToken().token;
+    await assertZeroSideEffects("op-011-c1", "claude", ["providers"], previewC1.expectedFiles, previewC1.planFingerprint!, "(c1) 网关 Token 漂移");
+
+    // (c2) 仅网关端口变化漂移 -> PREVIEW_STALE
+    const previewC2 = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "claude",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewC2.allowed, true);
+    if (!previewC2.allowed) throw new Error("unexpected");
+    await runtime.restartHttp(3477);
+    await assertZeroSideEffects("op-011-c2", "claude", ["providers"], previewC2.expectedFiles, previewC2.planFingerprint!, "(c2) 网关端口漂移");
+
+    // (d) 仅 useEnvRef 状态漂移 -> PREVIEW_STALE
+    const previewD = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "claude",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewD.allowed, true);
+    if (!previewD.allowed) throw new Error("unexpected");
+    delete sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR];
+    await assertZeroSideEffects("op-011-d", "claude", ["providers"], previewD.expectedFiles, previewD.planFingerprint!, "(d) useEnvRef 漂移");
+
+    // 旧请求省略 planFingerprint 仅传 expectedFiles 兼容通过
+    const previewLegacy = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "claude",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewLegacy.allowed, true);
+    if (!previewLegacy.allowed) throw new Error("unexpected");
+    const legacyRes = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-011-legacy-omit-fp",
+      targetId: "claude",
+      dimensions: ["providers"],
+      expectedFiles: previewLegacy.expectedFiles,
+    });
+    assert.equal(legacyRes.status, "committed", `省略 planFingerprint 的旧请求应兼容通过: ${JSON.stringify(legacyRes)}`);
+  } finally {
+    await upstream.close();
+    await sandbox.cleanup();
+  }
+});

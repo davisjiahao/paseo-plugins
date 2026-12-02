@@ -12,7 +12,7 @@ import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import { patchCodexConfigToml } from "./toml-patcher"; // 引入节级保注释 TOML 补丁器
 import {
   aggregateTargetStatus,
-  buildRedactedDiff,
+  buildPreviewFileDiff, // 改动原因：接入结构化有界预览 Diff 与 TOML 保格式脱敏引擎（03 §5.1/§5.2）；业务背景：T02b-1；影响范围：codex.ts
   collectAnchors,
   computeEffectiveFingerprint,
   resolveTokenFromConfigValue,
@@ -247,12 +247,15 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       dimensions: [...dims],
       expectedFiles,
       files: [
-        {
-          path: filePath,
-          existed: readRes.kind === "ok",
-          willCreate: readRes.kind === "missing",
-          redactedDiff: buildRedactedDiff(readRes.rawText, nextText, ctx.redactor),
-        },
+        buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 与原生 TOML 保格式脱敏引擎（T02b-1）；业务背景：消除假 TOML 转 JSON 预览并输出完整 PreviewFileDiff DTO；影响范围：codex.ts
+          path: filePath, // Codex config.toml 路径
+          existed: readRes.kind === "ok", // 变更前是否存在
+          willCreate: readRes.kind === "missing", // 本次是否新建
+          beforeText: readRes.rawText, // 变更前原文
+          afterText: nextText, // 变更后原文
+          redactor: ctx.redactor, // 共享脱敏器
+          dimension: dims.includes("providers") ? "providers" : "mcp", // 标注主要所属维度
+        }),
       ],
     };
   }

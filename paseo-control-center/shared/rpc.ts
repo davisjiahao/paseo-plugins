@@ -90,6 +90,7 @@ export const cliTakeoverRpc = defineRpc({ // 显式确认接管目标配置（�
     targetId: ManagedTargetIdSchema, // 目标 CLI
     dimensions: z.array(TakeoverDimensionSchema).min(1), // 接管维度
     expectedFiles: z.array(FileVersionAnchorSchema), // 预览阶段获取的文件版本锚点
+    planFingerprint: z.string().min(1).optional(), // 改动原因：可选携带预览计划指纹供锁内防漂移校验，省略时仅校验 expectedFiles 保持向后兼容；影响范围：cliTakeoverRpc
   }),
   output: TakeoverOutputSchema, // 完整接管结果判别联合
 });

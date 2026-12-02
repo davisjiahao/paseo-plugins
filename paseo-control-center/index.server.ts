@@ -20,11 +20,12 @@ import {
   controlCenterSettings,
 } from "./shared/settings"; // 引入轻量三字段 Host Settings 契约
 import type { ManagedTargetId, RuntimeStatusView, TargetInspection } from "./shared/types"; // 引入共享运行态与目标探测类型
-import { createClientAdapters } from "./server/core/adapters"; // 引入 6 目标客户端适配器工厂
+import { createClientAdapters, type ProvidersCatalogSnapshot } from "./server/core/adapters"; // 改动原因：引入只读启用目录快照类型供 TakeoverTx 注入；影响范围：index.server.ts
 import type { AtomicFsOptions } from "./server/core/atomic-fs"; // 引入沙箱守卫与写事件观测选项类型
 import { type Clock, SystemClock } from "./server/core/clock"; // 引入可注入时钟
 import { FileConfigStore } from "./server/core/config-store"; // 引入热缓存配置存储
 import { type FaultInjector, NoopFaultInjector } from "./server/core/faults"; // 引入故障注入接缝
+import { sharedFileWriteLockRegistry } from "./server/core/file-write-lock"; // 改动原因：引入跨模块共享物理文件写锁注册表；影响范围：index.server.ts
 import { LocalHttpServer } from "./server/core/http-server"; // 引入单端口回环数据面 HTTP 服务
 import { DisposableRegistry } from "./server/core/lifecycle"; // 引入统一生命周期资源注册表
 import type { ModuleContext, PccEventKind, ServerModuleRegistrar } from "./server/core/module-context"; // 引入模块上下文与注册器类型
@@ -37,6 +38,8 @@ import { registerHooksModule } from "./server/modules/hooks"; // 引入 M4 Hooks
 import { registerImportsModule } from "./server/modules/imports"; // 引入 QI-01 跨工具快速导入模块
 import { registerMcpModule } from "./server/modules/mcp"; // 引入 M2 MCP 空壳槽
 import { registerProvidersModule } from "./server/modules/providers"; // 引入 M1 Providers 空壳槽
+import { accountHasUsableCredential } from "./server/modules/providers/helpers/upstream-request"; // 改动原因：复用账号可用凭据判定过滤未就绪账号；影响范围：index.server.ts
+import type { ProvidersConfigSection } from "./server/modules/providers/types"; // 改动原因：读取 ConfigStore providers 分区构造启用目录快照；影响范围：index.server.ts
 import { registerSkillsModule } from "./server/modules/skills"; // 引入 M3 Skills 空壳槽
 
 // 改动原因：实现 paseo-control-center 服务端统一入口 createControlCenterServer 与默认 contribute；业务背景：装配 T0 核心底座、9 条管理面 RPC、事件流与 4 个零冲突模块槽，保证启动与只读扫描 0 磁盘写入且关闭时释放全部端口与句柄（03 §2.4/§4.2.1）；影响范围：index.server.ts
@@ -168,6 +171,26 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     };
   };
 
+  const getProvidersCatalog = (): ProvidersCatalogSnapshot => { // 改动原因：从 ConfigStore 热缓存与 Vault 构造只读启用 PCC 目录快照（0 磁盘 I/O）；影响范围：index.server.ts
+    const section = config.read<ProvidersConfigSection>("providers"); // 读取当前内存热缓存 providers 分区
+    const groups = (section.groups ?? [])
+      .filter((g) => !g.disabled) // 过滤已停用路由组
+      .map((g) => ({
+        groupId: g.groupId,
+        name: g.name,
+        modelAlias: g.modelAlias,
+      }));
+    const accounts = (section.accounts ?? [])
+      .filter((a) => !a.disabled && accountHasUsableCredential(a, secrets)) // 过滤人工禁用或缺失可用凭据的账号
+      .map((a) => ({
+        accountId: a.accountId,
+        label: a.label,
+        protocol: a.protocol,
+        models: [...a.models],
+      }));
+    return { groups, accounts }; // 返回冻结目录视图
+  };
+
   const tx = new TakeoverTransactionManager({ // 初始化接管与双前像还原事务管理器
     paths,
     clock,
@@ -175,6 +198,8 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     secrets,
     snapshots,
     adapters,
+    fileWriteLocks: sharedFileWriteLockRegistry, // 改动原因：注入跨模块物理文件写锁注册表；影响范围：index.server.ts
+    getProvidersCatalog, // 改动原因：注入只读启用 PCC 目录供计划指纹与适配器同源校验；影响范围：index.server.ts
     getActivePort: () => httpServer.getActivePort(), // 实时查询本地数据面是否就绪
     hasGatewayTokenEnv:
       overrides.hasGatewayTokenEnv ??

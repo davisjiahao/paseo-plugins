@@ -37,34 +37,34 @@ export async function resolvePhysicalFileKey(filePath: string): Promise<string> 
   }
 }
 
+interface ReservedLockSlot { // 改动原因：封装按调用顺序预留的物理锁槽，消除并发 realpath 解析竞态导致的入锁乱序（T02b-1）；影响范围：file-write-lock.ts
+  key: string; // 规范物理路径键
+  prev: Promise<void>; // 前序持锁者完成信号
+  tail: Promise<void>; // 当前槽位挂接后的队列尾
+  release: () => void; // 释放当前槽位的回调函数
+}
+
 /**
  * 进程内按物理文件真实路径索引的异步串行互斥锁注册表。
  */
 export class FileWriteLockRegistry { // 跨模块共享物理文件写锁注册表
   private readonly queues = new Map<string, Promise<void>>(); // 每个物理路径独立维护串行队列尾
+  private registrationQueue: Promise<void> = Promise.resolve(); // 改动原因：串行化 realpath 解析与锁槽注册以严格保持 FIFO 并发入锁顺序（T02b-1）；影响范围：file-write-lock.ts
 
   async resolveCanonicalPath(filePath: string): Promise<string> { // 暴露物理路径归一化方法便于测试与调用方核对
     return resolvePhysicalFileKey(filePath); // 委托物理路径解析器
   }
 
-  async withLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> { // 获取单个物理文件写锁并在临界区结束后释放
-    const key = await resolvePhysicalFileKey(filePath); // 解析唯一物理锁键
-    return this.acquireKeyedLock(key, fn); // 在该物理键队列中串行执行
+  private enqueueRegistration<T>(registerFn: () => Promise<T>): Promise<T> { // 仅串行化路径解析与队列登记阶段，不阻塞无关文件的临界区并发
+    const run = this.registrationQueue.then(registerFn, registerFn); // 接续前序注册步骤
+    this.registrationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    ); // 保持注册链健康流转
+    return run; // 返回预留结果
   }
 
-  async withLocks<T>(filePaths: readonly string[], fn: () => Promise<T>): Promise<T> { // 按字典序去重获取多个物理文件写锁防止死锁
-    const resolved = await Promise.all(filePaths.map((p) => resolvePhysicalFileKey(p))); // 并行解析全部物理路径
-    const uniqueSortedKeys = [...new Set(resolved)].sort((a, b) => a.localeCompare(b)); // 去重并按固定字典序排列以消除环路死锁
-    const runAt = (index: number): Promise<T> => { // 递归依次加锁
-      if (index >= uniqueSortedKeys.length) { // 全部锁已持有，执行受保护任务
-        return fn();
-      }
-      return this.acquireKeyedLock(uniqueSortedKeys[index]!, () => runAt(index + 1)); // 按顺序逐层入锁
-    };
-    return runAt(0); // 启动多锁获取链
-  }
-
-  private async acquireKeyedLock<T>(key: string, fn: () => Promise<T>): Promise<T> { // 在指定规范物理键上排队执行临界区
+  private reserveKeyedSlot(key: string): ReservedLockSlot { // 在指定物理锁键队列尾同步预留一个槽位
     const prev = this.queues.get(key) ?? Promise.resolve(); // 获取前序锁尾
     let release!: () => void; // 准备当前锁释放信号
     const next = new Promise<void>((resolve) => {
@@ -72,13 +72,43 @@ export class FileWriteLockRegistry { // 跨模块共享物理文件写锁注册�
     });
     const tail = prev.then(() => next, () => next); // 挂接队列尾（前序成功或失败均继续流转）
     this.queues.set(key, tail); // 更新当前物理路径锁尾
-    await prev; // 等待前序写操作彻底结束
+    return { key, prev, tail, release }; // 返回已预留槽位句柄
+  }
+
+  private releaseSlot(slot: ReservedLockSlot): void { // 释放已预留槽位并在无后续等待者时回收 Map 键
+    slot.release(); // 唤醒下一等待者
+    if (this.queues.get(slot.key) === slot.tail) { // 队尾无后续等待者时回收 Map 项防止内存泄漏
+      this.queues.delete(slot.key);
+    }
+  }
+
+  async withLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> { // 获取单个物理文件写锁并在临界区结束后释放
+    const slot = await this.enqueueRegistration(async () => { // 改动原因：在注册队列内完成 realpath 解析并按调用顺序预留槽位（T02b-1）；影响范围：file-write-lock.ts
+      const key = await resolvePhysicalFileKey(filePath); // 解析唯一物理锁键
+      return this.reserveKeyedSlot(key); // 按调用顺序入队
+    });
+    await slot.prev; // 等待前序写操作彻底结束
     try {
       return await fn(); // 执行受保护读写临界区
     } finally {
-      release(); // 释放当前锁唤醒下一等待者
-      if (this.queues.get(key) === tail) { // 队尾无后续等待者时回收 Map 项防止内存泄漏
-        this.queues.delete(key);
+      this.releaseSlot(slot); // 确保异常与正常退出均释放槽位
+    }
+  }
+
+  async withLocks<T>(filePaths: readonly string[], fn: () => Promise<T>): Promise<T> { // 按字典序去重获取多个物理文件写锁防止死锁
+    const slots = await this.enqueueRegistration(async () => { // 改动原因：在注册队列内批量解析物理路径并按字典序原子预留全部槽位（T02b-1）；影响范围：file-write-lock.ts
+      const resolved = await Promise.all(filePaths.map((p) => resolvePhysicalFileKey(p))); // 并行解析全部物理路径
+      const uniqueSortedKeys = [...new Set(resolved)].sort((a, b) => a.localeCompare(b)); // 去重并按固定字典序排列以消除环路死锁
+      return uniqueSortedKeys.map((key) => this.reserveKeyedSlot(key)); // 按字典序依次入队所有锁键
+    });
+    for (const slot of slots) { // 按既定字典序依次等待前序持锁者释放
+      await slot.prev; // 等待当前路径前序锁释放
+    }
+    try {
+      return await fn(); // 全部锁已持有，执行受保护任务
+    } finally {
+      for (let i = slots.length - 1; i >= 0; i -= 1) { // 按逆序释放所有已预留槽位
+        this.releaseSlot(slots[i]!); // 释放锁并回收空队列
       }
     }
   }

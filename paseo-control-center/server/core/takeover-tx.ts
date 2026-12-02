@@ -13,9 +13,10 @@ import {
   type TxKind,
   type TxState,
 } from "../../shared/types"; // 引入事务日志与快照领域类型
-import { type AtomicFsOptions, readFileAnchor, writeFileAtomic } from "./atomic-fs"; // 引入文件锚点与原子写工具
-import type { ClientAdapter, TakeoverWriteContext } from "./adapters/types"; // 引入适配器契约
+import { type AtomicFsOptions, readFileAnchor, sha256Buffer, writeFileAtomic } from "./atomic-fs"; // 改动原因：引入 sha256Buffer 计算计划指纹摘要；影响范围：takeover-tx.ts
+import type { ClientAdapter, ProvidersCatalogSnapshot, TakeoverWriteContext } from "./adapters/types"; // 改动原因：引入只读 PCC 目录快照类型；影响范围：takeover-tx.ts
 import type { Clock } from "./clock"; // 引入可注入时钟
+import { type FileWriteLockRegistry, sharedFileWriteLockRegistry } from "./file-write-lock"; // 改动原因：接入跨模块物理文件写锁注册表；影响范围：takeover-tx.ts
 import type { PathResolver } from "./paths"; // 引入可注入路径解析器
 import type { Redactor } from "./redactor"; // 引入脱敏器
 import type { SecretsVault } from "./secrets-vault"; // 引入凭据库
@@ -35,6 +36,8 @@ export interface TakeoverTransactionOptions extends AtomicFsOptions { // Takeove
   secrets: SecretsVault; // 凭据库
   snapshots: SnapshotService; // 快照服务
   adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 6 目标适配器映射表
+  fileWriteLocks?: FileWriteLockRegistry; // 改动原因：可选注入跨模块共享物理文件写锁注册表（默认复用进程单例）；影响范围：takeover-tx.ts
+  getProvidersCatalog?: () => ProvidersCatalogSnapshot; // 改动原因：可选注入只读 PCC 启用目录快照以绑定计划指纹与适配器映射；影响范围：takeover-tx.ts
   getActivePort: () => number | null; // 动态查询当前活跃监听端口（null 表示网关未就绪）
   hasGatewayTokenEnv?: (expectedGatewayToken?: string) => boolean; // 检测进程环境 PASEO_CC_GATEWAY_TOKEN 是否与当前 Vault Token 严格一致（修复 S04）
   onTxUpdated?: (entry: TxJournalEntry) => void; // 事务状态变更事件回调
@@ -45,6 +48,7 @@ export interface TakeoverInput { // pcc.cli.takeover 入参
   targetId: ManagedTargetId; // 受管目标 ID
   dimensions: TakeoverDimension[]; // 接管维度列表
   expectedFiles: FileVersionAnchor[]; // 预览阶段返回的锚点列表
+  planFingerprint?: string; // 改动原因：可选携带预览计划指纹供锁内防漂移校验，省略时保持旧请求兼容；影响范围：takeover-tx.ts
 }
 
 export interface RestoreInput { // pcc.cli.restore 入参
@@ -187,6 +191,8 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
   private readonly secrets: SecretsVault; // 凭据库
   private readonly snapshots: SnapshotService; // 快照服务
   private readonly adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 6 目标适配器
+  private readonly fileWriteLocks: FileWriteLockRegistry; // 改动原因：持有跨模块物理文件写锁注册表；影响范围：takeover-tx.ts
+  private readonly getProvidersCatalog?: () => ProvidersCatalogSnapshot; // 改动原因：持有只读 PCC 启用目录查询接缝；影响范围：takeover-tx.ts
   private readonly getActivePort: () => number | null; // 活跃端口回调
   private readonly hasGatewayTokenEnv: (expectedGatewayToken?: string) => boolean; // 环境变量一致性检测回调（修复 S04）
   private readonly onTxUpdated?: (entry: TxJournalEntry) => void; // 变更事件回调
@@ -203,6 +209,8 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     this.secrets = options.secrets; // 保存凭据库
     this.snapshots = options.snapshots; // 保存快照服务
     this.adapters = options.adapters; // 保存适配器表
+    this.fileWriteLocks = options.fileWriteLocks ?? sharedFileWriteLockRegistry; // 改动原因：默认绑定进程级共享物理文件写锁；影响范围：takeover-tx.ts
+    this.getProvidersCatalog = options.getProvidersCatalog; // 改动原因：保存只读目录读取回调（未注入保持 undefined）；影响范围：takeover-tx.ts
     this.getActivePort = options.getActivePort; // 保存活跃端口回调
     this.hasGatewayTokenEnv =
       options.hasGatewayTokenEnv ??
@@ -227,8 +235,9 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     return adapter; // 返回适配器
   }
 
-  private buildWriteContext(activePort: number, opId?: string): TakeoverWriteContext { // 组装适配器预览与落盘上下文
+  private buildWriteContext(activePort: number, opId?: string): TakeoverWriteContext { // 组装适配器预览与落盘上下文（锁内单次冻结）
     const tokenInfo = this.secrets.getGatewayToken(); // 读取当前本地网关 Token（热缓存）
+    const frozenCatalog = this.getProvidersCatalog ? this.getProvidersCatalog() : undefined; // 改动原因：锁内一次性冻结启用目录快照，杜绝校验后二次求值漂移；影响范围：takeover-tx.ts
     return {
       activePort,
       gatewayToken: tokenInfo.token,
@@ -238,7 +247,51 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
       redactor: this.redactor,
       opId,
       fsOptions: this.fsOptions,
+      ...(frozenCatalog ? { getProvidersCatalog: () => frozenCatalog } : {}), // 改动原因：仅在已注入目录时暴露冻结快照，未注入时保持 undefined；影响范围：takeover-tx.ts
     }; // 返回完整写入上下文
+  }
+
+  private computeCatalogDigest(catalog?: ProvidersCatalogSnapshot): string { // 改动原因：对冻结的启用路由组与启用账号模型生成规范 SHA-256 摘要；影响范围：takeover-tx.ts
+    if (!catalog) return "__no_catalog__"; // 未注入目录时返回固定哨兵标记
+    const normalized = {
+      groups: [...catalog.groups]
+        .map((g) => ({ groupId: g.groupId, name: g.name, modelAlias: g.modelAlias }))
+        .sort((a, b) => a.groupId.localeCompare(b.groupId) || a.modelAlias.localeCompare(b.modelAlias)),
+      accounts: [...catalog.accounts]
+        .map((a) => ({
+          accountId: a.accountId,
+          label: a.label,
+          protocol: a.protocol,
+          models: [...a.models].sort(),
+        }))
+        .sort((a, b) => a.accountId.localeCompare(b.accountId)),
+    };
+    return sha256Buffer(JSON.stringify(normalized)); // 返回规范化目录摘要
+  }
+
+  private computePlanFingerprint(params: { // 改动原因：计算覆盖目标、维度、锚点、启用目录与网关参数的完整计划指纹；影响范围：takeover-tx.ts
+    targetId: ManagedTargetId;
+    dimensions: readonly TakeoverDimension[];
+    expectedFiles: readonly FileVersionAnchor[];
+    ctx: TakeoverWriteContext;
+  }): string {
+    const sortedDimensions = [...new Set(params.dimensions)].sort(); // 规范排序去重维度
+    const normalizedFiles = [...params.expectedFiles]
+      .map((f) => ({ path: f.path, existed: f.existed, sha256: f.sha256 }))
+      .sort((a, b) => a.path.localeCompare(b.path)); // 规范排序文件锚点
+    const enabledProvidersCatalogDigest = this.computeCatalogDigest(params.ctx.getProvidersCatalog?.()); // 取同一冻结 ctx 的目录摘要
+    const gatewayTokenHash = sha256Buffer(params.ctx.gatewayToken); // 仅取网关 Token 哈希绝不落明文
+    return sha256Buffer(
+      JSON.stringify({
+        targetId: params.targetId,
+        sortedDimensions,
+        expectedFiles: normalizedFiles,
+        enabledProvidersCatalogDigest,
+        activePort: params.ctx.activePort,
+        gatewayTokenHash,
+        useEnvRef: params.ctx.useEnvRef,
+      }),
+    );
   }
 
   private async readJournalDocument(): Promise<TxJournalDocument> { // 只读加载 tx-journal.json（不存在返回空结构，零写盘）
@@ -358,12 +411,23 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
       };
     }
 
-    const ctx = this.buildWriteContext(activePort); // 组装只读预览上下文
-    return adapter.previewTakeover(dimensions, ctx); // 委托适配器只读生成锚点与脱敏 Diff
+    const ctx = this.buildWriteContext(activePort); // 组装只读预览上下文（单次冻结）
+    const preview = await adapter.previewTakeover(dimensions, ctx); // 委托适配器只读生成锚点与脱敏 Diff
+    if (!preview.allowed) return preview; // 拒绝分支直接透传
+    const planFingerprint = this.computePlanFingerprint({ // 改动原因：为允许的预览结果附加完整计划指纹，覆盖目录与网关四维状态；影响范围：takeover-tx.ts
+      targetId,
+      dimensions,
+      expectedFiles: preview.expectedFiles,
+      ctx,
+    });
+    return {
+      ...preview,
+      planFingerprint,
+    };
   }
 
   async takeover(input: TakeoverInput): Promise<TakeoverOutput> { // 执行带锁、锚点防漂移、快照前像与自动回滚的接管事务
-    const { opId, targetId, dimensions, expectedFiles } = input; // 解构入参
+    const { opId, targetId, dimensions, expectedFiles, planFingerprint } = input; // 解构入参（含可选 planFingerprint）
     const adapter = this.getAdapter(targetId); // 获取适配器
 
     if (this.lockedTargets.has(targetId)) { // 同目标已有在途操作，立即拒绝 CONCURRENT_OP（零写入）
@@ -400,142 +464,162 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
         };
       }
 
-      const ctx = this.buildWriteContext(activePort, opId); // 构建写入上下文
       const managedFiles = adapter.getManagedFiles(dimensions); // 获取本次选中维度涉及的文件集合
+      return await this.fileWriteLocks.withLocks(managedFiles, async () => { // 改动原因：在跨模块物理文件写锁内冻结唯一 ctx 并完成防漂移校验、快照与落盘，消除跨模块并发竞态；影响范围：takeover-tx.ts
+        const ctx = this.buildWriteContext(activePort, opId); // 在物理写锁内构建唯一冻结上下文
 
-      // 锁内重算全部涉及文件的实时锚点，与 expectedFiles 逐一比对防预览漂移（PREVIEW_STALE）
-      const liveAnchors = await Promise.all(managedFiles.map((filePath) => readFileAnchor(filePath))); // 只读计算实时锚点
-      if (!anchorsEqual(liveAnchors, expectedFiles)) { // 任一文件字节变化、新建或删除均立即拒绝
-        return {
-          status: "rejected",
-          opId,
-          code: "PREVIEW_STALE",
-          message: "目标配置文件在预览后已发生变化，请重新预览确认",
-        };
-      }
+        // 锁内重算全部涉及文件的实时锚点，与 expectedFiles 逐一比对防预览漂移（PREVIEW_STALE）
+        const liveAnchors = await Promise.all(managedFiles.map((filePath) => readFileAnchor(filePath))); // 只读计算实时锚点
+        if (!anchorsEqual(liveAnchors, expectedFiles)) { // 任一文件字节变化、新建或删除均立即拒绝
+          return {
+            status: "rejected",
+            opId,
+            code: "PREVIEW_STALE",
+            message: "目标配置文件在预览后已发生变化，请重新预览确认",
+          };
+        }
 
-      // 写盘前先由适配器预览校验语法是否损坏（PARSE_ERROR 零写入）
-      const preflight = await adapter.previewTakeover(dimensions, ctx); // 只读校验文件语法
-      if (!preflight.allowed) { // 语法损坏或其他前置拒绝直接返回
-        return {
-          status: "rejected",
-          opId,
-          code: preflight.code,
-          message: preflight.message,
-        };
-      }
+        // 若携带 planFingerprint，复核四维完整计划指纹（目标文件、启用目录、端口/Token、useEnvRef）；省略时向后兼容仅校验 expectedFiles
+        if (planFingerprint !== undefined) {
+          const liveFingerprint = this.computePlanFingerprint({
+            targetId,
+            dimensions,
+            expectedFiles: liveAnchors,
+            ctx,
+          });
+          if (liveFingerprint !== planFingerprint) { // 任一维度漂移立即拒绝 PREVIEW_STALE（零写入）
+            return {
+              status: "rejected",
+              opId,
+              code: "PREVIEW_STALE",
+              message: "预览后目标配置、启用模型目录或本地网关参数已发生变化，请重新预览确认",
+            };
+          }
+        }
 
-      // 步骤 2：拍摄不可变 Takeover Snapshot（失败返回 SNAPSHOT_FAILED，零目标写）
-      let preOpSnapshot: SnapshotManifest;
-      try {
-        preOpSnapshot = await this.snapshots.create(targetId, managedFiles, {
+        // 写盘前先由适配器预览校验语法是否损坏（PARSE_ERROR 零写入，复用同一冻结 ctx）
+        const preflight = await adapter.previewTakeover(dimensions, ctx); // 只读校验文件语法
+        if (!preflight.allowed) { // 语法损坏或其他前置拒绝直接返回
+          return {
+            status: "rejected",
+            opId,
+            code: preflight.code,
+            message: preflight.message,
+          };
+        }
+
+        // 步骤 2：拍摄不可变 Takeover Snapshot（失败返回 SNAPSHOT_FAILED，零目标写）
+        let preOpSnapshot: SnapshotManifest;
+        try {
+          preOpSnapshot = await this.snapshots.create(targetId, managedFiles, {
+            opId,
+            kind: "takeover",
+            dimensions,
+            port: activePort,
+          });
+        } catch (err) {
+          const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
+          return { status: "rejected", opId, code: "SNAPSHOT_FAILED", message: `拍摄接管前像快照失败: ${msg}` };
+        }
+
+        // 步骤 3：全局锁原子写入初始 journal（in_progress）；失败返回 JOURNAL_INIT_FAILED，零目标写
+        const initEntry: TxJournalEntry = {
           opId,
           kind: "takeover",
-          dimensions,
-          port: activePort,
-        });
-      } catch (err) {
-        const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
-        return { status: "rejected", opId, code: "SNAPSHOT_FAILED", message: `拍摄接管前像快照失败: ${msg}` };
-      }
-
-      // 步骤 3：全局锁原子写入初始 journal（in_progress）；失败返回 JOURNAL_INIT_FAILED，零目标写
-      const initEntry: TxJournalEntry = {
-        opId,
-        kind: "takeover",
-        targetId,
-        state: "in_progress",
-        preOpSnapshotId: preOpSnapshot.snapshotId,
-        preOpSnapshotPath: preOpSnapshot.snapshotPath,
-        createdAt: this.clock.isoNow(),
-        updatedAt: this.clock.isoNow(),
-      };
-      try {
-        await this.persistJournalEntry(initEntry, "journal_init", 1); // 持久化 in_progress
-      } catch (err) {
-        const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
-        return { status: "rejected", opId, code: "JOURNAL_INIT_FAILED", message: `初始化事务日志失败: ${msg}` };
-      }
-
-      // 步骤 4：逐文件原子写 + 有效配置语义读回校验
-      let applyError: string | null = null;
-      try {
-        await adapter.applyTakeover(dimensions, ctx); // 执行最小有效写入
-        await this.fsOptions.faults?.check({ stage: "verify_effective", opId, targetId }); // 触发读回阶段故障点
-        const verify = await adapter.verifyEffectiveConfig(dimensions, activePort, ctx.gatewayToken); // 语法+有效点位语义校验
-        if (!verify.ok) { // 语义读回失败视为写入失败并触发回滚
-          applyError = verify.reason;
-        }
-      } catch (err) {
-        applyError = this.redactor.redactString((err as Error)?.message ?? String(err)); // 捕获写入异常
-      }
-
-      // 全部通过：落盘终态 committed（失败重试 1 次）
-      if (applyError === null) {
-        const persisted = await this.persistTerminalStateWithRetry(initEntry, "committed"); // 持久化 committed
-        if (persisted.ok) {
-          return {
-            status: "committed",
-            opId,
-            snapshotId: preOpSnapshot.snapshotId,
-            targetStatus: "TakenOver",
-          };
-        }
-        return {
-          status: "unknown_journal_persist_failed",
-          opId,
-          attemptedFinalState: "committed",
-          snapshotId: preOpSnapshot.snapshotId,
-          snapshotPath: preOpSnapshot.snapshotPath,
-          error: persisted.error,
+          targetId,
+          state: "in_progress",
+          preOpSnapshotId: preOpSnapshot.snapshotId,
+          preOpSnapshotPath: preOpSnapshot.snapshotPath,
+          createdAt: this.clock.isoNow(),
+          updatedAt: this.clock.isoNow(),
         };
-      }
+        try {
+          await this.persistJournalEntry(initEntry, "journal_init", 1); // 持久化 in_progress
+        } catch (err) {
+          const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
+          return { status: "rejected", opId, code: "JOURNAL_INIT_FAILED", message: `初始化事务日志失败: ${msg}` };
+        }
 
-      // 步骤 5：写入或读回失败，反向恢复 preOpSnapshotId
-      try {
-        await this.snapshots.restoreFiles(preOpSnapshot.snapshotId, { opId, isRollback: true }); // 反向原子恢复前像
-      } catch (rollbackErr) {
-        const combinedErr = this.redactor.redactString(
-          `接管失败(${applyError})且自动回滚失败(${(rollbackErr as Error)?.message ?? String(rollbackErr)})`,
-        ); // 汇总双失败脱敏文案
-        const persisted = await this.persistTerminalStateWithRetry(initEntry, "rollback_failed", combinedErr); // 持久化 rollback_failed
-        if (persisted.ok) {
+        // 步骤 4：逐文件原子写 + 有效配置语义读回校验（复用同一冻结 ctx）
+        let applyError: string | null = null;
+        try {
+          await adapter.applyTakeover(dimensions, ctx); // 执行最小有效写入
+          await this.fsOptions.faults?.check({ stage: "verify_effective", opId, targetId }); // 触发读回阶段故障点
+          const verify = await adapter.verifyEffectiveConfig(dimensions, activePort, ctx.gatewayToken, ctx); // 语法+有效点位语义校验（传入冻结 ctx 放行合法保留项）
+          if (!verify.ok) { // 语义读回失败视为写入失败并触发回滚
+            applyError = verify.reason;
+          }
+        } catch (err) {
+          applyError = this.redactor.redactString((err as Error)?.message ?? String(err)); // 捕获写入异常
+        }
+
+        // 全部通过：落盘终态 committed（失败重试 1 次）
+        if (applyError === null) {
+          const persisted = await this.persistTerminalStateWithRetry(initEntry, "committed"); // 持久化 committed
+          if (persisted.ok) {
+            return {
+              status: "committed",
+              opId,
+              snapshotId: preOpSnapshot.snapshotId,
+              targetStatus: "TakenOver",
+            };
+          }
           return {
-            status: "rollback_failed",
+            status: "unknown_journal_persist_failed",
             opId,
+            attemptedFinalState: "committed",
             snapshotId: preOpSnapshot.snapshotId,
             snapshotPath: preOpSnapshot.snapshotPath,
-            error: combinedErr,
+            error: persisted.error,
+          };
+        }
+
+        // 步骤 5：写入或读回失败，反向恢复 preOpSnapshotId
+        try {
+          await this.snapshots.restoreFiles(preOpSnapshot.snapshotId, { opId, isRollback: true }); // 反向原子恢复前像
+        } catch (rollbackErr) {
+          const combinedErr = this.redactor.redactString(
+            `接管失败(${applyError})且自动回滚失败(${(rollbackErr as Error)?.message ?? String(rollbackErr)})`,
+          ); // 汇总双失败脱敏文案
+          const persisted = await this.persistTerminalStateWithRetry(initEntry, "rollback_failed", combinedErr); // 持久化 rollback_failed
+          if (persisted.ok) {
+            return {
+              status: "rollback_failed",
+              opId,
+              snapshotId: preOpSnapshot.snapshotId,
+              snapshotPath: preOpSnapshot.snapshotPath,
+              error: combinedErr,
+            };
+          }
+          return {
+            status: "unknown_journal_persist_failed",
+            opId,
+            attemptedFinalState: "rollback_failed",
+            snapshotId: preOpSnapshot.snapshotId,
+            snapshotPath: preOpSnapshot.snapshotPath,
+            error: `${combinedErr}; journal=${persisted.error}`,
+          };
+        }
+
+        // 自动回滚成功：持久化终态 rolled_back（失败重试 1 次）
+        const persisted = await this.persistTerminalStateWithRetry(initEntry, "rolled_back", applyError);
+        if (persisted.ok) {
+          return {
+            status: "rolled_back",
+            opId,
+            snapshotId: preOpSnapshot.snapshotId,
+            error: applyError,
           };
         }
         return {
           status: "unknown_journal_persist_failed",
           opId,
-          attemptedFinalState: "rollback_failed",
+          attemptedFinalState: "rolled_back",
           snapshotId: preOpSnapshot.snapshotId,
           snapshotPath: preOpSnapshot.snapshotPath,
-          error: `${combinedErr}; journal=${persisted.error}`,
+          error: `${applyError}; journal=${persisted.error}`,
         };
-      }
-
-      // 自动回滚成功：持久化终态 rolled_back（失败重试 1 次）
-      const persisted = await this.persistTerminalStateWithRetry(initEntry, "rolled_back", applyError);
-      if (persisted.ok) {
-        return {
-          status: "rolled_back",
-          opId,
-          snapshotId: preOpSnapshot.snapshotId,
-          error: applyError,
-        };
-      }
-      return {
-        status: "unknown_journal_persist_failed",
-        opId,
-        attemptedFinalState: "rolled_back",
-        snapshotId: preOpSnapshot.snapshotId,
-        snapshotPath: preOpSnapshot.snapshotPath,
-        error: `${applyError}; journal=${persisted.error}`,
-      };
+      }); // 释放跨模块物理文件写锁
     } finally {
       this.activeOps.delete(opId); // 释放进程内活跃标记
       this.lockedTargets.delete(targetId); // 释放目标互斥锁
