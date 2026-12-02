@@ -29,7 +29,7 @@ import {
   type SidebarSortMode,
 } from "../store/ui-store"; // 改动原因：接入设备级侧栏排序偏好读写；业务背景：设置页提供侧栏排序选择器；影响范围：RepoSetsScreen
 import { useSafeSettings } from "../store/use-device-ui-store-sync"; // 复用设备设置的 SDK 能力检测。
-import { SIDEBAR_SORT_OPTIONS, submitSidebarSort } from "./sidebar-sort-submit"; // 改动原因：复用共享排序选项元数据并保持选择事件内发起原生 revision 保存；业务背景：设置页与侧栏排序按钮同源配置；影响范围：RepoSetsScreen.tsx
+import { SIDEBAR_SORT_OPTIONS, resolveNativeSortMode, submitSidebarSort } from "./sidebar-sort-submit"; // 改动原因：引入 resolveNativeSortMode 并复用共享排序选项元数据；业务背景：原生设置页 loading 态与损坏值兜底默认为按状态排序；影响范围：RepoSetsScreen.tsx
 import {
   AiWorkspaceSettingsSchema, // 改动原因：补齐与校验主机级 AI 工作区规划默认配置；业务背景：MRA-001 设置页；影响范围：RepoSetsScreen.tsx
   DEFAULT_CLONE_BASE_DIR, // 公共克隆目录默认常量 ~/paseo-repos
@@ -183,7 +183,7 @@ function NativeSidebarSortSection() { // 只有原生端挂载 SDK 排序文档�
   }; // 结束选择事件处理。
   return (
     <SidebarSortSelect
-      value={readySettings?.values.sidebarSortMode ?? "default"}
+      value={resolveNativeSortMode(settings)} // 改动原因：改用统一兜底解析函数（未就绪或坏值兜底 status）；业务背景：SSF-001 默认按状态排序（TC-SSF001-01/03）；影响范围：NativeSidebarSortSection
       disabled={!readySettings || readySettings.saving || busy || inFlightRef.current}
       onValueChange={handleValueChange}
     />

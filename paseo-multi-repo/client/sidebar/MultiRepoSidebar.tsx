@@ -60,7 +60,7 @@ import {
   useUiStore,
 } from "../store/ui-store";
 import { DeviceUiStoreSync, useSafeSettings } from "../store/use-device-ui-store-sync"; // 保留通用设备偏好桥接，并为原生排序订阅复用 SDK 能力检测。
-import { SIDEBAR_SORT_OPTIONS, getSidebarSortLabel, submitSidebarSort } from "../settings/sidebar-sort-submit"; // 改动原因：复用设置页同源排序元数据与原生防重入保存控制器；业务背景：工具栏排序快捷入口；影响范围：MultiRepoSidebar.tsx
+import { SIDEBAR_SORT_OPTIONS, getSidebarSortLabel, submitSidebarSort, syncNativeSortSettings } from "../settings/sidebar-sort-submit"; // 改动原因：引入 syncNativeSortSettings 统一原生排序订阅同步与兜底；业务背景：TC-SSF001-03；影响范围：MultiRepoSidebar.tsx
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { SingleWorkspaceArchiveModal } from "../wizard/SingleWorkspaceArchiveModal"; // 改动原因：引入独立单仓/linked worktree 安全归档确认弹窗；业务背景：解耦多仓弹窗并最小化与并行分支冲突；影响范围：MultiRepoSidebar.tsx
@@ -93,11 +93,14 @@ import {
   type AtriumPalette,
   type Bucket,
 } from "./atrium-primitives";
+import { InactiveFoldRow } from "./InactiveFoldRow"; // 改动原因：引入方案 A 独立树枝内联未活跃折叠条组件；业务背景：承载 4 处折叠条并保持本文件严格 8 箭头守卫；影响范围：MultiRepoSidebar.tsx
+import { computeAgentTreeUrgentBucket, isInactiveBucket } from "./sidebar-status"; // 改动原因：复用纯状态模块的紧急度汇总与未活跃态判定函数；业务背景：消除本地重复实现并保持排序/折叠口径同源；影响范围：MultiRepoSidebar.tsx
 import {
   CHAT_DIR_NAME,
   buildRepoSessionCreateOptions,
   buildUnifiedSidebarModel,
   buildWorkspaceRootSessionCreateOptions,
+  collectActiveSelectionExpandedKeys, // 改动原因：导入非搜索态深层选中全祖先展开计算纯函数；业务背景：保证选中工作区/会话始终穿透可达且切走即还原（TC-SSF001-08）；影响范围：MultiRepoSidebar.tsx
   collectSearchExpandedKeys, // MSG-001：复用纯函数计算搜索态下需要临时展开的子仓 ID 与祖先父会话键（CONTRACT-MSG001-05）
   formatDirectAgentRowTitle, // 改动原因：引入 BO-02 直属会话行标题格式化函数；业务背景：Bots 会话展示「Bot 名称 · 会话标题」与可访问名称；影响范围：DirectWorkspaceAgentRow
   formatSubSessionCaption,
@@ -108,6 +111,9 @@ import {
   isVisibleSidebarWorkspace, // 改动原因：引入路径白名单工作区可见性判定（BO-01）；业务背景：放行 paseo-bots 有效后台工作区并保持普通后台/归档项隐藏；影响范围：MultiRepoSidebar.tsx visibleWorkspace
   matchAgentRepoAlias,
   matchesSearchFilter,
+  nodeContainsAgentKey, // 改动原因：导入会话树包含选中键判定纯函数；业务背景：统一 3 处会话作用域的 isExempt 选中豁免逻辑；影响范围：MultiRepoSidebar.tsx
+  partitionInactiveItems, // 改动原因：导入未活跃项统一分区纯函数；业务背景：驱动 4 处作用域可见列表与折叠条计数显隐；影响范围：MultiRepoSidebar.tsx
+  resolveAgentNodeEffectiveBucket, // 改动原因：导入会话树节点有效状态桶解析纯函数；业务背景：对齐排序与折叠未活跃判断；影响范围：MultiRepoSidebar.tsx
   resolveBotWorkspaceDisplayName, // 改动原因：引入 BO-02 受管 Bot 名称解析纯函数；业务背景：从 Bots 工作区非空 title 读取真实 Bot 名称；影响范围：MultiRepoSidebar 固定 Bots 区
   resolveCurrentHostId,
   resolveDefaultProviderModel, // 复用抽离至 sidebar-model.ts 的默认 Provider/Model 解析纯函数（修复惰性加载无模型报错）
@@ -116,8 +122,10 @@ import {
   resolveSingleWorkspaceGitProbeDir, // 改动原因：导入单仓/1-repo 容器 Git 探测目录解析纯函数；业务背景：与 sidebar-model 共享 repos[0].worktreePath || repoRoot 探测路径（TC-MRS001-15）；影响范围：MultiRepoSidebar.tsx
   resolveWorkspaceArchiveDecision, // P1-2: 判定归档安全路由，防止多仓元数据未就绪时误走宿主原生 archive()
   resolveWorkspaceCapabilities, // P1-4: 按 meta 判定聚合菜单能力，保留 1-repo 聚合工作区的挂载兄弟仓与 Diff 入口
+  resolveWorkspaceEntryEffectiveBucket, // 改动原因：导入工作区条目有效状态桶解析纯函数；业务背景：驱动项目分组内未活跃工作区折叠；影响范围：ProjectGroupSection
   shouldShowPinnedChatSection, // 改动原因：引入 BO-02 固定自由对话区显隐判定纯函数；业务背景：无搜索时 0 会话也保留独立「自由对话」入口；影响范围：MultiRepoSidebar 固定区
   toHostScopedKey,
+  type ActiveSelectionExpansionResult, // 改动原因：导入非搜索选中穿透集合类型供空集合常量与组件属性约束；业务背景：TC-SSF001-08；影响范围：MultiRepoSidebar.tsx
   type AgentLike,
   type AgentTreeNode,
   type MultiRepoSessionGroup, // MSG-001：多仓单子仓归位会话分组类型（CONTRACT-MSG001-02/05）
@@ -132,6 +140,12 @@ import {
 } from "./sidebar-model";
 
 const EMPTY_HOSTS: readonly PluginHostSummary[] = [];
+const EMPTY_ACTIVE_SELECTION_EXPANSION: ActiveSelectionExpansionResult = { // 改动原因：定义冻结空选中穿透集合常量；业务背景：搜索态短路复用避免无关对象分配（TC-SSF001-08）；影响范围：MultiRepoSidebar.tsx
+  projectGroupKeys: new Set<string>(), // 空单仓项目分组集合
+  multiWorkspaceKeys: new Set<string>(), // 空多仓工作区集合
+  multiRepoKeys: new Set<string>(), // 空多仓子仓集合
+  parentAgentKeys: new Set<string>(), // 空祖先父会话集合
+}; // 结束空选中穿透常量
 const WATCH_TOPOLOGY_SUBSCRIPTION_INPUT = {} as const; // 改动原因：模块级冻结空对象作为 watch_topology 订阅入参；业务背景：保持引用稳定避免每次渲染触发退订重连（CONTRACT-MRS001-06）；影响范围：MultiRepoSidebar 顶层订阅
 /**
  * 运行时安全读取宿主注入的 `useHosts`（`dist/client/index.js` 未直接导出，避免 tsx ESM 报错）。
@@ -176,24 +190,7 @@ type AgentCreateClient = Pick<PluginPaseoApi, "agents" | "providers" | "config">
 // 改动原因：委托 sidebar-model 纯函数判定工作区可见性（BO-01）；业务背景：仅放行 paseo-bots 托管后台工作区，普通后台工作区与正在归档项仍隐藏；影响范围：useWorkspaces 过滤条件
 const visibleWorkspace = (w: PluginWorkspaceSnapshot) => isVisibleSidebarWorkspace(w);
 const visibleAgent = (a: PluginAgentSnapshot) => !a.background;
-const PINNED_CHEVRON_HIT_SLOP = { top: 12, bottom: 12, left: 4, right: 6 } as const; // 改动原因：共享固定区（自由对话/Bots）折叠按钮 44px 纵向触控热区，避免重复常量并防左扩吞噬主图标；影响范围：固定置顶区折叠按钮
-
-function computeTreeUrgentBucket<A extends SidebarAgentItem>(
-  nodes: readonly AgentTreeNode<A>[],
-  includeRunning: boolean,
-): Bucket {
-  const buckets: Bucket[] = ["done"];
-  for (const node of nodes) {
-    const b = agentBucket(node.agent);
-    if (includeRunning || b !== "running") {
-      buckets.push(b);
-    }
-    if (node.children.length > 0) {
-      buckets.push(computeTreeUrgentBucket(node.children, includeRunning));
-    }
-  }
-  return mostUrgent(...buckets);
-}
+const PINNED_CHEVRON_HIT_SLOP = { top: 12, bottom: 12, left: 4, right: 6 } as const; // 改动原因：共享固定区（自由对话/Bots）折叠按钮 44px 纵向触控热区并移除本地重复 computeTreeUrgentBucket；影响范围：MultiRepoSidebar.tsx
 
 /**
  * 按 hostId 解析对应宿主客户端；若尚未连上目标远端 Host 则安全回退到当前 `paseo` 实例。
@@ -385,7 +382,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   // MSG-001：本地下级或已归位子仓后代任一处于运行态均使用运行态配色（CONTRACT-MSG001-05 / TC-MSG001-14）
   const captionColor =
     runningDescendantCount > 0 || delegatedRepoRunning > 0 ? palette.running : palette.muted; // 统一驱动可点击与纯文本两种副文案配色
-  const urgentBelow = !expanded ? computeTreeUrgentBucket(children, true) : "done";
+  const urgentBelow = !expanded ? computeAgentTreeUrgentBucket(children, true) : "done"; // 改动原因：复用 sidebar-status 统一树紧急度计算并保留展开父行右侧圆点语义；业务背景：SSF-001 消除重复实现；影响范围：SubAgentBranch
   const bucket = mostUrgent(agentBucket(agent), urgentBelow);
   const childContinues = useMemo(() => [...continues, !last], [continues, last]);
   const sameWorktreeAsParent =
@@ -573,6 +570,11 @@ function MultiRepoWorkspaceSection({
   searchQuery, // MSG-001：当前侧边栏搜索关键词，用于三级折叠搜索临时展开而不改写 ui-store
   focusedRepoId,
   expandedParentAgents,
+  activeExpandedWorkspace, // 改动原因：接收非搜索态当前选中工作区临时展开标志；业务背景：深层选中穿透不写 ui-store；影响范围：MultiRepoWorkspaceSection
+  activeExpandedRepoKeys, // 改动原因：接收非搜索态当前选中子仓临时展开键集合；业务背景：仅展开命中的目标子仓而不误开兄弟仓；影响范围：MultiRepoWorkspaceSection
+  activeTempExpandedParentKeys, // 改动原因：接收非搜索态当前选中会话祖先父节点展开键集合；业务背景：确保多层子会话内选中项始终可达；影响范围：MultiRepoWorkspaceSection
+  expandedInactiveGroups, // 改动原因：接收未活跃折叠条纯局部内存展开状态映射；业务背景：驱动聚合根区与各子仓未活跃折叠条；影响范围：MultiRepoWorkspaceSection
+  onToggleInactiveGroup, // 改动原因：接收未活跃折叠条切换回调；业务背景：点按局部切换未活跃会话显隐；影响范围：MultiRepoWorkspaceSection
   activeWorkspaceKey,
   activeAgentKey,
   creatingRepoKey,
@@ -595,6 +597,11 @@ function MultiRepoWorkspaceSection({
   readonly searchQuery: string; // 搜索关键词用于渲染期临时展开计算
   readonly focusedRepoId: string | null;
   readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly activeExpandedWorkspace: boolean; // 改动原因：声明非搜索态多仓工作区选中穿透标志；业务背景：CONTRACT-SSF001-04；影响范围：MultiRepoWorkspaceSection
+  readonly activeExpandedRepoKeys: ReadonlySet<string>; // 改动原因：声明非搜索态子仓选中穿透集合；业务背景：CONTRACT-SSF001-04；影响范围：MultiRepoWorkspaceSection
+  readonly activeTempExpandedParentKeys: ReadonlySet<string>; // 改动原因：声明非搜索态父会话选中穿透集合；业务背景：CONTRACT-SSF001-04；影响范围：MultiRepoWorkspaceSection
+  readonly expandedInactiveGroups: Readonly<Record<string, true>>; // 改动原因：声明未活跃折叠条局部内存状态映射；业务背景：REQ-04..08；影响范围：MultiRepoWorkspaceSection
+  readonly onToggleInactiveGroup: (groupKey: string) => void; // 改动原因：声明未活跃折叠条切换回调；业务背景：REQ-04..08；影响范围：MultiRepoWorkspaceSection
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey: string | null;
@@ -657,8 +664,8 @@ function MultiRepoWorkspaceSection({
   // MSG-001：L1 顶行紧急状态聚合工作区状态、聚合区森林及全部子仓森林，确保子仓折叠时紧急提示仍可见（TC-MSG001-15）
   const overallBucket = mostUrgent(
     workspaceBucket(workspace.indicator), // 工作区自身指示器优先级
-    computeTreeUrgentBucket(unassignedAgentForest, true), // 聚合区未归位会话树最高紧急度
-    ...repoSessionGroups.map((group) => computeTreeUrgentBucket(group.agentForest, true)), // 各子仓会话树最高紧急度
+    computeAgentTreeUrgentBucket(unassignedAgentForest, true), // 改动原因：改用 sidebar-status 统一树紧急度函数汇总聚合区会话；业务背景：消除本地重复实现；影响范围：MultiRepoWorkspaceSection
+    ...repoSessionGroups.map((group) => computeAgentTreeUrgentBucket(group.agentForest, true)), // 改动原因：改用统一树紧急度函数汇总各子仓会话；业务背景：消除本地重复实现；影响范围：MultiRepoWorkspaceSection
   );
   // MSG-001：三级折叠搜索临时展开（工作区 + 命中子仓 + 命中祖先父会话），纯渲染期计算绝不写 ui-store（TC-MSG001-18）
   const hasSearchQuery = searchQuery.trim().length > 0; // 判断当前是否处于有效搜索过滤态
@@ -672,8 +679,17 @@ function MultiRepoWorkspaceSection({
     [repoSessionGroups, searchQuery, unassignedAgentForest],
   );
   const tempExpandedRepoIds = searchTempExpansion.repoIds; // 搜索命中时需临时展开的子仓 ID 集合
-  const tempExpandedParentKeys = searchTempExpansion.parentAgentKeys; // 搜索命中时需临时展开的祖先父会话键集合
-  const effectiveWorkspaceCollapsed = hasSearchQuery ? false : collapsed; // 搜索命中展示的工作区在渲染期临时展开，清空后自动恢复持久化折叠态
+  const tempExpandedParentKeys = hasSearchQuery ? searchTempExpansion.parentAgentKeys : activeTempExpandedParentKeys; // 改动原因：搜索态取搜索祖先集、非搜索态取选中穿透祖先集；业务背景：TC-SSF001-08 两者互不污染；影响范围：MultiRepoWorkspaceSection
+  const effectiveWorkspaceCollapsed = hasSearchQuery ? false : (collapsed && !activeExpandedWorkspace); // 改动原因：叠加非搜索态选中工作区穿透而不写 ui-store；业务背景：CONTRACT-SSF001-04；影响范围：MultiRepoWorkspaceSection
+  const unassignedFoldExpanded = hasSearchQuery || Boolean(expandedInactiveGroups[`multi-unassigned:${workspaceKey}`]); // 改动原因：计算聚合根区未活跃折叠条展开态（搜索临时全展开或局部手动展开）；业务背景：REQ-04..08；影响范围：MultiRepoWorkspaceSection
+  const unassignedPartition = partitionInactiveItems({ // 改动原因：分区聚合根区活跃/选中豁免与未活跃可折叠根会话；业务背景：挂载点 3（CONTRACT-SSF001-04）；影响范围：MultiRepoWorkspaceSection
+    items: unassignedAgentForest, // 已排序聚合根会话森林
+    isInactive: (node) => isInactiveBucket(resolveAgentNodeEffectiveBucket(node)), // 仅有效状态桶为 done 的根会话允许折叠
+    isExempt: (node) => nodeContainsAgentKey(node, activeAgentKey), // 搜索与非搜索态共用当前选中会话及其祖先豁免判定
+    expanded: unassignedFoldExpanded, // 传入当前作用域展开态
+  }); // 结束聚合根区未活跃分区
+  const visibleUnassigned = unassignedPartition.visibleItems; // 聚合根区当前可见根会话列表
+  const showUnassignedFoldRow = unassignedPartition.showFoldRow; // 仅可折叠计数 > 0 时展示聚合区折叠条
   const displayTitle = workspace.title?.trim() || meta.slug || workspace.name;
   // 方案 A：移除 primaryRepo 强制落到首个子仓的逻辑，工作区顶行 `+` 改为在聚合根打开选智能体/Profile 弹窗
 
@@ -805,11 +821,11 @@ function MultiRepoWorkspaceSection({
       {/* L2 层级（MSG-001 Q4 拓扑）：上半区渲染聚合未归位会话树，下半区按子仓分组渲染子仓行及下挂会话树 */}
       {!effectiveWorkspaceCollapsed ? ( // MSG-001：使用含搜索临时展开的 effectiveWorkspaceCollapsed 控制 L2 展示
         <View style={{ paddingLeft: 6, overflow: "visible" }}>
-          {unassignedAgentForest.map((node, index) => ( // 上半区：仅渲染聚合/跨仓未归位会话森林
+          {visibleUnassigned.map((node, index) => ( // 改动原因：改由未活跃分区可见列表驱动聚合区渲染（挂载点 3）；业务背景：默认折叠非豁免 done 会话；影响范围：MultiRepoWorkspaceSection
             <DirectWorkspaceAgentRow
               key={node.key}
               node={node}
-              last={index === unassignedAgentForest.length - 1} // 对齐聚合区森林尾项判断
+              last={index === visibleUnassigned.length - 1 && !showUnassignedFoldRow} // 改动原因：若尾部挂有折叠条则末项让出树线封口；业务背景：对齐可见列表末端；影响范围：MultiRepoWorkspaceSection
               multiRepos={meta.repos}
               hideRepoBadge={false} // MSG-001：聚合区保留必要标签显示策略
               expandedParentAgents={expandedParentAgents}
@@ -820,6 +836,18 @@ function MultiRepoWorkspaceSection({
               onArchiveAgent={onArchiveAgent}
             />
           ))}
+          {showUnassignedFoldRow ? ( // 改动原因：挂载点 3 渲染聚合根区方案 A 未活跃会话折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：MultiRepoWorkspaceSection
+            <InactiveFoldRow
+              groupKey={`multi-unassigned:${workspaceKey}`} // 稳定作用域键供局部内存展开态与 E2E 定位
+              variant="session" // 聚合区会话粒度文案
+              count={unassignedPartition.collapsibleCount} // 非豁免可折叠计数
+              expanded={unassignedFoldExpanded} // 局部展开或搜索临时展开态
+              disabled={hasSearchQuery} // 搜索态禁用点击防止延迟翻转
+              indentLeft={18} // 与 DirectWorkspaceAgentRow paddingLeft=18 严格对齐
+              palette={palette} // 当前主题色板
+              onToggle={onToggleInactiveGroup} // 点击切换局部内存展开态
+            />
+          ) : null}
 
           {repoSessionGroups.map((group) => { // MSG-001 下半区：按 meta.repos 顺序遍历每仓归位分组
             const { repo } = group; // 取出子仓元数据绑定
@@ -832,13 +860,26 @@ function MultiRepoWorkspaceSection({
             const repoActionKey = `${workspaceKey}:${repo.id}`;
             const isCreating = creatingRepoKey === repoActionKey;
             const isRepoCollapsed = Boolean(collapsedMultiRepos[repoActionKey]); // 读取持久化子仓折叠态（未记录即默认展开）
-            // MSG-001：搜索命中该子仓或其内部任一会话/孙会话时仅渲染期临时展开，绝不改写 ui-store（TC-MSG001-18）
-            const effectiveRepoCollapsed =
-              hasSearchQuery && tempExpandedRepoIds.has(repo.id) ? false : isRepoCollapsed;
+            // MSG-001 + SSF-001：搜索命中临时展开命中子仓，未命中子仓保持原折叠态；非搜索态叠加选中会话所属子仓穿透且绝不写 ui-store
+            const effectiveRepoCollapsed = hasSearchQuery
+              ? (tempExpandedRepoIds.has(repo.id) ? false : isRepoCollapsed) // 搜索态仅命中子仓临时展开，未命中子仓保原态（TC-SSF001-08）
+              : (isRepoCollapsed && !activeExpandedRepoKeys.has(repoActionKey)); // 非搜索态允许当前选中子仓渲染期穿透展开
             // MSG-001：有会话子仓聚合整棵子仓会话树的最高紧急状态，折叠时亦能通过状态点感知异常或运行态（TC-MSG001-15）
             const repoBucket = hasSessions
-              ? computeTreeUrgentBucket(group.agentForest, true)
+              ? computeAgentTreeUrgentBucket(group.agentForest, true) // 改动原因：改用 sidebar-status 统一树紧急度函数；业务背景：消除本地重复实现；影响范围：MultiRepoWorkspaceSection
               : null;
+            const repoFoldExpanded = hasSearchQuery || Boolean(expandedInactiveGroups[`multi-repo:${workspaceKey}:${repo.id}`]); // 改动原因：计算非空子仓未活跃折叠条展开态；业务背景：挂载点 4；影响范围：MultiRepoWorkspaceSection
+            const repoPartition =
+              hasSessions && !effectiveRepoCollapsed // 改动原因：仅在非空且已展开的子仓执行未活跃分区（空子仓绝不渲染折叠条）；业务背景：REQ-04..08；影响范围：MultiRepoWorkspaceSection
+                ? partitionInactiveItems({
+                    items: group.agentForest, // 当前子仓归位会话森林
+                    isInactive: (node) => isInactiveBucket(resolveAgentNodeEffectiveBucket(node)), // 仅有效桶为 done 的根会话折叠
+                    isExempt: (node) => nodeContainsAgentKey(node, activeAgentKey), // 搜索与非搜索复用选中及其祖先豁免
+                    expanded: repoFoldExpanded, // 局部展开或搜索临时展开态
+                  })
+                : null; // 空仓或折叠子仓跳过分区
+            const visibleRepoRoots = repoPartition ? repoPartition.visibleItems : []; // 当前子仓可见根会话列表
+            const showRepoFoldRow = repoPartition ? repoPartition.showFoldRow : false; // 仅可折叠计数 > 0 时渲染子仓折叠条
 
             return (
               // MSG-001：每个子仓包裹独立容器并附清晰无障碍分组标签，便于 E2E 按子仓范围断言拓扑归属（TC-MSG001-13..18）；Web 端透出堆叠上下文防相邻子仓遮挡热区（TC-MSG001-17）
@@ -1006,14 +1047,14 @@ function MultiRepoWorkspaceSection({
                   />
                 </Pressable>
 
-                {/* MSG-001：子仓下挂归位会话树（未折叠且有会话时缩进渲染，强制 hideRepoBadge 隐藏冗余 [alias] 徽标） */}
+                {/* MSG-001 + SSF-001：子仓下挂归位会话树（支持未活跃折叠条，非空且未折叠时渲染，强制 hideRepoBadge 隐藏冗余 [alias] 徽标） */}
                 {hasSessions && !effectiveRepoCollapsed ? (
                   <View style={{ paddingLeft: 16 }}>
-                    {group.agentForest.map((node, index) => ( // 遍历该子仓独立父子森林渲染根会话及递归后代
+                    {visibleRepoRoots.map((node, index) => ( // 改动原因：改由未活跃分区可见列表驱动子仓会话渲染（挂载点 4）；业务背景：REQ-04..08；影响范围：MultiRepoWorkspaceSection
                       <DirectWorkspaceAgentRow
                         key={node.key}
                         node={node}
-                        last={index === group.agentForest.length - 1}
+                        last={index === visibleRepoRoots.length - 1 && !showRepoFoldRow} // 改动原因：尾部挂有折叠条时末项让出末位标记；业务背景：对齐可见列表末端；影响范围：MultiRepoWorkspaceSection
                         multiRepos={meta.repos}
                         hideRepoBadge={true} // MSG-001：已归位至子仓下展示时隐藏行尾 [alias] 并透传至子分支（TC-MSG001-13）
                         expandedParentAgents={expandedParentAgents}
@@ -1024,6 +1065,18 @@ function MultiRepoWorkspaceSection({
                         onArchiveAgent={onArchiveAgent}
                       />
                     ))}
+                    {showRepoFoldRow && repoPartition ? ( // 改动原因：挂载点 4 渲染子仓内方案 A 未活跃会话折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：MultiRepoWorkspaceSection
+                      <InactiveFoldRow
+                        groupKey={`multi-repo:${workspaceKey}:${repo.id}`} // 稳定子仓作用域键
+                        variant="session" // 会话粒度文案
+                        count={repoPartition.collapsibleCount} // 非豁免可折叠计数
+                        expanded={repoFoldExpanded} // 局部展开或搜索临时展开态
+                        disabled={hasSearchQuery} // 搜索态禁用点击
+                        indentLeft={18} // 与 DirectWorkspaceAgentRow paddingLeft=18 严格对齐
+                        palette={palette} // 当前主题色板
+                        onToggle={onToggleInactiveGroup} // 切换该子仓局部折叠态
+                      />
+                    ) : null}
                   </View>
                 ) : null}
               </View>
@@ -1085,7 +1138,7 @@ function DirectWorkspaceAgentRow({
   // MSG-001：本地或归位子仓任一子会话运行中即显示运行态配色（CONTRACT-MSG001-05 / TC-MSG001-14）
   const captionColor =
     runningDescendantCount > 0 || delegatedRepoRunning > 0 ? palette.running : palette.muted; // 统一驱动可折叠与纯文本副文案颜色
-  const urgentBelow = !expanded ? computeTreeUrgentBucket(children, true) : "done";
+  const urgentBelow = !expanded ? computeAgentTreeUrgentBucket(children, true) : "done"; // 改动原因：复用 sidebar-status 统一树紧急度函数；业务背景：消除本地重复实现；影响范围：DirectWorkspaceAgentRow
   const bucket = mostUrgent(agentBucket(agent), urgentBelow);
 
   return (
@@ -1262,6 +1315,10 @@ function SingleWorkspaceRow({
   capabilities,
   agentForest,
   expandedParentAgents,
+  tempExpandedParentKeys, // 改动原因：接收搜索与非搜索选中穿透祖先父会话临时展开键集合；业务背景：单根与多根深层命中展开（TC-SSF001-08/09）；影响范围：SingleWorkspaceRow
+  hasSearchQuery, // 改动原因：接收搜索态标志禁用未活跃折叠条交互并临时展开；业务背景：TC-SSF001-08；影响范围：SingleWorkspaceRow
+  expandedInactiveGroups, // 改动原因：接收未活跃折叠条局部内存状态；业务背景：多根单仓工作区折叠控制（挂载点 2）；影响范围：SingleWorkspaceRow
+  onToggleInactiveGroup, // 改动原因：接收未活跃折叠条切换回调；业务背景：切换多根单仓未活跃会话展开态；影响范围：SingleWorkspaceRow
   activeWorkspaceKey,
   activeAgentKey,
   creatingSession,
@@ -1277,6 +1334,10 @@ function SingleWorkspaceRow({
   readonly capabilities: WorkspaceCapabilities; // P1-4: 1-repo 聚合工作区保持单仓外观但保留聚合操作菜单
   readonly agentForest: readonly AgentTreeNode<SidebarAgentItem>[];
   readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly tempExpandedParentKeys?: ReadonlySet<string>; // 改动原因：声明渲染期临时展开父会话键集合；业务背景：兼顾搜索与选中穿透且绝不写存储；影响范围：SingleWorkspaceRow
+  readonly hasSearchQuery: boolean; // 改动原因：声明侧栏是否处于搜索态标志；业务背景：控制折叠条临时展开与禁用态；影响范围：SingleWorkspaceRow
+  readonly expandedInactiveGroups: Readonly<Record<string, true>>; // 改动原因：声明未活跃折叠条局部内存状态映射；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
+  readonly onToggleInactiveGroup: (groupKey: string) => void; // 改动原因：声明未活跃折叠条切换回调；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingSession: boolean;
@@ -1301,7 +1362,7 @@ function SingleWorkspaceRow({
   if (agentForest.length === 1) {
     const rootNode = agentForest[0]!;
     const { agent, children, descendantCount, runningDescendantCount } = rootNode;
-    const expanded = Boolean(expandedParentAgents[rootNode.key]);
+    const expanded = Boolean(expandedParentAgents[rootNode.key]) || Boolean(tempExpandedParentKeys?.has(rootNode.key)); // 改动原因：单根分支叠加搜索/选中穿透临时展开而不写存储；业务背景：TC-SSF001-08/09 且绝不挂内层 InactiveFoldRow；影响范围：SingleWorkspaceRow 单根分支
     const active =
       activeAgentKey === rootNode.key ||
       (activeWorkspaceKey === workspaceKey && !activeAgentKey);
@@ -1310,7 +1371,7 @@ function SingleWorkspaceRow({
       running: runningDescendantCount,
       expanded,
     });
-    const urgentBelow = !expanded ? computeTreeUrgentBucket(children, true) : "done";
+    const urgentBelow = !expanded ? computeAgentTreeUrgentBucket(children, true) : "done"; // 改动原因：改用 sidebar-status 统一树紧急度函数；业务背景：消除本地重复实现；影响范围：SingleWorkspaceRow 单根分支
     const bucket = mostUrgent(
       workspaceBucket(workspace.indicator),
       agentBucket(agent),
@@ -1473,6 +1534,7 @@ function SingleWorkspaceRow({
                 last={index === children.length - 1}
                 parentWorktreeKey={agent.cwd || workspace.directory}
                 expandedParentAgents={expandedParentAgents}
+                tempExpandedParentKeys={tempExpandedParentKeys} // 改动原因：向单根深层子分支透传临时展开键集合；业务背景：保证单仓深层搜索与选中穿透可达（TC-SSF001-08/09）；影响范围：SingleWorkspaceRow 单根分支
                 activeAgentKey={activeAgentKey}
                 palette={palette}
                 onOpenAgent={onOpenAgent}
@@ -1487,8 +1549,17 @@ function SingleWorkspaceRow({
   // 空单仓（如当前激活工作区）或包含多个根会话的工作区
   const active = activeWorkspaceKey === workspaceKey && !activeAgentKey;
   const title = workspace.title?.trim() || workspace.name;
-  const urgentBelow = computeTreeUrgentBucket(agentForest, true);
+  const urgentBelow = computeAgentTreeUrgentBucket(agentForest, true); // 改动原因：改用 sidebar-status 统一树紧急度函数；业务背景：消除本地重复实现；影响范围：SingleWorkspaceRow 多根分支
   const overallBucket = mostUrgent(workspaceBucket(workspace.indicator), urgentBelow);
+  const workspaceFoldExpanded = hasSearchQuery || Boolean(expandedInactiveGroups[`workspace:${workspaceKey}`]); // 改动原因：计算多根单仓工作区未活跃折叠条展开态；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
+  const workspacePartition = partitionInactiveItems({ // 改动原因：对多根单仓根会话分区，仅折叠非豁免未活跃会话（agentForest.length === 0 时自然全空零影响）；业务背景：REQ-04..08；影响范围：SingleWorkspaceRow
+    items: agentForest, // 已排序单仓根会话森林
+    isInactive: (node) => isInactiveBucket(resolveAgentNodeEffectiveBucket(node)), // 仅有效状态桶为 done 的根会话允许折叠
+    isExempt: (node) => nodeContainsAgentKey(node, activeAgentKey), // 搜索与非搜索复用当前选中及其祖先豁免
+    expanded: workspaceFoldExpanded, // 局部展开或搜索临时展开态
+  }); // 结束单仓多根分区
+  const visibleRoots = workspacePartition.visibleItems; // 改动原因：导出 visibleRoots 供树线末项衔接与 AST 守卫校验；业务背景：TC-SSF001-09；影响范围：SingleWorkspaceRow
+  const showWorkspaceFoldRow = workspacePartition.showFoldRow; // 改动原因：仅可折叠未活跃数 > 0 时渲染 TreeConnectors 折叠条；业务背景：TC-SSF001-09；影响范围：SingleWorkspaceRow
 
   return (
     <View style={{ marginBottom: 2 }}>
@@ -1581,21 +1652,34 @@ function SingleWorkspaceRow({
         </View>
       </Pressable>
 
-      {agentForest.map((rootNode, index) => (
+      {visibleRoots.map((rootNode, index) => ( // 改动原因：改由分区可见根会话列表渲染并在存在折叠条时保留竖线穿底延续；业务背景：挂载点 2（TC-SSF001-09）；影响范围：SingleWorkspaceRow
         <SubAgentBranch
           key={rootNode.key}
           node={rootNode}
           depth={0}
           continues={[]}
-          last={index === agentForest.length - 1}
+          last={index === visibleRoots.length - 1 && !showWorkspaceFoldRow} // 改动原因：末项仅在无尾部折叠条时置 last=true，否则由 InactiveFoldRow 树线封口；业务背景：TC-SSF001-09 真实 TreeConnectors 接续；影响范围：SingleWorkspaceRow
           parentWorktreeKey={workspace.directory}
           expandedParentAgents={expandedParentAgents}
+          tempExpandedParentKeys={tempExpandedParentKeys} // 改动原因：向多根单仓子树透传搜索/选中穿透展开键；业务背景：TC-SSF001-08；影响范围：SingleWorkspaceRow
           activeAgentKey={activeAgentKey}
           palette={palette}
           onOpenAgent={onOpenAgent}
           onArchiveAgent={onArchiveAgent}
         />
       ))}
+      {showWorkspaceFoldRow ? ( // 改动原因：挂载点 2 在多根单仓末尾挂载带真实 TreeConnectors(depth=0, continues=[]) 的方案 A 折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：SingleWorkspaceRow
+        <InactiveFoldRow
+          groupKey={`workspace:${workspaceKey}`} // 稳定工作区作用域键
+          variant="session" // 会话粒度文案
+          count={workspacePartition.collapsibleCount} // 非豁免可折叠计数
+          expanded={workspaceFoldExpanded} // 局部展开或搜索临时展开态
+          disabled={hasSearchQuery} // 搜索态禁用点击
+          treeConnector={{ depth: 0, continues: [] }} // 接入工作区根级树线末端（last=true 自动封口）
+          palette={palette} // 当前主题色板
+          onToggle={onToggleInactiveGroup} // 切换该工作区局部折叠态
+        />
+      ) : null}
     </View>
   );
 }
@@ -1608,6 +1692,11 @@ function SingleWorkspaceRow({
 function ProjectGroupSection({
   group,
   collapsed,
+  hasSearchQuery, // 改动原因：接收搜索态标志，临时展开分组并禁用头折叠按钮防退出搜索后延迟翻转（BO-02 同款）；业务背景：TC-SSF001-08/09；影响范围：ProjectGroupSection
+  activeWorkspaceKey, // 改动原因：接收当前选中工作区键用于组内未活跃工作区豁免；业务背景：挂载点 1；影响范围：ProjectGroupSection
+  activeAgentKey, // 改动原因：接收当前选中会话键用于组内未活跃工作区豁免；业务背景：挂载点 1；影响范围：ProjectGroupSection
+  expandedInactiveGroups, // 改动原因：接收未活跃折叠条局部内存展开态；业务背景：挂载点 1；影响范围：ProjectGroupSection
+  onToggleInactiveGroup, // 改动原因：接收未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
   palette,
   onToggleCollapse,
   onNewWorkspaceInProject,
@@ -1615,6 +1704,11 @@ function ProjectGroupSection({
 }: {
   readonly group: UnifiedProjectGroupItem<SidebarWorkspaceItem, SidebarAgentItem>;
   readonly collapsed: boolean;
+  readonly hasSearchQuery: boolean; // 改动原因：声明搜索态标志属性；业务背景：TC-SSF001-08/09；影响范围：ProjectGroupSection
+  readonly activeWorkspaceKey: string | null; // 改动原因：声明当前选中工作区键属性；业务背景：挂载点 1 选中豁免；影响范围：ProjectGroupSection
+  readonly activeAgentKey: string | null; // 改动原因：声明当前选中会话键属性；业务背景：挂载点 1 选中豁免；影响范围：ProjectGroupSection
+  readonly expandedInactiveGroups: Readonly<Record<string, true>>; // 改动原因：声明未活跃折叠条局部内存状态映射；业务背景：挂载点 1；影响范围：ProjectGroupSection
+  readonly onToggleInactiveGroup: (groupKey: string) => void; // 改动原因：声明未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
   readonly palette: AtriumPalette;
   readonly onToggleCollapse: (groupKey: string) => void;
   readonly onNewWorkspaceInProject: (
@@ -1625,21 +1719,37 @@ function ProjectGroupSection({
   ) => ReactNode;
 }) {
   const [hovered, setHovered] = useState(false); // 悬停态高亮反馈，对齐其他侧边栏分组头交互
+  const effectiveProjectCollapsed = hasSearchQuery ? false : collapsed; // 改动原因：搜索态临时展开项目分组，清空搜索自动恢复原折叠态；业务背景：TC-SSF001-08/09；影响范围：ProjectGroupSection
+  const projectFoldExpanded = hasSearchQuery || Boolean(expandedInactiveGroups[`project:${group.groupKey}`]); // 改动原因：计算项目分组内未活跃工作区折叠条展开态；业务背景：挂载点 1；影响范围：ProjectGroupSection
+  const projectPartition = partitionInactiveItems({ // 改动原因：分区项目分组内活跃/选中豁免与可折叠未活跃工作区；业务背景：挂载点 1（REQ-04..08）；影响范围：ProjectGroupSection
+    items: group.entries, // 当前项目下全部已排序可见工作区
+    isInactive: (entry) => isInactiveBucket(resolveWorkspaceEntryEffectiveBucket(entry)), // 仅工作区自身及全量会话均为空闲 done 才折叠
+    isExempt: (entry) =>
+      entry.scopedKey === activeWorkspaceKey ||
+      entry.agents.some((agent) => toHostScopedKey(agent.hostId, agent.id) === activeAgentKey), // 当前选中工作区或其下任一会话选中即豁免折叠
+    expanded: projectFoldExpanded, // 局部展开或搜索临时展开态
+  }); // 结束项目分组工作区分区
 
   return (
     <View style={{ marginBottom: 4 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${collapsed ? "展开" : "折叠"}项目分组 ${group.displayName}`}
-        onPress={() => onToggleCollapse(group.groupKey)}
+        accessibilityLabel={`${effectiveProjectCollapsed ? "展开" : "折叠"}项目分组 ${group.displayName}`} // 改动原因：使读屏标签与渲染期有效展开态同步；业务背景：TC-SSF001-09；影响范围：ProjectGroupSection
+        accessibilityState={{ expanded: !effectiveProjectCollapsed, disabled: hasSearchQuery }} // 改动原因：搜索态同步声明按钮禁用态；业务背景：TC-SSF001-09；影响范围：ProjectGroupSection
+        disabled={hasSearchQuery} // 改动原因：搜索态禁用项目分组头折叠按钮防止退出搜索后延迟翻转（同 BO-02）；业务背景：TC-SSF001-09；影响范围：ProjectGroupSection
+        onPress={() => { // 改动原因：添加搜索态首行守卫避免误改持久化折叠状态；业务背景：TC-SSF001-09；影响范围：ProjectGroupSection
+          if (hasSearchQuery) return; // 搜索态禁改持久化项目分组折叠态
+          onToggleCollapse(group.groupKey); // 非搜索态正常切换项目分组折叠态
+        }} // 结束项目分组头点击处理
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
         style={({ pressed }) => [
           styles.projectGroupHeader,
           {
-            backgroundColor: pressed
+            opacity: hasSearchQuery ? 0.45 : 1, // 改动原因：搜索禁用态提供 0.45 弱化视觉反馈（同 BO-02）；业务背景：TC-SSF001-09；影响范围：ProjectGroupSection
+            backgroundColor: !hasSearchQuery && pressed
               ? palette.pressed
-              : hovered
+              : !hasSearchQuery && hovered
                 ? palette.hover
                 : "transparent",
           },
@@ -1651,7 +1761,7 @@ function ProjectGroupSection({
           <Icon name="FolderGit2" size={14} color={palette.muted} />
           {/* 折叠箭头紧随项目图标右侧，保留原有 13px 尺寸与 muted 配色 */}
           <Icon
-            name={collapsed ? "ChevronRight" : "ChevronDown"}
+            name={effectiveProjectCollapsed ? "ChevronRight" : "ChevronDown"} // 改动原因：按有效折叠态切换箭头方向；业务背景：搜索/选中穿透时同步朝下；影响范围：ProjectGroupSection
             size={13}
             color={palette.muted}
           />
@@ -1672,9 +1782,21 @@ function ProjectGroupSection({
         />
       </Pressable>
 
-      {!collapsed ? (
+      {!effectiveProjectCollapsed ? ( // 改动原因：使用有效折叠态控制组内工作区与未活跃折叠条显示；业务背景：挂载点 1；影响范围：ProjectGroupSection
         <View style={styles.projectGroupChildren}>
-          {group.entries.map((entry) => renderWorkspaceEntry(entry))}
+          {projectPartition.visibleItems.map((entry) => renderWorkspaceEntry(entry))} {/* 改动原因：仅渲染活跃、选中豁免或手动展开的组内工作区；业务背景：挂载点 1；影响范围：ProjectGroupSection */}
+          {projectPartition.showFoldRow ? ( // 改动原因：挂载点 1 渲染项目分组内方案 A 未活跃工作区折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：ProjectGroupSection
+            <InactiveFoldRow
+              groupKey={`project:${group.groupKey}`} // 稳定项目分组作用域键
+              variant="workspace" // 工作区粒度文案（「未活跃工作区 · N」）
+              count={projectPartition.collapsibleCount} // 非豁免可折叠工作区计数
+              expanded={projectFoldExpanded} // 局部展开或搜索临时展开态
+              disabled={hasSearchQuery} // 搜索态禁用点击
+              indentLeft={10} // 与 SingleWorkspaceRow paddingLeft=10 左对齐
+              palette={palette} // 当前主题色板
+              onToggle={onToggleInactiveGroup} // 切换本项目分组局部折叠态
+            />
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -1692,11 +1814,10 @@ function NativeSidebarSortSync({
 }): null { // 在原生侧栏订阅设备排序。
   const settings = useSafeSettings(sidebarSortSettings); // 读取设置页保存后由 SDK 推送的同一文档。
   if (settingsRef) settingsRef.current = settings; // 每次渲染刷新最新快照引用，确保事件回调拿到最新 revision。
-  const mode = settings?.status === "ready" ? settings.values.sidebarSortMode : undefined; // 重载时继续展示最后一次就绪值。
   const canSave = settings?.status === "ready" && !settings.saving; // 仅在文档就绪且不在宿主保存中时允许提交。
-  useLayoutEffect(() => { // 冷启动读取及后续保存成功时同步排序。
-    if (mode !== undefined) onChange(mode); // 仅应用 SDK 校验过的值。
-  }, [mode, onChange]); // 只处理排序模式发生变化的文档更新。
+  useLayoutEffect(() => { // 改动原因：复用 syncNativeSortSettings 在 ready 时同步排序并兜底坏值为 status；业务背景：TC-SSF001-03 统一设置页与侧栏同步口径；影响范围：NativeSidebarSortSync
+    syncNativeSortSettings(settings, onChange); // 仅在 ready 时解析合法排序或回退 status 后派发给侧栏视图。
+  }, [settings, onChange]); // 设备排序文档或更新回调变化时同步。
   useLayoutEffect(() => { // 同步最新可保存状态给快捷菜单。
     onReadyChange?.(canSave); // 避免文档未就绪或保存期间重复提交。
   }, [canSave, onReadyChange]); // 仅在可保存标志变化时更新。
@@ -1723,7 +1844,7 @@ export function MultiRepoSidebar({
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
   const uiState = useUiStore();
-  const [nativeSortMode, setNativeSortMode] = useState<SidebarSortMode>("default"); // 原生冷启动时先沿用当前顺序。
+  const [nativeSortMode, setNativeSortMode] = useState<SidebarSortMode>("status"); // 改动原因：原生冷启动默认采用按状态排序；业务背景：SSF-001 统一冷启动默认排序（DEC-SSF001-01）；影响范围：MultiRepoSidebar.tsx
   const sortMode = Platform.OS === "web" ? uiState.sidebarSortMode : nativeSortMode; // 模型使用当前平台对应的排序偏好。
   const [sortMenuOpen, setSortMenuOpen] = useState(false); // 改动原因：控制工具栏排序快捷菜单弹窗开关；业务背景：工具栏按钮点按呼出四档排序菜单；影响范围：MultiRepoSidebar.tsx
   const [nativeSortReady, setNativeSortReady] = useState(false); // 改动原因：记录原生 sidebar_sort 设备文档是否就绪可写；业务背景：避免未就绪时触发写盘；影响范围：MultiRepoSidebar.tsx
@@ -1797,6 +1918,17 @@ export function MultiRepoSidebar({
   const [searchQuery, setSearchQuery] = useState("");
   const [chatCollapsed, setChatCollapsed] = useState(false); // 改动原因：自由对话固定区使用独立侧栏本地会话折叠态（默认展开）；业务背景：BO-02 支持自由对话与 Bots 各自独立折叠/展开且不改持久化契约；影响范围：MultiRepoSidebar 自由对话固定区
   const [botsCollapsed, setBotsCollapsed] = useState(false); // 改动原因：Bots 固定区使用侧栏本地会话折叠态（默认展开）；业务背景：BO-02 支持折叠/展开 Bots 会话列表且不改 ui-store 持久化契约；影响范围：MultiRepoSidebar 固定 Bots 区
+  const [expandedInactiveGroups, setExpandedInactiveGroups] = useState<Readonly<Record<string, true>>>({}); // 改动原因：新增未活跃折叠条纯局部内存展开态（绝不写 ui-store/localStorage/ui_state）；业务背景：每次重启自动还原默认折叠（REQ-04..08）；影响范围：MultiRepoSidebar.tsx
+  const toggleInactiveGroup = useCallback((groupKey: string) => { // 改动原因：定义单作用域未活跃折叠条展开/收起切换处理器；业务背景：仅更新组件局部内存状态；影响范围：4 处 InactiveFoldRow 挂载点
+    setExpandedInactiveGroups((prev) => { // 基于前一映射不可变切换目标键
+      if (prev[groupKey]) { // 已展开时移除键恢复默认折叠
+        const next = { ...prev }; // 浅拷贝状态映射
+        delete next[groupKey]; // 删去当前作用域展开标记
+        return next; // 返回更新后的折叠映射
+      } // 结束收起分支
+      return { ...prev, [groupKey]: true }; // 写入 true 展开当前作用域未活跃条目
+    }); // 结束状态更新
+  }, []); // 无外部依赖保持引用稳定
   const [menuTarget, setMenuTarget] = useState<WorkspaceActionTarget | null>(null);
   const [attachTarget, setAttachTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 改动原因：使用必含 meta 的多仓目标类型；业务背景：确保挂载兄弟仓仅作用于聚合工作区；影响范围：MultiRepoSidebar
   const [detachTarget, setDetachTarget] = useState<{
@@ -2475,6 +2607,17 @@ export function MultiRepoSidebar({
   const hasSearchQuery = searchQuery.trim().length > 0; // 改动原因：统一搜索态标志，临时展开折叠区并禁用折叠按钮防止退出搜索后延迟翻转；业务背景：BO-02 收口修复；影响范围：固定置顶区折叠控制
   const effectiveChatCollapsed = hasSearchQuery ? false : chatCollapsed; // 改动原因：搜索态临时展开已折叠自由对话区以展示命中会话，清空搜索恢复本地折叠态；业务背景：与 Bots 及多仓折叠搜索行为一致；影响范围：自由对话区会话列表渲染
   const effectiveBotsCollapsed = hasSearchQuery ? false : botsCollapsed; // 改动原因：搜索态临时展开已折叠 Bots 区以展示命中会话，清空搜索恢复本地折叠态；业务背景：与多仓工作区折叠搜索行为一致；影响范围：固定 Bots 区会话列表渲染
+  const activeSelectionExpanded = useMemo( // 改动原因：仅在非搜索态计算当前选中工作区/会话的全祖先渲染期临时展开集合；业务背景：确保选中深层项始终可达且搜索态绝不强行拉入未命中项（TC-SSF001-08）；影响范围：MultiRepoSidebar.tsx
+    () =>
+      !hasSearchQuery
+        ? collectActiveSelectionExpandedKeys({
+            model: sidebarModel, // 当前已过滤排序后的侧栏模型
+            activeWorkspaceKey, // 当前选中工作区 Host-scoped key
+            activeAgentKey, // 当前选中会话 Host-scoped key
+          })
+        : EMPTY_ACTIVE_SELECTION_EXPANSION, // 搜索态返回四组空集合，交由搜索临时展开独立控制
+    [activeAgentKey, activeWorkspaceKey, hasSearchQuery, sidebarModel],
+  ); // 结束 activeSelectionExpanded 计算
 
   // 项目分组头 `+` 按钮：复用组内首个工作区关联的 ProjectRef 直达该项目新建工作区入口
   const handleNewWorkspaceInProject = useCallback(
@@ -2500,6 +2643,9 @@ export function MultiRepoSidebar({
       const capabilities = resolveWorkspaceCapabilities(entry);
       const singleMetaRepo = entry.meta?.repos[0] ?? null;
       const singleCreatingKey = singleMetaRepo ? `${wsKey}:${singleMetaRepo.id}` : wsKey;
+      const tempExpandedParentKeys = hasSearchQuery
+        ? collectSearchExpandedKeys({ searchQuery, agentForest: entry.agentForest }).parentAgentKeys // 改动原因：搜索态下为单仓父会话树收集命中的祖先父会话键；业务背景：TC-SSF001-08 单仓深层搜索展开；影响范围：SingleWorkspaceRow
+        : activeSelectionExpanded.parentAgentKeys; // 改动原因：非搜索态透传当前选中会话的祖先父会话键集合；业务背景：TC-SSF001-08；影响范围：SingleWorkspaceRow
 
       return (
         <SingleWorkspaceRow
@@ -2509,6 +2655,10 @@ export function MultiRepoSidebar({
           capabilities={capabilities}
           agentForest={entry.agentForest}
           expandedParentAgents={uiState.expandedParentAgents}
+          tempExpandedParentKeys={tempExpandedParentKeys} // 改动原因：透传搜索或非搜索选中穿透临时展开父会话键集合；业务背景：TC-SSF001-08/09；影响范围：SingleWorkspaceRow
+          hasSearchQuery={hasSearchQuery} // 改动原因：透传搜索态标志供单仓折叠条临时展开与禁用；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
+          expandedInactiveGroups={expandedInactiveGroups} // 改动原因：透传未活跃折叠条局部内存状态；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
+          onToggleInactiveGroup={toggleInactiveGroup} // 改动原因：透传未活跃折叠条切换回调；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
           creatingSession={creatingRepoKey === singleCreatingKey}
@@ -2523,14 +2673,19 @@ export function MultiRepoSidebar({
     },
     [
       activeAgentKey,
+      activeSelectionExpanded.parentAgentKeys,
       activeWorkspaceKey,
       creatingRepoKey,
+      expandedInactiveGroups,
       handleArchiveAgent,
       handleCreateWorkspaceSession,
+      hasSearchQuery,
       navigation.openAgent,
       navigation.openWorkspace,
       palette,
       projectSnapshotByScopedId,
+      searchQuery,
+      toggleInactiveGroup,
       uiState.expandedParentAgents,
     ],
   );
@@ -2555,6 +2710,11 @@ export function MultiRepoSidebar({
           searchQuery={searchQuery} // MSG-001：传递搜索词触发三级折叠搜索临时展开
           focusedRepoId={uiState.focusedRepoByWorkspace[wsKey] ?? null}
           expandedParentAgents={uiState.expandedParentAgents}
+          activeExpandedWorkspace={activeSelectionExpanded.multiWorkspaceKeys.has(wsKey)} // 改动原因：透传非搜索态多仓工作区选中穿透标志；业务背景：TC-SSF001-08；影响范围：MultiRepoWorkspaceSection
+          activeExpandedRepoKeys={activeSelectionExpanded.multiRepoKeys} // 改动原因：透传非搜索态子仓选中穿透键集合；业务背景：TC-SSF001-08；影响范围：MultiRepoWorkspaceSection
+          activeTempExpandedParentKeys={activeSelectionExpanded.parentAgentKeys} // 改动原因：透传非搜索态父会话选中穿透键集合；业务背景：TC-SSF001-08；影响范围：MultiRepoWorkspaceSection
+          expandedInactiveGroups={expandedInactiveGroups} // 改动原因：透传未活跃折叠条局部内存状态；业务背景：挂载点 3/4；影响范围：MultiRepoWorkspaceSection
+          onToggleInactiveGroup={toggleInactiveGroup} // 改动原因：透传未活跃折叠条切换回调；业务背景：挂载点 3/4；影响范围：MultiRepoWorkspaceSection
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
           creatingRepoKey={creatingRepoKey}
@@ -2575,7 +2735,12 @@ export function MultiRepoSidebar({
       <ProjectGroupSection
         key={item.groupKey}
         group={item}
-        collapsed={Boolean(uiState.collapsedProjectGroups[item.groupKey])}
+        collapsed={Boolean(uiState.collapsedProjectGroups[item.groupKey]) && !activeSelectionExpanded.projectGroupKeys.has(item.groupKey)} // 改动原因：非搜索态命中当前选中工作区/会话时渲染期临时展开所属项目分组而不写存储；业务背景：TC-SSF001-08；影响范围：ProjectGroupSection
+        hasSearchQuery={hasSearchQuery} // 改动原因：透传搜索态标志禁用头折叠按钮并临时展开组内未活跃工作区；业务背景：挂载点 1；影响范围：ProjectGroupSection
+        activeWorkspaceKey={activeWorkspaceKey} // 改动原因：透传当前选中工作区键用于选中豁免；业务背景：挂载点 1；影响范围：ProjectGroupSection
+        activeAgentKey={activeAgentKey} // 改动原因：透传当前选中会话键用于选中豁免；业务背景：挂载点 1；影响范围：ProjectGroupSection
+        expandedInactiveGroups={expandedInactiveGroups} // 改动原因：透传未活跃折叠条局部内存状态；业务背景：挂载点 1；影响范围：ProjectGroupSection
+        onToggleInactiveGroup={toggleInactiveGroup} // 改动原因：透传未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
         palette={palette}
         onToggleCollapse={toggleProjectGroupCollapsed}
         onNewWorkspaceInProject={handleNewWorkspaceInProject}
@@ -2602,7 +2767,7 @@ export function MultiRepoSidebar({
 
   const currentSortLabel = getSidebarSortLabel(sortMode); // 改动原因：解析当前生效排序方式中文名；业务背景：供纯图标按钮无障碍名称与当前状态高亮共用；影响范围：MultiRepoSidebar.tsx
   const sortButtonLabel = `排序：${currentSortLabel}`; // 改动原因：无障碍名固定包含「排序」及当前排序方式；业务背景：满足无障碍检索与 E2E 定位；影响范围：MultiRepoSidebar.tsx
-  const isNonDefaultSort = sortMode !== "default"; // 改动原因：非默认排序时用主题强调色提示当前已启用自定义排序；业务背景：纯图标态下给出清晰视觉状态反馈；影响范围：MultiRepoSidebar.tsx
+  const isNonDefaultSort = sortMode !== "status"; // 改动原因：仅在偏离新默认 status 时以强调色高亮排序图标；业务背景：DEC-SSF001-06；影响范围：MultiRepoSidebar.tsx
   const isNativeSortDisabled = Platform.OS !== "web" && (!nativeSortReady || nativeSortBusy || nativeSortInFlightRef.current); // 改动原因：原生端仅在设备文档就绪且未提交中开放选项点击；业务背景：对齐设置页防重入守卫；影响范围：MultiRepoSidebar.tsx
   const sortToolbarButton = ( // 改动原因：构建展开/收起工具栏共用的纯图标排序快捷按钮；业务背景：只在「新建工作区／AI 建区」行右侧图标组放图标，所有宽度无可见文字；影响范围：MultiRepoSidebar.tsx
     <Pressable

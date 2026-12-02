@@ -36,6 +36,10 @@ test("设置页和侧栏仅在原生端订阅同一排序设置", async () => { 
   assert.doesNotMatch(screen, /<DeviceUiStoreSync/); // 原生设置页无需通用偏好桥接。
   assert.match(sidebar, /Platform\.OS !== "web".*<NativeSidebarSortSync onChange=\{setNativeSortMode\}/); // 原生侧栏订阅独立文档。
   assert.match(sidebar, /Platform\.OS === "web" \? uiState\.sidebarSortMode : nativeSortMode/); // Web 侧栏模型仍消费本地偏好。
+  assert.match(sidebar, /useState<SidebarSortMode>\("status"\)/); // 改动原因：原生侧栏冷启动默认使用按状态排序；业务背景：SSF-001 默认排序；影响范围：MultiRepoSidebar.tsx
+  assert.match(sidebar, /const isNonDefaultSort = sortMode !== "status";/); // 改动原因：工具栏排序图标仅在偏离新默认 status 时高亮强调色；业务背景：DEC-SSF001-06；影响范围：MultiRepoSidebar.tsx
+  assert.match(sidebar, /syncNativeSortSettings\(/); // 改动原因：原生侧栏同步复用纯辅助接缝；业务背景：TC-SSF001-03；影响范围：MultiRepoSidebar.tsx
+  assert.match(screen, /resolveNativeSortMode\(settings\)/); // 改动原因：设置页原生排序选择器复用 resolveNativeSortMode 兜底 status；业务背景：TC-SSF001-01/03；影响范围：RepoSetsScreen.tsx
   for (const source of [screen, sidebar]) { // 核对原生两端使用同一设置定义。
     assert.match(source, /useSafeSettings\(sidebarSortSettings\)/); // 周边 UI 复用 SDK 共享订阅。
   } // 结束订阅检查。
