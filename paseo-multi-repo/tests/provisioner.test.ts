@@ -26,6 +26,7 @@ import {
   cleanupArchivedMultiRepo,
   createMultiRepoWorkspace,
   detachRepo,
+  evaluateRepoArchiveSafety, // 改动原因：导入归档安全判定入口以直测索引回退；业务背景：CR-Fix P1-2a/P1-2c 空索引与非 stage-0 回退门禁；影响范围：tests/provisioner.test.ts
   evaluateRepoDetachSafety, // 改动原因：导入双维度成员卸载安全判定函数；业务背景：TC-MRS001-05 验证领先 baseBranch 不因 upstream 短路；影响范围：tests/provisioner.test.ts
   isUnmodifiedManagedAgentsMd, // 改动原因：导入受管 AGENTS.md 未修改校验函数；业务背景：验证 CRLF 归一化与修改检测；影响范围：provisioner.test.ts
   isUnmodifiedManagedAgentsMdFile, // 改动原因：导入 1 MiB 流式校验函数；业务背景：验证 TC-MRA001-25 有界流式校验与超限销毁流行为；影响范围：tests/provisioner.test.ts
@@ -3647,12 +3648,15 @@ test("Retro P1-1 / P1-2 多仓普通归档与卸载保留未知 Git 状态和漂
           { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: `feat/${slug}-b` }, // 保留另一成员
         ] }); // 完成工作区创建
         const target = ws.meta.repos[0]!; // 精确限定故障 Git 工作目录
+        const mainSha = (await runGit(target.worktreePath, ["rev-parse", "refs/heads/main"])).trim(); // 改动原因：锁定主分支固定提交哈希；业务背景：CR-Fix P2-1 校验 rev-list 使用冻结 refSha 而非可变引用名；影响范围：tests/provisioner.test.ts
         const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME); // 捕获真实镜像
         const beforeMirror = await fs.readFile(mirrorPath, "utf8"); // 保留原始镜像字节
         const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保留原始远端快照
         let removeCalls = 0; // 记录子仓移除调用而不阻止正常执行
         let driftSha: string | undefined; // 记录外部进程新建的无分支提交
-        let sampled = 0; // 统计实际基准计数，验证按轮复用且写前写后独立取证
+        let preWriteCount = 0; // 改动原因：单独统计双写前的冻结基准计数次数；业务背景：CR-Fix P2-1 拆分双写前后计数；影响范围：tests/provisioner.test.ts
+        let postWriteCount = 0; // 改动原因：单独统计双写后的冻结基准计数次数；业务背景：CR-Fix P2-1 拆分双写前后计数；影响范围：tests/provisioner.test.ts
+        let mirrorWriteBarrierHit = false; // 改动原因：记录镜像双写屏障已触发；业务背景：CR-Fix P2-1 确认双写前计数已完成；影响范围：tests/provisioner.test.ts
         let finalSafetyStarted = operation === "archive"; // 归档只有删除前复验，卸载以 Meta 双写完成为屏障
         let recursiveSubmoduleCalls = 0; // 记录无 gitlink 的安全检查是否仍启动递归子模块命令
         const moveHead = () => { // 在删除前由独立 Git 进程改动工作树
@@ -3670,8 +3674,11 @@ test("Retro P1-1 / P1-2 多仓普通归档与卸载保留未知 Git 状态和漂
             if (fault === "invalid-count" && args.includes("--count") && args.includes("rev-list")) return spawn(process.execPath, ["-e", "console.log('0NaN')"], opts); // 模拟成功退出却输出非法计数
             if (fault === "head-128" && ["status", "ls-files", "submodule", "for-each-ref"].some((arg) => args.includes(arg))) return spawn(process.execPath, ["-e", ""], opts); // 其余安全探测返回正常空结果
             const child = spawn(command, args, opts); // Git 先执行并得到原安全状态
-            const countedBase = args.includes("rev-list") && args.some((arg) => arg.startsWith("refs/heads/main..")); // 只统计目标基准计数
-            if (countedBase) sampled++; // 保留实际探测次数作为优化证据
+            const countedBase = args.includes("rev-list") && args.includes("--count") && args.some((arg) => arg.startsWith(`${mainSha}..`)); // 改动原因：精确匹配冻结基准 SHA 的 rev-list --count 调用；业务背景：CR-Fix P1-1/P2-1；影响范围：tests/provisioner.test.ts
+            if (countedBase) { // 改动原因：按双写屏障拆相累加；业务背景：CR-Fix P2-1 分别验证双写前后各 1 次计数；影响范围：tests/provisioner.test.ts
+              if (finalSafetyStarted) postWriteCount++; // 写后复验阶段计数
+              else preWriteCount++; // 写前安全检查阶段计数
+            } // 结束阶段计数累加
             const atBarrier = finalSafetyStarted && countedBase; // 将外部 HEAD 漂移锁定在卸载写后复验阶段
             if (fault === "detached-drift" && atBarrier && !driftSha) child.prependOnceListener("close", moveHead); // 提交完成以后才把旧探测结果交还给生产端
             return child; // 返回原 Git 子进程
@@ -3687,7 +3694,17 @@ test("Retro P1-1 / P1-2 多仓普通归档与卸载保留未知 Git 状态和漂
             if (preflight) assert.equal(preflight.repos.find(({ repoId }) => repoId === target.id)?.unpushedUnknown, true); // 未推送计数明确未知
           } else { // 验证卸载及远端和磁盘 Meta 补偿
             const preflight = fault === "detached-drift" ? null : await preDetachCheck(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }); // 在执行卸载前记录风险判定
-            await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }, { hooks: { beforeWorktreeRemove: () => { finalSafetyStarted = true; } } }), /REPO_NOT_CLEAN|HEAD/); // 在 Meta 双写完成后才允许注入漂移，且普通卸载必须中止
+            await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }, { hooks: { // 改动原因：串联双写前与双写后屏障校验分阶段计数；业务背景：CR-Fix P2-1；影响范围：tests/provisioner.test.ts
+              beforeMirrorWrite: () => { // 远端 Meta 已写、镜像将写时双写前计数必须已完成
+                mirrorWriteBarrierHit = true; // 标记镜像屏障命中
+                assert.equal(preWriteCount, 1, "双写前必须完成且仅完成 1 次基准计数"); // 锁定写前严格为 1
+              }, // 结束镜像前屏障
+              beforeWorktreeRemove: () => { // 双写全部完成、进入写后复验前写后计数必须仍为 0
+                assert.equal(mirrorWriteBarrierHit, true, "进入移除前必须先经过双写屏障"); // 确保屏障顺序成立
+                assert.equal(postWriteCount, 0, "进入写后复验前写后计数必须为 0"); // 禁止写前计数漏算到写后
+                finalSafetyStarted = true; // 切换到写后阶段
+              }, // 结束移除前屏障
+            } }), /REPO_NOT_CLEAN|HEAD/); // 在 Meta 双写完成后才允许注入漂移，且普通卸载必须中止
             if (preflight) assert.equal(preflight.detachSafeToRemove, false); // 预检也必须显示不可普通卸载
             if (preflight) assert.equal(preflight.aheadOfBaseUnknown, true); // 领先计数明确未知
             if (preflight) assert.equal(preflight.safety.unpushedUnknown, true); // 未推送计数同样明确未知
@@ -3699,7 +3716,13 @@ test("Retro P1-1 / P1-2 多仓普通归档与卸载保留未知 Git 状态和漂
           if (fault === "detached-drift") { // 漂移必须真的发生并留在工作树
             assert.ok(driftSha, "屏障必须产生新的 detached 提交"); // 拒绝未命中屏障的假绿
             assert.equal((await runGit(target.worktreePath, ["rev-parse", "HEAD"])).trim(), driftSha); // 证实提交仍有工作树 HEAD 可恢复
-            assert.equal(sampled, operation === "archive" ? 1 : 2); // 卸载两轮各独立执行一次相同基准计数
+            if (operation === "archive") { // 改动原因：按操作分别断言双写前后阶段次数；业务背景：CR-Fix P2-1；影响范围：tests/provisioner.test.ts
+              assert.equal(preWriteCount, 0, "归档无写前计数阶段"); // 归档仅有写后/移除前检查
+              assert.equal(postWriteCount, 1, "归档移除前应执行 1 次冻结基准 SHA 计数"); // 归档单轮精确 1 次
+            } else { // 普通卸载拆分双写前与双写后
+              assert.equal(preWriteCount, 1, "普通卸载双写前应执行 1 次冻结基准 SHA 计数"); // 写前严格 1 次
+              assert.equal(postWriteCount, 1, "普通卸载双写后应执行 1 次冻结基准 SHA 计数"); // 写后严格 1 次
+            } // 结束阶段次数断言
             assert.equal(recursiveSubmoduleCalls, 0, "无 gitlink 的工作树应免去递归探测"); // 用进程调用次数验证优化，避免为性能断言引入额外计时噪声
             if (operation === "detach") { // 在保留现场的目标上对照有 gitlink 的真实情况
               await runGit(target.worktreePath, ["-c", "protocol.file.allow=always", "submodule", "add", repoB, "nested"]); // 仅在本地夹具创建已初始化的 gitlink
@@ -3848,8 +3871,296 @@ for (const force of [false, true]) { // 普通与人工强删入口分别生成�
           await assert.rejects(fs.access(target.worktreePath), { code: "ENOENT" }); // 确认目标工作树实际移除
           assert.equal((await runGit(repoA, protectedRefs)).trim(), sha); // 移除后源仓保护引用仍指向原提交
         } // 完成成功或补偿行为核验
-        assert.equal(await runGit(repoA, sharedRefs), ""); // 最终确认原有分支、远端和标签均无法到达提交
+    assert.equal(await runGit(repoA, sharedRefs), ""); // 最终确认原有分支、远端和标签均无法到达提交
       }); // 收尾单个真实用例
     } // 完成保护成功和失败的对照
   }); // 完成当前移除入口的回归组
 } // 完成两组 detached 保护回归
+
+test("CR-Fix P1-1: 写后并行复验与 HEAD 锁之间基准或 upstream 变化时拒绝卸载并双向补偿", async (t) => { // 改动原因：补充 P1-1a/P1-1b/P1-1c 并发引用漂移反例矩阵；业务背景：关闭并行基准计数与持锁删除间的过期零计数窗口；影响范围：tests/provisioner.test.ts
+  const initTwoCommitRepo = async (dir: string) => { // 构造具备旧提交与基准新提交的真实仓
+    const repoRoot = await initRealGitRepo(dir, "main"); // 生成首笔提交 commit1
+    const commit1 = (await runGit(repoRoot, ["rev-parse", "HEAD"])).trim(); // 记录基准回退目标提交
+    await fs.writeFile(path.join(repoRoot, "second.txt"), "second\n", "utf8"); // 写入第二笔干净文件
+    await runGit(repoRoot, ["add", "second.txt"]); // 暂存第二笔文件
+    await runGit(repoRoot, ["commit", "-m", "second commit"]); // 生成 commit2
+    const commit2 = (await runGit(repoRoot, ["rev-parse", "HEAD"])).trim(); // 记录工作区起始提交
+    return { repoRoot, commit1, commit2 }; // 返回双提交夹具
+  }; // 结束双提交仓初始化
+
+  await t.test("P1-1a: 写后检查期间 origin/<baseBranch> 回退而 HEAD 不变时拒绝卸载并双侧补偿", async () => { // 验证写后 rev-list 完成后远端基准回退被锁内复核拦截
+    const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "mrs-crfix-p11a-")); // 隔离本例夹具
+    try { // 确保测试沙箱回收
+      const { repoRoot: repoA, commit1, commit2 } = await initTwoCommitRepo(path.join(sandbox, "repo-a")); // 目标双提交仓
+      await runGit(repoA, ["update-ref", "refs/remotes/origin/main", commit2]); // 让 refs/remotes/origin/main 成为主基准锚点
+      const repoB = await initRealGitRepo(path.join(sandbox, "repo-b"), "main"); // 保留第二成员避免触发末仓护栏
+      const mock = createMockPaseoApi(); // 构造宿主 Meta 夹具
+      const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: path.join(sandbox, "workspaces") }); // 指定受管聚合根
+      const ws = await createMultiRepoWorkspace(mock.api, settings, { title: "P1-1a", slug: "p11a", repos: [ // 创建双成员工作区
+        { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/p11a-a" }, // 处于 commit2 且相对 origin/main 领先 0
+        { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/p11a-b" }, // 兄弟成员
+      ] }); // 完成建区
+      const target = ws.meta.repos[0]!; // 锁定目标工作树
+      const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME); // 记录镜像文件位置
+      const beforeMirror = await fs.readFile(mirrorPath, "utf8"); // 保存原始镜像字节
+      const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保存原始宿主 Meta
+      let finalSafetyStarted = false; // 标记进入写后复验阶段
+      let removeCalls = 0; // 统计 worktree remove 调用次数
+      let refMutated = false; // 确保外部引用回退实际发生
+      configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 注入写后基准回退竞态
+        if (args.includes("remove") && args.includes(target.worktreePath)) removeCalls++; // 观测是否发生删盘
+        const child = spawn(command, args, opts); // 执行真实 Git 命令
+        if (finalSafetyStarted && String(opts.cwd) === target.worktreePath && args.includes("rev-list") && args.includes("--count") && !refMutated) { // 拦截写后基准计数完成瞬间
+          child.prependOnceListener("close", () => { // 在生产端收到 0 计数前将 origin/main 撤回 commit1
+            if (refMutated) return; // 防止重复触发
+            refMutated = true; // 标记已发生回退
+            execFileSync("git", ["-C", repoA, "update-ref", "refs/remotes/origin/main", commit1], { stdio: "ignore" }); // 撤回远端基准而保持 target HEAD=commit2 不变
+          }); // 完成竞态注入
+        } // 结束 rev-list 拦截
+        return child; // 交回真实 Git 进程
+      }) as typeof spawn }); // 适配执行器三参数签名
+      try { // 执行卸载并恢复全局 Git 钩子
+        await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }, { hooks: { beforeWorktreeRemove: () => { finalSafetyStarted = true; } } }), /REPO_NOT_CLEAN/); // 锁内复核必须拦截过期零计数
+        assert.equal(refMutated, true, "必须真实触发 origin/main 回退竞态"); // 防止未命中屏障假绿
+        assert.equal(removeCalls, 0, "引用回退时严禁调用 worktree remove"); // 确认零删盘
+        assert.equal((await runGit(target.worktreePath, ["rev-parse", "HEAD"])).trim(), commit2, "工作树 HEAD 必须完整保留"); // 确认 HEAD 未变且现场完好
+        assert.deepEqual(mock.store.get(ws.workspaceId)!.metadata, beforeMeta, "宿主 Meta 必须完整回滚"); // 核对远端补偿
+        assert.equal(await fs.readFile(mirrorPath, "utf8"), beforeMirror, "磁盘镜像 Meta 必须逐字节回滚"); // 核对镜像补偿
+      } finally { // 还原 Git 执行器
+        configureGitExecForTest(); // 清除本例钩子
+      } // 结束 try/finally
+    } finally { // 清理临时目录
+      await fs.rm(sandbox, { recursive: true, force: true }); // 删除沙箱
+    } // 结束沙箱清理
+  }); // 结束 P1-1a 用例
+
+  for (const mode of ["higher-priority-ref", "base-ref-deleted", "locked-probe-error"] as const) { // P1-1b 三类基准引用变更/异常矩阵
+    await t.test(`P1-1b (${mode}): 基准引用被接管、删除或锁内探测失败时拒绝卸载并双侧补偿`, async () => { // 验证优先引用出现、基准缺失与锁内 Git 故障均阻断卸载
+      const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), `mrs-crfix-p11b-${mode}-`)); // 隔离每项子用例
+      try { // 确保沙箱清理
+        const { repoRoot: repoA, commit1, commit2 } = await initTwoCommitRepo(path.join(sandbox, "repo-a")); // 目标双提交仓（无 origin 远端，基准锚定 refs/heads/main）
+        if (mode === "base-ref-deleted") { // 为允许删除 refs/heads/main，把主仓 HEAD 切到独立分支
+          await runGit(repoA, ["switch", "-c", "source-hold"]); // 主仓脱离 main 分支占用
+        } // 完成删除前提准备
+        const repoB = await initRealGitRepo(path.join(sandbox, "repo-b"), "main"); // 兄弟仓
+        const mock = createMockPaseoApi(); // 宿主夹具
+        const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: path.join(sandbox, "workspaces") }); // 受管聚合根
+        const ws = await createMultiRepoWorkspace(mock.api, settings, { title: `P1-1b-${mode}`, slug: `p11b-${mode}`, repos: [ // 创建双成员工作区
+          { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: `feat/p11b-${mode}-a` }, // 锚点为 refs/heads/main -> commit2
+          { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: `feat/p11b-${mode}-b` }, // 兄弟仓
+        ] }); // 完成建区
+        const target = ws.meta.repos[0]!; // 锁定目标工作树
+        const lockPath = (await runGit(target.worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "HEAD.lock"])).trim(); // 获取真实 HEAD.lock 路径定位锁内探测
+        const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME); // 镜像文件
+        const beforeMirror = await fs.readFile(mirrorPath, "utf8"); // 保存镜像快照
+        const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保存宿主快照
+        let finalSafetyStarted = false; // 标记进入写后复验
+        let removeCalls = 0; // 统计删除次数
+        let faultInjected = false; // 确认故障或竞态实际命中
+        configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 注入 P1-1b 故障
+          if (args.includes("remove") && args.includes(target.worktreePath)) removeCalls++; // 记录误删
+          if (mode === "locked-probe-error" && finalSafetyStarted && String(opts.cwd) === target.worktreePath && existsSync(lockPath) && args.includes("refs/heads/main^{commit}")) { // 仅在持有 HEAD.lock 时让基准探测失败
+            faultInjected = true; // 标记命中锁内探测
+            return spawn(process.execPath, ["-e", "process.exit(128)"], opts); // 模拟无输出致命探测错误
+          } // 结束锁内故障拦截
+          const child = spawn(command, args, opts); // 执行真实 Git
+          if (mode !== "locked-probe-error" && finalSafetyStarted && String(opts.cwd) === target.worktreePath && args.includes("rev-list") && args.includes("--count") && !faultInjected) { // 在写后计数结束时变更引用
+            child.prependOnceListener("close", () => { // 外部 Git 修改基准引用
+              if (faultInjected) return; // 防重入
+              faultInjected = true; // 标记竞态已发生
+              if (mode === "higher-priority-ref") { // 更高优先级 refs/remotes/origin/main 出现并指向旧提交
+                execFileSync("git", ["-C", repoA, "update-ref", "refs/remotes/origin/main", commit1], { stdio: "ignore" }); // 新建更高优先级远端跟踪引用
+              } else { // 删除既有基准 refs/heads/main
+                execFileSync("git", ["-C", repoA, "update-ref", "-d", "refs/heads/main", commit2], { stdio: "ignore" }); // 删除唯一基准引用
+              } // 结束变更分支
+            }); // 完成外部引用变更
+          } // 结束 rev-list 关闭钩子
+          return child; // 交回原 Git 进程
+        }) as typeof spawn }); // 适配执行器签名
+        try { // 执行卸载并校验阻断与补偿
+          await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }, { hooks: { beforeWorktreeRemove: () => { finalSafetyStarted = true; } } }), /REPO_NOT_CLEAN|无法确认 Git 提交/); // 必须拒绝普通卸载
+          assert.equal(faultInjected, true, "必须真实触发引用变更或锁内探测异常"); // 防止未触发假绿
+          assert.equal(removeCalls, 0, "严禁执行 worktree remove"); // 确认零删盘
+          assert.equal((await runGit(target.worktreePath, ["rev-parse", "HEAD"])).trim(), commit2, "工作树 HEAD 必须保持完整"); // 确认工作树保留
+          assert.deepEqual(mock.store.get(ws.workspaceId)!.metadata, beforeMeta, "宿主 Meta 必须回滚"); // 核对远端补偿
+          assert.equal(await fs.readFile(mirrorPath, "utf8"), beforeMirror, "磁盘镜像必须回滚"); // 核对镜像补偿
+        } finally { // 恢复全局执行器
+          configureGitExecForTest(); // 清除注入
+        } // 结束 try/finally
+      } finally { // 清理沙箱
+        await fs.rm(sandbox, { recursive: true, force: true }); // 删除临时目录
+      } // 结束沙箱清理
+    }); // 结束 P1-1b 子用例
+  } // 结束 P1-1b 矩阵
+
+  for (const mode of ["upstream-only-rollback", "both-upstream-and-base-rollback"] as const) { // P1-1c 独立 upstream @{u} 变化反例矩阵
+    await t.test(`P1-1c (${mode}): 独立 @{u} 变化时锁内复核必须阻断卸载并双侧补偿`, async () => { // 验证配置独立有效 @{u} 时仍闭环校验 @{u} 锚点
+      const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), `mrs-crfix-p11c-${mode}-`)); // 隔离每项子用例
+      try { // 确保清理
+        const { repoRoot: repoA, commit1, commit2 } = await initTwoCommitRepo(path.join(sandbox, "repo-a")); // 目标双提交仓
+        await runGit(repoA, ["remote", "add", "origin", repoA]); // 改动原因：补齐 origin 远端 fetch 映射；业务背景：CR-Fix P1-1c 使 @{u} 能真实解析至 refs/remotes/origin/feat-p11c-*；影响范围：tests/provisioner.test.ts
+        await runGit(repoA, ["update-ref", "refs/remotes/origin/main", commit2]); // 设定基准远端锚点 origin/main=commit2
+        const upstreamRef = `refs/remotes/origin/feat-p11c-${mode}`; // 为工作分支配置独立上游跟踪引用
+        await runGit(repoA, ["update-ref", upstreamRef, commit2]); // 初始与工作分支同指向 commit2
+        const repoB = await initRealGitRepo(path.join(sandbox, "repo-b"), "main"); // 兄弟仓
+        const mock = createMockPaseoApi(); // 宿主夹具
+        const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: path.join(sandbox, "workspaces") }); // 受管聚合根
+        const ws = await createMultiRepoWorkspace(mock.api, settings, { title: `P1-1c-${mode}`, slug: `p11c-${mode}`, repos: [ // 建区
+          { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: `feat/p11c-${mode}-a` }, // 工作分支处于 commit2
+          { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: `feat/p11c-${mode}-b` }, // 兄弟仓
+        ] }); // 完成建区
+        const target = ws.meta.repos[0]!; // 锁定目标工作树
+        await runGit(target.worktreePath, ["branch", `--set-upstream-to=origin/feat-p11c-${mode}`]); // 绑定独立上游分支（与 origin/main 独立）
+        assert.equal((await runGit(target.worktreePath, ["rev-parse", "@{u}"])).trim(), commit2, "独立 @{u} 夹具必须真实可解析"); // 确认 @{u} 在进测试前真实解析到 commit2
+        const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME); // 镜像路径
+        const beforeMirror = await fs.readFile(mirrorPath, "utf8"); // 保存原始镜像
+        const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保存原始宿主 Meta
+        let finalSafetyStarted = false; // 标记进入写后复验
+        let postWriteRevListClosed = 0; // 计数写后已完成的 rev-list --count 次数（等待 @{u} 与基准均拿完 0 计数）
+        let removeCalls = 0; // 统计删除次数
+        let mutated = false; // 标记竞态已执行
+        configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 注入独立 @{u} 回退竞态
+          if (args.includes("remove") && args.includes(target.worktreePath)) removeCalls++; // 记录删除
+          const child = spawn(command, args, opts); // 执行真实 Git
+          if (finalSafetyStarted && String(opts.cwd) === target.worktreePath && args.includes("rev-list") && args.includes("--count")) { // 在写后两路 rev-list 均返回 0 后撤回上游/基准
+            child.prependOnceListener("close", () => { // 计数每条完成的 rev-list
+              postWriteRevListClosed++; // 累计完成次数
+              if (postWriteRevListClosed >= 2 && !mutated) { // 确保 unpushed 与 aheadOfBase 均已收到 0
+                mutated = true; // 标记已发生回退
+                execFileSync("git", ["-C", repoA, "update-ref", upstreamRef, commit1], { stdio: "ignore" }); // 撤回独立 @{u} 至 commit1
+                if (mode === "both-upstream-and-base-rollback") { // 同时撤回 origin/main 的对照场景
+                  execFileSync("git", ["-C", repoA, "update-ref", "refs/remotes/origin/main", commit1], { stdio: "ignore" }); // 同步撤回基准引用
+                } // 结束可选基准回退
+              } // 结束竞态注入
+            }); // 结束 close 监听
+          } // 结束写后 rev-list 拦截
+          return child; // 返回 Git 子进程
+        }) as typeof spawn }); // 适配签名
+        try { // 执行卸载并验证补偿
+          await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }, { hooks: { beforeWorktreeRemove: () => { finalSafetyStarted = true; } } }), /REPO_NOT_CLEAN/); // 必须拦截 @{u} 变更
+          assert.equal(mutated, true, "必须真实触发独立 @{u} 回退竞态"); // 防止假绿
+          assert.equal(removeCalls, 0, "严禁执行 worktree remove"); // 确认零删盘
+          assert.equal((await runGit(target.worktreePath, ["rev-parse", "HEAD"])).trim(), commit2, "工作树 HEAD 必须保持完好"); // 确认工作树完整保留
+          assert.deepEqual(mock.store.get(ws.workspaceId)!.metadata, beforeMeta, "宿主 Meta 必须完整回滚"); // 核对远端补偿
+          assert.equal(await fs.readFile(mirrorPath, "utf8"), beforeMirror, "磁盘镜像必须逐字节回滚"); // 核对镜像补偿
+        } finally { // 恢复全局执行器
+          configureGitExecForTest(); // 清除注入
+        } // 结束 try/finally
+      } finally { // 清理临时目录
+        await fs.rm(sandbox, { recursive: true, force: true }); // 删除沙箱
+      } // 结束清理
+    }); // 结束 P1-1c 子用例
+  } // 结束 P1-1c 矩阵
+}); // 结束 CR-Fix P1-1 回归测试
+
+test("CR-Fix P1-2: 空索引、缺失索引与非 stage-0 索引条目必须回退递归核验并 fail-closed 阻断", async (t) => { // 改动原因：补充 P1-2a/P1-2b/P1-2c 索引边界反例矩阵；业务背景：防止 0 字节 ls-files 或冲突条目绕过 submodule status --recursive；影响范围：tests/provisioner.test.ts
+  const initEmptyCommitRepo = async (dir: string) => { // 创建仅含空初始提交（索引为 0 条目）的真实仓
+    await fs.mkdir(dir, { recursive: true }); // 创建仓根目录
+    await runGit(dir, ["init", "-b", "main"]); // 初始化主分支
+    await runGit(dir, ["config", "user.name", "Test User"]); // 配置测试用户名
+    await runGit(dir, ["config", "user.email", "test@example.com"]); // 配置测试邮箱
+    await runGit(dir, ["commit", "--allow-empty", "-m", "empty initial commit"]); // 产生 0 文件空提交使状态干净且索引 0 条目
+    return await fs.realpath(dir); // 返回规范路径
+  }; // 结束空提交仓初始化
+
+  for (const indexKind of ["empty-index", "missing-index"] as const) { // P1-2a 与 P1-2b 覆盖空索引与缺失索引文件两类场景
+    await t.test(`P1-2a/b (${indexKind}): 必须调用 submodule status --recursive 并在失败时 fail-closed 阻断卸载`, async () => { // 同一夹具分别验证必调递归与递归失败阻断
+      const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), `mrs-crfix-p12-${indexKind}-`)); // 隔离每项子用例
+      try { // 确保沙箱清理
+        const repoA = await initEmptyCommitRepo(path.join(sandbox, "repo-a")); // 目标空提交仓
+        const repoB = await initRealGitRepo(path.join(sandbox, "repo-b"), "main"); // 兄弟仓
+        const mock = createMockPaseoApi(); // 宿主夹具
+        const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: path.join(sandbox, "workspaces") }); // 受管聚合根
+        const ws = await createMultiRepoWorkspace(mock.api, settings, { title: `P1-2-${indexKind}`, slug: `p12-${indexKind}`, repos: [ // 建区
+          { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: `feat/p12-${indexKind}-a` }, // 0 条目干净工作树
+          { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: `feat/p12-${indexKind}-b` }, // 兄弟仓
+        ] }); // 完成建区
+        const target = ws.meta.repos[0]!; // 锁定目标工作树
+        if (indexKind === "missing-index") { // 构造缺失索引文件场景（Git 2.48.1 对 ls-files 仍退出 0 输出 0 字节）
+          const indexPath = (await runGit(target.worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "index"])).trim(); // 定位工作树实际索引文件
+          await fs.rm(indexPath, { force: true }); // 删除索引文件，空提交下 git status 仍干净
+        } // 完成索引缺失构造
+        assert.equal(await runGit(target.worktreePath, ["ls-files", "--format=%(objectmode) %(stage)", "-z"]), ""); // 实证空/缺失索引在 ls-files 均返回 0 字节
+        assert.equal(await runGit(target.worktreePath, ["status", "--porcelain=v1", "-z"]), ""); // 确认工作区干净，隔离测试子模块门禁
+        const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME); // 镜像路径
+        const beforeMirror = await fs.readFile(mirrorPath, "utf8"); // 保存镜像快照
+        const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保存宿主快照
+
+        // P1-2a: 正常健康空/缺失索引经 evaluateRepoArchiveSafety 仍必须调用 submodule status --recursive
+        let recursiveCallsInEval = 0; // 统计 evaluateRepoArchiveSafety 触发递归次数
+        configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 监听递归调用
+          if (String(opts.cwd) === target.worktreePath && args[0] === "submodule" && args[1] === "status") recursiveCallsInEval++; // 统计目标工作树递归检查
+          return spawn(command, args, opts); // 保留真实 Git 执行
+        }) as typeof spawn }); // 适配签名
+        try { // 运行直测
+          const evalItem = await evaluateRepoArchiveSafety(target); // 调用统一安全评估入口
+          assert.equal(evalItem.safeToRemove, true, "健康空提交工作树最终安全判定仍为 true"); // 健康场景正常放行
+          assert.equal(recursiveCallsInEval, 1, `${indexKind} 不得跳过 git submodule status --recursive`); // 断言 P1-2a 必调递归
+        } finally { // 清除本轮钩子
+          configureGitExecForTest(); // 还原执行器
+        } // 结束 P1-2a 验证
+
+        // P1-2b: 递归回退且 submodule status --recursive 失败时普通卸载必须 fail-closed 阻断且零删盘
+        let recursiveCallsInDetach = 0; // 统计卸载触发递归次数
+        let removeCalls = 0; // 统计删除次数
+        configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 注入递归子模块探测失败
+          if (args.includes("remove") && args.includes(target.worktreePath)) removeCalls++; // 记录误删
+          if (String(opts.cwd) === target.worktreePath && args[0] === "submodule" && args[1] === "status") { // 拦截递归子模块检查
+            recursiveCallsInDetach++; // 记录命中递归回退
+            return spawn(process.execPath, ["-e", "process.stderr.write('submodule status probe failed'); process.exit(128)"], opts); // 模拟递归探测非零失败
+          } // 结束递归故障注入
+          return spawn(command, args, opts); // 其余 Git 保持真实
+        }) as typeof spawn }); // 适配签名
+        try { // 执行普通卸载并验证 fail-closed 阻断
+          await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }), /REPO_NOT_CLEAN/); // 必须因 submoduleInitialized=true 拒绝普通卸载
+          assert.ok(recursiveCallsInDetach >= 1, `${indexKind} 必须先回退调用 git submodule status --recursive`); // 验证确经递归检查失败
+          assert.equal(removeCalls, 0, "递归失败时严禁调用 worktree remove"); // 确认零删盘
+          assert.ok((await fs.stat(target.worktreePath)).isDirectory(), "目标工作树目录必须完整保留"); // 确认工作树存在
+          assert.deepEqual(mock.store.get(ws.workspaceId)!.metadata, beforeMeta, "宿主 Meta 必须保持原样"); // 确认写前拦截零污染
+          assert.equal(await fs.readFile(mirrorPath, "utf8"), beforeMirror, "磁盘镜像必须保持原样"); // 确认镜像零污染
+        } finally { // 还原执行器
+          configureGitExecForTest(); // 清除注入
+        } // 结束 P1-2b 验证
+      } finally { // 清理沙箱
+        await fs.rm(sandbox, { recursive: true, force: true }); // 删除临时目录
+      } // 结束清理
+    }); // 结束 P1-2a/b 子用例
+  } // 结束空/缺失索引矩阵
+
+  await t.test("P1-2c: 索引含非 stage-0 冲突条目时必须回退递归核验", async () => { // 验证 stage 1/2 冲突条目不被当成安全普通文件跳过
+    const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "mrs-crfix-p12c-")); // 隔离本例夹具
+    try { // 确保沙箱回收
+      const repoA = await initRealGitRepo(path.join(sandbox, "repo-a"), "main"); // 标准含文件仓
+      const repoB = await initRealGitRepo(path.join(sandbox, "repo-b"), "main"); // 兄弟仓
+      const mock = createMockPaseoApi(); // 宿主夹具
+      const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: path.join(sandbox, "workspaces") }); // 受管聚合根
+      const ws = await createMultiRepoWorkspace(mock.api, settings, { title: "P1-2c", slug: "p12c", repos: [ // 建区
+        { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/p12c-a" }, // 含 README.md 的正常索引
+        { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/p12c-b" }, // 兄弟仓
+      ] }); // 完成建区
+      const target = ws.meta.repos[0]!; // 锁定目标工作树
+      const blobSha = (await runGit(target.worktreePath, ["rev-parse", "HEAD:README.md"])).trim(); // 复用现有 blob 对象构建真实冲突索引条目
+      execFileSync("git", ["-C", target.worktreePath, "update-index", "--index-info"], { input: `100644 ${blobSha} 1\tconflict.txt\n100644 ${blobSha} 2\tconflict.txt\n` }); // 写入真实 stage 1/2 非 stage-0 索引条目
+      const lsRaw = await runGit(target.worktreePath, ["ls-files", "--format=%(objectmode) %(stage)", "-z"]); // 读取真实索引输出核验夹具构造
+      assert.ok(lsRaw.includes("100644 1\0"), "夹具索引必须真实包含 stage 1 冲突条目"); // 确保夹具本身有效
+      let recursiveCalls = 0; // 统计递归子模块调用次数
+      configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 拦截递归检查并验证必须触发且失败阻断
+        if (String(opts.cwd) === target.worktreePath && args[0] === "submodule" && args[1] === "status") { // 统计并注入递归失败
+          recursiveCalls++; // 累加递归调用次数
+          return spawn(process.execPath, ["-e", "process.stderr.write('submodule conflict probe failed'); process.exit(128)"], opts); // 模拟递归检查失败
+        } // 结束拦截
+        return spawn(command, args, opts); // 其余命令正常执行
+      }) as typeof spawn }); // 适配签名
+      try { // 调用安全评估并校验回退
+        const item = await evaluateRepoArchiveSafety(target); // 执行工作树安全探测
+        assert.equal(recursiveCalls, 1, "含非 stage-0 条目时严禁走快路径，必须回退调用 git submodule status --recursive"); // 断言 P1-2c 必走递归
+        assert.equal(item.submoduleInitialized, true, "递归探测失败时必须 fail-closed 标记 submoduleInitialized=true"); // 断言 fail-closed 归因
+        assert.equal(item.safeToRemove, false, "非 stage-0 回退递归失败后不得判定为可安全移除"); // 断言阻断移除
+      } finally { // 还原全局执行器
+        configureGitExecForTest(); // 清除注入
+      } // 结束 try/finally
+    } finally { // 清理沙箱
+      await fs.rm(sandbox, { recursive: true, force: true }); // 删除临时目录
+    } // 结束清理
+  }); // 结束 P1-2c 用例
+}); // 结束 CR-Fix P1-2 回归测试

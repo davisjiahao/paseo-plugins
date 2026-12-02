@@ -1624,18 +1624,22 @@ async function readWorktreeRemovalIdentity(worktreePath: string) { // 同时记�
   return { realPath, adminPath, identity }; // 进入删除前复核使用这份快照
 } // 完成物理身份取证
 
+type WorktreeRemovalValidation = void | { // 改动原因：允许移除校验返回锁内复核钩子；业务背景：CR-Fix P1-1 关闭并行基准计数与持锁移除之间的引用漂移窗口；影响范围：removeVerifiedWorktree 与 detachRepo
+  readonly reverifyLocked?: () => Promise<void>; // 在持有 HEAD.lock 且 HEAD SHA 确认不变后执行的二次引用锚点核验
+}; // 结束 WorktreeRemovalValidation 定义
+
 async function removeVerifiedWorktree( // 为插件自己控制的 Git 删除提供跨进程 HEAD 写保护
   { repoRoot, worktreePath }: Pick<WorktreeAttempt, "repoRoot" | "worktreePath">, // 使用同一受管绑定作为删除目标
-  validate: (verifiedHeadSha: string | null) => Promise<void>, // 先完成当前操作的业务安全检查
+  validate: (verifiedHeadSha: string | null) => Promise<WorktreeRemovalValidation>, // 先完成当前操作的业务安全检查并返回可选锁内复核
   force = false, // 保留原有经确认的强删参数
-): Promise<void> { // Git 删除前最后核对工作树身份与 HEAD
+): Promise<void> { // Git 删除前最后核对工作树身份、HEAD 与引用锚点
   const target = await readWorktreeRemovalIdentity(worktreePath); // 在检查前冻结目录身份
   const [registered, verifiedHeadSha] = await Promise.all([ // 目录身份已冻结，注册表与 HEAD 各自从 Git 读取
     resolveRegisteredWorktreeIdentity(repoRoot, target.realPath), // 用源仓注册表证明锁文件的归属
     readWorktreeHead(worktreePath), // 冻结安全检查对应的 HEAD，持锁后仍须复核
   ]); // 两项证据齐全后才执行删除前安全检查
   if (registered.expectedAdminDir !== target.adminPath) throw new Error("工作树管理目录与源仓注册不符，保留现场"); // 禁止在非受管 Git 目录加锁
-  await validate(verifiedHeadSha); // 复用归档、卸载或建区补偿的原安全条件
+  const validation = await validate(verifiedHeadSha); // 复用归档、卸载或建区补偿的原安全条件并获取锁内复核回调
   const refStorage = (await runGit(repoRoot, ["config", "--local", "--get", "extensions.refStorage"], { allowExit: [1] })).trim(); // 确认当前仓库使用 Git 文件引用锁协议
   if (refStorage && refStorage !== "files") throw new Error("无法锁定当前 Git 引用格式的 HEAD，保留现场"); // 未知引用后端不能自动删除
   const lockPath = path.join(target.adminPath, "HEAD.lock"); // 使用 Git 自己更新游离 HEAD 的排他锁路径
@@ -1643,12 +1647,14 @@ async function removeVerifiedWorktree( // 为插件自己控制的 Git 删除提
   try { // 将锁持有到真正的 worktree remove 退出
     const current = await readWorktreeRemovalIdentity(worktreePath); // 检测安全检查期间的物理目录替换
     if (current.realPath !== target.realPath || current.adminPath !== target.adminPath || current.identity !== target.identity) throw new Error("工作树身份已变化，保留现场"); // 不在替换目标上执行删除
+    if (await readWorktreeHead(worktreePath) !== verifiedHeadSha) throw new Error("工作树 HEAD 已变化，保留现场"); // 持 Git 锁优先复核刚通过检查的 SHA
+    await validation?.reverifyLocked?.(); // 改动原因：在持 HEAD.lock 且 HEAD 不变后执行引用锚点复核；业务背景：CR-Fix P1-1 拦截并行安全检查期间回退/接管/删除的基准与 @{u}；影响范围：普通卸载移除前门禁
     const branch = (await runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"], { allowExit: [1] })).trim(); // 识别当前 HEAD 是否依赖工作树自身的引用
     if (!branch && verifiedHeadSha && !force) { // 普通移除仍要求游离提交已有共享引用，人工确认的强删可保留不可达提交后移除
       const durable = await runGit(worktreePath, ["for-each-ref", "--contains", verifiedHeadSha, "--count=1", "refs/heads", "refs/remotes", "refs/tags"]); // 校验普通移除当时的共享可达性
       if (!durable.trim()) throw new Error("detached HEAD 缺少持久引用，保留现场"); // 普通移除拒绝没有共享引用的游离提交
+      if (await readWorktreeHead(worktreePath) !== verifiedHeadSha) throw new Error("工作树 HEAD 已变化，保留现场"); // 游离提交持久引用探测后再次核对 HEAD 未变
     } // 完成普通移除的共享引用检查
-    if (await readWorktreeHead(worktreePath) !== verifiedHeadSha) throw new Error("工作树 HEAD 已变化，保留现场"); // 持 Git 锁复核刚通过检查的 SHA
     if (!branch && verifiedHeadSha) { // 普通和强制移除都要在共享引用可变时保护已复核的游离提交
       const preservedRef = `refs/paseo/preserved-detached/${Date.now()}-${crypto.randomUUID()}-${verifiedHeadSha.slice(0, 12)}`; // 以时间、随机值和短 SHA 生成合法且可定位的恢复引用名
       await runGit(repoRoot, ["update-ref", "--no-deref", preservedRef, verifiedHeadSha, ""]); // 原子新建源仓直接引用且禁止覆盖，写入失败即停止删盘并保留 Git 诊断
@@ -2096,38 +2102,71 @@ export function parsePorcelainStatusZ(statusOutput: string): {
   return { dirtyCount, untrackedCount, sensitiveIgnoredFiles };
 }
 
-type CountCommitsSinceRef = (ref: string, head: string) => Promise<number | null>; // 令同一轮检查可共享相同引用范围的严格计数
+interface RefAnchor { // 改动原因：定义安全检查命中的引用锚点结构；业务背景：CR-Fix P1-1 供锁内复核验证引用名称与 SHA 未变；影响范围：server/provisioner.ts
+  readonly ref: string; // 本轮命中的引用表达式
+  readonly sha: string; // 探测当时解析出的精确提交 SHA
+} // 结束 RefAnchor 定义
 
-async function countCommitsSinceRef(worktreePath: string, ref: string, head: string): Promise<number | null> { // 统一缺失引用和有效零计数的区别
-  if (!await probeGitCommit(worktreePath, ref)) return null; // 仅 Git 已确认缺失时寻找后备引用
-  const output = await runGit(worktreePath, ["rev-list", "--count", `${ref}..${head}`]); // 比较固定提交并沿用原引用优先级
-  return parseGitCommitCount(output); // 执行错误和非法计数保留异常供两种检查处置
+interface RefCommitCount { // 改动原因：绑定单轮引用探测 SHA 与领先计数；业务背景：CR-Fix P1-1 防止 probeGitCommit 与 rev-list 之间引用发生二次漂移；影响范围：countCommitsSinceRef 及调用方
+  readonly ref: string; // 命中的引用表达式
+  readonly refSha: string; // probeGitCommit 返回的冻结提交 SHA
+  readonly count: number; // 相对 refSha 领先的提交数
+} // 结束 RefCommitCount 定义
+
+type CountCommitsSinceRef = (ref: string, head: string) => Promise<RefCommitCount | null>; // 令同一轮检查可共享相同引用范围的严格计数与冻结 SHA
+
+function getAheadOfBaseCandidateRefs(baseBranch: string): readonly string[] { // 改动原因：统一基准分支候选优先级列表；业务背景：CR-Fix P1-1 确保安全检查与锁内复核使用完全一致的候选顺序；影响范围：inspectAheadOfBase 与锁内基准复核
+  return [`refs/remotes/origin/${baseBranch}`, `refs/heads/${baseBranch}`, baseBranch]; // 依次探测远端跟踪分支、本地分支全名与短名
+} // 结束 getAheadOfBaseCandidateRefs
+
+function getUnpushedCandidateRefs(baseBranch: string): readonly string[] { // 改动原因：统一未推送计数候选优先级列表；业务背景：CR-Fix P1-1 复用基准候选序列并置顶 @{u}；影响范围：countUnpushedCommits
+  return ["@{u}", ...getAheadOfBaseCandidateRefs(baseBranch)]; // 优先独立 upstream，缺失时依次回退基准分支候选
+} // 结束 getUnpushedCandidateRefs
+
+async function probeFirstCommitRef(worktreePath: string, refs: readonly string[]): Promise<RefAnchor | null> { // 改动原因：提取按优先级探测首存在提交引用的共享助手；业务背景：CR-Fix P1-1 供锁内复核重算当前首选基准引用；影响范围：reverifyLocked
+  for (const ref of refs) { // 按优先级依次探测候选引用
+    const sha = await probeGitCommit(worktreePath, ref); // 命令失败直接抛错，仅安静缺失返回 null
+    if (sha !== null) return { ref, sha }; // 返回首个命中引用的名称与精确 SHA
+  } // 结束候选遍历
+  return null; // 全部候选引用均安静缺失
+} // 结束 probeFirstCommitRef
+
+async function countCommitsSinceRef(worktreePath: string, ref: string, head: string): Promise<RefCommitCount | null> { // 统一缺失引用、冻结 SHA 计数与有效零计数的区别
+  const refSha = await probeGitCommit(worktreePath, ref); // 先探测并锁定该引用当前的精确提交 SHA
+  if (!refSha) return null; // 仅 Git 已确认缺失时寻找后备引用
+  const output = await runGit(worktreePath, ["rev-list", "--count", `${refSha}..${head}`]); // 改用冻结 refSha 计数，防止探测与 rev-list 间引用漂移
+  return { ref, refSha, count: parseGitCommitCount(output) }; // 返回引用锚点及严格解析后的非负计数
 } // 完成单引用计数
 
-async function countUnpushedCommits( // 读取归档依赖的未推送状态
+async function countUnpushedCommits( // 读取归档依赖的未推送状态与引用锚点
   baseBranch: string, // 无上游时使用的业务基线
   head: string | null | undefined, // SHA、明确 unborn、未知
   countSinceRef: CountCommitsSinceRef, // 同一轮没有上游时可复用领先基准的计数
-): Promise<{ unpushedCount: number; unpushedUnknown: boolean; warning?: string }> { // 保留原有风险字段
-  if (head === null) return { unpushedCount: 0, unpushedUnknown: false }; // 只有已证实无初始提交才直接返回零
+): Promise<{ unpushedCount: number; unpushedUnknown: boolean; warning?: string; anchor: RefAnchor | null }> { // 保留原有风险字段并在内部记录锚点
+  if (head === null) return { unpushedCount: 0, unpushedUnknown: false, anchor: null }; // 只有已证实无初始提交才直接返回零
   try { // 任一真实失败都必须阻断删除
     if (head === undefined) throw new Error("无法确认 HEAD 提交"); // 保留 HEAD 故障诊断
-    for (const ref of ["@{u}", `refs/remotes/origin/${baseBranch}`, `refs/heads/${baseBranch}`, baseBranch]) { // 仅在引用确实缺失时按原优先级尝试后备
-      const count = await countSinceRef(ref, head); // Git 异常由外层捕获并标记未知
-      if (count !== null) return { unpushedCount: count, unpushedUnknown: false }; // 精确接受有效零计数
+    for (const ref of getUnpushedCandidateRefs(baseBranch)) { // 仅在引用确实缺失时按原优先级尝试后备
+      const result = await countSinceRef(ref, head); // Git 异常由外层捕获并标记未知
+      if (result !== null) return { unpushedCount: result.count, unpushedUnknown: false, anchor: { ref: result.ref, sha: result.refSha } }; // 精确接受有效零计数并记录命中的引用锚点
     } // 完成基准候选探测
     throw new Error(`未配置 upstream 且无法解析基准分支 ${baseBranch}`); // 没有可用对照时保留现场
   } catch (error) { // 暴露可诊断的未知来源，禁止回退为安全
-    return { unpushedCount: 0, unpushedUnknown: true, warning: `${formatErrorMessage(error)}，未推送状态未知（保留现场）` }; // 沿用归档风险字段
+    return { unpushedCount: 0, unpushedUnknown: true, warning: `${formatErrorMessage(error)}，未推送状态未知（保留现场）`, anchor: null }; // 沿用归档风险字段
   } // 完成失败归因
 } // 完成未推送计数
 
-async function readRecursiveSubmoduleStatus(worktreePath: string): Promise<string | null> { // 用索引证明普通仓没有子模块，避免每轮启动 Git 子模块脚本
-  const modes = await runGit(worktreePath, ["ls-files", "--format=%(objectmode)", "-z"]).catch(() => null); // 只读取索引模式，探测失败时仍执行完整递归检查
-  if (modes === "" || (modes?.endsWith("\0") && modes.slice(0, -1).split("\0").every((mode) => mode === "100644" || mode === "100755" || mode === "120000"))) { // 仅接受完整的普通文件及符号链接条目作为无 gitlink 的证据
-    return ""; // 与 Git 递归命令在无 gitlink 时的空结果一致
-  } // gitlink、未知模式及异常输出均不能证明仓库没有子模块
-  return runGit(worktreePath, ["submodule", "status", "--recursive"]).catch(() => null); // 保留有子模块时的递归检查和失败即阻断语义
+const SAFE_STAGE0_INDEX_ENTRIES = new Set(["100644 0", "100755 0", "120000 0"]); // 改动原因：白名单仅收口已验证的 stage-0 普通文件与符号链接；业务背景：CR-Fix P1-2 严防非 stage-0 冲突条目或 gitlink 绕过递归检查；影响范围：readRecursiveSubmoduleStatus
+
+async function readRecursiveSubmoduleStatus(worktreePath: string): Promise<string | null> { // 用非空已验证 stage-0 索引证明普通仓没有子模块，空/缺失或冲突索引回退递归核验
+  const entries = await runGit(worktreePath, ["ls-files", "--format=%(objectmode) %(stage)", "-z"]).catch(() => null); // 同时读取索引模式与 stage，探测失败时仍执行完整递归检查
+  if (entries && entries.endsWith("\0")) { // 改动原因：删除接受空字符串 "" 的快路径分支；业务背景：CR-Fix P1-2 空索引与缺失索引均返回 0 字节，必须回退递归核验；影响范围：readRecursiveSubmoduleStatus
+    const records = entries.slice(0, -1).split("\0"); // 剥离末尾 NUL 并拆分为逐条索引记录
+    if (records.length > 0 && records.every((record) => SAFE_STAGE0_INDEX_ENTRIES.has(record))) { // 至少 1 条且全部为 stage-0 普通文件/软链时才确认无 gitlink
+      return ""; // 与 Git 递归命令在无 gitlink 时的空结果一致
+    } // gitlink、未知模式及非 stage-0 冲突条目均不能证明仓库没有子模块
+  } // 空输出、缺失索引、非 NUL 结尾及命令异常一律回退递归探测
+  return runGit(worktreePath, ["submodule", "status", "--recursive"]).catch(() => null); // 保留有子模块或空/异常索引时的递归检查和失败即阻断语义
 } // 结束子模块检查
 
 /**
@@ -2136,30 +2175,34 @@ async function readRecursiveSubmoduleStatus(worktreePath: string): Promise<strin
  * detached HEAD 不可达提交、已初始化 submodule 以及 `.env*`/`*.local`/`*.key`/`*.pem`/`*.secret` 等敏感 ignored 文件。
  */
 export async function evaluateRepoArchiveSafety(repo: RepoBinding, verifiedHeadSha?: string | null): Promise<RepoArchiveCheckItem> { // 删除路径可复用事务固定的 HEAD
-  return inspectRepoSafety(repo, () => verifiedHeadSha === undefined ? readWorktreeHead(repo.worktreePath) : Promise.resolve(verifiedHeadSha)); // 归档继续使用原 HEAD 读取规则，并与卸载共用完整安全检查
+  const { item } = await inspectRepoSafety(repo, () => verifiedHeadSha === undefined ? readWorktreeHead(repo.worktreePath) : Promise.resolve(verifiedHeadSha)); // 保持对外 RepoArchiveCheckItem 契约完全兼容
+  return item; // 返回归档安全检查结果
 } // 结束归档安全入口
 
 async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
   repo: RepoBinding, // 当前受管仓绑定
   readHead: () => Promise<string | null>, // 同一轮卸载的两个检查维度共用 HEAD 读取
   countSinceRef: CountCommitsSinceRef = (ref, head) => countCommitsSinceRef(repo.worktreePath, ref, head), // 归档单独计算，卸载注入仅本轮共享的计数
-): Promise<RepoArchiveCheckItem> { // 保持归档字段和未知状态的契约
+): Promise<{ item: RepoArchiveCheckItem; unpushedAnchor: RefAnchor | null }> { // 保持归档字段并在内部附带未推送锚点
   if (!(await pathExists(repo.worktreePath))) {
     return {
-      repoId: repo.id,
-      alias: repo.alias,
-      worktreePath: repo.worktreePath,
-      branch: repo.branch,
-      dirtyCount: 0,
-      untrackedCount: 0,
-      unpushedCount: 0,
-      unpushedUnknown: false,
-      detachedHead: false,
-      unreachableCommit: false,
-      submoduleInitialized: false,
-      sensitiveIgnoredCount: 0,
-      safeToRemove: true,
-      warning: "worktree 目录已不存在，归档时将仅清理 Git 元数据",
+      item: {
+        repoId: repo.id,
+        alias: repo.alias,
+        worktreePath: repo.worktreePath,
+        branch: repo.branch,
+        dirtyCount: 0,
+        untrackedCount: 0,
+        unpushedCount: 0,
+        unpushedUnknown: false,
+        detachedHead: false,
+        unreachableCommit: false,
+        submoduleInitialized: false,
+        sensitiveIgnoredCount: 0,
+        safeToRemove: true,
+        warning: "worktree 目录已不存在，归档时将仅清理 Git 元数据",
+      },
+      unpushedAnchor: null,
     };
   }
 
@@ -2252,20 +2295,23 @@ async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
     sensitiveIgnoredCount === 0;
 
   return {
-    repoId: repo.id,
-    alias: repo.alias,
-    worktreePath: repo.worktreePath,
-    branch: repo.branch,
-    dirtyCount,
-    untrackedCount,
-    unpushedCount: unpushed.unpushedCount,
-    unpushedUnknown: unpushed.unpushedUnknown,
-    detachedHead,
-    unreachableCommit,
-    submoduleInitialized,
-    sensitiveIgnoredCount,
-    safeToRemove,
-    ...(reasons.length > 0 ? { warning: reasons.join("；") } : {}),
+    item: {
+      repoId: repo.id,
+      alias: repo.alias,
+      worktreePath: repo.worktreePath,
+      branch: repo.branch,
+      dirtyCount,
+      untrackedCount,
+      unpushedCount: unpushed.unpushedCount,
+      unpushedUnknown: unpushed.unpushedUnknown,
+      detachedHead,
+      unreachableCommit,
+      submoduleInitialized,
+      sensitiveIgnoredCount,
+      safeToRemove,
+      ...(reasons.length > 0 ? { warning: reasons.join("；") } : {}),
+    },
+    unpushedAnchor: unpushed.anchor, // 供双维度卸载检查识别是否命中独立 @{u} 锚点
   };
 }
 
@@ -2310,25 +2356,35 @@ export interface RepoDetachSafetyEvaluation { // 定义双维度成员卸载安�
   readonly reasons: readonly string[]; // 不安全时的结构化可读原因列表
 } // 结束 RepoDetachSafetyEvaluation 定义
 
-async function inspectAheadOfBase(target: RepoBinding, readHead: () => Promise<string | null>, countSinceRef: CountCommitsSinceRef) { // 领先基准可与未推送维度共用同一引用范围
-  if (!(await pathExists(target.worktreePath))) return { count: 0 }; // 目录已缺失时保留仅清理 Git 元数据的处理
+interface DetailedRepoDetachSafety { // 改动原因：内部扩展结构携带引用锚点；业务背景：CR-Fix P1-1 保持公开 RepoDetachSafetyEvaluation 不变并在内部保留锁内复核所需锚点；影响范围：evaluateRepoDetachSafetyDetailed 与 detachRepo
+  readonly evaluation: RepoDetachSafetyEvaluation; // 对外兼容的双维度安全评估结果
+  readonly aheadOfBaseAnchor: RefAnchor | null; // 本轮领先检查命中的基准引用锚点
+  readonly unpushedAnchor: RefAnchor | null; // 本轮命中的独立 @{u} 锚点（仅与基准不同时记录）
+} // 结束 DetailedRepoDetachSafety 定义
+
+async function inspectAheadOfBase( // 领先基准可与未推送维度共用同一引用范围并记录命中锚点
+  target: RepoBinding,
+  readHead: () => Promise<string | null>,
+  countSinceRef: CountCommitsSinceRef,
+): Promise<{ count: number | null; warning?: string; anchor: RefAnchor | null }> { // 附带实际命中的基准引用锚点
+  if (!(await pathExists(target.worktreePath))) return { count: 0, anchor: null }; // 目录已缺失时保留仅清理 Git 元数据的处理
   try { // 按同一轮安全检查固定的 HEAD 计算领先提交
     const head = await readHead(); // 与未推送检查共用本轮经验证的提交
-    if (head === null) return { count: 0 }; // 仅明确的 unborn HEAD 可直接视为零
-    for (const ref of [`refs/remotes/origin/${target.baseBranch}`, `refs/heads/${target.baseBranch}`, target.baseBranch]) { // 沿用基准优先级，即使已有 upstream 也独立验证
-      const count = await countSinceRef(ref, head); // 引用缺失与命令失败仍严格区分
-      if (count !== null) return { count }; // 仅有效计数可用于判断领先状态
+    if (head === null) return { count: 0, anchor: null }; // 仅明确的 unborn HEAD 可直接视为零
+    for (const ref of getAheadOfBaseCandidateRefs(target.baseBranch)) { // 沿用基准优先级，即使已有 upstream 也独立验证
+      const result = await countSinceRef(ref, head); // 引用缺失与命令失败仍严格区分
+      if (result !== null) return { count: result.count, anchor: { ref: result.ref, sha: result.refSha } }; // 仅有效计数可用于判断领先状态并保留基准锚点
     } // 完成基准候选探测
-    return { count: null }; // 无可信基准时标记未知并拒绝普通卸载
+    return { count: null, anchor: null }; // 无可信基准时标记未知并拒绝普通卸载
   } catch (error) { // Git 探测或计数失败时保留未知状态
-    return { count: null, warning: formatErrorMessage(error) }; // 保留具体错误供卸载诊断
+    return { count: null, warning: formatErrorMessage(error), anchor: null }; // 保留具体错误供卸载诊断
   } // 结束领先计数检查
 } // 结束独立领先检查
 
-export async function evaluateRepoDetachSafety(target: RepoBinding, verifiedHeadSha?: string | null): Promise<RepoDetachSafetyEvaluation> { // 每次调用创建独立快照，Meta 双写后重新取证
+async function evaluateRepoDetachSafetyDetailed(target: RepoBinding, verifiedHeadSha?: string | null): Promise<DetailedRepoDetachSafety> { // 内部版：并行评估并输出引用锚点供锁内复核
   let head: Promise<string | null> | undefined; // 即使两个维度并行也只启动一次 HEAD 探测
   const readHead = () => head ??= verifiedHeadSha === undefined ? readWorktreeHead(target.worktreePath) : Promise.resolve(verifiedHeadSha); // 延迟读取 HEAD，缺失目录无需启动 Git
-  const counts = new Map<string, Promise<number | null>>(); // 两维度比较同一个 HEAD，仅在本轮合并相同基准的 Git 查询
+  const counts = new Map<string, Promise<RefCommitCount | null>>(); // 两维度比较同一个 HEAD，仅在本轮合并相同基准的 Git 查询
   const countSinceRef: CountCommitsSinceRef = (ref, sha) => { // 上游与基准仍分别选定，引用相同时才共享探测
     const previous = counts.get(ref); // 两个维度均携带本轮共用的 HEAD
     if (previous) return previous; // 已启动的探测保留其结果及失败状态
@@ -2336,7 +2392,8 @@ export async function evaluateRepoDetachSafety(target: RepoBinding, verifiedHead
     counts.set(ref, pending); // 仅在当前 Meta 写入前或写入后的单轮内复用
     return pending; // 让两种检查各自解释相同的计数
   }; // 结束单轮基准计数复用
-  const [safety, ahead] = await Promise.all([inspectRepoSafety(target, readHead, countSinceRef), inspectAheadOfBase(target, readHead, countSinceRef)]); // 并行完成两个必须通过的只读维度
+  const [safetyDetail, ahead] = await Promise.all([inspectRepoSafety(target, readHead, countSinceRef), inspectAheadOfBase(target, readHead, countSinceRef)]); // 并行完成两个必须通过的只读维度
+  const safety = safetyDetail.item; // 提取对外兼容的归档安全明细
   const reasons: string[] = []; // 收集两组检查失败原因
   if (safety.warning) reasons.push(safety.warning); // 保留原归档维度告警顺序
   if (ahead.warning) reasons.push(ahead.warning); // 保留领先计数失败详情
@@ -2351,13 +2408,26 @@ export async function evaluateRepoDetachSafety(target: RepoBinding, verifiedHead
   } // 结束未知基准原因追加
 
   const detachSafeToRemove = safety.safeToRemove && (aheadOfBaseCount ?? 0) === 0 && !aheadOfBaseUnknown; // 双维度综合安全判定
-  return { // 返回完整双维度安全评估对象
-    safety, // 归档安全明细
-    aheadOfBaseCount, // 领先 baseBranch 计数
-    aheadOfBaseUnknown, // baseBranch 未知标记
-    detachSafeToRemove, // 最终是否可安全移除
-    reasons, // 综合原因列表
-  }; // 结束返回
+  const aheadOfBaseAnchor = ahead.anchor; // 保留本轮领先维度命中的基准锚点
+  const unpushedAnchor = safetyDetail.unpushedAnchor && (!aheadOfBaseAnchor || safetyDetail.unpushedAnchor.ref !== aheadOfBaseAnchor.ref) // 仅当存在与基准不同的独立 upstream 时保留 @{u} 锚点
+    ? safetyDetail.unpushedAnchor // 保留独立 @{u} 引用与 SHA
+    : null; // 若与基准复用同一引用则免去重复复核
+  return { // 返回完整内部评估及锚点
+    evaluation: { // 保持公开评估对象字段与契约完全一致
+      safety, // 归档安全明细
+      aheadOfBaseCount, // 领先 baseBranch 计数
+      aheadOfBaseUnknown, // baseBranch 未知标记
+      detachSafeToRemove, // 最终是否可安全移除
+      reasons, // 综合原因列表
+    }, // 结束公开评估结构
+    aheadOfBaseAnchor, // 基准引用锚点
+    unpushedAnchor, // 独立 upstream 锚点
+  }; // 结束内部返回
+} // 结束 evaluateRepoDetachSafetyDetailed
+
+export async function evaluateRepoDetachSafety(target: RepoBinding, verifiedHeadSha?: string | null): Promise<RepoDetachSafetyEvaluation> { // 每次调用创建独立快照，Meta 双写后重新取证
+  const { evaluation } = await evaluateRepoDetachSafetyDetailed(target, verifiedHeadSha); // 复用内部评估逻辑且对外保持 RepoDetachSafetyEvaluation 契约不变
+  return evaluation; // 返回公开评估结果
 } // 结束 evaluateRepoDetachSafety
 
 /**
@@ -2911,9 +2981,27 @@ export async function detachRepo(
         await opts.hooks?.beforeWorktreeRemove?.(); // 可选测试账本与故障注入钩子
         await removeVerifiedWorktree(target, async (verifiedHeadSha) => { // Meta 双写以后冻结工作树并复验，以便失败时恢复
           if (input.force) return; // 显式强删已通过人工确认，仍须核验 Git 身份和 HEAD，并为游离提交建立保护引用
-          const finalSafety = await evaluateRepoDetachSafety(target, verifiedHeadSha); // 双写期间外部 Git 操作可能改变目标状态
-          if (!finalSafety.detachSafeToRemove) throw new Error(`[REPO_NOT_CLEAN] ${finalSafety.reasons.join("；")}`); // 交给既有双向补偿恢复原 Meta
-        }, input.force); // 通过复验且 HEAD 无漂移后才允许 Git 删除
+          const finalSafety = await evaluateRepoDetachSafetyDetailed(target, verifiedHeadSha); // 双写期间外部 Git 操作可能改变目标状态并保留引用锚点
+          if (!finalSafety.evaluation.detachSafeToRemove) throw new Error(`[REPO_NOT_CLEAN] ${finalSafety.evaluation.reasons.join("；")}`); // 交给既有双向补偿恢复原 Meta
+          return { // 改动原因：返回 HEAD.lock 持锁内引用锚点复核回调；业务背景：CR-Fix P1-1 关闭并行复验与移除间的引用过期窗口；影响范围：detachRepo 普通卸载
+            reverifyLocked: async () => { // 持 HEAD.lock 且 HEAD SHA 复核通过后验证基准与 @{u} 未发生变化
+              if (verifiedHeadSha === null) return; // 明确 unborn HEAD 无可领先基准提交，跳过引用锚点复核
+              if (!finalSafety.aheadOfBaseAnchor) { // 非 unborn HEAD 却缺少基准锚点时 fail-closed 阻断
+                throw new Error(`[REPO_NOT_CLEAN] 无法确认基准分支 ${target.baseBranch} 引用锚点，保留现场`); // 拒绝删盘并进入双向补偿
+              } // 结束基准锚点存在性校验
+              const currentBaseAnchor = await probeFirstCommitRef(target.worktreePath, getAheadOfBaseCandidateRefs(target.baseBranch)); // 按相同优先级重新探测当前首选基准引用及其 SHA
+              if (!currentBaseAnchor || currentBaseAnchor.ref !== finalSafety.aheadOfBaseAnchor.ref || currentBaseAnchor.sha !== finalSafety.aheadOfBaseAnchor.sha) { // 基准变化、消失或被更高优先级引用接管时立即拒绝
+                throw new Error(`[REPO_NOT_CLEAN] 基准引用 ${finalSafety.aheadOfBaseAnchor.ref} 在复验期间发生变化，保留现场`); // 中止删盘并恢复原 Meta
+              } // 结束基准引用锚点复核
+              if (finalSafety.unpushedAnchor?.ref === "@{u}") { // 若本轮命中的 upstream 独立于基准，同步复核 @{u} 提交未变
+                const currentUpstreamSha = await probeGitCommit(target.worktreePath, "@{u}"); // 重新探测当前 @{u} 指向的提交 SHA
+                if (!currentUpstreamSha || currentUpstreamSha !== finalSafety.unpushedAnchor.sha) { // @{u} 消失或回退变化均拒绝卸载
+                  throw new Error("[REPO_NOT_CLEAN] 上游跟踪分支 @{u} 在复验期间发生变化，保留现场"); // 中止删盘并恢复原 Meta
+                } // 结束 @{u} 提交一致性校验
+              } // 结束独立 upstream 锚点复核
+            }, // 结束锁内引用复核
+          }; // 结束 validate 返回对象
+        }, input.force); // 通过复验、锁内引用核验且 HEAD 无漂移后才允许 Git 删除
       } catch (err) {
         const rollbackErrors: string[] = [];
         try {
