@@ -9,10 +9,12 @@ import type {
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
+  anchorsFromPreloaded,
   buildPreviewFileDiff, // 改动原因：接入结构化有界预览 Diff 引擎（03 §5.1）；业务背景：T02b-1；影响范围：agy.ts
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
   writeManagedTargetFile,
@@ -187,7 +189,8 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
     }
 
     const filePath = this.paths.agyMcpConfigPath(); // 目标配置路径
-    const readRes = await readJsonObjectSafe(filePath); // 只读解析
+    const preloaded = ctx.preloadedFiles ?? (await preloadManagedFiles([filePath])); // 单次预加载文件字节与锚点
+    const readRes = await readJsonObjectSafe(filePath, preloaded); // 只读解析
     if (readRes.kind === "parse_error") { // 语法损坏拒绝接管
       return {
         ok: true,
@@ -197,7 +200,7 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
       };
     }
 
-    const expectedFiles = await collectAnchors([filePath]); // 采集版本锚点
+    const expectedFiles = await anchorsFromPreloaded([filePath], preloaded); // 从预加载派生版本锚点
     const nextConfig = this.buildNextConfig(readRes.data, ctx); // 构造新配置
     const nextText = `${JSON.stringify(nextConfig, null, 2)}\n`; // 序列化新 JSON
 
@@ -226,7 +229,7 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
       throw new Error("DIMENSION_NOT_APPLICABLE: AGY 不适用 providers 维度");
     }
     const filePath = this.paths.agyMcpConfigPath(); // 目标路径
-    const readRes = await readJsonObjectSafe(filePath); // 读取现状
+    const readRes = await readJsonObjectSafe(filePath, ctx.preloadedFiles); // 复用事务预加载现状
     if (readRes.kind === "parse_error") {
       throw new Error(`PARSE_ERROR: ${readRes.message}`);
     }

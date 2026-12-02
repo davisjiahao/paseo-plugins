@@ -384,6 +384,8 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
           retireSecretRef = existing.secretRef; // 提交成功后回收实际退役的旧未版本化或版本化 Vault 引用
         }
       } else if (input.apiKey) {
+        // 凭据所有权与加锁约束：必须在 store.mutex(accountId) 内先写入版本化暂存键（:v<epoch>）再提交 store.mutate；
+        // QuickImportService 孤立键回收仅扫描未版本化导入键（:api_key）且先取得同一 accountId 互斥锁复核热快照，绝不误删此处的轮换暂存键
         if (existing) {
           const nextEpoch = existing.credentialEpoch + 1;
           let versionedRef = `provider:${accountId}:api_key:v${nextEpoch}`;

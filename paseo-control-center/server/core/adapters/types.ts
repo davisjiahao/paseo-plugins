@@ -11,7 +11,14 @@ import type {
   TargetInspection,
   TargetStatus,
 } from "../../../shared/types"; // 引入 T0/T02 共享目标与结构化预览差异契约类型
-import { type AtomicFsOptions, readFileAnchor, sha256Buffer, writeFileAtomic } from "../atomic-fs"; // 引入原子写盘、锚点与哈希工具
+import {
+  type AtomicFsOptions,
+  type PreloadedFileEntry,
+  readFileAnchor,
+  readPreloadedFile,
+  sha256Buffer,
+  writeFileAtomic,
+} from "../atomic-fs"; // 引入原子写盘、锚点、单次预加载与哈希工具
 import { buildUnifiedDiff } from "../diff"; // 改动原因：接入纯 TS 有界 LCS Unified Diff 引擎（03 §5.1）；影响范围：adapters/types.ts
 import { isSensitiveConfigKey, type Redactor } from "../redactor"; // 引入统一脱敏器与敏感键名判定（修复 S03）
 import { redactTomlPair } from "../toml-redactor"; // 改动原因：接入原生 TOML 双侧共享保格式脱敏引擎（03 §5.2）；影响范围：adapters/types.ts
@@ -46,6 +53,7 @@ export interface TakeoverWriteContext { // 预览与落盘接管共享的上下�
   opId?: string; // 事务操作 ID（用于故障注入与观测追踪）
   fsOptions: AtomicFsOptions; // 原子写、沙箱守卫与故障注入配置
   getProvidersCatalog?: () => ProvidersCatalogSnapshot; // 改动原因：可选注入冻结后的只读 PCC 启用目录快照（未注入时走受控无目录回退）；影响范围：adapters/types.ts、claude/pi/opencode.ts
+  preloadedFiles?: ReadonlyMap<string, PreloadedFileEntry>; // 可选事务级单次预加载文件字节映射，保证 preview/apply/snapshot 同源零二次读分叉
 }
 
 export interface CatalogModelEntry { // 改动原因：统一输出至客户端可选列表的 PCC 启用模型条目；影响范围：adapters/types.ts、claude.ts、pi.ts
@@ -95,16 +103,18 @@ export function buildCatalogMappingIndex(ctx?: Pick<TakeoverWriteContext, "getPr
   return { hasCatalog: true, validTargets, models }; // 返回完整只读目录索引
 }
 
-export function rewriteMagpieRefWithCatalog( // 改动原因：统一按启用目录改写 magpie/* 引用并在无映射/停用时原样保留并产生告警；影响范围：adapters/types.ts、pi.ts、opencode.ts
+export function rewriteMagpieRefWithCatalog( // 改动原因：统一按启用目录改写 magpie/* 引用并在无映射/停用时原样保留并产生告警（含可选脱敏）；影响范围：adapters/types.ts、pi.ts、opencode.ts
   rawRef: string,
   mapping: CatalogMappingIndex,
   warnings: string[],
+  redactor?: Redactor,
 ): { value: string; hasUnmigratedMagpie: boolean } {
   const target = rawRef.slice("magpie/".length); // 剥离 magpie/ 前缀取得目标模型名
   if (!mapping.hasCatalog || mapping.validTargets.has(target)) { // 未注入目录走受控回退，已注入目录必须存在真实有效映射
     return { value: `pcc/${target}`, hasUnmigratedMagpie: false }; // 安全切换为 pcc/<target>
   }
-  warnings.push(`未在 PCC 启用目录找到映射或目标组已停用，已原样保留引用: ${rawRef}`); // 记录脱敏提示供预览展示
+  const safeRef = redactor ? redactor.redactString(rawRef) : rawRef;
+  warnings.push(`未在 PCC 启用目录找到映射或目标组已停用，已原样保留引用: ${safeRef}`); // 记录脱敏提示供预览展示
   return { value: rawRef, hasUnmigratedMagpie: true }; // 原样保留避免产生死链并阻断误删旧 provider
 }
 
@@ -163,15 +173,26 @@ export type JsonReadResult =
   | { kind: "ok"; rawText: string; data: Record<string, unknown> } // 合法 JSON 对象
   | { kind: "parse_error"; rawText: string; message: string }; // 语法损坏或非顶层对象
 
-export async function readJsonObjectSafe(filePath: string): Promise<JsonReadResult> { // 只读解析 JSON 对象文件（零写盘）
+export async function readJsonObjectSafe(
+  filePath: string,
+  preloadedFiles?: ReadonlyMap<string, PreloadedFileEntry>,
+): Promise<JsonReadResult> { // 只读解析 JSON 对象文件（优先复用预加载缓存，零写盘）
+  const cached = preloadedFiles?.get(filePath);
   let rawText: string; // 原始文件文本
-  try {
-    rawText = await fs.readFile(filePath, "utf8"); // 读取 UTF-8 文本
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") { // 缺失返回 missing
+  if (cached) {
+    if (!cached.existed || cached.bytes === null) {
       return { kind: "missing", rawText: null, data: null };
     }
-    return { kind: "parse_error", rawText: "", message: (err as Error)?.message ?? String(err) }; // 其他读取错误视作解析阻断
+    rawText = cached.bytes.toString("utf8");
+  } else {
+    try {
+      rawText = await fs.readFile(filePath, "utf8"); // 读取 UTF-8 文本
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") { // 缺失返回 missing
+        return { kind: "missing", rawText: null, data: null };
+      }
+      return { kind: "parse_error", rawText: "", message: (err as Error)?.message ?? String(err) }; // 其他读取错误视作解析阻断
+    }
   }
   try {
     const parsed = JSON.parse(rawText) as unknown; // 解析 JSON
@@ -669,6 +690,27 @@ export function buildRedactedDiff(
     dimension: options?.dimension,
     contextLines: options?.contextLines,
   }).redactedDiff;
+}
+
+export async function preloadManagedFiles(paths: readonly string[]): Promise<Map<string, PreloadedFileEntry>> { // 单次并发预加载受管文件字节、权限与 SHA-256 锚点
+  const unique = Array.from(new Set(paths));
+  const entries = await Promise.all(unique.map((filePath) => readPreloadedFile(filePath)));
+  return new Map(entries.map((entry) => [entry.path, entry]));
+}
+
+export async function anchorsFromPreloaded(
+  paths: readonly string[],
+  preloaded: ReadonlyMap<string, PreloadedFileEntry>,
+): Promise<FileVersionAnchor[]> { // 从预加载缓存零 I/O 派生文件版本锚点，缺项回退单文件只读
+  return Promise.all(
+    paths.map(async (filePath) => {
+      const cached = preloaded.get(filePath);
+      if (cached) {
+        return { path: cached.path, existed: cached.existed, sha256: cached.sha256 };
+      }
+      return readFileAnchor(filePath);
+    }),
+  );
 }
 
 export async function collectAnchors(paths: readonly string[]): Promise<FileVersionAnchor[]> { // 批量只读采集目标文件版本锚点

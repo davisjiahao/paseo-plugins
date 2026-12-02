@@ -9,11 +9,13 @@ import type {
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
+  anchorsFromPreloaded,
   buildCatalogMappingIndex, // 改动原因：接入同源启用目录索引以按真实映射迁移或保留（T02b-1）；业务背景：OpenCode 适配器增强；影响范围：opencode.ts
   buildPreviewFileDiff, // 改动原因：接入有界结构化预览 Diff 构建器（T02b-1）；业务背景：满足 TC-006.3；影响范围：opencode.ts
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
   rewriteMagpieRefWithCatalog, // 改动原因：按启用目录改写或保留 magpie/* 引用并收集告警（T02b-1）；业务背景：OpenCode 适配器增强；影响范围：opencode.ts
@@ -97,7 +99,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       // 仅改写 magpie/* 顶层活动 model；非 magpie 用户自定义模型原样保留，空目录不伪造 group/normal
       if (typeof next.model === "string") {
         if (isMagpieModelRef(next.model)) { // 仅处理 magpie/* 前缀
-          const rw = rewriteMagpieRefWithCatalog(next.model, mapping, warnings); // 按目录决定迁移或保留并记录告警
+          const rw = rewriteMagpieRefWithCatalog(next.model, mapping, warnings, ctx.redactor); // 按目录决定迁移或保留并记录脱敏告警
           next.model = rw.value; // 写回结果
           if (rw.hasUnmigratedMagpie) hasUnmigratedMagpie = true; // 标记存在未迁移引用
         }
@@ -116,7 +118,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
           if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
           const rec = { ...(entry as Record<string, unknown>) };
           if (typeof rec.model === "string" && isMagpieModelRef(rec.model)) { // 仅迁移 magpie/* 引用
-            const rw = rewriteMagpieRefWithCatalog(rec.model, mapping, warnings); // 按启用目录改写或保留
+            const rw = rewriteMagpieRefWithCatalog(rec.model, mapping, warnings, ctx.redactor); // 按启用目录改写或保留（告警脱敏）
             rec.model = rw.value; // 写回结果
             if (rw.hasUnmigratedMagpie) hasUnmigratedMagpie = true; // 标记仍有未迁移 Magpie 引用
           }
@@ -305,12 +307,14 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
 
   async previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult> {
     const filePath = this.paths.opencodeConfigPath();
-    const readRes = await readJsonObjectSafe(filePath);
+    const preloaded = ctx.preloadedFiles ?? (await preloadManagedFiles([filePath])); // 单次预加载文件字节与锚点
+    const readRes = await readJsonObjectSafe(filePath, preloaded);
     if (readRes.kind === "parse_error") {
       return { ok: true, allowed: false, code: "PARSE_ERROR", message: `OpenCode 配置语法错误: ${readRes.message}` };
     }
-    const expectedFiles = await collectAnchors([filePath]);
+    const expectedFiles = await anchorsFromPreloaded([filePath], preloaded);
     const { nextConfig, warnings } = this.buildNextConfig(readRes.data, dims, ctx); // 改动原因：同步计算新配置与保留项告警（T02b-1）；影响范围：opencode.ts
+    const safeWarnings = [...new Set(warnings.map((w) => ctx.redactor.redactString(w)))];
     const nextText = `${JSON.stringify(nextConfig, null, 2)}\n`;
     return {
       ok: true,
@@ -329,13 +333,13 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
           dimension: dims.includes("providers") ? "providers" : "mcp", // 标注主要所属维度
         }),
       ],
-      ...(warnings.length > 0 ? { warnings } : {}), // 改动原因：透传未迁移保留引用告警供预览展示（T02b-1）；影响范围：opencode.ts
+      ...(safeWarnings.length > 0 ? { warnings: safeWarnings } : {}), // 改动原因：透传脱敏后的未迁移保留引用告警供预览展示（T02b-1）；影响范围：opencode.ts
     };
   }
 
   async applyTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<void> {
     const filePath = this.paths.opencodeConfigPath();
-    const readRes = await readJsonObjectSafe(filePath);
+    const readRes = await readJsonObjectSafe(filePath, ctx.preloadedFiles);
     if (readRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${readRes.message}`);
     const { nextConfig } = this.buildNextConfig(readRes.data, dims, ctx); // 改动原因：解构新配置对象写入磁盘（T02b-1）；影响范围：opencode.ts
     const nextText = `${JSON.stringify(nextConfig, null, 2)}\n`;

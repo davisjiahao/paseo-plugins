@@ -83,6 +83,32 @@ export function sha256Buffer(buf: Buffer | string): string { // 计算内存缓�
   return crypto.createHash("sha256").update(buf).digest("hex"); // 返回标准 64 位小写 hex
 }
 
+export interface PreloadedFileEntry { // 单次读取派生的文件完整字节、权限与锚点（消除预览与快照阶段 TOCTOU 多读分叉）
+  path: string;
+  existed: boolean;
+  bytes: Buffer | null;
+  sha256: string | null;
+  mode: number | null;
+}
+
+export async function readPreloadedFile(filePath: string): Promise<PreloadedFileEntry> { // 单次 readFile + stat 派生 existed/bytes/sha256/mode
+  try {
+    const [bytes, stat] = await Promise.all([fs.readFile(filePath), fs.stat(filePath)]);
+    return {
+      path: filePath,
+      existed: true,
+      bytes,
+      sha256: sha256Buffer(bytes),
+      mode: stat.mode & 0o777,
+    };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { path: filePath, existed: false, bytes: null, sha256: null, mode: null };
+    }
+    throw err;
+  }
+}
+
 export async function readFileAnchor(filePath: string): Promise<FileVersionAnchor> { // 只读采集单文件的存在性与 SHA-256 锚点（零写入）
   try {
     const content = await fs.readFile(filePath); // 读取原始字节

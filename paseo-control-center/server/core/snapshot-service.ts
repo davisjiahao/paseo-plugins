@@ -13,11 +13,12 @@ import {
 import {
   type AtomicFsOptions,
   ensureDirSafe,
+  type PreloadedFileEntry,
   readFileAnchor,
   removeFileSafe,
   sha256Buffer,
   writeFileAtomic,
-} from "./atomic-fs"; // 引入带沙箱守卫的原子文件工具
+} from "./atomic-fs"; // 引入带沙箱守卫的原子文件工具与单次预加载快照类型
 import type { Clock } from "./clock"; // 引入可注入时钟
 import type { PathResolver } from "./paths"; // 引入可注入路径解析器
 
@@ -28,6 +29,7 @@ export interface SnapshotCreateMeta { // 拍摄快照附加元数据（03 §4.2.
   kind: SnapshotKind; // 快照类别（takeover / restore_pre_image / hook_edit）
   dimensions?: TakeoverDimension[]; // 关联接管维度
   port: number; // 当时网关端口
+  preloadedFiles?: ReadonlyMap<string, PreloadedFileEntry>; // 可选单次预加载缓存（写前复验磁盘未漂移后直接复用其字节，零二次读分叉）
 }
 
 export interface SnapshotRestoreOptions { // 恢复快照时的可选事务参数
@@ -78,6 +80,19 @@ export class FileSnapshotService implements SnapshotService { // 基于 ~/.paseo
     await this.fsOptions.faults?.check({ stage: faultStage, opId: meta.opId, targetId }); // 触发快照创建故障注入点
 
     const uniqueFiles = Array.from(new Set(files)); // 去重文件路径保持输入顺序
+    if (meta.preloadedFiles) { // 在首个持久化写入（ensureDirSafe）之前校验磁盘未在锁等待/故障点后漂移
+      for (const originalPath of uniqueFiles) {
+        const expected = meta.preloadedFiles.get(originalPath);
+        if (!expected) continue;
+        const liveAnchor = await readFileAnchor(originalPath);
+        if (liveAnchor.existed !== expected.existed || liveAnchor.sha256 !== expected.sha256) {
+          const staleErr = new Error(`目标文件在快照创建前发生变化: ${originalPath}`) as Error & { code?: string };
+          staleErr.code = "PREVIEW_STALE";
+          throw staleErr;
+        }
+      }
+    }
+
     const snapshotId = this.nextSnapshotId(targetId, meta.kind); // 分配唯一快照 ID
     const snapshotPath = this.paths.snapshotDir(snapshotId); // 计算快照目录路径
 
@@ -87,15 +102,21 @@ export class FileSnapshotService implements SnapshotService { // 基于 ~/.paseo
     const entries: SnapshotFileEntry[] = []; // 收集逐文件备份元数据
     for (let i = 0; i < uniqueFiles.length; i += 1) { // 依次备份每个目标文件
       const originalPath = uniqueFiles[i]!; // 当前目标文件绝对路径
+      const preloaded = meta.preloadedFiles?.get(originalPath);
       let content: Buffer | null = null; // 文件字节缓存
       let mode: number | null = null; // 原文件权限位
-      try {
-        const [buf, stat] = await Promise.all([fs.readFile(originalPath), fs.stat(originalPath)]); // 读取原字节与原权限
-        content = buf; // 保存字节
-        mode = stat.mode & 0o777; // 提取低 9 位权限
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") { // 非 ENOENT 读取异常直接中止
-          throw err;
+      if (preloaded) {
+        content = preloaded.bytes;
+        mode = preloaded.mode;
+      } else {
+        try {
+          const [buf, stat] = await Promise.all([fs.readFile(originalPath), fs.stat(originalPath)]); // 读取原字节与原权限
+          content = buf; // 保存字节
+          mode = stat.mode & 0o777; // 提取低 9 位权限
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") { // 非 ENOENT 读取异常直接中止
+            throw err;
+          }
         }
       }
 

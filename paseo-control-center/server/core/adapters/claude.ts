@@ -10,11 +10,13 @@ import type {
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
+  anchorsFromPreloaded,
   buildCatalogMappingIndex, // 改动原因：接入启用目录索引以同步 Claude modelPicker；业务背景：T02b-1；影响范围：claude.ts
   buildPreviewFileDiff, // 改动原因：接入有界结构化预览 Diff 构建器；业务背景：T02b-1；影响范围：claude.ts
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
   writeManagedTargetFile,
@@ -269,12 +271,13 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
 
   async previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult> { // 只读预览选中维度的目标文件变更
     const managedFiles = this.getManagedFiles(dims); // 仅处理选中维度对应文件
-    const expectedFiles = await collectAnchors(managedFiles); // 采集精确版本锚点
+    const preloaded = ctx.preloadedFiles ?? (await preloadManagedFiles(managedFiles)); // 单次预加载受管文件字节与锚点
+    const expectedFiles = await anchorsFromPreloaded(managedFiles, preloaded); // 从预加载派生精确版本锚点
     const diffs: PreviewFileDiff[] = []; // 收集脱敏 Diff
 
     if (dims.includes("providers")) {
       const filePath = this.paths.claudeSettingsPath();
-      const readRes = await readJsonObjectSafe(filePath);
+      const readRes = await readJsonObjectSafe(filePath, preloaded);
       if (readRes.kind === "parse_error") {
         return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Claude settings.json 语法错误: ${readRes.message}` };
       }
@@ -294,7 +297,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
 
     if (dims.includes("mcp")) {
       const filePath = this.paths.claudeJsonPath();
-      const readRes = await readJsonObjectSafe(filePath);
+      const readRes = await readJsonObjectSafe(filePath, preloaded);
       if (readRes.kind === "parse_error") {
         return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Claude .claude.json 语法错误: ${readRes.message}` };
       }
@@ -327,7 +330,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
 
     if (dims.includes("providers")) {
       const filePath = this.paths.claudeSettingsPath();
-      const readRes = await readJsonObjectSafe(filePath);
+      const readRes = await readJsonObjectSafe(filePath, ctx.preloadedFiles);
       if (readRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${readRes.message}`);
       const nextText = `${JSON.stringify(this.buildNextSettings(readRes.data, ctx), null, 2)}\n`;
       await writeManagedTargetFile({ targetId: this.targetId, filePath, fileIndex, content: nextText, ctx });
@@ -336,7 +339,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
 
     if (dims.includes("mcp")) {
       const filePath = this.paths.claudeJsonPath();
-      const readRes = await readJsonObjectSafe(filePath);
+      const readRes = await readJsonObjectSafe(filePath, ctx.preloadedFiles);
       if (readRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${readRes.message}`);
       const nextText = `${JSON.stringify(this.buildNextClaudeJson(readRes.data, ctx), null, 2)}\n`;
       await writeManagedTargetFile({ targetId: this.targetId, filePath, fileIndex, content: nextText, ctx });

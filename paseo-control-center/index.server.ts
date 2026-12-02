@@ -322,7 +322,14 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
 
   server.handle(cliPreviewTakeoverRpc, async (input) => { // 2. 预览接管脱敏 Diff 与锁内锚点（零写入）
     await readyPromise; // 等待启动引导完成
-    return tx.previewTakeover(input.targetId, input.dimensions); // 委托事务管理器计算预览
+    const res = await tx.previewTakeover(input.targetId, input.dimensions); // 委托事务管理器计算预览
+    if (!res.allowed) {
+      return { ...res, message: redactor.redactString(res.message) };
+    }
+    if (res.warnings?.length) {
+      return { ...res, warnings: [...new Set(res.warnings.map((w) => redactor.redactString(w)))] };
+    }
+    return res;
   });
 
   server.handle(cliTakeoverRpc, async (input) => { // 3. 显式确认接管目标配置

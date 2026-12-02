@@ -2615,3 +2615,136 @@ test("TC-PCCUX-pcc-003B: Magpie 导入完整错误矩阵、Vault/Config 双分�
     await sandbox.cleanup();
   }
 });
+
+test("CR P1-1/P1-2 · Magpie 路由组跨条目凭据隔离、成员歧义拒绝与版本化轮换键不被误删", async () => {
+  const sandbox = await createTestSandbox({ runId: "cr-p11-p12" });
+  try {
+    const runId = Date.now().toString(36);
+    const crossStaticSecret = `sk-cross-static-${runId}-secret`;
+    const crossZcodeSecret = `sk-cross-zcode-${runId}-secret`;
+    const magpieDir = sandbox.paths.magpieDir();
+    await fs.mkdir(magpieDir, { recursive: true });
+    await writeFixtureFile(
+      path.join(magpieDir, "providers.json"),
+      JSON.stringify(
+        {
+          providers: [
+            {
+              id: "prov-clean",
+              name: "Clean Provider",
+              chat: "https://api.example.com/v1",
+              key: crossStaticSecret,
+              models: ["gpt-4o"],
+            },
+            {
+              id: "prov-multi",
+              name: "Multi Key Provider",
+              chat: "https://api.multi.example.com/v1",
+              keys: [
+                { id: "k0", key: `sk-multi-0-${runId}` },
+                { id: "k1", key: `sk-multi-1-${runId}` },
+              ],
+              models: ["gpt-4.1"],
+            },
+          ],
+          groups: [
+            {
+              id: `grp-leak-static-${crossStaticSecret}`,
+              name: `Leak Static ${crossStaticSecret}`,
+              modelAlias: `group/${crossZcodeSecret}`,
+              members: ["prov-clean/gpt-4o"],
+            },
+            {
+              id: "grp-ambiguous",
+              name: "Ambiguous Group",
+              modelAlias: "group/ambiguous",
+              members: ["prov-multi/gpt-4.1"],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+    await writeFixtureFile(
+      path.join(magpieDir, "logins.json"),
+      JSON.stringify(
+        {
+          "plugin:zcode": [
+            {
+              id: "zcode-secret-holder",
+              name: "ZCode Secret Holder",
+              apiKey: crossZcodeSecret,
+              on: true,
+              order: 1,
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+
+    const runtime = sandbox.createServer({
+      initialPort: 0,
+      autoStartHttp: false,
+      modules: [
+        createProvidersModuleRegistrar({}),
+        registerMcpModule,
+        registerSkillsModule,
+        registerHooksModule,
+        createImportsModuleRegistrar([], {}),
+      ],
+    });
+    await runtime.readyPromise;
+    try {
+      // P1-1: 跨条目明文凭据出现在路由组 id/name/modelAlias 中时必须被脱敏且整组隔离，预览零明文泄露
+      const preview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        sourceIds: ["magpie"],
+      });
+      const previewJson = JSON.stringify(preview);
+      assert.equal(previewJson.includes(crossStaticSecret), false, "跨条目静态凭据不得泄露至路由组预览");
+      assert.equal(previewJson.includes(crossZcodeSecret), false, "zcode 凭据不得泄露至路由组预览");
+
+      const magpieSource = preview.sources.find((s: any) => s.sourceId === "magpie");
+      assert.equal(magpieSource?.status, "ready");
+      const leakedGroup = magpieSource.items.find(
+        (i: any) => i.kind === "routing_group" && i.status === "unsupported" && i.detailNote?.includes("包含凭据"),
+      );
+      assert.ok(leakedGroup, "含跨条目明文凭据的路由组必须标记为 unsupported 且附带包含凭据原因");
+      assert.equal(leakedGroup.selectable, false);
+
+      // P1-2b: 预设非导入版本化轮换暂存键，确保 QuickImportService 孤立键清理绝不误删 :v<epoch>
+      const stagingRef = "provider:acct_manual_test:api_key:v2";
+      await runtime.ctx.secrets.set(stagingRef, "api_key", `sk-staging-${runId}`);
+
+      // P1-2a: 同批勾选多个匹配成员候选时，路由组必须因成员歧义返回 DEPENDENCY_MISSING，禁止任选其一
+      const ambiguousGroup = magpieSource.items.find(
+        (i: any) => i.kind === "routing_group" && i.normalizedKey === "group/ambiguous",
+      );
+      assert.ok(ambiguousGroup, "应存在无凭据泄露的歧义测试路由组");
+      const multiItems = magpieSource.items.filter(
+        (i: any) => i.kind === "provider" && ambiguousGroup.dependencyIds.includes(i.itemId),
+      );
+      assert.equal(multiItems.length, 2, "多 Key 条目应拆分为 2 个候选");
+
+      const applyRes = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: [...multiItems.map((i: any) => i.itemId), ambiguousGroup.itemId],
+      });
+      assert.equal(applyRes.ok, true);
+      const groupResult = applyRes.results.find((r: any) => r.itemId === ambiguousGroup.itemId);
+      assert.equal(groupResult?.outcome, "failed");
+      assert.equal(groupResult?.code, "DEPENDENCY_MISSING");
+      assert.equal(
+        runtime.ctx.secrets.get(stagingRef),
+        `sk-staging-${runId}`,
+        "QuickImportService 不得误删其他账号的版本化轮换暂存键",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});

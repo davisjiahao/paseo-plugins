@@ -131,6 +131,7 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
   private readonly readers: readonly SourceReader[]; // 注册来源读取器集合（QI-01 为 6 源 MCP，QI-02 可扩展 Provider）
   private readonly options: ImportsModuleOptions; // 改动原因：保存模块可选测试接缝（T01b）；影响范围：imports/service.ts
   private readonly sessions = new Map<string, PreviewSession>(); // LRU 预览会期缓存
+  private readonly failedImportOrphanRefs = new Map<string, string>(); // 登记分支 B 回收失败的导入孤立 Vault 键（secretRef -> accountId），供后续安全收敛
 
   constructor(deps: { ctx: ModuleContext; readers: readonly SourceReader[]; options?: ImportsModuleOptions }) {
     this.ctx = deps.ctx;
@@ -439,18 +440,24 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
             ? normalizeProviderModelMetadata(candidate.models, candidate.modelMetadata)
             : [];
 
+        const safeName = this.ctx.redactor.redactString(candidate.safeName);
+        const normalizedKey = this.ctx.redactor.redactString(candidate.normalizedKey);
+        const safeEndpointHint = candidate.endpointHint
+          ? this.ctx.redactor.redactString(candidate.endpointHint)
+          : undefined;
+
         previewItems.push({
           itemId: candidate.itemId,
           sourceId: candidate.sourceId,
           kind: candidate.kind,
-          safeName: candidate.safeName,
-          normalizedKey: candidate.normalizedKey,
+          safeName,
+          normalizedKey,
           transportOrProtocol,
           status,
           selectable,
           defaultSelected,
-          ...(candidate.endpointHint ? { endpointHint: candidate.endpointHint } : {}),
-          ...(ev.detailNote ? { detailNote: ev.detailNote } : {}),
+          ...(safeEndpointHint ? { endpointHint: safeEndpointHint } : {}),
+          ...(ev.detailNote ? { detailNote: this.ctx.redactor.redactString(ev.detailNote) } : {}),
           needsCredentials: candidate.needsCredentials,
           hasSecrets: candidate.hasSecrets,
           sourceDisabled: candidate.sourceDisabled,
@@ -908,6 +915,7 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
 
           const resolvedMembers: Array<{ accountId: string; upstreamModel: string }> = [];
           let missingDep = false;
+          let ambiguousDep = false;
           for (const member of gPlan.candidate.members) {
             const batchMatches = providerWrites.filter(
               (p) =>
@@ -915,10 +923,12 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
                 !p.account.disabled &&
                 !p.candidate.needsCredentials,
             );
-            if (batchMatches.length > 0) {
-              for (const bm of batchMatches) {
-                resolvedMembers.push({ accountId: bm.account.accountId, upstreamModel: member.upstreamModel });
-              }
+            if (batchMatches.length > 1) { // 同批勾选多个匹配成员候选时存在歧义，严禁隐式扩编为多成员组
+              ambiguousDep = true;
+              break;
+            }
+            if (batchMatches.length === 1) {
+              resolvedMembers.push({ accountId: batchMatches[0]!.account.accountId, upstreamModel: member.upstreamModel });
               continue;
             }
             const existingMatches = latestSection.accounts.filter(
@@ -929,6 +939,10 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
                   member.targetNormalizedKeys.includes(normalizeProviderKey(acct.protocol, acct.label))) &&
                 this.accountHasUsableCredential(acct),
             );
+            if (existingMatches.length > 1) { // 已存在多个可用候选时同样存在歧义，禁止任选 [0]
+              ambiguousDep = true;
+              break;
+            }
             if (existingMatches.length === 0) {
               missingDep = true;
               break;
@@ -936,6 +950,15 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
             resolvedMembers.push({ accountId: existingMatches[0]!.accountId, upstreamModel: member.upstreamModel });
           }
 
+          if (ambiguousDep) {
+            recordOutcome(
+              gPlan.entry,
+              "failed",
+              "路由组成员存在多个候选账号歧义，请仅勾选或保留唯一账号后重试",
+              "DEPENDENCY_MISSING",
+            );
+            continue;
+          }
           if (missingDep || resolvedMembers.length === 0) {
             recordOutcome(
               gPlan.entry,
@@ -1057,7 +1080,9 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
         for (const orphanRef of providerRefs) { // 改动原因：分分支 A（清空返回 []）与分支 B（记录 vault_cleanup_failed:provider:<accountId>）（T01b）；影响范围：imports/service.ts
           try {
             await this.ctx.secrets.delete(orphanRef.secretRef);
+            this.failedImportOrphanRefs.delete(orphanRef.secretRef);
           } catch {
+            this.failedImportOrphanRefs.set(orphanRef.secretRef, orphanRef.accountId);
             rollbackWarnings.push(`vault_cleanup_failed:provider:${orphanRef.accountId}`);
           }
         }
@@ -1075,19 +1100,46 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
       for (const ref of skippedProviderRefs) { // 并发判重后留下的本轮独占引用及时回收
         await this.ctx.secrets.delete(ref).catch(() => undefined); // 不影响已落盘的其他条目
       }
-      // 清理前次补偿失败（分支 B）遗留且本次未选中的确定性导入孤立凭据键，确保 secrets.json 与 config.json 1:1 一致
-      const committedSection = providerStore ? providerStore.getHotSection() : { accounts: [], groups: [] };
-      const liveProviderRefs = new Set<string>();
-      for (const acct of committedSection.accounts) {
-        liveProviderRefs.add(acct.secretRef);
-        if (acct.refreshSecretRef) liveProviderRefs.add(acct.refreshSecretRef);
-        for (const pendingRef of acct.pendingRetireSecretRefs ?? []) {
-          liveProviderRefs.add(pendingRef);
+      // 清理前次补偿失败（分支 B）遗留且本次未选中的确定性导入孤立凭据键，确保 secrets.json 与 config.json 1:1 一致：
+      // 所有权边界：仅清理 failedImportOrphanRefs 已登记键或导入专属非轮换键 provider:acct_imp_<hex>:api_key，绝不触碰 providers/rpc 轮换暂存键（:v\d+）；
+      // 加锁约束：providerStore.mutate 已完成并释放 config.writeQueue，此处获取 providerStore.mutex(accountId) 后在锁内重读热快照复核未引用再删，避免与账号编辑轮换并发误删或死锁。
+      const collectLiveProviderRefs = (section: { accounts: readonly StoredUpstreamAccount[] }): Set<string> => {
+        const refs = new Set<string>();
+        for (const acct of section.accounts) {
+          refs.add(acct.secretRef);
+          if (acct.refreshSecretRef) refs.add(acct.refreshSecretRef);
+          for (const pendingRef of acct.pendingRetireSecretRefs ?? []) {
+            refs.add(pendingRef);
+          }
         }
-      }
+        return refs;
+      };
+      const committedSection = providerStore ? providerStore.getHotSection() : { accounts: [], groups: [] };
+      const initialLiveProviderRefs = collectLiveProviderRefs(committedSection);
       for (const ref of this.ctx.secrets.listRefs()) {
-        if (/^provider:acct_imp_[0-9a-f]+:/.test(ref) && !liveProviderRefs.has(ref)) {
+        const trackedAccountId = this.failedImportOrphanRefs.get(ref);
+        const unversionedMatch = /^provider:(acct_imp_[0-9a-f]+):api_key$/.exec(ref);
+        const candidateAccountId = trackedAccountId ?? unversionedMatch?.[1];
+        if (!candidateAccountId) continue;
+        if (initialLiveProviderRefs.has(ref)) {
+          this.failedImportOrphanRefs.delete(ref);
+          continue;
+        }
+        if (providerStore) {
+          await providerStore.mutex.run(candidateAccountId, async () => {
+            const lockedLiveRefs = collectLiveProviderRefs(providerStore.getHotSection());
+            if (!lockedLiveRefs.has(ref)) {
+              await this.ctx.secrets.delete(ref).catch(() => undefined);
+            }
+            if (lockedLiveRefs.has(ref) || this.ctx.secrets.get(ref) === undefined) {
+              this.failedImportOrphanRefs.delete(ref);
+            }
+          });
+        } else {
           await this.ctx.secrets.delete(ref).catch(() => undefined);
+          if (this.ctx.secrets.get(ref) === undefined) {
+            this.failedImportOrphanRefs.delete(ref);
+          }
         }
       }
       for (const plan of insertedProviders) { // 此时 ConfigStore 与热缓存已经更新

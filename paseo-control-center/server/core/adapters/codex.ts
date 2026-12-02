@@ -8,13 +8,16 @@ import type {
   TakeoverDimension,
   TargetInspection,
 } from "../../../shared/types"; // 引入目标契约类型
+import type { PreloadedFileEntry } from "../atomic-fs";
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import { patchCodexConfigToml } from "./toml-patcher"; // 引入节级保注释 TOML 补丁器
 import {
   aggregateTargetStatus,
+  anchorsFromPreloaded,
   buildPreviewFileDiff, // 改动原因：接入结构化有界预览 Diff 与 TOML 保格式脱敏引擎（03 §5.1/§5.2）；业务背景：T02b-1；影响范围：codex.ts
   collectAnchors,
   computeEffectiveFingerprint,
+  preloadManagedFiles,
   resolveTokenFromConfigValue,
   writeManagedTargetFile,
   type ClientAdapter,
@@ -29,15 +32,26 @@ type TomlReadResult =
   | { kind: "ok"; rawText: string; data: Record<string, unknown> }
   | { kind: "parse_error"; rawText: string; message: string };
 
-async function readTomlSafe(filePath: string): Promise<TomlReadResult> { // 只读解析 TOML 文件（零写入）
+async function readTomlSafe(
+  filePath: string,
+  preloadedFiles?: ReadonlyMap<string, PreloadedFileEntry>,
+): Promise<TomlReadResult> { // 只读解析 TOML 文件（优先复用预加载缓存，零写入）
+  const cached = preloadedFiles?.get(filePath);
   let rawText: string; // 原始文本
-  try {
-    rawText = await fs.readFile(filePath, "utf8"); // 读取 UTF-8
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { kind: "missing", rawText: null, data: null }; // 不存在返回 missing
+  if (cached) {
+    if (!cached.existed || cached.bytes === null) {
+      return { kind: "missing", rawText: null, data: null };
     }
-    return { kind: "parse_error", rawText: "", message: (err as Error)?.message ?? String(err) };
+    rawText = cached.bytes.toString("utf8");
+  } else {
+    try {
+      rawText = await fs.readFile(filePath, "utf8"); // 读取 UTF-8
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { kind: "missing", rawText: null, data: null }; // 不存在返回 missing
+      }
+      return { kind: "parse_error", rawText: "", message: (err as Error)?.message ?? String(err) };
+    }
   }
   try {
     const parsed = parseToml(rawText) as Record<string, unknown>; // 全量 TOML 语法解析
@@ -220,7 +234,8 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
 
   async previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult> { // 只读生成保注释 TOML 预览与锚点
     const filePath = this.paths.codexConfigPath(); // config.toml 路径
-    const readRes = await readTomlSafe(filePath); // 只读校验原 TOML
+    const preloaded = ctx.preloadedFiles ?? (await preloadManagedFiles([filePath])); // 单次预加载文件字节与锚点
+    const readRes = await readTomlSafe(filePath, preloaded); // 只读校验原 TOML
     if (readRes.kind === "parse_error") {
       return {
         ok: true,
@@ -230,7 +245,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       };
     }
 
-    const expectedFiles = await collectAnchors([filePath]); // 采集版本锚点
+    const expectedFiles = await anchorsFromPreloaded([filePath], preloaded); // 从预加载派生版本锚点
     const nextText = patchCodexConfigToml(readRes.rawText, {
       includeProviders: dims.includes("providers"),
       includeMcp: dims.includes("mcp"),
@@ -262,7 +277,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
 
   async applyTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<void> { // 应用节级保注释 TOML 补丁并原子写盘
     const filePath = this.paths.codexConfigPath(); // config.toml 路径
-    const readRes = await readTomlSafe(filePath); // 读取现状
+    const readRes = await readTomlSafe(filePath, ctx.preloadedFiles); // 复用事务预加载现状
     if (readRes.kind === "parse_error") {
       throw new Error(`PARSE_ERROR: ${readRes.message}`);
     }

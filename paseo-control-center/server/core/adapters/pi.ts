@@ -10,11 +10,13 @@ import type {
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
+  anchorsFromPreloaded,
   buildCatalogMappingIndex, // 改动原因：接入同源启用目录索引以构建 pcc.models 与校验保留项（T02b-1）；业务背景：Pi 适配器增强；影响范围：pi.ts
   buildPreviewFileDiff, // 改动原因：接入有界结构化预览 Diff 构建器（T02b-1）；业务背景：满足 TC-006.3；影响范围：pi.ts
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
   rewriteMagpieRefWithCatalog, // 改动原因：按启用目录改写或保留 magpie/* 引用并收集告警（T02b-1）；业务背景：Pi 适配器增强；影响范围：pi.ts
@@ -163,7 +165,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     const rewriteValue = (val: unknown): unknown => { // 递归改写字符串或数组中的 magpie/* 引用，绝不截断非 magpie 自定义模型
       if (typeof val === "string") { // 字符串引用处理
         if (isMagpieModelRef(val)) { // 仅对 magpie/* 前缀执行目录校验与改写
-          const rw = rewriteMagpieRefWithCatalog(val, mapping, warnings); // 按目录决定切换或原样保留并记录告警
+          const rw = rewriteMagpieRefWithCatalog(val, mapping, warnings, ctx.redactor); // 按目录决定切换或原样保留并记录脱敏告警
           if (rw.hasUnmigratedMagpie) hasUnmigratedMagpie = true; // 标记仍有未迁移引用
           return rw.value; // 返回改写或保留值
         }
@@ -427,14 +429,18 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
 
   async previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult> { // 只读预览 Pi 选中维度变更（providers 同包含双文件）
     const managedFiles = this.getManagedFiles(dims);
-    const expectedFiles = await collectAnchors(managedFiles);
+    const preloaded = ctx.preloadedFiles ?? (await preloadManagedFiles(managedFiles)); // 单次预加载文件字节与锚点
+    const expectedFiles = await anchorsFromPreloaded(managedFiles, preloaded);
     const diffs: PreviewFileDiff[] = [];
     const warnings: string[] = []; // 改动原因：收集 providers 保留项告警并在允许预览返回时透传（T02b-1）；影响范围：pi.ts
 
     if (dims.includes("providers")) {
       const modelsPath = this.paths.piModelsPath();
       const settingsPath = this.paths.piSettingsPath();
-      const [modelsRes, settingsRes] = await Promise.all([readJsonObjectSafe(modelsPath), readJsonObjectSafe(settingsPath)]);
+      const [modelsRes, settingsRes] = await Promise.all([
+        readJsonObjectSafe(modelsPath, preloaded),
+        readJsonObjectSafe(settingsPath, preloaded),
+      ]);
       if (modelsRes.kind === "parse_error") {
         return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi models.json 语法错误: ${modelsRes.message}` };
       }
@@ -469,7 +475,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
 
     if (dims.includes("mcp")) {
       const mcpPath = this.paths.piMcpPath();
-      const mcpRes = await readJsonObjectSafe(mcpPath);
+      const mcpRes = await readJsonObjectSafe(mcpPath, preloaded);
       if (mcpRes.kind === "parse_error") {
         return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi mcp.json 语法错误: ${mcpRes.message}` };
       }
@@ -487,7 +493,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       );
     }
 
-    const uniqueWarnings = [...new Set(warnings)]; // 去重保留项告警
+    const uniqueWarnings = [...new Set(warnings.map((w) => ctx.redactor.redactString(w)))]; // 去重并脱敏保留项告警
     return {
       ok: true,
       allowed: true,
@@ -505,7 +511,10 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     if (dims.includes("providers")) {
       const modelsPath = this.paths.piModelsPath();
       const settingsPath = this.paths.piSettingsPath();
-      const [modelsRes, settingsRes] = await Promise.all([readJsonObjectSafe(modelsPath), readJsonObjectSafe(settingsPath)]);
+      const [modelsRes, settingsRes] = await Promise.all([
+        readJsonObjectSafe(modelsPath, ctx.preloadedFiles),
+        readJsonObjectSafe(settingsPath, ctx.preloadedFiles),
+      ]);
       if (modelsRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${modelsRes.message}`);
       if (settingsRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${settingsRes.message}`);
 
@@ -528,7 +537,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
 
     if (dims.includes("mcp")) {
       const mcpPath = this.paths.piMcpPath();
-      const mcpRes = await readJsonObjectSafe(mcpPath);
+      const mcpRes = await readJsonObjectSafe(mcpPath, ctx.preloadedFiles);
       if (mcpRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${mcpRes.message}`);
       await writeManagedTargetFile({
         targetId: this.targetId,

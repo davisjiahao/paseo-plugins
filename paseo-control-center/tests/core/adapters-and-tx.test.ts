@@ -862,3 +862,91 @@ test("TC-PCCUX-pcc-011 · L1 planFingerprint 四维独立漂移返 PREVIEW_STALE
     await sandbox.cleanup();
   }
 });
+
+test("CR P1-3/P1-4 · 接管预览告警/错误脱敏去重与快照创建前预加载防漂移 PREVIEW_STALE", async () => {
+  const upstream = await startLocalUpstreamStub();
+  const sandbox = await createTestSandbox({ runId: "cr-p13-p14" });
+  try {
+    const runtime = sandbox.createServer({ initialPort: 3478 });
+    await runtime.readyPromise;
+    const gwSecret = runtime.ctx.secrets.getGatewayToken().token;
+    // 1. 创建一个启用账号，并在 OpenCode 配置中写入含网关明文 Token 的未迁移 magpie/* 引用（且重复两次以验证去重）
+    const acctRes = await sandbox.host.invokeRpc<unknown, { ok: true }>("pcc.providers.upsert_account", {
+      label: "Primary OpenAI",
+      protocol: "openai_chat",
+      baseUrl: `http://127.0.0.1:${upstream.port}/v1`,
+      apiKey: "sk-p13-primary-secret",
+      models: ["gpt-4o"],
+    });
+    assert.equal(acctRes.ok, true);
+
+    await fs.mkdir(path.dirname(sandbox.paths.opencodeConfigPath()), { recursive: true });
+    await fs.writeFile(
+      sandbox.paths.opencodeConfigPath(),
+      JSON.stringify(
+        {
+          model: `magpie/${gwSecret}`,
+          small_model: `magpie/${gwSecret}`,
+          provider: {
+            magpie: {
+              npm: "@ai-sdk/openai-compatible",
+              options: { baseURL: "http://127.0.0.1:3425/v1", apiKey: "magpie-key" },
+              models: {},
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    // P1-3: previewTakeover 返回的 warnings 必须经过 redactor 脱敏且去重
+    const previewWarn = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "opencode",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewWarn.allowed, true);
+    if (!previewWarn.allowed) throw new Error("unexpected");
+    assert.ok(previewWarn.warnings && previewWarn.warnings.length === 1, `重复告警应去重为 1 条: ${JSON.stringify(previewWarn.warnings)}`);
+    assert.equal(JSON.stringify(previewWarn).includes(gwSecret), false, "previewTakeover warnings 不得回显明文网关 Token");
+
+    // P1-4: 锁内预加载后、snapshot_create 落盘前发生外部文件漂移，必须在创建快照目录前拦截并返回 PREVIEW_STALE
+    const previewValid = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "claude",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewValid.allowed, true);
+    if (!previewValid.allowed) throw new Error("unexpected");
+
+    const snapshotsBefore = await listDirEntriesSafe(sandbox.paths.snapshotsDir());
+    const claudeSettingsPath = sandbox.paths.claudeSettingsPath();
+    const unsubDrift = sandbox.faults.addRule({
+      stage: "snapshot_create",
+      onHit: async () => {
+        await fs.mkdir(path.dirname(claudeSettingsPath), { recursive: true });
+        await fs.writeFile(claudeSettingsPath, JSON.stringify({ driftedInSnapshotStage: true }, null, 2), "utf8");
+      },
+    });
+    const staleRes = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-p14-snapshot-drift",
+      targetId: "claude",
+      dimensions: ["providers"],
+      expectedFiles: previewValid.expectedFiles,
+      planFingerprint: previewValid.planFingerprint,
+    });
+    unsubDrift();
+
+    assert.equal(staleRes.status, "rejected", `snapshot_create 前文件漂移必须拒绝: ${JSON.stringify(staleRes)}`);
+    if (staleRes.status !== "rejected") throw new Error("unexpected");
+    assert.equal(staleRes.code, "PREVIEW_STALE");
+    assert.deepEqual(
+      await listDirEntriesSafe(sandbox.paths.snapshotsDir()),
+      snapshotsBefore,
+      "PREVIEW_STALE 必须在 ensureDirSafe 创建快照目录前拦截",
+    );
+  } finally {
+    await upstream.close();
+    await sandbox.cleanup();
+  }
+});

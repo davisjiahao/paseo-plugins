@@ -622,11 +622,63 @@ function parseMagpieGroupMemberSpec( // 改动原因：解析 Magpie 路由组�
   return { providerId, upstreamModel };
 }
 
+function collectMagpieScanSecrets(
+  providersList: readonly unknown[],
+  pluginProvidersDoc: ConfigRecord,
+  loginsDoc: ConfigRecord,
+): string[] { // 聚合本次 Magpie 扫描涉及的全部明文凭据，构建隔离 scanRedactor 防止跨条目凭据泄露到路由组名称/别名/模型中
+  const collected: string[] = [];
+  const pushSecret = (value: unknown) => {
+    const text = str(value);
+    if (text) collected.push(text);
+  };
+  for (const rawProvider of providersList) {
+    const cfg = record(rawProvider);
+    pushSecret(cfg.key);
+    if (Array.isArray(cfg.keys)) {
+      for (const rawKeyEntry of cfg.keys) {
+        pushSecret(record(rawKeyEntry).key);
+      }
+    }
+    for (const headerVal of Object.values(record(cfg.headers))) {
+      pushSecret(headerVal);
+    }
+  }
+  for (const rawPluginProvider of Object.values(pluginProvidersDoc)) {
+    const cfg = record(rawPluginProvider);
+    pushSecret(cfg.key);
+    pushSecret(cfg.apiKey);
+    pushSecret(cfg.token);
+    pushSecret(cfg.access_token);
+    pushSecret(cfg.refresh_token);
+    for (const headerVal of Object.values(record(cfg.headers))) {
+      pushSecret(headerVal);
+    }
+    const opts = record(cfg.options);
+    pushSecret(opts.apiKey);
+    for (const headerVal of Object.values(record(opts.headers))) {
+      pushSecret(headerVal);
+    }
+  }
+  const zcodeLogins = loginsDoc["plugin:zcode"];
+  if (Array.isArray(zcodeLogins)) {
+    for (const rawEntry of zcodeLogins) {
+      const rec = record(rawEntry);
+      pushSecret(rec.apiKey);
+      pushSecret(rec.access_token);
+      pushSecret(rec.token);
+      pushSecret(rec.refresh_token);
+    }
+  }
+  return [...new Set(collected)];
+}
+
 function parseMagpieRoutingGroups( // 改动原因：解析 Magpie providers.json.groups 为 routing_group 候选（T01b）；影响范围：provider-readers.ts
   ctx: ImportReaderContext,
   providersDoc: ConfigRecord,
   candidatesByProviderId: ReadonlyMap<string, readonly ParsedProviderImportCandidate[]>,
   declaredModelsByProvider: ReadonlyMap<string, ReadonlySet<string>>,
+  scanSecrets: readonly string[] = [],
 ): ParsedRoutingGroupImportCandidate[] {
   const rawGroups = providersDoc.groups;
   if (!Array.isArray(rawGroups)) return [];
@@ -634,24 +686,42 @@ function parseMagpieRoutingGroups( // 改动原因：解析 Magpie providers.jso
   return rawGroups.map((rawGroup, index) => {
     const g = record(rawGroup);
     const rawId = str(g.id) ?? str(g.name) ?? `group-${index}`;
-    const groupName = redactCredentialText(str(g.name) ?? rawId, ctx.redactor) || rawId;
-    const modelAlias = redactCredentialText(str(g.modelAlias) ?? `group/${groupName}`, ctx.redactor) || `group/${groupName}`;
+    const rawGroupName = str(g.name) ?? rawId;
+    const groupName = redactCredentialText(rawGroupName, ctx.redactor, scanSecrets) || "****"; // 绝不回退未脱敏 rawId
+    const rawExplicitAlias = str(g.modelAlias);
+    const rawModelAlias = rawExplicitAlias ?? `group/${groupName}`;
+    const modelAlias = redactCredentialText(rawModelAlias, ctx.redactor, scanSecrets) || "group/****";
     const rawMembers = Array.isArray(g.members) ? g.members : [];
+
+    let hasCredentialLeak =
+      containsCredentialValue(rawId, ctx.redactor, scanSecrets) ||
+      containsCredentialValue(rawGroupName, ctx.redactor, scanSecrets) ||
+      (rawExplicitAlias !== undefined && containsCredentialValue(rawExplicitAlias, ctx.redactor, scanSecrets));
 
     const parsedMembers: ParsedRoutingGroupMemberCandidate[] = [];
     let invalidMember = false;
     for (const rawMember of rawMembers) {
+      if (typeof rawMember === "string" && containsCredentialValue(rawMember, ctx.redactor, scanSecrets)) {
+        hasCredentialLeak = true;
+      }
       const spec = parseMagpieGroupMemberSpec(rawMember, declaredModelsByProvider);
       if (!spec) {
         invalidMember = true;
         continue;
       }
+      if (
+        containsCredentialValue(spec.providerId, ctx.redactor, scanSecrets) ||
+        containsCredentialValue(spec.upstreamModel, ctx.redactor, scanSecrets)
+      ) {
+        hasCredentialLeak = true;
+      }
+      const safeUpstreamModel = redactCredentialText(spec.upstreamModel, ctx.redactor, scanSecrets) || "****";
       const matched = (candidatesByProviderId.get(spec.providerId) ?? []).filter(
         (c) => !c.unsupportedReason && !c.needsCredentials,
       );
       parsedMembers.push({
         providerId: spec.providerId,
-        upstreamModel: spec.upstreamModel,
+        upstreamModel: safeUpstreamModel,
         targetDependencyIds: matched.map((c) => c.itemId),
         targetNormalizedKeys: matched.map((c) => c.normalizedKey),
       });
@@ -659,8 +729,9 @@ function parseMagpieRoutingGroups( // 改动原因：解析 Magpie providers.jso
 
     const dependencyIds = [...new Set(parsedMembers.flatMap((m) => m.targetDependencyIds))];
     const sourceDisabled = g.disabled === true;
-    const unsupportedReason =
-      invalidMember || parsedMembers.length === 0
+    const unsupportedReason = hasCredentialLeak
+      ? "路由组名称、别名或成员模型包含凭据，无法安全导入"
+      : invalidMember || parsedMembers.length === 0
         ? "路由组成员列表为空或格式不合法，无法导入"
         : undefined;
     const itemId = `magpie:routing_group:${hash(rawId)}`;
@@ -733,6 +804,12 @@ export const magpieProviderReader: SourceReader = { // 改动原因：升级为�
     ]); // 纳入三文件整源摘要用于 apply 阶段精确拦截 SOURCE_DRIFT
 
     const providersList = Array.isArray(providersDoc.providers) ? providersDoc.providers : [];
+    const scanSecrets = collectMagpieScanSecrets(providersList, pluginProvidersDoc, loginsDoc);
+    const scanRedactor = ctx.redactor.clone();
+    for (const secret of scanSecrets) {
+      scanRedactor.registerSecret(secret);
+    }
+    const scanCtx: ImportReaderContext = { ...ctx, redactor: scanRedactor }; // 使用含本次全部扫描明文凭据的私有 Redactor 拦截跨条目凭据回显
     const candidatesByProviderId = new Map<string, ParsedProviderImportCandidate[]>();
     const declaredModelsByProvider = new Map<string, ReadonlySet<string>>();
     let providersZcode: ConfigRecord | undefined;
@@ -780,9 +857,9 @@ export const magpieProviderReader: SourceReader = { // 改动原因：升级为�
         const endpoints = Object.entries(PROTOCOLS).filter(([field, protocol]) => str(config[field]) && (!scopedProtocol || protocol === scopedProtocol));
         const incompatibleAuth = (mode && mode !== "off" && mode !== "auto" && !scopedProtocol) || config.authType === "oauth" || key.authType === "oauth" || Object.keys(record(config.headers)).length;
         if (!endpoints.length) {
-          return [candidate(ctx, "magpie", JSON.stringify([id, mode, keyId]), selectedLabel, { unsupportedReason: "未找到与凭据匹配的协议端点" })];
+          return [candidate(scanCtx, "magpie", JSON.stringify([id, mode, keyId]), selectedLabel, { unsupportedReason: "未找到与凭据匹配的协议端点" })];
         }
-        return endpoints.map(([field, protocol]) => candidate(ctx, "magpie", JSON.stringify([id, protocol, keyId]), selectedLabel, {
+        return endpoints.map(([field, protocol]) => candidate(scanCtx, "magpie", JSON.stringify([id, protocol, keyId]), selectedLabel, {
           protocol,
           baseUrl: config[field],
           apiKey: key.key,
@@ -800,7 +877,7 @@ export const magpieProviderReader: SourceReader = { // 改动原因：升级为�
       return produced;
     });
 
-    const zcodeCandidates = parseMagpieZcodeCandidates(ctx, loginsDoc, pluginProvidersDoc, providersZcode);
+    const zcodeCandidates = parseMagpieZcodeCandidates(scanCtx, loginsDoc, pluginProvidersDoc, providersZcode);
     if (zcodeCandidates.length > 0) {
       const existingZcode = candidatesByProviderId.get("zcode") ?? [];
       candidatesByProviderId.set("zcode", [...existingZcode, ...zcodeCandidates]);
@@ -811,7 +888,7 @@ export const magpieProviderReader: SourceReader = { // 改动原因：升级为�
       declaredModelsByProvider.set("zcode", zcodeModels);
     }
 
-    const groupCandidates = parseMagpieRoutingGroups(ctx, providersDoc, candidatesByProviderId, declaredModelsByProvider);
+    const groupCandidates = parseMagpieRoutingGroups(scanCtx, providersDoc, candidatesByProviderId, declaredModelsByProvider, scanSecrets);
     const allCandidates: ImportCandidate[] = [...staticCandidates, ...zcodeCandidates, ...groupCandidates];
 
     return {

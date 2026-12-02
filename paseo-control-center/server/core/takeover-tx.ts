@@ -13,8 +13,14 @@ import {
   type TxKind,
   type TxState,
 } from "../../shared/types"; // 引入事务日志与快照领域类型
-import { type AtomicFsOptions, readFileAnchor, sha256Buffer, writeFileAtomic } from "./atomic-fs"; // 改动原因：引入 sha256Buffer 计算计划指纹摘要；影响范围：takeover-tx.ts
-import type { ClientAdapter, ProvidersCatalogSnapshot, TakeoverWriteContext } from "./adapters/types"; // 改动原因：引入只读 PCC 目录快照类型；影响范围：takeover-tx.ts
+import { type AtomicFsOptions, sha256Buffer, writeFileAtomic } from "./atomic-fs"; // 改动原因：引入 sha256Buffer 计算计划指纹摘要；影响范围：takeover-tx.ts
+import {
+  anchorsFromPreloaded,
+  type ClientAdapter,
+  preloadManagedFiles,
+  type ProvidersCatalogSnapshot,
+  type TakeoverWriteContext,
+} from "./adapters/types"; // 改动原因：引入只读 PCC 目录快照与单次预加载辅助函数；影响范围：takeover-tx.ts
 import type { Clock } from "./clock"; // 引入可注入时钟
 import { type FileWriteLockRegistry, sharedFileWriteLockRegistry } from "./file-write-lock"; // 改动原因：接入跨模块物理文件写锁注册表；影响范围：takeover-tx.ts
 import type { PathResolver } from "./paths"; // 引入可注入路径解析器
@@ -413,7 +419,15 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
 
     const ctx = this.buildWriteContext(activePort); // 组装只读预览上下文（单次冻结）
     const preview = await adapter.previewTakeover(dimensions, ctx); // 委托适配器只读生成锚点与脱敏 Diff
-    if (!preview.allowed) return preview; // 拒绝分支直接透传
+    if (!preview.allowed) {
+      return {
+        ...preview,
+        message: this.redactor.redactString(preview.message),
+      };
+    }
+    const safeWarnings = preview.warnings?.length
+      ? [...new Set(preview.warnings.map((w) => this.redactor.redactString(w)))]
+      : undefined;
     const planFingerprint = this.computePlanFingerprint({ // 改动原因：为允许的预览结果附加完整计划指纹，覆盖目录与网关四维状态；影响范围：takeover-tx.ts
       targetId,
       dimensions,
@@ -422,6 +436,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     });
     return {
       ...preview,
+      ...(safeWarnings ? { warnings: safeWarnings } : {}),
       planFingerprint,
     };
   }
@@ -454,22 +469,26 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
         };
       }
 
-      const activePort = this.getActivePort(); // 锁内复核网关就绪
-      if (activePort === null) {
-        return {
-          status: "rejected",
-          opId,
-          code: "GATEWAY_NOT_READY",
-          message: "本地控制中心网关未就绪，拒绝写入目标配置",
-        };
-      }
-
       const managedFiles = adapter.getManagedFiles(dimensions); // 获取本次选中维度涉及的文件集合
-      return await this.fileWriteLocks.withLocks(managedFiles, async () => { // 改动原因：在跨模块物理文件写锁内冻结唯一 ctx 并完成防漂移校验、快照与落盘，消除跨模块并发竞态；影响范围：takeover-tx.ts
-        const ctx = this.buildWriteContext(activePort, opId); // 在物理写锁内构建唯一冻结上下文
+      return await this.fileWriteLocks.withLocks(managedFiles, async () => { // 改动原因：在跨模块物理文件写锁内冻结唯一端口与 ctx 并完成防漂移校验、快照与落盘，消除跨模块并发竞态；影响范围：takeover-tx.ts
+        const activePort = this.getActivePort(); // 锁内读取唯一端口快照，防止等锁期间端口切换导致指纹/写盘错配
+        if (activePort === null) {
+          return {
+            status: "rejected",
+            opId,
+            code: "GATEWAY_NOT_READY",
+            message: "本地控制中心网关未就绪，拒绝写入目标配置",
+          };
+        }
+
+        const preloadedFiles = await preloadManagedFiles(managedFiles); // 锁内单次读取并冻结字节/权限/锚点供校验、预览、快照与写盘共用
+        const ctx: TakeoverWriteContext = {
+          ...this.buildWriteContext(activePort, opId),
+          preloadedFiles,
+        }; // 在物理写锁内构建唯一冻结上下文
 
         // 锁内重算全部涉及文件的实时锚点，与 expectedFiles 逐一比对防预览漂移（PREVIEW_STALE）
-        const liveAnchors = await Promise.all(managedFiles.map((filePath) => readFileAnchor(filePath))); // 只读计算实时锚点
+        const liveAnchors = await anchorsFromPreloaded(managedFiles, preloadedFiles); // 从预加载快照零二次读盘派生实时锚点
         if (!anchorsEqual(liveAnchors, expectedFiles)) { // 任一文件字节变化、新建或删除均立即拒绝
           return {
             status: "rejected",
@@ -497,18 +516,18 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
           }
         }
 
-        // 写盘前先由适配器预览校验语法是否损坏（PARSE_ERROR 零写入，复用同一冻结 ctx）
+        // 写盘前先由适配器预览校验语法是否损坏（PARSE_ERROR 零写入，复用同一冻结 ctx 与预加载缓存）
         const preflight = await adapter.previewTakeover(dimensions, ctx); // 只读校验文件语法
         if (!preflight.allowed) { // 语法损坏或其他前置拒绝直接返回
           return {
             status: "rejected",
             opId,
             code: preflight.code,
-            message: preflight.message,
+            message: this.redactor.redactString(preflight.message),
           };
         }
 
-        // 步骤 2：拍摄不可变 Takeover Snapshot（失败返回 SNAPSHOT_FAILED，零目标写）
+        // 步骤 2：拍摄不可变 Takeover Snapshot（失败返回 SNAPSHOT_FAILED，若磁盘在快照点前漂移返回 PREVIEW_STALE，零目标写）
         let preOpSnapshot: SnapshotManifest;
         try {
           preOpSnapshot = await this.snapshots.create(targetId, managedFiles, {
@@ -516,8 +535,17 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
             kind: "takeover",
             dimensions,
             port: activePort,
+            preloadedFiles,
           });
         } catch (err) {
+          if ((err as Error & { code?: string })?.code === "PREVIEW_STALE") {
+            return {
+              status: "rejected",
+              opId,
+              code: "PREVIEW_STALE",
+              message: "目标配置文件在快照拍摄前已发生变化，请重新预览确认",
+            };
+          }
           const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
           return { status: "rejected", opId, code: "SNAPSHOT_FAILED", message: `拍摄接管前像快照失败: ${msg}` };
         }
@@ -635,6 +663,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
       return { status: "rejected", opId, code: "SNAPSHOT_CORRUPT", message: preCheck.message };
     }
     const targetId = preCheck.manifest.targetId; // 从合法快照取得所属目标
+    const preCheckFiles = preCheck.manifest.files.map((item) => item.originalPath); // 提取物理锁覆盖路径集合
 
     if (this.lockedTargets.has(targetId)) { // 目标正在被并发操作占用
       return {
@@ -650,139 +679,141 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     try {
       await this.fsOptions.faults?.check({ stage: "lock_entered", opId, targetId }); // 并发同步观测点
 
-      // 锁内全量复核源快照完整性（防锁等待期间快照被篡改）
-      const verified = await this.snapshots.verifyIntegrity(snapshotId);
-      if (!verified.ok) {
-        return { status: "rejected", opId, code: "SNAPSHOT_CORRUPT", message: verified.message };
-      }
-      const sourceManifest = verified.manifest; // 获取受信任源快照清单
+      return await this.fileWriteLocks.withLocks(preCheckFiles, async () => { // 跨模块物理文件写锁串行化还原与 Hooks 编辑
+        // 锁内全量复核源快照完整性（防锁等待期间快照被篡改）
+        const verified = await this.snapshots.verifyIntegrity(snapshotId);
+        if (!verified.ok) {
+          return { status: "rejected", opId, code: "SNAPSHOT_CORRUPT", message: verified.message };
+        }
+        const sourceManifest = verified.manifest; // 获取受信任源快照清单
 
-      // 步骤 2：幂等检查（磁盘已与源快照 100% 字节与存在性一致则零写盘直接返回 idempotent）
-      if (await this.snapshots.matchesCurrentDisk(sourceManifest)) {
-        return {
-          status: "idempotent",
-          opId,
-          sourceSnapshotId: sourceManifest.snapshotId,
-        };
-      }
-
-      // 步骤 3：拍摄独立还原前像 preRestoreImageId（失败返回 PRE_IMAGE_FAILED，零目标写）
-      const targetFiles = sourceManifest.files.map((item) => item.originalPath); // 提取源快照覆盖的全部目标路径
-      let preRestoreImage: SnapshotManifest;
-      try {
-        preRestoreImage = await this.snapshots.create(targetId, targetFiles, {
-          opId,
-          kind: "restore_pre_image",
-          port: this.getActivePort() ?? sourceManifest.port,
-        });
-      } catch (err) {
-        const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
-        return { status: "rejected", opId, code: "PRE_IMAGE_FAILED", message: `拍摄还原前像快照失败: ${msg}` };
-      }
-
-      // 全局锁写初始 journal（in_progress，双路径均落盘）
-      const initEntry: TxJournalEntry = {
-        opId,
-        kind: "restore",
-        targetId,
-        state: "in_progress",
-        sourceSnapshotId: sourceManifest.snapshotId,
-        sourceSnapshotPath: sourceManifest.snapshotPath,
-        preOpSnapshotId: preRestoreImage.snapshotId,
-        preOpSnapshotPath: preRestoreImage.snapshotPath,
-        createdAt: this.clock.isoNow(),
-        updatedAt: this.clock.isoNow(),
-      };
-      try {
-        await this.persistJournalEntry(initEntry, "journal_init", 1); // 写初始 journal
-      } catch (err) {
-        const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
-        return { status: "rejected", opId, code: "JOURNAL_INIT_FAILED", message: `初始化还原事务日志失败: ${msg}` };
-      }
-
-      // 步骤 4：按 sourceSnapshotId 逐文件原子恢复
-      let restoreError: string | null = null;
-      try {
-        await this.snapshots.restoreFiles(sourceManifest.snapshotId, { opId, isRollback: false }); // 执行源快照恢复
-      } catch (err) {
-        restoreError = this.redactor.redactString((err as Error)?.message ?? String(err)); // 捕获中途故障
-      }
-
-      // 正常还原完成：写终态 committed（失败重试 1 次）
-      if (restoreError === null) {
-        const persisted = await this.persistTerminalStateWithRetry(initEntry, "committed");
-        if (persisted.ok) {
+        // 步骤 2：幂等检查（磁盘已与源快照 100% 字节与存在性一致则零写盘直接返回 idempotent）
+        if (await this.snapshots.matchesCurrentDisk(sourceManifest)) {
           return {
-            status: "restored",
+            status: "idempotent",
             opId,
             sourceSnapshotId: sourceManifest.snapshotId,
-            preRestoreImageId: preRestoreImage.snapshotId,
           };
         }
-        return {
-          status: "unknown_journal_persist_failed",
+
+        // 步骤 3：拍摄独立还原前像 preRestoreImageId（失败返回 PRE_IMAGE_FAILED，零目标写）
+        const targetFiles = sourceManifest.files.map((item) => item.originalPath); // 提取源快照覆盖的全部目标路径
+        let preRestoreImage: SnapshotManifest;
+        try {
+          preRestoreImage = await this.snapshots.create(targetId, targetFiles, {
+            opId,
+            kind: "restore_pre_image",
+            port: this.getActivePort() ?? sourceManifest.port,
+          });
+        } catch (err) {
+          const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
+          return { status: "rejected", opId, code: "PRE_IMAGE_FAILED", message: `拍摄还原前像快照失败: ${msg}` };
+        }
+
+        // 全局锁写初始 journal（in_progress，双路径均落盘）
+        const initEntry: TxJournalEntry = {
           opId,
-          attemptedFinalState: "committed",
+          kind: "restore",
+          targetId,
+          state: "in_progress",
           sourceSnapshotId: sourceManifest.snapshotId,
           sourceSnapshotPath: sourceManifest.snapshotPath,
-          preRestoreImageId: preRestoreImage.snapshotId,
-          preRestoreImagePath: preRestoreImage.snapshotPath,
-          error: persisted.error,
+          preOpSnapshotId: preRestoreImage.snapshotId,
+          preOpSnapshotPath: preRestoreImage.snapshotPath,
+          createdAt: this.clock.isoNow(),
+          updatedAt: this.clock.isoNow(),
         };
-      }
+        try {
+          await this.persistJournalEntry(initEntry, "journal_init", 1); // 写初始 journal
+        } catch (err) {
+          const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
+          return { status: "rejected", opId, code: "JOURNAL_INIT_FAILED", message: `初始化还原事务日志失败: ${msg}` };
+        }
 
-      // 还原中途失败：反向回滚至本次还原开始前的独立前像 preRestoreImageId
-      try {
-        await this.snapshots.restoreFiles(preRestoreImage.snapshotId, { opId, isRollback: true }); // 回滚至还原前像
-      } catch (rollbackErr) {
-        const combinedErr = this.redactor.redactString(
-          `还原失败(${restoreError})且回滚至还原前像失败(${(rollbackErr as Error)?.message ?? String(rollbackErr)})`,
-        ); // 汇总双失败消息
-        const persisted = await this.persistTerminalStateWithRetry(initEntry, "rollback_failed", combinedErr);
-        if (persisted.ok) {
+        // 步骤 4：按 sourceSnapshotId 逐文件原子恢复
+        let restoreError: string | null = null;
+        try {
+          await this.snapshots.restoreFiles(sourceManifest.snapshotId, { opId, isRollback: false }); // 执行源快照恢复
+        } catch (err) {
+          restoreError = this.redactor.redactString((err as Error)?.message ?? String(err)); // 捕获中途故障
+        }
+
+        // 正常还原完成：写终态 committed（失败重试 1 次）
+        if (restoreError === null) {
+          const persisted = await this.persistTerminalStateWithRetry(initEntry, "committed");
+          if (persisted.ok) {
+            return {
+              status: "restored",
+              opId,
+              sourceSnapshotId: sourceManifest.snapshotId,
+              preRestoreImageId: preRestoreImage.snapshotId,
+            };
+          }
           return {
-            status: "rollback_failed",
+            status: "unknown_journal_persist_failed",
             opId,
+            attemptedFinalState: "committed",
             sourceSnapshotId: sourceManifest.snapshotId,
             sourceSnapshotPath: sourceManifest.snapshotPath,
             preRestoreImageId: preRestoreImage.snapshotId,
             preRestoreImagePath: preRestoreImage.snapshotPath,
-            error: combinedErr,
+            error: persisted.error,
+          };
+        }
+
+        // 还原中途失败：反向回滚至本次还原开始前的独立前像 preRestoreImageId
+        try {
+          await this.snapshots.restoreFiles(preRestoreImage.snapshotId, { opId, isRollback: true }); // 回滚至还原前像
+        } catch (rollbackErr) {
+          const combinedErr = this.redactor.redactString(
+            `还原失败(${restoreError})且回滚至还原前像失败(${(rollbackErr as Error)?.message ?? String(rollbackErr)})`,
+          ); // 汇总双失败消息
+          const persisted = await this.persistTerminalStateWithRetry(initEntry, "rollback_failed", combinedErr);
+          if (persisted.ok) {
+            return {
+              status: "rollback_failed",
+              opId,
+              sourceSnapshotId: sourceManifest.snapshotId,
+              sourceSnapshotPath: sourceManifest.snapshotPath,
+              preRestoreImageId: preRestoreImage.snapshotId,
+              preRestoreImagePath: preRestoreImage.snapshotPath,
+              error: combinedErr,
+            };
+          }
+          return {
+            status: "unknown_journal_persist_failed",
+            opId,
+            attemptedFinalState: "rollback_failed",
+            sourceSnapshotId: sourceManifest.snapshotId,
+            sourceSnapshotPath: sourceManifest.snapshotPath,
+            preRestoreImageId: preRestoreImage.snapshotId,
+            preRestoreImagePath: preRestoreImage.snapshotPath,
+            error: `${combinedErr}; journal=${persisted.error}`,
+          };
+        }
+
+        // 成功回滚至还原前像：写终态 rolled_back（失败重试 1 次）
+        const persisted = await this.persistTerminalStateWithRetry(initEntry, "rolled_back", restoreError);
+        if (persisted.ok) {
+          return {
+            status: "rolled_back_to_pre_restore",
+            opId,
+            sourceSnapshotId: sourceManifest.snapshotId,
+            preRestoreImageId: preRestoreImage.snapshotId,
+            error: restoreError,
           };
         }
         return {
           status: "unknown_journal_persist_failed",
           opId,
-          attemptedFinalState: "rollback_failed",
+          attemptedFinalState: "rolled_back",
           sourceSnapshotId: sourceManifest.snapshotId,
           sourceSnapshotPath: sourceManifest.snapshotPath,
           preRestoreImageId: preRestoreImage.snapshotId,
           preRestoreImagePath: preRestoreImage.snapshotPath,
-          error: `${combinedErr}; journal=${persisted.error}`,
+          error: `${restoreError}; journal=${persisted.error}`,
         };
-      }
-
-      // 成功回滚至还原前像：写终态 rolled_back（失败重试 1 次）
-      const persisted = await this.persistTerminalStateWithRetry(initEntry, "rolled_back", restoreError);
-      if (persisted.ok) {
-        return {
-          status: "rolled_back_to_pre_restore",
-          opId,
-          sourceSnapshotId: sourceManifest.snapshotId,
-          preRestoreImageId: preRestoreImage.snapshotId,
-          error: restoreError,
-        };
-      }
-      return {
-        status: "unknown_journal_persist_failed",
-        opId,
-        attemptedFinalState: "rolled_back",
-        sourceSnapshotId: sourceManifest.snapshotId,
-        sourceSnapshotPath: sourceManifest.snapshotPath,
-        preRestoreImageId: preRestoreImage.snapshotId,
-        preRestoreImagePath: preRestoreImage.snapshotPath,
-        error: `${restoreError}; journal=${persisted.error}`,
-      };
+      });
     } finally {
       this.activeOps.delete(opId); // 释放活跃 opId
       this.lockedTargets.delete(targetId); // 释放目标互斥锁

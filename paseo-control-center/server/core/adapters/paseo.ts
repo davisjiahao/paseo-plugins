@@ -10,10 +10,12 @@ import type {
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
+  anchorsFromPreloaded,
   buildPreviewFileDiff, // 改动原因：接入结构化有界预览 Diff 引擎（03 §5.1）；业务背景：T02b-1；影响范围：paseo.ts
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  preloadManagedFiles,
   readJsonObjectSafe,
   writeManagedTargetFile,
   type ClientAdapter,
@@ -185,12 +187,13 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
     }
 
     const filePath = this.paths.paseoConfigPath();
-    const readRes = await readJsonObjectSafe(filePath);
+    const preloaded = ctx.preloadedFiles ?? (await preloadManagedFiles([filePath])); // 单次预加载文件字节与锚点
+    const readRes = await readJsonObjectSafe(filePath, preloaded);
     if (readRes.kind === "parse_error") {
       return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Paseo config.json 语法错误: ${readRes.message}` };
     }
 
-    const expectedFiles = await collectAnchors([filePath]);
+    const expectedFiles = await anchorsFromPreloaded([filePath], preloaded);
     const nextText = `${JSON.stringify(this.buildNextConfig(readRes.data), null, 2)}\n`;
     return {
       ok: true,
@@ -215,7 +218,7 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
   async applyTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<void> {
     if (dims.includes("mcp")) throw new Error("DIMENSION_NOT_APPLICABLE: Paseo 不适用 mcp 维度");
     const filePath = this.paths.paseoConfigPath();
-    const readRes = await readJsonObjectSafe(filePath);
+    const readRes = await readJsonObjectSafe(filePath, ctx.preloadedFiles);
     if (readRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${readRes.message}`);
     const nextText = `${JSON.stringify(this.buildNextConfig(readRes.data), null, 2)}\n`;
     await writeManagedTargetFile({ targetId: this.targetId, filePath, fileIndex: 0, content: nextText, ctx });
