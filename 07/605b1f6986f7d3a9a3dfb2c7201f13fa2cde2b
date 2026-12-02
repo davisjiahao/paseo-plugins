@@ -1,0 +1,19 @@
+paseo-control-center/tests/core/adapters-and-tx.test.ts
+  s_2fad9b0f48696b::t_72e7e341a9e63b 1-864
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "07605b1f6986f7d3a9a3dfb2c7201f13fa2cde2b",
+  "prompts": {},
+  "sessions": {
+    "s_2fad9b0f48696b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "586cc7ac-900f-455d-b254-7bc40af17c8e",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
