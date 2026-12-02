@@ -1,4 +1,4 @@
-import type { ManagedTargetId, TakeoverDimension, TargetInspection } from "../../../shared/types"; // 引入 T0 冻结的受管目标与探测类型
+import type { ManagedTargetId, PreviewFileDiff, TakeoverDimension, TargetInspection } from "../../../shared/types"; // 改动原因：引入 PreviewFileDiff 供 Hooks 保存前预览返回结构化差异（T02b-2）；影响范围：server/modules/hooks/types.ts
 
 // 改动原因：定义 M4 Hooks 与 Magpie 退场模块内部及导出共享契约类型（CONTRACT-PCC-pcc-009）；业务背景：解耦分类器、CLI 混存读写、Paseo 生命周期探针与退场自检；影响范围：server/modules/hooks/
 
@@ -25,9 +25,19 @@ export interface CliHookGroupView { // 单组 CLI Hooks 展示与编辑视图（
   entries: Array<Record<string, unknown>>; // 深拷贝脱敏后的钩子条目列表
 }
 
+export type CliHookPreviewResult = // 改动原因：定义 Hooks 保存前结构化 Diff 预览返回契约（T02b-2 / CONTRACT-006）；影响范围：server/modules/hooks/
+  | {
+      ok: true;
+      allowed: true;
+      file: PreviewFileDiff;
+      expectedFileSha256: string;
+      previewDigest: string;
+    }
+  | { ok: false; code: string; message: string };
+
 export type CliHookUpdateResult =
   | { ok: true; snapshotId: string } // 更新成功并返回写前 Takeover Snapshot ID
-  | { ok: false; code: string; message: string }; // 拒绝或失败（含 PROTECTED_HOOK_LOCKED / PARSE_ERROR / HOOK_GROUP_NOT_FOUND）
+  | { ok: false; code: string; message: string }; // 拒绝或失败（含 PROTECTED_HOOK_LOCKED / PARSE_ERROR / HOOK_GROUP_NOT_FOUND / PREVIEW_STALE / PREVIEW_PAYLOAD_MISMATCH）
 
 export type SupportedPaseoHookEvent = "agent.create.after" | "agent.turn.after" | "workspace.create.after"; // M4 支持的 Paseo 生命周期事件联合
 

@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin"; // 引入 defineRpc 注册兼容�
 import { z } from "zod"; // 引入 Zod 校验别名 RPC 入参与出参
 import {
   hooksListRpc,
+  hooksPreviewCliGroupRpc, // 改动原因：引入 Hooks 保存前结构化 Diff 预览 RPC 契约（T02b-2）；影响范围：server/modules/hooks/rpc.ts
   hooksTogglePaseoRuleRpc,
   hooksUpdateCliGroupRpc,
   retirementSelfCheckRpc,
@@ -21,6 +22,8 @@ const hooksSaveCliAliasRpc = defineRpc({ // 兼容别名：pcc.hooks.save_cli（
     targetId: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
     action: z.enum(["update", "delete"]).optional(),
     entries: z.array(z.record(z.string(), z.unknown())).default([]),
+    expectedFileSha256: z.string().min(1).optional(), // 改动原因：兼容别名同步支持预览文件哈希锚点防漂移（T02b-2）；影响范围：server/modules/hooks/rpc.ts
+    expectedPreviewDigest: z.string().min(1).optional(), // 改动原因：兼容别名同步支持预览载荷摘要防篡改（T02b-2）；影响范围：server/modules/hooks/rpc.ts
   }),
   output: z.discriminatedUnion("ok", [
     z.object({ ok: z.literal(true), snapshotId: z.string() }),
@@ -67,12 +70,25 @@ export function registerHooksRpcHandlers(deps: HooksRpcDeps): void { // 向 Pase
     };
   });
 
+  // 1b. pcc.hooks.preview_cli_group：保存前只读结构化 Diff 预览并生成防漂移/防篡改摘要锚点（严格零写盘）
+  ctx.server.handle(hooksPreviewCliGroupRpc, async (input) => {
+    return cliHooks.previewCliGroup({
+      groupId: input.groupId,
+      targetId: input.targetId,
+      entries: input.entries,
+      action: input.action,
+    });
+  });
+
   // 2. pcc.hooks.update_cli_group：受控更新用户组（herdr/external-unknown 硬拒绝，混存写前快照与结构保真）
   ctx.server.handle(hooksUpdateCliGroupRpc, async (input) => {
     return cliHooks.updateCliGroup({
       groupId: input.groupId,
       targetId: input.targetId,
       entries: input.entries,
+      action: input.action, // 改动原因：透传显式 action（T02b-2）；影响范围：server/modules/hooks/rpc.ts
+      expectedFileSha256: input.expectedFileSha256, // 改动原因：透传可选文件 SHA-256 锚点（T02b-2）；影响范围：server/modules/hooks/rpc.ts
+      expectedPreviewDigest: input.expectedPreviewDigest, // 改动原因：透传可选预览载荷摘要（T02b-2）；影响范围：server/modules/hooks/rpc.ts
     });
   });
 
@@ -83,6 +99,8 @@ export function registerHooksRpcHandlers(deps: HooksRpcDeps): void { // 向 Pase
       targetId: input.targetId,
       entries: input.entries,
       action: input.action,
+      expectedFileSha256: input.expectedFileSha256, // 改动原因：兼容别名同步透传文件 SHA-256 锚点（T02b-2）；影响范围：server/modules/hooks/rpc.ts
+      expectedPreviewDigest: input.expectedPreviewDigest, // 改动原因：兼容别名同步透传预览载荷摘要（T02b-2）；影响范围：server/modules/hooks/rpc.ts
     });
   });
 

@@ -25,7 +25,7 @@ import type { AtomicFsOptions } from "./server/core/atomic-fs"; // 引入沙箱�
 import { type Clock, SystemClock } from "./server/core/clock"; // 引入可注入时钟
 import { FileConfigStore } from "./server/core/config-store"; // 引入热缓存配置存储
 import { type FaultInjector, NoopFaultInjector } from "./server/core/faults"; // 引入故障注入接缝
-import { sharedFileWriteLockRegistry } from "./server/core/file-write-lock"; // 改动原因：引入跨模块共享物理文件写锁注册表；影响范围：index.server.ts
+import { type FileWriteLockRegistry, sharedFileWriteLockRegistry } from "./server/core/file-write-lock"; // 改动原因：引入跨模块共享物理文件写锁注册表与类型（T02b-2）；影响范围：index.server.ts
 import { LocalHttpServer } from "./server/core/http-server"; // 引入单端口回环数据面 HTTP 服务
 import { DisposableRegistry } from "./server/core/lifecycle"; // 引入统一生命周期资源注册表
 import type { ModuleContext, PccEventKind, ServerModuleRegistrar } from "./server/core/module-context"; // 引入模块上下文与注册器类型
@@ -52,6 +52,7 @@ export interface ControlCenterServerOverrides extends AtomicFsOptions { // 测�
   bindHost?: string; // 仅用于负面测试验证非回环绑定拒绝（默认 127.0.0.1）
   autoStartHttp?: boolean; // 是否在启动阶段自动监听本地 HTTP 数据面（默认 true）
   hasGatewayTokenEnv?: (expectedGatewayToken?: string) => boolean; // 自定义检测网关 Token 环境变量是否与当前 Vault 一致（修复 S04）
+  fileWriteLocks?: FileWriteLockRegistry; // 改动原因：支持测试或宿主显式注入共享物理文件写锁注册表（T02b-2）；影响范围：index.server.ts
   modules?: readonly ServerModuleRegistrar[]; // 可选覆盖挂载模块列表
 }
 
@@ -191,6 +192,8 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     return { groups, accounts }; // 返回冻结目录视图
   };
 
+  const fileWriteLocks = overrides.fileWriteLocks ?? sharedFileWriteLockRegistry; // 改动原因：统一由服务端入口向 TakeoverTx 与 Hooks 注入同一物理文件写锁注册表（T02b-2）；影响范围：index.server.ts
+
   const tx = new TakeoverTransactionManager({ // 初始化接管与双前像还原事务管理器
     paths,
     clock,
@@ -198,7 +201,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     secrets,
     snapshots,
     adapters,
-    fileWriteLocks: sharedFileWriteLockRegistry, // 改动原因：注入跨模块物理文件写锁注册表；影响范围：index.server.ts
+    fileWriteLocks, // 改动原因：注入跨模块物理文件写锁注册表；影响范围：index.server.ts
     getProvidersCatalog, // 改动原因：注入只读启用 PCC 目录供计划指纹与适配器同源校验；影响范围：index.server.ts
     getActivePort: () => httpServer.getActivePort(), // 实时查询本地数据面是否就绪
     hasGatewayTokenEnv:
@@ -228,6 +231,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     httpRouter: httpServer,
     adapters,
     tx,
+    fileWriteLocks, // 改动原因：向 Hooks 等服务端模块注入同一共享物理文件写锁注册表（T02b-2）；影响范围：index.server.ts
     fsOptions,
     getRuntimeStatus: getStatus,
     emitEvent,

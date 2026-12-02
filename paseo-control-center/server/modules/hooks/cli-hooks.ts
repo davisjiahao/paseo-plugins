@@ -2,12 +2,20 @@ import crypto from "node:crypto"; // 引入随机后缀构造 hook_edit 快照 o
 import fs from "node:fs/promises"; // 引入只读读取与权限查询 API
 import path from "node:path"; // 引入路径拼接工具
 import { parse as parseToml } from "smol-toml"; // 引入 smol-toml 只读检测 Codex [hooks.state]
-import { writeFileAtomic } from "../../core/atomic-fs"; // 引入带沙箱根守卫的原子写工具
+import { buildPreviewFileDiff } from "../../core/adapters/types"; // 改动原因：复用统一结构化有界 Diff 构建器生成 Hooks 预览差异（T02b-2）；影响范围：cli-hooks.ts
+import { readFileAnchor, sha256Buffer, writeFileAtomic } from "../../core/atomic-fs"; // 改动原因：引入 readFileAnchor/sha256Buffer 校验文件版本防漂移（T02b-2）；影响范围：cli-hooks.ts
+import { type FileWriteLockRegistry, sharedFileWriteLockRegistry } from "../../core/file-write-lock"; // 改动原因：引入跨模块共享物理文件写锁注册表与 TakeoverTx 互斥（T02b-2）；影响范围：cli-hooks.ts
 import type { ModuleContext } from "../../core/module-context"; // 引入 T0 模块上下文
 import { HookOwnershipClassifier } from "./classifier"; // 引入 5 类归属分类器
-import type { CliHookGroupView, CliHookTargetId, CliHookUpdateResult, HookClassificationResult } from "./types"; // 引入 CLI Hooks 契约类型
+import type {
+  CliHookGroupView,
+  CliHookPreviewResult, // 改动原因：引入 Hooks 预览结果契约类型（T02b-2）；影响范围：cli-hooks.ts
+  CliHookTargetId,
+  CliHookUpdateResult,
+  HookClassificationResult,
+} from "./types"; // 引入 CLI Hooks 契约类型
 
-// 改动原因：实现 5 CLI 本地 Hooks 只读扫描、UI/RPC 双层硬锁（PROTECTED_HOOK_LOCKED）、混存 JSON 写前 Takeover Snapshot 与 100% 结构保真编辑；业务背景：闭合 DEC-PCC-pcc-008 / RISK-002 / TC-PCC-pcc-023；影响范围：server/modules/hooks/
+// 改动原因：实现 5 CLI 本地 Hooks 只读扫描、保存前结构化 Diff 预览、expectedPreviewDigest 防漂移校验、跨 TakeoverTx 共享物理写锁、UI/RPC 双层硬锁（PROTECTED_HOOK_LOCKED）、混存 JSON 写前 Takeover Snapshot 与 100% 结构保真编辑；业务背景：闭合 DEC-PCC-pcc-008 / RISK-002 / TC-PCC-pcc-023 / CONTRACT-006（T02b-2）；影响范围：server/modules/hooks/
 
 const CODEX_HOOKS_STATE_NOTICE =
   "检测到 Codex config.toml [hooks.state]：修改用户组时将原样保留 [hooks.state] 不篡改，请在 Codex CLI 中确认钩子信任状态"; // UNK-PCC-002 固定提示文案
@@ -18,6 +26,8 @@ interface JsonFileRead { // 只读 JSON 文件解析结果
   kind: "missing" | "ok" | "parse_error"; // 文件存在性与合法态
   data: Record<string, unknown> | null; // 合法顶层对象
   mode: number | null; // 原文件权限位（存在时保留）
+  rawText: string | null; // 改动原因：保留磁盘原文本供 buildPreviewFileDiff 对比差异（T02b-2）；影响范围：cli-hooks.ts
+  fileSha256: string | null; // 改动原因：记录磁盘原始字节 SHA-256 供预览锚点与防漂移校验（T02b-2）；影响范围：cli-hooks.ts
   error?: string; // 语法错误摘要
 }
 
@@ -25,20 +35,57 @@ function isPlainObject(value: unknown): value is Record<string, unknown> { // �
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-async function readJsonFileReadOnly(filePath: string): Promise<JsonFileRead> { // 严格只读读取 JSON 对象与文件权限
+async function readJsonFileReadOnly(filePath: string): Promise<JsonFileRead> { // 严格只读读取 JSON 对象、原始字节哈希与文件权限
   try {
-    const [raw, stat] = await Promise.all([fs.readFile(filePath, "utf8"), fs.stat(filePath)]); // 并发读取文本与权限
-    const parsed = JSON.parse(raw) as unknown; // 解析 JSON
+    const [rawBuf, stat] = await Promise.all([fs.readFile(filePath), fs.stat(filePath)]); // 并发读取原始字节与权限
+    const rawText = rawBuf.toString("utf8"); // 解码为 UTF-8 文本供 Diff 对比
+    const fileSha256 = sha256Buffer(rawBuf); // 计算精确字节 SHA-256 锚点
+    const parsed = JSON.parse(rawText) as unknown; // 解析 JSON
     if (!isPlainObject(parsed)) { // 顶层必须为对象
-      return { kind: "parse_error", data: null, mode: stat.mode & 0o777, error: "配置文件顶层必须为 JSON 对象" };
+      return { kind: "parse_error", data: null, mode: stat.mode & 0o777, rawText, fileSha256, error: "配置文件顶层必须为 JSON 对象" };
     }
-    return { kind: "ok", data: parsed, mode: stat.mode & 0o777 }; // 返回合法对象与权限
+    return { kind: "ok", data: parsed, mode: stat.mode & 0o777, rawText, fileSha256 }; // 返回合法对象、原文本、哈希与权限
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") { // 缺失文件属正常态
-      return { kind: "missing", data: null, mode: null };
+      return { kind: "missing", data: null, mode: null, rawText: null, fileSha256: null };
     }
-    return { kind: "parse_error", data: null, mode: null, error: (err as Error)?.message ?? String(err) }; // 语法或读取异常
+    return { kind: "parse_error", data: null, mode: null, rawText: null, fileSha256: null, error: (err as Error)?.message ?? String(err) }; // 语法或读取异常
   }
+}
+
+function canonicalizeJsonValue(value: unknown): unknown { // 改动原因：规范排序 JSON 对象键名（保持数组顺序与去除 undefined 字段），确保 previewDigest 不受对象键顺序影响（T02b-2）；影响范围：cli-hooks.ts
+  if (Array.isArray(value)) { // 数组保持顺序递归规范化
+    return value.map((item) => canonicalizeJsonValue(item));
+  }
+  if (isPlainObject(value)) { // 普通对象按字典序排列键名
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const prop = value[key];
+      if (prop !== undefined) { // 对齐 JSON 线协议忽略 undefined 属性
+        sorted[key] = canonicalizeJsonValue(prop);
+      }
+    }
+    return sorted;
+  }
+  return value; // 原始标量直接返回
+}
+
+export function computeHookPreviewDigest(params: { // 改动原因：计算覆盖 targetId/groupId/action/canonicalEntries/expectedFileSha256 的预览载荷摘要（T02b-2 / CONTRACT-006）；影响范围：cli-hooks.ts
+  targetId: CliHookTargetId;
+  groupId: string;
+  action: "update" | "delete";
+  entries: Array<Record<string, unknown>>;
+  expectedFileSha256: string;
+}): string {
+  return sha256Buffer(
+    JSON.stringify({
+      targetId: params.targetId,
+      groupId: params.groupId,
+      action: params.action,
+      entries: canonicalizeJsonValue(params.entries),
+      expectedFileSha256: params.expectedFileSha256,
+    }),
+  );
 }
 
 function stripInternalKeys(entry: Record<string, unknown>): Record<string, unknown> { // 克隆条目并剥离内部定位辅助键（绝不写入用户文件）
@@ -88,10 +135,13 @@ function deepEqualJson(a: unknown, b: unknown): boolean { // 严格比较两棵 
   return true;
 }
 
-export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混存编辑器
+export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、预览、硬锁与安全混存编辑器
   readonly classifier = new HookOwnershipClassifier(); // 复用统一归属分类器
+  private readonly fileWriteLocks: FileWriteLockRegistry; // 改动原因：持有跨模块共享物理文件写锁注册表，与 TakeoverTx 串行互斥（T02b-2）；影响范围：cli-hooks.ts
 
-  constructor(private readonly ctx: ModuleContext) {} // 注入冻结的 T0 ModuleContext
+  constructor(private readonly ctx: ModuleContext) { // 注入冻结的 T0 ModuleContext
+    this.fileWriteLocks = ctx.fileWriteLocks ?? sharedFileWriteLockRegistry; // 改动原因：优先采用模块上下文注入的共享写锁，默认回退进程级单例（T02b-2）；影响范围：cli-hooks.ts
+  }
 
   private async hasCodexHooksState(): Promise<boolean> { // 只读检测 ~/.codex/config.toml 是否存在 [hooks.state]
     try {
@@ -307,15 +357,21 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混
     return status.activePort ?? status.configuredPort;
   }
 
-  async updateCliGroup(params: { // 受控编辑用户组本地 Hooks（受保护组硬拒绝、混存写前快照与结构保真）
-    groupId: string;
-    targetId: CliHookTargetId;
-    entries: Array<Record<string, unknown>>;
-    action?: "update" | "delete";
-  }): Promise<CliHookUpdateResult> {
-    const { groupId, targetId } = params;
-    const nextEntries = params.action === "delete" ? [] : params.entries; // 支持显式 delete 动作
+  private resolveTargetFilePath(targetId: CliHookTargetId): string | null { // 改动原因：统一解析可写 CLI 目标配置文件路径，Pi 物理只读返回 null（T02b-2）；影响范围：cli-hooks.ts
+    if (targetId === "agy") return this.ctx.paths.agyHooksConfigPath();
+    if (targetId === "codex") return this.ctx.paths.codexHooksConfigPath();
+    if (targetId === "claude") return this.ctx.paths.claudeSettingsPath();
+    if (targetId === "opencode") return this.ctx.paths.opencodeCliConfigPath();
+    return null;
+  }
 
+  private evaluateProtectionPolicy(params: { // 改动原因：抽取预览与双写入口共用的只读硬锁保护裁决（T02b-2 / CONTRACT-006）；影响范围：cli-hooks.ts
+    targetId: CliHookTargetId;
+    groupId: string;
+    nextEntries: Array<Record<string, unknown>>;
+    matched?: CliHookGroupView;
+  }): { ok: true } | { ok: false; code: string; message: string } {
+    const { targetId, groupId, nextEntries, matched } = params;
     // 1) Pi 独立扩展文件物理只读硬锁：无论 groupId 为何，一律零写盘硬拒绝
     if (targetId === "pi") {
       return {
@@ -325,9 +381,7 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混
       };
     }
 
-    // 2) 扫描当前组并执行后端 RPC 硬锁裁决（任何 herdr / external-unknown / paseo 均立即 0 字节拒写）
-    const allGroups = await this.listGroups();
-    const matched = allGroups.find((g) => g.groupId === groupId && g.targetId === targetId);
+    // 2) 未扫描到且名称带有受保护关键字时直接按受保护组硬拒绝
     if (!matched) {
       if (groupId.toLowerCase().includes("herdr") || groupId.toLowerCase().includes("external") || groupId.toLowerCase().includes("paseo")) {
         return {
@@ -336,14 +390,7 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混
           message: `受保护钩子组 ${groupId} 已锁定，禁止编辑或删除`,
         };
       }
-      return {
-        ok: false,
-        code: "HOOK_GROUP_NOT_FOUND",
-        message: `未找到目标 ${targetId} 下的钩子组 ${groupId}`,
-      };
-    }
-
-    if (matched.locked || matched.owner === "herdr" || matched.owner === "external-unknown") { // 双重核对锁定态与归属
+    } else if (matched.locked || matched.owner === "herdr" || matched.owner === "external-unknown") { // 双重核对锁定态与归属
       return {
         ok: false,
         code: "PROTECTED_HOOK_LOCKED",
@@ -363,37 +410,221 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混
       }
     }
 
-    // 4) 按目标文件格式执行混存手术式更新 + 写前 Takeover Snapshot (kind: "hook_edit")
-    if (targetId === "agy") {
-      return this.applyAgyUserGroupUpdate(groupId, nextEntries);
-    }
-    if (targetId === "codex" || targetId === "claude") {
-      const filePath = targetId === "codex" ? this.ctx.paths.codexHooksConfigPath() : this.ctx.paths.claudeSettingsPath();
-      return this.applyEventMapUserGroupUpdate(targetId, filePath, groupId, nextEntries);
-    }
-    if (targetId === "opencode") {
-      return this.applyOpenCodeUserGroupUpdate(groupId, nextEntries);
-    }
-
-    return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: `不支持的目标: ${String(targetId)}` };
+    return { ok: true };
   }
 
-  private async applyAgyUserGroupUpdate( // AGY hooks.json 混存更新：仅替换目标用户顶层键，其余顶层键（含 herdr 与外部键）逐字原样保留
-    groupId: string,
-    nextEntries: Array<Record<string, unknown>>,
-  ): Promise<CliHookUpdateResult> {
-    const filePath = this.ctx.paths.agyHooksConfigPath();
-    const readRes = await readJsonFileReadOnly(filePath);
-    if (readRes.kind !== "ok" || !readRes.data) {
-      return { ok: false, code: "PARSE_ERROR", message: readRes.error ?? "AGY hooks.json 缺失或语法损坏" };
+  private async planCliGroupTargetDoc(params: { // 改动原因：抽取预览与提交共用的目标文档只读计算逻辑（T02b-2 / CONTRACT-006）；影响范围：cli-hooks.ts
+    targetId: CliHookTargetId;
+    filePath: string;
+    groupId: string;
+    nextEntries: Array<Record<string, unknown>>;
+    preloadedRead?: JsonFileRead;
+  }): Promise<
+    | {
+        ok: true;
+        filePath: string;
+        beforeText: string;
+        fileSha256: string;
+        mode: number | null;
+        nextDoc: Record<string, unknown>;
+        nextText: string;
+      }
+    | { ok: false; code: string; message: string }
+  > {
+    const { targetId, filePath, groupId, nextEntries } = params;
+    const readRes = params.preloadedRead ?? (await readJsonFileReadOnly(filePath));
+    if (readRes.kind !== "ok" || !readRes.data || readRes.rawText === null || readRes.fileSha256 === null) {
+      return { ok: false, code: "PARSE_ERROR", message: readRes.error ?? `${targetId} 配置文件缺失或语法损坏` };
     }
 
+    let nextDocRes: { ok: true; nextDoc: Record<string, unknown> } | { ok: false; code: string; message: string };
+    if (targetId === "agy") {
+      nextDocRes = this.buildAgyNextDoc(readRes.data, groupId, nextEntries);
+    } else if (targetId === "codex" || targetId === "claude") {
+      nextDocRes = this.buildEventMapNextDoc(targetId, readRes.data, groupId, nextEntries);
+    } else if (targetId === "opencode") {
+      nextDocRes = this.buildOpenCodeNextDoc(readRes.data, groupId, nextEntries);
+    } else {
+      return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: `不支持的目标: ${String(targetId)}` };
+    }
+
+    if (!nextDocRes.ok) {
+      return nextDocRes;
+    }
+
+    return {
+      ok: true,
+      filePath,
+      beforeText: readRes.rawText,
+      fileSha256: readRes.fileSha256,
+      mode: readRes.mode,
+      nextDoc: nextDocRes.nextDoc,
+      nextText: `${JSON.stringify(nextDocRes.nextDoc, null, 2)}\n`,
+    };
+  }
+
+  async previewCliGroup(params: { // 改动原因：实现 pcc.hooks.preview_cli_group 保存前结构化 Diff 预览并生成文件哈希与载荷摘要（严格零写盘）（T02b-2）；影响范围：cli-hooks.ts
+    groupId: string;
+    targetId: CliHookTargetId;
+    entries: Array<Record<string, unknown>>;
+    action?: "update" | "delete";
+  }): Promise<CliHookPreviewResult> {
+    const { groupId, targetId } = params;
+    const effectiveAction = params.action ?? "update";
+    const nextEntries = effectiveAction === "delete" ? [] : params.entries;
+
+    const filePath = this.resolveTargetFilePath(targetId);
+    if (!filePath) {
+      return {
+        ok: false,
+        code: "PROTECTED_HOOK_LOCKED",
+        message: "Pi 独立扩展文件（含 herdr-agent-state.ts）为物理只读受保护资源，拒绝编辑或删除",
+      };
+    }
+
+    const allGroups = await this.listGroups();
+    const matched = allGroups.find((g) => g.groupId === groupId && g.targetId === targetId);
+    const policy = this.evaluateProtectionPolicy({ targetId, groupId, nextEntries, matched });
+    if (!policy.ok) {
+      return policy;
+    }
+    if (!matched) {
+      return {
+        ok: false,
+        code: "HOOK_GROUP_NOT_FOUND",
+        message: `未找到目标 ${targetId} 下的钩子组 ${groupId}`,
+      };
+    }
+
+    const plan = await this.planCliGroupTargetDoc({ targetId, filePath, groupId, nextEntries });
+    if (!plan.ok) {
+      return plan;
+    }
+
+    const expectedFileSha256 = plan.fileSha256;
+    const previewDigest = computeHookPreviewDigest({
+      targetId,
+      groupId,
+      action: effectiveAction,
+      entries: params.entries,
+      expectedFileSha256,
+    });
+    const file = buildPreviewFileDiff({
+      path: plan.filePath,
+      existed: true,
+      willCreate: false,
+      beforeText: plan.beforeText,
+      afterText: plan.nextText,
+      redactor: this.ctx.redactor,
+    });
+
+    return {
+      ok: true,
+      allowed: true,
+      file,
+      expectedFileSha256,
+      previewDigest,
+    };
+  }
+
+  async updateCliGroup(params: { // 受控编辑用户组本地 Hooks（跨模块共享写锁、防漂移/防篡改校验、硬拒绝、混存写前快照与结构保真）
+    groupId: string;
+    targetId: CliHookTargetId;
+    entries: Array<Record<string, unknown>>;
+    action?: "update" | "delete";
+    expectedFileSha256?: string; // 改动原因：可选预览文件 SHA-256 锚点，锁内不匹配返 PREVIEW_STALE（T02b-2）；影响范围：cli-hooks.ts
+    expectedPreviewDigest?: string; // 改动原因：可选预览载荷摘要，同 SHA-256 下载荷不一致返 PREVIEW_PAYLOAD_MISMATCH（T02b-2）；影响范围：cli-hooks.ts
+  }): Promise<CliHookUpdateResult> {
+    const { groupId, targetId } = params;
+    const effectiveAction = params.action ?? "update";
+    const nextEntries = effectiveAction === "delete" ? [] : params.entries; // 支持显式 delete 动作
+
+    // 1) Pi 独立扩展文件物理只读硬锁：无论 groupId 为何，一律零写盘硬拒绝
+    const filePath = this.resolveTargetFilePath(targetId);
+    if (!filePath) {
+      return {
+        ok: false,
+        code: "PROTECTED_HOOK_LOCKED",
+        message: "Pi 独立扩展文件（含 herdr-agent-state.ts）为物理只读受保护资源，拒绝编辑或删除",
+      };
+    }
+
+    // 2) 在跨 TakeoverTx 共享物理文件写锁内完成硬锁判定、锚点/摘要防漂移校验、规划与写盘（T02b-2）
+    return this.fileWriteLocks.withLock(filePath, async () => {
+      const allGroups = await this.listGroups();
+      const matched = allGroups.find((g) => g.groupId === groupId && g.targetId === targetId);
+      const policy = this.evaluateProtectionPolicy({ targetId, groupId, nextEntries, matched });
+      if (!policy.ok) {
+        return policy;
+      }
+
+      const readRes = await readJsonFileReadOnly(filePath);
+      const liveFileSha256 = readRes.fileSha256 ?? (await readFileAnchor(filePath)).sha256;
+
+      // 优先在物理写锁内比对文件 SHA-256 锚点防漂移（省略保持旧调用方兼容）
+      if (params.expectedFileSha256 !== undefined) {
+        if (!liveFileSha256 || liveFileSha256 !== params.expectedFileSha256) {
+          return {
+            ok: false,
+            code: "PREVIEW_STALE",
+            message: "目标配置文件在预览后已发生变化，请重新预览确认",
+          };
+        }
+      }
+
+      // 同文件 SHA-256 下比对规范载荷摘要，防止提交与预览内容不一致
+      if (params.expectedPreviewDigest !== undefined) {
+        const anchorSha = params.expectedFileSha256 ?? liveFileSha256 ?? "";
+        const liveDigest = computeHookPreviewDigest({
+          targetId,
+          groupId,
+          action: effectiveAction,
+          entries: params.entries,
+          expectedFileSha256: anchorSha,
+        });
+        if (liveDigest !== params.expectedPreviewDigest) {
+          return {
+            ok: false,
+            code: "PREVIEW_PAYLOAD_MISMATCH",
+            message: "提交的钩子配置载荷与预览摘要不一致，请重新预览确认",
+          };
+        }
+      }
+
+      if (!matched) {
+        return {
+          ok: false,
+          code: "HOOK_GROUP_NOT_FOUND",
+          message: `未找到目标 ${targetId} 下的钩子组 ${groupId}`,
+        };
+      }
+
+      const plan = await this.planCliGroupTargetDoc({
+        targetId,
+        filePath,
+        groupId,
+        nextEntries,
+        preloadedRead: readRes,
+      });
+      if (!plan.ok) {
+        return plan;
+      }
+
+      return this.snapshotAndWrite(targetId, plan.filePath, plan.nextDoc, plan.mode);
+    });
+  }
+
+  private buildAgyNextDoc( // AGY hooks.json 混存规划：仅替换目标用户顶层键，其余顶层键（含 herdr 与外部键）逐字原样保留
+    origData: Record<string, unknown>,
+    groupId: string,
+    nextEntries: Array<Record<string, unknown>>,
+  ): { ok: true; nextDoc: Record<string, unknown> } | { ok: false; code: string; message: string } {
     const groupKey = groupId.slice("agy:".length); // 提取原顶层分组键
-    if (!(groupKey in readRes.data)) {
+    if (!(groupKey in origData)) {
       return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: `AGY hooks.json 中不存在组 ${groupKey}` };
     }
-    const existingGroupVal = readRes.data[groupKey]; // 读取原组形态（对象或数组）
-    const nextDoc = structuredClone(readRes.data); // 深拷贝全文件保留所有顶层键及顺序
+    const existingGroupVal = origData[groupKey]; // 读取原组形态（对象或数组）
+    const nextDoc = structuredClone(origData); // 深拷贝全文件保留所有顶层键及顺序
 
     if (Array.isArray(existingGroupVal)) { // 原组为数组时直接替换为干净条目数组
       nextDoc[groupKey] = nextEntries.map((item) => stripInternalKeys(item));
@@ -422,33 +653,29 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混
     }
 
     // 写前强制核对所有非目标顶层键（含 herdr / external-unknown）100% 未变
-    for (const [k, origVal] of Object.entries(readRes.data)) {
+    for (const [k, origVal] of Object.entries(origData)) {
       if (k === groupKey) continue;
       if (!deepEqualJson(nextDoc[k], origVal)) {
         return { ok: false, code: "PROTECTED_HOOK_LOCKED", message: `结构保真校验失败：检测到非目标键 ${k} 发生意外变动` };
       }
     }
 
-    return this.snapshotAndWrite("agy", filePath, nextDoc, readRes.mode);
+    return { ok: true, nextDoc };
   }
 
-  private async applyEventMapUserGroupUpdate( // Codex hooks.json & Claude settings.json 混存更新：同事件数组内手术式替换用户组槽位，受保护条目位置/顺序/未知字段 100% 不变
+  private buildEventMapNextDoc( // Codex hooks.json & Claude settings.json 混存规划：同事件数组内手术式替换用户组槽位，受保护条目位置/顺序/未知字段 100% 不变
     targetId: "codex" | "claude",
-    filePath: string,
+    origData: Record<string, unknown>,
     groupId: string,
     nextEntries: Array<Record<string, unknown>>,
-  ): Promise<CliHookUpdateResult> {
-    const readRes = await readJsonFileReadOnly(filePath);
-    if (readRes.kind !== "ok" || !readRes.data) {
-      return { ok: false, code: "PARSE_ERROR", message: readRes.error ?? `${targetId} 配置文件缺失或语法损坏` };
-    }
-    const origHooks = readRes.data.hooks;
+  ): { ok: true; nextDoc: Record<string, unknown> } | { ok: false; code: string; message: string } {
+    const origHooks = origData.hooks;
     if (!isPlainObject(origHooks)) {
       return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: `${targetId} 配置文件缺少 hooks 对象` };
     }
 
     const targetGroupKey = groupId.slice(`${targetId}:`.length); // 例如 "user" 或 "personal-core"
-    const nextDoc = structuredClone(readRes.data); // 深拷贝保留所有非 hooks 顶层字段（如 Claude env/model、Codex version/unknownRootNote）
+    const nextDoc = structuredClone(origData); // 深拷贝保留所有非 hooks 顶层字段（如 Claude env/model、Codex version/unknownRootNote）
     const nextHooks = nextDoc.hooks as Record<string, unknown>;
 
     // 按事件分桶待写入的新用户条目
@@ -518,25 +745,21 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混
       }
     }
 
-    return this.snapshotAndWrite(targetId, filePath, nextDoc, readRes.mode);
+    return { ok: true, nextDoc };
   }
 
-  private async applyOpenCodeUserGroupUpdate( // OpenCode cli.json 混存更新：plugins 数组内保留 "./herdr-opencode" 与未知外部插件原位不变
+  private buildOpenCodeNextDoc( // OpenCode cli.json 混存规划：plugins 数组内保留 "./herdr-opencode" 与未知外部插件原位不变
+    origData: Record<string, unknown>,
     groupId: string,
     nextEntries: Array<Record<string, unknown>>,
-  ): Promise<CliHookUpdateResult> {
-    const filePath = this.ctx.paths.opencodeCliConfigPath();
-    const readRes = await readJsonFileReadOnly(filePath);
-    if (readRes.kind !== "ok" || !readRes.data) {
-      return { ok: false, code: "PARSE_ERROR", message: readRes.error ?? "OpenCode cli.json 缺失或语法损坏" };
-    }
-    const origPlugins = readRes.data.plugins;
+  ): { ok: true; nextDoc: Record<string, unknown> } | { ok: false; code: string; message: string } {
+    const origPlugins = origData.plugins;
     if (!Array.isArray(origPlugins)) {
       return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: "OpenCode cli.json 缺少 plugins 数组" };
     }
 
     const targetGroupKey = groupId.slice("opencode:".length); // "user" 或 "personal-core"
-    const nextDoc = structuredClone(readRes.data); // 保留 theme、keybinds 等所有未知字段
+    const nextDoc = structuredClone(origData); // 保留 theme、keybinds 等所有未知字段
 
     const incomingQueue = nextEntries.map((item) => {
       const preferredIndex = typeof item.__index === "number" && Number.isInteger(item.__index) ? item.__index : undefined;
@@ -586,7 +809,7 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、硬锁与安全混
       return { ok: false, code: "PROTECTED_HOOK_LOCKED", message: "结构保真校验失败：OpenCode 受保护插件发生意外变动" };
     }
 
-    return this.snapshotAndWrite("opencode", filePath, nextDoc, readRes.mode);
+    return { ok: true, nextDoc };
   }
 
   private async snapshotAndWrite( // 统一写前生成 hook_edit Takeover Snapshot + 原子写盘 + 读回合法校验（失败自动回滚）

@@ -4,6 +4,7 @@ import { validateProviderBaseUrl } from "./provider-presets"; // 改动原因：
 import {
   FileVersionAnchorSchema,
   ManagedTargetIdSchema,
+  PreviewFileDiffSchema, // 改动原因：引入单文件结构化 Diff Schema 供 pcc.hooks.preview_cli_group 返回（T02b-2）；影响范围：shared/rpc.ts
   PreviewTakeoverResultSchema,
   RuntimeStatusViewSchema,
   SnapshotSummarySchema,
@@ -785,12 +786,35 @@ export const hooksListRpc = defineRpc({ // 列出 5 CLI 本地 Hooks（含受保
   }),
 });
 
+export const hooksPreviewCliGroupRpc = defineRpc({ // 改动原因：新增保存前结构化 Diff 预览 RPC，返回文件 SHA-256 与载荷摘要防漂移/防篡改（T02b-2 / CONTRACT-006）；影响范围：shared/rpc.ts、hooks/
+  name: "pcc.hooks.preview_cli_group",
+  input: z.object({
+    groupId: z.string().min(1),
+    targetId: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
+    action: z.enum(["update", "delete"]).optional(),
+    entries: z.array(z.record(z.string(), z.unknown())).default([]),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      allowed: z.literal(true),
+      file: PreviewFileDiffSchema,
+      expectedFileSha256: z.string().min(1),
+      previewDigest: z.string().min(1),
+    }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
 export const hooksUpdateCliGroupRpc = defineRpc({ // 编辑用户组本地 CLI Hooks（对 herdr/external-unknown 硬拒绝）
   name: "pcc.hooks.update_cli_group",
   input: z.object({
     groupId: z.string().min(1),
     targetId: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
-    entries: z.array(z.record(z.string(), z.unknown())),
+    action: z.enum(["update", "delete"]).optional(), // 改动原因：支持显式 delete/update 动作与预览摘要对齐（T02b-2）；影响范围：shared/rpc.ts
+    entries: z.array(z.record(z.string(), z.unknown())).default([]),
+    expectedFileSha256: z.string().min(1).optional(), // 改动原因：可选文件 SHA-256 锚点，锁内不匹配返 PREVIEW_STALE，省略保持兼容（T02b-2）；影响范围：shared/rpc.ts
+    expectedPreviewDigest: z.string().min(1).optional(), // 改动原因：可选预览载荷摘要，同 SHA-256 下载荷不一致返 PREVIEW_PAYLOAD_MISMATCH（T02b-2）；影响范围：shared/rpc.ts
   }),
   output: z.discriminatedUnion("ok", [
     z.object({ ok: z.literal(true), snapshotId: z.string() }),
@@ -1062,6 +1086,7 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   skillsReadDoc: skillsReadDocRpc,
   skillsSaveDoc: skillsSaveDocRpc,
   hooksList: hooksListRpc,
+  hooksPreviewCliGroup: hooksPreviewCliGroupRpc, // 改动原因：导出 Hooks 保存前预览 RPC 契约（T02b-2）；影响范围：shared/rpc.ts
   hooksUpdateCliGroup: hooksUpdateCliGroupRpc,
   hooksTogglePaseoRule: hooksTogglePaseoRuleRpc,
   retirementSelfCheck: retirementSelfCheckRpc,

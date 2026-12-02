@@ -5,6 +5,7 @@ import type { ClientAdapter } from "./adapters/types"; // 引入客户端适配�
 import type { Clock } from "./clock"; // 引入可注入时钟
 import type { ConfigStore } from "./config-store"; // 引入配置存储接口
 import type { FaultInjector } from "./faults"; // 引入故障注入接口
+import type { FileWriteLockRegistry } from "./file-write-lock"; // 改动原因：引入跨模块共享物理文件写锁注册表类型（T02b-2）；影响范围：module-context.ts
 import type { LocalHttpRouter } from "./http-server"; // 引入本地数据面路由注册器
 import type { DisposableRegistry } from "./lifecycle"; // 引入生命周期资源注册表
 import type { PathResolver } from "./paths"; // 引入可注入路径解析器
@@ -36,6 +37,7 @@ export interface ModuleContext { // T0 冻结并注入 M1–M4 的全部核心�
   readonly httpRouter: LocalHttpRouter; // 127.0.0.1 单端口数据面路由注册器
   readonly adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 6 目标客户端适配器只读表
   readonly tx: TakeoverTransactionManager; // 接管与还原事务管理器
+  readonly fileWriteLocks?: FileWriteLockRegistry; // 改动原因：向 Hooks 等模块透传跨模块物理文件写锁注册表（T02b-2）；影响范围：module-context.ts、index.server.ts、hooks/
   readonly fsOptions: AtomicFsOptions; // 含沙箱可写根守卫与写观测的原子文件选项
   readonly getRuntimeStatus: () => RuntimeStatusView; // 读取当前最新运行态快照
   readonly emitEvent: (kind: PccEventKind, summary: string) => void; // 向 pcc.events.stream 推送脱敏事件
