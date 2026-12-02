@@ -1,3 +1,4 @@
+import { resolveMcpServerCredentials } from "./credentials"; // 连接池使用与 RPC 相同的凭据门禁
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"; // 引入原生子进程 API 实现 POSIX 独立进程组与进程树/实例标记级回收（修复 S11）
 import crypto from "node:crypto"; // 引入随机 UUID 生成无害 stdio 实例标记用于独立会话孙进程回收（修复 S11）
 import { closeSync, openSync, unlinkSync } from "node:fs"; // 管理每次 stdio 启动独占的哨兵文件
@@ -712,43 +713,9 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     await Promise.allSettled(entries.map((entry) => entry.close())); // 兜底收敛同一次 FD/进程组回收
   }
 
-  private resolveServerEnv(server: McpStoredServer): Record<string, string> { // 构造 stdio 子进程安全环境变量：最终边界先按平台白名单过滤基础环境，再叠加该上游显式 env 与 Vault 解密项（修复 S02）
-    const env: Record<string, string> = filterPlatformBaseEnv(this.paths.getEnv()); // 仅选取平台必需基础键，彻底隔离无关宿主凭据（修复 S02）
-    if (server.env) { // 叠加非敏感自定义环境变量
-      for (const [k, v] of Object.entries(server.env)) {
-        env[k] = v;
-      }
-    }
-    if (server.envSecretRefs) { // 从 Vault 热缓存按需解密敏感环境变量（绝不落明文到 config）
-      for (const [k, ref] of Object.entries(server.envSecretRefs)) {
-        const secretVal = this.secrets.get(ref); // 0 磁盘 I/O 读取
-        if (secretVal !== undefined) {
-          env[k] = secretVal; // 注入子进程内存环境
-        }
-      }
-    }
-    return env; // 返回完整受控子进程环境
-  }
-
-  private resolveServerHeaders(server: McpStoredServer): Record<string, string> { // 构造 HTTP/SSE 上游请求头（非敏感头 + Vault 解密敏感头）
-    const headers: Record<string, string> = {}; // 初始化请求头映射
-    if (server.headers) { // 叠加非敏感请求头
-      for (const [k, v] of Object.entries(server.headers)) {
-        headers[k] = v;
-      }
-    }
-    if (server.headerSecretRefs) { // 从 Vault 热缓存解密敏感请求头（如 Authorization）
-      for (const [k, ref] of Object.entries(server.headerSecretRefs)) {
-        const secretVal = this.secrets.get(ref);
-        if (secretVal !== undefined) {
-          headers[k] = secretVal; // 仅在内存中构造请求头
-        }
-      }
-    }
-    return headers; // 返回完整请求头
-  }
-
-  private createTransport(server: McpStoredServer): { transport: Transport; stderrChunks: string[] } { // 按协议类型实例化对应 MCP Client Transport
+  private createTransport(server: McpStoredServer): { transport: Transport; stderrChunks: string[] } { // 在创建进程或 HTTP 请求前解析凭据
+    const credentials = this.requireCredentials(server); // 保证传输层只接收已解析字段
+    for (const secret of credentials.resolvedSecrets) this.redactor.registerSecret(secret); // 保护尚未在 Vault 中登记的环境值
     const stderrChunks: string[] = []; // 收集脱敏后的 stdio stderr 日志便于诊断
     if (server.transport === "stdio") { // 1. stdio 托管子进程传输（独立进程组 + 受控白名单 env，修复 S02/S11）
       if (!server.command || !server.command.trim()) { // 缺少 command 硬拒
@@ -758,7 +725,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
         command: server.command,
         args: server.args ?? [],
         cwd: server.cwd,
-        env: this.resolveServerEnv(server),
+        env: { ...filterPlatformBaseEnv(this.paths.getEnv()), ...credentials.env }, // 保留 stdio 宿主环境白名单
       });
       stdioTransport.stderr.on("data", (chunk: Buffer | string) => { // 订阅 stderr 输出并脱敏截断保存
         const text = this.redactor.redactString(typeof chunk === "string" ? chunk : chunk.toString("utf8")).trim();
@@ -773,7 +740,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
       throw new Error(`${server.transport} server '${server.serverId}' is missing url`);
     }
     const targetUrl = new URL(server.url); // 校验并构造目标 URL
-    const headers = this.resolveServerHeaders(server); // 组装请求头
+    const headers = credentials.headers; // 只传输已解析的请求头
 
     if (server.transport === "http") { // 2. Streamable HTTP 上游传输
       const httpTransport = new StreamableHTTPClientTransport(targetUrl, {
@@ -1093,6 +1060,12 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     return discoveryTask; // 等待本次按需发现完成
   }
 
+  private requireCredentials(server: McpStoredServer) { // 所有连接与复用入口共用失败条件
+    const credentials = resolveMcpServerCredentials(server, this.secrets, this.paths.getEnv()); // 仅使用受控环境与 Vault
+    if (credentials.missing.length) throw new Error("MCP_CREDENTIALS_REQUIRED: MCP 上游尚未补齐凭据"); // 错误不包含源值
+    return credentials; // 供传输构造使用
+  }
+
   async ensureConnectedAndSynced(
     server: McpStoredServer,
     options: { forceRefreshTools?: boolean; preserveReconnectCount?: boolean } = {},
@@ -1100,6 +1073,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     if (!server.enabled) {
       throw new Error(`MCP upstream '${server.serverId}' is disabled`);
     }
+    this.requireCredentials(server); // 即使已有连接，也拒绝当前无法解析的配置
     const existing = this.connections.get(server.serverId); // 检查池中现有连接
     if (existing && existing.configRevision === server.configRevision && !existing.closedByHub) {
       this.setRuntimeState(server.serverId, { lastUsedAt: this.clock.monotonicNow() }); // 刷新活跃时间戳

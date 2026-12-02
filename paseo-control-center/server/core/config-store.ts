@@ -7,9 +7,14 @@ import type { SharedMcpUpstreamView } from "../../shared/types"; // 引入 M2 �
 
 export type ConfigSection = "providers" | "mcp" | "skills" | "hooks" | "runtime"; // 5 个受管配置分区联合类型
 
+export interface CompanionConfigUpdate { // 混合导入需要在同一次写盘中更新另一个分区
+  readonly section: ConfigSection; // 由调用方指定第二个持久化分区
+  readonly mutate: (prev: unknown) => unknown; // 在同一个 ConfigStore 写队列中执行
+} // 继续复用同一原子文档边界
+
 export interface ConfigStore { // 冻结给 M1–M4 消费的配置存储契约（03 §4.2.1）
   read<T>(section: ConfigSection): T; // 从内存热缓存读取指定分区（0 磁盘 I/O）
-  update<T>(section: ConfigSection, mutator: (prev: T) => T): Promise<{ configVersion: number; value: T }>; // 串行原子更新指定分区并递增 configVersion
+  update<T>(section: ConfigSection, mutator: (prev: T) => T, companion?: CompanionConfigUpdate): Promise<{ configVersion: number; value: T }>; // 串行原子更新指定分区并递增 configVersion
   getEnabledMcpUpstreams(): ReadonlyArray<SharedMcpUpstreamView>; // M4 退场扫描只读消费，动态实时反映 M2 当前启用上游
   getConfigVersion(): number; // 读取当前配置版本号
   load(): Promise<void>; // 启动时只读加载 config.json（文件不存在不写盘）
@@ -124,16 +129,20 @@ export class FileConfigStore implements ConfigStore { // 基于本地 config.jso
     return structuredClone(this.doc.sections[section]) as T; // 返回深拷贝防止调用方直接污染热缓存
   }
 
-  async update<T>(section: ConfigSection, mutator: (prev: T) => T): Promise<{ configVersion: number; value: T }> { // 串行更新分区并原子落盘
+  async update<T>(section: ConfigSection, mutator: (prev: T) => T, companion?: CompanionConfigUpdate): Promise<{ configVersion: number; value: T }> { // 串行更新分区并原子落盘
     const run = async (): Promise<{ configVersion: number; value: T }> => {
       const prevCopy = structuredClone(this.doc.sections[section]) as T; // 复制当前分区作为输入
       const nextValue = mutator(prevCopy); // 执行业务更新函数
+      const companionSection = companion && { // 在原子提交前从最新配置计算配套分区
+        [companion.section]: structuredClone(companion.mutate(structuredClone(this.doc.sections[companion.section]))), // 独立快照防止原地改写热缓存
+      }; // 配套分区校验失败时两者均不落盘
       const nextVersion = this.doc.configVersion + 1; // 递增全局版本号
       const nextDoc: ConfigDocument = {
         version: 1,
         configVersion: nextVersion,
         sections: {
           ...this.doc.sections,
+          ...companionSection, // MCP 与 Provider 同批一次落盘
           [section]: structuredClone(nextValue),
         },
       }; // 构造完整新文档

@@ -3,6 +3,7 @@ import { Linking, Pressable, StyleSheet, Text, TextInput, View } from "react-nat
 import { useRpc, useSubscription } from "@getpaseo/plugin/client"; // 引入 Paseo 强类型 RPC 与事件订阅钩子
 import { Icon, useToast } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Lucide 图标与吐司提示组件
 import {
+  type UpstreamAccountViewSchema, // 账号视图直接使用共享 RPC Schema
   eventsStreamSubscription,
   oauthCancelRpc,
   oauthStartRpc,
@@ -23,20 +24,7 @@ import type { ClientTabProps } from "../../../shared/types"; // 引入 T0 冻结
 type ProviderProtocol = "openai_chat" | "openai_responses" | "anthropic_messages" | "gemini"; // 四类受支持上游线协议
 type OAuthProvider = "codex" | "claude" | "antigravity"; // 三类受支持 OAuth 厂商
 
-interface AccountView { // 与 UpstreamAccountViewSchema 对齐的脱敏账号视图
-  accountId: string; // 账号唯一 ID
-  label: string; // 用户展示标签
-  protocol: ProviderProtocol; // 上游协议
-  authType: "api_key" | "oauth"; // 鉴权模式
-  oauthProvider?: OAuthProvider; // OAuth 厂商
-  baseUrl: string; // 上游基础 URL
-  maskedSecret: string; // 仅脱敏掩码（绝无明文）
-  disabled: boolean; // 是否禁用
-  state: "active" | "cooldown" | "auth_expired" | "disabled"; // 四态运行态
-  cooldownUntil: number | null; // 冷却截止时间戳
-  credentialEpoch: number; // 凭据纪元
-  models: string[]; // 声明模型列表
-}
+type AccountView = typeof UpstreamAccountViewSchema["_output"]; // 待补凭据状态与服务端契约保持同步
 
 interface RoutingGroupView { // 与 RoutingGroupViewSchema 对齐的路由组视图
   groupId: string; // 路由组 ID
@@ -113,6 +101,8 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
   const [labelDraft, setLabelDraft] = useState(""); // 账号标签输入草稿
   const [protocolDraft, setProtocolDraft] = useState<ProviderProtocol>("openai_chat"); // 协议选择草稿
   const [baseUrlDraft, setBaseUrlDraft] = useState(""); // 上游 Base URL 输入草稿
+  const apiKeyInputRef = useRef<TextInput>(null); // 补全凭据入口直接聚焦既有密钥表单
+  const [editingNeedsCredentials, setEditingNeedsCredentials] = useState(false); // 区分待补凭据与普通编辑
   const [apiKeyDraft, setApiKeyDraft] = useState(""); // 临时密钥输入草稿（提交成功后立即清空不留存）
   const [modelsDraft, setModelsDraft] = useState(""); // 逗号分隔模型列表输入草稿
   const [accountFormError, setAccountFormError] = useState<string | null>(null); // 账号表单可读错误提示
@@ -161,6 +151,7 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
   });
 
   const resetAccountForm = useCallback(() => { // 重置 API Key 账号表单并清空任何输入态密钥
+    setEditingNeedsCredentials(false); // 清除待补凭据提示
     setEditingAccountId(null); // 回到新建态
     setLabelDraft(""); // 清空标签
     setProtocolDraft("openai_chat"); // 复位默认协议
@@ -178,8 +169,8 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
       setAccountFormError("请填写账号标签与合法的上游 Base URL。"); // 提示缺失字段
       return;
     }
-    if (!editingAccountId && !apiKey) { // 新建账号必须提供密钥
-      setAccountFormError("新增 API Key 账号必须填写 API Key。"); // 提示缺少密钥
+    if ((!editingAccountId || editingNeedsCredentials) && !apiKey) { // 新增和补齐凭据均需要用户填写密钥
+      setAccountFormError(editingNeedsCredentials ? "请填写 API Key。" : "新增 API Key 账号必须填写 API Key。"); // 普通编辑仍可留空
       return;
     }
     const models = modelsDraft // 按逗号解析声明模型列表
@@ -215,6 +206,7 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
     apiKeyDraft,
     baseUrlDraft,
     editingAccountId,
+    editingNeedsCredentials, // 补配模式校验非空 Key
     labelDraft,
     modelsDraft,
     onRefreshRuntime,
@@ -226,6 +218,8 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
   ]);
 
   const handleStartEditAccount = useCallback((acct: AccountView) => { // 将已有账号非敏感字段回填表单供修改
+    setEditingNeedsCredentials(Boolean(acct.needsCredentials)); // 同一编辑表单显示补齐提示
+    if (acct.needsCredentials) apiKeyInputRef.current?.focus(); // 点击补齐时滚动聚焦安全输入
     setEditingAccountId(acct.accountId); // 记录待编辑账号 ID
     setLabelDraft(acct.label); // 回填标签
     setProtocolDraft(acct.protocol); // 回填协议
@@ -518,11 +512,18 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
                         {acct.authType === "oauth" ? `OAuth:${acct.oauthProvider}` : acct.protocol}
                       </Text>
                     </View>
+                    {/* 待补凭据账号保存后仍显示为可编辑的独立状态。 */}
+                    {acct.needsCredentials && (
+                      <View testID={`pcc-account-needs-credentials-${acct.accountId}`} style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
+                        <Text style={[styles.badgeText, { color: theme.colors.foreground }]}>待补凭据</Text>
+                      </View>
+                    )}
                   </View>
 
                   <View style={styles.actionRow}>
                     <Pressable
                       testID={`pcc-account-toggle-${acct.accountId}`}
+                      disabled={acct.needsCredentials} // 完成密钥配置前不可启用
                       accessibilityRole="button"
                       onPress={() => {
                         void handleToggleAccount(acct); // 切换启用/禁用
@@ -552,7 +553,7 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
                         onPress={() => handleStartEditAccount(acct)}
                         style={[styles.btn, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
                       >
-                        <Text style={[styles.btnText, { color: theme.colors.foreground }]}>编辑</Text>
+                        <Text style={[styles.btnText, { color: theme.colors.foreground }]}>{acct.needsCredentials ? "补全凭据" : "编辑"}</Text>
                       </Pressable>
                     )}
 
@@ -654,10 +655,11 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
         />
         <TextInput
           testID="pcc-account-apikey-input"
+          ref={apiKeyInputRef} // 复用当前密钥输入焦点
           value={apiKeyDraft}
           onChangeText={setApiKeyDraft}
           secureTextEntry
-          placeholder={editingAccountId ? "更换 API Key（留空保持 Vault 既有密钥）" : "API Key（仅写入 0600 SecretsVault，界面不留存）"}
+          placeholder={editingNeedsCredentials ? "填写 API Key" : editingAccountId ? "更换 API Key（留空保持 Vault 既有密钥）" : "API Key（仅写入 0600 SecretsVault，界面不留存）"} // 补齐时明确要求填写
           placeholderTextColor={theme.colors.foregroundMuted}
           autoCapitalize="none"
           style={[styles.input, { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 }]}

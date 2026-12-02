@@ -1,3 +1,4 @@
+import { hasNonBlankSecret } from "../../../core/redactor"; // 与 Vault 管理面统一空白凭据判定
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http"; // 引入原生 HTTP 客户端与连接池
 import https from "node:https"; // 引入原生 HTTPS 客户端与连接池
 import type { ModuleContext } from "../../../core/module-context"; // 引入 T0 模块上下文
@@ -148,7 +149,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
       }
     }
     for (const a of section.accounts) {
-      if (a.disabled) continue;
+      if (a.disabled || !hasNonBlankSecret(this.ctx.secrets.get(a.secretRef))) continue; // 禁用或待补凭据账号不暴露模型目录（QI-02 CONTRACT3）
       for (const m of a.models) {
         if (!seen.has(m)) {
           seen.add(m);
@@ -206,10 +207,11 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     const skippedReasons: Array<{ accountId: string; state: string }> = [];
     for (const item of rawList) {
       const effectiveState = this.store.computeEffectiveState(item.account); // 按注入 Clock 判定冷却是否已过期
-      if (effectiveState === "active") {
+      const missingApiKey = item.account.authType === "api_key" && !hasNonBlankSecret(this.ctx.secrets.get(item.account.secretRef)); // 缺 API Key 账号严禁进入候选路由（QI-02 CONTRACT3）
+      if (effectiveState === "active" && !missingApiKey) {
         candidates.push(item);
       } else {
-        skippedReasons.push({ accountId: item.account.accountId, state: effectiveState });
+        skippedReasons.push({ accountId: item.account.accountId, state: missingApiKey ? "disabled" : effectiveState });
       }
     }
     return {
@@ -341,7 +343,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
           }
         }
 
-        if (!token) {
+        if (!hasNonBlankSecret(token)) { // 取值后再验证，防止并发换成空白值时仍转发
           try { // 持久化 AuthExpired 失败时吞错保活，确保不泄漏 unhandledRejection（修复 S07）
             await this.markAccountAuthExpired(candidate.account.accountId, startEpoch);
           } catch {

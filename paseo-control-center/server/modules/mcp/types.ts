@@ -17,6 +17,7 @@ export interface McpStoredServer { // 存入 ConfigStore("mcp").servers 的单�
   name: string; // 面向 UI 展示与搜索的名称
   transport: McpTransportKind; // 传输协议类型
   enabled: boolean; // 全局启停开关（指向 Magpie 3425 的导入项默认 false）
+  needsCredentials?: boolean; // 持久化导入或管理保存时的待补凭据状态
   command?: string; // stdio 可执行命令
   args?: string[]; // stdio 命令行参数
   cwd?: string; // stdio 工作目录
@@ -114,6 +115,7 @@ export function normalizeMcpStoredConfig(raw: unknown): McpStoredConfig { // 将
       serverId,
       name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : serverId, // 缺失名称回退 serverId
       transport,
+      ...(rec.needsCredentials === true ? { needsCredentials: true } : {}), // 兼容旧记录并保留导入标记
       enabled: rec.enabled === true, // 严格布尔化启停态
       ...(typeof rec.command === "string" ? { command: rec.command } : {}),
       ...(Array.isArray(rec.args) ? { args: rec.args.filter((v): v is string => typeof v === "string") } : {}),

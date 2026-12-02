@@ -1,3 +1,4 @@
+import { deleteUnreferencedMcpSecrets, runWithMcpWriteLock, stageMcpSecret } from "./write-lock"; // 旧 Magpie 与快速导入和手动编辑共享写边界
 import fs from "node:fs/promises"; // 仅引入只读文件 API 读取外部 Magpie library.json，绝不写源目录
 import path from "node:path"; // 引入路径拼接定位 library.json
 import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 T0 冻结的 Magpie 3425 端点识别函数
@@ -280,6 +281,25 @@ export class MagpieImporter { // Magpie library.json 严格只读扫描与导入
     conflictStrategy: "skip" | "overwrite";
     selectedServerIds?: readonly string[];
   }): Promise<MagpieApplyResult> {
+    return runWithMcpWriteLock(this.config, async () => { // 在锁内重新判定冲突与可覆盖目标
+      const staged: string[] = []; // 只跟踪当前旧导入新写入的引用
+      const replaced: string[] = []; // 保存成功后可回收的原引用
+      try {
+        const result = await this.applyLocked(input, staged, replaced); // 旧 skip 与 overwrite 语义保持原样
+        await deleteUnreferencedMcpSecrets(this.config, this.secrets, replaced); // 完成覆盖后回收未再使用的引用
+        return result; // 原结果用于连接池失效与通知
+      } catch (err) {
+        await deleteUnreferencedMcpSecrets(this.config, this.secrets, staged); // 上游写失败时只回收未提交的凭据
+        throw err; // 保持旧入口错误行为
+      }
+    }); // 释放公共写队列
+  }
+
+  private async applyLocked( // 执行旧入口原有写入计划，调用方持有 MCP 写锁
+    input: Parameters<MagpieImporter["apply"]>[0], // 沿用现有导入契约
+    staged: string[], // 本次新建 Vault 引用
+    replaced: string[], // 被覆盖旧记录的引用
+  ): Promise<MagpieApplyResult> { // 保持原 RPC 返回形状
     const previewData = await this.preview(input.sourceDir); // 重新只读解析最新源清单
     const selectedSet = input.selectedServerIds ? new Set(input.selectedServerIds) : null; // 可选子集过滤
 
@@ -316,7 +336,7 @@ export class MagpieImporter { // Magpie library.json 严格只读扫描与导入
         }
         // overwrite：强制复用原 serverId 并标记需要淘汰旧连接与缓存
         const targetServerId = existingId;
-        const secretSplit = await this.storeSecretsForItem(targetServerId, item);
+        const secretSplit = await this.storeSecretsForItem(targetServerId, item, staged);
         planned.push({ targetServerId, isOverwrite: true, item, ...secretSplit });
         overwrittenServerIds.push(targetServerId);
         imported.push(targetServerId);
@@ -325,7 +345,7 @@ export class MagpieImporter { // Magpie library.json 严格只读扫描与导入
 
       // 新增健康条目
       const targetServerId = item.serverId;
-      const secretSplit = await this.storeSecretsForItem(targetServerId, item);
+      const secretSplit = await this.storeSecretsForItem(targetServerId, item, staged);
       planned.push({ targetServerId, isOverwrite: false, item, ...secretSplit });
       imported.push(targetServerId);
     }
@@ -366,6 +386,8 @@ export class MagpieImporter { // Magpie library.json 严格只读扫描与导入
         };
 
         if (existingIdx !== undefined) {
+          const old = next.servers[existingIdx]!; // 跟踪本次明确覆盖的上游
+          replaced.push(...Object.values(old.envSecretRefs ?? {}), ...Object.values(old.headerSecretRefs ?? {})); // 成功后按配置引用状态回收
           next.servers[existingIdx] = storedServer; // 原地覆盖复用原 serverId
         } else {
           serverIndexById.set(targetServerId, next.servers.length);
@@ -396,6 +418,7 @@ export class MagpieImporter { // Magpie library.json 严格只读扫描与导入
   private async storeSecretsForItem( // 拆分单条目的敏感 env/headers 入 0600 SecretsVault，保留非敏感字段
     serverId: string,
     item: ParsedMagpieMcpItem,
+    staged: string[], // 失败时仅回收本次写入的引用
   ): Promise<{
     plainEnv?: Record<string, string>;
     envSecretRefs?: Record<string, string>;
@@ -407,8 +430,7 @@ export class MagpieImporter { // Magpie library.json 严格只读扫描与导入
     if (item.env) {
       for (const [k, v] of Object.entries(item.env)) {
         if (isSensitiveKeyValue(k, v)) { // 敏感项写入 SecretsVault（确定性键名保幂等）
-          const ref = buildMcpSecretRef(serverId, "env", k);
-          await this.secrets.set(ref, "mcp_secret", v);
+          const ref = await stageMcpSecret(this.config, this.secrets, buildMcpSecretRef(serverId, "env", k), v, staged); // 保持旧命名，覆盖时保护原修订
           envSecretRefs = envSecretRefs ?? {};
           envSecretRefs[k] = ref;
         } else {
@@ -423,8 +445,7 @@ export class MagpieImporter { // Magpie library.json 严格只读扫描与导入
     if (item.headers) {
       for (const [k, v] of Object.entries(item.headers)) {
         if (isSensitiveKeyValue(k, v)) { // 敏感请求头写入 SecretsVault（确定性键名保幂等）
-          const ref = buildMcpSecretRef(serverId, "header", k);
-          await this.secrets.set(ref, "mcp_secret", v);
+          const ref = await stageMcpSecret(this.config, this.secrets, buildMcpSecretRef(serverId, "header", k), v, staged); // 保持旧命名，覆盖时保护原修订
           headerSecretRefs = headerSecretRefs ?? {};
           headerSecretRefs[k] = ref;
         } else {

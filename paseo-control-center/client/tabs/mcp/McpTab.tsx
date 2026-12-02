@@ -179,6 +179,10 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
   const [formArgsText, setFormArgsText] = useState(""); // 表单 stdio args（空格分隔）
   const [savingServer, setSavingServer] = useState(false); // 提交上游中标记
 
+  const [credentialDraft, setCredentialDraft] = useState<{ serverId: string; values: Record<string, string> } | null>(null); // 编辑草稿仅在当前上游行暂存
+  const [savingCredentials, setSavingCredentials] = useState(false); // 提交期间锁定补配表单
+  const savingCredentialsRef = useRef(false); // 同一渲染周期内也防止重复提交
+
   // Magpie 只读导入弹窗状态
   const [magpieModalOpen, setMagpieModalOpen] = useState(false); // 弹窗显隐
   const [magpieLoading, setMagpieLoading] = useState(false); // 预览/导入加载中
@@ -439,6 +443,34 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
       }
     }
   }, [applyMagpie, loadList, magpieStrategy, onRefreshRuntime, toast]);
+
+  const saveCredentials = async (server: McpServerItemView) => { // 复用原 MCP 保存入口，仅提交明确填写的缺失字段
+    if (savingCredentialsRef.current || credentialDraft?.serverId !== server.serverId) return; // 防重入及过期行草稿
+    const credentials = { env: Object.create(null) as Record<string, string>, headers: Object.create(null) as Record<string, string> }; // 对两种 Vault 字段分组
+    for (const field of server.missingCredentials ?? []) { // 只读取本行当前待补字段
+      const value = credentialDraft.values[`${field.scope}:${field.key}`]; // 对应安全输入框的值
+      if (value?.trim()) credentials[field.scope === "env" ? "env" : "headers"][field.key] = value; // 空白不提交，可分次补齐
+    }
+    if (!Object.keys(credentials.env).length && !Object.keys(credentials.headers).length) return; // 空表单保持原配置
+    savingCredentialsRef.current = true; // 同步取得提交权
+    setSavingCredentials(true); // 禁止编辑和再次点击
+    try {
+      const result = await upsertServer({ serverId: server.serverId, credentials }); // 不回传运行参数或已有引用
+      if (unmountedRef.current) return; // 卸载后禁止更新页面
+      if (!result.ok) { // 服务端发现字段已变化时保留草稿
+        toast.error(result.message); // 错误来自固定的服务端消息
+        return;
+      }
+      setCredentialDraft(null); // 保存后立刻清除输入值
+      toast.show("已保存 MCP 凭据", { variant: "success" }); // 确认本次补配结果
+      void loadList(); // 刷新待补状态与启用按钮
+    } catch {
+      if (!unmountedRef.current) toast.error("保存 MCP 凭据失败，请重试"); // 不显示可能包含输入值的异常
+    } finally {
+      savingCredentialsRef.current = false; // 结束本次提交
+      if (!unmountedRef.current) setSavingCredentials(false); // 恢复仍挂载的表单
+    }
+  }; // 原手动新增表单继续走完整保存
 
   const budgetLimitBytes = activeEndpoint?.mode === "meta-tool" ? META_TOOL_MAX_UTF8_BYTES : TRANSPARENT_WARN_UTF8_BYTES; // 当前模式对应的字节阈值
   const isOverTransparentWarn = Boolean(
@@ -799,6 +831,18 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
                       工具 {server.toolCount} · rev {server.configRevision}
                     </Text>
                   </View>
+                  {server.needsCredentials && ( // 缺失时在上游行直接进入补配
+                    <Pressable
+                      testID={`pcc-mcp-credentials-btn-${server.serverId}`} // QA 使用真实行入口
+                      accessibilityRole="button" // 提供键盘与读屏操作
+                      accessibilityState={{ expanded: credentialDraft?.serverId === server.serverId }} // 展示当前表单状态
+                      disabled={savingCredentials} // 保存期间不切换编辑目标
+                      onPress={() => setCredentialDraft((draft) => draft?.serverId === server.serverId ? null : { serverId: server.serverId, values: {} })} // 再次点击或切行时清空旧值
+                      style={[styles.button, { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface1 }]} // 复用现有行内按钮
+                    >
+                      <Text style={[styles.buttonText, { color: theme.colors.statusWarning }]}>待补凭据</Text>
+                    </Pressable>
+                  )}
                   {server.dependsOnMagpie && ( // 显式标注依赖外部 Magpie 3425
                     <View
                       testID={`pcc-mcp-magpie-dep-${server.serverId}`} // Magpie 依赖徽标标识
@@ -834,6 +878,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
                   <Pressable // 全局启停按钮
                     testID={`pcc-mcp-toggle-btn-${server.serverId}`} // 启停按钮标识
                     accessibilityRole="button" // 按钮语义
+                    disabled={!server.enabled && server.needsCredentials} // 待补齐时仅允许停用
                     onPress={() => {
                       void handleToggleGlobalEnabled(server); // 切换全局 enabled
                     }}
@@ -859,6 +904,39 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
               <Text style={[styles.subTitle, { color: theme.colors.foregroundMuted }]}>
                 入口：{server.url ?? server.command ?? "-"}
               </Text>
+
+              {credentialDraft?.serverId === server.serverId && server.needsCredentials && ( // 表单只显示当前上游仍缺失的输入
+                <View style={styles.rowWrap}>
+                  {(server.missingCredentials ?? []).map((field) => { // 不渲染已填凭据的值
+                    const id = `${field.scope}:${field.key}`; // 保证同名 env/header 的草稿彼此独立
+                    return (
+                      <TextInput
+                        key={id} // 同一字段保持输入焦点
+                        accessibilityLabel={`MCP 凭据 ${field.key}`} // 按字段名识别输入
+                        placeholder={field.key} // 用户知道需补哪一项
+                        placeholderTextColor={theme.colors.foregroundMuted} // 适配宿主深浅主题
+                        style={[styles.input, { color: theme.colors.foreground, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]} // 复用现有输入样式
+                        secureTextEntry // 不直接显示凭据
+                        autoComplete="off" // 避免浏览器自动回填账户
+                        autoCapitalize="none" // 不修改令牌大小写
+                        autoCorrect={false} // 关闭令牌拼写纠正
+                        editable={!savingCredentials} // 提交期间暂时冻结输入
+                        value={credentialDraft.values[id] ?? ""} // 只展示本次本地草稿
+                        onChangeText={(value) => setCredentialDraft((draft) => draft?.serverId === server.serverId ? { ...draft, values: { ...draft.values, [id]: value } } : draft)} // 旧行不能写入新行
+                      />
+                    );
+                  })}
+                  <Pressable
+                    accessibilityRole="button" // 复用行内操作语义
+                    testID={`pcc-mcp-credentials-save-${server.serverId}`} // 供后续窄窗与存储验证
+                    disabled={savingCredentials || !Object.values(credentialDraft.values).some((value) => value.trim())} // 禁止空提交
+                    onPress={() => { void saveCredentials(server); }} // 使用既有 MCP 编辑 RPC
+                    style={[styles.button, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface1 }]} // 保留主题对比度
+                  >
+                    <Text style={[styles.buttonText, { color: theme.colors.accent }]}>{savingCredentials ? "保存中…" : "保存凭据"}</Text>
+                  </Pressable>
+                </View>
+              )}
 
               {server.lastError && ( // 展示脱敏后的最近故障原因
                 <Text testID={`pcc-mcp-error-${server.serverId}`} style={[styles.subTitle, { color: theme.colors.statusDanger }]}>

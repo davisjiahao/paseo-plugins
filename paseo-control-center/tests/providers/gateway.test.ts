@@ -1876,3 +1876,24 @@ describe("M1 Providers & LLM Gateway (TC-PCC-pcc-010..015)", () => {
     }
   });
 });
+
+it("QI-03 CR4 · 历史空白 Key 拦截启用、路由组、模型目录和转发", async () => { // 借真实网关覆盖已存在的无效值
+  const h = await createGatewayHarness(); // 启动隔离回环网关
+  try {
+    const rpc = (name: string, input: object) => h.sandbox.host.invokeRpc<object, any>(name, input); // 复用注册契约与校验
+    const input = { label: "Fixture blank", protocol: "openai_chat", baseUrl: "http://127.0.0.1:1/v1", models: ["fixture-routing-model"] }; // 避免真实网络与凭据
+    const created = await rpc("pcc.providers.upsert_account", { ...input, apiKey: "fixture-original" }); // 先创建正常账号
+    const accountId = created.account.accountId; // 获取实际账号 ID
+    await h.runtime.ctx.secrets.set(`provider:${accountId}:api_key`, "api_key", " \t "); // 模拟旧版本落盘的空白值
+    const headers = { Authorization: `Bearer ${h.gatewayToken}` }; // 使用隔离网关返回的凭据
+    const models = await fetch(`http://127.0.0.1:${h.port}/v1/models`, { headers }); // 读取实际模型目录
+    assert.equal((await models.text()).includes("fixture-routing-model"), false); // 不能宣告空白凭据模型
+    assert.equal((await rpc("pcc.providers.toggle_account", { accountId, disabled: false })).code, "API_KEY_REQUIRED"); // 独立启用入口拒绝
+    assert.equal((await rpc("pcc.providers.upsert_group", { name: "Fixture", modelAlias: "fixture-group", members: [{ accountId, upstreamModel: "fixture-routing-model" }] })).code, "API_KEY_REQUIRED"); // 禁止加入新组
+    const response = await fetch(`http://127.0.0.1:${h.port}/v1/chat/completions`, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ model: "fixture-routing-model", messages: [{ role: "user", content: "fixture" }] }) }); // 触发网关路由
+    assert.equal(response.status, 503); // 在选路阶段就拒绝无可用账号
+    await assert.rejects(rpc("pcc.providers.upsert_account", { ...input, apiKey: " \t " })); // 空白 API Key 无法通过新保存
+  } finally { // 释放本地网关
+    await h.cleanup(); // 仅读写沙箱自身目录
+  }
+});

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"; // 引入 React 状态与回调钩子
-import { Pressable, Text, View } from "react-native"; // 引入 React Native 核心组件
+import { Pressable, Text, useWindowDimensions, View } from "react-native"; // 引入 React Native 核心组件与窗口尺寸响应式钩子
 import { useRpc, useSubscription, type PluginScreenProps } from "@getpaseo/plugin/client"; // 引入 Paseo 客户端 RPC、订阅与 Screen 属性类型
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui"; // 引入宿主 UI 控件
 import { DEFAULT_GATEWAY_PORT, LOCALHOST_BIND_HOST } from "../../shared/constants"; // 引入默认端口与回环地址常量
@@ -27,10 +27,11 @@ import { tabDefinition as hooksTab } from "../tabs/hooks"; // 引入 M4 Hooks Ta
 import { tabDefinition as mcpTab } from "../tabs/mcp"; // 引入 M2 MCP Tab 空壳槽
 import { tabDefinition as providersTab } from "../tabs/providers"; // 引入 M1 Providers Tab 空壳槽
 import { tabDefinition as skillsTab } from "../tabs/skills"; // 引入 M3 Skills Tab 空壳槽
+import { QuickImportModal } from "./QuickImportModal"; // 引入跨工具快速导入弹窗
 import { TakeoverModal } from "./TakeoverModal"; // 引入接管预览确认弹窗
 import { shellStyles } from "./styles"; // 引入公共壳层样式
 
-// 改动原因：实现 Control Center 主全屏壳层 ControlCenterScreen；业务背景：集成运行态状态栏、端口冲突横幅、4 个零冲突 Tab 槽位与 6 目标接管/还原闭环操作（03 §2.4/§8.2 / TC-001/002/008/025）；影响范围：client/shell/
+// 改动原因：按方案 A 优化 ControlCenterScreen 首屏信息层级、窄窗/深浅主题适配并接入「导入配置」主 CTA 与折叠式安全诊断栏；业务背景：QI-01 首页与 MCP 快速导入闭环（01 PRD / 03 CONTRACT4 / TC-QI-01/02/11）；影响范围：client/shell/
 
 const TAB_DEFINITIONS: readonly ClientTabDefinition[] = [ // 固定 4-Tab 装配顺序（M1–M4 原地替换对应文件）
   providersTab,
@@ -73,7 +74,26 @@ function statusBadgeTone( // 按六态探测结果映射主题语义色
   }
 }
 
-export function ControlCenterScreen({ theme, params }: PluginScreenProps) { // Paseo 主控全屏组件
+function statusBadgeLabel(status: TargetInspection["status"]): string { // 将六态英文枚举映射为方案 A 精简中文状态标签
+  switch (status) {
+    case "TakenOver":
+      return "已接管";
+    case "Magpie-Managed":
+      return "Magpie 托管";
+    case "Drifted":
+      return "配置漂移";
+    case "ParseError":
+      return "解析错误";
+    case "Missing":
+      return "未检测到";
+    default:
+      return "未接管";
+  }
+}
+
+export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps) { // Paseo 主控全屏组件
+  const { width: windowWidth } = useWindowDimensions(); // 监听宿主视口宽度以自适应窄窗布局
+  const isCompact = Boolean(layout?.compact) || windowWidth < 640; // 同时响应宿主 compact 标志与窄视口断点
   const toast = useToast(); // 宿主提示吐司
   const fetchRuntimeStatus = useRpc(runtimeStatusRpc); // 拉取运行态 RPC
   const restartRuntime = useRpc(runtimeRestartRpc); // 重试启动数据面 RPC
@@ -97,6 +117,8 @@ export function ControlCenterScreen({ theme, params }: PluginScreenProps) { // P
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]); // 历史快照列表
   const [refreshing, setRefreshing] = useState(false); // 刷新中状态
   const [restoreBanner, setRestoreBanner] = useState<string | null>(null); // 最近一次还原结果或恢复指引文案
+  const [quickImportOpen, setQuickImportOpen] = useState(false); // 快速导入弹窗开关
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false); // 底部「安全与运行诊断」默认折叠
 
   // 接管预览弹窗局部状态
   const [modalTarget, setModalTarget] = useState<TargetInspection | null>(null); // 待接管目标
@@ -277,7 +299,7 @@ export function ControlCenterScreen({ theme, params }: PluginScreenProps) { // P
       style={[shellStyles.root, { backgroundColor: theme.colors.surface0 }]}
       contentContainerStyle={shellStyles.scrollContent}
     >
-      {/* 1. 顶部数据面状态栏 */}
+      {/* 1. 顶部方案 A 精简概览与主导入 CTA */}
       <View
         style={[
           shellStyles.headerCard,
@@ -287,66 +309,95 @@ export function ControlCenterScreen({ theme, params }: PluginScreenProps) { // P
         <View style={shellStyles.headerRow}>
           <View style={shellStyles.titleGroup}>
             <Icon name="SlidersHorizontal" size={20} color={theme.colors.accent} />
-            <View>
-              <Text style={[shellStyles.titleText, { color: theme.colors.foreground }]}>
-                Paseo Control Center
-              </Text>
-              <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
-                本地 AI 控制面（单端口回环数据面 · 只读体检 · 显式接管与快照还原）
+            <Text style={[shellStyles.titleText, { color: theme.colors.foreground }]}>
+              Paseo 控制中心
+            </Text>
+            <View
+              style={[
+                shellStyles.badge,
+                {
+                  borderColor: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger,
+                  backgroundColor: theme.colors.surface2,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  shellStyles.badgeText,
+                  { color: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger },
+                ]}
+              >
+                {runtimeStatus.ready
+                  ? isCompact
+                    ? `● :${runtimeStatus.activePort}`
+                    : `● 运行中 · :${runtimeStatus.activePort}`
+                  : `● 未就绪 · :${runtimeStatus.configuredPort}`}
               </Text>
             </View>
           </View>
 
-          <Pressable
-            testID="pcc-refresh-btn"
-            accessibilityRole="button"
-            onPress={() => {
-              void refreshAll(); // 手动只读刷新
-            }}
-            style={[
-              shellStyles.button,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
-            ]}
-          >
-            <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
-            <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>
-              {refreshing ? "刷新中..." : "只读刷新"}
-            </Text>
-          </Pressable>
-        </View>
-
-        <View style={shellStyles.metaRow}>
-          <View
-            style={[
-              shellStyles.badge,
-              {
-                borderColor: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger,
-                backgroundColor: theme.colors.surface2,
-              },
-            ]}
-          >
-            <Text
+          <View style={shellStyles.actionRow}>
+            <Pressable
+              testID="pcc-refresh-btn"
+              accessibilityRole="button"
+              onPress={() => {
+                void refreshAll(); // 手动只读刷新
+              }}
               style={[
-                shellStyles.badgeText,
-                { color: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger },
+                shellStyles.button,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
               ]}
             >
-              {runtimeStatus.ready
-                ? `运行中 ${runtimeStatus.bindHost}:${runtimeStatus.activePort}`
-                : `未就绪（期望端口 ${runtimeStatus.configuredPort}）`}
-            </Text>
-          </View>
-          <View
-            style={[
-              shellStyles.badge,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
-            ]}
-          >
-            <Text style={[shellStyles.badgeText, { color: theme.colors.foregroundMuted }]}>
-              Gateway Token #{runtimeStatus.gatewayTokenEpoch} ({runtimeStatus.gatewayTokenMasked})
-            </Text>
+              <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
+              {!isCompact && (
+                <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>
+                  {refreshing ? "刷新中..." : "刷新"}
+                </Text>
+              )}
+            </Pressable>
+
+            {!isCompact && (
+              <Pressable
+                testID="pcc-quick-import-btn"
+                accessibilityRole="button"
+                onPress={() => setQuickImportOpen(true)}
+                style={[
+                  shellStyles.primaryCtaButton,
+                  { borderColor: theme.colors.accent, backgroundColor: theme.colors.accent },
+                ]}
+              >
+                <Icon name="Plus" size={15} color={theme.colors.accentForeground} />
+                <Text style={[shellStyles.buttonText, { color: theme.colors.accentForeground }]}>
+                  导入配置
+                </Text>
+              </Pressable>
+            )}
           </View>
         </View>
+
+        {!isCompact && (
+          <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
+            统一管理模型账号、MCP 服务、Skills 与受管工具配置
+          </Text>
+        )}
+
+        {isCompact && (
+          <Pressable
+            testID="pcc-quick-import-btn"
+            accessibilityRole="button"
+            onPress={() => setQuickImportOpen(true)}
+            style={[
+              shellStyles.primaryCtaButton,
+              shellStyles.primaryCtaButtonCompact,
+              { borderColor: theme.colors.accent, backgroundColor: theme.colors.accent },
+            ]}
+          >
+            <Icon name="Plus" size={16} color={theme.colors.accentForeground} />
+            <Text style={[shellStyles.buttonText, { color: theme.colors.accentForeground, fontSize: 13 }]}>
+              从本地工具导入配置
+            </Text>
+          </Pressable>
+        )}
       </View>
 
       {/* 2. 端口冲突或 Vault 故障横幅（稳定 testID: pcc-port-conflict-banner） */}
@@ -432,16 +483,21 @@ export function ControlCenterScreen({ theme, params }: PluginScreenProps) { // P
         }}
       />
 
-      {/* 5. 6 受管目标配置接管与快照还原矩阵 */}
+      {/* 5. 工具接管矩阵（6 受管 CLI 配置状态与显式接管/一键还原） */}
       <View
         style={[
           shellStyles.sectionCard,
           { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
         ]}
       >
-        <Text style={[shellStyles.sectionTitle, { color: theme.colors.foreground }]}>
-          受管 CLI 配置状态与显式接管（6 目标）
-        </Text>
+        <View style={{ gap: 2 }}>
+          <Text style={[shellStyles.sectionTitle, { color: theme.colors.foreground }]}>
+            工具接管
+          </Text>
+          <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
+            点击「预览接管」可查看脱敏差异，已接管工具支持一键还原快照
+          </Text>
+        </View>
 
         {restoreBanner && (
           <View
@@ -455,21 +511,22 @@ export function ControlCenterScreen({ theme, params }: PluginScreenProps) { // P
           </View>
         )}
 
-        {targets.map((target) => {
-          const tone = statusBadgeTone(target.status, theme); // 获取状态语义色
-          const latestSnapshot = latestSnapshotByTarget.get(target.targetId); // 查找最新可还原源快照
-          return (
-            <View
-              key={target.targetId}
-              testID={`pcc-target-row-${target.targetId}`}
-              style={[
-                shellStyles.targetRow,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-              ]}
-            >
-              <View style={shellStyles.targetRowHeader}>
-                <View style={shellStyles.titleGroup}>
-                  <Text style={[shellStyles.sectionTitle, { color: theme.colors.foreground }]}>
+        <View style={shellStyles.targetGrid}>
+          {targets.map((target) => {
+            const tone = statusBadgeTone(target.status, theme); // 获取状态语义色
+            const latestSnapshot = latestSnapshotByTarget.get(target.targetId); // 查找最新可还原源快照
+            return (
+              <View
+                key={target.targetId}
+                testID={`pcc-target-row-${target.targetId}`}
+                style={[
+                  shellStyles.targetRow,
+                  isCompact ? shellStyles.targetCardCompact : shellStyles.targetCardWide,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                ]}
+              >
+                <View style={shellStyles.targetRowHeader}>
+                  <Text numberOfLines={1} style={[shellStyles.sectionTitle, { color: theme.colors.foreground, flexShrink: 1 }]}>
                     {target.displayName}
                   </Text>
                   <View
@@ -478,52 +535,126 @@ export function ControlCenterScreen({ theme, params }: PluginScreenProps) { // P
                       { borderColor: tone, backgroundColor: theme.colors.surface1 },
                     ]}
                   >
-                    <Text style={[shellStyles.badgeText, { color: tone }]}>{target.status}</Text>
+                    <Text style={[shellStyles.badgeText, { color: tone }]}>{statusBadgeLabel(target.status)}</Text>
                   </View>
                 </View>
 
-                <View style={shellStyles.actionRow}>
-                  <Pressable
-                    testID={`pcc-preview-btn-${target.targetId}`}
-                    accessibilityRole="button"
-                    onPress={() => openTakeoverModal(target)}
-                    style={[
-                      shellStyles.button,
-                      { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 },
-                    ]}
-                  >
-                    <Text style={[shellStyles.buttonText, { color: theme.colors.accent }]}>预览接管</Text>
-                  </Pressable>
+                <View style={shellStyles.targetRowHeader}>
+                  <Text numberOfLines={1} style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted, flexShrink: 1 }]}>
+                    {target.applicableDimensions.join(" · ")}
+                    {target.magpieRefs.length > 0 ? ` · Magpie ${target.magpieRefs.length}` : ""}
+                    {target.parseErrors.length > 0 ? " · 解析错误" : ""}
+                  </Text>
 
-                  {latestSnapshot && (
+                  <View style={shellStyles.actionRow}>
                     <Pressable
-                      testID={`pcc-restore-btn-${target.targetId}`}
+                      testID={`pcc-preview-btn-${target.targetId}`}
                       accessibilityRole="button"
-                      onPress={() => {
-                        void handleRestoreTarget(target, latestSnapshot); // 触发双前像一键还原
-                      }}
+                      onPress={() => openTakeoverModal(target)}
                       style={[
                         shellStyles.button,
-                        { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                        { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 },
                       ]}
                     >
-                      <Icon name="RotateCcw" size={13} color={theme.colors.foreground} />
-                      <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>一键还原</Text>
+                      <Text style={[shellStyles.buttonText, { color: theme.colors.accent }]}>
+                        {isCompact ? "接管" : "预览接管"}
+                      </Text>
                     </Pressable>
-                  )}
+
+                    {latestSnapshot && (
+                      <Pressable
+                        testID={`pcc-restore-btn-${target.targetId}`}
+                        accessibilityRole="button"
+                        onPress={() => {
+                          void handleRestoreTarget(target, latestSnapshot); // 触发双前像一键还原
+                        }}
+                        style={[
+                          shellStyles.button,
+                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                        ]}
+                      >
+                        <Icon name="RotateCcw" size={13} color={theme.colors.foreground} />
+                        <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>
+                          {isCompact ? "还原" : "一键还原"}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
                 </View>
               </View>
-
-              <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
-                适用维度：{target.applicableDimensions.join(", ")} · 检出 Magpie 引用：{target.magpieRefs.length}
-                {target.parseErrors.length > 0 ? ` · 解析错误：${target.parseErrors[0]?.message}` : ""}
-              </Text>
-            </View>
-          );
-        })}
+            );
+          })}
+        </View>
       </View>
 
-      {/* 6. 接管预览与二次确认弹窗 */}
+      {/* 6. 底部折叠式「安全与运行诊断」详情 */}
+      <Pressable
+        testID="pcc-diagnostics-toggle"
+        accessibilityRole="button"
+        accessibilityState={{ expanded: diagnosticsExpanded }}
+        onPress={() => setDiagnosticsExpanded((prev) => !prev)}
+        style={[
+          shellStyles.diagnosticsToggle,
+          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+        ]}
+      >
+        <View style={shellStyles.titleGroup}>
+          <Icon
+            name={diagnosticsExpanded ? "ChevronDown" : "ChevronRight"}
+            size={15}
+            color={theme.colors.foregroundMuted}
+          />
+          <Text style={[shellStyles.subtitleText, { color: theme.colors.foreground, fontWeight: "600" }]}>
+            安全与运行诊断
+          </Text>
+          <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
+            · 凭据仅存本地 Vault (Token #{runtimeStatus.gatewayTokenEpoch}) · 回环 {runtimeStatus.bindHost}:
+            {runtimeStatus.activePort ?? runtimeStatus.configuredPort}
+          </Text>
+        </View>
+        <Text style={[shellStyles.buttonText, { color: theme.colors.accent }]}>
+          {diagnosticsExpanded ? "收起" : "展开详情"}
+        </Text>
+      </Pressable>
+
+      {diagnosticsExpanded && (
+        <View
+          testID="pcc-diagnostics-panel"
+          style={[
+            shellStyles.diagnosticsPanel,
+            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          ]}
+        >
+          <View style={shellStyles.metaRow}>
+            <View style={[shellStyles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}>
+              <Text style={[shellStyles.badgeText, { color: theme.colors.foregroundMuted }]}>
+                Gateway Token #{runtimeStatus.gatewayTokenEpoch} ({runtimeStatus.gatewayTokenMasked})
+              </Text>
+            </View>
+            <View style={[shellStyles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}>
+              <Text style={[shellStyles.badgeText, { color: theme.colors.foregroundMuted }]}>
+                配置版本 v{runtimeStatus.configVersion}
+              </Text>
+            </View>
+          </View>
+          <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
+            所有导入来源均按只读方式扫描且绝不修改源工具配置；API Key 与敏感环境变量隔离保存在 0600 SecretsVault，新导入 MCP 默认保持禁用态。
+          </Text>
+        </View>
+      )}
+
+      {/* 7. 跨工具快速导入弹窗 */}
+      <QuickImportModal
+        open={quickImportOpen}
+        theme={theme}
+        compact={isCompact}
+        onImported={() => {
+          void refreshAll();
+        }}
+        onClose={() => setQuickImportOpen(false)}
+      />
+
+      {/* 8. 接管预览与二次确认弹窗 */}
       <TakeoverModal
         open={modalTarget !== null}
         theme={theme}

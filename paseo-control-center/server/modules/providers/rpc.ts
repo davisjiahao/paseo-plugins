@@ -1,3 +1,4 @@
+import { hasNonBlankSecret } from "../../core/redactor"; // 与 Vault 管理面统一空白凭据判定
 import crypto from "node:crypto"; // 引入随机 ID 生成器供账号与路由组创建
 import http from "node:http"; // 引入原生 HTTP 客户端执行连通性探测
 import https from "node:https"; // 引入原生 HTTPS 客户端执行连通性探测
@@ -129,6 +130,9 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       if (!existing && !input.apiKey) {
         return { ok: false as const, code: "API_KEY_REQUIRED", message: "新增 API Key 账号必须提供 apiKey" };
       }
+      if (existing && existing.authType === "api_key" && input.disabled === false && !input.apiKey && !hasNonBlankSecret(ctx.secrets.get(existing.secretRef))) { // 缺少有效 Key 的待补凭据账号禁止通过编辑直接启用（QI-02 CONTRACT3）
+        return { ok: false as const, code: "API_KEY_REQUIRED", message: "该账号尚未配置有效 API Key，请先填写 API Key 后再启用" };
+      }
       if (input.apiKey) {
         await ctx.secrets.set(secretRef, "api_key", input.apiKey);
       }
@@ -209,6 +213,9 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       if (!existing) {
         return { ok: false as const, code: "ACCOUNT_NOT_FOUND", message: `未找到账号: ${input.accountId}` };
       }
+      if (!input.disabled && existing.authType === "api_key" && !hasNonBlankSecret(ctx.secrets.get(existing.secretRef))) { // 首次填入有效 API Key 前禁止启用（QI-02 CONTRACT3）
+        return { ok: false as const, code: "API_KEY_REQUIRED", message: "该账号尚未配置有效 API Key，请先补充凭据后再启用" };
+      }
       let updated!: StoredUpstreamAccount;
       await store.mutate((section) => {
         const idx = section.accounts.findIndex((a) => a.accountId === input.accountId);
@@ -233,7 +240,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       return { ok: false, latencyMs: 0, message: `未找到账号: ${input.accountId}` };
     }
     const token = ctx.secrets.get(acct.secretRef);
-    if (!token) {
+    if (!hasNonBlankSecret(token)) { // 取值后再验证，防止并发换成空白值时仍转发
       return { ok: false, latencyMs: Math.max(0, ctx.clock.monotonicNow() - startMs), message: "凭据库中缺少该账号凭据" };
     }
     const res = await probeUpstreamAccount(acct, token, input.model);
@@ -245,9 +252,20 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
     };
   });
 
-  server.handle(providersUpsertGroupRpc, async (input) => { // 6. 新增或更新路由组（严格拒绝重名路由组 DUPLICATE_ROUTING_GROUP）
+  server.handle(providersUpsertGroupRpc, async (input) => { // 6. 新增或更新路由组（重名拒绝，且拒绝未补凭据账号加入路由）
     const groupId = input.groupId ?? `grp_${crypto.randomBytes(5).toString("hex")}`;
     const current = store.getHotSection();
+    const accountById = new Map(current.accounts.map((a) => [a.accountId, a])); // 索引现有账号以核对凭据就绪状态
+    for (const member of input.members) { // 校验每个成员是否具备可用凭据（QI-02 CONTRACT3）
+      const acct = accountById.get(member.accountId);
+      if (acct && acct.authType === "api_key" && !hasNonBlankSecret(ctx.secrets.get(acct.secretRef))) {
+        return {
+          ok: false as const,
+          code: "API_KEY_REQUIRED",
+          message: `账号 ${acct.label} 尚未配置有效 API Key，首次填入前禁止加入路由组`,
+        };
+      }
+    }
     const conflict = current.groups.find((g) => g.name === input.name && g.groupId !== groupId);
     if (conflict) {
       return {

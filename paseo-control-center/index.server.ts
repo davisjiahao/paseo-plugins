@@ -34,6 +34,7 @@ import { FileSecretsVault } from "./server/core/secrets-vault"; // 引入 0600 �
 import { FileSnapshotService } from "./server/core/snapshot-service"; // 引入不可变快照服务
 import { TakeoverTransactionManager } from "./server/core/takeover-tx"; // 引入接管与双前像还原事务管理器
 import { registerHooksModule } from "./server/modules/hooks"; // 引入 M4 Hooks 空壳槽
+import { registerImportsModule } from "./server/modules/imports"; // 引入 QI-01 跨工具快速导入模块
 import { registerMcpModule } from "./server/modules/mcp"; // 引入 M2 MCP 空壳槽
 import { registerProvidersModule } from "./server/modules/providers"; // 引入 M1 Providers 空壳槽
 import { registerSkillsModule } from "./server/modules/skills"; // 引入 M3 Skills 空壳槽
@@ -357,12 +358,13 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     );
   });
 
-  // ==================== 装配 4 个业务模块空壳槽（M1–M4 原地替换零改入口） ====================
+  // ==================== 装配业务模块（含 M1–M4 与快速导入模块） ====================
   const registrars: readonly ServerModuleRegistrar[] = overrides.modules ?? [
     registerProvidersModule,
     registerMcpModule,
     registerSkillsModule,
     registerHooksModule,
+    registerImportsModule,
   ];
   const modulePromises: Array<Promise<void>> = []; // 收集可能异步初始化的模块挂载 Promise
   for (const registerModule of registrars) { // 按顺序挂载 4 个业务模块

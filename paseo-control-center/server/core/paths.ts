@@ -147,6 +147,10 @@ export class PathResolver { // 统一管理 Control Center 与 6 受管目标全
     return path.join(this.xdgConfigHome(), "magpie");
   }
 
+  ccSwitchDbPath(): string { // 外部并存 CC Switch SQLite 主库路径（严格只读，QI-02 新增）
+    return path.join(this.homeDir(), ".cc-switch", "cc-switch.db"); // 基于可注入 homeDir 解析 ~/.cc-switch/cc-switch.db
+  }
+
   skillsAuthorityDir(): string { // Skills 权威源目录 ~/.agents/skills/
     return path.join(this.homeDir(), ".agents", "skills");
   }

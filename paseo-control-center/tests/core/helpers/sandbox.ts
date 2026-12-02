@@ -214,9 +214,12 @@ export async function occupyLoopbackPort(port: number, label: string): Promise<O
     });
   });
 
+  const address = server.address(); // 读取操作系统实际绑定的端口
+  if (!address || typeof address === "string") throw new Error("测试占位未绑定回环 TCP 端口"); // 明确拒绝非 TCP 句柄
+  const activePort = address.port; // port=0 时此值是已分配的动态端口
   const verifyAlive = async (): Promise<{ alive: boolean; reply: string }> => { // 主动建立 TCP 连接发送 PING 核验占位存活
     return new Promise((resolve) => {
-      const client = net.createConnection({ host: "127.0.0.1", port }, () => { // 连接占位端口
+      const client = net.createConnection({ host: "127.0.0.1", port: activePort }, () => { // 连接实际动态占位端口
         client.write("PING\n"); // 发送探针
       });
       let reply = ""; // 累积响应文本
@@ -254,7 +257,7 @@ export async function occupyLoopbackPort(port: number, label: string): Promise<O
     });
   };
 
-  return { port, label, owned: true, pid, startedAt, verifyAlive, close }; // 返回完整占位控制句柄
+  return { port: activePort, label, owned: true, pid, startedAt, verifyAlive, close }; // 返回实际绑定端口
 }
 
 /**

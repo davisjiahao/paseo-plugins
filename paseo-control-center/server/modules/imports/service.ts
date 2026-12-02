@@ -1,0 +1,817 @@
+import { deleteUnreferencedMcpSecrets, runWithMcpWriteLock } from "../mcp/write-lock"; // 与手动编辑、旧 Magpie 入口共用串行边界
+import { hasInlineMcpCredentials } from "../mcp/inline-credentials"; // 在配置写入边界再次隔离内联凭据
+import crypto from "node:crypto"; // 引入随机令牌生成 previewToken
+import type {
+  ImportApplyOutcome,
+  ImportItemKind,
+  ImportPreviewItem,
+  ImportPreviewStatus,
+  ImportSourceId,
+  ImportSourcePreview,
+} from "../../../shared/rpc"; // 引入快速导入共享 RPC 契约类型
+import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 Magpie 3425 URL 检测函数
+import type { ModuleContext } from "../../core/module-context"; // 引入 T0 冻结模块上下文
+import { isEnvPlaceholderValue } from "../../core/redactor"; // 引入环境变量占位符识别
+import { buildMcpSecretRef, isSensitiveKeyValue } from "../mcp/magpie-importer"; // 复用确定性 SecretRef 构造与敏感项判定
+import {
+  allocateNextServerRevision,
+  DEFAULT_REGISTERED_MCP_AGENTS,
+  normalizeMcpStoredConfig,
+  type McpStoredServer,
+} from "../mcp/types"; // 复用 MCP 存储规整、单调修订号与端点默认列表
+import { getProvidersStore } from "../providers"; // 使用 Provider 管理 RPC 共用的写入入口
+import type { StoredUpstreamAccount } from "../providers/types"; // 复用持久化账号模型
+import { computeProviderCanonicalHash, normalizeProviderKey } from "./provider-readers"; // 统一判重规则
+import { computeMcpCanonicalHash, normalizeMcpKey } from "./mcp-readers"; // 引入规范键与语义摘要函数
+import type {
+  EvaluatedImportCandidate,
+  ImportCandidate,
+  ParsedMcpImportCandidate,
+  ParsedProviderImportCandidate, // 计划写入的 Provider 候选只在服务端保留
+  SourceReader,
+  SourceReadResult,
+} from "./types"; // 引入导入模块内部类型
+
+// 改动原因：实现快速导入核心服务 QuickImportService（预览令牌 TTL/LRU 缓存、跨源判重与冲突检测、写锁内漂移复核与孤立 SecretRef 清理）；业务背景：保障预览严格只读、提交原子线性化并发安全、新导入 MCP 默认禁用且零明文泄露（03 CONTRACT1-3 / TC-QI-03/05/06/08/09）；影响范围：server/modules/imports/
+
+const PREVIEW_TTL_MS = 5 * 60 * 1_000; // 预览令牌固定 5 分钟有效期（CONTRACT1）
+const PREVIEW_MAX_SESSIONS = 32; // 进程内最多缓存 32 份预览会话（LRU 淘汰）
+
+interface StoredPreviewEntry { // 缓存在服务端预览会期内的条目快照（仅留摘要，不回传客户端）
+  readonly itemId: string;
+  readonly sourceId: ImportSourceId;
+  readonly kind: ImportItemKind;
+  readonly safeName: string;
+  readonly normalizedKey: string;
+  readonly itemDigest: string;
+  readonly status: ImportPreviewStatus;
+}
+
+interface PreviewSession { // 单次预览会期元数据
+  readonly token: string;
+  readonly createdAtMs: number;
+  readonly items: Map<string, StoredPreviewEntry>;
+  readonly sourceOrder: readonly { sourceId: ImportSourceId; displayName: string }[];
+}
+
+export interface QuickImportPreviewResult {
+  readonly ok: true;
+  readonly previewToken: string;
+  readonly expiresAt: string;
+  readonly sources: ImportSourcePreview[];
+}
+
+export type QuickImportApplyResult =
+  | {
+      readonly ok: true;
+      readonly summary: {
+        imported: number;
+        existing: number;
+        conflict: number;
+        stale: number;
+        unsupported: number;
+        failed: number;
+      };
+      readonly results: Array<{
+        itemId: string;
+        sourceId: ImportSourceId;
+        kind: ImportItemKind;
+        safeName: string;
+        outcome: ImportApplyOutcome;
+        message?: string;
+      }>;
+      readonly bySource: Array<{
+        sourceId: ImportSourceId;
+        displayName: string;
+        imported: number;
+        existing: number;
+        conflict: number;
+        stale: number;
+        unsupported: number;
+        failed: number;
+      }>;
+      readonly importedServerIds: string[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: "PREVIEW_EXPIRED" | "PREVIEW_NOT_FOUND" | "APPLY_WRITE_FAILED" | "INVALID_SELECTION";
+      readonly message: string;
+    };
+
+export class QuickImportService { // 跨工具快速导入只读预览与线性化写入服务
+  private readonly ctx: ModuleContext; // T0 模块上下文
+  private readonly readers: readonly SourceReader[]; // 注册来源读取器集合（QI-01 为 6 源 MCP，QI-02 可扩展 Provider）
+  private readonly sessions = new Map<string, PreviewSession>(); // LRU 预览会期缓存
+
+  constructor(deps: { ctx: ModuleContext; readers: readonly SourceReader[] }) {
+    this.ctx = deps.ctx;
+    this.readers = deps.readers;
+  }
+
+  private resolveExistingMcpHashes(): Map<string, string> { // 读取现有 MCP 配置并还原 Vault 凭据计算语义摘要（只读内存查表）
+    const cfg = normalizeMcpStoredConfig(this.ctx.config.read<unknown>("mcp"));
+    const byKey = new Map<string, string>();
+
+    for (const srv of cfg.servers) {
+      const mergedEnv: Record<string, string> = { ...(srv.env ?? {}) };
+      for (const [k, ref] of Object.entries(srv.envSecretRefs ?? {})) {
+        const val = this.ctx.secrets.get(ref);
+        if (val !== undefined) mergedEnv[k] = val;
+      }
+      const mergedHeaders: Record<string, string> = { ...(srv.headers ?? {}) };
+      for (const [k, ref] of Object.entries(srv.headerSecretRefs ?? {})) {
+        const val = this.ctx.secrets.get(ref);
+        if (val !== undefined) mergedHeaders[k] = val;
+      }
+
+      const canonicalHash = computeMcpCanonicalHash({
+        transport: srv.transport,
+        command: srv.command,
+        args: srv.args,
+        cwd: srv.cwd,
+        url: srv.url,
+        env: Object.keys(mergedEnv).length > 0 ? mergedEnv : undefined,
+        headers: Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined,
+      });
+
+      byKey.set(normalizeMcpKey(srv.serverId), canonicalHash); // ID 用于锁内等价判重
+      const nameKey = normalizeMcpKey(srv.name);
+      if (!byKey.has(nameKey)) {
+        byKey.set(nameKey, canonicalHash); // 名称冲突只需比较摘要
+      }
+    }
+    return byKey;
+  }
+
+  private resolveExistingProviderHashes(accounts = getProvidersStore(this.ctx)?.getHotSection().accounts ?? []): Map<string, string> { // 从现有账号和 Vault 读取判重数据
+    const hashes = new Map<string, string>(); // 仅缓存键与服务端摘要
+    for (const account of accounts) { // 管理页创建的同名旧账号也参与判断
+      const key = normalizeProviderKey(account.protocol, account.label); // 使用与来源相同的规范键
+      const apiKey = account.authType === "api_key" ? this.ctx.secrets.get(account.secretRef) : undefined; // OAuth 凭据完全不参与读取
+      const digest = computeProviderCanonicalHash({ ...account, apiKey }); // 按现有持久化语义比较
+      const previous = hashes.get(key); // 已有异构同名项时始终维持冲突
+      hashes.set(key, previous !== undefined && previous !== digest ? "" : digest); // 空串代表多条既有配置不一致
+    } // 保留现有账号不覆盖
+    return hashes; // 摘要不会序列化给客户端
+  }
+
+  private async scanActiveSources(filter?: {
+    sourceIds?: readonly ImportSourceId[];
+    kinds?: readonly ImportItemKind[];
+  }): Promise<Array<{ reader: SourceReader; readResult: SourceReadResult }>> { // 严格只读并发扫描目标来源
+    const sourceFilter = filter?.sourceIds?.length ? new Set(filter.sourceIds) : null;
+    const kindFilter = filter?.kinds?.length ? new Set(filter.kinds) : null;
+    const activePort = this.ctx.getRuntimeStatus().activePort ?? this.ctx.getRuntimeStatus().configuredPort;
+    const readerCtx = {
+      paths: this.ctx.paths,
+      redactor: this.ctx.redactor,
+      activePort,
+      env: this.ctx.paths.getEnv(),
+    };
+
+    const selectedReaders = this.readers.filter(
+      (r) => (!sourceFilter || sourceFilter.has(r.sourceId)) && (!kindFilter || kindFilter.has(r.kind)),
+    );
+
+    const results = await Promise.all(
+      selectedReaders.map(async (reader) => {
+        try {
+          const readResult = await reader.read(readerCtx);
+          return { reader, readResult };
+        } catch {
+          return {
+            reader,
+            readResult: {
+              status: "error" as const,
+              errorMessage: `${reader.displayName} 读取失败，已跳过该来源`,
+              candidates: [],
+            },
+          };
+        }
+      }),
+    );
+
+    return results;
+  }
+
+  private evaluateCandidates(allCandidates: readonly ImportCandidate[]): Map<string, EvaluatedImportCandidate> { // 结合既有持久化配置与跨源/同源批内条目评估五态
+    const existingMcp = this.resolveExistingMcpHashes();
+    const existingProviders = this.resolveExistingProviderHashes(); // Provider 使用独立的协议与标签键空间
+    const evaluated = new Map<string, EvaluatedImportCandidate>();
+
+    // 第一轮：判定 unsupported 与与既有持久化配置（ConfigStore）的 existing / conflict
+    const pendingCrossCheck: ImportCandidate[] = [];
+    for (const c of allCandidates) {
+      if (c.unsupportedReason) {
+        evaluated.set(c.itemId, {
+          candidate: c,
+          status: "unsupported",
+          detailNote: c.unsupportedReason,
+        });
+        continue;
+      }
+
+      if (c.kind === "mcp") {
+        const hit = existingMcp.get(c.normalizedKey);
+        if (hit) {
+          if (hit === c.canonicalHash) {
+            evaluated.set(c.itemId, {
+              candidate: c,
+              status: "existing",
+              detailNote: "与控制中心现有配置一致，默认跳过",
+            });
+          } else {
+            evaluated.set(c.itemId, {
+              candidate: c,
+              status: "conflict",
+              detailNote: "与现有服务同名但配置不同，默认跳过", // 不回显现有记录的原始字段
+            });
+          }
+          continue;
+        }
+      } else { // Provider 判重不与 MCP 同名记录交叉
+        const hit = existingProviders.get(c.normalizedKey); // 比较配置与 Vault 中的 Key
+        if (hit !== undefined) { // 已持久化的同名账号需要保留
+          const same = hit === c.canonicalHash; // 同语义标记为已有
+          evaluated.set(c.itemId, { candidate: c, status: same ? "existing" : "conflict", detailNote: same ? "与现有账号一致，默认跳过" : "与现有账号同名但配置不同，默认跳过" }); // 结果不暴露凭据
+          continue; // 已有和冲突均不可勾选
+        } // 无同名项继续检查批内冲突
+      }
+      pendingCrossCheck.push(c);
+    }
+
+    // 第二轮：同批内按 (kind + normalizedKey) 检测跨源与同源同名冲突（异值全部标 conflict）
+    const groups = new Map<string, ImportCandidate[]>();
+    for (const c of pendingCrossCheck) {
+      const groupKey = `${c.kind}:${c.normalizedKey}`;
+      const list = groups.get(groupKey) ?? [];
+      list.push(c);
+      groups.set(groupKey, list);
+    }
+
+    for (const group of groups.values()) {
+      const distinctHashes = new Set(group.map((g) => g.canonicalHash));
+      if (distinctHashes.size > 1) {
+        for (const c of group) {
+          evaluated.set(c.itemId, {
+            candidate: c,
+            status: "conflict",
+            detailNote: "同批来源中存在同名异构冲突配置，默认跳过不覆盖",
+          });
+        }
+        continue;
+      }
+
+      for (let i = 0; i < group.length; i += 1) {
+        const c = group[i]!;
+        if (i > 0) {
+          evaluated.set(c.itemId, {
+            candidate: c,
+            status: "existing",
+            detailNote: "与其他来源配置完全一致，批内自动去重跳过",
+          });
+          continue;
+        }
+        if (c.needsCredentials) {
+          evaluated.set(c.itemId, {
+            candidate: c,
+            status: "needs_credentials",
+            detailNote: c.kind === "provider" ? "缺少可迁移的 API Key，导入后保存为禁用态" : "存在未解析环境变量引用，导入后保存为禁用态待补配", // 按候选类别提示补配内容
+          });
+        } else {
+          evaluated.set(c.itemId, {
+            candidate: c,
+            status: "new",
+            detailNote: c.sourceDisabled ? "源工具已禁用，导入后保持禁用态" : c.kind === "mcp" ? "新导入后默认保存为禁用态" : "可导入到 Providers", // 有凭据的 Provider 继承来源状态
+          });
+        }
+      }
+    }
+
+    return evaluated;
+  }
+
+  private putSession(session: PreviewSession): void { // 写入并维护 LRU 容量上限
+    if (this.sessions.has(session.token)) {
+      this.sessions.delete(session.token);
+    }
+    this.sessions.set(session.token, session);
+    while (this.sessions.size > PREVIEW_MAX_SESSIONS) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (!oldestKey) break;
+      this.sessions.delete(oldestKey);
+    }
+  }
+
+  private getValidSession(token: string): PreviewSession | "not_found" | "expired" { // 检索并校验 5 分钟 TTL，命中则刷新 LRU 序位
+    const session = this.sessions.get(token);
+    if (!session) return "not_found";
+    if (this.ctx.clock.monotonicNow() - session.createdAtMs > PREVIEW_TTL_MS) {
+      this.sessions.delete(token);
+      return "expired";
+    }
+    this.sessions.delete(token);
+    this.sessions.set(token, session);
+    return session;
+  }
+
+  /**
+   * 严格只读扫描各已注册来源并生成受限 previewToken（零写盘、零明文返回）。
+   */
+  async preview(input: { sourceIds?: ImportSourceId[]; kinds?: ImportItemKind[] }): Promise<QuickImportPreviewResult> {
+    const scanned = await this.scanActiveSources(input);
+    const allCandidates = scanned.flatMap((s) => s.readResult.candidates);
+    const evaluatedMap = this.evaluateCandidates(allCandidates);
+
+    const sessionItems = new Map<string, StoredPreviewEntry>();
+    const sourceMap = new Map<ImportSourceId, ImportSourcePreview>();
+
+    for (const { reader, readResult } of scanned) {
+      const previewItems: ImportPreviewItem[] = [];
+      for (const candidate of readResult.candidates) {
+        const ev = evaluatedMap.get(candidate.itemId)!;
+        const status = ev.status;
+        const selectable = status === "new" || status === "needs_credentials";
+        const defaultSelected = status === "new" || status === "needs_credentials";
+        const transportOrProtocol =
+          candidate.kind === "mcp" ? candidate.transport : candidate.transportOrProtocol;
+
+        previewItems.push({
+          itemId: candidate.itemId,
+          sourceId: candidate.sourceId,
+          kind: candidate.kind,
+          safeName: candidate.safeName,
+          normalizedKey: candidate.normalizedKey,
+          transportOrProtocol,
+          status,
+          selectable,
+          defaultSelected,
+          ...(candidate.endpointHint ? { endpointHint: candidate.endpointHint } : {}),
+          ...(ev.detailNote ? { detailNote: ev.detailNote } : {}),
+          needsCredentials: candidate.needsCredentials,
+          hasSecrets: candidate.hasSecrets,
+          sourceDisabled: candidate.sourceDisabled,
+        });
+
+        sessionItems.set(candidate.itemId, {
+          itemId: candidate.itemId,
+          sourceId: candidate.sourceId,
+          kind: candidate.kind,
+          safeName: candidate.safeName,
+          normalizedKey: candidate.normalizedKey,
+          itemDigest: candidate.itemDigest,
+          status,
+        });
+      }
+
+      const existingGroup = sourceMap.get(reader.sourceId);
+      if (!existingGroup) {
+        sourceMap.set(reader.sourceId, {
+          sourceId: reader.sourceId,
+          displayName: reader.displayName,
+          status: readResult.status,
+          fileDisplayHint: reader.fileDisplayHint,
+          ...(readResult.errorMessage ? { errorMessage: readResult.errorMessage } : {}),
+          items: previewItems,
+        });
+      } else {
+        // 同一 sourceId 下若有多个 reader（如 QI-02 追加 Provider reader），合并条目并保留任一就绪或报错信息
+        const mergedStatus =
+          existingGroup.status === "ready" || readResult.status === "ready"
+            ? "ready"
+            : existingGroup.status === "error" || readResult.status === "error"
+              ? "error"
+              : "missing";
+        const mergedError = existingGroup.errorMessage ?? readResult.errorMessage;
+        sourceMap.set(reader.sourceId, {
+          ...existingGroup,
+          fileDisplayHint: [...new Set([existingGroup.fileDisplayHint, reader.fileDisplayHint])].filter(Boolean).join(" / "), // 同源两类文件均可识别
+          status: mergedStatus,
+          ...(mergedError ? { errorMessage: mergedError } : {}),
+          items: [...existingGroup.items, ...previewItems],
+        });
+      }
+    }
+
+    const token = crypto.randomUUID();
+    const nowWallMs = this.ctx.clock.now();
+    const expiresAt = new Date(nowWallMs + PREVIEW_TTL_MS).toISOString();
+    const sources = [...sourceMap.values()];
+
+    this.putSession({
+      token,
+      createdAtMs: this.ctx.clock.monotonicNow(),
+      items: sessionItems,
+      sourceOrder: sources.map((s) => ({ sourceId: s.sourceId, displayName: s.displayName })),
+    });
+
+    return {
+      ok: true,
+      previewToken: token,
+      expiresAt,
+      sources,
+    };
+  }
+
+  /**
+   * 写入互斥锁内线性化执行：校验 previewToken、重读核验选中项 itemDigest 漂移、二次判重、写入 Vault 与 ConfigStore（新 MCP 默认禁用），失败清理本次新增孤立 SecretRef。
+   */
+  async apply(input: { previewToken: string; itemIds: readonly string[] }): Promise<QuickImportApplyResult> {
+    return runWithMcpWriteLock(this.ctx.config, async () => { // 判重与 Vault、配置提交串行执行
+      const session = this.getValidSession(input.previewToken);
+      if (session === "not_found") {
+        return { ok: false, code: "PREVIEW_NOT_FOUND", message: "预览会话不存在或已被淘汰，请重新扫描。" };
+      }
+      if (session === "expired") {
+        return { ok: false, code: "PREVIEW_EXPIRED", message: "预览已超过 5 分钟有效期，请重新扫描后再提交。" };
+      }
+
+      const uniqueIds = [...new Set(input.itemIds)];
+      if (uniqueIds.length === 0) {
+        return { ok: false, code: "INVALID_SELECTION", message: "未勾选任何可导入项。" };
+      }
+
+      for (const id of uniqueIds) {
+        if (!session.items.has(id)) {
+          return { ok: false, code: "INVALID_SELECTION", message: "所选条目不属于当前预览会话，请重新扫描。" };
+        }
+      }
+
+      // 仅重读当前活跃来源以核对选中项是否漂移（未选项变更不阻塞选中项）
+      const scanned = await this.scanActiveSources();
+      const freshCandidatesById = new Map<string, ImportCandidate>();
+      for (const s of scanned) {
+        for (const c of s.readResult.candidates) {
+          freshCandidatesById.set(c.itemId, c);
+        }
+      }
+
+      const existingMcp = this.resolveExistingMcpHashes();
+      const providerStore = getProvidersStore(this.ctx); // 跨类提交仍使用标准 ProvidersStore
+      const existingProviders = this.resolveExistingProviderHashes(); // 在提交锁内重验 Provider 目标状态
+      const batchSeenKeys = new Map<string, string>(); // 记录本批次内已计划写入的规范键 -> 语义摘要
+      const results: Array<{
+        itemId: string;
+        sourceId: ImportSourceId;
+        kind: ImportItemKind;
+        safeName: string;
+        outcome: ImportApplyOutcome;
+        message?: string;
+      }> = [];
+
+      interface PlannedMcpWrite {
+        readonly entry: StoredPreviewEntry;
+        readonly candidate: ParsedMcpImportCandidate;
+        readonly plainEnv?: Record<string, string>;
+        readonly envSecretRefs?: Record<string, string>;
+        readonly plainHeaders?: Record<string, string>;
+        readonly headerSecretRefs?: Record<string, string>;
+      }
+      const plannedWrites: PlannedMcpWrite[] = [];
+      const plannedProviders: Array<{ entry: StoredPreviewEntry; candidate: ParsedProviderImportCandidate; account: StoredUpstreamAccount }> = []; // 暂存可写入的 API Key 账号
+      const recordOutcome = (entry: StoredPreviewEntry, outcome: ImportApplyOutcome, message: string) => { // 复用当前预览的脱敏结果信息
+        results.push({ itemId: entry.itemId, sourceId: entry.sourceId, kind: entry.kind, safeName: entry.safeName, outcome, message }); // 不回传账号配置或密钥
+      }; // 每个所选条目只报告一个结果
+
+      for (const itemId of uniqueIds) {
+        const previewEntry = session.items.get(itemId)!;
+
+        if (previewEntry.status === "conflict") {
+          results.push({
+            itemId,
+            sourceId: previewEntry.sourceId,
+            kind: previewEntry.kind,
+            safeName: previewEntry.safeName,
+            outcome: "conflict",
+            message: "存在同名异构冲突，默认跳过保留原配置",
+          });
+          continue;
+        }
+        if (previewEntry.status === "unsupported") {
+          results.push({
+            itemId,
+            sourceId: previewEntry.sourceId,
+            kind: previewEntry.kind,
+            safeName: previewEntry.safeName,
+            outcome: "unsupported",
+            message: "配置不受支持或含不安全字段，已跳过",
+          });
+          continue;
+        }
+        if (previewEntry.status === "existing") {
+          results.push({
+            itemId,
+            sourceId: previewEntry.sourceId,
+            kind: previewEntry.kind,
+            safeName: previewEntry.safeName,
+            outcome: "existing",
+            message: "控制中心已存在一致配置，幂等跳过",
+          });
+          continue;
+        }
+
+        const fresh = freshCandidatesById.get(itemId);
+        if (!fresh || fresh.itemDigest !== previewEntry.itemDigest) {
+          results.push({
+            itemId,
+            sourceId: previewEntry.sourceId,
+            kind: previewEntry.kind,
+            safeName: previewEntry.safeName,
+            outcome: "stale",
+            message: "源配置在预览后已发生变更或被移除，请重新扫描后再试",
+          });
+          continue;
+        }
+
+        if (fresh.kind === "provider") { // Provider 写入复用已有账号数据模型
+          if (!providerStore || fresh.unsupportedReason || fresh.protocol === "unknown" || !fresh.baseUrl) { // 双重校验安全与模块可用性
+            recordOutcome(previewEntry, "unsupported", "上游配置无法写入"); // 对单条拒绝
+            continue; // 不阻塞其他条目
+          }
+          const batchKey = `provider:${fresh.normalizedKey}`; // 与 MCP 同名项独立
+          const hash = existingProviders.get(fresh.normalizedKey) ?? batchSeenKeys.get(batchKey); // 提交锁内与当批计划同时去重
+          if (hash !== undefined) { // 已有配置不可覆盖
+            const same = hash === fresh.canonicalHash; // 同键同内容幂等返回
+            recordOutcome(previewEntry, same ? "existing" : "conflict", same ? "已存在相同账号" : "已存在同名异构账号"); // 安全返回写入结果
+            continue; // 保留原账号
+          }
+          const accountId = `acct_${crypto.randomBytes(16).toString("hex")}`; // 私有账号 ID 在落盘前对其他写入不可见
+          const disabled = fresh.sourceDisabled || fresh.needsCredentials; // 保留 off 并拦截未配 Key 的账号
+          plannedProviders.push({ entry: previewEntry, candidate: fresh, account: { // 只将非敏感账号内容写入 ConfigStore
+            accountId, label: fresh.label, protocol: fresh.protocol, baseUrl: fresh.baseUrl, authType: "api_key", // 按现有编辑 RPC 的字段持久化
+            secretRef: `provider:${accountId}:api_key`, models: [...fresh.models], disabled, state: disabled ? "disabled" : "active", // 与手动换密钥的引用命名相同
+            credentialEpoch: 1, cooldownUntil: null, consecutiveFailures: 0, // 新账号初始化运行态
+          } }); // 密钥仍只在候选计划里
+          batchSeenKeys.set(batchKey, fresh.canonicalHash); // 防止同次重复写入
+          continue; // 后续进入 Provider 专用落盘阶段
+        }
+        if (fresh.unsupportedReason || fresh.transport === "unknown" || hasInlineMcpCredentials(fresh.url, fresh.args, fresh.command)) { // 写入前复核未知传输和包括 shell 在内的内联凭据
+          results.push({
+            itemId,
+            sourceId: previewEntry.sourceId,
+            kind: previewEntry.kind,
+            safeName: previewEntry.safeName,
+            outcome: "unsupported",
+            message: "当前版本暂不支持写入该条目类别",
+          });
+          continue;
+        }
+
+        // 写锁内二次核对 ConfigStore（防并发双提交与重试竞态）
+        const existingHit = existingMcp.get(fresh.normalizedKey);
+        if (existingHit) {
+          if (existingHit === fresh.canonicalHash) {
+            results.push({
+              itemId,
+              sourceId: previewEntry.sourceId,
+              kind: previewEntry.kind,
+              safeName: previewEntry.safeName,
+              outcome: "existing",
+              message: "已被并发写入或已存在相同配置，幂等跳过",
+            });
+          } else {
+            results.push({
+              itemId,
+              sourceId: previewEntry.sourceId,
+              kind: previewEntry.kind,
+              safeName: previewEntry.safeName,
+              outcome: "conflict",
+              message: "已存在同名异构服务，已跳过", // 不回显冲突目标中的原始字段
+            });
+          }
+          continue;
+        }
+
+        // 同批内重复键去重：同内容标 existing，异内容标 conflict
+        const batchHash = batchSeenKeys.get(`mcp:${fresh.normalizedKey}`); // 隔离两类候选的批内键
+        if (batchHash !== undefined) {
+          if (batchHash === fresh.canonicalHash) {
+            results.push({
+              itemId,
+              sourceId: previewEntry.sourceId,
+              kind: previewEntry.kind,
+              safeName: previewEntry.safeName,
+              outcome: "existing",
+              message: "同批内已选中一致条目，自动去重跳过",
+            });
+          } else {
+            results.push({
+              itemId,
+              sourceId: previewEntry.sourceId,
+              kind: previewEntry.kind,
+              safeName: previewEntry.safeName,
+              outcome: "conflict",
+              message: "同批内存在同名异构配置，已跳过",
+            });
+          }
+          continue;
+        }
+
+        batchSeenKeys.set(`mcp:${fresh.normalizedKey}`, fresh.canonicalHash); // MCP 与 Provider 独立判重
+        plannedWrites.push({ entry: previewEntry, candidate: fresh });
+      }
+
+      // 将计划写入项的敏感 env/headers 隔离写入 0600 SecretsVault，并追踪本次新建 SecretRef 以便失败回滚
+      const mcpRefs: string[] = []; // 记录本轮 MCP 独占凭据，供配置失败回收
+      const providerRefs: string[] = []; // Provider 继续用新账号的独占引用
+      const mcpWrites: PlannedMcpWrite[] = []; // 仅包含成功准备好凭据的条目
+      const insertedMcp: PlannedMcpWrite[] = []; // 以实际原子写入为准报告成功
+      const providerWrites: typeof plannedProviders = []; // 仅接纳凭据落盘成功或无需静态 Key 的账号
+      const insertedProviders: typeof plannedProviders = []; // 记录实际进入 ConfigStore 的条目
+      const skippedProviderRefs: string[] = []; // 记录在配置队列中被并发同名写入淘汰的引用
+      try {
+        for (const plan of plannedWrites) { // 单条 Vault 失败时只跳过当前条目
+          const { candidate } = plan; // 当前条目的数据只留在服务端
+          const ownRefs: string[] = []; // 每项只回收自身初始化的引用
+          const attemptId = crypto.randomUUID(); // 与旧确定性引用及其他尝试完全隔离
+          const split = async (fields: Record<string, string> | undefined, scope: "env" | "header") => { // 同一规则拆分环境变量与请求头
+            const plain: Record<string, string> = Object.create(null); // 仅收集普通值和环境占位符
+            const refs: Record<string, string> = Object.create(null); // 持久配置只引用独占凭据
+            for (const [key, value] of Object.entries(fields ?? {})) { // 按源字典逐项处理
+              if (isSensitiveKeyValue(key, value) && !isEnvPlaceholderValue(value)) { // 真实凭据需要落入 Vault
+                const ref = `${buildMcpSecretRef(candidate.serverId, scope, key)}:${attemptId}`; // 独占引用覆盖失败及重试
+                ownRefs.push(ref); // 失败可能发生在写入完成之后，提前记录
+                await this.ctx.secrets.set(ref, "mcp_secret", value); // 把明文交给 Vault
+                refs[key] = ref; // 仅返回引用
+              } else { // 普通配置和纯占位符继续保留
+                plain[key] = value; // 原样保存供后续运行态解析
+              }
+            }
+            return { plain: Object.keys(plain).length ? plain : undefined, refs: Object.keys(refs).length ? refs : undefined }; // 空字典无需写入
+          }; // 结束当前条目的拆分逻辑
+          try {
+            const env = await split(candidate.env, "env"); // 准备匿名引用与普通环境
+            const headers = await split(candidate.headers, "header"); // 同项请求头失败时回收前述环境引用
+            mcpWrites.push({ ...plan, plainEnv: env.plain, envSecretRefs: env.refs, plainHeaders: headers.plain, headerSecretRefs: headers.refs }); // 成功项进入原子配置提交
+            mcpRefs.push(...ownRefs); // 批次写盘失败时统一处理
+          } catch {
+            await deleteUnreferencedMcpSecrets(this.ctx.config, this.ctx.secrets, ownRefs); // 仅删除配置未引用的本项密钥
+            recordOutcome(plan.entry, "failed", "保存 MCP 凭据失败，请重试"); // 禁止回传 Vault 异常内容
+          }
+        }
+
+        for (const plan of plannedProviders) { // 一项 Vault 写失败时继续处理其他候选
+          const { apiKey } = plan.candidate; // 仅服务端访问静态凭据
+          if (apiKey) { // 待补凭据只保存空引用
+            const ref = plan.account.secretRef; // 新 ID 对应独占引用
+            try { // 捕获单条 Vault 写入失败
+              providerRefs.push(ref); // ConfigStore 整批失败时回收本批新增引用
+              await this.ctx.secrets.set(ref, "api_key", apiKey); // 使用现有 Vault 安全落盘
+            } catch { // 单条失败不影响其他安全可执行项
+              await this.ctx.secrets.delete(ref).catch(() => undefined); // 清理可能部分写入的孤立引用
+              recordOutcome(plan.entry, "failed", "保存 API Key 失败，请重试"); // 无异常原文泄露
+              continue; // 失败账号不进入 ConfigStore
+            }
+          }
+          providerWrites.push(plan); // 只有安全可写条目参与配置提交
+        }
+        const updateMcpSection = (prevRaw: unknown) => { // 沿用 QI-01 的规范化与修订号逻辑
+          const next = normalizeMcpStoredConfig(prevRaw);
+          const serverIdxById = new Map<string, number>();
+          next.servers.forEach((s, idx) => serverIdxById.set(s.serverId, idx));
+
+          for (const plan of mcpWrites) { // 只追加本次成功准备的条目
+            const { candidate } = plan;
+            if (serverIdxById.has(candidate.serverId)) { // 最终提交边界也禁止覆盖
+              recordOutcome(plan.entry, "conflict", "已存在同名服务，已跳过"); // 后续回收此项未持久化引用
+              continue; // 不改变原记录和端点策略
+            }
+            const nextRev = allocateNextServerRevision(next, candidate.serverId);
+            const storedServer: McpStoredServer = {
+              serverId: candidate.serverId,
+              name: candidate.safeName,
+              transport: candidate.transport as "stdio" | "http" | "sse",
+              ...(candidate.needsCredentials ? { needsCredentials: true } : {}), // 持久化导入时的待补状态
+              enabled: false, // QI-01 强安全契约：所有新导入 MCP 一律默认保存为禁用态
+              ...(candidate.command !== undefined ? { command: candidate.command } : {}),
+              ...(candidate.args !== undefined ? { args: [...candidate.args] } : {}),
+              ...(candidate.cwd !== undefined ? { cwd: candidate.cwd } : {}),
+              ...(plan.plainEnv ? { env: plan.plainEnv } : {}),
+              ...(plan.envSecretRefs ? { envSecretRefs: plan.envSecretRefs } : {}),
+              ...(candidate.url !== undefined ? { url: candidate.url } : {}),
+              ...(plan.plainHeaders ? { headers: plan.plainHeaders } : {}),
+              ...(plan.headerSecretRefs ? { headerSecretRefs: plan.headerSecretRefs } : {}),
+              configRevision: nextRev,
+              dependsOnMagpie: isMagpieUrl(candidate.url),
+              source: candidate.sourceId === "magpie" ? "magpie" : "manual",
+            };
+
+            serverIdxById.set(candidate.serverId, next.servers.length); // 防止同批重复 ID
+            next.servers.push(storedServer); // 配置只追加
+            insertedMcp.push(plan); // 匹配实际提交结果
+
+            for (const agentId of DEFAULT_REGISTERED_MCP_AGENTS) {
+              const ep = next.endpoints[agentId];
+              if (!ep) continue;
+              ep.servers[candidate.serverId] = { enabled: true, disabledTools: [] };
+            }
+          }
+
+          return next;
+        }; // 同一函数用于纯 MCP 与混合原子提交
+        if (providerStore && providerWrites.length > 0) { // 交给标准 Provider 管理写入口
+          await providerStore.mutate((section) => { // 写队列内与手动管理操作共用最新配置
+            const lockedHashes = this.resolveExistingProviderHashes(section.accounts); // 防止扫描后同名账号被并发创建
+            for (const plan of providerWrites) { // 仅追加，不替换任何已有账号
+              const hit = lockedHashes.get(plan.candidate.normalizedKey); // 在持久化边界最后重验
+              if (hit !== undefined) { // 源配置可能已被另一管理操作保存
+                const same = hit === plan.candidate.canonicalHash; // 同内容为幂等写入
+                recordOutcome(plan.entry, same ? "existing" : "conflict", same ? "已存在相同账号" : "已存在同名异构账号"); // 反馈真实状态
+                if (plan.candidate.apiKey) skippedProviderRefs.push(plan.account.secretRef); // 提交完成后清理无主 Key
+              } else { // 仍然没有同名账号
+                section.accounts.push(plan.account); // 所有新账号在同一原子提交中可见
+                insertedProviders.push(plan); // 仅提交后才生成成功状态
+              }
+            }
+            return section; // 现有路由组随配置保留
+          }, mcpWrites.length ? { section: "mcp", mutate: updateMcpSection } : undefined); // 混选共用同一原子配置文档
+        } else if (mcpWrites.length > 0) { // 仅 MCP 时走原写入入口
+          await this.ctx.config.update<unknown>("mcp", updateMcpSection); // 保持纯 MCP 行为
+        }
+      } catch { // 落盘异常可能包含源值，只回传固定结果
+        // 落盘失败时立即清理本次新增的孤立 SecretRef，避免凭据库残留无主密钥
+        await deleteUnreferencedMcpSecrets(this.ctx.config, this.ctx.secrets, mcpRefs); // 检查实际配置后回收 MCP 引用
+        for (const orphanRef of providerRefs) { // 保持原有 Provider 独占引用回收
+          await this.ctx.secrets.delete(orphanRef).catch(() => undefined);
+        }
+        return {
+          ok: false,
+          code: "APPLY_WRITE_FAILED",
+          message: "导入配置落盘失败，请重试", // 不回传文件系统异常或源值
+        };
+      }
+
+      if (insertedMcp.length !== mcpWrites.length) { // 防止最终边界跳过的条目残留引用
+        await deleteUnreferencedMcpSecrets(this.ctx.config, this.ctx.secrets, mcpRefs); // 已提交项的引用受配置保护
+      }
+      for (const ref of skippedProviderRefs) { // 并发判重后留下的本轮独占引用及时回收
+        await this.ctx.secrets.delete(ref).catch(() => undefined); // 不影响已落盘的其他条目
+      }
+      for (const plan of insertedProviders) { // 此时 ConfigStore 与热缓存已经更新
+        recordOutcome(plan.entry, "imported", plan.candidate.needsCredentials ? "已导入为禁用态，待补全 API Key" : plan.account.disabled ? "已导入为禁用态" : "已导入到 Providers"); // 呈现实际账号状态
+      }
+      const importedServerIds: string[] = [];
+      for (const plan of insertedMcp) { // 只报告确实写入配置的条目
+        importedServerIds.push(plan.candidate.serverId);
+        results.push({
+          itemId: plan.entry.itemId,
+          sourceId: plan.entry.sourceId,
+          kind: plan.entry.kind,
+          safeName: plan.entry.safeName,
+          outcome: "imported",
+          message: plan.candidate.needsCredentials ? "已导入为禁用态（待补全环境变量凭据）" : "已导入为禁用态",
+        });
+      }
+
+      const summary = {
+        imported: 0,
+        existing: 0,
+        conflict: 0,
+        stale: 0,
+        unsupported: 0,
+        failed: 0,
+      };
+      const bySourceMap = new Map<
+        ImportSourceId,
+        {
+          sourceId: ImportSourceId;
+          displayName: string;
+          imported: number;
+          existing: number;
+          conflict: number;
+          stale: number;
+          unsupported: number;
+          failed: number;
+        }
+      >();
+      const displayNameLookup = new Map(session.sourceOrder.map((s) => [s.sourceId, s.displayName]));
+
+      for (const r of results) {
+        summary[r.outcome] += 1;
+        let bucket = bySourceMap.get(r.sourceId);
+        if (!bucket) {
+          bucket = {
+            sourceId: r.sourceId,
+            displayName: displayNameLookup.get(r.sourceId) ?? r.sourceId,
+            imported: 0,
+            existing: 0,
+            conflict: 0,
+            stale: 0,
+            unsupported: 0,
+            failed: 0,
+          };
+          bySourceMap.set(r.sourceId, bucket);
+        }
+        bucket[r.outcome] += 1;
+      }
+
+      return {
+        ok: true,
+        summary,
+        results,
+        bySource: [...bySourceMap.values()],
+        importedServerIds,
+      };
+    });
+  }
+}

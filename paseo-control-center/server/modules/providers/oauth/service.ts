@@ -1,8 +1,9 @@
 import crypto from "node:crypto"; // 引入 PKCE S256、state 生成与随机 ID 工具
 import http, { type Server as HttpServer } from "node:http"; // 引入本地回调监听与 OAuth HTTP 交换客户端
 import https from "node:https"; // 引入 HTTPS 上游 OAuth 交换客户端
+import type { CompanionConfigUpdate } from "../../../core/config-store"; // 复用混合导入的原子文档写入类型
 import type { ModuleContext } from "../../../core/module-context"; // 引入 T0 冻结模块上下文
-import { maskSecret } from "../../../core/redactor"; // 引入统一脱敏掩码函数
+import { hasNonBlankSecret, maskSecret } from "../../../core/redactor"; // 引入统一脱敏掩码函数
 import {
   OAUTH_REFRESH_WINDOW_MS,
   OAUTH_SESSION_TTL_MS,
@@ -138,11 +139,12 @@ export class ProvidersStore { // 管理 providers 分区热路径内存只读镜
 
   async mutate( // 经 ConfigStore 原子更新 providers 分区并立即刷新热镜像
     mutator: (section: ProvidersConfigSection) => ProvidersConfigSection,
+    companion?: CompanionConfigUpdate, // 可在同轮配置写入中保存配套 MCP 分区
   ): Promise<ProvidersConfigSection> {
     const updated = await this.ctx.config.update<ProvidersConfigSection>("providers", (prev) => {
       const normalized = normalizeProvidersSection(prev);
       return mutator(normalized);
-    });
+    }, companion); // 使用与管理 RPC 共用的配置写队列
     this.cachedVersion = updated.configVersion;
     this.cachedSection = normalizeProvidersSection(updated.value);
     return this.cachedSection;
@@ -163,6 +165,7 @@ export class ProvidersStore { // 管理 providers 分区热路径内存只读镜
 
   toAccountView(acct: StoredUpstreamAccount) { // 生成严格脱敏的前端/RPC 只读视图（零明文凭据）
     const rawSecret = this.ctx.secrets.get(acct.secretRef); // 读取热缓存用于计算安全掩码
+    const hasCredential = hasNonBlankSecret(rawSecret); // 判断 Vault 中是否已有非空凭据
     const effectiveState = this.computeEffectiveState(acct);
     const activeCooldown = effectiveState === "cooldown" ? acct.cooldownUntil : null;
     return {
@@ -172,8 +175,9 @@ export class ProvidersStore { // 管理 providers 分区热路径内存只读镜
       authType: acct.authType,
       ...(acct.oauthProvider ? { oauthProvider: acct.oauthProvider } : {}),
       baseUrl: acct.baseUrl,
-      maskedSecret: rawSecret ? maskSecret(rawSecret) : "****",
+      maskedSecret: hasCredential ? maskSecret(rawSecret) : "****",
       disabled: acct.disabled,
+      needsCredentials: acct.authType === "api_key" && !hasCredential, // 缺少 API Key 凭据时标记待补凭据
       state: effectiveState,
       cooldownUntil: activeCooldown,
       credentialEpoch: acct.credentialEpoch,

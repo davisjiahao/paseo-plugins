@@ -277,6 +277,7 @@ export const UpstreamAccountViewSchema = z.object({ // 脱敏后的上游账号�
   baseUrl: z.string().min(1),
   maskedSecret: z.string(),
   disabled: z.boolean(),
+  needsCredentials: z.boolean().optional(), // QI-02 新增：导入缺少有效凭据时标记为待补凭据禁用态
   state: z.enum(["active", "cooldown", "auth_expired", "disabled"]),
   cooldownUntil: z.number().int().nullable(),
   credentialEpoch: z.number().int().nonnegative(),
@@ -307,7 +308,7 @@ export const providersUpsertAccountRpc = defineRpc({ // 新增或更新 API Key 
     label: z.string().trim().min(1),
     protocol: ProviderProtocolSchema,
     baseUrl: z.string().url(),
-    apiKey: z.string().min(1).optional(),
+    apiKey: z.string().min(1).refine((value) => value.trim().length > 0).optional(), // 拒绝纯空白且保留有效 Key 原值
     models: z.array(z.string()).optional(),
     disabled: z.boolean().optional(),
   }),
@@ -385,11 +386,23 @@ export const McpServerInputSchema = z.object({ // MCP 上游服务定义入参
 });
 export type McpServerInput = z.infer<typeof McpServerInputSchema>; // MCP 服务入参类型
 
+const McpCredentialValueSchema = z.string().refine((value) => value.trim().length > 0); // 仅以裁剪结果判断空白，保留补配凭据每个字符
+const McpCredentialPatchSchema = z.object({ // 复用 upsert 的局部凭据编辑入参
+  serverId: z.string().trim().min(1), // 只允许补配已有上游
+  credentials: z.object({ // 只发送本次人工填写的值
+    env: z.record(z.string(), McpCredentialValueSchema).optional(), // stdio 环境凭据按原值保存
+    headers: z.record(z.string(), McpCredentialValueSchema).optional(), // 远程请求头凭据按原值保存
+  }), // 不要求客户端重传脱敏的原配置
+});
+const MissingMcpCredentialSchema = z.object({ scope: z.enum(["env", "header"]), key: z.string() }); // 列表只公开凭据位置与键名
+
 export const McpServerViewSchema = z.object({ // 脱敏后的 MCP 上游视图
   serverId: z.string().min(1),
   name: z.string().min(1),
   transport: z.enum(["stdio", "http", "sse"]),
   enabled: z.boolean(),
+  needsCredentials: z.boolean().optional(), // 未补齐时显示提示
+  missingCredentials: z.array(MissingMcpCredentialSchema).optional(), // 仅暴露需补齐的字段名
   url: z.string().optional(),
   command: z.string().optional(),
   status: z.enum(["ready", "connecting", "degraded", "offline", "disabled"]),
@@ -426,7 +439,7 @@ export const mcpListRpc = defineRpc({ // 列出全部 MCP 上游服务、缓存�
 
 export const mcpUpsertServerRpc = defineRpc({ // 新增或替换 MCP 上游（递增 configRevision 并淘汰旧连接/缓存）
   name: "pcc.mcp.upsert_server",
-  input: McpServerInputSchema,
+  input: z.union([McpCredentialPatchSchema, McpServerInputSchema]), // 原有全量保存和局部补配使用同一 RPC
   output: z.discriminatedUnion("ok", [
     z.object({ ok: z.literal(true), serverId: z.string(), configRevision: z.number().int().positive() }),
     z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
@@ -708,7 +721,136 @@ export const retirementStatusRpc = defineRpc({ // 计算 Magpie 安全退场实�
   }),
 });
 
-// ==================== 7. 实时事件推送订阅（T0 Core） ====================
+// ==================== 7. 跨工具快速导入契约（QI-01 / QI-02 共享可扩展结构） ====================
+
+export const ImportSourceIdSchema = z.enum([ // 受支持的外部工具与本机来源枚举（含 QI-02 预留的 paseo 与 cc_switch）
+  "claude",
+  "codex",
+  "opencode",
+  "pi",
+  "agy",
+  "magpie",
+  "paseo",
+  "cc_switch",
+]);
+export type ImportSourceId = z.infer<typeof ImportSourceIdSchema>; // 导入来源 ID 类型
+
+export const ImportItemKindSchema = z.enum(["mcp", "provider"]); // 导入条目类别（QI-01 交付 mcp，预留 provider 给 QI-02）
+export type ImportItemKind = z.infer<typeof ImportItemKindSchema>; // 导入条目类别类型
+
+export const ImportPreviewStatusSchema = z.enum([ // 预览条目五态判定枚举（CONTRACT1/2）
+  "new",
+  "existing",
+  "conflict",
+  "needs_credentials",
+  "unsupported",
+]);
+export type ImportPreviewStatus = z.infer<typeof ImportPreviewStatusSchema>; // 预览条目状态类型
+
+export const ImportSourceStatusSchema = z.enum(["ready", "missing", "error"]); // 来源级扫描状态（就绪/未检测到/读取失败）
+export type ImportSourceStatus = z.infer<typeof ImportSourceStatusSchema>; // 来源级状态类型
+
+export const ImportPreviewItemSchema = z.object({ // 单条脱敏预览条目契约（绝不含命令参数/env/header/query 原文）
+  itemId: z.string().min(1), // 预览会期内稳定唯一条目标识
+  sourceId: ImportSourceIdSchema, // 所属工具来源 ID
+  kind: ImportItemKindSchema, // 条目类别（mcp / provider）
+  safeName: z.string().min(1), // 脱敏后的展示名称
+  normalizedKey: z.string().min(1), // 规范化去重键（MCP 为小写 serverId）
+  transportOrProtocol: z.string().min(1), // 传输或协议标签（stdio/http/sse 或 provider 协议）
+  status: ImportPreviewStatusSchema, // 预览判定状态
+  selectable: z.boolean(), // UI 是否允许用户勾选
+  defaultSelected: z.boolean(), // UI 打开预览时是否默认勾选
+  endpointHint: z.string().optional(), // 脱敏端点或命令名提示（不含 query/userinfo/args/secrets）
+  detailNote: z.string().optional(), // 脱敏中文状态说明
+  needsCredentials: z.boolean(), // 是否存在未解析环境变量或待补齐凭据
+  hasSecrets: z.boolean(), // 是否含需写入 SecretsVault 的敏感字段
+  sourceDisabled: z.boolean(), // 源工具中是否处于禁用状态
+});
+export type ImportPreviewItem = z.infer<typeof ImportPreviewItemSchema>; // 预览条目类型
+
+export const ImportSourcePreviewSchema = z.object({ // 单个来源工具的扫描预览分组
+  sourceId: ImportSourceIdSchema, // 来源工具 ID
+  displayName: z.string().min(1), // 面向用户的工具展示名称
+  status: ImportSourceStatusSchema, // 来源状态（单源失败仅标记自身 error）
+  fileDisplayHint: z.string().min(1), // 脱敏配置文件路径提示
+  errorMessage: z.string().optional(), // 脱敏后的来源读取/解析错误提示（绝不含原文）
+  items: z.array(ImportPreviewItemSchema), // 该来源检出的条目清单
+});
+export type ImportSourcePreview = z.infer<typeof ImportSourcePreviewSchema>; // 来源预览分组类型
+
+export const importPreviewRpc = defineRpc({ // 严格只读发现与预览多工具可导入配置（零写盘、零敏感原文回传）
+  name: "pcc.import.preview",
+  input: z.object({
+    sourceIds: z.array(ImportSourceIdSchema).optional(), // 可选筛选来源列表（省略则扫描全部已注册来源）
+    kinds: z.array(ImportItemKindSchema).optional(), // 可选筛选条目类别（供 QI-02 扩展）
+  }),
+  output: z.object({
+    ok: z.literal(true), // 只读扫描本身始终结构化返回各源独立状态
+    previewToken: z.string().min(1), // 5 分钟 TTL、进程内限容淘汰的预览令牌
+    expiresAt: z.string().min(1), // 预览过期 ISO 时间戳
+    sources: z.array(ImportSourcePreviewSchema), // 各来源工具扫描分组
+  }),
+});
+
+export const ImportApplyOutcomeSchema = z.enum([ // 单条目提交结果枚举
+  "imported",
+  "existing",
+  "conflict",
+  "stale",
+  "unsupported",
+  "failed",
+]);
+export type ImportApplyOutcome = z.infer<typeof ImportApplyOutcomeSchema>; // 单条目提交结果类型
+
+export const importApplyRpc = defineRpc({ // 显式确认批量写入所选配置（写锁内二次判重、校验漂移与失败清理孤立 SecretRef）
+  name: "pcc.import.apply",
+  input: z.object({
+    previewToken: z.string().min(1), // 必须关联有效预览令牌
+    itemIds: z.array(z.string().min(1)).min(1), // 用户勾选提交的条目 ID 列表
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      summary: z.object({
+        imported: z.number().int().nonnegative(),
+        existing: z.number().int().nonnegative(),
+        conflict: z.number().int().nonnegative(),
+        stale: z.number().int().nonnegative(),
+        unsupported: z.number().int().nonnegative(),
+        failed: z.number().int().nonnegative(),
+      }),
+      results: z.array(
+        z.object({
+          itemId: z.string().min(1),
+          sourceId: ImportSourceIdSchema,
+          kind: ImportItemKindSchema,
+          safeName: z.string().min(1),
+          outcome: ImportApplyOutcomeSchema,
+          message: z.string().optional(),
+        }),
+      ),
+      bySource: z.array(
+        z.object({
+          sourceId: ImportSourceIdSchema,
+          displayName: z.string().min(1),
+          imported: z.number().int().nonnegative(),
+          existing: z.number().int().nonnegative(),
+          conflict: z.number().int().nonnegative(),
+          stale: z.number().int().nonnegative(),
+          unsupported: z.number().int().nonnegative(),
+          failed: z.number().int().nonnegative(),
+        }),
+      ),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.enum(["PREVIEW_EXPIRED", "PREVIEW_NOT_FOUND", "APPLY_WRITE_FAILED", "INVALID_SELECTION"]),
+      message: z.string().min(1),
+    }),
+  ]),
+});
+
+// ==================== 8. 实时事件推送订阅（T0 Core） ====================
 
 export const eventsStreamSubscription = defineSubscription({ // 统一运行态与状态变更推送流（无明文凭据）
   name: "pcc.events.stream",
@@ -720,7 +862,7 @@ export const eventsStreamSubscription = defineSubscription({ // 统一运行态�
   }),
 });
 
-export const pccContracts = { // 聚合导出全部 T0+M1..M4 RPC 契约供前后端统一引用
+export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约供前后端统一引用
   cliScan: cliScanRpc,
   cliPreviewTakeover: cliPreviewTakeoverRpc,
   cliTakeover: cliTakeoverRpc,
@@ -758,5 +900,7 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4 RPC 契约供前�
   hooksTogglePaseoRule: hooksTogglePaseoRuleRpc,
   retirementSelfCheck: retirementSelfCheckRpc,
   retirementStatus: retirementStatusRpc,
+  importPreview: importPreviewRpc,
+  importApply: importApplyRpc,
   eventsStream: eventsStreamSubscription,
 } as const;

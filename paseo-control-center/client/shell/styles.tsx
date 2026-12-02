@@ -10,7 +10,7 @@ export const shellStyles = StyleSheet.create({ // 共享壳层样式集合
     padding: 16,
     gap: 16,
   },
-  headerCard: { // 顶部状态栏卡片
+  headerCard: { // 顶部单栏概览头部卡片
     borderRadius: 12,
     borderWidth: 1,
     padding: 14,
@@ -23,17 +23,66 @@ export const shellStyles = StyleSheet.create({ // 共享壳层样式集合
     flexWrap: "wrap",
     gap: 10,
   },
-  titleGroup: { // 左侧图标与标题组合
+  titleGroup: { // 左侧图标、标题与精简状态胶囊组合
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 8,
+    flexShrink: 1,
   },
   titleText: { // 主标题文字
-    fontSize: 17,
+    fontSize: 18,
     fontWeight: "700",
   },
   subtitleText: { // 副标题及说明文字
     fontSize: 12,
+    lineHeight: 17,
+  },
+  primaryCtaButton: { // 顶部「导入配置」主 CTA 按钮
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+  },
+  primaryCtaButtonCompact: { // 窄窗全宽主 CTA 按钮
+    width: "100%",
+    paddingVertical: 10,
+  },
+  targetGrid: { // 方案 A 工具接管响应式多列容器
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 10,
+  },
+  targetCardWide: { // 宽窗 3 列自适应工具卡片
+    flexGrow: 1,
+    flexBasis: "31%",
+    minWidth: 220,
+  },
+  targetCardCompact: { // 窄窗 2 列或单列自适应工具卡片
+    flexGrow: 1,
+    flexBasis: "47%",
+    minWidth: 150,
+  },
+  diagnosticsToggle: { // 底部折叠「安全与运行诊断」栏
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  diagnosticsPanel: { // 展开后的运行与安全诊断详情面板
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
   },
   metaRow: { // 元数据徽章横向排列行
     flexDirection: "row",

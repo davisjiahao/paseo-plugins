@@ -12,12 +12,19 @@ export interface ProvidersModuleHandle { // 暴露给集成/单测的可控内�
   readonly gateway: ProvidersGateway; // 四协议 LLM 网关（含 ThinkingSignatureCache）
 }
 
+const PROVIDERS_STORE_BY_CTX = new WeakMap<ModuleContext, ProvidersStore>(); // 按 ModuleContext 关联热缓存 ProvidersStore 供快速导入共用（QI-02）
+
+export function getProvidersStore(ctx: ModuleContext): ProvidersStore | undefined { // 获取当前上下文关联的 ProvidersStore（仅在 Providers 模块挂载后可用）
+  return PROVIDERS_STORE_BY_CTX.get(ctx); // 返回只读引用以复用统一互斥锁与热镜像
+}
+
 export function createProvidersModuleRegistrar( // 构造带可控测试接缝的模块注册器（供 TC-010..015 注入超时/OAuth Mock 端点）
   options: ProvidersModuleOptions = {},
   onReady?: (handle: ProvidersModuleHandle) => void,
 ): ServerModuleRegistrar {
   return (ctx: ModuleContext): void => {
     const store = new ProvidersStore(ctx); // 初始化热路径内存镜像与账号互斥锁
+    PROVIDERS_STORE_BY_CTX.set(ctx, store); // 登记上下文关联的 store 供导入模块共用线性化边界
     const oauth = new OAuthService(ctx, store, options); // 初始化三厂商 OAuth 服务
     const gateway = new ProvidersGateway(ctx, store, oauth, options); // 初始化四协议网关
     gateway.registerRoutes(); // 挂载 /v1/chat/completions, /v1/responses, /v1/messages, /v1beta/models, /v1/models

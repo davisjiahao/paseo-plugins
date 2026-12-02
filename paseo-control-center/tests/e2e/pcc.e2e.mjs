@@ -4,7 +4,7 @@
  * 改动原因：新增隔离真浏览器 E2E 套件验证单入口壳层、4-Tab、Settings 校验与焦点保留、Codex 显式接管与字节级还原、
  * MCP 故障隔离（M1 15/15）与真实点击 M2 重启按钮（恰 1 次 pcc.mcp.restart_server）、全链路零明文泄露与资源彻底释放；
  * 业务背景：补齐 Ticket 06（M5）最终浏览器验收门禁，严格隔离宿主机真实 ~/.paseo / ~/.codex / ~/.gemini / ~/.claude / ~/.pi / ~/.config/magpie；
- * 影响范围：paseo-control-center/tests/e2e/pcc.e2e.mjs 及 tests/e2e/artifacts/。
+ * 影响范围：paseo-control-center/tests/e2e/pcc.e2e.mjs 及 /tmp/pcc-quick-import-qa/。
  */
 
 import { execFileSync } from "node:child_process"; // 引入无 shell 子进程执行器驱动隔离 paseo Daemon 与进程隔离核验
@@ -15,6 +15,7 @@ import { createRequire } from "node:module"; // 引入 CommonJS require 加载�
 import net from "node:net"; // 引入 net 模块探测空闲回环端口并校验端口彻底释放
 import os from "node:os"; // 引入 os 模块仅用于获取真实宿主机目录做只读零污染基线核验
 import path from "node:path"; // 引入 path 模块进行严格路径拼接与白名单守卫
+import { DatabaseSync } from "node:sqlite"; // 在测试沙箱创建 CC Switch 合成 SQLite 源
 import { Readable } from "node:stream"; // 引入 Readable.toWeb 构造零代理回环 fetch 适配器
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"; // 引入 MCP SDK 客户端对接本地数据面 /mcp/codex
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"; // 引入 Streamable HTTP 客户端传输
@@ -40,7 +41,7 @@ const IS_ISOLATED = // 默认强制隔离模式，支持显式 --isolated 参数
   process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED !== "0";
 
 const PLUGIN_ROOT_DIR = path.resolve(import.meta.dirname, "../.."); // 被测插件根目录 paseo-control-center
-const ARTIFACTS_DIR = path.resolve(import.meta.dirname, "artifacts"); // E2E 截图与汇总产物输出目录
+const ARTIFACTS_DIR = process.env.PASEO_E2E_ARTIFACTS_DIR || "/tmp/pcc-quick-import-qa"; // 允许实施自测与独立 QA 分目录留证
 const SUMMARY_PATH = path.join(ARTIFACTS_DIR, "e2e-summary.json"); // 标准化验收汇总 JSON 路径
 const RUN_ID = `${Date.now()}`; // 本次运行唯一时间戳标识
 const REAL_TMP_DIR = fs.realpathSync("/tmp"); // 解析 /tmp 真实物理路径防止 macOS /private/tmp 符号链接差异
@@ -66,6 +67,9 @@ const M1_PRESERVED_CUSTOM_HEADER_VALUE = `m1-custom-keep-${RUN_ID}`; // 预置�
 const M1_PRESERVED_ARGS = ["--m1-s01-keep-arg", "v1"]; // 预置到 M1 的 args 字段（验证 UI 停启不丢失 args）
 const LEGACY_CODEX_INLINE_SECRET = `legacy-codex-inline-secret-${RUN_ID}-90421`; // 未入 Vault 且无 sk- 前缀的旧私密哨兵（关闭 S16）
 const LEGACY_CODEX_NUMERIC_SECRET = "987654321"; // 无前缀非字符串数值型敏感字段哨兵（验证 S03 Takeover Preview DOM/WS 0 命中）
+
+const QI_IMPORT_KEY = `sk-qi-import-${RUN_ID}-synthetic`; // 文件读取到 Vault 的测试哨兵
+const QI_FILLED_KEY = `sk-qi-filled-${RUN_ID}-synthetic`; // 用户补齐后仅允许出现在授权 RPC 入参与 Vault
 
 // 构造严格隔离的白名单 Daemon 环境变量（对齐 S04：PASEO_CC_GATEWAY_TOKEN 与隔离 Vault 网关 Token 严格一致，绝不继承宿主哨兵）
 const ISOLATED_ENV = {
@@ -96,6 +100,7 @@ const VAULT_SENTINEL_SECRETS = [ // 仅 Vault 允许持有的敏感明文串（�
   PROVIDER_SENTINEL_KEY,
   MCP_SENTINEL_AUTH_HEADER,
   MCP_SENTINEL_AUTH_HEADER.replace(/^Bearer\s+/i, ""),
+  QI_IMPORT_KEY, QI_FILLED_KEY, // 复用 DOM、WS、HTTP 和磁盘审计
 ];
 const ALL_SENTINEL_SECRETS = [ // 汇总所有需 DOM/WS/HTTP/RPC/非豁免盘面零泄露审计的敏感明文串（含 S03 数值敏感哨兵）
   ...VAULT_SENTINEL_SECRETS,
@@ -241,52 +246,20 @@ function execSafe(cmd, args, options = {}) {
 /**
  * 只读采集宿主机真实关键目录快照（仅记录存在性、大小与 mtime，绝不读写内容或修改任何文件）。
  */
-function captureRealHostSnapshot() {
-  const realHome = os.homedir(); // 获取真实宿主主目录（仅做只读摘要比对，绝不落盘原文）
-  const targets = [
-    path.join(realHome, ".paseo", "control-center", "config.json"),
-    path.join(realHome, ".paseo", "control-center", "secrets.json"),
-    path.join(realHome, ".codex", "config.toml"),
-  ];
-  const snap = {}; // 按路径记录存在性与内容 SHA-256（防并发进程仅 touch mtime 造成误报）
-  for (const fp of targets) {
-    if (fs.existsSync(fp)) {
-      const buf = fs.readFileSync(fp); // 仅在内存计算 SHA-256 哈希，绝不输出原文
-      snap[fp] = { exists: true, size: buf.byteLength, sha256: sha256Hex(buf) };
-    } else {
-      snap[fp] = { exists: false, size: 0, sha256: null };
-    }
-  }
-  return snap; // 返回只读基线快照
+function captureRealHostSnapshot() { // 宿主隔离仅检查元数据
+  const realHome = os.homedir(); // 获取路径用于 stat 检查
+  const targets = [".paseo/config.json", ".paseo/control-center/config.json", ".paseo/control-center/secrets.json", ".codex/config.toml"]; // 核对现有流程涉及的路径
+  return Object.fromEntries(targets.map((name) => { // 不读取任何真实用户配置的内容
+    const info = fs.statSync(path.join(realHome, name), { throwIfNoEntry: false }); // 只观察存在性与修改时间
+    return [name, info ? { size: info.size, mtimeMs: info.mtimeMs, ino: info.ino } : null]; // 原子替换也会反映在元数据
+  })); // 合成沙箱另做字节级复核
 }
 
-/**
- * 对比真实宿主机基线快照（存在性与 SHA-256 内容哈希），并只读扫描真实 ~/.paseo/config.json 确认零测试污染。
- */
-function verifyRealHostUnchanged(beforeSnap) {
-  const afterSnap = captureRealHostSnapshot(); // 再次只读采集
-  const diffs = []; // 收集任何字节级内容变化项
-  for (const [fp, before] of Object.entries(beforeSnap)) {
-    const after = afterSnap[fp];
-    if (
-      before.exists !== after.exists ||
-      before.size !== after.size ||
-      before.sha256 !== after.sha256
-    ) {
-      diffs.push({ file: path.basename(fp), before, after }); // 记录实质内容差异
-    }
-  }
-  const realPaseoCfg = path.join(os.homedir(), ".paseo", "config.json"); // 仅只读核验不含本次隔离运行标识
-  if (fs.existsSync(realPaseoCfg)) {
-    const raw = fs.readFileSync(realPaseoCfg, "utf8");
-    const markers = [RUN_ID, SANDBOX_ROOT, TMP_PASEO_HOME, `pcc-e2e-${RUN_ID}`];
-    for (const marker of markers) {
-      if (raw.includes(marker)) {
-        diffs.push({ file: ".paseo/config.json", pollutionMarker: marker }); // 发现污染标记立即判 FAIL
-      }
-    }
-  }
-  return { ok: diffs.length === 0, diffs }; // 零内容差异与零污染即为通过
+/** 比较真实宿主文件元数据。 */
+function verifyRealHostUnchanged(beforeSnap) { // 配合隔离进程环境验证无宿主写入
+  const afterSnap = captureRealHostSnapshot(); // 仍只检查元数据
+  const diffs = Object.keys(beforeSnap).filter((name) => JSON.stringify(beforeSnap[name]) !== JSON.stringify(afterSnap[name])); // 只报告受影响路径
+  return { ok: diffs.length === 0, diffs }; // 真实宿主不读取凭据文件内容
 }
 
 /**
@@ -712,6 +685,33 @@ function seedIsolatedSandbox({ daemonPort, gatewayPort, m1Url, m2Url }) {
     codexConfigPath,
     codexInitialSha256: sha256Hex(Buffer.from(codexTomlContent, "utf8")), // 记录原始字节 SHA-256
   };
+}
+
+function seedQuickImportSources() { // 仅在隔离 HOME 内生成跨工具夹具
+  const ccDir = path.join(SANDBOX_HOME, ".cc-switch"); // 与生产 reader 的默认路径对应
+  fs.mkdirSync(ccDir, { mode: 0o700 }); // 私有测试配置根
+  const ccFile = path.join(ccDir, "cc-switch.db"); // 测试目标库
+  const db = new DatabaseSync(ccFile); // 准备合成数据后关闭写入连接
+  try { // 主库中只含合成账号
+    db.exec("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT)"); // 覆盖无 meta 的老版本结构
+    db.prepare("INSERT INTO providers VALUES (?, ?, ?, ?)").run("qi-cc", "claude", "QI CC Switch Relay", JSON.stringify({ // SQLite 源中存在可迁移静态 Key
+      env: { ANTHROPIC_BASE_URL: "https://cc-qi.fixture.invalid", ANTHROPIC_MODEL: "qi-claude", ANTHROPIC_API_KEY: QI_IMPORT_KEY }, // 不访问实际外部服务
+    })); // 所有值都是测试夹具
+  } finally { // 关闭后模拟只读源
+    db.close(); // 让测试基线读到完整主库
+  }
+  fs.chmodSync(ccFile, 0o444); // 验证源库保持可读不可写
+  const magpie = path.join(SANDBOX_XDG_CONFIG, "magpie"); // 与沙箱 XDG 根一致
+  fs.mkdirSync(magpie, { mode: 0o700 }); // 独立来源文件根
+  const library = path.join(magpie, "library.json"); // MCP 源与 Provider 源彼此独立
+  const providers = path.join(magpie, "providers.json"); // 不创建 OAuth 登录文件
+  fs.writeFileSync(library, JSON.stringify({ mcp: [{ id: "qi-mcp-stdio", name: "qi-mcp-stdio", transport: "stdio", command: "node", args: ["qi-disabled.js"] }] }), { mode: 0o600 }); // 默认禁用，浏览器测试不运行命令
+  fs.writeFileSync(providers, JSON.stringify({ providers: [{ id: "qi-missing", name: "QI Magpie Missing Key", gemini: "https://magpie-qi.fixture.invalid" }] }), { mode: 0o600 }); // 故意省略 Key
+  return [ccFile, library, providers]; // 仅对合成夹具计算字节级证据
+}
+
+function captureQuickImportSources(files) { // 沙箱路径中的合成源必须全程不变
+  return files.map((file) => ({ file: path.relative(SANDBOX_HOME, file), hash: sha256Hex(fs.readFileSync(file)), mtimeMs: fs.statSync(file).mtimeMs })); // 包含文件内容和修改时间
 }
 
 /**
@@ -1416,11 +1416,8 @@ async function closeSettingsToMain(page) {
   await dismissOverlayIfPresent(page);
 }
 
-/**
- * 辅助：在 Paseo Web App 中进入 Settings -> Plugins -> Control Center 页面。
- */
-async function openControlCenterSettings(page) {
-  // 1. 打开主 Settings 入口（优先设置齿轮/链接，兜底跳转 /settings）
+/** 通过隔离浏览器的真实宿主界面进入设置。 */
+async function openPaseoSettings(page) { // 主题与插件设置共用同一个宿主入口
   const openedSettings = await clickFirstVisible(
     page,
     [
@@ -1437,6 +1434,80 @@ async function openControlCenterSettings(page) {
     await page.goto(currentUrl.toString(), { waitUntil: "domcontentloaded", timeout: 20_000 });
   }
   await page.waitForTimeout(700);
+} // 返回宿主设置首页
+
+async function switchQuickImportTheme(page, colorScheme, screen, sidebarEntry) { // 通过 Paseo 外观设置选择主题
+  await openPaseoSettings(page); // 不用系统媒体模拟代替宿主主题
+  const appearance = /^(外观|主题|Appearance|Theme)$/i; // 兼容中英文宿主标签
+  const themeTrigger = page.locator('[aria-label^="主题:"], [aria-label^="Theme:"], [aria-label^="Color scheme:"]').first(); // 兼容下拉式主题选择
+  const choices = colorScheme === "light" ? /^(浅色|亮色|Light)$/i : /^(深色|暗色|Dark)$/i; // 只选择所需模式
+  const select = [(p) => p.getByRole("button", { name: choices }), (p) => p.getByRole("radio", { name: choices }), (p) => p.getByText(choices)]; // 兼容不同宿主版本的选择控件
+  let selected = await clickFirstVisible(page, select, 800); // 有些版本设置首页直接展示主题选择
+  if (!selected) { // 若首页无直选项，进入外观子页
+    await clickFirstVisible(page, [(p) => p.getByText(appearance, { exact: true })], 4_000); // 打开实际外观设置
+    if (await themeTrigger.isVisible() && (await themeTrigger.getAttribute("aria-expanded")) !== "true") await themeTrigger.click(); // 按需要展开选项
+    selected = await clickFirstVisible(page, select, 4_000); // 点击深色或浅色选项
+  }
+  if (!selected) throw new Error(`Paseo 设置中无法选择 ${colorScheme} 主题`); // 切换失败时拒绝拍错主题的图
+  await closeSettingsToMain(page); // 返回工作区
+  if (!(await screen.isVisible())) await sidebarEntry.click(); // 路由从设置回来时恢复控制中心
+  await screen.waitFor({ state: "visible" }); // 等待宿主重新渲染 Screen
+  await assertQuickImportTheme(page, colorScheme); // 先核对本插件实际接收的主题背景
+}
+
+function detectQuickImportTheme(expected) { // 在浏览器中测量真正渲染的控制中心表面
+  const screen = document.querySelector('[data-testid="pcc-control-center-screen"]'); // 使用真实主题着色的根
+  const background = screen ? getComputedStyle(screen).backgroundColor : ""; // 避免错误选取透明的 body
+  const channels = background.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/); // 拆解计算后的背景色
+  if (!channels || Number(channels[4] ?? 1) !== 1) return null; // 不把透明背景误判为深色
+  const lightness = 0.299 * Number(channels[1]) + 0.587 * Number(channels[2]) + 0.114 * Number(channels[3]); // 用实际 RGB 判定明暗
+  const actual = lightness < 128 ? "dark" : "light"; // 由真实表面亮度得出当前主题
+  return expected === undefined ? actual : actual === expected; // 同时支持直接读值和等待指定主题
+}
+
+async function assertQuickImportTheme(page, expected) { // 等待样式真正生效并核对主题
+  await page.waitForFunction(detectQuickImportTheme, expected, { timeout: 5_000 }); // 主题未生效时拒绝截图
+}
+
+async function inspectQuickImportPanel(page) { // 使用真实布局判断弹窗是否可交互
+  return page.evaluate(async () => { // 在同一浏览器上下文持续观测绘制
+    const body = document.querySelector('[data-testid="pcc-quick-import-modal"]'); // 定位当前打开的弹窗内容
+    const confirm = body?.querySelector('[data-testid="pcc-import-confirm-btn"]'); // 确认操作须直接可及
+    if (!body || !confirm) throw new Error("导入预览缺少确认栏"); // 调用前须已等到预览
+    const chain = []; // 从实际弹窗到宿主祖先取证
+    for (let node = body; node; node = node.parentElement) chain.push(node);
+    const measure = () => chain.map((node) => { // 检查合成后的透明度、位置和转场
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return { x, y, width, height, opacity: Number(getComputedStyle(node).opacity),
+        animating: node.getAnimations().some((animation) => animation.playState === "running") };
+    });
+    const deadline = performance.now() + 5_000; // 给宿主转场留出诊断上限
+    let last = measure(); // 对比连续绘制，覆盖没有 CSS Animation 对象的 JS 转场
+    let stableFrames = 0;
+    while (stableFrames < 3) {
+      await new Promise(requestAnimationFrame);
+      const next = measure();
+      const steady = JSON.stringify(last) === JSON.stringify(next) &&
+        next.every(({ opacity, animating }) => opacity === 1 && !animating);
+      stableFrames = steady ? stableFrames + 1 : 0;
+      last = next;
+      if (!body.isConnected || performance.now() > deadline) throw new Error("导入弹窗未达到不透明稳定态"); // 阻止截到过渡帧
+    }
+    const { top, bottom, left, right, width, height } = confirm.getBoundingClientRect(); // 记录确认栏几何
+    const hit = document.elementFromPoint(left + width / 2, top + height / 2); // 同时验证没被裁切或遮挡
+    const surface = getComputedStyle(body).backgroundColor; // 核对内容面的实际背景
+    const color = surface.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
+    return { opacity: last.reduce((value, node) => value * node.opacity, 1), // 留下有效合成透明度
+      surface, opaque: Boolean(color && Number(color[4] ?? 1) === 1),
+      overflow: body.scrollWidth > body.clientWidth + 1,
+      confirm: { top, bottom, left, right, operable: confirm.contains(hit) },
+      focusInside: Boolean(body.closest("dialog, [role=dialog]")?.contains(document.activeElement)),
+      viewport: { width: innerWidth, height: innerHeight } }; // 每个视口保留独立判定数据
+  });
+}
+
+async function openControlCenterSettings(page) { // 打开插件的设置面板
+  await openPaseoSettings(page); // 使用宿主 Settings 导航
 
   // 2. 在 Settings 中先点击「插件 / Plugins」子页（Paseo 0.18.1 插件设置项归属 Plugins 二级导航）
   await clickFirstVisible(
@@ -1489,7 +1560,7 @@ async function main() {
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true }); // 确保产物目录存在
   const hostBaselineBefore = captureRealHostSnapshot(); // 启动前只读采集真实宿主目录基线
 
-  const report = { // 结构化验收汇总对象（最终落盘至 tests/e2e/artifacts/e2e-summary.json）
+  const report = { // 结构化验收汇总对象（最终落盘至 /tmp/pcc-quick-import-qa/e2e-summary.json）
     caseId: "TC-PCC-pcc-025",
     relatedCases: ["TC-PCC-pcc-016", "TC-PCC-pcc-025"],
     isolated: true,
@@ -1503,6 +1574,7 @@ async function main() {
     pageErrors: [],
     steps: {
       shellAndTabs: { status: "PENDING" },
+      quickImport: { status: "PENDING" }, // 方案 A 与混合导入真实浏览器验收记录
       settingsValidation: { status: "PENDING" },
       takeoverAndRestore: { status: "PENDING" },
       mcpIsolationAndRestart: { status: "PENDING" },
@@ -1596,6 +1668,9 @@ async function main() {
       m2Url: m2Mock.url,
     });
 
+    const qiSourceFiles = seedQuickImportSources(); // 仅初始化隔离 HOME 的导入夹具
+    const qiBefore = captureQuickImportSources(qiSourceFiles); // 对照预览取消及导入后的源摘要
+
     // 3. 启动隔离 Paseo Daemon（仅加载 paseo-control-center，经 exec 探针并分列核验 Supervisor / Daemon Core / 插件 Worker / 其余直属子进程环境，关闭 S15）
     daemonStarted = true; // 标记进入隔离 Daemon 生命周期以触发 finally 清理
     const daemonInfo = await startIsolatedDaemon(daemonPort, gatewayPort, (diagInfo) => {
@@ -1628,6 +1703,7 @@ async function main() {
       headless: true,
       env: BROWSER_ISOLATED_ENV, // 显式传入严格白名单 env，严禁继承宿主哨兵或网关凭据
       viewport: { width: 1440, height: 900 },
+      deviceScaleFactor: 2, // 用同一逻辑视口输出可读的 2x 实拍
       ...(browserProxyServer ? { proxy: { server: browserProxyServer, bypass: "127.0.0.1,localhost" } } : {}),
       args: [
         "--no-first-run",
@@ -1675,6 +1751,8 @@ async function main() {
     }
     page = browserContext.pages()[0] || (await browserContext.newPage());
 
+    let expectQuickImportCredential = false; // 仅一次显式保存可携带测试密钥
+    let quickImportCredentialSubmissions = 0; // 断言已观察到预期出站写请求
     let postLoginTracking = false; // 登录成功进入主工作区后启动插件期零报错严格追踪
 
     // 挂载 console、pageerror、WS 与网络响应监听
@@ -1694,7 +1772,10 @@ async function main() {
     page.on("websocket", (ws) => {
       ws.on("framesent", ({ payload }) => {
         const text = typeof payload === "string" ? payload : payload.toString("utf8");
-        wsSentFrames.push(text);
+        const expectedCredential = expectQuickImportCredential && quickImportCredentialSubmissions === 0 // 仅识别补齐步骤的一次写操作
+          && text.includes("pcc.providers.upsert_account") && /"apiKey"\s*:\s*"[^"]+"/.test(text) && text.includes(QI_FILLED_KEY); // 要求明确的密钥字段与 RPC 方法
+        if (expectedCredential) quickImportCredentialSubmissions += 1; // 仍检查同帧其他字段和其他全部帧
+        wsSentFrames.push(expectedCredential ? text.replace(/("apiKey"\s*:\s*")([^"]+)(")/, (match, prefix, value, suffix) => value === QI_FILLED_KEY ? `${prefix}****${suffix}` : match) : text); // 仅遮蔽本次授权提交的 apiKey 值
         if (
           observeRestartWindow &&
           text.includes("pcc.mcp.restart_server") &&
@@ -1778,6 +1859,101 @@ async function main() {
     await page.locator('[data-testid="pcc-control-center-screen"]').waitFor({ state: "visible", timeout: 15_000 });
     await page.waitForTimeout(800);
     await saveShot(page, "01-control-center-providers.png", report.screenshots);
+
+    // 方案 A：在宽/窄与深/浅的组合中检查自动预览、焦点与水平溢出。
+    const viewportBeforeQuickImport = page.viewportSize(); // 保存既有回归场景的原始视口
+    const importButton = page.getByTestId("pcc-quick-import-btn"); // 顶部与紧凑布局共用入口标识
+    const diagnostics = page.getByTestId("pcc-diagnostics-panel"); // 默认折叠的端口与连接详情
+    if (await diagnostics.isVisible()) throw new Error("方案 A 诊断详情应默认折叠"); // 避免次要信息挤占首屏
+    await page.getByTestId("pcc-diagnostics-toggle").click(); // 展开首屏详情
+    await diagnostics.waitFor({ state: "visible" }); // 核对折叠按钮的真实状态更新
+    await saveShot(page, "after-home-expanded.png", report.screenshots); // 保留首屏布局证据
+    await page.getByTestId("pcc-diagnostics-toggle").click(); // 还原首屏的默认折叠状态
+    const importModal = page.getByTestId("pcc-quick-import-modal"); // 使用实际宿主弹框
+    const screen = page.getByTestId("pcc-control-center-screen"); // 主题取证使用真实着色区域
+    const initialTheme = await page.evaluate(detectQuickImportTheme); // 保留进入主题场景前的实际外观
+    const viewportChecks = []; // 保留四种组合的稳定布局和焦点证据
+    if (!initialTheme) throw new Error("无法读取控制中心的宿主主题背景"); // 透明根不得作为主题证据
+    for (const colorScheme of ["light", "dark"]) { // 每次从真实 Settings 选择一个主题
+      await page.setViewportSize({ width: 1280, height: 800 }); // 设置导航始终使用宿主宽窗入口
+      await switchQuickImportTheme(page, colorScheme, screen, sidebarEntry.first()); // 等待实际选择生效
+      for (const [size, width, height] of [["wide", 1280, 800], ["narrow", 390, 844]]) { // 当前主题各记录一个宽窗和窄窗
+        await page.setViewportSize({ width, height }); // 触发宿主紧凑布局
+        await assertQuickImportTheme(page, colorScheme); // 截图前再次核对对应宽窄布局中的真实主题
+        await importButton.focus(); // 键盘从导入入口启动
+        await importButton.press("Enter"); // 键盘激活自动预览
+        await importModal.getByText(/QI CC Switch Relay/).waitFor({ state: "visible" }); // 等待真实预览完成
+        const panel = await inspectQuickImportPanel(page); // 等待预览和宿主转场稳定后检查完整面板
+        if (panel.overflow) throw new Error(`导入弹框在 ${size}-${colorScheme} 下横向溢出`); // 对应到具体截图组合
+        if (!panel.opaque) throw new Error(`导入弹框在 ${size}-${colorScheme} 下背景透出`); // 背景可读性在截图前验收
+        if (!panel.confirm.operable || panel.confirm.top < 0 || panel.confirm.bottom > height) throw new Error(`导入确认栏在 ${size}-${colorScheme} 不可及：${JSON.stringify(panel.confirm)}`); // 不靠 Playwright 自动滚动掩盖问题
+        if (!panel.focusInside) throw new Error(`导入弹框在 ${size}-${colorScheme} 未获得键盘焦点`); // 从键盘进入后焦点须留在弹窗
+        if (size === "narrow") { // 窄窗正文需要可滚动，确认栏始终可用
+          const scroller = importModal.getByTestId("pcc-import-scroll"); // 定位唯一的正文滚动容器
+          await scroller.evaluate((element) => { element.scrollTop = element.scrollHeight; }); // 滚到正文末尾
+          if (!(await scroller.evaluate((element) => element.scrollTop > 0))) throw new Error("窄窗导入正文不可滚动"); // 确认有实际滚动
+          if (!(await inspectQuickImportPanel(page)).confirm.operable) throw new Error("窄窗滚动后确认栏不可及"); // 正文滚动不应带走确认栏
+          await scroller.evaluate((element) => { element.scrollTop = 0; }); // 还原到正文首屏后拍照
+        }
+        await scanActiveViewForLeaks(page, `quick-import-${size}-${colorScheme}`, screenAudits); // 检查预览脱敏
+        await saveShot(page, `${size}-${colorScheme}.png`, report.screenshots); // 四组合实际浏览器截图
+        await page.keyboard.press("Escape"); // 用键盘取消，不提交导入
+        await importModal.waitFor({ state: "hidden" }); // 确认实际弹框或窄抽屉都关闭
+        await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "pcc-quick-import-btn"); // 关闭后焦点回到键盘启动入口
+        viewportChecks.push({ size, colorScheme, ...panel, focusRestored: true }); // 留下每次关闭的实测结果
+      }
+    }
+    if (viewportBeforeQuickImport) await page.setViewportSize(viewportBeforeQuickImport); // 还原旧回归场景的初始视口
+    if (initialTheme !== "dark") await switchQuickImportTheme(page, initialTheme, screen, sidebarEntry.first()); // 恢复既有场景的可见主题
+    if (JSON.stringify(captureQuickImportSources(qiSourceFiles)) !== JSON.stringify(qiBefore)) throw new Error("预览或取消改变了快照源"); // 预览取消全部只读
+
+    await importButton.click(); // 启动真实混选流程
+    await importModal.getByText(/QI CC Switch Relay/).waitFor({ state: "visible" }); // 等待可导入项出现
+    await page.getByTestId("pcc-import-clear-all-btn").click(); // 清掉夹具之外的默认勾选
+    await page.getByTestId("pcc-import-kind-provider").click(); // Provider 分类只显示该类别
+    if (await importModal.getByTestId("pcc-import-item-kind-mcp").count()) throw new Error("Provider 分类包含 MCP 条目"); // 分类筛选不混杂
+    await importModal.getByRole("checkbox").filter({ hasText: "QI CC Switch Relay" }).click(); // 加入 CC Switch Provider
+    const missingPreview = importModal.getByRole("checkbox").filter({ hasText: "QI Magpie Missing Key" }); // 定位缺凭据候选
+    if (!(await missingPreview.innerText()).includes("待补凭据")) throw new Error("缺 Key 的 Provider 未显示待补凭据"); // 预览状态明确
+    await missingPreview.click(); // 缺 Key 条目可以禁用导入
+    await saveShot(page, "import-preview-providers.png", report.screenshots); // 截取 Provider 筛选状态
+    await page.getByTestId("pcc-import-kind-mcp").click(); // 切到 MCP，保留前面两项的勾选
+    if (await importModal.getByTestId("pcc-import-item-kind-provider").count()) throw new Error("MCP 分类包含 Provider 条目"); // 两类资产独立筛选
+    await importModal.getByRole("checkbox").filter({ hasText: "qi-mcp-stdio" }).click(); // 追加 Magpie MCP 候选
+    await page.getByTestId("pcc-import-kind-all").click(); // 查看一次提交的跨源条目
+    await saveShot(page, "before-import.png", report.screenshots); // 审核真实用户确认界面
+    await page.getByTestId("pcc-import-confirm-btn").press("Enter"); // 使用键盘确认一次混选
+    const quickResult = page.getByTestId("pcc-import-result-banner"); // 等待真实 RPC 的结果
+    await quickResult.getByText(/新增 3 项/).waitFor({ state: "visible" }); // 三项必须一次全部成功
+    const quickResultText = await quickResult.innerText(); // 结果必须按来源统计
+    if (!quickResultText.includes("CC Switch: +1") || !quickResultText.includes("Magpie: +2")) throw new Error("混选导入来源汇总不符"); // 校验来源计数
+    await page.getByTestId("pcc-import-cancel-btn").click(); // 关闭完成弹框
+    await page.getByTestId("pcc-tab-mcp").click(); // 核对真实 MCP 管理列表
+    const mcpToggle = page.getByTestId("pcc-mcp-toggle-btn-qi-mcp-stdio"); // 控件文案反映全局启停状态
+    await mcpToggle.getByText("启用", { exact: true }).waitFor({ state: "visible" }); // 新条目默认禁用
+    await saveShot(page, "after-mcp-disabled.png", report.screenshots); // 记录禁用态
+    await page.getByTestId("pcc-tab-providers").click(); // 核对真实账号列表
+    await page.getByText("QI CC Switch Relay", { exact: true }).waitFor({ state: "visible" }); // 迁移的静态 Key 账号可见
+    const missingAccount = page.locator('[data-testid^="pcc-account-row-"]').filter({ hasText: "QI Magpie Missing Key" }); // 不依赖随机账号 ID
+    await missingAccount.getByText("待补凭据", { exact: true }).waitFor({ state: "visible" }); // 禁用账号明确等待 Key
+    const providerToggle = missingAccount.getByRole("button", { name: "启用", exact: true }); // 定位该账号的启用操作
+    if (!(await providerToggle.isDisabled())) throw new Error("待补凭据账号可在 UI 中直接启用"); // 只可在补齐后继续
+    await scanActiveViewForLeaks(page, "quick-import-providers", screenAudits); // 补齐前检查无 Key 明文
+    await saveShot(page, "after-providers-tab.png", report.screenshots); // 证明两种账号状态同时可见
+    await missingAccount.getByRole("button", { name: "补全凭据" }).click(); // 回到既有安全表单
+    const apiKeyInput = page.getByTestId("pcc-account-apikey-input"); // 聚焦目标必须是密钥输入
+    if (!(await apiKeyInput.evaluate((input) => input === document.activeElement))) throw new Error("补全凭据后未聚焦 API Key 输入"); // 验证真实焦点
+    await apiKeyInput.fill(QI_FILLED_KEY); // 仅填写合成 Key，输入期间不截图
+    expectQuickImportCredential = true; // 开启一次合成写请求的精确审计例外
+    await page.getByTestId("pcc-account-save-btn").click(); // 显式保存密钥入 Vault
+    await missingAccount.getByText("待补凭据", { exact: true }).waitFor({ state: "hidden" }); // 成功后徽章消失
+    expectQuickImportCredential = false; // 关闭出站请求例外
+    if (quickImportCredentialSubmissions !== 1 || !(await providerToggle.isEnabled())) throw new Error("补齐凭据后应可手动启用"); // 补齐成功后仍由用户启用
+    await providerToggle.click(); // 走真实启用 RPC
+    await missingAccount.getByRole("button", { name: "禁用", exact: true }).waitFor({ state: "visible" }); // 账号启用态已刷新
+    const qiAfter = captureQuickImportSources(qiSourceFiles); // 字节级核对被测来源
+    if (JSON.stringify(qiAfter) !== JSON.stringify(qiBefore)) throw new Error("导入流程改写了源文件"); // DB 及两个 Magpie 文件均只读
+    report.steps.quickImport = { status: "PASS", imported: 3, viewportChecks, sourceHashes: qiAfter }; // 报告仅留布局证据和合成夹具摘要
 
     const tabOrder = ["providers", "mcp", "skills", "hooks"];
     for (const tabId of tabOrder) {

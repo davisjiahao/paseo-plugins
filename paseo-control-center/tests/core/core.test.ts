@@ -1347,19 +1347,29 @@ test("TC-PCC-pcc-006 · secrets.json 0700/0600 原子权限、收紧告警、chm
 // ============================================================================
 // TC-PCC-pcc-008 · 端口冲突 <2s fail-fast、Settings 边界、loopback 鉴权、PluginCleanup 与共享视图
 // ============================================================================
-test("TC-PCC-pcc-008 · 3460/3425 占位冲突 <2s fail-fast、Settings 边界、回环鉴权、释端口与共享视图", async () => {
+test("QI-03 QA2 · 动态端口占位报告实际绑定端口并可握手", async () => { // 防止测试误连接端口 0
+  const sandbox = await createTestSandbox(); // 生命周期限本用例
+  try {
+    const port = await sandbox.occupyPort(0, "qi-dynamic"); // 由系统选取独占回环端口
+    assert.ok(port.port > 0); // 句柄必须提供实际端口
+    assert.equal((await port.verifyAlive()).alive, true); // 确认探活也使用实际端口
+  } finally { // 保证匿名端口释放
+    await sandbox.cleanup(); // 关闭本用例占位
+  }
+});
+
+test("TC-PCC-pcc-008 · 动态端口占位冲突 <2s fail-fast、Settings 边界、回环鉴权、释端口与共享视图", async () => {
   const sandbox = await createTestSandbox({ runId: "tc008" });
   try {
-    // 1) 在独占环境启动 3460 占位并确保 3425 占位/并存服务可握手存活
-    const occ3460 = await sandbox.occupyPort(3460, "pcc-3460");
-    const occ3425 = await sandbox.occupyOrObservePort(3425, "magpie-3425");
-    assert.equal((await occ3460.verifyAlive()).alive, true);
-    assert.equal((await occ3425.verifyAlive()).alive, true);
+    assert.equal(DEFAULT_GATEWAY_PORT, 3460); // 单独核对生产默认端口契约
+    const occupied = await sandbox.occupyPort(0, "pcc-conflict"); // 唯一的动态端口专供冲突模拟
+    const restartSlot = await sandbox.occupyPort(0, "pcc-restart"); // 预留另一个独立回环端口供重启
+    const restartPort = restartSlot.port; // 记录操作系统分配的实际端口
+    assert.equal((await occupied.verifyAlive()).alive, true); // 核对匿名占位服务确实存活
 
-    // 2) 在 3460 启动 PCC：单调计时 <2s 返回 PORT_IN_USE，绝不回退随机端口，且两占位保持存活
-    const t0 = performance.now();
-    const runtime = sandbox.createServer({ initialPort: DEFAULT_GATEWAY_PORT });
-    await runtime.readyPromise;
+    const t0 = performance.now(); // 从发起实际绑定开始计时
+    const runtime = sandbox.createServer({ initialPort: occupied.port }); // 只冲突测试拥有的端口
+    await runtime.readyPromise; // 等待 fail-fast 返回
     const elapsedMs = performance.now() - t0;
 
     const conflictStatus = runtime.getStatus();
@@ -1369,14 +1379,9 @@ test("TC-PCC-pcc-008 · 3460/3425 占位冲突 <2s fail-fast、Settings 边界�
     assert.equal(conflictStatus.errorCode, "PORT_IN_USE");
     assert.equal(conflictStatus.activePort, null); // 严禁随机端口回退
 
-    const alive3460After = await occ3460.verifyAlive();
-    const alive3425After = await occ3425.verifyAlive();
-    assert.equal(alive3460After.alive, true, "3460 占位进程必须保持存活");
-    assert.equal(alive3425After.alive, true, "3425 占位/并存服务必须保持存活");
-    assert.ok(alive3460After.reply.includes(`${occ3460.pid}:${occ3460.startedAt}`));
-    if (occ3425.owned) { // 自有占位额外核验 PID 与启动时间戳一致
-      assert.ok(alive3425After.reply.includes(`${occ3425.pid}:${occ3425.startedAt}`));
-    }
+    const stillAlive = await occupied.verifyAlive(); // 失败不得影响原占位
+    assert.equal(stillAlive.alive, true); // 确认原监听保持存活
+    assert.ok(stillAlive.reply.includes(`${occupied.pid}:${occupied.startedAt}`)); // 按身份确认仍是同一监听
 
     // 3) Settings v1 端口与三字段边界校验 + 非 loopback 地址硬拒绝
     assert.deepEqual(Object.keys(ControlCenterSettingsSchema.shape).sort(), [
@@ -1414,27 +1419,28 @@ test("TC-PCC-pcc-008 · 3460/3425 占位冲突 <2s fail-fast、Settings 边界�
       /NON_LOOPBACK_FORBIDDEN/,
     );
 
-    // 4) 改端口 3461 重启 + Bearer 401/200 + 管理路由与未知 MCP 404 + Token 轮换旧值失效
+    // 4) 改用动态端口 重启 + Bearer 401/200 + 管理路由与未知 MCP 404 + Token 轮换旧值失效
     runtime.httpServer.registerPrefix("/v1/ping", async (_req, res) => {
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ ok: true }));
     });
+    await restartSlot.close(); // 紧邻重启释放预留端口
     const restarted = await sandbox.host.invokeRpc<{ port: number }, RuntimeStatusView>("pcc.runtime.restart", {
-      port: 3461,
+      port: restartPort, // 从本用例预留端口启动
     });
     assert.equal(restarted.ready, true);
-    assert.equal(restarted.activePort, 3461);
+    assert.equal(restarted.activePort, restartPort); // 断言重启绑定预留端口
     assert.equal(restarted.bindHost, "127.0.0.1");
 
     const oldToken = runtime.ctx.secrets.getGatewayToken().token;
-    assert.equal((await requestLocalHttp(3461, "/v1/ping")).statusCode, 401); // 无 Token 401
-    assert.equal((await requestLocalHttp(3461, "/v1/ping", { Authorization: "Bearer wrong-token" })).statusCode, 401); // 错 Token 401
-    assert.equal((await requestLocalHttp(3461, "/v1/ping", { Authorization: `Bearer ${oldToken}` })).statusCode, 200); // 正确 Token 200
-    assert.equal((await requestLocalHttp(3461, "/pcc.cli.takeover", { Authorization: `Bearer ${oldToken}` })).statusCode, 404); // 管理路由 404
-    assert.equal((await requestLocalHttp(3461, "/admin", { Authorization: `Bearer ${oldToken}` })).statusCode, 404); // /admin 404
+    assert.equal((await requestLocalHttp(restartPort, "/v1/ping")).statusCode, 401); // 无 Token 401
+    assert.equal((await requestLocalHttp(restartPort, "/v1/ping", { Authorization: "Bearer wrong-token" })).statusCode, 401); // 错 Token 401
+    assert.equal((await requestLocalHttp(restartPort, "/v1/ping", { Authorization: `Bearer ${oldToken}` })).statusCode, 200); // 正确 Token 200
+    assert.equal((await requestLocalHttp(restartPort, "/pcc.cli.takeover", { Authorization: `Bearer ${oldToken}` })).statusCode, 404); // 管理路由 404
+    assert.equal((await requestLocalHttp(restartPort, "/admin", { Authorization: `Bearer ${oldToken}` })).statusCode, 404); // /admin 404
     assert.equal(
-      (await requestLocalHttp(3461, `/mcp/${DATA_004_PORT_CASES.unknownAgentName}`, { Authorization: `Bearer ${oldToken}` })).statusCode,
+      (await requestLocalHttp(restartPort, `/mcp/${DATA_004_PORT_CASES.unknownAgentName}`, { Authorization: `Bearer ${oldToken}` })).statusCode, // 仅向隔离的重启端口发探针
       404,
     ); // 未注册 agent 404
 
@@ -1446,12 +1452,12 @@ test("TC-PCC-pcc-008 · 3460/3425 占位冲突 <2s fail-fast、Settings 边界�
     assert.equal(rotated.ok, true);
     const newToken = runtime.ctx.secrets.getGatewayToken().token;
     assert.notEqual(newToken, oldToken);
-    assert.equal((await requestLocalHttp(3461, "/v1/ping", { Authorization: `Bearer ${oldToken}` })).statusCode, 401);
-    assert.equal((await requestLocalHttp(3461, "/v1/ping", { Authorization: `Bearer ${newToken}` })).statusCode, 200);
+    assert.equal((await requestLocalHttp(restartPort, "/v1/ping", { Authorization: `Bearer ${oldToken}` })).statusCode, 401); // 仅向隔离的重启端口发探针
+    assert.equal((await requestLocalHttp(restartPort, "/v1/ping", { Authorization: `Bearer ${newToken}` })).statusCode, 200); // 仅向隔离的重启端口发探针
 
-    // 5) PluginCleanup 彻底释放 3461 端口零残留
+    // 5) PluginCleanup 彻底释放重启端口零残留
     await runtime.dispose();
-    await assertLoopbackPortFree(3461);
+    await assertLoopbackPortFree(restartPort); // 仅验证本用例拥有的端口
 
     // 6) ConfigStore.getEnabledMcpUpstreams() 与 shared/magpie-detect.ts isMagpieUrl() 契约校验
     await runtime.ctx.config.update("mcp", () => ({

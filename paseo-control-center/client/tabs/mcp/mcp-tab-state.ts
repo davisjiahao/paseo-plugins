@@ -5,6 +5,8 @@ export interface McpServerItemView { // 服务端 pcc.mcp.list 返回的单条�
   readonly name: string; // 展示名称
   readonly transport: "stdio" | "http" | "sse"; // 传输类型
   readonly enabled: boolean; // 全局启停态
+  readonly needsCredentials?: boolean; // 当前凭据门禁状态
+  readonly missingCredentials?: readonly { scope: "env" | "header"; key: string }[]; // 编辑入口只使用缺失凭据键名
   readonly url?: string; // HTTP/SSE URL
   readonly command?: string; // stdio 命令
   readonly status: "ready" | "connecting" | "degraded" | "offline" | "disabled"; // 运行态状态

@@ -45,6 +45,10 @@ export function isEnvPlaceholderValue(value: string): boolean { // 判断字符�
   return /^(?:Bearer\s+)?(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[A-Za-z_][A-Za-z0-9_]*\})$/i.test(trimmed); // 仅放行 ${VAR} 或 {env:VAR} 占位形式
 }
 
+export function hasNonBlankSecret(value: string | undefined): value is string { // 制止已保存的空白密钥被视作有效凭据
+  return typeof value === "string" && value.trim().length > 0; // 验证可用性时不改写有效密钥本身
+}
+
 export function isSensitiveConfigKey(key: string): boolean { // 判定配置键名是否属于敏感凭据字段（修复 S03）
   return SENSITIVE_KEY_PATTERN.test(key); // 按扩展敏感键名正则匹配
 }

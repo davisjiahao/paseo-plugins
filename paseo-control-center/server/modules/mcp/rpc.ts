@@ -1,3 +1,7 @@
+import { isEnvPlaceholderValue } from "../../core/redactor"; // 普通编辑保留可解析的纯环境引用
+import { resolveMcpServerCredentials } from "./credentials"; // 管理面与连接池共用凭据解析
+import { redactMcpUrl } from "./inline-credentials"; // 历史 URL 输出前按结构脱敏
+import { deleteUnreferencedMcpSecrets, runWithMcpWriteLock, stageMcpSecret } from "./write-lock"; // 对配置与 Vault 使用同一写边界
 import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 Magpie 3425 URL 检测纯函数
 import {
   mcpDeleteServerRpc,
@@ -37,18 +41,24 @@ export interface McpRpcDeps { // MCP RPC 处理器所需内部协作组件
 export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Plugin Server 注册全部 8 条 pcc.mcp.* RPC
   const { ctx, cache, authorizer, pool, hub, importer } = deps;
 
+  const missingCredentials = (server: McpStoredServer) => resolveMcpServerCredentials(server, ctx.secrets, ctx.paths.getEnv()).missing; // 只读取缺失字段，不回传解析结果
+  const missingError = { ok: false as const, code: "MCP_CREDENTIALS_REQUIRED", message: "请先补齐该上游缺失的凭据" }; // 统一失败契约
+
   // 1. pcc.mcp.list：只读返回全部脱敏上游视图与各端点预算策略（0 写盘）
   ctx.server.handle(mcpListRpc, async () => {
     const cfg = normalizeMcpStoredConfig(ctx.config.read<unknown>("mcp")); // 纯内存热读取
     const servers = cfg.servers.map((server) => {
       const runtime = pool.getRuntimeState(server.serverId, server.enabled); // 读取连接池实时状态
       const tools = cache.getTools(server.serverId, server.configRevision); // 读取当前修订号工具数
+      const missing = missingCredentials(server); // 动态覆盖持久标记，宿主环境补齐后立即可启用
       return {
         serverId: server.serverId,
         name: server.name,
         transport: server.transport,
         enabled: server.enabled,
-        ...(server.url !== undefined ? { url: server.url } : {}),
+        ...(server.url !== undefined ? { url: ctx.redactor.redactString(redactMcpUrl(server.url)) } : {}), // 历史查询、userinfo 与登记密钥均不回传
+        needsCredentials: missing.length > 0, // 与当前真实启用条件一致
+        missingCredentials: missing, // 只发送需要填写的位置与键名
         ...(server.command !== undefined ? { command: server.command } : {}),
         status: runtime.status,
         configRevision: server.configRevision,
@@ -82,116 +92,97 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
   });
 
   // 2. pcc.mcp.upsert_server：新增或替换上游（递增 configRevision、隔离敏感 env/header 入 Vault、淘汰旧连接与缓存并推送 list_changed）
-  ctx.server.handle(mcpUpsertServerRpc, async (input) => {
-    // 校验传输必填参数
-    if (input.transport === "stdio" && (!input.command || !input.command.trim())) {
-      return { ok: false as const, code: "INVALID_SERVER_CONFIG", message: "stdio 上游必须提供 command" };
-    }
-    if ((input.transport === "http" || input.transport === "sse") && (!input.url || !input.url.trim())) {
-      return { ok: false as const, code: "INVALID_SERVER_CONFIG", message: `${input.transport} 上游必须提供有效 url` };
-    }
-    if (input.url) {
-      try {
-        const parsed = new URL(input.url);
-        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-          return { ok: false as const, code: "INVALID_SERVER_CONFIG", message: "URL 协议必须为 http 或 https" };
+  ctx.server.handle(mcpUpsertServerRpc, (input) => runWithMcpWriteLock(ctx.config, async () => { // 判重、凭据更新与原子保存和两种导入共锁
+    const current = normalizeMcpStoredConfig(ctx.config.read("mcp")); // 在共享写锁内读取最新配置
+    const prev = current.servers.find((server) => server.serverId === input.serverId); // 局部编辑始终基于真实存储记录
+    const staged: string[] = []; // 仅在写入失败时回收本次创建的引用
+    const priorRefs = [...Object.values(prev?.envSecretRefs ?? {}), ...Object.values(prev?.headerSecretRefs ?? {})]; // 成功后才回收原凭据
+    let savedServer: McpStoredServer; // 持久化完成后用于刷新连接
+    try {
+      if ("credentials" in input) { // 局部补配沿用原保存入口
+        if (!prev) return { ok: false as const, code: "SERVER_NOT_FOUND", message: "未找到待补凭据的 MCP 上游" }; // 不创建空上游
+        const missing = missingCredentials(prev); // 不接受过时界面的字段覆盖
+        const supplied = [ ["env", input.credentials.env], ["header", input.credentials.headers] ] as const; // 同时支持两类凭据
+        const changes = supplied.flatMap(([scope, fields]) => Object.entries(fields ?? {}).map(([key, value]) => ({ scope, key, value }))); // 将编辑限定在提交的字段
+        if (!changes.length || changes.some(({ scope, key }) => !missing.some((item) => item.scope === scope && item.key === key))) return missingError; // 只允许填充仍缺失的凭据
+        savedServer = { ...prev, env: { ...prev.env }, headers: { ...prev.headers }, envSecretRefs: { ...prev.envSecretRefs }, headerSecretRefs: { ...prev.headerSecretRefs } }; // 保留其余配置与秘密引用
+        for (const { scope, key, value } of changes) { // 每个输入只写入 Vault
+          const fields = scope === "env" ? savedServer.env! : savedServer.headers!; // 定位占位符与待更新字段
+          const refs = scope === "env" ? savedServer.envSecretRefs! : savedServer.headerSecretRefs!; // 保留同类型其他引用
+          const oldRef = refs[key]; // 旧版可能将占位符本身保存在 Vault
+          const previous = fields[key] ?? (oldRef ? ctx.secrets.get(oldRef) : undefined); // 取旧认证形态但不向客户端暴露
+          const bearer = scope === "header" && /^Bearer\s+/i.test(previous ?? ""); // 延续原始认证方案
+          const secret = bearer && !/^\s*Bearer\s+/i.test(value) ? `Bearer ${value}` : value; // 兼容只输令牌，检测完整头时不裁掉输入字节
+          refs[key] = await stageMcpSecret(ctx.config, ctx.secrets, buildMcpSecretRef(input.serverId, scope, key), secret, staged); // 保存本次安全替换的凭据
+          delete fields[key]; // 真实凭据接管后移除该占位符
         }
-      } catch {
-        return { ok: false as const, code: "INVALID_SERVER_CONFIG", message: "URL 格式不合法" };
-      }
-    }
-
-    // 拆分敏感 env 与 headers 存入 0600 SecretsVault，绝不将明文写入 config.json
-    let plainEnv: Record<string, string> | undefined;
-    let envSecretRefs: Record<string, string> | undefined;
-    if (input.env) {
-      for (const [k, v] of Object.entries(input.env)) {
-        if (isSensitiveKeyValue(k, v)) {
-          const ref = buildMcpSecretRef(input.serverId, "env", k);
-          await ctx.secrets.set(ref, "mcp_secret", v);
-          envSecretRefs = envSecretRefs ?? {};
-          envSecretRefs[k] = ref;
-        } else {
-          plainEnv = plainEnv ?? {};
-          plainEnv[k] = v;
-        }
-      }
-    }
-
-    let plainHeaders: Record<string, string> | undefined;
-    let headerSecretRefs: Record<string, string> | undefined;
-    if (input.headers) {
-      for (const [k, v] of Object.entries(input.headers)) {
-        if (isSensitiveKeyValue(k, v)) {
-          const ref = buildMcpSecretRef(input.serverId, "header", k);
-          await ctx.secrets.set(ref, "mcp_secret", v);
-          headerSecretRefs = headerSecretRefs ?? {};
-          headerSecretRefs[k] = ref;
-        } else {
-          plainHeaders = plainHeaders ?? {};
-          plainHeaders[k] = v;
-        }
-      }
-    }
-
-    let nextRevision = 1; // 记录更新后的新修订号
-    let savedServer: McpStoredServer | null = null;
-    await ctx.config.update<unknown>("mcp", (prevRaw) => {
-      const next = normalizeMcpStoredConfig(prevRaw);
-      const existingIdx = next.servers.findIndex((s) => s.serverId === input.serverId);
-      const isNew = existingIdx < 0;
-      const prevServer = existingIdx >= 0 ? next.servers[existingIdx] : undefined;
-      nextRevision = allocateNextServerRevision(next, input.serverId); // 跨删除单调递增 configRevision，防同名重建撞旧 fetchRevision（修复 S09）
-
-      savedServer = {
-        serverId: input.serverId,
-        name: input.name,
-        transport: input.transport,
-        enabled: input.enabled,
-        ...(input.command !== undefined ? { command: input.command } : {}),
-        ...(input.args !== undefined ? { args: [...input.args] } : {}),
-        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-        ...(plainEnv ? { env: plainEnv } : {}),
-        ...(envSecretRefs ? { envSecretRefs } : {}),
-        ...(input.url !== undefined ? { url: input.url } : {}),
-        ...(plainHeaders ? { headers: plainHeaders } : {}),
-        ...(headerSecretRefs ? { headerSecretRefs } : {}),
-        configRevision: nextRevision,
-        dependsOnMagpie: isMagpieUrl(input.url),
-        source: prevServer?.source ?? "manual",
-      };
-
-      if (existingIdx >= 0) {
-        next.servers[existingIdx] = savedServer; // 原地替换
-      } else {
-        next.servers.push(savedServer); // 新增上游
-      }
-
-      // 全新手动上游默认分配给 5 个已注册端点；更新既有上游时保留原有各端点策略不破坏权限隔离
-      if (isNew) {
-        for (const agentId of DEFAULT_REGISTERED_MCP_AGENTS) {
-          const ep = next.endpoints[agentId];
-          if (ep && !ep.servers[input.serverId]) {
-            ep.servers[input.serverId] = { enabled: true, disabledTools: [] };
+      } else { // 保留原有全量保存行为
+        const invalid = (message: string) => ({ ok: false as const, code: "INVALID_SERVER_CONFIG", message }); // 保持现有失败契约
+        if (input.transport === "stdio" && !input.command?.trim()) return invalid("stdio 上游必须提供 command"); // 检查命令
+        if (input.transport !== "stdio" && !input.url?.trim()) return invalid(`${input.transport} 上游必须提供有效 url`); // 检查远程地址
+        if (input.url) { // 手动入口继续支持既有合法地址
+          try {
+            const url = new URL(input.url); // 提前拒绝格式非法的 URL
+            if (url.protocol !== "http:" && url.protocol !== "https:") return invalid("URL 协议必须为 http 或 https"); // 只允许原有传输协议
+          } catch {
+            return invalid("URL 格式不合法"); // 禁止回传原输入
           }
         }
+        const split = async (fields: Record<string, string> | undefined, scope: "env" | "header") => { // 拆分手动配置的两个字典
+          const plain: Record<string, string> = Object.create(null); // 普通项与占位符可进入配置
+          const refs: Record<string, string> = Object.create(null); // 敏感项只在配置中保留引用
+          for (const [key, value] of Object.entries(fields ?? {})) { // 按提交字典逐项处理
+            if (isSensitiveKeyValue(key, value) && !isEnvPlaceholderValue(value)) refs[key] = await stageMcpSecret(ctx.config, ctx.secrets, buildMcpSecretRef(input.serverId, scope, key), value, staged); // Vault 先于 ConfigStore 安全落盘
+            else plain[key] = value; // 保持原普通配置与纯环境引用
+          }
+          return { plain: Object.keys(plain).length ? plain : undefined, refs: Object.keys(refs).length ? refs : undefined }; // 与旧记录兼容空字典
+        }; // 结束字典拆分
+        const env = await split(input.env, "env"); // 存储环境凭据
+        const headers = await split(input.headers, "header"); // 存储请求头凭据
+        savedServer = { ...input, env: env.plain, envSecretRefs: env.refs, headers: headers.plain, headerSecretRefs: headers.refs, configRevision: 1, dependsOnMagpie: isMagpieUrl(input.url), source: prev?.source ?? "manual" }; // 写入非敏感配置与引用
       }
-      return next;
-    });
-
+      savedServer.needsCredentials = missingCredentials(savedServer).length > 0; // 确保保存和启用使用同一判断
+      if (savedServer.enabled && savedServer.needsCredentials) { // 不让待补上游进入启用态
+        await deleteUnreferencedMcpSecrets(ctx.config, ctx.secrets, staged); // 保留提交前的有效值
+        return missingError; // 明确提示凭据缺失
+      }
+      await ctx.config.update<unknown>("mcp", (raw) => { // 原子写入上游与默认端点绑定
+        const next = normalizeMcpStoredConfig(raw); // 保留其他上游和端点策略
+        const index = next.servers.findIndex((server) => server.serverId === input.serverId); // 以锁内最新状态为准
+        savedServer.configRevision = allocateNextServerRevision(next, input.serverId); // 修订号跨删除单调递增
+        if (index >= 0) next.servers[index] = savedServer; // 替换目标上游
+        else { // 手动新增时仍分配原有五个端点
+          next.servers.push(savedServer); // 写入全新配置
+          for (const agentId of DEFAULT_REGISTERED_MCP_AGENTS) { // 保留管理员已配置的策略
+            const endpoint = next.endpoints[agentId]; // 定位受管端点
+            if (endpoint && !endpoint.servers[input.serverId]) endpoint.servers[input.serverId] = { enabled: true, disabledTools: [] }; // 为新增项添加默认策略
+          }
+        }
+        return next; // 保存完整分区
+      }); // 写入完成后再刷新运行态
+    } catch (err) {
+      await deleteUnreferencedMcpSecrets(ctx.config, ctx.secrets, staged); // 异常路径只回收未提交引用
+      throw err; // 延续原有写入故障传播行为
+    }
+    await deleteUnreferencedMcpSecrets(ctx.config, ctx.secrets, priorRefs); // 删除已由新修订替换的凭据
+    const nextRevision = savedServer.configRevision; // 保留原 RPC 返回与事件字段
     // 严格按 03 §4.3 立刻淘汰旧连接与旧缓存并通知活跃会话
     await pool.invalidateServer(input.serverId, { clearCache: true, resetReconnectCount: true });
-    if (savedServer && (savedServer as McpStoredServer).enabled) { // 若启用则异步/即时尝试刷新工具列表（单上游失败不阻断管理面保存）
-      await pool.ensureConnectedAndSynced(savedServer as McpStoredServer, { forceRefreshTools: true }).catch(() => undefined);
+    if (savedServer.enabled) { // 若启用则异步/即时尝试刷新工具列表（单上游失败不阻断管理面保存）
+      await pool.ensureConnectedAndSynced(savedServer, { forceRefreshTools: true }).catch(() => undefined);
     }
     await hub.notifyToolsListChanged(); // 向活跃客户端下发 notifications/tools/list_changed
     ctx.emitEvent("mcp_changed", `upsert_server:${input.serverId}:rev=${nextRevision}`);
 
     return { ok: true as const, serverId: input.serverId, configRevision: nextRevision };
-  });
+  })); // 释放共享 MCP 写队列
 
   // 2b. pcc.mcp.set_server_enabled：仅修改单个上游全局 enabled 状态，完整保留 args/cwd/env/headers/Vault 引用并单调递增 configRevision（修复 S01/S09）
-  ctx.server.handle(mcpSetServerEnabledRpc, async (input) => {
+  ctx.server.handle(mcpSetServerEnabledRpc, (input) => runWithMcpWriteLock(ctx.config, async () => { // 启停检查与凭据写入串行
+    const current = normalizeMcpStoredConfig(ctx.config.read("mcp")).servers.find((server) => server.serverId === input.serverId); // 在提交前读取最新凭据引用
+    if (!current) return { ok: false as const, code: "SERVER_NOT_FOUND", message: `未找到 MCP 上游 '${input.serverId}'` }; // 无目标时无需写盘
+    const missing = missingCredentials(current); // 启动时使用实际环境与 Vault
+    if (input.enabled && missing.length) return missingError; // 尚未补齐时不修改配置或连接池
     let nextRevision = 0; // 更新后的单调修订号
     let updatedServer: McpStoredServer | null = null; // 保留原字段后的最新配置对象
     await ctx.config.update<unknown>("mcp", (prevRaw) => {
@@ -202,6 +193,7 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       updatedServer = {
         ...next.servers[idx]!, // 100% 保留原有 args/cwd/env/envSecretRefs/headers/headerSecretRefs/source 等全部字段
         enabled: input.enabled,
+        needsCredentials: missing.length > 0, // 写回当前待补凭据状态
         configRevision: nextRevision,
       };
       next.servers[idx] = updatedServer;
@@ -225,10 +217,10 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       enabled: input.enabled,
       configRevision: nextRevision,
     };
-  });
+  })); // 启停流程结束后释放写锁
 
   // 3. pcc.mcp.delete_server：删除上游（跨删除持久化递增代数、立刻关闭旧连接、清缓存、清理对应 Vault 凭据并推送 list_changed，修复 S09）
-  ctx.server.handle(mcpDeleteServerRpc, async (input) => {
+  ctx.server.handle(mcpDeleteServerRpc, (input) => runWithMcpWriteLock(ctx.config, async () => { // 删除与凭据更新使用同一提交边界
     const current = normalizeMcpStoredConfig(ctx.config.read<unknown>("mcp"));
     const target = current.servers.find((s) => s.serverId === input.serverId);
     if (!target) {
@@ -251,16 +243,14 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       ...Object.values(target.envSecretRefs ?? {}),
       ...Object.values(target.headerSecretRefs ?? {}),
     ];
-    for (const ref of secretRefs) {
-      await ctx.secrets.delete(ref).catch(() => undefined);
-    }
+    await deleteUnreferencedMcpSecrets(ctx.config, ctx.secrets, secretRefs); // 保留其他历史记录仍引用的凭据
 
     await pool.invalidateServer(input.serverId, { clearCache: true, resetReconnectCount: true }); // 立刻关闭旧连接/终止子进程并清缓存
     await hub.notifyToolsListChanged(); // 通知活跃会话工具已移除
     ctx.emitEvent("mcp_changed", `delete_server:${input.serverId}:rev=${deletedRevision}`);
 
     return { ok: true as const, serverId: input.serverId, configRevision: deletedRevision };
-  });
+  })); // 释放删除流程的写锁
 
   // 4. pcc.mcp.restart_server：递增 configRevision、立刻关闭旧连接与缓存、重新建连并推送 list_changed
   ctx.server.handle(mcpRestartServerRpc, async (input) => {
