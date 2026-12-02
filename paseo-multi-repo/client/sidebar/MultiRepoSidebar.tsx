@@ -16,6 +16,7 @@ import {
   type PluginPaseoApi,
   type PluginSidebarViewProps,
   type ProjectRef,
+  type SettingsState, // 改动原因：引入 SettingsState 供原生侧栏排序读取最新 revision；业务背景：工具栏排序菜单直连乐观锁保存；影响范围：MultiRepoSidebar.tsx
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -33,7 +34,7 @@ import type {
   TopologyChangedEvent, // 改动原因：导入结构化拓扑变更事件类型；业务背景：类型化 watch_topology 订阅回调；影响范围：MultiRepoSidebar.tsx
   WorkspaceSummary,
 } from "../../shared/schema";
-import { sidebarSortSettings } from "../../shared/schema"; // 原生侧栏订阅设置页写入的独立设备文档。
+import { sidebarSortSettings, type SidebarSortSettingsSchema } from "../../shared/schema"; // 改动原因：同步引入排序文档 Schema 类型供原生订阅句柄类型约束；业务背景：工具栏快捷菜单保存；影响范围：MultiRepoSidebar.tsx
 import {
   MULTI_REPO_WORKSPACES_QUERY_KEY,
   canOpenWorkspaceChangesPanel,
@@ -49,6 +50,7 @@ import {
   reconcileWorkspaceReposUiState, // 改动原因：MRS-001 F2 P1-06 引入权威成员清单对账清理动作；业务背景：在公共多仓列表消费点清理跨端/Agent 移除子仓后的批注与折叠键；影响范围：MultiRepoSidebar.tsx
   setFocusedRepo,
   setLastSessionSelection, // 弹窗创建成功后持久化记住用户上次选用的 Profile/自定义智能体
+  setSidebarSortMode, // 改动原因：导入 Web 端排序偏好写入动作；业务背景：工具栏快捷菜单立即应用并保存排序；影响范围：MultiRepoSidebar.tsx
   toggleMultiRepo, // MSG-001：点击子仓行左侧折叠箭头切换子仓会话折叠态（CONTRACT-MSG001-04/05）
   toggleMultiWorkspace,
   toggleParentAgent,
@@ -58,6 +60,7 @@ import {
   useUiStore,
 } from "../store/ui-store";
 import { DeviceUiStoreSync, useSafeSettings } from "../store/use-device-ui-store-sync"; // 保留通用设备偏好桥接，并为原生排序订阅复用 SDK 能力检测。
+import { SIDEBAR_SORT_OPTIONS, getSidebarSortLabel, submitSidebarSort } from "../settings/sidebar-sort-submit"; // 改动原因：复用设置页同源排序元数据与原生防重入保存控制器；业务背景：工具栏排序快捷入口；影响范围：MultiRepoSidebar.tsx
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { SingleWorkspaceArchiveModal } from "../wizard/SingleWorkspaceArchiveModal"; // 改动原因：引入独立单仓/linked worktree 安全归档确认弹窗；业务背景：解耦多仓弹窗并最小化与并行分支冲突；影响范围：MultiRepoSidebar.tsx
@@ -1671,12 +1674,28 @@ function ProjectGroupSection({
   );
 }
 
-function NativeSidebarSortSync({ onChange }: { readonly onChange: (mode: SidebarSortMode) => void }): null { // 在原生侧栏订阅设备排序。
+function NativeSidebarSortSync({
+  onChange, // 同步已落盘排序模式给侧栏视图。
+  settingsRef, // 改动原因：透出实时 SettingsState 引用供工具栏快捷菜单提交乐观锁 revision；业务背景：原生侧栏与设置页复用 submitSidebarSort；影响范围：MultiRepoSidebar.tsx
+  onReadyChange, // 改动原因：同步设备文档就绪且非保存中状态；业务背景：控制原生快捷菜单项禁用防重入；影响范围：MultiRepoSidebar.tsx
+}: {
+  readonly onChange: (mode: SidebarSortMode) => void; // 排序模式变更回调。
+  readonly settingsRef?: { current: SettingsState<typeof SidebarSortSettingsSchema> | null }; // 原生设备文档最新快照引用。
+  readonly onReadyChange?: (ready: boolean) => void; // 可保存就绪态回调。
+}): null { // 在原生侧栏订阅设备排序。
   const settings = useSafeSettings(sidebarSortSettings); // 读取设置页保存后由 SDK 推送的同一文档。
+  if (settingsRef) settingsRef.current = settings; // 每次渲染刷新最新快照引用，确保事件回调拿到最新 revision。
   const mode = settings?.status === "ready" ? settings.values.sidebarSortMode : undefined; // 重载时继续展示最后一次就绪值。
+  const canSave = settings?.status === "ready" && !settings.saving; // 仅在文档就绪且不在宿主保存中时允许提交。
   useLayoutEffect(() => { // 冷启动读取及后续保存成功时同步排序。
     if (mode !== undefined) onChange(mode); // 仅应用 SDK 校验过的值。
   }, [mode, onChange]); // 只处理排序模式发生变化的文档更新。
+  useLayoutEffect(() => { // 同步最新可保存状态给快捷菜单。
+    onReadyChange?.(canSave); // 避免文档未就绪或保存期间重复提交。
+  }, [canSave, onReadyChange]); // 仅在可保存标志变化时更新。
+  useLayoutEffect(() => () => { // 卸载时同步清空持有的设备设置句柄引用。
+    if (settingsRef) settingsRef.current = null; // 防止卸载后残留过期句柄。
+  }, [settingsRef]); // 仅随引用对象生命周期清理。
   return null; // 不在侧栏布局中占位。
 } // 结束原生排序订阅。
 
@@ -1699,6 +1718,16 @@ export function MultiRepoSidebar({
   const uiState = useUiStore();
   const [nativeSortMode, setNativeSortMode] = useState<SidebarSortMode>("default"); // 原生冷启动时先沿用当前顺序。
   const sortMode = Platform.OS === "web" ? uiState.sidebarSortMode : nativeSortMode; // 模型使用当前平台对应的排序偏好。
+  const [sortMenuOpen, setSortMenuOpen] = useState(false); // 改动原因：控制工具栏排序快捷菜单弹窗开关；业务背景：工具栏按钮点按呼出四档排序菜单；影响范围：MultiRepoSidebar.tsx
+  const [nativeSortReady, setNativeSortReady] = useState(false); // 改动原因：记录原生 sidebar_sort 设备文档是否就绪可写；业务背景：避免未就绪时触发写盘；影响范围：MultiRepoSidebar.tsx
+  const [nativeSortBusy, setNativeSortBusy] = useState(false); // 改动原因：记录原生排序提交与失败重载期间锁定状态；业务背景：复用 submitSidebarSort 防重入；影响范围：MultiRepoSidebar.tsx
+  const nativeSortInFlightRef = useRef(false); // 改动原因：同渲染期内同步锁定连续点击事件；业务背景：与设置页共享防重入机制；影响范围：MultiRepoSidebar.tsx
+  const nativeSortSettingsRef = useRef<SettingsState<typeof SidebarSortSettingsSchema> | null>(null); // 改动原因：持有原生排序文档最新快照供选择事件直接发起乐观锁保存；业务背景：禁止定时器落盘；影响范围：MultiRepoSidebar.tsx
+  const isSidebarMountedRef = useRef(false); // 改动原因：追踪侧栏实例挂载态以保护异步保存与重载回调；业务背景：卸载后不触发 Toast 或状态写入；影响范围：MultiRepoSidebar.tsx
+  useLayoutEffect(() => { // 改动原因：在提交和卸载阶段同步维护侧栏挂载标记；业务背景：配合 submitSidebarSort 生命周期守卫；影响范围：MultiRepoSidebar.tsx
+    isSidebarMountedRef.current = true; // 挂载后允许原生排序提交回调更新状态。
+    return () => { isSidebarMountedRef.current = false; }; // 卸载后阻止异步状态写入或重载。
+  }, []); // 作用范围仅当前侧栏实例。
   const [hostNavState, setHostNavState] = useState({ available: false, itemCount: 0 }); // 默认隐藏入口，直到宿主导航可定位。
   const hostNavController = useRef<ReturnType<typeof createHostHeaderNavCollapseController> | null>(null); // 保存当前视图实例的控制器。
 
@@ -1723,6 +1752,22 @@ export function MultiRepoSidebar({
   const resolveGitProjects = useRpc(resolveGitProjectsRpc); // 批量探测单仓工作区目录真实 Git 归属项目名
   const queryClient = useQueryClient();
   const toast = useToast();
+  const handleSelectSortMode = useCallback( // 改动原因：定义工具栏排序菜单项选择处理器，立即关闭菜单并按平台分支保存偏好；业务背景：Web 写 ui-store、Native 复用 submitSidebarSort；影响范围：MultiRepoSidebar.tsx
+    (nextMode: SidebarSortMode) => { // 接收用户选择的排序方式枚举。
+      setSortMenuOpen(false); // 选中后立即关闭排序菜单。
+      if (Platform.OS === "web") { // Web 端沿用 ui-store localStorage 同步持久化路径。
+        setSidebarSortMode(nextMode); // 立即应用排序并持久化保存。
+        return; // 结束 Web 分支。
+      } // 结束平台判断。
+      void submitSidebarSort(nativeSortSettingsRef.current, nextMode, { // 原生端直接通过 SDK 独立文档与 revision 乐观锁保存。
+        isMountedRef: isSidebarMountedRef, // 卸载后中止状态更新与重载。
+        inFlightRef: nativeSortInFlightRef, // 防止同渲染期内连点重复提交。
+        onBusyChange: setNativeSortBusy, // 同步提交锁定态给菜单选项。
+        onSaveError: () => toast.error("侧栏排序保存失败，请重试"), // 保存失败时提示用户重试。
+      }); // 结束原生排序提交。
+    }, // 结束排序选择回调。
+    [toast], // 仅依赖 toast 实例，其余均通过 ref 与模块动作访问。
+  ); // 结束 handleSelectSortMode。
 
   // 解析当前安装 Host ID（多 Host 未明时 fail-closed 返回 null）
   const hostDirectoryQuery = useQuery({
@@ -2540,12 +2585,32 @@ export function MultiRepoSidebar({
     </Pressable>
   ) : null; // 未识别到宿主菜单时不显示操作。
 
+  const currentSortLabel = getSidebarSortLabel(sortMode); // 改动原因：解析当前生效排序方式中文名；业务背景：供纯图标按钮无障碍名称与当前状态高亮共用；影响范围：MultiRepoSidebar.tsx
+  const sortButtonLabel = `排序：${currentSortLabel}`; // 改动原因：无障碍名固定包含「排序」及当前排序方式；业务背景：满足无障碍检索与 E2E 定位；影响范围：MultiRepoSidebar.tsx
+  const isNonDefaultSort = sortMode !== "default"; // 改动原因：非默认排序时用主题强调色提示当前已启用自定义排序；业务背景：纯图标态下给出清晰视觉状态反馈；影响范围：MultiRepoSidebar.tsx
+  const isNativeSortDisabled = Platform.OS !== "web" && (!nativeSortReady || nativeSortBusy || nativeSortInFlightRef.current); // 改动原因：原生端仅在设备文档就绪且未提交中开放选项点击；业务背景：对齐设置页防重入守卫；影响范围：MultiRepoSidebar.tsx
+  const sortToolbarButton = ( // 改动原因：构建展开/收起工具栏共用的纯图标排序快捷按钮；业务背景：只在「新建工作区／AI 建区」行右侧图标组放图标，所有宽度无可见文字；影响范围：MultiRepoSidebar.tsx
+    <Pressable
+      testID="sidebar-sort-btn" // 供单元测试与 E2E 稳定定位工具栏排序按钮。
+      accessibilityRole="button" // 声明按钮无障碍角色以支持键盘与读屏器操作。
+      accessibilityLabel={sortButtonLabel} // 暴露含「排序」及当前排序方式的无障碍名。
+      accessibilityState={{ expanded: sortMenuOpen }} // 向辅助技术同步排序菜单当前展开状态。
+      onPress={() => setSortMenuOpen(true)} // 点按打开 SDK 排序菜单。
+      style={({ pressed }) => [ // 沿用相邻按钮同一套紧凑图标样式与主题按压反馈。
+        styles.compactIconBtn, // 复用 24x24 紧凑图标框占位，不产生挤压与溢出。
+        { borderColor: palette.guide, backgroundColor: pressed ? palette.pressed : palette.hover }, // 保持与相邻紧凑图标一致的主题边框与底色。
+      ]} // 结束按钮样式计算。
+    >
+      <Icon name="ArrowUpDown" size={13} color={isNonDefaultSort ? palette.accent : palette.muted} /> {/* 仅展示 Paseo 白名单 ArrowUpDown 图标，非默认排序时强调色高亮。 */}
+    </Pressable>
+  ); // 结束工具栏纯图标排序按钮定义。
+
   return (
     <View style={[styles.root, { backgroundColor: palette.background }]}>
       {/* 非 Web 端挂载设备级 UI Store 持久化同步桥（与 ChangesPanel / CreateWorkspaceScreen 共享去重调度器，Web 端返回 null） */}
       <DeviceUiStoreSync />
       {/* 只有原生侧栏挂载独立排序文档订阅。 */}
-      {Platform.OS !== "web" ? <NativeSidebarSortSync onChange={setNativeSortMode} /> : null}
+      {Platform.OS !== "web" ? <NativeSidebarSortSync onChange={setNativeSortMode} settingsRef={nativeSortSettingsRef} onReadyChange={setNativeSortReady} /> : null}
       {/* 需求 2：顶部工具栏支持折叠；折叠后仅保留单行紧凑操作栏，最大化会话列表空间 */}
       {uiState.toolbarCollapsed ? (
         <View style={[styles.toolbarCollapsedRow, { borderBottomColor: palette.guide }]}>
@@ -2607,6 +2672,8 @@ export function MultiRepoSidebar({
                 <Icon name="X" size={12} color={palette.muted} />
               </Pressable>
             ) : null}
+            {/* 改动原因：在折叠态工具栏「展开工具栏」图标紧前放置纯图标排序按钮；业务背景：折叠/展开两种状态均可在同位置访问排序；影响范围：MultiRepoSidebar.tsx */}
+            {sortToolbarButton}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="展开工具栏"
@@ -2710,6 +2777,8 @@ export function MultiRepoSidebar({
 
               {/* 工具栏展开时也保留宿主菜单切换入口。 */}
               {hostNavToggle}
+              {/* 改动原因：在展开态工具栏「收起工具栏」图标紧前放置纯图标排序按钮；业务背景：保持展开/收起双态入口位置一致；影响范围：MultiRepoSidebar.tsx */}
+              {sortToolbarButton}
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="收起工具栏"
@@ -3370,7 +3439,7 @@ export function MultiRepoSidebar({
               }); // 结束新会话跳转
               return; // 完成跳转
             } // 结束新会话分支
-            navigation.openWorkspace({
+              navigation.openWorkspace({
               kind: "workspace", // Workspace 引用类型
               key: toHostScopedKey(hostId, workspaceId), // Host 隔离 Workspace 键
               hostId, // 目标 Host ID
@@ -3379,6 +3448,53 @@ export function MultiRepoSidebar({
           }}
         />
       ) : null}
+
+      {/* 改动原因：新增工具栏排序快捷菜单弹窗（沿用 SDK Modal，支持 Esc 与点外关闭）；业务背景：点按排序图标展示四档共用排序选项并即时保存；影响范围：MultiRepoSidebar.tsx */}
+      <Modal
+        open={sortMenuOpen} // 受控显隐状态。
+        onOpenChange={setSortMenuOpen} // 由 SDK Modal 统一处理 Esc 与点外关闭。
+        title="侧栏排序" // 菜单标题。
+        icon={<Icon name="ArrowUpDown" size={16} color={palette.accent} />} // 沿用白名单 ArrowUpDown 图标。
+      >
+        <Modal.Content>
+          <View testID="sidebar-sort-menu" style={{ gap: 8 }}>
+            {SIDEBAR_SORT_OPTIONS.map((option) => { // 渲染与设置页同源的四档排序选项。
+              const selected = option.value === sortMode; // 标识当前生效的排序方式。
+              return (
+                <Pressable
+                  key={option.value} // 以排序枚举值作为稳定键。
+                  testID={`sidebar-sort-option-${option.value}`} // 供单测与 E2E 精确选择排序项。
+                  accessibilityRole="button" // 声明按钮角色。
+                  accessibilityLabel={selected ? `${option.label}（当前）` : option.label} // 无障碍名称区分当前选中项。
+                  accessibilityState={{ selected, disabled: isNativeSortDisabled }} // 同步选中态与原生禁用态。
+                  disabled={isNativeSortDisabled} // 原生文档未就绪或提交中禁止重复提交。
+                  onPress={() => handleSelectSortMode(option.value)} // 选择后立即关闭菜单并应用保存。
+                  style={({ pressed }) => [
+                    styles.menuRow, // 沿用工作区操作菜单同一套行样式。
+                    {
+                      borderColor: selected ? palette.accent : palette.guide, // 当前项高亮主题边框。
+                      backgroundColor: pressed ? palette.pressed : selected ? palette.selected : palette.hover, // 按压态与选中态反馈。
+                      opacity: isNativeSortDisabled ? 0.55 : 1, // 禁用态视觉降权。
+                    },
+                  ]}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                      {option.label}
+                    </Text>
+                    <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                      {option.description}
+                    </Text>
+                  </View>
+                  {selected ? ( // 仅对当前生效项展示勾选标记。
+                    <Icon name="Check" size={15} color={palette.accent} />
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }
@@ -3399,6 +3515,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderBottomWidth: 1,
     flexDirection: "row",
+    flexWrap: "wrap", // 改动原因：允许折叠态工具栏在超窄侧栏自动换行；业务背景：新增排序图标后防止右侧按钮溢出或与左侧操作重叠；影响范围：MultiRepoSidebar.tsx
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
@@ -3407,6 +3524,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+    flexShrink: 0, // 改动原因：锁定折叠态右侧图标组不被窄侧栏挤压变形；业务背景：保持 24x24 紧凑图标按钮尺寸与点击热区；影响范围：MultiRepoSidebar.tsx
   },
   toolbarActions: {
     flexDirection: "row",
@@ -3420,6 +3538,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+    flexShrink: 0, // 改动原因：锁定展开态右侧图标组不被挤压变形；业务背景：保持排序与折叠按钮对齐及完整热区；影响范围：MultiRepoSidebar.tsx
   },
   newMultiBtn: {
     flexDirection: "row",
@@ -3449,6 +3568,8 @@ const styles = StyleSheet.create({
     flexDirection: "row", // 水平排列
     alignItems: "center", // 垂直居中
     gap: 6, // 按钮间距
+    flexShrink: 1, // 改动原因：窄侧栏优先让左侧容器收缩换行，不挤压右侧图标组；业务背景：避免按钮溢出或遮挡；影响范围：MultiRepoSidebar.tsx
+    minWidth: 0, // 允许子项在窄容器内正确计算收缩宽度。
   },
   aiQuickBtn: { // 展开工具栏「AI 建区」快捷按钮样式
     flexDirection: "row", // 图标与文字横排

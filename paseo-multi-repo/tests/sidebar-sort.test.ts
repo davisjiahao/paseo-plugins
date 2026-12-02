@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises"; // 核对设置页与侧栏接入的实际平台分支。
 import test from "node:test";
 import { URL } from "node:url"; // 使用 Node 类型定位源码，匹配 readFile 的 PathLike。
+import ts from "typescript"; // 使用 TypeScript AST 校验工具栏排序按钮的位置、图标化与菜单交互契约。
 import {
   buildAgentForest,
   buildUnifiedSidebarModel,
@@ -779,3 +780,121 @@ test("buildAgentForest 与 partitionMultiRepoAgents 独立支持 sortMode 且不
     ["c-2", "c-1"],
   );
 });
+
+test("设置页与工具栏快捷入口共享 SIDEBAR_SORT_OPTIONS 元数据及标签解析", async () => { // 改动原因：锁定设置页与侧栏排序按钮共用选项元数据与文案（轻量档回归）；业务背景：防止两端文案或顺序漂移；影响范围：sidebar-sort-submit.ts、RepoSetsScreen.tsx、MultiRepoSidebar.tsx
+  const mod = (await import("../client/settings/sidebar-sort-submit")) as Record<string, unknown>; // 动态读取共享排序控制器模块以兼容 TDD 红灯断言
+  const options = mod.SIDEBAR_SORT_OPTIONS as readonly { value: string; label: string; description: string }[] | undefined; // 读取共享选项元数据数组
+  const getLabel = mod.getSidebarSortLabel as ((mode: SidebarSortMode) => string) | undefined; // 读取排序标签解析函数
+  assert.ok(Array.isArray(options), "sidebar-sort-submit.ts 必须导出共享 SIDEBAR_SORT_OPTIONS"); // 断言共享数组已导出
+  assert.equal(typeof getLabel, "function", "sidebar-sort-submit.ts 必须导出 getSidebarSortLabel"); // 断言标签函数已导出
+  if (!options || typeof getLabel !== "function") return; // 收窄 TypeScript 类型以通过严格模式检查
+  assert.deepEqual(
+    options.map((o) => ({ value: o.value, label: o.label })),
+    [
+      { value: "default", label: "当前顺序" },
+      { value: "recent_activity", label: "最近活跃" },
+      { value: "newest", label: "最新创建" },
+      { value: "name", label: "按名称" },
+    ],
+    "共享排序选项顺序与中文标签必须精确匹配四档契约",
+  ); // 验证四档顺序与文案
+  for (const opt of options) { // 遍历校验每项说明文案非空
+    assert.ok(typeof opt.description === "string" && opt.description.trim().length > 0, `${opt.value} 缺少说明文案`); // 确保快捷菜单可展示辅助说明
+  } // 结束说明文案检查
+  assert.equal(getLabel("default"), "当前顺序"); // 验证 default 文案
+  assert.equal(getLabel("recent_activity"), "最近活跃"); // 验证 recent_activity 文案
+  assert.equal(getLabel("newest"), "最新创建"); // 验证 newest 文案
+  assert.equal(getLabel("name"), "按名称"); // 验证 name 文案
+  assert.equal(getLabel("unknown" as SidebarSortMode), "当前顺序"); // 验证非法枚举安全回退
+
+  const screen = await readFile(new URL("../client/settings/RepoSetsScreen.tsx", import.meta.url), "utf8"); // 读取设置页源码
+  const sidebar = await readFile(new URL("../client/sidebar/MultiRepoSidebar.tsx", import.meta.url), "utf8"); // 读取侧栏源码
+  assert.match(screen, /SIDEBAR_SORT_OPTIONS/); // 设置页消费共享元数据
+  assert.doesNotMatch(screen, /const SIDEBAR_SORT_OPTIONS\s*=/); // 设置页不再重复硬编码选项列表
+  assert.match(sidebar, /SIDEBAR_SORT_OPTIONS/); // 侧栏快捷菜单消费同一元数据
+}); // 结束共享元数据回归
+
+test("侧栏工具栏排序按钮在展开/收起态均仅展示图标、紧贴折叠按钮前、具备无障碍语义且复用 SDK 菜单与持久化", async () => { // 改动原因：验证侧栏排序快捷入口的 UI 位置、纯图标约束、无障碍、窄侧栏防挤压及跨端保存守卫；业务背景：工具栏排序快捷入口回归；影响范围：MultiRepoSidebar.tsx
+  const sidebarPath = new URL("../client/sidebar/MultiRepoSidebar.tsx", import.meta.url); // 定位侧栏源码文件
+  const sidebarText = await readFile(sidebarPath, "utf8"); // 读取完整侧栏源码
+  const submitText = await readFile(new URL("../client/settings/sidebar-sort-submit.ts", import.meta.url), "utf8"); // 读取提交控制器源码
+  const sourceFile = ts.createSourceFile("MultiRepoSidebar.tsx", sidebarText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX); // 解析 TSX AST
+
+  let sortBtnStart = -1; // 记录排序按钮定义偏移
+  let sortBtnNode: ts.Node | null = null; // 记录排序按钮 JSX 节点
+  let collapsedGroupNode: ts.JsxElement | null = null; // 记录折叠态右侧图标组容器
+  let expandedGroupNode: ts.JsxElement | null = null; // 记录展开态右侧图标组容器
+  let sortModalNode: ts.JsxElement | null = null; // 记录排序菜单 Modal 节点
+
+  const getAttrText = (opening: ts.JsxOpeningLikeElement, name: string): string | null => { // 提取 JSX 属性文本
+    for (const prop of opening.attributes.properties) { // 遍历属性列表
+      if (ts.isJsxAttribute(prop) && prop.name.getText(sourceFile) === name && prop.initializer) { // 命中目标属性
+        return prop.initializer.getText(sourceFile); // 返回属性表达式原文
+      } // 结束属性匹配
+    } // 结束属性遍历
+    return null; // 未找到返回 null
+  }; // 结束属性读取辅助
+
+  const visit = (node: ts.Node) => { // 遍历 AST 定位排序按钮、工具栏组与菜单弹窗
+    if (ts.isJsxElement(node)) { // 检查成对 JSX 元素
+      const tag = node.openingElement.tagName.getText(sourceFile); // 读取标签名
+      if (tag === "Pressable" && getAttrText(node.openingElement, "testID") === '"sidebar-sort-btn"') { // 定位工具栏排序按钮
+        sortBtnNode = node; // 保存节点引用
+        sortBtnStart = node.getStart(sourceFile); // 保存起始偏移
+      } else if (tag === "View") { // 检查 View 容器是否为右侧图标组
+        const styleAttr = getAttrText(node.openingElement, "style"); // 读取 style 属性文本
+        if (styleAttr === "{styles.collapsedRightGroup}") collapsedGroupNode = node; // 命中折叠态右侧图标组
+        if (styleAttr === "{styles.toolbarRightActions}") expandedGroupNode = node; // 命中展开态右侧图标组
+      } else if (tag === "Modal" && getAttrText(node.openingElement, "title") === '"侧栏排序"') { // 定位排序菜单弹窗
+        sortModalNode = node; // 保存排序弹窗节点
+      } // 结束标签分支
+    } // 结束 JSX 元素判断
+    ts.forEachChild(node, visit); // 递归遍历子节点
+  }; // 结束 AST 遍历器
+  visit(sourceFile); // 执行全文件 AST 扫描
+
+  assert.ok(sortBtnNode && sortBtnStart >= 0, "未找到 testID=\"sidebar-sort-btn\" 的工具栏排序按钮"); // 断言排序按钮存在
+  const btnText = (sortBtnNode as ts.JsxElement).getText(sourceFile); // 读取按钮完整 JSX 文本
+  assert.match(btnText, /styles\.compactIconBtn/, "排序按钮必须沿用 styles.compactIconBtn 样式"); // 校验沿用紧凑图标样式
+  assert.match(btnText, /<Icon[\s\S]*name="ArrowUpDown"/, "排序按钮必须使用白名单 ArrowUpDown 图标"); // 校验排序图标
+  assert.doesNotMatch(btnText, /<Text\b/, "排序按钮在所有宽度下不得包含可见 <Text> 文字"); // 校验纯图标无文字
+  assert.match(btnText, /accessibilityRole="button"/, "排序按钮必须声明 button 无障碍角色"); // 校验按钮语义
+  assert.match(btnText, /accessibilityLabel=\{sortButtonLabel\}/, "排序按钮必须绑定含「排序」与当前方式的无障碍标签"); // 校验动态无障碍标签
+  assert.match(btnText, /accessibilityState=\{\{\s*expanded:\s*sortMenuOpen\s*\}\}/, "排序按钮必须透传菜单展开状态"); // 校验展开状态
+  assert.match(sidebarText, /sortButtonLabel\s*=\s*`排序：\$\{currentSortLabel\}`/, "无障碍标签必须包含「排序」及当前排序方式"); // 校验无障碍标签格式
+
+  assert.ok(collapsedGroupNode, "未找到折叠态右侧图标组 styles.collapsedRightGroup"); // 断言折叠态图标组存在
+  assert.ok(expandedGroupNode, "未找到展开态右侧图标组 styles.toolbarRightActions"); // 断言展开态图标组存在
+  const collapsedText = (collapsedGroupNode as ts.JsxElement).getText(sourceFile); // 提取折叠态图标组源码
+  const expandedText = (expandedGroupNode as ts.JsxElement).getText(sourceFile); // 提取展开态图标组源码
+  assert.ok(
+    collapsedText.indexOf("{sortToolbarButton}") >= 0 &&
+      collapsedText.indexOf("{sortToolbarButton}") < collapsedText.indexOf('accessibilityLabel="展开工具栏"'),
+    "折叠态右侧图标组必须把排序按钮放在「展开工具栏」图标紧前",
+  ); // 校验折叠态位置顺序
+  assert.ok(
+    expandedText.indexOf("{sortToolbarButton}") >= 0 &&
+      expandedText.indexOf("{sortToolbarButton}") < expandedText.indexOf('accessibilityLabel="收起工具栏"'),
+    "展开态右侧图标组必须把排序按钮放在「收起工具栏」图标紧前",
+  ); // 校验展开态位置顺序
+
+  // 校验窄侧栏布局防溢出与防挤压样式（collapsedRow 允许换行，右侧图标组禁止压缩）
+  assert.match(sidebarText, /toolbarCollapsedRow:\s*\{[\s\S]*?flexWrap:\s*"wrap"/, "折叠工具栏行需允许窄侧栏换行以防溢出"); // 校验折叠行防溢出
+  assert.match(sidebarText, /collapsedRightGroup:\s*\{[\s\S]*?flexShrink:\s*0/, "折叠态右侧图标组需禁止挤压变形"); // 校验折叠右侧防挤压
+  assert.match(sidebarText, /toolbarRightActions:\s*\{[\s\S]*?flexShrink:\s*0/, "展开态右侧图标组需禁止挤压变形"); // 校验展开右侧防挤压
+
+  // 校验 SDK Modal 菜单与立即关闭/跨端持久化契约，无定时器、无 DOM 违规
+  assert.ok(sortModalNode, "未找到 title=\"侧栏排序\" 的 SDK <Modal> 菜单"); // 断言排序弹窗存在
+  const modalText = (sortModalNode as ts.JsxElement).getText(sourceFile); // 读取排序弹窗源码
+  assert.match(modalText, /onOpenChange=\{setSortMenuOpen\}/, "排序菜单必须通过 SDK Modal onOpenChange 支持 Esc 与点外关闭"); // 校验 Esc/点外关闭通道
+  assert.match(modalText, /SIDEBAR_SORT_OPTIONS\.map/, "排序菜单必须渲染共享 SIDEBAR_SORT_OPTIONS"); // 校验渲染共享选项
+  assert.match(modalText, /name="Check"/, "排序菜单必须用 Check 图标标记当前选中项"); // 校验当前项标记
+  assert.match(modalText, /onPress=\{\(\)\s*=>\s*handleSelectSortMode\(option\.value\)\}/, "选择排序项必须触发统一切换处理器"); // 校验点击回调
+
+  assert.match(
+    sidebarText,
+    /const handleSelectSortMode = useCallback[\s\S]*?setSortMenuOpen\(false\);[\s\S]*?Platform\.OS === "web"[\s\S]*?setSidebarSortMode\(nextMode\)[\s\S]*?submitSidebarSort\(nativeSortSettingsRef\.current,\s*nextMode/,
+    "选择排序项后必须立即关闭菜单，Web 写入 ui-store，Native 复用 submitSidebarSort 乐观锁保存",
+  ); // 校验立即关闭与双端保存路径
+  assert.doesNotMatch(submitText, /\b(setTimeout|setInterval|document|window)\b/, "原生提交控制器不得引入定时器或 DOM API"); // 校验无定时器与 DOM 违规
+}); // 结束工具栏排序快捷入口 AST 回归

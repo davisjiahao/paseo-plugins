@@ -19,6 +19,7 @@ const VERIFIED_PASEO_0_18_1_LUCIDE_ICONS = new Set<string>([
   "AlertCircle",
   "AlertTriangle",
   "Archive",
+  "ArrowUpDown", // 改动原因：追加工具栏侧栏排序快捷按钮图标（Paseo 0.18.1 实时 bundle 已验证）；业务背景：侧栏工具栏紧凑排序入口；影响范围：MultiRepoSidebar.tsx 与客户端图标白名单校验
   "Bot",
   "Check", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：内联批注草稿保存确认图标；影响范围：客户端图标白名单校验
   "CheckCircle",

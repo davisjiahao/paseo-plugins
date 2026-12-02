@@ -29,7 +29,7 @@ import {
   type SidebarSortMode,
 } from "../store/ui-store"; // 改动原因：接入设备级侧栏排序偏好读写；业务背景：设置页提供侧栏排序选择器；影响范围：RepoSetsScreen
 import { useSafeSettings } from "../store/use-device-ui-store-sync"; // 复用设备设置的 SDK 能力检测。
-import { submitSidebarSort } from "./sidebar-sort-submit"; // 在选择事件内发起原生设备排序的 revision 保存。
+import { SIDEBAR_SORT_OPTIONS, submitSidebarSort } from "./sidebar-sort-submit"; // 改动原因：复用共享排序选项元数据并保持选择事件内发起原生 revision 保存；业务背景：设置页与侧栏排序按钮同源配置；影响范围：RepoSetsScreen.tsx
 import {
   AiWorkspaceSettingsSchema, // 改动原因：补齐与校验主机级 AI 工作区规划默认配置；业务背景：MRA-001 设置页；影响范围：RepoSetsScreen.tsx
   DEFAULT_CLONE_BASE_DIR, // 公共克隆目录默认常量 ~/paseo-repos
@@ -138,13 +138,7 @@ function createSetId(): string {
   return `set-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-const SIDEBAR_SORT_OPTIONS: readonly { readonly label: string; readonly value: SidebarSortMode }[] = [
-  { value: "default", label: "当前顺序" },
-  { value: "recent_activity", label: "最近活跃" },
-  { value: "newest", label: "最新创建" },
-  { value: "name", label: "按名称" },
-];
-
+// 改动原因：已迁移至 ./sidebar-sort-submit 统一导出 SIDEBAR_SORT_OPTIONS，避免与侧栏工具栏快捷菜单重复维护；影响范围：RepoSetsScreen.tsx
 function SidebarSortSelect({ value, onValueChange, disabled }: { // 两端沿用相同选项、文案及 SDK 选择器。
   readonly value: SidebarSortMode; // 由当前平台的偏好提供选中值。
   readonly onValueChange: (value: SidebarSortMode) => void; // 选择事件交给对应平台处理。
