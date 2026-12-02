@@ -1,0 +1,375 @@
+import type { StatusBadgeMeta } from "../../shell/tokens"; // 引入全站共享中文状态徽标元数据契约
+import type { PreviewFileDiff } from "../../../shared/types"; // 引入共享单文件结构化 Diff 预览类型
+
+// 改动原因：新建 HooksTab 纯 TS 辅助函数与保存前 Diff 预览状态机（T05b）；业务背景：支撑 CLI 本地 Hook 用户组结构化条目表单↔高级 JSON 双向保真转换、全中文状态标签映射及保存前预览锚点防漂移与单调 opId 重预览守卫；影响范围：client/tabs/hooks/
+
+export type CliHookTargetId = "agy" | "codex" | "claude" | "pi" | "opencode"; // CLI 本地 Hook 受管目标枚举
+export type CliHookOwner = "user" | "herdr" | "external-unknown"; // Hook 分组归属枚举
+export type HookEditorMode = "structured" | "json"; // 用户组编辑器双模式枚举
+export type HookPreviewActionKind = "update" | "delete"; // 预览及保存动作枚举
+
+export interface CliHookGroupItem { // CLI 本地 Hook 分组展示视图结构
+  readonly groupId: string; // 分组唯一标识
+  readonly targetId: CliHookTargetId; // 所属目标 CLI
+  readonly filePath: string; // 对应物理配置文件路径
+  readonly owner: CliHookOwner; // 归属分类
+  readonly locked: boolean; // 是否只读硬锁
+  readonly reason?: string; // 锁定或兼容性提示原因
+  readonly entries: Array<Record<string, unknown>>; // 分组内条目列表
+}
+
+export interface PaseoRuleItem { // Paseo 生命周期规则展示结构
+  readonly ruleId: string; // 规则唯一标识
+  readonly event: string; // 挂载事件名
+  readonly enabled: boolean; // 是否启用
+  readonly description: string; // 规则功能说明
+}
+
+export interface PaseoLogItem { // Paseo 生命周期脱敏执行日志条目
+  readonly ts: string; // 执行时间戳
+  readonly ruleId: string; // 关联规则 ID
+  readonly event: string; // 触发事件名
+  readonly durationMs: number; // 执行耗时（毫秒）
+  readonly status: "ok" | "error"; // 执行结果状态
+  readonly detail?: string; // 脱敏后的详情摘要
+}
+
+export interface StructuredHookEntryDraft { // 单条 Hook 的结构化编辑表单草稿
+  readonly id: string; // 前端渲染稳定标识（写回 JSON 时忽略）
+  readonly event: string; // 事件名（如 PreToolUse / PostToolUse）
+  readonly matcher: string; // 匹配器表达式（如 * / Bash）
+  readonly command: string; // 执行命令字符串
+  readonly extraFields: Record<string, unknown>; // 保留的未识别扩展字段与内部定位键（如 __index / customMeta / timeout / hooks）
+  readonly hadTopLevelEvent: boolean; // 原条目是否显式携带顶层 event 字段
+  readonly hadInternalEvent: boolean; // 原条目是否显式携带 __event 定位字段
+}
+
+export interface HookPreviewAnchorPayload { // 保存前 Diff 预览结果与防漂移锚点载荷
+  readonly groupId: string; // 目标分组 ID
+  readonly targetId: CliHookTargetId; // 目标 CLI
+  readonly action: HookPreviewActionKind; // 本次预览动作（update 或 delete）
+  readonly entries: Array<Record<string, unknown>>; // 参与计算 previewDigest 的精确条目快照
+  readonly file: PreviewFileDiff; // 脱敏后的单文件结构化 Diff
+  readonly expectedFileSha256: string; // 写锁内比对的文件字节 SHA-256 锚点
+  readonly previewDigest: string; // 写锁内比对的载荷摘要
+}
+
+export interface HookPreviewModalState { // 保存前 Diff 预览弹窗纯状态机快照
+  readonly open: boolean; // 预览弹窗显隐状态
+  readonly groupId: string | null; // 当前预览分组 ID
+  readonly targetId: CliHookTargetId | null; // 当前预览目标 CLI
+  readonly action: HookPreviewActionKind; // 当前预览动作
+  readonly entries: Array<Record<string, unknown>>; // 待保存或待清空条目载荷
+  readonly previewOpId: number; // 单调递增预览请求代际序号（拦截过期回包）
+  readonly previewLoading: boolean; // 预览 RPC 请求进行中标记
+  readonly submitting: boolean; // 确认保存 RPC 进行中标记
+  readonly preview: HookPreviewAnchorPayload | null; // 最新有效预览响应与锚点
+  readonly staleDetected: boolean; // 是否命中 PREVIEW_STALE 或 PREVIEW_PAYLOAD_MISMATCH 锁定态
+  readonly errorMessage: string | null; // 预览或保存失败提示文案
+}
+
+export type HookPreviewModalAction = // 预览弹窗状态机合法跃迁动作联合类型
+  | {
+      readonly type: "OPEN_AND_BEGIN_PREVIEW";
+      readonly groupId: string;
+      readonly targetId: CliHookTargetId;
+      readonly action: HookPreviewActionKind;
+      readonly entries: Array<Record<string, unknown>>;
+    }
+  | { readonly type: "BEGIN_REPREVIEW" }
+  | { readonly type: "PREVIEW_SUCCEEDED"; readonly opId: number; readonly preview: HookPreviewAnchorPayload }
+  | { readonly type: "PREVIEW_FAILED"; readonly opId: number; readonly message: string }
+  | { readonly type: "BEGIN_SUBMIT" }
+  | { readonly type: "SUBMIT_SUCCEEDED" }
+  | { readonly type: "SUBMIT_FAILED"; readonly code?: string; readonly message: string }
+  | { readonly type: "CLOSE" };
+
+export const HOOK_EVENT_PRESETS: readonly string[] = [ // 结构化表单常用事件快捷候选列表
+  "PreToolUse",
+  "PostToolUse",
+  "PreInvocation",
+  "Stop",
+  "Notification",
+];
+
+function cloneJsonValue<T>(value: T): T { // 深拷贝纯 JSON 值，兼容无 structuredClone 边界并隔离表单草稿引用
+  if (value === undefined) return value; // undefined 直接原样返回
+  return JSON.parse(JSON.stringify(value)) as T; // 通过 JSON 序列化实现纯值深拷贝
+}
+
+export function getHookGroupOwnerMeta(owner: CliHookOwner): StatusBadgeMeta { // 将 Hook 分组归属枚举映射为全中文徽标与主题色调
+  switch (owner) {
+    case "herdr":
+      return { label: "herdr 托管", tone: "danger" }; // herdr 托管组固定危险红强调只读保护
+    case "external-unknown":
+      return { label: "外部未知", tone: "warning" }; // 未知第三方组使用警告色标识不可写
+    default:
+      return { label: "用户配置", tone: "success" }; // 用户自有组可安全编辑与清空
+  }
+}
+
+export function getPaseoRuleToggleMeta(enabled: boolean): StatusBadgeMeta { // 将 Paseo 规则开关态映射为全中文文案与语义色
+  return enabled
+    ? { label: "已开启", tone: "success" } // 开启态
+    : { label: "已关闭", tone: "muted" }; // 关闭态
+}
+
+export function getPaseoLogStatusMeta(status: "ok" | "error"): StatusBadgeMeta { // 将 Paseo 环状日志执行状态映射为中文徽标
+  return status === "ok"
+    ? { label: "成功", tone: "success" } // 单次执行成功
+    : { label: "异常", tone: "danger" }; // 单次执行异常
+}
+
+export function createEmptyStructuredHookEntryDraft(indexSeed = 0): StructuredHookEntryDraft { // 创建一条默认可编辑的空白结构化 Hook 草稿
+  return {
+    id: `hook-entry-${Date.now().toString(36)}-${indexSeed}-${Math.random().toString(36).slice(2, 6)}`, // 生成稳定唯一 React 列表键
+    event: "PreToolUse", // 默认事件名
+    matcher: "*", // 默认通配匹配器
+    command: "", // 默认空命令待用户填写
+    extraFields: {}, // 初始无扩展字段
+    hadTopLevelEvent: true, // 新增条目默认输出顶层 event
+    hadInternalEvent: false, // 新增条目不伪造内部 __event
+  };
+}
+
+export function hookEntriesToFormDrafts(entries: readonly Record<string, unknown>[]): StructuredHookEntryDraft[] { // 将原始 CLI Hook 条目数组转为结构化表单草稿并完整保留未知字段
+  return entries.map((entry, idx) => {
+    const hadTopLevelEvent = typeof entry.event === "string"; // 记录原条目是否自带顶层 event 字符串
+    const hadInternalEvent = typeof entry.__event === "string"; // 记录原条目是否自带 __event 内部桶标记
+    const event = hadTopLevelEvent
+      ? (entry.event as string)
+      : hadInternalEvent
+        ? (entry.__event as string)
+        : ""; // 优先读取 event，其次回退 __event
+    const matcher = typeof entry.matcher === "string" ? entry.matcher : ""; // 仅提取字符串 matcher
+    const command = typeof entry.command === "string" ? entry.command : ""; // 仅提取字符串 command
+
+    const extraFields: Record<string, unknown> = {}; // 收集其余未识别扩展字段、非字符串字段及 __index 等定位键
+    for (const [key, val] of Object.entries(entry)) {
+      if (key === "event" && hadTopLevelEvent) continue; // 字符串 event 由表单字段接管
+      if (key === "__event" && hadInternalEvent) continue; // 字符串 __event 由表单字段同步接管
+      if (key === "matcher" && typeof val === "string") continue; // 字符串 matcher 由表单字段接管
+      if (key === "command" && typeof val === "string") continue; // 字符串 command 由表单字段接管
+      if (val !== undefined) {
+        extraFields[key] = cloneJsonValue(val); // 深拷贝保留其余一切扩展与嵌套字段不丢失
+      }
+    }
+
+    return {
+      id: `hook-entry-${idx}-${event || "item"}`, // 为既有条目生成稳定渲染键
+      event,
+      matcher,
+      command,
+      extraFields,
+      hadTopLevelEvent,
+      hadInternalEvent,
+    };
+  });
+}
+
+export function formDraftsToHookEntries(drafts: readonly StructuredHookEntryDraft[]): Array<Record<string, unknown>> { // 将结构化表单草稿转换回完整 JSON 条目数组（100% 保留未识别扩展字段）
+  return drafts.map((draft) => {
+    const out: Record<string, unknown> = cloneJsonValue(draft.extraFields); // 先还原全部未知扩展字段与内部定位键
+    const eventTrimmed = draft.event.trim(); // 规整事件名空白
+    const matcherTrimmed = draft.matcher.trim(); // 规整匹配器空白
+    const commandTrimmed = draft.command.trim(); // 规整命令空白
+
+    if (eventTrimmed.length > 0) {
+      if (draft.hadTopLevelEvent || !draft.hadInternalEvent) {
+        out.event = eventTrimmed; // 写回顶层 event 字段
+      }
+      if (draft.hadInternalEvent) {
+        out.__event = eventTrimmed; // 同步更新 __event 确保服务端事件分桶逻辑准确识别变更后的事件名
+      }
+    }
+    if (matcherTrimmed.length > 0) {
+      out.matcher = matcherTrimmed; // 仅非空时写回 matcher
+    }
+    if (commandTrimmed.length > 0) {
+      out.command = commandTrimmed; // 仅非空时写回 command
+    }
+
+    return out; // 返回完整保留未知字段的标准条目对象
+  });
+}
+
+export function formatHookEntriesJson(entries: readonly Record<string, unknown>[]): string { // 将 Hook 条目数组格式化为可读缩进 JSON
+  return JSON.stringify(entries, null, 2); // 统一两空格缩进便于高级模式编辑
+}
+
+export function parseHookEntriesJson( // 解析并校验高级 JSON 文本必须为对象数组
+  rawJson: string,
+): { readonly ok: true; readonly entries: Array<Record<string, unknown>> } | { readonly ok: false; readonly error: string } {
+  let parsed: unknown; // 临时存放 JSON 解析结果
+  try {
+    parsed = JSON.parse(rawJson); // 尝试解析用户输入的 JSON 文本
+  } catch (err) {
+    return {
+      ok: false,
+      error: `JSON 格式错误: ${err instanceof Error ? err.message : String(err)}`, // 返回可读语法错误原因
+    };
+  }
+  if (!Array.isArray(parsed) || parsed.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
+    return {
+      ok: false,
+      error: "条目必须为 JSON 对象数组", // 拒绝非数组或含非对象元素的数据
+    };
+  }
+  return {
+    ok: true,
+    entries: cloneJsonValue(parsed as Array<Record<string, unknown>>), // 返回隔离后的深拷贝条目数组
+  };
+}
+
+export function switchHookEditorMode(params: { // 在结构化表单与高级 JSON 模式间执行安全双向切换
+  readonly targetMode: HookEditorMode;
+  readonly drafts: readonly StructuredHookEntryDraft[];
+  readonly draftJson: string;
+}):
+  | { readonly ok: true; readonly mode: "json"; readonly draftJson: string }
+  | { readonly ok: true; readonly mode: "structured"; readonly drafts: StructuredHookEntryDraft[] }
+  | { readonly ok: false; readonly error: string } {
+  if (params.targetMode === "json") {
+    const serialized = formatHookEntriesJson(formDraftsToHookEntries(params.drafts)); // 结构化草稿先还原完整条目再格式化 JSON
+    return { ok: true, mode: "json", draftJson: serialized }; // 切换至高级 JSON 模式
+  }
+  const parsed = parseHookEntriesJson(params.draftJson); // 从 JSON 切回结构化前必须先校验合法性
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error }; // JSON 非法时保持在 JSON 模式并报错，绝不丢失用户输入
+  }
+  return {
+    ok: true,
+    mode: "structured",
+    drafts: hookEntriesToFormDrafts(parsed.entries), // 转换回结构化条目并保留所有未识别扩展字段
+  };
+}
+
+export function createInitialHookPreviewModalState(): HookPreviewModalState { // 创建 Hooks 保存前 Diff 预览弹窗初始状态
+  return {
+    open: false,
+    groupId: null,
+    targetId: null,
+    action: "update",
+    entries: [],
+    previewOpId: 0,
+    previewLoading: false,
+    submitting: false,
+    preview: null,
+    staleDetected: false,
+    errorMessage: null,
+  };
+}
+
+export function hookPreviewModalReducer( // Hooks 保存前 Diff 预览弹窗纯状态机（含单调 opId 防旧回包与 stale 重预览锁定）
+  state: HookPreviewModalState,
+  action: HookPreviewModalAction,
+): HookPreviewModalState {
+  switch (action.type) {
+    case "OPEN_AND_BEGIN_PREVIEW":
+      return {
+        open: true,
+        groupId: action.groupId,
+        targetId: action.targetId,
+        action: action.action,
+        entries: cloneJsonValue(action.entries), // 冻结本次预览对应的精确条目副本
+        previewOpId: state.previewOpId + 1, // 推进单调序号使历史在途预览回包立即失效
+        previewLoading: true,
+        submitting: false,
+        preview: null,
+        staleDetected: false,
+        errorMessage: null,
+      };
+    case "BEGIN_REPREVIEW":
+      if (!state.open || !state.groupId || !state.targetId) {
+        return state; // 弹窗未打开时不启动重预览
+      }
+      return {
+        ...state,
+        previewOpId: state.previewOpId + 1, // 递增序号作废较早发出的重预览请求
+        previewLoading: true,
+        errorMessage: state.staleDetected ? state.errorMessage : null, // 命中 stale 重试期间保留错误上下文直到最新回包抵达
+      };
+    case "PREVIEW_SUCCEEDED":
+      if (!state.open || action.opId !== state.previewOpId) {
+        return state; // 严格丢弃过期或关闭后到达的旧预览回包，绝不解锁确认按钮
+      }
+      return {
+        ...state,
+        preview: {
+          ...action.preview,
+          entries: cloneJsonValue(action.preview.entries), // 保存经校验的精确条目快照
+        },
+        previewLoading: false,
+        staleDetected: false, // 仅最新有效预览可解除 PREVIEW_STALE / PREVIEW_PAYLOAD_MISMATCH 锁
+        errorMessage: null,
+      };
+    case "PREVIEW_FAILED":
+      if (!state.open || action.opId !== state.previewOpId) {
+        return state; // 丢弃过期预览失败回包
+      }
+      return {
+        ...state,
+        previewLoading: false,
+        errorMessage: action.message,
+      };
+    case "BEGIN_SUBMIT":
+      if (!canConfirmHookPreviewSave(state)) {
+        return state; // 仅允许在有效且未锁定状态下发起保存
+      }
+      return {
+        ...state,
+        submitting: true,
+        errorMessage: null,
+      };
+    case "SUBMIT_SUCCEEDED":
+      return {
+        ...createInitialHookPreviewModalState(),
+        previewOpId: state.previewOpId + 1, // 关闭并递增序号清理在途上下文
+      };
+    case "SUBMIT_FAILED": {
+      const isStaleCode = action.code === "PREVIEW_STALE" || action.code === "PREVIEW_PAYLOAD_MISMATCH"; // 识别需要原地重预览刷新锚点的错误码
+      return {
+        ...state,
+        submitting: false,
+        staleDetected: isStaleCode ? true : state.staleDetected, // 命中漂移或载荷不匹配立即锁定确认按钮
+        errorMessage: action.message,
+      };
+    }
+    case "CLOSE":
+      return {
+        ...createInitialHookPreviewModalState(),
+        previewOpId: state.previewOpId + 1, // 关闭弹窗即作废所有未完成请求
+      };
+  }
+}
+
+export function canConfirmHookPreviewSave(state: HookPreviewModalState): boolean { // 判定预览弹窗当前是否允许点击确认保存
+  return Boolean(
+    state.open &&
+      state.preview &&
+      !state.previewLoading &&
+      !state.submitting &&
+      !state.staleDetected,
+  ); // 必须具备有效预览且非加载/提交/stale 锁定态
+}
+
+export function buildHookUpdateSubmitPayload(state: HookPreviewModalState): { // 构造透传文件 SHA-256 与载荷摘要锚点的提交入参
+  readonly groupId: string;
+  readonly targetId: CliHookTargetId;
+  readonly action: HookPreviewActionKind;
+  readonly entries: Array<Record<string, unknown>>;
+  readonly expectedFileSha256: string;
+  readonly expectedPreviewDigest: string;
+} | null {
+  if (!canConfirmHookPreviewSave(state) || !state.preview) {
+    return null; // 未通过守卫或无有效锚点时拒绝构造提交载荷
+  }
+  return {
+    groupId: state.preview.groupId,
+    targetId: state.preview.targetId,
+    action: state.preview.action,
+    entries: cloneJsonValue(state.preview.entries), // 原样透传参与 previewDigest 计算的条目数组
+    expectedFileSha256: state.preview.expectedFileSha256, // 透传预期文件字节 SHA-256 锚点
+    expectedPreviewDigest: state.preview.previewDigest, // 透传预期预览载荷摘要
+  };
+}
