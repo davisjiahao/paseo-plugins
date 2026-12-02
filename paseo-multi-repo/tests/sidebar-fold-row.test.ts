@@ -334,3 +334,173 @@ test("TC-SSF001-08(纯模型与搜索豁免一致性): 搜索态与非搜索态�
   assert.equal(emptyActive.projectGroupKeys.size, 0); // 绝不拉入不匹配工作区
   assert.equal(emptyActive.multiWorkspaceKeys.size, 0); // 绝不拉入不匹配多仓
 }); // 结束 TC-08 用例
+
+test("SSF-001 CR-P1: 搜索态禁用 5 处折叠箭头按钮且点击早退不写入持久化折叠态", () => { // 验证搜索临时展开期间 5 处既有折叠箭头禁改 ui-store
+  const { sourceFile: sbSf } = parseTsxFile(SIDEBAR_PATH); // 解析 MultiRepoSidebar.tsx AST
+
+  // 辅助：在指定作用域内查找包含 ChevronRight/ChevronDown 图标的折叠箭头 <Pressable>
+  const findChevronPressables = (scope: ts.Node): ts.JsxElement[] => {
+    const iconHits = collectJsxElements(scope, sbSf, (opening) => {
+      if (opening.tagName.getText(sbSf) !== "Icon") return false;
+      const nameAttr = getJsxAttrText(opening, "name", sbSf) ?? "";
+      return nameAttr.includes("ChevronRight") && nameAttr.includes("ChevronDown");
+    });
+    return iconHits.map((hit) => {
+      let cursor: ts.Node | undefined = hit.node.parent;
+      while (cursor && cursor !== scope) {
+        if (ts.isJsxElement(cursor) && cursor.openingElement.tagName.getText(sbSf) === "Pressable") {
+          return cursor;
+        }
+        cursor = cursor.parent;
+      }
+      const line = sbSf.getLineAndCharacterOfPosition(hit.node.getStart(sbSf)).line + 1;
+      assert.fail(`未找到第 ${line} 行折叠箭头的宿主 <Pressable>`);
+    });
+  };
+
+  // 1. 精确定位 5 处目标折叠箭头按钮
+  const subAgentFn = findFunctionDeclaration(sbSf, "SubAgentBranch");
+  const multiWsFn = findFunctionDeclaration(sbSf, "MultiRepoWorkspaceSection");
+  const directRowFn = findFunctionDeclaration(sbSf, "DirectWorkspaceAgentRow");
+  const singleWsFn = findFunctionDeclaration(sbSf, "SingleWorkspaceRow");
+
+  const multiHeaderPressable = collectJsxElements(
+    multiWsFn,
+    sbSf,
+    (o) =>
+      o.tagName.getText(sbSf) === "Pressable" &&
+      Boolean(getJsxAttrText(o, "accessibilityLabel", sbSf)?.includes("多仓工作区 ${displayTitle}")),
+  )[0]?.node;
+  assert.ok(multiHeaderPressable, "应定位 MultiRepoWorkspaceSection 头部 Pressable");
+
+  const subRepoPressable = collectJsxElements(
+    multiWsFn,
+    sbSf,
+    (o) =>
+      o.tagName.getText(sbSf) === "Pressable" &&
+      Boolean(getJsxAttrText(o, "accessibilityLabel", sbSf)?.includes("子仓 ${repo.alias} 分支")),
+  )[0]?.node;
+  assert.ok(subRepoPressable, "应定位 MultiRepoWorkspaceSection 子仓行 Pressable");
+
+  let singleRootIfBranch: ts.Statement | null = null;
+  const findSingleRootIf = (node: ts.Node) => {
+    if (ts.isIfStatement(node) && node.expression.getText(sbSf).includes("agentForest.length === 1")) {
+      singleRootIfBranch = node.thenStatement;
+      return;
+    }
+    ts.forEachChild(node, findSingleRootIf);
+  };
+  findSingleRootIf(singleWsFn);
+  assert.ok(singleRootIfBranch, "应定位 SingleWorkspaceRow 单根分支");
+
+  const targets = [
+    { name: "SubAgentBranch", pressable: findChevronPressables(subAgentFn)[0]!, toggleFn: "toggleParentAgent" },
+    { name: "MultiRepoWorkspaceSection(header)", pressable: findChevronPressables(multiHeaderPressable)[0]!, toggleFn: "toggleMultiWorkspace" },
+    { name: "MultiRepoWorkspaceSection(sub-repo)", pressable: findChevronPressables(subRepoPressable)[0]!, toggleFn: "toggleMultiRepo" },
+    { name: "DirectWorkspaceAgentRow", pressable: findChevronPressables(directRowFn)[0]!, toggleFn: "toggleParentAgent" },
+    { name: "SingleWorkspaceRow(single-root)", pressable: findChevronPressables(singleRootIfBranch)[0]!, toggleFn: "toggleParentAgent" },
+  ] as const;
+
+  for (const target of targets) {
+    assert.ok(target.pressable, `${target.name} 必须存在唯一折叠箭头 <Pressable>`);
+    const opening = target.pressable.openingElement;
+    assert.equal(getJsxAttrText(opening, "disabled", sbSf), "{hasSearchQuery}", `${target.name} 折叠按钮必须绑定 disabled={hasSearchQuery}`);
+    assert.match(
+      getJsxAttrText(opening, "accessibilityState", sbSf) ?? "",
+      /disabled:\s*hasSearchQuery/,
+      `${target.name} 折叠按钮 accessibilityState 必须声明 disabled: hasSearchQuery`,
+    );
+    assert.match(
+      getJsxAttrText(opening, "style", sbSf) ?? "",
+      /opacity:\s*hasSearchQuery\s*\?\s*0\.45\s*:\s*1/,
+      `${target.name} 折叠按钮必须声明搜索禁用透明度 hasSearchQuery ? 0.45 : 1`,
+    );
+
+    const onPressText = getJsxAttrText(opening, "onPress", sbSf);
+    assert.ok(onPressText, `${target.name} 折叠按钮必须定义 onPress`);
+    assert.match(
+      onPressText,
+      new RegExp(`e\\.stopPropagation\\(\\);[\\s\\S]*?if\\s*\\(hasSearchQuery\\)\\s*return;[\\s\\S]*?${target.toggleFn}\\(`),
+      `${target.name} onPress 必须在 e.stopPropagation() 后首行守卫 if (hasSearchQuery) return; 再调用 ${target.toggleFn}`,
+    );
+
+    // 行为校验：剥离外层 `{...}` 并转译执行，验证搜索态下点击不触发持久化写入函数、非搜索态正常触发
+    const handlerExprTs = onPressText.slice(1, -1).trim();
+    const handlerExprJs = ts
+      .transpileModule(`const __h = (${handlerExprTs});`, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+      })
+      .outputText.trim();
+    const buildHandler = new Function(
+      "hasSearchQuery",
+      "node",
+      "rootNode",
+      "workspaceKey",
+      "repoActionKey",
+      "toggleParentAgent",
+      "toggleMultiWorkspace",
+      "toggleMultiRepo",
+      `${handlerExprJs}\nreturn __h;`,
+    ) as (
+      hasSearchQuery: boolean,
+      node: { key: string },
+      rootNode: { key: string },
+      workspaceKey: string,
+      repoActionKey: string,
+      toggleParentAgent: (k: string) => void,
+      toggleMultiWorkspace: (k: string) => void,
+      toggleMultiRepo: (k: string) => void,
+    ) => (e: { stopPropagation: () => void }) => void;
+
+    const calls: string[] = [];
+    let stopCount = 0;
+    const searchHandler = buildHandler(
+      true,
+      { key: "ag-1" },
+      { key: "ag-root" },
+      "ws-1",
+      "ws-1:repo-a",
+      (k) => calls.push(`parent:${k}`),
+      (k) => calls.push(`ws:${k}`),
+      (k) => calls.push(`repo:${k}`),
+    );
+    searchHandler({ stopPropagation: () => { stopCount += 1; } });
+    assert.equal(stopCount, 1, `${target.name} 搜索态兜底执行应先阻断事件冒泡`);
+    assert.equal(calls.length, 0, `${target.name} 搜索态点击绝不能调用 ${target.toggleFn} 写入持久化折叠态`);
+
+    const normalCalls: string[] = [];
+    const normalHandler = buildHandler(
+      false,
+      { key: "ag-1" },
+      { key: "ag-root" },
+      "ws-1",
+      "ws-1:repo-a",
+      (k) => normalCalls.push(`parent:${k}`),
+      (k) => normalCalls.push(`ws:${k}`),
+      (k) => normalCalls.push(`repo:${k}`),
+    );
+    normalHandler({ stopPropagation: () => { stopCount += 1; } });
+    assert.equal(normalCalls.length, 1, `${target.name} 非搜索态点击应正常触发 ${target.toggleFn}`);
+  }
+
+  // 2. 校验 hasSearchQuery 沿四组件透传不断链（含 DirectWorkspaceAgentRow 两处、SubAgentBranch 四处）
+  const multiDirectCalls = collectJsxElements(multiWsFn, sbSf, (o) => o.tagName.getText(sbSf) === "DirectWorkspaceAgentRow");
+  assert.equal(multiDirectCalls.length, 2, "MultiRepoWorkspaceSection 应有 2 处 DirectWorkspaceAgentRow 挂载点");
+  for (const hit of multiDirectCalls) {
+    assert.equal(getJsxAttrText(hit.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "MultiRepoWorkspaceSection 必须透传 hasSearchQuery 给 DirectWorkspaceAgentRow");
+  }
+
+  const directSubCalls = collectJsxElements(directRowFn, sbSf, (o) => o.tagName.getText(sbSf) === "SubAgentBranch");
+  assert.equal(directSubCalls.length, 1);
+  assert.equal(getJsxAttrText(directSubCalls[0]!.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "DirectWorkspaceAgentRow 必须透传 hasSearchQuery 给 SubAgentBranch");
+
+  const singleSubCalls = collectJsxElements(singleWsFn, sbSf, (o) => o.tagName.getText(sbSf) === "SubAgentBranch");
+  assert.equal(singleSubCalls.length, 2, "SingleWorkspaceRow 应有单根与多根 2 处 SubAgentBranch 挂载点");
+  for (const hit of singleSubCalls) {
+    assert.equal(getJsxAttrText(hit.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "SingleWorkspaceRow 必须透传 hasSearchQuery 给 SubAgentBranch");
+  }
+
+  const recursiveSubCalls = collectJsxElements(subAgentFn, sbSf, (o) => o.tagName.getText(sbSf) === "SubAgentBranch");
+  assert.equal(recursiveSubCalls.length, 1);
+  assert.equal(getJsxAttrText(recursiveSubCalls[0]!.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "SubAgentBranch 必须递归透传 hasSearchQuery");
+}); // 结束搜索态 5 处折叠箭头禁用回归用例

@@ -180,8 +180,12 @@ function sanitizeSingleRepoIsolationMode(raw: unknown): SingleRepoIsolationMode 
   return "branch-off"; // 旧版 v1 快照缺失或包含非法值时安全回退默认 "branch-off"
 } // 结束单仓模式清洗辅助
 
+function isValidSidebarSortMode(raw: unknown): raw is SidebarSortMode { // 校验值是否为五档合法排序枚举之一，供清洗与跨标签过渡期合并复用
+  return raw === "status" || raw === "default" || raw === "recent_activity" || raw === "newest" || raw === "name"; // 仅放行五档合法排序枚举
+}
+
 function sanitizeSidebarSortMode(raw: unknown): SidebarSortMode { // 改动原因：扩充 status 为合法首档并更新非法值兜底；业务背景：SSF-001 五档排序清洗；影响范围：ui-store.ts
-  if (raw === "status" || raw === "default" || raw === "recent_activity" || raw === "newest" || raw === "name") { // 放行五档合法排序枚举
+  if (isValidSidebarSortMode(raw)) { // 放行五档合法排序枚举
     return raw; // 原样返回合法排序值
   } // 结束合法枚举判定
   return "status"; // 改动原因：缺失或非法值安全回退新默认 "status"；业务背景：TC-SSF001-02；影响范围：sanitizeSidebarSortMode
@@ -1328,14 +1332,20 @@ function updateState(
       next.sidebarSortDefaultMigrated === prev.sidebarSortDefaultMigrated // 本次更新未修改迁移标记
     ) {
       const rawDisk = readLocalJson(UI_STORE_STORAGE_KEY, null as unknown); // 写前只读核对磁盘最新快照，保护另一标签页已提交的排序选择
-      if (isPlainRecord(rawDisk) && rawDisk.sidebarSortDefaultMigrated === true) { // 仅采信已完成迁移提交的磁盘排序（不回退未迁移历史 default）
-        const diskSort = sanitizeSidebarSortMode(rawDisk.sidebarSortMode); // 清洗磁盘最新排序枚举
-        if (diskSort !== next.sidebarSortMode || next.sidebarSortDefaultMigrated !== true) { // 若磁盘排序与本页不同则先合并再写盘
-          next = {
-            ...next,
-            sidebarSortMode: diskSort, // 合并保住另一标签页最新已提交排序
-            sidebarSortDefaultMigrated: true, // 合并保住迁移标记
-          };
+      if (isPlainRecord(rawDisk)) {
+        // 升级过渡期兼容：已迁移快照全量采信；未刷新的旧标签页无迁移标记但显式写有合法非 "default" 排序枚举时同样采信，仅拦截无标记 "default"/缺失/非法值
+        const hasMigratedFlag = rawDisk.sidebarSortDefaultMigrated === true;
+        const hasExplicitNonDefaultSort =
+          isValidSidebarSortMode(rawDisk.sidebarSortMode) && rawDisk.sidebarSortMode !== "default";
+        if (hasMigratedFlag || hasExplicitNonDefaultSort) {
+          const diskSort = sanitizeSidebarSortMode(rawDisk.sidebarSortMode); // 清洗磁盘最新排序枚举
+          if (diskSort !== next.sidebarSortMode || next.sidebarSortDefaultMigrated !== true) { // 若磁盘排序与本页不同则先合并再写盘
+            next = {
+              ...next,
+              sidebarSortMode: diskSort, // 合并保住另一标签页或未刷新旧标签最新合法排序
+              sidebarSortDefaultMigrated: true, // 合并保住迁移标记
+            };
+          }
         }
       }
     }

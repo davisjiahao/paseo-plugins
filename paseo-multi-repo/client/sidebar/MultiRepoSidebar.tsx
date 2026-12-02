@@ -342,6 +342,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   hideRepoBadge, // MSG-001：位于子仓分组下方时隐藏冗余 `[alias]` 标签并递归透传（CONTRACT-MSG001-05）
   expandedParentAgents,
   tempExpandedParentKeys, // MSG-001：搜索命中祖先路径时的渲染期临时展开键集合，绝不回写 ui-store
+  hasSearchQuery = false, // 搜索态标志：临时展开期间禁用折叠按钮，防清空搜索后持久化态被反转
   activeAgentKey,
   palette,
   onOpenAgent,
@@ -356,6 +357,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   readonly hideRepoBadge?: boolean; // 可选隐藏子仓徽标，默认 false 保持单仓/聚合区旧调用兼容
   readonly expandedParentAgents: Readonly<Record<string, true>>;
   readonly tempExpandedParentKeys?: ReadonlySet<string>; // 可选搜索临时展开父键集合，影响渲染期展开与递归透传
+  readonly hasSearchQuery?: boolean; // 搜索态禁用持久化折叠按钮透传标志
   readonly activeAgentKey: string | null;
   readonly palette: AtriumPalette;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -424,13 +426,22 @@ function SubAgentBranch<A extends SidebarAgentItem>({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
+              accessibilityState={{ expanded, disabled: hasSearchQuery }} // 搜索临时展开期间声明禁用态，与 BO-02/ProjectGroupSection 一致
+              disabled={hasSearchQuery} // 搜索态禁用折叠箭头，防止清空搜索后持久化态被反转
               // 箭头移至图标右侧后收缩左侧热区（left: 4）避免吞噬左侧 ProviderMark 点击，保留 44px 纵向触控热区与右侧 8px 间隙热区；影响范围：子会话折叠按钮
               hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
               onPress={(e) => {
                 e.stopPropagation();
+                if (hasSearchQuery) return; // 搜索态早退守卫：绝不调用 toggleParentAgent 写入 ui-store
                 toggleParentAgent(node.key);
               }}
-              style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}
+              style={{
+                width: 16,
+                height: TITLE_LINE,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: hasSearchQuery ? 0.45 : 1, // 搜索禁用态弱化视觉反馈
+              }}
             >
               <Icon
                 name={expanded ? "ChevronDown" : "ChevronRight"}
@@ -501,8 +512,10 @@ function SubAgentBranch<A extends SidebarAgentItem>({
             descendantCount > 0 ? ( // 有本地子节点可展开/折叠时保持可点击切换行为
               <Pressable
                 hitSlop={8}
+                disabled={hasSearchQuery} // 搜索态同步禁用子会话摘要折叠入口
                 onPress={(e) => {
                   e.stopPropagation();
+                  if (hasSearchQuery) return; // 搜索态早退守卫：绝不写入 ui-store
                   toggleParentAgent(node.key);
                 }}
               >
@@ -544,6 +557,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               hideRepoBadge={hideRepoBadge} // MSG-001：将隐藏单仓标签标记递归透传至全部孙会话分支
               expandedParentAgents={expandedParentAgents}
               tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：将搜索临时展开键集合递归透传至深层分支
+              hasSearchQuery={hasSearchQuery} // 搜索态禁用标志递归透传至深层子分支
               activeAgentKey={activeAgentKey}
               palette={palette}
               onOpenAgent={onOpenAgent}
@@ -729,13 +743,22 @@ function MultiRepoWorkspaceSection({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={effectiveWorkspaceCollapsed ? "展开多仓工作区" : "折叠多仓工作区"} // MSG-001：与渲染期临时展开态保持无障碍标签一致
+            accessibilityState={{ expanded: !effectiveWorkspaceCollapsed, disabled: hasSearchQuery }} // 搜索临时展开期间声明禁用态
+            disabled={hasSearchQuery} // 搜索态禁用多仓工作区折叠箭头，防清空搜索后持久化态被反转
             // 箭头移至 Layers 右侧后收缩左侧热区（left: 4）并贴合右侧 6px 间隙，保留 44px 纵向热区防误触；影响范围：多仓工作区折叠按钮
             hitSlop={{ top: 12, bottom: 12, left: 4, right: 6 }}
             onPress={(e) => {
               e.stopPropagation();
+              if (hasSearchQuery) return; // 搜索态早退守卫：绝不调用 toggleMultiWorkspace 写入 ui-store
               toggleMultiWorkspace(workspaceKey);
             }}
-            style={{ width: 16, height: TITLE_LINE, alignItems: "center", justifyContent: "center" }}
+            style={{
+              width: 16,
+              height: TITLE_LINE,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: hasSearchQuery ? 0.45 : 1, // 搜索禁用态弱化视觉反馈
+            }}
           >
             <Icon
               name={effectiveWorkspaceCollapsed ? "ChevronRight" : "ChevronDown"} // MSG-001：搜索临时展开时箭头同步朝下展示
@@ -830,6 +853,7 @@ function MultiRepoWorkspaceSection({
               hideRepoBadge={false} // MSG-001：聚合区保留必要标签显示策略
               expandedParentAgents={expandedParentAgents}
               tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：透传搜索临时展开祖先父会话键集合
+              hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用聚合根区父会话折叠按钮
               activeAgentKey={activeAgentKey}
               palette={palette}
               onOpenAgent={onOpenAgent}
@@ -928,9 +952,12 @@ function MultiRepoWorkspaceSection({
                             ? `展开子仓 ${repo.alias} 会话`
                             : `折叠子仓 ${repo.alias} 会话`
                         } // 精确区分展开/折叠与所属子仓名，满足 TC-MSG001-15/17/18 定位契约
+                        accessibilityState={{ expanded: !effectiveRepoCollapsed, disabled: hasSearchQuery }} // 搜索临时展开期间声明禁用态
+                        disabled={hasSearchQuery} // 搜索态禁用子仓折叠箭头，防清空搜索后持久化态被反转
                         hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }} // 同步保留与 36x44 扩区一致的原生 RN hitSlop；影响范围：子仓折叠按钮
                         onPress={(e) => {
                           e.stopPropagation(); // 阻断冒泡，保证点箭头绝不改写 focusedRepoByWorkspace 或触发工作区导航
+                          if (hasSearchQuery) return; // 搜索态早退守卫：绝不调用 toggleMultiRepo 写入 ui-store
                           toggleMultiRepo(repoActionKey); // 持久化切换该子仓折叠态
                         }}
                         style={{
@@ -941,6 +968,7 @@ function MultiRepoWorkspaceSection({
                           alignItems: "center", // 将内层 16x20 箭头容器水平居中
                           justifyContent: "center", // 将内层 16x20 箭头容器垂直居中
                           zIndex: 2, // 置于同行底行之上，确保横向扩展点按由箭头承接
+                          opacity: hasSearchQuery ? 0.45 : 1, // 搜索禁用态弱化视觉反馈
                         }}
                       >
                         {({ pressed }) => (
@@ -1059,6 +1087,7 @@ function MultiRepoWorkspaceSection({
                         hideRepoBadge={true} // MSG-001：已归位至子仓下展示时隐藏行尾 [alias] 并透传至子分支（TC-MSG001-13）
                         expandedParentAgents={expandedParentAgents}
                         tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：透传搜索临时展开祖先父会话键集合（TC-MSG001-18）
+                        hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用子仓下挂父会话折叠按钮
                         activeAgentKey={activeAgentKey}
                         palette={palette}
                         onOpenAgent={onOpenAgent}
@@ -1099,6 +1128,7 @@ function DirectWorkspaceAgentRow({
   botName, // BO-02：可选传入固定 Bots 区所属 Bot 展示名，普通项目与 .paseo-chat 不传保持原样
   expandedParentAgents,
   tempExpandedParentKeys, // MSG-001：搜索命中祖先路径时的渲染期临时展开键集合，绝不改写 ui-store
+  hasSearchQuery = false, // 搜索态标志：临时展开期间禁用折叠按钮，防清空搜索后持久化态被反转
   activeAgentKey,
   palette,
   onOpenAgent,
@@ -1111,6 +1141,7 @@ function DirectWorkspaceAgentRow({
   readonly botName?: string | null; // BO-02：受管 Bot 工作区非空 title，用于拼接「Bot 名称 · 会话标题」
   readonly expandedParentAgents: Readonly<Record<string, true>>;
   readonly tempExpandedParentKeys?: ReadonlySet<string>; // 可选搜索临时展开父键集合，影响渲染期展开与递归透传
+  readonly hasSearchQuery?: boolean; // 搜索态禁用持久化折叠按钮透传标志
   readonly activeAgentKey: string | null;
   readonly palette: AtriumPalette;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -1176,10 +1207,13 @@ function DirectWorkspaceAgentRow({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
+              accessibilityState={{ expanded, disabled: hasSearchQuery }} // 搜索临时展开期间声明禁用态
+              disabled={hasSearchQuery} // 搜索态禁用折叠箭头，防止清空搜索后持久化态被反转
               // 箭头移至图标右侧后收缩左侧热区（left: 4）防吞噬左侧图标，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：直属会话折叠按钮
               hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
               onPress={(e) => {
                 e.stopPropagation();
+                if (hasSearchQuery) return; // 搜索态早退守卫：绝不调用 toggleParentAgent 写入 ui-store
                 toggleParentAgent(node.key);
               }}
               style={{
@@ -1187,6 +1221,7 @@ function DirectWorkspaceAgentRow({
                 height: TITLE_LINE,
                 alignItems: "center",
                 justifyContent: "center",
+                opacity: hasSearchQuery ? 0.45 : 1, // 搜索禁用态弱化视觉反馈
               }}
             >
               <Icon
@@ -1248,8 +1283,10 @@ function DirectWorkspaceAgentRow({
               <Pressable
                 // 合并移动端适配：将 59cad13 对直属会话子会话摘要的 hitSlop=8 迁移至 DirectWorkspaceAgentRow；影响范围：直属会话子会话折叠入口
                 hitSlop={8}
+                disabled={hasSearchQuery} // 搜索态同步禁用子会话摘要折叠入口
                 onPress={(e) => {
                   e.stopPropagation();
+                  if (hasSearchQuery) return; // 搜索态早退守卫：绝不写入 ui-store
                   toggleParentAgent(node.key);
                 }}
               >
@@ -1291,6 +1328,7 @@ function DirectWorkspaceAgentRow({
               hideRepoBadge={hideRepoBadge} // MSG-001：将隐藏单仓标签标记透传至递归子分支（TC-MSG001-13）
               expandedParentAgents={expandedParentAgents}
               tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：将搜索临时展开键集合透传至递归子分支（TC-MSG001-18）
+              hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用下级子分支折叠按钮
               activeAgentKey={activeAgentKey}
               palette={palette}
               onOpenAgent={onOpenAgent}
@@ -1415,10 +1453,13 @@ function SingleWorkspaceRow({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
+                accessibilityState={{ expanded, disabled: hasSearchQuery }} // 搜索临时展开期间声明禁用态
+                disabled={hasSearchQuery} // 搜索态禁用单仓单根折叠箭头，防清空搜索后持久化态被反转
                 // 箭头移至图标右侧后收缩左侧热区（left: 4）防吞噬左侧图标，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：单仓根会话折叠按钮
                 hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
                 onPress={(e) => {
                   e.stopPropagation();
+                  if (hasSearchQuery) return; // 搜索态早退守卫：绝不调用 toggleParentAgent 写入 ui-store
                   toggleParentAgent(rootNode.key);
                 }}
                 style={{
@@ -1426,6 +1467,7 @@ function SingleWorkspaceRow({
                   height: TITLE_LINE,
                   alignItems: "center",
                   justifyContent: "center",
+                  opacity: hasSearchQuery ? 0.45 : 1, // 搜索禁用态弱化视觉反馈
                 }}
               >
                 <Icon
@@ -1505,8 +1547,10 @@ function SingleWorkspaceRow({
             {caption ? (
               <Pressable
                 hitSlop={8}
+                disabled={hasSearchQuery} // 搜索态同步禁用单仓单根摘要折叠入口
                 onPress={(e) => {
                   e.stopPropagation();
+                  if (hasSearchQuery) return; // 搜索态早退守卫：绝不写入 ui-store
                   toggleParentAgent(rootNode.key);
                 }}
               >
@@ -1535,6 +1579,7 @@ function SingleWorkspaceRow({
                 parentWorktreeKey={agent.cwd || workspace.directory}
                 expandedParentAgents={expandedParentAgents}
                 tempExpandedParentKeys={tempExpandedParentKeys} // 改动原因：向单根深层子分支透传临时展开键集合；业务背景：保证单仓深层搜索与选中穿透可达（TC-SSF001-08/09）；影响范围：SingleWorkspaceRow 单根分支
+                hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用单根子分支折叠按钮
                 activeAgentKey={activeAgentKey}
                 palette={palette}
                 onOpenAgent={onOpenAgent}
@@ -1662,6 +1707,7 @@ function SingleWorkspaceRow({
           parentWorktreeKey={workspace.directory}
           expandedParentAgents={expandedParentAgents}
           tempExpandedParentKeys={tempExpandedParentKeys} // 改动原因：向多根单仓子树透传搜索/选中穿透展开键；业务背景：TC-SSF001-08；影响范围：SingleWorkspaceRow
+          hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用多根单仓下级子分支折叠按钮
           activeAgentKey={activeAgentKey}
           palette={palette}
           onOpenAgent={onOpenAgent}

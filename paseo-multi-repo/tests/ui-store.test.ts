@@ -1687,6 +1687,37 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
       const migratedAgain = store.reloadUiStoreFromStorage(); // 下一次重载
       assert.equal(migratedAgain.sidebarSortMode, "status"); // 自动迁移回 status
 
+      // 4b) 升级过渡期双标签兼容性：旧标签无迁移标记写入合法 "name" 且未发 storage 事件 -> 新标签触发普通折叠写入不覆盖 "name"；无标记 "default" 仍迁移为 "status"
+      store.resetUiStoreForTest(); // 新标签页内存处于已迁移默认值 status/true
+      origSetItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ sidebarSortMode: "name", toolbarCollapsed: false }),
+      ); // 模拟未刷新旧标签页写入合法非 default 排序（不含 sidebarSortDefaultMigrated），且当前标签未消费 storage 事件
+      store.toggleProjectGroupCollapsed("host-1:proj-legacy-valid"); // 新标签页执行普通折叠写入
+      assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "name", "旧标签无迁移标记写入的合法非 default 排序不得被新标签普通写盘覆盖为 status");
+      const legacyValidDisk = JSON.parse(origGetItem(store.UI_STORE_STORAGE_KEY) ?? "{}") as Record<string, unknown>;
+      assert.equal(legacyValidDisk.sidebarSortMode, "name"); // 落盘保住旧标签刚选择的 name
+      assert.equal(legacyValidDisk.sidebarSortDefaultMigrated, true); // 落盘同时保留已迁移标记 true
+
+      store.resetUiStoreForTest(); // 重置为新标签页默认 status/true
+      origSetItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ sidebarSortMode: "default", toolbarCollapsed: false }),
+      ); // 模拟旧标签页无迁移标记写入历史 default 且未触发 storage 事件
+      store.toggleProjectGroupCollapsed("host-1:proj-legacy-default"); // 新标签页执行普通折叠写入
+      assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "status", "无迁移标记的历史 default 不得回退覆盖已迁移的 status");
+      const legacyDefaultDisk = JSON.parse(origGetItem(store.UI_STORE_STORAGE_KEY) ?? "{}") as Record<string, unknown>;
+      assert.equal(legacyDefaultDisk.sidebarSortMode, "status"); // 落盘保持迁移后的 status
+      assert.equal(legacyDefaultDisk.sidebarSortDefaultMigrated, true); // 落盘保留已迁移标记 true
+
+      store.resetUiStoreForTest(); // 重置为新标签页默认 status/true
+      origSetItem(
+        store.UI_STORE_STORAGE_KEY,
+        JSON.stringify({ sidebarSortMode: "created_at", toolbarCollapsed: false }),
+      ); // 模拟无迁移标记的非法枚举写入
+      store.toggleProjectGroupCollapsed("host-1:proj-legacy-invalid"); // 新标签页执行普通折叠写入
+      assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "status", "无迁移标记的非法排序枚举应保持迁移后的 status");
+
       // 5) serializeDeviceUiState 严格维持 11 字段，不含排序或迁移字段
       const serialized = store.serializeDeviceUiState(store.getUiStoreSnapshot()); // 序列化设备状态
       assert.equal(Object.keys(serialized).length, 11); // 严格 11 字段
