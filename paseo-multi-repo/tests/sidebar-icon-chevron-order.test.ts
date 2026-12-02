@@ -179,7 +179,7 @@ function assertIconBeforeChevron(options: {
   }
 }
 
-test("MultiRepoSidebar 全部折叠行（含原 5 处及 MSG-001 子仓行共 6 处）统一为「先图标再箭头」且保持对齐与 E2E 语义", () => {
+test("MultiRepoSidebar 全部折叠行（含原 5 处、MSG-001 子仓行及 BO-02 自由对话/Bots 标题行共 8 处）统一为「先图标再箭头」且保持对齐与 E2E 语义", () => {
   const { sourceFile } = parseSidebarSourceFile(); // 解析目标侧边栏 TSX AST
 
   // 1. SubAgentBranch：先 ProviderMark，再条件折叠箭头，且保留 TreeConnectors 与 slotX(depth) 对齐
@@ -321,13 +321,155 @@ test("MultiRepoSidebar 全部折叠行（含原 5 处及 MSG-001 子仓行共 6 
     sourceFile, // 传入共享 AST
   });
 
-  // 6. 全局完备性守卫：确认 MultiRepoSidebar.tsx 内恰好存在这 6 处折叠箭头（原 5 处 + MSG-001 子仓行），无遗漏角落
+  // 5b. 固定「自由对话」标题行（BO-02）：先 SquarePen 图标，再独立折叠箭头按钮（带 e.stopPropagation()，且保留「新建对话」入口）
+  const multiRepoSidebarFn = findFunctionDeclaration(sourceFile, "MultiRepoSidebar"); // 获取顶层侧栏组件声明
+  const chatHeaderRows = collectJsxElements(
+    multiRepoSidebarFn,
+    sourceFile,
+    (opening) =>
+      getJsxTagName(opening, sourceFile) === "View" &&
+      Boolean(getJsxAttrText(opening, "style", sourceFile)?.includes("styles.pinnedHeaderRow")), // 精准定位固定「自由对话」标题行容器
+  );
+  assert.equal(chatHeaderRows.length, 1, "MultiRepoSidebar 应包含 1 处固定「自由对话」标题行"); // 确保自由对话标题行唯一
+  const chatHeaderNode = chatHeaderRows[0]!.node; // 取自由对话标题行 AST 节点
+  assertIconBeforeChevron({
+    fnName: "MultiRepoSidebar(chat-header)", // 校验自由对话固定区标题折叠行
+    iconDesc: '<Icon name="SquarePen" />', // 主图标为 SquarePen
+    isMainIcon: (opening, sf) =>
+      getJsxTagName(opening, sf) === "Icon" && getJsxAttrText(opening, "name", sf) === '"SquarePen"', // 匹配 SquarePen 图标
+    expectedLabels: ["展开自由对话会话", "折叠自由对话会话"], // 校验自由对话折叠/展开无障碍标签
+    expectChevronStopPropagation: true, // 独立折叠箭头保持阻止冒泡
+    targetNode: chatHeaderNode, // 限定在自由对话标题行内检查
+    sourceFile, // 传入共享 AST
+  });
+  assert.ok(
+    chatHeaderNode.getText(sourceFile).includes("新建对话"),
+    "自由对话标题行必须始终保留唯一「新建对话」按钮",
+  ); // 校验新建对话入口常驻自由对话标题行
+
+  // 5c. 固定 Bots 标题行（BO-02）：先 Bot 图标，再独立折叠箭头按钮（带 e.stopPropagation()，且不含借位的「新建对话」按钮）
+  const botsHeaderPressables = collectJsxElements(
+    multiRepoSidebarFn,
+    sourceFile,
+    (opening) =>
+      getJsxTagName(opening, sourceFile) === "Pressable" &&
+      getJsxAttrText(opening, "accessibilityLabel", sourceFile) === '"打开 Bots"', // 精准定位固定 Bots 标题外层 Pressable
+  );
+  assert.equal(botsHeaderPressables.length, 1, "MultiRepoSidebar 应包含 1 处固定 Bots 标题 Pressable"); // 确保头部唯一
+  const botsHeaderNode = botsHeaderPressables[0]!.node; // 取固定 Bots 标题 AST 节点
+  assertIconBeforeChevron({
+    fnName: "MultiRepoSidebar(bots-header)", // 校验 Bots 固定区标题折叠行
+    iconDesc: '<Icon name="Bot" />', // 主图标为 Bot
+    isMainIcon: (opening, sf) =>
+      getJsxTagName(opening, sf) === "Icon" && getJsxAttrText(opening, "name", sf) === '"Bot"', // 匹配 Bot 图标
+    expectedLabels: ["展开 Bots 会话", "折叠 Bots 会话"], // 校验 Bots 折叠/展开无障碍标签
+    expectChevronStopPropagation: true, // 独立折叠箭头必须阻止冒泡，防止误触打开 Bots
+    targetNode: botsHeaderNode, // 限定在 Bots 标题 Pressable 内检查
+    sourceFile, // 传入共享 AST
+  });
+  assert.ok(
+    !botsHeaderNode.getText(sourceFile).includes("新建对话"),
+    "Bots 标题内绝不能再混放借位的「新建对话」按钮",
+  ); // 校验移除 !showChatSection 借位按钮
+
+  // 6. 全局完备性守卫：确认 MultiRepoSidebar.tsx 内恰好存在这 8 处折叠箭头（原 6 处 + BO-02 自由对话与 Bots 标题行），无遗漏角落
   const allCollapsibleChevrons = collectJsxElements(sourceFile, sourceFile, (opening) =>
     isCollapsibleChevronIcon(opening, sourceFile), // 使用外层 sourceFile 校验折叠箭头图标名
   );
   assert.equal(
     allCollapsibleChevrons.length,
-    6,
-    `预期 MultiRepoSidebar.tsx 共有 6 处折叠箭头，实际扫描到 ${allCollapsibleChevrons.length} 处（行号：${allCollapsibleChevrons.map((h) => h.line).join(", ")}）`,
+    8,
+    `预期 MultiRepoSidebar.tsx 共有 8 处折叠箭头，实际扫描到 ${allCollapsibleChevrons.length} 处（行号：${allCollapsibleChevrons.map((h) => h.line).join(", ")}）`,
   ); // 防止新增或遗漏折叠行未统一「先图标再箭头」方向
+});
+
+test("BO-02: MultiRepoSidebar 固定 Bots 行透传 botName、可访问名称含 Bot 名称，且折叠仅隐藏 Bots 会话不影响自由对话", () => { // 改动原因：新增 BO-02 组件级 AST 回归校验；业务背景：保证 DirectWorkspaceAgentRow 可访问名称与展示一致，且 Bots 折叠只控制 botsEntries；影响范围：MultiRepoSidebar.tsx
+  const { sourceFile } = parseSidebarSourceFile(); // 解析最新侧栏 TSX AST
+  const directRowFn = findFunctionDeclaration(sourceFile, "DirectWorkspaceAgentRow"); // 定位直属会话行组件
+  const directRowText = directRowFn.getText(sourceFile); // 读取组件源码文本
+  assert.ok(
+    directRowText.includes("formatDirectAgentRowTitle"),
+    "DirectWorkspaceAgentRow 必须复用 formatDirectAgentRowTitle 统一计算展示与可访问标题",
+  ); // 确保展示文案、accessibilityLabel 与归档标签同源
+  assert.match(
+    directRowText,
+    /accessibilityLabel=\{`会话 \$\{displayTitle\}`\}/,
+    "DirectWorkspaceAgentRow 可访问名称必须包含格式化后的 displayTitle（含 Bot 名称）",
+  ); // 确保三个 hello 在无障碍树中可区分
+  assert.match(
+    directRowText,
+    /label=\{`归档会话 \$\{displayTitle\}`\}/,
+    "DirectWorkspaceAgentRow 归档按钮标签必须包含 displayTitle（含 Bot 名称）",
+  ); // 确保归档操作无障碍标签也可区分
+
+  const multiRepoSidebarFn = findFunctionDeclaration(sourceFile, "MultiRepoSidebar"); // 定位顶层侧栏组件
+  const sidebarText = multiRepoSidebarFn.getText(sourceFile); // 读取顶层组件源码文本
+  const chatHeaderNode = collectJsxElements(
+    multiRepoSidebarFn,
+    sourceFile,
+    (opening) =>
+      getJsxTagName(opening, sourceFile) === "View" &&
+      Boolean(getJsxAttrText(opening, "style", sourceFile)?.includes("styles.pinnedHeaderRow")),
+  )[0]!.node; // 定位固定自由对话标题行节点
+  const botsHeaderNode = collectJsxElements(
+    multiRepoSidebarFn,
+    sourceFile,
+    (opening) =>
+      getJsxTagName(opening, sourceFile) === "Pressable" &&
+      getJsxAttrText(opening, "accessibilityLabel", sourceFile) === '"打开 Bots"',
+  )[0]!.node; // 定位固定 Bots 标题行节点
+  assert.match(
+    sidebarText,
+    /\[chatCollapsed,\s*setChatCollapsed\]\s*=\s*useState\(false\)/,
+    "MultiRepoSidebar 应使用独立本地会话状态默认展开自由对话（useState(false)）",
+  ); // 确认自由对话默认展开且与 Bots 独立
+  assert.match(
+    sidebarText,
+    /\[botsCollapsed,\s*setBotsCollapsed\]\s*=\s*useState\(false\)/,
+    "MultiRepoSidebar 应使用独立本地会话状态默认展开 Bots（useState(false)）",
+  ); // 确认 Bots 默认展开且使用本地状态
+  assert.match(
+    sidebarText,
+    /!effectiveChatCollapsed\s*\?\s*sidebarModel\.chatEntries\.map/,
+    "自由对话折叠态应仅隐藏 sidebarModel.chatEntries 会话行，保留标题与「新建对话」按钮",
+  ); // 确认自由对话收起仅隐藏会话行
+  assert.match(
+    sidebarText,
+    /!effectiveBotsCollapsed\s*\?\s*sidebarModel\.botsEntries\.map/,
+    "Bots 折叠态应仅隐藏 sidebarModel.botsEntries 会话行",
+  ); // 确认 Bots 收起仅隐藏会话行
+  assert.match(
+    chatHeaderNode.getText(sourceFile),
+    /disabled=\{hasSearchQuery\}[\s\S]*accessibilityState=\{\{\s*expanded:\s*!effectiveChatCollapsed,\s*disabled:\s*hasSearchQuery\s*\}\}|accessibilityState=\{\{\s*expanded:\s*!effectiveChatCollapsed,\s*disabled:\s*hasSearchQuery\s*\}\}[\s\S]*disabled=\{hasSearchQuery\}/,
+    "自由对话折叠按钮在搜索态必须显式 disabled 并同步声明无障碍 disabled 状态",
+  ); // 确认搜索态禁用自由对话折叠按钮
+  assert.match(
+    botsHeaderNode.getText(sourceFile),
+    /disabled=\{hasSearchQuery\}[\s\S]*accessibilityState=\{\{\s*expanded:\s*!effectiveBotsCollapsed,\s*disabled:\s*hasSearchQuery\s*\}\}|accessibilityState=\{\{\s*expanded:\s*!effectiveBotsCollapsed,\s*disabled:\s*hasSearchQuery\s*\}\}[\s\S]*disabled=\{hasSearchQuery\}/,
+    "Bots 折叠按钮在搜索态必须显式 disabled 并同步声明无障碍 disabled 状态",
+  ); // 确认搜索态禁用 Bots 折叠按钮
+  assert.match(
+    chatHeaderNode.getText(sourceFile),
+    /if\s*\(hasSearchQuery\)\s*return;/,
+    "自由对话折叠按钮 onPress 必须包含 hasSearchQuery 守卫",
+  ); // 确认搜索态点击兜底守卫
+  assert.match(
+    botsHeaderNode.getText(sourceFile),
+    /if\s*\(hasSearchQuery\)\s*return;/,
+    "Bots 折叠按钮 onPress 必须包含 hasSearchQuery 守卫",
+  ); // 确认搜索态点击兜底守卫
+  assert.match(
+    sidebarText,
+    /shouldShowPinnedChatSection\(/,
+    "MultiRepoSidebar 应通过 shouldShowPinnedChatSection 控制独立自由对话区显示",
+  ); // 确认接入独立自由对话显隐规则
+  assert.match(
+    sidebarText,
+    /botName=\{resolveBotWorkspaceDisplayName\(botsEntry\.workspace\)\}/,
+    "固定 Bots 会话行必须传入 resolveBotWorkspaceDisplayName(botsEntry.workspace)",
+  ); // 确认仅从受管工作区 title 取 Bot 名称
+  assert.ok(
+    !sidebarText.includes("!showChatSection"),
+    "MultiRepoSidebar 绝不能保留 !showChatSection 借位分支",
+  ); // 确认借位分支已彻底清除
 });

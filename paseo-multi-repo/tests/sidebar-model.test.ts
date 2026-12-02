@@ -15,6 +15,7 @@ import {
   // P1-3：新增导入覆盖聚合根标题子仓前缀冲突校验
   findConflictingWorkspaceRootTitleRepoAlias,
   // P1-2：新增导入覆盖三类模型（裸模型、同前缀、带其他命名空间斜杠）格式化校验
+  formatDirectAgentRowTitle, // 改动原因：导入 BO-02 直属会话行标题格式化纯函数；业务背景：TDD 覆盖「Bot 名称 · 会话标题」与数据缺失兼容；影响范围：sidebar-model.test.ts
   formatProviderModelSelection,
   formatSubSessionCaption,
   groupAgentsByWorkspace,
@@ -27,6 +28,7 @@ import {
   matchesSearchFilter,
   normalizeFsPath,
   partitionMultiRepoAgents,
+  resolveBotWorkspaceDisplayName, // 改动原因：导入 BO-02 Bot 工作区名称解析纯函数；业务背景：只认受管工作区非空 title，拒绝 slug/provider 回退；影响范围：sidebar-model.test.ts
   resolveCurrentHostId,
   resolveDefaultProviderModel,
   // 改动原因：新增导入 1-repo 容器分支与 Git 探测目录辅助函数；业务背景：覆盖 TC-MRS001-15 侧栏 1-repo 归组与真实分支单测；影响范围：sidebar-model.test.ts
@@ -36,6 +38,7 @@ import {
   // 新增导入：覆盖 P1-2 归档门禁与 P1-4 1-repo 聚合能力回归单测
   resolveWorkspaceArchiveDecision,
   resolveWorkspaceCapabilities,
+  shouldShowPinnedChatSection, // 改动原因：导入 BO-02 固定自由对话区显隐判定纯函数；业务背景：无搜索时即便 0 条自由对话也保留独立入口；影响范围：sidebar-model.test.ts
   splitMultiAndSingleWorkspaces,
   toHostScopedKey,
   type AgentLike,
@@ -2600,3 +2603,119 @@ test("BO-01: 仅放行 paseo-bots 真实托管目录后台工作区，严格隔�
   assert.match(sidebarSource, /const\s+visibleWorkspace\s*=\s*\([^)]*\)\s*=>\s*isVisibleSidebarWorkspace\(/); // 工作区可见性委托给纯函数
   assert.match(sidebarSource, /const\s+visibleAgent\s*=\s*\([^)]*\)\s*=>\s*![a-zA-Z0-9_]+\.background\b/); // 维持 Agent 后台过滤不变
 }); // 结束 BO-01 回归单测
+
+test("BO-02: Bots 展示受管工作区非空 title（不回退 slug/provider）且无搜索时独立保留自由对话入口", () => { // 改动原因：新增 BO-02 TDD 回归单测；业务背景：固定 Bots 行需显示「Bot 名称 · 会话标题」区分同名会话，且自由对话入口不再借位 Bots 标题；影响范围：sidebar-model.ts / sidebar-model.test.ts
+  const realBotRoot = "/Users/didi/.paseo/plugin-data/paseo-bots/shared/Bots"; // paseo-bots v0.3.1 真实托管根路径
+  const wsFe = makeWorkspace({ // fe Bot 工作区（title 写入真实 bot.name，name 为内部目录 slug）
+    id: "wks_bot_fe",
+    projectId: "prj_bots",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: `${realBotRoot}/bot-mwyhrc2jo9ck`,
+    kind: "directory",
+    name: "bot-mwyhrc2jo9ck",
+    title: "fe",
+    background: true,
+  });
+  const wsLed = makeWorkspace({ // led Bot 工作区（改名/首尾空白均应被规范化读取）
+    id: "wks_bot_led",
+    projectId: "prj_bots",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: `${realBotRoot}/bot-mwx9dpsm4g5z`,
+    kind: "directory",
+    name: "bot-mwx9dpsm4g5z",
+    title: "  led  ",
+    background: true,
+  });
+  const wsMissingTitle = makeWorkspace({ // title 缺失或纯空白时绝不把 slug 或 projectDisplayName 当 Bot 名称
+    id: "wks_bot_missing",
+    projectId: "prj_bots",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: `${realBotRoot}/bot-missing`,
+    kind: "directory",
+    name: "bot-missing",
+    title: "   ",
+    background: true,
+  });
+  const wsNullTitle = makeWorkspace({ // title 为 null 时也应返回 null
+    id: "wks_bot_null",
+    projectId: "prj_bots",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: `${realBotRoot}/bot-null`,
+    kind: "directory",
+    name: "bot-null",
+    title: null,
+    background: true,
+  });
+  const wsOrdinaryNamedBots = makeWorkspace({ // 历史/普通同名 Bots 目录（非 paseo-bots 托管）绝不能把工作区 title 当 Bot 名称
+    id: "wks_ordinary_bots_dir",
+    projectId: "prj_bots_ordinary",
+    projectDisplayName: "Bots",
+    projectRootPath: "/Users/me/work/Bots",
+    directory: "/Users/me/work/Bots",
+    kind: "directory",
+    name: "Bots",
+    title: "My Custom Folder",
+    background: false,
+  });
+  const wsNonDirBots = makeWorkspace({ // 非 directory 工作区即使路径邻近也不读取 Bot 名称
+    id: "wks_non_dir_bots",
+    projectId: "prj_bots",
+    projectDisplayName: "Bots",
+    projectRootPath: realBotRoot,
+    directory: `${realBotRoot}/bot-worktree`,
+    kind: "worktree",
+    name: "bot-worktree",
+    title: "fake-bot",
+    background: false,
+  });
+
+  // 1. 解析受管工作区 Bot 名称：只取非空 title，绝不回退内部目录 slug，普通同名目录返回 null
+  assert.equal(resolveBotWorkspaceDisplayName(wsFe), "fe");
+  assert.equal(resolveBotWorkspaceDisplayName(wsLed), "led");
+  assert.equal(resolveBotWorkspaceDisplayName(wsMissingTitle), null);
+  assert.equal(resolveBotWorkspaceDisplayName(wsNullTitle), null);
+  assert.equal(resolveBotWorkspaceDisplayName(wsOrdinaryNamedBots), null);
+  assert.equal(resolveBotWorkspaceDisplayName(wsNonDirBots), null);
+
+  // 2. 格式化直属会话标题：有 Bot 名称时拼接「Bot 名称 · 会话标题」，缺失或非受管目录时正常展示会话标题，不把 provider 当 Bot 名称
+  const agFeHello = makeAgent({ id: "ag_fe", workspaceId: wsFe.id, provider: "codex", title: "hello" });
+  const agLedHello = makeAgent({ id: "ag_led", workspaceId: wsLed.id, provider: "codex", title: "hello" });
+  const agMissingTitle = makeAgent({ id: "ag_miss", workspaceId: wsMissingTitle.id, provider: "codex", title: "介绍一下你自己" });
+  const agNoSessionTitle = makeAgent({ id: "ag_empty", workspaceId: wsFe.id, provider: "codex", title: null });
+  const agMissingBoth = makeAgent({ id: "ag_both_miss", workspaceId: wsNullTitle.id, provider: "codex", title: null });
+  const agOrdinaryBots = makeAgent({ id: "ag_ord_bots", workspaceId: wsOrdinaryNamedBots.id, provider: "codex", title: "hello" });
+
+  assert.equal(formatDirectAgentRowTitle(agFeHello, resolveBotWorkspaceDisplayName(wsFe)), "fe · hello");
+  assert.equal(formatDirectAgentRowTitle(agLedHello, resolveBotWorkspaceDisplayName(wsLed)), "led · hello");
+  assert.equal(formatDirectAgentRowTitle(agMissingTitle, resolveBotWorkspaceDisplayName(wsMissingTitle)), "介绍一下你自己");
+  assert.equal(formatDirectAgentRowTitle(agNoSessionTitle, resolveBotWorkspaceDisplayName(wsFe)), "fe · codex");
+  assert.equal(formatDirectAgentRowTitle(agMissingBoth, resolveBotWorkspaceDisplayName(wsNullTitle)), "codex");
+  assert.equal(formatDirectAgentRowTitle(agOrdinaryBots, resolveBotWorkspaceDisplayName(wsOrdinaryNamedBots)), "hello");
+  // 普通项目与 .paseo-chat 行不传 botName 时保持原样
+  assert.equal(formatDirectAgentRowTitle(agFeHello), "hello");
+
+  // 3. 改名自动随 workspace snapshot 更新（仅变更 workspace.title 即可更新展示名）
+  const wsFeRenamed = { ...wsFe, title: "fe-v2" };
+  assert.equal(formatDirectAgentRowTitle(agFeHello, resolveBotWorkspaceDisplayName(wsFeRenamed)), "fe-v2 · hello");
+
+  // 4. 搜索过滤兼容：输入「fe · hello」或「fe」或「hello」均应命中对应 Bot 条目
+  const fullFormattedModel = buildUnifiedSidebarModel({
+    workspaces: [wsFe, wsLed],
+    multiRepoMap: new Map(),
+    agents: [agFeHello, agLedHello],
+    searchQuery: "fe · hello",
+  });
+  assert.deepEqual(fullFormattedModel.botsEntries.map((e) => e.workspace.id), [wsFe.id]);
+
+  // 5. 自由对话固定区显隐：无搜索时即便 0 条自由对话也保留独立「自由对话」入口；搜索时沿用现有匹配惯例
+  assert.equal(shouldShowPinnedChatSection({ searchQuery: "", chatEntryCount: 0 }), true);
+  assert.equal(shouldShowPinnedChatSection({ searchQuery: "   ", chatEntryCount: 0 }), true);
+  assert.equal(shouldShowPinnedChatSection({ searchQuery: "", chatEntryCount: 2 }), true);
+  assert.equal(shouldShowPinnedChatSection({ searchQuery: "fe", chatEntryCount: 0 }), false);
+  assert.equal(shouldShowPinnedChatSection({ searchQuery: "自由对话", chatEntryCount: 0 }), true);
+  assert.equal(shouldShowPinnedChatSection({ searchQuery: "hello", chatEntryCount: 1 }), true);
+}); // 结束 BO-02 回归单测
