@@ -145,7 +145,7 @@ function runtimeStatusText(status: McpServerItemView["status"]): string { // 将
   }
 }
 
-export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProps) { // 渲染 MCP Hub 主控面板
+export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh }: ClientTabProps) { // 渲染 MCP Hub 主控面板（接入统一刷新注册回调）
   const toast = useToast(); // 宿主吐司提示工具
   const fetchMcpList = useRpc(mcpListRpc); // 查询上游与端点列表 RPC
   const upsertServer = useRpc(mcpUpsertServerRpc); // 新增或更新上游 RPC
@@ -194,6 +194,10 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProp
   const loadList = useCallback(async () => { // 只读刷新上游状态与各端点预算（经纯控制器按 operationId 丢弃过期回包，修复 E01）
     await controllerRef.current?.refresh(); // 委托控制器执行带序号守卫的刷新
   }, []);
+
+  useEffect(() => { // 向壳层统一刷新按钮注册 MCP 只读加载器
+    return registerRefresh?.(loadList);
+  }, [loadList, registerRefresh]);
 
   useEffect(() => { // 每次 effect setup 新建并发布独立控制器，cleanup 仅销毁本次实例，兼容 StrictMode 重连（修复 E01 / R2-01）
     unmountedRef.current = false; // 标记当前已挂载

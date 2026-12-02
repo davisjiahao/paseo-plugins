@@ -34,7 +34,7 @@ interface PaseoLogItem { // Paseo 生命周期脱敏执行日志条目
   detail?: string;
 }
 
-export function HooksTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProps) { // Hooks & Magpie Retirement Tab 主组件
+export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh }: ClientTabProps) { // Hooks & Magpie Retirement Tab 主组件（接入统一刷新注册回调）
   const toast = useToast(); // 宿主提示吐司
   const fetchHooksList = useRpc(hooksListRpc); // 绑定 pcc.hooks.list 只读拉取 RPC
   const updateCliGroup = useRpc(hooksUpdateCliGroupRpc); // 绑定 pcc.hooks.update_cli_group 受控编辑 RPC
@@ -64,9 +64,13 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabPr
     }
   }, [fetchHooksList, toast]);
 
-  useEffect(() => { // 挂载时只读拉取双层 Hooks 状态
+  useEffect(() => { // 首次进入 Hooks Tab 时只读拉取双层 Hooks 状态
     void loadHooks();
   }, [loadHooks]);
+
+  useEffect(() => { // 向壳层统一刷新按钮注册 Hooks 只读加载器
+    return registerRefresh?.(loadHooks);
+  }, [loadHooks, registerRefresh]);
 
   const handleStartEdit = useCallback((group: CliHookGroupItem) => { // 打开非锁定用户组的编辑面板（锁定组绝不响应）
     if (group.locked) return; // UI 层第一道硬锁守卫

@@ -121,7 +121,7 @@ function accountStateColor( // 按账号四态映射主题语义色
   return theme.colors.foregroundMuted; // 灰色禁用
 }
 
-export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientTabProps) { // M1 Providers 管理主面板组件
+export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh }: ClientTabProps) { // M1 Providers 管理主面板组件（接入统一刷新注册回调）
   const { width: windowWidth } = useWindowDimensions(); // 监听宿主视口宽度以自适应宽窄双栏与单栏表单
   const isWideForm = windowWidth >= 640; // 宽窗双栏排布标签与 Key，窄窗自动单栏堆叠
   const toast = useToast(); // 宿主提示吐司
@@ -201,6 +201,10 @@ export function ProvidersTab({ theme, runtimeStatus, onRefreshRuntime }: ClientT
       guard.invalidate();
     };
   }, [refreshProviders]);
+
+  useEffect(() => { // 向壳层统一刷新按钮注册 Providers 只读加载器
+    return registerRefresh?.(refreshProviders);
+  }, [refreshProviders, registerRefresh]);
 
   useSubscription(eventsStreamSubscription, {}, (event) => { // 监听服务端 providers_changed 事件实时刷新 UI
     if (event.kind === "providers_changed" || event.kind === "runtime_changed") {

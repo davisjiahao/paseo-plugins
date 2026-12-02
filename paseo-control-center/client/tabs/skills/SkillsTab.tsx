@@ -178,7 +178,7 @@ const styles = StyleSheet.create({ // Skills Tab 专用纯 RN 样式表
   },
 });
 
-export function SkillsTab({ theme }: ClientTabProps) { // M3 Skills 主面板组件
+export function SkillsTab({ theme, registerRefresh }: ClientTabProps) { // M3 Skills 主面板组件（接入统一刷新注册回调）
   const toast = useToast(); // 宿主吐司提示
   const listSkills = useRpc(skillsListRpc); // 扫描权威源与 5-CLI 软链矩阵
   const toggleLink = useRpc(skillsToggleLinkRpc); // 启停单个软链
@@ -220,6 +220,10 @@ export function SkillsTab({ theme }: ClientTabProps) { // M3 Skills 主面板组
   useEffect(() => { // 首次进入 Skills Tab 时执行只读扫描
     void refreshSkills();
   }, [refreshSkills]);
+
+  useEffect(() => { // 向壳层统一刷新按钮注册 Skills 只读加载器
+    return registerRefresh?.(refreshSkills);
+  }, [refreshSkills, registerRefresh]);
 
   const handleToggle = useCallback( // 执行单个 CLI 的软链启用或禁用
     async (slug: string, targetId: ClientSkillCliTargetId, enabled: boolean) => {

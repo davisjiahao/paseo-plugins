@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"; // 引入 React 状态与回调钩子
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态、引用与副作用钩子
 import { Pressable, Text, useWindowDimensions, View } from "react-native"; // 引入 React Native 核心组件与窗口尺寸响应式钩子
 import { useRpc, useSubscription, type PluginScreenProps } from "@getpaseo/plugin/client"; // 引入 Paseo 客户端 RPC、订阅与 Screen 属性类型
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui"; // 引入宿主 UI 控件
@@ -11,11 +11,11 @@ import {
   cliTakeoverRpc,
   eventsStreamSubscription,
   runtimeRestartRpc,
+  runtimeRotateTokenRpc,
   runtimeStatusRpc,
-} from "../../shared/rpc"; // 引入 T0 核心管理面 RPC 与事件流契约
+} from "../../shared/rpc"; // 引入核心管理面 RPC 与事件流契约
 import type {
   ClientTabDefinition,
-  ManagedTargetId,
   PreviewTakeoverResult,
   RuntimeStatusView,
   SnapshotSummary,
@@ -23,21 +23,36 @@ import type {
   TakeoverDimension,
   TargetInspection,
 } from "../../shared/types"; // 引入共享领域类型
-import { tabDefinition as hooksTab } from "../tabs/hooks"; // 引入 M4 Hooks Tab 空壳槽
-import { tabDefinition as mcpTab } from "../tabs/mcp"; // 引入 M2 MCP Tab 空壳槽
-import { tabDefinition as providersTab } from "../tabs/providers"; // 引入 M1 Providers Tab 空壳槽
-import { tabDefinition as skillsTab } from "../tabs/skills"; // 引入 M3 Skills Tab 空壳槽
+import { tabDefinition as hooksTab } from "../tabs/hooks"; // 引入第 5 Tab Hooks
+import { tabDefinition as mcpTab } from "../tabs/mcp"; // 引入第 3 Tab MCP 服务
+import { tabDefinition as providersTab } from "../tabs/providers"; // 引入第 1 Tab 模型与路由
+import { tabDefinition as skillsTab } from "../tabs/skills"; // 引入第 4 Tab Skills
+import { TakeoverTab, tabDefinition as takeoverTab } from "../tabs/takeover"; // 引入第 2 Tab 工具接管专页
+import { DiagnosticsDrawerModal } from "./DiagnosticsDrawerModal"; // 引入顶栏安全与诊断抽屉弹窗
 import { QuickImportModal } from "./QuickImportModal"; // 引入跨工具快速导入弹窗
-import { TakeoverModal } from "./TakeoverModal"; // 引入接管预览确认弹窗
-import { shellStyles } from "./styles"; // 引入公共壳层样式
+import { createShellRefreshController, type TabRefreshHandler } from "./shell-refresh-controller"; // 引入统一刷新与竞态控制器
+import { shellStyles } from "./styles"; // 引入基于 tokens.ts 的共享壳层样式
+import {
+  buildTakeoverSubmitPayload,
+  createInitialTakeoverModalState,
+  takeoverModalReducer,
+} from "./takeover-preview-state"; // 引入接管预览纯状态机与防并发守卫
+import { TakeoverModal } from "./TakeoverModal"; // 引入升级版接管预览与确认弹窗
+import { isCompactViewport, normalizeTabId } from "./tokens"; // 引入视口断点与深链归一化工具
 
-// 改动原因：按方案 A 优化 ControlCenterScreen 首屏信息层级、窄窗/深浅主题适配并接入「导入配置」主 CTA 与折叠式安全诊断栏；业务背景：QI-01 首页与 MCP 快速导入闭环（01 PRD / 03 CONTRACT4 / TC-QI-01/02/11）；影响范围：client/shell/
+// 改动原因：按方案 A 重构 ControlCenterScreen 为精简顶栏 + 5-Tab 导航 + 统一刷新分发 + 诊断抽屉 + 独立 TakeoverTab；业务背景：消除各 Tab 底部常驻 6 卡矩阵与折叠诊断栏负担并防止刷新/预览慢回包竞态（03 §6.2 / T03）；影响范围：client/shell/
 
-const TAB_DEFINITIONS: readonly ClientTabDefinition[] = [ // 固定 4-Tab 装配顺序（M1–M4 原地替换对应文件）
-  providersTab,
-  mcpTab,
-  skillsTab,
-  hooksTab,
+interface ShellTabMeta { // 方案 A 一级 Tab 展示元数据
+  readonly def: ClientTabDefinition;
+  readonly displayTitle: string;
+}
+
+const ORDERED_TABS: readonly ShellTabMeta[] = [ // 方案 A 固定 5-Tab 一级导航顺序
+  { def: providersTab, displayTitle: "模型与路由" },
+  { def: takeoverTab, displayTitle: "工具接管" },
+  { def: mcpTab, displayTitle: "MCP 服务" },
+  { def: skillsTab, displayTitle: "Skills" },
+  { def: hooksTab, displayTitle: "Hooks" },
 ];
 
 const INITIAL_RUNTIME_STATUS: RuntimeStatusView = { // 首屏加载前的保守占位运行态
@@ -54,244 +69,323 @@ const INITIAL_RUNTIME_STATUS: RuntimeStatusView = { // 首屏加载前的保守�
 };
 
 function createClientOpId(prefix: string): string { // 为每次接管或还原生成唯一客户端操作 ID
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`; // 毫秒时间戳 + 随机后缀
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function statusBadgeTone( // 按六态探测结果映射主题语义色
-  status: TargetInspection["status"],
-  theme: PluginScreenProps["theme"],
-): string {
-  switch (status) {
-    case "TakenOver":
-      return theme.colors.statusSuccess;
-    case "ParseError":
-    case "Drifted":
-      return theme.colors.statusDanger;
-    case "Magpie-Managed":
-      return theme.colors.statusWarning;
-    default:
-      return theme.colors.foregroundMuted;
-  }
+interface ShellSnapshotPayload { // 壳层统一只读拉取汇总载荷
+  readonly runtimeStatus: RuntimeStatusView;
+  readonly targets: TargetInspection[];
+  readonly snapshots: SnapshotSummary[];
 }
 
-function statusBadgeLabel(status: TargetInspection["status"]): string { // 将六态英文枚举映射为方案 A 精简中文状态标签
-  switch (status) {
-    case "TakenOver":
-      return "已接管";
-    case "Magpie-Managed":
-      return "Magpie 托管";
-    case "Drifted":
-      return "配置漂移";
-    case "ParseError":
-      return "解析错误";
-    case "Missing":
-      return "未检测到";
-    default:
-      return "未接管";
-  }
-}
-
-export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps) { // Paseo 主控全屏组件
-  const { width: windowWidth } = useWindowDimensions(); // 监听宿主视口宽度以自适应窄窗布局
-  const isCompact = Boolean(layout?.compact) || windowWidth < 640; // 同时响应宿主 compact 标志与窄视口断点
+export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps) { // Paseo 主控全屏组件（方案 A 5-Tab 壳层）
+  const { width: windowWidth } = useWindowDimensions(); // 监听宿主视口宽度
+  const isCompact = isCompactViewport(layout, windowWidth); // 使用 tokens.ts 统一响应式判断
   const toast = useToast(); // 宿主提示吐司
+
   const fetchRuntimeStatus = useRpc(runtimeStatusRpc); // 拉取运行态 RPC
   const restartRuntime = useRpc(runtimeRestartRpc); // 重试启动数据面 RPC
+  const rotateGatewayToken = useRpc(runtimeRotateTokenRpc); // 轮换本地网关 Token RPC
   const scanCliTargets = useRpc(cliScanRpc); // 只读扫描 6 目标 RPC
   const previewTakeover = useRpc(cliPreviewTakeoverRpc); // 预览接管差异 RPC
   const confirmTakeover = useRpc(cliTakeoverRpc); // 执行确认接管 RPC
   const restoreTarget = useRpc(cliRestoreRpc); // 执行一键还原 RPC
   const fetchSnapshots = useRpc(cliSnapshotsRpc); // 拉取历史快照列表 RPC
 
-  const initialTab = ((): TabId => { // 支持通过 screen params.tab 深链打开指定 Tab
-    const candidate = params.tab; // 读取路由参数
-    if (candidate === "providers" || candidate === "mcp" || candidate === "skills" || candidate === "hooks") {
-      return candidate; // 返回合法 Tab
-    }
-    return "providers"; // 默认首屏 Providers Tab
-  })();
+  const initialTab = normalizeTabId(params?.tab); // 统一深链归一化，兼容旧 4-Tab 与新增 takeover
+  const [activeTab, setActiveTab] = useState<TabId>(initialTab); // 当前选中一级 Tab
+  const activeTabRef = useRef<TabId>(activeTab); // 实时持有当前激活 Tab 供异步/事件回调读取
+  activeTabRef.current = activeTab;
 
-  const [activeTab, setActiveTab] = useState<TabId>(initialTab); // 当前选中 Tab
+  useEffect(() => { // 当宿主通过路由参数深链切换 Tab 时同步跳转
+    if (params?.tab !== undefined) {
+      setActiveTab(normalizeTabId(params.tab));
+    }
+  }, [params?.tab]);
+
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusView>(INITIAL_RUNTIME_STATUS); // 最新运行态快照
   const [targets, setTargets] = useState<TargetInspection[]>([]); // 6 目标探测列表
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]); // 历史快照列表
-  const [refreshing, setRefreshing] = useState(false); // 刷新中状态
-  const [restoreBanner, setRestoreBanner] = useState<string | null>(null); // 最近一次还原结果或恢复指引文案
+  const [refreshing, setRefreshing] = useState(false); // 顶栏统一刷新加载态
+  const [restoreBanner, setRestoreBanner] = useState<string | null>(null); // 最近一次还原结果提示横幅
   const [quickImportOpen, setQuickImportOpen] = useState(false); // 快速导入弹窗开关
-  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false); // 底部「安全与运行诊断」默认折叠
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false); // 诊断抽屉弹窗开关
+  const [diagBusyAction, setDiagBusyAction] = useState<"restart" | "rotate" | string | null>(null); // 诊断抽屉动作锁
 
-  // 接管预览弹窗局部状态
-  const [modalTarget, setModalTarget] = useState<TargetInspection | null>(null); // 待接管目标
-  const [selectedDimensions, setSelectedDimensions] = useState<TakeoverDimension[]>([]); // 已勾选接管维度
-  const [previewResult, setPreviewResult] = useState<PreviewTakeoverResult | null>(null); // 最新脱敏预览结果
-  const [modalLoading, setModalLoading] = useState(false); // 弹窗加载或提交中标记
-  const [modalError, setModalError] = useState<string | null>(null); // 弹窗错误提示
+  // 使用纯状态机管理接管预览弹窗，确保单调 previewOpId 与 PREVIEW_STALE 重预览锁定闭环
+  const [modalState, setModalState] = useState(() => createInitialTakeoverModalState());
+  const modalStateRef = useRef(modalState);
+  modalStateRef.current = modalState;
+  const [modalTarget, setModalTarget] = useState<TargetInspection | null>(null); // 当前弹窗目标对象元数据
 
-  const refreshAll = useCallback(async () => { // 并行只读刷新运行态、6 目标与快照清单（严格 0 写盘）
-    setRefreshing(true); // 标记刷新中
-    try {
-      const [statusRes, scanRes, snapRes] = await Promise.all([
-        fetchRuntimeStatus({}),
-        scanCliTargets({}),
-        fetchSnapshots({}),
-      ]);
-      setRuntimeStatus(statusRes); // 更新运行态视图
-      setTargets(scanRes.targets); // 更新 6 目标六态列表
-      setSnapshots(snapRes.snapshots); // 更新快照清单
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "刷新 Control Center 状态失败"); // 展示可读错误
-    } finally {
-      setRefreshing(false); // 结束刷新状态
+  // 使用 refs 持有最新 RPC 句柄与吐司引用，使壳层刷新控制器跨渲染保持稳定身份
+  const rpcRefs = useRef({
+    fetchRuntimeStatus,
+    scanCliTargets,
+    fetchSnapshots,
+    toast,
+  });
+  rpcRefs.current = { fetchRuntimeStatus, scanCliTargets, fetchSnapshots, toast };
+
+  const refreshController = useMemo(
+    () =>
+      createShellRefreshController<ShellSnapshotPayload>({
+        fetchShell: async () => { // 并行只读拉取运行态、6 目标与快照清单
+          const [statusRes, scanRes, snapRes] = await Promise.all([
+            rpcRefs.current.fetchRuntimeStatus({}),
+            rpcRefs.current.scanCliTargets({}),
+            rpcRefs.current.fetchSnapshots({}),
+          ]);
+          return {
+            runtimeStatus: statusRes,
+            targets: scanRes.targets,
+            snapshots: snapRes.snapshots,
+          };
+        },
+        onShellSuccess: (payload) => { // 仅最新 refreshOpId 写回只读视图（绝不触碰未保存弹窗草稿）
+          setRuntimeStatus(payload.runtimeStatus);
+          setTargets(payload.targets);
+          setSnapshots(payload.snapshots);
+        },
+        onShellError: (err) => {
+          rpcRefs.current.toast.error(err instanceof Error ? err.message : "刷新 Control Center 状态失败");
+        },
+        onRefreshingChange: setRefreshing,
+      }),
+    [],
+  );
+
+  const refreshAll = useCallback(async () => { // 顶栏唯一刷新按钮入口：刷新壳层并分发当前激活 Tab 加载器
+    await refreshController.refresh(activeTabRef.current);
+  }, [refreshController]);
+
+  useEffect(() => { // 挂载时触发首屏壳层只读扫描，卸载时作废未完成请求
+    void refreshController.refresh(activeTabRef.current, { includeTab: false });
+    return () => {
+      refreshController.invalidate();
+    };
+  }, [refreshController]);
+
+  useSubscription(eventsStreamSubscription, {}, (event) => { // 监听服务端变更事件自动只读刷新壳层状态（含 tx_updated/hooks_changed）
+    if (
+      event.kind === "runtime_changed" ||
+      event.kind === "target_changed" ||
+      event.kind === "tx_updated" ||
+      event.kind === "providers_changed" ||
+      event.kind === "mcp_changed" ||
+      event.kind === "hooks_changed"
+    ) {
+      void refreshController.refresh(activeTabRef.current, { includeTab: false }); // 避免重复触发子 Tab 自身订阅请求
     }
-  }, [fetchRuntimeStatus, fetchSnapshots, scanCliTargets, toast]);
-
-  useEffect(() => { // 挂载时触发首屏只读扫描
-    void refreshAll(); // 执行初始拉取
-  }, [refreshAll]);
-
-  useSubscription(eventsStreamSubscription, {}, () => { // 监听服务端推送的 runtime/target/tx 变更事件自动刷新
-    void refreshAll(); // 收到事件后重新只读拉取
   });
 
-  const latestSnapshotByTarget = useMemo(() => { // 为每个受管目标索引最新一份可还原的 takeover 快照
-    const map = new Map<ManagedTargetId, SnapshotSummary>(); // 目标 ID -> 最新快照
-    for (const snap of snapshots) { // snapshots 已按时间倒序排列
-      if (snap.kind !== "takeover") continue; // 仅以 takeover 源快照作为默认一键还原入口
-      if (!map.has(snap.targetId)) { // 保留最新一条
-        map.set(snap.targetId, snap); // 写入映射
-      }
-    }
-    return map; // 返回索引表
-  }, [snapshots]);
+  const registerActiveTabRefresh = useCallback( // 提供给当前激活 Tab 的统一刷新注册回调（精确绑定所属 tabId）
+    (fn: TabRefreshHandler) => refreshController.registerTabRefresh(activeTab, fn),
+    [activeTab, refreshController],
+  );
 
-  const requestPreview = useCallback( // 请求服务端计算脱敏预览 Diff 与版本锚点（0 写盘）
-    async (targetId: ManagedTargetId, dims: TakeoverDimension[]) => {
-      if (dims.length === 0) { // 未勾选任何维度时不发请求
-        setPreviewResult(null); // 清空预览
-        return;
-      }
-      setModalLoading(true); // 标记拉取预览中
-      setModalError(null); // 清除旧错误
+  const executePreviewRequest = useCallback( // 带单调 previewOpId 守卫的预览 RPC 请求执行器
+    async (targetId: TargetInspection["targetId"], dims: TakeoverDimension[]) => {
+      if (dims.length === 0) return; // 未勾选任何维度时不发请求
+      const nextState = takeoverModalReducer(modalStateRef.current, { type: "BEGIN_PREVIEW" });
+      modalStateRef.current = nextState;
+      setModalState(nextState);
+      const opId = nextState.previewOpId;
+
       try {
-        const res = await previewTakeover({ targetId, dimensions: dims }); // 调用 pcc.cli.preview_takeover
-        setPreviewResult(res); // 更新预览结果
+        const res: PreviewTakeoverResult = await previewTakeover({ targetId, dimensions: dims });
+        const applied = takeoverModalReducer(modalStateRef.current, {
+          type: "PREVIEW_SUCCEEDED",
+          opId,
+          preview: res,
+        });
+        modalStateRef.current = applied;
+        setModalState(applied);
       } catch (err) {
-        setModalError(err instanceof Error ? err.message : "拉取接管预览失败"); // 展示错误
-      } finally {
-        setModalLoading(false); // 结束加载状态
+        const failed = takeoverModalReducer(modalStateRef.current, {
+          type: "PREVIEW_FAILED",
+          opId,
+          message: err instanceof Error ? err.message : "拉取接管预览失败",
+        });
+        modalStateRef.current = failed;
+        setModalState(failed);
       }
     },
     [previewTakeover],
   );
 
-  const openTakeoverModal = useCallback( // 打开单目标接管预览弹窗
+  const openTakeoverModal = useCallback( // 打开单目标接管预览弹窗并触发首轮脱敏预览
     (target: TargetInspection) => {
-      const dims = [...target.applicableDimensions]; // 默认勾选该目标全部适用维度
-      setModalTarget(target); // 设置弹窗目标
-      setSelectedDimensions(dims); // 设置默认维度
-      setPreviewResult(null); // 清空旧预览
-      setModalError(null); // 清空旧错误
-      void requestPreview(target.targetId, dims); // 立即拉取最新脱敏预览
-    },
-    [requestPreview],
-  );
-
-  const handleToggleDimension = useCallback( // 切换单个接管维度并实时重算脱敏预览
-    (dim: TakeoverDimension) => {
-      if (!modalTarget) return; // 无目标忽略
-      const exists = selectedDimensions.includes(dim); // 判断是否已勾选
-      const nextDims = exists
-        ? selectedDimensions.filter((item) => item !== dim)
-        : [...selectedDimensions, dim]; // 生成新维度集合
-      setSelectedDimensions(nextDims); // 更新选中状态
-      void requestPreview(modalTarget.targetId, nextDims); // 重新请求预览
-    },
-    [modalTarget, requestPreview, selectedDimensions],
-  );
-
-  const handleConfirmTakeover = useCallback(async () => { // 显式确认执行接管事务
-    if (!modalTarget || !previewResult || !previewResult.allowed || selectedDimensions.length === 0) return; // 守卫前置条件
-    setModalLoading(true); // 锁定提交状态
-    setModalError(null); // 清除旧错误
-    try {
-      const opId = createClientOpId(`takeover-${modalTarget.targetId}`); // 生成独立 opId
-      const result = await confirmTakeover({
-        opId,
-        targetId: modalTarget.targetId,
-        dimensions: selectedDimensions,
-        expectedFiles: previewResult.expectedFiles,
+      const dims = [...target.applicableDimensions]; // 默认勾选全部适用维度
+      const opened = takeoverModalReducer(modalStateRef.current, {
+        type: "OPEN",
+        targetId: target.targetId,
+        dimensions: dims,
       });
-      if (result.status === "committed") { // 接管成功提交
-        toast.show(`已接管 ${modalTarget.displayName}（快照 ${result.snapshotId}）`, { variant: "success" }); // 弹出成功提示
-        setModalTarget(null); // 关闭弹窗
-        setPreviewResult(null); // 清理预览缓存
-        await refreshAll(); // 立即刷新最新状态
-      } else if (result.status === "rejected") { // 锁内前置拒绝（如 PREVIEW_STALE）
-        setModalError(`[${result.code}] ${result.message}`); // 展示拒绝原因供用户重新预览
-      } else if (result.status === "rolled_back") { // 写入/读回失败并已自动回滚
-        setModalError(`接管失败并已自动回滚至原快照（${result.snapshotId}）：${result.error}`); // 展示自动回滚结果
-      } else { // rollback_failed 或 unknown_journal_persist_failed
-        setModalError(`需核对或人工恢复（快照路径：${result.snapshotPath}）：${result.error}`); // 暴露快照路径指引
+      modalStateRef.current = opened;
+      setModalState(opened);
+      setModalTarget(target);
+      void executePreviewRequest(target.targetId, dims);
+    },
+    [executePreviewRequest],
+  );
+
+  const handleToggleDimension = useCallback( // 切换接管维度并实时重算预览（保留防乱序守卫）
+    (dim: TakeoverDimension) => {
+      if (!modalTarget) return;
+      const currentDims = modalStateRef.current.selectedDimensions;
+      const nextDims = currentDims.includes(dim)
+        ? currentDims.filter((item) => item !== dim)
+        : [...currentDims, dim];
+      const updated = takeoverModalReducer(modalStateRef.current, {
+        type: "SET_DIMENSIONS",
+        dimensions: nextDims,
+      });
+      modalStateRef.current = updated;
+      setModalState(updated);
+      if (nextDims.length > 0) {
+        void executePreviewRequest(modalTarget.targetId, nextDims);
+      }
+    },
+    [executePreviewRequest, modalTarget],
+  );
+
+  const handleRetryPreview = useCallback(() => { // PREVIEW_STALE 时原地点击「重新预览」，保留勾选维度并递增 previewOpId
+    if (!modalTarget) return;
+    const dims = [...modalStateRef.current.selectedDimensions];
+    if (dims.length === 0) return;
+    void executePreviewRequest(modalTarget.targetId, dims);
+  }, [executePreviewRequest, modalTarget]);
+
+  const handleConfirmTakeover = useCallback(async () => { // 显式确认执行接管事务（按新旧服务端自适应透传 planFingerprint）
+    const current = modalStateRef.current;
+    if (!modalTarget) return;
+    const opId = createClientOpId(`takeover-${modalTarget.targetId}`);
+    const payload = buildTakeoverSubmitPayload(current, opId);
+    if (!payload) return;
+
+    const submittingState = takeoverModalReducer(current, { type: "BEGIN_SUBMIT" });
+    modalStateRef.current = submittingState;
+    setModalState(submittingState);
+
+    try {
+      const result = await confirmTakeover(payload);
+      if (result.status === "committed") {
+        toast.show(`已接管 ${modalTarget.displayName}（快照 ${result.snapshotId}）`, { variant: "success" });
+        const closed = takeoverModalReducer(modalStateRef.current, { type: "CLOSE" });
+        modalStateRef.current = closed;
+        setModalState(closed);
+        setModalTarget(null);
+        await refreshAll();
+      } else if (result.status === "rejected") {
+        const rejected = takeoverModalReducer(modalStateRef.current, {
+          type: "SUBMIT_REJECTED",
+          code: result.code,
+          message: result.message,
+        });
+        modalStateRef.current = rejected;
+        setModalState(rejected);
+      } else if (result.status === "rolled_back") {
+        const failed = takeoverModalReducer(modalStateRef.current, {
+          type: "SUBMIT_FAILED",
+          message: `接管失败并已自动回滚至原快照（${result.snapshotId}）：${result.error}`,
+        });
+        modalStateRef.current = failed;
+        setModalState(failed);
+      } else {
+        const failed = takeoverModalReducer(modalStateRef.current, {
+          type: "SUBMIT_FAILED",
+          message: `需核对或人工恢复（快照路径：${result.snapshotPath}）：${result.error}`,
+        });
+        modalStateRef.current = failed;
+        setModalState(failed);
       }
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : "执行接管事务失败"); // 展示传输异常
-    } finally {
-      setModalLoading(false); // 释放加载锁
+      const failed = takeoverModalReducer(modalStateRef.current, {
+        type: "SUBMIT_FAILED",
+        message: err instanceof Error ? err.message : "执行接管事务失败",
+      });
+      modalStateRef.current = failed;
+      setModalState(failed);
     }
-  }, [confirmTakeover, modalTarget, previewResult, refreshAll, selectedDimensions, toast]);
+  }, [confirmTakeover, modalTarget, refreshAll, toast]);
 
-  const handleRestoreTarget = useCallback( // 执行一键双前像还原
-    async (target: TargetInspection, snapshot: SnapshotSummary) => {
+  const handleRestoreBySnapshot = useCallback( // 执行双前像一键还原（供 TakeoverTab 与诊断抽屉共用）
+    async (targetDisplayName: string, snapshot: SnapshotSummary) => {
+      setDiagBusyAction(snapshot.snapshotId);
       try {
-        const opId = createClientOpId(`restore-${target.targetId}`); // 生成独立还原 opId
-        const result = await restoreTarget({ opId, snapshotId: snapshot.snapshotId }); // 调用 pcc.cli.restore
-        if (result.status === "restored") { // 还原成功
-          const msg = `${target.displayName} 已按源快照 ${result.sourceSnapshotId} 还原（前像 ${result.preRestoreImageId}）`; // 组装成功摘要
-          setRestoreBanner(msg); // 写入可测试结果横幅
-          toast.show(msg, { variant: "success" }); // 弹出提示
-          await refreshAll(); // 刷新 6 目标状态
-        } else if (result.status === "idempotent") { // 磁盘已与源快照一致
-          const msg = `${target.displayName} 当前配置已与源快照 ${result.sourceSnapshotId} 完全一致（幂等跳过）`; // 组装幂等摘要
-          setRestoreBanner(msg); // 写入结果横幅
-          toast.show(msg, { variant: "info" }); // 弹出提示
-        } else if (result.status === "rejected") { // 源快照损坏或并发冲突
-          const msg = `还原被拒绝 [${result.code}]：${result.message}`; // 组装拒绝摘要
-          setRestoreBanner(msg); // 写入结果横幅
-          toast.error(msg); // 弹出错误提示
-        } else if (result.status === "rolled_back_to_pre_restore") { // 还原中途失败并回滚至还原前像
-          const msg = `还原失败并已自动回滚至还原前像 ${result.preRestoreImageId}：${result.error}`; // 组装回滚摘要
-          setRestoreBanner(msg); // 写入结果横幅
-          toast.error(msg); // 弹出错误提示
-        } else { // 二次回滚失败或终态未知
-          const msg = `需人工恢复：源快照 ${result.sourceSnapshotPath} ｜ 还原前像 ${result.preRestoreImagePath}（${result.error}）`; // 输出双快照路径
-          setRestoreBanner(msg); // 写入结果横幅
-          toast.error(msg); // 弹出错误提示
+        const opId = createClientOpId(`restore-${snapshot.targetId}`);
+        const result = await restoreTarget({ opId, snapshotId: snapshot.snapshotId });
+        if (result.status === "restored") {
+          const msg = `${targetDisplayName} 已按源快照 ${result.sourceSnapshotId} 还原（前像 ${result.preRestoreImageId}）`;
+          setRestoreBanner(msg);
+          toast.show(msg, { variant: "success" });
+          await refreshAll();
+        } else if (result.status === "idempotent") {
+          const msg = `${targetDisplayName} 当前配置已与源快照 ${result.sourceSnapshotId} 完全一致（幂等跳过）`;
+          setRestoreBanner(msg);
+          toast.show(msg, { variant: "info" });
+        } else if (result.status === "rejected") {
+          const msg = `还原被拒绝 [${result.code}]：${result.message}`;
+          setRestoreBanner(msg);
+          toast.error(msg);
+        } else if (result.status === "rolled_back_to_pre_restore") {
+          const msg = `还原失败并已自动回滚至还原前像 ${result.preRestoreImageId}：${result.error}`;
+          setRestoreBanner(msg);
+          toast.error(msg);
+        } else {
+          const msg = `需人工恢复：源快照 ${result.sourceSnapshotPath} ｜ 还原前像 ${result.preRestoreImagePath}（${result.error}）`;
+          setRestoreBanner(msg);
+          toast.error(msg);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "执行还原失败"; // 捕获异常文本
-        setRestoreBanner(msg); // 写入结果横幅
-        toast.error(msg); // 弹出错误提示
+        const msg = err instanceof Error ? err.message : "执行还原失败";
+        setRestoreBanner(msg);
+        toast.error(msg);
+      } finally {
+        setDiagBusyAction(null);
       }
     },
     [refreshAll, restoreTarget, toast],
   );
 
-  const handleRetryStart = useCallback(async () => { // 端口冲突横幅中的一键重试绑定
+  const handleRetryStart = useCallback(async () => { // 重试绑定或重启本地网关
+    setDiagBusyAction("restart");
     try {
-      const next = await restartRuntime({}); // 按当前配置重新尝试绑定端口
-      setRuntimeStatus(next); // 更新运行态视图
-      if (next.ready) { // 重启成功
-        toast.show(`本地数据面已恢复监听 127.0.0.1:${next.activePort}`, { variant: "success" }); // 提示恢复
-      } else { // 仍然冲突
-        toast.error(next.errorMessage ?? "端口仍被占用，请在 Settings 中修改端口"); // 提示前往设置
+      const next = await restartRuntime({});
+      setRuntimeStatus(next);
+      if (next.ready) {
+        toast.show(`本地数据面已监听 ${next.bindHost}:${next.activePort}`, { variant: "success" });
+      } else {
+        toast.error(next.errorMessage ?? "端口仍被占用，请在 Settings 中修改端口");
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "重试启动数据面失败"); // 展示异常
+      toast.error(err instanceof Error ? err.message : "重启本地数据面失败");
+    } finally {
+      setDiagBusyAction(null);
     }
   }, [restartRuntime, toast]);
 
-  const activeTabDef = TAB_DEFINITIONS.find((tab) => tab.id === activeTab) ?? TAB_DEFINITIONS[0]; // 解析当前激活 Tab 定义
-  const ActiveTabComponent = activeTabDef.Component; // 获取当前 Tab 渲染组件
+  const handleRotateToken = useCallback(async () => { // 轮换本地数据面 Bearer Token 并刷新运行态
+    setDiagBusyAction("rotate");
+    try {
+      const res = await rotateGatewayToken({});
+      toast.show(`已轮换本地网关 Token（纪元 #${res.epoch}）`, { variant: "success" });
+      await refreshAll();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "轮换网关 Token 失败");
+    } finally {
+      setDiagBusyAction(null);
+    }
+  }, [refreshAll, rotateGatewayToken, toast]);
+
+  const takenOverCount = useMemo(() => targets.filter((t) => t.status === "TakenOver").length, [targets]); // 统计已接管数量供第 2 Tab 徽标展示
+  const activeTabMeta = ORDERED_TABS.find((item) => item.def.id === activeTab) ?? ORDERED_TABS[0]; // 解析当前激活 Tab
+  const ActiveTabComponent = activeTabMeta.def.Component;
+
+  const portDisplay = runtimeStatus.ready
+    ? `${runtimeStatus.bindHost}:${runtimeStatus.activePort}`
+    : `${runtimeStatus.bindHost}:${runtimeStatus.configuredPort}`;
 
   return (
     <ScrollView
@@ -299,7 +393,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       style={[shellStyles.root, { backgroundColor: theme.colors.surface0 }]}
       contentContainerStyle={shellStyles.scrollContent}
     >
-      {/* 1. 顶部方案 A 精简概览与主导入 CTA */}
+      {/* 1. 方案 A 精简顶栏：标题 + 网关运行态绿点胶囊 + 安全与诊断抽屉 + 单一统一刷新 + 导入配置 */}
       <View
         style={[
           shellStyles.headerCard,
@@ -310,9 +404,10 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
           <View style={shellStyles.titleGroup}>
             <Icon name="SlidersHorizontal" size={20} color={theme.colors.accent} />
             <Text style={[shellStyles.titleText, { color: theme.colors.foreground }]}>
-              Paseo 控制中心
+              Paseo Control Center
             </Text>
             <View
+              testID="pcc-runtime-status-pill"
               style={[
                 shellStyles.badge,
                 {
@@ -321,6 +416,12 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
                 },
               ]}
             >
+              <View
+                style={[
+                  shellStyles.statusDot,
+                  { backgroundColor: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger },
+                ]}
+              />
               <Text
                 style={[
                   shellStyles.badgeText,
@@ -329,19 +430,36 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
               >
                 {runtimeStatus.ready
                   ? isCompact
-                    ? `● :${runtimeStatus.activePort}`
-                    : `● 运行中 · :${runtimeStatus.activePort}`
-                  : `● 未就绪 · :${runtimeStatus.configuredPort}`}
+                    ? `运行中 :${runtimeStatus.activePort}`
+                    : `网关运行中 · ${portDisplay}`
+                  : isCompact
+                    ? `未就绪 :${runtimeStatus.configuredPort}`
+                    : `网关未就绪 · ${portDisplay}`}
               </Text>
             </View>
           </View>
 
           <View style={shellStyles.actionRow}>
             <Pressable
+              testID="pcc-diagnostics-btn"
+              accessibilityRole="button"
+              onPress={() => setDiagnosticsOpen(true)}
+              style={[
+                shellStyles.button,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
+              ]}
+            >
+              <Icon name="Activity" size={14} color={theme.colors.foreground} />
+              {!isCompact && (
+                <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>安全与诊断</Text>
+              )}
+            </Pressable>
+
+            <Pressable
               testID="pcc-refresh-btn"
               accessibilityRole="button"
               onPress={() => {
-                void refreshAll(); // 手动只读刷新
+                void refreshAll(); // 顶栏唯一统一刷新入口
               }}
               style={[
                 shellStyles.button,
@@ -367,19 +485,11 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
                 ]}
               >
                 <Icon name="Plus" size={15} color={theme.colors.accentForeground} />
-                <Text style={[shellStyles.buttonText, { color: theme.colors.accentForeground }]}>
-                  导入配置
-                </Text>
+                <Text style={[shellStyles.buttonText, { color: theme.colors.accentForeground }]}>导入配置</Text>
               </Pressable>
             )}
           </View>
         </View>
-
-        {!isCompact && (
-          <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
-            统一管理模型账号、MCP 服务、Skills 与受管工具配置
-          </Text>
-        )}
 
         {isCompact && (
           <Pressable
@@ -400,7 +510,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         )}
       </View>
 
-      {/* 2. 端口冲突或 Vault 故障横幅（稳定 testID: pcc-port-conflict-banner） */}
+      {/* 2. 端口冲突或 Vault 故障横幅（保留稳定 testID: pcc-port-conflict-banner） */}
       {(runtimeStatus.portConflict || runtimeStatus.errorCode !== null) && (
         <View
           testID="pcc-port-conflict-banner"
@@ -421,7 +531,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
               testID="pcc-retry-start-btn"
               accessibilityRole="button"
               onPress={() => {
-                void handleRetryStart(); // 重试绑定当前端口
+                void handleRetryStart();
               }}
               style={[
                 shellStyles.button,
@@ -437,27 +547,34 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         </View>
       )}
 
-      {/* 3. 四 Tab 导航栏（Providers / MCP / Skills / Hooks） */}
-      <View accessibilityRole="tablist" style={shellStyles.tabBar}>
-        {TAB_DEFINITIONS.map((tab) => {
-          const selected = activeTab === tab.id; // 判断是否为当前选中 Tab
+      {/* 3. 方案 A 5-Tab 一级导航栏（模型与路由 · 工具接管 (x/6) · MCP 服务 · Skills · Hooks） */}
+      <View
+        accessibilityRole="tablist"
+        style={[
+          shellStyles.tabBar,
+          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+        ]}
+      >
+        {ORDERED_TABS.map(({ def, displayTitle }) => {
+          const selected = activeTab === def.id;
+          const label = def.id === "takeover" ? `${displayTitle} (${takenOverCount}/${targets.length || 6})` : displayTitle; // 工具接管 Tab 动态展示已接管进度
           return (
             <Pressable
-              key={tab.id}
-              testID={`pcc-tab-${tab.id}`}
+              key={def.id}
+              testID={`pcc-tab-${def.id}`}
               accessibilityRole="tab"
               accessibilityState={{ selected }}
-              onPress={() => setActiveTab(tab.id)}
+              onPress={() => setActiveTab(def.id)}
               style={[
                 shellStyles.tabButton,
                 {
                   borderColor: selected ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
+                  backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
                 },
               ]}
             >
               <Icon
-                name={tab.icon}
+                name={def.icon}
                 size={15}
                 color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
               />
@@ -467,183 +584,57 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
                   { color: selected ? theme.colors.accent : theme.colors.foreground },
                 ]}
               >
-                {tab.title}
+                {label}
               </Text>
             </Pressable>
           );
         })}
       </View>
 
-      {/* 4. 当前激活 Tab 面板主体 */}
-      <ActiveTabComponent
-        theme={theme}
-        runtimeStatus={runtimeStatus}
-        onRefreshRuntime={() => {
-          void refreshAll(); // 供子 Tab 回调刷新运行态
-        }}
-      />
-
-      {/* 5. 工具接管矩阵（6 受管 CLI 配置状态与显式接管/一键还原） */}
-      <View
-        style={[
-          shellStyles.sectionCard,
-          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-        ]}
-      >
-        <View style={{ gap: 2 }}>
-          <Text style={[shellStyles.sectionTitle, { color: theme.colors.foreground }]}>
-            工具接管
-          </Text>
-          <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
-            点击「预览接管」可查看脱敏差异，已接管工具支持一键还原快照
-          </Text>
-        </View>
-
-        {restoreBanner && (
-          <View
-            testID="pcc-restore-result"
-            style={[
-              shellStyles.banner,
-              { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 },
-            ]}
-          >
-            <Text style={[shellStyles.subtitleText, { color: theme.colors.foreground }]}>{restoreBanner}</Text>
-          </View>
-        )}
-
-        <View style={shellStyles.targetGrid}>
-          {targets.map((target) => {
-            const tone = statusBadgeTone(target.status, theme); // 获取状态语义色
-            const latestSnapshot = latestSnapshotByTarget.get(target.targetId); // 查找最新可还原源快照
-            return (
-              <View
-                key={target.targetId}
-                testID={`pcc-target-row-${target.targetId}`}
-                style={[
-                  shellStyles.targetRow,
-                  isCompact ? shellStyles.targetCardCompact : shellStyles.targetCardWide,
-                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-                ]}
-              >
-                <View style={shellStyles.targetRowHeader}>
-                  <Text numberOfLines={1} style={[shellStyles.sectionTitle, { color: theme.colors.foreground, flexShrink: 1 }]}>
-                    {target.displayName}
-                  </Text>
-                  <View
-                    style={[
-                      shellStyles.badge,
-                      { borderColor: tone, backgroundColor: theme.colors.surface1 },
-                    ]}
-                  >
-                    <Text style={[shellStyles.badgeText, { color: tone }]}>{statusBadgeLabel(target.status)}</Text>
-                  </View>
-                </View>
-
-                <View style={shellStyles.targetRowHeader}>
-                  <Text numberOfLines={1} style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted, flexShrink: 1 }]}>
-                    {target.applicableDimensions.join(" · ")}
-                    {target.magpieRefs.length > 0 ? ` · Magpie ${target.magpieRefs.length}` : ""}
-                    {target.parseErrors.length > 0 ? " · 解析错误" : ""}
-                  </Text>
-
-                  <View style={shellStyles.actionRow}>
-                    <Pressable
-                      testID={`pcc-preview-btn-${target.targetId}`}
-                      accessibilityRole="button"
-                      onPress={() => openTakeoverModal(target)}
-                      style={[
-                        shellStyles.button,
-                        { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 },
-                      ]}
-                    >
-                      <Text style={[shellStyles.buttonText, { color: theme.colors.accent }]}>
-                        {isCompact ? "接管" : "预览接管"}
-                      </Text>
-                    </Pressable>
-
-                    {latestSnapshot && (
-                      <Pressable
-                        testID={`pcc-restore-btn-${target.targetId}`}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          void handleRestoreTarget(target, latestSnapshot); // 触发双前像一键还原
-                        }}
-                        style={[
-                          shellStyles.button,
-                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                        ]}
-                      >
-                        <Icon name="RotateCcw" size={13} color={theme.colors.foreground} />
-                        <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>
-                          {isCompact ? "还原" : "一键还原"}
-                        </Text>
-                      </Pressable>
-                    )}
-                  </View>
-                </View>
-              </View>
-            );
-          })}
-        </View>
-      </View>
-
-      {/* 6. 底部折叠式「安全与运行诊断」详情 */}
-      <Pressable
-        testID="pcc-diagnostics-toggle"
-        accessibilityRole="button"
-        accessibilityState={{ expanded: diagnosticsExpanded }}
-        onPress={() => setDiagnosticsExpanded((prev) => !prev)}
-        style={[
-          shellStyles.diagnosticsToggle,
-          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-        ]}
-      >
-        <View style={shellStyles.titleGroup}>
-          <Icon
-            name={diagnosticsExpanded ? "ChevronDown" : "ChevronRight"}
-            size={15}
-            color={theme.colors.foregroundMuted}
-          />
-          <Text style={[shellStyles.subtitleText, { color: theme.colors.foreground, fontWeight: "600" }]}>
-            安全与运行诊断
-          </Text>
-          <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
-            · 凭据仅存本地 Vault (Token #{runtimeStatus.gatewayTokenEpoch}) · 回环 {runtimeStatus.bindHost}:
-            {runtimeStatus.activePort ?? runtimeStatus.configuredPort}
-          </Text>
-        </View>
-        <Text style={[shellStyles.buttonText, { color: theme.colors.accent }]}>
-          {diagnosticsExpanded ? "收起" : "展开详情"}
-        </Text>
-      </Pressable>
-
-      {diagnosticsExpanded && (
-        <View
-          testID="pcc-diagnostics-panel"
-          style={[
-            shellStyles.diagnosticsPanel,
-            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-          ]}
-        >
-          <View style={shellStyles.metaRow}>
-            <View style={[shellStyles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}>
-              <Text style={[shellStyles.badgeText, { color: theme.colors.foregroundMuted }]}>
-                Gateway Token #{runtimeStatus.gatewayTokenEpoch} ({runtimeStatus.gatewayTokenMasked})
-              </Text>
-            </View>
-            <View style={[shellStyles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}>
-              <Text style={[shellStyles.badgeText, { color: theme.colors.foregroundMuted }]}>
-                配置版本 v{runtimeStatus.configVersion}
-              </Text>
-            </View>
-          </View>
-          <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
-            所有导入来源均按只读方式扫描且绝不修改源工具配置；API Key 与敏感环境变量隔离保存在 0600 SecretsVault，新导入 MCP 默认保持禁用态。
-          </Text>
-        </View>
+      {/* 4. 当前激活 Tab 面板主体（工具接管页独立渲染，彻底移除页面底部常驻矩阵与折叠诊断栏） */}
+      {activeTab === "takeover" ? (
+        <TakeoverTab
+          theme={theme}
+          runtimeStatus={runtimeStatus}
+          onRefreshRuntime={() => {
+            void refreshAll();
+          }}
+          registerRefresh={registerActiveTabRefresh}
+          targets={targets}
+          snapshots={snapshots}
+          restoreBanner={restoreBanner}
+          onPreviewTakeover={openTakeoverModal}
+          onRestoreTarget={(target, snap) => handleRestoreBySnapshot(target.displayName, snap)}
+        />
+      ) : (
+        <ActiveTabComponent
+          theme={theme}
+          runtimeStatus={runtimeStatus}
+          onRefreshRuntime={() => {
+            void refreshAll();
+          }}
+          registerRefresh={registerActiveTabRefresh}
+        />
       )}
 
-      {/* 7. 跨工具快速导入弹窗 */}
+      {/* 5. 按需打开的「安全与运行诊断」抽屉弹窗 */}
+      <DiagnosticsDrawerModal
+        open={diagnosticsOpen}
+        theme={theme}
+        runtimeStatus={runtimeStatus}
+        targets={targets}
+        snapshots={snapshots}
+        busyAction={diagBusyAction}
+        onRestartRuntime={handleRetryStart}
+        onRotateToken={handleRotateToken}
+        onRestoreSnapshot={(snap) => {
+          const matchedTarget = targets.find((item) => item.targetId === snap.targetId);
+          return handleRestoreBySnapshot(matchedTarget?.displayName ?? snap.targetId, snap);
+        }}
+        onClose={() => setDiagnosticsOpen(false)}
+      />
+
+      {/* 6. 跨工具快速导入弹窗 */}
       <QuickImportModal
         open={quickImportOpen}
         theme={theme}
@@ -654,23 +645,26 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         onClose={() => setQuickImportOpen(false)}
       />
 
-      {/* 8. 接管预览与二次确认弹窗 */}
+      {/* 7. 升级版接管预览与二次确认弹窗 */}
       <TakeoverModal
         open={modalTarget !== null}
         theme={theme}
         target={modalTarget}
-        selectedDimensions={selectedDimensions}
-        preview={previewResult}
-        loading={modalLoading}
-        errorMessage={modalError}
+        selectedDimensions={modalState.selectedDimensions}
+        preview={modalState.preview}
+        loading={modalState.previewLoading || modalState.submitting}
+        staleDetected={modalState.staleDetected}
+        errorMessage={modalState.errorMessage}
         onToggleDimension={handleToggleDimension}
+        onRetryPreview={handleRetryPreview}
         onConfirm={() => {
-          void handleConfirmTakeover(); // 执行显式确认接管
+          void handleConfirmTakeover();
         }}
         onClose={() => {
-          setModalTarget(null); // 取消并关闭弹窗
-          setPreviewResult(null); // 清理预览数据
-          setModalError(null); // 清理弹窗错误
+          const closed = takeoverModalReducer(modalStateRef.current, { type: "CLOSE" });
+          modalStateRef.current = closed;
+          setModalState(closed);
+          setModalTarget(null);
         }}
       />
     </ScrollView>
