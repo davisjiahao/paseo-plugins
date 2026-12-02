@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态、引用与生命周期钩子
-import { Pressable, StyleSheet, Text, TextInput, View } from "react-native"; // 引入纯 React Native 交互与输入组件（严禁 DOM 标签）
+import { Pressable, StyleSheet, Text, TextInput, useWindowDimensions, View } from "react-native"; // 引入纯 React Native 交互、输入与视口尺寸钩子（严禁 DOM 标签）
 import { useRpc, useSubscription } from "@getpaseo/plugin/client"; // 引入 Paseo 客户端 RPC 与事件订阅钩子
 import { Icon, useToast } from "@getpaseo/plugin/client/ui"; // 引入 Paseo Lucide 图标与吐司提示
 import { META_TOOL_MAX_UTF8_BYTES, TRANSPARENT_WARN_UTF8_BYTES } from "../../../shared/constants"; // 引入 6144B / 16384B 预算阈值常量
@@ -16,7 +16,27 @@ import {
   mcpUpsertServerRpc,
 } from "../../../shared/rpc"; // 引入全部 MCP RPC（含仅切启停的 set_server_enabled，修复 S01）与事件流契约
 import type { ClientTabProps } from "../../../shared/types"; // 引入 T0 冻结的 Tab 属性契约
+import { ConfirmModal } from "../../shell/ConfirmModal"; // 引入全站可复用破坏性操作二次确认弹窗
+import {
+  PCC_FONT_SIZE,
+  PCC_FONT_WEIGHT,
+  PCC_RADIUS,
+  PCC_SPACING,
+  isCompactViewport,
+  resolveThemeToneColor,
+} from "../../shell/tokens"; // 引入共享设计 Token、紧凑视口断点与统一语义色解析器
 import { MagpieImportModal, type MagpiePreviewStateView } from "./MagpieImportModal"; // 引入 Magpie 只读预览确认弹窗
+import {
+  buildMcpToolMatrixModel,
+  createInitialExpandedMcpPolicies,
+  findAffectedMcpEndpoints,
+  getMcpServerStatusBadge,
+  isMcpPolicyExpanded,
+  mergeMcpDisabledTools,
+  stripToolFromManualText,
+  toggleMcpPolicyExpanded,
+  toggleMcpToolEnabledInDraft,
+} from "./mcp-tab-helpers"; // 引入 MCP 策略折叠、工具勾选矩阵与历史未知工具保留纯逻辑辅助函数
 import {
   createInitialMcpTabState,
   makeMcpPolicyDraftKey,
@@ -26,126 +46,133 @@ import {
   type McpTabStateController,
 } from "./mcp-tab-state"; // 引入带 operationId 守卫、草稿保护、串行保存锁与 effect 生命周期挂载的纯状态控制器（修复 E01 / R2-01）
 
-// 改动原因：实现 M2 MCP Hub 纯 React Native 主 Tab 面板 McpTab；业务背景：提供上游状态监测与行内故障重启、多端点暴露模式与字节预算徽标、工具级细粒度权限策略管理及 Magpie 24 MCP 只读导入闭环（REQ-007..009/AC-009..012/TC-016..020/TC-025）；影响范围：client/tabs/mcp/
+// 改动原因：升级 M2 MCP Hub 面板体验（T05a）：接入 tokens.ts 设计规范与全中文五态徽标、移除重复刷新按钮挂接 registerRefresh、端点策略默认折叠与 toolNames 可视化勾选矩阵（保留历史未知工具并支持手动补充合并及缺失降级）、删除上游接入 ConfirmModal 二次确认；影响范围：client/tabs/mcp/
 
-const styles = StyleSheet.create({ // 纯 React Native 样式表（零 DOM CSS）
+const styles = StyleSheet.create({ // 纯 React Native 样式表（全部圆角/间距/字号/字重引用 tokens.ts，零硬编码静态 hex）
   root: { // Tab 根容器
-    gap: 12, // 卡片纵向间距
+    gap: PCC_SPACING.md, // 卡片纵向间距
   },
   card: { // 通用分区卡片
-    padding: 14, // 内边距
-    borderRadius: 10, // 圆角
+    padding: PCC_SPACING.lg, // 统一卡片内边距
+    borderRadius: PCC_RADIUS.card, // 统一卡片圆角 12
     borderWidth: 1, // 细边框
-    gap: 10, // 卡片内部间距
+    gap: PCC_SPACING.md, // 卡片内部间距
   },
   headerRow: { // 标题与右侧操作行
     flexDirection: "row", // 水平排列
     alignItems: "center", // 垂直居中
     justifyContent: "space-between", // 两端对齐
     flexWrap: "wrap", // 小屏换行
-    gap: 8, // 间距
+    gap: PCC_SPACING.sm, // 间距
   },
   titleGroup: { // 图标与标题组合
     flexDirection: "row", // 水平排列
     alignItems: "center", // 垂直居中
-    gap: 8, // 间距
+    gap: PCC_SPACING.sm, // 间距
+    flexShrink: 1, // 窄屏允许文本折行避免溢出
   },
   sectionTitle: { // 分区标题文字
-    fontSize: 15, // 标题字号
-    fontWeight: "600", // 半粗体
+    fontSize: PCC_FONT_SIZE.section, // 统一区块小标题字号
+    fontWeight: PCC_FONT_WEIGHT.bold, // 统一粗体
   },
   subTitle: { // 副标题与辅助说明
-    fontSize: 12, // 辅助字号
+    fontSize: PCC_FONT_SIZE.body, // 统一正文字号
     lineHeight: 17, // 行高
+  },
+  captionText: { // 辅助说明小号文案
+    fontSize: PCC_FONT_SIZE.caption, // 统一说明字号
+    lineHeight: 15, // 行高
   },
   rowWrap: { // 可换行横向操作组
     flexDirection: "row", // 水平排列
     alignItems: "center", // 垂直居中
     flexWrap: "wrap", // 自动换行
-    gap: 8, // 间距
+    gap: PCC_SPACING.sm, // 间距
   },
   button: { // 通用点击按钮
     flexDirection: "row", // 图标+文字
     alignItems: "center", // 垂直居中
     gap: 5, // 间距
-    paddingHorizontal: 10, // 水平内边距
+    paddingHorizontal: PCC_SPACING.md, // 水平内边距
     paddingVertical: 6, // 垂直内边距
-    borderRadius: 8, // 圆角
+    borderRadius: PCC_RADIUS.control, // 统一控件圆角 8
     borderWidth: 1, // 细边框
   },
   buttonText: { // 按钮标签文字
-    fontSize: 12, // 字号
-    fontWeight: "600", // 半粗体
+    fontSize: PCC_FONT_SIZE.body, // 统一正文字号
+    fontWeight: PCC_FONT_WEIGHT.semibold, // 统一半粗体
   },
   badge: { // 状态或预算徽标
-    paddingHorizontal: 8, // 水平内边距
+    paddingHorizontal: PCC_SPACING.sm, // 水平内边距
     paddingVertical: 3, // 垂直内边距
-    borderRadius: 6, // 圆角
+    borderRadius: PCC_RADIUS.badge, // 统一胶囊全圆角 999
     borderWidth: 1, // 边框
   },
   badgeText: { // 徽标文字
-    fontSize: 11, // 字号
-    fontWeight: "600", // 半粗体
+    fontSize: PCC_FONT_SIZE.caption, // 统一徽标字号
+    fontWeight: PCC_FONT_WEIGHT.semibold, // 统一半粗体
   },
   serverRow: { // 上游列表单项卡片
-    padding: 10, // 内边距
-    borderRadius: 8, // 圆角
+    padding: PCC_SPACING.md, // 统一列表项内边距
+    borderRadius: PCC_RADIUS.item, // 统一列表项圆角 10
     borderWidth: 1, // 细边框
     gap: 6, // 行距
   },
-  policyRow: { // 端点下工具策略编辑行
-    padding: 8, // 内边距
-    borderRadius: 8, // 圆角
+  policyRow: { // 端点下工具策略手风琴卡片
+    padding: PCC_SPACING.md, // 统一列表项内边距
+    borderRadius: PCC_RADIUS.item, // 统一列表项圆角 10
     borderWidth: 1, // 边框
-    gap: 6, // 内部间距
+    gap: PCC_SPACING.sm, // 内部间距
+  },
+  policyExpandTrigger: { // 策略行折叠/展开点击区域
+    flexDirection: "row", // 水平排列折叠箭头与名称摘要
+    alignItems: "center", // 垂直居中
+    flexWrap: "wrap", // 窄屏折行
+    gap: PCC_SPACING.sm, // 内部间距
+    flex: 1, // 占满左侧剩余空间
+  },
+  policyBody: { // 展开后的策略详情区域
+    gap: PCC_SPACING.sm, // 内部间距
+    paddingTop: PCC_SPACING.xs, // 与标题行保持轻微分隔
+  },
+  toolChipGrid: { // 可视化工具勾选芯片矩阵容器
+    flexDirection: "row", // 横向流式布局
+    flexWrap: "wrap", // 自动换行形成芯片矩阵
+    gap: 6, // 芯片间距
+  },
+  toolChip: { // 单个工具勾选芯片
+    flexDirection: "row", // 复选图标 + 工具名
+    alignItems: "center", // 垂直居中
+    gap: 5, // 图标与文字间距
+    paddingHorizontal: PCC_SPACING.sm, // 水平内边距
+    paddingVertical: 5, // 垂直内边距
+    borderRadius: PCC_RADIUS.control, // 统一控件圆角 8
+    borderWidth: 1, // 细边框
+  },
+  toolChipText: { // 工具芯片文案
+    fontSize: PCC_FONT_SIZE.caption, // 紧凑可读字号
+    fontWeight: PCC_FONT_WEIGHT.semibold, // 半粗体
   },
   input: { // 纯 RN 单行文本输入框
-    paddingHorizontal: 10, // 水平内边距
+    paddingHorizontal: PCC_SPACING.md, // 水平内边距
     paddingVertical: 6, // 垂直内边距
-    borderRadius: 6, // 圆角
+    borderRadius: PCC_RADIUS.control, // 统一控件圆角 8
     borderWidth: 1, // 边框
-    fontSize: 12, // 字号
-    minWidth: 160, // 最小宽度
+    fontSize: PCC_FONT_SIZE.body, // 统一正文字号
+    minWidth: 160, // 默认最小宽度
     flexGrow: 1, // 弹性撑开
   },
   banner: { // 预算超限或错误提示横幅
-    padding: 10, // 内边距
-    borderRadius: 8, // 圆角
+    padding: PCC_SPACING.md, // 统一内边距
+    borderRadius: PCC_RADIUS.item, // 统一列表项圆角 10
     borderWidth: 1, // 细边框
-    gap: 6, // 内部行距
+    gap: PCC_SPACING.sm, // 内部行距
   },
 });
 
-function runtimeStatusColor(status: McpServerItemView["status"], theme: ClientTabProps["theme"]): string { // 将上游运行态映射为主题语义色
-  switch (status) {
-    case "ready": // 健康就绪态
-      return theme.colors.statusSuccess;
-    case "degraded": // 降级或重连中
-    case "connecting": // 建连中
-      return theme.colors.statusWarning;
-    case "offline": // 故障离线态
-      return theme.colors.statusDanger;
-    default: // 全局禁用态
-      return theme.colors.foregroundMuted;
-  }
-}
-
-function runtimeStatusText(status: McpServerItemView["status"]): string { // 将运行态转换为可读展示标签
-  switch (status) {
-    case "ready": // 就绪
-      return "healthy";
-    case "connecting": // 连接中
-      return "connecting";
-    case "degraded": // 降级
-      return "degraded";
-    case "offline": // 离线
-      return "offline";
-    default: // 停用
-      return "disabled";
-  }
-}
-
 export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh }: ClientTabProps) { // 渲染 MCP Hub 主控面板（接入统一刷新注册回调）
+  const { width: windowWidth } = useWindowDimensions(); // 监听宿主窗口宽度以响应紧凑视图断点
+  const isCompact = isCompactViewport(undefined, windowWidth); // 统一复用 tokens.ts 窄视口判定
   const toast = useToast(); // 宿主吐司提示工具
   const fetchMcpList = useRpc(mcpListRpc); // 查询上游与端点列表 RPC
   const upsertServer = useRpc(mcpUpsertServerRpc); // 新增或更新上游 RPC
@@ -169,6 +196,12 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
   const [tabState, setTabState] = useState<McpTabState>(() => createInitialMcpTabState()); // 初始空视图状态，由每次 effect setup 挂载的新控制器驱动（修复 R2-01）
   const { servers, endpoints, selectedAgentId, loading, savingPolicy, disabledInputs } = tabState; // 解构列表、端点、加载态与草稿状态
   const [restartingId, setRestartingId] = useState<string | null>(null); // 正在重启的上游 ID
+  const [expandedPolicies, setExpandedPolicies] = useState<ReadonlySet<string>>(() => createInitialExpandedMcpPolicies()); // 端点策略默认全部折叠，仅记录主动展开项
+  const [toolSearchByPolicy, setToolSearchByPolicy] = useState<Record<string, string>>({}); // 每行策略的工具矩阵关键词过滤词
+  const [manualToolInputs, setManualToolInputs] = useState<Record<string, string>>({}); // 有工具缓存时保留「手动补充禁用工具」原始输入串
+  const [pendingDeleteServer, setPendingDeleteServer] = useState<McpServerItemView | null>(null); // 待 ConfirmModal 二次确认删除的上游目标
+  const [deletingServer, setDeletingServer] = useState(false); // 删除确认提交中加载态
+  const [deleteError, setDeleteError] = useState<string | null>(null); // 删除确认弹窗内联错误文本
 
   // 新增上游轻量表单状态
   const [showAddForm, setShowAddForm] = useState(false); // 是否展开新增上游表单
@@ -258,26 +291,32 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
     [loadList, restartServer, toast],
   );
 
-  const handleDeleteServer = useCallback( // 删除指定上游并刷新列表
-    async (serverId: string) => {
-      try {
-        const res = await deleteServer({ serverId }); // 调用 pcc.mcp.delete_server
-        if (unmountedRef.current) return; // 卸载后中止写回
-        if (res.ok) {
-          toast.show(`已删除上游 ${serverId}`, { variant: "success" }); // 成功反馈
-          await loadList(); // 刷新列表
-          onRefreshRuntime(); // 通知外壳刷新配置版本
-        } else {
-          toast.error(`[${res.code}] ${res.message}`); // 错误提示
-        }
-      } catch (err) {
-        if (!unmountedRef.current) {
-          toast.error(err instanceof Error ? err.message : "删除上游失败"); // 异常提示
-        }
+  const handleConfirmDeleteServer = useCallback(async () => { // 仅在 ConfirmModal 确认后真实执行删除（取消严格零 RPC 零副作用）
+    if (!pendingDeleteServer) return; // 保护性空值守卫
+    const targetId = pendingDeleteServer.serverId; // 捕获目标上游 ID
+    setDeletingServer(true); // 锁定确认与取消按钮防重入
+    setDeleteError(null); // 清空历史错误
+    try {
+      const res = await deleteServer({ serverId: targetId }); // 调用 pcc.mcp.delete_server
+      if (unmountedRef.current) return; // 卸载后中止写回
+      if (res.ok) {
+        setPendingDeleteServer(null); // 删除成功关闭二次确认弹窗
+        toast.show(`已删除上游 ${targetId}`, { variant: "success" }); // 成功反馈
+        await loadList(); // 刷新列表
+        onRefreshRuntime(); // 通知外壳刷新配置版本
+      } else {
+        setDeleteError(`[${res.code}] ${res.message}`); // 在弹窗内联展示失败原因并保留重试能力
       }
-    },
-    [deleteServer, loadList, onRefreshRuntime, toast],
-  );
+    } catch (err) {
+      if (!unmountedRef.current) {
+        setDeleteError(err instanceof Error ? err.message : "删除上游失败"); // 异常内联展示
+      }
+    } finally {
+      if (!unmountedRef.current) {
+        setDeletingServer(false); // 解除按钮锁定
+      }
+    }
+  }, [deleteServer, loadList, onRefreshRuntime, pendingDeleteServer, toast]);
 
   const handleToggleGlobalEnabled = useCallback( // 切换单上游全局启停开关（调用专用 set_server_enabled，完整保留 args/cwd/env/headers 与 Vault 引用，修复 S01）
     async (server: McpServerItemView) => {
@@ -375,6 +414,13 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
         });
         if (!res || unmountedRef.current) return; // 已卸载时跳过提示
         if (res.ok) {
+          const draftKey = makeMcpPolicyDraftKey(agentId, serverId); // 定位本次保存的策略草稿键
+          setManualToolInputs((prev) => { // 清理手动补充输入覆盖态，使后续展示与服务端规整结果保持一致
+            if (!Object.prototype.hasOwnProperty.call(prev, draftKey)) return prev;
+            const next = { ...prev };
+            delete next[draftKey];
+            return next;
+          });
           toast.show(`已更新 ${agentId}/${serverId} 策略（${res.utf8Bytes} B）`, { variant: "success" }); // 成功提示
         } else {
           toast.error(`[${res.code}] ${res.message}`); // 错误提示
@@ -492,7 +538,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
             <View>
               <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>MCP Hub &amp; Magpie 只读导入</Text>
               <Text style={[styles.subTitle, { color: theme.colors.foregroundMuted }]}>
-                本地回环端点：{runtimeStatus.ready ? `http://${runtimeStatus.bindHost}:${runtimeStatus.activePort}/mcp/:agent` : "数据面未就绪"} · 已纳管上游 {servers.length} 个
+                本地回环端点：{runtimeStatus.ready ? `http://${runtimeStatus.bindHost}:${runtimeStatus.activePort}/mcp/:agent` : "数据面未就绪"} · 已纳管上游 {servers.length} 个{loading ? " · 正在同步..." : ""}
               </Text>
             </View>
           </View>
@@ -510,7 +556,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
               <Text style={[styles.buttonText, { color: theme.colors.accent }]}>导入 Magpie MCP</Text>
             </Pressable>
 
-            <Pressable // 展开或收起新增上游表单
+            <Pressable // 展开或收起新增上游表单（已移除内部重复刷新按钮，统一由顶栏 registerRefresh 驱动）
               testID="pcc-mcp-add-server-btn" // 新增上游按钮测试标识
               accessibilityRole="button" // 按钮语义
               onPress={() => setShowAddForm((prev) => !prev)} // 切换表单显隐
@@ -518,18 +564,6 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
             >
               <Icon name="Plus" size={14} color={theme.colors.foreground} />
               <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>{showAddForm ? "收起表单" : "新增上游"}</Text>
-            </Pressable>
-
-            <Pressable // 手动刷新列表
-              testID="pcc-mcp-refresh-btn" // 刷新按钮标识
-              accessibilityRole="button" // 按钮语义
-              onPress={() => {
-                void loadList(); // 拉取最新状态
-              }}
-              style={[styles.button, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}
-            >
-              <Icon name="RefreshCw" size={13} color={theme.colors.foreground} />
-              <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>{loading ? "刷新中..." : "刷新"}</Text>
             </Pressable>
           </View>
         </View>
@@ -723,14 +757,25 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
           </View>
         )}
 
-        {activeEndpoint && activeEndpoint.serverPolicies.length > 0 && ( // 当前端点下的上游分配与工具级细粒度开关
-          <View style={{ gap: 6 }}>
+        {activeEndpoint && activeEndpoint.serverPolicies.length > 0 && ( // 当前端点下的上游分配与工具级细粒度开关（默认折叠）
+          <View style={{ gap: PCC_SPACING.sm }}>
             <Text style={[styles.subTitle, { color: theme.colors.foregroundMuted }]}>
-              端点 /{activeEndpoint.agentId} 授权策略（修改即时生效并推送 notifications/tools/list_changed）：
+              端点 /{activeEndpoint.agentId} 授权策略（点击单行展开工具勾选矩阵，修改即时生效并推送 notifications/tools/list_changed）：
             </Text>
-            {activeEndpoint.serverPolicies.map((pol) => { // 逐上游渲染分配开关与禁用工具列表
+            {activeEndpoint.serverPolicies.map((pol) => { // 逐上游渲染默认折叠的策略卡片
               const draftKey = makeMcpPolicyDraftKey(activeEndpoint.agentId, pol.serverId); // 输入草稿键
-              const draftVal = disabledInputs[draftKey] ?? pol.disabledTools.join(", "); // 当前禁用工具串
+              const draftVal = disabledInputs[draftKey] ?? pol.disabledTools.join(", "); // 当前禁用工具串（兼顾并发草稿保护）
+              const serverForPolicy = servers.find((item) => item.serverId === pol.serverId); // 查找对应上游元信息与缓存 toolNames
+              const toolSearch = toolSearchByPolicy[draftKey] ?? ""; // 读取当前策略行工具搜索词
+              const matrix = buildMcpToolMatrixModel({ // 构造工具芯片矩阵与未知历史工具保留模型
+                toolNames: serverForPolicy?.toolNames,
+                disabledRawText: draftVal,
+                searchQuery: toolSearch,
+              });
+              const isExpanded = isMcpPolicyExpanded(expandedPolicies, activeEndpoint.agentId, pol.serverId); // 判断当前策略行是否展开
+              const isDirty = tabState.dirtyDraftKeys.includes(draftKey); // 判断是否存在未保存草稿改动
+              const manualVal = manualToolInputs[draftKey] ?? matrix.preservedUnknownTools.join(", "); // 矩阵模式下的手动补充输入值
+
               return (
                 <View
                   key={draftKey} // 策略行键
@@ -738,7 +783,44 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
                   style={[styles.policyRow, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
                 >
                   <View style={styles.headerRow}>
-                    <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>{pol.serverId}</Text>
+                    <Pressable // 单行折叠/展开触发器（默认折叠）
+                      testID={`pcc-mcp-policy-expand-${activeEndpoint.agentId}-${pol.serverId}`} // 折叠切换按钮标识
+                      accessibilityRole="button" // 按钮语义
+                      accessibilityState={{ expanded: isExpanded }} // 无障碍展开态
+                      onPress={() => {
+                        setExpandedPolicies((prev) => toggleMcpPolicyExpanded(prev, activeEndpoint.agentId, pol.serverId)); // 切换单行展开或折叠
+                      }}
+                      style={styles.policyExpandTrigger}
+                    >
+                      <Icon
+                        name={isExpanded ? "ChevronDown" : "ChevronRight"}
+                        size={14}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>
+                        {serverForPolicy ? `${serverForPolicy.name} (${pol.serverId})` : pol.serverId}
+                      </Text>
+                      <View style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
+                        <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
+                          {matrix.hasCachedTools
+                            ? `启用 ${matrix.enabledKnownTools.length}/${matrix.allKnownTools.length}`
+                            : `已禁用 ${matrix.totalDisabledCount} 项`}
+                        </Text>
+                      </View>
+                      {matrix.preservedUnknownTools.length > 0 && (
+                        <View style={[styles.badge, { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface1 }]}>
+                          <Text style={[styles.badgeText, { color: theme.colors.statusWarning }]}>
+                            含 {matrix.preservedUnknownTools.length} 项历史/手动禁用
+                          </Text>
+                        </View>
+                      )}
+                      {isDirty && (
+                        <View style={[styles.badge, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}>
+                          <Text style={[styles.badgeText, { color: theme.colors.accent }]}>待保存</Text>
+                        </View>
+                      )}
+                    </Pressable>
+
                     <Pressable // 切换该上游在当前端点的分配启停
                       testID={`pcc-mcp-policy-toggle-${activeEndpoint.agentId}-${pol.serverId}`} // 分配开关标识
                       accessibilityRole="switch" // 开关语义
@@ -761,27 +843,186 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
                     </Pressable>
                   </View>
 
-                  <View style={styles.rowWrap}>
-                    <TextInput // 细粒度禁用工具名输入框（逗号分隔）
-                      testID={`pcc-mcp-disabled-tools-input-${activeEndpoint.agentId}-${pol.serverId}`} // 输入框标识
-                      value={draftVal} // 绑定草稿值
-                      onChangeText={(text) => controllerRef.current?.editDisabledToolsDraft(activeEndpoint.agentId, pol.serverId, text)} // 标记编辑态草稿防后台刷新覆盖（修复 E01）
-                      placeholder="禁用工具名（逗号分隔，如 echo, danger_op）" // 占位文案
-                      placeholderTextColor={theme.colors.foregroundMuted} // 占位色
-                      style={[styles.input, { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 }]}
-                    />
-                    <Pressable // 保存细粒度禁用策略按钮
-                      testID={`pcc-mcp-policy-save-${activeEndpoint.agentId}-${pol.serverId}`} // 保存策略按钮标识
-                      accessibilityRole="button" // 按钮语义
-                      disabled={savingPolicy} // 串行保存中锁定
-                      onPress={() => {
-                        void handleSaveToolPolicy(activeEndpoint.agentId, pol.serverId, pol.enabled, draftVal); // 提交 pcc.mcp.set_tool_policy
-                      }}
-                      style={[styles.button, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}
+                  {isExpanded && ( // 仅当点击展开后渲染工具勾选矩阵或降级手动输入
+                    <View
+                      testID={`pcc-mcp-policy-body-${activeEndpoint.agentId}-${pol.serverId}`} // 策略展开区标识
+                      style={styles.policyBody}
                     >
-                      <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>{savingPolicy ? "保存中..." : "应用工具策略"}</Text>
-                    </Pressable>
-                  </View>
+                      {matrix.hasCachedTools ? (
+                        <>
+                          <TextInput // 工具芯片矩阵搜索框
+                            testID={`pcc-mcp-tool-search-${activeEndpoint.agentId}-${pol.serverId}`} // 搜索框标识
+                            value={toolSearch} // 绑定搜索词
+                            onChangeText={(text) => setToolSearchByPolicy((prev) => ({ ...prev, [draftKey]: text }))} // 更新行内搜索过滤
+                            placeholder={`搜索 ${matrix.allKnownTools.length} 个缓存工具名...`} // 占位提示
+                            placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                            style={[
+                              styles.input,
+                              {
+                                minWidth: isCompact ? "100%" : 180,
+                                borderColor: theme.colors.border,
+                                color: theme.colors.foreground,
+                                backgroundColor: theme.colors.surface1,
+                              },
+                            ]}
+                          />
+
+                          <View
+                            testID={`pcc-mcp-tool-matrix-${activeEndpoint.agentId}-${pol.serverId}`} // 可视化勾选矩阵标识
+                            style={styles.toolChipGrid}
+                          >
+                            {matrix.filteredKnownTools.map((toolName) => { // 逐工具渲染勾选芯片（勾选=启用，取消=禁用）
+                              const toolEnabled = !matrix.disabledSet.has(toolName); // 判断是否处于启用状态
+                              return (
+                                <Pressable
+                                  key={toolName} // 工具唯一键
+                                  testID={`pcc-mcp-tool-chip-${activeEndpoint.agentId}-${pol.serverId}-${toolName}`} // 芯片标识
+                                  accessibilityRole="checkbox" // 复选语义
+                                  accessibilityState={{ checked: toolEnabled }} // 勾选态反映启用/禁用
+                                  onPress={() => {
+                                    const nextDraft = toggleMcpToolEnabledInDraft({ // 切换单工具并完整保留其他已知与未知历史工具
+                                      knownToolNames: matrix.allKnownTools,
+                                      currentDisabledRawText: draftVal,
+                                      toolName,
+                                      enabled: !toolEnabled,
+                                    });
+                                    if (!toolEnabled && Object.prototype.hasOwnProperty.call(manualToolInputs, draftKey)) {
+                                      setManualToolInputs((prev) => ({ // 重新启用该工具时同步从手动补充覆盖串中移除同名项
+                                        ...prev,
+                                        [draftKey]: stripToolFromManualText(prev[draftKey] ?? "", toolName),
+                                      }));
+                                    }
+                                    controllerRef.current?.editDisabledToolsDraft(activeEndpoint.agentId, pol.serverId, nextDraft); // 写入控制器脏草稿防刷新覆盖
+                                  }}
+                                  style={[
+                                    styles.toolChip,
+                                    {
+                                      borderColor: toolEnabled ? theme.colors.statusSuccess : theme.colors.statusDanger,
+                                      backgroundColor: toolEnabled ? theme.colors.surface1 : theme.colors.surface2,
+                                    },
+                                  ]}
+                                >
+                                  <Icon
+                                    name={toolEnabled ? "CheckSquare" : "Square"}
+                                    size={13}
+                                    color={toolEnabled ? theme.colors.statusSuccess : theme.colors.statusDanger}
+                                  />
+                                  <Text
+                                    style={[
+                                      styles.toolChipText,
+                                      { color: toolEnabled ? theme.colors.foreground : theme.colors.statusDanger },
+                                    ]}
+                                  >
+                                    {toolName}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                            {matrix.filteredKnownTools.length === 0 && (
+                              <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                                未匹配到包含「{toolSearch}」的缓存工具
+                              </Text>
+                            )}
+                          </View>
+
+                          {matrix.preservedUnknownTools.length > 0 && ( // 显式展示已保存在策略中但不在当前 toolNames 缓存里的历史条目
+                            <Text
+                              testID={`pcc-mcp-preserved-unknown-${activeEndpoint.agentId}-${pol.serverId}`} // 历史条目保留说明标识
+                              style={[styles.captionText, { color: theme.colors.statusWarning }]}
+                            >
+                              已保留历史/未知禁用工具（不在当前工具缓存内）：{matrix.preservedUnknownTools.join(", ")}
+                            </Text>
+                          )}
+
+                          <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                            手动补充禁用工具（逗号分隔，自动与上方勾选合并去重）：
+                          </Text>
+                          <View style={styles.rowWrap}>
+                            <TextInput // 矩阵模式下的手动补充禁用工具输入框
+                              testID={`pcc-mcp-disabled-tools-input-${activeEndpoint.agentId}-${pol.serverId}`} // 统一输入框标识
+                              value={manualVal} // 绑定补充文本值
+                              onChangeText={(text) => {
+                                setManualToolInputs((prev) => ({ ...prev, [draftKey]: text })); // 暂存原始键入避免逗号被过早规整
+                                const merged = mergeMcpDisabledTools({ // 与上方芯片取消勾选工具合并去重
+                                  knownDisabledTools: matrix.disabledKnownTools,
+                                  manualRawText: text,
+                                });
+                                controllerRef.current?.editDisabledToolsDraft(
+                                  activeEndpoint.agentId,
+                                  pol.serverId,
+                                  merged.join(", "),
+                                ); // 同步写入并发状态控制器受保护草稿
+                              }}
+                              placeholder="手动补充禁用工具（逗号分隔，如 legacy_tool, custom_op）" // 占位文案
+                              placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                              style={[
+                                styles.input,
+                                {
+                                  minWidth: isCompact ? "100%" : 180,
+                                  borderColor: theme.colors.border,
+                                  color: theme.colors.foreground,
+                                  backgroundColor: theme.colors.surface1,
+                                },
+                              ]}
+                            />
+                            <Pressable // 保存细粒度禁用策略按钮
+                              testID={`pcc-mcp-policy-save-${activeEndpoint.agentId}-${pol.serverId}`} // 保存策略按钮标识
+                              accessibilityRole="button" // 按钮语义
+                              disabled={savingPolicy} // 串行保存中锁定
+                              onPress={() => {
+                                void handleSaveToolPolicy(activeEndpoint.agentId, pol.serverId, pol.enabled, draftVal); // 提交合并去重后的禁用工具策略
+                              }}
+                              style={[styles.button, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}
+                            >
+                              <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>
+                                {savingPolicy ? "保存中..." : "应用工具策略"}
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </>
+                      ) : ( // 当服务端未返回 toolNames 或为空时自动降级为手动输入模式
+                        <>
+                          <Text
+                            testID={`pcc-mcp-tool-degraded-${activeEndpoint.agentId}-${pol.serverId}`} // 降级提示标识
+                            style={[styles.captionText, { color: theme.colors.foregroundMuted }]}
+                          >
+                            当前上游暂未命中工具名缓存，已自动降级为手动输入模式。
+                          </Text>
+                          <View style={styles.rowWrap}>
+                            <TextInput // 降级态手动禁用工具输入框（逗号分隔）
+                              testID={`pcc-mcp-disabled-tools-input-${activeEndpoint.agentId}-${pol.serverId}`} // 输入框标识
+                              value={draftVal} // 直接绑定控制器受保护草稿值
+                              onChangeText={(text) => controllerRef.current?.editDisabledToolsDraft(activeEndpoint.agentId, pol.serverId, text)} // 标记编辑态草稿防后台刷新覆盖（修复 E01）
+                              placeholder="禁用工具名（逗号分隔，如 echo, danger_op）" // 占位文案
+                              placeholderTextColor={theme.colors.foregroundMuted} // 占位色
+                              style={[
+                                styles.input,
+                                {
+                                  minWidth: isCompact ? "100%" : 180,
+                                  borderColor: theme.colors.border,
+                                  color: theme.colors.foreground,
+                                  backgroundColor: theme.colors.surface1,
+                                },
+                              ]}
+                            />
+                            <Pressable // 保存细粒度禁用策略按钮
+                              testID={`pcc-mcp-policy-save-${activeEndpoint.agentId}-${pol.serverId}`} // 保存策略按钮标识
+                              accessibilityRole="button" // 按钮语义
+                              disabled={savingPolicy} // 串行保存中锁定
+                              onPress={() => {
+                                void handleSaveToolPolicy(activeEndpoint.agentId, pol.serverId, pol.enabled, draftVal); // 提交 pcc.mcp.set_tool_policy
+                              }}
+                              style={[styles.button, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}
+                            >
+                              <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>
+                                {savingPolicy ? "保存中..." : "应用工具策略"}
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </>
+                      )}
+                    </View>
+                  )}
                 </View>
               );
             })}
@@ -799,8 +1040,9 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
           </Text>
         )}
 
-        {servers.map((server) => { // 逐项展示上游协议、运行态、工具数、Magpie 依赖与行内重启
-          const tone = runtimeStatusColor(server.status, theme); // 计算状态色
+        {servers.map((server) => { // 逐项展示上游协议、全中文五态、工具数、Magpie 依赖与行内重启
+          const statusMeta = getMcpServerStatusBadge(server.status); // 通过 tokens.ts 获取全中文状态标签与语义色
+          const tone = resolveThemeToneColor(theme, statusMeta.tone); // 解析对应主题颜色
           const isFaulty = server.status === "degraded" || server.status === "offline"; // 故障高亮标志
           const isRestarting = restartingId === server.serverId; // 当前行是否正在重启
 
@@ -828,7 +1070,7 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
                     testID={`pcc-mcp-status-${server.serverId}`} // 运行态徽标标识
                     style={[styles.badge, { borderColor: tone, backgroundColor: theme.colors.surface1 }]}
                   >
-                    <Text style={[styles.badgeText, { color: tone }]}>{runtimeStatusText(server.status)}</Text>
+                    <Text style={[styles.badgeText, { color: tone }]}>{statusMeta.label}</Text>
                   </View>
                   <View style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
                     <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
@@ -891,11 +1133,12 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
                     <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>{server.enabled ? "停用" : "启用"}</Text>
                   </Pressable>
 
-                  <Pressable // 删除上游按钮
+                  <Pressable // 删除上游按钮（先弹出 ConfirmModal 二次确认，取消严格零写 RPC）
                     testID={`pcc-mcp-delete-btn-${server.serverId}`} // 删除按钮标识
                     accessibilityRole="button" // 按钮语义
                     onPress={() => {
-                      void handleDeleteServer(server.serverId); // 调用 pcc.mcp.delete_server
+                      setPendingDeleteServer(server); // 打开删除二次确认弹窗
+                      setDeleteError(null); // 清空旧错误
                     }}
                     style={[styles.button, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
                   >
@@ -969,6 +1212,31 @@ export function McpTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh
           setMagpieModalOpen(false); // 关闭弹窗（取消 0 写入）
           setMagpiePreview(null); // 清空预览
           setMagpieError(null); // 清空错误
+        }}
+      />
+
+      {/* 5. 删除 MCP 上游二次确认弹窗（取消零副作用） */}
+      <ConfirmModal
+        open={pendingDeleteServer !== null} // 仅存在待删上游时显示弹窗
+        theme={theme} // 宿主主题
+        title={pendingDeleteServer ? `确认删除 MCP 上游「${pendingDeleteServer.name}」？` : "确认删除"}
+        description={
+          pendingDeleteServer
+            ? `删除 ${pendingDeleteServer.serverId} 后，各端点的对应工具授权策略与进程缓存将被移除且不可撤销。`
+            : ""
+        }
+        affectedItems={pendingDeleteServer ? findAffectedMcpEndpoints(pendingDeleteServer.serverId, endpoints) : undefined}
+        affectedLabel="以下端点当前已分配启用该上游，删除后将同步失效："
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        destructive
+        loading={deletingServer}
+        errorMessage={deleteError}
+        testIDPrefix="pcc-confirm-delete-mcp"
+        onConfirm={handleConfirmDeleteServer}
+        onCancel={() => {
+          setPendingDeleteServer(null); // 关闭确认弹窗，严格零写 RPC
+          setDeleteError(null); // 清空错误文本
         }}
       />
     </View>
