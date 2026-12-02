@@ -1,0 +1,31 @@
+paseo-control-center/server/modules/providers/index.ts
+  s_9c097469911fc8::t_152fc44c312e93 31
+paseo-control-center/shared/provider-presets-data.ts
+  s_bea7002cb68010::t_f7aedc69b83a2c 1-10176
+paseo-control-center/tests/providers/fixtures/preset-catalog-expectations.json
+  s_bea7002cb68010::t_d6b58dc207fc34 1-30053
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021045.43",
+  "base_commit_sha": "c27d4ef31a3f462ef2fd46818253a4611939bccf",
+  "prompts": {},
+  "sessions": {
+    "s_9c097469911fc8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7940ae7f-c172-4e10-81ac-0bf40b4db8e4",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bea7002cb68010": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ce0fde30-1077-44e1-8c28-4b08da0fbce5",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
