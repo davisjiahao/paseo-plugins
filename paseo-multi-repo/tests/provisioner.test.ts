@@ -4345,64 +4345,69 @@ test("CR-Fix R2: 锁内末尾 HEAD 核验、单进程原子引用快照、无上
   } // 结束 R2-P1-1b 矩阵
 
   for (const mutateMode of ["retarget-upstream", "unset-upstream"] as const) { // R2-P1-1c 已有独立 @{u} 在锁前改向或取消必须拦截
-    await t.test(`R2-P1-1c (${mutateMode}): 已有 @{u} 在锁前改向或取消时必须拦截并双向补偿`, async () => { // 验证 upstream 指向变更与取消配置均被拦截
-      const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), `mrs-crfix-r2-1c-${mutateMode}-`)); // 隔离每项子用例
-      try { // 确保沙箱清理
-        const { repoRoot: repoA, commit2 } = await initTwoCommitRepo(path.join(sandbox, "repo-a")); // 目标双提交仓
-        await runGit(repoA, ["remote", "add", "origin", repoA]); // 配置 origin 远端
-        await runGit(repoA, ["update-ref", "refs/remotes/origin/main", commit2]); // 基准指向 commit2
-        await runGit(repoA, ["update-ref", "refs/remotes/origin/up-a", commit2]); // 初始上游 up-a=commit2
-        await runGit(repoA, ["update-ref", "refs/remotes/origin/up-b", commit2]); // 改向目标 up-b=commit2（即使同 SHA 也属上游变更）
-        const repoB = await initRealGitRepo(path.join(sandbox, "repo-b"), "main"); // 兄弟仓
-        const mock = createMockPaseoApi(); // 宿主夹具
-        const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: path.join(sandbox, "workspaces") }); // 受管聚合根
-        const ws = await createMultiRepoWorkspace(mock.api, settings, { title: `R2-1c-${mutateMode}`, slug: `r2-1c-${mutateMode}`, repos: [ // 建区
-          { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: `feat/r2-1c-${mutateMode}` }, // 处于 commit2
-          { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: `feat/r2-1c-${mutateMode}-b` }, // 兄弟仓
-        ] }); // 完成建区
-        const target = ws.meta.repos[0]!; // 锁定目标工作树
-        await runGit(target.worktreePath, ["branch", "--set-upstream-to=origin/up-a"]); // 初始绑定 up-a
-        const lockPath = (await runGit(target.worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "HEAD.lock"])).trim(); // 获取真实 HEAD.lock 路径
-        const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME); // 镜像路径
-        const beforeMirror = await fs.readFile(mirrorPath, "utf8"); // 保存镜像快照
-        const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保存宿主快照
-        let finalSafetyStarted = false; // 标记进入写后复验
-        let postWriteRevListClosed = 0; // 等待 @{u} 与基准两路 rev-list 均完成
-        let removeCalls = 0; // 统计删除次数
-        let mutated = false; // 标记 upstream 已修改
-        configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 在两路写后计数完成后改向或取消 upstream
-          if (args.includes("remove") && args.includes(target.worktreePath)) removeCalls++; // 记录误删
-          const child = spawn(command, args, opts); // 执行真实 Git
-          if (finalSafetyStarted && String(opts.cwd) === target.worktreePath && args.includes("rev-list") && args.includes("--count")) { // 跟踪写后计数完成
-            child.prependOnceListener("close", () => { // 累加完成的 rev-list
-              postWriteRevListClosed++; // 累计完成次数
-              if (postWriteRevListClosed >= 2 && !mutated) { // 两路均拿到 0 计数后修改分支 upstream 配置
+    for (const injectStage of ["after-rev-list", "after-probe-commit"] as const) { // 场景 A（rev-list 结束时）与场景 B（probeGitCommit 完成、rev-list 未结束前）双确定性竞态点
+      await t.test(`R2-P1-1c (${mutateMode} / ${injectStage}): 已有 @{u} 在锁前改向或取消时必须拦截并双向补偿`, async () => { // 验证 upstream 指向变更与取消配置均被拦截且不依赖双路 rev-list 完成顺序
+        const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), `mrs-crfix-r2-1c-${mutateMode}-${injectStage}-`)); // 隔离每项子用例
+        try { // 确保沙箱清理
+          const { repoRoot: repoA, commit2 } = await initTwoCommitRepo(path.join(sandbox, "repo-a")); // 目标双提交仓
+          const treeSha = (await runGit(repoA, ["rev-parse", `${commit2}^{tree}`])).trim(); // 读取 commit2 树对象以构造唯一可辨的上游提交
+          const commit3 = (await runGit(repoA, ["commit-tree", treeSha, "-p", commit2, "-m", "upstream ahead commit3"])).trim(); // 构造超前 commit2 的同谱系提交，确保 @{u} 的 rev-list 参数唯一可辨
+          await runGit(repoA, ["remote", "add", "origin", repoA]); // 配置 origin 远端
+          await runGit(repoA, ["update-ref", "refs/remotes/origin/main", commit2]); // 基准指向 commit2
+          await runGit(repoA, ["update-ref", "refs/remotes/origin/up-a", commit3]); // 初始上游 up-a=commit3（与 origin/main 提交不同但工作树无未推送提交）
+          await runGit(repoA, ["update-ref", "refs/remotes/origin/up-b", commit3]); // 改向目标 up-b=commit3（即使同 SHA 也属上游变更）
+          const repoB = await initRealGitRepo(path.join(sandbox, "repo-b"), "main"); // 兄弟仓
+          const mock = createMockPaseoApi(); // 宿主夹具
+          const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: path.join(sandbox, "workspaces") }); // 受管聚合根
+          const ws = await createMultiRepoWorkspace(mock.api, settings, { title: `R2-1c-${mutateMode}-${injectStage}`, slug: `r2-1c-${mutateMode}-${injectStage}`, repos: [ // 建区
+            { projectId: "p-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: `feat/r2-1c-${mutateMode}-${injectStage}` }, // 处于 commit2
+            { projectId: "p-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: `feat/r2-1c-${mutateMode}-${injectStage}-b` }, // 兄弟仓
+          ] }); // 完成建区
+          const target = ws.meta.repos[0]!; // 锁定目标工作树
+          await runGit(target.worktreePath, ["branch", "--set-upstream-to=origin/up-a"]); // 初始绑定 up-a
+          const lockPath = (await runGit(target.worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "HEAD.lock"])).trim(); // 获取真实 HEAD.lock 路径
+          const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME); // 镜像路径
+          const beforeMirror = await fs.readFile(mirrorPath, "utf8"); // 保存镜像快照
+          const beforeMeta = structuredClone(mock.store.get(ws.workspaceId)!.metadata); // 保存宿主快照
+          let finalSafetyStarted = false; // 标记进入写后复验
+          let removeCalls = 0; // 统计删除次数
+          let mutated = false; // 标记 upstream 已修改
+          const expectedRevListRange = `${commit3}..${commit2}`; // 仅 @{u} 计数使用的提交范围，避免受 origin/main 并发完成顺序影响
+          configureGitExecForTest({ spawnFn: ((command: string, args: readonly string[], opts: SpawnOptions) => { // 确定性在 @{u} 的 probeGitCommit 或 rev-list 节点触发改向或取消
+            if (args.includes("remove") && args.includes(target.worktreePath)) removeCalls++; // 记录误删
+            const child = spawn(command, args, opts); // 执行真实 Git
+            const isTargetRepo = finalSafetyStarted && String(opts.cwd) === target.worktreePath; // 仅拦截写后复验阶段对目标工作树的 Git 调用
+            const shouldInjectOnRevList = injectStage === "after-rev-list" && args.includes("rev-list") && args.includes("--count") && args.includes(expectedRevListRange); // 场景 A：精确匹配 @{u} 对应的 rev-list --count 结束节点
+            const shouldInjectOnProbe = injectStage === "after-probe-commit" && args[0] === "rev-parse" && (args.includes("@{u}^{commit}") || args.includes("refs/remotes/origin/up-a^{commit}")); // 场景 B：精确匹配 up-a 的 probeGitCommit 完成、rev-list 尚未结束前节点
+            if (isTargetRepo && (shouldInjectOnRevList || shouldInjectOnProbe) && !mutated) { // 精确命中目标阶段后确定性注入竞态
+              child.prependOnceListener("close", () => { // 在 Promise 结算前同步改向或取消 upstream
+                if (mutated) return; // 防重入
                 mutated = true; // 标记已发生变更
                 if (mutateMode === "retarget-upstream") { // 改向另一上游分支
                   execFileSync("git", ["-C", target.worktreePath, "branch", "--set-upstream-to=origin/up-b"], { stdio: "ignore" }); // 改向 up-b
                 } else { // 取消 upstream 跟踪
                   execFileSync("git", ["-C", target.worktreePath, "branch", "--unset-upstream"], { stdio: "ignore" }); // 清除跟踪配置
                 } // 结束修改分支
-              } // 结束竞态注入
-            }); // 结束 close 监听
-          } // 结束 rev-list 拦截
-          return child; // 交回真实 Git
-        }) as typeof spawn }); // 适配签名
-        try { // 执行卸载并验证阻断与补偿
-          await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }, { hooks: { beforeWorktreeRemove: () => { finalSafetyStarted = true; } } }), /REPO_NOT_CLEAN/); // 必须阻断
-          assert.equal(mutated, true, "必须真实触发 upstream 改向或取消"); // 防止假绿
-          assert.equal(removeCalls, 0, "严禁执行 worktree remove"); // 确认零删盘
-          assert.equal(existsSync(lockPath), false, "锁文件必须清理"); // 确认锁释放
-          assert.equal((await runGit(target.worktreePath, ["rev-parse", "HEAD"])).trim(), commit2, "工作树 HEAD 必须保留"); // 确认提交完好
-          assert.deepEqual(mock.store.get(ws.workspaceId)!.metadata, beforeMeta, "宿主 Meta 必须回滚"); // 核对远端补偿
-          assert.equal(await fs.readFile(mirrorPath, "utf8"), beforeMirror, "磁盘镜像必须回滚"); // 核对镜像补偿
-        } finally { // 还原执行器
-          configureGitExecForTest(); // 清除注入
-        } // 结束 try/finally
-      } finally { // 清理沙箱
-        await fs.rm(sandbox, { recursive: true, force: true }); // 删除临时目录
-      } // 结束沙箱清理
-    }); // 结束 R2-P1-1c 子用例
+              }); // 结束 close 监听
+            } // 结束竞态注入判断
+            return child; // 交回真实 Git
+          }) as typeof spawn }); // 适配签名
+          try { // 执行卸载并验证阻断与补偿
+            await assert.rejects(detachRepo(mock.api, { workspaceId: ws.workspaceId, repoId: target.id }, { hooks: { beforeWorktreeRemove: () => { finalSafetyStarted = true; } } }), /REPO_NOT_CLEAN/); // 必须阻断
+            assert.equal(mutated, true, "必须真实触发 upstream 改向或取消"); // 防止假绿
+            assert.equal(removeCalls, 0, "严禁执行 worktree remove"); // 确认零删盘
+            assert.equal(existsSync(lockPath), false, "锁文件必须清理"); // 确认锁释放
+            assert.equal((await runGit(target.worktreePath, ["rev-parse", "HEAD"])).trim(), commit2, "工作树 HEAD 必须保留"); // 确认提交完好
+            assert.deepEqual(mock.store.get(ws.workspaceId)!.metadata, beforeMeta, "宿主 Meta 必须回滚"); // 核对远端补偿
+            assert.equal(await fs.readFile(mirrorPath, "utf8"), beforeMirror, "磁盘镜像必须回滚"); // 核对镜像补偿
+          } finally { // 还原执行器
+            configureGitExecForTest(); // 清除注入
+          } // 结束 try/finally
+        } finally { // 清理沙箱
+          await fs.rm(sandbox, { recursive: true, force: true }); // 删除临时目录
+        } // 结束沙箱清理
+      }); // 结束 R2-P1-1c 子用例
+    } // 结束 injectStage 矩阵
   } // 结束 R2-P1-1c 矩阵
 
   await t.test("Unborn HEAD 正常卸载放行，持锁前新增提交必须阻断并双向补偿", async () => { // 验证明确 unborn HEAD 正反两路边界

@@ -2112,7 +2112,7 @@ export function parsePorcelainStatusZ(statusOutput: string): {
 }
 
 const GIT_COMMIT_SHA_REGEX = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/; // 改动原因：校验原子快照中提交 SHA 格式；业务背景：CR-Fix R2 仅接受标准 40 位 SHA-1 与 64 位 SHA-256 小写十六进制；影响范围：parseForEachRefSnapshot
-const GIT_HEX_SHA_INPUT_REGEX = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i; // 改动原因：识别不可变 40/64 位十六进制 SHA 基准输入；业务背景：CR-Fix R2 仅对不可变 SHA 允许 fullRef=null；影响范围：resolveAnchorFullRef 与 resolveWinningBaseFromSnapshot
+const GIT_HEX_SHA_INPUT_REGEX = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i; // 改动原因：识别不可变 40/64 位十六进制 SHA 基准输入；业务背景：CR-Fix R2/R3 仅对不可变 SHA 允许 fullRef=null；影响范围：resolveAnchorTarget 与 resolveWinningBaseFromSnapshot
 
 interface RefAnchor { // 改动原因：扩展安全检查引用锚点结构补齐规范完整引用名；业务背景：CR-Fix R2 供锁内单次 for-each-ref 精确查表核对 @{u} 与基准候选；影响范围：server/provisioner.ts
   readonly ref: string; // 本轮命中的引用表达式（如 @{u}、refs/remotes/origin/main 或短名）
@@ -2120,8 +2120,9 @@ interface RefAnchor { // 改动原因：扩展安全检查引用锚点结构补�
   readonly sha: string; // 探测当时解析出的精确提交 SHA
 } // 结束 RefAnchor 定义
 
-interface RefCommitCount { // 改动原因：绑定单轮引用探测 SHA 与领先计数；业务背景：CR-Fix P1-1 防止 probeGitCommit 与 rev-list 之间引用发生二次漂移；影响范围：countCommitsSinceRef 及调用方
+interface RefCommitCount { // 改动原因：绑定单轮引用探测的冻结 fullRef、提交 SHA 与领先计数；业务背景：CR-Fix R3 先行冻结 fullRef 再探测提交 SHA，消除 @{u}/短名基准竞态窗口；影响范围：countCommitsSinceRef 及调用方
   readonly ref: string; // 命中的引用表达式
+  readonly fullRef: string | null; // 改动原因：在探测 SHA 前先行冻结的规范完整引用名（归档路径或不可变原始 SHA 基准为 null）；业务背景：CR-Fix R3；影响范围：countCommitsSinceRef 与 RefAnchor
   readonly refSha: string; // probeGitCommit 返回的冻结提交 SHA
   readonly count: number; // 相对 refSha 领先的提交数
 } // 结束 RefCommitCount 定义
@@ -2147,7 +2148,7 @@ function getBaseDwimCandidateFullRefs(baseBranch: string): readonly string[] { /
   ]; // 结束 DWIM 候选序
 } // 结束 getBaseDwimCandidateFullRefs
 
-async function resolveSymbolicFullName(worktreePath: string, ref: string): Promise<string | null> { // 改动原因：解析短名或 @{u} 的规范完整引用名；业务背景：CR-Fix R2 供锁内单次快照精确查表并识别不可变原始 SHA；影响范围：resolveAnchorFullRef
+async function resolveSymbolicFullName(worktreePath: string, ref: string): Promise<string | null> { // 改动原因：解析短名或 @{u} 的规范完整引用名；业务背景：CR-Fix R2/R3 供前置冻结 fullRef 与锁内单次快照精确查表；影响范围：resolveAnchorTarget
   const result = await runGitRaw(worktreePath, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", ref]); // 查询引用对应的规范 refs/... 全名
   const stdout = result.stdout.trim(); // 剥离末尾换行
   if (!result.errorMessage && !result.signal && !result.killed && !result.timedOut && !result.stderr.trim()) { // 存在诊断输出或异常终止时严禁当作合法缺失
@@ -2161,25 +2162,30 @@ async function resolveSymbolicFullName(worktreePath: string, ref: string): Promi
   throw new Error(`无法确认引用 ${ref} 的完整引用名 (code=${String(result.code)})`); // 非法输出或探测故障一律 fail-closed 阻断
 } // 结束 resolveSymbolicFullName
 
-async function resolveAnchorFullRef( // 改动原因：补齐命中引用的规范 fullRef 并校验非 SHA 回退；业务背景：CR-Fix R2 保持标准全名零额外 Git 调用且确保短名/@{u} 可精确查表；影响范围：countUnpushedCommits 与 inspectAheadOfBase
+async function resolveAnchorTarget( // 改动原因：在探测提交 SHA 前先行冻结规范 fullRef 与探测目标；业务背景：CR-Fix R3 消除先探测/计数后解析 symbolic-full-name 导致的 @{u} 与短名基准竞态；影响范围：countCommitsSinceRef
   worktreePath: string, // 目标工作树目录
-  ref: string, // 命中的引用表达式
-  baseBranch: string, // 当前服务配置的基准分支
-): Promise<string | null> { // 返回规范 fullRef（仅不可变原始 SHA 基准允许为 null）
-  if (ref === `refs/remotes/origin/${baseBranch}` || ref === `refs/heads/${baseBranch}`) { // 候选 ①/② 本身已是规范完整引用名
-    return ref; // 直接复用，零额外 Git 子进程开销
+  ref: string, // 候选引用表达式
+  anchorBaseBranch: string, // 当前服务配置的基准分支
+): Promise<{ readonly fullRef: string | null; readonly probeTarget: string } | null> { // 返回冻结后的 fullRef 与探测目标，缺失时返回 null
+  if (ref === `refs/remotes/origin/${anchorBaseBranch}` || ref === `refs/heads/${anchorBaseBranch}`) { // 候选 ①/② 本身已是标准完整引用名
+    return { fullRef: ref, probeTarget: ref }; // 直接冻结 fullRef 与探测目标，保持零额外 Git 调用
   } // 结束标准全名直通分支
-  if (ref === "@{u}") { // 命中独立上游 @{u} 时必须取得规范完整引用名
-    const fullRef = await resolveSymbolicFullName(worktreePath, "@{u}"); // 解析 @{u} 对应的真实引用全名
-    if (!fullRef) throw new Error("无法解析上游跟踪分支 @{u} 的完整引用名"); // 缺失或失败即 fail-closed 视为未知
-    return fullRef; // 返回规范 upstream 引用名
-  } // 结束 @{u} 完整引用解析
-  const fullRef = await resolveSymbolicFullName(worktreePath, ref); // 仅当回退命中短名 ${baseBranch} 时解析完整引用名
-  if (!fullRef && !GIT_HEX_SHA_INPUT_REGEX.test(ref)) { // 仅允许 40/64 位不可变十六进制 SHA 的 fullRef 为 null
-    throw new Error(`无法解析基准引用 ${ref} 的完整引用名`); // 非 SHA 表达式无法取得 fullRef 时 fail-closed
-  } // 结束短名 fullRef 校验
-  return fullRef; // 返回规范 fullRef 或不可变 SHA 对应的 null
-} // 结束 resolveAnchorFullRef
+  if (ref === "@{u}") { // 独立上游 @{u} 必须先冻结规范完整引用名，再以冻结 fullRef 探测提交 SHA
+    const fullRef = await resolveSymbolicFullName(worktreePath, "@{u}"); // 最先解析并冻结 @{u} 对应的真实引用全名
+    if (fullRef === null) return null; // 无上游、gone 或 detached 均安静退出 1 返回 null，同时省去无效 probeGitCommit
+    return { fullRef, probeTarget: fullRef }; // 冻结 probeTarget=fullRef，严禁后续再次对 @{u} 二次解析
+  } // 结束 @{u} 前置冻结分支
+  const fullRef = await resolveSymbolicFullName(worktreePath, ref); // 短名基准回退最先解析规范完整引用名
+  if (fullRef !== null) { // 成功取得规范 refs/... 全名
+    return { fullRef, probeTarget: fullRef }; // 以冻结 fullRef 作为后续 probeGitCommit 探测目标
+  } // 结束短名基准完整引用名命中分支
+  if (GIT_HEX_SHA_INPUT_REGEX.test(ref)) { // 仅 40/64 位不可变十六进制 SHA 基准允许 fullRef=null
+    return { fullRef: null, probeTarget: ref }; // 不可变原始 SHA 直接作为探测目标
+  } // 结束不可变原始 SHA 基准分支
+  const missingProbe = await probeGitCommit(worktreePath, ref); // 先探测提交以区分真正缺失与非 SHA 表达式
+  if (missingProbe === null) return null; // 真正缺失时返回 null 交由上层按未知处理
+  throw new Error(`无法解析基准引用 ${ref} 的完整引用名`); // 非 SHA 表达式可解析提交但无规范 fullRef 时 fail-closed 阻断
+} // 结束 resolveAnchorTarget
 
 interface ForEachRefRow { // 改动原因：定义单次原子 for-each-ref 解析后的单条引用状态；业务背景：CR-Fix R2 支撑同快照核对 HEAD、upstream 与基准；影响范围：parseForEachRefSnapshot 与 reverifyLockedWithAtomicSnapshot
   readonly refname: string; // 完整引用名 %(refname)
@@ -2312,27 +2318,38 @@ async function reverifyLockedWithAtomicSnapshot( // 改动原因：在持有 HEA
   } // 结束基准锚点核对
 } // 结束 reverifyLockedWithAtomicSnapshot
 
-async function countCommitsSinceRef(worktreePath: string, ref: string, head: string): Promise<RefCommitCount | null> { // 统一缺失引用、冻结 SHA 计数与有效零计数的区别
-  const refSha = await probeGitCommit(worktreePath, ref); // 先探测并锁定该引用当前的精确提交 SHA
+async function countCommitsSinceRef( // 统一缺失引用、冻结 fullRef/SHA 计数与有效零计数的区别
+  worktreePath: string, // 目标工作树路径
+  ref: string, // 候选引用表达式
+  head: string, // 本轮冻结的工作树 HEAD 提交 SHA
+  anchorBaseBranch?: string, // 改动原因：卸载安全检查传入基准分支先行冻结 fullRef，归档路径不传以保持零额外 Git 调用；业务背景：CR-Fix R3；影响范围：countCommitsSinceRef
+): Promise<RefCommitCount | null> { // 返回绑定冻结 fullRef、冻结 SHA 与领先计数的结果
+  let fullRef: string | null = null; // 归档路径默认不解析 fullRef，保持零额外 Git 调用
+  let probeTarget = ref; // 归档路径直接探测原始引用表达式
+  if (anchorBaseBranch !== undefined) { // 卸载路径先行冻结 fullRef 并使用冻结目标探测提交 SHA
+    const anchorTarget = await resolveAnchorTarget(worktreePath, ref, anchorBaseBranch); // 先行解析并冻结规范 fullRef 与探测目标
+    if (!anchorTarget) return null; // 引用缺失或 @{u} 不可用时交由调用方尝试后备引用
+    fullRef = anchorTarget.fullRef; // 固化本次检查绑定的规范 fullRef（@{u} 或短名基准已不可再漂移）
+    probeTarget = anchorTarget.probeTarget; // 固化后续 probeGitCommit 探测目标（严禁二次解析 @{u}/短名）
+  } // 结束卸载路径前置冻结分支
+  const refSha = await probeGitCommit(worktreePath, probeTarget); // 使用冻结后的 probeTarget 探测并锁定精确提交 SHA
   if (!refSha) return null; // 仅 Git 已确认缺失时寻找后备引用
   const output = await runGit(worktreePath, ["rev-list", "--count", `${refSha}..${head}`]); // 改用冻结 refSha 计数，防止探测与 rev-list 间引用漂移
-  return { ref, refSha, count: parseGitCommitCount(output) }; // 返回引用锚点及严格解析后的非负计数
+  return { ref, fullRef, refSha, count: parseGitCommitCount(output) }; // 返回冻结 fullRef、冻结 SHA 及严格解析后的非负计数
 } // 完成单引用计数
 
 async function countUnpushedCommits( // 读取归档依赖的未推送状态与引用锚点
   baseBranch: string, // 无上游时使用的业务基线
   head: string | null | undefined, // SHA、明确 unborn、未知
-  countSinceRef: CountCommitsSinceRef, // 同一轮没有上游时可复用领先基准的计数
-  resolveFullRef?: (ref: string) => Promise<string | null>, // 改动原因：卸载路径按需解析规范 fullRef；业务背景：CR-Fix R2 供锁内原子快照校验且不增加归档路径 Git 调用；影响范围：countUnpushedCommits
+  countSinceRef: CountCommitsSinceRef, // 同一轮没有上游时可复用领先基准的计数（卸载路径已前置冻结 fullRef）
 ): Promise<{ unpushedCount: number; unpushedUnknown: boolean; warning?: string; anchor: RefAnchor | null }> { // 保留原有风险字段并在内部记录锚点
   if (head === null) return { unpushedCount: 0, unpushedUnknown: false, anchor: null }; // 只有已证实无初始提交才直接返回零
   try { // 任一真实失败都必须阻断删除
     if (head === undefined) throw new Error("无法确认 HEAD 提交"); // 保留 HEAD 故障诊断
     for (const ref of getUnpushedCandidateRefs(baseBranch)) { // 仅在引用确实缺失时按原优先级尝试后备
       const result = await countSinceRef(ref, head); // Git 异常由外层捕获并标记未知
-      if (result !== null) { // 命中可用对比引用并构造完整锚点
-        const fullRef = resolveFullRef ? await resolveFullRef(result.ref) : null; // 卸载检查解析 @{u} 或短名规范 fullRef
-        return { unpushedCount: result.count, unpushedUnknown: false, anchor: { ref: result.ref, fullRef, sha: result.refSha } }; // 精确接受有效零计数并记录命中的引用锚点
+      if (result !== null) { // 命中可用对比引用并直接复用前置冻结的 fullRef 构造锚点
+        return { unpushedCount: result.count, unpushedUnknown: false, anchor: { ref: result.ref, fullRef: result.fullRef, sha: result.refSha } }; // 直接由前置冻结结果构造 RefAnchor，彻底消除后置 resolveFullRef 竞态窗口
       } // 结束命中引用处理
     } // 完成基准候选探测
     throw new Error(`未配置 upstream 且无法解析基准分支 ${baseBranch}`); // 没有可用对照时保留现场
@@ -2367,8 +2384,7 @@ export async function evaluateRepoArchiveSafety(repo: RepoBinding, verifiedHeadS
 async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
   repo: RepoBinding, // 当前受管仓绑定
   readHead: () => Promise<string | null>, // 同一轮卸载的两个检查维度共用 HEAD 读取
-  countSinceRef: CountCommitsSinceRef = (ref, head) => countCommitsSinceRef(repo.worktreePath, ref, head), // 归档单独计算，卸载注入仅本轮共享的计数
-  resolveFullRef?: (ref: string) => Promise<string | null>, // 改动原因：透传卸载路径的完整引用名解析器；业务背景：CR-Fix R2 补齐 @{u} 规范引用名；影响范围：inspectRepoSafety
+  countSinceRef: CountCommitsSinceRef = (ref, head) => countCommitsSinceRef(repo.worktreePath, ref, head), // 归档单独计算（不传 anchorBaseBranch 保持零额外 Git 调用），卸载注入已绑定 baseBranch 的共享计数
 ): Promise<{ item: RepoArchiveCheckItem; unpushedAnchor: RefAnchor | null }> { // 保持归档字段并在内部附带未推送锚点
   if (!(await pathExists(repo.worktreePath))) {
     return { // 改动原因：补齐缺失目录分支及内部锚点的逐行中文说明；业务背景：CR-Fix R2 P2；影响范围：inspectRepoSafety
@@ -2398,7 +2414,7 @@ async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
     runGit(repo.worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).catch(
       () => null,
     ),
-    countUnpushedCommits(repo.baseBranch, head, countSinceRef, resolveFullRef), // 固定安全检查期间的 HEAD 并保留上游优先级与规范引用名
+    countUnpushedCommits(repo.baseBranch, head, countSinceRef), // 固定安全检查期间的 HEAD 与前置冻结的 fullRef，保留上游优先级
     head // 只有已验证提交才需要检查 detached 状态
       ? runGit(repo.worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"])
           .then((s) => s.trim())
@@ -2551,8 +2567,7 @@ interface DetailedRepoDetachSafety { // 改动原因：内部扩展结构携带�
 async function inspectAheadOfBase( // 领先基准可与未推送维度共用同一引用范围并记录命中锚点
   target: RepoBinding, // 改动原因：补齐参数逐行中文说明；业务背景：CR-Fix R2 P2；影响范围：inspectAheadOfBase
   readHead: () => Promise<string | null>, // 共用本轮验证并冻结的 worktree HEAD 读取器
-  countSinceRef: CountCommitsSinceRef, // 共用同轮冻结 SHA 的引用计数函数
-  resolveFullRef: (ref: string) => Promise<string | null>, // 解析命中引用的规范完整引用名（标准全名零额外 Git 调用）
+  countSinceRef: CountCommitsSinceRef, // 共用同轮前置冻结 fullRef 与 SHA 的引用计数函数
 ): Promise<{ count: number | null; warning?: string; anchor: RefAnchor | null }> { // 附带实际命中的基准引用锚点
   if (!(await pathExists(target.worktreePath))) return { count: 0, anchor: null }; // 目录已缺失时保留仅清理 Git 元数据的处理
   try { // 按同一轮安全检查固定的 HEAD 计算领先提交
@@ -2560,9 +2575,8 @@ async function inspectAheadOfBase( // 领先基准可与未推送维度共用同
     if (head === null) return { count: 0, anchor: null }; // 仅明确的 unborn HEAD 可直接视为零
     for (const ref of getAheadOfBaseCandidateRefs(target.baseBranch)) { // 沿用基准优先级，即使已有 upstream 也独立验证
       const result = await countSinceRef(ref, head); // 引用缺失与命令失败仍严格区分
-      if (result !== null) { // 仅有效计数可用于判断领先状态并保留基准锚点
-        const fullRef = await resolveFullRef(result.ref); // 补齐基准锚点的规范完整引用名（非 SHA 回退缺 fullRef 时 fail-closed）
-        return { count: result.count, anchor: { ref: result.ref, fullRef, sha: result.refSha } }; // 返回领先计数与完整基准锚点
+      if (result !== null) { // 仅有效计数可用于判断领先状态并直接复用前置冻结的 fullRef 构造锚点
+        return { count: result.count, anchor: { ref: result.ref, fullRef: result.fullRef, sha: result.refSha } }; // 直接由前置冻结结果构造完整基准锚点
       } // 结束基准命中处理
     } // 完成基准候选探测
     return { count: null, anchor: null }; // 无可信基准时标记未知并拒绝普通卸载
@@ -2575,22 +2589,14 @@ async function evaluateRepoDetachSafetyDetailed(target: RepoBinding, verifiedHea
   let head: Promise<string | null> | undefined; // 即使两个维度并行也只启动一次 HEAD 探测
   const readHead = () => head ??= verifiedHeadSha === undefined ? readWorktreeHead(target.worktreePath) : Promise.resolve(verifiedHeadSha); // 延迟读取 HEAD，缺失目录无需启动 Git
   const counts = new Map<string, Promise<RefCommitCount | null>>(); // 两维度比较同一个 HEAD，仅在本轮合并相同基准的 Git 查询
-  const countSinceRef: CountCommitsSinceRef = (ref, sha) => { // 上游与基准仍分别选定，引用相同时才共享探测
+  const countSinceRef: CountCommitsSinceRef = (ref, sha) => { // 上游与基准仍分别选定，引用相同时才共享探测与前置冻结的 fullRef
     const previous = counts.get(ref); // 两个维度均携带本轮共用的 HEAD
     if (previous) return previous; // 已启动的探测保留其结果及失败状态
-    const pending = countCommitsSinceRef(target.worktreePath, ref, sha); // 对尚未探测的引用启动严格检查
+    const pending = countCommitsSinceRef(target.worktreePath, ref, sha, target.baseBranch); // 传入 target.baseBranch 先行冻结 fullRef 再探测提交 SHA 与计数
     counts.set(ref, pending); // 仅在当前 Meta 写入前或写入后的单轮内复用
-    return pending; // 让两种检查各自解释相同的计数
+    return pending; // 让两种检查各自解释相同的计数与冻结锚点
   }; // 结束单轮基准计数复用
-  const fullRefs = new Map<string, Promise<string | null>>(); // 改动原因：同轮缓存相同引用的规范 fullRef 解析；业务背景：CR-Fix R2 避免短名基准回退时双维度重复调用 symbolic-full-name；影响范围：evaluateRepoDetachSafetyDetailed
-  const resolveFullRef = (ref: string): Promise<string | null> => { // 共享并缓存本轮规范完整引用名解析
-    const previous = fullRefs.get(ref); // 查找同轮已启动的解析
-    if (previous) return previous; // 复用已有 Promise（含异常状态）
-    const pending = resolveAnchorFullRef(target.worktreePath, ref, target.baseBranch); // 解析完整引用名
-    fullRefs.set(ref, pending); // 记录本轮缓存
-    return pending; // 返回完整引用名 Promise
-  }; // 结束同轮完整引用名缓存
-  const [safetyDetail, ahead] = await Promise.all([inspectRepoSafety(target, readHead, countSinceRef, resolveFullRef), inspectAheadOfBase(target, readHead, countSinceRef, resolveFullRef)]); // 并行完成两个必须通过的只读维度并收集完整引用锚点
+  const [safetyDetail, ahead] = await Promise.all([inspectRepoSafety(target, readHead, countSinceRef), inspectAheadOfBase(target, readHead, countSinceRef)]); // 并行完成两个必须通过的只读维度并收集前置冻结的引用锚点
   const safety = safetyDetail.item; // 提取对外兼容的归档安全明细
   const reasons: string[] = []; // 收集两组检查失败原因
   if (safety.warning) reasons.push(safety.warning); // 保留原归档维度告警顺序
