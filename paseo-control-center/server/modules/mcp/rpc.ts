@@ -50,6 +50,8 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
     const servers = cfg.servers.map((server) => {
       const runtime = pool.getRuntimeState(server.serverId, server.enabled); // 读取连接池实时状态
       const tools = cache.getTools(server.serverId, server.configRevision); // 读取当前修订号工具数
+      const cachedEntry = cache.get(server.serverId); // 改动原因：读取缓存条目以区分缓存缺失/修订变化与已缓存空列表；影响范围：server/modules/mcp/rpc.ts
+      const hasMatchingCache = cachedEntry !== undefined && cachedEntry.configRevision === server.configRevision; // 仅当缓存存在且修订号一致时才暴露 toolNames
       const missing = missingCredentials(server); // 动态覆盖持久标记，宿主环境补齐后立即可启用
       return {
         serverId: server.serverId,
@@ -63,6 +65,7 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
         status: runtime.status,
         configRevision: server.configRevision,
         toolCount: tools.length,
+        ...(hasMatchingCache ? { toolNames: tools.map((tool) => tool.name) } : {}), // 改动原因：只映射当前修订号缓存的工具名（零联网扫描、缺失/过期省略）；影响范围：server/modules/mcp/rpc.ts
         dependsOnMagpie: server.dependsOnMagpie || isMagpieUrl(server.url),
         lastError: runtime.lastError ? ctx.redactor.redactString(runtime.lastError) : null,
       };

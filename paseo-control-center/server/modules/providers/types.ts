@@ -43,6 +43,7 @@ export interface StoredRoutingGroup { // 持久化于 config.json providers.grou
   groupId: string; // 路由组唯一 ID
   name: string; // 路由组唯一名称（重名拒绝）
   modelAlias: string; // 对外暴露的统一模型别名
+  disabled?: boolean; // 改动原因：支持路由组停用标志（缺省等价 false）；影响范围：server/modules/providers/
   members: Array<{ accountId: string; upstreamModel: string }>; // 按优先级排列的成员账号与上游模型映射
 }
 
@@ -84,4 +85,14 @@ export interface ProvidersModuleOptions { // 测试与可观测接缝注入选�
     pathname: string;
     monotonicStartMs: number;
   }) => void;
+  probeTimeoutMs?: number; // 改动原因：支持测试覆盖探测超时预算（服务端封顶 10_000ms）；影响范围：server/modules/providers/
+  probeTransport?: (req: { // 改动原因：提供受控测试探测传输接缝（避免单测发公网请求并校验超时封顶）；影响范围：server/modules/providers/
+    account: StoredUpstreamAccount;
+    url: URL;
+    headers: Record<string, string>;
+    body: Record<string, unknown>;
+    timeoutMs: number;
+  }) => Promise<{ ok: boolean; statusCode?: number; message: string }>;
+  onAfterDeleteAccountSecrets?: (accountId: string) => Promise<void>; // 改动原因：提供并发屏障测试钩子（delete_account 清 Vault 后、store.mutate 前）；影响范围：server/modules/providers/
+  onAfterUpsertGroupLock?: (accountIds: string[]) => Promise<void>; // 改动原因：提供并发屏障测试钩子（upsert_group 获账号锁后、store.mutate 前）；影响范围：server/modules/providers/
 }

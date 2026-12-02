@@ -26,18 +26,203 @@ import type { OAuthService, ProvidersStore } from "../oauth/service"; // 引入�
 import {
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_READ_TIMEOUT_MS,
+  type ProvidersConfigSection,
   type ProvidersModuleOptions,
   type ProviderProtocol,
+  type StoredRoutingGroup,
   type StoredUpstreamAccount,
-} from "../types"; // 引入配置与超时常量
+} from "../types"; // 引入配置与超时常量（含 ProvidersConfigSection 与 StoredRoutingGroup）
 import { classifyGatewayError, mergeCooldownUntil } from "./cooldown"; // 引入互斥 5 级错误分类器与冷却合并函数
 
-// 改动原因：实现零全流缓冲四协议 LLM 网关路由器与 Failover 执行引擎；业务背景：满足 NFR-01 <=40ms 附加延迟、互斥 5 级错误分类、冷却合并、OAuth 单飞刷新与客户端中止联动（03 §3.2/§4.5 / TC-010..015）；影响范围：server/modules/providers/router/
+// 改动原因：实现零全流缓冲四协议 LLM 网关路由器与 Failover 执行引擎，并导出共用候选解析纯函数 resolveRoutingGroupPlan；业务背景：满足 NFR-01 <=40ms 附加延迟、原名优先/单层 pcc/ 剥离、disabled 组过滤与 test_group 同源校验（03 §3.2/§4.1/§4.5 / TC-PCCUX-pcc-001..002）；影响范围：server/modules/providers/
 
-interface CandidateRoute { // 单个已解析的候选上游账号与目标模型
+export interface CandidateRoute { // 单个已解析的候选上游账号与目标模型
   account: StoredUpstreamAccount; // 候选账号快照
   upstreamModel: string; // 目标上游模型名
   routeGroupName?: string; // 所属路由组名称（用于日志与错误汇总）
+}
+
+export interface SkippedCandidateReason { // 被跳过的候选成员及原因（供网关汇总与 test_group 返回）
+  accountId: string; // 账号 ID
+  label?: string; // 可选账号展示标签（missing_account 时省略）
+  reason: "missing_account" | "cooldown" | "auth_expired" | "disabled" | "invalid_target" | "api_key_required"; // 标准化跳过原因
+}
+
+export interface RoutingGroupPlanResult { // 共享路由计划解析结果（gateway 与 test_group 共用）
+  foundRoute: boolean; // 是否命中已启用路由组或账号声明模型
+  source?: "group" | "account_model"; // 命中的路由来源
+  group?: StoredRoutingGroup; // 命中的路由组对象（仅 source === "group" 时存在）
+  disabled?: boolean; // 命中路由组是否停用
+  statusReason?: "ready" | "group_disabled" | "empty_group" | "no_available_candidates"; // 路由组就绪状态原因
+  resolvedModel: string; // 最终匹配的模型/别名标识
+  candidates: CandidateRoute[]; // 有序可用候选列表
+  skipped: SkippedCandidateReason[]; // 被跳过的成员/账号列表
+}
+
+function computeAccountEffectiveStateAt( // 按传入时间戳计算账号实时状态（纯函数，0 副作用）
+  acct: StoredUpstreamAccount,
+  nowMs: number,
+): StoredUpstreamAccount["state"] {
+  if (acct.disabled) return "disabled"; // 人工禁用优先
+  if (acct.state === "auth_expired") return "auth_expired"; // 认证失效保持失效态
+  if (acct.cooldownUntil !== null && nowMs < acct.cooldownUntil) { // 仍在冷却期内
+    return "cooldown";
+  }
+  return "active"; // 否则视为活跃可用
+}
+
+function evaluateCandidateItems( // 统一校验候选成员/账号的运行态、凭据与目标地址合法性
+  items: Array<{ accountId: string; account?: StoredUpstreamAccount; upstreamModel: string; routeGroupName?: string }>,
+  nowMs: number,
+  vaultChecker: { get(ref: string): string | undefined },
+): { candidates: CandidateRoute[]; skipped: SkippedCandidateReason[] } {
+  const candidates: CandidateRoute[] = [];
+  const skipped: SkippedCandidateReason[] = [];
+  for (const item of items) {
+    if (!item.account) { // 成员账号已被删除或不存在
+      skipped.push({ accountId: item.accountId, reason: "missing_account" });
+      continue;
+    }
+    const effectiveState = computeAccountEffectiveStateAt(item.account, nowMs); // 基于统一时间戳评估状态
+    const hasCred = accountHasUsableCredential(item.account, vaultChecker); // 校验 Vault 凭据或环回免密约束
+    const validTarget = validateProviderBaseUrl(item.account.baseUrl).ok; // 拒绝历史不合规目标地址
+    if (effectiveState === "active" && hasCred && validTarget) {
+      candidates.push({
+        account: item.account,
+        upstreamModel: item.upstreamModel,
+        ...(item.routeGroupName !== undefined ? { routeGroupName: item.routeGroupName } : {}),
+      });
+    } else {
+      const reason: SkippedCandidateReason["reason"] =
+        effectiveState !== "active" ? effectiveState : !hasCred ? "api_key_required" : "invalid_target"; // 按状态 -> 缺凭据 -> 非法地址归因
+      skipped.push({ accountId: item.account.accountId, label: item.account.label, reason });
+    }
+  }
+  return { candidates, skipped };
+}
+
+export function resolveRoutingGroupPlan( // 改动原因：抽取共享纯函数供 gateway 推理路由与 pcc.providers.test_group 共用；业务背景：保证原名优先、单层 pcc/ 剥离、disabled 跳过与候选跳过原因 100% 同源；影响范围：gateway.ts, rpc.ts
+  section: ProvidersConfigSection,
+  requestedModel: string,
+  nowMs: number,
+  vaultChecker: { get(ref: string): string | undefined },
+  options?: { groupId?: string },
+): RoutingGroupPlanResult {
+  const accountMap = new Map<string, StoredUpstreamAccount>(); // 索引账号表实现 O(1) 查找
+  for (const acct of section.accounts) {
+    accountMap.set(acct.accountId, acct);
+  }
+
+  const evaluateGroup = (group: StoredRoutingGroup, resolvedModel: string): RoutingGroupPlanResult => { // 统一求值单个路由组成员
+    if (group.disabled) { // 已停用路由组在网关与试跑中均不产出候选
+      return {
+        foundRoute: true,
+        source: "group",
+        group,
+        disabled: true,
+        statusReason: "group_disabled",
+        resolvedModel,
+        candidates: [],
+        skipped: [],
+      };
+    }
+    const rawItems = group.members.map((member) => ({
+      accountId: member.accountId,
+      account: accountMap.get(member.accountId),
+      upstreamModel: member.upstreamModel,
+      routeGroupName: group.name,
+    }));
+    const { candidates, skipped } = evaluateCandidateItems(rawItems, nowMs, vaultChecker); // 复用统一候选评估
+    const statusReason: RoutingGroupPlanResult["statusReason"] =
+      group.members.length === 0 ? "empty_group" : candidates.length === 0 ? "no_available_candidates" : "ready";
+    return {
+      foundRoute: true,
+      source: "group",
+      group,
+      disabled: false,
+      statusReason,
+      resolvedModel,
+      candidates,
+      skipped,
+    };
+  };
+
+  if (options?.groupId !== undefined) { // test_group 入口：按 groupId 精确查询指定路由组（含停用组与空组诊断）
+    const targetGroup = section.groups.find((g) => g.groupId === options.groupId);
+    if (!targetGroup) {
+      return { foundRoute: false, resolvedModel: requestedModel, candidates: [], skipped: [] };
+    }
+    return evaluateGroup(targetGroup, targetGroup.modelAlias);
+  }
+
+  const lookupExact = (model: string): RoutingGroupPlanResult | null => { // 精确匹配已启用路由组或账号声明模型（跳过 disabled 组）
+    const enabledGroup = section.groups.find(
+      (g) => !g.disabled && (g.modelAlias === model || g.name === model), // disabled 组既不命中也不阻断同名声明模型
+    );
+    if (enabledGroup) {
+      return evaluateGroup(enabledGroup, model);
+    }
+    const declaredItems = section.accounts
+      .filter((acct) => acct.models.includes(model))
+      .map((acct) => ({
+        accountId: acct.accountId,
+        account: acct,
+        upstreamModel: model,
+      }));
+    if (declaredItems.length > 0) {
+      const { candidates, skipped } = evaluateCandidateItems(declaredItems, nowMs, vaultChecker);
+      return {
+        foundRoute: true,
+        source: "account_model",
+        resolvedModel: model,
+        candidates,
+        skipped,
+      };
+    }
+    return null;
+  };
+
+  const exactHit = lookupExact(requestedModel); // 1. 原名优先精确匹配（含全不可用的声明模型直接返回以便触发 503）
+  if (exactHit) {
+    return exactHit;
+  }
+
+  if (requestedModel.startsWith("pcc/")) { // 2. 原名完全未命中时才剥离单层 pcc/ 前缀重走同一查找
+    const stripped = requestedModel.slice(4);
+    if (stripped.length > 0) {
+      const strippedHit = lookupExact(stripped);
+      if (strippedHit) {
+        return strippedHit;
+      }
+    }
+  }
+
+  return { foundRoute: false, resolvedModel: requestedModel, candidates: [], skipped: [] }; // 3. 均未命中返回 404 MODEL_NOT_ROUTABLE
+}
+
+function collectVisibleModels( // 统一收集对外可见的模型列表（/v1/models 与 /v1beta/models 共用，过滤 disabled 组与无凭据账号）
+  section: ProvidersConfigSection,
+  secrets: { get(ref: string): string | undefined },
+): Array<{ id: string; ownedBy: string; displayName: string }> {
+  const seen = new Set<string>();
+  const result: Array<{ id: string; ownedBy: string; displayName: string }> = [];
+  for (const g of section.groups) {
+    if (g.disabled) continue; // 停用路由组不在任何模型目录中暴露
+    if (!seen.has(g.modelAlias)) {
+      seen.add(g.modelAlias);
+      result.push({ id: g.modelAlias, ownedBy: `group:${g.name}`, displayName: g.name });
+    }
+  }
+  for (const a of section.accounts) {
+    if (a.disabled || !accountHasUsableCredential(a, secrets)) continue; // 禁用或待补凭据账号不暴露模型目录
+    for (const m of a.models) {
+      if (!seen.has(m)) {
+        seen.add(m);
+        result.push({ id: m, ownedBy: a.protocol, displayName: m });
+      }
+    }
+  }
+  return result;
 }
 
 function writeJsonResponse(res: ServerResponse, statusCode: number, payload: unknown): void { // 向客户端输出 JSON 响应
@@ -63,13 +248,17 @@ async function readRequestBodyJson(req: IncomingMessage): Promise<Record<string,
   return parsed as Record<string, unknown>;
 }
 
-function parseGeminiPath(pathname: string): { model: string; stream: boolean } | null { // 解析 /v1beta/models/<model>:generateContent 或 :streamGenerateContent
+function parseGeminiPath(pathname: string): { model: string; stream: boolean } | null { // 解析 /v1beta/models/<model>:generateContent 或 :streamGenerateContent（单次 URL 解码）
   const match = /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/.exec(pathname);
   if (!match || !match[1]) return null;
-  return {
-    model: decodeURIComponent(match[1]),
-    stream: match[2] === "streamGenerateContent",
-  };
+  try {
+    return {
+      model: decodeURIComponent(match[1]), // 单次解码以支持 pcc%2Fgroup%2Fnormal 路由
+      stream: match[2] === "streamGenerateContent",
+    };
+  } catch {
+    return null; // 畸形百分号编码安全返回 null -> 404
+  }
 }
 
 export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Failover 调度器
@@ -113,36 +302,27 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     r.registerPrefix("/v1/models", (req, res) => this.handleModelsList(req, res));
   }
 
-  private async handleModelsList(req: IncomingMessage, res: ServerResponse): Promise<void> { // 处理 GET /v1/models 返回所有路由组别名与启用账号模型
+  private async handleModelsList(req: IncomingMessage, res: ServerResponse): Promise<void> { // 处理 GET /v1/models 返回启用路由组别名与可用账号模型
     if (req.method !== "GET") {
       writeJsonResponse(res, 405, { error: { code: "METHOD_NOT_ALLOWED", message: "Only GET is supported" } });
       return;
     }
     const section = this.store.getHotSection(); // 0 磁盘 I/O
-    const seen = new Set<string>();
-    const data: Array<{ id: string; object: "model"; owned_by: string }> = [];
-    for (const g of section.groups) {
-      if (!seen.has(g.modelAlias)) {
-        seen.add(g.modelAlias);
-        data.push({ id: g.modelAlias, object: "model", owned_by: `group:${g.name}` });
-      }
-    }
-    for (const a of section.accounts) {
-      if (a.disabled || !accountHasUsableCredential(a, this.ctx.secrets)) continue; // 禁用或待补凭据账号不暴露模型目录（QI-02 CONTRACT3）
-      for (const m of a.models) {
-        if (!seen.has(m)) {
-          seen.add(m);
-          data.push({ id: m, object: "model", owned_by: a.protocol });
-        }
-      }
-    }
+    const data = collectVisibleModels(section, this.ctx.secrets).map((entry) => ({ // 复用统一可见模型收集器（过滤 disabled 组）
+      id: entry.id,
+      object: "model" as const,
+      owned_by: entry.ownedBy,
+    }));
     writeJsonResponse(res, 200, { object: "list", data });
   }
 
   private async handleGeminiRoute(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> { // 分发 Gemini GET /v1beta/models 与 POST :generateContent/:streamGenerateContent
     if (req.method === "GET" && pathname === "/v1beta/models") {
-      const section = this.store.getHotSection();
-      const models = section.groups.map((g) => ({ name: `models/${g.modelAlias}`, displayName: g.name }));
+      const section = this.store.getHotSection(); // 0 磁盘 I/O
+      const models = collectVisibleModels(section, this.ctx.secrets).map((entry) => ({ // 同步过滤 disabled 组并暴露可用声明模型
+        name: `models/${entry.id}`,
+        displayName: entry.displayName,
+      }));
       writeJsonResponse(res, 200, { models });
       return;
     }
@@ -154,54 +334,8 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     await this.handleInference("gemini", req, res, pathname, parsed.model, parsed.stream);
   }
 
-  private resolveCandidates(requestedModel: string): { // 按路由组优先、声明模型兜底解析当前可用（跳过禁用/冷却/失效）的有序候选列表
-    foundRoute: boolean;
-    candidates: CandidateRoute[];
-    skippedReasons: Array<{ accountId: string; state: string }>;
-  } {
-    const section = this.store.getHotSection(); // 热路径 0 磁盘 I/O
-    const accountMap = new Map<string, StoredUpstreamAccount>();
-    for (const acct of section.accounts) {
-      accountMap.set(acct.accountId, acct);
-    }
-
-    const rawList: CandidateRoute[] = [];
-    const group = section.groups.find((g) => g.modelAlias === requestedModel || g.name === requestedModel);
-    if (group) {
-      for (const member of group.members) {
-        const acct = accountMap.get(member.accountId);
-        if (acct) {
-          rawList.push({ account: acct, upstreamModel: member.upstreamModel, routeGroupName: group.name });
-        }
-      }
-    } else {
-      for (const acct of section.accounts) {
-        if (acct.models.includes(requestedModel)) {
-          rawList.push({ account: acct, upstreamModel: requestedModel });
-        }
-      }
-    }
-
-    const candidates: CandidateRoute[] = [];
-    const skippedReasons: Array<{ accountId: string; state: string }> = [];
-    for (const item of rawList) {
-      const effectiveState = this.store.computeEffectiveState(item.account); // 按注入 Clock 判定冷却是否已过期
-      const missingApiKey = !accountHasUsableCredential(item.account, this.ctx.secrets); // 缺 API Key 或非环回无凭据账号严禁进入候选路由
-      const validTarget = validateProviderBaseUrl(item.account.baseUrl).ok; // 改动原因：跳过存量不合规目标（含 userinfo/query/fragment/port=0）防数据面转发；影响范围：gateway.ts
-      if (effectiveState === "active" && !missingApiKey && validTarget) {
-        candidates.push(item);
-      } else {
-        skippedReasons.push({
-          accountId: item.account.accountId,
-          state: !validTarget ? "invalid_target" : missingApiKey ? "disabled" : effectiveState,
-        });
-      }
-    }
-    return {
-      foundRoute: group !== undefined || rawList.length > 0,
-      candidates,
-      skippedReasons,
-    };
+  private resolveCandidates(requestedModel: string): RoutingGroupPlanResult { // 委托共享纯函数 resolveRoutingGroupPlan 解析路由计划（0 磁盘 I/O）
+    return resolveRoutingGroupPlan(this.store.getHotSection(), requestedModel, this.ctx.clock.now(), this.ctx.secrets);
   }
 
   private async markAccountAuthExpired(accountId: string, expectedEpoch: number): Promise<void> { // 经 AccountCommitMutex+Epoch 安全迁移账号为 AuthExpired（不复活禁用账号）
@@ -273,15 +407,15 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
       );
       return;
     }
-    if (resolved.candidates.length === 0) { // 空组、全禁用或全冷却/失效：明确返回不可路由汇总且 0 上游请求
-      const summary = resolved.skippedReasons.map((s) => `${s.accountId}:${s.state}`).join(", ");
+    if (resolved.candidates.length === 0) { // 空组、全禁用或全冷却/失效：统一返回 ALL_CANDIDATES_UNAVAILABLE 且 0 上游请求
+      const summary = resolved.skipped.map((s) => `${s.accountId}:${s.reason}`).join(", ");
       writeJsonResponse(
         res,
         503,
         encodeClientHttpError(
           clientProtocol,
           503,
-          "NO_AVAILABLE_ACCOUNT",
+          "ALL_CANDIDATES_UNAVAILABLE", // 改动原因：按 03/04 v1.3 契约统一 503 不可用错误码；影响范围：gateway.ts
           summary ? `路由组内无可用账号 (${summary})` : "路由组内无成员账号",
         ),
       );

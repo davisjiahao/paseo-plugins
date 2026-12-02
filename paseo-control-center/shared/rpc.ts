@@ -331,6 +331,7 @@ export const RoutingGroupViewSchema = z.object({ // 路由组只读视图
   groupId: z.string().min(1),
   name: z.string().min(1),
   modelAlias: z.string().min(1),
+  disabled: z.boolean().optional().default(false), // 改动原因：补充路由组停用状态只读字段并默认 false 兼容历史数据；影响范围：shared/rpc.ts
   members: z.array(z.object({ accountId: z.string().min(1), upstreamModel: z.string().min(1) })),
 });
 
@@ -427,17 +428,61 @@ export const providersTestAccountRpc = defineRpc({ // 探测上游账号连通�
   }),
 });
 
-export const providersUpsertGroupRpc = defineRpc({ // 新增或更新路由组（重名拒绝）
+export const providersUpsertGroupRpc = defineRpc({ // 新增或更新路由组（重名/别名冲突/成员/非空校验）
   name: "pcc.providers.upsert_group",
   input: z.object({
     groupId: z.string().min(1).optional(),
     name: z.string().trim().min(1),
     modelAlias: z.string().trim().min(1),
+    disabled: z.boolean().optional(), // 改动原因：支持新建默认 false 与编辑省略保留原 disabled；影响范围：shared/rpc.ts
     members: z.array(z.object({ accountId: z.string().min(1), upstreamModel: z.string().min(1) })),
   }),
   output: z.discriminatedUnion("ok", [
     z.object({ ok: z.literal(true), group: RoutingGroupViewSchema }),
     z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const providersTestGroupRpc = defineRpc({ // 改动原因：新增路由组试跑 RPC（dry_run 仅解析候选，probe 仅探测首位可用候选且不改账号状态）；影响范围：shared/rpc.ts
+  name: "pcc.providers.test_group",
+  input: z.object({
+    groupId: z.string().min(1),
+    mode: z.enum(["dry_run", "probe"]).default("dry_run"),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true), // 外层 ok 仅表示 RPC 查组与校验执行成功
+      groupId: z.string(),
+      modelAlias: z.string(),
+      disabled: z.boolean(),
+      statusReason: z.enum(["ready", "group_disabled", "empty_group", "no_available_candidates"]),
+      candidates: z.array(
+        z.object({
+          accountId: z.string(),
+          label: z.string(),
+          protocol: ProviderProtocolSchema,
+          upstreamModel: z.string(),
+        }),
+      ),
+      skipped: z.array(
+        z.object({
+          accountId: z.string(),
+          label: z.string().optional(),
+          reason: z.string(),
+        }),
+      ),
+      probe: z
+        .object({
+          attemptedAccountId: z.string(),
+          upstreamModel: z.string(),
+          ok: z.boolean(),
+          latencyMs: z.number().nonnegative(),
+          statusCode: z.number().int().optional(),
+          message: z.string(),
+        })
+        .optional(),
+    }),
+    z.object({ ok: z.literal(false), code: z.enum(["GROUP_NOT_FOUND"]), message: z.string() }),
   ]),
 });
 
@@ -488,6 +533,7 @@ export const McpServerViewSchema = z.object({ // 脱敏后的 MCP 上游视图
   status: z.enum(["ready", "connecting", "degraded", "offline", "disabled"]),
   configRevision: z.number().int().nonnegative(),
   toolCount: z.number().int().nonnegative(),
+  toolNames: z.array(z.string()).optional(), // 改动原因：仅在 configRevision 匹配缓存命中时暴露只读工具名列表，不含 description；影响范围：shared/rpc.ts
   dependsOnMagpie: z.boolean(),
   lastError: z.string().nullable(),
 });
@@ -964,6 +1010,7 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   providersToggleAccount: providersToggleAccountRpc,
   providersTestAccount: providersTestAccountRpc,
   providersUpsertGroup: providersUpsertGroupRpc,
+  providersTestGroup: providersTestGroupRpc, // 改动原因：导出新增路由组试跑 RPC 契约；影响范围：shared/rpc.ts
   providersDeleteGroup: providersDeleteGroupRpc,
   mcpList: mcpListRpc,
   mcpUpsertServer: mcpUpsertServerRpc,

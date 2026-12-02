@@ -16,6 +16,7 @@ import {
   providersDiscoverModelsRpc,
   providersListRpc,
   providersTestAccountRpc,
+  providersTestGroupRpc, // 改动原因：引入新增路由组试跑 RPC 契约；影响范围：providers/rpc.ts
   providersToggleAccountRpc,
   providersUpsertAccountRpc,
   providersUpsertGroupRpc,
@@ -37,15 +38,62 @@ import {
   validateAccountModes,
 } from "./helpers/upstream-request"; // 复用与网关一致的 URL/鉴权/目标绑定规则
 import type { OAuthService, ProvidersStore } from "./oauth/service"; // 引入状态存储与 OAuth 服务
+import { resolveRoutingGroupPlan } from "./router/gateway"; // 改动原因：复用网关共享路由计划解析纯函数；影响范围：providers/rpc.ts
 import type { ProvidersModuleOptions, StoredUpstreamAccount } from "./types"; // 引入持久化账号与模块选项结构
 
-// 改动原因：实现 M1 全部 11 条管理面 RPC（pcc.providers.* 与 pcc.oauth.*）；业务背景：统一经 AccountCommitMutex 串行修改账号、保护凭据仅落 SecretsVault 且连通探测绝不偷偷变更启停态（03 §3.2B/§4.2.2 / TC-013..015）；影响范围：server/modules/providers/
+// 改动原因：实现 M1 全部管理面 RPC（pcc.providers.* 与 pcc.oauth.*）；业务背景：统一经 AccountCommitMutex 串行修改账号、保护凭据仅落 SecretsVault 且连通探测绝不偷偷变更启停态（03 §3.2B/§4.2.2 / TC-013..015）；影响范围：server/modules/providers/
+
+class GroupValidationError extends Error { // 改动原因：在 store.mutate 锁内校验失败时中止原子写入且零落盘；影响范围：providersUpsertGroupRpc
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function resolveProbeTarget( // 改动原因：抽取共享探测前置鉴权与 URL 安全校验，供 test_account 与 test_group 复用；影响范围：providers/rpc.ts
+  acct: StoredUpstreamAccount,
+  ctx: ModuleContext,
+): { ok: true; token: string } | { ok: false; message: string } {
+  const isLoopbackNone = acct.authType === "api_key" && resolveEffectiveCredentialMode(acct) === "loopback-none";
+  let token = "";
+  if (isLoopbackNone) {
+    if (!isLoopbackUrl(acct.baseUrl)) {
+      return { ok: false, message: "无凭据环回模式仅允许环回地址" };
+    }
+  } else {
+    const secret = ctx.secrets.get(acct.secretRef);
+    if (!hasNonBlankSecret(secret)) { // 取值后再验证，防止并发换成空白值时仍转发
+      return { ok: false, message: "凭据库中缺少该账号凭据" };
+    }
+    token = secret;
+  }
+  if (!validateProviderBaseUrl(acct.baseUrl).ok || containsCredentialValue(acct.baseUrl, ctx.redactor, [token])) {
+    return {
+      ok: false,
+      message: "该账号当前目标地址不符合安全规范（含凭据、查询参数、片段或无效端口），请编辑并保存合法地址后重试",
+    };
+  }
+  return { ok: true, token };
+}
+
+async function runWithAccountLocks<T>( // 改动原因：按升序去重 accountId 依次获取 AccountCommitMutex，防止并发死锁与幽灵成员；影响范围：providersUpsertGroupRpc
+  store: ProvidersStore,
+  accountIds: string[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  const runAt = (idx: number): Promise<T> =>
+    idx >= accountIds.length ? fn() : store.mutex.run(accountIds[idx]!, () => runAt(idx + 1));
+  return runAt(0);
+}
 
 function probeUpstreamAccount( // 对目标账号发起单次连通性探测（严格不修改启停/状态）
   account: StoredUpstreamAccount,
   token: string,
   model?: string,
   timeoutMs = 5_000,
+  probeTransport?: ProvidersModuleOptions["probeTransport"], // 改动原因：支持受控测试传输接缝拦截发网；影响范围：providers/rpc.ts
 ): Promise<{ ok: boolean; statusCode?: number; message: string }> {
   if (!validateProviderBaseUrl(account.baseUrl).ok) {
     return Promise.resolve({
@@ -82,6 +130,9 @@ function probeUpstreamAccount( // 对目标账号发起单次连通性探测（�
   }
 
   const url = buildUpstreamUrl(account.baseUrl, encodedPath, resolveEffectivePathMode(account));
+  if (probeTransport) { // 改动原因：测试注入传输接缝时交由受控接缝执行并返回，不向公网发包；影响范围：providers/rpc.ts
+    return probeTransport({ account, url, headers, body: bodyObj, timeoutMs });
+  }
   const payload = Buffer.from(JSON.stringify(bodyObj), "utf8");
   headers["content-length"] = String(payload.byteLength);
   const client = url.protocol === "https:" ? https : http;
@@ -134,6 +185,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         groupId: g.groupId,
         name: g.name,
         modelAlias: g.modelAlias,
+        disabled: Boolean(g.disabled), // 改动原因：显式映射路由组停用状态（旧配置缺省回落 false）；影响范围：providersListRpc
         members: g.members.map((m) => ({ accountId: m.accountId, upstreamModel: m.upstreamModel })),
       })),
     };
@@ -562,6 +614,9 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
           await ctx.secrets.delete(pendingRef);
         }
       }
+      if (options.onAfterDeleteAccountSecrets) { // 改动原因：测试屏障钩子，用于校验并发删号与建组在锁上的线性化；影响范围：providersDeleteAccountRpc
+        await options.onAfterDeleteAccountSecrets(input.accountId);
+      }
       await store.mutate((section) => {
         section.accounts = section.accounts.filter((a) => a.accountId !== input.accountId);
         section.groups = section.groups.map((g) => ({
@@ -607,71 +662,142 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
     if (!acct) {
       return { ok: false, latencyMs: 0, message: `未找到账号: ${input.accountId}` };
     }
-    const isLoopbackNone = acct.authType === "api_key" && resolveEffectiveCredentialMode(acct) === "loopback-none";
-    let token = "";
-    if (isLoopbackNone) {
-      if (!isLoopbackUrl(acct.baseUrl)) {
-        return { ok: false, latencyMs: Math.max(0, ctx.clock.monotonicNow() - startMs), message: "无凭据环回模式仅允许环回地址" };
-      }
-    } else {
-      const secret = ctx.secrets.get(acct.secretRef);
-      if (!hasNonBlankSecret(secret)) { // 取值后再验证，防止并发换成空白值时仍转发
-        return { ok: false, latencyMs: Math.max(0, ctx.clock.monotonicNow() - startMs), message: "凭据库中缺少该账号凭据" };
-      }
-      token = secret;
-    }
-    if (!validateProviderBaseUrl(acct.baseUrl).ok || containsCredentialValue(acct.baseUrl, ctx.redactor, [token])) {
+    const target = resolveProbeTarget(acct, ctx); // 复用共用凭据与 URL 校验
+    if (!target.ok) {
       return {
         ok: false,
         latencyMs: Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs)),
-        message: "该账号当前目标地址不符合安全规范（含凭据、查询参数、片段或无效端口），请编辑并保存合法地址后重试",
-      }; // 改动原因：探测入口在发网前拦截存量不合规目标，禁止拼接旧 query 或发送凭据；影响范围：providersTestAccountRpc
+        message: target.message,
+      };
     }
-    const res = await probeUpstreamAccount(acct, token, input.model);
+    const res = await probeUpstreamAccount(acct, target.token, input.model, 5_000, options.probeTransport);
     return {
       ok: res.ok,
       latencyMs: Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs)),
       ...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}),
-      message: ctx.redactor.redactString(res.message),
+      message: redactCredentialText(ctx.redactor.redactString(res.message), ctx.redactor, target.token ? [target.token] : []),
     };
   });
 
-  server.handle(providersUpsertGroupRpc, async (input) => { // 6. 新增或更新路由组（重名拒绝，且拒绝未补凭据账号加入路由）
-    const groupId = input.groupId ?? `grp_${crypto.randomBytes(5).toString("hex")}`;
-    const current = store.getHotSection();
-    const accountById = new Map(current.accounts.map((a) => [a.accountId, a])); // 索引现有账号以核对凭据就绪状态
-    for (const member of input.members) { // 校验每个成员是否具备可用凭据（QI-02 CONTRACT3）
-      const acct = accountById.get(member.accountId);
-      if (acct && !accountHasUsableCredential(acct, ctx.secrets)) {
-        return {
-          ok: false as const,
-          code: "API_KEY_REQUIRED",
-          message: `账号 ${acct.label} 尚未配置有效 API Key，首次填入前禁止加入路由组`,
-        };
-      }
+  server.handle(providersTestGroupRpc, async (input) => { // 改动原因：新增路由组试跑 RPC（复用共享 resolveRoutingGroupPlan，probe 仅测首位候选且不改账号状态）；影响范围：providers/rpc.ts
+    const section = store.getHotSection(); // 纯内存热读取
+    const plan = resolveRoutingGroupPlan(section, "", ctx.clock.now(), ctx.secrets, { groupId: input.groupId });
+    if (!plan.foundRoute || !plan.group) {
+      return { ok: false as const, code: "GROUP_NOT_FOUND" as const, message: `未找到路由组: ${input.groupId}` };
     }
-    const conflict = current.groups.find((g) => g.name === input.name && g.groupId !== groupId);
-    if (conflict) {
+    const disabled = Boolean(plan.group.disabled);
+    const statusReason = plan.statusReason ?? (disabled ? "group_disabled" : "ready");
+    const candidates = plan.candidates.map((c) => ({
+      accountId: c.account.accountId,
+      label: c.account.label,
+      protocol: c.account.protocol,
+      upstreamModel: c.upstreamModel,
+    }));
+    const baseResult = {
+      ok: true as const,
+      groupId: plan.group.groupId,
+      modelAlias: plan.group.modelAlias,
+      disabled,
+      statusReason,
+      candidates,
+      skipped: plan.skipped,
+    };
+    if (input.mode === "dry_run" || statusReason !== "ready" || plan.candidates.length === 0) {
+      return baseResult; // dry_run 或无可用候选时严格零发网且省略 probe
+    }
+
+    const first = plan.candidates[0]!; // 仅探测首位首选可用候选，绝不串探次选
+    const startMs = ctx.clock.monotonicNow();
+    const target = resolveProbeTarget(first.account, ctx); // 复用同一探测前置校验
+    if (!target.ok) {
       return {
-        ok: false as const,
-        code: "DUPLICATE_ROUTING_GROUP",
-        message: `路由组名称已存在: ${input.name}`,
+        ...baseResult,
+        probe: {
+          attemptedAccountId: first.account.accountId,
+          upstreamModel: first.upstreamModel,
+          ok: false,
+          latencyMs: Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs)),
+          message: ctx.redactor.redactString(target.message),
+        },
       };
     }
-    const saved = {
-      groupId,
-      name: input.name,
-      modelAlias: input.modelAlias,
-      members: input.members.map((m) => ({ accountId: m.accountId, upstreamModel: m.upstreamModel })),
+    const timeoutMs = Math.min(options.probeTimeoutMs ?? 10_000, 10_000); // 单次探测超时严格封顶 10_000ms
+    const res = await probeUpstreamAccount(first.account, target.token, first.upstreamModel, timeoutMs, options.probeTransport);
+    return {
+      ...baseResult,
+      probe: {
+        attemptedAccountId: first.account.accountId,
+        upstreamModel: first.upstreamModel,
+        ok: res.ok,
+        latencyMs: Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs)),
+        ...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}),
+        message: redactCredentialText(ctx.redactor.redactString(res.message), ctx.redactor, target.token ? [target.token] : []), // 脱敏响应消息并覆盖候选自身 token
+      },
     };
-    await store.mutate((section) => {
-      const idx = section.groups.findIndex((g) => g.groupId === groupId);
-      if (idx >= 0) section.groups[idx] = saved;
-      else section.groups.push(saved);
-      return section;
-    });
-    ctx.emitEvent("providers_changed", `group_upserted:${groupId}`);
-    return { ok: true as const, group: saved };
+  });
+
+  server.handle(providersUpsertGroupRpc, async (input) => { // 6. 新增或更新路由组（升序账号锁 + store.mutate 内原子校验，拒绝时零写盘）
+    const groupId = input.groupId ?? `grp_${crypto.randomBytes(5).toString("hex")}`;
+    const lockIds = [...new Set(input.members.map((m) => m.accountId))].sort(); // 升序去重成员 ID 确保与 delete_account/save_account 共享同一互斥边界且无死锁
+    try {
+      const saved = await runWithAccountLocks(store, lockIds, async () => {
+        if (options.onAfterUpsertGroupLock) { // 测试屏障钩子：拿锁后、进 store.mutate 前暂停
+          await options.onAfterUpsertGroupLock(lockIds);
+        }
+        let committed!: {
+          groupId: string;
+          name: string;
+          modelAlias: string;
+          disabled: boolean;
+          members: Array<{ accountId: string; upstreamModel: string }>;
+        };
+        await store.mutate((section) => {
+          const accountById = new Map(section.accounts.map((a) => [a.accountId, a])); // 基于锁内最新快照建立账号索引
+          for (const member of input.members) { // 1) 校验成员存在性
+            if (!accountById.has(member.accountId)) {
+              throw new GroupValidationError("INVALID_MEMBER_ACCOUNT", `未找到成员账号: ${member.accountId}`);
+            }
+          }
+          for (const member of input.members) { // 2) 校验成员凭据就绪态
+            const acct = accountById.get(member.accountId)!;
+            if (!accountHasUsableCredential(acct, ctx.secrets)) {
+              throw new GroupValidationError("API_KEY_REQUIRED", `账号 ${acct.label} 尚未配置有效 API Key，首次填入前禁止加入路由组`);
+            }
+          }
+          const nameConflict = section.groups.find((g) => g.name === input.name && g.groupId !== groupId); // 3) 校验路由组名称唯一性
+          if (nameConflict) {
+            throw new GroupValidationError("DUPLICATE_ROUTING_GROUP", `路由组名称已存在: ${input.name}`);
+          }
+          const aliasConflict = section.groups.find((g) => g.modelAlias === input.modelAlias && g.groupId !== groupId); // 4) 校验 modelAlias 唯一性防双组抢占别名
+          if (aliasConflict) {
+            throw new GroupValidationError("GROUP_ALIAS_CONFLICT", `路由组模型别名已存在: ${input.modelAlias}`);
+          }
+          if (input.members.length === 0) { // 5) 拒绝保存新建或编辑后的空成员路由组
+            throw new GroupValidationError("EMPTY_GROUP_MEMBERS", "路由组至少需要包含一个成员账号");
+          }
+          const idx = section.groups.findIndex((g) => g.groupId === groupId);
+          const resolvedDisabled = input.disabled !== undefined ? input.disabled : (idx >= 0 ? Boolean(section.groups[idx]!.disabled) : false); // 新建默认 false；编辑省略保留原 disabled；显式传入覆盖
+          committed = {
+            groupId,
+            name: input.name,
+            modelAlias: input.modelAlias,
+            disabled: resolvedDisabled,
+            members: input.members.map((m) => ({ accountId: m.accountId, upstreamModel: m.upstreamModel })),
+          };
+          if (idx >= 0) section.groups[idx] = committed;
+          else section.groups.push(committed);
+          return section;
+        });
+        return committed;
+      });
+      ctx.emitEvent("providers_changed", `group_upserted:${groupId}`);
+      return { ok: true as const, group: saved };
+    } catch (err) {
+      if (err instanceof GroupValidationError) {
+        return { ok: false as const, code: err.code, message: err.message }; // 校验失败未触及磁盘且不广播事件
+      }
+      throw err;
+    }
   });
 
   server.handle(providersDeleteGroupRpc, async (input) => { // 7. 删除路由组

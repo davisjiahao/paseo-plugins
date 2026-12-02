@@ -18,6 +18,7 @@ import {
 } from "../../server/modules/providers"; // 引入 M1 生产导出与可控测试接缝
 import { UpstreamStreamDecoder } from "../../server/modules/providers/ir/codecs"; // 引入四协议增量流解码器核验客户端流帧
 import { isIrrevocableSemanticEvent } from "../../server/modules/providers/ir/types"; // 引入首有效语义边界判定函数
+import { resolveRoutingGroupPlan } from "../../server/modules/providers/router/gateway"; // 改动原因：验证网关与 test_group 共用的候选解析纯函数；影响范围：tests/providers/gateway.test.ts
 import { createTestSandbox, type TestSandbox } from "../core/helpers/sandbox"; // 引入 T0 强隔离沙箱底座
 import {
   MockLlmUpstream,
@@ -887,11 +888,16 @@ describe("M1 Providers & LLM Gateway (TC-PCC-pcc-010..015)", () => {
       assert.equal(dupGrp.ok, false);
       assert.equal(dupGrp.code, "DUPLICATE_ROUTING_GROUP");
 
-      // 空路由组明确不可路由且 0 上游请求
-      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_group", {
-        name: "empty-group",
-        modelAlias: "empty-alias",
-        members: [],
+      // 空路由组明确不可路由且 0 上游请求（T01a 起新建空组被拒绝，此处模拟历史删账号遗留空组）
+      await harness.handle.store.mutate((section) => { // 直接预置历史空组以保留 503 不可路由基线覆盖
+        section.groups.push({ // 写入无成员的遗留路由组
+          groupId: "empty-group-legacy", // 固定测试组 ID
+          name: "empty-group", // 保留原测试组名
+          modelAlias: "empty-alias", // 保留原测试别名
+          disabled: false, // 显式启用但无成员
+          members: [], // 模拟历史删除账号后残留的空成员列表
+        }); // 完成预置
+        return section; // 返回更新后的分区
       });
       const emptyRes = await httpJsonPost(harness.port, "/v1/chat/completions", harness.gatewayToken, {
         model: "empty-alias",
@@ -2256,6 +2262,671 @@ describe("PQS-01 · 完整 API 根、Anthropic Bearer、环回无凭据与跨目
     } finally {
       await Promise.all([mockOld.close(), mockNew.close()]);
       await h.cleanup();
+    }
+  });
+});
+
+describe("T01a · 路由组强化与网关 pcc/ 剥离兼容 (TC-PCCUX-pcc-001..002)", () => {
+  const sha256File = async (filePath: string): Promise<string> => { // 计算配置文件摘要验证拒绝分支零写入
+    const buf = await fs.readFile(filePath);
+    return crypto.createHash("sha256").update(buf).digest("hex");
+  };
+
+  it("TC-PCCUX-pcc-001: disabled 三态与重启回读、空组边界、4 类冲突顺序、屏障并发交错与 test_group 试跑", async () => {
+    const h = await createGatewayHarness({ probeTimeoutMs: 60 }); // 启用 60ms 探测超时测试挂起分支
+    const mockA = new MockLlmUpstream("openai_chat");
+    const mockB = new MockLlmUpstream("openai_chat");
+    try {
+      await Promise.all([mockA.start(), mockB.start()]);
+      mockA.setDefaultBehavior({ mode: "fast_text", includeTools: false });
+      mockB.setDefaultBehavior({ mode: "fast_text", includeTools: false });
+      const rpc = (name: string, input: object) => h.sandbox.host.invokeRpc<object, any>(name, input);
+      const sub = h.sandbox.host.subscribe<Record<string, never>, { kind: string; summary: string }>("pcc.events.stream", {});
+      const providersEventCount = () => sub.events.filter((e) => e.kind === "providers_changed").length;
+
+      // 预置正例账号：active、active_2、cooldown、auth_expired、nokey
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_active",
+        label: "Active 1",
+        protocol: "openai_chat",
+        baseUrl: mockA.baseUrl,
+        apiKey: "sk-t01a-active-1",
+        models: ["k3.1-pro"],
+      })).ok, true);
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_active_2",
+        label: "Active 2",
+        protocol: "openai_chat",
+        baseUrl: mockB.baseUrl,
+        apiKey: "sk-t01a-active-2",
+        models: ["k3.1-pro"],
+      })).ok, true);
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_cooldown",
+        label: "Cooldown",
+        protocol: "openai_chat",
+        baseUrl: mockA.baseUrl,
+        apiKey: "sk-t01a-cool",
+        models: ["k3.1-pro"],
+      })).ok, true);
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_expired",
+        label: "Expired",
+        protocol: "openai_chat",
+        baseUrl: mockA.baseUrl,
+        apiKey: "sk-t01a-exp",
+        models: ["k3.1-pro"],
+      })).ok, true);
+      const nowMs = h.sandbox.clock.now();
+      await h.handle.store.mutate((section) => {
+        const cool = section.accounts.find((a) => a.accountId === "acc_cooldown")!;
+        cool.state = "cooldown";
+        cool.cooldownUntil = nowMs + 60_000;
+        const exp = section.accounts.find((a) => a.accountId === "acc_expired")!;
+        exp.state = "auth_expired";
+        // 预置无 Vault 凭据账号（如导入后待补凭据或存量缺 Key 账号）
+        section.accounts.push({
+          accountId: "acc_nokey",
+          label: "NoKey",
+          protocol: "openai_chat",
+          authType: "api_key",
+          baseUrl: mockA.baseUrl,
+          secretRef: "provider:acc_nokey:api_key",
+          disabled: false,
+          state: "active",
+          cooldownUntil: null,
+          consecutiveFailures: 0,
+          credentialEpoch: 1,
+          models: ["k3.1-pro"],
+        });
+        // 写入 DATA-PCCUX-002 历史省略 disabled 与历史删号遗留空组
+        section.groups.push(
+          {
+            groupId: "legacy-g1",
+            name: "Legacy Group",
+            modelAlias: "group/legacy",
+            members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }],
+          },
+          {
+            groupId: "legacy-empty",
+            name: "Empty Legacy",
+            modelAlias: "group/empty",
+            disabled: false,
+            members: [],
+          },
+        );
+        return section;
+      });
+
+      // 1. disabled 默认 false、编辑省略保留 true、显式 false 恢复、重启回读一致
+      const listBefore = await rpc("pcc.providers.list", {});
+      const legacyG1 = listBefore.groups.find((g: any) => g.groupId === "legacy-g1");
+      const legacyEmpty = listBefore.groups.find((g: any) => g.groupId === "legacy-empty");
+      assert.equal(legacyG1.disabled, false);
+      assert.deepEqual(legacyEmpty.members, []);
+
+      const created = await rpc("pcc.providers.upsert_group", {
+        name: "State Cycle Group",
+        modelAlias: "group/cycle",
+        members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }],
+      });
+      assert.equal(created.ok, true);
+      assert.equal(created.group.disabled, false);
+      const cycleId = created.group.groupId;
+
+      const disabledRes = await rpc("pcc.providers.upsert_group", {
+        groupId: cycleId,
+        name: "State Cycle Group",
+        modelAlias: "group/cycle",
+        disabled: true,
+        members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }],
+      });
+      assert.equal(disabledRes.ok, true);
+      assert.equal(disabledRes.group.disabled, true);
+
+      // 旧客户端编辑省略 disabled 仅改 name：必须保留 disabled === true
+      const legacyEditRes = await rpc("pcc.providers.upsert_group", {
+        groupId: cycleId,
+        name: "State Cycle Renamed",
+        modelAlias: "group/cycle",
+        members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }],
+      });
+      assert.equal(legacyEditRes.ok, true);
+      assert.equal(legacyEditRes.group.disabled, true);
+
+      // 重启重载后回读 disabled === true
+      await h.runtime.dispose();
+      const restarted = h.sandbox.createServer({
+        initialPort: 0,
+        modules: [createProvidersModuleRegistrar({ probeTimeoutMs: 60 }, (nh) => { h.handle = nh; })],
+      });
+      await restarted.readyPromise;
+      h.runtime = restarted;
+      const listAfterRestart = await rpc("pcc.providers.list", {});
+      assert.equal(listAfterRestart.groups.find((g: any) => g.groupId === cycleId).disabled, true);
+
+      // 显式传 disabled: false 才恢复启用
+      const reenabledRes = await rpc("pcc.providers.upsert_group", {
+        groupId: cycleId,
+        name: "State Cycle Renamed",
+        modelAlias: "group/cycle",
+        disabled: false,
+        members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }],
+      });
+      assert.equal(reenabledRes.ok, true);
+      assert.equal(reenabledRes.group.disabled, false);
+
+      // 历史空组可修复也可删除
+      const repairedLegacy = await rpc("pcc.providers.upsert_group", {
+        groupId: "legacy-empty",
+        name: "Empty Legacy",
+        modelAlias: "group/empty",
+        members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }],
+      });
+      assert.equal(repairedLegacy.ok, true);
+      assert.equal((await rpc("pcc.providers.delete_group", { groupId: "legacy-empty" })).ok, true);
+
+      // 2 & 3. 独立冲突用例与校验顺序 + 零写盘 + 零事件
+      const configPath = h.runtime.ctx.paths.configPath();
+      const rejectionCases: Array<{ label: string; input: object; expectedCode: string }> = [
+        {
+          label: "幽灵账号",
+          input: {
+            name: "Bad Ghost",
+            modelAlias: "group/bad-ghost",
+            members: [{ accountId: "acc_missing", upstreamModel: "k3.1-pro" }],
+          },
+          expectedCode: "INVALID_MEMBER_ACCOUNT",
+        },
+        {
+          label: "无凭据账号",
+          input: {
+            name: "Bad NoKey",
+            modelAlias: "group/bad-nokey",
+            members: [{ accountId: "acc_nokey", upstreamModel: "k3.1-pro" }],
+          },
+          expectedCode: "API_KEY_REQUIRED",
+        },
+        {
+          label: "仅重名（members:[] 也要按序先报 DUPLICATE_ROUTING_GROUP）",
+          input: {
+            name: "State Cycle Renamed",
+            modelAlias: "group/unique-alias",
+            members: [],
+          },
+          expectedCode: "DUPLICATE_ROUTING_GROUP",
+        },
+        {
+          label: "仅别名冲突（members:[] 也要按序先报 GROUP_ALIAS_CONFLICT）",
+          input: {
+            name: "Unique Name",
+            modelAlias: "group/cycle",
+            members: [],
+          },
+          expectedCode: "GROUP_ALIAS_CONFLICT",
+        },
+        {
+          label: "新建空组拒绝",
+          input: {
+            name: "Fresh Empty",
+            modelAlias: "group/fresh-empty",
+            members: [],
+          },
+          expectedCode: "EMPTY_GROUP_MEMBERS",
+        },
+      ];
+      for (const tc of rejectionCases) {
+        const beforeHash = await sha256File(configPath);
+        const beforeEvents = providersEventCount();
+        const res = await rpc("pcc.providers.upsert_group", tc.input);
+        assert.equal(res.ok, false, `${tc.label} 必须失败`);
+        assert.equal(res.code, tc.expectedCode, `${tc.label} 必须返回 ${tc.expectedCode}`);
+        assert.equal(await sha256File(configPath), beforeHash, `${tc.label} 拒绝后不得写盘`);
+        assert.equal(providersEventCount(), beforeEvents, `${tc.label} 拒绝后不得广播事件`);
+      }
+
+      // 4. test_group 共用 resolveRoutingGroupPlan 与单次探测验证
+      assert.equal((await rpc("pcc.providers.test_group", { groupId: "not_exists", mode: "dry_run" })).code, "GROUP_NOT_FOUND");
+      await h.handle.store.mutate((section) => {
+        section.groups.push(
+          { groupId: "g_off", name: "Group Off", modelAlias: "group/g-off", disabled: true, members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }] },
+          { groupId: "g_empty", name: "Group Empty", modelAlias: "group/g-empty", disabled: false, members: [] },
+          {
+            groupId: "g_no_cand",
+            name: "Group NoCand",
+            modelAlias: "group/g-nocand",
+            disabled: false,
+            members: [
+              { accountId: "acc_cooldown", upstreamModel: "k3.1-pro" },
+              { accountId: "acc_expired", upstreamModel: "k3.1-pro" },
+              { accountId: "acc_nokey", upstreamModel: "k3.1-pro" },
+              { accountId: "acc_missing", upstreamModel: "k3.1-pro" },
+            ],
+          },
+        );
+        return section;
+      });
+      assert.equal((await rpc("pcc.providers.test_group", { groupId: "g_off", mode: "probe" })).statusReason, "group_disabled");
+      assert.equal((await rpc("pcc.providers.test_group", { groupId: "g_empty", mode: "probe" })).statusReason, "empty_group");
+      const noCandRes = await rpc("pcc.providers.test_group", { groupId: "g_no_cand", mode: "probe" });
+      assert.equal(noCandRes.ok, true);
+      assert.equal(noCandRes.statusReason, "no_available_candidates");
+      assert.equal(noCandRes.probe, undefined);
+      assert.deepEqual(
+        noCandRes.skipped.map((s: any) => s.reason),
+        ["cooldown", "auth_expired", "api_key_required", "missing_account"],
+      );
+      assert.equal(mockA.requests.length + mockB.requests.length, 0);
+
+      const gMix = (await rpc("pcc.providers.upsert_group", {
+        name: "Group Mix",
+        modelAlias: "group/g-mix",
+        members: [
+          { accountId: "acc_cooldown", upstreamModel: "m-cool" },
+          { accountId: "acc_expired", upstreamModel: "m-exp" },
+          { accountId: "acc_active", upstreamModel: "m-active" },
+        ],
+      })).group;
+      const mixDry = await rpc("pcc.providers.test_group", { groupId: gMix.groupId, mode: "dry_run" });
+      assert.equal(mixDry.ok, true);
+      assert.equal(mixDry.statusReason, "ready");
+      assert.equal(mixDry.probe, undefined);
+      assert.equal(mixDry.candidates.length, 1);
+      assert.equal(mixDry.candidates[0].accountId, "acc_active");
+      assert.equal(mockA.requests.length, 0);
+
+      // 确认共享纯函数 resolveRoutingGroupPlan 直接导出且判定同源
+      const directPlan = resolveRoutingGroupPlan(h.handle.store.getHotSection(), "group/g-mix", h.sandbox.clock.now(), h.runtime.ctx.secrets);
+      assert.equal(directPlan.foundRoute, true);
+      assert.deepEqual(directPlan.candidates.map((c) => c.account.accountId), ["acc_active"]);
+
+      // 双可用成员：probe 仅测第 1 位 acc_active，绝不串联测第 2 位 acc_active_2
+      const gTwo = (await rpc("pcc.providers.upsert_group", {
+        name: "Group Two Active",
+        modelAlias: "group/g-two",
+        members: [
+          { accountId: "acc_active", upstreamModel: "m-first" },
+          { accountId: "acc_active_2", upstreamModel: "m-second" },
+        ],
+      })).group;
+      const twoProbe = await rpc("pcc.providers.test_group", { groupId: gTwo.groupId, mode: "probe" });
+      assert.equal(twoProbe.ok, true);
+      assert.equal(twoProbe.probe.ok, true);
+      assert.equal(twoProbe.probe.attemptedAccountId, "acc_active");
+      assert.equal(twoProbe.probe.upstreamModel, "m-first");
+      assert.equal(mockA.requests.length, 1);
+      assert.equal(mockB.requests.length, 0);
+
+      // 首成员返回 HTTP 504 含敏感串：probe.ok === false，不串探次选，响应脱敏，且账号态不变
+      mockA.reset();
+      mockB.reset();
+      mockA.enqueueBehavior({ mode: "http_error", httpStatus: 504, httpBody: { error: { message: "bad sk-t01a-active-1" } } });
+      const failProbe = await rpc("pcc.providers.test_group", { groupId: gTwo.groupId, mode: "probe" });
+      assert.equal(failProbe.ok, true);
+      assert.equal(failProbe.probe.ok, false);
+      assert.equal(failProbe.probe.statusCode, 504);
+      assert.equal(failProbe.probe.attemptedAccountId, "acc_active");
+      assert.equal(failProbe.probe.message.includes("sk-t01a-active-1"), false);
+      assert.equal(mockA.requests.length, 1);
+      assert.equal(mockB.requests.length, 0);
+      const acctSnap = h.handle.store.getAccountSnapshot("acc_active")!;
+      assert.equal(acctSnap.state, "active");
+      assert.equal(acctSnap.disabled, false);
+      assert.equal(acctSnap.cooldownUntil, null);
+      assert.equal(acctSnap.consecutiveFailures, 0);
+
+      // 读取超时（hang_before_headers）不改账号态
+      mockA.reset();
+      mockA.enqueueBehavior({ mode: "hang_before_headers" });
+      const timeoutProbe = await rpc("pcc.providers.test_group", { groupId: gTwo.groupId, mode: "probe" });
+      assert.equal(timeoutProbe.ok, true);
+      assert.equal(timeoutProbe.probe.ok, false);
+      assert.equal(timeoutProbe.probe.statusCode, undefined);
+      assert.equal(h.handle.store.getAccountSnapshot("acc_active")!.state, "active");
+
+      // 连接拒绝（已关闭端口）不改账号态
+      const closedPort = await allocateClosedPort();
+      await h.handle.store.mutate((s) => {
+        s.accounts.find((a) => a.accountId === "acc_active")!.baseUrl = `http://127.0.0.1:${closedPort}`;
+        return s;
+      });
+      const refusedProbe = await rpc("pcc.providers.test_group", { groupId: gTwo.groupId, mode: "probe" });
+      assert.equal(refusedProbe.ok, true);
+      assert.equal(refusedProbe.probe.ok, false);
+      assert.equal(refusedProbe.probe.statusCode, undefined);
+      sub.unsubscribe();
+    } finally {
+      await Promise.all([mockA.close(), mockB.close()]);
+      await h.cleanup();
+    }
+  });
+
+  it("TC-PCCUX-pcc-001B: 显式屏障双序并发交错 (delete_account vs upsert_group) 与 10s 探测上限受控验证", async () => {
+    // 交错 A：delete_account 先取锁清 Vault 后挂起，触发 upsert_group 阻塞于同账号互斥锁并拒绝幽灵成员
+    const delGate = createDeferred<void>();
+    const delEntered = createDeferred<void>();
+    const hA = await createGatewayHarness({
+      probeTimeoutMs: 50_000, // 传入超大预算以核验服务端封顶 10_000ms
+      probeTransport: async (req) => {
+        assert.equal(req.timeoutMs, 10_000, "test_group 探测超时上限必须封顶 10_000ms");
+        return { ok: true, statusCode: 200, message: "mocked probe ok" };
+      },
+      onAfterDeleteAccountSecrets: async (accountId) => {
+        if (accountId === "acc_race_a") {
+          delEntered.resolve();
+          await delGate.promise;
+        }
+      },
+    });
+    try {
+      const rpc = (name: string, input: object) => hA.sandbox.host.invokeRpc<object, any>(name, input);
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_race_a",
+        label: "Race A",
+        protocol: "openai_chat",
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "sk-race-a",
+        models: ["m1"],
+      })).ok, true);
+
+      // 先验证 10s 超时封顶接缝
+      const gCap = (await rpc("pcc.providers.upsert_group", {
+        name: "Cap Group",
+        modelAlias: "group/cap",
+        members: [{ accountId: "acc_race_a", upstreamModel: "m1" }],
+      })).group;
+      const capProbe = await rpc("pcc.providers.test_group", { groupId: gCap.groupId, mode: "probe" });
+      assert.equal(capProbe.ok, true);
+      assert.equal(capProbe.probe.ok, true);
+
+      const subA = hA.sandbox.host.subscribe<Record<string, never>, { kind: string; summary: string }>("pcc.events.stream", {});
+      const delPromise = rpc("pcc.providers.delete_account", { accountId: "acc_race_a" });
+      await delEntered.promise;
+
+      let upsertSettled = false;
+      const upsertPromise = rpc("pcc.providers.upsert_group", {
+        name: "Ghost Race Group",
+        modelAlias: "group/ghost-race",
+        members: [{ accountId: "acc_race_a", upstreamModel: "m1" }],
+      }).then((res) => {
+        upsertSettled = true;
+        return res;
+      });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(upsertSettled, false, "upsert_group 必须阻塞在同账号 AccountCommitMutex 上");
+
+      delGate.resolve();
+      const [delRes, upsertRes] = await Promise.all([delPromise, upsertPromise]);
+      assert.equal(delRes.ok, true);
+      assert.equal(upsertRes.ok, false);
+      assert.equal(upsertRes.code, "INVALID_MEMBER_ACCOUNT");
+      const listA = await rpc("pcc.providers.list", {});
+      assert.equal(listA.groups.some((g: any) => g.name === "Ghost Race Group"), false);
+      assert.equal(
+        subA.events.filter((e) => e.kind === "providers_changed" && e.summary.includes("group_upserted")).length,
+        0,
+        "交错 A 拒绝不得发建组事件",
+      );
+      subA.unsubscribe();
+    } finally {
+      await hA.cleanup();
+    }
+
+    // 交错 B：upsert_group 先取锁并在 store.mutate 前挂起，并发 delete_account 待其提交后同步清理成员不留幽灵
+    const grpGate = createDeferred<void>();
+    const grpEntered = createDeferred<void>();
+    const hB = await createGatewayHarness({
+      onAfterUpsertGroupLock: async (accountIds) => {
+        if (accountIds.includes("acc_race_b")) {
+          grpEntered.resolve();
+          await grpGate.promise;
+        }
+      },
+    });
+    try {
+      const rpc = (name: string, input: object) => hB.sandbox.host.invokeRpc<object, any>(name, input);
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_race_b",
+        label: "Race B",
+        protocol: "openai_chat",
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "sk-race-b",
+        models: ["m1"],
+      })).ok, true);
+
+      const upsertPromise = rpc("pcc.providers.upsert_group", {
+        name: "Race B Group",
+        modelAlias: "group/race-b",
+        members: [{ accountId: "acc_race_b", upstreamModel: "m1" }],
+      });
+      await grpEntered.promise;
+
+      let delSettled = false;
+      const delPromise = rpc("pcc.providers.delete_account", { accountId: "acc_race_b" }).then((res) => {
+        delSettled = true;
+        return res;
+      });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(delSettled, false, "delete_account 必须阻塞等待 upsert_group 释放账号锁");
+
+      grpGate.resolve();
+      const [upsertRes, delRes] = await Promise.all([upsertPromise, delPromise]);
+      assert.equal(upsertRes.ok, true);
+      assert.equal(delRes.ok, true);
+      const finalGroup = (await rpc("pcc.providers.list", {})).groups.find((g: any) => g.name === "Race B Group");
+      assert.deepEqual(finalGroup.members, [], "交错 B 最终组内不得残留幽灵成员");
+    } finally {
+      await hB.cleanup();
+    }
+  });
+
+  it("TC-PCCUX-pcc-002: /v1/models 与 /v1beta/models 过滤 disabled、四协议单层 pcc/ 剥离、Gemini %2F、停用冲突与独立 503 反例", async () => {
+    const h = await createGatewayHarness();
+    const mock = new MockLlmUpstream("openai_chat");
+    try {
+      await mock.start();
+      mock.setDefaultBehavior({ mode: "fast_text", includeTools: false });
+      const rpc = (name: string, input: object) => h.sandbox.host.invokeRpc<object, any>(name, input);
+
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_active",
+        label: "Gateway Active",
+        protocol: "openai_chat",
+        baseUrl: mock.baseUrl,
+        apiKey: "sk-gw-active",
+        models: ["pcc/custom-model", "conflict-alias"],
+      })).ok, true);
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_cooldown",
+        label: "Gateway Cooldown",
+        protocol: "openai_chat",
+        baseUrl: mock.baseUrl,
+        apiKey: "sk-gw-cool",
+        models: [],
+      })).ok, true);
+
+      const nowMs = h.sandbox.clock.now();
+      await h.handle.store.mutate((section) => {
+        const cool = section.accounts.find((a) => a.accountId === "acc_cooldown")!;
+        cool.state = "cooldown";
+        cool.cooldownUntil = nowMs + 60_000;
+        section.groups.push(
+          {
+            groupId: "g_normal",
+            name: "Group Normal",
+            modelAlias: "group/normal",
+            disabled: false,
+            members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro:max" }],
+          },
+          {
+            groupId: "g_legacy",
+            name: "Legacy Group",
+            modelAlias: "group/legacy",
+            members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }],
+          },
+          {
+            groupId: "g_off_conflict",
+            name: "Disabled Conflict",
+            modelAlias: "conflict-alias",
+            disabled: true,
+            members: [{ accountId: "acc_active", upstreamModel: "off-model" }],
+          },
+          {
+            groupId: "g_off",
+            name: "Group Off",
+            modelAlias: "group/off",
+            disabled: true,
+            members: [{ accountId: "acc_active", upstreamModel: "off-model-2" }],
+          },
+          {
+            groupId: "g_nocand",
+            name: "Group NoCand",
+            modelAlias: "group/nocand",
+            disabled: false,
+            members: [{ accountId: "acc_cooldown", upstreamModel: "k3.1-pro" }],
+          },
+        );
+        return section;
+      });
+
+      // 1. /v1/models 与 /v1beta/models 过滤 disabled 组
+      const v1Models = await httpJsonGet(h.port, "/v1/models", h.gatewayToken);
+      assert.equal(v1Models.status, 200);
+      const v1Ids = ((v1Models.json?.data as Array<{ id: string }>) ?? []).map((d) => d.id);
+      for (const expectedId of ["group/normal", "group/legacy", "pcc/custom-model", "conflict-alias"]) {
+        assert.equal(v1Ids.includes(expectedId), true, `/v1/models 应包含 ${expectedId}`);
+      }
+      assert.equal(v1Ids.includes("group/off"), false, "/v1/models 不得暴露 disabled 路由组");
+
+      const v1BetaModels = await httpJsonGet(h.port, "/v1beta/models", h.gatewayToken);
+      assert.equal(v1BetaModels.status, 200);
+      const v1BetaNames = ((v1BetaModels.json?.models as Array<{ name: string }>) ?? []).map((m) => m.name);
+      for (const expectedId of ["group/normal", "group/legacy", "pcc/custom-model", "conflict-alias"]) {
+        assert.equal(v1BetaNames.includes(`models/${expectedId}`), true, `/v1beta/models 应包含 models/${expectedId}`);
+      }
+      assert.equal(v1BetaNames.includes("models/group/off"), false, "/v1beta/models 不得暴露 disabled 路由组");
+
+      // 2 & 3. 四协议转发 "group/normal" 与 "pcc/group/normal"，保留 ":max"，Gemini 单次 %2F 编码
+      for (const proto of ["openai_chat", "openai_responses", "anthropic_messages", "gemini"] as ProviderProtocol[]) {
+        for (const requested of ["group/normal", "pcc/group/normal"]) {
+          mock.reset();
+          const spec = buildClientEndpointAndPayload(proto, requested, false);
+          const resp = await httpJsonPost(h.port, spec.path, h.gatewayToken, spec.body);
+          assert.equal(resp.status, 200, `${proto} 请求 ${requested} 应返回 200`);
+          assert.equal(mock.requests.length, 1);
+          assert.equal(mock.requests[0]!.body.model, "k3.1-pro:max", "单层剥离不得误剥 :max 后缀");
+        }
+      }
+      const geminiOff = await httpJsonPost(h.port, "/v1beta/models/pcc%2Fgroup%2Foff:generateContent", h.gatewayToken, {
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+      });
+      assert.equal(geminiOff.status, 404);
+
+      // 4. 原名优先（pcc/custom-model）、停用组同名声明模型（conflict-alias）、404 与 503 分界
+      mock.reset();
+      const customRes = await httpJsonPost(h.port, "/v1/chat/completions", h.gatewayToken, {
+        model: "pcc/custom-model",
+        messages: [{ role: "user", content: "hi" }],
+      });
+      assert.equal(customRes.status, 200);
+      assert.equal(mock.requests[0]!.body.model, "pcc/custom-model");
+
+      mock.reset();
+      const conflictRes = await httpJsonPost(h.port, "/v1/chat/completions", h.gatewayToken, {
+        model: "conflict-alias",
+        messages: [{ role: "user", content: "hi" }],
+      });
+      assert.equal(conflictRes.status, 200);
+      assert.equal(mock.requests[0]!.body.model, "conflict-alias");
+
+      mock.reset();
+      for (const badModel of ["pcc/group/off", "pcc/", "pcc/pcc/group/normal", "acc_active/k3.1-pro:max"]) {
+        const res404 = await httpJsonPost(h.port, "/v1/chat/completions", h.gatewayToken, {
+          model: badModel,
+          messages: [{ role: "user", content: "hi" }],
+        });
+        assert.equal(res404.status, 404, `${badModel} 必须返回 404`);
+        assert.equal(res404.rawText.includes("MODEL_NOT_ROUTABLE"), true);
+      }
+      const res503 = await httpJsonPost(h.port, "/v1/chat/completions", h.gatewayToken, {
+        model: "group/nocand",
+        messages: [{ role: "user", content: "hi" }],
+      });
+      assert.equal(res503.status, 503);
+      assert.equal(res503.rawText.includes("ALL_CANDIDATES_UNAVAILABLE"), true);
+      assert.equal(mock.requests.length, 0, "404 与 503 分支不得发起上游请求");
+
+      // 验证候选解析与推理路由 0 磁盘读取
+      const origReadFile = fs.readFile;
+      let diskReads = 0;
+      (fs as { readFile: typeof fs.readFile }).readFile = (async (...args: Parameters<typeof fs.readFile>) => {
+        diskReads += 1;
+        return origReadFile(...args);
+      }) as typeof fs.readFile;
+      try {
+        const hotPlan = resolveRoutingGroupPlan(h.handle.store.getHotSection(), "pcc/group/normal", h.sandbox.clock.now(), h.runtime.ctx.secrets);
+        assert.equal(hotPlan.foundRoute, true);
+        const fastRes = await httpJsonPost(h.port, "/v1/chat/completions", h.gatewayToken, {
+          model: "pcc/group/normal",
+          messages: [{ role: "user", content: "zero-io" }],
+        });
+        assert.equal(fastRes.status, 200);
+        assert.equal(diskReads, 0, "热路径候选解析与推理必须保持 0 磁盘 I/O");
+      } finally {
+        (fs as { readFile: typeof fs.readFile }).readFile = origReadFile;
+      }
+    } finally {
+      await mock.close();
+      await h.cleanup();
+    }
+
+    // 5. 独立 503 反例夹具 DATA-PCCUX-001B：原名 pcc/group/normal 冷却声明绝不剥前缀改投 group/normal
+    const hB = await createGatewayHarness();
+    const mockB = new MockLlmUpstream("openai_chat");
+    try {
+      await mockB.start();
+      mockB.setDefaultBehavior({ mode: "fast_text", includeTools: false });
+      const rpc = (name: string, input: object) => hB.sandbox.host.invokeRpc<object, any>(name, input);
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_active",
+        label: "Active",
+        protocol: "openai_chat",
+        baseUrl: mockB.baseUrl,
+        apiKey: "sk-b-active",
+        models: [],
+      })).ok, true);
+      assert.equal((await rpc("pcc.providers.upsert_account", {
+        accountId: "acc_cooldown",
+        label: "Cool Declared",
+        protocol: "openai_chat",
+        baseUrl: mockB.baseUrl,
+        apiKey: "sk-b-cool",
+        models: ["pcc/group/normal"],
+      })).ok, true);
+      const nowMs = hB.sandbox.clock.now();
+      await hB.handle.store.mutate((section) => {
+        const cool = section.accounts.find((a) => a.accountId === "acc_cooldown")!;
+        cool.state = "cooldown";
+        cool.cooldownUntil = nowMs + 60_000;
+        section.groups.push({
+          groupId: "g_normal",
+          name: "Group Normal",
+          modelAlias: "group/normal",
+          disabled: false,
+          members: [{ accountId: "acc_active", upstreamModel: "k3.1-pro" }],
+        });
+        return section;
+      });
+      const r503 = await httpJsonPost(hB.port, "/v1/chat/completions", hB.gatewayToken, {
+        model: "pcc/group/normal",
+        messages: [{ role: "user", content: "hi" }],
+      });
+      assert.equal(r503.status, 503);
+      assert.equal(r503.rawText.includes("ALL_CANDIDATES_UNAVAILABLE"), true);
+      assert.equal(mockB.requests.length, 0, "原名命中冷却声明时绝不得剥离 pcc/ 改投 group/normal");
+    } finally {
+      await mockB.close();
+      await hB.cleanup();
     }
   });
 });
