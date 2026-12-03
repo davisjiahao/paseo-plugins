@@ -1,0 +1,9 @@
+{
+  "id": "auto-retry",
+  "name": "Auto Retry",
+  "description": "Automatic retry for transient network errors, 429 rate limits, and disguised agy network completions across main sessions and subagents.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.17.5"
+  }
+}

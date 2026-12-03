@@ -18,6 +18,7 @@ import {
   type TimelinePageLike,
 } from "./extractor";
 import { redactSecrets } from "./redact";
+import { findLastNonEmptyAssistantText, isDisguisedNetworkCompletion } from "./network-guard";
 // 引入服务端环境变量阈值解析与安全摘要格式化工具，实现 AGENT_CTX_* 优先覆盖插件持久化设置；业务背景：统一插件与 Hook 阈值事实源；影响范围：handleAgentTurnAfter。
 import { formatEnvOverridesSummary, resolveEffectiveSettings } from "./env-thresholds";
 import { HandoffStateStore, type PendingArchiveRecord, type PendingInitialPromptRecord } from "./state";
@@ -2343,6 +2344,13 @@ export async function handleAgentTurnAfter(
           `[context-handoff] ${agent.id} 跳过回合 ${logTurnId}：tailPage 最新有效回合为 ${lastTurnId}（entries=${tailScan.scannedEntries}, pages=${tailScan.scannedPages}）`,
         );
         // 严格跳过过期回合或未找到真实回合的场景，严禁放宽并发新 Turn 防抖保护；业务背景：防止旧回合触发过时 Handoff；影响范围：handleAgentTurnAfter。
+        return;
+      }
+      // 独立断网假完成守卫：仅在已确认的 completed 回合内执行，确保 failed/canceled 盘中超限承接不被跳过。
+      const lastAssistantText = findLastNonEmptyAssistantText(tailScan.matchedEntries, effectiveTurnId);
+      if (lastAssistantText && isDisguisedNetworkCompletion(lastAssistantText)) {
+        deps.midTurnTracker?.clearPending(agent.id);
+        logger.info(`[context-handoff] ${agent.id} 跳过回合 ${effectiveTurnId}：检测到伪装完成态断网告警`);
         return;
       }
     } else {
