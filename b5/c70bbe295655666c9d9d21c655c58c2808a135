@@ -1,0 +1,25 @@
+session-dock/server/rpc.ts
+  s_4e3a32ea8dbd8b::t_92f5185223f32b 2,5,9,14,21-22,28-31,86-200,236-250,255-264,271-281,327-393
+session-dock/shared/layout.ts
+  s_4e3a32ea8dbd8b::t_007d84e6d1a0fd 1-23
+session-dock/tests/carrier-and-first-frame.test.ts
+  s_4e3a32ea8dbd8b::t_1d2722fe174b49 1-915
+session-dock/tests/test_personal_core_guard.py
+  s_4e3a32ea8dbd8b::t_124e469163df20 444-523
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "b5c70bbe295655666c9d9d21c655c58c2808a135",
+  "prompts": {},
+  "sessions": {
+    "s_4e3a32ea8dbd8b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a4250774-f968-4e50-bf09-ce46e7e8f40d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
