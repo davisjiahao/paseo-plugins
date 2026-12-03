@@ -7,6 +7,8 @@ import {
 } from "./shared/settings";
 import {
   ArchiveScheduler,
+  // 引入热态/并发下的未决重投定时复核补装函数，防止一次性 ensureRestored 缓存跳过复核调度；影响范围：index.server.ts。
+  ensurePromptRecoveryScheduled,
   handleAgentArchiveAfter,
   // 引入会话打开前置处理器，识别同 agentId 原生切换 provider 并立即清理旧待办；业务背景：修复 Paseo 0.19+ 兼容性隐患；影响范围：index.server.ts。
   handleAgentOpenBefore,
@@ -80,8 +82,13 @@ export default function contribute(
   const settingsHandle = server.registerSettings(contextHandoffSettings);
   // 优先复用测试注入的 store/scheduler/logger，生产环境回退默认实例；影响范围：插件状态与定时器隔离。
   const store = overrides?.store ?? new HandoffStateStore();
-  // 维护当前插件实例的延迟归档定时器调度器，卸载时统一清理防止泄漏；影响范围：延迟归档生命周期。
-  const scheduler = overrides?.scheduler ?? new ArchiveScheduler();
+  // 维护当前插件实例的延迟归档与未决重投定时器调度器，透传自定义时钟与日志并在卸载时统一清理；影响范围：定时器生命周期。
+  const scheduler =
+    overrides?.scheduler ??
+    new ArchiveScheduler({
+      ...(overrides?.now ? { now: overrides.now } : {}),
+      ...(overrides?.logger ? { logger: overrides.logger } : {}),
+    });
   // 初始化盘中防穿仓内存追踪器，确保实时 subscribe 预警与 turn.after 承接共享状态；业务背景：盘中上下文保护；影响范围：engineDeps 与 startMidTurnProtection。
   const midTurnTracker = new MidTurnHandoffTracker();
   // 保存盘中订阅清理句柄，确保仅挂载一次并在插件停机时释放；影响范围：ensureRestored 与 contribute 清理函数。
@@ -296,8 +303,18 @@ export default function contribute(
     }
     // 先于后台恢复同步登记潜在原生切换的内存意图（零锁、零写盘、异常不阻断打开）；影响范围：agent.open.before。
     await handleAgentOpenBefore(engineDeps, req);
-    // open.before 属于同步阻塞钩子，非阻塞触发恢复以免拖慢会话打开；影响范围：会话打开延迟。
-    void ensureRestored(paseo as unknown as PaseoServerLike);
+    // open.before 属于同步阻塞钩子，非阻塞触发恢复并在必要时为已记录切换意图的会话补装去重定时复核；影响范围：P1-3 冷启动与热态恢复。
+    const serverApi = paseo as unknown as PaseoServerLike;
+    void ensureRestored(serverApi)
+      .then(() => {
+        if (req?.agentId && pendingSwitchIntents.has(req.agentId)) {
+          return ensurePromptRecoveryScheduled(engineDeps, req.agentId, serverApi);
+        }
+        return undefined;
+      })
+      .catch((error) => {
+        (overrides?.logger ?? console).warn("[context-handoff] 补装未决重投定时复核失败:", error);
+      });
   });
   const removeCreateAfterHook = server.addHook("agent.create.after", async (_payload, { paseo }) => {
     await ensureRestored(paseo as unknown as PaseoServerLike);

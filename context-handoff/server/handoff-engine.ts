@@ -240,6 +240,12 @@ const MAX_PROVIDER_SWITCH_SCAN_PAGES = 10;
 const DEFAULT_SWITCH_INTENT_TTL_MS = 30_000;
 /** 状态未决（indeterminate）时延迟归档短重试间隔（4s）；影响范围：executePendingArchive。 */
 const SHORT_INDETERMINATE_ARCHIVE_RETRY_MS = 4_000;
+/** 恢复期因未过期内存切换意图跳过重投时，在意图到期后追加的复核缓冲时间（ms）；影响范围：P1-3 定时复核。 */
+const PROMPT_RECOVERY_INTENT_BUFFER_MS = 500;
+/** 恢复期因临时读取/网络错误跳过重投时的指数退避基础延时（ms）；影响范围：P1-3 有界重试。 */
+const PROMPT_RECOVERY_RETRY_BASE_MS = 4_000;
+/** 恢复期临时错误定时复核的最大重试次数（防无限重调度泄露）；影响范围：P1-3 有界重试。 */
+const MAX_PROMPT_RECOVERY_RETRIES = 3;
 /** 按 HandoffStateStore 实例隔离默认内存切换意图表，防止跨测试或跨插件实例串扰；影响范围：getSwitchIntentMap。 */
 const storeSwitchIntentMaps = new WeakMap<HandoffStateStore, Map<string, NativeSwitchIntent>>();
 
@@ -269,6 +275,8 @@ export interface ArchiveSchedulerOptions {
  */
 export class ArchiveScheduler {
   private readonly timers = new Map<string, unknown>();
+  // 对称维护按 agentId 去重的未决重投定时复核映射，防止与延迟归档定时器相互覆盖；影响范围：P1-3 定时复核。
+  private readonly promptRecoveryTimers = new Map<string, unknown>();
   private readonly nowFn: () => Date;
   private readonly setTimeoutFn: (fn: () => void, ms: number) => unknown;
   private readonly clearTimeoutFn: (handle: unknown) => void;
@@ -290,17 +298,23 @@ export class ArchiveScheduler {
     this.logger = options?.logger ?? console;
   }
 
-  /** 为指定 oldAgentId 装载或重置到期定时器；超过 2^31-1 ms 时按上限分段触发。 */
-  schedule(oldAgentId: string, dueAtMs: number, onDue: () => Promise<unknown> | unknown): void {
+  /** 在指定定时器映射表上按 key 去重装载或分段续接定时器；影响范围：延迟归档与未决重投复核。 */
+  private scheduleInMap(
+    map: Map<string, unknown>,
+    key: string,
+    dueAtMs: number,
+    onDue: () => Promise<unknown> | unknown,
+    label: string,
+  ): void {
     if (this.disposed) return;
-    this.cancel(oldAgentId);
+    this.cancelInMap(map, key);
 
     const arm = () => {
       if (this.disposed) return;
       const remainingMs = dueAtMs - this.nowFn().getTime();
       const delayMs = remainingMs <= 0 ? 0 : Math.min(remainingMs, MAX_TIMEOUT_MS);
       const handle = this.setTimeoutFn(() => {
-        this.timers.delete(oldAgentId);
+        map.delete(key);
         if (this.disposed) return;
         const leftAfterWake = dueAtMs - this.nowFn().getTime();
         if (leftAfterWake > 0) {
@@ -308,21 +322,31 @@ export class ArchiveScheduler {
           return;
         }
         Promise.resolve(onDue()).catch((err) => {
-          this.logger.warn(`[context-handoff] 延迟归档执行异常 (${oldAgentId}):`, errorText(err));
+          this.logger.warn(`[context-handoff] ${label}执行异常 (${key}):`, errorText(err));
         });
       }, delayMs);
-      this.timers.set(oldAgentId, handle);
+      map.set(key, handle);
     };
 
     arm();
   }
 
-  cancel(oldAgentId: string): void {
-    const existing = this.timers.get(oldAgentId);
+  /** 从指定定时器映射表按 key 安全取消并清理句柄；影响范围：延迟归档与未决重投复核。 */
+  private cancelInMap(map: Map<string, unknown>, key: string): void {
+    const existing = map.get(key);
     if (existing !== undefined) {
       this.clearTimeoutFn(existing);
-      this.timers.delete(oldAgentId);
+      map.delete(key);
     }
+  }
+
+  /** 为指定 oldAgentId 装载或重置到期定时器；超过 2^31-1 ms 时按上限分段触发。 */
+  schedule(oldAgentId: string, dueAtMs: number, onDue: () => Promise<unknown> | unknown): void {
+    this.scheduleInMap(this.timers, oldAgentId, dueAtMs, onDue, "延迟归档");
+  }
+
+  cancel(oldAgentId: string): void {
+    this.cancelInMap(this.timers, oldAgentId);
   }
 
   has(oldAgentId: string): boolean {
@@ -333,12 +357,37 @@ export class ArchiveScheduler {
     return this.timers.size;
   }
 
+  /** 为指定 agentId 装载或重置未决重投定时复核（按 agentId 去重，互不覆盖归档计时）；影响范围：P1-3。 */
+  schedulePromptRecovery(agentId: string, dueAtMs: number, onDue: () => Promise<unknown> | unknown): void {
+    this.scheduleInMap(this.promptRecoveryTimers, agentId, dueAtMs, onDue, "未决重投复核");
+  }
+
+  /** 取消指定 agentId 的未决重投定时复核；影响范围：P1-3 防泄露清理。 */
+  cancelPromptRecovery(agentId: string): void {
+    this.cancelInMap(this.promptRecoveryTimers, agentId);
+  }
+
+  /** 查询指定 agentId 是否已存在未决重投定时复核；影响范围：ensurePromptRecoveryScheduled 去重。 */
+  hasPromptRecovery(agentId: string): boolean {
+    return this.promptRecoveryTimers.has(agentId);
+  }
+
+  /** 返回当前挂起的未决重投定时复核数量；影响范围：生命周期观测。 */
+  promptRecoverySize(): number {
+    return this.promptRecoveryTimers.size;
+  }
+
   dispose(): void {
     this.disposed = true;
     for (const handle of this.timers.values()) {
       this.clearTimeoutFn(handle);
     }
     this.timers.clear();
+    // 同步清空全部未决重投复核定时器，防止插件卸载后定时器泄露；影响范围：P1-3。
+    for (const handle of this.promptRecoveryTimers.values()) {
+      this.clearTimeoutFn(handle);
+    }
+    this.promptRecoveryTimers.clear();
   }
 }
 
@@ -626,6 +675,25 @@ function extractTimelineBaselineCursor(
   return Number.isFinite(maxSeq) ? { epoch, seq: maxSeq } : undefined;
 }
 
+/** 计算时间线尾页可见最大序号（兼容 beta.1 投影响应的 window.maxSeq 与条目 seqEnd/seqStart），无法证明有效序号时返回 null；影响范围：P1-4 游标回退守卫。 */
+function extractTailMaxSeq(page: TimelinePageLike): number | null {
+  let maxSeq: number | null = null;
+  // 读取可选 window.maxSeq 元数据，兼容 beta.1 投影尾页回包；影响范围：P1-4 游标回退守卫。
+  const windowMaxSeq = (page as TimelinePageLike & { window?: { maxSeq?: unknown } | null }).window?.maxSeq;
+  if (typeof windowMaxSeq === "number" && Number.isFinite(windowMaxSeq)) {
+    maxSeq = windowMaxSeq;
+  }
+  // 遍历尾页条目提取 seqEnd ?? seqStart 的最大序号，兼容未带 window 字段的页对象；影响范围：P1-4 游标回退守卫。
+  for (const entry of page.entries) {
+    const candidate =
+      typeof entry.seqEnd === "number" && Number.isFinite(entry.seqEnd) ? entry.seqEnd : entry.seqStart;
+    if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      maxSeq = maxSeq === null ? candidate : Math.max(maxSeq, candidate);
+    }
+  }
+  return maxSeq;
+}
+
 /** 判断单条时间线条目是否为晚于 Handoff/归档登记时间（或登记前游标之后）的 provider_switch 标记；影响范围：隐患 A/B 执行期兜底。 */
 function isProviderSwitchEntryAfter(
   entry: TimelineEntryLike,
@@ -695,7 +763,7 @@ async function checkProviderSwitchInTimeline(
       );
       if (pageIdx === 0) {
         initialEpoch = page.epoch;
-        // 尾页同 epoch 且存在 activeSegmentStartSeq 时直接 O(1) 判定，避免 500+ 行会话多页扫描与截断误判；影响范围：P1-4a。
+        // 尾页同 epoch 且存在 activeSegmentStartSeq 时，先校验持久化基准仍落在当前尾页范围内再做 O(1) 判定；影响范围：P1-4a 与游标回退守卫。
         if (
           options.baselineCursor &&
           page.epoch === options.baselineCursor.epoch &&
@@ -704,6 +772,14 @@ async function checkProviderSwitchInTimeline(
         ) {
           if (page.activeSegmentStartSeq > options.baselineCursor.seq) {
             return { status: "switched", reason: "activeSegmentStartSeq > baselineCursor.seq" };
+          }
+          // 核验尾页可见最大序号仍不小于基准游标，防止数据库回滚或丢失提交后走 O(1) 误放行；影响范围：P1-4 游标回退守卫。
+          const tailMaxSeq = extractTailMaxSeq(page);
+          if (tailMaxSeq === null) {
+            return { status: "indeterminate", reason: "empty tail page cannot validate baseline cursor" };
+          }
+          if (tailMaxSeq < options.baselineCursor.seq) {
+            return { status: "indeterminate", reason: "baseline cursor exceeds tail maxSeq" };
           }
           return { status: "timeline_clear" };
         }
@@ -714,6 +790,17 @@ async function checkProviderSwitchInTimeline(
       for (const entry of page.entries) {
         if (isProviderSwitchEntryAfter(entry, page.epoch, options)) {
           return { status: "switched", reason: "timeline provider_switch" };
+        }
+      }
+
+      // 若尾页缺少 activeSegmentStartSeq 但同 epoch 存在基准游标，同样禁止在空尾页或基准超界时误判 timeline_clear；影响范围：P1-4 游标回退守卫。
+      if (pageIdx === 0 && options.baselineCursor && page.epoch === options.baselineCursor.epoch) {
+        const tailMaxSeq = extractTailMaxSeq(page);
+        if (tailMaxSeq === null) {
+          return { status: "indeterminate", reason: "empty tail page cannot validate baseline cursor" };
+        }
+        if (tailMaxSeq < options.baselineCursor.seq) {
+          return { status: "indeterminate", reason: "baseline cursor exceeds tail maxSeq" };
         }
       }
 
@@ -1733,6 +1820,8 @@ export async function executePendingArchive(
     if (!snapshot || snapshot.archivedAt || oldSession.archivedAt) {
       await deps.store.removePendingArchive(oldAgentId);
       scheduler.cancel(oldAgentId);
+      // 确认旧会话已归档或删除时同步取消其未决重投定时复核，防止定时器泄露；影响范围：P1-3。
+      scheduler.cancelPromptRecovery(oldAgentId);
       return "cleaned";
     }
 
@@ -1754,6 +1843,8 @@ export async function executePendingArchive(
     if (firstSwitchCheck.status === "switched") {
       getSwitchIntentMap(deps).delete(oldAgentId);
       scheduler.cancel(oldAgentId);
+      // 确认已切换时同步取消未决重投定时复核；影响范围：P1-3 防泄露清理。
+      scheduler.cancelPromptRecovery(oldAgentId);
       try {
         await deps.store.clearProviderSwitchArtifacts(oldAgentId, normalizeProviderId(snapshot.provider));
       } catch (err) {
@@ -1799,6 +1890,8 @@ export async function executePendingArchive(
     if (!confirmSnap || confirmSnap.archivedAt || oldSession.archivedAt) {
       await deps.store.removePendingArchive(oldAgentId);
       scheduler.cancel(oldAgentId);
+      // 确认旧会话已归档或删除时同步取消其未决重投定时复核；影响范围：P1-3。
+      scheduler.cancelPromptRecovery(oldAgentId);
       return "cleaned";
     }
 
@@ -1818,6 +1911,8 @@ export async function executePendingArchive(
     if (secondSwitchCheck.status === "switched") {
       getSwitchIntentMap(deps).delete(oldAgentId);
       scheduler.cancel(oldAgentId);
+      // 确认已切换时同步取消未决重投定时复核；影响范围：P1-3 防泄露清理。
+      scheduler.cancelPromptRecovery(oldAgentId);
       try {
         await deps.store.clearProviderSwitchArtifacts(oldAgentId, normalizeProviderId(confirmSnap.provider));
       } catch (err) {
@@ -1866,6 +1961,157 @@ export async function executePendingArchive(
 }
 
 /**
+ * 为被暂跳过（indeterminate）或投递临时失败的 pendingInitialPrompt 调度一次定时复核：
+ * 1) 若存在未过期内存切换意图，按意图剩余时间 + 500ms 缓冲调度（不消耗错误重试额度）；
+ * 2) 否则按指数短退避延迟执行有界重试（最多 MAX_PROMPT_RECOVERY_RETRIES 次），避免闲置会话卡死或无限泄露。
+ * 业务背景：P1-3 冷启动恢复未决重投定时复核；影响范围：recoverPendingInitialPrompt 与 ensurePromptRecoveryScheduled。
+ */
+function schedulePromptRecoveryRecheck(
+  deps: HandoffEngineDeps,
+  oldAgentId: string,
+  paseo: PaseoServerLike,
+  attempt: number,
+  options?: { forceErrorBackoff?: boolean },
+): void {
+  const scheduler = getScheduler(deps);
+  const nowMs = (deps.now ? deps.now() : new Date()).getTime();
+  const activeIntent = getSwitchIntentMap(deps).get(oldAgentId);
+  const ttlMs = deps.switchIntentTtlMs ?? DEFAULT_SWITCH_INTENT_TTL_MS;
+
+  // 若存在未过期内存切换意图且非投递阶段临时异常，则精准对齐意图宽限期到期后再复核；影响范围：P1-3。
+  if (!options?.forceErrorBackoff && activeIntent && nowMs - activeIntent.recordedAtMs <= ttlMs) {
+    const remainingMs = Math.max(0, ttlMs - (nowMs - activeIntent.recordedAtMs));
+    const dueAtMs = nowMs + remainingMs + PROMPT_RECOVERY_INTENT_BUFFER_MS;
+    scheduler.schedulePromptRecovery(oldAgentId, dueAtMs, () =>
+      recoverPendingInitialPrompt(deps, oldAgentId, paseo, attempt),
+    );
+    return;
+  }
+
+  // 临时读取/网络错误走有界指数退避重试，超过上限后停止重调度以防止无限泄露；影响范围：P1-3。
+  if (attempt < MAX_PROMPT_RECOVERY_RETRIES) {
+    const backoffMs = PROMPT_RECOVERY_RETRY_BASE_MS * 2 ** attempt;
+    scheduler.schedulePromptRecovery(oldAgentId, nowMs + backoffMs, () =>
+      recoverPendingInitialPrompt(deps, oldAgentId, paseo, attempt + 1),
+    );
+  }
+}
+
+/**
+ * 在 withAgentLock 保护下复核单条 pendingInitialPrompt 并在确认未切换时执行恢复重投；
+ * 若仍处于未决态或临时异常则按策略调度后续定时复核（不再依赖重新调用 ensureRestored()）。
+ */
+async function recoverPendingInitialPrompt(
+  deps: HandoffEngineDeps,
+  oldAgentId: string,
+  paseo: PaseoServerLike,
+  attempt = 0,
+): Promise<void> {
+  const logger = deps.logger ?? console;
+  const scheduler = getScheduler(deps);
+
+  await deps.store.withAgentLock(oldAgentId, async () => {
+    // 锁内重读最新状态，若已被回合核验或切换清理则立即取消复核定时器并退出；影响范围：并发幂等性。
+    const latestAgentState = await deps.store.getAgentState(oldAgentId);
+    const pending = latestAgentState.pendingInitialPrompt;
+    if (!pending) {
+      scheduler.cancelPromptRecovery(oldAgentId);
+      return;
+    }
+
+    const oldSession = paseo.agents.ref(oldAgentId);
+    // 启动恢复重投前严格通过 refresh() 获取实时 snapshot，禁止回退缓存 oldSession.current() 以防 refresh 失败时误重投；影响范围：P1-4b。
+    let currentSnap: AgentSnapshotLike | null = null;
+    let refreshSucceeded = false;
+    try {
+      const refreshed = await oldSession.refresh();
+      currentSnap = refreshed?.agent ?? null;
+      refreshSucceeded = true;
+    } catch {
+      refreshSucceeded = false;
+    }
+    const switchCheck = await detectNativeSwitchForPending({
+      deps,
+      agentId: oldAgentId,
+      refreshSucceeded,
+      currentProvider: currentSnap?.provider,
+      sourceProvider: pending.sourceProvider,
+      lastProvider: latestAgentState.lastProvider,
+      refTimestamp: pending.createdAt,
+      baselineCursor: pending.baselineCursor,
+      timeline: oldSession.timeline,
+      logger,
+    });
+    if (switchCheck.status === "switched") {
+      const nextProvider = normalizeProviderId(currentSnap?.provider);
+      getSwitchIntentMap(deps).delete(oldAgentId);
+      // 确认已切换时取消未决重投定时器并原子清理全部待办；影响范围：P1-3 防泄露。
+      scheduler.cancelPromptRecovery(oldAgentId);
+      let clearedOk = true;
+      await deps.store.withArchiveLock(oldAgentId, async () => {
+        scheduler.cancel(oldAgentId);
+        try {
+          await deps.store.clearProviderSwitchArtifacts(oldAgentId, nextProvider);
+        } catch (err) {
+          clearedOk = false;
+          logger.warn(`[context-handoff] 启动恢复清理已切换会话 ${oldAgentId} 历史待办失败，保留待办并跳过重投:`, errorText(err));
+        }
+      });
+      if (clearedOk) {
+        logger.info(
+          `[context-handoff] 启动恢复检测到 ${oldAgentId} 已原生切换 (${switchCheck.reason})，已清理 pendingInitialPrompt 并跳过旧 successor (${pending.successorId}) 重投`,
+        );
+      }
+      return;
+    }
+    if (switchCheck.status === "indeterminate") {
+      // 暂未决时调度按 agentId 去重的定时复核（意图未过期对齐 TTL+缓冲，临时错误走有界短退避）；影响范围：P1-3。
+      schedulePromptRecoveryRecheck(deps, oldAgentId, paseo, attempt);
+      logger.warn(
+        `[context-handoff] 启动恢复暂无法确认 ${oldAgentId} 是否已原生切换 (${switchCheck.reason})，保留 pendingInitialPrompt 并跳过本次重投`,
+      );
+      return;
+    }
+
+    try {
+      await completeInitialPromptDelivery({
+        deps,
+        oldAgentId,
+        oldSession,
+        pending,
+        paseo,
+        logger,
+      });
+      // 重投成功后立即取消任何残留重投复核定时器；影响范围：P1-3 防泄露。
+      scheduler.cancelPromptRecovery(oldAgentId);
+    } catch (err) {
+      // 恢复重投仍失败时保留 pendingInitialPrompt 并按短退避调度有界复核；影响范围：P1-3 启动恢复容错。
+      schedulePromptRecoveryRecheck(deps, oldAgentId, paseo, attempt, { forceErrorBackoff: true });
+      logger.warn(
+        `[context-handoff] 启动恢复重投接力首条 Prompt 失败 (${oldAgentId} -> ${pending.successorId}):`,
+        errorText(err),
+      );
+    }
+  });
+}
+
+/**
+ * 若 ensureRestored 已完成（或与 open.before 并发）且当前会话存在 pendingInitialPrompt 但尚未装载复核定时器，补装去重定时复核。
+ * 业务背景：避免一次性的 ensureRestored() 缓存导致热态/并发下的切换失败后闲置会话停止重投；影响范围：index.server.ts。
+ */
+export async function ensurePromptRecoveryScheduled(
+  deps: HandoffEngineDeps,
+  agentId: string,
+  paseo: PaseoServerLike,
+): Promise<void> {
+  const scheduler = getScheduler(deps);
+  if (scheduler.hasPromptRecovery(agentId)) return;
+  const agentState = await deps.store.getAgentState(agentId);
+  if (!agentState.pendingInitialPrompt) return;
+  schedulePromptRecoveryRecheck(deps, agentId, paseo, 0);
+}
+
+/**
  * 插件启动/重载时从 state.json 恢复待归档任务：
  * 1) dueAt 为 null（successor 尚未完成首轮）保持挂起等待，不装定时器；
  * 2) dueAt <= now（已到期或过期）立即核对并执行；
@@ -1875,85 +2121,12 @@ export async function restorePendingArchives(
   deps: HandoffEngineDeps,
   paseo: PaseoServerLike,
 ): Promise<void> {
-  const logger = deps.logger ?? console;
   const scheduler = getScheduler(deps);
 
-  // 先恢复「已建 successor 但首条 Prompt 尚未被宿主接受」的持久化记录，确保崩溃或双失败后在首个命中事件即可重投；影响范围：启动与兜底恢复。
+  // 先恢复「已建 successor 但首条 Prompt 尚未被宿主接受」的持久化记录，确保崩溃或双失败后在首个命中事件即可重投（未决时自动排程复核）；影响范围：启动与兜底恢复。
   const pendingInitialPrompts = await deps.store.listPendingInitialPrompts();
   for (const { agentId: oldAgentId } of pendingInitialPrompts) {
-    await deps.store.withAgentLock(oldAgentId, async () => {
-      // 锁内重读最新状态，避免与并发 turn.after 重复投递；影响范围：并发恢复幂等性。
-      const latestAgentState = await deps.store.getAgentState(oldAgentId);
-      const pending = latestAgentState.pendingInitialPrompt;
-      if (!pending) return;
-
-      const oldSession = paseo.agents.ref(oldAgentId);
-      // 启动恢复重投前严格通过 refresh() 获取实时 snapshot，禁止回退缓存 oldSession.current() 以防 refresh 失败时误重投；影响范围：P1-4b。
-      let currentSnap: AgentSnapshotLike | null = null;
-      let refreshSucceeded = false;
-      try {
-        const refreshed = await oldSession.refresh();
-        currentSnap = refreshed?.agent ?? null;
-        refreshSucceeded = true;
-      } catch {
-        refreshSucceeded = false;
-      }
-      const switchCheck = await detectNativeSwitchForPending({
-        deps,
-        agentId: oldAgentId,
-        refreshSucceeded,
-        currentProvider: currentSnap?.provider,
-        sourceProvider: pending.sourceProvider,
-        lastProvider: latestAgentState.lastProvider,
-        refTimestamp: pending.createdAt,
-        baselineCursor: pending.baselineCursor,
-        timeline: oldSession.timeline,
-        logger,
-      });
-      if (switchCheck.status === "switched") {
-        const nextProvider = normalizeProviderId(currentSnap?.provider);
-        getSwitchIntentMap(deps).delete(oldAgentId);
-        let clearedOk = true;
-        await deps.store.withArchiveLock(oldAgentId, async () => {
-          scheduler.cancel(oldAgentId);
-          try {
-            await deps.store.clearProviderSwitchArtifacts(oldAgentId, nextProvider);
-          } catch (err) {
-            clearedOk = false;
-            logger.warn(`[context-handoff] 启动恢复清理已切换会话 ${oldAgentId} 历史待办失败，保留待办并跳过重投:`, errorText(err));
-          }
-        });
-        if (clearedOk) {
-          logger.info(
-            `[context-handoff] 启动恢复检测到 ${oldAgentId} 已原生切换 (${switchCheck.reason})，已清理 pendingInitialPrompt 并跳过旧 successor (${pending.successorId}) 重投`,
-          );
-        }
-        return;
-      }
-      if (switchCheck.status === "indeterminate") {
-        logger.warn(
-          `[context-handoff] 启动恢复暂无法确认 ${oldAgentId} 是否已原生切换 (${switchCheck.reason})，保留 pendingInitialPrompt 并跳过本次重投`,
-        );
-        return;
-      }
-
-      try {
-        await completeInitialPromptDelivery({
-          deps,
-          oldAgentId,
-          oldSession,
-          pending,
-          paseo,
-          logger,
-        });
-      } catch (err) {
-        // 恢复重投仍失败时保留 pendingInitialPrompt 标记并继续恢复其余记录，交由旧会话后续回合再试；影响范围：启动恢复容错。
-        logger.warn(
-          `[context-handoff] 启动恢复重投接力首条 Prompt 失败 (${oldAgentId} -> ${pending.successorId}):`,
-          errorText(err),
-        );
-      }
-    });
+    await recoverPendingInitialPrompt(deps, oldAgentId, paseo, 0);
   }
 
   const records = await deps.store.listPendingArchives();
@@ -2037,6 +2210,9 @@ export async function handleAgentArchiveAfter(deps: HandoffEngineDeps, agentId: 
   // 与延迟归档状态流转共用 archive 锁，防止外部归档清理与首轮激活并发写冲突；影响范围：手动归档清理。
   await deps.store.withArchiveLock(agentId, async () => {
     scheduler.cancel(agentId);
+    // 外部/手动归档后同步取消未决重投定时复核并移除切换意图，防止定时器泄露；影响范围：P1-3。
+    scheduler.cancelPromptRecovery(agentId);
+    getSwitchIntentMap(deps).delete(agentId);
     await deps.store.removePendingArchive(agentId);
   });
 }
@@ -2256,6 +2432,8 @@ export async function handleAgentTurnAfter(
       if (pendingSwitchCheck.status === "switched") {
         const oldSuccessorId = agentState.pendingInitialPrompt.successorId;
         getSwitchIntentMap(deps).delete(agent.id);
+        // 确认已切换时取消未决重投定时复核，防止定时器泄露；影响范围：P1-3。
+        scheduler.cancelPromptRecovery(agent.id);
         await deps.store.withArchiveLock(agent.id, async () => {
           scheduler.cancel(agent.id);
           try {
@@ -2283,6 +2461,7 @@ export async function handleAgentTurnAfter(
       getSwitchIntentMap(deps).delete(agent.id);
       let clearedOk = true;
       // 若绕过 open.before 且上次已完成 Handoff（无 pendingInitialPrompt），同样复位旧周期状态以免阻塞新 provider 后续 Handoff；影响范围：新 provider Handoff 解锁。
+      scheduler.cancelPromptRecovery(agent.id);
       await deps.store.withArchiveLock(agent.id, async () => {
         scheduler.cancel(agent.id);
         try {
@@ -2342,15 +2521,15 @@ export async function handleAgentTurnAfter(
           logger,
         });
         archivedOldNow = deliveryResult.archivedOldNow;
+        // 无论重投成功还是因竞态中止，均取消关联的未决重投复核定时器并清理盘中 pending；影响范围：P1-3 防泄露与竞态收敛。
+        scheduler.cancelPromptRecovery(agent.id);
+        deps.midTurnTracker?.clearPending(agent.id);
         if (deliveryResult.aborted) {
-          // 已因原/父/后继归档中止，清理盘中 pending 并跳过后续创建与 /compact；影响范围：竞态中止收口。
+          // 已因原/父/后继归档中止，跳过后续创建与 /compact；影响范围：竞态中止收口。
           handoffAbortedDueToArchive = true;
-          deps.midTurnTracker?.clearPending(agent.id);
         } else {
           // 标记本轮已通过恢复重投成功完成 Handoff 交接，供步骤二跳过同轮 /compact 兜底；业务背景：消除恢复重投成功仍误触发压缩；影响范围：本轮步骤二门控。
           handoffDeliveredThisTurn = true;
-          // 成功交接后清除盘中 pending 标记；影响范围：midTurnTracker。
-          deps.midTurnTracker?.clearPending(agent.id);
         }
         // 重投并清除标记后刷新内存中的 agentState，保证后续分支看到最新状态；影响范围：本轮后续判断。
         agentState = await deps.store.getAgentState(agent.id);
@@ -2615,15 +2794,15 @@ export async function handleAgentTurnAfter(
           logger,
         });
         archivedOldNow = deliveryResult.archivedOldNow;
+        // 无论首次投递成功还是因竞态中止，均取消关联的未决重投复核定时器并清理盘中 pending；影响范围：P1-3 防泄露与竞态收敛。
+        scheduler.cancelPromptRecovery(agent.id);
+        deps.midTurnTracker?.clearPending(agent.id);
         if (deliveryResult.aborted) {
-          // 若投递前二次校验命中归档中止，确保跳过本轮后续 /compact 并清除盘中 pending；影响范围：竞态中止收口。
-          deps.midTurnTracker?.clearPending(agent.id);
+          // 若投递前二次校验命中归档中止，确保跳过本轮后续 /compact；影响范围：竞态中止收口。
           return;
         }
         // 标记本轮首次 Handoff 投递成功，防止延迟归档或关闭自动归档时在同回合继续发送 /compact；业务背景：修复单轮跨双阈值误压缩旧会话；影响范围：本轮步骤二门控。
         handoffDeliveredThisTurn = true;
-        // 交接成功后清除盘中 pending 标记；影响范围：midTurnTracker。
-        deps.midTurnTracker?.clearPending(agent.id);
       } catch (err) {
         // Handoff 失败不阻断后续 /compact 兜底逻辑
         logger.error(`[context-handoff] ${role} ${agent.id} Handoff 执行失败，将继续检查 /compact 兜底:`, errorText(err));

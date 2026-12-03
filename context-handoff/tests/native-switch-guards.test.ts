@@ -2138,4 +2138,344 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
 
     scheduler.dispose();
   });
+
+  it("[P1-4c] rejects O(1) timeline_clear and preserves todos when baselineCursor.seq exceeds tailMaxSeq or tail page is empty", async () => {
+    // 构造隔离状态与时钟，复现数据库回滚/丢失提交导致的游标回退场景；影响范围：P1-4 游标回退守卫。
+    const store = await makeTempStore();
+    const nowMs = new Date("2026-12-03T09:00:00.000Z").getTime();
+    const scheduler = new ArchiveScheduler({
+      now: () => new Date(nowMs),
+      setTimeoutFn: () => 1,
+      clearTimeoutFn: () => undefined,
+    });
+    const { logger } = makeLogCapture();
+    const deps: HandoffEngineDeps = {
+      store,
+      getSettings: () => DEFAULT_SETTINGS,
+      now: () => new Date(nowMs),
+      scheduler,
+      logger,
+    };
+
+    // 预置基准游标 seq=8 的待归档与待重投记录；影响范围：P1-4c。
+    await store.commitHandoffCreated({
+      agentId: "rollback-archive",
+      recordUpdater: () => ({ handoffDone: true, lastProvider: "antigravity" }),
+      pendingArchive: {
+        oldAgentId: "rollback-archive",
+        successorId: "succ-rollback",
+        delayMinutes: 30,
+        dueAt: nowMs - 1_000,
+        createdAt: "2026-12-03T08:50:00.000Z",
+        sourceProvider: "antigravity",
+        baselineCursor: { epoch: "epoch-1", seq: 8 },
+      },
+    });
+    await store.commitHandoffCreated({
+      agentId: "rollback-prompt",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+        pendingInitialPrompt: {
+          successorId: "succ-rollback",
+          turnId: "t-8",
+          messageId: "context-handoff-init:rollback-prompt:t-8",
+          prompt: "rollback prompt",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          sourceProvider: "antigravity",
+          baselineCursor: { epoch: "epoch-1", seq: 8 },
+          usedTokens: 305_000,
+          handoffFilePath: "/tmp/rb.md",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-12-03T08:50:00.000Z",
+        },
+      }),
+      pendingArchive: null,
+    });
+    await store.commitHandoffCreated({
+      agentId: "empty-tail-archive",
+      recordUpdater: () => ({ handoffDone: true, lastProvider: "antigravity" }),
+      pendingArchive: {
+        oldAgentId: "empty-tail-archive",
+        successorId: "succ-rollback",
+        delayMinutes: 30,
+        dueAt: nowMs - 1_000,
+        createdAt: "2026-12-03T08:50:00.000Z",
+        sourceProvider: "antigravity",
+        baselineCursor: { epoch: "epoch-1", seq: 8 },
+      },
+    });
+    await store.commitHandoffCreated({
+      agentId: "valid-o1-archive",
+      recordUpdater: () => ({ handoffDone: true, lastProvider: "antigravity" }),
+      pendingArchive: {
+        oldAgentId: "valid-o1-archive",
+        successorId: "succ-rollback",
+        delayMinutes: 30,
+        dueAt: nowMs - 1_000,
+        createdAt: "2026-12-03T08:50:00.000Z",
+        sourceProvider: "antigravity",
+        baselineCursor: { epoch: "epoch-1", seq: 8 },
+      },
+    });
+
+    const baseSnap = (id: string): AgentSnapshotLike => ({
+      id,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      title: id,
+      currentModeId: "auto",
+      archivedAt: null,
+      activeTurn: null,
+    });
+
+    const mock = createMockPaseo({
+      activeSegmentStartSeq: {
+        "rollback-archive": 0,
+        "rollback-prompt": 0,
+        "empty-tail-archive": 0,
+        "valid-o1-archive": 0,
+      },
+      agents: {
+        "rollback-archive": {
+          snapshot: baseSnap("rollback-archive"),
+          timeline: [makeTurnEntry(1, "t-1", { type: "user_message", text: "rolled back" })],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "rollback-prompt": {
+          snapshot: baseSnap("rollback-prompt"),
+          timeline: [makeTurnEntry(1, "t-1", { type: "user_message", text: "rolled back" })],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "empty-tail-archive": {
+          snapshot: baseSnap("empty-tail-archive"),
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "valid-o1-archive": {
+          snapshot: baseSnap("valid-o1-archive"),
+          timeline: [makeTurnEntry(8, "t-8", { type: "user_message", text: "at baseline" })],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "succ-rollback": {
+          snapshot: baseSnap("succ-rollback"),
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+      },
+      onRefetch: (id, _req, _callIndex, defaultRefetch) => {
+        const page = defaultRefetch() as TimelinePageLike & { window?: { maxSeq?: number } };
+        if (id === "rollback-archive" || id === "rollback-prompt") {
+          return { ...page, window: { maxSeq: 1 } } as TimelinePageLike;
+        }
+        return page;
+      },
+    });
+
+    // 1) 同 epoch、baselineCursor.seq=8、tailMaxSeq=1、activeSegmentStartSeq=0：必须判为 indeterminate 并保留两类待办；影响范围：P1-4c。
+    const rollbackArchiveRes = await executePendingArchive(deps, "rollback-archive", mock.paseo);
+    assert.equal(rollbackArchiveRes, "deferred");
+    assert.equal(mock.agents["rollback-archive"]!.archiveCalls, 0);
+    assert.ok(await store.getPendingArchive("rollback-archive"), "rollback pendingArchive must be kept");
+
+    // 2) 空尾页同样不能证明基准仍有效，必须判为 indeterminate；影响范围：P1-4c。
+    const emptyTailArchiveRes = await executePendingArchive(deps, "empty-tail-archive", mock.paseo);
+    assert.equal(emptyTailArchiveRes, "deferred");
+    assert.equal(mock.agents["empty-tail-archive"]!.archiveCalls, 0);
+    assert.ok(await store.getPendingArchive("empty-tail-archive"), "empty tail pendingArchive must be kept");
+
+    // 3) 恢复重投遇到游标回退时跳过重投且保留 pendingInitialPrompt；影响范围：P1-4c。
+    await restorePendingArchives(deps, mock.paseo);
+    assert.equal(mock.agents["succ-rollback"]!.sentMessages.length, 0);
+    assert.ok((await store.getAgentState("rollback-prompt")).pendingInitialPrompt, "rollback pendingInitialPrompt must be kept");
+
+    // 4) 正常同 epoch 且 tailMaxSeq >= baselineCursor.seq 时仍保持 O(1) 1 页确认 not_switched 并正常归档；影响范围：P1-4c。
+    assert.equal(mock.agents["valid-o1-archive"]!.archiveCalls, 1);
+    assert.equal(mock.refetchCounts.get("valid-o1-archive"), 2, "O(1) path uses 1 tail refetch per check");
+
+    scheduler.dispose();
+  });
+
+  it("[P1-3b] schedules automatic prompt recovery recheck via contribute() when cold-start ensureRestored skips on open.before intent and target launch fails", async () => {
+    // 构造隔离状态存储、可控时钟与假定时器，经真实入口 contribute() 验证未决重投自动定时复核；影响范围：P1-3 冷启动恢复调度。
+    const store = await makeTempStore();
+    let nowMs = new Date("2026-12-03T10:00:00.000Z").getTime();
+    let timerSeq = 0;
+    const activeTimers = new Map<number, { delay: number; fn: () => void }>();
+    const cancelledTimerIds: number[] = [];
+
+    const scheduler = new ArchiveScheduler({
+      now: () => new Date(nowMs),
+      setTimeoutFn: (fn, ms) => {
+        const id = ++timerSeq;
+        activeTimers.set(id, { delay: ms, fn });
+        return id;
+      },
+      clearTimeoutFn: (handle) => {
+        const id = handle as number;
+        if (activeTimers.delete(id)) {
+          cancelledTimerIds.push(id);
+        }
+      },
+    });
+
+    // 预置冷启动待重投记录与挂起归档（dueAt=null）；影响范围：P1-3b。
+    await store.commitHandoffCreated({
+      agentId: "cold-idle-p13",
+      recordUpdater: () => ({
+        handoffDone: true,
+        lastProvider: "antigravity",
+        pendingInitialPrompt: {
+          successorId: "succ-p13b",
+          turnId: "t-p13b",
+          messageId: "context-handoff-init:cold-idle-p13:t-p13b",
+          prompt: "auto-recover handoff prompt",
+          role: "main",
+          parentId: null,
+          rolePrefix: null,
+          resolvedProviderModel: "antigravity/gemini-4-neon",
+          sourceProvider: "antigravity",
+          baselineCursor: { epoch: "epoch-1", seq: 4 },
+          usedTokens: 310_000,
+          handoffFilePath: "/tmp/p13b.md",
+          effectiveDelayMinutes: 30,
+          createdAt: "2026-12-03T09:50:00.000Z",
+        },
+      }),
+      pendingArchive: {
+        oldAgentId: "cold-idle-p13",
+        successorId: "succ-p13b",
+        delayMinutes: 30,
+        dueAt: null,
+        createdAt: "2026-12-03T09:50:00.000Z",
+        sourceProvider: "antigravity",
+        baselineCursor: { epoch: "epoch-1", seq: 4 },
+      },
+    });
+
+    const mock = createMockPaseo({
+      activeSegmentStartSeq: { "cold-idle-p13": 0 },
+      agents: {
+        "cold-idle-p13": {
+          snapshot: {
+            id: "cold-idle-p13",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Cold Idle P1-3b",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [makeTurnEntry(4, "t-p13b", { type: "user_message", text: "old turn" }, "2026-12-03T09:50:00.000Z")],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+        "succ-p13b": {
+          snapshot: {
+            id: "succ-p13b",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            cwd: "/repo/app",
+            title: "Succ P1-3b",
+            currentModeId: "auto",
+            archivedAt: null,
+            activeTurn: null,
+          },
+          timeline: [],
+          commands: [],
+          sentMessages: [],
+          appendedItems: [],
+          archived: false,
+          archiveCalls: 0,
+        },
+      },
+    });
+
+    const { logger } = makeLogCapture();
+    const { hooks, cleanup } = mountTestPlugin(store, {
+      scheduler,
+      now: () => new Date(nowMs),
+      logger,
+    });
+    const openBefore = hooks.get("agent.open.before")!;
+
+    // 1) 经真实入口触发冷启动 agent.open.before（登记切换意图并异步触发 ensureRestored）；影响范围：P1-3b。
+    await openBefore(
+      {
+        request: {
+          agentId: "cold-idle-p13",
+          workspaceId: "ws-1",
+          provider: "codex",
+          cwd: "/repo/app",
+          reason: "create",
+          purpose: "interactive",
+          title: "Cold Idle P1-3b",
+          background: false,
+          labels: {},
+          metadata: {},
+        } satisfies AgentOpenBeforeRequest,
+      },
+      { paseo: mock.paseo },
+    );
+
+    // 刷新异步微任务等待冷启动 ensureRestored() 完成本次判定；影响范围：P1-3b。
+    for (let i = 0; i < 25 && activeTimers.size === 0; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    assert.equal(mock.agents["succ-p13b"]!.sentMessages.length, 0, "must not redeliver while switch intent is active");
+    assert.ok((await store.getAgentState("cold-idle-p13")).pendingInitialPrompt, "pendingInitialPrompt must stay preserved");
+    assert.equal(activeTimers.size, 1, "must schedule exactly one deduplicated prompt recovery recheck timer");
+    const [scheduledEntry] = Array.from(activeTimers.entries());
+    const [timerId, scheduledTimer] = scheduledEntry!;
+    assert.ok(scheduledTimer.delay >= 30_500 && scheduledTimer.delay <= 31_000, `expected TTL+buffer delay, got ${scheduledTimer.delay}`);
+
+    // 2) 推进时钟越过宽限期并触发定时器回调（不手工再调 restorePendingArchives，也不触发新回合）；影响范围：P1-3b。
+    nowMs += scheduledTimer.delay;
+    activeTimers.delete(timerId);
+    scheduledTimer.fn();
+
+    for (let i = 0; i < 60; i += 1) {
+      const stateAfterWake = await store.getAgentState("cold-idle-p13");
+      if (mock.agents["succ-p13b"]!.sentMessages.length > 0 && !stateAfterWake.pendingInitialPrompt) {
+        break;
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    assert.equal(mock.agents["succ-p13b"]!.sentMessages.length, 1, "timer recheck must automatically redeliver prompt without new turn or manual restore");
+    assert.equal((await store.getAgentState("cold-idle-p13")).pendingInitialPrompt, undefined);
+    assert.equal(scheduler.hasPromptRecovery("cold-idle-p13"), false);
+    assert.equal(activeTimers.size, 0, "no dangling prompt recovery timers should remain after delivery");
+
+    cleanup();
+  });
 });
