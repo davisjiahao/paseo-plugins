@@ -936,6 +936,14 @@ export const ImportPreviewItemSchema = z.object({ // 单条脱敏预览条目契
   sourceDisabled: z.boolean(), // 源工具中是否处于禁用状态
   modelMetadata: z.array(ProviderModelMetadataSchema).optional(), // PQS-04B：安全规范化后的逐模型元数据摘要（仅合法 Provider 条目回显）
   dependencyIds: z.array(z.string().min(1)).optional(), // 改动原因：路由组依赖的候选账号 itemId 列表；业务背景：前端与服务端据此识别依赖完整性（T01b）；影响范围：shared/rpc.ts、imports/
+  dependencyGroups: z
+    .array(
+      z.object({
+        memberLabel: z.string().optional(),
+        candidateIds: z.array(z.string().min(1)),
+      }),
+    )
+    .optional(), // 改动原因：按源成员顺序直出各成员独立候选集，供前端精准消歧（P1-7）；影响范围：shared/rpc.ts、imports/service.ts、quick-import-helpers.ts
   secretStatus: z.enum(["present", "missing"]).optional(), // 改动原因：零明文/零掩码凭据存在性指示；业务背景：替代 maskedSecret 安全标示凭据就绪态（T01b）；影响范围：shared/rpc.ts、imports/
   skipCode: ImportPreviewSkipCodeSchema.optional(), // 改动原因：结构化跳过原因码；业务背景：供单测与前端精准判定跳过原因（T01b）；影响范围：shared/rpc.ts、imports/
 });

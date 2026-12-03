@@ -20,7 +20,14 @@ import {
   writeFileAtomic,
 } from "../atomic-fs"; // 引入原子写盘、锚点、单次预加载与哈希工具
 import { buildUnifiedDiff } from "../diff"; // 改动原因：接入纯 TS 有界 LCS Unified Diff 引擎（03 §5.1）；影响范围：adapters/types.ts
-import { isSensitiveConfigKey, type Redactor } from "../redactor"; // 引入统一脱敏器与敏感键名判定（修复 S03）
+import {
+  ENV_REF_POINTER_KEYS,
+  isEnvPlaceholderValue,
+  isSafeEnvConfigKey,
+  isSensitiveConfigKey,
+  SAFE_HTTP_HEADER_NAMES,
+  type Redactor,
+} from "../redactor"; // 引入统一脱敏器与敏感键名判定（修复 S03 / P1-2）
 import { redactTomlPair } from "../toml-redactor"; // 改动原因：接入原生 TOML 双侧共享保格式脱敏引擎（03 §5.2）；影响范围：adapters/types.ts
 
 // 改动原因：冻结 ClientAdapter 统一接口与 6 适配器共用纯工具（只读 JSON 加载、六态聚合、有效指纹计算与脱敏差异生成）；业务背景：统一 6 目标语义并消除重复样板（03 §2.5/§4.2.1）；影响范围：server/core/adapters/、takeover-tx.ts、M4
@@ -168,6 +175,184 @@ export function resolveTokenFromConfigValue( // 按各客户端真实语法（${
   return { token: withoutBearer, source: "inline" }; // 非占位符视为静态内联 Token
 }
 
+function registerSecretValue(redactor: Redactor, rawValue: unknown): void { // 注册敏感字符串及其去 Bearer 裸凭据体到本次预览作用域脱敏器
+  if (typeof rawValue !== "string") return;
+  const trimmed = rawValue.trim();
+  if (!trimmed || isEnvPlaceholderValue(trimmed)) return;
+  redactor.registerSecret(trimmed);
+  if (/^Bearer\s+/i.test(trimmed)) {
+    const bare = trimmed.replace(/^Bearer\s+/i, "").trim();
+    if (bare) redactor.registerSecret(bare);
+  }
+}
+
+function collectUrlEmbeddedSecrets(redactor: Redactor, value: string): void { // 提取 URL userinfo 密码或敏感查询参数值（防未登记 URL 凭据泄露）
+  const userInfoMatch = /:\/\/[^/\s:@]+:([^/\s@]+)@/.exec(value);
+  if (userInfoMatch?.[1]) redactor.registerSecret(userInfoMatch[1]);
+  const queryPattern = /[?&](?:api[_-]?key|token|password|passwd|secret|auth)=([^&\s"'#]+)/gi;
+  for (const match of value.matchAll(queryPattern)) {
+    if (match[1]) redactor.registerSecret(match[1]);
+  }
+}
+
+function collectCommandArgSecrets(redactor: Redactor, args: readonly unknown[]): void { // 从命令行参数数组提取未登记凭据值
+  let expectNextSecret = false;
+  for (const item of args) {
+    if (expectNextSecret) {
+      expectNextSecret = false;
+      if (typeof item === "string") {
+        registerSecretValue(redactor, item);
+      } else if (item && typeof item === "object") {
+        collectSecretsFromStructuredConfig(item, redactor);
+      }
+      continue;
+    }
+    if (typeof item !== "string") {
+      if (item && typeof item === "object") collectSecretsFromStructuredConfig(item, redactor);
+      continue;
+    }
+    const flagEq = /^--?([A-Za-z0-9_.-]+)=(.*)$/.exec(item);
+    if (flagEq?.[1]) {
+      const lower = flagEq[1].toLowerCase();
+      if (lower === "header" || flagEq[1] === "H") {
+        const colonIdx = (flagEq[2] ?? "").indexOf(":");
+        if (colonIdx > 0) {
+          const headerName = (flagEq[2] ?? "").slice(0, colonIdx).trim().toLowerCase();
+          const headerVal = (flagEq[2] ?? "").slice(colonIdx + 1).trim();
+          if (!SAFE_HTTP_HEADER_NAMES.has(headerName)) registerSecretValue(redactor, headerVal);
+        }
+      } else if (lower === "env" || flagEq[1] === "e") {
+        const eqIdx = (flagEq[2] ?? "").indexOf("=");
+        if (eqIdx > 0) {
+          const envKey = (flagEq[2] ?? "").slice(0, eqIdx).trim();
+          const envVal = (flagEq[2] ?? "").slice(eqIdx + 1);
+          if (!isSafeEnvConfigKey(envKey) || isSensitiveConfigKey(envKey)) registerSecretValue(redactor, envVal);
+        }
+      } else if (isSensitiveConfigKey(flagEq[1])) {
+        registerSecretValue(redactor, flagEq[2]);
+      } else {
+        collectUrlEmbeddedSecrets(redactor, item);
+      }
+      continue;
+    }
+    const standaloneFlag = /^--?([A-Za-z0-9_.-]+)$/.exec(item);
+    if (standaloneFlag?.[1]) {
+      const lower = standaloneFlag[1].toLowerCase();
+      if (lower === "header" || item === "-H" || lower === "env" || item === "-e" || isSensitiveConfigKey(standaloneFlag[1])) {
+        expectNextSecret = true;
+      }
+      continue;
+    }
+    const kvMatch = /^([A-Za-z_][A-Za-z0-9_.-]*)=(.*)$/.exec(item);
+    if (kvMatch?.[1] && isSensitiveConfigKey(kvMatch[1])) {
+      registerSecretValue(redactor, kvMatch[2]);
+      continue;
+    }
+    collectUrlEmbeddedSecrets(redactor, item);
+  }
+}
+
+export function collectSecretsFromStructuredConfig( // 从目标配置结构中提取未登记明文凭据，加入本次预览作用域 Redactor（P1-2）
+  value: unknown,
+  redactor: Redactor,
+  parentContainer?: "headers" | "env",
+): void {
+  if (typeof value === "string") {
+    collectUrlEmbeddedSecrets(redactor, value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectSecretsFromStructuredConfig(item, redactor);
+    }
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    const lowerKey = key.toLowerCase();
+    const isEnvPointerName =
+      typeof val === "string" &&
+      ENV_REF_POINTER_KEYS.has(lowerKey) &&
+      /^[A-Z][A-Z0-9_]{1,63}$/.test(val.trim());
+    const isPlaceholder = typeof val === "string" && isEnvPlaceholderValue(val);
+    const isSensitive =
+      !isEnvPointerName &&
+      !isPlaceholder &&
+      (isSensitiveConfigKey(key) ||
+        (parentContainer === "headers" && !SAFE_HTTP_HEADER_NAMES.has(lowerKey)) ||
+        (parentContainer === "env" && !isSafeEnvConfigKey(key)));
+
+    if (isSensitive) {
+      if (typeof val === "string") {
+        registerSecretValue(redactor, val);
+      } else if (val && typeof val === "object") {
+        collectSecretsFromStructuredConfig(val, redactor, parentContainer);
+      }
+      continue;
+    }
+
+    if (
+      Array.isArray(val) &&
+      (lowerKey === "command" || lowerKey === "args" || lowerKey === "argv" || lowerKey === "commandargs" || lowerKey === "cmd_args")
+    ) {
+      collectCommandArgSecrets(redactor, val);
+      continue;
+    }
+
+    if (typeof val === "string") {
+      collectUrlEmbeddedSecrets(redactor, val);
+    } else if (val && typeof val === "object") {
+      const childContainer: "headers" | "env" | undefined =
+        lowerKey === "headers" || lowerKey === "http_headers" || lowerKey === "httpheaders"
+          ? "headers"
+          : lowerKey === "env"
+            ? "env"
+            : undefined;
+      collectSecretsFromStructuredConfig(val, redactor, childContainer);
+    }
+  }
+}
+
+export function createPreviewScopedRedactor( // 为单次接管预览创建隔离脱敏器：继承全局已登记凭据并纳入目标配置自带未登记明文凭据（P1-2）
+  baseRedactor: Redactor,
+  parsedConfigs: readonly (Record<string, unknown> | null | undefined)[],
+): Redactor {
+  const scoped = baseRedactor.clone();
+  for (const cfg of parsedConfigs) {
+    if (cfg) {
+      collectSecretsFromStructuredConfig(cfg, scoped);
+    }
+  }
+  return scoped;
+}
+
+export function formatSafeJsonParseError(err: unknown): string { // 仅提取行列/位置号，绝不在 PARSE_ERROR 中回显原始 JSON 片段（P1-2）
+  const msg = err instanceof Error ? err.message : "";
+  const lineCol = /\bline\s+(\d+)\s+column\s+(\d+)\b/i.exec(msg);
+  if (lineCol?.[1] && lineCol[2]) {
+    return `JSON 语法错误（第 ${lineCol[1]} 行第 ${lineCol[2]} 列）`;
+  }
+  const pos = /\bposition\s+(\d+)\b/i.exec(msg);
+  if (pos?.[1]) {
+    return `JSON 语法错误（偏移位置 ${pos[1]}）`;
+  }
+  return "JSON 语法错误";
+}
+
+export function formatSafeTomlParseError(err: unknown): string { // 仅提取行列号，绝不在 PARSE_ERROR 中回显原始 TOML 片段（P1-2）
+  const e = err as { line?: unknown; column?: unknown; message?: unknown };
+  if (typeof e?.line === "number" && typeof e?.column === "number") {
+    return `TOML 语法错误（第 ${e.line} 行第 ${e.column} 列）`;
+  }
+  const msg = typeof e?.message === "string" ? e.message : "";
+  const lineCol = /\bline\s+(\d+)[,\s]+column\s+(\d+)\b/i.exec(msg);
+  if (lineCol?.[1] && lineCol[2]) {
+    return `TOML 语法错误（第 ${lineCol[1]} 行第 ${lineCol[2]} 列）`;
+  }
+  return "TOML 语法错误";
+}
+
 export type JsonReadResult =
   | { kind: "missing"; rawText: null; data: null } // 文件不存在
   | { kind: "ok"; rawText: string; data: Record<string, unknown> } // 合法 JSON 对象
@@ -191,7 +376,8 @@ export async function readJsonObjectSafe(
       if ((err as NodeJS.ErrnoException).code === "ENOENT") { // 缺失返回 missing
         return { kind: "missing", rawText: null, data: null };
       }
-      return { kind: "parse_error", rawText: "", message: (err as Error)?.message ?? String(err) }; // 其他读取错误视作解析阻断
+      const code = (err as NodeJS.ErrnoException).code;
+      return { kind: "parse_error", rawText: "", message: code ? `配置文件读取失败 (${code})` : "配置文件读取失败" }; // 绝不透传可能含源文本的底层错误原文
     }
   }
   try {
@@ -201,7 +387,7 @@ export async function readJsonObjectSafe(
     }
     return { kind: "ok", rawText, data: parsed as Record<string, unknown> }; // 返回解析成功对象
   } catch (err) {
-    return { kind: "parse_error", rawText, message: (err as Error)?.message ?? "JSON 语法错误" }; // 捕获语法损坏
+    return { kind: "parse_error", rawText, message: formatSafeJsonParseError(err) }; // 捕获语法损坏并仅输出稳定脱敏摘要（P1-2）
   }
 }
 

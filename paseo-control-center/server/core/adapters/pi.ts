@@ -16,6 +16,7 @@ import {
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  createPreviewScopedRedactor, // 改动原因：预览作用域纳入 Pi 三文件自带未登记凭据（P1-2）；影响范围：pi.ts
   preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
@@ -434,22 +435,30 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     const diffs: PreviewFileDiff[] = [];
     const warnings: string[] = []; // 改动原因：收集 providers 保留项告警并在允许预览返回时透传（T02b-1）；影响范围：pi.ts
 
-    if (dims.includes("providers")) {
-      const modelsPath = this.paths.piModelsPath();
-      const settingsPath = this.paths.piSettingsPath();
-      const [modelsRes, settingsRes] = await Promise.all([
-        readJsonObjectSafe(modelsPath, preloaded),
-        readJsonObjectSafe(settingsPath, preloaded),
-      ]);
-      if (modelsRes.kind === "parse_error") {
-        return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi models.json 语法错误: ${modelsRes.message}` };
-      }
-      if (settingsRes.kind === "parse_error") {
-        return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi settings.json 语法错误: ${settingsRes.message}` };
-      }
-      const settingsPlan = this.buildNextSettings(settingsRes.data, ctx); // 先算 settings 迁移结果以确定是否仍有未迁移 magpie/*
+    const modelsPath = this.paths.piModelsPath();
+    const settingsPath = this.paths.piSettingsPath();
+    const mcpPath = this.paths.piMcpPath();
+    const [modelsRes, settingsRes] = dims.includes("providers")
+      ? await Promise.all([readJsonObjectSafe(modelsPath, preloaded), readJsonObjectSafe(settingsPath, preloaded)])
+      : [null, null];
+    if (modelsRes?.kind === "parse_error") {
+      return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi models.json 语法错误: ${modelsRes.message}` };
+    }
+    if (settingsRes?.kind === "parse_error") {
+      return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi settings.json 语法错误: ${settingsRes.message}` };
+    }
+    const mcpRes = dims.includes("mcp") ? await readJsonObjectSafe(mcpPath, preloaded) : null;
+    if (mcpRes?.kind === "parse_error") {
+      return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi mcp.json 语法错误: ${mcpRes.message}` };
+    }
+
+    const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [modelsRes?.data, settingsRes?.data, mcpRes?.data]); // 将 Pi 配置文件中自带未登记凭据纳入本次预览作用域脱敏器（P1-2）
+    const scopedCtx: TakeoverWriteContext = { ...ctx, redactor: scopedRedactor };
+
+    if (dims.includes("providers") && modelsRes && settingsRes) {
+      const settingsPlan = this.buildNextSettings(settingsRes.data, scopedCtx); // 先算 settings 迁移结果以确定是否仍有未迁移 magpie/*
       warnings.push(...settingsPlan.warnings); // 收集保留项告警
-      const nextModels = `${JSON.stringify(this.buildNextModels(modelsRes.data, ctx, settingsPlan.hasUnmigratedMagpie), null, 2)}\n`;
+      const nextModels = `${JSON.stringify(this.buildNextModels(modelsRes.data, scopedCtx, settingsPlan.hasUnmigratedMagpie), null, 2)}\n`;
       const nextSettings = `${JSON.stringify(settingsPlan.nextSettings, null, 2)}\n`;
       diffs.push(
         buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出 models.json 完整 DTO（T02b-1）；影响范围：pi.ts
@@ -458,7 +467,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
           willCreate: modelsRes.kind === "missing", // 本次是否新建
           beforeText: modelsRes.rawText, // 变更前文本
           afterText: nextModels, // 变更后文本
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 共享预览作用域脱敏器
           dimension: "providers", // 标注所属 providers 维度
         }),
         buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出 settings.json 完整 DTO（T02b-1）；影响范围：pi.ts
@@ -467,19 +476,14 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
           willCreate: settingsRes.kind === "missing", // 本次是否新建
           beforeText: settingsRes.rawText, // 变更前文本
           afterText: nextSettings, // 变更后文本
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 共享预览作用域脱敏器
           dimension: "providers", // 标注所属 providers 维度
         }),
       );
     }
 
-    if (dims.includes("mcp")) {
-      const mcpPath = this.paths.piMcpPath();
-      const mcpRes = await readJsonObjectSafe(mcpPath, preloaded);
-      if (mcpRes.kind === "parse_error") {
-        return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Pi mcp.json 语法错误: ${mcpRes.message}` };
-      }
-      const nextMcp = `${JSON.stringify(this.buildNextMcp(mcpRes.data, ctx), null, 2)}\n`;
+    if (dims.includes("mcp") && mcpRes) {
+      const nextMcp = `${JSON.stringify(this.buildNextMcp(mcpRes.data, scopedCtx), null, 2)}\n`;
       diffs.push(
         buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出 mcp.json 完整 DTO（T02b-1）；影响范围：pi.ts
           path: mcpPath, // Pi mcp.json 路径
@@ -487,13 +491,13 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
           willCreate: mcpRes.kind === "missing", // 本次是否新建
           beforeText: mcpRes.rawText, // 变更前文本
           afterText: nextMcp, // 变更后文本
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 共享预览作用域脱敏器
           dimension: "mcp", // 标注所属 mcp 维度
         }),
       );
     }
 
-    const uniqueWarnings = [...new Set(warnings.map((w) => ctx.redactor.redactString(w)))]; // 去重并脱敏保留项告警
+    const uniqueWarnings = [...new Set(warnings.map((w) => scopedRedactor.redactString(w)))]; // 去重并脱敏保留项告警
     return {
       ok: true,
       allowed: true,

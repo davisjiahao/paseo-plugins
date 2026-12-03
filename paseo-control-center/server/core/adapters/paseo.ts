@@ -15,6 +15,7 @@ import {
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  createPreviewScopedRedactor, // 改动原因：预览作用域纳入 Paseo config.json 自带未登记凭据（P1-2）；影响范围：paseo.ts
   preloadManagedFiles,
   readJsonObjectSafe,
   writeManagedTargetFile,
@@ -194,6 +195,7 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
     }
 
     const expectedFiles = await anchorsFromPreloaded([filePath], preloaded);
+    const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [readRes.data]); // 纳入 Paseo config.json 自带未登记凭据（P1-2）
     const nextText = `${JSON.stringify(this.buildNextConfig(readRes.data), null, 2)}\n`;
     return {
       ok: true,
@@ -208,7 +210,7 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
           willCreate: readRes.kind === "missing", // 本次是否新建
           beforeText: readRes.rawText, // 变更前文本
           afterText: nextText, // 变更后文本
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 本次预览作用域脱敏器
           dimension: "providers", // Paseo 固定归属 providers 维度
         }),
       ],

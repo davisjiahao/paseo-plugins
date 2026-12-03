@@ -104,6 +104,10 @@ function hash(value: unknown): string { // 摘要只在服务端用于判重与�
   return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex"); // 固定长度避免返回源数据
 }
 
+function sha256Prefix(value: string, length = 16): string { // 不可逆短摘要用于生成公开条目标识，避免泄露源 loginId
+  return crypto.createHash("sha256").update(value).digest("hex").slice(0, length); // 仅输出十六进制哈希前缀
+}
+
 export function normalizeProviderKey(protocol: string, label: string): string { // 协议与不区分大小写的标签共同判重
   return `${protocol}:${label.trim().toLowerCase()}`; // 不影响展示大小写
 }
@@ -193,7 +197,7 @@ function candidate(ctx: ImportReaderContext, sourceId: SourceReader["sourceId"],
       unsupportedReason = "上游地址缺失或格式不合法"; // 返回可操作的固定说明
     }
   }
-  const itemId = fields.explicitItemId ?? `${sourceId}:provider:${hash(id)}`; // 改动原因：支持稳定显式 itemId（如 magpie-login:zcode:<loginId>），其余保持哈希匿名化（T01b）；影响范围：provider-readers.ts
+  const itemId = fields.explicitItemId ?? `${sourceId}:provider:${hash(id)}`; // 改动原因：支持稳定脱敏显式 itemId（如 magpie-login:zcode:<sha256>），其余保持哈希匿名化（P1-1）；影响范围：provider-readers.ts
   const rawModelIds = fields.models ?? []; // 无显式模型时允许用户补录
   const rawModelMetadata = normalizeProviderModelMetadata(rawModelIds, fields.modelMetadata); // 统一归一化并丢弃空记录
   // 改动原因：用多编码凭据检测拦截模型 ID/显示名中的编码变体并始终隔离候选模型字段，防 preview 泄露；影响范围：imports/provider-readers.ts
@@ -533,11 +537,12 @@ function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugi
   return sorted.map((rawEntry) => {
     const rec = record(rawEntry);
     const loginId = str(rec.loginId) ?? "";
+    const loginIdHash = loginId ? sha256Prefix(loginId) : ""; // 绝不将原始 loginId 拼接进公开 itemId/dependencyIds，防止凭据泄露（P1-1）
     const rawApiKey = str(rec.apiKey);
     const rawAccessToken = str(rec.access_token) ?? str(rec.token);
     const rawLabel = str(rec.name) ?? (loginId || "ZCode");
 
-    let explicitItemId = loginId ? `magpie-login:zcode:${loginId}` : `magpie-login:zcode:missing:${dupSeq + 1}`;
+    let explicitItemId = loginId ? `magpie-login:zcode:${loginIdHash}` : `magpie-login:zcode:missing:${dupSeq + 1}`;
     let skipCode: ImportPreviewSkipCode | undefined;
     let unsupportedReason: string | undefined;
 
@@ -547,7 +552,7 @@ function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugi
       unsupportedReason = "ZCode 登录记录缺少 loginId，已跳过";
     } else if (seenLoginIds.has(loginId)) {
       dupSeq += 1;
-      explicitItemId = `magpie-login:zcode:${loginId}:dup:${dupSeq}`;
+      explicitItemId = `magpie-login:zcode:${loginIdHash}:dup:${dupSeq}`;
       skipCode = "DUPLICATE_LOGIN_ID";
       unsupportedReason = "ZCode 登录记录存在重复 loginId，已拒绝冲突项";
     } else {

@@ -2218,10 +2218,16 @@ test("TC-PCCUX-pcc-003A: Magpie 物理路径 O_NOFOLLOW/fstat TOCTOU 防护、so
       const mpItems = magpieSource.items as any[];
       const zcodeSelectable = mpItems.filter((i) => i.itemId.startsWith("magpie-login:zcode:") && i.selectable);
       assert.deepEqual(
-        zcodeSelectable.map((i) => i.itemId),
-        ["magpie-login:zcode:zcode-max", "magpie-login:zcode:zcode-pro"],
+        zcodeSelectable.map((i) => i.safeName),
+        ["ZCode Max", "ZCode Pro"],
         "仅 on === true 静态 Key 按 order 升序 + loginId 字典序入选",
       );
+      for (const item of zcodeSelectable) {
+        assert.match(item.itemId, /^magpie-login:zcode:[0-9a-f]{16}$/, "公开 itemId 必须使用不可逆哈希前缀");
+        assert.equal(item.itemId.includes("zcode-max"), false);
+        assert.equal(item.itemId.includes("zcode-pro"), false);
+      }
+      const zcodeMaxPreview = zcodeSelectable.find((i) => i.safeName === "ZCode Max")!;
       assert.equal(zcodeSelectable[0].secretStatus, "present");
       assert.equal("maskedSecret" in zcodeSelectable[0], false);
 
@@ -2240,7 +2246,7 @@ test("TC-PCCUX-pcc-003A: Magpie 物理路径 O_NOFOLLOW/fstat TOCTOU 防护、so
       const simpleGroup = mpItems.find((i) => i.kind === "routing_group" && i.normalizedKey === "group/simple");
       assert.ok(normalGroup && simpleGroup, "必须预览 normal 与 simple 路由组");
       assert.ok(Array.isArray(normalGroup.dependencyIds) && normalGroup.dependencyIds.length >= 2);
-      assert.ok(Array.isArray(simpleGroup.dependencyIds) && simpleGroup.dependencyIds.includes("magpie-login:zcode:zcode-max"));
+      assert.ok(Array.isArray(simpleGroup.dependencyIds) && simpleGroup.dependencyIds.includes(zcodeMaxPreview.itemId));
 
       // 3. TOCTOU 反例 ①：onAfterMagpiePathCheck 在预检后将 logins.json 替换为指向沙箱外哨兵的符号链接
       hookMode = "symlink";
@@ -2255,7 +2261,7 @@ test("TC-PCCUX-pcc-003A: Magpie 物理路径 O_NOFOLLOW/fstat TOCTOU 防护、so
       // 在 apply 阶段也触发 TOCTOU 符号链接逃逸
       const toctouApplyRes = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
         previewToken: preview.previewToken,
-        itemIds: ["magpie-login:zcode:zcode-max"],
+        itemIds: [zcodeMaxPreview.itemId],
       });
       assert.equal(toctouApplyRes.ok, false);
       assert.match(`${toctouApplyRes.code} ${toctouApplyRes.message}`, /INVALID_SOURCE_PATH/);
@@ -2357,9 +2363,10 @@ test("TC-PCCUX-pcc-003B: Magpie 导入完整错误矩阵、Vault/Config 双分�
       await writeFixtureFile(path.join(magpieDir, "plugin-providers.json"), JSON.stringify(fixture.pluginProvidersJson, null, 2));
 
       // 3. 未知/LRU 淘汰 token -> PREVIEW_NOT_FOUND
+      const zcodeMaxUntrusted = untrustedItems.find((i) => i.kind === "provider" && i.safeName === "ZCode Max");
       const notFoundRes = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
         previewToken: "non-existent-preview-token",
-        itemIds: ["magpie-login:zcode:zcode-max"],
+        itemIds: [zcodeMaxUntrusted?.itemId ?? "magpie-login:zcode:nonexistent-token-check"],
       });
       assert.equal(notFoundRes.ok, false);
       assert.equal(notFoundRes.code, "PREVIEW_NOT_FOUND");
@@ -2367,7 +2374,7 @@ test("TC-PCCUX-pcc-003B: Magpie 导入完整错误矩阵、Vault/Config 双分�
       // 4. 未知/篡改 itemId -> 批级 { ok: false, code: "UNKNOWN_ITEM_ID", invalidItemIds } 且零写盘
       const previewValid = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {});
       const validMpItems = previewValid.sources.find((s: any) => s.sourceId === "magpie").items as any[];
-      const zcodeMaxItem = validMpItems.find((i) => i.itemId === "magpie-login:zcode:zcode-max");
+      const zcodeMaxItem = validMpItems.find((i) => i.kind === "provider" && i.safeName === "ZCode Max");
       const kimiItem = validMpItems.find((i) => i.kind === "provider" && i.safeName === "Kimi Code");
       const normalGroup = validMpItems.find((i) => i.kind === "routing_group" && i.normalizedKey === "group/normal");
       const simpleGroup = validMpItems.find((i) => i.kind === "routing_group" && i.normalizedKey === "group/simple");
@@ -2414,7 +2421,7 @@ test("TC-PCCUX-pcc-003B: Magpie 导入完整错误矩阵、Vault/Config 双分�
         await writeFixtureFile(path.join(magpieDir, dc.file), JSON.stringify(dc.mutate(origRaw), null, 2));
         const driftRes = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
           previewToken: prevD.previewToken,
-          itemIds: ["magpie-login:zcode:zcode-max"],
+          itemIds: [zcodeMaxItem.itemId],
         });
         assert.equal(driftRes.ok, false);
         assert.equal(driftRes.code, "SOURCE_DRIFT", `${dc.file} 漂移必须返回 SOURCE_DRIFT`);
@@ -2578,7 +2585,7 @@ test("TC-PCCUX-pcc-003B: Magpie 导入完整错误矩阵、Vault/Config 双分�
       const prevConflict = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", { sourceIds: ["magpie"] });
       const zcodeProItem = prevConflict.sources
         .find((s: any) => s.sourceId === "magpie")
-        .items.find((i: any) => i.itemId === "magpie-login:zcode:zcode-pro");
+        .items.find((i: any) => i.kind === "provider" && i.safeName === "ZCode Pro");
       assert.equal(zcodeProItem?.status, "conflict");
       const conflictApply = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
         previewToken: prevConflict.previewToken,
@@ -2645,6 +2652,13 @@ test("CR P1-1/P1-2 · Magpie 路由组跨条目凭据隔离、成员歧义拒绝
                 { id: "k1", key: `sk-multi-1-${runId}` },
               ],
               models: ["gpt-4.1"],
+            },
+            {
+              id: "prov-concurrent",
+              name: "Concurrent Import Provider",
+              chat: "https://api.concurrent.example.com/v1",
+              key: `sk-concurrent-${runId}`,
+              models: ["gpt-4o-mini"],
             },
           ],
           groups: [
@@ -2740,6 +2754,308 @@ test("CR P1-1/P1-2 · Magpie 路由组跨条目凭据隔离、成员歧义拒绝
         runtime.ctx.secrets.get(stagingRef),
         `sk-staging-${runId}`,
         "QuickImportService 不得误删其他账号的版本化轮换暂存键",
+      );
+
+      // P1-3 并发轮换回归：真实导入 acct_imp_* 账号 -> 发起 upsert_account 写 :v2 后、store.mutate 前暂停 -> 并发执行第二笔 pcc.import.apply -> 放行提交 -> 断言 :v2 密钥在导入期间与提交后均存活有效
+      const cleanProvItem = magpieSource.items.find((i: any) => i.kind === "provider" && i.safeName === "Clean Provider");
+      assert.ok(cleanProvItem, "应存在可导入的 Clean Provider 条目");
+      const firstApply = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: [cleanProvItem.itemId],
+      });
+      assert.equal(firstApply.ok, true);
+      assert.equal(firstApply.summary.imported, 1);
+
+      const listedAfterFirst = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      const importedAcct = listedAfterFirst.accounts.find((a: any) => a.accountId.startsWith("acct_imp_") && a.label === "Clean Provider");
+      assert.ok(importedAcct, "应创建确定性 acct_imp_* 账号");
+
+      const expectedV2Ref = `provider:${importedAcct.accountId}:api_key:v2`;
+      const rotatedSecret = `sk-rotated-v2-${runId}-secret`;
+      const enteredV2 = createDeferred<void>();
+      const releaseV2 = createDeferred<void>();
+      const origSecretsSet = runtime.ctx.secrets.set.bind(runtime.ctx.secrets);
+      let v2Paused = false;
+      (runtime.ctx.secrets as unknown as { set: typeof runtime.ctx.secrets.set }).set = async (ref, kind, value) => {
+        await origSecretsSet(ref, kind, value);
+        if (ref === expectedV2Ref && !v2Paused) {
+          v2Paused = true;
+          enteredV2.resolve();
+          await releaseV2.promise;
+        }
+      };
+
+      const rotatePromise = sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.upsert_account", {
+        accountId: importedAcct.accountId,
+        label: importedAcct.label,
+        protocol: importedAcct.protocol,
+        baseUrl: importedAcct.baseUrl,
+        apiKey: rotatedSecret,
+        models: importedAcct.models,
+      });
+
+      await enteredV2.promise;
+      assert.equal(runtime.ctx.secrets.get(expectedV2Ref), rotatedSecret, "写 :v2 后尚未 store.mutate 时新密钥已入 Vault");
+
+      // 在 upsert_account 暂停于写 :v2 后、store.mutate 前期间，并发执行第二笔 pcc.import.apply（触发孤立键清理扫描）
+      const secondPreview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        sourceIds: ["magpie"],
+      });
+      const secondMpItems = secondPreview.sources.find((s: any) => s.sourceId === "magpie").items as any[];
+      const secondClean = secondMpItems.find((i: any) => i.kind === "provider" && i.safeName === "Clean Provider");
+      const secondConcurrentItem = secondMpItems.find(
+        (i: any) => i.kind === "provider" && i.safeName === "Concurrent Import Provider",
+      );
+      assert.equal(secondClean?.status, "existing");
+      assert.ok(secondConcurrentItem, "应存在未导入的 Concurrent Import Provider 供并发第二笔导入");
+      const concurrentApply = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: secondPreview.previewToken,
+        itemIds: [secondConcurrentItem.itemId],
+      });
+      assert.equal(concurrentApply.ok, true);
+      assert.equal(concurrentApply.summary.imported, 1);
+      assert.equal(
+        runtime.ctx.secrets.get(expectedV2Ref),
+        rotatedSecret,
+        "并发执行第二笔 pcc.import.apply 期间不得误删正在轮换的 :v2 密钥",
+      );
+
+      releaseV2.resolve();
+      (runtime.ctx.secrets as unknown as { set: typeof runtime.ctx.secrets.set }).set = origSecretsSet;
+      const rotateResult = await rotatePromise;
+      assert.equal(rotateResult.ok, true);
+      assert.equal(
+        runtime.ctx.secrets.get(expectedV2Ref),
+        rotatedSecret,
+        "轮换提交完成后 :v2 密钥必须持续存活有效",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test("CR R2 P1-1 · 启用 ZCode 登录且 loginId 含合成凭据时预览与组导入响应 DTO 零明文泄露", async () => {
+  const runId = crypto.randomBytes(4).toString("hex");
+  const sandbox = await createTestSandbox({ runId: `cr-r2-p1-1-${runId}` });
+  const loginCredSentinel = `sk-zcode-loginid-cred-${runId}`;
+  const zcodeApiKeySentinel = `sk-zcode-apikey-${runId}`;
+
+  try {
+    const magpieDir = sandbox.paths.magpieDir();
+    await fs.mkdir(magpieDir, { recursive: true });
+    await writeFixtureFile(
+      path.join(magpieDir, "providers.json"),
+      JSON.stringify(
+        {
+          providers: [
+            {
+              id: "zcode",
+              name: "ZCode",
+              models: ["GLM-5.4"],
+            },
+          ],
+          groups: [
+            {
+              id: "grp-zcode-only",
+              name: "ZCode Route",
+              modelAlias: "group/zcode-only",
+              members: ["zcode/GLM-5.4:max"],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+    await writeFixtureFile(
+      path.join(magpieDir, "plugin-providers.json"),
+      JSON.stringify(
+        {
+          zcode: {
+            id: "zcode",
+            baseURL: "https://open.bigmodel.cn/api/anthropic/v1",
+            models: { "GLM-5.4": {} },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    await writeFixtureFile(
+      path.join(magpieDir, "logins.json"),
+      JSON.stringify(
+        {
+          "plugin:zcode": [
+            {
+              loginId: loginCredSentinel,
+              name: "ZCode Synthetic Account",
+              on: true,
+              order: 1,
+              apiKey: zcodeApiKeySentinel,
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+
+    const runtime = sandbox.createServer({
+      initialPort: 0,
+      autoStartHttp: false,
+      modules: [
+        createProvidersModuleRegistrar({}),
+        registerMcpModule,
+        registerSkillsModule,
+        registerHooksModule,
+        createImportsModuleRegistrar([], {}),
+      ],
+    });
+    await runtime.readyPromise;
+    try {
+      const preview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        sourceIds: ["magpie"],
+      });
+      assert.equal(preview.ok, true);
+      const previewJson = JSON.stringify(preview);
+      for (const secret of [loginCredSentinel, zcodeApiKeySentinel]) {
+        for (const variant of secretVariants(secret)) {
+          assert.equal(previewJson.includes(variant), false, `预览 DTO（含 itemId 与 dependencyIds）不得泄露凭据变体: ${variant}`);
+        }
+      }
+
+      const mpItems = preview.sources.find((s: any) => s.sourceId === "magpie").items as any[];
+      const zcodeItem = mpItems.find((i) => i.kind === "provider" && i.safeName === "ZCode Synthetic Account");
+      const groupItem = mpItems.find((i) => i.kind === "routing_group" && i.normalizedKey === "group/zcode-only");
+      assert.ok(zcodeItem && groupItem);
+      assert.match(zcodeItem.itemId, /^magpie-login:zcode:[0-9a-f]{16}$/);
+      assert.equal(groupItem.dependencyIds.includes(zcodeItem.itemId), true);
+
+      const applyRes = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: [zcodeItem.itemId, groupItem.itemId],
+      });
+      assert.equal(applyRes.ok, true);
+      assert.equal(applyRes.summary.imported, 2);
+      const applyJson = JSON.stringify(applyRes);
+      for (const secret of [loginCredSentinel, zcodeApiKeySentinel]) {
+        for (const variant of secretVariants(secret)) {
+          assert.equal(applyJson.includes(variant), false, `组导入响应 DTO 不得泄露凭据变体: ${variant}`);
+        }
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test("CR R2 P1-7 · 两个独立成员共享同一端点时预览、联动勾选与按原成员顺序提交回归", async () => {
+  const runId = crypto.randomBytes(4).toString("hex");
+  const sandbox = await createTestSandbox({ runId: `cr-r2-p1-7-${runId}` });
+  const { toggleImportItemSelection } = await import("../../client/shell/quick-import-helpers");
+
+  try {
+    const magpieDir = sandbox.paths.magpieDir();
+    await fs.mkdir(magpieDir, { recursive: true });
+    await writeFixtureFile(
+      path.join(magpieDir, "providers.json"),
+      JSON.stringify(
+        {
+          providers: [
+            {
+              id: "prov-first",
+              name: "Shared Endpoint Alpha",
+              chat: "https://shared-endpoint.example.com/v1",
+              key: `sk-shared-alpha-${runId}`,
+              models: ["gpt-4o"],
+            },
+            {
+              id: "prov-second",
+              name: "Shared Endpoint Beta",
+              chat: "https://shared-endpoint.example.com/v1",
+              key: `sk-shared-beta-${runId}`,
+              models: ["gpt-4.1"],
+            },
+          ],
+          groups: [
+            {
+              id: "grp-shared-ep",
+              name: "Shared Endpoint Order",
+              modelAlias: "group/shared-order",
+              members: ["prov-second/gpt-4.1", "prov-first/gpt-4o"],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+
+    const runtime = sandbox.createServer({
+      initialPort: 0,
+      autoStartHttp: false,
+      modules: [
+        createProvidersModuleRegistrar({}),
+        registerMcpModule,
+        registerSkillsModule,
+        registerHooksModule,
+        createImportsModuleRegistrar([], {}),
+      ],
+    });
+    await runtime.readyPromise;
+    try {
+      const preview = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.preview", {
+        sourceIds: ["magpie"],
+      });
+      assert.equal(preview.ok, true);
+      const mpItems = preview.sources.find((s: any) => s.sourceId === "magpie").items as any[];
+      const alphaItem = mpItems.find((i) => i.kind === "provider" && i.safeName === "Shared Endpoint Alpha");
+      const betaItem = mpItems.find((i) => i.kind === "provider" && i.safeName === "Shared Endpoint Beta");
+      const groupItem = mpItems.find((i) => i.kind === "routing_group" && i.normalizedKey === "group/shared-order");
+      assert.ok(alphaItem && betaItem && groupItem);
+      assert.equal(groupItem.dependencyGroups?.length, 2, "两个独立成员必须直出两个独立候选组");
+      assert.deepEqual(
+        groupItem.dependencyGroups.map((g: any) => g.candidateIds),
+        [[betaItem.itemId], [alphaItem.itemId]],
+        "dependencyGroups 必须严格保持源成员顺序（先 Beta 后 Alpha）",
+      );
+
+      // 模拟前端交互勾选路由组：仅靠 toggleImportItemSelection 自动补齐两个共享同端点的独立成员且无假歧义
+      const selectionOutcome = toggleImportItemSelection({
+        item: groupItem,
+        selectedIds: new Set(),
+        allItems: mpItems,
+      });
+      assert.equal(selectionOutcome.ambiguousCandidateGroups.length, 0, "共享同一端点的两个独立成员不得触发假歧义");
+      assert.equal(selectionOutcome.autoSelectedDependencies.length, 2);
+      assert.equal(selectionOutcome.nextSelectedIds.has(groupItem.itemId), true);
+      assert.equal(selectionOutcome.nextSelectedIds.has(alphaItem.itemId), true);
+      assert.equal(selectionOutcome.nextSelectedIds.has(betaItem.itemId), true);
+
+      const applyRes = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.import.apply", {
+        previewToken: preview.previewToken,
+        itemIds: [...selectionOutcome.nextSelectedIds],
+      });
+      assert.equal(applyRes.ok, true);
+      assert.equal(applyRes.summary.imported, 3);
+
+      const listed = await sandbox.host.invokeRpc<Record<string, unknown>, any>("pcc.providers.list", {});
+      const alphaAcct = listed.accounts.find((a: any) => a.label === "Shared Endpoint Alpha");
+      const betaAcct = listed.accounts.find((a: any) => a.label === "Shared Endpoint Beta");
+      const createdGroup = listed.groups.find((g: any) => g.modelAlias === "group/shared-order");
+      assert.ok(alphaAcct && betaAcct && createdGroup);
+      assert.deepEqual(
+        createdGroup.members,
+        [
+          { accountId: betaAcct.accountId, upstreamModel: "gpt-4.1" },
+          { accountId: alphaAcct.accountId, upstreamModel: "gpt-4o" },
+        ],
+        "提交后的路由组成员必须保持原始声明顺序（prov-second 在前，prov-first 在后）",
       );
     } finally {
       await runtime.dispose();

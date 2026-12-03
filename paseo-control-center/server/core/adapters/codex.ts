@@ -17,6 +17,8 @@ import {
   buildPreviewFileDiff, // 改动原因：接入结构化有界预览 Diff 与 TOML 保格式脱敏引擎（03 §5.1/§5.2）；业务背景：T02b-1；影响范围：codex.ts
   collectAnchors,
   computeEffectiveFingerprint,
+  createPreviewScopedRedactor, // 改动原因：预览作用域纳入 Codex config.toml 自带未登记凭据（P1-2）；影响范围：codex.ts
+  formatSafeTomlParseError, // 改动原因：TOML 解析错误仅输出行列号，绝不回显原始文本片段（P1-2）；影响范围：codex.ts
   preloadManagedFiles,
   resolveTokenFromConfigValue,
   writeManagedTargetFile,
@@ -50,14 +52,15 @@ async function readTomlSafe(
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         return { kind: "missing", rawText: null, data: null }; // 不存在返回 missing
       }
-      return { kind: "parse_error", rawText: "", message: (err as Error)?.message ?? String(err) };
+      const code = (err as NodeJS.ErrnoException).code;
+      return { kind: "parse_error", rawText: "", message: code ? `配置文件读取失败 (${code})` : "配置文件读取失败" };
     }
   }
   try {
     const parsed = parseToml(rawText) as Record<string, unknown>; // 全量 TOML 语法解析
     return { kind: "ok", rawText, data: parsed }; // 返回合法表对象
   } catch (err) {
-    return { kind: "parse_error", rawText, message: (err as Error)?.message ?? "TOML 语法错误" }; // 捕获语法错误
+    return { kind: "parse_error", rawText, message: formatSafeTomlParseError(err) }; // 捕获语法错误并输出稳定脱敏摘要（P1-2）
   }
 }
 
@@ -246,6 +249,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
     }
 
     const expectedFiles = await anchorsFromPreloaded([filePath], preloaded); // 从预加载派生版本锚点
+    const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [readRes.data]); // 纳入 Codex config.toml 自带未登记凭据（P1-2）
     const nextText = patchCodexConfigToml(readRes.rawText, {
       includeProviders: dims.includes("providers"),
       includeMcp: dims.includes("mcp"),
@@ -268,7 +272,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
           willCreate: readRes.kind === "missing", // 本次是否新建
           beforeText: readRes.rawText, // 变更前原文
           afterText: nextText, // 变更后原文
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 本次预览作用域脱敏器
           dimension: dims.includes("providers") ? "providers" : "mcp", // 标注主要所属维度
         }),
       ],

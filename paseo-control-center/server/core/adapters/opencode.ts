@@ -15,6 +15,7 @@ import {
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  createPreviewScopedRedactor, // 改动原因：预览作用域纳入目标配置自带未登记凭据，防止 warnings 与 diff 泄露（P1-2）；影响范围：opencode.ts
   preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
@@ -313,8 +314,10 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       return { ok: true, allowed: false, code: "PARSE_ERROR", message: `OpenCode 配置语法错误: ${readRes.message}` };
     }
     const expectedFiles = await anchorsFromPreloaded([filePath], preloaded);
-    const { nextConfig, warnings } = this.buildNextConfig(readRes.data, dims, ctx); // 改动原因：同步计算新配置与保留项告警（T02b-1）；影响范围：opencode.ts
-    const safeWarnings = [...new Set(warnings.map((w) => ctx.redactor.redactString(w)))];
+    const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [readRes.data]); // 将目标配置中未登记凭据纳入本次预览脱敏作用域（P1-2）
+    const scopedCtx: TakeoverWriteContext = { ...ctx, redactor: scopedRedactor };
+    const { nextConfig, warnings } = this.buildNextConfig(readRes.data, dims, scopedCtx); // 改动原因：同步计算新配置与保留项告警（T02b-1）；影响范围：opencode.ts
+    const safeWarnings = [...new Set(warnings.map((w) => scopedRedactor.redactString(w)))];
     const nextText = `${JSON.stringify(nextConfig, null, 2)}\n`;
     return {
       ok: true,
@@ -329,7 +332,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
           willCreate: readRes.kind === "missing", // 本次是否新建
           beforeText: readRes.rawText, // 变更前文本
           afterText: nextText, // 变更后文本
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 本次预览作用域共享脱敏器（含目标自带未登记凭据）
           dimension: dims.includes("providers") ? "providers" : "mcp", // 标注主要所属维度
         }),
       ],

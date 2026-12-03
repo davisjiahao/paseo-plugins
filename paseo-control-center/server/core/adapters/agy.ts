@@ -14,6 +14,7 @@ import {
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  createPreviewScopedRedactor, // 改动原因：预览作用域纳入 AGY mcp_config.json 自带未登记凭据（P1-2）；影响范围：agy.ts
   preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
@@ -201,6 +202,7 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
     }
 
     const expectedFiles = await anchorsFromPreloaded([filePath], preloaded); // 从预加载派生版本锚点
+    const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [readRes.data]); // 纳入 AGY mcp_config.json 自带未登记凭据（P1-2）
     const nextConfig = this.buildNextConfig(readRes.data, ctx); // 构造新配置
     const nextText = `${JSON.stringify(nextConfig, null, 2)}\n`; // 序列化新 JSON
 
@@ -217,7 +219,7 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
           willCreate: readRes.kind === "missing", // 本次是否新建
           beforeText: readRes.rawText, // 变更前文本
           afterText: nextText, // 变更后文本
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 本次预览作用域脱敏器
           dimension: "mcp", // AGY 固定归属 mcp 维度
         }),
       ],

@@ -16,6 +16,7 @@ import {
   clonePlainObject,
   collectAnchors,
   computeEffectiveFingerprint,
+  createPreviewScopedRedactor, // 改动原因：预览作用域纳入 Claude 配置自带未登记凭据（P1-2）；影响范围：claude.ts
   preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
@@ -275,41 +276,44 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
     const expectedFiles = await anchorsFromPreloaded(managedFiles, preloaded); // 从预加载派生精确版本锚点
     const diffs: PreviewFileDiff[] = []; // 收集脱敏 Diff
 
-    if (dims.includes("providers")) {
-      const filePath = this.paths.claudeSettingsPath();
-      const readRes = await readJsonObjectSafe(filePath, preloaded);
-      if (readRes.kind === "parse_error") {
-        return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Claude settings.json 语法错误: ${readRes.message}` };
-      }
-      const nextText = `${JSON.stringify(this.buildNextSettings(readRes.data, ctx), null, 2)}\n`;
+    const settingsPath = this.paths.claudeSettingsPath();
+    const claudeJsonPath = this.paths.claudeJsonPath();
+    const settingsRes = dims.includes("providers") ? await readJsonObjectSafe(settingsPath, preloaded) : null;
+    if (settingsRes?.kind === "parse_error") {
+      return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Claude settings.json 语法错误: ${settingsRes.message}` };
+    }
+    const claudeJsonRes = dims.includes("mcp") ? await readJsonObjectSafe(claudeJsonPath, preloaded) : null;
+    if (claudeJsonRes?.kind === "parse_error") {
+      return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Claude .claude.json 语法错误: ${claudeJsonRes.message}` };
+    }
+    const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [settingsRes?.data, claudeJsonRes?.data]); // 纳入 Claude 配置自带未登记凭据（P1-2）
+    const scopedCtx: TakeoverWriteContext = { ...ctx, redactor: scopedRedactor };
+
+    if (dims.includes("providers") && settingsRes) {
+      const nextText = `${JSON.stringify(this.buildNextSettings(settingsRes.data, scopedCtx), null, 2)}\n`;
       diffs.push(
         buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出完整 PreviewFileDiff DTO（T02b-1）；业务背景：满足 TC-006.3 与维度标识；影响范围：claude.ts
-          path: filePath, // Claude settings.json 路径
-          existed: readRes.kind === "ok", // 变更前是否存在
-          willCreate: readRes.kind === "missing", // 本次是否新建
-          beforeText: readRes.rawText, // 变更前文本
+          path: settingsPath, // Claude settings.json 路径
+          existed: settingsRes.kind === "ok", // 变更前是否存在
+          willCreate: settingsRes.kind === "missing", // 本次是否新建
+          beforeText: settingsRes.rawText, // 变更前文本
           afterText: nextText, // 变更后文本
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 本次预览作用域脱敏器
           dimension: "providers", // 标注所属 providers 维度
         }),
       );
     }
 
-    if (dims.includes("mcp")) {
-      const filePath = this.paths.claudeJsonPath();
-      const readRes = await readJsonObjectSafe(filePath, preloaded);
-      if (readRes.kind === "parse_error") {
-        return { ok: true, allowed: false, code: "PARSE_ERROR", message: `Claude .claude.json 语法错误: ${readRes.message}` };
-      }
-      const nextText = `${JSON.stringify(this.buildNextClaudeJson(readRes.data, ctx), null, 2)}\n`;
+    if (dims.includes("mcp") && claudeJsonRes) {
+      const nextText = `${JSON.stringify(this.buildNextClaudeJson(claudeJsonRes.data, scopedCtx), null, 2)}\n`;
       diffs.push(
         buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出完整 PreviewFileDiff DTO（T02b-1）；业务背景：满足 TC-006.3 与维度标识；影响范围：claude.ts
-          path: filePath, // Claude .claude.json 路径
-          existed: readRes.kind === "ok", // 变更前是否存在
-          willCreate: readRes.kind === "missing", // 本次是否新建
-          beforeText: readRes.rawText, // 变更前文本
+          path: claudeJsonPath, // Claude .claude.json 路径
+          existed: claudeJsonRes.kind === "ok", // 变更前是否存在
+          willCreate: claudeJsonRes.kind === "missing", // 本次是否新建
+          beforeText: claudeJsonRes.rawText, // 变更前文本
           afterText: nextText, // 变更后文本
-          redactor: ctx.redactor, // 共享脱敏器
+          redactor: scopedRedactor, // 本次预览作用域脱敏器
           dimension: "mcp", // 标注所属 mcp 维度
         }),
       );

@@ -463,7 +463,15 @@ export class QuickImportService { // 跨工具快速导入只读预览与线性�
           sourceDisabled: candidate.sourceDisabled,
           // 改动原因：向导安全回显规范化的逐模型元数据摘要（不兼容条目不输出）；影响范围：imports/service.ts
           ...(previewMetadata.length > 0 ? { modelMetadata: previewMetadata } : {}),
-          ...(candidate.kind === "routing_group" ? { dependencyIds: [...candidate.dependencyIds] } : {}), // 改动原因：输出路由组依赖候选 ID 列表（T01b）；影响范围：imports/service.ts
+          ...(candidate.kind === "routing_group"
+            ? {
+                dependencyIds: [...candidate.dependencyIds],
+                dependencyGroups: candidate.members.map((member) => ({
+                  memberLabel: this.ctx.redactor.redactString(`${member.providerId}/${member.upstreamModel}`),
+                  candidateIds: [...member.targetDependencyIds],
+                })), // 改动原因：按源成员顺序直出独立候选集，消除前端按端点合并导致的虚假歧义或跨成员错合（P1-7）；影响范围：imports/service.ts
+              }
+            : {}), // 改动原因：输出路由组依赖候选 ID 列表（T01b）；影响范围：imports/service.ts
           ...(candidate.kind === "provider"
             ? { secretStatus: candidate.secretStatus ?? (candidate.hasSecrets ? "present" : "missing") }
             : {}), // 改动原因：输出零明文凭据存在性指示（替代 maskedSecret）（T01b）；影响范围：imports/service.ts

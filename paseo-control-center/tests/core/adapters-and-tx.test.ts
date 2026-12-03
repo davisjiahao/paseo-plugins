@@ -912,6 +912,55 @@ test("CR P1-3/P1-4 · 接管预览告警/错误脱敏去重与快照创建前预
     assert.ok(previewWarn.warnings && previewWarn.warnings.length === 1, `重复告警应去重为 1 条: ${JSON.stringify(previewWarn.warnings)}`);
     assert.equal(JSON.stringify(previewWarn).includes(gwSecret), false, "previewTakeover warnings 不得回显明文网关 Token");
 
+    // P1-2: 未登记旧 Key 嵌入 opencode.json options.apiKey 与 magpie/* 指针 + 坏 JSON 片段，整个预览响应零明文
+    const unregisteredLegacyKey = "legacy-unregistered-opencode-key-9xK2";
+    await fs.writeFile(
+      sandbox.paths.opencodeConfigPath(),
+      JSON.stringify(
+        {
+          model: `magpie/${unregisteredLegacyKey}`,
+          small_model: `magpie/${unregisteredLegacyKey}`,
+          provider: {
+            magpie: {
+              npm: "@ai-sdk/openai-compatible",
+              options: { baseURL: "http://127.0.0.1:3425/v1", apiKey: unregisteredLegacyKey },
+              models: {},
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const previewUnregistered = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "opencode",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewUnregistered.allowed, true);
+    if (!previewUnregistered.allowed) throw new Error("unexpected");
+    assert.ok((previewUnregistered.warnings?.length ?? 0) >= 1, "未映射 magpie/* 应保留并输出告警");
+    assert.equal(
+      JSON.stringify(previewUnregistered).includes(unregisteredLegacyKey),
+      false,
+      "未登记旧 Key 不得出现在预览 warnings 或 files diff 中",
+    );
+
+    const malformedSnippet = "brokenSecretFragment_9qZ4";
+    await fs.writeFile(sandbox.paths.opencodeConfigPath(), malformedSnippet, "utf8");
+    const previewParseErr = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "opencode",
+      dimensions: ["providers"],
+    });
+    assert.equal(previewParseErr.allowed, false);
+    if (previewParseErr.allowed) throw new Error("unexpected");
+    assert.equal(previewParseErr.code, "PARSE_ERROR");
+    assert.equal(
+      previewParseErr.message.includes(malformedSnippet),
+      false,
+      "PARSE_ERROR 拒绝消息绝不能回显原始坏 JSON 文本片段",
+    );
+
     // P1-4: 锁内预加载后、snapshot_create 落盘前发生外部文件漂移，必须在创建快照目录前拦截并返回 PREVIEW_STALE
     const previewValid = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
       targetId: "claude",

@@ -513,6 +513,112 @@ test("T06/P1-7 · QuickImport 存在 2 个 ZCode 候选与 simple 路由组时�
   assert.match(hintsBoth.alerts[0]?.message ?? "", /仅勾选 1 个目标账号/);
 });
 
+test("CR R2 P1-7 · dependencyGroups 共享同端点双独立成员自动全选，单成员多协议候选精确提示歧义不自动全勾", () => {
+  // 场景 A：两个独立成员共享完全相同的 sourceId / protocol / endpointHint
+  const sharedAlpha = makePreviewItem({
+    itemId: "magpie:provider:shared-alpha",
+    kind: "provider",
+    safeName: "共享端点 Alpha",
+    transportOrProtocol: "openai_chat",
+    endpointHint: "https://shared.example.com/v1",
+    secretStatus: "present",
+    defaultSelected: false,
+  });
+  const sharedBeta = makePreviewItem({
+    itemId: "magpie:provider:shared-beta",
+    kind: "provider",
+    safeName: "共享端点 Beta",
+    transportOrProtocol: "openai_chat",
+    endpointHint: "https://shared.example.com/v1",
+    secretStatus: "present",
+    defaultSelected: false,
+  });
+  const sharedEndpointGroup = makePreviewItem({
+    itemId: "magpie:routing_group:shared-endpoint",
+    kind: "routing_group",
+    safeName: "shared-endpoint",
+    transportOrProtocol: "routing_group",
+    defaultSelected: false,
+    dependencyIds: [sharedAlpha.itemId, sharedBeta.itemId],
+    dependencyGroups: [
+      { memberLabel: "alpha/gpt-4o", candidateIds: [sharedAlpha.itemId] },
+      { memberLabel: "beta/gpt-4.1", candidateIds: [sharedBeta.itemId] },
+    ],
+  });
+
+  const sharedItems = [sharedAlpha, sharedBeta, sharedEndpointGroup];
+  const checkSharedGroup = toggleImportItemSelection({
+    item: sharedEndpointGroup,
+    selectedIds: new Set(),
+    allItems: sharedItems,
+  });
+  assert.equal(checkSharedGroup.ambiguousCandidateGroups.length, 0, "共享端点独立成员不得误互斥");
+  assert.equal(checkSharedGroup.autoSelectedDependencies.length, 2);
+  assert.equal(checkSharedGroup.nextSelectedIds.has(sharedAlpha.itemId), true);
+  assert.equal(checkSharedGroup.nextSelectedIds.has(sharedBeta.itemId), true);
+  const sharedHints = computeRoutingGroupDependencyHints(checkSharedGroup.nextSelectedIds, sharedItems);
+  assert.equal(sharedHints.unresolvedGroupIds.size, 0);
+  assert.equal(sharedHints.alerts.length, 0);
+
+  // 场景 B：单个成员同时匹配多种协议候选（如 openai_chat 与 anthropic_messages），即使端点不同也不得自动全勾
+  const protoOpenAI = makePreviewItem({
+    itemId: "magpie:provider:dual-openai",
+    kind: "provider",
+    safeName: "Dual Provider (OpenAI)",
+    transportOrProtocol: "openai_chat",
+    endpointHint: "https://dual.example.com/v1",
+    secretStatus: "present",
+    defaultSelected: false,
+  });
+  const protoAnthropic = makePreviewItem({
+    itemId: "magpie:provider:dual-anthropic",
+    kind: "provider",
+    safeName: "Dual Provider (Anthropic)",
+    transportOrProtocol: "anthropic_messages",
+    endpointHint: "https://dual.example.com/anthropic/v1",
+    secretStatus: "present",
+    defaultSelected: false,
+  });
+  const dualProtoGroup = makePreviewItem({
+    itemId: "magpie:routing_group:dual-proto",
+    kind: "routing_group",
+    safeName: "dual-proto",
+    transportOrProtocol: "routing_group",
+    defaultSelected: false,
+    dependencyIds: [protoOpenAI.itemId, protoAnthropic.itemId],
+    dependencyGroups: [
+      { memberLabel: "dual/model-x", candidateIds: [protoOpenAI.itemId, protoAnthropic.itemId] },
+    ],
+  });
+
+  const dualItems = [protoOpenAI, protoAnthropic, dualProtoGroup];
+  const checkDual = toggleImportItemSelection({
+    item: dualProtoGroup,
+    selectedIds: new Set(),
+    allItems: dualItems,
+  });
+  assert.equal(checkDual.nextSelectedIds.has(dualProtoGroup.itemId), true);
+  assert.equal(checkDual.nextSelectedIds.has(protoOpenAI.itemId), false, "单成员多协议候选不得自动勾选");
+  assert.equal(checkDual.nextSelectedIds.has(protoAnthropic.itemId), false, "单成员多协议候选不得自动勾选");
+  assert.equal(checkDual.autoSelectedDependencies.length, 0);
+  assert.equal(checkDual.ambiguousCandidateGroups.length, 1);
+
+  const dualHints = computeRoutingGroupDependencyHints(checkDual.nextSelectedIds, dualItems);
+  assert.equal(dualHints.unresolvedGroupIds.has(dualProtoGroup.itemId), true);
+  assert.equal(dualHints.ambiguousCandidateIds.has(protoOpenAI.itemId), true);
+  assert.equal(dualHints.ambiguousCandidateIds.has(protoAnthropic.itemId), true);
+  assert.equal(dualHints.canAutoSyncCount, 0);
+  assert.match(dualHints.alerts[0]?.message ?? "", /仅勾选 1 个目标账号/);
+
+  // 仅勾选其中一个协议候选后消歧就绪
+  const resolvedDualHints = computeRoutingGroupDependencyHints(
+    new Set([dualProtoGroup.itemId, protoAnthropic.itemId]),
+    dualItems,
+  );
+  assert.equal(resolvedDualHints.unresolvedGroupIds.size, 0);
+  assert.equal(resolvedDualHints.alerts.length, 0);
+});
+
 test("T06/P1-8 · HooksTab 结构化编辑原生 Claude/Codex hooks[].command 嵌套结构并禁止误写顶层伪 command", () => {
   // 使用 tests/hooks/preview-and-lock.test.ts 同款真实 Claude/Codex 事件条目夹具（无顶层 command）
   const nativeClaudeAndCodexEntries: Array<Record<string, unknown>> = [

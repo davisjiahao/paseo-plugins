@@ -127,13 +127,39 @@ function resolveDependencyCandidateGroupKey(depId: string, dep: ImportPreviewIte
   return `single:${depId}`; // 独立账号各自成组
 }
 
-function partitionRoutingGroupDependencies( // 按候选组拆分依赖 ID：单候选无歧义 vs 多候选歧义组
+function partitionRoutingGroupDependencies( // 优先使用预览直出的源成员独立候选集（dependencyGroups）；缺省时回退 dependencyIds 启发式分组（P1-7）
   item: ImportPreviewItem,
   itemById: ReadonlyMap<string, ImportPreviewItem>,
 ): {
   readonly groups: ReadonlyArray<readonly ImportPreviewItem[]>;
   readonly unknownDepIds: readonly string[];
 } {
+  if (item.dependencyGroups !== undefined) {
+    const groups: ImportPreviewItem[][] = [];
+    const unknownDepIds: string[] = [];
+
+    for (const memberGroup of item.dependencyGroups) {
+      const resolved: ImportPreviewItem[] = [];
+      let hasMissingInMember = false;
+      for (const depId of memberGroup.candidateIds) {
+        const dep = itemById.get(depId);
+        if (!dep) {
+          unknownDepIds.push(depId);
+          hasMissingInMember = true;
+        } else {
+          resolved.push(dep);
+        }
+      }
+      if (resolved.length > 0) {
+        groups.push(resolved);
+      } else if (!hasMissingInMember) {
+        // 源成员声明无任何候选账号时，标记为缺失依赖避免被误判为无依赖就绪
+        unknownDepIds.push(memberGroup.memberLabel || "缺失成员账号");
+      }
+    }
+    return { groups, unknownDepIds };
+  }
+
   const depIds = item.dependencyIds ?? [];
   const grouped = new Map<string, ImportPreviewItem[]>();
   const unknownDepIds: string[] = [];
@@ -153,6 +179,10 @@ function partitionRoutingGroupDependencies( // 按候选组拆分依赖 ID：单
     }
   }
   return { groups: [...grouped.values()], unknownDepIds };
+}
+
+function hasDeclaredRoutingGroupDependencies(item: ImportPreviewItem): boolean {
+  return Boolean((item.dependencyGroups && item.dependencyGroups.length > 0) || (item.dependencyIds && item.dependencyIds.length > 0));
 }
 
 export function toggleImportItemSelection(params: { // 切换单个导入条目勾选，并执行 routing_group 依赖联动勾选（多候选歧义时不自动全勾）或取消依赖警告
@@ -182,7 +212,7 @@ export function toggleImportItemSelection(params: { // 切换单个导入条目�
     const missingOrUnselectableDependencies: ImportPreviewItem[] = []; // 记录不可自动勾选的依赖账号
     const missingUnknownDepIds: string[] = []; // 记录扫描列表中缺失的依赖 ID
 
-    if (item.kind === "routing_group" && item.dependencyIds && item.dependencyIds.length > 0) {
+    if (item.kind === "routing_group" && hasDeclaredRoutingGroupDependencies(item)) {
       const { groups, unknownDepIds } = partitionRoutingGroupDependencies(item, itemById);
       missingUnknownDepIds.push(...unknownDepIds);
 
@@ -265,7 +295,7 @@ export function selectAllVisibleImportItems(params: { // 全选当前可见可�
   for (const item of params.visibleItems) {
     if (!item.selectable) continue; // 跳过不可导入项
     next.add(item.itemId); // 勾选可见条目
-    if (item.kind === "routing_group" && item.dependencyIds) {
+    if (item.kind === "routing_group" && hasDeclaredRoutingGroupDependencies(item)) {
       const { groups } = partitionRoutingGroupDependencies(item, itemById);
       for (const candidates of groups) {
         const usable = candidates.filter((c) => c.selectable || c.status === "existing");
@@ -293,7 +323,7 @@ export function computeRoutingGroupDependencyHints( // 分析当前已选路由�
   const syncableIdSet = new Set<string>(); // 去重统计可自动补选的无歧义账号数量
 
   for (const item of allItems) {
-    if (item.kind !== "routing_group" || !selectedIds.has(item.itemId) || !item.dependencyIds?.length) {
+    if (item.kind !== "routing_group" || !selectedIds.has(item.itemId) || !hasDeclaredRoutingGroupDependencies(item)) {
       continue; // 仅检测已勾选且声明了依赖的路由组
     }
     const { groups, unknownDepIds } = partitionRoutingGroupDependencies(item, itemById);
