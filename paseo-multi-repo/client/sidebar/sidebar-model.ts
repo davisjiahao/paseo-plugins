@@ -35,6 +35,8 @@ export interface WorkspaceLike {
   readonly background?: boolean;
   readonly archivingAt?: string | null;
   readonly project?: { readonly key: string };
+  /** MRH-001：同 Host 父工作区引用（来自 `PluginWorkspaceSnapshot.parentWorkspace`）；严禁声明或读取 `parentAgent`。 */
+  readonly parentWorkspace?: { readonly id: string; readonly key?: string } | null;
 }
 
 /**
@@ -67,7 +69,7 @@ export interface AgentLike {
   readonly cwd: string;
   readonly requiresAttention?: boolean;
   readonly attentionReason?: "finished" | "error" | "permission" | null;
-  readonly parentAgent?: { readonly id: string; readonly key?: string } | null;
+  readonly parentAgent?: { readonly id: string; readonly key?: string; readonly hostId?: string | null } | null;
   readonly parentAgentId?: string | null;
   readonly background?: boolean;
   readonly labels?: Readonly<Record<string, string>>;
@@ -130,6 +132,39 @@ export interface WorkspaceSplitResult<W extends WorkspaceLike = WorkspaceLike> {
   readonly singleGroups: readonly SingleProjectGroup<W>[];
 }
 
+/**
+ * MRH-001：派生工作区或跨区子会话的来源徽标。
+ */
+export interface WorkspaceSourceBadge {
+  readonly label: string;
+  readonly isCrossRepo: boolean;
+}
+
+/**
+ * MRH-001：D1 挂载在父会话节点下的派生子工作区结构。
+ */
+export interface DerivedWorkspaceAttachment<
+  W extends WorkspaceLike = WorkspaceLike,
+  A extends AgentLike = AgentLike,
+> {
+  readonly entry: UnifiedWorkspaceEntry<W, A>;
+  readonly rootAgent: A;
+  readonly sourceBadge: WorkspaceSourceBadge | null;
+}
+
+/**
+ * MRH-001：D3 挂载在父会话节点下的跨区子会话引用（原独立工作区完整保留）。
+ */
+export interface CrossWorkspaceAgentAttachment<
+  W extends WorkspaceLike = WorkspaceLike,
+  A extends AgentLike = AgentLike,
+> {
+  readonly mountKey: string;
+  readonly node: AgentTreeNode<A>;
+  readonly sourceWorkspace: W;
+  readonly sourceBadge: WorkspaceSourceBadge;
+}
+
 export interface AgentTreeNode<A extends AgentLike = AgentLike> {
   readonly key: string;
   readonly agent: A;
@@ -144,6 +179,10 @@ export interface AgentTreeNode<A extends AgentLike = AgentLike> {
   readonly delegatedRepoRunningCount?: number; // 聚合区祖先感知已归位子仓运行态数量，影响副文案与运行态配色
   /** SSF-001：自底向上（含跨仓归位后代）聚合的有效最高紧急度状态桶，驱动按状态排序与未活跃折叠判定。 */
   readonly effectiveBucket?: Bucket; // 改动原因：在节点上附着跨仓/深树预计算有效状态桶；业务背景：消除 UI 重复计算与跨仓灰点误折（CONTRACT-SSF001-03）；影响范围：buildAgentForest、partitionMultiRepoAgents、MultiRepoSidebar
+  /** MRH-001：D1 挂在本会话下的派生工作区列表。 */
+  readonly derivedWorkspaces?: readonly DerivedWorkspaceAttachment<WorkspaceLike, A>[];
+  /** MRH-001：D3 挂在本会话下的跨区子会话引用列表。 */
+  readonly crossWorkspaceChildren?: readonly CrossWorkspaceAgentAttachment<WorkspaceLike, A>[];
 }
 
 /**
@@ -177,8 +216,11 @@ export interface MultiRepoAgentPartition<A extends AgentLike = AgentLike> { // �
  * 影响范围：`collectSearchExpandedKeys` 与 `MultiRepoSidebar`。
  */
 export interface SearchTempExpansionResult { // 搜索临时展开计算结果
-  readonly repoIds: ReadonlySet<string>; // 搜索命中需要临时展开的子仓 ID 集合
+  readonly repoIds: ReadonlySet<string>; // 搜索命中需要临时展开的子仓 ID 集合（兼容旧调用）
+  readonly scopedRepoKeys?: ReadonlySet<string>; // MRH-001：按 Host 与工作区限定的子仓键 `${wsScopedKey}:${repoId}`
   readonly parentAgentKeys: ReadonlySet<string>; // 搜索命中需要临时展开的祖先父会话 Host-scoped key 集合
+  readonly parentWorkspaceKeys?: ReadonlySet<string>; // MRH-001：搜索命中 D2 嵌套子工作区时需临时展开的父工作区 scopedKey
+  readonly projectGroupKeys?: ReadonlySet<string>; // MRH-001：搜索命中项目分组或 D4 提升条目时需临时展开的 groupKey 集合
 } // 结束 SearchTempExpansionResult
 
 function lookupMultiMeta(
@@ -263,10 +305,36 @@ export function isAgentActiveStatus(status: AgentLike["status"]): boolean {
   return status === "running" || status === "initializing";
 }
 
-function resolveParentAgentId(agent: AgentLike): string | null {
-  const viaRef = agent.parentAgent?.id;
+/**
+ * MRH-001：检测跨 Host 派发信号（`labels["paseo.parent-server-id"]` 或 `parentAgent.hostId` 与 `agent.hostId` 不一致）。
+ * 一致或缺失时返回 `null`；存在跨 Host 信号时返回来源 serverId，用于禁止同 Host 建树。
+ */
+export function resolveCrossHostParentHint(agent: AgentLike): string | null {
+  const labelServer = agent.labels?.["paseo.parent-server-id"]?.trim();
+  if (labelServer && labelServer !== agent.hostId) {
+    return labelServer;
+  }
+  const refHost = agent.parentAgent?.hostId?.trim();
+  if (refHost && refHost !== agent.hostId) {
+    return refHost;
+  }
+  return null;
+}
+
+/**
+ * 解析 Agent 父会话 ID（三级回退：`parentAgentId` -> `labels["paseo.parent-agent-id"]` -> `parentAgent.id`），
+ * 遇到跨 Host 派发信号时返回 `null` 阻断同 Host 误挂。
+ */
+export function resolveParentAgentId(agent: AgentLike): string | null {
+  if (resolveCrossHostParentHint(agent) !== null) {
+    return null;
+  }
+  const viaId = agent.parentAgentId?.trim();
+  if (viaId && viaId.length > 0) return viaId;
+  const viaLabel = agent.labels?.["paseo.parent-agent-id"]?.trim();
+  if (viaLabel && viaLabel.length > 0) return viaLabel;
+  const viaRef = agent.parentAgent?.id?.trim();
   if (viaRef && viaRef.length > 0) return viaRef;
-  if (agent.parentAgentId && agent.parentAgentId.length > 0) return agent.parentAgentId;
   return null;
 }
 
@@ -380,11 +448,18 @@ function resolveAgentDisplayTitle(agent: AgentLike): string {
  */
 export function resolveAgentNodeEffectiveBucket<A extends AgentLike>( // 改动原因：统一提供排序与折叠共用的节点有效态解析入口；业务背景：CONTRACT-SSF001-03；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
   node: AgentTreeNode<A>, // 目标会话树节点
-): Bucket { // 返回该节点及其全量后代的最高紧急度状态桶
-  if (node.effectiveBucket !== undefined) { // 优先复用跨仓分桶前或构树期预计算好的有效状态
-    return node.effectiveBucket; // O(1) 返回预计算状态桶
-  } // 结束预计算命中分支
-  return mostUrgent(agentBucket(node.agent), computeAgentTreeUrgentBucket(node.children, true)); // 未预计算时沿当前子树汇总含 running 在内的最高紧急度
+): Bucket { // 返回该节点及其全量后代（含 D1 派生工作区与 D3 跨区子会话）的最高紧急度状态桶
+  const baseBucket =
+    node.effectiveBucket !== undefined
+      ? node.effectiveBucket
+      : mostUrgent(agentBucket(node.agent), computeAgentTreeUrgentBucket(node.children, true));
+  const derivedBuckets = (node.derivedWorkspaces ?? []).map((d) =>
+    resolveWorkspaceEntryEffectiveBucket(d.entry as UnifiedWorkspaceEntry<WorkspaceLike, A>),
+  );
+  const crossBuckets = (node.crossWorkspaceChildren ?? []).map((c) =>
+    resolveAgentNodeEffectiveBucket(c.node),
+  );
+  return mostUrgent(baseBucket, ...derivedBuckets, ...crossBuckets);
 } // 结束 resolveAgentNodeEffectiveBucket
 
 /**
@@ -393,11 +468,42 @@ export function resolveAgentNodeEffectiveBucket<A extends AgentLike>( // 改动�
 export function nodeContainsAgentKey<A extends AgentLike>( // 改动原因：供未活跃折叠选中豁免判定（isExempt）与深层展开复用；业务背景：CONTRACT-SSF001-04；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
   node: AgentTreeNode<A>, // 待检索的根/分支节点
   agentKey: string | null, // 目标选中会话 Host-scoped key
-): boolean { // 命中自身或任意后代返回 true
+): boolean { // 命中自身或任意后代（含 D1/D3）返回 true
   if (!agentKey) return false; // 未选中任何会话时直接短路
   if (node.key === agentKey) return true; // 当前节点即目标选中会话
-  return node.children.some((child) => nodeContainsAgentKey(child, agentKey)); // 递归检查所有后代子会话
+  if (node.children.some((child) => nodeContainsAgentKey(child, agentKey))) {
+    return true;
+  }
+  if (
+    node.derivedWorkspaces?.some(
+      (d) =>
+        d.entry.agentForest.some((n) => nodeContainsAgentKey(n, agentKey)) ||
+        (d.entry.childWorkspaces ?? []).some((cw) => entryContainsAgentKey(cw, agentKey)),
+    )
+  ) {
+    return true;
+  }
+  if (node.crossWorkspaceChildren?.some((c) => nodeContainsAgentKey(c.node, agentKey))) {
+    return true;
+  }
+  return false;
 } // 结束 nodeContainsAgentKey
+
+function entryContainsAgentKey<W extends WorkspaceLike, A extends AgentLike>(
+  entry: UnifiedWorkspaceEntry<W, A>,
+  agentKey: string | null,
+): boolean {
+  if (!agentKey) return false;
+  if (entry.isMultiRepo) {
+    if (entry.unassignedAgentForest.some((n) => nodeContainsAgentKey(n, agentKey))) return true;
+    if (entry.repoSessionGroups.some((g) => g.agentForest.some((n) => nodeContainsAgentKey(n, agentKey)))) {
+      return true;
+    }
+  } else if (entry.agentForest.some((n) => nodeContainsAgentKey(n, agentKey))) {
+    return true;
+  }
+  return (entry.childWorkspaces ?? []).some((cw) => entryContainsAgentKey(cw, agentKey));
+}
 
 function sortAgentNodesAtSiblingLevel<A extends AgentLike>( // 改动原因：改对已构建完成的同级 AgentTreeNode 排序，采用 Schwartzian 投影消除深链重复递归算桶（P1-04）；业务背景：CONTRACT-SSF001-03；影响范围：buildAgentForestInternal
   nodes: readonly AgentTreeNode<A>[], // 同级已构子节点数组
@@ -1190,6 +1296,10 @@ export interface UnifiedWorkspaceEntry<
   readonly unassignedAgentForest: readonly AgentTreeNode<A>[]; // 供多仓上半区展示未归位会话树
   /** MSG-001：多仓按 `meta.repos` 顺序拆分的每仓会话分组（单仓与 1-repo 特例下为空数组 `[]`）。 */
   readonly repoSessionGroups: readonly MultiRepoSessionGroup<A>[]; // 供多仓下半区在各子仓行下展示归位会话树
+  /** MRH-001：D2 升级为嵌套子工作区行的下级工作区列表。 */
+  readonly childWorkspaces?: readonly UnifiedWorkspaceEntry<W, A>[];
+  /** MRH-001：D2 跨仓派生时的来源徽标。 */
+  readonly sourceBadge?: WorkspaceSourceBadge | null;
 }
 
 /**
@@ -1251,6 +1361,10 @@ export interface UnifiedSidebarModel<
   readonly hiddenEmptyCount: number;
   /** 全部展开父节点（供工具栏一键展开/折叠子会话）。 */
   readonly allParentKeys: readonly string[];
+  /** MRH-001：全部拥有嵌套子工作区（D2）的父工作区 scopedKey 列表。 */
+  readonly allParentWorkspaceKeys?: readonly string[];
+  /** MRH-001：全侧边栏搜索临时展开结果（含单仓/多仓/D1/D2/D3），绝不写回 ui-store。 */
+  readonly tempExpansion?: SearchTempExpansionResult;
 }
 
 /** 工作区行能力判定结果（按 meta 判定聚合能力，与单仓视觉外观解耦）。 */
@@ -1577,9 +1691,17 @@ export function resolveWorkspaceEntryEffectiveBucket< // 改动原因：导出�
   W extends WorkspaceLike,
   A extends AgentLike,
 >(entry: UnifiedWorkspaceEntry<W, A>): Bucket {
+  const forestBuckets = entry.isMultiRepo
+    ? [
+        ...entry.unassignedAgentForest.map(resolveAgentNodeEffectiveBucket),
+        ...entry.repoSessionGroups.flatMap((g) => g.agentForest.map(resolveAgentNodeEffectiveBucket)),
+      ]
+    : entry.agentForest.map(resolveAgentNodeEffectiveBucket);
   return mostUrgent(
     workspaceBucket(entry.workspace.indicator), // 工作区自身聚合状态指示灯
     ...entry.agents.map((agent) => agentBucket(agent)), // 工作区内全量会话状态（含聚合区与所有子仓归位会话）
+    ...forestBuckets, // 覆盖 D1 派生工作区与 D3 跨区子会话冒泡状态
+    ...(entry.childWorkspaces ?? []).map(resolveWorkspaceEntryEffectiveBucket), // 覆盖 D2 嵌套子工作区冒泡状态
   ); // 返回最高紧急度状态桶
 } // 结束 resolveWorkspaceEntryEffectiveBucket
 
@@ -1766,16 +1888,17 @@ export function partitionInactiveItems<T>({ // 改动原因：抽离零歧义未
 } // 结束 partitionInactiveItems
 
 /** SSF-001：非搜索态深层选中全祖先渲染期临时展开键集合（CONTRACT-SSF001-04）。 */
-export interface ActiveSelectionExpansionResult { // 改动原因：定义单仓/多仓两条平级深链的 4 组临时展开键集合；业务背景：实现无状态切换恢复且绝不写存储；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
+export interface ActiveSelectionExpansionResult { // 改动原因：定义单仓/多仓两条平级深链的临时展开键集合；业务背景：实现无状态切换恢复且绝不写存储；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
   readonly projectGroupKeys: ReadonlySet<string>; // 覆盖 collapsedProjectGroups[group.groupKey]
   readonly multiWorkspaceKeys: ReadonlySet<string>; // 覆盖 collapsedMultiWorkspaces[entry.scopedKey]
   readonly multiRepoKeys: ReadonlySet<string>; // 覆盖 collapsedMultiRepos["${wsKey}:${repo.id}"]
   readonly parentAgentKeys: ReadonlySet<string>; // 覆盖 expandedParentAgents[node.key]
+  readonly parentWorkspaceKeys: ReadonlySet<string>; // 覆盖 D2 嵌套子工作区 expandedParentWorkspaces[wsKey]
 }
 
 /**
  * SSF-001：无状态计算当前选中工作区/会话所需的渲染期临时祖先展开键集合（CONTRACT-SSF001-04）。
- * 支持单仓与多仓两条平级深链；切至兄弟分支保留共享祖先并撤出独占键，切至无需临时展开目标时四集合全空。
+ * 支持单仓与多仓两条平级深链（含 D1/D2/D3 跨工作区层级）；切至兄弟分支保留共享祖先并撤出独占键，切至无需临时展开目标时集合全空。
  */
 export function collectActiveSelectionExpandedKeys< // 改动原因：新增深层选中全祖先穿透纯函数；业务背景：确保当前选中会话无论嵌套在几层折叠内都始终可达，切走立即恢复原折叠态；影响范围：sidebar-model.ts 与 MultiRepoSidebar.tsx
   W extends WorkspaceLike,
@@ -1793,12 +1916,51 @@ export function collectActiveSelectionExpandedKeys< // 改动原因：新增深�
   const multiWorkspaceKeys = new Set<string>(); // 待临时展开的多仓工作区键集合
   const multiRepoKeys = new Set<string>(); // 待临时展开的多仓子仓键集合
   const parentAgentKeys = new Set<string>(); // 待临时展开的祖先父会话键集合
+  const parentWorkspaceKeys = new Set<string>(); // 待临时展开的 D2 嵌套子工作区键集合
 
-  if (!activeWorkspaceKey && !activeAgentKey) { // 无任何选中目标时直接返回四组全空集合
-    return { projectGroupKeys, multiWorkspaceKeys, multiRepoKeys, parentAgentKeys };
+  if (!activeWorkspaceKey && !activeAgentKey) { // 无任何选中目标时直接返回全空集合
+    return { projectGroupKeys, multiWorkspaceKeys, multiRepoKeys, parentAgentKeys, parentWorkspaceKeys };
   }
 
-  const collectAncestorParentKeys = ( // 沿树收集命中目标会话的全部祖先父节点键（不强行展开目标自身子树）
+  const collectEntrySelectionKeys = (
+    entry: UnifiedWorkspaceEntry<W, A>,
+    isNestedChild: boolean,
+  ): boolean => {
+    const wsMatched = activeWorkspaceKey !== null && entry.scopedKey === activeWorkspaceKey;
+    let agentMatched = false;
+
+    if (entry.isMultiRepo) {
+      if (activeAgentKey !== null && collectAncestorParentKeys(entry.unassignedAgentForest, activeAgentKey)) {
+        agentMatched = true;
+      }
+      for (const repoGroup of entry.repoSessionGroups) {
+        if (activeAgentKey !== null && collectAncestorParentKeys(repoGroup.agentForest, activeAgentKey)) {
+          agentMatched = true;
+          multiRepoKeys.add(`${entry.scopedKey}:${repoGroup.repo.id}`);
+        }
+      }
+    } else if (activeAgentKey !== null && collectAncestorParentKeys(entry.agentForest, activeAgentKey)) {
+      agentMatched = true;
+    }
+
+    let childWsMatched = false;
+    for (const childWs of entry.childWorkspaces ?? []) {
+      if (collectEntrySelectionKeys(childWs, true)) {
+        childWsMatched = true;
+      }
+    }
+
+    const matched = wsMatched || agentMatched || childWsMatched;
+    if (matched && isNestedChild && childWsMatched) {
+      parentWorkspaceKeys.add(entry.scopedKey);
+    }
+    if (matched && isNestedChild && entry.isMultiRepo && (agentMatched || childWsMatched)) {
+      multiWorkspaceKeys.add(entry.scopedKey);
+    }
+    return matched;
+  };
+
+  const collectAncestorParentKeys = ( // 沿树收集命中目标会话的全部祖先父节点键（含 D1/D3，不强行展开目标自身子树）
     nodes: readonly AgentTreeNode<A>[], // 当前树层节点列表
     targetKey: string, // 目标选中会话键
   ): boolean => { // 命中目标或其后代返回 true
@@ -1806,8 +1968,26 @@ export function collectActiveSelectionExpandedKeys< // 改动原因：新增深�
       if (node.key === targetKey) { // 命中目标会话自身，不把自身加入 parentAgentKeys
         return true;
       }
-      if (collectAncestorParentKeys(node.children, targetKey)) { // 后代命中时把当前祖先父节点写入展开集合
-        if (node.children.length > 0) {
+      let descendantMatched = collectAncestorParentKeys(node.children, targetKey);
+      for (const derived of node.derivedWorkspaces ?? []) {
+        const dEntry = derived.entry as unknown as UnifiedWorkspaceEntry<W, A>;
+        const dMatched = collectEntrySelectionKeys(dEntry, false);
+        const dWsMatched = activeWorkspaceKey !== null && dEntry.scopedKey === activeWorkspaceKey;
+        if (dMatched || dWsMatched) {
+          descendantMatched = true;
+        }
+      }
+      for (const cross of node.crossWorkspaceChildren ?? []) {
+        if (collectAncestorParentKeys([cross.node], targetKey)) {
+          descendantMatched = true;
+        }
+      }
+      if (descendantMatched) { // 后代命中时把当前祖先父节点写入展开集合
+        const hasExpandable =
+          node.children.length > 0 ||
+          (node.derivedWorkspaces?.length ?? 0) > 0 ||
+          (node.crossWorkspaceChildren?.length ?? 0) > 0;
+        if (hasExpandable) {
           parentAgentKeys.add(node.key); // 登记需临时展开的祖先父会话键
         }
         return true;
@@ -1816,14 +1996,11 @@ export function collectActiveSelectionExpandedKeys< // 改动原因：新增深�
     return false;
   };
 
-  for (const item of model.unifiedItems) { // 仅扫描统一工作区列表两条平级深链（自由对话/Bots 等置顶项不进入四集合）
-    if (item.kind === "project-group") { // 单仓项目分组深链：projectGroup -> entry -> parentAgents -> activeAgent
+  for (const item of model.unifiedItems) { // 仅扫描统一工作区列表两条平级深链（自由对话/Bots 等置顶项不进入集合）
+    if (item.kind === "project-group") { // 单仓项目分组深链：projectGroup -> entry -> [D1/D2/D3] -> activeAgent
       let groupMatched = false;
       for (const entry of item.entries) {
-        const agentMatched =
-          activeAgentKey !== null && collectAncestorParentKeys(entry.agentForest, activeAgentKey); // 先遍历整棵树收集全部祖先父节点（不短路）
-        const wsMatched = activeWorkspaceKey !== null && entry.scopedKey === activeWorkspaceKey; // 检查工作区本身是否被选中
-        if (agentMatched || wsMatched) {
+        if (collectEntrySelectionKeys(entry, false)) {
           groupMatched = true; // 命中任一子工作区即需临时展开所属项目分组头
         }
       }
@@ -1833,29 +2010,303 @@ export function collectActiveSelectionExpandedKeys< // 改动原因：新增深�
       continue;
     }
 
-    const entry = item.entry; // 多仓聚合工作区深链：multiWorkspace -> [multiRepo] -> parentAgents -> activeAgent
-    const wsMatched = activeWorkspaceKey !== null && entry.scopedKey === activeWorkspaceKey; // 检查多仓工作区是否命中
-    const unassignedMatched =
-      activeAgentKey !== null && collectAncestorParentKeys(entry.unassignedAgentForest, activeAgentKey); // 检查聚合区森林（不误开未命中子仓）
-    let anyRepoMatched = false;
-    for (const repoGroup of entry.repoSessionGroups) { // 逐子仓检查归位森林
-      const repoMatched =
-        activeAgentKey !== null && collectAncestorParentKeys(repoGroup.agentForest, activeAgentKey); // 收集子仓内祖先父会话键
-      if (repoMatched) {
-        anyRepoMatched = true;
-        multiRepoKeys.add(`${entry.scopedKey}:${repoGroup.repo.id}`); // 仅临时展开命中的目标子仓
-      }
-    }
-    if (wsMatched || unassignedMatched || anyRepoMatched) {
+    const entry = item.entry; // 多仓聚合工作区深链：multiWorkspace -> [multiRepo] -> [D1/D2/D3] -> activeAgent
+    if (collectEntrySelectionKeys(entry, false)) {
       multiWorkspaceKeys.add(entry.scopedKey); // 命中多仓工作区或其任意分区时临时展开该多仓工作区
     }
   }
 
-  return { projectGroupKeys, multiWorkspaceKeys, multiRepoKeys, parentAgentKeys }; // 返回四组无状态只读展开集合
+  return { projectGroupKeys, multiWorkspaceKeys, multiRepoKeys, parentAgentKeys, parentWorkspaceKeys }; // 返回无状态只读展开集合
 } // 结束 collectActiveSelectionExpandedKeys
 
+const MAX_WORKSPACE_PARENT_DEPTH = 16;
+
 /**
- * 构建统一侧边栏视图模型（合并单仓按项目分组与多仓工作区、固定置顶 `.paseo-chat` 与 `Bots`、默认隐藏单仓空工作区）。
+ * MRH-001：构造同 Host 无环工作区父子映射（`childWsKey -> parentWsKey`）。
+ * 仅在传入的可见工作区集合内建立同 Host 边，自动剔除自环、缺失父节点与任意长度环路。
+ */
+export function buildAcyclicWorkspaceParentMap<W extends WorkspaceLike>(
+  workspaces: readonly W[],
+): Map<string, string> {
+  const byKey = new Map<string, W>();
+  for (const ws of workspaces) {
+    byKey.set(toHostScopedKey(ws.hostId, ws.id), ws);
+  }
+  const rawParentOf = new Map<string, string>();
+  for (const ws of workspaces) {
+    const selfKey = toHostScopedKey(ws.hostId, ws.id);
+    const parentId = ws.parentWorkspace?.id?.trim();
+    if (!parentId) continue;
+    const parentKey = toHostScopedKey(ws.hostId, parentId);
+    if (parentKey !== selfKey && byKey.has(parentKey)) {
+      rawParentOf.set(selfKey, parentKey);
+    }
+  }
+  const parentOf = new Map<string, string>();
+  for (const [selfKey, directParentKey] of rawParentOf) {
+    const seen = new Set<string>([selfKey]);
+    let cursor: string | undefined = directParentKey;
+    let depth = 0;
+    let hasCycleOrOverflow = false;
+    while (cursor) {
+      if (seen.has(cursor) || depth >= MAX_WORKSPACE_PARENT_DEPTH) {
+        hasCycleOrOverflow = true;
+        break;
+      }
+      seen.add(cursor);
+      cursor = rawParentOf.get(cursor);
+      depth += 1;
+    }
+    if (!hasCycleOrOverflow) {
+      parentOf.set(selfKey, directParentKey);
+    }
+  }
+  return parentOf;
+}
+
+/**
+ * MRH-001：按统一优先级解析派生工作区/跨区子会话来源名称（`DEC-MRH001-08`）。
+ */
+export function resolveWorkspaceSourceLabel<W extends WorkspaceLike>({
+  workspace,
+  gitInfo,
+  matchedProject,
+  soleRepo,
+}: {
+  readonly workspace: W;
+  readonly gitInfo?: GitProjectResolution | null;
+  readonly matchedProject?: ProjectSnapshotLike | null;
+  readonly soleRepo?: RepoBinding | null;
+}): string {
+  return (
+    gitInfo?.repoName?.trim() ||
+    matchedProject?.displayName?.trim() ||
+    (soleRepo ? basenameOfPath(soleRepo.repoRoot) : "") ||
+    basenameOfPath(workspace.directory) ||
+    workspace.title?.trim() ||
+    workspace.name
+  );
+}
+
+function countForestCombinedAgents<A extends AgentLike>(
+  nodes: readonly AgentTreeNode<A>[],
+  visitedNodes: Set<string>,
+  visitedEntries: Set<string>,
+): { readonly total: number; readonly running: number } {
+  let total = 0;
+  let running = 0;
+  for (const child of nodes) {
+    const sub = countNodeCombinedInternal(child, visitedNodes, visitedEntries);
+    total += 1 + sub.total;
+    running += (isAgentActiveStatus(child.agent.status) ? 1 : 0) + sub.running;
+  }
+  return { total, running };
+}
+
+function countEntryCombinedAgents<W extends WorkspaceLike, A extends AgentLike>(
+  entry: UnifiedWorkspaceEntry<W, A>,
+  visitedNodes: Set<string>,
+  visitedEntries: Set<string>,
+): { readonly total: number; readonly running: number } {
+  if (visitedEntries.has(entry.scopedKey)) {
+    return { total: 0, running: 0 };
+  }
+  visitedEntries.add(entry.scopedKey);
+  let total = 0;
+  let running = 0;
+  const addForest = (nodes: readonly AgentTreeNode<A>[]) => {
+    const res = countForestCombinedAgents(nodes, visitedNodes, visitedEntries);
+    total += res.total;
+    running += res.running;
+  };
+  if (entry.isMultiRepo) {
+    addForest(entry.unassignedAgentForest);
+    for (const group of entry.repoSessionGroups) {
+      addForest(group.agentForest);
+    }
+  } else {
+    addForest(entry.agentForest);
+  }
+  for (const childWs of entry.childWorkspaces ?? []) {
+    const sub = countEntryCombinedAgents(childWs, visitedNodes, visitedEntries);
+    total += sub.total;
+    running += sub.running;
+  }
+  return { total, running };
+}
+
+function countNodeCombinedInternal<A extends AgentLike>(
+  node: AgentTreeNode<A>,
+  visitedNodes: Set<string>,
+  visitedEntries: Set<string>,
+): { readonly total: number; readonly running: number } {
+  if (visitedNodes.has(node.key)) {
+    return { total: 0, running: 0 };
+  }
+  visitedNodes.add(node.key);
+  let total = 0;
+  let running = 0;
+  const local = countForestCombinedAgents(node.children, visitedNodes, visitedEntries);
+  total += local.total;
+  running += local.running;
+  for (const derived of node.derivedWorkspaces ?? []) {
+    const res = countEntryCombinedAgents(
+      derived.entry as UnifiedWorkspaceEntry<WorkspaceLike, A>,
+      visitedNodes,
+      visitedEntries,
+    );
+    total += Math.max(1, res.total);
+    running += res.running;
+  }
+  for (const cross of node.crossWorkspaceChildren ?? []) {
+    const sub = countNodeCombinedInternal(cross.node, visitedNodes, visitedEntries);
+    total += 1 + sub.total;
+    running += (isAgentActiveStatus(cross.node.agent.status) ? 1 : 0) + sub.running;
+  }
+  return { total, running };
+}
+
+/**
+ * MRH-001：统计父会话节点包含本地后代、D1 派生工作区与 D3 跨区子会话（含多层嵌套）的合并后代总数与运行中总数。
+ */
+export function countNodeCombinedDescendants<A extends AgentLike>(
+  node: AgentTreeNode<A>,
+): { readonly total: number; readonly running: number } {
+  return countNodeCombinedInternal(node, new Set<string>(), new Set<string>());
+}
+
+function matchesWorkspaceEntrySearch<W extends WorkspaceLike, A extends AgentLike>(
+  searchQuery: string,
+  entry: UnifiedWorkspaceEntry<W, A>,
+): boolean {
+  return matchesSearchFilter(searchQuery, [
+    entry.workspace.title,
+    entry.workspace.name,
+    entry.workspace.branch,
+    entry.workspace.projectDisplayName,
+    basenameOfPath(entry.workspace.directory),
+    entry.meta?.slug,
+    entry.sourceBadge?.label,
+    ...entry.repos.flatMap((r) => [r.alias, r.branch]),
+  ]);
+}
+
+/**
+ * MRH-001：全侧边栏统一搜索临时展开集合（覆盖单仓、多仓、D1 派生、D2 嵌套工作区与 D3 跨区子会话），绝不写回 `ui-store`。
+ */
+export function collectUnifiedSearchExpandedKeys<W extends WorkspaceLike, A extends AgentLike>({
+  searchQuery,
+  unifiedItems,
+  chatEntries = [],
+  botsEntries = [],
+}: {
+  readonly searchQuery: string;
+  readonly unifiedItems: readonly UnifiedSidebarItem<W, A>[];
+  readonly chatEntries?: readonly UnifiedWorkspaceEntry<W, A>[];
+  readonly botsEntries?: readonly UnifiedWorkspaceEntry<W, A>[];
+}): Required<SearchTempExpansionResult> {
+  const repoIds = new Set<string>();
+  const scopedRepoKeys = new Set<string>();
+  const parentAgentKeys = new Set<string>();
+  const parentWorkspaceKeys = new Set<string>();
+  const projectGroupKeys = new Set<string>();
+
+  if (searchQuery.trim().length === 0) {
+    return { repoIds, scopedRepoKeys, parentAgentKeys, parentWorkspaceKeys, projectGroupKeys };
+  }
+
+  const walkEntry = (entry: UnifiedWorkspaceEntry<W, A>): boolean => {
+    let anyMatched = matchesWorkspaceEntrySearch(searchQuery, entry);
+    let sessionOrChildMatched = false;
+    if (entry.isMultiRepo) {
+      if (walkForest(entry.unassignedAgentForest)) {
+        sessionOrChildMatched = true;
+      }
+      for (const group of entry.repoSessionGroups) {
+        const repoSelfMatched = matchesSearchFilter(searchQuery, [group.repo.alias, group.repo.branch]);
+        const repoTreeMatched = walkForest(group.agentForest);
+        if (repoSelfMatched || repoTreeMatched) {
+          repoIds.add(group.repo.id);
+          scopedRepoKeys.add(`${entry.scopedKey}:${group.repo.id}`);
+          sessionOrChildMatched = true;
+        }
+      }
+    } else if (walkForest(entry.agentForest)) {
+      sessionOrChildMatched = true;
+    }
+
+    for (const childWs of entry.childWorkspaces ?? []) {
+      if (walkEntry(childWs)) {
+        sessionOrChildMatched = true;
+      }
+    }
+    if (sessionOrChildMatched) {
+      parentWorkspaceKeys.add(entry.scopedKey);
+      anyMatched = true;
+    }
+    return anyMatched;
+  };
+
+  const walkForest = (nodes: readonly AgentTreeNode<A>[]): boolean => {
+    let anyMatched = false;
+    for (const node of nodes) {
+      const selfMatched = matchesSearchFilter(searchQuery, [node.agent.title]);
+      const localChildMatched = walkForest(node.children);
+      let derivedMatched = false;
+      for (const derived of node.derivedWorkspaces ?? []) {
+        if (walkEntry(derived.entry as UnifiedWorkspaceEntry<W, A>)) {
+          derivedMatched = true;
+        }
+      }
+      let crossMatched = false;
+      for (const cross of node.crossWorkspaceChildren ?? []) {
+        const badgeMatched = matchesSearchFilter(searchQuery, [cross.sourceBadge.label]);
+        const nodeMatched = walkForest([cross.node]);
+        if (badgeMatched || nodeMatched) {
+          crossMatched = true;
+        }
+      }
+      const hasExpandable =
+        node.children.length > 0 ||
+        (node.derivedWorkspaces?.length ?? 0) > 0 ||
+        (node.crossWorkspaceChildren?.length ?? 0) > 0;
+      if ((localChildMatched || derivedMatched || crossMatched) && hasExpandable) {
+        parentAgentKeys.add(node.key);
+      }
+      if (selfMatched || localChildMatched || derivedMatched || crossMatched) {
+        anyMatched = true;
+      }
+    }
+    return anyMatched;
+  };
+
+  for (const entry of chatEntries) {
+    walkEntry(entry);
+  }
+  for (const entry of botsEntries) {
+    walkEntry(entry);
+  }
+  for (const item of unifiedItems) {
+    if (item.kind === "multi-repo") {
+      walkEntry(item.entry);
+    } else {
+      let groupMatched = false;
+      for (const entry of item.entries) {
+        if (walkEntry(entry)) {
+          groupMatched = true;
+        }
+      }
+      if (groupMatched) {
+        projectGroupKeys.add(item.groupKey);
+      }
+    }
+  }
+
+  return { repoIds, scopedRepoKeys, parentAgentKeys, parentWorkspaceKeys, projectGroupKeys };
+}
+
+/**
+ * 构建统一侧边栏视图模型（合并单仓按项目分组与多仓工作区、固定置顶 `.paseo-chat` 与 `Bots`、默认隐藏单仓空工作区，并执行方案 C 派生层级归属）。
  */
 export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends AgentLike>({
   workspaces,
@@ -1891,25 +2342,33 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     }
   }
 
+  interface PreparedWorkspace {
+    readonly scopedKey: string;
+    readonly workspace: W;
+    readonly meta: MultiRepoMeta | null;
+    readonly hasAggregateMeta: boolean;
+    readonly isMultiRepo: boolean;
+    readonly repos: readonly RepoBinding[];
+    readonly soleRepo: RepoBinding | null;
+    readonly wsAgents: readonly A[];
+    readonly agentForest: readonly AgentTreeNode<A>[];
+    readonly unassignedAgentForest: readonly AgentTreeNode<A>[];
+    readonly repoSessionGroups: readonly MultiRepoSessionGroup<A>[];
+    readonly isChatWorkspace: boolean;
+    readonly isBotsWorkspace: boolean;
+    readonly isPinnedWorkspace: boolean;
+    readonly gitInfo: GitProjectResolution | null | undefined;
+    readonly effectiveProjectId: string;
+    readonly matchedProject: ProjectSnapshotLike | null;
+    readonly projectGroupKey: string;
+    readonly sourceLabel: string;
+  }
+
   const chatEntries: UnifiedWorkspaceEntry<W, A>[] = [];
   const botsEntries: UnifiedWorkspaceEntry<W, A>[] = [];
-  const workspaceEntries: UnifiedWorkspaceEntry<W, A>[] = [];
-  const unifiedItems: UnifiedSidebarItem<W, A>[] = [];
-  // 使用可变内部分组缓存，按工作区首次出现顺序稳定归并同一项目分组
-  const projectGroupByKey = new Map<
-    string,
-    {
-      readonly kind: "project-group";
-      readonly groupKey: string;
-      readonly hostId: string;
-      readonly projectId: string;
-      readonly projectKey: string;
-      readonly project: ProjectSnapshotLike | null;
-      readonly displayName: string;
-      readonly entries: UnifiedWorkspaceEntry<W, A>[];
-    }
-  >();
-  const allParentKeys: string[] = [];
+  const candidatePrepared: PreparedWorkspace[] = [];
+  const renderablePrepared: PreparedWorkspace[] = [];
+  const preparedByKey = new Map<string, PreparedWorkspace>();
   let hiddenEmptyCount = 0;
 
   for (const workspace of workspaces) {
@@ -1925,11 +2384,11 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     // 单仓为多仓特例：仅当实际包含 >=2 个子仓时按多仓图标/拓扑区分展示
     const isMultiRepo = repos.length > 1;
     const hasAggregateMeta = meta !== null; // P1-4: 1-repo 聚合工作区保持单仓外观但保留聚合元数据标记
-    const soleRepo = !isMultiRepo && repos.length === 1 ? repos[0]! : null; // 改动原因：识别 1-repo 容器唯一子仓用于 Git 归属与项目分组；业务背景：TC-MRS001-15；影响范围：buildUnifiedSidebarModel
-    const trimmedDir = resolveSingleWorkspaceGitProbeDir(workspace, meta); // 改动原因：1-repo 容器改用 repos[0].worktreePath || repoRoot 查 gitProjectByScopedDir；业务背景：与 currentHostSingleDirs 口径一致；影响范围：buildUnifiedSidebarModel
+    const soleRepo = !isMultiRepo && repos.length === 1 ? repos[0]! : null; // 识别 1-repo 容器唯一子仓用于 Git 归属与项目分组
+    const trimmedDir = resolveSingleWorkspaceGitProbeDir(workspace, meta);
     const scopedDirKey = trimmedDir ? toHostScopedKey(workspace.hostId, trimmedDir) : "";
-    const gitInfo = scopedDirKey ? gitProjectByScopedDir?.get(scopedDirKey) : undefined; // undefined=待返回，null=非git
-    const effectiveProjectId = soleRepo?.projectId?.trim() || workspace.projectId; // 改动原因：1-repo 容器用 repos[0].projectId 匹配宿主已注册项目；业务背景：避免落入合成容器目录分组（TC-MRS001-15）；影响范围：buildUnifiedSidebarModel
+    const gitInfo = scopedDirKey ? gitProjectByScopedDir?.get(scopedDirKey) : undefined;
+    const effectiveProjectId = soleRepo?.projectId?.trim() || workspace.projectId;
     const matchedProject =
       projectByScopedId.get(toHostScopedKey(workspace.hostId, effectiveProjectId)) ??
       (!soleRepo && workspace.project?.key ? projectByKey.get(workspace.project.key) : undefined) ??
@@ -1937,128 +2396,450 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       (workspace.project?.key ? projectByKey.get(workspace.project.key) : undefined) ??
       null;
 
-    const botDisplayName = isBotsWorkspace ? resolveBotWorkspaceDisplayName(workspace) : null; // BO-02：提取受管 Bot 名称供搜索匹配完整「Bot 名称 · 会话标题」
+    const botDisplayName = isBotsWorkspace ? resolveBotWorkspaceDisplayName(workspace) : null;
     const searchMatched = matchesSearchFilter(searchQuery, [
       workspace.title,
       workspace.name,
       workspace.branch,
       workspace.projectDisplayName,
       matchedProject?.displayName,
-      gitInfo?.repoName, // 支持按真实 git 仓库名检索
-      basenameOfPath(workspace.directory), // 支持按工作区目录名检索
+      gitInfo?.repoName,
+      basenameOfPath(workspace.directory),
       meta?.slug,
       ...repos.flatMap((r) => [r.alias, r.branch]),
       ...wsAgents.map((a) => a.title),
-      ...(botDisplayName ? wsAgents.map((a) => formatDirectAgentRowTitle(a, botDisplayName)) : []), // BO-02：支持直接搜索展示态「Bot 名称 · 会话标题」
+      ...(botDisplayName ? wsAgents.map((a) => formatDirectAgentRowTitle(a, botDisplayName)) : []),
     ]);
     if (!searchMatched) {
       continue;
     }
 
-    // MSG-001：多仓（>=2 repos）按唯一归位分区拆分聚合区与各子仓森林；单仓（含 1-repo）保持与现网完全一致
-    const multiPartition = isMultiRepo ? partitionMultiRepoAgents(wsAgents, repos, sortMode) : null; // 仅多仓触发唯一归位分区
-    const unassignedAgentForest = multiPartition ? multiPartition.unassignedForest : agentForest; // 单仓直接复用原 agentForest
-    const repoSessionGroups = multiPartition ? multiPartition.repoGroups : []; // 单仓与 1-repo 子仓分组为空数组
+    const multiPartition = isMultiRepo ? partitionMultiRepoAgents(wsAgents, repos, sortMode) : null;
+    const unassignedAgentForest = multiPartition ? multiPartition.unassignedForest : agentForest;
+    const repoSessionGroups = multiPartition ? multiPartition.repoGroups : [];
 
-    const entry: UnifiedWorkspaceEntry<W, A> = {
+    const projectGroupKey = isMultiRepo
+      ? `multi:${scopedKey}`
+      : gitInfo
+        ? toHostScopedKey(workspace.hostId, `git:${gitInfo.commonDir}`)
+        : toHostScopedKey(workspace.hostId, `project:${effectiveProjectId}`);
+
+    const sourceLabel = resolveWorkspaceSourceLabel({
+      workspace,
+      gitInfo,
+      matchedProject,
+      soleRepo,
+    });
+
+    const prepared: PreparedWorkspace = {
       scopedKey,
       workspace,
       meta,
       hasAggregateMeta,
       isMultiRepo,
       repos,
-      agents: wsAgents,
+      soleRepo,
+      wsAgents,
       agentForest,
-      unassignedAgentForest, // 暴露聚合区森林供多仓上半区渲染
-      repoSessionGroups, // 暴露每仓归位分组供多仓下半区渲染
+      unassignedAgentForest,
+      repoSessionGroups,
+      isChatWorkspace,
+      isBotsWorkspace,
+      isPinnedWorkspace,
+      gitInfo,
+      effectiveProjectId,
+      matchedProject,
+      projectGroupKey,
+      sourceLabel,
     };
 
     if (isChatWorkspace) {
-      // 决策 C / Atrium `.paseo-chat` 规则：仅在有可见会话时展示会话条目（新建对话固定入口由组件层始终保留）
       if (agentForest.length > 0) {
-        chatEntries.push(entry);
-        allParentKeys.push(...collectParentAgentIds(agentForest));
+        preparedByKey.set(scopedKey, prepared);
+        chatEntries.push({
+          scopedKey,
+          workspace,
+          meta,
+          hasAggregateMeta,
+          isMultiRepo,
+          repos,
+          agents: wsAgents,
+          agentForest,
+          unassignedAgentForest,
+          repoSessionGroups,
+        });
       }
       continue;
     }
 
     if (isBotsWorkspace) {
-      // 决策 C：Bots 固定项始终保留可见（即使 0 会话也保留入口）
-      botsEntries.push(entry);
-      allParentKeys.push(...collectParentAgentIds(agentForest));
+      preparedByKey.set(scopedKey, prepared);
+      botsEntries.push({
+        scopedKey,
+        workspace,
+        meta,
+        hasAggregateMeta,
+        isMultiRepo,
+        repos,
+        agents: wsAgents,
+        agentForest,
+        unassignedAgentForest,
+        repoSessionGroups,
+      });
       continue;
     }
 
-    // 决策 C：多仓工作区（meta !== null）即使 0 会话也保留可见；单仓空工作区默认隐藏（当前 active 工作区可保留）
-    const hasAvailableSession = wsAgents.length > 0;
-    if (meta === null && !hasAvailableSession && scopedKey !== activeWorkspaceKey) {
-      hiddenEmptyCount += 1;
-      continue;
-    }
+    candidatePrepared.push(prepared);
+  }
 
-    workspaceEntries.push(entry);
-    if (isMultiRepo) {
-      // MSG-001：多仓仅从实际可折叠的聚合区森林与各子仓森林收集父节点，避免把仅有归位后代的主会话纳入 allParentKeys
-      allParentKeys.push(...collectParentAgentIds(unassignedAgentForest)); // 收集聚合区真实有本地子节点的父会话
-      for (const group of repoSessionGroups) { // 遍历每个子仓收集子仓内真实可展开父会话
-        allParentKeys.push(...collectParentAgentIds(group.agentForest)); // 追加子仓内父会话键
-      } // 结束子仓父键收集
+  // 阶段 0.5：先检查可见父边，再应用普通空工作区过滤，保留有合法父边的空派生工作区（D2 升级）
+  const isOrdinaryEmptyWorkspace = (prep: PreparedWorkspace): boolean =>
+    prep.meta === null && prep.wsAgents.length === 0 && prep.scopedKey !== activeWorkspaceKey;
+
+  const keptWsKeys = new Set<string>();
+  for (const prep of candidatePrepared) {
+    if (!isOrdinaryEmptyWorkspace(prep)) {
+      keptWsKeys.add(prep.scopedKey);
+    }
+  }
+  let keptChanged = true;
+  while (keptChanged) {
+    keptChanged = false;
+    for (const prep of candidatePrepared) {
+      if (keptWsKeys.has(prep.scopedKey)) continue;
+      const parentId = prep.workspace.parentWorkspace?.id?.trim();
+      if (!parentId) continue;
+      const parentKey = toHostScopedKey(prep.workspace.hostId, parentId);
+      if (parentKey !== prep.scopedKey && keptWsKeys.has(parentKey)) {
+        keptWsKeys.add(prep.scopedKey);
+        keptChanged = true;
+      }
+    }
+  }
+  for (const prep of candidatePrepared) {
+    if (keptWsKeys.has(prep.scopedKey)) {
+      preparedByKey.set(prep.scopedKey, prep);
+      renderablePrepared.push(prep);
     } else {
-      allParentKeys.push(...collectParentAgentIds(agentForest)); // 单仓沿用既有全量森林父键收集
+      hiddenEmptyCount += 1;
+    }
+  }
+
+  // 阶段 1：仅对非固定可渲染工作区构建无环父边图（D4 自动断链提升即由不可见/未命中父节点自然不在图中体现）
+  const wsParentOf = buildAcyclicWorkspaceParentMap(renderablePrepared.map((p) => p.workspace));
+
+  const isCrossRepoPair = (child: PreparedWorkspace, parent: PreparedWorkspace): boolean => {
+    if (!parent.isMultiRepo && !child.isMultiRepo) {
+      return child.projectGroupKey !== parent.projectGroupKey;
+    }
+    if (parent.isMultiRepo && !child.isMultiRepo) {
+      const childProjKey = toHostScopedKey(child.workspace.hostId, child.effectiveProjectId);
+      return !parent.repos.some((r) => toHostScopedKey(parent.workspace.hostId, r.projectId) === childProjKey);
+    }
+    return child.scopedKey !== parent.scopedKey;
+  };
+
+  // 阶段 2：按拓扑逆序分类 D1 vs D2 并组装挂载结构
+  const traceOriginInP = (
+    agent: A,
+    localMapW: ReadonlyMap<string, A>,
+    agentMapP: ReadonlyMap<string, A>,
+  ): string | null => {
+    let cur: A | undefined = agent;
+    const visited = new Set<string>();
+    while (cur) {
+      const curKey = toHostScopedKey(cur.hostId, cur.id);
+      if (visited.has(curKey)) return null;
+      visited.add(curKey);
+      const pid = resolveParentAgentId(cur);
+      if (!pid) return null;
+      const pKey = toHostScopedKey(cur.hostId, pid);
+      const localParent = localMapW.get(pKey);
+      if (localParent) {
+        cur = localParent;
+        continue;
+      }
+      if (agentMapP.has(pKey)) {
+        return pKey;
+      }
+      return null;
+    }
+    return null;
+  };
+
+  const derivedByParentAgentKey = new Map<string, DerivedWorkspaceAttachment<W, A>[]>();
+  const childWorkspacesByParentWsKey = new Map<string, UnifiedWorkspaceEntry<W, A>[]>();
+  const deduplicatedWsKeys = new Set<string>();
+
+  // 构建工作区子节点索引以便自底向上装配（支持 P -> W1 -> W2 多级派生）
+  const wsChildrenMap = new Map<string, PreparedWorkspace[]>();
+  for (const prep of renderablePrepared) {
+    const parentWsKey = wsParentOf.get(prep.scopedKey);
+    if (parentWsKey) {
+      const list = wsChildrenMap.get(parentWsKey);
+      if (list) list.push(prep);
+      else wsChildrenMap.set(parentWsKey, [prep]);
+    }
+  }
+
+  const assembledEntryByKey = new Map<string, UnifiedWorkspaceEntry<W, A>>();
+  const crossChildrenByParentAgentKey = new Map<string, CrossWorkspaceAgentAttachment<W, A>[]>();
+
+  const enrichForest = (nodes: readonly AgentTreeNode<A>[]): AgentTreeNode<A>[] =>
+    nodes.map((node) => {
+      const enrichedChildren = enrichForest(node.children);
+      const derived = derivedByParentAgentKey.get(node.key);
+      const cross = crossChildrenByParentAgentKey.get(node.key);
+      if (!derived && !cross && enrichedChildren.every((c, idx) => c === node.children[idx])) {
+        return node;
+      }
+      return {
+        ...node,
+        children: enrichedChildren,
+        ...(derived && derived.length > 0 ? { derivedWorkspaces: derived as DerivedWorkspaceAttachment<WorkspaceLike, A>[] } : {}),
+        ...(cross && cross.length > 0 ? { crossWorkspaceChildren: cross as CrossWorkspaceAgentAttachment<WorkspaceLike, A>[] } : {}),
+      };
+    });
+
+  // 阶段 3 前置：先索引全部可见会话节点所属工作区与全局无环父边，供 D3 跨区挂载使用（防跨区互环）
+  const agentOwnerWsKey = new Map<string, PreparedWorkspace>();
+  const allVisibleAgents: A[] = [];
+  for (const prep of preparedByKey.values()) {
+    for (const a of prep.wsAgents) {
+      agentOwnerWsKey.set(toHostScopedKey(a.hostId, a.id), prep);
+      allVisibleAgents.push(a);
+    }
+  }
+  const globalAcyclicParentOf = buildAcyclicParentMap(allVisibleAgents);
+
+  // 先识别 D3 跨区子会话（仅针对未被 D1/D2 挂到目标父工作区的独立工作区森林根节点）
+  const registerD3FromForest = (sourcePrep: PreparedWorkspace, roots: readonly AgentTreeNode<A>[]) => {
+    for (const rootNode of roots) {
+      const parentAgentKey = globalAcyclicParentOf.get(rootNode.key);
+      if (!parentAgentKey) continue;
+      const targetPrep = agentOwnerWsKey.get(parentAgentKey);
+      if (!targetPrep || targetPrep.scopedKey === sourcePrep.scopedKey) continue;
+      // 若源工作区已通过 parentWorkspace 指向目标父工作区，则走 D1/D2，不重复走 D3
+      if (wsParentOf.get(sourcePrep.scopedKey) === targetPrep.scopedKey) continue;
+      const isCrossRepo = isCrossRepoPair(sourcePrep, targetPrep);
+      const attachment: CrossWorkspaceAgentAttachment<W, A> = {
+        mountKey: `cross:${parentAgentKey}:${rootNode.key}`,
+        node: rootNode,
+        sourceWorkspace: sourcePrep.workspace,
+        sourceBadge: {
+          label: sourcePrep.sourceLabel,
+          isCrossRepo,
+        },
+      };
+      const list = crossChildrenByParentAgentKey.get(parentAgentKey);
+      if (list) list.push(attachment);
+      else crossChildrenByParentAgentKey.set(parentAgentKey, [attachment]);
+    }
+  };
+
+  for (const prep of preparedByKey.values()) {
+    if (prep.isMultiRepo) {
+      registerD3FromForest(prep, prep.unassignedAgentForest);
+      for (const group of prep.repoSessionGroups) {
+        registerD3FromForest(prep, group.agentForest);
+      }
+    } else {
+      registerD3FromForest(prep, prep.agentForest);
+    }
+  }
+
+  const assemblePreparedEntry = (prep: PreparedWorkspace, sourceBadge: WorkspaceSourceBadge | null = null): UnifiedWorkspaceEntry<W, A> => {
+    const cached = assembledEntryByKey.get(prep.scopedKey);
+    if (cached) return cached;
+
+    // 先递归组装所有挂在本工作区下的子工作区（拓扑逆序：子先于父）
+    const directChildPreps = wsChildrenMap.get(prep.scopedKey) ?? [];
+    const agentMapP = new Map<string, A>();
+    for (const a of prep.wsAgents) {
+      agentMapP.set(toHostScopedKey(a.hostId, a.id), a);
     }
 
-    if (isMultiRepo) {
-      // 多仓工作区（>=2 repos）与单仓项目分组在统一列表同级共存，保持工作区原始顺序
+    for (const childPrep of directChildPreps) {
+      const crossRepo = isCrossRepoPair(childPrep, prep);
+      const childBadge: WorkspaceSourceBadge | null = crossRepo
+        ? { label: childPrep.sourceLabel, isCrossRepo: true }
+        : null;
+      const childEntry = assemblePreparedEntry(childPrep, childBadge);
+      const agentsInW = childPrep.wsAgents;
+      let d1ParentAgentKey: string | null = null;
+      const rootCount = childPrep.isMultiRepo
+        ? childPrep.unassignedAgentForest.length +
+          childPrep.repoSessionGroups.reduce((sum, g) => sum + g.agentForest.length, 0)
+        : childPrep.agentForest.length;
+
+      // D1 仅适用于单根且同源的非多仓派生工作区；多根（即使同父）或聚合多仓均升级为 D2
+      if (!childPrep.isMultiRepo && rootCount === 1 && agentsInW.length >= 1) {
+        const localMapW = new Map<string, A>();
+        for (const a of agentsInW) {
+          localMapW.set(toHostScopedKey(a.hostId, a.id), a);
+        }
+        const origins = new Set<string>();
+        let allTraced = true;
+        for (const a of agentsInW) {
+          const origin = traceOriginInP(a, localMapW, agentMapP);
+          if (!origin) {
+            allTraced = false;
+            break;
+          }
+          origins.add(origin);
+        }
+        if (allTraced && origins.size === 1) {
+          d1ParentAgentKey = Array.from(origins)[0]!;
+        }
+      }
+
+      deduplicatedWsKeys.add(childPrep.scopedKey);
+      if (d1ParentAgentKey) {
+        const rootAgent = childEntry.agentForest[0]?.agent ?? agentsInW[0]!;
+        const list = derivedByParentAgentKey.get(d1ParentAgentKey);
+        const attachment: DerivedWorkspaceAttachment<W, A> = {
+          entry: childEntry,
+          rootAgent,
+          sourceBadge: childBadge,
+        };
+        if (list) list.push(attachment);
+        else derivedByParentAgentKey.set(d1ParentAgentKey, [attachment]);
+      } else {
+        const list = childWorkspacesByParentWsKey.get(prep.scopedKey);
+        if (list) list.push(childEntry);
+        else childWorkspacesByParentWsKey.set(prep.scopedKey, [childEntry]);
+      }
+    }
+
+    const rawChildWorkspaces = childWorkspacesByParentWsKey.get(prep.scopedKey) ?? [];
+    const sortedChildWorkspaces =
+      sortMode === "default" ? rawChildWorkspaces : sortWorkspaceEntries(rawChildWorkspaces, sortMode);
+
+    const enrichedAgentForest = enrichForest(prep.agentForest);
+    const enrichedUnassignedForest = prep.isMultiRepo
+      ? enrichForest(prep.unassignedAgentForest)
+      : enrichedAgentForest;
+    const enrichedRepoGroups = prep.isMultiRepo
+      ? prep.repoSessionGroups.map((g) => ({ ...g, agentForest: enrichForest(g.agentForest) }))
+      : [];
+
+    const entry: UnifiedWorkspaceEntry<W, A> = {
+      scopedKey: prep.scopedKey,
+      workspace: prep.workspace,
+      meta: prep.meta,
+      hasAggregateMeta: prep.hasAggregateMeta,
+      isMultiRepo: prep.isMultiRepo,
+      repos: prep.repos,
+      agents: prep.wsAgents,
+      agentForest: enrichedAgentForest,
+      unassignedAgentForest: enrichedUnassignedForest,
+      repoSessionGroups: enrichedRepoGroups,
+      ...(sortedChildWorkspaces.length > 0 ? { childWorkspaces: sortedChildWorkspaces } : {}),
+      ...(sourceBadge ? { sourceBadge } : {}),
+    };
+    assembledEntryByKey.set(prep.scopedKey, entry);
+    return entry;
+  };
+
+  // 为所有非固定可渲染工作区组装（按顺序先组装根工作区，内部会自底向上组装子工作区）
+  for (const prep of renderablePrepared) {
+    if (!wsParentOf.has(prep.scopedKey)) {
+      assemblePreparedEntry(prep);
+    }
+  }
+  for (const prep of renderablePrepared) {
+    if (!assembledEntryByKey.has(prep.scopedKey)) {
+      assemblePreparedEntry(prep);
+    }
+  }
+
+  // 对固定区（Chat / Bots）也补充 D3 跨区挂载（如有）
+  const finalChatEntries = chatEntries.map((entry) => ({
+    ...entry,
+    agentForest: enrichForest(entry.agentForest),
+    unassignedAgentForest: enrichForest(entry.agentForest),
+  }));
+  const finalBotsEntries = botsEntries.map((entry) => ({
+    ...entry,
+    agentForest: enrichForest(entry.agentForest),
+    unassignedAgentForest: enrichForest(entry.agentForest),
+  }));
+
+  const workspaceEntries: UnifiedWorkspaceEntry<W, A>[] = [];
+  const unifiedItems: UnifiedSidebarItem<W, A>[] = [];
+  const projectGroupByKey = new Map<
+    string,
+    {
+      readonly kind: "project-group";
+      readonly groupKey: string;
+      readonly hostId: string;
+      readonly projectId: string;
+      readonly projectKey: string;
+      readonly project: ProjectSnapshotLike | null;
+      readonly displayName: string;
+      readonly entries: UnifiedWorkspaceEntry<W, A>[];
+    }
+  >();
+
+  for (const prep of renderablePrepared) {
+    if (deduplicatedWsKeys.has(prep.scopedKey)) {
+      continue;
+    }
+    const entry = assembledEntryByKey.get(prep.scopedKey)!;
+    workspaceEntries.push(entry);
+
+    if (prep.isMultiRepo) {
       unifiedItems.push({
         kind: "multi-repo",
-        scopedKey,
+        scopedKey: prep.scopedKey,
         entry,
       });
       continue;
     }
 
-    // 单仓工作区（含 1-repo 聚合特例）按 git 归属 commonDir 或真实项目 effectiveProjectId 聚合进同一项目分组
-    const groupKey = gitInfo
-      ? toHostScopedKey(workspace.hostId, `git:${gitInfo.commonDir}`)
-      : toHostScopedKey(workspace.hostId, `project:${effectiveProjectId}`); // 改动原因：1-repo 容器在 gitInfo 未就绪时按 repos[0].projectId 归组；业务背景：避免与原仓库单仓拆分成两个分组（TC-MRS001-15）；影响范围：buildUnifiedSidebarModel
-    let group = projectGroupByKey.get(groupKey);
+    let group = projectGroupByKey.get(prep.projectGroupKey);
     if (!group) {
-      const resolvedDisplayName = soleRepo // 改动原因：1-repo 容器根为非 Git 目录，避免 resolveProjectGroupDisplayName 误用容器 slug 目录名；业务背景：优先展示 gitInfo.repoName / 原项目名 / repoRoot basename（TC-MRS001-15）；影响范围：buildUnifiedSidebarModel
-        ? gitInfo?.repoName?.trim() ||
-          matchedProject?.displayName?.trim() ||
-          basenameOfPath(soleRepo.repoRoot) ||
-          soleRepo.alias ||
-          resolveProjectGroupDisplayName({ workspace, gitInfo, project: matchedProject })
+      const resolvedDisplayName = prep.soleRepo
+        ? prep.gitInfo?.repoName?.trim() ||
+          prep.matchedProject?.displayName?.trim() ||
+          basenameOfPath(prep.soleRepo.repoRoot) ||
+          prep.soleRepo.alias ||
+          resolveProjectGroupDisplayName({ workspace: prep.workspace, gitInfo: prep.gitInfo, project: prep.matchedProject })
         : resolveProjectGroupDisplayName({
-            workspace,
-            gitInfo,
-            project: matchedProject,
+            workspace: prep.workspace,
+            gitInfo: prep.gitInfo,
+            project: prep.matchedProject,
           });
       group = {
         kind: "project-group",
-        groupKey,
-        hostId: workspace.hostId,
-        projectId: effectiveProjectId, // 改动原因：保留真实项目 ID 供分组头 `+` 按钮直开原仓库向导；业务背景：TC-MRS001-15；影响范围：buildUnifiedSidebarModel
+        groupKey: prep.projectGroupKey,
+        hostId: prep.workspace.hostId,
+        projectId: prep.effectiveProjectId,
         projectKey:
-          matchedProject?.key ??
-          (soleRepo
-            ? toHostScopedKey(workspace.hostId, effectiveProjectId)
-            : workspace.project?.key ?? toHostScopedKey(workspace.hostId, workspace.projectId)),
-        project: matchedProject,
+          prep.matchedProject?.key ??
+          (prep.soleRepo
+            ? toHostScopedKey(prep.workspace.hostId, prep.effectiveProjectId)
+            : prep.workspace.project?.key ?? toHostScopedKey(prep.workspace.hostId, prep.workspace.projectId)),
+        project: prep.matchedProject,
         displayName: resolvedDisplayName,
         entries: [],
       };
-      projectGroupByKey.set(groupKey, group);
+      projectGroupByKey.set(prep.projectGroupKey, group);
       unifiedItems.push(group);
     }
     group.entries.push(entry);
   }
 
+  // 剪除去重后变空的 project-group
+  const nonEmptyUnifiedItems = unifiedItems.filter(
+    (item) => item.kind !== "project-group" || item.entries.length > 0,
+  );
+
   const sortedUnifiedItems =
     sortMode === "default"
-      ? unifiedItems
+      ? nonEmptyUnifiedItems
       : sortUnifiedSidebarItems(
-          unifiedItems.map((item) =>
+          nonEmptyUnifiedItems.map((item) =>
             item.kind === "project-group"
               ? { ...item, entries: sortWorkspaceEntries(item.entries, sortMode) }
               : item,
@@ -2066,14 +2847,198 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
           sortMode,
         );
 
+  const allParentKeys: string[] = [];
+  const allParentWorkspaceKeys: string[] = [];
+  const collectKeysFromForest = (nodes: readonly AgentTreeNode<A>[]) => {
+    for (const node of nodes) {
+      const hasLocalChildren = node.children.length > 0;
+      const hasDerived = (node.derivedWorkspaces?.length ?? 0) > 0;
+      const hasCross = (node.crossWorkspaceChildren?.length ?? 0) > 0;
+      if (hasLocalChildren || hasDerived || hasCross) {
+        allParentKeys.push(node.key);
+      }
+      if (hasLocalChildren) {
+        collectKeysFromForest(node.children);
+      }
+      for (const derived of node.derivedWorkspaces ?? []) {
+        collectKeysFromEntry(derived.entry as UnifiedWorkspaceEntry<W, A>);
+      }
+      for (const cross of node.crossWorkspaceChildren ?? []) {
+        collectKeysFromForest([cross.node]);
+      }
+    }
+  };
+  const collectKeysFromEntry = (entry: UnifiedWorkspaceEntry<W, A>) => {
+    if ((entry.childWorkspaces?.length ?? 0) > 0) {
+      allParentWorkspaceKeys.push(entry.scopedKey);
+    }
+    if (entry.isMultiRepo) {
+      collectKeysFromForest(entry.unassignedAgentForest);
+      for (const group of entry.repoSessionGroups) {
+        collectKeysFromForest(group.agentForest);
+      }
+    } else {
+      collectKeysFromForest(entry.agentForest);
+    }
+    for (const childWs of entry.childWorkspaces ?? []) {
+      collectKeysFromEntry(childWs);
+    }
+  };
+
+  for (const entry of finalChatEntries) collectKeysFromEntry(entry);
+  for (const entry of finalBotsEntries) collectKeysFromEntry(entry);
+  for (const item of sortedUnifiedItems) {
+    if (item.kind === "multi-repo") collectKeysFromEntry(item.entry);
+    else for (const entry of item.entries) collectKeysFromEntry(entry);
+  }
+
+  const tempExpansion = collectUnifiedSearchExpandedKeys({
+    searchQuery,
+    unifiedItems: sortedUnifiedItems,
+    chatEntries: finalChatEntries,
+    botsEntries: finalBotsEntries,
+  });
+
   return {
-    chatEntries,
-    botsEntries,
+    chatEntries: finalChatEntries,
+    botsEntries: finalBotsEntries,
     workspaceEntries,
     unifiedItems: sortedUnifiedItems,
     hiddenEmptyCount,
     allParentKeys,
+    allParentWorkspaceKeys,
+    tempExpansion,
   };
+}
+
+/** 侧边栏会话行选中身份（用于区分 D3 跨区挂载行与原工作区原位行的高亮归属）。 */
+export interface SelectedAgentRowInfo {
+  readonly agentKey: string;
+  readonly rowIdentity: string;
+}
+
+/**
+ * 收集当前可见侧边栏模型中实际会渲染的全部会话行身份（含 D1 派生根、D2 嵌套工作区与 D3 跨区挂载行）。
+ * 原因：CR-R2 #5 修复——当已点击的 D3 挂载行被搜索或断链过滤消失后，据此识别失效挂载并回退高亮原位行。
+ */
+export function collectVisibleAgentRowIdentities<W extends WorkspaceLike, A extends AgentLike>(
+  model: Pick<
+    UnifiedSidebarModel<W, A>,
+    "chatEntries" | "botsEntries" | "unifiedItems"
+  >,
+): Set<string> {
+  const ids = new Set<string>();
+  const visitedNodes = new Set<string>();
+  const visitedWorkspaces = new Set<string>();
+
+  const walkNode = (
+    node: AgentTreeNode<A>,
+    effectiveRowIdentity: string,
+    isCrossMounted: boolean,
+  ) => {
+    ids.add(effectiveRowIdentity);
+    if (visitedNodes.has(effectiveRowIdentity)) return;
+    visitedNodes.add(effectiveRowIdentity);
+    for (const child of node.children) {
+      const childIdentity = isCrossMounted ? `${effectiveRowIdentity}:${child.key}` : child.key;
+      walkNode(child, childIdentity, isCrossMounted);
+    }
+    for (const derived of node.derivedWorkspaces ?? []) {
+      const derivedEntry = derived.entry as UnifiedWorkspaceEntry<W, A>;
+      const derivedRoot = derivedEntry.agentForest[0];
+      const derivedRootKey =
+        derivedRoot?.key ?? toHostScopedKey(derived.rootAgent.hostId, derived.rootAgent.id);
+      ids.add(derivedRootKey);
+      walkEntry(derivedEntry);
+    }
+    for (const cross of node.crossWorkspaceChildren ?? []) {
+      walkNode(cross.node, cross.mountKey, true);
+    }
+  };
+
+  const walkEntry = (entry: UnifiedWorkspaceEntry<W, A>) => {
+    if (visitedWorkspaces.has(entry.scopedKey)) return;
+    visitedWorkspaces.add(entry.scopedKey);
+    if (entry.isMultiRepo) {
+      for (const root of entry.unassignedAgentForest) {
+        walkNode(root, root.key, false);
+      }
+      for (const group of entry.repoSessionGroups) {
+        for (const root of group.agentForest) {
+          walkNode(root, root.key, false);
+        }
+      }
+    } else {
+      for (const root of entry.agentForest) {
+        walkNode(root, root.key, false);
+      }
+    }
+    for (const childWs of entry.childWorkspaces ?? []) {
+      walkEntry(childWs);
+    }
+  };
+
+  for (const entry of model.chatEntries) walkEntry(entry);
+  for (const entry of model.botsEntries) walkEntry(entry);
+  for (const item of model.unifiedItems) {
+    if (item.kind === "multi-repo") {
+      walkEntry(item.entry);
+    } else {
+      for (const entry of item.entries) walkEntry(entry);
+    }
+  }
+  return ids;
+}
+
+/**
+ * 计算当前视图下生效的会话行选中身份：若先前点击的 D3 挂载行已不在当前可见模型中，则回退为 null 以恢复原位行高亮。
+ */
+export function resolveEffectiveSelectedAgentRow({
+  activeAgentKey,
+  selectedAgentRow,
+  visibleRowIdentities,
+}: {
+  readonly activeAgentKey: string | null;
+  readonly selectedAgentRow?: SelectedAgentRowInfo | null;
+  readonly visibleRowIdentities?: ReadonlySet<string> | null;
+}): SelectedAgentRowInfo | null {
+  if (!selectedAgentRow || !activeAgentKey || selectedAgentRow.agentKey !== activeAgentKey) {
+    return null;
+  }
+  if (visibleRowIdentities && !visibleRowIdentities.has(selectedAgentRow.rowIdentity)) {
+    return null;
+  }
+  return selectedAgentRow;
+}
+
+/**
+ * 判定侧边栏某条会话行是否处于高亮态：支持同会话在原位与 D3 挂载两处并存时仅高亮当前选中行，且挂载行被过滤后自动回退原位行。
+ */
+export function isAgentRowActive({
+  nodeKey,
+  rowIdentity,
+  isCrossMounted,
+  activeAgentKey,
+  selectedAgentRow,
+  visibleRowIdentities,
+}: {
+  readonly nodeKey: string;
+  readonly rowIdentity: string;
+  readonly isCrossMounted: boolean;
+  readonly activeAgentKey: string | null;
+  readonly selectedAgentRow?: SelectedAgentRowInfo | null;
+  readonly visibleRowIdentities?: ReadonlySet<string> | null;
+}): boolean {
+  if (activeAgentKey !== nodeKey) return false;
+  const effectiveSelected = resolveEffectiveSelectedAgentRow({
+    activeAgentKey,
+    selectedAgentRow,
+    visibleRowIdentities,
+  });
+  if (effectiveSelected) {
+    return effectiveSelected.rowIdentity === rowIdentity;
+  }
+  return !isCrossMounted;
 }
 
 /**

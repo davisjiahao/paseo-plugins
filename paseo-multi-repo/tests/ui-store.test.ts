@@ -1718,14 +1718,83 @@ test("client/store/ui-store: 默认全折叠、状态切换、跨标签同步与
       store.toggleProjectGroupCollapsed("host-1:proj-legacy-invalid"); // 新标签页执行普通折叠写入
       assert.equal(store.getUiStoreSnapshot().sidebarSortMode, "status", "无迁移标记的非法排序枚举应保持迁移后的 status");
 
-      // 5) serializeDeviceUiState 严格维持 11 字段，不含排序或迁移字段
+      // 5) serializeDeviceUiState 严格维持 14 字段，不含排序或迁移字段
       const serialized = store.serializeDeviceUiState(store.getUiStoreSnapshot()); // 序列化设备状态
-      assert.equal(Object.keys(serialized).length, 11); // 严格 11 字段
+      assert.equal(Object.keys(serialized).length, 14); // 严格 14 字段（原 11 字段 + MRH-001 新增 3 字段）
       assert.equal("sidebarSortMode" in serialized, false); // 不含 sidebarSortMode
       assert.equal("sidebarSortDefaultMigrated" in serialized, false); // 不含 sidebarSortDefaultMigrated
     } finally { // 还原 localStorage 原生方法
       fakeWin.localStorage.setItem = origSetItem; // 恢复 setItem
     } // 结束恢复
+  });
+
+  await t.test("MRH-001: isSidebarNodeExpanded、运行中自动展开、手动折叠压制与 v1 向后兼容", () => {
+    mockPlatformOs = "web";
+    installFakeWindow();
+    store.resetUiStoreForTest();
+
+    // 1. v1 向后兼容：缺少新增 3 个字段的旧快照自动初始化为 {}
+    const v1Cleaned = store.sanitizeUiStoreState({
+      expandedParentAgents: { "h1:ag1": true },
+      toolbarCollapsed: true,
+    });
+    assert.deepEqual(v1Cleaned.collapsedParentAgents, {});
+    assert.deepEqual(v1Cleaned.expandedParentWorkspaces, {});
+    assert.deepEqual(v1Cleaned.collapsedParentWorkspaces, {});
+    assert.equal(v1Cleaned.toolbarCollapsed, true);
+
+    // 2. 运行中自动展开 + 手动折叠压制持久化
+    const agKey = "host-1:ag-running";
+    const wsKey = "host-1:ws-running";
+    assert.equal(
+      store.isSidebarNodeExpanded({
+        key: agKey,
+        hasRunningDescendant: true,
+        explicitExpandedMap: store.getUiStoreSnapshot().expandedParentAgents,
+        explicitCollapsedMap: store.getUiStoreSnapshot().collapsedParentAgents,
+      }),
+      true,
+    );
+
+    store.toggleParentAgent(agKey, true);
+    assert.equal(store.getUiStoreSnapshot().collapsedParentAgents[agKey], true);
+    assert.equal(
+      store.isSidebarNodeExpanded({
+        key: agKey,
+        hasRunningDescendant: true,
+        explicitExpandedMap: store.getUiStoreSnapshot().expandedParentAgents,
+        explicitCollapsedMap: store.getUiStoreSnapshot().collapsedParentAgents,
+      }),
+      false,
+    );
+
+    // 搜索 tempExpandedKeys 优先级高于手动折叠，且不写入 ui-store
+    assert.equal(
+      store.isSidebarNodeExpanded({
+        key: agKey,
+        hasRunningDescendant: false,
+        explicitExpandedMap: store.getUiStoreSnapshot().expandedParentAgents,
+        explicitCollapsedMap: store.getUiStoreSnapshot().collapsedParentAgents,
+        tempExpandedKeys: new Set([agKey]),
+      }),
+      true,
+    );
+    assert.equal(store.getUiStoreSnapshot().collapsedParentAgents[agKey], true);
+
+    // 3. 嵌套父工作区切换、一键全展与一键全折
+    store.toggleParentWorkspace(wsKey, false);
+    assert.equal(store.getUiStoreSnapshot().expandedParentWorkspaces[wsKey], true);
+    store.collapseAllSubAgents([agKey], [wsKey]);
+    assert.deepEqual(store.getUiStoreSnapshot().expandedParentAgents, {});
+    assert.deepEqual(store.getUiStoreSnapshot().expandedParentWorkspaces, {});
+    assert.equal(store.getUiStoreSnapshot().collapsedParentAgents[agKey], true);
+    assert.equal(store.getUiStoreSnapshot().collapsedParentWorkspaces[wsKey], true);
+
+    store.expandAllSubAgents([agKey], [wsKey]);
+    assert.equal(store.getUiStoreSnapshot().expandedParentAgents[agKey], true);
+    assert.equal(store.getUiStoreSnapshot().expandedParentWorkspaces[wsKey], true);
+    assert.deepEqual(store.getUiStoreSnapshot().collapsedParentAgents, {});
+    assert.deepEqual(store.getUiStoreSnapshot().collapsedParentWorkspaces, {});
   });
 
 });

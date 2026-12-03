@@ -63,7 +63,7 @@ export function workspaceBucket(indicator: Bucket | string | null | undefined): 
   return normalizeBucket(indicator); // 统一走自有键归一化防异常值穿透
 } // 结束 workspaceBucket
 
-/** 递归计算一棵会话森林下所有节点（可选含运行态）的最高紧急度状态桶。 */
+/** 递归计算一棵会话森林下所有节点（可选含运行态，含 D1 派生工作区与 D3 跨区子会话）的最高紧急度状态桶。 */
 export function computeAgentTreeUrgentBucket< // 导出会话森林紧急度汇总纯函数
   N extends { // 泛型约束兼容 AgentTreeNode 而不引入模型层循环导入
     readonly agent: { // 节点携带的会话快照状态字段
@@ -72,6 +72,13 @@ export function computeAgentTreeUrgentBucket< // 导出会话森林紧急度汇�
       readonly attentionReason?: "finished" | "error" | "permission" | null; // 关注原因
     }; // 结束 agent 字段约束
     readonly children: readonly N[]; // 递归子节点列表
+    readonly derivedWorkspaces?: readonly {
+      readonly entry: {
+        readonly workspace: { readonly indicator: Bucket | string | null | undefined };
+        readonly agentForest: readonly N[];
+      };
+    }[];
+    readonly crossWorkspaceChildren?: readonly { readonly node: N }[];
   }, // 结束节点泛型约束
 >(nodes: readonly N[], includeRunning: boolean): Bucket { // includeRunning 控制是否计入 running 态
   const buckets: Bucket[] = ["done"]; // 初始兜底为空闲 done
@@ -83,6 +90,16 @@ export function computeAgentTreeUrgentBucket< // 导出会话森林紧急度汇�
     if (node.children.length > 0) { // 若存在子节点则继续递归向下汇聚
       buckets.push(computeAgentTreeUrgentBucket(node.children, includeRunning)); // 合并后代最高紧急度
     } // 结束子节点递归
+    for (const derived of node.derivedWorkspaces ?? []) {
+      const wb = workspaceBucket(derived.entry.workspace.indicator);
+      if (includeRunning || wb !== "running") {
+        buckets.push(wb);
+      }
+      buckets.push(computeAgentTreeUrgentBucket(derived.entry.agentForest, includeRunning));
+    }
+    for (const cross of node.crossWorkspaceChildren ?? []) {
+      buckets.push(computeAgentTreeUrgentBucket([cross.node], includeRunning));
+    }
   } // 结束节点遍历
   return mostUrgent(...buckets); // 返回整棵森林的最高紧急度状态桶
 } // 结束 computeAgentTreeUrgentBucket

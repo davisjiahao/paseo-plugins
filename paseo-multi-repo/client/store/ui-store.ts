@@ -101,6 +101,12 @@ export interface UiStoreState {
    * 默认为空对象 `{}`，保证所有父会话的子会话在初始加载时全部折叠。
    */
   readonly expandedParentAgents: Readonly<Record<string, true>>;
+  /** MRH-001：用户显式手动折叠的父 Agent key 集合（用于压制运行中后代自动展开）。 */
+  readonly collapsedParentAgents: Readonly<Record<string, true>>;
+  /** MRH-001：用户显式手动展开的嵌套父工作区 key 集合。 */
+  readonly expandedParentWorkspaces: Readonly<Record<string, true>>;
+  /** MRH-001：用户显式手动折叠的嵌套父工作区 key 集合（用于压制运行中后代自动展开）。 */
+  readonly collapsedParentWorkspaces: Readonly<Record<string, true>>;
   /** 各多仓工作区（Host-qualified key）当前聚焦的子仓 ID，供侧边栏与 Diff 面板联动。 */
   readonly focusedRepoByWorkspace: Readonly<Record<string, string>>;
   /** Diff 视图模式偏好（Unified / Split）。 */
@@ -132,6 +138,9 @@ function createEmptyState(): UiStoreState {
     collapsedMultiWorkspaces: {},
     collapsedMultiRepos: {}, // MSG-001：多仓各子仓默认全部展开（未记录即展开）
     expandedParentAgents: {},
+    collapsedParentAgents: {},
+    expandedParentWorkspaces: {},
+    collapsedParentWorkspaces: {},
     focusedRepoByWorkspace: {},
     diffViewMode: "unified",
     diffWrapLines: true,
@@ -363,6 +372,9 @@ function sanitizeState(raw: unknown): UiStoreState {
     collapsedMultiWorkspaces: sanitizeBooleanFlags(raw.collapsedMultiWorkspaces),
     collapsedMultiRepos: sanitizeBooleanFlags(raw.collapsedMultiRepos), // MSG-001：清洗子仓折叠标记，兼容旧 v1 快照并剔除非 true 坏值
     expandedParentAgents: sanitizeBooleanFlags(raw.expandedParentAgents),
+    collapsedParentAgents: sanitizeBooleanFlags(raw.collapsedParentAgents),
+    expandedParentWorkspaces: sanitizeBooleanFlags(raw.expandedParentWorkspaces),
+    collapsedParentWorkspaces: sanitizeBooleanFlags(raw.collapsedParentWorkspaces),
     focusedRepoByWorkspace: sanitizeStringMap(raw.focusedRepoByWorkspace),
     diffViewMode: raw.diffViewMode === "split" ? "split" : "unified",
     diffWrapLines: typeof raw.diffWrapLines === "boolean" ? raw.diffWrapLines : true,
@@ -527,6 +539,9 @@ const BOOLEAN_FLAG_MAP_KEYS = [ // 枚举全部 `Record<string, true>` 设备级
   "collapsedMultiWorkspaces", // 多仓工作区折叠映射
   "collapsedMultiRepos", // 多仓子仓折叠映射
   "expandedParentAgents", // 父会话子列表展开映射
+  "collapsedParentAgents", // 父会话子列表显式折叠映射
+  "expandedParentWorkspaces", // 嵌套父工作区展开映射
+  "collapsedParentWorkspaces", // 嵌套父工作区显式折叠映射
 ] as const; // 冻结为只读元组以派生精确键联合类型
 
 type BooleanFlagMapKey = (typeof BOOLEAN_FLAG_MAP_KEYS)[number]; // 5 个布尔标志 Map 字段联合键类型
@@ -589,6 +604,9 @@ function createEmptyPendingDevicePatch(): PendingDevicePatch { // 创建一份�
       collapsedMultiWorkspaces: new Map<string, true | null>(), // 多仓工作区折叠按键增量
       collapsedMultiRepos: new Map<string, true | null>(), // 多仓子仓折叠按键增量
       expandedParentAgents: new Map<string, true | null>(), // 父会话展开按键增量
+      collapsedParentAgents: new Map<string, true | null>(), // 父会话显式折叠按键增量
+      expandedParentWorkspaces: new Map<string, true | null>(), // 嵌套父工作区展开按键增量
+      collapsedParentWorkspaces: new Map<string, true | null>(), // 嵌套父工作区显式折叠按键增量
     }, // 结束布尔标志 Map 初始化
     focusedRepoByWorkspace: new Map<string, string | null>(), // 聚焦子仓按键增量
   }; // 结束空补丁对象返回
@@ -656,6 +674,12 @@ function recordDeviceStateDiffIntoPatch( // 计算 prev -> next 在 11 个设备
       const prevTruthy = Object.prototype.hasOwnProperty.call(prevMap, entryKey) && prevMap[entryKey] === true; // 规范化旧值
       if (nextTruthy !== prevTruthy) { // 仅记录真实发生变化的键，未动过的键不写入 patch
         target.flagMaps[key].set(entryKey, nextTruthy ? true : null); // 设为 true 记 set，否则记 delete
+        if (nextTruthy) { // 互斥展开/折叠键：写入目标键时同步记录删除反向键，防止水合/冲突重放残留旧互斥键
+          if (key === "expandedParentAgents") target.flagMaps.collapsedParentAgents.set(entryKey, null);
+          else if (key === "collapsedParentAgents") target.flagMaps.expandedParentAgents.set(entryKey, null);
+          else if (key === "expandedParentWorkspaces") target.flagMaps.collapsedParentWorkspaces.set(entryKey, null);
+          else if (key === "collapsedParentWorkspaces") target.flagMaps.expandedParentWorkspaces.set(entryKey, null);
+        }
         changed = true; // 标记命中设备字段变更
       } // 结束单键变化判定
     } // 结束新映射遍历
@@ -744,12 +768,33 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
     } // 结束单键操作分支
   } // 结束聚焦子仓重放
 
+  const expandedParentAgents = applyBooleanMap(cleaned.expandedParentAgents, patch.flagMaps.expandedParentAgents);
+  const collapsedParentAgents = applyBooleanMap(cleaned.collapsedParentAgents, patch.flagMaps.collapsedParentAgents);
+  for (const [entryKey, op] of patch.flagMaps.expandedParentAgents) {
+    if (op === true) delete collapsedParentAgents[entryKey];
+  }
+  for (const [entryKey, op] of patch.flagMaps.collapsedParentAgents) {
+    if (op === true) delete expandedParentAgents[entryKey];
+  }
+
+  const expandedParentWorkspaces = applyBooleanMap(cleaned.expandedParentWorkspaces, patch.flagMaps.expandedParentWorkspaces);
+  const collapsedParentWorkspaces = applyBooleanMap(cleaned.collapsedParentWorkspaces, patch.flagMaps.collapsedParentWorkspaces);
+  for (const [entryKey, op] of patch.flagMaps.expandedParentWorkspaces) {
+    if (op === true) delete collapsedParentWorkspaces[entryKey];
+  }
+  for (const [entryKey, op] of patch.flagMaps.collapsedParentWorkspaces) {
+    if (op === true) delete expandedParentWorkspaces[entryKey];
+  }
+
   return { // 以原有 11 个设备偏好和其余内存字段组装快照。
     collapsedProjects: applyBooleanMap(cleaned.collapsedProjects, patch.flagMaps.collapsedProjects), // 基底 + 按键增量重放项目折叠表
     collapsedProjectGroups: applyBooleanMap(cleaned.collapsedProjectGroups, patch.flagMaps.collapsedProjectGroups), // 基底 + 按键增量重放项目分组折叠表
     collapsedMultiWorkspaces: applyBooleanMap(cleaned.collapsedMultiWorkspaces, patch.flagMaps.collapsedMultiWorkspaces), // 基底 + 按键增量重放多仓工作区折叠表
     collapsedMultiRepos: applyBooleanMap(cleaned.collapsedMultiRepos, patch.flagMaps.collapsedMultiRepos), // 基底 + 按键增量重放多仓子仓折叠表
-    expandedParentAgents: applyBooleanMap(cleaned.expandedParentAgents, patch.flagMaps.expandedParentAgents), // 基底 + 按键增量重放父会话展开表
+    expandedParentAgents, // 基底 + 按键增量重放父会话展开表（已清除冲突折叠键）
+    collapsedParentAgents, // 基底 + 按键增量重放父会话显式折叠表（已清除冲突展开键）
+    expandedParentWorkspaces, // 基底 + 按键增量重放父工作区展开表（已清除冲突折叠键）
+    collapsedParentWorkspaces, // 基底 + 按键增量重放父工作区显式折叠表（已清除冲突展开键）
     focusedRepoByWorkspace: mergedFocusedRepo, // 基底 + 按键增量重放聚焦子仓表
     diffViewMode: patch.diffViewMode !== undefined ? patch.diffViewMode : cleaned.diffViewMode, // 重放或保留磁盘 Diff 视图模式
     diffWrapLines: patch.diffWrapLines !== undefined ? patch.diffWrapLines : cleaned.diffWrapLines, // 重放或保留磁盘 Diff 折行偏好
@@ -797,6 +842,9 @@ export function serializeDeviceUiState(state: UiStoreState): UiDeviceSettings { 
     collapsedMultiWorkspaces: sanitizeBooleanFlags(state.collapsedMultiWorkspaces), // 清洗并浅拷贝多仓工作区折叠映射
     collapsedMultiRepos: sanitizeBooleanFlags(state.collapsedMultiRepos), // 清洗并浅拷贝多仓子仓折叠映射
     expandedParentAgents: sanitizeBooleanFlags(state.expandedParentAgents), // 清洗并浅拷贝父会话展开映射
+    collapsedParentAgents: sanitizeBooleanFlags(state.collapsedParentAgents), // 清洗并浅拷贝父会话显式折叠映射
+    expandedParentWorkspaces: sanitizeBooleanFlags(state.expandedParentWorkspaces), // 清洗并浅拷贝父工作区展开映射
+    collapsedParentWorkspaces: sanitizeBooleanFlags(state.collapsedParentWorkspaces), // 清洗并浅拷贝父工作区显式折叠映射
     focusedRepoByWorkspace: sanitizeStringMap(state.focusedRepoByWorkspace), // 清洗并浅拷贝工作区聚焦子仓映射
     diffViewMode: state.diffViewMode === "split" ? "split" : "unified", // 兜底校验 Diff 视图模式枚举
     diffWrapLines: typeof state.diffWrapLines === "boolean" ? state.diffWrapLines : true, // 兜底校验 Diff 折行开关
@@ -1525,42 +1573,170 @@ export function expandAllMultiRepos(): void { // 一键展开所有多仓子仓
   }); // 完成状态提交
 } // 结束 expandAllMultiRepos
 
-export function toggleParentAgent(parentAgentId: string): void {
-  if (!parentAgentId) return;
-  updateState((prev) => ({
-    ...prev,
-    expandedParentAgents: toggleFlagRecord(prev.expandedParentAgents, parentAgentId),
-  }));
+/**
+ * 计算侧边栏父节点（父会话或嵌套父工作区）在渲染期的有效展开态。
+ * 优先级：搜索临时展开 > 用户显式折叠（压制运行中自动展开） > 运行中自动展开 || 用户显式展开。
+ */
+export function isSidebarNodeExpanded({
+  key,
+  hasRunningDescendant,
+  explicitExpandedMap,
+  explicitCollapsedMap,
+  tempExpandedKeys,
+}: {
+  readonly key: string;
+  readonly hasRunningDescendant: boolean;
+  readonly explicitExpandedMap: Readonly<Record<string, true>>;
+  readonly explicitCollapsedMap: Readonly<Record<string, true>>;
+  readonly tempExpandedKeys?: ReadonlySet<string>;
+}): boolean {
+  if (tempExpandedKeys?.has(key)) {
+    return true;
+  }
+  if (Boolean(explicitCollapsedMap[key])) {
+    return false;
+  }
+  return hasRunningDescendant || Boolean(explicitExpandedMap[key]);
 }
 
-/**
- * 一键全部折叠所有父会话的子会话。
- */
-export function collapseAllSubAgents(): void {
+function setFlagKey(record: Readonly<Record<string, true>>, key: string): Record<string, true> {
+  if (record[key]) return { ...record };
+  return { ...record, [key]: true };
+}
+
+function deleteFlagKey(record: Readonly<Record<string, true>>, key: string): Record<string, true> {
+  if (!record[key]) return { ...record };
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
+export function toggleParentAgent(parentAgentId: string, currentEffectiveExpanded?: boolean): void {
+  if (!parentAgentId) return;
   updateState((prev) => {
-    if (Object.keys(prev.expandedParentAgents).length === 0) {
-      return prev;
+    if (currentEffectiveExpanded === true) {
+      return {
+        ...prev,
+        expandedParentAgents: deleteFlagKey(prev.expandedParentAgents, parentAgentId),
+        collapsedParentAgents: setFlagKey(prev.collapsedParentAgents, parentAgentId),
+      };
     }
+    if (currentEffectiveExpanded === false) {
+      return {
+        ...prev,
+        expandedParentAgents: setFlagKey(prev.expandedParentAgents, parentAgentId),
+        collapsedParentAgents: deleteFlagKey(prev.collapsedParentAgents, parentAgentId),
+      };
+    }
+    const nextExpanded = toggleFlagRecord(prev.expandedParentAgents, parentAgentId);
     return {
       ...prev,
-      expandedParentAgents: {},
+      expandedParentAgents: nextExpanded,
+      collapsedParentAgents: nextExpanded[parentAgentId]
+        ? deleteFlagKey(prev.collapsedParentAgents, parentAgentId)
+        : prev.collapsedParentAgents,
     };
   });
 }
 
 /**
- * 一键展开指定的全部父会话子会话。
+ * 切换嵌套父工作区（D2）的展开/折叠偏好；支持传入当前有效展开态以压制运行中自动展开。
  */
-export function expandAllSubAgents(parentAgentIds: readonly string[]): void {
+export function toggleParentWorkspace(workspaceKey: string, currentEffectiveExpanded?: boolean): void {
+  if (!workspaceKey) return;
+  updateState((prev) => {
+    if (currentEffectiveExpanded === true) {
+      return {
+        ...prev,
+        expandedParentWorkspaces: deleteFlagKey(prev.expandedParentWorkspaces, workspaceKey),
+        collapsedParentWorkspaces: setFlagKey(prev.collapsedParentWorkspaces, workspaceKey),
+      };
+    }
+    if (currentEffectiveExpanded === false) {
+      return {
+        ...prev,
+        expandedParentWorkspaces: setFlagKey(prev.expandedParentWorkspaces, workspaceKey),
+        collapsedParentWorkspaces: deleteFlagKey(prev.collapsedParentWorkspaces, workspaceKey),
+      };
+    }
+    const nextExpanded = toggleFlagRecord(prev.expandedParentWorkspaces, workspaceKey);
+    return {
+      ...prev,
+      expandedParentWorkspaces: nextExpanded,
+      collapsedParentWorkspaces: nextExpanded[workspaceKey]
+        ? deleteFlagKey(prev.collapsedParentWorkspaces, workspaceKey)
+        : prev.collapsedParentWorkspaces,
+    };
+  });
+}
+
+/**
+ * 一键全部折叠所有父会话与嵌套父工作区；对当前含运行中后代的节点写入显式折叠表以防弹回。
+ */
+export function collapseAllSubAgents(
+  runningParentAgentKeys: readonly string[] = [],
+  runningParentWorkspaceKeys: readonly string[] = [],
+): void {
+  updateState((prev) => {
+    const nextCollapsedAgents: Record<string, true> = { ...prev.collapsedParentAgents };
+    let addedCollapsedAgent = false;
+    for (const key of runningParentAgentKeys) {
+      if (key && !nextCollapsedAgents[key]) {
+        nextCollapsedAgents[key] = true;
+        addedCollapsedAgent = true;
+      }
+    }
+    const nextCollapsedWorkspaces: Record<string, true> = { ...prev.collapsedParentWorkspaces };
+    let addedCollapsedWorkspace = false;
+    for (const key of runningParentWorkspaceKeys) {
+      if (key && !nextCollapsedWorkspaces[key]) {
+        nextCollapsedWorkspaces[key] = true;
+        addedCollapsedWorkspace = true;
+      }
+    }
+    if (
+      Object.keys(prev.expandedParentAgents).length === 0 &&
+      Object.keys(prev.expandedParentWorkspaces).length === 0 &&
+      !addedCollapsedAgent &&
+      !addedCollapsedWorkspace
+    ) {
+      return prev;
+    }
+    return {
+      ...prev,
+      expandedParentAgents: {},
+      expandedParentWorkspaces: {},
+      collapsedParentAgents: nextCollapsedAgents,
+      collapsedParentWorkspaces: nextCollapsedWorkspaces,
+    };
+  });
+}
+
+/**
+ * 一键展开指定的全部父会话与嵌套父工作区，并清空显式折叠压制记录。
+ */
+export function expandAllSubAgents(
+  parentAgentIds: readonly string[],
+  parentWorkspaceKeys: readonly string[] = [],
+): void {
   const nextExpanded: Record<string, true> = {};
   for (const id of parentAgentIds) {
     if (id) {
       nextExpanded[id] = true;
     }
   }
+  const nextExpandedWorkspaces: Record<string, true> = {};
+  for (const wsKey of parentWorkspaceKeys) {
+    if (wsKey) {
+      nextExpandedWorkspaces[wsKey] = true;
+    }
+  }
   updateState((prev) => ({
     ...prev,
     expandedParentAgents: nextExpanded,
+    expandedParentWorkspaces: nextExpandedWorkspaces,
+    collapsedParentAgents: {},
+    collapsedParentWorkspaces: {},
   }));
 }
 

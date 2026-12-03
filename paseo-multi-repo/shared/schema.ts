@@ -469,12 +469,15 @@ export const LastSessionSelectionSchema = z.discriminatedUnion("kind", [ // 按 
  * 业务背景：iOS/Android 原生端无浏览器 `localStorage`，改由 Paseo SDK `scope: "device"` 经客户端 AsyncStorage 持久化 UI 偏好。
  * 影响范围：`deviceUiSettings`、`client/store/ui-store.ts` 与 `client/store/use-device-ui-store-sync.ts`（不注册于服务端 `index.server.ts`）。
  */
-export const UiDeviceSettingsSchema = z.object({ // 定义 11 个移动端设备级持久化字段并全部提供默认值
+export const UiDeviceSettingsSchema = z.object({ // 定义 14 个移动端设备级持久化字段并全部提供默认值
   collapsedProjects: z.record(z.string(), z.literal(true)).default(() => ({})), // 折叠的项目分组键集合，默认空对象（每次解析生成独立实例）
   collapsedProjectGroups: z.record(z.string(), z.literal(true)).default(() => ({})), // 统一侧边栏项目分组折叠集合，默认空对象全展开
   collapsedMultiWorkspaces: z.record(z.string(), z.literal(true)).default(() => ({})), // 折叠子仓列表的多仓工作区键集合，默认空对象
   collapsedMultiRepos: z.record(z.string(), z.literal(true)).default(() => ({})), // 折叠子会话列表的多仓子仓键集合，默认空对象全展开
   expandedParentAgents: z.record(z.string(), z.literal(true)).default(() => ({})), // 显式展开子会话的父 Agent 键集合，默认空对象全折叠
+  collapsedParentAgents: z.record(z.string(), z.literal(true)).default(() => ({})), // 显式折叠的父 Agent 键集合（压制运行中自动展开）
+  expandedParentWorkspaces: z.record(z.string(), z.literal(true)).default(() => ({})), // 显式展开的嵌套父工作区键集合
+  collapsedParentWorkspaces: z.record(z.string(), z.literal(true)).default(() => ({})), // 显式折叠的嵌套父工作区键集合（压制运行中自动展开）
   focusedRepoByWorkspace: z.record(z.string(), z.string()).default(() => ({})), // 各多仓工作区当前聚焦子仓 ID 映射，默认空对象
   diffViewMode: z.enum(["unified", "split"]).default("unified"), // Diff 视图模式偏好，默认 unified 统一视图
   diffWrapLines: z.boolean().default(true), // Diff 代码行是否自动折行，默认开启折行

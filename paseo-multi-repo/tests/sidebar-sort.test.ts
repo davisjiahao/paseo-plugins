@@ -17,7 +17,7 @@ import type { MultiRepoMeta } from "../shared/schema";
 
 test("原生排序独立使用 sidebar_sort，ui_state 仍只有原有设备偏好", async () => { // 锁定两个设备文档的边界。
   const { UiDeviceSettingsSchema, SidebarSortModeSchema, SidebarSortSettingsSchema, sidebarSortSettings } = await import("../shared/schema"); // 改动原因：同步导入 SidebarSortModeSchema 校验严格提交枚举；业务背景：TC-SSF001-01 区分提交校验与读恢复；影响范围：sidebar-sort.test.ts
-  assert.equal(Object.keys(UiDeviceSettingsSchema.parse({})).length, 11); // 既有文档只保留十一项偏好。
+  assert.equal(Object.keys(UiDeviceSettingsSchema.parse({})).length, 14); // 合并 SSF-001 + MRH-001 后设备偏好文档包含十四项字段。
   assert.equal("sidebarSortMode" in UiDeviceSettingsSchema.parse({ sidebarSortMode: "name" }), false); // 旧试验字段被忽略。
   assert.equal(sidebarSortSettings.id, "sidebar_sort"); // 读写专用文档。
   assert.equal(sidebarSortSettings.scope, "device"); // 设备间不共享排序偏好。
@@ -1008,6 +1008,6 @@ test("TC-SSF001-01 & 03: 原生双入口纯辅助接缝同步、读恢复、回�
   assert.equal(lifecycle.inFlightRef.current, false); // 解锁 inFlightRef
   assert.equal(busyLog[busyLog.length - 1], false); // 解锁 busy
 
-  // 4. 联合反例：11 字段 UiDeviceSettingsSchema 不含 sidebarSortMode
-  assert.equal(Object.keys(UiDeviceSettingsSchema.parse({})).length, 11); // 严格维持 11 字段
+  // 4. 联合反例：14 字段 UiDeviceSettingsSchema 不含 sidebarSortMode
+  assert.equal(Object.keys(UiDeviceSettingsSchema.parse({})).length, 14); // 严格维持 14 字段（SSF-001 原 11 字段 + MRH-001 新增 3 个折叠/展开字段）
 }); // 结束 TC-SSF001-01 & 03 单测

@@ -372,14 +372,66 @@ test("MultiRepoSidebar 全部折叠行（含原 5 处、MSG-001 子仓行及 BO-
     "Bots 标题内绝不能再混放借位的「新建对话」按钮",
   ); // 校验移除 !showChatSection 借位按钮
 
-  // 6. 全局完备性守卫：确认 MultiRepoSidebar.tsx 内恰好存在这 8 处折叠箭头（原 6 处 + BO-02 自由对话与 Bots 标题行），无遗漏角落
+  // 5d. DerivedWorkspaceBranch 与 NestedChildWorkspaceBranch（MRH-001）：先图标再箭头
+  const derivedWsFn = findFunctionDeclaration(sourceFile, "DerivedWorkspaceBranch");
+  assertIconBeforeChevron({
+    fnName: "DerivedWorkspaceBranch",
+    iconDesc: "<ProviderMark />",
+    isMainIcon: (opening, sf) => getJsxTagName(opening, sf) === "ProviderMark",
+    expectedLabels: ["折叠下级会话", "展开下级会话"],
+    expectChevronStopPropagation: true,
+    targetNode: derivedWsFn,
+    sourceFile,
+  });
+
+  const nestedChildWsFn = findFunctionDeclaration(sourceFile, "NestedChildWorkspaceBranch");
+  const nestedHeaderPressables = collectJsxElements(
+    nestedChildWsFn,
+    sourceFile,
+    (opening) =>
+      getJsxTagName(opening, sourceFile) === "Pressable" &&
+      Boolean(getJsxAttrText(opening, "accessibilityLabel", sourceFile)?.includes("打开工作区 ${title}")),
+  );
+  assert.equal(nestedHeaderPressables.length, 1, "NestedChildWorkspaceBranch 应包含 1 处嵌套工作区头部 Pressable");
+  assertIconBeforeChevron({
+    fnName: "NestedChildWorkspaceBranch(header)",
+    iconDesc: '<Icon name={isMulti ? "Layers" : "FolderGit2"} />',
+    isMainIcon: (opening, sf) =>
+      getJsxTagName(opening, sf) === "Icon" &&
+      Boolean(getJsxAttrText(opening, "name", sf)?.includes("FolderGit2")),
+    expectedLabels: ["折叠工作区会话", "展开工作区会话"],
+    expectChevronStopPropagation: true,
+    targetNode: nestedHeaderPressables[0]!.node,
+    sourceFile,
+  });
+
+  const nestedSubRepoPressables = collectJsxElements(
+    nestedChildWsFn,
+    sourceFile,
+    (opening) =>
+      getJsxTagName(opening, sourceFile) === "Pressable" &&
+      Boolean(getJsxAttrText(opening, "accessibilityLabel", sourceFile)?.includes("子仓 ${repo.alias} 分支")),
+  );
+  assert.equal(nestedSubRepoPressables.length, 1, "NestedChildWorkspaceBranch 应包含 1 处嵌套多仓子仓行 Pressable");
+  assertIconBeforeChevron({
+    fnName: "NestedChildWorkspaceBranch(sub-repo)",
+    iconDesc: '<Icon name="FolderGit2" />',
+    isMainIcon: (opening, sf) =>
+      getJsxTagName(opening, sf) === "Icon" && getJsxAttrText(opening, "name", sf) === '"FolderGit2"',
+    expectedLabels: ["展开子仓", "折叠子仓"],
+    expectChevronStopPropagation: true,
+    targetNode: nestedSubRepoPressables[0]!.node,
+    sourceFile,
+  });
+
+  // 6. 全局完备性守卫：确认 MultiRepoSidebar.tsx 内恰好存在这 11 处折叠箭头（原 8 处 + DerivedWorkspaceBranch + NestedChildWorkspaceBranch 头部及多仓子仓行），无遗漏角落
   const allCollapsibleChevrons = collectJsxElements(sourceFile, sourceFile, (opening) =>
     isCollapsibleChevronIcon(opening, sourceFile), // 使用外层 sourceFile 校验折叠箭头图标名
   );
   assert.equal(
     allCollapsibleChevrons.length,
-    8,
-    `预期 MultiRepoSidebar.tsx 共有 8 处折叠箭头，实际扫描到 ${allCollapsibleChevrons.length} 处（行号：${allCollapsibleChevrons.map((h) => h.line).join(", ")}）`,
+    11,
+    `预期 MultiRepoSidebar.tsx 共有 11 处折叠箭头，实际扫描到 ${allCollapsibleChevrons.length} 处（行号：${allCollapsibleChevrons.map((h) => h.line).join(", ")}）`,
   ); // 防止新增或遗漏折叠行未统一「先图标再箭头」方向
 });
 

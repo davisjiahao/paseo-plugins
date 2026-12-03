@@ -47,6 +47,7 @@ import {
   expandMultiRepo, // MSG-001：新建子仓会话成功后自动展开目标子仓（CONTRACT-MSG001-04/05）
   expandMultiWorkspace, // 多仓聚合根新建会话成功后自动展开已折叠的多仓工作区
   getUiStoreSnapshot, // 安装宿主导航控制器时读取最新的持久化偏好。
+  isSidebarNodeExpanded, // MRH-001：计算运行中自动展开与手动折叠优先级的有效展开态
   reconcileWorkspaceReposUiState, // 改动原因：MRS-001 F2 P1-06 引入权威成员清单对账清理动作；业务背景：在公共多仓列表消费点清理跨端/Agent 移除子仓后的批注与折叠键；影响范围：MultiRepoSidebar.tsx
   setFocusedRepo,
   setLastSessionSelection, // 弹窗创建成功后持久化记住用户上次选用的 Profile/自定义智能体
@@ -54,6 +55,7 @@ import {
   toggleMultiRepo, // MSG-001：点击子仓行左侧折叠箭头切换子仓会话折叠态（CONTRACT-MSG001-04/05）
   toggleMultiWorkspace,
   toggleParentAgent,
+  toggleParentWorkspace, // MRH-001：切换嵌套父工作区（D2）展开/折叠偏好
   toggleProjectGroupCollapsed,
   toggleToolbarCollapsed,
   toggleHostHeaderNavCollapsed, // 两种工具栏布局共用宿主导航偏好切换。
@@ -102,10 +104,13 @@ import {
   buildWorkspaceRootSessionCreateOptions,
   collectActiveSelectionExpandedKeys, // 改动原因：导入非搜索态深层选中全祖先展开计算纯函数；业务背景：保证选中工作区/会话始终穿透可达且切走即还原（TC-SSF001-08）；影响范围：MultiRepoSidebar.tsx
   collectSearchExpandedKeys, // MSG-001：复用纯函数计算搜索态下需要临时展开的子仓 ID 与祖先父会话键（CONTRACT-MSG001-05）
+  collectVisibleAgentRowIdentities, // CR-R2 #5：收集当前可见侧栏会话行身份，支持 D3 挂载行消失时回退高亮原位行
+  countNodeCombinedDescendants, // MRH-001：统计含 D1/D3 的合并后代总数与运行中总数
   formatDirectAgentRowTitle, // 改动原因：引入 BO-02 直属会话行标题格式化函数；业务背景：Bots 会话展示「Bot 名称 · 会话标题」与可访问名称；影响范围：DirectWorkspaceAgentRow
   formatSubSessionCaption,
   groupAgentsByWorkspace,
   isAgentActiveStatus, // 改动原因：引入活跃会话状态判定纯函数；业务背景：向 SingleWorkspaceArchiveModal 透传侧栏运行中会话数兜底；影响范围：MultiRepoSidebar.tsx
+  isAgentRowActive, // CR-R2 #5：复用纯函数判定 D3 挂载行与原位行互斥高亮及回退
   isBotsProject,
   isChatFolderPath,
   isVisibleSidebarWorkspace, // 改动原因：引入路径白名单工作区可见性判定（BO-01）；业务背景：放行 paseo-bots 有效后台工作区并保持普通后台/归档项隐藏；影响范围：MultiRepoSidebar.tsx visibleWorkspace
@@ -117,6 +122,7 @@ import {
   resolveBotWorkspaceDisplayName, // 改动原因：引入 BO-02 受管 Bot 名称解析纯函数；业务背景：从 Bots 工作区非空 title 读取真实 Bot 名称；影响范围：MultiRepoSidebar 固定 Bots 区
   resolveCurrentHostId,
   resolveDefaultProviderModel, // 复用抽离至 sidebar-model.ts 的默认 Provider/Model 解析纯函数（修复惰性加载无模型报错）
+  resolveEffectiveSelectedAgentRow, // CR-R2 #5：在 D3 挂载行被搜索过滤后回退选中态
   resolveSingleWorkspaceBranch, // 改动原因：导入 1-repo 容器真实分支解析纯函数；业务背景：SingleWorkspaceRow 优先读 meta.repos[0].branch（TC-MRS001-15）；影响范围：MultiRepoSidebar.tsx
   resolveSingleWorkspaceBranchLabel, // 改动原因：导入单仓分支展示兜底标签纯函数；业务背景：统一分支标签兜底口径；影响范围：MultiRepoSidebar.tsx
   resolveSingleWorkspaceGitProbeDir, // 改动原因：导入单仓/1-repo 容器 Git 探测目录解析纯函数；业务背景：与 sidebar-model 共享 repos[0].worktreePath || repoRoot 探测路径（TC-MRS001-15）；影响范围：MultiRepoSidebar.tsx
@@ -128,8 +134,11 @@ import {
   type ActiveSelectionExpansionResult, // 改动原因：导入非搜索选中穿透集合类型供空集合常量与组件属性约束；业务背景：TC-SSF001-08；影响范围：MultiRepoSidebar.tsx
   type AgentLike,
   type AgentTreeNode,
+  type CrossWorkspaceAgentAttachment,
+  type DerivedWorkspaceAttachment,
   type MultiRepoSessionGroup, // MSG-001：多仓单子仓归位会话分组类型（CONTRACT-MSG001-02/05）
   type ProjectSnapshotLike,
+  type SelectedAgentRowInfo,
   type SidebarSortMode, // 复用现有排序模型的输入类型。
   type UnifiedProjectGroupItem,
   type UnifiedSidebarItem,
@@ -137,6 +146,7 @@ import {
   type WorkspaceArchiveDecision,
   type WorkspaceCapabilities,
   type WorkspaceLike,
+  type WorkspaceSourceBadge,
 } from "./sidebar-model";
 
 const EMPTY_HOSTS: readonly PluginHostSummary[] = [];
@@ -145,6 +155,7 @@ const EMPTY_ACTIVE_SELECTION_EXPANSION: ActiveSelectionExpansionResult = { // �
   multiWorkspaceKeys: new Set<string>(), // 空多仓工作区集合
   multiRepoKeys: new Set<string>(), // 空多仓子仓集合
   parentAgentKeys: new Set<string>(), // 空祖先父会话集合
+  parentWorkspaceKeys: new Set<string>(), // 空 D2 嵌套子工作区集合
 }; // 结束空选中穿透常量
 const WATCH_TOPOLOGY_SUBSCRIPTION_INPUT = {} as const; // 改动原因：模块级冻结空对象作为 watch_topology 订阅入参；业务背景：保持引用稳定避免每次渲染触发退订重连（CONTRACT-MRS001-06）；影响范围：MultiRepoSidebar 顶层订阅
 /**
@@ -191,6 +202,51 @@ type AgentCreateClient = Pick<PluginPaseoApi, "agents" | "providers" | "config">
 const visibleWorkspace = (w: PluginWorkspaceSnapshot) => isVisibleSidebarWorkspace(w);
 const visibleAgent = (a: PluginAgentSnapshot) => !a.background;
 const PINNED_CHEVRON_HIT_SLOP = { top: 12, bottom: 12, left: 4, right: 6 } as const; // 改动原因：共享固定区（自由对话/Bots）折叠按钮 44px 纵向触控热区并移除本地重复 computeTreeUrgentBucket；影响范围：MultiRepoSidebar.tsx
+
+function computeWorkspaceEntryUrgentBucket<W extends WorkspaceLike, A extends SidebarAgentItem>(
+  entry: UnifiedWorkspaceEntry<W, A>,
+  includeRunning: boolean,
+): Bucket {
+  const buckets: Bucket[] = [];
+  const wb = workspaceBucket(entry.workspace.indicator);
+  if (includeRunning || wb !== "running") {
+    buckets.push(wb);
+  }
+  if (entry.isMultiRepo) {
+    buckets.push(computeAgentTreeUrgentBucket(entry.unassignedAgentForest, includeRunning));
+    for (const group of entry.repoSessionGroups) {
+      buckets.push(computeAgentTreeUrgentBucket(group.agentForest, includeRunning));
+    }
+  } else {
+    buckets.push(computeAgentTreeUrgentBucket(entry.agentForest, includeRunning));
+  }
+  for (const childWs of entry.childWorkspaces ?? []) {
+    buckets.push(computeWorkspaceEntryUrgentBucket(childWs, includeRunning));
+  }
+  return buckets.length > 0 ? mostUrgent(...buckets) : "done";
+}
+
+function hasWorkspaceEntryRunningDescendant<W extends WorkspaceLike, A extends AgentLike>(
+  entry: UnifiedWorkspaceEntry<W, A>,
+): boolean {
+  if (entry.agents.some((a) => isAgentActiveStatus(a.status))) {
+    return true;
+  }
+  const checkForest = (nodes: readonly AgentTreeNode<A>[]): boolean =>
+    nodes.some(
+      (n) =>
+        countNodeCombinedDescendants(n).running > 0 ||
+        (n.delegatedRepoRunningCount ?? 0) > 0 ||
+        checkForest(n.children),
+    );
+  if (entry.isMultiRepo) {
+    if (checkForest(entry.unassignedAgentForest)) return true;
+    if (entry.repoSessionGroups.some((g) => checkForest(g.agentForest))) return true;
+  } else if (checkForest(entry.agentForest)) {
+    return true;
+  }
+  return (entry.childWorkspaces ?? []).some(hasWorkspaceEntryRunningDescendant);
+}
 
 /**
  * 按 hostId 解析对应宿主客户端；若尚未连上目标远端 Host 则安全回退到当前 `paseo` 实例。
@@ -340,13 +396,33 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   parentWorktreeKey,
   multiRepos,
   hideRepoBadge, // MSG-001：位于子仓分组下方时隐藏冗余 `[alias]` 标签并递归透传（CONTRACT-MSG001-05）
+  crossSourceBadge, // MRH-001：D3 跨区子会话来源徽标
+  rowIdentity,
+  isCrossMounted = false,
+  selectedAgentRow,
+  onSelectAgentRow,
+  searchLocked = false,
   expandedParentAgents,
+  collapsedParentAgents,
+  expandedParentWorkspaces,
+  collapsedParentWorkspaces,
   tempExpandedParentKeys, // MSG-001：搜索命中祖先路径时的渲染期临时展开键集合，绝不回写 ui-store
-  hasSearchQuery = false, // 搜索态标志：临时展开期间禁用折叠按钮，防清空搜索后持久化态被反转
+  hasSearchQuery = false,
+  tempExpandedWorkspaceKeys,
+  tempExpandedRepoKeys,
+  collapsedMultiRepos,
+  focusedRepoByWorkspace,
+  activeWorkspaceKey,
   activeAgentKey,
+  creatingRepoKey,
   palette,
+  onOpenWorkspace,
   onOpenAgent,
   onArchiveAgent,
+  onCreateWorkspaceSession,
+  onCreateWorkspaceRootSession,
+  onCreateRepoSession,
+  onOpenActionMenu,
 }: {
   readonly node: AgentTreeNode<A>;
   readonly depth: number;
@@ -355,47 +431,96 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   readonly parentWorktreeKey: string;
   readonly multiRepos?: readonly RepoBinding[];
   readonly hideRepoBadge?: boolean; // 可选隐藏子仓徽标，默认 false 保持单仓/聚合区旧调用兼容
+  readonly crossSourceBadge?: WorkspaceSourceBadge | null;
+  readonly rowIdentity?: string;
+  readonly isCrossMounted?: boolean;
+  readonly selectedAgentRow?: SelectedAgentRowInfo | null;
+  readonly onSelectAgentRow?: (agentKey: string, rowIdentity: string) => void;
+  readonly searchLocked?: boolean;
   readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly collapsedParentAgents?: Readonly<Record<string, true>>;
+  readonly expandedParentWorkspaces?: Readonly<Record<string, true>>;
+  readonly collapsedParentWorkspaces?: Readonly<Record<string, true>>;
   readonly tempExpandedParentKeys?: ReadonlySet<string>; // 可选搜索临时展开父键集合，影响渲染期展开与递归透传
-  readonly hasSearchQuery?: boolean; // 搜索态禁用持久化折叠按钮透传标志
+  readonly hasSearchQuery?: boolean;
+  readonly tempExpandedWorkspaceKeys?: ReadonlySet<string>;
+  readonly tempExpandedRepoKeys?: ReadonlySet<string>;
+  readonly collapsedMultiRepos?: Readonly<Record<string, true>>;
+  readonly focusedRepoByWorkspace?: Readonly<Record<string, string>>;
+  readonly activeWorkspaceKey?: string | null;
   readonly activeAgentKey: string | null;
+  readonly creatingRepoKey?: string | null;
   readonly palette: AtriumPalette;
+  readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onArchiveAgent: (agent: A) => void;
+  readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
+  readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
+  readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
+  readonly onOpenActionMenu?: (target: WorkspaceActionTarget) => void;
 }) {
   const [hovered, setHovered] = useState(false);
-  const { agent, children, descendantCount, runningDescendantCount } = node;
-  // MSG-001：持久化展开态与搜索临时展开态在渲染期按需合并，绝不改写 ui-store（CONTRACT-MSG001-05）
-  const expanded =
-    Boolean(expandedParentAgents[node.key]) || Boolean(tempExpandedParentKeys?.has(node.key)); // 影响当前节点展开与子节点渲染
-  const active = activeAgentKey === node.key;
-  // MSG-001：子仓下挂会话已处目标仓上下文时隐藏冗余 [alias] 标签，聚合区仍保留归属提示（TC-MSG001-13）
-  const repoAlias = !hideRepoBadge && multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null; // hideRepoBadge=true 时退回无 alias 的干净工作树图标分支
-  // MSG-001：读取跨仓归位至子仓的后代总数与活跃运行数，支持递归跨仓子会话行展示归位副文案（TC-MSG001-14）
-  const delegatedRepoTotal = node.delegatedRepoDescendantCount ?? 0; // 缺省回退 0 保持单仓与旧调用兼容
-  const delegatedRepoRunning = node.delegatedRepoRunningCount ?? 0; // 缺省回退 0 用于运行态配色与副文案
-  const caption = formatSubSessionCaption({
-    total: descendantCount,
-    running: runningDescendantCount,
-    expanded,
-    delegatedRepoTotal, // 透传归位子仓后代总数匹配六行真值表
-    delegatedRepoRunning, // 透传归位子仓活跃运行数匹配六行真值表
+  const { agent, children } = node;
+  const effectiveRowIdentity = rowIdentity ?? node.key;
+  const derivedWorkspaces = node.derivedWorkspaces ?? [];
+  const crossWorkspaceChildren = node.crossWorkspaceChildren ?? [];
+  const hasExpandable =
+    children.length > 0 || derivedWorkspaces.length > 0 || crossWorkspaceChildren.length > 0;
+  const { total: combinedTotal, running: combinedRunning } = countNodeCombinedDescendants(node);
+  const delegatedRepoTotal = node.delegatedRepoDescendantCount ?? 0;
+  const delegatedRepoRunning = node.delegatedRepoRunningCount ?? 0;
+  const expanded = isSidebarNodeExpanded({
+    key: node.key,
+    hasRunningDescendant: combinedRunning > 0 || delegatedRepoRunning > 0,
+    explicitExpandedMap: expandedParentAgents,
+    explicitCollapsedMap: collapsedParentAgents ?? {},
+    tempExpandedKeys: tempExpandedParentKeys,
   });
-  // MSG-001：本地下级或已归位子仓后代任一处于运行态均使用运行态配色（CONTRACT-MSG001-05 / TC-MSG001-14）
+  const active = isAgentRowActive({
+    nodeKey: node.key,
+    rowIdentity: effectiveRowIdentity,
+    isCrossMounted,
+    activeAgentKey,
+    selectedAgentRow,
+  });
+  const repoAlias = !hideRepoBadge && multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null;
+  const caption = formatSubSessionCaption({
+    total: combinedTotal,
+    running: combinedRunning,
+    expanded,
+    delegatedRepoTotal,
+    delegatedRepoRunning,
+  });
   const captionColor =
-    runningDescendantCount > 0 || delegatedRepoRunning > 0 ? palette.running : palette.muted; // 统一驱动可点击与纯文本两种副文案配色
-  const urgentBelow = !expanded ? computeAgentTreeUrgentBucket(children, true) : "done"; // 改动原因：复用 sidebar-status 统一树紧急度计算并保留展开父行右侧圆点语义；业务背景：SSF-001 消除重复实现；影响范围：SubAgentBranch
+    combinedRunning > 0 || delegatedRepoRunning > 0 ? palette.running : palette.muted;
+  const urgentBelow = !expanded
+    ? mostUrgent(
+        computeAgentTreeUrgentBucket(children, true),
+        ...derivedWorkspaces.map((d) =>
+          computeWorkspaceEntryUrgentBucket(
+            d.entry as unknown as UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>,
+            true,
+          ),
+        ),
+        ...crossWorkspaceChildren.map((c) => computeAgentTreeUrgentBucket([c.node], true)),
+      )
+    : "done";
   const bucket = mostUrgent(agentBucket(agent), urgentBelow);
   const childContinues = useMemo(() => [...continues, !last], [continues, last]);
   const sameWorktreeAsParent =
     Boolean(agent.cwd) && Boolean(parentWorktreeKey) && agent.cwd === parentWorktreeKey;
+  const totalExpandableChildren =
+    children.length + derivedWorkspaces.length + crossWorkspaceChildren.length;
 
   return (
     <View>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`打开子会话 ${agent.title ?? agent.provider}`}
-        onPress={() => onOpenAgent(agent.ref)}
+        onPress={() => {
+          onSelectAgentRow?.(node.key, effectiveRowIdentity);
+          onOpenAgent(agent.ref);
+        }}
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
         style={({ pressed }) => ({
@@ -422,25 +547,25 @@ function SubAgentBranch<A extends SidebarAgentItem>({
         <View style={styles.leadingIconCluster}>
           {/* 主图标固定排在最前，消除条件渲染箭头导致同级图标右移 24px 的父子层级误导 */}
           <ProviderMark provider={agent.provider} palette={palette} />
-          {descendantCount > 0 ? (
+          {hasExpandable ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-              accessibilityState={{ expanded, disabled: hasSearchQuery }} // 搜索临时展开期间声明禁用态，与 BO-02/ProjectGroupSection 一致
-              disabled={hasSearchQuery} // 搜索态禁用折叠箭头，防止清空搜索后持久化态被反转
+              accessibilityState={{ expanded, disabled: hasSearchQuery }}
+              disabled={hasSearchQuery}
               // 箭头移至图标右侧后收缩左侧热区（left: 4）避免吞噬左侧 ProviderMark 点击，保留 44px 纵向触控热区与右侧 8px 间隙热区；影响范围：子会话折叠按钮
               hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
               onPress={(e) => {
                 e.stopPropagation();
-                if (hasSearchQuery) return; // 搜索态早退守卫：绝不调用 toggleParentAgent 写入 ui-store
-                toggleParentAgent(node.key);
+                if (hasSearchQuery) return;
+                toggleParentAgent(node.key, expanded);
               }}
               style={{
                 width: 16,
                 height: TITLE_LINE,
                 alignItems: "center",
                 justifyContent: "center",
-                opacity: hasSearchQuery ? 0.45 : 1, // 搜索禁用态弱化视觉反馈
+                opacity: hasSearchQuery ? 0.45 : 1,
               }}
             >
               <Icon
@@ -466,7 +591,22 @@ function SubAgentBranch<A extends SidebarAgentItem>({
             >
               {agent.title?.trim() || agent.provider}
             </Text>
-            {repoAlias ? (
+            {crossSourceBadge ? (
+              <View
+                style={{
+                  borderRadius: 4,
+                  borderWidth: 1,
+                  borderColor: palette.guide,
+                  backgroundColor: palette.hover,
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                }}
+              >
+                <Text numberOfLines={1} style={{ fontSize: 11, color: palette.accent }}>
+                  [{crossSourceBadge.label}]
+                </Text>
+              </View>
+            ) : repoAlias ? (
               <View
                 style={{
                   borderRadius: 4,
@@ -509,15 +649,17 @@ function SubAgentBranch<A extends SidebarAgentItem>({
           </View>
           {/* MSG-001：仅当存在本地直属后代时副文案才包在可折叠 Pressable 中；仅存在归位子仓后代时渲染纯信息 Text（TC-MSG001-14） */}
           {caption ? (
-            descendantCount > 0 ? ( // 有本地子节点可展开/折叠时保持可点击切换行为
+            hasExpandable ? ( // 有本地子节点可展开/折叠时保持可点击切换行为
               <Pressable
                 hitSlop={8}
-                disabled={hasSearchQuery} // 搜索态同步禁用子会话摘要折叠入口
+                disabled={hasSearchQuery}
+                accessibilityState={{ disabled: hasSearchQuery }}
                 onPress={(e) => {
                   e.stopPropagation();
-                  if (hasSearchQuery) return; // 搜索态早退守卫：绝不写入 ui-store
-                  toggleParentAgent(node.key);
+                  if (hasSearchQuery) return;
+                  toggleParentAgent(node.key, expanded);
                 }}
+                style={{ opacity: hasSearchQuery ? 0.6 : 1 }}
               >
                 <Text
                   numberOfLines={1}
@@ -544,27 +686,1058 @@ function SubAgentBranch<A extends SidebarAgentItem>({
         </View>
       </Pressable>
 
-      {expanded
-        ? children.map((child, index) => (
+      {expanded ? (
+        <>
+          {children.map((child, index) => (
             <SubAgentBranch
               key={child.key}
               node={child}
               depth={depth + 1}
               continues={childContinues}
-              last={index === children.length - 1}
+              last={index === totalExpandableChildren - 1}
               parentWorktreeKey={agent.cwd}
               multiRepos={multiRepos}
-              hideRepoBadge={hideRepoBadge} // MSG-001：将隐藏单仓标签标记递归透传至全部孙会话分支
+              hideRepoBadge={hideRepoBadge}
+              rowIdentity={isCrossMounted ? `${effectiveRowIdentity}:${child.key}` : child.key}
+              isCrossMounted={isCrossMounted}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
               expandedParentAgents={expandedParentAgents}
-              tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：将搜索临时展开键集合递归透传至深层分支
-              hasSearchQuery={hasSearchQuery} // 搜索态禁用标志递归透传至深层子分支
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              hasSearchQuery={hasSearchQuery}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
               palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
             />
-          ))
-        : null}
+          ))}
+          {derivedWorkspaces.map((derived, index) => (
+            <DerivedWorkspaceBranch
+              key={`derived:${node.key}:${derived.entry.scopedKey}`}
+              attachment={derived as unknown as DerivedWorkspaceAttachment<SidebarWorkspaceItem, SidebarAgentItem>}
+              depth={depth + 1}
+              continues={childContinues}
+              last={children.length + index === totalExpandableChildren - 1}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents ?? {}}
+              expandedParentWorkspaces={expandedParentWorkspaces ?? {}}
+              collapsedParentWorkspaces={collapsedParentWorkspaces ?? {}}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey ?? null}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey ?? null}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent as (ref: AgentRef) => void}
+              onArchiveAgent={onArchiveAgent as (agent: SidebarAgentItem) => void}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+          {crossWorkspaceChildren.map((cross, index) => (
+            <SubAgentBranch
+              key={cross.mountKey}
+              hasSearchQuery={hasSearchQuery}
+              node={cross.node}
+              depth={depth + 1}
+              continues={childContinues}
+              last={children.length + derivedWorkspaces.length + index === totalExpandableChildren - 1}
+              parentWorktreeKey={cross.sourceWorkspace.directory}
+              crossSourceBadge={cross.sourceBadge}
+              rowIdentity={cross.mountKey}
+              isCrossMounted={true}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+        </>
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * MRH-001 方案 C1：D1 派生工作区紧凑双行子节点（ProviderMark + 标题 + 可选跨仓徽标 + DiffStat + 悬停完整操作 + WorktreeBadge）。
+ */
+function DerivedWorkspaceBranch({
+  attachment,
+  depth,
+  continues,
+  last,
+  selectedAgentRow,
+  onSelectAgentRow,
+  searchLocked = false,
+  expandedParentAgents,
+  collapsedParentAgents,
+  expandedParentWorkspaces,
+  collapsedParentWorkspaces,
+  tempExpandedParentKeys,
+  tempExpandedWorkspaceKeys,
+  tempExpandedRepoKeys,
+  collapsedMultiRepos,
+  focusedRepoByWorkspace,
+  activeWorkspaceKey,
+  activeAgentKey,
+  creatingRepoKey,
+  palette,
+  onOpenWorkspace,
+  onOpenAgent,
+  onArchiveAgent,
+  onCreateWorkspaceSession,
+  onCreateWorkspaceRootSession,
+  onCreateRepoSession,
+  onOpenActionMenu,
+}: {
+  readonly attachment: DerivedWorkspaceAttachment<SidebarWorkspaceItem, SidebarAgentItem>;
+  readonly depth: number;
+  readonly continues: readonly boolean[];
+  readonly last: boolean;
+  readonly selectedAgentRow?: SelectedAgentRowInfo | null;
+  readonly onSelectAgentRow?: (agentKey: string, rowIdentity: string) => void;
+  readonly searchLocked?: boolean;
+  readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly collapsedParentAgents: Readonly<Record<string, true>>;
+  readonly expandedParentWorkspaces: Readonly<Record<string, true>>;
+  readonly collapsedParentWorkspaces: Readonly<Record<string, true>>;
+  readonly tempExpandedParentKeys?: ReadonlySet<string>;
+  readonly tempExpandedWorkspaceKeys?: ReadonlySet<string>;
+  readonly tempExpandedRepoKeys?: ReadonlySet<string>;
+  readonly collapsedMultiRepos?: Readonly<Record<string, true>>;
+  readonly focusedRepoByWorkspace?: Readonly<Record<string, string>>;
+  readonly activeWorkspaceKey: string | null;
+  readonly activeAgentKey: string | null;
+  readonly creatingRepoKey: string | null;
+  readonly palette: AtriumPalette;
+  readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
+  readonly onOpenAgent: (ref: AgentRef) => void;
+  readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
+  readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
+  readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
+  readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
+  readonly onOpenActionMenu?: (target: WorkspaceActionTarget) => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const { entry, rootAgent, sourceBadge } = attachment;
+  const ws = entry.workspace;
+  const wsKey = entry.scopedKey;
+  const rootNode = entry.agentForest[0];
+  const rootNodeKey = rootNode?.key ?? toHostScopedKey(rootAgent.hostId, rootAgent.id);
+  const children = rootNode?.children ?? [];
+  const subDerived = rootNode?.derivedWorkspaces ?? [];
+  const subCross = rootNode?.crossWorkspaceChildren ?? [];
+  const childWorkspaces = entry.childWorkspaces ?? [];
+  const hasExpandable =
+    children.length > 0 || subDerived.length > 0 || subCross.length > 0 || childWorkspaces.length > 0;
+  const { total: combinedTotal, running: combinedRunning } = rootNode
+    ? countNodeCombinedDescendants(rootNode)
+    : { total: 0, running: 0 };
+  const hasChildWsRunning = childWorkspaces.some(hasWorkspaceEntryRunningDescendant);
+  const expanded = isSidebarNodeExpanded({
+    key: rootNodeKey,
+    hasRunningDescendant: combinedRunning > 0 || hasChildWsRunning,
+    explicitExpandedMap: expandedParentAgents,
+    explicitCollapsedMap: collapsedParentAgents,
+    tempExpandedKeys: tempExpandedParentKeys,
+  });
+  const active =
+    isAgentRowActive({
+      nodeKey: rootNodeKey,
+      rowIdentity: rootNodeKey,
+      isCrossMounted: false,
+      activeAgentKey,
+      selectedAgentRow,
+    }) ||
+    (activeWorkspaceKey === wsKey && !activeAgentKey);
+  const isLinkedWorktree = ws.kind === "worktree";
+  const worktreeName = isLinkedWorktree ? ws.name || basenameOfPath(ws.directory) : null;
+  const resolvedBranch = resolveSingleWorkspaceBranch(ws, entry.meta);
+  const branchLabel = resolveSingleWorkspaceBranchLabel(ws, entry.meta);
+  const colorKey = ws.directory || wsKey;
+  const title = ws.title?.trim() || rootAgent.title?.trim() || ws.name;
+  const capabilities = resolveWorkspaceCapabilities(entry);
+  const singleMetaRepo = entry.meta?.repos[0] ?? null;
+  const singleCreatingKey = singleMetaRepo ? `${wsKey}:${singleMetaRepo.id}` : wsKey;
+  const creatingSession = creatingRepoKey === singleCreatingKey;
+  const urgentBelow = !expanded ? computeWorkspaceEntryUrgentBucket(entry, true) : "done";
+  const bucket = mostUrgent(workspaceBucket(ws.indicator), agentBucket(rootAgent), urgentBelow);
+  const caption = hasExpandable
+    ? formatSubSessionCaption({
+        total: combinedTotal + childWorkspaces.length,
+        running: combinedRunning + (hasChildWsRunning ? 1 : 0),
+        expanded,
+      })
+    : null;
+  const childContinues = useMemo(() => [...continues, !last], [continues, last]);
+  const totalExpandedItems =
+    children.length + subDerived.length + subCross.length + childWorkspaces.length;
+
+  return (
+    <View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`打开派生工作区 ${title}`}
+        onPress={() => {
+          onSelectAgentRow?.(rootNodeKey, rootNodeKey);
+          onOpenAgent(rootAgent.ref);
+        }}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+        style={({ pressed }) => ({
+          minHeight: ROW.minHeight,
+          paddingVertical: ROW.paddingVertical,
+          paddingLeft: slotX(depth),
+          paddingRight: 8,
+          borderRadius: 8,
+          marginBottom: ROW.gap,
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 8,
+          backgroundColor: active
+            ? palette.selected
+            : pressed
+              ? palette.pressed
+              : hovered
+                ? palette.hover
+                : "transparent",
+        })}
+      >
+        <TreeConnectors continues={continues} last={last} color={palette.guide} />
+        {isLinkedWorktree ? <WorktreeBar colorKey={colorKey} dark={palette.dark} /> : null}
+        <View style={styles.leadingIconCluster}>
+          <ProviderMark provider={rootAgent.provider} palette={palette} />
+          {hasExpandable ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
+              disabled={searchLocked}
+              accessibilityState={{ disabled: searchLocked }}
+              hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
+              onPress={(e) => {
+                e.stopPropagation();
+                if (searchLocked || tempExpandedParentKeys?.has(rootNodeKey)) return;
+                toggleParentAgent(rootNodeKey, expanded);
+              }}
+              style={{
+                width: 16,
+                height: TITLE_LINE,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: searchLocked ? 0.45 : 1,
+              }}
+            >
+              <Icon
+                name={expanded ? "ChevronDown" : "ChevronRight"}
+                size={14}
+                color={palette.muted}
+              />
+            </Pressable>
+          ) : null}
+        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                color: palette.foreground,
+                fontSize: 13,
+                lineHeight: TITLE_LINE,
+                opacity: active ? 1 : 0.9,
+              }}
+            >
+              {title}
+            </Text>
+            {sourceBadge?.isCrossRepo ? (
+              <View
+                style={{
+                  borderRadius: 4,
+                  borderWidth: 1,
+                  borderColor: palette.guide,
+                  backgroundColor: palette.hover,
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                }}
+              >
+                <Text numberOfLines={1} style={{ fontSize: 11, color: palette.accent }}>
+                  [{sourceBadge.label}]
+                </Text>
+              </View>
+            ) : null}
+            <DiffStat
+              additions={ws.diffStat?.additions}
+              deletions={ws.diffStat?.deletions}
+              palette={palette}
+            />
+            <RowTrailingStatusOrActions
+              hovered={hovered}
+              bucket={bucket}
+              palette={palette}
+              actions={
+                <>
+                  {onCreateWorkspaceSession ? (
+                    <CompactActionIconButton
+                      iconName="Plus"
+                      label={`在 ${title} 新建会话`}
+                      disabled={creatingSession}
+                      palette={palette}
+                      onPress={() => onCreateWorkspaceSession(ws, entry.meta)}
+                    />
+                  ) : null}
+                  <CompactActionIconButton
+                    iconName="Archive"
+                    label={`归档会话 ${rootAgent.title?.trim() || rootAgent.provider}`}
+                    palette={palette}
+                    onPress={() => onArchiveAgent(rootAgent)}
+                  />
+                  {onOpenActionMenu ? (
+                    <CompactActionIconButton
+                      iconName="MoreHorizontal"
+                      label={
+                        capabilities.showAggregateMenu && entry.meta
+                          ? `聚合工作区 ${title} 操作菜单`
+                          : `单仓工作区 ${title} 操作菜单`
+                      }
+                      palette={palette}
+                      onPress={() => onOpenActionMenu({ workspace: ws, meta: entry.meta })}
+                    />
+                  ) : null}
+                </>
+              }
+            />
+          </View>
+          {resolvedBranch || isLinkedWorktree ? (
+            <WorktreeBadge
+              branch={branchLabel}
+              worktreeName={worktreeName}
+              colorKey={colorKey}
+              tone={isLinkedWorktree ? "linked" : "quiet"}
+              palette={palette}
+            />
+          ) : null}
+          {caption ? (
+            <Pressable
+              hitSlop={8}
+              disabled={searchLocked}
+              accessibilityState={{ disabled: searchLocked }}
+              onPress={(e) => {
+                e.stopPropagation();
+                if (searchLocked || tempExpandedParentKeys?.has(rootNodeKey)) return;
+                toggleParentAgent(rootNodeKey, expanded);
+              }}
+              style={{ opacity: searchLocked ? 0.6 : 1 }}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 12,
+                  color: combinedRunning > 0 || hasChildWsRunning ? palette.running : palette.muted,
+                }}
+              >
+                {caption}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </Pressable>
+
+      {expanded ? (
+        <>
+          {children.map((child, index) => (
+            <SubAgentBranch
+              key={child.key}
+              node={child}
+              depth={depth + 1}
+              continues={childContinues}
+              last={index === totalExpandedItems - 1}
+              parentWorktreeKey={rootAgent.cwd || ws.directory}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+          {subDerived.map((sub, index) => (
+            <DerivedWorkspaceBranch
+              key={`derived:${rootNodeKey}:${sub.entry.scopedKey}`}
+              attachment={sub as DerivedWorkspaceAttachment<SidebarWorkspaceItem, SidebarAgentItem>}
+              depth={depth + 1}
+              continues={childContinues}
+              last={children.length + index === totalExpandedItems - 1}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+          {subCross.map((cross, index) => (
+            <SubAgentBranch
+              key={cross.mountKey}
+              hasSearchQuery={searchLocked}
+              node={cross.node}
+              depth={depth + 1}
+              continues={childContinues}
+              last={children.length + subDerived.length + index === totalExpandedItems - 1}
+              parentWorktreeKey={cross.sourceWorkspace.directory}
+              crossSourceBadge={cross.sourceBadge}
+              rowIdentity={cross.mountKey}
+              isCrossMounted={true}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+          {childWorkspaces.map((childWs, index) => (
+            <NestedChildWorkspaceBranch
+              key={childWs.scopedKey}
+              entry={childWs}
+              depth={depth + 1}
+              continues={childContinues}
+              last={children.length + subDerived.length + subCross.length + index === totalExpandedItems - 1}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+        </>
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * MRH-001 方案 C1：D2 嵌套子工作区行（先 FolderGit2 图标再箭头 + WorktreeBadge + Plus/MoreHorizontal，严禁在 Plus 旁直接暴露工作区 Archive）。
+ */
+function NestedChildWorkspaceBranch({
+  entry,
+  depth,
+  continues,
+  last,
+  selectedAgentRow,
+  onSelectAgentRow,
+  searchLocked = false,
+  expandedParentAgents,
+  collapsedParentAgents,
+  expandedParentWorkspaces,
+  collapsedParentWorkspaces,
+  tempExpandedParentKeys,
+  tempExpandedWorkspaceKeys,
+  tempExpandedRepoKeys,
+  collapsedMultiRepos,
+  focusedRepoByWorkspace,
+  activeWorkspaceKey,
+  activeAgentKey,
+  creatingRepoKey,
+  palette,
+  onOpenWorkspace,
+  onOpenAgent,
+  onArchiveAgent,
+  onCreateWorkspaceSession,
+  onCreateWorkspaceRootSession,
+  onCreateRepoSession,
+  onOpenActionMenu,
+}: {
+  readonly entry: UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>;
+  readonly depth: number;
+  readonly continues: readonly boolean[];
+  readonly last: boolean;
+  readonly selectedAgentRow?: SelectedAgentRowInfo | null;
+  readonly onSelectAgentRow?: (agentKey: string, rowIdentity: string) => void;
+  readonly searchLocked?: boolean;
+  readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly collapsedParentAgents: Readonly<Record<string, true>>;
+  readonly expandedParentWorkspaces: Readonly<Record<string, true>>;
+  readonly collapsedParentWorkspaces: Readonly<Record<string, true>>;
+  readonly tempExpandedParentKeys?: ReadonlySet<string>;
+  readonly tempExpandedWorkspaceKeys?: ReadonlySet<string>;
+  readonly tempExpandedRepoKeys?: ReadonlySet<string>;
+  readonly collapsedMultiRepos?: Readonly<Record<string, true>>;
+  readonly focusedRepoByWorkspace?: Readonly<Record<string, string>>;
+  readonly activeWorkspaceKey: string | null;
+  readonly activeAgentKey: string | null;
+  readonly creatingRepoKey: string | null;
+  readonly palette: AtriumPalette;
+  readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
+  readonly onOpenAgent: (ref: AgentRef) => void;
+  readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
+  readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
+  readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
+  readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
+  readonly onOpenActionMenu?: (target: WorkspaceActionTarget) => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const ws = entry.workspace;
+  const wsKey = entry.scopedKey;
+  const childWorkspaces = entry.childWorkspaces ?? [];
+  const isMulti = entry.isMultiRepo && entry.meta !== null;
+  const hasExpandable = isMulti
+    ? entry.unassignedAgentForest.length > 0 ||
+      entry.repoSessionGroups.length > 0 ||
+      childWorkspaces.length > 0
+    : entry.agentForest.length > 0 || childWorkspaces.length > 0;
+  const hasRunning = hasWorkspaceEntryRunningDescendant(entry);
+  const expanded = isSidebarNodeExpanded({
+    key: wsKey,
+    hasRunningDescendant: hasRunning,
+    explicitExpandedMap: expandedParentWorkspaces,
+    explicitCollapsedMap: collapsedParentWorkspaces,
+    tempExpandedKeys: tempExpandedWorkspaceKeys,
+  });
+  const active = activeWorkspaceKey === wsKey && !activeAgentKey;
+  const isLinkedWorktree = ws.kind === "worktree";
+  const worktreeName = isLinkedWorktree ? ws.name || basenameOfPath(ws.directory) : null;
+  const resolvedBranch = resolveSingleWorkspaceBranch(ws, entry.meta);
+  const branchLabel = resolveSingleWorkspaceBranchLabel(ws, entry.meta);
+  const colorKey = ws.directory || wsKey;
+  const title = isMulti ? ws.title?.trim() || entry.meta?.slug || ws.name : ws.title?.trim() || ws.name;
+  const capabilities = resolveWorkspaceCapabilities(entry);
+  const singleMetaRepo = entry.meta?.repos[0] ?? null;
+  const singleCreatingKey = singleMetaRepo ? `${wsKey}:${singleMetaRepo.id}` : wsKey;
+  const creatingSession = isMulti ? creatingRepoKey === wsKey : creatingRepoKey === singleCreatingKey;
+  const bucket = computeWorkspaceEntryUrgentBucket(entry, true);
+  const childContinues = useMemo(() => [...continues, !last], [continues, last]);
+  const totalExpanded = isMulti
+    ? entry.unassignedAgentForest.length + entry.repoSessionGroups.length + childWorkspaces.length
+    : entry.agentForest.length + childWorkspaces.length;
+  const focusedRepoId = focusedRepoByWorkspace?.[wsKey] ?? null;
+
+  return (
+    <View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`打开工作区 ${title}`}
+        onPress={() => onOpenWorkspace?.(ws.ref)}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+        style={({ pressed }) => ({
+          minHeight: ROW.minHeight,
+          paddingVertical: ROW.paddingVertical,
+          paddingLeft: slotX(depth),
+          paddingRight: 8,
+          borderRadius: 8,
+          marginBottom: ROW.gap,
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 8,
+          backgroundColor: active
+            ? palette.selected
+            : pressed
+              ? palette.pressed
+              : hovered
+                ? palette.hover
+                : "transparent",
+        })}
+      >
+        <TreeConnectors continues={continues} last={last} color={palette.guide} />
+        {isLinkedWorktree ? <WorktreeBar colorKey={colorKey} dark={palette.dark} /> : null}
+        <View style={styles.leadingIconCluster}>
+          <Icon name={isMulti ? "Layers" : "FolderGit2"} size={14} color={palette.muted} />
+          {hasExpandable ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={expanded ? "折叠工作区会话" : "展开工作区会话"}
+              disabled={searchLocked}
+              accessibilityState={{ disabled: searchLocked }}
+              hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
+              onPress={(e) => {
+                e.stopPropagation();
+                if (searchLocked || tempExpandedWorkspaceKeys?.has(wsKey)) return;
+                toggleParentWorkspace(wsKey, expanded);
+              }}
+              style={{
+                width: 16,
+                height: TITLE_LINE,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: searchLocked ? 0.45 : 1,
+              }}
+            >
+              <Icon
+                name={expanded ? "ChevronDown" : "ChevronRight"}
+                size={14}
+                color={palette.muted}
+              />
+            </Pressable>
+          ) : null}
+        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: ROW.lineGap }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                color: palette.foreground,
+                fontSize: 13,
+                lineHeight: TITLE_LINE,
+                opacity: active ? 1 : 0.9,
+              }}
+            >
+              {title}
+            </Text>
+            {isMulti && entry.meta ? (
+              <View
+                style={{
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: palette.guide,
+                  backgroundColor: palette.background,
+                  paddingHorizontal: 6,
+                  paddingVertical: 1,
+                }}
+              >
+                <Text style={{ fontSize: 11, color: palette.muted, fontVariant: ["tabular-nums"] }}>
+                  {entry.meta.repos.length} repos
+                </Text>
+              </View>
+            ) : null}
+            {entry.sourceBadge?.isCrossRepo ? (
+              <View
+                style={{
+                  borderRadius: 4,
+                  borderWidth: 1,
+                  borderColor: palette.guide,
+                  backgroundColor: palette.hover,
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                }}
+              >
+                <Text numberOfLines={1} style={{ fontSize: 11, color: palette.accent }}>
+                  [{entry.sourceBadge.label}]
+                </Text>
+              </View>
+            ) : null}
+            <DiffStat
+              additions={ws.diffStat?.additions}
+              deletions={ws.diffStat?.deletions}
+              palette={palette}
+            />
+            <RowTrailingStatusOrActions
+              hovered={hovered}
+              bucket={bucket}
+              palette={palette}
+              actions={
+                <>
+                  {/* CR-R2 #10：D2 嵌套多仓聚合工作区顶行 `+` 打开聚合根新建弹窗，与顶层 MultiRepoWorkspaceSection 保持一致 */}
+                  {isMulti && entry.meta && onCreateWorkspaceRootSession ? (
+                    <CompactActionIconButton
+                      iconName="Plus"
+                      label={`在 ${title} 新建会话`}
+                      disabled={creatingSession}
+                      palette={palette}
+                      onPress={() => onCreateWorkspaceRootSession(ws, entry.meta!)}
+                    />
+                  ) : onCreateWorkspaceSession ? (
+                    <CompactActionIconButton
+                      iconName="Plus"
+                      label={`在 ${title} 新建会话`}
+                      disabled={creatingSession}
+                      palette={palette}
+                      onPress={() => onCreateWorkspaceSession(ws, entry.meta)}
+                    />
+                  ) : null}
+                  {onOpenActionMenu ? (
+                    <CompactActionIconButton
+                      iconName="MoreHorizontal"
+                      label={
+                        capabilities.showAggregateMenu && entry.meta
+                          ? `聚合工作区 ${title} 操作菜单`
+                          : `单仓工作区 ${title} 操作菜单`
+                      }
+                      palette={palette}
+                      onPress={() => onOpenActionMenu({ workspace: ws, meta: entry.meta })}
+                    />
+                  ) : null}
+                </>
+              }
+            />
+          </View>
+          {resolvedBranch || isLinkedWorktree ? (
+            <WorktreeBadge
+              branch={branchLabel}
+              worktreeName={worktreeName}
+              colorKey={colorKey}
+              tone={isLinkedWorktree ? "linked" : "quiet"}
+              palette={palette}
+            />
+          ) : null}
+        </View>
+      </Pressable>
+
+      {expanded ? (
+        <>
+          {isMulti && entry.meta ? (
+            <>
+              {entry.unassignedAgentForest.map((rootNode, index) => (
+                <SubAgentBranch
+                  key={rootNode.key}
+                  node={rootNode}
+                  depth={depth + 1}
+                  continues={childContinues}
+                  last={index === totalExpanded - 1}
+                  parentWorktreeKey={ws.directory}
+                  multiRepos={entry.meta!.repos}
+                  selectedAgentRow={selectedAgentRow}
+                  onSelectAgentRow={onSelectAgentRow}
+                  searchLocked={searchLocked}
+                  expandedParentAgents={expandedParentAgents}
+                  collapsedParentAgents={collapsedParentAgents}
+                  expandedParentWorkspaces={expandedParentWorkspaces}
+                  collapsedParentWorkspaces={collapsedParentWorkspaces}
+                  tempExpandedParentKeys={tempExpandedParentKeys}
+                  tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+                  tempExpandedRepoKeys={tempExpandedRepoKeys}
+                  collapsedMultiRepos={collapsedMultiRepos}
+                  focusedRepoByWorkspace={focusedRepoByWorkspace}
+                  activeWorkspaceKey={activeWorkspaceKey}
+                  activeAgentKey={activeAgentKey}
+                  creatingRepoKey={creatingRepoKey}
+                  palette={palette}
+                  onOpenWorkspace={onOpenWorkspace}
+                  onOpenAgent={onOpenAgent}
+                  onArchiveAgent={onArchiveAgent}
+                  onCreateWorkspaceSession={onCreateWorkspaceSession}
+                  onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+                  onCreateRepoSession={onCreateRepoSession}
+                  onOpenActionMenu={onOpenActionMenu}
+                />
+              ))}
+              {entry.repoSessionGroups.map((group, groupIndex) => {
+                const { repo } = group;
+                const hasSessions = group.agents.length > 0;
+                const repoActionKey = `${wsKey}:${repo.id}`;
+                const isRepoCollapsed = Boolean(collapsedMultiRepos?.[repoActionKey]);
+                const repoTempExpanded = Boolean(tempExpandedRepoKeys?.has(repoActionKey));
+                const effectiveRepoCollapsed = searchLocked && repoTempExpanded ? false : isRepoCollapsed;
+                const isFocused = focusedRepoId === repo.id;
+                const isCreating = creatingRepoKey === repoActionKey;
+                const repoColor = worktreeColor(repo.worktreePath || repo.id, palette);
+                const repoLast =
+                  entry.unassignedAgentForest.length + groupIndex === totalExpanded - 1 &&
+                  (effectiveRepoCollapsed || group.agentForest.length === 0);
+                return (
+                  <View key={repo.id} accessibilityLabel={`子仓分组 ${repo.alias}`}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`子仓 ${repo.alias} 分支 ${repo.branch}`}
+                      onPress={() => {
+                        setFocusedRepo(wsKey, repo.id);
+                        onOpenWorkspace?.(ws.ref);
+                      }}
+                      style={({ pressed }) => ({
+                        minHeight: ROW.minHeight,
+                        paddingVertical: ROW.paddingVertical,
+                        paddingLeft: slotX(depth + 1),
+                        paddingRight: 8,
+                        borderRadius: 6,
+                        marginBottom: ROW.gap,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        backgroundColor: isFocused
+                          ? palette.selected
+                          : pressed
+                            ? palette.pressed
+                            : "transparent",
+                      })}
+                    >
+                      <TreeConnectors continues={childContinues} last={repoLast} color={palette.guide} />
+                      <View style={styles.leadingIconCluster}>
+                        <Icon name="FolderGit2" size={13} color={repoColor} />
+                        {hasSessions ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              effectiveRepoCollapsed
+                                ? `展开子仓 ${repo.alias} 会话`
+                                : `折叠子仓 ${repo.alias} 会话`
+                            }
+                            disabled={searchLocked}
+                            accessibilityState={{ disabled: searchLocked }}
+                            hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              if (searchLocked) return;
+                              toggleMultiRepo(repoActionKey);
+                            }}
+                            style={{
+                              width: 16,
+                              height: TITLE_LINE,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              opacity: searchLocked ? 0.45 : 1,
+                            }}
+                          >
+                            <Icon
+                              name={effectiveRepoCollapsed ? "ChevronRight" : "ChevronDown"}
+                              size={14}
+                              color={palette.muted}
+                            />
+                          </Pressable>
+                        ) : null}
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          color: palette.foreground,
+                          fontSize: 13,
+                          fontWeight: isFocused ? "600" : "500",
+                        }}
+                      >
+                        {repo.alias}
+                      </Text>
+                      {onCreateRepoSession ? (
+                        <CompactActionIconButton
+                          iconName="Plus"
+                          label={`在 ${repo.alias} 新建会话`}
+                          disabled={isCreating}
+                          palette={palette}
+                          onPress={() => onCreateRepoSession(ws, repo)}
+                        />
+                      ) : null}
+                    </Pressable>
+                    {!effectiveRepoCollapsed
+                      ? group.agentForest.map((node, nodeIdx) => (
+                          <SubAgentBranch
+                            key={node.key}
+                            node={node}
+                            depth={depth + 2}
+                            continues={[...childContinues, !repoLast]}
+                            last={nodeIdx === group.agentForest.length - 1}
+                            parentWorktreeKey={repo.worktreePath}
+                            multiRepos={entry.meta!.repos}
+                            hideRepoBadge={true}
+                            selectedAgentRow={selectedAgentRow}
+                            onSelectAgentRow={onSelectAgentRow}
+                            searchLocked={searchLocked}
+                            expandedParentAgents={expandedParentAgents}
+                            collapsedParentAgents={collapsedParentAgents}
+                            expandedParentWorkspaces={expandedParentWorkspaces}
+                            collapsedParentWorkspaces={collapsedParentWorkspaces}
+                            tempExpandedParentKeys={tempExpandedParentKeys}
+                            tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+                            tempExpandedRepoKeys={tempExpandedRepoKeys}
+                            collapsedMultiRepos={collapsedMultiRepos}
+                            focusedRepoByWorkspace={focusedRepoByWorkspace}
+                            activeWorkspaceKey={activeWorkspaceKey}
+                            activeAgentKey={activeAgentKey}
+                            creatingRepoKey={creatingRepoKey}
+                            palette={palette}
+                            onOpenWorkspace={onOpenWorkspace}
+                            onOpenAgent={onOpenAgent}
+                            onArchiveAgent={onArchiveAgent}
+                            onCreateWorkspaceSession={onCreateWorkspaceSession}
+                            onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+                            onCreateRepoSession={onCreateRepoSession}
+                            onOpenActionMenu={onOpenActionMenu}
+                          />
+                        ))
+                      : null}
+                  </View>
+                );
+              })}
+            </>
+          ) : (
+            entry.agentForest.map((rootNode, index) => (
+              <SubAgentBranch
+                key={rootNode.key}
+                node={rootNode}
+                depth={depth + 1}
+                continues={childContinues}
+                last={index === totalExpanded - 1}
+                parentWorktreeKey={ws.directory}
+                selectedAgentRow={selectedAgentRow}
+                onSelectAgentRow={onSelectAgentRow}
+                searchLocked={searchLocked}
+                hasSearchQuery={searchLocked}
+                expandedParentAgents={expandedParentAgents}
+                collapsedParentAgents={collapsedParentAgents}
+                expandedParentWorkspaces={expandedParentWorkspaces}
+                collapsedParentWorkspaces={collapsedParentWorkspaces}
+                tempExpandedParentKeys={tempExpandedParentKeys}
+                tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+                tempExpandedRepoKeys={tempExpandedRepoKeys}
+                collapsedMultiRepos={collapsedMultiRepos}
+                focusedRepoByWorkspace={focusedRepoByWorkspace}
+                activeWorkspaceKey={activeWorkspaceKey}
+                activeAgentKey={activeAgentKey}
+                creatingRepoKey={creatingRepoKey}
+                palette={palette}
+                onOpenWorkspace={onOpenWorkspace}
+                onOpenAgent={onOpenAgent}
+                onArchiveAgent={onArchiveAgent}
+                onCreateWorkspaceSession={onCreateWorkspaceSession}
+                onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+                onCreateRepoSession={onCreateRepoSession}
+                onOpenActionMenu={onOpenActionMenu}
+              />
+            ))
+          )}
+          {childWorkspaces.map((childWs, index) => (
+            <NestedChildWorkspaceBranch
+              key={childWs.scopedKey}
+              entry={childWs}
+              depth={depth + 1}
+              continues={childContinues}
+              last={
+                (isMulti
+                  ? entry.unassignedAgentForest.length + entry.repoSessionGroups.length
+                  : entry.agentForest.length) +
+                  index ===
+                totalExpanded - 1
+              }
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+        </>
+      ) : null}
     </View>
   );
 }
@@ -589,6 +1762,16 @@ function MultiRepoWorkspaceSection({
   activeTempExpandedParentKeys, // 改动原因：接收非搜索态当前选中会话祖先父节点展开键集合；业务背景：确保多层子会话内选中项始终可达；影响范围：MultiRepoWorkspaceSection
   expandedInactiveGroups, // 改动原因：接收未活跃折叠条纯局部内存展开状态映射；业务背景：驱动聚合根区与各子仓未活跃折叠条；影响范围：MultiRepoWorkspaceSection
   onToggleInactiveGroup, // 改动原因：接收未活跃折叠条切换回调；业务背景：点按局部切换未活跃会话显隐；影响范围：MultiRepoWorkspaceSection
+  collapsedParentAgents,
+  expandedParentWorkspaces,
+  collapsedParentWorkspaces,
+  tempExpandedParentKeys: externalTempExpandedParentKeys,
+  tempExpandedWorkspaceKeys,
+  tempExpandedRepoKeys: externalTempExpandedRepoKeys,
+  focusedRepoByWorkspace,
+  selectedAgentRow,
+  onSelectAgentRow,
+  childWorkspaces,
   activeWorkspaceKey,
   activeAgentKey,
   creatingRepoKey,
@@ -597,6 +1780,7 @@ function MultiRepoWorkspaceSection({
   onOpenAgent,
   onCreateWorkspaceRootSession, // 多仓工作区顶行 `+` 触发聚合根选智能体弹窗回调
   onCreateRepoSession,
+  onCreateWorkspaceSession,
   onArchiveAgent,
   onOpenArchiveModal,
   onOpenActionMenu,
@@ -616,6 +1800,16 @@ function MultiRepoWorkspaceSection({
   readonly activeTempExpandedParentKeys: ReadonlySet<string>; // 改动原因：声明非搜索态父会话选中穿透集合；业务背景：CONTRACT-SSF001-04；影响范围：MultiRepoWorkspaceSection
   readonly expandedInactiveGroups: Readonly<Record<string, true>>; // 改动原因：声明未活跃折叠条局部内存状态映射；业务背景：REQ-04..08；影响范围：MultiRepoWorkspaceSection
   readonly onToggleInactiveGroup: (groupKey: string) => void; // 改动原因：声明未活跃折叠条切换回调；业务背景：REQ-04..08；影响范围：MultiRepoWorkspaceSection
+  readonly collapsedParentAgents?: Readonly<Record<string, true>>;
+  readonly expandedParentWorkspaces?: Readonly<Record<string, true>>;
+  readonly collapsedParentWorkspaces?: Readonly<Record<string, true>>;
+  readonly tempExpandedParentKeys?: ReadonlySet<string>;
+  readonly tempExpandedWorkspaceKeys?: ReadonlySet<string>;
+  readonly tempExpandedRepoKeys?: ReadonlySet<string>;
+  readonly focusedRepoByWorkspace?: Readonly<Record<string, string>>;
+  readonly selectedAgentRow?: SelectedAgentRowInfo | null;
+  readonly onSelectAgentRow?: (agentKey: string, rowIdentity: string) => void;
+  readonly childWorkspaces?: readonly UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>[];
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey: string | null;
@@ -624,6 +1818,7 @@ function MultiRepoWorkspaceSection({
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onCreateWorkspaceRootSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void; // 顶行 `+` 聚合根新建回调
   readonly onCreateRepoSession: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
+  readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
   readonly onOpenArchiveModal: (target: MultiRepoWorkspaceTarget) => void; // 改动原因：收窄多仓归档弹窗目标为必含 meta 类型；业务背景：配合 WorkspaceActionTarget 支持普通单仓；影响范围：MultiRepoWorkspaceSection
   readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
@@ -678,8 +1873,9 @@ function MultiRepoWorkspaceSection({
   // MSG-001：L1 顶行紧急状态聚合工作区状态、聚合区森林及全部子仓森林，确保子仓折叠时紧急提示仍可见（TC-MSG001-15）
   const overallBucket = mostUrgent(
     workspaceBucket(workspace.indicator), // 工作区自身指示器优先级
-    computeAgentTreeUrgentBucket(unassignedAgentForest, true), // 改动原因：改用 sidebar-status 统一树紧急度函数汇总聚合区会话；业务背景：消除本地重复实现；影响范围：MultiRepoWorkspaceSection
-    ...repoSessionGroups.map((group) => computeAgentTreeUrgentBucket(group.agentForest, true)), // 改动原因：改用统一树紧急度函数汇总各子仓会话；业务背景：消除本地重复实现；影响范围：MultiRepoWorkspaceSection
+    computeAgentTreeUrgentBucket(unassignedAgentForest, true), // 聚合区未归位会话树最高紧急度
+    ...repoSessionGroups.map((group) => computeAgentTreeUrgentBucket(group.agentForest, true)), // 各子仓会话树最高紧急度
+    ...(childWorkspaces ?? []).map((cw) => computeWorkspaceEntryUrgentBucket(cw, true)),
   );
   // MSG-001：三级折叠搜索临时展开（工作区 + 命中子仓 + 命中祖先父会话），纯渲染期计算绝不写 ui-store（TC-MSG001-18）
   const hasSearchQuery = searchQuery.trim().length > 0; // 判断当前是否处于有效搜索过滤态
@@ -693,7 +1889,9 @@ function MultiRepoWorkspaceSection({
     [repoSessionGroups, searchQuery, unassignedAgentForest],
   );
   const tempExpandedRepoIds = searchTempExpansion.repoIds; // 搜索命中时需临时展开的子仓 ID 集合
-  const tempExpandedParentKeys = hasSearchQuery ? searchTempExpansion.parentAgentKeys : activeTempExpandedParentKeys; // 改动原因：搜索态取搜索祖先集、非搜索态取选中穿透祖先集；业务背景：TC-SSF001-08 两者互不污染；影响范围：MultiRepoWorkspaceSection
+  const tempExpandedParentKeys = hasSearchQuery
+    ? (externalTempExpandedParentKeys ?? searchTempExpansion.parentAgentKeys)
+    : activeTempExpandedParentKeys; // 改动原因：搜索态取搜索祖先集（含 D1/D3）、非搜索态取选中穿透祖先集；业务背景：TC-SSF001-08 两者互不污染；影响范围：MultiRepoWorkspaceSection
   const effectiveWorkspaceCollapsed = hasSearchQuery ? false : (collapsed && !activeExpandedWorkspace); // 改动原因：叠加非搜索态选中工作区穿透而不写 ui-store；业务背景：CONTRACT-SSF001-04；影响范围：MultiRepoWorkspaceSection
   const unassignedFoldExpanded = hasSearchQuery || Boolean(expandedInactiveGroups[`multi-unassigned:${workspaceKey}`]); // 改动原因：计算聚合根区未活跃折叠条展开态（搜索临时全展开或局部手动展开）；业务背景：REQ-04..08；影响范围：MultiRepoWorkspaceSection
   const unassignedPartition = partitionInactiveItems({ // 改动原因：分区聚合根区活跃/选中豁免与未活跃可折叠根会话；业务背景：挂载点 3（CONTRACT-SSF001-04）；影响范围：MultiRepoWorkspaceSection
@@ -851,13 +2049,30 @@ function MultiRepoWorkspaceSection({
               last={index === visibleUnassigned.length - 1 && !showUnassignedFoldRow} // 改动原因：若尾部挂有折叠条则末项让出树线封口；业务背景：对齐可见列表末端；影响范围：MultiRepoWorkspaceSection
               multiRepos={meta.repos}
               hideRepoBadge={false} // MSG-001：聚合区保留必要标签显示策略
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={hasSearchQuery}
               expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
               tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：透传搜索临时展开祖先父会话键集合
               hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用聚合根区父会话折叠按钮
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={externalTempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
               palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
             />
           ))}
           {showUnassignedFoldRow ? ( // 改动原因：挂载点 3 渲染聚合根区方案 A 未活跃会话折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：MultiRepoWorkspaceSection
@@ -885,8 +2100,11 @@ function MultiRepoWorkspaceSection({
             const isCreating = creatingRepoKey === repoActionKey;
             const isRepoCollapsed = Boolean(collapsedMultiRepos[repoActionKey]); // 读取持久化子仓折叠态（未记录即默认展开）
             // MSG-001 + SSF-001：搜索命中临时展开命中子仓，未命中子仓保持原折叠态；非搜索态叠加选中会话所属子仓穿透且绝不写 ui-store
+            const isRepoTempExpanded = Boolean(
+              externalTempExpandedRepoKeys?.has(repoActionKey) || tempExpandedRepoIds.has(repo.id),
+            );
             const effectiveRepoCollapsed = hasSearchQuery
-              ? (tempExpandedRepoIds.has(repo.id) ? false : isRepoCollapsed) // 搜索态仅命中子仓临时展开，未命中子仓保原态（TC-SSF001-08）
+              ? (isRepoTempExpanded ? false : isRepoCollapsed) // 搜索态仅命中子仓临时展开，未命中子仓保原态（TC-SSF001-08）
               : (isRepoCollapsed && !activeExpandedRepoKeys.has(repoActionKey)); // 非搜索态允许当前选中子仓渲染期穿透展开
             // MSG-001：有会话子仓聚合整棵子仓会话树的最高紧急状态，折叠时亦能通过状态点感知异常或运行态（TC-MSG001-15）
             const repoBucket = hasSessions
@@ -1085,13 +2303,30 @@ function MultiRepoWorkspaceSection({
                         last={index === visibleRepoRoots.length - 1 && !showRepoFoldRow} // 改动原因：尾部挂有折叠条时末项让出末位标记；业务背景：对齐可见列表末端；影响范围：MultiRepoWorkspaceSection
                         multiRepos={meta.repos}
                         hideRepoBadge={true} // MSG-001：已归位至子仓下展示时隐藏行尾 [alias] 并透传至子分支（TC-MSG001-13）
+                        selectedAgentRow={selectedAgentRow}
+                        onSelectAgentRow={onSelectAgentRow}
+                        searchLocked={hasSearchQuery}
                         expandedParentAgents={expandedParentAgents}
+                        collapsedParentAgents={collapsedParentAgents}
+                        expandedParentWorkspaces={expandedParentWorkspaces}
+                        collapsedParentWorkspaces={collapsedParentWorkspaces}
                         tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：透传搜索临时展开祖先父会话键集合（TC-MSG001-18）
                         hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用子仓下挂父会话折叠按钮
+                        tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+                        tempExpandedRepoKeys={externalTempExpandedRepoKeys}
+                        collapsedMultiRepos={collapsedMultiRepos}
+                        focusedRepoByWorkspace={focusedRepoByWorkspace}
+                        activeWorkspaceKey={activeWorkspaceKey}
                         activeAgentKey={activeAgentKey}
+                        creatingRepoKey={creatingRepoKey}
                         palette={palette}
+                        onOpenWorkspace={onOpenWorkspace}
                         onOpenAgent={onOpenAgent}
                         onArchiveAgent={onArchiveAgent}
+                        onCreateWorkspaceSession={onCreateWorkspaceSession}
+                        onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+                        onCreateRepoSession={onCreateRepoSession}
+                        onOpenActionMenu={onOpenActionMenu}
                       />
                     ))}
                     {showRepoFoldRow && repoPartition ? ( // 改动原因：挂载点 4 渲染子仓内方案 A 未活跃会话折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：MultiRepoWorkspaceSection
@@ -1111,6 +2346,38 @@ function MultiRepoWorkspaceSection({
               </View>
             );
           })}
+          {(childWorkspaces ?? []).map((childWs, index) => (
+            <NestedChildWorkspaceBranch
+              key={childWs.scopedKey}
+              entry={childWs}
+              depth={0}
+              continues={[]}
+              last={index === (childWorkspaces?.length ?? 0) - 1}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={hasSearchQuery}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents ?? {}}
+              expandedParentWorkspaces={expandedParentWorkspaces ?? {}}
+              collapsedParentWorkspaces={collapsedParentWorkspaces ?? {}}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={externalTempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
         </View>
       ) : null}
     </View>
@@ -1125,59 +2392,123 @@ function DirectWorkspaceAgentRow({
   last,
   multiRepos,
   hideRepoBadge, // MSG-001：位于子仓分组下方时隐藏冗余 `[alias]` 徽标并透传子分支（CONTRACT-MSG001-05）
+  crossSourceBadge,
   botName, // BO-02：可选传入固定 Bots 区所属 Bot 展示名，普通项目与 .paseo-chat 不传保持原样
+  selectedAgentRow,
+  onSelectAgentRow,
+  searchLocked = false,
   expandedParentAgents,
+  collapsedParentAgents,
+  expandedParentWorkspaces,
+  collapsedParentWorkspaces,
   tempExpandedParentKeys, // MSG-001：搜索命中祖先路径时的渲染期临时展开键集合，绝不改写 ui-store
-  hasSearchQuery = false, // 搜索态标志：临时展开期间禁用折叠按钮，防清空搜索后持久化态被反转
+  hasSearchQuery = false,
+  tempExpandedWorkspaceKeys,
+  tempExpandedRepoKeys,
+  collapsedMultiRepos,
+  focusedRepoByWorkspace,
+  activeWorkspaceKey,
   activeAgentKey,
+  creatingRepoKey,
   palette,
+  onOpenWorkspace,
   onOpenAgent,
   onArchiveAgent,
+  onCreateWorkspaceSession,
+  onCreateWorkspaceRootSession,
+  onCreateRepoSession,
+  onOpenActionMenu,
 }: {
   readonly node: AgentTreeNode<SidebarAgentItem>;
   readonly last: boolean;
   readonly multiRepos?: readonly RepoBinding[];
   readonly hideRepoBadge?: boolean; // 可选隐藏子仓徽标，默认 false 保持 .paseo-chat/Bots/聚合区兼容
+  readonly crossSourceBadge?: WorkspaceSourceBadge | null;
   readonly botName?: string | null; // BO-02：受管 Bot 工作区非空 title，用于拼接「Bot 名称 · 会话标题」
+  readonly selectedAgentRow?: SelectedAgentRowInfo | null;
+  readonly onSelectAgentRow?: (agentKey: string, rowIdentity: string) => void;
+  readonly searchLocked?: boolean;
   readonly expandedParentAgents: Readonly<Record<string, true>>;
+  readonly collapsedParentAgents?: Readonly<Record<string, true>>;
+  readonly expandedParentWorkspaces?: Readonly<Record<string, true>>;
+  readonly collapsedParentWorkspaces?: Readonly<Record<string, true>>;
   readonly tempExpandedParentKeys?: ReadonlySet<string>; // 可选搜索临时展开父键集合，影响渲染期展开与递归透传
-  readonly hasSearchQuery?: boolean; // 搜索态禁用持久化折叠按钮透传标志
+  readonly hasSearchQuery?: boolean;
+  readonly tempExpandedWorkspaceKeys?: ReadonlySet<string>;
+  readonly tempExpandedRepoKeys?: ReadonlySet<string>;
+  readonly collapsedMultiRepos?: Readonly<Record<string, true>>;
+  readonly focusedRepoByWorkspace?: Readonly<Record<string, string>>;
+  readonly activeWorkspaceKey?: string | null;
   readonly activeAgentKey: string | null;
+  readonly creatingRepoKey?: string | null;
   readonly palette: AtriumPalette;
+  readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
+  readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
+  readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
+  readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
+  readonly onOpenActionMenu?: (target: WorkspaceActionTarget) => void;
 }) {
   const [hovered, setHovered] = useState(false);
-  const { agent, children, descendantCount, runningDescendantCount } = node;
-  const displayTitle = formatDirectAgentRowTitle(agent, botName); // BO-02：统一展示标题与可访问名称，缺失 Bot 名称时自动回退会话标题
-  // MSG-001：渲染期合并持久化展开态与搜索临时展开态，清空搜索后自动还原（TC-MSG001-18）
-  const expanded =
-    Boolean(expandedParentAgents[node.key]) || Boolean(tempExpandedParentKeys?.has(node.key)); // 绝不写入 ui-store
-  const active = activeAgentKey === node.key;
-  // MSG-001：子仓下挂会话隐藏冗余 `[alias]` 徽标，聚合区保留归属识别（TC-MSG001-13）
-  const repoAlias = !hideRepoBadge && multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null;
-  // MSG-001：读取聚合主会话归位至子仓的后代总数与运行态数量（TC-MSG001-14）
-  const delegatedRepoTotal = node.delegatedRepoDescendantCount ?? 0; // 缺省回退 0 兼容非多仓场景
-  const delegatedRepoRunning = node.delegatedRepoRunningCount ?? 0; // 缺省回退 0 兼容非多仓场景
-  const caption = formatSubSessionCaption({
-    total: descendantCount,
-    running: runningDescendantCount,
-    expanded,
-    delegatedRepoTotal, // 传入归位子仓后代总数匹配六行真值表
-    delegatedRepoRunning, // 传入归位子仓运行数匹配六行真值表
+  const { agent, children } = node;
+  const derivedWorkspaces = node.derivedWorkspaces ?? [];
+  const crossWorkspaceChildren = node.crossWorkspaceChildren ?? [];
+  const hasExpandable =
+    children.length > 0 || derivedWorkspaces.length > 0 || crossWorkspaceChildren.length > 0;
+  const { total: combinedTotal, running: combinedRunning } = countNodeCombinedDescendants(node);
+  const displayTitle = formatDirectAgentRowTitle(agent, botName);
+  const delegatedRepoTotal = node.delegatedRepoDescendantCount ?? 0;
+  const delegatedRepoRunning = node.delegatedRepoRunningCount ?? 0;
+  const expanded = isSidebarNodeExpanded({
+    key: node.key,
+    hasRunningDescendant: combinedRunning > 0 || delegatedRepoRunning > 0,
+    explicitExpandedMap: expandedParentAgents,
+    explicitCollapsedMap: collapsedParentAgents ?? {},
+    tempExpandedKeys: tempExpandedParentKeys,
   });
-  // MSG-001：本地或归位子仓任一子会话运行中即显示运行态配色（CONTRACT-MSG001-05 / TC-MSG001-14）
+  const active = isAgentRowActive({
+    nodeKey: node.key,
+    rowIdentity: node.key,
+    isCrossMounted: false,
+    activeAgentKey,
+    selectedAgentRow,
+  });
+  const repoAlias = !hideRepoBadge && multiRepos ? matchAgentRepoAlias(agent, multiRepos) : null;
+  const caption = formatSubSessionCaption({
+    total: combinedTotal,
+    running: combinedRunning,
+    expanded,
+    delegatedRepoTotal,
+    delegatedRepoRunning,
+  });
   const captionColor =
-    runningDescendantCount > 0 || delegatedRepoRunning > 0 ? palette.running : palette.muted; // 统一驱动可折叠与纯文本副文案颜色
-  const urgentBelow = !expanded ? computeAgentTreeUrgentBucket(children, true) : "done"; // 改动原因：复用 sidebar-status 统一树紧急度函数；业务背景：消除本地重复实现；影响范围：DirectWorkspaceAgentRow
+    combinedRunning > 0 || delegatedRepoRunning > 0 ? palette.running : palette.muted;
+  const urgentBelow = !expanded
+    ? mostUrgent(
+        computeAgentTreeUrgentBucket(children, true),
+        ...derivedWorkspaces.map((d) =>
+          computeWorkspaceEntryUrgentBucket(
+            d.entry as unknown as UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>,
+            true,
+          ),
+        ),
+        ...crossWorkspaceChildren.map((c) => computeAgentTreeUrgentBucket([c.node], true)),
+      )
+    : "done";
   const bucket = mostUrgent(agentBucket(agent), urgentBelow);
+  const totalExpandableChildren =
+    children.length + derivedWorkspaces.length + crossWorkspaceChildren.length;
 
   return (
     <View>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`会话 ${displayTitle}`} // BO-02：可访问名称同步包含 Bot 名称，避免多 Bot 同名会话难以区分
-        onPress={() => onOpenAgent(agent.ref)}
+        onPress={() => {
+          onSelectAgentRow?.(node.key, node.key);
+          onOpenAgent(agent.ref);
+        }}
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
         style={({ pressed }) => ({
@@ -1203,25 +2534,25 @@ function DirectWorkspaceAgentRow({
         <View style={styles.leadingIconCluster}>
           {/* ProviderMark 置前，避免有子会话时图标右移 24px 误导为下一级缩进 */}
           <ProviderMark provider={agent.provider} palette={palette} />
-          {descendantCount > 0 ? (
+          {hasExpandable ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-              accessibilityState={{ expanded, disabled: hasSearchQuery }} // 搜索临时展开期间声明禁用态
-              disabled={hasSearchQuery} // 搜索态禁用折叠箭头，防止清空搜索后持久化态被反转
+              accessibilityState={{ expanded, disabled: hasSearchQuery }}
+              disabled={hasSearchQuery}
               // 箭头移至图标右侧后收缩左侧热区（left: 4）防吞噬左侧图标，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：直属会话折叠按钮
               hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
               onPress={(e) => {
                 e.stopPropagation();
-                if (hasSearchQuery) return; // 搜索态早退守卫：绝不调用 toggleParentAgent 写入 ui-store
-                toggleParentAgent(node.key);
+                if (hasSearchQuery) return;
+                toggleParentAgent(node.key, expanded);
               }}
               style={{
                 width: 16,
                 height: TITLE_LINE,
                 alignItems: "center",
                 justifyContent: "center",
-                opacity: hasSearchQuery ? 0.45 : 1, // 搜索禁用态弱化视觉反馈
+                opacity: hasSearchQuery ? 0.45 : 1,
               }}
             >
               <Icon
@@ -1247,7 +2578,22 @@ function DirectWorkspaceAgentRow({
             >
               {displayTitle}
             </Text>
-            {repoAlias ? (
+            {crossSourceBadge ? (
+              <View
+                style={{
+                  borderRadius: 4,
+                  borderWidth: 1,
+                  borderColor: palette.guide,
+                  backgroundColor: palette.hover,
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                }}
+              >
+                <Text numberOfLines={1} style={{ fontSize: 11, color: palette.accent }}>
+                  [{crossSourceBadge.label}]
+                </Text>
+              </View>
+            ) : repoAlias ? (
               <View
                 style={{
                   borderRadius: 4,
@@ -1279,16 +2625,18 @@ function DirectWorkspaceAgentRow({
           </View>
           {/* MSG-001：仅当存在本地可折叠下级时包 Pressable；若仅有归位子仓后代则渲染纯文本，绝不套无意义折叠按钮（TC-MSG001-14） */}
           {caption ? (
-            descendantCount > 0 ? ( // 存在本地直属后代时保持点击展开/折叠交互
+            hasExpandable ? ( // 存在本地直属后代时保持点击展开/折叠交互
               <Pressable
                 // 合并移动端适配：将 59cad13 对直属会话子会话摘要的 hitSlop=8 迁移至 DirectWorkspaceAgentRow；影响范围：直属会话子会话折叠入口
                 hitSlop={8}
-                disabled={hasSearchQuery} // 搜索态同步禁用子会话摘要折叠入口
+                disabled={hasSearchQuery}
+                accessibilityState={{ disabled: hasSearchQuery }}
                 onPress={(e) => {
                   e.stopPropagation();
-                  if (hasSearchQuery) return; // 搜索态早退守卫：绝不写入 ui-store
-                  toggleParentAgent(node.key);
+                  if (hasSearchQuery) return;
+                  toggleParentAgent(node.key, expanded);
                 }}
+                style={{ opacity: hasSearchQuery ? 0.6 : 1 }}
               >
                 <Text
                   numberOfLines={1}
@@ -1315,27 +2663,115 @@ function DirectWorkspaceAgentRow({
         </View>
       </Pressable>
 
-      {expanded
-        ? children.map((child, index) => (
+      {expanded ? (
+        <>
+          {children.map((child, index) => (
             <SubAgentBranch
               key={child.key}
               node={child}
               depth={1}
               continues={[false]}
-              last={index === children.length - 1}
+              last={index === totalExpandableChildren - 1}
               parentWorktreeKey={agent.cwd}
               multiRepos={multiRepos}
-              hideRepoBadge={hideRepoBadge} // MSG-001：将隐藏单仓标签标记透传至递归子分支（TC-MSG001-13）
+              hideRepoBadge={hideRepoBadge}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
               expandedParentAgents={expandedParentAgents}
-              tempExpandedParentKeys={tempExpandedParentKeys} // MSG-001：将搜索临时展开键集合透传至递归子分支（TC-MSG001-18）
-              hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用下级子分支折叠按钮
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              hasSearchQuery={hasSearchQuery}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
               palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
             />
-          ))
-        : null}
+          ))}
+          {derivedWorkspaces.map((derived, index) => (
+            <DerivedWorkspaceBranch
+              key={`derived:${node.key}:${derived.entry.scopedKey}`}
+              attachment={derived as unknown as DerivedWorkspaceAttachment<SidebarWorkspaceItem, SidebarAgentItem>}
+              depth={1}
+              continues={[false]}
+              last={children.length + index === totalExpandableChildren - 1}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents ?? {}}
+              expandedParentWorkspaces={expandedParentWorkspaces ?? {}}
+              collapsedParentWorkspaces={collapsedParentWorkspaces ?? {}}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey ?? null}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey ?? null}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+          {crossWorkspaceChildren.map((cross, index) => (
+            <SubAgentBranch
+              key={cross.mountKey}
+              hasSearchQuery={hasSearchQuery}
+              node={cross.node}
+              depth={1}
+              continues={[false]}
+              last={children.length + derivedWorkspaces.length + index === totalExpandableChildren - 1}
+              parentWorktreeKey={cross.sourceWorkspace.directory}
+              crossSourceBadge={cross.sourceBadge}
+              rowIdentity={cross.mountKey}
+              isCrossMounted={true}
+              selectedAgentRow={selectedAgentRow}
+              onSelectAgentRow={onSelectAgentRow}
+              searchLocked={searchLocked}
+              expandedParentAgents={expandedParentAgents}
+              collapsedParentAgents={collapsedParentAgents}
+              expandedParentWorkspaces={expandedParentWorkspaces}
+              collapsedParentWorkspaces={collapsedParentWorkspaces}
+              tempExpandedParentKeys={tempExpandedParentKeys}
+              tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+              tempExpandedRepoKeys={tempExpandedRepoKeys}
+              collapsedMultiRepos={collapsedMultiRepos}
+              focusedRepoByWorkspace={focusedRepoByWorkspace}
+              activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              creatingRepoKey={creatingRepoKey}
+              palette={palette}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenAgent={onOpenAgent}
+              onArchiveAgent={onArchiveAgent}
+              onCreateWorkspaceSession={onCreateWorkspaceSession}
+              onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+              onCreateRepoSession={onCreateRepoSession}
+              onOpenActionMenu={onOpenActionMenu}
+            />
+          ))}
+        </>
+      ) : null}
     </View>
   );
 }
@@ -1352,18 +2788,32 @@ function SingleWorkspaceRow({
   meta,
   capabilities,
   agentForest,
+  childWorkspaces,
+  selectedAgentRow,
+  onSelectAgentRow,
+  searchLocked = false,
   expandedParentAgents,
   tempExpandedParentKeys, // 改动原因：接收搜索与非搜索选中穿透祖先父会话临时展开键集合；业务背景：单根与多根深层命中展开（TC-SSF001-08/09）；影响范围：SingleWorkspaceRow
   hasSearchQuery, // 改动原因：接收搜索态标志禁用未活跃折叠条交互并临时展开；业务背景：TC-SSF001-08；影响范围：SingleWorkspaceRow
   expandedInactiveGroups, // 改动原因：接收未活跃折叠条局部内存状态；业务背景：多根单仓工作区折叠控制（挂载点 2）；影响范围：SingleWorkspaceRow
   onToggleInactiveGroup, // 改动原因：接收未活跃折叠条切换回调；业务背景：切换多根单仓未活跃会话展开态；影响范围：SingleWorkspaceRow
+  collapsedParentAgents,
+  expandedParentWorkspaces,
+  collapsedParentWorkspaces,
+  tempExpandedWorkspaceKeys,
+  tempExpandedRepoKeys,
+  collapsedMultiRepos,
+  focusedRepoByWorkspace,
   activeWorkspaceKey,
   activeAgentKey,
   creatingSession,
+  creatingRepoKey,
   palette,
   onOpenWorkspace,
   onOpenAgent,
   onCreateWorkspaceSession,
+  onCreateWorkspaceRootSession,
+  onCreateRepoSession,
   onOpenActionMenu,
   onArchiveAgent,
 }: {
@@ -1371,18 +2821,32 @@ function SingleWorkspaceRow({
   readonly meta: MultiRepoMeta | null;
   readonly capabilities: WorkspaceCapabilities; // P1-4: 1-repo 聚合工作区保持单仓外观但保留聚合操作菜单
   readonly agentForest: readonly AgentTreeNode<SidebarAgentItem>[];
+  readonly childWorkspaces?: readonly UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>[];
+  readonly selectedAgentRow?: SelectedAgentRowInfo | null;
+  readonly onSelectAgentRow?: (agentKey: string, rowIdentity: string) => void;
+  readonly searchLocked?: boolean;
   readonly expandedParentAgents: Readonly<Record<string, true>>;
   readonly tempExpandedParentKeys?: ReadonlySet<string>; // 改动原因：声明渲染期临时展开父会话键集合；业务背景：兼顾搜索与选中穿透且绝不写存储；影响范围：SingleWorkspaceRow
   readonly hasSearchQuery: boolean; // 改动原因：声明侧栏是否处于搜索态标志；业务背景：控制折叠条临时展开与禁用态；影响范围：SingleWorkspaceRow
   readonly expandedInactiveGroups: Readonly<Record<string, true>>; // 改动原因：声明未活跃折叠条局部内存状态映射；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
   readonly onToggleInactiveGroup: (groupKey: string) => void; // 改动原因：声明未活跃折叠条切换回调；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
+  readonly collapsedParentAgents?: Readonly<Record<string, true>>;
+  readonly expandedParentWorkspaces?: Readonly<Record<string, true>>;
+  readonly collapsedParentWorkspaces?: Readonly<Record<string, true>>;
+  readonly tempExpandedWorkspaceKeys?: ReadonlySet<string>;
+  readonly tempExpandedRepoKeys?: ReadonlySet<string>;
+  readonly collapsedMultiRepos?: Readonly<Record<string, true>>;
+  readonly focusedRepoByWorkspace?: Readonly<Record<string, string>>;
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingSession: boolean;
+  readonly creatingRepoKey?: string | null;
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onCreateWorkspaceSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
+  readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
+  readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
   readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
 }) {
@@ -1395,34 +2859,69 @@ function SingleWorkspaceRow({
   const resolvedBranch = resolveSingleWorkspaceBranch(workspace, meta); // 改动原因：1-repo 容器优先读 meta.repos[0].branch；业务背景：容器根无 .git 导致 workspace.branch 为空，需展示真实子仓分支（TC-MRS001-15）；影响范围：SingleWorkspaceRow
   const branchLabel = resolveSingleWorkspaceBranchLabel(workspace, meta); // 兜底展示 HEAD
   const colorKey = workspace.directory || workspaceKey;
+  const safeChildWorkspaces = childWorkspaces ?? [];
 
   // 单主 Agent 时保持 Atrium 风格紧凑卡片，直接展示 ProviderMark + 分支 + 子会话摘要
   if (agentForest.length === 1) {
     const rootNode = agentForest[0]!;
-    const { agent, children, descendantCount, runningDescendantCount } = rootNode;
-    const expanded = Boolean(expandedParentAgents[rootNode.key]) || Boolean(tempExpandedParentKeys?.has(rootNode.key)); // 改动原因：单根分支叠加搜索/选中穿透临时展开而不写存储；业务背景：TC-SSF001-08/09 且绝不挂内层 InactiveFoldRow；影响范围：SingleWorkspaceRow 单根分支
+    const { agent, children } = rootNode;
+    const derivedWorkspaces = rootNode.derivedWorkspaces ?? [];
+    const crossWorkspaceChildren = rootNode.crossWorkspaceChildren ?? [];
+    const { total: combinedTotal, running: combinedRunning } = countNodeCombinedDescendants(rootNode);
+    const expanded = isSidebarNodeExpanded({
+      key: rootNode.key,
+      hasRunningDescendant: combinedRunning > 0,
+      explicitExpandedMap: expandedParentAgents,
+      explicitCollapsedMap: collapsedParentAgents ?? {},
+      tempExpandedKeys: tempExpandedParentKeys,
+    });
     const active =
-      activeAgentKey === rootNode.key ||
+      isAgentRowActive({
+        nodeKey: rootNode.key,
+        rowIdentity: rootNode.key,
+        isCrossMounted: false,
+        activeAgentKey,
+        selectedAgentRow,
+      }) ||
       (activeWorkspaceKey === workspaceKey && !activeAgentKey);
     const caption = formatSubSessionCaption({
-      total: descendantCount,
-      running: runningDescendantCount,
+      total: combinedTotal,
+      running: combinedRunning,
       expanded,
     });
-    const urgentBelow = !expanded ? computeAgentTreeUrgentBucket(children, true) : "done"; // 改动原因：改用 sidebar-status 统一树紧急度函数；业务背景：消除本地重复实现；影响范围：SingleWorkspaceRow 单根分支
+    const urgentBelow = mostUrgent(
+      !expanded
+        ? mostUrgent(
+            computeAgentTreeUrgentBucket(children, true),
+            ...derivedWorkspaces.map((d) =>
+              computeWorkspaceEntryUrgentBucket(
+                d.entry as UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>,
+                true,
+              ),
+            ),
+            ...crossWorkspaceChildren.map((c) => computeAgentTreeUrgentBucket([c.node], true)),
+          )
+        : "done",
+      ...safeChildWorkspaces.map((cw) => computeWorkspaceEntryUrgentBucket(cw, true)),
+    );
     const bucket = mostUrgent(
       workspaceBucket(workspace.indicator),
       agentBucket(agent),
       urgentBelow,
     );
     const title = workspace.title?.trim() || agent.title?.trim() || workspace.name;
+    const totalExpandableChildren =
+      children.length + derivedWorkspaces.length + crossWorkspaceChildren.length;
 
     return (
       <View style={{ marginBottom: 2 }}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`打开会话 ${title}`}
-          onPress={() => onOpenAgent(agent.ref)}
+          onPress={() => {
+            onSelectAgentRow?.(rootNode.key, rootNode.key);
+            onOpenAgent(agent.ref);
+          }}
           onPointerEnter={() => setHovered(true)}
           onPointerLeave={() => setHovered(false)}
           style={({ pressed }) => ({
@@ -1449,25 +2948,26 @@ function SingleWorkspaceRow({
           <View style={styles.leadingIconCluster}>
             {/* ProviderMark 置前，确保无子会话行无位移且下级 SubAgentBranch 连接线直落图标下方 */}
             <ProviderMark provider={agent.provider} palette={palette} />
-            {descendantCount > 0 ? (
+            {combinedTotal > 0 ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
-                accessibilityState={{ expanded, disabled: hasSearchQuery }} // 搜索临时展开期间声明禁用态
-                disabled={hasSearchQuery} // 搜索态禁用单仓单根折叠箭头，防清空搜索后持久化态被反转
+                accessibilityState={{ expanded, disabled: hasSearchQuery }}
+                disabled={hasSearchQuery}
                 // 箭头移至图标右侧后收缩左侧热区（left: 4）防吞噬左侧图标，保留 44px 纵向触控热区与右侧 8px 间隙；影响范围：单仓根会话折叠按钮
                 hitSlop={{ top: 12, bottom: 12, left: 4, right: 8 }}
                 onPress={(e) => {
                   e.stopPropagation();
-                  if (hasSearchQuery) return; // 搜索态早退守卫：绝不调用 toggleParentAgent 写入 ui-store
-                  toggleParentAgent(rootNode.key);
+                  if (hasSearchQuery) return;
+                  if (tempExpandedParentKeys?.has(rootNode.key)) return;
+                  toggleParentAgent(rootNode.key, expanded);
                 }}
                 style={{
                   width: 16,
                   height: TITLE_LINE,
                   alignItems: "center",
                   justifyContent: "center",
-                  opacity: hasSearchQuery ? 0.45 : 1, // 搜索禁用态弱化视觉反馈
+                  opacity: hasSearchQuery ? 0.45 : 1,
                 }}
               >
                 <Icon
@@ -1547,18 +3047,21 @@ function SingleWorkspaceRow({
             {caption ? (
               <Pressable
                 hitSlop={8}
-                disabled={hasSearchQuery} // 搜索态同步禁用单仓单根摘要折叠入口
+                disabled={hasSearchQuery}
+                accessibilityState={{ disabled: hasSearchQuery }}
                 onPress={(e) => {
                   e.stopPropagation();
-                  if (hasSearchQuery) return; // 搜索态早退守卫：绝不写入 ui-store
-                  toggleParentAgent(rootNode.key);
+                  if (hasSearchQuery) return;
+                  if (tempExpandedParentKeys?.has(rootNode.key)) return;
+                  toggleParentAgent(rootNode.key, expanded);
                 }}
+                style={{ opacity: hasSearchQuery ? 0.6 : 1 }}
               >
                 <Text
                   numberOfLines={1}
                   style={{
                     fontSize: 12,
-                    color: runningDescendantCount > 0 ? palette.running : palette.muted,
+                    color: combinedRunning > 0 ? palette.running : palette.muted,
                   }}
                 >
                   {caption}
@@ -1568,25 +3071,146 @@ function SingleWorkspaceRow({
           </View>
         </Pressable>
 
-        {expanded
-          ? children.map((child, index) => (
+        {expanded ? (
+          <>
+            {children.map((child, index) => (
               <SubAgentBranch
                 key={child.key}
                 node={child}
                 depth={0}
                 continues={[]}
-                last={index === children.length - 1}
+                last={index === totalExpandableChildren - 1}
                 parentWorktreeKey={agent.cwd || workspace.directory}
+                selectedAgentRow={selectedAgentRow}
+                onSelectAgentRow={onSelectAgentRow}
+                searchLocked={searchLocked}
+                hasSearchQuery={hasSearchQuery}
                 expandedParentAgents={expandedParentAgents}
-                tempExpandedParentKeys={tempExpandedParentKeys} // 改动原因：向单根深层子分支透传临时展开键集合；业务背景：保证单仓深层搜索与选中穿透可达（TC-SSF001-08/09）；影响范围：SingleWorkspaceRow 单根分支
-                hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用单根子分支折叠按钮
+                collapsedParentAgents={collapsedParentAgents}
+                expandedParentWorkspaces={expandedParentWorkspaces}
+                collapsedParentWorkspaces={collapsedParentWorkspaces}
+                tempExpandedParentKeys={tempExpandedParentKeys}
+                tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+                tempExpandedRepoKeys={tempExpandedRepoKeys}
+                collapsedMultiRepos={collapsedMultiRepos}
+                focusedRepoByWorkspace={focusedRepoByWorkspace}
+                activeWorkspaceKey={activeWorkspaceKey}
                 activeAgentKey={activeAgentKey}
+                creatingRepoKey={creatingRepoKey}
                 palette={palette}
+                onOpenWorkspace={onOpenWorkspace}
                 onOpenAgent={onOpenAgent}
                 onArchiveAgent={onArchiveAgent}
+                onCreateWorkspaceSession={onCreateWorkspaceSession}
+                onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+                onCreateRepoSession={onCreateRepoSession}
+                onOpenActionMenu={onOpenActionMenu}
               />
-            ))
-          : null}
+            ))}
+            {derivedWorkspaces.map((derived, index) => (
+              <DerivedWorkspaceBranch
+                key={`derived:${rootNode.key}:${derived.entry.scopedKey}`}
+                attachment={derived as DerivedWorkspaceAttachment<SidebarWorkspaceItem, SidebarAgentItem>}
+                depth={0}
+                continues={[]}
+                last={children.length + index === totalExpandableChildren - 1}
+                selectedAgentRow={selectedAgentRow}
+                onSelectAgentRow={onSelectAgentRow}
+                searchLocked={searchLocked}
+                expandedParentAgents={expandedParentAgents}
+                collapsedParentAgents={collapsedParentAgents ?? {}}
+                expandedParentWorkspaces={expandedParentWorkspaces ?? {}}
+                collapsedParentWorkspaces={collapsedParentWorkspaces ?? {}}
+                tempExpandedParentKeys={tempExpandedParentKeys}
+                tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+                tempExpandedRepoKeys={tempExpandedRepoKeys}
+                collapsedMultiRepos={collapsedMultiRepos}
+                focusedRepoByWorkspace={focusedRepoByWorkspace}
+                activeWorkspaceKey={activeWorkspaceKey}
+                activeAgentKey={activeAgentKey}
+                creatingRepoKey={creatingRepoKey ?? null}
+                palette={palette}
+                onOpenWorkspace={onOpenWorkspace}
+                onOpenAgent={onOpenAgent}
+                onArchiveAgent={onArchiveAgent}
+                onCreateWorkspaceSession={onCreateWorkspaceSession}
+                onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+                onCreateRepoSession={onCreateRepoSession}
+                onOpenActionMenu={onOpenActionMenu}
+              />
+            ))}
+            {crossWorkspaceChildren.map((cross, index) => (
+              <SubAgentBranch
+                key={cross.mountKey}
+                node={cross.node}
+                depth={0}
+                continues={[]}
+                last={children.length + derivedWorkspaces.length + index === totalExpandableChildren - 1}
+                parentWorktreeKey={cross.sourceWorkspace.directory}
+                crossSourceBadge={cross.sourceBadge}
+                rowIdentity={cross.mountKey}
+                isCrossMounted={true}
+                selectedAgentRow={selectedAgentRow}
+                onSelectAgentRow={onSelectAgentRow}
+                searchLocked={searchLocked}
+                hasSearchQuery={hasSearchQuery}
+                expandedParentAgents={expandedParentAgents}
+                collapsedParentAgents={collapsedParentAgents}
+                expandedParentWorkspaces={expandedParentWorkspaces}
+                collapsedParentWorkspaces={collapsedParentWorkspaces}
+                tempExpandedParentKeys={tempExpandedParentKeys}
+                tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+                tempExpandedRepoKeys={tempExpandedRepoKeys}
+                collapsedMultiRepos={collapsedMultiRepos}
+                focusedRepoByWorkspace={focusedRepoByWorkspace}
+                activeWorkspaceKey={activeWorkspaceKey}
+                activeAgentKey={activeAgentKey}
+                creatingRepoKey={creatingRepoKey}
+                palette={palette}
+                onOpenWorkspace={onOpenWorkspace}
+                onOpenAgent={onOpenAgent}
+                onArchiveAgent={onArchiveAgent}
+                onCreateWorkspaceSession={onCreateWorkspaceSession}
+                onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+                onCreateRepoSession={onCreateRepoSession}
+                onOpenActionMenu={onOpenActionMenu}
+              />
+            ))}
+          </>
+        ) : null}
+
+        {safeChildWorkspaces.map((childWs, index) => (
+          <NestedChildWorkspaceBranch
+            key={childWs.scopedKey}
+            entry={childWs}
+            depth={0}
+            continues={[]}
+            last={index === safeChildWorkspaces.length - 1}
+            selectedAgentRow={selectedAgentRow}
+            onSelectAgentRow={onSelectAgentRow}
+            searchLocked={searchLocked}
+            expandedParentAgents={expandedParentAgents}
+            collapsedParentAgents={collapsedParentAgents ?? {}}
+            expandedParentWorkspaces={expandedParentWorkspaces ?? {}}
+            collapsedParentWorkspaces={collapsedParentWorkspaces ?? {}}
+            tempExpandedParentKeys={tempExpandedParentKeys}
+            tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+            tempExpandedRepoKeys={tempExpandedRepoKeys}
+            collapsedMultiRepos={collapsedMultiRepos}
+            focusedRepoByWorkspace={focusedRepoByWorkspace}
+            activeWorkspaceKey={activeWorkspaceKey}
+            activeAgentKey={activeAgentKey}
+            creatingRepoKey={creatingRepoKey ?? null}
+            palette={palette}
+            onOpenWorkspace={onOpenWorkspace}
+            onOpenAgent={onOpenAgent}
+            onArchiveAgent={onArchiveAgent}
+            onCreateWorkspaceSession={onCreateWorkspaceSession}
+            onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+            onCreateRepoSession={onCreateRepoSession}
+            onOpenActionMenu={onOpenActionMenu}
+          />
+        ))}
       </View>
     );
   }
@@ -1594,7 +3218,10 @@ function SingleWorkspaceRow({
   // 空单仓（如当前激活工作区）或包含多个根会话的工作区
   const active = activeWorkspaceKey === workspaceKey && !activeAgentKey;
   const title = workspace.title?.trim() || workspace.name;
-  const urgentBelow = computeAgentTreeUrgentBucket(agentForest, true); // 改动原因：改用 sidebar-status 统一树紧急度函数；业务背景：消除本地重复实现；影响范围：SingleWorkspaceRow 多根分支
+  const urgentBelow = mostUrgent(
+    computeAgentTreeUrgentBucket(agentForest, true),
+    ...safeChildWorkspaces.map((cw) => computeWorkspaceEntryUrgentBucket(cw, true)),
+  );
   const overallBucket = mostUrgent(workspaceBucket(workspace.indicator), urgentBelow);
   const workspaceFoldExpanded = hasSearchQuery || Boolean(expandedInactiveGroups[`workspace:${workspaceKey}`]); // 改动原因：计算多根单仓工作区未活跃折叠条展开态；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
   const workspacePartition = partitionInactiveItems({ // 改动原因：对多根单仓根会话分区，仅折叠非豁免未活跃会话（agentForest.length === 0 时自然全空零影响）；业务背景：REQ-04..08；影响范围：SingleWorkspaceRow
@@ -1703,15 +3330,64 @@ function SingleWorkspaceRow({
           node={rootNode}
           depth={0}
           continues={[]}
-          last={index === visibleRoots.length - 1 && !showWorkspaceFoldRow} // 改动原因：末项仅在无尾部折叠条时置 last=true，否则由 InactiveFoldRow 树线封口；业务背景：TC-SSF001-09 真实 TreeConnectors 接续；影响范围：SingleWorkspaceRow
+          last={index === visibleRoots.length - 1 && !showWorkspaceFoldRow && safeChildWorkspaces.length === 0} // 改动原因：末项仅在无尾部折叠条且无子工作区时置 last=true，否则由 InactiveFoldRow 树线封口；业务背景：TC-SSF001-09 真实 TreeConnectors 接续；影响范围：SingleWorkspaceRow
           parentWorktreeKey={workspace.directory}
+          selectedAgentRow={selectedAgentRow}
+          onSelectAgentRow={onSelectAgentRow}
+          searchLocked={searchLocked}
           expandedParentAgents={expandedParentAgents}
-          tempExpandedParentKeys={tempExpandedParentKeys} // 改动原因：向多根单仓子树透传搜索/选中穿透展开键；业务背景：TC-SSF001-08；影响范围：SingleWorkspaceRow
-          hasSearchQuery={hasSearchQuery} // 透传搜索态标志禁用多根单仓下级子分支折叠按钮
+          collapsedParentAgents={collapsedParentAgents}
+          expandedParentWorkspaces={expandedParentWorkspaces}
+          collapsedParentWorkspaces={collapsedParentWorkspaces}
+          tempExpandedParentKeys={tempExpandedParentKeys}
+          hasSearchQuery={hasSearchQuery}
+          tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+          tempExpandedRepoKeys={tempExpandedRepoKeys}
+          collapsedMultiRepos={collapsedMultiRepos}
+          focusedRepoByWorkspace={focusedRepoByWorkspace}
+          activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
+          creatingRepoKey={creatingRepoKey}
           palette={palette}
+          onOpenWorkspace={onOpenWorkspace}
           onOpenAgent={onOpenAgent}
           onArchiveAgent={onArchiveAgent}
+          onCreateWorkspaceSession={onCreateWorkspaceSession}
+          onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+          onCreateRepoSession={onCreateRepoSession}
+          onOpenActionMenu={onOpenActionMenu}
+        />
+      ))}
+      {safeChildWorkspaces.map((childWs, index) => (
+        <NestedChildWorkspaceBranch
+          key={childWs.scopedKey}
+          entry={childWs}
+          depth={0}
+          continues={[]}
+          last={index === safeChildWorkspaces.length - 1}
+          selectedAgentRow={selectedAgentRow}
+          onSelectAgentRow={onSelectAgentRow}
+          searchLocked={searchLocked}
+          expandedParentAgents={expandedParentAgents}
+          collapsedParentAgents={collapsedParentAgents ?? {}}
+          expandedParentWorkspaces={expandedParentWorkspaces ?? {}}
+          collapsedParentWorkspaces={collapsedParentWorkspaces ?? {}}
+          tempExpandedParentKeys={tempExpandedParentKeys}
+          tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+          tempExpandedRepoKeys={tempExpandedRepoKeys}
+          collapsedMultiRepos={collapsedMultiRepos}
+          focusedRepoByWorkspace={focusedRepoByWorkspace}
+          activeWorkspaceKey={activeWorkspaceKey}
+          activeAgentKey={activeAgentKey}
+          creatingRepoKey={creatingRepoKey ?? null}
+          palette={palette}
+          onOpenWorkspace={onOpenWorkspace}
+          onOpenAgent={onOpenAgent}
+          onArchiveAgent={onArchiveAgent}
+          onCreateWorkspaceSession={onCreateWorkspaceSession}
+          onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+          onCreateRepoSession={onCreateRepoSession}
+          onOpenActionMenu={onOpenActionMenu}
         />
       ))}
       {showWorkspaceFoldRow ? ( // 改动原因：挂载点 2 在多根单仓末尾挂载带真实 TreeConnectors(depth=0, continues=[]) 的方案 A 折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：SingleWorkspaceRow
@@ -1743,6 +3419,7 @@ function ProjectGroupSection({
   activeAgentKey, // 改动原因：接收当前选中会话键用于组内未活跃工作区豁免；业务背景：挂载点 1；影响范围：ProjectGroupSection
   expandedInactiveGroups, // 改动原因：接收未活跃折叠条局部内存展开态；业务背景：挂载点 1；影响范围：ProjectGroupSection
   onToggleInactiveGroup, // 改动原因：接收未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
+  searchLocked = false,
   palette,
   onToggleCollapse,
   onNewWorkspaceInProject,
@@ -1755,6 +3432,7 @@ function ProjectGroupSection({
   readonly activeAgentKey: string | null; // 改动原因：声明当前选中会话键属性；业务背景：挂载点 1 选中豁免；影响范围：ProjectGroupSection
   readonly expandedInactiveGroups: Readonly<Record<string, true>>; // 改动原因：声明未活跃折叠条局部内存状态映射；业务背景：挂载点 1；影响范围：ProjectGroupSection
   readonly onToggleInactiveGroup: (groupKey: string) => void; // 改动原因：声明未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
+  readonly searchLocked?: boolean;
   readonly palette: AtriumPalette;
   readonly onToggleCollapse: (groupKey: string) => void;
   readonly onNewWorkspaceInProject: (
@@ -2011,6 +3689,7 @@ export function MultiRepoSidebar({
         diffStat: w.diffStat,
         createdAt: w.createdAt,
         lastPromptAt: w.lastPromptAt,
+        parentWorkspace: w.parentWorkspace ? { id: w.parentWorkspace.id, key: w.parentWorkspace.key } : null,
       }),
   });
 
@@ -2050,7 +3729,7 @@ export function MultiRepoSidebar({
         cwd: a.cwd,
         requiresAttention: a.requiresAttention,
         attentionReason: a.attentionReason,
-        parentAgent: a.parentAgent ? { id: a.parentAgent.id, key: a.parentAgent.key } : null,
+        parentAgent: a.parentAgent ? { id: a.parentAgent.id, key: a.parentAgent.key, hostId: a.parentAgent.hostId } : null,
         parentAgentId: a.parentAgentId,
         labels: a.labels,
         metadata: a.metadata,
@@ -2321,9 +4000,116 @@ export function MultiRepoSidebar({
     ],
   );
 
+  const {
+    runningParentAgentKeys,
+    runningParentAgentKeySet,
+    runningParentWorkspaceKeys,
+    runningParentWorkspaceKeySet,
+    effectiveParentWorkspaceKeys,
+  } = useMemo(() => {
+    const agentRunning = new Set<string>();
+    const wsRunning = new Set<string>();
+    const wsKeySet = new Set<string>(sidebarModel.allParentWorkspaceKeys ?? []);
+
+    const walkForest = (nodes: readonly AgentTreeNode<SidebarAgentItem>[]) => {
+      for (const node of nodes) {
+        const hasExpandable =
+          node.children.length > 0 ||
+          (node.derivedWorkspaces?.length ?? 0) > 0 ||
+          (node.crossWorkspaceChildren?.length ?? 0) > 0;
+        if (hasExpandable) {
+          const { running } = countNodeCombinedDescendants(node);
+          if (running > 0 || (node.delegatedRepoRunningCount ?? 0) > 0) {
+            agentRunning.add(node.key);
+          }
+        }
+        walkForest(node.children);
+        for (const derived of node.derivedWorkspaces ?? []) {
+          walkEntry(derived.entry as UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>, false);
+        }
+        for (const cross of node.crossWorkspaceChildren ?? []) {
+          walkForest([cross.node]);
+        }
+      }
+    };
+
+    const walkEntry = (
+      entry: UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>,
+      isNestedChild: boolean,
+    ) => {
+      const childWsList = entry.childWorkspaces ?? [];
+      const hasExpandableWs =
+        childWsList.length > 0 ||
+        (isNestedChild &&
+          (entry.isMultiRepo
+            ? entry.unassignedAgentForest.length > 0 || entry.repoSessionGroups.length > 0
+            : entry.agentForest.length > 0));
+      if (hasExpandableWs) {
+        wsKeySet.add(entry.scopedKey);
+        if (hasWorkspaceEntryRunningDescendant(entry)) {
+          wsRunning.add(entry.scopedKey);
+        }
+      }
+      if (entry.isMultiRepo) {
+        walkForest(entry.unassignedAgentForest);
+        for (const group of entry.repoSessionGroups) {
+          walkForest(group.agentForest);
+        }
+      } else {
+        walkForest(entry.agentForest);
+      }
+      for (const childWs of childWsList) {
+        walkEntry(childWs, true);
+      }
+    };
+
+    for (const entry of sidebarModel.chatEntries) walkEntry(entry, false);
+    for (const entry of sidebarModel.botsEntries) walkEntry(entry, false);
+    for (const item of sidebarModel.unifiedItems) {
+      if (item.kind === "multi-repo") walkEntry(item.entry, false);
+      else for (const entry of item.entries) walkEntry(entry, false);
+    }
+
+    return {
+      runningParentAgentKeys: Array.from(agentRunning),
+      runningParentAgentKeySet: agentRunning,
+      runningParentWorkspaceKeys: Array.from(wsRunning),
+      runningParentWorkspaceKeySet: wsRunning,
+      effectiveParentWorkspaceKeys: Array.from(wsKeySet),
+    };
+  }, [sidebarModel]);
+
   const hasAnyExpanded = useMemo(
-    () => sidebarModel.allParentKeys.some((id) => Boolean(uiState.expandedParentAgents[id])),
-    [sidebarModel.allParentKeys, uiState.expandedParentAgents],
+    () =>
+      sidebarModel.allParentKeys.some((id) =>
+        isSidebarNodeExpanded({
+          key: id,
+          hasRunningDescendant: runningParentAgentKeySet.has(id),
+          explicitExpandedMap: uiState.expandedParentAgents,
+          explicitCollapsedMap: uiState.collapsedParentAgents,
+          tempExpandedKeys: sidebarModel.tempExpansion?.parentAgentKeys,
+        }),
+      ) ||
+      effectiveParentWorkspaceKeys.some((wsKey) =>
+        isSidebarNodeExpanded({
+          key: wsKey,
+          hasRunningDescendant: runningParentWorkspaceKeySet.has(wsKey),
+          explicitExpandedMap: uiState.expandedParentWorkspaces,
+          explicitCollapsedMap: uiState.collapsedParentWorkspaces,
+          tempExpandedKeys: sidebarModel.tempExpansion?.parentWorkspaceKeys,
+        }),
+      ),
+    [
+      effectiveParentWorkspaceKeys,
+      runningParentAgentKeySet,
+      runningParentWorkspaceKeySet,
+      sidebarModel.allParentKeys,
+      sidebarModel.tempExpansion,
+      uiState.collapsedParentAgents,
+      uiState.collapsedParentWorkspaces,
+      uiState.expandedParentAgents,
+      uiState.expandedParentWorkspaces,
+    ],
   );
   // MSG-001：检测是否存在已折叠的多仓子仓，用于工具栏「展开子会话」协同与仅有子仓折叠时一键恢复展开（TC-MSG001-18）
   const hasCollapsedMultiRepos = useMemo(
@@ -2334,6 +4120,25 @@ export function MultiRepoSidebar({
   const refreshMultiRepoWorkspaces = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
   }, [queryClient]);
+
+  const [selectedAgentRow, setSelectedAgentRow] = useState<SelectedAgentRowInfo | null>(null);
+  const handleSelectAgentRow = useCallback((agentKey: string, rowIdentity: string) => {
+    setSelectedAgentRow({ agentKey, rowIdentity });
+  }, []);
+  // CR-R2 #5：搜索移除 D3 挂载行但原位行仍可见时，自动回退生效行身份以免原位失高亮
+  const visibleAgentRowIdentities = useMemo(
+    () => collectVisibleAgentRowIdentities(sidebarModel),
+    [sidebarModel],
+  );
+  const effectiveSelectedAgentRow = useMemo(
+    () =>
+      resolveEffectiveSelectedAgentRow({
+        activeAgentKey,
+        selectedAgentRow,
+        visibleRowIdentities: visibleAgentRowIdentities,
+      }),
+    [activeAgentKey, selectedAgentRow, visibleAgentRowIdentities],
+  );
 
   // 固定入口「新建对话」：优先复用已有 `.paseo-chat` ProjectRef，否则通过宿主打开 `~/.paseo-chat`
   const handleNewChat = useCallback(async () => {
@@ -2556,10 +4361,14 @@ export function MultiRepoSidebar({
     [agents, creatingRepoKey, currentHostId, navigation, paseo, toast],
   );
 
-  // 单仓/一般工作区新建会话：若带 1-repo 元数据仍复用 buildRepoSessionCreateOptions，否则直接通过 workspace handle 创建
+  // 单仓/一般工作区新建会话：多仓元数据（>1 仓）兜底转聚合根弹窗，1-repo 复用 buildRepoSessionCreateOptions，否则直调 workspace handle
   const handleCreateWorkspaceSession = useCallback(
     async (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => {
-      const singleRepo = meta?.repos[0] ?? null;
+      if (meta && meta.repos.length > 1) {
+        handleOpenCreateWorkspaceRootModal(workspace, meta);
+        return;
+      }
+      const singleRepo = meta?.repos.length === 1 ? meta.repos[0] : null;
       if (singleRepo) {
         await handleCreateRepoSession(workspace, singleRepo);
         return;
@@ -2599,7 +4408,7 @@ export function MultiRepoSidebar({
         setCreatingRepoKey(null);
       }
     },
-    [agents, creatingRepoKey, currentHostId, handleCreateRepoSession, navigation, paseo, toast],
+    [agents, creatingRepoKey, currentHostId, handleCreateRepoSession, handleOpenCreateWorkspaceRootModal, navigation, paseo, toast],
   );
 
   // 改动原因：P0 单仓工作区归档不再直调宿主 SDK archive()，改为校验路由门禁后打开 SingleWorkspaceArchiveModal；业务背景：确保所有单仓与 linked worktree 归档前均执行服务端实时 Git 脏状态与会话检查；影响范围：handleArchiveSingleWorkspace
@@ -2700,18 +4509,44 @@ export function MultiRepoSidebar({
           meta={entry.meta}
           capabilities={capabilities}
           agentForest={entry.agentForest}
+          childWorkspaces={entry.childWorkspaces}
+          selectedAgentRow={effectiveSelectedAgentRow}
+          onSelectAgentRow={handleSelectAgentRow}
+          searchLocked={hasSearchQuery}
           expandedParentAgents={uiState.expandedParentAgents}
-          tempExpandedParentKeys={tempExpandedParentKeys} // 改动原因：透传搜索或非搜索选中穿透临时展开父会话键集合；业务背景：TC-SSF001-08/09；影响范围：SingleWorkspaceRow
+          collapsedParentAgents={uiState.collapsedParentAgents}
+          expandedParentWorkspaces={uiState.expandedParentWorkspaces}
+          collapsedParentWorkspaces={uiState.collapsedParentWorkspaces}
+          tempExpandedParentKeys={
+            hasSearchQuery
+              ? (sidebarModel.tempExpansion?.parentAgentKeys ?? tempExpandedParentKeys)
+              : tempExpandedParentKeys
+          } // 改动原因：透传搜索（含 D1/D3）或非搜索选中穿透临时展开父会话键集合；业务背景：TC-SSF001-08/09；影响范围：SingleWorkspaceRow
           hasSearchQuery={hasSearchQuery} // 改动原因：透传搜索态标志供单仓折叠条临时展开与禁用；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
           expandedInactiveGroups={expandedInactiveGroups} // 改动原因：透传未活跃折叠条局部内存状态；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
           onToggleInactiveGroup={toggleInactiveGroup} // 改动原因：透传未活跃折叠条切换回调；业务背景：挂载点 2；影响范围：SingleWorkspaceRow
+          tempExpandedWorkspaceKeys={
+            hasSearchQuery
+              ? sidebarModel.tempExpansion?.parentWorkspaceKeys
+              : activeSelectionExpanded.parentWorkspaceKeys
+          }
+          tempExpandedRepoKeys={
+            hasSearchQuery
+              ? sidebarModel.tempExpansion?.scopedRepoKeys
+              : activeSelectionExpanded.multiRepoKeys
+          }
+          collapsedMultiRepos={uiState.collapsedMultiRepos}
+          focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
           creatingSession={creatingRepoKey === singleCreatingKey}
+          creatingRepoKey={creatingRepoKey}
           palette={palette}
           onOpenWorkspace={navigation.openWorkspace}
           onOpenAgent={navigation.openAgent}
           onCreateWorkspaceSession={handleCreateWorkspaceSession}
+          onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
+          onCreateRepoSession={handleOpenCreateRepoModal}
           onOpenActionMenu={setMenuTarget}
           onArchiveAgent={handleArchiveAgent}
         />
@@ -2719,12 +4554,17 @@ export function MultiRepoSidebar({
     },
     [
       activeAgentKey,
+      activeSelectionExpanded.multiRepoKeys,
       activeSelectionExpanded.parentAgentKeys,
+      activeSelectionExpanded.parentWorkspaceKeys,
       activeWorkspaceKey,
       creatingRepoKey,
       expandedInactiveGroups,
       handleArchiveAgent,
       handleCreateWorkspaceSession,
+      handleOpenCreateRepoModal,
+      handleOpenCreateWorkspaceRootModal,
+      handleSelectAgentRow,
       hasSearchQuery,
       navigation.openAgent,
       navigation.openWorkspace,
@@ -2732,7 +4572,14 @@ export function MultiRepoSidebar({
       projectSnapshotByScopedId,
       searchQuery,
       toggleInactiveGroup,
+      effectiveSelectedAgentRow,
+      sidebarModel.tempExpansion,
+      uiState.collapsedMultiRepos,
+      uiState.collapsedParentAgents,
+      uiState.collapsedParentWorkspaces,
       uiState.expandedParentAgents,
+      uiState.expandedParentWorkspaces,
+      uiState.focusedRepoByWorkspace,
     ],
   );
 
@@ -2755,12 +4602,34 @@ export function MultiRepoSidebar({
           collapsedMultiRepos={uiState.collapsedMultiRepos} // MSG-001：传递持久化子仓折叠态映射表
           searchQuery={searchQuery} // MSG-001：传递搜索词触发三级折叠搜索临时展开
           focusedRepoId={uiState.focusedRepoByWorkspace[wsKey] ?? null}
+          focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
+          selectedAgentRow={effectiveSelectedAgentRow}
+          onSelectAgentRow={handleSelectAgentRow}
           expandedParentAgents={uiState.expandedParentAgents}
           activeExpandedWorkspace={activeSelectionExpanded.multiWorkspaceKeys.has(wsKey)} // 改动原因：透传非搜索态多仓工作区选中穿透标志；业务背景：TC-SSF001-08；影响范围：MultiRepoWorkspaceSection
           activeExpandedRepoKeys={activeSelectionExpanded.multiRepoKeys} // 改动原因：透传非搜索态子仓选中穿透键集合；业务背景：TC-SSF001-08；影响范围：MultiRepoWorkspaceSection
           activeTempExpandedParentKeys={activeSelectionExpanded.parentAgentKeys} // 改动原因：透传非搜索态父会话选中穿透键集合；业务背景：TC-SSF001-08；影响范围：MultiRepoWorkspaceSection
           expandedInactiveGroups={expandedInactiveGroups} // 改动原因：透传未活跃折叠条局部内存状态；业务背景：挂载点 3/4；影响范围：MultiRepoWorkspaceSection
           onToggleInactiveGroup={toggleInactiveGroup} // 改动原因：透传未活跃折叠条切换回调；业务背景：挂载点 3/4；影响范围：MultiRepoWorkspaceSection
+          collapsedParentAgents={uiState.collapsedParentAgents}
+          expandedParentWorkspaces={uiState.expandedParentWorkspaces}
+          collapsedParentWorkspaces={uiState.collapsedParentWorkspaces}
+          tempExpandedParentKeys={
+            hasSearchQuery
+              ? sidebarModel.tempExpansion?.parentAgentKeys
+              : activeSelectionExpanded.parentAgentKeys
+          }
+          tempExpandedWorkspaceKeys={
+            hasSearchQuery
+              ? sidebarModel.tempExpansion?.parentWorkspaceKeys
+              : activeSelectionExpanded.parentWorkspaceKeys
+          }
+          tempExpandedRepoKeys={
+            hasSearchQuery
+              ? sidebarModel.tempExpansion?.scopedRepoKeys
+              : activeSelectionExpanded.multiRepoKeys
+          }
+          childWorkspaces={entry.childWorkspaces}
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
           creatingRepoKey={creatingRepoKey}
@@ -2769,6 +4638,7 @@ export function MultiRepoSidebar({
           onOpenAgent={navigation.openAgent}
           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal} // 方案 A：多仓工作区顶行 `+` 打开聚合根新建弹窗
           onCreateRepoSession={handleOpenCreateRepoModal} // 方案 A：多仓子仓行 `+` 打开子仓新建弹窗
+          onCreateWorkspaceSession={handleCreateWorkspaceSession}
           onArchiveAgent={handleArchiveAgent}
           onOpenArchiveModal={setArchiveTarget}
           onOpenActionMenu={setMenuTarget}
@@ -2777,12 +4647,20 @@ export function MultiRepoSidebar({
       );
     }
 
+    const tempExpandedProjectGroup = Boolean(
+      hasSearchQuery && sidebarModel.tempExpansion?.projectGroupKeys?.has(item.groupKey),
+    );
     return (
       <ProjectGroupSection
         key={item.groupKey}
         group={item}
-        collapsed={Boolean(uiState.collapsedProjectGroups[item.groupKey]) && !activeSelectionExpanded.projectGroupKeys.has(item.groupKey)} // 改动原因：非搜索态命中当前选中工作区/会话时渲染期临时展开所属项目分组而不写存储；业务背景：TC-SSF001-08；影响范围：ProjectGroupSection
+        collapsed={
+          tempExpandedProjectGroup || hasSearchQuery
+            ? false
+            : (Boolean(uiState.collapsedProjectGroups[item.groupKey]) && !activeSelectionExpanded.projectGroupKeys.has(item.groupKey))
+        } // 改动原因：搜索态或非搜索态命中当前选中工作区/会话时渲染期临时展开所属项目分组而不写存储；业务背景：TC-SSF001-08；影响范围：ProjectGroupSection
         hasSearchQuery={hasSearchQuery} // 改动原因：透传搜索态标志禁用头折叠按钮并临时展开组内未活跃工作区；业务背景：挂载点 1；影响范围：ProjectGroupSection
+        searchLocked={hasSearchQuery}
         activeWorkspaceKey={activeWorkspaceKey} // 改动原因：透传当前选中工作区键用于选中豁免；业务背景：挂载点 1；影响范围：ProjectGroupSection
         activeAgentKey={activeAgentKey} // 改动原因：透传当前选中会话键用于选中豁免；业务背景：挂载点 1；影响范围：ProjectGroupSection
         expandedInactiveGroups={expandedInactiveGroups} // 改动原因：透传未活跃折叠条局部内存状态；业务背景：挂载点 1；影响范围：ProjectGroupSection
@@ -2962,13 +4840,19 @@ export function MultiRepoSidebar({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="折叠全部子会话"
+                  disabled={hasSearchQuery}
+                  accessibilityState={{ disabled: hasSearchQuery }}
                   // MSG-001：折叠子会话仅收起父子会话树，绝不写入 collapsedMultiRepos（CONTRACT-MSG001-05 / TC-MSG001-18）
-                  onPress={collapseAllSubAgents}
+                  onPress={() => {
+                    if (hasSearchQuery) return;
+                    collapseAllSubAgents(runningParentAgentKeys, runningParentWorkspaceKeys);
+                  }}
                   style={({ pressed }) => [
                     styles.toggleAllBtn,
                     {
                       borderColor: palette.guide,
                       backgroundColor: pressed ? palette.pressed : palette.hover,
+                      opacity: hasSearchQuery ? 0.45 : 1,
                     },
                   ]}
                 >
@@ -2977,13 +4861,18 @@ export function MultiRepoSidebar({
                     折叠子会话
                   </Text>
                 </Pressable>
-              ) : sidebarModel.allParentKeys.length > 0 || hasCollapsedMultiRepos ? ( // MSG-001：存在可展开父会话或已折叠子仓时均展示「展开子会话」（TC-MSG001-18）
+              ) : sidebarModel.allParentKeys.length > 0 ||
+                effectiveParentWorkspaceKeys.length > 0 ||
+                hasCollapsedMultiRepos ? ( // MSG-001：存在可展开父会话或已折叠子仓时均展示「展开子会话」（TC-MSG001-18）
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="展开全部子会话"
+                  disabled={hasSearchQuery}
+                  accessibilityState={{ disabled: hasSearchQuery }}
                   onPress={() => {
+                    if (hasSearchQuery) return;
                     // MSG-001：同步展开全部父子会话树与全部已折叠多仓子仓，覆盖 allParentKeys 为空但子仓折叠场景
-                    expandAllSubAgents(sidebarModel.allParentKeys);
+                    expandAllSubAgents(sidebarModel.allParentKeys, effectiveParentWorkspaceKeys);
                     expandAllMultiRepos();
                   }}
                   style={({ pressed }) => [
@@ -2991,6 +4880,7 @@ export function MultiRepoSidebar({
                     {
                       borderColor: palette.guide,
                       backgroundColor: pressed ? palette.pressed : palette.hover,
+                      opacity: hasSearchQuery ? 0.45 : 1,
                     },
                   ]}
                 >
@@ -3121,11 +5011,29 @@ export function MultiRepoSidebar({
                           key={node.key}
                           node={node}
                           last={index === chatEntry.agentForest.length - 1}
+                          selectedAgentRow={effectiveSelectedAgentRow}
+                          onSelectAgentRow={handleSelectAgentRow}
+                          searchLocked={hasSearchQuery}
                           expandedParentAgents={uiState.expandedParentAgents}
+                          collapsedParentAgents={uiState.collapsedParentAgents}
+                          expandedParentWorkspaces={uiState.expandedParentWorkspaces}
+                          collapsedParentWorkspaces={uiState.collapsedParentWorkspaces}
+                          tempExpandedParentKeys={sidebarModel.tempExpansion?.parentAgentKeys}
+                          tempExpandedWorkspaceKeys={sidebarModel.tempExpansion?.parentWorkspaceKeys}
+                          tempExpandedRepoKeys={sidebarModel.tempExpansion?.scopedRepoKeys}
+                          collapsedMultiRepos={uiState.collapsedMultiRepos}
+                          focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
+                          activeWorkspaceKey={activeWorkspaceKey}
                           activeAgentKey={activeAgentKey}
+                          creatingRepoKey={creatingRepoKey}
                           palette={palette}
+                          onOpenWorkspace={navigation.openWorkspace}
                           onOpenAgent={navigation.openAgent}
                           onArchiveAgent={handleArchiveAgent}
+                          onCreateWorkspaceSession={handleCreateWorkspaceSession}
+                          onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
+                          onCreateRepoSession={handleOpenCreateRepoModal}
+                          onOpenActionMenu={setMenuTarget}
                         />
                       )),
                     )
@@ -3181,11 +5089,29 @@ export function MultiRepoSidebar({
                           node={node}
                           last={index === botsEntry.agentForest.length - 1}
                           botName={resolveBotWorkspaceDisplayName(botsEntry.workspace)} // BO-02：仅取受管工作区非空 title，透传真实 Bot 名称以展示「Bot 名称 · 会话标题」
+                          selectedAgentRow={effectiveSelectedAgentRow}
+                          onSelectAgentRow={handleSelectAgentRow}
+                          searchLocked={hasSearchQuery}
                           expandedParentAgents={uiState.expandedParentAgents}
+                          collapsedParentAgents={uiState.collapsedParentAgents}
+                          expandedParentWorkspaces={uiState.expandedParentWorkspaces}
+                          collapsedParentWorkspaces={uiState.collapsedParentWorkspaces}
+                          tempExpandedParentKeys={sidebarModel.tempExpansion?.parentAgentKeys}
+                          tempExpandedWorkspaceKeys={sidebarModel.tempExpansion?.parentWorkspaceKeys}
+                          tempExpandedRepoKeys={sidebarModel.tempExpansion?.scopedRepoKeys}
+                          collapsedMultiRepos={uiState.collapsedMultiRepos}
+                          focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
+                          activeWorkspaceKey={activeWorkspaceKey}
                           activeAgentKey={activeAgentKey}
+                          creatingRepoKey={creatingRepoKey}
                           palette={palette}
+                          onOpenWorkspace={navigation.openWorkspace}
                           onOpenAgent={navigation.openAgent}
                           onArchiveAgent={handleArchiveAgent}
+                          onCreateWorkspaceSession={handleCreateWorkspaceSession}
+                          onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
+                          onCreateRepoSession={handleOpenCreateRepoModal}
+                          onOpenActionMenu={setMenuTarget}
                         />
                       )),
                     )

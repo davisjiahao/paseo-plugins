@@ -221,7 +221,7 @@ test("TC-SSF001-09(静态 AST 守卫): InactiveFoldRow 样式/事件/TreeConnect
   assert.equal(getJsxAttrText(singleWsFoldHits[0]!.opening, "variant", sbSf), '"session"'); // 会话粒度
   assert.match(getJsxAttrText(singleWsFoldHits[0]!.opening, "groupKey", sbSf) ?? "", /workspace:\$\{workspaceKey\}/); // 稳定 groupKey
   assert.match(getJsxAttrText(singleWsFoldHits[0]!.opening, "treeConnector", sbSf) ?? "", /depth:\s*0[\s\S]*continues:\s*\[\]/); // depth=0 continues=[]
-  assert.match(singleWsText, /last=\{index === visibleRoots\.length - 1 && !showWorkspaceFoldRow\}/, "SingleWorkspaceRow 多根末项 SubAgentBranch 必须传 !showWorkspaceFoldRow"); // 树线穿底衔接
+  assert.match(singleWsText, /last=\{index === visibleRoots\.length - 1 && !showWorkspaceFoldRow(?: && safeChildWorkspaces\.length === 0)?\}/, "SingleWorkspaceRow 多根末项 SubAgentBranch 必须传 !showWorkspaceFoldRow"); // 树线穿底衔接
 
   // 挂载点 3 & 4：MultiRepoWorkspaceSection（聚合根区 + 非空子仓）
   const multiWsFn = findFunctionDeclaration(sbSf, "MultiRepoWorkspaceSection"); // 定位多仓组件
@@ -440,6 +440,8 @@ test("SSF-001 CR-P1: 搜索态禁用 5 处折叠箭头按钮且点击早退不�
       "toggleParentAgent",
       "toggleMultiWorkspace",
       "toggleMultiRepo",
+      "expanded",
+      "tempExpandedParentKeys",
       `${handlerExprJs}\nreturn __h;`,
     ) as (
       hasSearchQuery: boolean,
@@ -450,6 +452,8 @@ test("SSF-001 CR-P1: 搜索态禁用 5 处折叠箭头按钮且点击早退不�
       toggleParentAgent: (k: string) => void,
       toggleMultiWorkspace: (k: string) => void,
       toggleMultiRepo: (k: string) => void,
+      expanded?: boolean,
+      tempExpandedParentKeys?: ReadonlySet<string>,
     ) => (e: { stopPropagation: () => void }) => void;
 
     const calls: string[] = [];
@@ -491,16 +495,20 @@ test("SSF-001 CR-P1: 搜索态禁用 5 处折叠箭头按钮且点击早退不�
   }
 
   const directSubCalls = collectJsxElements(directRowFn, sbSf, (o) => o.tagName.getText(sbSf) === "SubAgentBranch");
-  assert.equal(directSubCalls.length, 1);
-  assert.equal(getJsxAttrText(directSubCalls[0]!.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "DirectWorkspaceAgentRow 必须透传 hasSearchQuery 给 SubAgentBranch");
+  assert.equal(directSubCalls.length, 2, "DirectWorkspaceAgentRow 应有直属子树与 D3 跨区子树 2 处 SubAgentBranch 挂载点");
+  for (const hit of directSubCalls) {
+    assert.equal(getJsxAttrText(hit.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "DirectWorkspaceAgentRow 必须透传 hasSearchQuery 给 SubAgentBranch");
+  }
 
   const singleSubCalls = collectJsxElements(singleWsFn, sbSf, (o) => o.tagName.getText(sbSf) === "SubAgentBranch");
-  assert.equal(singleSubCalls.length, 2, "SingleWorkspaceRow 应有单根与多根 2 处 SubAgentBranch 挂载点");
+  assert.equal(singleSubCalls.length, 3, "SingleWorkspaceRow 应有单根子树、D3 跨区子树与多根 3 处 SubAgentBranch 挂载点");
   for (const hit of singleSubCalls) {
     assert.equal(getJsxAttrText(hit.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "SingleWorkspaceRow 必须透传 hasSearchQuery 给 SubAgentBranch");
   }
 
   const recursiveSubCalls = collectJsxElements(subAgentFn, sbSf, (o) => o.tagName.getText(sbSf) === "SubAgentBranch");
-  assert.equal(recursiveSubCalls.length, 1);
-  assert.equal(getJsxAttrText(recursiveSubCalls[0]!.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "SubAgentBranch 必须递归透传 hasSearchQuery");
+  assert.equal(recursiveSubCalls.length, 2, "SubAgentBranch 应有直属子树与 D3 跨区子树 2 处递归挂载点");
+  for (const hit of recursiveSubCalls) {
+    assert.equal(getJsxAttrText(hit.opening, "hasSearchQuery", sbSf), "{hasSearchQuery}", "SubAgentBranch 必须递归透传 hasSearchQuery");
+  }
 }); // 结束搜索态 5 处折叠箭头禁用回归用例

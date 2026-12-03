@@ -87,19 +87,22 @@ test("移动端设备级 UI Store 持久化与 Paseo 版本要求降级", async 
     assert.equal(schemaModule.deviceUiSettings.version, 1); // 校验 schema 版本号为 1
 
     const defaults = schemaModule.UiDeviceSettingsSchema.parse({}); // 模拟新设备空对象 {} 经宿主 parseAsync({}) 解析
-    assert.deepEqual(defaults, { // 断言全部 11 个设备持久化字段均具备合法完整默认值
+    assert.deepEqual(defaults, { // 断言全部 14 个设备持久化字段均具备合法完整默认值
       collapsedProjects: {}, // 项目折叠表默认空对象
       collapsedProjectGroups: {}, // 统一列表项目分组折叠表默认空对象
       collapsedMultiWorkspaces: {}, // 多仓工作区折叠表默认空对象
       collapsedMultiRepos: {}, // 多仓子仓折叠表默认空对象
       expandedParentAgents: {}, // 父会话展开表默认空对象
+      collapsedParentAgents: {}, // MRH-001 父会话显式折叠表默认空对象
+      expandedParentWorkspaces: {}, // MRH-001 嵌套父工作区展开表默认空对象
+      collapsedParentWorkspaces: {}, // MRH-001 嵌套父工作区显式折叠表默认空对象
       focusedRepoByWorkspace: {}, // 工作区聚焦子仓表默认空对象
       diffViewMode: "unified", // Diff 视图模式默认 unified
       diffWrapLines: true, // Diff 自动折行默认 true
       toolbarCollapsed: false, // 工具栏默认展开
       singleRepoIsolationMode: "branch-off", // 单仓默认隔离模式为 branch-off
       lastSessionSelection: null, // 上次新建会话选择默认 null
-    }); // 结束 11 字段默认值断言
+    }); // 结束 14 字段默认值断言
     assert.equal("hostHeaderNavCollapsed" in defaults, false); // 严禁包含仅限 Web DOM 的 hostHeaderNavCollapsed
 
     const parsedTwice = schemaModule.UiDeviceSettingsSchema.parse({}); // 再次解析空对象验证默认引用独立不互相污染
@@ -1081,4 +1084,105 @@ test("移动端设备级 UI Store 持久化与 Paseo 版本要求降级", async 
       store.resetDeviceUiStoreSyncForTest(); // 清空模块级定时器与同步状态
     } // 结束用例 (l) 清理
   }); // 结束用例 (l)
+
+  await t.test("(m) MRH-001: 新增 3 个折叠字段的跨设备同步、v1 旧快照兼容与序列化透传", async () => {
+    mockPlatformOs = "ios";
+    store.resetDeviceUiStoreSyncForTest();
+    store.resetUiStoreForTest();
+
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    const endpointState: MockSettingsState = {
+      status: "ready",
+      revision: "r1",
+      values: {
+        expandedParentAgents: { "h1:legacy": true },
+      },
+      saving: false,
+      saveError: null,
+      save: async (values) => {
+        savedPayloads.push(values);
+        endpointState.values = values;
+        endpointState.revision = "r2";
+        return true;
+      },
+      reload: async () => {},
+    };
+
+    const binding = store.bindDeviceUiStorePersistence({ getState: () => endpointState });
+    try {
+      store.hydrateUiStoreFromDeviceSettings(endpointState.values ?? {});
+      assert.deepEqual(store.getUiStoreSnapshot().collapsedParentAgents, {});
+      assert.deepEqual(store.getUiStoreSnapshot().expandedParentWorkspaces, {});
+      assert.deepEqual(store.getUiStoreSnapshot().collapsedParentWorkspaces, {});
+
+      store.toggleParentAgent("h1:ag-run", true);
+      store.toggleParentWorkspace("h1:ws-nested", false);
+      await waitMs(350);
+
+      assert.equal(savedPayloads.length, 1);
+      assert.deepEqual(savedPayloads[0]?.collapsedParentAgents, { "h1:ag-run": true });
+      assert.deepEqual(savedPayloads[0]?.expandedParentWorkspaces, { "h1:ws-nested": true });
+      assert.deepEqual(savedPayloads[0]?.collapsedParentWorkspaces, {});
+    } finally {
+      binding.dispose();
+      store.resetDeviceUiStoreSyncForTest();
+    }
+  });
+
+  await t.test("(n) MRH-001 P1 #9: 水合/revision 冲突重放互斥展开必须清除磁盘旧折叠键", async () => {
+    mockPlatformOs = "ios";
+    store.resetDeviceUiStoreSyncForTest();
+    store.resetUiStoreForTest();
+
+    const agKey = "h1:ag-conflict";
+    const wsKey = "h1:ws-conflict";
+    let saveCalls = 0;
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    const endpointState: MockSettingsState = {
+      status: "ready",
+      revision: "r1",
+      values: {
+        collapsedParentAgents: { [agKey]: true },
+        collapsedParentWorkspaces: { [wsKey]: true },
+      },
+      saving: false,
+      saveError: null,
+      save: async (values) => {
+        saveCalls += 1;
+        savedPayloads.push(values);
+        if (saveCalls === 1) {
+          endpointState.revision = "r2";
+          endpointState.values = {
+            collapsedParentAgents: { [agKey]: true },
+            collapsedParentWorkspaces: { [wsKey]: true },
+          };
+          return false;
+        }
+        endpointState.revision = "r3";
+        endpointState.values = values;
+        return true;
+      },
+      reload: async () => {},
+    };
+
+    const binding = store.bindDeviceUiStorePersistence({ getState: () => endpointState });
+    try {
+      store.hydrateUiStoreFromDeviceSettings(endpointState.values ?? {});
+      store.toggleParentAgent(agKey, false);
+      store.toggleParentWorkspace(wsKey, false);
+      await waitMs(500);
+
+      const snap = store.getUiStoreSnapshot();
+      assert.equal(snap.expandedParentAgents[agKey], true);
+      assert.equal(snap.collapsedParentAgents[agKey], undefined);
+      assert.equal(snap.expandedParentWorkspaces[wsKey], true);
+      assert.equal(snap.collapsedParentWorkspaces[wsKey], undefined);
+      const lastPayload = savedPayloads[savedPayloads.length - 1];
+      assert.deepEqual(lastPayload?.expandedParentAgents, { [agKey]: true });
+      assert.deepEqual(lastPayload?.collapsedParentAgents, {});
+    } finally {
+      binding.dispose();
+      store.resetDeviceUiStoreSyncForTest();
+    }
+  });
 }); // 结束移动端设备级 UI Store 持久化测试套件
