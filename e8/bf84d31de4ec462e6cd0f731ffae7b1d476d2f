@@ -1,0 +1,19 @@
+paseo-control-center/tests/integration/quick-import.test.ts
+  s_38a7ad1fc60b74::t_98df4c4cdd6a9b 2221-2222,2225-2230,2249,2264,2366,2369,2377,2424,2588,2656-2662,2758-3059
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "e8bf84d31de4ec462e6cd0f731ffae7b1d476d2f",
+  "prompts": {},
+  "sessions": {
+    "s_38a7ad1fc60b74": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "263254e7-a103-4ce1-b56e-6a14dd186b20",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
