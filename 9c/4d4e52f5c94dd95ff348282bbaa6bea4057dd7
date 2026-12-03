@@ -1,0 +1,19 @@
+paseo-multi-repo/shared/schema.ts
+  s_4dfe48a325f0c5::t_a0d7075e5691ee 472,478-480
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "9c4d4e52f5c94dd95ff348282bbaa6bea4057dd7",
+  "prompts": {},
+  "sessions": {
+    "s_4dfe48a325f0c5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "17687ea9-927b-432a-bfc6-69fff26d5504",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
