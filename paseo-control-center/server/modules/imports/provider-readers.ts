@@ -477,21 +477,75 @@ async function readMagpieFileSafe( // 改动原因：实现 O_NOFOLLOW + fstat(d
   }
 }
 
+function parseMagpiePluginProvidersDoc(text: string): ConfigRecord { // 兼容对象映射与数组列表两种 Magpie plugin-providers.json 格式
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("Provider 配置格式无效");
+  }
+  if (Array.isArray(parsed)) {
+    const out: ConfigRecord = {};
+    for (const item of parsed) {
+      const rec = record(item);
+      const id = str(rec.id);
+      if (id) out[id] = rec;
+    }
+    return out;
+  }
+  if (parsed && typeof parsed === "object") {
+    return parsed as ConfigRecord;
+  }
+  throw new Error("Provider 配置格式无效");
+}
+
+function parseMagpieLoginsDoc(text: string): ConfigRecord { // 兼容对象映射与数组列表两种 Magpie logins.json 格式
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("Provider 配置格式无效");
+  }
+  if (Array.isArray(parsed)) {
+    const grouped: Record<string, unknown[]> = {};
+    for (const item of parsed) {
+      const rec = record(item);
+      const agent = str(rec.agent);
+      if (!agent) continue;
+      if (!grouped[agent]) grouped[agent] = [];
+      grouped[agent]!.push(rec);
+    }
+    return grouped;
+  }
+  if (parsed && typeof parsed === "object") {
+    return parsed as ConfigRecord;
+  }
+  throw new Error("Provider 配置格式无效");
+}
+
 function resolveMagpieZcodeTarget( // 改动原因：解析并锁定 ZCode 受信 HTTPS 端点白名单与模型集合（T01b）；影响范围：provider-readers.ts
   pluginZcode: ConfigRecord,
   providersZcode: ConfigRecord | undefined,
 ): { readonly ok: boolean; readonly baseUrl?: string; readonly models: string[] } {
   const modelIds = [...new Set([...models(pluginZcode.models), ...models(providersZcode?.models)])];
-  const defaultUrl = (str(record(pluginZcode.options).baseURL) ?? str(pluginZcode.baseURL))?.replace(/\/+$/, "");
-  const modelMap = pluginZcode.models && typeof pluginZcode.models === "object" && !Array.isArray(pluginZcode.models)
-    ? (pluginZcode.models as ConfigRecord)
-    : undefined;
+  const defaultUrl = (str(record(pluginZcode.options).baseURL) ?? str(pluginZcode.baseURL) ?? str(pluginZcode.api))?.replace(/\/+$/, "");
+  let modelMap: ConfigRecord | undefined;
+  if (Array.isArray(pluginZcode.models)) {
+    modelMap = {};
+    for (const item of pluginZcode.models) {
+      const rec = record(item);
+      const id = str(rec.id);
+      if (id) modelMap[id] = rec;
+    }
+  } else if (pluginZcode.models && typeof pluginZcode.models === "object") {
+    modelMap = pluginZcode.models as ConfigRecord;
+  }
 
   const effectiveUrls: string[] = [];
   if (modelIds.length > 0) {
     for (const modelId of modelIds) {
       const m = record(modelMap?.[modelId]);
-      const overrideUrl = (str(record(m.options).baseURL) ?? str(m.baseURL))?.replace(/\/+$/, "");
+      const overrideUrl = (str(record(m.options).baseURL) ?? str(m.baseURL) ?? str(m.url))?.replace(/\/+$/, "");
       const resolved = overrideUrl ?? defaultUrl;
       if (!resolved || !TRUSTED_MAGPIE_ZCODE_URLS.has(resolved)) {
         return { ok: false, models: modelIds };
@@ -517,6 +571,7 @@ function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugi
   loginsDoc: ConfigRecord,
   pluginProvidersDoc: ConfigRecord,
   providersZcode: ConfigRecord | undefined,
+  pluginAuthDoc: ConfigRecord = {},
 ): ParsedProviderImportCandidate[] {
   const rawEntries = loginsDoc["plugin:zcode"];
   if (!Array.isArray(rawEntries)) return [];
@@ -528,7 +583,7 @@ function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugi
     const orderA = typeof a.order === "number" && Number.isFinite(a.order) ? a.order : Number.MAX_SAFE_INTEGER;
     const orderB = typeof b.order === "number" && Number.isFinite(b.order) ? b.order : Number.MAX_SAFE_INTEGER;
     if (orderA !== orderB) return orderA - orderB;
-    return (str(a.loginId) ?? "").localeCompare(str(b.loginId) ?? "");
+    return (str(a.loginId) ?? str(a.id) ?? "").localeCompare(str(b.loginId) ?? str(b.id) ?? "");
   });
 
   const seenLoginIds = new Set<string>();
@@ -536,11 +591,14 @@ function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugi
 
   return sorted.map((rawEntry) => {
     const rec = record(rawEntry);
-    const loginId = str(rec.loginId) ?? "";
+    const loginId = str(rec.loginId) ?? str(rec.id) ?? "";
     const loginIdHash = loginId ? sha256Prefix(loginId) : ""; // 绝不将原始 loginId 拼接进公开 itemId/dependencyIds，防止凭据泄露（P1-1）
-    const rawApiKey = str(rec.apiKey);
-    const rawAccessToken = str(rec.access_token) ?? str(rec.token);
-    const rawLabel = str(rec.name) ?? (loginId || "ZCode");
+    const homeKey = str(rec.home);
+    const pluginAuth = homeKey ? record(pluginAuthDoc[homeKey]) : {};
+    const pluginAuthType = str(pluginAuth.type)?.toLowerCase();
+    const rawApiKey = str(rec.apiKey) ?? (pluginAuthType === "api" ? str(pluginAuth.key) : undefined);
+    const rawAccessToken = str(rec.access_token) ?? str(rec.token) ?? str(pluginAuth.access);
+    const rawLabel = str(rec.name) ?? str(rec.user) ?? (loginId || "ZCode");
 
     let explicitItemId = loginId ? `magpie-login:zcode:${loginIdHash}` : `magpie-login:zcode:missing:${dupSeq + 1}`;
     let skipCode: ImportPreviewSkipCode | undefined;
@@ -559,7 +617,8 @@ function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugi
       seenLoginIds.add(loginId);
     }
 
-    if (!skipCode && (rec.on !== true || rec.hidden === true || rec.disabled === true || rec.off === true)) {
+    const isHidden = rec.hidden === true || str(rec.hidden)?.toLowerCase() === "hidden";
+    if (!skipCode && (rec.on !== true || isHidden || rec.disabled === true || rec.off === true)) {
       skipCode = "SKIP_DISABLED_OR_UNENABLED";
       unsupportedReason = "ZCode 凭据未启用（on !== true 或已隐藏/禁用）";
     }
@@ -571,7 +630,7 @@ function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugi
       !/\s/.test(rawApiKey!) &&
       !isEnvPlaceholderValue(rawApiKey!) &&
       !/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(rawApiKey!);
-    const isOAuth = str(rec.authType)?.toLowerCase() === "oauth" || (Boolean(rawAccessToken) && !rawApiKey);
+    const isOAuth = str(rec.authType)?.toLowerCase() === "oauth" || pluginAuthType === "oauth" || (Boolean(rawAccessToken) && !rawApiKey);
 
     if (!skipCode && (isOAuth || !isStaticKey)) {
       skipCode = "NON_STATIC_CREDENTIAL";
@@ -590,7 +649,7 @@ function parseMagpieZcodeCandidates( // 改动原因：解析 logins.json["plugi
         unsupportedReason,
         models: target.models,
         extraRedactSecrets: [rawApiKey, rawAccessToken],
-        revision: { loginId, order: rec.order, on: rec.on, hidden: rec.hidden, authType: rec.authType },
+        revision: { loginId, order: rec.order, on: rec.on, hidden: rec.hidden, authType: rec.authType ?? pluginAuthType },
       });
     }
 
@@ -631,6 +690,7 @@ function collectMagpieScanSecrets(
   providersList: readonly unknown[],
   pluginProvidersDoc: ConfigRecord,
   loginsDoc: ConfigRecord,
+  pluginAuthDoc: ConfigRecord = {},
 ): string[] { // 聚合本次 Magpie 扫描涉及的全部明文凭据，构建隔离 scanRedactor 防止跨条目凭据泄露到路由组名称/别名/模型中
   const collected: string[] = [];
   const pushSecret = (value: unknown) => {
@@ -674,6 +734,13 @@ function collectMagpieScanSecrets(
       pushSecret(rec.token);
       pushSecret(rec.refresh_token);
     }
+  }
+  for (const rawAuth of Object.values(pluginAuthDoc)) {
+    const rec = record(rawAuth);
+    pushSecret(rec.key);
+    pushSecret(rec.access);
+    pushSecret(rec.refresh);
+    pushSecret(rec.token);
   }
   return [...new Set(collected)];
 }
@@ -789,14 +856,19 @@ export const magpieProviderReader: SourceReader = { // 改动原因：升级为�
     if (loginsRes.kind === "error") {
       return { status: "error", errorCode: loginsRes.errorCode, errorMessage: loginsRes.errorMessage, candidates: [] };
     }
+    const pluginAuthRes = await readMagpieFileSafe(magpieDir, "plugin-auth.json", ctx.onAfterMagpiePathCheck);
+    if (pluginAuthRes.kind === "error") {
+      return { status: "error", errorCode: pluginAuthRes.errorCode, errorMessage: pluginAuthRes.errorMessage, candidates: [] };
+    }
 
     if (providersRes.kind === "missing" && pluginProvidersRes.kind === "missing" && loginsRes.kind === "missing") {
       return { status: "missing", candidates: [] };
     }
 
     const providersDoc = providersRes.kind === "ok" ? jsonObject(providersRes.text) : {};
-    const pluginProvidersDoc = pluginProvidersRes.kind === "ok" ? jsonObject(pluginProvidersRes.text) : {};
-    const loginsDoc = loginsRes.kind === "ok" ? jsonObject(loginsRes.text) : {};
+    const pluginProvidersDoc = pluginProvidersRes.kind === "ok" ? parseMagpiePluginProvidersDoc(pluginProvidersRes.text) : {};
+    const loginsDoc = loginsRes.kind === "ok" ? parseMagpieLoginsDoc(loginsRes.text) : {};
+    const pluginAuthDoc = pluginAuthRes.kind === "ok" ? jsonObject(pluginAuthRes.text) : {};
 
     if (providersRes.kind === "ok" && !Array.isArray(providersDoc.providers)) {
       throw new Error("Magpie Provider 列表格式无效");
@@ -806,10 +878,11 @@ export const magpieProviderReader: SourceReader = { // 改动原因：升级为�
       providersRes.kind === "ok" ? providersRes.text : null,
       pluginProvidersRes.kind === "ok" ? pluginProvidersRes.text : null,
       loginsRes.kind === "ok" ? loginsRes.text : null,
-    ]); // 纳入三文件整源摘要用于 apply 阶段精确拦截 SOURCE_DRIFT
+      pluginAuthRes.kind === "ok" ? pluginAuthRes.text : null,
+    ]); // 纳入四文件整源摘要用于 apply 阶段精确拦截 SOURCE_DRIFT
 
     const providersList = Array.isArray(providersDoc.providers) ? providersDoc.providers : [];
-    const scanSecrets = collectMagpieScanSecrets(providersList, pluginProvidersDoc, loginsDoc);
+    const scanSecrets = collectMagpieScanSecrets(providersList, pluginProvidersDoc, loginsDoc, pluginAuthDoc);
     const scanRedactor = ctx.redactor.clone();
     for (const secret of scanSecrets) {
       scanRedactor.registerSecret(secret);
@@ -882,7 +955,7 @@ export const magpieProviderReader: SourceReader = { // 改动原因：升级为�
       return produced;
     });
 
-    const zcodeCandidates = parseMagpieZcodeCandidates(scanCtx, loginsDoc, pluginProvidersDoc, providersZcode);
+    const zcodeCandidates = parseMagpieZcodeCandidates(scanCtx, loginsDoc, pluginProvidersDoc, providersZcode, pluginAuthDoc);
     if (zcodeCandidates.length > 0) {
       const existingZcode = candidatesByProviderId.get("zcode") ?? [];
       candidatesByProviderId.set("zcode", [...existingZcode, ...zcodeCandidates]);

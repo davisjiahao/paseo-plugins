@@ -29,7 +29,7 @@ import {
 
 // 改动原因：实现 Pi (1.6.0) 三文件适配器（providers 同事务同步 models.json + settings.json 活跃与回退模型，mcp 管 mcp.json）；业务背景：闭合 03 §2.5 / TC-002..004 Pi 双文件 providers 接管与 fallback 退场扫描；影响范围：server/core/adapters/
 
-function collectMagpieRefsFromContainer( // 改动原因：统一扫描对象容器中的字符串或字符串数组 magpie/* 引用，消除 jevRouter 与 compaction.modelOverrides 重复扫描逻辑（T02b-1）；影响范围：pi.ts
+function collectMagpieRefsFromContainer( // 改动原因：统一扫描对象容器中的键/字符串/字符串数组/嵌套对象 magpie/* 引用，消除 jevRouter 与 compaction.modelOverrides 漏检（T02b-1）；影响范围：pi.ts
   container: unknown,
   filePath: string,
   prefix: string,
@@ -38,6 +38,9 @@ function collectMagpieRefsFromContainer( // 改动原因：统一扫描对象容
   if (!container || typeof container !== "object" || Array.isArray(container)) return; // 非普通对象直接跳过
   for (const [k, v] of Object.entries(container as Record<string, unknown>)) { // 遍历容器内所有键值
     const loc = `${prefix}.${k}`; // 构造精确定位路径
+    if (isMagpieModelRef(k)) { // 命中对象键 magpie/* 引用（如 jevRouter.options["magpie/group/simple"] 或 compaction.modelOverrides["magpie/group/compact"]）
+      refs.push({ dimension: "providers", filePath, location: loc, value: k }); // 记录引用
+    }
     if (typeof v === "string" && isMagpieModelRef(v)) { // 命中单值 magpie/* 引用
       refs.push({ dimension: "providers", filePath, location: loc, value: v }); // 记录引用
     } else if (Array.isArray(v)) { // 命中数组形如 jevRouter.options
@@ -46,6 +49,8 @@ function collectMagpieRefsFromContainer( // 改动原因：统一扫描对象容
           refs.push({ dimension: "providers", filePath, location: `${loc}[${idx}]`, value: item }); // 记录引用及下标
         }
       });
+    } else if (v && typeof v === "object") { // 递归扫描嵌套映射（如 jevRouter.options）
+      collectMagpieRefsFromContainer(v, filePath, loc, refs);
     }
   }
 }
@@ -210,12 +215,21 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       }
     }
 
-    if (next.jevRouter && typeof next.jevRouter === "object" && !Array.isArray(next.jevRouter)) { // 改动原因：支持迁移 jevRouter.options/fallback 中的有效 magpie/* 引用（T02b-1）；影响范围：pi.ts
-      const nextJev: Record<string, unknown> = { ...(next.jevRouter as Record<string, unknown>) }; // 浅拷贝 jevRouter 保留其余字段
-      for (const [k, v] of Object.entries(nextJev)) { // 遍历 jevRouter 子字段
-        nextJev[k] = rewriteValue(v); // 改写其中 magpie/* 引用并保留自定义模型
+    const rewriteContainer = (obj: Record<string, unknown>): Record<string, unknown> => { // 递归改写对象键与嵌套值中的有效 magpie/* 引用（如 jevRouter.options / compaction.modelOverrides）
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        const nextKey = isMagpieModelRef(k) ? String(rewriteValue(k)) : k;
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          out[nextKey] = rewriteContainer(v as Record<string, unknown>);
+        } else {
+          out[nextKey] = rewriteValue(v);
+        }
       }
-      next.jevRouter = nextJev; // 写回 jevRouter
+      return out;
+    };
+
+    if (next.jevRouter && typeof next.jevRouter === "object" && !Array.isArray(next.jevRouter)) { // 改动原因：支持迁移 jevRouter.options/fallback 中的有效 magpie/* 引用（T02b-1）；影响范围：pi.ts
+      next.jevRouter = rewriteContainer(next.jevRouter as Record<string, unknown>); // 递归改写键与值
     }
 
     if (next.compaction && typeof next.compaction === "object" && !Array.isArray(next.compaction)) { // 改动原因：支持迁移 compaction.modelOverrides 中的有效 magpie/* 引用（T02b-1）；影响范围：pi.ts
@@ -225,11 +239,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
         typeof nextCompaction.modelOverrides === "object" &&
         !Array.isArray(nextCompaction.modelOverrides)
       ) {
-        const nextOverrides: Record<string, unknown> = { ...(nextCompaction.modelOverrides as Record<string, unknown>) }; // 浅拷贝 modelOverrides
-        for (const [k, v] of Object.entries(nextOverrides)) { // 遍历压缩模型覆盖键
-          nextOverrides[k] = rewriteValue(v); // 按目录改写有效 magpie/* 并保留停用组与自定义模型
-        }
-        nextCompaction.modelOverrides = nextOverrides; // 写回 modelOverrides
+        nextCompaction.modelOverrides = rewriteContainer(nextCompaction.modelOverrides as Record<string, unknown>); // 改写键与值并保留停用组与自定义模型
       }
       next.compaction = nextCompaction; // 写回 compaction
     }
