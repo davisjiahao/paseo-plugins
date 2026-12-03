@@ -1,0 +1,19 @@
+docs/specs/paseo-control-center-ux-overhaul/README.md
+  s_52b6395d12563b::t_782bd79347d5f3 1-107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "b0d3db17b3ed375902fc0c8b90040c675e094544",
+  "prompts": {},
+  "sessions": {
+    "s_52b6395d12563b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "afee4035-b923-4929-bf2f-27382b74cdbc",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
