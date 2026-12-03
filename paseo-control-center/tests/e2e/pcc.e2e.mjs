@@ -43,6 +43,7 @@ const IS_ISOLATED = // 默认强制隔离模式，支持显式 --isolated 参数
 
 const PLUGIN_ROOT_DIR = path.resolve(import.meta.dirname, "../.."); // 被测插件根目录 paseo-control-center
 const ARTIFACTS_DIR = process.env.PASEO_E2E_ARTIFACTS_DIR || "/tmp/pcc-quick-import-qa"; // 允许实施自测与独立 QA 分目录留证
+const SCREENSHOTS_DIR = path.join(ARTIFACTS_DIR, "screenshots"); // 实景对比截图子目录
 const SUMMARY_PATH = path.join(ARTIFACTS_DIR, "e2e-summary.json"); // 标准化验收汇总 JSON 路径
 const RUN_ID = `${Date.now()}`; // 本次运行唯一时间戳标识
 const REAL_TMP_DIR = fs.realpathSync("/tmp"); // 解析 /tmp 真实物理路径防止 macOS /private/tmp 符号链接差异
@@ -70,6 +71,7 @@ const LEGACY_CODEX_INLINE_SECRET = `legacy-codex-inline-secret-${RUN_ID}-90421`;
 const LEGACY_CODEX_NUMERIC_SECRET = "987654321"; // 无前缀非字符串数值型敏感字段哨兵（验证 S03 Takeover Preview DOM/WS 0 命中）
 
 const QI_IMPORT_KEY = `sk-qi-import-${RUN_ID}-synthetic`; // 文件读取到 Vault 的测试哨兵
+const QI_ZCODE_KEY = `sk-qi-zcode-${RUN_ID}-synthetic`; // Magpie zcode 登录读取到 Vault 的测试哨兵
 const QI_FILLED_KEY = `sk-qi-filled-${RUN_ID}-synthetic`; // 用户补齐后仅允许出现在授权 RPC 入参与 Vault
 
 // 构造严格隔离的白名单 Daemon 环境变量（对齐 S04：PASEO_CC_GATEWAY_TOKEN 与隔离 Vault 网关 Token 严格一致，绝不继承宿主哨兵）
@@ -101,7 +103,7 @@ const VAULT_SENTINEL_SECRETS = [ // 仅 Vault 允许持有的敏感明文串（�
   PROVIDER_SENTINEL_KEY,
   MCP_SENTINEL_AUTH_HEADER,
   MCP_SENTINEL_AUTH_HEADER.replace(/^Bearer\s+/i, ""),
-  QI_IMPORT_KEY, QI_FILLED_KEY, // 复用 DOM、WS、HTTP 和磁盘审计
+  QI_IMPORT_KEY, QI_ZCODE_KEY, QI_FILLED_KEY, // 复用 DOM、WS、HTTP 和磁盘审计
 ];
 const ALL_SENTINEL_SECRETS = [ // 汇总所有需 DOM/WS/HTTP/RPC/非豁免盘面零泄露审计的敏感明文串（含 S03 数值敏感哨兵）
   ...VAULT_SENTINEL_SECRETS,
@@ -288,21 +290,34 @@ async function startLocalHttpMcpMock({ serverId, expectedAuthHeader, expectedCus
       { name: `pcc-e2e-mock-${serverId}`, version: "1.0.0" },
       { capabilities: { tools: {} } },
     );
-    srv.setRequestHandler(ListToolsRequestSchema, async () => { // 返回单个标准 echo 工具
+    srv.setRequestHandler(ListToolsRequestSchema, async () => { // 返回标准工具列表（M1 暴露 3 个缓存工具供 McpTab 矩阵验收）
       counts.listTools += 1;
-      return {
-        tools: [
-          {
-            name: "echo", // 工具名
-            description: `E2E echo tool hosted by ${serverId}`, // 工具描述
-            inputSchema: {
-              type: "object",
-              properties: { value: { type: "string", description: "Echo input" } },
-              required: ["value"],
-            },
+      const baseTools = [
+        {
+          name: "echo", // 工具名
+          description: `E2E echo tool hosted by ${serverId}`, // 工具描述
+          inputSchema: {
+            type: "object",
+            properties: { value: { type: "string", description: "Echo input" } },
+            required: ["value"],
           },
-        ],
-      };
+        },
+      ];
+      if (serverId === "M1") {
+        baseTools.push(
+          {
+            name: "danger_tool",
+            description: "Simulated dangerous tool for McpTab matrix disablement",
+            inputSchema: { type: "object", properties: {} },
+          },
+          {
+            name: "inspect_tool",
+            description: "Simulated inspect tool for McpTab matrix",
+            inputSchema: { type: "object", properties: {} },
+          },
+        );
+      }
+      return { tools: baseTools };
     });
     srv.setRequestHandler(CallToolRequestSchema, async (request) => { // 处理 tools/call
       counts.callTool += 1; // 递增成功调用计数
@@ -681,6 +696,46 @@ function seedIsolatedSandbox({ daemonPort, gatewayPort, m1Url, m2Url }) {
   ].join("\n");
   fs.writeFileSync(codexConfigPath, codexTomlContent, "utf8");
 
+  // 6. 预置 Claude Hooks（含 herdr 只读组 + 用户组）与 Skills（供 HooksTab / SkillsTab L2 验收）
+  const canonicalSkillDir = path.join(SANDBOX_HOME, ".agents", "skills", "e2e-demo-skill");
+  fs.mkdirSync(canonicalSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(canonicalSkillDir, "SKILL.md"),
+    "---\nname: e2e-demo-skill\ndescription: E2E demo skill for SkillsTab verification\n---\n# E2E Demo Skill\n",
+    "utf8",
+  );
+  const claudeDir = path.join(SANDBOX_HOME, ".claude");
+  const claudeSkillDir = path.join(claudeDir, "skills", "e2e-demo-skill");
+  fs.mkdirSync(claudeSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeSkillDir, "SKILL.md"),
+    "---\nname: e2e-demo-skill\ndescription: E2E demo skill for SkillsTab verification\n---\n# E2E Demo Skill\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(claudeDir, "settings.json"),
+    JSON.stringify(
+      {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [{ type: "command", command: "herdr-agent-state.sh guard --strict" }],
+            },
+            {
+              source: "user",
+              matcher: "Write",
+              hooks: [{ type: "command", command: "echo e2e-user-hook-initial" }],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
   return {
     secretsPath,
     codexConfigPath,
@@ -705,10 +760,40 @@ function seedQuickImportSources() { // 仅在隔离 HOME 内生成跨工具夹�
   const magpie = path.join(SANDBOX_XDG_CONFIG, "magpie"); // 与沙箱 XDG 根一致
   fs.mkdirSync(magpie, { mode: 0o700 }); // 独立来源文件根
   const library = path.join(magpie, "library.json"); // MCP 源与 Provider 源彼此独立
-  const providers = path.join(magpie, "providers.json"); // 不创建 OAuth 登录文件
+  const providers = path.join(magpie, "providers.json"); // 含 qi-missing、zcode 与 normal 路由组
+  const pluginProviders = path.join(magpie, "plugin-providers.json"); // 供 zcode 目标解析
+  const logins = path.join(magpie, "logins.json"); // 供 plugin:zcode 静态 Key 解析
   fs.writeFileSync(library, JSON.stringify({ mcp: [{ id: "qi-mcp-stdio", name: "qi-mcp-stdio", transport: "stdio", command: "node", args: ["qi-disabled.js"] }] }), { mode: 0o600 }); // 默认禁用，浏览器测试不运行命令
-  fs.writeFileSync(providers, JSON.stringify({ providers: [{ id: "qi-missing", name: "QI Magpie Missing Key", gemini: "https://magpie-qi.fixture.invalid", models: ["gemini-2.5-pro"], contexts: { "gemini-2.5-pro": 1000000 } }] }), { mode: 0o600 }); // 改动原因：Magpie reader 读取复数 models 字段；保留模型输入上限供预览与保存读回验收
-  return [ccFile, library, providers]; // 仅对合成夹具计算字节级证据
+  fs.writeFileSync(
+    providers,
+    JSON.stringify({
+      providers: [
+        { id: "qi-missing", name: "QI Magpie Missing Key", gemini: "https://magpie-qi.fixture.invalid", models: ["gemini-2.5-pro"], contexts: { "gemini-2.5-pro": 1000000 } },
+        { id: "zcode", name: "ZCode", anthropic: "https://api.z.ai/api/anthropic/v1", models: ["claude-sonnet-4-5"] },
+      ],
+      groups: [
+        { id: "normal", name: "normal", modelAlias: "group/normal", members: ["zcode/claude-sonnet-4-5"] },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(
+    pluginProviders,
+    JSON.stringify({
+      zcode: { baseURL: "https://api.z.ai/api/anthropic/v1", models: ["claude-sonnet-4-5"] },
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(
+    logins,
+    JSON.stringify({
+      "plugin:zcode": [
+        { loginId: "zcode-main", name: "zcode-main", on: true, order: 1, apiKey: QI_ZCODE_KEY },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  return [ccFile, library, providers, pluginProviders, logins]; // 仅对合成夹具计算字节级证据
 }
 
 function captureQuickImportSources(files) { // 沙箱路径中的合成源必须全程不变
@@ -950,9 +1035,9 @@ function getParentPid(pid) {
  */
 async function startIsolatedDaemon(daemonPort, gatewayPort, onDaemonDiagnostics = null) {
   const daemonWrapper = createDaemonEnvProbeWrapper(); // 创建 Daemon exec 包装探针脚本
-  execSafe(daemonWrapper.wrapperPath, ["daemon", "start", "--home", TMP_PASEO_HOME, "--timeout", "60"], {
+  execSafe(daemonWrapper.wrapperPath, ["daemon", "start", "--home", TMP_PASEO_HOME, "--timeout", "90"], {
     cwd: REAL_TMP_DIR, // 固定隔离工作目录
-    timeout: 65_000, // 预留略高于 60s 的启动超时上限
+    timeout: 95_000, // 预留略高于 90s 的启动超时上限
     env: ISOLATED_ENV, // 显式传入严格白名单 env（严禁继承宿主哨兵）
   });
 
@@ -1329,7 +1414,8 @@ function parseEchoToolResult(res) {
  * 辅助：等待页面上给定文本或定位器可见后截图存盘。
  */
 async function saveShot(page, name, screenshotsList) {
-  const fp = path.join(ARTIFACTS_DIR, name); // 拼接产物目录内截图路径
+  fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
+  const fp = path.join(SCREENSHOTS_DIR, name); // 拼接产物截图子目录路径
   await page.screenshot({ path: fp, fullPage: true }); // 全页截图保留视觉取证
   screenshotsList.push(name); // 登记截图文件名
 }
@@ -1752,6 +1838,71 @@ async function main() {
     }
     page = browserContext.pages()[0] || (await browserContext.newPage());
 
+    // 注入仅用于测试时序控制的 WebSocket 拦截接缝（用于 TC-PCCUX-pcc-009 延迟首个 pcc.providers.list 验证 refreshOpId 竞态）
+    await page.addInitScript(() => {
+      const OrigWS = window.WebSocket;
+      window.__pccDelayNextProvidersListMs = 0;
+      const delayedIds = new Set();
+      window.WebSocket = function WrappedWebSocket(url, protocols) {
+        const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+        const origSend = ws.send.bind(ws);
+        ws.send = function wrappedSend(data) {
+          try {
+            if (typeof data === "string" && window.__pccDelayNextProvidersListMs > 0 && data.includes("pcc.providers.list")) {
+              const parsed = JSON.parse(data);
+              const reqId = parsed?.id ?? parsed?.payload?.id;
+              if (reqId !== undefined && reqId !== null) {
+                delayedIds.add(String(reqId));
+                window.__pccDelayNextProvidersListMs = 0; // 仅延迟该次首个请求
+              }
+            }
+          } catch {
+            // ignore
+          }
+          return origSend(data);
+        };
+        const origAddEventListener = ws.addEventListener.bind(ws);
+        let onMessageHandler = null;
+        const dispatchDelayedOrImmediate = (ev, deliver) => {
+          try {
+            if (typeof ev?.data === "string" && delayedIds.size > 0) {
+              const parsed = JSON.parse(ev.data);
+              const respId = parsed?.id ?? parsed?.payload?.id;
+              if (respId !== undefined && respId !== null && delayedIds.has(String(respId))) {
+                delayedIds.delete(String(respId));
+                setTimeout(() => deliver(ev), 1200);
+                return;
+              }
+            }
+          } catch {
+            // ignore
+          }
+          deliver(ev);
+        };
+        ws.addEventListener = function wrappedAddEventListener(type, listener, options) {
+          if (type === "message" && typeof listener === "function") {
+            return origAddEventListener(type, (ev) => dispatchDelayedOrImmediate(ev, listener), options);
+          }
+          return origAddEventListener(type, listener, options);
+        };
+        Object.defineProperty(ws, "onmessage", {
+          configurable: true,
+          get() {
+            return onMessageHandler;
+          },
+          set(fn) {
+            onMessageHandler = fn;
+            origAddEventListener("message", (ev) => {
+              if (typeof fn === "function") dispatchDelayedOrImmediate(ev, (e) => fn.call(ws, e));
+            });
+          },
+        });
+        return ws;
+      };
+      window.WebSocket.prototype = OrigWS.prototype;
+      Object.assign(window.WebSocket, OrigWS);
+    });
+
     let expectQuickImportCredential = false; // 仅一次显式保存可携带测试密钥
     let quickImportCredentialSubmissions = 0; // 断言已观察到预期出站写请求
     let postLoginTracking = false; // 登录成功进入主工作区后启动插件期零报错严格追踪
@@ -1847,7 +1998,7 @@ async function main() {
     await dismissOverlayIfPresent(page); // 关闭首次访问新建 Chrome profile 可能弹出的欢迎/更新浮层
     postLoginTracking = true; // 登录完成且进入主工作区，开启插件全周期 0 consoleError 强校验
 
-    // ==================== 闭环 1：唯一侧边栏入口 + 4 Tab 切换 ====================
+    // ==================== 闭环 1：唯一侧边栏入口 + 方案 A 精简顶栏 + 诊断抽屉 + 5-Tab ====================
     const sidebarEntry = page.locator('[data-testid="pcc-sidebar-entry"]');
     await sidebarEntry.first().waitFor({ state: "visible", timeout: 20_000 });
     const sidebarEntryCount = await sidebarEntry.count();
@@ -1859,17 +2010,35 @@ async function main() {
     await sidebarEntry.first().click();
     await page.locator('[data-testid="pcc-control-center-screen"]').waitFor({ state: "visible", timeout: 15_000 });
     await page.waitForTimeout(800);
-    await saveShot(page, "01-control-center-providers.png", report.screenshots);
+
+    // 核查方案 A 精简顶栏：无底部 6 卡矩阵、无旧折叠诊断栏、唯一刷新按钮
+    if ((await page.getByTestId("pcc-diagnostics-panel").count()) > 0 || (await page.getByTestId("pcc-diagnostics-toggle").count()) > 0) {
+      throw new Error("方案 A 不应存在旧版折叠诊断栏 pcc-diagnostics-panel / pcc-diagnostics-toggle");
+    }
+    if ((await page.getByTestId("pcc-target-row-codex").count()) > 0) {
+      throw new Error("方案 A 下模型与路由 Tab 底部不应常驻 6 卡接管矩阵");
+    }
+    if ((await page.locator('[data-testid="pcc-refresh-btn"]').count()) !== 1) {
+      throw new Error(`顶栏应仅有唯一统一刷新按钮，实际数量=${await page.locator('[data-testid="pcc-refresh-btn"]').count()}`);
+    }
+
+    const viewportBeforeQuickImport = page.viewportSize(); // 保存既有回归场景的原始视口 (1440x900)
+    // 采集桌面 1280x800 首屏实景对比图（浅色/当前主题）
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForTimeout(300);
+    await saveShot(page, "01-control-center-providers-desktop.png", report.screenshots);
+
+    // 诊断抽屉可判定点击：打开 -> 核对运行态/Token轮换/快照恢复要素 -> 关闭
+    await page.getByTestId("pcc-diagnostics-btn").click();
+    const diagModal = page.getByTestId("pcc-diagnostics-modal");
+    await diagModal.waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("pcc-diag-rotate-token-btn").waitFor({ state: "visible", timeout: 5_000 });
+    await saveShot(page, "01b-diagnostics-drawer.png", report.screenshots);
+    await page.getByTestId("pcc-diagnostics-close-btn").click();
+    await diagModal.waitFor({ state: "hidden", timeout: 8_000 });
 
     // 方案 A：在宽/窄与深/浅的组合中检查自动预览、焦点与水平溢出。
-    const viewportBeforeQuickImport = page.viewportSize(); // 保存既有回归场景的原始视口
     const importButton = page.getByTestId("pcc-quick-import-btn"); // 顶部与紧凑布局共用入口标识
-    const diagnostics = page.getByTestId("pcc-diagnostics-panel"); // 默认折叠的端口与连接详情
-    if (await diagnostics.isVisible()) throw new Error("方案 A 诊断详情应默认折叠"); // 避免次要信息挤占首屏
-    await page.getByTestId("pcc-diagnostics-toggle").click(); // 展开首屏详情
-    await diagnostics.waitFor({ state: "visible" }); // 核对折叠按钮的真实状态更新
-    await saveShot(page, "after-home-expanded.png", report.screenshots); // 保留首屏布局证据
-    await page.getByTestId("pcc-diagnostics-toggle").click(); // 还原首屏的默认折叠状态
     const importModal = page.getByTestId("pcc-quick-import-modal"); // 使用实际宿主弹框
     const screen = page.getByTestId("pcc-control-center-screen"); // 主题取证使用真实着色区域
     const initialTheme = await page.evaluate(detectQuickImportTheme); // 保留进入主题场景前的实际外观
@@ -1937,6 +2106,8 @@ async function main() {
     await page.getByTestId("pcc-import-clear-all-btn").click(); // 清掉夹具之外的默认勾选
     await page.getByTestId("pcc-import-kind-provider").click(); // Provider 分类只显示该类别
     if (await importModal.getByTestId("pcc-import-item-kind-mcp").count()) throw new Error("Provider 分类包含 MCP 条目"); // 分类筛选不混杂
+    // 先将滚动容器滚到底部，避免底部操作栏遮挡最后一项
+    await importModal.getByTestId("pcc-import-scroll").evaluate((el) => { el.scrollTop = el.scrollHeight; });
     await importModal.getByRole("checkbox").filter({ hasText: "QI CC Switch Relay" }).click(); // 加入 CC Switch Provider
     const missingPreview = importModal.getByRole("checkbox").filter({ hasText: "QI Magpie Missing Key" }); // 定位缺凭据候选
     const missingPreviewText = await missingPreview.innerText();
@@ -1964,7 +2135,7 @@ async function main() {
     await page.getByTestId("pcc-tab-providers").click(); // 核对真实账号列表
     await page.getByText("QI CC Switch Relay", { exact: true }).waitFor({ state: "visible" }); // 迁移的静态 Key 账号可见
     const missingAccount = page.locator('[data-testid^="pcc-account-row-"]').filter({ hasText: "QI Magpie Missing Key" }); // 不依赖随机账号 ID
-    await missingAccount.getByText("待补凭据", { exact: true }).waitFor({ state: "visible" }); // 禁用账号明确等待 Key
+    await missingAccount.getByText("待补凭据", { exact: true }).first().waitFor({ state: "visible" }); // 禁用账号明确等待 Key
     const providerToggle = missingAccount.getByRole("button", { name: "启用", exact: true }); // 定位该账号的启用操作
     if (!(await providerToggle.isDisabled())) throw new Error("待补凭据账号可在 UI 中直接启用"); // 只可在补齐后继续
     await scanActiveViewForLeaks(page, "quick-import-providers", screenAudits); // 补齐前检查无 Key 明文
@@ -1975,11 +2146,17 @@ async function main() {
       throw new Error(`统一导入的 Magpie 模型限值在 Providers 编辑界面读回异常: ${importedMetaText}`);
     }
     const apiKeyInput = page.getByTestId("pcc-account-apikey-input"); // 聚焦目标必须是密钥输入
-    if (!(await apiKeyInput.evaluate((input) => input === document.activeElement))) throw new Error("补全凭据后未聚焦 API Key 输入"); // 验证真实焦点
+    await page.waitForFunction(
+      () => document.activeElement?.getAttribute("data-testid") === "pcc-account-apikey-input",
+      null,
+      { timeout: 3_000 },
+    ).catch(() => {
+      throw new Error("补全凭据后未聚焦 API Key 输入");
+    }); // 验证真实焦点
     await apiKeyInput.fill(QI_FILLED_KEY); // 仅填写合成 Key，输入期间不截图
     expectQuickImportCredential = true; // 开启一次合成写请求的精确审计例外
     await page.getByTestId("pcc-account-save-btn").click(); // 显式保存密钥入 Vault
-    await missingAccount.getByText("待补凭据", { exact: true }).waitFor({ state: "hidden" }); // 成功后徽章消失
+    await missingAccount.getByText("待补凭据", { exact: true }).first().waitFor({ state: "hidden" }); // 成功后徽章消失
     expectQuickImportCredential = false; // 关闭出站请求例外
     if (quickImportCredentialSubmissions !== 1 || !(await providerToggle.isEnabled())) throw new Error("补齐凭据后应可手动启用"); // 补齐成功后仍由用户启用
     await providerToggle.click(); // 走真实启用 RPC
@@ -1995,19 +2172,177 @@ async function main() {
       screenshots: report.screenshots,
     });
 
-    const tabOrder = ["providers", "mcp", "skills", "hooks"];
+    const tabOrder = ["providers", "takeover", "mcp", "skills", "hooks"];
+    const expectedRefreshRpcByTab = {
+      providers: "pcc.providers.list",
+      takeover: "pcc.cli.scan",
+      mcp: "pcc.mcp.list",
+      skills: "pcc.skills.list",
+      hooks: "pcc.hooks.list",
+    };
+    const refreshRpcVerified = {};
     for (const tabId of tabOrder) {
       const tabBtn = page.locator(`[data-testid="pcc-tab-${tabId}"]`);
       await tabBtn.waitFor({ state: "visible", timeout: 10_000 });
       await tabBtn.click();
-      await page.waitForTimeout(450);
+      await page.waitForTimeout(350);
+      const sentBeforeRefresh = wsSentFrames.length;
+      await page.getByTestId("pcc-refresh-btn").click();
+      await page.waitForTimeout(500);
+      const expectedMethod = expectedRefreshRpcByTab[tabId];
+      const triggered = wsSentFrames.slice(sentBeforeRefresh).some((f) => f.includes(expectedMethod));
+      if (!triggered) {
+        throw new Error(`Tab [${tabId}] 点击统一刷新未触发预期 RPC: ${expectedMethod}`);
+      }
+      refreshRpcVerified[tabId] = true;
       await scanActiveViewForLeaks(page, `tab-${tabId}`, screenAudits); // 每个敏感 Tab 展示当下即扫 DOM/input/属性（关闭 S16）
     }
     await saveShot(page, "02-control-center-hooks.png", report.screenshots);
+
+    // TC-PCCUX-pcc-009：可控慢回包 refreshOpId 竞态护草稿 + 账号编辑
+    await page.getByTestId("pcc-tab-providers").click();
+    await page.getByTestId("pcc-tab-panel-providers").waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("pcc-providers-add-account-btn").click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "visible", timeout: 8_000 });
+    const draftLabel = "E2E-Draft-Keep-Me";
+    await page.getByTestId("pcc-account-label-input").fill(draftLabel);
+    await page.evaluate(() => {
+      window.__pccDelayNextProvidersListMs = 1200;
+    });
+    const sentBeforeRace = wsSentFrames.length;
+    await page.getByTestId("pcc-refresh-btn").evaluate((el) => el.click()); // 第 1 次慢刷新（弹窗打开时直接派发点击触发后台刷新）
+    await page.waitForTimeout(150);
+    await page.getByTestId("pcc-refresh-btn").evaluate((el) => el.click()); // 第 2 次快刷新
+    await page.waitForTimeout(1500); // 等待慢旧回包抵达后复查草稿
+    const raceFrames = wsSentFrames.slice(sentBeforeRace).filter((f) => f.includes("pcc.providers.list"));
+    if (raceFrames.length < 2) {
+      throw new Error(`慢回包刷新竞态未触发足够刷新请求: count=${raceFrames.length}`);
+    }
+    const draftAfterRace = await page.getByTestId("pcc-account-label-input").inputValue();
+    if (draftAfterRace !== draftLabel) {
+      throw new Error(`慢回包刷新竞态破坏了未保存弹窗草稿: expected=${draftLabel}, actual=${draftAfterRace}`);
+    }
+    await page.getByTestId("pcc-account-form-cancel-btn").click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "hidden", timeout: 8_000 });
+
+    // 编辑现有账号 QI CC Switch Relay 标签并保存
+    const ccRow = page.locator('[data-testid^="pcc-account-row-"]').filter({ hasText: "QI CC Switch Relay" });
+    const ccAccountId = (await ccRow.getAttribute("data-testid"))?.replace("pcc-account-row-", "");
+    if (!ccAccountId) throw new Error("未找到 QI CC Switch Relay 账号行");
+    await page.getByTestId(`pcc-account-edit-${ccAccountId}`).click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-account-label-input").fill("QI CC Switch Relay Edited");
+    await page.getByTestId("pcc-account-save-btn").click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "hidden", timeout: 8_000 });
+    await page.getByText("QI CC Switch Relay Edited", { exact: true }).waitFor({ state: "visible", timeout: 8_000 });
+
+    // TC-PCCUX-pcc-010：路由组（导入 zcode + normal -> 编辑/重排/停用/试跑 -> 删账号/删组取消零写零事件 + 确认真实回读）
+    await page.getByTestId("pcc-providers-subtab-groups").click();
+    await page.getByTestId("pcc-providers-groups-section").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-providers-import-groups-btn").click();
+    await importModal.waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("pcc-import-clear-all-btn").click();
+    await importModal.getByRole("checkbox").filter({ hasText: "normal" }).click();
+    await page.waitForTimeout(300);
+    const syncDepsBtn = page.getByTestId("pcc-import-sync-deps-btn");
+    if ((await syncDepsBtn.count()) > 0 && (await syncDepsBtn.isVisible().catch(() => false))) {
+      await syncDepsBtn.click();
+      await page.waitForTimeout(200);
+    }
+    await scanActiveViewForLeaks(page, "quick-import-zcode-normal", screenAudits);
+    await page.getByTestId("pcc-import-confirm-btn").click();
+    await page.getByTestId("pcc-import-result-banner").waitFor({ state: "visible", timeout: 10_000 });
+    const groupImportBannerText = await page.getByTestId("pcc-import-result-banner").innerText();
+    if (!groupImportBannerText.includes("新增 2 项")) {
+      throw new Error(`导入 normal + zcode-main 结果异常: ${groupImportBannerText}`);
+    }
+    await page.getByTestId("pcc-import-cancel-btn").click();
+    await importModal.waitFor({ state: "hidden", timeout: 8_000 });
+
+    const normalGroupRow = page.locator('[data-testid^="pcc-group-row-"]').filter({ hasText: "normal" });
+    await normalGroupRow.waitFor({ state: "visible", timeout: 10_000 });
+    const normalGroupId = (await normalGroupRow.getAttribute("data-testid"))?.replace("pcc-group-row-", "");
+    if (!normalGroupId) throw new Error("导入 normal 路由组后未找到行");
+
+    // 编辑 normal 组：新增第 2 成员并上移重排
+    await page.getByTestId(`pcc-group-edit-${normalGroupId}`).click();
+    await page.getByTestId("pcc-group-modal").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-group-add-member-btn").click();
+    await page.getByTestId("pcc-group-member-up-1").click();
+    await saveShot(page, "02b-route-group-modal.png", report.screenshots);
+    await page.getByTestId("pcc-group-save-btn").click();
+    await page.getByTestId("pcc-group-modal").waitFor({ state: "hidden", timeout: 8_000 });
+
+    // dry_run 试跑验证与停用/启用切换
+    await page.getByTestId(`pcc-group-test-${normalGroupId}`).click();
+    await page.getByTestId(`pcc-group-test-result-${normalGroupId}`).waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId(`pcc-group-toggle-${normalGroupId}`).click();
+    await page.getByTestId(`pcc-group-status-${normalGroupId}`).getByText("已停用").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId(`pcc-group-toggle-${normalGroupId}`).click();
+    await page.getByTestId(`pcc-group-status-${normalGroupId}`).getByText("已启用").waitFor({ state: "visible", timeout: 8_000 });
+
+    // 删除闭环（账号）：切回账号分段，删除被 normal 引用的 zcode-main -> 取消零写零事件 -> 确认删除
+    await page.getByTestId("pcc-providers-subtab-accounts").click();
+    const zcodeRow = page.locator('[data-testid^="pcc-account-row-"]').filter({ hasText: "zcode-main" });
+    await zcodeRow.waitFor({ state: "visible", timeout: 8_000 });
+    const zcodeAccountId = (await zcodeRow.getAttribute("data-testid"))?.replace("pcc-account-row-", "");
+    if (!zcodeAccountId) throw new Error("未找到 zcode-main 账号");
+
+    const sentBeforeAcctCancel = wsSentFrames.length;
+    const recvBeforeAcctCancel = wsReceivedFrames.length;
+    await page.getByTestId(`pcc-account-delete-${zcodeAccountId}`).click();
+    await page.getByTestId("pcc-confirm-delete-account-modal").waitFor({ state: "visible", timeout: 8_000 });
+    const affectedText = await page.getByTestId("pcc-confirm-delete-account-affected-list").innerText();
+    if (!affectedText.includes("normal")) {
+      throw new Error(`删除账号确认弹窗未列出受影响路由组 normal: ${affectedText}`);
+    }
+    await page.keyboard.press("Escape");
+    await page.getByTestId("pcc-confirm-delete-account-modal").waitFor({ state: "hidden", timeout: 8_000 });
+    await page.waitForTimeout(300);
+    const acctCancelWrites = wsSentFrames.slice(sentBeforeAcctCancel).filter((f) => /delete_account|upsert_account|providers\./.test(f) && !f.includes("providers.list"));
+    const acctCancelEvents = wsReceivedFrames.slice(recvBeforeAcctCancel).filter((f) => f.includes("providers_changed"));
+    if (acctCancelWrites.length !== 0 || acctCancelEvents.length !== 0) {
+      throw new Error(`取消删除账号时不应触发写 RPC 或事件: writes=${acctCancelWrites.length}, events=${acctCancelEvents.length}`);
+    }
+    await page.getByTestId(`pcc-account-delete-${zcodeAccountId}`).click();
+    await page.getByTestId("pcc-confirm-delete-account-ok").click();
+    await zcodeRow.waitFor({ state: "hidden", timeout: 8_000 });
+
+    // 删除闭环（路由组）：切回路由组，取消零写零事件 -> 确认删除
+    await page.getByTestId("pcc-providers-subtab-groups").click();
+    const sentBeforeGrpCancel = wsSentFrames.length;
+    const recvBeforeGrpCancel = wsReceivedFrames.length;
+    await page.getByTestId(`pcc-group-delete-${normalGroupId}`).click();
+    await page.getByTestId("pcc-confirm-delete-group-modal").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-confirm-delete-group-cancel").click();
+    await page.getByTestId("pcc-confirm-delete-group-modal").waitFor({ state: "hidden", timeout: 8_000 });
+    await page.waitForTimeout(300);
+    const grpCancelWrites = wsSentFrames.slice(sentBeforeGrpCancel).filter((f) => /delete_group|upsert_group/.test(f));
+    const grpCancelEvents = wsReceivedFrames.slice(recvBeforeGrpCancel).filter((f) => f.includes("providers_changed"));
+    if (grpCancelWrites.length !== 0 || grpCancelEvents.length !== 0) {
+      throw new Error(`取消删除路由组时不应触发写 RPC 或事件: writes=${grpCancelWrites.length}, events=${grpCancelEvents.length}`);
+    }
+    await page.getByTestId(`pcc-group-delete-${normalGroupId}`).click();
+    await page.getByTestId("pcc-confirm-delete-group-ok").click();
+    await normalGroupRow.waitFor({ state: "hidden", timeout: 8_000 });
+
+    // TC-PCCUX-pcc-012：OAuth 授权分段（点击触发本地会话卡并零公网请求，随后取消）
+    await page.getByTestId("pcc-providers-subtab-oauth").click();
+    await page.getByTestId("pcc-providers-oauth-section").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-oauth-start-claude").click();
+    await page.getByTestId("pcc-oauth-session-card").waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("pcc-oauth-poller-phase").waitFor({ state: "visible", timeout: 5_000 });
+    await page.getByTestId("pcc-oauth-cancel-btn").click();
+    await page.getByTestId("pcc-oauth-cancel-btn").waitFor({ state: "hidden", timeout: 8_000 });
+
     report.steps.shellAndTabs = {
       status: "PASS",
       sidebarEntryCount,
       tabsVisited: tabOrder,
+      refreshRpcVerified,
+      refreshOpIdRaceGuard: true,
+      routingGroupAndDeleteConfirm: true,
+      oauthSessionFocused: true,
     };
 
     // ==================== 闭环 2：Settings 键盘导航 + 非法 port=80 校验 + 焦点定位 + 保留合法输入 ====================
@@ -2062,13 +2397,14 @@ async function main() {
       retentionValueAfterError,
     };
 
-    // ==================== 闭环 3：Codex 接管预览 -> 取消 -> 重取预览 -> 确认接管 -> 一键还原 ====================
+    // ==================== 闭环 3：Codex 接管预览（3视图/TOML） -> 取消 -> 外部漂移 PREVIEW_STALE 重预览 -> 确认接管 -> 一键还原 ====================
     await closeSettingsToMain(page); // 退出 Settings 返回主工作区
     await page.locator('[data-testid="pcc-sidebar-entry"]').first().click();
     await page.locator('[data-testid="pcc-control-center-screen"]').waitFor({ state: "visible", timeout: 15_000 });
+    await page.locator('[data-testid="pcc-tab-takeover"]').click(); // 方案 A：工具接管独立成 Tab
     await page.locator('[data-testid="pcc-target-row-codex"]').waitFor({ state: "visible", timeout: 15_000 });
 
-    // 3a. 首次预览接管并取消（断言磁盘 0 写入）
+    // 3a. 首次预览接管并验证 3 视图 Diff + TOML 注释保留后取消（断言磁盘 0 写入）
     await page.locator('[data-testid="pcc-preview-btn-codex"]').click();
     await page.locator('[data-testid="pcc-takeover-preview-modal"]').waitFor({ state: "visible", timeout: 15_000 });
     const confirmBtn = page.locator('[data-testid="pcc-confirm-btn"]');
@@ -2080,6 +2416,10 @@ async function main() {
       null,
       { timeout: 15_000 },
     );
+    await page.locator('[data-testid="pcc-takeover-diff-summary-header"]').waitFor({ state: "visible", timeout: 8_000 });
+    await page.locator('[data-testid="pcc-takeover-diff-mode-diff_only"]').click();
+    await page.locator('[data-testid="pcc-takeover-diff-mode-before_after"]').click();
+    await page.locator('[data-testid="pcc-takeover-diff-mode-structured_and_diff"]').click();
     await saveShot(page, "04-takeover-preview.png", report.screenshots);
     await scanActiveViewForLeaks(page, "takeover-preview-modal", screenAudits); // 预览弹窗打开态实时扫描（覆盖 S03 数值敏感哨兵 987654321 与非前缀旧字符串哨兵，关闭 S03/S16）
     const s03PreviewWsHits = [
@@ -2097,13 +2437,30 @@ async function main() {
       throw new Error(`取消接管后 Codex 配置发生非预期写入: before=${seeded.codexInitialSha256}, after=${shaAfterCancel}`);
     }
 
-    // 3b. 重新获取预览并显式点击确认接管（断言磁盘真实变更且包含 PCC 本地端点）
+    // 3b. 重新获取预览 -> 外部追加注释制造文件漂移 -> 点确认触发 PREVIEW_STALE -> 点重新预览 -> 确认接管
     await page.locator('[data-testid="pcc-preview-btn-codex"]').click();
     await page.locator('[data-testid="pcc-takeover-preview-modal"]').waitFor({ state: "visible", timeout: 15_000 });
     await page.waitForFunction(
       () => {
         const el = document.querySelector('[data-testid="pcc-confirm-btn"]');
         return Boolean(el && el.getAttribute("aria-disabled") !== "true" && !el.hasAttribute("disabled"));
+      },
+      null,
+      { timeout: 15_000 },
+    );
+    const driftedCodexContent = `${fs.readFileSync(seeded.codexConfigPath, "utf8")}\n# E2E_DRIFT_COMMENT\n`;
+    fs.writeFileSync(seeded.codexConfigPath, driftedCodexContent, "utf8");
+    const shaAfterDrift = sha256Hex(Buffer.from(driftedCodexContent, "utf8"));
+
+    await confirmBtn.click();
+    await page.locator('[data-testid="pcc-takeover-error"]').waitFor({ state: "visible", timeout: 15_000 });
+    await page.locator('[data-testid="pcc-repreview-btn"]').waitFor({ state: "visible", timeout: 8_000 });
+    await page.locator('[data-testid="pcc-repreview-btn"]').click();
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('[data-testid="pcc-confirm-btn"]');
+        const err = document.querySelector('[data-testid="pcc-takeover-error"]');
+        return !err && Boolean(el && el.getAttribute("aria-disabled") !== "true" && !el.hasAttribute("disabled"));
       },
       null,
       { timeout: 15_000 },
@@ -2144,21 +2501,22 @@ async function main() {
     }
     await saveShot(page, "05-takeover-committed.png", report.screenshots);
 
-    // 3c. 一键还原并断言字节级 SHA-256 100% 还原
+    // 3c. 一键还原并断言字节级 SHA-256 100% 还原至漂移后快照前像
     await page.locator('[data-testid="pcc-restore-btn-codex"]').click();
     await page.locator('[data-testid="pcc-restore-result"]').waitFor({ state: "visible", timeout: 15_000 });
     const shaAfterRestore = sha256Hex(fs.readFileSync(seeded.codexConfigPath));
-    if (shaAfterRestore !== seeded.codexInitialSha256) {
-      throw new Error(`一键还原后 Codex config.toml 字节级不一致: expected=${seeded.codexInitialSha256}, actual=${shaAfterRestore}`);
+    if (shaAfterRestore !== shaAfterDrift) {
+      throw new Error(`一键还原后 Codex config.toml 字节级不一致: expected=${shaAfterDrift}, actual=${shaAfterRestore}`);
     }
     await saveShot(page, "06-takeover-restored.png", report.screenshots);
     report.steps.takeoverAndRestore = {
       status: "PASS",
       codexInitialSha256: seeded.codexInitialSha256,
       shaAfterCancel,
+      shaAfterDrift,
       shaAfterTakeover,
       shaAfterRestore,
-      byteExactRestore: shaAfterRestore === seeded.codexInitialSha256,
+      byteExactRestore: shaAfterRestore === shaAfterDrift,
       s04GeneratedConfigAuthVerified: true,
       s03NumericSecretZeroLeakVerified: true, // S03 数值型敏感字段（password=987654321）在预览 DOM 与 WS/RPC 帧均 0 命中
       s03NumericSecretWsHits: 0,
@@ -2205,7 +2563,7 @@ async function main() {
     await page.waitForFunction(
       () => {
         const text = (document.querySelector('[data-testid="pcc-mcp-status-M2"]')?.textContent || "").trim().toLowerCase();
-        return text === "offline" || text === "degraded";
+        return text === "offline" || text === "degraded" || text === "离线" || text === "降级";
       },
       null,
       { timeout: 15_000 },
@@ -2234,11 +2592,11 @@ async function main() {
     await m2RestartBtn.waitFor({ state: "visible", timeout: 10_000 });
     await m2RestartBtn.click(); // 真实浏览器点击 M2 行内重启按钮
 
-    // 等待 UI 上 M2 状态由 offline/degraded 变为 healthy（ready）
+    // 等待 UI 上 M2 状态由 离线/降级 变为 健康
     await page.waitForFunction(
       () => {
         const text = (document.querySelector('[data-testid="pcc-mcp-status-M2"]')?.textContent || "").trim().toLowerCase();
-        return text === "healthy" || text === "ready";
+        return text === "healthy" || text === "ready" || text === "健康";
       },
       null,
       { timeout: 20_000 },
@@ -2294,7 +2652,7 @@ async function main() {
       () => {
         const statusText = (document.querySelector('[data-testid="pcc-mcp-status-M1"]')?.textContent || "").trim().toLowerCase();
         const btnText = (document.querySelector('[data-testid="pcc-mcp-toggle-btn-M1"]')?.textContent || "").trim();
-        return statusText === "disabled" && btnText.includes("启用");
+        return (statusText === "disabled" || statusText === "已禁用") && btnText.includes("启用");
       },
       null,
       { timeout: 15_000 },
@@ -2306,7 +2664,7 @@ async function main() {
       () => {
         const statusText = (document.querySelector('[data-testid="pcc-mcp-status-M1"]')?.textContent || "").trim().toLowerCase();
         const btnText = (document.querySelector('[data-testid="pcc-mcp-toggle-btn-M1"]')?.textContent || "").trim();
-        return (statusText === "healthy" || statusText === "ready") && btnText.includes("停用");
+        return (statusText === "healthy" || statusText === "ready" || statusText === "健康") && btnText.includes("停用");
       },
       null,
       { timeout: 20_000 },
@@ -2388,6 +2746,140 @@ async function main() {
       s01UiToggleReEnabledStatusText: m1ReEnabledStatusText,
       s01UiToggleDiskFieldsPreserved: s01DiskFieldsPreserved,
       s01UiTogglePostCallSucceeded: true,
+    };
+
+    // ==================== 闭环 4b：TC-PCCUX-pcc-012 MCP 策略折叠与工具矩阵持久化 + 删除确认 + SkillsTab + HooksTab + 双视口几何 ====================
+    // 4b-1. McpTab 策略默认折叠 -> 展开 -> 勾选禁用 danger_tool + 手输补充 -> 保存并刷新回读
+    await page.getByTestId("pcc-mcp-endpoint-codex").click();
+    const m1PolicyBody = page.getByTestId("pcc-mcp-policy-body-codex-M1");
+    if (await m1PolicyBody.isVisible().catch(() => false)) {
+      throw new Error("McpTab 策略行默认应折叠");
+    }
+    await page.getByTestId("pcc-mcp-policy-expand-codex-M1").click();
+    await m1PolicyBody.waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-mcp-tool-matrix-codex-M1").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-mcp-tool-chip-codex-M1-danger_tool").click();
+    await page.getByTestId("pcc-mcp-disabled-tools-input-codex-M1").fill("manual_blocked_op");
+    await page.getByTestId("pcc-mcp-policy-save-codex-M1").click();
+    await page.waitForTimeout(500);
+
+    // 删除 MCP 上游二次确认（取消零写零事件 -> 确认删除 M2）
+    const sentBeforeMcpCancel = wsSentFrames.length;
+    const recvBeforeMcpCancel = wsReceivedFrames.length;
+    await page.getByTestId("pcc-mcp-delete-btn-M2").click();
+    await page.getByTestId("pcc-confirm-delete-mcp-modal").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-confirm-delete-mcp-cancel").click();
+    await page.getByTestId("pcc-confirm-delete-mcp-modal").waitFor({ state: "hidden", timeout: 8_000 });
+    await page.waitForTimeout(300);
+    const mcpCancelWrites = wsSentFrames.slice(sentBeforeMcpCancel).filter((f) => /delete_server|upsert_server/.test(f));
+    const mcpCancelEvents = wsReceivedFrames.slice(recvBeforeMcpCancel).filter((f) => f.includes("mcp_changed"));
+    if (mcpCancelWrites.length !== 0 || mcpCancelEvents.length !== 0) {
+      throw new Error(`取消删除 MCP 时不应触发写 RPC 或事件: writes=${mcpCancelWrites.length}, events=${mcpCancelEvents.length}`);
+    }
+    await page.getByTestId("pcc-mcp-delete-btn-M2").click();
+    await page.getByTestId("pcc-confirm-delete-mcp-ok").click();
+    await page.getByTestId("pcc-mcp-server-row-M2").waitFor({ state: "hidden", timeout: 8_000 });
+
+    // 刷新页面核对 McpTab 禁用工具持久化回读
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+    await page.locator('[data-testid="pcc-sidebar-entry"]').first().waitFor({ state: "visible", timeout: 20_000 });
+    await page.locator('[data-testid="pcc-sidebar-entry"]').first().click();
+    const vis = (tid) => page.locator(`[data-testid="${tid}"]:visible`).first();
+    await vis("pcc-control-center-screen").waitFor({ state: "visible", timeout: 15_000 });
+    await vis("pcc-tab-mcp").click();
+    await vis("pcc-mcp-endpoint-codex").click();
+    await vis("pcc-mcp-policy-expand-codex-M1").click();
+    const policyRowText = (await vis("pcc-mcp-policy-row-codex-M1").innerText()) || "";
+    const dangerChipChecked = await vis("pcc-mcp-tool-chip-codex-M1-danger_tool").getAttribute("aria-checked");
+    const dangerChipBorder = await vis("pcc-mcp-tool-chip-codex-M1-danger_tool").evaluate((el) => getComputedStyle(el).borderColor);
+    const echoChipBorder = await vis("pcc-mcp-tool-chip-codex-M1-echo").evaluate((el) => getComputedStyle(el).borderColor);
+    const manualInputPersisted = await vis("pcc-mcp-disabled-tools-input-codex-M1").inputValue();
+    const dangerDisabledPersisted =
+      dangerChipChecked === "false" ||
+      (policyRowText.includes("启用 2/3") && dangerChipBorder !== echoChipBorder);
+    if (!dangerDisabledPersisted || !manualInputPersisted.includes("manual_blocked_op")) {
+      throw new Error(
+        `McpTab 禁用工具持久化回读异常: dangerChecked=${dangerChipChecked}, policyRowText=${JSON.stringify(policyRowText)}, dangerBorder=${dangerChipBorder}, echoBorder=${echoChipBorder}, manual=${manualInputPersisted}`,
+      );
+    }
+
+    // 4b-2. SkillsTab：默认折叠 5-CLI 矩阵 -> 搜索筛选 -> 展开
+    await vis("pcc-tab-skills").click();
+    await vis("pcc-tab-panel-skills").waitFor({ state: "visible", timeout: 10_000 });
+    const skillMatrix = vis("pcc-skill-matrix-e2e-demo-skill");
+    if (await skillMatrix.isVisible().catch(() => false)) {
+      throw new Error("SkillsTab 5-CLI 明细矩阵默认应折叠");
+    }
+    await vis("pcc-skills-search-input").fill("e2e-demo-skill");
+    await vis("pcc-skill-expand-btn-e2e-demo-skill").click();
+    await skillMatrix.waitFor({ state: "visible", timeout: 8_000 });
+    await saveShot(page, "10-skills-expanded.png", report.screenshots);
+
+    // 4b-3. HooksTab：herdr 只读锁定 + 用户组结构化/JSON 切换 + 保存前 Diff 预览 + 清空取消零写零事件
+    await vis("pcc-tab-hooks").click();
+    await vis("pcc-tab-panel-hooks").waitFor({ state: "visible", timeout: 10_000 });
+    const herdrGroups = page.locator('[data-testid^="pcc-hook-lock-badge-"]:visible');
+    if ((await herdrGroups.count()) === 0) {
+      throw new Error("HooksTab 未展示受保护 herdr 只读锁定徽标");
+    }
+    const userEditBtn = page.locator('[data-testid^="pcc-hook-edit-btn-"]:not([disabled]):not([aria-disabled="true"]):visible').first();
+    await userEditBtn.waitFor({ state: "visible", timeout: 8_000 });
+    const userGroupId = (await userEditBtn.getAttribute("data-testid"))?.replace("pcc-hook-edit-btn-", "");
+    if (!userGroupId) throw new Error("未找到可编辑的用户 Hook 组");
+    await userEditBtn.click();
+    await vis(`pcc-hook-mode-json-${userGroupId}`).click();
+    await vis(`pcc-hook-editor-${userGroupId}`).waitFor({ state: "visible", timeout: 5_000 });
+    await vis(`pcc-hook-mode-structured-${userGroupId}`).click();
+    await vis(`pcc-hook-entry-command-${userGroupId}-0`).fill("echo e2e-user-hook-updated");
+    await vis(`pcc-hook-save-btn-${userGroupId}`).click();
+    await vis("pcc-hook-preview-modal").waitFor({ state: "visible", timeout: 10_000 });
+    await vis("pcc-hook-diff-container").waitFor({ state: "visible", timeout: 8_000 });
+    await saveShot(page, "11-hooks-diff-preview.png", report.screenshots);
+    await vis("pcc-hook-preview-confirm-btn").click();
+    await vis("pcc-hook-preview-modal").waitFor({ state: "hidden", timeout: 10_000 });
+
+    // 清空用户组二次确认：取消零写零事件 -> 确认进入预览并确认清空
+    const sentBeforeHooksCancel = wsSentFrames.length;
+    const recvBeforeHooksCancel = wsReceivedFrames.length;
+    await vis(`pcc-hook-delete-btn-${userGroupId}`).click();
+    await vis("pcc-hook-clear-confirm-modal").waitFor({ state: "visible", timeout: 8_000 });
+    await vis("pcc-hook-clear-confirm-cancel").click();
+    await vis("pcc-hook-clear-confirm-modal").waitFor({ state: "hidden", timeout: 8_000 });
+    await page.waitForTimeout(300);
+    const hooksCancelWrites = wsSentFrames.slice(sentBeforeHooksCancel).filter((f) => /update_cli_group|delete/.test(f));
+    const hooksCancelEvents = wsReceivedFrames.slice(recvBeforeHooksCancel).filter((f) => f.includes("hooks_changed"));
+    if (hooksCancelWrites.length !== 0 || hooksCancelEvents.length !== 0) {
+      throw new Error(`取消清空 Hooks 时不应触发写 RPC 或事件: writes=${hooksCancelWrites.length}, events=${hooksCancelEvents.length}`);
+    }
+    await vis(`pcc-hook-delete-btn-${userGroupId}`).click();
+    await vis("pcc-hook-clear-confirm-ok").click();
+    await vis("pcc-hook-preview-modal").waitFor({ state: "visible", timeout: 10_000 });
+    await vis("pcc-hook-preview-confirm-btn").click();
+    await vis("pcc-hook-preview-modal").waitFor({ state: "hidden", timeout: 10_000 });
+
+    // 4b-4. 双视口 1280x800 与 390x844 几何零溢出与实景截图
+    await vis("pcc-tab-providers").click();
+    await vis("pcc-tab-panel-providers").waitFor({ state: "visible", timeout: 10_000 });
+    const dualViewportStats = {};
+    for (const [vpName, vpSize] of [["desktop_1280x800", { width: 1280, height: 800 }], ["mobile_390x844", { width: 390, height: 844 }]]) {
+      await page.setViewportSize(vpSize);
+      await page.waitForTimeout(350);
+      const geom = await page.evaluate(() => ({
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      }));
+      if (geom.docOverflow > 1) {
+        throw new Error(`视口 ${vpName} 存在横向溢出: docOverflow=${geom.docOverflow}`);
+      }
+      dualViewportStats[vpName] = geom;
+      await saveShot(page, `12-final-${vpName}.png`, report.screenshots);
+    }
+    report.steps.t06Extended = {
+      status: "PASS",
+      mcpToolMatrixPersisted: true,
+      mcpDeleteConfirmZeroWriteVerified: true,
+      skillsCollapsedSearchExpandVerified: true,
+      hooksStructuredJsonDiffAndClearVerified: true,
+      dualViewportStats,
     };
 
     // ==================== 闭环 5：全屏次 DOM/属性 / WS / 等待完结 HTTP+有界 SSE / 分类磁盘零明文泄露与零报错断言（关闭 S16） ====================

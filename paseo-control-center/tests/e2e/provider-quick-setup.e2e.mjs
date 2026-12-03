@@ -185,6 +185,10 @@ export async function runProviderQuickSetupE2ESuite({
     await page.getByTestId("pcc-tab-panel-providers").waitFor({ state: "visible", timeout: 15_000 });
     await page.waitForTimeout(300);
 
+    // 打开「+ 新增账号」弹窗后再检查预设选择器（方案 A 表单弹窗化）
+    await page.getByTestId("pcc-providers-add-account-btn").click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "visible", timeout: 8_000 });
+
     // 1. PQS-01 样式收口：去掉标题右侧旧 5 家硬编码提示；有可用变体时默认折叠受限区、仅受限条目时直接展开
     const formCardText = await page.getByTestId("pcc-preset-picker").locator("..").innerText();
     if (formCardText.includes("OpenAI / Anthropic / Gemini / DeepSeek / OpenRouter / 自定义")) {
@@ -280,6 +284,8 @@ export async function runProviderQuickSetupE2ESuite({
 
     // 3. 拉取失败保留草稿 + 手填模型与限制
     const manualKey = testSecrets[1] || `sk-pqs02-e2e-manual-${Date.now()}`;
+    await page.getByTestId("pcc-providers-add-account-btn").click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "visible", timeout: 8_000 });
     await page.getByTestId("pcc-preset-custom-btn").click();
     await page.getByTestId("pcc-account-label-input").fill("e2e-manual-pqs02");
     await page.getByTestId("pcc-account-apikey-input").fill(manualKey);
@@ -318,9 +324,13 @@ export async function runProviderQuickSetupE2ESuite({
       throw new Error(`手填模型重开编辑读回不一致: ${reopenedManual}`);
     }
     await page.getByTestId("pcc-account-form-cancel-btn").click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "hidden", timeout: 8_000 });
     results.failureAndManualFallback = true;
 
     // 4. 异步竞态守卫：连续拉取 & 改 Key 后释放旧回包不得写状态
+    await page.getByTestId("pcc-providers-add-account-btn").click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-preset-custom-btn").click();
     await page.getByTestId("pcc-account-baseurl-input").fill(`${mock.baseUrl}/slow-stale`);
     await page.getByTestId("pcc-account-apikey-input").fill("sk-race-1");
     await page.getByTestId("pcc-discover-models-btn").click();
@@ -355,6 +365,8 @@ export async function runProviderQuickSetupE2ESuite({
       }
     }
     results.staleGuardKeyChange = true;
+    await page.getByTestId("pcc-account-form-cancel-btn").click();
+    await page.getByTestId("pcc-account-modal").waitFor({ state: "hidden", timeout: 8_000 });
 
     // 5. 窄屏 390x844 与宽屏 1440x900 视口零横向溢出与实拍
     const prevViewport = page.viewportSize();
@@ -377,11 +389,16 @@ export async function runProviderQuickSetupE2ESuite({
       await page.waitForTimeout(200);
     }
 
-    // 清理临时新建账号，确保下游流程无额外残留
+    // 清理临时新建账号，确保下游流程无额外残留（方案 A 删除需经 ConfirmModal 确认）
     for (const id of createdIds) {
       const delBtn = page.getByTestId(`pcc-account-delete-${id}`);
       if ((await delBtn.count()) > 0) {
         await delBtn.click();
+        const confirmOk = page.getByTestId("pcc-confirm-delete-account-ok");
+        await confirmOk.waitFor({ state: "visible", timeout: 5_000 }).catch(() => {});
+        if ((await confirmOk.count()) > 0) {
+          await confirmOk.click();
+        }
         await page.getByTestId(`pcc-account-row-${id}`).waitFor({ state: "hidden", timeout: 8_000 }).catch(() => {});
       }
     }

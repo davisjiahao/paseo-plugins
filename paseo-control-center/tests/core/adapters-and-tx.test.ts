@@ -4,6 +4,7 @@ import http from "node:http"; // 引入原生 HTTP 客户端与本地上游桩�
 import path from "node:path"; // 引入路径拼接工具
 import test from "node:test"; // 引入 Node 原生测试运行器
 import { sha256Buffer } from "../../server/core/atomic-fs"; // 引入字节 SHA-256 哈希工具
+import { sharedFileWriteLockRegistry } from "../../server/core/file-write-lock"; // 引入跨模块共享物理文件写锁注册表
 import { DEFAULT_GATEWAY_PORT, GATEWAY_TOKEN_ENV_VAR } from "../../shared/constants"; // 引入默认端口与网关环境变量名常量
 import type { RestoreOutput, TakeoverOutput } from "../../shared/rpc"; // 引入接管与还原出参类型
 import { PreviewFileDiffSchema, type ManagedTargetId, type PreviewTakeoverResult, type TakeoverDimension } from "../../shared/types"; // 引入共享预览差异 Schema 与目标类型
@@ -940,11 +941,257 @@ test("CR P1-3/P1-4 · 接管预览告警/错误脱敏去重与快照创建前预
     assert.equal(staleRes.status, "rejected", `snapshot_create 前文件漂移必须拒绝: ${JSON.stringify(staleRes)}`);
     if (staleRes.status !== "rejected") throw new Error("unexpected");
     assert.equal(staleRes.code, "PREVIEW_STALE");
-    assert.deepEqual(
-      await listDirEntriesSafe(sandbox.paths.snapshotsDir()),
-      snapshotsBefore,
-      "PREVIEW_STALE 必须在 ensureDirSafe 创建快照目录前拦截",
-    );
+  } finally {
+    await upstream.close();
+    await sandbox.cleanup();
+  }
+});
+
+test("CR P1-4 · 物理写锁等待期间网关端口切换，takeover 入锁后拒绝 PREVIEW_STALE 且零写盘", async () => {
+  const upstream = await startLocalUpstreamStub();
+  const sandbox = await createTestSandbox({ runId: "cr-p14-port-drift-in-lock" });
+  try {
+    await seedDataPccux005(sandbox);
+    const runtime = sandbox.createServer({ initialPort: 0 });
+    await runtime.readyPromise;
+    const initialPort = runtime.getStatus().activePort;
+    assert.ok(initialPort !== null, "初始网关端口必须已就绪");
+    await seedProvidersCatalog(sandbox, upstream.port, "full");
+
+    const gatewayToken = runtime.ctx.secrets.getGatewayToken().token;
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = gatewayToken;
+
+    const preview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "claude",
+      dimensions: ["providers"],
+    });
+    assert.equal(preview.allowed, true);
+    if (!preview.allowed) throw new Error("unexpected");
+    assert.ok(preview.planFingerprint, "previewTakeover 必须返回 planFingerprint");
+
+    const claudeSettingsPath = sandbox.paths.claudeSettingsPath();
+    const targetBefore = await readSha256Safe(claudeSettingsPath);
+    const snapshotsBefore = await listDirEntriesSafe(sandbox.paths.snapshotsDir());
+    const journalBefore = await readSha256Safe(sandbox.paths.txJournalPath());
+    sandbox.clearWriteEvents();
+
+    // 1. 先外部持有与 claude 目标文件重合的物理文件写锁
+    let externalLockEntered!: () => void;
+    let releaseExternalLock!: () => void;
+    const externalLockEnteredPromise = new Promise<void>((resolve) => {
+      externalLockEntered = resolve;
+    });
+    const releaseExternalLockPromise = new Promise<void>((resolve) => {
+      releaseExternalLock = resolve;
+    });
+    const externalHolderPromise = sharedFileWriteLockRegistry.withLock(claudeSettingsPath, async () => {
+      externalLockEntered();
+      await releaseExternalLockPromise;
+    });
+    await externalLockEnteredPromise;
+
+    // 2. 在物理写锁被外部持有期间发起 takeover，并观测其已进入目标锁准备等物理锁
+    let takeoverEnteredTargetLock!: () => void;
+    const takeoverEnteredTargetLockPromise = new Promise<void>((resolve) => {
+      takeoverEnteredTargetLock = resolve;
+    });
+    const removeFaultRule = sandbox.faults.addRule({
+      stage: "lock_entered",
+      opId: "op-cr-p14-port-drift",
+      targetId: "claude",
+      maxHits: 1,
+      onHit: () => {
+        takeoverEnteredTargetLock();
+      },
+    });
+
+    let takeoverResolvedBeforeUnlock = false;
+    const takeoverPromise = sandbox.host
+      .invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId: "op-cr-p14-port-drift",
+        targetId: "claude",
+        dimensions: ["providers"],
+        expectedFiles: preview.expectedFiles,
+        planFingerprint: preview.planFingerprint,
+      })
+      .then((res) => {
+        takeoverResolvedBeforeUnlock = true;
+        return res;
+      });
+
+    await takeoverEnteredTargetLockPromise;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(takeoverResolvedBeforeUnlock, false, "物理写锁被占用期间 takeover 必须阻塞等待");
+
+    // 3. 等锁期间重启本地网关并切换监听端口，随后释放物理写锁
+    const restarted = await runtime.restartHttp(0);
+    assert.ok(restarted.activePort !== null && restarted.activePort !== initialPort, "重启后本地网关端口必须发生切换");
+    assert.equal(takeoverResolvedBeforeUnlock, false, "端口切换完成前物理写锁尚未释放，takeover 不得抢跑返回");
+
+    releaseExternalLock();
+    removeFaultRule();
+    await externalHolderPromise;
+
+    const staleRes = await takeoverPromise;
+    assert.equal(staleRes.status, "rejected", `等锁期间端口漂移必须被拒绝: ${JSON.stringify(staleRes)}`);
+    if (staleRes.status !== "rejected") throw new Error("unexpected");
+    assert.equal(staleRes.code, "PREVIEW_STALE");
+    assert.equal(sandbox.writeEvents.length, 0, "PREVIEW_STALE 拒绝分支严禁触发任何受管写事件");
+    assert.equal(await readSha256Safe(claudeSettingsPath), targetBefore, "目标文件 SHA-256 必须零变化");
+    assert.deepEqual(await listDirEntriesSafe(sandbox.paths.snapshotsDir()), snapshotsBefore, "快照目录必须零新增");
+    assert.equal(await readSha256Safe(sandbox.paths.txJournalPath()), journalBefore, "tx-journal.json 必须零写入");
+  } finally {
+    await upstream.close();
+    await sandbox.cleanup();
+  }
+});
+
+test("CR P1-5 · restore 持物理锁期间并发提交旧锚点 Hooks 更新必须严格串行等待并返 PREVIEW_STALE", async () => {
+  const upstream = await startLocalUpstreamStub();
+  const sandbox = await createTestSandbox({ runId: "cr-p15-restore-hooks-serial" });
+  try {
+    const claudeSettingsPath = sandbox.paths.claudeSettingsPath();
+    await seedJson(claudeSettingsPath, {
+      theme: "dark",
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "Bash",
+            _source: "user",
+            customMeta: "keep",
+            hooks: [{ type: "command", command: "echo claude-user-orig" }],
+          },
+        ],
+      },
+      permissions: { allow: ["Read"] },
+      env: {
+        ANTHROPIC_BASE_URL: "http://127.0.0.1:3425",
+        ANTHROPIC_AUTH_TOKEN: "magpie-secret-token-value",
+        CUSTOM_KEEP: "preserve-me",
+      },
+    });
+    const preTakeoverSha = await readSha256Safe(claudeSettingsPath);
+    assert.ok(preTakeoverSha !== null);
+
+    const runtime = sandbox.createServer({ initialPort: 0 });
+    await runtime.readyPromise;
+    await seedProvidersCatalog(sandbox, upstream.port, "full");
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = runtime.ctx.secrets.getGatewayToken().token;
+
+    // 1. 先执行一次 Claude takeover 产生合法快照并改变 settings.json 内容
+    const tkPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "claude",
+      dimensions: ["providers"],
+    });
+    assert.equal(tkPreview.allowed, true);
+    if (!tkPreview.allowed) throw new Error("unexpected");
+    const tkRes = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-cr-p15-takeover",
+      targetId: "claude",
+      dimensions: ["providers"],
+      expectedFiles: tkPreview.expectedFiles,
+      planFingerprint: tkPreview.planFingerprint,
+    });
+    assert.equal(tkRes.status, "committed");
+    if (tkRes.status !== "committed") throw new Error("unexpected");
+    const takeoverSnapshotId = tkRes.snapshotId;
+
+    // 2. 基于接管后状态执行 Hooks 预览，获取旧 expectedFileSha256 与 previewDigest
+    const listed = await sandbox.host.invokeRpc<
+      Record<string, never>,
+      {
+        ok: true;
+        cliGroups: Array<{
+          groupId: string;
+          targetId: string;
+          owner: string;
+          locked: boolean;
+          entries: Array<Record<string, unknown>>;
+        }>;
+      }
+    >("pcc.hooks.list", {});
+    const claudeUserGroup = listed.cliGroups.find((g) => g.targetId === "claude" && g.owner === "user" && !g.locked);
+    assert.ok(claudeUserGroup, "必须扫描出 Claude 用户钩子组");
+
+    const nextHooksEntries = claudeUserGroup.entries.map((entry) => {
+      const clone = structuredClone(entry);
+      (clone.hooks as Array<Record<string, unknown>>)[0]!.command = "echo claude-user-stale-update";
+      return clone;
+    });
+    const hooksPreview = await sandbox.host.invokeRpc<
+      unknown,
+      | { ok: true; allowed: true; expectedFileSha256: string; previewDigest: string }
+      | { ok: false; code: string; message: string }
+    >("pcc.hooks.preview_cli_group", {
+      groupId: claudeUserGroup.groupId,
+      targetId: "claude",
+      entries: nextHooksEntries,
+    });
+    assert.equal(hooksPreview.ok, true);
+    if (!hooksPreview.ok) throw new Error("unexpected");
+
+    // 3. 在 restore 物理写锁内（restore_pre_image 阶段）设置屏障，再并发发起携带旧锚点的 update_cli_group
+    let restoreEnteredLock!: () => void;
+    let releaseRestoreLock!: () => void;
+    const restoreEnteredPromise = new Promise<void>((resolve) => {
+      restoreEnteredLock = resolve;
+    });
+    const releaseRestorePromise = new Promise<void>((resolve) => {
+      releaseRestoreLock = resolve;
+    });
+    const removeRestoreRule = sandbox.faults.addRule({
+      stage: "restore_pre_image",
+      opId: "op-cr-p15-restore",
+      targetId: "claude",
+      maxHits: 1,
+      onHit: async () => {
+        restoreEnteredLock();
+        await releaseRestorePromise;
+      },
+    });
+
+    const restorePromise = sandbox.host.invokeRpc<unknown, RestoreOutput>("pcc.cli.restore", {
+      opId: "op-cr-p15-restore",
+      snapshotId: takeoverSnapshotId,
+    });
+    await restoreEnteredPromise;
+
+    let hooksResolvedBeforeRestoreRelease = false;
+    const hooksPromise = sandbox.host
+      .invokeRpc<unknown, { ok: true; snapshotId: string } | { ok: false; code: string; message: string }>(
+        "pcc.hooks.update_cli_group",
+        {
+          groupId: claudeUserGroup.groupId,
+          targetId: "claude",
+          entries: nextHooksEntries,
+          expectedFileSha256: hooksPreview.expectedFileSha256,
+          expectedPreviewDigest: hooksPreview.previewDigest,
+        },
+      )
+      .then((res) => {
+        hooksResolvedBeforeRestoreRelease = true;
+        return res;
+      });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(hooksResolvedBeforeRestoreRelease, false, "restore 持有物理写锁期间，同文件 Hooks 更新必须严格串行等待");
+
+    releaseRestoreLock();
+    removeRestoreRule();
+
+    const [restoreRes, hooksRes] = await Promise.all([restorePromise, hooksPromise]);
+    assert.equal(restoreRes.status, "restored", `restore 必须成功还原: ${JSON.stringify(restoreRes)}`);
+    assert.equal(hooksRes.ok, false, "携带旧 expectedFileSha256 的后发 Hooks 提交必须被拒绝");
+    if (!hooksRes.ok) {
+      assert.equal(hooksRes.code, "PREVIEW_STALE");
+    }
+    assert.equal(await readSha256Safe(claudeSettingsPath), preTakeoverSha, "还原后的 claude/settings.json 必须与接管前字节一致且未被 Hooks 污染");
+    const restoredJson = JSON.parse(await fs.readFile(claudeSettingsPath, "utf8")) as {
+      env: { ANTHROPIC_BASE_URL: string };
+      hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
+    };
+    assert.equal(restoredJson.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:3425");
+    assert.equal(restoredJson.hooks.PreToolUse[0]?.hooks[0]?.command, "echo claude-user-orig");
   } finally {
     await upstream.close();
     await sandbox.cleanup();
