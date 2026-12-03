@@ -1,0 +1,29 @@
+paseo-multi-repo/client/sidebar/CreateSessionModal.tsx
+  s_4e3a32ea8dbd8b::t_f6cba7c8eb4854 50,54-55,57-58,60,90-95,147,151-153,157-171,173-177
+paseo-multi-repo/client/wizard/UpgradeToMultiRepoModal.tsx
+  s_4e3a32ea8dbd8b::t_94b31bee39e18a 349-355,357
+paseo-multi-repo/client/wizard/upgrade-to-multi-repo-model.ts
+  s_4e3a32ea8dbd8b::t_e4af16e6464301 943,945-946,956-986,1005,1007,1018-1041
+paseo-multi-repo/index.client.tsx
+  s_4e3a32ea8dbd8b::t_f430aeb680ee15 15,22,25,27,40,43,45,78-85
+paseo-multi-repo/tests/e2e/mob001-native.md
+  s_4e3a32ea8dbd8b::t_59e0687d672cbd 1-60
+paseo-multi-repo/tests/fixtures/mob001/data.mjs
+  s_4e3a32ea8dbd8b::t_75b469f9fc25e3 1-315
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612021111.44",
+  "base_commit_sha": "403c9c86af8399e957ce0564f244e5022708f1e6",
+  "prompts": {},
+  "sessions": {
+    "s_4e3a32ea8dbd8b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a4250774-f968-4e50-bf09-ce46e7e8f40d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
