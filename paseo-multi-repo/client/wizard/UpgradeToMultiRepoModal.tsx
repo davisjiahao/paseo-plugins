@@ -346,9 +346,15 @@ export function UpgradeToMultiRepoModal({ // 导出存量单仓升级弹窗组�
     (workspaceId: string, newAgentId?: string) => {
       void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY }); // 刷新侧栏多仓工作区列表
       onOpenChange(false); // 关闭升级弹窗
-      onEnterNewWorkspace({ workspaceId, hostId, newAgentId }); // 导航进入新工作区或目标 Lead 会话
+      // 改动原因：MOB001-T02 独立隔离升级全成功/直进/重试成功三路径的导航抛错；业务背景：新多仓已落盘，跳转异常时保持关窗并刷新列表，禁止退回弹窗重提升级；影响范围：UpgradeToMultiRepoModal handleEnterWorkspace
+      try {
+        onEnterNewWorkspace({ workspaceId, hostId, newAgentId }); // 导航进入新工作区或目标 Lead 会话
+      } catch (err) { // 捕获外部未隔离的导航同步异常
+        const message = err instanceof Error ? err.message : String(err); // 提取可读错误信息
+        toast.show(`新多仓已创建，但自动进入失败：${message}`, { variant: "error" }); // 提示用户从侧栏已刷新列表进入
+      } // 结束导航异常隔离
     },
-    [hostId, onEnterNewWorkspace, onOpenChange, queryClient], // 依赖导航与缓存失效能力
+    [hostId, onEnterNewWorkspace, onOpenChange, queryClient, toast], // 依赖导航、缓存失效与提示能力
   ); // 结束 handleEnterWorkspace
 
   const handleConfirmUpgrade = useCallback(async () => { // 提交单仓升级（透传 expectedHeadSha 并在部分成功时保留新多仓，附 P1-07 过期提交代次守卫）

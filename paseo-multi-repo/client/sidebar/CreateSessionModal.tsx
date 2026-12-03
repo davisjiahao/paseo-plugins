@@ -47,13 +47,17 @@ export function CreateSessionModal({
   const [loadingModelsFor, setLoadingModelsFor] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [committed, setCommitted] = useState(false); // 改动原因：MOB001-T02 新增已提交状态锁死创建按钮 UI；业务背景：会话创建落盘后即使后置跳转失败也不允许保留弹窗重提；影响范围：CreateSessionModal canSubmit
 
   // 轻量序号 + 挂载态守卫：拦截关闭/切目标/卸载后的过期异步回写
   const mountedRef = useRef(true);
+  const committedRef = useRef(false); // 改动原因：MOB001-T02 新增同步已提交 Ref 守卫；业务背景：防止提交成功后关闭前同帧连点触发二次创建；影响范围：CreateSessionModal handleConfirm
+  const submittingRef = useRef(false); // 改动原因：Standards P1-1 新增同步提交中 Ref 锁；业务背景：阻止同一渲染快照内双击在 React 重渲染前下发两次创建 RPC；影响范围：CreateSessionModal canSubmit/handleConfirm
   const reqSeqRef = useRef({ load: 0, model: 0, submit: 0 });
-  const latestRef = useRef({ client, candidateAgents, lastSelection });
-  latestRef.current = { client, candidateAgents, lastSelection };
+  const latestRef = useRef({ client, candidateAgents, lastSelection, open, targetKey: "" });
+  latestRef.current = { client, candidateAgents, lastSelection, open, targetKey: !target ? "" : target.kind === "repo" ? `repo:${target.workspace.hostId}:${target.workspace.id}:${target.repo.id}` : `root:${target.workspace.hostId}:${target.workspace.id}` };
   const invalidate = useCallback(() => {
+    submittingRef.current = false; // 作废在途请求代次时同步释放提交中 Ref 锁，允许切目标或重开后重新提交
     reqSeqRef.current.load += 1; reqSeqRef.current.model += 1; reqSeqRef.current.submit += 1;
   }, []);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; invalidate(); }; }, [invalidate]);
@@ -83,7 +87,12 @@ export function CreateSessionModal({
 
   // 打开或切换目标时并发拉取 Providers / Profiles 并解析默认预选
   useEffect(() => {
-    invalidate(); setError(null); setTitle(""); setSubmitting(false); setLoadingModelsFor(null);
+    invalidate(); // 作废上一目标的异步请求并释放 submittingRef
+    if (open && targetKey) {
+      committedRef.current = false; // 仅在弹窗以有效目标打开/切目标时重置已提交锁，防止关闭弹窗时意外解锁旧渲染按钮回调
+      setCommitted(false);
+    }
+    setError(null); setTitle(""); setSubmitting(false); setLoadingModelsFor(null); // 改动原因：MOB001-T02/Standards P1-1 重置弹窗交互状态；业务背景：保证新目标可正常创建，旧已提交目标不可重复提交；影响范围：CreateSessionModal useEffect
     if (!open || !targetKey) { setLoading(false); return; }
     const activeClient = latestRef.current.client;
     if (!activeClient) { setError("当前宿主客户端未就绪，请稍后重试。"); setProviders([]); setProfiles([]); setSelection(null); return; }
@@ -135,20 +144,37 @@ export function CreateSessionModal({
   // 聚合根模式下校验标题前缀，避免与已知子仓 alias 冲突导致会话误落子仓
   const conflictingAlias = target?.kind === "workspace-root" ? findConflictingWorkspaceRootTitleRepoAlias(title, target.meta.repos) : null;
   const titleError = conflictingAlias ? `标题前缀 [${conflictingAlias}] 会归入子仓「${conflictingAlias}」，请修改标题后再创建。` : null;
-  const canSubmit = Boolean(target && !loading && !submitting && submitData && !titleError);
+  const canSubmit = Boolean(target && !loading && !submitting && !submittingRef.current && !committed && !committedRef.current && submitData && !titleError); // 改动原因：MOB001-T02/Standards P1-1 提交中及提交成功后同步锁死按钮；业务背景：避免同渲染双击与后置导航失败时重复创建；影响范围：CreateSessionModal canSubmit
 
   const handleOpenChange = (nextOpen: boolean) => { if (!nextOpen) invalidate(); onOpenChange(nextOpen); };
   const handleConfirm = async () => {
-    if (!canSubmit || !target || !submitData) return;
+    // 同步校验提交中/已提交/当前打开目标归属，阻断同渲染双击与关闭后的陈旧按钮回调
+    if (!canSubmit || !target || !submitData || submittingRef.current || committedRef.current || !latestRef.current.open || latestRef.current.targetKey !== targetKey) return;
+    submittingRef.current = true; // 先于 await 同步占锁，防止同帧连续点击穿透到二次 RPC
     const seq = ++reqSeqRef.current.submit;
     setSubmitting(true); setError(null);
     try {
-      const committed = await onConfirm({ target, ...submitData });
-      if (!mountedRef.current || reqSeqRef.current.submit !== seq) return;
-      setSubmitting(false);
-      if (committed !== false) handleOpenChange(false);
+      const isCommitted = await onConfirm({ target, ...submitData }); // 改动原因：MOB001-T02 接收提交落盘结果；业务背景：区分创建落盘成功与过期/取消；影响范围：CreateSessionModal handleConfirm
+      if (!mountedRef.current || reqSeqRef.current.submit !== seq) {
+        if (reqSeqRef.current.submit === seq) submittingRef.current = false; // 卸载或过期时仅当匹配本代次才释放锁，防止误解新请求锁
+        return;
+      }
+      if (isCommitted !== false) { // 改动原因：MOB001-T02 创建落盘成功即锁定已提交态并关闭弹窗；业务背景：即使后置 openAgent 抛错也不保留表单供重提；影响范围：CreateSessionModal handleConfirm
+        committedRef.current = true; // 同步锁定已提交标志阻断同帧重提
+        submittingRef.current = false; // 已移交 committedRef 锁定，清理提交中 Ref
+        setCommitted(true); // 同步禁用 UI 创建按钮
+        setSubmitting(false); // 结束提交中态
+        handleOpenChange(false); // 立即关闭新建会话弹窗
+        return; // 结束已提交分支
+      } // 结束落盘锁定
+      submittingRef.current = false; // 匹配当前 seq 且未落盘（如过期作废）时释放提交中锁
+      setSubmitting(false); // 未落盘仅恢复提交按钮
     } catch (err) {
-      if (!mountedRef.current || reqSeqRef.current.submit !== seq) return;
+      if (!mountedRef.current || reqSeqRef.current.submit !== seq) {
+        if (reqSeqRef.current.submit === seq) submittingRef.current = false;
+        return;
+      }
+      submittingRef.current = false; // 创建 RPC 失败时释放同步锁，允许用户修改后立即重试
       setError(`创建失败：${err instanceof Error ? err.message : String(err)}`); setSubmitting(false);
     }
   };

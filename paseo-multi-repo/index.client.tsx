@@ -12,16 +12,19 @@ import { prewarmHostHeaderNavCollapse } from "./client/sidebar/host-nav-collapse
 import { getUiStoreSnapshot } from "./client/store/ui-store"; // 复用侧栏读取的持久化折叠偏好。
 import { MultiRepoSidebar } from "./client/sidebar/MultiRepoSidebar";
 import { CreateWorkspaceScreen } from "./client/wizard/CreateWorkspaceScreen";
+import { isMobileOrCompact } from "./shared/layout"; // 改动原因：引入跨端正交布局判定函数（MOB001-T01）；业务背景：供侧边栏头部入口按 layout 分流隐藏重复入口；影响范围：CreateMultiRepoSidebarHeaderItem 与 AiCreateMultiRepoSidebarHeaderItem
 
 export const CREATE_MULTI_REPO_SCREEN_ID = "create-multi-repo";
 export const MULTI_REPO_SETTINGS_SCREEN_ID = "multi-repo-settings";
 export const MULTI_REPO_SIDEBAR_VIEW_ID = "kandev-multi-repo";
 export const MULTI_REPO_CHANGES_PANEL_ID = "multi-repo-changes";
 
-function CreateMultiRepoSidebarHeaderItem({
+export function CreateMultiRepoSidebarHeaderItem({ // 改动原因：导出组件并接入 layout 跨端分流（MOB001-T01）；业务背景：避免移动/紧凑端与侧栏内置入口重复渲染，并供单测直接断言；影响范围：侧边栏头部「新建工作区」入口
   currentScreen,
   openScreen,
+  layout, // 改动原因：从 PluginSidebarItemProps 解构宿主 layout；业务背景：获取 platform 与 compact 判定移动/紧凑态；影响范围：CreateMultiRepoSidebarHeaderItem
 }: PluginSidebarItemProps) {
+  if (isMobileOrCompact(layout)) return null; // 改动原因：android/ios 与 web+compact 下返回 null 隐藏重复头部建区入口（MOB001-T01）；业务背景：移动端与紧凑抽屉已有独立建区入口且不篡改 web+!compact 的 hostHeaderNavCollapsed 偏好；影响范围：移动与紧凑端仅保留单一建区入口
   return (
     <SidebarRow
       // Paseo 0.18.1 parsePluginIcon 仅接受 PascalCase Lucide 图标名；统一为「新建工作区」入口，不再区分「新建多仓」（需求 2）
@@ -34,10 +37,12 @@ function CreateMultiRepoSidebarHeaderItem({
 }
 
 /** 改动原因：新增 MRA-001 侧边栏头部「AI 建区」直达入口；业务背景：一键进入新建工作区页的 AI 智能生成模式；影响范围：宿主侧边栏头部入口列表 */
-function AiCreateMultiRepoSidebarHeaderItem({
+export function AiCreateMultiRepoSidebarHeaderItem({ // 改动原因：导出组件并接入 layout 跨端分流（MOB001-T01）；业务背景：避免移动/紧凑端与侧栏内置 AI 建区入口重复渲染，并供单测直接断言；影响范围：侧边栏头部「AI 建区」入口
   currentScreen, // 当前激活屏幕状态
   openScreen, // 宿主路由跳转方法
+  layout, // 改动原因：从 PluginSidebarItemProps 解构宿主 layout；业务背景：获取 platform 与 compact 判定移动/紧凑态；影响范围：AiCreateMultiRepoSidebarHeaderItem
 }: PluginSidebarItemProps) {
+  if (isMobileOrCompact(layout)) return null; // 改动原因：android/ios 与 web+compact 下返回 null 隐藏重复头部 AI 建区入口（MOB001-T01）；业务背景：移动端与紧凑抽屉已有独立 AI 建区入口且不篡改 web+!compact 的 hostHeaderNavCollapsed 偏好；影响范围：移动与紧凑端仅保留单一 AI 建区入口
   return (
     <SidebarRow
       icon="Bot" // 严守 tests/client-icons.test.ts 白名单 PascalCase 图标名
@@ -70,8 +75,14 @@ export default function contribute(client: PluginClientContext) {
   const MultiRepoSidebarView = (props: PluginSidebarViewProps) => (
     <MultiRepoSidebar
       {...props}
-      onOpenCreateScreen={() => client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID })}
-      onOpenAiCreateScreen={() => client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } })} // 改动原因：透传侧边栏工具栏「AI 建区」直达回调；业务背景：MRA-001 T4；影响范围：MultiRepoSidebar
+      onOpenCreateScreen={() => { // 改动原因：MOB001-T02 由 MultiRepoSidebarView 作为 #1 单一 dismiss 所有者；业务背景：确保新建工作区路由跳转成功后仅移动/紧凑态收起侧栏抽屉；影响范围：MultiRepoSidebarView onOpenCreateScreen
+        client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID }); // 先执行宿主新建工作区路由跳转，抛错时不触达下方 dismiss
+        if (isMobileOrCompact(props.layout)) props.dismiss?.(); // 仅移动/紧凑端在同步跳转无抛错后调用 dismiss 收起抽屉 1 次
+      }} // 结束 #1 新建工作区导航包装
+      onOpenAiCreateScreen={() => { // 改动原因：MOB001-T02 由 MultiRepoSidebarView 作为 #2 单一 dismiss 所有者；业务背景：确保 AI 建区路由跳转成功后仅移动/紧凑态收起侧栏抽屉；影响范围：MultiRepoSidebarView onOpenAiCreateScreen
+        client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } }); // 先携带 entry=ai 跳转向导，抛错时不触达下方 dismiss
+        if (isMobileOrCompact(props.layout)) props.dismiss?.(); // 仅移动/紧凑端在同步跳转无抛错后调用 dismiss 收起抽屉 1 次
+      }} // 结束 #2 AI 建区导航包装
       onOpenChangesPanel={(workspaceId) => {
         try {
           client.openPanel(MULTI_REPO_CHANGES_PANEL_ID, {

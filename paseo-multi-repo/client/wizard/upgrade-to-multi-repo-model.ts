@@ -940,35 +940,10 @@ export async function executeGuardedUpgradeSubmit(params: { // 导出受代次�
   readonly onToast: (message: string, variant: "info" | "success") => void; // 仅有效代次才调用的提示回调
   readonly onEnterWorkspace: (workspaceId: string, newAgentId?: string) => void; // 仅有效代次才调用的关窗与导航回调
 }): Promise<{ readonly applied: boolean; readonly outcome: "applied_success" | "applied_partial" | "applied_error" | "stale_ignored" }> { // 返回本次提交回包处理结论
+  let result: UpgradeToMultiRepoOutput; // 改动原因：MOB001-T02 将 RPC 异常捕获与后置导航隔离；业务背景：防止跳转抛错落入 RPC catch 把已成功升级误标为 error；影响范围：executeGuardedUpgradeSubmit
   try { // 执行升级 RPC 并守卫 await 恢复点
-    const result = await params.runRpc(); // 等待服务端完成单仓升级与独立 Handoff
-    params.onInvalidateGlobalCache(); // 无论弹窗是否已关/卸载，服务端新多仓已落盘，允许无害刷新全局列表缓存
-
-    if ( // await 恢复点双守卫：提交代次上下文与状态机令牌必须同时有效
-      !shouldApplyUpgradeSubmitResult(params.getContext(), params.ticket) || // 关窗/卸载/切目标/代次失效即短路
-      !isPreUpgradeTokenActive(params.getState(), params.submitToken) // 状态机代际失效亦短路
-    ) {
-      return { applied: false, outcome: "stale_ignored" }; // 严禁修改局部状态、调用 onUpgraded/toast 或导航
-    } // 结束过期回包拦截
-
-    const nextState = applyUpgradeSubmitSuccess(params.getState(), params.submitToken, result); // 计算最新状态机快照
-    params.onApplyState(nextState); // 回写当前有效弹窗局部状态
-    params.onUpgraded?.(result); // 仅在当前弹窗有效时通知外层刷新
-
-    if (result.handoff.status === "failed") { // 部分成功分支：停留弹窗展示重试移交与直接进入新多仓
-      params.onToast("新多仓已创建，但会话移交失败，可重试移交或直接进入", "info"); // 友好提示部分成功
-      return { applied: true, outcome: "applied_partial" }; // 返回部分成功结论
-    } // 结束部分成功分支
-
-    params.onToast( // 完全成功分支提示
-      result.handoff.status === "succeeded"
-        ? "已升级为多仓工作区并完成会话移交"
-        : "已升级为多仓工作区",
-      "success",
-    ); // 弹出成功提示
-    params.onEnterWorkspace(result.workspaceId, result.handoff.newAgentId); // 关闭当前有效弹窗并导航进入新多仓/新 Lead
-    return { applied: true, outcome: "applied_success" }; // 返回完全成功结论
-  } catch (err) { // 捕获锁内复验失败（含 [SOURCE_HEAD_CHANGED] / [SOURCE_WORKSPACE_DIRTY]）
+    result = await params.runRpc(); // 等待服务端完成单仓升级与独立 Handoff
+  } catch (err) { // 捕获锁内复验或 RPC 失败（含 [SOURCE_HEAD_CHANGED] / [SOURCE_WORKSPACE_DIRTY]）
     if ( // 异常恢复点同样严格校验代次上下文与令牌，防止旧错误覆写当前弹窗
       !shouldApplyUpgradeSubmitResult(params.getContext(), params.ticket) || // 关窗/卸载/切目标直接丢弃
       !isPreUpgradeTokenActive(params.getState(), params.submitToken) // 令牌过期直接丢弃
@@ -978,7 +953,37 @@ export async function executeGuardedUpgradeSubmit(params: { // 导出受代次�
     const nextState = applyUpgradeSubmitFailure(params.getState(), params.submitToken, err); // 计算失败或 head_changed 状态
     params.onApplyState(nextState); // 回写当前有效弹窗报错
     return { applied: true, outcome: "applied_error" }; // 返回已应用错误结论
-  } // 结束 try/catch
+  } // 结束升级 RPC try/catch
+
+  params.onInvalidateGlobalCache(); // 无论弹窗是否已关/卸载，服务端新多仓已落盘，允许无害刷新全局列表缓存
+
+  if ( // await 恢复点双守卫：提交代次上下文与状态机令牌必须同时有效
+    !shouldApplyUpgradeSubmitResult(params.getContext(), params.ticket) || // 关窗/卸载/切目标/代次失效即短路
+    !isPreUpgradeTokenActive(params.getState(), params.submitToken) // 状态机代际失效亦短路
+  ) {
+    return { applied: false, outcome: "stale_ignored" }; // 严禁修改局部状态、调用 onUpgraded/toast 或导航
+  } // 结束过期回包拦截
+
+  const nextState = applyUpgradeSubmitSuccess(params.getState(), params.submitToken, result); // 计算最新状态机快照
+  params.onApplyState(nextState); // 回写当前有效弹窗局部状态
+  params.onUpgraded?.(result); // 仅在当前弹窗有效时通知外层刷新
+
+  if (result.handoff.status === "failed") { // 部分成功分支：保留弹窗展示重试移交与直接进入新多仓
+    params.onToast("新多仓已创建，但会话移交失败，可重试移交或直接进入", "info"); // 友好提示部分成功
+    return { applied: true, outcome: "applied_partial" }; // 返回部分成功结论
+  } // 结束部分成功分支
+
+  params.onToast( // 完全成功分支提示
+    result.handoff.status === "succeeded"
+      ? "已升级为多仓工作区并完成会话移交"
+      : "已升级为多仓工作区",
+    "success",
+  ); // 弹出成功提示
+  try { // 改动原因：MOB001-T02 独立隔离完全成功后的进入工作区导航；业务背景：跳转失败绝不可回滚状态机或触发重提升级；影响范围：executeGuardedUpgradeSubmit
+    params.onEnterWorkspace(result.workspaceId, result.handoff.newAgentId); // 关闭当前有效弹窗并导航进入新多仓/新 Lead
+  } catch { // 忽略后置导航抛错对升级结果的影响（调用方已负责关窗、刷新列表与提示）
+  } // 结束导航隔离
+  return { applied: true, outcome: "applied_success" }; // 返回完全成功结论
 } // 结束 executeGuardedUpgradeSubmit
 
 /**
@@ -997,27 +1002,9 @@ export async function executeGuardedRetryHandoff(params: { // 导出受代次守
   readonly onToast: (message: string, variant: "info" | "success") => void; // 仅有效代次才调用的提示回调
   readonly onEnterWorkspace: (workspaceId: string, newAgentId?: string) => void; // 仅有效代次才调用的关窗与导航回调
 }): Promise<{ readonly applied: boolean; readonly outcome: "applied_success" | "applied_partial" | "applied_error" | "stale_ignored" }> { // 返回本次重试回包处理结论
+  let retryResult: RetryUpgradeHandoffOutput; // 改动原因：MOB001-T02 将重试 RPC 异常捕获与后置导航隔离；业务背景：重试移交成功后即使导航抛错也不可回写 retryError；影响范围：executeGuardedRetryHandoff
   try { // 执行重试移交 RPC 并守卫 await 恢复点
-    const retryResult = await params.runRpc(); // 等待服务端幂等重试返回
-    params.onInvalidateGlobalCache(); // 无论当前弹窗是否关闭，允许无害刷新全局多仓列表缓存
-
-    if ( // await 恢复点双守卫：代次上下文与令牌任一失效均严禁修改局部状态或导航
-      !shouldApplyUpgradeSubmitResult(params.getContext(), params.ticket) || // 关窗/卸载/切目标即拦截
-      !isPreUpgradeTokenActive(params.getState(), params.submitToken) // 令牌过期即拦截
-    ) {
-      return { applied: false, outcome: "stale_ignored" }; // 拦截过期重试响应
-    } // 结束过期拦截
-
-    const nextState = applyRetryUpgradeHandoffSuccess(params.getState(), params.submitToken, retryResult); // 更新重试状态机
-    params.onApplyState(nextState); // 回写当前有效弹窗局部状态
-
-    if (retryResult.handoff.status === "succeeded") { // 重试成功且代次仍有效时提示并跳转新 Lead 会话
-      params.onToast("会话移交重试成功，正在进入新多仓工作区", "success"); // 弹出成功提示
-      params.onEnterWorkspace(retryResult.targetWorkspaceId, retryResult.handoff.newAgentId); // 关闭弹窗并导航
-      return { applied: true, outcome: "applied_success" }; // 返回重试成功结论
-    } // 结束成功跳转分支
-
-    return { applied: true, outcome: "applied_partial" }; // 仍失败时停留部分成功视图
+    retryResult = await params.runRpc(); // 等待服务端幂等重试返回
   } catch (err) { // 捕获重试异常并做代次守卫
     if ( // 异常恢复点严禁过期错误覆写当前弹窗
       !shouldApplyUpgradeSubmitResult(params.getContext(), params.ticket) || // 关窗/卸载/切目标即拦截
@@ -1028,5 +1015,28 @@ export async function executeGuardedRetryHandoff(params: { // 导出受代次守
     const nextState = applyRetryUpgradeHandoffFailure(params.getState(), params.submitToken, err); // 回到 partial_success 并展示报错
     params.onApplyState(nextState); // 回写局部错误状态
     return { applied: true, outcome: "applied_error" }; // 返回已应用错误结论
-  } // 结束 try/catch
+  } // 结束重试 RPC try/catch
+
+  params.onInvalidateGlobalCache(); // 无论当前弹窗是否关闭，允许无害刷新全局多仓列表缓存
+
+  if ( // await 恢复点双守卫：代次上下文与令牌任一失效均严禁修改局部状态或导航
+    !shouldApplyUpgradeSubmitResult(params.getContext(), params.ticket) || // 关窗/卸载/切目标即拦截
+    !isPreUpgradeTokenActive(params.getState(), params.submitToken) // 令牌过期即拦截
+  ) {
+    return { applied: false, outcome: "stale_ignored" }; // 拦截过期重试响应
+  } // 结束过期拦截
+
+  const nextState = applyRetryUpgradeHandoffSuccess(params.getState(), params.submitToken, retryResult); // 更新重试状态机
+  params.onApplyState(nextState); // 回写当前有效弹窗局部状态
+
+  if (retryResult.handoff.status === "succeeded") { // 重试成功且代次仍有效时提示并跳转新 Lead 会话
+    params.onToast("会话移交重试成功，正在进入新多仓工作区", "success"); // 弹出成功提示
+    try { // 改动原因：MOB001-T02 独立隔离重试移交成功后的进入工作区导航；业务背景：确保导航失败不污染已成功的移交状态；影响范围：executeGuardedRetryHandoff
+      params.onEnterWorkspace(retryResult.targetWorkspaceId, retryResult.handoff.newAgentId); // 关闭弹窗并导航
+    } catch { // 忽略后置导航抛错对移交成功状态的影响（调用方已负责关窗、刷新与提示）
+    } // 结束导航隔离
+    return { applied: true, outcome: "applied_success" }; // 返回重试成功结论
+  } // 结束成功跳转分支
+
+  return { applied: true, outcome: "applied_partial" }; // 仍失败时停留部分成功视图
 } // 结束 executeGuardedRetryHandoff

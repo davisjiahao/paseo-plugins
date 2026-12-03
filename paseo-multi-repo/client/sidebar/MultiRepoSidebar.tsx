@@ -40,6 +40,7 @@ import {
   canOpenWorkspaceChangesPanel,
   hasRepoTopologyChanged,
 } from "../changes/diff-model";
+import { hasWebDom, isMobileOrCompact } from "../../shared/layout"; // 改动原因：MOB001-T02/T03 引入跨端正交布局与 Web DOM 能力判定纯函数；业务背景：驱动方案 A 移动端常显操作条、navigateAndDismiss 与 Web/compact 焦点回落；影响范围：MultiRepoSidebar.tsx 全视图与操作菜单
 import {
   collapseAllSubAgents,
   expandAllMultiRepos, // MSG-001：工具栏「展开子会话」同步展开已折叠子仓（CONTRACT-MSG001-04/05）
@@ -172,6 +173,187 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
   readonly onOpenChangesPanel?: (workspaceId: string) => void;
 }
 
+const QUICK_CREATE_LOCK_MS = 3_000; // 改动原因：MOB001-T02 定义 #8 快捷创建后置跳转失败防重送锁时长（3000ms）；业务背景：创建落盘后 3 秒内同 key 重复点击不重发创建 RPC；影响范围：executeQuickCreateSessionFlow
+
+/**
+ * 改动原因：MOB001-T02 抽象统一侧栏导航收起守卫（DEC-MOB001-multi-repo-01）；
+ * 业务背景：确保仅在非 web+!compact 抽屉态且同步导航未抛错后调用 dismiss?.() 恰 1 次，web+!compact 为 0 次；
+ * 影响范围：MultiRepoSidebar.tsx 全部侧栏直导与创建后置导航分支。
+ */
+export function navigateAndDismiss( // 导出供单测与 MultiRepoSidebar 共用
+  action: () => void, // 同步执行的宿主导航动作
+  dismiss?: () => void, // 可选宿主抽屉收起回调
+  layout?: PluginSidebarViewProps["layout"] | null, // 宿主布局信息（缺失时按移动/紧凑保守处理）
+): void { // 同步执行导航并在满足条件时收起抽屉
+  action(); // 先执行导航动作；若同步抛错则直接向上抛出且不调用 dismiss
+  if (isMobileOrCompact(layout)) { // 仅在移动原生端（含 !compact 抽屉）或 Web 紧凑屏下收起侧栏抽屉
+    try { // 改动原因：Spec P1-2 隔离 dismiss?.() 异常边界；业务背景：导航已成功后即使抽屉收起异常也绝不倒退为导航失败；影响范围：navigateAndDismiss
+      dismiss?.(); // 安全调用可选 dismiss 回调
+    } catch { // 吞掉抽屉收起回调异常，保持导航成功语义
+      // 忽略宿主 dismiss 异常，防止外层误报打开失败或写入防重送锁
+    } // 结束 dismiss 异常隔离
+  } // 结束移动/紧凑收起判定
+} // 结束 navigateAndDismiss
+
+/**
+ * 改动原因：MOB001-T02 抽离 #6/#7 弹窗创建会话编排器（DEC-MOB001-multi-repo-02）；
+ * 业务背景：解耦「会话创建落盘」与「后置 openAgent 跳转」，创建成功即刷新列表并关窗返回 true 禁止重提；
+ * 影响范围：MultiRepoSidebar.tsx handleConfirmCreateSession 与 tests/sidebar-dismiss-and-create-guard.test.ts。
+ */
+export async function executeCreateSessionModalSubmitFlow(params: { // 导出供单测与 MultiRepoSidebar 共用
+  readonly createSession: () => Promise<{ readonly id: string }>; // 异步执行创建会话 RPC
+  readonly isStale: () => boolean; // 检查提交序号是否已过期
+  readonly onCommitted: (createdId: string) => void; // 落盘成功后的偏好保存、展开、刷新与关窗回调
+  readonly openCreatedAgent: (createdId: string) => void; // 打开新建会话的同步导航动作
+  readonly dismiss?: () => void; // 宿主抽屉收起回调
+  readonly layout?: PluginSidebarViewProps["layout"] | null; // 宿主布局信息
+  readonly onNavigationError: (message: string) => void; // 后置跳转失败提示回调
+}): Promise<boolean> { // 返回 true 表示已创建落盘应关闭弹窗，false 表示已过期未提交
+  const created = await params.createSession(); // 先执行创建 RPC；失败直接抛回弹窗层允许用户重试
+  if (params.isStale()) return false; // 过期提交不得修改局部状态或触发导航
+  params.onCommitted(created.id); // 创建已落盘：立即持久化偏好、展开分组、刷新列表并关闭弹窗
+  try { // 独立隔离后置 openAgent 跳转异常
+    navigateAndDismiss( // 仅当导航成功时按 layout 决定是否调用 dismiss
+      () => params.openCreatedAgent(created.id), // 打开刚创建的会话
+      params.dismiss, // 透传宿主 dismiss
+      params.layout, // 透传宿主 layout
+    ); // 结束导航守卫调用
+  } catch (err) { // 捕获后置跳转失败，绝不回滚为创建失败或保留重提表单
+    const message = err instanceof Error ? err.message : String(err); // 提取错误详情
+    params.onNavigationError(`会话已创建，但跳转失败：${message}`); // 提示从已刷新侧栏直接打开
+  } // 结束导航异常隔离
+  return true; // 通知弹窗层已落盘提交并锁定关闭
+} // 结束 executeCreateSessionModalSubmitFlow
+
+/**
+ * 改动原因：MOB001-T02/CR-Fix 抽离 #8 双落点快捷创建会话编排器（DEC-MOB001-multi-repo-02）；
+ * 业务背景：覆盖 repo metadata 与普通单仓双路径，以同步 ref { key, token } 所有权锁阻断同渲染双击与弹窗取消误杀，仅在后置 openAgent 抛错时写入 3000ms 同 key 禁用锁（正常成功零冷却）；
+ * 影响范围：MultiRepoSidebar.tsx handleCreateRepoSession/handleCreateWorkspaceSession 与单测。
+ */
+export async function executeQuickCreateSessionFlow(params: { // 导出供单测与 MultiRepoSidebar 双落点共用
+  readonly actionKey: string; // 本次快捷创建唯一锁键（hostId:wsId[:repoId]）
+  readonly inFlightRef: { current: { readonly key: string; readonly token: number } | null }; // 同步在途所有权锁，先于 await 占锁防同渲染双击
+  readonly allocateToken: () => number; // 递增分配唯一请求令牌，确保只由持有者释放锁
+  readonly lockUntilByKey: Map<string, number>; // 同 key 3000ms 后置导航失败防重送锁映射表
+  readonly now: () => number; // 时钟注入，便于测试与生产共用
+  readonly onBusyKeyChange: (key: string | null) => void; // 派生更新 UI 在途忙碌键状态
+  readonly onPostNavLock?: (actionKey: string) => void; // 仅后置跳转失败时触发响应式可见禁用态与自动恢复定时器
+  readonly isMountedRef?: { readonly current: boolean }; // 改动原因：Spec P1-2 注入组件挂载标志；业务背景：卸载后晚回包绝不写 React 状态或新建 3000ms 计时器；影响范围：executeQuickCreateSessionFlow
+  readonly createSession: () => Promise<{ readonly id: string } | null>; // 异步创建 RPC（未选出模型等前置中止返回 null）
+  readonly onCommitted: (createdId: string) => void; // 落盘后的展开/聚焦与列表刷新回调
+  readonly openCreatedAgent: (createdId: string) => void; // 同步打开新建会话动作
+  readonly dismiss?: () => void; // 宿主抽屉收起回调
+  readonly layout?: PluginSidebarViewProps["layout"] | null; // 宿主布局信息
+  readonly onToast: (message: string, variant: "info" | "error") => void; // 统一提示回调
+  readonly createErrorPrefix: string; // 创建 RPC 本身失败时的错误前缀
+}): Promise<"created_and_navigated" | "created_nav_failed" | "locked" | "busy" | "aborted" | "create_failed"> { // 返回精确流程结论
+  if (params.inFlightRef.current !== null) return "busy"; // 同步读取 ref 在途所有权，直接拦截同渲染并发双击
+  const lockUntil = params.lockUntilByKey.get(params.actionKey) ?? 0; // 查询当前 key 后置失败防重送锁截止时间戳
+  if (params.now() < lockUntil) { // 3000ms 锁期内拦截同 key 再次创建
+    params.onToast("会话刚刚已创建，请稍后再试或从列表进入", "info"); // 提示用户勿重复提交
+    return "locked"; // 返回锁期拦截结果
+  } // 结束防重送锁校验
+  const token = params.allocateToken(); // 分配本笔请求唯一所有权令牌
+  params.inFlightRef.current = { key: params.actionKey, token }; // await 前同步写入所有权锁
+  if (!params.isMountedRef || params.isMountedRef.current) { // 挂载期内同步驱动 UI 忙碌禁用态
+    params.onBusyKeyChange(params.actionKey);
+  }
+  const releaseOwnership = () => { // 仅当当前 ref 仍归属本请求令牌时释放，防止跨代次误解锁
+    if (params.inFlightRef.current?.token === token) {
+      params.inFlightRef.current = null;
+      if (!params.isMountedRef || params.isMountedRef.current) { // 改动原因：Spec P1-2 卸载后释放 ref 但严禁再调 setState
+        params.onBusyKeyChange(null);
+      }
+    }
+  };
+  let created: { readonly id: string } | null = null; // 记录创建落盘返回值
+  try { // 仅包裹创建 RPC 与前置校验阶段
+    created = await params.createSession(); // 执行前置解析与创建会话 RPC
+  } catch (err) { // 创建 RPC 本身失败：不写 3000ms 锁，允许用户立刻重试
+    releaseOwnership(); // 按令牌释放忙碌态（卸载后只清 ref 不写状态）
+    if (params.isMountedRef && !params.isMountedRef.current) { // 卸载后晚回包直接短路退出
+      return "create_failed";
+    }
+    const message = err instanceof Error ? err.message : String(err); // 提取错误消息
+    params.onToast(`${params.createErrorPrefix}: ${message}`, "error"); // 展示创建失败提示
+    return "create_failed"; // 返回创建失败结论
+  } // 结束创建 RPC 阶段
+
+  if (!created) { // 前置条件不足（如缺默认模型）已由 createSession 内部提示并中止
+    releaseOwnership(); // 按令牌释放忙碌态且不加防重送锁
+    return "aborted"; // 返回前置中止结论
+  } // 结束前置中止判定
+
+  releaseOwnership(); // 创建已落盘即释放所有权锁，保持正常成功路径零冷却
+  if (params.isMountedRef && !params.isMountedRef.current) { // 改动原因：Spec P1-2 组件已卸载时阻断晚回包继续导航、弹提示、写锁或建计时器
+    return "aborted";
+  }
+  params.onCommitted(created.id); // 立即展开目标节点并刷新列表缓存
+
+  try { // 改动原因：Spec P1-2 将 openCreatedAgent 与 dismiss?.() 彻底拆离；业务背景：openAgent 成功后即使 dismiss 抛错也不得写 3000ms 锁或报打开失败
+    params.openCreatedAgent(created.id); // 仅包裹同步打开新建会话动作
+  } catch (err) { // 仅 openCreatedAgent 本身抛错时才写入 3000ms 同 key 禁用锁
+    if (params.isMountedRef && !params.isMountedRef.current) { // 卸载期间或卸载后严禁写锁状态或新建 3000ms 计时器
+      return "created_nav_failed";
+    }
+    params.lockUntilByKey.set(params.actionKey, params.now() + QUICK_CREATE_LOCK_MS); // 写入 3000ms 同 key 防重送锁
+    params.onPostNavLock?.(params.actionKey); // 驱动行尾「+」与菜单项进入响应式禁用态并在 3000ms 后自动恢复
+    const message = err instanceof Error ? err.message : String(err); // 提取导航异常描述
+    params.onToast(`会话已创建，但打开失败：${message}`, "error"); // 提示用户从列表进入
+    return "created_nav_failed"; // 返回创建成功但跳转失败
+  } // 结束导航异常隔离
+
+  if (isMobileOrCompact(params.layout)) { // 导航已确认成功后再按移动/紧凑端条件独立收起抽屉
+    try { // 独立隔离 dismiss?.() 异常，绝不倒退为 created_nav_failed
+      params.dismiss?.();
+    } catch {
+      // 忽略宿主抽屉收起异常，保持 created_and_navigated 结论与零冷却语义
+    }
+  }
+  return "created_and_navigated"; // 正常成功不写 3000ms 冷却锁，保持宽屏与移动端连续创建能力
+} // 结束 executeQuickCreateSessionFlow
+
+/**
+ * 改动原因：MOB001-T02 抽离 #12 升级进入新多仓执行器（DEC-MOB001-multi-repo-02）；
+ * 业务背景：统一处理升级全成功/部分成功直进/重试移交成功三条进入路径，优先清理缓存并刷新列表，隔离 openAgent/openWorkspace 抛错且禁止 openAgent 失败回落 openWorkspace；
+ * 影响范围：MultiRepoSidebar.tsx UpgradeToMultiRepoModal.onEnterNewWorkspace 与单测。
+ */
+export function executeUpgradeEnterWorkspaceFlow(params: { // 导出供单测与 MultiRepoSidebar 共用
+  readonly workspaceId: string; // 目标多仓工作区 ID
+  readonly hostId: string; // 目标 Host ID
+  readonly newAgentId?: string; // 可选 Handoff 新建 Lead 会话 ID
+  readonly clearGitCache: () => void; // 清理 Git 目录归属缓存回调
+  readonly refreshList: () => void; // 失效多仓工作区查询缓存刷新列表回调
+  readonly openAgent: (agentId: string) => void; // 同步进入新 Lead 会话动作
+  readonly openWorkspace: (workspaceId: string) => void; // 同步进入新多仓工作区动作
+  readonly dismiss?: () => void; // 宿主抽屉收起回调
+  readonly layout?: PluginSidebarViewProps["layout"] | null; // 宿主布局信息
+  readonly onNavigationError: (message: string) => void; // 导航失败提示回调
+}): boolean { // 返回 true 表示导航且收起成功，false 表示导航抛错已隔离
+  params.clearGitCache(); // 清理目录归属缓存防止陈旧显示
+  params.refreshList(); // 失效多仓列表缓存确保新工作区立即可见
+  try { // 独立隔离 openAgent / openWorkspace 同步导航抛错
+    if (params.newAgentId) { // 存在新 Lead 会话时仅尝试 openAgent，失败绝不回落 openWorkspace
+      navigateAndDismiss( // 导航成功且处于移动/紧凑态才调 dismiss
+        () => params.openAgent(params.newAgentId!), // 进入新 Lead 会话
+        params.dismiss, // 透传宿主 dismiss
+        params.layout, // 透传宿主 layout
+      ); // 结束 openAgent 守卫
+    } else { // 无 newAgentId（跳过/部分成功直进）时进入新多仓工作区
+      navigateAndDismiss( // 导航成功且处于移动/紧凑态才调 dismiss
+        () => params.openWorkspace(params.workspaceId), // 进入新多仓工作区
+        params.dismiss, // 透传宿主 dismiss
+        params.layout, // 透传宿主 layout
+      ); // 结束 openWorkspace 守卫
+    } // 结束双分支导航
+    return true; // 导航成功
+  } catch (err) { // 捕获跳转异常：0 次 dismiss，禁止重新弹出升级向导
+    const message = err instanceof Error ? err.message : String(err); // 提取错误详情
+    params.onNavigationError(`新多仓已创建，但自动进入失败：${message}`); // 提示用户从侧栏已刷新列表点击进入
+    return false; // 返回导航失败（已妥善隔离）
+  } // 结束导航异常隔离
+} // 结束 executeUpgradeEnterWorkspaceFlow
+
 interface SidebarWorkspaceItem extends WorkspaceLike {
   readonly ref: WorkspaceRef;
   readonly createdAt: string | null;
@@ -190,10 +372,58 @@ interface MultiRepoWorkspaceTarget { // 仅面向多仓/聚合工作区的目标
   readonly meta: MultiRepoMeta; // 非空聚合工作区元数据
 } // 结束 MultiRepoWorkspaceTarget
 
-interface WorkspaceActionTarget { // 操作菜单通用目标结构（支持多仓与普通单仓）
+interface WorkspaceActionTarget { // 操作菜单通用目标结构（支持多仓与普通单仓，单主会话附带 singleRootAgent）
+  readonly kind?: "workspace"; // 改动原因：MOB001-T03 可选标识工作区菜单目标；业务背景：与会话操作菜单共用统一 Modal 状态并兼容既有调用；影响范围：MultiRepoSidebar.tsx
   readonly workspace: SidebarWorkspaceItem; // 目标工作区快照
   readonly meta: MultiRepoMeta | null; // 多仓/1-repo 聚合工作区携带 meta，普通单仓/worktree 为 null
+  readonly singleRootAgent?: SidebarAgentItem; // 改动原因：MOB001-T03 透传单仓单主会话；业务背景：供 ActionMenu 清晰区分「归档当前会话」与「安全归档工作区」；影响范围：SingleWorkspaceRow 与 ActionMenu
 } // 结束 WorkspaceActionTarget
+
+interface AgentActionTarget { // 改动原因：MOB001-T03 新增直属会话与子会话操作菜单目标；业务背景：移动/紧凑端统一通过 ··· 打开含「归档会话」的 ActionMenu 防止误触直接归档；影响范围：DirectWorkspaceAgentRow、SubAgentBranch 与 ActionMenu
+  readonly kind: "agent"; // 标识会话级操作菜单
+  readonly agent: SidebarAgentItem; // 目标会话快照
+} // 结束 AgentActionTarget
+
+type SidebarActionMenuTarget = WorkspaceActionTarget | AgentActionTarget; // 统一操作菜单联合目标类型
+
+interface WebFocusableElementLike { // 改动原因：MOB001-T03 在未启用 DOM lib 的 tsconfig 下声明最小可聚焦元素契约；业务背景：用于 Web/compact 下 ActionMenu 关闭后回落焦点；影响范围：MultiRepoSidebar.tsx
+  readonly isConnected?: boolean; // 校验触发元素是否仍挂载在 DOM 中
+  focus?: () => void; // 触发原生焦点回落
+} // 结束 WebFocusableElementLike
+
+interface WebEscapeEventLike { // 改动原因：MOB001-T03 声明最小 Escape 键盘事件形状；业务背景：支持 Web/compact 下 Escape 键关闭 ActionMenu；影响范围：MultiRepoSidebar.tsx
+  readonly key?: string; // 按键标识
+  preventDefault?: () => void; // 阻止默认冒泡行为
+  stopPropagation?: () => void; // 防止事件穿透宿主快捷键
+} // 结束 WebEscapeEventLike
+
+interface WebDomGlobalBridge { // 改动原因：MOB001-T03 经 globalThis 属性安全读取浏览器焦点与键盘监听对象；业务背景：满足跨端 AST 全局标识符审计且严格门控在 hasWebDom(layout) && layout.compact 内；影响范围：MultiRepoSidebar.tsx
+  readonly document?: { readonly activeElement?: WebFocusableElementLike | null }; // 只读读取当前聚焦元素
+  readonly window?: { // 只读访问全局键盘监听与动画帧调度注册能力
+    readonly addEventListener?: (type: string, listener: (event: WebEscapeEventLike) => void) => void;
+    readonly removeEventListener?: (type: string, listener: (event: WebEscapeEventLike) => void) => void;
+    readonly requestAnimationFrame?: (callback: () => void) => number; // 可选 Web 动画帧回调，用于延迟焦点恢复避让同 tick 遮罩抢焦
+    readonly cancelAnimationFrame?: (handle: number) => void; // 取消挂起的动画帧焦点恢复
+  };
+} // 结束 WebDomGlobalBridge
+
+interface PressableTriggerEventLike { // 改动原因：P2-1 捕获触发展开菜单的实际事件对象；业务背景：在未聚焦按钮的触屏/鼠标点击下优先取 currentTarget 而非搜索框 activeElement；影响范围：CompactActionIconButton 与 ActionMenu 打开器
+  readonly currentTarget?: unknown; // Web/RNW 合成事件携带的按钮宿主节点引用
+}
+
+/** 改动原因：MOB001-T03/P2-1 读取触发菜单的 Web 按钮节点供关闭后焦点回落；业务背景：仅在 hasWebDom(layout) && layout.compact 时触达事件/DOM，优先 event.currentTarget 再降级 activeElement；影响范围：MultiRepoSidebar.tsx */
+function captureWebCompactTriggerElement(
+  layout?: PluginSidebarViewProps["layout"] | null,
+  event?: PressableTriggerEventLike,
+): WebFocusableElementLike | null {
+  if (!hasWebDom(layout) || layout?.compact !== true) return null; // 原生端或桌面宽屏先短路退出，严禁读取 DOM 或事件节点
+  const currentTarget = event?.currentTarget as WebFocusableElementLike | null | undefined; // 指针/触屏点击未转移焦点时，currentTarget 仍精准指向原按钮
+  if (currentTarget && typeof currentTarget.focus === "function") {
+    return currentTarget; // 优先返回触发按钮本身，避免误回落到打开前的搜索框或 body
+  }
+  const active = (globalThis as WebDomGlobalBridge).document?.activeElement ?? null; // 未传 currentTarget 时（如部分键盘或测试触发）降级读取 activeElement
+  return active && typeof active.focus === "function" ? active : null; // 仅保留具备 focus() 的有效触发节点
+} // 结束 captureWebCompactTriggerElement
 
 // 包含 config 能力以支持读取 daemon agentProfiles 默认配置（修复无既有会话时默认模型解析）
 type AgentCreateClient = Pick<PluginPaseoApi, "agents" | "providers" | "config">;
@@ -271,19 +501,29 @@ function resolveHostClient(
 
 /**
  * 行尾紧凑状态/操作切换组件（对齐 Atrium `nested-sidebar.tsx:1433-1444`）：
- * 平时仅渲染状态点，hover 时原地替换为紧凑操作条，无空白占位。
+ * 桌面宽屏仅渲染状态点，hover 时原地替换为紧凑操作条；移动/紧凑端（alwaysShowActions）常显状态点与方案 A 操作条。
  */
-function RowTrailingStatusOrActions({
+export function RowTrailingStatusOrActions({
   hovered,
+  alwaysShowActions = false, // 改动原因：MOB001-T03 新增移动/紧凑端常显行尾开关；业务背景：触屏与紧凑抽屉无稳定 pointer hover，需常显方案 A 操作条并与状态点共存；影响范围：RowTrailingStatusOrActions 及 4 组件 5 处调用点
   bucket,
   palette,
   actions,
 }: {
   readonly hovered: boolean;
+  readonly alwaysShowActions?: boolean; // 仅移动/紧凑端传 true，web+!compact 严格保持 false 零回归
   readonly bucket: Bucket;
   readonly palette: AtriumPalette;
   readonly actions: ReactNode;
 }) {
+  if (alwaysShowActions) { // 改动原因：MOB001-T03 移动/紧凑端常显状态点与紧凑操作条；业务背景：保证状态点与行尾操作条紧凑共存不遮挡；影响范围：4 组件 5 处行尾渲染
+    return (
+      <View style={styles.mobileActionStrip}>
+        <StatusRing bucket={bucket} palette={palette} />
+        {actions}
+      </View>
+    );
+  }
   if (hovered) {
     return (
       <View style={styles.hoverActionStrip}>
@@ -305,13 +545,14 @@ const WEB_SUB_REPO_ROW_STACK_STYLE: ViewStyle =
 /**
  * 行内小图标操作按钮，阻止事件冒泡以避免触发整行打开跳转。
  */
-function CompactActionIconButton({
+export function CompactActionIconButton({
   iconName,
   label,
   color,
   disabled = false,
   hitSlop,
   touchBox, // MSG-001 TC-17：可选 Web 真实 DOM 触控盒尺寸，用于负 margin 补偿扩大实际可点击区域而不改变视觉占位；影响范围：CompactActionIconButton
+  minTouchSize, // 改动原因：MOB001-T03 新增移动/紧凑端最小盒模型触控尺寸参数（36）；业务背景：确保 Playwright getBoundingClientRect 与 RN dp 均 >=36 且无负 margin 交叠；影响范围：CompactActionIconButton
   palette,
   onPress,
 }: {
@@ -323,8 +564,9 @@ function CompactActionIconButton({
   readonly hitSlop?: number | { top?: number; bottom?: number; left?: number; right?: number };
   // MSG-001 TC-17：React Native Web 下 hitSlop 不扩大 DOM button 盒模型，传入 touchBox 时由外层透明盒承接真实触控热区、内层保持 20x20 视觉图标；影响范围：指定独立图标按钮
   readonly touchBox?: { readonly width: number; readonly height: number };
+  readonly minTouchSize?: number; // 改动原因：MOB001-T03 移动/紧凑端传 36 保证真实盒模型 >=36x36；影响范围：CompactActionIconButton
   readonly palette: AtriumPalette;
-  readonly onPress: () => void;
+  readonly onPress: (event?: PressableTriggerEventLike) => void; // 透传点击事件以供操作菜单捕获触发按钮 currentTarget
 }) {
   // 视觉图标容器固定 20x20，配合仅横向负 margin 维持行尾视觉紧凑，纵向占满本行独立 44px 空间杜绝跨行交叠（P1-2）
   const visualSize = 20;
@@ -335,12 +577,13 @@ function CompactActionIconButton({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={{ disabled }} // 向读屏器及自动化断言暴露真实禁用语义
       disabled={disabled}
       // 默认纵向扩展至 44px 触控高度且横向保持紧凑，避免并排操作图标在移动端热区重叠；影响范围：CompactActionIconButton
       hitSlop={hitSlop ?? { top: 12, bottom: 12, left: 1, right: 1 }}
       onPress={(e) => {
-        e.stopPropagation();
-        onPress();
+        e.stopPropagation(); // 阻断向父级整行 Pressable 冒泡，防止点行尾操作图标时误触发工作区/会话跳转
+        onPress(e as PressableTriggerEventLike); // 透传事件供菜单捕获触发节点，同时保留 handler 内锁期提示兜底
       }}
       style={({ pressed }) =>
         touchBox
@@ -354,15 +597,25 @@ function CompactActionIconButton({
               zIndex: 2, // 置于行正文之上，防止横向扩展边缘落到同行底行
               opacity: disabled ? 0.45 : 1, // 禁用态沿用原有透明度反馈
             }
-          : {
-              width: visualSize, // 未启用 touchBox 时维持原 20px 紧凑宽度，零影响并排操作按钮
-              height: visualSize, // 未启用 touchBox 时维持原 20px 紧凑高度
-              borderRadius: 5, // 保持原圆角高亮样式
-              alignItems: "center", // 水平居中图标
-              justifyContent: "center", // 垂直居中图标
-              opacity: disabled ? 0.45 : 1, // 保持原禁用态透明度
-              backgroundColor: pressed ? palette.pressed : "transparent", // 保持原按压高亮背景
-            }
+          : minTouchSize
+            ? {
+                minWidth: minTouchSize, // 改动原因：MOB001-T03 保证移动/紧凑端按钮渲染宽度 >=36px/dp；业务背景：真实浏览器 getBoundingClientRect 验收红线；影响范围：移动端行尾操作按钮
+                minHeight: minTouchSize, // 改动原因：MOB001-T03 保证移动/紧凑端按钮渲染高度 >=36px/dp；业务背景：真实浏览器 getBoundingClientRect 验收红线；影响范围：移动端行尾操作按钮
+                borderRadius: 6, // 保持圆角按压高亮样式
+                alignItems: "center", // 水平居中图标
+                justifyContent: "center", // 垂直居中图标
+                opacity: disabled ? 0.45 : 1, // 保持禁用态透明度反馈
+                backgroundColor: pressed ? palette.pressed : "transparent", // 保持按压高亮背景
+              }
+            : {
+                width: visualSize, // 未启用 touchBox/minTouchSize 时维持原 20px 桌面紧凑宽度
+                height: visualSize, // 未启用 touchBox/minTouchSize 时维持原 20px 桌面紧凑高度
+                borderRadius: 5, // 保持原圆角高亮样式
+                alignItems: "center", // 水平居中图标
+                justifyContent: "center", // 垂直居中图标
+                opacity: disabled ? 0.45 : 1, // 保持原禁用态透明度
+                backgroundColor: pressed ? palette.pressed : "transparent", // 保持原按压高亮背景
+              }
       }
     >
       {({ pressed }) =>
@@ -388,7 +641,7 @@ function CompactActionIconButton({
   );
 }
 
-function SubAgentBranch<A extends SidebarAgentItem>({
+export function SubAgentBranch<A extends SidebarAgentItem>({
   node,
   depth,
   continues,
@@ -415,6 +668,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   activeWorkspaceKey,
   activeAgentKey,
   creatingRepoKey,
+  mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：决定行尾走方案 A 常显 ··· 打开菜单或桌面 hover 直归档；影响范围：SubAgentBranch
   palette,
   onOpenWorkspace,
   onOpenAgent,
@@ -423,6 +677,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   onCreateWorkspaceRootSession,
   onCreateRepoSession,
   onOpenActionMenu,
+  onOpenAgentActionMenu, // 改动原因：MOB001-T03 接收子会话 ··· 打开操作菜单回调；业务背景：杜绝移动端一点即无确认归档；影响范围：SubAgentBranch
 }: {
   readonly node: AgentTreeNode<A>;
   readonly depth: number;
@@ -450,6 +705,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   readonly activeWorkspaceKey?: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey?: string | null;
+  readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标记；影响范围：SubAgentBranch
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -457,7 +713,8 @@ function SubAgentBranch<A extends SidebarAgentItem>({
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
   readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
-  readonly onOpenActionMenu?: (target: WorkspaceActionTarget) => void;
+  readonly onOpenActionMenu?: (target: WorkspaceActionTarget, event?: PressableTriggerEventLike) => void;
+  readonly onOpenAgentActionMenu?: (agent: A, event?: PressableTriggerEventLike) => void; // 改动原因：MOB001-T03/P2-1 声明打开子会话操作菜单回调并透传触发事件；影响范围：SubAgentBranch
 }) {
   const [hovered, setHovered] = useState(false);
   const { agent, children } = node;
@@ -632,18 +889,29 @@ function SubAgentBranch<A extends SidebarAgentItem>({
                 }
               />
             )}
-            {/* 行尾状态与 hover 归档操作原地切换，避免无意义空白占位 */}
+            {/* 行尾状态与操作条：桌面端 hover 原地切换归档，移动/紧凑端常显方案 A ··· 打开含「归档会话」的操作菜单 */}
             <RowTrailingStatusOrActions
               hovered={hovered}
+              alwaysShowActions={mobileOrCompact} // 改动原因：MOB001-T03 移动/紧凑端无需 hover 即常显状态点与 ···；影响范围：SubAgentBranch
               bucket={bucket}
               palette={palette}
               actions={
-                <CompactActionIconButton
-                  iconName="Archive"
-                  label={`归档会话 ${agent.title ?? agent.provider}`}
-                  palette={palette}
-                  onPress={() => onArchiveAgent(agent)}
-                />
+                mobileOrCompact ? ( // 改动原因：MOB001-T03 移动端禁止一点直接归档子会话，统一收拢至 ··· 操作菜单；业务背景：防止误触直接归档；影响范围：SubAgentBranch
+                  <CompactActionIconButton
+                    iconName="MoreHorizontal"
+                    label={`子会话 ${agent.title?.trim() || agent.provider} 操作菜单`} // 清晰中文无障碍名
+                    minTouchSize={36} // 满足 >=36px/dp 触控热区
+                    palette={palette}
+                    onPress={(e) => onOpenAgentActionMenu?.(agent, e)} // 打开子会话操作菜单并透传触发节点供焦点回落
+                  />
+                ) : (
+                  <CompactActionIconButton
+                    iconName="Archive"
+                    label={`归档会话 ${agent.title ?? agent.provider}`}
+                    palette={palette}
+                    onPress={() => onArchiveAgent(agent)}
+                  />
+                )
               }
             />
           </View>
@@ -716,6 +984,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 将移动/紧凑端标志递归透传至深层子会话；影响范围：SubAgentBranch
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -724,6 +993,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu} // 改动原因：MOB001-T03 递归透传打开子会话操作菜单回调；影响范围：SubAgentBranch
             />
           ))}
           {derivedWorkspaces.map((derived, index) => (
@@ -748,6 +1018,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               activeWorkspaceKey={activeWorkspaceKey ?? null}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey ?? null}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent as (ref: AgentRef) => void}
@@ -756,6 +1027,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu as ((agent: SidebarAgentItem, event?: PressableTriggerEventLike) => void) | undefined}
             />
           ))}
           {crossWorkspaceChildren.map((cross, index) => (
@@ -785,6 +1057,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -793,6 +1066,7 @@ function SubAgentBranch<A extends SidebarAgentItem>({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
         </>
@@ -824,6 +1098,8 @@ function DerivedWorkspaceBranch({
   activeWorkspaceKey,
   activeAgentKey,
   creatingRepoKey,
+  createLocked = false,
+  mobileOrCompact = false,
   palette,
   onOpenWorkspace,
   onOpenAgent,
@@ -832,6 +1108,7 @@ function DerivedWorkspaceBranch({
   onCreateWorkspaceRootSession,
   onCreateRepoSession,
   onOpenActionMenu,
+  onOpenAgentActionMenu,
 }: {
   readonly attachment: DerivedWorkspaceAttachment<SidebarWorkspaceItem, SidebarAgentItem>;
   readonly depth: number;
@@ -852,6 +1129,8 @@ function DerivedWorkspaceBranch({
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey: string | null;
+  readonly createLocked?: boolean;
+  readonly mobileOrCompact?: boolean;
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -859,7 +1138,8 @@ function DerivedWorkspaceBranch({
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
   readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
-  readonly onOpenActionMenu?: (target: WorkspaceActionTarget) => void;
+  readonly onOpenActionMenu?: (target: WorkspaceActionTarget, event?: PressableTriggerEventLike) => void;
+  readonly onOpenAgentActionMenu?: (agent: SidebarAgentItem, event?: PressableTriggerEventLike) => void;
 }) {
   const [hovered, setHovered] = useState(false);
   const { entry, rootAgent, sourceBadge } = attachment;
@@ -1016,6 +1296,7 @@ function DerivedWorkspaceBranch({
             />
             <RowTrailingStatusOrActions
               hovered={hovered}
+              alwaysShowActions={mobileOrCompact}
               bucket={bucket}
               palette={palette}
               actions={
@@ -1024,17 +1305,20 @@ function DerivedWorkspaceBranch({
                     <CompactActionIconButton
                       iconName="Plus"
                       label={`在 ${title} 新建会话`}
-                      disabled={creatingSession}
+                      disabled={creatingSession || createLocked}
+                      minTouchSize={mobileOrCompact ? 36 : undefined}
                       palette={palette}
                       onPress={() => onCreateWorkspaceSession(ws, entry.meta)}
                     />
                   ) : null}
-                  <CompactActionIconButton
-                    iconName="Archive"
-                    label={`归档会话 ${rootAgent.title?.trim() || rootAgent.provider}`}
-                    palette={palette}
-                    onPress={() => onArchiveAgent(rootAgent)}
-                  />
+                  {!mobileOrCompact ? (
+                    <CompactActionIconButton
+                      iconName="Archive"
+                      label={`归档会话 ${rootAgent.title?.trim() || rootAgent.provider}`}
+                      palette={palette}
+                      onPress={() => onArchiveAgent(rootAgent)}
+                    />
+                  ) : null}
                   {onOpenActionMenu ? (
                     <CompactActionIconButton
                       iconName="MoreHorizontal"
@@ -1043,8 +1327,9 @@ function DerivedWorkspaceBranch({
                           ? `聚合工作区 ${title} 操作菜单`
                           : `单仓工作区 ${title} 操作菜单`
                       }
+                      minTouchSize={mobileOrCompact ? 36 : undefined}
                       palette={palette}
-                      onPress={() => onOpenActionMenu({ workspace: ws, meta: entry.meta })}
+                      onPress={(e) => onOpenActionMenu({ workspace: ws, meta: entry.meta, singleRootAgent: rootAgent }, e)}
                     />
                   ) : null}
                 </>
@@ -1111,6 +1396,7 @@ function DerivedWorkspaceBranch({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -1119,6 +1405,7 @@ function DerivedWorkspaceBranch({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
           {subDerived.map((sub, index) => (
@@ -1143,6 +1430,8 @@ function DerivedWorkspaceBranch({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              createLocked={createLocked}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -1151,6 +1440,7 @@ function DerivedWorkspaceBranch({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
           {subCross.map((cross, index) => (
@@ -1180,6 +1470,7 @@ function DerivedWorkspaceBranch({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -1188,6 +1479,7 @@ function DerivedWorkspaceBranch({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
           {childWorkspaces.map((childWs, index) => (
@@ -1212,6 +1504,8 @@ function DerivedWorkspaceBranch({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              createLocked={createLocked}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -1220,6 +1514,7 @@ function DerivedWorkspaceBranch({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
         </>
@@ -1251,6 +1546,8 @@ function NestedChildWorkspaceBranch({
   activeWorkspaceKey,
   activeAgentKey,
   creatingRepoKey,
+  createLocked = false,
+  mobileOrCompact = false,
   palette,
   onOpenWorkspace,
   onOpenAgent,
@@ -1259,6 +1556,7 @@ function NestedChildWorkspaceBranch({
   onCreateWorkspaceRootSession,
   onCreateRepoSession,
   onOpenActionMenu,
+  onOpenAgentActionMenu,
 }: {
   readonly entry: UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>;
   readonly depth: number;
@@ -1279,6 +1577,8 @@ function NestedChildWorkspaceBranch({
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey: string | null;
+  readonly createLocked?: boolean;
+  readonly mobileOrCompact?: boolean;
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -1286,7 +1586,8 @@ function NestedChildWorkspaceBranch({
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
   readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
-  readonly onOpenActionMenu?: (target: WorkspaceActionTarget) => void;
+  readonly onOpenActionMenu?: (target: WorkspaceActionTarget, event?: PressableTriggerEventLike) => void;
+  readonly onOpenAgentActionMenu?: (agent: SidebarAgentItem, event?: PressableTriggerEventLike) => void;
 }) {
   const [hovered, setHovered] = useState(false);
   const ws = entry.workspace;
@@ -1437,6 +1738,7 @@ function NestedChildWorkspaceBranch({
             />
             <RowTrailingStatusOrActions
               hovered={hovered}
+              alwaysShowActions={mobileOrCompact}
               bucket={bucket}
               palette={palette}
               actions={
@@ -1446,7 +1748,8 @@ function NestedChildWorkspaceBranch({
                     <CompactActionIconButton
                       iconName="Plus"
                       label={`在 ${title} 新建会话`}
-                      disabled={creatingSession}
+                      disabled={creatingSession || createLocked}
+                      minTouchSize={mobileOrCompact ? 36 : undefined}
                       palette={palette}
                       onPress={() => onCreateWorkspaceRootSession(ws, entry.meta!)}
                     />
@@ -1454,7 +1757,8 @@ function NestedChildWorkspaceBranch({
                     <CompactActionIconButton
                       iconName="Plus"
                       label={`在 ${title} 新建会话`}
-                      disabled={creatingSession}
+                      disabled={creatingSession || createLocked}
+                      minTouchSize={mobileOrCompact ? 36 : undefined}
                       palette={palette}
                       onPress={() => onCreateWorkspaceSession(ws, entry.meta)}
                     />
@@ -1467,8 +1771,9 @@ function NestedChildWorkspaceBranch({
                           ? `聚合工作区 ${title} 操作菜单`
                           : `单仓工作区 ${title} 操作菜单`
                       }
+                      minTouchSize={mobileOrCompact ? 36 : undefined}
                       palette={palette}
-                      onPress={() => onOpenActionMenu({ workspace: ws, meta: entry.meta })}
+                      onPress={(e) => onOpenActionMenu({ workspace: ws, meta: entry.meta }, e)}
                     />
                   ) : null}
                 </>
@@ -1515,6 +1820,7 @@ function NestedChildWorkspaceBranch({
                   activeWorkspaceKey={activeWorkspaceKey}
                   activeAgentKey={activeAgentKey}
                   creatingRepoKey={creatingRepoKey}
+                  mobileOrCompact={mobileOrCompact}
                   palette={palette}
                   onOpenWorkspace={onOpenWorkspace}
                   onOpenAgent={onOpenAgent}
@@ -1523,6 +1829,7 @@ function NestedChildWorkspaceBranch({
                   onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
                   onCreateRepoSession={onCreateRepoSession}
                   onOpenActionMenu={onOpenActionMenu}
+                  onOpenAgentActionMenu={onOpenAgentActionMenu}
                 />
               ))}
               {entry.repoSessionGroups.map((group, groupIndex) => {
@@ -1616,6 +1923,8 @@ function NestedChildWorkspaceBranch({
                           iconName="Plus"
                           label={`在 ${repo.alias} 新建会话`}
                           disabled={isCreating}
+                          hitSlop={12}
+                          minTouchSize={mobileOrCompact ? 36 : undefined}
                           palette={palette}
                           onPress={() => onCreateRepoSession(ws, repo)}
                         />
@@ -1647,6 +1956,7 @@ function NestedChildWorkspaceBranch({
                             activeWorkspaceKey={activeWorkspaceKey}
                             activeAgentKey={activeAgentKey}
                             creatingRepoKey={creatingRepoKey}
+                            mobileOrCompact={mobileOrCompact}
                             palette={palette}
                             onOpenWorkspace={onOpenWorkspace}
                             onOpenAgent={onOpenAgent}
@@ -1655,6 +1965,7 @@ function NestedChildWorkspaceBranch({
                             onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
                             onCreateRepoSession={onCreateRepoSession}
                             onOpenActionMenu={onOpenActionMenu}
+                            onOpenAgentActionMenu={onOpenAgentActionMenu}
                           />
                         ))
                       : null}
@@ -1687,6 +1998,7 @@ function NestedChildWorkspaceBranch({
                 activeWorkspaceKey={activeWorkspaceKey}
                 activeAgentKey={activeAgentKey}
                 creatingRepoKey={creatingRepoKey}
+                mobileOrCompact={mobileOrCompact}
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
                 onOpenAgent={onOpenAgent}
@@ -1695,6 +2007,7 @@ function NestedChildWorkspaceBranch({
                 onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
                 onCreateRepoSession={onCreateRepoSession}
                 onOpenActionMenu={onOpenActionMenu}
+                onOpenAgentActionMenu={onOpenAgentActionMenu}
               />
             ))
           )}
@@ -1726,6 +2039,8 @@ function NestedChildWorkspaceBranch({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              createLocked={createLocked}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -1734,6 +2049,7 @@ function NestedChildWorkspaceBranch({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
         </>
@@ -1747,7 +2063,7 @@ function NestedChildWorkspaceBranch({
  * - L1 展示 `Layers` 图标、`N repos` 徽标与全量聚合紧急状态点，hover 原地切换操作条（新建会话 / 安全归档 / 更多菜单）
  * - L2 上半区展示聚合区未归位会话 `unassignedAgentForest`，下半区按 `repoSessionGroups` 展示各子仓行与可折叠下挂会话树
  */
-function MultiRepoWorkspaceSection({
+export function MultiRepoWorkspaceSection({
   workspace,
   meta,
   unassignedAgentForest, // MSG-001：聚合工作区上半区渲染的未归位/跨仓会话森林（CONTRACT-MSG001-05）
@@ -1775,6 +2091,7 @@ function MultiRepoWorkspaceSection({
   activeWorkspaceKey,
   activeAgentKey,
   creatingRepoKey,
+  mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：控制多仓顶行常显 +/···、子仓按钮 36px 热区与下级会话行菜单；影响范围：MultiRepoWorkspaceSection
   palette,
   onOpenWorkspace,
   onOpenAgent,
@@ -1785,6 +2102,7 @@ function MultiRepoWorkspaceSection({
   onOpenArchiveModal,
   onOpenActionMenu,
   onRequestDetachRepo, // 改动原因：接收子仓行「移除服务」触发回调（MRS-001 切片 4C）；业务背景：打开 DetachRepoConfirmModal；影响范围：MultiRepoWorkspaceSection
+  onOpenAgentActionMenu, // 改动原因：MOB001-T03 透传会话操作菜单回调；业务背景：直属与子会话在移动/紧凑端经 ··· 打开含「归档会话」菜单；影响范围：MultiRepoWorkspaceSection
 }: {
   readonly workspace: SidebarWorkspaceItem;
   readonly meta: MultiRepoMeta;
@@ -1813,6 +2131,7 @@ function MultiRepoWorkspaceSection({
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey: string | null;
+  readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标志；影响范围：MultiRepoWorkspaceSection
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -1821,12 +2140,13 @@ function MultiRepoWorkspaceSection({
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
   readonly onOpenArchiveModal: (target: MultiRepoWorkspaceTarget) => void; // 改动原因：收窄多仓归档弹窗目标为必含 meta 类型；业务背景：配合 WorkspaceActionTarget 支持普通单仓；影响范围：MultiRepoWorkspaceSection
-  readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
+  readonly onOpenActionMenu: (target: WorkspaceActionTarget, event?: PressableTriggerEventLike) => void;
   readonly onRequestDetachRepo: (target: {
     readonly workspace: SidebarWorkspaceItem;
     readonly meta: MultiRepoMeta;
     readonly repo: RepoBinding;
   }) => void; // 改动原因：声明子仓行「移除服务」回调签名；业务背景：传递工作区与目标子仓打开移除弹窗；影响范围：MultiRepoWorkspaceSection
+  readonly onOpenAgentActionMenu?: (agent: SidebarAgentItem, event?: PressableTriggerEventLike) => void; // 改动原因：MOB001-T03/P2-1 声明打开直属/子会话操作菜单回调并透传触发事件；影响范围：MultiRepoWorkspaceSection
 }) {
   const queryClient = useQueryClient();
   const workspaceKey = toHostScopedKey(workspace.hostId, workspace.id);
@@ -1986,6 +2306,7 @@ function MultiRepoWorkspaceSection({
             backgroundColor: palette.background,
             paddingHorizontal: 6,
             paddingVertical: 1,
+            flexShrink: 0, // 改动原因：MOB001-T03 防止窄屏下 repos 计数胶囊被挤压折行；影响范围：MultiRepoWorkspaceSection 顶行
           }}
         >
           <Text style={{ fontSize: 11, color: palette.muted, fontVariant: ["tabular-nums"] }}>
@@ -2000,6 +2321,7 @@ function MultiRepoWorkspaceSection({
               backgroundColor: withHexAlpha(palette.warning, 0.16),
               paddingHorizontal: 4,
               paddingVertical: 1,
+              flexShrink: 0, // 改动原因：MOB001-T03 防止窄屏下变更数标签被挤压；影响范围：MultiRepoWorkspaceSection 顶行
             }}
           >
             <Text style={{ fontSize: 10, color: palette.warning, fontVariant: ["tabular-nums"] }}>
@@ -2007,9 +2329,10 @@ function MultiRepoWorkspaceSection({
             </Text>
           </View>
         ) : null}
-        {/* 行尾对齐 Atrium：平时仅显示状态点，hover 时原地替换为紧凑操作条（新建会话 / 安全归档 / 更多）；移动端纵向热区由 CompactActionIconButton 默认 hitSlop 保障 */}
+        {/* 行尾对齐 Atrium：桌面宽屏 hover 原地替换为紧凑操作条；移动/紧凑端常显状态点与方案 A 操作条（+ 与 ···） */}
         <RowTrailingStatusOrActions
           hovered={headerHovered}
+          alwaysShowActions={mobileOrCompact} // 改动原因：MOB001-T03 移动/紧凑端常显状态点与 +/···；影响范围：MultiRepoWorkspaceSection
           bucket={overallBucket}
           palette={palette}
           actions={
@@ -2019,20 +2342,24 @@ function MultiRepoWorkspaceSection({
                 iconName="Plus"
                 label={`在 ${displayTitle} 新建会话`}
                 disabled={creatingRepoKey === workspaceKey}
+                minTouchSize={mobileOrCompact ? 36 : undefined} // 改动原因：MOB001-T03 移动/紧凑端保障 >=36px 触控盒；影响范围：MultiRepoWorkspaceSection 顶行
                 palette={palette}
                 onPress={() => onCreateWorkspaceRootSession(workspace, meta)}
               />
-              <CompactActionIconButton
-                iconName="Archive"
-                label={`安全归档工作区 ${displayTitle}`}
-                palette={palette}
-                onPress={() => onOpenArchiveModal({ workspace, meta })}
-              />
+              {!mobileOrCompact ? ( // 改动原因：MOB001-T03 移动/紧凑端收敛为方案 A（+ 与 ···），桌面悬停保留原安全归档快捷按钮；业务背景：减少 390px 窄屏拥挤并降低误触；影响范围：MultiRepoWorkspaceSection 顶行
+                <CompactActionIconButton
+                  iconName="Archive"
+                  label={`安全归档工作区 ${displayTitle}`}
+                  palette={palette}
+                  onPress={() => onOpenArchiveModal({ workspace, meta })}
+                />
+              ) : null}
               <CompactActionIconButton
                 iconName="MoreHorizontal"
                 label={`多仓工作区 ${displayTitle} 操作菜单`}
+                minTouchSize={mobileOrCompact ? 36 : undefined} // 改动原因：MOB001-T03 移动/紧凑端保障 >=36px 触控盒；影响范围：MultiRepoWorkspaceSection 顶行
                 palette={palette}
-                onPress={() => onOpenActionMenu({ workspace, meta })}
+                onPress={(e) => onOpenActionMenu({ workspace, meta }, e)}
               />
             </>
           }
@@ -2065,6 +2392,7 @@ function MultiRepoWorkspaceSection({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至聚合区会话行；影响范围：MultiRepoWorkspaceSection
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -2073,6 +2401,7 @@ function MultiRepoWorkspaceSection({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu} // 改动原因：MOB001-T03 透传会话操作菜单回调；影响范围：MultiRepoWorkspaceSection
             />
           ))}
           {showUnassignedFoldRow ? ( // 改动原因：挂载点 3 渲染聚合根区方案 A 未活跃会话折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：MultiRepoWorkspaceSection
@@ -2276,6 +2605,7 @@ function MultiRepoWorkspaceSection({
                       iconName="Trash2" // 白名单删除服务图标
                       label={`移除服务 ${repo.alias}`} // 清晰无障碍标签供读屏与 E2E 定位
                       color={palette.muted} // 默认中性柔和色避免过度抢眼
+                      minTouchSize={mobileOrCompact ? 36 : undefined} // 改动原因：MOB001-T03 移动/紧凑端统一保障子仓操作按钮 >=36px 触控热区（16px 间距 > 12px 负边距零交叠）；影响范围：MultiRepoWorkspaceSection 子仓行
                       palette={palette} // 透传侧栏色板
                       onPress={() => onRequestDetachRepo({ workspace, meta, repo })} // 打开该子仓的 DetachRepoConfirmModal
                     />
@@ -2319,6 +2649,7 @@ function MultiRepoWorkspaceSection({
                         activeWorkspaceKey={activeWorkspaceKey}
                         activeAgentKey={activeAgentKey}
                         creatingRepoKey={creatingRepoKey}
+                        mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至子仓直属会话行；影响范围：MultiRepoWorkspaceSection
                         palette={palette}
                         onOpenWorkspace={onOpenWorkspace}
                         onOpenAgent={onOpenAgent}
@@ -2327,6 +2658,7 @@ function MultiRepoWorkspaceSection({
                         onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
                         onCreateRepoSession={onCreateRepoSession}
                         onOpenActionMenu={onOpenActionMenu}
+                        onOpenAgentActionMenu={onOpenAgentActionMenu} // 改动原因：MOB001-T03 透传会话操作菜单回调；影响范围：MultiRepoWorkspaceSection
                       />
                     ))}
                     {showRepoFoldRow && repoPartition ? ( // 改动原因：挂载点 4 渲染子仓内方案 A 未活跃会话折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：MultiRepoWorkspaceSection
@@ -2368,6 +2700,7 @@ function MultiRepoWorkspaceSection({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -2376,6 +2709,7 @@ function MultiRepoWorkspaceSection({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
         </View>
@@ -2387,7 +2721,7 @@ function MultiRepoWorkspaceSection({
 /**
  * 工作区直属根会话行（供多仓工作区直接渲染工作区直属会话与可展开子会话）。
  */
-function DirectWorkspaceAgentRow({
+export function DirectWorkspaceAgentRow({
   node,
   last,
   multiRepos,
@@ -2410,6 +2744,7 @@ function DirectWorkspaceAgentRow({
   activeWorkspaceKey,
   activeAgentKey,
   creatingRepoKey,
+  mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：决定行尾常显 ··· 打开操作菜单或桌面 hover 直归档；影响范围：DirectWorkspaceAgentRow
   palette,
   onOpenWorkspace,
   onOpenAgent,
@@ -2418,6 +2753,7 @@ function DirectWorkspaceAgentRow({
   onCreateWorkspaceRootSession,
   onCreateRepoSession,
   onOpenActionMenu,
+  onOpenAgentActionMenu, // 改动原因：MOB001-T03 接收直属会话 ··· 打开操作菜单回调；业务背景：移动端严禁一点即无确认直接归档；影响范围：DirectWorkspaceAgentRow
 }: {
   readonly node: AgentTreeNode<SidebarAgentItem>;
   readonly last: boolean;
@@ -2441,6 +2777,7 @@ function DirectWorkspaceAgentRow({
   readonly activeWorkspaceKey?: string | null;
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey?: string | null;
+  readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标记；影响范围：DirectWorkspaceAgentRow
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
@@ -2448,7 +2785,8 @@ function DirectWorkspaceAgentRow({
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
   readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
-  readonly onOpenActionMenu?: (target: WorkspaceActionTarget) => void;
+  readonly onOpenActionMenu?: (target: WorkspaceActionTarget, event?: PressableTriggerEventLike) => void;
+  readonly onOpenAgentActionMenu?: (agent: SidebarAgentItem, event?: PressableTriggerEventLike) => void; // 改动原因：MOB001-T03/P2-1 声明打开直属会话操作菜单回调并透传触发事件；影响范围：DirectWorkspaceAgentRow
 }) {
   const [hovered, setHovered] = useState(false);
   const { agent, children } = node;
@@ -2611,15 +2949,26 @@ function DirectWorkspaceAgentRow({
             ) : null}
             <RowTrailingStatusOrActions
               hovered={hovered}
+              alwaysShowActions={mobileOrCompact} // 改动原因：MOB001-T03 移动/紧凑端无需 hover 即常显状态点与 ···；影响范围：DirectWorkspaceAgentRow
               bucket={bucket}
               palette={palette}
               actions={
-                <CompactActionIconButton
-                  iconName="Archive"
-                  label={`归档会话 ${displayTitle}`} // BO-02：归档按钮标签同步包含 Bot 名称，保持可访问树唯一性
-                  palette={palette}
-                  onPress={() => onArchiveAgent(agent)}
-                />
+                mobileOrCompact ? ( // 改动原因：MOB001-T03 移动端统一常显 ··· 并经 ActionMenu 二次确认归档；业务背景：消除误触直接归档；影响范围：DirectWorkspaceAgentRow
+                  <CompactActionIconButton
+                    iconName="MoreHorizontal"
+                    label={`会话 ${displayTitle} 操作菜单`} // 清晰中文无障碍名（BO-02：同步包含 Bot 名称，保持可访问树唯一性）
+                    minTouchSize={36} // 满足 >=36px/dp 触控热区
+                    palette={palette}
+                    onPress={(e) => onOpenAgentActionMenu?.(agent, e)} // 打开含「归档会话」的 ActionMenu 并透传触发节点供焦点回落
+                  />
+                ) : (
+                  <CompactActionIconButton
+                    iconName="Archive"
+                    label={`归档会话 ${displayTitle}`} // BO-02：归档按钮标签同步包含 Bot 名称，保持可访问树唯一性
+                    palette={palette}
+                    onPress={() => onArchiveAgent(agent)}
+                  />
+                )
               }
             />
           </View>
@@ -2691,6 +3040,7 @@ function DirectWorkspaceAgentRow({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 将移动/紧凑端标志透传至子会话行；影响范围：DirectWorkspaceAgentRow
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -2699,6 +3049,7 @@ function DirectWorkspaceAgentRow({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu} // 改动原因：MOB001-T03 透传打开子会话操作菜单回调；影响范围：DirectWorkspaceAgentRow
             />
           ))}
           {derivedWorkspaces.map((derived, index) => (
@@ -2723,6 +3074,7 @@ function DirectWorkspaceAgentRow({
               activeWorkspaceKey={activeWorkspaceKey ?? null}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey ?? null}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -2731,6 +3083,7 @@ function DirectWorkspaceAgentRow({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
           {crossWorkspaceChildren.map((cross, index) => (
@@ -2760,6 +3113,7 @@ function DirectWorkspaceAgentRow({
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
+              mobileOrCompact={mobileOrCompact}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
               onOpenAgent={onOpenAgent}
@@ -2768,6 +3122,7 @@ function DirectWorkspaceAgentRow({
               onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
               onCreateRepoSession={onCreateRepoSession}
               onOpenActionMenu={onOpenActionMenu}
+              onOpenAgentActionMenu={onOpenAgentActionMenu}
             />
           ))}
         </>
@@ -2783,7 +3138,7 @@ const REMOTE_ARCHIVE_BLOCKED_MESSAGE = "无法确认远程主机的多仓分类�
  * - 复用现有单仓图标（单主会话用 `ProviderMark`，多会话/空工作区用 `FolderGit2`）
  * - 改动原因：单根分支 Archive 严格仅归档该会话，非单根分支移除紧邻 Plus 的破坏性工作区 Archive，两分支统一渲染 MoreHorizontal 菜单；业务背景：防止单会话卡片与 Plus 旁误删工作区/worktree；影响范围：SingleWorkspaceRow
  */
-function SingleWorkspaceRow({
+export function SingleWorkspaceRow({
   workspace,
   meta,
   capabilities,
@@ -2808,6 +3163,8 @@ function SingleWorkspaceRow({
   activeAgentKey,
   creatingSession,
   creatingRepoKey,
+  createLocked = false, // 改动原因：Spec P1-2 新增快捷创建后置跳转失败 3000ms 可见禁用标记；影响范围：SingleWorkspaceRow 行尾 + 按钮
+  mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：驱动单主会话与多/空双分支常显 +/··· 并转发至子会话行；影响范围：SingleWorkspaceRow
   palette,
   onOpenWorkspace,
   onOpenAgent,
@@ -2816,6 +3173,7 @@ function SingleWorkspaceRow({
   onCreateRepoSession,
   onOpenActionMenu,
   onArchiveAgent,
+  onOpenAgentActionMenu, // 改动原因：MOB001-T03 透传子会话 ··· 打开操作菜单回调；影响范围：SingleWorkspaceRow
 }: {
   readonly workspace: SidebarWorkspaceItem;
   readonly meta: MultiRepoMeta | null;
@@ -2841,14 +3199,17 @@ function SingleWorkspaceRow({
   readonly activeAgentKey: string | null;
   readonly creatingSession: boolean;
   readonly creatingRepoKey?: string | null;
+  readonly createLocked?: boolean; // 后置 openAgent 失败冷却锁期内为 true，3000ms 后自动恢复
+  readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标志；影响范围：SingleWorkspaceRow
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onCreateWorkspaceSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
   readonly onCreateRepoSession?: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
-  readonly onOpenActionMenu: (target: WorkspaceActionTarget) => void;
+  readonly onOpenActionMenu: (target: WorkspaceActionTarget, event?: PressableTriggerEventLike) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
+  readonly onOpenAgentActionMenu?: (agent: SidebarAgentItem, event?: PressableTriggerEventLike) => void; // 改动原因：MOB001-T03/P2-1 声明子会话操作菜单回调并透传触发事件；影响范围：SingleWorkspaceRow
 }) {
   const [hovered, setHovered] = useState(false);
   const workspaceKey = toHostScopedKey(workspace.hostId, workspace.id);
@@ -3000,6 +3361,7 @@ function SingleWorkspaceRow({
               />
               <RowTrailingStatusOrActions
                 hovered={hovered}
+                alwaysShowActions={mobileOrCompact} // 改动原因：MOB001-T03 移动/紧凑端常显状态点与 +/···；影响范围：SingleWorkspaceRow 单根分支
                 bucket={bucket}
                 palette={palette}
                 actions={
@@ -3007,18 +3369,21 @@ function SingleWorkspaceRow({
                     <CompactActionIconButton
                       iconName="Plus"
                       label={`在 ${title} 新建会话`}
-                      disabled={creatingSession}
+                      disabled={creatingSession || createLocked}
+                      minTouchSize={mobileOrCompact ? 36 : undefined} // 改动原因：MOB001-T03 保障移动/紧凑端 >=36px 触控热区；影响范围：SingleWorkspaceRow 单根分支
                       palette={palette}
                       onPress={() => onCreateWorkspaceSession(workspace, meta)}
                     />
-                    {/* 改动原因：P0 单会话紧凑卡片严格分离「归档会话」与「归档工作区」；业务背景：点击行尾 Archive 仅归档该会话，不再误删整个工作区或绑定工作区 archiveDisabled；影响范围：SingleWorkspaceRow 单根分支 */}
-                    <CompactActionIconButton
-                      iconName="Archive"
-                      label={`归档会话 ${agent.title?.trim() || agent.provider}`} // 明确标识仅归档当前会话
-                      palette={palette}
-                      onPress={() => onArchiveAgent(agent)} // 仅触发会话归档，绝不调用工作区归档
-                    />
-                    {/* 改动原因：无论 meta 是否存在均渲染单个 MoreHorizontal 入口；业务背景：将工作区级操作（含安全归档工作区与原生单仓升级）统一收敛至操作菜单，且保留单仓无障碍标签兼容 E2E 与 AST 守卫；影响范围：SingleWorkspaceRow 单根分支 */}
+                    {/* 改动原因：P0 单会话紧凑卡片严格分离「归档会话」与「归档工作区」；MOB001-T03 移动/紧凑端收敛为方案 A（+ 与 ···），桌面悬停保留原单根快捷归档按钮；影响范围：SingleWorkspaceRow 单根分支 */}
+                    {!mobileOrCompact ? (
+                      <CompactActionIconButton
+                        iconName="Archive"
+                        label={`归档会话 ${agent.title?.trim() || agent.provider}`} // 明确标识仅归档当前会话
+                        palette={palette}
+                        onPress={() => onArchiveAgent(agent)} // 仅触发会话归档，绝不调用工作区归档
+                      />
+                    ) : null}
+                    {/* 改动原因：无论 meta 是否存在均渲染单个 MoreHorizontal 入口；MOB001-T03 透传 singleRootAgent 供菜单区分「归档当前会话」与「安全归档工作区」；影响范围：SingleWorkspaceRow 单根分支 */}
                     <CompactActionIconButton
                       iconName="MoreHorizontal"
                       label={
@@ -3026,15 +3391,16 @@ function SingleWorkspaceRow({
                           ? `聚合工作区 ${title} 操作菜单` // 聚合工作区菜单文案
                           : `单仓工作区 ${title} 操作菜单` // 改动原因：保留「单仓工作区 ... 操作菜单」供 MRS-001 E2E 精确匹配，同时包含「工作区 ${title} 操作菜单」子串通过单仓归档 AST 守卫；影响范围：SingleWorkspaceRow
                       }
+                      minTouchSize={mobileOrCompact ? 36 : undefined} // 改动原因：MOB001-T03 保障移动/紧凑端 >=36px 触控热区；影响范围：SingleWorkspaceRow 单根分支
                       palette={palette}
-                      onPress={() => onOpenActionMenu({ workspace, meta })} // 透传 workspace 与可选 meta 打开统一操作菜单
+                      onPress={(e) => onOpenActionMenu({ workspace, meta, singleRootAgent: agent }, e)} // 透传 workspace、可选 meta、单主会话与触发节点（单调用保持 AST 守卫）
                     />
                   </>
                 }
               />
             </View>
 
-            {resolvedBranch || isLinkedWorktree ? ( // 改动原因：改用 resolvedBranch 判断是否渲染分支徽章；业务背景：1-repo 容器 workspace.branch 为空且 kind 为 directory，需依据 meta.repos[0].branch 渲染（TC-MRS001-15）；影响范围：SingleWorkspaceRow 单会话分支
+            {resolvedBranch || isLinkedWorktree ? ( // 改动原因：改用 resolvedBranch 判断是否渲染分支徽章；业务背景：1-repo 容器空/多会话态需依据 meta.repos[0].branch 渲染（TC-MRS001-15）；影响范围：SingleWorkspaceRow 单会话分支
               <WorktreeBadge
                 branch={branchLabel}
                 worktreeName={worktreeName}
@@ -3097,6 +3463,7 @@ function SingleWorkspaceRow({
                 activeWorkspaceKey={activeWorkspaceKey}
                 activeAgentKey={activeAgentKey}
                 creatingRepoKey={creatingRepoKey}
+                mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至单仓下级子会话；影响范围：SingleWorkspaceRow 单根分支
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
                 onOpenAgent={onOpenAgent}
@@ -3105,6 +3472,7 @@ function SingleWorkspaceRow({
                 onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
                 onCreateRepoSession={onCreateRepoSession}
                 onOpenActionMenu={onOpenActionMenu}
+                onOpenAgentActionMenu={onOpenAgentActionMenu} // 改动原因：MOB001-T03 透传子会话操作菜单回调；影响范围：SingleWorkspaceRow 单根分支
               />
             ))}
             {derivedWorkspaces.map((derived, index) => (
@@ -3129,6 +3497,8 @@ function SingleWorkspaceRow({
                 activeWorkspaceKey={activeWorkspaceKey}
                 activeAgentKey={activeAgentKey}
                 creatingRepoKey={creatingRepoKey ?? null}
+                createLocked={createLocked}
+                mobileOrCompact={mobileOrCompact}
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
                 onOpenAgent={onOpenAgent}
@@ -3137,6 +3507,7 @@ function SingleWorkspaceRow({
                 onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
                 onCreateRepoSession={onCreateRepoSession}
                 onOpenActionMenu={onOpenActionMenu}
+                onOpenAgentActionMenu={onOpenAgentActionMenu}
               />
             ))}
             {crossWorkspaceChildren.map((cross, index) => (
@@ -3166,6 +3537,7 @@ function SingleWorkspaceRow({
                 activeWorkspaceKey={activeWorkspaceKey}
                 activeAgentKey={activeAgentKey}
                 creatingRepoKey={creatingRepoKey}
+                mobileOrCompact={mobileOrCompact}
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
                 onOpenAgent={onOpenAgent}
@@ -3174,6 +3546,7 @@ function SingleWorkspaceRow({
                 onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
                 onCreateRepoSession={onCreateRepoSession}
                 onOpenActionMenu={onOpenActionMenu}
+                onOpenAgentActionMenu={onOpenAgentActionMenu}
               />
             ))}
           </>
@@ -3201,6 +3574,8 @@ function SingleWorkspaceRow({
             activeWorkspaceKey={activeWorkspaceKey}
             activeAgentKey={activeAgentKey}
             creatingRepoKey={creatingRepoKey ?? null}
+            createLocked={createLocked}
+            mobileOrCompact={mobileOrCompact}
             palette={palette}
             onOpenWorkspace={onOpenWorkspace}
             onOpenAgent={onOpenAgent}
@@ -3209,6 +3584,7 @@ function SingleWorkspaceRow({
             onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
             onCreateRepoSession={onCreateRepoSession}
             onOpenActionMenu={onOpenActionMenu}
+            onOpenAgentActionMenu={onOpenAgentActionMenu}
           />
         ))}
       </View>
@@ -3286,6 +3662,7 @@ function SingleWorkspaceRow({
             />
             <RowTrailingStatusOrActions
               hovered={hovered}
+              alwaysShowActions={mobileOrCompact} // 改动原因：MOB001-T03 移动/紧凑端常显状态点与 +/···；影响范围：SingleWorkspaceRow 非单根分支
               bucket={overallBucket}
               palette={palette}
               actions={
@@ -3293,7 +3670,8 @@ function SingleWorkspaceRow({
                   <CompactActionIconButton
                     iconName="Plus"
                     label={`在 ${title} 新建会话`}
-                    disabled={creatingSession}
+                    disabled={creatingSession || createLocked}
+                    minTouchSize={mobileOrCompact ? 36 : undefined} // 改动原因：MOB001-T03 保障移动/紧凑端 >=36px 触控热区；影响范围：SingleWorkspaceRow 非单根分支
                     palette={palette}
                     onPress={() => onCreateWorkspaceSession(workspace, meta)}
                   />
@@ -3305,8 +3683,9 @@ function SingleWorkspaceRow({
                         ? `聚合工作区 ${title} 操作菜单` // 聚合工作区菜单文案
                         : `单仓工作区 ${title} 操作菜单` // 改动原因：保留「单仓工作区 ... 操作菜单」供 MRS-001 E2E 精确匹配，同时包含「工作区 ${title} 操作菜单」子串通过单仓归档 AST 守卫；影响范围：SingleWorkspaceRow
                     }
+                    minTouchSize={mobileOrCompact ? 36 : undefined} // 改动原因：MOB001-T03 保障移动/紧凑端 >=36px 触控热区；影响范围：SingleWorkspaceRow 非单根分支
                     palette={palette}
-                    onPress={() => onOpenActionMenu({ workspace, meta })} // 统一收敛工作区归档与升级至操作菜单
+                    onPress={(e) => onOpenActionMenu({ workspace, meta }, e)} // 统一收敛工作区归档与升级并透传触发节点（单调用保持 AST 守卫）
                   />
                 </>
               }
@@ -3348,6 +3727,7 @@ function SingleWorkspaceRow({
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
           creatingRepoKey={creatingRepoKey}
+          mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至多会话分支；影响范围：SingleWorkspaceRow 非单根分支
           palette={palette}
           onOpenWorkspace={onOpenWorkspace}
           onOpenAgent={onOpenAgent}
@@ -3356,6 +3736,7 @@ function SingleWorkspaceRow({
           onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
           onCreateRepoSession={onCreateRepoSession}
           onOpenActionMenu={onOpenActionMenu}
+          onOpenAgentActionMenu={onOpenAgentActionMenu} // 改动原因：MOB001-T03 透传会话操作菜单回调；影响范围：SingleWorkspaceRow 非单根分支
         />
       ))}
       {safeChildWorkspaces.map((childWs, index) => (
@@ -3380,6 +3761,8 @@ function SingleWorkspaceRow({
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
           creatingRepoKey={creatingRepoKey ?? null}
+          createLocked={createLocked}
+          mobileOrCompact={mobileOrCompact}
           palette={palette}
           onOpenWorkspace={onOpenWorkspace}
           onOpenAgent={onOpenAgent}
@@ -3388,6 +3771,7 @@ function SingleWorkspaceRow({
           onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
           onCreateRepoSession={onCreateRepoSession}
           onOpenActionMenu={onOpenActionMenu}
+          onOpenAgentActionMenu={onOpenAgentActionMenu}
         />
       ))}
       {showWorkspaceFoldRow ? ( // 改动原因：挂载点 2 在多根单仓末尾挂载带真实 TreeConnectors(depth=0, continues=[]) 的方案 A 折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：SingleWorkspaceRow
@@ -3420,6 +3804,7 @@ function ProjectGroupSection({
   expandedInactiveGroups, // 改动原因：接收未活跃折叠条局部内存展开态；业务背景：挂载点 1；影响范围：ProjectGroupSection
   onToggleInactiveGroup, // 改动原因：接收未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
   searchLocked = false,
+  mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：使项目分组头 `+` 在移动端同步保障 >=36px 触控热区；影响范围：ProjectGroupSection
   palette,
   onToggleCollapse,
   onNewWorkspaceInProject,
@@ -3433,6 +3818,7 @@ function ProjectGroupSection({
   readonly expandedInactiveGroups: Readonly<Record<string, true>>; // 改动原因：声明未活跃折叠条局部内存状态映射；业务背景：挂载点 1；影响范围：ProjectGroupSection
   readonly onToggleInactiveGroup: (groupKey: string) => void; // 改动原因：声明未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
   readonly searchLocked?: boolean;
+  readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标志；影响范围：ProjectGroupSection
   readonly palette: AtriumPalette;
   readonly onToggleCollapse: (groupKey: string) => void;
   readonly onNewWorkspaceInProject: (
@@ -3499,8 +3885,9 @@ function ProjectGroupSection({
         <CompactActionIconButton
           iconName="Plus"
           label={`在 ${group.displayName} 新建工作区`}
-          // 合并移动端适配：将 59cad13 对项目分组头新建工作区按钮的 44x44px 触控热区迁移至 main 重构后的 ProjectGroupSection（20x20 + 12*2）；影响范围：单仓项目分组头 `+` 按钮
+          // 合并移动端适配：将 59cad13 对项目分组头新建工作区按钮的 44x44px 触控热区迁移至 main 重构后的 ProjectGroupSection（20x20 + 12*2）；MOB001-T03 补充 Web/RN 真实 >=36px 盒模型；影响范围：单仓项目分组头 `+` 按钮
           hitSlop={12}
+          minTouchSize={mobileOrCompact ? 36 : undefined}
           palette={palette}
           onPress={() => onNewWorkspaceInProject(group)}
         />
@@ -3562,6 +3949,7 @@ export function MultiRepoSidebar({
   layout,
   active,
   navigation,
+  dismiss, // 改动原因：MOB001-T02 解构宿主抽屉收起回调 dismiss；业务背景：透传至 navigateAndDismiss 与三类创建流在移动/紧凑端导航成功后收起抽屉；影响范围：MultiRepoSidebar 全导航入口
   onOpenCreateScreen,
   onOpenAiCreateScreen, // 改动原因：解构「AI 建区」回调；业务背景：MRA-001 T4；影响范围：MultiRepoSidebar 工具栏
   onOpenChangesPanel,
@@ -3582,6 +3970,11 @@ export function MultiRepoSidebar({
   }, []); // 作用范围仅当前侧栏实例。
   const [hostNavState, setHostNavState] = useState({ available: false, itemCount: 0 }); // 默认隐藏入口，直到宿主导航可定位。
   const hostNavController = useRef<ReturnType<typeof createHostHeaderNavCollapseController> | null>(null); // 保存当前视图实例的控制器。
+  const quickCreateLockUntilRef = useRef<Map<string, number>>(new Map()); // 改动原因：MOB001-T02/Spec P1-2 新增 #8 快捷创建 3000ms 同 key 防重送锁；业务背景：仅后置 openAgent 抛错时 3 秒内禁重发创建 RPC；影响范围：handleCreateRepoSession 与 handleCreateWorkspaceSession
+  const inFlightQuickCreateRef = useRef<{ readonly key: string; readonly token: number } | null>(null); // 改动原因：Standards P1-1 同步快捷创建所有权锁；业务背景：独立于弹窗 creatingRepoKey，防同渲染双击且不被弹窗取消误杀；影响范围：#8 双快捷入口
+  const quickCreateTokenSeqRef = useRef(0); // 快捷创建单调请求令牌序列，防止旧请求释放新请求所有权
+  const quickCreateLockTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map()); // 暂存各 key 自动恢复定时器，便于覆盖与组件卸载清理
+  const isMountedRef = useRef(true); // 改动原因：Spec P1-2/P2-1 追踪侧边栏挂载状态；业务背景：阻断卸载后晚回包写状态、新建 3000ms 锁或回落焦点；影响范围：快捷创建与焦点恢复
 
   useEffect(() => { // 随插件侧边栏挂载安装宿主联动。
     const controller = createHostHeaderNavCollapseController({ // 由控制器处理 Web 平台守卫。
@@ -3639,6 +4032,9 @@ export function MultiRepoSidebar({
     [configuredHosts, hostDirectoryQuery.data],
   );
 
+  const mobileOrCompact = isMobileOrCompact(layout); // 改动原因：MOB001-T03 统一计算移动/紧凑端形态标识；业务背景：驱动 4 组件 5 处行尾常显方案 A 操作条与 >=36px 热区；影响范围：MultiRepoSidebar 全列表渲染
+  const webCompactFocusEnabled = hasWebDom(layout) && layout?.compact === true; // 改动原因：MOB001-T03 判定 Web/compact 焦点回落与 Escape 关闭守卫；业务背景：原生端即使有 polyfill 也不触达 DOM；影响范围：ActionMenu 打开/关闭/Escape 监听
+
   const [searchQuery, setSearchQuery] = useState("");
   const [chatCollapsed, setChatCollapsed] = useState(false); // 改动原因：自由对话固定区使用独立侧栏本地会话折叠态（默认展开）；业务背景：BO-02 支持自由对话与 Bots 各自独立折叠/展开且不改持久化契约；影响范围：MultiRepoSidebar 自由对话固定区
   const [botsCollapsed, setBotsCollapsed] = useState(false); // 改动原因：Bots 固定区使用侧栏本地会话折叠态（默认展开）；业务背景：BO-02 支持折叠/展开 Bots 会话列表且不改 ui-store 持久化契约；影响范围：MultiRepoSidebar 固定 Bots 区
@@ -3653,7 +4049,134 @@ export function MultiRepoSidebar({
       return { ...prev, [groupKey]: true }; // 写入 true 展开当前作用域未活跃条目
     }); // 结束状态更新
   }, []); // 无外部依赖保持引用稳定
-  const [menuTarget, setMenuTarget] = useState<WorkspaceActionTarget | null>(null);
+  const [menuTarget, setMenuTarget] = useState<SidebarActionMenuTarget | null>(null);
+  const menuTriggerRef = useRef<WebFocusableElementLike | null>(null); // 改动原因：MOB001-T03 暂存 Web/compact 下打开 ActionMenu 前的触发元素；业务背景：菜单取消/Escape/非跳转动作关闭后准确回落焦点；影响范围：ActionMenu
+  const restoreFocusOnCloseRef = useRef(false); // 改动原因：MOB001-T03 标记本次关闭是否需要回落焦点；业务背景：打开二级弹窗或导航跳转时抑制回落防抢焦；影响范围：ActionMenu
+  const preserveTriggerRef = useRef(false); // 改动原因：P2-1 标记菜单快捷创建关窗期间暂存触发节点；业务背景：待创建/跳转结果明确留栏或离栏后再恢复或释放焦点；影响范围：ActionMenu
+  const menuOpenRef = useRef(false); // 改动原因：P2-1 同步记录 ActionMenu 开闭态；业务背景：重开菜单时阻断先前挂起的延迟焦点恢复抢焦；影响范围：scheduleTriggerFocusRestore
+  const focusRestoreRafRef = useRef<number | null>(null); // 改动原因：P2-1 保存挂起的 rAF 焦点恢复句柄；业务背景：卸载或重开菜单时取消；影响范围：ActionMenu
+  const focusRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null); // 改动原因：P2-1 保存挂起的宏任务焦点恢复定时器；业务背景：卸载或重开菜单时取消；影响范围：ActionMenu
+  const wasMenuOpenRef = useRef(false); // 改动原因：MOB001-T03 追踪 menuTarget 开->关状态跳变；业务背景：确保在 React 提交 Modal 关闭后再触发 focus()；影响范围：ActionMenu
+
+  const cancelPendingFocusRestore = useCallback(() => { // 改动原因：P2-1 统一取消尚未执行的 rAF/宏任务焦点恢复；业务背景：组件卸载、重开菜单或确认跳离时避免残留任务抢焦；影响范围：ActionMenu
+    if (focusRestoreRafRef.current !== null) {
+      const win = (globalThis as WebDomGlobalBridge).window; // 安全读取可选浏览器 cancelAnimationFrame
+      win?.cancelAnimationFrame?.(focusRestoreRafRef.current); // 取消挂起动画帧回调
+      focusRestoreRafRef.current = null; // 清空帧句柄
+    }
+    if (focusRestoreTimerRef.current !== null) {
+      clearTimeout(focusRestoreTimerRef.current); // 取消挂起宏任务定时器
+      focusRestoreTimerRef.current = null; // 清空定时器句柄
+    }
+  }, []);
+
+  const scheduleTriggerFocusRestore = useCallback( // 改动原因：P2-1 延迟回落焦点至 Modal 卸载及同 tick RNW 遮罩抢焦之后；业务背景：修复真机/Chrome 点击遮罩后焦点留在底部面板背景的竞争；影响范围：Web/compact 焦点管理
+    (trigger: WebFocusableElementLike | null) => {
+      cancelPendingFocusRestore(); // 每次调度前先清理上一笔未决恢复任务
+      if (!hasWebDom(layout) || layout?.compact !== true || !trigger) return; // 仅在 Web/compact 且存在触发节点时才安排恢复
+      const runRestore = () => {
+        focusRestoreTimerRef.current = null; // 清空当前已触发定时器句柄
+        if (!isMountedRef.current || menuOpenRef.current || trigger.isConnected === false) return; // 校验未卸载、菜单未重开且触发节点仍在 DOM
+        trigger.focus?.(); // 精准回落焦点到原触发按钮
+      };
+      const win = (globalThis as WebDomGlobalBridge).window; // 经桥接安全读取 window
+      if (typeof win?.requestAnimationFrame === "function") {
+        focusRestoreRafRef.current = win.requestAnimationFrame(() => { // 等待一帧 Modal 卸载提交后再进宏任务越过同步遮罩抢焦
+          focusRestoreRafRef.current = null;
+          if (!isMountedRef.current || menuOpenRef.current) return; // 若帧间已卸载或重开菜单则中止
+          focusRestoreTimerRef.current = setTimeout(runRestore, 0);
+        });
+        return;
+      }
+      focusRestoreTimerRef.current = setTimeout(runRestore, 0); // 无 rAF 宿主（如 Node 单测）直接走宏任务延迟回落
+    },
+    [cancelPendingFocusRestore, layout],
+  );
+
+  const closeActionMenu = useCallback( // 改动原因：MOB001-T03/P2-1 统一收口 ActionMenu 关闭与焦点回落意向标记；业务背景：支持快捷创建先关窗再按结果留栏恢复或离栏抑制；影响范围：ActionMenu
+    ({ restoreFocus, preserveTrigger = false }: { readonly restoreFocus: boolean; readonly preserveTrigger?: boolean }) => {
+      menuOpenRef.current = false; // 同步置为关闭态，允许后续延迟恢复生效
+      if (!restoreFocus) { // 若将打开二级弹窗或导航跳转，按需保留或清空触发节点引用
+        restoreFocusOnCloseRef.current = false; // 阻断关窗后置 effect 立即调度 focus()
+        preserveTriggerRef.current = preserveTrigger; // 快捷创建留栏/离栏未决期间暂存触发引用
+        if (!preserveTrigger) {
+          menuTriggerRef.current = null; // 释放节点引用避免内存滞留
+          cancelPendingFocusRestore(); // 确认跳转或打开二级弹窗时取消任何挂起焦点恢复
+        }
+      } else {
+        preserveTriggerRef.current = false; // 普通取消/Escape/非跳转动作按标准路径收口
+        if (webCompactFocusEnabled && menuTriggerRef.current) { // 仅 Web/compact 门控下且已捕获触发元素时标记关闭后回落
+          restoreFocusOnCloseRef.current = true; // 交由关窗提交后的 useEffect 调度延迟 focus()
+        }
+      }
+      setMenuTarget(null); // 触发 Modal 由开转关，驱使焦点回落 effect 在卸载弹窗后生效
+      setMenuDetachPickerOpen(false); // 关闭菜单时联动重置「移除服务」二级展开态，防止下次打开任何菜单残留展开状态
+    },
+    [cancelPendingFocusRestore, webCompactFocusEnabled],
+  );
+
+  const handleOpenActionMenu = useCallback( // 改动原因：MOB001-T03/P2-1 封装工作区操作菜单打开器；业务背景：在 Web/compact 下先于 state 更新优先从事件 currentTarget 捕获触发按钮并取消挂起回落；影响范围：MultiRepoWorkspaceSection 与 SingleWorkspaceRow
+    (target: WorkspaceActionTarget, event?: PressableTriggerEventLike) => {
+      cancelPendingFocusRestore(); // 重开菜单时取消上一轮未执行的焦点恢复
+      menuOpenRef.current = true; // 同步标记菜单处于打开态
+      preserveTriggerRef.current = false; // 清除上一次快捷创建遗留的保留标记
+      menuTriggerRef.current = captureWebCompactTriggerElement(layout, event); // 原生端短路返回 null，Web/compact 优先记下原 ··· 按钮节点
+      restoreFocusOnCloseRef.current = Boolean(menuTriggerRef.current); // 仅成功捕获有效节点时预设可回落标志
+      setMenuDetachPickerOpen(false); // 切换菜单目标时同步清零成员选择器展开态
+      setMenuTarget(target); // 写入新工作区菜单目标打开弹窗
+    },
+    [cancelPendingFocusRestore, layout],
+  );
+
+  const handleOpenAgentActionMenu = useCallback( // 改动原因：MOB001-T03/P2-1 新增直属/子会话操作菜单打开器；业务背景：在 Web/compact 下优先捕获触发按钮并取消挂起回落；影响范围：DirectWorkspaceAgentRow 与 SubAgentBranch
+    (agent: SidebarAgentItem, event?: PressableTriggerEventLike) => {
+      cancelPendingFocusRestore(); // 重开菜单时取消上一轮未执行的焦点恢复
+      menuOpenRef.current = true; // 同步标记菜单处于打开态
+      preserveTriggerRef.current = false; // 清除上一次快捷创建遗留的保留标记
+      menuTriggerRef.current = captureWebCompactTriggerElement(layout, event); // 原生端短路返回 null，Web/compact 优先记下原 ··· 按钮节点
+      restoreFocusOnCloseRef.current = Boolean(menuTriggerRef.current); // 仅成功捕获有效节点时预设可回落标志
+      setMenuDetachPickerOpen(false); // 确保会话菜单不沿用工作区菜单的成员选择器展开态
+      setMenuTarget({ kind: "agent", agent }); // 写入会话操作菜单目标打开弹窗
+    },
+    [cancelPendingFocusRestore, layout],
+  );
+
+  useEffect(() => { // 改动原因：MOB001-T03 为 Web/compact 下的 ActionMenu 绑定全局 Escape 键关闭监听；业务背景：监听归属 globalThis.window，受 webCompactFocusEnabled 门控保证原生端绝对不触碰 window；影响范围：ActionMenu 键盘可访问性
+    if (!menuTarget || !webCompactFocusEnabled) return; // 菜单未开或非 Web/compact 时直接退出，避免空挂全局监听
+    const win = (globalThis as WebDomGlobalBridge).window; // 通过安全桥接读取 window，符合跨端 AST 审计
+    if (!win || typeof win.addEventListener !== "function" || typeof win.removeEventListener !== "function") {
+      return; // 宿主环境无完整监听接口时安全降级退出
+    }
+    const handleKeyDown = (event: WebEscapeEventLike) => {
+      if (event.key !== "Escape") return; // 仅响应 Escape 键关闭菜单，放行其他键盘输入
+      event.preventDefault?.(); // 阻止浏览器或外层抽屉的默认 Escape 行为
+      event.stopPropagation?.(); // 阻断冒泡，防止单次按 Escape 同时关掉外层侧栏抽屉
+      closeActionMenu({ restoreFocus: true }); // 按 Escape 取消菜单并回落焦点到原触发按钮
+    };
+    win.addEventListener("keydown", handleKeyDown); // 菜单打开期间绑定全局 keydown 监听
+    return () => {
+      win.removeEventListener?.("keydown", handleKeyDown); // 菜单关闭、布局切离 Web/compact 或组件卸载时以同一引用解绑，防止泄漏
+    };
+  }, [closeActionMenu, menuTarget, webCompactFocusEnabled]);
+
+  useEffect(() => { // 改动原因：MOB001-T03/P2-1 在 ActionMenu 由开转关且 Modal 提交卸载后延迟调度焦点回落；业务背景：避让同 tick 遮罩抢焦并校验 isConnected !== false；影响范围：Web/compact 焦点管理
+    const isOpen = Boolean(menuTarget);
+    menuOpenRef.current = isOpen; // 同步最新开关状态供挂起定时器检查
+    if (wasMenuOpenRef.current && !isOpen) { // 仅在菜单由打开态转关闭态的提交后执行回落
+      const trigger = menuTriggerRef.current; // 取出此前捕获的触发节点
+      const shouldRestore = restoreFocusOnCloseRef.current; // 读取本次关闭是否允许回落（二级弹窗/跳转场景已被设为 false）
+      const shouldPreserveTrigger = preserveTriggerRef.current; // 读取是否由菜单快捷创建暂存触发引用
+      preserveTriggerRef.current = false; // 复位单次关窗保留标记
+      restoreFocusOnCloseRef.current = false; // 复位焦点回落意向标记
+      if (!shouldPreserveTrigger) {
+        menuTriggerRef.current = null; // 常规关闭立即清零引用，防止后续重渲染重复聚焦
+      }
+      if (shouldRestore && webCompactFocusEnabled && trigger && trigger.isConnected !== false) { // 原生隔离 + DOM 存活双重守卫
+        scheduleTriggerFocusRestore(trigger); // 经 rAF/setTimeout(0) 越过遮罩抢焦竞争后精准回落焦点
+      }
+    }
+    wasMenuOpenRef.current = isOpen; // 更新上一轮菜单开闭状态快照
+  }, [menuTarget, scheduleTriggerFocusRestore, webCompactFocusEnabled]);
   const [attachTarget, setAttachTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 改动原因：使用必含 meta 的多仓目标类型；业务背景：确保挂载兄弟仓仅作用于聚合工作区；影响范围：MultiRepoSidebar
   const [detachTarget, setDetachTarget] = useState<{
     readonly workspace: SidebarWorkspaceItem;
@@ -3665,8 +4188,42 @@ export function MultiRepoSidebar({
   const [upgradeTarget, setUpgradeTarget] = useState<SidebarWorkspaceItem | null>(null); // 改动原因：持有当前待升级的原生单仓工作区目标（MRS-001 T4-B）；业务背景：驱动 UpgradeToMultiRepoModal 显隐；影响范围：MultiRepoSidebar
   const [menuDetachPickerOpen, setMenuDetachPickerOpen] = useState(false); // 改动原因：控制多仓操作菜单内「移除服务」成员选择子列表展开态（MRS-001 切片 4C）；业务背景：从工作区菜单按目标服务打开 DetachRepoConfirmModal；影响范围：MultiRepoSidebar 操作菜单弹窗
   const [createSessionTarget, setCreateSessionTarget] = useState<CreateSessionTarget | null>(null); // 控制多仓新建会话选智能体/Profile 弹窗目标与开关
-  const [creatingRepoKey, setCreatingRepoKey] = useState<string | null>(null);
+  const [creatingRepoKey, setCreatingRepoKey] = useState<string | null>(null); // 仅归属 CreateSessionModal 提交态，与快捷创建所有权隔离
+  const [quickCreatingKey, setQuickCreatingKey] = useState<string | null>(null); // 派生自 inFlightQuickCreateRef 的快捷创建在途 UI 忙碌键
+  const [quickCreateLockedKeys, setQuickCreateLockedKeys] = useState<Readonly<Record<string, true>>>({}); // 后置 openAgent 失败 3000ms 可见禁用映射表
   const [openingChat, setOpeningChat] = useState(false);
+
+  // Spec P1-2：仅在快捷创建后置 openAgent 抛错时激活同 key 3000ms 可见禁用，并在到期或卸载时自动恢复/清理定时器
+  const scheduleQuickCreatePostNavLock = useCallback((actionKey: string) => {
+    if (!isMountedRef.current) return; // 卸载后严禁再写入锁定状态或新建 3000ms 恢复定时器
+    const existingTimer = quickCreateLockTimersRef.current.get(actionKey);
+    if (existingTimer) clearTimeout(existingTimer);
+    setQuickCreateLockedKeys((prev) => (prev[actionKey] ? prev : { ...prev, [actionKey]: true }));
+    const timer = setTimeout(() => {
+      quickCreateLockTimersRef.current.delete(actionKey);
+      if (!isMountedRef.current) return; // 卸载后到期禁止写回 React 状态
+      setQuickCreateLockedKeys((prev) => {
+        if (!prev[actionKey]) return prev;
+        const next = { ...prev };
+        delete next[actionKey];
+        return next;
+      });
+    }, QUICK_CREATE_LOCK_MS);
+    quickCreateLockTimersRef.current.set(actionKey, timer);
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true; // 支持 StrictMode 重复挂载时恢复挂载标志
+    const timers = quickCreateLockTimersRef.current;
+    return () => { // 侧边栏卸载时先置卸载标志再清理全部尚未触发的定时器与挂起焦点任务
+      isMountedRef.current = false; // 阻断晚回包继续写 React 状态、建锁计时器或恢复焦点
+      cancelPendingFocusRestore(); // 卸载时取消挂起的 rAF/setTimeout 焦点恢复任务
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, [cancelPendingFocusRestore]);
 
   // 借助 groupBy 投影从 SDK 公开 Hook 实时提取工作区与 Agent 字段
   const workspaceGroups = useWorkspaces({
@@ -4148,13 +4705,23 @@ export function MultiRepoSidebar({
       chatProjects[0] ??
       null;
     if (preferredChatProject) {
-      navigation.openProject(preferredChatProject);
+      try { // 改动原因：MOB001-T02 为 #3 新建对话打开项目接入 navigateAndDismiss 与异常提示；业务背景：仅移动/紧凑态且导航未抛错后收起侧栏抽屉；影响范围：handleNewChat
+        navigateAndDismiss(() => navigation.openProject(preferredChatProject), dismiss, layout); // 经统一守卫打开自由对话项目
+      } catch (error) { // 捕获同步导航异常避免静默失败且不调用 dismiss
+        const message = error instanceof Error ? error.message : String(error); // 提取错误消息
+        toast.show(`打开自由对话失败: ${message}`, { variant: "error" }); // 展示错误提示
+      } // 结束导航异常隔离
       return;
     }
 
     const chatWs = sidebarModel.chatEntries[0]?.workspace ?? null;
     if (chatWs) {
-      navigation.openWorkspace(chatWs.ref);
+      try { // 改动原因：MOB001-T02 为 #3 新建对话打开工作区接入 navigateAndDismiss 与异常提示；业务背景：仅移动/紧凑态且导航未抛错后收起侧栏抽屉；影响范围：handleNewChat
+        navigateAndDismiss(() => navigation.openWorkspace(chatWs.ref), dismiss, layout); // 经统一守卫打开自由对话工作区
+      } catch (error) { // 捕获同步导航异常避免静默失败且不调用 dismiss
+        const message = error instanceof Error ? error.message : String(error); // 提取错误消息
+        toast.show(`打开自由对话失败: ${message}`, { variant: "error" }); // 展示错误提示
+      } // 结束导航异常隔离
       return;
     }
 
@@ -4162,19 +4729,29 @@ export function MultiRepoSidebar({
     try {
       const ws = await paseo.workspaces.open(`~/${CHAT_DIR_NAME}`);
       if (ws.projectId && currentHostId) {
-        navigation.openProject({
-          kind: "project",
-          key: toHostScopedKey(currentHostId, ws.projectId),
-          hostId: currentHostId,
-          id: ws.projectId,
-        });
+        navigateAndDismiss( // 改动原因：MOB001-T02 为 #3 异步打开项目路径接入 navigateAndDismiss；业务背景：异步 open 成功后才按 layout 收起抽屉；影响范围：handleNewChat
+          () =>
+            navigation.openProject({
+              kind: "project",
+              key: toHostScopedKey(currentHostId, ws.projectId!),
+              hostId: currentHostId,
+              id: ws.projectId!,
+            }),
+          dismiss, // 透传宿主 dismiss
+          layout, // 透传宿主 layout
+        ); // 结束 navigateAndDismiss
       } else if (currentHostId) {
-        navigation.openWorkspace({
-          kind: "workspace",
-          key: toHostScopedKey(currentHostId, ws.id),
-          hostId: currentHostId,
-          id: ws.id,
-        });
+        navigateAndDismiss( // 改动原因：MOB001-T02 为 #3 异步打开工作区路径接入 navigateAndDismiss；业务背景：异步 open 成功后才按 layout 收起抽屉；影响范围：handleNewChat
+          () =>
+            navigation.openWorkspace({
+              kind: "workspace",
+              key: toHostScopedKey(currentHostId, ws.id),
+              hostId: currentHostId,
+              id: ws.id,
+            }),
+          dismiss, // 透传宿主 dismiss
+          layout, // 透传宿主 layout
+        ); // 结束 navigateAndDismiss
       } else {
         toast.show("已打开自由对话目录", { variant: "info" });
       }
@@ -4184,7 +4761,7 @@ export function MultiRepoSidebar({
     } finally {
       setOpeningChat(false);
     }
-  }, [chatProjects, currentHostId, navigation, openingChat, paseo, sidebarModel.chatEntries, toast]);
+  }, [chatProjects, currentHostId, dismiss, layout, navigation, openingChat, paseo, sidebarModel.chatEntries, toast]); // 改动原因：MOB001-T02 补充 dismiss/layout 依赖避免闭包过期
 
   // 固定入口「Bots」点击：优先进入 Bots 项目页或第一个活跃 Bots 工作区
   const handleOpenBots = useCallback(() => {
@@ -4193,16 +4770,26 @@ export function MultiRepoSidebar({
       botsProjects[0] ??
       null;
     if (botsProject) {
-      navigation.openProject(botsProject);
+      try { // 改动原因：MOB001-T02 为 #4 Bots 项目直达接入 navigateAndDismiss 与异常提示；业务背景：仅移动/紧凑态且导航未抛错后收起侧栏抽屉；影响范围：handleOpenBots
+        navigateAndDismiss(() => navigation.openProject(botsProject), dismiss, layout); // 经统一守卫打开 Bots 项目
+      } catch (error) { // 捕获同步导航异常
+        const message = error instanceof Error ? error.message : String(error); // 提取错误消息
+        toast.show(`打开 Bots 失败: ${message}`, { variant: "error" }); // 展示错误提示
+      } // 结束异常隔离
       return;
     }
     const firstBotsWs = sidebarModel.botsEntries[0]?.workspace ?? null;
     if (firstBotsWs) {
-      navigation.openWorkspace(firstBotsWs.ref);
+      try { // 改动原因：MOB001-T02 为 #4 Bots 工作区直达接入 navigateAndDismiss 与异常提示；业务背景：仅移动/紧凑态且导航未抛错后收起侧栏抽屉；影响范围：handleOpenBots
+        navigateAndDismiss(() => navigation.openWorkspace(firstBotsWs.ref), dismiss, layout); // 经统一守卫打开 Bots 工作区
+      } catch (error) { // 捕获同步导航异常
+        const message = error instanceof Error ? error.message : String(error); // 提取错误消息
+        toast.show(`打开 Bots 失败: ${message}`, { variant: "error" }); // 展示错误提示
+      } // 结束异常隔离
       return;
     }
     toast.show("尚未启用 Bots 目录项目", { variant: "info" });
-  }, [botsProjects, currentHostId, navigation, sidebarModel.botsEntries, toast]);
+  }, [botsProjects, currentHostId, dismiss, layout, navigation, sidebarModel.botsEntries, toast]); // 改动原因：MOB001-T02 补充 dismiss/layout 依赖避免闭包过期
 
   // 父侧新建会话提交序号防竞态：打开/切目标/关闭/卸载时作废旧请求，防止旧提交回写状态或误解新锁
   const createSessionSubmitSeqRef = useRef(0);
@@ -4230,7 +4817,7 @@ export function MultiRepoSidebar({
     [cancelCreateSessionSubmit],
   );
 
-  // 弹窗确认创建会话回调：带提交序号防竞态地创建会话、落盘选型偏好、展开聚焦并导航
+  // 弹窗确认创建会话回调：带提交序号防竞态地创建会话、落盘选型偏好、展开聚焦并隔离后置导航异常
   const handleConfirmCreateSession = useCallback(
     async (payload: CreateSessionSubmitPayload): Promise<boolean> => {
       const seq = ++createSessionSubmitSeqRef.current;
@@ -4239,52 +4826,58 @@ export function MultiRepoSidebar({
       const actionKey = target.kind === "repo" ? `${wsKey}:${target.repo.id}` : wsKey;
       setCreatingRepoKey(actionKey);
       try {
-        if (target.kind === "workspace-root") {
-          const created = await paseo.workspaces.ref(target.workspace.ref).agents.create(
-            buildWorkspaceRootSessionCreateOptions({
+        return await executeCreateSessionModalSubmitFlow({ // 改动原因：MOB001-T02 #6/#7 接入统一弹窗创建编排器；业务背景：创建落盘后立即关窗刷新列表并隔离后置 openAgent 异常防重提；影响范围：handleConfirmCreateSession
+          createSession: async () => { // 执行聚合根或指定子仓会话创建 RPC
+            if (target.kind === "workspace-root") {
+              return paseo.workspaces.ref(target.workspace.ref).agents.create(
+                buildWorkspaceRootSessionCreateOptions({
+                  providerModel: payload.providerModel,
+                  modeId: payload.modeId,
+                  thinkingOptionId: payload.thinkingOptionId,
+                  options: payload.options,
+                  title: payload.title,
+                  repos: target.meta.repos,
+                }),
+              );
+            }
+            const client = resolveHostClient(paseo, currentHostId, target.workspace.hostId);
+            const repoOptions = buildRepoSessionCreateOptions({
+              workspaceId: target.workspace.id,
+              repo: target.repo,
               providerModel: payload.providerModel,
               modeId: payload.modeId,
               thinkingOptionId: payload.thinkingOptionId,
               options: payload.options,
               title: payload.title,
-              repos: target.meta.repos,
-            }),
-          );
-          if (createSessionSubmitSeqRef.current !== seq) return false;
-          setLastSessionSelection(payload.selection);
-          expandMultiWorkspace(wsKey);
-          navigation.openAgent({
-            kind: "agent",
-            key: toHostScopedKey(target.workspace.hostId, created.id),
-            hostId: target.workspace.hostId,
-            id: created.id,
-          });
-          return true;
-        }
-        const client = resolveHostClient(paseo, currentHostId, target.workspace.hostId);
-        const repoOptions = buildRepoSessionCreateOptions({
-          workspaceId: target.workspace.id,
-          repo: target.repo,
-          providerModel: payload.providerModel,
-          modeId: payload.modeId,
-          thinkingOptionId: payload.thinkingOptionId,
-          options: payload.options,
-          title: payload.title,
+            });
+            return client.agents.create(
+              repoOptions as Parameters<typeof client.agents.create>[0] & { workspaceId: string },
+            );
+          },
+          isStale: () => createSessionSubmitSeqRef.current !== seq, // 校验提交代次未过期
+          onCommitted: () => { // 创建落盘后立即持久化偏好、展开分组、刷新工作区列表并关闭弹窗
+            setLastSessionSelection(payload.selection);
+            if (target.kind === "workspace-root") {
+              expandMultiWorkspace(wsKey);
+            } else {
+              expandMultiRepo(actionKey);
+              setFocusedRepo(wsKey, target.repo.id);
+            }
+            refreshMultiRepoWorkspaces(); // 失效多仓工作区查询缓存刷新列表
+            setCreateSessionTarget(null); // 立即清空弹窗目标关闭表单防重提
+          },
+          openCreatedAgent: (createdId) => { // 同步打开刚创建的会话
+            navigation.openAgent({
+              kind: "agent",
+              key: toHostScopedKey(target.workspace.hostId, createdId),
+              hostId: target.workspace.hostId,
+              id: createdId,
+            });
+          },
+          dismiss, // 透传宿主抽屉收起回调
+          layout, // 透传宿主布局信息
+          onNavigationError: (message) => toast.show(message, { variant: "error" }), // 后置跳转抛错时给出 toast 提示
         });
-        const created = await client.agents.create(
-          repoOptions as Parameters<typeof client.agents.create>[0] & { workspaceId: string },
-        );
-        if (createSessionSubmitSeqRef.current !== seq) return false;
-        setLastSessionSelection(payload.selection);
-        expandMultiRepo(actionKey);
-        setFocusedRepo(wsKey, target.repo.id);
-        navigation.openAgent({
-          kind: "agent",
-          key: toHostScopedKey(target.workspace.hostId, created.id),
-          hostId: target.workspace.hostId,
-          id: created.id,
-        });
-        return true;
       } catch (error) {
         if (createSessionSubmitSeqRef.current !== seq) return false;
         throw error;
@@ -4292,7 +4885,7 @@ export function MultiRepoSidebar({
         if (createSessionSubmitSeqRef.current === seq) setCreatingRepoKey(null);
       }
     },
-    [currentHostId, navigation, paseo],
+    [currentHostId, dismiss, layout, navigation, paseo, refreshMultiRepoWorkspaces, toast], // 改动原因：MOB001-T02 补充 dismiss/layout/refresh/toast 依赖
   );
 
   // 为当前弹窗目标提取同 Host 客户端与历史会话候选列表，供默认选型与按需拉取模型复用
@@ -4316,49 +4909,61 @@ export function MultiRepoSidebar({
     async (workspace: SidebarWorkspaceItem, repo: RepoBinding) => {
       const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
       const repoActionKey = `${wsKey}:${repo.id}`;
-      if (creatingRepoKey) return;
-
-      setCreatingRepoKey(repoActionKey);
-      try {
-        const client = resolveHostClient(paseo, currentHostId, workspace.hostId);
-        const wsAgents = agents.filter(
-          (a) => a.hostId === workspace.hostId && a.workspaceId === workspace.id,
-        );
-        const hostAgents = agents.filter((a) => a.hostId === workspace.hostId);
-        const providerModel = await resolveDefaultProviderModel(client, repo.worktreePath, [
-          ...wsAgents,
-          ...hostAgents,
-        ]);
-        if (!providerModel) {
-          toast.show("未找到可用模型，请先在 Paseo 配置默认 Provider", { variant: "error" });
-          return;
-        }
-
-        const createOptions = buildRepoSessionCreateOptions({
-          workspaceId: workspace.id,
-          repo,
-          providerModel,
-        });
-        const created = await client.agents.create(
-          createOptions as Parameters<typeof client.agents.create>[0] & { workspaceId: string },
-        );
-        // MSG-001：新建子仓会话成功后自动展开目标子仓（仅清除该仓折叠键，不影响其他仓），确保新会话立即可见（TC-MSG001-16）
-        expandMultiRepo(repoActionKey);
-        setFocusedRepo(wsKey, repo.id);
-        navigation.openAgent({
-          kind: "agent",
-          key: toHostScopedKey(workspace.hostId, created.id),
-          hostId: workspace.hostId,
-          id: created.id,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        toast.show(`创建子仓会话失败: ${message}`, { variant: "error" });
-      } finally {
-        setCreatingRepoKey(null);
-      }
+      return await executeQuickCreateSessionFlow({ // 改动原因：MOB001-T02/Spec P1-2/Standards P1-1/P2-1 返回执行结论并接入组件挂载守卫；业务背景：正常成功零冷却，卸载后不写状态/建锁，菜单快捷创建按结论恢复或抑制焦点；影响范围：handleCreateRepoSession
+        actionKey: repoActionKey, // 绑定子仓级动作锁键
+        inFlightRef: inFlightQuickCreateRef, // 传入独立同步 ref 所有权锁
+        allocateToken: () => ++quickCreateTokenSeqRef.current, // 递增生成唯一令牌
+        lockUntilByKey: quickCreateLockUntilRef.current, // 传入 3000ms 防重送锁表
+        now: () => Date.now(), // 使用当前壁钟时间校验锁窗
+        onBusyKeyChange: (key) => { // 仅在组件挂载态同步更新快捷创建忙碌键
+          if (isMountedRef.current) setQuickCreatingKey(key);
+        },
+        onPostNavLock: scheduleQuickCreatePostNavLock, // 仅后置 openAgent 失败时启用 3000ms 响应式禁用态
+        isMountedRef, // 传入组件挂载标志阻断卸载后晚回包写状态与建计时器
+        createErrorPrefix: "创建子仓会话失败", // 保留既有创建失败文案前缀
+        createSession: async () => { // 解析默认模型并调用 agents.create
+          const client = resolveHostClient(paseo, currentHostId, workspace.hostId);
+          const wsAgents = agents.filter(
+            (a) => a.hostId === workspace.hostId && a.workspaceId === workspace.id,
+          );
+          const hostAgents = agents.filter((a) => a.hostId === workspace.hostId);
+          const providerModel = await resolveDefaultProviderModel(client, repo.worktreePath, [
+            ...wsAgents,
+            ...hostAgents,
+          ]);
+          if (!providerModel) {
+            toast.show("未找到可用模型，请先在 Paseo 配置默认 Provider", { variant: "error" });
+            return null; // 前置中止返回 null，不写 3000ms 防重送锁
+          }
+          const createOptions = buildRepoSessionCreateOptions({
+            workspaceId: workspace.id,
+            repo,
+            providerModel,
+          });
+          return client.agents.create(
+            createOptions as Parameters<typeof client.agents.create>[0] & { workspaceId: string },
+          );
+        },
+        onCommitted: () => { // 落盘后自动展开子仓、记录聚焦并刷新工作区列表
+          // MSG-001：新建子仓会话成功后自动展开目标子仓（仅清除该仓折叠键，不影响其他仓），确保新会话立即可见（TC-MSG001-16）
+          expandMultiRepo(repoActionKey);
+          setFocusedRepo(wsKey, repo.id);
+          refreshMultiRepoWorkspaces(); // 刷新侧栏工作区列表
+        },
+        openCreatedAgent: (createdId) => { // 同步跳转到新建子仓会话
+          navigation.openAgent({
+            kind: "agent",
+            key: toHostScopedKey(workspace.hostId, createdId),
+            hostId: workspace.hostId,
+            id: createdId,
+          });
+        },
+        dismiss, // 透传宿主 dismiss
+        layout, // 透传宿主 layout
+        onToast: (message, variant) => toast.show(message, { variant }), // 展示防重送/错误提示
+      });
     },
-    [agents, creatingRepoKey, currentHostId, navigation, paseo, toast],
+    [agents, currentHostId, dismiss, layout, navigation, paseo, refreshMultiRepoWorkspaces, scheduleQuickCreatePostNavLock, toast], // 改动原因：改用同步 ref 所有权锁并补齐 scheduleQuickCreatePostNavLock 依赖
   );
 
   // 单仓/一般工作区新建会话：多仓元数据（>1 仓）兜底转聚合根弹窗，1-repo 复用 buildRepoSessionCreateOptions，否则直调 workspace handle
@@ -4370,45 +4975,57 @@ export function MultiRepoSidebar({
       }
       const singleRepo = meta?.repos.length === 1 ? meta.repos[0] : null;
       if (singleRepo) {
-        await handleCreateRepoSession(workspace, singleRepo);
-        return;
+        return await handleCreateRepoSession(workspace, singleRepo); // 透传 1-repo 子路径执行结论供菜单焦点策略判断
       }
 
       const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
-      if (creatingRepoKey) return;
-      setCreatingRepoKey(wsKey);
-      try {
-        const client = resolveHostClient(paseo, currentHostId, workspace.hostId);
-        const wsAgents = agents.filter(
-          (a) => a.hostId === workspace.hostId && a.workspaceId === workspace.id,
-        );
-        const hostAgents = agents.filter((a) => a.hostId === workspace.hostId);
-        const providerModel = await resolveDefaultProviderModel(client, workspace.directory, [
-          ...wsAgents,
-          ...hostAgents,
-        ]);
-        if (!providerModel) {
-          toast.show("未找到可用模型，请先在 Paseo 配置默认 Provider", { variant: "error" });
-          return;
-        }
-
-        const created = await paseo.workspaces.ref(workspace.ref).agents.create({
-          config: { provider: providerModel },
-        });
-        navigation.openAgent({
-          kind: "agent",
-          key: toHostScopedKey(workspace.hostId, created.id),
-          hostId: workspace.hostId,
-          id: created.id,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        toast.show(`新建会话失败: ${message}`, { variant: "error" });
-      } finally {
-        setCreatingRepoKey(null);
-      }
+      return await executeQuickCreateSessionFlow({ // 改动原因：MOB001-T02/Spec P1-2/Standards P1-1/P2-1 返回执行结论并接入组件挂载守卫；业务背景：正常成功零冷却，卸载后不写状态/建锁，菜单快捷创建按结论恢复或抑制焦点；影响范围：handleCreateWorkspaceSession
+        actionKey: wsKey, // 绑定普通单仓工作区锁键
+        inFlightRef: inFlightQuickCreateRef, // 传入独立同步 ref 所有权锁
+        allocateToken: () => ++quickCreateTokenSeqRef.current, // 递增生成唯一令牌
+        lockUntilByKey: quickCreateLockUntilRef.current, // 传入 3000ms 防重送锁表
+        now: () => Date.now(), // 使用当前壁钟时间校验锁窗
+        onBusyKeyChange: (key) => { // 仅在组件挂载态同步更新快捷创建忙碌键
+          if (isMountedRef.current) setQuickCreatingKey(key);
+        },
+        onPostNavLock: scheduleQuickCreatePostNavLock, // 仅后置 openAgent 失败时启用 3000ms 响应式禁用态
+        isMountedRef, // 传入组件挂载标志阻断卸载后晚回包写状态与建计时器
+        createErrorPrefix: "新建会话失败", // 保留既有创建失败文案前缀
+        createSession: async () => { // 解析默认模型并调用 workspace handle 创建会话
+          const client = resolveHostClient(paseo, currentHostId, workspace.hostId);
+          const wsAgents = agents.filter(
+            (a) => a.hostId === workspace.hostId && a.workspaceId === workspace.id,
+          );
+          const hostAgents = agents.filter((a) => a.hostId === workspace.hostId);
+          const providerModel = await resolveDefaultProviderModel(client, workspace.directory, [
+            ...wsAgents,
+            ...hostAgents,
+          ]);
+          if (!providerModel) {
+            toast.show("未找到可用模型，请先在 Paseo 配置默认 Provider", { variant: "error" });
+            return null; // 前置中止返回 null，不写 3000ms 防重送锁
+          }
+          return paseo.workspaces.ref(workspace.ref).agents.create({
+            config: { provider: providerModel },
+          });
+        },
+        onCommitted: () => { // 创建落盘后刷新侧栏工作区列表
+          refreshMultiRepoWorkspaces(); // 失效查询缓存刷新列表
+        },
+        openCreatedAgent: (createdId) => { // 同步跳转到新建会话
+          navigation.openAgent({
+            kind: "agent",
+            key: toHostScopedKey(workspace.hostId, createdId),
+            hostId: workspace.hostId,
+            id: createdId,
+          });
+        },
+        dismiss, // 透传宿主 dismiss
+        layout, // 透传宿主 layout
+        onToast: (message, variant) => toast.show(message, { variant }), // 展示防重送/错误提示
+      });
     },
-    [agents, creatingRepoKey, currentHostId, handleCreateRepoSession, handleOpenCreateWorkspaceRootModal, navigation, paseo, toast],
+    [agents, currentHostId, dismiss, handleCreateRepoSession, handleOpenCreateWorkspaceRootModal, layout, navigation, paseo, refreshMultiRepoWorkspaces, scheduleQuickCreatePostNavLock, toast], // 改动原因：改用同步 ref 所有权锁并补齐 scheduleQuickCreatePostNavLock 依赖
   );
 
   // 改动原因：P0 单仓工作区归档不再直调宿主 SDK archive()，改为校验路由门禁后打开 SingleWorkspaceArchiveModal；业务背景：确保所有单仓与 linked worktree 归档前均执行服务端实时 Git 脏状态与会话检查；影响范围：handleArchiveSingleWorkspace
@@ -4486,10 +5103,41 @@ export function MultiRepoSidebar({
           hostId: group.hostId,
           id: group.projectId,
         } as ProjectRef);
-      navigation.openProject(targetRef);
+      try { // 改动原因：MOB001-T02 为 #5 项目分组头「+」接入 navigateAndDismiss 与异常提示；业务背景：移动/紧凑端打开项目后自动收起抽屉；影响范围：handleNewWorkspaceInProject
+        navigateAndDismiss(() => navigation.openProject(targetRef), dismiss, layout); // 经统一守卫打开目标项目
+      } catch (error) { // 捕获同步导航异常，避免误调 dismiss
+        const message = error instanceof Error ? error.message : String(error); // 提取错误描述
+        toast.show(`打开项目失败: ${message}`, { variant: "error" }); // 展示错误提示
+      } // 结束异常隔离
     },
-    [navigation, projectRefByKey, projectRefByScopedId],
+    [dismiss, layout, navigation, projectRefByKey, projectRefByScopedId, toast], // 改动原因：MOB001-T02 补充 dismiss/layout/toast 依赖
   );
+
+  // 改动原因：MOB001-T02 新增 #9 工作区直导包装器；业务背景：统一为单仓行/多仓头/子仓行点击工作区接入 navigateAndDismiss 与异常提示；影响范围：renderSingleWorkspaceEntry 与 renderUnifiedItem
+  const handleOpenWorkspaceWithDismiss = useCallback(
+    (ref: WorkspaceRef) => { // 包装 navigation.openWorkspace
+      try { // 隔离同步导航抛错
+        navigateAndDismiss(() => navigation.openWorkspace(ref), dismiss, layout); // 仅移动/紧凑态且无抛错后收起抽屉
+      } catch (error) { // 捕获异常，0 次 dismiss
+        const message = error instanceof Error ? error.message : String(error); // 提取错误描述
+        toast.show(`打开工作区失败: ${message}`, { variant: "error" }); // 弹出错误提示
+      } // 结束异常隔离
+    },
+    [dismiss, layout, navigation, toast], // 依赖抽屉收起与导航上下文
+  ); // 结束 handleOpenWorkspaceWithDismiss
+
+  // 改动原因：MOB001-T02 新增 #10 会话直导包装器；业务背景：统一为普通会话/子会话/Bots/自由对话会话点击接入 navigateAndDismiss 与异常提示；影响范围：renderSingleWorkspaceEntry、renderUnifiedItem 与固定置顶区
+  const handleOpenAgentWithDismiss = useCallback(
+    (ref: AgentRef) => { // 包装 navigation.openAgent
+      try { // 隔离同步导航抛错
+        navigateAndDismiss(() => navigation.openAgent(ref), dismiss, layout); // 仅移动/紧凑态且无抛错后收起抽屉
+      } catch (error) { // 捕获异常，0 次 dismiss
+        const message = error instanceof Error ? error.message : String(error); // 提取错误描述
+        toast.show(`打开会话失败: ${message}`, { variant: "error" }); // 弹出错误提示
+      } // 结束异常隔离
+    },
+    [dismiss, layout, navigation, toast], // 依赖抽屉收起与导航上下文
+  ); // 结束 handleOpenAgentWithDismiss
 
   // 渲染单个单仓工作区行（含 1-repo 聚合特例：保留 P1-4 聚合操作菜单并将工作区归档收敛至操作菜单）
   const renderSingleWorkspaceEntry = useCallback(
@@ -4539,16 +5187,19 @@ export function MultiRepoSidebar({
           focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
-          creatingSession={creatingRepoKey === singleCreatingKey}
+          creatingSession={creatingRepoKey === singleCreatingKey || quickCreatingKey === singleCreatingKey}
           creatingRepoKey={creatingRepoKey}
+          createLocked={Boolean(quickCreateLockedKeys[singleCreatingKey])} // 仅在快捷创建后置跳转失败 3000ms 锁期内禁用行尾 +
+          mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至单仓行；影响范围：MultiRepoSidebar
           palette={palette}
-          onOpenWorkspace={navigation.openWorkspace}
-          onOpenAgent={navigation.openAgent}
+          onOpenWorkspace={handleOpenWorkspaceWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的工作区导航回调
+          onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的会话导航回调
           onCreateWorkspaceSession={handleCreateWorkspaceSession}
           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
           onCreateRepoSession={handleOpenCreateRepoModal}
-          onOpenActionMenu={setMenuTarget}
+          onOpenActionMenu={handleOpenActionMenu} // 改动原因：MOB001-T03 改经焦点捕获打开器打开 ActionMenu；影响范围：SingleWorkspaceRow
           onArchiveAgent={handleArchiveAgent}
+          onOpenAgentActionMenu={handleOpenAgentActionMenu} // 改动原因：MOB001-T03 透传子会话操作菜单回调；影响范围：SingleWorkspaceRow
         />
       );
     },
@@ -4565,11 +5216,16 @@ export function MultiRepoSidebar({
       handleOpenCreateRepoModal,
       handleOpenCreateWorkspaceRootModal,
       handleSelectAgentRow,
+      handleOpenActionMenu, // 改动原因：MOB001-T03 补充焦点捕获菜单打开器依赖
+      handleOpenAgentActionMenu, // 改动原因：MOB001-T03 补充会话菜单打开器依赖
+      handleOpenAgentWithDismiss, // 改动原因：MOB001-T02 替换依赖为带守卫的会话导航回调
+      handleOpenWorkspaceWithDismiss, // 改动原因：MOB001-T02 替换依赖为带守卫的工作区导航回调
       hasSearchQuery,
-      navigation.openAgent,
-      navigation.openWorkspace,
+      mobileOrCompact, // 改动原因：MOB001-T03 补充布局形态依赖
       palette,
       projectSnapshotByScopedId,
+      quickCreateLockedKeys, // 响应后置跳转失败 3000ms 锁到期自动解除禁用
+      quickCreatingKey, // 响应快捷创建在途忙碌态切换
       searchQuery,
       toggleInactiveGroup,
       effectiveSelectedAgentRow,
@@ -4633,16 +5289,18 @@ export function MultiRepoSidebar({
           activeWorkspaceKey={activeWorkspaceKey}
           activeAgentKey={activeAgentKey}
           creatingRepoKey={creatingRepoKey}
+          mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至多仓工作区；影响范围：MultiRepoSidebar
           palette={palette}
-          onOpenWorkspace={navigation.openWorkspace}
-          onOpenAgent={navigation.openAgent}
+          onOpenWorkspace={handleOpenWorkspaceWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的工作区导航回调
+          onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的会话导航回调
           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal} // 方案 A：多仓工作区顶行 `+` 打开聚合根新建弹窗
           onCreateRepoSession={handleOpenCreateRepoModal} // 方案 A：多仓子仓行 `+` 打开子仓新建弹窗
           onCreateWorkspaceSession={handleCreateWorkspaceSession}
           onArchiveAgent={handleArchiveAgent}
           onOpenArchiveModal={setArchiveTarget}
-          onOpenActionMenu={setMenuTarget}
+          onOpenActionMenu={handleOpenActionMenu} // 改动原因：MOB001-T03 改经焦点捕获打开器打开 ActionMenu；影响范围：MultiRepoWorkspaceSection
           onRequestDetachRepo={setDetachTarget} // 改动原因：透传子仓行「移除服务」动作打开移除确认弹窗（MRS-001 切片 4C）；业务背景：子仓行直达移除预检；影响范围：MultiRepoWorkspaceSection
+          onOpenAgentActionMenu={handleOpenAgentActionMenu} // 改动原因：MOB001-T03 透传会话操作菜单打开器；影响范围：MultiRepoWorkspaceSection
         />
       );
     }
@@ -4665,6 +5323,7 @@ export function MultiRepoSidebar({
         activeAgentKey={activeAgentKey} // 改动原因：透传当前选中会话键用于选中豁免；业务背景：挂载点 1；影响范围：ProjectGroupSection
         expandedInactiveGroups={expandedInactiveGroups} // 改动原因：透传未活跃折叠条局部内存状态；业务背景：挂载点 1；影响范围：ProjectGroupSection
         onToggleInactiveGroup={toggleInactiveGroup} // 改动原因：透传未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
+        mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至项目分组头；影响范围：ProjectGroupSection
         palette={palette}
         onToggleCollapse={toggleProjectGroupCollapsed}
         onNewWorkspaceInProject={handleNewWorkspaceInProject}
@@ -4722,7 +5381,13 @@ export function MultiRepoSidebar({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="新建工作区"
-              onPress={onOpenCreateScreen}
+              onPress={() => { // 改动原因：MOB001-T02 #1 折叠工具栏新建工作区隔离回调异常（dismiss 归属 MultiRepoSidebarView）；业务背景：防止 openScreen 抛错静默崩溃且禁二次调 dismiss；影响范围：折叠态新建工作区按钮
+                try { // 执行上层已绑定单一 dismiss 所有者的建区回调
+                  onOpenCreateScreen(); // 跳转新建工作区向导
+                } catch (err) { // 捕获 openScreen 同步抛错并展示 toast
+                  toast.show(`打开新建工作区失败: ${err instanceof Error ? err.message : String(err)}`, { variant: "error" }); // 提示打开失败
+                } // 结束异常隔离
+              }} // 结束点击处理
               style={({ pressed }) => [
                 styles.compactNewBtn,
                 {
@@ -4740,7 +5405,13 @@ export function MultiRepoSidebar({
                 testID="sidebar-compact-ai-create-btn" // 折叠态 AI 建区按钮标识
                 accessibilityRole="button" // 按钮角色
                 accessibilityLabel="AI 建区" // 稳定无障碍名
-                onPress={onOpenAiCreateScreen} // 直达新建页 AI 模式
+                onPress={() => { // 改动原因：MOB001-T02 #2 折叠工具栏 AI 建区隔离回调异常（dismiss 归属 MultiRepoSidebarView）；业务背景：防止 openScreen 抛错静默崩溃且禁二次调 dismiss；影响范围：折叠态 AI 建区按钮
+                  try { // 执行上层已绑定单一 dismiss 所有者的 AI 建区回调
+                    onOpenAiCreateScreen(); // 直达新建页 AI 模式
+                  } catch (err) { // 捕获 openScreen 同步抛错并展示 toast
+                    toast.show(`打开 AI 建区失败: ${err instanceof Error ? err.message : String(err)}`, { variant: "error" }); // 提示打开失败
+                  } // 结束异常隔离
+                }} // 结束点击处理
                 style={({ pressed }) => [
                   styles.compactAiBtn, // 紧凑次按钮样式
                   {
@@ -4802,7 +5473,13 @@ export function MultiRepoSidebar({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="新建工作区"
-                onPress={onOpenCreateScreen}
+                onPress={() => { // 改动原因：MOB001-T02 #1 展开工具栏新建工作区隔离回调异常（dismiss 归属 MultiRepoSidebarView）；业务背景：防止 openScreen 抛错静默崩溃且禁二次调 dismiss；影响范围：展开态新建工作区按钮
+                  try { // 执行上层已绑定单一 dismiss 所有者的建区回调
+                    onOpenCreateScreen(); // 跳转新建工作区向导
+                  } catch (err) { // 捕获 openScreen 同步抛错并展示 toast
+                    toast.show(`打开新建工作区失败: ${err instanceof Error ? err.message : String(err)}`, { variant: "error" }); // 提示打开失败
+                  } // 结束异常隔离
+                }} // 结束点击处理
                 style={({ pressed }) => [
                   styles.newMultiBtn,
                   {
@@ -4820,7 +5497,13 @@ export function MultiRepoSidebar({
                   testID="sidebar-ai-create-btn" // 供 T5 E2E 定位的 AI 建区按钮标识
                   accessibilityRole="button" // 按钮角色
                   accessibilityLabel="AI 建区" // 稳定无障碍名
-                  onPress={onOpenAiCreateScreen} // 直达 AI 智能生成模式
+                  onPress={() => { // 改动原因：MOB001-T02 #2 展开工具栏 AI 建区隔离回调异常（dismiss 归属 MultiRepoSidebarView）；业务背景：防止 openScreen 抛错静默崩溃且禁二次调 dismiss；影响范围：展开态 AI 建区按钮
+                    try { // 执行上层已绑定单一 dismiss 所有者的 AI 建区回调
+                      onOpenAiCreateScreen(); // 直达 AI 智能生成模式
+                    } catch (err) { // 捕获 openScreen 同步抛错并展示 toast
+                      toast.show(`打开 AI 建区失败: ${err instanceof Error ? err.message : String(err)}`, { variant: "error" }); // 提示打开失败
+                    } // 结束异常隔离
+                  }} // 结束点击处理
                   style={({ pressed }) => [
                     styles.aiQuickBtn, // 描边快捷按钮样式
                     {
@@ -5026,14 +5709,16 @@ export function MultiRepoSidebar({
                           activeWorkspaceKey={activeWorkspaceKey}
                           activeAgentKey={activeAgentKey}
                           creatingRepoKey={creatingRepoKey}
+                          mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至自由对话会话行；影响范围：MultiRepoSidebar
                           palette={palette}
-                          onOpenWorkspace={navigation.openWorkspace}
-                          onOpenAgent={navigation.openAgent}
+                          onOpenWorkspace={handleOpenWorkspaceWithDismiss}
+                          onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 自由对话直属会话接入 navigateAndDismiss
                           onArchiveAgent={handleArchiveAgent}
                           onCreateWorkspaceSession={handleCreateWorkspaceSession}
                           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
                           onCreateRepoSession={handleOpenCreateRepoModal}
-                          onOpenActionMenu={setMenuTarget}
+                          onOpenActionMenu={handleOpenActionMenu}
+                          onOpenAgentActionMenu={handleOpenAgentActionMenu} // 改动原因：MOB001-T03 透传会话操作菜单回调；影响范围：MultiRepoSidebar
                         />
                       )),
                     )
@@ -5104,14 +5789,16 @@ export function MultiRepoSidebar({
                           activeWorkspaceKey={activeWorkspaceKey}
                           activeAgentKey={activeAgentKey}
                           creatingRepoKey={creatingRepoKey}
+                          mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至 Bots 会话行；影响范围：MultiRepoSidebar
                           palette={palette}
-                          onOpenWorkspace={navigation.openWorkspace}
-                          onOpenAgent={navigation.openAgent}
+                          onOpenWorkspace={handleOpenWorkspaceWithDismiss}
+                          onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 Bots 直属会话接入 navigateAndDismiss
                           onArchiveAgent={handleArchiveAgent}
                           onCreateWorkspaceSession={handleCreateWorkspaceSession}
                           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
                           onCreateRepoSession={handleOpenCreateRepoModal}
-                          onOpenActionMenu={setMenuTarget}
+                          onOpenActionMenu={handleOpenActionMenu}
+                          onOpenAgentActionMenu={handleOpenAgentActionMenu} // 改动原因：MOB001-T03 透传会话操作菜单回调；影响范围：MultiRepoSidebar
                         />
                       )),
                     )
@@ -5125,38 +5812,204 @@ export function MultiRepoSidebar({
         {sidebarModel.unifiedItems.map(renderUnifiedItem)}
       </ScrollView>
 
-      {/* L1 `...` 动作菜单弹窗（改动原因：扩展支持普通单仓/worktree 与聚合工作区统一入口，实时复算归档门禁防绕过远程/loading/error 拦截；影响范围：ActionMenu） */}
+      {/* L1 `...` 动作菜单弹窗（改动原因：MOB001-T03 扩展支持直属/子会话操作菜单、单主会话「归档当前会话」与「安全归档工作区」双项分离及 Web/compact 焦点回落；影响范围：ActionMenu） */}
       <Modal
         open={Boolean(menuTarget)}
         onOpenChange={(open) => {
           if (!open) {
-            setMenuTarget(null);
-            setMenuDetachPickerOpen(false); // 改动原因：关闭操作菜单时同步收起移除服务选择子列表；业务背景：防止下次打开残留展开态；影响范围：MultiRepoSidebar 操作菜单弹窗
+            closeActionMenu({ restoreFocus: true }); // 改动原因：MOB001-T03 遮罩/关闭按钮触发时关闭菜单并允许焦点回落；影响范围：ActionMenu
           }
         }}
         title={
           menuTarget
-            ? `操作：${menuTarget.meta ? menuTarget.meta.slug : (menuTarget.workspace.title?.trim() || menuTarget.workspace.name)}` // 聚合工作区取 meta.slug，普通单仓取 title 或 name
+            ? menuTarget.kind === "agent"
+              ? `操作：${menuTarget.agent.title?.trim() || menuTarget.agent.provider}` // 会话操作菜单标题
+              : `操作：${menuTarget.meta ? menuTarget.meta.slug : (menuTarget.workspace.title?.trim() || menuTarget.workspace.name)}` // 聚合工作区取 meta.slug，普通单仓取 title 或 name
             : "工作区操作"
         }
-        icon={<Icon name={menuTarget?.meta ? "Layers" : "FolderGit2"} size={16} color={palette.foreground} />} // 按聚合/单仓区分白名单图标
+        icon={
+          <Icon
+            name={
+              menuTarget?.kind === "agent"
+                ? "MessageSquareText" // 复用 Paseo 0.18.1 白名单会话图标
+                : menuTarget?.meta
+                  ? "Layers"
+                  : "FolderGit2"
+            }
+            size={16}
+            color={palette.foreground}
+          />
+        } // 按会话/聚合/单仓区分白名单图标
       >
         <Modal.Content>
           {menuTarget
             ? (() => { // 在弹窗渲染期实时复算最新 meta 与归档/升级路由决策，保证远程/loading/error 门禁不可绕过
-                const liveMeta =
-                  menuTarget.meta ??
-                  multiRepoMap.get(toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.id)) ??
-                  null; // 优先沿用或实时补充最新聚合元数据
-                if (liveMeta) { // 聚合工作区（含 1-repo）：完整保留新增/挂载、Diff、移除服务与安全归档四项能力
-                  const multiTarget: MultiRepoWorkspaceTarget = { workspace: menuTarget.workspace, meta: liveMeta }; // 构造非空 meta 目标
+                if (menuTarget.kind === "agent") { // 改动原因：MOB001-T03 直属会话与子会话统一通过 ActionMenu 二次确认归档；业务背景：杜绝一点即无确认误归档；影响范围：DirectWorkspaceAgentRow 与 SubAgentBranch
+                  const targetAgent = menuTarget.agent;
+                  const agentTitle = targetAgent.title?.trim() || targetAgent.provider;
                   return (
                     <View style={{ gap: 8 }}>
                       <Pressable
                         accessibilityRole="button"
+                        accessibilityLabel={`归档会话 ${agentTitle}`}
                         onPress={() => {
-                          setMenuTarget(null);
-                          setMenuDetachPickerOpen(false);
+                          closeActionMenu({ restoreFocus: true }); // 非跳转动作关闭后在元素仍在 DOM 时回落焦点
+                          void handleArchiveAgent(targetAgent); // 仅归档目标会话，绝不触碰所属工作区
+                        }}
+                        style={({ pressed }) => [
+                          styles.menuRow,
+                          {
+                            borderColor: palette.danger, // 危险归档动作采用警示红色描边提示不可逆影响
+                            backgroundColor: pressed ? palette.pressed : palette.hover,
+                          },
+                        ]}
+                      >
+                        <Icon name="Archive" size={15} color={palette.danger} />
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.menuRowTitle, { color: palette.danger }]}>
+                            归档会话
+                          </Text>
+                          <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                            {`仅归档会话「${agentTitle}」，不影响所属工作区`}
+                          </Text>
+                        </View>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="取消操作"
+                        onPress={() => closeActionMenu({ restoreFocus: true })} // 用户显式取消：关闭菜单并尝试回落焦点至原触发按钮
+                        style={({ pressed }) => [
+                          styles.menuRow,
+                          {
+                            borderColor: palette.guide,
+                            backgroundColor: pressed ? palette.pressed : palette.hover,
+                          },
+                        ]}
+                      >
+                        <Icon name="X" size={15} color={palette.muted} />
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                            取消
+                          </Text>
+                        </View>
+                      </Pressable>
+                    </View>
+                  );
+                }
+
+                const singleRootAgent = menuTarget.singleRootAgent; // 改动原因：MOB001-T03 提取单主会话引用，用于清晰区分「归档当前会话」与「安全归档工作区」；影响范围：SingleWorkspaceRow 单根菜单
+                // 改动原因：Spec P1-2/P1-3 抽出共享「在工作区新建会话」菜单行渲染；业务背景：统一供普通单仓（含桌面/移动）与移动/紧凑 1-repo 聚合工作区调用，同步绑定在途与 3000ms 后置失败禁用态；影响范围：ActionMenu
+                const renderQuickCreateMenuRow = (
+                  targetWorkspace: SidebarWorkspaceItem,
+                  targetMeta: MultiRepoMeta | null,
+                ) => {
+                  const wsKey = toHostScopedKey(targetWorkspace.hostId, targetWorkspace.id);
+                  const singleRepo = targetMeta?.repos[0] ?? null;
+                  const actionKey = singleRepo ? `${wsKey}:${singleRepo.id}` : wsKey; // 1-repo 与行尾 `+` 共用子仓级锁键，普通单仓用工作区键
+                  const isBusy = creatingRepoKey === actionKey || quickCreatingKey === actionKey;
+                  const isLocked = Boolean(quickCreateLockedKeys[actionKey]);
+                  const isDisabled = isBusy || isLocked; // 忙碌态或 3000ms 失败锁期内统一呈现可见禁用态
+                  return (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: isDisabled }} // 向无障碍与单测暴露禁用态
+                      disabled={isDisabled}
+                      onPress={() => {
+                        if (isBusy || isLocked) {
+                          if (isLocked) {
+                            toast.show("会话刚刚已创建，请稍后再试或从列表进入", { variant: "info" });
+                          }
+                          return;
+                        }
+                        const pendingTrigger = menuTriggerRef.current; // 改动原因：P2-1 关窗前暂存菜单触发按钮引用；业务背景：仅确认跳转离栏时抑制焦点回落，留栏失败/被锁时仍恢复焦点
+                        closeActionMenu({ restoreFocus: false, preserveTrigger: true }); // 先关窗并保留引用待异步结果判定
+                        void (async () => {
+                          const outcome = await handleCreateWorkspaceSession(targetWorkspace, targetMeta); // 等待快捷创建与跳转执行结论
+                          if (outcome === "created_and_navigated") {
+                            if (menuTriggerRef.current === pendingTrigger) {
+                              menuTriggerRef.current = null; // 已确认跳转离栏，清零引用并抑制焦点回落
+                            }
+                            cancelPendingFocusRestore();
+                            return;
+                          }
+                          if (isMountedRef.current && !menuOpenRef.current && menuTriggerRef.current === pendingTrigger) {
+                            menuTriggerRef.current = null; // 留栏分支消费触发引用并安排恢复焦点至原 ··· 按钮
+                            scheduleTriggerFocusRestore(pendingTrigger);
+                          }
+                        })();
+                      }}
+                      style={({ pressed }) => [
+                        styles.menuRow,
+                        {
+                          borderColor: palette.guide,
+                          backgroundColor: pressed ? palette.pressed : palette.hover,
+                          opacity: isDisabled ? 0.45 : 1, // 禁用态降权视觉反馈
+                        },
+                      ]}
+                    >
+                      <Icon name="Plus" size={15} color={isDisabled ? palette.muted : palette.accent} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.menuRowTitle, { color: isDisabled ? palette.muted : palette.foreground }]}>
+                          {"在工作区新建会话"}
+                        </Text>
+                        <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                          {isLocked
+                            ? "会话刚刚已创建，请稍后再试或从列表进入"
+                            : isBusy
+                              ? "正在创建新会话，请稍候..."
+                              : "在当前工作区目录下发起一个新的智能体会话"}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  );
+                };
+                const renderArchiveCurrentSessionRow = (agent: SidebarAgentItem) => { // 抽出共享行渲染，复用在移动/紧凑 1-repo 与普通单仓单主会话分支，避免重复 JSX
+                  const agentTitle = agent.title?.trim() || agent.provider;
+                  return (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`归档当前会话 ${agentTitle}`}
+                      onPress={() => {
+                        closeActionMenu({ restoreFocus: true }); // 非跳转动作关闭后回落焦点
+                        void handleArchiveAgent(agent); // 仅归档当前单主会话，绝不误归档工作区
+                      }}
+                      style={({ pressed }) => [
+                        styles.menuRow,
+                        {
+                          borderColor: palette.guide,
+                          backgroundColor: pressed ? palette.pressed : palette.hover,
+                        },
+                      ]}
+                    >
+                      <Icon name="Archive" size={15} color={palette.warning} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                          归档当前会话
+                        </Text>
+                        <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                          {`仅归档会话「${agentTitle}」，保留当前工作区`}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  );
+                };
+
+                const liveMeta =
+                  menuTarget.meta ??
+                  multiRepoMap.get(toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.id)) ??
+                  null; // 优先沿用或实时补充最新聚合元数据
+                if (liveMeta) { // 聚合工作区（含 1-repo）：完整保留新增/挂载、Diff、移除服务、移动 1-repo 新建会话、移动单主会话归档与安全归档能力
+                  const multiTarget: MultiRepoWorkspaceTarget = { workspace: menuTarget.workspace, meta: liveMeta }; // 构造非空 meta 目标
+                  return (
+                    <View style={{ gap: 8 }}>
+                      {/* Spec P1-3：移动/紧凑端 1-repo 单仓聚合菜单补齐「在工作区新建会话」入口，桌面端与 >=2 多仓保持原菜单不变 */}
+                      {mobileOrCompact && liveMeta.repos.length === 1
+                        ? renderQuickCreateMenuRow(menuTarget.workspace, liveMeta)
+                        : null}
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => {
+                          closeActionMenu({ restoreFocus: false }); // 打开二级 AttachRepoModal，不抢焦点
                           setAttachTarget(multiTarget);
                         }}
                         style={({ pressed }) => [
@@ -5182,11 +6035,11 @@ export function MultiRepoSidebar({
                       </Pressable>
 
                       {/* 合并移动端适配：Paseo 0.18.1 compact 端不支持 workspace panel（compactSheet: null），隐藏无效的打开右侧 Diff 面板菜单项，同时保留 main 跨 Host 保护逻辑；影响范围：多仓操作菜单弹窗 */}
-                      {canOpenWorkspaceChangesPanel(layout.compact) ? (
+                      {canOpenWorkspaceChangesPanel(layout?.compact ?? true) ? ( // 改动原因：MOB001-T02 #11 保守读取 layout.compact 防止缺失时误展示 Diff 入口
                         <Pressable
                           accessibilityRole="button"
                           onPress={() => {
-                            setMenuTarget(null);
+                            closeActionMenu({ restoreFocus: false }); // 导航跳转不回落原触发按钮焦点
                             const currentWorkspaceKey = toHostScopedKey(
                               multiTarget.workspace.hostId,
                               multiTarget.workspace.id,
@@ -5195,17 +6048,28 @@ export function MultiRepoSidebar({
                             if (firstRepoId && !uiState.focusedRepoByWorkspace[currentWorkspaceKey]) {
                               setFocusedRepo(currentWorkspaceKey, firstRepoId);
                             }
-                            navigation.openWorkspace(multiTarget.workspace.ref);
-                            // openPanel 仅对当前安装 Host 生效，避免向本地面板透传远端 workspaceId
-                            if (
-                              onOpenChangesPanel &&
-                              currentHostId &&
-                              multiTarget.workspace.hostId === currentHostId
-                            ) {
-                              onOpenChangesPanel(multiTarget.workspace.id);
-                            } else {
-                              toast.show("已聚焦多仓工作区", { variant: "info" });
-                            }
+                            try { // 改动原因：MOB001-T02 #11 Diff 菜单项接入 navigateAndDismiss 与异常提示；业务背景：仅原生 !compact 抽屉态且 openWorkspace 成功后调用 dismiss；影响范围：多仓操作菜单 Diff 项
+                              navigateAndDismiss( // 包装打开工作区与右侧 Diff 面板动作
+                                () => { // 同步导航并尝试打开面板
+                                  navigation.openWorkspace(multiTarget.workspace.ref);
+                                  // openPanel 仅对当前安装 Host 生效，避免向本地面板透传远端 workspaceId
+                                  if (
+                                    onOpenChangesPanel &&
+                                    currentHostId &&
+                                    multiTarget.workspace.hostId === currentHostId
+                                  ) {
+                                    onOpenChangesPanel(multiTarget.workspace.id);
+                                  } else {
+                                    toast.show("已聚焦多仓工作区", { variant: "info" });
+                                  }
+                                },
+                                dismiss, // 透传宿主 dismiss（web+!compact 下为 0 次，原生 !compact 下为 1 次）
+                                layout, // 透传宿主 layout
+                              ); // 结束 navigateAndDismiss
+                            } catch (error) { // 捕获 openWorkspace 同步抛错，0 次 dismiss
+                              const message = error instanceof Error ? error.message : String(error); // 提取错误消息
+                              toast.show(`打开多仓 Diff 失败: ${message}`, { variant: "error" }); // 展示错误提示
+                            } // 结束异常隔离
                           }}
                           style={({ pressed }) => [
                             styles.menuRow,
@@ -5236,8 +6100,7 @@ export function MultiRepoSidebar({
                             onPress={() => {
                               if (liveMeta.repos.length === 1) { // 单成员容器直接打开移除弹窗以展示末仓拦截与安全归档引导
                                 const onlyRepo = liveMeta.repos[0]!; // 读取唯一子仓
-                                setMenuTarget(null); // 关闭操作菜单
-                                setMenuDetachPickerOpen(false); // 重置展开态
+                                closeActionMenu({ restoreFocus: false }); // 打开二级 DetachRepoConfirmModal
                                 setDetachTarget({ workspace: menuTarget.workspace, meta: liveMeta, repo: onlyRepo }); // 打开移除确认弹窗
                                 return; // 结束单成员分支
                               } // 结束单成员判断
@@ -5279,8 +6142,7 @@ export function MultiRepoSidebar({
                                   accessibilityRole="button" // 声明按钮角色
                                   accessibilityLabel={`移除服务 ${repo.alias}`} // 无障碍标签精确含别名
                                   onPress={() => {
-                                    setMenuTarget(null); // 关闭菜单弹窗
-                                    setMenuDetachPickerOpen(false); // 收起子列表
+                                    closeActionMenu({ restoreFocus: false }); // 打开二级 DetachRepoConfirmModal
                                     setDetachTarget({ workspace: menuTarget.workspace, meta: liveMeta, repo }); // 打开对应子仓移除确认弹窗
                                   }}
                                   style={({ pressed }) => [
@@ -5308,11 +6170,13 @@ export function MultiRepoSidebar({
                         </View>
                       ) : null}
 
+                      {/* Spec P1-3：仅移动/紧凑端在单主菜单渲染「归档当前会话」，桌面宽屏沿用行尾 hover 归档零改动 */}
+                      {mobileOrCompact && singleRootAgent ? renderArchiveCurrentSessionRow(singleRootAgent) : null}
+
                       <Pressable
                         accessibilityRole="button"
                         onPress={() => {
-                          setMenuTarget(null);
-                          setMenuDetachPickerOpen(false);
+                          closeActionMenu({ restoreFocus: false }); // 打开二级 ArchiveConfirmModal
                           setArchiveTarget(multiTarget);
                         }}
                         style={({ pressed }) => [
@@ -5337,7 +6201,7 @@ export function MultiRepoSidebar({
                   );
                 }
 
-                // 普通单仓 / linked worktree（meta === null）：实时计算门禁并提供「新建会话」、原生单仓「升级为多仓工作区」与「安全归档工作区...」
+                // 普通单仓 / linked worktree（meta === null）：实时计算门禁并提供「新建会话」、原生单仓「升级为多仓工作区」、可选单主会话「归档当前会话」与「安全归档工作区...」
                 const matchedNativeProject = projectSnapshotByScopedId.get(
                   toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.projectId),
                 ); // 改动原因：在统一单仓操作菜单内实时判定原生 Git 单仓升级资格（MRS-001 T4-B）；业务背景：将升级入口与单仓安全归档收拢到同一弹窗避免行尾双齿轮冲突；影响范围：MultiRepoSidebar 操作菜单弹窗
@@ -5374,35 +6238,10 @@ export function MultiRepoSidebar({
                     ? "实时检查 Git 脏状态、未推送提交与活跃会话后确认归档（会尝试删除 Worktree 目录）" // P2-S6：严谨表述会尝试删除 Worktree 目录
                     : "实时检查 Git 状态与活跃会话后安全归档工作区（不删除磁盘目录）"; // 普通本地目录说明
 
-                return ( // 渲染普通单仓 / worktree 操作菜单双行入口（P2-T1）
+                return ( // 渲染普通单仓 / worktree 操作菜单入口（含移动/紧凑单主会话双归档区分）
                   <View style={{ gap: 8 }}>
-                    {/* 改动原因：普通单仓操作菜单补充「在工作区新建会话」入口（P2-T1 逐行注释）；业务背景：行尾仅保留紧凑入口后，在操作菜单保留统一新建会话通道；影响范围：MultiRepoSidebar 单仓菜单弹窗 */}
-                    <Pressable
-                      accessibilityRole="button" // 在普通单仓工作区新建会话入口
-                      onPress={() => { // 点击后关闭菜单并触发单仓新建会话
-                        const targetWorkspace = menuTarget.workspace; // 捕获目标工作区
-                        setMenuTarget(null); // 关闭操作菜单
-                        void handleCreateWorkspaceSession(targetWorkspace, null); // 在目标工作区新建会话
-                      }} // 结束点击回调
-                      style={({ pressed }) => [ // 动态按压与悬浮背景样式（P2-T1）
-                        styles.menuRow, // 复用操作菜单行样式
-                        {
-                          borderColor: palette.guide, // 常规引导边框色
-                          backgroundColor: pressed ? palette.pressed : palette.hover, // 按压与悬浮反馈色
-                        }, // 结束动态样式对象
-                      ]} // 结束样式回调
-                    >
-                      <Icon name="Plus" size={15} color={palette.accent} /> {/* 新建会话菜单项 Plus 图标，使用强调色突出常用动作（P2-T1） */}
-                      {/* 新建会话文本容器（P2-T1） */}
-                      <View style={{ flex: 1 }}> {/* 占满图标右侧剩余宽度以防文本折行挤压（P2-T1） */}
-                        <Text style={[styles.menuRowTitle, { color: palette.foreground }]}> {/* 单仓新建会话主标题样式（P2-T1） */}
-                          {"在工作区新建会话"} {/* 菜单主标题文案：在目标工作区新建会话（P2-T1） */}
-                        </Text> {/* 结束新建会话标题文本（P2-T1） */}
-                        <Text style={[styles.menuRowHint, { color: palette.muted }]}> {/* 单仓新建会话辅助说明样式，使用次要前景色（P2-T1） */}
-                          {"在当前工作区目录下发起一个新的智能体会话"} {/* 菜单辅助说明文案：提示将在当前工作区启动新会话（P2-T1） */}
-                        </Text> {/* 结束新建会话说明文本（P2-T1） */}
-                      </View> {/* 结束新建会话文本容器（P2-T1） */}
-                    </Pressable>
+                    {/* 改动原因：普通单仓操作菜单复用共享「在工作区新建会话」入口，同步支持 3000ms 后置失败禁用态；影响范围：MultiRepoSidebar 单仓菜单弹窗 */}
+                    {renderQuickCreateMenuRow(menuTarget.workspace, null)}
 
                     {/* MRS-001 T4-B：原生 Git 单仓统一操作菜单内提供「升级为多仓工作区」入口（仅 !meta 且原生 Git 单仓可见） */}
                     {canOfferNativeUpgrade ? (
@@ -5411,7 +6250,7 @@ export function MultiRepoSidebar({
                         accessibilityLabel="升级为多仓工作区" // 无障碍名称供 E2E 定位
                         onPress={() => {
                           const current = menuTarget.workspace; // 捕获当前原生单仓工作区
-                          setMenuTarget(null); // 关闭操作菜单
+                          closeActionMenu({ restoreFocus: false }); // 打开二级 UpgradeToMultiRepoModal
                           setUpgradeTarget(current); // 打开 UpgradeToMultiRepoModal
                         }}
                         style={({ pressed }) => [
@@ -5434,12 +6273,15 @@ export function MultiRepoSidebar({
                       </Pressable>
                     ) : null}
 
+                    {/* Spec P1-3：仅移动/紧凑端在单主菜单渲染「归档当前会话」，桌面宽屏沿用行尾 hover 归档零改动 */}
+                      {mobileOrCompact && singleRootAgent ? renderArchiveCurrentSessionRow(singleRootAgent) : null}
+
                     <Pressable
                       accessibilityRole="button" // 普通单仓/worktree 安全归档入口（受门禁控制）
                       disabled={singleDecision.archiveDisabled} // 远程未验证/loading/error 严格禁用
                       onPress={() => { // 点击后关闭操作菜单并转入单仓安全归档二次确认弹窗（P2-T1）
                         const targetWorkspace = menuTarget.workspace; // 捕获目标工作区
-                        setMenuTarget(null); // 关闭操作菜单
+                        closeActionMenu({ restoreFocus: false }); // 打开二级 SingleWorkspaceArchiveModal
                         handleArchiveSingleWorkspace(targetWorkspace); // 进入单仓安全归档确认弹窗
                       }} // 结束安全归档点击回调（P2-T1）
                       style={({ pressed }) => [ // 动态按压、悬浮与禁用态样式（P2-T1）
@@ -5605,24 +6447,31 @@ export function MultiRepoSidebar({
             gitProjectsCacheRef.current.clear(); // 升级新建多仓后清空目录归属缓存防陈旧显示
             refreshMultiRepoWorkspaces(); // 失效多仓工作区查询缓存
           }}
-          onEnterNewWorkspace={({ workspaceId, hostId, newAgentId }) => {
-            gitProjectsCacheRef.current.clear(); // 跳转前确保目录缓存同步清理
-            refreshMultiRepoWorkspaces(); // 刷新侧栏多仓列表
-            if (newAgentId) { // 若独立 Handoff 成功建出目标 Lead 会话，直接进入新会话
-              navigation.openAgent({
-                kind: "agent", // Agent 引用类型
-                key: toHostScopedKey(hostId, newAgentId), // Host 隔离 Agent 键
-                hostId, // 目标 Host ID
-                id: newAgentId, // 新 Lead 会话 ID
-              }); // 结束新会话跳转
-              return; // 完成跳转
-            } // 结束新会话分支
-              navigation.openWorkspace({
-              kind: "workspace", // Workspace 引用类型
-              key: toHostScopedKey(hostId, workspaceId), // Host 隔离 Workspace 键
+          onEnterNewWorkspace={({ workspaceId, hostId, newAgentId }) => { // 改动原因：MOB001-T02 #12 接入 executeUpgradeEnterWorkspaceFlow；业务背景：隔离全成功/部分成功直进/重试成功三条路径下 openAgent 与 openWorkspace 抛错，禁止 openAgent 失败回落 openWorkspace 且禁止重提升级；影响范围：UpgradeToMultiRepoModal onEnterNewWorkspace
+            executeUpgradeEnterWorkspaceFlow({ // 统一执行清缓存、刷新列表、导航与抽屉收起守卫
+              workspaceId, // 新建多仓工作区 ID
               hostId, // 目标 Host ID
-              id: workspaceId, // 新多仓工作区 ID
-            }); // 跳转到新多仓工作区
+              newAgentId, // 可选 Handoff 新 Lead 会话 ID
+              clearGitCache: () => gitProjectsCacheRef.current.clear(), // 跳转前确保目录归属缓存同步清理
+              refreshList: refreshMultiRepoWorkspaces, // 刷新侧栏多仓列表缓存
+              openAgent: (agentId) => // 若独立 Handoff 成功建出目标 Lead 会话，仅尝试进入新会话
+                navigation.openAgent({
+                  kind: "agent", // Agent 引用类型
+                  key: toHostScopedKey(hostId, agentId), // Host 隔离 Agent 键
+                  hostId, // 目标 Host ID
+                  id: agentId, // 新 Lead 会话 ID
+                }),
+              openWorkspace: (targetWorkspaceId) => // 无新会话时进入新多仓工作区
+                navigation.openWorkspace({
+                  kind: "workspace", // Workspace 引用类型
+                  key: toHostScopedKey(hostId, targetWorkspaceId), // Host 隔离 Workspace 键
+                  hostId, // 目标 Host ID
+                  id: targetWorkspaceId, // 新多仓工作区 ID
+                }),
+              dismiss, // 透传宿主 dismiss
+              layout, // 透传宿主 layout
+              onNavigationError: (message) => toast.show(message, { variant: "error" }), // 跳转抛错时友好 toast 提示从已刷新侧栏进入
+            }); // 结束 executeUpgradeEnterWorkspaceFlow
           }}
         />
       ) : null}
@@ -5863,6 +6712,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 2,
+  },
+  mobileActionStrip: { // 改动原因：MOB001-T03 新增移动/紧凑端常显行尾操作容器样式；业务背景：保证状态点与 >=36px 行尾操作按钮同行不挤压且零重叠；影响范围：RowTrailingStatusOrActions
+    flexDirection: "row", // 水平排列状态点与操作按钮
+    alignItems: "center", // 垂直居中对齐
+    flexShrink: 0, // 禁止窄屏被长标题压缩按钮尺寸
+    gap: 4, // 保障相邻 >=36px 热区按钮零交叠
   },
   menuRow: {
     flexDirection: "row",
