@@ -8,9 +8,12 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 // 原因：在 T3 TDD RED 阶段导入摘要核心模块；业务背景：闭合 TC-SD001-06 与 TC-SD001-07；影响范围：server/summarizer.ts。
 import {
+  PI_MODEL_PROBE_CACHE_TTL_MS,
   SUMMARY_KILL_GRACE_MS,
   SUMMARY_TIMEOUT_MS,
   SessionSummarizer,
+  parsePiListModelsOutput,
+  pickPreferredPiSummaryModel,
   type SummaryChildProcessLike,
 } from "../server/summarizer";
 import {
@@ -21,6 +24,7 @@ import {
 } from "../server/auto-steer";
 import {
   GROK_DEFAULT_SUMMARY_MODEL,
+  LEGACY_PI_DEFAULT_SUMMARY_MODEL,
   PI_DEFAULT_SUMMARY_MODEL,
   sessionDockSettingsSchema,
   type SessionDockSettings,
@@ -207,7 +211,7 @@ test("TC-SD001-06: 模型解析、精确 pi/grok spawn argv、Grok 隔离清理�
       },
     });
 
-    const { paseo } = createSummaryMockPaseo([
+    const { paseo, setEntries } = createSummaryMockPaseo([
       {
         turnId: "turn-1",
         timestamp: "2026-11-29T08:00:01.000Z",
@@ -215,17 +219,16 @@ test("TC-SD001-06: 模型解析、精确 pi/grok spawn argv、Grok 隔离清理�
       },
     ]);
 
-    // ① 验证 pi 精确 argv 与默认模型
+    // ① 验证 pi 精确 argv（默认未配置显式模型且离线无探测时省略 --model，直接走 pi 全局默认）
     const piSummary = await summarizer.runOnce(paseo, "main-sum-1");
     assert.ok(piSummary);
     assert.equal(piSummary.runner, "pi");
-    assert.equal(piSummary.model, PI_DEFAULT_SUMMARY_MODEL);
+    assert.equal(piSummary.model, "pi-default");
     const piCall = captured[0]!;
     assert.equal(piCall.command, "pi");
+    assert.equal(piCall.args.includes("--model"), false);
     for (const flag of [
       "-p",
-      "--model",
-      PI_DEFAULT_SUMMARY_MODEL,
       "--thinking",
       "low",
       "--no-session",
@@ -280,7 +283,7 @@ test("TC-SD001-06: 模型解析、精确 pi/grok spawn argv、Grok 隔离清理�
     ]) {
       assert.ok(grokCall.args.includes(flag), `grok args missing ${flag}`);
     }
-    assert.equal(grokCall.args.includes(PI_DEFAULT_SUMMARY_MODEL), false);
+    assert.equal(grokCall.args.includes(LEGACY_PI_DEFAULT_SUMMARY_MODEL), false);
 
     // 验证临时目录和本次 grok 会话残留被精准删除，既有用户会话目录完好保留
     await assert.rejects(access(grokCall.cwd!));
@@ -289,6 +292,114 @@ test("TC-SD001-06: 模型解析、精确 pi/grok spawn argv、Grok 隔离清理�
   } finally {
     await rm(fakeGrokHome, { recursive: true, force: true });
   }
+});
+
+test("Pi 模型迁移回归：兼容旧 magpie/group/normal、pi --list-models 探测与 TTL 缓存、模型不存在自动兜底并去重告警", async () => {
+  const sampleListOutput = [
+    "provider  model                     context  max-out  thinking  images",
+    "auto      jev                       128K     16.4K    yes       no",
+    "pcc       group/normal              128K     16.4K    no        no",
+    "pcc       group/simple              128K     16.4K    no        no",
+    "pcc       GLM-5.3-Flash             128K     16.4K    no        no",
+  ].join("\n");
+  const parsedModels = parsePiListModelsOutput(sampleListOutput);
+  assert.deepEqual(parsedModels, ["auto/jev", "pcc/group/normal", "pcc/group/simple", "pcc/GLM-5.3-Flash"]);
+  assert.equal(pickPreferredPiSummaryModel(parsedModels), "pcc/group/simple");
+  assert.equal(pickPreferredPiSummaryModel(["auto/jev", "pcc/GLM-5.3-Flash"]), "pcc/GLM-5.3-Flash");
+  assert.equal(pickPreferredPiSummaryModel([]), null);
+
+  let nowMs = 1_796_000_000_000;
+  let probeCalls = 0;
+  const warnings: string[] = [];
+  const capturedArgs: string[][] = [];
+  let settings = sessionDockSettingsSchema.parse({
+    summaryEnabled: true,
+    summaryRunner: "pi",
+    summaryModel: LEGACY_PI_DEFAULT_SUMMARY_MODEL,
+  });
+
+  const { paseo, setEntries } = createSummaryMockPaseo([
+    {
+      turnId: "turn-1",
+      timestamp: "2026-11-29T08:00:01.000Z",
+      item: { type: "assistant_message", text: "验证旧默认模型平滑迁移" },
+    },
+  ]);
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => settings,
+    now: () => nowMs,
+    logger: {
+      info: () => {},
+      warn: (msg: unknown) => warnings.push(String(msg)),
+      error: () => {},
+    },
+    probePiModels: async () => {
+      probeCalls += 1;
+      return parsedModels;
+    },
+    spawnRunner: (_cmd, args) => {
+      capturedArgs.push([...args]);
+      const handle = createMockChildProcess();
+      const modelIdx = args.indexOf("--model");
+      const modelArg = modelIdx >= 0 ? args[modelIdx + 1] : null;
+      queueMicrotask(() => {
+        if (modelArg === "dead-provider/missing-model") {
+          handle.emitFailure('Error: Model "dead-provider/missing-model" not found. Use --list-models to see available models.');
+        } else {
+          handle.emitSuccess(
+            JSON.stringify({
+              goal: "完成迁移验证",
+              progress_done: "已切换可用模型",
+              progress_current: "运行中",
+              review_findings: [],
+            }),
+          );
+        }
+      });
+      return handle.child;
+    },
+  });
+
+  // 1) 历史遗留 magpie/group/normal 自动走探测，选中 pcc/group/simple，且缓存命中 TTL 内不重复探测
+  const res1 = await summarizer.runOnce(paseo, "main-sum-1");
+  assert.ok(res1);
+  assert.equal(res1.model, "pcc/group/simple");
+  assert.equal(probeCalls, 1);
+  assert.equal(capturedArgs[0]?.includes(LEGACY_PI_DEFAULT_SUMMARY_MODEL), false);
+
+  setEntries([
+    {
+      turnId: "turn-2",
+      timestamp: "2026-11-29T08:01:01.000Z",
+      item: { type: "assistant_message", text: "第二次执行应命中缓存" },
+    },
+  ]);
+  nowMs += 60_000;
+  const res2 = await summarizer.runOnce(paseo, "main-sum-1");
+  assert.ok(res2);
+  assert.equal(res2.model, "pcc/group/simple");
+  assert.equal(probeCalls, 1, "TTL 内不得重复触发 --list-models 探测");
+
+  // 2) TTL 过期后允许刷新探测；若用户显式配置了失效模型，命中 Model not found 时自动回退重试且告警去重
+  nowMs += PI_MODEL_PROBE_CACHE_TTL_MS + 1000;
+  settings = sessionDockSettingsSchema.parse({
+    summaryEnabled: true,
+    summaryRunner: "pi",
+    summaryModel: "dead-provider/missing-model",
+  });
+  const res3 = await summarizer.runOnce(paseo, "main-sum-1");
+  assert.ok(res3);
+  assert.equal(res3.model, "pcc/group/simple");
+  assert.equal(probeCalls, 2);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0]!.includes("dead-provider/missing-model"));
+
+  // 再次以同一失效配置触发（如手动重试），告警去重不重复刷屏
+  const res4 = await summarizer.runOnce(paseo, "main-sum-1");
+  assert.ok(res4);
+  assert.equal(warnings.length, 1);
+  summarizer.dispose();
 });
 
 test("TC-SD001-07 (1/2): 全链路脱敏、A/B 回合隔离、水位采样与单次延后重跑、runGeneration 取消与假进程超时回收", async () => {
@@ -496,7 +607,7 @@ test("TC-SD001-07 (2/2): 真实 Node 子进程忽略 SIGTERM 时触发 SIGTERM -
     },
   });
 
-  const { paseo } = createSummaryMockPaseo([
+  const { paseo, setEntries } = createSummaryMockPaseo([
     {
       turnId: "turn-1",
       timestamp: "2026-11-29T08:00:01.000Z",
@@ -571,7 +682,7 @@ test("CR P1-04 & P1-07: 摘要输入脱敏含空格引号凭据、清洗 DTO 反
     },
   });
 
-  const { paseo } = createSummaryMockPaseo([
+  const { paseo, setEntries } = createSummaryMockPaseo([
     {
       turnId: "turn-1",
       timestamp: "2026-11-29T08:00:01.000Z",
@@ -652,7 +763,7 @@ test("模块3：summarizer 支持 blocked=null、过滤假阻塞否定句并保�
     },
   });
 
-  const { paseo } = createSummaryMockPaseo([
+  const { paseo, setEntries } = createSummaryMockPaseo([
     {
       turnId: "turn-1",
       timestamp: "2026-11-29T08:00:01.000Z",
@@ -1612,7 +1723,7 @@ test("故障修复 (1/2): 连续超时/失败触发 1m->10m 指数退避，退�
   });
 
   // 原因：构造运行中主会话与有效时间线；业务背景：满足 maybeRunPeriodic 与 scheduleSummary 准入；影响范围：本单测。
-  const { paseo } = createSummaryMockPaseo([
+  const { paseo, setEntries } = createSummaryMockPaseo([
     {
       turnId: "turn-backoff",
       timestamp: "2026-11-30T08:00:01.000Z",
@@ -1695,7 +1806,7 @@ test("故障修复 (1/2): 连续超时/失败触发 1m->10m 指数退避，退�
 // 原因：新增进程组强杀与 close 挂死兜底 TDD 用例；业务背景：验证非 Windows 下优先按 -pid 强杀整棵进程树、ESRCH/EPERM 安全回退、以及子进程不发 close 时仍在 killGraceMs+500 内释放锁/并发槽并清理 Grok 临时目录；影响范围：server/summarizer.ts。
 test("故障修复 (2/2): 非 Windows 进程组强杀回退、close 挂死兜底释放并发槽与 Grok 清理及真实孙子进程回收", { timeout: 10_000 }, async (t) => {
   const fakeGrokHome = await mkdtemp(path.join(os.tmpdir(), "sd-fix-grok-"));
-  const { paseo } = createSummaryMockPaseo([
+  const { paseo, setEntries } = createSummaryMockPaseo([
     {
       turnId: "turn-hang",
       timestamp: "2026-11-30T08:00:01.000Z",
@@ -1845,6 +1956,7 @@ test("故障修复 (2/2): 非 Windows 进程组强杀回退、close 挂死兜底
       const realSummarizer = new SessionSummarizer({
         getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "pi" }),
         piCommand: wrapperPath,
+        probePiModels: async () => [],
         timeoutMs: 1200,
         killGraceMs: 60,
       });
@@ -1875,5 +1987,201 @@ test("故障修复 (2/2): 非 Windows 进程组强杀回退、close 挂死兜底
     }
   } finally {
     await rm(fakeGrokHome, { recursive: true, force: true });
+  }
+});
+
+test("Pi 模型迁移回归：兼容旧 magpie/group/normal、pi --list-models 探测与 TTL 缓存、模型不存在自动兜底并去重告警", async () => {
+  const sampleListOutput = [
+    "provider  model                     context  max-out  thinking  images",
+    "auto      jev                       128K     16.4K    yes       no",
+    "pcc       group/normal              128K     16.4K    no        no",
+    "pcc       group/simple              128K     16.4K    no        no",
+    "pcc       GLM-5.3-Flash             128K     16.4K    no        no",
+  ].join("\n");
+  const parsedModels = parsePiListModelsOutput(sampleListOutput);
+  assert.deepEqual(parsedModels, ["auto/jev", "pcc/group/normal", "pcc/group/simple", "pcc/GLM-5.3-Flash"]);
+  assert.equal(pickPreferredPiSummaryModel(parsedModels), "pcc/group/simple");
+  assert.equal(pickPreferredPiSummaryModel(["auto/jev", "pcc/GLM-5.3-Flash"]), "pcc/GLM-5.3-Flash");
+  assert.equal(pickPreferredPiSummaryModel([]), null);
+
+  let nowMs = 1_796_000_000_000;
+  let probeCalls = 0;
+  const warnings: string[] = [];
+  const capturedArgs: string[][] = [];
+  let settings = sessionDockSettingsSchema.parse({
+    summaryEnabled: true,
+    summaryRunner: "pi",
+    summaryModel: LEGACY_PI_DEFAULT_SUMMARY_MODEL,
+  });
+
+  const { paseo, setEntries } = createSummaryMockPaseo([
+    {
+      turnId: "turn-1",
+      timestamp: "2026-11-29T08:00:01.000Z",
+      item: { type: "assistant_message", text: "验证旧默认模型平滑迁移" },
+    },
+  ]);
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => settings,
+    now: () => nowMs,
+    logger: {
+      info: () => {},
+      warn: (msg: unknown) => warnings.push(String(msg)),
+      error: () => {},
+    },
+    probePiModels: async () => {
+      probeCalls += 1;
+      return parsedModels;
+    },
+    spawnRunner: (_cmd, args) => {
+      capturedArgs.push([...args]);
+      const handle = createMockChildProcess();
+      const modelIdx = args.indexOf("--model");
+      const modelArg = modelIdx >= 0 ? args[modelIdx + 1] : null;
+      queueMicrotask(() => {
+        if (modelArg === "dead-provider/missing-model") {
+          handle.emitFailure('Error: Model "dead-provider/missing-model" not found. Use --list-models to see available models.');
+        } else {
+          handle.emitSuccess(
+            JSON.stringify({
+              goal: "完成迁移验证",
+              progress_done: "已切换可用模型",
+              progress_current: "运行中",
+              review_findings: [],
+            }),
+          );
+        }
+      });
+      return handle.child;
+    },
+  });
+
+  // 1) 历史遗留 magpie/group/normal 自动走探测，选中 pcc/group/simple，且缓存命中 TTL 内不重复探测
+  const res1 = await summarizer.runOnce(paseo, "main-sum-1");
+  assert.ok(res1);
+  assert.equal(res1.model, "pcc/group/simple");
+  assert.equal(probeCalls, 1);
+  assert.equal(capturedArgs[0]?.includes(LEGACY_PI_DEFAULT_SUMMARY_MODEL), false);
+
+  setEntries([
+    {
+      turnId: "turn-2",
+      timestamp: "2026-11-29T08:01:01.000Z",
+      item: { type: "assistant_message", text: "第二次执行应命中缓存" },
+    },
+  ]);
+  nowMs += 60_000;
+  const res2 = await summarizer.runOnce(paseo, "main-sum-1");
+  assert.ok(res2);
+  assert.equal(res2.model, "pcc/group/simple");
+  assert.equal(probeCalls, 1, "TTL 内不得重复触发 --list-models 探测");
+
+  // 2) TTL 过期后允许刷新探测；若用户显式配置了失效模型，命中 Model not found 时自动回退重试且告警去重
+  nowMs += PI_MODEL_PROBE_CACHE_TTL_MS + 1000;
+  settings = sessionDockSettingsSchema.parse({
+    summaryEnabled: true,
+    summaryRunner: "pi",
+    summaryModel: "dead-provider/missing-model",
+  });
+  const res3 = await summarizer.runOnce(paseo, "main-sum-1");
+  assert.ok(res3);
+  assert.equal(res3.model, "pcc/group/simple");
+  assert.equal(probeCalls, 2);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0]!.includes("dead-provider/missing-model"));
+
+  // 再次以同一失效配置触发（如手动重试），告警去重不重复刷屏
+  const res4 = await summarizer.runOnce(paseo, "main-sum-1");
+  assert.ok(res4);
+  assert.equal(warnings.length, 1);
+  summarizer.dispose();
+});
+
+test("摘要字段超长回归：超限文本与 review_findings 先脱敏再安全截断至契约上限，且不弱化类型校验", async () => {
+  const settings = sessionDockSettingsSchema.parse({
+    summaryEnabled: true,
+    summaryRunner: "pi",
+    summaryModel: "pcc/group/simple",
+  });
+
+  const { paseo, setEntries } = createSummaryMockPaseo([
+    {
+      turnId: "turn-1",
+      timestamp: "2026-11-29T08:00:01.000Z",
+      item: { type: "assistant_message", text: "验证超长摘要输出截断与脱敏" },
+    },
+  ]);
+
+  const warnings: string[] = [];
+  let mode: "too_big" | "bad_type" = "too_big";
+  const summarizer = new SessionSummarizer({
+    getSettings: () => settings,
+    now: () => 1_796_000_000_000,
+    logger: {
+      info: () => {},
+      warn: (msg: unknown) => warnings.push(String(msg)),
+      error: (msg: unknown) => warnings.push(String(msg)),
+    },
+    spawnRunner: () => {
+      const handle = createMockChildProcess();
+      queueMicrotask(() => {
+        if (mode === "too_big") {
+          const longGoal = `目标 sk-secret1234567890abcdef123456 ${"目".repeat(400)}`;
+          const longDone = `已完成 token=abc123456789 ${"成".repeat(600)}`;
+          const longCurrent = `进行中 ${"进".repeat(500)}`;
+          const longBlocked = `等待权限 ${"阻".repeat(350)}`;
+          const findings = Array.from({ length: 10 }, (_, idx) => ({
+            issue: idx === 0 ? `问题0 sk-issue1234567890abcdef123456 ${"题".repeat(260)}` : `问题${idx}`,
+            severity: "medium",
+            fixed: idx % 2 === 0,
+          }));
+          handle.emitSuccess(
+            JSON.stringify({
+              goal: longGoal,
+              progress_done: longDone,
+              progress_current: longCurrent,
+              blocked: longBlocked,
+              review_findings: findings,
+              code_version: "should-be-stripped",
+            }),
+          );
+        } else {
+          handle.emitSuccess(
+            JSON.stringify({
+              goal: 12345,
+              progress_done: "ok",
+              review_findings: "not-an-array",
+            }),
+          );
+        }
+      });
+      return handle.child;
+    },
+  });
+
+  try {
+    const res = await summarizer.runOnce(paseo, "main-sum-1");
+    assert.ok(res, "超长字段应安全截断而非抛 Zod too_big");
+    assert.equal(warnings.length, 0);
+    assert.ok(res.goal && res.goal.length <= 300 && res.goal.endsWith("…"));
+    assert.ok(!res.goal.includes("sk-secret1234567890abcdef123456"));
+    assert.ok(res.progressDone && res.progressDone.length <= 400 && res.progressDone.endsWith("…"));
+    assert.ok(!res.progressDone.includes("abc123456789"));
+    assert.ok(res.progressCurrent && res.progressCurrent.length <= 400 && res.progressCurrent.endsWith("…"));
+    assert.ok(res.blocked && res.blocked.length <= 300 && res.blocked.endsWith("…"));
+    assert.equal(res.reviewFindings.length, 8);
+    assert.ok(res.reviewFindings[0]!.issue.length <= 240 && res.reviewFindings[0]!.issue.endsWith("…"));
+    assert.ok(!res.reviewFindings[0]!.issue.includes("sk-issue1234567890abcdef123456"));
+    assert.equal("code_version" in res, false);
+
+    // 验证非字符串/非数组仍原样透传给 Zod 触发校验报错
+    mode = "bad_type";
+    const badRes = await summarizer.runOnce(paseo, "main-sum-bad-type");
+    assert.equal(badRes, null);
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0]!.includes("摘要执行异常"));
+  } finally {
+    summarizer.dispose();
   }
 });

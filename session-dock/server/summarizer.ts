@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -35,10 +35,52 @@ export const SUMMARY_MAX_INPUT_BYTES = 8192;
 // 原因：定义小型宿主级默认全局最大并发摘要数（2）、单槽已结束回合去重上限（64）及触发原因优先级映射；业务背景：限制并发同时以有界 FIFO 集合拦截跨回合乱序重投；影响范围：SessionSummarizer。
 export const SUMMARY_MAX_CONCURRENT_RUNS = 2;
 export const SUMMARY_MAX_ENDED_TURN_IDS = 64;
-// 原因：定义失败/超时指数退避基数（60s）、上限（600s）与强杀后 close 挂死兜底附加宽限（500ms）；业务背景：防止摘要超时后零退避空转与管道挂死泄漏并发槽；影响范围：SessionSummarizer。
+// 原因：定义失败/超时指数退避基数（60s）、上限（600s）、强杀后 close 挂死兜底附加宽限（500ms）及 pi --list-models 探测短缓存窗口（5min）；业务背景：防止摘要超时/失效模型空转；影响范围：SessionSummarizer。
 const SUMMARY_FAILURE_BACKOFF_BASE_MS = 60_000;
 const SUMMARY_FAILURE_BACKOFF_MAX_MS = 600_000;
 const SUMMARY_FORCE_FINISH_GRACE_MS = 500;
+export const PI_MODEL_PROBE_CACHE_TTL_MS = 300_000;
+const PI_MODEL_PROBE_TIMEOUT_MS = 5_000;
+const PI_DEFAULT_MODEL_DTO_LABEL = "pi-default";
+const PI_PREFERRED_LIGHTWEIGHT_MODELS = [
+  "pcc/group/simple",
+  "pcc/group/normal",
+  "pcc/GLM-5.3-Flash",
+  "auto/jev",
+] as const;
+
+// 原因：解析 pi --list-models 标准表格输出为 provider/model 标识列表，跳过表头与分隔行；业务背景：迁移至 pcc 后动态探测可用轻量模型；影响范围：SessionSummarizer。
+export function parsePiListModelsOutput(stdout: string): string[] {
+  const models: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("provider ") || line.startsWith("---")) continue;
+    const cols = line.split(/\s+/);
+    if (cols.length < 2) continue;
+    const provider = cols[0];
+    const model = cols[1];
+    if (!provider || !model || provider === "provider") continue;
+    models.push(`${provider}/${model}`);
+  }
+  return models;
+}
+
+// 原因：从 pi 可用模型列表中按轻量优先策略挑选最适合摘要的模型，未命中具体候选时返回 null 交由 pi 全局默认配置处理；业务背景：消除硬编码 magpie/group/normal；影响范围：SessionSummarizer。
+export function pickPreferredPiSummaryModel(availableModels: readonly string[]): string | null {
+  if (availableModels.length === 0) return null;
+  const availableSet = new Set(availableModels);
+  for (const candidate of PI_PREFERRED_LIGHTWEIGHT_MODELS) {
+    if (availableSet.has(candidate)) {
+      return candidate;
+    }
+  }
+  const fuzzy = availableModels.find((m) => /(?:^|\/)(?:group\/simple|.*flash.*|group\/normal)$/i.test(m));
+  return fuzzy ?? null;
+}
+
+function isModelNotFoundError(stderrText: string): boolean {
+  return /Model\s+["']?[^"'\n]+["']?\s+not found/i.test(stderrText);
+}
 
 export type RefreshSummaryOutput = z.output<typeof RefreshSummaryOutputSchema>;
 export type SummaryTriggerKind = "manual" | "periodic" | "turn_after";
@@ -135,6 +177,9 @@ export interface SessionSummarizerOptions {
   piCommand?: string;
   grokCommand?: string;
   spawnRunner?: SummarySpawnRunner;
+  // 原因：允许单测注入 pi 可用模型探测函数（返回 provider/model 列表），生产默认异步执行 pi --list-models 并缓存 5 分钟；业务背景：解耦静态硬编码模型与支持离线测试；影响范围：SessionSummarizer。
+  probePiModels?: () => Promise<readonly string[]>;
+  piModelProbeTtlMs?: number;
   cleanupGrokSession?: (info: { tmpDir: string; grokHomeDir: string }) => Promise<void> | void;
   setTimeoutFn?: (fn: () => void, ms: number) => unknown;
   clearTimeoutFn?: (handle: unknown) => void;
@@ -142,7 +187,7 @@ export interface SessionSummarizerOptions {
 
 // 原因：明确提示词仅输出无 Markdown 围栏严格 JSON 并锁定 allowlist 字段，要求无真实阻塞时 blocked 必须返回 null 且禁止写“未观察到明确阻塞”类解释；业务背景：消除假阻塞红字并提升 JSON 遵循率；影响范围：SUMMARY_SYSTEM_PROMPT。
 const SUMMARY_SYSTEM_PROMPT =
-  '你是严格客观的会话进度总结助手。仅依据脱敏后的近期会话轨迹，只输出单个无 Markdown 围栏的严格 JSON 对象（禁止输出 ``` 或任何额外前后缀说明），仅允许包含以下字段：{"goal": string, "progress_done": string, "progress_current": string, "blocked": string | null, "review_findings": [{"issue": string, "severity": "high"|"medium"|"low", "fixed": boolean}]}。无真实阻塞时 blocked 必须返回 null，严禁填写“未观察到明确阻塞”“暂无阻塞”“无”等否定或过程性解释。严禁输出 code_version 字段，也不要编造未在输入中出现的 commit SHA、测试通过或文件修改事实。';
+  '你是严格客观的会话进度总结助手。仅依据脱敏后的近期会话轨迹，只输出单个无 Markdown 围栏的严格 JSON 对象（禁止输出 ``` 或任何额外前后缀说明），仅允许包含以下字段：{"goal": string, "progress_done": string, "progress_current": string, "blocked": string | null, "review_findings": [{"issue": string, "severity": "high"|"medium"|"low", "fixed": boolean}]}。各文本字段保持精炼：goal/blocked 不超 200 字，progress_done/progress_current 不超 300 字，review_findings 最多 8 条且每条 issue 不超 200 字。无真实阻塞时 blocked 必须返回 null，严禁填写“未观察到明确阻塞”“暂无阻塞”“无”等否定或过程性解释。严禁输出 code_version 字段，也不要编造未在输入中出现的 commit SHA、测试通过或文件修改事实。';
 
 // 原因：固定 Grok --json-schema 参数结构并允许 blocked 为 string 或 null；业务背景：保证结构化输出贴合 SummaryModelOutputSchema；影响范围：grok runner。
 const SUMMARY_JSON_SCHEMA_STR = JSON.stringify({
@@ -277,6 +322,53 @@ function tryParseJsonCandidate(raw: string): unknown {
   }
 }
 
+// 原因：对模型输出的字符串先脱敏再按 Schema 上限截断，避免长文本触发 Zod too_big 丢弃整份摘要，同时不改变非字符串/非数组原类型以保留 Zod 类型校验。
+function redactAndTruncateText(value: string, maxLength: number): string {
+  const redacted = redactSecrets(value);
+  if (redacted.length <= maxLength) return redacted;
+  if (maxLength <= 1) return redacted.slice(0, maxLength);
+  return `${redacted.slice(0, maxLength - 1)}…`;
+}
+
+// 原因：在 SummaryModelOutputSchema.parse 前对对象载荷做安全脱敏与长度收敛，同时原样透传未知键以维持 Schema 的 .strip() 剥离语义。
+function clampSummaryModelPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return payload;
+  }
+  const src = payload as Record<string, unknown>;
+  const next: Record<string, unknown> = { ...src };
+
+  const textLimits: ReadonlyArray<readonly [string, number]> = [
+    ["goal", 300],
+    ["progress_done", 400],
+    ["progress_current", 400],
+    ["blocked", 300],
+  ];
+  for (const [key, maxLength] of textLimits) {
+    if (typeof src[key] === "string") {
+      next[key] = redactAndTruncateText(src[key], maxLength);
+    }
+  }
+
+  if (Array.isArray(src.review_findings)) {
+    next.review_findings = src.review_findings.slice(0, 8).map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return item;
+      }
+      const finding = item as Record<string, unknown>;
+      if (typeof finding.issue !== "string") {
+        return finding;
+      }
+      return {
+        ...finding,
+        issue: redactAndTruncateText(finding.issue, 240),
+      };
+    });
+  }
+
+  return next;
+}
+
 // 原因：从 pi/grok 异构输出信封中提取真实摘要载荷并按 Allowlist Schema 清洗映射为 DTO；业务背景：强制剥离 code_version/commit_sha 及未核验 SHA；影响范围：SessionSummaryDto。
 function parseAndSanitizeSummaryOutput(
   stdout: string,
@@ -303,7 +395,7 @@ function parseAndSanitizeSummaryOutput(
     payload = envelope.result;
   }
 
-  const parsed = SummaryModelOutputSchema.parse(payload);
+  const parsed = SummaryModelOutputSchema.parse(clampSummaryModelPayload(payload));
   const sanitizeField = (val: string | undefined): string | undefined => {
     if (typeof val !== "string") return undefined;
     const cleaned = stripUnverifiedCommitSha(redactSecrets(val)).trim();
@@ -352,6 +444,8 @@ export class SessionSummarizer {
   private readonly piCommand: string;
   private readonly grokCommand: string;
   private readonly spawnRunner: SummarySpawnRunner;
+  private readonly probePiModelsOverride?: () => Promise<readonly string[]>;
+  private readonly piModelProbeTtlMs: number;
   private readonly cleanupGrokSessionOverride?: SessionSummarizerOptions["cleanupGrokSession"];
   private readonly setTimeoutFn: (fn: () => void, ms: number) => unknown;
   private readonly clearTimeoutFn: (handle: unknown) => void;
@@ -359,6 +453,10 @@ export class SessionSummarizer {
   private readonly queuedTasks = new Map<string, QueuedSummaryTask>();
   private activeRunCount = 0;
   private disposed = false;
+  private cachedPiModels: readonly string[] | null = null;
+  private cachedPiModelsExpiresAt = 0;
+  private inflightPiModelProbe: Promise<readonly string[]> | null = null;
+  private warnedPiFallbackMessages = new Set<string>();
 
   constructor(options: SessionSummarizerOptions = {}) {
     this.getSettings = options.getSettings ?? (() => sessionDockSettingsSchema.parse({}));
@@ -373,6 +471,8 @@ export class SessionSummarizer {
     this.piCommand = options.piCommand ?? "pi";
     this.grokCommand = options.grokCommand ?? "grok";
     this.spawnRunner = options.spawnRunner ?? defaultSpawnRunner;
+    this.probePiModelsOverride = options.probePiModels;
+    this.piModelProbeTtlMs = Math.max(0, options.piModelProbeTtlMs ?? PI_MODEL_PROBE_CACHE_TTL_MS);
     this.cleanupGrokSessionOverride = options.cleanupGrokSession;
     this.setTimeoutFn = options.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle as NodeJS.Timeout));
@@ -750,8 +850,8 @@ export class SessionSummarizer {
       }
 
       const runner = latestSettings.summaryRunner;
-      const model = resolveEffectiveSummaryModel(runner, latestSettings.summaryModel);
-      const nextSummary = await this.executeRunner(slot, capturedGen, runner, model, sanitizedPrompt);
+      const configuredModel = resolveEffectiveSummaryModel(runner, latestSettings.summaryModel);
+      const nextSummary = await this.executeRunner(slot, capturedGen, runner, configuredModel, sanitizedPrompt);
 
       if (
         nextSummary &&
@@ -969,6 +1069,72 @@ export class SessionSummarizer {
     }
   }
 
+  // 原因：按短 TTL（默认 5 分钟）缓存 pi --list-models 探测结果并合并并发探测请求，避免每次摘要都启动额外子进程；业务背景：动态适配 pcc 等新模型；影响范围：resolvePiRuntimeModel。
+  private async getAvailablePiModels(forceRefresh = false): Promise<readonly string[]> {
+    const nowMs = this.now();
+    if (!forceRefresh && this.cachedPiModels !== null && nowMs < this.cachedPiModelsExpiresAt) {
+      return this.cachedPiModels;
+    }
+    if (this.inflightPiModelProbe) {
+      return this.inflightPiModelProbe;
+    }
+
+    const probePromise = (async (): Promise<readonly string[]> => {
+      try {
+        const list = this.probePiModelsOverride
+          ? await this.probePiModelsOverride()
+          : await new Promise<readonly string[]>((resolve) => {
+              execFile(
+                this.piCommand,
+                ["--list-models"],
+                { timeout: PI_MODEL_PROBE_TIMEOUT_MS, env: process.env },
+                (err, stdout) => {
+                  if (err || typeof stdout !== "string") {
+                    resolve([]);
+                    return;
+                  }
+                  resolve(parsePiListModelsOutput(stdout));
+                },
+              );
+            });
+        this.cachedPiModels = list;
+        this.cachedPiModelsExpiresAt = this.now() + this.piModelProbeTtlMs;
+        return list;
+      } catch {
+        this.cachedPiModels = [];
+        this.cachedPiModelsExpiresAt = this.now() + Math.min(this.piModelProbeTtlMs, 30_000);
+        return [];
+      } finally {
+        this.inflightPiModelProbe = null;
+      }
+    })();
+
+    this.inflightPiModelProbe = probePromise;
+    return probePromise;
+  }
+
+  private warnOncePiFallback(key: string, message: string): void {
+    if (this.warnedPiFallbackMessages.has(key)) return;
+    if (this.warnedPiFallbackMessages.size >= 32) {
+      this.warnedPiFallbackMessages.clear();
+    }
+    this.warnedPiFallbackMessages.add(key);
+    this.logger.warn(message);
+  }
+
+  // 原因：当 pi 模型配置为空（默认或旧值 magpie/group/normal 已被规范化为空）时，先尝试探测可用轻量模型；未探测到则不传 --model 直接使用用户 ~/.pi 全局默认模型；业务背景：根治 Model not found；影响范围：executeRunner。
+  private async resolvePiRuntimeModel(configuredModel: string, forceRefresh = false): Promise<string | null> {
+    if (configuredModel) {
+      return configuredModel;
+    }
+    // 原因：单测注入 mock spawnRunner 但未注入 probePiModels 时跳过真实系统 pi 探测，保持单测完全离线确定性（直接不传 --model 走 pi 默认）；业务背景：保护离线测试稳定性；影响范围：resolvePiRuntimeModel。
+    if (!this.probePiModelsOverride && this.spawnRunner !== defaultSpawnRunner) {
+      return null;
+    }
+    const available = await this.getAvailablePiModels(forceRefresh);
+    return pickPreferredPiSummaryModel(available);
+  }
+
   private async executeRunner(
     slot: AgentSummarySlot,
     capturedGen: number,
@@ -984,6 +1150,7 @@ export class SessionSummarizer {
       let args: string[];
       let cwd: string | undefined;
       let env: NodeJS.ProcessEnv = { ...process.env };
+      let effectiveModel = model;
 
       if (runner === "grok") {
         tmpDir = await mkdtemp(path.join(os.tmpdir(), "session-dock-sum-"));
@@ -1019,11 +1186,16 @@ export class SessionSummarizer {
           promptFilePath,
         ];
       } else {
+        const resolvedPiModel = await this.resolvePiRuntimeModel(model);
+        if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
+          return null;
+        }
+        effectiveModel = resolvedPiModel ?? PI_DEFAULT_MODEL_DTO_LABEL;
         command = this.piCommand;
         args = [
           "-p",
-          "--model",
-          model,
+          // 原因：仅当显式配置或动态探测到具体可用模型时才传递 --model；否则省略 --model 由 pi 使用用户全局默认模型；业务背景：避免硬编码模型下线后整体失效；影响范围：pi subprocess args。
+          ...(resolvedPiModel ? ["--model", resolvedPiModel] : []),
           "--thinking",
           "low",
           "--no-session",
@@ -1044,70 +1216,125 @@ export class SessionSummarizer {
         return null;
       }
 
-      const child = this.spawnRunner(command, args, { cwd, env, prompt: sanitizedPrompt });
-      slot.activeChild = child;
+      const runChildOnce = async (
+        runArgs: string[],
+      ): Promise<{ timedOut: boolean; code: number | null; error?: unknown; stdout: string; stderr: string }> => {
+        const child = this.spawnRunner(command, runArgs, { cwd, env, prompt: sanitizedPrompt });
+        slot.activeChild = child;
 
-      const stdoutChunks: Buffer[] = [];
-      const stderrChunks: Buffer[] = [];
-      child.stdout?.on("data", (chunk: Buffer | string) => {
-        stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-      });
-      child.stderr?.on("data", (chunk: Buffer | string) => {
-        stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-      });
+        const stdoutChunks: Buffer[] = [];
+        const stderrChunks: Buffer[] = [];
+        child.stdout?.on("data", (chunk: Buffer | string) => {
+          stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        });
+        child.stderr?.on("data", (chunk: Buffer | string) => {
+          stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        });
 
-      let timedOut = false;
-      const runResult = await new Promise<{ code: number | null; error?: unknown }>((resolve) => {
-        let settled = false;
-        // 原因：跟踪超时强杀后的 close 挂死兜底定时器句柄；业务背景：正常 close/error 时必须及时清理避免泄露 timer；影响范围：executeRunner。
-        let forceFinishHandle: unknown | null = null;
-        const finish = (res: { code: number | null; error?: unknown }) => {
-          if (settled) return;
-          settled = true;
-          this.clearTimeoutFn(timeoutHandle);
-          // 原因：收口时一并清理强制兜底定时器防止悬空 timer；业务背景：避免正常关闭后延迟触发或拖慢进程退出；影响范围：executeRunner。
-          if (forceFinishHandle !== null) {
-            this.clearTimeoutFn(forceFinishHandle);
-            forceFinishHandle = null;
-          }
-          resolve(res);
+        let timedOut = false;
+        const runResult = await new Promise<{ code: number | null; error?: unknown }>((resolve) => {
+          let settled = false;
+          // 原因：跟踪超时强杀后的 close 挂死兜底定时器句柄；业务背景：正常 close/error 时必须及时清理避免泄露 timer；影响范围：executeRunner。
+          let forceFinishHandle: unknown | null = null;
+          const finish = (res: { code: number | null; error?: unknown }) => {
+            if (settled) return;
+            settled = true;
+            this.clearTimeoutFn(timeoutHandle);
+            // 原因：收口时一并清理强制兜底定时器防止悬空 timer；业务背景：避免正常关闭后延迟触发或拖慢进程退出；影响范围：executeRunner。
+            if (forceFinishHandle !== null) {
+              this.clearTimeoutFn(forceFinishHandle);
+              forceFinishHandle = null;
+            }
+            resolve(res);
+          };
+
+          const timeoutHandle = this.setTimeoutFn(() => {
+            timedOut = true;
+            this.terminateChildWithGrace(child);
+            // 原因：在 killGraceMs + 500ms 后强制结束 Promise，防止孙子进程继承管道导致 close 永不触发；业务背景：保障释放 slot.running、activeRunCount 与 finally 清理 grok 临时目录；影响范围：executeRunner。
+            forceFinishHandle = this.setTimeoutFn(() => {
+              forceFinishHandle = null;
+              finish({ code: null, error: new Error("kill-grace-timeout") });
+            }, this.killGraceMs + SUMMARY_FORCE_FINISH_GRACE_MS);
+          }, this.timeoutMs);
+
+          child.once("error", (err) => {
+            // 原因：子进程启动失败（如 ENOENT）时可能不会触发 close；业务背景：保证不挂死互斥锁；影响范围：executeRunner。
+            finish({ code: null, error: err });
+          });
+          child.once("close", (code) => {
+            finish({ code });
+          });
+        });
+
+        return {
+          timedOut,
+          code: runResult.code,
+          error: runResult.error,
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: redactSecrets(Buffer.concat(stderrChunks).toString("utf8").trim()),
         };
+      };
 
-        const timeoutHandle = this.setTimeoutFn(() => {
-          timedOut = true;
-          this.terminateChildWithGrace(child);
-          // 原因：在 killGraceMs + 500ms 后强制结束 Promise，防止孙子进程继承管道导致 close 永不触发；业务背景：保障释放 slot.running、activeRunCount 与 finally 清理 grok 临时目录；影响范围：executeRunner。
-          forceFinishHandle = this.setTimeoutFn(() => {
-            forceFinishHandle = null;
-            finish({ code: null, error: new Error("kill-grace-timeout") });
-          }, this.killGraceMs + SUMMARY_FORCE_FINISH_GRACE_MS);
-        }, this.timeoutMs);
-
-        child.once("error", (err) => {
-          // 原因：子进程启动失败（如 ENOENT）时可能不会触发 close；业务背景：保证不挂死互斥锁；影响范围：executeRunner。
-          finish({ code: null, error: err });
-        });
-        child.once("close", (code) => {
-          finish({ code });
-        });
-      });
-
+      let outcome = await runChildOnce(args);
       if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
         return null;
       }
-      if (timedOut || runResult.error || runResult.code !== 0) {
-        const stderrText = redactSecrets(Buffer.concat(stderrChunks).toString("utf8").trim());
-        const reason = timedOut
+
+      // 原因：当 pi 因指定模型不存在失败时（如用户自定义了已下线模型），先刷新探测可用模型或回退不传 --model 重试一次并去重告警，防止 119 次重复报错；业务背景：模型迁移兜底；影响范围：pi runner。
+      if (
+        runner === "pi" &&
+        !outcome.timedOut &&
+        !outcome.error &&
+        outcome.code !== 0 &&
+        isModelNotFoundError(outcome.stderr) &&
+        args.includes("--model")
+      ) {
+        const failedModel = effectiveModel;
+        const fallbackModel = await this.resolvePiRuntimeModel("", true);
+        if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
+          return null;
+        }
+        const retryModel = fallbackModel && fallbackModel !== failedModel ? fallbackModel : null;
+        this.warnOncePiFallback(
+          failedModel,
+          `[session-dock] 摘要模型 "${failedModel}" 不可用，已自动回退至 ${retryModel ?? "pi 全局默认"}`,
+        );
+        effectiveModel = retryModel ?? PI_DEFAULT_MODEL_DTO_LABEL;
+        const retryArgs = [
+          "-p",
+          ...(retryModel ? ["--model", retryModel] : []),
+          "--thinking",
+          "low",
+          "--no-session",
+          "--no-tools",
+          "--no-extensions",
+          "--no-mcp",
+          "--no-skills",
+          "--no-prompt-templates",
+          "--no-themes",
+          "--no-context-files",
+          "--system-prompt",
+          SUMMARY_SYSTEM_PROMPT,
+          sanitizedPrompt,
+        ];
+        outcome = await runChildOnce(retryArgs);
+        if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
+          return null;
+        }
+      }
+
+      if (outcome.timedOut || outcome.error || outcome.code !== 0) {
+        const reason = outcome.timedOut
           ? `超时(${this.timeoutMs}ms)`
-          : runResult.error
-            ? redactSecrets(errorText(runResult.error))
-            : `exit=${runResult.code ?? "null"} ${stderrText}`;
+          : outcome.error
+            ? redactSecrets(errorText(outcome.error))
+            : `exit=${outcome.code ?? "null"} ${outcome.stderr}`;
         this.logger.warn(`[session-dock] 摘要子进程未成功完成: ${reason}`);
         return null;
       }
 
-      const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
-      return parseAndSanitizeSummaryOutput(stdoutText, runner, model, this.now());
+      return parseAndSanitizeSummaryOutput(outcome.stdout, runner, effectiveModel, this.now());
     } finally {
       // 原因：必须等待临时目录及本次 Grok 会话残留全部清理完毕再退出 executeRunner，确保清理完成前绝不释放单槽互斥锁；业务背景：闭合 TC-SD001-07 清理时序要求；影响范围：互斥锁释放顺序。
       if (tmpDir) {

@@ -31,6 +31,7 @@ interface TestEl {
   children: TestEl[];
   parentElement: TestEl | null;
   style: {
+    display?: string;
     paddingLeft?: string;
     paddingRight?: string;
     maxWidth?: string;
@@ -2033,4 +2034,145 @@ test("CR R2 P2-10: 访问已展开会话会刷新 64 项阻塞状态 LRU", () =>
     unmountSubagentDock("web", "access-lru-1");
     assert.equal(show(2).textContent, "展开");
   });
+});
+
+// 原因：验证 Paseo 0.19.0 回归：1) 超时暂停后同锚点每秒刷新不重建 MutationObserver 也不刷屏 warn；2) RetainedPanel display:none 隐藏态静默跳过；3) composer-track-scroll 容器内即使消息流含 stray textarea 仍精准挂载到兄弟 Composer；业务背景：修复 Paseo 0.19.0 368 次超时刷屏；影响范围：client/web.ts。
+test("Paseo 0.19.0 回归：插槽等待超时后静默暂停并去重告警、隐藏面板不重试、track 内仍可定位兄弟 Composer", () => {
+  const g = globalThis as Record<string, unknown>;
+  const origDoc = g.document;
+  const origWin = g.window;
+  const origMO = g.MutationObserver;
+  const origWarn = console.warn;
+  try {
+    const docRoot = createTestEl("html");
+    const head = createTestEl("head");
+    const body = createTestEl("body");
+    const retainedHiddenPane = createTestEl("div");
+    retainedHiddenPane.style.display = "none";
+    const sheetMessages = createTestEl("div");
+    const sheetAnchor = createTestEl("div");
+    sheetMessages.appendChild(sheetAnchor);
+    retainedHiddenPane.appendChild(sheetMessages);
+    body.appendChild(retainedHiddenPane);
+    docRoot.appendChild(head);
+    docRoot.appendChild(body);
+
+    const warnings: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+
+    const scheduledTimers = new Map<number, { fn: () => void; ms: number; cleared: boolean }>();
+    let nextTimerId = 1;
+    const observers: Array<{ disconnected: boolean }> = [];
+
+    class FakeMutationObserver {
+      private entry: { disconnected: boolean };
+      constructor() {
+        this.entry = { disconnected: false };
+        observers.push(this.entry);
+      }
+      observe() {}
+      disconnect() {
+        this.entry.disconnected = true;
+      }
+    }
+
+    g.MutationObserver = FakeMutationObserver;
+    g.document = {
+      head,
+      body,
+      documentElement: docRoot,
+      createElement: (tag: string) => createTestEl(tag),
+      getElementById: (id: string) => docRoot.querySelector(`#${id}`),
+      querySelector: (sel: string) => docRoot.querySelector(sel),
+      querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
+    };
+    g.window = {
+      history: { pushState: () => {} },
+      dispatchEvent: () => true,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = nextTimerId++;
+        scheduledTimers.set(id, { fn, ms, cleared: false });
+        return id;
+      },
+      clearTimeout: (id: number) => {
+        const rec = scheduledTimers.get(id);
+        if (rec) rec.cleared = true;
+      },
+      getComputedStyle: (el: TestEl) => ({ display: el.style.display }),
+    };
+
+    const baseOpts = {
+      platform: "web" as const,
+      anchorEl: sheetAnchor,
+      parentAgentId: "parent-019-warn",
+      visible: true,
+      subagents: [makeSubagent("c1")],
+      archivingIds: new Set<string>(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    };
+
+    // 1) RetainedPanel 隐藏态（display: none）下既不建观察器也不告警
+    syncSubagentDock(baseOpts);
+    assert.equal(observers.length, 0);
+    assert.equal(warnings.length, 0);
+
+    // 2) 变为可见但所在视图无 Composer（如 host==="sheet"）：只等待 1 轮并只告警 1 次，之后每秒重绘均静默暂停
+    retainedHiddenPane.style.display = "flex";
+    syncSubagentDock(baseOpts);
+    assert.equal(observers.length, 1);
+    const deadlineTimer = Array.from(scheduledTimers.values()).find((t) => t.ms === 2500);
+    assert.ok(deadlineTimer);
+    deadlineTimer.fn();
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0]!.includes("Composer Dock 插槽等待超时"));
+
+    // 模拟 1s elapsedTimer 连续 5 次触发同一锚点重渲染
+    for (let i = 0; i < 5; i += 1) {
+      syncSubagentDock(baseOpts);
+    }
+    assert.equal(observers.length, 1, "超时暂停后同锚点不得重建 MutationObserver");
+    assert.equal(warnings.length, 1, "超时暂停后同锚点不得重复告警");
+
+    // 3) 若切换到新锚点（如 Paseo 0.19.0 AgentPane 结构：C.content 含 composer-track-scroll 且消息区偶发含 textarea），恢复查找并精准挂载
+    const surface = createTestEl("div");
+    const contentPane = createTestEl("div");
+    const strayTextarea = createTestEl("textarea");
+    const trackScroll = createTestEl("div");
+    trackScroll.setAttribute("data-testid", "composer-track-scroll");
+    const newAnchor = createTestEl("div");
+    trackScroll.appendChild(newAnchor);
+    contentPane.appendChild(strayTextarea);
+    contentPane.appendChild(trackScroll);
+
+    const composerPane = createTestEl("div");
+    const toolbar = createTestEl("div");
+    toolbar.setAttribute("data-testid", "agent-controls-toolbar");
+    const composerTextarea = createTestEl("textarea");
+    composerPane.appendChild(toolbar);
+    composerPane.appendChild(composerTextarea);
+
+    surface.appendChild(contentPane);
+    surface.appendChild(composerPane);
+    body.appendChild(surface);
+
+    syncSubagentDock({ ...baseOpts, anchorEl: newAnchor });
+    assert.equal(isSubagentDockMounted("parent-019-warn"), true);
+    const mountedDock = surface.querySelector('[data-paseo-subagent-dock="parent-019-warn"]');
+    assert.ok(mountedDock);
+    assert.equal(mountedDock.nextElementSibling, composerPane);
+
+    unmountSubagentDock("web");
+  } finally {
+    console.warn = origWarn;
+    g.document = origDoc;
+    g.window = origWin;
+    g.MutationObserver = origMO;
+  }
 });

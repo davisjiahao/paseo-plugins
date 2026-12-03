@@ -70,14 +70,19 @@ export function SessionDockSettingsScreen(_props: PluginSurfaceProps) {
   // 原因：仅当远端已就绪配置的 revision 变更时同步表单草稿与受控输入框文本；业务背景：避免用户编辑中被覆盖，同时保证 reset/保存后回显一致；影响范围：Settings 表单同步。
   useEffect(() => {
     if (!readyValues || !readyRevision) return;
+    // 原因：命中已下线历史默认模型时在表单回显阶段规范化为空，引导走自动探测/全局默认；业务背景：平滑迁移旧 settings；影响范围：SessionDockSettingsScreen。
+    const normalizedModel = resolveEffectiveSummaryModel(
+      readyValues.summaryRunner,
+      readyValues.summaryModel,
+    );
     setSummaryEnabled(readyValues.summaryEnabled);
     setSummaryRunner(readyValues.summaryRunner);
-    setSummaryModel(readyValues.summaryModel);
+    setSummaryModel(normalizedModel);
     setSummaryIntervalText(String(readyValues.summaryIntervalSec));
     setAutoSteerEnabled(readyValues.autoSteerEnabled);
     setAutoSteerCooldownText(String(readyValues.autoSteerCooldownSec));
     setAutoSteerMaxPerTurnText(readyValues.autoSteerMaxPerTurn === 1 ? "1" : "2");
-    modelInputRef.current?.replaceText(readyValues.summaryModel);
+    modelInputRef.current?.replaceText(normalizedModel);
     intervalInputRef.current?.replaceText(String(readyValues.summaryIntervalSec));
     cooldownInputRef.current?.replaceText(String(readyValues.autoSteerCooldownSec));
   }, [readyRevision, readyValues]);
@@ -134,8 +139,14 @@ export function SessionDockSettingsScreen(_props: PluginSurfaceProps) {
 
   const intervalError = validateIntInRange(summaryIntervalText, 60, 900, "刷新间隔");
   const cooldownError = validateIntInRange(autoSteerCooldownText, 300, 3600, "冷却时间");
-  const runnerDefaultModel =
-    summaryRunner === "grok" ? GROK_DEFAULT_SUMMARY_MODEL : PI_DEFAULT_SUMMARY_MODEL;
+  const runnerDefaultHint =
+    summaryRunner === "grok"
+      ? GROK_DEFAULT_SUMMARY_MODEL
+      : "自动探测轻量模型（如 pcc/group/simple）或使用 pi 全局默认";
+  const runnerModelPlaceholder =
+    summaryRunner === "grok"
+      ? GROK_DEFAULT_SUMMARY_MODEL
+      : "留空自动探测轻量模型或跟随 pi 全局默认";
 
   const handleRunnerChange = (nextRunner: "pi" | "grok") => {
     setSummaryRunner(nextRunner);
@@ -205,10 +216,10 @@ export function SessionDockSettingsScreen(_props: PluginSurfaceProps) {
           <SettingsInput
             ref={modelInputRef}
             label="自定义摘要模型"
-            hint={`留空将使用 ${summaryRunner} 默认模型 (${runnerDefaultModel})`}
+            hint={`留空将使用 ${summaryRunner} 默认策略 (${runnerDefaultHint})`}
             initialValue={summaryModel}
             onChangeText={setSummaryModel}
-            placeholder={runnerDefaultModel}
+            placeholder={runnerModelPlaceholder}
             disabled={settings.saving}
           />
           <SettingsInput

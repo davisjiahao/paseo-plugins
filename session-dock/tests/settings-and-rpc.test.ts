@@ -3,7 +3,9 @@ import test from "node:test";
 // 原因：在 T2 TDD RED 阶段导入 Settings 与 RPC 共享契约 Schema；业务背景：验证默认值、锁定边界与 allowlist strip；影响范围：settings/rpc 契约单测。
 import {
   GROK_DEFAULT_SUMMARY_MODEL,
+  LEGACY_PI_DEFAULT_SUMMARY_MODEL,
   PI_DEFAULT_SUMMARY_MODEL,
+  isLegacyPiSummaryModel,
   resolveEffectiveSummaryModel,
   sessionDockSettings,
   sessionDockSettingsSchema,
@@ -52,12 +54,18 @@ test("TC-SD001-10 (Contract): Settings 默认值、锁定边界与 resolveEffect
   assert.equal(sessionDockSettingsSchema.safeParse({ summaryIntervalSec: 901 }).success, false);
   assert.equal(sessionDockSettingsSchema.safeParse({ summaryRunner: "openai" }).success, false);
 
-  // 原因：验证切换 runner 时空值或另一 runner 默认值自动解析为当前 runner 默认模型；业务背景：免手动改模型切换体验；影响范围：resolveEffectiveSummaryModel。
+  // 原因：验证切换 runner 时空值、旧失效默认模型 magpie/group/normal 或另一 runner 默认值自动解析为当前 runner 默认策略；业务背景：免手动改模型切换体验与旧配置平滑迁移；影响范围：resolveEffectiveSummaryModel。
+  assert.equal(PI_DEFAULT_SUMMARY_MODEL, "");
+  assert.equal(LEGACY_PI_DEFAULT_SUMMARY_MODEL, "magpie/group/normal");
+  assert.equal(isLegacyPiSummaryModel("magpie/group/normal"), true);
+  assert.equal(isLegacyPiSummaryModel("pcc/group/simple"), false);
   assert.equal(resolveEffectiveSummaryModel("pi", ""), PI_DEFAULT_SUMMARY_MODEL);
+  assert.equal(resolveEffectiveSummaryModel("pi", LEGACY_PI_DEFAULT_SUMMARY_MODEL), PI_DEFAULT_SUMMARY_MODEL);
   assert.equal(resolveEffectiveSummaryModel("pi", GROK_DEFAULT_SUMMARY_MODEL), PI_DEFAULT_SUMMARY_MODEL);
   assert.equal(resolveEffectiveSummaryModel("pi", "custom/pi-model"), "custom/pi-model");
   assert.equal(resolveEffectiveSummaryModel("grok", ""), GROK_DEFAULT_SUMMARY_MODEL);
   assert.equal(resolveEffectiveSummaryModel("grok", PI_DEFAULT_SUMMARY_MODEL), GROK_DEFAULT_SUMMARY_MODEL);
+  assert.equal(resolveEffectiveSummaryModel("grok", LEGACY_PI_DEFAULT_SUMMARY_MODEL), GROK_DEFAULT_SUMMARY_MODEL);
   assert.equal(resolveEffectiveSummaryModel("grok", "grok-custom"), "grok-custom");
 });
 

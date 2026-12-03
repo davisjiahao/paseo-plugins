@@ -69,7 +69,17 @@ interface DomElement {
   readonly scrollHeight?: number;
   readonly clientHeight?: number;
   readonly offsetHeight?: number;
-  readonly style: DomStyleMap;
+  readonly style: {
+    paddingLeft?: string;
+    paddingRight?: string;
+    maxWidth?: string;
+    maxHeight?: string;
+    order?: string;
+    display?: string;
+    // 用于读取行内 flexDirection（如 React Native Web 编译出的横排胶囊容器）。
+    flexDirection?: string;
+    setProperty(name: string, value: string, priority?: string): void;
+  };
   readonly dataset: DomDataset;
   readonly parentElement: DomElement | null;
   readonly firstElementChild: DomElement | null;
@@ -113,6 +123,7 @@ interface DomWindow {
   getComputedStyle?(el: DomElement): {
     readonly flexGrow?: string;
     readonly overflow?: string;
+    readonly display?: string;
     readonly flexDirection?: string;
     readonly borderRadius?: string;
     readonly borderTopWidth?: string;
@@ -192,6 +203,9 @@ const pendingRetryTimers = new Map<string, unknown>();
 const pendingSlotObservers = new Map<string, DomMutationObserver>();
 const pendingSlotObserverTimers = new Map<string, unknown>();
 const latestRetryOptionsByParent = new Map<string, SyncSubagentDockOptions>();
+// 原因：按 parentAgentId 记录插槽等待超时后的静默暂停锚点与去重告警锚点，彻底消除无 Composer 视图/sheet 下每秒重渲染反复重启 2.5s 观察器与刷屏 warn 日志；业务背景：修复 Paseo 0.19.0 main.log 368 次重复超时告警；影响范围：syncSubagentDock 与 detachSubagentDockCarrier。
+const pausedSlotRetryAnchorByParent = new Map<string, unknown>();
+const warnedSlotTimeoutAnchorByParent = new Map<string, unknown>();
 const dockResizeObservers = new Map<string, DomResizeObserver>();
 const mountedCardsByParent = new Map<string, MountedCardCache>();
 const blockedExpandedByParent = new Map<string, boolean>();
@@ -1106,6 +1120,23 @@ function nextNonDockSibling(el: DomElement): DomElement | null {
   return next;
 }
 
+function hasToolbar(el: DomElement): boolean {
+  return Boolean(el.querySelector('[data-testid="agent-controls-toolbar"]'));
+}
+
+// 原因：检查锚点自身或其祖先是否处于 display: none 隐藏态（如 Paseo 0.19.0 RetainedPanel 后台标签页）；业务背景：隐藏态面板跳过无效插槽监听与超时告警；影响范围：syncSubagentDock。
+function isElementHiddenInDom(anchorEl: unknown): boolean {
+  if (!isDomElement(anchorEl)) return false;
+  let cur: DomElement | null = anchorEl;
+  while (cur) {
+    if (cur.style?.display === "none") return true;
+    const computedDisplay = window?.getComputedStyle?.(cur)?.display;
+    if (computedDisplay === "none") return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 function hasComposerControls(el: DomElement): boolean {
   return Boolean(
     el.querySelector('[data-testid="agent-controls-toolbar"]') ||
@@ -1237,7 +1268,9 @@ export function findComposerDockSlot(
     if (isMultiOrForeignPaneContainer(surface, anchorEl, parentAgentId)) {
       break;
     }
-    if (!hasComposerControls(cur)) {
+    // 原因：Paseo 0.19.0 中 AgentTracks（含 composer-track-scroll 与锚点）与 AgentStreamView 同处于 C.content 容器内；只要当前分支不含工具栏（或锚点位于 composer-track-scroll 内且无工具栏），即可安全向兄弟节点寻找 Composer，不被消息流内偶发 textarea/contenteditable 误阻断；业务背景：兼容 Paseo 0.19.0 DOM 并保持多窗格隔离；影响范围：findComposerDockSlot。
+    const containsTrackScroll = Boolean(cur.querySelector('[data-testid="composer-track-scroll"]'));
+    if (!hasToolbar(cur) && (!hasComposerControls(cur) || containsTrackScroll)) {
       const next = nextNonDockSibling(cur);
       if (next && !isForeignPaneCandidate(next, anchorEl, parentAgentId)) {
         if (hasToolbarAndInput(next)) {
@@ -1783,6 +1816,8 @@ export function detachSubagentDockCarrier(
 
   const webDomAvailable = hasWebDom({ platform }); // 改动原因：仅在真实 Web DOM 环境执行节点查询与移除；业务背景：确保非 Web 平台零 document 访问；影响范围：detachSubagentDockCarrier
   if (agentId) {
+    pausedSlotRetryAnchorByParent.delete(agentId); // 改动原因：载体卸载/切换时重置插槽暂停与去重告警态，保证切回会话时恢复正常重试；业务背景：防止跨会话残留暂停态；影响范围：detachSubagentDockCarrier
+    warnedSlotTimeoutAnchorByParent.delete(agentId);
     mountedCardsByParent.delete(agentId); // 改动原因：移除该父会话的桌面卡片缓存；业务背景：保证后续切回宽屏时完整重建；影响范围：mountedCardsByParent
     if (webDomAvailable) {
       findDockElementByParent(agentId)?.remove(); // 改动原因：从 DOM 移除对应 .sd-card 宿主节点；业务背景：纯载体清理；影响范围：Web DOM
@@ -1790,6 +1825,8 @@ export function detachSubagentDockCarrier(
     return;
   }
 
+  pausedSlotRetryAnchorByParent.clear();
+  warnedSlotTimeoutAnchorByParent.clear();
   mountedCardsByParent.clear(); // 改动原因：全局纯载体清理清空全部卡片缓存（严禁触碰 blockedExpandedByParent 与 localStorage）；业务背景：保留多父会话展开记忆与 manualState；影响范围：mountedCardsByParent
   if (webDomAvailable) {
     for (const existing of findAllDockElements()) {
@@ -1853,10 +1890,24 @@ export function syncSubagentDock(
     // 归属暂失时保留最新锚点给 mounted 复核，避免上一次的有效锚点误报。
     const cache = mountedCardsByParent.get(options.parentAgentId);
     if (cache) cache.latestOptions = options;
+    // 原因：若锚点处于 display: none 隐藏容器（如 Paseo 0.19.0 RetainedPanel 后台页），清理在途观察器并静默跳过，避免无意义 DOM 监听与超时告警；业务背景：消除切页期间后台刷屏；影响范围：syncSubagentDock。
+    if (isElementHiddenInDom(options.anchorEl)) {
+      clearPendingMountFrame(options.parentAgentId);
+      return;
+    }
+    // 原因：同一锚点在 2.5s 插槽等待超时后即真正进入暂停状态，后续 1s 计时刷新或状态重绘不再重复创建 MutationObserver 与打印超时警告；若换了新锚点实例则自动解除暂停；业务背景：修复日志刷屏 368 次；影响范围：syncSubagentDock。
+    if (pausedSlotRetryAnchorByParent.get(options.parentAgentId) === options.anchorEl) {
+      clearPendingMountFrame(options.parentAgentId);
+      return;
+    }
     // 原因：槽位暂未就绪时，先维护最新重试选项与单一带独立 2.5s 截止计时器的 MutationObserver，再执行最多 6 帧 rAF 退避重试；帧预算耗尽后保留 observer 至超时、挂载成功、切页或卸载时统一清理；业务背景：闭合 CR P1-2；影响范围：syncSubagentDock。
     if (!allowDelayedWait) {
       clearPendingMountFrame(options.parentAgentId);
-      console.warn("[session-dock] 未找到 Composer Dock 插槽，跳过本次挂载");
+      pausedSlotRetryAnchorByParent.set(options.parentAgentId, options.anchorEl);
+      if (warnedSlotTimeoutAnchorByParent.get(options.parentAgentId) !== options.anchorEl) {
+        warnedSlotTimeoutAnchorByParent.set(options.parentAgentId, options.anchorEl);
+        console.warn("[session-dock] 未找到 Composer Dock 插槽，跳过本次挂载");
+      }
       return;
     }
 
@@ -1893,8 +1944,14 @@ export function syncSubagentDock(
 
       const timeoutHandle = scheduleTimerHandle(() => {
         if (getCarrierMountEpoch(parentId) !== scheduledEpoch) return; // 改动原因：旧代次超时定时器晚到时静默返回，防止误清切回宽屏后的新观察器；业务背景：N01 跨代次定时器隔离；影响范围：slot observer timeout
+        const timedOutAnchor = latestRetryOptionsByParent.get(parentId)?.anchorEl ?? options.anchorEl;
         clearPendingMountFrame(parentId);
-        console.warn("[session-dock] Composer Dock 插槽等待超时，暂停挂载重试");
+        // 原因：超时后对同一锚点进入真正暂停态并按锚点去重告警，避免每秒刷出一条“暂停挂载重试”却继续重试；业务背景：修复 0.19.0 main.log 刷屏；影响范围：slot observer timeout。
+        pausedSlotRetryAnchorByParent.set(parentId, timedOutAnchor);
+        if (warnedSlotTimeoutAnchorByParent.get(parentId) !== timedOutAnchor) {
+          warnedSlotTimeoutAnchorByParent.set(parentId, timedOutAnchor);
+          console.warn("[session-dock] Composer Dock 插槽等待超时，暂停挂载重试");
+        }
       }, SLOT_OBSERVER_TIMEOUT_MS);
       pendingSlotObserverTimers.set(parentId, timeoutHandle);
     }
@@ -1930,12 +1987,18 @@ export function syncSubagentDock(
       }
     } else if (!pendingSlotObservers.has(options.parentAgentId)) {
       latestRetryOptionsByParent.delete(options.parentAgentId);
-      console.warn("[session-dock] 未找到 Composer Dock 插槽，跳过本次挂载");
+      pausedSlotRetryAnchorByParent.set(options.parentAgentId, options.anchorEl);
+      if (warnedSlotTimeoutAnchorByParent.get(options.parentAgentId) !== options.anchorEl) {
+        warnedSlotTimeoutAnchorByParent.set(options.parentAgentId, options.anchorEl);
+        console.warn("[session-dock] 未找到 Composer Dock 插槽，跳过本次挂载");
+      }
     }
     return;
   }
 
-  // 原因：已定位到有效槽位，立即统一释放所有延迟等待的 rAF、重试定时器与 2.5s MutationObserver；业务背景：闭合 CR P1-2；影响范围：syncSubagentDock。
+  // 原因：已定位到有效槽位，清除暂停/告警去重标记并统一释放所有延迟等待的 rAF、重试定时器与 2.5s MutationObserver；业务背景：闭合 CR P1-2 与恢复挂载；影响范围：syncSubagentDock。
+  pausedSlotRetryAnchorByParent.delete(options.parentAgentId);
+  warnedSlotTimeoutAnchorByParent.delete(options.parentAgentId);
   clearPendingMountFrame(options.parentAgentId);
 
   // 先查找当前 slot.surface 中对应 parentAgentId 的节点，否则查找文档内已有节点并迁移过来。
