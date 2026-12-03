@@ -341,27 +341,144 @@ export function resolveParentAgentId(agent: AgentLike): string | null {
 type AgentScopedKey = string;
 
 /**
+ * 判断候选接力后继是否比已有后继更优：优先 `createdAt` 最新，相同或缺失时用 `id` 稳定破平。
+ * 原因：同一旧会话可能触发多次分支接力，需确保跨平台/跨顺序输入下接力索引完全确定。
+ * 影响范围：`buildHandoffSuccessorMap`。
+ */
+function isPreferredHandoffSuccessor<A extends AgentLike>(candidate: A, existing: A): boolean {
+  const candMs = resolveAgentCreatedMs(candidate);
+  const existMs = resolveAgentCreatedMs(existing);
+  if (candMs !== null && existMs !== null) {
+    if (candMs !== existMs) return candMs > existMs;
+  } else if (candMs !== null) {
+    return true;
+  } else if (existMs !== null) {
+    return false;
+  }
+  return candidate.id > existing.id;
+}
+
+/**
+ * 构建同 Host 下可见会话的 `from-agent` 反向接力映射（`archivedFromScopedKey -> liveSuccessorScopedKey`）。
+ * 原因：主/子会话触发 `context-handoff` 并归档旧会话后，新会话仅携带 `labels["context-handoff.from-agent"]` 指向旧 ID；
+ * 业务背景：纯前端无跨插件耦合，严格同 Host 隔离并支持确定性多分支择优；
+ * 影响范围：`buildAcyclicParentMap` 与 `buildUnifiedSidebarModel`。
+ */
+function buildHandoffSuccessorMap<A extends AgentLike>(
+  agents: readonly A[],
+): Map<AgentScopedKey, AgentScopedKey> {
+  const bestByFrom = new Map<AgentScopedKey, A>();
+  for (const agent of agents) {
+    const fromId = agent.labels?.["context-handoff.from-agent"]?.trim();
+    if (!fromId) continue;
+    const fromKey = toHostScopedKey(agent.hostId, fromId);
+    const selfKey = toHostScopedKey(agent.hostId, agent.id);
+    if (fromKey === selfKey) continue;
+    const existing = bestByFrom.get(fromKey);
+    if (!existing || isPreferredHandoffSuccessor(agent, existing)) {
+      bestByFrom.set(fromKey, agent);
+    }
+  }
+  const nextByFrom = new Map<AgentScopedKey, AgentScopedKey>();
+  for (const [fromKey, successor] of bestByFrom) {
+    nextByFrom.set(fromKey, toHostScopedKey(successor.hostId, successor.id));
+  }
+  return nextByFrom;
+}
+
+/**
+ * L1 精确接力解析：当直属父键 `missingKey` 已归档不在 `liveKeys` 时，沿 `handoffNextByFrom` 迭代追踪首个存活后继。
+ * 原因：支持单跳与多跳可见接力链溯源，并通过 `visited` 集合阻断异常 `from-agent` 环路导致死循环。
+ * 影响范围：`buildAcyclicParentMap`、`traceOriginInP` 与 L2 兜底前置判定。
+ */
+export function resolveLiveHandoffTarget(
+  missingKey: string,
+  liveKeys: { has(key: string): boolean },
+  handoffNextByFrom: ReadonlyMap<string, string>,
+): string | null {
+  const visited = new Set<string>([missingKey]);
+  let cursor: string | undefined = handoffNextByFrom.get(missingKey);
+  while (cursor) {
+    if (visited.has(cursor)) {
+      return null;
+    }
+    if (liveKeys.has(cursor)) {
+      return cursor;
+    }
+    visited.add(cursor);
+    cursor = handoffNextByFrom.get(cursor);
+  }
+  return null;
+}
+
+/**
+ * 判定会话是否携带 `context-handoff` 接力标记（`from-agent` 非空或正整数 `hop`）。
+ * 影响范围：L2 多跳中间态全归档兜底前置校验。
+ */
+function hasHandoffMarker(agent: AgentLike): boolean {
+  if (agent.labels?.["context-handoff.from-agent"]?.trim()) {
+    return true;
+  }
+  const rawHop = agent.labels?.["context-handoff.hop"]?.trim();
+  if (!rawHop || !/^\d+$/.test(rawHop)) {
+    return false;
+  }
+  const hop = Number(rawHop);
+  return Number.isSafeInteger(hop) && hop >= 1;
+}
+
+/**
+ * L2 唯一接力根会话解析：仅当工作区恰有唯一 1 个无父存活根会话且带接力标记时返回其 Host-scoped 键，存在多根歧义或无接力标记一律返回 `null`。
+ * 原因：连续多跳 handoff 后中间跳归档导致新主会话仅存最后一跳 `from-agent`，需在严格无歧义条件下保底归附；
+ * 影响范围：`buildUnifiedSidebarModel` 同区孤儿兜底与 D1 `traceOriginInP`。
+ */
+function resolveUniqueLiveHandoffRootKey<A extends AgentLike>(
+  agentsInWorkspace: readonly A[],
+): AgentScopedKey | null {
+  const rootCandidates: A[] = [];
+  for (const agent of agentsInWorkspace) {
+    if (resolveParentAgentId(agent) === null) {
+      rootCandidates.push(agent);
+    }
+  }
+  if (rootCandidates.length !== 1) {
+    return null;
+  }
+  const soleRoot = rootCandidates[0]!;
+  return hasHandoffMarker(soleRoot) ? toHostScopedKey(soleRoot.hostId, soleRoot.id) : null;
+}
+
+/**
  * 构造同 Host 无环父子边映射（`selfKey -> parentKey`），自动剔除跨 Host、缺失父节点、自环与互环。
- * 原因：`buildAgentForest` 与 `partitionMultiRepoAgents` 需严格共享同一无环父边规则，避免父链继承与树构建分叉。
- * 业务背景：防跨 Host 同裸 ID 串扰及循环父指针导致的死循环（RISK-MSG001-03）。
- * 影响范围：`buildAgentForest` 与 `partitionMultiRepoAgents`。
+ * 原因：`buildAgentForest` 与 `partitionMultiRepoAgents` 需严格共享同一无环父边规则，避免父链继承与树构建分叉；并接入 L1 接力溯源（仅当原父已归档不可见时启用）与可选 L2 同区兜底。
+ * 业务背景：防跨 Host 同裸 ID 串扰、循环父指针死循环（RISK-MSG001-03）及 handoff 后父链断裂。
+ * 影响范围：`buildAgentForest`、`partitionMultiRepoAgents` 与 D3 全局父边图。
  */
 function buildAcyclicParentMap<A extends AgentLike>( // 抽离公共无环父边构造辅助函数
   agents: readonly A[], // 当前待建树的会话列表
+  fallbackParentByChildKey?: ReadonlyMap<AgentScopedKey, AgentScopedKey>, // 可选 L2 同区孤儿父边兜底映射
 ): Map<AgentScopedKey, AgentScopedKey> { // 返回安全无环的 childKey -> parentKey 映射
   const byKey = new Map<AgentScopedKey, A>(); // 以 Host-scoped key 建立同列表存在性索引
   for (const agent of agents) { // 遍历全部会话登记键
     byKey.set(toHostScopedKey(agent.hostId, agent.id), agent); // Host 隔离键防跨机碰撞
   } // 结束键登记
+  const handoffNextByFrom = buildHandoffSuccessorMap(agents); // 构建同列表可见会话的 L1 from-agent 接力索引
 
   // 解析并校验直属父子边（仅允许同 Host 内挂载），消除自环
   const parentOf = new Map<AgentScopedKey, AgentScopedKey>(); // 暂存候选父边
   for (const agent of agents) { // 逐个绑定同 Host 有效父节点
     const selfKey = toHostScopedKey(agent.hostId, agent.id); // 当前节点唯一键
     const parentId = resolveParentAgentId(agent); // 提取父 Agent 裸 ID
-    const parentKey = parentId ? toHostScopedKey(agent.hostId, parentId) : null; // 仅在同 Host 内查找父键
+    if (!parentId) continue;
+    const directParentKey = toHostScopedKey(agent.hostId, parentId); // 仅在同 Host 内查找父键
+    // 若旧父会话仍未归档可见，仍忠实挂在原父会话下；仅当原父已不在当前可见集合时启用 L1/L2 接力溯源
+    const parentKey = byKey.has(directParentKey)
+      ? directParentKey
+      : resolveLiveHandoffTarget(directParentKey, byKey, handoffNextByFrom) ??
+        fallbackParentByChildKey?.get(selfKey) ??
+        null;
     if (parentKey && parentKey !== selfKey && byKey.has(parentKey)) { // 存在且非自环才建立父边
-      parentOf.set(selfKey, parentKey); // 记录直属父边
+      parentOf.set(selfKey, parentKey); // 记录直属/接力父边
     } // 结束父边校验
   } // 结束父边收集
   for (const agent of agents) { // 检测并断开任意长度的环路
@@ -555,9 +672,10 @@ function buildAgentForestInternal<A extends AgentLike>( // 改动原因：先自
   agents: readonly A[], // 待构树的同桶会话列表
   sortMode: SidebarSortMode = "default", // 排序模式，省参严格维持 default
   precomputedEffectiveBuckets?: ReadonlyMap<AgentScopedKey, Bucket>, // 可选跨仓全链预计算有效状态桶映射
+  fallbackParentByChildKey?: ReadonlyMap<AgentScopedKey, AgentScopedKey>, // 可选 L2 同区孤儿接力父边兜底映射
 ): AgentTreeNode<A>[] { // 返回各层已排序的会话森林
   // 复用无环父边映射，确保与多仓分区算法使用完全一致的同 Host 父链断环语义
-  const parentOf = buildAcyclicParentMap(agents);
+  const parentOf = buildAcyclicParentMap(agents, fallbackParentByChildKey);
 
   const childrenMap = new Map<AgentScopedKey, A[]>();
   const roots: A[] = [];
@@ -897,9 +1015,10 @@ export function partitionMultiRepoAgents<A extends AgentLike>( // 多仓工作�
   agents: readonly A[], // 当前多仓工作区下的全部会话
   repos: readonly RepoBinding[], // 当前多仓工作区子仓定义（保留原始顺序）
   sortMode: SidebarSortMode = "default", // 同级会话排序方式，默认维持原顺序
+  fallbackParentByChildKey?: ReadonlyMap<AgentScopedKey, AgentScopedKey>, // 可选 L2 同区孤儿接力父边兜底映射
 ): MultiRepoAgentPartition<A> { // 返回互斥划分后的聚合区森林与每仓分组
   const validAliases = new Set(repos.map((r) => r.alias).filter((alias) => alias.length > 0)); // 构造当前有效子仓 alias 集合
-  const parentOf = buildAcyclicParentMap(agents); // 复用同 Host 无环父边映射防环与防跨主机串扰
+  const parentOf = buildAcyclicParentMap(agents, fallbackParentByChildKey); // 复用同 Host 无环父边映射防环与防跨主机串扰
 
   // SSF-001：分桶之前沿完整同 Host 无环父链一次性自底向上计算全量 effectiveBucketByAgentKey（覆盖跨仓归位后代）
   const fullChildrenByParentKey = new Map<AgentScopedKey, AgentScopedKey[]>(); // 改动原因：记录分桶前完整父子邻接关系；业务背景：让聚合区父节点继承跨仓归位后代的 running/needs_input/failed/attention；影响范围：partitionMultiRepoAgents
@@ -1949,9 +2068,14 @@ export function collectActiveSelectionExpandedKeys< // 改动原因：新增深�
         childWsMatched = true;
       }
     }
+    if (childWsMatched && !entry.isMultiRepo && entry.agentForest.length === 1) {
+      // SingleWorkspaceRow 单根分支与 DerivedWorkspaceBranch 将 childWorkspaces 收纳进唯一根会话折叠层，
+      // 命中 childWorkspaces 时必须将唯一根会话加入 parentAgentKeys 才能自动穿透展开。
+      parentAgentKeys.add(entry.agentForest[0]!.key);
+    }
 
     const matched = wsMatched || agentMatched || childWsMatched;
-    if (matched && isNestedChild && childWsMatched) {
+    if (matched && isNestedChild && (agentMatched || childWsMatched)) {
       parentWorkspaceKeys.add(entry.scopedKey);
     }
     if (matched && isNestedChild && entry.isMultiRepo && (agentMatched || childWsMatched)) {
@@ -2235,10 +2359,17 @@ export function collectUnifiedSearchExpandedKeys<W extends WorkspaceLike, A exte
       sessionOrChildMatched = true;
     }
 
+    let childWsMatched = false;
     for (const childWs of entry.childWorkspaces ?? []) {
       if (walkEntry(childWs)) {
+        childWsMatched = true;
         sessionOrChildMatched = true;
       }
+    }
+    if (childWsMatched && !entry.isMultiRepo && entry.agentForest.length === 1) {
+      // SingleWorkspaceRow 单根分支与 DerivedWorkspaceBranch 将 childWorkspaces 收纳进唯一根会话折叠层，
+      // 搜索命中 childWorkspaces 时同步展开唯一根会话以保障匹配项可见。
+      parentAgentKeys.add(entry.agentForest[0]!.key);
     }
     if (sessionOrChildMatched) {
       parentWorkspaceKeys.add(entry.scopedKey);
@@ -2333,6 +2464,12 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
   readonly sortMode?: SidebarSortMode;
 }): UnifiedSidebarModel<W, A> {
   const groupedAgents = groupAgentsByWorkspace(workspaces, multiRepoMap, agents);
+  // 构建全局存活会话键集合与全局 L1 from-agent 接力索引，供同区 L2 兜底与 D1/D3 接力溯源共用
+  const globalLiveAgentKeys = new Set<string>();
+  for (const agent of agents) {
+    globalLiveAgentKeys.add(toHostScopedKey(agent.hostId, agent.id));
+  }
+  const globalHandoffNextByFrom = buildHandoffSuccessorMap(agents);
   const projectByScopedId = new Map<string, ProjectSnapshotLike>();
   const projectByKey = new Map<string, ProjectSnapshotLike>();
   for (const proj of projects) {
@@ -2378,8 +2515,32 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     const isChatWorkspace = isChatFolderPath(workspace.projectRootPath, ownChatDir);
     const isBotsWorkspace = !isChatWorkspace && isBotsProject(workspace);
     const isPinnedWorkspace = isChatWorkspace || isBotsWorkspace;
+    // 同工作区 L2 兜底：若存在父节点全局已归档且 L1 未命中的孤儿有父子会话，且本工作区恰有唯一带接力标记的根会话，将其归附避免浮出成第二个根
+    let l2IntraWsFallback: Map<string, string> | undefined;
+    if (!isPinnedWorkspace && wsAgents.length > 1) {
+      const uniqueLiveHandoffRoot = resolveUniqueLiveHandoffRootKey(wsAgents);
+      if (uniqueLiveHandoffRoot) {
+        for (const a of wsAgents) {
+          const pid = resolveParentAgentId(a);
+          if (!pid) continue;
+          const pKey = toHostScopedKey(a.hostId, pid);
+          if (
+            !globalLiveAgentKeys.has(pKey) &&
+            !resolveLiveHandoffTarget(pKey, globalLiveAgentKeys, globalHandoffNextByFrom)
+          ) {
+            l2IntraWsFallback ??= new Map<string, string>();
+            l2IntraWsFallback.set(toHostScopedKey(a.hostId, a.id), uniqueLiveHandoffRoot);
+          }
+        }
+      }
+    }
     // 固定对话与 Bots 整段保留既有行为，不应用侧栏排序
-    const agentForest = buildAgentForest(wsAgents, isPinnedWorkspace ? "default" : sortMode);
+    const agentForest = buildAgentForestInternal(
+      wsAgents,
+      isPinnedWorkspace ? "default" : sortMode,
+      undefined,
+      l2IntraWsFallback,
+    );
     const repos = meta?.repos ?? [];
     // 单仓为多仓特例：仅当实际包含 >=2 个子仓时按多仓图标/拓扑区分展示
     const isMultiRepo = repos.length > 1;
@@ -2414,7 +2575,9 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       continue;
     }
 
-    const multiPartition = isMultiRepo ? partitionMultiRepoAgents(wsAgents, repos, sortMode) : null;
+    const multiPartition = isMultiRepo
+      ? partitionMultiRepoAgents(wsAgents, repos, sortMode, l2IntraWsFallback)
+      : null;
     const unassignedAgentForest = multiPartition ? multiPartition.unassignedForest : agentForest;
     const repoSessionGroups = multiPartition ? multiPartition.repoGroups : [];
 
@@ -2492,28 +2655,29 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     candidatePrepared.push(prepared);
   }
 
-  // 阶段 0.5：先检查可见父边，再应用普通空工作区过滤，保留有合法父边的空派生工作区（D2 升级）
+  // 阶段 0.5：应用普通空工作区过滤（非激活、非多仓聚合、0 活跃会话的叶子派生工作区默认隐藏），并自底向上保留含保留后代的空桥接祖先工作区（P -> W1(空) -> W2(保留)）
   const isOrdinaryEmptyWorkspace = (prep: PreparedWorkspace): boolean =>
     prep.meta === null && prep.wsAgents.length === 0 && prep.scopedKey !== activeWorkspaceKey;
 
+  const candidateByKey = new Map<string, PreparedWorkspace>();
   const keptWsKeys = new Set<string>();
   for (const prep of candidatePrepared) {
+    candidateByKey.set(prep.scopedKey, prep);
     if (!isOrdinaryEmptyWorkspace(prep)) {
       keptWsKeys.add(prep.scopedKey);
     }
   }
-  let keptChanged = true;
-  while (keptChanged) {
-    keptChanged = false;
-    for (const prep of candidatePrepared) {
-      if (keptWsKeys.has(prep.scopedKey)) continue;
-      const parentId = prep.workspace.parentWorkspace?.id?.trim();
-      if (!parentId) continue;
-      const parentKey = toHostScopedKey(prep.workspace.hostId, parentId);
-      if (parentKey !== prep.scopedKey && keptWsKeys.has(parentKey)) {
-        keptWsKeys.add(prep.scopedKey);
-        keptChanged = true;
-      }
+  // 自底向上沿着 parentWorkspace 传播保留标记，防止中间空桥接工作区被过滤导致子节点断链脱离父工作区
+  const keptQueue = Array.from(keptWsKeys);
+  for (let i = 0; i < keptQueue.length; i += 1) {
+    const childPrep = candidateByKey.get(keptQueue[i]!);
+    if (!childPrep) continue;
+    const parentId = childPrep.workspace.parentWorkspace?.id?.trim();
+    if (!parentId) continue;
+    const parentKey = toHostScopedKey(childPrep.workspace.hostId, parentId);
+    if (parentKey !== childPrep.scopedKey && candidateByKey.has(parentKey) && !keptWsKeys.has(parentKey)) {
+      keptWsKeys.add(parentKey);
+      keptQueue.push(parentKey);
     }
   }
   for (const prep of candidatePrepared) {
@@ -2544,6 +2708,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     agent: A,
     localMapW: ReadonlyMap<string, A>,
     agentMapP: ReadonlyMap<string, A>,
+    uniqueLiveHandoffRootInP: string | null,
   ): string | null => {
     let cur: A | undefined = agent;
     const visited = new Set<string>();
@@ -2561,6 +2726,30 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       }
       if (agentMapP.has(pKey)) {
         return pKey;
+      }
+      // L1：直属父已归档不在 W 与 P 中时，沿同 Host from-agent 接力链追踪存活后继（命中 W 继续上溯，命中 P 则归属 D1）
+      const liveHandoffKey = resolveLiveHandoffTarget(
+        pKey,
+        { has: (k: string) => localMapW.has(k) || agentMapP.has(k) },
+        globalHandoffNextByFrom,
+      );
+      if (liveHandoffKey) {
+        const liveLocalParent = localMapW.get(liveHandoffKey);
+        if (liveLocalParent) {
+          cur = liveLocalParent;
+          continue;
+        }
+        if (agentMapP.has(liveHandoffKey)) {
+          return liveHandoffKey;
+        }
+      }
+      // L2：多跳中间态全归档兜底 —— 仅当直属父已全局归档且 L1 全局未命中、目标父工作区 P 恰有唯一带接力标记的根会话时归附
+      if (
+        uniqueLiveHandoffRootInP &&
+        !globalLiveAgentKeys.has(pKey) &&
+        !resolveLiveHandoffTarget(pKey, globalLiveAgentKeys, globalHandoffNextByFrom)
+      ) {
+        return uniqueLiveHandoffRootInP;
       }
       return null;
     }
@@ -2619,8 +2808,8 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       if (!parentAgentKey) continue;
       const targetPrep = agentOwnerWsKey.get(parentAgentKey);
       if (!targetPrep || targetPrep.scopedKey === sourcePrep.scopedKey) continue;
-      // 若源工作区已通过 parentWorkspace 指向目标父工作区，则走 D1/D2，不重复走 D3
-      if (wsParentOf.get(sourcePrep.scopedKey) === targetPrep.scopedKey) continue;
+      // 若源工作区已通过 parentWorkspace 挂入父工作区（D1/D2），则不再重复作为独立工作区走 D3 跨区挂载
+      if (wsParentOf.has(sourcePrep.scopedKey)) continue;
       const isCrossRepo = isCrossRepoPair(sourcePrep, targetPrep);
       const attachment: CrossWorkspaceAgentAttachment<W, A> = {
         mountKey: `cross:${parentAgentKey}:${rootNode.key}`,
@@ -2678,10 +2867,11 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
         for (const a of agentsInW) {
           localMapW.set(toHostScopedKey(a.hostId, a.id), a);
         }
+        const uniqueLiveHandoffRootInP = resolveUniqueLiveHandoffRootKey(prep.wsAgents);
         const origins = new Set<string>();
         let allTraced = true;
         for (const a of agentsInW) {
-          const origin = traceOriginInP(a, localMapW, agentMapP);
+          const origin = traceOriginInP(a, localMapW, agentMapP, uniqueLiveHandoffRootInP);
           if (!origin) {
             allTraced = false;
             break;
@@ -2848,6 +3038,13 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
         );
 
   const allParentKeys: string[] = [];
+  const allParentKeySet = new Set<string>();
+  const addParentKey = (key: string) => {
+    if (!allParentKeySet.has(key)) {
+      allParentKeySet.add(key);
+      allParentKeys.push(key);
+    }
+  };
   const allParentWorkspaceKeys: string[] = [];
   const collectKeysFromForest = (nodes: readonly AgentTreeNode<A>[]) => {
     for (const node of nodes) {
@@ -2855,7 +3052,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       const hasDerived = (node.derivedWorkspaces?.length ?? 0) > 0;
       const hasCross = (node.crossWorkspaceChildren?.length ?? 0) > 0;
       if (hasLocalChildren || hasDerived || hasCross) {
-        allParentKeys.push(node.key);
+        addParentKey(node.key);
       }
       if (hasLocalChildren) {
         collectKeysFromForest(node.children);
@@ -2871,6 +3068,10 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
   const collectKeysFromEntry = (entry: UnifiedWorkspaceEntry<W, A>) => {
     if ((entry.childWorkspaces?.length ?? 0) > 0) {
       allParentWorkspaceKeys.push(entry.scopedKey);
+      // 单仓单根工作区在 SingleWorkspaceRow 下把 childWorkspaces 收纳进唯一根会话折叠层，需将根会话键纳入 allParentKeys 并去重
+      if (!entry.isMultiRepo && entry.agentForest.length === 1) {
+        addParentKey(entry.agentForest[0]!.key);
+      }
     }
     if (entry.isMultiRepo) {
       collectKeysFromForest(entry.unassignedAgentForest);

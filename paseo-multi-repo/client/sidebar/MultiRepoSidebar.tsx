@@ -3222,16 +3222,20 @@ export function SingleWorkspaceRow({
   const colorKey = workspace.directory || workspaceKey;
   const safeChildWorkspaces = childWorkspaces ?? [];
 
-  // 单主 Agent 时保持 Atrium 风格紧凑卡片，直接展示 ProviderMark + 分支 + 子会话摘要
+  // 单主 Agent 时保持 Atrium 风格紧凑卡片，直接展示 ProviderMark + 分支 + 子会话/子工作区摘要
   if (agentForest.length === 1) {
     const rootNode = agentForest[0]!;
     const { agent, children } = rootNode;
     const derivedWorkspaces = rootNode.derivedWorkspaces ?? [];
     const crossWorkspaceChildren = rootNode.crossWorkspaceChildren ?? [];
     const { total: combinedTotal, running: combinedRunning } = countNodeCombinedDescendants(rootNode);
+    // 统一将 D2 childWorkspaces 纳入单根折叠/计数/运行态判断，对齐 DerivedWorkspaceBranch 并防止树线提前封口
+    const runningChildWsCount = safeChildWorkspaces.filter(hasWorkspaceEntryRunningDescendant).length;
+    const hasChildWsRunning = runningChildWsCount > 0;
+    const hasExpandable = combinedTotal > 0 || safeChildWorkspaces.length > 0;
     const expanded = isSidebarNodeExpanded({
       key: rootNode.key,
-      hasRunningDescendant: combinedRunning > 0,
+      hasRunningDescendant: combinedRunning > 0 || hasChildWsRunning,
       explicitExpandedMap: expandedParentAgents,
       explicitCollapsedMap: collapsedParentAgents ?? {},
       tempExpandedKeys: tempExpandedParentKeys,
@@ -3245,26 +3249,26 @@ export function SingleWorkspaceRow({
         selectedAgentRow,
       }) ||
       (activeWorkspaceKey === workspaceKey && !activeAgentKey);
-    const caption = formatSubSessionCaption({
-      total: combinedTotal,
-      running: combinedRunning,
-      expanded,
-    });
-    const urgentBelow = mostUrgent(
-      !expanded
-        ? mostUrgent(
-            computeAgentTreeUrgentBucket(children, true),
-            ...derivedWorkspaces.map((d) =>
-              computeWorkspaceEntryUrgentBucket(
-                d.entry as UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>,
-                true,
-              ),
+    const caption = hasExpandable
+      ? formatSubSessionCaption({
+          total: combinedTotal + safeChildWorkspaces.length,
+          running: combinedRunning + runningChildWsCount,
+          expanded,
+        })
+      : null;
+    const urgentBelow = !expanded
+      ? mostUrgent(
+          computeAgentTreeUrgentBucket(children, true),
+          ...derivedWorkspaces.map((d) =>
+            computeWorkspaceEntryUrgentBucket(
+              d.entry as UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>,
+              true,
             ),
-            ...crossWorkspaceChildren.map((c) => computeAgentTreeUrgentBucket([c.node], true)),
-          )
-        : "done",
-      ...safeChildWorkspaces.map((cw) => computeWorkspaceEntryUrgentBucket(cw, true)),
-    );
+          ),
+          ...crossWorkspaceChildren.map((c) => computeAgentTreeUrgentBucket([c.node], true)),
+          ...safeChildWorkspaces.map((cw) => computeWorkspaceEntryUrgentBucket(cw, true)),
+        )
+      : "done";
     const bucket = mostUrgent(
       workspaceBucket(workspace.indicator),
       agentBucket(agent),
@@ -3272,7 +3276,10 @@ export function SingleWorkspaceRow({
     );
     const title = workspace.title?.trim() || agent.title?.trim() || workspace.name;
     const totalExpandableChildren =
-      children.length + derivedWorkspaces.length + crossWorkspaceChildren.length;
+      children.length +
+      derivedWorkspaces.length +
+      crossWorkspaceChildren.length +
+      safeChildWorkspaces.length;
 
     return (
       <View style={{ marginBottom: 2 }}>
@@ -3309,7 +3316,7 @@ export function SingleWorkspaceRow({
           <View style={styles.leadingIconCluster}>
             {/* ProviderMark 置前，确保无子会话行无位移且下级 SubAgentBranch 连接线直落图标下方 */}
             <ProviderMark provider={agent.provider} palette={palette} />
-            {combinedTotal > 0 ? (
+            {hasExpandable ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={expanded ? "折叠下级会话" : "展开下级会话"}
@@ -3427,7 +3434,7 @@ export function SingleWorkspaceRow({
                   numberOfLines={1}
                   style={{
                     fontSize: 12,
-                    color: combinedRunning > 0 ? palette.running : palette.muted,
+                    color: combinedRunning > 0 || hasChildWsRunning ? palette.running : palette.muted,
                   }}
                 >
                   {caption}
@@ -3549,44 +3556,50 @@ export function SingleWorkspaceRow({
                 onOpenAgentActionMenu={onOpenAgentActionMenu}
               />
             ))}
+            {/* 将 D2 childWorkspaces 纳入 {expanded} 内并与前 3 段连续计算 last，防止单根子分支树线提前封口 */}
+            {safeChildWorkspaces.map((childWs, index) => (
+              <NestedChildWorkspaceBranch
+                key={childWs.scopedKey}
+                entry={childWs}
+                depth={0}
+                continues={[]}
+                last={
+                  children.length +
+                    derivedWorkspaces.length +
+                    crossWorkspaceChildren.length +
+                    index ===
+                  totalExpandableChildren - 1
+                }
+                selectedAgentRow={selectedAgentRow}
+                onSelectAgentRow={onSelectAgentRow}
+                searchLocked={searchLocked}
+                expandedParentAgents={expandedParentAgents}
+                collapsedParentAgents={collapsedParentAgents ?? {}}
+                expandedParentWorkspaces={expandedParentWorkspaces ?? {}}
+                collapsedParentWorkspaces={collapsedParentWorkspaces ?? {}}
+                tempExpandedParentKeys={tempExpandedParentKeys}
+                tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
+                tempExpandedRepoKeys={tempExpandedRepoKeys}
+                collapsedMultiRepos={collapsedMultiRepos}
+                focusedRepoByWorkspace={focusedRepoByWorkspace}
+                activeWorkspaceKey={activeWorkspaceKey}
+                activeAgentKey={activeAgentKey}
+                creatingRepoKey={creatingRepoKey ?? null}
+                createLocked={createLocked}
+                mobileOrCompact={mobileOrCompact}
+                palette={palette}
+                onOpenWorkspace={onOpenWorkspace}
+                onOpenAgent={onOpenAgent}
+                onArchiveAgent={onArchiveAgent}
+                onCreateWorkspaceSession={onCreateWorkspaceSession}
+                onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
+                onCreateRepoSession={onCreateRepoSession}
+                onOpenActionMenu={onOpenActionMenu}
+                onOpenAgentActionMenu={onOpenAgentActionMenu}
+              />
+            ))}
           </>
         ) : null}
-
-        {safeChildWorkspaces.map((childWs, index) => (
-          <NestedChildWorkspaceBranch
-            key={childWs.scopedKey}
-            entry={childWs}
-            depth={0}
-            continues={[]}
-            last={index === safeChildWorkspaces.length - 1}
-            selectedAgentRow={selectedAgentRow}
-            onSelectAgentRow={onSelectAgentRow}
-            searchLocked={searchLocked}
-            expandedParentAgents={expandedParentAgents}
-            collapsedParentAgents={collapsedParentAgents ?? {}}
-            expandedParentWorkspaces={expandedParentWorkspaces ?? {}}
-            collapsedParentWorkspaces={collapsedParentWorkspaces ?? {}}
-            tempExpandedParentKeys={tempExpandedParentKeys}
-            tempExpandedWorkspaceKeys={tempExpandedWorkspaceKeys}
-            tempExpandedRepoKeys={tempExpandedRepoKeys}
-            collapsedMultiRepos={collapsedMultiRepos}
-            focusedRepoByWorkspace={focusedRepoByWorkspace}
-            activeWorkspaceKey={activeWorkspaceKey}
-            activeAgentKey={activeAgentKey}
-            creatingRepoKey={creatingRepoKey ?? null}
-            createLocked={createLocked}
-            mobileOrCompact={mobileOrCompact}
-            palette={palette}
-            onOpenWorkspace={onOpenWorkspace}
-            onOpenAgent={onOpenAgent}
-            onArchiveAgent={onArchiveAgent}
-            onCreateWorkspaceSession={onCreateWorkspaceSession}
-            onCreateWorkspaceRootSession={onCreateWorkspaceRootSession}
-            onCreateRepoSession={onCreateRepoSession}
-            onOpenActionMenu={onOpenActionMenu}
-            onOpenAgentActionMenu={onOpenAgentActionMenu}
-          />
-        ))}
       </View>
     );
   }

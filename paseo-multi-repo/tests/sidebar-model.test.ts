@@ -10,6 +10,7 @@ import {
   // 新增导入：覆盖聚合根新建会话入参构造（不附带任何子仓标签/metadata/前缀）
   buildWorkspaceRootSessionCreateOptions,
   buildUnifiedSidebarModel,
+  collectActiveSelectionExpandedKeys,
   collectParentAgentIds,
   // 新增导入（MSG-001）：覆盖搜索三级临时展开计算纯函数单测
   collectSearchExpandedKeys,
@@ -38,6 +39,7 @@ import {
   resolveCurrentHostId,
   resolveDefaultProviderModel,
   resolveEffectiveSelectedAgentRow,
+  resolveLiveHandoffTarget,
   resolveParentAgentId,
   // 改动原因：新增导入 1-repo 容器分支与 Git 探测目录辅助函数；业务背景：覆盖 TC-MRS001-15 侧栏 1-repo 归组与真实分支单测；影响范围：sidebar-model.test.ts
   resolveSingleWorkspaceBranch,
@@ -3263,7 +3265,7 @@ test("MRH-001 CR P1 回归: #1优先级 #2同父多根D2 #3非激活空D2 #4D3�
     null,
   );
 
-  // #2 同父多根升级 D2 不丢根 + #3 非激活空派生工作区保留进 D2 + #10 多仓聚合嵌套 D2
+  // #2 同父多根升级 D2 不丢根 + #3 非激活空叶子派生工作区默认隐藏（计入 hiddenEmptyCount） + #10 多仓聚合嵌套 D2
   const wsP = makeWorkspace({ id: "ws-p", projectId: "proj-p", projectRootPath: "/repos/p", directory: "/repos/p" });
   const wsSameParent2Roots = makeWorkspace({
     id: "ws-d2-same-parent",
@@ -3298,12 +3300,13 @@ test("MRH-001 CR P1 回归: #1优先级 #2同父多根D2 #3非激活空D2 #4D3�
     agents: [agP, agR1, agR2, agMR],
     activeWorkspaceKey: null,
   });
+  assert.equal(d2Model.hiddenEmptyCount, 1);
   const pGroup = d2Model.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-p");
   assert.ok(pGroup && pGroup.kind === "project-group");
   const pEntry = pGroup.entries[0]!;
   assert.equal(pEntry.agentForest[0]?.derivedWorkspaces?.length ?? 0, 0);
   const childWsIds = (pEntry.childWorkspaces ?? []).map((w) => w.workspace.id);
-  assert.deepEqual(childWsIds, ["ws-d2-same-parent", "ws-d2-empty-inactive", "ws-d2-multi"]);
+  assert.deepEqual(childWsIds, ["ws-d2-same-parent", "ws-d2-multi"]);
   const spEntry = pEntry.childWorkspaces!.find((w) => w.workspace.id === "ws-d2-same-parent")!;
   assert.equal(spEntry.agentForest.length, 2);
   const mrChildEntry = pEntry.childWorkspaces!.find((w) => w.workspace.id === "ws-d2-multi")!;
@@ -3480,4 +3483,360 @@ test("MRH-001 CR-R2 #5/#10 回归：D3 搜索移除挂载后原位恢复高亮�
     /meta && meta\.repos\.length > 1[\s\S]*?handleOpenCreateWorkspaceRootModal\(workspace, meta\)/,
     "handleCreateWorkspaceSession 遇多仓元数据时须兜底转聚合根弹窗，避免直建首仓",
   );
+});
+
+test("需求 A: 空派生叶子工作区默认隐藏，激活/多仓/空中间桥接祖先工作区自底向上保留", () => {
+  const wsP = makeWorkspace({ id: "ws-a-p", projectId: "proj-a", projectRootPath: "/repos/a", directory: "/repos/a", title: "Root P" });
+  const wsEmptyLeaf = makeWorkspace({
+    id: "ws-a-empty-leaf",
+    projectId: "proj-a-leaf",
+    projectRootPath: "/repos/a-leaf",
+    directory: "/repos/a-leaf",
+    kind: "worktree",
+    title: "Empty Leaf",
+    parentWorkspace: { id: wsP.id },
+  });
+  const wsActiveEmpty = makeWorkspace({
+    id: "ws-a-active-empty",
+    projectId: "proj-a-active",
+    projectRootPath: "/repos/a-active",
+    directory: "/repos/a-active",
+    kind: "worktree",
+    title: "Active Empty",
+    parentWorkspace: { id: wsP.id },
+  });
+  const wsMultiEmpty = makeWorkspace({
+    id: "ws-a-multi-empty",
+    projectId: "proj-a-multi",
+    directory: "/multi/a-empty",
+    kind: "directory",
+    title: "Multi Empty",
+    parentWorkspace: { id: wsP.id },
+  });
+  const wsBridge1 = makeWorkspace({
+    id: "ws-a-bridge-1",
+    projectId: "proj-a-b1",
+    projectRootPath: "/repos/a-b1",
+    directory: "/repos/a-b1",
+    kind: "worktree",
+    title: "Empty Bridge 1",
+    parentWorkspace: { id: wsP.id },
+  });
+  const wsBridge2 = makeWorkspace({
+    id: "ws-a-bridge-2",
+    projectId: "proj-a-b2",
+    projectRootPath: "/repos/a-b2",
+    directory: "/repos/a-b2",
+    kind: "worktree",
+    title: "NonEmpty Descendant",
+    parentWorkspace: { id: wsBridge1.id },
+  });
+  // 空孤立互环工作区：无任何非空/保留后代，不得误保留
+  const wsCycleEmpty1 = makeWorkspace({ id: "ws-a-cyc1", projectId: "proj-c1", directory: "/repos/c1", parentWorkspace: { id: "ws-a-cyc2" } });
+  const wsCycleEmpty2 = makeWorkspace({ id: "ws-a-cyc2", projectId: "proj-c2", directory: "/repos/c2", parentWorkspace: { id: "ws-a-cyc1" } });
+
+  const agP = makeAgent({ id: "ag-a-p", workspaceId: wsP.id, title: "Lead A" });
+  const agW2 = makeAgent({ id: "ag-a-w2", workspaceId: wsBridge2.id, title: "Leaf Agent" }); // 无 parentAgentId，迫使 W2 作为 D2 挂载在 W1 下
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsEmptyLeaf, wsActiveEmpty, wsMultiEmpty, wsBridge1, wsBridge2, wsCycleEmpty1, wsCycleEmpty2],
+    multiRepoMap: new Map([[toHostScopedKey("host-1", wsMultiEmpty.id), makeMeta("a-empty")]]),
+    agents: [agP, agW2],
+    activeWorkspaceKey: toHostScopedKey("host-1", wsActiveEmpty.id),
+  });
+
+  // wsEmptyLeaf + wsCycleEmpty1 + wsCycleEmpty2 共 3 个非激活普通空叶子工作区被隐藏
+  assert.equal(model.hiddenEmptyCount, 3);
+  const group = model.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-a");
+  assert.ok(group && group.kind === "project-group");
+  const parentEntry = group.entries[0]!;
+  const directChildIds = (parentEntry.childWorkspaces ?? []).map((c) => c.workspace.id);
+  assert.deepEqual(directChildIds, ["ws-a-active-empty", "ws-a-multi-empty", "ws-a-bridge-1"]);
+  const bridge1Entry = parentEntry.childWorkspaces!.find((c) => c.workspace.id === "ws-a-bridge-1")!;
+  assert.deepEqual(
+    (bridge1Entry.childWorkspaces ?? []).map((c) => c.workspace.id),
+    ["ws-a-bridge-2"],
+  );
+});
+
+test("需求 B: 单仓单根工作区 childWorkspaces 纳入 allParentKeys、搜索/选中展开穿透与 SingleWorkspaceRow 源码不变量", () => {
+  const wsP = makeWorkspace({ id: "ws-b-p", projectId: "proj-b", projectRootPath: "/repos/b", directory: "/repos/b", title: "Single Root P" });
+  const wsChildD2 = makeWorkspace({
+    id: "ws-b-d2",
+    projectId: "proj-b-d2",
+    projectRootPath: "/repos/b-d2",
+    directory: "/repos/b-d2",
+    kind: "worktree",
+    title: "Child D2 Worktree",
+    parentWorkspace: { id: wsP.id },
+  });
+  const agP = makeAgent({ id: "ag-b-p", workspaceId: wsP.id, title: "Main Lead" });
+  const agD2A = makeAgent({ id: "ag-b-d2-a", workspaceId: wsChildD2.id, title: "Task Alpha" });
+  const agD2B = makeAgent({ id: "ag-b-d2-b", workspaceId: wsChildD2.id, title: "Needle Bravo", parentAgentId: agD2A.id });
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsChildD2],
+    multiRepoMap: new Map(),
+    agents: [agP, agD2A, agD2B],
+  });
+  const rootKey = toHostScopedKey("host-1", agP.id);
+  // allParentKeys 包含单仓单根唯一根会话且不重复
+  assert.equal(model.allParentKeys.filter((k) => k === rootKey).length, 1);
+
+  // 搜索命中 childWorkspaces 内子会话时，rootKey 进入 parentAgentKeys
+  const searchExp = collectUnifiedSearchExpandedKeys({
+    searchQuery: "Needle Bravo",
+    unifiedItems: model.unifiedItems,
+  });
+  assert.equal(searchExp.parentAgentKeys.has(rootKey), true);
+  assert.equal(searchExp.parentAgentKeys.has(toHostScopedKey("host-1", agD2A.id)), true);
+
+  // 当前激活会话落在 childWorkspaces 内时，rootKey 进入 parentAgentKeys（且 NestedChildWorkspaceBranch ws-b-d2 进入 parentWorkspaceKeys）
+  const activeExp = collectActiveSelectionExpandedKeys({
+    model,
+    activeWorkspaceKey: toHostScopedKey("host-1", wsChildD2.id),
+    activeAgentKey: toHostScopedKey("host-1", agD2B.id),
+  });
+  assert.equal(activeExp.parentAgentKeys.has(rootKey), true);
+  assert.equal(activeExp.parentWorkspaceKeys.has(toHostScopedKey("host-1", wsChildD2.id)), true);
+  assert.equal(activeExp.parentAgentKeys.has(toHostScopedKey("host-1", agD2A.id)), true);
+
+  // SingleWorkspaceRow 单根分支 AST/源码守卫：safeChildWorkspaces 位于 {expanded} 内，纳入 hasExpandable/caption/totalExpandableChildren/last
+  const sidebarSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../client/sidebar/MultiRepoSidebar.tsx"),
+    "utf8",
+  );
+  const singleStart = sidebarSrc.indexOf("if (agentForest.length === 1) {");
+  const singleEnd = sidebarSrc.indexOf("// 空单仓（如当前激活工作区）或包含多个根会话的工作区", singleStart);
+  assert.ok(singleStart > 0 && singleEnd > singleStart);
+  const singleBlock = sidebarSrc.slice(singleStart, singleEnd);
+  assert.match(singleBlock, /hasExpandable\s*=\s*combinedTotal\s*>\s*0\s*\|\|\s*safeChildWorkspaces\.length\s*>\s*0/);
+  assert.match(singleBlock, /total:\s*combinedTotal\s*\+\s*safeChildWorkspaces\.length/);
+  assert.match(singleBlock, /running:\s*combinedRunning\s*\+\s*runningChildWsCount/);
+  assert.match(singleBlock, /hasRunningDescendant:\s*combinedRunning\s*>\s*0\s*\|\|\s*hasChildWsRunning/);
+  const expandedStart = singleBlock.indexOf("{expanded ? (");
+  const childMapIdx = singleBlock.indexOf("{safeChildWorkspaces.map(");
+  assert.ok(expandedStart > 0 && childMapIdx > expandedStart, "safeChildWorkspaces.map 必须位于 {expanded ? (...) : null} 内部");
+  const afterChildMap = singleBlock.slice(childMapIdx);
+  assert.match(afterChildMap, /children\.length\s*\+\s*derivedWorkspaces\.length\s*\+\s*crossWorkspaceChildren\.length\s*\+\s*index\s*===\s*totalExpandableChildren\s*-\s*1/);
+});
+
+test("需求 C: context-handoff 链路溯源 L1（单跳/多跳/多分支择优/防环/跨Host/未归档保真）与 L2（多跳全归档安全兜底与反例拒挂）", () => {
+  const wsP = makeWorkspace({ id: "ws-c-p", projectId: "proj-c-p", projectRootPath: "/repos/cp", directory: "/repos/cp", title: "Main P" });
+  const wsD1 = makeWorkspace({
+    id: "ws-c-d1",
+    projectId: "proj-c-d1",
+    projectRootPath: "/repos/cd1",
+    directory: "/repos/cd1",
+    kind: "worktree",
+    title: "Derived D1",
+    parentWorkspace: { id: wsP.id },
+  });
+  const wsD3 = makeWorkspace({
+    id: "ws-c-d3",
+    projectId: "proj-c-d3",
+    projectRootPath: "/repos/cd3",
+    directory: "/repos/cd3",
+    title: "Cross D3",
+    parentWorkspace: null,
+  });
+
+  // 1. L1 单跳 + 多跳可见接力链（ag-0 已归档，ag-1 仅作为中间接力转发节点挂在 wsMid，ag-2 在 wsP 中）
+  const wsMid = makeWorkspace({ id: "ws-c-mid", projectId: "proj-c-mid", projectRootPath: "/repos/cmid", directory: "/repos/cmid" });
+  const agHop1 = makeAgent({
+    id: "ag-hop1",
+    workspaceId: wsMid.id,
+    title: "Hop1",
+    labels: { "context-handoff.from-agent": "ag-hop0-archived" },
+  });
+  const agHop2 = makeAgent({
+    id: "ag-hop2",
+    workspaceId: wsP.id,
+    title: "Hop2 Live Lead",
+    labels: { "context-handoff.from-agent": "ag-hop1" },
+  });
+  const agLocalSub = makeAgent({
+    id: "ag-local-sub",
+    workspaceId: wsP.id,
+    title: "Local Sub",
+    parentAgentId: "ag-hop0-archived", // 指向已归档 hop0，需经 hop1 -> hop2
+  });
+  // 注意：同工作区 buildAcyclicParentMap(wsAgents) 仅见 wsP 的 agHop2 与 agLocalSub，但当 hop1 也在 wsP 时可直接多跳；
+  // 下面构造同工作区内 2 跳接力 + D1/D3 全局 2 跳接力
+  const agD1Sub = makeAgent({
+    id: "ag-d1-sub",
+    workspaceId: wsD1.id,
+    title: "D1 Task",
+    parentAgentId: "ag-hop0-archived",
+  });
+  const agD3Sub = makeAgent({
+    id: "ag-d3-sub",
+    workspaceId: wsD3.id,
+    title: "D3 Helper",
+    labels: { "paseo.parent-agent-id": "ag-hop0-archived" },
+  });
+
+  const l1Model = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsMid, wsD1, wsD3],
+    multiRepoMap: new Map(),
+    agents: [agHop1, agHop2, agD1Sub, agD3Sub],
+  });
+  const pGroupL1 = l1Model.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-c-p");
+  assert.ok(pGroupL1 && pGroupL1.kind === "project-group");
+  const pEntryL1 = pGroupL1.entries[0]!;
+  const pRootL1 = pEntryL1.agentForest[0]!;
+  assert.equal(pRootL1.agent.id, "ag-hop2");
+  // D1 沿 ag-hop0-archived -> ag-hop1 -> ag-hop2 归属到 ag-hop2，未退化为 D2
+  assert.equal(pRootL1.derivedWorkspaces?.length, 1);
+  assert.equal(pRootL1.derivedWorkspaces![0]!.entry.workspace.id, wsD1.id);
+  assert.equal(pEntryL1.childWorkspaces?.length ?? 0, 0);
+  // D3 在 wsMid 命中最近的存活节点 ag-hop1（globalAcyclicParentOf 命中最近 live 节点 ag-hop1）
+  const midGroup = l1Model.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-c-mid");
+  assert.ok(midGroup && midGroup.kind === "project-group");
+  assert.equal(midGroup.entries[0]!.agentForest[0]!.crossWorkspaceChildren?.[0]?.node.agent.id, "ag-d3-sub");
+
+  // 1b. 同工作区内 L1 单跳/多跳接力 + 多分支择优 + 旧父未归档保真 + 跨Host隔离 + 防环
+  const agLocalH0 = makeAgent({ id: "lh-1", workspaceId: wsP.id, labels: { "context-handoff.from-agent": "lh-0-arch" }, createdAt: "2026-12-03T10:00:00Z" });
+  const agLocalH2Old = makeAgent({ id: "lh-2a", workspaceId: wsP.id, labels: { "context-handoff.from-agent": "lh-1" }, createdAt: "2026-12-03T11:00:00Z" });
+  const agLocalH2New = makeAgent({ id: "lh-2b", workspaceId: wsP.id, labels: { "context-handoff.from-agent": "lh-1" }, createdAt: "2026-12-03T12:00:00Z" });
+  const agLocalChild = makeAgent({ id: "lh-child", workspaceId: wsP.id, parentAgentId: "lh-0-arch" });
+  const forestL1 = buildAgentForest([agLocalChild, agLocalH0, agLocalH2Old, agLocalH2New]);
+  // lh-1 仍在，且 lh-0-arch 已归档 -> lh-child 挂在 lh-1 下
+  assert.equal(forestL1.find((n) => n.agent.id === "lh-1")?.children.map((c) => c.agent.id).includes("lh-child"), true);
+  // 若 lh-1 也归档了，但存在两个分支 lh-2a (11:00) 和 lh-2b (12:00) 都声称 from-agent=lh-1，按最新 createdAt 确定性选 lh-2b（与输入顺序无关）
+  const agBranchChild = makeAgent({ id: "br-child", workspaceId: wsP.id, parentAgentId: "lh-1" });
+  const forestBranch1 = buildAgentForest([agLocalH2Old, agLocalH2New, agBranchChild]);
+  const forestBranch2 = buildAgentForest([agLocalH2New, agLocalH2Old, agBranchChild]);
+  assert.equal(forestBranch1.find((n) => n.agent.id === "lh-2b")?.children[0]?.agent.id, "br-child");
+  assert.equal(forestBranch2.find((n) => n.agent.id === "lh-2b")?.children[0]?.agent.id, "br-child");
+  // 同 createdAt 时按 id 稳定破平
+  const agTieA = makeAgent({ id: "tie-a", workspaceId: wsP.id, labels: { "context-handoff.from-agent": "tie-0" }, createdAt: "2026-12-03T12:00:00Z" });
+  const agTieB = makeAgent({ id: "tie-b", workspaceId: wsP.id, labels: { "context-handoff.from-agent": "tie-0" }, createdAt: "2026-12-03T12:00:00Z" });
+  const agTieChild = makeAgent({ id: "tie-child", workspaceId: wsP.id, parentAgentId: "tie-0" });
+  const forestTie = buildAgentForest([agTieB, agTieA, agTieChild]);
+  assert.equal(forestTie.find((n) => n.agent.id === "tie-b")?.children[0]?.agent.id, "tie-child");
+
+  // 旧父未归档可见时：绝不改挂到接力后继
+  const agOldLive = makeAgent({ id: "old-live", workspaceId: wsP.id, title: "Old Still Live" });
+  const agNewHandoff = makeAgent({ id: "new-handoff", workspaceId: wsP.id, labels: { "context-handoff.from-agent": "old-live" } });
+  const agStayWithOld = makeAgent({ id: "stay-old", workspaceId: wsP.id, parentAgentId: "old-live" });
+  const forestKeepOld = buildAgentForest([agOldLive, agNewHandoff, agStayWithOld]);
+  assert.deepEqual(forestKeepOld.find((n) => n.agent.id === "old-live")?.children.map((c) => c.agent.id), ["stay-old"]);
+  assert.equal(forestKeepOld.find((n) => n.agent.id === "new-handoff")?.children.length, 0);
+
+  // 合成 from-agent 环路防死循环
+  const cycMap = new Map<string, string>([
+    ["host-1:missing", "host-1:cyc-a"],
+    ["host-1:cyc-a", "host-1:cyc-b"],
+    ["host-1:cyc-b", "host-1:cyc-a"],
+  ]);
+  assert.equal(resolveLiveHandoffTarget("host-1:missing", new Set(["host-1:other"]), cycMap), null);
+
+  // 跨 Host 隔离：host-2 的接力会话绝不接管 host-1 的缺失父节点
+  const agHost2Successor = makeAgent({
+    id: "ag-h2-succ",
+    hostId: "host-2",
+    workspaceId: wsP.id,
+    labels: { "context-handoff.from-agent": "shared-old-id" },
+  });
+  const agHost1Orphan = makeAgent({
+    id: "ag-h1-orphan",
+    hostId: "host-1",
+    workspaceId: wsP.id,
+    parentAgentId: "shared-old-id",
+  });
+  const crossHostForest = buildAgentForest([agHost2Successor, agHost1Orphan]);
+  assert.equal(crossHostForest.length, 2);
+
+  // 2. L2 多跳中间态全归档兜底（hop0 已归档，hop1..5 全归档，P 仅剩带接力标记的唯一根 ag-hop6；W 与 P 内子会话均指向 ag-hop0）
+  const agHop6 = makeAgent({
+    id: "ag-hop6",
+    workspaceId: wsP.id,
+    title: "Lead Hop 6",
+    labels: { "context-handoff.from-agent": "ag-hop5-archived", "context-handoff.hop": "6" },
+  });
+  const agOrphanInP = makeAgent({
+    id: "ag-p-orphan",
+    workspaceId: wsP.id,
+    title: "Orphan In P",
+    parentAgentId: "ag-hop0-archived",
+  });
+  const agD1ToHop0 = makeAgent({
+    id: "ag-d1-hop0",
+    workspaceId: wsD1.id,
+    title: "D1 Child Of Hop0",
+    parentAgentId: "ag-hop0-archived",
+  });
+  const agD3ToHop0 = makeAgent({
+    id: "ag-d3-hop0",
+    workspaceId: wsD3.id,
+    title: "D3 Unrelated To P",
+    parentAgentId: "ag-hop0-archived",
+  });
+
+  const l2Model = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsD1, wsD3],
+    multiRepoMap: new Map(),
+    agents: [agHop6, agOrphanInP, agD1ToHop0, agD3ToHop0],
+  });
+  const pGroupL2 = l2Model.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-c-p");
+  assert.ok(pGroupL2 && pGroupL2.kind === "project-group");
+  const pEntryL2 = pGroupL2.entries[0]!;
+  // 同区孤儿已归附 agHop6，P 保持单根
+  assert.equal(pEntryL2.agentForest.length, 1);
+  assert.equal(pEntryL2.agentForest[0]!.agent.id, "ag-hop6");
+  assert.deepEqual(pEntryL2.agentForest[0]!.children.map((c) => c.agent.id), ["ag-p-orphan"]);
+  // D1 成功归附 agHop6，未退化为 D2
+  assert.equal(pEntryL2.agentForest[0]!.derivedWorkspaces?.length, 1);
+  assert.equal(pEntryL2.agentForest[0]!.derivedWorkspaces![0]!.entry.workspace.id, wsD1.id);
+  assert.equal(pEntryL2.childWorkspaces?.length ?? 0, 0);
+  // 无 parentWorkspace 关系的无关跨区 D3 严禁误用 L2 挂进 agHop6
+  assert.equal(pEntryL2.agentForest[0]!.crossWorkspaceChildren?.length ?? 0, 0);
+
+  // 2b. L2 反例 1：P 有多个根会话（歧义），拒绝误挂
+  const agUnrelatedRoot = makeAgent({ id: "ag-p-other-root", workspaceId: wsP.id, title: "Unrelated Root" });
+  const l2AmbigModel = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsD1],
+    multiRepoMap: new Map(),
+    agents: [agHop6, agUnrelatedRoot, agOrphanInP, agD1ToHop0],
+  });
+  const pGroupAmbig = l2AmbigModel.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-c-p");
+  assert.ok(pGroupAmbig && pGroupAmbig.kind === "project-group");
+  const pEntryAmbig = pGroupAmbig.entries[0]!;
+  assert.equal(pEntryAmbig.agentForest.length, 3); // agHop6, agUnrelatedRoot, agOrphanInP 均独立
+  assert.equal(pEntryAmbig.childWorkspaces?.map((c) => c.workspace.id).includes(wsD1.id), true); // 退回 D2
+
+  // 2c. L2 反例 2：P 唯一根会话无任何 handoff 标记，拒绝误挂
+  const agPlainRoot = makeAgent({ id: "ag-plain-root", workspaceId: wsP.id, title: "Plain Root" });
+  const l2NoMarkerModel = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsD1],
+    multiRepoMap: new Map(),
+    agents: [agPlainRoot, agOrphanInP, agD1ToHop0],
+  });
+  const pGroupPlain = l2NoMarkerModel.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-c-p");
+  assert.ok(pGroupPlain && pGroupPlain.kind === "project-group");
+  const pEntryPlain = pGroupPlain.entries[0]!;
+  assert.equal(pEntryPlain.agentForest.length, 2); // agOrphanInP 不得误挂到 agPlainRoot
+  assert.equal(pEntryPlain.childWorkspaces?.map((c) => c.workspace.id).includes(wsD1.id), true);
+
+  // 2d. L2 反例 3：仅带正整数 hop（无 from-agent）合法生效；hop="0" 非法不生效
+  const agHopOnlyValid = makeAgent({ id: "ag-hop-only", workspaceId: wsP.id, labels: { "context-handoff.hop": "3" } });
+  const l2HopOnlyModel = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsD1],
+    multiRepoMap: new Map(),
+    agents: [agHopOnlyValid, agD1ToHop0],
+  });
+  const pGroupHopOnly = l2HopOnlyModel.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-c-p");
+  assert.ok(pGroupHopOnly && pGroupHopOnly.kind === "project-group");
+  assert.equal(pGroupHopOnly.entries[0]!.agentForest[0]!.derivedWorkspaces?.length, 1);
+
+  const agHopZero = makeAgent({ id: "ag-hop-zero", workspaceId: wsP.id, labels: { "context-handoff.hop": "0" } });
+  const l2HopZeroModel = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsD1],
+    multiRepoMap: new Map(),
+    agents: [agHopZero, agD1ToHop0],
+  });
+  const pGroupHopZero = l2HopZeroModel.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-c-p");
+  assert.ok(pGroupHopZero && pGroupHopZero.kind === "project-group");
+  assert.equal(pGroupHopZero.entries[0]!.childWorkspaces?.length, 1);
 });

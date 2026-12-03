@@ -1443,4 +1443,117 @@ test("MOB001-T03: 方案 A 移动端行尾常显、单仓/会话 ActionMenu 与 
       else delete (globalThis as Record<string, unknown>).window;
     }
   });
+
+  await t.test("5. SingleWorkspaceRow 单根分支统一接管 childWorkspaces 折叠、计数、运行态自动展开与树线末项", () => {
+    const parentWs = makeWorkspace("ws-p-single", "主工作区");
+    const childWs1 = makeWorkspace("ws-c-d2-1", "派生子工作区一");
+    const childWs2 = makeWorkspace("ws-c-d2-2", "派生子工作区二");
+    const rootAg = makeAgent("ag-root-1", "主会话");
+    const localChildAg = makeAgent("ag-local-1", "本地子会话", "ag-root-1");
+    const childWs1Ag = { ...makeAgent("ag-cw-1", "子工作区会话一"), workspaceId: "ws-c-d2-1" };
+    const childWs2Ag = { ...makeAgent("ag-cw-2", "子工作区会话二"), workspaceId: "ws-c-d2-2", status: "running" };
+
+    const childEntry1 = {
+      scopedKey: "host-1:ws-c-d2-1",
+      workspace: childWs1,
+      meta: null,
+      hasAggregateMeta: false,
+      isMultiRepo: false,
+      repos: [],
+      agents: [childWs1Ag],
+      agentForest: [{ key: "host-1:ag-cw-1", agent: childWs1Ag, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+      unassignedAgentForest: [{ key: "host-1:ag-cw-1", agent: childWs1Ag, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+      repoSessionGroups: [],
+    };
+    const childEntry2Running = {
+      scopedKey: "host-1:ws-c-d2-2",
+      workspace: childWs2,
+      meta: null,
+      hasAggregateMeta: false,
+      isMultiRepo: false,
+      repos: [],
+      agents: [childWs2Ag],
+      agentForest: [{ key: "host-1:ag-cw-2", agent: childWs2Ag, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+      unassignedAgentForest: [{ key: "host-1:ag-cw-2", agent: childWs2Ag, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+      repoSessionGroups: [],
+    };
+
+    const baseProps: Record<string, unknown> = {
+      workspace: parentWs,
+      meta: null,
+      capabilities: { showAggregateMenu: false },
+      agentForest: [
+        {
+          key: "host-1:ag-root-1",
+          agent: rootAg,
+          children: [],
+          descendantCount: 0,
+          runningDescendantCount: 0,
+        },
+      ],
+      childWorkspaces: [childEntry1],
+      expandedParentAgents: {},
+      collapsedParentAgents: {},
+      expandedParentWorkspaces: {},
+      collapsedParentWorkspaces: {},
+      hasSearchQuery: false,
+      expandedInactiveGroups: {},
+      onToggleInactiveGroup: () => {},
+      activeWorkspaceKey: null,
+      activeAgentKey: null,
+      creatingSession: false,
+      mobileOrCompact: false,
+      palette,
+      onOpenWorkspace: () => {},
+      onOpenAgent: () => {},
+      onCreateWorkspaceSession: () => {},
+      onOpenActionMenu: () => {},
+      onArchiveAgent: () => {},
+      onOpenAgentActionMenu: () => {},
+    };
+
+    // 5a. 仅有空闲 childWorkspaces 且未展开：显示折叠箭头与计数「已折叠下级会话：1」，且不渲染子工作区节点
+    const collapsedMounted = mountWithHarness(SingleWorkspaceRow, baseProps);
+    const collapsedNodes = collectAllNodes(collapsedMounted.getNodes());
+    assert.ok(findButtonByLabel(collapsedNodes, "展开下级会话"), "仅有 childWorkspaces 时单根分支必须显示展开箭头");
+    assert.ok(
+      collapsedNodes.some((n) => n.type === "Text" && n.props.children === "已折叠下级会话：1"),
+      "折叠态 caption 必须计入 childWorkspaces 数量",
+    );
+    assert.equal(findButtonByLabel(collapsedNodes, "打开工作区 派生子工作区一"), undefined, "未展开时 childWorkspaces 不得泄露渲染在外部");
+
+    // 5b. tempExpandedParentKeys 包含唯一根会话时：穿透展开 childWorkspaces
+    collapsedMounted.rerender({
+      ...baseProps,
+      tempExpandedParentKeys: new Set(["host-1:ag-root-1"]),
+    });
+    const tempExpNodes = collectAllNodes(collapsedMounted.getNodes());
+    assert.ok(findButtonByLabel(tempExpNodes, "折叠下级会话"), "穿透展开后应切换为折叠箭头");
+    assert.ok(findButtonByLabel(tempExpNodes, "打开工作区 派生子工作区一"), "穿透展开后应渲染 NestedChildWorkspaceBranch");
+    collapsedMounted.unmount();
+
+    // 5c. 含运行中 childWorkspaces 且同时存在本地子会话：自动展开、准确计数运行中数、并连续计算树线（无提前 └ 断线）
+    const runningMounted = mountWithHarness(SingleWorkspaceRow, {
+      ...baseProps,
+      agentForest: [
+        {
+          key: "host-1:ag-root-1",
+          agent: rootAg,
+          children: [{ key: "host-1:ag-local-1", agent: localChildAg, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+          descendantCount: 1,
+          runningDescendantCount: 0,
+        },
+      ],
+      childWorkspaces: [childEntry1, childEntry2Running],
+    });
+    const runningNodes = collectAllNodes(runningMounted.getNodes());
+    assert.ok(
+      runningNodes.some((n) => n.type === "Text" && n.props.children === "运行中的下级会话：1"),
+      "运行中 childWorkspaces 应纳入 running 计数与自动展开",
+    );
+    assert.ok(findButtonByLabel(runningNodes, "打开子会话 本地子会话"), "应渲染本地子会话");
+    assert.ok(findButtonByLabel(runningNodes, "打开工作区 派生子工作区一"), "应渲染第一个子工作区");
+    assert.ok(findButtonByLabel(runningNodes, "打开工作区 派生子工作区二"), "应渲染第二个子工作区");
+    runningMounted.unmount();
+  });
 });
