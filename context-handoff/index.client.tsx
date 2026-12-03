@@ -61,14 +61,26 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  cleanups.push(
-    registerL2ClientContributions(
+  try {
+    // 外层兜底保护：确保 L2 扩展异常绝对不影响核心渲染器、设置页与命令面板注册
+    const l2Cleanup = registerL2ClientContributions(
       client as unknown as Parameters<typeof registerL2ClientContributions>[0],
       ProviderSwitchLedgerCard,
-    ),
-  );
+    );
+    if (typeof l2Cleanup === "function") {
+      cleanups.push(l2Cleanup);
+    }
+  } catch (error) {
+    console.warn("[context-handoff] registerL2ClientContributions degraded:", error);
+  }
 
   return () => {
-    for (const cleanup of cleanups) cleanup();
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch (error) {
+        console.warn("[context-handoff] client cleanup failed:", error);
+      }
+    }
   };
 }

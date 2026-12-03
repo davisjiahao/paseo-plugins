@@ -670,7 +670,13 @@ export function registerComposerLedgerPills(
         clearTimeout(timer);
       }
       pendingRefreshTimers.clear();
-      for (const cleanup of cleanups) cleanup();
+      for (const cleanup of cleanups) {
+        try {
+          cleanup();
+        } catch (error) {
+          console.warn("[context-handoff] composer pill cleanup failed:", error);
+        }
+      }
       for (const agentId of [...pills.keys()]) {
         deactivateAgent(agentId);
       }
@@ -684,8 +690,9 @@ export function registerComposerLedgerPills(
 }
 
 /**
- * 统一挂载 L2 客户端三入口：+ 号附件源、时间线裁剪补齐卡、Composer 常驻 Pill。
- * 全部新 API 均按函数存在性动态探测，对 Paseo 0.17.5 / 0.18.x 宿主安全降级。
+ * 统一挂载 L2 客户端四入口：+ 号附件源、Composer 常驻 Pill、provider_switch 时间线变换器、补齐卡渲染器。
+ * 全部新 API 均按函数存在性动态探测并做独立 try/catch 隔离；宿主拒绝任一扩展（如 0.19.0 暂未放行 provider_switch）时
+ * 仅记录单次降级告警并安全跳过，确保其余 L2 入口与核心渲染器不受影响。
  */
 export function registerL2ClientContributions(
   client: L2ClientContextLike,
@@ -694,19 +701,35 @@ export function registerL2ClientContributions(
   const cleanups: Array<() => void> = [];
 
   if (typeof client.addAttachmentSource === "function") {
-    cleanups.push(client.addAttachmentSource(earlyConstraintsAttachmentSource));
+    try {
+      const cleanup = client.addAttachmentSource(earlyConstraintsAttachmentSource);
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    } catch (error) {
+      console.warn("[context-handoff] addAttachmentSource degraded:", error);
+    }
   }
 
-  const pillCleanup = registerComposerLedgerPills(client);
-  cleanups.push(pillCleanup);
+  let pillCleanup: ReturnType<typeof registerComposerLedgerPills> | undefined;
+  try {
+    pillCleanup = registerComposerLedgerPills(client);
+    if (typeof pillCleanup === "function") cleanups.push(pillCleanup);
+  } catch (error) {
+    console.warn("[context-handoff] registerComposerLedgerPills degraded:", error);
+  }
 
   if (typeof client.addTimelineTransformer === "function") {
-    cleanups.push(client.addTimelineTransformer(createProviderSwitchTransformer()));
+    try {
+      // Paseo 0.19.0 运行时白名单暂未放行 provider_switch，此处独立隔离异常，待 0.19.1+ 补齐后可自动恢复生效
+      const cleanup = client.addTimelineTransformer(createProviderSwitchTransformer());
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    } catch (error) {
+      console.warn("[context-handoff] addTimelineTransformer degraded:", error);
+    }
   }
 
   if (typeof client.addTimelineRenderer === "function") {
-    cleanups.push(
-      client.addTimelineRenderer({
+    try {
+      const cleanup = client.addTimelineRenderer({
         kind: PROVIDER_SWITCH_LEDGER_KIND,
         version: PROVIDER_SWITCH_LEDGER_VERSION,
         schema: providerSwitchLedgerDataSchema,
@@ -715,16 +738,25 @@ export function registerL2ClientContributions(
             ...props,
             client,
             onAttachmentSync: (agentId: string, attached: boolean, bytes?: number) =>
-              pillCleanup.controller?.syncAttachmentState(agentId, attached, bytes),
+              pillCleanup?.controller?.syncAttachmentState(agentId, attached, bytes),
             onTruncatedSwitchSeen: (agentId: string) =>
-              pillCleanup.controller?.markTruncatedSwitchSeen(agentId),
+              pillCleanup?.controller?.markTruncatedSwitchSeen(agentId),
           });
         },
-      }),
-    );
+      });
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    } catch (error) {
+      console.warn("[context-handoff] addTimelineRenderer degraded:", error);
+    }
   }
 
   return () => {
-    for (const cleanup of cleanups) cleanup();
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch (error) {
+        console.warn("[context-handoff] L2 cleanup failed:", error);
+      }
+    }
   };
 }

@@ -6,13 +6,16 @@ import {
   buildConstraintAttachmentItem,
   EARLY_CONSTRAINTS_SOURCE_ID,
   getConstraintAttachmentId,
+  PROVIDER_SWITCH_LEDGER_KIND,
 } from "../shared/constraint-ledger";
+import { HANDOFF_NOTICE_KIND } from "../shared/timeline";
 import { getConstraintLedgerRpc, searchConstraintAttachmentsRpc } from "../shared/rpc";
 import {
   createCardLedgerMonitor,
   createProviderSwitchTransformer,
   extractAgentSnapshot,
   registerComposerLedgerPills,
+  registerL2ClientContributions,
   toggleConstraintAttachment,
   toggleProviderSwitchCardAttachment,
 } from "../client/early-constraints-controller";
@@ -1137,5 +1140,139 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
     assert.equal(getFocusCalls(), 0);
     assert.equal(toasts.length, toastCountBeforeClick);
     assert.equal(syncCalls.length, syncCountBeforeClick);
+  });
+
+  it("Paseo 0.19.0 regression: isolates addTimelineTransformer provider_switch rejection without breaking core or other L2 registrations", async () => {
+    const warnings: unknown[][] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
+
+    try {
+      const registeredSettings: string[] = [];
+      const registeredScreens: string[] = [];
+      const registeredCommands: string[] = [];
+      const registeredRenderers: Array<{ kind: string; Component: (props: unknown) => unknown }> = [];
+      const registeredAttachmentSources: string[] = [];
+      const registeredPills: string[] = [];
+      const cleanedUp: string[] = [];
+
+      const paseo019Host = {
+        addSettingsScreen(spec: { id: string }) {
+          registeredSettings.push(spec.id);
+          return () => cleanedUp.push(`settings:${spec.id}`);
+        },
+        addScreen(spec: { id: string }) {
+          registeredScreens.push(spec.id);
+          return () => cleanedUp.push(`screen:${spec.id}`);
+        },
+        addTimelineRenderer(spec: { kind: string; Component: (props: unknown) => unknown }) {
+          registeredRenderers.push(spec);
+          return () => cleanedUp.push(`renderer:${spec.kind}`);
+        },
+        addCommandCenterItem(spec: { id: string }) {
+          registeredCommands.push(spec.id);
+          return () => cleanedUp.push(`command:${spec.id}`);
+        },
+        addAttachmentSource(src: { id: string }) {
+          registeredAttachmentSources.push(src.id);
+          return () => cleanedUp.push(`attachment:${src.id}`);
+        },
+        addTimelineTransformer(t: { id: string; query: { itemType: string } }) {
+          if (t.query.itemType === "provider_switch") {
+            throw new Error(`Timeline transformer ${t.id} has invalid item type: ${t.query.itemType}`);
+          }
+          return () => cleanedUp.push(`transformer:${t.id}`);
+        },
+        addComposerPill(spec: { id: string }) {
+          registeredPills.push(spec.id);
+          return {
+            update() {},
+            remove() {
+              cleanedUp.push(`pill:${spec.id}`);
+            },
+          };
+        },
+        composers() {
+          return [createMockComposer().composer];
+        },
+        async rpc() {
+          return {
+            exists: true,
+            agentId: "a-019",
+            summary: "## 早期目标与约束账本\n- 原始目标: 兼容 Paseo 0.19.0",
+            bytes: 64,
+            updatedAt: "2026-12-03T12:00:00.000Z",
+          };
+        },
+        paseo: {
+          agents: {
+            async list() {
+              return {
+                entries: [
+                  {
+                    agent: {
+                      id: "a-019",
+                      workspaceId: "ws-019",
+                      archivedAt: null,
+                    },
+                  },
+                ],
+              };
+            },
+            subscribe() {
+              return () => cleanedUp.push("agents:unsub");
+            },
+          },
+        },
+      };
+
+      // 1) 直接调用 registerL2ClientContributions：不抛错、正常注册除 transformer 外的全部 L2 入口且可无错卸载
+      const l2Cleanup = registerL2ClientContributions(paseo019Host as never, (() => null) as never);
+      assert.ok(registeredAttachmentSources.includes(EARLY_CONSTRAINTS_SOURCE_ID));
+      assert.ok(registeredRenderers.some((r) => r.kind === PROVIDER_SWITCH_LEDGER_KIND));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(registeredPills.includes("early-constraints"));
+      l2Cleanup();
+      assert.ok(cleanedUp.includes(`attachment:${EARLY_CONSTRAINTS_SOURCE_ID}`));
+      assert.ok(cleanedUp.includes(`renderer:${PROVIDER_SWITCH_LEDGER_KIND}`));
+      assert.ok(cleanedUp.includes("pill:early-constraints"));
+      assert.ok(cleanedUp.includes("agents:unsub"));
+
+      // 清空中间记录后再验证完整客户端入口 contribute(client)
+      registeredSettings.length = 0;
+      registeredScreens.length = 0;
+      registeredCommands.length = 0;
+      registeredRenderers.length = 0;
+      registeredAttachmentSources.length = 0;
+      registeredPills.length = 0;
+      cleanedUp.length = 0;
+
+      const contributeClient = loadContributeClientWithStubbedRn();
+      const cleanupAll = contributeClient(paseo019Host as never);
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.deepEqual(registeredSettings, ["context-handoff"]);
+      assert.equal(registeredScreens.length, 1);
+      assert.deepEqual(registeredCommands, ["context-handoff-settings"]);
+      assert.ok(registeredRenderers.some((r) => r.kind === HANDOFF_NOTICE_KIND));
+      assert.ok(registeredRenderers.some((r) => r.kind === PROVIDER_SWITCH_LEDGER_KIND));
+      assert.ok(registeredAttachmentSources.includes(EARLY_CONSTRAINTS_SOURCE_ID));
+      assert.ok(registeredPills.includes("early-constraints"));
+      assert.ok(
+        warnings.some((args) => String(args[0]).includes("[context-handoff]")),
+        "expected single degradation warning log",
+      );
+
+      cleanupAll();
+      assert.ok(cleanedUp.includes("settings:context-handoff"));
+      assert.ok(cleanedUp.includes(`renderer:${HANDOFF_NOTICE_KIND}`));
+      assert.ok(cleanedUp.includes(`renderer:${PROVIDER_SWITCH_LEDGER_KIND}`));
+      assert.ok(cleanedUp.includes(`attachment:${EARLY_CONSTRAINTS_SOURCE_ID}`));
+      assert.ok(cleanedUp.includes("pill:early-constraints"));
+    } finally {
+      console.warn = origWarn;
+    }
   });
 });

@@ -62,52 +62,240 @@ const ROLE_PREFIX_RE = /^\s*(?:\[Handoff\]\s*)*\[(rd|fe|qa|cr|easy)\]/i;
 const LEADING_ROLE_TAG_RE = /^(?:\[(?:rd|fe|qa|cr|easy)\]\s*)+/i;
 // 归档快照总字节硬上限（4KB），对齐协作规范 <=4KB 约束并避免接力后上下文再次迅速触顶；业务背景：修复 38KB-75KB 快照膨胀；影响范围：transcriptMarkdown 归档生成
 const MAX_TRANSCRIPT_BYTES = 4096;
-const GUARD_HEADER_RE = /\[PASEO-EFFICIENCY-GUARD\][\s\S]*$/m;
+// 匹配插件生成的接力 Prompt 首行（可选 [Handoff]/[role] 前缀 + 固定标题），用于多跳接力时剥离外层包装
+const HANDOFF_PROMPT_HEADER_RE =
+  /^\s*(?:\[(?:handoff|[a-z0-9_-]+)\]\s*)*接力任务（自动 Context Handoff）[ \t]*(?:\r?\n|$)/i;
+const MAX_HANDOFF_UNWRAP_DEPTH = 16;
 const MAX_TIMELINE_ROWS = 500;
 const PAGE_SIZE = 100;
 
-function truncate(text: string, maxChars: number): string {
+interface OpenFenceState {
+  char: "`" | "~";
+  length: number;
+}
+
+/**
+ * 按 CommonMark 围栏代码块规则推进单行围栏状态：
+ * 行首最多 3 空格后的 3+ 个反引号（info string 不含反引号）或波浪线开启围栏；
+ * 同字符且长度 >= 开启围栏、仅以空白结尾的行闭合围栏。
+ */
+function advanceFenceState(line: string, current: OpenFenceState | null): OpenFenceState | null {
+  if (!current) {
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!openMatch) return null;
+    const fence = openMatch[1]!;
+    const info = openMatch[2] ?? "";
+    const char = fence[0] as "`" | "~";
+    if (char === "`" && info.includes("`")) return null;
+    return { char, length: fence.length };
+  }
+  const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+  if (closeMatch) {
+    const fence = closeMatch[1]!;
+    if (fence[0] === current.char && fence.length >= current.length) {
+      return null;
+    }
+  }
+  return current;
+}
+
+/**
+ * 检测文本末尾是否仍停留在未闭合的 Markdown 代码围栏内；若未闭合则返回对应的闭合围栏标记（如 "```" 或 "~~~"）。
+ */
+export function findUnclosedCodeFence(text: string): string | null {
+  let openFence: OpenFenceState | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    openFence = advanceFenceState(line, openFence);
+  }
+  return openFence ? openFence.char.repeat(openFence.length) : null;
+}
+
+/**
+ * 按字符预算安全截断文本：实际发生截断且正文停留在未闭合围栏内时，在截断后缀前自动补全闭合围栏，
+ * 避免如 ```ui 吞掉后续 ## 接力指令 等标题段落。
+ */
+export function truncate(text: string, maxChars: number): string {
   const normalized = text.trim();
   if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(0, maxChars - 16))}\n…(truncated)`;
+
+  const suffix = "\n…(truncated)";
+  let candidate = normalized.slice(0, Math.max(0, maxChars - 16));
+  let closingFence = findUnclosedCodeFence(candidate);
+  if (!closingFence) {
+    return `${candidate}${suffix}`;
+  }
+
+  // 若补全闭合围栏会超出 maxChars，则收敛正文长度并在重新切分后重算围栏状态
+  for (let i = 0; i < 4 && closingFence; i++) {
+    const closure = `\n${closingFence}`;
+    const neededBodyChars = maxChars - suffix.length - closure.length;
+    if (neededBodyChars < 0) {
+      // 极小预算下无法同时容纳闭合围栏与后缀，保持原有切片不越界
+      return `${candidate}${suffix}`;
+    }
+    if (candidate.length <= neededBodyChars) {
+      return `${candidate}${closure}${suffix}`;
+    }
+    candidate = normalized.slice(0, neededBodyChars).trimEnd();
+    closingFence = findUnclosedCodeFence(candidate);
+  }
+
+  return closingFence ? `${candidate}\n${closingFence}${suffix}` : `${candidate}${suffix}`;
+}
+
+/** 按 UTF-8 字节上限截取完整 Unicode 码点前缀，避免截断多字节字符或代理对。 */
+function sliceUtf8Prefix(text: string, maxPrefixBytes: number): string {
+  if (maxPrefixBytes <= 0) return "";
+  let used = 0;
+  let result = "";
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > maxPrefixBytes) break;
+    result += ch;
+    used += chBytes;
+  }
+  return result;
 }
 
 /**
  * 按 UTF-8 字节预算安全截断文本（按 Unicode 码点累加，避免劈开多字节字符或代理对导致乱码）。
- * 业务背景：中文与 Emoji 占 3-4 字节，需保证归档快照严格 <=4096 字节且无乱码；影响范围：transcriptMarkdown 各节与总长兜底。
+ * 若实际发生截断且正文停留在未闭合围栏内，则在后缀前自动补全闭合围栏并保证总字节数严格 <= maxBytes。
+ * 业务背景：中文与 Emoji 占 3-4 字节，需保证归档快照严格 <=4096 字节且不因未闭合围栏吞掉后续 Markdown 分节。
  */
 export function truncateUtf8Bytes(text: string, maxBytes: number, suffix = "\n…(truncated)"): string {
-  // 规范化首尾空白并校验空预算边界，防止负预算或空串处理异常；影响范围：truncateUtf8Bytes 调用方
   const normalized = text.trim();
-  // 若预算小于等于 0 直接返回空串，避免拼出非法截断后缀；影响范围：紧预算下各节渲染
   if (maxBytes <= 0) return "";
-  // 未超出字节预算时原样返回，减少不必要的字符扫描；影响范围：短文本保留完整内容
   if (Buffer.byteLength(normalized, "utf8") <= maxBytes) return normalized;
 
-  // 计算省略标记字节占用，为内容正文预留可安全拼接的剩余字节数；影响范围：截断后总字节控制
   const suffixBytes = Buffer.byteLength(suffix, "utf8");
-  // 若总预算不足以容纳省略标记，则放弃后缀以保证严格不超过 maxBytes；影响范围：极小预算兜底
-  const budget = suffixBytes < maxBytes ? maxBytes - suffixBytes : maxBytes;
-  // 决定最终附加的后缀文本；影响范围：截断末尾展示
   const effectiveSuffix = suffixBytes < maxBytes ? suffix : "";
+  const effectiveSuffixBytes = Buffer.byteLength(effectiveSuffix, "utf8");
+  const bodyBudget = maxBytes - effectiveSuffixBytes;
 
-  // 累计已用 UTF-8 字节数；影响范围：码点步进循环
-  let used = 0;
-  // 累计保留的完整 Unicode 字符；影响范围：无乱码截断结果
-  let result = "";
-  // 按 Unicode 码点遍历而非 UTF-16 下标切片，防止截断 4 字节 Emoji 代理对或产生 U+FFFD；影响范围：UTF-8 安全性
-  for (const ch of normalized) {
-    // 计算单个完整码点的 UTF-8 字节长度（1-4 字节）；影响范围：字节累加精度
-    const chBytes = Buffer.byteLength(ch, "utf8");
-    // 超过正文预算即停止追加，保证加上后缀后严格不超上限；影响范围：硬上限约束
-    if (used + chBytes > budget) break;
-    // 追加当前完整码点；影响范围：输出字符串构造
-    result += ch;
-    // 更新已消费字节数；影响范围：后续码点判断
-    used += chBytes;
+  let candidate = sliceUtf8Prefix(normalized, bodyBudget).trimEnd();
+  let closingFence = findUnclosedCodeFence(candidate);
+  if (!closingFence) {
+    return `${candidate}${effectiveSuffix}`;
   }
-  // 去除末尾多余空白后拼接省略标记，确保最终字节数 <= maxBytes；影响范围：返回规范化截断文本
-  return `${result.trimEnd()}${effectiveSuffix}`;
+
+  // CommonMark 闭合围栏行末尾不能紧跟非空白字符（如 "…"），若后缀不以换行开头则在闭合围栏后换行分隔
+  const fenceSuffix = effectiveSuffix && !effectiveSuffix.startsWith("\n") ? `\n${effectiveSuffix}` : effectiveSuffix;
+  const fenceSuffixBytes = Buffer.byteLength(fenceSuffix, "utf8");
+
+  // 收敛预算：重切后可能暴露外层更长围栏或退回围栏之外，最多迭代 4 次直至总字节严格 <= maxBytes
+  for (let i = 0; i < 4 && closingFence; i++) {
+    const closure = `\n${closingFence}`;
+    const closureBytes = Buffer.byteLength(closure, "utf8");
+    if (closureBytes + fenceSuffixBytes > maxBytes) {
+      // 若加上带换行的后缀超出总预算，尝试省去后缀仅保住闭合围栏与严格字节上限
+      if (closureBytes <= maxBytes) {
+        const noSuffixBudget = maxBytes - closureBytes;
+        const shrunk = sliceUtf8Prefix(normalized, noSuffixBudget).trimEnd();
+        const recheck = findUnclosedCodeFence(shrunk);
+        if (!recheck) return shrunk;
+        if (Buffer.byteLength(`\n${recheck}`, "utf8") <= closureBytes) {
+          return `${shrunk}\n${recheck}`;
+        }
+      }
+      return `${candidate}${effectiveSuffix}`;
+    }
+    const neededBodyBytes = maxBytes - closureBytes - fenceSuffixBytes;
+    if (Buffer.byteLength(candidate, "utf8") <= neededBodyBytes) {
+      return `${candidate}${closure}${fenceSuffix}`;
+    }
+    candidate = sliceUtf8Prefix(normalized, neededBodyBytes).trimEnd();
+    closingFence = findUnclosedCodeFence(candidate);
+  }
+
+  if (!closingFence) {
+    // 重切后已退出围栏，此时 candidate <= neededBodyBytes <= bodyBudget，可直接安全拼接原后缀
+    return `${candidate}${effectiveSuffix}`;
+  }
+  const fallbackClosure = `\n${closingFence}`;
+  if (Buffer.byteLength(candidate, "utf8") + Buffer.byteLength(fallbackClosure, "utf8") + fenceSuffixBytes <= maxBytes) {
+    return `${candidate}${fallbackClosure}${fenceSuffix}`;
+  }
+  return `${candidate}${effectiveSuffix}`;
+}
+
+/**
+ * 检查当前接力块内（在遇到其他非围栏二级标题前）是否包含 `## 原始任务目标` 标题行。
+ */
+function hasImmediateOriginalGoalHeading(lines: readonly string[]): boolean {
+  let openFence: OpenFenceState | null = null;
+  for (const line of lines) {
+    if (!openFence && /^## 原始任务目标[ \t]*$/.test(line)) {
+      return true;
+    }
+    if (!openFence && /^## /.test(line)) {
+      return false;
+    }
+    openFence = advanceFenceState(line, openFence);
+  }
+  return false;
+}
+
+/**
+ * 多跳 Handoff 场景下递归剥离外层接力 Prompt 包装，提取最内层的 `## 原始任务目标` 正文（上限 16 层）。
+ * 若输入不是本插件生成的接力 Prompt 或未包含 `## 原始任务目标` 节，则原样返回。
+ */
+export function unwrapInitialInstruction(raw: string): string {
+  let current = raw;
+  for (let depth = 0; depth < MAX_HANDOFF_UNWRAP_DEPTH; depth++) {
+    if (!HANDOFF_PROMPT_HEADER_RE.test(current)) {
+      break;
+    }
+
+    const lines = current.split(/\r?\n/);
+    let openFence: OpenFenceState | null = null;
+    let targetIdx = -1;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (!openFence && /^## 原始任务目标[ \t]*$/.test(line)) {
+        targetIdx = i;
+        break;
+      }
+      openFence = advanceFenceState(line, openFence);
+    }
+
+    if (targetIdx < 0) {
+      break;
+    }
+
+    const afterTarget = lines.slice(targetIdx + 1);
+    const firstContentIdx = afterTarget.findIndex((line) => line.trim() !== "");
+    if (firstContentIdx < 0) {
+      break;
+    }
+
+    // 若 `## 原始任务目标` 正文首行仍是嵌套接力 Prompt 且其自身紧接着包含 `## 原始任务目标`，直接剥离当前外层继续向内解包
+    const innerLines = afterTarget.slice(firstContentIdx);
+    const innerCandidate = innerLines.join("\n");
+    if (HANDOFF_PROMPT_HEADER_RE.test(innerCandidate) && hasImmediateOriginalGoalHeading(innerLines)) {
+      current = innerCandidate;
+      continue;
+    }
+
+    // 否则已到达最内层目标正文：收集直到下一个非代码围栏内的 `## ` 标题为止
+    let bodyFence: OpenFenceState | null = null;
+    const collected: string[] = [];
+    for (const line of afterTarget) {
+      if (!bodyFence && /^## /.test(line)) {
+        break;
+      }
+      bodyFence = advanceFenceState(line, bodyFence);
+      collected.push(line);
+    }
+
+    const extracted = collected.join("\n").trim();
+    if (!extracted || extracted === current) {
+      break;
+    }
+    current = extracted;
+    break;
+  }
+  return current;
 }
 
 /**
@@ -123,11 +311,15 @@ export function extractRolePrefix(title: string | null, firstInstruction: string
 
 /**
  * 从首条用户指令或最近用户消息中提取 [PASEO-EFFICIENCY-GUARD] 约束块。
+ * 若多跳接力文本中出现多个标记，优先取最后一次出现的约束块，避免将中间跳次的 Todo/接力指令正文一并吞入。
  */
 export function extractEfficiencyGuard(texts: readonly string[]): string | null {
   for (const text of texts) {
-    const match = text.match(GUARD_HEADER_RE);
-    if (match) return match[0].trim();
+    const matches = [...text.matchAll(/\[PASEO-EFFICIENCY-GUARD\]/g)];
+    const lastMatch = matches.at(-1);
+    if (lastMatch && lastMatch.index !== undefined) {
+      return text.slice(lastMatch.index).trim();
+    }
   }
   return null;
 }
@@ -239,8 +431,14 @@ export function buildExtractedContext(
     );
 
   const initialInstructionRaw = userMessages[0]?.item.text ?? null;
+  // 多跳接力时先剥离外层接力模板，防止 `## 原始任务目标` 递归套娃；rolePrefix 与 efficiencyGuard 仍基于原始首条消息提取
+  const unwrappedInitialInstruction = initialInstructionRaw
+    ? unwrapInitialInstruction(initialInstructionRaw)
+    : null;
   // 先对完整初始指令脱敏再截断，避免长 PEM 私钥尾部被截断丢失结束标记后绕过正则导致正文泄漏；影响范围：initialInstruction 与归档快照
-  const initialInstruction = initialInstructionRaw ? truncate(redactSecrets(initialInstructionRaw), 2200) : null;
+  const initialInstruction = unwrappedInitialInstruction
+    ? truncate(redactSecrets(unwrappedInitialInstruction), 2200)
+    : null;
 
   const recentMessages: Array<{ role: "user" | "assistant"; text: string; timestamp: string }> = [];
   for (const entry of tailEntries) {
