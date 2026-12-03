@@ -97,6 +97,43 @@ export function normalizeTabId(raw: unknown): TabId { // 统一深链 Tab ID 归
   return VALID_TAB_IDS.has(normalized) ? normalized : "providers"; // 仅放行 5 个合法 Tab，未知值一律回退默认 Tab
 }
 
+interface WebDomGlobalsLike { // 跨端无 DOM lib 编译下安全读取 Web 宿主全局对象
+  readonly document?: unknown;
+  readonly location?: { readonly search?: unknown };
+  readonly addEventListener?: (type: string, listener: () => void) => void;
+  readonly removeEventListener?: (type: string, listener: () => void) => void;
+}
+
+export function getWebDomGlobals(layout?: PluginHostProps["layout"]): WebDomGlobalsLike | null { // 仅在 Web DOM 环境返回全局对象，防止原生端/Node 误读
+  if (layout?.platform !== undefined && layout.platform !== "web") {
+    return null;
+  }
+  const g = globalThis as unknown as WebDomGlobalsLike;
+  return g.document !== undefined ? g : null;
+}
+
+export function resolveControlCenterTab( // 解析宿主路由参数或 Web 浏览器 ?tab= 深链，仅在 Web DOM 环境读取 location.search
+  tabParam: unknown,
+  layout?: PluginHostProps["layout"],
+  searchOverride?: string,
+): TabId {
+  if (tabParam !== undefined) {
+    return normalizeTabId(tabParam); // 宿主显式透传 params.tab 时优先使用
+  }
+  const webGlobals = searchOverride === undefined ? getWebDomGlobals(layout) : null;
+  const rawSearch =
+    searchOverride !== undefined
+      ? searchOverride
+      : typeof webGlobals?.location?.search === "string"
+        ? webGlobals.location.search
+        : null;
+  if (rawSearch === null) {
+    return "providers"; // 非 Web 环境或测试无 DOM 时安全回退默认 Tab
+  }
+  const queryTab = new URLSearchParams(rawSearch).get("tab");
+  return queryTab !== null ? normalizeTabId(queryTab) : "providers";
+}
+
 export function resolveThemeToneColor(theme: PluginTheme, tone: SemanticTone): string { // 将语义色调严格映射为宿主 theme.colors.*（零硬编码 hex）
   switch (tone) {
     case "success":

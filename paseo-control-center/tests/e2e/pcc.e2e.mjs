@@ -2335,10 +2335,71 @@ async function main() {
     await page.getByTestId("pcc-oauth-cancel-btn").click();
     await page.getByTestId("pcc-oauth-cancel-btn").waitFor({ state: "hidden", timeout: 8_000 });
 
+    // TC-PCCUX-pcc-009：遍历 5 个 params.tab 深链直达对应 Tab 并验证面板独占可见与按钮激活态
+    const baseScreenUrl = page.url();
+    const deepLinksVerified = {};
+    const panelTestIdByTab = {
+      providers: "pcc-tab-panel-providers",
+      takeover: "pcc-takeover-tab",
+      mcp: "pcc-tab-panel-mcp",
+      skills: "pcc-tab-panel-skills",
+      hooks: "pcc-tab-panel-hooks",
+    };
+    const deepLinkOrder = ["takeover", "mcp", "skills", "hooks", "providers"];
+    for (const tabId of deepLinkOrder) {
+      const deepLinkUrl = new URL(baseScreenUrl);
+      deepLinkUrl.searchParams.set("tab", tabId);
+      await page.goto(deepLinkUrl.toString(), { waitUntil: "domcontentloaded", timeout: 25_000 });
+      await page.locator('[data-testid="pcc-control-center-screen"]').waitFor({ state: "visible", timeout: 15_000 });
+      const tabPanel = page.locator(`[data-testid="${panelTestIdByTab[tabId]}"]`);
+      await tabPanel.waitFor({ state: "visible", timeout: 10_000 });
+      for (const otherId of tabOrder) {
+        if (otherId === tabId) continue;
+        const otherCount = await page.locator(`[data-testid="${panelTestIdByTab[otherId]}"]`).count();
+        if (otherCount !== 0) {
+          throw new Error(`深链 ?tab=${tabId} 后非目标面板 ${panelTestIdByTab[otherId]} 仍挂载: count=${otherCount}`);
+        }
+      }
+      const tabBtn = page.locator(`[data-testid="pcc-tab-${tabId}"]`);
+      await tabBtn.waitFor({ state: "visible", timeout: 10_000 });
+      const tabActiveCheck = await page.evaluate(
+        ({ activeId, allIds }) => {
+          const activeEl = document.querySelector(`[data-testid="pcc-tab-${activeId}"]`);
+          if (!activeEl) return { ok: false, reason: "missing_active_btn" };
+          const ariaSelected = activeEl.getAttribute("aria-selected");
+          const activeBorder = getComputedStyle(activeEl).borderColor;
+          const otherBorders = allIds
+            .filter((id) => id !== activeId)
+            .map((id) => {
+              const el = document.querySelector(`[data-testid="pcc-tab-${id}"]`);
+              return el ? getComputedStyle(el).borderColor : null;
+            });
+          const distinctBorder = otherBorders.length > 0 && otherBorders.every((b) => b !== null && b !== activeBorder);
+          return {
+            ok: ariaSelected === "true" || distinctBorder,
+            ariaSelected,
+            activeBorder,
+            otherBorders,
+          };
+        },
+        { activeId: tabId, allIds: tabOrder },
+      );
+      if (!tabActiveCheck.ok) {
+        throw new Error(`深链 ?tab=${tabId} 后对应 Tab 按钮未呈现激活态: ${JSON.stringify(tabActiveCheck)}`);
+      }
+      deepLinksVerified[tabId] = true;
+    }
+    // 恢复初始控制中心 URL 与默认 Providers Tab，避免污染后续步骤状态
+    await page.goto(baseScreenUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
+    await page.locator('[data-testid="pcc-control-center-screen"]').waitFor({ state: "visible", timeout: 15_000 });
+    await page.getByTestId("pcc-tab-providers").click();
+    await page.getByTestId("pcc-tab-panel-providers").waitFor({ state: "visible", timeout: 10_000 });
+
     report.steps.shellAndTabs = {
       status: "PASS",
       sidebarEntryCount,
       tabsVisited: tabOrder,
+      deepLinksVerified,
       refreshRpcVerified,
       refreshOpIdRaceGuard: true,
       routingGroupAndDeleteConfirm: true,
@@ -2398,14 +2459,15 @@ async function main() {
     };
 
     // ==================== 闭环 3：Codex 接管预览（3视图/TOML） -> 取消 -> 外部漂移 PREVIEW_STALE 重预览 -> 确认接管 -> 一键还原 ====================
+    const vis = (tid) => page.locator(`[data-testid="${tid}"]:visible`).first(); // 复用可见节点定位，兼容宿主路由栈保留历史隐藏屏幕
     await closeSettingsToMain(page); // 退出 Settings 返回主工作区
     await page.locator('[data-testid="pcc-sidebar-entry"]').first().click();
-    await page.locator('[data-testid="pcc-control-center-screen"]').waitFor({ state: "visible", timeout: 15_000 });
-    await page.locator('[data-testid="pcc-tab-takeover"]').click(); // 方案 A：工具接管独立成 Tab
-    await page.locator('[data-testid="pcc-target-row-codex"]').waitFor({ state: "visible", timeout: 15_000 });
+    await vis("pcc-control-center-screen").waitFor({ state: "visible", timeout: 15_000 });
+    await vis("pcc-tab-takeover").click(); // 方案 A：工具接管独立成 Tab
+    await vis("pcc-target-row-codex").waitFor({ state: "visible", timeout: 15_000 });
 
     // 3a. 首次预览接管并验证 3 视图 Diff + TOML 注释保留后取消（断言磁盘 0 写入）
-    await page.locator('[data-testid="pcc-preview-btn-codex"]').click();
+    await vis("pcc-preview-btn-codex").click();
     await page.locator('[data-testid="pcc-takeover-preview-modal"]').waitFor({ state: "visible", timeout: 15_000 });
     const confirmBtn = page.locator('[data-testid="pcc-confirm-btn"]');
     await page.waitForFunction(
@@ -2438,7 +2500,7 @@ async function main() {
     }
 
     // 3b. 重新获取预览 -> 外部追加注释制造文件漂移 -> 点确认触发 PREVIEW_STALE -> 点重新预览 -> 确认接管
-    await page.locator('[data-testid="pcc-preview-btn-codex"]').click();
+    await vis("pcc-preview-btn-codex").click();
     await page.locator('[data-testid="pcc-takeover-preview-modal"]').waitFor({ state: "visible", timeout: 15_000 });
     await page.waitForFunction(
       () => {
@@ -2469,7 +2531,7 @@ async function main() {
     await page.locator('[data-testid="pcc-takeover-preview-modal"]').waitFor({ state: "hidden", timeout: 20_000 });
 
     // 等待磁盘 config.toml 真实变更且一键还原按钮出现
-    await page.locator('[data-testid="pcc-restore-btn-codex"]').waitFor({ state: "visible", timeout: 15_000 });
+    await vis("pcc-restore-btn-codex").waitFor({ state: "visible", timeout: 15_000 });
     const codexAfterTakeoverText = fs.readFileSync(seeded.codexConfigPath, "utf8");
     const shaAfterTakeover = sha256Hex(Buffer.from(codexAfterTakeoverText, "utf8"));
     if (shaAfterTakeover === seeded.codexInitialSha256) {
@@ -2502,8 +2564,8 @@ async function main() {
     await saveShot(page, "05-takeover-committed.png", report.screenshots);
 
     // 3c. 一键还原并断言字节级 SHA-256 100% 还原至漂移后快照前像
-    await page.locator('[data-testid="pcc-restore-btn-codex"]').click();
-    await page.locator('[data-testid="pcc-restore-result"]').waitFor({ state: "visible", timeout: 15_000 });
+    await vis("pcc-restore-btn-codex").click();
+    await vis("pcc-restore-result").waitFor({ state: "visible", timeout: 15_000 });
     const shaAfterRestore = sha256Hex(fs.readFileSync(seeded.codexConfigPath));
     if (shaAfterRestore !== shaAfterDrift) {
       throw new Error(`一键还原后 Codex config.toml 字节级不一致: expected=${shaAfterDrift}, actual=${shaAfterRestore}`);
@@ -2557,9 +2619,9 @@ async function main() {
       throw new Error("M2 处于注入故障态时调用居然未报错");
     }
 
-    await page.locator('[data-testid="pcc-tab-mcp"]').click();
-    await page.locator('[data-testid="pcc-mcp-server-row-M2"]').waitFor({ state: "visible", timeout: 15_000 });
-    const m2StatusEl = page.locator('[data-testid="pcc-mcp-status-M2"]');
+    await vis("pcc-tab-mcp").click();
+    await vis("pcc-mcp-server-row-M2").waitFor({ state: "visible", timeout: 15_000 });
+    const m2StatusEl = vis("pcc-mcp-status-M2");
     await page.waitForFunction(
       () => {
         const text = (document.querySelector('[data-testid="pcc-mcp-status-M2"]')?.textContent || "").trim().toLowerCase();
@@ -2588,7 +2650,7 @@ async function main() {
     observedM2RestartRpcFrames.length = 0; // 清零观测数组
     observeRestartWindow = true; // 开启 WS/RPC 精准观测窗口
 
-    const m2RestartBtn = page.locator('[data-testid="pcc-mcp-restart-btn-M2"]');
+    const m2RestartBtn = vis("pcc-mcp-restart-btn-M2");
     await m2RestartBtn.waitFor({ state: "visible", timeout: 10_000 });
     await m2RestartBtn.click(); // 真实浏览器点击 M2 行内重启按钮
 
@@ -2643,8 +2705,8 @@ async function main() {
     observedM1UpsertRpcFrames.length = 0; // 清零误调用 upsert 观测计数
     observeM1ToggleWindow = true; // 开启 M1 UI 停启观测窗口
 
-    const m1ToggleBtn = page.locator('[data-testid="pcc-mcp-toggle-btn-M1"]'); // 定位 M1 全局启停按钮（McpTab.tsx:835）
-    const m1StatusEl = page.locator('[data-testid="pcc-mcp-status-M1"]'); // 定位 M1 运行态徽标
+    const m1ToggleBtn = vis("pcc-mcp-toggle-btn-M1"); // 定位 M1 全局启停按钮（McpTab.tsx:835）
+    const m1StatusEl = vis("pcc-mcp-status-M1"); // 定位 M1 运行态徽标
     await m1ToggleBtn.waitFor({ state: "visible", timeout: 10_000 });
     await m1ToggleBtn.click(); // 真实点击 UI 停用按钮
 
@@ -2750,23 +2812,23 @@ async function main() {
 
     // ==================== 闭环 4b：TC-PCCUX-pcc-012 MCP 策略折叠与工具矩阵持久化 + 删除确认 + SkillsTab + HooksTab + 双视口几何 ====================
     // 4b-1. McpTab 策略默认折叠 -> 展开 -> 勾选禁用 danger_tool + 手输补充 -> 保存并刷新回读
-    await page.getByTestId("pcc-mcp-endpoint-codex").click();
-    const m1PolicyBody = page.getByTestId("pcc-mcp-policy-body-codex-M1");
+    await vis("pcc-mcp-endpoint-codex").click();
+    const m1PolicyBody = vis("pcc-mcp-policy-body-codex-M1");
     if (await m1PolicyBody.isVisible().catch(() => false)) {
       throw new Error("McpTab 策略行默认应折叠");
     }
-    await page.getByTestId("pcc-mcp-policy-expand-codex-M1").click();
+    await vis("pcc-mcp-policy-expand-codex-M1").click();
     await m1PolicyBody.waitFor({ state: "visible", timeout: 8_000 });
-    await page.getByTestId("pcc-mcp-tool-matrix-codex-M1").waitFor({ state: "visible", timeout: 8_000 });
-    await page.getByTestId("pcc-mcp-tool-chip-codex-M1-danger_tool").click();
-    await page.getByTestId("pcc-mcp-disabled-tools-input-codex-M1").fill("manual_blocked_op");
-    await page.getByTestId("pcc-mcp-policy-save-codex-M1").click();
+    await vis("pcc-mcp-tool-matrix-codex-M1").waitFor({ state: "visible", timeout: 8_000 });
+    await vis("pcc-mcp-tool-chip-codex-M1-danger_tool").click();
+    await vis("pcc-mcp-disabled-tools-input-codex-M1").fill("manual_blocked_op");
+    await vis("pcc-mcp-policy-save-codex-M1").click();
     await page.waitForTimeout(500);
 
     // 删除 MCP 上游二次确认（取消零写零事件 -> 确认删除 M2）
     const sentBeforeMcpCancel = wsSentFrames.length;
     const recvBeforeMcpCancel = wsReceivedFrames.length;
-    await page.getByTestId("pcc-mcp-delete-btn-M2").click();
+    await vis("pcc-mcp-delete-btn-M2").click();
     await page.getByTestId("pcc-confirm-delete-mcp-modal").waitFor({ state: "visible", timeout: 8_000 });
     await page.getByTestId("pcc-confirm-delete-mcp-cancel").click();
     await page.getByTestId("pcc-confirm-delete-mcp-modal").waitFor({ state: "hidden", timeout: 8_000 });
@@ -2776,15 +2838,14 @@ async function main() {
     if (mcpCancelWrites.length !== 0 || mcpCancelEvents.length !== 0) {
       throw new Error(`取消删除 MCP 时不应触发写 RPC 或事件: writes=${mcpCancelWrites.length}, events=${mcpCancelEvents.length}`);
     }
-    await page.getByTestId("pcc-mcp-delete-btn-M2").click();
+    await vis("pcc-mcp-delete-btn-M2").click();
     await page.getByTestId("pcc-confirm-delete-mcp-ok").click();
-    await page.getByTestId("pcc-mcp-server-row-M2").waitFor({ state: "hidden", timeout: 8_000 });
+    await vis("pcc-mcp-server-row-M2").waitFor({ state: "hidden", timeout: 8_000 });
 
     // 刷新页面核对 McpTab 禁用工具持久化回读
     await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
     await page.locator('[data-testid="pcc-sidebar-entry"]').first().waitFor({ state: "visible", timeout: 20_000 });
     await page.locator('[data-testid="pcc-sidebar-entry"]').first().click();
-    const vis = (tid) => page.locator(`[data-testid="${tid}"]:visible`).first();
     await vis("pcc-control-center-screen").waitFor({ state: "visible", timeout: 15_000 });
     await vis("pcc-tab-mcp").click();
     await vis("pcc-mcp-endpoint-codex").click();
@@ -2819,9 +2880,7 @@ async function main() {
     await vis("pcc-tab-hooks").click();
     await vis("pcc-tab-panel-hooks").waitFor({ state: "visible", timeout: 10_000 });
     const herdrGroups = page.locator('[data-testid^="pcc-hook-lock-badge-"]:visible');
-    if ((await herdrGroups.count()) === 0) {
-      throw new Error("HooksTab 未展示受保护 herdr 只读锁定徽标");
-    }
+    await herdrGroups.first().waitFor({ state: "visible", timeout: 10_000 });
     const userEditBtn = page.locator('[data-testid^="pcc-hook-edit-btn-"]:not([disabled]):not([aria-disabled="true"]):visible').first();
     await userEditBtn.waitFor({ state: "visible", timeout: 8_000 });
     const userGroupId = (await userEditBtn.getAttribute("data-testid"))?.replace("pcc-hook-edit-btn-", "");

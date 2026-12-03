@@ -10,6 +10,7 @@ import {
   getTargetStatusMeta,
   isCompactViewport,
   normalizeTabId,
+  resolveControlCenterTab,
 } from "../../client/shell/tokens"; // 引入共享设计 Token、视口判断、深链归一化与中文状态映射
 import {
   analyzeDiffPreviewFiles,
@@ -40,6 +41,15 @@ test("T03/1 · tokens.ts 统一圆角、视口断点与 5-Tab 深链归一化", 
   assert.equal(normalizeTabId(""), "providers");
   assert.equal(normalizeTabId(undefined), "providers");
   assert.equal(normalizeTabId(null), "providers");
+
+  // 校验 params.tab 与 Web ?tab= 深链优先级及非 Web 回退
+  assert.equal(resolveControlCenterTab("hooks", { compact: false, platform: "web" }, "?tab=takeover"), "hooks");
+  assert.equal(resolveControlCenterTab(undefined, { compact: false, platform: "web" }, "?tab=takeover"), "takeover");
+  assert.equal(resolveControlCenterTab(undefined, { compact: false, platform: "web" }, "?tab=mcp"), "mcp");
+  assert.equal(resolveControlCenterTab(undefined, { compact: false, platform: "web" }, "?tab=skills"), "skills");
+  assert.equal(resolveControlCenterTab(undefined, { compact: false, platform: "web" }, "?tab=hooks"), "hooks");
+  assert.equal(resolveControlCenterTab(undefined, { compact: false, platform: "web" }, "?tab=invalid"), "providers");
+  assert.equal(resolveControlCenterTab(undefined, { compact: false, platform: "ios" }), "providers");
 
   // 校验响应式视口断点判断
   assert.equal(isCompactViewport({ compact: true, platform: "web" }, 1280), true);

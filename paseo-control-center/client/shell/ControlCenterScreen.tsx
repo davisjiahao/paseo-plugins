@@ -38,7 +38,7 @@ import {
   takeoverModalReducer,
 } from "./takeover-preview-state"; // 引入接管预览纯状态机与防并发守卫
 import { TakeoverModal } from "./TakeoverModal"; // 引入升级版接管预览与确认弹窗
-import { isCompactViewport, normalizeTabId } from "./tokens"; // 引入视口断点与深链归一化工具
+import { getWebDomGlobals, isCompactViewport, normalizeTabId, resolveControlCenterTab } from "./tokens"; // 引入视口断点、深链归一化与 Web 查询参数兜底解析工具
 
 // 改动原因：按方案 A 重构 ControlCenterScreen 为精简顶栏 + 5-Tab 导航 + 统一刷新分发 + 诊断抽屉 + 独立 TakeoverTab；业务背景：消除各 Tab 底部常驻 6 卡矩阵与折叠诊断栏负担并防止刷新/预览慢回包竞态（03 §6.2 / T03）；影响范围：client/shell/
 
@@ -92,8 +92,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   const restoreTarget = useRpc(cliRestoreRpc); // 执行一键还原 RPC
   const fetchSnapshots = useRpc(cliSnapshotsRpc); // 拉取历史快照列表 RPC
 
-  const initialTab = normalizeTabId(params?.tab); // 统一深链归一化，兼容旧 4-Tab 与新增 takeover
-  const [activeTab, setActiveTab] = useState<TabId>(initialTab); // 当前选中一级 Tab
+  const [activeTab, setActiveTab] = useState<TabId>(() => resolveControlCenterTab(params?.tab, layout)); // 初始化优先读取 params.tab，Web 环境回退 ?tab= 深链
   const activeTabRef = useRef<TabId>(activeTab); // 实时持有当前激活 Tab 供异步/事件回调读取
   activeTabRef.current = activeTab;
 
@@ -102,6 +101,17 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       setActiveTab(normalizeTabId(params.tab));
     }
   }, [params?.tab]);
+
+  useEffect(() => { // Web 浏览器历史前进/后退时同步读取 ?tab= 查询参数
+    if (params?.tab !== undefined) return;
+    const webGlobals = getWebDomGlobals(layout);
+    if (!webGlobals?.addEventListener || !webGlobals.removeEventListener) return;
+    const handlePopState = () => {
+      setActiveTab(resolveControlCenterTab(undefined, layout));
+    };
+    webGlobals.addEventListener("popstate", handlePopState);
+    return () => webGlobals.removeEventListener?.("popstate", handlePopState);
+  }, [params?.tab, layout?.platform]);
 
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusView>(INITIAL_RUNTIME_STATUS); // 最新运行态快照
   const [targets, setTargets] = useState<TargetInspection[]>([]); // 6 目标探测列表
