@@ -3840,3 +3840,168 @@ test("需求 C: context-handoff 链路溯源 L1（单跳/多跳/多分支择优/
   assert.ok(pGroupHopZero && pGroupHopZero.kind === "project-group");
   assert.equal(pGroupHopZero.entries[0]!.childWorkspaces?.length, 1);
 });
+
+test("P1-1 回归: 同 Host 祖孙 P -> W1(空) -> W2 中 W2 会话指向 P.root 时保留 P.root 下的 D3 行", () => {
+  const wsP = makeWorkspace({
+    id: "ws-p1-1-p",
+    projectId: "proj-p1-1-p",
+    projectRootPath: "/repos/p11-p",
+    directory: "/repos/p11-p",
+    title: "Grandparent P",
+  });
+  const wsW1 = makeWorkspace({
+    id: "ws-p1-1-w1",
+    projectId: "proj-p1-1-w1",
+    projectRootPath: "/repos/p11-w1",
+    directory: "/repos/p11-w1",
+    kind: "worktree",
+    title: "Empty Bridge W1",
+    parentWorkspace: { id: wsP.id },
+  });
+  const wsW2 = makeWorkspace({
+    id: "ws-p1-1-w2",
+    projectId: "proj-p1-1-w2",
+    projectRootPath: "/repos/p11-w2",
+    directory: "/repos/p11-w2",
+    kind: "worktree",
+    title: "Grandchild W2",
+    parentWorkspace: { id: wsW1.id },
+  });
+  const agPRoot = makeAgent({
+    id: "ag-p1-1-root",
+    workspaceId: wsP.id,
+    title: "P Root",
+    cwd: wsP.directory,
+  });
+  const agW2Child = makeAgent({
+    id: "ag-p1-1-child",
+    workspaceId: wsW2.id,
+    title: "W2 Child",
+    cwd: wsW2.directory,
+    parentAgentId: agPRoot.id,
+  });
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsP, wsW1, wsW2],
+    multiRepoMap: new Map(),
+    agents: [agPRoot, agW2Child],
+  });
+  const pGroup = model.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-p1-1-p");
+  assert.ok(pGroup && pGroup.kind === "project-group");
+  const pRootNode = pGroup.entries[0]!.agentForest[0]!;
+  assert.equal(pRootNode.crossWorkspaceChildren?.length, 1);
+  assert.equal(pRootNode.crossWorkspaceChildren![0]!.node.agent.id, agW2Child.id);
+});
+
+test("P1-2 回归: 旧父在第三工作区 R 仍可见时，绝不提前 L1 改挂到 P/successor 或误判 D1", () => {
+  const wsR = makeWorkspace({
+    id: "ws-p1-2-r",
+    projectId: "proj-p1-2-r",
+    projectRootPath: "/repos/p12-r",
+    directory: "/repos/p12-r",
+    title: "Third Workspace R",
+  });
+  const wsP = makeWorkspace({
+    id: "ws-p1-2-p",
+    projectId: "proj-p1-2-p",
+    projectRootPath: "/repos/p12-p",
+    directory: "/repos/p12-p",
+    title: "Container P",
+  });
+  const wsW = makeWorkspace({
+    id: "ws-p1-2-w",
+    projectId: "proj-p1-2-w",
+    projectRootPath: "/repos/p12-w",
+    directory: "/repos/p12-w",
+    kind: "worktree",
+    title: "Derived W",
+    parentWorkspace: { id: wsP.id },
+  });
+  const agOld = makeAgent({ id: "ag-p1-2-old", workspaceId: wsR.id, title: "Old Live" });
+  const agSuccessor = makeAgent({
+    id: "ag-p1-2-succ",
+    workspaceId: wsP.id,
+    title: "P Successor",
+    labels: { "context-handoff.from-agent": agOld.id },
+  });
+  const agChild1 = makeAgent({
+    id: "ag-p1-2-c1",
+    workspaceId: wsP.id,
+    title: "Child1 In P",
+    parentAgentId: agOld.id,
+  });
+  const agChild2 = makeAgent({
+    id: "ag-p1-2-c2",
+    workspaceId: wsW.id,
+    title: "Child2 In W",
+    parentAgentId: agOld.id,
+  });
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsR, wsP, wsW],
+    multiRepoMap: new Map(),
+    agents: [agOld, agSuccessor, agChild1, agChild2],
+  });
+  const rGroup = model.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-p1-2-r");
+  const pGroup = model.unifiedItems.find((it) => it.kind === "project-group" && it.projectId === "proj-p1-2-p");
+  assert.ok(rGroup && rGroup.kind === "project-group");
+  assert.ok(pGroup && pGroup.kind === "project-group");
+
+  const oldNode = rGroup.entries[0]!.agentForest[0]!;
+  assert.deepEqual(
+    (oldNode.crossWorkspaceChildren ?? []).map((c) => c.node.agent.id).sort(),
+    [agChild1.id, agChild2.id],
+  );
+
+  const pEntry = pGroup.entries[0]!;
+  const succNode = pEntry.agentForest.find((n) => n.agent.id === agSuccessor.id);
+  assert.ok(succNode);
+  assert.equal(succNode.children.length, 0);
+  assert.equal(succNode.derivedWorkspaces?.length ?? 0, 0);
+  assert.deepEqual(
+    (pEntry.childWorkspaces ?? []).map((cw) => cw.workspace.id),
+    [wsW.id],
+  );
+});
+
+test("P1-3 回归: 多仓工作区 P 的 api 桶内 L2 孤儿归附同步反映在 repoSessionGroups[api].agentForest 与 allParentKeys", () => {
+  const wsMulti = makeWorkspace({
+    id: "ws-p1-3-multi",
+    projectId: "proj-p1-3-multi",
+    projectRootPath: "/multi/p13",
+    directory: "/multi/p13",
+    title: "Multi P1-3",
+  });
+  const meta = makeMeta("p13");
+  const agNewRoot = makeAgent({
+    id: "ag-p1-3-new-root",
+    workspaceId: wsMulti.id,
+    title: "API New Root",
+    cwd: "/multi/p13/api",
+    labels: { "context-handoff.from-agent": "ag-p1-3-hop2-archived" },
+  });
+  const agChild = makeAgent({
+    id: "ag-p1-3-child",
+    workspaceId: wsMulti.id,
+    title: "API Child",
+    cwd: "/multi/p13/api",
+    parentAgentId: "ag-p1-3-hop1-archived",
+  });
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsMulti],
+    multiRepoMap: new Map([[toHostScopedKey("host-1", wsMulti.id), meta]]),
+    agents: [agNewRoot, agChild],
+  });
+  const multiItem = model.unifiedItems.find((it) => it.kind === "multi-repo");
+  assert.ok(multiItem && multiItem.kind === "multi-repo");
+  const apiGroup = multiItem.entry.repoSessionGroups.find((g) => g.repo.alias === "api");
+  assert.ok(apiGroup);
+  assert.equal(apiGroup.agentForest.length, 1);
+  assert.equal(apiGroup.agentForest[0]!.agent.id, agNewRoot.id);
+  assert.deepEqual(
+    apiGroup.agentForest[0]!.children.map((c) => c.agent.id),
+    [agChild.id],
+  );
+  assert.equal(model.allParentKeys.includes(toHostScopedKey("host-1", agNewRoot.id)), true);
+});

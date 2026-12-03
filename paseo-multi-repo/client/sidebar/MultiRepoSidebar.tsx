@@ -4620,6 +4620,15 @@ export function MultiRepoSidebar({
           wsRunning.add(entry.scopedKey);
         }
       }
+      // 顶层单仓单根工作区与 D1 单根行将 D2 childWorkspaces 收纳进唯一根会话折叠层，需同步登记运行中根会话键
+      if (
+        !isNestedChild &&
+        !entry.isMultiRepo &&
+        entry.agentForest.length === 1 &&
+        childWsList.some(hasWorkspaceEntryRunningDescendant)
+      ) {
+        agentRunning.add(entry.agentForest[0]!.key);
+      }
       if (entry.isMultiRepo) {
         walkForest(entry.unassignedAgentForest);
         for (const group of entry.repoSessionGroups) {

@@ -1556,4 +1556,120 @@ test("MOB001-T03: 方案 A 移动端行尾常显、单仓/会话 ActionMenu 与 
     assert.ok(findButtonByLabel(runningNodes, "打开工作区 派生子工作区二"), "应渲染第二个子工作区");
     runningMounted.unmount();
   });
+
+  await t.test("6. P1-4 回归: 单根 P 仅由运行中 D2 自动展开时，点击工具栏「折叠全部子会话」隐藏 D2 并切换按钮态", async () => {
+    const uiStoreMod = (await import("../client/store/ui-store")) as {
+      resetUiStoreForTest: () => void;
+      subscribeUiStore: (listener: () => void) => () => void;
+    };
+    uiStoreMod.resetUiStoreForTest();
+
+    const wsP = {
+      id: "ws-p1-4-p",
+      hostId: "host-1",
+      projectId: "proj-p1-4",
+      project: { key: "host-1:proj-p1-4" },
+      projectDisplayName: "P14Proj",
+      projectRootPath: "/repos/p14",
+      directory: "/repos/p14",
+      kind: "checkout",
+      name: "ws-p1-4-p",
+      title: "单根主区P",
+      branch: "main",
+      indicator: "done",
+      diffStat: null,
+      parentWorkspace: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      ref: { kind: "workspace", key: "host-1:ws-p1-4-p", hostId: "host-1", id: "ws-p1-4-p" },
+    };
+    const wsD2 = {
+      id: "ws-p1-4-d2",
+      hostId: "host-1",
+      projectId: "proj-p1-4-d2",
+      project: { key: "host-1:proj-p1-4-d2" },
+      projectDisplayName: "P14D2Proj",
+      projectRootPath: "/repos/p14-d2",
+      directory: "/repos/p14-d2",
+      kind: "worktree",
+      name: "ws-p1-4-d2",
+      title: "派生运行D2",
+      branch: "feat/d2",
+      indicator: "running",
+      diffStat: null,
+      parentWorkspace: { id: wsP.id, key: "host-1:ws-p1-4-p" },
+      createdAt: "2026-12-03T10:01:00.000Z",
+      ref: { kind: "workspace", key: "host-1:ws-p1-4-d2", hostId: "host-1", id: "ws-p1-4-d2" },
+    };
+    const agPRoot = {
+      ...makeAgent("ag-p1-4-root", "主根会话"),
+      workspaceId: wsP.id,
+      cwd: wsP.directory,
+      status: "idle",
+    };
+    const agD2Running = {
+      ...makeAgent("ag-p1-4-d2-run", "运行中子区会话"),
+      workspaceId: wsD2.id,
+      cwd: wsD2.directory,
+      status: "running",
+    };
+
+    (globalThis as Record<string, unknown>).__MOB001_T03_PASEO__ = {
+      agents: { ref: () => ({ archive: async () => {} }) },
+      workspaces: { ref: () => ({ agents: { create: async () => ({ id: "new-ag" }) } }) },
+    };
+    (globalThis as Record<string, unknown>).__MOB001_T03_DATA__ = {
+      workspaceGroups: [wsP, wsD2].map((w) => ({
+        key: JSON.stringify({
+          id: w.id,
+          hostId: w.hostId,
+          projectId: w.projectId,
+          projectKey: w.project.key,
+          projectDisplayName: w.projectDisplayName,
+          projectRootPath: w.projectRootPath,
+          directory: w.directory,
+          kind: w.kind,
+          name: w.name,
+          title: w.title,
+          branch: w.branch,
+          indicator: w.indicator,
+          diffStat: w.diffStat,
+          parentWorkspace: w.parentWorkspace,
+          createdAt: w.createdAt,
+        }),
+        items: [w.ref],
+      })),
+      agentGroups: [agPRoot, agD2Running].map((a) => ({
+        key: JSON.stringify(a),
+        items: [a.ref],
+      })),
+      multiRepoList: [],
+      projects: [],
+    };
+
+    const sidebarProps = {
+      theme: { colors: { surface0: "#111", foreground: "#eee", foregroundMuted: "#888", border: "#333", surface1: "#222", surface2: "#2a2a2a", accent: "#7aa2f7", accentForeground: "#111" } },
+      layout: { platform: "web", compact: false },
+      active: { workspace: null, agent: null },
+      navigation: { openProject: () => {}, openWorkspace: () => {}, openAgent: () => {}, openTerminal: () => {} },
+      dismiss: () => {},
+      onOpenCreateScreen: () => {},
+    };
+    const mounted = mountWithHarness(MultiRepoSidebar, sidebarProps);
+    const unsub = uiStoreMod.subscribeUiStore(() => mounted.rerender(sidebarProps));
+
+    try {
+      assert.ok(findButtonByLabel(mounted.getNodes(), "打开工作区 派生运行D2"), "初始仅由运行中 D2 自动展开时，D2 子工作区应可见");
+      const collapseAllBtn = findButtonByLabel(mounted.getNodes(), "折叠全部子会话");
+      assert.ok(collapseAllBtn, "工具栏应展示「折叠全部子会话」按钮");
+      (collapseAllBtn.props.onPress as () => void)();
+
+      const afterNodes = mounted.getNodes();
+      assert.equal(findButtonByLabel(afterNodes, "打开工作区 派生运行D2"), undefined, "点击「折叠全部子会话」后，运行中 D2 子工作区必须隐藏");
+      assert.ok(findButtonByLabel(afterNodes, "展开全部子会话"), "折叠后工具栏按钮必须切换为「展开全部子会话」");
+    } finally {
+      unsub();
+      mounted.unmount();
+      uiStoreMod.resetUiStoreForTest();
+    }
+  });
 });
