@@ -1,4 +1,6 @@
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { ProviderSwitchLedgerCard } from "./client/early-constraints";
+import { registerL2ClientContributions } from "./client/early-constraints-controller";
 import { SettingsScreen } from "./client/settings-screen";
 import {
   HANDOFF_OPEN_SCREEN_ID,
@@ -57,6 +59,13 @@ export default function contribute(client: PluginClientContext) {
         openSettings("context-handoff");
       },
     }),
+  );
+
+  cleanups.push(
+    registerL2ClientContributions(
+      client as unknown as Parameters<typeof registerL2ClientContributions>[0],
+      ProviderSwitchLedgerCard,
+    ),
   );
 
   return () => {

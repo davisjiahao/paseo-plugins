@@ -76,7 +76,7 @@ function truncate(text: string, maxChars: number): string {
  * 按 UTF-8 字节预算安全截断文本（按 Unicode 码点累加，避免劈开多字节字符或代理对导致乱码）。
  * 业务背景：中文与 Emoji 占 3-4 字节，需保证归档快照严格 <=4096 字节且无乱码；影响范围：transcriptMarkdown 各节与总长兜底。
  */
-function truncateUtf8Bytes(text: string, maxBytes: number, suffix = "\n…(truncated)"): string {
+export function truncateUtf8Bytes(text: string, maxBytes: number, suffix = "\n…(truncated)"): string {
   // 规范化首尾空白并校验空预算边界，防止负预算或空串处理异常；影响范围：truncateUtf8Bytes 调用方
   const normalized = text.trim();
   // 若预算小于等于 0 直接返回空串，避免拼出非法截断后缀；影响范围：紧预算下各节渲染

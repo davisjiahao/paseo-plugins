@@ -93,18 +93,18 @@ export function resolvePluginDataDir(customBaseDir?: string): string {
   return path.join(paseoHome, "plugin-data", "context-handoff");
 }
 
-function sanitizeFilenameSegment(raw: string): string {
+export function sanitizeFilenameSegment(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "");
   return cleaned || "agent";
 }
 
-async function ensurePrivateDir(dirPath: string): Promise<void> {
+export async function ensurePrivateDir(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true, mode: 0o700 });
   // mkdir 受 umask 影响，显式 chmod 确保目录权限收紧为 0700。
   await chmod(dirPath, 0o700).catch(() => undefined);
 }
 
-async function writePrivateFile(filePath: string, content: string): Promise<void> {
+export async function writePrivateFile(filePath: string, content: string): Promise<void> {
   await writeFile(filePath, content, { encoding: "utf8", mode: 0o600 });
   await chmod(filePath, 0o600).catch(() => undefined);
 }

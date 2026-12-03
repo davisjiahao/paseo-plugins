@@ -23,8 +23,20 @@ import {
   type PaseoServerLike,
 } from "./server/handoff-engine";
 import { HandoffStateStore } from "./server/state";
+import {
+  cleanupConstraintLedger,
+  ConstraintLedgerStore,
+  getConstraintLedgerSnapshot,
+  searchConstraintLedgerAttachments,
+  updateConstraintLedgerFromTimeline,
+} from "./server/constraint-ledger";
 // 引入双向阈值同步 RPC 契约，向客户端设置页暴露快照查询与按组保存接口；业务背景：DEC-01 双向同步通信契约；影响范围：index.server.ts。
-import { getThresholdSnapshotRpc, saveThresholdGroupRpc } from "./shared/rpc";
+import {
+  getConstraintLedgerRpc,
+  getThresholdSnapshotRpc,
+  saveThresholdGroupRpc,
+  searchConstraintAttachmentsRpc,
+} from "./shared/rpc";
 // 引入服务端环境变量阈值解析、快照构建、原子回写与 launchctl 同步工具；业务背景：确保插件重载、RPC 双向保存与 Hook 共用统一阈值源；影响范围：index.server.ts。
 import {
   buildThresholdSnapshot,
@@ -49,6 +61,7 @@ function extractSettings(state: PluginSettingsState<typeof contextHandoffSetting
 export interface ServerContributionOverrides {
   // 允许测试注入独立存储、调度器、时钟与日志，避免污染真实 $PASEO_HOME；影响范围：插件入口测试覆盖。
   store?: HandoffStateStore;
+  ledgerStore?: ConstraintLedgerStore;
   scheduler?: ArchiveScheduler;
   now?: () => Date;
   logger?: Pick<Console, "info" | "warn" | "error">;
@@ -82,6 +95,8 @@ export default function contribute(
   const settingsHandle = server.registerSettings(contextHandoffSettings);
   // 优先复用测试注入的 store/scheduler/logger，生产环境回退默认实例；影响范围：插件状态与定时器隔离。
   const store = overrides?.store ?? new HandoffStateStore();
+  const ledgerStore = overrides?.ledgerStore ?? new ConstraintLedgerStore();
+  const logger = overrides?.logger ?? console;
   // 维护当前插件实例的延迟归档与未决重投定时器调度器，透传自定义时钟与日志并在卸载时统一清理；影响范围：定时器生命周期。
   const scheduler =
     overrides?.scheduler ??
@@ -292,6 +307,14 @@ export default function contribute(
         };
       }),
     );
+
+    // 注册 L2 滚动约束账本只读快照与 + 号附件检索 RPC。
+    server.handle(getConstraintLedgerRpc, async (input) =>
+      getConstraintLedgerSnapshot(ledgerStore, input.agentId, logger),
+    );
+    server.handle(searchConstraintAttachmentsRpc, async (input) =>
+      searchConstraintLedgerAttachments(ledgerStore, input, logger),
+    );
   }
 
   // 扩展非 turn 生命周期钩子兜底，在无回合事件时（如打开会话、新建/关闭工作区或会话）尽早捕获 paseo 恢复待办；影响范围：重启恢复兜底时机。
@@ -316,8 +339,44 @@ export default function contribute(
         (overrides?.logger ?? console).warn("[context-handoff] 补装未决重投定时复核失败:", error);
       });
   });
-  const removeCreateAfterHook = server.addHook("agent.create.after", async (_payload, { paseo }) => {
-    await ensureRestored(paseo as unknown as PaseoServerLike);
+  const syncConstraintLedgerSafe = async (
+    hookLabel: string,
+    serverApi: PaseoServerLike,
+    agentId: string | undefined,
+    options?: { archivedAt?: string | null },
+  ) => {
+    if (!agentId) return;
+    try {
+      const agentRef = serverApi?.agents?.ref?.(agentId);
+      const resolvedArchivedAt =
+        options?.archivedAt ?? agentRef?.archivedAt ?? agentRef?.current?.()?.archivedAt ?? null;
+      if (ledgerStore.isArchived(agentId) || Boolean(resolvedArchivedAt)) {
+        ledgerStore.markArchived(agentId);
+        return;
+      }
+      const timeline = agentRef?.timeline;
+      if (timeline) {
+        await updateConstraintLedgerFromTimeline({
+          store: ledgerStore,
+          agentId,
+          timeline,
+          archivedAt: resolvedArchivedAt,
+          isArchived: () => Boolean(agentRef?.archivedAt || agentRef?.current?.()?.archivedAt),
+          ...(overrides?.now ? { now: overrides.now() } : {}),
+          logger,
+        });
+      }
+    } catch (error) {
+      logger.warn(`[context-handoff] ${hookLabel}（fail-open）:`, error);
+    }
+  };
+
+  const removeCreateAfterHook = server.addHook("agent.create.after", async (payload, { paseo }) => {
+    const serverApi = paseo as unknown as PaseoServerLike;
+    await ensureRestored(serverApi);
+    await syncConstraintLedgerSafe("agent.create.after 提取约束账本失败", serverApi, payload?.agent?.id, {
+      archivedAt: (payload?.agent as { archivedAt?: string | null } | undefined)?.archivedAt ?? null,
+    });
   });
   const removeCloseAfterHook = server.addHook("agent.close.after", async (_payload, { paseo }) => {
     await ensureRestored(paseo as unknown as PaseoServerLike);
@@ -337,13 +396,29 @@ export default function contribute(
   const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, { paseo }) => {
     const serverApi = paseo as unknown as PaseoServerLike;
     await ensureRestored(serverApi);
+    const agentId = payload?.agent?.id;
+    if (!agentId) return;
     await handleAgentTurnAfter(engineDeps, payload, serverApi);
+    await syncConstraintLedgerSafe("agent.turn.after 更新约束账本失败", serverApi, agentId, {
+      archivedAt: (payload?.agent as { archivedAt?: string | null } | undefined)?.archivedAt ?? null,
+    });
   });
 
-  // 监听手动或外部归档事件，立即清理对应的延迟归档定时器与持久化待办；影响范围：手动归档静默清理。
+  // 监听手动或外部归档事件，立即标记墓碑并清理对应的延迟归档定时器、持久化待办与约束账本；影响范围：手动归档静默清理。
   const removeArchiveAfterHook = server.addHook("agent.archive.after", async (payload, { paseo }) => {
-    await ensureRestored(paseo as unknown as PaseoServerLike);
-    await handleAgentArchiveAfter(engineDeps, payload.agent.id);
+    const agentId = payload?.agent?.id;
+    if (agentId) {
+      ledgerStore.markArchived(agentId);
+    }
+    try {
+      await ensureRestored(paseo as unknown as PaseoServerLike);
+      if (!agentId) return;
+      await handleAgentArchiveAfter(engineDeps, agentId);
+    } finally {
+      if (agentId) {
+        await cleanupConstraintLedger(ledgerStore, agentId, logger);
+      }
+    }
   });
 
   return () => {

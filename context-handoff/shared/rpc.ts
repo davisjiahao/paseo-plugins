@@ -1,7 +1,11 @@
-// 引入 Paseo 插件 RPC 契约定义工具（零 Node 依赖，供客户端设置页与服务端共享）；业务背景：支撑阈值快照读取与双向保存 RPC；影响范围：context-handoff/shared/rpc.ts。
-import { defineRpc } from "@getpaseo/plugin";
+// 引入 Paseo 插件 RPC 契约与附件源定义工具（零 Node 依赖，供客户端与服务端共享）；业务背景：支撑阈值同步与 L2 约束账本三入口挂载；影响范围：context-handoff/shared/rpc.ts。
+import { defineAttachmentSource, defineRpc, PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
 // 引入 Zod 运行时校验库定义输入输出契约；业务背景：确保 RPC 传输层结构类型严格受控；影响范围：RPC schema 定义。
 import { z } from "zod";
+import {
+  constraintLedgerSnapshotSchema,
+  EARLY_CONSTRAINTS_SOURCE_ID,
+} from "./constraint-ledger";
 
 // 定义阈值分组枚举（主 Agent / 子 Agent），供保存接口与前端按组独立提交；业务背景：AC-2/AC-3 按组隔离保存；影响范围：thresholdGroupSchema。
 export const thresholdGroupSchema = z.enum(["main", "sub"]);
@@ -84,4 +88,31 @@ export const saveThresholdGroupRpc = defineRpc({
   input: saveThresholdGroupInputSchema,
   // 判别联合出参 schema；业务背景：严格约束成功与失败返回结构；影响范围：出参校验。
   output: saveThresholdGroupOutputSchema,
+});
+
+/** 只读获取指定会话滚动约束账本摘要与字节占用（供 Timeline Card 与 Composer Pill 调用）。 */
+export const getConstraintLedgerRpc = defineRpc({
+  name: "get-constraint-ledger",
+  input: z.object({ agentId: z.string().min(1) }).strict(),
+  output: constraintLedgerSnapshotSchema,
+});
+
+/** 检索可作为 + 号附件挂载的约束账本单条条目（契合 Paseo 0.19 PluginAttachmentItemSchema）。 */
+export const searchConstraintAttachmentsRpc = defineRpc({
+  name: "search-constraint-attachments",
+  input: z.object({
+    query: z.string(),
+    agentId: z.string().min(1).optional(),
+  }),
+  output: PluginAttachmentSearchPayloadSchema,
+});
+
+/** 客户端 + 号菜单附件源契约：三入口共用 sourceId = "early-constraints"。 */
+export const earlyConstraintsAttachmentSource = defineAttachmentSource({
+  id: EARLY_CONSTRAINTS_SOURCE_ID,
+  title: "早期约束账本",
+  icon: "FileText",
+  pickerTitle: "附带早期目标与约束",
+  searchPlaceholder: "按会话 ID 或约束关键词筛选",
+  search: searchConstraintAttachmentsRpc,
 });
