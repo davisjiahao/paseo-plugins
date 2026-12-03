@@ -1,0 +1,23 @@
+auto-retry/server/network-probe.ts
+  s_0ac83e4b990967::t_c4638ea4e47ef2 1-40
+auto-retry/shared/settings.ts
+  s_0ac83e4b990967::t_b3b84ddea4ed82 1-243
+auto-retry/shared/timeline.ts
+  s_0ac83e4b990967::t_5e8df33981835b 1-31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612031156.54",
+  "base_commit_sha": "bb0ffd30578a610fed0e481143a8728910e39f23",
+  "prompts": {},
+  "sessions": {
+    "s_0ac83e4b990967": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7136408f-75c4-4371-ab39-c45caa84104d",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
