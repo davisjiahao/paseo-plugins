@@ -775,7 +775,42 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
 
     const { hooks, cleanup } = mountTestPlugin(store, { scheduler, now: () => new Date(nowMs) });
     const openBefore = hooks.get("agent.open.before")!;
-    const { paseo: emptyPaseo } = createMockPaseo();
+    const createAfter = hooks.get("agent.create.after")!;
+    // 构造切换提交前仍在运行原 provider 的宿主快照，避免 open.before 后台 ensureRestored 将旧会话误判为已删除并竞态删待办；影响范围：消除异步竞争。
+    const makePreSwitchAgent = (id: string): MockAgentState => ({
+      snapshot: {
+        id,
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        cwd: "/repo/app",
+        workspaceId: "ws-1",
+        title: id,
+        currentModeId: "auto",
+        lastUsage: { contextWindowUsedTokens: 120_000 },
+        archivedAt: null,
+        activeTurn: null,
+      },
+      timeline: [],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+      archiveCalls: 0,
+    });
+    const { paseo: preSwitchPaseo } = createMockPaseo({
+      agents: {
+        "known-switch": makePreSwitchAgent("known-switch"),
+        "legacy-switch": makePreSwitchAgent("legacy-switch"),
+        "legacy-only-archive": makePreSwitchAgent("legacy-only-archive"),
+        "legacy-resume": makePreSwitchAgent("legacy-resume"),
+        "succ-old-resume": makePreSwitchAgent("succ-old-resume"),
+      },
+      onSend: async (targetId) => {
+        if (targetId === "succ-old-resume") {
+          throw new Error("transient pre-switch send failure");
+        }
+      },
+    });
 
     // open.before 仅记录内存切换意图，绝不提前写盘删除待办或取消定时器；影响范围：P1-1 / P1-2 / P1-3 / P2-1。
     for (const id of ["known-switch", "legacy-switch", "legacy-only-archive"]) {
@@ -794,7 +829,7 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
             metadata: {},
           } satisfies AgentOpenBeforeRequest,
         },
-        { paseo: emptyPaseo },
+        { paseo: preSwitchPaseo },
       );
     }
     await openBefore(
@@ -812,8 +847,10 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
           metadata: {},
         } satisfies AgentOpenBeforeRequest,
       },
-      { paseo: emptyPaseo },
+      { paseo: preSwitchPaseo },
     );
+    // 等待 open.before 触发的后台 ensureRestored 完全收口，验证恢复期也不得写盘删待办且消除后续竞态；影响范围：稳定性。
+    await createAfter({}, { paseo: preSwitchPaseo });
 
     // 断言 open.before 期间零磁盘写入且全部待办与定时器均暂留；影响范围：P1-2 & P1-3 & P2-1。
     assert.equal(await fs.readFile(store.stateFilePath, "utf8"), rawSeed, "open.before must not mutate state.json");
