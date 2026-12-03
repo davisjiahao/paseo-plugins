@@ -1,0 +1,19 @@
+session-dock/tests/client-hud-web.test.ts
+  s_5831724aa2d7f1::t_ed95513889b01f 34,2038-2178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612031156.54",
+  "base_commit_sha": "9be99c38554365ef201f34ed348ff017ef306a83",
+  "prompts": {},
+  "sessions": {
+    "s_5831724aa2d7f1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e205eb55-949d-48b9-b73a-37673765453b",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
