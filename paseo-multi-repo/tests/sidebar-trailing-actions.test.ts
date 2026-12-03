@@ -1672,4 +1672,136 @@ test("MOB001-T03: 方案 A 移动端行尾常显、单仓/会话 ActionMenu 与 
       uiStoreMod.resetUiStoreForTest();
     }
   });
+
+  await t.test("7. 多根单仓同时含 D2 子工作区与未活跃会话折叠条时，末项 D2 树线持续穿底至折叠条；无折叠条时正常封口", async () => {
+    const uiStoreMod = (await import("../client/store/ui-store")) as {
+      resetUiStoreForTest: () => void;
+    };
+    uiStoreMod.resetUiStoreForTest();
+    const wsP = {
+      id: "ws-d2-fold-p",
+      hostId: "host-1",
+      projectId: "proj-d2-fold",
+      project: { key: "host-1:proj-d2-fold" },
+      projectDisplayName: "D2FoldProj",
+      projectRootPath: "/repos/d2-fold",
+      directory: "/repos/d2-fold",
+      kind: "checkout",
+      name: "ws-d2-fold-p",
+      title: "多根父工作区",
+      branch: "main",
+      indicator: "running",
+      diffStat: null,
+      parentWorkspace: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      ref: { kind: "workspace", key: "host-1:ws-d2-fold-p", hostId: "host-1", id: "ws-d2-fold-p" },
+    };
+    const wsD2 = {
+      id: "ws-d2-fold-child",
+      hostId: "host-1",
+      projectId: "proj-d2-fold-child",
+      project: { key: "host-1:proj-d2-fold-child" },
+      projectDisplayName: "D2FoldChildProj",
+      projectRootPath: "/repos/d2-fold-child",
+      directory: "/repos/d2-fold-child",
+      kind: "worktree",
+      name: "ws-d2-fold-child",
+      title: "多根派生D2",
+      branch: "feat/d2-fold",
+      indicator: "running",
+      diffStat: null,
+      parentWorkspace: { id: wsP.id, key: "host-1:ws-d2-fold-p" },
+      createdAt: "2026-12-03T10:01:00.000Z",
+      ref: { kind: "workspace", key: "host-1:ws-d2-fold-child", hostId: "host-1", id: "ws-d2-fold-child" },
+    };
+    const findVerticalConnectorStyle = (btn: RenderedNode): Record<string, unknown> | undefined => {
+      const kids = (btn.props.expandedChildren as RenderedNode[] | undefined) ?? [];
+      for (const node of collectAllNodes(kids)) {
+        const style = node.props.style as Record<string, unknown> | undefined;
+        if (
+          node.type === "View" &&
+          node.props.pointerEvents === "none" &&
+          style &&
+          style.position === "absolute" &&
+          style.width === 1 &&
+          style.top === -2
+        ) {
+          return style;
+        }
+      }
+      return undefined;
+    };
+    const sidebarProps = {
+      theme: { colors: { surface0: "#111", foreground: "#eee", foregroundMuted: "#888", border: "#333", surface1: "#222", surface2: "#2a2a2a", accent: "#7aa2f7", accentForeground: "#111" } },
+      layout: { platform: "web", compact: false },
+      active: { workspace: null, agent: null },
+      navigation: { openProject: () => {}, openWorkspace: () => {}, openAgent: () => {}, openTerminal: () => {} },
+      dismiss: () => {},
+      onOpenCreateScreen: () => {},
+    };
+
+    const runScenario = (secondRootStatus: "idle" | "running") => {
+      const agRoot1 = { ...makeAgent("ag-d2f-r1", "活跃根1"), workspaceId: wsP.id, cwd: wsP.directory, status: "running" };
+      const agRoot2 = { ...makeAgent("ag-d2f-r2", "根2"), workspaceId: wsP.id, cwd: wsP.directory, status: secondRootStatus };
+      const agD2 = { ...makeAgent("ag-d2f-child", "派生区会话"), workspaceId: wsD2.id, cwd: wsD2.directory, status: "running" };
+      (globalThis as Record<string, unknown>).__MOB001_T03_PASEO__ = {
+        agents: { ref: () => ({ archive: async () => {} }) },
+        workspaces: { ref: () => ({ agents: { create: async () => ({ id: "new-ag" }) } }) },
+      };
+      (globalThis as Record<string, unknown>).__MOB001_T03_DATA__ = {
+        workspaceGroups: [wsP, wsD2].map((w) => ({
+          key: JSON.stringify({
+            id: w.id,
+            hostId: w.hostId,
+            projectId: w.projectId,
+            projectKey: w.project.key,
+            projectDisplayName: w.projectDisplayName,
+            projectRootPath: w.projectRootPath,
+            directory: w.directory,
+            kind: w.kind,
+            name: w.name,
+            title: w.title,
+            branch: w.branch,
+            indicator: w.indicator,
+            diffStat: w.diffStat,
+            parentWorkspace: w.parentWorkspace,
+            createdAt: w.createdAt,
+          }),
+          items: [w.ref],
+        })),
+        agentGroups: [agRoot1, agRoot2, agD2].map((a) => ({
+          key: JSON.stringify(a),
+          items: [a.ref],
+        })),
+        multiRepoList: [],
+        projects: [],
+      };
+      const mounted = mountWithHarness(MultiRepoSidebar, sidebarProps);
+      try {
+        const nodes = collectAllNodes(mounted.getNodes());
+        const d2Btn = findButtonByLabel(nodes, "打开工作区 多根派生D2");
+        assert.ok(d2Btn, "应渲染多根单仓下的 D2 子工作区");
+        const d2Connector = findVerticalConnectorStyle(d2Btn);
+        assert.ok(d2Connector, "D2 子工作区应渲染 TreeConnectors 竖线");
+        const foldBtn = nodes.find(
+          (n) => typeof n.props.accessibilityLabel === "string" && n.props.accessibilityLabel.includes("未活跃会话 · 1"),
+        );
+        return { d2Connector, foldConnector: foldBtn ? findVerticalConnectorStyle(foldBtn) : undefined };
+      } finally {
+        mounted.unmount();
+        uiStoreMod.resetUiStoreForTest();
+      }
+    };
+
+    // 场景 A：存在未活跃会话折叠条时，末项 D2 竖线应使用 bottom: -2 向下延续，由下方折叠条负责封口
+    const withFold = runScenario("idle");
+    assert.equal(withFold.d2Connector.bottom, -2, "存在尾部未活跃会话折叠条时，末项 D2 竖线必须穿底延续（last=false）");
+    assert.equal(withFold.d2Connector.height, undefined, "存在尾部未活跃会话折叠条时，末项 D2 竖线不得提前封口");
+    assert.ok(withFold.foldConnector && typeof withFold.foldConnector.height === "number" && withFold.foldConnector.bottom === undefined, "尾部未活跃会话折叠条应负责树线末端封口（last=true）");
+
+    // 场景 B：无未活跃会话折叠条时，末项 D2 竖线正常封口
+    const withoutFold = runScenario("running");
+    assert.equal(withoutFold.foldConnector, undefined, "无未活跃会话时不应渲染折叠条");
+    assert.ok(typeof withoutFold.d2Connector.height === "number" && withoutFold.d2Connector.bottom === undefined, "无尾部折叠条时，末项 D2 竖线应正常封口（last=true）");
+  });
 });

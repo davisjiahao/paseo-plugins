@@ -222,6 +222,7 @@ test("TC-SSF001-09(静态 AST 守卫): InactiveFoldRow 样式/事件/TreeConnect
   assert.match(getJsxAttrText(singleWsFoldHits[0]!.opening, "groupKey", sbSf) ?? "", /workspace:\$\{workspaceKey\}/); // 稳定 groupKey
   assert.match(getJsxAttrText(singleWsFoldHits[0]!.opening, "treeConnector", sbSf) ?? "", /depth:\s*0[\s\S]*continues:\s*\[\]/); // depth=0 continues=[]
   assert.match(singleWsText, /last=\{index === visibleRoots\.length - 1 && !showWorkspaceFoldRow(?: && safeChildWorkspaces\.length === 0)?\}/, "SingleWorkspaceRow 多根末项 SubAgentBranch 必须传 !showWorkspaceFoldRow"); // 树线穿底衔接
+  assert.match(singleWsText, /<NestedChildWorkspaceBranch[\s\S]*?last=\{index === safeChildWorkspaces\.length - 1 && !showWorkspaceFoldRow\}/, "SingleWorkspaceRow 多根末项 NestedChildWorkspaceBranch 必须传 !showWorkspaceFoldRow 保持树线衔接至 InactiveFoldRow"); // D2 末项与折叠条树线穿底衔接
 
   // 挂载点 3 & 4：MultiRepoWorkspaceSection（聚合根区 + 非空子仓）
   const multiWsFn = findFunctionDeclaration(sbSf, "MultiRepoWorkspaceSection"); // 定位多仓组件

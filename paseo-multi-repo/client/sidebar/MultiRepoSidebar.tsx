@@ -3838,7 +3838,7 @@ export function SingleWorkspaceRow({
           entry={childWs}
           depth={0}
           continues={[]}
-          last={index === safeChildWorkspaces.length - 1}
+          last={index === safeChildWorkspaces.length - 1 && !showWorkspaceFoldRow} // 改动原因：多根单仓尾部存在未活跃会话折叠条时保持末项 D2 竖线穿底衔接，避免在 InactiveFoldRow 前提前封口；业务背景：与上方 SubAgentBranch 末项树线判定一致；影响范围：SingleWorkspaceRow 非单根分支
           selectedAgentRow={selectedAgentRow}
           onSelectAgentRow={onSelectAgentRow}
           searchLocked={searchLocked}
