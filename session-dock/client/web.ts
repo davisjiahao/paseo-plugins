@@ -1,5 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
+import { hasWebDom, type PluginLayoutLike } from "../shared/layout"; // 改动原因：引入共享跨端 DOM 能力守卫及布局接口类型（MOB001-T05/T07）；业务背景：阻止原生端全局 DOM polyfill 误入 Web DOM 路径；影响范围：client/web.ts
 import {
   buildActiveTurnEvaluationEntries,
   evaluateSessionHud,
@@ -194,17 +195,36 @@ const latestRetryOptionsByParent = new Map<string, SyncSubagentDockOptions>();
 const dockResizeObservers = new Map<string, DomResizeObserver>();
 const mountedCardsByParent = new Map<string, MountedCardCache>();
 const blockedExpandedByParent = new Map<string, boolean>();
+let globalCarrierMountEpoch = 0; // 改动原因：维护全局单调递增的载体挂载代次（MOB001-T05）；业务背景：全量纯载体清理时一次性使所有在途异步挂载回调失效；影响范围：N01 竞态守卫
+const carrierMountEpochByParent = new Map<string, number>(); // 改动原因：按 parentAgentId 维护局部单调递增的载体挂载代次；业务背景：单会话切页或清理时精确作废旧 rAF/定时器/MutationObserver；影响范围：syncSubagentDock 与 detachSubagentDockCarrier
 
-// 刷新命中会话的访问顺序，容量超限时优先淘汰最久未访问的展开状态。
-function getBlockedExpandedState(parentAgentId: string): boolean {
+/** 改动原因：读取指定父会话（或全局）当前载体挂载代次供回调核验与单测观测；业务背景：DEC-MOB001-session-dock-01；影响范围：client/web.ts 导出接口。 */
+export function getCarrierMountEpoch(parentAgentId?: string): number {
+  if (!parentAgentId) return globalCarrierMountEpoch; // 改动原因：未指定父会话时返回全局代次基线；业务背景：兼容全局载体清理校验；影响范围：getCarrierMountEpoch
+  return globalCarrierMountEpoch + (carrierMountEpochByParent.get(parentAgentId) ?? 0); // 改动原因：合并全局与单会话代次确保任一维度递增都能作废旧回调；业务背景：防范宽窄全局切换漏作废局部代次；影响范围：getCarrierMountEpoch
+}
+
+// 改动原因：单调递增指定父会话或全局的载体挂载代次；业务背景：每次纯载体清理立刻使已入队宽屏异步任务失效；影响范围：detachSubagentDockCarrier
+function bumpCarrierMountEpoch(parentAgentId?: string): number {
+  if (parentAgentId) {
+    const nextLocal = (carrierMountEpochByParent.get(parentAgentId) ?? 0) + 1; // 改动原因：局部代次严格加 1；业务背景：隔离单个父会话的载体挂载周期；影响范围：bumpCarrierMountEpoch
+    carrierMountEpochByParent.set(parentAgentId, nextLocal);
+    return globalCarrierMountEpoch + nextLocal;
+  }
+  globalCarrierMountEpoch += 1; // 改动原因：全局清理时递增全局代次，使全部父会话有效代次同步前进；业务背景：覆盖 web+!compact 切 web+compact 全局清理；影响范围：bumpCarrierMountEpoch
+  return globalCarrierMountEpoch;
+}
+
+// 刷新命中会话的访问顺序，容量超限时优先淘汰最久未访问的展开状态（并导出供 web+compact 共享内存态，MOB001-T09）。
+export function getBlockedExpandedState(parentAgentId: string): boolean {
   if (!blockedExpandedByParent.get(parentAgentId)) return false;
   blockedExpandedByParent.delete(parentAgentId);
   blockedExpandedByParent.set(parentAgentId, true);
   return true;
 }
 
-// 原因：有界维护阻塞条展开态（收起即删除条目、展开按 LRU 最多保留 64 项），防止长跑会话累积泄漏；业务背景：闭合 CR P2-10；影响范围：blockedExpandedByParent。
-function setBlockedExpandedState(parentAgentId: string, expanded: boolean): void {
+// 原因：有界维护阻塞条展开态（收起即删除条目、展开按 LRU 最多保留 64 项），防止长跑会话累积泄漏；业务背景：闭合 CR P2-10 & MOB001-T09 Web 连续性；影响范围：blockedExpandedByParent。
+export function setBlockedExpandedState(parentAgentId: string, expanded: boolean): void {
   if (!parentAgentId) return;
   if (!expanded) {
     blockedExpandedByParent.delete(parentAgentId);
@@ -219,20 +239,24 @@ function setBlockedExpandedState(parentAgentId: string, expanded: boolean): void
   }
 }
 
-// 原因：导出平台 DOM 能力判定函数，供 index.client.tsx 与 timeline-cards.tsx 复用同一 Web/原生分流边界；业务背景：移动端 P0 修复；影响范围：ComposerPill、Dock 与卡片导航。
+// 原因：导出平台 DOM 能力判定函数，复用 shared/layout hasWebDom 收口同一 Web/原生分流边界（MOB001-T05）；业务背景：移动端 P0 修复与原生 DOM polyfill 隔离；影响范围：ComposerPill、Dock 与卡片导航。
 export function isWebEnvironment(platform: "ios" | "android" | "web"): boolean {
-  return platform === "web" && typeof document !== "undefined" && typeof window !== "undefined";
+  return hasWebDom({ platform }); // 改动原因：统一委托给 hasWebDom 保持行为与双端门禁一致；业务背景：消除多处重复判定；影响范围：isWebEnvironment
 }
 
-/** 判断当前平台或宿主 API 是否支持点击跳转到子 Agent 会话。 */
+/** 判断当前平台或宿主 API 是否支持点击跳转到子 Agent 会话；`web + !compact` 维持既有桌面路由与交互零回归。 */
 export function canNavigateToSubagent(
   platform: "ios" | "android" | "web",
   paseo?: PluginPaseoApi | null,
+  layout?: Partial<PluginLayoutLike> | null,
 ): boolean {
-  // 原因：当前 SDK TimelineItemProps 与 PluginPaseoApi 未提供跨平台 navigation.openAgent，仅在未来宿主注入或 Web 路由可用时开放跳转；业务背景：移动端 P0 修复；影响范围：timeline-cards.tsx。
+  // 改动原因：当调用方显式传入紧凑或非 Web 布局上下文时，仅在存在 navigation.openAgent 时放行，否则由 SubagentOpenScreen openScreen 接管（MOB001-T07）；业务背景：TC-MOB001-SD-07；影响范围：canNavigateToSubagent。
   const navigable = paseo as NavigablePaseoApi | null | undefined;
   if (typeof navigable?.navigation?.openAgent === "function") {
     return true;
+  }
+  if (layout && layout.compact === true) {
+    return false;
   }
   return isWebEnvironment(platform);
 }
@@ -276,7 +300,7 @@ export function buildHostAgentDetailRoute(
   return `/h/${encodeURIComponent(cleanServerId)}/agent/${encodeURIComponent(cleanAgentId)}`;
 }
 
-/** 在支持宿主导航 API 的全平台或 Web/Desktop 端跳转到目标子 Agent。 */
+/** 在支持宿主导航 API 的全平台或 `web + !compact` 桌面端跳转到目标子 Agent（`web + !compact` 保持原有 History/openAgent 路由零回归）。 */
 export function navigateToSubagent(
   platform: "ios" | "android" | "web",
   paseo: PluginPaseoApi,
@@ -285,7 +309,14 @@ export function navigateToSubagent(
     readonly agentId: string;
     readonly workspaceId?: string | null;
   },
+  options?: {
+    readonly compact?: boolean;
+  },
 ): void {
+  // 改动原因：当显式声明 web+compact 时避免误走桌面 History 推送；web+!compact 严格保持既有导航与 History 路由不变（MOB001-T07）；业务背景：TC-MOB001-SD-07；影响范围：navigateToSubagent。
+  if (options?.compact === true) {
+    return;
+  }
   // 原因：优先使用宿主注入的跨平台 navigation.openAgent，再于 Web 环境回退 History 路由；业务背景：兼容未来原生导航 API 且防止无 API 时在原生端误触空跳；影响范围：navigateToSubagent。
   const navigable = paseo as NavigablePaseoApi;
   if (typeof navigable.navigation?.openAgent === "function") {
@@ -1365,6 +1396,7 @@ export interface DockHudViewModel {
 
 export interface SyncSubagentDockOptions {
   readonly platform: "ios" | "android" | "web";
+  readonly compact?: boolean; // 改动原因：可选传入宿主紧凑标志以便载体入口守卫拒挂窄屏卡片（MOB001-T05）；业务背景：DEC-MOB001-session-dock-01，缺省按桌面宽屏兼容旧调用方；影响范围：syncSubagentDock
   readonly anchorEl: unknown;
   readonly parentAgentId: string;
   readonly visible: boolean;
@@ -1426,20 +1458,23 @@ function scheduleTimerHandle(callback: () => void, ms: number): unknown {
 
 // 原因：仅取消帧级 rAF 与 40ms 重试定时器而不销毁活跃的 2.5s MutationObserver，避免前 6 帧重试反复拆建并提前关闭观察窗口；业务背景：闭合 CR P1-2；影响范围：syncSubagentDock。
 function clearPendingRetrySchedule(parentAgentId?: string): void {
-  if (typeof window === "undefined" || typeof window.cancelAnimationFrame !== "function") {
-    if (parentAgentId) pendingMountFrames.delete(parentAgentId);
-    else pendingMountFrames.clear();
-  } else if (parentAgentId) {
-    const frameId = pendingMountFrames.get(parentAgentId);
-    if (frameId !== undefined) {
-      window.cancelAnimationFrame(frameId);
-      pendingMountFrames.delete(parentAgentId);
+  const hasPendingFrames = parentAgentId ? pendingMountFrames.has(parentAgentId) : pendingMountFrames.size > 0; // 改动原因：无待取消帧句柄时直接跳过读取 window.cancelAnimationFrame（MOB001-T05）；业务背景：防止原生端清理触发全局 window polyfill 访问计数；影响范围：clearPendingRetrySchedule
+  if (hasPendingFrames) {
+    if (typeof window === "undefined" || typeof window.cancelAnimationFrame !== "function") {
+      if (parentAgentId) pendingMountFrames.delete(parentAgentId);
+      else pendingMountFrames.clear();
+    } else if (parentAgentId) {
+      const frameId = pendingMountFrames.get(parentAgentId);
+      if (frameId !== undefined) {
+        window.cancelAnimationFrame(frameId);
+        pendingMountFrames.delete(parentAgentId);
+      }
+    } else {
+      for (const frameId of pendingMountFrames.values()) {
+        window.cancelAnimationFrame(frameId);
+      }
+      pendingMountFrames.clear();
     }
-  } else {
-    for (const frameId of pendingMountFrames.values()) {
-      window.cancelAnimationFrame(frameId);
-    }
-    pendingMountFrames.clear();
   }
 
   if (parentAgentId) {
@@ -1719,7 +1754,12 @@ function bindDockResizeObserver(
   const composerCardEl = findComposerCardElement(composerContainer, surface);
   disconnectDockObserver(parentAgentId);
   if (typeof ResizeObserver === "function") {
+    const boundEpoch = getCarrierMountEpoch(parentAgentId); // 改动原因：捕获绑定时的载体代次；业务背景：防止纯载体清理后延迟触发的 ResizeObserver 回调改写样式；影响范围：bindDockResizeObserver
     const observer = new ResizeObserver(() => {
+      if (getCarrierMountEpoch(parentAgentId) !== boundEpoch) { // 改动原因：代次变化说明载体已卸载，立即断开并跳过；业务背景：N01 竞态防护；影响范围：ResizeObserver 回调
+        observer.disconnect();
+        return;
+      }
       syncDockAlignment(dockEl, surface, composerContainer);
       applyThreeRowListMaxHeight(listEl, totalRows);
     });
@@ -1732,31 +1772,50 @@ function bindDockResizeObserver(
   return composerCardEl;
 }
 
-/** 卸载常驻 Dock；传入 agentId 时仅卸载归属该父会话的节点（兼容 Atrium 分屏多会话同开），仅在彻底移除/归档会话（purgeSessionState=true）或全局卸载时清理阻塞条展开记忆。 */
+/** 改动原因：拆分纯载体清理函数 detachSubagentDockCarrier（MOB001-T05 / N01）；业务背景：宽屏切入 compact 或非 Web 时递增代次、取消全部 rAF/定时器/MutationObserver/ResizeObserver 并移除 .sd-card，同时完整保留多父会话 blockedExpandedByParent 与 Web manualState；影响范围：client/web.ts 与 index.client.tsx。 */
+export function detachSubagentDockCarrier(
+  platform: "ios" | "android" | "web",
+  agentId?: string,
+): void {
+  bumpCarrierMountEpoch(agentId); // 改动原因：先递增载体挂载代次使所有已排队的旧异步回调立即失效；业务背景：阻断 N01 切窄后旧挂载任务复活 .sd-card；影响范围：detachSubagentDockCarrier
+  clearPendingMountFrame(agentId); // 改动原因：同步取消待挂载 rAF、重试定时器、2.5s 插槽定时器及 MutationObserver 并清理 latestRetryOptionsByParent；业务背景：彻底清理在途调度句柄；影响范围：detachSubagentDockCarrier
+  disconnectDockObserver(agentId); // 改动原因：断开对应 ResizeObserver；业务背景：释放桌面排版监听；影响范围：detachSubagentDockCarrier
+
+  const webDomAvailable = hasWebDom({ platform }); // 改动原因：仅在真实 Web DOM 环境执行节点查询与移除；业务背景：确保非 Web 平台零 document 访问；影响范围：detachSubagentDockCarrier
+  if (agentId) {
+    mountedCardsByParent.delete(agentId); // 改动原因：移除该父会话的桌面卡片缓存；业务背景：保证后续切回宽屏时完整重建；影响范围：mountedCardsByParent
+    if (webDomAvailable) {
+      findDockElementByParent(agentId)?.remove(); // 改动原因：从 DOM 移除对应 .sd-card 宿主节点；业务背景：纯载体清理；影响范围：Web DOM
+    }
+    return;
+  }
+
+  mountedCardsByParent.clear(); // 改动原因：全局纯载体清理清空全部卡片缓存（严禁触碰 blockedExpandedByParent 与 localStorage）；业务背景：保留多父会话展开记忆与 manualState；影响范围：mountedCardsByParent
+  if (webDomAvailable) {
+    for (const existing of findAllDockElements()) {
+      existing.remove();
+    }
+  }
+}
+
+/** 卸载常驻 Dock；传入 agentId 时仅卸载归属该父会话的节点（兼容 Atrium 分屏多会话同开），仅在彻底移除/归档会话（purgeSessionState=true）或全局销毁时清理阻塞条展开记忆。 */
 export function unmountSubagentDock(
   platform: "ios" | "android" | "web",
   agentId?: string,
   options?: { readonly purgeSessionState?: boolean },
 ): void {
-  if (!isWebEnvironment(platform) || typeof document === "undefined") return;
-  clearPendingMountFrame(agentId);
-  disconnectDockObserver(agentId);
+  detachSubagentDockCarrier(platform, agentId); // 改动原因：复用纯载体清理流程统一递增代次、取消定时器与移除 .sd-card；业务背景：避免清理逻辑重复；影响范围：unmountSubagentDock
 
   if (agentId) {
-    mountedCardsByParent.delete(agentId);
     if (options?.purgeSessionState) {
       // 原因：彻底销毁/移除会话时同步回收该会话的阻塞条展开态，保留同会话普通折叠/刷新记忆；业务背景：闭合 CR P2-10；影响范围：unmountSubagentDock。
       blockedExpandedByParent.delete(agentId);
     }
-    const existing = findDockElementByParent(agentId);
-    existing?.remove();
     return;
   }
 
-  mountedCardsByParent.clear();
-  blockedExpandedByParent.clear();
-  for (const existing of findAllDockElements()) {
-    existing.remove();
+  if (options?.purgeSessionState !== false) { // 改动原因：无 agentId 全局卸载默认（及显式 purgeSessionState=true）清理阻塞条内存态，仅显式传 false 时保留；业务背景：兼容现有全量测试与插件退出彻底清理；影响范围：blockedExpandedByParent
+    blockedExpandedByParent.clear();
   }
 }
 
@@ -1765,7 +1824,11 @@ export function syncSubagentDock(
   options: SyncSubagentDockOptions,
   allowRetry: boolean | number = true,
 ): void {
-  if (!isWebEnvironment(options.platform) || typeof document === "undefined") return;
+  if (!hasWebDom({ platform: options.platform, compact: options.compact }) || typeof document === "undefined") return; // 改动原因：原生或缺少真实 Web DOM 时提前零访问返回并收窄 document 类型（MOB001-T05）；业务背景：隔离 DOM polyfill 与满足严格 TS 窄化；影响范围：syncSubagentDock
+  if (options.compact === true) { // 改动原因：compact 模式下严禁挂载 .sd-card 并触发纯载体清理；业务背景：DEC-MOB001-session-dock-01；影响范围：syncSubagentDock
+    detachSubagentDockCarrier(options.platform, options.parentAgentId);
+    return;
+  }
   const retryAttempt =
     typeof allowRetry === "number"
       ? Math.max(0, allowRetry)
@@ -1798,6 +1861,7 @@ export function syncSubagentDock(
     }
 
     latestRetryOptionsByParent.set(options.parentAgentId, options);
+    const scheduledEpoch = getCarrierMountEpoch(options.parentAgentId); // 改动原因：捕获发起延迟挂载时的载体代次（MOB001-T05 / N01）；业务背景：供 MutationObserver/定时器/rAF 回调入口核验代次一致性；影响范围：syncSubagentDock
 
     const observeRoot = document.body ?? document.documentElement ?? null;
     if (
@@ -1807,8 +1871,16 @@ export function syncSubagentDock(
     ) {
       const parentId = options.parentAgentId;
       const observer = new MutationObserver(() => {
+        if (getCarrierMountEpoch(parentId) !== scheduledEpoch) { // 改动原因：若载体已因切入 compact/卸载而递增代次，直接断开旧观察器并丢弃；业务背景：N01 阻断已入队观察回调复活 .sd-card；影响范围：MutationObserver 回调
+          observer.disconnect();
+          return;
+        }
         const latestOpts = latestRetryOptionsByParent.get(parentId);
-        if (!latestOpts) {
+        if (
+          !latestOpts ||
+          !hasWebDom({ platform: latestOpts.platform, compact: latestOpts.compact }) ||
+          latestOpts.compact === true
+        ) { // 改动原因：回调入口校验 hasWebDom 与 !compact；业务背景：防止窄屏态重建桌面卡片；影响范围：MutationObserver 回调
           clearPendingMountFrame(parentId);
           return;
         }
@@ -1820,6 +1892,7 @@ export function syncSubagentDock(
       pendingSlotObservers.set(parentId, observer);
 
       const timeoutHandle = scheduleTimerHandle(() => {
+        if (getCarrierMountEpoch(parentId) !== scheduledEpoch) return; // 改动原因：旧代次超时定时器晚到时静默返回，防止误清切回宽屏后的新观察器；业务背景：N01 跨代次定时器隔离；影响范围：slot observer timeout
         clearPendingMountFrame(parentId);
         console.warn("[session-dock] Composer Dock 插槽等待超时，暂停挂载重试");
       }, SLOT_OBSERVER_TIMEOUT_MS);
@@ -1830,7 +1903,15 @@ export function syncSubagentDock(
       const nextAttempt = retryAttempt + 1;
       const parentId = options.parentAgentId;
       const scheduleNextAttempt = (): void => {
-        const latestOpts = latestRetryOptionsByParent.get(parentId) ?? options;
+        if (getCarrierMountEpoch(parentId) !== scheduledEpoch) return; // 改动原因：rAF/重试定时器入口强制校验代次一致；业务背景：N01 阻断旧宽屏异步回调在切窄后重建卡片；影响范围：scheduleNextAttempt
+        const latestOpts = latestRetryOptionsByParent.get(parentId); // 改动原因：仅消费仍处于活跃待重试表中的最新选项，移除 ?? options 陈旧回退；业务背景：清理后不再使用过期参数复活挂载；影响范围：scheduleNextAttempt
+        if (
+          !latestOpts ||
+          !hasWebDom({ platform: latestOpts.platform, compact: latestOpts.compact }) ||
+          latestOpts.compact === true
+        ) { // 改动原因：重入同步前复核 hasWebDom 与 !compact；业务背景：双保险守卫；影响范围：scheduleNextAttempt
+          return;
+        }
         syncSubagentDock(latestOpts, nextAttempt);
       };
 

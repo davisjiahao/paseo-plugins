@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
 import {
   buildActiveTurnEvaluationEntries,
@@ -11,7 +12,12 @@ import { isEligibleDockParent, resolveParentAgentId } from "../shared/subagents"
 import type { z } from "zod";
 import { isIgnoredHelperAgent, type HookAgentLike, type ServerAgentSnapshotLike } from "./hooks";
 import { redactSecrets } from "./redact";
-import type { AutoSteerRecord, SessionDockStateStore } from "./state";
+import {
+  parseStructuredRequestId,
+  type AutoSteerRecord,
+  type ManualSteerRequestRecord,
+  type SessionDockStateStore,
+} from "./state";
 
 // 原因：锁定自动 Steer 最小冷却下限（300s）、单回合最大次数（2）及明确拒绝短退避（30s）；业务背景：落实 DEC-SD001-04 防无限纠偏循环；影响范围：auto-steer.ts。
 export const AUTO_STEER_MIN_COOLDOWN_MS = 300_000;
@@ -74,6 +80,8 @@ export interface AutoSteerAgentHandleLike {
 }
 
 export interface AutoSteerPaseoLike {
+  readonly hostId?: string;
+  readonly serverId?: string;
   agents: {
     ref(id: string): AutoSteerAgentHandleLike;
     list?: (options?: Record<string, unknown>) => Promise<{
@@ -161,6 +169,76 @@ const EXPLICIT_REJECTED_ERROR_RE =
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+// 原因：计算手动 Steer 请求绑定载荷哈希，绑定 hostId/agentId/expectedTurnId/issueKey 与固定提示词；业务背景：同键异参触发 REQUEST_ID_CONFLICT；影响范围：triggerManualSteer。
+function computeManualSteerPayloadHash(params: {
+  hostId: string;
+  agentId: string;
+  expectedTurnId: string;
+  issueKey: string | null;
+  prompt: string;
+}): string {
+  return createHash("sha256")
+    .update(JSON.stringify([params.hostId, params.agentId, params.expectedTurnId, params.issueKey, params.prompt]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+// 原因：将账本中既有的 ManualSteerRequestRecord 映射为线协议响应 DTO，严格维持 unknown_after_send/reserved_pre_send 不返回 executed:false；业务背景：CONTRACT-MOB001-session-dock-04；影响范围：triggerManualSteer 幂等重放。
+function formatReplayedLedgerOutput(existing: ManualSteerRequestRecord): TriggerSteerOutput {
+  if (existing.status === "sent") {
+    return {
+      ok: true,
+      code: "OK",
+      message: existing.message,
+      requestId: existing.requestId,
+      replayed: true,
+      executed: true,
+      outcome: "sent",
+      autoSteer: existing.autoSteer,
+      autoSteerSnapshot: existing.autoSteer,
+    };
+  }
+  if (existing.status === "reserved_pre_send") {
+    return {
+      ok: false,
+      code: "SEND_IN_PROGRESS",
+      message: existing.message,
+      requestId: existing.requestId,
+      replayed: false,
+      outcome: "reserved_pre_send",
+      autoSteer: existing.autoSteer,
+      autoSteerSnapshot: existing.autoSteer,
+    };
+  }
+  if (existing.status === "unknown_after_send") {
+    return {
+      ok: false,
+      code: "SEND_FAILED",
+      message: existing.message,
+      requestId: existing.requestId,
+      replayed: true,
+      outcome: "unknown_after_send",
+      autoSteer: existing.autoSteer,
+      autoSteerSnapshot: existing.autoSteer,
+    };
+  }
+  const rejectedCode = existing.code as Exclude<
+    Extract<TriggerSteerOutput, { ok: false }>["code"],
+    "SEND_FAILED" | "SEND_IN_PROGRESS" | "REQUEST_ID_CONFLICT" | "REQUEST_ID_EXPIRED_OR_UNKNOWN" | "LEDGER_FULL_IN_FLIGHT"
+  >;
+  return {
+    ok: false,
+    code: rejectedCode,
+    message: existing.message,
+    requestId: existing.requestId,
+    replayed: true,
+    executed: false,
+    outcome: "rejected_pre_send",
+    autoSteer: existing.autoSteer,
+    autoSteerSnapshot: existing.autoSteer,
+  };
 }
 
 // 原因：识别超时/断连等投递结果未知异常；业务背景：优先归入 unknown_error 保留配额与 300s 冷却；影响范围：isExplicitRejectedSendError。
@@ -836,9 +914,360 @@ export class AutoSteerController {
 
   /**
    * 服务端唯一手动 Steer 校验与执行通道（`session-dock.trigger-steer`）：
-   * 先读尾窗、再复核 `running`/`expectedTurnId`/`pendingPermissions`、校验当前回合活跃告警并发送固定安全模板，独立于自动配额与冷却。
+   * 支持结构化 `requestId` 原子发前预占、代次/水位/时钟拦截、退队列后零 `await` 最终复核与发送未知态保守收口，同时兼容无 `requestId` 旧客户端。
    */
   async triggerManualSteer(
+    paseo: AutoSteerPaseoLike,
+    input: { agentId: string; expectedTurnId: string; issueKey?: string; requestId?: string; hostId?: string },
+  ): Promise<TriggerSteerOutput> {
+    if (input.requestId === undefined) {
+      return this.executeLegacyManualSteer(paseo, input);
+    }
+
+    const requestId = input.requestId.trim();
+    if (!parseStructuredRequestId(requestId)) {
+      return {
+        ok: false,
+        code: "REQUEST_ID_EXPIRED_OR_UNKNOWN",
+        message: "requestId 格式非法、早于账本代次或已淘汰，拒绝执行发送",
+        requestId,
+        replayed: false,
+        executed: false,
+      };
+    }
+
+    const hostId = input.hostId?.trim() || paseo.hostId || paseo.serverId || "local";
+    const currentSnap = paseo.agents.ref(input.agentId).current();
+    const inferredParentId = currentSnap ? resolveParentAgentId(currentSnap) : null;
+    const payloadHash = computeManualSteerPayloadHash({
+      hostId,
+      agentId: input.agentId,
+      expectedTurnId: input.expectedTurnId,
+      issueKey: input.issueKey ?? null,
+      prompt: this.manualSteerPrompt,
+    });
+
+    const settings = this.getSettings();
+    const cooldownMs = Math.max(AUTO_STEER_MIN_COOLDOWN_MS, settings.autoSteerCooldownSec * 1000);
+    const reserveRes = await this.store.reserveManualSteerRequest({
+      requestId,
+      hostId,
+      agentId: input.agentId,
+      parentAgentId: inferredParentId,
+      expectedTurnId: input.expectedTurnId,
+      issueKey: input.issueKey ?? null,
+      payloadHash,
+      cooldownMs,
+      nowMs: this.now(),
+      buildAutoSteerSnapshot: (state) => this.formatAutoSteerInfo(state, input.agentId, input.expectedTurnId),
+    });
+
+    if (reserveRes.action === "replay") {
+      return formatReplayedLedgerOutput(reserveRes.existing);
+    }
+    if (reserveRes.action === "conflict") {
+      return {
+        ok: false,
+        code: "REQUEST_ID_CONFLICT",
+        message: "requestId 已被另一组目标或回合载荷占用",
+        requestId,
+        replayed: false,
+        executed: false,
+      };
+    }
+    if (reserveRes.action === "expired_or_unknown") {
+      return {
+        ok: false,
+        code: "REQUEST_ID_EXPIRED_OR_UNKNOWN",
+        message: "requestId 格式非法、早于账本代次或已淘汰，拒绝执行发送",
+        requestId,
+        replayed: false,
+        executed: false,
+      };
+    }
+    if (reserveRes.action === "full_in_flight") {
+      return {
+        ok: false,
+        code: "LEDGER_FULL_IN_FLIGHT",
+        message: "服务端在途 Steer 账本已满（64 条全在途），暂拒绝新写入",
+        requestId,
+        replayed: false,
+        executed: false,
+      };
+    }
+    // 原因：冷却期内在写队列内直接落盘并拦截发前请求，绝不触发后续 handle.send()（CR P1-7）；业务背景：防止客户端清锁或重进换新键高频连发；影响范围：triggerManualSteer。
+    if (reserveRes.action === "cooldown_rejected") {
+      return {
+        ok: false,
+        code: "NO_ACTIVE_ISSUE",
+        message: reserveRes.record.message,
+        requestId,
+        replayed: false,
+        executed: false,
+        outcome: "rejected_pre_send",
+        retryAfterMs: reserveRes.retryAfterMs,
+        autoSteer: reserveRes.record.autoSteer,
+        autoSteerSnapshot: reserveRes.record.autoSteer,
+      };
+    }
+
+    let postRead: EligibleMainAgentResult;
+    let page: { entries: readonly AutoSteerTimelineEntryLike[] };
+    let stateBeforePostRead = reserveRes.state;
+    try {
+      const eligible = await assertEligibleSummaryOrManualSteerAgent(paseo, input.agentId);
+      if (!eligible.ok) {
+        await this.store.finalizeManualSteerRequest(requestId, {
+          status: "rejected_pre_send",
+          code: "INVALID_TARGET",
+          message: eligible.message,
+          executed: false,
+          autoSteer: reserveRes.record.autoSteer,
+          nowMs: this.now(),
+        });
+        return {
+          ok: false,
+          code: "INVALID_TARGET",
+          message: eligible.message,
+          requestId,
+          replayed: false,
+          executed: false,
+          outcome: "rejected_pre_send",
+          autoSteer: reserveRes.record.autoSteer,
+          autoSteerSnapshot: reserveRes.record.autoSteer,
+        };
+      }
+
+      page = await eligible.handle.timeline.refetch({
+        direction: "tail",
+        limit: 120,
+        wholeTurns: true,
+      });
+
+      // 原因：将状态读取提前至最终 postRead 之前，保证 postRead 返回到 handle.send() 之间严格零 await；业务背景：消除 Steer 窗口竞态；影响范围：triggerManualSteer。
+      stateBeforePostRead = await this.store.readState();
+      postRead = await assertEligibleSummaryOrManualSteerAgent(paseo, input.agentId);
+    } catch (error) {
+      const safeErr = redactSecrets(errorText(error));
+      const message = `发前状态核验异常: ${safeErr}`;
+      await this.store
+        .finalizeManualSteerRequest(requestId, {
+          status: "rejected_pre_send",
+          code: "INVALID_TARGET",
+          message,
+          executed: false,
+          autoSteer: reserveRes.record.autoSteer,
+          nowMs: this.now(),
+        })
+        .catch(() => undefined);
+      return {
+        ok: false,
+        code: "INVALID_TARGET",
+        message,
+        requestId,
+        replayed: false,
+        executed: false,
+        outcome: "rejected_pre_send",
+        autoSteer: reserveRes.record.autoSteer,
+        autoSteerSnapshot: reserveRes.record.autoSteer,
+      };
+    }
+
+    // 原因：从此处起至 postRead.handle.send() 之间严禁出现任何 await，全部资格复核均同步执行；业务背景：DEC-MOB001-session-dock-04 零 await 窗口；影响范围：triggerManualSteer。
+    if (!postRead.ok) {
+      const autoSteer = this.formatAutoSteerInfo(stateBeforePostRead, input.agentId, null);
+      await this.store.finalizeManualSteerRequest(requestId, {
+        status: "rejected_pre_send",
+        code: "INVALID_TARGET",
+        message: postRead.message,
+        executed: false,
+        autoSteer,
+        nowMs: this.now(),
+      });
+      return {
+        ok: false,
+        code: "INVALID_TARGET",
+        message: postRead.message,
+        requestId,
+        replayed: false,
+        executed: false,
+        outcome: "rejected_pre_send",
+        autoSteer,
+        autoSteerSnapshot: autoSteer,
+      };
+    }
+
+    const agent = postRead.agent;
+    const parentAgentId = resolveParentAgentId(agent);
+    const autoSteer = this.formatAutoSteerInfo(
+      stateBeforePostRead,
+      input.agentId,
+      agent.activeTurn?.turnId ?? null,
+    );
+
+    let preSendRejection: {
+      code: "AGENT_NOT_RUNNING" | "STALE_TURN" | "PERMISSION_PENDING" | "NO_ACTIVE_ISSUE";
+      message: string;
+    } | null = null;
+    let matchedIssueKey = input.issueKey ?? "manual";
+
+    if (agent.status !== "running") {
+      preSendRejection = {
+        code: "AGENT_NOT_RUNNING",
+        message: "目标会话当前未处于运行中状态",
+      };
+    } else if ((agent.activeTurn?.turnId ?? null) !== input.expectedTurnId) {
+      preSendRejection = {
+        code: "STALE_TURN",
+        message: "会话已切换到新回合，请刷新后重试",
+      };
+    } else if (!Array.isArray(agent.pendingPermissions) || agent.pendingPermissions.length > 0) {
+      preSendRejection = {
+        code: "PERMISSION_PENDING",
+        message: "目标会话存在待审批权限请求，暂不允许发送 Steer",
+      };
+    } else {
+      const evalNow = this.now();
+      const turnEntries = buildActiveTurnEvaluationEntries(page.entries, input.expectedTurnId);
+      const firstSeenAt = this.resolveRunningToolFirstSeenAt(
+        input.agentId,
+        input.expectedTurnId,
+        turnEntries,
+        evalNow,
+      );
+      const hudEval = evaluateSessionHud({
+        items: turnEntries,
+        firstSeenAt,
+        agentStatus: agent.status,
+        updatedAt: agent.updatedAt ?? null,
+        lastActivityAt: agent.lastActivityAt ?? null,
+        activeTurnId: input.expectedTurnId,
+        nowMs: evalNow,
+      });
+      const matchedIssue: LiveIssue | undefined = input.issueKey
+        ? hudEval.liveIssues.find((issue) => issue.key === input.issueKey)
+        : hudEval.liveIssues[0];
+      if (!matchedIssue) {
+        preSendRejection = {
+          code: "NO_ACTIVE_ISSUE",
+          message: "当前活跃回合未检测到匹配的异常告警",
+        };
+      } else {
+        matchedIssueKey = matchedIssue.key;
+      }
+    }
+
+    if (preSendRejection) {
+      await this.store.finalizeManualSteerRequest(requestId, {
+        status: "rejected_pre_send",
+        code: preSendRejection.code,
+        message: preSendRejection.message,
+        executed: false,
+        parentAgentId,
+        autoSteer,
+        nowMs: this.now(),
+      });
+      return {
+        ok: false,
+        code: preSendRejection.code,
+        message: preSendRejection.message,
+        requestId,
+        replayed: false,
+        executed: false,
+        outcome: "rejected_pre_send",
+        autoSteer,
+        autoSteerSnapshot: autoSteer,
+      };
+    }
+
+    // 原因：最终资格复核全部通过后立即同步发起 handle.send()（中间零 await）；业务背景：防止发送前瞬时状态漂移；影响范围：postRead.handle.send。
+    try {
+      await postRead.handle.send(this.manualSteerPrompt, { activeTurnBehavior: "steer" });
+    } catch (error) {
+      const safeErr = redactSecrets(errorText(error));
+      const message = `发送手动纠偏失败: ${safeErr}`;
+      this.recordAudit({
+        agentId: input.agentId,
+        turnId: input.expectedTurnId,
+        source: "manual",
+        issueKey: matchedIssueKey,
+        result: "failed",
+        at: this.now(),
+      });
+      try {
+        await this.store.finalizeManualSteerRequest(requestId, {
+          status: "unknown_after_send",
+          code: "SEND_FAILED",
+          message,
+          executed: null,
+          parentAgentId,
+          autoSteer,
+          nowMs: this.now(),
+        });
+      } catch (persistErr) {
+        this.logger.error(`[session-dock] manual steer unknown_after_send 落盘失败: ${redactSecrets(errorText(persistErr))}`);
+      }
+      return {
+        ok: false,
+        code: "SEND_FAILED",
+        message,
+        requestId,
+        replayed: false,
+        outcome: "unknown_after_send",
+        autoSteer,
+        autoSteerSnapshot: autoSteer,
+      };
+    }
+
+    this.recordAudit({
+      agentId: input.agentId,
+      turnId: input.expectedTurnId,
+      source: "manual",
+      issueKey: matchedIssueKey,
+      result: "sent",
+      at: this.now(),
+    });
+
+    // 原因：handle.send() 成功后写入终态 sent；若此时写盘失败则保留磁盘在途态并向上返回 unknown_after_send（绝不置 executed: false）；业务背景：TC-MOB001-SD-08 行 F；影响范围：triggerManualSteer。
+    try {
+      await this.store.finalizeManualSteerRequest(requestId, {
+        status: "sent",
+        code: "OK",
+        message: "已发送手动纠偏指令",
+        executed: true,
+        parentAgentId,
+        autoSteer,
+        nowMs: this.now(),
+      });
+      return {
+        ok: true,
+        code: "OK",
+        message: "已发送手动纠偏指令",
+        requestId,
+        replayed: false,
+        executed: true,
+        outcome: "sent",
+        autoSteer,
+        autoSteerSnapshot: autoSteer,
+      };
+    } catch (writeErr) {
+      const safeErr = redactSecrets(errorText(writeErr));
+      this.logger.error(`[session-dock] manual steer sent 终态写盘失败: ${safeErr}`);
+      return {
+        ok: false,
+        code: "SEND_FAILED",
+        message: `手动纠偏已发送但状态落盘失败: ${safeErr}`,
+        requestId,
+        replayed: false,
+        outcome: "unknown_after_send",
+        autoSteer,
+        autoSteerSnapshot: autoSteer,
+      };
+    }
+  }
+
+  // 原因：保留不传 requestId 旧客户端的无去重兼容路径；业务背景：确保现有客户端与旧回归零破坏；影响范围：triggerManualSteer。
+  private async executeLegacyManualSteer(
     paseo: AutoSteerPaseoLike,
     input: { agentId: string; expectedTurnId: string; issueKey?: string },
   ): Promise<TriggerSteerOutput> {

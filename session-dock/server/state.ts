@@ -1,6 +1,17 @@
+import { randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+// 原因：复用 shared/rpc 中锁定的账本常量与正则表达式；业务背景：保证 state.json 账本校验与 RPC 协议口径一致；影响范围：server/state.ts。
+import {
+  LEDGER_EPOCH_RE,
+  MANUAL_STEER_LEDGER_MAX_ENTRIES,
+  MANUAL_STEER_LEDGER_VERSION,
+  MAX_CLIENT_CLOCK_SKEW_MS,
+  STRUCTURED_REQUEST_ID_RE,
+  type AutoSteerInfo,
+  type SteerRequestStatus,
+} from "../shared/rpc";
 // 原因：复用 shared/subagents 中统一的持久化 Token 用量类型与清洗合并函数；业务背景：保证 state.json 与客户端缓存口径完全一致；影响范围：server/state.ts。
 import {
   extractValidTokenUsage,
@@ -39,6 +50,33 @@ export interface AutoSteerRecord {
   lastIssueKey: string | null;
 }
 
+// 原因：定义手动 Steer 账本单条持久化记录结构；业务背景：支撑原子发前预占、64 条有界终态淘汰与权威只读回查；影响范围：state.json manualSteerRequests。
+export interface ManualSteerRequestRecord {
+  requestId: string;
+  hostId: string;
+  agentId: string;
+  parentAgentId: string | null;
+  expectedTurnId: string;
+  issueKey: string | null;
+  payloadHash: string;
+  status: SteerRequestStatus;
+  code: string;
+  message: string;
+  executed: boolean | null;
+  autoSteer: AutoSteerInfo;
+  createdAtMs: number;
+  updatedAt: number;
+}
+
+// 原因：定义服务端 Steer 幂等账本元数据结构；业务背景：暴露代次 ledgerEpoch、初始化水位与淘汰/损坏剔除水位；影响范围：state.ts、auto-steer.ts、rpc.ts。
+export interface ManualSteerLedgerMetadata {
+  ledgerVersion: 1;
+  ledgerEpoch: string;
+  ledgerInitializedAtMs: number;
+  oldestRetainedCreatedAtMs: number | null;
+  lastCorruptPrunedAtMs: number | null;
+}
+
 // 原因：扩展持久化结构为统一会话状态坞结构并保留 version: 1 向后兼容；业务背景：兼容 personal_core_guard.py 读取；影响范围：服务端状态持久化。
 export interface PersistedSessionDockState {
   version: 1;
@@ -48,6 +86,13 @@ export interface PersistedSessionDockState {
   reportedTurns: Record<string, ReportedTurnRecord>;
   // 原因：新增可选 autoSteerRecords 字段；业务背景：旧版 state.json 缺此字段时可零迁移直接兼容读取；影响范围：state.json 结构。
   autoSteerRecords?: Record<string, AutoSteerRecord>;
+  // 原因：新增可选手动 Steer 幂等账本字段与水位线（全可选以保证旧版 v1 零迁移兼容且不破坏 personal_core_guard.py）；业务背景：DEC-MOB001-session-dock-04；影响范围：state.json。
+  ledgerVersion?: 1;
+  ledgerEpoch?: string;
+  ledgerInitializedAtMs?: number;
+  oldestRetainedCreatedAtMs?: number | null;
+  lastCorruptPrunedAtMs?: number | null;
+  manualSteerRequests?: Record<string, ManualSteerRequestRecord>;
 }
 
 // 原因：保留旧类型别名以维持既有代码与 1621 行单测零破坏；业务背景：向后兼容引用；影响范围：hooks.ts 与既有测试。
@@ -143,8 +188,103 @@ function normalizePersistedTokenUsage(raw: unknown): PersistedTokenUsage | null 
   return normalized;
 }
 
+// 原因：生成密码学随机 ledgerEpoch 标识（ep_<12 hex>）彻底隔离账本重建前后旧请求键；业务背景：SP-01；影响范围：ensureManualSteerLedgerUnlocked。
+export function generateLedgerEpoch(): string {
+  return `ep_${randomBytes(6).toString("hex")}`;
+}
+
+// 原因：解析并校验结构化 requestId 与安全正整数毫秒时间戳；业务背景：拒绝 UUIDv4、无代次及不安全整数键；影响范围：reserveManualSteerRequest 与 triggerManualSteer。
+export function parseStructuredRequestId(
+  requestId: string,
+): { epoch: string; createdAtMs: number; hexSuffix: string } | null {
+  const trimmed = requestId.trim();
+  const match = STRUCTURED_REQUEST_ID_RE.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const epoch = match[1]!;
+  const createdAtMs = Number(match[2]!);
+  const hexSuffix = match[3]!;
+  if (!Number.isSafeInteger(createdAtMs) || createdAtMs <= 0) {
+    return null;
+  }
+  return { epoch, createdAtMs, hexSuffix };
+}
+
+// 原因：校验并归一化持久化 AutoSteerInfo 快照；业务背景：防止 manualSteerRequests 中嵌套损坏 autoSteer 污染读盘；影响范围：normalizeParsedState。
+function normalizeManualAutoSteerInfo(raw: unknown): AutoSteerInfo | null {
+  if (!isPlainRecord(raw)) return null;
+  if (raw.turnId !== null && typeof raw.turnId !== "string") return null;
+  if (
+    typeof raw.count !== "number" ||
+    !Number.isInteger(raw.count) ||
+    raw.count < 0 ||
+    raw.count > 2
+  ) {
+    return null;
+  }
+  if (
+    typeof raw.maxPerTurn !== "number" ||
+    !Number.isInteger(raw.maxPerTurn) ||
+    raw.maxPerTurn < 1 ||
+    raw.maxPerTurn > 2
+  ) {
+    return null;
+  }
+  if (raw.lastSteerAt !== null && typeof raw.lastSteerAt !== "string") return null;
+  if (raw.lastIssueKey !== null && typeof raw.lastIssueKey !== "string") return null;
+  return {
+    turnId: raw.turnId,
+    count: raw.count,
+    maxPerTurn: raw.maxPerTurn,
+    lastSteerAt: raw.lastSteerAt,
+    lastIssueKey: raw.lastIssueKey,
+  };
+}
+
+// 原因：仅对终态 manualSteerRequests 按 updatedAt/createdAtMs 升序淘汰至上限内并单调推进水位，严禁淘汰任何 reserved_pre_send；业务背景：DEC-MOB001-session-dock-04；影响范围：compactManualSteerLedger。
+function compactManualSteerLedger(
+  requests: Record<string, ManualSteerRequestRecord>,
+  oldestRetainedCreatedAtMs: number | null,
+  maxEntries = MANUAL_STEER_LEDGER_MAX_ENTRIES,
+): {
+  requests: Record<string, ManualSteerRequestRecord>;
+  oldestRetainedCreatedAtMs: number | null;
+  evictedCount: number;
+} {
+  const entries = Object.values(requests);
+  if (entries.length <= maxEntries) {
+    return { requests, oldestRetainedCreatedAtMs, evictedCount: 0 };
+  }
+  const terminal = entries
+    .filter((entry) => entry.status !== "reserved_pre_send")
+    .sort((a, b) => a.updatedAt - b.updatedAt || a.createdAtMs - b.createdAtMs || a.requestId.localeCompare(b.requestId));
+
+  const nextRequests: Record<string, ManualSteerRequestRecord> = { ...requests };
+  let nextOldest = oldestRetainedCreatedAtMs;
+  let needToEvict = entries.length - maxEntries;
+  let evictedCount = 0;
+
+  for (const candidate of terminal) {
+    if (needToEvict <= 0) break;
+    delete nextRequests[candidate.requestId];
+    nextOldest = nextOldest === null ? candidate.createdAtMs : Math.max(nextOldest, candidate.createdAtMs);
+    needToEvict--;
+    evictedCount++;
+  }
+
+  return {
+    requests: nextRequests,
+    oldestRetainedCreatedAtMs: nextOldest,
+    evictedCount,
+  };
+}
+
 // 原因：规范化并严格校验已解析的 JSON 对象结构与内部字段类型；业务背景：防止类型损坏字段被误视为空态并在后续写回时覆盖历史（触发 corrupt 写隔离）；影响范围：readStateFileUnlocked。
-function normalizeParsedState(parsed: Record<string, unknown>): PersistedSessionDockState | null {
+function normalizeParsedState(
+  parsed: Record<string, unknown>,
+  nowMs = Date.now(),
+): { state: PersistedSessionDockState; prunedCorruptManualSteer: boolean } | null {
   if (parsed.version !== undefined && parsed.version !== 1) {
     return null;
   }
@@ -253,11 +393,129 @@ function normalizeParsedState(parsed: Record<string, unknown>): PersistedSession
     state.autoSteerRecords = autoSteerRecords;
   }
 
-  return state;
+  // 原因：解析可选手动 Steer 账本元数据与单条剔除损坏记录并单调推进 lastCorruptPrunedAtMs；业务背景：损坏局部账本条目只剔除并锁死旧水位，绝不破坏 v1 主结构读取；影响范围：normalizeParsedState。
+  let prunedCorruptManualSteer = false;
+  let nextLastCorruptPrunedAtMs: number | null =
+    typeof parsed.lastCorruptPrunedAtMs === "number" &&
+    Number.isSafeInteger(parsed.lastCorruptPrunedAtMs) &&
+    parsed.lastCorruptPrunedAtMs >= 0
+      ? parsed.lastCorruptPrunedAtMs
+      : null;
+
+  if (parsed.ledgerVersion === 1) {
+    state.ledgerVersion = 1;
+  }
+  if (typeof parsed.ledgerEpoch === "string" && LEDGER_EPOCH_RE.test(parsed.ledgerEpoch)) {
+    state.ledgerEpoch = parsed.ledgerEpoch;
+  }
+  if (
+    typeof parsed.ledgerInitializedAtMs === "number" &&
+    Number.isSafeInteger(parsed.ledgerInitializedAtMs) &&
+    parsed.ledgerInitializedAtMs >= 0
+  ) {
+    state.ledgerInitializedAtMs = parsed.ledgerInitializedAtMs;
+  }
+  if (parsed.oldestRetainedCreatedAtMs === null) {
+    state.oldestRetainedCreatedAtMs = null;
+  } else if (
+    typeof parsed.oldestRetainedCreatedAtMs === "number" &&
+    Number.isSafeInteger(parsed.oldestRetainedCreatedAtMs) &&
+    parsed.oldestRetainedCreatedAtMs >= 0
+  ) {
+    state.oldestRetainedCreatedAtMs = parsed.oldestRetainedCreatedAtMs;
+  }
+
+  if (parsed.manualSteerRequests !== undefined) {
+    if (!isPlainRecord(parsed.manualSteerRequests)) {
+      prunedCorruptManualSteer = true;
+      nextLastCorruptPrunedAtMs = Math.max(nextLastCorruptPrunedAtMs ?? 0, nowMs);
+      // 原因：当持久化 manualSteerRequests 非普通对象（损坏）时，同步清除账本代次与水位元数据，迫使写队列原子重建新 epoch（CR P1-4）；业务背景：防止保留旧 epoch/空映射放行脏重放；影响范围：normalizeParsedState。
+      delete state.ledgerVersion;
+      delete state.ledgerEpoch;
+      delete state.ledgerInitializedAtMs;
+      delete state.oldestRetainedCreatedAtMs;
+      delete state.manualSteerRequests;
+    } else {
+      const manualSteerRequests: Record<string, ManualSteerRequestRecord> = {};
+      for (const [key, rawEntry] of Object.entries(parsed.manualSteerRequests)) {
+        const entry = isPlainRecord(rawEntry) ? rawEntry : null;
+        const autoSteer = entry ? normalizeManualAutoSteerInfo(entry.autoSteer) : null;
+        const statusValid =
+          entry &&
+          (entry.status === "reserved_pre_send" ||
+            entry.status === "rejected_pre_send" ||
+            entry.status === "sent" ||
+            entry.status === "unknown_after_send");
+        if (
+          !entry ||
+          !statusValid ||
+          typeof entry.requestId !== "string" ||
+          entry.requestId !== key ||
+          !parseStructuredRequestId(entry.requestId) ||
+          typeof entry.hostId !== "string" ||
+          !entry.hostId ||
+          typeof entry.agentId !== "string" ||
+          !entry.agentId ||
+          (entry.parentAgentId !== null && typeof entry.parentAgentId !== "string") ||
+          typeof entry.expectedTurnId !== "string" ||
+          !entry.expectedTurnId ||
+          (entry.issueKey !== null && typeof entry.issueKey !== "string") ||
+          typeof entry.payloadHash !== "string" ||
+          !entry.payloadHash ||
+          typeof entry.code !== "string" ||
+          typeof entry.message !== "string" ||
+          (entry.executed !== null && typeof entry.executed !== "boolean") ||
+          !autoSteer ||
+          typeof entry.createdAtMs !== "number" ||
+          !Number.isSafeInteger(entry.createdAtMs) ||
+          entry.createdAtMs <= 0 ||
+          typeof entry.updatedAt !== "number" ||
+          !Number.isSafeInteger(entry.updatedAt) ||
+          entry.updatedAt < 0
+        ) {
+          prunedCorruptManualSteer = true;
+          const maybeCreated =
+            entry && typeof entry.createdAtMs === "number" && Number.isSafeInteger(entry.createdAtMs) && entry.createdAtMs > 0
+              ? entry.createdAtMs
+              : 0;
+          nextLastCorruptPrunedAtMs = Math.max(nextLastCorruptPrunedAtMs ?? 0, nowMs, maybeCreated);
+          continue;
+        }
+        manualSteerRequests[key] = {
+          requestId: entry.requestId,
+          hostId: entry.hostId,
+          agentId: entry.agentId,
+          parentAgentId: entry.parentAgentId,
+          expectedTurnId: entry.expectedTurnId,
+          issueKey: entry.issueKey,
+          payloadHash: entry.payloadHash,
+          status: entry.status as SteerRequestStatus,
+          code: entry.code,
+          message: entry.message,
+          executed: entry.executed,
+          autoSteer,
+          createdAtMs: entry.createdAtMs,
+          updatedAt: entry.updatedAt,
+        };
+      }
+      state.manualSteerRequests = manualSteerRequests;
+    }
+  }
+
+  if (nextLastCorruptPrunedAtMs !== null) {
+    state.lastCorruptPrunedAtMs = nextLastCorruptPrunedAtMs;
+  } else if (parsed.lastCorruptPrunedAtMs === null) {
+    state.lastCorruptPrunedAtMs = null;
+  }
+
+  return { state, prunedCorruptManualSteer };
 }
 
 // 原因：拆分底层无锁读取函数，绝不进入 stateWriteQueue 队列；业务背景：闭合 updateState 首写触发迁移时的队列自锁漏洞；影响范围：state.ts 读写核心。
-export async function readStateFileUnlocked(filePath: string): Promise<ReadStateFileResult> {
+export async function readStateFileUnlocked(
+  filePath: string,
+  nowMs = Date.now(),
+): Promise<ReadStateFileResult & { prunedCorruptManualSteer?: boolean }> {
   try {
     const raw = await readFile(filePath, "utf8");
     if (!raw.trim()) {
@@ -267,11 +525,15 @@ export async function readStateFileUnlocked(filePath: string): Promise<ReadState
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { ok: false, reason: "corrupt" };
     }
-    const normalized = normalizeParsedState(parsed as Record<string, unknown>);
+    const normalized = normalizeParsedState(parsed as Record<string, unknown>, nowMs);
     if (!normalized) {
       return { ok: false, reason: "corrupt" };
     }
-    return { ok: true, state: normalized };
+    return {
+      ok: true,
+      state: normalized.state,
+      ...(normalized.prunedCorruptManualSteer ? { prunedCorruptManualSteer: true } : {}),
+    };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT") {
@@ -302,6 +564,33 @@ async function atomicWriteAndVerifyState(
   };
   if (state.autoSteerRecords && Object.keys(state.autoSteerRecords).length > 0) {
     compacted.autoSteerRecords = pruneRecordMap(state.autoSteerRecords, MAX_STATE_ENTRIES);
+  }
+  // 原因：写盘时保留手动 Steer 账本元数据与请求映射，并按只淘汰终态策略维持 <= 64 条有界容量；业务背景：防止旧版写盘白名单漏拷新字段；影响范围：atomicWriteAndVerifyState。
+  if (state.ledgerVersion !== undefined) {
+    compacted.ledgerVersion = state.ledgerVersion;
+  }
+  if (state.ledgerEpoch !== undefined) {
+    compacted.ledgerEpoch = state.ledgerEpoch;
+  }
+  if (state.ledgerInitializedAtMs !== undefined) {
+    compacted.ledgerInitializedAtMs = state.ledgerInitializedAtMs;
+  }
+  if (state.oldestRetainedCreatedAtMs !== undefined) {
+    compacted.oldestRetainedCreatedAtMs = state.oldestRetainedCreatedAtMs;
+  }
+  if (state.lastCorruptPrunedAtMs !== undefined) {
+    compacted.lastCorruptPrunedAtMs = state.lastCorruptPrunedAtMs;
+  }
+  if (state.manualSteerRequests !== undefined) {
+    const pruned = compactManualSteerLedger(
+      state.manualSteerRequests,
+      compacted.oldestRetainedCreatedAtMs ?? null,
+      MANUAL_STEER_LEDGER_MAX_ENTRIES,
+    );
+    compacted.manualSteerRequests = pruned.requests;
+    if (pruned.oldestRetainedCreatedAtMs !== null || compacted.oldestRetainedCreatedAtMs === null) {
+      compacted.oldestRetainedCreatedAtMs = pruned.oldestRetainedCreatedAtMs;
+    }
   }
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
@@ -347,6 +636,23 @@ export function mergeDockStates(
           ...(primary.autoSteerRecords ?? {}),
         }
       : undefined;
+  const mergedManualRequests =
+    primary.manualSteerRequests || secondary.manualSteerRequests
+      ? {
+          ...(secondary.manualSteerRequests ?? {}),
+          ...(primary.manualSteerRequests ?? {}),
+        }
+      : undefined;
+  const ledgerEpoch = primary.ledgerEpoch ?? secondary.ledgerEpoch;
+  const ledgerInitializedAtMs = primary.ledgerInitializedAtMs ?? secondary.ledgerInitializedAtMs;
+  const oldestRetainedCreatedAtMs =
+    primary.oldestRetainedCreatedAtMs !== undefined
+      ? primary.oldestRetainedCreatedAtMs
+      : secondary.oldestRetainedCreatedAtMs;
+  const lastCorruptPrunedAtMs =
+    primary.lastCorruptPrunedAtMs !== undefined
+      ? primary.lastCorruptPrunedAtMs
+      : secondary.lastCorruptPrunedAtMs;
   return {
     version: 1,
     dispatchedChildren: {
@@ -358,6 +664,12 @@ export function mergeDockStates(
       ...primary.reportedTurns,
     },
     ...(mergedAutoSteer ? { autoSteerRecords: mergedAutoSteer } : {}),
+    ...(primary.ledgerVersion || secondary.ledgerVersion ? { ledgerVersion: 1 as const } : {}),
+    ...(ledgerEpoch ? { ledgerEpoch } : {}),
+    ...(ledgerInitializedAtMs !== undefined ? { ledgerInitializedAtMs } : {}),
+    ...(oldestRetainedCreatedAtMs !== undefined ? { oldestRetainedCreatedAtMs } : {}),
+    ...(lastCorruptPrunedAtMs !== undefined ? { lastCorruptPrunedAtMs } : {}),
+    ...(mergedManualRequests ? { manualSteerRequests: mergedManualRequests } : {}),
   };
 }
 
@@ -397,12 +709,47 @@ export function buildTurnReportKey(childAgentId: string, turnId: string): string
   return `${childAgentId}:${turnId}`;
 }
 
-// 原因：定义 StateStore 可选构造配置（支持注入旧目录、日志与读后验真桩）；业务背景：便于测试隔离且绝不污染真实 ~/.paseo/plugin-data；影响范围：SessionDockStateStore。
+// 原因：定义 StateStore 可选构造配置（支持注入旧目录、时钟、日志与读后验真桩）；业务背景：便于测试隔离且绝不污染真实 ~/.paseo/plugin-data；影响范围：SessionDockStateStore。
 export interface SessionDockStateStoreOptions {
   legacyBaseDir?: string;
+  now?: () => number;
   logger?: Pick<Console, "info" | "warn" | "error">;
   verifyReadAfterWrite?: (filePath: string) => Promise<ReadStateFileResult>;
 }
+
+// 原因：定义原子预占结果联合类型；业务背景：在 stateWriteQueue 锁内一次完成重放、冲突、过期、满额与预占判定；影响范围：reserveManualSteerRequest 与 triggerManualSteer。
+export type ReserveManualSteerResult =
+  | {
+      action: "reserved";
+      record: ManualSteerRequestRecord;
+      state: PersistedSessionDockState;
+      metadata: ManualSteerLedgerMetadata;
+    }
+  | {
+      action: "replay";
+      existing: ManualSteerRequestRecord;
+      metadata: ManualSteerLedgerMetadata;
+    }
+  | {
+      action: "conflict";
+      existing: ManualSteerRequestRecord;
+      metadata: ManualSteerLedgerMetadata;
+    }
+  | {
+      action: "expired_or_unknown";
+      metadata: ManualSteerLedgerMetadata;
+    }
+  | {
+      action: "full_in_flight";
+      metadata: ManualSteerLedgerMetadata;
+    }
+  | {
+      action: "cooldown_rejected";
+      retryAfterMs: number;
+      record: ManualSteerRequestRecord;
+      state: PersistedSessionDockState;
+      metadata: ManualSteerLedgerMetadata;
+    };
 
 /**
  * 管理单子 Agent 内存串行锁与 `$PASEO_HOME/plugin-data/session-dock/state.json` 原子持久化去重及自动 Steer 护栏状态。
@@ -411,6 +758,7 @@ export class SessionDockStateStore {
   readonly baseDir: string;
   readonly stateFilePath: string;
   readonly legacyStateFilePath: string | null;
+  private readonly now: () => number;
   private readonly logger: Pick<Console, "info" | "warn" | "error">;
   private readonly verifyReadAfterWrite?: (filePath: string) => Promise<ReadStateFileResult>;
   private readonly childQueues = new Map<string, Promise<void>>();
@@ -425,6 +773,7 @@ export class SessionDockStateStore {
       : baseDir
         ? null
         : path.join(resolveLegacyPluginDataDir(), "state.json");
+    this.now = options?.now ?? (() => Date.now());
     this.logger = options?.logger ?? console;
     this.verifyReadAfterWrite = options?.verifyReadAfterWrite;
   }
@@ -453,10 +802,10 @@ export class SessionDockStateStore {
   }
 
   // 原因：在 stateWriteQueue 锁内执行无锁幂等迁移（仅目标不存在且旧备份合法时拷贝并保留旧文件）；业务背景：消除自锁与损坏覆写风险；影响范围：readState/updateState。
-  private async ensureMigratedUnlocked(): Promise<
+  private async ensureMigratedUnlocked(nowMs = this.now()): Promise<
     { ok: true } | { ok: false; reason: "corrupt" | "permission" | "io_error"; error?: unknown }
   > {
-    const targetRes = await readStateFileUnlocked(this.stateFilePath);
+    const targetRes = await readStateFileUnlocked(this.stateFilePath, nowMs);
     if (targetRes.ok) {
       return { ok: true };
     }
@@ -470,17 +819,19 @@ export class SessionDockStateStore {
     if (!this.legacyStateFilePath) {
       return { ok: true };
     }
-    const legacyRes = await readStateFileUnlocked(this.legacyStateFilePath);
+    const legacyRes = await readStateFileUnlocked(this.legacyStateFilePath, nowMs);
     if (legacyRes.ok) {
       // 原因：二次复查目标仍不存在后原子拷贝旧态（保留旧文件作只读备份）；业务背景：幂等防重；影响范围：迁移写入。
-      const recheck = await readStateFileUnlocked(this.stateFilePath);
+      const recheck = await readStateFileUnlocked(this.stateFilePath, nowMs);
       if (recheck.ok) {
         return { ok: true };
       }
       if (recheck.reason !== "not_found") {
         return { ok: false, reason: recheck.reason, error: recheck.error };
       }
-      await atomicWriteAndVerifyState(this.stateFilePath, legacyRes.state, this.verifyReadAfterWrite);
+      await atomicWriteAndVerifyState(this.stateFilePath, legacyRes.state, (targetPath) =>
+        this.verifyReadAfterWrite ? this.verifyReadAfterWrite(targetPath) : readStateFileUnlocked(targetPath, nowMs),
+      );
       return { ok: true };
     }
 
@@ -496,14 +847,15 @@ export class SessionDockStateStore {
 
   async readState(): Promise<PersistedSessionDockState> {
     let result = createEmptyState();
+    const nowMs = this.now();
     // 原因：通过队列化确保与并发写严格串行并先执行无锁幂等迁移；业务背景：消除首读与首写并发迁移竞态；影响范围：readState。
     const run = this.stateWriteQueue.then(async () => {
-      const mig = await this.ensureMigratedUnlocked();
+      const mig = await this.ensureMigratedUnlocked(nowMs);
       if (!mig.ok) {
         result = createEmptyState();
         return;
       }
-      const currentRes = await readStateFileUnlocked(this.stateFilePath);
+      const currentRes = await readStateFileUnlocked(this.stateFilePath, nowMs);
       if (currentRes.ok) {
         result = currentRes.state;
         return;
@@ -522,25 +874,28 @@ export class SessionDockStateStore {
     updater: (state: PersistedSessionDockState) => PersistedSessionDockState,
   ): Promise<PersistedSessionDockState> {
     let nextState = createEmptyState();
+    const nowMs = this.now();
     const run = this.stateWriteQueue.then(async () => {
       // 原因：在队列锁内直接调 ensureMigratedUnlocked 与 readStateFileUnlocked，绝不自调 readState()；业务背景：彻底根治队列自锁；影响范围：updateState。
-      const mig = await this.ensureMigratedUnlocked();
+      const mig = await this.ensureMigratedUnlocked(nowMs);
       if (!mig.ok) {
         throw new Error(`[session-dock] 状态文件异常 (${mig.reason})，已阻止盲写覆盖既有历史`);
       }
-      const currentRes = await readStateFileUnlocked(this.stateFilePath);
+      const currentRes = await readStateFileUnlocked(this.stateFilePath, nowMs);
       if (!currentRes.ok && currentRes.reason !== "not_found") {
         this.logger.error(`[session-dock] 读取现有状态失败 (${currentRes.reason})，拒绝写入覆盖`);
         throw new Error(`[session-dock] 状态文件异常 (${currentRes.reason})，已阻止盲写覆盖既有历史`);
       }
       const current = currentRes.ok ? currentRes.state : createEmptyState();
       const updated = updater(current);
-      // 原因：updater 返回同一引用表示无实际变更时跳过写盘；业务背景：防止未登记子会话在用量写入 no-op 时触发多余落盘；影响范围：updateState。
-      if (updated === current) {
+      // 原因：若仅因局部损坏账本剔除而产生净清理且 updater 返回同一引用，也须落盘持久化剔除结果与 lastCorruptPrunedAtMs；业务背景：防止重启后损坏条目复活；影响范围：updateState。
+      if (updated === current && !(currentRes.ok && currentRes.prunedCorruptManualSteer)) {
         nextState = current;
         return;
       }
-      nextState = await atomicWriteAndVerifyState(this.stateFilePath, updated, this.verifyReadAfterWrite);
+      nextState = await atomicWriteAndVerifyState(this.stateFilePath, updated, (targetPath) =>
+        this.verifyReadAfterWrite ? this.verifyReadAfterWrite(targetPath) : readStateFileUnlocked(targetPath, nowMs),
+      );
     });
     this.stateWriteQueue = run.catch(() => undefined);
     await run;
@@ -653,6 +1008,312 @@ export class SessionDockStateStore {
       };
     });
     return saved;
+  }
+
+  // 原因：确保 state.json 具备合法的账本代次 ledgerEpoch、初始化水位及映射对象，缺失或损坏时在写队列内原子重建新 epoch（CR P1-4）；业务背景：SP-01 账本重建后隔离旧代次键；影响范围：get-hud-state、get-steer-request-status、reserveManualSteerRequest。
+  async ensureManualSteerLedger(nowMs = this.now()): Promise<{
+    state: PersistedSessionDockState;
+    metadata: ManualSteerLedgerMetadata;
+  }> {
+    const state = await this.updateState((current) => {
+      const hasValidEpoch = Boolean(current.ledgerEpoch && LEDGER_EPOCH_RE.test(current.ledgerEpoch));
+      const hasValidInit =
+        typeof current.ledgerInitializedAtMs === "number" &&
+        Number.isSafeInteger(current.ledgerInitializedAtMs) &&
+        current.ledgerInitializedAtMs >= 0;
+      const hasValidRequests = isPlainRecord(current.manualSteerRequests);
+      const needRebuild =
+        !hasValidEpoch ||
+        !hasValidInit ||
+        current.ledgerVersion !== MANUAL_STEER_LEDGER_VERSION ||
+        !hasValidRequests;
+      if (!needRebuild) {
+        return current;
+      }
+      return {
+        ...current,
+        ledgerVersion: MANUAL_STEER_LEDGER_VERSION,
+        ledgerEpoch: generateLedgerEpoch(),
+        ledgerInitializedAtMs: nowMs,
+        oldestRetainedCreatedAtMs: null,
+        lastCorruptPrunedAtMs:
+          current.lastCorruptPrunedAtMs !== undefined ? current.lastCorruptPrunedAtMs : null,
+        manualSteerRequests: {},
+      };
+    });
+    return {
+      state,
+      metadata: {
+        ledgerVersion: 1,
+        ledgerEpoch: state.ledgerEpoch!,
+        ledgerInitializedAtMs: state.ledgerInitializedAtMs!,
+        oldestRetainedCreatedAtMs: state.oldestRetainedCreatedAtMs ?? null,
+        lastCorruptPrunedAtMs: state.lastCorruptPrunedAtMs ?? null,
+      },
+    };
+  }
+
+  // 原因：在 stateWriteQueue 内原子完成手动 Steer 账本重放、4 元组冲突、代次/水位/时钟检验、只淘汰终态与发前预占 reserved_pre_send；业务背景：DEC-MOB001-session-dock-04；影响范围：triggerManualSteer。
+  async reserveManualSteerRequest(params: {
+    requestId: string;
+    hostId: string;
+    agentId: string;
+    parentAgentId: string | null;
+    expectedTurnId: string;
+    issueKey: string | null;
+    payloadHash: string;
+    cooldownMs?: number;
+    nowMs?: number;
+    buildAutoSteerSnapshot: (state: PersistedSessionDockState) => AutoSteerInfo;
+  }): Promise<ReserveManualSteerResult> {
+    const nowMs = params.nowMs ?? this.now();
+    let outcome!: ReserveManualSteerResult;
+
+    await this.updateState((current) => {
+      const hasValidEpoch = Boolean(current.ledgerEpoch && LEDGER_EPOCH_RE.test(current.ledgerEpoch));
+      const hasValidInit =
+        typeof current.ledgerInitializedAtMs === "number" &&
+        Number.isSafeInteger(current.ledgerInitializedAtMs) &&
+        current.ledgerInitializedAtMs >= 0;
+      const hasValidRequests = isPlainRecord(current.manualSteerRequests);
+      // 原因：账本任一元数据缺失或 manualSteerRequests 映射丢失时统一在写队列内重建新 epoch 与空映射（CR P1-4）；业务背景：防止缺失映射后复用旧 epoch；影响范围：reserveManualSteerRequest。
+      const needRebuild =
+        !hasValidEpoch ||
+        !hasValidInit ||
+        current.ledgerVersion !== MANUAL_STEER_LEDGER_VERSION ||
+        !hasValidRequests;
+
+      const ledgerEpoch = needRebuild ? generateLedgerEpoch() : current.ledgerEpoch!;
+      const ledgerInitializedAtMs = needRebuild ? nowMs : current.ledgerInitializedAtMs!;
+      const oldestRetainedCreatedAtMs = needRebuild
+        ? null
+        : current.oldestRetainedCreatedAtMs !== undefined
+          ? current.oldestRetainedCreatedAtMs
+          : null;
+      const lastCorruptPrunedAtMs =
+        current.lastCorruptPrunedAtMs !== undefined ? current.lastCorruptPrunedAtMs : null;
+      const currentRequests = needRebuild ? {} : current.manualSteerRequests!;
+
+      const baseInitializedState: PersistedSessionDockState = needRebuild
+        ? {
+            ...current,
+            ledgerVersion: MANUAL_STEER_LEDGER_VERSION,
+            ledgerEpoch,
+            ledgerInitializedAtMs,
+            oldestRetainedCreatedAtMs,
+            lastCorruptPrunedAtMs,
+            manualSteerRequests: currentRequests,
+          }
+        : current;
+
+      const metadata: ManualSteerLedgerMetadata = {
+        ledgerVersion: 1,
+        ledgerEpoch,
+        ledgerInitializedAtMs,
+        oldestRetainedCreatedAtMs,
+        lastCorruptPrunedAtMs,
+      };
+
+      const existing = currentRequests[params.requestId];
+      if (existing) {
+        if (
+          existing.hostId !== params.hostId ||
+          existing.agentId !== params.agentId ||
+          existing.expectedTurnId !== params.expectedTurnId ||
+          existing.payloadHash !== params.payloadHash
+        ) {
+          outcome = { action: "conflict", existing, metadata };
+          return baseInitializedState;
+        }
+        outcome = { action: "replay", existing, metadata };
+        return baseInitializedState;
+      }
+
+      const parsed = parseStructuredRequestId(params.requestId);
+      if (
+        !parsed ||
+        parsed.epoch !== ledgerEpoch ||
+        parsed.createdAtMs <= ledgerInitializedAtMs ||
+        parsed.createdAtMs > nowMs + MAX_CLIENT_CLOCK_SKEW_MS ||
+        (oldestRetainedCreatedAtMs !== null && parsed.createdAtMs <= oldestRetainedCreatedAtMs) ||
+        (lastCorruptPrunedAtMs !== null && parsed.createdAtMs <= lastCorruptPrunedAtMs)
+      ) {
+        outcome = { action: "expired_or_unknown", metadata };
+        return baseInitializedState;
+      }
+
+      // 原因：64 条容量上限仅允许淘汰最旧终态记录并单调推进 oldestRetainedCreatedAtMs，严禁淘汰任何在途 reserved_pre_send；业务背景：TC-MOB001-SD-08 行 B/E；影响范围：reserveManualSteerRequest。
+      let workingRequests = currentRequests;
+      let nextOldest = oldestRetainedCreatedAtMs;
+      if (Object.keys(workingRequests).length >= MANUAL_STEER_LEDGER_MAX_ENTRIES) {
+        const compacted = compactManualSteerLedger(
+          workingRequests,
+          nextOldest,
+          MANUAL_STEER_LEDGER_MAX_ENTRIES - 1,
+        );
+        if (Object.keys(compacted.requests).length >= MANUAL_STEER_LEDGER_MAX_ENTRIES) {
+          outcome = { action: "full_in_flight", metadata };
+          return baseInitializedState;
+        }
+        workingRequests = compacted.requests;
+        nextOldest = compacted.oldestRetainedCreatedAtMs;
+      }
+
+      // 原因：在 stateWriteQueue 同一事务内串行核验同目标（agentId + expectedTurnId）最近非拒发手动 Steer 与自动 Steer 冷却窗口（CR P1-7）；业务背景：防止客户端清锁或重进后换新键在冷却期内绕过服务端冷却拦截；影响范围：reserveManualSteerRequest。
+      const cooldownMs =
+        typeof params.cooldownMs === "number" && Number.isFinite(params.cooldownMs) && params.cooldownMs > 0
+          ? params.cooldownMs
+          : 0;
+      if (cooldownMs > 0) {
+        let latestSteerAtMs: number | null = null;
+        for (const rec of Object.values(currentRequests)) {
+          if (
+            rec.agentId === params.agentId &&
+            rec.expectedTurnId === params.expectedTurnId &&
+            rec.status !== "rejected_pre_send"
+          ) {
+            latestSteerAtMs =
+              latestSteerAtMs === null ? rec.updatedAt : Math.max(latestSteerAtMs, rec.updatedAt);
+          }
+        }
+        const autoRec = current.autoSteerRecords?.[params.agentId];
+        if (autoRec && autoRec.turnId === params.expectedTurnId && autoRec.status !== "failed") {
+          const autoAt = Math.max(autoRec.lastAttemptAt, autoRec.lastSteerAt);
+          if (autoAt > 0) {
+            latestSteerAtMs =
+              latestSteerAtMs === null ? autoAt : Math.max(latestSteerAtMs, autoAt);
+          }
+        }
+        if (latestSteerAtMs !== null && nowMs - latestSteerAtMs < cooldownMs) {
+          // 原因：计算并返回剩余冷却毫秒数（至少 1ms），供客户端在同回合原告警冷却到期后恢复可发（Plan A 项 1）；影响范围：reserveManualSteerRequest。
+          const retryAfterMs = Math.max(1, Math.ceil(cooldownMs - (nowMs - latestSteerAtMs)));
+          const remainSec = Math.max(1, Math.ceil(retryAfterMs / 1000));
+          const inferredParentId =
+            params.parentAgentId ?? current.dispatchedChildren[params.agentId]?.parentAgentId ?? null;
+          const autoSteerSnapshot = params.buildAutoSteerSnapshot(current);
+          const rejectedRecord: ManualSteerRequestRecord = {
+            requestId: params.requestId,
+            hostId: params.hostId,
+            agentId: params.agentId,
+            parentAgentId: inferredParentId,
+            expectedTurnId: params.expectedTurnId,
+            issueKey: params.issueKey,
+            payloadHash: params.payloadHash,
+            status: "rejected_pre_send",
+            code: "NO_ACTIVE_ISSUE",
+            message: `当前目标同回合处于 Steer 冷却期内（剩余约 ${remainSec}s），暂不允许重复纠偏`,
+            executed: false,
+            autoSteer: autoSteerSnapshot,
+            createdAtMs: parsed.createdAtMs,
+            updatedAt: nowMs,
+          };
+          const nextMetadata: ManualSteerLedgerMetadata = {
+            ledgerVersion: 1,
+            ledgerEpoch,
+            ledgerInitializedAtMs,
+            oldestRetainedCreatedAtMs: nextOldest,
+            lastCorruptPrunedAtMs,
+          };
+          const nextState: PersistedSessionDockState = {
+            ...baseInitializedState,
+            oldestRetainedCreatedAtMs: nextOldest,
+            manualSteerRequests: {
+              ...workingRequests,
+              [params.requestId]: rejectedRecord,
+            },
+          };
+          outcome = {
+            action: "cooldown_rejected",
+            retryAfterMs,
+            record: rejectedRecord,
+            state: nextState,
+            metadata: nextMetadata,
+          };
+          return nextState;
+        }
+      }
+
+      const inferredParentId =
+        params.parentAgentId ?? current.dispatchedChildren[params.agentId]?.parentAgentId ?? null;
+      const autoSteerSnapshot = params.buildAutoSteerSnapshot(current);
+      const record: ManualSteerRequestRecord = {
+        requestId: params.requestId,
+        hostId: params.hostId,
+        agentId: params.agentId,
+        parentAgentId: inferredParentId,
+        expectedTurnId: params.expectedTurnId,
+        issueKey: params.issueKey,
+        payloadHash: params.payloadHash,
+        status: "reserved_pre_send",
+        code: "SEND_IN_PROGRESS",
+        message: "该纠偏请求正在处理中，请稍后刷新核对状态",
+        executed: null,
+        autoSteer: autoSteerSnapshot,
+        createdAtMs: parsed.createdAtMs,
+        updatedAt: nowMs,
+      };
+
+      const nextMetadata: ManualSteerLedgerMetadata = {
+        ledgerVersion: 1,
+        ledgerEpoch,
+        ledgerInitializedAtMs,
+        oldestRetainedCreatedAtMs: nextOldest,
+        lastCorruptPrunedAtMs,
+      };
+      const nextState: PersistedSessionDockState = {
+        ...baseInitializedState,
+        oldestRetainedCreatedAtMs: nextOldest,
+        manualSteerRequests: {
+          ...workingRequests,
+          [params.requestId]: record,
+        },
+      };
+      outcome = { action: "reserved", record, state: nextState, metadata: nextMetadata };
+      return nextState;
+    });
+
+    return outcome;
+  }
+
+  // 原因：在 stateWriteQueue 内更新手动 Steer 账本记录终态（rejected_pre_send / sent / unknown_after_send）；业务背景：保证原子持久化并保留其余账本水位；影响范围：triggerManualSteer。
+  async finalizeManualSteerRequest(
+    requestId: string,
+    update: {
+      status: Exclude<SteerRequestStatus, "reserved_pre_send">;
+      code: string;
+      message: string;
+      executed: boolean | null;
+      parentAgentId?: string | null;
+      autoSteer: AutoSteerInfo;
+      nowMs?: number;
+    },
+  ): Promise<ManualSteerRequestRecord | null> {
+    const nowMs = update.nowMs ?? this.now();
+    let updatedRecord: ManualSteerRequestRecord | null = null;
+    await this.updateState((current) => {
+      const existing = current.manualSteerRequests?.[requestId];
+      if (!existing) {
+        return current;
+      }
+      updatedRecord = {
+        ...existing,
+        ...(update.parentAgentId !== undefined ? { parentAgentId: update.parentAgentId } : {}),
+        status: update.status,
+        code: update.code,
+        message: update.message,
+        executed: update.executed,
+        autoSteer: update.autoSteer,
+        updatedAt: nowMs,
+      };
+      return {
+        ...current,
+        manualSteerRequests: {
+          ...(current.manualSteerRequests ?? {}),
+          [requestId]: updatedRecord,
+        },
+      };
+    });
+    return updatedRecord;
   }
 }
 

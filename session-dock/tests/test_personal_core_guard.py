@@ -441,6 +441,86 @@ class PersonalCoreGuardSessionDockTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PASEO_HOME": str(self.paseo_home), "PASEO_AGENT_ID": "child-with-usage"}, clear=True):
             self.assertTrue(guard._is_paseo_dispatched_child())
 
+    def test_extended_v1_state_with_manual_steer_requests_and_ledger_epoch(self) -> None:
+        # 原因：验证旧版 v1 夹具与含 manualSteerRequests/ledgerEpoch/水位/autoSteerRecords 的扩展 v1 夹具均能被真实 guard 正确分类；业务背景：TC-MOB001-SD-12 / EVID-26；影响范围：personal_core_guard.py 向后兼容性。
+        shared_children = {
+            "c01": {
+                "parentAgentId": "p01",
+                "createdAt": "2026-12-02T10:00:00.000Z",
+            }
+        }
+        shared_turns = {
+            "c01:turn_9": {
+                "parentAgentId": "p01",
+                "status": "completed",
+                "finishedAt": "2026-12-02T10:05:00.000Z",
+            }
+        }
+
+        legacy_home = self.paseo_home / "legacy-v1-home"
+        legacy_state_path = legacy_home / "plugin-data" / "session-dock" / "state.json"
+        _write_state(legacy_state_path, shared_children, shared_turns)
+
+        extended_home = self.paseo_home / "extended-v1-home"
+        extended_state_path = extended_home / "plugin-data" / "session-dock" / "state.json"
+        extended_state_path.parent.mkdir(parents=True, exist_ok=True)
+        extended_payload = {
+            "version": 1,
+            "dispatchedChildren": shared_children,
+            "reportedTurns": shared_turns,
+            "autoSteerRecords": {
+                "p01": {
+                    "status": "sent",
+                    "lastSteerAt": 1764652800000,
+                    "lastAttemptAt": 1764652800000,
+                    "turnId": "turn_9",
+                    "turnCount": 1,
+                    "lastIssueKey": "looping:same:read_file",
+                }
+            },
+            "ledgerVersion": 1,
+            "ledgerEpoch": "ep_9a1b2c3d4e5f",
+            "ledgerInitializedAtMs": 1764652790000,
+            "oldestRetainedCreatedAtMs": 1764652795000,
+            "lastCorruptPrunedAtMs": 1764652796000,
+            "manualSteerRequests": {
+                "steer_ep_9a1b2c3d4e5f_1764652800000_a1b2c3d4e5f6": {
+                    "requestId": "steer_ep_9a1b2c3d4e5f_1764652800000_a1b2c3d4e5f6",
+                    "hostId": "H1",
+                    "agentId": "c01",
+                    "parentAgentId": "p01",
+                    "expectedTurnId": "turn_9",
+                    "issueKey": "looping:same:read_file",
+                    "payloadHash": "deadbeefcafebabe",
+                    "status": "sent",
+                    "code": "OK",
+                    "message": "已发送手动纠偏指令",
+                    "executed": True,
+                    "autoSteer": {
+                        "turnId": "turn_9",
+                        "count": 1,
+                        "maxPerTurn": 2,
+                        "lastSteerAt": "2026-12-02T10:00:00.000Z",
+                        "lastIssueKey": "looping:same:read_file",
+                    },
+                    "createdAtMs": 1764652800000,
+                    "updatedAt": 1764652800500,
+                }
+            },
+        }
+        extended_state_path.write_text(json.dumps(extended_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        for label, home_dir, expected_path in (
+            ("legacy-v1", legacy_home, legacy_state_path),
+            ("extended-v1", extended_home, extended_state_path),
+        ):
+            with mock.patch.dict(os.environ, {"PASEO_HOME": str(home_dir), "PASEO_AGENT_ID": "p01"}, clear=True):
+                self.assertEqual(Path(guard._resolve_dock_state_path()), expected_path, msg=f"{label} state path mismatch")
+                self.assertFalse(guard.detect_subagent({"transcriptPath": ""}, None), msg=f"{label} p01 should be main")
+            with mock.patch.dict(os.environ, {"PASEO_HOME": str(home_dir), "PASEO_AGENT_ID": "c01"}, clear=True):
+                self.assertEqual(Path(guard._resolve_dock_state_path()), expected_path, msg=f"{label} child path mismatch")
+                self.assertTrue(guard.detect_subagent({"transcriptPath": ""}, None), msg=f"{label} c01 should be subagent")
+
 
 if __name__ == "__main__":
     unittest.main()

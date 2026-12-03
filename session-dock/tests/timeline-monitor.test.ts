@@ -8,7 +8,8 @@ import {
   type MonitorTimelineEventLike,
   type MonitorTimelineRefetchResult,
 } from "../client/timeline-monitor";
-import { getHudStateRpc, refreshSummaryRpc, triggerSteerRpc } from "../shared/rpc";
+import { resetSteerAndArchiveLocksForTest } from "../client/steer-lock-store";
+import { LEDGER_EPOCH_RE, getHudStateRpc, refreshSummaryRpc, triggerSteerRpc } from "../shared/rpc";
 
 function makeToolCallItem(
   callId: string,
@@ -1453,5 +1454,292 @@ test("CR P1-2 残留: 子槽旧回合 turn-old 两次失败、当前活跃回合
     );
   } finally {
     monitor.dispose();
+  }
+});
+
+test("CR P1-1 回归: refreshSummary 仅返回摘要字段时不抹除已建立账本能力，triggerSteer 仍携带 ledgerEpoch requestId；未知能力绝不降级 legacy", async () => {
+  resetSteerAndArchiveLocksForTest();
+  let nowMs = 1_764_652_800_000;
+  const ledgerEpoch = "ep_aabbccddeeff";
+  let hudOk = true;
+  let summaryExplicitLegacy = false;
+  const triggerInputs: Array<Record<string, unknown>> = [];
+
+  const mock = createMockMonitorClient({
+    refetchImpl: async () => ({
+      epoch: "ep-p1-1",
+      agent: { status: "running", activeTurn: { turnId: "turn-1" } },
+      entries: [],
+    }),
+    rpcImpl: async (method, input) => {
+      if (method === getHudStateRpc.name) {
+        if (!hudOk) {
+          return { ok: false, code: "INVALID_TARGET", message: "unavailable", state: null };
+        }
+        return {
+          ok: true,
+          code: "OK",
+          message: "ok",
+          supportsRequestLedger: true,
+          ledgerEpoch,
+          state: {
+            agentId: "main-p1-1",
+            summary: null,
+            summaryRunning: false,
+            autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+            supportsRequestLedger: true,
+            ledgerEpoch,
+          },
+        };
+      }
+      if (method === refreshSummaryRpc.name) {
+        return {
+          ok: true,
+          code: "OK",
+          message: "ok",
+          state: {
+            agentId: "main-p1-1",
+            summary: {
+              goal: "完成 CR 修复",
+              progress_done: "已阅读",
+              progress_current: "改码中",
+              blocked: null,
+              updatedAt: nowMs,
+            },
+            summaryRunning: false,
+            autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+            ...(summaryExplicitLegacy ? { supportsRequestLedger: false } : {}),
+          },
+        };
+      }
+      if (method === triggerSteerRpc.name) {
+        const req = input as Record<string, unknown>;
+        triggerInputs.push(req);
+        return {
+          ok: true,
+          code: "OK",
+          message: "sent",
+          ...(typeof req.requestId === "string"
+            ? { requestId: req.requestId, replayed: false, executed: true, outcome: "sent" }
+            : {}),
+          autoSteer: { turnId: "turn-1", count: 1, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+        };
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    hostId: "H-P1-1",
+    now: () => nowMs,
+    pollIntervalMs: 0,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    // 1) 未获知账本能力（hudOk=false 维持 unknown）时，triggerSteer 禁止降级为无 requestId 的 legacy 请求
+    hudOk = false;
+    monitor.setActiveAgent("main-p1-1", { status: "running", activeTurn: { turnId: "turn-1" } });
+    await flushMicrotasks();
+    const blockedUnknown = await monitor.triggerSteer("main-p1-1", "turn-1", "looping:same:k1");
+    assert.equal(blockedUnknown, null);
+    assert.equal(triggerInputs.length, 0);
+    assert.equal(monitor.getSnapshot().steerPending, false);
+    assert.ok(monitor.getSnapshot().steerError);
+
+    // 2) 建立账本能力后执行仅含摘要字段的 refreshSummary，仍保留 ledgerEpoch 并携带结构化 requestId
+    hudOk = true;
+    nowMs += 1_000;
+    await monitor.refreshSummary("main-p1-1");
+    // 先切走再切回以触发 getHudState 获取账本能力，再刷新仅摘要字段的 refreshSummary
+    monitor.setActiveAgent("other-p1-1", { status: "running", activeTurn: { turnId: "turn-x" } });
+    monitor.setActiveAgent("main-p1-1", { status: "running", activeTurn: { turnId: "turn-1" } });
+    await flushMicrotasks();
+
+    const summaryRes = await monitor.refreshSummary("main-p1-1");
+    assert.equal(summaryRes?.ok, true);
+    assert.equal(monitor.getSnapshot().remoteState?.supportsRequestLedger, true);
+    assert.equal(monitor.getSnapshot().remoteState?.ledgerEpoch, ledgerEpoch);
+
+    const steerRes = await monitor.triggerSteer("main-p1-1", "turn-1", "looping:same:k1");
+    assert.equal(steerRes?.ok, true);
+    assert.equal(triggerInputs.length, 1);
+    const reqId = triggerInputs[0]?.requestId;
+    assert.equal(typeof reqId, "string");
+    assert.ok(LEDGER_EPOCH_RE.test(ledgerEpoch));
+    assert.match(String(reqId), new RegExp(`^steer_${ledgerEpoch}_`));
+
+    // 3) 仅当 refreshSummary 显式声明 supportsRequestLedger === false 时才降级为 legacy
+    summaryExplicitLegacy = true;
+    await monitor.refreshSummary("main-p1-1");
+    const legacyRes = await monitor.triggerSteer("main-p1-1", "turn-2", "looping:same:k2");
+    assert.equal(legacyRes?.ok, true);
+    assert.equal(triggerInputs.length, 2);
+    assert.equal(triggerInputs[1]?.requestId, undefined);
+  } finally {
+    monitor.dispose();
+    resetSteerAndArchiveLocksForTest();
+  }
+});
+
+test("Plan A 项 1 回归: 服务端冷却拒绝后同回合原告警冷却期内（含换 issueKey）拦截，冷却到期后原回合原 issueKey 恢复可发", async () => {
+  resetSteerAndArchiveLocksForTest();
+  let nowMs = 1_764_652_800_000;
+  const ledgerEpoch = "ep_aabbccddeeff";
+  const triggerInputs: Array<Record<string, unknown>> = [];
+
+  const mock = createMockMonitorClient({
+    refetchImpl: async () => ({
+      epoch: "ep-cooldown-1",
+      agent: { status: "running", activeTurn: { turnId: "turn-cd-1" } },
+      entries: [],
+    }),
+    rpcImpl: async (method, input) => {
+      if (method === getHudStateRpc.name) {
+        return {
+          ok: true,
+          code: "OK",
+          message: "ok",
+          supportsRequestLedger: true,
+          ledgerEpoch,
+          state: {
+            agentId: "main-cd-1",
+            summary: null,
+            summaryRunning: false,
+            autoSteer: { turnId: "turn-cd-1", count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+            supportsRequestLedger: true,
+            ledgerEpoch,
+          },
+        };
+      }
+      if (method === triggerSteerRpc.name) {
+        const req = input as Record<string, unknown>;
+        triggerInputs.push(req);
+        if (triggerInputs.length === 1) {
+          return {
+            ok: false,
+            code: "NO_ACTIVE_ISSUE",
+            message: "当前目标同回合处于 Steer 冷却期内（剩余约 300s），暂不允许重复纠偏",
+            requestId: String(req.requestId),
+            replayed: false,
+            executed: false,
+            outcome: "rejected_pre_send",
+            retryAfterMs: 300_000,
+          };
+        }
+        return {
+          ok: true,
+          code: "OK",
+          message: "sent",
+          requestId: String(req.requestId),
+          replayed: false,
+          executed: true,
+          outcome: "sent",
+          autoSteer: {
+            turnId: "turn-cd-1",
+            count: 1,
+            maxPerTurn: 2,
+            lastSteerAt: new Date(nowMs).toISOString(),
+            lastIssueKey: String(req.issueKey ?? "looping:same:k1"),
+          },
+        };
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    hostId: "H-COOLDOWN-1",
+    now: () => nowMs,
+    pollIntervalMs: 0,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    monitor.setActiveAgent("main-cd-1", { status: "running", activeTurn: { turnId: "turn-cd-1" } });
+    await flushMicrotasks();
+
+    const firstRes = await monitor.triggerSteer("main-cd-1", "turn-cd-1", "looping:same:k1");
+    assert.equal(firstRes?.ok, false);
+    assert.equal(triggerInputs.length, 1);
+
+    // 冷却期内（+1_000ms）原 issueKey 与更换 issueKey 均不得发出写 RPC
+    nowMs += 1_000;
+    const blockedSame = await monitor.triggerSteer("main-cd-1", "turn-cd-1", "looping:same:k1");
+    assert.equal(blockedSame, null);
+    assert.equal(triggerInputs.length, 1);
+
+    const blockedSwitchedIssue = await monitor.triggerSteer("main-cd-1", "turn-cd-1", "looping:same:k2");
+    assert.equal(blockedSwitchedIssue, null);
+    assert.equal(triggerInputs.length, 1);
+
+    // 推进至冷却到期（+300_001ms），同回合与原 issueKey 恢复可发
+    nowMs += 300_001;
+    const retryRes = await monitor.triggerSteer("main-cd-1", "turn-cd-1", "looping:same:k1");
+    assert.equal(retryRes?.ok, true);
+    assert.equal(triggerInputs.length, 2);
+  } finally {
+    monitor.dispose();
+    resetSteerAndArchiveLocksForTest();
+  }
+});
+
+test("Plan A 项 3 回归: get-hud-state 返回 supportsRequestLedger=true 但缺合法 ledgerEpoch 时保持 unknown 不降级 legacy，triggerSteer 发出写 RPC 次数为 0", async () => {
+  resetSteerAndArchiveLocksForTest();
+  const nowMs = 1_764_652_800_000;
+  let steerWriteRpcCount = 0;
+
+  const mock = createMockMonitorClient({
+    refetchImpl: async () => ({
+      epoch: "ep-missing-ledger-epoch",
+      agent: { status: "running", activeTurn: { turnId: "turn-1" } },
+      entries: [],
+    }),
+    rpcImpl: async (method) => {
+      if (method === getHudStateRpc.name) {
+        return {
+          ok: true,
+          code: "OK",
+          message: "ok",
+          supportsRequestLedger: true,
+          state: {
+            agentId: "main-p1-1-miss",
+            summary: null,
+            summaryRunning: false,
+            autoSteer: { turnId: null, count: 0, maxPerTurn: 2, lastSteerAt: null, lastIssueKey: null },
+            supportsRequestLedger: true,
+          },
+        };
+      }
+      if (method === triggerSteerRpc.name) {
+        steerWriteRpcCount += 1;
+        return { ok: true, code: "OK", message: "unexpected" };
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+  });
+
+  const monitor = new SessionTimelineMonitor({
+    client: mock.client,
+    hostId: "H-P1-1-MISS",
+    now: () => nowMs,
+    pollIntervalMs: 0,
+    remotePollIntervalMs: 0,
+  });
+
+  try {
+    monitor.setActiveAgent("main-p1-1-miss", { status: "running", activeTurn: { turnId: "turn-1" } });
+    await flushMicrotasks();
+
+    const blocked = await monitor.triggerSteer("main-p1-1-miss", "turn-1", "looping:same:k1");
+    assert.equal(blocked, null);
+    assert.equal(steerWriteRpcCount, 0, "supportsRequestLedger=true 且缺合法 ledgerEpoch 时严禁降级 legacy 发出写 RPC");
+    assert.equal(monitor.getSnapshot().steerPending, false);
+    assert.ok(monitor.getSnapshot().steerError);
+  } finally {
+    monitor.dispose();
+    resetSteerAndArchiveLocksForTest();
   }
 });

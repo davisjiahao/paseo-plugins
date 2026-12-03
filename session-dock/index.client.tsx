@@ -1,12 +1,14 @@
+import * as pluginClient from "@getpaseo/plugin/client"; // 原因：运行时安全探测宿主可选注入的 useHosts Hook（CR P1-5）；影响范围：DockControllerIcon。
 import type {
   PluginButtonIconProps,
   PluginButtonRegistration,
   PluginClientContext,
+  PluginHostSummary,
   PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
-import { View } from "react-native";
+import { Platform, View } from "react-native"; // 改动原因：引入 Platform.OS 供首帧平台保守初始化（MOB001-T05）；业务背景：消除模块级硬编码 activePlatform = "web" 竞态；影响范围：index.client.tsx
 import {
   clearTrackedAgents,
   createPersistedUsageRpcFetcher,
@@ -19,6 +21,18 @@ import {
   upsertTrackedAgent,
 } from "./client/agent-store";
 import { SessionDockSettingsScreen } from "./client/settings-screen";
+import {
+  SUBAGENT_OPEN_SCREEN_ID, // 改动原因：引入 SubagentOpenScreen 路由常量、组件与统一跳转参数构造（MOB001-T07）；业务背景：DEC-MOB001-session-dock-03 三入口统一桥接；影响范围：index.client.tsx。
+  SubagentOpenScreen,
+  buildSubagentOpenParams,
+} from "./client/SubagentOpenScreen";
+import {
+  beginArchiveLock, // 改动原因：引入归档跨重进保守锁存与正向 archivedAt 核对工具（MOB001-T07）；业务背景：DEC-MOB001-session-dock-05；影响范围：archiveSubagent 与 applyAgentSnapshot。
+  confirmArchiveFromSnapshot,
+  isArchiveTargetLocked,
+  markArchiveUnknown,
+  reconcileArchiveLockForTarget,
+} from "./client/steer-lock-store";
 import { SubagentResultCard, SubagentTaskCard } from "./client/timeline-cards";
 import { SessionTimelineMonitor } from "./client/timeline-monitor";
 import {
@@ -31,13 +45,20 @@ import {
   writeDockUiState,
 } from "./client/ui-state";
 import {
+  detachSubagentDockCarrier, // 改动原因：引入纯载体清理函数用于宽屏切入 compact/非 Web 时保留多父会话记忆（MOB001-T05）；业务背景：DEC-MOB001-session-dock-01；影响范围：DockControllerIcon
   isSubagentDockMounted,
-  isWebEnvironment,
   navigateToSubagent,
   syncSubagentDock,
   unmountSubagentDock,
   type TimerHandle,
 } from "./client/web";
+import {
+  NativeSessionDockSheet, // 改动原因：引入 S1-A 一体化滚动 Sheet、运行时数据源注册及 Host 连通判定函数（MOB001-T09 / CR P1-5）；业务背景：移动端/紧凑端 popover 接入；影响范围：index.client.tsx。
+  registerNativeSheetDataSource,
+  resolveHostConnectedFromHosts,
+} from "./client/NativeSessionDockSheet";
+import { DeviceUiStoreSync } from "./client/device-ui-store-sync"; // 改动原因：原生端入口挂载设备偏好同步桥（Web 端内部自动短路返回 null，MOB001-T09）；业务背景：冷启动即水合 Q5 deviceUiSettings；影响范围：DockControllerIcon。
+import { hasWebDom, isMobileOrCompact, type PluginLayoutLike } from "./shared/layout"; // 改动原因：引入跨端共享布局与 DOM 能力守卫；业务背景：统一以 hasWebDom(layout) && !layout.compact 管控 .sd-card 挂载；影响范围：index.client.tsx
 // 原因：引入统一假阻塞清洗函数，避免缓存旧摘要中的无阻塞否定句误点亮胶囊黄灯或误置顶子任务；业务背景：模块 3 前后端统一假阻塞清洗；影响范围：index.client.tsx。
 import { normalizeBlockedText } from "./shared/hud-rules";
 import {
@@ -60,6 +81,25 @@ const COMPOSER_PILL_ID = "session-dock";
 const SETTINGS_SCREEN_ID = "session-dock-settings";
 const AGENT_PAGE_SIZE = 200;
 
+// 原因：导出统一子会话桥接屏幕 ID 与非敏感参数构造供 Sheet（T09）与时间线卡片复用（MOB001-T07）；业务背景：DEC-MOB001-session-dock-03；影响范围：Sheet 与卡片跳屏。
+export { SUBAGENT_OPEN_SCREEN_ID, buildSubagentOpenParams };
+
+// 改动原因：按 Platform.OS 与 hasWebDom 保守推导首帧平台，非 Web 或缺失 Web DOM 时绝不默认为 "web"（MOB001-T05）；业务背景：消除 startAgentSync 先于 DockControllerIcon 渲染时的首帧竞态；影响范围：contribute 初始状态
+function resolveInitialPlatform(): "ios" | "android" | "web" {
+  const hasPlatformApi = typeof Platform !== "undefined" && Platform !== null && "OS" in Platform; // 改动原因：兼容旧单测仅桩化 View 而未提供 Platform 的场景；业务背景：仅当存在 Platform.OS 时严格按其枚举值判定；影响范围：resolveInitialPlatform
+  const os = hasPlatformApi ? Platform.OS : undefined; // 改动原因：安全读取 RN Platform.OS；业务背景：防止缺少 Platform 时抛异常；影响范围：resolveInitialPlatform
+  if (os === "ios" || os === "android") {
+    return os; // 改动原因：原生端直接锁定对应平台，即使全局存在 DOM polyfill 也不误判 Web；业务背景：TC-MOB001-SD-01；影响范围：resolveInitialPlatform
+  }
+  if (os === "web") {
+    return hasWebDom({ platform: "web" }) ? "web" : "android"; // 改动原因：Platform.OS 为 web 但缺失 document/window 时保守回退非 web；业务背景：无 DOM 环境零访问；影响范围：resolveInitialPlatform
+  }
+  if (!hasPlatformApi && hasWebDom({ platform: "web" })) {
+    return "web"; // 改动原因：仅在旧环境缺失 Platform 对象且真实存在 Web DOM 时兼容既有单测；业务背景：不破坏既有 lifecycle 桩测试；影响范围：resolveInitialPlatform
+  }
+  return "android"; // 改动原因：其余未知平台或缺失 DOM 均保守不默认为 "web"；业务背景：首帧零 DOM 访问门禁；影响范围：resolveInitialPlatform
+}
+
 type AgentId = string;
 type AgentSubscriptionHandle = { release(): unknown };
 type ListenerFn = () => void;
@@ -74,10 +114,15 @@ export default function contribute(client: PluginClientContext) {
   let disposed = false;
   const agentsById = new Map<AgentId, SubagentSnapshotLike>();
   const pillsByParentId = new Map<AgentId, PluginButtonRegistration>();
-  // 原因：按 parentAgentId 缓存最近一次提交给宿主胶囊的 { title, label, visible } 签名，仅字段变化时调用 existing.update；业务背景：模块 1.3 防止流式刷新高频重建胶囊吞掉 click；影响范围：reconcilePills。
+  // 原因：按 parentAgentId 缓存最近一次提交给宿主胶囊的 { title, label, visible, behaviorKind } 签名，仅字段变化时调用 existing.update；业务背景：模块 1.3 与 MOB001-T09 跨端切换；影响范围：reconcilePills。
   const pillPayloadByParentId = new Map<
     AgentId,
-    { readonly title: string; readonly label: string; readonly visible: boolean }
+    {
+      readonly title: string;
+      readonly label: string;
+      readonly visible: boolean;
+      readonly behaviorKind: "popover" | "action";
+    }
   >();
   const archivingIds = new Set<AgentId>();
   const listeners = new Set<ListenerFn>();
@@ -85,9 +130,16 @@ export default function contribute(client: PluginClientContext) {
   let agentSubscription: AgentSubscriptionHandle | null = null;
   let unsubscribeAgentUpdates: (() => void) | null = null;
   let elapsedTimer: TimerHandle | null = null;
-  let activePlatform: "ios" | "android" | "web" = "web";
+  let activePlatform: "ios" | "android" | "web" = resolveInitialPlatform(); // 改动原因：消除硬编码 "web"，改为基于 Platform.OS 保守初始化（MOB001-T05）；业务背景：TC-MOB001-SD-01；影响范围：contribute
+  let activeCompact: boolean | null = null; // 改动原因：引入首帧未知紧凑态标志 null，首次渲染拿到真实 layout 前严禁挂载 .sd-card；业务背景：DEC-MOB001-session-dock-01；影响范围：DockControllerIcon 与载体分流
+  let activeHostId = "local"; // 改动原因：跟踪当前激活宿主的 Host ID 用于多 Host Steer/Archive 锁隔离（MOB001-T07）；业务背景：DEC-MOB001-session-dock-04/05；影响范围：archiveSubagent 与 applyAgentSnapshot
   // 原因：记录当前持有 SessionTimelineMonitor 的挂载实例 owner 令牌；业务背景：CR P1-1 确保卸载或切走时只按当前 owner 清理，不误清已接管的新主会话；影响范围：DockControllerIcon 与 syncActiveMonitorAfterStoreChange。
   let activeMonitorOwner: symbol | null = null;
+
+  // 改动原因：仅在真实 Web DOM 环境允许访问 localStorage，原生端显式传 null 彻底杜绝聚填误触；业务背景：TC-MOB001-SD-01 零 localStorage 访问红线；影响范围：computeAgentVisibility 与 toggleCollapsed
+  function resolveDockUiStorage(): null | undefined {
+    return hasWebDom({ platform: activePlatform }) ? undefined : null;
+  }
 
   // 原因：实例化客户端时间线与远端 HUD 状态监控器，仅追踪当前打开主会话；业务背景：03 §3.1；影响范围：SessionTimelineMonitor。
   const monitor = new SessionTimelineMonitor({ client });
@@ -109,6 +161,13 @@ export default function contribute(client: PluginClientContext) {
     // 原因：通过新鲜度校验后原子写入本地展示映射与全局 TrackedAgentStore；业务背景：统一实时流与分页同步写入路径；影响范围：applyAgentSnapshot。
     agentsById.set(agent.id, agent);
     upsertTrackedAgent(agent);
+    // 原因：仅在正向观测到 archivedAt != null 时把待确认归档锁迁至 confirmed_archived，普通活跃快照绝不解锁（MOB001-T07）；业务背景：DEC-MOB001-session-dock-05；影响范围：applyAgentSnapshot。
+    if (agent.archivedAt != null) {
+      confirmArchiveFromSnapshot(activeHostId, agent.id, agent, {
+        platform: activePlatform,
+        compact: activeCompact === true,
+      });
+    }
     return true;
   }
 
@@ -238,7 +297,7 @@ export default function contribute(client: PluginClientContext) {
       hasActiveAlert: alertSummary.hasActiveAlert,
       hasIncompleteTodo: Boolean(evaluation?.hasIncompleteTodo),
       activeHighIssues: alertSummary.activeHighIssues,
-    });
+    }, resolveDockUiStorage()); // 改动原因：非 Web DOM 环境透传 null 存储阻止读取 polyfill localStorage（MOB001-T05）；业务背景：TC-MOB001-SD-01；影响范围：computeAgentVisibility
 
     return {
       agent,
@@ -257,10 +316,14 @@ export default function contribute(client: PluginClientContext) {
 
   function toggleCollapsed(parentAgentId: string): void {
     // 原因：先核对逻辑展开态与 Web DOM 实际挂载状态，若逻辑为展开但 DOM 尚未挂载（如槽位查找迟滞），严禁反转为 collapsed，应保持 expanded 并立即触发重同步挂载；业务背景：模块 1.2 修复按钮首次点击状态反转无反应；影响范围：toggleCollapsed。
+    const storage = resolveDockUiStorage(); // 改动原因：按当前 Web DOM 能力决定是否读写 localStorage（MOB001-T05）；业务背景：原生端零 localStorage 访问；影响范围：toggleCollapsed
     const { alertSummary, visibility } = computeAgentVisibility(parentAgentId);
-    const prev = readDockUiState(parentAgentId);
+    const prev = readDockUiState(parentAgentId, storage);
     const nowMs = Date.now();
-    const isMountedOnWeb = !isWebEnvironment(activePlatform) || isSubagentDockMounted(parentAgentId);
+    const isMountedOnWeb =
+      !hasWebDom({ platform: activePlatform }) ||
+      activeCompact === true ||
+      isSubagentDockMounted(parentAgentId); // 改动原因：仅在非紧凑桌面 Web 且未挂载时阻止反转 collapsed，紧凑/原生模式正常切换；业务背景：MOB001-T05；影响范围：toggleCollapsed
     const next =
       visibility.cardExpanded && !isMountedOnWeb
         ? expandDockUiState(prev, nowMs)
@@ -270,7 +333,7 @@ export default function contribute(client: PluginClientContext) {
             alertSummary.activeHighIssues,
             nowMs,
           );
-    writeDockUiState(parentAgentId, next);
+    writeDockUiState(parentAgentId, next, storage);
     reconcilePills();
   }
 
@@ -290,17 +353,59 @@ export default function contribute(client: PluginClientContext) {
   async function archiveSubagent(
     subagent: SubagentSnapshotLike,
     onError: (message: string) => void,
+    hostId: string = activeHostId,
   ) {
-    if (archivingIds.has(subagent.id)) return;
+    // 原因：Host 失联期间禁用归档等全部写操作，仅保留只读展示与刷新重连（MOB001-T07）；业务背景：TC-MOB001-SD-07/09；影响范围：archiveSubagent。
+    if (!monitor.isHostConnected()) {
+      onError("Host 已失联，写操作已禁用");
+      return;
+    }
+    const layoutCtx: Partial<PluginLayoutLike> = {
+      platform: activePlatform,
+      compact: activeCompact === true,
+    };
+    // 原因：接入模块级与 Web sessionStorage 保守归档锁，超时/断连后跨重进与手动重载禁止重复提交（MOB001-T07）；业务背景：DEC-MOB001-session-dock-05；影响范围：archiveSubagent。
+    const lockStart = beginArchiveLock(hostId, subagent.id, layoutCtx);
+    if (!lockStart.allowed || archivingIds.has(subagent.id)) return;
     archivingIds.add(subagent.id);
     notifyListeners();
     try {
-      await client.paseo.agents.ref(subagent.id).archive();
-      agentsById.delete(subagent.id);
-      // 原因：本地归档删除子 Agent 后立即同步监控器释放对应子槽，不等待后续远端事件；业务背景：CR P1-1 第 2 项；影响范围：archiveSubagent。
-      syncActiveMonitorAfterStoreChange(subagent.id);
-      reconcilePills();
+      const handle = client.paseo.agents.ref(subagent.id) as {
+        id?: string;
+        archivedAt?: string | null;
+        current?: () => { archivedAt?: string | null } | null;
+        refresh?: () => Promise<{ agent?: { archivedAt?: string | null } } | null>;
+        archive: () => Promise<{ archivedAt?: string | null } | void>;
+      };
+      const archiveResult = await handle.archive();
+      const observedArchivedAt =
+        (archiveResult as { archivedAt?: string | null } | undefined)?.archivedAt ??
+        (typeof handle.archivedAt === "string" ? handle.archivedAt : null);
+      if (observedArchivedAt != null) {
+        confirmArchiveFromSnapshot(hostId, subagent.id, { archivedAt: observedArchivedAt }, layoutCtx);
+        agentsById.delete(subagent.id);
+        // 原因：本地归档删除子 Agent 后立即同步监控器释放对应子槽，不等待后续远端事件；业务背景：CR P1-1 第 2 项；影响范围：archiveSubagent。
+        syncActiveMonitorAfterStoreChange(subagent.id);
+        reconcilePills();
+      } else {
+        // 原因：归档未返回明确 archivedAt（含无 refresh 方法的旧句柄）时统一进入核对并保守落入 locked_unknown，绝不伪造归档时间戳（CR P2-1）；业务背景：DEC-MOB001-session-dock-05；影响范围：archiveSubagent。
+        const settled = await reconcileArchiveLockForTarget(
+          hostId,
+          handle as unknown as Parameters<typeof reconcileArchiveLockForTarget>[1],
+          layoutCtx,
+        );
+        if (settled?.status === "confirmed_archived") {
+          agentsById.delete(subagent.id);
+          syncActiveMonitorAfterStoreChange(subagent.id);
+          reconcilePills();
+        } else {
+          markArchiveUnknown(hostId, subagent.id, layoutCtx);
+          reconcilePills();
+        }
+      }
     } catch (error) {
+      // 原因：归档请求超时/断连致结果未知时持续保守锁存，绝不释放解锁（MOB001-T07）；业务背景：TC-MOB001-SD-09；影响范围：archiveSubagent。
+      markArchiveUnknown(hostId, subagent.id, layoutCtx);
       onError(error instanceof Error ? error.message : String(error));
     } finally {
       archivingIds.delete(subagent.id);
@@ -316,14 +421,24 @@ export default function contribute(client: PluginClientContext) {
     const anchorRef = useRef(null as unknown);
     const [, setTick] = useState(0);
     const agentId = props.context === "agent" ? props.agentId : "";
-    const platform = props.layout.platform;
+    const layout: Partial<PluginLayoutLike> | undefined = props.layout; // 改动原因：兼容旧宿主未传 layout 时按 undefined 处理（MOB001-T05）；业务背景：TC-MOB001-SD-01；影响范围：DockControllerIcon
+    const platform = layout?.platform ?? activePlatform; // 改动原因：读取宿主真实平台，缺省沿用保守初始化值；业务背景：消除首帧写死 web；影响范围：DockControllerIcon
+    const compact = layout?.compact === true; // 改动原因：读取宿主紧凑模式标志；业务背景：区分桌面宽屏与 web+compact；影响范围：DockControllerIcon
     activePlatform = platform;
-    // 原因：仅在支持 Web DOM 的环境运行 Dock 监控与挂载；原生 ios/android 无 Dock 宿主承载，避免无效点击与后台监控轮询；业务背景：移动端 P0 修复；影响范围：DockControllerIcon。
-    const webSupported = isWebEnvironment(platform);
+    activeCompact = layout ? compact : null; // 改动原因：仅在拿到真实 layout 后更新 activeCompact，之前维持 null 保守期；业务背景：拿到真实 layout 前严禁挂载 .sd-card；影响范围：DockControllerIcon
+    activeHostId = props.host?.id?.trim() || "local"; // 改动原因：同步真实 Host ID 到模块上下文及监控器用于 Steer/Archive 锁隔离（MOB001-T07）；业务背景：多 Host 隔离；影响范围：DockControllerIcon
+    monitor.setHostId(activeHostId);
+    // 原因：运行时安全探测 @getpaseo/plugin/client 是否导出 useHosts，并经 useEffect 同步 Host 在线态至 monitor（CR P1-5）；业务背景：TC-MOB001-SD-07/09；影响范围：DockControllerIcon。
+    const maybeUseHosts = (pluginClient as { useHosts?: () => readonly PluginHostSummary[] }).useHosts;
+    const hosts = typeof maybeUseHosts === "function" ? maybeUseHosts() : [];
+    const hostConnectedFromHook = resolveHostConnectedFromHosts(hosts, activeHostId);
+    useEffect(() => {
+      monitor.setHostConnected(hostConnectedFromHook);
+    }, [hostConnectedFromHook]);
+    const desktopWebCarrierActive = layout !== undefined && hasWebDom(layout) && !compact; // 改动原因：仅当真实存在 Web DOM 且非紧凑模式时激活 .sd-card 桌面载体；业务背景：DEC-MOB001-session-dock-01；影响范围：DockControllerIcon
 
     useEffect(() => {
-      if (!webSupported) return;
-      function handleStoreChange(): void {
+      function handleStoreChange(): void { // 改动原因：保证全平台（web/android/ios/compact）均保持 listeners 与每秒耗时刷新活跃（MOB001-T05）；业务背景：移动端胶囊状态灯与计数需实时更新；影响范围：DockControllerIcon
         setTick((value) => value + 1);
       }
       listeners.add(handleStoreChange);
@@ -332,15 +447,15 @@ export default function contribute(client: PluginClientContext) {
         listeners.delete(handleStoreChange);
         syncElapsedTicker();
       };
-    }, [webSupported]);
+    }, []);
 
     // 原因：先查当前会话快照并用 isMainDockAgent 校验顶层主会话资格，避免子会话详情页错误启动监工；业务背景：阶段 B2 只在主会话展示与激活监控；影响范围：DockControllerIcon。
     const currentAgent = agentId ? agentsById.get(agentId) : undefined;
     const isCurrentMainSession = Boolean(agentId && isMainDockAgent(currentAgent));
 
-    // 原因：将 SessionTimelineMonitor 生命周期及 TrackedAgentStore 主会话 LRU 保护绑定到 Web 环境且当前挂载的主会话 owner，原生端或非主会话不激活，切走/卸载时按当前 owner 与引用计数精确释放；业务背景：合并移动端 P0、CR P1-1 与 CR P1-3 修复；影响范围：DockControllerIcon。
+    // 原因：将 SessionTimelineMonitor 生命周期及 TrackedAgentStore 主会话 LRU 保护绑定到全平台当前挂载的主会话 owner，切走/卸载时按当前 owner 与引用计数精确释放（MOB001-T05）；业务背景：全平台监控同步与 CR P1-1/P1-3；影响范围：DockControllerIcon。
     useEffect(() => {
-      if (!agentId || !webSupported || !isCurrentMainSession) return;
+      if (!agentId || !isCurrentMainSession) return; // 改动原因：放开非 Web 与紧凑屏监控激活，仅要求当前为合格主会话；业务背景：全平台状态与规则评估同步；影响范围：DockControllerIcon
       // 原因：挂载当前打开的主会话时递增 LRU 保护引用计数，防止无关 Agent 写入驱逐其冻结计时与合并用量；业务背景：修复 CR P1-3；影响范围：DockControllerIcon。
       pinTrackedAgent(agentId);
       const owner = Symbol("dock-monitor-owner");
@@ -354,11 +469,11 @@ export default function contribute(client: PluginClientContext) {
           monitor.setActiveAgent(null);
         }
       };
-    }, [agentId, webSupported, isCurrentMainSession]);
+    }, [agentId, isCurrentMainSession]);
 
     const { agent, isMainSession, subagents, monitorSnap, isMonitored, remoteState, alertSummary, visibility } =
-      agentId && webSupported
-        ? computeAgentVisibility(agentId)
+      agentId
+        ? computeAgentVisibility(agentId) // 改动原因：全平台统一计算可见性与聚合告警（非 Web DOM 自动隔离 localStorage）；业务背景：保证全平台胶囊状态灯与标题准确；影响范围：DockControllerIcon
         : {
             agent: undefined,
             isMainSession: false,
@@ -377,29 +492,35 @@ export default function contribute(client: PluginClientContext) {
           };
 
     useEffect(() => {
-      if (!webSupported) {
-        // 原因：若运行中首次感知到非 Web 平台且仍有残留胶囊，立即卸载避免挂死；业务背景：移动端 P0 修复；影响范围：reconcilePills。
-        if (pillsByParentId.size > 0) {
-          reconcilePills();
+      if (!desktopWebCarrierActive) { // 改动原因：切入 web+compact、原生端或缺少 Web DOM 时仅执行纯载体清理 detachSubagentDockCarrier（MOB001-T05 / N01）；业务背景：阻断旧异步回调且保留多父会话内存与 manualState；影响范围：DockControllerIcon
+        if (agentId) {
+          detachSubagentDockCarrier(platform, agentId);
         }
         return;
       }
       if (!agentId) return;
-      // 原因：非主会话进入时直接卸载 Dock，杜绝子 Agent 详情页渲染卡片；业务背景：阶段 B2；影响范围：Dock 挂载守卫。
+      // 原因：非主会话进入时直接清理载体，杜绝子 Agent 详情页渲染卡片；业务背景：阶段 B2；影响范围：Dock 挂载守卫。
       if (!isMainSession) {
-        unmountSubagentDock(platform, agentId);
+        detachSubagentDockCarrier(platform, agentId); // 改动原因：非主会话切入仅做纯载体清理，避免误清父会话阻塞展开态；业务背景：MOB001-T05；影响范围：DockControllerIcon
         return;
       }
       // 原因：读取主会话经 agent-store 合并后的最新 Token 用量与回合计时记录并透传给 Web Dock 顶栏；业务背景：防止流式刷新丢失 I/O 明细且支持多轮本轮/总耗时展示；影响范围：syncSubagentDock。
       const mainAgentUsage = getTrackedAgentLastKnownUsage(agentId);
       const mainAgentTurnTiming = getTrackedAgentTurnTiming(agentId);
+      const lockedArchivingIds = new Set(archivingIds); // 改动原因：将保守锁存的归档目标并入禁用集合，防止重进后重复触发归档（MOB001-T07）；业务背景：DEC-MOB001-session-dock-05；影响范围：syncSubagentDock
+      for (const sub of subagents) {
+        if (isArchiveTargetLocked(props.host.id, sub.id, layout)) {
+          lockedArchivingIds.add(sub.id);
+        }
+      }
       syncSubagentDock({
         platform,
+        compact, // 改动原因：向 syncSubagentDock 透传实时 compact 标志用于载体代次与入口守卫；业务背景：DEC-MOB001-session-dock-01；影响范围：syncSubagentDock
         anchorEl: anchorRef.current,
         parentAgentId: agentId,
         visible: visibility.cardExpanded,
         subagents,
-        archivingIds,
+        archivingIds: lockedArchivingIds,
         theme: props.theme,
         hud: isMonitored
           ? {
@@ -467,22 +588,24 @@ export default function contribute(client: PluginClientContext) {
           });
         },
         onArchiveSubagent: (child) =>
-          archiveSubagent(child, (message) => toast.error(`归档失败: ${message}`)),
+          archiveSubagent(child, (message) => toast.error(`归档失败: ${message}`), props.host.id),
       });
     });
 
     useEffect(() => {
+      // 原因：当真实 layout 首次到达或宽窄/平台模式切换时立即同步胶囊 behavior（popover vs action）；业务背景：MOB001-T09；影响范围：reconcilePills。
+      reconcilePills();
+    }, [platform, compact]);
+
+    useEffect(() => {
       return () => {
         if (agentId) {
-          unmountSubagentDock(platform, agentId);
+          detachSubagentDockCarrier(platform, agentId); // 改动原因：组件卸载仅做纯载体清理，保留该父会话阻塞条展开记忆（MOB001-T05）；业务背景：切换会话再返回记忆连续；影响范围：DockControllerIcon cleanup
         }
       };
     }, [platform, agentId]);
 
-    // 原因：在所有 Hooks 之后针对非 Web 平台直接返回 null，保证 Hooks 顺序稳定且不展示无效胶囊图标；业务背景：移动端 P0 修复；影响范围：DockControllerIcon。
-    if (!webSupported) {
-      return null;
-    }
+    // 原因：全平台（web/android/ios/compact）统一渲染底部胶囊状态灯与图标，不再在原生端返回 null（MOB001-T05）；业务背景：TC-MOB001-SD-01；影响范围：DockControllerIcon。
 
     // 原因：胶囊内按主+子聚合高危告警/阻塞(红) -> 警告/真实阻塞/待关注(黄) -> 正常/运行中(绿)展示状态灯，阻塞文本经 normalizeBlockedText 过滤假阻塞；业务背景：收起态直观感知主与子任务健康度且杜绝假黄灯；影响范围：胶囊图标。
     const hasSubBlocked = subagents.some((sub) =>
@@ -506,6 +629,7 @@ export default function contribute(client: PluginClientContext) {
         }}
         style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
       >
+        <DeviceUiStoreSync />
         <View
           style={{
             width: 6,
@@ -521,17 +645,7 @@ export default function contribute(client: PluginClientContext) {
 
   function reconcilePills(): void {
     if (disposed) return;
-    // 原因：非 Web DOM 环境（如原生 ios/android）无法渲染 .sd-card 浮层，不挂载 ComposerPill 入口并回收既有注册；业务背景：移动端 P0 修复（最小方案：隐藏无效入口，保留 startAgentSync 更新 trackedAgentStore）；影响范围：addComposerPill。
-    if (!isWebEnvironment(activePlatform)) {
-      for (const registration of pillsByParentId.values()) {
-        registration.remove();
-      }
-      pillsByParentId.clear();
-      pillPayloadByParentId.clear();
-      syncElapsedTicker();
-      notifyListeners();
-      return;
-    }
+    // 改动原因：全平台（web/android/ios/compact）均允许为合格顶层主会话注册底部胶囊入口，不再因非 Web 平台提前清空回收（MOB001-T05）；业务背景：TC-MOB001-SD-01；影响范围：reconcilePills
     const allAgents = Array.from(agentsById.values());
 
     // 先移除已归档、转后台或不再具备主会话资格的父 Agent 胶囊，并清理其 Dock 阻塞展开态记忆。
@@ -581,27 +695,49 @@ export default function contribute(client: PluginClientContext) {
                 : isMainRunning
                   ? "运行中"
                   : "空闲";
-      const title = visibility.cardExpanded ? "收起会话状态" : "展开会话状态";
+      const title =
+        activePlatform !== "web" || activeCompact !== false || !hasWebDom({ platform: activePlatform })
+          ? "打开会话监控面板"
+          : visibility.cardExpanded
+            ? "收起会话状态"
+            : "展开会话状态";
+      const usePopover =
+        activeCompact === null
+          ? isMobileOrCompact({ platform: activePlatform })
+          : isMobileOrCompact({ platform: activePlatform, compact: activeCompact }) ||
+            !hasWebDom({ platform: activePlatform });
+      const behaviorKind: "popover" | "action" = usePopover ? "popover" : "action";
+      const nextBehavior = usePopover
+        ? ({ kind: "popover", Content: NativeSessionDockSheet } as const)
+        : ({
+            kind: "action",
+            onPress() {
+              toggleCollapsed(agent.id);
+            },
+          } as const);
 
       const existing = pillsByParentId.get(agent.id);
       if (existing) {
-        // 原因：仅当 { title, label, visible } 签名实际变化时才调用 existing.update，避免流式高频订阅反复重绘宿主胶囊吞掉 click；业务背景：模块 1.3；影响范围：reconcilePills。
+        // 原因：仅当 { title, label, visible, behaviorKind } 签名实际变化时才调用 existing.update，避免流式高频订阅反复重绘宿主胶囊吞掉 click；业务背景：模块 1.3 & MOB001-T09；影响范围：reconcilePills。
         const prevPayload = pillPayloadByParentId.get(agent.id);
         if (
           !prevPayload ||
           prevPayload.title !== title ||
           prevPayload.label !== label ||
-          prevPayload.visible !== visibility.pillVisible
+          prevPayload.visible !== visibility.pillVisible ||
+          prevPayload.behaviorKind !== behaviorKind
         ) {
           existing.update({
             title,
             label,
             visible: visibility.pillVisible,
+            ...(prevPayload?.behaviorKind !== behaviorKind ? { behavior: nextBehavior } : {}),
           });
           pillPayloadByParentId.set(agent.id, {
             title,
             label,
             visible: visibility.pillVisible,
+            behaviorKind,
           });
         }
       } else {
@@ -614,12 +750,7 @@ export default function contribute(client: PluginClientContext) {
             label,
             visible: visibility.pillVisible,
             icon: DockControllerIcon,
-            behavior: {
-              kind: "action",
-              onPress() {
-                toggleCollapsed(agent.id);
-              },
-            },
+            behavior: nextBehavior,
           },
         });
         pillsByParentId.set(agent.id, registration);
@@ -627,6 +758,7 @@ export default function contribute(client: PluginClientContext) {
           title,
           label,
           visible: visibility.pillVisible,
+          behaviorKind,
         });
       }
     }
@@ -734,13 +866,22 @@ export default function contribute(client: PluginClientContext) {
     }
   }
 
-  // 原因：注册宿主级 Session Dock 设置页入口；业务背景：CONTRACT-SD001-01；影响范围：Settings 导航。
+  // 原因：注册宿主级 Session Dock 设置页入口与移动端/紧凑端 SubagentOpenScreen 子会话桥接页（MOB001-T07）；业务背景：CONTRACT-SD001-01 & CONTRACT-MOB001-session-dock-03；影响范围：Settings 与 OpenScreen 导航。
   const cleanupSettingsScreen = client.addSettingsScreen({
     id: SETTINGS_SCREEN_ID,
     title: "Session Dock",
     icon: "Activity",
     Component: SessionDockSettingsScreen,
   });
+
+  const cleanupOpenSubagentScreen =
+    typeof client.addScreen === "function"
+      ? client.addScreen({
+          id: SUBAGENT_OPEN_SCREEN_ID,
+          title: "子 Agent 会话",
+          Component: SubagentOpenScreen,
+        })
+      : () => {};
 
   // 原因：实例化只读持久化 Token RPC 查询器供顶部派发卡在归档且内存缓存缺失时兜底回填；业务背景：复用 client.rpc 避免在卡片层耦合 Context；影响范围：TimelineTaskCard。
   const fetchPersistedUsage = createPersistedUsageRpcFetcher(client.rpc);
@@ -750,7 +891,13 @@ export default function contribute(client: PluginClientContext) {
     version: SUBAGENT_TASK_VERSION,
     schema: subagentTaskDataSchema,
     Component: function TimelineTaskCard(props: PluginTimelineItemProps) {
-      return <SubagentTaskCard {...props} fetchPersistedUsage={fetchPersistedUsage} />;
+      return (
+        <SubagentTaskCard
+          {...props}
+          fetchPersistedUsage={fetchPersistedUsage}
+          openScreen={client.openScreen}
+        />
+      );
     },
   });
 
@@ -759,7 +906,53 @@ export default function contribute(client: PluginClientContext) {
     version: SUBAGENT_RESULT_VERSION,
     schema: subagentResultDataSchema,
     Component: function TimelineResultCard(props: PluginTimelineItemProps) {
-      return <SubagentResultCard {...props} />;
+      return <SubagentResultCard {...props} openScreen={client.openScreen} />;
+    },
+  });
+
+  // 原因：注册 NativeSessionDockSheet 运行时数据源，供移动端/紧凑端 popover 展开时直接读取实时监控与操作回调（MOB001-T09）；业务背景：DEC-MOB001-session-dock-02；影响范围：NativeSessionDockSheet。
+  registerNativeSheetDataSource({
+    getData: (parentAgentId, hostId) => {
+      const mainAgent = parentAgentId ? (agentsById.get(parentAgentId) ?? null) : null;
+      const monitorSnap = monitor.getSnapshot();
+      const isMonitored = Boolean(parentAgentId && monitorSnap.agentId === parentAgentId);
+      const subagents = parentAgentId
+        ? getSubagentDockList(Array.from(agentsById.values()), parentAgentId)
+        : [];
+      return {
+        mainAgent,
+        subagents,
+        mainAgentUsage: parentAgentId ? getTrackedAgentLastKnownUsage(parentAgentId) : null,
+        mainAgentTurnTiming: parentAgentId ? getTrackedAgentTurnTiming(parentAgentId) : null,
+        monitorSnapshot: isMonitored ? monitorSnap : null,
+        hostConnected: monitor.isHostConnected(),
+        archivingIds: new Set(archivingIds),
+        onSteer: async (issueKey) => {
+          const turnId = monitor.getSnapshot().activeTurnId;
+          if (!turnId || !parentAgentId) return;
+          await monitor.triggerSteer(parentAgentId, turnId, issueKey);
+        },
+        onSteerSubagent: async (child, issueKey) => {
+          const subTurnId = monitor.getSnapshot().subagentEvaluations[child.id]?.activeTurnId;
+          if (!subTurnId) return;
+          await monitor.triggerSteer(child.id, subTurnId, issueKey);
+        },
+        onRefreshSummary: async () => {
+          if (!parentAgentId) return;
+          await monitor.refreshSummary(parentAgentId);
+        },
+        onRefreshSteerStatus: async (targetAgentId) => {
+          await monitor.refreshSteerLockStatus(targetAgentId);
+        },
+        onArchiveSubagent: (child) => archiveSubagent(child, () => {}, hostId),
+        openScreen: client.openScreen,
+      };
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
   });
 
@@ -767,6 +960,7 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     disposed = true;
+    registerNativeSheetDataSource(null);
     // 原因：插件整体销毁时重置当前 owner 引用并释放监控器全部订阅与定时器；业务背景：CR P1-1 生命周期收口；影响范围：contribute 清理函数。
     activeMonitorOwner = null;
     if (elapsedTimer) {
@@ -776,9 +970,10 @@ export default function contribute(client: PluginClientContext) {
     unsubscribeMonitor();
     monitor.dispose();
     cleanupSettingsScreen();
+    cleanupOpenSubagentScreen();
     cleanupTaskRenderer();
     cleanupResultRenderer();
-    unmountSubagentDock(activePlatform);
+    unmountSubagentDock(activePlatform, undefined, { purgeSessionState: true }); // 改动原因：插件整体退出时显式传入 purgeSessionState: true 彻底销毁载体与内存状态（MOB001-T05）；业务背景：区分纯载体清理与完全卸载；影响范围：contribute dispose
     unsubscribeAgentUpdates?.();
     unsubscribeAgentUpdates = null;
     const sub = agentSubscription;

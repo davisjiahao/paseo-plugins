@@ -11,12 +11,26 @@ import {
 } from "../shared/hud-rules";
 import {
   getHudStateRpc,
+  getSteerRequestStatusRpc, // 改动原因：引入只读账本回查 RPC 核销未知 Steer 状态（MOB001-T07）；业务背景：DEC-MOB001-session-dock-04；影响范围：SessionTimelineMonitor。
+  LEDGER_EPOCH_RE, // 改动原因：校验服务端账本代次正则；业务背景：生成结构化 requestId；影响范围：triggerSteer。
   refreshSummaryRpc,
   triggerSteerRpc,
   type AutoSteerInfo,
   type SessionHudRemoteState,
   type SubagentSummaryState,
 } from "../shared/rpc";
+import {
+  applySteerStatusQueryResult, // 改动原因：接入 Steer 4 态模块锁与跨重挂/切会话核对（MOB001-T07）；业务背景：TC-MOB001-SD-09；影响范围：SessionTimelineMonitor。
+  applyTriggerSteerResult,
+  beginSteerLock,
+  buildStructuredSteerRequestId,
+  getSteerLock,
+  isSteerTargetLocked,
+  markSteerUnknown,
+  reconcileSteerLocksFromHud,
+  type SteerLockContext,
+  type SteerLockEntry,
+} from "./steer-lock-store";
 import type { SubagentSnapshotLike } from "../shared/subagents";
 
 // 原因：锁定客户端时间线最大窗口与定时刷新频率；业务背景：控制评估复杂度 <= 5ms 且在阈值到达后 <= 6s 呈现在 UI；影响范围：SessionTimelineMonitor。
@@ -115,6 +129,8 @@ export interface MonitoredSubagentMeta
   readonly updatedAt?: string | number | null;
   readonly lastActivityAt?: string | number | null;
   readonly activeTurn?: { readonly turnId: string; readonly startedAt?: string | null } | null;
+  readonly attentionReason?: "finished" | "error" | "permission" | null;
+  readonly pendingPermissions?: readonly unknown[] | null;
 }
 
 export interface MonitoredAgentMeta {
@@ -123,6 +139,8 @@ export interface MonitoredAgentMeta {
   readonly lastActivityAt?: string | number | null;
   readonly activeTurn?: { readonly turnId: string; readonly startedAt?: string | null } | null;
   readonly activeSubagents?: readonly MonitoredSubagentMeta[];
+  readonly attentionReason?: "finished" | "error" | "permission" | null;
+  readonly pendingPermissions?: readonly unknown[] | null;
 }
 
 // 原因：定义单个直属子 Agent 的时间线监控快照结构，供展示层读取告警与行内 Steer 状态；业务背景：主会话统一聚合展示子任务异常；影响范围：SessionMonitorSnapshot、web.ts 与 index.client.tsx。
@@ -160,6 +178,7 @@ export interface SessionMonitorSnapshot {
 
 export interface SessionTimelineMonitorOptions {
   readonly client: MonitorClientLike;
+  readonly hostId?: string; // 改动原因：支持绑定真实 Host ID 用于多 Host Steer 模块锁隔离与 RPC 绑定（MOB001-T07）；业务背景：DEC-MOB001-session-dock-04；影响范围：SessionTimelineMonitor。
   readonly now?: () => number;
   readonly pollIntervalMs?: number;
   readonly remotePollIntervalMs?: number;
@@ -309,6 +328,8 @@ export class SessionTimelineMonitor {
   private readonly listeners = new Set<() => void>();
 
   private disposed = false;
+  private hostId: string; // 改动原因：保存当前监控器关联的 Host ID（MOB001-T07）；业务背景：多 Host 锁隔离与结构化 requestId 绑定；影响范围：SessionTimelineMonitor。
+  private hostConnected = true; // 改动原因：跟踪当前 Host 连通态，失联期间禁用写操作（MOB001-T07）；业务背景：TC-MOB001-SD-07/SD-09；影响范围：triggerSteer 与写操作门禁。
   private activeAgentId: string | null = null;
   private sessionGeneration = 0;
 
@@ -316,16 +337,49 @@ export class SessionTimelineMonitor {
   private mainSlot: TimelineSlotState | null = null;
   private readonly subMonitors = new Map<string, TimelineSlotState>();
   private remoteState: SessionHudRemoteState | null = null;
+  // 原因：独立维护当前主会话所在 Host 的账本能力与代次，避免 refreshSummary 摘要响应覆写 remoteState 导致误降级 legacy（CR P1-1）；业务背景：保证写前必知能力与结构化 requestId；影响范围：fetchRemoteState、refreshSummary、triggerSteer。
+  private ledgerCapability: "unknown" | "legacy" | "supported" = "unknown";
+  private ledgerEpoch: string | null = null;
 
   private ruleTimer: ReturnType<typeof setInterval> | null = null;
   private remoteTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: SessionTimelineMonitorOptions) {
     this.client = options.client;
+    this.hostId = options.hostId?.trim() || "local"; // 改动原因：初始化 hostId 缺省回退 "local"（MOB001-T07）；业务背景：兼容未显式传入 hostId 的旧调用；影响范围：SessionTimelineMonitor。
     this.now = options.now ?? (() => Date.now());
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_RULE_POLL_INTERVAL_MS;
     this.remotePollIntervalMs = options.remotePollIntervalMs ?? DEFAULT_REMOTE_POLL_INTERVAL_MS;
     this.logger = options.logger ?? console;
+  }
+
+  /** 更新当前监控器关联的 Host ID。 */
+  setHostId(hostId: string): void {
+    const clean = hostId.trim() || "local";
+    if (this.hostId !== clean) {
+      this.hostId = clean;
+      this.ledgerCapability = "unknown";
+      this.ledgerEpoch = null;
+      this.notify();
+    }
+  }
+
+  /** 更新当前 Host 连通状态；失联时禁用全部写操作，仅保留只读展示与刷新重连。 */
+  setHostConnected(connected: boolean): void {
+    if (this.hostConnected !== connected) {
+      this.hostConnected = connected;
+      this.notify();
+    }
+  }
+
+  /** 返回当前 Host 是否处于连通可写状态。 */
+  isHostConnected(): boolean {
+    return this.hostConnected;
+  }
+
+  /** 读取指定目标在当前 Host 下的 Steer 4 态模块锁记录。 */
+  getSteerLockState(agentId: string): SteerLockEntry | null {
+    return getSteerLock(this.hostId, agentId);
   }
 
   /** 订阅监控快照变更（供 React 组件或测试驱动重渲染）。 */
@@ -529,6 +583,8 @@ export class SessionTimelineMonitor {
 
     this.activeAgentId = normalizedId;
     this.remoteState = null;
+    this.ledgerCapability = "unknown";
+    this.ledgerEpoch = null;
 
     if (!normalizedId) {
       this.notify();
@@ -957,7 +1013,43 @@ export class SessionTimelineMonitor {
         return;
       }
       if (res.ok && res.state && res.state.agentId === agentId) {
-        this.remoteState = res.state;
+        // 改动原因：合并 get-hud-state 顶层与 state 内的账本能力/代次元数据，同步更新独立 ledgerCapability/ledgerEpoch，并只读核销同 Host 未知 Steer 锁（MOB001-T07 / CR P1-1）；业务背景：DEC-MOB001-session-dock-04；影响范围：fetchRemoteState。
+        const supportsRequestLedger = res.supportsRequestLedger ?? res.state.supportsRequestLedger;
+        const ledgerEpoch = res.ledgerEpoch ?? res.state.ledgerEpoch;
+        const isSupported =
+          supportsRequestLedger === true &&
+          typeof ledgerEpoch === "string" &&
+          LEDGER_EPOCH_RE.test(ledgerEpoch);
+        if (isSupported) {
+          this.ledgerCapability = "supported";
+          this.ledgerEpoch = ledgerEpoch;
+        } else if (supportsRequestLedger === true) {
+          // 原因：服务端声明支持请求账本但缺少合法 ledgerEpoch 时保持 unknown，严禁降级为 legacy 发出无 requestId 写请求（Plan A 项 3）；业务背景：CONTRACT-MOB001-session-dock-04；影响范围：fetchRemoteState。
+          this.ledgerCapability = "unknown";
+          this.ledgerEpoch = null;
+        } else {
+          // 原因：仅当 supportsRequestLedger !== true（false 或旧端省略 undefined）才兼容设为 legacy；业务背景：维持 TC-SD001-14 / TC-SD001-20 旧端兼容；影响范围：fetchRemoteState。
+          this.ledgerCapability = "legacy";
+          this.ledgerEpoch = null;
+        }
+        const nextState: SessionHudRemoteState = {
+          ...res.state,
+          ...(supportsRequestLedger !== undefined ? { supportsRequestLedger } : {}),
+          ...(ledgerEpoch !== undefined ? { ledgerEpoch } : {}),
+          ...(res.ledgerVersion !== undefined ? { ledgerVersion: res.ledgerVersion } : {}),
+          ...(res.ledgerInitializedAtMs !== undefined ? { ledgerInitializedAtMs: res.ledgerInitializedAtMs } : {}),
+          ...(res.oldestRetainedCreatedAtMs !== undefined
+            ? { oldestRetainedCreatedAtMs: res.oldestRetainedCreatedAtMs }
+            : {}),
+          ...(res.lastCorruptPrunedAtMs !== undefined ? { lastCorruptPrunedAtMs: res.lastCorruptPrunedAtMs } : {}),
+        };
+        this.remoteState = nextState;
+        reconcileSteerLocksFromHud({
+          hostId: this.hostId,
+          supportsRequestLedger,
+          remoteState: nextState,
+          nowMs: this.now(),
+        });
         this.notify();
       }
     } catch {
@@ -1004,6 +1096,61 @@ export class SessionTimelineMonitor {
     return this.subMonitors.get(agentId) ?? null;
   }
 
+  /** 只读回查 `session-dock.get-steer-request-status` 核对 `locked_unknown` 状态，仅 `rejected_pre_send` 解锁重发。 */
+  async refreshSteerLockStatus(agentId: string): Promise<SteerLockEntry | null> {
+    if (this.disposed) return null;
+    const lock = getSteerLock(this.hostId, agentId);
+    if (!lock || lock.status !== "locked_unknown" || !lock.requestId || !this.hostConnected) {
+      return lock;
+    }
+    const targetRequestId = lock.requestId;
+    try {
+      const res = await this.client.rpc(getSteerRequestStatusRpc, {
+        requestId: targetRequestId,
+        agentId,
+        ...(lock.parentAgentId ? { parentAgentId: lock.parentAgentId } : {}),
+        hostId: this.hostId,
+      });
+      if (this.disposed) return getSteerLock(this.hostId, agentId);
+      const { entry, settledRecord } = applySteerStatusQueryResult({
+        hostId: this.hostId,
+        agentId,
+        requestId: targetRequestId,
+        response: res,
+        nowMs: this.now(),
+      });
+      // 原因：仅权威命中 sent 时同步更新主会话 autoSteer 徽标（MOB001-T07）；业务背景：04-test-plan TC-MOB001-SD-08 G；影响范围：refreshSteerLockStatus。
+      if (settledRecord?.status === "sent" && settledRecord.autoSteer && this.remoteState && agentId === this.activeAgentId) {
+        this.remoteState = {
+          ...this.remoteState,
+          autoSteer: settledRecord.autoSteer,
+        };
+      }
+      const targetSlot = this.resolveTargetSlot(agentId);
+      if (targetSlot && entry) {
+        targetSlot.steerError = entry.status === "sent" ? null : entry.message;
+      }
+      this.notify();
+      return entry;
+    } catch {
+      // 原因：回查超时或失联时保守保留 locked_unknown，绝不自动解锁（MOB001-T07）；业务背景：DEC-MOB001-session-dock-04；影响范围：refreshSteerLockStatus。
+      return getSteerLock(this.hostId, agentId);
+    }
+  }
+
+  // 原因：从当前监控槽元信息构造 Steer 锁放行校验上下文，透传虚拟时钟 nowMs 以精确评估冷却到期放行（CR P1-6 / Plan A 项 1）；业务背景：阻止未改善的同回合重复触发并支持冷却到期恢复；影响范围：triggerSteer。
+  private buildSteerLockContext(slot: TimelineSlotState, issueKey?: string): SteerLockContext {
+    const hasPendingPermissions = Array.isArray(slot.meta.pendingPermissions)
+      ? slot.meta.pendingPermissions.length > 0
+      : slot.meta.attentionReason === "permission";
+    return {
+      issueKey: issueKey ?? null,
+      hasPendingPermissions,
+      isRunning: slot.meta.status === "running",
+      nowMs: this.now(),
+    };
+  }
+
   /** 手动 Steer 唯一入口（支持主会话及已监测直属子 Agent）：仅通过 `session-dock.trigger-steer` RPC 触发，严禁前端直调 `send`。 */
   async triggerSteer(
     agentId: string,
@@ -1012,10 +1159,87 @@ export class SessionTimelineMonitor {
   ): Promise<ZodOutput<typeof triggerSteerRpc.output> | null> {
     const slot = this.resolveTargetSlot(agentId);
     if (!slot) return null;
+    // 原因：Host 失联时禁用全部 Steer 写操作，仅保留只读与刷新（MOB001-T07）；业务背景：TC-MOB001-SD-07/09；影响范围：triggerSteer。
+    if (!this.hostConnected) {
+      slot.steerError = "Host 已失联，写操作已禁用";
+      this.notify();
+      return null;
+    }
+    const initialContext = this.buildSteerLockContext(slot, issueKey);
+    // 原因：在途、未知待确认、同回合已发送或未改善 rejectedHold 时由模块级 4 态 Steer 锁拦截重复提交（MOB001-T07 / CR P1-6）；业务背景：DEC-MOB001-session-dock-04；影响范围：triggerSteer。
+    if (isSteerTargetLocked(this.hostId, agentId, expectedTurnId, initialContext)) {
+      const existingLock = getSteerLock(this.hostId, agentId);
+      slot.steerError =
+        existingLock?.status === "locked_unknown"
+          ? existingLock.message ?? "操作结果待确认，请先刷新核对状态"
+          : "当前回合已发送或正在处理纠偏指令";
+      this.notify();
+      return null;
+    }
+
     const sGen = this.sessionGeneration;
     // 原因：捕获 subEpochGen 与递增 steerRequestGen 作为手动 Steer 请求代次守卫；业务背景：CR P2 防止子槽停止或重启后迟到 triggerSteer 回包覆盖当前槽位状态；影响范围：triggerSteer。
     const subEpochGen = slot.subEpochGen;
     const steerReqGen = (slot.steerRequestGen += 1);
+
+    // 原因：若尚未获知服务端账本能力（unknown），先主动探测 get-hud-state 并复检代次/绑定/锁/连通态，绝不盲走无 requestId 的 legacy 路径（CR P1-1）；业务背景：防止摘要刷新或首轮竞态导致绕过账本；影响范围：triggerSteer。
+    if (this.ledgerCapability === "unknown") {
+      slot.steerPending = true;
+      slot.steerError = null;
+      this.notify();
+      if (this.activeAgentId && this.mainSlot) {
+        await this.fetchRemoteState(this.activeAgentId, sGen, this.mainSlot.refetchGen);
+      }
+      if (
+        !this.isSlotBound(slot, sGen) ||
+        subEpochGen !== slot.subEpochGen ||
+        steerReqGen !== slot.steerRequestGen
+      ) {
+        return null;
+      }
+      if (!this.hostConnected) {
+        slot.steerPending = false;
+        slot.steerError = "Host 已失联，写操作已禁用";
+        this.notify();
+        return null;
+      }
+      const recheckContext = this.buildSteerLockContext(slot, issueKey);
+      if (isSteerTargetLocked(this.hostId, agentId, expectedTurnId, recheckContext)) {
+        const existingLock = getSteerLock(this.hostId, agentId);
+        slot.steerPending = false;
+        slot.steerError =
+          existingLock?.status === "locked_unknown"
+            ? existingLock.message ?? "操作结果待确认，请先刷新核对状态"
+            : "当前回合已发送或正在处理纠偏指令";
+        this.notify();
+        return null;
+      }
+      if (this.ledgerCapability === "unknown") {
+        slot.steerPending = false;
+        slot.steerError = "尚未确认服务端请求账本能力，请稍后重试";
+        this.notify();
+        return null;
+      }
+    }
+
+    // 原因：仅当确认 ledgerCapability === "supported" 且持有合法 ledgerEpoch 时构造结构化 requestId，仅确认 "legacy" 才省略 requestId（CR P1-1）；业务背景：CONTRACT-MOB001-session-dock-04；影响范围：triggerSteer。
+    const requestId =
+      this.ledgerCapability === "supported" &&
+      this.ledgerEpoch &&
+      LEDGER_EPOCH_RE.test(this.ledgerEpoch)
+        ? buildStructuredSteerRequestId(this.ledgerEpoch, this.now())
+        : null;
+    beginSteerLock({
+      hostId: this.hostId,
+      agentId,
+      parentAgentId: slot.isMain ? null : this.activeAgentId,
+      expectedTurnId,
+      issueKey: issueKey ?? null,
+      requestId,
+      hasPendingPermissions: initialContext.hasPendingPermissions,
+      isRunning: initialContext.isRunning,
+      nowMs: this.now(),
+    });
     slot.steerPending = true;
     slot.steerError = null;
     this.notify();
@@ -1025,6 +1249,15 @@ export class SessionTimelineMonitor {
         agentId,
         expectedTurnId,
         ...(issueKey ? { issueKey } : {}),
+        ...(requestId ? { requestId, hostId: this.hostId } : {}),
+      });
+      const lockAfter = applyTriggerSteerResult({
+        hostId: this.hostId,
+        agentId,
+        expectedTurnId,
+        requestId,
+        response: res,
+        nowMs: this.now(),
       });
       if (
         !this.isSlotBound(slot, sGen) ||
@@ -1041,10 +1274,26 @@ export class SessionTimelineMonitor {
           autoSteer: res.autoSteer,
         };
       }
-      slot.steerError = res.ok ? null : res.message;
+      slot.steerError = res.ok ? null : (lockAfter?.message ?? res.message);
       this.notify();
       return res;
     } catch (error) {
+      // 原因：RPC 超时或断连时立即将模块锁置为 locked_unknown，即使已切走主会话也持续锁存（MOB001-T07）；业务背景：DEC-MOB001-session-dock-04；影响范围：triggerSteer。
+      const unknownLock = markSteerUnknown({
+        hostId: this.hostId,
+        agentId,
+        expectedTurnId,
+        requestId,
+        nowMs: this.now(),
+      });
+      let finalMessage = unknownLock?.message ?? (error instanceof Error ? error.message : String(error));
+      // 原因：超时/断连后若携带结构化 requestId 且 Host 仍可回查，自动触发只读 get-steer-request-status 核对（MOB001-T07）；业务背景：仅 rejected_pre_send 解锁；影响范围：triggerSteer。
+      if (requestId && this.hostConnected) {
+        const reconciled = await this.refreshSteerLockStatus(agentId);
+        if (reconciled?.message) {
+          finalMessage = reconciled.message;
+        }
+      }
       if (
         !this.isSlotBound(slot, sGen) ||
         subEpochGen !== slot.subEpochGen ||
@@ -1053,18 +1302,24 @@ export class SessionTimelineMonitor {
         return null;
       }
       slot.steerPending = false;
-      slot.steerError = error instanceof Error ? error.message : String(error);
+      slot.steerError = finalMessage;
       this.notify();
       return null;
     }
   }
 
   /** 手动刷新摘要入口（支持主会话及已监测直属子 Agent）：走 `session-dock.refresh-summary` RPC，并带双代次防迟到回包覆盖守卫。 */
+// 原因：Host 失联时禁用 refreshSummary 写触发 RPC，仅保留只读展示与刷新核对（CR P1-5）；业务背景：TC-MOB001-SD-07/09；影响范围：refreshSummary。
   async refreshSummary(
     agentId: string,
   ): Promise<ZodOutput<typeof refreshSummaryRpc.output> | null> {
     const slot = this.resolveTargetSlot(agentId);
     if (!slot) return null;
+    if (!this.hostConnected) {
+      slot.summaryRefreshError = "Host 已失联，写操作已禁用";
+      this.notify();
+      return null;
+    }
     const sGen = this.sessionGeneration;
     // 原因：同时捕获 refetchGen；业务背景：replacement/subscription_restored 或状态切换后必须丢弃旧代次 RPC 回包；影响范围：refreshSummary。
     const refetchGen = slot.refetchGen;
@@ -1080,13 +1335,53 @@ export class SessionTimelineMonitor {
       slot.summaryRefreshPending = false;
       if (res.state && res.state.agentId === agentId) {
         if (slot.isMain) {
-          // 原因：主摘要刷新响应可能省略 subagentSummaries，缺省时保留既有聚合子摘要字段；业务背景：CR P2 防止手动刷新主摘要抹除子任务摘要；影响范围：remoteState.subagentSummaries。
+          // 原因：refreshSummary 仅在响应显式声明 supportsRequestLedger === false 时才降级为 legacy；否则保留既有账本能力、ledgerEpoch 与 remoteState 账本元数据（CR P1-1）；业务背景：防止仅含摘要字段的刷新响应抹除账本能力；影响范围：refreshSummary。
+          const prevRemote = this.remoteState;
+          if (res.state.supportsRequestLedger === false) {
+            this.ledgerCapability = "legacy";
+            this.ledgerEpoch = null;
+          } else if (
+            res.state.supportsRequestLedger === true &&
+            res.state.ledgerEpoch &&
+            LEDGER_EPOCH_RE.test(res.state.ledgerEpoch)
+          ) {
+            this.ledgerCapability = "supported";
+            this.ledgerEpoch = res.state.ledgerEpoch;
+          }
           const nextSubagentSummaries =
-            res.state.subagentSummaries ?? this.remoteState?.subagentSummaries;
-          this.remoteState =
-            nextSubagentSummaries !== undefined
-              ? { ...res.state, subagentSummaries: nextSubagentSummaries }
-              : res.state;
+            res.state.subagentSummaries ?? prevRemote?.subagentSummaries;
+          const preservedLedgerFields =
+            res.state.supportsRequestLedger === false
+              ? {}
+              : {
+                  ...(res.state.supportsRequestLedger === undefined && prevRemote?.supportsRequestLedger !== undefined
+                    ? { supportsRequestLedger: prevRemote.supportsRequestLedger }
+                    : {}),
+                  ...(res.state.ledgerVersion === undefined && prevRemote?.ledgerVersion !== undefined
+                    ? { ledgerVersion: prevRemote.ledgerVersion }
+                    : {}),
+                  ...(res.state.ledgerEpoch === undefined && prevRemote?.ledgerEpoch !== undefined
+                    ? { ledgerEpoch: prevRemote.ledgerEpoch }
+                    : {}),
+                  ...(res.state.ledgerInitializedAtMs === undefined && prevRemote?.ledgerInitializedAtMs !== undefined
+                    ? { ledgerInitializedAtMs: prevRemote.ledgerInitializedAtMs }
+                    : {}),
+                  ...(res.state.oldestRetainedCreatedAtMs === undefined &&
+                  prevRemote?.oldestRetainedCreatedAtMs !== undefined
+                    ? { oldestRetainedCreatedAtMs: prevRemote.oldestRetainedCreatedAtMs }
+                    : {}),
+                  ...(res.state.lastCorruptPrunedAtMs === undefined && prevRemote?.lastCorruptPrunedAtMs !== undefined
+                    ? { lastCorruptPrunedAtMs: prevRemote.lastCorruptPrunedAtMs }
+                    : {}),
+                  ...(res.state.recentSteerRequests === undefined && prevRemote?.recentSteerRequests !== undefined
+                    ? { recentSteerRequests: prevRemote.recentSteerRequests }
+                    : {}),
+                };
+          this.remoteState = {
+            ...res.state,
+            ...preservedLedgerFields,
+            ...(nextSubagentSummaries !== undefined ? { subagentSummaries: nextSubagentSummaries } : {}),
+          };
         } else if (this.activeAgentId) {
           // 原因：子 Agent 手动刷新摘要成功后增量合入 remoteState.subagentSummaries[agentId]；业务背景：无需等待下次主轮询即可见最新子摘要；影响范围：remoteState.subagentSummaries。
           const nextSubSummary: SubagentSummaryState = {
@@ -1139,6 +1434,8 @@ export class SessionTimelineMonitor {
     this.clearSubagentMonitors();
     this.activeAgentId = null;
     this.remoteState = null;
+    this.ledgerCapability = "unknown";
+    this.ledgerEpoch = null;
     this.listeners.clear();
   }
 }

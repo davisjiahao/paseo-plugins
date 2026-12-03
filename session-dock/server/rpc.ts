@@ -1,29 +1,34 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-// 原因：引入 4 条前后端共用 RPC 契约（含只读子 Agent Token 查询与子 Agent 摘要类型）；业务背景：支撑 HUD/Steer/摘要监控及归档与跨刷新后顶部派发卡兜底读取持久化用量；影响范围：server/rpc.ts。
+// 原因：引入前后端共用 RPC 契约（含新增只读 get-steer-request-status 与 Steer 账本 DTO）；业务背景：支撑 HUD/Steer/摘要监控及未知 Steer 权威回查；影响范围：server/rpc.ts。
 import {
   getHudStateRpc,
+  getSteerRequestStatusRpc,
   getSubagentUsageRpc,
   refreshSummaryRpc,
   triggerSteerRpc,
+  type SteerRequestRecordDto,
   type SubagentSummaryState,
 } from "../shared/rpc";
 import { resolveParentAgentId } from "../shared/subagents";
 import {
+  assertEligibleMainAgent,
   assertEligibleSummaryOrManualSteerAgent,
   isAgentSnapshotBaseEligible,
   type AutoSteerAgentSnapshotLike,
   type AutoSteerController,
   type AutoSteerPaseoLike,
 } from "./auto-steer";
-// 原因：引入状态存储接口类型供只读 RPC 查询持久化 lastUsage；业务背景：遵循最小依赖注入原则；影响范围：SessionDockRpcDeps。
-import type { SessionDockStateStore } from "./state";
+// 原因：引入状态存储接口类型供只读 RPC 查询持久化 lastUsage 与 Steer 账本；业务背景：遵循最小依赖注入原则；影响范围：SessionDockRpcDeps。
+import type { PersistedSessionDockState, SessionDockStateStore } from "./state";
 import type { SessionSummarizer } from "./summarizer";
 
 export interface SessionDockRpcDeps {
   autoSteer: AutoSteerController;
   summarizer: SessionSummarizer;
-  // 原因：注入状态存储只读能力以响应 get-subagent-usage 查询；业务背景：零过度抽象复用既有 SessionDockStateStore；影响范围：registerSessionDockRpcs。
-  store: Pick<SessionDockStateStore, "getDispatchedChildUsage">;
+  // 原因：注入状态存储只读与账本初始化能力（可选扩展以保持旧测试 Mock 零破坏）；业务背景：复用既有 SessionDockStateStore；影响范围：registerSessionDockRpcs。
+  store: Pick<SessionDockStateStore, "getDispatchedChildUsage"> &
+    Partial<Pick<SessionDockStateStore, "ensureManualSteerLedger" | "readState">>;
+  hostId?: string;
   onPaseoObserved?: (paseo: AutoSteerPaseoLike, agentId?: string) => void;
   // 原因：允许注入服务端已知活跃 agentId 集合；业务背景：在测试或最小 Paseo 桩未提供 agents.list 时仍能聚合子 Agent 摘要；影响范围：getHudStateRpc。
   getTrackedAgentIds?: () => Iterable<string>;
@@ -78,6 +83,121 @@ async function collectSubagentSummaries(
   return summaries;
 }
 
+// 原因：基于 Paseo Host 权威快照与 state.json dispatchedChildren 交叉验证目标与直属子 Agent 归属；业务背景：严禁轻信客户端自报 parentAgentId；影响范围：get-hud-state 与 get-steer-request-status。
+async function verifyAuthoritativeSteerOwnership(params: {
+  paseo: AutoSteerPaseoLike;
+  state: PersistedSessionDockState;
+  agentId: string;
+  record: SteerRequestRecordDto;
+  inputParentAgentId?: string;
+  expectedHostId?: string;
+}): Promise<boolean> {
+  const { paseo, state, agentId, record, inputParentAgentId, expectedHostId } = params;
+  if (record.agentId !== agentId) {
+    return false;
+  }
+  if (expectedHostId && record.hostId !== expectedHostId) {
+    return false;
+  }
+
+  let snap: AutoSteerAgentSnapshotLike | null = null;
+  try {
+    const handle = paseo.agents.ref(agentId);
+    const refreshed = await handle.refresh().catch(() => null);
+    snap = refreshed?.agent ?? handle.current();
+  } catch {
+    snap = null;
+  }
+
+  const hostParentId = snap ? resolveParentAgentId(snap) : null;
+  const stateParentId = state.dispatchedChildren[agentId]?.parentAgentId?.trim() || null;
+  const recordParentId = record.parentAgentId?.trim() || null;
+
+  const isChildRecord =
+    recordParentId !== null ||
+    inputParentAgentId !== undefined ||
+    hostParentId !== null ||
+    stateParentId !== null;
+
+  if (!isChildRecord) {
+    const mainEligible = await assertEligibleMainAgent(paseo, agentId);
+    return mainEligible.ok;
+  }
+
+  if (inputParentAgentId !== undefined && recordParentId !== inputParentAgentId) {
+    return false;
+  }
+  const expectedParentId = recordParentId;
+  if (!expectedParentId) {
+    return false;
+  }
+
+  // 原因：要求 Host 快照或 dispatchedChildren 至少一方证实且不得互相矛盾；业务背景：禁止无权威源时仅凭自报 parentAgentId 放行，同时支持子目标中途失资格但归属可证的场景；影响范围：verifyAuthoritativeSteerOwnership。
+  if (snap !== null && hostParentId !== expectedParentId) {
+    return false;
+  }
+  if (stateParentId !== null && stateParentId !== expectedParentId) {
+    return false;
+  }
+  if (hostParentId !== expectedParentId && stateParentId !== expectedParentId) {
+    return false;
+  }
+
+  const parentEligible = await assertEligibleMainAgent(paseo, expectedParentId);
+  return parentEligible.ok;
+}
+
+// 原因：为主会话或子会话过滤经权威归属证实的 recentSteerRequests，严禁向他方泄露请求记录；业务背景：CONTRACT-MOB001-session-dock-04；影响范围：getHudStateRpc。
+async function collectAuthorizedRecentSteerRequests(params: {
+  paseo: AutoSteerPaseoLike;
+  state: PersistedSessionDockState;
+  callerAgentId: string;
+  isMainAgent: boolean;
+  expectedHostId?: string;
+}): Promise<Record<string, SteerRequestRecordDto>> {
+  const result: Record<string, SteerRequestRecordDto> = {};
+  const entries = Object.entries(params.state.manualSteerRequests ?? {});
+  if (entries.length === 0) {
+    return result;
+  }
+
+  const verifiedChildren = new Map<string, boolean>();
+  for (const [reqId, record] of entries) {
+    if (params.expectedHostId && record.hostId !== params.expectedHostId) {
+      continue;
+    }
+    if (record.agentId === params.callerAgentId) {
+      if (params.isMainAgent && record.parentAgentId !== null) {
+        continue;
+      }
+      result[reqId] = record;
+      continue;
+    }
+    if (!params.isMainAgent) {
+      continue;
+    }
+    if (record.parentAgentId !== params.callerAgentId) {
+      continue;
+    }
+    let childOk = verifiedChildren.get(record.agentId);
+    if (childOk === undefined) {
+      childOk = await verifyAuthoritativeSteerOwnership({
+        paseo: params.paseo,
+        state: params.state,
+        agentId: record.agentId,
+        record,
+        inputParentAgentId: params.callerAgentId,
+        expectedHostId: params.expectedHostId,
+      });
+      verifiedChildren.set(record.agentId, childOk);
+    }
+    if (childOk) {
+      result[reqId] = record;
+    }
+  }
+  return result;
+}
+
 /**
  * 在 Paseo 服务端插件上下文中注册 `session-dock` 的 3 条核心 RPC 处理器，
  * 统一复用 `assertEligibleSummaryOrManualSteerAgent` 与各条契约的 Zod 输出结构。
@@ -113,16 +233,52 @@ export function registerSessionDockRpcs(
       ? await collectSubagentSummaries(paseo, input.agentId, deps)
       : undefined;
 
+    const ledgerSnapshot = deps.store.ensureManualSteerLedger
+      ? await deps.store.ensureManualSteerLedger()
+      : null;
+    const expectedHostId = input.hostId?.trim() || deps.hostId || paseo.hostId || paseo.serverId;
+    const recentSteerRequests = ledgerSnapshot
+      ? await collectAuthorizedRecentSteerRequests({
+          paseo,
+          state: ledgerSnapshot.state,
+          callerAgentId: input.agentId,
+          isMainAgent,
+          expectedHostId,
+        })
+      : undefined;
+
+    const ledgerMeta = ledgerSnapshot?.metadata;
     return {
       ok: true as const,
       code: "OK" as const,
       message: "ok",
+      ...(ledgerMeta
+        ? {
+            supportsRequestLedger: true,
+            ledgerVersion: ledgerMeta.ledgerVersion,
+            ledgerEpoch: ledgerMeta.ledgerEpoch,
+            ledgerInitializedAtMs: ledgerMeta.ledgerInitializedAtMs,
+            oldestRetainedCreatedAtMs: ledgerMeta.oldestRetainedCreatedAtMs,
+            lastCorruptPrunedAtMs: ledgerMeta.lastCorruptPrunedAtMs,
+          }
+        : {}),
       state: {
         agentId: input.agentId,
         summary: deps.summarizer.getSummary(input.agentId),
         summaryRunning: deps.summarizer.isRunning(input.agentId),
         autoSteer,
         ...(subagentSummaries !== undefined ? { subagentSummaries } : {}),
+        ...(ledgerMeta
+          ? {
+              supportsRequestLedger: true,
+              ledgerVersion: ledgerMeta.ledgerVersion,
+              ledgerEpoch: ledgerMeta.ledgerEpoch,
+              ledgerInitializedAtMs: ledgerMeta.ledgerInitializedAtMs,
+              oldestRetainedCreatedAtMs: ledgerMeta.oldestRetainedCreatedAtMs,
+              lastCorruptPrunedAtMs: ledgerMeta.lastCorruptPrunedAtMs,
+              recentSteerRequests: recentSteerRequests ?? {},
+            }
+          : {}),
       },
     };
   });
@@ -166,6 +322,73 @@ export function registerSessionDockRpcs(
       code: "OK" as const,
       childAgentId,
       lastUsage,
+    };
+  });
+
+  // 原因：注册 session-dock.get-steer-request-status 只读 RPC，经 Host 权威快照与 dispatchedChildren 交叉核验归属，失败一律返回 UNAUTHORIZED_OR_UNKNOWN；业务背景：CONTRACT-MOB001-session-dock-04；影响范围：服务端 RPC。
+  server.handle(getSteerRequestStatusRpc, async (input, context) => {
+    const paseo = context.paseo as unknown as AutoSteerPaseoLike;
+    deps.onPaseoObserved?.(paseo);
+
+    if (!deps.store.ensureManualSteerLedger) {
+      return {
+        ok: false as const,
+        code: "UNAUTHORIZED_OR_UNKNOWN" as const,
+        supportsRequestLedger: false,
+        ledgerVersion: 1,
+        ledgerEpoch: "ep_00000000",
+        ledgerInitializedAtMs: 0,
+        oldestRetainedCreatedAtMs: null,
+        record: null,
+      };
+    }
+
+    const { state, metadata } = await deps.store.ensureManualSteerLedger();
+    const record = state.manualSteerRequests?.[input.requestId];
+    if (!record) {
+      return {
+        ok: false as const,
+        code: "UNAUTHORIZED_OR_UNKNOWN" as const,
+        supportsRequestLedger: true,
+        ledgerVersion: metadata.ledgerVersion,
+        ledgerEpoch: metadata.ledgerEpoch,
+        ledgerInitializedAtMs: metadata.ledgerInitializedAtMs,
+        oldestRetainedCreatedAtMs: metadata.oldestRetainedCreatedAtMs,
+        record: null,
+      };
+    }
+
+    const expectedHostId = input.hostId?.trim() || deps.hostId || paseo.hostId || paseo.serverId;
+    const authorized = await verifyAuthoritativeSteerOwnership({
+      paseo,
+      state,
+      agentId: input.agentId,
+      record,
+      inputParentAgentId: input.parentAgentId,
+      expectedHostId,
+    });
+    if (!authorized) {
+      return {
+        ok: false as const,
+        code: "UNAUTHORIZED_OR_UNKNOWN" as const,
+        supportsRequestLedger: true,
+        ledgerVersion: metadata.ledgerVersion,
+        ledgerEpoch: metadata.ledgerEpoch,
+        ledgerInitializedAtMs: metadata.ledgerInitializedAtMs,
+        oldestRetainedCreatedAtMs: metadata.oldestRetainedCreatedAtMs,
+        record: null,
+      };
+    }
+
+    return {
+      ok: true as const,
+      code: "OK" as const,
+      supportsRequestLedger: true,
+      ledgerVersion: metadata.ledgerVersion,
+      ledgerEpoch: metadata.ledgerEpoch,
+      ledgerInitializedAtMs: metadata.ledgerInitializedAtMs,
+      oldestRetainedCreatedAtMs: metadata.oldestRetainedCreatedAtMs,
+      record,
     };
   });
 }

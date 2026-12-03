@@ -1,9 +1,10 @@
-import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { PluginOpenScreenInput, PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { useAgent, usePaseo } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 // 原因：引入 useEffect 供 SubagentResultCard 渲染时将落盘 Token 回填到共享缓存；业务背景：老会话同时间线即刻补全顶部派发卡 Token；影响范围：SubagentResultCard。
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
+import { isMobileOrCompact } from "../shared/layout"; // 改动原因：引入跨端紧凑分流判定以在移动/紧凑态走 SubagentOpenScreen 桥接并保持桌面零回归（MOB001-T07）；业务背景：DEC-MOB001-session-dock-03；影响范围：时间线卡片。
 import type { SubagentStatusTone } from "../shared/subagents";
 import { subagentResultDataSchema, subagentTaskDataSchema } from "../shared/timeline";
 import {
@@ -15,6 +16,7 @@ import {
   useTrackedSubagent,
   type PersistedUsageFetcher,
 } from "./agent-store";
+import { SUBAGENT_OPEN_SCREEN_ID, buildSubagentOpenParams } from "./SubagentOpenScreen"; // 改动原因：复用统一桥接屏 ID 与参数构造（MOB001-T07）；业务背景：三入口统一跳屏；影响范围：SubagentTaskCard 与 SubagentResultCard。
 // 原因：复用纯函数计算 compact 换行/触控热区，并与 web.ts 共用跨平台导航能力判定；业务背景：移动端 P0/P1 修复；影响范围：时间线卡片。
 import { resolveTimelineCardActionMetrics } from "./timeline-card-layout";
 import { canNavigateToSubagent, navigateToSubagent } from "./web";
@@ -231,9 +233,15 @@ function SubagentMetaRow(props: {
   );
 }
 
-// 原因：扩展派发卡片可选 props 以接收服务端持久化 Token 只读 RPC 拉取器；业务背景：跨刷新/虚拟列表兜底回填；影响范围：SubagentTaskCard 与 index.client.tsx。
+// 原因：扩展派发卡片可选 props 以接收服务端持久化 Token 只读 RPC 拉取器及跨端 openScreen 桥接回调（MOB001-T07）；业务背景：跨刷新/虚拟列表兜底回填与移动端三入口桥接；影响范围：SubagentTaskCard 与 index.client.tsx。
 export type SubagentTaskCardProps = PluginTimelineItemProps & {
   readonly fetchPersistedUsage?: PersistedUsageFetcher;
+  readonly openScreen?: (input: PluginOpenScreenInput) => void;
+};
+
+// 原因：扩展完成卡片可选 props 以接收跨端 openScreen 桥接回调（MOB001-T07）；业务背景：与 SubagentTaskCard 共用 SubagentOpenScreen 桥接逻辑；影响范围：SubagentResultCard 与 index.client.tsx。
+export type SubagentResultCardProps = PluginTimelineItemProps & {
+  readonly openScreen?: (input: PluginOpenScreenInput) => void;
 };
 
 /**
@@ -257,7 +265,10 @@ export function SubagentTaskCard(props: SubagentTaskCardProps) {
 
   const colors = props.theme.colors;
   const compact = props.layout.compact;
-  const canNavigate = canNavigateToSubagent(props.layout.platform, paseo);
+  const compactOrMobile = isMobileOrCompact(props.layout); // 改动原因：移动端或紧凑视口走 SubagentOpenScreen 统一桥接，web+!compact 保持既有直跳零回归（MOB001-T07）；业务背景：TC-MOB001-SD-07；影响范围：SubagentTaskCard。
+  const canNavigate = compactOrMobile
+    ? typeof props.openScreen === "function"
+    : canNavigateToSubagent(props.layout.platform, paseo, props.layout);
   const styles = useMemo(() => createSharedCardStyles(colors, compact), [colors, compact]);
 
   if (!parsed.success) return null;
@@ -306,6 +317,20 @@ export function SubagentTaskCard(props: SubagentTaskCardProps) {
       accessibilityLabel={`打开子 Agent ${meta.displayTitle}`}
       style={[styles.card, { paddingVertical: 10, borderLeftColor: accentColor }]}
       onPress={() => {
+        if (compactOrMobile) {
+          // 改动原因：移动端/紧凑态通过 client.openScreen 统一打开 SubagentOpenScreen 并透传 parentAgentId 与 Host ID（MOB001-T07）；业务背景：DEC-MOB001-session-dock-03；影响范围：SubagentTaskCard。
+          props.openScreen?.({
+            screenId: SUBAGENT_OPEN_SCREEN_ID,
+            params: buildSubagentOpenParams({
+              agentId: data.childAgentId,
+              parentAgentId: props.agentId,
+              serverId: props.host.id,
+              parentServerId: props.host.id,
+              workspaceId: meta.workspaceId,
+            }),
+          });
+          return;
+        }
         navigateToSubagent(props.layout.platform, paseo, {
           serverId: props.host.id,
           agentId: data.childAgentId,
@@ -322,7 +347,7 @@ export function SubagentTaskCard(props: SubagentTaskCardProps) {
  * 渲染写入父会话时间线的子 Agent 结束汇报卡片：
  * 优先使用落盘元数据，旧卡片缺失思考强度或 Token 明细时自动回退读取 `useTrackedSubagent`。
  */
-export function SubagentResultCard(props: PluginTimelineItemProps) {
+export function SubagentResultCard(props: SubagentResultCardProps) {
   const paseo = usePaseo();
   const parsed = subagentResultDataSchema.safeParse(props.item.data);
   const childAgentId = parsed.success ? parsed.data.childAgentId : "";
@@ -371,7 +396,10 @@ export function SubagentResultCard(props: PluginTimelineItemProps) {
 
   const colors = props.theme.colors;
   const compact = props.layout.compact;
-  const canNavigate = canNavigateToSubagent(props.layout.platform, paseo);
+  const compactOrMobile = isMobileOrCompact(props.layout); // 改动原因：移动端或紧凑视口走 SubagentOpenScreen 统一桥接，web+!compact 保持既有直跳零回归（MOB001-T07）；业务背景：TC-MOB001-SD-07；影响范围：SubagentResultCard。
+  const canNavigate = compactOrMobile
+    ? typeof props.openScreen === "function"
+    : canNavigateToSubagent(props.layout.platform, paseo, props.layout);
   const styles = useMemo(() => createSharedCardStyles(colors, compact), [colors, compact]);
 
   if (!parsed.success) return null;
@@ -421,6 +449,20 @@ export function SubagentResultCard(props: PluginTimelineItemProps) {
               accessibilityLabel={`打开子会话 ${meta.displayTitle}`}
               style={styles.actionButton}
               onPress={() => {
+                if (compactOrMobile) {
+                  // 改动原因：移动端/紧凑态通过 client.openScreen 统一打开 SubagentOpenScreen 并透传 parentAgentId 与 Host ID（MOB001-T07）；业务背景：DEC-MOB001-session-dock-03；影响范围：SubagentResultCard。
+                  props.openScreen?.({
+                    screenId: SUBAGENT_OPEN_SCREEN_ID,
+                    params: buildSubagentOpenParams({
+                      agentId: data.childAgentId,
+                      parentAgentId: props.agentId,
+                      serverId: props.host.id,
+                      parentServerId: props.host.id,
+                      workspaceId: meta.workspaceId,
+                    }),
+                  });
+                  return;
+                }
                 navigateToSubagent(props.layout.platform, paseo, {
                   serverId: props.host.id,
                   agentId: data.childAgentId,
