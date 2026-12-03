@@ -15,15 +15,31 @@ import {
 import {
   MAX_REQUIREMENT_TEXT_LENGTH, // 需求输入最大合法字符数常量（20000）
   aiWorkspaceReducer, // 6 态核心纯 reducer
+  applyPlanningProgressEvent, // MRA-002：实时进度增量合入与切仓防串态纯函数
+  beginPlanningMutation, // QA + CR P1-4：变更 RPC 发起前捕获 mutationEpoch
+  beginPlanningRefresh, // QA + CR P1-4：初始化查询发起前推进 refreshEpoch
   buildOpenWorkspaceTarget, // 改动原因：引入工作区导航目标构造器（CR-P1-01）；业务背景：锁死与手动创建一致的 { workspaceId, serverId } 契约；影响范围：tests/ai-workspace-model.test.ts
   canConfirmProvision, // 是否允许点击确认创建选择器
   canResendLead, // 是否允许分界点后幂等重发首条 Lead 消息选择器
   canSubmitPlan, // 是否允许提交规划选择器
   createInitialAiWorkspaceState, // 创建初始向导状态工厂函数
+  createPlanningPanelSyncState, // QA + CR P1-4：规划面板双序号状态协调初始化
+  derivePlanningPanelActions, // MRA-002：五阶段动作矩阵衍生函数
   getPostCommitLeadBanner, // 分界点后 Lead 状态告警文案派生器
   hasActiveAiJob, // 改动原因：引入活跃 AI 订阅判定选择器（CR-P1-02）；业务背景：核验规划/落盘快照常驻与终态清空语义；影响范围：tests/ai-workspace-model.test.ts
+  initPlanningViewState, // MRA-002：规划面板状态初始化
+  reconcilePlanningMutationResult, // QA + CR P1-4：变更回包防覆盖协调
+  reconcilePlanningProgressEvent, // QA + CR P1-4：实时事件防误杀初始化与推进 mutationEpoch
+  reconcilePlanningRefreshResult, // QA + CR P1-4：初始查询回包防丢弃/防回退协调
+  resetPlanningPanelSyncState, // QA + CR P1-4：切仓或重置面板协调状态
   resolveInitialEntryMode, // 双通道入口模式解析函数（params.entry / URL ?entry=ai / 旧 setId）
+  shouldAcceptPlanningRefreshError, // 刷新失败错误归属判断纯函数
+  shouldRoutePlanningToScreen, // CR P1-7：Compact/移动端规划入口路由判定
+  syncDraftReposWithPlanVersion, // MRA-002：提案版本号草稿同步
+  togglePlanRepoSelected, // MRA-002：提案仓库勾选切换
+  updatePlanRepoField, // MRA-002：提案仓库行字段编辑
   validateAiSettingsDraft, // 插件设置页 AI 配置草稿校验函数（拦截凭据 URL）
+  validateDraftPlanReposForCommit, // MRA-002：提交建仓前提案校验
   validateRequirementText, // 需求输入 1..20000 字符边界校验函数
 } from "../client/wizard/ai-workspace-model"; // 从待实现的 T4 前端纯模型导入
 
@@ -611,4 +627,246 @@ test("CR-P1-02: 规划/autoCreate/落盘期间订阅快照提升在状态机常�
   assert.ok(panelBranchIdx > 0 && panelTagIdx > panelBranchIdx, "CreateWorkspaceScreen 必须在 entryMode === \"ai\" 分支内渲染 AiWorkspacePanel"); // 面板分支存在性断言
   assert.ok(hostTagIdx < panelBranchIdx, "AiJobSubscriptionHost 必须位于渲染 AiWorkspacePanel 的 entryMode === \"ai\" 条件分支之外且在其前常驻渲染"); // 提升位置断言
   assert.match(screenSrc, /aiNavigatedWorkspaceIdRef/, "自动导航防重 Ref 必须提升至 CreateWorkspaceScreen 跨模式保留"); // 防重 Ref 提升断言
+});
+
+test("MRA-002: 规划面板纯状态流转、切仓防串态、提案编辑校验与动作矩阵", () => {
+  const repoA = makeRepo({ key: "r-a", alias: "svc-a", branch: "feat/plan" });
+  const repoB = makeRepo({ key: "r-b", alias: "svc-b", branch: "feat/plan" });
+  let view = initPlanningViewState({
+    workspaceId: "ws-mra2",
+    planningOrigin: "ai-session",
+    planningPhase: "planning",
+    meta: {
+      version: 1,
+      kind: "multi-repo",
+      slug: "mra2-demo",
+      rootDir: "/tmp/mra2-demo",
+      repos: [],
+      reviewedHashes: {},
+      serviceAuditLog: [],
+      planningOrigin: "ai-session",
+      planningPhase: "planning",
+      planningSession: { agentId: "ag-plan-1", status: "active" },
+    },
+  });
+  let actions = derivePlanningPanelActions(view);
+  assert.equal(actions.canOpenPlanningSession, true);
+  assert.equal(actions.canAbandonEmptyWorkspace, true);
+  assert.equal(actions.canApprovePlan, false);
+
+  // 1. 切仓迟到事件防串态：不同 workspaceId 事件直接丢弃
+  const ignored = applyPlanningProgressEvent(view, {
+    workspaceId: "ws-other",
+    type: "failed",
+    planningPhase: "failed",
+    message: "stale",
+    updatedAt: "2026-12-03T00:00:00Z",
+  });
+  assert.equal(ignored?.planningPhase, "planning");
+
+  // 2. 提案就绪且纯外链阻断：默认禁止确认，人工确认或补充解除后放行
+  view = applyPlanningProgressEvent(view, {
+    workspaceId: "ws-mra2",
+    type: "plan_updated",
+    planningPhase: "proposal_ready",
+    pendingPlan: {
+      planVersion: 1,
+      summary: "待确认双仓",
+      repos: [repoA, repoB],
+      externalLinkBlocked: true,
+      manualOverrideConfirmed: false,
+      updatedAt: "2026-12-03T00:01:00Z",
+    },
+    updatedAt: "2026-12-03T00:01:00Z",
+  })!;
+  assert.equal(derivePlanningPanelActions(view).canApprovePlan, false);
+  assert.equal(derivePlanningPanelActions(view, undefined, true).canApprovePlan, true);
+
+  // 3. 提案行勾选/字段编辑与版本号同步防护
+  const draft1 = syncDraftReposWithPlanVersion(null, view.meta.pendingPlan)!;
+  const edited = updatePlanRepoField(togglePlanRepoSelected(draft1.repos, "r-b"), "r-a", {
+    alias: "svc-a-v2",
+    branch: "feat/custom",
+  });
+  assert.equal(edited.filter((r) => r.selected).length, 1);
+  assert.equal(validateDraftPlanReposForCommit(edited).valid, true);
+  assert.equal(validateDraftPlanReposForCommit(togglePlanRepoSelected(edited, "r-a")).valid, false);
+  const kept = syncDraftReposWithPlanVersion({ planVersion: 1, repos: edited }, view.meta.pendingPlan)!;
+  assert.equal(kept.repos[0]!.alias, "svc-a-v2");
+
+  // 4. provisioning 不可放弃空仓，可取消；ready 可打开 Lead 与 Changes
+  view = applyPlanningProgressEvent(view, {
+    workspaceId: "ws-mra2",
+    type: "batch_progress",
+    planningPhase: "provisioning",
+    batchProgress: {
+      txnId: "txn-1",
+      status: "running",
+      total: 1,
+      completed: 0,
+      steps: [{ alias: "svc-a-v2", status: "cloning" }],
+      updatedAt: "2026-12-03T00:02:00Z",
+    },
+    updatedAt: "2026-12-03T00:02:00Z",
+  })!;
+  actions = derivePlanningPanelActions(view);
+  assert.equal(actions.canAbandonEmptyWorkspace, false);
+  assert.equal(actions.canCancelBatchAttach, true);
+
+  view = applyPlanningProgressEvent(view, {
+    workspaceId: "ws-mra2",
+    type: "completed",
+    planningPhase: "ready",
+    repos: [
+      {
+        id: "repo-a",
+        projectId: "proj-a",
+        alias: "svc-a-v2",
+        repoRoot: "/repos/svc-a",
+        worktreePath: "/tmp/mra2-demo/svc-a-v2",
+        branch: "feat/custom",
+        baseBranch: "main",
+      },
+    ],
+    devLeadSession: { agentId: "ag-lead-1", status: "active" },
+    updatedAt: "2026-12-03T00:03:00Z",
+  })!;
+  assert.equal(view.meta.repos.length, 1, "completed 事件应直接合入 repos（CR P1-6）");
+  actions = derivePlanningPanelActions(view);
+  assert.equal(actions.canOpenDevLead, true);
+  assert.equal(actions.canOpenChanges, true);
+
+  // 5. Compact/移动端规划入口路由与 creating 态重试放行（CR P1-2 + CR P1-7）
+  assert.equal(shouldRoutePlanningToScreen({ compact: false, platform: "web" }), false);
+  assert.equal(shouldRoutePlanningToScreen({ compact: true, platform: "web" }), true);
+  assert.equal(shouldRoutePlanningToScreen({ compact: false, platform: "ios" }), true);
+  assert.equal(shouldRoutePlanningToScreen(null), false);
+});
+
+test("MRA-002 QA + CR P1-4: 初始推送（viewState=null）→ 初始查询回包 → completed 推送 → 迟到 approveAndCommit 回包不丢面板且不回退 0 仓", () => {
+  const repoA = makeRepo({ key: "r-a", alias: "svc-a" });
+  const repoB = makeRepo({ key: "r-b", alias: "svc-b" });
+
+  let sync = resetPlanningPanelSyncState(createPlanningPanelSyncState("ws-race"), "ws-race");
+  const refresh = beginPlanningRefresh(sync);
+  sync = refresh.nextState;
+
+  // 1. 初始推送在 getPlanningState 返回前先到（viewState=null / hasInitialized=false）
+  const earlyPush = reconcilePlanningProgressEvent(sync, {
+    workspaceId: "ws-race",
+    type: "session_updated",
+    planningPhase: "planning",
+    planningSession: { agentId: "ag-plan-1", status: "active" },
+    message: "只读规划会话已启动",
+    updatedAt: "2026-12-03T00:00:01Z",
+  });
+  assert.equal(earlyPush.applied, false);
+  assert.equal(earlyPush.nextState.mutationEpoch, sync.mutationEpoch, "未初始化态收到推送绝不可递增 mutationEpoch");
+  sync = earlyPush.nextState;
+
+  // 2. 初始 getPlanningState 查询回包到达 -> 必须正常落盘，面板非空（proposal_ready）
+  const initialRes = reconcilePlanningRefreshResult(sync, refresh.request, {
+    workspaceId: "ws-race",
+    planningOrigin: "ai-session",
+    planningPhase: "proposal_ready",
+    meta: {
+      version: 1,
+      kind: "multi-repo",
+      slug: "mra2-race",
+      rootDir: "/tmp/mra2-race",
+      repos: [],
+      reviewedHashes: {},
+      serviceAuditLog: [],
+      planningOrigin: "ai-session",
+      planningPhase: "proposal_ready",
+      planningSession: { agentId: "ag-plan-1", status: "active" },
+      pendingPlan: {
+        planVersion: 1,
+        summary: "双仓联调提案",
+        repos: [repoA, repoB],
+        externalLinkBlocked: false,
+        updatedAt: "2026-12-03T00:00:02Z",
+      },
+    },
+  });
+  assert.equal(initialRes.applied, true);
+  assert.ok(initialRes.nextState.viewState, "首次 getPlanningState 必须落盘，禁止面板空白");
+  assert.equal(initialRes.nextState.hasInitialized, true);
+  sync = initialRes.nextState;
+
+  // 发起 approveAndCommitPlan 前记录 mutationReq
+  const approveReq = beginPlanningMutation(sync);
+
+  // 3. 等待 approveAndCommitPlan RPC 返回期间，订阅先推送 completed（含 2 个实际 repos）
+  const completedPush = reconcilePlanningProgressEvent(sync, {
+    workspaceId: "ws-race",
+    type: "completed",
+    planningPhase: "ready",
+    repos: [
+      {
+        id: "repo-a",
+        projectId: "proj-a",
+        alias: "svc-a",
+        repoRoot: "/repos/svc-a",
+        worktreePath: "/tmp/mra2-race/svc-a",
+        branch: "feat/mra2-race",
+        baseBranch: "main",
+      },
+      {
+        id: "repo-b",
+        projectId: "proj-b",
+        alias: "svc-b",
+        repoRoot: "/repos/svc-b",
+        worktreePath: "/tmp/mra2-race/svc-b",
+        branch: "feat/mra2-race",
+        baseBranch: "main",
+      },
+    ],
+    devLeadSession: { agentId: "ag-lead-1", status: "active" },
+    updatedAt: "2026-12-03T00:00:05Z",
+  });
+  assert.equal(completedPush.applied, true);
+  assert.equal(completedPush.nextState.viewState?.planningPhase, "ready");
+  assert.equal(completedPush.nextState.viewState?.meta.repos.length, 2);
+  sync = completedPush.nextState;
+
+  // 4. 迟到的 approveAndCommitPlan 确认回包（仍带旧的 provisioning + repos=[]）到达 -> 必须丢弃
+  const lateApprove = reconcilePlanningMutationResult(sync, approveReq, {
+    planningPhase: "provisioning",
+    meta: {
+      version: 1,
+      kind: "multi-repo",
+      slug: "mra2-race",
+      rootDir: "/tmp/mra2-race",
+      repos: [],
+      reviewedHashes: {},
+      serviceAuditLog: [],
+      planningOrigin: "ai-session",
+      planningPhase: "provisioning",
+    },
+  });
+  assert.equal(lateApprove.applied, false, "迟到 confirm 回包绝不可覆盖已推送的 completed 终态");
+  sync = lateApprove.nextState;
+
+  assert.ok(sync.viewState, "面板状态必须保持非空");
+  assert.equal(sync.viewState?.planningPhase, "ready", "最终必须保持 ready");
+  assert.equal(sync.viewState?.meta.repos.length, 2, "最终必须保持实际 2 个仓库，不可退回 0 仓");
+
+  // 5. viewState 非空时若主动刷新失败，shouldAcceptPlanningRefreshError 必须放行以渲染错误横幅，并在后续成功刷新时清除
+  const refreshReq = beginPlanningRefresh(sync);
+  sync = refreshReq.nextState;
+  assert.equal(shouldAcceptPlanningRefreshError(sync, refreshReq.request), true, "已初始化态活跃刷新失败绝不可静默丢弃");
+
+  const staleRefreshAfterPush = reconcilePlanningProgressEvent(sync, {
+    workspaceId: "ws-race",
+    type: "completed",
+    planningPhase: "ready",
+    updatedAt: "2026-12-03T00:00:06Z",
+  });
+  assert.equal(staleRefreshAfterPush.applied, true);
+  assert.equal(
+    shouldAcceptPlanningRefreshError(staleRefreshAfterPush.nextState, refreshReq.request),
+    false,
+    "推送已更新状态后，过时刷新报错不应覆盖当前状态",
+  );
 });

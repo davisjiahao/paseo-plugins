@@ -698,8 +698,10 @@ describe("MRA-001 T3 ai-provisioner 三步解耦落盘、回滚与 Lead 联动",
 
     let registerFailOnce = true; // 控制首次注册失败
     let cloneExecCount = 0; // 统计真实 git clone 调用次数
-    const countingRunGitRaw: typeof runGitRaw = async (cwd, args, options) => { // 包装 runGitRaw 统计 clone 次数
-      if (args[0] === "clone") cloneExecCount += 1; // 递增 clone 计数
+    const countingRunGitRaw: typeof runGitRaw = async (cwd, args, options) => { // 包装 runGitRaw 统计 clone 次数（兼容前置 -c 协议受限参数）
+      const dashIdx = args.indexOf("--");
+      const subArgs = dashIdx >= 0 ? args.slice(0, dashIdx) : args;
+      if (subArgs.includes("clone")) cloneExecCount += 1; // 递增 clone 计数
       return runGitRaw(cwd, args, options); // 委托真实 Git
     }; // 结束包装
 

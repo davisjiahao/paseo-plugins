@@ -497,7 +497,18 @@ test("TC-MRA001-12: 本地分支阻断矩阵、非目录 cloneBaseDir 与回环�
   assert.equal(omittedBaseRes.plan.repos[0]!.availableRemoteBranches.includes("develop"), true); // 断言包含 develop
   assert.equal(omittedBaseRes.plan.repos[0]!.blockingIssues.length, 0); // 断言无阻断
   assert.equal(omittedBaseRes.gate.targetState, "Provisioning"); // 断言免确认直建通过
-  assert.deepEqual(capturedGitCalls[0]!.args, ["ls-remote", "--symref", "--", shippingUrl, "HEAD", "refs/heads/*"]); // 断言精确单条只读 ls-remote 命令参数
+  assert.deepEqual(capturedGitCalls[0]!.args, [
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "protocol.ext.allow=never",
+    "ls-remote",
+    "--symref",
+    "--",
+    shippingUrl,
+    "HEAD",
+    "refs/heads/*",
+  ]); // 断言精确单条只读 ls-remote 命令参数（含禁止 file/ext 协议）
   assert.notEqual(normalRemote.branchShas.develop, normalRemote.branchShas.main); // 确认 develop 与 main SHA 确实不同
 
   // 2b) 显式选择 main 基线，且测试目标同名分支 feat/existing -> target_branch_exists_remote

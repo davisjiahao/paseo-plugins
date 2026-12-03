@@ -1,6 +1,8 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
+  AbandonEmptyWorkspaceInputSchema, // 改动原因：引入 MRA-002 放弃空多仓入参 Schema；业务背景：定义 abandonEmptyWorkspaceRpc；影响范围：shared/rpc.ts
+  AbandonEmptyWorkspaceOutputSchema, // 引入放弃空多仓出参 Schema
   AiCancelJobInputSchema, // 改动原因：引入 MRA-001 取消任务入参 Schema（CONTRACT-MRA001-04）；业务背景：定义独立具名 RPC；影响范围：shared/rpc.ts
   AiCancelJobOutputSchema, // 引入取消任务出参 Schema（CONTRACT-MRA001-04）
   AiPlanEventSchema, // 引入规划流事件 Schema（CONTRACT-MRA001-01）
@@ -11,6 +13,8 @@ import {
   AiProvisionWatchInputSchema, // 引入落盘订阅入参 Schema（CONTRACT-MRA001-03）
   AiResendLeadInputSchema, // 引入重发 Lead 入参 Schema（CONTRACT-MRA001-05）
   AiResendLeadOutputSchema, // 引入重发 Lead 出参 Schema（CONTRACT-MRA001-05）
+  ApproveAndCommitPlanInputSchema, // 改动原因：引入 MRA-002 确认提案并后台建仓入参 Schema；业务背景：定义 approveAndCommitPlanRpc；影响范围：shared/rpc.ts
+  ApproveAndCommitPlanOutputSchema, // 引入确认提案并后台建仓出参 Schema
   AttachRepoInputSchema,
   AttachRepoOutputSchema,
   BatchCommitInputSchema, // 引入 Phase 2 跨仓批量提交入参 Schema（CONTRACT-MRP2001-02）
@@ -18,16 +22,21 @@ import {
   BranchListSchema,
   BrowseDirectoryInputSchema, // 引入目录浏览入参 Schema（CONTRACT-MRW001-01）
   BrowseDirectoryOutputSchema, // 引入目录浏览出参 Schema（CONTRACT-MRW001-01）
+  CancelBatchAttachInputSchema, // 改动原因：引入 MRA-002 取消后台建仓入参 Schema；业务背景：定义 cancelBatchAttachRpc；影响范围：shared/rpc.ts
+  CancelBatchAttachOutputSchema, // 引入取消后台建仓出参 Schema
   CreateWorkspaceInputSchema,
   CreateWorkspaceOutputSchema,
   DetachRepoInputSchema,
   DetachRepoOutputSchema,
   FileDiffSchema,
   FileDiffScopeSchema,
+  GetPlanningStateInputSchema, // 改动原因：引入 MRA-002 查询规划状态入参 Schema；业务背景：定义 getPlanningStateRpc；影响范围：shared/rpc.ts
+  GetPlanningStateOutputSchema, // 引入查询规划状态出参 Schema
   GitActionInputSchema, // 引入 Phase 2 单仓 Git 写操作入参 Schema（CONTRACT-MRP2001-01）
   GitActionOutputSchema, // 引入 Phase 2 单仓 Git 写操作出参 Schema（CONTRACT-MRP2001-01）
   ListMultiRepoWorkspacesInputSchema,
   ListMultiRepoWorkspacesOutputSchema,
+  PlanningProgressEventSchema, // 改动原因：引入 MRA-002 规划与建仓实时进度事件 Schema；业务背景：定义 watchPlanningProgressSubscription；影响范围：shared/rpc.ts
   PreArchiveCheckSchema,
   PreDetachCheckInputSchema, // 改动原因：引入 MRS-001 移除前安全预检入参 Schema（CONTRACT-MRS001-03）；业务背景：定义 preDetachCheckRpc；影响范围：shared/rpc.ts
   PreDetachCheckOutputSchema, // 改动原因：引入 MRS-001 移除前安全预检出参 Schema（CONTRACT-MRS001-03）；业务背景：定义 preDetachCheckRpc；影响范围：shared/rpc.ts
@@ -38,15 +47,22 @@ import {
   RegisterProjectInputSchema, // 引入项目注册入参 Schema（CONTRACT-MRW001-03）
   RegisterProjectOutputSchema, // 引入项目注册出参 Schema（CONTRACT-MRW001-03）
   RepoChangesSchema,
+  RetryPlanningSessionInputSchema, // 改动原因：引入 MRA-002 重试规划/Lead 会话入参 Schema；业务背景：定义 retryPlanningSessionRpc；影响范围：shared/rpc.ts
+  RetryPlanningSessionOutputSchema, // 引入重试规划/Lead 会话出参 Schema
   RetryUpgradeHandoffInputSchema, // 改动原因：引入 MRS-001 重试 Handoff 入参 Schema（CONTRACT-MRS001-05）；业务背景：定义 retryUpgradeHandoffRpc；影响范围：shared/rpc.ts
   RetryUpgradeHandoffOutputSchema, // 改动原因：引入 MRS-001 重试 Handoff 出参 Schema（CONTRACT-MRS001-05）；业务背景：定义 retryUpgradeHandoffRpc；影响范围：shared/rpc.ts
   SetBaseBranchInputSchema, // 引入 Phase 2 切换对比基准入参 Schema（CONTRACT-MRP2001-03）
   SetBaseBranchOutputSchema, // 引入 Phase 2 切换对比基准出参 Schema（CONTRACT-MRP2001-03）
   SetFileReviewedInputSchema, // 引入 Phase 2 文件已阅标记入参 Schema（CONTRACT-MRP2001-04）
   SetFileReviewedOutputSchema, // 引入 Phase 2 文件已阅标记出参 Schema（CONTRACT-MRP2001-04）
+  StartAiSessionPlanningInputSchema, // 改动原因：引入 MRA-002 秒建空多仓并启动规划会话入参 Schema；业务背景：定义 startAiSessionPlanningRpc；影响范围：shared/rpc.ts
+  StartAiSessionPlanningOutputSchema, // 引入秒建空多仓出参 Schema
+  SupplementPlanningRequirementInputSchema, // 改动原因：引入 MRA-002 补充需求正文入参 Schema；业务背景：定义 supplementPlanningRequirementRpc；影响范围：shared/rpc.ts
+  SupplementPlanningRequirementOutputSchema, // 引入补充需求正文出参 Schema
   TopologyChangedEventSchema, // 改动原因：引入 MRS-001 结构化拓扑变更事件 Schema（CONTRACT-MRS001-06）；业务背景：定义 watchTopologySubscription；影响范围：shared/rpc.ts
   UpgradeToMultiRepoInputSchema, // 改动原因：引入 MRS-001 单仓升级入参 Schema（CONTRACT-MRS001-05）；业务背景：定义 upgradeToMultiRepoRpc；影响范围：shared/rpc.ts
   UpgradeToMultiRepoOutputSchema, // 改动原因：引入 MRS-001 单仓升级出参 Schema（CONTRACT-MRS001-05）；业务背景：定义 upgradeToMultiRepoRpc；影响范围：shared/rpc.ts
+  WatchPlanningProgressInputSchema, // 改动原因：引入 MRA-002 规划进度订阅入参 Schema；业务背景：定义 watchPlanningProgressSubscription；影响范围：shared/rpc.ts
   WorkspaceSummarySchema,
 } from "./schema";
 
@@ -362,3 +378,56 @@ export const inspectSingleWorkspaceArchiveRpc = defineRpc({ // 声明单仓归�
   }), // 结束入参定义
   output: SingleWorkspaceArchiveInspectSchema, // 绑定单仓预检结果输出 Schema
 }); // 结束 inspectSingleWorkspaceArchiveRpc 定义
+
+/**
+ * 改动原因：新增 MRA-002 务实瘦身版空多仓工作区会话规划与后台建仓独立具名 RPC/Subscription（严守 multiRepoContracts 既有 10 项不变）；
+ * 业务背景：取代长时间阻塞弹窗模式，支持秒建空多仓工作区、只读规划会话、补充需求、后台建仓与进度实时推送；
+ * 影响范围：shared/rpc.ts 及后续 T2 服务端接线与 T3 客户端调用。
+ */
+export const startAiSessionPlanningRpc = defineRpc({ // 秒建空多仓工作区并启动只读规划会话
+  name: "multi_repo.start_ai_session_planning", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: StartAiSessionPlanningInputSchema, // 绑定需求正文与可选标题/slug/Profile 入参
+  output: StartAiSessionPlanningOutputSchema, // 绑定新建空多仓工作区与会话状态出参
+}); // 结束 startAiSessionPlanningRpc 定义
+
+export const getPlanningStateRpc = defineRpc({ // 查询空多仓最新规划阶段、提案与后台建仓实时进度
+  name: "multi_repo.get_planning_state", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: GetPlanningStateInputSchema, // 绑定工作区 ID 入参
+  output: GetPlanningStateOutputSchema, // 绑定权威规划态出参
+}); // 结束 getPlanningStateRpc 定义
+
+export const supplementPlanningRequirementRpc = defineRpc({ // 补充需求正文并重算纯外链阻断状态
+  name: "multi_repo.supplement_planning_requirement", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: SupplementPlanningRequirementInputSchema, // 绑定补充需求文本与可选乐观版本号入参
+  output: SupplementPlanningRequirementOutputSchema, // 绑定最新规划态与 externalLinkBlocked 判定出参
+}); // 结束 supplementPlanningRequirementRpc 定义
+
+export const approveAndCommitPlanRpc = defineRpc({ // 确认仓库提案并立即返回、后台异步执行批量建仓
+  name: "multi_repo.approve_and_commit_plan", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: ApproveAndCommitPlanInputSchema, // 绑定工作区 ID、可选微调仓清单与人工解锁标记入参
+  output: ApproveAndCommitPlanOutputSchema, // 绑定受理状态、txnId 与初始 batchProgress 出参
+}); // 结束 approveAndCommitPlanRpc 定义
+
+export const cancelBatchAttachRpc = defineRpc({ // 取消进行中的后台批量建仓并清理本次新建 worktree 回退提案态
+  name: "multi_repo.cancel_batch_attach", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: CancelBatchAttachInputSchema, // 绑定工作区 ID 与可选 txnId 入参
+  output: CancelBatchAttachOutputSchema, // 绑定取消受理与回退后元数据出参
+}); // 结束 cancelBatchAttachRpc 定义
+
+export const abandonEmptyWorkspaceRpc = defineRpc({ // 放弃未建仓的空多仓工作区并归档清理目录
+  name: "multi_repo.abandon_empty_workspace", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: AbandonEmptyWorkspaceInputSchema, // 绑定空多仓工作区 ID 入参
+  output: AbandonEmptyWorkspaceOutputSchema, // 绑定放弃清理结果出参
+}); // 结束 abandonEmptyWorkspaceRpc 定义
+
+export const retryPlanningSessionRpc = defineRpc({ // 重试失败的只读规划会话或开发 Lead 会话
+  name: "multi_repo.retry_planning_session", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: RetryPlanningSessionInputSchema, // 绑定工作区 ID 与重试目标会话类型入参
+  output: RetryPlanningSessionOutputSchema, // 绑定重试后最新元数据出参
+}); // 结束 retryPlanningSessionRpc 定义
+
+export const watchPlanningProgressSubscription = defineSubscription({ // 实时订阅空多仓规划态与后台建仓逐仓进度
+  name: "multi_repo.watch_planning_progress", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: WatchPlanningProgressInputSchema, // 绑定目标工作区 ID 入参
+  event: PlanningProgressEventSchema, // 绑定规划与建仓实时进度事件 Schema
+}); // 结束 watchPlanningProgressSubscription 定义

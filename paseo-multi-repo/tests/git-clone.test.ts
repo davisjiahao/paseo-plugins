@@ -488,7 +488,18 @@ test("TC-MRA001-12/17/18/19/20/28/37: git-clone 生产校验、回环 ls-remote�
     assert.equal(trunkRes.branchShas.trunk, shippingTrunk.branchShas.trunk); // 断言 trunk SHA 一致
     assert.equal(trunkRes.branchShas.main, shippingTrunk.branchShas.main); // 断言 main SHA 与 trunk 不同且准确
     assert.notEqual(trunkRes.branchShas.trunk, trunkRes.branchShas.main); // 确认两者 SHA 不同
-    assert.deepEqual(capturedArgvs[0], ["ls-remote", "--symref", "--", trunkUrl, "HEAD", "refs/heads/*"]); // 严格核对单次 ls-remote argv
+    assert.deepEqual(capturedArgvs[0], [
+      "-c",
+      "protocol.file.allow=never",
+      "-c",
+      "protocol.ext.allow=never",
+      "ls-remote",
+      "--symref",
+      "--",
+      trunkUrl,
+      "HEAD",
+      "refs/heads/*",
+    ]); // 严格核对单次 ls-remote argv 含 CR P2 协议禁用参数
 
     // 2. detached HEAD：探测成功但 defaultBranch 为 null（交由水合层在省略 baseBranch 时报 remote_default_branch_unresolved）
     const detachedUrl = `${httpServer.baseUrl}/shipping-detached.git`; // detached HEAD 远端地址

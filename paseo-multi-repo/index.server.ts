@@ -29,6 +29,14 @@ import {
   upgradeToMultiRepoRpc, // 改动原因：引入 MRS-001 存量单仓升级多仓独立 RPC（CONTRACT-MRS001-05）；业务背景：T4-A 注册 multi_repo.upgrade_to_multi_repo；影响范围：index.server.ts
   watchSummarySubscription,
   watchTopologySubscription, // 改动原因：引入 MRS-001 全局轻量拓扑变更订阅契约（CONTRACT-MRS001-06）；业务背景：T2 注册零 FS Watcher 实时拓扑推送；影响范围：index.server.ts
+  startAiSessionPlanningRpc, // MRA-002：秒建空多仓并启动只读规划会话 RPC
+  getPlanningStateRpc, // MRA-002：查询规划阶段与后台建仓实时进度 RPC
+  supplementPlanningRequirementRpc, // MRA-002：补充需求正文并重算纯外链阻断 RPC
+  approveAndCommitPlanRpc, // MRA-002：确认提案并立即返回后台建仓 RPC
+  cancelBatchAttachRpc, // MRA-002：取消进行中后台建仓 RPC
+  abandonEmptyWorkspaceRpc, // MRA-002：放弃未建仓空多仓工作区 RPC
+  retryPlanningSessionRpc, // MRA-002：重试失败的规划或开发 Lead 会话 RPC
+  watchPlanningProgressSubscription, // MRA-002：规划态与建仓进度实时订阅
 } from "./shared/rpc";
 import {
   DEFAULT_MULTI_REPO_SETTINGS,
@@ -44,6 +52,18 @@ import { // 改动原因：移除未使用的 AiProvisionerPaseoApi 强转导入
   resendLeadInitialPrompt, // 分界点后幂等重发首条 Lead 消息处理器
   runAiProvisionJob, // ProvisionCommitPoint 三步解耦落盘编排入口
 } from "./server/ai-provisioner"; // 指向 T3 新增服务端落盘编排模块
+import {
+  AiSessionPlanningRegistry,
+  type AiSessionPlanningPaseoApi,
+  abandonEmptyWorkspace,
+  approveAndCommitPlan,
+  cancelBatchAttach,
+  getPlanningState,
+  retryPlanningSession,
+  startAiSessionPlanning,
+  supplementPlanningRequirement,
+  watchPlanningProgress,
+} from "./server/ai-session-planning";
 import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 改动原因：引入 Phase 2 单仓写操作与跨仓批量提交处理器；业务背景：接入服务端 RPC 路由；影响范围：index.server.ts
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
 import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
@@ -93,6 +113,7 @@ export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(pluginSettings);
   const watcherRegistry = new MultiRepoWatcherRegistry();
   const aiJobRegistry = new AiJobRegistry(); // 改动原因：创建 MRA-001 活跃 AI 任务注册表（CONTRACT-MRA001-04）；业务背景：统一管理 ai_plan_watch 与 ai_provision_watch 取消、分界点前/后语义与插件卸载清理；影响范围：index.server.ts
+  const planningRegistry = new AiSessionPlanningRegistry(); // 创建 MRA-002 空多仓会话规划与后台建仓任务注册表
   const leadResendCache = new LeadResendCache(); // 改动原因：创建 MRA-001 T3 分界点后 Lead 重发内存缓存（10 分钟 TTL，上限 50）；业务背景：支撑 ai_resend_lead 幂等重发与 dispose 统一清理；影响范围：index.server.ts
   const multiRepoIndex: MultiRepoIndex = defaultMultiRepoIndex;
   let cachedSettings: MultiRepoSettings = DEFAULT_MULTI_REPO_SETTINGS;
@@ -367,6 +388,102 @@ export default function contribute(server: PluginServerContext) {
     context.signal.addEventListener("abort", unsubscribe, { once: true }); // 退订或断开时即时移除 listener 保证零泄漏
   }); // 结束 watchTopologySubscription 接线
 
+  // MRA-002：注册 7 个空多仓会话规划与后台建仓 RPC + 1 个实时进度 Subscription
+  server.handle(startAiSessionPlanningRpc, async (input, { paseo }) => {
+    try {
+      const settings = await readLatestSettings();
+      return await startAiSessionPlanning(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "启动空多仓规划失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  server.handle(getPlanningStateRpc, async (input, { paseo }) => {
+    try {
+      return await getPlanningState(paseo as unknown as AiSessionPlanningPaseoApi, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "查询规划状态失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  server.handle(supplementPlanningRequirementRpc, async (input, { paseo }) => {
+    try {
+      return await supplementPlanningRequirement(paseo as unknown as AiSessionPlanningPaseoApi, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "补充需求说明失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  server.handle(approveAndCommitPlanRpc, async (input, { paseo }) => {
+    try {
+      const settings = await readLatestSettings();
+      return await approveAndCommitPlan(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "提交后台建仓失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  server.handle(cancelBatchAttachRpc, async (input, { paseo }) => {
+    try {
+      return await cancelBatchAttach(paseo as unknown as AiSessionPlanningPaseoApi, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "取消后台建仓失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  server.handle(abandonEmptyWorkspaceRpc, async (input, { paseo }) => {
+    try {
+      const settings = await readLatestSettings();
+      return await abandonEmptyWorkspace(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "放弃空多仓失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  server.handle(retryPlanningSessionRpc, async (input, { paseo }) => {
+    try {
+      const settings = await readLatestSettings();
+      return await retryPlanningSession(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "重试会话失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  server.handle(watchPlanningProgressSubscription, (input, context) => {
+    void watchPlanningProgress(context.paseo as unknown as AiSessionPlanningPaseoApi, input, context, {
+      registry: planningRegistry,
+      index: multiRepoIndex,
+    }).catch(() => {});
+  });
+
   const mcpReadonlyVerifier = createCachedMcpReadonlyVerifier(); // 改动原因：创建进程级带实例配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：生产 plan 模式按实际 MCP Server 配置实时核验工具只读注解，无法证明者默认剥离；影响范围：index.server.ts
   const removeOpenBeforeHook = registerAgentBridge(server, multiRepoIndex, { // 改动原因：合并向 agent.open.before 透传 MRA-001 AI 只读核验器/门控核验器与 MRS-001 通知通道/最新配置读取器；业务背景：保证 Planner 只读隔离与 Lead T2/T3 受管操作及桌面通知同时生效；影响范围：index.server.ts
     getAiSettings: () => cachedSettings.ai, // 返回最新缓存的 AI 工作区配置
@@ -374,6 +491,7 @@ export default function contribute(server: PluginServerContext) {
     verifyEnforcedPermissionGate: (providerId, modeId) => isVerifiedEnforcedPermissionGateMode(providerId, modeId), // 严格复核 (providerId, modeId) 强制权限拦截能力
     notifications: server.notifications, // 注入宿主通知通道
     readLatestSettings, // 注入最新工作区配置读取器
+    planningRegistry, // 注入 MRA-002 会话规划注册表供 multi_repo_submit_plan 推送实时更新
   }); // 结束 agent-bridge 注册
 
   const removeCreateHook = server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
@@ -398,6 +516,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    planningRegistry.disposeAll(); // 插件卸载时中止 MRA-002 活跃后台建仓任务并释放订阅监听器
     aiJobRegistry.disposeAll(); // 改动原因：插件卸载时中止所有活跃 AI 规划与落盘任务并触发回收；业务背景：MRA-001 T2/T3 资源防泄漏；影响范围：index.server.ts
     leadResendCache.clear(); // 改动原因：插件卸载时清空分界点后 Lead 重发内存缓存；业务背景：MRA-001 T3 避免跨生命周期残留提示词缓存；影响范围：index.server.ts
     watcherRegistry.disposeAll();

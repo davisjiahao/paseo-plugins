@@ -48,6 +48,7 @@ import {
   resolveWorkspaceArchiveDecision,
   resolveWorkspaceCapabilities,
   resolveWorkspaceSourceLabel,
+  resolveWorkspacePlanningBadge, // MRA-002：引入 C-1 规划状态徽标纯函数
   shouldShowPinnedChatSection, // 改动原因：导入 BO-02 固定自由对话区显隐判定纯函数；业务背景：无搜索时即便 0 条自由对话也保留独立入口；影响范围：sidebar-model.test.ts
   splitMultiAndSingleWorkspaces,
   toHostScopedKey,
@@ -4004,4 +4005,184 @@ test("P1-3 回归: 多仓工作区 P 的 api 桶内 L2 孤儿归附同步反映�
     [agChild.id],
   );
   assert.equal(model.allParentKeys.includes(toHostScopedKey("host-1", agNewRoot.id)), true);
+});
+
+test("MRA-002: 空多仓规划工作区分类、MRS-001 单仓特例隔离与 C-1 五态状态徽标", () => {
+  const wsEmptyPlanning = makeWorkspace({
+    id: "ws-empty-plan",
+    projectId: "proj-empty-plan",
+    directory: "/tmp/ws-empty-plan",
+    projectRootPath: "/tmp/ws-empty-plan",
+    title: "AI 规划工作区",
+  });
+  const wsOneRepo = makeWorkspace({
+    id: "ws-one-repo",
+    projectId: "proj-one-repo",
+    directory: "/tmp/ws-one-repo",
+    projectRootPath: "/tmp/ws-one-repo",
+    title: "1-repo 容器",
+  });
+
+  const metaEmptyPlanning: MultiRepoMeta = {
+    version: 1,
+    kind: "multi-repo",
+    slug: "ai-plan",
+    rootDir: "/tmp/ws-empty-plan",
+    repos: [],
+    reviewedHashes: {},
+    serviceAuditLog: [],
+    planningOrigin: "ai-session",
+    planningPhase: "planning",
+  };
+  const metaOneRepo: MultiRepoMeta = {
+    version: 1,
+    kind: "multi-repo",
+    slug: "one-repo",
+    rootDir: "/tmp/ws-one-repo",
+    repos: [
+      {
+        id: "repo-1",
+        projectId: "proj-orig",
+        alias: "svc-a",
+        repoRoot: "/repos/svc-a",
+        worktreePath: "/tmp/ws-one-repo/svc-a",
+        branch: "feat/one",
+        baseBranch: "main",
+      },
+    ],
+    reviewedHashes: {},
+    serviceAuditLog: [],
+  };
+  const metaHistoricalReadyEmpty: MultiRepoMeta = {
+    version: 1,
+    kind: "multi-repo",
+    slug: "hist-empty",
+    rootDir: "/tmp/hist-empty",
+    repos: [],
+    reviewedHashes: {},
+    serviceAuditLog: [],
+  };
+
+  // 1. splitMultiAndSingleWorkspaces 与 buildUnifiedSidebarModel：空多仓规划态归入 multi-repo，1-repo 仍归入单仓组
+  const map = new Map<string, MultiRepoMeta>([
+    [toHostScopedKey("host-1", "ws-empty-plan"), metaEmptyPlanning],
+    [toHostScopedKey("host-1", "ws-one-repo"), metaOneRepo],
+  ]);
+  const split = splitMultiAndSingleWorkspaces([wsEmptyPlanning, wsOneRepo], map);
+  assert.deepEqual(
+    split.multiWorkspaces.map((m) => m.workspace.id),
+    ["ws-empty-plan"],
+  );
+  assert.deepEqual(
+    split.singleWorkspaces.map((s) => s.id),
+    ["ws-one-repo"],
+  );
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsEmptyPlanning, wsOneRepo],
+    multiRepoMap: map,
+    agents: [],
+  });
+  assert.equal(model.unifiedItems.filter((i) => i.kind === "multi-repo").length, 1);
+  assert.equal(
+    (model.unifiedItems.find((i) => i.kind === "multi-repo") as { scopedKey: string } | undefined)?.scopedKey,
+    toHostScopedKey("host-1", "ws-empty-plan"),
+  );
+  assert.equal(model.unifiedItems.filter((i) => i.kind === "project-group").length, 1);
+
+  // 2. resolveWorkspacePlanningBadge 五态与历史/null 映射
+  assert.equal(resolveWorkspacePlanningBadge(null), null);
+  assert.equal(resolveWorkspacePlanningBadge(metaHistoricalReadyEmpty), null);
+  assert.equal(resolveWorkspacePlanningBadge({ ...metaEmptyPlanning, planningPhase: "planning" })?.label, "规划中");
+  assert.equal(resolveWorkspacePlanningBadge({ ...metaEmptyPlanning, planningPhase: "proposal_ready" })?.label, "待确认");
+  assert.equal(resolveWorkspacePlanningBadge({ ...metaEmptyPlanning, planningPhase: "provisioning" })?.label, "准备中");
+  assert.equal(resolveWorkspacePlanningBadge({ ...metaEmptyPlanning, planningPhase: "failed" })?.label, "失败");
+  assert.equal(resolveWorkspacePlanningBadge({ ...metaEmptyPlanning, planningPhase: "ready" }), null);
+});
+
+test("MRA-002 × 9bd45ae 防回归: 四种规划态空多仓工作区（顶层与派生）绝不被空派生隐藏逻辑过滤", () => {
+  const wsParent = makeWorkspace({
+    id: "ws-mra-parent",
+    projectId: "proj-mra-parent",
+    directory: "/repos/mra-parent",
+    projectRootPath: "/repos/mra-parent",
+    title: "Parent Workspace",
+  });
+  const agParent = makeAgent({ id: "ag-mra-parent", workspaceId: wsParent.id, title: "Parent Lead" });
+  const wsOrdinaryEmptyLeaf = makeWorkspace({
+    id: "ws-mra-ordinary-empty-leaf",
+    projectId: "proj-mra-ord-empty",
+    directory: "/repos/mra-ord-empty",
+    projectRootPath: "/repos/mra-ord-empty",
+    kind: "worktree",
+    title: "Ordinary Empty Leaf",
+    parentWorkspace: { id: wsParent.id },
+  });
+
+  const phases = ["planning", "proposal_ready", "provisioning", "failed"] as const;
+  const planWorkspaces = phases.flatMap((phase) => [
+    makeWorkspace({
+      id: `ws-plan-top-${phase}`,
+      projectId: `proj-plan-top-${phase}`,
+      directory: `/multi/plan-top-${phase}`,
+      projectRootPath: `/multi/plan-top-${phase}`,
+      title: `Plan Top ${phase}`,
+    }),
+    makeWorkspace({
+      id: `ws-plan-derived-${phase}`,
+      projectId: `proj-plan-derived-${phase}`,
+      directory: `/multi/plan-derived-${phase}`,
+      projectRootPath: `/multi/plan-derived-${phase}`,
+      title: `Plan Derived ${phase}`,
+      parentWorkspace: { id: wsParent.id },
+    }),
+  ]);
+
+  const multiRepoMap = new Map<string, MultiRepoMeta>();
+  for (const phase of phases) {
+    for (const prefix of ["top", "derived"] as const) {
+      const id = `ws-plan-${prefix}-${phase}`;
+      multiRepoMap.set(toHostScopedKey("host-1", id), {
+        version: 1,
+        kind: "multi-repo",
+        slug: `plan-${prefix}-${phase}`,
+        rootDir: `/multi/plan-${prefix}-${phase}`,
+        repos: [],
+        reviewedHashes: {},
+        serviceAuditLog: [],
+        planningOrigin: "ai-session",
+        planningPhase: phase,
+      });
+    }
+  }
+
+  // activeWorkspaceKey=null 且 0 会话时：普通空派生叶子应被隐藏（hiddenEmptyCount=1），而 8 个规划态空多仓工作区全部保留
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsParent, wsOrdinaryEmptyLeaf, ...planWorkspaces],
+    multiRepoMap,
+    agents: [agParent],
+    activeWorkspaceKey: null,
+  });
+
+  assert.equal(model.hiddenEmptyCount, 1);
+
+  const visibleTopMultiIds = model.unifiedItems
+    .filter((item): item is Extract<typeof item, { kind: "multi-repo" }> => item.kind === "multi-repo")
+    .map((item) => item.entry.workspace.id);
+  assert.deepEqual(
+    visibleTopMultiIds.sort(),
+    phases.map((phase) => `ws-plan-top-${phase}`).sort(),
+  );
+
+  const parentGroup = model.unifiedItems.find(
+    (item) => item.kind === "project-group" && item.projectId === "proj-mra-parent",
+  );
+  assert.ok(parentGroup && parentGroup.kind === "project-group");
+  const parentEntry = parentGroup.entries[0]!;
+  const visibleDerivedIds = (parentEntry.childWorkspaces ?? []).map((child) => child.workspace.id);
+  assert.deepEqual(
+    visibleDerivedIds.sort(),
+    phases.map((phase) => `ws-plan-derived-${phase}`).sort(),
+  );
+  assert.equal(visibleDerivedIds.includes(wsOrdinaryEmptyLeaf.id), false);
 });

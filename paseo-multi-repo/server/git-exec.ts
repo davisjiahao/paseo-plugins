@@ -17,6 +17,8 @@ export interface RunGitOptions {
   env?: NodeJS.ProcessEnv;
   /** 改动原因：新增可选 AbortSignal（DEC-MRA001-04）；业务背景：支持 MRA-001 取消规划/克隆/fetch 时立即向底层 Git 子进程发起受控终止；影响范围：runGitRaw / runGit / runGitWithStdin。 */
   signal?: AbortSignal; // 可选外部取消信号
+  /** 改动原因：远端探测与克隆受限标记，启用后显式禁用 file/ext 协议（CR P2）；默认 false 不影响本地 bare path 调试/测试 push。 */
+  disableUnsafeProtocols?: boolean;
 }
 
 export interface RunGitBoundedOptions {
@@ -150,6 +152,23 @@ export function configureGitExecForTest( // 覆写或恢复测试用 spawn 与�
   activeGitExecHooks.killEscalationDelayMs = overrides?.killEscalationDelayMs ?? DEFAULT_KILL_ESCALATION_DELAY_MS; // 恢复或覆写升级间隔
   activeGitExecHooks.killRetryIntervalMs = overrides?.killRetryIntervalMs ?? DEFAULT_KILL_RETRY_INTERVAL_MS; // 恢复或覆写周期重发间隔
 } // 结束 configureGitExecForTest
+
+function applyGitProtocolRestrictions(
+  args: readonly string[],
+  disableUnsafeProtocols?: boolean,
+): readonly string[] {
+  if (!disableUnsafeProtocols) return args;
+  // 若调用方已显式传入相同的 protocol.*=never 禁用项则不重复拼接
+  const joined = args.join("\0");
+  const prefix: string[] = [];
+  if (!joined.includes("protocol.file.allow=never")) {
+    prefix.push("-c", "protocol.file.allow=never");
+  }
+  if (!joined.includes("protocol.ext.allow=never")) {
+    prefix.push("-c", "protocol.ext.allow=never");
+  }
+  return prefix.length > 0 ? [...prefix, ...args] : args;
+}
 
 function spawnGitProcess( // 统一派生受控 git 子进程：生产直接调用原生 spawn("git", [...args])，仅测试显式注入时走钩子
   args: readonly string[], // 独立 argv 参数数组（无 shell 拼接）
@@ -429,7 +448,8 @@ export function runGitRaw( // 导出原始退出码 Git 执行器（永不 rejec
       return; // 不派生子进程
     } // 结束预中止检查
 
-    const child = spawnGitProcess(args, { // 经统一入口直接拉起 git 二进制杜绝 shell 注入
+    const effectiveArgs = applyGitProtocolRestrictions(args, opts.disableUnsafeProtocols);
+    const child = spawnGitProcess(effectiveArgs, { // 经统一入口直接拉起 git 二进制杜绝 shell 注入
       cwd, // 绑定工作目录
       windowsHide: true, // Windows 隐藏控制台窗口
       stdio: ["ignore", "pipe", "pipe"], // 关闭 stdin 防止非交互探测误阻塞

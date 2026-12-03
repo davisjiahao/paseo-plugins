@@ -5,15 +5,21 @@ import {
   SafeAliasSchema, // 校验服务目录与子仓别名合法性
   SafeBranchNameSchema, // 校验默认基准分支合法性
   evaluatePlanGate, // 前后端共用门控裁定函数（D-01..D-04）
+  resolveWorkspacePlanningPhase, // MRA-002：解析工作区规划阶段（缺失默认回退 ready）
   validateGitUrlBase, // 跨端共享无凭据 Git URL 基础校验（R-02 / DEC-MRA001-04）
   type AiPlanEvent, // 规划订阅事件类型
   type AiProvisionEvent, // 落盘订阅事件类型
   type AiWorkspaceSettings, // AI 设置持久化类型
+  type GetPlanningStateOutput, // MRA-002：规划面板初始查询出参类型
   type LeadDeliveryStatus, // Lead 投递五态枚举
+  type MultiRepoMeta, // MRA-002：多仓元数据权威类型
+  type PendingPlan, // MRA-002：待确认提案类型
   type PlanGateDecision, // 规划门控裁定结果类型
+  type PlanningProgressEvent, // MRA-002：实时进度订阅事件类型
   type ServiceCatalogEntry, // 服务目录单条配置类型
   type WorkspacePlan, // 规划方案 DTO 类型
   type WorkspacePlanRepo, // 规划单仓 DTO 类型
+  type WorkspacePlanningPhase, // MRA-002：五态规划阶段枚举
 } from "../../shared/schema"; // 从零宿主依赖共享 Schema 导入
 
 export const MAX_REQUIREMENT_TEXT_LENGTH = 20_000; // R-01：trim 后需求文本最大允许字符数
@@ -748,4 +754,393 @@ export function validateAiSettingsDraft(
     return { ok: false, error: parsed.error.issues[0]?.message ?? "AI 工作区规划配置校验失败" }; // 兜底 Schema 报错
   }
   return { ok: true, value: parsed.data }; // 校验通过返回权威结构
+}
+
+// ============================================================================
+// MRA-002：空多仓工作区规划面板纯状态与流转辅助（零 React/RN/Node 依赖）
+// ============================================================================
+
+/** 工作区规划面板本地受控状态快照。 */
+export interface WorkspacePlanningViewState {
+  readonly workspaceId: string;
+  readonly planningOrigin?: "ai-session" | "manual";
+  readonly planningPhase: WorkspacePlanningPhase;
+  readonly meta: MultiRepoMeta;
+  readonly notice: string | null;
+  readonly lastEventMessage: string | null;
+}
+
+/** 规划面板按当前阶段与草稿衍生出的可用操作矩阵。 */
+export interface PlanningPanelActions {
+  readonly phase: WorkspacePlanningPhase;
+  readonly canOpenPlanningSession: boolean;
+  readonly canRetryPlanningSession: boolean;
+  readonly canEditProposal: boolean;
+  readonly canSupplementRequirement: boolean;
+  readonly canToggleManualOverride: boolean;
+  readonly canApprovePlan: boolean;
+  readonly canCancelBatchAttach: boolean;
+  readonly canRetryBatchAttach: boolean;
+  readonly canAbandonEmptyWorkspace: boolean;
+  readonly canOpenDevLead: boolean;
+  readonly canRetryDevLead: boolean;
+  readonly canOpenChanges: boolean;
+  readonly selectedReposCount: number;
+  readonly externalLinkBlocked: boolean;
+}
+
+/** 从 `getPlanningStateRpc` 响应初始化规划面板状态快照。 */
+export function initPlanningViewState(output: GetPlanningStateOutput): WorkspacePlanningViewState {
+  return {
+    workspaceId: output.workspaceId,
+    planningOrigin: output.planningOrigin ?? output.meta.planningOrigin,
+    planningPhase: output.planningPhase ?? resolveWorkspacePlanningPhase(output.meta),
+    meta: output.meta,
+    notice: output.notice ?? null,
+    lastEventMessage: null,
+  };
+}
+
+/**
+ * 规划面板纯状态协调快照（QA + CR P1-4）：
+ * 分离「初始化查询序号 `refreshEpoch`」与「已初始化态变更序号 `mutationEpoch`」，
+ * 保证未初始化阶段到达的实时事件不会误杀首次 `getPlanningState` 权威快照，
+ * 同时防止迟到的确认/操作 RPC 回包覆盖已经推送落盘的 `completed` / `failed` 终态。
+ */
+export interface PlanningPanelSyncState {
+  readonly workspaceId: string;
+  readonly viewState: WorkspacePlanningViewState | null;
+  readonly hasInitialized: boolean;
+  readonly refreshEpoch: number;
+  readonly mutationEpoch: number;
+}
+
+export interface PlanningRefreshRequest {
+  readonly workspaceId: string;
+  readonly refreshEpoch: number;
+  readonly mutationEpoch: number;
+}
+
+export interface PlanningMutationRequest {
+  readonly workspaceId: string;
+  readonly mutationEpoch: number;
+}
+
+/** 构造规划面板初始同步状态。 */
+export function createPlanningPanelSyncState(workspaceId: string): PlanningPanelSyncState {
+  return {
+    workspaceId,
+    viewState: null,
+    hasInitialized: false,
+    refreshEpoch: 0,
+    mutationEpoch: 0,
+  };
+}
+
+/** 切仓或重置面板时推进双序号并清空既有视图状态，隔离在途旧请求。 */
+export function resetPlanningPanelSyncState(
+  prev: PlanningPanelSyncState | null,
+  workspaceId: string,
+): PlanningPanelSyncState {
+  return {
+    workspaceId,
+    viewState: null,
+    hasInitialized: false,
+    refreshEpoch: (prev?.refreshEpoch ?? 0) + 1,
+    mutationEpoch: (prev?.mutationEpoch ?? 0) + 1,
+  };
+}
+
+/** 发起 `getPlanningState` 查询前递增 `refreshEpoch` 并捕获当前 `mutationEpoch`。 */
+export function beginPlanningRefresh(state: PlanningPanelSyncState): {
+  readonly nextState: PlanningPanelSyncState;
+  readonly request: PlanningRefreshRequest;
+} {
+  const nextRefreshEpoch = state.refreshEpoch + 1;
+  return {
+    nextState: {
+      ...state,
+      refreshEpoch: nextRefreshEpoch,
+    },
+    request: {
+      workspaceId: state.workspaceId,
+      refreshEpoch: nextRefreshEpoch,
+      mutationEpoch: state.mutationEpoch,
+    },
+  };
+}
+
+/** 协调 `getPlanningState` 回包：仅当自身为最新查询且等待期间未被已初始化变更超越时落盘。 */
+export function reconcilePlanningRefreshResult(
+  state: PlanningPanelSyncState,
+  request: PlanningRefreshRequest,
+  output: GetPlanningStateOutput,
+): { readonly nextState: PlanningPanelSyncState; readonly applied: boolean } {
+  if (
+    state.workspaceId !== request.workspaceId ||
+    state.refreshEpoch !== request.refreshEpoch ||
+    state.mutationEpoch !== request.mutationEpoch
+  ) {
+    return { nextState: state, applied: false };
+  }
+  return {
+    nextState: {
+      ...state,
+      viewState: initPlanningViewState(output),
+      hasInitialized: true,
+      mutationEpoch: state.mutationEpoch + 1,
+    },
+    applied: true,
+  };
+}
+
+/** 判断 `getPlanningState` 失败是否仍属于当前有效请求，避免过时查询报错覆盖当前状态。 */
+export function shouldAcceptPlanningRefreshError(
+  state: PlanningPanelSyncState,
+  request: PlanningRefreshRequest,
+): boolean {
+  return (
+    state.workspaceId === request.workspaceId &&
+    state.refreshEpoch === request.refreshEpoch &&
+    state.mutationEpoch === request.mutationEpoch
+  );
+}
+
+/**
+ * 协调实时 `PlanningProgressEvent` 推送：
+ * - 未初始化（`!hasInitialized`）时绝不递增 `mutationEpoch`，避免丢弃首次 `getPlanningState`；
+ * - 已初始化后收到同仓事件时合入 `viewState` 并递增 `mutationEpoch`，使迟到旧回包自动失效。
+ */
+export function reconcilePlanningProgressEvent(
+  state: PlanningPanelSyncState,
+  event: PlanningProgressEvent,
+): { readonly nextState: PlanningPanelSyncState; readonly applied: boolean } {
+  if (!state.hasInitialized || event.workspaceId !== state.workspaceId) {
+    return { nextState: state, applied: false };
+  }
+  const nextViewState = applyPlanningProgressEvent(state.viewState, event);
+  if (!nextViewState) {
+    return { nextState: state, applied: false };
+  }
+  return {
+    nextState: {
+      ...state,
+      viewState: nextViewState,
+      mutationEpoch: state.mutationEpoch + 1,
+    },
+    applied: true,
+  };
+}
+
+/** 发起确认建仓/补充需求/重试/取消等变更 RPC 前捕获 `mutationEpoch`。 */
+export function beginPlanningMutation(state: PlanningPanelSyncState): PlanningMutationRequest {
+  return {
+    workspaceId: state.workspaceId,
+    mutationEpoch: state.mutationEpoch,
+  };
+}
+
+/** 协调变更类 RPC 回包：若等待期间已有更新事件或新查询推进了 `mutationEpoch`，丢弃旧回包避免覆盖终态。 */
+export function reconcilePlanningMutationResult(
+  state: PlanningPanelSyncState,
+  request: PlanningMutationRequest,
+  patch: {
+    readonly planningPhase: WorkspacePlanningPhase;
+    readonly meta: MultiRepoMeta;
+  },
+): { readonly nextState: PlanningPanelSyncState; readonly applied: boolean } {
+  if (
+    state.workspaceId !== request.workspaceId ||
+    state.mutationEpoch !== request.mutationEpoch ||
+    !state.viewState
+  ) {
+    return { nextState: state, applied: false };
+  }
+  return {
+    nextState: {
+      ...state,
+      viewState: {
+        ...state.viewState,
+        planningPhase: patch.planningPhase,
+        meta: patch.meta,
+      },
+      hasInitialized: true,
+      mutationEpoch: state.mutationEpoch + 1,
+    },
+    applied: true,
+  };
+}
+
+/**
+ * 将实时 `PlanningProgressEvent` 增量合入当前规划面板状态：
+ * 严格校对 `event.workspaceId === current.workspaceId`，切仓时自动丢弃迟到事件防串态。
+ */
+export function applyPlanningProgressEvent(
+  current: WorkspacePlanningViewState | null,
+  event: PlanningProgressEvent,
+): WorkspacePlanningViewState | null {
+  if (!current || event.workspaceId !== current.workspaceId) return current;
+  const nextMeta: MultiRepoMeta = {
+    ...current.meta,
+    planningPhase: event.planningPhase,
+    // 改动原因：合入事件推送的权威 repos，避免 completed 到达后面板仍显示 0 仓（CR P1-6）
+    ...(event.repos !== undefined ? { repos: event.repos } : {}),
+    ...(event.planningSession !== undefined ? { planningSession: event.planningSession } : {}),
+    ...(event.pendingPlan !== undefined ? { pendingPlan: event.pendingPlan } : {}),
+    ...(event.batchProgress !== undefined ? { batchProgress: event.batchProgress } : {}),
+    ...(event.devLeadSession !== undefined ? { devLeadSession: event.devLeadSession } : {}),
+  };
+  return {
+    ...current,
+    planningPhase: event.planningPhase,
+    meta: nextMeta,
+    lastEventMessage: event.message ?? current.lastEventMessage,
+  };
+}
+
+/**
+ * 判定当前宿主布局是否需将多仓规划入口路由至独立 Screen（CR P1-7）：
+ * Paseo 0.18.1 在 compact 或非 Web 端不支持 `addWorkspacePanel`（`compactSheet: null`），需改用 `openScreen`。
+ */
+export function shouldRoutePlanningToScreen(
+  layout?: { readonly compact: boolean; readonly platform: "ios" | "android" | "web" } | null,
+): boolean {
+  return Boolean(layout && (layout.compact || layout.platform !== "web"));
+}
+
+/** 衍生规划面板各阶段可执行操作与门控状态。 */
+export function derivePlanningPanelActions(
+  state: WorkspacePlanningViewState | null,
+  draftRepos?: readonly WorkspacePlanRepo[],
+  manualOverrideConfirmed?: boolean,
+): PlanningPanelActions {
+  if (!state) {
+    return {
+      phase: "ready",
+      canOpenPlanningSession: false,
+      canRetryPlanningSession: false,
+      canEditProposal: false,
+      canSupplementRequirement: false,
+      canToggleManualOverride: false,
+      canApprovePlan: false,
+      canCancelBatchAttach: false,
+      canRetryBatchAttach: false,
+      canAbandonEmptyWorkspace: false,
+      canOpenDevLead: false,
+      canRetryDevLead: false,
+      canOpenChanges: false,
+      selectedReposCount: 0,
+      externalLinkBlocked: false,
+    };
+  }
+  const phase = resolveWorkspacePlanningPhase({ planningPhase: state.planningPhase });
+  const pendingPlan = state.meta.pendingPlan;
+  const activeRepos = draftRepos ?? pendingPlan?.repos ?? [];
+  const selectedReposCount = activeRepos.filter((r) => r.selected).length;
+  const externalLinkBlocked = Boolean(pendingPlan?.externalLinkBlocked);
+  const overrideOk = Boolean(manualOverrideConfirmed ?? pendingPlan?.manualOverrideConfirmed);
+  const planningSession = state.meta.planningSession;
+  const batchProgress = state.meta.batchProgress;
+  const devLeadSession = state.meta.devLeadSession;
+
+  return {
+    phase,
+    canOpenPlanningSession: Boolean(planningSession?.agentId),
+    canRetryPlanningSession:
+      (phase === "planning" || phase === "failed") &&
+      (planningSession?.status === "failed" ||
+        planningSession?.status === "creating" ||
+        (phase === "failed" && state.meta.repos.length === 0 && batchProgress?.status !== "failed")),
+    canEditProposal: phase === "proposal_ready",
+    canSupplementRequirement: phase === "proposal_ready",
+    canToggleManualOverride: phase === "proposal_ready" && externalLinkBlocked,
+    canApprovePlan:
+      phase === "proposal_ready" &&
+      selectedReposCount > 0 &&
+      (!externalLinkBlocked || overrideOk),
+    canCancelBatchAttach:
+      phase === "provisioning" && batchProgress?.status === "running",
+    canRetryBatchAttach:
+      phase === "failed" && Boolean(pendingPlan && pendingPlan.repos.some((r) => r.selected)),
+    canAbandonEmptyWorkspace: state.meta.repos.length === 0 && phase !== "provisioning",
+    canOpenDevLead: phase === "ready" && Boolean(devLeadSession?.agentId),
+    canRetryDevLead: phase === "ready" && devLeadSession?.status === "failed",
+    canOpenChanges: phase === "ready" && state.meta.repos.length > 0,
+    selectedReposCount,
+    externalLinkBlocked,
+  };
+}
+
+/** 切换提案中指定仓库行的勾选纳入状态。 */
+export function togglePlanRepoSelected(
+  repos: readonly WorkspacePlanRepo[],
+  key: string,
+): WorkspacePlanRepo[] {
+  return repos.map((repo) => (repo.key === key ? { ...repo, selected: !repo.selected } : repo));
+}
+
+/** 更新提案中指定仓库行的可编辑字段（alias / branch / baseBranch / branchMode）。 */
+export function updatePlanRepoField(
+  repos: readonly WorkspacePlanRepo[],
+  key: string,
+  patch: Partial<Pick<WorkspacePlanRepo, "alias" | "branch" | "baseBranch" | "branchMode">>,
+): WorkspacePlanRepo[] {
+  return repos.map((repo) => (repo.key === key ? { ...repo, ...patch } : repo));
+}
+
+/**
+ * 按服务端 `planVersion` 同步本地可编辑提案草稿：
+ * 版本未变时保留用户尚未提交的编辑；版本号递增时采纳服务端最新提案。
+ */
+export function syncDraftReposWithPlanVersion(
+  currentDraft: { readonly planVersion: number; readonly repos: readonly WorkspacePlanRepo[] } | null,
+  serverPlan: PendingPlan | undefined,
+): { readonly planVersion: number; readonly repos: readonly WorkspacePlanRepo[] } | null {
+  if (!serverPlan) return null;
+  if (currentDraft && currentDraft.planVersion === serverPlan.planVersion) {
+    return currentDraft;
+  }
+  return {
+    planVersion: serverPlan.planVersion,
+    repos: serverPlan.repos.map((r) => ({ ...r })),
+  };
+}
+
+/** 提交批量建仓前校验用户勾选与编辑后的提案行合法性（别名唯一/分支合法/至少 1 仓）。 */
+export function validateDraftPlanReposForCommit(
+  repos: readonly WorkspacePlanRepo[],
+): { readonly valid: boolean; readonly message: string | null } {
+  const selected = repos.filter((r) => r.selected);
+  if (selected.length === 0) {
+    return { valid: false, message: "请至少勾选 1 个仓库后再确认建仓" };
+  }
+  const seenAliases = new Set<string>();
+  for (const repo of selected) {
+    const aliasCheck = SafeAliasSchema.safeParse(repo.alias.trim());
+    if (!aliasCheck.success) {
+      return {
+        valid: false,
+        message: `仓库 ${repo.serviceName || repo.key} 别名不合法：${aliasCheck.error.issues[0]?.message ?? ""}`,
+      };
+    }
+    const lower = aliasCheck.data.toLowerCase();
+    if (seenAliases.has(lower)) {
+      return { valid: false, message: `存在重复子仓别名 "${aliasCheck.data}"，请修改后再提交` };
+    }
+    seenAliases.add(lower);
+
+    if (!SafeBranchNameSchema.safeParse(repo.branch.trim()).success) {
+      return {
+        valid: false,
+        message: `仓库 ${aliasCheck.data} 目标分支 "${repo.branch}" 格式不合法`,
+      };
+    }
+    if (repo.baseBranch && !SafeBranchNameSchema.safeParse(repo.baseBranch.trim()).success) {
+      return {
+        valid: false,
+        message: `仓库 ${aliasCheck.data} 基准分支 "${repo.baseBranch}" 格式不合法`,
+      };
+    }
+  }
+  return { valid: true, message: null };
 }

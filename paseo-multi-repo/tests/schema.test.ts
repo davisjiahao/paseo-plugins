@@ -6,6 +6,8 @@ import { performance } from "node:perf_hooks"; // 改动原因：引入高精度
 import test from "node:test";
 import {
   // 改动原因：双向合并保留 MRA-001 与 MRS-001 共享契约 Schema 导入；业务背景：同时覆盖 AI 规划与服务生命周期契约单测；影响范围：tests/schema.test.ts
+  AbandonEmptyWorkspaceInputSchema, // 改动原因：引入 MRA-002 放弃空多仓入参 Schema；业务背景：T1 精简契约单测；影响范围：tests/schema.test.ts
+  AbandonEmptyWorkspaceOutputSchema, // 引入 MRA-002 放弃空多仓出参 Schema
   ActiveBlockingAgentSchema, // 引入 MRS-001 活跃阻断 Agent Schema（TC-MRS001-23/CONTRACT-MRS001-03）
   AiCancelJobInputSchema, // 引入 MRA-001 取消任务入参 Schema（CONTRACT-MRA001-04）
   AiCancelJobOutputSchema, // 引入取消任务出参 Schema
@@ -18,18 +20,26 @@ import {
   AiResendLeadInputSchema, // 引入重发 Lead 入参 Schema（CONTRACT-MRA001-05）
   AiResendLeadOutputSchema, // 引入重发 Lead 出参 Schema
   AiWorkspaceSettingsSchema, // 引入 AI 工作区设置 Schema（CONTRACT-MRA001-06）
+  ApproveAndCommitPlanInputSchema, // 引入 MRA-002 确认并后台建仓入参 Schema
+  ApproveAndCommitPlanOutputSchema, // 引入 MRA-002 确认并后台建仓出参 Schema
   AttachRepoInputSchema, // 引入 MRS-001 扩展后的 AttachRepoInputSchema
-  BranchListSchema,
   BatchCommitInputSchema, // 引入 Phase 2 跨仓批量提交入参 Schema（TC-MRP2001-27）
   BatchCommitOutputSchema, // 引入 Phase 2 跨仓批量提交出参 Schema（TC-MRP2001-27）
+  BatchProgressSchema, // 引入 MRA-002 后台建仓实时进度 Schema
+  BranchListSchema,
   BrowseDirectoryInputSchema, // 引入目录浏览入参 Schema 校验 MRW-001 契约边界
   BrowseDirectoryOutputSchema, // 引入目录浏览出参 Schema 校验 MRW-001 契约结构
+  CancelBatchAttachInputSchema, // 引入 MRA-002 取消后台建仓入参 Schema
+  CancelBatchAttachOutputSchema, // 引入 MRA-002 取消后台建仓出参 Schema
   CommitMessageSchema, // 引入 Phase 2 提交说明边界校验 Schema（TC-MRP2001-27）
   CreateRepoSpecSchema, // 改动原因：引入单仓创建规格 Schema；业务背景：校验 branchMode 缺省无 Zod default 兼容旧分流；影响范围：tests/schema.test.ts
   CreateWorkspaceInputSchema,
   DEFAULT_CLONE_BASE_DIR, // 引入默认克隆根目录常量（双向保留）
   DetachRepoInputSchema, // 引入 MRS-001 扩展后的 DetachRepoInputSchema
+  DevLeadSessionStateSchema, // 引入 MRA-002 开发 Lead 会话状态 Schema
   FileDiffSchema,
+  GetPlanningStateInputSchema, // 引入 MRA-002 查询规划状态入参 Schema
+  GetPlanningStateOutputSchema, // 引入 MRA-002 查询规划状态出参 Schema
   GitActionErrorCodeSchema, // 引入 Phase 2 受控错误码枚举 Schema（TC-MRP2001-27）
   GitActionInputSchema, // 引入 Phase 2 单仓 Git 写操作入参 Schema（TC-MRP2001-27）
   GitActionOutputSchema, // 引入 Phase 2 单仓 Git 写操作出参 Schema（TC-MRP2001-27）
@@ -38,6 +48,10 @@ import {
   MAX_SERVICE_AUDIT_LOG_ENTRIES, // 改动原因：引入 MRS-001 审计滚动上限常量；业务背景：TC-MRS001-23 校验上限固定为 50；影响范围：tests/schema.test.ts
   MultiRepoMetaSchema,
   MultiRepoSettingsSchema,
+  PendingPlanSchema, // 引入 MRA-002 提案计划 Schema
+  PlanningOriginSchema, // 引入 MRA-002 规划来源枚举 Schema
+  PlanningProgressEventSchema, // 引入 MRA-002 规划与建仓实时进度事件 Schema
+  PlanningSessionStateSchema, // 引入 MRA-002 只读规划会话状态 Schema
   PreArchiveCheckSchema,
   PreDetachCheckInputSchema, // 改动原因：引入 MRS-001 移除前安全预检入参 Schema；业务背景：CONTRACT-MRS001-03 校验；影响范围：tests/schema.test.ts
   PreDetachCheckOutputSchema, // 改动原因：引入 MRS-001 移除前安全预检出参 Schema；业务背景：CONTRACT-MRS001-03 校验；影响范围：tests/schema.test.ts
@@ -52,6 +66,8 @@ import {
   RepoChangesSchema,
   RepositorySetSchema,
   RequirementContextSchema, // 引入需求上下文 Schema（CONTRACT-MRA001-06，双向保留）
+  RetryPlanningSessionInputSchema, // 引入 MRA-002 重试规划会话入参 Schema
+  RetryPlanningSessionOutputSchema, // 引入 MRA-002 重试规划会话出参 Schema
   RetryUpgradeHandoffInputSchema, // 引入 MRS-001 重试 Handoff 入参 Schema
   RetryUpgradeHandoffOutputSchema, // 引入 MRS-001 重试 Handoff 出参 Schema
   SafeAliasSchema,
@@ -64,29 +80,40 @@ import {
   SetBaseBranchOutputSchema, // 引入 Phase 2 切换对比基准出参 Schema（TC-MRP2001-27）
   SetFileReviewedInputSchema, // 引入 Phase 2 文件已阅标记入参 Schema（TC-MRP2001-27）
   SetFileReviewedOutputSchema, // 引入 Phase 2 文件已阅标记出参 Schema（TC-MRP2001-27）
+  StartAiSessionPlanningInputSchema, // 引入 MRA-002 启动空多仓规划入参 Schema
+  StartAiSessionPlanningOutputSchema, // 引入 MRA-002 启动空多仓规划出参 Schema
+  SupplementPlanningRequirementInputSchema, // 引入 MRA-002 补充需求正文入参 Schema
+  SupplementPlanningRequirementOutputSchema, // 引入 MRA-002 补充需求正文出参 Schema
   TopologyChangedEventSchema, // 引入 MRS-001 结构化拓扑事件 Schema（双向保留）
   UpgradeToMultiRepoInputSchema, // 引入 MRS-001 原生单仓升级入参 Schema
   UpgradeToMultiRepoOutputSchema, // 引入 MRS-001 原生单仓升级出参 Schema
   UpgradedFromHandoffSchema, // 引入 MRS-001 嵌套 Handoff 状态 Schema
+  WatchPlanningProgressInputSchema, // 引入 MRA-002 规划进度订阅入参 Schema
   WorkspacePlanSchema, // 引入工作区规划方案 Schema
+  WorkspacePlanningPhaseSchema, // 引入 MRA-002 规划阶段枚举 Schema
   WorkspaceSummarySchema,
   detectHasSubstantiveRequirementText, // 改动原因：引入实质正文确定性判定函数（CR-P1-10）；业务背景：直接验证 20,000 字符嵌套方括号无链接目标时的线性耗时与判定语义；影响范围：tests/schema.test.ts
   evaluatePlanGate, // 引入共享纯函数门控判定（DEC-MRA001-03）
   pluginSettings,
+  resolveWorkspacePlanningPhase, // 引入 MRA-002 向后兼容规划阶段解析纯函数
   validateGitUrlBase, // 引入共享基础 Git URL 校验函数（DEC-MRA001-04）
 } from "../shared/schema";
 import {
+  abandonEmptyWorkspaceRpc, // 改动原因：引入 MRA-002 放弃空多仓独立 RPC；业务背景：校验契约名称与基线隔离；影响范围：tests/schema.test.ts
   aiCancelJobRpc, // 改动原因：引入 MRA-001 独立具名取消任务 RPC；业务背景：校验 CONTRACT-MRA001-04 与 10 项基线零退化；影响范围：tests/schema.test.ts
   aiPlanHydrateRpc, // 引入 MRA-001 独立具名水合 RPC（CONTRACT-MRA001-02）
   aiPlanWatchSubscription, // 引入 MRA-001 独立具名规划订阅（CONTRACT-MRA001-01）
   aiProvisionWatchSubscription, // 引入 MRA-001 独立具名落盘订阅（CONTRACT-MRA001-03）
   aiResendLeadRpc, // 引入 MRA-001 独立具名重发 Lead RPC（CONTRACT-MRA001-05）
+  approveAndCommitPlanRpc, // 引入 MRA-002 确认提案并后台建仓独立 RPC
   attachRepoRpc,
   batchCommitRpc, // 引入 Phase 2 独立具名跨仓批量提交 RPC（TC-MRP2001-27）
   browseDirectoryRpc, // 引入目录浏览独立具名 RPC 契约
+  cancelBatchAttachRpc, // 引入 MRA-002 取消后台建仓独立 RPC
   createWorkspaceRpc,
   detachRepoRpc,
   getFileDiffRpc,
+  getPlanningStateRpc, // 引入 MRA-002 查询规划状态独立 RPC
   getRepoChangesRpc,
   getWorkspaceSummaryRpc,
   gitActionRpc, // 引入 Phase 2 独立具名单仓写操作 RPC（TC-MRP2001-27）
@@ -98,10 +125,14 @@ import {
   preUpgradeCheckRpc, // 改动原因：引入 MRS-001 原生单仓升级预检独立 RPC；业务背景：CONTRACT-MRS001-07 契约核验；影响范围：tests/schema.test.ts
   probeGitRepoRpc, // 引入 Git 探测独立具名 RPC 契约
   registerProjectRpc, // 引入项目注册独立具名 RPC 契约
+  retryPlanningSessionRpc, // 引入 MRA-002 重试规划会话独立 RPC
   retryUpgradeHandoffRpc, // 改动原因：引入 MRS-001 重试 Handoff 独立 RPC；业务背景：CONTRACT-MRS001-05 契约核验；影响范围：tests/schema.test.ts
   setBaseBranchRpc, // 引入 Phase 2 独立具名切换对比基准 RPC（TC-MRP2001-27）
   setFileReviewedRpc, // 引入 Phase 2 独立具名文件已阅 RPC（TC-MRP2001-27）
+  startAiSessionPlanningRpc, // 引入 MRA-002 秒建空多仓并启动规划会话独立 RPC
+  supplementPlanningRequirementRpc, // 引入 MRA-002 补充需求正文独立 RPC
   upgradeToMultiRepoRpc, // 改动原因：引入 MRS-001 原生单仓升级独立 RPC；业务背景：CONTRACT-MRS001-05 契约核验；影响范围：tests/schema.test.ts
+  watchPlanningProgressSubscription, // 引入 MRA-002 规划与后台建仓进度实时订阅
   watchSummarySubscription,
   watchTopologySubscription, // 改动原因：引入 MRS-001 轻量全局拓扑订阅；业务背景：CONTRACT-MRS001-06 契约核验；影响范围：tests/schema.test.ts
 } from "../shared/rpc";
@@ -1121,3 +1152,234 @@ test("TC-MRS001-23 & TC-MRS001-13: MRS-001 共享契约、Meta v1 新旧兼容�
     t1Cleanup(); // 清理注册的 watcher 与 hooks
   } // 结束 T1 接线范围校验
 }); // 结束 TC-MRS001-23 & TC-MRS001-13 测试
+
+// 改动原因：新增 MRA-002 T1 务实瘦身版共享 Schema 与精简 RPC/Subscription 契约单测；
+// 业务背景：覆盖历史缺字段向后兼容、resolveWorkspacePlanningPhase、五态 planningPhase、空多仓规划态 repos:[] 与 8 个新契约正负例；
+// 影响范围：tests/schema.test.ts、shared/schema.ts、shared/rpc.ts。
+test("TC-MRA002-T1: 空多仓规划 Meta 向后兼容、resolveWorkspacePlanningPhase 与 8 个精简 RPC/Subscription 契约", () => { // 验证 MRA-002 T1 契约与兼容边界
+  // 1. 严守一期 10 项聚合契约零变更，核对 MRA-002 新增 7 个 RPC 与 1 个 Subscription 命名规范
+  assert.equal(Object.keys(multiRepoContracts).length, 10); // 一期聚合契约保持 10 项
+  const mra002Contracts = [ // 收集 MRA-002 精简版新增的 8 个独立具名契约
+    startAiSessionPlanningRpc, // 秒建空多仓并启动规划会话
+    getPlanningStateRpc, // 查询规划态/提案/建仓进度
+    supplementPlanningRequirementRpc, // 补充需求正文并重算纯外链阻断
+    approveAndCommitPlanRpc, // 确认提案并启动后台异步建仓
+    cancelBatchAttachRpc, // 取消后台建仓并回退提案态
+    abandonEmptyWorkspaceRpc, // 放弃空多仓并清理目录
+    retryPlanningSessionRpc, // 重试失败的规划/Lead 会话
+    watchPlanningProgressSubscription, // 规划与后台建仓进度实时订阅
+  ]; // 结束 MRA-002 契约列表
+  assert.deepEqual( // 逐一校验传输命名规范
+    mra002Contracts.map((c) => c.name), // 提取契约传输名
+    [
+      "multi_repo.start_ai_session_planning",
+      "multi_repo.get_planning_state",
+      "multi_repo.supplement_planning_requirement",
+      "multi_repo.approve_and_commit_plan",
+      "multi_repo.cancel_batch_attach",
+      "multi_repo.abandon_empty_workspace",
+      "multi_repo.retry_planning_session",
+      "multi_repo.watch_planning_progress",
+    ],
+  ); // 结束传输名断言
+  for (const contract of mra002Contracts) { // 确认符合 SDK 命名规则
+    assert.match(contract.name, /^multi_repo\.[a-z][a-z0-9_]*$/); // 仅允许小写蛇形命名
+  } // 结束命名正则校验
+
+  // 2. 历史缺字段 MultiRepoMeta 向后兼容，且 resolveWorkspacePlanningPhase 缺省返回 "ready"
+  const legacyMeta = MultiRepoMetaSchema.parse({ // 模拟历史普通多仓工作区元数据（不含任何 MRA-002 新字段）
+    version: 1,
+    kind: "multi-repo",
+    slug: "legacy-normal-ws",
+    rootDir: "/tmp/multi/legacy-normal-ws",
+    repos: [
+      {
+        id: "r-1",
+        projectId: "p-1",
+        alias: "order-svc",
+        repoRoot: "/repos/order-svc",
+        worktreePath: "/tmp/multi/legacy-normal-ws/order-svc",
+        baseBranch: "main",
+        branch: "feat/legacy",
+      },
+    ],
+  }); // 结束历史元数据解析
+  assert.equal(legacyMeta.planningOrigin, undefined); // 历史缺省保持 undefined
+  assert.equal(legacyMeta.planningPhase, undefined); // 历史缺省保持 undefined
+  assert.equal(resolveWorkspacePlanningPhase(legacyMeta), "ready"); // 历史缺字段必须视为 ready
+  assert.equal(resolveWorkspacePlanningPhase(undefined), "ready"); // undefined 安全回退 ready
+  assert.equal(resolveWorkspacePlanningPhase(null), "ready"); // null 安全回退 ready
+
+  // 3. 校验五态 planningPhase 与两类 planningOrigin 正负例
+  for (const origin of ["ai-session", "manual"] as const) { // 遍历合法规划来源枚举
+    assert.equal(PlanningOriginSchema.parse(origin), origin); // 校验通过
+  } // 结束来源枚举正例
+  assert.equal(PlanningOriginSchema.safeParse("unknown").success, false); // 非法来源应被拒绝
+
+  for (const phase of ["planning", "proposal_ready", "provisioning", "ready", "failed"] as const) { // 遍历合法五态枚举
+    assert.equal(WorkspacePlanningPhaseSchema.parse(phase), phase); // 校验通过
+    assert.equal(resolveWorkspacePlanningPhase({ planningPhase: phase }), phase); // resolveWorkspacePlanningPhase 原样透传
+  } // 结束阶段枚举正例
+  assert.equal(WorkspacePlanningPhaseSchema.safeParse("frozen").success, false); // 已剥离状态不得混入枚举
+
+  // 4. 空多仓规划态支持 repos: []，且不破坏手动创建 CreateWorkspaceInputSchema 至少 1 仓校验
+  const pendingPlan = PendingPlanSchema.parse({ // 构造复用了 WorkspacePlanRepoSchema 的精简提案快照
+    planVersion: 2,
+    summary: "拆分订单与支付两个服务联合改造",
+    repos: [
+      {
+        key: "order",
+        selected: true,
+        serviceName: "订单服务",
+        alias: "order-svc",
+        sourceKind: "registered",
+        projectId: "p-1",
+        repoRoot: "/repos/order-svc",
+        branchMode: "branch-off",
+        baseBranch: "main",
+        branch: "feat/mra002-demo",
+      },
+    ],
+    warnings: ["部分远端分支待拉取"],
+    externalLinkBlocked: false,
+    manualOverrideConfirmed: false,
+    updatedAt: "2026-12-02T15:00:00.000Z",
+  }); // 结束提案解析
+  assert.equal(pendingPlan.planVersion, 2); // 校验版本号
+  assert.equal(PendingPlanSchema.safeParse({ ...pendingPlan, planVersion: 0 }).success, false); // planVersion 必须为正整数
+
+  const planningSession = PlanningSessionStateSchema.parse({ // 校验只读规划会话状态
+    agentId: "agent-plan-1",
+    status: "active",
+    createdAt: "2026-12-02T15:00:00.000Z",
+  }); // 结束规划会话解析
+  assert.equal(planningSession.status, "active"); // 断言活跃状态
+
+  const batchProgress = BatchProgressSchema.parse({ // 校验后台建仓逐仓实时进度
+    txnId: "txn-001",
+    status: "running",
+    total: 2,
+    completed: 1,
+    currentRepo: "pay-svc",
+    steps: [
+      { alias: "order-svc", status: "done" },
+      { alias: "pay-svc", status: "cloning", message: "正在克隆远端仓库" },
+    ],
+    updatedAt: "2026-12-02T15:01:00.000Z",
+  }); // 结束进度解析
+  assert.equal(batchProgress.steps.length, 2); // 断言步数
+
+  const devLeadSession = DevLeadSessionStateSchema.parse({ // 校验开发 Lead 会话状态
+    agentId: "agent-lead-1",
+    status: "active",
+  }); // 结束 Lead 会话解析
+  assert.equal(devLeadSession.status, "active"); // 断言活跃状态
+
+  const emptyPlanningMeta = MultiRepoMetaSchema.parse({ // 校验空多仓规划态完整扩展字段与 repos: []
+    version: 1,
+    kind: "multi-repo",
+    slug: "ai-empty-ws",
+    rootDir: "/tmp/multi/ai-empty-ws",
+    repos: [],
+    planningOrigin: "ai-session",
+    planningPhase: "proposal_ready",
+    planningSession,
+    originalRequirementText: "重构订单退款链路",
+    supplementedRequirementText: "补充：需兼容历史灰度开关",
+    pendingPlan,
+    batchProgress,
+    devLeadSession,
+  }); // 结束空多仓规划 Meta 解析
+  assert.equal(emptyPlanningMeta.repos.length, 0); // 允许空仓库数组
+  assert.equal(resolveWorkspacePlanningPhase(emptyPlanningMeta), "proposal_ready"); // 精确解析规划阶段
+  assert.equal( // 手动创建多仓入参仍严格要求至少选择 1 个仓库
+    CreateWorkspaceInputSchema.safeParse({
+      title: "手动空仓应拒",
+      slug: "manual-empty",
+      repos: [],
+    }).success,
+    false,
+  ); // 结束手动校验保护断言
+
+  // 5. 校验 MRA-002 精简版 7 个 RPC 与 1 个 Subscription 正负例
+  const startIn = StartAiSessionPlanningInputSchema.parse({ // 校验启动空多仓规划入参
+    requirementText: "  新增退款幂等校验  ",
+    title: "退款幂等",
+    slug: "refund-idempotent",
+  }); // 结束入参解析
+  assert.equal(startIn.requirementText, "新增退款幂等校验"); // 自动 trim
+  assert.equal(StartAiSessionPlanningInputSchema.safeParse({ requirementText: "   " }).success, false); // 空白需求拒绝
+  assert.equal(StartAiSessionPlanningInputSchema.safeParse({ requirementText: "测".repeat(20_001) }).success, false); // 超长需求拒绝
+  assert.equal(StartAiSessionPlanningInputSchema.safeParse({ requirementText: "ok", slug: "../bad" }).success, false); // 非法 slug 拒绝
+  StartAiSessionPlanningOutputSchema.parse({ // 校验启动出参
+    workspaceId: "ws-plan-1",
+    meta: emptyPlanningMeta,
+    planningSession,
+  }); // 结束启动出参校验
+
+  assert.equal(GetPlanningStateInputSchema.safeParse({ workspaceId: "" }).success, false); // 空 workspaceId 拒绝
+  GetPlanningStateOutputSchema.parse({ // 校验状态查询出参
+    workspaceId: "ws-plan-1",
+    planningOrigin: "ai-session",
+    planningPhase: "proposal_ready",
+    meta: emptyPlanningMeta,
+  }); // 结束状态查询出参校验
+
+  assert.equal(SupplementPlanningRequirementInputSchema.safeParse({ workspaceId: "ws-1", supplementedRequirementText: "  " }).success, false); // 空白补充需求拒绝
+  SupplementPlanningRequirementOutputSchema.parse({ // 校验补充需求出参
+    workspaceId: "ws-1",
+    planningPhase: "proposal_ready",
+    meta: emptyPlanningMeta,
+    externalLinkBlocked: false,
+  }); // 结束补充需求出参校验
+
+  const approveIn = ApproveAndCommitPlanInputSchema.parse({ // 校验确认提交建仓入参
+    workspaceId: "ws-1",
+    expectedPlanVersion: 2,
+    manualOverrideConfirmed: true,
+  }); // 结束入参解析
+  assert.equal(approveIn.expectedPlanVersion, 2); // 校验期望版本
+  assert.equal(ApproveAndCommitPlanInputSchema.safeParse({ workspaceId: "ws-1", expectedPlanVersion: 0 }).success, false); // 非正整数版本拒绝
+  ApproveAndCommitPlanOutputSchema.parse({ // 校验确认提交建仓出参
+    workspaceId: "ws-1",
+    accepted: true,
+    txnId: "txn-001",
+    planningPhase: "provisioning",
+    batchProgress,
+    meta: { ...emptyPlanningMeta, planningPhase: "provisioning" },
+  }); // 结束出参校验
+
+  assert.equal(CancelBatchAttachInputSchema.safeParse({ workspaceId: "" }).success, false); // 空 workspaceId 拒绝
+  CancelBatchAttachOutputSchema.parse({ // 校验取消建仓出参
+    workspaceId: "ws-1",
+    accepted: true,
+    planningPhase: "proposal_ready",
+    meta: emptyPlanningMeta,
+  }); // 结束取消出参校验
+
+  assert.equal(AbandonEmptyWorkspaceInputSchema.safeParse({ workspaceId: "" }).success, false); // 空 workspaceId 拒绝
+  AbandonEmptyWorkspaceOutputSchema.parse({ workspaceId: "ws-1", abandoned: true }); // 校验放弃空多仓出参
+
+  const retryDefault = RetryPlanningSessionInputSchema.parse({ workspaceId: "ws-1" }); // 校验重试入参默认值
+  assert.equal(retryDefault.target, "planning"); // 默认重试规划会话
+  assert.equal(RetryPlanningSessionInputSchema.safeParse({ workspaceId: "ws-1", target: "unknown" }).success, false); // 非法 target 拒绝
+  RetryPlanningSessionOutputSchema.parse({
+    workspaceId: "ws-1",
+    target: "dev_lead",
+    meta: emptyPlanningMeta,
+  }); // 校验重试出参
+
+  assert.equal(WatchPlanningProgressInputSchema.safeParse({ workspaceId: "" }).success, false); // 订阅空 workspaceId 拒绝
+  const progressEvent = PlanningProgressEventSchema.parse({ // 校验进度推送事件
+    workspaceId: "ws-1",
+    type: "batch_progress",
+    planningPhase: "provisioning",
+    batchProgress,
+    updatedAt: "2026-12-02T15:01:00.000Z",
+  }); // 结束事件解析
+  assert.equal(progressEvent.type, "batch_progress"); // 校验事件类型
+  assert.equal(
+    PlanningProgressEventSchema.safeParse({ ...progressEvent, type: "invalid_evt" }).success,
+    false,
+  ); // 非法事件类型拒绝
+}); // 结束 TC-MRA002-T1 测试

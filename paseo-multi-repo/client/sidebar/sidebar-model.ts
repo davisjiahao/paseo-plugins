@@ -1,4 +1,9 @@
-import type { MultiRepoMeta, RepoBinding } from "../../shared/schema";
+import {
+  resolveWorkspacePlanningPhase,
+  type MultiRepoMeta,
+  type RepoBinding,
+  type WorkspacePlanningPhase,
+} from "../../shared/schema";
 // 复用路径末级提取纯函数，供无 git 仓库归属的工作区回退显示工作区目录名（basename of cwd）
 import { basenameOfPath } from "../wizard/repo-utils";
 import { // 改动原因：引入零 RN 状态权重与归桶纯函数（DEC-SSF001-02）；业务背景：统一排序与折叠的状态判定并消除与 atrium-primitives 重复；影响范围：sidebar-model.ts
@@ -237,6 +242,49 @@ function lookupMultiMeta(
 }
 
 /**
+ * 判定多仓元数据是否为 MRA-002 空多仓规划态工作区（严守 repos.length === 1 的 MRS-001 单仓特例）。
+ */
+export function isEmptyPlanningMultiWorkspace(meta: MultiRepoMeta | null): boolean {
+  if (!meta || meta.repos.length !== 0) return false;
+  return meta.planningOrigin === "ai-session" || resolveWorkspacePlanningPhase(meta) !== "ready";
+}
+
+/** C-1 侧栏规划状态徽标描述对象。 */
+export interface WorkspacePlanningBadge {
+  readonly phase: Exclude<WorkspacePlanningPhase, "ready">;
+  readonly label: "规划中" | "待确认" | "准备中" | "失败";
+  readonly tone: "accent" | "warning" | "danger";
+}
+
+/**
+ * 解析侧栏工作区行 C-1 规划状态徽标：
+ * - planning -> 规划中
+ * - proposal_ready -> 待确认
+ * - provisioning -> 准备中
+ * - failed -> 失败
+ * - ready / 历史工作区 / null -> null
+ */
+export function resolveWorkspacePlanningBadge(
+  meta: MultiRepoMeta | null,
+): WorkspacePlanningBadge | null {
+  if (!meta) return null;
+  const phase = resolveWorkspacePlanningPhase(meta);
+  switch (phase) {
+    case "planning":
+      return { phase: "planning", label: "规划中", tone: "accent" };
+    case "proposal_ready":
+      return { phase: "proposal_ready", label: "待确认", tone: "warning" };
+    case "provisioning":
+      return { phase: "provisioning", label: "准备中", tone: "accent" };
+    case "failed":
+      return { phase: "failed", label: "失败", tone: "danger" };
+    case "ready":
+    default:
+      return null;
+  }
+}
+
+/**
  * 将当前主机的工作区无遗漏拆分为「多项目合成工作区」与「普通单仓工作区（按 Host 隔离后的项目键分组）」。
  * S6: `multiRepoMap` 严格只接受 `toHostScopedKey(hostId, id)`，禁止裸 ID 回退，防止跨 Host 错配。
  */
@@ -262,7 +310,7 @@ export function splitMultiAndSingleWorkspaces<W extends WorkspaceLike>(
     // S6: 仅通过 host-qualified key 匹配多仓元数据，远端同名工作区自然落入普通单仓展示
     const scopedWorkspaceKey = toHostScopedKey(workspace.hostId, workspace.id);
     const meta = lookupMultiMeta(multiRepoMap, scopedWorkspaceKey);
-    if (meta && meta.repos.length >= 2) { // 改动原因：严格按 repos.length >= 2 分流多仓与单仓；业务背景：1-repo 容器归入单仓组展示，待挂载第 2 服务后自动切入多仓组（TC-MRS001-15）；影响范围：splitMultiAndSingleWorkspaces
+    if (meta && (meta.repos.length >= 2 || isEmptyPlanningMultiWorkspace(meta))) { // 改动原因：MRA-002 空多仓规划工作区（repos.length === 0）与 >=2 仓共同归入多仓组；严守 repos.length === 1 的 MRS-001 单仓特例（TC-MRS001-15）；影响范围：splitMultiAndSingleWorkspaces
       multiWorkspaces.push({ workspace, meta });
       continue;
     }
@@ -2586,8 +2634,8 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       globalLiveAgentKeys,
     );
     const repos = meta?.repos ?? [];
-    // 单仓为多仓特例：仅当实际包含 >=2 个子仓时按多仓图标/拓扑区分展示
-    const isMultiRepo = repos.length > 1;
+    // 单仓为多仓特例：>=2 个子仓或 MRA-002 空多仓规划工作区归入 multi-repo 展示（repos.length === 1 仍走单仓）
+    const isMultiRepo = repos.length > 1 || isEmptyPlanningMultiWorkspace(meta);
     const hasAggregateMeta = meta !== null; // P1-4: 1-repo 聚合工作区保持单仓外观但保留聚合元数据标记
     const soleRepo = !isMultiRepo && repos.length === 1 ? repos[0]! : null; // 识别 1-repo 容器唯一子仓用于 Git 归属与项目分组
     const trimmedDir = resolveSingleWorkspaceGitProbeDir(workspace, meta);
@@ -2699,9 +2747,12 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     candidatePrepared.push(prepared);
   }
 
-  // 阶段 0.5：应用普通空工作区过滤（非激活、非多仓聚合、0 活跃会话的叶子派生工作区默认隐藏），并自底向上保留含保留后代的空桥接祖先工作区（P -> W1(空) -> W2(保留)）
+  // 阶段 0.5：应用普通空工作区过滤（非激活、非多仓聚合/MRA-002 空多仓规划态、0 活跃会话的叶子派生工作区默认隐藏），并自底向上保留含保留后代的空桥接祖先工作区（P -> W1(空) -> W2(保留)）
   const isOrdinaryEmptyWorkspace = (prep: PreparedWorkspace): boolean =>
-    prep.meta === null && prep.wsAgents.length === 0 && prep.scopedKey !== activeWorkspaceKey;
+    prep.meta === null &&
+    !prep.isMultiRepo &&
+    prep.wsAgents.length === 0 &&
+    prep.scopedKey !== activeWorkspaceKey;
 
   const candidateByKey = new Map<string, PreparedWorkspace>();
   const keptWsKeys = new Set<string>();

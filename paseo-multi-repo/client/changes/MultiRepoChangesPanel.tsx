@@ -27,8 +27,9 @@ import {
   setFileReviewedRpc, // 改动原因：接入文件已阅状态 RPC；业务背景：CONTRACT-MRP2001-04；影响范围：文件行与 Diff 头已阅按钮
   watchSummarySubscription,
 } from "../../shared/rpc";
-import type {
-  BatchCommitOutput, // 改动原因：引入批量提交出参类型；业务背景：类型化 BatchCommitModal 回调；影响范围：MultiRepoChangesBody
+import {
+  resolveWorkspacePlanningPhase, // MRA-002：识别空多仓规划态工作区并引导至独立规划面板
+  type BatchCommitOutput, // 改动原因：引入批量提交出参类型；业务背景：类型化 BatchCommitModal 回调；影响范围：MultiRepoChangesBody
   ChangedFileItem,
   ChangedFileStatus,
   GitActionOutput, // 改动原因：引入单仓写操作出参类型；业务背景：处理 HUNK_STALE 与半成功恢复；影响范围：MultiRepoChangesBody
@@ -72,6 +73,7 @@ import {
 } from "../store/ui-store";
 import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 合并保留本地未提交：非 Web 端挂载设备级 UI Store 持久化同步桥（Web 端返回 null 零开销）
 import { BranchPicker } from "../wizard/BranchPicker"; // 改动原因：复用公共可搜索分支选择器；业务背景：REQ-MRP2001-05 切换对比基准分支；影响范围：切 Base 弹窗
+import { MultiRepoPlanningPanel } from "../wizard/MultiRepoPlanningPanel"; // 改动原因：引入 MRA-002 空多仓规划面板供规划态工作区直连兜底；业务背景：避免规划中空多仓打开 Changes 看到报错/空白；影响范围：MultiRepoChangesPanel
 import { reconcileChangesPanelReposState } from "../wizard/detach-repo-model"; // 改动原因：引入 Diff 面板子仓移除状态回退纯函数（MRS-001 切片 5）；业务背景：移除聚焦子仓后回退过滤/焦点并清空失效选区与弹窗；影响范围：MultiRepoChangesBody
 import { BatchCommitModal } from "./BatchCommitModal"; // 改动原因：接入跨仓批量提交弹窗；业务背景：REQ-MRP2001-04；影响范围：MultiRepoChangesBody
 import { ConfirmDiscardModal, type DiscardTarget } from "./ConfirmDiscardModal"; // 改动原因：接入安全二次确认 Discard 弹窗；业务背景：REQ-MRP2001-02；影响范围：文件/Hunk Discard
@@ -133,6 +135,7 @@ const DEFAULT_MAX_DIFF_LINES = 1500;
 export interface MultiRepoChangesPanelProps extends PluginWorkspacePanelProps {
   readonly onOpenCreateScreen?: () => void;
   readonly onOpenWorkspaceTab?: (workspaceId: string) => void;
+  readonly onOpenPlanningPanel?: (workspaceId: string) => void;
 }
 
 function statusBadgeColor(status: ChangedFileStatus, theme: PluginTheme): string {
@@ -3248,6 +3251,16 @@ function MultiRepoChangesPanelContent(props: MultiRepoChangesPanelProps) { // �
           ) : null}
         </View>
       </View>
+    );
+  }
+
+  if (resolveWorkspacePlanningPhase(meta) !== "ready" && meta.repos.length === 0) {
+    return (
+      <MultiRepoPlanningPanel
+        {...props}
+        onOpenChangesPanel={() => props.onOpenWorkspaceTab?.(workspaceId)}
+        onOpenCreateScreen={onOpenCreateScreen}
+      />
     );
   }
 

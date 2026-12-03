@@ -378,6 +378,128 @@ export const UpgradedFromSchema = z.object({ // 定义单仓升级溯源元数�
 export type UpgradedFrom = z.output<typeof UpgradedFromSchema>; // 导出升级溯源类型
 
 /**
+ * 改动原因：前置规划阻断码、阻断条目与规划单仓条目 Schema 至 MultiRepoMetaSchema 之前；
+ * 业务背景：供 MRA-002 精简版 PendingPlanSchema 直接复用既有 WorkspacePlanRepoSchema，避免重复定义且消除模块初始化 TDZ；
+ * 影响范围：shared/schema.ts（PendingPlanSchema、WorkspacePlanSchema 与 MultiRepoMetaSchema）。
+ */
+export const PlanBlockingCodeSchema = z.enum([ // 17 个结构化规划阻断码枚举
+  "no_repos_selected", // 未选择任何仓库
+  "external_only_fetch_failed", // 仅提供外链且读取失败（未人工解除）
+  "invalid_slug", // 非法工作区 slug
+  "unresolved_repo", // 无法解析本地或远端来源的仓库
+  "invalid_git_url", // 非法 Git URL（含非凭据 query/fragment、禁协议、- 开头等）
+  "credential_in_git_url", // Git URL 内嵌凭据或凭据 query 参数
+  "remote_branch_probe_failed", // 远端 git ls-remote 探测失败（离线/鉴权/超时）
+  "remote_default_branch_unresolved", // 远端无 HEAD symref 或 detached 且未指定 baseBranch
+  "invalid_alias", // 非法子仓别名
+  "duplicate_alias", // 重复子仓别名（忽略大小写）
+  "invalid_branch_name", // 非法分支名
+  "base_branch_missing", // 基线分支不存在
+  "target_branch_exists_local", // branch-off 目标分支本地已存在
+  "target_branch_exists_remote", // branch-off 目标分支远端已存在
+  "checkout_branch_missing", // checkout-branch 待检出分支本地与远端均不存在
+  "branch_occupied_by_worktree", // 目标分支已被其他 worktree 占用
+  "clone_base_dir_not_directory", // 克隆根目录已存在但不是目录
+]); // 结束 PlanBlockingCodeSchema
+export type PlanBlockingCode = z.output<typeof PlanBlockingCodeSchema>; // 导出阻断码类型
+
+export const PlanBlockingIssueSchema = z.object({ // 单条规划阻断条目
+  code: PlanBlockingCodeSchema, // 结构化阻断码
+  message: z.string().min(1), // 面向用户的脱敏中文提示
+  repoKey: z.string().optional(), // 仓级阻断时绑定所属仓库 key
+}); // 结束 PlanBlockingIssueSchema
+export type PlanBlockingIssue = z.output<typeof PlanBlockingIssueSchema>; // 导出阻断条目类型
+
+export const WorkspacePlanRepoSchema = z.object({ // 规划方案中的单仓条目（MRA-001/MRA-002 共用）
+  key: z.string().min(1).max(128), // 方案内稳定唯一键
+  selected: z.boolean().default(true), // 是否勾选纳入创建
+  serviceName: z.string().min(1).max(120), // 服务名称
+  alias: z.string().max(64), // 建议子仓别名（可待水合/用户修正）
+  sourceKind: RepoSourceKindSchema, // 水合判定后的仓库来源四态
+  projectId: z.string().min(1).nullable().default(null), // 已注册项目 ID
+  repoRoot: z.string().min(1).nullable().default(null), // 本地已解析 Git 仓根路径
+  gitUrl: z.string().max(2048).nullable().default(null), // 远端克隆地址
+  branchMode: RepoBranchModeSchema.default("branch-off"), // 规划分支模式
+  baseBranch: z.string().max(200).nullable().default(null), // 建议基线分支（可省略由水合按 HEAD symref 补齐）
+  branch: z.string().max(200), // 目标工作分支名
+  reason: z.string().max(600).default(""), // 选仓理由说明
+  availableLocalBranches: z.array(z.string()).default([]), // 水合探测到的本地分支列表
+  availableRemoteBranches: z.array(z.string()).default([]), // 水合探测到的远端分支列表
+  occupiedByWorktrees: z.record(z.string(), z.string()).default({}), // 已被 worktree 占用的分支映射
+  blockingIssues: z.array(PlanBlockingIssueSchema).default([]), // 仓级阻断列表
+}); // 结束 WorkspacePlanRepoSchema
+export type WorkspacePlanRepo = z.output<typeof WorkspacePlanRepoSchema>; // 导出规划单仓类型
+
+/**
+ * 改动原因：新增 MRA-002 务实瘦身版空多仓会话规划状态、提案快照、后台建仓进度与开发 Lead 会话 Schema；
+ * 业务背景：支持秒建空多仓（`repos: []`）、只读规划会话防误接力、退出重进持久化恢复与后台异步建仓进度展示；
+ * 影响范围：shared/schema.ts（MultiRepoMetaSchema）、shared/rpc.ts 及后续 T2/T3 模块。
+ */
+export const PlanningOriginSchema = z.enum(["ai-session", "manual"]); // 工作区创建来源：AI 会话规划或手动向导
+export type PlanningOrigin = z.output<typeof PlanningOriginSchema>; // 导出规划来源类型
+
+export const WorkspacePlanningPhaseSchema = z.enum(["planning", "proposal_ready", "provisioning", "ready", "failed"]); // 空多仓规划生命周期五态
+export type WorkspacePlanningPhase = z.output<typeof WorkspacePlanningPhaseSchema>; // 导出规划阶段联合类型
+
+export const PlanningSessionStatusSchema = z.enum(["creating", "active", "archived", "failed"]); // 只读规划会话四态
+export type PlanningSessionStatus = z.output<typeof PlanningSessionStatusSchema>; // 导出规划会话状态类型
+
+export const PlanningSessionStateSchema = z.object({ // 只读规划会话持久化状态
+  agentId: z.string().min(1).optional(), // 关联的只读规划 Agent ID（创建中或失败时可缺省）
+  status: PlanningSessionStatusSchema, // 规划会话状态
+  error: z.string().max(1000).optional(), // 创建或执行失败时的脱敏错误提示
+  createdAt: z.string().min(1).optional(), // 创建时间戳（ISO-8601）
+  archivedAt: z.string().min(1).optional(), // 建仓完成后归档时间戳（ISO-8601）
+}); // 结束 PlanningSessionStateSchema
+export type PlanningSessionState = z.output<typeof PlanningSessionStateSchema>; // 导出规划会话状态对象类型
+
+export const PendingPlanSchema = z.object({ // 规划会话提交并水合后的待确认提案快照
+  planVersion: z.number().int().positive(), // 提案单调递增版本号（从 1 开始，防止并发覆盖与过期提交）
+  summary: z.string().max(4000).optional(), // 规划摘要说明
+  repos: z.array(WorkspacePlanRepoSchema).max(50), // 直接复用既有 WorkspacePlanRepoSchema，上限 50 仓
+  warnings: z.array(z.string()).optional(), // 非阻断告警信息列表
+  externalLinkBlocked: z.boolean().optional(), // 纯外链需求且外链读取失败时的阻断标记
+  manualOverrideConfirmed: z.boolean().optional(), // 用户人工勾选确认跳过纯外链阻断的标记
+  updatedAt: z.string().min(1), // 提案最近更新时间（ISO-8601）
+}); // 结束 PendingPlanSchema
+export type PendingPlan = z.output<typeof PendingPlanSchema>; // 导出待确认提案类型
+
+export const BatchProgressStepStatusSchema = z.enum(["pending", "cloning", "attaching", "done", "failed", "cancelled"]); // 后台建仓单仓执行六态
+export type BatchProgressStepStatus = z.output<typeof BatchProgressStepStatusSchema>; // 导出单仓进度状态类型
+
+export const BatchProgressStepSchema = z.object({ // 后台建仓单个子仓进度条目
+  alias: z.string().min(1), // 子仓别名
+  status: BatchProgressStepStatusSchema, // 当前步骤状态
+  message: z.string().max(1000).optional(), // 进度或失败脱敏提示
+}); // 结束 BatchProgressStepSchema
+export type BatchProgressStep = z.output<typeof BatchProgressStepSchema>; // 导出单仓进度条目类型
+
+export const BatchProgressStatusSchema = z.enum(["running", "cancelling", "completed", "cancelled", "failed"]); // 后台批量建仓整体五态
+export type BatchProgressStatus = z.output<typeof BatchProgressStatusSchema>; // 导出后台建仓整体状态类型
+
+export const BatchProgressSchema = z.object({ // 后台异步拉仓/建 worktree 持久化实时进度
+  txnId: z.string().min(1), // 当前建仓任务 ID
+  status: BatchProgressStatusSchema, // 整体执行状态
+  total: z.number().int().nonnegative(), // 待建仓总数
+  completed: z.number().int().nonnegative(), // 已完成仓库数
+  currentRepo: z.string().min(1).optional(), // 当前正在处理的子仓别名
+  steps: z.array(BatchProgressStepSchema), // 逐仓明细进度列表
+  error: z.string().max(1000).optional(), // 整体失败或重启滞留恢复时的脱敏报错
+  updatedAt: z.string().min(1), // 最近进度更新时间（ISO-8601）
+}); // 结束 BatchProgressSchema
+export type BatchProgress = z.output<typeof BatchProgressSchema>; // 导出批量进度类型
+
+export const DevLeadSessionStatusSchema = z.enum(["creating", "active", "failed"]); // 建仓完成后自动启动的可写开发 Lead 会话三态
+export type DevLeadSessionStatus = z.output<typeof DevLeadSessionStatusSchema>; // 导出开发 Lead 状态类型
+
+export const DevLeadSessionStateSchema = z.object({ // 开发 Lead 会话持久化状态
+  agentId: z.string().min(1).optional(), // 创建成功的开发 Lead Agent ID
+  status: DevLeadSessionStatusSchema, // 当前状态
+  error: z.string().max(1000).optional(), // 创建失败时的脱敏提示（不影响工作区 ready 态）
+}); // 结束 DevLeadSessionStateSchema
+export type DevLeadSessionState = z.output<typeof DevLeadSessionStateSchema>; // 导出开发 Lead 会话对象类型
+
+/**
  * 持久化在 `workspace.metadata.multiRepo` 与 `<rootDir>/.multi-repo.json` 的权威多仓元数据。
  */
 export const MultiRepoMetaSchema = z.object({
@@ -386,15 +508,34 @@ export const MultiRepoMetaSchema = z.object({
   slug: SafeSlugSchema,
   rootDir: z.string().min(1),
   setId: z.string().min(1).optional(),
-  repos: z.array(RepoBindingSchema),
+  repos: z.array(RepoBindingSchema), // 保持允许空数组 []，支撑 MRA-002 空多仓规划态（手动建区入口 CreateWorkspaceInputSchema 仍维持 min(1)）
   /** 预留给 Phase 2 的按仓已阅 commit/diff 摘要映射。 */
   reviewedHashes: z.record(z.string(), z.string()).default({}),
   /** 改动原因：扩展多仓元数据可选需求上下文（CONTRACT-MRA001-06）；业务背景：供 AI 生成的多仓工作区持久化脱敏需求摘要与选仓依据，向后兼容旧元数据；影响范围：MultiRepoMetaSchema 与 server/provisioner.ts。 */
   requirementContext: RequirementContextSchema.optional(), // 可选结构化需求上下文（旧数据缺省保持 undefined）
   serviceAuditLog: z.array(ServiceAuditEntrySchema).default([]), // 改动原因：向后兼容新增有界服务变更审计数组（CONTRACT-MRS001-01）；业务背景：旧数据缺失自动补空数组；影响范围：MultiRepoMetaSchema
   upgradedFrom: UpgradedFromSchema.optional(), // 改动原因：向后兼容新增原生单仓升级溯源与幂等状态（CONTRACT-MRS001-01）；业务背景：未升级工作区保持 undefined；影响范围：MultiRepoMetaSchema
+  planningOrigin: PlanningOriginSchema.optional(), // 改动原因：新增可选规划来源字段（MRA-002 T1）；业务背景：区分 AI 空多仓规划工作区与手动普通工作区，旧数据缺省保持 undefined；影响范围：MultiRepoMetaSchema
+  planningPhase: WorkspacePlanningPhaseSchema.optional(), // 改动原因：新增可选规划生命周期阶段字段（MRA-002 T1）；业务背景：支撑侧栏徽标与右栏状态视图恢复，旧数据缺省由 resolveWorkspacePlanningPhase 视作 ready；影响范围：MultiRepoMetaSchema
+  planningSession: PlanningSessionStateSchema.optional(), // 改动原因：新增可选只读规划会话状态（MRA-002 T1）；业务背景：记录规划 Agent ID、状态与失败重试信息；影响范围：MultiRepoMetaSchema
+  originalRequirementText: z.string().max(20_000).optional(), // 改动原因：新增可选初始需求正文（MRA-002 T1）；业务背景：只读留存用户首轮提交的需求文本供规划面板展示与 Lead 交接；影响范围：MultiRepoMetaSchema
+  supplementedRequirementText: z.string().max(20_000).optional(), // 改动原因：新增可选补充需求正文（MRA-002 T1）；业务背景：持久化用户通过 supplementPlanningRequirementRpc 追加的说明以解除纯外链阻断；影响范围：MultiRepoMetaSchema
+  pendingPlan: PendingPlanSchema.optional(), // 改动原因：新增可选待确认提案快照（MRA-002 T1）；业务背景：保存 multi_repo_submit_plan 提交的仓库提案并跨页面刷新恢复；影响范围：MultiRepoMetaSchema
+  batchProgress: BatchProgressSchema.optional(), // 改动原因：新增可选后台建仓实时进度（MRA-002 T1）；业务背景：支撑切走重进展示进度及服务端重启滞留恢复为 failed；影响范围：MultiRepoMetaSchema
+  devLeadSession: DevLeadSessionStateSchema.optional(), // 改动原因：新增可选开发 Lead 会话状态（MRA-002 T1）；业务背景：记录建仓完成后自动启动或待重试的 Lead 会话状态；影响范围：MultiRepoMetaSchema
 });
 export type MultiRepoMeta = z.output<typeof MultiRepoMetaSchema>; // 改动原因：与 MultiRepoMetaSchema 运行时输出保持单一事实源；业务背景：消除 MultiRepoChangesPanel 与 provisioner 的类型分叉；影响范围：shared/schema.ts
+
+/**
+ * 改动原因：新增纯函数 `resolveWorkspacePlanningPhase`（MRA-002 T1）；
+ * 业务背景：历史普通多仓工作区不含 `planningPhase` 字段，统一在内存中视为 `"ready"` 做到零磁盘改写且 100% 向后兼容；
+ * 影响范围：shared/schema.ts、T2 服务端规划流转与 T3 侧栏状态徽标渲染。
+ */
+export function resolveWorkspacePlanningPhase( // 解析多仓工作区当前规划阶段（缺字段一律视为 ready）
+  meta?: { planningPhase?: WorkspacePlanningPhase } | null, // 兼容完整 MultiRepoMeta、局部片段及空值输入
+): WorkspacePlanningPhase { // 返回确定的五态规划阶段
+  return meta?.planningPhase ?? "ready"; // 缺省字段无条件回退 "ready"
+} // 结束 resolveWorkspacePlanningPhase
 
 /**
  * Repository Set 中单个仓库模板项。
@@ -1130,58 +1271,10 @@ export const SetFileReviewedOutputSchema = z.object({ // 定义文件已阅标�
 export type SetFileReviewedOutput = z.output<typeof SetFileReviewedOutputSchema>; // 导出文件已阅标记出参类型
 
 /**
- * 改动原因：新增 MRA-001 规划方案、水合阻断码、门控决策与 5 个新 RPC/Subscription 的完整共享 DTO 与纯函数 `evaluatePlanGate`（CONTRACT-MRA001-01..05 / DEC-MRA001-03）。
- * 业务背景：保证 Client 与 Server 共用唯一 Zod 契约与 D-01..D-04 门控口径，严守零 `node:`/`react` 依赖。
- * 影响范围：shared/schema.ts、shared/rpc.ts 及 T2–T4 全部模块。
+ * 改动原因：新增 MRA-001 规划方案与门控决策完整共享 DTO（CONTRACT-MRA001-01..05 / DEC-MRA001-03）；
+ * 业务背景：保证 Client 与 Server 共用唯一 Zod 契约与 D-01..D-04 门控口径，严守零 `node:`/`react` 依赖（PlanBlockingCodeSchema / PlanBlockingIssueSchema / WorkspacePlanRepoSchema 已前置以便 MultiRepoMetaSchema 复用）。
+ * 影响范围：shared/schema.ts、shared/rpc.ts 及相关 AI 规划模块。
  */
-export const PlanBlockingCodeSchema = z.enum([ // 17 个结构化规划阻断码枚举
-  "no_repos_selected", // 未选择任何仓库
-  "external_only_fetch_failed", // 仅提供外链且读取失败（未人工解除）
-  "invalid_slug", // 非法工作区 slug
-  "unresolved_repo", // 无法解析本地或远端来源的仓库
-  "invalid_git_url", // 非法 Git URL（含非凭据 query/fragment、禁协议、- 开头等）
-  "credential_in_git_url", // Git URL 内嵌凭据或凭据 query 参数
-  "remote_branch_probe_failed", // 远端 git ls-remote 探测失败（离线/鉴权/超时）
-  "remote_default_branch_unresolved", // 远端无 HEAD symref 或 detached 且未指定 baseBranch
-  "invalid_alias", // 非法子仓别名
-  "duplicate_alias", // 重复子仓别名（忽略大小写）
-  "invalid_branch_name", // 非法分支名
-  "base_branch_missing", // 基线分支不存在
-  "target_branch_exists_local", // branch-off 目标分支本地已存在
-  "target_branch_exists_remote", // branch-off 目标分支远端已存在
-  "checkout_branch_missing", // checkout-branch 待检出分支本地与远端均不存在
-  "branch_occupied_by_worktree", // 目标分支已被其他 worktree 占用
-  "clone_base_dir_not_directory", // 克隆根目录已存在但不是目录
-]); // 结束 PlanBlockingCodeSchema
-export type PlanBlockingCode = z.output<typeof PlanBlockingCodeSchema>; // 导出阻断码类型
-
-export const PlanBlockingIssueSchema = z.object({ // 单条规划阻断条目
-  code: PlanBlockingCodeSchema, // 结构化阻断码
-  message: z.string().min(1), // 面向用户的脱敏中文提示
-  repoKey: z.string().optional(), // 仓级阻断时绑定所属仓库 key
-}); // 结束 PlanBlockingIssueSchema
-export type PlanBlockingIssue = z.output<typeof PlanBlockingIssueSchema>; // 导出阻断条目类型
-
-export const WorkspacePlanRepoSchema = z.object({ // 规划方案中的单仓条目
-  key: z.string().min(1).max(128), // 方案内稳定唯一键
-  selected: z.boolean().default(true), // 是否勾选纳入创建
-  serviceName: z.string().min(1).max(120), // 服务名称
-  alias: z.string().max(64), // 建议子仓别名（可待水合/用户修正）
-  sourceKind: RepoSourceKindSchema, // 水合判定后的仓库来源四态
-  projectId: z.string().min(1).nullable().default(null), // 已注册项目 ID
-  repoRoot: z.string().min(1).nullable().default(null), // 本地已解析 Git 仓根路径
-  gitUrl: z.string().max(2048).nullable().default(null), // 远端克隆地址
-  branchMode: RepoBranchModeSchema.default("branch-off"), // 规划分支模式
-  baseBranch: z.string().max(200).nullable().default(null), // 建议基线分支（可省略由水合按 HEAD symref 补齐）
-  branch: z.string().max(200), // 目标工作分支名
-  reason: z.string().max(600).default(""), // 选仓理由说明
-  availableLocalBranches: z.array(z.string()).default([]), // 水合探测到的本地分支列表
-  availableRemoteBranches: z.array(z.string()).default([]), // 水合探测到的远端分支列表
-  occupiedByWorktrees: z.record(z.string(), z.string()).default({}), // 已被 worktree 占用的分支映射
-  blockingIssues: z.array(PlanBlockingIssueSchema).default([]), // 仓级阻断列表
-}); // 结束 WorkspacePlanRepoSchema
-export type WorkspacePlanRepo = z.output<typeof WorkspacePlanRepoSchema>; // 导出规划单仓类型
-
 export const WorkspacePlanSchema = z.object({ // 完整工作区规划方案 DTO
   requirementText: z.string().max(20_000), // 脱敏后的原始需求输入（上限 20000）
   requirementSummary: z.string().max(4000), // 脱敏后的结构化需求摘要（上限 4000）
@@ -1694,3 +1787,143 @@ export const PreUpgradeCheckOutputSchema = z.object({ // 定义单仓升级预�
   defaultSourceAgentId: z.string().min(1).optional(), // 默认推荐移交的源会话 ID
 }); // 结束 PreUpgradeCheckOutputSchema 定义
 export type PreUpgradeCheckOutput = z.output<typeof PreUpgradeCheckOutputSchema>; // 导出单仓升级预检出参类型
+
+/**
+ * 改动原因：新增 MRA-002 务实瘦身版 7 个独立 RPC 与 1 个实时进度 Subscription 共享契约 Schema；
+ * 业务背景：支撑秒建空多仓工作区、只读规划会话启动/重试、补充需求、确认并后台建仓、取消建仓、放弃空仓与进度订阅；
+ * 影响范围：shared/schema.ts、shared/rpc.ts 及后续 T2/T3 模块。
+ */
+export const StartAiSessionPlanningInputSchema = z.object({ // 秒建空多仓并启动只读规划会话入参 Schema
+  requirementText: z.string().trim().min(1, "需求描述不能为空").max(20_000), // 必填需求描述（1..20000 字符）
+  title: z.string().trim().min(1).max(120).optional(), // 可选工作区展示标题（缺省由服务端从需求派生）
+  slug: SafeSlugSchema.optional(), // 可选工作区目录 slug（缺省由服务端安全生成）
+  plannerProfileIdOverride: z.string().trim().min(1).max(128).optional(), // 可选按次覆写只读规划 Profile ID
+}); // 结束 StartAiSessionPlanningInputSchema
+export type StartAiSessionPlanningInput = z.output<typeof StartAiSessionPlanningInputSchema>; // 导出入参类型
+
+export const StartAiSessionPlanningOutputSchema = z.object({ // 秒建空多仓并启动规划会话出参 Schema
+  workspaceId: z.string().min(1), // 新建空多仓工作区 ID（立刻跳转进入）
+  meta: MultiRepoMetaSchema, // 新建多仓元数据（repos: [], planningOrigin: "ai-session", planningPhase: "planning"）
+  planningSession: PlanningSessionStateSchema, // 规划会话创建结果（创建失败时仍保留空工作区供重试）
+}); // 结束 StartAiSessionPlanningOutputSchema
+export type StartAiSessionPlanningOutput = z.output<typeof StartAiSessionPlanningOutputSchema>; // 导出出参类型
+
+export const GetPlanningStateInputSchema = z.object({ // 查询工作区规划态、提案与实时建仓进度入参 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+}); // 结束 GetPlanningStateInputSchema
+export type GetPlanningStateInput = z.output<typeof GetPlanningStateInputSchema>; // 导出入参类型
+
+export const GetPlanningStateOutputSchema = z.object({ // 查询工作区规划态出参 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+  planningOrigin: PlanningOriginSchema.optional(), // 规划来源（历史普通工作区缺省为 undefined 或 manual）
+  planningPhase: WorkspacePlanningPhaseSchema, // 经 resolveWorkspacePlanningPhase 解析后的权威规划阶段
+  meta: MultiRepoMetaSchema, // 最新权威元数据（含 pendingPlan / batchProgress / planningSession / devLeadSession）
+  notice: z.string().max(1000).optional(), // 可选状态恢复说明（如服务重启后滞留 provisioning 自动标失败提示）
+}); // 结束 GetPlanningStateOutputSchema
+export type GetPlanningStateOutput = z.output<typeof GetPlanningStateOutputSchema>; // 导出出参类型
+
+export const SupplementPlanningRequirementInputSchema = z.object({ // 补充需求正文并重算纯外链阻断入参 Schema
+  workspaceId: z.string().min(1), // 目标空多仓工作区 ID
+  supplementedRequirementText: z.string().trim().min(1, "补充需求不能为空").max(20_000), // 补充的需求说明文本
+  expectedPlanVersion: z.number().int().positive().optional(), // 可选提案乐观锁版本号
+}); // 结束 SupplementPlanningRequirementInputSchema
+export type SupplementPlanningRequirementInput = z.output<typeof SupplementPlanningRequirementInputSchema>; // 导出入参类型
+
+export const SupplementPlanningRequirementOutputSchema = z.object({ // 补充需求正文出参 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+  planningPhase: WorkspacePlanningPhaseSchema, // 更新后的规划阶段
+  meta: MultiRepoMetaSchema, // 更新后的权威元数据（含最新 pendingPlan.planVersion 与清除后的 manualOverrideConfirmed）
+  externalLinkBlocked: z.boolean(), // 重算后是否仍受纯外链无正文阻断
+}); // 结束 SupplementPlanningRequirementOutputSchema
+export type SupplementPlanningRequirementOutput = z.output<typeof SupplementPlanningRequirementOutputSchema>; // 导出出参类型
+
+export const ApproveAndCommitPlanInputSchema = z.object({ // 确认提案并触发后台异步建仓入参 Schema
+  workspaceId: z.string().min(1), // 目标空多仓工作区 ID
+  expectedPlanVersion: z.number().int().positive().optional(), // 可选期望提案版本号（防并发过时提交）
+  repos: z.array(WorkspacePlanRepoSchema).max(50).optional(), // 可选用户在面板微调后的仓库提案清单（缺省沿用 pendingPlan.repos）
+  manualOverrideConfirmed: z.boolean().optional(), // 纯外链告警下用户人工勾选确认继续建仓标志
+  leadProfileIdOverride: z.string().trim().min(1).max(128).optional(), // 可选按次覆写开发 Lead Profile ID
+}); // 结束 ApproveAndCommitPlanInputSchema
+export type ApproveAndCommitPlanInput = z.output<typeof ApproveAndCommitPlanInputSchema>; // 导出入参类型
+
+export const ApproveAndCommitPlanOutputSchema = z.object({ // 确认提案并启动后台建仓出参 Schema（立即返回不阻塞 UI）
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+  accepted: z.boolean(), // 是否成功受理并启动后台建仓任务
+  txnId: z.string().min(1), // 本次后台建仓任务 ID
+  planningPhase: WorkspacePlanningPhaseSchema, // 受理后立即切换后的阶段（通常为 provisioning）
+  batchProgress: BatchProgressSchema, // 初始逐仓进度快照
+  meta: MultiRepoMetaSchema, // 更新后的最新工作区元数据
+}); // 结束 ApproveAndCommitPlanOutputSchema
+export type ApproveAndCommitPlanOutput = z.output<typeof ApproveAndCommitPlanOutputSchema>; // 导出出参类型
+
+export const CancelBatchAttachInputSchema = z.object({ // 取消后台异步建仓入参 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+  txnId: z.string().min(1).optional(), // 可选待取消的建仓任务 ID
+}); // 结束 CancelBatchAttachInputSchema
+export type CancelBatchAttachInput = z.output<typeof CancelBatchAttachInputSchema>; // 导出入参类型
+
+export const CancelBatchAttachOutputSchema = z.object({ // 取消后台异步建仓出参 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+  accepted: z.boolean(), // 是否成功触发中止与清理回退
+  planningPhase: WorkspacePlanningPhaseSchema, // 回退后的阶段（回退 proposal_ready）
+  meta: MultiRepoMetaSchema, // 清理本次新建 worktree 后更新的元数据
+}); // 结束 CancelBatchAttachOutputSchema
+export type CancelBatchAttachOutput = z.output<typeof CancelBatchAttachOutputSchema>; // 导出出参类型
+
+export const AbandonEmptyWorkspaceInputSchema = z.object({ // 放弃空多仓工作区并清理目录入参 Schema
+  workspaceId: z.string().min(1), // 待放弃的空多仓工作区 ID（服务端仅允许 repos.length === 0 且无运行中建仓时执行）
+}); // 结束 AbandonEmptyWorkspaceInputSchema
+export type AbandonEmptyWorkspaceInput = z.output<typeof AbandonEmptyWorkspaceInputSchema>; // 导出入参类型
+
+export const AbandonEmptyWorkspaceOutputSchema = z.object({ // 放弃空多仓工作区出参 Schema
+  workspaceId: z.string().min(1), // 已放弃并清理的工作区 ID
+  abandoned: z.boolean(), // 是否已成功归档并清理
+}); // 结束 AbandonEmptyWorkspaceOutputSchema
+export type AbandonEmptyWorkspaceOutput = z.output<typeof AbandonEmptyWorkspaceOutputSchema>; // 导出出参类型
+
+export const RetryPlanningSessionTargetSchema = z.enum(["planning", "dev_lead"]); // 重试目标会话类型：只读规划会话或开发 Lead 会话
+export type RetryPlanningSessionTarget = z.output<typeof RetryPlanningSessionTargetSchema>; // 导出重试目标类型
+
+export const RetryPlanningSessionInputSchema = z.object({ // 重试失败的规划会话或开发 Lead 会话入参 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+  target: RetryPlanningSessionTargetSchema.default("planning"), // 重试目标（默认重试只读规划会话）
+  profileIdOverride: z.string().trim().min(1).max(128).optional(), // 可选按次覆写 Profile ID
+}); // 结束 RetryPlanningSessionInputSchema
+export type RetryPlanningSessionInput = z.output<typeof RetryPlanningSessionInputSchema>; // 导出补全默认值后的入参类型
+export type RetryPlanningSessionRawInput = z.input<typeof RetryPlanningSessionInputSchema>; // 导出允许省略 target 的原始入参类型
+
+export const RetryPlanningSessionOutputSchema = z.object({ // 重试规划/Lead 会话出参 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+  target: RetryPlanningSessionTargetSchema, // 实际执行的重试目标
+  meta: MultiRepoMetaSchema, // 重试更新后的权威元数据
+}); // 结束 RetryPlanningSessionOutputSchema
+export type RetryPlanningSessionOutput = z.output<typeof RetryPlanningSessionOutputSchema>; // 导出出参类型
+
+export const WatchPlanningProgressInputSchema = z.object({ // 订阅空多仓规划与后台建仓实时进度入参 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+}); // 结束 WatchPlanningProgressInputSchema
+export type WatchPlanningProgressInput = z.output<typeof WatchPlanningProgressInputSchema>; // 导出订阅入参类型
+
+export const PlanningProgressEventTypeSchema = z.enum([ // 实时推送事件类型六态
+  "session_updated", // 规划会话或 Lead 会话状态变更
+  "plan_updated", // 提案提交、补充需求或重算更新
+  "batch_progress", // 后台建仓单仓进度增量推送
+  "completed", // 全部仓库挂载完成并切换至 ready
+  "cancelled", // 后台建仓已取消并清理回退至 proposal_ready
+  "failed", // 规划或建仓执行失败（可重试）
+]); // 结束 PlanningProgressEventTypeSchema
+export type PlanningProgressEventType = z.output<typeof PlanningProgressEventTypeSchema>; // 导出事件类型联合
+
+export const PlanningProgressEventSchema = z.object({ // 空多仓规划与后台建仓实时进度推送事件 Schema
+  workspaceId: z.string().min(1), // 目标多仓工作区 ID
+  type: PlanningProgressEventTypeSchema, // 事件类型
+  planningPhase: WorkspacePlanningPhaseSchema, // 事件发生后的当前规划阶段
+  repos: z.array(RepoBindingSchema).optional(), // 改动原因：completed 等事件推送权威已挂载子仓列表，避免前端停留 0 仓快照（CR P1-6）
+  planningSession: PlanningSessionStateSchema.optional(), // 可选最新只读规划会话状态
+  pendingPlan: PendingPlanSchema.optional(), // 可选最新提案快照
+  batchProgress: BatchProgressSchema.optional(), // 可选最新后台建仓逐仓进度
+  devLeadSession: DevLeadSessionStateSchema.optional(), // 可选最新开发 Lead 会话状态
+  message: z.string().max(1000).optional(), // 可选状态/报错脱敏说明
+  updatedAt: z.string().min(1), // 事件时间戳（ISO-8601）
+}); // 结束 PlanningProgressEventSchema
+export type PlanningProgressEvent = z.output<typeof PlanningProgressEventSchema>; // 导出进度事件类型

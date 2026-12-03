@@ -351,12 +351,27 @@ function MultiRepoOverrideCard({ // 定义多仓子仓覆写卡片组件
  * - 单仓极简三模式（默认 Worktree 分支 / 直开本地目录 / 检出已有分支，持久化记忆），零 alias、零重复分支框；
  * - 多仓可选标题 + 折叠高级设置 + 折叠冲突外露告警 + 自动命名提交冲突最多 3 次自动换 4 位后缀重试。
  */
+export interface CreateWorkspaceScreenProps extends PluginScreenProps {
+  /** 可选打开工作区独立规划面板回调（MRA-002 秒建跳转直达） */
+  readonly onOpenPlanningPanel?: (
+    workspaceId: string,
+    options?: {
+      readonly defer?: boolean;
+      readonly layout?: PluginScreenProps["layout"] | null;
+      readonly navigateViaPanel?: boolean;
+      readonly hostId?: string;
+    },
+  ) => void;
+}
+
 export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页面组件
   theme, // 宿主主题色板
   host, // 当前目标主机摘要
+  layout, // 宿主布局信息
   navigation, // 宿主导航对象
   params, // 路由参数（兼容 params.setId，静默兼容旧 params.mode 不报错）
-}: PluginScreenProps) { // 组件主体开始
+  onOpenPlanningPanel, // 可选打开工作区独立规划面板回调
+}: CreateWorkspaceScreenProps) { // 组件主体开始
   const paseo = usePaseo(); // 读取宿主 Paseo API（workspaces.open / workspaces.create / projects.ref）
   const toast = useToast(); // 轻提示组件
   const settings = useSettings(pluginSettings); // 读取主机级配置（workspaceBaseDir 与 repositorySets）
@@ -1000,11 +1015,13 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
             dispatch={dispatchAiWizard} // 传入状态机派发器
             theme={theme} // 透传宿主主题
             host={host} // 透传目标主机
+            layout={layout} // 透传宿主布局供规划入口区分桌面面板与 Compact Screen
             navigation={navigation} // 透传宿主导航
             projectRefs={projectRefs} // 透传已注册本地 Git 仓供追加
             aiSettings={aiSettings} // 透传主机级 AI 默认设置
             focusRequestSeq={aiFocusSeq} // 改动原因：透传聚焦请求序号（QA-P1-01）；业务背景：驱动需求框在直达与切回 AI 模式时稳定自动聚焦；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
             navigatedWorkspaceIdRef={aiNavigatedWorkspaceIdRef} // 改动原因：透传跨模式防重自动导航 Ref（CR-P1-02）；业务背景：切模式切回时不重复触发自动导航；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
+            onOpenPlanningPanel={onOpenPlanningPanel} // 改动原因：透传 MRA-002 秒建空多仓后打开规划面板回调；业务背景：提交后秒建空工作区并立即切换进入规划面板；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
           />
         ) : (
           <>

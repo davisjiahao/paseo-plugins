@@ -30,6 +30,7 @@ import { // 引入 MRW-001 模块化 E2E 验收套件与 U4 隔离取证守卫
   verifyRealHomeUnpolluted, // 清理后只读复核真实 ~/.paseo 零污染状态
 } from "./mrw001-cases.mjs"; // 复用模块化 MRW-001 套件避免主脚本膨胀
 import { MRA_CASES, attachMraWire, readMraPlannerSessions, runMra001Cases, scanMraMarkers, runMraFixtureCommand } from "./mra001-cases.mjs"; // 双向合并保留 MRA-001 独立 AI 浏览器、真实 Provider 选型与隔离证据套件
+import { MRA002_CASES, runMra002Cases } from "./mra002-cases.mjs"; // 新增 MRA-002 空多仓会话规划与后台建仓 E2E 验收套件
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client"; // 只连接本轮隔离宿主执行桌面握手
 import { finalizePreflightReport, inspectCapabilities, listAgentMcpTools, probeDesktopDriver, sharedConfigDigest, startPreflight } from "./capability-preflight.mjs"; // 复用独立可测的隔离能力门禁
 import { canBindIsolatedPort, isolatedPortListenerPids, isOwnedDaemonListening, stopOwnedIsolatedDaemon } from "./isolated-daemon.mjs"; // 端口诊断与进程终止使用不同证据来源
@@ -39,11 +40,12 @@ const playwrightPath =
 
 // 改动原因：双向合并 MRA-001 与 MRS-001 专项开关与独立浏览器路径配置；业务背景：确保 --mra001 与 --mrs001 入口均可独立触发且互不串扰；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
 const RUN_MRA001 = process.argv.includes("--mra001"); // 专项入口强制隔离并使用独立浏览器
+const RUN_MRA002 = process.argv.includes("--mra002") || process.env.PASEO_E2E_MRA002 === "1"; // MRA-002 空多仓会话规划 E2E 专项开关
 const MRS_RECOVERY_CHECK = process.argv.includes("--mrs001-recovery-check"); // 允许不重跑浏览器业务用例，仅复验 TC25。
 const MRS_CLEANUP = process.argv.includes("--mrs001-cleanup"); // 专用恢复入口从 manifest 核销本轮资源。
 const MRS_INTERRUPT = process.argv.find((arg) => /^--mrs001-interrupt=(project|browser)$/.test(arg))?.split("=")[1]; // TC25 使用子进程在显式检查点模拟硬中断。
-const RUN_MRS = !process.argv.includes("--mrp2001") && process.env.PASEO_E2E_MRP2001 !== "1" && !RUN_MRA001 && Boolean(MRS_CLEANUP || MRS_RECOVERY_CHECK || MRS_INTERRUPT || process.argv.includes("--mrs001") || process.env.PASEO_E2E_MRS001 === "1" || process.env.MRS_RUN_ID || process.env.MRS_CASE || process.env.MRS_EVIDENCE_DIR); // 既有专项入口按原开关运行，MRS 指定环境自动启用（与 MRA-001 互斥）。
-const CHROME_EXECUTABLE = process.env.PASEO_E2E_CHROME_PATH || ((RUN_MRA001 || RUN_MRS) // 允许显式路径，MRA/MRS 专项默认独立 Chrome for Testing
+const RUN_MRS = !process.argv.includes("--mrp2001") && process.env.PASEO_E2E_MRP2001 !== "1" && !RUN_MRA001 && !RUN_MRA002 && Boolean(MRS_CLEANUP || MRS_RECOVERY_CHECK || MRS_INTERRUPT || process.argv.includes("--mrs001") || process.env.PASEO_E2E_MRS001 === "1" || process.env.MRS_RUN_ID || process.env.MRS_CASE || process.env.MRS_EVIDENCE_DIR); // 既有专项入口按原开关运行，MRS 指定环境自动启用（与 MRA-001/MRA-002 互斥）。
+const CHROME_EXECUTABLE = process.env.PASEO_E2E_CHROME_PATH || ((RUN_MRA001 || RUN_MRA002 || RUN_MRS) // 允许显式路径，MRA/MRS 专项默认独立 Chrome for Testing
   ? "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" // 按浏览器约定默认使用 Chrome for Testing，避免日常 Chrome
   : "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"); // 通用入口保留既有配置
 const PASEO_APP_URL = process.env.PASEO_APP_URL || "https://app.paseo.sh";
@@ -66,9 +68,9 @@ const MRP2001_VIEWPORT_FILTERS = process.argv // 改动原因：解析 --viewpor
 const IS_MSG001_EXCLUSIVE = // 识别 --msg001 独占运行模式（显式同时传 --mrw001 时允许合并执行）
   // 改动原因：双向合并 MRA-001 与 MRS-001 的隔离判定开关；业务背景：确保任意专项模式均强制启用隔离 daemon 且不误跑其他套件；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
   IS_MSG001 && !IS_MRW001_EXPLICIT && !RUN_MRS; // 保留 MSG-001 独占隔离语义
-const IS_ISOLATED = // 隔离模式开关：显式 --mrw001 / --mrp2001 / --mra001 / --mrs001 均强制启用隔离 daemon 以满足真实 ~/.paseo 零污染红线
-  RUN_MRS || RUN_MRA001 || process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1" || IS_MRW001_EXPLICIT || IS_MRP2001; // 确保专项套件绝不触碰宿主机真实 ~/.paseo
-const RUN_MRA_ONLY = RUN_MRA001 && !IS_MRW001_EXPLICIT && !RUN_COMBINED_MSG001; // 单独验收时仅运行 MRA 专项
+const IS_ISOLATED = // 隔离模式开关：显式 --mrw001 / --mrp2001 / --mra001 / --mra002 / --mrs001 均强制启用隔离 daemon 以满足真实 ~/.paseo 零污染红线
+  RUN_MRS || RUN_MRA001 || RUN_MRA002 || process.argv.includes("--isolated") || process.env.PASEO_E2E_ISOLATED === "1" || IS_MRW001_EXPLICIT || IS_MRP2001; // 确保专项套件绝不触碰宿主机真实 ~/.paseo
+const RUN_MRA_ONLY = (RUN_MRA001 || RUN_MRA002) && !IS_MRW001_EXPLICIT && !RUN_COMBINED_MSG001; // 单独验收时仅运行 MRA 专项
 const RUN_MRW001 = // 判定本轮是否执行 MRW-001 套件：--isolated（非 --msg001 独占）或显式 --mrw001 均执行
   (IS_ISOLATED && !IS_MSG001_EXCLUSIVE && !RUN_MRA_ONLY) || IS_MRW001_EXPLICIT; // 统一开关供 U4、夹具与套件接线复用
 const PLUGIN_ROOT_DIR = path.resolve(import.meta.dirname, "../..");
@@ -76,7 +78,9 @@ const DAEMON_HOST = RUN_MRS ? "127.0.0.1" : process.env.PASEO_DAEMON_HOST || "12
 let DAEMON_PORT = process.env.PASEO_DAEMON_PORT || "6767";
 
 // 改动原因：双向合并 MRA-001 与 MRS-001 产物目录路由；业务背景：MRA 写入独立时间戳目录，MRS/MRP2 写入指定临时证据目录；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
-const ARTIFACTS_DIR = RUN_MRA001
+const ARTIFACTS_DIR = RUN_MRA002
+  ? "/tmp/opencode/mra002-qa-screenshots" // MRA-002 QA 截图与运行证据固定输出目录
+  : RUN_MRA001
   ? path.join("/tmp/opencode/mra001-t5-r2-artifacts", String(Date.now())) // MRA R2 证据按独立运行目录归档
   : (MRS?.dir ?? (IS_MRP2001 && process.env.MRS_EVIDENCE_DIR ? mrsOptions().dir : path.resolve(import.meta.dirname, "artifacts"))); // MRS 产物统一写入指定临时证据目录。
 const TIMESTAMP = new Date().toISOString().replace(/[:.]/g, "-");
@@ -879,8 +883,8 @@ async function main() {
 
   let isolatedDaemon = null; // 清理仅使用 spawn 时登记的 PID 和归属令牌
   // 改动原因：双向合并 MRA-001 与 MRS-001 无密码/禁配对隔离鉴权边界；业务背景：保证两套专项在隔离 daemon 下均不读宿主凭据；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
-  let daemonPassword = (RUN_MRA001 || RUN_MRS) ? "" : process.env.PASEO_DAEMON_PASSWORD || ""; // 隔离验收忽略宿主认证变量
-  const envPairingUrl = (RUN_MRA001 || RUN_MRS) ? "" : process.env.PASEO_PAIRING_URL || ""; // 隔离验收忽略宿主配对链接
+  let daemonPassword = (RUN_MRA001 || RUN_MRA002 || RUN_MRS) ? "" : process.env.PASEO_DAEMON_PASSWORD || ""; // 隔离验收忽略宿主认证变量
+  const envPairingUrl = (RUN_MRA001 || RUN_MRA002 || RUN_MRS) ? "" : process.env.PASEO_PAIRING_URL || ""; // 隔离验收忽略宿主配对链接
   const secretCandidates = [envPairingUrl].filter(Boolean);
 
   // U4 步骤 1：在启动临时隔离 daemon 前纯本地只读采集真实 ~/.paseo 摘要基线（绝不修改或暴露敏感内容）
@@ -954,6 +958,7 @@ async function main() {
   // 改动原因：双向合并保留 MRA-001 与 MRS-001 的报告初始槽位预分配；业务背景：任一阶段前置失败时报告都能完整呈现用例未测态；影响范围：tests/e2e/paseo-multi-repo.e2e.mjs
   if (RUN_MRA_ONLY) report.cases = {}; // 专项报告仅登记 MRA 用例
   if (RUN_MRA001) for (const id of MRA_CASES) report.cases[id] = { status: "NOT_RUN", details: "等待隔离浏览器前置" }; // 启动失败时也保留 MRA 验收槽位
+  if (RUN_MRA002) for (const id of MRA002_CASES) report.cases[id] = { status: "NOT_RUN", details: "等待隔离浏览器前置" }; // 保留 MRA-002 验收槽位
   if (RUN_COMBINED_MSG001) for (const id of [13, 14, 15, 16, 17, 18]) report.cases[`TC-MSG001-${id}`] = { status: "NOT_RUN", details: "等待真实多仓夹具" }; // 记录组合回归的独立槽位
   let mraWire = null; // 保存仅作用于本轮浏览器的确定性接缝
   if (RUN_MRS) { // 在 U4 或浏览器提前失败时仍保留逐例未测状态。
@@ -1380,6 +1385,9 @@ async function main() {
         if (RUN_MRA001) { // 先独立验证 AI 流程，避免既有回归失败遮蔽 MRA 实测
           await runMra001Cases({ page, context, report, runId: RUN_ID, tempRepos, tmpHome: TMP_PASEO_HOME, port: DAEMON_PORT, wire: mraWire, artifactsDir: ARTIFACTS_DIR, tracePath: TRACE_PATH, openSettingsSubPage, closeSettingsToMain, capture: (name) => captureAndInspect(page, name) }); // 复用隔离浏览器、夹具、截图和设置路由
         } // 完成 AI 专项
+        if (RUN_MRA002) { // MRA-002 空多仓会话规划与后台建仓真实浏览器验收
+          await runMra002Cases({ page, context, report, runId: RUN_ID, tempRepos, tmpHome: TMP_PASEO_HOME, port: DAEMON_PORT, artifactsDir: ARTIFACTS_DIR, tracePath: TRACE_PATH, openSettingsSubPage, closeSettingsToMain, capture: (name) => captureAndInspect(page, name) });
+        } // 完成 MRA-002 专项
         if (!RUN_MRA_ONLY) { // 单独 MRA 模式跳过既有手动创建与分组回归
         // 打开 Settings > Plugins > Multi-Repo (RepoSetsScreen)
         const openedPlugins = await openSettingsSubPage(page, [/^插件$|^Plugins$/i, /插件|Plugins/i]);

@@ -21,18 +21,22 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  abandonEmptyWorkspaceRpc, // MRA-002：放弃空多仓规划工作区 RPC
   listMultiRepoWorkspacesRpc,
   resolveGitProjectsRpc,
+  watchPlanningProgressSubscription, // MRA-002：仅规划态多仓挂载实时进度订阅
   watchSummarySubscription,
   watchTopologySubscription, // 改动原因：导入 MRS-001 全局轻量拓扑变更订阅契约；业务背景：在 MultiRepoSidebar 顶层单一订阅响应拓扑变更（CONTRACT-MRS001-06）；影响范围：MultiRepoSidebar.tsx
   type GitProjectInfo,
 } from "../../shared/rpc";
-import type {
-  MultiRepoMeta,
-  RepoBinding,
-  RepoSummary,
-  TopologyChangedEvent, // 改动原因：导入结构化拓扑变更事件类型；业务背景：类型化 watch_topology 订阅回调；影响范围：MultiRepoSidebar.tsx
-  WorkspaceSummary,
+import {
+  resolveWorkspacePlanningPhase, // MRA-002：解析多仓规划阶段（缺失默认回退 ready）
+  type MultiRepoMeta,
+  type PlanningProgressEvent, // MRA-002：实时进度推送事件类型
+  type RepoBinding,
+  type RepoSummary,
+  type TopologyChangedEvent, // 改动原因：导入结构化拓扑变更事件类型；业务背景：类型化 watch_topology 订阅回调；影响范围：MultiRepoSidebar.tsx
+  type WorkspaceSummary,
 } from "../../shared/schema";
 import { sidebarSortSettings, type SidebarSortSettingsSchema } from "../../shared/schema"; // 改动原因：同步引入排序文档 Schema 类型供原生订阅句柄类型约束；业务背景：工具栏快捷菜单保存；影响范围：MultiRepoSidebar.tsx
 import {
@@ -130,6 +134,7 @@ import {
   resolveWorkspaceArchiveDecision, // P1-2: 判定归档安全路由，防止多仓元数据未就绪时误走宿主原生 archive()
   resolveWorkspaceCapabilities, // P1-4: 按 meta 判定聚合菜单能力，保留 1-repo 聚合工作区的挂载兄弟仓与 Diff 入口
   resolveWorkspaceEntryEffectiveBucket, // 改动原因：导入工作区条目有效状态桶解析纯函数；业务背景：驱动项目分组内未活跃工作区折叠；影响范围：ProjectGroupSection
+  resolveWorkspacePlanningBadge, // MRA-002：解析 C-1 侧栏规划状态徽标（ready/历史返回 null）
   shouldShowPinnedChatSection, // 改动原因：引入 BO-02 固定自由对话区显隐判定纯函数；业务背景：无搜索时 0 会话也保留独立「自由对话」入口；影响范围：MultiRepoSidebar 固定区
   toHostScopedKey,
   type ActiveSelectionExpansionResult, // 改动原因：导入非搜索选中穿透集合类型供空集合常量与组件属性约束；业务背景：TC-SSF001-08；影响范围：MultiRepoSidebar.tsx
@@ -171,6 +176,14 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
   readonly onOpenCreateScreen: () => void;
   readonly onOpenAiCreateScreen?: () => void; // 改动原因：新增可选「AI 建区」直达回调；业务背景：MRA-001 T4 侧边栏快速入口；影响范围：MultiRepoSidebar
   readonly onOpenChangesPanel?: (workspaceId: string) => void;
+  readonly onOpenPlanningPanel?: (
+    workspaceId: string,
+    options?: {
+      readonly defer?: boolean;
+      readonly layout?: { readonly compact: boolean; readonly platform: "ios" | "android" | "web" } | null;
+      readonly hostId?: string;
+    },
+  ) => void; // 改动原因：新增 MRA-002 独立工作区规划面板直达回调（支持 compact 路由与延迟调度）；业务背景：点击规划态多仓行或菜单直达规划面板；影响范围：MultiRepoSidebar
 }
 
 const QUICK_CREATE_LOCK_MS = 3_000; // 改动原因：MOB001-T02 定义 #8 快捷创建后置跳转失败防重送锁时长（3000ms）；业务背景：创建落盘后 3 秒内同 key 重复点击不重发创建 RPC；影响范围：executeQuickCreateSessionFlow
@@ -2059,6 +2072,21 @@ function NestedChildWorkspaceBranch({
 }
 
 /**
+ * MRA-002 受控规划进度订阅组件：仅在 `planningBadge !== null` 时挂载，ready/历史多仓零订阅开销。
+ */
+function PlanningProgressWatcher({
+  workspaceId,
+  onEvent,
+}: {
+  readonly workspaceId: string;
+  readonly onEvent: (event: PlanningProgressEvent) => void;
+}) {
+  const input = useMemo(() => ({ workspaceId }), [workspaceId]);
+  useSubscription(watchPlanningProgressSubscription, input, onEvent);
+  return null;
+}
+
+/**
  * 多仓工作区树节点（MSG-001：工作区 -> 聚合未归位会话树 + 各子仓分组及下挂子仓会话树）：
  * - L1 展示 `Layers` 图标、`N repos` 徽标与全量聚合紧急状态点，hover 原地切换操作条（新建会话 / 安全归档 / 更多菜单）
  * - L2 上半区展示聚合区未归位会话 `unassignedAgentForest`，下半区按 `repoSessionGroups` 展示各子仓行与可折叠下挂会话树
@@ -2092,9 +2120,11 @@ export function MultiRepoWorkspaceSection({
   activeAgentKey,
   creatingRepoKey,
   mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：控制多仓顶行常显 +/···、子仓按钮 36px 热区与下级会话行菜单；影响范围：MultiRepoWorkspaceSection
+  isCurrentHost,
   palette,
   onOpenWorkspace,
   onOpenAgent,
+  onOpenPlanningPanel,
   onCreateWorkspaceRootSession, // 多仓工作区顶行 `+` 触发聚合根选智能体弹窗回调
   onCreateRepoSession,
   onCreateWorkspaceSession,
@@ -2132,9 +2162,18 @@ export function MultiRepoWorkspaceSection({
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey: string | null;
   readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标志；影响范围：MultiRepoWorkspaceSection
+  readonly isCurrentHost: boolean;
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
+  readonly onOpenPlanningPanel?: (
+    workspaceId: string,
+    options?: {
+      readonly defer?: boolean;
+      readonly layout?: { readonly compact: boolean; readonly platform: "ios" | "android" | "web" } | null;
+      readonly hostId?: string;
+    },
+  ) => void;
   readonly onCreateWorkspaceRootSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void; // 顶行 `+` 聚合根新建回调
   readonly onCreateRepoSession: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
@@ -2223,15 +2262,39 @@ export function MultiRepoWorkspaceSection({
   const visibleUnassigned = unassignedPartition.visibleItems; // 聚合根区当前可见根会话列表
   const showUnassignedFoldRow = unassignedPartition.showFoldRow; // 仅可折叠计数 > 0 时展示聚合区折叠条
   const displayTitle = workspace.title?.trim() || meta.slug || workspace.name;
+  const planningBadge = resolveWorkspacePlanningBadge(meta); // MRA-002：C-1 规划状态徽标（ready/历史为 null）
+  const handlePlanningProgressEvent = useCallback(
+    (event: PlanningProgressEvent) => {
+      if (event.workspaceId !== workspace.id) return;
+      void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+    },
+    [queryClient, workspace.id],
+  );
+  const planningBadgeColor = planningBadge
+    ? planningBadge.tone === "danger"
+      ? palette.danger
+      : planningBadge.tone === "warning"
+        ? palette.warning
+        : palette.accent
+    : palette.accent;
   // 方案 A：移除 primaryRepo 强制落到首个子仓的逻辑，工作区顶行 `+` 改为在聚合根打开选智能体/Profile 弹窗
 
   return (
     <View style={{ marginBottom: 8 }}>
+      {/* MRA-002：仅在规划态（planningBadge !== null）挂载实时进度订阅，ready 与历史工作区零订阅开销 */}
+      {planningBadge ? (
+        <PlanningProgressWatcher workspaceId={workspace.id} onEvent={handlePlanningProgressEvent} />
+      ) : null}
       {/* L1 多仓工作区行：Layers 图标 + N repos 徽标 + hover 原地替换为紧凑操作条 */}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`多仓工作区 ${displayTitle}`}
-        onPress={() => onOpenWorkspace(workspace.ref)}
+        onPress={() => {
+          onOpenWorkspace(workspace.ref);
+          if (planningBadge !== null && isCurrentHost) {
+            onOpenPlanningPanel?.(workspace.id, { defer: true, hostId: workspace.hostId });
+          }
+        }}
         onPointerEnter={() => setHeaderHovered(true)}
         onPointerLeave={() => setHeaderHovered(false)}
         style={({ pressed }) => ({
@@ -2298,6 +2361,23 @@ export function MultiRepoWorkspaceSection({
         >
           {displayTitle}
         </Text>
+        {planningBadge ? (
+          <View
+            testID={`planning-badge-${workspace.id}`}
+            style={{
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: planningBadgeColor,
+              backgroundColor: withHexAlpha(planningBadgeColor, 0.14),
+              paddingHorizontal: 6,
+              paddingVertical: 1,
+            }}
+          >
+            <Text style={{ fontSize: 10, fontWeight: "600", color: planningBadgeColor }}>
+              {planningBadge.label}
+            </Text>
+          </View>
+        ) : null}
         <View
           style={{
             borderRadius: 999,
@@ -3966,6 +4046,7 @@ export function MultiRepoSidebar({
   onOpenCreateScreen,
   onOpenAiCreateScreen, // 改动原因：解构「AI 建区」回调；业务背景：MRA-001 T4；影响范围：MultiRepoSidebar 工具栏
   onOpenChangesPanel,
+  onOpenPlanningPanel, // MRA-002：解构独立规划面板回调
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
   const uiState = useUiStore();
@@ -4008,6 +4089,7 @@ export function MultiRepoSidebar({
   const configuredHosts = useSafeHosts();
   const listMultiRepoWorkspaces = useRpc(listMultiRepoWorkspacesRpc);
   const resolveGitProjects = useRpc(resolveGitProjectsRpc); // 批量探测单仓工作区目录真实 Git 归属项目名
+  const abandonEmptyWorkspace = useRpc(abandonEmptyWorkspaceRpc); // MRA-002：放弃空多仓工作区 RPC
   const queryClient = useQueryClient();
   const toast = useToast();
   const handleSelectSortMode = useCallback( // 改动原因：定义工具栏排序菜单项选择处理器，立即关闭菜单并按平台分支保存偏好；业务背景：Web 写 ui-store、Native 复用 submitSidebarSort；影响范围：MultiRepoSidebar.tsx
@@ -4205,6 +4287,7 @@ export function MultiRepoSidebar({
   const [quickCreatingKey, setQuickCreatingKey] = useState<string | null>(null); // 派生自 inFlightQuickCreateRef 的快捷创建在途 UI 忙碌键
   const [quickCreateLockedKeys, setQuickCreateLockedKeys] = useState<Readonly<Record<string, true>>>({}); // 后置 openAgent 失败 3000ms 可见禁用映射表
   const [openingChat, setOpeningChat] = useState(false);
+  const [abandoningWorkspaceId, setAbandoningWorkspaceId] = useState<string | null>(null); // MRA-002：放弃空多仓执行防重状态
 
   // Spec P1-2：仅在快捷创建后置 openAgent 抛错时激活同 key 3000ms 可见禁用，并在到期或卸载时自动恢复/清理定时器
   const scheduleQuickCreatePostNavLock = useCallback((actionKey: string) => {
@@ -5312,9 +5395,11 @@ export function MultiRepoSidebar({
           activeAgentKey={activeAgentKey}
           creatingRepoKey={creatingRepoKey}
           mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至多仓工作区；影响范围：MultiRepoSidebar
+          isCurrentHost={Boolean(currentHostId && entry.workspace.hostId === currentHostId)}
           palette={palette}
           onOpenWorkspace={handleOpenWorkspaceWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的工作区导航回调
           onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的会话导航回调
+          onOpenPlanningPanel={(id, opts) => onOpenPlanningPanel?.(id, { ...opts, layout: opts?.layout ?? layout })}
           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal} // 方案 A：多仓工作区顶行 `+` 打开聚合根新建弹窗
           onCreateRepoSession={handleOpenCreateRepoModal} // 方案 A：多仓子仓行 `+` 打开子仓新建弹窗
           onCreateWorkspaceSession={handleCreateWorkspaceSession}
@@ -6020,10 +6105,94 @@ export function MultiRepoSidebar({
                   menuTarget.meta ??
                   multiRepoMap.get(toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.id)) ??
                   null; // 优先沿用或实时补充最新聚合元数据
-                if (liveMeta) { // 聚合工作区（含 1-repo）：完整保留新增/挂载、Diff、移除服务、移动 1-repo 新建会话、移动单主会话归档与安全归档能力
+                if (liveMeta) { // 聚合工作区（含 1-repo 与 MRA-002 空多仓）：适配规划态快捷入口及常规多仓能力
                   const multiTarget: MultiRepoWorkspaceTarget = { workspace: menuTarget.workspace, meta: liveMeta }; // 构造非空 meta 目标
+                  const isEmptyPlanning = liveMeta.repos.length === 0;
+                  const livePhase = resolveWorkspacePlanningPhase(liveMeta);
+                  const isMenuCurrentHost = Boolean(currentHostId && multiTarget.workspace.hostId === currentHostId);
                   return (
                     <View style={{ gap: 8 }}>
+                      {isEmptyPlanning ? (
+                        <>
+                          {onOpenPlanningPanel && isMenuCurrentHost ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => {
+                                closeActionMenu({ restoreFocus: false });
+                                handleOpenWorkspaceWithDismiss(multiTarget.workspace.ref);
+                                onOpenPlanningPanel(multiTarget.workspace.id, {
+                                  defer: true,
+                                  layout,
+                                  hostId: multiTarget.workspace.hostId,
+                                });
+                              }}
+                              style={({ pressed }) => [
+                                styles.menuRow,
+                                {
+                                  minHeight: 44,
+                                  borderColor: palette.accent,
+                                  backgroundColor: pressed ? palette.pressed : palette.hover,
+                                },
+                              ]}
+                            >
+                              <Icon name="Bot" size={15} color={palette.accent} />
+                              <View style={{ flex: 1 }}>
+                                <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
+                                  打开规划面板
+                                </Text>
+                                <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                                  查看只读规划进度、调整提案仓库并确认后台拉仓
+                                </Text>
+                              </View>
+                            </Pressable>
+                          ) : null}
+                          {isMenuCurrentHost ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={livePhase === "provisioning" || abandoningWorkspaceId === multiTarget.workspace.id}
+                              onPress={() => {
+                                const wsId = multiTarget.workspace.id;
+                                closeActionMenu({ restoreFocus: false });
+                                setAbandoningWorkspaceId(wsId);
+                                void abandonEmptyWorkspace({ workspaceId: wsId })
+                                  .then(() => {
+                                    if (!isSidebarMountedRef.current) return;
+                                    refreshMultiRepoWorkspaces();
+                                    toast.show("已放弃并归档空多仓工作区", { variant: "success" });
+                                  })
+                                  .catch((err) => {
+                                    if (!isSidebarMountedRef.current) return;
+                                    toast.error(err instanceof Error ? err.message : "放弃空多仓失败");
+                                  })
+                                  .finally(() => {
+                                    if (isSidebarMountedRef.current) setAbandoningWorkspaceId(null);
+                                  });
+                              }}
+                              style={({ pressed }) => [
+                                styles.menuRow,
+                                {
+                                  minHeight: 44,
+                                  borderColor: palette.danger,
+                                  backgroundColor: pressed ? palette.pressed : palette.hover,
+                                  opacity: livePhase === "provisioning" ? 0.45 : 1,
+                                },
+                              ]}
+                            >
+                              <Icon name="Trash2" size={15} color={palette.danger} />
+                              <View style={{ flex: 1 }}>
+                                <Text style={[styles.menuRowTitle, { color: palette.danger }]}>
+                                  放弃空多仓工作区
+                                </Text>
+                                <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                                  {livePhase === "provisioning"
+                                    ? "正在后台拉仓中，请先在规划面板取消建仓后再放弃"
+                                    : "归档当前未建仓的空多仓工作区并清理目录"}
+                                </Text>
+                              </View>
+                            </Pressable>
+                          ) : null}
+                        </>
+                      ) : null}
                       {/* Spec P1-3：移动/紧凑端 1-repo 单仓聚合菜单补齐「在工作区新建会话」入口，桌面端与 >=2 多仓保持原菜单不变 */}
                       {mobileOrCompact && liveMeta.repos.length === 1
                         ? renderQuickCreateMenuRow(menuTarget.workspace, liveMeta)

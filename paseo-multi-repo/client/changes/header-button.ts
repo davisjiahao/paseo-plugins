@@ -1,19 +1,21 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
 import { listMultiRepoWorkspacesRpc } from "../../shared/rpc";
+import { resolveWorkspacePlanningPhase } from "../../shared/schema";
 
 type HeaderButtonHost = Pick<PluginClientContext, "paseo" | "rpc" | "addHeaderButton" | "openPanel">;
 
 const BATCH_DEBOUNCE_MS = 180;
 
 /**
- * 观察客户端活跃工作区列表，仅为「多项目工作区」动态注册/移除头部 `Changes` 快捷按钮。
- * 点击按钮直接调用 `client.openPanel(panelId, { workspaceId, location: "workspace" })`。
+ * 观察客户端活跃工作区列表，仅为「多项目工作区」动态注册/移除头部 `Changes` 或规划态 `规划进度` 快捷按钮。
  */
 export function registerMultiRepoHeaderButtons(
   client: HeaderButtonHost,
   panelId: string,
+  planningPanelId?: string,
 ): () => void {
   const buttons = new Map<string, PluginButtonRegistration>();
+  const planningButtons = new Map<string, PluginButtonRegistration>();
   const knownIds = new Set([] as string[]);
   const pendingIds = new Set([] as string[]);
   const lifetime = new AbortController();
@@ -45,11 +47,40 @@ export function registerMultiRepoHeaderButtons(
     buttons.set(workspaceId, registration);
   };
 
+  const ensurePlanningButton = (workspaceId: string) => {
+    if (lifetime.signal.aborted || !planningPanelId || planningButtons.has(workspaceId)) return;
+    const registration = client.addHeaderButton({
+      id: "multi-repo-planning-shortcut",
+      workspaceId,
+      button: {
+        title: "打开 AI 规划与建仓进度面板",
+        icon: "Bot",
+        label: "规划进度",
+        behavior: {
+          kind: "action",
+          onPress: () => {
+            client.openPanel(planningPanelId, {
+              workspaceId,
+              location: "workspace",
+            });
+          },
+        },
+      },
+    });
+    planningButtons.set(workspaceId, registration);
+  };
+
   const dropButton = (workspaceId: string) => {
     const reg = buttons.get(workspaceId);
-    if (!reg) return;
-    reg.remove();
-    buttons.delete(workspaceId);
+    if (reg) {
+      reg.remove();
+      buttons.delete(workspaceId);
+    }
+    const planReg = planningButtons.get(workspaceId);
+    if (planReg) {
+      planReg.remove();
+      planningButtons.delete(workspaceId);
+    }
   };
 
   const forgetWorkspace = (workspaceId: string) => {
@@ -72,13 +103,29 @@ export function registerMultiRepoHeaderButtons(
     try {
       const result = await client.rpc(listMultiRepoWorkspacesRpc, { workspaceIds: batch });
       if (lifetime.signal.aborted) return;
-      const multiRepoSet = new Set(result.workspaces.map((item) => item.workspaceId));
+      const multiRepoById = new Map(result.workspaces.map((item) => [item.workspaceId, item.meta]));
       for (const id of batch) {
         if (!knownIds.has(id)) continue;
-        if (multiRepoSet.has(id)) {
-          ensureButton(id);
-        } else {
+        const meta = multiRepoById.get(id);
+        if (!meta) {
           dropButton(id);
+          continue;
+        }
+        const phase = resolveWorkspacePlanningPhase(meta);
+        if (phase !== "ready" && planningPanelId) {
+          const changesReg = buttons.get(id);
+          if (changesReg) {
+            changesReg.remove();
+            buttons.delete(id);
+          }
+          ensurePlanningButton(id);
+        } else {
+          const planReg = planningButtons.get(id);
+          if (planReg) {
+            planReg.remove();
+            planningButtons.delete(id);
+          }
+          ensureButton(id);
         }
       }
     } catch (err) {
@@ -150,7 +197,7 @@ export function registerMultiRepoHeaderButtons(
       clearTimeout(batchTimer);
       batchTimer = null;
     }
-    for (const workspaceId of [...buttons.keys()]) {
+    for (const workspaceId of new Set([...buttons.keys(), ...planningButtons.keys()])) {
       dropButton(workspaceId);
     }
     knownIds.clear();

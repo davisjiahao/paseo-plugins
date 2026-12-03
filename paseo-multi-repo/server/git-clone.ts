@@ -195,12 +195,13 @@ export async function probeRemoteBranches( // 只读探测远端仓库默认分�
   } // 结束前置 URL 校验
 
   const execRaw = opts.deps?.runGitRawFn ?? runGitRaw; // 取注入或默认底层执行器
-  const res = await execRaw( // 以只读单条 ls-remote 命令获取 HEAD symref 与全部 refs/heads/*
+  const res = await execRaw( // 以只读单条 ls-remote 命令获取 HEAD symref 与全部 refs/heads/*，显式禁用 file/ext 协议（CR P2）
     os.tmpdir(), // 固定使用系统临时目录避免任何业务目录依赖
-    ["ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"], // 严格带 -- 分隔符杜绝选项注入
+    ["-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", "ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"], // 严格禁用危险协议并带 -- 分隔符杜绝选项注入
     { // 传入超时、取消与环境（runGitRaw 自动注入 GIT_TERMINAL_PROMPT=0）
       timeoutMs: opts.timeoutMs ?? DEFAULT_LS_REMOTE_TIMEOUT_MS, // 默认 15s 超时
       signal: opts.signal, // 透传取消信号
+      disableUnsafeProtocols: true, // 启用底层执行器协议受限标记
       ...(opts.deps?.env ? { env: opts.deps.env } : {}), // 可选测试环境变量
     }, // 结束选项
   ); // 结束 ls-remote 执行
@@ -353,12 +354,13 @@ export async function cloneRepoToBaseDir( // 安全克隆远端仓至公共目�
   if (!reusedExisting) { // 未命中复用时在同级创建 .tmp-* 临时目录执行原子克隆
     const tempDir = path.join(baseDir, `.tmp-${repoName}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`); // 构造同目录临时路径确保 rename 原子性
     try { // 执行无交互 git clone，失败/超时/取消彻底清理 .tmp-*
-      const cloneRes = await execRaw( // 派生受控无 shell git clone
+      const cloneRes = await execRaw( // 派生受控无 shell git clone，显式禁用 file/ext 协议（CR P2）
         baseDir, // 以公共克隆根目录作为 cwd
-        ["clone", "--progress", "--", input.gitUrl, tempDir], // 严格带 -- 分隔符防选项注入
+        ["-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", "clone", "--progress", "--", input.gitUrl, tempDir], // 严格禁用危险协议并带 -- 分隔符防选项注入
         { // 注入 120s 默认超时、AbortSignal 与环境（runGitRaw 自动保证 GIT_TERMINAL_PROMPT=0）
           timeoutMs: input.timeoutMs ?? DEFAULT_CLONE_TIMEOUT_MS, // 默认 120s
           signal: input.signal, // 透传取消信号
+          disableUnsafeProtocols: true, // 启用底层执行器协议受限标记
           ...(deps.env ? { env: deps.env } : {}), // 可选测试环境
         }, // 结束执行选项
       ); // 结束 clone 执行

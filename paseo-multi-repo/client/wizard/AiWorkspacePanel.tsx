@@ -1,6 +1,7 @@
 // 改动原因：新增 MRA-001 T4 AI 工作区向导面板组件；业务背景：实现 6 态智能需求规划、预览编辑、实时水合预检、确定性落盘与分界点后 Lead 联动 UI；影响范围：CreateWorkspaceScreen.tsx 的「AI 智能生成」模式
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject } from "react"; // 改动原因：引入 MutableRefObject 支持父级提升防重导航 Ref（CR-P1-02）；业务背景：切换模式后防重复自动导航；影响范围：client/wizard/AiWorkspacePanel.tsx
 import { Pressable, StyleSheet, Switch, Text, View, type TextInput as NativeTextInput } from "react-native"; // 改动原因：引入 NativeTextInput Ref 类型（QA-P1-01）；业务背景：为需求输入框绑定 ref 实现直达 AI 模式自动聚焦；影响范围：client/wizard/AiWorkspacePanel.tsx
+import { useQueryClient } from "@tanstack/react-query"; // 改动原因：MRA-002 秒建空多仓后立即失效侧栏多仓元数据缓存；业务背景：确保侧栏实时出现新建空多仓与「规划中」徽标；影响范围：client/wizard/AiWorkspacePanel.tsx
 import {
   usePaseo, // 读取宿主统一 API（config.get 与 providers.snapshot）
   useProject, // 解析单条已注册项目快照供「添加已注册仓库」使用
@@ -16,7 +17,9 @@ import {
   aiPlanWatchSubscription, // CONTRACT-MRA001-01：AI 规划实时流订阅
   aiProvisionWatchSubscription, // CONTRACT-MRA001-03：AI 落盘实时流订阅
   aiResendLeadRpc, // CONTRACT-MRA001-05：分界点后幂等重发首条 Lead 需求消息 RPC
+  startAiSessionPlanningRpc, // MRA-002：秒建空多仓工作区并启动只读规划会话 RPC
 } from "../../shared/rpc"; // 从共享 RPC 契约模块导入
+import { MULTI_REPO_WORKSPACES_QUERY_KEY } from "../changes/diff-model"; // 引入侧栏多仓列表缓存键用于秒建后即时失效刷新
 import type {
   AiPlanEvent, // 规划流事件联合类型
   AiProvisionEvent, // 落盘流事件联合类型
@@ -38,6 +41,7 @@ import {
   canSubmitPlan, // 衍生选择器：是否允许提交规划
   createAiJobId, // 生成客户端唯一任务 ID
   getPostCommitLeadBanner, // 衍生选择器：分界点后 Lead 非阻断告警文案
+  shouldRoutePlanningToScreen, // MRA-002：区分桌面面板模式与移动/紧凑 Screen 模式
   validateRequirementText, // R-01 需求文本校验函数
   type AiWorkspaceAction, // 六态状态机动作联合类型
   type AiWorkspaceWizardState, // 六态状态机受控状态类型
@@ -338,6 +342,16 @@ export interface AiWorkspacePanelProps { // AI 向导主面板 Props（状态由
   readonly aiSettings?: AiWorkspaceSettings; // 主机级 AI 默认配置（用于展示默认 Profile 提示）
   readonly focusRequestSeq?: number; // 改动原因：新增单调聚焦请求序号（QA-P1-01）；业务背景：侧栏与 Command Center 首次打开或重入 AI 模式时可靠触发需求框自动聚焦；影响范围：AiWorkspacePanel.tsx、CreateWorkspaceScreen.tsx
   readonly navigatedWorkspaceIdRef?: MutableRefObject<string | null>; // 改动原因：接收父级提升的自动导航防重 Ref（CR-P1-02）；业务背景：完成态下切换模式再切回不重复触发自动导航；影响范围：AiWorkspacePanel.tsx、CreateWorkspaceScreen.tsx
+  readonly layout?: PluginScreenProps["layout"]; // 改动原因：透传宿主 layout 供 compact/移动端路由规划 Screen（CR P1-7）
+  readonly onOpenPlanningPanel?: (
+    workspaceId: string,
+    options?: {
+      readonly defer?: boolean;
+      readonly layout?: PluginScreenProps["layout"] | null;
+      readonly navigateViaPanel?: boolean;
+      readonly hostId?: string;
+    },
+  ) => void; // 改动原因：接收 MRA-002 打开工作区规划面板回调；业务背景：提交后秒建空多仓并直达独立规划面板；影响范围：AiWorkspacePanel.tsx、CreateWorkspaceScreen.tsx
 } // 结束主面板 Props
 
 interface WebFocusableElementLike { // 改动原因：定义无 DOM lib 依赖的最小 Web 元素聚焦接口（QA-P1-01）；业务背景：tsconfig 未启用 dom lib，通过结构化接口经 globalThis 安全执行 Web 聚焦；影响范围：AiWorkspacePanel.tsx
@@ -435,14 +449,18 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
   dispatch, // 状态机派发器
   theme, // 主题
   host, // 当前主机
+  layout, // 宿主布局（桌面端 vs compact/移动端）
   navigation, // 宿主导航
   projectRefs, // 已注册项目引用
   aiSettings, // 主机级 AI 默认设置
   focusRequestSeq = 0, // 改动原因：接收外部聚焦触发序号（QA-P1-01）；业务背景：重入 AI 模式时同步补焦；影响范围：AiWorkspacePanel.tsx
   navigatedWorkspaceIdRef: externalNavigatedWorkspaceIdRef, // 改动原因：接入父级防重导航 Ref（CR-P1-02）；业务背景：切模式切回时不重复触发自动导航；影响范围：AiWorkspacePanel.tsx
+  onOpenPlanningPanel, // 改动原因：解构 MRA-002 独立规划面板打开回调；业务背景：秒建工作区后同步切换工作区与右侧规划面板；影响范围：AiWorkspacePanel.tsx
 }: AiWorkspacePanelProps) { // 组件主体开始
   const paseo = usePaseo(); // 读取宿主 Paseo API 用于加载可用 Provider/Profile
+  const queryClient = useQueryClient(); // 用于秒建空多仓后立即失效侧栏列表缓存
   const toast = useToast(); // 轻提示句柄
+  const startSessionPlanningRpc = useRpc(startAiSessionPlanningRpc); // 绑定 MRA-002 秒建空多仓规划 RPC
   const hydratePlanRpc = useRpc(aiPlanHydrateRpc); // 绑定确定性水合 RPC
   const cancelJobRpc = useRpc(aiCancelJobRpc); // 绑定幂等取消任务 RPC
   const resendLeadRpc = useRpc(aiResendLeadRpc); // 绑定分界点后幂等重发 Lead RPC
@@ -450,6 +468,8 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
   const [availableProfiles, setAvailableProfiles] = useState<readonly AgentProfileLike[]>([]); // 当前主机可用预设 Profile 列表
   const [profilesLoaded, setProfilesLoaded] = useState(false); // Profile 加载完成标记
   const [addRepoPickerOpen, setAddRepoPickerOpen] = useState(false); // 预览页「添加已注册仓库」展开态
+  const [startingSessionPlan, setStartingSessionPlan] = useState(false); // MRA-002 秒建提交中状态
+  const startingSessionRef = useRef(false); // 同步防重入提交锁
 
   // 遵循 async-ui-stale-write-guard：记录挂载状态、需求输入框 Ref 与已自动跳转工作区 ID 防重复导航（CR-P1-02：活跃订阅快照与 watcher 已提升至 AiJobSubscriptionHost）
   const mountedRef = useRef(true); // 挂载守卫 Ref
@@ -577,16 +597,64 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
     navigation?.openWorkspace(target); // 严格使用与手动创建一致的 { workspaceId, serverId } 调用宿主导航
   }, [host.id, leadBannerText, navigatedWorkspaceIdRef, navigation, state.doneResult, state.phase]); // 依赖终态结果与导航句柄
 
-  // 发起规划任务（订阅快照由 reducer 原子写入 state.activePlanSnapshot，脱离本面板卸载生命周期，CR-P1-02）
-  const handleStartPlan = useCallback(() => { // 提交需求进入 Planning
+  // MRA-002：提交需求改为秒建空多仓工作区并立即跳转，不再卡在阻塞等待模态
+  const handleStartPlan = useCallback(async () => {
+    if (startingSessionRef.current) return;
     const check = validateRequirementText(state.requirementText); // 复核 R-01 边界
     if (!check.valid) { // 不合法给出轻提示
       toast.error(check.message ?? "请检查需求内容"); // 展示中文阻断原因
       return; // 阻断提交
     } // 结束校验
-    const jobId = createAiJobId("plan"); // 生成唯一规划任务 ID
-    dispatch({ type: "START_PLAN", jobId }); // 推进至 Planning 态并由顶层 AiJobSubscriptionHost 挂载订阅
-  }, [dispatch, state.requirementText, toast]); // 依赖输入状态与提示句柄
+    startingSessionRef.current = true;
+    setStartingSessionPlan(true);
+    try {
+      const result = await startSessionPlanningRpc({
+        requirementText: check.trimmedText,
+        ...(state.plannerProfileIdOverride
+          ? { plannerProfileIdOverride: state.plannerProfileIdOverride }
+          : {}),
+      });
+      if (!mountedRef.current) return;
+      void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+      const target = buildOpenWorkspaceTarget(result.workspaceId, host.id);
+      const useScreenMode = shouldRoutePlanningToScreen(layout);
+      if (target) {
+        navigatedWorkspaceIdRef.current = target.workspaceId;
+        // 改动原因：桌面端统一由 openPanel 完成单次工作区导航与开面板，避免 openWorkspace + openPanel 双发 POP_TO 触发 Expo Router history.go(-1) 回弹竞态（TC-MRA002-04）
+        if (useScreenMode || !onOpenPlanningPanel) {
+          navigation?.openWorkspace(target);
+        }
+      }
+      // 改动原因：openWorkspace/openPanel 后 CreateWorkspaceScreen 可能立即卸载，委托生命周期持久的 index.client.tsx 单跳调度与稳态看门狗（CR P1-4 + QA TC-MRA002-01/04 + CR P1-7）
+      onOpenPlanningPanel?.(result.workspaceId, {
+        defer: true,
+        layout,
+        navigateViaPanel: !useScreenMode,
+        hostId: host.id,
+      });
+      dispatch({ type: "SET_REQUIREMENT_TEXT", text: "" });
+      toast.show("已创建空多仓工作区并启动只读规划会话", { variant: "success" });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(msg || "创建空多仓规划工作区失败");
+    } finally {
+      startingSessionRef.current = false;
+      if (mountedRef.current) setStartingSessionPlan(false);
+    }
+  }, [
+    dispatch,
+    host.id,
+    layout,
+    navigatedWorkspaceIdRef,
+    navigation,
+    onOpenPlanningPanel,
+    queryClient,
+    startSessionPlanningRpc,
+    state.plannerProfileIdOverride,
+    state.requirementText,
+    toast,
+  ]);
 
   // 取消活跃规划任务
   const handleCancelPlan = useCallback(async () => { // 点击取消规划
@@ -659,7 +727,7 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
   ); // 结束打开回调
 
   const reqValidation = useMemo(() => validateRequirementText(state.requirementText), [state.requirementText]); // 实时计算需求文本长度与合法性
-  const submitPlanEnabled = canSubmitPlan(state); // 是否可提交规划
+  const submitPlanEnabled = canSubmitPlan(state) && !startingSessionPlan; // 是否可提交规划（含秒建提交中防重）
   const confirmCreateEnabled = canConfirmProvision(state); // 是否可确认创建
   const resendLeadEnabled = canResendLead(state); // 是否可重发 Lead
   const selectedRepoCount = state.plan ? state.plan.repos.filter((r) => r.selected).length : 0; // 已选仓库计数
@@ -916,14 +984,16 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
           <Pressable
             testID="ai-plan-submit-btn" // 供 T5 E2E 定位的稳定标识
             disabled={!submitPlanEnabled} // 空输入、超限或活跃任务期间禁用
-            onPress={handleStartPlan} // 启动规划流
+            onPress={() => {
+              void handleStartPlan();
+            }} // MRA-002：秒建空多仓并跳转工作区规划面板
             accessibilityRole="button" // 按钮角色
             accessibilityState={{ disabled: !submitPlanEnabled }} // RN 禁用态
             aria-disabled={!submitPlanEnabled} // RN Web DOM 禁用态
             accessibilityLabel={state.autoCreate ? "规划并自动创建工作区" : "开始智能规划"} // 稳定无障碍名
             style={[
               styles.primaryBtn, // 主按钮样式
-              { backgroundColor: submitPlanEnabled ? theme.colors.accent : theme.colors.surface2 }, // 激活/禁用底色
+              { minHeight: 44, backgroundColor: submitPlanEnabled ? theme.colors.accent : theme.colors.surface2 }, // 激活/禁用底色（保障 44px 触控热区）
             ]}
           >
             <Icon
@@ -937,7 +1007,11 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
                 { color: submitPlanEnabled ? theme.colors.accentForeground : theme.colors.foregroundMuted }, // 文字色
               ]}
             >
-              {state.autoCreate ? "规划并自动创建工作区" : "开始智能规划"}
+              {startingSessionPlan
+                ? "正在创建规划工作区..."
+                : state.autoCreate
+                  ? "规划并自动创建工作区"
+                  : "开始智能规划"}
             </Text>
           </Pressable>
         </View>

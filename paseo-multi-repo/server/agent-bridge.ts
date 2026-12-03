@@ -26,6 +26,13 @@ import {
   SafeAliasSchema, // 改动原因：T2/T3 别名入参复用共享安全别名 Schema；业务背景：CONTRACT-MRS001-T2/T3；影响范围：server/agent-bridge.ts
   SafeBranchNameSchema, // 改动原因：T2 分支入参复用共享安全分支 Schema；业务背景：CONTRACT-MRS001-T2；影响范围：server/agent-bridge.ts
 } from "../shared/schema";
+import {
+  type AiSessionPlanningDeps,
+  type AiSessionPlanningPaseoApi,
+  type AiSessionPlanningRegistry,
+  defaultAiSessionPlanningRegistry,
+  submitPlanningProposal,
+} from "./ai-session-planning";
 import { isPathInside, mapWithConcurrency, runGit } from "./git-exec"; // 改动原因：复用 mapWithConcurrency（并发 <=4）与 runGit 探测默认分支/common-dir；业务背景：CONTRACT-MRS001-T1/T2；影响范围：server/agent-bridge.ts
 import { getRepoChanges, getWorkspaceSummary } from "./git-engine";
 import { MultiRepoIndex, defaultMultiRepoIndex } from "./multi-repo-index";
@@ -48,6 +55,7 @@ const MULTI_REPO_TOOL_NAMES = new Set([
   "multi_repo_list_projects", // 改动原因：将 T1 纳入受管多仓工具名集合确保 Worker 剥离历史预载工具（DEC-MRS001-02）；业务背景：TC-MRS001-09；影响范围：MULTI_REPO_TOOL_NAMES
   "multi_repo_attach_service", // 改动原因：将 T2 纳入受管多仓工具名集合确保 Worker 剥离历史预载工具（DEC-MRS001-02）；业务背景：TC-MRS001-09；影响范围：MULTI_REPO_TOOL_NAMES
   "multi_repo_detach_service", // 改动原因：将 T3 纳入受管多仓工具名集合确保 Worker 剥离历史预载工具（DEC-MRS001-02）；业务背景：TC-MRS001-09；影响范围：MULTI_REPO_TOOL_NAMES
+  "multi_repo_submit_plan", // 改动原因：纳入 MRA-002 只读规划提案提交工具，确保普通 Lead/Worker 不误继承；影响范围：MULTI_REPO_TOOL_NAMES
 ]);
 
 const PROJECT_PROBE_CONCURRENCY = 4; // 改动原因：冻结 T1 项目默认分支探测最大并发上限为 4（CONTRACT-MRS001-T1）；业务背景：TC-MRS001-10 防多项目并发打满子进程；影响范围：multi_repo_list_projects
@@ -60,7 +68,32 @@ const RESERVED_AGENT_ALIASES = new Set([".multi-repo.json", "agents.md", "claude
 export interface AgentBridgeOptions { // 导出桥接可选项供服务端入口与测试注入
   notifications?: PluginNotifications; // 宿主通知发送接口（缺省时降级仅返回 notice）
   readLatestSettings?: () => Promise<MultiRepoSettings>; // 读取最新 Host 配置（缺省回退 DEFAULT_MULTI_REPO_SETTINGS）
+  planningRegistry?: AiSessionPlanningRegistry; // MRA-002 会话规划内存注册表
+  planningDeps?: AiSessionPlanningDeps; // MRA-002 会话规划可选测试 DI 依赖
 } // 结束 AgentBridgeOptions 定义
+
+/**
+ * 判别当前 Agent 是否为 MRA-002 空多仓只读规划会话（`planning-readonly`）。
+ * 用于在写工具 `execute` 入口硬拦截禁止越权修改代码、建终端或增删服务。
+ */
+function isPlanningReadonlyAgent(agent: PluginHookAgent, meta?: MultiRepoMeta | null): boolean {
+  const metaRole = getStringField(agent.metadata, "multiRepoRole");
+  if (metaRole === "planning-readonly") return true;
+  const labels =
+    "labels" in agent && (agent as { labels?: unknown }).labels && typeof (agent as { labels?: unknown }).labels === "object"
+      ? ((agent as { labels?: Readonly<Record<string, unknown>> }).labels ?? undefined)
+      : undefined;
+  const labelRole =
+    getStringField(labels, "multiRepo.role") ?? getStringField(labels, "paseo.multi-repo.role");
+  if (labelRole === "planning-readonly") return true;
+  if (meta?.planningSession?.agentId && meta.planningSession.agentId === agent.id && meta.planningSession.status !== "archived") {
+    return true;
+  }
+  return false;
+}
+
+const PLANNING_READONLY_FORBIDDEN_MSG =
+  "[PLANNING_READONLY_FORBIDDEN] 当前处于只读需求规划会话阶段，禁止执行写入、开终端或动态增删服务操作；请调用 multi_repo_submit_plan 提交规划提案。";
 
 const OPEN_BEFORE_META_TIMEOUT_MS = 150;
 
@@ -769,6 +802,7 @@ function createMultiRepoTools(
   listProjectsTool: AgentToolDefinition; // 改动原因：新增 T1 项目发现工具导出；业务背景：CONTRACT-MRS001-T1；影响范围：createMultiRepoTools 返回结构
   attachServiceTool: AgentToolDefinition; // 改动原因：新增 T2 挂载服务工具导出；业务背景：CONTRACT-MRS001-T2；影响范围：createMultiRepoTools 返回结构
   detachServiceTool: AgentToolDefinition; // 改动原因：新增 T3 安全移除服务工具导出；业务背景：CONTRACT-MRS001-T3；影响范围：createMultiRepoTools 返回结构
+  submitPlanTool: AgentToolDefinition; // 改动原因：新增 MRA-002 只读规划提案提交工具导出；影响范围：createMultiRepoTools 返回结构
 } {
   const listTool = defineAgentTool({
     name: "multi_repo_list",
@@ -856,6 +890,13 @@ function createMultiRepoTools(
       if (!meta) {
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` };
       }
+      if (isPlanningReadonlyAgent(agent, meta)) {
+        return {
+          isError: true,
+          text: PLANNING_READONLY_FORBIDDEN_MSG,
+          structuredContent: { ok: false, code: "PLANNING_READONLY_FORBIDDEN", message: PLANNING_READONLY_FORBIDDEN_MSG },
+        };
+      }
       const target = meta.repos.find((r) => r.alias === input.repoAlias);
       if (!target) {
         return {
@@ -940,6 +981,13 @@ function createMultiRepoTools(
       if (!meta) {
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` };
       }
+      if (isPlanningReadonlyAgent(agent, meta)) {
+        return {
+          isError: true,
+          text: PLANNING_READONLY_FORBIDDEN_MSG,
+          structuredContent: { ok: false, code: "PLANNING_READONLY_FORBIDDEN", message: PLANNING_READONLY_FORBIDDEN_MSG },
+        };
+      }
       const target = meta.repos.find((r) => r.alias === input.repoAlias);
       if (!target) {
         return {
@@ -981,10 +1029,12 @@ function createMultiRepoTools(
       if (!meta) { // 非多仓工作区直接拒收
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
       } // 结束非多仓校验
-      const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权直调
-      if (roleError) { // 非 Lead 直接拒绝
-        return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
-      } // 结束角色校验
+      if (!isPlanningReadonlyAgent(agent, meta)) { // 允许 planning-readonly 会话调用只读项目发现工具
+        const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权直调
+        if (roleError) { // 非 Lead 直接拒绝
+          return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
+        } // 结束角色校验
+      } // 结束 planning-readonly 放行判断
 
       const includeBranches = Boolean((rawInput as { includeBranches?: boolean } | undefined)?.includeBranches); // 解析是否需要返回完整分支列表
       const api = paseo as unknown as ProvisionerPaseoApi; // 转为服务端接口视图
@@ -1065,6 +1115,13 @@ function createMultiRepoTools(
       if (!meta) { // 非多仓工作区直接拒收
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
       } // 结束非多仓校验
+      if (isPlanningReadonlyAgent(agent, meta)) {
+        return {
+          isError: true,
+          text: PLANNING_READONLY_FORBIDDEN_MSG,
+          structuredContent: { ok: false, code: "PLANNING_READONLY_FORBIDDEN", message: PLANNING_READONLY_FORBIDDEN_MSG },
+        };
+      }
       const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权调用
       if (roleError) { // 非 Lead 直接拒绝
         return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
@@ -1181,6 +1238,13 @@ function createMultiRepoTools(
       if (!meta) { // 非多仓工作区直接拒收
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
       } // 结束非多仓校验
+      if (isPlanningReadonlyAgent(agent, meta)) {
+        return {
+          isError: true,
+          text: PLANNING_READONLY_FORBIDDEN_MSG,
+          structuredContent: { ok: false, code: "PLANNING_READONLY_FORBIDDEN", message: PLANNING_READONLY_FORBIDDEN_MSG },
+        };
+      }
       const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权直调
       if (roleError) { // 非 Lead 直接拒绝
         return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
@@ -1257,6 +1321,80 @@ function createMultiRepoTools(
     }, // 结束 execute
   }); // 结束 detachServiceTool 定义
 
+  // MRA-002：只读规划会话提交仓库提案并水合落盘至 pendingPlan
+  const submitPlanTool = defineAgentTool({
+    name: "multi_repo_submit_plan",
+    title: "Submit Multi-Repo Planning Proposal",
+    description: "在空多仓只读规划会话中提交或更新建议仓库提案（将自动水合分支与来源并推送到右侧规划面板）。",
+    input: z.object({
+      summary: z.string().max(4000).optional().describe("规划方案摘要说明"),
+      warnings: z.array(z.string()).optional().describe("可选非阻断提示列表"),
+      repos: z
+        .array(
+          z.object({
+            key: z.string().optional(),
+            selected: z.boolean().optional(),
+            serviceName: z.string().optional(),
+            alias: z.string().min(1).describe("建议子仓目录别名"),
+            sourceKind: z.enum(["registered", "local_unregistered", "remote_clone", "unresolved"]).optional(),
+            projectId: z.string().nullable().optional(),
+            repoRoot: z.string().nullable().optional(),
+            gitUrl: z.string().nullable().optional(),
+            branchMode: z.enum(["branch-off", "checkout-branch"]).optional(),
+            baseBranch: z.string().nullable().optional(),
+            branch: z.string().optional().describe("建议工作特性分支名"),
+            reason: z.string().optional().describe("选仓理由"),
+          }),
+        )
+        .max(50)
+        .describe("建议接入的多仓列表"),
+    }),
+    async execute(rawInput, { agent, paseo }: AgentToolContext) {
+      const workspaceId = requireMultiRepoWorkspace(agent);
+      const settings = options.readLatestSettings ? await options.readLatestSettings() : DEFAULT_MULTI_REPO_SETTINGS;
+      try {
+        const res = await submitPlanningProposal(
+          paseo as unknown as AiSessionPlanningPaseoApi,
+          settings,
+          workspaceId,
+          rawInput,
+          {
+            ...options.planningDeps,
+            registry: options.planningRegistry ?? options.planningDeps?.registry ?? defaultAiSessionPlanningRegistry,
+            index,
+          },
+        );
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              workspaceId: res.workspaceId,
+              planningPhase: res.planningPhase,
+              planVersion: res.pendingPlan.planVersion,
+              externalLinkBlocked: res.pendingPlan.externalLinkBlocked ?? false,
+              repoCount: res.pendingPlan.repos.length,
+            },
+            null,
+            2,
+          ),
+          structuredContent: {
+            ok: true,
+            workspaceId: res.workspaceId,
+            planningPhase: res.planningPhase,
+            pendingPlan: res.pendingPlan,
+          },
+        };
+      } catch (err) {
+        const message = sanitizeSecrets(err instanceof Error ? err.message : String(err));
+        return {
+          isError: true,
+          text: message,
+          structuredContent: { ok: false, code: extractErrorCode(message), message },
+        };
+      }
+    },
+  });
+
   return {
     listTool,
     gitStatusTool,
@@ -1265,6 +1403,7 @@ function createMultiRepoTools(
     listProjectsTool, // 改动原因：导出 T1 工具供 Lead 注入；业务背景：DEC-MRS001-02；影响范围：createMultiRepoTools
     attachServiceTool, // 改动原因：导出 T2 工具供 Lead 注入；业务背景：DEC-MRS001-02；影响范围：createMultiRepoTools
     detachServiceTool, // 改动原因：导出 T3 工具供 Lead 注入；业务背景：DEC-MRS001-02；影响范围：createMultiRepoTools
+    submitPlanTool, // 改动原因：导出 MRA-002 提案提交工具供 planning-readonly 注入；影响范围：createMultiRepoTools
   };
 }
 
@@ -1749,6 +1888,21 @@ function isAiPlannerRequest(request: PluginSessionOpenRequest): boolean { // 改
   ); // 结束识别判定
 } // 结束 isAiPlannerRequest
 
+function isPlanningReadonlyRequest(request: PluginSessionOpenRequest): boolean { // 识别 MRA-002 空多仓只读规划会话
+  return (
+    request.labels?.["multiRepo.role"] === "planning-readonly" ||
+    request.labels?.["paseo.multi-repo.role"] === "planning-readonly" ||
+    getStringField(request.metadata, "multiRepoRole") === "planning-readonly"
+  );
+}
+
+function buildPlanningReadonlyInstruction(): string {
+  return [
+    "[Multi-Repo Planning Readonly] 当前会话锁定为空多仓工作区只读需求规划模式。",
+    "严禁执行写文件、新建终端、派发子仓 Worker 或直接增删服务操作；请专注于分析需求与可用仓库，并调用 `multi_repo_submit_plan` 提交结构化仓库提案。",
+  ].join("\n");
+}
+
 function buildAiPlannerReadonlyInstruction(): string { // 改动原因：构造 ai-planner 强制只读护栏提示词；业务背景：配合空 cwd、权限全 deny 与工具/MCP 剥离构成纵深防御；影响范围：createAgentOpenBeforeHandler
   return [ // 多行只读安全约束
     "[Multi-Repo AI Planner] 当前会话已锁定为后台只读规划模式（Fail-Closed）。",
@@ -1823,11 +1977,35 @@ export function createAgentOpenBeforeHandler(
     resolvedTools.detachServiceTool, // 改动原因：向全部容器 Lead（含 1-repo）统一注入 T3 安全卸载工具；业务背景：DEC-MRS001-02；影响范围：leadTools
   ];
   const workerTools: AgentToolDefinition[] = [resolvedTools.listTool]; // Service Worker 严格仅保留只读 multi_repo_list
+  const planningReadonlyTools: AgentToolDefinition[] = [
+    resolvedTools.submitPlanTool,
+    resolvedTools.listTool,
+    resolvedTools.listProjectsTool,
+  ];
 
   return async (
     request: PluginSessionOpenRequest,
     paseo: Pick<PaseoApi, "workspaces">,
   ): Promise<PluginSessionOpenRequest | undefined> => {
+    // MRA-002：优先拦截空多仓只读规划会话（planning-readonly），剥离所有写工具并注入 multi_repo_submit_plan 与只读查询工具
+    if (isPlanningReadonlyRequest(request)) {
+      const preservedNonMultiRepoTools = request.tools.filter(
+        (tool) => !MULTI_REPO_TOOL_NAMES.has(tool.name) && !tool.name.startsWith("multi_repo_"),
+      );
+      return {
+        ...request,
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          buildPlanningReadonlyInstruction(),
+        ],
+        env: {
+          ...stripTargetCwdEnv(request.env),
+          PASEO_MULTI_REPO_ROLE: "planning-readonly",
+        },
+        tools: [...preservedNonMultiRepoTools, ...planningReadonlyTools],
+      };
+    }
+
     // 改动原因：最高优先级拦截 MRA-001 ai-planner 会话，早于任何多仓 Lead/Worker 判别（DEC-MRA001-02 / P1-01）；业务背景：剥离全部 multi_repo_* 插件工具，并对外部 MCP Server 强制执行白名单 + (强制权限拦截 ∨ 纯只读核验) Fail-Closed 过滤；影响范围：createAgentOpenBeforeHandler
     if (isAiPlannerRequest(request)) { // 命中后台只读 PlannerAgent 角色
       const preservedNonMultiRepoTools = request.tools.filter( // 剥离全部 multi_repo_* 插件工具（含既有与未来前缀工具）

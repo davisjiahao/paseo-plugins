@@ -94,7 +94,7 @@ export const MULTI_REPO_META_FILENAME = ".multi-repo.json";
 export const MULTI_REPO_AGENTS_FILENAME = "AGENTS.md"; // 改动原因：导出根目录受管引导文件名常量；业务背景：方案 C 在聚合根目录仅生成 AGENTS.md（不生成 CLAUDE.md）提示多仓规则；影响范围：provisioner.ts 根文件生成、保留别名校验与归档清理
 
 // 改动原因：定义聚合根目录保留文件名小写集合；业务背景：在大小写不敏感文件系统（如 macOS APFS）下防止子仓别名撞名覆盖 .multi-repo.json 或 AGENTS.md（不占 claude.md）；影响范围：createMultiRepoWorkspace 与 attachRepo 别名校验
-const RESERVED_ROOT_FILENAMES = new Set<string>([
+export const RESERVED_ROOT_FILENAMES = new Set<string>([
   MULTI_REPO_META_FILENAME.toLowerCase(), // 保留元数据镜像文件名（小写归一化）
   MULTI_REPO_AGENTS_FILENAME.toLowerCase(), // 保留受管引导文件名 agents.md（小写归一化，不占 claude.md）
 ]);
@@ -614,7 +614,7 @@ async function canonicalizePath(targetPath: string): Promise<string> {
 /**
  * 校验目标目录是否为合法 Git 仓库，并返回规范化后的真实仓库根目录。
  */
-async function assertValidGitRepo(repoRootInput: string): Promise<string> {
+export async function assertValidGitRepo(repoRootInput: string): Promise<string> {
   const repoRoot = path.resolve(expandHomeDir(repoRootInput));
   try {
     const stat = await fs.stat(repoRoot);
@@ -1042,7 +1042,7 @@ export async function writeMetaMirrorFile(rootDir: string, meta: MultiRepoMeta):
  * 业务背景：方案 C 在创建多仓工作区时提供角色中立的根目录引导文档，MRA-001 在携带需求上下文时升级为带 SHA-256 注释头的 v2。
  * 影响范围：createMultiRepoWorkspace。
  */
-async function writeManagedAgentsFile(rootDir: string, requirementContext?: RequirementContext): Promise<string> { // 写入受管 AGENTS.md 文件并返回绝对路径
+export async function writeManagedAgentsFile(rootDir: string, requirementContext?: RequirementContext): Promise<string> { // 写入受管 AGENTS.md 文件并返回绝对路径
   return writeRootFileAtomic(rootDir, MULTI_REPO_AGENTS_FILENAME, buildManagedAgentsMd(requirementContext)); // 复用原子写辅助函数落盘受管模板
 } // 结束 writeManagedAgentsFile
 
@@ -1697,7 +1697,7 @@ export async function removeUnchangedWorktree(attempt: WorktreeAttempt): Promise
  * - 仅当 `rootDir` 为本次事务独占认领且内容清空后，通过 `fs.rmdir(rootDir)` 移除空目录（绝不误删并发工作区）；
  * - 全程追踪 cleanupErrors 并返回 `{ clean, errors }`，绝不静默吞错掩盖遗留孤儿资源。
  */
-async function rollbackWorktrees(
+export async function rollbackWorktrees(
   attempts: ReadonlyArray<WorktreeAttempt>,
   rootDir: string,
   claimedRootDir: boolean,
@@ -3513,7 +3513,7 @@ export async function cleanupArchivedMultiRepo(
  * 业务背景：统一供 `detachRepo`、`setBaseBranch`、`setFileReviewed`、`pruneRepoReviewedHashes` 复用，确保镜像写入失败时补偿回滚远端 metadata，双失败抛出明确中文告警。
  * 影响范围：server/provisioner.ts。
  */
-async function persistWorkspaceMetaWithRollback( // 双写远端 metadata 与磁盘镜像，失败时执行补偿回滚
+export async function persistWorkspaceMetaWithRollback( // 双写远端 metadata 与磁盘镜像，失败时执行补偿回滚
   handle: ProvisionerWorkspaceHandle, // Paseo 工作区句柄
   prevMeta: MultiRepoMeta, // 写入前的旧权威元数据（用于失败补偿）
   nextMeta: MultiRepoMeta, // 待落盘的新权威元数据
