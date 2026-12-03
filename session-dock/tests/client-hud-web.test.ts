@@ -137,6 +137,8 @@ function createTestEl(tagName: string): TestEl {
               child.getAttribute("data-testid") === "agent-controls-toolbar") ||
             (selector.includes("composer-track-scroll") &&
               child.getAttribute("data-testid") === "composer-track-scroll") ||
+            (selector.includes("parent-agent-callout") &&
+              child.getAttribute("data-testid") === "parent-agent-callout") ||
             (selector.includes("textarea") && child.tagName === "textarea") ||
             (dockValueMatch
               ? child.getAttribute("data-paseo-subagent-dock") === dockValueMatch[1]
@@ -2167,6 +2169,96 @@ test("Paseo 0.19.0 回归：插槽等待超时后静默暂停并去重告警、�
     const mountedDock = surface.querySelector('[data-paseo-subagent-dock="parent-019-warn"]');
     assert.ok(mountedDock);
     assert.equal(mountedDock.nextElementSibling, composerPane);
+
+    unmountSubagentDock("web");
+  } finally {
+    console.warn = origWarn;
+    g.document = origDoc;
+    g.window = origWin;
+    g.MutationObserver = origMO;
+  }
+});
+
+test("Paseo 0.19.0 回归：含 ParentAgentCallout 的无 Composer sheet 视图静默跳过，不启观察器也不告警", () => {
+  const g = globalThis as Record<string, unknown>;
+  const origDoc = g.document;
+  const origWin = g.window;
+  const origMO = g.MutationObserver;
+  const origWarn = console.warn;
+  try {
+    const docRoot = createTestEl("html");
+    const head = createTestEl("head");
+    const body = createTestEl("body");
+
+    const sheetPane = createTestEl("div");
+    const contentContainer = createTestEl("div");
+    const content = createTestEl("div");
+    const trackScroll = createTestEl("div");
+    trackScroll.setAttribute("data-testid", "composer-track-scroll");
+    const sheetAnchor = createTestEl("div");
+    trackScroll.appendChild(sheetAnchor);
+    content.appendChild(trackScroll);
+    contentContainer.appendChild(content);
+
+    const calloutWrapper = createTestEl("div");
+    const callout = createTestEl("div");
+    callout.setAttribute("data-testid", "parent-agent-callout");
+    calloutWrapper.appendChild(callout);
+
+    sheetPane.appendChild(contentContainer);
+    sheetPane.appendChild(calloutWrapper);
+    body.appendChild(sheetPane);
+    docRoot.appendChild(head);
+    docRoot.appendChild(body);
+
+    const warnings: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+
+    let observerCreated = 0;
+    class FakeMutationObserver {
+      constructor() {
+        observerCreated += 1;
+      }
+      observe() {}
+      disconnect() {}
+    }
+
+    g.MutationObserver = FakeMutationObserver;
+    g.document = {
+      head,
+      body,
+      documentElement: docRoot,
+      createElement: (tag: string) => createTestEl(tag),
+      getElementById: (id: string) => docRoot.querySelector(`#${id}`),
+      querySelector: (sel: string) => docRoot.querySelector(sel),
+      querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
+    };
+    g.window = {
+      history: { pushState: () => {} },
+      dispatchEvent: () => true,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+      getComputedStyle: (el: TestEl) => ({ display: el.style.display || "flex" }),
+    };
+
+    syncSubagentDock({
+      platform: "web",
+      anchorEl: sheetAnchor,
+      parentAgentId: "parent-019-sheet-callout",
+      visible: true,
+      subagents: [makeSubagent("c1")],
+      archivingIds: new Set<string>(),
+      theme: TEST_THEME,
+      onToggleCollapse: () => {},
+      onSelectSubagent: () => {},
+      onArchiveSubagent: async () => {},
+    });
+
+    assert.equal(observerCreated, 0);
+    assert.equal(warnings.length, 0);
+    assert.equal(isSubagentDockMounted("parent-019-sheet-callout"), false);
 
     unmountSubagentDock("web");
   } finally {

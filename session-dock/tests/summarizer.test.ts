@@ -230,7 +230,8 @@ test("TC-SD001-06: 模型解析、精确 pi/grok spawn argv、Grok 隔离清理�
     for (const flag of [
       "-p",
       "--thinking",
-      "low",
+      "off",
+      "--offline",
       "--no-session",
       "--no-tools",
       "--no-extensions",
@@ -2181,6 +2182,76 @@ test("摘要字段超长回归：超限文本与 review_findings 先脱敏再安
     assert.equal(badRes, null);
     assert.equal(warnings.length, 1);
     assert.ok(warnings[0]!.includes("摘要执行异常"));
+  } finally {
+    summarizer.dispose();
+  }
+});
+
+test("摘要超时加速与观测回归：优先选用 pcc/GLM-5-Turbo、固定 --thinking off --offline 且失败日志含 runner/model/elapsed", async () => {
+  assert.equal(
+    pickPreferredPiSummaryModel(["auto/jev", "pcc/group/normal", "pcc/group/simple", "pcc/GLM-5.3-Flash", "pcc/GLM-5-Turbo"]),
+    "pcc/GLM-5-Turbo",
+  );
+  assert.equal(
+    pickPreferredPiSummaryModel(["auto/jev", "pcc/GLM-5.3-Flash", "pcc/group/normal"]),
+    "pcc/GLM-5.3-Flash",
+  );
+
+  let nowMs = 1_796_000_000_000;
+  const warnings: string[] = [];
+  const capturedArgs: string[][] = [];
+  const settings = sessionDockSettingsSchema.parse({
+    summaryEnabled: true,
+    summaryRunner: "pi",
+    summaryModel: "",
+  });
+
+  const { paseo } = createSummaryMockPaseo([
+    {
+      turnId: "turn-1",
+      timestamp: "2026-12-03T13:00:01.000Z",
+      item: { type: "assistant_message", text: "验证超时日志可观测性与快模型选择" },
+    },
+  ]);
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => settings,
+    now: () => nowMs,
+    timeoutMs: 200,
+    killGraceMs: 20,
+    logger: {
+      info: () => {},
+      warn: (msg: unknown) => warnings.push(String(msg)),
+      error: () => {},
+    },
+    probePiModels: async () => ["auto/jev", "pcc/group/simple", "pcc/GLM-5-Turbo"],
+    spawnRunner: (_cmd, args) => {
+      capturedArgs.push([...args]);
+      const handle = createMockChildProcess();
+      const thinkingIdx = args.indexOf("--thinking");
+      assert.equal(thinkingIdx >= 0 ? args[thinkingIdx + 1] : null, "off");
+      assert.ok(args.includes("--offline"));
+      // 模拟超时后子进程在收到 SIGTERM 时推进时钟并退出
+      handle.child.kill = () => {
+        nowMs += 200;
+        queueMicrotask(() => handle.emitClose(null));
+        return true;
+      };
+      return handle.child;
+    },
+  });
+
+  try {
+    const res = await summarizer.runOnce(paseo, "main-sum-timeout-obs");
+    assert.equal(res, null);
+    assert.equal(capturedArgs.length, 1);
+    const modelIdx = capturedArgs[0]!.indexOf("--model");
+    assert.equal(modelIdx >= 0 ? capturedArgs[0]![modelIdx + 1] : null, "pcc/GLM-5-Turbo");
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0]!.includes("runner=pi"));
+    assert.ok(warnings[0]!.includes("model=pcc/GLM-5-Turbo"));
+    assert.ok(warnings[0]!.includes("elapsed=200ms"));
+    assert.ok(warnings[0]!.includes("超时(200ms)"));
   } finally {
     summarizer.dispose();
   }

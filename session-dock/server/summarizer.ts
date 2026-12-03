@@ -43,10 +43,10 @@ export const PI_MODEL_PROBE_CACHE_TTL_MS = 300_000;
 const PI_MODEL_PROBE_TIMEOUT_MS = 5_000;
 const PI_DEFAULT_MODEL_DTO_LABEL = "pi-default";
 const PI_PREFERRED_LIGHTWEIGHT_MODELS = [
+  "pcc/GLM-5-Turbo",
   "pcc/group/simple",
-  "pcc/group/normal",
   "pcc/GLM-5.3-Flash",
-  "auto/jev",
+  "pcc/group/normal",
 ] as const;
 
 // 原因：解析 pi --list-models 标准表格输出为 provider/model 标识列表，跳过表头与分隔行；业务背景：迁移至 pcc 后动态探测可用轻量模型；影响范围：SessionSummarizer。
@@ -65,7 +65,7 @@ export function parsePiListModelsOutput(stdout: string): string[] {
   return models;
 }
 
-// 原因：从 pi 可用模型列表中按轻量优先策略挑选最适合摘要的模型，未命中具体候选时返回 null 交由 pi 全局默认配置处理；业务背景：消除硬编码 magpie/group/normal；影响范围：SessionSummarizer。
+// 原因：从 pi 可用模型列表中按实测低延迟轻量模型优先策略挑选摘要模型（实测 GLM-5-Turbo ~2-5s 远快于 group/simple 17-22s 及易超时候选，且排除 --no-extensions 下不可用的 auto/jev），未命中具体候选时返回 null 交由 pi 全局默认配置处理；业务背景：根治 45000ms 超时；影响范围：SessionSummarizer。
 export function pickPreferredPiSummaryModel(availableModels: readonly string[]): string | null {
   if (availableModels.length === 0) return null;
   const availableSet = new Set(availableModels);
@@ -74,8 +74,34 @@ export function pickPreferredPiSummaryModel(availableModels: readonly string[]):
       return candidate;
     }
   }
-  const fuzzy = availableModels.find((m) => /(?:^|\/)(?:group\/simple|.*flash.*|group\/normal)$/i.test(m));
-  return fuzzy ?? null;
+  const fastFuzzy = availableModels.find((m) =>
+    /(?:^|\/)(?:.*turbo.*|.*mini.*|.*lite.*|.*haiku.*|group\/simple)$/i.test(m),
+  );
+  if (fastFuzzy) return fastFuzzy;
+  const secondaryFuzzy = availableModels.find((m) => /(?:^|\/)(?:.*flash.*|group\/normal)$/i.test(m));
+  return secondaryFuzzy ?? null;
+}
+
+// 原因：统一构建 pi 非交互摘要 CLI 参数，关闭思考（--thinking off）并启用离线模式（--offline）避免首包思考与启动联网拖垮耗时；业务背景：消除 45000ms 超时并消除重试参数重复；影响范围：executeRunner。
+function buildPiSummaryArgs(model: string | null, sanitizedPrompt: string): string[] {
+  return [
+    "-p",
+    ...(model ? ["--model", model] : []),
+    "--thinking",
+    "off",
+    "--offline",
+    "--no-session",
+    "--no-tools",
+    "--no-extensions",
+    "--no-mcp",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-context-files",
+    "--system-prompt",
+    SUMMARY_SYSTEM_PROMPT,
+    sanitizedPrompt,
+  ];
 }
 
 function isModelNotFoundError(stderrText: string): boolean {
@@ -1192,24 +1218,7 @@ export class SessionSummarizer {
         }
         effectiveModel = resolvedPiModel ?? PI_DEFAULT_MODEL_DTO_LABEL;
         command = this.piCommand;
-        args = [
-          "-p",
-          // 原因：仅当显式配置或动态探测到具体可用模型时才传递 --model；否则省略 --model 由 pi 使用用户全局默认模型；业务背景：避免硬编码模型下线后整体失效；影响范围：pi subprocess args。
-          ...(resolvedPiModel ? ["--model", resolvedPiModel] : []),
-          "--thinking",
-          "low",
-          "--no-session",
-          "--no-tools",
-          "--no-extensions",
-          "--no-mcp",
-          "--no-skills",
-          "--no-prompt-templates",
-          "--no-themes",
-          "--no-context-files",
-          "--system-prompt",
-          SUMMARY_SYSTEM_PROMPT,
-          sanitizedPrompt,
-        ];
+        args = buildPiSummaryArgs(resolvedPiModel, sanitizedPrompt);
       }
 
       if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
@@ -1276,6 +1285,7 @@ export class SessionSummarizer {
         };
       };
 
+      let attemptStartedAt = this.now();
       let outcome = await runChildOnce(args);
       if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
         return null;
@@ -1301,23 +1311,8 @@ export class SessionSummarizer {
           `[session-dock] 摘要模型 "${failedModel}" 不可用，已自动回退至 ${retryModel ?? "pi 全局默认"}`,
         );
         effectiveModel = retryModel ?? PI_DEFAULT_MODEL_DTO_LABEL;
-        const retryArgs = [
-          "-p",
-          ...(retryModel ? ["--model", retryModel] : []),
-          "--thinking",
-          "low",
-          "--no-session",
-          "--no-tools",
-          "--no-extensions",
-          "--no-mcp",
-          "--no-skills",
-          "--no-prompt-templates",
-          "--no-themes",
-          "--no-context-files",
-          "--system-prompt",
-          SUMMARY_SYSTEM_PROMPT,
-          sanitizedPrompt,
-        ];
+        const retryArgs = buildPiSummaryArgs(retryModel, sanitizedPrompt);
+        attemptStartedAt = this.now();
         outcome = await runChildOnce(retryArgs);
         if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
           return null;
@@ -1325,12 +1320,15 @@ export class SessionSummarizer {
       }
 
       if (outcome.timedOut || outcome.error || outcome.code !== 0) {
+        const elapsedMs = Math.max(0, this.now() - attemptStartedAt);
         const reason = outcome.timedOut
           ? `超时(${this.timeoutMs}ms)`
           : outcome.error
             ? redactSecrets(errorText(outcome.error))
             : `exit=${outcome.code ?? "null"} ${outcome.stderr}`;
-        this.logger.warn(`[session-dock] 摘要子进程未成功完成: ${reason}`);
+        this.logger.warn(
+          `[session-dock] 摘要子进程未成功完成 (runner=${runner}, model=${effectiveModel}, elapsed=${elapsedMs}ms): ${reason}`,
+        );
         return null;
       }
 

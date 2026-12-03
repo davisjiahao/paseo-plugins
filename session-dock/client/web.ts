@@ -1294,6 +1294,35 @@ export function findComposerDockSlot(
   return fallback ?? relaxedSiblingFallback;
 }
 
+// 原因：前置识别 Paseo 0.19.0 无 Composer 的只读/sheet 视图（AgentPane 在 host === "sheet" 或 ProviderSubagentPanel 中于 Composer 位置渲染 ParentAgentCallout [data-testid="parent-agent-callout"] 且不含输入框/工具栏）；业务背景：消除 sheet 视图残留的 6 次插槽等待超时 warn；影响范围：syncSubagentDock。
+function isNonComposerCalloutView(anchorEl: unknown, parentAgentId?: string): boolean {
+  if (typeof document === "undefined") return false;
+  if (!isDomElement(anchorEl) || !isElementConnectedToDocument(anchorEl)) return false;
+
+  let cur: DomElement | null = anchorEl;
+  while (cur && cur.parentElement) {
+    const surface: DomElement = cur.parentElement;
+    if (isMultiOrForeignPaneContainer(surface, anchorEl, parentAgentId)) {
+      break;
+    }
+    const containsTrackScroll = Boolean(cur.querySelector('[data-testid="composer-track-scroll"]'));
+    if (!hasToolbar(cur) && (!hasComposerControls(cur) || containsTrackScroll)) {
+      const next = nextNonDockSibling(cur);
+      if (
+        next &&
+        !isForeignPaneCandidate(next, anchorEl, parentAgentId) &&
+        !hasComposerControls(next) &&
+        (next.getAttribute("data-testid") === "parent-agent-callout" ||
+          Boolean(next.querySelector('[data-testid="parent-agent-callout"]')))
+      ) {
+        return true;
+      }
+    }
+    cur = surface;
+  }
+  return false;
+}
+
 /** 以挂载时同一套锚点归属规则复核指定会话的卡片，防止残留节点让点击误切换为收起。 */
 export function isSubagentDockMounted(parentAgentId: string): boolean {
   if (typeof document === "undefined" || !parentAgentId.trim()) return false;
@@ -1890,8 +1919,8 @@ export function syncSubagentDock(
     // 归属暂失时保留最新锚点给 mounted 复核，避免上一次的有效锚点误报。
     const cache = mountedCardsByParent.get(options.parentAgentId);
     if (cache) cache.latestOptions = options;
-    // 原因：若锚点处于 display: none 隐藏容器（如 Paseo 0.19.0 RetainedPanel 后台页），清理在途观察器并静默跳过，避免无意义 DOM 监听与超时告警；业务背景：消除切页期间后台刷屏；影响范围：syncSubagentDock。
-    if (isElementHiddenInDom(options.anchorEl)) {
+    // 原因：若锚点处于 display: none 隐藏容器（如 Paseo 0.19.0 RetainedPanel 后台页）或已明确处于渲染了 ParentAgentCallout 的无 Composer 视图（如 host === "sheet"），清理在途观察器并静默跳过，避免无意义 DOM 监听与超时告警；业务背景：消除切页与 sheet 视图下残留超时 warn；影响范围：syncSubagentDock。
+    if (isElementHiddenInDom(options.anchorEl) || isNonComposerCalloutView(options.anchorEl, options.parentAgentId)) {
       clearPendingMountFrame(options.parentAgentId);
       return;
     }
