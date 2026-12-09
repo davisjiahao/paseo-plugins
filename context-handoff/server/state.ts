@@ -395,4 +395,18 @@ export class HandoffStateStore {
     await writePrivateFile(filePath, content);
     return filePath;
   }
+
+  /**
+   * 将 48KB 脱敏详档交接上下文落盘到 handoffs/<agentId>-<ts>-full.md（0700 目录 / 0600 文件）。
+   * 业务背景：双层快照策略——4KB 摘要与 48KB 详档并行落盘，供接力会话按需分段读取；影响范围：自动与手动 Handoff。
+   */
+  async writeFullHandoffTranscript(agentId: string, content: string, now: Date = new Date()): Promise<string> {
+    await ensurePrivateDir(this.baseDir);
+    await ensurePrivateDir(this.handoffsDir);
+    const safeId = sanitizeFilenameSegment(agentId);
+    const ts = now.toISOString().replace(/[:.]/g, "-");
+    const filePath = path.join(this.handoffsDir, `${safeId}-${ts}-full.md`);
+    await writePrivateFile(filePath, content);
+    return filePath;
+  }
 }

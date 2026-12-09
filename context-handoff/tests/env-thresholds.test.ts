@@ -370,35 +370,35 @@ describe("env-thresholds pure resolution", () => {
     assert.equal(envOverrides.subCompactTokens?.source, "env-file");
   });
 
-  it("prioritizes process.env over .env file per key and falls back cleanly when process.env value is invalid", async () => {
-    // 写入包含全部 4 项合法阈值的 .env 文件；影响范围：双层优先级对照。
+  it("prioritizes .env file over process.env per key and falls back cleanly when .env value is missing or invalid", async () => {
+    // 写入包含部分非法值与缺失键的 .env 文件；影响范围：双层优先级对照（.env 胜出，缺失/非法逐键回退至 process.env）。
     const envFile = await writeTempEnvFile([
       "AGENT_CTX_MAIN_HANDOFF_TOKENS=200000",
-      "AGENT_CTX_MAIN_COMPACT_TOKENS=240000",
-      "AGENT_CTX_SUB_HANDOFF_TOKENS=160000",
-      "AGENT_CTX_SUB_COMPACT_TOKENS=190000",
+      "AGENT_CTX_MAIN_COMPACT_TOKENS=240000.5",
+      "AGENT_CTX_SUB_HANDOFF_TOKENS=",
     ].join("\n"));
 
-    // process.env 仅覆盖 mainHandoff，给 mainCompact 传非法小数以验证逐字段回退至 .env 文件；影响范围：逐键优先级与容错回退。
+    // .env 覆盖 mainHandoff，mainCompact 畸形与 subHandoff 留空回退至 process.env，subCompact 两者都有时由 .env 胜出（先单独测）；影响范围：逐键优先级与容错回退。
     const mockEnv: NodeJS.ProcessEnv = {
       [AGENT_CTX_ENV_FILE_VAR]: envFile,
       AGENT_CTX_MAIN_HANDOFF_TOKENS: "150000",
-      AGENT_CTX_MAIN_COMPACT_TOKENS: "250000.5",
-      AGENT_CTX_SUB_HANDOFF_TOKENS: "",
+      AGENT_CTX_MAIN_COMPACT_TOKENS: "250000",
+      AGENT_CTX_SUB_HANDOFF_TOKENS: "160000",
+      AGENT_CTX_SUB_COMPACT_TOKENS: "190000",
     };
 
     // 执行合并解析；影响范围：优先级合并。
     const { settings, envOverrides } = resolveEffectiveSettings(DEFAULT_SETTINGS, mockEnv);
 
-    // mainHandoff 由 process.env 胜出，其余三项回退 .env 文件；影响范围：优先级精确断言。
-    assert.equal(settings.mainHandoffTokens, 150_000);
-    assert.equal(envOverrides.mainHandoffTokens?.source, "process.env");
-    assert.equal(settings.mainCompactTokens, 240_000);
-    assert.equal(envOverrides.mainCompactTokens?.source, "env-file");
+    // mainHandoff 由 .env 胜出（不被冻结的 process.env 150k 遮蔽），其余三项由 process.env 接管兜底；影响范围：优先级精确断言。
+    assert.equal(settings.mainHandoffTokens, 200_000);
+    assert.equal(envOverrides.mainHandoffTokens?.source, "env-file");
+    assert.equal(settings.mainCompactTokens, 250_000);
+    assert.equal(envOverrides.mainCompactTokens?.source, "process.env");
     assert.equal(settings.subHandoffTokens, 160_000);
-    assert.equal(envOverrides.subHandoffTokens?.source, "env-file");
+    assert.equal(envOverrides.subHandoffTokens?.source, "process.env");
     assert.equal(settings.subCompactTokens, 190_000);
-    assert.equal(envOverrides.subCompactTokens?.source, "env-file");
+    assert.equal(envOverrides.subCompactTokens?.source, "process.env");
   });
 
   it("safely ignores malformed, empty, float, and out-of-range values and falls back to stored settings or schema defaults", async () => {
@@ -583,29 +583,42 @@ describe("env-thresholds pure resolution", () => {
       mainCompactTokens: { envVar: "AGENT_CTX_MAIN_COMPACT_TOKENS", source: "process.env", value: 450_000 },
     });
 
-    // 用例 6：验证成对回退级联链（process.env 冲突 → 纯 .env 叠加 storedSettings → storedSettings → DEFAULT_SETTINGS）；业务背景：P1-1 完整三级回退链；影响范围：resolveThresholdPair。
+    // 用例 6：验证 5 层成对回退级联链（陈旧 process.env 半边冲突时先剥离 process.env 保护 .env → .env 自身冲突再剥离 .env 回退 process.env → storedSettings → DEFAULT_SETTINGS）；业务背景：方案 A + P1-1 完整级联回退；影响范围：resolveThresholdPair。
     const validEnvFile = await writeTempEnvFile([
       // 合法 .env 基线 210k/260k；影响范围：候选基线 2 验证。
       "AGENT_CTX_MAIN_HANDOFF_TOKENS=210000",
       // 合法 .env compact 260k；影响范围：候选基线 2 验证。
       "AGENT_CTX_MAIN_COMPACT_TOKENS=260000",
     ].join("\n"));
-    // process.env 仅注入冲突的 MAIN_HANDOFF=320000（高于 .env 的 260k）时，主分组应整组回退至纯 .env 叠加的 210k/260k；业务背景：候选基线 1→2 降级；影响范围：envOverrides 同步。
-    const fallbackToEnvFile = resolveEffectiveSettings(
+    // .env 仅设 MAIN_HANDOFF=310000，stored 为 300k/350k，陈旧 process.env 设 MAIN_COMPACT=280000（低于 .env 的 310k）时，主分组应剥离陈旧 process.env 并保留 .env(310k) + stored(350k)；影响范围：候选基线 1→2 降级。
+    const halfEnvFile = await writeTempEnvFile("AGENT_CTX_MAIN_HANDOFF_TOKENS=310000\n");
+    const stripStaleProc = resolveEffectiveSettings(
+      { ...DEFAULT_SETTINGS, mainHandoffTokens: 300_000, mainCompactTokens: 350_000 },
+      {
+        [AGENT_CTX_ENV_FILE_VAR]: halfEnvFile,
+        AGENT_CTX_MAIN_COMPACT_TOKENS: "280000",
+      },
+    );
+    assert.equal(stripStaleProc.settings.mainHandoffTokens, 310_000);
+    assert.equal(stripStaleProc.settings.mainCompactTokens, 350_000);
+    assert.deepEqual(stripStaleProc.envOverrides, {
+      mainHandoffTokens: { envVar: "AGENT_CTX_MAIN_HANDOFF_TOKENS", source: "env-file", value: 310_000 },
+    });
+
+    // .env 已有完整合法双键 210k/260k 时，直接胜过陈旧 process.env 的冲突值 320k；影响范围：.env > process.env。
+    const envWinsOverStaleProc = resolveEffectiveSettings(
       DEFAULT_SETTINGS,
       {
-        // 指定临时合法 .env 文件；影响范围：.env 基线。
         [AGENT_CTX_ENV_FILE_VAR]: validEnvFile,
-        // process.env 冲突值高于 .env compact 260k；影响范围：触发基线 2 回退。
         AGENT_CTX_MAIN_HANDOFF_TOKENS: "320000",
       },
     );
-    // 断言回退至 .env 基线 210k/260k；影响范围：候选基线 2 断言。
-    assert.equal(fallbackToEnvFile.settings.mainHandoffTokens, 210_000);
-    // 断言 compact 保持 .env 基线 260k；影响范围：候选基线 2 断言。
-    assert.equal(fallbackToEnvFile.settings.mainCompactTokens, 260_000);
-    // 断言 envOverrides 精确反映最终生效的 env-file 来源，移除被回退的 process.env 冲突键；影响范围：envOverrides 同步。
-    assert.deepEqual(fallbackToEnvFile.envOverrides, {
+    // 断言采纳 .env 基线 210k/260k；影响范围：候选基线 1 断言。
+    assert.equal(envWinsOverStaleProc.settings.mainHandoffTokens, 210_000);
+    // 断言 compact 保持 .env 基线 260k；影响范围：候选基线 1 断言。
+    assert.equal(envWinsOverStaleProc.settings.mainCompactTokens, 260_000);
+    // 断言 envOverrides 精确反映最终生效的 env-file 来源；影响范围：envOverrides 同步。
+    assert.deepEqual(envWinsOverStaleProc.envOverrides, {
       mainHandoffTokens: { envVar: "AGENT_CTX_MAIN_HANDOFF_TOKENS", source: "env-file", value: 210_000 },
       mainCompactTokens: { envVar: "AGENT_CTX_MAIN_COMPACT_TOKENS", source: "env-file", value: 260_000 },
     });
@@ -814,7 +827,7 @@ describe("handoff-engine env threshold integration", () => {
     assert.equal(mainState.sentMessages[0]?.text, "/compact");
   });
 
-  it("triggers subagent handoff and /compact via AGENT_CTX_ENV_FILE fallback and respects process.env precedence", async () => {
+  it("triggers subagent handoff and /compact via AGENT_CTX_ENV_FILE overriding stale process.env and falls back when .env is absent", async () => {
     // 准备独立临时存储；影响范围：子会话端到端隔离。
     const store = await makeTempStore();
     // 写入临时 .env 文件将子会话 Handoff/Compact 阈值下调为 90k/110k；影响范围：.env 兜底触发验证。
@@ -883,19 +896,8 @@ describe("handoff-engine env threshold integration", () => {
       "sub-env-1": subState,
     });
 
-    // 先验证合法单键 process.env 优先于 .env：设 SUB_HANDOFF=100k（满足 100k < .env compact 110k），95k 不应触发子会话 Handoff；业务背景：P1-1 生效后仅合法组合（handoff < compact）覆盖 .env；影响范围：端到端优先级校验。
+    // 即使 process.env 中仍冻结旧值 SUB_HANDOFF=100k（>=95k），.env 的 90k 仍优先胜出，95k 立即触发子会话 Handoff 并通知父会话；业务背景：方案 A 消除冻结 process.env 遮蔽；影响范围：端到端优先级校验。
     process.env.AGENT_CTX_SUB_HANDOFF_TOKENS = "100000";
-    // 执行回合回调校验 95k 未达到 process.env 的 100k 阈值；影响范围：process.env 优先级断言。
-    await handleAgentTurnAfter(
-      { store, getSettings: () => storedSettings },
-      makeHookEvent(subState.snapshot, "t-s1"),
-      paseo,
-    );
-    // 断言尚未创建接力会话；影响范围：process.env 优先级断言。
-    assert.equal(createdCalls.length, 0);
-
-    // 移除 process.env 覆盖后，.env 的 90k 生效，95k 立即触发子会话 Handoff 并通知父会话；影响范围：.env 兜底触发校验。
-    delete process.env.AGENT_CTX_SUB_HANDOFF_TOKENS;
     await handleAgentTurnAfter(
       { store, getSettings: () => storedSettings },
       makeHookEvent(subState.snapshot, "t-s1"),
@@ -906,7 +908,12 @@ describe("handoff-engine env threshold integration", () => {
     assert.equal(parentState.sentMessages.length, 1);
     assert.equal(subState.sentMessages.length, 0);
 
-    // 第 2 轮（115k >= .env 110k，但 < stored 300k）：触发子会话 /compact 兜底；影响范围：子会话 /compact 校验。
+    // 让 AGENT_CTX_ENV_FILE 指向不存在文件，并保留 process.env 的 100k/110k 验证 .env 缺失时干净回退至 process.env；影响范围：.env 缺失回退校验。
+    process.env[AGENT_CTX_ENV_FILE_VAR] = path.join(os.tmpdir(), "nonexistent-sub-fallback.env");
+    process.env.AGENT_CTX_SUB_HANDOFF_TOKENS = "100000";
+    process.env.AGENT_CTX_SUB_COMPACT_TOKENS = "110000";
+
+    // 第 2 轮（115k >= process.env 回退 110k，但 < stored 300k）：因旧子未归档，触发子会话 /compact 兜底；影响范围：子会话 /compact 校验。
     subState.snapshot.lastUsage = { contextWindowUsedTokens: 115_000, contextWindowMaxTokens: 1_000_000 };
     subState.timeline.push(makeTurnEntry("t-s2", "第二轮子任务消息"));
     await handleAgentTurnAfter(
@@ -916,6 +923,82 @@ describe("handoff-engine env threshold integration", () => {
     );
     assert.equal(subState.sentMessages.length, 1);
     assert.equal(subState.sentMessages[0]?.text, "/compact");
+  });
+
+  it("hot-reloads external .env changes immediately on next turn without restarting daemon even when process.env holds stale boot values", async () => {
+    const store = await makeTempStore();
+    const envFile = await writeTempEnvFile([
+      "AGENT_CTX_MAIN_HANDOFF_TOKENS=250000",
+      "AGENT_CTX_MAIN_COMPACT_TOKENS=300000",
+    ].join("\n"));
+    const frozenBootEnv: NodeJS.ProcessEnv = {
+      AGENT_CTX_MAIN_HANDOFF_TOKENS: "250000",
+      AGENT_CTX_MAIN_COMPACT_TOKENS: "300000",
+    };
+    const mainState: MockAgentState = {
+      snapshot: {
+        id: "main-hot-reload",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        cwd: "/repo/app",
+        workspaceId: "ws-1",
+        title: "免重启热加载主会话",
+        currentModeId: "auto",
+        labels: { "paseo.session-role": "main" },
+        lastUsage: { contextWindowUsedTokens: 275_000, contextWindowMaxTokens: 1_000_000 },
+        archivedAt: null,
+        activeTurn: null,
+      },
+      timeline: [makeTurnEntry("t-hr-1", "热加载验证首轮")],
+      commands: [{ name: "compact", kind: "command" }],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const { paseo, createdCalls } = createMockPaseo({ "main-hot-reload": mainState });
+    const mockServer = createRpcTestServer({ ...DEFAULT_SETTINGS, archiveOldMainOnHandoff: false });
+    const cleanup = (contributeServer as unknown as (s: unknown, o: unknown) => () => void)(
+      mockServer.server,
+      {
+        store,
+        logger: mockServer.logger,
+        env: frozenBootEnv,
+        thresholdEnvFile: envFile,
+      },
+    );
+
+    try {
+      // 1) 外部将 .env 上调至 300K/350K，不改 frozenBootEnv 且不重启插件：快照立刻变为 300K/350K(env-file, hasDrift=true)，275K 回合不触发 Handoff。
+      await fs.writeFile(
+        envFile,
+        "AGENT_CTX_MAIN_HANDOFF_TOKENS=300000\nAGENT_CTX_MAIN_COMPACT_TOKENS=350000\n",
+        "utf8",
+      );
+      const snapRaised = await mockServer.invokeRpc<{
+        main: { handoffTokens: number; compactTokens: number; handoffSource: string; hasDrift: boolean };
+      }>(getThresholdSnapshotRpc.name, {});
+      assert.equal(snapRaised.main.handoffTokens, 300_000);
+      assert.equal(snapRaised.main.compactTokens, 350_000);
+      assert.equal(snapRaised.main.handoffSource, "env-file");
+      assert.equal(snapRaised.main.hasDrift, true);
+
+      const turnAfter = mockServer.hookMap.get("agent.turn.after");
+      assert.ok(turnAfter);
+      await turnAfter(makeHookEvent(mainState.snapshot, "t-hr-1"), { paseo });
+      assert.equal(createdCalls.length, 0);
+
+      // 2) 外部再次将 .env 下调至 120K/150K，frozenBootEnv 仍停留在 250K/300K：下一回合立刻按 120K 触发 Handoff。
+      await fs.writeFile(
+        envFile,
+        "AGENT_CTX_MAIN_HANDOFF_TOKENS=120000\nAGENT_CTX_MAIN_COMPACT_TOKENS=150000\n",
+        "utf8",
+      );
+      mainState.timeline.push(makeTurnEntry("t-hr-2", "热加载验证次轮"));
+      await turnAfter(makeHookEvent(mainState.snapshot, "t-hr-2"), { paseo });
+      assert.equal(createdCalls.length, 1);
+    } finally {
+      cleanup();
+    }
   });
 
   it("applies env overrides through index.server contribute entry without leaking unrelated env vars", async () => {
@@ -1209,7 +1292,7 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
       "AGENT_CTX_SUB_COMPACT_TOKENS=310000",
     ].join("\n"));
 
-    // 1) 标准 DATA-01：proc 设 MH=320000、SC=310000；断言值、来源、路径及 main drift=true / sub drift=false；影响范围：标准快照。
+    // 1) 标准 DATA-01：.env 设 310k/360k & 260k/310k，proc 设 MH=320000、SC=310000；方案 A 下 .env 优先于冻结的 process.env，同时保留 main drift=true / sub drift=false；影响范围：标准快照。
     const snap1 = buildThresholdSnapshot(
       stored,
       { AGENT_CTX_MAIN_HANDOFF_TOKENS: "320000", AGENT_CTX_SUB_COMPACT_TOKENS: "310000" },
@@ -1217,9 +1300,9 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
     );
     assert.equal(snap1.envFilePath, envFile);
     assert.deepEqual(snap1.main, {
-      handoffTokens: 320_000,
+      handoffTokens: 310_000,
       compactTokens: 360_000,
-      handoffSource: "process.env",
+      handoffSource: "env-file",
       compactSource: "env-file",
       hasDrift: true,
     });
@@ -1227,7 +1310,7 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
       handoffTokens: 260_000,
       compactTokens: 310_000,
       handoffSource: "env-file",
-      compactSource: "process.env",
+      compactSource: "env-file",
       hasDrift: false,
     });
 

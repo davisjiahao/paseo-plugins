@@ -1,5 +1,10 @@
-// 引入 Paseo 插件 RPC 契约与附件源定义工具（零 Node 依赖，供客户端与服务端共享）；业务背景：支撑阈值同步与 L2 约束账本三入口挂载；影响范围：context-handoff/shared/rpc.ts。
-import { defineAttachmentSource, defineRpc, PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
+// 引入 Paseo 插件 RPC 契约与附件源定义工具（零 Node 依赖，供客户端与服务端共享）；业务背景：支撑阈值同步、L2 约束账本与 Fork 上下文附件挂接；影响范围：context-handoff/shared/rpc.ts。
+import {
+  defineAttachmentSource,
+  defineRpc,
+  PluginAttachmentItemSchema,
+  PluginAttachmentSearchPayloadSchema,
+} from "@getpaseo/plugin";
 // 引入 Zod 运行时校验库定义输入输出契约；业务背景：确保 RPC 传输层结构类型严格受控；影响范围：RPC schema 定义。
 import { z } from "zod";
 import {
@@ -115,4 +120,115 @@ export const earlyConstraintsAttachmentSource = defineAttachmentSource({
   pickerTitle: "附带早期目标与约束",
   searchPlaceholder: "按会话 ID 或约束关键词筛选",
   search: searchConstraintAttachmentsRpc,
+});
+
+/** Fork 会话上下文快照附件源唯一标识。 */
+export const FORK_CONTEXT_SOURCE_ID = "fork-context";
+
+/** 检索可作为 + 号附件重新挂载的 Fork 上下文快照条目。 */
+export const searchForkAttachmentsRpc = defineRpc({
+  name: "search-fork-attachments",
+  input: z.object({
+    query: z.string(),
+    agentId: z.string().min(1).optional(),
+  }),
+  output: PluginAttachmentSearchPayloadSchema,
+});
+
+/** 客户端 + 号菜单 Fork 上下文快照附件源契约（sourceId = "fork-context"）。 */
+export const forkContextAttachmentSource = defineAttachmentSource({
+  id: FORK_CONTEXT_SOURCE_ID,
+  title: "Fork 上下文快照",
+  icon: "GitFork",
+  pickerTitle: "附带 Fork 上下文快照",
+  searchPlaceholder: "按源会话或 Fork 标题筛选",
+  search: searchForkAttachmentsRpc,
+});
+
+/** 手动 Handoff 可选源会话摘要结构；影响范围：listHandoffSessionsRpc 与手动 Handoff 页。 */
+export const handoffSessionSummarySchema = z.object({
+  id: z.string(),
+  title: z.string().nullable(),
+  provider: z.string(),
+  model: z.string().nullable(),
+  role: z.enum(["main", "subagent"]),
+  workspaceId: z.string().nullable(),
+  cwd: z.string(),
+  usedTokens: z.number(),
+  maxTokens: z.number().nullable(),
+  updatedAt: z.string(),
+  status: z.string().nullable(),
+  tailSeq: z.number().int().nullable(),
+  isActive: z.boolean(),
+});
+
+export type HandoffSessionSummary = z.infer<typeof handoffSessionSummarySchema>;
+
+/** 列出当前可用于手动 Context Handoff 的非归档活跃会话列表（支持按 includeAgentId 补充拉取指定入口会话）。 */
+export const listHandoffSessionsRpc = defineRpc({
+  name: "list-handoff-sessions",
+  input: z.object({
+    includeSubagents: z.boolean().optional(),
+    includeAgentId: z.string().min(1).optional(),
+  }),
+  output: z.object({
+    sessions: z.array(handoffSessionSummarySchema),
+  }),
+});
+
+/** 手动 Context Handoff 入参契约（支持全文/消息截断、异构 Provider 切换、防漂移校验与幂等键）。 */
+export const triggerManualHandoffInputSchema = z.object({
+  sourceAgentId: z.string().min(1),
+  upToSeq: z.number().int().nonnegative().optional(),
+  mode: z.enum(["focused", "full"]).optional(),
+  targetProvider: z.string().optional(),
+  targetModel: z.string().optional(),
+  targetThinking: z.string().optional(),
+  targetModeId: z.string().optional(),
+  avoidSourceAgent: z.boolean().optional(),
+  archiveSource: z.boolean().optional(),
+  nextMessage: z.string().optional(),
+  expectedProvider: z.string().optional(),
+  expectedTailSeq: z.number().int().nonnegative().optional(),
+  intentKey: z.string().min(1).optional(),
+});
+
+export type TriggerManualHandoffInput = z.infer<typeof triggerManualHandoffInputSchema>;
+
+/** 手动 Fork 返回结构（区分空闲挂附件待命 / 带附件发送首轮与各类防漂移拦截错误）。 */
+export const triggerManualHandoffOutputSchema = z.discriminatedUnion("ok", [
+  z.object({
+    ok: z.literal(true),
+    launchMode: z.enum(["idle_attached", "sent"]),
+    sourceAgentId: z.string(),
+    targetAgentId: z.string(),
+    resolvedProviderModel: z.string(),
+    handoffFilePath: z.string(),
+    fullTranscriptPath: z.string().nullable(),
+    archivedSource: z.boolean(),
+    deduplicated: z.boolean().optional(),
+    forkAttachment: PluginAttachmentItemSchema.optional(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    code: z.enum([
+      "not_found",
+      "active_turn",
+      "provider_changed",
+      "tail_changed",
+      "archived",
+      "invalid_target",
+      "failed",
+    ]),
+    error: z.string(),
+  }),
+]);
+
+export type TriggerManualHandoffOutput = z.infer<typeof triggerManualHandoffOutputSchema>;
+
+/** 触发一键手动 Context Handoff（可选 upToSeq 截断、avoidSourceAgent 异构 Provider 与 archiveSource）。 */
+export const triggerManualHandoffRpc = defineRpc({
+  name: "trigger-manual-handoff",
+  input: triggerManualHandoffInputSchema,
+  output: triggerManualHandoffOutputSchema,
 });

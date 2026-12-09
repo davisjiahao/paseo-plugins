@@ -1,24 +1,49 @@
+// 引入无 shell 子进程执行器，用于在盘中防穿仓触发时调用 paseo agent stop 纯取消当前回合（不发新 USER_INPUT）；业务背景：消除 activeTurnBehavior: "interrupt" 触发 cr=0 与 activeTurn 抢跑；影响范围：cancelActiveTurnForMidTurn。
+import { execFile as nodeExecFile } from "node:child_process";
 // 引入异步文件读取，用于按需读取 Paseo config.json 中的 daemon.agentProfiles；业务背景：支持 [rd]/[fe] 子 Agent 同 Provider 模型对齐；影响范围：loadDevWorkerProfile。
 import { readFile } from "node:fs/promises";
+// 引入本地 HTTP 客户端，用于对控制中心 127.0.0.1:3460 执行 <=300ms 低开销探活；影响范围：defaultProbeControlCenter。
+import http from "node:http";
 // 引入系统主目录接口，在未设置 PASEO_CONFIG_PATH/PASEO_HOME 时回退至 ~/.paseo/config.json；影响范围：resolvePaseoConfigPath。
 import os from "node:os";
 // 引入路径模块，用于从 PASEO_HOME 构造 config.json 绝对路径；影响范围：resolvePaseoConfigPath。
 import path from "node:path";
+import type { PluginAttachmentItem } from "@getpaseo/plugin";
 import type { PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
+import {
+  FORK_CONTEXT_SOURCE_ID,
+  type HandoffSessionSummary,
+  type TriggerManualHandoffInput,
+  type TriggerManualHandoffOutput,
+} from "../shared/rpc";
 import { parseProviderModel, type ContextHandoffSettings } from "../shared/settings";
-import { HANDOFF_NOTICE_KIND, HANDOFF_NOTICE_VERSION, type HandoffNoticeData } from "../shared/timeline";
+import {
+  HANDOFF_NOTICE_KIND,
+  HANDOFF_NOTICE_VERSION,
+  MESSAGE_HANDOFF_ACTION_KIND,
+  MESSAGE_HANDOFF_ACTION_VERSION,
+  USAGE_LIMIT_NOTICE_KIND,
+  USAGE_LIMIT_NOTICE_VERSION,
+  type HandoffNoticeData,
+  type MessageHandoffActionData,
+  type UsageLimitNoticeData,
+} from "../shared/timeline";
+import { extractLedgerContextFromEntries, type ConstraintLedgerStore } from "./constraint-ledger";
 import {
   buildExtractedContext,
+  buildForkContextAttachmentText,
+  buildForkTitle,
   buildHandoffPrompt,
   buildHandoffTitle,
   fetchTimelineWindow,
+  truncate,
   // 引入时间线条目类型用于标注跨页尾扫描命中的真实回合页条目；业务背景：CR R3 跨页定位真实回合与 wasCompaction 精确判定；影响范围：scanLatestRealTurnInTail。
   type TimelineEntryLike,
   type TimelinePageLike,
 } from "./extractor";
 import { redactSecrets } from "./redact";
-import { findLastNonEmptyAssistantText, isDisguisedNetworkCompletion } from "./network-guard";
+import { classifyCompletionError, findLastNonEmptyAssistantText, type CompletionErrorKind } from "./network-guard";
 // 引入服务端环境变量阈值解析与安全摘要格式化工具，实现 AGENT_CTX_* 优先覆盖插件持久化设置；业务背景：统一插件与 Hook 阈值事实源；影响范围：handleAgentTurnAfter。
 import { formatEnvOverridesSummary, resolveEffectiveSettings } from "./env-thresholds";
 import { HandoffStateStore, type PendingArchiveRecord, type PendingInitialPromptRecord } from "./state";
@@ -42,6 +67,8 @@ export interface AgentSnapshotLike {
   archivedAt?: string | null;
   // 可选会话生命周期状态（如 "closed"），供建后继前后校验会话是否已关闭；业务背景：拦截已关闭子 Agent 晚到接力；影响范围：isSessionInactiveOrArchived。
   status?: string | null;
+  updatedAt?: string;
+  parentAgentId?: string | null;
   activeTurn?: unknown;
   background?: boolean;
   internal?: boolean;
@@ -61,6 +88,14 @@ export interface AgentCreateOptionsLike {
   title?: string | null;
   labels?: Record<string, string>;
   prompt?: string;
+}
+
+export interface AgentTextAttachmentLike {
+  type: "text";
+  mimeType: "text/plain";
+  contextKind?: "chat_history";
+  title?: string | null;
+  text: string;
 }
 
 export interface AgentRefLike {
@@ -93,9 +128,12 @@ export interface AgentRefLike {
       sourceAgentId?: string;
       messageId?: string;
       activeTurnBehavior?: "interrupt" | "steer" | "queue";
+      attachments?: ReadonlyArray<AgentTextAttachmentLike>;
     },
   ): Promise<unknown>;
   archive(): Promise<unknown>;
+  // 可选纯取消当前活跃回合能力（若未来 SDK 暴露 cancel() 时优先使用，避免走 CLI 子进程）；影响范围：cancelActiveTurnForMidTurn。
+  cancel?: () => Promise<unknown>;
 }
 
 export interface PaseoAgentUpdateLike {
@@ -107,26 +145,40 @@ export interface PaseoAgentUpdateLike {
   agent?: AgentSnapshotLike;
 }
 
+export interface AgentCreateResultLike {
+  id: string;
+  archivedAt?: string | null;
+  status?: string | null;
+}
+
 export interface PaseoServerLike {
   agents: {
     ref(id: string): AgentRefLike;
-    create(options: AgentCreateOptionsLike & { cwd: string }): Promise<{ id: string }>;
+    create(options: AgentCreateOptionsLike & { cwd: string }): Promise<AgentCreateResultLike>;
     // 可选本地 agent_update 订阅接口，运行态缺失时安全降级 fail-open；业务背景：盘中防穿仓实时观测；影响范围：startMidTurnProtection。
     subscribe?: (handler: (update: PaseoAgentUpdateLike) => void) => () => void;
     // 可选列表订阅激活接口，调用 list({ subscribe: {} }) 启动 daemon 增量推送；业务背景：对齐 @getpaseo/client 订阅流机制；影响范围：startMidTurnProtection。
-    list?: (options?: { subscribe?: Record<string, never> }) => Promise<unknown>;
+    list?: (options?: { subscribe?: Record<string, never>; limit?: number }) => Promise<unknown>;
   };
   workspaces: {
     ref(id: string): {
       agents: {
-        create(options: AgentCreateOptionsLike): Promise<{ id: string }>;
+        create(options: AgentCreateOptionsLike): Promise<AgentCreateResultLike>;
       };
     };
   };
   providers?: {
+    listAvailable?(): Promise<{
+      providers?: ReadonlyArray<{
+        provider: string;
+        available: boolean;
+      }>;
+    }>;
     listModels?(provider: string): Promise<{
       models?: ReadonlyArray<{
         id: string;
+        isSelectable?: boolean;
+        isDefault?: boolean;
         thinkingOptions?: ReadonlyArray<{ id: string }>;
       }>;
     }>;
@@ -196,7 +248,22 @@ export interface HandoffEngineDeps {
   pendingSwitchIntents?: Map<string, NativeSwitchIntent>;
   /** 原生切换意图宽限 TTL（毫秒，默认 30_000ms），超时未提交则视为切换未发生并恢复正常待办；影响范围：detectNativeSwitchForPending。 */
   switchIntentTtlMs?: number;
+  /** 可选注入的盘中纯取消执行器（单测隔离与自定义运行时取消用）；影响范围：cancelActiveTurnForMidTurn。 */
+  cancelAgent?: (agentId: string) => Promise<void>;
+  /** 可选注入的无 shell 子进程执行器，用于单测审计 paseo agent stop argv/env；影响范围：cancelActiveTurnForMidTurn。 */
+  execFile?: MidTurnExecFileFn;
+  /** 可选注入的 L2 滚动约束账本存储；自动与手动 Handoff 时以 fail-open 方式并入交接 Prompt。 */
+  ledgerStore?: ConstraintLedgerStore;
+  /** 可选注入的控制中心探活函数（默认 <=300ms 探测 127.0.0.1:3460，失败静默返回 false）。 */
+  probeControlCenter?: () => Promise<boolean>;
 }
+
+/** 盘中防穿仓调用 paseo agent stop 的无 shell execFile 函数签名；影响范围：HandoffEngineDeps.execFile。 */
+export type MidTurnExecFileFn = (
+  file: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; timeout?: number; windowsHide?: boolean },
+) => Promise<{ stdout: string; stderr: string }>;
 
 const COMPACT_COMMAND = "/compact";
 const COMPACT_REENTRY_RE = /^\/compact(?:\s|$)/i;
@@ -249,6 +316,240 @@ const PROMPT_RECOVERY_RETRY_BASE_MS = 4_000;
 const MAX_PROMPT_RECOVERY_RETRIES = 3;
 /** 按 HandoffStateStore 实例隔离默认内存切换意图表，防止跨测试或跨插件实例串扰；影响范围：getSwitchIntentMap。 */
 const storeSwitchIntentMaps = new WeakMap<HandoffStateStore, Map<string, NativeSwitchIntent>>();
+/** 按 HandoffStateStore 实例隔离手动 Fork intentKey 幂等结果缓存，防连点重复建会话。 */
+const storeManualIntentMaps = new WeakMap<HandoffStateStore, Map<string, TriggerManualHandoffOutput>>();
+const MAX_MANUAL_REVOKED_REVISION_ENTRIES = 500;
+/** 按 HandoffStateStore 实例隔离已撤销创建代次表，防止孤儿归档后同 intentKey 重试重放已归档目标。 */
+const storeManualRevokedRevisions = new WeakMap<HandoffStateStore, Map<string, number>>();
+
+function getManualIntentMap(deps: HandoffEngineDeps): Map<string, TriggerManualHandoffOutput> {
+  let map = storeManualIntentMaps.get(deps.store);
+  if (!map) {
+    map = new Map<string, TriggerManualHandoffOutput>();
+    storeManualIntentMaps.set(deps.store, map);
+  }
+  return map;
+}
+
+function getManualRevokedRevisions(deps: HandoffEngineDeps): Map<string, number> {
+  let map = storeManualRevokedRevisions.get(deps.store);
+  if (!map) {
+    map = new Map<string, number>();
+    storeManualRevokedRevisions.set(deps.store, map);
+  }
+  return map;
+}
+
+function bumpManualRevokedRevision(deps: HandoffEngineDeps, key: string): number {
+  const revisions = getManualRevokedRevisions(deps);
+  const next = (revisions.get(key) ?? 0) + 1;
+  if (revisions.has(key)) {
+    revisions.delete(key);
+  } else if (revisions.size >= MAX_MANUAL_REVOKED_REVISION_ENTRIES) {
+    const oldestKey = revisions.keys().next().value;
+    if (oldestKey) revisions.delete(oldestKey);
+  }
+  revisions.set(key, next);
+  return next;
+}
+
+interface ForkAttachmentCacheEntry {
+  targetAgentId: string;
+  sourceAgentId: string;
+  cwd: string;
+  item: PluginAttachmentItem;
+}
+
+const MAX_FORK_CACHE_ENTRIES = 50;
+const MAX_FORK_SEARCH_RESULTS = 20;
+/** 按 HandoffStateStore 实例隔离已生成的 Fork 上下文附件缓存，供 + 号附件源检索复挂。 */
+const storeForkAttachmentCaches = new WeakMap<HandoffStateStore, Map<string, ForkAttachmentCacheEntry>>();
+
+function getForkAttachmentCache(deps: HandoffEngineDeps): Map<string, ForkAttachmentCacheEntry> {
+  let cache = storeForkAttachmentCaches.get(deps.store);
+  if (!cache) {
+    cache = new Map<string, ForkAttachmentCacheEntry>();
+    storeForkAttachmentCaches.set(deps.store, cache);
+  }
+  return cache;
+}
+
+function recordForkAttachmentCache(deps: HandoffEngineDeps, entry: ForkAttachmentCacheEntry): void {
+  const cache = getForkAttachmentCache(deps);
+  if (cache.has(entry.targetAgentId)) {
+    cache.delete(entry.targetAgentId);
+  } else if (cache.size >= MAX_FORK_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey) cache.delete(oldestKey);
+  }
+  cache.set(entry.targetAgentId, entry);
+}
+
+/** 检索当前插件实例内存缓存中可供 + 号附件源重新挂载的 Fork 上下文快照。 */
+export function searchForkAttachments(
+  deps: HandoffEngineDeps,
+  input: { query: string; agentId?: string },
+): { items: PluginAttachmentItem[] } {
+  const cache = getForkAttachmentCache(deps);
+  const query = input.query.trim().toLowerCase();
+  const targetFilter = input.agentId?.trim();
+  const entries = [...cache.values()].reverse();
+  const items: PluginAttachmentItem[] = [];
+
+  for (const entry of entries) {
+    if (targetFilter && entry.targetAgentId !== targetFilter && entry.sourceAgentId !== targetFilter) {
+      continue;
+    }
+    if (query) {
+      const hay = [
+        entry.item.title,
+        entry.item.subtitle ?? "",
+        entry.targetAgentId,
+        entry.sourceAgentId,
+        entry.cwd,
+        entry.item.text,
+      ]
+        .join("\n")
+        .toLowerCase();
+      if (!hay.includes(query)) continue;
+    }
+    items.push(entry.item);
+    if (items.length >= MAX_FORK_SEARCH_RESULTS) break;
+  }
+
+  return { items };
+}
+
+/** 默认控制中心本地探活：以 <=300ms 超时向 127.0.0.1:3460 发轻请求，任何异常静默返回 false。 */
+export function defaultProbeControlCenter(timeoutMs = 300): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const req = http.get(
+      {
+        host: "127.0.0.1",
+        port: 3460,
+        path: "/",
+        timeout: timeoutMs,
+      },
+      (res) => {
+        res.resume();
+        finish(true);
+      },
+    );
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(false);
+    }, timeoutMs);
+    req.on("error", () => finish(false));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(false);
+    });
+  });
+}
+
+/** fail-open 落盘 48KB 详档上下文，写入失败仅记录告警不阻断 4KB 主交接链路。 */
+async function writeFullTranscriptSafe(
+  deps: HandoffEngineDeps,
+  agentId: string,
+  content: string,
+  now: Date,
+  logger: Pick<Console, "info" | "warn" | "error">,
+): Promise<string | null> {
+  try {
+    return await deps.store.writeFullHandoffTranscript(agentId, content, now);
+  } catch (err) {
+    logger.warn(`[context-handoff] 写入 48KB 详档失败 (fail-open, ${agentId}):`, errorText(err));
+    return null;
+  }
+}
+
+/** fail-open 读取指定会话的 L2 滚动约束账本摘要字段，异常或缺失时返回 null。 */
+async function readLedgerContextSafe(
+  deps: HandoffEngineDeps,
+  agentId: string,
+  logger: Pick<Console, "info" | "warn" | "error">,
+): Promise<{ originalGoal?: string | null; constraints?: readonly string[] } | null> {
+  if (!deps.ledgerStore) return null;
+  try {
+    const ledger = await deps.ledgerStore.readLedger(agentId);
+    if (!ledger) return null;
+    return {
+      originalGoal: ledger.originalGoal,
+      constraints: ledger.constraints,
+    };
+  } catch (err) {
+    logger.warn(`[context-handoff] 读取 L2 约束账本失败 (fail-open, ${agentId}):`, errorText(err));
+    return null;
+  }
+}
+
+function findLastAssistantEntryForTurn(
+  entries: readonly TimelineEntryLike[],
+  turnId: string,
+): TimelineEntryLike | null {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (entry.turnId && entry.turnId !== turnId) continue;
+    if (
+      entry.item.type === "assistant_message" &&
+      typeof entry.item.text === "string" &&
+      entry.item.text.trim().length > 0
+    ) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+/** 处理额度/配额触顶（usage_limit）：跳过自动 Handoff 与 /compact，探测控制中心状态并向时间线写入引导卡片。 */
+async function handleUsageLimitDetected(params: {
+  deps: HandoffEngineDeps;
+  agent: TurnAfterEvent["agent"];
+  snapshot: AgentSnapshotLike;
+  session: AgentRefLike;
+  effectiveTurnId: string;
+  reasonText: string;
+  now: Date;
+  logger: Pick<Console, "info" | "warn" | "error">;
+}): Promise<void> {
+  const { deps, agent, snapshot, session, effectiveTurnId, reasonText, now, logger } = params;
+  deps.midTurnTracker?.clearPending(agent.id);
+  const rawTokens = snapshot.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
+  const usedTokens = Number.isFinite(rawTokens) && rawTokens > 0 ? rawTokens : 0;
+  const controlCenterAvailable = await (deps.probeControlCenter ?? defaultProbeControlCenter)().catch(() => false);
+  const safeReason = truncate(redactSecrets(reasonText.trim()), 240) || "检测到模型额度或配额已触顶";
+  const noticeData: UsageLimitNoticeData = {
+    agentId: agent.id,
+    provider: snapshot.provider || agent.provider,
+    model: snapshot.model ?? null,
+    usedTokens,
+    reason: safeReason,
+    controlCenterAvailable,
+    createdAt: now.toISOString(),
+  };
+  await session.timeline
+    .append({
+      type: "plugin",
+      id: `context-handoff-usage-limit-${agent.id}-${effectiveTurnId}`,
+      kind: USAGE_LIMIT_NOTICE_KIND,
+      version: USAGE_LIMIT_NOTICE_VERSION,
+      data: noticeData,
+    })
+    .catch((err) => {
+      logger.warn(`[context-handoff] 追加额度触顶引导卡片失败 (${agent.id}):`, errorText(err));
+    });
+  logger.info(
+    `[context-handoff] ${agent.id} 回合 ${effectiveTurnId} 命中额度触顶 (usage_limit)，已跳过自动 Handoff 与 /compact (controlCenter=${controlCenterAvailable})`,
+  );
+}
 
 function getSwitchIntentMap(deps: HandoffEngineDeps): Map<string, NativeSwitchIntent> {
   if (deps.pendingSwitchIntents) return deps.pendingSwitchIntents;
@@ -929,11 +1230,12 @@ function formatSessionSkipReason(
 
 function copyCarriedLabels(
   sourceLabels: Readonly<Record<string, string>> | undefined,
-  options: { includeParent: boolean },
+  options: { includeParent: boolean; excludeHandoffChain?: boolean },
 ): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(sourceLabels ?? {})) {
     if (key === "context-handoff.from-agent") continue;
+    if (options.excludeHandoffChain && key === HANDOFF_HOP_LABEL) continue;
     if (!options.includeParent && (key === PARENT_AGENT_ID_LABEL || key === PARENT_SERVER_ID_LABEL)) {
       continue;
     }
@@ -1322,7 +1624,7 @@ async function cleanupAbortedSuccessor(params: {
 /**
  * 解析新会话的目标 provider/model、modeId 与 thinkingOptionId。
  * 切换 provider 时校验目标 provider 对 modeId 与 thinkingOptionId 的支持情况，避免不兼容参数导致创建失败。
- * 连续接力（nextHop >= 2）在显式配置为空且继承源模型时，对同 Provider 思考强度执行 xhigh -> high -> medium 安全降档。
+ * 子 Agent 连续接力（nextHop >= 2）在显式配置为空且继承源模型时，对同 Provider 思考强度执行 xhigh -> high -> medium 安全降档；主会话保持继承源会话思考强度不自动降档。
  */
 async function resolveTargetConfig(
   paseo: PaseoServerLike,
@@ -1416,9 +1718,12 @@ async function resolveTargetConfig(
   const sourceThinking = snapshot.effectiveThinkingOptionId ?? snapshot.thinkingOptionId ?? undefined;
   if (!thinkingOptionId && sourceThinking) {
     if (!switchedModel) {
-      // 当显式 providerModel 与显式 thinkingOptionId 均为空、未切换模型（继承源会话模型）且接力深度 >= 2 时，执行同 Provider 思考强度阶梯降档；业务背景：连续多跳降本防穿仓；影响范围：thinkingOptionId。
+      // 仅对子 Agent 在显式 providerModel 与显式 thinkingOptionId 均为空、未切换模型（继承源会话模型）且接力深度 >= 2 时执行同 Provider 思考强度阶梯降档；主会话保持原思考强度继承；影响范围：thinkingOptionId。
       const steppedDown =
-        !hasExplicitProviderModel && !hasExplicitThinking && nextHop >= 2
+        alignmentContext?.role === "subagent" &&
+        !hasExplicitProviderModel &&
+        !hasExplicitThinking &&
+        nextHop >= 2
           ? stepDownThinkingOption(sourceThinking)
           : undefined;
       // 命中可降档位时校验目标模型能力列表，绝不传入模型不支持的思考强度；影响范围：同 Provider 降档安全性。
@@ -1504,7 +1809,7 @@ async function createAgentWithThinkingFallback(
   cwd: string,
   options: AgentCreateOptionsLike,
   logger: Pick<Console, "info" | "warn" | "error">,
-): Promise<{ id: string }> {
+): Promise<AgentCreateResultLike> {
   const invokeCreate = async (createOpts: AgentCreateOptionsLike) => {
     if (workspaceId) {
       return paseo.workspaces.ref(workspaceId).agents.create(createOpts);
@@ -1530,22 +1835,39 @@ async function createAgentWithThinkingFallback(
 }
 
 /**
- * 使用固定 messageId 向接力会话投递首条交接 Prompt；首次失败时按同一 messageId 重试一次，保持幂等且不重复投递。
- * 业务背景：create 不再直带 prompt 以防首轮完成回调抢跑待办登记；影响范围：接力会话首条 Prompt 投递。
+ * 使用固定 messageId 向接力/Fork 会话投递首条消息（可选携带 chat_history 附件）；
+ * 首次失败时按同一 messageId 重试一次；仅在宿主/模型明确拒绝 attachments 参数时回退内联附带上下文。
  */
 async function sendInitialPromptWithRetry(
   session: AgentRefLike,
   prompt: string,
   messageId: string,
   logger: Pick<Console, "info" | "warn" | "error">,
+  attachments?: ReadonlyArray<AgentTextAttachmentLike>,
 ): Promise<void> {
+  const sendOpts = attachments && attachments.length > 0 ? { messageId, attachments } : { messageId };
   try {
-    await session.send(prompt, { messageId });
+    await session.send(prompt, sendOpts);
   } catch (firstError) {
     logger.warn(
       `[context-handoff] 投递接力首条 Prompt 失败 (${errorText(firstError)})，将使用固定 messageId=${messageId} 重试一次`,
     );
-    await session.send(prompt, { messageId });
+    try {
+      await session.send(prompt, sendOpts);
+    } catch (secondError) {
+      if (!attachments || attachments.length === 0) {
+        throw secondError;
+      }
+      const msg = errorText(secondError);
+      if (!/attachment|schema|unsupported|unrecognized/i.test(msg)) {
+        throw secondError;
+      }
+      logger.warn(
+        `[context-handoff] 宿主或模型拒绝 attachments (${msg})，回退为内联上下文附加首条消息`,
+      );
+      const inlinePrompt = `${attachments.map((a) => a.text).join("\n\n")}\n\n---\n\n${prompt}`;
+      await session.send(inlinePrompt, { messageId: `${messageId}-inline` });
+    }
   }
 }
 
@@ -2284,17 +2606,14 @@ export async function handleAgentTurnAfter(
   }
   if (isIgnoredHelperAgent(agent)) return;
 
-  // 仅当接力会话（successor）正常完成（completed）首轮时，才启动旧会话的延迟归档倒计时，避免失败/取消首轮误触发归档；影响范围：延迟归档首轮触发门控。
-  if (outcome.kind === "completed") {
-    // 在锁外先行激活待归档记录计时；影响范围：延迟归档激活。
-    await activatePendingArchivesForSuccessor(deps, agent.id, paseo, now);
-  }
-
   const settings = await deps.getSettings();
   if (!settings.enabled) return;
 
+  // 仅在确认首轮为正常 completed（非 /compact、非 transient_network/usage_limit、非过期/活跃冲突）后，才激活旧会话延迟归档计时。
+  let shouldActivateSuccessorArchives = false;
+
   await deps.store.withAgentLock(agent.id, async () => {
-    // 锁内重读最新存储配置并统一合并 AGENT_CTX_* 环境变量覆盖（优先级 process.env > .env > 存储设置 > 默认值）；业务背景：彻底消除设置页与 Hook 阈值分裂；影响范围：本次回合全部阈值判定。
+    // 锁内重读最新存储配置并统一合并 AGENT_CTX_* 环境变量覆盖（优先级 .env > process.env > 存储设置 > 默认值）；业务背景：保证外部改 .env 免重启即时生效并消除阈值分裂；影响范围：本次回合全部阈值判定。
     const storedSettings = await deps.getSettings();
     // 调用纯函数解析最终生效阈值及覆盖明细，不读取或打印任何非 AGENT_CTX_* 环境变量；影响范围：handoffThreshold 与 compactThreshold。
     const { settings: currentSettings, envOverrides } = resolveEffectiveSettings(
@@ -2309,8 +2628,10 @@ export async function handleAgentTurnAfter(
     const snapshot = refreshed?.agent ?? session.current();
     if (!snapshot) return;
     if (isIgnoredHelperAgent(agent, snapshot)) return;
+    // 锁内重读最新 pendingMidTurn，避免与刚登记的盘中取消竞争；影响范围：failed/canceled 承接。
+    const activePendingMidTurn = deps.midTurnTracker?.getPending(agent.id) ?? pendingMidTurn;
     // 构造用于日志展示的回合标识（failed/canceled 且事件未带 turnId 时回退 pending/unknown）；影响范围：诊断日志可读性。
-    const logTurnId = hasValidTurnId ? turnId! : (pendingMidTurn?.turnId ?? "unknown");
+    const logTurnId = hasValidTurnId ? turnId! : (activePendingMidTurn?.turnId ?? "unknown");
     // 初检会话是否已归档或已启动新活跃回合，命中时输出脱敏跳过日志并退出；业务背景：防止高上下文回合静默跳过在 daemon.log 零痕迹；影响范围：handleAgentTurnAfter 初检门控。
     if (snapshot.archivedAt || snapshot.activeTurn || session.archivedAt || session.activeTurn) {
       // 汇总脱敏跳过原因（archived / activeTurn）；业务背景：定位初检跳过根因；影响范围：handleAgentTurnAfter 诊断日志。
@@ -2332,6 +2653,7 @@ export async function handleAgentTurnAfter(
     const tailScan = await scanLatestRealTurnInTail(session.timeline);
     // 确定本轮用于幂等键、压缩检测与日志的权威回合 ID；影响范围：completed 严格校验与 failed/canceled 承接校验。
     let effectiveTurnId = hasValidTurnId ? turnId!.trim() : "";
+    let completionErrorKind: CompletionErrorKind = "none";
     // completed 回合沿用严格尾回合等值校验（防并发新 Turn 过期触发）；failed/canceled 回合在无更晚新回合或命中盘中 pending 时允许承接；业务背景：兼容 PreToolUse 阻断或盘中中断来不及写入尾页条目场景；影响范围：尾回合门控。
     if (outcome.kind === "completed") {
       // 校验当前 turnId 非空且严格等于跨页定位到的最新真实非插件回合 ID，否则输出含累计页数/条数的脱敏跳过日志并退出；业务背景：穿透纯插件尾页的同时严格保留并发新 Turn 防抖保护；影响范围：handleAgentTurnAfter 尾回合校验。
@@ -2346,20 +2668,39 @@ export async function handleAgentTurnAfter(
         // 严格跳过过期回合或未找到真实回合的场景，严禁放宽并发新 Turn 防抖保护；业务背景：防止旧回合触发过时 Handoff；影响范围：handleAgentTurnAfter。
         return;
       }
-      // 独立断网假完成守卫：仅在已确认的 completed 回合内执行，确保 failed/canceled 盘中超限承接不被跳过。
+      // 独立假完成与额度触顶分流守卫：仅在已确认的 completed 回合内执行，确保 failed/canceled 盘中超限承接不被跳过。
       const lastAssistantText = findLastNonEmptyAssistantText(tailScan.matchedEntries, effectiveTurnId);
-      if (lastAssistantText && isDisguisedNetworkCompletion(lastAssistantText)) {
+      completionErrorKind = lastAssistantText ? classifyCompletionError(lastAssistantText) : "none";
+      if (completionErrorKind === "transient_network") {
         deps.midTurnTracker?.clearPending(agent.id);
         logger.info(`[context-handoff] ${agent.id} 跳过回合 ${effectiveTurnId}：检测到伪装完成态断网告警`);
         return;
       }
+      if (completionErrorKind === "usage_limit") {
+        await handleUsageLimitDetected({
+          deps,
+          agent,
+          snapshot,
+          session,
+          effectiveTurnId,
+          reasonText: lastAssistantText!,
+          now,
+          logger,
+        });
+        return;
+      }
     } else {
+      // 当命中盘中 pending 且 turnId 匹配（或盘中快照未携带 turnId 置为 null）时，允许承接刚取消的当前回合；业务背景：避免刚启动即被纯取消尚未落盘条目被误判过期；影响范围：failed/canceled 过期防护。
+      const matchesPendingMidTurn = Boolean(
+        activePendingMidTurn &&
+          (activePendingMidTurn.turnId === null || activePendingMidTurn.turnId === effectiveTurnId),
+      );
       // 对于 failed/canceled 回合：若时间线尾页已推进到其他无关 turnId（且非当前挂起中断回合），则视作过期回合跳过；影响范围：failed/canceled 过期防护。
       if (
         effectiveTurnId &&
         tailScan.lastRealTurnId !== null &&
         tailScan.lastRealTurnId !== effectiveTurnId &&
-        pendingMidTurn?.turnId !== effectiveTurnId
+        !matchesPendingMidTurn
       ) {
         // 记录过期失败回合跳过日志；影响范围：诊断可观测性。
         logger.info(
@@ -2370,7 +2711,27 @@ export async function handleAgentTurnAfter(
       }
       // 当事件自身缺失 turnId 但命中盘中 pending 标记时，按 pending.turnId -> tailScan.lastRealTurnId -> 兜底时间戳键依次解析 effectiveTurnId；影响范围：幂等 key 与通知 ID 生成。
       if (!effectiveTurnId) {
-        effectiveTurnId = pendingMidTurn?.turnId || tailScan.lastRealTurnId || `midturn-${now.getTime()}`;
+        effectiveTurnId = activePendingMidTurn?.turnId || tailScan.lastRealTurnId || `midturn-${now.getTime()}`;
+      }
+      // failed 回合若明确命中 usage_limit 报错，同样跳过自动 Handoff 与 /compact 并写入额度恢复引导卡；影响范围：Phase 3 额度触顶分流。
+      if (outcome.kind === "failed") {
+        const failedMsg =
+          (typeof outcome.error?.message === "string" && outcome.error.message.trim()) ||
+          findLastNonEmptyAssistantText(tailScan.matchedEntries, effectiveTurnId) ||
+          "";
+        if (failedMsg && classifyCompletionError(failedMsg) === "usage_limit") {
+          await handleUsageLimitDetected({
+            deps,
+            agent,
+            snapshot,
+            session,
+            effectiveTurnId,
+            reasonText: failedMsg,
+            now,
+            logger,
+          });
+          return;
+        }
       }
     }
     // 尾页拉取后二次校验归档与活跃回合状态，命中时记录脱敏跳过日志并退出；业务背景：保留并发防抖并补齐可观测日志；影响范围：handleAgentTurnAfter 二次门控。
@@ -2381,6 +2742,13 @@ export async function handleAgentTurnAfter(
       logger.info(`[context-handoff] ${agent.id} 跳过回合 ${effectiveTurnId}：二次校验会话状态为 ${skipReason}`);
       // 保持二次并发防抖保护直接返回；业务背景：避免新回合已启动时仍执行 Handoff；影响范围：handleAgentTurnAfter。
       return;
+    }
+
+    // 使用跨页扫描命中的真实回合所在页 entries 判定本轮是否为 /compact 回合，避免末页仅含插件卡时漏判；业务背景：CR R3 跨页修复同步修正压缩回合识别数据源；影响范围：handleAgentTurnAfter 压缩复位与防重入。
+    const wasCompaction = isCompactionTurn(tailScan.matchedEntries, effectiveTurnId);
+    // 已通过尾回合校验及 classifyCompletionError 正常完成校验（且非 /compact），锁后可激活作为 successor 首轮的旧会话延迟归档计时。
+    if (outcome.kind === "completed" && !wasCompaction) {
+      shouldActivateSuccessorArchives = true;
     }
 
     const usedTokens = snapshot.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
@@ -2414,8 +2782,7 @@ export async function handleAgentTurnAfter(
         ? currentSettings.archiveOldSubagentOnHandoff
         : currentSettings.archiveOldMainOnHandoff;
 
-    // 使用跨页扫描命中的真实回合所在页 entries 判定本轮是否为 /compact 回合，避免末页仅含插件卡时漏判；业务背景：CR R3 跨页修复同步修正压缩回合识别数据源；影响范围：handleAgentTurnAfter 压缩复位与防重入。
-    const wasCompaction = isCompactionTurn(tailScan.matchedEntries, effectiveTurnId);
+    // wasCompaction 已于上方二次门控后完成判定；此处保留状态读取与原生切换兜底。
     let agentState = await deps.store.getAgentState(agent.id);
     // 提取当前回合所在会话的有效 provider 标识，供执行期原生切换兜底校验与状态追踪；影响范围：隐患 B 兜底与 lastProvider 持久化。
     const currentProvider = normalizeProviderId(snapshot.provider || agent.provider);
@@ -2517,6 +2884,50 @@ export async function handleAgentTurnAfter(
     // 记录本轮是否因竞态归档中止了投递/创建，若是则同步跳过 /compact 兜底；影响范围：竞态中止收口。
     let handoffAbortedDueToArchive = false;
 
+    const maybeAppendMessageHandoffAction = async (): Promise<void> => {
+      if (
+        outcome.kind !== "completed" ||
+        wasCompaction ||
+        completionErrorKind !== "none" ||
+        handoffDeliveredThisTurn ||
+        archivedOldNow ||
+        handoffAbortedDueToArchive ||
+        !currentSettings.showMessageHandoffAction ||
+        session.archivedAt ||
+        snapshot.archivedAt ||
+        snapshot.status === "closed"
+      ) {
+        return;
+      }
+      const assistantEntry = findLastAssistantEntryForTurn(tailScan.matchedEntries, effectiveTurnId);
+      if (!assistantEntry || assistantEntry.item.type !== "assistant_message") return;
+      const rawUpToSeq =
+        typeof assistantEntry.seqEnd === "number" && Number.isFinite(assistantEntry.seqEnd)
+          ? assistantEntry.seqEnd
+          : assistantEntry.seqStart;
+      if (!Number.isInteger(rawUpToSeq) || rawUpToSeq < 0) return;
+      const text = typeof assistantEntry.item.text === "string" ? assistantEntry.item.text.trim() : "";
+      if (!text) return;
+
+      const actionData: MessageHandoffActionData = {
+        sourceAgentId: agent.id,
+        upToSeq: rawUpToSeq,
+        turnId: effectiveTurnId,
+        preview: redactSecrets(text).slice(0, 120),
+      };
+      await session.timeline
+        .append({
+          type: "plugin",
+          id: `context-handoff-msg-action-${agent.id}-${effectiveTurnId}`,
+          kind: MESSAGE_HANDOFF_ACTION_KIND,
+          version: MESSAGE_HANDOFF_ACTION_VERSION,
+          data: actionData,
+        })
+        .catch((err) => {
+          logger.warn(`[context-handoff] 追加消息级 Handoff 动作卡失败 (${agent.id}):`, errorText(err));
+        });
+    };
+
     // 先于 handoffDone 门禁检查「已建 successor 但首条 Prompt 尚未被宿主接受」的待投递状态，复用同一 successorId + messageId 恢复投递；影响范围：双失败与崩溃后旧会话次轮恢复。
     if (agentState.pendingInitialPrompt && !skipPendingRedelivery) {
       try {
@@ -2557,6 +2968,7 @@ export async function handleAgentTurnAfter(
     if (wasCompaction) return;
     // 若非 /compact 回合且上下文用量缺失或 <= 0，输出脱敏诊断日志并跳过阈值判定；业务背景：避免高上下文回合因 lastUsage 未回传在 daemon.log 零痕迹；影响范围：handleAgentTurnAfter 阈值判定前置门控。
     if (!Number.isFinite(usedTokens) || usedTokens <= 0) {
+      await maybeAppendMessageHandoffAction();
       // 记录脱敏无用量跳过日志（仅含 agent.id、turnId 与 usedTokens）；业务背景：便于快速排查 provider 未上报 usage 导致的未触发；影响范围：用量缺失诊断日志。
       logger.info(`[context-handoff] ${agent.id} 跳过回合 ${effectiveTurnId}：上下文用量缺失或无效（usedTokens=${usedTokens}）`);
       // 安全退出，不进入 Handoff 与 /compact 阈值判断；业务背景：防止无效用量误算或多余存储查询；影响范围：handleAgentTurnAfter。
@@ -2572,6 +2984,7 @@ export async function handleAgentTurnAfter(
       !agentState.pendingInitialPrompt &&
       isSubagentFinalDeliveryCompleted(tailScan.matchedEntries, effectiveTurnId)
     ) {
+      await maybeAppendMessageHandoffAction();
       // 清理盘中 pending 标记并输出可观测跳过日志；影响范围：诊断可观测性。
       deps.midTurnTracker?.clearPending(agent.id);
       logger.info(
@@ -2585,7 +2998,7 @@ export async function handleAgentTurnAfter(
       try {
         const workspaceId = snapshot.workspaceId ?? agent.workspaceId ?? null;
         const cwd = snapshot.cwd || agent.cwd;
-        const { entries, headEntries, epoch: windowEpoch } = await fetchTimelineWindow(session.timeline);
+        const { entries, headEntries, headTrusted, epoch: windowEpoch } = await fetchTimelineWindow(session.timeline);
 
         const extractionInput = {
           agentId: agent.id,
@@ -2601,13 +3014,29 @@ export async function handleAgentTurnAfter(
           now,
         };
 
-        const extracted = buildExtractedContext(extractionInput, entries, headEntries);
+        const extracted = buildExtractedContext(extractionInput, entries, headEntries, { headTrusted });
         const handoffFilePath = await deps.store.writeHandoffTranscript(
           agent.id,
           extracted.transcriptMarkdown,
           now,
         );
-        const handoffPrompt = buildHandoffPrompt(extractionInput, extracted, handoffFilePath);
+        // Phase 1 双层快照：同步落盘 48KB 详档并 fail-open 读取 L2 约束账本，一并注入 focused 自动交接 Prompt。
+        const fullTranscriptPath = await writeFullTranscriptSafe(
+          deps,
+          agent.id,
+          extracted.fullTranscriptMarkdown,
+          now,
+          logger,
+        );
+        // 计算本次接力的连续跳数，供 buildHandoffPrompt 注入长链收敛提醒、resolveTargetConfig 阶梯降档与写入标签共用；影响范围：nextHop。
+        const nextHop = resolveNextHandoffHop(snapshot);
+        const constraintLedger = await readLedgerContextSafe(deps, agent.id, logger);
+        const handoffPrompt = buildHandoffPrompt(extractionInput, extracted, handoffFilePath, {
+          mode: "focused",
+          fullTranscriptPath,
+          constraintLedger,
+          nextHop,
+        });
         // 传入当前会话 role，确保主控旧标题行首历史角色标签（如 [cr]）被剥离而不透传给新主控；影响范围：Handoff 新会话标题
         const newTitle = buildHandoffTitle(extractionInput.title, extracted.rolePrefix, agent.id, role);
 
@@ -2624,8 +3053,6 @@ export async function handleAgentTurnAfter(
                 thinkingOptionId: currentSettings.mainHandoffThinkingOptionId,
               };
 
-        // 计算本次接力的连续跳数，传入 resolveTargetConfig 用于同 Provider 多跳思考强度降档与写入标签；影响范围：新会话模型配置与 hop 标签。
-        const nextHop = resolveNextHandoffHop(snapshot);
         // 透传角色、原会话标题、接力跳数与可选 Paseo 配置路径，供 resolveTargetConfig 在 [rd]/[fe] 子 Agent 继承路径执行同 Provider 模型对齐与连续接力降档；影响范围：新接力会话模型解析。
         const { config, resolvedProviderModel, modelAlignmentNote } = await resolveTargetConfig(
           paseo,
@@ -2846,13 +3273,89 @@ export async function handleAgentTurnAfter(
         logger.error(`[context-handoff] 发送 /compact 兜底失败 (${agent.id}):`, errorText(err));
       }
     }
+
+    await maybeAppendMessageHandoffAction();
   });
+
+  // 仅当确认接力会话首轮为正常 completed（已排除 transient_network / usage_limit / /compact）后，才启动旧会话延迟归档计时。
+  if (shouldActivateSuccessorArchives) {
+    await activatePendingArchivesForSuccessor(deps, agent.id, paseo, now);
+  }
 
   // 若旧会话此前因 activeTurn 延后过已到期的延迟归档，在本轮结束后立即补执行一次归档核对；影响范围：activeTurn 延后收口。
   const pendingSelf = await deps.store.getPendingArchive(agent.id);
   if (pendingSelf && pendingSelf.dueAt !== null && pendingSelf.dueAt <= now.getTime()) {
     await executePendingArchive(deps, agent.id, paseo);
   }
+}
+
+// 盘中防穿仓调用 paseo agent stop 的超时上限（10s）；影响范围：defaultMidTurnExecFile。
+const MID_TURN_STOP_TIMEOUT_MS = 10_000;
+
+/** 默认无 shell 子进程执行器，供盘中防穿仓调用 paseo agent stop 纯取消回合；影响范围：cancelActiveTurnForMidTurn。 */
+async function defaultMidTurnExecFile(
+  file: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; timeout?: number; windowsHide?: boolean },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    nodeExecFile(
+      file,
+      args,
+      {
+        encoding: "utf8",
+        env: options.env,
+        timeout: options.timeout,
+        windowsHide: options.windowsHide,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
+      },
+    );
+  });
+}
+
+/**
+ * 盘中防穿仓纯取消当前活跃回合（绝不通过 send(..., { activeTurnBehavior: "interrupt" }) 发送新 USER_INPUT）：
+ * 1) 优先使用注入的 deps.cancelAgent；
+ * 2) 其次使用 session.cancel()（兼容未来 SDK 暴露 cancel）；
+ * 3) 默认回退无 shell 调用 `paseo [--home <PASEO_HOME>] agent stop <agentId>`（剥离 PASEO_HOST 防目标冲突）。
+ * 业务背景：消除盘中预警触发额外新 Turn 导致 33%-42% 概率 cr=0 冷缓存与 activeTurn 抢跑跳过；影响范围：handleAgentUpdateForMidTurn。
+ */
+async function cancelActiveTurnForMidTurn(
+  deps: HandoffEngineDeps,
+  paseo: PaseoServerLike,
+  agentId: string,
+): Promise<string> {
+  if (typeof deps.cancelAgent === "function") {
+    await deps.cancelAgent(agentId);
+    return "deps.cancelAgent";
+  }
+  const session = paseo.agents.ref(agentId);
+  if (typeof session.cancel === "function") {
+    await session.cancel();
+    return "session.cancel";
+  }
+  const env = deps.env ?? process.env;
+  const paseoBin = env.PASEO_CLI?.trim() || "paseo";
+  const paseoHome = env.PASEO_HOME?.trim();
+  const args = paseoHome ? ["--home", paseoHome, "agent", "stop", agentId] : ["agent", "stop", agentId];
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+  // 若显式走本地 --home，剥离 PASEO_HOST 避免 Paseo CLI 报 TARGET_AMBIGUOUS；影响范围：paseo agent stop。
+  if (paseoHome) {
+    delete childEnv.PASEO_HOST;
+  }
+  const execFileFn = deps.execFile ?? defaultMidTurnExecFile;
+  await execFileFn(paseoBin, args, {
+    env: childEnv,
+    timeout: MID_TURN_STOP_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return "paseo-agent-stop";
 }
 
 /**
@@ -2964,18 +3467,10 @@ export async function handleAgentUpdateForMidTurn(
       requestedAtMs: now.getTime(),
     });
 
-    // 构造单次优雅让出回合提示，要求停止继续调用工具并结束当前回合以便自动接力；影响范围：盘中中断提示文本。
-    const interruptMessage = [
-      `[Context Handoff 盘中防穿仓预警] 当前上下文用量已达 ${usedTokens.toLocaleString("en-US")} tokens（>= 预警线 ${Math.ceil(midTurnThreshold).toLocaleString("en-US")} tokens）。`,
-      "请立即停止继续调用工具并结束当前回合，以便系统自动执行 Context Handoff 交接至新会话。",
-    ].join("\n");
-    // 通过 activeTurnBehavior: "interrupt" 发送单次优雅让出回合信号（带幂等 messageId）；影响范围：打断长工具循环。
-    await paseo.agents.ref(snapshot.id).send(interruptMessage, {
-      messageId: `context-handoff-midturn:${snapshot.id}:${turnKey}`,
-      activeTurnBehavior: "interrupt",
-    });
+    // 纯取消当前活跃回合（不发新 USER_INPUT，消除 33%-42% cr=0 冷缓存惩罚与 activeTurn 抢跑）；由随后到来的 agent.turn.after(canceled) 承接自动 Handoff；影响范围：handleAgentUpdateForMidTurn。
+    const cancelMethod = await cancelActiveTurnForMidTurn(deps, paseo, snapshot.id);
     logger.info(
-      `[context-handoff] 盘中防穿仓触发：${role} ${snapshot.id} (turn=${turnKey}, usedTokens=${usedTokens} >= ${Math.ceil(midTurnThreshold)})，已发送单次优雅让出回合信号`,
+      `[context-handoff] 盘中防穿仓触发：${role} ${snapshot.id} (turn=${turnKey}, usedTokens=${usedTokens} >= ${Math.ceil(midTurnThreshold)})，已通过 ${cancelMethod} 纯取消当前回合`,
     );
     return true;
   } catch (error) {
@@ -3054,4 +3549,611 @@ export function startMidTurnProtection(deps: HandoffEngineDeps, paseo: PaseoServ
       releaseListSubscription = null;
     }
   };
+}
+
+/** 兼容提取 Paseo agents.list 返回条目中的 AgentSnapshotLike（支持 { agent } 与扁平快照）。 */
+function unwrapAgentListEntry(raw: unknown): AgentSnapshotLike | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as { agent?: unknown; id?: unknown };
+  if (candidate.agent && typeof candidate.agent === "object" && typeof (candidate.agent as { id?: unknown }).id === "string") {
+    return candidate.agent as AgentSnapshotLike;
+  }
+  if (typeof candidate.id === "string") {
+    return candidate as unknown as AgentSnapshotLike;
+  }
+  return null;
+}
+
+function toHandoffSessionSummary(
+  snap: AgentSnapshotLike,
+  includeSubagents: boolean,
+): HandoffSessionSummary | null {
+  if (snap.archivedAt || snap.status === "closed") return null;
+  const hookAgentLike: TurnAfterEvent["agent"] = {
+    id: snap.id,
+    workspaceId: snap.workspaceId ?? null,
+    parentAgentId: snap.parentAgentId ?? null,
+    provider: snap.provider,
+    cwd: snap.cwd,
+    title: snap.title ?? null,
+    background: Boolean(snap.background),
+    metadata: (snap.metadata ?? {}) as Record<string, JsonValue>,
+    ...(snap.labels ? { labels: snap.labels } : {}),
+  };
+  if (isIgnoredHelperAgent(hookAgentLike, snap)) return null;
+  const parentId = resolveParentAgentId(hookAgentLike, snap);
+  const role = resolveSessionRole(hookAgentLike, snap, parentId);
+  if (!includeSubagents && role === "subagent") return null;
+  return {
+    id: snap.id,
+    title: snap.title ?? null,
+    provider: snap.provider,
+    model: snap.model ?? null,
+    role,
+    workspaceId: snap.workspaceId ?? null,
+    cwd: snap.cwd,
+    usedTokens: snap.lastUsage?.contextWindowUsedTokens ?? 0,
+    maxTokens: snap.lastUsage?.contextWindowMaxTokens ?? null,
+    updatedAt: typeof snap.updatedAt === "string" ? snap.updatedAt : "",
+    status: snap.status ?? null,
+    tailSeq: null,
+    isActive: Boolean(snap.activeTurn) || snap.status === "running",
+  };
+}
+
+/** 列出当前可用于手动 Handoff 的非归档活跃会话列表（按更新时间倒序；支持 includeAgentId 补充拉取超百名录外的活跃会话）。 */
+export async function listHandoffSessions(
+  deps: HandoffEngineDeps,
+  input: { includeSubagents?: boolean; includeAgentId?: string },
+  paseo: PaseoServerLike,
+): Promise<{ sessions: HandoffSessionSummary[] }> {
+  const logger = deps.logger ?? console;
+  const includeSubagents = input.includeSubagents !== false;
+  const sessions: HandoffSessionSummary[] = [];
+  const seenIds = new Set<string>();
+
+  if (typeof paseo.agents.list === "function") {
+    let entries: unknown[] = [];
+    try {
+      const res = (await paseo.agents.list({ limit: 100 })) as { entries?: unknown[] } | null;
+      if (Array.isArray(res?.entries)) {
+        entries = res.entries;
+      }
+    } catch (err) {
+      logger.warn("[context-handoff] 获取手动 Handoff 会话列表失败:", errorText(err));
+      return { sessions: [] };
+    }
+
+    for (const raw of entries) {
+      const snap = unwrapAgentListEntry(raw);
+      if (!snap) continue;
+      const summary = toHandoffSessionSummary(snap, includeSubagents);
+      if (!summary || seenIds.has(summary.id)) continue;
+      seenIds.add(summary.id);
+      sessions.push(summary);
+    }
+  }
+
+  const extraId = input.includeAgentId?.trim();
+  if (extraId && !seenIds.has(extraId) && typeof paseo.agents.ref === "function") {
+    try {
+      const extraRef = paseo.agents.ref(extraId);
+      const refreshed = await extraRef.refresh().catch(() => null);
+      const snap = refreshed?.agent ?? extraRef.current();
+      if (snap) {
+        const summary = toHandoffSessionSummary(snap, includeSubagents);
+        if (summary) {
+          seenIds.add(summary.id);
+          sessions.push(summary);
+        }
+      }
+    } catch (err) {
+      logger.warn(`[context-handoff] 补充拉取指定源会话 ${extraId} 失败:`, errorText(err));
+    }
+  }
+
+  sessions.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+  return { sessions };
+}
+
+/** 在 avoidSourceAgent 开启时选取与源会话异构且可用的目标 provider/model。 */
+async function resolveHeterogeneousTarget(
+  paseo: PaseoServerLike,
+  sourceProvider: string,
+  logger: Pick<Console, "info" | "warn" | "error">,
+): Promise<string | null> {
+  const sourceNorm = normalizeProviderId(sourceProvider);
+  if (!paseo.providers?.listAvailable) {
+    return null;
+  }
+  try {
+    const availableRes = await paseo.providers.listAvailable();
+    const candidate = (availableRes.providers ?? []).find(
+      (entry) => entry.available && normalizeProviderId(entry.provider) !== sourceNorm,
+    );
+    if (!candidate) return null;
+    if (paseo.providers.listModels) {
+      try {
+        const modelsRes = await paseo.providers.listModels(candidate.provider);
+        const selectable = (modelsRes.models ?? []).filter((m) => m.isSelectable !== false);
+        const preferred = selectable.find((m) => m.isDefault) ?? selectable[0];
+        if (preferred?.id) {
+          return `${candidate.provider}/${preferred.id}`;
+        }
+      } catch (err) {
+        logger.warn(`[context-handoff] 查询异构 provider (${candidate.provider}) 模型失败，回退默认:`, errorText(err));
+      }
+    }
+    return candidate.provider;
+  } catch (err) {
+    logger.warn("[context-handoff] 查询可用 provider 列表失败:", errorText(err));
+    return null;
+  }
+}
+
+async function isCreatedAgentArchived(
+  paseo: PaseoServerLike,
+  created: AgentCreateResultLike,
+): Promise<boolean> {
+  if (created.archivedAt || created.status === "closed") {
+    return true;
+  }
+  if (typeof paseo.agents?.ref !== "function") {
+    return false;
+  }
+  try {
+    const ref = paseo.agents.ref(created.id);
+    if (ref.archivedAt) {
+      return true;
+    }
+    const cur = ref.current?.();
+    if (cur && cur.id === created.id && (cur.archivedAt || cur.status === "closed")) {
+      return true;
+    }
+    if (typeof ref.refresh === "function") {
+      const refreshed = await ref.refresh().catch(() => null);
+      const agent = refreshed?.agent;
+      if (agent && agent.id === created.id && (agent.archivedAt || agent.status === "closed")) {
+        return true;
+      }
+    }
+  } catch {
+    // 忽略探测异常，交由后续流程继续
+  }
+  return false;
+}
+
+async function cleanupManualOrphanSuccessor(
+  paseo: PaseoServerLike,
+  successorId: string,
+  logger: Pick<Console, "info" | "warn" | "error">,
+  reason: string,
+): Promise<void> {
+  try {
+    const successorSession = paseo.agents.ref(successorId);
+    const succSnap = await successorSession.refresh().catch(() => null);
+    if (!succSnap?.agent?.archivedAt && !successorSession.archivedAt) {
+      await successorSession.archive();
+    }
+    logger.info(`[context-handoff] ${reason}，已清理孤儿手动接力会话 ${successorId}`);
+  } catch (err) {
+    logger.warn(`[context-handoff] 清理孤儿手动接力会话 ${successorId} 失败:`, errorText(err));
+  }
+}
+
+/** 计算手动交接源会话尾页真实非插件最大序号（忽略 item.type === "plugin" 条目），供入口与阶段复核共用；影响范围：triggerManualHandoff expectedTailSeq 校验。 */
+function extractManualSourceTailSeq(page: TimelinePageLike): number | null {
+  let maxSeq: number | null = null;
+  for (const entry of page.entries) {
+    if (!entry || (entry.item as { type?: unknown } | undefined)?.type === "plugin") {
+      continue;
+    }
+    const candidate =
+      typeof entry.seqEnd === "number" && Number.isFinite(entry.seqEnd) ? entry.seqEnd : entry.seqStart;
+    if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      maxSeq = maxSeq === null ? candidate : Math.max(maxSeq, candidate);
+    }
+  }
+  return maxSeq;
+}
+
+async function verifyExpectedTailSeq(
+  oldSession: AgentRefLike,
+  expectedTailSeq: number,
+): Promise<{ ok: true } | { ok: false; code: "tail_changed" | "failed"; error: string }> {
+  try {
+    const tailPage = await oldSession.timeline.refetch({ direction: "tail", limit: 20 });
+    const actualTailSeq = extractManualSourceTailSeq(tailPage);
+    if (actualTailSeq !== expectedTailSeq) {
+      return {
+        ok: false,
+        code: "tail_changed",
+        error: "源会话时间线已有新消息进展，请刷新后重试",
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      code: "failed",
+      error: `校验源会话时间线状态失败: ${errorText(err)}`,
+    };
+  }
+}
+
+async function verifyManualSourceStillValid(params: {
+  oldSession: AgentRefLike;
+  sourceAgentId: string;
+  expectedProviderNorm?: string;
+  initialProviderNorm?: string;
+  expectedTailSeq?: number;
+}): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      code: "not_found" | "archived" | "provider_changed" | "tail_changed" | "failed";
+      error: string;
+    }
+> {
+  const { oldSession, sourceAgentId, expectedProviderNorm, initialProviderNorm, expectedTailSeq } = params;
+  let refreshed: { agent?: AgentSnapshotLike | null } | null = null;
+  try {
+    refreshed = await oldSession.refresh();
+  } catch (err) {
+    return {
+      ok: false,
+      code: "failed",
+      error: `复核源会话状态失败: ${errorText(err)}`,
+    };
+  }
+  const latest = refreshed?.agent ?? oldSession.current();
+  if (!latest) {
+    return { ok: false, code: "not_found", error: `未找到源会话 ${sourceAgentId}` };
+  }
+  if (latest.archivedAt || oldSession.archivedAt || latest.status === "closed") {
+    return { ok: false, code: "archived", error: "源会话在准备 Fork 期间已归档或关闭，无法执行 Fork" };
+  }
+  const actualNorm = normalizeProviderId(latest.provider);
+  const expectedNorm = expectedProviderNorm ?? initialProviderNorm;
+  if (expectedNorm && actualNorm && expectedNorm !== actualNorm) {
+    return {
+      ok: false,
+      code: "provider_changed",
+      error: `源会话 Provider 已变更为 ${latest.provider}，请刷新后重试`,
+    };
+  }
+  if (expectedTailSeq !== undefined) {
+    const tailCheck = await verifyExpectedTailSeq(oldSession, expectedTailSeq);
+    if (!tailCheck.ok) {
+      return tailCheck;
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * 执行手动独立 Fork 流程（支持全会话/消息级 upToSeq 截断、运行中随时 Fork、异构 Provider 切换与双模式启动）：
+ * - 绝不写双向 HANDOFF_NOTICE_KIND、绝不写 from-agent/hop/parent 标签、绝不归档原会话、绝不向父 Agent 发接管通知；
+ * - nextMessage 留空时仅创建空闲新会话并登记 forkAttachment 供前端自动挂入输入框（launchMode: "idle_attached"）；
+ * - nextMessage 非空时创建新会话并以 text/plain chat_history 附件随用户首条消息发送（launchMode: "sent"）。
+ * - 绝不修改自动阈值状态机的 handoffDone / pendingInitialPrompt。
+ */
+export async function triggerManualHandoff(
+  deps: HandoffEngineDeps,
+  input: TriggerManualHandoffInput,
+  paseo: PaseoServerLike,
+): Promise<TriggerManualHandoffOutput> {
+  const logger = deps.logger ?? console;
+  const now = deps.now ? deps.now() : new Date();
+  const sourceAgentId = input.sourceAgentId.trim();
+
+  return deps.store.withAgentLock(sourceAgentId, async (): Promise<TriggerManualHandoffOutput> => {
+    const intentMap = getManualIntentMap(deps);
+    const cacheKey = input.intentKey ? `${sourceAgentId}:${input.intentKey}` : null;
+    if (cacheKey) {
+      const cached = intentMap.get(cacheKey);
+      if (cached && cached.ok) {
+        return { ...cached, deduplicated: true };
+      }
+    }
+
+    const oldSession = paseo.agents.ref(sourceAgentId);
+    const refreshed = await oldSession.refresh().catch(() => null);
+    const snapshot = refreshed?.agent ?? oldSession.current();
+    if (!snapshot) {
+      return { ok: false, code: "not_found", error: `未找到源会话 ${sourceAgentId}` };
+    }
+    if (snapshot.archivedAt || oldSession.archivedAt || snapshot.status === "closed") {
+      return { ok: false, code: "archived", error: "源会话已归档或关闭，无法执行 Fork" };
+    }
+
+    if (input.expectedProvider && input.expectedProvider.trim()) {
+      const expectedNorm = normalizeProviderId(input.expectedProvider);
+      const actualNorm = normalizeProviderId(snapshot.provider);
+      if (expectedNorm && actualNorm && expectedNorm !== actualNorm) {
+        return {
+          ok: false,
+          code: "provider_changed",
+          error: `源会话 Provider 已变更为 ${snapshot.provider}，请刷新后重试`,
+        };
+      }
+    }
+
+    if (input.expectedTailSeq !== undefined) {
+      const entryTailCheck = await verifyExpectedTailSeq(oldSession, input.expectedTailSeq);
+      if (!entryTailCheck.ok) {
+        return entryTailCheck;
+      }
+    }
+
+    const hookAgentLike: TurnAfterEvent["agent"] = {
+      id: snapshot.id,
+      workspaceId: snapshot.workspaceId ?? null,
+      parentAgentId: snapshot.parentAgentId ?? null,
+      provider: snapshot.provider,
+      cwd: snapshot.cwd,
+      title: snapshot.title ?? null,
+      background: Boolean(snapshot.background),
+      metadata: (snapshot.metadata ?? {}) as Record<string, JsonValue>,
+      ...(snapshot.labels ? { labels: snapshot.labels } : {}),
+    };
+    const parentId = resolveParentAgentId(hookAgentLike, snapshot);
+    const role = resolveSessionRole(hookAgentLike, snapshot, parentId);
+    const sourceProviderNorm = normalizeProviderId(snapshot.provider);
+
+    let configuredProviderModel = "";
+    const rawTargetProvider = input.targetProvider?.trim() ?? "";
+    const rawTargetModel = input.targetModel?.trim() ?? "";
+    if (rawTargetProvider) {
+      if (rawTargetModel) {
+        const parsedBase = parseProviderModel(rawTargetProvider);
+        configuredProviderModel = `${parsedBase.provider || rawTargetProvider}/${rawTargetModel}`;
+      } else {
+        configuredProviderModel = rawTargetProvider;
+      }
+      const selectedProviderNorm = normalizeProviderId(parseProviderModel(configuredProviderModel).provider);
+      if (input.avoidSourceAgent && selectedProviderNorm === sourceProviderNorm) {
+        const alt = await resolveHeterogeneousTarget(paseo, snapshot.provider, logger);
+        if (!alt) {
+          return {
+            ok: false,
+            code: "invalid_target",
+            error: `已开启避开当前 Provider，但未找到除 ${snapshot.provider} 之外的可用异构 Provider`,
+          };
+        }
+        configuredProviderModel = alt;
+      }
+    } else if (input.avoidSourceAgent) {
+      const alt = await resolveHeterogeneousTarget(paseo, snapshot.provider, logger);
+      if (!alt) {
+        return {
+          ok: false,
+          code: "invalid_target",
+          error: `未找到可避开当前 Provider (${snapshot.provider}) 的其他可用 Provider`,
+        };
+      }
+      configuredProviderModel = alt;
+    }
+
+    try {
+      // Fork 始终创建同工作区独立顶层 main 会话，不走子 Agent 接力 Profile 对齐与多跳降档。
+      const { config, resolvedProviderModel } = await resolveTargetConfig(
+        paseo,
+        snapshot,
+        {
+          providerModel: configuredProviderModel,
+          modeId: input.targetModeId?.trim() ?? "",
+          thinkingOptionId: input.targetThinking?.trim() ?? "",
+        },
+        logger,
+        {
+          role: "main",
+          sourceTitle: snapshot.title ?? null,
+          paseoConfigPath: deps.paseoConfigPath,
+          nextHop: 1,
+        },
+      );
+
+      const { entries, headEntries, headTrusted } = await fetchTimelineWindow(oldSession.timeline, {
+        ...(input.upToSeq !== undefined ? { upToSeq: input.upToSeq } : {}),
+      });
+      const usedTokens =
+        snapshot.lastUsage?.contextWindowUsedTokens ?? oldSession.lastUsage?.contextWindowUsedTokens ?? 0;
+      const workspaceId = snapshot.workspaceId ?? null;
+      const cwd = snapshot.cwd;
+      const extractionInput = {
+        agentId: sourceAgentId,
+        role,
+        parentAgentId: null,
+        provider: snapshot.provider,
+        model: snapshot.model ?? null,
+        workspaceId,
+        cwd,
+        title: snapshot.title ?? null,
+        usedTokens,
+        now,
+      };
+      const extracted = buildExtractedContext(extractionInput, entries, headEntries, { headTrusted });
+      const handoffFilePath = await deps.store.writeHandoffTranscript(
+        sourceAgentId,
+        extracted.transcriptMarkdown,
+        now,
+      );
+      const fullTranscriptPath = await writeFullTranscriptSafe(
+        deps,
+        sourceAgentId,
+        extracted.fullTranscriptMarkdown,
+        now,
+        logger,
+      );
+      const constraintLedger =
+        input.upToSeq !== undefined
+          ? extractLedgerContextFromEntries([...headEntries, ...entries])
+          : await readLedgerContextSafe(deps, sourceAgentId, logger);
+      const mode = input.mode ?? "focused";
+      const forkContextText = buildForkContextAttachmentText(extractionInput, extracted, handoffFilePath, {
+        mode,
+        fullTranscriptPath,
+        constraintLedger,
+        upToSeq: input.upToSeq,
+      });
+      const newTitle = buildForkTitle(extractionInput.title, sourceAgentId);
+
+      // 严格排除接力链与父子归属标签，强制标记独立顶层 main 会话。
+      const labels = copyCarriedLabels(snapshot.labels, { includeParent: false, excludeHandoffChain: true });
+      labels[SESSION_ROLE_LABEL] = "main";
+
+      const expectedProviderNorm = input.expectedProvider?.trim()
+        ? normalizeProviderId(input.expectedProvider)
+        : undefined;
+      const preCreateCheck = await verifyManualSourceStillValid({
+        oldSession,
+        sourceAgentId,
+        expectedProviderNorm,
+        initialProviderNorm: sourceProviderNorm,
+        expectedTailSeq: input.expectedTailSeq,
+      });
+      if (!preCreateCheck.ok) {
+        return preCreateCheck;
+      }
+
+      const opKey = input.intentKey || `fork-${now.getTime()}`;
+      const encodedSource = encodeURIComponent(sourceAgentId);
+      const encodedOpKey = encodeURIComponent(opKey);
+      const revKey = `${encodedSource}:${encodedOpKey}`;
+      const currentRev = getManualRevokedRevisions(deps).get(revKey) ?? 0;
+      // 使用结构化 percent-encoding 分隔 source、opKey 与创建代次，消除 intentKey 含 "-r1"/":" 等后缀时的键空间碰撞。
+      const forkIdempotencyKey = `context-handoff-fork:v2:${encodedSource}:${encodedOpKey}:r${currentRev}`;
+      const forkInitMessageId = `context-handoff-fork-init:v2:${encodedSource}:${encodedOpKey}:r${currentRev}`;
+      let createdTargetId: string | null = null;
+      let createdRevoked = false;
+      let sendAttempted = false;
+      try {
+        const created = await createAgentWithThinkingFallback(
+          paseo,
+          workspaceId,
+          cwd,
+          {
+            idempotencyKey: forkIdempotencyKey,
+            config,
+            title: newTitle,
+            labels,
+          },
+          logger,
+        );
+        createdTargetId = created.id;
+
+        if (await isCreatedAgentArchived(paseo, created)) {
+          bumpManualRevokedRevision(deps, revKey);
+          createdRevoked = true;
+          return {
+            ok: false,
+            code: "failed",
+            error: "创建返回已归档的历史目标会话，已重置创建代次，请重试",
+          };
+        }
+
+        const preSendCheck = await verifyManualSourceStillValid({
+          oldSession,
+          sourceAgentId,
+          expectedProviderNorm,
+          initialProviderNorm: sourceProviderNorm,
+          expectedTailSeq: input.expectedTailSeq,
+        });
+        if (!preSendCheck.ok) {
+          bumpManualRevokedRevision(deps, revKey);
+          createdRevoked = true;
+          await cleanupManualOrphanSuccessor(paseo, created.id, logger, preSendCheck.error);
+          return preSendCheck;
+        }
+
+        const shortTargetId = created.id.slice(0, 8) || "fork";
+        const shortSourceId = sourceAgentId.slice(0, 8) || "source";
+        const textBytes = Buffer.byteLength(forkContextText, "utf8");
+        const sizeLabel = textBytes >= 1024 ? `${(textBytes / 1024).toFixed(1)}KB` : `${textBytes}B`;
+        const forkAttachment: PluginAttachmentItem = {
+          id: `${FORK_CONTEXT_SOURCE_ID}:${created.id}`,
+          identifier: `fork-${shortTargetId}`,
+          title: newTitle,
+          subtitle: `来自 ${shortSourceId} · ${resolvedProviderModel} · ${sizeLabel}`,
+          url: `https://paseo.local/plugins/context-handoff/forks/${encodeURIComponent(created.id)}`,
+          text: forkContextText,
+          resourceType: "context-handoff-fork-context",
+        };
+
+        const trimmedNext = input.nextMessage?.trim() ?? "";
+        const launchMode: "idle_attached" | "sent" = trimmedNext ? "sent" : "idle_attached";
+        if (trimmedNext) {
+          const successorSession = paseo.agents.ref(created.id);
+          // 标记已进入首条消息投递：此后若发生确认超时等未知结果异常，不得归档目标或更换创建代次。
+          sendAttempted = true;
+          await sendInitialPromptWithRetry(
+            successorSession,
+            trimmedNext,
+            forkInitMessageId,
+            logger,
+            [
+              {
+                type: "text",
+                mimeType: "text/plain",
+                contextKind: "chat_history",
+                title: forkAttachment.title,
+                text: forkContextText,
+              },
+            ],
+          );
+        }
+
+        recordForkAttachmentCache(deps, {
+          targetAgentId: created.id,
+          sourceAgentId,
+          cwd,
+          item: forkAttachment,
+        });
+
+        const successResult: TriggerManualHandoffOutput = {
+          ok: true,
+          launchMode,
+          sourceAgentId,
+          targetAgentId: created.id,
+          resolvedProviderModel,
+          handoffFilePath,
+          fullTranscriptPath,
+          archivedSource: false,
+          forkAttachment,
+        };
+        if (cacheKey) {
+          if (intentMap.size >= 200) {
+            const oldestKey = intentMap.keys().next().value;
+            if (oldestKey) intentMap.delete(oldestKey);
+          }
+          intentMap.set(cacheKey, successResult);
+        }
+        logger.info(
+          `[context-handoff] 独立 Fork 完成 (${launchMode}): ${sourceAgentId} -> ${created.id} (${resolvedProviderModel})${input.upToSeq !== undefined ? ` [upToSeq=${input.upToSeq}]` : ""}`,
+        );
+        return successResult;
+      } catch (err) {
+        // 仅在尚未进入首条消息发送阶段时，目标会话才确认为未使用孤儿，可安全归档并递增创建代次；
+        // 已进入发送后结果未知（如宿主已接收但确认超时），保留目标与同键以便重试收敛而非取消运行中回合或重复执行。
+        if (createdTargetId && !createdRevoked && !sendAttempted) {
+          bumpManualRevokedRevision(deps, revKey);
+          createdRevoked = true;
+          await cleanupManualOrphanSuccessor(
+            paseo,
+            createdTargetId,
+            logger,
+            `Fork 创建后发送前异常 (${errorText(err)})`,
+          );
+        }
+        throw err;
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        code: "failed",
+        error: `Fork 会话创建失败: ${errorText(err)}`,
+      };
+    }
+  });
 }

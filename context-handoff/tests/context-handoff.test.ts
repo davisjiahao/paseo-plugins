@@ -4313,10 +4313,10 @@ describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and s
     assert.equal(DEFAULT_SETTINGS.subCompactTokens, 250_000);
   });
 
-  it("tracks context-handoff.hop and steps down thinkingOptionId (xhigh -> high -> medium) on nextHop >= 2 with capability guard & explicit priority", async () => {
+  it("preserves main-session thinkingOptionId across multi-hop handoffs while keeping subagent step-down (xhigh -> high -> medium) with capability guard & explicit priority", async () => {
     const store = await makeTempStore();
-    // 1) 首跳主会话（无 hop/from-agent/[Handoff]）：nextHop=1 写入标签且保留 xhigh 不降档；影响范围：首跳保留。
-    const hop0Snap: AgentSnapshotLike = {
+    // 1) 主会话多跳（hop 1 / hop 2 / hop 3）：持续累计 context-handoff.hop，但全程保留原思考强度不自动降档；影响范围：主会话继承不变量。
+    const mainHop0Snap: AgentSnapshotLike = {
       id: "main-hop0",
       provider: "antigravity",
       model: "gemini-4-neon",
@@ -4330,50 +4330,74 @@ describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and s
       archivedAt: null,
       activeTurn: null,
     };
-    // 2) 第 2 跳（hop="1"，xhigh）：nextHop=2 阶梯降档为 high；影响范围：xhigh -> high。
-    const hop1Snap: AgentSnapshotLike = {
-      ...hop0Snap,
+    const mainHop1Snap: AgentSnapshotLike = {
+      ...mainHop0Snap,
       id: "main-hop1",
       title: "[Handoff] 核心架构重构",
       labels: { "context-handoff.hop": "1", "context-handoff.from-agent": "main-hop0" },
       thinkingOptionId: "xhigh",
     };
-    // 3) 第 3 跳（hop="2"，high）：nextHop=3 阶梯降档为 medium；影响范围：high -> medium。
-    const hop2Snap: AgentSnapshotLike = {
-      ...hop0Snap,
+    const mainHop2Snap: AgentSnapshotLike = {
+      ...mainHop0Snap,
       id: "main-hop2",
       title: "[Handoff] 核心架构重构",
       labels: { "context-handoff.hop": "2", "context-handoff.from-agent": "main-hop1" },
       thinkingOptionId: "high",
     };
-    // 4) 第 3 跳但目标模型仅支持 ["high", "xhigh"]（不支持 medium，如 codex/gpt-6.2-sol）：必须安全保留受支持的 high 而绝不传 unsupported medium；影响范围：模型能力校验。
-    const unsupportedMediumSnap: AgentSnapshotLike = {
-      id: "main-hop2-codex",
+
+    // 2) 子 Agent 多跳（role=subagent）：首跳保留 xhigh，第 2 跳 xhigh -> high，第 3 跳 high -> medium；影响范围：子 Agent 阶梯降档。
+    const subHop0Snap: AgentSnapshotLike = {
+      ...mainHop0Snap,
+      id: "sub-hop0",
+      title: "[qa] 独立回归验证",
+      labels: { "paseo.session-role": "subagent" },
+      thinkingOptionId: "xhigh",
+    };
+    const subHop1Snap: AgentSnapshotLike = {
+      ...subHop0Snap,
+      id: "sub-hop1",
+      title: "[Handoff] [qa] 独立回归验证",
+      labels: { "paseo.session-role": "subagent", "context-handoff.hop": "1", "context-handoff.from-agent": "sub-hop0" },
+      thinkingOptionId: "xhigh",
+    };
+    const subHop2Snap: AgentSnapshotLike = {
+      ...subHop0Snap,
+      id: "sub-hop2",
+      title: "[Handoff] [qa] 独立回归验证",
+      labels: { "paseo.session-role": "subagent", "context-handoff.hop": "2", "context-handoff.from-agent": "sub-hop1" },
+      thinkingOptionId: "high",
+    };
+    // 3) 子 Agent 第 3 跳但目标模型仅支持 ["high", "xhigh"]（不支持 medium，如 codex/gpt-6.2-sol）：必须安全保留受支持的 high 而绝不传 unsupported medium；影响范围：模型能力校验。
+    const unsupportedMediumSubSnap: AgentSnapshotLike = {
+      id: "sub-hop2-codex",
       provider: "codex",
       model: "gpt-6.2-sol",
       cwd: "/repo/app",
       workspaceId: "ws-hop",
-      title: "[Handoff] Codex 深度评审",
+      title: "[Handoff] [cr] Codex 深度评审",
       currentModeId: "auto-review",
       thinkingOptionId: "high",
-      labels: { "context-handoff.hop": "2", "context-handoff.from-agent": "prev-codex" },
+      labels: { "paseo.session-role": "subagent", "context-handoff.hop": "2", "context-handoff.from-agent": "prev-codex" },
       lastUsage: { contextWindowUsedTokens: 255_000 },
       archivedAt: null,
       activeTurn: null,
     };
-    // 5) 显式配置 mainHandoffThinkingOptionId="xhigh" 时保持最高优先级，不被连续降档覆盖；影响范围：显式覆盖优先级。
-    const explicitSnap: AgentSnapshotLike = {
-      ...hop1Snap,
-      id: "main-hop1-explicit",
+    // 4) 子 Agent 显式配置 subHandoffThinkingOptionId="xhigh" 时保持最高优先级，不被连续降档覆盖；影响范围：显式覆盖优先级。
+    const explicitSubSnap: AgentSnapshotLike = {
+      ...subHop1Snap,
+      id: "sub-hop1-explicit",
     };
 
     const { paseo, creations } = createMockPaseo({
       agents: {
-        "main-hop0": { snapshot: hop0Snap, timeline: [makeTurnEntry(1, "t0", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
-        "main-hop1": { snapshot: hop1Snap, timeline: [makeTurnEntry(1, "t1", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
-        "main-hop2": { snapshot: hop2Snap, timeline: [makeTurnEntry(1, "t2", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
-        "main-hop2-codex": { snapshot: unsupportedMediumSnap, timeline: [makeTurnEntry(1, "tc2", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
-        "main-hop1-explicit": { snapshot: explicitSnap, timeline: [makeTurnEntry(1, "te1", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "main-hop0": { snapshot: mainHop0Snap, timeline: [makeTurnEntry(1, "tm0", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "main-hop1": { snapshot: mainHop1Snap, timeline: [makeTurnEntry(1, "tm1", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "main-hop2": { snapshot: mainHop2Snap, timeline: [makeTurnEntry(1, "tm2", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "sub-hop0": { snapshot: subHop0Snap, timeline: [makeTurnEntry(1, "ts0", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "sub-hop1": { snapshot: subHop1Snap, timeline: [makeTurnEntry(1, "ts1", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "sub-hop2": { snapshot: subHop2Snap, timeline: [makeTurnEntry(1, "ts2", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "sub-hop2-codex": { snapshot: unsupportedMediumSubSnap, timeline: [makeTurnEntry(1, "tsc2", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
+        "sub-hop1-explicit": { snapshot: explicitSubSnap, timeline: [makeTurnEntry(1, "tse1", { type: "user_message", text: "go" })], commands: [], sentMessages: [], appendedItems: [], archived: false },
       },
       providerModels: {
         antigravity: [
@@ -4385,29 +4409,40 @@ describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and s
       },
     });
 
-    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(hop0Snap, "t0"), paseo);
-    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(hop1Snap, "t1"), paseo);
-    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(hop2Snap, "t2"), paseo);
-    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(unsupportedMediumSnap, "tc2"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(mainHop0Snap, "tm0"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(mainHop1Snap, "tm1"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(mainHop2Snap, "tm2"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(subHop0Snap, "ts0"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(subHop1Snap, "ts1"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(subHop2Snap, "ts2"), paseo);
+    await handleAgentTurnAfter({ store, getSettings: () => DEFAULT_SETTINGS }, makeHookEvent(unsupportedMediumSubSnap, "tsc2"), paseo);
     await handleAgentTurnAfter(
       {
         store,
-        getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffThinkingOptionId: "xhigh" }),
+        getSettings: () => ({ ...DEFAULT_SETTINGS, subHandoffThinkingOptionId: "xhigh" }),
       },
-      makeHookEvent(explicitSnap, "te1"),
+      makeHookEvent(explicitSubSnap, "tse1"),
       paseo,
     );
 
-    assert.equal(creations.length, 5);
+    assert.equal(creations.length, 8);
+    // 主会话 3 跳全程保持继承思考强度，不被自动降档
     assert.equal(creations[0]!.labels?.["context-handoff.hop"], "1");
     assert.equal(creations[0]!.config.thinkingOptionId, "xhigh");
     assert.equal(creations[1]!.labels?.["context-handoff.hop"], "2");
-    assert.equal(creations[1]!.config.thinkingOptionId, "high");
+    assert.equal(creations[1]!.config.thinkingOptionId, "xhigh");
     assert.equal(creations[2]!.labels?.["context-handoff.hop"], "3");
-    assert.equal(creations[2]!.config.thinkingOptionId, "medium");
-    assert.equal(creations[3]!.labels?.["context-handoff.hop"], "3");
-    assert.equal(creations[3]!.config.thinkingOptionId, "high");
-    assert.equal(creations[4]!.config.thinkingOptionId, "xhigh");
+    assert.equal(creations[2]!.config.thinkingOptionId, "high");
+    // 子 Agent 保持既有阶梯降档、能力校验与显式覆盖优先级
+    assert.equal(creations[3]!.labels?.["context-handoff.hop"], "1");
+    assert.equal(creations[3]!.config.thinkingOptionId, "xhigh");
+    assert.equal(creations[4]!.labels?.["context-handoff.hop"], "2");
+    assert.equal(creations[4]!.config.thinkingOptionId, "high");
+    assert.equal(creations[5]!.labels?.["context-handoff.hop"], "3");
+    assert.equal(creations[5]!.config.thinkingOptionId, "medium");
+    assert.equal(creations[6]!.labels?.["context-handoff.hop"], "3");
+    assert.equal(creations[6]!.config.thinkingOptionId, "high");
+    assert.equal(creations[7]!.config.thinkingOptionId, "xhigh");
   });
 
   it("handles mid-turn overflow subscription with dedup, fail-open, and failed/canceled turn handoff recovery", async () => {
@@ -4479,10 +4514,18 @@ describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and s
         },
       },
     });
-    const deps = { store, getSettings: () => DEFAULT_SETTINGS, midTurnTracker: tracker };
+    const canceledIds: string[] = [];
+    const deps = {
+      store,
+      getSettings: () => DEFAULT_SETTINGS,
+      midTurnTracker: tracker,
+      cancelAgent: async (agentId: string) => {
+        canceledIds.push(agentId);
+      },
+    };
     const cleanup = engineMod.startMidTurnProtection(deps, paseo);
 
-    // 连续推送 3 次（两次同 turnId，一次被中断后新 turnId），仅允许触发 1 次中断信号；影响范围：防循环中断断言。
+    // 连续推送 3 次（两次同 turnId，一次被中断后新 turnId），仅允许触发 1 次纯取消且绝不发送 USER_INPUT；影响范围：防循环中断与零 cr=0 断言。
     for (const listener of listeners) {
       await Promise.all([
         engineMod.handleAgentUpdateForMidTurn(deps, { kind: "upsert", agent: subSnap }, paseo, tracker),
@@ -4496,9 +4539,70 @@ describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and s
       );
       void listener;
     }
-    assert.equal(subState.sentMessages.length, 1);
-    assert.equal(subState.sentMessages[0]!.options?.activeTurnBehavior, "interrupt");
+    assert.deepEqual(canceledIds, ["sub-midturn"]);
+    assert.equal(subState.sentMessages.length, 0);
     assert.ok(tracker.getPending("sub-midturn"));
+
+    // 2b) 默认无 deps.cancelAgent 与 session.cancel 时回退 paseo agent stop CLI（带 --home 并剥离 PASEO_HOST），且允许 pending.turnId=null 在 canceled 后承接；影响范围：真实宿主纯取消与过期门控。
+    const cliTracker = new engineMod.MidTurnHandoffTracker();
+    const cliCalls: Array<{ file: string; args: string[]; hostVar?: string }> = [];
+    const cliSnap: AgentSnapshotLike = {
+      ...subSnap,
+      id: "sub-cli-stop",
+      activeTurn: { startedAt: "2026-12-02T10:05:00.000Z" },
+    };
+    const cliState: MockAgentState = {
+      snapshot: cliSnap,
+      timeline: [makeTurnEntry(1, "t-prev", { type: "user_message", text: "prev" })],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const { paseo: cliPaseo, creations: cliCreations } = createMockPaseo({
+      agents: { "sub-cli-stop": cliState, "parent-mid": parentState },
+    });
+    const cliDeps = {
+      store,
+      getSettings: () => DEFAULT_SETTINGS,
+      midTurnTracker: cliTracker,
+      thresholdEnvFile: null,
+      env: { PASEO_CLI: "/opt/paseo/bin/paseo", PASEO_HOME: "/tmp/paseo-home", PASEO_HOST: "remote:6767" },
+      execFile: async (file: string, args: string[], execOpts: { env?: NodeJS.ProcessEnv }) => {
+        cliCalls.push({ file, args, hostVar: execOpts.env?.PASEO_HOST });
+        return { stdout: "", stderr: "" };
+      },
+    };
+    const cliTriggered = await engineMod.handleAgentUpdateForMidTurn(cliDeps, { kind: "upsert", agent: cliSnap }, cliPaseo, cliTracker);
+    assert.equal(cliTriggered, true);
+    assert.equal(cliCalls.length, 1);
+    assert.equal(cliCalls[0]!.file, "/opt/paseo/bin/paseo");
+    assert.deepEqual(cliCalls[0]!.args, ["--home", "/tmp/paseo-home", "agent", "stop", "sub-cli-stop"]);
+    assert.equal(cliCalls[0]!.hostVar, undefined);
+    assert.equal(cliState.sentMessages.length, 0);
+    assert.equal(cliTracker.getPending("sub-cli-stop")?.turnId, null);
+    cliState.snapshot = { ...cliSnap, activeTurn: null, lastUsage: { contextWindowUsedTokens: 225_000 } };
+    await handleAgentTurnAfter(
+      cliDeps,
+      {
+        agent: {
+          id: cliSnap.id,
+          workspaceId: cliSnap.workspaceId ?? null,
+          parentAgentId: "parent-mid",
+          provider: cliSnap.provider,
+          cwd: cliSnap.cwd,
+          title: cliSnap.title,
+          background: false,
+          metadata: {},
+          labels: cliSnap.labels,
+        },
+        turnId: "t-new-canceled",
+        outcome: { kind: "canceled", reason: "interrupted" },
+      },
+      cliPaseo,
+    );
+    assert.equal(cliCreations.length, 1);
+    assert.equal(cliTracker.getPending("sub-cli-stop"), null);
 
     // 3) 随后回合以 canceled（且即便 turnId=null 依靠 pendingMidTurn 兜底）结束，handleAgentTurnAfter 必须承接并正常建后继；影响范围：1206 缺口修复。
     subState.snapshot = { ...subSnap, activeTurn: null, lastUsage: { contextWindowUsedTokens: 225_000 } };

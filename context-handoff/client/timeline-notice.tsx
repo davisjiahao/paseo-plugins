@@ -1,14 +1,26 @@
-import type {
-  PluginClientContext,
-  PluginScreenProps,
-  PluginTimelineItemProps,
+import {
+  type PluginClientContext,
+  type PluginScreenProps,
+  type PluginTimelineItemProps,
+  usePaseo,
+  useSettings,
 } from "@getpaseo/plugin/client";
 // 引入 Paseo ScrollView 以支持窄屏/矮屏纵向滚动并兼容宿主手势；引入移动端触控参数计算函数；影响范围：HandoffNoticeRow 与 HandoffOpenScreen
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { handoffNoticeDataSchema } from "../shared/timeline";
+import { contextHandoffSettings, DEFAULT_SETTINGS } from "../shared/settings";
+import {
+  handoffNoticeDataSchema,
+  messageHandoffActionDataSchema,
+  usageLimitNoticeDataSchema,
+} from "../shared/timeline";
 import { getTimelineNoticeMetrics } from "./layout-metrics";
+import {
+  MANUAL_HANDOFF_SCREEN_ID,
+  observeMessageHandoffActionRow,
+  type TimelineTailEntryLike,
+} from "./message-handoff-action";
 
 export const HANDOFF_OPEN_SCREEN_ID = "context-handoff-open";
 
@@ -256,5 +268,181 @@ export function HandoffOpenScreen({ theme, layout, params, navigation }: PluginS
         </Pressable>
       ) : null}
     </ScrollView>
+  );
+}
+
+/**
+ * 消息级「从此节点 Fork」动作行：
+ * 结合 useSettings + usePaseo 仅对最近 N（默认 5）条已完成助手回复匹配 seq 并渲染跳转按钮。
+ */
+export function MessageHandoffActionRow(
+  props: PluginTimelineItemProps<unknown> & { client: PluginClientContext },
+) {
+  const settings = useSettings(contextHandoffSettings);
+  const paseo = usePaseo();
+  const parsed = messageHandoffActionDataSchema.safeParse(props.item.data);
+
+  const show =
+    settings.status === "ready"
+      ? settings.values.showMessageHandoffAction
+      : DEFAULT_SETTINGS.showMessageHandoffAction;
+  const count =
+    settings.status === "ready"
+      ? settings.values.messageHandoffActionCount
+      : DEFAULT_SETTINGS.messageHandoffActionCount;
+
+  const [matchedSeq, setMatchedSeq] = useState<number | null>(null);
+  const actionSourceAgentId = parsed.success ? parsed.data.sourceAgentId : "";
+  const actionTurnId = parsed.success ? parsed.data.turnId : "";
+  const actionUpToSeq = parsed.success ? parsed.data.upToSeq : -1;
+
+  useEffect(() => {
+    if (!show || !parsed.success || !props.agentId || actionSourceAgentId !== props.agentId) {
+      setMatchedSeq(null);
+      return;
+    }
+    const timelineApi = paseo?.agents?.ref?.(props.agentId)?.timeline;
+    if (!timelineApi || typeof timelineApi.refetch !== "function") {
+      setMatchedSeq(null);
+      return;
+    }
+    return observeMessageHandoffActionRow({
+      agentId: props.agentId,
+      count,
+      targetSourceAgentId: actionSourceAgentId,
+      targetTurnId: actionTurnId,
+      targetUpToSeq: actionUpToSeq,
+      refetch: (opts) =>
+        timelineApi.refetch(opts) as Promise<{
+          entries: readonly TimelineTailEntryLike[];
+        }>,
+      onMatchedSeqChange: setMatchedSeq,
+    });
+  }, [show, parsed.success, props.agentId, paseo, count, actionSourceAgentId, actionTurnId, actionUpToSeq]);
+
+  const colors = props.theme.colors;
+  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
+  const hitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
+
+  if (!show || !parsed.success || matchedSeq === null) {
+    return null;
+  }
+
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", paddingTop: 2, paddingBottom: 4 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`从此节点 Fork (seq ${matchedSeq})`}
+        hitSlop={hitSlop}
+        onPress={() => {
+          props.client.openScreen({
+            screenId: MANUAL_HANDOFF_SCREEN_ID,
+            params: {
+              sourceAgentId: actionSourceAgentId,
+              upToSeq: String(matchedSeq),
+            },
+          });
+        }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+          paddingVertical: props.layout.compact ? metrics.linkButtonPaddingVertical : 3,
+          paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+          borderRadius: 6,
+          backgroundColor: colors.surface1,
+          borderWidth: 1,
+          borderColor: colors.border,
+        }}
+      >
+        <Icon name="GitFork" size={12} color={colors.accent} />
+        <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>从此节点 Fork</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+/**
+ * 额度/配额触顶（usage_limit）时间线引导卡片：
+ * 展示触顶原因与控制中心探活提示，并提供一键「避开当前 Provider Fork」快捷入口。
+ */
+export function UsageLimitNoticeRow(
+  props: PluginTimelineItemProps<unknown> & { client: PluginClientContext },
+) {
+  const parsed = usageLimitNoticeDataSchema.safeParse(props.item.data);
+  const colors = props.theme.colors;
+  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
+  const hitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
+
+  const styles = useMemo(
+    () => ({
+      container: {
+        borderLeftWidth: 2,
+        borderLeftColor: colors.statusWarning,
+        paddingLeft: 12,
+        paddingVertical: 6,
+        marginVertical: 4,
+        gap: 6,
+      },
+      header: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6 },
+      title: { color: colors.foreground, fontSize: 13, fontWeight: "600" as const, flexShrink: 1 },
+      meta: { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 },
+      actionBtn: {
+        alignSelf: "flex-start" as const,
+        ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+        paddingVertical: metrics.linkButtonPaddingVertical,
+        paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+        borderRadius: 6,
+        backgroundColor: colors.accent,
+      },
+      actionText: { color: colors.accentForeground, fontSize: 12, fontWeight: "600" as const },
+    }),
+    [colors, metrics],
+  );
+
+  if (!parsed.success) return null;
+  const data = parsed.data;
+  const modelLabel = data.model ? `${data.provider}/${data.model}` : data.provider;
+
+  return (
+    <View style={styles.container}>
+      <View style={styles.header}>
+        <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
+        <Text style={styles.title}>模型额度或配额已触顶 (Usage Limit)</Text>
+      </View>
+      <Text style={styles.meta}>
+        {`当前模型 ${modelLabel} · 用量 ${data.usedTokens.toLocaleString("en-US")} tokens（已跳过自动 Handoff 与 /compact）`}
+      </Text>
+      <Text style={styles.meta} numberOfLines={3}>
+        {`原因: ${data.reason}`}
+      </Text>
+      <Text style={styles.meta}>
+        {data.controlCenterAvailable
+          ? "检测到本地控制中心在线 (127.0.0.1:3460)，可切号后重试，或点击下方按钮避开当前 Provider Fork。"
+          : "建议切换至其他可用 Provider Fork 继续当前任务。"}
+      </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="避开当前 Provider Fork"
+        hitSlop={hitSlop}
+        style={styles.actionBtn}
+        onPress={() => {
+          props.client.openScreen({
+            screenId: MANUAL_HANDOFF_SCREEN_ID,
+            params: {
+              sourceAgentId: data.agentId,
+              avoidSourceAgent: "true",
+            },
+          });
+        }}
+      >
+        <Icon name="GitFork" size={12} color={colors.accentForeground} />
+        <Text style={styles.actionText}>避开当前 Provider Fork</Text>
+      </Pressable>
+    </View>
   );
 }

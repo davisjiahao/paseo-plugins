@@ -15,8 +15,11 @@ import {
   handleAgentTurnAfter,
   // 引入盘中防穿仓追踪器与实时订阅挂载函数，在获取到 paseo 句柄后立即挂载 subscribe 监听；业务背景：活跃回合防穿仓保护；影响范围：index.server.ts。
   MidTurnHandoffTracker,
+  listHandoffSessions,
   restorePendingArchives,
+  searchForkAttachments,
   startMidTurnProtection,
+  triggerManualHandoff,
   type AgentOpenBeforeRequest,
   type HandoffEngineDeps,
   type NativeSwitchIntent,
@@ -34,8 +37,11 @@ import {
 import {
   getConstraintLedgerRpc,
   getThresholdSnapshotRpc,
+  listHandoffSessionsRpc,
   saveThresholdGroupRpc,
   searchConstraintAttachmentsRpc,
+  searchForkAttachmentsRpc,
+  triggerManualHandoffRpc,
 } from "./shared/rpc";
 // 引入服务端环境变量阈值解析、快照构建、原子回写与 launchctl 同步工具；业务背景：确保插件重载、RPC 双向保存与 Hook 共用统一阈值源；影响范围：index.server.ts。
 import {
@@ -77,6 +83,8 @@ export interface ServerContributionOverrides {
   launchctlBin?: string;
   // 允许测试注入无副作用同步命令执行器，用于屏障阻塞、超时与失败模拟；业务背景：DEC-05 测试接缝；影响范围：ServerContributionOverrides。
   runSyncCommand?: RunSyncCommand;
+  // 允许测试注入控制中心探活替身，避免单测依赖真实本机 3460 端口。
+  probeControlCenter?: () => Promise<boolean>;
 }
 
 // Paseo 0.18.1 runtime 暂未向 contribute() 传入 paseo，仅用最小类型扩展兼容支持启动挂载的宿主；影响范围：启动恢复检测。
@@ -133,6 +141,7 @@ export default function contribute(
 
   const engineDeps: HandoffEngineDeps = {
     store,
+    ledgerStore,
     scheduler,
     // 注入共享盘中防穿仓追踪器；业务背景：打通 agent_update 预警与 turn.after(failed/canceled) 承接；影响范围：engineDeps。
     midTurnTracker,
@@ -140,6 +149,7 @@ export default function contribute(
     pendingSwitchIntents,
     ...(overrides?.now ? { now: overrides.now } : {}),
     ...(overrides?.logger ? { logger: overrides.logger } : {}),
+    ...(overrides?.probeControlCenter ? { probeControlCenter: overrides.probeControlCenter } : {}),
     // 透传共享 effectiveEnv 与可选 thresholdEnvFile，确保插件入口、RPC 原位更新与 handleAgentTurnAfter 使用同一对象引用；业务背景：统一运行时热生效与单测注入；影响范围：engineDeps。
     env: effectiveEnv,
     ...(overrides?.thresholdEnvFile !== undefined ? { thresholdEnvFile: overrides.thresholdEnvFile } : {}),
@@ -314,6 +324,17 @@ export default function contribute(
     );
     server.handle(searchConstraintAttachmentsRpc, async (input) =>
       searchConstraintLedgerAttachments(ledgerStore, input, logger),
+    );
+
+    // 注册 Phase 2 手动 Fork 会话列表、触发与快照检索 RPC。
+    server.handle(listHandoffSessionsRpc, async (input, ctx) =>
+      listHandoffSessions(engineDeps, input, ctx.paseo as unknown as PaseoServerLike),
+    );
+    server.handle(triggerManualHandoffRpc, async (input, ctx) =>
+      triggerManualHandoff(engineDeps, input, ctx.paseo as unknown as PaseoServerLike),
+    );
+    server.handle(searchForkAttachmentsRpc, async (input) =>
+      searchForkAttachments(engineDeps, input),
     );
   }
 

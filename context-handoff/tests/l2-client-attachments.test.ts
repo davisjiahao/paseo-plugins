@@ -1254,8 +1254,10 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
       await new Promise((r) => setTimeout(r, 20));
 
       assert.deepEqual(registeredSettings, ["context-handoff"]);
-      assert.equal(registeredScreens.length, 1);
-      assert.deepEqual(registeredCommands, ["context-handoff-settings"]);
+      assert.ok(registeredScreens.includes("context-handoff-open"));
+      assert.ok(registeredScreens.includes("context-handoff-manual"));
+      assert.ok(registeredCommands.includes("context-handoff-settings"));
+      assert.ok(registeredCommands.includes("context-handoff-manual"));
       assert.ok(registeredRenderers.some((r) => r.kind === HANDOFF_NOTICE_KIND));
       assert.ok(registeredRenderers.some((r) => r.kind === PROVIDER_SWITCH_LEDGER_KIND));
       assert.ok(registeredAttachmentSources.includes(EARLY_CONSTRAINTS_SOURCE_ID));

@@ -40,6 +40,7 @@ import {
   type NonThresholdDraftKey,
   type NonThresholdDrafts,
   type NonThresholdInputRevisions,
+  parseMessageHandoffActionCount,
   PROCESS_BOUNDARY_NOTES,
   type ThresholdGroup,
   type ThresholdSnapshotViewState,
@@ -164,6 +165,13 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     archiveDelayDraft: 0,
   });
 
+  // 独立管理消息级「从此节点 Handoff」展示条数草稿与版本号，严禁向 NonThresholdDrafts 加键以免破坏既有一致性断言。
+  const prevSyncedMessageCountRef = useRef<string | null>(null);
+  const [messageActionCountDraft, setMessageActionCountDraft] = useState(
+    String(DEFAULT_SETTINGS.messageHandoffActionCount),
+  );
+  const [messageActionCountRev, setMessageActionCountRev] = useState(0);
+
   // 封装单字段非阈值草稿更新回调，供 5 个非阈值输入框 onChangeText 复用；业务背景：P1-S7；影响范围：nonThresholdDrafts。
   const updateNonThresholdDraft = useCallback((key: NonThresholdDraftKey, text: string) => {
     // 仅更新目标纯文本字段草稿，不触碰其他字段或阈值状态；影响范围：纯文本输入响应。
@@ -248,6 +256,17 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
       // 返回更新后的版本号映射；影响范围：nonThresholdRevs。
       return next;
     });
+  }, [readyValues]);
+
+  // 独立同步消息级「从此节点 Handoff」条数草稿，不触碰 NonThresholdDrafts。
+  useEffect(() => {
+    if (!readyValues) return;
+    const nextDraft = String(readyValues.messageHandoffActionCount);
+    if (prevSyncedMessageCountRef.current !== nextDraft) {
+      prevSyncedMessageCountRef.current = nextDraft;
+      setMessageActionCountDraft(nextDraft);
+      setMessageActionCountRev((rev) => rev + 1);
+    }
   }, [readyValues]);
 
   const mainModes = useModeOptions(readyValues?.mainHandoffProviderModel ?? "");
@@ -504,6 +523,16 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     applyPatch({ archiveDelayMinutes: minutes }, "已保存延迟归档配置");
   }
 
+  // 独立校验并保存消息级「从此节点 Fork」最近助手回复条数（1-20）。
+  function saveMessageHandoffActionCount(): void {
+    const count = parseMessageHandoffActionCount(messageActionCountDraft);
+    if (count === null) {
+      toast.error("请输入 1 到 20 之间的整数条数");
+      return;
+    }
+    applyPatch({ messageHandoffActionCount: count }, "已更新消息级 Fork 按钮条数");
+  }
+
   // 计算当前是否已加载权威快照与是否存在任一分组漂移，供同步状态卡展示；影响范围：顶部同步状态区。
   const currentSnapshot = snapshotView.snapshot;
   const anyDrift = Boolean(currentSnapshot && (currentSnapshot.main.hasDrift || currentSnapshot.sub.hasDrift));
@@ -602,6 +631,29 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             label="保存延迟归档分钟数"
             actionLabel="保存延迟归档设置"
             onPress={saveArchiveDelay}
+          />
+          <SettingsSwitch
+            label="显示消息级 Fork 按钮（从此节点 Fork）"
+            hint="开启后在最近 N 条已完成助手回复下方附加「从此节点 Fork」快捷按钮，保留原消息完整渲染。"
+            value={values.showMessageHandoffAction}
+            onValueChange={(showMessageHandoffAction) =>
+              applyPatch({ showMessageHandoffAction }, "已更新消息级 Fork 按钮开关")
+            }
+          />
+          <SettingsInput
+            key={`msg-action-count-${messageActionCountRev}`}
+            label="最近助手回复 Fork 按钮条数 (1-20)"
+            hint="默认 5；仅对最近 N 条已完成助手回复展示「从此节点 Fork」入口。"
+            initialValue={messageActionCountDraft}
+            placeholder="5"
+            disabled={!values.showMessageHandoffAction}
+            onChangeText={setMessageActionCountDraft}
+          />
+          <SettingsAction
+            label="保存消息级 Fork 按钮条数"
+            actionLabel="保存条数"
+            disabled={!values.showMessageHandoffAction}
+            onPress={saveMessageHandoffActionCount}
           />
         </SettingsCard>
       </SettingsSection>

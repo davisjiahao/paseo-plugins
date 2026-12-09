@@ -4,6 +4,14 @@ import { z } from "zod";
 export const HANDOFF_NOTICE_KIND = "context-handoff-notice";
 export const HANDOFF_NOTICE_VERSION = 1;
 
+/** 消息级「从此节点 Handoff」动作卡时间线条目 kind 与版本。 */
+export const MESSAGE_HANDOFF_ACTION_KIND = "context-handoff-message-action";
+export const MESSAGE_HANDOFF_ACTION_VERSION = 1;
+
+/** 额度触顶恢复卡片时间线条目 kind 与版本。 */
+export const USAGE_LIMIT_NOTICE_KIND = "context-handoff-usage-limit";
+export const USAGE_LIMIT_NOTICE_VERSION = 1;
+
 /**
  * 写入旧主 Agent 时间线的数据载荷契约，服务端写入与客户端渲染共用。
  */
@@ -24,3 +32,26 @@ export const handoffNoticeDataSchema = z.object({
 });
 
 export type HandoffNoticeData = z.infer<typeof handoffNoticeDataSchema>;
+
+/** 消息级「从此节点 Handoff」动作卡数据载荷（由服务端在正常完成回合后通过 session.timeline.append 写入）。 */
+export const messageHandoffActionDataSchema = z.object({
+  sourceAgentId: z.string().min(1),
+  upToSeq: z.number().int().nonnegative(),
+  turnId: z.string().min(1),
+  preview: z.string().optional(),
+});
+
+export type MessageHandoffActionData = z.infer<typeof messageHandoffActionDataSchema>;
+
+/** 额度触顶恢复卡片数据载荷（由服务端在检测到 usage_limit 时通过 timeline.append 写入）。 */
+export const usageLimitNoticeDataSchema = z.object({
+  agentId: z.string(),
+  provider: z.string(),
+  model: z.string().nullable().optional(),
+  usedTokens: z.number().nonnegative(),
+  reason: z.string(),
+  controlCenterAvailable: z.boolean(),
+  createdAt: z.string(),
+});
+
+export type UsageLimitNoticeData = z.infer<typeof usageLimitNoticeDataSchema>;

@@ -162,7 +162,7 @@ export type ThresholdOverrides = Partial<Record<ThresholdSettingKey, ThresholdOv
 
 // 定义 resolveEffectiveSettings 返回结构，包含最终生效配置与覆盖明细；影响范围：handoff-engine 与 index.server。
 export interface ResolvedEffectiveSettings {
-  // 合并优先级（process.env > .env > storedSettings > schema 默认值）后的最终生效配置；影响范围：运行时阈值判定。
+  // 合并优先级（.env 文件 > process.env > storedSettings > schema 默认值）后的最终生效配置；影响范围：运行时阈值判定。
   settings: ContextHandoffSettings;
   // 本次实际生效的环境变量覆盖字段明细（仅含 AGENT_CTX_*）；影响范围：启动与触发日志。
   envOverrides: ThresholdOverrides;
@@ -379,72 +379,79 @@ const THRESHOLD_PAIRS: ReadonlyArray<ThresholdPairSpec> = [
   },
 ];
 
-// 针对单组阈值（主会话或子会话）依次尝试 4 层候选基线，返回首个严格满足 handoff < compact 的合法组合；业务背景：P1-1 合并后强制保证交接早于压缩，越界组合成对回退并同步剔除失效 envOverrides；影响范围：resolveEffectiveSettings。
+// 针对单组阈值（主会话或子会话）依次尝试 5 层候选基线，返回首个严格满足 handoff < compact 的合法组合；业务背景：方案 A 由 .env 唯一事实源优先于 Daemon 启动时冻结的 process.env 实现免重启热生效，同时保留 P1-1 分组成对回退；影响范围：resolveEffectiveSettings。
 function resolveThresholdPair(
   pair: ThresholdPairSpec,
   normalizedStored: ContextHandoffSettings,
   effectiveEnv: NodeJS.ProcessEnv,
   fileValues: Partial<Record<ThresholdEnvVar, string>>,
 ): { handoff: ResolvedKeyCandidate; compact: ResolvedKeyCandidate } {
-  // 解析 process.env 中的 Handoff 严格合法整数值；影响范围：候选基线 1。
+  // 解析 process.env 中的 Handoff 严格合法整数值；影响范围：候选基线 1 与 3。
   const procHandoff = parseStrictThresholdToken(effectiveEnv[pair.handoffEnvVar]);
   // 解析 .env 文件中的 Handoff 严格合法整数值；影响范围：候选基线 1 与 2。
   const fileHandoff = parseStrictThresholdToken(fileValues[pair.handoffEnvVar]);
-  // 解析 process.env 中的 /compact 严格合法整数值；影响范围：候选基线 1。
+  // 解析 process.env 中的 /compact 严格合法整数值；影响范围：候选基线 1 与 3。
   const procCompact = parseStrictThresholdToken(effectiveEnv[pair.compactEnvVar]);
   // 解析 .env 文件中的 /compact 严格合法整数值；影响范围：候选基线 1 与 2。
   const fileCompact = parseStrictThresholdToken(fileValues[pair.compactEnvVar]);
-  // 读取已补全缺省字段的持久化 Handoff 基线值；影响范围：候选基线 1、2、3。
+  // 读取已补全缺省字段的持久化 Handoff 基线值；影响范围：候选基线 1、2、3、4。
   const storedHandoff = normalizedStored[pair.handoffKey];
-  // 读取已补全缺省字段的持久化 /compact 基线值；影响范围：候选基线 1、2、3。
+  // 读取已补全缺省字段的持久化 /compact 基线值；影响范围：候选基线 1、2、3、4。
   const storedCompact = normalizedStored[pair.compactKey];
 
-  // 按指定层级规则构建单键候选值及来源元数据；业务背景：复用完整合并与纯 .env 叠加两层逻辑；影响范围：resolveThresholdPair。
+  // 按指定层级规则构建单键候选值及来源元数据；业务背景：.env 文件优先于启动时 process.env，任一层缺失/非法时逐级回退；影响范围：resolveThresholdPair。
   const buildLayeredKey = (
     envVar: ThresholdEnvVar,
     procVal: number | null,
     fileVal: number | null,
     storedVal: number,
+    includeEnvFile: boolean,
     includeProcessEnv: boolean,
   ): ResolvedKeyCandidate => {
-    // 允许使用 process.env 且值合法时返回 process.env 覆盖记录；影响范围：候选基线 1。
+    // 优先读取 .env 文件合法值并标记来源为 env-file，使外部修改事实源无需重启 Daemon 即刻生效；影响范围：候选基线 1 与 2。
+    if (includeEnvFile && fileVal !== null) {
+      // 返回 .env 生效值与来源元数据；影响范围：envOverrides。
+      return { value: fileVal, override: { envVar, source: "env-file", value: fileVal } };
+    }
+    // 其次当 .env 未设置或非法时读取 process.env 合法值并标记来源为 process.env；影响范围：候选基线 1 与 3。
     if (includeProcessEnv && procVal !== null) {
       // 返回 process.env 生效值与来源元数据；影响范围：envOverrides。
       return { value: procVal, override: { envVar, source: "process.env", value: procVal } };
-    }
-    // 否则当 .env 文件值合法时返回 env-file 覆盖记录；影响范围：候选基线 1 与 2。
-    if (fileVal !== null) {
-      // 返回 .env 生效值与来源元数据；影响范围：envOverrides。
-      return { value: fileVal, override: { envVar, source: "env-file", value: fileVal } };
     }
     // 两层环境变量均无合法值时采用持久化基线值且不写入 envOverrides；影响范围：基线回退。
     return { value: storedVal };
   };
 
-  // 按优先级依次构造 4 组候选基线：完整合并 → 纯 .env 覆盖叠加 storedSettings → storedSettings → DEFAULT_SETTINGS；业务背景：P1-1 成对回退链；影响范围：主/子阈值不变量保障。
+  // 按优先级依次构造 5 组候选基线：.env > process.env > stored → 纯 .env > stored → 纯 process.env > stored → stored → DEFAULT_SETTINGS；业务背景：先剥离陈旧 process.env 冲突以保护 .env 热修改，再兜底剥离冲突 .env；影响范围：主/子阈值不变量保障。
   const candidates: Array<{ handoff: ResolvedKeyCandidate; compact: ResolvedKeyCandidate }> = [
     {
-      // 候选基线 1：process.env > .env > storedSettings 完整合并后的 Handoff 阈值；影响范围：正常合法单/双键覆盖。
-      handoff: buildLayeredKey(pair.handoffEnvVar, procHandoff, fileHandoff, storedHandoff, true),
-      // 候选基线 1：process.env > .env > storedSettings 完整合并后的 /compact 阈值；影响范围：正常合法单/双键覆盖。
-      compact: buildLayeredKey(pair.compactEnvVar, procCompact, fileCompact, storedCompact, true),
+      // 候选基线 1：.env > process.env > storedSettings 完整合并后的 Handoff 阈值；影响范围：正常合法单/双键覆盖。
+      handoff: buildLayeredKey(pair.handoffEnvVar, procHandoff, fileHandoff, storedHandoff, true, true),
+      // 候选基线 1：.env > process.env > storedSettings 完整合并后的 /compact 阈值；影响范围：正常合法单/双键覆盖。
+      compact: buildLayeredKey(pair.compactEnvVar, procCompact, fileCompact, storedCompact, true, true),
     },
     {
-      // 候选基线 2：剥离冲突的 process.env 覆盖，回退至纯 .env 叠加 storedSettings 的 Handoff 阈值；影响范围：process.env 越界回退。
-      handoff: buildLayeredKey(pair.handoffEnvVar, procHandoff, fileHandoff, storedHandoff, false),
-      // 候选基线 2：剥离冲突的 process.env 覆盖，回退至纯 .env 叠加 storedSettings 的 /compact 阈值；影响范围：process.env 越界回退。
-      compact: buildLayeredKey(pair.compactEnvVar, procCompact, fileCompact, storedCompact, false),
+      // 候选基线 2：剥离可能冲突的陈旧 process.env，保留纯 .env 叠加 storedSettings 的 Handoff 阈值；影响范围：process.env 半边冲突回退。
+      handoff: buildLayeredKey(pair.handoffEnvVar, procHandoff, fileHandoff, storedHandoff, true, false),
+      // 候选基线 2：剥离可能冲突的陈旧 process.env，保留纯 .env 叠加 storedSettings 的 /compact 阈值；影响范围：process.env 半边冲突回退。
+      compact: buildLayeredKey(pair.compactEnvVar, procCompact, fileCompact, storedCompact, true, false),
     },
     {
-      // 候选基线 3：剥离全部环境变量与 .env 覆盖，回退至持久化 storedSettings 的 Handoff 阈值；影响范围：.env 越界回退。
+      // 候选基线 3：剥离自身倒挂的 .env 覆盖，回退至 process.env 叠加 storedSettings 的 Handoff 阈值；影响范围：.env 越界回退。
+      handoff: buildLayeredKey(pair.handoffEnvVar, procHandoff, fileHandoff, storedHandoff, false, true),
+      // 候选基线 3：剥离自身倒挂的 .env 覆盖，回退至 process.env 叠加 storedSettings 的 /compact 阈值；影响范围：.env 越界回退。
+      compact: buildLayeredKey(pair.compactEnvVar, procCompact, fileCompact, storedCompact, false, true),
+    },
+    {
+      // 候选基线 4：剥离全部 .env 与 process.env 覆盖，回退至持久化 storedSettings 的 Handoff 阈值；影响范围：env 全冲突回退。
       handoff: { value: storedHandoff },
-      // 候选基线 3：剥离全部环境变量与 .env 覆盖，回退至持久化 storedSettings 的 /compact 阈值；影响范围：.env 越界回退。
+      // 候选基线 4：剥离全部 .env 与 process.env 覆盖，回退至持久化 storedSettings 的 /compact 阈值；影响范围：env 全冲突回退。
       compact: { value: storedCompact },
     },
     {
-      // 候选基线 4：最终兜底回退至 schema 默认值（天然保证 handoff < compact）；影响范围：storedSettings 自身倒挂兜底。
+      // 候选基线 5：最终兜底回退至 schema 默认值（天然保证 handoff < compact）；影响范围：storedSettings 自身倒挂兜底。
       handoff: { value: DEFAULT_SETTINGS[pair.handoffKey] },
-      // 候选基线 4：最终兜底回退至 schema 默认 /compact 阈值；影响范围：storedSettings 自身倒挂兜底。
+      // 候选基线 5：最终兜底回退至 schema 默认 /compact 阈值；影响范围：storedSettings 自身倒挂兜底。
       compact: { value: DEFAULT_SETTINGS[pair.compactKey] },
     },
   ];
@@ -499,7 +506,7 @@ function resolveEffectiveSettingsFromFileValues(
   return { settings: merged, envOverrides };
 }
 
-// 合并最终生效阈值配置：优先级 process.env > .env 文件 > 插件持久化 settings > schema 默认值，并按主/子分组强制保证 handoff < compact；业务背景：统一插件与 Hook 阈值口径并防压缩抢跑；影响范围：handoff-engine 与 index.server。
+// 合并最终生效阈值配置：优先级 .env 文件 > process.env > 插件持久化 settings > schema 默认值，并按主/子分组强制保证 handoff < compact；业务背景：允许外部修改 ~/.agents/env/context-thresholds.env 免重启热生效并防压缩抢跑；影响范围：handoff-engine 与 index.server。
 export function resolveEffectiveSettings(
   storedSettings: Partial<ContextHandoffSettings> | ContextHandoffSettings,
   env?: NodeJS.ProcessEnv,

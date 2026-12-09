@@ -1,24 +1,44 @@
-import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginScreenProps, PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { ProviderSwitchLedgerCard } from "./client/early-constraints";
 import { registerL2ClientContributions } from "./client/early-constraints-controller";
+import { createForkAttachmentController, type ForkAttachmentClientLike } from "./client/fork-attachment";
+import { ManualHandoffScreen } from "./client/manual-handoff-screen";
+import {
+  MANUAL_HANDOFF_SCREEN_ID,
+  registerManualHandoffHeaderButtons,
+} from "./client/message-handoff-action";
 import { SettingsScreen } from "./client/settings-screen";
 import {
   HANDOFF_OPEN_SCREEN_ID,
   HandoffNoticeRow,
   HandoffOpenScreen,
+  MessageHandoffActionRow,
+  UsageLimitNoticeRow,
 } from "./client/timeline-notice";
+import { forkContextAttachmentSource } from "./shared/rpc";
 import {
   HANDOFF_NOTICE_KIND,
   HANDOFF_NOTICE_VERSION,
   handoffNoticeDataSchema,
+  MESSAGE_HANDOFF_ACTION_KIND,
+  MESSAGE_HANDOFF_ACTION_VERSION,
+  messageHandoffActionDataSchema,
+  USAGE_LIMIT_NOTICE_KIND,
+  USAGE_LIMIT_NOTICE_VERSION,
+  usageLimitNoticeDataSchema,
 } from "./shared/timeline";
 
 /**
  * Paseo 客户端插件入口：
- * 注册 Context Handoff 设置页、时间线提示渲染器、跳转辅助页及 Command Center 入口。
+ * 注册 Context Handoff 设置页、手动 Handoff 页、时间线提示/动作/额度渲染器、顶栏快捷按钮及 Command Center 入口。
  */
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
+  // 在插件根级持有 Fork 附件挂载调度器，防止打开新会话导致单屏卸载后丢失挂接。
+  const forkAttachmentController = createForkAttachmentController(
+    client as unknown as ForkAttachmentClientLike,
+  );
+  cleanups.push(() => forkAttachmentController.dispose());
 
   cleanups.push(
     client.addSettingsScreen({
@@ -38,12 +58,49 @@ export default function contribute(client: PluginClientContext) {
   );
 
   cleanups.push(
+    client.addScreen({
+      id: MANUAL_HANDOFF_SCREEN_ID,
+      title: "Fork 会话",
+      Component: function ManualForkScreenWrapper(props: PluginScreenProps) {
+        return (
+          <ManualHandoffScreen
+            {...props}
+            scheduleForkComposerAttachment={forkAttachmentController.scheduleForkComposerAttachment}
+          />
+        );
+      },
+    }),
+  );
+
+  cleanups.push(
     client.addTimelineRenderer({
       kind: HANDOFF_NOTICE_KIND,
       version: HANDOFF_NOTICE_VERSION,
       schema: handoffNoticeDataSchema,
       Component: function TimelineRow(props: PluginTimelineItemProps<unknown>) {
         return <HandoffNoticeRow {...props} client={client} />;
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: MESSAGE_HANDOFF_ACTION_KIND,
+      version: MESSAGE_HANDOFF_ACTION_VERSION,
+      schema: messageHandoffActionDataSchema,
+      Component: function MessageActionRow(props: PluginTimelineItemProps<unknown>) {
+        return <MessageHandoffActionRow {...props} client={client} />;
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: USAGE_LIMIT_NOTICE_KIND,
+      version: USAGE_LIMIT_NOTICE_VERSION,
+      schema: usageLimitNoticeDataSchema,
+      Component: function UsageLimitRow(props: PluginTimelineItemProps<unknown>) {
+        return <UsageLimitNoticeRow {...props} client={client} />;
       },
     }),
   );
@@ -60,6 +117,53 @@ export default function contribute(client: PluginClientContext) {
       },
     }),
   );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "context-handoff-manual",
+      title: "Fork 会话",
+      icon: "GitFork",
+      keywords: ["fork", "branch", "handoff", "分叉", "context", "manual", "switch"],
+      context: "global",
+      onSelect({ openScreen }) {
+        openScreen({ screenId: MANUAL_HANDOFF_SCREEN_ID });
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "context-handoff-manual-agent",
+      title: "Fork 当前会话",
+      icon: "GitFork",
+      keywords: ["fork", "branch", "handoff", "分叉", "agent", "context"],
+      context: "agent",
+      onSelect({ agent, openScreen }) {
+        openScreen({
+          screenId: MANUAL_HANDOFF_SCREEN_ID,
+          params: {
+            sourceAgentId: agent.id,
+            workspaceId: agent.workspaceId,
+          },
+        });
+      },
+    }),
+  );
+
+  if (typeof client.addAttachmentSource === "function") {
+    try {
+      const cleanup = client.addAttachmentSource(forkContextAttachmentSource);
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    } catch (error) {
+      console.warn("[context-handoff] addAttachmentSource(forkContext) degraded:", error);
+    }
+  }
+
+  try {
+    cleanups.push(registerManualHandoffHeaderButtons(client));
+  } catch (error) {
+    console.warn("[context-handoff] registerManualHandoffHeaderButtons degraded:", error);
+  }
 
   try {
     // 外层兜底保护：确保 L2 扩展异常绝对不影响核心渲染器、设置页与命令面板注册

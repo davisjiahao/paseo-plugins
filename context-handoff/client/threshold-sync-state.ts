@@ -724,3 +724,12 @@ export async function executeSaveThresholdGroup(deps: SaveThresholdGroupDeps): P
     }
   }
 }
+
+/** 解析消息级「从此节点 Handoff」最近助手回复条数（仅接受 1-20 整数）；独立导出以免改动 NonThresholdDrafts 契约。 */
+export function parseMessageHandoffActionCount(raw: string): number | null {
+  const trimmed = raw.trim().replace(/[,_\s]/g, "");
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 20) return null;
+  return parsed;
+}

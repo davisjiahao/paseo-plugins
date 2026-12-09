@@ -382,6 +382,41 @@ function formatTodoSummary(items: ReadonlyArray<{ text: string; completed: boole
 }
 
 /**
+ * 从已截断的时间线条目切片中实时提炼早期目标与纠偏约束（零磁盘写副作用）。
+ * 业务背景：upToSeq 截断手动交接时严禁合入含未来约束的全量磁盘账本，须仅从 <= upToSeq 条目提取。
+ */
+export function extractLedgerContextFromEntries(
+  entries: readonly TimelineEntryLike[],
+): { originalGoal: string | null; constraints: string[] } | null {
+  let originalGoal: string | null = null;
+  let constraints: string[] = [];
+
+  for (const entry of entries) {
+    const item = entry?.item;
+    if (!item || item.type !== "user_message" || typeof item.text !== "string" || !item.text.trim()) {
+      continue;
+    }
+    const redactedText = redactSecrets(item.text.trim());
+    if (!originalGoal) {
+      originalGoal = truncateUtf8Bytes(
+        redactedText.replace(/\s+/g, " ").trim(),
+        ORIGINAL_GOAL_MAX_BYTES,
+        "…",
+      );
+    }
+    const extracted = extractConstraintsFromText(item.text);
+    if (extracted.length > 0) {
+      constraints = mergeOrderedUnique(constraints, extracted);
+    }
+  }
+
+  if (!originalGoal && constraints.length === 0) {
+    return null;
+  }
+  return { originalGoal, constraints };
+}
+
+/**
  * 从时间线切片提取并滚动合并至约束账本：
  * - 先脱敏再按 UTF-8 字节裁剪
  * - 任何异常均 fail-open 仅记 logger.warn，绝不阻断生命周期主链
