@@ -4025,6 +4025,7 @@ export async function triggerManualHandoff(
       // 使用结构化 percent-encoding 分隔 source、opKey 与创建代次，消除 intentKey 含 "-r1"/":" 等后缀时的键空间碰撞。
       const forkIdempotencyKey = `context-handoff-fork:v2:${encodedSource}:${encodedOpKey}:r${currentRev}`;
       const forkInitMessageId = `context-handoff-fork-init:v2:${encodedSource}:${encodedOpKey}:r${currentRev}`;
+      const preserveTargetOnFailure = input.preserveTargetOnFailure === true;
       let createdTargetId: string | null = null;
       let createdRevoked = false;
       let sendAttempted = false;
@@ -4061,6 +4062,13 @@ export async function triggerManualHandoff(
           expectedTailSeq: input.expectedTailSeq,
         });
         if (!preSendCheck.ok) {
+          if (preserveTargetOnFailure) {
+            // 输入建议路径失败时绝不自动归档已创建目标，保留目标并提示恢复方式。
+            return {
+              ...preSendCheck,
+              error: `${preSendCheck.error}（已保留新建会话 ${created.id}，可在会话列表打开或手动清理）`,
+            };
+          }
           bumpManualRevokedRevision(deps, revKey);
           createdRevoked = true;
           await cleanupManualOrphanSuccessor(paseo, created.id, logger, preSendCheck.error);
@@ -4137,6 +4145,14 @@ export async function triggerManualHandoff(
         // 仅在尚未进入首条消息发送阶段时，目标会话才确认为未使用孤儿，可安全归档并递增创建代次；
         // 已进入发送后结果未知（如宿主已接收但确认超时），保留目标与同键以便重试收敛而非取消运行中回合或重复执行。
         if (createdTargetId && !createdRevoked && !sendAttempted) {
+          if (preserveTargetOnFailure) {
+            // 输入建议路径创建后异常不自动归档目标会话，保留并附带目标找回提示。
+            return {
+              ok: false,
+              code: "failed",
+              error: `Fork 会话创建失败: ${errorText(err)}（已保留新建会话 ${createdTargetId}，可在会话列表打开或手动清理）`,
+            };
+          }
           bumpManualRevokedRevision(deps, revKey);
           createdRevoked = true;
           await cleanupManualOrphanSuccessor(

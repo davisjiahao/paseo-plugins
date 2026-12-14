@@ -5,11 +5,15 @@ import type { AgentDirectoryUpdateLike, ComposerLike } from "./l2-types";
 export const DEFAULT_FORK_ATTACHMENT_TIMEOUT_MS = 6000;
 const DEFAULT_FORK_RETRY_DELAYS_MS: readonly number[] = [120, 300, 600, 1200, 2000];
 
+type DraftComposerLike = ComposerLike & {
+  setPrompt?(text: string): void;
+};
+
 export interface ForkAttachmentClientLike {
-  composers?: (selector: { agentId: string }) => readonly ComposerLike[];
+  composers?: (selector: { agentId: string }) => readonly DraftComposerLike[];
   composersSource?: {
     subscribe?(selector: { agentId: string }, listener: () => void): () => void;
-    resolve?(selector: { agentId: string }): readonly ComposerLike[];
+    resolve?(selector: { agentId: string }): readonly DraftComposerLike[];
   };
   paseo?: {
     agents?: {
@@ -27,6 +31,12 @@ export interface ScheduleForkAttachmentOptions {
   onDegraded?: (message: string) => void;
   /** 附件已挂入但截止前未能聚焦时的提示回调（不抛异常）。 */
   onUnfocused?: (message: string) => void;
+  /** 可选待填入的新草稿文字；仅当目标输入框为空时写入，绝不覆盖目标已有文字。 */
+  draftText?: string;
+  /** 可选聚焦门禁（返回 false 时跳过 composer.focus，避免切换会话后抢焦点）。 */
+  shouldFocus?: () => boolean;
+  /** 可选取消信号（仅中止当前调用的尚未执行挂载/写入/聚焦与定时器，不影响同控制器其他任务）。 */
+  signal?: AbortSignal;
 }
 
 export type ForkAttachmentStatus =
@@ -38,12 +48,16 @@ export type ForkAttachmentStatus =
 export interface ScheduleForkAttachmentResult {
   status: ForkAttachmentStatus;
   reason?: string;
+  promptApplied?: boolean;
+  promptPreservedExisting?: boolean;
+  attachmentAdded?: boolean;
+  focused?: boolean;
 }
 
 export interface ForkAttachmentController {
   scheduleForkComposerAttachment: (
     targetAgentId: string,
-    forkAttachment: PluginAttachmentItem,
+    forkAttachment: PluginAttachmentItem | null,
     options?: ScheduleForkAttachmentOptions,
   ) => Promise<ScheduleForkAttachmentResult>;
   dispose: () => void;
@@ -69,14 +83,16 @@ export function createForkAttachmentController(
 
   const scheduleForkComposerAttachment = async (
     targetAgentId: string,
-    forkAttachment: PluginAttachmentItem,
+    forkAttachment: PluginAttachmentItem | null,
     options?: ScheduleForkAttachmentOptions,
   ): Promise<ScheduleForkAttachmentResult> => {
     const cleanAgentId = targetAgentId.trim();
-    if (disposed) {
-      return { status: "cancelled", reason: "disposed" };
+    const draftText = options?.draftText;
+    const signal = options?.signal;
+    if (disposed || signal?.aborted) {
+      return { status: "cancelled", reason: disposed ? "disposed" : "aborted" };
     }
-    if (!cleanAgentId || !forkAttachment) {
+    if (!cleanAgentId || (!forkAttachment && draftText === undefined)) {
       return { status: "degraded", reason: "invalid_args" };
     }
 
@@ -106,11 +122,14 @@ export function createForkAttachmentController(
       let focusInFlight = false;
       let pendingRetry = false;
       let attachmentAdded = false;
-      const attachedComposers = new WeakSet<ComposerLike>();
+      let promptApplied = false;
+      let promptPreservedExisting = false;
+      let focused = false;
+      const attachedComposers = new WeakSet<DraftComposerLike>();
       const timers = new Set<ReturnType<typeof setTimeout>>();
       const unsubs: Array<() => void> = [];
 
-      const resolveComposer = (): ComposerLike | null => {
+      const resolveComposer = (): DraftComposerLike | null => {
         try {
           const list =
             typeof client.composers === "function"
@@ -144,13 +163,22 @@ export function createForkAttachmentController(
         if (settled) return;
         settled = true;
         cleanup();
-        resolve(result);
+        resolve(
+          draftText !== undefined
+            ? { ...result, promptApplied, promptPreservedExisting, attachmentAdded, focused }
+            : result,
+        );
       };
 
-      const cancelTask = (reason: "disposed" | "superseded") => {
+      const cancelTask = (reason: "disposed" | "superseded" | "aborted") => {
         finish({ status: "cancelled", reason });
       };
       activeCancels.set(cleanAgentId, cancelTask);
+      if (signal) {
+        const onAbort = () => cancelTask("aborted");
+        signal.addEventListener("abort", onAbort, { once: true });
+        unsubs.push(() => signal.removeEventListener("abort", onAbort));
+      }
 
       const notifyUnfocused = () => {
         const callback = options?.onUnfocused ?? options?.onDegraded;
@@ -175,6 +203,10 @@ export function createForkAttachmentController(
 
       const attemptAttach = async () => {
         if (settled || disposed) return;
+        if (signal?.aborted) {
+          cancelTask("aborted");
+          return;
+        }
         if (attaching) {
           // 仅在异步 focus() 等待期间收到新就绪事件时补跑一次复试，避免 addAttachment 同步通知自激。
           if (focusInFlight) {
@@ -183,25 +215,54 @@ export function createForkAttachmentController(
           return;
         }
         const composer = resolveComposer();
-        if (!composer || typeof composer.addAttachment !== "function") return;
+        if (!composer || (forkAttachment && typeof composer.addAttachment !== "function")) return;
         attaching = true;
         try {
-          const alreadyAttached =
-            attachedComposers.has(composer) ||
-            (Array.isArray(composer.attachments) &&
-              composer.attachments.some(
-                (att) => att.sourceId === FORK_CONTEXT_SOURCE_ID && att.item?.id === forkAttachment.id,
-              ));
-          if (!alreadyAttached) {
-            composer.addAttachment({
-              sourceId: FORK_CONTEXT_SOURCE_ID,
-              item: forkAttachment,
-            });
+          if (signal?.aborted) {
+            cancelTask("aborted");
+            return;
           }
-          attachedComposers.add(composer);
-          attachmentAdded = true;
+          if (forkAttachment) {
+            const alreadyAttached =
+              attachedComposers.has(composer) ||
+              (Array.isArray(composer.attachments) &&
+                composer.attachments.some(
+                  (att) => att.sourceId === FORK_CONTEXT_SOURCE_ID && att.item?.id === forkAttachment.id,
+                ));
+            if (!alreadyAttached) {
+              composer.addAttachment({
+                sourceId: FORK_CONTEXT_SOURCE_ID,
+                item: forkAttachment,
+              });
+            }
+            attachedComposers.add(composer);
+            attachmentAdded = true;
+          }
 
-          if (settled || disposed) return;
+          if (settled || disposed || signal?.aborted) {
+            if (signal?.aborted) cancelTask("aborted");
+            return;
+          }
+
+          if (draftText !== undefined && !promptApplied && !promptPreservedExisting) {
+            const existing = typeof composer.prompt === "string" ? composer.prompt : "";
+            if (existing.trim().length > 0 && existing !== draftText) {
+              promptPreservedExisting = true;
+            } else if (typeof composer.setPrompt === "function") {
+              composer.setPrompt(draftText);
+              promptApplied = true;
+            }
+          }
+
+          if (settled || disposed || signal?.aborted) {
+            if (signal?.aborted) cancelTask("aborted");
+            return;
+          }
+
+          if (options?.shouldFocus && !options.shouldFocus()) {
+            finish({ status: "attached_unfocused", reason: "focus_skipped" });
+            return;
+          }
 
           if (typeof composer.focus === "function") {
             focusInFlight = true;
@@ -210,7 +271,11 @@ export function createForkAttachmentController(
             } finally {
               focusInFlight = false;
             }
-            if (settled || disposed) return;
+            if (settled || disposed || signal?.aborted) {
+              if (signal?.aborted) cancelTask("aborted");
+              return;
+            }
+            focused = true;
           }
 
           finish({ status: "attached" });
@@ -273,7 +338,11 @@ export function createForkAttachmentController(
         const deadlineTimer = setTimeout(() => {
           timers.delete(deadlineTimer);
           if (settled || disposed) return;
-          if (attachmentAdded) {
+          if (signal?.aborted) {
+            cancelTask("aborted");
+            return;
+          }
+          if (attachmentAdded || promptApplied || promptPreservedExisting) {
             notifyUnfocused();
             finish({
               status: "attached_unfocused",

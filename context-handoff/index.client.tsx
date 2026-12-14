@@ -2,6 +2,7 @@ import type { PluginClientContext, PluginScreenProps, PluginTimelineItemProps } 
 import { ProviderSwitchLedgerCard } from "./client/early-constraints";
 import { registerL2ClientContributions } from "./client/early-constraints-controller";
 import { createForkAttachmentController, type ForkAttachmentClientLike } from "./client/fork-attachment";
+import { registerInputSuggestionContributions } from "./client/input-suggestion";
 import { ManualHandoffScreen } from "./client/manual-handoff-screen";
 import {
   MANUAL_HANDOFF_SCREEN_ID,
@@ -176,6 +177,15 @@ export default function contribute(client: PluginClientContext) {
     }
   } catch (error) {
     console.warn("[context-handoff] registerL2ClientContributions degraded:", error);
+  }
+
+  try {
+    // 外层兜底保护：纯本地输入建议第一期（复用插件根级 Fork 附件调度器）
+    cleanups.push(
+      registerInputSuggestionContributions(client, { forkAttachmentController }),
+    );
+  } catch (error) {
+    console.warn("[context-handoff] registerInputSuggestionContributions degraded:", error);
   }
 
   return () => {

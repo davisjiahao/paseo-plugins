@@ -187,6 +187,7 @@ export const triggerManualHandoffInputSchema = z.object({
   targetModeId: z.string().optional(),
   avoidSourceAgent: z.boolean().optional(),
   archiveSource: z.boolean().optional(),
+  preserveTargetOnFailure: z.boolean().optional(),
   nextMessage: z.string().optional(),
   expectedProvider: z.string().optional(),
   expectedTailSeq: z.number().int().nonnegative().optional(),
