@@ -1,19 +1,28 @@
-Context Handoff 在每次 Agent 回合完成后监测上下文 token 用量，在窗口耗尽前自动创建新会话接力，并在必要时触发 `/compact` 作为压缩兜底。
+Context Handoff 在每次 Agent 回合完成后监测上下文 token 用量，支持在原会话内自动原地交接或创建新会话接力，并在必要时触发 `/compact` 作为压缩兜底。
 
 ## 工作方式
 
-服务端 Hook 在 `agent.turn.after` 事件中检查 `contextWindowUsedTokens`，并结合 `parentAgentId` 与 `paseo.parent-agent-id` 标签区分主会话和子会话：
+服务端 Hook 在 `agent.turn.after` 事件中检查 `contextWindowUsedTokens`，并结合 `paseo.session-role`、`parentAgentId` 与 `paseo.parent-agent-id` 标签区分主会话和子会话；主/子会话拥有独立的自动 Handoff 策略（默认主 `auto`、子 `new-session`，手动 Fork 行为不变）：
 
-- **主 Agent**（默认 300,000 tokens）：提取原始任务目标、最近对话、最新 Todo/Plan、变更文件与命令/错误摘要，完成敏感凭据脱敏后落盘至 `~/.paseo/plugin-data/context-handoff/handoffs/`（目录 `0700`、文件 `0600`），在同一工作区创建独立顶层新会话（首条 Prompt 含旧会话 ID、标题与归档路径），并在新旧会话时间线追加可点击的双向跳转通知。
-- **子 Agent**（默认 250,000 tokens）：在同一工作区以相同父 ID 嵌套创建接力子会话（同时设置 `parent` 与 `paseo.parent-agent-id`），保留角色前缀与约束块，向未归档父会话发送新 ID 与归档计划通知；开启对应归档开关时按 `archiveDelayMinutes`（默认在接力首轮完成后延迟 `30` 分钟归档，`0` 立即归档，`-1` 永不自动归档）持久化调度旧会话归档。
+- **自动 Handoff 策略**：
+  - `auto`（主会话默认）优先保留原 Agent。双 ID 路径仅在确认尚未发出切换请求且源会话安全时才允许回退新建。
+  - `new-session`（子会话默认）：始终沿用既有方式创建新接力会话。
+  - `in-place`：仅在原会话内交接，禁止新建接力会话；原地不可用或失败时显式发通知。
+- **原会话原地交接路径**（复用脱敏上下文快照与 L2 约束账本）：
+  - **双 ID** 通过本地 `switchAgentProvider` 在 `codex` 与 `codex-alt`、原生 `antigravity` 与 `better-paseo-antigravity` 间分别双向轮换。Agent ID 与时间线保留，底层 Session 更新，宿主仍可能携带近期对话。
+  - **路由** 顶层主控跨模型切换仅限 `antigravity/gemini-4-neon`（`xhigh`）与 `codex/gpt-6.3-astra`（`high`）；评审/顾问（`Astra xhigh`，`auto-review`）及所有受派子会话（含普通开发和 QA 的 `Neon high`、重度开发的 `Astra high` + `full-access`）不参与主控自动路由。仅符合条件的顶层主控通过 `route=heavy` 切到原生 Codex 时使用 `full-access`，包括从日常 `default` 模式升档。回切日常和 Astra 故障降级均转到原生 `antigravity/gemini-4-neon`（`xhigh`，`default`）。目标主 ID 明确不可用时停止切换。
+  - **交接与续问** `better-paseo-antigravity` 和 `codex-alt` 只用于同族原地交接。同档续问保留当前 ID，同族交接沿用受支持的权限模式。
+- **新建接力会话路径**：
+  - **主 Agent**（默认 250,000 tokens）：提取原始任务目标、最近对话、最新 Todo/Plan、变更文件与命令/错误摘要，完成敏感凭据脱敏后落盘至 `~/.paseo/plugin-data/context-handoff/handoffs/`（目录 `0700`、文件 `0600`），在同一工作区创建独立顶层新会话（首条 Prompt 含旧会话 ID、标题与归档路径），并在新旧会话时间线追加可点击的双向跳转通知。
+  - **子 Agent**（默认 200,000 tokens）：在同一工作区以相同父 ID 嵌套创建接力子会话（同时设置 `parent` 与 `paseo.parent-agent-id`），保留角色前缀与约束块，向未归档父会话发送新 ID 与归档计划通知；开启对应归档开关时按 `archiveDelayMinutes`（默认在接力首轮完成后延迟 `30` 分钟归档，`0` 立即归档，`-1` 永不自动归档）持久化调度旧会话归档。
 - **已知限制（延迟归档）**：宿主 Paseo 0.18.1 调用 `contribute()` 时不传 API 且无插件就绪事件，插件重载后若无任何会话事件，到期的待归档任务需等待下一次会话或工作区事件才会被处理（记录不丢，仅执行延迟）。宿主归档为无条件操作（`archive_agent_request` 仅带 `agentId`），即便插件在归档前紧邻重新校验，延迟到期瞬间若用户恰好在旧会话启动新回合，该回合仍可能因残留竞态窗口被归档取消。以上两项均需宿主提供启动钩子与条件归档能力后才能彻底消除。
-- **`/compact` 兜底**（默认主 350,000 / 子 300,000 tokens）：未归档会话达到压缩阈值且支持 `/compact` 命令时发送 `/compact`；压缩回合本身不触发 Handoff 或二次压缩。
-- **防重复触发**：通过单 Agent 内存串行锁与 `state.json` 持久化记录避免每轮重复创建；仅当后续 `/compact` 使 token 回落至 Handoff 阈值的 85% 以下后再爬升时，才允许再次 Handoff。
+- **其他 Provider** 保留原有的 `/compact` 兼容路径。双 ID 路径不发送 `/clear` 或 `/compact`。
+- **确认与恢复** 发请求前持久化待办。目标配置匹配、底层 Session ID 已变更且续接消息对应的首轮正常完成后才确认。超时保留待办，后续事件继续核对，不重投。首轮明确失败或取消时保留快照，后续新回合可再次交接。
 
 ## 配置与要求
 
-- 要求 Paseo 版本 `>=0.17.5`。
-- 可在 **设置 > 插件 > Context Handoff** 中动态选择主/子 Agent 的目标 `provider/model`、`modeId`、`thinkingOptionId`、四个 token 阈值以及启用/归档开关。
+- 要求 Paseo 版本 `>=0.19.1`。双 ID 配置示例见 [README](README.md)。Codex 需在守护进程的 `agents.providers` 中为 `codex-alt` 设置 `extends: "codex"`。Antigravity 需同时保留原生 `antigravity` 并安装 Fan Kai 的 Better Paseo Antigravity（`better-paseo-antigravity`），无需额外配置 relay 项。更新配置后重启守护进程。插件不会自动改写配置。
+- 可在 **设置 > 插件 > Context Handoff** 中独立配置主/子 Agent 的自动 Handoff 策略（`auto` / `new-session` / `in-place`）、目标 `provider/model`、`modeId`、`thinkingOptionId`、四个 token 阈值以及启用/归档开关。
 
 ## 数据与权限
 

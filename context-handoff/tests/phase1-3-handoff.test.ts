@@ -227,6 +227,7 @@ describe("Phase 1: dual-layer snapshots, constraint ledger wiring, upToSeq & tim
             current: () => (id === "main-p1" ? snap : id === "succ-p1" ? succSnap : null),
             refresh: async () => (id === "main-p1" ? { agent: snap } : id === "succ-p1" ? { agent: succSnap } : null),
             commands: async () => ({ commands: [] }),
+            queue: { list: async () => ({ held: false, items: [] }) },
             timeline: {
               refetch: async () => ({
                 epoch: "e1",

@@ -68,6 +68,7 @@ export interface FetchTimelineWindowOptions {
 }
 
 export interface BuildHandoffPromptOptions {
+  inPlace?: boolean;
   /** 是否手动触发（默认 false=自动触发；手动触发时使用手动交接标题）；影响范围：buildHandoffPrompt。 */
   manual?: boolean;
   /** 交接上下文展示模式：focused（精炼，默认）或 full（完整）；影响范围：buildHandoffPrompt。 */
@@ -1556,6 +1557,7 @@ export function buildHandoffPrompt(
     : redactSecrets(input.cwd);
 
   const metaSection = [
+    options?.inPlace ? `在当前会话 ${input.agentId} 内继续处理以下未完成任务，保留原会话 ID。` :
     `原会话 \`${input.agentId}\`（${input.role === "subagent" ? "子 Agent" : "主 Agent"}）上下文用量已达 ${input.usedTokens.toLocaleString("en-US")} tokens，已${isManual ? "手动" : "自动"}切换至本新会话继续推进。`,
     ...(options?.nextHop !== undefined && options.nextHop >= 5
       ? [

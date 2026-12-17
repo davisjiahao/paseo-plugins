@@ -249,6 +249,10 @@ export class ConstraintLedgerStore {
     this.archivedAgents.add(agentId);
   }
 
+  unmarkArchived(agentId: string): void {
+    this.archivedAgents.delete(agentId);
+  }
+
   isArchived(agentId: string): boolean {
     return this.archivedAgents.has(agentId);
   }

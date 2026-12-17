@@ -38,6 +38,55 @@ export interface PendingInitialPromptRecord {
   createdAt: string;
 }
 
+/** 原会话同 Provider /compact 已发送、等待确认压缩完成与用量回落后的持久化续接状态；影响范围：state.json agents 与重载恢复。 */
+export interface PendingInPlaceCompactRecord {
+  /** 触发本次原地交接的源回合 ID（幂等去重键）。 */
+  sourceTurnId: string;
+  /** 触发时的会话角色（保持主子隔离）。 */
+  role: "main" | "subagent";
+  /** 触发时的自动交接策略（用于确认失败时决定是否允许 auto 回退新建会话）。 */
+  strategy: "auto" | "in-place";
+  /** 子 Agent 对应的父会话 ID（仅 subagent 时可能有值）。 */
+  parentId: string | null;
+  /** 发送 /compact 时使用的固定 messageId。 */
+  compactMessageId: string;
+  /** 压缩确认后注入精简摘要的固定 messageId（重载或重复回调复用防重发）。 */
+  resumeMessageId: string;
+  /** 已脱敏构建好的压缩后精简续接摘要正文。 */
+  resumePrompt: string;
+  /** 压缩前上下文 token 用量，用于确认压缩后用量真实回落。 */
+  preCompactTokens: number;
+  /** 本次判定使用的 Handoff 阈值，用于计算回落门槛（handoffThreshold * 0.85）。 */
+  handoffThreshold: number;
+  /** 压缩前 4KB 脱敏交接摘要路径。 */
+  handoffFilePath: string;
+  /** 触发时源会话的 provider 标识，用于检测等待期是否发生原生切换。 */
+  sourceProvider: string;
+  sourceModel?: string | null;
+  sourceModeId?: string | null;
+  sourceThinkingOptionId?: string | null;
+  sourceRequestedThinkingOptionId?: string | null;
+  /** 解析后的目标 provider/model 展示标识。 */
+  resolvedProviderModel: string;
+  /** 发送 /compact 前的时间线游标（epoch + seq），用于精确识别其后 compaction 与新用户回合。 */
+  baselineCursor?: { epoch: string; seq: number };
+  /** 发送 /compact 的 ISO 时间戳。 */
+  sentAt: string;
+  /** 压缩确认超时截止时间戳（epoch ms），重载后延续原截止时间不延长。 */
+  deadlineAtMs: number;
+}
+
+/** 原生切换不允许重发。保留切换前快照、目标和首轮回执，重载时只对账。 */
+export interface PendingInPlaceSwitchRecord extends PendingInPlaceCompactRecord {
+  sourceSessionId: string;
+  targetProvider: string;
+  targetModel: string;
+  targetModeId: string;
+  targetThinkingOptionId?: string;
+  phase: "prepared" | "dispatched" | "unconfirmed";
+  firstOutcome?: { turnId: string; kind: "completed" | "failed" | "canceled" };
+}
+
 export interface AgentHandoffRecord {
   /** 是否已完成过一次 Handoff；为 true 时禁止在同阈值附近每轮重复创建。 */
   handoffDone: boolean;
@@ -49,6 +98,12 @@ export interface AgentHandoffRecord {
   handoffFilePath?: string;
   /** 已建 successor 但首条 Prompt 尚未被宿主接受时的待投递记录；宿主接受后立即清除，失败时保留以便恢复重投。 */
   pendingInitialPrompt?: PendingInitialPromptRecord;
+  /** 原会话同 Provider /compact 已发送、待确认压缩完成并注入摘要的持久化记录；重载或重复回调绝不重发 /compact。 */
+  pendingInPlaceCompact?: PendingInPlaceCompactRecord;
+  pendingInPlaceSwitch?: PendingInPlaceSwitchRecord;
+  lastInPlaceResumeTurnId?: string;
+  /** 最近一次已发起或收口原会话交接的源回合 ID，防重复回调或重载后同回合重发。 */
+  lastInPlaceHandoffTurnId?: string;
   /** 最近一次主动发送 /compact 的源 turnId，避免同 turn 重复发送。 */
   lastCompactedTurnId?: string;
   lastCompactedAt?: string;
@@ -333,6 +388,44 @@ export class HandoffStateStore {
     });
   }
 
+  /** 列出所有等待确认 /compact 完成的原会话原地交接记录；影响范围：启动/重载恢复。 */
+  async listPendingInPlaceCompacts(): Promise<Array<{ agentId: string; pending: PendingInPlaceCompactRecord }>> {
+    const state = await this.readState();
+    const result: Array<{ agentId: string; pending: PendingInPlaceCompactRecord }> = [];
+    for (const [agentId, record] of Object.entries(state.agents)) {
+      if (record.pendingInPlaceCompact) {
+        result.push({ agentId, pending: record.pendingInPlaceCompact });
+      }
+    }
+    return result;
+  }
+
+  /** 仅消费本次切换。源回合和续接首轮都防重，后续新任务可以再次交接。 */
+  async finishInPlaceSwitch(agentId: string, messageId?: string, provider?: string): Promise<boolean> {
+    return this.mutateState(state => {
+      const record = state.agents[agentId];
+      const pending = record?.pendingInPlaceSwitch;
+      if (!pending || (messageId && pending.resumeMessageId !== messageId)) return false;
+      delete record.pendingInPlaceSwitch;
+      record.handoffDone = false;
+      if (provider) record.lastProvider = provider;
+      if (pending.firstOutcome) record.lastInPlaceResumeTurnId = pending.firstOutcome.turnId;
+      return true;
+    });
+  }
+
+  /** 按 messageId 原子消费。仅持有当前待办的调用方可以发摘要，保留源回合防重标记。 */
+  async clearPendingInPlaceCompact(agentId: string, messageId?: string, reset = false): Promise<boolean> {
+    return this.mutateState(state => {
+      const record = state.agents[agentId];
+      const pending = record?.pendingInPlaceCompact;
+      if (!pending || (messageId && pending.resumeMessageId !== messageId)) return false;
+      delete record.pendingInPlaceCompact;
+      if (reset) record.handoffDone = false;
+      return true;
+    });
+  }
+
   /**
    * 检测到同 agentId 原生切换 provider 时，原子清理旧周期待归档与待重投状态并复位 handoff 状态；
    * 业务背景：同时阻断隐患 A（误归档活跃会话）与隐患 B（误重投旧 successor），并允许新 provider 后续正常触发 handoff；影响范围：state.json agents 与 pendingArchives。
@@ -351,9 +444,11 @@ export class HandoffStateStore {
       const prev = state.agents[agentId] ?? { handoffDone: false };
       // 记录切换前是否存在待重投标记以便日志观测；影响范围：clearProviderSwitchArtifacts。
       const clearedPendingInitialPrompt = Boolean(prev.pendingInitialPrompt);
-      // 剥离旧 provider 的待重投上下文、/compact 去重回合号与旧 provider 标识；影响范围：新 provider 回合接管。
+      // 剥离旧 provider 的待重投上下文、待确认压缩、/compact 去重回合号与旧 provider 标识；影响范围：新 provider 回合接管。
       const {
         pendingInitialPrompt: _clearedPending,
+        pendingInPlaceCompact: _clearedInPlaceCompact,
+        pendingInPlaceSwitch: _clearedInPlaceSwitch,
         lastCompactedTurnId: _clearedCompact,
         lastProvider: _clearedProvider,
         ...rest

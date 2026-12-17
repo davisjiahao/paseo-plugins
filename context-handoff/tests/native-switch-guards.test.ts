@@ -188,6 +188,7 @@ function createMockPaseo(options?: {
       async commands() {
         return { commands: getState().commands };
       },
+      queue: { list: async () => ({ held: false, items: [] }) },
       timeline: {
         // 模拟标准时间线分页切片（支持 before/startCursor 分页与 activeSegmentStartSeq）；影响范围：tailScan 与 provider_switch 扫描。
         async refetch(req) {

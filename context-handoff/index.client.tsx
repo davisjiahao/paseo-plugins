@@ -1,3 +1,5 @@
+import { Text } from "react-native";
+import { z } from "zod";
 import type { PluginClientContext, PluginScreenProps, PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { ProviderSwitchLedgerCard } from "./client/early-constraints";
 import { registerL2ClientContributions } from "./client/early-constraints-controller";
@@ -13,6 +15,7 @@ import {
   HANDOFF_OPEN_SCREEN_ID,
   HandoffNoticeRow,
   HandoffOpenScreen,
+  InPlaceHandoffNoticeRow,
   MessageHandoffActionRow,
   UsageLimitNoticeRow,
 } from "./client/timeline-notice";
@@ -21,6 +24,9 @@ import {
   HANDOFF_NOTICE_KIND,
   HANDOFF_NOTICE_VERSION,
   handoffNoticeDataSchema,
+  IN_PLACE_HANDOFF_NOTICE_KIND,
+  IN_PLACE_HANDOFF_NOTICE_VERSION,
+  inPlaceHandoffNoticeDataSchema,
   MESSAGE_HANDOFF_ACTION_KIND,
   MESSAGE_HANDOFF_ACTION_VERSION,
   messageHandoffActionDataSchema,
@@ -73,6 +79,20 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
+  // 队列暂停时也要能在会话里看到交接结果，避免用户以为任务已经执行。
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: "context-route-unconfirmed",
+      version: 1,
+      schema: z.object({}),
+      Component: ({ theme }: PluginTimelineItemProps<unknown>) => (
+        <Text accessibilityRole="alert" style={{ color: theme.colors.foreground, paddingVertical: 8 }}>
+          未确认 Neon 接手。请先检查消息队列和最新回复，确认任务未执行后再发送“继续”。
+        </Text>
+      ),
+    }),
+  );
+
   cleanups.push(
     client.addTimelineRenderer({
       kind: HANDOFF_NOTICE_KIND,
@@ -102,6 +122,17 @@ export default function contribute(client: PluginClientContext) {
       schema: usageLimitNoticeDataSchema,
       Component: function UsageLimitRow(props: PluginTimelineItemProps<unknown>) {
         return <UsageLimitNoticeRow {...props} client={client} />;
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: IN_PLACE_HANDOFF_NOTICE_KIND,
+      version: IN_PLACE_HANDOFF_NOTICE_VERSION,
+      schema: inPlaceHandoffNoticeDataSchema,
+      Component: function InPlaceNoticeRow(props: PluginTimelineItemProps<unknown>) {
+        return <InPlaceHandoffNoticeRow {...props} />;
       },
     }),
   );

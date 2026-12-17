@@ -25,6 +25,11 @@ import {
   type NativeSwitchIntent,
   type PaseoServerLike,
 } from "./server/handoff-engine";
+import {
+  ModelRouter,
+  type OpenBeforeRequestWithCapabilities,
+  type SwitchClientFactory,
+} from "./server/model-router";
 import { HandoffStateStore } from "./server/state";
 import {
   cleanupConstraintLedger,
@@ -70,7 +75,9 @@ export interface ServerContributionOverrides {
   ledgerStore?: ConstraintLedgerStore;
   scheduler?: ArchiveScheduler;
   now?: () => Date;
-  logger?: Pick<Console, "info" | "warn" | "error">;
+  logger?: Pick<Console, "info" | "warn" | "error"> & Partial<Pick<Console, "debug">>;
+  /** 可选注入 activeTurn 单次复检短延迟（ms），供单测确定性验证。 */
+  activeTurnRecheckDelayMs?: number;
   // 允许测试注入独立环境变量映射，避免宿主 AGENT_CTX_* 污染入口集成测试；业务背景：服务端入口单测隔离；影响范围：ServerContributionOverrides。
   env?: NodeJS.ProcessEnv;
   // 允许测试注入独立阈值 .env 文件路径（传 null 禁用文件读取）；业务背景：服务端入口单测隔离；影响范围：ServerContributionOverrides。
@@ -85,6 +92,13 @@ export interface ServerContributionOverrides {
   runSyncCommand?: RunSyncCommand;
   // 允许测试注入控制中心探活替身，避免单测依赖真实本机 3460 端口。
   probeControlCenter?: () => Promise<boolean>;
+  // 允许测试隔离自动路由的 Paseo 目录、配置路径、本地切换客户端工厂与排队 TTL，绝不触碰真实宿主会话。
+  paseoHome?: string;
+  paseoConfigPath?: string;
+  createSwitchClient?: SwitchClientFactory;
+  pendingSwitchTtlMs?: number;
+  inPlaceCompactTimeoutMs?: number;
+  inPlaceCompactPollIntervalMs?: number;
 }
 
 // Paseo 0.18.1 runtime 暂未向 contribute() 传入 paseo，仅用最小类型扩展兼容支持启动挂载的宿主；影响范围：启动恢复检测。
@@ -147,6 +161,15 @@ export default function contribute(
     midTurnTracker,
     // 注入进程内原生切换意图表；业务背景：P1-1/P1-2/P1-3 消除阻塞锁环与未提交删待办；影响范围：engineDeps。
     pendingSwitchIntents,
+    fetchSwitchAgent: id => modelRouter.fetchSwitchAgent(id),
+    switchQueueEmpty: id => modelRouter.switchQueueEmpty(id),
+    executeInPlaceSwitch: (...args) => modelRouter.executeInPlaceHandoffSwitch(...args),
+    hasActiveModelRouteSwitch: id => modelRouter.hasPendingSwitch(id),
+    inPlaceCompactTimeoutMs: overrides?.inPlaceCompactTimeoutMs,
+    inPlaceCompactPollIntervalMs: overrides?.inPlaceCompactPollIntervalMs,
+    ...(overrides?.activeTurnRecheckDelayMs !== undefined
+      ? { activeTurnRecheckDelayMs: overrides.activeTurnRecheckDelayMs }
+      : {}),
     ...(overrides?.now ? { now: overrides.now } : {}),
     ...(overrides?.logger ? { logger: overrides.logger } : {}),
     ...(overrides?.probeControlCenter ? { probeControlCenter: overrides.probeControlCenter } : {}),
@@ -163,6 +186,25 @@ export default function contribute(
       return cachedSettings;
     },
   };
+
+  // 初始化主控自动双模型路由器（Neon xhigh <-> Astra high），统一挂载于 open.before / turn.after / archive.after / cleanup。
+  const modelRouter = new ModelRouter({
+    store,
+    getSettings: engineDeps.getSettings,
+    getCachedSettings: () => cachedSettings,
+    hasInPlaceJob: id => scheduler.hasInPlace(id),
+    isArchived: id => ledgerStore.isArchived(id),
+    env: effectiveEnv,
+    ...(overrides?.thresholdEnvFile !== undefined ? { thresholdEnvFile: overrides.thresholdEnvFile } : {}),
+    pendingSwitchIntents,
+    midTurnTracker,
+    ...(overrides?.now ? { now: overrides.now } : {}),
+    logger,
+    ...(overrides?.paseoHome !== undefined ? { paseoHome: overrides.paseoHome } : {}),
+    ...(overrides?.paseoConfigPath !== undefined ? { paseoConfigPath: overrides.paseoConfigPath } : {}),
+    ...(overrides?.createSwitchClient !== undefined ? { createSwitchClient: overrides.createSwitchClient } : {}),
+    ...(overrides?.pendingSwitchTtlMs !== undefined ? { pendingSwitchTtlMs: overrides.pendingSwitchTtlMs } : {}),
+  });
 
   // 当首次拿到 Paseo API 上下文时从 state.json 恢复待归档任务、重新装载定时器并挂载盘中防穿仓订阅（保证只执行一次）；影响范围：插件启动/重载恢复与盘中保护。
   const ensureRestored = (paseo: PaseoServerLike): Promise<void> => {
@@ -359,6 +401,8 @@ export default function contribute(
       .catch((error) => {
         (overrides?.logger ?? console).warn("[context-handoff] 补装未决重投定时复核失败:", error);
       });
+    // 按资格与宿主 capabilities 注入 context_route 工具（同步零写盘、fail-open，不可用时返回 undefined 保持原流程）。
+    return modelRouter.handleOpenBefore(payload.request as OpenBeforeRequestWithCapabilities, serverApi);
   });
   const syncConstraintLedgerSafe = async (
     hookLabel: string,
@@ -419,7 +463,16 @@ export default function contribute(
     await ensureRestored(serverApi);
     const agentId = payload?.agent?.id;
     if (!agentId) return;
-    await handleAgentTurnAfter(engineDeps, payload, serverApi);
+    // 若本回合已通过 context_route 排队同 ID 切换，跳过本回合阈值 Handoff/compact 以免双发冲突。
+    if (modelRouter.isPendingSourceTurn(agentId, payload.turnId)) {
+      // 已有原生续接负责该回合，不让同轮的盘中中断或 activeTurn 待补检残留到目标模型。
+      scheduler.clearActiveTurnState(agentId);
+      const pending = midTurnTracker.getPending(agentId);
+      if (pending && (!pending.turnId || pending.turnId === payload.turnId)) midTurnTracker.clearPending(agentId);
+    } else {
+      await handleAgentTurnAfter(engineDeps, payload, serverApi);
+    }
+    await modelRouter.handleTurnAfter(payload, serverApi);
     await syncConstraintLedgerSafe("agent.turn.after 更新约束账本失败", serverApi, agentId, {
       archivedAt: (payload?.agent as { archivedAt?: string | null } | undefined)?.archivedAt ?? null,
     });
@@ -430,11 +483,12 @@ export default function contribute(
     const agentId = payload?.agent?.id;
     if (agentId) {
       ledgerStore.markArchived(agentId);
+      modelRouter.handleArchiveAfter(agentId);
     }
     try {
+      // 归档可能是重载后的首个事件，恢复待办之前须先撤销该会话的投递。
+      if (agentId) await handleAgentArchiveAfter(engineDeps, agentId);
       await ensureRestored(paseo as unknown as PaseoServerLike);
-      if (!agentId) return;
-      await handleAgentArchiveAfter(engineDeps, agentId);
     } finally {
       if (agentId) {
         await cleanupConstraintLedger(ledgerStore, agentId, logger);
@@ -443,6 +497,7 @@ export default function contribute(
   });
 
   return () => {
+    modelRouter.dispose();
     pendingSwitchIntents.clear();
     removeOpenBeforeHook();
     removeCreateAfterHook();

@@ -195,6 +195,7 @@ function createMockPaseo(options?: {
       async commands() {
         return { commands: getState().commands };
       },
+      queue: { list: async () => ({ held: false, items: [] }) },
       timeline: {
         async refetch(req) {
           // 封装既有默认切片逻辑供 onRefetch 按需回退；业务背景：保持所有历史单测行为零变化；影响范围：timeline.refetch mock。
@@ -379,7 +380,7 @@ describe("handleAgentTurnAfter", () => {
     const store = await makeTempStore();
     const snapshot: AgentSnapshotLike = {
       id: "main-1",
-      provider: "antigravity",
+      provider: "legacy",
       model: "gemini-4-neon",
       cwd: "/repo/app",
       workspaceId: "ws-1",
@@ -419,7 +420,7 @@ describe("handleAgentTurnAfter", () => {
     };
 
     const { paseo, creations, agents } = createMockPaseo({ agents: { "main-1": state } });
-    const deps = { store, getSettings: () => DEFAULT_SETTINGS };
+    const deps = { store, getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" as const }) };
 
     // 1. 达到 305K -> 创建独立顶层主会话，追加 timeline row，不归档旧会话，不发 /compact
     await handleAgentTurnAfter(deps, makeHookEvent(snapshot, "turn-1"), paseo);
@@ -427,7 +428,7 @@ describe("handleAgentTurnAfter", () => {
     assert.equal(creations[0]!.workspaceId, "ws-1");
     assert.equal(creations[0]!.parent, undefined);
     assert.equal(creations[0]!.title, "[Handoff] Fix vehicle center flow");
-    assert.equal(creations[0]!.config.provider, "antigravity/gemini-4-neon");
+    assert.equal(creations[0]!.config.provider, "legacy/gemini-4-neon");
     assert.equal(creations[0]!.config.modeId, "auto");
     assert.equal(creations[0]!.config.thinkingOptionId, "high");
     assert.equal(creations[0]!.labels?.["custom.tag"], "keep-me");
@@ -583,7 +584,7 @@ describe("handleAgentTurnAfter", () => {
     };
     const subSnap: AgentSnapshotLike = {
       id: "sub-2",
-      provider: "antigravity",
+      provider: "legacy",
       model: "gemini-4-hydrogen",
       cwd: "/repo/app",
       workspaceId: "ws-1",
@@ -640,6 +641,7 @@ describe("handleAgentTurnAfter", () => {
     const store = await makeTempStore();
     const settings: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      mainHandoffStrategy: "new-session",
       mainHandoffProviderModel: "codex/gpt-6.2-sol",
       mainHandoffThinkingOptionId: "xhigh",
     };
@@ -723,7 +725,7 @@ describe("handleAgentTurnAfter", () => {
     };
 
     const { paseo, creations } = createMockPaseo({ agents: { "main-reset": state } });
-    const deps = { store, getSettings: () => DEFAULT_SETTINGS };
+    const deps = { store, getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" as const }) };
 
     // 第一次达到 305K -> Handoff 1
     await handleAgentTurnAfter(deps, makeHookEvent(snap, "t1"), paseo);
@@ -3018,6 +3020,9 @@ describe("subagent dev profile alignment", () => {
 });
 
 // 新增 Handoff 成功与延迟归档门控下 /compact 兜底行为回归测试套件；业务背景：修复单轮跨双阈值或已排入延迟归档仍误发 /compact 的问题；影响范围：handleAgentTurnAfter 步骤二门控。
+// 以下用例验证传统后继会话的归档与兜底，显式选择该策略。
+const successorSettings: ContextHandoffSettings = { ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" };
+
 describe("compact fallback gating after handoff and pending archive", () => {
   // 辅助构造支持 /compact 的主会话 Mock 状态，减少 5 个边界用例的重复样板；业务背景：隔离验证 /compact 兜底门控；影响范围：本测试套件夹具。
   function makeCompactableMainAgent(id: string, usedTokens: number, turnId: string): MockAgentState {
@@ -3025,7 +3030,7 @@ describe("compact fallback gating after handoff and pending archive", () => {
     return {
       snapshot: {
         id, // 会话唯一标识；影响范围：state.json 与 mock 查找键。
-        provider: "antigravity", // 模拟主控 provider；影响范围：目标配置继承。
+        provider: "legacy", // 模拟主控 provider；影响范围：目标配置继承。
         model: "gemini-4-neon", // 模拟主控 model；影响范围：目标配置继承。
         cwd: "/repo/app", // 模拟工作目录；影响范围：创建接力会话 cwd。
         workspaceId: "ws-compact-gate", // 模拟工作区 ID；影响范围：同工作区接力创建。
@@ -3050,7 +3055,7 @@ describe("compact fallback gating after handoff and pending archive", () => {
     const store = await makeTempStore();
     // 显式启用主会话延迟归档（30 分钟），复现线上默认配置下双阈值同轮命中场景；业务背景：场景 A 复现；影响范围：场景 A 配置。
     const settings: ContextHandoffSettings = {
-      ...DEFAULT_SETTINGS, // 继承默认 300K handoff / 350K compact 阈值；影响范围：场景 A 配置。
+      ...successorSettings, // 继承默认 300K handoff / 350K compact 阈值；影响范围：场景 A 配置。
       archiveOldMainOnHandoff: true, // 开启旧主会话自动归档以写入 pendingArchive；影响范围：场景 A 延迟归档路径。
       archiveDelayMinutes: 30, // 设置 30 分钟延迟归档使 archivedOldNow=false；影响范围：复现原 bug 条件。
     };
@@ -3082,7 +3087,7 @@ describe("compact fallback gating after handoff and pending archive", () => {
     const storeB1 = await makeTempStore();
     // 配置关闭旧主会话自动归档；业务背景：场景 B1；影响范围：场景 B1 配置。
     const settingsB1: ContextHandoffSettings = {
-      ...DEFAULT_SETTINGS, // 继承默认阈值；影响范围：场景 B1 配置。
+      ...successorSettings, // 继承默认阈值；影响范围：场景 B1 配置。
       archiveOldMainOnHandoff: false, // 显式关闭自动归档；影响范围：场景 B1。
     };
     // 构造 360K 主会话验证同轮不触发 /compact；业务背景：场景 B1；影响范围：场景 B1 夹具。
@@ -3101,7 +3106,7 @@ describe("compact fallback gating after handoff and pending archive", () => {
     const storeB2 = await makeTempStore();
     // 配置延迟分钟数为 -1；业务背景：场景 B2；影响范围：场景 B2 配置。
     const settingsB2: ContextHandoffSettings = {
-      ...DEFAULT_SETTINGS, // 继承默认阈值；影响范围：场景 B2 配置。
+      ...successorSettings, // 继承默认阈值；影响范围：场景 B2 配置。
       archiveOldMainOnHandoff: true, // 开启开关但以 -1 禁用自动归档；影响范围：场景 B2。
       archiveDelayMinutes: -1, // 永不自动归档策略；影响范围：场景 B2。
     };
@@ -3133,7 +3138,7 @@ describe("compact fallback gating after handoff and pending archive", () => {
     });
     // 配置开启 30 分钟延迟归档；业务背景：场景 C；影响范围：场景 C 配置。
     const settings: ContextHandoffSettings = {
-      ...DEFAULT_SETTINGS, // 继承默认 300K/350K 阈值；影响范围：场景 C 配置。
+      ...successorSettings, // 继承默认 300K/350K 阈值；影响范围：场景 C 配置。
       archiveOldMainOnHandoff: true, // 开启主会话延迟归档；影响范围：场景 C。
       archiveDelayMinutes: 30, // 30 分钟延迟归档；影响范围：场景 C。
     };
@@ -3175,7 +3180,7 @@ describe("compact fallback gating after handoff and pending archive", () => {
     const storeD1 = await makeTempStore();
     // 配置开启延迟归档以验证与归档配置无关的创建失败兜底；业务背景：场景 D1；影响范围：场景 D1 配置。
     const settingsD: ContextHandoffSettings = {
-      ...DEFAULT_SETTINGS, // 继承默认 300K/350K 阈值；影响范围：场景 D 配置。
+      ...successorSettings, // 继承默认 300K/350K 阈值；影响范围：场景 D 配置。
       archiveOldMainOnHandoff: true, // 开启延迟归档；影响范围：场景 D 配置。
       archiveDelayMinutes: 30, // 30 分钟延迟归档；影响范围：场景 D 配置。
     };
@@ -3237,7 +3242,7 @@ describe("compact fallback gating after handoff and pending archive", () => {
     const storeD3 = await makeTempStore();
     // 配置关闭自动归档使 pendingArchive 恒为 null；业务背景：场景 D3；影响范围：场景 D3 配置。
     const settingsD3: ContextHandoffSettings = {
-      ...DEFAULT_SETTINGS, // 继承默认 300K/350K 阈值；影响范围：场景 D3 配置。
+      ...successorSettings, // 继承默认 300K/350K 阈值；影响范围：场景 D3 配置。
       archiveOldMainOnHandoff: false, // 关闭自动归档以排除 pendingArchive 影响；影响范围：场景 D3。
     };
     // 构造 360K 主会话；业务背景：场景 D3；影响范围：场景 D3 夹具。
@@ -3271,11 +3276,11 @@ describe("compact fallback gating after handoff and pending archive", () => {
     const cases: Array<{ name: string; settings: ContextHandoffSettings }> = [
       {
         name: "archive-false", // 关闭自动归档开关；影响范围：场景 E1。
-        settings: { ...DEFAULT_SETTINGS, archiveOldMainOnHandoff: false }, // 构造关闭自动归档配置；影响范围：场景 E1。
+        settings: { ...successorSettings, archiveOldMainOnHandoff: false }, // 构造关闭自动归档配置；影响范围：场景 E1。
       },
       {
         name: "delay-minus-one", // 延迟归档设为 -1（永不归档）；影响范围：场景 E2。
-        settings: { ...DEFAULT_SETTINGS, archiveOldMainOnHandoff: true, archiveDelayMinutes: -1 }, // 构造永不归档配置；影响范围：场景 E2。
+        settings: { ...successorSettings, archiveOldMainOnHandoff: true, archiveDelayMinutes: -1 }, // 构造永不归档配置；影响范围：场景 E2。
       },
     ];
 
@@ -3497,7 +3502,7 @@ describe("tail turn verification and skip observability", () => {
       // 触发目标回合完成回调；业务背景：验证不再因尾部插件条目静默跳过；影响范围：handleAgentTurnAfter。
       await handleAgentTurnAfter(
         // 注入隔离 store、默认 300K/350K 配置与日志捕获器；业务背景：用例 ① 执行依赖；影响范围：handleAgentTurnAfter。
-        { store, getSettings: () => DEFAULT_SETTINGS, logger },
+        { store, getSettings: () => successorSettings, logger },
         // 构造目标回合完成 hook 事件；业务背景：用例 ① 触发源；影响范围：handleAgentTurnAfter。
         makeHookEvent(mainState.snapshot, variant.turnId),
         // 传入 mock Paseo；业务背景：用例 ① 执行环境；影响范围：handleAgentTurnAfter。
@@ -3556,7 +3561,7 @@ describe("tail turn verification and skip observability", () => {
     // 执行回合完成回调；业务背景：验证无 turnId 尾部系统条目不阻断 Handoff；影响范围：handleAgentTurnAfter。
     await handleAgentTurnAfter(
       // 注入测试依赖；业务背景：用例 ②；影响范围：handleAgentTurnAfter。
-      { store, getSettings: () => DEFAULT_SETTINGS, logger },
+      { store, getSettings: () => successorSettings, logger },
       // 派发 t-sys-1 回合完成事件；业务背景：用例 ②；影响范围：handleAgentTurnAfter。
       makeHookEvent(mainState.snapshot, "t-sys-1"),
       // 传入 mock Paseo；业务背景：用例 ②；影响范围：handleAgentTurnAfter。
@@ -3913,7 +3918,7 @@ describe("tail turn verification and skip observability", () => {
     // 触发目标真实回合 t-real-1 的完成回调；业务背景：验证跨页找到真实回合后正常触发 Handoff；影响范围：handleAgentTurnAfter。
     await handleAgentTurnAfter(
       // 注入隔离 store 与日志捕获器；业务背景：用例 ⑥a；影响范围：handleAgentTurnAfter。
-      { store: storeMatch, getSettings: () => DEFAULT_SETTINGS, logger: captureMatch.logger },
+      { store: storeMatch, getSettings: () => successorSettings, logger: captureMatch.logger },
       // 派发目标真实回合完成事件；业务背景：用例 ⑥a；影响范围：handleAgentTurnAfter。
       makeHookEvent(matchState.snapshot, "t-real-1"),
       // 传入 mock Paseo；业务背景：用例 ⑥a；影响范围：handleAgentTurnAfter。

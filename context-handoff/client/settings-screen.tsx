@@ -19,6 +19,7 @@ import {
   // 引入插件默认配置常量，用于初始化非阈值草稿与基线状态；业务背景：P1-S7 混合编辑隔离；影响范围：SettingsScreen 非阈值状态初始值。
   DEFAULT_SETTINGS,
   type ContextHandoffSettings,
+  type HandoffStrategy,
 } from "../shared/settings";
 import { useModeOptions, useModelCatalog, withCurrent } from "./models";
 import { OptionPicker, type PickerOption } from "./option-picker";
@@ -52,6 +53,24 @@ const INHERIT_OPTION: PickerOption = {
   value: "",
   detail: "不指定固定目标，沿用触发 Handoff 时的原会话配置",
 };
+
+const HANDOFF_STRATEGY_OPTIONS: readonly PickerOption[] = [
+  {
+    label: "auto / 优先原会话（不可用时新建）",
+    value: "auto",
+    detail: "优先在原会话切换 Provider，同模型可通过配对 ID 开启新上下文。确认无法原地交接时再新建会话",
+  },
+  {
+    label: "new-session / 新建接力会话",
+    value: "new-session",
+    detail: "始终沿用既有方式创建新接力会话，不执行原地交接",
+  },
+  {
+    label: "in-place / 仅原会话（禁新建）",
+    value: "in-place",
+    detail: "仅在原会话内交接，禁止新建接力会话；原地不可用或失败/未确认时发出通知",
+  },
+];
 
 /** 解析延迟归档分钟数输入：允许 >= -1 的整数（-1=永不自动归档，0=立即归档，>0=延迟分钟）；影响范围：设置页校验。 */
 function parseArchiveDelayMinutes(raw: string): number | null {
@@ -662,11 +681,27 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         title="主 Agent Handoff 与压缩兜底"
         info={
           <Text style={styles.muted}>
-            达到 Handoff 阈值时在同一工作区创建独立顶层主会话并追加时间线链接；旧会话未归档且达到压缩阈值时自动发送 /compact。
+            默认策略 auto：达到阈值时优先在原会话原地交接（跨 Provider 复用本地原生切换、同 Provider 确认 /compact 回落后注入精简摘要），仅在确定不可用或明确失败时回退新建主会话；也可切换为 new-session 或 in-place。
           </Text>
         }
       >
         <SettingsCard>
+          <OptionPicker
+            label="自动 Handoff 策略"
+            title="选择主 Agent 自动 Handoff 策略"
+            hint="默认 auto：优先原会话交接，确定不可用或明确失败才新建会话；new-session 沿用新建会话；in-place 禁止新建并失败通知（不影响手动 Fork）。"
+            value={values.mainHandoffStrategy}
+            options={HANDOFF_STRATEGY_OPTIONS}
+            searchPlaceholder="筛选策略..."
+            onSelect={(selected) =>
+              applyPatch(
+                { mainHandoffStrategy: selected as HandoffStrategy },
+                "已更新主 Agent Handoff 策略",
+              )
+            }
+            theme={theme}
+            compact={layout.compact}
+          />
           {/* 在主 Agent 卡片内就近展示权威来源与主分组漂移提示；业务背景：AC-1 可观测性；影响范围：主 Agent 设置卡。 */}
           {currentSnapshot ? (
             <Text style={styles.muted}>{formatGroupSourceText(currentSnapshot.main)}</Text>
@@ -810,11 +845,27 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         title="子 Agent Handoff 与压缩兜底"
         info={
           <Text style={styles.muted}>
-            达到阈值时以相同父 Agent ID 嵌套创建接力子 Agent，通知父 Agent 跟进新 ID，并默认归档旧子会话。
+            默认策略 new-session：达到阈值时以相同父 Agent ID 嵌套创建接力子会话并通知父 Agent；也可独立切换为 auto（优先原地）或 in-place（仅原地禁新建），与主会话策略互不影响。
           </Text>
         }
       >
         <SettingsCard>
+          <OptionPicker
+            label="自动 Handoff 策略"
+            title="选择子 Agent 自动 Handoff 策略"
+            hint="默认 new-session：兼容既有新建同父接力子会话；auto 优先原会话交接；in-place 仅原会话交接且禁止新建（与主 Agent 独立）。"
+            value={values.subHandoffStrategy}
+            options={HANDOFF_STRATEGY_OPTIONS}
+            searchPlaceholder="筛选策略..."
+            onSelect={(selected) =>
+              applyPatch(
+                { subHandoffStrategy: selected as HandoffStrategy },
+                "已更新子 Agent Handoff 策略",
+              )
+            }
+            theme={theme}
+            compact={layout.compact}
+          />
           {/* 在子 Agent 卡片内就近展示权威来源与子分组漂移提示；业务背景：AC-1 可观测性；影响范围：子 Agent 设置卡。 */}
           {currentSnapshot ? (
             <Text style={styles.muted}>{formatGroupSourceText(currentSnapshot.sub)}</Text>

@@ -12,6 +12,10 @@ export const MESSAGE_HANDOFF_ACTION_VERSION = 1;
 export const USAGE_LIMIT_NOTICE_KIND = "context-handoff-usage-limit";
 export const USAGE_LIMIT_NOTICE_VERSION = 1;
 
+/** 原会话原地自动交接状态卡片（完成/未确认/失败）时间线条目 kind 与版本。 */
+export const IN_PLACE_HANDOFF_NOTICE_KIND = "context-handoff-in-place-notice";
+export const IN_PLACE_HANDOFF_NOTICE_VERSION = 1;
+
 /**
  * 写入旧主 Agent 时间线的数据载荷契约，服务端写入与客户端渲染共用。
  */
@@ -55,3 +59,20 @@ export const usageLimitNoticeDataSchema = z.object({
 });
 
 export type UsageLimitNoticeData = z.infer<typeof usageLimitNoticeDataSchema>;
+
+/** 原会话原地自动交接状态卡片数据载荷（由服务端写入原会话时间线，不归档原会话）。 */
+export const inPlaceHandoffNoticeDataSchema = z.object({
+  agentId: z.string(),
+  role: z.enum(["main", "subagent"]),
+  strategy: z.enum(["auto", "in-place"]),
+  mode: z.enum(["native_switch", "compact_resume", "none"]),
+  status: z.enum(["completed", "unconfirmed", "failed"]),
+  targetProviderModel: z.string(),
+  usedTokens: z.number().nonnegative(),
+  postCompactTokens: z.number().nonnegative().optional(),
+  handoffFilePath: z.string(),
+  reason: z.string(),
+  createdAt: z.string(),
+});
+
+export type InPlaceHandoffNoticeData = z.infer<typeof inPlaceHandoffNoticeDataSchema>;

@@ -23,12 +23,15 @@
   "devDependencies": {
     "@getpaseo/plugin": "0.17.5",
     "@tanstack/react-query": "^5.90.11",
-    "@types/node": "^25.10.2",
+    "@types/node": "^26.6.11",
     "@types/react": "~19.2.0",
     "react": "19.1.0",
     "react-native": "0.81.5",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "zod": "^4.4.3"
+  },
+  "dependencies": {
+    "paseo-switch-client": "npm:@getpaseo/client@0.21.2"
   }
 }

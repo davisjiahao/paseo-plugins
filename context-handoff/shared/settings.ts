@@ -1,6 +1,10 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
+/** 自动 Handoff 执行策略：auto 优先原地、new-session 新建会话、in-place 仅原地禁新建。 */
+export const handoffStrategySchema = z.enum(["auto", "new-session", "in-place"]);
+export type HandoffStrategy = z.output<typeof handoffStrategySchema>;
+
 /**
  * 统一上下文 Handoff 与压缩兜底插件的宿主级持久化配置。
  * shared/ 目录仅保留 Zod schema 与纯函数，供客户端设置页与服务端 Hook 共用。
@@ -9,6 +13,8 @@ export const contextHandoffSettingsSchema = z.object({
   /** 插件总开关：关闭后不再在回合结束时自动触发 Handoff 或 /compact 兜底。 */
   enabled: z.boolean().default(true),
 
+  /** 主 Agent 自动 Handoff 策略（默认 auto：优先原会话原地交接，确定不可用或明确失败时回退新建接力会话）。 */
+  mainHandoffStrategy: handoffStrategySchema.default("auto"),
   /** 主 Agent 自动 Handoff 阈值（默认 250k tokens）；业务背景：对齐上下文阈值基线（250K/300K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
   mainHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(250_000),
   /** 主 Agent 自动 /compact 兜底阈值（默认 300k tokens）；业务背景：对齐上下文阈值基线（250K/300K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
@@ -20,6 +26,8 @@ export const contextHandoffSettingsSchema = z.object({
   /** 主 Agent Handoff 目标思考强度选项 ID（空字符串表示沿用原会话或模型默认值）。 */
   mainHandoffThinkingOptionId: z.string().default(""),
 
+  /** 子 Agent 自动 Handoff 策略（默认 new-session：沿用新建同父接力子会话以保持兼容）。 */
+  subHandoffStrategy: handoffStrategySchema.default("new-session"),
   /** 子 Agent 自动 Handoff 阈值（默认 200k tokens）；业务背景：对齐子 Agent 上下文阈值基线（200K/250K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
   subHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(200_000),
   /** 子 Agent 自动 /compact 兜底阈值（默认 250k tokens）；业务背景：对齐子 Agent 上下文阈值基线（200K/250K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */

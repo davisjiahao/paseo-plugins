@@ -765,6 +765,7 @@ describe("handoff-engine env threshold integration", () => {
     // 持久化设置仍为默认 300k/350k 且关闭旧主归档，以便第二轮触发 /compact 兜底；影响范围：主会话覆盖验证。
     const storedSettings: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      mainHandoffStrategy: "new-session",
       mainHandoffTokens: 300_000,
       mainCompactTokens: 350_000,
       archiveOldMainOnHandoff: false,
@@ -777,7 +778,7 @@ describe("handoff-engine env threshold integration", () => {
     const mainState: MockAgentState = {
       snapshot: {
         id: "main-env-1",
-        provider: "antigravity",
+        provider: "legacy", // 非配对 Provider 仍保留压缩兜底
         model: "gemini-4-neon",
         cwd: "/repo/app",
         workspaceId: "ws-1",
@@ -869,7 +870,7 @@ describe("handoff-engine env threshold integration", () => {
     const subState: MockAgentState = {
       snapshot: {
         id: "sub-env-1",
-        provider: "antigravity",
+        provider: "legacy", // 非配对 Provider 仍保留压缩兜底
         model: "gemini-4-neon",
         cwd: "/repo/app",
         workspaceId: "ws-1",
@@ -956,7 +957,7 @@ describe("handoff-engine env threshold integration", () => {
       archived: false,
     };
     const { paseo, createdCalls } = createMockPaseo({ "main-hot-reload": mainState });
-    const mockServer = createRpcTestServer({ ...DEFAULT_SETTINGS, archiveOldMainOnHandoff: false });
+    const mockServer = createRpcTestServer({ ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session", archiveOldMainOnHandoff: false });
     const cleanup = (contributeServer as unknown as (s: unknown, o: unknown) => () => void)(
       mockServer.server,
       {
@@ -1045,7 +1046,7 @@ describe("handoff-engine env threshold integration", () => {
     )(
       {
         registerSettings: () => ({
-          read: async () => ({ status: "ready", revision: "1", values: DEFAULT_SETTINGS }),
+          read: async () => ({ status: "ready", revision: "1", values: { ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" } }),
           subscribe: () => () => undefined,
         }),
         // 补齐 server.handle 桩方法以兼容双向同步 RPC 注册；业务背景：T01 入口替身升级；影响范围：既有入口集成用例。
@@ -1092,6 +1093,7 @@ describe("handoff-engine env threshold integration", () => {
     // 构造默认 300k/350k 持久化配置且支持 /compact（不归档旧主，完全还原 CR R1 复现条件）；影响范围：集成夹具。
     const storedSettings: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      mainHandoffStrategy: "new-session",
       mainHandoffTokens: 300_000,
       mainCompactTokens: 350_000,
       archiveOldMainOnHandoff: false,
@@ -2084,6 +2086,7 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
     };
     const stored: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      mainHandoffStrategy: "new-session",
       archiveOldMainOnHandoff: false,
       archiveOldSubagentOnHandoff: false,
     };
@@ -2135,7 +2138,7 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
       const mainState: MockAgentState = {
         snapshot: {
           id: "main-hot-1",
-          provider: "antigravity",
+          provider: "legacy", // 非配对 Provider 仍保留压缩兜底
           model: "gemini-4-neon",
           cwd: "/repo/app",
           workspaceId: "ws-1",
@@ -2174,7 +2177,7 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
       const subState: MockAgentState = {
         snapshot: {
           id: "sub-hot-1",
-          provider: "antigravity",
+          provider: "legacy", // 非配对 Provider 仍保留压缩兜底
           model: "gemini-4-neon",
           cwd: "/repo/app",
           workspaceId: "ws-1",

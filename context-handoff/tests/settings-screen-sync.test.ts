@@ -2031,6 +2031,7 @@ describe("client threshold save orchestration, decoupling, and error priority", 
       const mountedInputs = new Map<string, { visibleValue: string; props: Record<string, unknown> }>();
       // 保存最近一轮渲染树中收集到的全部 SettingsAction 按钮节点；影响范围：latestActions。
       let latestActions: VNode[] = [];
+      const strategies = new Map<string, VNode>();
 
       // 递归收集当前渲染树中的 SettingsInput 与 SettingsAction 节点；影响范围：collectNodes。
       const collectNodes = (node: unknown, inputs: VNode[], actions: VNode[]) => {
@@ -2046,6 +2047,7 @@ describe("client threshold save orchestration, decoupling, and error priority", 
         // 将当前节点收窄为 VNode 结构读取 tag 与 props；影响范围：vnode。
         const vnode = node as VNode;
         // 若节点类型为 SettingsInputTag 则登记至输入框列表；影响范围：inputs。
+        if (vnode.props?.label === "自动 Handoff 策略") strategies.set(String(vnode.props.title), vnode);
         if (vnode.type === SettingsInputTag) inputs.push(vnode);
         // 若节点类型为 SettingsActionTag 则登记至操作按钮列表；影响范围：actions。
         if (vnode.type === SettingsActionTag) actions.push(vnode);
@@ -2352,6 +2354,20 @@ describe("client threshold save orchestration, decoupling, and error priority", 
       assert.equal(finalValues.mainHandoffTokens, 333_000);
       // 断言最终落盘的主 /compact 阈值仍保留已保存值 383000；影响范围：finalValues.mainCompactTokens。
       assert.equal(finalValues.mainCompactTokens, 383_000);
+
+      // 调用真实 SettingsScreen 选择器，检查宿主 save 收到的全量文档、revision 及重新渲染值。
+      for (const [role, choice] of [["主", "new-session"], ["子", "in-place"]] as const) {
+        const key = `选择${role} Agent 自动 Handoff 策略`;
+        const picker = strategies.get(key)!;
+        (picker.props.onSelect as (value: string) => void)(choice);
+        await renderAndFlush();
+        assert.equal(strategies.get(key)!.props.value, choice);
+        assert.equal(writtenSettings.at(-1)!.revision, "r-next");
+      }
+      assert.deepEqual(writtenSettings.at(-1)!.values, {
+        ...finalValues, mainHandoffStrategy: "new-session", subHandoffStrategy: "in-place",
+      });
+      assert.equal(saveThresholdRpcCalls, 1);
     } finally {
       // 清理测试作用域模块加载器与缓存，确保后续测试不受影响；影响范围：测试隔离。
       // 恢复 Node Module._load 原始模块加载器；影响范围：modInternals._load。

@@ -12,6 +12,7 @@ import { Pressable, Text, View } from "react-native";
 import { contextHandoffSettings, DEFAULT_SETTINGS } from "../shared/settings";
 import {
   handoffNoticeDataSchema,
+  inPlaceHandoffNoticeDataSchema,
   messageHandoffActionDataSchema,
   usageLimitNoticeDataSchema,
 } from "../shared/timeline";
@@ -443,6 +444,96 @@ export function UsageLimitNoticeRow(
         <Icon name="GitFork" size={12} color={colors.accentForeground} />
         <Text style={styles.actionText}>避开当前 Provider Fork</Text>
       </Pressable>
+    </View>
+  );
+}
+
+/**
+ * 原会话原地自动交接状态通知卡片（完成 / 未确认 / 失败）：
+ * 保持同会话 ID、不归档原会话，支持一键复制交接归档路径。
+ */
+export function InPlaceHandoffNoticeRow(
+  props: PluginTimelineItemProps<unknown>,
+) {
+  const toast = useToast();
+  const parsed = inPlaceHandoffNoticeDataSchema.safeParse(props.item.data);
+  const colors = props.theme.colors;
+  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
+  const hitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
+
+  if (!parsed.success) return null;
+  const data = parsed.data;
+  const borderColor =
+    data.status === "completed"
+      ? colors.accent
+      : data.status === "unconfirmed"
+        ? colors.statusWarning
+        : colors.statusDanger;
+  const title =
+    data.status === "completed"
+      ? data.mode === "native_switch"
+        ? "原会话已原地交接：跨 Provider 原生切换"
+        : "原会话已原地交接：/compact 压缩并续接"
+      : data.status === "unconfirmed"
+        ? "原会话自动交接未确认（未新建会话）"
+        : "原会话自动交接失败（未新建会话）";
+  const tokenLine =
+    data.postCompactTokens !== undefined
+      ? `压缩前 ${data.usedTokens.toLocaleString("en-US")} -> 压缩后 ${data.postCompactTokens.toLocaleString("en-US")} tokens · 目标 ${data.targetProviderModel}`
+      : `用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 目标 ${data.targetProviderModel}`;
+
+  return (
+    <View
+      style={{
+        borderLeftWidth: 2,
+        borderLeftColor: borderColor,
+        paddingLeft: 12,
+        paddingVertical: 6,
+        marginVertical: 4,
+        gap: 6,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Icon
+          name={data.status === "completed" ? "ArrowRightLeft" : "AlertTriangle"}
+          size={14}
+          color={borderColor}
+        />
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>{title}</Text>
+      </View>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tokenLine}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }} numberOfLines={3}>
+        {`说明: ${data.reason}`}
+      </Text>
+      {data.handoffFilePath ? (
+        <View style={{ gap: 4 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
+            {`交接记录: ${data.handoffFilePath}`}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="复制交接文件路径"
+            hitSlop={hitSlop}
+            onPress={() => {
+              void copyText(data.handoffFilePath)
+                .then(() => toast.show("已复制交接文件路径", { variant: "success" }))
+                .catch(() => toast.error("复制交接文件路径失败"));
+            }}
+            style={{
+              alignSelf: "flex-start",
+              ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+              justifyContent: "center",
+              alignItems: "center",
+              paddingVertical: metrics.linkButtonPaddingVertical,
+              paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+              borderRadius: 6,
+              backgroundColor: colors.surface1,
+            }}
+          >
+            <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制交接路径</Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 }
