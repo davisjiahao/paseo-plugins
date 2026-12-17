@@ -1,0 +1,39 @@
+context-handoff/tests/race-fixes.test.ts
+  s_f982493ee00863::t_f5b2a65de98d1b 24,911-912,928-930,941,958,1007-1024
+context-handoff/client/settings-screen.tsx
+  s_73f4b1247d5467::t_b4e23fd3fe487f 22,57-74,684,689-704,848,853-868
+context-handoff/server/state.ts
+  s_73f4b1247d5467::t_c7d12076850cfd 41-89,101-106,391-428,447,450-451
+context-handoff/tests/context-handoff.test.ts
+  s_73f4b1247d5467::t_07af56bc3e8f5d 198,383,423,431,587,644,728,3023-3025,3033,3058,3090,3109,3141,3183,3245,3279,3283,3505,3564,3921
+context-handoff/tests/env-thresholds.test.ts
+  s_73f4b1247d5467::t_c15061472ca7f2 768,781,873,960,1049,1096,2089,2141,2180
+context-handoff/tests/native-switch-guards.test.ts
+  s_73f4b1247d5467::t_feb27fcf68440e 191
+context-handoff/tests/phase1-3-handoff.test.ts
+  s_73f4b1247d5467::t_bc82bcb251451b 230
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612161902.154",
+  "base_commit_sha": "c72876ab6fb6c0c93d1d86fb9f1a8dc5b1227924",
+  "prompts": {},
+  "sessions": {
+    "s_73f4b1247d5467": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27450-9980-79d3-a225-1bc417337a5a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_f982493ee00863": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a282cc-54f4-7b31-aa4b-c99b8b5e2d29",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
