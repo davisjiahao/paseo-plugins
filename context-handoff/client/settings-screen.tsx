@@ -18,6 +18,7 @@ import {
   contextHandoffSettings,
   // 引入插件默认配置常量，用于初始化非阈值草稿与基线状态；业务背景：P1-S7 混合编辑隔离；影响范围：SettingsScreen 非阈值状态初始值。
   DEFAULT_SETTINGS,
+  type AutoHandoffPromptDisplay,
   type ContextHandoffSettings,
   type HandoffStrategy,
 } from "../shared/settings";
@@ -69,6 +70,24 @@ const HANDOFF_STRATEGY_OPTIONS: readonly PickerOption[] = [
     label: "in-place / 仅原会话（禁新建）",
     value: "in-place",
     detail: "仅在原会话内交接，禁止新建接力会话；原地不可用或失败/未确认时发出通知",
+  },
+];
+
+const AUTO_HANDOFF_PROMPT_DISPLAY_OPTIONS: readonly PickerOption[] = [
+  {
+    label: "折叠成单行可点开查看（推荐）",
+    value: "collapsed",
+    detail: "将自动 Handoff 与 Context Route 接力 Prompt 收起为 1 行紧凑条，点击即可原地展开原文与复制",
+  },
+  {
+    label: "彻底隐藏不占位",
+    value: "hidden",
+    detail: "在时间线中完全隐藏自动注入的接力 Prompt（0px 占位），不干扰对话阅读",
+  },
+  {
+    label: "展开显示原文",
+    value: "expanded",
+    detail: "默认在受控滚动预览框内展开完整接力 Prompt 原文，可随时复制或收起",
   },
 ];
 
@@ -673,6 +692,22 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             actionLabel="保存条数"
             disabled={!values.showMessageHandoffAction}
             onPress={saveMessageHandoffActionCount}
+          />
+          <OptionPicker
+            label="自动交接 Prompt 展示方式"
+            title="选择自动交接 Prompt 展示方式"
+            hint="仅影响时间线展示，不影响模型接收完整上下文，且对历史会话即时生效。"
+            value={values.autoHandoffPromptDisplay}
+            options={AUTO_HANDOFF_PROMPT_DISPLAY_OPTIONS}
+            searchPlaceholder="筛选展示方式..."
+            onSelect={(selected) =>
+              applyPatch(
+                { autoHandoffPromptDisplay: selected as AutoHandoffPromptDisplay },
+                "已更新自动交接 Prompt 展示方式",
+              )
+            }
+            theme={theme}
+            compact={layout.compact}
           />
         </SettingsCard>
       </SettingsSection>

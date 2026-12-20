@@ -32,6 +32,18 @@ export const SILENT_HANDOFF_ITEM_ID = "silent-handoff-bridge";
 
 const ATTACHMENT_BLOCK_TOAST =
   "原地交接暂不支持携带草稿附件，请先移除附件或改用新会话";
+const DISABLED_IN_PLACE_TOAST =
+  "静默原地交接或 Context Handoff 插件当前已关闭，请先在设置中启用后再切换";
+const MISSING_IN_PLACE_TOAST =
+  "当前会话已无待执行的原地交接任务";
+
+export type TriggerPendingInPlaceResult =
+  | { status: "dispatched" }
+  | { status: "busy" }
+  | { status: "disabled"; message: string; notified: boolean }
+  | { status: "not_found"; message: string; notified: boolean }
+  | { status: "blocked_attachments"; message: string; notified: boolean }
+  | { status: "error"; message: string; notified: boolean };
 
 /** Paseo 新版宿主 addComposerPillItem 最小局部声明（兼容 @getpaseo/plugin@0.17.5 类型）。 */
 type ComposerPillItemPropsLike = { workspaceId: string; agentId: string };
@@ -64,6 +76,9 @@ export interface SilentHandoffControllerOptions {
 export interface SilentHandoffController {
   hasPendingNewSession: (agentId: string) => boolean;
   hasPendingInPlace: (agentId: string) => boolean;
+  isInPlaceBusy: (agentId: string) => boolean;
+  /** 复用同源防重入/附件守卫/草稿合并逻辑，供时间线就绪卡「立即切换并续接」直接触发并返回执行状态。 */
+  triggerPendingInPlace: (agentId: string) => Promise<TriggerPendingInPlaceResult>;
   hasSynced: () => boolean;
   subscribeState: (listener: () => void) => () => void;
   refreshState: () => Promise<void>;
@@ -180,31 +195,42 @@ export function registerSilentHandoffContributions(
       });
   };
 
-  const executeInPlace = async (agentId: string, expectedTurnId: string) => {
-    if (disposed || !pluginEnabled || inFlightInPlace.has(agentId)) return;
+  const executeInPlace = async (
+    agentId: string,
+    expectedTurnId: string,
+  ): Promise<TriggerPendingInPlaceResult> => {
+    if (disposed || !pluginEnabled) {
+      if (!disposed) toast?.show(DISABLED_IN_PLACE_TOAST, { variant: "warning" });
+      return { status: "disabled", message: DISABLED_IN_PLACE_TOAST, notified: !disposed && Boolean(toast) };
+    }
+    if (inFlightInPlace.has(agentId)) return { status: "busy" };
     const entry = pendingInPlace.get(agentId);
     if (!entry || entry.sourceTurnId !== expectedTurnId) {
       syncInPlacePills(agentId);
-      return;
+      toast?.show(MISSING_IN_PLACE_TOAST, { variant: "warning" });
+      return { status: "not_found", message: MISSING_IN_PLACE_TOAST, notified: Boolean(toast) };
     }
     const composer = getComposer(agentId);
     // 严格拦截草稿附件，绝不静默丢弃用户已附带的附件！
     if (composer && Array.isArray(composer.attachments) && composer.attachments.length > 0) {
       toast?.show(ATTACHMENT_BLOCK_TOAST, { variant: "warning" });
-      return;
+      return { status: "blocked_attachments", message: ATTACHMENT_BLOCK_TOAST, notified: Boolean(toast) };
     }
     const submittedDraft = typeof composer?.prompt === "string" ? composer.prompt : "";
     const trimmedDraft = submittedDraft.trim();
 
     inFlightInPlace.add(agentId);
     syncInPlacePills(agentId, composer ?? undefined);
+    notifyListeners();
     try {
       const res = await client.rpc(executeSilentInPlaceHandoffRpc, {
         agentId,
         ...(trimmedDraft ? { userMessage: trimmedDraft } : {}),
         expectedTurnId,
       });
-      if (disposed) return;
+      if (disposed) {
+        return { status: "disabled", message: DISABLED_IN_PLACE_TOAST, notified: false };
+      }
       if (!res.ok) {
         if (res.code === "not_found" || res.code === "archived" || res.code === "provider_changed") {
           pendingInPlace.delete(agentId);
@@ -212,7 +238,7 @@ export function registerSilentHandoffContributions(
           notifyListeners();
         }
         toast?.error(res.error);
-        return;
+        return { status: "error", message: res.error, notified: Boolean(toast) };
       }
 
       // 仅当 RPC 成功返回且当前草稿与提交瞬间完全一致时才清空草稿，防止覆盖用户等待期间新输入的文字。
@@ -233,14 +259,18 @@ export function registerSilentHandoffContributions(
         trimmedDraft ? "已发起原地交接并合并发送" : "已发起原地交接并继续任务",
         { variant: "success" },
       );
+      return { status: "dispatched" };
     } catch (err) {
+      const message = `原地交接失败：${errMsg(err)}（草稿已保留，可重试）`;
       if (!disposed) {
-        toast?.error(`原地交接失败：${errMsg(err)}（草稿已保留，可重试）`);
+        toast?.error(message);
       }
+      return { status: "error", message, notified: !disposed && Boolean(toast) };
     } finally {
       inFlightInPlace.delete(agentId);
       if (!disposed) {
         syncInPlacePills(agentId);
+        notifyListeners();
       }
     }
   };
@@ -594,6 +624,28 @@ export function registerSilentHandoffContributions(
   return {
     hasPendingNewSession: (agentId: string) => pendingNewSessions.has(agentId),
     hasPendingInPlace: (agentId: string) => pendingInPlace.has(agentId),
+    isInPlaceBusy: (agentId: string) => inFlightInPlace.has(agentId),
+    triggerPendingInPlace: async (agentId: string): Promise<TriggerPendingInPlaceResult> => {
+      if (disposed || !pluginEnabled) {
+        if (!disposed) toast?.show(DISABLED_IN_PLACE_TOAST, { variant: "warning" });
+        return { status: "disabled", message: DISABLED_IN_PLACE_TOAST, notified: !disposed && Boolean(toast) };
+      }
+      let entry = pendingInPlace.get(agentId);
+      if (!entry && !synced) {
+        await refreshState();
+        if (disposed || !pluginEnabled) {
+          if (!disposed) toast?.show(DISABLED_IN_PLACE_TOAST, { variant: "warning" });
+          return { status: "disabled", message: DISABLED_IN_PLACE_TOAST, notified: !disposed && Boolean(toast) };
+        }
+        entry = pendingInPlace.get(agentId);
+      }
+      if (!entry) {
+        notifyListeners();
+        toast?.show(MISSING_IN_PLACE_TOAST, { variant: "warning" });
+        return { status: "not_found", message: MISSING_IN_PLACE_TOAST, notified: Boolean(toast) };
+      }
+      return await executeInPlace(agentId, entry.sourceTurnId);
+    },
     hasSynced: () => synced,
     subscribeState: (listener: () => void) => {
       stateListeners.add(listener);

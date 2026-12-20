@@ -11,7 +11,7 @@ export interface PickerOption {
   detail?: string;
 }
 
-interface OptionPickerProps {
+export interface OptionPickerProps {
   label: string;
   hint?: string;
   title: string;
@@ -22,6 +22,8 @@ interface OptionPickerProps {
   onSelect(value: string): void;
   theme: PluginTheme;
   compact: boolean;
+  /** 移动端（compact=true）是否改为标题在上、全宽触发按钮在下的上下堆叠排版，默认 true；影响范围：OptionPicker。 */
+  stackedOnCompact?: boolean;
 }
 
 function withAlpha(color: string, alpha: string): string {
@@ -48,28 +50,52 @@ export function OptionPicker(props: OptionPickerProps) {
 
   // 根据 compact 状态计算移动端最小触控高度与内边距；影响范围：OptionPicker trigger 与列表项
   const metrics = useMemo(() => getOptionPickerMetrics(compact), [compact]);
+  // 移动端默认启用上下堆叠全宽排布（stackedOnCompact 默认 true），彻底避免 <=185px 左右挤压截断；桌面端保持 SettingsRow 左右排布
+  const isStacked = compact && props.stackedOnCompact !== false;
 
   const styles = useMemo(() => {
     const { colors } = theme;
     const separator = withAlpha(colors.foregroundMuted, "33");
     return {
+      stackedContainer: {
+        width: "100%" as const,
+        gap: 6,
+      },
+      stackedHeader: {
+        gap: 2,
+      },
+      stackedLabel: {
+        color: colors.foreground,
+        fontSize: 13,
+        fontWeight: "600" as const,
+      },
+      stackedHint: {
+        color: colors.foregroundMuted,
+        fontSize: 12,
+        lineHeight: 17,
+      },
       trigger: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
-        // 垂直居中确保 compact 下 minHeight=44 时文本与图标对齐；影响范围：OptionPicker 触发按钮
-        justifyContent: "center" as const,
-        gap: 6,
-        maxWidth: metrics.triggerMaxWidth,
+        // 堆叠态全宽两端对齐；行内态保持居中并受 triggerMaxWidth 约束（桌面端 380px）；影响范围：OptionPicker 触发按钮
+        justifyContent: isStacked ? ("space-between" as const) : ("center" as const),
+        gap: isStacked ? 8 : 6,
+        ...(isStacked ? { width: "100%" as const } : { maxWidth: metrics.triggerMaxWidth }),
         // compact 下保障 >=44px 触控高度；业务背景：移动端触控友好性；影响范围：OptionPicker trigger
         ...(metrics.triggerMinHeight === undefined ? {} : { minHeight: metrics.triggerMinHeight }),
-        paddingHorizontal: 10,
+        paddingHorizontal: isStacked ? 12 : 10,
         paddingVertical: metrics.triggerPaddingVertical,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: separator,
         backgroundColor: colors.surface1,
       },
-      triggerText: { color: colors.foreground, fontSize: 13, flexShrink: 1 },
+      triggerText: {
+        color: colors.foreground,
+        fontSize: 13,
+        flexShrink: 1,
+        ...(isStacked ? { flex: 1 } : {}),
+      },
       triggerDisabled: { opacity: 0.5 },
       body: { flex: 1 },
       content: { flex: 1, padding: metrics.contentPadding, gap: 10 },
@@ -102,32 +128,46 @@ export function OptionPicker(props: OptionPickerProps) {
       rowDetail: { color: colors.foregroundMuted, fontSize: 12 },
       empty: { color: colors.foregroundMuted, fontSize: 13, padding: 16, textAlign: "center" as const },
     };
-  }, [theme, metrics]);
+  }, [theme, metrics, isStacked]);
 
   const muted = theme.colors.foregroundMuted;
   // compact 下为 trigger 额外附加 hitSlop，扩大边缘点击容错；影响范围：OptionPicker trigger Pressable
   const triggerHitSlop = metrics.triggerHitSlop > 0 ? metrics.triggerHitSlop : undefined;
 
+  const triggerButton = (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${props.label}: ${current?.label ?? (value === "" ? "inherit" : value)}`}
+      disabled={props.disabled === true}
+      hitSlop={triggerHitSlop}
+      onPress={() => {
+        setQuery("");
+        setOpen(true);
+      }}
+      style={[styles.trigger, props.disabled === true ? styles.triggerDisabled : null]}
+    >
+      <Text style={styles.triggerText} numberOfLines={1}>
+        {current?.label ?? (value === "" ? "inherit / 沿用原会话" : value)}
+      </Text>
+      <Icon name="ChevronDown" size={14} color={muted} />
+    </Pressable>
+  );
+
   return (
     <>
-      <SettingsRow label={props.label} {...(props.hint === undefined ? {} : { hint: props.hint })}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${props.label}: ${current?.label ?? (value === "" ? "inherit" : value)}`}
-          disabled={props.disabled === true}
-          hitSlop={triggerHitSlop}
-          onPress={() => {
-            setQuery("");
-            setOpen(true);
-          }}
-          style={[styles.trigger, props.disabled === true ? styles.triggerDisabled : null]}
-        >
-          <Text style={styles.triggerText} numberOfLines={1}>
-            {current?.label ?? (value === "" ? "inherit / 沿用原会话" : value)}
-          </Text>
-          <Icon name="ChevronDown" size={14} color={muted} />
-        </Pressable>
-      </SettingsRow>
+      {isStacked ? (
+        <View style={styles.stackedContainer}>
+          <View style={styles.stackedHeader}>
+            <Text style={styles.stackedLabel}>{props.label}</Text>
+            {props.hint === undefined ? null : <Text style={styles.stackedHint}>{props.hint}</Text>}
+          </View>
+          {triggerButton}
+        </View>
+      ) : (
+        <SettingsRow label={props.label} {...(props.hint === undefined ? {} : { hint: props.hint })}>
+          {triggerButton}
+        </SettingsRow>
+      )}
       <Modal title={props.title} open={open} onOpenChange={setOpen}>
         <Modal.Content scrollable={false} style={styles.body} contentContainerStyle={styles.content}>
           <TextInput

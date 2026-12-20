@@ -576,7 +576,7 @@ export function classifyAstraServiceUnavailability(
   return "not_unavailable";
 }
 
-function buildSwitchHandoffText(
+export function buildSwitchHandoffText(
   fromProfile: RouteProfileSpec,
   toProfile: RouteProfileSpec,
   sanitizedHandoff: string,
@@ -588,7 +588,7 @@ function buildSwitchHandoffText(
   ].join("\n");
 }
 
-function buildAstraFallbackText(sanitizedErrorSummary: string, source: RouteProvider, target: RouteProvider): string {
+export function buildAstraFallbackText(sanitizedErrorSummary: string, source: RouteProvider, target: RouteProvider): string {
   return [
     `[Context Route 自动降级 | ${source}/${ROUTE_PROFILES.heavy.model} -> ${target}/${ROUTE_PROFILES.daily.model}]`,
     `检测到上一回合 Astra 服务不可用（${sanitizedErrorSummary}），已同会话单次降级至 ${ROUTE_PROFILES.daily.label}。`,

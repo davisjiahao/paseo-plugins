@@ -328,12 +328,12 @@ const THINKING_STEP_DOWN_MAP: Readonly<Record<string, string>> = {
   // 高档降一档至 medium；影响范围：nextHop >= 2。
   high: "medium",
 };
-// 匹配子 Agent 末轮明确交付完结的正向信号（如全部完成/终审收口/最终报告/验收或审查 PASS）；业务背景：避免已完结子 Agent 在末轮高上下文时触发无意义晚到接力；影响范围：isSubagentFinalDeliveryCompleted。
+// 匹配子 Agent 末轮明确交付完结的正向信号（如全部/全链路/完整/终审/最终/收口/交付完成、报告落盘、结论 PASS 或 WARN）；业务背景：避免已完结子 Agent 在末轮高上下文时触发无意义晚到接力，同时防止宽泛阶段性验收误判；影响范围：isSubagentFinalDeliveryCompleted。
 const SUBAGENT_FINAL_DELIVERY_POSITIVE_RE =
-  /(?:已完成[^\n。]{0,40}(?:全部|所有|终审|收口|最终|交付|本地(?:中文)?提交)|(?:全部|所有)(?:任务|改造|修复|工作|检查|单测|验收|测试)?(?:均)?已(?:全部)?(?:完成|完结|通过|交付|提交)|最终(?:交付)?报告(?:已)?(?:落盘|生成|输出|写入|完成)|任务(?:已)?(?:全部)?(?:完结|收口完成)|交付(?:完成|完毕)|(?:验收|审查|终审)结论[：:]\s*(?:PASS|APPROVE|APPROVED|LGTM|通过)|(?:verdict|final\s+status)[：:]\s*(?:PASS|APPROVED?|COMPLETED|DONE)|all\s+(?:tasks?|work|checks?|tests?)\s+(?:completed|passed)|final\s+(?:delivery|report)\s+(?:completed|saved|written))/i;
-// 匹配子 Agent 末轮仍含未完待续、超限交接、失败待修或暂停阻塞的负向信号；业务背景：只要存在未完或交接信号就必须放行 Handoff 防止漏接；影响范围：isSubagentFinalDeliveryCompleted。
+  /(?:已完成[^\n。]{0,120}(?:全部|所有|全链路|完整|终审|最终|收口|交付|本地(?:中文)?提交)|(?:全部|所有)(?:任务|改造|修复|工作|检查|单测|验收|测试)?(?:均)?已(?:全部)?(?:完成|完结|通过|交付|提交)|(?:最终|验收|审查|调研|汇总)?(?:交付)?报告(?:均)?已?(?:落盘|生成|输出|写入|完成)|所有[^\n。]{0,40}报告(?:均)?(?:已)?落盘|任务(?:已)?(?:全部)?(?:完结|收口完成)|交付(?:完成|完毕)|(?:总体|最终|验收|审查|终审)?结论[：:]\s*(?:PASS|WARN|APPROVE|APPROVED|LGTM|通过|已完成)|(?:verdict|final\s+status)[：:]\s*(?:PASS|APPROVED?|COMPLETED|DONE)|all\s+(?:tasks?|work|checks?|tests?)\s+(?:completed|passed)|final\s+(?:delivery|report)\s+(?:completed|saved|written))/i;
+// 匹配子 Agent 末轮仍含未完待续、阶段性/部分完成、待确认、超限交接、失败待修、进行中排查或暂停阻塞的负向信号；业务背景：只要存在未完或交接信号就必须放行 Handoff 防止漏接；影响范围：isSubagentFinalDeliveryCompleted。
 const SUBAGENT_INCOMPLETE_OR_HANDOFF_RE =
-  /(?:未完待续|尚未完成|未完成|仍待完成|还需继续|待继续|接下来(?:还需|需要|将)|下一步(?:将|继续|需要)|请(?:接力|继续|接手)|需要接力|交接下一棒|接力快照|交接快照|context\s*handoff|接近\s*(?:200k|250k|阈值|上限)|上下文(?:超限|预警|已满)|盘中(?:中断|逼停)|任务暂停|已暂停|仍未通过|仍有失败|尚有失败|待修复|已阻塞|被阻塞|遇到阻塞|存在阻塞|to be continued|not yet complete|incomplete|remaining work|will continue|handoff snapshot)/i;
+  /(?:未完待续|尚未完成|未完成|仍待完成|还需继续|待继续|仍在(?:排查|处理|分析|定位|调试|修复|验证|进行)|接下来(?:还需|需要|将)|下一步(?:将|继续|需要)|请(?:接力|继续|接手)|需要接力|交接下一棒|接力快照|交接快照|context\s*handoff|接近\s*(?:200k|250k|阈值|上限)|上下文(?:超限|预警|已满)|盘中(?:中断|逼停)|任务暂停|已暂停|仍未通过|仍有失败|尚有失败|待修复|失败待修|(?:仍有|尚有|存在)[^\n。]{0,12}(?:失败|待修|缺陷|阻塞|未通过)|(?:有\s*)?(?:[1-9]\d*|[一二三四五六七八九十两])\s*(?:项|个|处|条)(?:检查|用例|测试|任务|问题)?(?:未通过|失败|阻塞|待修)|(?:第一|第\s*[1-9一二三四五]|上|初|首|当前|本)阶段(?:验收|排查|改造|修复|检查|工作)?|部分(?:完成|验收|排查|检查|通过|修复)|后续(?:阶段|步骤|任务)?(?:待|将|还|需)|(?:还|尚)未开始|待安排|仍需(?:人工)?确认|已阻塞|被阻塞|遇到阻塞|存在阻塞|to be continued|not yet complete|incomplete|remaining work|will continue|handoff snapshot)/i;
 /** Node.js setTimeout 最大合法延时（2^31 - 1 ms，约 24.85 天），超限会溢出并立即触发；影响范围：ArchiveScheduler 分段定时。 */
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 /** 旧会话到期时若仍存在 activeTurn，则延后 60s 重试归档；影响范围：executePendingArchive。 */
@@ -1757,11 +1757,20 @@ function stepDownThinkingOption(thinkingOptionId: string): string | undefined {
 }
 
 /**
+ * 剥离用于正则匹配副本中的常见 Markdown 行内装饰符（**、__、`），
+ * 防止加粗或行内代码语法打断「结论：WARN」等交付信号匹配（原时间线文本保持不变）。
+ * 影响范围：isSubagentFinalDeliveryCompleted。
+ */
+function stripMarkdownInlineDecorations(text: string): string {
+  return text.replace(/\*\*|__|`/g, "");
+}
+
+/**
  * 判定子 Agent 末轮是否已明确完成任务并交付最终结果（仅用于 role === "subagent" 且 outcome.kind === "completed"）：
  * 1) 若该回合最新 todo 列表中仍有未完成项，禁止跳过（防止半途中断漏接）；
- * 2) 若该回合助手文本包含未完待续、超限交接、失败待修或暂停信号，禁止跳过；
+ * 2) 若该回合助手文本（剥离行内 Markdown 装饰后）包含未完待续、超限交接、失败待修或暂停信号，禁止跳过；
  * 3) 仅当存在明确的终审/交付完结信号时返回 true，拦截无意义的晚到接力。
- * 业务背景：根治 31 个已交付子 Agent 在 22–52s 内被建多余 [Handoff] 后继并被父会话归档的问题；影响范围：handleAgentTurnAfter。
+ * 业务背景：根治已交付子 Agent 在末轮高上下文时被建多余 [Handoff] 后继并被父会话归档的问题；影响范围：handleAgentTurnAfter。
  */
 export function isSubagentFinalDeliveryCompleted(
   // 跨页扫描命中的末轮所在页时间线条目；影响范围：末轮 todo 与 assistant_message 提取。
@@ -1801,12 +1810,13 @@ export function isSubagentFinalDeliveryCompleted(
   }
   // 末轮无任何助手正文输出时保守放行接力；影响范围：防无输出回合漏接。
   if (assistantTexts.length === 0) return false;
-  // 合并末轮助手输出文本进行统一正反信号校验；影响范围：信号匹配。
+  // 合并末轮助手输出文本，并仅在匹配副本上剥离 Markdown 行内装饰符（原文本不改）；影响范围：信号匹配。
   const combinedText = assistantTexts.join("\n");
-  // 若包含未完待续、超限交接、待修失败或暂停信号，一律禁止跳过接力；影响范围：负向安全门控。
-  if (SUBAGENT_INCOMPLETE_OR_HANDOFF_RE.test(combinedText)) return false;
-  // 仅当明确命中终审/全部完成/最终交付落盘/PASS 结论等正向信号时才判定已交付完结；影响范围：正向完结门控。
-  return SUBAGENT_FINAL_DELIVERY_POSITIVE_RE.test(combinedText);
+  const normalizedText = stripMarkdownInlineDecorations(combinedText);
+  // 若包含未完待续、超限交接、待修失败、进行中排查或暂停信号，一律禁止跳过接力；影响范围：负向安全门控。
+  if (SUBAGENT_INCOMPLETE_OR_HANDOFF_RE.test(normalizedText)) return false;
+  // 仅当明确命中终审/全部完成/最终交付落盘/PASS 或 WARN 结论等正向信号时才判定已交付完结；影响范围：正向完结门控。
+  return SUBAGENT_FINAL_DELIVERY_POSITIVE_RE.test(normalizedText);
 }
 
 /**

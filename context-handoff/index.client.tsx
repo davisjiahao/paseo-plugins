@@ -4,6 +4,7 @@ import type { PluginClientContext, PluginScreenProps, PluginTimelineItemProps } 
 import { ProviderSwitchLedgerCard } from "./client/early-constraints";
 import { registerL2ClientContributions } from "./client/early-constraints-controller";
 import { createForkAttachmentController, type ForkAttachmentClientLike } from "./client/fork-attachment";
+import { createHandoffPromptTransformer, HandoffPromptFoldRow } from "./client/handoff-prompt-fold";
 import { registerInputSuggestionContributions } from "./client/input-suggestion";
 import { ManualHandoffScreen } from "./client/manual-handoff-screen";
 import {
@@ -32,6 +33,9 @@ import {
   HANDOFF_PREVIOUS_REPLY_KIND,
   HANDOFF_PREVIOUS_REPLY_VERSION,
   handoffPreviousReplyDataSchema,
+  HANDOFF_PROMPT_KIND,
+  HANDOFF_PROMPT_VERSION,
+  handoffPromptDataSchema,
   IN_PLACE_HANDOFF_NOTICE_KIND,
   IN_PLACE_HANDOFF_NOTICE_VERSION,
   inPlaceHandoffNoticeDataSchema,
@@ -161,10 +165,37 @@ export default function contribute(client: PluginClientContext) {
       version: IN_PLACE_HANDOFF_NOTICE_VERSION,
       schema: inPlaceHandoffNoticeDataSchema,
       Component: function InPlaceNoticeRow(props: PluginTimelineItemProps<unknown>) {
-        return <InPlaceHandoffNoticeRow {...props} />;
+        return (
+          <InPlaceHandoffNoticeRow
+            {...props}
+            client={client}
+            silentHandoff={silentHandoffController}
+          />
+        );
       },
     }),
   );
+
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: HANDOFF_PROMPT_KIND,
+      version: HANDOFF_PROMPT_VERSION,
+      schema: handoffPromptDataSchema,
+      Component: function HandoffPromptRow(props: PluginTimelineItemProps<unknown>) {
+        return <HandoffPromptFoldRow {...props} />;
+      },
+    }),
+  );
+
+  // fail-open 注册自动 Handoff / Context Route 大串 Prompt 折叠变换器，旧版宿主不支持时仅降级告警不中断其余注册。
+  if (typeof client.addTimelineTransformer === "function") {
+    try {
+      const cleanup = client.addTimelineTransformer(createHandoffPromptTransformer());
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    } catch (error) {
+      console.warn("[context-handoff] addTimelineTransformer(handoffPromptFold) degraded:", error);
+    }
+  }
 
   cleanups.push(
     client.addCommandCenterItem({

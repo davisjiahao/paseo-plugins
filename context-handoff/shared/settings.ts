@@ -5,6 +5,10 @@ import { z } from "zod";
 export const handoffStrategySchema = z.enum(["auto", "new-session", "in-place"]);
 export type HandoffStrategy = z.output<typeof handoffStrategySchema>;
 
+/** 自动交接与 Context Route 注入 Prompt 的时间线展示方式：collapsed 单行折叠、hidden 彻底隐藏、expanded 默认展开。 */
+export const autoHandoffPromptDisplaySchema = z.enum(["collapsed", "hidden", "expanded"]);
+export type AutoHandoffPromptDisplay = z.output<typeof autoHandoffPromptDisplaySchema>;
+
 /**
  * 统一上下文 Handoff 与压缩兜底插件的宿主级持久化配置。
  * shared/ 目录仅保留 Zod schema 与纯函数，供客户端设置页与服务端 Hook 共用。
@@ -52,6 +56,8 @@ export const contextHandoffSettingsSchema = z.object({
   showMessageHandoffAction: z.boolean().default(true),
   /** 允许展示消息级「从此节点 Handoff」按钮的最近助手回复条数（默认 5，范围 1-20）；影响范围：消息级动作卡可见性。 */
   messageHandoffActionCount: z.number().int().min(1).max(20).default(5),
+  /** 自动交接 / Context Route 注入 Prompt 在时间线中的展示方式（默认 collapsed）；仅影响时间线展示，不影响模型接收完整上下文，且对历史会话即时生效。 */
+  autoHandoffPromptDisplay: autoHandoffPromptDisplaySchema.default("collapsed"),
 });
 
 export const contextHandoffSettings = defineSettings({

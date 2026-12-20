@@ -98,3 +98,31 @@ export const handoffPreviousReplyDataSchema = z.object({
 });
 
 export type HandoffPreviousReplyData = z.infer<typeof handoffPreviousReplyDataSchema>;
+
+/** 自动/手动 Handoff 与 Context Route 注入 Prompt 折叠/隐藏时间线条目 kind、版本与安全上限（低于 Paseo 64 KiB 限制，正常 4KB 完整保留）。 */
+export const HANDOFF_PROMPT_KIND = "context-handoff-prompt";
+export const HANDOFF_PROMPT_VERSION = 1;
+export const HANDOFF_PROMPT_MAX_RAW_BYTES = 48 * 1024;
+
+export const handoffPromptVariantSchema = z.enum([
+  "in_place",
+  "new_session",
+  "manual_handoff",
+  "context_route",
+  "context_route_fallback",
+]);
+export type HandoffPromptVariant = z.infer<typeof handoffPromptVariantSchema>;
+
+/** 自动 Handoff / Context Route 折叠条时间线载荷契约（纯 JSON 兼容，transformer 与 renderer 共用）。 */
+export const handoffPromptDataSchema = z.object({
+  variant: handoffPromptVariantSchema,
+  rolePrefix: z.string().optional(),
+  byteLength: z.number().int().nonnegative(),
+  handoffFilePath: z.string().optional(),
+  routeFrom: z.string().optional(),
+  routeTo: z.string().optional(),
+  userNextMessage: z.string().optional(),
+  rawText: z.string(),
+});
+
+export type HandoffPromptData = z.infer<typeof handoffPromptDataSchema>;

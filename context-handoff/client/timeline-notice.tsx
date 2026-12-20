@@ -9,7 +9,7 @@ import {
 import { copyText, Icon, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { resumeSilentNewSessionRpc } from "../shared/rpc";
+import { executeSilentInPlaceHandoffRpc, resumeSilentNewSessionRpc } from "../shared/rpc";
 import { contextHandoffSettings, DEFAULT_SETTINGS } from "../shared/settings";
 import {
   handoffNoticeDataSchema,
@@ -18,7 +18,14 @@ import {
   messageHandoffActionDataSchema,
   usageLimitNoticeDataSchema,
 } from "../shared/timeline";
-import { getTimelineNoticeMetrics } from "./layout-metrics";
+import {
+  buildPreviousReplyPreview,
+  COMPACT_INLINE_HIT_SLOP,
+  formatCompactTokenCount,
+  getTimelineNoticeMetrics,
+  MESSAGE_HANDOFF_ACTION_MOBILE_HIT_SLOP,
+  shouldCollapsePreviousReplyByDefault,
+} from "./layout-metrics";
 import {
   MANUAL_HANDOFF_SCREEN_ID,
   observeMessageHandoffActionRow,
@@ -27,8 +34,25 @@ import {
 
 export const HANDOFF_OPEN_SCREEN_ID = "context-handoff-open";
 
+export {
+  buildPreviousReplyPreview,
+  COMPACT_INLINE_HIT_SLOP,
+  formatCompactTokenCount,
+  MESSAGE_HANDOFF_ACTION_MOBILE_HIT_SLOP,
+  shouldCollapsePreviousReplyByDefault,
+};
+
 export interface SilentHandoffNoticeBridge {
   hasPendingNewSession: (agentId: string) => boolean;
+  hasPendingInPlace?: (agentId: string) => boolean;
+  isInPlaceBusy?: (agentId: string) => boolean;
+  triggerPendingInPlace?: (
+    agentId: string,
+  ) => Promise<
+    | { status: "dispatched" | "busy" }
+    | { status: "disabled" | "not_found" | "blocked_attachments" | "error"; message: string; notified?: boolean }
+    | void
+  >;
   hasSynced: () => boolean;
   subscribeState: (listener: () => void) => () => void;
 }
@@ -46,6 +70,7 @@ export function HandoffNoticeRow(
   const parsed = handoffNoticeDataSchema.safeParse(props.item.data);
   const [resuming, setResuming] = useState(false);
   const [resumeDismissed, setResumeDismissed] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [, setSyncTick] = useState(0);
 
   useEffect(() => {
@@ -170,28 +195,28 @@ export function HandoffNoticeRow(
       });
   }
 
+  const compact = props.layout.compact;
+  const compactTokens = formatCompactTokenCount(data.usedTokens);
+  const summaryLine = isIncoming
+    ? `${data.sourceTitle ? `来自「${data.sourceTitle}」· ` : ""}${compactTokens} → 新会话 · ${data.targetProviderModel}`
+    : `${compactTokens} · 已交接至新会话 · ${data.targetProviderModel}`;
+
   return (
     <View style={styles.container}>
       <View style={styles.header}>
         <Icon name="ArrowRightLeft" size={14} color={colors.accent} />
-        <Text style={styles.title}>
+        <Text style={styles.title} numberOfLines={1} ellipsizeMode="tail">
           {isIncoming ? "接力自上一会话 (Context Handoff)" : "上下文已自动交接 (Context Handoff)"}
         </Text>
       </View>
-      <Text style={styles.meta}>
-        {isIncoming
-          ? `原会话 ${data.sourceAgentId}${data.sourceTitle ? ` (${data.sourceTitle})` : ""} · 用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 模型 ${data.targetProviderModel}`
-          : `用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 新会话 ${data.targetAgentId} · 模型 ${data.targetProviderModel}`}
+      <Text style={styles.meta} numberOfLines={compact ? 2 : 1} ellipsizeMode="tail">
+        {summaryLine}
       </Text>
       {isSilentReadyIncoming ? (
         <Text style={styles.meta}>
           已静默就绪，上下文已挂入输入框，请直接输入下一条消息；若原任务尚未结束可点击「立即自动继续」
         </Text>
       ) : null}
-      {archiveHint ? <Text style={styles.meta}>{archiveHint}</Text> : null}
-      <Text style={styles.meta} numberOfLines={2}>
-        交接记录: {data.handoffFilePath}
-      </Text>
       <View style={styles.actions}>
         {showResumeButton ? (
           <Pressable
@@ -214,7 +239,6 @@ export function HandoffNoticeRow(
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${openLabel} ${linkedAgentId}`}
-          // 合并移动端适配：在 compact 模式下通过 hitSlop 扩充“打开原/新会话”按钮触控热区，保留 main 双向跳转文案；影响范围：HandoffNoticeRow 打开按钮
           hitSlop={linkHitSlop}
           style={styles.linkButton}
           onPress={() => {
@@ -234,24 +258,55 @@ export function HandoffNoticeRow(
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={copyIdLabel}
-          // 合并移动端适配：在 compact 模式下通过 hitSlop 扩充“复制 Agent ID”按钮触控热区，保留 main 双向复制文案；影响范围：HandoffNoticeRow 复制按钮
-          hitSlop={linkHitSlop}
-          style={styles.linkButton}
-          onPress={() => handleCopy(linkedAgentId, copyIdToast)}
+          accessibilityLabel={detailsOpen ? "收起交接详情" : "展开交接详情"}
+          hitSlop={compact ? COMPACT_INLINE_HIT_SLOP : linkHitSlop}
+          style={{
+            justifyContent: "center",
+            alignItems: "center",
+            paddingVertical: compact ? 6 : 4,
+            paddingHorizontal: 8,
+            borderRadius: 6,
+          }}
+          onPress={() => setDetailsOpen((prev) => !prev)}
         >
-          <Text style={styles.linkText}>{copyIdLabel}</Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="复制交接文件路径"
-          hitSlop={linkHitSlop}
-          style={styles.linkButton}
-          onPress={() => handleCopy(data.handoffFilePath, "交接文件路径")}
-        >
-          <Text style={styles.linkText}>复制交接路径</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+            {detailsOpen ? "收起 ▴" : "详情 ▾"}
+          </Text>
         </Pressable>
       </View>
+      {detailsOpen ? (
+        <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+          <Text style={styles.meta}>
+            {isIncoming
+              ? `原会话 ${data.sourceAgentId}${data.sourceTitle ? ` (${data.sourceTitle})` : ""} · 用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 模型 ${data.targetProviderModel}`
+              : `用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 新会话 ${data.targetAgentId} · 模型 ${data.targetProviderModel}`}
+          </Text>
+          {archiveHint ? <Text style={styles.meta}>{archiveHint}</Text> : null}
+          <Text selectable style={styles.meta} numberOfLines={3}>
+            交接记录: {data.handoffFilePath}
+          </Text>
+          <View style={styles.actions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copyIdLabel}
+              hitSlop={linkHitSlop}
+              style={styles.linkButton}
+              onPress={() => handleCopy(linkedAgentId, copyIdToast)}
+            >
+              <Text style={styles.linkText}>{copyIdLabel}</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="复制交接文件路径"
+              hitSlop={linkHitSlop}
+              style={styles.linkButton}
+              onPress={() => handleCopy(data.handoffFilePath, "交接文件路径")}
+            >
+              <Text style={styles.linkText}>复制交接路径</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -397,19 +452,19 @@ export function MessageHandoffActionRow(
   }, [show, parsed.success, props.agentId, paseo, count, actionSourceAgentId, actionTurnId, actionUpToSeq]);
 
   const colors = props.theme.colors;
-  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
-  const hitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
+  const compact = props.layout.compact;
 
   if (!show || !parsed.success || matchedSeq === null) {
     return null;
   }
 
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", paddingTop: 2, paddingBottom: 4 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", paddingTop: 1, paddingBottom: 2 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`从此节点 Fork (seq ${matchedSeq})`}
-        hitSlop={hitSlop}
+        // 移动端以轻视觉标签（~26px）配合外扩 hitSlop（上下各 9px）保留完整 >=44px 触控热区；桌面端保持 ~22px 淡色无框微标签。
+        hitSlop={compact ? MESSAGE_HANDOFF_ACTION_MOBILE_HIT_SLOP : undefined}
         onPress={() => {
           props.client.openScreen({
             screenId: MANUAL_HANDOFF_SCREEN_ID,
@@ -422,18 +477,17 @@ export function MessageHandoffActionRow(
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 5,
-          ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
-          paddingVertical: props.layout.compact ? metrics.linkButtonPaddingVertical : 3,
-          paddingHorizontal: metrics.linkButtonPaddingHorizontal,
-          borderRadius: 6,
-          backgroundColor: colors.surface1,
-          borderWidth: 1,
-          borderColor: colors.border,
+          gap: 4,
+          paddingVertical: compact ? 4 : 2,
+          paddingHorizontal: 6,
+          borderRadius: 4,
+          backgroundColor: "transparent",
         }}
       >
-        <Icon name="GitFork" size={12} color={colors.accent} />
-        <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>从此节点 Fork</Text>
+        <Icon name="GitFork" size={compact ? 12 : 11} color={colors.foregroundMuted} />
+        <Text style={{ color: colors.foregroundMuted, fontSize: compact ? 12 : 11, fontWeight: "500" }}>
+          从此节点 Fork
+        </Text>
       </Pressable>
     </View>
   );
@@ -524,17 +578,36 @@ export function UsageLimitNoticeRow(
 }
 
 /**
- * 原会话原地自动交接状态通知卡片（完成 / 未确认 / 失败）：
- * 保持同会话 ID、不归档原会话，支持一键复制交接归档路径。
+ * 原会话原地自动交接状态通知卡片（完成 / 就绪 / 未确认 / 失败）：
+ * - completed：双端默认折叠成单行紧凑条，点「详情 ▾」再展开完整模型、说明与归档路径；
+ * - ready：默认展开并内嵌同源「立即切换并续接」主操作按钮（不再 pending 时自动隐藏），次要归档收进「详情 ▾」；
+ * - unconfirmed / failed：默认展开告警色高亮展示，确保异常不遗漏。
  */
 export function InPlaceHandoffNoticeRow(
-  props: PluginTimelineItemProps<unknown>,
+  props: PluginTimelineItemProps<unknown> & {
+    client?: PluginClientContext;
+    silentHandoff?: SilentHandoffNoticeBridge;
+  },
 ) {
   const toast = useToast();
   const parsed = inPlaceHandoffNoticeDataSchema.safeParse(props.item.data);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [localDone, setLocalDone] = useState(false);
+  const [, setSyncTick] = useState(0);
+
+  useEffect(() => {
+    if (!props.silentHandoff) return;
+    return props.silentHandoff.subscribeState(() => {
+      setSyncTick((tick) => tick + 1);
+    });
+  }, [props.silentHandoff]);
+
   const colors = props.theme.colors;
-  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
+  const compact = props.layout.compact;
+  const metrics = useMemo(() => getTimelineNoticeMetrics(compact), [compact]);
   const hitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
+  const inlineHitSlop = compact ? COMPACT_INLINE_HIT_SLOP : undefined;
 
   if (!parsed.success) return null;
   const data = parsed.data;
@@ -544,20 +617,260 @@ export function InPlaceHandoffNoticeRow(
       : data.status === "unconfirmed"
         ? colors.statusWarning
         : colors.statusDanger;
-  const title =
-    data.status === "ready"
-      ? "原会话原地交接已就绪（静默待切换）"
-      : data.status === "completed"
-        ? data.mode === "native_switch"
-          ? "原会话已原地交接：跨 Provider 原生切换"
-          : "原会话已原地交接：/compact 压缩并续接"
-        : data.status === "unconfirmed"
-          ? "原会话自动交接未确认（未新建会话）"
-          : "原会话自动交接失败（未新建会话）";
   const tokenLine =
     data.postCompactTokens !== undefined
       ? `压缩前 ${data.usedTokens.toLocaleString("en-US")} -> 压缩后 ${data.postCompactTokens.toLocaleString("en-US")} tokens · 目标 ${data.targetProviderModel}`
       : `用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 目标 ${data.targetProviderModel}`;
+
+  function handleCopyPath(): void {
+    void copyText(data.handoffFilePath)
+      .then(() => toast.show("已复制交接文件路径", { variant: "success" }))
+      .catch(() => toast.error("复制交接文件路径失败"));
+  }
+
+  // 完成态：双端默认折叠成单行紧凑条，点「详情 ▾」原地展开模型、说明与归档复制。
+  if (data.status === "completed") {
+    const usedCompact = formatCompactTokenCount(data.usedTokens);
+    const postCompactLabel =
+      data.postCompactTokens !== undefined
+        ? formatCompactTokenCount(data.postCompactTokens)
+        : "新上下文";
+    const summaryText = compact
+      ? `已原地续接 · ${usedCompact} → ${postCompactLabel}`
+      : `已原地续接 · ${usedCompact} → ${postCompactLabel} · ${data.targetProviderModel}`;
+
+    return (
+      <View
+        style={{
+          borderLeftWidth: 2,
+          borderLeftColor: borderColor,
+          paddingLeft: 10,
+          paddingVertical: compact ? 5 : 6,
+          marginVertical: 3,
+          gap: 6,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <Icon name="ArrowRightLeft" size={13} color={borderColor} />
+            <Text
+              style={{ color: colors.foreground, fontSize: 12, fontWeight: "500", flex: 1 }}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {summaryText}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={detailsOpen ? "收起原地续接详情" : "展开原地续接详情"}
+            hitSlop={inlineHitSlop}
+            style={{ paddingVertical: 2, paddingHorizontal: 6, borderRadius: 4 }}
+            onPress={() => setDetailsOpen((prev) => !prev)}
+          >
+            <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+              {detailsOpen ? "收起 ▴" : "详情 ▾"}
+            </Text>
+          </Pressable>
+        </View>
+        {detailsOpen ? (
+          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tokenLine}</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }} numberOfLines={3}>
+              {`说明: ${data.reason}`}
+            </Text>
+            {data.handoffFilePath ? (
+              <View style={{ gap: 4 }}>
+                <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
+                  {`交接记录: ${data.handoffFilePath}`}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="复制交接文件路径"
+                  hitSlop={hitSlop}
+                  onPress={handleCopyPath}
+                  style={{
+                    alignSelf: "flex-start",
+                    ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+                    justifyContent: "center",
+                    alignItems: "center",
+                    paddingVertical: metrics.linkButtonPaddingVertical,
+                    paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+                    borderRadius: 6,
+                    backgroundColor: colors.surface1,
+                  }}
+                >
+                  <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制交接路径</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
+  // 静默就绪态：默认展开并在卡片内直接提供同源「立即切换并续接」主按钮，归档路径收进「详情 ▾」。
+  if (data.status === "ready") {
+    const hasBridgePendingCheck = typeof props.silentHandoff?.hasPendingInPlace === "function";
+    const stillPending = hasBridgePendingCheck
+      ? !props.silentHandoff!.hasSynced() || props.silentHandoff!.hasPendingInPlace!(props.agentId)
+      : !localDone;
+    const busy =
+      localBusy ||
+      (typeof props.silentHandoff?.isInPlaceBusy === "function" &&
+        props.silentHandoff.isInPlaceBusy(props.agentId));
+    const canTrigger =
+      stillPending &&
+      (typeof props.silentHandoff?.triggerPendingInPlace === "function" ||
+        typeof props.client?.rpc === "function");
+
+    async function handleTriggerSwitch(): Promise<void> {
+      if (busy) return;
+      if (typeof props.silentHandoff?.triggerPendingInPlace === "function") {
+        setLocalBusy(true);
+        try {
+          const result = await props.silentHandoff.triggerPendingInPlace(props.agentId);
+          // 桥接关闭/已失效且桥接侧未弹出 toast 时，由卡片侧补发清晰提示，避免点击静默无反应。
+          if (
+            result &&
+            (result.status === "disabled" ||
+              result.status === "not_found" ||
+              result.status === "blocked_attachments" ||
+              result.status === "error") &&
+            !result.notified
+          ) {
+            if (result.status === "error") {
+              toast.error(result.message);
+            } else {
+              toast.show(result.message, { variant: "warning" });
+            }
+          }
+        } finally {
+          setLocalBusy(false);
+        }
+        return;
+      }
+      if (typeof props.client?.rpc !== "function") return;
+      setLocalBusy(true);
+      try {
+        const res = await props.client.rpc(executeSilentInPlaceHandoffRpc, { agentId: props.agentId });
+        if (res.ok) {
+          setLocalDone(true);
+          toast.show("已发起原地交接并继续任务", { variant: "success" });
+          return;
+        }
+        if (res.code === "not_found" || res.code === "archived" || res.code === "provider_changed") {
+          setLocalDone(true);
+        }
+        toast.error(res.error);
+      } catch (err) {
+        toast.error(`原地交接失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setLocalBusy(false);
+      }
+    }
+
+    return (
+      <View
+        style={{
+          borderLeftWidth: 2,
+          borderLeftColor: borderColor,
+          paddingLeft: 12,
+          paddingVertical: 6,
+          marginVertical: 4,
+          gap: 6,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon name="ArrowRightLeft" size={14} color={borderColor} />
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>
+            原会话原地交接已就绪（静默待切换）
+          </Text>
+        </View>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tokenLine}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }} numberOfLines={2}>
+          {`说明: ${data.reason}`}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 2 }}>
+          {canTrigger ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="立即切换并续接"
+              hitSlop={hitSlop}
+              disabled={busy}
+              onPress={() => void handleTriggerSwitch()}
+              style={{
+                ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+                justifyContent: "center",
+                alignItems: "center",
+                paddingVertical: metrics.linkButtonPaddingVertical,
+                paddingHorizontal: compact ? 14 : 10,
+                borderRadius: 6,
+                backgroundColor: colors.accent,
+                opacity: busy ? 0.6 : 1,
+              }}
+            >
+              <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                {busy ? "正在切换…" : "立即切换并续接"}
+              </Text>
+            </Pressable>
+          ) : null}
+          {data.handoffFilePath ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={detailsOpen ? "收起交接详情" : "展开交接详情"}
+              hitSlop={inlineHitSlop}
+              style={{ paddingVertical: compact ? 6 : 4, paddingHorizontal: 8, borderRadius: 6 }}
+              onPress={() => setDetailsOpen((prev) => !prev)}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                {detailsOpen ? "收起 ▴" : "详情 ▾"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+        {detailsOpen && data.handoffFilePath ? (
+          <View style={{ gap: 4, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+            <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
+              {`交接记录: ${data.handoffFilePath}`}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="复制交接文件路径"
+              hitSlop={hitSlop}
+              onPress={handleCopyPath}
+              style={{
+                alignSelf: "flex-start",
+                ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+                justifyContent: "center",
+                alignItems: "center",
+                paddingVertical: metrics.linkButtonPaddingVertical,
+                paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+                borderRadius: 6,
+                backgroundColor: colors.surface1,
+              }}
+            >
+              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制交接路径</Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
+  // 未确认 / 失败态：默认展开告警高亮，确保异常一目了然不遗漏。
+  const title =
+    data.status === "unconfirmed"
+      ? "原会话自动交接未确认（未新建会话）"
+      : "原会话自动交接失败（未新建会话）";
 
   return (
     <View
@@ -571,11 +884,7 @@ export function InPlaceHandoffNoticeRow(
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Icon
-          name={data.status === "completed" || data.status === "ready" ? "ArrowRightLeft" : "AlertTriangle"}
-          size={14}
-          color={borderColor}
-        />
+        <Icon name="AlertTriangle" size={14} color={borderColor} />
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>{title}</Text>
       </View>
       <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tokenLine}</Text>
@@ -584,18 +893,14 @@ export function InPlaceHandoffNoticeRow(
       </Text>
       {data.handoffFilePath ? (
         <View style={{ gap: 4 }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
+          <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
             {`交接记录: ${data.handoffFilePath}`}
           </Text>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="复制交接文件路径"
             hitSlop={hitSlop}
-            onPress={() => {
-              void copyText(data.handoffFilePath)
-                .then(() => toast.show("已复制交接文件路径", { variant: "success" }))
-                .catch(() => toast.error("复制交接文件路径失败"));
-            }}
+            onPress={handleCopyPath}
             style={{
               alignSelf: "flex-start",
               ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
@@ -617,18 +922,32 @@ export function InPlaceHandoffNoticeRow(
 
 /**
  * 路径 A1：新会话时间线「上一轮回复（承接自原会话）」Markdown 卡片。
- * 使用 @getpaseo/plugin/client/ui 原生 Markdown 渲染，提供「复制原文」与「收起 / 展开」（默认展开），截断时提示完整详档路径。
+ * - 长回复（移动端 >220 字或 >5 行；桌面端 >600 字或 >10 行）默认进入柔和预览折叠态，底部以纯 RN 3 层递进透明 View 呈现柔隐效果；
+ * - 短回复直接完整展开；展开态底部同样提供「复制原文」与「收起回复 ▴」操作栏，长文阅毕无需回滚顶部。
  */
 export function HandoffPreviousReplyRow(props: PluginTimelineItemProps<unknown>) {
   const toast = useToast();
   const parsed = handoffPreviousReplyDataSchema.safeParse(props.item.data);
-  const [expanded, setExpanded] = useState(true);
+  const compact = props.layout.compact;
+  const initialExpanded = parsed.success
+    ? !shouldCollapsePreviousReplyByDefault(parsed.data.replyText, compact)
+    : true;
+  const itemIdentityKey = parsed.success
+    ? `${parsed.data.sourceAgentId}:${parsed.data.replyTimestamp ?? ""}:${parsed.data.replyText}`
+    : "";
+  const [expanded, setExpanded] = useState(initialExpanded);
+
+  // 虚拟列表复用实例承载新条目或切换视口紧凑度时重置展开态，防止跨条目串态。
+  useEffect(() => {
+    setExpanded(initialExpanded);
+  }, [itemIdentityKey, initialExpanded]);
   const colors = props.theme.colors;
-  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
+  const metrics = useMemo(() => getTimelineNoticeMetrics(compact), [compact]);
   const hitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
 
   if (!parsed.success) return null;
   const data = parsed.data;
+  const preview = buildPreviousReplyPreview(data.replyText, compact);
   const sourceMeta = [
     data.sourceTitle ? `来自「${data.sourceTitle}」` : `来自原会话 ${data.sourceAgentId}`,
     data.replyTimestamp ? data.replyTimestamp : null,
@@ -645,6 +964,12 @@ export function HandoffPreviousReplyRow(props: PluginTimelineItemProps<unknown>)
     borderRadius: 6,
     backgroundColor: colors.surface1,
   };
+
+  function handleCopyReply(): void {
+    void copyText(data.replyText)
+      .then(() => toast.show("已复制上一轮回复原文", { variant: "success" }))
+      .catch(() => toast.error("复制上一轮回复原文失败"));
+  }
 
   return (
     <View
@@ -670,11 +995,7 @@ export function HandoffPreviousReplyRow(props: PluginTimelineItemProps<unknown>)
             accessibilityLabel="复制原文"
             hitSlop={hitSlop}
             style={buttonStyle}
-            onPress={() => {
-              void copyText(data.replyText)
-                .then(() => toast.show("已复制上一轮回复原文", { variant: "success" }))
-                .catch(() => toast.error("复制上一轮回复原文失败"));
-            }}
+            onPress={handleCopyReply}
           >
             <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制原文</Text>
           </Pressable>
@@ -686,14 +1007,14 @@ export function HandoffPreviousReplyRow(props: PluginTimelineItemProps<unknown>)
             onPress={() => setExpanded((prev) => !prev)}
           >
             <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
-              {expanded ? "收起" : "展开"}
+              {expanded ? "收起 ▴" : "展开 ▾"}
             </Text>
           </Pressable>
         </View>
       </View>
       <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{sourceMeta}</Text>
       {expanded ? (
-        <View style={{ gap: 6 }}>
+        <View style={{ gap: 8 }}>
           <Markdown>{data.replyText}</Markdown>
           {data.truncated ? (
             <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
@@ -702,8 +1023,73 @@ export function HandoffPreviousReplyRow(props: PluginTimelineItemProps<unknown>)
                 : "内容超出 44KB 安全上限已截断，请打开原会话查看完整回复。"}
             </Text>
           ) : null}
+          {/* 展开态底部同步提供复制与收起操作栏，避免长文阅读到底部后还需滚回顶部。 */}
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 8,
+              paddingTop: 6,
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="底部复制原文"
+              hitSlop={hitSlop}
+              style={buttonStyle}
+              onPress={handleCopyReply}
+            >
+              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制原文</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="收起回复"
+              hitSlop={hitSlop}
+              style={buttonStyle}
+              onPress={() => setExpanded(false)}
+            >
+              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>收起回复 ▴</Text>
+            </Pressable>
+          </View>
         </View>
-      ) : null}
+      ) : (
+        <View style={{ gap: 6 }}>
+          <View style={{ position: "relative", overflow: "hidden" }}>
+            <Markdown>{preview.previewText}</Markdown>
+            {/* 纯 RN 3 层递进透明度 View 叠层，实现跨平台底部柔隐效果（零 Web 专属渐变）。 */}
+            <View
+              pointerEvents="none"
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                bottom: 0,
+              }}
+            >
+              <View style={{ height: 10, backgroundColor: colors.surface0, opacity: 0.28 }} />
+              <View style={{ height: 12, backgroundColor: colors.surface0, opacity: 0.62 }} />
+              <View style={{ height: 14, backgroundColor: colors.surface0, opacity: 0.92 }} />
+            </View>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`展开完整回复（约 ${preview.charCount.toLocaleString("en-US")} 字）`}
+            hitSlop={hitSlop}
+            style={{
+              ...buttonStyle,
+              alignSelf: "flex-start",
+            }}
+            onPress={() => setExpanded(true)}
+          >
+            <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+              {`展开完整回复（约 ${preview.charCount.toLocaleString("en-US")} 字）▾`}
+            </Text>
+          </Pressable>
+        </View>
+      )}
     </View>
   );
 }

@@ -1637,8 +1637,125 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     ctrl.dispose();
   });
 
+  it("exposes triggerPendingInPlace & isInPlaceBusy sharing the same re-entrancy guard and attachment check", async () => {
+    let executeRpcCalls = 0;
+    const toasts: string[] = [];
+    const comp = {
+      context: "agent" as const,
+      prompt: "请顺便把单测跑了",
+      attachments: [{ sourceId: "file", item: { id: "a1" } }],
+      setPrompt(v: string) {
+        this.prompt = v;
+      },
+      addAttachment() {},
+      async focus() {},
+      agent: { provider: "antigravity", model: "gemini-4-neon" },
+    };
+    let subPush: ((s: SilentHandoffStateSnapshot) => void) | null = null;
+    const bridgeHolder: { fn: ((props: { workspaceId: string; agentId: string }) => null) | null } = { fn: null };
+    const client = {
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [{ agent: { id: "main-card-1", workspaceId: "ws-1", status: "idle", archivedAt: null } }],
+          }),
+        },
+      },
+      composers: ({ agentId }: { agentId?: string }) => (agentId === "main-card-1" ? [comp] : []),
+      addComposerPill: () => ({ update() {}, remove() {} }),
+      addComposerItem: () => () => undefined,
+      addComposerPillItem: ({ Component }: { Component: (props: { workspaceId: string; agentId: string }) => null }) => {
+        bridgeHolder.fn = Component;
+        return () => undefined;
+      },
+      subscribe: (_c: unknown, _i: unknown, onEvent: (s: SilentHandoffStateSnapshot) => void) => {
+        subPush = onEvent;
+        return Object.assign(() => undefined, { ready: Promise.resolve(), release: async () => undefined });
+      },
+      rpc: async (contract: { name: string }) => {
+        if (contract.name === getSilentHandoffStateRpc.name) {
+          return { epochId: "e-card", revision: 0, pendingNewSessions: [], pendingInPlace: [] };
+        }
+        if (contract.name === executeSilentInPlaceHandoffRpc.name) {
+          executeRpcCalls += 1;
+          return { ok: true, agentId: "main-card-1", mode: "native_switch" };
+        }
+        return { ok: true, dismissed: true };
+      },
+    } as unknown as SilentHandoffClient;
+
+    let silentSettingEnabled = true;
+    const ctrl = registerSilentHandoffContributions(client, {
+      hooks: {
+        useComposers: (() => [comp]) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useComposers?: infer C } ? C : never,
+        useSettings: (() => ({
+          status: "ready",
+          revision: "1",
+          values: { ...DEFAULT_SETTINGS, silentMainHandoff: silentSettingEnabled },
+          saving: false,
+          saveError: null,
+          save: async () => true,
+          reset: async () => true,
+          reload: async () => undefined,
+        })) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useSettings?: infer S } ? S : never,
+        useToast: () => ({
+          show(msg: string) { toasts.push(msg); },
+          error(msg: string) { toasts.push(msg); },
+        }),
+        useEffect: (fn) => { fn(); },
+      },
+    });
+    bridgeHolder.fn!({ workspaceId: "ws-1", agentId: "main-card-1" });
+    subPush!({
+      epochId: "e-card",
+      revision: 1,
+      pendingNewSessions: [],
+      pendingInPlace: [
+        {
+          agentId: "main-card-1",
+          mode: "native_switch",
+          sourceTurnId: "t1",
+          targetProviderModel: "codex/gpt-6.3-astra",
+          usedTokens: 290_000,
+          handoffFilePath: "/tmp/h.md",
+          createdAt: "2026-12-20T01:00:00.000Z",
+        },
+      ],
+    });
+    assert.equal(ctrl.hasPendingInPlace("main-card-1"), true);
+    assert.equal(ctrl.isInPlaceBusy("main-card-1"), false);
+
+    // 存在草稿附件时直接拦截，不发 RPC 且保留 pending
+    const blockedRes = await ctrl.triggerPendingInPlace("main-card-1");
+    assert.equal(blockedRes.status, "blocked_attachments");
+    assert.equal(executeRpcCalls, 0);
+    assert.equal(ctrl.hasPendingInPlace("main-card-1"), true);
+    assert.ok(toasts.some((m) => m.includes("暂不支持携带草稿附件")));
+
+    // P2-4：在待切状态形成后关闭设置，再点触发应返回 disabled 并给出明确提示而非静默无反应
+    silentSettingEnabled = false;
+    bridgeHolder.fn!({ workspaceId: "ws-1", agentId: "main-card-1" });
+    const disabledRes = await ctrl.triggerPendingInPlace("main-card-1");
+    assert.equal(disabledRes.status, "disabled");
+    assert.equal(executeRpcCalls, 0);
+    assert.ok(toasts.some((m) => m.includes("当前已关闭")));
+
+    // 重新启用设置并移除附件后触发 -> 执行同源 RPC、清空未变草稿并清除 pending
+    silentSettingEnabled = true;
+    bridgeHolder.fn!({ workspaceId: "ws-1", agentId: "main-card-1" });
+    comp.attachments = [];
+    const okRes = await ctrl.triggerPendingInPlace("main-card-1");
+    assert.equal(okRes.status, "dispatched");
+    assert.equal(executeRpcCalls, 1);
+    assert.equal(comp.prompt, "");
+    assert.equal(ctrl.hasPendingInPlace("main-card-1"), false);
+    assert.equal(ctrl.isInPlaceBusy("main-card-1"), false);
+    ctrl.dispose();
+  });
+
   it("enforces zero Node/server imports across all client and shared modules", async () => {
     const filesToCheck = [
+      "client/handoff-prompt-fold.tsx",
       "client/silent-handoff.tsx",
       "client/timeline-notice.tsx",
       "client/settings-screen.tsx",

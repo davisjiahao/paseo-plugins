@@ -13,6 +13,7 @@ import {
 import { HANDOFF_NOTICE_KIND, HANDOFF_NOTICE_VERSION } from "../shared/timeline";
 import {
   handleAgentTurnAfter,
+  isSubagentFinalDeliveryCompleted,
   // 导入角色判定函数用于直接验证 paseo.session-role 优先级与 parentId 回退；业务背景：覆盖 P1/P2 修复；影响范围：单元测试
   resolveSessionRole,
   type AgentCreateOptionsLike,
@@ -4779,5 +4780,110 @@ describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and s
     assert.equal(agents["orphan-race-1"]!.sentMessages.length, 0);
     const raceState = await store.getAgentState("sub-race");
     assert.equal(raceState.handoffDone, false);
+  });
+
+  it("isSubagentFinalDeliveryCompleted matches 12:12 c0c4a8a4 Markdown-decorated WARN report & long-span report paths while gating incomplete todos/signals", () => {
+    // 1) 正例：脱敏复现 12:12 QA 子会话 c0c4a8a4 末轮真实报告（含 **结论**：**`WARN`**、超过 40 字的「已完成…验收」与「所有…报告均落盘」）
+    const c0c4a8a4Text = [
+      "已完成 `melos-hub` 在真实 Chromium 移动视口（`390×844 @2x`, `isMobile: true`, `hasTouch: true`）下的只读全链路展示与交互验收，所有脚本、14 张 `@2x` 截图与报告均落盘在 `/tmp/opencode/melos-hub-mobile-qa/`。",
+      "",
+      "- **结论**：**`WARN`**",
+    ].join("\n");
+    const c0c4a8a4Entries: TimelineEntryLike[] = [
+      makeTurnEntry(1, "t-qa-final", { type: "assistant_message", text: c0c4a8a4Text }),
+    ];
+    assert.equal(isSubagentFinalDeliveryCompleted(c0c4a8a4Entries, "t-qa-final"), true);
+    // 确认剥离 Markdown 行内装饰仅作用于正则匹配副本，不改写原始时间线文本
+    assert.equal((c0c4a8a4Entries[0]!.item as { text: string }).text, c0c4a8a4Text);
+
+    // 2) 分项正向覆盖：裸结论 Markdown 装饰、总体结论、长句已完成验收、所有…报告均落盘、各类报告落盘
+    const positiveSamples = [
+      "- **结论**：**`WARN`**",
+      "__总体结论__：`PASS`",
+      "已完成 `melos-hub` 在真实 Chromium 移动视口（`390×844 @2x`, `isMobile: true`, `hasTouch: true`）下的只读全链路展示与交互验收。",
+      "所有脚本、14 张 `@2x` 截图与报告均落盘在 `/tmp/opencode/qa/`。",
+      "验收报告已落盘至 `/tmp/opencode/qa-report.md`。",
+      "调研报告均已输出。",
+      "最终结论：已完成",
+      "已完成全部检查，结论：WARN。",
+      "已完成全部检查，0 项失败、0 项阻塞、0 个检查未通过，结论：PASS。",
+    ];
+    for (const sample of positiveSamples) {
+      assert.equal(
+        isSubagentFinalDeliveryCompleted(
+          [makeTurnEntry(1, "t-pos", { type: "assistant_message", text: sample })],
+          "t-pos",
+        ),
+        true,
+        `expected positive match for: ${sample}`,
+      );
+    }
+
+    // 3) 负例放行：存在未完成/进行中 todo 时，即使文本包含 **结论**：**`WARN`** 与报告落盘也必须返回 false
+    for (const todoItem of [
+      { text: "完成回归验证", completed: false },
+      { text: "完成回归验证", completed: false, status: "pending" as const },
+      { text: "完成回归验证", completed: false, status: "in_progress" as const },
+    ]) {
+      assert.equal(
+        isSubagentFinalDeliveryCompleted(
+          [
+            makeTurnEntry(1, "t-todo", { type: "todo", items: [todoItem] }),
+            makeTurnEntry(2, "t-todo", { type: "assistant_message", text: c0c4a8a4Text }),
+          ],
+          "t-todo",
+        ),
+        false,
+        `expected false when unfinished todo present: ${JSON.stringify(todoItem)}`,
+      );
+    }
+    // 同时覆盖仅设置 status="pending" / "in_progress" 而未提供 completed 布尔值的非标准 todo 载荷
+    for (const status of ["pending", "in_progress"] as const) {
+      assert.equal(
+        isSubagentFinalDeliveryCompleted(
+          [
+            {
+              seqStart: 1,
+              seqEnd: 1,
+              turnId: "t-todo-status",
+              timestamp: "2026-12-20T01:00:00.000Z",
+              item: { type: "todo", items: [{ text: "待处理项", status }] } as unknown as TimelineEntryLike["item"],
+            },
+            makeTurnEntry(2, "t-todo-status", { type: "assistant_message", text: c0c4a8a4Text }),
+          ],
+          "t-todo-status",
+        ),
+        false,
+        `expected false for status=${status}`,
+      );
+    }
+
+    // 4) 负例放行：包含「待修复」「仍有失败」「未完待续」「被阻塞」「需要接力」「仍在排查」及 CR P1-2 阶段性/部分完成/失败待修探针一律返回 false
+    const negativeSignals = [
+      `${c0c4a8a4Text}\n- 剩余 2 项 P1 问题待修复`,
+      `${c0c4a8a4Text}\n- 剩余问题 **待修复**`,
+      `${c0c4a8a4Text}\n- 单测仍有失败，需继续排查`,
+      `${c0c4a8a4Text}\n未完待续`,
+      `${c0c4a8a4Text}\n当前环境被阻塞，需要接力继续处理`,
+      "已完成部分文件检查，仍在排查原因。",
+      // CR P1-2 4 个阶段性/部分完成/待确认/失败待修探针
+      "已完成第一阶段验收，第二阶段还未开始。",
+      "已完成部分验收，仍需人工确认。",
+      "已完成第一阶段排查，后续阶段待安排。",
+      "最终结论：WARN，但仍有一项失败待修。",
+      "**最终结论**：**`WARN`**，但仍有 **1 项失败待修**。",
+      "已完成全部检查，但有 1 个检查未通过。",
+      "已完成全部检查，但 1 项阻塞。",
+    ];
+    for (const sample of negativeSignals) {
+      assert.equal(
+        isSubagentFinalDeliveryCompleted(
+          [makeTurnEntry(1, "t-neg", { type: "assistant_message", text: sample })],
+          "t-neg",
+        ),
+        false,
+        `expected negative gate to return false for: ${sample}`,
+      );
+    }
   });
 });
