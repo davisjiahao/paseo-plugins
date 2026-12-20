@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { HandoffPreviousReplyData } from "../shared/timeline";
 
 /** 已建接力会话但首条 Prompt 尚未被宿主接受时的持久化待投递状态；业务背景：消除投递双失败或登记后崩溃导致的接力上下文丢失；影响范围：state.json agents 与恢复流程。 */
 export interface PendingInitialPromptRecord {
@@ -36,6 +37,8 @@ export interface PendingInitialPromptRecord {
   sourceProvider?: string;
   /** Handoff 登记前源会话时间线的最新游标（epoch + seq）；业务背景：精确判定登记后新增的 provider_switch 条目；影响范围：防旧 successor 重投兜底。 */
   baselineCursor?: { epoch: string; seq: number };
+  /** 主会话新建接力时上一轮回复卡片载荷（已脱敏且 <=56KB JSON），持久化以确保首轮恢复/重投不丢失且与反向通知一并幂等写入；仅 role === "main" 有值。 */
+  previousReplyCard?: HandoffPreviousReplyData;
   /** 原始 Handoff 记录创建时间戳（ISO 字符串）；用于通知 createdAt。 */
   createdAt: string;
 }

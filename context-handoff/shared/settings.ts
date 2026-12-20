@@ -15,8 +15,8 @@ export const contextHandoffSettingsSchema = z.object({
 
   /** 主 Agent 自动 Handoff 策略（默认 auto：优先原会话原地交接，确定不可用或明确失败时回退新建接力会话）。 */
   mainHandoffStrategy: handoffStrategySchema.default("auto"),
-  /** 主会话正常回合静默防重交接开关（默认开启：新会话静默就绪并贴上轮回复+预挂附件，原会话静默待切由 Pill 合批发送；关闭恢复自动续跑；不影响子会话与盘中强刹）。 */
-  silentMainHandoff: z.boolean().default(true),
+  /** 主会话正常回合静默待切开关（默认关闭：达阈值自动完成原地切换或新建接力并继续，新会话自动粘贴上轮回复且已收口待决策时防复述；手动开启后改为静默等待手动点击触发，不影响子会话与盘中强刹）。 */
+  silentMainHandoff: z.boolean().default(false),
   /** 主 Agent 自动 Handoff 阈值（默认 250k tokens）；业务背景：对齐上下文阈值基线（250K/300K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
   mainHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(250_000),
   /** 主 Agent 自动 /compact 兜底阈值（默认 300k tokens）；业务背景：对齐上下文阈值基线（250K/300K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */

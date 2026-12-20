@@ -2395,6 +2395,28 @@ async function completeInitialPromptDelivery(params: {
         }
         logger.warn(`[context-handoff] 追加接力会话反向时间线通知失败:`, errorText(err));
       });
+
+    // 主会话标准自动新建交接同步追加上一轮完整回复卡片（已脱敏且 <=56KB JSON，按固定 id 幂等写入，失败 fail-open 不阻塞主流程）；仅新建主会话执行，原地交接不走此路径。
+    if (pending.role === "main" && pending.previousReplyCard) {
+      await successorSession.timeline
+        .append({
+          type: "plugin",
+          id: `context-handoff-prev-reply-${oldAgentId}-${pending.turnId}`,
+          kind: HANDOFF_PREVIOUS_REPLY_KIND,
+          version: HANDOFF_PREVIOUS_REPLY_VERSION,
+          data: pending.previousReplyCard,
+        })
+        .catch((err) => {
+          if (isArchivedTimelineError(err)) {
+            logger.debug?.(
+              `[context-handoff] 跳过已归档/缺失接力会话 ${pending.successorId} 的上一轮回复卡片:`,
+              errorText(err),
+            );
+            return;
+          }
+          logger.warn(`[context-handoff] 追加接力会话上一轮回复卡片失败:`, errorText(err));
+        });
+    }
   }
 
   logger.info(
@@ -3944,20 +3966,23 @@ async function runAgentTurnAfter(
     // 只有经过 /compact（或上下文确实回落至 handoffThreshold * 0.85 以下）且无待投递首条 Prompt 时才解除已 Handoff 标记；影响范围：防止未投递成功前误复位创建第二个 successor。
     const resetThreshold = Math.floor(handoffThreshold * COMPACT_RESET_RATIO);
     if (agentState.pendingSilentInPlace) {
+      const silentDisabled = !currentSettings.silentMainHandoff;
       const droppedBelowReset = usedTokens > 0 && usedTokens < resetThreshold;
       const movedPastTurnBelowThreshold =
         !idleOnly &&
         effectiveTurnId !== "" &&
         agentState.pendingSilentInPlace.sourceTurnId !== effectiveTurnId &&
         usedTokens < handoffThreshold;
-      if (droppedBelowReset || movedPastTurnBelowThreshold) {
+      if (silentDisabled || droppedBelowReset || movedPastTurnBelowThreshold) {
         const clearedSilentInPlace = await deps.store.clearPendingSilentInPlace(agent.id);
         if (clearedSilentInPlace) {
           agentState = { ...agentState };
           delete agentState.pendingSilentInPlace;
           deps.onSilentHandoffStateChange?.();
           logger.info(
-            `[context-handoff] ${agent.id} 上下文用量回落或已进入新回合 (${usedTokens})，已清理待静默原地交接`,
+            silentDisabled
+              ? `[context-handoff] ${agent.id} 已关闭主会话静默待切，已清理残留 pendingSilentInPlace`
+              : `[context-handoff] ${agent.id} 上下文用量回落或已进入新回合 (${usedTokens})，已清理待静默原地交接`,
           );
         }
       }
@@ -4544,6 +4569,18 @@ async function runAgentTurnAfter(
             return;
           }
 
+          // 仅主会话标准新建接力携带脱敏且 <=56KB JSON 的上一轮完整回复卡片，供新会话时间线展示且恢复/重投不丢失。
+          const previousReplyCard =
+            role === "main" && extracted.lastAssistantReply?.text.trim()
+              ? buildPreviousReplyCardData({
+                  sourceAgentId: agent.id,
+                  sourceTitle: safeSourceTitle,
+                  lastAssistantReply: extracted.lastAssistantReply,
+                  fullTranscriptPath,
+                  createdAt: handoffCreatedIso,
+                })
+              : undefined;
+
           // 构造投递前待恢复状态，覆盖重投正文与宿主接受后的通知、归档所需的最小信息；影响范围：state.json agents.pendingInitialPrompt。
           const pendingPromptRecord: PendingInitialPromptRecord = {
             successorId: created.id,
@@ -4563,6 +4600,7 @@ async function runAgentTurnAfter(
             // 持久化源 provider 与登记游标基准，供后续原生切换重投兜底校验；影响范围：PendingInitialPromptRecord。
             ...(currentProvider ? { sourceProvider: currentProvider } : {}),
             ...(createdBaselineCursor ? { baselineCursor: createdBaselineCursor } : {}),
+            ...(previousReplyCard ? { previousReplyCard } : {}),
             createdAt: handoffCreatedIso,
           };
 
@@ -5928,10 +5966,25 @@ async function prepareSilentInPlace(
   }
 }
 
-/** 只读构建当前所有待静默接续的新会话与原会话客户端快照（基于单次原子 readState()，携带 epochId 与单调 revision）。 */
+/** 只读构建当前所有待静默接续的新会话与原会话客户端快照（基于单次原子 readState()，携带 epochId 与单调 revision；关闭 silentMainHandoff 时返回空列表以立即清掉残留 Pill）。 */
 export async function getSilentHandoffState(deps: HandoffEngineDeps): Promise<SilentHandoffStateSnapshot> {
-  const { epochId, revision, pendingNewSessions, pendingInPlace } =
-    await deps.store.readSilentHandoffSnapshot();
+  const [storedSettings, { epochId, revision, pendingNewSessions, pendingInPlace }] = await Promise.all([
+    Promise.resolve(deps.getSettings()),
+    deps.store.readSilentHandoffSnapshot(),
+  ]);
+  const { settings: currentSettings } = resolveEffectiveSettings(
+    storedSettings,
+    deps.env,
+    deps.thresholdEnvFile,
+  );
+  if (!currentSettings.silentMainHandoff) {
+    return {
+      epochId,
+      revision,
+      pendingNewSessions: [],
+      pendingInPlace: [],
+    };
+  }
   return {
     epochId,
     revision,

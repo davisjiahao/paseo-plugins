@@ -143,7 +143,7 @@ export function registerSilentHandoffContributions(
   };
 
   const maybeAttachSilentContext = (agentId: string, directComposer?: PluginComposer | null) => {
-    if (disposed) return;
+    if (disposed || !pluginEnabled) return;
     const entry = pendingNewSessions.get(agentId);
     if (!entry) return;
     const dedupeKey = `${agentId}:${entry.attachmentItem.id}`;
@@ -506,14 +506,15 @@ export function registerSilentHandoffContributions(
     useEffect: options?.hooks?.useEffect ?? useEffect,
   };
 
-  const syncRuntimeContext = (hostToast: ToastApi, enabled: boolean) => {
+  const syncRuntimeContext = (hostToast: ToastApi, active: boolean) => {
     toast = hostToast;
-    if (pluginEnabled === enabled) return;
-    pluginEnabled = enabled;
-    if (!enabled) {
+    if (pluginEnabled === active) return;
+    pluginEnabled = active;
+    if (!active) {
       for (const id of [...pills.keys()]) removePills(id);
     } else {
       for (const id of pendingInPlace.keys()) syncInPlacePills(id);
+      void refreshState();
     }
   };
 
@@ -525,11 +526,14 @@ export function registerSilentHandoffContributions(
       const composer = composers[0] ?? null;
       const settings = hooks.useSettings(contextHandoffSettings);
       const hostToast = hooks.useToast();
-      const enabled = settings.status === "ready" ? settings.values.enabled : true;
+      const silentActive =
+        settings.status === "ready"
+          ? settings.values.enabled && settings.values.silentMainHandoff
+          : true;
 
       hooks.useEffect(() => {
-        syncRuntimeContext(hostToast, enabled);
-      }, [hostToast, enabled]);
+        syncRuntimeContext(hostToast, silentActive);
+      }, [hostToast, silentActive]);
 
       hooks.useEffect(() => {
         if (disposed || !agentId) return;
@@ -538,7 +542,7 @@ export function registerSilentHandoffContributions(
           maybeAttachSilentContext(agentId, composer);
           syncInPlacePills(agentId, composer);
         }
-      }, [agentId, workspaceId, composer, composer?.prompt, composer?.attachments.length, enabled]);
+      }, [agentId, workspaceId, composer, composer?.prompt, composer?.attachments.length, silentActive]);
 
       return null;
     };
@@ -554,11 +558,14 @@ export function registerSilentHandoffContributions(
       const composer = hooks.useComposer();
       const settings = hooks.useSettings(contextHandoffSettings);
       const hostToast = hooks.useToast();
-      const enabled = settings.status === "ready" ? settings.values.enabled : true;
+      const silentActive =
+        settings.status === "ready"
+          ? settings.values.enabled && settings.values.silentMainHandoff
+          : true;
 
       hooks.useEffect(() => {
-        syncRuntimeContext(hostToast, enabled);
-      }, [hostToast, enabled]);
+        syncRuntimeContext(hostToast, silentActive);
+      }, [hostToast, silentActive]);
 
       hooks.useEffect(() => {
         if (disposed || composer.context !== "agent") return;
@@ -572,7 +579,7 @@ export function registerSilentHandoffContributions(
             syncInPlacePills(id, composer);
           }
         }
-      }, [composer, composer.prompt, composer.attachments.length, enabled]);
+      }, [composer, composer.prompt, composer.attachments.length, silentActive]);
 
       return null;
     };

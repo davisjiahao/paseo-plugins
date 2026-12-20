@@ -280,7 +280,11 @@ export default function contribute(
     });
 
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    const prevSilent = cachedSettings.silentMainHandoff;
     cachedSettings = extractSettings(state);
+    if (cachedSettings.silentMainHandoff !== prevSilent) {
+      broadcastSilentHandoffState();
+    }
   });
 
   // 注册只读生效阈值快照与按组保存 RPC（传入完整 PluginRpcContract 对象，兼容未实现 handle 的旧测试替身）；业务背景：AC-1~AC-7 双向同步且保持既有测试零破坏；影响范围：getThresholdSnapshotRpc 与 saveThresholdGroupRpc。
