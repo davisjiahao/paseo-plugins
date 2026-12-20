@@ -16,10 +16,12 @@ import {
   collectAnchors,
   computeEffectiveFingerprint,
   createPreviewScopedRedactor, // 改动原因：预览作用域纳入目标配置自带未登记凭据，防止 warnings 与 diff 泄露（P1-2）；影响范围：opencode.ts
+  isLegacyMagpieMcpEntry,
   preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
   rewriteMagpieRefWithCatalog, // 改动原因：按启用目录改写或保留 magpie/* 引用并收集告警（T02b-1）；业务背景：OpenCode 适配器增强；影响范围：opencode.ts
+  verifyGatewayBearerToken,
   writeManagedTargetFile,
   type ClientAdapter,
   type EffectiveProbeDescriptor,
@@ -50,6 +52,16 @@ function collectOpenCodeModelMagpieRefs(data: Record<string, unknown>, filePath:
     }
   }
   return refs;
+}
+
+function isOpenCodeActiveModelAcceptable(
+  data: Record<string, unknown>,
+  activeBaseUrl: string | undefined,
+  modelMagpieRefs: readonly MagpieReference[],
+): boolean { // 统一 inspect / verifyEffectiveConfig / resolveEffectiveProbes 对 OpenCode 顶层 model 的判定口径（支持 pcc/*、非 magpie 自定义模型与空目录缺失默认）
+  if (modelMagpieRefs.length > 0 || isMagpieUrl(activeBaseUrl)) return false;
+  if (typeof data.model !== "string" || data.model.trim().length === 0) return true; // 空目录接管不伪造默认模型时放行
+  return data.model.startsWith("pcc/") || !isMagpieModelRef(data.model);
 }
 
 export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI 客户端适配器
@@ -143,10 +155,8 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
 
       for (const [name, entry] of Object.entries(mcpMap)) {
         if (name === "pcc") continue;
-        const rec = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : null;
-        const url = typeof rec?.url === "string" ? rec.url : undefined;
-        if (isMagpieUrl(url) || name.toLowerCase() === "magpie") {
-          delete mcpMap[name]; // 移除旧活动 Magpie MCP（原样已存快照）
+        if (isLegacyMagpieMcpEntry(name, entry)) {
+          delete mcpMap[name]; // 仅移除指向本地 Magpie 3425 或历史本地 Magpie 特征的条目，保留远端同名服务
         }
       }
 
@@ -164,12 +174,14 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
     return { nextConfig: next, warnings: [...new Set(warnings)] }; // 返回新配置与去重后的保留项告警
   }
 
-  async inspect(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection> { // 只读探测 OpenCode 六态与 Magpie 引用
+  async inspect(activePort: number, gatewayTokenEpoch: number, expectedGatewayToken?: string): Promise<TargetInspection> { // 只读探测 OpenCode 六态、Token 一致性与 Magpie 引用
     const filePath = this.paths.opencodeConfigPath();
     const files = await collectAnchors([filePath]);
     const readRes = await readJsonObjectSafe(filePath);
+    const envMap = this.paths.getEnv();
     const magpieRefs: MagpieReference[] = [];
     const parseErrors: Array<{ filePath: string; message: string }> = [];
+    const notes: string[] = [];
     let providersStatus: DimensionStatus = "unmanaged";
     let mcpStatus: DimensionStatus = "unmanaged";
 
@@ -221,11 +233,16 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
         });
       }
 
+      const provTokenCheck = verifyGatewayBearerToken(pccApiKey || undefined, expectedGatewayToken, envMap);
+      const provTokenOk = provTokenCheck.status === "matched" || provTokenCheck.status === "env_unset";
+      if (pccDef && provTokenCheck.reason && (provTokenCheck.status === "env_unset" || provTokenCheck.status === "token_mismatch")) {
+        notes.push(`providers: ${provTokenCheck.reason}`);
+      }
+
       const providersValid =
         pccBaseUrl === `http://127.0.0.1:${activePort}/v1` &&
-        pccApiKey.length > 0 &&
-        activeModel.startsWith("pcc/") &&
-        modelMagpieRefs.length === 0;
+        provTokenOk &&
+        isOpenCodeActiveModelAcceptable(data, activeBaseUrl, modelMagpieRefs);
 
       if (providersValid) {
         providersStatus = "taken_over";
@@ -260,7 +277,15 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
         if (name === "pcc") {
           hasPccMcp = true;
           if (enabled && url === `http://127.0.0.1:${activePort}/mcp/opencode` && auth.startsWith("Bearer ")) {
-            pccMcpValid = true;
+            const mcpTokenCheck = verifyGatewayBearerToken(auth, expectedGatewayToken, envMap);
+            if (mcpTokenCheck.status === "matched") {
+              pccMcpValid = true;
+            } else if (mcpTokenCheck.status === "env_unset") {
+              pccMcpValid = true;
+              if (mcpTokenCheck.reason) notes.push(`mcp: ${mcpTokenCheck.reason}`);
+            } else if (mcpTokenCheck.reason) {
+              notes.push(`mcp: ${mcpTokenCheck.reason}`);
+            }
           }
         }
       }
@@ -302,7 +327,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       gatewayTokenEpoch,
       magpieRefs,
       parseErrors,
-      notes: [],
+      notes,
     };
   }
 
@@ -372,22 +397,32 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       if (!opts || opts.baseURL !== expectedBase || typeof opts.apiKey !== "string" || !opts.apiKey) {
         return { ok: false, reason: `读回校验失败：OpenCode provider.pcc.options 未生效指向 ${expectedBase}` };
       }
-      const resolved = resolveTokenFromConfigValue(opts.apiKey, envMap); // 按 OpenCode {env:VAR} 或静态规则解析凭据（修复 S04）
-      if (gatewayToken && resolved?.token !== gatewayToken) { // 严禁过期/不匹配 env 引用通过读回
+      const tokenCheck = verifyGatewayBearerToken(opts.apiKey, gatewayToken, envMap); // 常量时间校验 OpenCode {env:VAR} 或内联凭据（修复 S04）
+      if (gatewayToken && !tokenCheck.ok) { // 严禁过期/不匹配 env 引用通过读回
         return { ok: false, reason: "读回校验失败：OpenCode provider.pcc.options.apiKey 解析结果与当前网关 Token 不匹配" };
-      }
-      const topModelValid = // 改动原因：允许 pcc/*、非 magpie 用户自定义模型、合法保留 magpie/* 或空目录缺失默认（T02b-1）；影响范围：opencode.ts
-        typeof data.model === "string"
-          ? data.model.startsWith("pcc/") || !isMagpieModelRef(data.model) || isRetainedMagpieAllowed(data.model)
-          : mapping.hasCatalog && mapping.models.length === 0;
-      if (!topModelValid) {
-        return { ok: false, reason: "读回校验失败：OpenCode 顶层 model 未切换至有效目标" };
       }
       const leftover = collectOpenCodeModelMagpieRefs(data, filePath).filter(
         (ref) => !isRetainedMagpieAllowed(ref.value), // 改动原因：放行已注入目录下无映射或停用的合法保留项，仍拦截未迁移有效项（T02b-1）；影响范围：opencode.ts
       );
       if (leftover.length > 0) {
         return { ok: false, reason: `读回校验失败：OpenCode 仍残留可迁移 magpie/* 模型引用 (${leftover[0]!.location})` };
+      }
+      const activeModel = typeof data.model === "string" ? data.model : "";
+      const activeProviderKey = activeModel.includes("/") ? activeModel.slice(0, activeModel.indexOf("/")) : "";
+      const activeProvObj =
+        activeProviderKey && providerMap?.[activeProviderKey] && typeof providerMap[activeProviderKey] === "object"
+          ? (providerMap[activeProviderKey] as Record<string, unknown>)
+          : null;
+      const activeProvOpts =
+        activeProvObj?.options && typeof activeProvObj.options === "object"
+          ? (activeProvObj.options as Record<string, unknown>)
+          : null;
+      const activeBaseUrl = typeof activeProvOpts?.baseURL === "string" ? activeProvOpts.baseURL : undefined;
+      const topModelValid = // 改动原因：对齐 isOpenCodeActiveModelAcceptable 三口径（无 ctx 读回空目录合法省略的顶层 model 不再误判失败）
+        isOpenCodeActiveModelAcceptable(data, activeBaseUrl, leftover) ||
+        (typeof data.model === "string" && isRetainedMagpieAllowed(data.model));
+      if (!topModelValid) {
+        return { ok: false, reason: "读回校验失败：OpenCode 顶层 model 未切换至有效目标" };
       }
     }
 
@@ -400,8 +435,8 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       if (!pcc || pcc.enabled !== true || pcc.url !== expectedUrl || !auth.startsWith("Bearer ")) {
         return { ok: false, reason: `读回校验失败：OpenCode mcp.pcc 未启用或未指向 ${expectedUrl}` };
       }
-      const resolvedMcp = resolveTokenFromConfigValue(auth, envMap); // 按 OpenCode Bearer {env:VAR} 或静态规则解析 MCP 凭据（修复 S04）
-      if (gatewayToken && resolvedMcp?.token !== gatewayToken) { // 严禁不匹配凭据通过读回
+      const mcpTokenCheck = verifyGatewayBearerToken(auth, gatewayToken, envMap); // 常量时间校验 OpenCode Bearer {env:VAR} 或内联 MCP 凭据（修复 S04）
+      if (gatewayToken && !mcpTokenCheck.ok) { // 严禁不匹配凭据通过读回
         return { ok: false, reason: "读回校验失败：OpenCode mcp.pcc.headers.Authorization 解析结果与当前网关 Token 不匹配" };
       }
       if (mcpMap) {
@@ -428,10 +463,28 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       ];
     }
     const data = readRes.data; // 顶层对象
-    const providerMap = data.provider as Record<string, unknown> | undefined;
-    const pccProv = providerMap?.pcc as Record<string, unknown> | undefined;
+    const filePath = this.paths.opencodeConfigPath();
+    const modelMagpieRefs = collectOpenCodeModelMagpieRefs(data, filePath);
+    const providerMap =
+      data.provider && typeof data.provider === "object" && !Array.isArray(data.provider)
+        ? (data.provider as Record<string, unknown>)
+        : {};
+    const pccProv = providerMap.pcc as Record<string, unknown> | undefined;
     const opts = pccProv?.options as Record<string, unknown> | undefined;
-    const provEndpointOk = opts?.baseURL === `http://127.0.0.1:${activePort}/v1` && typeof data.model === "string" && data.model.startsWith("pcc/"); // 校验端点与活动模型指针
+    const activeModel = typeof data.model === "string" ? data.model : "";
+    const activeProviderKey = activeModel.includes("/") ? activeModel.slice(0, activeModel.indexOf("/")) : "";
+    const activeProvObj =
+      activeProviderKey && providerMap[activeProviderKey] && typeof providerMap[activeProviderKey] === "object"
+        ? (providerMap[activeProviderKey] as Record<string, unknown>)
+        : null;
+    const activeProvOpts =
+      activeProvObj?.options && typeof activeProvObj.options === "object"
+        ? (activeProvObj.options as Record<string, unknown>)
+        : null;
+    const activeBaseUrl = typeof activeProvOpts?.baseURL === "string" ? activeProvOpts.baseURL : undefined;
+    const provEndpointOk =
+      opts?.baseURL === `http://127.0.0.1:${activePort}/v1` &&
+      isOpenCodeActiveModelAcceptable(data, activeBaseUrl, modelMagpieRefs); // 与 inspect/verifyEffectiveConfig 统一口径
     const resolvedProv = resolveTokenFromConfigValue(typeof opts?.apiKey === "string" ? opts.apiKey : undefined, envMap); // 解析 providers 凭据
 
     const mcpMap = data.mcp as Record<string, unknown> | undefined;

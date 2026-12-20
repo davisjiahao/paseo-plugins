@@ -17,9 +17,11 @@ import {
   collectAnchors,
   computeEffectiveFingerprint,
   createPreviewScopedRedactor, // 改动原因：预览作用域纳入 Claude 配置自带未登记凭据（P1-2）；影响范围：claude.ts
+  isLegacyMagpieMcpEntry,
   preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
+  verifyGatewayBearerToken,
   writeManagedTargetFile,
   type ClientAdapter,
   type EffectiveProbeDescriptor,
@@ -110,11 +112,9 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
         ? { ...(rawServers as Record<string, unknown>) }
         : {}; // 规范化 mcpServers 对象
 
-    for (const [name, entry] of Object.entries(servers)) { // 移除所有指向 Magpie 3425 的旧 MCP 项（原值已存快照）
+    for (const [name, entry] of Object.entries(servers)) { // 仅移除指向本地 Magpie 3425 或历史本地 Magpie 特征的条目，保留远端同名服务
       if (name === "pcc") continue;
-      const rec = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : null;
-      const url = typeof rec?.url === "string" ? rec.url : undefined;
-      if (isMagpieUrl(url) || name.toLowerCase() === "magpie") {
+      if (isLegacyMagpieMcpEntry(name, entry)) {
         delete servers[name]; // 移除活动 Magpie 项
       }
     }
@@ -131,7 +131,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
     return next; // 返回新对象
   }
 
-  async inspect(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection> { // 只读探测 Claude 双文件六态与 Magpie 引用
+  async inspect(activePort: number, gatewayTokenEpoch: number, expectedGatewayToken?: string): Promise<TargetInspection> { // 只读探测 Claude 双文件六态、Token 一致性与 Magpie 引用
     const settingsPath = this.paths.claudeSettingsPath(); // ~/.claude/settings.json
     const claudeJsonPath = this.paths.claudeJsonPath(); // ~/.claude.json
     const files = await collectAnchors([settingsPath, claudeJsonPath]); // 采集双文件锚点
@@ -139,9 +139,11 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       readJsonObjectSafe(settingsPath),
       readJsonObjectSafe(claudeJsonPath),
     ]); // 并行只读解析双文件
+    const envMap = this.paths.getEnv();
 
     const magpieRefs: MagpieReference[] = []; // 收集 Magpie 引用
     const parseErrors: Array<{ filePath: string; message: string }> = []; // 收集语法错误
+    const notes: string[] = [];
     let providersStatus: DimensionStatus = "unmanaged"; // providers 状态
     let mcpStatus: DimensionStatus = "unmanaged"; // mcp 状态
 
@@ -169,7 +171,16 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       }
 
       if (baseUrl === `http://127.0.0.1:${activePort}` && authToken.length > 0) {
-        providersStatus = "taken_over"; // 有效指向当前活跃端口
+        const tokenCheck = verifyGatewayBearerToken(authToken, expectedGatewayToken, envMap);
+        if (tokenCheck.status === "matched") {
+          providersStatus = "taken_over";
+        } else if (tokenCheck.status === "env_unset") {
+          providersStatus = "taken_over";
+          if (tokenCheck.reason) notes.push(`providers: ${tokenCheck.reason}`);
+        } else {
+          providersStatus = "drifted";
+          if (tokenCheck.reason) notes.push(`providers: ${tokenCheck.reason}`);
+        }
       } else if (isPccLocalUrl(baseUrl, activePort) || (typeof baseUrl === "string" && /^http:\/\/127\.0\.0\.1:\d+/.test(baseUrl) && !isMagpieUrl(baseUrl))) {
         providersStatus = "drifted"; // 指向旧端口或缺少鉴权令牌
       } else if (isMagpieUrl(baseUrl)) {
@@ -213,13 +224,16 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
         }
         if (name === "pcc") {
           hasPcc = true;
-          if (
-            rec.type === "http" &&
-            url === `http://127.0.0.1:${activePort}/mcp/claude` &&
-            auth.startsWith("Bearer ") &&
-            auth.length > "Bearer ".length
-          ) {
-            pccValid = true;
+          if (rec.type === "http" && url === `http://127.0.0.1:${activePort}/mcp/claude` && auth.startsWith("Bearer ")) {
+            const tokenCheck = verifyGatewayBearerToken(auth, expectedGatewayToken, envMap);
+            if (tokenCheck.status === "matched") {
+              pccValid = true;
+            } else if (tokenCheck.status === "env_unset") {
+              pccValid = true;
+              if (tokenCheck.reason) notes.push(`mcp: ${tokenCheck.reason}`);
+            } else if (tokenCheck.reason) {
+              notes.push(`mcp: ${tokenCheck.reason}`);
+            }
           }
         }
       }
@@ -266,7 +280,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       gatewayTokenEpoch,
       magpieRefs,
       parseErrors,
-      notes: [],
+      notes,
     };
   }
 
@@ -364,8 +378,8 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       if (!env || env.ANTHROPIC_BASE_URL !== expectedBase || typeof env.ANTHROPIC_AUTH_TOKEN !== "string" || env.ANTHROPIC_AUTH_TOKEN.length === 0) {
         return { ok: false, reason: `读回校验失败：Claude settings.json 未生效指向 ${expectedBase}` };
       }
-      const resolved = resolveTokenFromConfigValue(env.ANTHROPIC_AUTH_TOKEN, envMap); // 按 Claude ${VAR} 或静态规则解析生效令牌（修复 S04）
-      if (gatewayToken && resolved?.token !== gatewayToken) { // 禁止过期或不匹配的 env 引用通过读回
+      const tokenCheck = verifyGatewayBearerToken(env.ANTHROPIC_AUTH_TOKEN, gatewayToken, envMap); // 常量时间校验 Claude ${VAR} 或内联令牌
+      if (gatewayToken && !tokenCheck.ok) { // 禁止过期或不匹配的 env 引用通过读回
         return { ok: false, reason: "读回校验失败：Claude settings.json ANTHROPIC_AUTH_TOKEN 解析结果与当前网关 Token 不匹配" };
       }
     }
@@ -381,8 +395,8 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       if (!pcc || pcc.type !== "http" || pcc.url !== expectedUrl || !auth.startsWith("Bearer ")) {
         return { ok: false, reason: `读回校验失败：Claude .claude.json mcpServers.pcc 未生效指向 ${expectedUrl}` };
       }
-      const resolved = resolveTokenFromConfigValue(auth, envMap); // 按 Claude Bearer ${VAR} 或静态规则解析生效令牌（修复 S04）
-      if (gatewayToken && resolved?.token !== gatewayToken) { // 禁止过期或不匹配的 MCP Token 通过读回
+      const tokenCheck = verifyGatewayBearerToken(auth, gatewayToken, envMap); // 常量时间校验 Claude Bearer ${VAR} 或内联令牌
+      if (gatewayToken && !tokenCheck.ok) { // 禁止过期或不匹配的 MCP Token 通过读回
         return { ok: false, reason: "读回校验失败：Claude .claude.json Authorization 解析结果与当前网关 Token 不匹配" };
       }
       if (servers) {

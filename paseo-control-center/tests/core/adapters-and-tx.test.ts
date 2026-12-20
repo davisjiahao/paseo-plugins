@@ -1246,3 +1246,316 @@ test("CR P1-5 · restore 持物理锁期间并发提交旧锚点 Hooks 更新必
     await sandbox.cleanup();
   }
 });
+
+// ============================================================================
+// Phase 3 · 适配器增强回归：Paseo 动态目录/漂移、AGY inline-only/远端同名保护、三口径一致与 5 CLI Token 漂移零回显
+// ============================================================================
+test("P3-ADAPTER-01 · Paseo 动态读取启用目录（无 group/normal 硬编码）、端口/纪元漂移检测与 resolveEffectiveProbes", async () => {
+  const sandbox = await createTestSandbox({ runId: "p3-paseo-dynamic" });
+  const upstream = await startLocalUpstreamStub();
+  try {
+    const runtime = sandbox.createServer({ initialPort: 0 });
+    await runtime.readyPromise;
+    const activePort = runtime.httpServer.getActivePort()!;
+    const gwToken = runtime.ctx.secrets.getGatewayToken().token;
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = gwToken;
+
+    // 仅注册自定义路由组 group/custom-fast（不创建 group/normal）
+    const acct = await sandbox.host.invokeRpc<unknown, { ok: true; account: { accountId: string } }>(
+      "pcc.providers.upsert_account",
+      {
+        label: "Custom Upstream",
+        protocol: "openai_chat",
+        baseUrl: `http://127.0.0.1:${upstream.port}/v1`,
+        apiKey: "sk-p3-paseo-custom-key",
+        models: ["custom-fast-model"],
+      },
+    );
+    await sandbox.host.invokeRpc("pcc.providers.upsert_group", {
+      name: "Custom Fast",
+      modelAlias: "group/custom-fast",
+      disabled: false,
+      members: [{ accountId: acct.account.accountId, upstreamModel: "custom-fast-model" }],
+    });
+
+    // Paseo 从 Missing 新建接管：必须动态采用 pcc/group/custom-fast，而非硬编码 pcc/group/normal
+    const preview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "paseo",
+      dimensions: ["providers"],
+    });
+    assert.equal(preview.allowed, true);
+    if (!preview.allowed) throw new Error("unexpected");
+    const takeover = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-p3-paseo-dyn",
+      targetId: "paseo",
+      dimensions: ["providers"],
+      expectedFiles: preview.expectedFiles,
+    });
+    assert.equal(takeover.status, "committed");
+
+    const paseoDoc = JSON.parse(await fs.readFile(sandbox.paths.paseoConfigPath(), "utf8")) as {
+      agents: { metadataGeneration: { providers: Array<{ provider: string; model: string }>; pccGateway: { baseUrl: string; port: number; tokenEpoch: number } } };
+    };
+    assert.equal(paseoDoc.agents.metadataGeneration.providers[0]?.model, "pcc/group/custom-fast", "应动态选取启用路由组而非硬编码 pcc/group/normal");
+    assert.equal(paseoDoc.agents.metadataGeneration.pccGateway.port, activePort);
+
+    const paseoAdapter = runtime.ctx.adapters.get("paseo")!;
+    // 1) 正常态 inspect 为 TakenOver 且 resolveEffectiveProbes 返回有效 token
+    const okInspect = await paseoAdapter.inspect(activePort, runtime.ctx.secrets.getGatewayToken().epoch, gwToken);
+    assert.equal(okInspect.status, "TakenOver");
+    const okProbes = await paseoAdapter.resolveEffectiveProbes!(activePort);
+    assert.equal(okProbes.length, 1);
+    assert.equal(okProbes[0]?.endpointPath, "/v1/models");
+    assert.equal(okProbes[0]?.token, gwToken);
+    assert.equal(okProbes[0]?.reason, undefined);
+
+    // 2) 端口漂移检测（activePort + 1）
+    const portDriftInspect = await paseoAdapter.inspect(activePort + 1, runtime.ctx.secrets.getGatewayToken().epoch, gwToken);
+    assert.equal(portDriftInspect.status, "Drifted", "端口变化必须检出 Paseo Drifted");
+    const driftProbes = await paseoAdapter.resolveEffectiveProbes!(activePort + 1);
+    assert.equal(driftProbes[0]?.token, "", "端口漂移时探针不得返回可用 token");
+    assert.ok(driftProbes[0]?.reason, "端口漂移时必须说明阻断原因");
+
+    // 3) Token 纪元漂移检测（epoch + 1）
+    const epochDriftInspect = await paseoAdapter.inspect(activePort, runtime.ctx.secrets.getGatewayToken().epoch + 1, gwToken);
+    assert.equal(epochDriftInspect.status, "Drifted", "Token 纪元变更必须检出 Paseo Drifted");
+  } finally {
+    await upstream.close();
+    await sandbox.cleanup();
+  }
+});
+
+test("P3-ADAPTER-02 · AGY inline-only warning + Token 漂移检出零回显，且 agy/opencode/pi 仅删本地 Magpie 绝不误删远端同名服务", async () => {
+  const sandbox = await createTestSandbox({ runId: "p3-agy-remote-magpie" });
+  try {
+    const runtime = sandbox.createServer({ initialPort: 0 });
+    await runtime.readyPromise;
+    const activePort = runtime.httpServer.getActivePort()!;
+    const initialToken = runtime.ctx.secrets.getGatewayToken().token;
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = initialToken;
+
+    const remoteMagpieUrl = "https://remote-magpie.example.com/mcp";
+    await seedJson(sandbox.paths.agyMcpConfigPath(), {
+      mcpServers: {
+        magpie: { url: remoteMagpieUrl }, // 远端同名非 Magpie 服务：必须保留
+        local3425: { url: "http://127.0.0.1:3425/mcp/agy" }, // 本地 3425：必须清理
+      },
+    });
+    await seedJson(sandbox.paths.opencodeConfigPath(), {
+      mcp: {
+        magpie: { type: "remote", url: remoteMagpieUrl, enabled: true }, // 远端同名非 Magpie 服务：必须保留
+        legacy3425: { type: "remote", url: "http://127.0.0.1:3425/mcp/opencode", enabled: true },
+      },
+    });
+    await seedJson(sandbox.paths.piMcpPath(), {
+      mcpServers: {
+        magpie: { url: remoteMagpieUrl }, // 远端同名非 Magpie 服务：必须保留
+        legacy3425: { url: "http://127.0.0.1:3425/mcp/pi" },
+      },
+    });
+
+    // 1) AGY preview 在 useEnvRef=true 时返回 inline-only warning，且接管后保留远端 magpie、清理本地 3425
+    const agyPrev = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "agy",
+      dimensions: ["mcp"],
+    });
+    assert.equal(agyPrev.allowed, true);
+    if (!agyPrev.allowed) throw new Error("unexpected");
+    assert.ok(agyPrev.warnings?.some((w) => w.includes("inline-only")), "AGY preview 必须返回 inline-only warning");
+    const agyTx = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-p3-agy-remote",
+      targetId: "agy",
+      dimensions: ["mcp"],
+      expectedFiles: agyPrev.expectedFiles,
+    });
+    assert.equal(agyTx.status, "committed");
+    const agyJson = JSON.parse(await fs.readFile(sandbox.paths.agyMcpConfigPath(), "utf8")) as { mcpServers: Record<string, { url?: string }> };
+    assert.equal(agyJson.mcpServers.magpie?.url, remoteMagpieUrl, "AGY 绝不得误删远端同名 magpie 服务");
+    assert.equal(agyJson.mcpServers.local3425, undefined, "AGY 必须清理本地 3425 项");
+
+    // 2) OpenCode & Pi 接管 MCP 同样保留远端同名 magpie，仅清理本地 3425
+    for (const targetId of ["opencode", "pi"] as const) {
+      const prev = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+        targetId,
+        dimensions: ["mcp"],
+      });
+      assert.equal(prev.allowed, true);
+      if (!prev.allowed) throw new Error("unexpected");
+      const tx = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId: `op-p3-${targetId}-remote`,
+        targetId,
+        dimensions: ["mcp"],
+        expectedFiles: prev.expectedFiles,
+      });
+      assert.equal(tx.status, "committed");
+    }
+    const ocJson = JSON.parse(await fs.readFile(sandbox.paths.opencodeConfigPath(), "utf8")) as { mcp: Record<string, { url?: string }> };
+    assert.equal(ocJson.mcp.magpie?.url, remoteMagpieUrl, "OpenCode 绝不得误删远端同名 magpie 服务");
+    assert.equal(ocJson.mcp.legacy3425, undefined, "OpenCode 必须清理本地 3425 项");
+    const piJson = JSON.parse(await fs.readFile(sandbox.paths.piMcpPath(), "utf8")) as { mcpServers: Record<string, { url?: string }> };
+    assert.equal(piJson.mcpServers.magpie?.url, remoteMagpieUrl, "Pi 绝不得误删远端同名 magpie 服务");
+    assert.equal(piJson.mcpServers.legacy3425, undefined, "Pi 必须清理本地 3425 项");
+
+    // 3) 轮换网关 Token 后，AGY 静态内联 Token 必须被 inspect 检出 Drifted，且零明文回显
+    await sandbox.host.invokeRpc("pcc.runtime.rotate_token", {});
+    const rotatedToken = runtime.ctx.secrets.getGatewayToken().token;
+    assert.notEqual(rotatedToken, initialToken);
+    const agyScan = await sandbox.host.invokeRpc<unknown, { ok: true; targets: Array<{ targetId: string; status: string; notes: string[] }> }>(
+      "pcc.cli.scan",
+      { targetId: "agy" },
+    );
+    assert.equal(agyScan.targets[0]?.status, "Drifted", "轮换 Token 后 AGY 必须检出 Drifted");
+    const scanDump = JSON.stringify(agyScan);
+    assert.equal(scanDump.includes(initialToken), false, "scan 严禁回显旧明文 Token");
+    assert.equal(scanDump.includes(rotatedToken), false, "scan 严禁回显新明文 Token");
+    assert.ok(activePort > 0);
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test("P3-ADAPTER-03 · OpenCode/Pi 自定义默认模型三口径一致，且 5 个外部 CLI 在 Token 不匹配时均检出漂移且零明文回显", async () => {
+  const sandbox = await createTestSandbox({ runId: "p3-tri-parity-and-token-drift" });
+  const upstream = await startLocalUpstreamStub();
+  try {
+    const runtime = sandbox.createServer({ initialPort: 0 });
+    await runtime.readyPromise;
+    const activePort = runtime.httpServer.getActivePort()!;
+    await seedProvidersCatalog(sandbox, upstream.port, "full");
+    const gwToken = runtime.ctx.secrets.getGatewayToken().token;
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = gwToken;
+
+    // 1) 为 OpenCode 与 Pi 准备自定义非 magpie 默认模型配置并完成双维接管
+    await seedJson(sandbox.paths.opencodeConfigPath(), {
+      model: "custom/my-special-model",
+      provider: {
+        custom: { options: { baseURL: "https://custom.example.com/v1", apiKey: "custom-k" } },
+      },
+    });
+    await seedJson(sandbox.paths.piModelsPath(), {
+      providers: {
+        custom: { baseUrl: "https://custom.example.com/v1", api: "openai-completions", models: [{ id: "my-pi-model", name: "My Pi" }] },
+      },
+    });
+    await seedJson(sandbox.paths.piSettingsPath(), {
+      defaultProvider: "custom",
+      defaultModel: "custom/my-pi-model",
+    });
+
+    const targetsToTakeover: Array<{ id: ManagedTargetId; dims: TakeoverDimension[] }> = [
+      { id: "agy", dims: ["mcp"] },
+      { id: "codex", dims: ["providers", "mcp"] },
+      { id: "claude", dims: ["providers", "mcp"] },
+      { id: "pi", dims: ["providers", "mcp"] },
+      { id: "opencode", dims: ["providers", "mcp"] },
+    ];
+    for (const item of targetsToTakeover) {
+      const prev = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+        targetId: item.id,
+        dimensions: item.dims,
+      });
+      assert.equal(prev.allowed, true, `${item.id} preview 应允许`);
+      if (!prev.allowed) throw new Error("unexpected");
+      const tx = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+        opId: `op-p3-takeover-${item.id}`,
+        targetId: item.id,
+        dimensions: item.dims,
+        expectedFiles: prev.expectedFiles,
+      });
+      assert.equal(tx.status, "committed", `${item.id} takeover 应成功`);
+    }
+
+    // 2) 验证 OpenCode & Pi 自定义默认模型下 inspect / verifyEffectiveConfig / resolveEffectiveProbes 三口径一致通过
+    const epoch = runtime.ctx.secrets.getGatewayToken().epoch;
+    for (const id of ["opencode", "pi"] as const) {
+      const adapter = runtime.ctx.adapters.get(id)!;
+      const insp = await adapter.inspect(activePort, epoch, gwToken);
+      assert.equal(insp.status, "TakenOver", `${id} 自定义默认模型 inspect 必须为 TakenOver`);
+      const verified = await adapter.verifyEffectiveConfig(["providers", "mcp"], activePort, gwToken);
+      assert.equal(verified.ok, true, `${id} 自定义默认模型 verifyEffectiveConfig 必须通过`);
+      const probes = await adapter.resolveEffectiveProbes!(activePort);
+      assert.equal(probes.length, 2);
+      for (const probe of probes) {
+        assert.equal(probe.token, gwToken, `${id}.${probe.dimension} resolveEffectiveProbes 必须解析出有效 Token`);
+        assert.equal(probe.reason, undefined, `${id}.${probe.dimension} resolveEffectiveProbes 不应有阻断原因`);
+      }
+    }
+
+    // 3) 注入错误 env Token + 轮换网关 Token，验证全部 5 个外部 CLI 均检出 Drifted 且零明文回显
+    const wrongEnvToken = "pcc_stale_wrong_env_token_secret_999888";
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = wrongEnvToken;
+    await sandbox.host.invokeRpc("pcc.runtime.rotate_token", {});
+    const newGwToken = runtime.ctx.secrets.getGatewayToken().token;
+
+    const scanAfterDrift = await sandbox.host.invokeRpc<
+      unknown,
+      { ok: true; targets: Array<{ targetId: ManagedTargetId; status: string; notes: string[] }> }
+    >("pcc.cli.scan", {});
+    for (const cliId of ["agy", "codex", "claude", "pi", "opencode"] as const) {
+      const t = scanAfterDrift.targets.find((item) => item.targetId === cliId);
+      assert.equal(t?.status, "Drifted", `${cliId} 在 Token 不匹配时必须检出 Drifted`);
+    }
+    const serializedScan = JSON.stringify(scanAfterDrift);
+    for (const secretVal of [gwToken, wrongEnvToken, newGwToken]) {
+      assert.equal(serializedScan.includes(secretVal), false, "scan 结果严禁回显任何明文网关或错误 env Token");
+    }
+  } finally {
+    await upstream.close();
+    await sandbox.cleanup();
+  }
+});
+
+test("P3-CR-P1-3 · 空目录接管 OpenCode（无顶层 model）下 inspect / 无 ctx verifyEffectiveConfig / resolveEffectiveProbes 三口径一致通过", async () => {
+  const sandbox = await createTestSandbox({ runId: "p3-opencode-empty-catalog-parity" });
+  try {
+    const runtime = sandbox.createServer({ initialPort: 0 });
+    await runtime.readyPromise;
+    const activePort = runtime.httpServer.getActivePort()!;
+    const gwToken = runtime.ctx.secrets.getGatewayToken().token;
+    const epoch = runtime.ctx.secrets.getGatewayToken().epoch;
+    sandbox.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR] = gwToken;
+
+    // 刻意不注册任何 Provider/Group（空目录），对缺失顶层 model 的 OpenCode 执行双维接管
+    await seedJson(sandbox.paths.opencodeConfigPath(), {});
+
+    const preview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "opencode",
+      dimensions: ["providers", "mcp"],
+    });
+    assert.equal(preview.allowed, true);
+    if (!preview.allowed) throw new Error("unexpected");
+
+    const takeover = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-p3-opencode-empty-catalog",
+      targetId: "opencode",
+      dimensions: ["providers", "mcp"],
+      expectedFiles: preview.expectedFiles,
+      planFingerprint: preview.planFingerprint,
+    });
+    assert.equal(takeover.status, "committed");
+
+    const written = JSON.parse(await fs.readFile(sandbox.paths.opencodeConfigPath(), "utf8")) as Record<string, unknown>;
+    assert.equal(written.model, undefined, "空目录接管 OpenCode 必须合法省略顶层 model（不伪造默认模型）");
+
+    const adapter = runtime.ctx.adapters.get("opencode")!;
+    // 1) inspect 通过
+    const inspected = await adapter.inspect(activePort, epoch, gwToken);
+    assert.equal(inspected.status, "TakenOver");
+    assert.equal(inspected.dimensionStatuses.providers, "taken_over");
+    assert.equal(inspected.dimensionStatuses.mcp, "taken_over");
+
+    // 2) 无 ctx 调用 verifyEffectiveConfig（与 retirement.ts:445 一致）必须通过
+    const verifiedNoCtx = await adapter.verifyEffectiveConfig(["providers", "mcp"], activePort, gwToken);
+    assert.equal(verifiedNoCtx.ok, true, `无 ctx 读回校验空目录接管 OpenCode 必须通过，实得=${JSON.stringify(verifiedNoCtx)}`);
+
+    // 3) resolveEffectiveProbes 通过且返回有效 Token
+    const probes = await adapter.resolveEffectiveProbes!(activePort);
+    assert.equal(probes.length, 2);
+    for (const probe of probes) {
+      assert.equal(probe.token, gwToken, `opencode.${probe.dimension} 探针必须返回有效 Token`);
+      assert.equal(probe.reason, undefined, `opencode.${probe.dimension} 探针不应出现阻断原因`);
+    }
+  } finally {
+    await sandbox.cleanup();
+  }
+});

@@ -13,6 +13,7 @@ import {
   runtimeRestartRpc,
   runtimeRotateTokenRpc,
   runtimeStatusRpc,
+  txGetRpc,
 } from "../../shared/rpc"; // 引入核心管理面 RPC 与事件流契约
 import type {
   ClientTabDefinition,
@@ -38,6 +39,15 @@ import {
   createInitialTakeoverModalState,
   takeoverModalReducer,
 } from "./takeover-preview-state"; // 引入接管预览纯状态机与防并发守卫
+import {
+  classifyTxReconcileOutcome,
+  createInitialTxReconcileState,
+  extractUnknownTxId,
+  formatRestoreBlockedNotice,
+  isRestoreBlockedByTxReconcile,
+  isSubmitBlockedByTxReconcile,
+  txReconcileReducer,
+} from "./takeover-tx-reconcile"; // 引入 P3-B2 超时/未知态 pcc.tx.get 对账状态机与分类器
 import { TakeoverModal } from "./TakeoverModal"; // 引入升级版接管预览与确认弹窗
 import { derivePccTheme, withAlpha } from "./theme-derive"; // 引入亮/暗动态派生色引擎
 import { getWebDomGlobals, isCompactViewport, normalizeTabId, resolveControlCenterTab } from "./tokens"; // 引入视口断点、深链归一化与 Web 查询参数兜底解析工具
@@ -97,6 +107,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   const confirmTakeover = useRpc(cliTakeoverRpc); // 执行确认接管 RPC
   const restoreTarget = useRpc(cliRestoreRpc); // 执行一键还原 RPC
   const fetchSnapshots = useRpc(cliSnapshotsRpc); // 拉取历史快照列表 RPC
+  const getTxStatus = useRpc(txGetRpc); // P3-B2：查询事务终态 pcc.tx.get 对账 RPC
 
   const [activeTab, setActiveTab] = useState<TabId>(() => resolveControlCenterTab(params?.tab, layout)); // 初始化优先读取 params.tab，Web 环境回退 ?tab= 深链
   const activeTabRef = useRef<TabId>(activeTab); // 实时持有当前激活 Tab 供异步/事件回调读取
@@ -143,11 +154,17 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     };
   }, []);
 
-  // 使用纯状态机管理接管预览弹窗，确保单调 previewOpId 与 PREVIEW_STALE 重预览锁定闭环
+  // 使用纯状态机管理接管预览弹窗，确保单调 previewOpId、PREVIEW_STALE 重预览锁定与单调 reconcileOpId 对账闭环
   const [modalState, setModalState] = useState(() => createInitialTakeoverModalState());
   const modalStateRef = useRef(modalState);
   modalStateRef.current = modalState;
   const [modalTarget, setModalTarget] = useState<TargetInspection | null>(null); // 当前弹窗目标对象元数据
+
+  // 使用同一单调 reconcileOpId 状态机管理还原超时/未知态对账
+  const [restoreTxReconcile, setRestoreTxReconcile] = useState(() => createInitialTxReconcileState("restore"));
+  const restoreTxReconcileRef = useRef(restoreTxReconcile);
+  restoreTxReconcileRef.current = restoreTxReconcile;
+  const restoreTxTargetNameRef = useRef<string>("目标配置");
 
   // 使用 refs 持有最新 RPC 句柄与吐司引用，使壳层刷新控制器跨渲染保持稳定身份
   const rpcRefs = useRef({
@@ -191,6 +208,33 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   const refreshAll = useCallback(async () => { // 顶栏唯一刷新按钮入口：刷新壳层并分发当前激活 Tab 加载器
     await refreshController.refresh(activeTabRef.current);
   }, [refreshController]);
+
+  const clearRestoreReconcileForTarget = useCallback((targetId: string) => { // 目标重新接管成功后清除该目标残留的旧还原对账状态
+    const before = restoreTxReconcileRef.current;
+    const cleared = txReconcileReducer(before, { type: "CLEAR_TARGET", targetId });
+    if (cleared !== before) {
+      restoreTxReconcileRef.current = cleared;
+      setRestoreTxReconcile(cleared);
+      setRestoreBanner(null);
+    }
+  }, []);
+
+  const handleDismissRestoreBanner = useCallback(() => { // 用户手动关闭还原提示横幅时清除对应还原对账状态
+    const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
+    restoreTxReconcileRef.current = reset;
+    setRestoreTxReconcile(reset);
+    setRestoreBanner(null);
+  }, []);
+
+  const handleManualRefresh = useCallback(async () => { // 用户主动点击刷新时清理非进行中的旧还原对账提示并刷新全量视图
+    if (!restoreTxReconcileRef.current.reconciling) {
+      const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
+      restoreTxReconcileRef.current = reset;
+      setRestoreTxReconcile(reset);
+      setRestoreBanner(null);
+    }
+    await refreshAll();
+  }, [refreshAll]);
 
   useEffect(() => { // 挂载时触发首屏壳层只读扫描，卸载时作废未完成请求
     void refreshController.refresh(activeTabRef.current, { includeTab: false });
@@ -290,9 +334,106 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     void executePreviewRequest(modalTarget.targetId, dims);
   }, [executePreviewRequest, modalTarget]);
 
-  const handleConfirmTakeover = useCallback(async () => { // 显式确认执行接管事务（按新旧服务端自适应透传 planFingerprint）
+  const reconcileTakeoverTx = useCallback( // P3-B2：通过 pcc.tx.get 核对接管超时/未知事务终态（单调 reconcileOpId 防晚回包覆盖）
+    async (txId: string, triggerReason?: string | null) => {
+      const nextState = takeoverModalReducer(modalStateRef.current, {
+        type: "BEGIN_TX_RECONCILE",
+        txId,
+        triggerReason,
+      });
+      modalStateRef.current = nextState;
+      setModalState(nextState);
+      const reconcileOpId = nextState.txReconcile.reconcileOpId;
+
+      let outcome;
+      try {
+        const res = await getTxStatus({ opId: txId });
+        outcome = classifyTxReconcileOutcome(res, { kind: "takeover", txId });
+      } catch (err) {
+        outcome = classifyTxReconcileOutcome(err, { kind: "takeover", txId });
+      }
+
+      if (!mountedRef.current) return;
+      const beforeApply = modalStateRef.current;
+      const applied = takeoverModalReducer(beforeApply, {
+        type: "TX_RECONCILE_RESOLVED",
+        reconcileOpId,
+        outcome,
+      });
+      if (applied === beforeApply) return; // 晚回包已被单调 reconcileOpId 丢弃，严禁触发副作用
+      modalStateRef.current = applied;
+      setModalState(applied);
+
+      if (outcome.category === "committed") {
+        if (beforeApply.targetId) {
+          clearRestoreReconcileForTarget(beforeApply.targetId); // 对账确认新接管生效后清除同目标旧还原对账状态
+        }
+        toast.show(`对账确认：${outcome.title}`, { variant: "success" });
+        void refreshAll();
+      } else if (outcome.shouldRefreshTargets) {
+        void refreshAll();
+      } else if (outcome.category === "unsupported" || outcome.category === "not_found") {
+        toast.show(outcome.title, { variant: "info" });
+      }
+    },
+    [clearRestoreReconcileForTarget, getTxStatus, refreshAll, toast],
+  );
+
+  const reconcileRestoreTx = useCallback( // P3-B2：通过 pcc.tx.get 核对还原超时/未知事务终态（单调 reconcileOpId 防晚回包覆盖）
+    async (txId: string, targetId: string | null, targetDisplayName: string, triggerReason?: string | null) => {
+      restoreTxTargetNameRef.current = targetDisplayName;
+      const nextState = txReconcileReducer(restoreTxReconcileRef.current, {
+        type: "BEGIN_RECONCILE",
+        txId,
+        kind: "restore",
+        targetId,
+        triggerReason,
+      });
+      restoreTxReconcileRef.current = nextState;
+      setRestoreTxReconcile(nextState);
+      const reconcileOpId = nextState.reconcileOpId;
+
+      setRestoreBanner(`${targetDisplayName} 还原请求状态未明，正在通过 pcc.tx.get 查询交易终态...`);
+
+      let outcome;
+      try {
+        const res = await getTxStatus({ opId: txId });
+        outcome = classifyTxReconcileOutcome(res, { kind: "restore", txId });
+      } catch (err) {
+        outcome = classifyTxReconcileOutcome(err, { kind: "restore", txId });
+      }
+
+      if (!mountedRef.current) return;
+      const beforeApply = restoreTxReconcileRef.current;
+      const applied = txReconcileReducer(beforeApply, {
+        type: "RECONCILE_RESOLVED",
+        reconcileOpId,
+        outcome,
+      });
+      if (applied === beforeApply) return; // 晚回包已被单调 reconcileOpId 丢弃
+      restoreTxReconcileRef.current = applied;
+      setRestoreTxReconcile(applied);
+
+      const bannerMsg = `${targetDisplayName}（${outcome.badgeLabel}${outcome.shortTxId ? ` · ${outcome.shortTxId}` : ""}）：${outcome.message} ${outcome.suggestion}`;
+      setRestoreBanner(bannerMsg);
+
+      if (outcome.category === "committed") {
+        toast.show(`${targetDisplayName} 对账确认：还原事务已落盘生效`, { variant: "success" });
+        void refreshAll();
+      } else if (outcome.shouldRefreshTargets) {
+        toast.error(outcome.title);
+        void refreshAll();
+      } else {
+        toast.show(outcome.title, { variant: "info" });
+      }
+    },
+    [getTxStatus, refreshAll, toast],
+  );
+
+  const handleConfirmTakeover = useCallback(async () => { // 显式确认执行接管事务（按新旧服务端自适应透传 planFingerprint，超时/未知态自动 pcc.tx.get 对账）
     const current = modalStateRef.current;
     if (!modalTarget) return;
+    if (isSubmitBlockedByTxReconcile(current.txReconcile)) return; // 未知/进行中待对账态阻止盲目重复提交
     const opId = createClientOpId(`takeover-${modalTarget.targetId}`);
     const payload = buildTakeoverSubmitPayload(current, opId);
     if (!payload) return;
@@ -304,6 +445,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     try {
       const result = await confirmTakeover(payload);
       if (result.status === "committed") {
+        clearRestoreReconcileForTarget(modalTarget.targetId); // 目标重新接管成功后清除旧还原对账态
         toast.show(`已接管 ${modalTarget.displayName}（快照 ${result.snapshotId}）`, { variant: "success" });
         const closed = takeoverModalReducer(modalStateRef.current, { type: "CLOSE" });
         modalStateRef.current = closed;
@@ -325,15 +467,39 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         });
         modalStateRef.current = failed;
         setModalState(failed);
-      } else {
+      } else if (result.status === "rollback_failed") {
         const failed = takeoverModalReducer(modalStateRef.current, {
           type: "SUBMIT_FAILED",
-          message: `需核对或人工恢复（快照路径：${result.snapshotPath}）：${result.error}`,
+          message: `需人工恢复（快照路径：${result.snapshotPath}）：${result.error}`,
         });
         modalStateRef.current = failed;
         setModalState(failed);
+      } else {
+        // unknown_journal_persist_failed 等未知/非终态结果：保留 txId 并自动触发一次 pcc.tx.get 对账
+        const unknownTxId = extractUnknownTxId(result, opId);
+        if (unknownTxId) {
+          await reconcileTakeoverTx(
+            unknownTxId,
+            `终态日志写盘未确认（快照路径：${result.snapshotPath}）：${result.error}`,
+          );
+        } else {
+          const failed = takeoverModalReducer(modalStateRef.current, {
+            type: "SUBMIT_FAILED",
+            message: `需核对或人工恢复（快照路径：${result.snapshotPath}）：${result.error}`,
+          });
+          modalStateRef.current = failed;
+          setModalState(failed);
+        }
       }
     } catch (err) {
+      const unknownTxId = extractUnknownTxId(err, opId);
+      if (unknownTxId) {
+        await reconcileTakeoverTx(
+          unknownTxId,
+          err instanceof Error ? `接管请求返回超时或未知态：${err.message}` : "接管请求超时或连接中断，正在自动查询交易终态",
+        );
+        return;
+      }
       const failed = takeoverModalReducer(modalStateRef.current, {
         type: "SUBMIT_FAILED",
         message: err instanceof Error ? err.message : "执行接管事务失败",
@@ -341,37 +507,84 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       modalStateRef.current = failed;
       setModalState(failed);
     }
-  }, [confirmTakeover, modalTarget, refreshAll, toast]);
+  }, [clearRestoreReconcileForTarget, confirmTakeover, modalTarget, reconcileTakeoverTx, refreshAll, toast]);
 
-  const handleRestoreBySnapshot = useCallback( // 执行双前像一键还原（供 TakeoverTab 与诊断抽屉共用）
+  const handleRestoreBySnapshot = useCallback( // 执行双前像一键还原（超时/未知态自动保留 txId 并触发 pcc.tx.get 对账）
     async (targetDisplayName: string, snapshot: SnapshotSummary) => {
+      if (isRestoreBlockedByTxReconcile(restoreTxReconcileRef.current, snapshot.targetId)) {
+        toast.show(formatRestoreBlockedNotice(targetDisplayName, restoreTxReconcileRef.current), {
+          variant: "info",
+        });
+        return;
+      }
+
       setDiagBusyAction(snapshot.snapshotId);
+      const opId = createClientOpId(`restore-${snapshot.targetId}`);
       try {
-        const opId = createClientOpId(`restore-${snapshot.targetId}`);
         const result = await restoreTarget({ opId, snapshotId: snapshot.snapshotId });
         if (result.status === "restored") {
+          const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
+          restoreTxReconcileRef.current = reset;
+          setRestoreTxReconcile(reset);
           const msg = `${targetDisplayName} 已按源快照 ${result.sourceSnapshotId} 还原（前像 ${result.preRestoreImageId}）`;
           setRestoreBanner(msg);
           toast.show(msg, { variant: "success" });
           await refreshAll();
         } else if (result.status === "idempotent") {
+          const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
+          restoreTxReconcileRef.current = reset;
+          setRestoreTxReconcile(reset);
           const msg = `${targetDisplayName} 当前配置已与源快照 ${result.sourceSnapshotId} 完全一致（幂等跳过）`;
           setRestoreBanner(msg);
           toast.show(msg, { variant: "info" });
         } else if (result.status === "rejected") {
+          const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
+          restoreTxReconcileRef.current = reset;
+          setRestoreTxReconcile(reset);
           const msg = `还原被拒绝 [${result.code}]：${result.message}`;
           setRestoreBanner(msg);
           toast.error(msg);
         } else if (result.status === "rolled_back_to_pre_restore") {
+          const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
+          restoreTxReconcileRef.current = reset;
+          setRestoreTxReconcile(reset);
           const msg = `还原失败并已自动回滚至还原前像 ${result.preRestoreImageId}：${result.error}`;
           setRestoreBanner(msg);
           toast.error(msg);
-        } else {
+        } else if (result.status === "rollback_failed") {
+          const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
+          restoreTxReconcileRef.current = reset;
+          setRestoreTxReconcile(reset);
           const msg = `需人工恢复：源快照 ${result.sourceSnapshotPath} ｜ 还原前像 ${result.preRestoreImagePath}（${result.error}）`;
           setRestoreBanner(msg);
           toast.error(msg);
+        } else {
+          // unknown_journal_persist_failed 等未知/非终态结果：自动触发一次 pcc.tx.get 对账
+          const unknownTxId = extractUnknownTxId(result, opId);
+          if (unknownTxId) {
+            await reconcileRestoreTx(
+              unknownTxId,
+              snapshot.targetId,
+              targetDisplayName,
+              `还原终态日志写盘未确认（源快照：${result.sourceSnapshotPath}）：${result.error}`,
+            );
+          } else {
+            const msg = `需人工恢复：源快照 ${result.sourceSnapshotPath} ｜ 还原前像 ${result.preRestoreImagePath}（${result.error}）`;
+            setRestoreBanner(msg);
+            toast.error(msg);
+          }
         }
       } catch (err) {
+        const unknownTxId = extractUnknownTxId(err, opId);
+        if (unknownTxId) {
+          await reconcileRestoreTx(
+            unknownTxId,
+            snapshot.targetId,
+            targetDisplayName,
+            err instanceof Error ? `还原请求返回超时或未知态：${err.message}` : "还原请求超时或连接中断",
+          );
+          return;
+        }
         const msg = err instanceof Error ? err.message : "执行还原失败";
         setRestoreBanner(msg);
         toast.error(msg);
@@ -379,7 +592,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         setDiagBusyAction(null);
       }
     },
-    [refreshAll, restoreTarget, toast],
+    [reconcileRestoreTx, refreshAll, restoreTarget, toast],
   );
 
   const handleRetryStart = useCallback(async () => { // 重试绑定或重启本地网关
@@ -575,7 +788,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
               label={!isCompact ? (refreshing ? "刷新中..." : "刷新") : undefined}
               accessibilityLabel="刷新"
               onPress={() => {
-                void refreshAll(); // 顶栏唯一统一刷新入口
+                void handleManualRefresh(); // 顶栏唯一统一刷新入口（同步清理旧还原对账提示）
               }}
             />
 
@@ -705,12 +918,21 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
             layout={layout}
             runtimeStatus={runtimeStatus}
             onRefreshRuntime={() => {
-              void refreshAll();
+              void handleManualRefresh();
             }}
             registerRefresh={registerActiveTabRefresh}
             targets={targets}
             snapshots={snapshots}
             restoreBanner={restoreBanner}
+            restoreTxReconcile={restoreTxReconcile}
+            onReconcileRestoreTx={(txId) => {
+              void reconcileRestoreTx(
+                txId,
+                restoreTxReconcileRef.current.targetId,
+                restoreTxTargetNameRef.current,
+              );
+            }}
+            onDismissRestoreBanner={handleDismissRestoreBanner}
             onPreviewTakeover={openTakeoverModal}
             onRestoreTarget={(target, snap) => handleRestoreBySnapshot(target.displayName, snap)}
           />
@@ -757,7 +979,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         onClose={() => setQuickImportOpen(false)}
       />
 
-      {/* 7. 升级版接管预览与二次确认弹窗 */}
+      {/* 7. 升级版接管预览与二次确认弹窗（含 P3-B2 事务对账状态与手动重查回调） */}
       <TakeoverModal
         open={modalTarget !== null}
         theme={theme}
@@ -767,8 +989,15 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         loading={modalState.previewLoading || modalState.submitting}
         staleDetected={modalState.staleDetected}
         errorMessage={modalState.errorMessage}
+        txReconcile={modalState.txReconcile}
         onToggleDimension={handleToggleDimension}
         onRetryPreview={handleRetryPreview}
+        onReconcileTx={(txId) => {
+          void reconcileTakeoverTx(txId);
+        }}
+        onRefreshTargets={() => {
+          void refreshAll();
+        }}
         onConfirm={() => {
           void handleConfirmTakeover();
         }}

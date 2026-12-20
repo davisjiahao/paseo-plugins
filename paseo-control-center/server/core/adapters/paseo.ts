@@ -1,5 +1,6 @@
 import { z } from "zod"; // 引入 Zod 校验 Paseo metadataGeneration.providers 合法结构
-import { isMagpieModelRef } from "../../../shared/magpie-detect"; // 引入 magpie/* 模型引用判定
+import { GATEWAY_TOKEN_ENV_VAR } from "../../../shared/constants"; // 引入本地网关环境变量名
+import { isMagpieModelRef, isMagpieUrl, isPccLocalUrl } from "../../../shared/magpie-detect"; // 引入 magpie/* 模型与本地端点判定
 import type {
   DimensionStatus,
   MagpieReference,
@@ -11,6 +12,7 @@ import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
   anchorsFromPreloaded,
+  buildCatalogMappingIndex,
   buildPreviewFileDiff, // 改动原因：接入结构化有界预览 Diff 引擎（03 §5.1）；业务背景：T02b-1；影响范围：paseo.ts
   clonePlainObject,
   collectAnchors,
@@ -18,8 +20,11 @@ import {
   createPreviewScopedRedactor, // 改动原因：预览作用域纳入 Paseo config.json 自带未登记凭据（P1-2）；影响范围：paseo.ts
   preloadManagedFiles,
   readJsonObjectSafe,
+  resolveTokenFromConfigValue,
   writeManagedTargetFile,
+  type CatalogMappingIndex,
   type ClientAdapter,
+  type EffectiveProbeDescriptor,
   type TakeoverWriteContext,
 } from "./types"; // 引入适配器通用基线
 
@@ -35,13 +40,48 @@ const PaseoMetadataProviderEntrySchema = z
 
 const PaseoMetadataProvidersArraySchema = z.array(PaseoMetadataProviderEntrySchema).min(1); // 非空列表校验
 
-function extractMetadataProviders(data: Record<string, unknown>): unknown[] { // 安全提取 agents.metadataGeneration.providers 数组
+function extractMetadataGeneration(data: Record<string, unknown>): Record<string, unknown> | null { // 安全提取 agents.metadataGeneration 对象
   const agents = data.agents;
-  if (!agents || typeof agents !== "object" || Array.isArray(agents)) return [];
+  if (!agents || typeof agents !== "object" || Array.isArray(agents)) return null;
   const meta = (agents as Record<string, unknown>).metadataGeneration;
-  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return [];
-  const providers = (meta as Record<string, unknown>).providers;
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+  return meta as Record<string, unknown>;
+}
+
+function extractMetadataProviders(data: Record<string, unknown>): unknown[] { // 安全提取 agents.metadataGeneration.providers 数组
+  const meta = extractMetadataGeneration(data);
+  if (!meta) return [];
+  const providers = meta.providers;
   return Array.isArray(providers) ? providers : [];
+}
+
+function resolvePreferredPaseoModel(mapping: CatalogMappingIndex, ctx?: TakeoverWriteContext): string { // 优先从真实启用路由组/目录动态选取默认模型，空目录时优雅兜底
+  const enabledGroups = ctx?.getProvidersCatalog?.().groups ?? [];
+  if (enabledGroups.length > 0) {
+    const preferredGroup = enabledGroups.find((g) => g.modelAlias === "group/normal") ?? enabledGroups[0]!;
+    if (preferredGroup.modelAlias) return `pcc/${preferredGroup.modelAlias}`;
+  }
+  if (mapping.models.length > 0) {
+    if (mapping.validTargets.has("group/normal")) return "pcc/group/normal";
+    return `pcc/${mapping.models[0]!.id}`;
+  }
+  return "pcc/group/normal"; // 无路由组/目录时的受控兼容兜底
+}
+
+function extractPaseoGatewayMeta(meta: Record<string, unknown> | null): {
+  baseUrl?: string;
+  port?: number;
+  tokenEpoch?: number;
+} | null { // 提取写入或历史残留的本地网关端口与纪元元信息
+  if (!meta) return null;
+  const gw = meta.pccGateway;
+  if (!gw || typeof gw !== "object" || Array.isArray(gw)) return null;
+  const rec = gw as Record<string, unknown>;
+  return {
+    baseUrl: typeof rec.baseUrl === "string" ? rec.baseUrl : undefined,
+    port: typeof rec.port === "number" && Number.isInteger(rec.port) ? rec.port : undefined,
+    tokenEpoch: typeof rec.tokenEpoch === "number" && Number.isInteger(rec.tokenEpoch) ? rec.tokenEpoch : undefined,
+  };
 }
 
 export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置适配器
@@ -55,7 +95,7 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
     return [this.paths.paseoConfigPath()]; // 单文件 ~/.paseo/config.json
   }
 
-  private buildNextConfig(existing: Record<string, unknown> | null): Record<string, unknown> { // 将 metadataGeneration.providers 中 magpie/* 切换为 pcc/* 并保留 thinkingOptionId 等字段
+  private buildNextConfig(existing: Record<string, unknown> | null, ctx?: TakeoverWriteContext): Record<string, unknown> { // 将 metadataGeneration.providers 中 magpie/* 动态切换为真实可用 pcc/* 并绑定当前网关端口与纪元
     const next = clonePlainObject(existing);
     const rawAgents = next.agents;
     const agents: Record<string, unknown> =
@@ -68,42 +108,127 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
         ? { ...(rawMeta as Record<string, unknown>) }
         : {};
     const rawProviders = Array.isArray(meta.providers) ? meta.providers : [];
+    const mapping = buildCatalogMappingIndex(ctx); // 读取启用路由组与账号目录快照
+    const preferredModel = resolvePreferredPaseoModel(mapping, ctx); // 动态确定默认路由模型
 
     let hasPccEntry = false; // 记录映射后是否已有 pcc/* 项
     const mapped = rawProviders.map((item) => { // 逐项迁移保留原 provider 与 thinkingOptionId
       if (!item || typeof item !== "object" || Array.isArray(item)) return item;
       const rec = { ...(item as Record<string, unknown>) };
       if (typeof rec.model === "string" && isMagpieModelRef(rec.model)) {
-        rec.model = `pcc/${rec.model.slice("magpie/".length)}`; // 切换 magpie/group/normal -> pcc/group/normal
+        const suffix = rec.model.slice("magpie/".length);
+        // 目录非空且原 suffix 不在启用目录时，改绑至真实可用路由组/模型避免产生死链
+        rec.model =
+          mapping.hasCatalog && mapping.models.length > 0 && !mapping.validTargets.has(suffix)
+            ? preferredModel
+            : `pcc/${suffix}`;
         hasPccEntry = true;
       } else if (typeof rec.model === "string" && rec.model.startsWith("pcc/")) {
         hasPccEntry = true;
       }
+      if (typeof rec.baseUrl === "string" && isMagpieUrl(rec.baseUrl) && ctx) {
+        rec.baseUrl = `http://127.0.0.1:${ctx.activePort}/v1`;
+      }
       return rec;
     });
 
-    if (mapped.length === 0) { // Missing 新建或原本无配置时创建合法默认项（指向已迁移子 CLI pi）
-      mapped.push({ provider: "pi", model: "pcc/group/normal" });
+    if (mapped.length === 0) { // Missing 新建或原本无配置时创建合法默认项（动态使用目录模型而非硬编码）
+      mapped.push({ provider: "pi", model: preferredModel });
       hasPccEntry = true;
-    } else if (!hasPccEntry) { // 存在非 magpie 项时更新首项 model 指向 pcc/group/normal 以使接管生效
+    } else if (!hasPccEntry) { // 存在非 magpie 项时更新首项 model 指向真实可用 PCC 模型以使接管生效
       const first = mapped[0];
       if (first && typeof first === "object" && !Array.isArray(first)) {
-        mapped[0] = { ...(first as Record<string, unknown>), model: "pcc/group/normal" };
+        mapped[0] = { ...(first as Record<string, unknown>), model: preferredModel };
       }
     }
 
     meta.providers = mapped; // 写回 providers 数组
+    if (ctx) { // 记录当前本地网关 URL、端口与 Token 纪元供 inspect / verifyEffectiveConfig 校验漂移
+      meta.pccGateway = {
+        baseUrl: `http://127.0.0.1:${ctx.activePort}/v1`,
+        port: ctx.activePort,
+        tokenEpoch: ctx.gatewayTokenEpoch,
+      };
+    }
     agents.metadataGeneration = meta; // 写回 metadataGeneration
     next.agents = agents; // 写回 agents
     return next;
   }
 
-  async inspect(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection> { // 只读探测 Paseo metadataGeneration 六态
+  private async resolveChildProviderTokenAndPort(
+    providerName: string,
+    activePort: number,
+  ): Promise<{ endpointOk: boolean | null; token: string; source: "env" | "inline" | "none"; envVar?: string }> { // 辅助检查委托子 CLI 的 PCC 网关端口与凭据
+    const envMap = this.paths.getEnv();
+    const normalized = providerName.trim().toLowerCase();
+    if (normalized === "pi") {
+      const piModels = await readJsonObjectSafe(this.paths.piModelsPath());
+      if (piModels.kind === "ok") {
+        const providers = piModels.data.providers as Record<string, unknown> | undefined;
+        const pcc = providers?.pcc as Record<string, unknown> | undefined;
+        if (pcc && typeof pcc === "object") {
+          const baseUrl = typeof pcc.baseUrl === "string" ? pcc.baseUrl : undefined;
+          const resolved = resolveTokenFromConfigValue(typeof pcc.apiKey === "string" ? pcc.apiKey : undefined, envMap);
+          return {
+            endpointOk: baseUrl === `http://127.0.0.1:${activePort}/v1`,
+            token: resolved?.token ?? "",
+            source: resolved?.source ?? "none",
+            envVar: resolved?.envVar,
+          };
+        }
+      }
+    } else if (normalized === "opencode") {
+      const oc = await readJsonObjectSafe(this.paths.opencodeConfigPath());
+      if (oc.kind === "ok") {
+        const providerMap = oc.data.provider as Record<string, unknown> | undefined;
+        const pcc = providerMap?.pcc as Record<string, unknown> | undefined;
+        const opts = pcc?.options as Record<string, unknown> | undefined;
+        if (opts && typeof opts === "object") {
+          const baseUrl = typeof opts.baseURL === "string" ? opts.baseURL : undefined;
+          const resolved = resolveTokenFromConfigValue(typeof opts.apiKey === "string" ? opts.apiKey : undefined, envMap);
+          return {
+            endpointOk: baseUrl === `http://127.0.0.1:${activePort}/v1`,
+            token: resolved?.token ?? "",
+            source: resolved?.source ?? "none",
+            envVar: resolved?.envVar,
+          };
+        }
+      }
+    } else if (normalized === "claude") {
+      const claude = await readJsonObjectSafe(this.paths.claudeSettingsPath());
+      if (claude.kind === "ok") {
+        const envObj = claude.data.env as Record<string, unknown> | undefined;
+        const baseUrl = typeof envObj?.ANTHROPIC_BASE_URL === "string" ? envObj.ANTHROPIC_BASE_URL : undefined;
+        if (baseUrl && /^http:\/\/127\.0\.0\.1:\d+/.test(baseUrl) && !isMagpieUrl(baseUrl)) {
+          const resolved = resolveTokenFromConfigValue(
+            typeof envObj?.ANTHROPIC_AUTH_TOKEN === "string" ? envObj.ANTHROPIC_AUTH_TOKEN : undefined,
+            envMap,
+          );
+          return {
+            endpointOk: baseUrl === `http://127.0.0.1:${activePort}`,
+            token: resolved?.token ?? "",
+            source: resolved?.source ?? "none",
+            envVar: resolved?.envVar,
+          };
+        }
+      }
+    }
+    const envToken = envMap[GATEWAY_TOKEN_ENV_VAR]?.trim() ?? "";
+    return {
+      endpointOk: null,
+      token: envToken,
+      source: envToken ? "env" : "none",
+      envVar: envToken ? GATEWAY_TOKEN_ENV_VAR : undefined,
+    };
+  }
+
+  async inspect(activePort: number, gatewayTokenEpoch: number, _expectedGatewayToken?: string): Promise<TargetInspection> { // 只读探测 Paseo metadataGeneration 六态与本地网关端口/纪元一致性
     const filePath = this.paths.paseoConfigPath();
     const files = await collectAnchors([filePath]);
     const readRes = await readJsonObjectSafe(filePath);
     const magpieRefs: MagpieReference[] = [];
     const parseErrors: Array<{ filePath: string; message: string }> = [];
+    const notes: string[] = ["Paseo 宿主模式仅接管 metadataGeneration providers，mcp 维度不适用（not_applicable）"];
     let providersStatus: DimensionStatus = "unmanaged";
 
     if (readRes.kind === "missing") {
@@ -112,12 +237,16 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
       providersStatus = "parse_error";
       parseErrors.push({ filePath, message: readRes.message });
     } else {
+      const meta = extractMetadataGeneration(readRes.data);
       const providers = extractMetadataProviders(readRes.data); // 读取 metadataGeneration.providers[]
       let hasPccModel = false;
+      let gatewayDrifted = false;
+      let primaryPccProviderName = "";
 
-      providers.forEach((item, idx) => { // 逐项检测 magpie/* 与 pcc/* 引用
+      providers.forEach((item, idx) => { // 逐项检测 magpie/*、pcc/* 引用与可选端点 URL
         if (!item || typeof item !== "object" || Array.isArray(item)) return;
-        const model = (item as Record<string, unknown>).model;
+        const rec = item as Record<string, unknown>;
+        const model = rec.model;
         if (typeof model === "string" && isMagpieModelRef(model)) {
           magpieRefs.push({
             dimension: "providers",
@@ -127,14 +256,64 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
           });
         } else if (typeof model === "string" && model.startsWith("pcc/")) {
           hasPccModel = true;
+          if (!primaryPccProviderName && typeof rec.provider === "string") {
+            primaryPccProviderName = rec.provider;
+          }
+        }
+        const entryUrl = typeof rec.baseUrl === "string" ? rec.baseUrl : typeof rec.url === "string" ? rec.url : undefined;
+        if (isMagpieUrl(entryUrl)) {
+          magpieRefs.push({
+            dimension: "providers",
+            filePath,
+            location: `agents.metadataGeneration.providers[${idx}].baseUrl`,
+            value: entryUrl ?? "",
+          });
+        } else if (entryUrl && !isPccLocalUrl(entryUrl, activePort, "/v1")) {
+          if (/^http:\/\/(?:127\.0\.0\.1|localhost):\d+/.test(entryUrl)) {
+            gatewayDrifted = true;
+            notes.push(`Paseo metadataGeneration 项本地端点未指向当前端口 ${activePort}`);
+          }
         }
       });
 
+      // 校验 metadataGeneration.pccGateway 的端口、URL 与 Token 纪元一致性
+      const gwMeta = extractPaseoGatewayMeta(meta);
+      const expectedBaseUrl = `http://127.0.0.1:${activePort}/v1`;
+      if (gwMeta) {
+        if (gwMeta.baseUrl && isMagpieUrl(gwMeta.baseUrl)) {
+          magpieRefs.push({
+            dimension: "providers",
+            filePath,
+            location: "agents.metadataGeneration.pccGateway.baseUrl",
+            value: gwMeta.baseUrl,
+          });
+        }
+        const portMismatch =
+          (gwMeta.port !== undefined && gwMeta.port !== activePort) ||
+          (gwMeta.baseUrl !== undefined && gwMeta.baseUrl !== expectedBaseUrl);
+        const epochMismatch =
+          gwMeta.tokenEpoch !== undefined && gatewayTokenEpoch > 0 && gwMeta.tokenEpoch !== gatewayTokenEpoch;
+        if (portMismatch) {
+          gatewayDrifted = true;
+          notes.push(`Paseo 配置记录的网关端点与当前活跃端口 ${activePort} 不一致，需重新接管`);
+        } else if (epochMismatch) {
+          gatewayDrifted = true;
+          notes.push(`Paseo 配置记录的网关 Token 纪元已过期（当前 #${gatewayTokenEpoch}），需重新接管`);
+        }
+      } else if (hasPccModel && primaryPccProviderName) {
+        // 兼容未写 pccGateway 的旧配置：若其委托子 CLI 明确指向旧 PCC 端口则检出漂移
+        const childCheck = await this.resolveChildProviderTokenAndPort(primaryPccProviderName, activePort);
+        if (childCheck.endpointOk === false) {
+          gatewayDrifted = true;
+          notes.push(`Paseo 委托子提供方 ${primaryPccProviderName} 未指向当前活跃端口 ${activePort}`);
+        }
+      }
+
       const schemaValid = providers.length > 0 && PaseoMetadataProvidersArraySchema.safeParse(providers).success;
-      if (hasPccModel && magpieRefs.length === 0 && schemaValid) {
-        providersStatus = "taken_over"; // 结构合法、指向 pcc/* 且零 magpie/* 残留
-      } else if (hasPccModel) {
-        providersStatus = "drifted"; // 存在 pcc/* 但仍残留 magpie/* 或结构不完整
+      if (hasPccModel && magpieRefs.length === 0 && schemaValid && !gatewayDrifted) {
+        providersStatus = "taken_over"; // 结构合法、指向 pcc/*、端口/纪元一致且零 magpie/* 残留
+      } else if (hasPccModel || gwMeta !== null) {
+        providersStatus = "drifted"; // 存在 pcc/* 但端口/纪元漂移、仍残留 magpie/* 或结构不完整
       } else if (magpieRefs.length > 0) {
         providersStatus = "magpie_managed";
       } else {
@@ -173,7 +352,7 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
       gatewayTokenEpoch,
       magpieRefs,
       parseErrors,
-      notes: ["Paseo 宿主模式仅接管 metadataGeneration providers，mcp 维度不适用（not_applicable）"],
+      notes,
     };
   }
 
@@ -196,7 +375,7 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
 
     const expectedFiles = await anchorsFromPreloaded([filePath], preloaded);
     const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [readRes.data]); // 纳入 Paseo config.json 自带未登记凭据（P1-2）
-    const nextText = `${JSON.stringify(this.buildNextConfig(readRes.data), null, 2)}\n`;
+    const nextText = `${JSON.stringify(this.buildNextConfig(readRes.data, ctx), null, 2)}\n`;
     return {
       ok: true,
       allowed: true,
@@ -222,14 +401,20 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
     const filePath = this.paths.paseoConfigPath();
     const readRes = await readJsonObjectSafe(filePath, ctx.preloadedFiles);
     if (readRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${readRes.message}`);
-    const nextText = `${JSON.stringify(this.buildNextConfig(readRes.data), null, 2)}\n`;
+    const nextText = `${JSON.stringify(this.buildNextConfig(readRes.data, ctx), null, 2)}\n`;
     await writeManagedTargetFile({ targetId: this.targetId, filePath, fileIndex: 0, content: nextText, ctx });
   }
 
-  async verifyEffectiveConfig(dims: TakeoverDimension[]): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回校验 Paseo Zod 结构与零 magpie/* 残留
+  async verifyEffectiveConfig(
+    dims: TakeoverDimension[],
+    activePort: number,
+    _gatewayToken?: string,
+    ctx?: TakeoverWriteContext,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回校验 Paseo Zod 结构、当前网关端口/纪元与零 magpie/* 残留
     if (!dims.includes("providers")) return { ok: true };
     const readRes = await readJsonObjectSafe(this.paths.paseoConfigPath());
     if (readRes.kind !== "ok") return { ok: false, reason: "读回校验失败：Paseo config.json 不存在或语法损坏" };
+    const meta = extractMetadataGeneration(readRes.data);
     const providers = extractMetadataProviders(readRes.data);
     const parsed = PaseoMetadataProvidersArraySchema.safeParse(providers); // 执行宿主 Zod 结构校验
     if (!parsed.success) {
@@ -243,6 +428,83 @@ export class PaseoClientAdapter implements ClientAdapter { // Paseo 宿主配置
     if (hasMagpie) {
       return { ok: false, reason: "读回校验失败：Paseo metadataGeneration 仍残留 magpie/* 模型引用" };
     }
+    const expectedBaseUrl = `http://127.0.0.1:${activePort}/v1`;
+    const gwMeta = extractPaseoGatewayMeta(meta);
+    if (gwMeta) {
+      if ((gwMeta.port !== undefined && gwMeta.port !== activePort) || (gwMeta.baseUrl && gwMeta.baseUrl !== expectedBaseUrl)) {
+        return { ok: false, reason: `读回校验失败：Paseo pccGateway 未指向当前活跃端口 ${activePort}` };
+      }
+      if (ctx?.gatewayTokenEpoch && gwMeta.tokenEpoch !== undefined && gwMeta.tokenEpoch !== ctx.gatewayTokenEpoch) {
+        return { ok: false, reason: `读回校验失败：Paseo pccGateway Token 纪元不匹配（期望 #${ctx.gatewayTokenEpoch}）` };
+      }
+    }
+    for (const item of parsed.data) {
+      const rec = item as Record<string, unknown>;
+      const entryUrl = typeof rec.baseUrl === "string" ? rec.baseUrl : typeof rec.url === "string" ? rec.url : undefined;
+      if (isMagpieUrl(entryUrl)) {
+        return { ok: false, reason: "读回校验失败：Paseo metadataGeneration 项仍指向 Magpie 3425" };
+      }
+      if (entryUrl && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+/.test(entryUrl) && !isPccLocalUrl(entryUrl, activePort, "/v1")) {
+        return { ok: false, reason: `读回校验失败：Paseo metadataGeneration 项本地端点未指向 ${expectedBaseUrl}` };
+      }
+    }
     return { ok: true };
+  }
+
+  async resolveEffectiveProbes(activePort: number): Promise<EffectiveProbeDescriptor[]> { // 按 Paseo 磁盘配置解析退场探测端点与有效凭据
+    const readRes = await readJsonObjectSafe(this.paths.paseoConfigPath());
+    if (readRes.kind !== "ok") {
+      return [
+        {
+          dimension: "providers",
+          endpointPath: "/v1/models",
+          method: "GET",
+          token: "",
+          source: "none",
+          reason: "Paseo config.json 缺失或解析失败",
+        },
+      ];
+    }
+    const meta = extractMetadataGeneration(readRes.data);
+    const providers = extractMetadataProviders(readRes.data);
+    const parsed = PaseoMetadataProvidersArraySchema.safeParse(providers);
+    const pccEntry = parsed.success
+      ? parsed.data.find((item) => typeof item.model === "string" && item.model.startsWith("pcc/"))
+      : undefined;
+    const hasMagpie = parsed.success
+      ? parsed.data.some((item) => typeof item.model === "string" && isMagpieModelRef(item.model))
+      : false;
+    const gwMeta = extractPaseoGatewayMeta(meta);
+    const expectedBaseUrl = `http://127.0.0.1:${activePort}/v1`;
+    const gwPortOk = !gwMeta || ((gwMeta.port === undefined || gwMeta.port === activePort) && (!gwMeta.baseUrl || gwMeta.baseUrl === expectedBaseUrl));
+
+    const childInfo = pccEntry
+      ? await this.resolveChildProviderTokenAndPort(pccEntry.provider, activePort)
+      : { endpointOk: null, token: "", source: "none" as const, envVar: undefined };
+    const envToken = this.paths.getEnv()[GATEWAY_TOKEN_ENV_VAR]?.trim() ?? "";
+    const effectiveToken = childInfo.token || envToken;
+    const effectiveSource = childInfo.token ? childInfo.source : envToken ? "env" : "none";
+    const effectiveEnvVar = childInfo.token ? childInfo.envVar : envToken ? GATEWAY_TOKEN_ENV_VAR : undefined;
+
+    const endpointOk = Boolean(pccEntry) && !hasMagpie && gwPortOk && childInfo.endpointOk !== false;
+    return [
+      {
+        dimension: "providers",
+        endpointPath: "/v1/models",
+        method: "GET",
+        token: endpointOk ? effectiveToken : "",
+        source: effectiveSource,
+        envVar: effectiveEnvVar,
+        reason: !pccEntry
+          ? "Paseo metadataGeneration 未指向 pcc/* 模型"
+          : hasMagpie
+            ? "Paseo metadataGeneration 仍残留 magpie/* 引用"
+            : !gwPortOk || childInfo.endpointOk === false
+              ? `Paseo 本地网关端点未指向当前活跃端口 ${activePort}`
+              : !effectiveToken
+                ? "Paseo providers 缺少有效网关 Token"
+                : undefined,
+      },
+    ];
   }
 }

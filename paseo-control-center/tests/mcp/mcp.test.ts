@@ -1764,3 +1764,499 @@ test("Phase 1 · MCP HTTP 413 请求体大小门禁（Content-Length 超限与 c
     await sandbox.cleanup();
   }
 });
+
+// ============================================================================
+// Phase 3 · MCP HTTP/SSE 自动退避重连与轻量周期探活回归测试
+// ============================================================================
+test("P3-MCP-01 · HTTP 与 SSE 上游断连后经退避自动重连自愈（兼容 5 态视图）", async () => {
+  const { sandbox, runtime, controller, baseUrl, token } = await startMcpSandbox("p3-mcp-http-sse-reconnect");
+  const httpFx = await createHttpMcpFixture({ serverId: "http_heal", toolName: "echo" });
+  const sseFx = await createSseMcpFixture({ serverId: "sse_heal", toolName: "echo" });
+  let hubClient: ConnectedHubClient | null = null;
+  const scheduled: Array<{ serverId: string; attempt: number; delayMs: number }> = [];
+
+  try {
+    controller.setTestHooks({
+      reconnectDelaysMs: [25, 45, 70],
+      healthCheckIntervalMs: 0, // 本用例专注测试调用/传输断连触发重连
+      onReconnectScheduled: (info) => scheduled.push(info),
+    });
+
+    for (const fx of [httpFx, sseFx]) {
+      const up = await sandbox.host.invokeRpc("pcc.mcp.upsert_server", {
+        serverId: fx.serverId,
+        name: fx.serverId,
+        transport: fx.transport,
+        enabled: true,
+        url: fx.url,
+      });
+      assert.equal((up as { ok: boolean }).ok, true);
+      await sandbox.host.invokeRpc("pcc.mcp.set_tool_policy", {
+        agentId: "codex",
+        serverId: fx.serverId,
+        enabled: true,
+        disabledTools: [],
+      });
+    }
+
+    hubClient = await connectHubClient(baseUrl, "codex", token);
+    const ok1 = parseEchoToolText(
+      await hubClient.client.callTool({ name: "http_heal__echo", arguments: { value: "before-drop" } }),
+    );
+    assert.equal(ok1.value, "before-drop");
+    const okSse1 = parseEchoToolText(
+      await hubClient.client.callTool({ name: "sse_heal__echo", arguments: { value: "sse-before" } }),
+    );
+    assert.equal(okSse1.value, "sse-before");
+
+    // 1) HTTP 上游返回 503 断连 -> 触发退避重连（非永久标死 offline），恢复后自动重连回 ready
+    httpFx.setOffline?.(true);
+    await assert.rejects(
+      () => hubClient!.client.callTool({ name: "http_heal__echo", arguments: { value: "during-drop" } }),
+      "断连期间单次调用应失败且不盲重放",
+    );
+
+    await waitForCondition(
+      () => scheduled.some((s) => s.serverId === "http_heal" && s.attempt === 1),
+      2_000,
+      10,
+      "http_heal reconnect attempt 1 scheduled",
+    );
+    const listDuringRetry = await sandbox.host.invokeRpc<Record<string, never>, McpListResult>("pcc.mcp.list", {});
+    const httpMid = listDuringRetry.servers.find((s) => s.serverId === "http_heal");
+    assert.ok(
+      httpMid && (httpMid.status === "degraded" || httpMid.status === "connecting"),
+      `重连退避期视图状态必须兼容 5 态（degraded/connecting），实得=${httpMid?.status}`,
+    );
+
+    // 恢复 HTTP 上游 -> 等待自动自愈回到 ready 并验证工具可再次成功调用
+    httpFx.setOffline?.(false);
+    await waitForCondition(
+      async () => {
+        const st = controller.pool.getRuntimeState("http_heal", true);
+        return st.status === "ready" && st.reconnectAttempts === 0;
+      },
+      3_000,
+      15,
+      "http_heal self-healed to ready",
+    );
+    const ok2 = parseEchoToolText(
+      await hubClient.client.callTool({ name: "http_heal__echo", arguments: { value: "after-heal" } }),
+    );
+    assert.equal(ok2.value, "after-heal");
+
+    // 2) SSE 上游模拟断连 -> 触发退避重连，恢复后自动自愈回到 ready
+    sseFx.setOffline?.(true);
+    await assert.rejects(
+      () => hubClient!.client.callTool({ name: "sse_heal__echo", arguments: { value: "sse-drop" } }),
+      "SSE 断连期间单次调用应失败",
+    );
+    await waitForCondition(
+      () => scheduled.some((s) => s.serverId === "sse_heal" && s.attempt === 1),
+      2_000,
+      10,
+      "sse_heal reconnect attempt 1 scheduled",
+    );
+    sseFx.setOffline?.(false);
+    await waitForCondition(
+      async () => {
+        const st = controller.pool.getRuntimeState("sse_heal", true);
+        return st.status === "ready" && st.reconnectAttempts === 0;
+      },
+      3_000,
+      15,
+      "sse_heal self-healed to ready",
+    );
+    const okSse2 = parseEchoToolText(
+      await hubClient.client.callTool({ name: "sse_heal__echo", arguments: { value: "sse-after-heal" } }),
+    );
+    assert.equal(okSse2.value, "sse-after-heal");
+
+    await hubClient.close();
+    hubClient = null;
+    await runtime.dispose();
+  } finally {
+    if (hubClient) await hubClient.close().catch(() => undefined);
+    await sandbox.cleanup();
+    await Promise.allSettled([httpFx.close(), sseFx.close()]);
+  }
+});
+
+test("P3-MCP-02 · HTTP 上游 3 次退避重连全败转 offline，且停用/配置变更立即取消挂起重连定时器", async () => {
+  const { sandbox, runtime, controller, baseUrl, token } = await startMcpSandbox("p3-mcp-http-3fail-offline");
+  const httpFx = await createHttpMcpFixture({ serverId: "http_down", toolName: "echo" });
+  const httpCancelFx = await createHttpMcpFixture({ serverId: "http_cancel", toolName: "echo" });
+  let hubClient: ConnectedHubClient | null = null;
+  const scheduled: Array<{ serverId: string; attempt: number; delayMs: number }> = [];
+
+  try {
+    controller.setTestHooks({
+      reconnectDelaysMs: [20, 30, 40],
+      healthCheckIntervalMs: 0,
+      onReconnectScheduled: (info) => scheduled.push(info),
+    });
+
+    for (const fx of [httpFx, httpCancelFx]) {
+      const up = await sandbox.host.invokeRpc("pcc.mcp.upsert_server", {
+        serverId: fx.serverId,
+        name: fx.serverId,
+        transport: "http",
+        enabled: true,
+        url: fx.url,
+      });
+      assert.equal((up as { ok: boolean }).ok, true);
+      await sandbox.host.invokeRpc("pcc.mcp.set_tool_policy", {
+        agentId: "codex",
+        serverId: fx.serverId,
+        enabled: true,
+        disabledTools: [],
+      });
+    }
+
+    hubClient = await connectHubClient(baseUrl, "codex", token);
+
+    // 1) 持续离线 -> 经历 3 次退避（20/30/40ms）全败后进入 offline
+    httpFx.setOffline?.(true);
+    await assert.rejects(
+      () => hubClient!.client.callTool({ name: "http_down__echo", arguments: { value: "fail" } }),
+      "离线期间调用应失败",
+    );
+
+    await waitForCondition(
+      () => controller.pool.getRuntimeState("http_down", true).status === "offline",
+      3_000,
+      15,
+      "http_down transitioned to offline after 3 retries",
+    );
+    const downAttempts = scheduled.filter((s) => s.serverId === "http_down");
+    assert.deepEqual(
+      downAttempts.map((s) => ({ attempt: s.attempt, delayMs: s.delayMs })),
+      [
+        { attempt: 1, delayMs: 20 },
+        { attempt: 2, delayMs: 30 },
+        { attempt: 3, delayMs: 40 },
+      ],
+      "必须严格按注入退避序列执行 3 次重连后转 offline",
+    );
+    const finalDownState = controller.pool.getRuntimeState("http_down", true);
+    assert.equal(finalDownState.status, "offline");
+    assert.equal(finalDownState.reconnectAttempts, 3);
+    assert.equal(finalDownState.reconnecting, false);
+
+    // 2) 配置变更/停用时取消挂起的重连定时器（不再触发后续重试）
+    controller.setTestHooks({
+      reconnectDelaysMs: [500, 1000, 1500],
+      healthCheckIntervalMs: 0,
+      onReconnectScheduled: (info) => scheduled.push(info),
+    });
+    httpCancelFx.setOffline?.(true);
+    await assert.rejects(
+      () => hubClient!.client.callTool({ name: "http_cancel__echo", arguments: { value: "cancel" } }),
+      "断连调用应失败并进入退避重连",
+    );
+    await waitForCondition(
+      () => scheduled.some((s) => s.serverId === "http_cancel" && s.attempt === 1),
+      2_000,
+      10,
+      "http_cancel attempt 1 scheduled",
+    );
+    await sandbox.host.invokeRpc("pcc.mcp.upsert_server", {
+      serverId: "http_cancel",
+      name: "http_cancel",
+      transport: "http",
+      enabled: false,
+      url: httpCancelFx.url,
+    });
+    assert.equal(controller.pool.getRuntimeState("http_cancel", false).status, "disabled");
+
+    await hubClient.close();
+    hubClient = null;
+    await runtime.dispose();
+  } finally {
+    if (hubClient) await hubClient.close().catch(() => undefined);
+    await sandbox.cleanup();
+    await Promise.allSettled([httpFx.close(), httpCancelFx.close()]);
+  }
+});
+
+test("P3-MCP-03 · HTTP/SSE 周期轻量探活检出静默断连自动自愈、不刷新 lastUsedAt 不阻断空闲回收、dispose 零定时器挂起", async () => {
+  const { sandbox, runtime, controller } = await startMcpSandbox("p3-mcp-healthcheck-and-idle");
+  const httpFx = await createHttpMcpFixture({ serverId: "http_hc", toolName: "echo" });
+  const healthEvents: Array<{ serverId: string; ok: boolean; error?: string }> = [];
+
+  try {
+    controller.setTestHooks({
+      healthCheckIntervalMs: 30,
+      healthCheckTimeoutMs: 400,
+      reconnectDelaysMs: [25, 45, 70],
+      idleTimeoutMs: 120,
+      onHealthCheckResult: (ev) => healthEvents.push(ev),
+    });
+
+    const up = await sandbox.host.invokeRpc("pcc.mcp.upsert_server", {
+      serverId: "http_hc",
+      name: "http_hc",
+      transport: "http",
+      enabled: true,
+      url: httpFx.url,
+    });
+    assert.equal((up as { ok: boolean }).ok, true);
+
+    const lastUsedBeforeProbes = controller.pool.getRuntimeState("http_hc", true).lastUsedAt;
+    assert.ok(lastUsedBeforeProbes > 0);
+
+    // 1) 等待至少 2 次周期探活成功，验证探活严禁刷新 lastUsedAt
+    await waitForCondition(
+      () => healthEvents.filter((e) => e.serverId === "http_hc" && e.ok).length >= 2,
+      2_000,
+      15,
+      "at least 2 successful health check pings",
+    );
+    const lastUsedAfterProbes = controller.pool.getRuntimeState("http_hc", true).lastUsedAt;
+    assert.equal(lastUsedAfterProbes, lastUsedBeforeProbes, "周期探活绝不得刷新 lastUsedAt");
+
+    // 2) 模拟无业务请求期间静默断连（503）：探活应自动检出失败并触发退避重连，恢复后自愈回到 ready
+    httpFx.setOffline?.(true);
+    await waitForCondition(
+      () => healthEvents.some((e) => e.serverId === "http_hc" && !e.ok),
+      2_000,
+      15,
+      "health check detects silent disconnect",
+    );
+    httpFx.setOffline?.(false);
+    await waitForCondition(
+      () => {
+        const st = controller.pool.getRuntimeState("http_hc", true);
+        return st.status === "ready" && st.reconnectAttempts === 0 && st.reconnecting === false;
+      },
+      3_000,
+      15,
+      "http_hc self-healed after health check failure",
+    );
+
+    // 3) 自愈后在无业务调用且周期探活持续运行的情况下等待超过 idleTimeoutMs，验证探活不刷新 lastUsedAt 且 reapIdleConnections 正常回收并停止探活
+    const healedLastUsedAt = controller.pool.getRuntimeState("http_hc", true).lastUsedAt;
+    const okCountAfterHeal = healthEvents.filter((e) => e.serverId === "http_hc" && e.ok).length;
+    await waitForCondition(
+      () =>
+        healthEvents.filter((e) => e.serverId === "http_hc" && e.ok).length >= okCountAfterHeal + 2 &&
+        runtime.ctx.clock.monotonicNow() - healedLastUsedAt >= 130,
+      2_000,
+      15,
+      "idle window elapsed while health checks keep running",
+    );
+    assert.equal(
+      controller.pool.getRuntimeState("http_hc", true).lastUsedAt,
+      healedLastUsedAt,
+      "持续周期探活期间 lastUsedAt 必须保持不变",
+    );
+    const reaped = await controller.pool.reapIdleConnections();
+    assert.equal(reaped, 1, "周期探活不得阻断 10m 空闲连接回收");
+    const countAfterReap = healthEvents.length;
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(healthEvents.length, countAfterReap, "空闲回收后必须立即停止该连接的周期探活定时器");
+
+    await runtime.dispose();
+  } finally {
+    await sandbox.cleanup();
+    await httpFx.close();
+  }
+});
+
+test("P3-CR-P1-2 · 重连期间 tools/list 断连零双调度且计数单调，且旧修订晚到失败绝不覆写新修订 ready 状态", async () => {
+  const { sandbox, runtime, controller } = await startMcpSandbox("p3-cr-p1-2-pool-races");
+  const scheduled: Array<{ serverId: string; attempt: number; delayMs: number }> = [];
+  const rev2ListGate = createDeferredGate();
+  const rev2ListEntered = createDeferredGate();
+  const rev1InitGate = createDeferredGate();
+  const rev1InitEntered = createDeferredGate();
+  let rev1HoldInit = false;
+
+  const rev1SlowServer = http.createServer((req, res) => {
+    void (async () => {
+      if (!rev1HoldInit) {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "not_ready_yet" }));
+        return;
+      }
+      rev1InitEntered.resolve();
+      await rev1InitGate.promise;
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: "late_rev1_failure" }));
+    })();
+  });
+
+  const rev2HttpFx = await createHttpMcpFixture({ serverId: "race_rev", toolName: "rev2_tool" });
+  const rev3StateFile = path.join(sandbox.tmpDir, "race-rev3-stdio-state.json");
+  const rev3LogFile = path.join(sandbox.tmpDir, "race-rev3-stdio.ndjson");
+  const dropCounterFile = path.join(sandbox.tmpDir, "stdio-drop-on-list-runs.txt");
+
+  try {
+    await new Promise<void>((resolve) => rev1SlowServer.listen(0, "127.0.0.1", () => resolve()));
+    const rev1Addr = rev1SlowServer.address();
+    const rev1Port = typeof rev1Addr === "object" && rev1Addr ? rev1Addr.port : 0;
+    assert.ok(rev1Port > 0);
+
+    controller.setTestHooks({
+      reconnectDelaysMs: [25, 45, 70],
+      healthCheckIntervalMs: 0,
+      onReconnectScheduled: (info) => scheduled.push(info),
+    });
+
+    // 场景 1：stdio 首次就绪后崩溃，后续每次重连在 initialize 成功、tools/list 阶段立刻退出，验证不双调度且重连计数严格单调 [1,2,3]
+    const inlineDropOnListScript = `
+      const fs = require("node:fs");
+      const readline = require("node:readline");
+      const counterPath = process.env.COUNTER_FILE;
+      let run = 0;
+      try { run = Number(fs.readFileSync(counterPath, "utf8")) || 0; } catch {}
+      run += 1;
+      fs.writeFileSync(counterPath, String(run), "utf8");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        let msg;
+        try { msg = JSON.parse(line); } catch { return; }
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2024-11-05",
+              capabilities: { tools: {} },
+              serverInfo: { name: "drop-on-list", version: "1.0.0" }
+            }
+          }) + "\\n");
+        } else if (msg.method === "tools/list") {
+          if (run === 1) {
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { tools: [{ name: "echo", inputSchema: { type: "object" } }] }
+            }) + "\\n");
+            setTimeout(() => process.exit(1), 25);
+          } else {
+            process.exit(1);
+          }
+        }
+      });
+    `;
+    const upDrop = await sandbox.host.invokeRpc("pcc.mcp.upsert_server", {
+      serverId: "stdio_drop_on_list",
+      name: "stdio_drop_on_list",
+      transport: "stdio",
+      enabled: true,
+      command: process.execPath,
+      args: ["-e", inlineDropOnListScript],
+      env: { COUNTER_FILE: dropCounterFile },
+    });
+    assert.equal((upDrop as { ok: boolean }).ok, true);
+
+    await waitForCondition(
+      () => {
+        const st = controller.pool.getRuntimeState("stdio_drop_on_list", true);
+        return st.status === "offline" && st.reconnecting === false;
+      },
+      4_000,
+      15,
+      "stdio_drop_on_list reached offline after 3 monotonic retries",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const dropAttempts = scheduled.filter((ev) => ev.serverId === "stdio_drop_on_list");
+    assert.deepEqual(
+      dropAttempts.map((ev) => ({ attempt: ev.attempt, delayMs: ev.delayMs })),
+      [
+        { attempt: 1, delayMs: 25 },
+        { attempt: 2, delayMs: 45 },
+        { attempt: 3, delayMs: 70 },
+      ],
+      "重连期间 tools/list 断连必须严格单调调度 [1,2,3]，禁止双调度或回退计数",
+    );
+    const finalDropState = controller.pool.getRuntimeState("stdio_drop_on_list", true);
+    assert.equal(finalDropState.status, "offline");
+    assert.equal(finalDropState.reconnectAttempts, 3);
+
+    // 场景 2A：rev 1 慢建连（connectInternal）被 rev 2（stdio ready+pid）取代后，rev 1 晚到失败绝不覆写 rev 2 的 ready 与 pid
+    await writeStdioState(rev3StateFile, { mode: "healthy", toolName: "rev_stdio_tool" });
+    await sandbox.host.invokeRpc("pcc.mcp.upsert_server", {
+      serverId: "race_rev",
+      name: "race_rev",
+      transport: "http",
+      enabled: true,
+      url: `http://127.0.0.1:${rev1Port}/mcp`,
+    });
+    const rev1Server = controller.authorizer.getServer("race_rev")!;
+    rev1HoldInit = true;
+    const rev1PendingConnect = controller.pool.ensureConnectedAndSynced(rev1Server).catch(() => undefined);
+    await rev1InitEntered.promise; // rev 1 已进入 connectInternal 建连等待
+
+    const upRev2 = await sandbox.host.invokeRpc(
+      "pcc.mcp.upsert_server",
+      buildStdioServerInput({
+        serverId: "race_rev",
+        name: "race_rev",
+        toolName: "rev_stdio_tool",
+        stateFile: rev3StateFile,
+        logFile: rev3LogFile,
+      }),
+    );
+    assert.equal((upRev2 as { ok: boolean }).ok, true);
+    const rev2ReadyState = controller.pool.getRuntimeState("race_rev", true);
+    assert.equal(rev2ReadyState.status, "ready");
+    assert.ok(rev2ReadyState.pid && isPidAlive(rev2ReadyState.pid), "rev 2 必须处于 ready 且持有存活 PID");
+
+    rev1InitGate.resolve(); // 放行 rev 1 晚到失败，触发 connectInternal catch
+    await rev1PendingConnect;
+    const afterRev1Fail = controller.pool.getRuntimeState("race_rev", true);
+    assert.equal(afterRev1Fail.status, "ready", "rev 1 connectInternal 晚到失败绝不得覆写 rev 2 的 ready 状态");
+    assert.equal(afterRev1Fail.pid, rev2ReadyState.pid, "rev 1 晚到失败绝不得清零 rev 2 的活跃 PID");
+    assert.equal(afterRev1Fail.lastError, null);
+
+    // 场景 2B：旧修订在 ensureConnectedAndSynced 的 tools/list 阶段挂起并晚到失败，绝不覆写新修订 ready 与 pid
+    rev2HttpFx.setListGate(rev2ListGate, () => rev2ListEntered.resolve());
+    const rev2HttpUpsertP = sandbox.host
+      .invokeRpc("pcc.mcp.upsert_server", {
+        serverId: "race_rev",
+        name: "race_rev",
+        transport: "http",
+        enabled: true,
+        url: rev2HttpFx.url,
+      })
+      .catch(() => undefined);
+    await rev2ListEntered.promise; // 旧 HTTP 修订已卡在 ensureConnectedAndSynced -> fetchAndCacheTools
+
+    const upRev3 = await sandbox.host.invokeRpc(
+      "pcc.mcp.upsert_server",
+      buildStdioServerInput({
+        serverId: "race_rev",
+        name: "race_rev",
+        toolName: "rev_stdio_tool",
+        stateFile: rev3StateFile,
+        logFile: rev3LogFile,
+      }),
+    );
+    assert.equal((upRev3 as { ok: boolean }).ok, true);
+    const rev3ReadyState = controller.pool.getRuntimeState("race_rev", true);
+    assert.equal(rev3ReadyState.status, "ready");
+    assert.ok(rev3ReadyState.pid && isPidAlive(rev3ReadyState.pid), "rev 3 必须处于 ready 且持有存活 PID");
+
+    // 强制关闭旧 HTTP 桩使其 tools/list 失败，触发旧修订 ensureConnectedAndSynced catch
+    await rev2HttpFx.close();
+    rev2ListGate.resolve();
+    await rev2HttpUpsertP;
+
+    const afterOldToolsFail = controller.pool.getRuntimeState("race_rev", true);
+    assert.equal(afterOldToolsFail.status, "ready", "旧修订 tools/list 晚到失败绝不得覆写新修订 ready");
+    assert.equal(afterOldToolsFail.pid, rev3ReadyState.pid, "旧修订 tools/list 晚到失败绝不得清零新修订 PID");
+    assert.equal(afterOldToolsFail.lastError, null);
+
+    await runtime.dispose();
+  } finally {
+    rev1InitGate.resolve();
+    rev2ListGate.resolve();
+    await new Promise<void>((resolve) => rev1SlowServer.close(() => resolve()));
+    await rev2HttpFx.close().catch(() => undefined);
+    await sandbox.cleanup();
+  }
+});

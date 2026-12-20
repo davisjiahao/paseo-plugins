@@ -24,6 +24,8 @@ import type { McpMetadataCache } from "./cache"; // 引入持久化工具元数�
 import {
   buildQualifiedToolName, // B1a：与 EndpointAuthorizer 同源构造聚合工具名估算 UTF-8 字节
   DEFAULT_MCP_CALL_TIMEOUT_MS,
+  DEFAULT_MCP_HEALTH_CHECK_INTERVAL_MS,
+  DEFAULT_MCP_HEALTH_CHECK_TIMEOUT_MS,
   DEFAULT_MCP_IDLE_TIMEOUT_MS,
   DEFAULT_MCP_INIT_TIMEOUT_MS,
   DEFAULT_MCP_RECONNECT_DELAYS_MS,
@@ -566,6 +568,44 @@ class ProcessGroupStdioTransport implements Transport { // 带 POSIX 独立进�
   }
 }
 
+const NETWORK_DISCONNECT_CODES = new Set([ // 明确的底层网络/连接断连错误码集合
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "ERR_SOCKET_CLOSED",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+const HTTP_DISCONNECT_STATUS_CODES = new Set([404, 408, 502, 503, 504]); // 会话失效/网关不可用/上游重启常见 HTTP 状态码
+
+function isNetworkDisconnectError(err: unknown): boolean { // 判定 HTTP/SSE 传输或调用异常是否属于网络断连/上游不可达（区别于单次工具超时或业务参数错）
+  if (!err) return false;
+  const obj = typeof err === "object" ? (err as { code?: unknown; message?: unknown; cause?: unknown }) : null;
+  const cause = obj?.cause && typeof obj.cause === "object" ? (obj.cause as { code?: unknown; message?: unknown }) : null;
+  for (const rawCode of [obj?.code, cause?.code]) {
+    if (typeof rawCode === "number" && HTTP_DISCONNECT_STATUS_CODES.has(rawCode)) return true;
+    if (typeof rawCode === "string" && NETWORK_DISCONNECT_CODES.has(rawCode.toUpperCase())) return true;
+  }
+  const msgParts: string[] = [];
+  if (typeof err === "string") msgParts.push(err);
+  if (typeof obj?.message === "string") msgParts.push(obj.message);
+  if (typeof cause?.message === "string") msgParts.push(cause.message);
+  const combined = msgParts.join(" | ").toLowerCase();
+  if (!combined) return false;
+  if (combined.includes("no blind retry")) return false; // 单次工具调用业务超时不误判为底层断连
+  return /(?:fetch failed|econnrefused|econnreset|epipe|enotfound|ehostunreach|enetunreach|socket hang up|other side closed|sse stream disconnected|sse error|failed to reconnect|maximum reconnection attempts|connection closed|transport closed|not connected|session not found|http\s*(?:404|408|502|503|504)\b|status\s*(?:404|408|502|503|504)\b|terminated|network error)/.test(
+    combined,
+  );
+}
+
 async function withTimeout<T>(task: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> { // 通用单次异步超时包装器（超时不自动重试）
   let timer: ReturnType<typeof setTimeout> | null = null; // 定时器句柄
   try {
@@ -603,7 +643,11 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
   >(); // serverId -> (instanceTag -> 曾启动且待确认彻底回收的 stdio 实例记录，覆盖父先退与独立会话孙进程，修复 S11）
   private readonly discoveryInFlight = new Map<string, Promise<void>>(); // `${serverId}:${configRevision}` -> 在途按需发现共享 Promise（修复 S08）
   private readonly runtimeStates = new Map<string, McpServerRuntimeSnapshot>(); // serverId -> 实时运行态快照
-  private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>(); // serverId -> stdio 重连退避定时器
+  private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>(); // serverId -> 上游重连退避定时器
+  private readonly healthCheckTimers = new Map<
+    string,
+    { conn: ActiveUpstreamConnection; timer: ReturnType<typeof setTimeout> }
+  >(); // serverId -> HTTP/SSE 周期性轻量探活定时器（绑定连接实例防竞态误删）
   private disposed = false; // 池整体销毁标记
 
   constructor(options: UpstreamPoolOptions) { // 初始化连接池并挂载周期空闲回收与 PluginCleanup
@@ -646,6 +690,14 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
 
   private getReconnectDelaysMs(): readonly number[] { // 获取当前生效的重连退避数组（默认 1s/3s/9s）
     return this.testHooks.reconnectDelaysMs ?? DEFAULT_MCP_RECONNECT_DELAYS_MS;
+  }
+
+  private getHealthCheckIntervalMs(): number { // 获取当前生效的 HTTP/SSE 周期探活间隔（默认 30s）
+    return this.testHooks.healthCheckIntervalMs ?? DEFAULT_MCP_HEALTH_CHECK_INTERVAL_MS;
+  }
+
+  private getHealthCheckTimeoutMs(): number { // 获取当前生效的单次轻量探活超时（默认 5s）
+    return this.testHooks.healthCheckTimeoutMs ?? DEFAULT_MCP_HEALTH_CHECK_TIMEOUT_MS;
   }
 
   private getLiveServer(serverId: string): McpStoredServer | null { // 从热缓存 ConfigStore 读取指定上游最新配置
@@ -696,6 +748,73 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     if (timer) {
       clearTimeout(timer);
       this.reconnectTimers.delete(serverId);
+    }
+  }
+
+  private stopHealthCheck(serverId: string, onlyForConn?: ActiveUpstreamConnection): void { // 停止并清理指定上游的周期探活定时器
+    const entry = this.healthCheckTimers.get(serverId);
+    if (!entry) return;
+    if (onlyForConn && entry.conn !== onlyForConn) return; // 避免旧连接收尾误清已替换新连接的探活定时器
+    clearTimeout(entry.timer);
+    this.healthCheckTimers.delete(serverId);
+  }
+
+  private startHealthCheck(conn: ActiveUpstreamConnection): void { // 为已连接的 HTTP/SSE 上游启动周期性轻量探活（绝不刷新 lastUsedAt）
+    if (conn.transportKind !== "http" && conn.transportKind !== "sse") return;
+    if (this.disposed || conn.closedByHub) return;
+    const intervalMs = this.getHealthCheckIntervalMs();
+    if (intervalMs <= 0) return;
+
+    this.stopHealthCheck(conn.serverId);
+    const scheduleNext = () => {
+      if (this.disposed || conn.closedByHub || this.connections.get(conn.serverId) !== conn) {
+        this.stopHealthCheck(conn.serverId, conn);
+        return;
+      }
+      const timer = setTimeout(() => {
+        const current = this.healthCheckTimers.get(conn.serverId);
+        if (current && current.timer === timer) {
+          this.healthCheckTimers.delete(conn.serverId);
+        }
+        void this.runHealthCheckOnce(conn).then((alive) => {
+          if (alive) {
+            scheduleNext();
+          }
+        });
+      }, intervalMs);
+      timer.unref?.(); // 探活定时器严禁阻塞进程退出
+      this.healthCheckTimers.set(conn.serverId, { conn, timer });
+    };
+    scheduleNext();
+  }
+
+  private async runHealthCheckOnce(conn: ActiveUpstreamConnection): Promise<boolean> { // 执行单次受控超时轻量 ping 探活（不刷新 lastUsedAt，不阻断空闲回收）
+    if (this.disposed || conn.closedByHub || this.connections.get(conn.serverId) !== conn) return false;
+    const live = this.getLiveServer(conn.serverId);
+    if (!live || !live.enabled || live.configRevision !== conn.configRevision) return false;
+
+    const probeTimeoutMs = this.getHealthCheckTimeoutMs();
+    const controller = new AbortController();
+    try {
+      await withTimeout(
+        conn.client.ping({ signal: controller.signal, timeout: probeTimeoutMs }),
+        probeTimeoutMs,
+        `MCP upstream '${conn.serverId}' health check ping timed out after ${probeTimeoutMs}ms`,
+      );
+      this.testHooks.onHealthCheckResult?.({ serverId: conn.serverId, ok: true });
+      return !this.disposed && !conn.closedByHub && this.connections.get(conn.serverId) === conn;
+    } catch (err) {
+      controller.abort();
+      // 若远端明确返回 JSON-RPC -32601 (Method not found)，说明网络连通且服务存活，仅未实现 ping
+      const rpcCode = (err as { code?: unknown })?.code;
+      if (rpcCode === -32601) {
+        this.testHooks.onHealthCheckResult?.({ serverId: conn.serverId, ok: true });
+        return !this.disposed && !conn.closedByHub && this.connections.get(conn.serverId) === conn;
+      }
+      const safeMsg = this.redactor.redactString((err as Error)?.message ?? "health check failed");
+      this.testHooks.onHealthCheckResult?.({ serverId: conn.serverId, ok: false, error: safeMsg });
+      this.handleUnexpectedDisconnect(conn, `MCP upstream '${conn.serverId}' health check failed: ${safeMsg}`);
+      return false;
     }
   }
 
@@ -774,6 +893,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
 
   private async closeConnectionHandle(conn: ActiveUpstreamConnection): Promise<void> { // 彻底关闭单个上游连接并按进程组树级回收 stdio 父子进程（修复 S11）
     conn.closedByHub = true; // 标记为主动关闭以抑制意外退出重连逻辑
+    this.stopHealthCheck(conn.serverId, conn); // 停止该连接绑定的周期探活定时器
     try {
       await conn.client.close(); // 优雅关闭 MCP Client 与底层 Transport
     } catch {
@@ -802,10 +922,39 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     return true; // 返回已采纳
   }
 
-  private scheduleStdioReconnect(serverId: string, failedRevision: number): void { // stdio 意外退出后按 1s/3s/9s 最多重连 3 次，超限标 offline
+  private handleUnexpectedDisconnect(conn: ActiveUpstreamConnection, reason: string): void { // 统一幂等处理 stdio/http/sse 意外断连：清理失效连接与探活并触发退避重连
+    if (this.disposed || conn.closedByHub) return;
+    conn.closedByHub = true; // 立即置位，确保后续同连接 onerror/onclose 绝不重复计数
+    this.stopHealthCheck(conn.serverId, conn); // 立即停止该失效连接的探活定时器
+    if (this.connections.get(conn.serverId) === conn) {
+      this.connections.delete(conn.serverId); // 摘除失效句柄
+    }
+    if (conn.transport instanceof ProcessGroupStdioTransport) { // 包装器先退出时回收脱离会话的后代
+      void conn.transport.close().catch(() => undefined).finally(() => { // 与后续停用、替换及卸载共用在途清理
+        if (conn.instanceTag) {
+          this.trackedStdioInstances.get(conn.serverId)?.delete(conn.instanceTag);
+        }
+      });
+    } else {
+      void this.closeConnectionHandle(conn).catch(() => undefined); // 异步清理已断连的 HTTP/SSE 底层资源
+    }
+    const live = this.getLiveServer(conn.serverId);
+    if (!live || !live.enabled || live.configRevision !== conn.configRevision) {
+      return; // 旧修订或已停用/删除连接断连不得覆写新修订状态
+    }
+    this.setRuntimeState(conn.serverId, {
+      status: "degraded",
+      reconnecting: true,
+      lastError: reason,
+      pid: null,
+    });
+    this.scheduleReconnect(conn.serverId, conn.configRevision); // 统一按 1s/3s/9s 退避最多重连 3 次
+  }
+
+  private scheduleReconnect(serverId: string, failedRevision: number): void { // stdio / http / sse 断连后按 1s/3s/9s 最多重连 3 次，超限标 offline
     if (this.disposed) return; // 池已销毁不再重连
     const live = this.getLiveServer(serverId); // 确认服务仍存在、启用且为同修订版本
-    if (!live || !live.enabled || live.transport !== "stdio" || live.configRevision !== failedRevision) {
+    if (!live || !live.enabled || live.configRevision !== failedRevision) {
       return; // 已删除、停用或版本已切换，禁止重连旧端（TC-019）
     }
 
@@ -814,11 +963,14 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     const nextAttempt = (currentState?.reconnectAttempts ?? 0) + 1; // 计算下一次重连序号
 
     if (nextAttempt > delays.length) { // 超过 3 次重连上限 -> 标 offline，等待手动 pcc.mcp.restart_server
+      this.cancelReconnectTimer(serverId);
+      this.stopHealthCheck(serverId);
       this.setRuntimeState(serverId, {
         status: "offline",
+        reconnecting: false,
         reconnectAttempts: delays.length,
         pid: null,
-        lastError: `stdio 上游 '${serverId}' 连续重连 ${delays.length} 次失败，已离线等待手动重启`,
+        lastError: `${live.transport} 上游 '${serverId}' 连续重连 ${delays.length} 次失败，已离线等待手动重启`,
       });
       return;
     }
@@ -826,6 +978,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     const delayMs = delays[nextAttempt - 1]; // 提取当前退避等待时间
     this.setRuntimeState(serverId, {
       status: "degraded",
+      reconnecting: true,
       reconnectAttempts: nextAttempt,
       pid: null,
     });
@@ -851,19 +1004,31 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
       if (active && active.configRevision === expectedRevision && !active.closedByHub) {
         this.setRuntimeState(serverId, {
           status: "ready",
+          reconnecting: false,
           reconnectAttempts: 0,
           lastError: null,
         });
       }
     } catch (err) {
+      if (this.disposed) return;
+      const latest = this.getLiveServer(serverId);
+      if (!latest || !latest.enabled || latest.configRevision !== expectedRevision) return; // 竞态变更/停用不再覆写状态
+      if (this.connections.has(serverId) || this.reconnectTimers.has(serverId)) {
+        return; // 已恢复活跃连接或已由 handleUnexpectedDisconnect 调度下一次重连，严禁回退计数或双调度
+      }
+      const currentState = this.runtimeStates.get(serverId);
+      if (currentState?.status === "offline" && !currentState.reconnecting) {
+        return; // 已在本次断连中达到重连上限转入 offline，不回退覆盖
+      }
       const msg = this.redactor.redactString((err as Error)?.message ?? "reconnect failed");
       this.setRuntimeState(serverId, {
         status: "degraded",
-        reconnectAttempts: attempt,
+        reconnecting: true,
+        reconnectAttempts: Math.max(currentState?.reconnectAttempts ?? 0, attempt),
         lastError: msg,
         pid: null,
       });
-      this.scheduleStdioReconnect(serverId, expectedRevision); // 失败则继续下一次退避或进入 offline
+      this.scheduleReconnect(serverId, expectedRevision); // 失败则继续下一次退避或进入 offline
     }
   }
 
@@ -913,49 +1078,55 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
         throw new Error(`MCP upstream '${server.serverId}' superseded during connect (rev ${fetchRevision})`);
       }
 
-      // 绑定下游意外断连监听并串联 SDK Protocol.connect 注册的默认 onclose（保障挂起请求即时 reject 与超时器清理）
+      // 绑定下游意外断连监听并串联 SDK Protocol.connect 注册的默认 onclose/onerror（保障挂起请求即时 reject 与断连自愈）
       const prevOnClose = transport.onclose; // 保留 Protocol.connect 已挂载的默认断连处理函数
       transport.onclose = () => {
         prevOnClose?.(); // 先触发 SDK 内部 _onclose 清理挂起响应与定时器
-        if (conn.closedByHub || this.disposed) return; // 主动淘汰或停服不触发重连
-        if (this.connections.get(server.serverId) === conn) {
-          this.connections.delete(server.serverId); // 摘除失效句柄
-        }
-        if (transport instanceof ProcessGroupStdioTransport) { // 包装器先退出时回收脱离会话的后代
-          void transport.close().catch(() => undefined).finally(() => { // 与后续停用、替换及卸载共用在途清理
-            if (conn.instanceTag) {
-              this.trackedStdioInstances.get(server.serverId)?.delete(conn.instanceTag);
-            }
-          });
-        }
         const stderrNote = stderrChunks.length > 0 ? ` (${stderrChunks[stderrChunks.length - 1]})` : "";
-        this.setRuntimeState(server.serverId, {
-          status: server.transport === "stdio" ? "degraded" : "offline",
-          lastError: `MCP upstream '${server.serverId}' disconnected unexpectedly${stderrNote}`,
-          pid: null,
-        });
-        if (server.transport === "stdio") { // stdio 崩溃触发 1s/3s/9s 有限重连
-          this.scheduleStdioReconnect(server.serverId, fetchRevision);
-        }
+        this.handleUnexpectedDisconnect(
+          conn,
+          `MCP upstream '${server.serverId}' disconnected unexpectedly${stderrNote}`,
+        );
       };
+
+      if (server.transport === "http" || server.transport === "sse") { // HTTP/SSE 底层传输网络错误即时清理并触发退避重连
+        const prevOnError = transport.onerror;
+        transport.onerror = (err: Error) => {
+          prevOnError?.(err);
+          if (conn.closedByHub || this.disposed) return;
+          if (isNetworkDisconnectError(err)) {
+            this.handleUnexpectedDisconnect(
+              conn,
+              `MCP upstream '${server.serverId}' transport disconnected: ${err.message}`,
+            );
+          }
+        };
+      }
 
       // 订阅上游主动推送的 notifications/tools/list_changed，及时按当前修订号刷新缓存
       client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
         if (conn.closedByHub || this.disposed) return;
         try {
           await this.fetchAndCacheTools(conn); // 重新拉取并按 configRevision 核验写入
-        } catch {
+        } catch (err) {
+          if ((conn.transportKind === "http" || conn.transportKind === "sse") && isNetworkDisconnectError(err)) {
+            const safeErr = this.redactor.redactString((err as Error)?.message ?? "tools/list disconnected");
+            this.handleUnexpectedDisconnect(conn, safeErr);
+          }
           // 单上游刷新失败隔离不波及其他上游
         }
       });
 
+      this.cancelReconnectTimer(server.serverId); // 成功建连后取消任何残余旧重连定时器
       this.connections.set(server.serverId, conn); // 存入单实例复用连接池
       this.setRuntimeState(server.serverId, {
         status: "ready",
+        reconnecting: false,
         lastError: null,
         lastUsedAt: this.clock.monotonicNow(),
         pid: stdioPid,
       });
+      this.startHealthCheck(conn); // 对已连接的 HTTP/SSE 上游启动周期性轻量探活（不刷新 lastUsedAt）
       return conn;
     } catch (err) {
       const stdioPid = transport instanceof ProcessGroupStdioTransport ? transport.pid : null;
@@ -966,11 +1137,15 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
       await this.closeConnectionHandle(conn); // 建连失败立即清理句柄与整棵子进程树
       const stderrNote = stderrChunks.length > 0 ? ` | stderr: ${stderrChunks[stderrChunks.length - 1]}` : "";
       const safeErr = this.redactor.redactString(`${(err as Error)?.message ?? String(err)}${stderrNote}`);
-      this.setRuntimeState(server.serverId, {
-        status: "offline",
-        lastError: safeErr,
-        pid: null,
-      });
+      const live = this.getLiveServer(server.serverId);
+      if (!this.disposed && live?.enabled && live.configRevision === fetchRevision && !this.connections.has(server.serverId)) {
+        this.setRuntimeState(server.serverId, {
+          status: preserveReconnectCount ? "degraded" : "offline",
+          reconnecting: preserveReconnectCount,
+          lastError: safeErr,
+          pid: null,
+        });
+      }
       throw new Error(safeErr); // 向上抛脱敏异常
     }
   }
@@ -1084,7 +1259,15 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
       if (options.forceRefreshTools || !this.cache.getTools(server.serverId, server.configRevision).length) {
         const cached = this.cache.get(server.serverId);
         if (options.forceRefreshTools || !cached || cached.configRevision !== server.configRevision) {
-          await this.fetchAndCacheTools(existing); // 补齐或强制刷新工具缓存
+          try {
+            await this.fetchAndCacheTools(existing); // 补齐或强制刷新工具缓存
+          } catch (err) {
+            if ((existing.transportKind === "http" || existing.transportKind === "sse") && isNetworkDisconnectError(err)) {
+              const safeMsg = this.redactor.redactString((err as Error)?.message ?? "tools/list disconnected");
+              this.handleUnexpectedDisconnect(existing, safeMsg);
+            }
+            throw err;
+          }
         }
       }
       return existing;
@@ -1101,6 +1284,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
       return existingInFlight.promise;
     }
     const inflightPromise = (async () => {
+      const fetchRevision = server.configRevision;
       const conn = await this.connectInternal(server, options.preserveReconnectCount ?? false);
       try {
         await this.fetchAndCacheTools(conn); // 建连成功后立即拉取并缓存当前修订版工具元数据
@@ -1110,11 +1294,25 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
           this.connections.delete(server.serverId);
         }
         const safeMsg = this.redactor.redactString((err as Error)?.message ?? "tools/list failed");
-        this.setRuntimeState(server.serverId, {
-          status: "offline",
-          lastError: safeMsg,
-          pid: null,
-        });
+        const live = this.getLiveServer(server.serverId);
+        const currentState = this.runtimeStates.get(server.serverId);
+        const handledByReconnectFlow =
+          Boolean(options.preserveReconnectCount) &&
+          (this.reconnectTimers.has(server.serverId) || (currentState?.status === "offline" && !currentState.reconnecting));
+        if (
+          !this.disposed &&
+          live?.enabled &&
+          live.configRevision === fetchRevision &&
+          !this.connections.has(server.serverId) &&
+          !handledByReconnectFlow
+        ) {
+          this.setRuntimeState(server.serverId, {
+            status: options.preserveReconnectCount ? "degraded" : "offline",
+            reconnecting: Boolean(options.preserveReconnectCount),
+            lastError: safeMsg,
+            pid: null,
+          });
+        }
         throw new Error(safeMsg);
       }
       return conn;
@@ -1156,11 +1354,16 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     } catch (err) {
       controller.abort(); // 超时或异常立即中止挂起请求，绝不重放
       const safeMessage = this.redactor.redactString((err as Error)?.message ?? "MCP upstream call failed");
-      const isTimeout = safeMessage.toLowerCase().includes("timed out") || safeMessage.toLowerCase().includes("timeout");
-      this.setRuntimeState(server.serverId, {
-        status: isTimeout ? "degraded" : "offline",
-        lastError: safeMessage,
-      });
+      if ((server.transport === "http" || server.transport === "sse") && isNetworkDisconnectError(err)) {
+        // HTTP/SSE 命中网络断连错误时清理失效连接并触发退避重连自愈（不永久标死 offline，仍抛本次错误零盲重放）
+        this.handleUnexpectedDisconnect(conn, safeMessage);
+      } else {
+        const isTimeout = safeMessage.toLowerCase().includes("timed out") || safeMessage.toLowerCase().includes("timeout");
+        this.setRuntimeState(server.serverId, {
+          status: isTimeout ? "degraded" : "offline",
+          lastError: safeMessage,
+        });
+      }
       throw new Error(safeMessage); // 向上抛脱敏故障，其他上游 100% 隔离不受影响
     }
   }
@@ -1170,6 +1373,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
    */
   async invalidateServer(serverId: string, options: { clearCache?: boolean; resetReconnectCount?: boolean } = {}): Promise<void> {
     this.cancelReconnectTimer(serverId); // 立即停止挂起中的旧重连定时器
+    this.stopHealthCheck(serverId); // 立即停止周期探活定时器
     this.connectInFlight.delete(serverId); // 解除旧修订版本在途建连占位防后续新版本误挂起
     for (const key of [...this.discoveryInFlight.keys()]) { // 清理该上游旧版本在途按需发现键（修复 S08）
       if (key.startsWith(`${serverId}:`)) {
@@ -1226,6 +1430,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
       const lastUsed = state?.lastUsedAt ?? 0;
       if (now - lastUsed >= idleLimit) { // 达到空闲阈值关闭底层连接释放资源
         this.connections.delete(serverId);
+        this.stopHealthCheck(serverId, conn); // 空闲回收同步清理探活定时器
         await this.closeConnectionHandle(conn);
         this.setRuntimeState(serverId, { pid: null });
         reaped += 1;
@@ -1438,6 +1643,10 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
       clearTimeout(timer);
     }
     this.reconnectTimers.clear();
+    for (const entry of this.healthCheckTimers.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.healthCheckTimers.clear();
     this.discoveryInFlight.clear(); // 清理所有在途按需发现记录（修复 S08）
     const conns = [...this.connections.values()];
     this.connections.clear();

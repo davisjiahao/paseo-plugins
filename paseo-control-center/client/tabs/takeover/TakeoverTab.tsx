@@ -14,6 +14,11 @@ import {
 } from "../../shell/primitives"; // 引入 T01 公共无重描边 UI 原语
 import { derivePccTheme, getToneTint } from "../../shell/theme-derive"; // 引入 T01 亮/暗派生色引擎
 import {
+  formatShortTxId,
+  isRestoreBlockedByTxReconcile,
+  type TxReconcileState,
+} from "../../shell/takeover-tx-reconcile"; // 引入 P3-B2 还原事务对账状态辅助
+import {
   PCC_FONT_SIZE,
   PCC_FONT_WEIGHT,
   PCC_RADIUS,
@@ -40,6 +45,9 @@ export interface TakeoverTabProps extends ClientTabProps { // 支持由壳层注
   readonly targets?: readonly TargetInspection[]; // 壳层共享的 6 目标探测列表
   readonly snapshots?: readonly SnapshotSummary[]; // 壳层共享的快照清单
   readonly restoreBanner?: string | null; // 最近一次还原结果提示横幅
+  readonly restoreTxReconcile?: TxReconcileState | null; // P3-B2：还原超时/未知态对账状态
+  readonly onReconcileRestoreTx?: (txId: string) => void; // P3-B2：手动查询还原交易终态回调
+  readonly onDismissRestoreBanner?: () => void; // P3-B2：关闭还原提示横幅并清除旧对账状态
   readonly loading?: boolean; // 可选外部加载态
   readonly onPreviewTakeover?: (target: TargetInspection) => void; // 打开接管预览弹窗回调
   readonly onRestoreTarget?: (target: TargetInspection, snapshot: SnapshotSummary) => void | Promise<void>; // 执行一键还原回调
@@ -54,6 +62,9 @@ export function TakeoverTab({ // 工具接管专页主组件
   targets: providedTargets,
   snapshots: providedSnapshots,
   restoreBanner = null,
+  restoreTxReconcile = null,
+  onReconcileRestoreTx,
+  onDismissRestoreBanner,
   loading: providedLoading = false,
   onPreviewTakeover,
   onRestoreTarget,
@@ -203,20 +214,93 @@ export function TakeoverTab({ // 工具接管专页主组件
         </Text>
       </View>
 
-      {/* 2. 最近一次一键还原结果柔和提示横幅 */}
+      {/* 2. 最近一次一键还原结果柔和提示横幅（支持 P3-B2 还原事务对账状态与手动查询终态） */}
       {restoreBanner && (
         <View
           testID="pcc-restore-result"
           style={[
             styles.restoreBanner,
             {
-              backgroundColor: derived.tintAccent,
+              backgroundColor: restoreTxReconcile?.outcome
+                ? getToneTint(derived, restoreTxReconcile.outcome.tone).bg
+                : derived.tintAccent,
               borderColor: derived.borderSubtle,
             },
           ]}
         >
-          <Icon name="CheckCircle2" size={15} color={theme.colors.accent} />
-          <Text style={[styles.restoreBannerText, { color: theme.colors.foreground }]}>{restoreBanner}</Text>
+          <Icon
+            name={restoreTxReconcile?.txId ? "Clock" : "CheckCircle2"}
+            size={15}
+            color={
+              restoreTxReconcile?.outcome
+                ? getToneTint(derived, restoreTxReconcile.outcome.tone).fg
+                : theme.colors.accent
+            }
+          />
+          <View style={styles.restoreBannerBody}>
+            {restoreTxReconcile?.txId && (
+              <View style={styles.restoreReconcileMeta}>
+                <StatusPill
+                  theme={theme}
+                  tone={restoreTxReconcile.outcome?.tone ?? "accent"}
+                  label={
+                    restoreTxReconcile.reconciling && !restoreTxReconcile.outcome
+                      ? "对账中"
+                      : (restoreTxReconcile.outcome?.badgeLabel ?? "待对账")
+                  }
+                />
+                <Text style={[styles.cliPath, { color: theme.colors.foregroundMuted }]}>
+                  事务短码：{formatShortTxId(restoreTxReconcile.txId)}
+                </Text>
+              </View>
+            )}
+            <Text style={[styles.restoreBannerText, { color: theme.colors.foreground }]}>{restoreBanner}</Text>
+          </View>
+          {restoreTxReconcile?.txId &&
+            onReconcileRestoreTx &&
+            (restoreTxReconcile.reconciling ||
+              !restoreTxReconcile.outcome ||
+              restoreTxReconcile.outcome.canManualReconcile) && (
+              <Pressable
+                testID="pcc-restore-tx-reconcile-btn"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: restoreTxReconcile.reconciling }}
+                disabled={restoreTxReconcile.reconciling}
+                onPress={() => onReconcileRestoreTx(restoreTxReconcile.txId!)}
+                style={({ pressed }) => [
+                  styles.restoreReconcileBtn,
+                  {
+                    borderColor: derived.borderStrong,
+                    backgroundColor: theme.colors.surface1,
+                    opacity: restoreTxReconcile.reconciling ? 0.55 : pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <Icon name="RefreshCw" size={12} color={theme.colors.accent} />
+                <Text style={[styles.restoreReconcileBtnText, { color: theme.colors.accent }]}>
+                  {restoreTxReconcile.reconciling ? "查询中..." : "查询交易终态"}
+                </Text>
+              </Pressable>
+            )}
+          {onDismissRestoreBanner && (
+            <Pressable
+              testID="pcc-restore-banner-dismiss-btn"
+              accessibilityRole="button"
+              accessibilityLabel="关闭还原提示"
+              onPress={onDismissRestoreBanner}
+              style={({ pressed }) => [
+                styles.restoreReconcileBtn,
+                {
+                  borderColor: derived.borderSubtle,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+            >
+              <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+              <Text style={[styles.restoreReconcileBtnText, { color: theme.colors.foregroundMuted }]}>关闭</Text>
+            </Pressable>
+          )}
         </View>
       )}
 
@@ -389,6 +473,7 @@ export function TakeoverTab({ // 工具接管专页主组件
                         icon="RotateCcw"
                         label="还原"
                         size={13}
+                        disabled={isRestoreBlockedByTxReconcile(restoreTxReconcile, target.targetId)}
                         title={`从快照还原 ${target.displayName}`}
                         accessibilityLabel={`还原 ${target.displayName}`}
                         testID={`pcc-restore-btn-${target.targetId}`}
@@ -480,16 +565,40 @@ const styles = StyleSheet.create({
   restoreBanner: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: PCC_SPACING.sm,
     borderRadius: PCC_RADIUS.item,
     borderWidth: 1,
     paddingHorizontal: PCC_SPACING.md,
     paddingVertical: 10,
   },
+  restoreBannerBody: {
+    flex: 1,
+    minWidth: 180,
+    gap: 4,
+  },
+  restoreReconcileMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+  },
   restoreBannerText: {
     fontSize: PCC_FONT_SIZE.body,
     lineHeight: 17,
-    flex: 1,
+  },
+  restoreReconcileBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 28,
+    paddingHorizontal: 10,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  restoreReconcileBtnText: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
   },
   targetGrid: {
     flexDirection: "row",

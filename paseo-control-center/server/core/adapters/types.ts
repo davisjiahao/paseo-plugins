@@ -1,4 +1,6 @@
+import crypto from "node:crypto"; // 引入常量时间 Token 校验所需哈希与 timingSafeEqual
 import fs from "node:fs/promises"; // 引入只读文件读取 API
+import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入本机 Magpie 3425 端点判定
 import type {
   DimensionStatus,
   FileVersionAnchor,
@@ -141,7 +143,7 @@ export interface ClientAdapter { // 6 个受管客户端适配器统一契约（
   readonly displayName: string; // 面向 UI 展示名称
   readonly applicableDimensions: readonly TakeoverDimension[]; // 该目标适用接管维度（agy:["mcp"], paseo:["providers"], 其余双维）
   getManagedFiles(dimensions?: readonly TakeoverDimension[]): string[]; // 返回指定维度（或全部）涉及的目标配置文件绝对路径列表
-  inspect(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection>; // 只读探测六态、有效配置指纹与 Magpie 引用（零写盘）
+  inspect(activePort: number, gatewayTokenEpoch: number, expectedGatewayToken?: string): Promise<TargetInspection>; // 只读探测六态、有效配置指纹、Token 一致性与 Magpie 引用（零写盘）
   previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult>; // 只读生成预期文件锚点与脱敏 Diff（零写盘）
   applyTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<void>; // 按最小有效写入集逐文件原子落盘
   verifyEffectiveConfig(
@@ -153,7 +155,65 @@ export interface ClientAdapter { // 6 个受管客户端适配器统一契约（
   resolveEffectiveProbes?(activePort: number): Promise<EffectiveProbeDescriptor[]>; // 按目标真实磁盘配置与环境变量解析退场探测端点与凭据（修复 S12）
 }
 
-export function resolveTokenFromConfigValue( // 按各客户端真实语法（${VAR} / {env:VAR} / Bearer / 静态明文）解析实际生效 Token（修复 S04 与 S12）
+const LOOPBACK_MCP_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]); // 判定本地历史 Magpie MCP 的回环主机集合
+
+function extractEntryUrl(entry: Record<string, unknown>): string | undefined { // 统一提取 MCP 条目中的 url 或 serverUrl
+  if (typeof entry.url === "string" && entry.url.trim().length > 0) return entry.url.trim();
+  if (typeof entry.serverUrl === "string" && entry.serverUrl.trim().length > 0) return entry.serverUrl.trim();
+  return undefined;
+}
+
+function isLoopbackUrl(url: string): boolean { // 判断 URL 是否指向本机回环地址
+  try {
+    const parsed = new URL(url.trim());
+    return LOOPBACK_MCP_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return /(?:^|\/\/)(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:[/?#]|$)/i.test(url.trim());
+  }
+}
+
+/**
+ * 判断 MCP 条目是否为可安全清理的历史本地 Magpie 托管条目：
+ * 1) 任意名称只要 URL 指向本机 Magpie 3425 即判定为 legacy Magpie；
+ * 2) 仅当名称为 magpie 且端点/命令确属本地历史 Magpie 特征时才清理，绝不误删用户指向远端非 Magpie 服务的同名条目。
+ */
+export function isLegacyMagpieMcpEntry(name: string, entry: unknown): boolean {
+  const rec = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : null;
+  const url = rec ? extractEntryUrl(rec) : undefined;
+  if (isMagpieUrl(url)) return true; // 任意条目名指向本机 3425 均属于活动 Magpie 残留
+  if (name.trim().toLowerCase() !== "magpie") return false; // 非同名且未指向 3425 不清理
+  if (!rec) return false; // 未知结构不做盲删
+
+  if (url) { // 同名且带 URL：仅本地回环端点才视为历史 Magpie，远端服务必须保留
+    return isLoopbackUrl(url);
+  }
+
+  // 同名无 URL 的本地/stdio 条目（如 OpenCode type:"local" 或 stdio command）：视为历史本地 Magpie 可安全清理
+  if (rec.type === "local") return true;
+  if (typeof rec.command === "string" && rec.command.trim().length > 0) return true;
+  if (Array.isArray(rec.command) && rec.command.some((part) => typeof part === "string" && part.trim().length > 0)) {
+    return true;
+  }
+  return false;
+}
+
+export function constantTimeTokenEqual(a: string, b: string): boolean { // 使用 SHA-256 归一化后执行常量时间比对，避免长度与字节时序泄露
+  const digestA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const digestB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+export type GatewayTokenVerifyStatus = "matched" | "env_unset" | "token_mismatch" | "missing";
+
+export interface GatewayTokenVerifyResult { // 网关 Token 校验结果（绝不含任何明文 Token）
+  readonly ok: boolean;
+  readonly status: GatewayTokenVerifyStatus;
+  readonly source: "env" | "inline" | "none";
+  readonly envVar?: string;
+  readonly reason?: string;
+}
+
+export function resolveTokenFromConfigValue( // 按各客户端真实语法（${VAR} / $VAR / {env:VAR} / Bearer / 静态明文）解析实际生效 Token（修复 S04 与 S12）
   rawValue: string | undefined,
   env: NodeJS.ProcessEnv,
 ): { token: string; source: "env" | "inline"; envVar?: string } | null {
@@ -162,10 +222,15 @@ export function resolveTokenFromConfigValue( // 按各客户端真实语法（${
   if (!trimmed) return null; // 空串视为无凭据
   const withoutBearer = /^Bearer\s+/i.test(trimmed) ? trimmed.replace(/^Bearer\s+/i, "").trim() : trimmed; // 剥离可选 Bearer 前缀
   if (!withoutBearer) return null; // 仅有 Bearer 前缀无令牌体视为无效
-  const dollarMatch = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(withoutBearer); // 匹配 Claude/Pi 风格 ${VAR} 占位符
-  if (dollarMatch?.[1]) { // 按真实环境解析 ${VAR}
-    const envVar = dollarMatch[1]; // 提取环境变量名
+  const dollarBraceMatch = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(withoutBearer); // 匹配 Claude/Pi 风格 ${VAR} 占位符
+  if (dollarBraceMatch?.[1]) { // 按真实环境解析 ${VAR}
+    const envVar = dollarBraceMatch[1]; // 提取环境变量名
     return { token: env[envVar]?.trim() ?? "", source: "env", envVar }; // 返回当前环境解析值（缺失为空串）
+  }
+  const bareDollarMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(withoutBearer); // 匹配 $VAR 占位符
+  if (bareDollarMatch?.[1]) {
+    const envVar = bareDollarMatch[1];
+    return { token: env[envVar]?.trim() ?? "", source: "env", envVar };
   }
   const braceEnvMatch = /^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(withoutBearer); // 匹配 OpenCode 风格 {env:VAR} 占位符
   if (braceEnvMatch?.[1]) { // 按真实环境解析 {env:VAR}
@@ -173,6 +238,65 @@ export function resolveTokenFromConfigValue( // 按各客户端真实语法（${
     return { token: env[envVar]?.trim() ?? "", source: "env", envVar }; // 返回当前环境解析值（缺失为空串）
   }
   return { token: withoutBearer, source: "inline" }; // 非占位符视为静态内联 Token
+}
+
+/**
+ * 统一常量时间校验客户端配置中的网关 Token（支持 ${VAR} / $VAR / {env:VAR} 与内联 Bearer/明文），
+ * 绝不在返回值或原因中回显任何明文 Token。
+ */
+export function verifyGatewayBearerToken(
+  configuredHeaderOrToken: string | undefined,
+  expectedGatewayToken: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): GatewayTokenVerifyResult {
+  const resolved = resolveTokenFromConfigValue(configuredHeaderOrToken, env);
+  if (!resolved) {
+    return {
+      ok: false,
+      status: "missing",
+      source: "none",
+      reason: "未配置有效网关 Token",
+    };
+  }
+  if (resolved.source === "env") {
+    if (!resolved.token) {
+      return {
+        ok: false,
+        status: "env_unset",
+        source: "env",
+        envVar: resolved.envVar,
+        reason: `环境变量 ${resolved.envVar} 未设置或为空（待生效）`,
+      };
+    }
+    if (expectedGatewayToken && !constantTimeTokenEqual(resolved.token, expectedGatewayToken)) {
+      return {
+        ok: false,
+        status: "token_mismatch",
+        source: "env",
+        envVar: resolved.envVar,
+        reason: `环境变量 ${resolved.envVar} 中的网关 Token 与当前本地网关不一致（token_mismatch）`,
+      };
+    }
+    return {
+      ok: true,
+      status: "matched",
+      source: "env",
+      envVar: resolved.envVar,
+    };
+  }
+  if (expectedGatewayToken && !constantTimeTokenEqual(resolved.token, expectedGatewayToken)) {
+    return {
+      ok: false,
+      status: "token_mismatch",
+      source: "inline",
+      reason: "内联网关 Token 与当前本地网关不一致（token_mismatch）",
+    };
+  }
+  return {
+    ok: true,
+    status: "matched",
+    source: "inline",
+  };
 }
 
 function registerSecretValue(redactor: Redactor, rawValue: unknown): void { // 注册敏感字符串及其去 Bearer 裸凭据体到本次预览作用域脱敏器

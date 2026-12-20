@@ -10,7 +10,9 @@ export const DEFAULT_REGISTERED_MCP_AGENTS = ["agy", "codex", "claude", "pi", "o
 export const DEFAULT_MCP_INIT_TIMEOUT_MS = 15_000; // 上游初始化默认超时 15s（03 §4.5）
 export const DEFAULT_MCP_CALL_TIMEOUT_MS = 60_000; // 单次工具调用默认超时 60s（03 §4.5）
 export const DEFAULT_MCP_IDLE_TIMEOUT_MS = 10 * 60_000; // 上游连接空闲回收默认阈值 10m（03 §4.5）
-export const DEFAULT_MCP_RECONNECT_DELAYS_MS: readonly number[] = [1_000, 3_000, 9_000]; // stdio 崩溃有限重连退避序列（1s/3s/9s，共 3 次）
+export const DEFAULT_MCP_RECONNECT_DELAYS_MS: readonly number[] = [1_000, 3_000, 9_000]; // 上游（stdio/http/sse）断连有限重连退避序列（1s/3s/9s，共 3 次）
+export const DEFAULT_MCP_HEALTH_CHECK_INTERVAL_MS = 30_000; // HTTP/SSE 已连接上游周期性轻量探活默认间隔 30s
+export const DEFAULT_MCP_HEALTH_CHECK_TIMEOUT_MS = 5_000; // HTTP/SSE 单次轻量探活默认超时 5s
 
 export interface McpStoredServer { // 存入 ConfigStore("mcp").servers 的单条非敏感 MCP 上游配置（绝不含明文凭据）
   serverId: string; // 上游唯一标识
@@ -61,10 +63,11 @@ export interface McpCacheDocument { // mcp-cache.json 顶层持久化文档
 }
 
 export interface McpServerRuntimeSnapshot { // 上游连接池内存运行态快照（供 RPC 与 UI 展示）
-  status: McpServerRuntimeStatus; // 当前运行态
+  status: McpServerRuntimeStatus; // 当前运行态（严格保持 McpServerViewSchema 5 态兼容）
   lastError: string | null; // 经 Redactor 脱敏后的最近错误摘要
   reconnectAttempts: number; // 当前连续失败重连次数
-  lastUsedAt: number; // 最近一次活跃的单调时间戳
+  reconnecting?: boolean; // 内部退避重连进行中标记（对外仍以 5 态 degraded/connecting 展示）
+  lastUsedAt: number; // 最近一次业务活跃的单调时间戳（周期探活不得刷新此值）
   pid: number | null; // 若为 stdio 上游且进程存活则记录 PID
 }
 
@@ -76,12 +79,15 @@ export interface ResolvedAllowedTool { // 经 EndpointAuthorizer 授权通过的
   tool: Tool; // 原始 MCP Tool 定义（保留 description 与 inputSchema）
 }
 
-export interface McpHubTestHooks { // 仅供测试注入的可控超时与迟到回包观测接缝（生产默认全未设置）
+export interface McpHubTestHooks { // 仅供测试注入的可控超时、探活与迟到回包观测接缝（生产默认全未设置）
   initTimeoutMs?: number; // 覆盖上游初始化超时
   callTimeoutMs?: number; // 覆盖单次工具调用超时（如 TC-016 注入 80ms）
   idleTimeoutMs?: number; // 覆盖空闲回收阈值
-  reconnectDelaysMs?: readonly number[]; // 覆盖 stdio 重连退避毫秒数组（供确定性测试验证 3 次重连与离线）
+  reconnectDelaysMs?: readonly number[]; // 覆盖 stdio/http/sse 重连退避毫秒数组（供确定性测试验证 3 次重连与离线）
+  healthCheckIntervalMs?: number; // 覆盖 HTTP/SSE 周期探活间隔毫秒数（<=0 时禁用）
+  healthCheckTimeoutMs?: number; // 覆盖 HTTP/SSE 单次探活超时毫秒数
   onReconnectScheduled?: (info: { serverId: string; attempt: number; delayMs: number }) => void; // 观测重连调度退避序列
+  onHealthCheckResult?: (info: { serverId: string; ok: boolean; error?: string }) => void; // 观测周期探活结果
   onBeforeCacheWrite?: (info: { serverId: string; fetchRevision: number; tools: Tool[] }) => Promise<void> | void; // 迟到工具列表门闩钩子（TC-019）
 }
 

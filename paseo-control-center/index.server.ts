@@ -331,7 +331,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     for (const id of ids) { // 按确定顺序逐目标探测
       const adapter = adapters.get(id); // 获取对应适配器
       if (!adapter) continue; // 防御性跳过未注册目标
-      targets.push(await adapter.inspect(scanPort, tokenView.epoch)); // 执行纯只读探测
+      targets.push(await adapter.inspect(scanPort, tokenView.epoch, tokenView.token || undefined)); // 执行纯只读探测并校验 Token 一致性
     }
     return {
       ok: true,

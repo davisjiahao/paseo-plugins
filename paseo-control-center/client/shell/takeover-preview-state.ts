@@ -4,6 +4,13 @@ import type {
   PreviewTakeoverResult,
   TakeoverDimension,
 } from "../../shared/types"; // 引入接管预览与维度共享类型
+import {
+  createInitialTxReconcileState,
+  isSubmitBlockedByTxReconcile,
+  txReconcileReducer,
+  type TxReconcileOutcome,
+  type TxReconcileState,
+} from "./takeover-tx-reconcile"; // 引入超时/未知事务对账纯状态机与提交守卫
 
 // 改动原因：抽出纯 TS TakeoverModal 状态机与 Diff 降级分析器；业务背景：保证 previewOpId 单调守卫（旧回包不解锁）、PREVIEW_STALE 弹窗内重预览与 3 种 diffMode/旧服务端降级可被 L1 单测精确验证（03 §6.3, §7.1 / TC-011）；影响范围：client/shell/TakeoverModal.tsx, DiffPreviewContent.tsx, ControlCenterScreen.tsx
 
@@ -16,6 +23,7 @@ export interface TakeoverModalState { // TakeoverModal 纯状态机快照
   readonly submitting: boolean; // 接管事务提交中标记
   readonly staleDetected: boolean; // 是否命中 PREVIEW_STALE（锁定确认直到最新重新预览完成）
   readonly errorMessage: string | null; // 弹窗错误提示文本
+  readonly txReconcile: TxReconcileState; // 超时或未知态事务的 pcc.tx.get 对账状态（含单调 reconcileOpId）
 }
 
 export type TakeoverModalAction = // 状态机合法跃迁动作联合类型
@@ -32,7 +40,9 @@ export type TakeoverModalAction = // 状态机合法跃迁动作联合类型
   | { readonly type: "BEGIN_SUBMIT" }
   | { readonly type: "SUBMIT_COMMITTED" }
   | { readonly type: "SUBMIT_REJECTED"; readonly code: string; readonly message: string }
-  | { readonly type: "SUBMIT_FAILED"; readonly message: string };
+  | { readonly type: "SUBMIT_FAILED"; readonly message: string }
+  | { readonly type: "BEGIN_TX_RECONCILE"; readonly txId: string; readonly triggerReason?: string | null }
+  | { readonly type: "TX_RECONCILE_RESOLVED"; readonly reconcileOpId: number; readonly outcome: TxReconcileOutcome };
 
 export function createInitialTakeoverModalState( // 创建 TakeoverModal 初始状态
   targetId: ManagedTargetId | null = null,
@@ -47,6 +57,7 @@ export function createInitialTakeoverModalState( // 创建 TakeoverModal 初始�
     submitting: false,
     staleDetected: false,
     errorMessage: null,
+    txReconcile: createInitialTxReconcileState("takeover"),
   };
 }
 
@@ -65,8 +76,9 @@ export function takeoverModalReducer( // TakeoverModal 纯状态迁移函数（�
         submitting: false,
         staleDetected: false,
         errorMessage: null,
+        txReconcile: txReconcileReducer(state.txReconcile, { type: "RESET" }),
       };
-    case "CLOSE": // 关闭弹窗清空上下文并推进序号作废全部在途预览
+    case "CLOSE": // 关闭弹窗清空上下文并推进序号作废全部在途预览与对账
       return {
         targetId: null,
         selectedDimensions: [],
@@ -76,8 +88,9 @@ export function takeoverModalReducer( // TakeoverModal 纯状态迁移函数（�
         submitting: false,
         staleDetected: false,
         errorMessage: null,
+        txReconcile: txReconcileReducer(state.txReconcile, { type: "RESET" }),
       };
-    case "SET_DIMENSIONS": // 更新维度勾选（若清空维度则同步清理预览，同时递增序号作废在途预览）
+    case "SET_DIMENSIONS": // 更新维度勾选（若清空维度则同步清理预览，同时递增序号作废在途预览与旧对账）
       return {
         ...state,
         selectedDimensions: [...action.dimensions],
@@ -86,14 +99,21 @@ export function takeoverModalReducer( // TakeoverModal 纯状态迁移函数（�
         previewLoading: action.dimensions.length === 0 ? false : state.previewLoading,
         staleDetected: false,
         errorMessage: null,
+        txReconcile: txReconcileReducer(state.txReconcile, { type: "RESET" }),
       };
-    case "BEGIN_PREVIEW": // 启动新一次预览或原地重新预览（递增 previewOpId 并置 loading 锁定确认按钮）
+    case "BEGIN_PREVIEW": { // 启动新一次预览或原地重新预览（递增 previewOpId 并置 loading 锁定确认按钮）
+      const keepInProgressReconcile =
+        state.txReconcile.reconciling || state.txReconcile.outcome?.category === "in_progress";
       return {
         ...state,
         previewOpId: state.previewOpId + 1,
         previewLoading: true,
         errorMessage: state.staleDetected ? state.errorMessage : null, // PREVIEW_STALE 重试期间保留告警上下文直到最新预览到达
+        txReconcile: keepInProgressReconcile
+          ? state.txReconcile
+          : txReconcileReducer(state.txReconcile, { type: "RESET" }),
       };
+    }
     case "PREVIEW_SUCCEEDED": // 仅当 opId 精确匹配当前代际时才接纳结果并解除 stale 锁定
       if (action.opId !== state.previewOpId) {
         return state; // 丢弃迟到的旧预览响应，严禁解锁确认按钮
@@ -114,11 +134,12 @@ export function takeoverModalReducer( // TakeoverModal 纯状态迁移函数（�
         previewLoading: false,
         errorMessage: action.message,
       };
-    case "BEGIN_SUBMIT": // 开始提交接管事务
+    case "BEGIN_SUBMIT": // 开始提交接管事务并清理旧对账上下文
       return {
         ...state,
         submitting: true,
         errorMessage: null,
+        txReconcile: txReconcileReducer(state.txReconcile, { type: "RESET" }),
       };
     case "SUBMIT_COMMITTED": // 提交成功（弹窗通常随后关闭）
       return {
@@ -140,17 +161,45 @@ export function takeoverModalReducer( // TakeoverModal 纯状态迁移函数（�
         submitting: false,
         errorMessage: action.message,
       };
+    case "BEGIN_TX_RECONCILE": // 超时或未知态进入 pcc.tx.get 对账（结束提交等待并递增单调 reconcileOpId）
+      return {
+        ...state,
+        submitting: false,
+        errorMessage: null,
+        txReconcile: txReconcileReducer(state.txReconcile, {
+          type: "BEGIN_RECONCILE",
+          txId: action.txId,
+          kind: "takeover",
+          targetId: state.targetId,
+          triggerReason: action.triggerReason,
+        }),
+      };
+    case "TX_RECONCILE_RESOLVED": { // 仅接纳匹配最新 reconcileOpId 的对账结果，丢弃晚回包
+      const nextReconcile = txReconcileReducer(state.txReconcile, {
+        type: "RECONCILE_RESOLVED",
+        reconcileOpId: action.reconcileOpId,
+        outcome: action.outcome,
+      });
+      if (nextReconcile === state.txReconcile) {
+        return state;
+      }
+      return {
+        ...state,
+        txReconcile: nextReconcile,
+      };
+    }
     default:
       return state;
   }
 }
 
-export function canConfirmTakeover(state: TakeoverModalState): boolean { // 严格判定是否允许点击「确认接管」按钮
+export function canConfirmTakeover(state: TakeoverModalState): boolean { // 严格判定是否允许点击「确认接管」按钮（含对账态防盲目重复提交守卫）
   return Boolean(
     state.targetId &&
       !state.previewLoading &&
       !state.submitting &&
       !state.staleDetected &&
+      !isSubmitBlockedByTxReconcile(state.txReconcile) &&
       state.selectedDimensions.length > 0 &&
       state.preview &&
       state.preview.allowed,

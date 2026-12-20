@@ -21,6 +21,7 @@ import {
   formatSafeTomlParseError, // 改动原因：TOML 解析错误仅输出行列号，绝不回显原始文本片段（P1-2）；影响范围：codex.ts
   preloadManagedFiles,
   resolveTokenFromConfigValue,
+  verifyGatewayBearerToken,
   writeManagedTargetFile,
   type ClientAdapter,
   type EffectiveProbeDescriptor,
@@ -75,13 +76,14 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
     return [this.paths.codexConfigPath()]; // 单文件 ~/.codex/config.toml
   }
 
-  async inspect(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection> { // 只读探测 Codex 双维度语义状态与 Magpie 引用
+  async inspect(activePort: number, gatewayTokenEpoch: number, expectedGatewayToken?: string): Promise<TargetInspection> { // 只读探测 Codex 双维度语义状态、Token 一致性与 Magpie 引用
     const filePath = this.paths.codexConfigPath(); // config.toml 路径
     const files = await collectAnchors([filePath]); // 采集锚点
     const readRes = await readTomlSafe(filePath); // 只读解析 TOML
+    const envMap = this.paths.getEnv(); // 读取注入环境
     const magpieRefs: MagpieReference[] = []; // 收集活动 Magpie 引用
     const parseErrors: Array<{ filePath: string; message: string }> = []; // 收集语法错误
-    const notes: string[] = []; // 附加提示（如 [hooks.state]）
+    const notes: string[] = []; // 附加提示（如 [hooks.state] 与 Token 状态）
 
     let providersStatus: DimensionStatus = "unmanaged"; // providers 维度状态
     let mcpStatus: DimensionStatus = "unmanaged"; // mcp 维度状态
@@ -100,7 +102,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
         notes.push("检测到 Codex [hooks.state]，将原样保留；请确认工作区信任状态");
       }
 
-      // 1) 分析 providers 维度：必须检查顶层活动 model_provider 指向及 model_providers.<active>.base_url
+      // 1) 分析 providers 维度：必须检查顶层活动 model_provider 指向、base_url 及 Token 真实等价
       const activeProvider = typeof data.model_provider === "string" ? data.model_provider : ""; // 顶层活动 provider 指针
       const modelProviders =
         data.model_providers && typeof data.model_providers === "object" && !Array.isArray(data.model_providers)
@@ -116,9 +118,14 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
           ? (modelProviders.pcc as Record<string, unknown>)
           : null;
       const pccBaseUrl = typeof pccDef?.base_url === "string" ? pccDef.base_url : undefined;
-      const pccHasAuth =
-        (typeof pccDef?.env_key === "string" && pccDef.env_key.length > 0) ||
-        (typeof pccDef?.experimental_bearer_token === "string" && pccDef.experimental_bearer_token.length > 0);
+      const pccEnvKey = typeof pccDef?.env_key === "string" ? pccDef.env_key.trim() : "";
+      const pccInlineToken = typeof pccDef?.experimental_bearer_token === "string" ? pccDef.experimental_bearer_token.trim() : "";
+      const pccTokenConfig = pccEnvKey ? `\${${pccEnvKey}}` : pccInlineToken;
+      const pccTokenCheck = verifyGatewayBearerToken(pccTokenConfig || undefined, expectedGatewayToken, envMap);
+      const pccAuthOk = pccTokenCheck.status === "matched" || pccTokenCheck.status === "env_unset";
+      if (pccDef && pccTokenCheck.reason && (pccTokenCheck.status === "env_unset" || pccTokenCheck.status === "token_mismatch")) {
+        notes.push(`providers: ${pccTokenCheck.reason}`);
+      }
 
       if (activeProvider.toLowerCase() === "magpie" || isMagpieUrl(activeBaseUrl)) { // 活动 provider 仍指向 Magpie 3425
         magpieRefs.push({
@@ -133,7 +140,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
         activeProvider === "pcc" &&
         pccBaseUrl === `http://127.0.0.1:${activePort}/v1` &&
         pccDef?.wire_api === "responses" &&
-        pccHasAuth;
+        pccAuthOk;
 
       if (providersTakenOver) {
         providersStatus = "taken_over"; // 活动指针、端口与鉴权全满足
@@ -143,14 +150,14 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
         isPccLocalUrl(activeBaseUrl, activePort) ||
         (typeof activeBaseUrl === "string" && /^http:\/\/127\.0\.0\.1:\d+\/v1/.test(activeBaseUrl) && !isMagpieUrl(activeBaseUrl))
       ) {
-        providersStatus = "drifted"; // 定义了 pcc 但未切活动指针、端口漂移或缺少合法字段
+        providersStatus = "drifted"; // 定义了 pcc 但未切活动指针、端口/Token 漂移或缺少合法字段
       } else if (magpieRefs.some((r) => r.dimension === "providers")) {
         providersStatus = "magpie_managed"; // 活动指针指向 Magpie
       } else {
         providersStatus = "unmanaged"; // 原生或第三方 provider
       }
 
-      // 2) 分析 mcp 维度：校验 [mcp_servers.pcc] 且无启用中 3425 MCP，同时禁止 bearer_token
+      // 2) 分析 mcp 维度：校验 [mcp_servers.pcc] 且无启用中 3425 MCP，同时禁止 bearer_token 与校验 Token 等价
       const mcpServers =
         data.mcp_servers && typeof data.mcp_servers === "object" && !Array.isArray(data.mcp_servers)
           ? (data.mcp_servers as Record<string, unknown>)
@@ -179,9 +186,18 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
             rec.http_headers && typeof rec.http_headers === "object"
               ? (rec.http_headers as Record<string, unknown>)
               : undefined;
-          const hasValidAuth =
-            (typeof rec.bearer_token_env_var === "string" && rec.bearer_token_env_var.length > 0) ||
-            (typeof headers?.Authorization === "string" && headers.Authorization.startsWith("Bearer "));
+          const bearerEnvVar = typeof rec.bearer_token_env_var === "string" ? rec.bearer_token_env_var.trim() : "";
+          const headerAuth = typeof headers?.Authorization === "string" ? headers.Authorization : "";
+          const mcpTokenConfig = bearerEnvVar
+            ? `\${${bearerEnvVar}}`
+            : headerAuth.startsWith("Bearer ")
+              ? headerAuth
+              : "";
+          const mcpTokenCheck = verifyGatewayBearerToken(mcpTokenConfig || undefined, expectedGatewayToken, envMap);
+          const hasValidAuth = mcpTokenCheck.status === "matched" || mcpTokenCheck.status === "env_unset";
+          if (mcpTokenCheck.reason && (mcpTokenCheck.status === "env_unset" || mcpTokenCheck.status === "token_mismatch")) {
+            notes.push(`mcp: ${mcpTokenCheck.reason}`);
+          }
           const hasForbiddenBearerToken = "bearer_token" in rec; // 严禁出现 bearer_token
           if (enabled && url === `http://127.0.0.1:${activePort}/mcp/codex` && hasValidAuth && !hasForbiddenBearerToken) {
             pccMcpValid = true;
@@ -327,11 +343,11 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       }
       const envKey = typeof pcc.env_key === "string" ? pcc.env_key.trim() : ""; // 读取 env_key 引用名
       const inlineToken = typeof pcc.experimental_bearer_token === "string" ? pcc.experimental_bearer_token.trim() : ""; // 读取内联实验性 Bearer 令牌
-      const resolvedToken = envKey ? (env[envKey]?.trim() ?? "") : inlineToken; // 按 Codex 真实规则解析最终生效 Token（修复 S04）
       if (!envKey && !inlineToken) {
         return { ok: false, reason: "读回校验失败：[model_providers.pcc] 缺少 env_key 或 experimental_bearer_token" };
       }
-      if (gatewayToken && resolvedToken !== gatewayToken) { // 严禁过期或不匹配的 env 引用/内联 Token 通过读回（修复 S04）
+      const tokenCheck = verifyGatewayBearerToken(envKey ? `\${${envKey}}` : inlineToken, gatewayToken, env);
+      if (gatewayToken && !tokenCheck.ok) { // 常量时间校验严禁过期或不匹配 Token 通过读回（修复 S04）
         return { ok: false, reason: "读回校验失败：[model_providers.pcc] 解析出的有效 Token 与当前本地网关 Token 不匹配" };
       }
     }
@@ -349,12 +365,16 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       const headers = pcc.http_headers as Record<string, unknown> | undefined;
       const bearerEnvVar = typeof pcc.bearer_token_env_var === "string" ? pcc.bearer_token_env_var.trim() : ""; // 读取 bearer_token_env_var 引用名
       const headerAuth = typeof headers?.Authorization === "string" ? headers.Authorization : ""; // 读取 http_headers.Authorization
-      const resolvedHeader = headerAuth.startsWith("Bearer ") ? resolveTokenFromConfigValue(headerAuth, env) : null; // 解析内联 Bearer 令牌
-      const resolvedMcpToken = bearerEnvVar ? (env[bearerEnvVar]?.trim() ?? "") : (resolvedHeader?.token ?? ""); // 按 Codex 真实规则解析 MCP 鉴权令牌（修复 S04）
-      if (!bearerEnvVar && !resolvedHeader) {
+      const mcpTokenConfig = bearerEnvVar
+        ? `\${${bearerEnvVar}}`
+        : headerAuth.startsWith("Bearer ")
+          ? headerAuth
+          : "";
+      if (!mcpTokenConfig) {
         return { ok: false, reason: "读回校验失败：[mcp_servers.pcc] 缺少 bearer_token_env_var 或 http_headers.Authorization" };
       }
-      if (gatewayToken && resolvedMcpToken !== gatewayToken) { // 严格校验 MCP 凭据与当前网关 Token 相等（修复 S04）
+      const mcpTokenCheck = verifyGatewayBearerToken(mcpTokenConfig, gatewayToken, env);
+      if (gatewayToken && !mcpTokenCheck.ok) { // 常量时间严格校验 MCP 凭据与当前网关 Token 相等（修复 S04）
         return { ok: false, reason: "读回校验失败：[mcp_servers.pcc] 解析出的有效 Token 与当前本地网关 Token 不匹配" };
       }
       if (mcpServers) {

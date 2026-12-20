@@ -6,10 +6,15 @@ import type { PreviewTakeoverResult, TakeoverDimension, TargetInspection } from 
 import { DiffPreviewContent } from "./DiffPreviewContent"; // 引入共享结构化 Diff 预览组件
 import { LoadingSkeleton, StatusPill } from "./primitives"; // 引入 T01 公共无重描边原语
 import { shellStyles } from "./styles"; // 引入公共壳层样式
-import { derivePccTheme } from "./theme-derive"; // 引入亮/暗派生色引擎
+import {
+  formatShortTxId,
+  isSubmitBlockedByTxReconcile,
+  type TxReconcileState,
+} from "./takeover-tx-reconcile"; // 引入超时/未知事务对账状态与防盲目重提守卫
+import { derivePccTheme, getToneTint } from "./theme-derive"; // 引入亮/暗派生色引擎
 import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING, getTargetStatusMeta } from "./tokens"; // 引入共享设计 Token 与中文状态映射
 
-// 改动原因：T04 升级 TakeoverModal：改为 Modal.Content scrollable={false} + Flex 单滚动区 + 固定头尾操作栏，接入 derivePccTheme / StatusPill / LoadingSkeleton 去套娃边框并分明主次按钮层次；影响范围：client/shell/TakeoverModal.tsx
+// 改动原因：T04 升级 TakeoverModal + P3-B2 接入 pcc.tx.get 事务对账状态卡片与未知/进行中态防盲目重复提交守卫；影响范围：client/shell/TakeoverModal.tsx
 
 export interface TakeoverModalProps { // 接管预览弹窗组件属性
   readonly open: boolean; // 弹窗显隐状态
@@ -20,8 +25,11 @@ export interface TakeoverModalProps { // 接管预览弹窗组件属性
   readonly loading: boolean; // 正在拉取预览或提交接管标记
   readonly staleDetected?: boolean; // 是否命中 PREVIEW_STALE（锁定确认直到最新重新预览返回）
   readonly errorMessage: string | null; // 接管拒绝或失败错误摘要
+  readonly txReconcile?: TxReconcileState | null; // P3-B2：超时或未知态事务的 pcc.tx.get 对账状态
   readonly onToggleDimension: (dimension: TakeoverDimension) => void; // 切换接管维度并重新拉取预览
-  readonly onRetryPreview?: () => void; // PREVIEW_STALE 时弹窗内点击「重新预览」
+  readonly onRetryPreview?: () => void; // PREVIEW_STALE 或回滚后弹窗内点击「重新预览」
+  readonly onReconcileTx?: (txId: string) => void; // P3-B2：手动触发 pcc.tx.get 查询交易终态
+  readonly onRefreshTargets?: () => void; // P3-B2：降级或未查到记录时手动刷新目标状态
   readonly onConfirm: () => void; // 显式点击确认触发 pcc.cli.takeover
   readonly onClose: () => void; // 取消并关闭弹窗（零写入）
 }
@@ -82,6 +90,49 @@ const takeoverModalStyles = StyleSheet.create({ // 接管弹窗三段式 Flex �
     paddingHorizontal: 10,
     borderRadius: PCC_RADIUS.control,
   },
+  reconcileCard: {
+    borderRadius: PCC_RADIUS.item,
+    borderWidth: 1,
+    padding: PCC_SPACING.md,
+    gap: PCC_SPACING.sm,
+  },
+  reconcileHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+  },
+  reconcileTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+  },
+  reconcileTitle: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  reconcileTxId: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontFamily: "monospace",
+  },
+  reconcileActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+    marginTop: 2,
+  },
+  reconcileActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 28,
+    paddingHorizontal: 10,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
   footerBar: {
     flexDirection: "row",
     alignItems: "center",
@@ -127,7 +178,7 @@ const takeoverModalStyles = StyleSheet.create({ // 接管弹窗三段式 Flex �
   },
 });
 
-export function TakeoverModal({ // 升级版接管预览与二次确认弹窗
+export function TakeoverModal({ // 升级版接管预览与二次确认弹窗（含 P3-B2 事务对账卡片）
   open,
   theme,
   target,
@@ -136,14 +187,48 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗
   loading,
   staleDetected = false,
   errorMessage,
+  txReconcile = null,
   onToggleDimension,
   onRetryPreview,
+  onReconcileTx,
+  onRefreshTargets,
   onConfirm,
   onClose,
 }: TakeoverModalProps) {
   const derived = useMemo(() => derivePccTheme(theme), [theme]); // 派生亮/暗柔和色板
-  const canConfirm = Boolean(!loading && !staleDetected && preview && preview.allowed && selectedDimensions.length > 0); // 仅当最新预览有效且未处于 stale 锁定态时允许确认
+  const txBlocked = isSubmitBlockedByTxReconcile(txReconcile); // in_progress/未知待对账/已提交态阻止盲目重复点击确认
+  const canConfirm = Boolean(
+    !loading && !staleDetected && !txBlocked && preview && preview.allowed && selectedDimensions.length > 0,
+  ); // 仅当最新预览有效且未处于 stale 或对账锁定态时允许确认
   const targetStatusMeta = target ? getTargetStatusMeta(target.status) : null; // 映射中文状态标签
+  const dimDisabled = loading || Boolean(txReconcile?.reconciling) || txReconcile?.outcome?.category === "in_progress";
+  const reconcileOutcome = txReconcile?.outcome ?? null;
+  const reconcileTone = reconcileOutcome?.tone ?? "accent";
+  const reconcilePalette = getToneTint(derived, reconcileTone);
+  const reconcileShortId = formatShortTxId(txReconcile?.txId);
+  const showManualReconcileBtn = Boolean(
+    txReconcile?.txId &&
+      onReconcileTx &&
+      (txReconcile.reconciling || !reconcileOutcome || reconcileOutcome.canManualReconcile),
+  );
+  const showReconcileRefreshBtn = Boolean(
+    onRefreshTargets &&
+      reconcileOutcome &&
+      (reconcileOutcome.category === "unsupported" ||
+        reconcileOutcome.category === "not_found" ||
+        reconcileOutcome.category === "query_error"),
+  );
+  const showReconcileRepreviewBtn = Boolean(
+    onRetryPreview && reconcileOutcome && reconcileOutcome.category === "rolled_back",
+  );
+  const reconcileIconName =
+    reconcileOutcome?.category === "committed"
+      ? "CheckCircle2"
+      : reconcileOutcome?.category === "failed"
+        ? "AlertTriangle"
+        : reconcileOutcome?.category === "rolled_back"
+          ? "RotateCcw"
+          : "Clock";
 
   return (
     <Modal
@@ -187,15 +272,15 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗
                       key={dim}
                       testID={`pcc-takeover-dim-${dim}`}
                       accessibilityRole="checkbox"
-                      accessibilityState={{ checked: selected, disabled: loading }}
-                      disabled={loading}
+                      accessibilityState={{ checked: selected, disabled: dimDisabled }}
+                      disabled={dimDisabled}
                       onPress={() => onToggleDimension(dim)}
                       style={({ pressed }) => [
                         takeoverModalStyles.dimChip,
                         {
                           borderColor: selected ? theme.colors.accent : derived.borderSubtle,
                           backgroundColor: selected ? derived.tintAccent : derived.surfaceCard,
-                          opacity: loading ? 0.5 : pressed ? 0.8 : 1,
+                          opacity: dimDisabled ? 0.5 : pressed ? 0.8 : 1,
                         },
                       ]}
                     >
@@ -252,6 +337,134 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗
                 warnings={preview.warnings}
                 testIDPrefix="pcc-takeover-diff"
               />
+            )}
+
+            {/* P3-B2：超时或未知态事务 pcc.tx.get 对账状态卡片 */}
+            {txReconcile?.txId && (
+              <View
+                testID="pcc-takeover-tx-reconcile-card"
+                accessibilityRole="alert"
+                style={[
+                  takeoverModalStyles.reconcileCard,
+                  {
+                    backgroundColor: reconcilePalette.bg,
+                    borderColor: derived.borderSubtle,
+                  },
+                ]}
+              >
+                <View style={takeoverModalStyles.reconcileHeader}>
+                  <View style={takeoverModalStyles.reconcileTitleRow}>
+                    <Icon name={reconcileIconName} size={15} color={reconcilePalette.fg} />
+                    <Text style={[takeoverModalStyles.reconcileTitle, { color: reconcilePalette.fg }]}>
+                      {txReconcile.reconciling && !reconcileOutcome
+                        ? "正在通过 pcc.tx.get 核对交易终态..."
+                        : (reconcileOutcome?.title ?? "等待对账确认")}
+                    </Text>
+                  </View>
+                  <StatusPill
+                    testID="pcc-tx-reconcile-badge"
+                    theme={theme}
+                    tone={reconcileTone}
+                    label={
+                      txReconcile.reconciling && !reconcileOutcome
+                        ? "对账中"
+                        : (reconcileOutcome?.badgeLabel ?? "待对账")
+                    }
+                  />
+                </View>
+
+                {reconcileShortId && (
+                  <Text
+                    testID="pcc-tx-reconcile-id"
+                    style={[takeoverModalStyles.reconcileTxId, { color: theme.colors.foregroundMuted }]}
+                  >
+                    事务短码：{reconcileShortId}
+                  </Text>
+                )}
+
+                <Text style={[shellStyles.subtitleText, { color: theme.colors.foreground }]}>
+                  {reconcileOutcome?.message ??
+                    txReconcile.triggerReason ??
+                    "请求超时或返回未知终态，已保留事务编号并自动发起对账。"}
+                </Text>
+
+                {reconcileOutcome?.suggestion && (
+                  <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                    建议动作：{reconcileOutcome.suggestion}
+                  </Text>
+                )}
+
+                {(showManualReconcileBtn || showReconcileRefreshBtn || showReconcileRepreviewBtn) && (
+                  <View style={takeoverModalStyles.reconcileActions}>
+                    {showManualReconcileBtn && txReconcile.txId && onReconcileTx && (
+                      <Pressable
+                        testID="pcc-tx-reconcile-btn"
+                        accessibilityRole="button"
+                        accessibilityState={{ disabled: txReconcile.reconciling || loading }}
+                        disabled={txReconcile.reconciling || loading}
+                        onPress={() => onReconcileTx(txReconcile.txId!)}
+                        style={({ pressed }) => [
+                          takeoverModalStyles.reconcileActionBtn,
+                          {
+                            borderColor: derived.borderStrong,
+                            backgroundColor: derived.surfaceCard,
+                            opacity: txReconcile.reconciling || loading ? 0.55 : pressed ? 0.78 : 1,
+                          },
+                        ]}
+                      >
+                        <Icon name="RefreshCw" size={13} color={theme.colors.accent} />
+                        <Text style={[takeoverModalStyles.btnLabel, { color: theme.colors.accent }]}>
+                          {txReconcile.reconciling ? "查询中..." : "查询交易终态"}
+                        </Text>
+                      </Pressable>
+                    )}
+
+                    {showReconcileRefreshBtn && onRefreshTargets && (
+                      <Pressable
+                        testID="pcc-tx-reconcile-refresh-btn"
+                        accessibilityRole="button"
+                        disabled={loading}
+                        onPress={onRefreshTargets}
+                        style={({ pressed }) => [
+                          takeoverModalStyles.reconcileActionBtn,
+                          {
+                            borderColor: derived.borderStrong,
+                            backgroundColor: derived.surfaceCard,
+                            opacity: loading ? 0.55 : pressed ? 0.78 : 1,
+                          },
+                        ]}
+                      >
+                        <Icon name="RotateCw" size={13} color={theme.colors.foreground} />
+                        <Text style={[takeoverModalStyles.btnLabel, { color: theme.colors.foreground }]}>
+                          刷新目标状态
+                        </Text>
+                      </Pressable>
+                    )}
+
+                    {showReconcileRepreviewBtn && onRetryPreview && (
+                      <Pressable
+                        testID="pcc-tx-reconcile-repreview-btn"
+                        accessibilityRole="button"
+                        disabled={loading}
+                        onPress={onRetryPreview}
+                        style={({ pressed }) => [
+                          takeoverModalStyles.reconcileActionBtn,
+                          {
+                            borderColor: derived.borderStrong,
+                            backgroundColor: derived.surfaceCard,
+                            opacity: loading ? 0.55 : pressed ? 0.78 : 1,
+                          },
+                        ]}
+                      >
+                        <Icon name="RefreshCw" size={13} color={theme.colors.accent} />
+                        <Text style={[takeoverModalStyles.btnLabel, { color: theme.colors.accent }]}>
+                          重新预览
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                )}
+              </View>
             )}
 
             {/* 错误提示区 + PREVIEW_STALE 弹窗内联「重新预览」引导 */}
@@ -316,7 +529,9 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗
                   },
                 ]}
               >
-                <Text style={[takeoverModalStyles.btnLabel, { color: theme.colors.foreground }]}>取消</Text>
+                <Text style={[takeoverModalStyles.btnLabel, { color: theme.colors.foreground }]}>
+                  {reconcileOutcome?.category === "committed" ? "安全关闭" : "取消"}
+                </Text>
               </Pressable>
               <Pressable
                 testID="pcc-confirm-btn"
@@ -343,9 +558,13 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗
                     { color: canConfirm ? theme.colors.accentForeground : theme.colors.foregroundMuted },
                   ]}
                 >
-                  {preview && preview.allowed
-                    ? `确认应用 ${preview.files.length} 个文件变更`
-                    : "确认接管并创建快照"}
+                  {reconcileOutcome?.category === "committed"
+                    ? "已落盘生效"
+                    : txBlocked
+                      ? "请先对账确认"
+                      : preview && preview.allowed
+                        ? `确认应用 ${preview.files.length} 个文件变更`
+                        : "确认接管并创建快照"}
                 </Text>
               </Pressable>
             </View>

@@ -364,11 +364,12 @@ export class MagpieRetirementScanner { // Magpie 退场清单扫描与连通自�
   }
 
   private async inspectAllTargets(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection[]> { // 实时只读扫描全部 6 受管目标
+    const expectedToken = this.ctx.secrets.getGatewayToken().token || undefined;
     const targets: TargetInspection[] = [];
     for (const id of MANAGED_TARGET_IDS) {
       const adapter = this.ctx.adapters.get(id);
       if (!adapter) continue;
-      targets.push(await adapter.inspect(activePort, gatewayTokenEpoch));
+      targets.push(await adapter.inspect(activePort, gatewayTokenEpoch, expectedToken));
     }
     return targets;
   }
@@ -400,7 +401,7 @@ export class MagpieRetirementScanner { // Magpie 退场清单扫描与连通自�
     for (const id of ids) {
       const adapter = this.ctx.adapters.get(id);
       if (!adapter) continue;
-      const live = await adapter.inspect(activePort, gatewayTokenEpoch); // 实时探测该目标最新有效指纹与六态
+      const live = await adapter.inspect(activePort, gatewayTokenEpoch, currentGatewayToken); // 实时探测该目标最新有效指纹、Token 一致性与六态
 
       let ok = false;
       let error: string | undefined;

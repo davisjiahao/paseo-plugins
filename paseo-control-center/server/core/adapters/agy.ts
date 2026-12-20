@@ -15,9 +15,11 @@ import {
   collectAnchors,
   computeEffectiveFingerprint,
   createPreviewScopedRedactor, // 改动原因：预览作用域纳入 AGY mcp_config.json 自带未登记凭据（P1-2）；影响范围：agy.ts
+  isLegacyMagpieMcpEntry,
   preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
+  verifyGatewayBearerToken,
   writeManagedTargetFile,
   type ClientAdapter,
   type EffectiveProbeDescriptor,
@@ -57,16 +59,16 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
         ? { ...(rawServers as Record<string, unknown>) }
         : {}; // 规范化 mcpServers 对象
 
-    // 移除指向 Magpie 3425 的活动条目（兼容 url 与 serverUrl 及任意自定义条目名，修复 S05）
+    // 仅移除指向本地 Magpie 3425 或历史本地 Magpie 特征的条目，保留用户指向远端服务的同名条目
     for (const [name, entry] of Object.entries(servers)) {
       if (name === "pcc") continue; // 保留待更新的 pcc 槽
-      const resolvedUrl = resolveAgyServerUrl(entry); // 统一解析 url 或 serverUrl
-      if (isMagpieUrl(resolvedUrl?.url) || name.toLowerCase() === "magpie") {
+      if (isLegacyMagpieMcpEntry(name, entry)) {
         delete servers[name]; // 移除活动 Magpie 项
       }
     }
 
-    // 写入标准 PCC MCP 端点与本机网关 Bearer 鉴权头（按 03 §2.5 / TC-002 要求）
+    // inline-only：Antigravity mcp_config.json 原生协议不支持 HTTP headers 环境变量占位符展开，
+    // 因此即使 ctx.useEnvRef=true 也必须写入内联 Bearer Token，并依赖 inspect 的 Token 漂移检测支撑一键轮换。
     servers.pcc = {
       url: `http://127.0.0.1:${ctx.activePort}/mcp/agy`,
       headers: {
@@ -77,12 +79,16 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
     return next; // 返回新配置对象
   }
 
-  async inspect(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection> { // 只读探测 AGY 配置六态与 Magpie 引用
+  async inspect(activePort: number, gatewayTokenEpoch: number, expectedGatewayToken?: string): Promise<TargetInspection> { // 只读探测 AGY 配置六态、Token 漂移与 Magpie 引用
     const filePath = this.paths.agyMcpConfigPath(); // 目标文件路径
     const files = await collectAnchors([filePath]); // 采集文件锚点
     const readRes = await readJsonObjectSafe(filePath); // 只读解析 JSON
     const magpieRefs: MagpieReference[] = []; // 收集 Magpie 引用
     const parseErrors: Array<{ filePath: string; message: string }> = []; // 收集语法错误
+    const notes: string[] = [
+      "AGY 保留原生 oauth-personal 鉴权，providers 维度不适用（not_applicable）",
+      "AGY mcp_config.json 为 inline-only 格式（不支持 env 占位符），轮换网关 Token 后需重新接管",
+    ];
     let mcpStatus: DimensionStatus = "unmanaged"; // 默认 mcp 维度态
 
     if (readRes.kind === "missing") { // 文件不存在
@@ -98,7 +104,7 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
           : {}; // 提取服务表
 
       let hasPccEntry = false; // 是否存在 pcc 条目
-      let pccMatchesCurrent = false; // pcc 条目是否指向当前端口并带合法 Bearer 头
+      let pccMatchesCurrent = false; // pcc 条目是否指向当前端口并带有效且匹配的 Bearer 头
 
       for (const [name, val] of Object.entries(servers)) { // 逐项检测 PCC 与 Magpie 3425 引用（兼容 url 与 serverUrl，修复 S05）
         if (!val || typeof val !== "object" || Array.isArray(val)) continue;
@@ -120,13 +126,16 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
 
         if (name === "pcc" || isPccLocalUrl(url, activePort)) { // 检测 pcc 条目语义
           hasPccEntry = true;
-          if (
-            name === "pcc" &&
-            url === `http://127.0.0.1:${activePort}/mcp/agy` &&
-            auth.startsWith("Bearer ") &&
-            auth.length > "Bearer ".length
-          ) {
-            pccMatchesCurrent = true; // 精确指向当前活跃端口且含 Bearer 授权头
+          if (name === "pcc" && url === `http://127.0.0.1:${activePort}/mcp/agy` && auth.startsWith("Bearer ")) {
+            const tokenCheck = verifyGatewayBearerToken(auth, expectedGatewayToken, this.paths.getEnv());
+            if (tokenCheck.status === "matched") {
+              pccMatchesCurrent = true;
+            } else if (tokenCheck.status === "env_unset") {
+              pccMatchesCurrent = true;
+              if (tokenCheck.reason) notes.push(`mcp: ${tokenCheck.reason}`);
+            } else if (tokenCheck.reason) {
+              notes.push(`mcp: ${tokenCheck.reason}`);
+            }
           }
         } else if (typeof url === "string" && !isMagpieUrl(url) && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/agy/.test(url)) {
           hasPccEntry = true; // 仅非 3425 的旧 PCC 本地端口才触发 Drifted，避免误把 Magpie 3425 判为 Drifted（修复 S05）
@@ -134,9 +143,9 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
       }
 
       if (pccMatchesCurrent && magpieRefs.length === 0) {
-        mcpStatus = "taken_over"; // 有效指向当前端口且无 3425 残留
+        mcpStatus = "taken_over"; // 有效指向当前端口、Token 匹配且无 3425 残留
       } else if (hasPccEntry) {
-        mcpStatus = "drifted"; // 存在 pcc 配置但端口偏离、缺鉴权头或仍残余 3425
+        mcpStatus = "drifted"; // 存在 pcc 配置但端口/Token 偏离、缺鉴权头或仍残余 3425
       } else if (magpieRefs.length > 0) {
         mcpStatus = "magpie_managed"; // 指向 Magpie 3425
       } else {
@@ -175,7 +184,7 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
       gatewayTokenEpoch,
       magpieRefs,
       parseErrors,
-      notes: ["AGY 保留原生 oauth-personal 鉴权，providers 维度不适用（not_applicable）"],
+      notes,
     };
   }
 
@@ -206,6 +215,10 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
     const nextConfig = this.buildNextConfig(readRes.data, ctx); // 构造新配置
     const nextText = `${JSON.stringify(nextConfig, null, 2)}\n`; // 序列化新 JSON
 
+    const warnings = ctx.useEnvRef
+      ? ["AGY mcp_config.json 为 inline-only 格式（不支持 env 占位符），已写入内联网关令牌；轮换 Token 后请重新接管"]
+      : [];
+
     return {
       ok: true,
       allowed: true,
@@ -223,6 +236,7 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
           dimension: "mcp", // AGY 固定归属 mcp 维度
         }),
       ],
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 
@@ -268,8 +282,8 @@ export class AgyClientAdapter implements ClientAdapter { // Antigravity 客户�
     }
     const headers = pcc.headers as Record<string, unknown> | undefined;
     const auth = typeof headers?.Authorization === "string" ? headers.Authorization : "";
-    const resolvedAuth = resolveTokenFromConfigValue(auth, this.paths.getEnv()); // 解析 AGY 实际生效 Bearer 凭据
-    if (!auth.startsWith("Bearer ") || !resolvedAuth?.token || (gatewayToken && resolvedAuth.token !== gatewayToken)) {
+    const tokenCheck = verifyGatewayBearerToken(auth, gatewayToken, this.paths.getEnv()); // 常量时间校验 AGY 实际生效 Bearer 凭据
+    if (!auth.startsWith("Bearer ") || !tokenCheck.ok) {
       return { ok: false, reason: "读回校验失败：mcpServers.pcc.headers.Authorization 未匹配当前本地网关 Token" };
     }
     for (const [name, entry] of Object.entries(servers)) { // 核对零活动 3425 残留（兼容 url 与 serverUrl，修复 S05）

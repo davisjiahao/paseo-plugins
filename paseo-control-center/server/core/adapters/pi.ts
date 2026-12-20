@@ -17,10 +17,12 @@ import {
   collectAnchors,
   computeEffectiveFingerprint,
   createPreviewScopedRedactor, // 改动原因：预览作用域纳入 Pi 三文件自带未登记凭据（P1-2）；影响范围：pi.ts
+  isLegacyMagpieMcpEntry,
   preloadManagedFiles,
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
   rewriteMagpieRefWithCatalog, // 改动原因：按启用目录改写或保留 magpie/* 引用并收集告警（T02b-1）；业务背景：Pi 适配器增强；影响范围：pi.ts
+  verifyGatewayBearerToken,
   writeManagedTargetFile,
   type ClientAdapter,
   type EffectiveProbeDescriptor,
@@ -94,6 +96,16 @@ function collectPiSettingsMagpieRefs(settings: Record<string, unknown>, filePath
     collectMagpieRefsFromContainer(compaction.modelOverrides, filePath, "compaction.modelOverrides", refs); // 收集压缩模型覆盖项中的 magpie/*
   }
   return refs; // 返回全部命中引用
+}
+
+function isPiDefaultSelectionAcceptable(settingsData: Record<string, unknown>): boolean { // 统一 inspect / verifyEffectiveConfig / resolveEffectiveProbes 对 Pi 默认 provider/model 的判定口径
+  const defaultProvider = typeof settingsData.defaultProvider === "string" ? settingsData.defaultProvider : "";
+  const defaultModel = typeof settingsData.defaultModel === "string" ? settingsData.defaultModel : "";
+  if (defaultProvider === "pcc" || defaultModel.startsWith("pcc/")) return true;
+  if (defaultProvider.length > 0 && defaultProvider.toLowerCase() !== "magpie" && !isMagpieModelRef(defaultModel)) {
+    return true; // 非 magpie 用户自定义默认（如 openai/gpt-6.2-sol）
+  }
+  return !defaultProvider && !defaultModel; // 空目录接管不伪造默认指针时保持一致
 }
 
 export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
@@ -259,11 +271,9 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
         ? { ...(rawServers as Record<string, unknown>) }
         : {};
 
-    for (const [name, entry] of Object.entries(servers)) { // 移除所有指向 Magpie 3425 的 MCP 条目
+    for (const [name, entry] of Object.entries(servers)) { // 仅移除指向本地 Magpie 3425 或历史本地 Magpie 特征的条目，保留远端同名服务
       if (name === "pcc") continue;
-      const rec = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : null;
-      const url = typeof rec?.url === "string" ? rec.url : undefined;
-      if (isMagpieUrl(url) || name.toLowerCase() === "magpie") {
+      if (isLegacyMagpieMcpEntry(name, entry)) {
         delete servers[name];
       }
     }
@@ -278,7 +288,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     return next;
   }
 
-  async inspect(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection> { // 只读探测 Pi 三文件六态、活跃/回退模型与 Magpie 引用
+  async inspect(activePort: number, gatewayTokenEpoch: number, expectedGatewayToken?: string): Promise<TargetInspection> { // 只读探测 Pi 三文件六态、活跃/回退模型、Token 一致性与 Magpie 引用
     const modelsPath = this.paths.piModelsPath();
     const settingsPath = this.paths.piSettingsPath();
     const mcpPath = this.paths.piMcpPath();
@@ -288,9 +298,11 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       readJsonObjectSafe(settingsPath),
       readJsonObjectSafe(mcpPath),
     ]);
+    const envMap = this.paths.getEnv();
 
     const magpieRefs: MagpieReference[] = [];
     const parseErrors: Array<{ filePath: string; message: string }> = [];
+    const notes: string[] = [];
     let providersStatus: DimensionStatus = "unmanaged";
     let mcpStatus: DimensionStatus = "unmanaged";
 
@@ -315,12 +327,17 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
           ? (providersObj.pcc as Record<string, unknown>)
           : null;
       const pccBaseUrl = typeof pccDef?.baseUrl === "string" ? pccDef.baseUrl : undefined;
+      const pccApiKey = typeof pccDef?.apiKey === "string" ? pccDef.apiKey : "";
+      const provTokenCheck = verifyGatewayBearerToken(pccApiKey || undefined, expectedGatewayToken, envMap);
+      const provTokenOk = provTokenCheck.status === "matched" || provTokenCheck.status === "env_unset";
+      if (pccDef && provTokenCheck.reason && (provTokenCheck.status === "env_unset" || provTokenCheck.status === "token_mismatch")) {
+        notes.push(`providers: ${provTokenCheck.reason}`);
+      }
       const pccModelValid =
         pccDef !== null &&
         pccBaseUrl === `http://127.0.0.1:${activePort}/v1` &&
         pccDef.authHeader === true &&
-        typeof pccDef.apiKey === "string" &&
-        pccDef.apiKey.length > 0;
+        provTokenOk;
 
       const settingsData = settingsRes.kind === "ok" ? settingsRes.data : {};
       const settingsMagpieRefs = settingsRes.kind === "ok" ? collectPiSettingsMagpieRefs(settingsData, settingsPath) : [];
@@ -347,16 +364,13 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       const defaultPointsToPcc =
         settingsData.defaultProvider === "pcc" ||
         (typeof settingsData.defaultModel === "string" && settingsData.defaultModel.startsWith("pcc/"));
-      const hasCustomDefault = // 改动原因：非 magpie 自定义 defaultProvider/defaultModel（如 openai/gpt-6.2-sol）视为合法默认指针（T02b-1）；影响范围：pi.ts
-        typeof settingsData.defaultProvider === "string" &&
-        settingsData.defaultProvider.length > 0 &&
-        settingsData.defaultProvider.toLowerCase() !== "magpie" &&
-        (typeof settingsData.defaultModel !== "string" || !isMagpieModelRef(settingsData.defaultModel));
+      const defaultSelectionAcceptable =
+        settingsRes.kind === "ok" && isPiDefaultSelectionAcceptable(settingsData) && !isMagpieUrl(activeBaseUrl);
 
-      if (pccModelValid && (defaultPointsToPcc || hasCustomDefault) && settingsMagpieRefs.length === 0) {
-        providersStatus = "taken_over"; // models.json + settings.json 活跃与回退全生效且无 magpie 残留
+      if (pccModelValid && defaultSelectionAcceptable && settingsMagpieRefs.length === 0) {
+        providersStatus = "taken_over"; // models.json + settings.json 活跃、jevRouter/compaction 与回退全生效且无 magpie 残留
       } else if (pccDef !== null || defaultPointsToPcc || isPccLocalUrl(activeBaseUrl, activePort)) {
-        providersStatus = "drifted"; // 存在 pcc 但端口偏离、未切活跃指针或仍残余 magpie fallback
+        providersStatus = "drifted"; // 存在 pcc 但端口/Token 偏离、未切活跃指针或仍残余 magpie fallback
       } else if (magpieRefs.some((r) => r.dimension === "providers")) {
         providersStatus = "magpie_managed";
       } else {
@@ -391,8 +405,16 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
         }
         if (name === "pcc") {
           hasPcc = true;
-          if (url === `http://127.0.0.1:${activePort}/mcp/pi` && auth.startsWith("Bearer ") && auth.length > "Bearer ".length) {
-            pccValid = true;
+          if (url === `http://127.0.0.1:${activePort}/mcp/pi` && auth.startsWith("Bearer ")) {
+            const mcpTokenCheck = verifyGatewayBearerToken(auth, expectedGatewayToken, envMap);
+            if (mcpTokenCheck.status === "matched") {
+              pccValid = true;
+            } else if (mcpTokenCheck.status === "env_unset") {
+              pccValid = true;
+              if (mcpTokenCheck.reason) notes.push(`mcp: ${mcpTokenCheck.reason}`);
+            } else if (mcpTokenCheck.reason) {
+              notes.push(`mcp: ${mcpTokenCheck.reason}`);
+            }
           }
         }
       }
@@ -434,7 +456,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       gatewayTokenEpoch,
       magpieRefs,
       parseErrors,
-      notes: [],
+      notes,
     };
   }
 
@@ -588,8 +610,8 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       if (!pcc || pcc.baseUrl !== expectedBase || pcc.authHeader !== true || typeof pcc.apiKey !== "string" || !pcc.apiKey) {
         return { ok: false, reason: `读回校验失败：Pi models.json providers.pcc 未生效指向 ${expectedBase}` };
       }
-      const resolvedProv = resolveTokenFromConfigValue(pcc.apiKey, envMap); // 解析 Pi providers 实际生效 Token（修复 S04）
-      if (gatewayToken && resolvedProv?.token !== gatewayToken) { // 严禁过期或不匹配 env 引用通过读回
+      const provTokenCheck = verifyGatewayBearerToken(pcc.apiKey, gatewayToken, envMap); // 常量时间校验 Pi providers 实际生效 Token（修复 S04）
+      if (gatewayToken && !provTokenCheck.ok) { // 严禁过期或不匹配 env 引用通过读回
         return { ok: false, reason: "读回校验失败：Pi models.json providers.pcc.apiKey 解析结果与当前网关 Token 不匹配" };
       }
       const settingsMagpie = collectPiSettingsMagpieRefs(settingsRes.data, this.paths.piSettingsPath()).filter((ref) => { // 改动原因：放行同源目录下合法保留的停用/无映射项，仍拦截应迁移未迁移项（T02b-1）；影响范围：pi.ts
@@ -601,14 +623,9 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       if (settingsMagpie.length > 0) {
         return { ok: false, reason: `读回校验失败：Pi settings.json 仍残留可迁移 magpie/* 引用 (${settingsMagpie[0]!.location})` };
       }
-      const defaultProvider = typeof settingsRes.data.defaultProvider === "string" ? settingsRes.data.defaultProvider : ""; // 提取默认 provider
       const defaultModel = typeof settingsRes.data.defaultModel === "string" ? settingsRes.data.defaultModel : ""; // 提取默认模型
-      const defaultValid = // 改动原因：允许 pcc/*、非 magpie 用户自定义默认（如 openai/gpt-6.2-sol）、合法保留或空目录不伪造（T02b-1）；影响范围：pi.ts
-        defaultProvider === "pcc" ||
-        defaultModel.startsWith("pcc/") ||
-        (defaultProvider.length > 0 && defaultProvider.toLowerCase() !== "magpie" && !isMagpieModelRef(defaultModel)) ||
-        isRetainedMagpieAllowed(defaultModel) ||
-        (mapping.hasCatalog && mapping.models.length === 0 && !defaultProvider && !defaultModel);
+      const defaultValid = // 与 inspect / resolveEffectiveProbes 保持完全一致（支持 pcc/*、自定义默认、合法保留与空目录）
+        isPiDefaultSelectionAcceptable(settingsRes.data) || isRetainedMagpieAllowed(defaultModel);
       if (!defaultValid) {
         return { ok: false, reason: "读回校验失败：Pi settings.json 活跃默认模型未指向有效目标" };
       }
@@ -625,8 +642,8 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       if (!pcc || pcc.url !== expectedUrl || !auth.startsWith("Bearer ")) {
         return { ok: false, reason: `读回校验失败：Pi mcp.json mcpServers.pcc 未生效指向 ${expectedUrl}` };
       }
-      const resolvedMcp = resolveTokenFromConfigValue(auth, envMap); // 解析 Pi MCP 实际生效 Token（修复 S04）
-      if (gatewayToken && resolvedMcp?.token !== gatewayToken) { // 严禁不匹配凭据通过读回
+      const mcpTokenCheck = verifyGatewayBearerToken(auth, gatewayToken, envMap); // 常量时间校验 Pi MCP 实际生效 Token（修复 S04）
+      if (gatewayToken && !mcpTokenCheck.ok) { // 严禁不匹配凭据通过读回
         return { ok: false, reason: "读回校验失败：Pi mcp.json mcpServers.pcc.headers.Authorization 解析结果与当前网关 Token 不匹配" };
       }
       if (servers) {
@@ -655,11 +672,22 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       ? (modelsRes.data.providers as Record<string, unknown>)
       : undefined;
     const pccProv = providers?.pcc && typeof providers.pcc === "object" ? (providers.pcc as Record<string, unknown>) : undefined;
-    const pointsToPcc =
+    const settingsMagpieRefs =
+      settingsRes.kind === "ok" ? collectPiSettingsMagpieRefs(settingsRes.data, this.paths.piSettingsPath()) : [];
+    const defaultProviderName =
+      settingsRes.kind === "ok" && typeof settingsRes.data.defaultProvider === "string" ? settingsRes.data.defaultProvider : "";
+    const activeProvObj =
+      defaultProviderName && providers?.[defaultProviderName] && typeof providers[defaultProviderName] === "object"
+        ? (providers[defaultProviderName] as Record<string, unknown>)
+        : null;
+    const activeBaseUrl = typeof activeProvObj?.baseUrl === "string" ? activeProvObj.baseUrl : undefined;
+    const selectionAcceptable =
       settingsRes.kind === "ok" &&
-      (settingsRes.data.defaultProvider === "pcc" ||
-        (typeof settingsRes.data.defaultModel === "string" && settingsRes.data.defaultModel.startsWith("pcc/"))); // 核对默认模型指向 pcc
-    const provEndpointOk = pccProv?.baseUrl === `http://127.0.0.1:${activePort}/v1` && pccProv?.authHeader === true && pointsToPcc;
+      isPiDefaultSelectionAcceptable(settingsRes.data) &&
+      settingsMagpieRefs.length === 0 &&
+      !isMagpieUrl(activeBaseUrl); // 与 inspect / verifyEffectiveConfig 统一口径（含自定义 defaultProvider 与 jevRouter/compaction）
+    const provEndpointOk =
+      pccProv?.baseUrl === `http://127.0.0.1:${activePort}/v1` && pccProv?.authHeader === true && selectionAcceptable;
     const resolvedProv = resolveTokenFromConfigValue(typeof pccProv?.apiKey === "string" ? pccProv.apiKey : undefined, envMap);
 
     const servers = mcpRes.kind === "ok" && mcpRes.data.mcpServers && typeof mcpRes.data.mcpServers === "object"
