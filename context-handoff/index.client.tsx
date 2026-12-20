@@ -12,9 +12,14 @@ import {
 } from "./client/message-handoff-action";
 import { SettingsScreen } from "./client/settings-screen";
 import {
+  registerSilentHandoffContributions,
+  type SilentHandoffController,
+} from "./client/silent-handoff";
+import {
   HANDOFF_OPEN_SCREEN_ID,
   HandoffNoticeRow,
   HandoffOpenScreen,
+  HandoffPreviousReplyRow,
   InPlaceHandoffNoticeRow,
   MessageHandoffActionRow,
   UsageLimitNoticeRow,
@@ -24,6 +29,9 @@ import {
   HANDOFF_NOTICE_KIND,
   HANDOFF_NOTICE_VERSION,
   handoffNoticeDataSchema,
+  HANDOFF_PREVIOUS_REPLY_KIND,
+  HANDOFF_PREVIOUS_REPLY_VERSION,
+  handoffPreviousReplyDataSchema,
   IN_PLACE_HANDOFF_NOTICE_KIND,
   IN_PLACE_HANDOFF_NOTICE_VERSION,
   inPlaceHandoffNoticeDataSchema,
@@ -46,6 +54,16 @@ export default function contribute(client: PluginClientContext) {
     client as unknown as ForkAttachmentClientLike,
   );
   cleanups.push(() => forkAttachmentController.dispose());
+
+  let silentHandoffController: SilentHandoffController | undefined;
+  try {
+    silentHandoffController = registerSilentHandoffContributions(client, {
+      forkAttachmentController,
+    });
+    cleanups.push(() => silentHandoffController?.dispose());
+  } catch (error) {
+    console.warn("[context-handoff] registerSilentHandoffContributions degraded:", error);
+  }
 
   cleanups.push(
     client.addSettingsScreen({
@@ -99,7 +117,18 @@ export default function contribute(client: PluginClientContext) {
       version: HANDOFF_NOTICE_VERSION,
       schema: handoffNoticeDataSchema,
       Component: function TimelineRow(props: PluginTimelineItemProps<unknown>) {
-        return <HandoffNoticeRow {...props} client={client} />;
+        return <HandoffNoticeRow {...props} client={client} silentHandoff={silentHandoffController} />;
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: HANDOFF_PREVIOUS_REPLY_KIND,
+      version: HANDOFF_PREVIOUS_REPLY_VERSION,
+      schema: handoffPreviousReplyDataSchema,
+      Component: function PreviousReplyRow(props: PluginTimelineItemProps<unknown>) {
+        return <HandoffPreviousReplyRow {...props} />;
       },
     }),
   );

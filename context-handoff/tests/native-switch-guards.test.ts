@@ -1397,7 +1397,7 @@ describe("Paseo 0.19.0-beta.1 native provider switch guards", () => {
     await handleAgentTurnAfter(
       {
         store,
-        getSettings: () => ({ ...DEFAULT_SETTINGS, archiveOldMainOnHandoff: true, archiveDelayMinutes: 30 }),
+        getSettings: () => ({ ...DEFAULT_SETTINGS, silentMainHandoff: false, archiveOldMainOnHandoff: true, archiveDelayMinutes: 30 }),
         now: () => now,
         scheduler,
       },

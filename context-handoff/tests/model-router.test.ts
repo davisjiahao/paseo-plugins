@@ -16,11 +16,13 @@ import {
   AUTO_ROUTE_ASTRA_FALLBACK_ENV_VAR,
   AUTO_ROUTE_ENV_VAR,
   CONTEXT_ROUTE_TOOL_NAME,
+  ModelRouter,
   ROUTE_PROFILES,
   classifyAstraServiceUnavailability,
   contextRouteInputSchema,
   identifyAllowedProfile,
   parseLoopbackListenTarget,
+  parseOwnerEndpointTarget,
   type LocalSwitchClientLike,
   type OpenBeforeRequestWithCapabilities,
   type InPlaceSwitchAgentProviderParams,
@@ -176,17 +178,20 @@ async function mountPlugin(options?: {
   env?: NodeJS.ProcessEnv;
   paseoHome?: string;
   paseoConfigPath?: string;
-  switchCalls?: Array<{ agentId: string; params: InPlaceSwitchAgentProviderParams; target: string }>;
+  skipLocalCredential?: boolean;
+  switchCalls?: Array<{ agentId: string; params: InPlaceSwitchAgentProviderParams; target: string; hasLocalCredential?: boolean }>;
   switchError?: Error;
   queued?: () => boolean;
-  onClientCreated?: (client: { closed: boolean }) => void;
+  onClientCreated?: (client: { closed: boolean; target: string; hasLocalCredential: boolean }) => void;
   holdConnect?: Promise<void>;
   nowMs?: () => number;
 }) {
   const dir = await makeTempDir("ch-model-router-");
   const paseoHome = options?.paseoHome ?? path.join(dir, "paseo-home");
   await fs.mkdir(paseoHome, { recursive: true });
-  await fs.writeFile(path.join(paseoHome, "local-credential"), "secret-local-token-xyz\n", "utf8");
+  if (!options?.skipLocalCredential) {
+    await fs.writeFile(path.join(paseoHome, "local-credential"), "secret-local-token-xyz\n", "utf8");
+  }
 
   const store = new HandoffStateStore(path.join(dir, "plugin-data"));
   const { logger, logs } = makeLogCapture();
@@ -219,18 +224,25 @@ async function mountPlugin(options?: {
       paseoHome,
       paseoConfigPath: options?.paseoConfigPath,
       now: () => new Date(options?.nowMs ? options.nowMs() : 1_700_000_000_000),
-      createSwitchClient: ({ target, localCredential }: { target: string; localCredential: () => Promise<string | undefined> }): LocalSwitchClientLike => {
-        const tracker = { closed: false };
+      createSwitchClient: ({
+        target,
+        localCredential,
+      }: {
+        target: string;
+        localCredential?: () => Promise<string | undefined>;
+      }): LocalSwitchClientLike => {
+        const hasLocalCredential = typeof localCredential === "function";
+        const tracker = { closed: false, target, hasLocalCredential };
         options?.onClientCreated?.(tracker);
         return {
           async connect() {
-            await localCredential();
+            if (localCredential) await localCredential();
             if (options?.holdConnect) await options.holdConnect;
           },
           async queued() { return options?.queued?.() ?? false; },
           async switchAgentProvider(agentId, params) {
             if (options?.switchError) throw options.switchError;
-            switchCalls.push({ agentId, params, target });
+            switchCalls.push({ agentId, params, target, hasLocalCredential });
             return {
               agent: { id: agentId, provider: params.provider, model: params.model },
               deliveryStatus: "queued",
@@ -1491,5 +1503,316 @@ describe("model-router: role-boundary regressions (reviewer xhigh, dev/QA high, 
     assert.equal(switchCalls[0]!.params.model, "gemini-4-neon");
     assert.equal(switchCalls[0]!.params.modeId, "default");
     assert.equal(switchCalls[0]!.params.thinkingOptionId, "xhigh");
+  });
+});
+
+describe("model-router: Paseo 0.22.0 ownerEndpoint IPC resolution & fallback guards", () => {
+  it("validates and normalizes Unix socket and Windows named pipe ownerEndpoint targets while rejecting unsafe inputs", () => {
+    assert.equal(
+      parseOwnerEndpointTarget("/var/folders/wc/T/paseo-601/owner-abc.sock"),
+      "unix:///var/folders/wc/T/paseo-601/owner-abc.sock",
+    );
+    assert.equal(
+      parseOwnerEndpointTarget("unix:///tmp/paseo/owner.sock"),
+      "unix:///tmp/paseo/owner.sock",
+    );
+    assert.equal(
+      parseOwnerEndpointTarget("\\\\.\\pipe\\paseo-owner-123"),
+      "pipe://\\\\.\\pipe\\paseo-owner-123",
+    );
+    assert.equal(
+      parseOwnerEndpointTarget("pipe://\\\\.\\pipe\\paseo-owner-123"),
+      "pipe://\\\\.\\pipe\\paseo-owner-123",
+    );
+
+    for (const bad of [
+      "",
+      "   ",
+      "tcp://evil:6767",
+      "http://127.0.0.1:6767/ws",
+      "https://evil.example.com/ws",
+      "ws://127.0.0.1:6767/ws",
+      "wss://evil.example.com/ws",
+      "ssh://user@127.0.0.1:22",
+      "127.0.0.1:6767",
+      "/tmp/../etc/x",
+      "/tmp/./owner.sock",
+      "/tmp//owner.sock",
+      "//evil.example.com/share/owner.sock",
+      "/tmp/owner.sock/",
+      "/",
+      "~/paseo/owner.sock",
+      "relative/owner.sock",
+      "/tmp/owner.sock?token=1",
+      "/tmp/owner.sock#frag",
+      "/tmp/owner sock",
+      "/tmp/owner\n.sock",
+      "/tmp/owner\u0000.sock",
+      "\\\\evil-host\\pipe\\paseo",
+      "\\\\.\\pipe\\..\\evil",
+      "\\\\.\\pipe\\",
+      "pipe://evil-pipe",
+      "unix://tcp://evil:6767",
+      "unix://\\\\.\\pipe\\paseo",
+    ]) {
+      assert.throws(() => parseOwnerEndpointTarget(bad), `must reject ${JSON.stringify(bad)}`);
+    }
+  });
+
+  it("connects via unix://<path> from paseo.pid ownerEndpoint without requiring local-credential", async (t) => {
+    const home = await makeTempDir("ch-ipc-pid-");
+    const socketPath = "/tmp/paseo-601/owner-live.sock";
+    await fs.writeFile(
+      path.join(home, "paseo.pid"),
+      JSON.stringify({
+        pid: 6454,
+        listen: "127.0.0.1:6767",
+        serverId: "srv_live_022",
+        ownerEndpoint: socketPath,
+      }),
+      "utf8",
+    );
+
+    const switchCalls: Array<{ agentId: string; params: InPlaceSwitchAgentProviderParams; target: string; hasLocalCredential?: boolean }> = [];
+    const createdClients: Array<{ target: string; hasLocalCredential: boolean }> = [];
+    const { hooks, cleanup } = await mountPlugin({
+      paseoHome: home,
+      skipLocalCredential: true,
+      switchCalls,
+      onClientCreated: (client) => createdClients.push({ target: client.target, hasLocalCredential: client.hasLocalCredential }),
+    });
+    t.after(cleanup);
+
+    const session: MockSessionState = {
+      snapshot: {
+        id: "main-ipc",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        cwd: "/repo/app",
+        title: "Main IPC",
+        currentModeId: "default",
+        effectiveThinkingOptionId: "xhigh",
+        activeTurn: { turnId: "t-ipc" },
+        archivedAt: null,
+      },
+      timeline: [],
+      sent: [],
+      createdAgents: [],
+    };
+    const { paseo } = createMockPaseo({ sessions: { "main-ipc": session } });
+    const opened = (await hooks.get("agent.open.before")!(
+      { request: makeOpenRequest({ agentId: "main-ipc" }) },
+      { paseo },
+    )) as OpenBeforeRequestWithCapabilities;
+
+    const res = await opened.tools[0]!.execute(
+      { route: "heavy", handoff: "使用 owner IPC 切换" },
+      makeToolCtx({ id: "main-ipc" }, paseo),
+    );
+    assert.equal(res.isError, undefined, res.text);
+    assert.equal(switchCalls.length, 1);
+    assert.equal(switchCalls[0]!.target, `unix://${socketPath}`);
+    assert.equal(switchCalls[0]!.hasLocalCredential, false);
+    assert.deepEqual(createdClients, [{ target: `unix://${socketPath}`, hasLocalCredential: false }]);
+  });
+
+  it("uses worker-owner-endpoint.json only when supervisorPid and serverId strictly match paseo.pid", async (t) => {
+    const cases: ReadonlyArray<{
+      name: string;
+      pidListen?: string;
+      worker: { supervisorPid: number; serverId: string; ownerEndpoint: string };
+      skipLocalCredential: boolean;
+      expectedTarget: string;
+      expectedHasCredential: boolean;
+    }> = [
+      {
+        name: "matching supervisorPid and serverId",
+        worker: { supervisorPid: 4321, serverId: "srv_upgrade", ownerEndpoint: "/tmp/paseo-worker/owner.sock" },
+        skipLocalCredential: true,
+        expectedTarget: "unix:///tmp/paseo-worker/owner.sock",
+        expectedHasCredential: false,
+      },
+      {
+        name: "mismatched serverId refuses worker ownerEndpoint and falls back to loopback + local-credential",
+        worker: { supervisorPid: 4321, serverId: "srv_other", ownerEndpoint: "/tmp/paseo-worker/stale.sock" },
+        skipLocalCredential: false,
+        expectedTarget: "127.0.0.1:6888",
+        expectedHasCredential: true,
+      },
+      {
+        name: "mismatched supervisorPid refuses worker ownerEndpoint and falls back to loopback + local-credential",
+        worker: { supervisorPid: 9999, serverId: "srv_upgrade", ownerEndpoint: "/tmp/paseo-worker/stale.sock" },
+        skipLocalCredential: false,
+        expectedTarget: "127.0.0.1:6888",
+        expectedHasCredential: true,
+      },
+      {
+        name: "invalid non-loopback listen in paseo.pid refuses worker ownerEndpoint and falls back to config.json loopback",
+        pidListen: "tcp://evil:6767",
+        worker: { supervisorPid: 4321, serverId: "srv_upgrade", ownerEndpoint: "/tmp/paseo-worker/stale.sock" },
+        skipLocalCredential: false,
+        expectedTarget: "127.0.0.1:6888",
+        expectedHasCredential: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      const home = await makeTempDir("ch-ipc-worker-");
+      await fs.writeFile(
+        path.join(home, "paseo.pid"),
+        JSON.stringify({ pid: 4321, listen: tc.pidListen ?? "127.0.0.1:6888", serverId: "srv_upgrade" }),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(home, "config.json"),
+        JSON.stringify({ daemon: { listen: "127.0.0.1:6888" } }),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(home, "worker-owner-endpoint.json"),
+        JSON.stringify(tc.worker),
+        "utf8",
+      );
+
+      const seen: Array<{ target: string; hasLocalCredential: boolean }> = [];
+      const store = new HandoffStateStore(path.join(home, "plugin-data"));
+      const router = new ModelRouter({
+        store,
+        getSettings: () => DEFAULT_SETTINGS,
+        getCachedSettings: () => DEFAULT_SETTINGS,
+        env: {},
+        thresholdEnvFile: null,
+        paseoHome: home,
+        createSwitchClient: ({ target, localCredential }) => {
+          const hasLocalCredential = typeof localCredential === "function";
+          seen.push({ target, hasLocalCredential });
+          return {
+            async connect() {
+              if (localCredential) await localCredential();
+            },
+            async fetchAgent(id) {
+              return {
+                agent: {
+                  id,
+                  provider: "antigravity",
+                  model: null,
+                  currentModeId: null,
+                  cwd: "/repo",
+                  title: "test",
+                },
+              };
+            },
+            async switchAgentProvider(agentId, params) {
+              return { agent: { id: agentId, provider: params.provider, model: params.model }, deliveryStatus: "queued" };
+            },
+            async close() {},
+          };
+        },
+      });
+      t.after(() => router.dispose());
+      if (!tc.skipLocalCredential) {
+        await fs.writeFile(path.join(home, "local-credential"), "legacy-secret-token-999\n", "utf8");
+      }
+
+      const snap = await router.fetchSwitchAgent("agent-1");
+      assert.equal(snap?.id, "agent-1", tc.name);
+      assert.deepEqual(seen, [{ target: tc.expectedTarget, hasLocalCredential: tc.expectedHasCredential }], tc.name);
+    }
+  });
+
+  it("rejects malicious or null ownerEndpoint in paseo.pid or matched worker-owner-endpoint.json without falling back or leaking local-credential", async (t) => {
+    const badEndpoints: unknown[] = ["tcp://evil:6767", "http://127.0.0.1:6767/ws", "/tmp/../etc/x", null];
+    for (const source of ["pid", "worker"] as const) {
+      for (const badEndpoint of badEndpoints) {
+        const home = await makeTempDir(`ch-ipc-bad-${source}-`);
+        await fs.writeFile(path.join(home, "local-credential"), "secret-must-not-leak-777\n", "utf8");
+        if (source === "pid") {
+          await fs.writeFile(
+            path.join(home, "paseo.pid"),
+            JSON.stringify({ pid: 1001, listen: "127.0.0.1:6767", serverId: "srv_bad", ownerEndpoint: badEndpoint }),
+            "utf8",
+          );
+        } else {
+          await fs.writeFile(
+            path.join(home, "paseo.pid"),
+            JSON.stringify({ pid: 1001, listen: "127.0.0.1:6767", serverId: "srv_bad" }),
+            "utf8",
+          );
+          await fs.writeFile(
+            path.join(home, "worker-owner-endpoint.json"),
+            JSON.stringify({ supervisorPid: 1001, serverId: "srv_bad", ownerEndpoint: badEndpoint }),
+            "utf8",
+          );
+        }
+
+        let factoryCalled = false;
+        const store = new HandoffStateStore(path.join(home, "plugin-data"));
+        const router = new ModelRouter({
+          store,
+          getSettings: () => DEFAULT_SETTINGS,
+          getCachedSettings: () => DEFAULT_SETTINGS,
+          env: {},
+          thresholdEnvFile: null,
+          paseoHome: home,
+          createSwitchClient: () => {
+            factoryCalled = true;
+            throw new Error("must not be called");
+          },
+        });
+        t.after(() => router.dispose());
+
+        await assert.rejects(
+          () => router.fetchSwitchAgent("agent-bad"),
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            assert.ok(!msg.includes("secret-must-not-leak-777"), msg);
+            assert.match(msg, /拒绝/);
+            return true;
+          },
+          `${source}:${badEndpoint}`,
+        );
+        assert.equal(factoryCalled, false, `${source}:${badEndpoint} must not create client or fall back`);
+      }
+    }
+  });
+
+  it("falls back to config.json loopback + local-credential with secret scrubbing when paseo.pid is absent", async (t) => {
+    const home = await makeTempDir("ch-ipc-legacy-");
+    await fs.writeFile(path.join(home, "config.json"), JSON.stringify({ daemon: { listen: "localhost:7123" } }), "utf8");
+    await fs.writeFile(path.join(home, "local-credential"), "legacy-secret-xyz-42\n", "utf8");
+
+    const seen: Array<{ target: string; token: string | undefined }> = [];
+    const store = new HandoffStateStore(path.join(home, "plugin-data"));
+    const router = new ModelRouter({
+      store,
+      getSettings: () => DEFAULT_SETTINGS,
+      getCachedSettings: () => DEFAULT_SETTINGS,
+      env: {},
+      thresholdEnvFile: null,
+      paseoHome: home,
+      createSwitchClient: ({ target, localCredential }) => ({
+        async connect() {
+          const token = await localCredential?.();
+          seen.push({ target, token });
+          throw new Error(`auth failed with token ${token}`);
+        },
+        async switchAgentProvider() {
+          return { deliveryStatus: "queued" };
+        },
+        async close() {},
+      }),
+    });
+    t.after(() => router.dispose());
+
+    await assert.rejects(
+      () => router.switchQueueEmpty("agent-legacy"),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(!msg.includes("legacy-secret-xyz-42"), msg);
+        assert.ok(msg.includes("[REDACTED]"), msg);
+        return true;
+      },
+    );
+    assert.deepEqual(seen, [{ target: "127.0.0.1:7123", token: "legacy-secret-xyz-42" }]);
   });
 });

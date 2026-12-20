@@ -686,6 +686,17 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         }
       >
         <SettingsCard>
+          <SettingsSwitch
+            label="主会话静默防重交接 (Silent Main Handoff)"
+            hint="开启后主会话正常回合达阈值时采用静默防重交接——新会话贴上轮回复并预挂附件、原会话待切并由输入框 Pill 合批发送；关闭则恢复旧版自动续跑（子会话与盘中强刹不受影响）。"
+            value={values.silentMainHandoff}
+            onValueChange={(silentMainHandoff) =>
+              applyPatch(
+                { silentMainHandoff },
+                silentMainHandoff ? "已开启主会话静默防重交接" : "已关闭主会话静默防重交接",
+              )
+            }
+          />
           <OptionPicker
             label="自动 Handoff 策略"
             title="选择主 Agent 自动 Handoff 策略"

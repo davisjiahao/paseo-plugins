@@ -420,7 +420,7 @@ describe("handleAgentTurnAfter", () => {
     };
 
     const { paseo, creations, agents } = createMockPaseo({ agents: { "main-1": state } });
-    const deps = { store, getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" as const }) };
+    const deps = { store, getSettings: () => ({ ...DEFAULT_SETTINGS, silentMainHandoff: false, mainHandoffStrategy: "new-session" as const }) };
 
     // 1. 达到 305K -> 创建独立顶层主会话，追加 timeline row，不归档旧会话，不发 /compact
     await handleAgentTurnAfter(deps, makeHookEvent(snapshot, "turn-1"), paseo);
@@ -641,6 +641,7 @@ describe("handleAgentTurnAfter", () => {
     const store = await makeTempStore();
     const settings: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      silentMainHandoff: false,
       mainHandoffStrategy: "new-session",
       mainHandoffProviderModel: "codex/gpt-6.2-sol",
       mainHandoffThinkingOptionId: "xhigh",
@@ -725,7 +726,7 @@ describe("handleAgentTurnAfter", () => {
     };
 
     const { paseo, creations } = createMockPaseo({ agents: { "main-reset": state } });
-    const deps = { store, getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" as const }) };
+    const deps = { store, getSettings: () => ({ ...DEFAULT_SETTINGS, silentMainHandoff: false, mainHandoffStrategy: "new-session" as const }) };
 
     // 第一次达到 305K -> Handoff 1
     await handleAgentTurnAfter(deps, makeHookEvent(snap, "t1"), paseo);
@@ -901,8 +902,8 @@ describe("handleAgentTurnAfter", () => {
         "sub-rd-handoff": subState,
       },
     });
-    // 注入测试依赖（临时 store 与默认阈值配置）；影响范围：handleAgentTurnAfter 执行环境
-    const deps = { store, getSettings: () => DEFAULT_SETTINGS };
+    // 注入测试依赖（临时 store 与传统自动续跑阈值配置）；影响范围：handleAgentTurnAfter 执行环境
+    const deps = { store, getSettings: () => ({ ...DEFAULT_SETTINGS, silentMainHandoff: false }) };
 
     // 分别触发主控（305K）与子 Agent（255K）的 turnAfter 自动接力；影响范围：主控与子 Agent 接力执行
     await handleAgentTurnAfter(deps, makeHookEvent(mainSnap, "t-main"), paseo);
@@ -1301,7 +1302,7 @@ describe("paseo.session-role precedence and propagation", () => {
         "sub-unprefixed": unprefixedSubState,
       },
     });
-    const deps = { store, getSettings: () => DEFAULT_SETTINGS };
+    const deps = { store, getSettings: () => ({ ...DEFAULT_SETTINGS, silentMainHandoff: false }) };
 
     // 220K 时主控因显式 main 标签不得按 200K 子 Agent 阈值提前 Handoff；影响范围：200K 阈值隔离
     await handleAgentTurnAfter(deps, makeHookEvent(leadWithParentSnap, "t1", { parentAgentId: "prev-lead" }), paseo);
@@ -1772,6 +1773,7 @@ describe("delayed archive & bidirectional handoff links", () => {
     const store = await makeTempStore();
     const settings = {
       ...DEFAULT_SETTINGS,
+      silentMainHandoff: false,
       archiveOldMainOnHandoff: true,
       archiveDelayMinutes: 30,
     } as ContextHandoffSettings;
@@ -2001,6 +2003,7 @@ describe("CR P1 fixes regression", () => {
 
     const settings: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      silentMainHandoff: false,
       archiveOldMainOnHandoff: true,
       archiveDelayMinutes: 30,
     };
@@ -3021,7 +3024,7 @@ describe("subagent dev profile alignment", () => {
 
 // 新增 Handoff 成功与延迟归档门控下 /compact 兜底行为回归测试套件；业务背景：修复单轮跨双阈值或已排入延迟归档仍误发 /compact 的问题；影响范围：handleAgentTurnAfter 步骤二门控。
 // 以下用例验证传统后继会话的归档与兜底，显式选择该策略。
-const successorSettings: ContextHandoffSettings = { ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" };
+const successorSettings: ContextHandoffSettings = { ...DEFAULT_SETTINGS, silentMainHandoff: false, mainHandoffStrategy: "new-session" };
 
 describe("compact fallback gating after handoff and pending archive", () => {
   // 辅助构造支持 /compact 的主会话 Mock 状态，减少 5 个边界用例的重复样板；业务背景：隔离验证 /compact 兜底门控；影响范围：本测试套件夹具。

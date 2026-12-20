@@ -142,7 +142,7 @@ export interface LocalSwitchClientLike {
 
 export type SwitchClientFactory = (options: {
   target: string;
-  localCredential: () => Promise<string | undefined>;
+  localCredential?: () => Promise<string | undefined>;
 }) => LocalSwitchClientLike;
 
 export interface ModelRouterDeps {
@@ -268,6 +268,145 @@ export function parseLoopbackListenTarget(raw: string): string {
   return `${host}:${port}`;
 }
 
+const WINDOWS_NAMED_PIPE_PREFIX = "\\\\.\\pipe\\";
+
+/**
+ * 严格校验本机 owner IPC 端点（仅允许 Unix Domain Socket 绝对路径或本机 Windows named pipe），
+ * 拒绝路径穿越、远程 URL/主机、空白/控制字符与 query/fragment，标准化为 unix:// 或 pipe://。
+ */
+export function parseOwnerEndpointTarget(raw: string): string {
+  if (typeof raw !== "string" || !raw || /[\s\x00-\x1f\x7f?#]/.test(raw)) {
+    throw new Error("拒绝非法的本地 ownerEndpoint 目标");
+  }
+
+  let candidate = raw;
+  let explicitScheme: "unix" | "pipe" | null = null;
+  if (candidate.startsWith("unix://")) {
+    explicitScheme = "unix";
+    candidate = candidate.slice("unix://".length);
+  } else if (candidate.startsWith("pipe://")) {
+    explicitScheme = "pipe";
+    candidate = candidate.slice("pipe://".length);
+  } else if (candidate.includes("://")) {
+    throw new Error("拒绝远程或非 IPC 协议的 ownerEndpoint 目标");
+  }
+
+  if (!candidate || candidate.includes("://")) {
+    throw new Error("拒绝非法的本地 ownerEndpoint 目标");
+  }
+
+  if (explicitScheme !== "unix" && candidate.startsWith(WINDOWS_NAMED_PIPE_PREFIX)) {
+    const pipeName = candidate.slice(WINDOWS_NAMED_PIPE_PREFIX.length);
+    if (!pipeName || /[/:]/.test(pipeName)) {
+      throw new Error("拒绝非法的 Windows named pipe ownerEndpoint");
+    }
+    const segments = pipeName.split("\\");
+    if (segments.some((seg) => !seg || seg === "." || seg === "..")) {
+      throw new Error("拒绝包含路径穿越的 Windows named pipe ownerEndpoint");
+    }
+    return `pipe://${candidate}`;
+  }
+
+  if (explicitScheme === "pipe") {
+    throw new Error("拒绝非本机 Windows named pipe 的 ownerEndpoint 目标");
+  }
+
+  // Unix Domain Socket：仅允许单个 "/" 开头的规范绝对路径，拒绝 "//"、相对路径、"~/"、反斜杠及 "."/".." 片段。
+  if (!candidate.startsWith("/") || candidate.startsWith("//") || candidate.endsWith("/") || candidate.includes("\\")) {
+    throw new Error("拒绝非本机绝对路径的 Unix socket ownerEndpoint");
+  }
+  const segments = candidate.slice(1).split("/");
+  if (segments.length === 0 || segments.some((seg) => !seg || seg === "." || seg === "..")) {
+    throw new Error("拒绝包含路径穿越或空片段的 Unix socket ownerEndpoint");
+  }
+  return `unix://${candidate}`;
+}
+
+interface LocalDaemonConnection {
+  readonly target: string;
+  readonly useOwnerIpc: boolean;
+}
+
+interface PaseoPidLockRecord {
+  pid?: unknown;
+  listen?: unknown;
+  serverId?: unknown;
+  ownerEndpoint?: unknown;
+}
+
+interface WorkerOwnerEndpointRecord {
+  supervisorPid?: unknown;
+  serverId?: unknown;
+  ownerEndpoint?: unknown;
+}
+
+async function readOptionalJsonObject<T extends object>(filePath: string, label: string): Promise<T | null> {
+  let text: string;
+  try {
+    text = await readFile(filePath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return null;
+    throw new Error(`读取本地 ${label} 失败 (${code ?? "READ_ERROR"})`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`读取本地 ${label} 失败 (INVALID_JSON)`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`读取本地 ${label} 失败 (INVALID_FORMAT)`);
+  }
+  return parsed as T;
+}
+
+async function resolveOwnerEndpointFromHome(paseoHome: string): Promise<string | null> {
+  const lock = await readOptionalJsonObject<PaseoPidLockRecord>(path.join(paseoHome, "paseo.pid"), "Paseo pid 文件");
+  if (!lock) return null;
+
+  // 区分字段缺失与显式传入 null/非字符串：仅字段缺席时尝试回退，显式非法值立即拒绝以防静默降级泄露 local-credential。
+  if (Object.hasOwn(lock, "ownerEndpoint") && lock.ownerEndpoint !== undefined) {
+    if (typeof lock.ownerEndpoint !== "string") {
+      throw new Error("拒绝非字符串的本地 ownerEndpoint 目标");
+    }
+    return parseOwnerEndpointTarget(lock.ownerEndpoint);
+  }
+
+  // Paseo 0.22.0 旧 supervisor 热升级场景：paseo.pid 无 ownerEndpoint 时仅在 pid/serverId/回环 listen 均合法并严格匹配后采用 worker-owner-endpoint.json。
+  const hasPid = typeof lock.pid === "number" && Number.isSafeInteger(lock.pid) && lock.pid > 0;
+  const hasServerId = typeof lock.serverId === "string" && lock.serverId.trim().length > 0;
+  let hasValidListen = false;
+  if (typeof lock.listen === "string" && lock.listen.trim().length > 0) {
+    try {
+      parseLoopbackListenTarget(lock.listen);
+      hasValidListen = true;
+    } catch {
+      hasValidListen = false;
+    }
+  }
+  if (!hasPid || !hasServerId || !hasValidListen) {
+    return null;
+  }
+
+  const workerRecord = await readOptionalJsonObject<WorkerOwnerEndpointRecord>(
+    path.join(paseoHome, "worker-owner-endpoint.json"),
+    "Paseo worker-owner-endpoint 文件",
+  );
+  if (!workerRecord) return null;
+
+  if (workerRecord.supervisorPid !== lock.pid || workerRecord.serverId !== lock.serverId) {
+    return null;
+  }
+  if (!Object.hasOwn(workerRecord, "ownerEndpoint") || workerRecord.ownerEndpoint === undefined) {
+    return null;
+  }
+  if (typeof workerRecord.ownerEndpoint !== "string") {
+    throw new Error("拒绝非字符串的本地 ownerEndpoint 目标");
+  }
+  return parseOwnerEndpointTarget(workerRecord.ownerEndpoint);
+}
+
 async function resolveLocalDaemonTarget(paseoHome: string, customConfigPath?: string): Promise<string> {
   const configPath = customConfigPath?.trim() || path.join(paseoHome, "config.json");
   let rawListen = DEFAULT_LOOPBACK_LISTEN;
@@ -284,6 +423,18 @@ async function resolveLocalDaemonTarget(paseoHome: string, customConfigPath?: st
     }
   }
   return parseLoopbackListenTarget(rawListen);
+}
+
+async function resolveLocalDaemonConnection(
+  paseoHome: string,
+  customConfigPath?: string,
+): Promise<LocalDaemonConnection> {
+  const ownerTarget = await resolveOwnerEndpointFromHome(paseoHome);
+  if (ownerTarget) {
+    return { target: ownerTarget, useOwnerIpc: true };
+  }
+  const target = await resolveLocalDaemonTarget(paseoHome, customConfigPath);
+  return { target, useOwnerIpc: false };
 }
 
 export function resolveEffectiveThinking(snapshot: Pick<AgentSnapshotLike, "thinkingOptionId" | "effectiveThinkingOptionId">): string {
@@ -447,36 +598,52 @@ function buildAstraFallbackText(sanitizedErrorSummary: string, source: RouteProv
 
 function defaultCreateSwitchClient(options: {
   target: string;
-  localCredential: () => Promise<string | undefined>;
+  localCredential?: () => Promise<string | undefined>;
 }): LocalSwitchClientLike {
-  const client = createHostClient(options.target, {
-    clientId: randomUUID(),
-    clientType: "cli",
-    localCredential: options.localCredential,
-    reconnect: { enabled: false },
-    connectTimeoutMs: SWITCH_CONNECT_TIMEOUT_MS,
-  });
+  let client: ReturnType<typeof createHostClient> | null = null;
+  let closed = false;
+
+  const requireClient = (): ReturnType<typeof createHostClient> => {
+    if (!client) throw new Error("本地切换客户端尚未连接");
+    return client;
+  };
+
   return {
-    connect: () => client.connect(),
-    fetchAgent: id => client.fetchAgent(id),
-    listAgentQueue: id => client.listAgentQueue(id),
+    connect: async () => {
+      const legacyLocalCredential = options.localCredential ? await options.localCredential() : undefined;
+      if (closed) throw new Error("本地切换客户端已关闭");
+      client = createHostClient(options.target, {
+        clientId: randomUUID(),
+        clientType: "cli",
+        ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
+        reconnect: { enabled: false },
+        connectTimeoutMs: SWITCH_CONNECT_TIMEOUT_MS,
+      });
+      await client.connect();
+    },
+    fetchAgent: id => requireClient().fetchAgent(id),
+    listAgentQueue: id => requireClient().listAgentQueue(id),
     queued: async (id, messageId) => {
-      const q = await client.listAgentQueue(id);
+      const q = await requireClient().listAgentQueue(id);
       return !q.held && q.items.some(item => item.id === messageId && !item.held);
     },
     switchAgentProvider: async (agentId, switchOptions) => {
-      const queue = await client.listAgentQueue(agentId);
+      const active = requireClient();
+      const queue = await active.listAgentQueue(agentId);
       if (queue.held || queue.items.length) throw new Error("队列暂停或有未处理消息，禁止插队切换");
-      return client.switchAgentProvider(agentId, switchOptions);
+      return active.switchAgentProvider(agentId, switchOptions);
     },
-    close: () => client.close(),
+    close: async () => {
+      closed = true;
+      if (client) await client.close();
+    },
   };
 }
 
 /**
  * 主控自动双模型路由器（Gemini 4 Neon xhigh <-> GPT-6.3 Astra high）：
  * 1) 经 agent.open.before 注入自有工具 context_route（按会话资格与 capabilities 门控，不可用时保持原流程并输出诊断）；
- * 2) 工具执行期重新核验顶层主控身份、模型/thinking 白名单、非只读无提权模式与既有 Handoff/compact/pending/归档冲突，经隔离 0.21.2 本地回环客户端发起同 ID native queue 切换；
+ * 2) 工具执行期重新核验顶层主控身份、模型/thinking 白名单、非只读无提权模式与既有 Handoff/compact/pending/归档冲突，经隔离 0.22.0 本地客户端（优先 owner IPC，兼容回环回退）发起同 ID native queue 切换；
  * 3) Astra 确认服务不可用时在 agent.turn.after 单次降级至 Neon，防重投、防与 auto-retry/Handoff 冲突、防回弹循环，并在插件热重载时清理全部连接与状态。
  */
 const DAILY_REPLY = "切回 Gemini 4 Neon，接续新的日常任务。";
@@ -614,18 +781,20 @@ export class ModelRouter {
       throw new Error("model-router 已释放，拒绝发起切换");
     }
     const paseoHome = this.resolvePaseoHome();
-    const target = await resolveLocalDaemonTarget(paseoHome, this.deps.paseoConfigPath);
-    const credentialPath = path.join(paseoHome, "local-credential");
+    const { target, useOwnerIpc } = await resolveLocalDaemonConnection(paseoHome, this.deps.paseoConfigPath);
     let loadedCredential: string | undefined;
 
-    const localCredential = async (): Promise<string | undefined> => {
-      const raw = (await readFile(credentialPath, "utf8")).trim();
-      loadedCredential = raw || undefined;
-      return loadedCredential;
-    };
+    const localCredential = useOwnerIpc
+      ? undefined
+      : async (): Promise<string | undefined> => {
+          const credentialPath = path.join(paseoHome, "local-credential");
+          const raw = (await readFile(credentialPath, "utf8")).trim();
+          loadedCredential = raw || undefined;
+          return loadedCredential;
+        };
 
     const factory = this.deps.createSwitchClient ?? defaultCreateSwitchClient;
-    const client = factory({ target, localCredential });
+    const client = factory(localCredential ? { target, localCredential } : { target });
     this.activeClients.add(client);
     try {
       if (this.disposed) {

@@ -5,13 +5,15 @@ import {
   usePaseo,
   useSettings,
 } from "@getpaseo/plugin/client";
-// 引入 Paseo ScrollView 以支持窄屏/矮屏纵向滚动并兼容宿主手势；引入移动端触控参数计算函数；影响范围：HandoffNoticeRow 与 HandoffOpenScreen
-import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+// 引入 Paseo ScrollView 以支持窄屏/矮屏纵向滚动并兼容宿主手势；引入移动端触控参数计算函数；影响范围：HandoffNoticeRow、HandoffPreviousReplyRow 与 HandoffOpenScreen
+import { copyText, Icon, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { resumeSilentNewSessionRpc } from "../shared/rpc";
 import { contextHandoffSettings, DEFAULT_SETTINGS } from "../shared/settings";
 import {
   handoffNoticeDataSchema,
+  handoffPreviousReplyDataSchema,
   inPlaceHandoffNoticeDataSchema,
   messageHandoffActionDataSchema,
   usageLimitNoticeDataSchema,
@@ -25,14 +27,33 @@ import {
 
 export const HANDOFF_OPEN_SCREEN_ID = "context-handoff-open";
 
+export interface SilentHandoffNoticeBridge {
+  hasPendingNewSession: (agentId: string) => boolean;
+  hasSynced: () => boolean;
+  subscribeState: (listener: () => void) => () => void;
+}
+
 /**
  * 渲染在旧主 Agent 时间线中的 Handoff 提示行，支持点击直接打开新会话或复制新 Agent ID / 交接文件路径。
  */
 export function HandoffNoticeRow(
-  props: PluginTimelineItemProps<unknown> & { client: PluginClientContext },
+  props: PluginTimelineItemProps<unknown> & {
+    client: PluginClientContext;
+    silentHandoff?: SilentHandoffNoticeBridge;
+  },
 ) {
   const toast = useToast();
   const parsed = handoffNoticeDataSchema.safeParse(props.item.data);
+  const [resuming, setResuming] = useState(false);
+  const [resumeDismissed, setResumeDismissed] = useState(false);
+  const [, setSyncTick] = useState(0);
+
+  useEffect(() => {
+    if (!props.silentHandoff) return;
+    return props.silentHandoff.subscribeState(() => {
+      setSyncTick((tick) => tick + 1);
+    });
+  }, [props.silentHandoff]);
 
   const colors = props.theme.colors;
   // 按宿主 layout.compact 计算时间线按钮触控尺寸；业务背景：原 paddingVertical=4 仅约 24px 高；影响范围：HandoffNoticeRow 操作按钮
@@ -96,6 +117,11 @@ export function HandoffNoticeRow(
   // 区分旧会话上的正向跳转（指向新会话）与接力会话上的反向跳转（指向旧会话），复用同一组件渲染；业务背景：支持双向跳转且兼容无 direction 的旧记录；影响范围：HandoffNoticeRow 展示与跳转目标。
   const isIncoming =
     data.direction === "incoming" || (props.agentId === data.targetAgentId && data.sourceAgentId !== data.targetAgentId);
+  const isSilentReadyIncoming = isIncoming && data.silentReady === true;
+  const silentStillPending = props.silentHandoff
+    ? !props.silentHandoff.hasSynced() || props.silentHandoff.hasPendingNewSession(props.agentId)
+    : true;
+  const showResumeButton = isSilentReadyIncoming && !resumeDismissed && silentStillPending;
   const linkedAgentId = isIncoming ? data.sourceAgentId : data.targetAgentId;
   const openLabel = isIncoming ? "打开原会话" : "打开新会话";
   const copyIdLabel = isIncoming ? "复制原 Agent ID" : "复制 Agent ID";
@@ -118,6 +144,32 @@ export function HandoffNoticeRow(
       .catch(() => toast.error(`复制${label}失败`));
   }
 
+  function handleResumeSilent(): void {
+    if (resuming || typeof props.client.rpc !== "function") return;
+    setResuming(true);
+    void props.client
+      .rpc(resumeSilentNewSessionRpc, { agentId: props.agentId })
+      .then((res) => {
+        if (res.ok) {
+          setResumeDismissed(true);
+          toast.show("已触发立即自动继续", { variant: "success" });
+          return;
+        }
+        if (res.code === "already_started" || res.code === "not_found" || res.code === "archived") {
+          setResumeDismissed(true);
+          toast.show(res.error, { variant: "info" });
+          return;
+        }
+        toast.error(res.error);
+      })
+      .catch((err) => {
+        toast.error(`触发自动继续失败：${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => {
+        setResuming(false);
+      });
+  }
+
   return (
     <View style={styles.container}>
       <View style={styles.header}>
@@ -131,11 +183,34 @@ export function HandoffNoticeRow(
           ? `原会话 ${data.sourceAgentId}${data.sourceTitle ? ` (${data.sourceTitle})` : ""} · 用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 模型 ${data.targetProviderModel}`
           : `用量 ${data.usedTokens.toLocaleString("en-US")} tokens · 新会话 ${data.targetAgentId} · 模型 ${data.targetProviderModel}`}
       </Text>
+      {isSilentReadyIncoming ? (
+        <Text style={styles.meta}>
+          已静默就绪，上下文已挂入输入框，请直接输入下一条消息；若原任务尚未结束可点击「立即自动继续」
+        </Text>
+      ) : null}
       {archiveHint ? <Text style={styles.meta}>{archiveHint}</Text> : null}
       <Text style={styles.meta} numberOfLines={2}>
         交接记录: {data.handoffFilePath}
       </Text>
       <View style={styles.actions}>
+        {showResumeButton ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="立即自动继续"
+            hitSlop={linkHitSlop}
+            disabled={resuming}
+            style={{
+              ...styles.linkButton,
+              backgroundColor: colors.accent,
+              opacity: resuming ? 0.6 : 1,
+            }}
+            onPress={handleResumeSilent}
+          >
+            <Text style={{ ...styles.linkText, color: colors.accentForeground }}>
+              {resuming ? "正在继续…" : "立即自动继续"}
+            </Text>
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${openLabel} ${linkedAgentId}`}
@@ -464,19 +539,21 @@ export function InPlaceHandoffNoticeRow(
   if (!parsed.success) return null;
   const data = parsed.data;
   const borderColor =
-    data.status === "completed"
+    data.status === "completed" || data.status === "ready"
       ? colors.accent
       : data.status === "unconfirmed"
         ? colors.statusWarning
         : colors.statusDanger;
   const title =
-    data.status === "completed"
-      ? data.mode === "native_switch"
-        ? "原会话已原地交接：跨 Provider 原生切换"
-        : "原会话已原地交接：/compact 压缩并续接"
-      : data.status === "unconfirmed"
-        ? "原会话自动交接未确认（未新建会话）"
-        : "原会话自动交接失败（未新建会话）";
+    data.status === "ready"
+      ? "原会话原地交接已就绪（静默待切换）"
+      : data.status === "completed"
+        ? data.mode === "native_switch"
+          ? "原会话已原地交接：跨 Provider 原生切换"
+          : "原会话已原地交接：/compact 压缩并续接"
+        : data.status === "unconfirmed"
+          ? "原会话自动交接未确认（未新建会话）"
+          : "原会话自动交接失败（未新建会话）";
   const tokenLine =
     data.postCompactTokens !== undefined
       ? `压缩前 ${data.usedTokens.toLocaleString("en-US")} -> 压缩后 ${data.postCompactTokens.toLocaleString("en-US")} tokens · 目标 ${data.targetProviderModel}`
@@ -495,7 +572,7 @@ export function InPlaceHandoffNoticeRow(
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Icon
-          name={data.status === "completed" ? "ArrowRightLeft" : "AlertTriangle"}
+          name={data.status === "completed" || data.status === "ready" ? "ArrowRightLeft" : "AlertTriangle"}
           size={14}
           color={borderColor}
         />
@@ -532,6 +609,99 @@ export function InPlaceHandoffNoticeRow(
           >
             <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制交接路径</Text>
           </Pressable>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * 路径 A1：新会话时间线「上一轮回复（承接自原会话）」Markdown 卡片。
+ * 使用 @getpaseo/plugin/client/ui 原生 Markdown 渲染，提供「复制原文」与「收起 / 展开」（默认展开），截断时提示完整详档路径。
+ */
+export function HandoffPreviousReplyRow(props: PluginTimelineItemProps<unknown>) {
+  const toast = useToast();
+  const parsed = handoffPreviousReplyDataSchema.safeParse(props.item.data);
+  const [expanded, setExpanded] = useState(true);
+  const colors = props.theme.colors;
+  const metrics = useMemo(() => getTimelineNoticeMetrics(props.layout.compact), [props.layout.compact]);
+  const hitSlop = metrics.linkButtonHitSlop > 0 ? metrics.linkButtonHitSlop : undefined;
+
+  if (!parsed.success) return null;
+  const data = parsed.data;
+  const sourceMeta = [
+    data.sourceTitle ? `来自「${data.sourceTitle}」` : `来自原会话 ${data.sourceAgentId}`,
+    data.replyTimestamp ? data.replyTimestamp : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const buttonStyle = {
+    ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+    justifyContent: "center" as const,
+    alignItems: "center" as const,
+    paddingVertical: metrics.linkButtonPaddingVertical,
+    paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+    borderRadius: 6,
+    backgroundColor: colors.surface1,
+  };
+
+  return (
+    <View
+      style={{
+        borderLeftWidth: 2,
+        borderLeftColor: colors.accent,
+        paddingLeft: 12,
+        paddingVertical: 8,
+        marginVertical: 4,
+        gap: 8,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+          <Icon name="FileText" size={14} color={colors.accent} />
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>
+            上一轮回复（承接自原会话）
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="复制原文"
+            hitSlop={hitSlop}
+            style={buttonStyle}
+            onPress={() => {
+              void copyText(data.replyText)
+                .then(() => toast.show("已复制上一轮回复原文", { variant: "success" }))
+                .catch(() => toast.error("复制上一轮回复原文失败"));
+            }}
+          >
+            <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制原文</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={expanded ? "收起上一轮回复" : "展开上一轮回复"}
+            hitSlop={hitSlop}
+            style={buttonStyle}
+            onPress={() => setExpanded((prev) => !prev)}
+          >
+            <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+              {expanded ? "收起" : "展开"}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{sourceMeta}</Text>
+      {expanded ? (
+        <View style={{ gap: 6 }}>
+          <Markdown>{data.replyText}</Markdown>
+          {data.truncated ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+              {data.fullTranscriptPath
+                ? `内容超出 44KB 安全上限已截断，完整内容请查看详档: ${data.fullTranscriptPath}`
+                : "内容超出 44KB 安全上限已截断，请打开原会话查看完整回复。"}
+            </Text>
+          ) : null}
         </View>
       ) : null}
     </View>

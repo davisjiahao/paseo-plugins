@@ -2,6 +2,7 @@
 import {
   defineAttachmentSource,
   defineRpc,
+  defineSubscription,
   PluginAttachmentItemSchema,
   PluginAttachmentSearchPayloadSchema,
 } from "@getpaseo/plugin";
@@ -232,4 +233,117 @@ export const triggerManualHandoffRpc = defineRpc({
   name: "trigger-manual-handoff",
   input: triggerManualHandoffInputSchema,
   output: triggerManualHandoffOutputSchema,
+});
+
+/** 路径 A1：待静默接续的新会话客户端同步项（供预挂接上下文附件与隐藏「立即自动继续」按钮）。 */
+export const silentNewSessionEntrySchema = z.object({
+  successorId: z.string(),
+  sourceAgentId: z.string(),
+  sourceTitle: z.string().optional(),
+  handoffFilePath: z.string(),
+  fullTranscriptPath: z.string().nullable().optional(),
+  attachmentItem: PluginAttachmentItemSchema,
+  createdAt: z.string(),
+});
+
+export type SilentNewSessionEntry = z.infer<typeof silentNewSessionEntrySchema>;
+
+/** 路径 B1：待静默原地切换的原会话客户端同步项（驱动输入框上方 Pill）。 */
+export const silentInPlaceEntrySchema = z.object({
+  agentId: z.string(),
+  mode: z.enum(["native_switch", "compact_resume"]),
+  sourceTurnId: z.string(),
+  targetProviderModel: z.string(),
+  usedTokens: z.number().nonnegative(),
+  handoffFilePath: z.string(),
+  fullTranscriptPath: z.string().nullable().optional(),
+  createdAt: z.string(),
+});
+
+export type SilentInPlaceEntry = z.infer<typeof silentInPlaceEntrySchema>;
+
+/** 静默主会话交接双路径全局快照（供初始 RPC 拉取与实时订阅推送共用）。 */
+export const silentHandoffStateSnapshotSchema = z.object({
+  epochId: z.string().min(1),
+  revision: z.number().int().nonnegative(),
+  pendingNewSessions: z.array(silentNewSessionEntrySchema),
+  pendingInPlace: z.array(silentInPlaceEntrySchema),
+});
+
+export type SilentHandoffStateSnapshot = z.infer<typeof silentHandoffStateSnapshotSchema>;
+
+/** 只读拉取当前所有待静默接续的新会话与原会话列表（客户端启动/刷新兜底，零轮询）。 */
+export const getSilentHandoffStateRpc = defineRpc({
+  name: "get-silent-handoff-state",
+  input: z.object({}).strict(),
+  output: silentHandoffStateSnapshotSchema,
+});
+
+/** 静默主会话交接状态实时订阅（服务端状态变更即推送，客户端无需轮询定时器）。 */
+export const silentHandoffStateSubscription = defineSubscription({
+  name: "silent-handoff-state",
+  input: z.object({}).strict(),
+  event: silentHandoffStateSnapshotSchema,
+});
+
+/** 路径 A1：点击新会话卡片「立即自动继续」按钮时触发，带锁二次核验防重复投递。 */
+export const resumeSilentNewSessionRpc = defineRpc({
+  name: "resume-silent-new-session",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      agentId: z.string(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.enum(["not_found", "already_started", "archived", "active_turn", "failed"]),
+      error: z.string(),
+    }),
+  ]),
+});
+
+/** 路径 B1：点击输入框上方「原地交接并发送 / 原地交接并继续」Pill 时触发，合并用户新消息与交接摘要。 */
+export const executeSilentInPlaceHandoffRpc = defineRpc({
+  name: "execute-silent-in-place-handoff",
+  input: z.object({
+    agentId: z.string().min(1),
+    userMessage: z.string().optional(),
+    expectedTurnId: z.string().min(1).optional(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      agentId: z.string(),
+      mode: z.enum(["native_switch", "compact_resume"]),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.enum([
+        "not_found",
+        "stale_turn",
+        "archived",
+        "active_turn",
+        "provider_changed",
+        "route_conflict",
+        "failed",
+      ]),
+      error: z.string(),
+    }),
+  ]),
+});
+
+/** 路径 B1：点击输入框上方「忽略」Pill 时清除该回合待静默原地交接记录（保留摘要文件）。 */
+export const dismissSilentInPlaceHandoffRpc = defineRpc({
+  name: "dismiss-silent-in-place-handoff",
+  input: z.object({
+    agentId: z.string().min(1),
+    expectedTurnId: z.string().min(1).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    dismissed: z.boolean(),
+  }),
 });

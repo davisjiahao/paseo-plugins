@@ -1,0 +1,622 @@
+import type { PaseoAgent, PaseoAgentUpdate } from "@getpaseo/client";
+import {
+  useComposer,
+  useComposers,
+  useSettings,
+  type PluginButtonRegistration,
+  type PluginClientContext,
+  type PluginComposer,
+} from "@getpaseo/plugin/client";
+import { useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
+import { useEffect, type ComponentType } from "react";
+import {
+  dismissSilentInPlaceHandoffRpc,
+  executeSilentInPlaceHandoffRpc,
+  FORK_CONTEXT_SOURCE_ID,
+  getSilentHandoffStateRpc,
+  silentHandoffStateSubscription,
+  type SilentHandoffStateSnapshot,
+  type SilentInPlaceEntry,
+  type SilentNewSessionEntry,
+} from "../shared/rpc";
+import { contextHandoffSettings } from "../shared/settings";
+import {
+  createForkAttachmentController,
+  type ForkAttachmentClientLike,
+  type ForkAttachmentController,
+} from "./fork-attachment";
+
+export const SILENT_IN_PLACE_PILL_ID = "silent-in-place-handoff";
+export const SILENT_IN_PLACE_DISMISS_PILL_ID = "silent-in-place-handoff-dismiss";
+export const SILENT_HANDOFF_ITEM_ID = "silent-handoff-bridge";
+
+const ATTACHMENT_BLOCK_TOAST =
+  "原地交接暂不支持携带草稿附件，请先移除附件或改用新会话";
+
+/** Paseo 新版宿主 addComposerPillItem 最小局部声明（兼容 @getpaseo/plugin@0.17.5 类型）。 */
+type ComposerPillItemPropsLike = { workspaceId: string; agentId: string };
+
+export type SilentHandoffClient = Pick<
+  PluginClientContext,
+  "paseo" | "rpc" | "composers" | "addComposerPill" | "addComposerItem"
+> & {
+  subscribe?: PluginClientContext["subscribe"];
+  addComposerPillItem?: (contribution: {
+    id: string;
+    title: string;
+    Component: ComponentType<ComposerPillItemPropsLike>;
+  }) => () => void;
+};
+
+export interface SilentHandoffControllerOptions {
+  forkAttachmentController?: ForkAttachmentController;
+  attachTimeoutMs?: number;
+  attachRetryDelaysMs?: readonly number[];
+  hooks?: {
+    useComposer?: () => PluginComposer;
+    useComposers?: typeof useComposers;
+    useSettings?: typeof useSettings;
+    useToast?: () => ToastApi;
+    useEffect?: typeof useEffect;
+  };
+}
+
+export interface SilentHandoffController {
+  hasPendingNewSession: (agentId: string) => boolean;
+  hasPendingInPlace: (agentId: string) => boolean;
+  hasSynced: () => boolean;
+  subscribeState: (listener: () => void) => () => void;
+  refreshState: () => Promise<void>;
+  dispose: () => void;
+}
+
+const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * 注册主会话双路径静默交接客户端控制器（零轮询定时器、零 Node 依赖）：
+ * - 通过 subscription（降级 initial RPC）接收服务端 pendingSilentNewSession / pendingSilentInPlace 快照；
+ * - 路径 A1：在目标新会话 composer 就绪或后续点开时自动预挂接上下文快照附件（按 item.id 幂等去重、绝不覆盖草稿、绝不抢焦点）；
+ * - 路径 B1：在原会话输入框上方挂载「原地交接并发送 / 原地交接并继续」与「忽略」Pill，执行前校验草稿附件防丢、成功后比对原草稿防覆盖。
+ */
+export function registerSilentHandoffContributions(
+  client: SilentHandoffClient,
+  options?: SilentHandoffControllerOptions,
+): SilentHandoffController {
+  let disposed = false;
+  let pluginEnabled = true;
+  let synced = false;
+  let appliedEpochId: string | null = null;
+  let appliedRevision = -1;
+  const retiredEpochIds = new Set<string>();
+  let toast: ToastApi | null = null;
+
+  const ownedForkCtrl = !options?.forkAttachmentController;
+  const forkCtrl =
+    options?.forkAttachmentController ??
+    createForkAttachmentController(client as unknown as ForkAttachmentClientLike);
+
+  const pendingNewSessions = new Map<string, SilentNewSessionEntry>();
+  const pendingInPlace = new Map<string, SilentInPlaceEntry>();
+  const agentWorkspaces = new Map<string, string>();
+  const attachedKeys = new Set<string>();
+  const attachingKeys = new Set<string>();
+  const inFlightInPlace = new Set<string>();
+  const pills = new Map<
+    string,
+    { workspaceId: string; action: PluginButtonRegistration; dismiss: PluginButtonRegistration }
+  >();
+  const stateListeners = new Set<() => void>();
+  const cleanups: Array<() => void> = [];
+
+  const notifyListeners = () => {
+    for (const listener of [...stateListeners]) {
+      try {
+        listener();
+      } catch {
+        // 忽略单个监听者异常
+      }
+    }
+  };
+
+  const getComposer = (agentId: string): PluginComposer | null => {
+    try {
+      return typeof client.composers === "function" ? (client.composers({ agentId })[0] ?? null) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const removePills = (agentId: string) => {
+    const pair = pills.get(agentId);
+    if (!pair) return;
+    pills.delete(agentId);
+    try {
+      pair.action.remove();
+    } catch {
+      /* ignore */
+    }
+    try {
+      pair.dismiss.remove();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const maybeAttachSilentContext = (agentId: string, directComposer?: PluginComposer | null) => {
+    if (disposed) return;
+    const entry = pendingNewSessions.get(agentId);
+    if (!entry) return;
+    const dedupeKey = `${agentId}:${entry.attachmentItem.id}`;
+    const composer = directComposer ?? getComposer(agentId);
+    if (
+      composer &&
+      Array.isArray(composer.attachments) &&
+      composer.attachments.some(
+        (att) => att.sourceId === FORK_CONTEXT_SOURCE_ID && att.item?.id === entry.attachmentItem.id,
+      )
+    ) {
+      attachedKeys.add(dedupeKey);
+      return;
+    }
+    if (attachedKeys.has(dedupeKey) || attachingKeys.has(dedupeKey)) return;
+    attachingKeys.add(dedupeKey);
+    void forkCtrl
+      .scheduleForkComposerAttachment(agentId, entry.attachmentItem, {
+        // 严格只预挂附件，绝不传 draftText、绝不抢焦点。
+        shouldFocus: () => false,
+        ...(options?.attachTimeoutMs !== undefined ? { timeoutMs: options.attachTimeoutMs } : {}),
+        ...(options?.attachRetryDelaysMs !== undefined ? { retryDelaysMs: options.attachRetryDelaysMs } : {}),
+      })
+      .then((res) => {
+        if (res.attachmentAdded || res.status === "attached" || res.status === "attached_unfocused") {
+          attachedKeys.add(dedupeKey);
+        }
+      })
+      .catch(() => {
+        // 挂接失败静默降级，用户点开新会话重挂桥或通过 + -> Fork 上下文快照兜底
+      })
+      .finally(() => {
+        attachingKeys.delete(dedupeKey);
+      });
+  };
+
+  const executeInPlace = async (agentId: string, expectedTurnId: string) => {
+    if (disposed || !pluginEnabled || inFlightInPlace.has(agentId)) return;
+    const entry = pendingInPlace.get(agentId);
+    if (!entry || entry.sourceTurnId !== expectedTurnId) {
+      syncInPlacePills(agentId);
+      return;
+    }
+    const composer = getComposer(agentId);
+    // 严格拦截草稿附件，绝不静默丢弃用户已附带的附件！
+    if (composer && Array.isArray(composer.attachments) && composer.attachments.length > 0) {
+      toast?.show(ATTACHMENT_BLOCK_TOAST, { variant: "warning" });
+      return;
+    }
+    const submittedDraft = typeof composer?.prompt === "string" ? composer.prompt : "";
+    const trimmedDraft = submittedDraft.trim();
+
+    inFlightInPlace.add(agentId);
+    syncInPlacePills(agentId, composer ?? undefined);
+    try {
+      const res = await client.rpc(executeSilentInPlaceHandoffRpc, {
+        agentId,
+        ...(trimmedDraft ? { userMessage: trimmedDraft } : {}),
+        expectedTurnId,
+      });
+      if (disposed) return;
+      if (!res.ok) {
+        if (res.code === "not_found" || res.code === "archived" || res.code === "provider_changed") {
+          pendingInPlace.delete(agentId);
+          removePills(agentId);
+          notifyListeners();
+        }
+        toast?.error(res.error);
+        return;
+      }
+
+      // 仅当 RPC 成功返回且当前草稿与提交瞬间完全一致时才清空草稿，防止覆盖用户等待期间新输入的文字。
+      const latestComposer = getComposer(agentId);
+      if (
+        submittedDraft.length > 0 &&
+        latestComposer &&
+        latestComposer.prompt === submittedDraft &&
+        typeof latestComposer.setPrompt === "function"
+      ) {
+        latestComposer.setPrompt("");
+      }
+
+      pendingInPlace.delete(agentId);
+      removePills(agentId);
+      notifyListeners();
+      toast?.show(
+        trimmedDraft ? "已发起原地交接并合并发送" : "已发起原地交接并继续任务",
+        { variant: "success" },
+      );
+    } catch (err) {
+      if (!disposed) {
+        toast?.error(`原地交接失败：${errMsg(err)}（草稿已保留，可重试）`);
+      }
+    } finally {
+      inFlightInPlace.delete(agentId);
+      if (!disposed) {
+        syncInPlacePills(agentId);
+      }
+    }
+  };
+
+  const dismissInPlace = async (agentId: string, expectedTurnId: string) => {
+    if (disposed || inFlightInPlace.has(agentId)) return;
+    const entry = pendingInPlace.get(agentId);
+    if (!entry || entry.sourceTurnId !== expectedTurnId) {
+      syncInPlacePills(agentId);
+      return;
+    }
+    pendingInPlace.delete(agentId);
+    removePills(agentId);
+    notifyListeners();
+    try {
+      await client.rpc(dismissSilentInPlaceHandoffRpc, { agentId, expectedTurnId });
+    } catch (err) {
+      if (!disposed) {
+        toast?.error(`忽略原地交接失败：${errMsg(err)}`);
+      }
+    }
+  };
+
+  const syncInPlacePills = (agentId: string, directComposer?: PluginComposer) => {
+    if (disposed || !pluginEnabled || typeof client.addComposerPill !== "function") {
+      removePills(agentId);
+      return;
+    }
+    const entry = pendingInPlace.get(agentId);
+    const workspaceId = agentWorkspaces.get(agentId);
+    if (!entry || !workspaceId) {
+      removePills(agentId);
+      return;
+    }
+    const composer = directComposer ?? getComposer(agentId);
+    const hasDraftText = typeof composer?.prompt === "string" && composer.prompt.trim().length > 0;
+    const busy = inFlightInPlace.has(agentId);
+    const label = busy
+      ? "原地交接中…"
+      : hasDraftText
+        ? "原地交接并发送"
+        : "原地交接并继续";
+    const title = hasDraftText
+      ? `合并当前草稿并原地交接至 ${entry.targetProviderModel}`
+      : `原地交接至 ${entry.targetProviderModel} 并继续未完任务`;
+    const turnId = entry.sourceTurnId;
+
+    const actionBehavior = {
+      kind: "action" as const,
+      onPress: () => {
+        void executeInPlace(agentId, turnId);
+      },
+    };
+    const dismissBehavior = {
+      kind: "action" as const,
+      onPress: () => {
+        void dismissInPlace(agentId, turnId);
+      },
+    };
+
+    const existing = pills.get(agentId);
+    if (existing && existing.workspaceId === workspaceId) {
+      existing.action.update({
+        title,
+        icon: "ArrowRightLeft",
+        label,
+        visible: true,
+        disabled: busy,
+        behavior: actionBehavior,
+      });
+      existing.dismiss.update({
+        visible: !busy,
+        disabled: busy,
+        behavior: dismissBehavior,
+      });
+      return;
+    }
+
+    removePills(agentId);
+    const action = client.addComposerPill({
+      id: SILENT_IN_PLACE_PILL_ID,
+      workspaceId,
+      agentId,
+      button: {
+        title,
+        icon: "ArrowRightLeft",
+        label,
+        visible: true,
+        disabled: busy,
+        behavior: actionBehavior,
+      },
+    });
+    const dismiss = client.addComposerPill({
+      id: SILENT_IN_PLACE_DISMISS_PILL_ID,
+      workspaceId,
+      agentId,
+      button: {
+        title: "忽略本次原地交接",
+        icon: "X",
+        label: "忽略",
+        visible: !busy,
+        disabled: busy,
+        behavior: dismissBehavior,
+      },
+    });
+    if (disposed) {
+      action.remove();
+      dismiss.remove();
+      return;
+    }
+    pills.set(agentId, { workspaceId, action, dismiss });
+  };
+
+  const applySnapshot = (snapshot: SilentHandoffStateSnapshot) => {
+    if (disposed) return;
+    if (retiredEpochIds.has(snapshot.epochId)) {
+      return;
+    }
+    if (appliedEpochId !== null) {
+      if (snapshot.epochId === appliedEpochId) {
+        if (snapshot.revision < appliedRevision) {
+          return;
+        }
+      } else {
+        // 服务端热重载或重启产生新 epoch 时退休旧 epoch 并切换基线。
+        if (retiredEpochIds.size >= 32) {
+          const oldest = retiredEpochIds.values().next().value;
+          if (oldest) retiredEpochIds.delete(oldest);
+        }
+        retiredEpochIds.add(appliedEpochId);
+      }
+    }
+    appliedEpochId = snapshot.epochId;
+    appliedRevision = snapshot.revision;
+    synced = true;
+
+    const nextNew = new Map<string, SilentNewSessionEntry>();
+    for (const entry of snapshot.pendingNewSessions) {
+      nextNew.set(entry.successorId, entry);
+    }
+    for (const oldId of [...pendingNewSessions.keys()]) {
+      if (!nextNew.has(oldId)) {
+        pendingNewSessions.delete(oldId);
+      }
+    }
+    for (const [id, entry] of nextNew) {
+      pendingNewSessions.set(id, entry);
+      maybeAttachSilentContext(id);
+    }
+
+    const nextInPlace = new Map<string, SilentInPlaceEntry>();
+    for (const entry of snapshot.pendingInPlace) {
+      nextInPlace.set(entry.agentId, entry);
+    }
+    for (const oldId of [...pendingInPlace.keys()]) {
+      if (!nextInPlace.has(oldId)) {
+        pendingInPlace.delete(oldId);
+        removePills(oldId);
+      }
+    }
+    for (const [id, entry] of nextInPlace) {
+      pendingInPlace.set(id, entry);
+      syncInPlacePills(id);
+    }
+
+    notifyListeners();
+  };
+
+  const refreshState = async () => {
+    if (disposed || typeof client.rpc !== "function") return;
+    try {
+      const snapshot = await client.rpc(getSilentHandoffStateRpc, {});
+      applySnapshot(snapshot);
+    } catch {
+      // 宿主离线或未就绪时安全静默，等待后续事件恢复
+    }
+  };
+
+  // 1) 首选实时订阅推送；无论是否支持 subscribe，均同步做一次初始 RPC 拉取确保冷启动/刷新立即可用，
+  // 并依赖 (epochId, revision) 单调版本校验彻底防止初始 RPC 与订阅初始事件反序覆盖。
+  if (typeof client.subscribe === "function") {
+    try {
+      const subHandle = client.subscribe(silentHandoffStateSubscription, {}, (snapshot) => {
+        applySnapshot(snapshot);
+      });
+      cleanups.push(() => {
+        try {
+          subHandle();
+        } catch {
+          /* ignore */
+        }
+      });
+    } catch {
+      // 订阅不可用时回退初始 RPC 与 agent 目录事件触发
+    }
+  }
+  void refreshState();
+
+  // 2) 监听 agents 目录获取各会话 workspaceId，并在新会话创建/更新时及时挂接附件或同步 Pill。
+  const applyAgentMeta = (agent: PaseoAgent) => {
+    if (disposed || !agent?.id) return;
+    if (agent.archivedAt || agent.status === "closed") {
+      agentWorkspaces.delete(agent.id);
+      removePills(agent.id);
+      return;
+    }
+    if (agent.workspaceId) {
+      agentWorkspaces.set(agent.id, agent.workspaceId);
+    }
+    if (pendingNewSessions.has(agent.id)) {
+      maybeAttachSilentContext(agent.id);
+    }
+    if (pendingInPlace.has(agent.id)) {
+      syncInPlacePills(agent.id);
+    }
+  };
+
+  if (typeof client.paseo?.agents?.list === "function") {
+    void client.paseo.agents
+      .list({ subscribe: {} })
+      .then((res) => {
+        if (disposed) {
+          void res.subscription?.release?.();
+          return;
+        }
+        for (const { agent } of res.entries) {
+          applyAgentMeta(agent);
+        }
+        if (res.subscription) {
+          const unsub = res.subscription.subscribe({
+            snapshot: (data) => {
+              if (disposed) return;
+              for (const { agent } of data.entries) applyAgentMeta(agent);
+            },
+            update: (msg) => {
+              if (disposed || msg.type !== "agent_update") return;
+              const upd = msg.payload as PaseoAgentUpdate;
+              if (upd.kind === "remove") {
+                agentWorkspaces.delete(upd.agentId);
+                removePills(upd.agentId);
+              } else {
+                applyAgentMeta(upd.agent);
+              }
+            },
+          });
+          cleanups.push(() => {
+            unsub();
+            void res.subscription?.release?.();
+          });
+        }
+      })
+      .catch(() => {
+        /* 离线或受限宿主安全静默 */
+      });
+  }
+
+  // 3) 挂载无渲染 composer 桥：优先 addComposerPillItem + useComposers({ agentId })，兼容降级 addComposerItem。
+  const hooks = {
+    useComposer: options?.hooks?.useComposer ?? useComposer,
+    useComposers: options?.hooks?.useComposers ?? useComposers,
+    useSettings: options?.hooks?.useSettings ?? useSettings,
+    useToast: options?.hooks?.useToast ?? useToast,
+    useEffect: options?.hooks?.useEffect ?? useEffect,
+  };
+
+  const syncRuntimeContext = (hostToast: ToastApi, enabled: boolean) => {
+    toast = hostToast;
+    if (pluginEnabled === enabled) return;
+    pluginEnabled = enabled;
+    if (!enabled) {
+      for (const id of [...pills.keys()]) removePills(id);
+    } else {
+      for (const id of pendingInPlace.keys()) syncInPlacePills(id);
+    }
+  };
+
+  const hasPillItemBridge = typeof client.addComposerPillItem === "function";
+  const hasComposerItemBridge = typeof client.addComposerItem === "function";
+  if (hasPillItemBridge) {
+    const ComposerPillSilentHandoffBridge = ({ workspaceId, agentId }: ComposerPillItemPropsLike) => {
+      const composers = hooks.useComposers({ agentId });
+      const composer = composers[0] ?? null;
+      const settings = hooks.useSettings(contextHandoffSettings);
+      const hostToast = hooks.useToast();
+      const enabled = settings.status === "ready" ? settings.values.enabled : true;
+
+      hooks.useEffect(() => {
+        syncRuntimeContext(hostToast, enabled);
+      }, [hostToast, enabled]);
+
+      hooks.useEffect(() => {
+        if (disposed || !agentId) return;
+        if (workspaceId) agentWorkspaces.set(agentId, workspaceId);
+        if (composer?.context === "agent") {
+          maybeAttachSilentContext(agentId, composer);
+          syncInPlacePills(agentId, composer);
+        }
+      }, [agentId, workspaceId, composer, composer?.prompt, composer?.attachments.length, enabled]);
+
+      return null;
+    };
+
+    const removePillItem = client.addComposerPillItem!({
+      id: SILENT_HANDOFF_ITEM_ID,
+      title: "静默交接",
+      Component: ComposerPillSilentHandoffBridge,
+    });
+    if (typeof removePillItem === "function") cleanups.push(removePillItem);
+  } else if (hasComposerItemBridge) {
+    const ComposerSilentHandoffBridge = () => {
+      const composer = hooks.useComposer();
+      const settings = hooks.useSettings(contextHandoffSettings);
+      const hostToast = hooks.useToast();
+      const enabled = settings.status === "ready" ? settings.values.enabled : true;
+
+      hooks.useEffect(() => {
+        syncRuntimeContext(hostToast, enabled);
+      }, [hostToast, enabled]);
+
+      hooks.useEffect(() => {
+        if (disposed || composer.context !== "agent") return;
+        for (const id of pendingNewSessions.keys()) {
+          if (getComposer(id) === composer) {
+            maybeAttachSilentContext(id, composer);
+          }
+        }
+        for (const id of pendingInPlace.keys()) {
+          if (getComposer(id) === composer) {
+            syncInPlacePills(id, composer);
+          }
+        }
+      }, [composer, composer.prompt, composer.attachments.length, enabled]);
+
+      return null;
+    };
+
+    const removeItem = client.addComposerItem({
+      id: SILENT_HANDOFF_ITEM_ID,
+      Component: ComposerSilentHandoffBridge,
+    });
+    if (typeof removeItem === "function") cleanups.push(removeItem);
+  }
+
+  return {
+    hasPendingNewSession: (agentId: string) => pendingNewSessions.has(agentId),
+    hasPendingInPlace: (agentId: string) => pendingInPlace.has(agentId),
+    hasSynced: () => synced,
+    subscribeState: (listener: () => void) => {
+      stateListeners.add(listener);
+      return () => {
+        stateListeners.delete(listener);
+      };
+    },
+    refreshState,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const cleanup of cleanups) {
+        try {
+          cleanup();
+        } catch {
+          /* ignore */
+        }
+      }
+      cleanups.length = 0;
+      for (const id of [...pills.keys()]) removePills(id);
+      if (ownedForkCtrl) forkCtrl.dispose();
+      pendingNewSessions.clear();
+      pendingInPlace.clear();
+      agentWorkspaces.clear();
+      attachedKeys.clear();
+      attachingKeys.clear();
+      inFlightInPlace.clear();
+      stateListeners.clear();
+      retiredEpochIds.clear();
+      toast = null;
+    },
+  };
+}

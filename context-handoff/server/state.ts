@@ -1,3 +1,5 @@
+import type { PluginAttachmentItem } from "@getpaseo/plugin";
+import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -87,6 +89,47 @@ export interface PendingInPlaceSwitchRecord extends PendingInPlaceCompactRecord 
   firstOutcome?: { turnId: string; kind: "completed" | "failed" | "canceled" };
 }
 
+/** 路径 A1：主会话静默新建后继会话的待接续状态（持久化挂在新会话 successorId 下，供附件预挂接与「立即自动继续」幂等核验）。 */
+export interface PendingSilentNewSessionRecord {
+  successorId: string;
+  sourceAgentId: string;
+  sourceTurnId: string;
+  sourceTitle?: string;
+  handoffFilePath: string;
+  fullTranscriptPath: string | null;
+  resumePrompt: string;
+  resumeMessageId: string;
+  attachmentItem: PluginAttachmentItem;
+  createdAt: string;
+}
+
+/** 路径 B1：主会话静默原地交接的待切换状态（持久化挂在原会话 agentId 下，等用户输入下一条消息或点击 Pill 时合批切换）。 */
+export interface PendingSilentInPlaceRecord {
+  mode: "native_switch" | "compact_resume";
+  strategy: "auto" | "in-place";
+  sourceTurnId: string;
+  sourceSessionId?: string;
+  sourceProvider: string;
+  sourceModel: string | null;
+  sourceModeId: string | null;
+  sourceThinkingOptionId: string | null;
+  sourceRequestedThinkingOptionId?: string | null;
+  targetProvider: string;
+  targetModel: string | null;
+  targetModeId: string | null;
+  targetThinkingOptionId?: string;
+  resolvedProviderModel: string;
+  usedTokens: number;
+  handoffThreshold: number;
+  handoffFilePath: string;
+  fullTranscriptPath: string | null;
+  resumePrompt: string;
+  compactMessageId: string;
+  resumeMessageId: string;
+  baselineCursor?: { epoch: string; seq: number };
+  createdAt: string;
+}
+
 export interface AgentHandoffRecord {
   /** 是否已完成过一次 Handoff；为 true 时禁止在同阈值附近每轮重复创建。 */
   handoffDone: boolean;
@@ -101,6 +144,10 @@ export interface AgentHandoffRecord {
   /** 原会话同 Provider /compact 已发送、待确认压缩完成并注入摘要的持久化记录；重载或重复回调绝不重发 /compact。 */
   pendingInPlaceCompact?: PendingInPlaceCompactRecord;
   pendingInPlaceSwitch?: PendingInPlaceSwitchRecord;
+  /** 路径 A1：主会话静默新建后继会话的待接续记录（存于 successorId 对应条目中）。 */
+  pendingSilentNewSession?: PendingSilentNewSessionRecord;
+  /** 路径 B1：主会话静默原地交接的待切换记录（存于原会话 agentId 对应条目中）。 */
+  pendingSilentInPlace?: PendingSilentInPlaceRecord;
   lastInPlaceResumeTurnId?: string;
   /** 最近一次已发起或收口原会话交接的源回合 ID，防重复回调或重载后同回合重发。 */
   lastInPlaceHandoffTurnId?: string;
@@ -171,6 +218,10 @@ export class HandoffStateStore {
   readonly baseDir: string;
   readonly stateFilePath: string;
   readonly handoffsDir: string;
+  /** 当前插件实例的静默交接状态 epoch 标识，每次实例初始化/热重载生成新 UUID，供客户端识别基线切换。 */
+  readonly silentStateEpochId: string;
+  /** 当前 epoch 内静默交接状态单调递增版本号（每次新建/刷新/清理/执行/忽略原子递增）。 */
+  private silentStateRevision = 0;
   private readonly agentQueues = new Map<string, Promise<void>>();
   // 独立维护待归档生命周期锁队列，避免旧会话持锁投递首条 prompt 时与接力首轮激活锁互锁死；影响范围：pendingArchives 并发安全。
   private readonly archiveQueues = new Map<string, Promise<void>>();
@@ -180,6 +231,7 @@ export class HandoffStateStore {
     this.baseDir = resolvePluginDataDir(baseDir);
     this.stateFilePath = path.join(this.baseDir, "state.json");
     this.handoffsDir = path.join(this.baseDir, "handoffs");
+    this.silentStateEpochId = randomUUID();
   }
 
   /**
@@ -256,6 +308,20 @@ export class HandoffStateStore {
     return state.agents[agentId] ?? { handoffDone: false };
   }
 
+  /** 提取静默交接相关字段的确定性摘要，用于在 mutateState 中精准判定是否递增 silentStateRevision。 */
+  private extractSilentStateDigest(state: PersistedHandoffState): string {
+    const entries: Array<
+      [string, PendingSilentNewSessionRecord | undefined, PendingSilentInPlaceRecord | undefined]
+    > = [];
+    for (const id of Object.keys(state.agents).sort()) {
+      const rec = state.agents[id];
+      if (rec?.pendingSilentNewSession || rec?.pendingSilentInPlace) {
+        entries.push([id, rec.pendingSilentNewSession, rec.pendingSilentInPlace]);
+      }
+    }
+    return JSON.stringify(entries);
+  }
+
   /**
    * 串行读取-修改-原子写入 state.json 的内部公共辅助，避免 agents 与 pendingArchives 并发写入互相覆盖；影响范围：所有持久化状态变更。
    */
@@ -265,12 +331,17 @@ export class HandoffStateStore {
       await ensurePrivateDir(this.baseDir);
       const state = await this.readState();
       if (!state.pendingArchives) state.pendingArchives = {};
+      const beforeSilentDigest = this.extractSilentStateDigest(state);
       result = mutator(state);
+      const afterSilentDigest = this.extractSilentStateDigest(state);
 
       const tmpPath = `${this.stateFilePath}.${process.pid}.${Date.now()}.tmp`;
       await writePrivateFile(tmpPath, JSON.stringify(state, null, 2) + "\n");
       await rename(tmpPath, this.stateFilePath);
       await chmod(this.stateFilePath, 0o600).catch(() => undefined);
+      if (beforeSilentDigest !== afterSilentDigest) {
+        this.silentStateRevision += 1;
+      }
     });
     this.stateWriteQueue = run.catch(() => undefined);
     await run;
@@ -299,11 +370,19 @@ export class HandoffStateStore {
     agentId: string;
     recordUpdater: (prev: AgentHandoffRecord) => AgentHandoffRecord;
     pendingArchive: PendingArchiveRecord | null;
+    silentNewSession?: PendingSilentNewSessionRecord | null;
   }): Promise<AgentHandoffRecord> {
     return this.mutateState((state) => {
       const prev = state.agents[params.agentId] ?? { handoffDone: false };
       const updated = params.recordUpdater(prev);
       state.agents[params.agentId] = updated;
+      if (params.silentNewSession) {
+        const succPrev = state.agents[params.silentNewSession.successorId] ?? { handoffDone: false };
+        state.agents[params.silentNewSession.successorId] = {
+          ...succPrev,
+          pendingSilentNewSession: params.silentNewSession,
+        };
+      }
       if (params.pendingArchive) {
         state.pendingArchives![params.pendingArchive.oldAgentId] = params.pendingArchive;
       } else if (state.pendingArchives) {
@@ -427,6 +506,92 @@ export class HandoffStateStore {
   }
 
   /**
+   * 在 stateWriteQueue 串行线性化点内执行单次 readState()，原子派生全部静默交接双路径状态与 (epochId, revision)，
+   * 避免分别读取两类列表产生混合快照或版本与文件状态倒挂。
+   */
+  async readSilentHandoffSnapshot(): Promise<{
+    epochId: string;
+    revision: number;
+    pendingNewSessions: PendingSilentNewSessionRecord[];
+    pendingInPlace: Array<{ agentId: string; pending: PendingSilentInPlaceRecord }>;
+  }> {
+    let snapshot!: {
+      epochId: string;
+      revision: number;
+      pendingNewSessions: PendingSilentNewSessionRecord[];
+      pendingInPlace: Array<{ agentId: string; pending: PendingSilentInPlaceRecord }>;
+    };
+    const run = this.stateWriteQueue.then(async () => {
+      const state = await this.readState();
+      const pendingNewSessions: PendingSilentNewSessionRecord[] = [];
+      const pendingInPlace: Array<{ agentId: string; pending: PendingSilentInPlaceRecord }> = [];
+      for (const [agentId, record] of Object.entries(state.agents)) {
+        if (record.pendingSilentNewSession) {
+          pendingNewSessions.push(record.pendingSilentNewSession);
+        }
+        if (record.pendingSilentInPlace) {
+          pendingInPlace.push({ agentId, pending: record.pendingSilentInPlace });
+        }
+      }
+      snapshot = {
+        epochId: this.silentStateEpochId,
+        revision: this.silentStateRevision,
+        pendingNewSessions,
+        pendingInPlace,
+      };
+    });
+    this.stateWriteQueue = run.catch(() => undefined);
+    await run;
+    return snapshot;
+  }
+
+  /** 列出所有待静默接续的新会话记录（路径 A1），供客户端挂载同步与重启恢复。 */
+  async listPendingSilentNewSessions(): Promise<PendingSilentNewSessionRecord[]> {
+    const state = await this.readState();
+    const result: PendingSilentNewSessionRecord[] = [];
+    for (const record of Object.values(state.agents)) {
+      if (record.pendingSilentNewSession) {
+        result.push(record.pendingSilentNewSession);
+      }
+    }
+    return result;
+  }
+
+  /** 清理指定新会话的静默接续待办（首轮完成、点击继续或归档后调用）；返回是否实际清理。 */
+  async clearPendingSilentNewSession(successorId: string): Promise<boolean> {
+    return this.mutateState((state) => {
+      const record = state.agents[successorId];
+      if (!record?.pendingSilentNewSession) return false;
+      delete record.pendingSilentNewSession;
+      return true;
+    });
+  }
+
+  /** 列出所有待静默原地切换的原会话记录（路径 B1），供客户端 Pill 同步。 */
+  async listPendingSilentInPlace(): Promise<Array<{ agentId: string; pending: PendingSilentInPlaceRecord }>> {
+    const state = await this.readState();
+    const result: Array<{ agentId: string; pending: PendingSilentInPlaceRecord }> = [];
+    for (const [agentId, record] of Object.entries(state.agents)) {
+      if (record.pendingSilentInPlace) {
+        result.push({ agentId, pending: record.pendingSilentInPlace });
+      }
+    }
+    return result;
+  }
+
+  /** 清理指定原会话的静默原地待切记录（可选按 expectedTurnId 核验防误清最新回合）；返回是否实际清理。 */
+  async clearPendingSilentInPlace(agentId: string, expectedTurnId?: string): Promise<boolean> {
+    return this.mutateState((state) => {
+      const record = state.agents[agentId];
+      const pending = record?.pendingSilentInPlace;
+      if (!pending) return false;
+      if (expectedTurnId && pending.sourceTurnId !== expectedTurnId) return false;
+      delete record.pendingSilentInPlace;
+      return true;
+    });
+  }
+
+  /**
    * 检测到同 agentId 原生切换 provider 时，原子清理旧周期待归档与待重投状态并复位 handoff 状态；
    * 业务背景：同时阻断隐患 A（误归档活跃会话）与隐患 B（误重投旧 successor），并允许新 provider 后续正常触发 handoff；影响范围：state.json agents 与 pendingArchives。
    */
@@ -444,11 +609,13 @@ export class HandoffStateStore {
       const prev = state.agents[agentId] ?? { handoffDone: false };
       // 记录切换前是否存在待重投标记以便日志观测；影响范围：clearProviderSwitchArtifacts。
       const clearedPendingInitialPrompt = Boolean(prev.pendingInitialPrompt);
-      // 剥离旧 provider 的待重投上下文、待确认压缩、/compact 去重回合号与旧 provider 标识；影响范围：新 provider 回合接管。
+      // 剥离旧 provider 的待重投上下文、待确认压缩、静默待切、/compact 去重回合号与旧 provider 标识；影响范围：新 provider 回合接管。
       const {
         pendingInitialPrompt: _clearedPending,
         pendingInPlaceCompact: _clearedInPlaceCompact,
         pendingInPlaceSwitch: _clearedInPlaceSwitch,
+        pendingSilentInPlace: _clearedSilentInPlace,
+        pendingSilentNewSession: _clearedSilentNewSession,
         lastCompactedTurnId: _clearedCompact,
         lastProvider: _clearedProvider,
         ...rest

@@ -7,8 +7,11 @@ import {
 } from "./shared/settings";
 import {
   ArchiveScheduler,
+  dismissSilentInPlaceHandoff,
   // 引入热态/并发下的未决重投定时复核补装函数，防止一次性 ensureRestored 缓存跳过复核调度；影响范围：index.server.ts。
   ensurePromptRecoveryScheduled,
+  executeSilentInPlaceHandoff,
+  getSilentHandoffState,
   handleAgentArchiveAfter,
   // 引入会话打开前置处理器，识别同 agentId 原生切换 provider 并立即清理旧待办；业务背景：修复 Paseo 0.19+ 兼容性隐患；影响范围：index.server.ts。
   handleAgentOpenBefore,
@@ -17,6 +20,7 @@ import {
   MidTurnHandoffTracker,
   listHandoffSessions,
   restorePendingArchives,
+  resumeSilentNewSession,
   searchForkAttachments,
   startMidTurnProtection,
   triggerManualHandoff,
@@ -40,13 +44,19 @@ import {
 } from "./server/constraint-ledger";
 // 引入双向阈值同步 RPC 契约，向客户端设置页暴露快照查询与按组保存接口；业务背景：DEC-01 双向同步通信契约；影响范围：index.server.ts。
 import {
+  dismissSilentInPlaceHandoffRpc,
+  executeSilentInPlaceHandoffRpc,
   getConstraintLedgerRpc,
+  getSilentHandoffStateRpc,
   getThresholdSnapshotRpc,
   listHandoffSessionsRpc,
+  resumeSilentNewSessionRpc,
   saveThresholdGroupRpc,
   searchConstraintAttachmentsRpc,
   searchForkAttachmentsRpc,
+  silentHandoffStateSubscription,
   triggerManualHandoffRpc,
+  type SilentHandoffStateSnapshot,
 } from "./shared/rpc";
 // 引入服务端环境变量阈值解析、快照构建、原子回写与 launchctl 同步工具；业务背景：确保插件重载、RPC 双向保存与 Hook 共用统一阈值源；影响范围：index.server.ts。
 import {
@@ -152,6 +162,24 @@ export default function contribute(
 
   // 维护进程内原生切换内存意图表（仅记录未提交切换意图，随插件卸载清空）；业务背景：P1-1/P1-2/P1-3 消除 open.before 锁环与未提交删待办；影响范围：engineDeps 与 cleanup。
   const pendingSwitchIntents = new Map<string, NativeSwitchIntent>();
+  // 维护静默主会话交接订阅者集合，状态变更时异步广播最新快照（零轮询）。
+  const silentStateSubscribers = new Set<(snapshot: SilentHandoffStateSnapshot) => void>();
+  const broadcastSilentHandoffState = () => {
+    if (silentStateSubscribers.size === 0) return;
+    void getSilentHandoffState(engineDeps)
+      .then((snapshot) => {
+        for (const notify of [...silentStateSubscribers]) {
+          try {
+            notify(snapshot);
+          } catch {
+            // 忽略单个订阅者异常
+          }
+        }
+      })
+      .catch((error) => {
+        logger.warn("[context-handoff] 广播静默交接状态快照失败:", error);
+      });
+  };
 
   const engineDeps: HandoffEngineDeps = {
     store,
@@ -161,6 +189,7 @@ export default function contribute(
     midTurnTracker,
     // 注入进程内原生切换意图表；业务背景：P1-1/P1-2/P1-3 消除阻塞锁环与未提交删待办；影响范围：engineDeps。
     pendingSwitchIntents,
+    onSilentHandoffStateChange: broadcastSilentHandoffState,
     fetchSwitchAgent: id => modelRouter.fetchSwitchAgent(id),
     switchQueueEmpty: id => modelRouter.switchQueueEmpty(id),
     executeInPlaceSwitch: (...args) => modelRouter.executeInPlaceHandoffSwitch(...args),
@@ -378,6 +407,33 @@ export default function contribute(
     server.handle(searchForkAttachmentsRpc, async (input) =>
       searchForkAttachments(engineDeps, input),
     );
+
+    // 注册主会话静默交接状态查询、实时订阅与 A1/B1 操作 RPC。
+    server.handle(getSilentHandoffStateRpc, async () => getSilentHandoffState(engineDeps));
+    server.handle(silentHandoffStateSubscription, (_input, ctx) => {
+      if (ctx.signal.aborted) return;
+      const pushSnapshot = (snapshot: SilentHandoffStateSnapshot) => {
+        if (ctx.signal.aborted) return;
+        void ctx.push(snapshot).catch(() => undefined);
+      };
+      silentStateSubscribers.add(pushSnapshot);
+      const cleanupSub = () => {
+        silentStateSubscribers.delete(pushSnapshot);
+      };
+      ctx.signal.addEventListener("abort", cleanupSub, { once: true });
+      void getSilentHandoffState(engineDeps)
+        .then((snapshot) => pushSnapshot(snapshot))
+        .catch(() => undefined);
+    });
+    server.handle(resumeSilentNewSessionRpc, async (input, ctx) =>
+      resumeSilentNewSession(engineDeps, input, ctx.paseo as unknown as PaseoServerLike),
+    );
+    server.handle(executeSilentInPlaceHandoffRpc, async (input, ctx) =>
+      executeSilentInPlaceHandoff(engineDeps, input, ctx.paseo as unknown as PaseoServerLike),
+    );
+    server.handle(dismissSilentInPlaceHandoffRpc, async (input) =>
+      dismissSilentInPlaceHandoff(engineDeps, input),
+    );
   }
 
   // 扩展非 turn 生命周期钩子兜底，在无回合事件时（如打开会话、新建/关闭工作区或会话）尽早捕获 paseo 恢复待办；影响范围：重启恢复兜底时机。
@@ -497,6 +553,7 @@ export default function contribute(
   });
 
   return () => {
+    silentStateSubscribers.clear();
     modelRouter.dispose();
     pendingSwitchIntents.clear();
     removeOpenBeforeHook();

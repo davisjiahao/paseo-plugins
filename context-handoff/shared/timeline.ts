@@ -12,9 +12,16 @@ export const MESSAGE_HANDOFF_ACTION_VERSION = 1;
 export const USAGE_LIMIT_NOTICE_KIND = "context-handoff-usage-limit";
 export const USAGE_LIMIT_NOTICE_VERSION = 1;
 
-/** 原会话原地自动交接状态卡片（完成/未确认/失败）时间线条目 kind 与版本。 */
+/** 原会话原地自动交接状态卡片（就绪/完成/未确认/失败）时间线条目 kind 与版本。 */
 export const IN_PLACE_HANDOFF_NOTICE_KIND = "context-handoff-in-place-notice";
 export const IN_PLACE_HANDOFF_NOTICE_VERSION = 1;
+
+/** 主会话静默新建交接时粘贴到新会话时间线的「上一轮回复」卡片 kind、版本与安全字节上限（预留充足余量远低于 Paseo 64KB 硬上限）。 */
+export const HANDOFF_PREVIOUS_REPLY_KIND = "context-handoff-previous-reply";
+export const HANDOFF_PREVIOUS_REPLY_VERSION = 1;
+export const HANDOFF_PREVIOUS_REPLY_MAX_BYTES = 44 * 1024;
+/** 上一轮回复卡片 JSON 序列化后的 UTF-8 硬上限（56KB，严格低于 Paseo 64KB 硬上限并为外层时间线 envelope 预留 8KB 余量）。 */
+export const HANDOFF_PREVIOUS_REPLY_MAX_JSON_BYTES = 56 * 1024;
 
 /**
  * 写入旧主 Agent 时间线的数据载荷契约，服务端写入与客户端渲染共用。
@@ -33,6 +40,8 @@ export const handoffNoticeDataSchema = z.object({
   sourceTitle: z.string().optional(),
   /** 生效的归档延迟分钟数（0=立即，>0=延迟分钟，-1=不自动归档）；影响范围：timeline-notice 归档状态提示。 */
   archiveDelayMinutes: z.number().int().optional(),
+  /** 是否处于主会话静默新建就绪态（不自动续跑，等待用户输入或点击「立即自动继续」）；兼容既有 v1 数据。 */
+  silentReady: z.boolean().optional(),
 });
 
 export type HandoffNoticeData = z.infer<typeof handoffNoticeDataSchema>;
@@ -66,7 +75,7 @@ export const inPlaceHandoffNoticeDataSchema = z.object({
   role: z.enum(["main", "subagent"]),
   strategy: z.enum(["auto", "in-place"]),
   mode: z.enum(["native_switch", "compact_resume", "none"]),
-  status: z.enum(["completed", "unconfirmed", "failed"]),
+  status: z.enum(["ready", "completed", "unconfirmed", "failed"]),
   targetProviderModel: z.string(),
   usedTokens: z.number().nonnegative(),
   postCompactTokens: z.number().nonnegative().optional(),
@@ -76,3 +85,16 @@ export const inPlaceHandoffNoticeDataSchema = z.object({
 });
 
 export type InPlaceHandoffNoticeData = z.infer<typeof inPlaceHandoffNoticeDataSchema>;
+
+/** 新会话时间线「上一轮回复（承接自原会话）」Markdown 卡片载荷契约（replyText 已脱敏且 <= 44KB UTF-8）。 */
+export const handoffPreviousReplyDataSchema = z.object({
+  sourceAgentId: z.string(),
+  sourceTitle: z.string().optional(),
+  replyText: z.string(),
+  replyTimestamp: z.string().optional(),
+  truncated: z.boolean(),
+  fullTranscriptPath: z.string().nullable().optional(),
+  createdAt: z.string(),
+});
+
+export type HandoffPreviousReplyData = z.infer<typeof handoffPreviousReplyDataSchema>;

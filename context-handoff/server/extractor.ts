@@ -1,4 +1,9 @@
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
+import {
+  HANDOFF_PREVIOUS_REPLY_MAX_BYTES,
+  HANDOFF_PREVIOUS_REPLY_MAX_JSON_BYTES,
+  type HandoffPreviousReplyData,
+} from "../shared/timeline";
 import { redactSecrets } from "./redact";
 
 export interface TimelineEntryLike {
@@ -58,6 +63,8 @@ export interface ExtractedContext {
   transcriptMarkdown: string;
   /** 48KB 详档上下文（含最近最多 24 条消息与错误栈，先脱敏再截断）；影响范围：双层快照落盘。 */
   fullTranscriptMarkdown: string;
+  /** 源会话最后一条非空助手回复全文（已脱敏，未截断）；供路径 A1 静默新建会话渲染上一轮回复卡片。 */
+  lastAssistantReply?: { text: string; timestamp: string };
 }
 
 export interface FetchTimelineWindowOptions {
@@ -654,6 +661,7 @@ export function buildExtractedContext(
     : null;
 
   const recentMessages: Array<{ role: "user" | "assistant"; text: string; timestamp: string }> = [];
+  let lastAssistantReply: { text: string; timestamp: string } | undefined;
   for (const entry of tailEntries) {
     if (entry.item.type === "user_message" && entry.item.text.trim()) {
       recentMessages.push({
@@ -662,11 +670,16 @@ export function buildExtractedContext(
         timestamp: entry.timestamp,
       });
     } else if (entry.item.type === "assistant_message" && entry.item.text.trim()) {
+      const redactedAssistant = redactSecrets(entry.item.text.trim());
       recentMessages.push({
         role: "assistant",
-        text: redactSecrets(entry.item.text.trim()),
+        text: redactedAssistant,
         timestamp: entry.timestamp,
       });
+      lastAssistantReply = {
+        text: redactedAssistant,
+        timestamp: entry.timestamp,
+      };
     }
   }
 
@@ -778,6 +791,7 @@ export function buildExtractedContext(
     efficiencyGuardBlock,
     transcriptMarkdown,
     fullTranscriptMarkdown,
+    ...(lastAssistantReply ? { lastAssistantReply } : {}),
   };
 }
 
@@ -1729,4 +1743,124 @@ export function buildForkContextAttachmentText(
     return assembled;
   }
   return truncateUtf8Bytes(fixedText, MAX_FOCUSED_PROMPT_BYTES);
+}
+
+const PREVIOUS_REPLY_TRUNCATE_SUFFIX = "\n\n…（内容过长已截断）";
+
+/**
+ * 按 UTF-16 码元长度安全切片，避免切分点落在高/低代理对中间产生非法半个代理对。
+ */
+function safeSliceUtf16(text: string, maxCodeUnits: number): string {
+  if (maxCodeUnits <= 0) return "";
+  if (maxCodeUnits >= text.length) return text;
+  let end = maxCodeUnits;
+  const lastCode = text.charCodeAt(end - 1);
+  const nextCode = text.charCodeAt(end);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * 构造路径 A1 新会话时间线「上一轮回复（承接自原会话）」卡片载荷：
+ * 严格先脱敏，保留 replyText 原文 <= 44KB UTF-8 上限，同时以最终 JSON.stringify UTF-8 体积 <= 56KB
+ * （严格低于 Paseo 64KB 硬上限并预留 8KB envelope 余量）作为硬上限二分收敛，切分点绝不劈裂代理对。
+ */
+export function buildPreviousReplyCardData(params: {
+  sourceAgentId: string;
+  sourceTitle?: string;
+  lastAssistantReply: { text: string; timestamp: string };
+  fullTranscriptPath?: string | null;
+  createdAt: string;
+  maxBytes?: number;
+  maxJsonBytes?: number;
+}): HandoffPreviousReplyData {
+  const maxRawBytes = Math.min(
+    HANDOFF_PREVIOUS_REPLY_MAX_BYTES,
+    Math.max(256, params.maxBytes ?? HANDOFF_PREVIOUS_REPLY_MAX_BYTES),
+  );
+  const maxJsonBytes = Math.min(
+    HANDOFF_PREVIOUS_REPLY_MAX_JSON_BYTES,
+    Math.max(512, params.maxJsonBytes ?? HANDOFF_PREVIOUS_REPLY_MAX_JSON_BYTES),
+  );
+  const redacted = redactSecrets(params.lastAssistantReply.text.trim());
+  const safeTitle = params.sourceTitle?.trim()
+    ? truncateUtf8Bytes(redactSecrets(params.sourceTitle.trim()), 200, "…")
+    : undefined;
+  const makeCard = (replyText: string, truncated: boolean): HandoffPreviousReplyData => ({
+    sourceAgentId: params.sourceAgentId,
+    ...(safeTitle ? { sourceTitle: safeTitle } : {}),
+    replyText,
+    ...(params.lastAssistantReply.timestamp ? { replyTimestamp: params.lastAssistantReply.timestamp } : {}),
+    truncated,
+    ...(params.fullTranscriptPath !== undefined ? { fullTranscriptPath: params.fullTranscriptPath } : {}),
+    createdAt: params.createdAt,
+  });
+
+  const rawBytes = Buffer.byteLength(redacted, "utf8");
+  const initialTruncated = rawBytes > maxRawBytes;
+  const initialReplyText = initialTruncated
+    ? truncateUtf8Bytes(redacted, maxRawBytes, PREVIOUS_REPLY_TRUNCATE_SUFFIX)
+    : redacted;
+  const initialCard = makeCard(initialReplyText, initialTruncated);
+  if (Buffer.byteLength(JSON.stringify(initialCard), "utf8") <= maxJsonBytes) {
+    return initialCard;
+  }
+
+  // 当转义字符（如大量反斜杠、双引号、控制字符）导致 JSON 序列化体积超限时，按 UTF-16 码元二分收敛 replyText。
+  const formatTruncatedReply = (prefixCodeUnits: number): string => {
+    const body = safeSliceUtf16(redacted, prefixCodeUnits).trimEnd();
+    const closingFence = findUnclosedCodeFence(body);
+    return closingFence
+      ? `${body}\n${closingFence}${PREVIOUS_REPLY_TRUNCATE_SUFFIX}`
+      : `${body}${PREVIOUS_REPLY_TRUNCATE_SUFFIX}`;
+  };
+
+  let lo = 0;
+  let hi = Math.min(redacted.length, maxRawBytes);
+  let bestCard: HandoffPreviousReplyData | null = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidateReply = formatTruncatedReply(mid);
+    const candidateCard = makeCard(candidateReply, true);
+    if (
+      Buffer.byteLength(candidateReply, "utf8") <= maxRawBytes &&
+      Buffer.byteLength(JSON.stringify(candidateCard), "utf8") <= maxJsonBytes
+    ) {
+      bestCard = candidateCard;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  return bestCard ?? makeCard("", true);
+}
+
+/**
+ * 构造路径 B1 原会话原地交接合并 Prompt：
+ * 使用 markdownFenceFor 动态围栏安全包裹历史摘要与用户新指令，确保优先直接响应用户新指令、严禁重复复述上轮结果。
+ */
+export function buildSilentInPlaceMergedPrompt(
+  handoffSummaryPrompt: string,
+  userMessage: string,
+): string {
+  const safeSummary = redactSecrets(handoffSummaryPrompt.trim());
+  const safeUser = userMessage.trim();
+  const summaryFence = markdownFenceFor(safeSummary);
+  const userFence = markdownFenceFor(safeUser);
+  return [
+    "用户已发出下一条新指令，请优先直接响应下方用户新指令；上方交接摘要仅作背景参考，严禁重复复述上一轮结果。",
+    "",
+    "## 上下文交接摘要（只读背景参考）",
+    `${summaryFence}text`,
+    safeSummary,
+    summaryFence,
+    "",
+    "## 用户新指令（请直接响应）",
+    `${userFence}text`,
+    safeUser,
+    userFence,
+  ].join("\n");
 }

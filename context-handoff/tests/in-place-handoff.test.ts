@@ -22,7 +22,7 @@ const target = { mainHandoffProviderModel: "codex/gpt-6.3-astra", mainHandoffThi
 // 真引擎、磁盘状态、路由和调度器，仅替换宿主 I/O。时钟手动推进，不连接真实 daemon。
 async function fixture(t: TestContext, overrides: Partial<ContextHandoffSettings> = {}) {
   const dir = await mkdtemp(join(tmpdir(), "ch-in-place-"));
-  const settings = contextHandoffSettingsSchema.parse({ archiveOldMainOnHandoff: true, archiveDelayMinutes: 0, ...overrides });
+  const settings = contextHandoffSettingsSchema.parse({ archiveOldMainOnHandoff: true, archiveDelayMinutes: 0, silentMainHandoff: false, ...overrides });
   // 旧压缩路径仅用于没有配对 ID 的 Provider。原生切换用例显式指定已知来源。
   const snap: AgentSnapshotLike = {
     id: "source", title: "测试", provider: overrides.mainHandoffProviderModel ? "antigravity" : "legacy", model: "gemini-4-neon",

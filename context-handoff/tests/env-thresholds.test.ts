@@ -765,6 +765,7 @@ describe("handoff-engine env threshold integration", () => {
     // 持久化设置仍为默认 300k/350k 且关闭旧主归档，以便第二轮触发 /compact 兜底；影响范围：主会话覆盖验证。
     const storedSettings: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      silentMainHandoff: false,
       mainHandoffStrategy: "new-session",
       mainHandoffTokens: 300_000,
       mainCompactTokens: 350_000,
@@ -957,7 +958,7 @@ describe("handoff-engine env threshold integration", () => {
       archived: false,
     };
     const { paseo, createdCalls } = createMockPaseo({ "main-hot-reload": mainState });
-    const mockServer = createRpcTestServer({ ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session", archiveOldMainOnHandoff: false });
+    const mockServer = createRpcTestServer({ ...DEFAULT_SETTINGS, silentMainHandoff: false, mainHandoffStrategy: "new-session", archiveOldMainOnHandoff: false });
     const cleanup = (contributeServer as unknown as (s: unknown, o: unknown) => () => void)(
       mockServer.server,
       {
@@ -1046,7 +1047,7 @@ describe("handoff-engine env threshold integration", () => {
     )(
       {
         registerSettings: () => ({
-          read: async () => ({ status: "ready", revision: "1", values: { ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" } }),
+          read: async () => ({ status: "ready", revision: "1", values: { ...DEFAULT_SETTINGS, silentMainHandoff: false, mainHandoffStrategy: "new-session" } }),
           subscribe: () => () => undefined,
         }),
         // 补齐 server.handle 桩方法以兼容双向同步 RPC 注册；业务背景：T01 入口替身升级；影响范围：既有入口集成用例。
@@ -1093,6 +1094,7 @@ describe("handoff-engine env threshold integration", () => {
     // 构造默认 300k/350k 持久化配置且支持 /compact（不归档旧主，完全还原 CR R1 复现条件）；影响范围：集成夹具。
     const storedSettings: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      silentMainHandoff: false,
       mainHandoffStrategy: "new-session",
       mainHandoffTokens: 300_000,
       mainCompactTokens: 350_000,
@@ -1230,16 +1232,29 @@ function createRpcTestServer(initialSettings: ContextHandoffSettings = DEFAULT_S
       subscribe: () => () => undefined,
     }),
     handle: (
-      contract: { name: string; input: { parse: (val: unknown) => unknown }; output: { parse: (val: unknown) => unknown } },
+      contract: {
+        name: string;
+        input: { parse: (val: unknown) => unknown };
+        output?: { parse: (val: unknown) => unknown };
+        event?: { parse: (val: unknown) => unknown };
+      },
       handler: (input: unknown, ctx: { paseo: unknown }) => Promise<unknown> | unknown,
     ) => {
-      // 校验必须传入完整 PluginRpcContract 对象（含 name/input/output），绝非裸字符串；业务背景：DEC-01 SDK 签名核验；影响范围：server.handle。
+      // 校验必须传入完整 PluginRpcContract（含 output）或 PluginSubscriptionContract（含 event），绝非裸字符串；业务背景：DEC-01 SDK 签名核验；影响范围：server.handle。
       assert.equal(typeof contract, "object");
       assert.equal(typeof contract.name, "string");
       assert.equal(typeof contract.input?.parse, "function");
-      assert.equal(typeof contract.output?.parse, "function");
-      // 按契约名称登记处理器；业务背景：供 invokeRpc 模拟真实 RPC 通道；影响范围：rpcHandlers。
-      rpcHandlers.set(contract.name, { contract, handler });
+      assert.ok(
+        typeof contract.output?.parse === "function" || typeof contract.event?.parse === "function",
+        `contract ${contract.name} 必须提供 output.parse 或 event.parse`,
+      );
+      if (contract.output) {
+        // 按契约名称登记 RPC 处理器；业务背景：供 invokeRpc 模拟真实 RPC 通道；影响范围：rpcHandlers。
+        rpcHandlers.set(contract.name, {
+          contract: contract as { name: string; input: { parse: (val: unknown) => unknown }; output: { parse: (val: unknown) => unknown } },
+          handler,
+        });
+      }
     },
     addHook: (name: string, handler: (payload: TurnAfterEvent, ctx: { paseo: PaseoServerLike }) => Promise<void>) => {
       // 登记生命周期钩子；业务背景：支持在同实例上触发 agent.turn.after；影响范围：hookMap。
@@ -2086,6 +2101,7 @@ describe("bidirectional threshold snapshot, atomic write, and RPC sync", () => {
     };
     const stored: ContextHandoffSettings = {
       ...DEFAULT_SETTINGS,
+      silentMainHandoff: false,
       mainHandoffStrategy: "new-session",
       archiveOldMainOnHandoff: false,
       archiveOldSubagentOnHandoff: false,
