@@ -6,15 +6,17 @@ import { META_TOOL_MAX_UTF8_BYTES, TRANSPARENT_WARN_UTF8_BYTES } from "../../../
 import {
   eventsStreamSubscription,
   mcpDeleteServerRpc,
+  mcpGetServerRpc,
   mcpImportMagpieApplyRpc,
   mcpImportMagpiePreviewRpc,
   mcpListRpc,
+  mcpProbeDraftRpc,
   mcpRestartServerRpc,
   mcpSetEndpointModeRpc,
   mcpSetServerEnabledRpc,
   mcpSetToolPolicyRpc,
   mcpUpsertServerRpc,
-} from "../../../shared/rpc"; // 引入全部 MCP RPC（含仅切启停的 set_server_enabled，修复 S01）与事件流契约
+} from "../../../shared/rpc"; // 引入全部 MCP RPC（含 B1a get_server / probe_draft）与事件流契约
 import type { ClientTabProps } from "../../../shared/types"; // 引入 T0 冻结的 Tab 属性契约（含 T01 layout 透传）
 import { ConfirmModal } from "../../shell/ConfirmModal"; // 引入全站可复用破坏性操作二次确认弹窗
 import {
@@ -24,9 +26,8 @@ import {
   LoadingSkeleton,
   ProgressBar,
   StatusPill,
-  ToggleSwitch,
 } from "../../shell/primitives"; // 引入 T01 公共无重描边 UI 原语
-import { derivePccTheme } from "../../shell/theme-derive"; // 引入 T01 亮/暗派生色引擎
+import { derivePccTheme } from "../../shell/theme-derive"; // 引入 T01 亮/暗派生色引擎（零静态 hex）
 import {
   PCC_FONT_SIZE,
   PCC_FONT_WEIGHT,
@@ -34,27 +35,26 @@ import {
   PCC_SPACING,
   isCompactViewport,
 } from "../../shell/tokens"; // 引入共享设计 Token 与紧凑视口断点
-import { MagpieImportModal, type MagpiePreviewStateView } from "./MagpieImportModal"; // 引入升级后的 Magpie 只读预览确认弹窗
-import { McpServerModal, type McpServerModalSubmitPayload } from "./McpServerModal"; // 引入弹窗化的新增上游表单组件
+import { MagpieImportModal, type MagpiePreviewStateView } from "./MagpieImportModal"; // 引入 P2b 升级后的 Magpie 搜索+复选弹窗
+import { McpEndpointPolicySection } from "./McpEndpointPolicySection"; // 引入拆分后的端点工具授权策略区块
+import {
+  McpServerModal,
+  type McpProbeDraftPayload,
+  type McpServerModalMode,
+  type McpServerModalSubmitPayload,
+} from "./McpServerModal"; // 引入 P2b 新增/编辑+JSON/测连弹窗
 import { McpToolTesterModal } from "./McpToolTesterModal"; // 引入 P4-B 内嵌 MCP 工具试调弹窗
-import { canTestMcpServer } from "./mcp-tool-tester-helpers"; // 引入 MCP 服务试调资格判定纯函数
+import { McpUpstreamCard, type McpCredentialDraftState } from "./McpUpstreamCard"; // 引入拆分后的单张上游服务卡片（含编辑与试调入口）
 import {
   MCP_SERVER_FILTER_OPTIONS,
-  buildMcpToolMatrixModel,
   computeMcpBudgetVisual,
   computeMcpServerFilterCounts,
   createInitialExpandedMcpPolicies,
   filterAndSortMcpServers,
   findAffectedMcpEndpoints,
-  getMcpServerStatusBadge,
-  isMcpPolicyExpanded,
-  isMcpServerIssue,
-  mergeMcpDisabledTools,
-  stripToolFromManualText,
   toggleMcpPolicyExpanded,
-  toggleMcpToolEnabledInDraft,
   type McpServerFilterKey,
-} from "./mcp-tab-helpers"; // 引入 MCP 搜索筛选置顶、预算可视化与策略折叠矩阵纯逻辑
+} from "./mcp-tab-helpers"; // 引入 MCP 搜索筛选置顶与预算可视化纯逻辑
 import {
   createInitialMcpTabState,
   makeMcpPolicyDraftKey,
@@ -62,9 +62,9 @@ import {
   type McpServerItemView,
   type McpTabState,
   type McpTabStateController,
-} from "./mcp-tab-state"; // 引入带 operationId 守卫、草稿保护、串行保存锁与 effect 生命周期挂载的纯状态控制器
+} from "./mcp-tab-state"; // 引入带 operationId 守卫、草稿保护与串行保存锁的纯状态控制器
 
-// 改动原因：T03a 升级 MCP 服务 Tab：接入 layout 断点与 theme-derive.ts 零嵌套轻卡、可视化上下文预算 ProgressBar + 端点 URL CopyableBadge、将新增上游表单迁出为 McpServerModal、新增上游搜索/多态筛选与异常置顶，并收束行内操作同时 100% 兼容 E2E 文本与 testID 契约；影响范围：client/tabs/mcp/
+// 改动原因：P2b 接通新增/编辑 MCP（get_server + probe_draft + 全量字段）、Magpie 逐条勾选（selectedServerIds），并拆出 McpUpstreamCard 与 McpEndpointPolicySection 完成 McpTab 瘦身，100% 零破坏既有 testID 与导出签名；影响范围：client/tabs/mcp/
 
 export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registerRefresh }: ClientTabProps) { // 渲染 MCP Hub 主控面板
   const { width: windowWidth } = useWindowDimensions(); // 监听宿主窗口宽度以响应紧凑视图断点
@@ -73,14 +73,16 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
   const toast = useToast(); // 宿主吐司提示工具
 
   const fetchMcpList = useRpc(mcpListRpc); // 查询上游与端点列表 RPC
+  const getServerDetail = useRpc(mcpGetServerRpc); // 只读拉取单上游脱敏完整配置 RPC（编辑回填）
+  const probeDraft = useRpc(mcpProbeDraftRpc); // 零落盘握手探测与工具预算预估 RPC
   const upsertServer = useRpc(mcpUpsertServerRpc); // 新增或更新上游 RPC
-  const setServerEnabled = useRpc(mcpSetServerEnabledRpc); // 仅切换单上游全局启停态 RPC（保留原字段与 Vault 引用，修复 S01）
+  const setServerEnabled = useRpc(mcpSetServerEnabledRpc); // 仅切换单上游全局启停态 RPC
   const deleteServer = useRpc(mcpDeleteServerRpc); // 删除上游 RPC
   const restartServer = useRpc(mcpRestartServerRpc); // 重启故障上游 RPC
   const setEndpointMode = useRpc(mcpSetEndpointModeRpc); // 切换端点模式 RPC
   const setToolPolicy = useRpc(mcpSetToolPolicyRpc); // 更新端点工具策略 RPC
   const previewMagpie = useRpc(mcpImportMagpiePreviewRpc); // 只读预览 Magpie 导入 RPC
-  const applyMagpie = useRpc(mcpImportMagpieApplyRpc); // 应用 Magpie 导入 RPC
+  const applyMagpie = useRpc(mcpImportMagpieApplyRpc); // 应用 Magpie 导入 RPC（支持 selectedServerIds）
 
   const unmountedRef = useRef(false); // 组件卸载守卫（阻止卸载后异步回包写 React 状态）
   const fetchMcpListRef = useRef(fetchMcpList);
@@ -90,32 +92,36 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
   const toastRef = useRef(toast);
   toastRef.current = toast;
 
-  const controllerRef = useRef<McpTabStateController | null>(null); // 持有当前活跃 effect 创建的控制器引用
+  const controllerRef = useRef<McpTabStateController | null>(null);
   const [tabState, setTabState] = useState<McpTabState>(() => createInitialMcpTabState());
   const { servers, endpoints, selectedAgentId, loading, savingPolicy, disabledInputs } = tabState;
 
-  const [restartingId, setRestartingId] = useState<string | null>(null); // 正在重启的上游 ID
-  const [expandedPolicies, setExpandedPolicies] = useState<ReadonlySet<string>>(() => createInitialExpandedMcpPolicies()); // 端点策略默认全部折叠
-  const [toolSearchByPolicy, setToolSearchByPolicy] = useState<Record<string, string>>({}); // 每行策略的工具矩阵关键词过滤词
-  const [manualToolInputs, setManualToolInputs] = useState<Record<string, string>>({}); // 有工具缓存时保留手动补充原始输入串
-  const [pendingDeleteServer, setPendingDeleteServer] = useState<McpServerItemView | null>(null); // 待确认删除上游
-  const [deletingServer, setDeletingServer] = useState(false); // 删除确认提交中
-  const [deleteError, setDeleteError] = useState<string | null>(null); // 删除确认弹窗内联错误
+  const [restartingId, setRestartingId] = useState<string | null>(null);
+  const [expandedPolicies, setExpandedPolicies] = useState<ReadonlySet<string>>(() =>
+    createInitialExpandedMcpPolicies(),
+  );
+  const [toolSearchByPolicy, setToolSearchByPolicy] = useState<Record<string, string>>({});
+  const [manualToolInputs, setManualToolInputs] = useState<Record<string, string>>({});
+  const [pendingDeleteServer, setPendingDeleteServer] = useState<McpServerItemView | null>(null);
+  const [deletingServer, setDeletingServer] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // 上游列表搜索与筛选态
-  const [serverQuery, setServerQuery] = useState(""); // 上游搜索词
-  const [serverFilter, setServerFilter] = useState<McpServerFilterKey>("all"); // 上游状态/依赖筛选胶囊
+  const [serverQuery, setServerQuery] = useState("");
+  const [serverFilter, setServerFilter] = useState<McpServerFilterKey>("all");
 
-  // 新增上游弹窗状态（从顶部概览卡迁出释放首屏空间）
-  const [addModalOpen, setAddModalOpen] = useState(false);
+  // 新增 / 编辑上游弹窗状态
+  const [serverModalOpen, setServerModalOpen] = useState(false);
+  const [serverModalMode, setServerModalMode] = useState<McpServerModalMode>("create");
+  const [editingServerId, setEditingServerId] = useState<string | null>(null);
   const [savingServer, setSavingServer] = useState(false);
-  const [addModalError, setAddModalError] = useState<string | null>(null);
+  const [serverModalError, setServerModalError] = useState<string | null>(null);
 
   // P4-B 内嵌 MCP 工具试调弹窗状态
   const [testingServer, setTestingServer] = useState<McpServerItemView | null>(null);
 
   // 凭据补配行内草稿
-  const [credentialDraft, setCredentialDraft] = useState<{ serverId: string; values: Record<string, string> } | null>(null);
+  const [credentialDraft, setCredentialDraft] = useState<McpCredentialDraftState | null>(null);
   const [savingCredentials, setSavingCredentials] = useState(false);
   const savingCredentialsRef = useRef(false);
 
@@ -125,17 +131,17 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
   const [magpiePreview, setMagpiePreview] = useState<MagpiePreviewStateView | null>(null);
   const [magpieStrategy, setMagpieStrategy] = useState<"skip" | "overwrite">("skip");
   const [magpieError, setMagpieError] = useState<string | null>(null);
-  const magpieOpRef = useRef(0); // Magpie 预览弹窗操作序号守卫
+  const magpieOpRef = useRef(0);
 
-  const loadList = useCallback(async () => { // 只读刷新上游状态与各端点预算
+  const loadList = useCallback(async () => {
     await controllerRef.current?.refresh();
   }, []);
 
-  useEffect(() => { // 向壳层统一刷新按钮注册 MCP 只读加载器
+  useEffect(() => {
     return registerRefresh?.(loadList);
   }, [loadList, registerRefresh]);
 
-  useEffect(() => { // 每次 effect setup 新建并发布独立控制器，兼容 StrictMode 重连
+  useEffect(() => {
     unmountedRef.current = false;
     const mounted = mountMcpTabController(
       controllerRef,
@@ -159,23 +165,47 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
     };
   }, []);
 
-  useSubscription(eventsStreamSubscription, {}, (event) => { // 监听后端变更事件即时刷新
+  useSubscription(eventsStreamSubscription, {}, (event) => {
     if (event.kind === "mcp_changed" || event.kind === "runtime_changed") {
       void loadList();
     }
   });
 
-  const activeEndpoint = useMemo(() => { // 查找当前选中的端点配置与预算视图
+  const activeEndpoint = useMemo(() => {
     return endpoints.find((ep) => ep.agentId === selectedAgentId) ?? endpoints[0] ?? null;
   }, [endpoints, selectedAgentId]);
 
-  const filterCounts = useMemo(() => computeMcpServerFilterCounts(servers), [servers]); // 统计各筛选胶囊计数
-  const visibleServers = useMemo( // 按搜索词与状态筛选并稳定置顶异常/待补凭据/依赖 3425 上游
+  const filterCounts = useMemo(() => computeMcpServerFilterCounts(servers), [servers]);
+  const visibleServers = useMemo(
     () => filterAndSortMcpServers(servers, { query: serverQuery, filter: serverFilter }),
     [serverFilter, serverQuery, servers],
   );
 
-  const handleRestartServer = useCallback( // 执行单上游行内重启并刷新运行态
+  const openCreateModal = useCallback(() => {
+    setServerModalError(null);
+    setServerModalMode("create");
+    setEditingServerId(null);
+    setServerModalOpen(true);
+  }, []);
+
+  const openEditModal = useCallback((server: McpServerItemView) => {
+    setServerModalError(null);
+    setServerModalMode("edit");
+    setEditingServerId(server.serverId);
+    setServerModalOpen(true);
+  }, []);
+
+  const handleLoadServerForEdit = useCallback(
+    (serverId: string) => getServerDetail({ serverId }),
+    [getServerDetail],
+  );
+
+  const handleProbeServerDraft = useCallback(
+    (payload: McpProbeDraftPayload) => probeDraft(payload),
+    [probeDraft],
+  );
+
+  const handleRestartServer = useCallback(
     async (serverId: string) => {
       setRestartingId(serverId);
       try {
@@ -200,7 +230,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
     [loadList, restartServer, toast],
   );
 
-  const handleConfirmDeleteServer = useCallback(async () => { // 仅在 ConfirmModal 确认后执行删除（取消零副作用）
+  const handleConfirmDeleteServer = useCallback(async () => {
     if (!pendingDeleteServer) return;
     const targetId = pendingDeleteServer.serverId;
     setDeletingServer(true);
@@ -228,7 +258,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
     }
   }, [deleteServer, loadList, onRefreshRuntime, pendingDeleteServer, toast]);
 
-  const handleToggleGlobalEnabled = useCallback( // 切换单上游全局启停开关（调用专用 set_server_enabled 保护私有字段与 Vault 引用）
+  const handleToggleGlobalEnabled = useCallback(
     async (server: McpServerItemView) => {
       const nextEnabled = !server.enabled;
       try {
@@ -254,39 +284,28 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
     [loadList, setServerEnabled, toast],
   );
 
-  const handleSubmitNewServer = useCallback( // 承接 McpServerModal 表单提交并保存上游
+  const handleSubmitServer = useCallback( // 承接 McpServerModal 新增/编辑结构化载荷并提交 pcc.mcp.upsert_server
     async (payload: McpServerModalSubmitPayload): Promise<boolean> => {
       setSavingServer(true);
-      setAddModalError(null);
+      setServerModalError(null);
       try {
-        const args =
-          payload.transport === "stdio" && payload.argsText.trim()
-            ? payload.argsText.trim().split(/\s+/)
-            : undefined;
-        const res = await upsertServer({
-          serverId: payload.serverId,
-          name: payload.name,
-          transport: payload.transport,
-          enabled: true,
-          ...(payload.transport === "stdio"
-            ? { command: payload.endpointVal, ...(args ? { args } : {}) }
-            : { url: payload.endpointVal }),
-        });
+        const res = await upsertServer(payload);
         if (unmountedRef.current) return false;
         if (res.ok) {
           toast.show(`已保存上游 ${res.serverId}（rev ${res.configRevision}）`, { variant: "success" });
-          setAddModalOpen(false);
+          setServerModalOpen(false);
+          setEditingServerId(null);
           await loadList();
           return true;
         }
         const msg = `[${res.code}] ${res.message}`;
-        setAddModalError(msg);
+        setServerModalError(msg);
         toast.error(msg);
         return false;
       } catch (err) {
         if (!unmountedRef.current) {
           const msg = err instanceof Error ? err.message : "保存上游失败";
-          setAddModalError(msg);
+          setServerModalError(msg);
           toast.error(msg);
         }
         return false;
@@ -299,7 +318,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
     [loadList, toast, upsertServer],
   );
 
-  const handleSwitchMode = useCallback( // 切换当前端点的 transparent / meta-tool 暴露模式
+  const handleSwitchMode = useCallback(
     async (agentId: string, mode: "transparent" | "meta-tool") => {
       try {
         const res = await setEndpointMode({ agentId, mode });
@@ -319,7 +338,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
     [loadList, setEndpointMode, toast],
   );
 
-  const handleSaveToolPolicy = useCallback( // 通过纯控制器串行队列保存单端点策略
+  const handleSaveToolPolicy = useCallback(
     async (agentId: string, serverId: string, enabled: boolean, disabledRawText: string) => {
       try {
         const res = await controllerRef.current?.saveToolPolicy({
@@ -350,7 +369,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
     [toast],
   );
 
-  const handleOpenMagpieModal = useCallback(async () => { // 打开 Magpie 只读预览弹窗并触发零写入扫描
+  const handleOpenMagpieModal = useCallback(async () => {
     const opId = (magpieOpRef.current += 1);
     setMagpieModalOpen(true);
     setMagpieLoading(true);
@@ -380,68 +399,78 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
     }
   }, [previewMagpie]);
 
-  const handleConfirmMagpieImport = useCallback(async () => { // 确认执行 Magpie 导入并刷新视图
-    const opId = (magpieOpRef.current += 1);
-    setMagpieLoading(true);
-    setMagpieError(null);
-    try {
-      const res = await applyMagpie({ conflictStrategy: magpieStrategy });
-      if (unmountedRef.current || opId !== magpieOpRef.current) return;
-      if (res.ok) {
-        toast.show(
-          `Magpie 导入完成：成功 ${res.imported.length}、跳过 ${res.skipped.length}、坏项 ${res.invalid.length}`,
-          { variant: "success" },
-        );
-        setMagpieModalOpen(false);
-        setMagpiePreview(null);
-        await loadList();
-        onRefreshRuntime();
-      } else {
-        setMagpieError(`[${res.code}] ${res.message}`);
+  const handleConfirmMagpieImport = useCallback(
+    async (selectedServerIds: string[]) => {
+      if (selectedServerIds.length === 0) return;
+      const opId = (magpieOpRef.current += 1);
+      setMagpieLoading(true);
+      setMagpieError(null);
+      try {
+        const res = await applyMagpie({
+          conflictStrategy: magpieStrategy,
+          selectedServerIds,
+        });
+        if (unmountedRef.current || opId !== magpieOpRef.current) return;
+        if (res.ok) {
+          toast.show(
+            `Magpie 导入完成：成功 ${res.imported.length}、跳过 ${res.skipped.length}、坏项 ${res.invalid.length}`,
+            { variant: "success" },
+          );
+          setMagpieModalOpen(false);
+          setMagpiePreview(null);
+          await loadList();
+          onRefreshRuntime();
+        } else {
+          setMagpieError(`[${res.code}] ${res.message}`);
+        }
+      } catch (err) {
+        if (!unmountedRef.current && opId === magpieOpRef.current) {
+          setMagpieError(err instanceof Error ? err.message : "执行 Magpie 导入失败");
+        }
+      } finally {
+        if (!unmountedRef.current && opId === magpieOpRef.current) {
+          setMagpieLoading(false);
+        }
       }
-    } catch (err) {
-      if (!unmountedRef.current && opId === magpieOpRef.current) {
-        setMagpieError(err instanceof Error ? err.message : "执行 Magpie 导入失败");
-      }
-    } finally {
-      if (!unmountedRef.current && opId === magpieOpRef.current) {
-        setMagpieLoading(false);
-      }
-    }
-  }, [applyMagpie, loadList, magpieStrategy, onRefreshRuntime, toast]);
+    },
+    [applyMagpie, loadList, magpieStrategy, onRefreshRuntime, toast],
+  );
 
-  const saveCredentials = async (server: McpServerItemView) => { // 仅提交明确填写的缺失凭据字段入 Vault
-    if (savingCredentialsRef.current || credentialDraft?.serverId !== server.serverId) return;
-    const credentials = {
-      env: Object.create(null) as Record<string, string>,
-      headers: Object.create(null) as Record<string, string>,
-    };
-    for (const field of server.missingCredentials ?? []) {
-      const value = credentialDraft.values[`${field.scope}:${field.key}`];
-      if (value?.trim()) {
-        credentials[field.scope === "env" ? "env" : "headers"][field.key] = value;
+  const saveCredentials = useCallback(
+    async (server: McpServerItemView) => {
+      if (savingCredentialsRef.current || credentialDraft?.serverId !== server.serverId) return;
+      const credentials = {
+        env: Object.create(null) as Record<string, string>,
+        headers: Object.create(null) as Record<string, string>,
+      };
+      for (const field of server.missingCredentials ?? []) {
+        const value = credentialDraft.values[`${field.scope}:${field.key}`];
+        if (value?.trim()) {
+          credentials[field.scope === "env" ? "env" : "headers"][field.key] = value;
+        }
       }
-    }
-    if (!Object.keys(credentials.env).length && !Object.keys(credentials.headers).length) return;
-    savingCredentialsRef.current = true;
-    setSavingCredentials(true);
-    try {
-      const result = await upsertServer({ serverId: server.serverId, credentials });
-      if (unmountedRef.current) return;
-      if (!result.ok) {
-        toast.error(result.message);
-        return;
+      if (!Object.keys(credentials.env).length && !Object.keys(credentials.headers).length) return;
+      savingCredentialsRef.current = true;
+      setSavingCredentials(true);
+      try {
+        const result = await upsertServer({ serverId: server.serverId, credentials });
+        if (unmountedRef.current) return;
+        if (!result.ok) {
+          toast.error(result.message);
+          return;
+        }
+        setCredentialDraft(null);
+        toast.show("已保存 MCP 凭据", { variant: "success" });
+        void loadList();
+      } catch {
+        if (!unmountedRef.current) toast.error("保存 MCP 凭据失败，请重试");
+      } finally {
+        savingCredentialsRef.current = false;
+        if (!unmountedRef.current) setSavingCredentials(false);
       }
-      setCredentialDraft(null);
-      toast.show("已保存 MCP 凭据", { variant: "success" });
-      void loadList();
-    } catch {
-      if (!unmountedRef.current) toast.error("保存 MCP 凭据失败，请重试");
-    } finally {
-      savingCredentialsRef.current = false;
-      if (!unmountedRef.current) setSavingCredentials(false);
-    }
-  };
+    },
+    [credentialDraft, loadList, toast, upsertServer],
+  );
 
   const budgetLimitBytes =
     activeEndpoint?.mode === "meta-tool" ? META_TOOL_MAX_UTF8_BYTES : TRANSPARENT_WARN_UTF8_BYTES;
@@ -514,10 +543,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
             <Pressable
               testID="pcc-mcp-add-server-btn"
               accessibilityRole="button"
-              onPress={() => {
-                setAddModalError(null);
-                setAddModalOpen(true);
-              }}
+              onPress={openCreateModal}
               style={({ pressed }) => [
                 styles.primaryBtn,
                 {
@@ -560,7 +586,6 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
           </Text>
         </View>
 
-        {/* 端点切换与暴露模式控制条 */}
         {endpoints.length > 0 && (
           <View style={[styles.endpointControlBar, { borderTopColor: derived.borderSubtle }]}>
             <View style={styles.rowWrap}>
@@ -713,7 +738,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
         )}
       </View>
 
-      {/* 2. 托管上游 MCP 服务列表：搜索框 + 紧凑筛选胶囊 + 异常置顶单层卡 */}
+      {/* 2. 托管上游 MCP 服务列表：搜索框 + 筛选胶囊 + 独立上游卡片 */}
       <View style={styles.sectionBlock}>
         <View style={styles.toolbarRow}>
           <View
@@ -748,7 +773,6 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
             {MCP_SERVER_FILTER_OPTIONS.map((opt) => {
               const active = serverFilter === opt.key;
               const count = filterCounts[opt.key];
-              // 非选中且计数为 0 的细分异常胶囊在窄屏或无数据时淡化展示，保留「全部」「健康」「异常」常显
               const hideZeroMinor =
                 !active &&
                 count === 0 &&
@@ -797,10 +821,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
             description="可点击右上角「新增上游」手动添加 stdio / HTTP / SSE 服务，或从 Magpie 只读导入。"
             actionLabel="新增上游"
             actionTestID="pcc-mcp-empty-add-btn"
-            onAction={() => {
-              setAddModalError(null);
-              setAddModalOpen(true);
-            }}
+            onAction={openCreateModal}
             testID="pcc-mcp-empty"
           />
         ) : visibleServers.length === 0 ? (
@@ -819,731 +840,99 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
           />
         ) : (
           <View style={styles.serverList}>
-            {visibleServers.map((server) => {
-              const statusMeta = getMcpServerStatusBadge(server.status);
-              const isFaulty = isMcpServerIssue(server);
-              const isWarnPinned = !isFaulty && (Boolean(server.needsCredentials) || server.dependsOnMagpie);
-              const leftBarColor = isFaulty
-                ? theme.colors.statusDanger
-                : isWarnPinned
-                  ? theme.colors.statusWarning
-                  : null;
-              const isRestarting = restartingId === server.serverId;
-              const toggleDisabled = !server.enabled && Boolean(server.needsCredentials);
-              const testEligibility = canTestMcpServer(server);
-
-              return (
-                <View
-                  key={server.serverId}
-                  testID={`pcc-mcp-server-row-${server.serverId}`}
-                  style={[
-                    styles.serverCard,
-                    {
-                      borderColor: isFaulty ? derived.borderStrong : derived.borderSubtle,
-                      backgroundColor: theme.colors.surface1,
-                    },
-                  ]}
-                >
-                  {leftBarColor && (
-                    <View style={[styles.cardAccentBar, { backgroundColor: leftBarColor }]} />
-                  )}
-
-                  <View style={[styles.serverCardBody, leftBarColor ? styles.serverCardBodyWithBar : null]}>
-                    <View style={styles.serverTopRow}>
-                      <View style={styles.serverMainCol}>
-                        <View style={styles.serverHeadRow}>
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.serverName, { color: theme.colors.foreground }]}
-                          >
-                            {server.name}
-                          </Text>
-                          {server.name !== server.serverId && (
-                            <Text
-                              numberOfLines={1}
-                              style={[styles.monoCaption, { color: theme.colors.foregroundMuted }]}
-                            >
-                              ({server.serverId})
-                            </Text>
-                          )}
-                          <StatusPill
-                            theme={theme}
-                            label={statusMeta.label}
-                            tone={statusMeta.tone}
-                            testID={`pcc-mcp-status-${server.serverId}`}
-                          />
-                          <View
-                            style={[styles.microTag, { backgroundColor: theme.colors.surface2 }]}
-                          >
-                            <Text style={[styles.microTagText, { color: theme.colors.foregroundMuted }]}>
-                              {server.transport}
-                            </Text>
-                          </View>
-                          {server.dependsOnMagpie && (
-                            <StatusPill
-                              theme={theme}
-                              label="依赖 Magpie 3425"
-                              tone="warning"
-                              showDot={false}
-                              testID={`pcc-mcp-magpie-dep-${server.serverId}`}
-                            />
-                          )}
-                          {server.needsCredentials && (
-                            <Pressable
-                              testID={`pcc-mcp-credentials-btn-${server.serverId}`}
-                              accessibilityRole="button"
-                              accessibilityState={{
-                                expanded: credentialDraft?.serverId === server.serverId,
-                              }}
-                              disabled={savingCredentials}
-                              onPress={() =>
-                                setCredentialDraft((draft) =>
-                                  draft?.serverId === server.serverId
-                                    ? null
-                                    : { serverId: server.serverId, values: {} },
-                                )
-                              }
-                              style={({ pressed }) => [
-                                styles.credPill,
-                                {
-                                  backgroundColor: derived.tintWarning,
-                                  opacity: pressed ? 0.8 : 1,
-                                },
-                              ]}
-                            >
-                              <Icon name="KeyRound" size={11} color={theme.colors.statusWarning} />
-                              <Text
-                                style={[
-                                  styles.captionStrong,
-                                  { color: theme.colors.statusWarning },
-                                ]}
-                              >
-                                待补凭据
-                              </Text>
-                            </Pressable>
-                          )}
-                        </View>
-
-                        <View style={styles.serverMetaRow}>
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.monoCaption, { color: theme.colors.foregroundMuted, flexShrink: 1 }]}
-                          >
-                            {server.url ?? server.command ?? "-"}
-                          </Text>
-                          <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
-                            · 工具 {server.toolCount} · rev {server.configRevision}
-                          </Text>
-                        </View>
-                      </View>
-
-                      {/* 右侧精简操作组：工具试调入口 + 紧凑启停开关胶囊（兼容 E2E 文案断言）+ Quiet Ghost 图标按钮 */}
-                      <View style={styles.serverActions}>
-                        <Pressable
-                          testID={`pcc-mcp-test-btn-${server.serverId}`}
-                          accessibilityRole="button"
-                          accessibilityLabel={
-                            testEligibility.allowed
-                              ? `试调 ${server.name} 工具`
-                              : `${server.name} 不可试调：${testEligibility.reason ?? "需先启用"}`
-                          }
-                          accessibilityHint={testEligibility.reason}
-                          accessibilityState={{ disabled: !testEligibility.allowed }}
-                          disabled={!testEligibility.allowed}
-                          onPress={() => {
-                            if (testEligibility.allowed) {
-                              setTestingServer(server);
-                            }
-                          }}
-                          style={({ pressed }) => [
-                            styles.testToolBtn,
-                            {
-                              backgroundColor: testEligibility.allowed
-                                ? derived.tintAccent
-                                : theme.colors.surface2,
-                              opacity: !testEligibility.allowed ? 0.45 : pressed ? 0.78 : 1,
-                            },
-                          ]}
-                        >
-                          <Icon
-                            name="Wrench"
-                            size={12}
-                            color={
-                              testEligibility.allowed
-                                ? theme.colors.accent
-                                : theme.colors.foregroundMuted
-                            }
-                          />
-                          <Text
-                            style={[
-                              styles.compactToggleText,
-                              {
-                                color: testEligibility.allowed
-                                  ? theme.colors.accent
-                                  : theme.colors.foregroundMuted,
-                              },
-                            ]}
-                          >
-                            {server.enabled ? "试调" : "需先启用"}
-                          </Text>
-                        </Pressable>
-
-                        <Pressable
-                          testID={`pcc-mcp-toggle-btn-${server.serverId}`}
-                          accessibilityRole="switch"
-                          accessibilityLabel={`${server.enabled ? "停用" : "启用"} ${server.name}`}
-                          accessibilityState={{ checked: server.enabled, disabled: toggleDisabled }}
-                          disabled={toggleDisabled}
-                          onPress={() => {
-                            void handleToggleGlobalEnabled(server);
-                          }}
-                          style={({ pressed }) => [
-                            styles.compactToggleBtn,
-                            {
-                              backgroundColor: theme.colors.surface2,
-                              opacity: toggleDisabled ? 0.45 : pressed ? 0.78 : 1,
-                            },
-                          ]}
-                        >
-                          <View
-                            style={[
-                              styles.miniSwitchTrack,
-                              {
-                                backgroundColor: server.enabled
-                                  ? theme.colors.accent
-                                  : derived.borderStrong,
-                                justifyContent: server.enabled ? "flex-end" : "flex-start",
-                              },
-                            ]}
-                          >
-                            <View
-                              style={[
-                                styles.miniSwitchThumb,
-                                {
-                                  backgroundColor: server.enabled
-                                    ? theme.colors.accentForeground
-                                    : theme.colors.surface1,
-                                },
-                              ]}
-                            />
-                          </View>
-                          <Text
-                            style={[
-                              styles.compactToggleText,
-                              {
-                                color: server.enabled
-                                  ? theme.colors.foregroundMuted
-                                  : theme.colors.accent,
-                              },
-                            ]}
-                          >
-                            {server.enabled ? "停用" : "启用"}
-                          </Text>
-                        </Pressable>
-
-                        <IconActionButton
-                          theme={theme}
-                          icon="RotateCw"
-                          tone={isFaulty ? "danger" : "default"}
-                          size={14}
-                          title={isRestarting ? "重启中..." : "重启上游"}
-                          accessibilityLabel={isRestarting ? "重启中..." : "重启"}
-                          disabled={isRestarting}
-                          testID={`pcc-mcp-restart-btn-${server.serverId}`}
-                          onPress={() => {
-                            void handleRestartServer(server.serverId);
-                          }}
-                        />
-
-                        <IconActionButton
-                          theme={theme}
-                          icon="Trash2"
-                          tone="danger"
-                          size={14}
-                          title="删除上游"
-                          accessibilityLabel="删除"
-                          testID={`pcc-mcp-delete-btn-${server.serverId}`}
-                          onPress={() => {
-                            setPendingDeleteServer(server);
-                            setDeleteError(null);
-                          }}
-                        />
-                      </View>
-                    </View>
-
-                    {credentialDraft?.serverId === server.serverId && server.needsCredentials && (
-                      <View
-                        style={[
-                          styles.credFormRow,
-                          { borderTopColor: derived.borderSubtle },
-                        ]}
-                      >
-                        {(server.missingCredentials ?? []).map((field) => {
-                          const id = `${field.scope}:${field.key}`;
-                          return (
-                            <TextInput
-                              key={id}
-                              accessibilityLabel={`MCP 凭据 ${field.key}`}
-                              placeholder={field.key}
-                              placeholderTextColor={theme.colors.foregroundMuted}
-                              style={[
-                                styles.inlineInput,
-                                {
-                                  color: theme.colors.foreground,
-                                  borderColor: derived.borderStrong,
-                                  backgroundColor: theme.colors.surface0,
-                                },
-                              ]}
-                              secureTextEntry
-                              autoComplete="off"
-                              autoCapitalize="none"
-                              autoCorrect={false}
-                              editable={!savingCredentials}
-                              value={credentialDraft.values[id] ?? ""}
-                              onChangeText={(value) =>
-                                setCredentialDraft((draft) =>
-                                  draft?.serverId === server.serverId
-                                    ? { ...draft, values: { ...draft.values, [id]: value } }
-                                    : draft,
-                                )
-                              }
-                            />
-                          );
-                        })}
-                        <Pressable
-                          accessibilityRole="button"
-                          testID={`pcc-mcp-credentials-save-${server.serverId}`}
-                          disabled={
-                            savingCredentials ||
-                            !Object.values(credentialDraft.values).some((value) => value.trim())
-                          }
-                          onPress={() => {
-                            void saveCredentials(server);
-                          }}
-                          style={({ pressed }) => [
-                            styles.primaryBtn,
-                            {
-                              backgroundColor: theme.colors.accent,
-                              opacity:
-                                savingCredentials ||
-                                !Object.values(credentialDraft.values).some((v) => v.trim())
-                                  ? 0.5
-                                  : pressed
-                                    ? 0.84
-                                    : 1,
-                            },
-                          ]}
-                        >
-                          <Text style={[styles.btnText, { color: theme.colors.accentForeground }]}>
-                            {savingCredentials ? "保存中…" : "保存凭据"}
-                          </Text>
-                        </Pressable>
-                      </View>
-                    )}
-
-                    {server.lastError && (
-                      <Text
-                        testID={`pcc-mcp-error-${server.serverId}`}
-                        style={[styles.captionText, { color: theme.colors.statusDanger }]}
-                      >
-                        最近故障：{server.lastError}
-                      </Text>
-                    )}
-                  </View>
-                </View>
-              );
-            })}
+            {visibleServers.map((server) => (
+              <McpUpstreamCard
+                key={server.serverId}
+                theme={theme}
+                derived={derived}
+                server={server}
+                isRestarting={restartingId === server.serverId}
+                credentialDraft={credentialDraft}
+                savingCredentials={savingCredentials}
+                onToggleEnabled={(srv) => {
+                  void handleToggleGlobalEnabled(srv);
+                }}
+                onTestTools={(srv) => setTestingServer(srv)}
+                onEdit={openEditModal}
+                onRestart={(id) => {
+                  void handleRestartServer(id);
+                }}
+                onRequestDelete={(srv) => {
+                  setPendingDeleteServer(srv);
+                  setDeleteError(null);
+                }}
+                onToggleCredentialDraft={(srv) => {
+                  setCredentialDraft((draft) =>
+                    draft?.serverId === srv.serverId ? null : { serverId: srv.serverId, values: {} },
+                  );
+                }}
+                onChangeCredentialValue={(sid, fieldKey, value) => {
+                  setCredentialDraft((draft) =>
+                    draft?.serverId === sid
+                      ? { ...draft, values: { ...draft.values, [fieldKey]: value } }
+                      : draft,
+                  );
+                }}
+                onSaveCredentials={(srv) => {
+                  void saveCredentials(srv);
+                }}
+              />
+            ))}
           </View>
         )}
       </View>
 
-      {/* 3. 当前端点授权策略与工具级细粒度开关矩阵（默认折叠） */}
-      {activeEndpoint && activeEndpoint.serverPolicies.length > 0 && (
-        <View
-          style={[
-            styles.policySectionCard,
-            { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface1 },
-          ]}
-        >
-          <View style={styles.policySectionHead}>
-            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-              端点 /{activeEndpoint.agentId} 工具授权策略
-            </Text>
-            <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
-              点击单行展开工具矩阵，修改即时生效并推送 notifications/tools/list_changed
-            </Text>
-          </View>
-
-          <View style={styles.policyList}>
-            {activeEndpoint.serverPolicies.map((pol) => {
-              const draftKey = makeMcpPolicyDraftKey(activeEndpoint.agentId, pol.serverId);
-              const draftVal = disabledInputs[draftKey] ?? pol.disabledTools.join(", ");
-              const serverForPolicy = servers.find((item) => item.serverId === pol.serverId);
-              const toolSearch = toolSearchByPolicy[draftKey] ?? "";
-              const matrix = buildMcpToolMatrixModel({
-                toolNames: serverForPolicy?.toolNames,
-                disabledRawText: draftVal,
-                searchQuery: toolSearch,
-              });
-              const isExpanded = isMcpPolicyExpanded(
-                expandedPolicies,
-                activeEndpoint.agentId,
-                pol.serverId,
-              );
-              const isDirty = tabState.dirtyDraftKeys.includes(draftKey);
-              const manualVal =
-                manualToolInputs[draftKey] ?? matrix.preservedUnknownTools.join(", ");
-
-              return (
-                <View
-                  key={draftKey}
-                  testID={`pcc-mcp-policy-row-${activeEndpoint.agentId}-${pol.serverId}`}
-                  style={[
-                    styles.policyRow,
-                    { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface0 },
-                  ]}
-                >
-                  <View style={styles.headerRow}>
-                    <Pressable
-                      testID={`pcc-mcp-policy-expand-${activeEndpoint.agentId}-${pol.serverId}`}
-                      accessibilityRole="button"
-                      accessibilityState={{ expanded: isExpanded }}
-                      onPress={() => {
-                        setExpandedPolicies((prev) =>
-                          toggleMcpPolicyExpanded(prev, activeEndpoint.agentId, pol.serverId),
-                        );
-                      }}
-                      style={styles.policyExpandTrigger}
-                    >
-                      <Icon
-                        name={isExpanded ? "ChevronDown" : "ChevronRight"}
-                        size={14}
-                        color={theme.colors.foregroundMuted}
-                      />
-                      <Text style={[styles.policyName, { color: theme.colors.foreground }]}>
-                        {serverForPolicy ? `${serverForPolicy.name} (${pol.serverId})` : pol.serverId}
-                      </Text>
-                      <StatusPill
-                        theme={theme}
-                        tone="muted"
-                        showDot={false}
-                        label={
-                          matrix.hasCachedTools
-                            ? `启用 ${matrix.enabledKnownTools.length}/${matrix.allKnownTools.length}`
-                            : `已禁用 ${matrix.totalDisabledCount} 项`
-                        }
-                      />
-                      {matrix.preservedUnknownTools.length > 0 && (
-                        <StatusPill
-                          theme={theme}
-                          tone="warning"
-                          showDot={false}
-                          label={`含 ${matrix.preservedUnknownTools.length} 项历史/手动禁用`}
-                        />
-                      )}
-                      {isDirty && (
-                        <StatusPill theme={theme} tone="accent" showDot={false} label="待保存" />
-                      )}
-                    </Pressable>
-
-                    <View style={styles.policyToggleWrap}>
-                      <Text
-                        style={[
-                          styles.captionText,
-                          {
-                            color: pol.enabled
-                              ? theme.colors.statusSuccess
-                              : theme.colors.foregroundMuted,
-                          },
-                        ]}
-                      >
-                        {pol.enabled ? "已分配" : "未分配"}
-                      </Text>
-                      <ToggleSwitch
-                        theme={theme}
-                        checked={pol.enabled}
-                        disabled={savingPolicy}
-                        testID={`pcc-mcp-policy-toggle-${activeEndpoint.agentId}-${pol.serverId}`}
-                        accessibilityLabel={`${pol.enabled ? "取消分配" : "分配"} ${pol.serverId}`}
-                        onChange={(nextEnabled) => {
-                          void handleSaveToolPolicy(
-                            activeEndpoint.agentId,
-                            pol.serverId,
-                            nextEnabled,
-                            draftVal,
-                          );
-                        }}
-                      />
-                    </View>
-                  </View>
-
-                  {isExpanded && (
-                    <View
-                      testID={`pcc-mcp-policy-body-${activeEndpoint.agentId}-${pol.serverId}`}
-                      style={[styles.policyBody, { borderTopColor: derived.borderSubtle }]}
-                    >
-                      {matrix.hasCachedTools ? (
-                        <>
-                          <TextInput
-                            testID={`pcc-mcp-tool-search-${activeEndpoint.agentId}-${pol.serverId}`}
-                            value={toolSearch}
-                            onChangeText={(text) =>
-                              setToolSearchByPolicy((prev) => ({ ...prev, [draftKey]: text }))
-                            }
-                            placeholder={`搜索 ${matrix.allKnownTools.length} 个缓存工具名...`}
-                            placeholderTextColor={theme.colors.foregroundMuted}
-                            style={[
-                              styles.inlineInput,
-                              {
-                                minWidth: isCompact ? "100%" : 180,
-                                borderColor: derived.borderStrong,
-                                color: theme.colors.foreground,
-                                backgroundColor: theme.colors.surface1,
-                              },
-                            ]}
-                          />
-
-                          <View
-                            testID={`pcc-mcp-tool-matrix-${activeEndpoint.agentId}-${pol.serverId}`}
-                            style={styles.toolChipGrid}
-                          >
-                            {matrix.filteredKnownTools.map((toolName) => {
-                              const toolEnabled = !matrix.disabledSet.has(toolName);
-                              return (
-                                <Pressable
-                                  key={toolName}
-                                  testID={`pcc-mcp-tool-chip-${activeEndpoint.agentId}-${pol.serverId}-${toolName}`}
-                                  accessibilityRole="checkbox"
-                                  accessibilityState={{ checked: toolEnabled }}
-                                  onPress={() => {
-                                    const nextDraft = toggleMcpToolEnabledInDraft({
-                                      knownToolNames: matrix.allKnownTools,
-                                      currentDisabledRawText: draftVal,
-                                      toolName,
-                                      enabled: !toolEnabled,
-                                    });
-                                    if (
-                                      !toolEnabled &&
-                                      Object.prototype.hasOwnProperty.call(
-                                        manualToolInputs,
-                                        draftKey,
-                                      )
-                                    ) {
-                                      setManualToolInputs((prev) => ({
-                                        ...prev,
-                                        [draftKey]: stripToolFromManualText(
-                                          prev[draftKey] ?? "",
-                                          toolName,
-                                        ),
-                                      }));
-                                    }
-                                    controllerRef.current?.editDisabledToolsDraft(
-                                      activeEndpoint.agentId,
-                                      pol.serverId,
-                                      nextDraft,
-                                    );
-                                  }}
-                                  style={({ pressed }) => [
-                                    styles.toolChip,
-                                    {
-                                      borderColor: toolEnabled
-                                        ? theme.colors.statusSuccess
-                                        : theme.colors.statusDanger,
-                                      backgroundColor: toolEnabled
-                                        ? theme.colors.surface1
-                                        : derived.tintDanger,
-                                      opacity: pressed ? 0.8 : 1,
-                                    },
-                                  ]}
-                                >
-                                  <Icon
-                                    name={toolEnabled ? "CheckSquare" : "Square"}
-                                    size={13}
-                                    color={
-                                      toolEnabled
-                                        ? theme.colors.statusSuccess
-                                        : theme.colors.statusDanger
-                                    }
-                                  />
-                                  <Text
-                                    style={[
-                                      styles.toolChipText,
-                                      {
-                                        color: toolEnabled
-                                          ? theme.colors.foreground
-                                          : theme.colors.statusDanger,
-                                      },
-                                    ]}
-                                  >
-                                    {toolName}
-                                  </Text>
-                                </Pressable>
-                              );
-                            })}
-                            {matrix.filteredKnownTools.length === 0 && (
-                              <Text
-                                style={[
-                                  styles.captionText,
-                                  { color: theme.colors.foregroundMuted },
-                                ]}
-                              >
-                                未匹配到包含「{toolSearch}」的缓存工具
-                              </Text>
-                            )}
-                          </View>
-
-                          {matrix.preservedUnknownTools.length > 0 && (
-                            <Text
-                              testID={`pcc-mcp-preserved-unknown-${activeEndpoint.agentId}-${pol.serverId}`}
-                              style={[styles.captionText, { color: theme.colors.statusWarning }]}
-                            >
-                              已保留历史/未知禁用工具（不在当前工具缓存内）：
-                              {matrix.preservedUnknownTools.join(", ")}
-                            </Text>
-                          )}
-
-                          <Text
-                            style={[styles.captionText, { color: theme.colors.foregroundMuted }]}
-                          >
-                            手动补充禁用工具（逗号分隔，自动与上方勾选合并去重）：
-                          </Text>
-                          <View style={styles.rowWrap}>
-                            <TextInput
-                              testID={`pcc-mcp-disabled-tools-input-${activeEndpoint.agentId}-${pol.serverId}`}
-                              value={manualVal}
-                              onChangeText={(text) => {
-                                setManualToolInputs((prev) => ({ ...prev, [draftKey]: text }));
-                                const merged = mergeMcpDisabledTools({
-                                  knownDisabledTools: matrix.disabledKnownTools,
-                                  manualRawText: text,
-                                });
-                                controllerRef.current?.editDisabledToolsDraft(
-                                  activeEndpoint.agentId,
-                                  pol.serverId,
-                                  merged.join(", "),
-                                );
-                              }}
-                              placeholder="手动补充禁用工具（逗号分隔，如 legacy_tool, custom_op）"
-                              placeholderTextColor={theme.colors.foregroundMuted}
-                              style={[
-                                styles.inlineInput,
-                                {
-                                  minWidth: isCompact ? "100%" : 180,
-                                  borderColor: derived.borderStrong,
-                                  color: theme.colors.foreground,
-                                  backgroundColor: theme.colors.surface1,
-                                },
-                              ]}
-                            />
-                            <Pressable
-                              testID={`pcc-mcp-policy-save-${activeEndpoint.agentId}-${pol.serverId}`}
-                              accessibilityRole="button"
-                              disabled={savingPolicy}
-                              onPress={() => {
-                                void handleSaveToolPolicy(
-                                  activeEndpoint.agentId,
-                                  pol.serverId,
-                                  pol.enabled,
-                                  draftVal,
-                                );
-                              }}
-                              style={({ pressed }) => [
-                                styles.softBtn,
-                                {
-                                  borderColor: derived.borderSubtle,
-                                  backgroundColor: theme.colors.surface2,
-                                  opacity: savingPolicy ? 0.5 : pressed ? 0.8 : 1,
-                                },
-                              ]}
-                            >
-                              <Text style={[styles.btnText, { color: theme.colors.foreground }]}>
-                                {savingPolicy ? "保存中..." : "应用工具策略"}
-                              </Text>
-                            </Pressable>
-                          </View>
-                        </>
-                      ) : (
-                        <>
-                          <Text
-                            testID={`pcc-mcp-tool-degraded-${activeEndpoint.agentId}-${pol.serverId}`}
-                            style={[styles.captionText, { color: theme.colors.foregroundMuted }]}
-                          >
-                            当前上游暂未命中工具名缓存，已自动降级为手动输入模式。
-                          </Text>
-                          <View style={styles.rowWrap}>
-                            <TextInput
-                              testID={`pcc-mcp-disabled-tools-input-${activeEndpoint.agentId}-${pol.serverId}`}
-                              value={draftVal}
-                              onChangeText={(text) =>
-                                controllerRef.current?.editDisabledToolsDraft(
-                                  activeEndpoint.agentId,
-                                  pol.serverId,
-                                  text,
-                                )
-                              }
-                              placeholder="禁用工具名（逗号分隔，如 echo, danger_op）"
-                              placeholderTextColor={theme.colors.foregroundMuted}
-                              style={[
-                                styles.inlineInput,
-                                {
-                                  minWidth: isCompact ? "100%" : 180,
-                                  borderColor: derived.borderStrong,
-                                  color: theme.colors.foreground,
-                                  backgroundColor: theme.colors.surface1,
-                                },
-                              ]}
-                            />
-                            <Pressable
-                              testID={`pcc-mcp-policy-save-${activeEndpoint.agentId}-${pol.serverId}`}
-                              accessibilityRole="button"
-                              disabled={savingPolicy}
-                              onPress={() => {
-                                void handleSaveToolPolicy(
-                                  activeEndpoint.agentId,
-                                  pol.serverId,
-                                  pol.enabled,
-                                  draftVal,
-                                );
-                              }}
-                              style={({ pressed }) => [
-                                styles.softBtn,
-                                {
-                                  borderColor: derived.borderSubtle,
-                                  backgroundColor: theme.colors.surface2,
-                                  opacity: savingPolicy ? 0.5 : pressed ? 0.8 : 1,
-                                },
-                              ]}
-                            >
-                              <Text style={[styles.btnText, { color: theme.colors.foreground }]}>
-                                {savingPolicy ? "保存中..." : "应用工具策略"}
-                              </Text>
-                            </Pressable>
-                          </View>
-                        </>
-                      )}
-                    </View>
-                  )}
-                </View>
-              );
-            })}
-          </View>
-        </View>
+      {/* 3. 当前端点授权策略与工具级细粒度开关矩阵（独立子组件） */}
+      {activeEndpoint && (
+        <McpEndpointPolicySection
+          theme={theme}
+          derived={derived}
+          isCompact={isCompact}
+          activeEndpoint={activeEndpoint}
+          servers={servers}
+          disabledInputs={disabledInputs}
+          dirtyDraftKeys={tabState.dirtyDraftKeys}
+          savingPolicy={savingPolicy}
+          expandedPolicies={expandedPolicies}
+          toolSearchByPolicy={toolSearchByPolicy}
+          manualToolInputs={manualToolInputs}
+          onToggleExpand={(agentId, serverId) => {
+            setExpandedPolicies((prev) => toggleMcpPolicyExpanded(prev, agentId, serverId));
+          }}
+          onChangeToolSearch={(draftKey, text) => {
+            setToolSearchByPolicy((prev) => ({ ...prev, [draftKey]: text }));
+          }}
+          onChangeManualToolInput={(draftKey, text) => {
+            setManualToolInputs((prev) => ({ ...prev, [draftKey]: text }));
+          }}
+          onEditDisabledToolsDraft={(agentId, serverId, rawText) => {
+            controllerRef.current?.editDisabledToolsDraft(agentId, serverId, rawText);
+          }}
+          onSaveToolPolicy={(agentId, serverId, enabled, rawText) => {
+            void handleSaveToolPolicy(agentId, serverId, enabled, rawText);
+          }}
+        />
       )}
 
-      {/* 4. 新增上游弹窗 */}
+      {/* 4. 新增 / 编辑上游弹窗 */}
       <McpServerModal
-        open={addModalOpen}
+        open={serverModalOpen}
+        mode={serverModalMode}
+        editingServerId={editingServerId}
         theme={theme}
         saving={savingServer}
-        errorMessage={addModalError}
-        onSubmit={handleSubmitNewServer}
+        errorMessage={serverModalError}
+        onLoadServer={handleLoadServerForEdit}
+        onProbeDraft={handleProbeServerDraft}
+        onSubmit={handleSubmitServer}
         onClose={() => {
-          setAddModalOpen(false);
-          setAddModalError(null);
+          setServerModalOpen(false);
+          setEditingServerId(null);
+          setServerModalError(null);
         }}
       />
 
-      {/* 5. Magpie 只读预览与确认导入弹窗 */}
+      {/* 5. Magpie 只读预览与逐条复选导入弹窗 */}
       <MagpieImportModal
         open={magpieModalOpen}
         theme={theme}
@@ -1552,8 +941,8 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
         conflictStrategy={magpieStrategy}
         errorMessage={magpieError}
         onChangeStrategy={setMagpieStrategy}
-        onConfirm={() => {
-          void handleConfirmMagpieImport();
+        onConfirm={(selectedIds) => {
+          void handleConfirmMagpieImport(selectedIds);
         }}
         onClose={() => {
           magpieOpRef.current += 1;
@@ -1646,10 +1035,6 @@ const styles = StyleSheet.create({
   captionStrong: {
     fontSize: PCC_FONT_SIZE.caption,
     fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  monoCaption: {
-    fontSize: PCC_FONT_SIZE.caption,
-    fontFamily: "monospace",
   },
   rowWrap: {
     flexDirection: "row",
@@ -1774,186 +1159,5 @@ const styles = StyleSheet.create({
   },
   serverList: {
     gap: 8,
-  },
-  serverCard: {
-    position: "relative",
-    borderRadius: PCC_RADIUS.item,
-    borderWidth: 1,
-    overflow: "hidden",
-  },
-  cardAccentBar: {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    bottom: 0,
-    width: 3,
-  },
-  serverCardBody: {
-    paddingHorizontal: PCC_SPACING.md,
-    paddingVertical: 10,
-    gap: 6,
-  },
-  serverCardBodyWithBar: {
-    paddingLeft: 14,
-  },
-  serverTopRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    flexWrap: "wrap",
-    gap: 10,
-  },
-  serverMainCol: {
-    flex: 1,
-    minWidth: 200,
-    gap: 4,
-  },
-  serverHeadRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  serverName: {
-    fontSize: PCC_FONT_SIZE.cardTitle,
-    fontWeight: PCC_FONT_WEIGHT.bold,
-    flexShrink: 1,
-  },
-  microTag: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 5,
-  },
-  microTagText: {
-    fontSize: PCC_FONT_SIZE.micro,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-    fontFamily: "monospace",
-  },
-  credPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: PCC_RADIUS.badge,
-  },
-  serverMetaRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  serverActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    flexShrink: 0,
-  },
-  testToolBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    height: 28,
-    paddingHorizontal: 9,
-    borderRadius: PCC_RADIUS.badge,
-  },
-  compactToggleBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    height: 28,
-    paddingHorizontal: 8,
-    borderRadius: PCC_RADIUS.badge,
-  },
-  miniSwitchTrack: {
-    width: 24,
-    height: 14,
-    borderRadius: PCC_RADIUS.badge,
-    padding: 2,
-    flexDirection: "row",
-    alignItems: "center",
-  },
-  miniSwitchThumb: {
-    width: 10,
-    height: 10,
-    borderRadius: PCC_RADIUS.badge,
-  },
-  compactToggleText: {
-    fontSize: PCC_FONT_SIZE.caption,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  credFormRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: PCC_SPACING.sm,
-    paddingTop: PCC_SPACING.sm,
-    borderTopWidth: 1,
-  },
-  inlineInput: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-    fontSize: PCC_FONT_SIZE.body,
-    minWidth: 160,
-    flexGrow: 1,
-  },
-  policySectionCard: {
-    padding: 14,
-    borderRadius: PCC_RADIUS.card,
-    borderWidth: 1,
-    gap: 10,
-  },
-  policySectionHead: {
-    gap: 2,
-  },
-  policyList: {
-    gap: PCC_SPACING.sm,
-  },
-  policyRow: {
-    padding: PCC_SPACING.md,
-    borderRadius: PCC_RADIUS.item,
-    borderWidth: 1,
-    gap: PCC_SPACING.sm,
-  },
-  policyExpandTrigger: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: PCC_SPACING.sm,
-    flex: 1,
-  },
-  policyName: {
-    fontSize: PCC_FONT_SIZE.body,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  policyToggleWrap: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  policyBody: {
-    gap: PCC_SPACING.sm,
-    paddingTop: PCC_SPACING.sm,
-    borderTopWidth: 1,
-  },
-  toolChipGrid: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  toolChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: PCC_SPACING.sm,
-    paddingVertical: 5,
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-  },
-  toolChipText: {
-    fontSize: PCC_FONT_SIZE.caption,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
   },
 });

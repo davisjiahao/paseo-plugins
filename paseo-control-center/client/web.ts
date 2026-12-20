@@ -25,6 +25,7 @@ const QUICK_IMPORT_DIALOG_ANCESTOR_SELECTOR = 'dialog, [role="dialog"]'; // 兼�
 const QUICK_IMPORT_FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'; // 弹窗内首个可聚焦控件选择器
 const DIALOG_FOCUS_MAX_ATTEMPTS = 8; // 兼容 Portal / 窄屏底抽屉异步挂载的有限重试帧数
+const TRIGGER_FOCUS_MAX_ATTEMPTS = 120; // 兼容 60Hz 慢机与 120Hz 高刷屏下 >300ms～1s 底抽屉退场动画的有界重试帧数
 
 function canAccessWebDocument(layout?: PluginHostProps["layout"]): boolean { // 严格校验 Platform + 可选 layout + document 存在
   if (Platform.OS !== "web") return false;
@@ -108,48 +109,69 @@ export function scheduleFocusQuickImportDialogOnWeb(layout?: PluginHostProps["la
 }
 
 /**
- * Web 端关闭弹窗后将焦点安全归还至快速导入入口按钮；若弹窗已重新挂载在 DOM 中或非 Web/无 DOM 则跳过还焦。
+ * Web 端关闭弹窗后将焦点安全归还至快速导入入口按钮，返回是否已完成有效还焦。
+ * 若弹窗仍在 DOM 中（退场动画未结束或已重新挂载）、入口缺失或非 Web/无 DOM 则跳过并返回 false。
  */
-export function focusQuickImportTriggerOnWeb(layout?: PluginHostProps["layout"]): void {
-  if (!canAccessWebDocument(layout)) return;
-  if (document?.querySelector?.(QUICK_IMPORT_MODAL_SELECTOR)) return; // 弹窗重新打开并挂载时跳过迟到还焦，防同帧快开关抢焦
-  document
-    ?.querySelector?.(QUICK_IMPORT_TRIGGER_SELECTOR)
-    ?.focus?.({ preventScroll: true });
+export function focusQuickImportTriggerOnWeb(layout?: PluginHostProps["layout"]): boolean {
+  if (!canAccessWebDocument(layout)) return false;
+  if (document?.querySelector?.(QUICK_IMPORT_MODAL_SELECTOR)) return false; // 弹窗仍在 DOM 中（退场中或已重开）时跳过还焦，防提前放弃或快开关抢焦
+  const trigger = document?.querySelector?.(QUICK_IMPORT_TRIGGER_SELECTOR);
+  if (!trigger) return false;
+  trigger.focus?.({ preventScroll: true });
+  if (document?.activeElement !== undefined) {
+    return document.activeElement === trigger; // 真实浏览器核验焦点是否真正落回入口，防止卸载首帧仍短暂处于 inert 被吞
+  }
+  return true; // 最小测试 mock 无 activeElement 属性时按已触发 focus 判定完成
 }
 
 /**
- * 延迟至下一帧归还快速导入入口按钮焦点，避免关闭前被宿主 Modal 的 focus-trap/inert 吞掉；返回可调用取消句柄。
+ * 在弹窗退场卸载完成前按有界帧数重试归还快速导入入口按钮焦点（兼容窄屏底抽屉 >300ms 退场动画与卸载首帧 inert）；
+ * 返回严格幂等的取消句柄，在任意重试帧调用均可清理最新挂起句柄并阻止后续帧抢焦。
  */
 export function scheduleFocusQuickImportTriggerOnWeb(layout?: PluginHostProps["layout"]): () => void {
   if (!canAccessWebDocument(layout)) return () => undefined;
   let cancelled = false;
-  const raf = (globalThis as {
-    readonly requestAnimationFrame?: (cb: () => void) => unknown;
-    readonly cancelAnimationFrame?: (id: unknown) => void;
-  }).requestAnimationFrame;
-  const caf = (globalThis as {
-    readonly cancelAnimationFrame?: (id: unknown) => void;
-  }).cancelAnimationFrame;
+  let attempts = 0;
+  let pendingCancel: (() => void) | null = null;
 
-  if (typeof raf === "function") {
-    const id = raf(() => {
+  const scheduleStep = () => {
+    if (cancelled) return;
+    const raf = (globalThis as {
+      readonly requestAnimationFrame?: (cb: () => void) => unknown;
+      readonly cancelAnimationFrame?: (id: unknown) => void;
+    }).requestAnimationFrame;
+    const caf = (globalThis as {
+      readonly cancelAnimationFrame?: (id: unknown) => void;
+    }).cancelAnimationFrame;
+
+    const run = () => {
+      pendingCancel = null;
       if (cancelled) return;
-      focusQuickImportTriggerOnWeb(layout);
-    });
-    return () => {
-      if (cancelled) return;
-      cancelled = true;
-      if (typeof caf === "function") caf(id);
+      attempts += 1;
+      if (focusQuickImportTriggerOnWeb(layout)) return;
+      if (attempts < TRIGGER_FOCUS_MAX_ATTEMPTS) {
+        scheduleStep();
+      }
     };
-  }
-  const timer = setTimeout(() => {
-    if (cancelled) return;
-    focusQuickImportTriggerOnWeb(layout);
-  }, 0);
+
+    if (typeof raf === "function") {
+      const id = raf(run);
+      pendingCancel = () => {
+        if (typeof caf === "function") caf(id);
+      };
+      return;
+    }
+    const delayMs = attempts === 0 ? 0 : 16; // 首次延迟 0ms 兼容快速单测与立即卸载场景，后续按约 1 帧间隔重试
+    const timer = setTimeout(run, delayMs);
+    pendingCancel = () => clearTimeout(timer);
+  };
+
+  scheduleStep();
   return () => {
-    if (cancelled) return;
+    if (cancelled) return; // 保证重复取消严格幂等，仅触发一次底层 cancelAnimationFrame / clearTimeout
     cancelled = true;
-    clearTimeout(timer);
+    const cancelPending = pendingCancel;
+    pendingCancel = null;
+    cancelPending?.();
   };
 }

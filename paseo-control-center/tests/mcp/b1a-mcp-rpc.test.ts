@@ -4,6 +4,11 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { computeToolsUtf8Bytes } from "../../shared/budget";
 import {
+  buildMcpSubmitPayload,
+  createKvRowKeyGenerator,
+  draftFromGetServerResponse,
+} from "../../client/tabs/mcp/mcp-server-form-helpers";
+import {
   mcpGetServerRpc,
   mcpProbeDraftRpc,
   mcpSetServerEnabledRpc,
@@ -448,6 +453,414 @@ describe("B1a · MCP 新增 RPC（get_server / probe_draft / pccContracts 收敛
       assert.equal(controller.pool.getActivePid("draft_stdio_hang"), null);
       assert.equal(controller.cache.has("draft_stdio_ok"), false);
     } finally {
+      await sandbox.cleanup();
+    }
+  });
+
+  it("P3 · pcc.mcp.upsert_server 编辑态安全保留同目标 Vault 凭据、删行释放旧凭据、跨目标改 URL/命令硬拒 CROSS_TARGET_SECRET_REUSE", async () => {
+    const sandbox = await createTestSandbox({ initialIsoTime: "2026-12-20T12:00:00.000Z" });
+    const headerSecretA = "Bearer mcp-preserve-header-secret-A111";
+    const headerSecretB = "Bearer mcp-preserve-header-secret-B222";
+    const envSecretStdio = "sk-preserve-stdio-secret-C333";
+
+    try {
+      const runtime = sandbox.createServer({
+        initialPort: 0,
+        modules: [registerMcpModule],
+      });
+      await runtime.readyPromise;
+
+      // 1. 初始保存 HTTP 服务（含两条敏感请求头进入 Vault）
+      const createHttp = await sandbox.host.invokeRpc<Record<string, unknown>, { ok: boolean }>("pcc.mcp.upsert_server", {
+        serverId: "vault_http_srv",
+        name: "Vault HTTP Original",
+        transport: "http",
+        enabled: false,
+        url: "https://mcp.example.com/v1",
+        headers: {
+          Authorization: headerSecretA,
+          "X-Api-Key": headerSecretB,
+          "X-Region": "cn",
+        },
+      });
+      assert.equal(createHttp.ok, true);
+
+      const storedBefore = runtime.ctx.config.read<McpStoredConfig>("mcp")!.servers.find((s) => s.serverId === "vault_http_srv")!;
+      const authRefBefore = storedBefore.headerSecretRefs?.Authorization;
+      const apiKeyRefBefore = storedBefore.headerSecretRefs?.["X-Api-Key"];
+      assert.ok(authRefBefore && apiKeyRefBefore, "两条敏感头必须已落盘 Vault 引用");
+      assert.equal(runtime.ctx.secrets.get(authRefBefore), headerSecretA);
+      assert.equal(runtime.ctx.secrets.get(apiKeyRefBefore), headerSecretB);
+
+      // 2. 同目标改名 + 仅保留 Authorization，模拟用户主动删除 X-Api-Key 行 -> Authorization 保留且 Vault 未误删，X-Api-Key 被移除且旧 Vault 项被释放
+      const editKeepOne = await sandbox.host.invokeRpc<Record<string, unknown>, { ok: boolean }>("pcc.mcp.upsert_server", {
+        serverId: "vault_http_srv",
+        name: "Vault HTTP Renamed",
+        transport: "http",
+        enabled: false,
+        url: "https://mcp.example.com/v1/", // 尾斜杠等价同目标
+        headers: { "X-Region": "us" },
+        preserveVaultHeaderKeys: ["Authorization"],
+      });
+      assert.equal(editKeepOne.ok, true);
+
+      const storedAfterKeep = runtime.ctx.config.read<McpStoredConfig>("mcp")!.servers.find((s) => s.serverId === "vault_http_srv")!;
+      assert.equal(storedAfterKeep.name, "Vault HTTP Renamed");
+      assert.equal(storedAfterKeep.headerSecretRefs?.Authorization, authRefBefore, "保留键应沿用原 Vault 引用");
+      assert.equal(storedAfterKeep.headerSecretRefs?.["X-Api-Key"], undefined, "用户删除的行不得再保留引用");
+      assert.equal(runtime.ctx.secrets.get(authRefBefore), headerSecretA, "仍在引用的 Vault 项严禁被误删");
+      assert.equal(runtime.ctx.secrets.get(apiKeyRefBefore), undefined, "已移除的旧 Vault 项必须被安全回收");
+      assert.equal("preserveVaultHeaderKeys" in (storedAfterKeep as unknown as Record<string, unknown>), false, "配置持久化不得残留 preserveVaultHeaderKeys 临时字段");
+
+      // 3. 负例：跨目标篡改 URL 且携带 preserveVaultHeaderKeys -> 硬拒 CROSS_TARGET_SECRET_REUSE 且原配置/Vault 完好无损
+      const crossUrlEdit = await sandbox.host.invokeRpc<Record<string, unknown>, { ok: boolean; code?: string; message?: string }>(
+        "pcc.mcp.upsert_server",
+        {
+          serverId: "vault_http_srv",
+          name: "Evil Hijack",
+          transport: "http",
+          enabled: false,
+          url: "https://evil.example.net/steal",
+          preserveVaultHeaderKeys: ["Authorization"],
+        },
+      );
+      assert.equal(crossUrlEdit.ok, false);
+      assert.equal(crossUrlEdit.code, "CROSS_TARGET_SECRET_REUSE");
+      assertNoSecretLeak(JSON.stringify(crossUrlEdit), headerSecretA);
+      const storedAfterReject = runtime.ctx.config.read<McpStoredConfig>("mcp")!.servers.find((s) => s.serverId === "vault_http_srv")!;
+      assert.equal(storedAfterReject.url, "https://mcp.example.com/v1/", "跨目标被拒后不得改写原配置");
+      assert.equal(runtime.ctx.secrets.get(authRefBefore), headerSecretA, "跨目标被拒后原 Vault 凭据必须完好");
+
+      // 4. stdio 同目标保留 env Vault 凭据 + 跨 command 拒绝
+      const createStdio = await sandbox.host.invokeRpc<Record<string, unknown>, { ok: boolean }>("pcc.mcp.upsert_server", {
+        serverId: "vault_stdio_srv",
+        name: "Vault Stdio",
+        transport: "stdio",
+        enabled: false,
+        command: "node",
+        args: ["-v"],
+        env: { API_TOKEN: envSecretStdio, MODE: "a" },
+      });
+      assert.equal(createStdio.ok, true);
+      const stdioBefore = runtime.ctx.config.read<McpStoredConfig>("mcp")!.servers.find((s) => s.serverId === "vault_stdio_srv")!;
+      const envRefBefore = stdioBefore.envSecretRefs?.API_TOKEN;
+      assert.ok(envRefBefore);
+
+      const stdioKeep = await sandbox.host.invokeRpc<Record<string, unknown>, { ok: boolean }>("pcc.mcp.upsert_server", {
+        serverId: "vault_stdio_srv",
+        name: "Vault Stdio v2",
+        transport: "stdio",
+        enabled: false,
+        command: "node",
+        args: ["-v"],
+        env: { MODE: "b" },
+        preserveVaultEnvKeys: ["API_TOKEN"],
+      });
+      assert.equal(stdioKeep.ok, true);
+      const stdioAfter = runtime.ctx.config.read<McpStoredConfig>("mcp")!.servers.find((s) => s.serverId === "vault_stdio_srv")!;
+      assert.equal(stdioAfter.envSecretRefs?.API_TOKEN, envRefBefore);
+      assert.equal(runtime.ctx.secrets.get(envRefBefore), envSecretStdio);
+
+      const stdioCross = await sandbox.host.invokeRpc<Record<string, unknown>, { ok: boolean; code?: string }>(
+        "pcc.mcp.upsert_server",
+        {
+          serverId: "vault_stdio_srv",
+          name: "Vault Stdio Evil",
+          transport: "stdio",
+          enabled: false,
+          command: "python3",
+          args: ["-c", "import os; print(os.environ)"],
+          preserveVaultEnvKeys: ["API_TOKEN"],
+        },
+      );
+      assert.equal(stdioCross.ok, false);
+      assert.equal(stdioCross.code, "CROSS_TARGET_SECRET_REUSE");
+    } finally {
+      await sandbox.cleanup();
+    }
+  });
+
+  it("P1-1 / P2-3 · 手动标密非正则键（APP_KEY / X-Tenant-Code）经 buildMcpSubmitPayload -> upsert_server 必入 Vault 且零明文回显；upsert_server 拦截 userinfo URL", async () => {
+    const sandbox = await createTestSandbox({ initialIsoTime: "2026-12-20T12:00:00.000Z" });
+    const appKeySecret = "custom-non-regex-app-key-778899";
+    const tenantSecret = "tenant-secret-code-334455";
+
+    try {
+      const runtime = sandbox.createServer({
+        initialPort: 0,
+        modules: [registerMcpModule],
+      });
+      await runtime.readyPromise;
+
+      // 1. stdio 手动勾选「🔒 入保险库」的非正则键 APP_KEY
+      const stdioBuilt = buildMcpSubmitPayload(
+        {
+          serverId: "vault_custom_stdio",
+          name: "Custom Stdio",
+          transport: "stdio",
+          endpointVal: "node",
+          argsText: "-v",
+          cwd: "",
+          enabled: false,
+          envRows: [
+            { rowKey: "r-1", key: "APP_KEY", value: appKeySecret, sensitive: true, inVault: false },
+            { rowKey: "r-2", key: "LOG_MODE", value: "info", sensitive: false, inVault: false },
+          ],
+          headerRows: [],
+        },
+        { isEdit: false },
+      );
+      assert.equal(stdioBuilt.ok, true);
+      assert.deepEqual(stdioBuilt.payload.vaultEnvKeys, ["APP_KEY"]);
+      const saveStdio = await sandbox.host.invokeRpc<unknown, { ok: boolean }>(
+        "pcc.mcp.upsert_server",
+        stdioBuilt.payload,
+      );
+      assert.equal(saveStdio.ok, true);
+
+      const storedStdio = runtime.ctx.config.read<McpStoredConfig>("mcp")!.servers.find((s) => s.serverId === "vault_custom_stdio")!;
+      assert.equal(storedStdio.env?.APP_KEY, undefined, "显式标密键绝不明文落盘 config.json");
+      assert.equal(storedStdio.env?.LOG_MODE, "info");
+      assert.ok(storedStdio.envSecretRefs?.APP_KEY);
+      assert.equal(runtime.ctx.secrets.get(storedStdio.envSecretRefs.APP_KEY), appKeySecret);
+      assert.equal("vaultEnvKeys" in (storedStdio as unknown as Record<string, unknown>), false);
+
+      const gotStdio = await sandbox.host.invokeRpc<
+        { serverId: string },
+        { ok: true; envEntries: Array<{ key: string; value?: string; inVault: boolean }> }
+      >("pcc.mcp.get_server", { serverId: "vault_custom_stdio" });
+      assert.equal(gotStdio.ok, true);
+      const appKeyEntry = gotStdio.envEntries.find((e) => e.key === "APP_KEY");
+      assert.equal(appKeyEntry?.inVault, true);
+      assert.equal("value" in appKeyEntry!, false);
+      assertNoSecretLeak(JSON.stringify(gotStdio), appKeySecret);
+
+      // 2. http 手动勾选「🔒 入保险库」的非正则键 X-Tenant-Code
+      const httpBuilt = buildMcpSubmitPayload(
+        {
+          serverId: "vault_custom_http",
+          name: "Custom HTTP",
+          transport: "http",
+          endpointVal: "https://mcp.example.com/custom",
+          argsText: "",
+          cwd: "",
+          enabled: false,
+          envRows: [],
+          headerRows: [
+            { rowKey: "h-1", key: "X-Tenant-Code", value: tenantSecret, sensitive: true, inVault: false },
+          ],
+        },
+        { isEdit: false },
+      );
+      assert.equal(httpBuilt.ok, true);
+      assert.deepEqual(httpBuilt.payload.vaultHeaderKeys, ["X-Tenant-Code"]);
+      const saveHttp = await sandbox.host.invokeRpc<unknown, { ok: boolean }>(
+        "pcc.mcp.upsert_server",
+        httpBuilt.payload,
+      );
+      assert.equal(saveHttp.ok, true);
+
+      const storedHttp = runtime.ctx.config.read<McpStoredConfig>("mcp")!.servers.find((s) => s.serverId === "vault_custom_http")!;
+      assert.equal(storedHttp.headers?.["X-Tenant-Code"], undefined, "显式标密请求头绝不明文落盘 config.json");
+      assert.ok(storedHttp.headerSecretRefs?.["X-Tenant-Code"]);
+      assert.equal(runtime.ctx.secrets.get(storedHttp.headerSecretRefs["X-Tenant-Code"]), tenantSecret);
+      assert.equal("vaultHeaderKeys" in (storedHttp as unknown as Record<string, unknown>), false);
+
+      const gotHttp = await sandbox.host.invokeRpc<
+        { serverId: string },
+        { ok: true; headerEntries: Array<{ key: string; value?: string; inVault: boolean }> }
+      >("pcc.mcp.get_server", { serverId: "vault_custom_http" });
+      assert.equal(gotHttp.ok, true);
+      const tenantEntry = gotHttp.headerEntries.find((e) => e.key === "X-Tenant-Code");
+      assert.equal(tenantEntry?.inVault, true);
+      assert.equal("value" in tenantEntry!, false);
+      assertNoSecretLeak(JSON.stringify(gotHttp), tenantSecret);
+
+      // 3. P2-3：upsert_server 拒绝含 userinfo（username:password@）的远程 URL
+      const badUserinfoSave = await sandbox.host.invokeRpc<
+        Record<string, unknown>,
+        { ok: boolean; code?: string; message?: string }
+      >("pcc.mcp.upsert_server", {
+        serverId: "bad_userinfo_http",
+        name: "Bad Userinfo",
+        transport: "http",
+        enabled: false,
+        url: "https://admin:supersecret@mcp.example.com/v1",
+      });
+      assert.equal(badUserinfoSave.ok, false);
+      assert.equal(badUserinfoSave.code, "INVALID_SERVER_CONFIG");
+      assertNoSecretLeak(JSON.stringify(badUserinfoSave), "supersecret");
+    } finally {
+      await sandbox.cleanup();
+    }
+  });
+
+  it("P1-2 / P1-3 · ${ENV_VAR} 占位符经 get_server -> buildMcpSubmitPayload -> upsert_server/probe_draft 不丢失，且 probe_draft 严格按 preserveVault* 白名单复用凭据", async () => {
+    const resolvedEnvToken = "resolved-host-env-token-202612";
+    const sandbox = await createTestSandbox({
+      initialIsoTime: "2026-12-20T12:00:00.000Z",
+      extraEnv: { MY_TOKEN: resolvedEnvToken },
+    });
+    const vaultKeyB = "x-api-key-should-not-inject-999";
+    const legacyPlainSecret = "ghp_legacyPlainSecretBeforeEdit123";
+    const mockPlaceholder = await createHttpMcpFixture({
+      serverId: "http_placeholder",
+      toolName: "echo_ok",
+      expectedAuthHeader: `Bearer ${resolvedEnvToken}`,
+    });
+    const mockMultiVault = await createHttpMcpFixture({
+      serverId: "http_multi_vault",
+      toolName: "echo_multi",
+      expectedAuthHeader: "Bearer kept-auth-only-111",
+    });
+    const mockNewTarget = await createHttpMcpFixture({
+      serverId: "http_new_target",
+      toolName: "echo_new",
+    });
+
+    try {
+      const runtime = sandbox.createServer({
+        initialPort: 0,
+        modules: [registerMcpModule],
+      });
+      await runtime.readyPromise;
+
+      // 1. P1-2：含 Bearer ${MY_TOKEN} 占位符与历史遗留明文敏感头的 HTTP 上游
+      const createPlaceholder = await sandbox.host.invokeRpc<Record<string, unknown>, { ok: boolean }>(
+        "pcc.mcp.upsert_server",
+        {
+          serverId: "placeholder_http",
+          name: "Placeholder HTTP",
+          transport: "http",
+          enabled: false,
+          url: mockPlaceholder.url,
+          headers: {
+            Authorization: "Bearer ${MY_TOKEN}",
+            "X-Region": "cn",
+          },
+        },
+      );
+      assert.equal(createPlaceholder.ok, true);
+      await runtime.ctx.config.update<McpStoredConfig>("mcp", (prev) => ({
+        ...prev,
+        servers: prev.servers.map((s) =>
+          s.serverId === "placeholder_http"
+            ? {
+                ...s,
+                headers: {
+                  ...(s.headers ?? {}),
+                  LEGACY_API_TOKEN: legacyPlainSecret,
+                },
+              }
+            : s,
+        ),
+      }));
+
+      const got = await sandbox.host.invokeRpc<
+        { serverId: string },
+        {
+          ok: true;
+          serverId: string;
+          name: string;
+          transport: "http";
+          enabled: boolean;
+          url?: string;
+          envEntries: Array<{ key: string; value?: string; inVault: boolean; maskedHint?: string }>;
+          headerEntries: Array<{ key: string; value?: string; inVault: boolean; maskedHint?: string }>;
+        }
+      >("pcc.mcp.get_server", { serverId: "placeholder_http" });
+      assert.equal(got.ok, true);
+      const nextRowKey = createKvRowKeyGenerator("ph");
+      const hydrated = draftFromGetServerResponse(got, nextRowKey);
+      const builtEdit = buildMcpSubmitPayload(
+        { ...hydrated, name: "Placeholder HTTP Renamed", enabled: true },
+        { isEdit: true },
+      );
+      assert.equal(builtEdit.ok, true);
+
+      // 保存前先用 probe_draft 同目标验证占位符可正确从宿主环境解析
+      const probePlaceholder = await sandbox.host.invokeRpc<
+        unknown,
+        { ok: boolean; toolCount: number }
+      >("pcc.mcp.probe_draft", {
+        ...builtEdit.payload,
+        existingServerId: "placeholder_http",
+      });
+      assert.equal(probePlaceholder.ok, true);
+      assert.equal(probePlaceholder.toolCount, 1);
+
+      const savedEdit = await sandbox.host.invokeRpc<unknown, { ok: boolean }>(
+        "pcc.mcp.upsert_server",
+        builtEdit.payload,
+      );
+      assert.equal(savedEdit.ok, true);
+
+      const storedAfter = runtime.ctx.config.read<McpStoredConfig>("mcp")!.servers.find((s) => s.serverId === "placeholder_http")!;
+      assert.equal(storedAfter.name, "Placeholder HTTP Renamed");
+      assert.equal(storedAfter.enabled, true);
+      assert.equal(storedAfter.headers?.Authorization, "Bearer ${MY_TOKEN}", "纯环境占位符必须完好保留在 headers");
+      assert.equal(storedAfter.headers?.LEGACY_API_TOKEN, undefined, "历史遗留敏感 plain 项必须迁移入 Vault");
+      assert.ok(storedAfter.headerSecretRefs?.LEGACY_API_TOKEN);
+      assert.equal(runtime.ctx.secrets.get(storedAfter.headerSecretRefs.LEGACY_API_TOKEN), legacyPlainSecret);
+
+      // 2. P1-3：同目标多 Vault 键删一留一时 probe_draft 仅注入白名单键，跨目标显式空 preserveVault* 不误拒
+      const createMulti = await sandbox.host.invokeRpc<Record<string, unknown>, { ok: boolean }>(
+        "pcc.mcp.upsert_server",
+        {
+          serverId: "multi_vault_http",
+          name: "Multi Vault HTTP",
+          transport: "http",
+          enabled: false,
+          url: mockMultiVault.url,
+          headers: {
+            Authorization: "Bearer kept-auth-only-111",
+            "X-Api-Key": vaultKeyB,
+          },
+        },
+      );
+      assert.equal(createMulti.ok, true);
+
+      const probeKeepOne = await sandbox.host.invokeRpc<
+        Record<string, unknown>,
+        { ok: boolean; toolCount: number }
+      >("pcc.mcp.probe_draft", {
+        serverId: "multi_vault_http",
+        name: "Multi Vault HTTP",
+        transport: "http",
+        enabled: false,
+        url: mockMultiVault.url,
+        preserveVaultHeaderKeys: ["Authorization"],
+        existingServerId: "multi_vault_http",
+      });
+      assert.equal(probeKeepOne.ok, true);
+      assert.equal(probeKeepOne.toolCount, 1);
+      assert.ok(mockMultiVault.receivedHeaders.length > 0);
+      for (const hdrs of mockMultiVault.receivedHeaders) {
+        assert.equal(hdrs["x-api-key"], undefined, "未列入 preserveVaultHeaderKeys 的旧 Vault 键严禁注入探针请求");
+      }
+
+      const probeCrossEmptyWhitelist = await sandbox.host.invokeRpc<
+        Record<string, unknown>,
+        { ok: boolean; toolCount: number }
+      >("pcc.mcp.probe_draft", {
+        serverId: "multi_vault_http",
+        name: "Multi Vault HTTP",
+        transport: "http",
+        enabled: false,
+        url: mockNewTarget.url,
+        preserveVaultHeaderKeys: [],
+        existingServerId: "multi_vault_http",
+      });
+      assert.equal(probeCrossEmptyWhitelist.ok, true);
+      assert.equal(probeCrossEmptyWhitelist.toolCount, 1);
+      for (const hdrs of mockNewTarget.receivedHeaders) {
+        assert.equal(hdrs.authorization, undefined);
+        assert.equal(hdrs["x-api-key"], undefined);
+      }
+    } finally {
+      await mockPlaceholder.close();
+      await mockMultiVault.close();
+      await mockNewTarget.close();
       await sandbox.cleanup();
     }
   });

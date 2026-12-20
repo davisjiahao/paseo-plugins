@@ -1,4 +1,4 @@
-import { useMemo } from "react"; // 引入记忆化钩子派生亮/暗柔和主题
+import { useMemo, type ReactNode } from "react"; // 引入记忆化钩子派生亮/暗柔和主题及可选自定义内容槽位类型
 import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础布局与文本组件
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入宿主主题类型
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui"; // 引入宿主统一 Modal、ScrollView 与 Lucide 图标
@@ -20,8 +20,10 @@ export interface ConfirmModalProps { // 通用二次确认弹窗属性
   readonly cancelLabel?: string; // 取消按钮文案
   readonly destructive?: boolean; // 是否使用危险红色语义强调确认按钮
   readonly loading?: boolean; // 提交中加载态（禁用双方按钮防止重复点击）
+  readonly confirmDisabled?: boolean; // 额外禁用确认按钮（如尚未选择目标快照）
   readonly errorMessage?: string | null; // 失败时内联展示错误信息
   readonly testIDPrefix?: string; // 测试标识前缀，默认 pcc-confirm
+  readonly children?: ReactNode; // 可选内嵌交互区（如还原确认弹窗的历史快照选择器）
   readonly onConfirm: () => void | Promise<void>; // 点击确认回调
   readonly onCancel: () => void; // 取消或 Escape/遮罩关闭回调（零副作用）
 }
@@ -123,14 +125,17 @@ export function ConfirmModal({ // 全站复用二次确认弹窗组件
   cancelLabel = "取消",
   destructive = true,
   loading = false,
+  confirmDisabled = false,
   errorMessage = null,
   testIDPrefix = "pcc-confirm",
+  children,
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
   const derived = useMemo(() => derivePccTheme(theme), [theme]); // 派生亮/暗柔和色板
   const accentColor = destructive ? theme.colors.statusDanger : theme.colors.accent; // 按危险级别选取宿主语义色
   const hasAffected = Boolean(affectedItems && affectedItems.length > 0); // 判断是否存在受影响项列表
+  const isConfirmDisabled = loading || confirmDisabled; // 综合加载态与额外前置禁用态
 
   return (
     <Modal
@@ -195,6 +200,8 @@ export function ConfirmModal({ // 全站复用二次确认弹窗组件
               </View>
             )}
 
+            {children}
+
             {errorMessage && (
               <View
                 testID={`${testIDPrefix}-error`}
@@ -230,15 +237,18 @@ export function ConfirmModal({ // 全站复用二次确认弹窗组件
             <Pressable
               testID={`${testIDPrefix}-ok`}
               accessibilityRole="button"
-              disabled={loading}
+              accessibilityState={{ disabled: isConfirmDisabled }}
+              disabled={isConfirmDisabled}
               onPress={() => {
-                void onConfirm(); // 触发已确认的破坏性操作
+                if (!isConfirmDisabled) {
+                  void onConfirm(); // 触发已确认的破坏性操作
+                }
               }}
               style={({ pressed }) => [
                 confirmStyles.confirmBtn,
                 {
                   backgroundColor: accentColor,
-                  opacity: loading ? 0.6 : pressed ? 0.84 : 1,
+                  opacity: isConfirmDisabled ? 0.5 : pressed ? 0.84 : 1,
                 },
               ]}
             >

@@ -1,8 +1,14 @@
-import { useMemo } from "react"; // 引入记忆化钩子派生亮/暗柔和主题
+import { useEffect, useMemo, useRef, useState } from "react"; // 引入记忆化、开窗跃迁与步骤展开状态钩子
 import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础交互与布局组件
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入 Paseo 主题类型
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui"; // 引入宿主 Modal、ScrollView 与 Lucide Icon
+import type { CliBinaryStatus } from "../../shared/rpc"; // 引入本机 CLI 二进制只读探测结果类型
 import type { PreviewTakeoverResult, TakeoverDimension, TargetInspection } from "../../shared/types"; // 引入预览与维度共享类型
+import {
+  TAKEOVER_DIMENSION_IMPACT,
+  TAKEOVER_WIZARD_STEPS,
+  classifyTakeoverBinaryState,
+} from "../tabs/takeover/takeover-helpers"; // 引入三步向导元数据、维度影响说明与本机探测分类器
 import { DiffPreviewContent } from "./DiffPreviewContent"; // 引入共享结构化 Diff 预览组件
 import { LoadingSkeleton, StatusPill } from "./primitives"; // 引入 T01 公共无重描边原语
 import { shellStyles } from "./styles"; // 引入公共壳层样式
@@ -14,12 +20,13 @@ import {
 import { derivePccTheme, getToneTint } from "./theme-derive"; // 引入亮/暗派生色引擎
 import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING, getTargetStatusMeta } from "./tokens"; // 引入共享设计 Token 与中文状态映射
 
-// 改动原因：T04 升级 TakeoverModal + P3-B2 接入 pcc.tx.get 事务对账状态卡片与未知/进行中态防盲目重复提交守卫；影响范围：client/shell/TakeoverModal.tsx
+// 改动原因：融合 P3 三步向导（本机探测徽标、维度影响说明、prevOpenRef 守卫）与 P3-B2 pcc.tx.get 事务对账状态卡片及未知/进行中态防盲目重复提交守卫，完整保留 scrollable={false}、单滚、loading 关窗拦截与全部既有 E2E testID；影响范围：client/shell/TakeoverModal.tsx
 
 export interface TakeoverModalProps { // 接管预览弹窗组件属性
   readonly open: boolean; // 弹窗显隐状态
   readonly theme: PluginTheme; // 宿主主题色板
   readonly target: TargetInspection | null; // 当前待接管目标
+  readonly binaryStatus?: CliBinaryStatus | null; // 该目标的本机 CLI 二进制只读探测状态
   readonly selectedDimensions: readonly TakeoverDimension[]; // 当前勾选接管维度
   readonly preview: PreviewTakeoverResult | null; // 服务端返回的脱敏预览结果
   readonly loading: boolean; // 正在拉取预览或提交接管标记
@@ -49,6 +56,41 @@ const takeoverModalStyles = StyleSheet.create({ // 接管弹窗三段式 Flex �
     paddingBottom: PCC_SPACING.md,
     borderBottomWidth: 1,
     flexShrink: 0,
+  },
+  stepperRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  stepPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  stepPillText: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  step1Box: {
+    borderRadius: PCC_RADIUS.item,
+    borderWidth: 1,
+    padding: PCC_SPACING.sm,
+    gap: 6,
+  },
+  step1MetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.xs,
+  },
+  impactRow: {
+    gap: 2,
   },
   headerMetaRow: {
     flexDirection: "row",
@@ -178,10 +220,11 @@ const takeoverModalStyles = StyleSheet.create({ // 接管弹窗三段式 Flex �
   },
 });
 
-export function TakeoverModal({ // 升级版接管预览与二次确认弹窗（含 P3-B2 事务对账卡片）
+export function TakeoverModal({ // 升级版三步向导接管预览与二次确认弹窗（含 P3-B2 事务对账卡片）
   open,
   theme,
   target,
+  binaryStatus = null,
   selectedDimensions,
   preview,
   loading,
@@ -196,16 +239,33 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗（
   onClose,
 }: TakeoverModalProps) {
   const derived = useMemo(() => derivePccTheme(theme), [theme]); // 派生亮/暗柔和色板
+  const prevOpenRef = useRef(false); // 严格仅在 !wasOpen && open 开窗跃迁时重置本地辅助展开态
+  const [showImpactDetails, setShowImpactDetails] = useState(true);
+
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!wasOpen && open) {
+      setShowImpactDetails(true);
+    }
+  }, [open]);
+
   const txBlocked = isSubmitBlockedByTxReconcile(txReconcile); // in_progress/未知待对账/已提交态阻止盲目重复点击确认
   const canConfirm = Boolean(
     !loading && !staleDetected && !txBlocked && preview && preview.allowed && selectedDimensions.length > 0,
   ); // 仅当最新预览有效且未处于 stale 或对账锁定态时允许确认
   const targetStatusMeta = target ? getTargetStatusMeta(target.status) : null; // 映射中文状态标签
+  const binaryView = useMemo(
+    () => (target ? classifyTakeoverBinaryState(target, binaryStatus) : null),
+    [binaryStatus, target],
+  );
   const dimDisabled = loading || Boolean(txReconcile?.reconciling) || txReconcile?.outcome?.category === "in_progress";
   const reconcileOutcome = txReconcile?.outcome ?? null;
   const reconcileTone = reconcileOutcome?.tone ?? "accent";
   const reconcilePalette = getToneTint(derived, reconcileTone);
   const reconcileShortId = formatShortTxId(txReconcile?.txId);
+  const currentWizardStep: 1 | 2 | 3 =
+    reconcileOutcome?.category === "committed" ? 3 : selectedDimensions.length === 0 ? 1 : 2; // 开窗即默认加载所选维度预览进入第 2 步审阅态，对账确认已提交后自动亮起第 3 步
   const showManualReconcileBtn = Boolean(
     txReconcile?.txId &&
       onReconcileTx &&
@@ -247,9 +307,55 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗（
           testID="pcc-takeover-preview-modal"
           style={[takeoverModalStyles.flexRoot, { backgroundColor: theme.colors.surface0 }]}
         >
-          {/* 固定顶部：目标元信息与接管维度勾选 */}
+          {/* 固定顶部：3 步进度指示条 + 目标元信息与接管维度勾选 */}
           {target && (
             <View style={[takeoverModalStyles.headerSection, { borderBottomColor: derived.borderSubtle }]}>
+              <View testID="pcc-takeover-stepper" style={takeoverModalStyles.stepperRow}>
+                {TAKEOVER_WIZARD_STEPS.map((item) => {
+                  const isActive = item.step === currentWizardStep;
+                  const isCompleted = item.step < currentWizardStep;
+                  return (
+                    <View
+                      key={item.step}
+                      testID={`pcc-takeover-step-${item.step}`}
+                      style={[
+                        takeoverModalStyles.stepPill,
+                        {
+                          borderColor: isActive
+                            ? theme.colors.accent
+                            : isCompleted
+                              ? theme.colors.statusSuccess
+                              : derived.borderSubtle,
+                          backgroundColor: isActive
+                            ? derived.tintAccent
+                            : isCompleted
+                              ? derived.tintSuccess
+                              : derived.surfaceCard,
+                        },
+                      ]}
+                    >
+                      {isCompleted && (
+                        <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
+                      )}
+                      <Text
+                        style={[
+                          takeoverModalStyles.stepPillText,
+                          {
+                            color: isActive
+                              ? theme.colors.accent
+                              : isCompleted
+                                ? theme.colors.statusSuccess
+                                : theme.colors.foregroundMuted,
+                          },
+                        ]}
+                      >
+                        {item.shortLabel}
+                      </Text>
+                    </View>
+                  );
+                })}
+              </View>
+
               <View style={takeoverModalStyles.headerMetaRow}>
                 <View style={shellStyles.titleGroup}>
                   <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
@@ -258,9 +364,18 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗（
                   {targetStatusMeta && (
                     <StatusPill theme={theme} label={targetStatusMeta.label} tone={targetStatusMeta.tone} />
                   )}
+                  {binaryView && (
+                    <StatusPill
+                      theme={theme}
+                      testID="pcc-takeover-binary-pill"
+                      label={binaryView.badgeLabel}
+                      tone={binaryView.tone}
+                      showDot={false}
+                    />
+                  )}
                 </View>
                 <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                  自动备份至 ~/.paseo/control-center/snapshots/
+                  备份点：~/.paseo/control-center/snapshots/
                 </Text>
               </View>
 
@@ -309,6 +424,75 @@ export function TakeoverModal({ // 升级版接管预览与二次确认弹窗（
             style={takeoverModalStyles.scrollArea}
             contentContainerStyle={takeoverModalStyles.scrollContent}
           >
+            {/* 步骤 1 嵌入摘要：本机二进制探测详情与所选维度影响说明 */}
+            {target && (
+              <View
+                testID="pcc-takeover-step1-summary"
+                style={[
+                  takeoverModalStyles.step1Box,
+                  {
+                    borderColor: derived.borderSubtle,
+                    backgroundColor: derived.surfaceCard,
+                  },
+                ]}
+              >
+                <View style={takeoverModalStyles.step1MetaRow}>
+                  <Text style={[takeoverModalStyles.stepPillText, { color: theme.colors.foreground }]}>
+                    ① 本机探测与维度影响
+                  </Text>
+                  <Pressable
+                    testID="pcc-takeover-impact-toggle"
+                    accessibilityRole="button"
+                    onPress={() => setShowImpactDetails((prev) => !prev)}
+                  >
+                    <Text style={[shellStyles.captionText, { color: theme.colors.accent }]}>
+                      {showImpactDetails ? "收起说明" : "展开说明"}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {showImpactDetails && (
+                  <View style={takeoverModalStyles.impactRow}>
+                    {binaryView && (
+                      <Text
+                        testID="pcc-takeover-binary-detail"
+                        style={[
+                          shellStyles.captionText,
+                          {
+                            color:
+                              binaryView.kind === "not_installed"
+                                ? theme.colors.statusWarning
+                                : theme.colors.foregroundMuted,
+                          },
+                        ]}
+                      >
+                        • 本机二进制：{binaryView.detail}
+                        {binaryView.installHint ? `（安装指引：${binaryView.installHint}）` : ""}
+                      </Text>
+                    )}
+                    {target.applicableDimensions.map((dim) => {
+                      const active = selectedDimensions.includes(dim);
+                      return (
+                        <Text
+                          key={`impact-${dim}`}
+                          style={[
+                            shellStyles.captionText,
+                            {
+                              color: theme.colors.foregroundMuted,
+                              opacity: active ? 1 : 0.6,
+                            },
+                          ]}
+                        >
+                          • {dim === "providers" ? "Providers 路由" : "MCP 端点"}
+                          {active ? "（已选）" : "（未选）"}：{TAKEOVER_DIMENSION_IMPACT[dim]}
+                        </Text>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
+            )}
+
             {loading && (
               <View style={takeoverModalStyles.loadingWrap}>
                 <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>

@@ -28,9 +28,12 @@ import {
   providersDeleteGroupRpc,
   providersDiscoverModelsRpc,
   providersListRpc,
+  providersPreviewGroupRpc,
+  providersProbeDraftRpc,
   providersTestAccountRpc,
   providersTestGroupRpc,
   providersToggleAccountRpc,
+  providersToggleGroupRpc,
   providersUpsertAccountRpc,
   providersUpsertGroupRpc,
 } from "../../../shared/rpc"; // 引入 Providers、路由组与 OAuth RPC 契约
@@ -55,6 +58,7 @@ import {
 } from "../../shell/tokens"; // 复用全局设计 Token 与全中文状态映射
 import { AccountCard, type AccountProbeResult } from "./AccountCard"; // 引入去噪上游账号卡片组件
 import { AccountFormModal } from "./AccountFormModal"; // 引入去双滚账号新增/编辑弹窗
+import { mergeSampleModelsIntoDraft, type ProbeDraftPayload } from "./account-form-helpers"; // 引入 P2a 探测模型合并与探针入参类型
 import { BridgePlaygroundModal } from "./BridgePlaygroundModal"; // 引入 P4-B 内嵌协议转换调试弹窗
 import {
   createOAuthLaunchCoordinator,
@@ -72,6 +76,7 @@ import {
   createDiscoveryRequestGuard,
   createEmptyAccountEditorState,
   createEmptyManualModelDraft,
+  discardUnappliedManualDraft,
   hasFormTargetChanged,
   mergeDiscoveredModelsIntoDraft,
   prepareAccountUpsertFromEditorState,
@@ -99,6 +104,7 @@ import {
   validateAndBuildGroupPayload,
   type RouteGroupDraft,
 } from "./providers-helpers"; // 引入搜索与路由组可视化编排辅助函数
+import { type PreviewGroupRpcInput } from "./route-group-helpers"; // 引入 P2a 路由组实时干跑预览入参类型
 import { RouteGroupModal } from "./RouteGroupModal"; // 引入去双滚路由组可视化编排器弹窗
 import {
   RoutingGroupCard,
@@ -198,11 +204,14 @@ export function ProvidersTab({
 
   const listProviders = useRpc(providersListRpc);
   const discoverModels = useRpc(providersDiscoverModelsRpc);
+  const probeDraft = useRpc(providersProbeDraftRpc);
   const upsertAccount = useRpc(providersUpsertAccountRpc);
   const deleteAccount = useRpc(providersDeleteAccountRpc);
   const toggleAccount = useRpc(providersToggleAccountRpc);
   const testAccount = useRpc(providersTestAccountRpc);
   const upsertGroup = useRpc(providersUpsertGroupRpc);
+  const toggleGroup = useRpc(providersToggleGroupRpc);
+  const previewGroup = useRpc(providersPreviewGroupRpc);
   const testGroup = useRpc(providersTestGroupRpc);
   const deleteGroup = useRpc(providersDeleteGroupRpc);
   const startOAuth = useRpc(oauthStartRpc);
@@ -500,6 +509,45 @@ export function ProvidersTab({
     setAccountFormError(null);
   }, [invalidateDiscovery, setFormDraft]);
 
+  const handleApplyParsedPaste = useCallback(
+    (nextDraft: AccountFormDraft, targetChanged: boolean) => {
+      if (targetChanged) {
+        invalidateDiscovery(true);
+      }
+      setEditorState((prev) => {
+        const base = targetChanged ? discardUnappliedManualDraft(prev) : prev;
+        const nextState: AccountEditorState = { ...base, draft: nextDraft };
+        editorStateRef.current = nextState;
+        return nextState;
+      });
+      setAccountFormError(null);
+    },
+    [invalidateDiscovery],
+  );
+
+  const handleRestoreDraftSnapshot = useCallback(
+    (snapshot: AccountFormDraft) => {
+      invalidateDiscovery(true);
+      setFormDraft(snapshot);
+      setAccountFormError(null);
+    },
+    [invalidateDiscovery, setFormDraft],
+  );
+
+  const handleApplySampleModels = useCallback(
+    (sampleModels: readonly string[]) => {
+      setFormDraft((prev) => mergeSampleModelsIntoDraft(prev, sampleModels));
+    },
+    [setFormDraft],
+  );
+
+  const handleProbeDraft = useCallback(
+    async (payload: ProbeDraftPayload) => {
+      return probeDraft(payload);
+    },
+    [probeDraft],
+  );
+
   const handleTriggerDiscovery = useCallback(async () => {
     const built = buildDiscoverModelsPayload({
       editingAccountId,
@@ -791,29 +839,27 @@ export function ProvidersTab({
 
   const handleToggleGroupDisabled = useCallback(
     async (group: RoutingGroupView) => {
-      if (group.members.length === 0 && group.disabled) {
-        toast.error("空路由组请先点击「编辑」补充成员后再启用");
-        return;
-      }
       try {
-        const res = await upsertGroup({
-          groupId: group.groupId,
+        // 改动原因：P2a 改调轻量 pcc.providers.toggle_group，跳过成员全量校验以修复坏组/空组无法停用 Bug；影响范围：client/tabs/providers/ProvidersTab.tsx
+        const res = await toggleGroup({
           name: group.name,
-          modelAlias: group.modelAlias,
           disabled: !group.disabled,
-          members: group.members,
         });
-        if (!res.ok) {
-          toast.error(`[${res.code}] ${res.message}`);
-          return;
-        }
-        toast.show(`路由组 ${res.group.name} 已${res.group.disabled ? "停用" : "启用"}`, { variant: "info" });
+        toast.show(`路由组 ${res.name} 已${res.disabled ? "停用" : "启用"}`, { variant: "info" });
         await refreshProviders();
+        onRefreshRuntime();
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "切换路由组状态失败");
       }
     },
-    [refreshProviders, toast, upsertGroup],
+    [onRefreshRuntime, refreshProviders, toast, toggleGroup],
+  );
+
+  const handlePreviewGroup = useCallback(
+    async (input: PreviewGroupRpcInput) => {
+      return previewGroup(input);
+    },
+    [previewGroup],
   );
 
   const handleTestGroup = useCallback(
@@ -906,12 +952,13 @@ export function ProvidersTab({
 
   // OAuth 双入口共享同步门禁启动
   const launchOAuthWithSource = useCallback(
-    async (provider: OAuthProvider, source: OAuthLaunchSource) => {
+    async (provider: OAuthProvider, source: OAuthLaunchSource, labelOverride?: string) => {
       const gate = oauthLaunchGateRef.current;
       const coordinator = createOAuthLaunchCoordinator({
         gate,
         startOAuth: (input) => startOAuth(input),
         resolveLabel: (targetProvider) =>
+          labelOverride?.trim() ||
           oauthLabelDraft.trim() ||
           `${targetProvider}-account-${accounts.filter((a) => a.oauthProvider === targetProvider).length + 1}`,
         onBusyChange: (busy) => {
@@ -952,13 +999,17 @@ export function ProvidersTab({
   );
 
   const handleStartOAuthFromPreset = useCallback(
-    (provider: OAuthProvider) => {
+    (provider: OAuthProvider, suggestedLabel?: string) => {
       if (oauthStartingRef.current || oauthLaunchGateRef.current.starting) {
         return;
       }
+      const normalizedLabel = suggestedLabel?.trim();
+      if (normalizedLabel) {
+        setOauthLabelDraft(normalizedLabel);
+      }
       handleCloseAccountModal();
       setActiveSubTab("oauth");
-      void launchOAuthWithSource(provider, "preset");
+      void launchOAuthWithSource(provider, "preset", normalizedLabel);
     },
     [handleCloseAccountModal, launchOAuthWithSource],
   );
@@ -1678,6 +1729,15 @@ export function ProvidersTab({
                     <Text style={[styles.oauthBtnText, { color: theme.colors.accent }]}>打开授权页</Text>
                   </Pressable>
 
+                  <CopyableBadge
+                    testID="pcc-oauth-authorize-url-copy"
+                    theme={theme}
+                    text="复制授权链接"
+                    copyValue={activeSession.authorizeUrl}
+                    toastMessage="已复制 OAuth 授权链接"
+                    accessibilityLabel="复制 OAuth 授权链接"
+                  />
+
                   <Pressable
                     testID="pcc-oauth-status-btn"
                     accessibilityRole="button"
@@ -1779,6 +1839,7 @@ export function ProvidersTab({
         theme={theme}
         isWideForm={!isCompact}
         editingAccountId={editingAccountId}
+        editingBaseline={editingBaseline}
         editingNeedsCredentials={editingNeedsCredentials}
         targetChangedWhileEditing={targetChangedWhileEditing}
         editorState={editorState}
@@ -1794,6 +1855,10 @@ export function ProvidersTab({
         onSelectRestrictedOnly={handleSelectRestrictedProvider}
         onSelectCustom={handleSelectCustomMode}
         onStartOAuth={handleStartOAuthFromPreset}
+        onApplyParsedPaste={handleApplyParsedPaste}
+        onRestoreDraftSnapshot={handleRestoreDraftSnapshot}
+        onApplySampleModels={handleApplySampleModels}
+        onProbeDraft={handleProbeDraft}
         onChangeLabel={(text) => {
           labelAutoFilledRef.current = false;
           setFormDraft((prev) => ({ ...prev, label: text }));
@@ -1855,8 +1920,10 @@ export function ProvidersTab({
         theme={theme}
         draft={groupDraft}
         accounts={accounts}
+        existingGroups={groups}
         submitting={groupSubmitting}
         errorMessage={groupFormError}
+        onPreviewGroup={handlePreviewGroup}
         onChangeDraft={setGroupDraft}
         onSave={() => {
           void handleSaveGroup();

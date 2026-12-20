@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react"; // 引入本地折叠展开控制、状态重置与记忆化钩子
-import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入纯 RN 布局与交互组件
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入本地状态、引用、副作用与记忆化钩子
+import { Pressable, StyleSheet, Text, View } from "react-native"; // 仅引入纯 RN 布局与交互组件
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入宿主主题色板类型
-import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Modal、ScrollView、TextInput 与 Lucide 图标
-import type { UpstreamAccountViewSchema } from "../../../shared/rpc"; // 引入脱敏账号只读视图类型
-import { StatusPill } from "../../shell/primitives"; // 复用 T01 柔和状态胶囊
-import { derivePccTheme } from "../../shell/theme-derive"; // 引入 T01 亮/暗派生色引擎
+import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui"; // 严格使用宿主 UI 套件组件
+import type { RoutingGroupViewSchema, UpstreamAccountViewSchema } from "../../../shared/rpc"; // 引入脱敏账号与路由组只读视图类型
+import { FormField, useBlurThenLiveValidation } from "../../shell/FormField"; // 接入统一表单域与失焦即时校验
+import { StatusPill } from "../../shell/primitives"; // 复用柔和状态胶囊
+import { derivePccTheme } from "../../shell/theme-derive"; // 引入亮/暗派生色引擎（零静态 hex）
 import {
   getAccountStateMeta,
   PCC_FONT_SIZE,
@@ -12,30 +13,49 @@ import {
   PCC_RADIUS,
   PCC_SPACING,
   resolveThemeToneColor,
-} from "../../shell/tokens"; // 引入全局设计 Token 与全中文状态色映射
+  type SemanticTone,
+} from "../../shell/tokens"; // 引入全局设计 Token 与状态色映射
+import { DirtyGuardBanner, useDirtyCloseGuard } from "../../shell/useDirtyCloseGuard"; // 接入统一未保存草稿关闭拦截器
 import {
-  addGroupMember,
   addModelRewriteRule,
   createDefaultOutboundPolicyDraft,
-  moveGroupMember,
-  removeGroupMember,
   removeModelRewriteRule,
-  resolveMemberAccountInfo,
   summarizeGroupAdvancedConfig,
   summarizeMemberAdvancedConfig,
-  updateGroupMemberAccount,
-  updateGroupMemberAdvanced,
-  updateGroupMemberModel,
   updateModelRewriteRule,
   type OutboundRedactionMode,
   type ReasoningEffortLevel,
   type RouteGroupDraft,
   type RoutingStrategy,
-} from "./providers-helpers"; // 引入可视化成员编排与高级策略纯辅助函数
+} from "./providers-helpers"; // 引入路由组高级策略/限流/脱敏纯辅助函数与草稿类型
+import {
+  addKeyedGroupMember,
+  attachStableRowKeys,
+  buildPreviewGroupInput,
+  buildSameModelRouteCandidates,
+  createGroupAliasValidator,
+  createGroupNameValidator,
+  filterAccountsForPicker,
+  findDraftAliasCollisions,
+  findDuplicateGroupMemberIndices,
+  formatPreviewRoleLabel,
+  isRouteGroupDraftDirty,
+  moveKeyedGroupMember,
+  removeKeyedGroupMember,
+  ROUTE_GROUP_ALIAS_PRESETS,
+  stripMemberRowKeys,
+  updateKeyedGroupMemberAccount,
+  updateKeyedGroupMemberAdvanced,
+  updateKeyedGroupMemberModel,
+  type KeyedGroupMemberDraft,
+  type PreviewGroupRpcInput,
+  type SameModelRouteCandidate,
+} from "./route-group-helpers"; // 引入 P2a 路由组弹窗纯辅助逻辑
 
-// 改动原因：T02 + P2-B 升级 RouteGroupModal：保持 Modal.Content scrollable={false} 单滚体与固定底栏，新增默认折叠的「高级路由、限流与出站保护」区及成员级轻量折叠参数，编辑态未展开保存严格保真全部既有高级字段；影响范围：client/tabs/providers/
+// 改动原因：融合 P2-B 智能路由/限流/出站脱敏默认折叠高级区与 P2a 同名模型聚合、FormField 失焦校验、单调稳定 rowKey、可搜索账号下拉、250ms 防抖 preview_group 干跑预览卡、DirtyGuardBanner 与 prevOpenRef 开窗跃迁守卫；影响范围：client/tabs/providers/
 
 type AccountView = typeof UpstreamAccountViewSchema["_output"];
+type RoutingGroupView = typeof RoutingGroupViewSchema["_output"];
 
 const STRATEGY_OPTIONS: readonly { readonly value: RoutingStrategy; readonly label: string; readonly hint: string }[] = [
   { value: "priority", label: "顺序优先", hint: "按上方顺位依次 Failover（默认）" },
@@ -58,16 +78,67 @@ const REASONING_EFFORT_OPTIONS: readonly { readonly value: ReasoningEffortLevel 
   { value: "xhigh", label: "xhigh" },
 ];
 
+export interface RouteGroupPreviewChainItem { // 单条干跑链路预览状态
+  readonly index: number;
+  readonly accountId: string;
+  readonly accountLabel?: string;
+  readonly upstreamModel: string;
+  readonly status: "ready" | "cooldown" | "disabled" | "missing_cred" | "not_found";
+  readonly cooldownSec?: number;
+  readonly willSkip: boolean;
+  readonly reason?: string;
+}
+
+export interface RouteGroupPreviewResult { // pcc.providers.preview_group 返回结构
+  readonly resolvedChain: readonly RouteGroupPreviewChainItem[];
+  readonly usableCount: number;
+  readonly hasAliasCollision: boolean;
+  readonly collisionModel?: string;
+  readonly duplicateIndices: readonly number[];
+}
+
 export interface RouteGroupModalProps {
   readonly open: boolean;
   readonly theme: PluginTheme;
   readonly draft: RouteGroupDraft;
   readonly accounts: readonly AccountView[];
+  readonly existingGroups: readonly RoutingGroupView[];
   readonly submitting: boolean;
   readonly errorMessage: string | null;
+  readonly onPreviewGroup: (input: PreviewGroupRpcInput) => Promise<RouteGroupPreviewResult>;
   readonly onChangeDraft: (updater: (prev: RouteGroupDraft) => RouteGroupDraft) => void;
   readonly onSave: () => void;
   readonly onClose: () => void;
+}
+
+const PREVIEW_DEBOUNCE_MS = 250;
+
+function formatPreviewStatusMeta(item: RouteGroupPreviewChainItem): { label: string; tone: SemanticTone } {
+  switch (item.status) {
+    case "ready":
+      return { label: "就绪", tone: "success" };
+    case "cooldown":
+      return {
+        label: item.cooldownSec !== undefined ? `冷却中剩 ${item.cooldownSec}s · 将跳过` : "冷却中 · 将跳过",
+        tone: "warning",
+      };
+    case "disabled":
+      return { label: "已禁用 · 将跳过", tone: "muted" };
+    case "missing_cred":
+      return { label: "缺凭据 · 将跳过", tone: "danger" };
+    default:
+      return { label: "账号缺失 · 将跳过", tone: "danger" };
+  }
+}
+
+function cloneRouteGroupDraft(draft: RouteGroupDraft): RouteGroupDraft { // 深拷贝路由组草稿作为开窗脏检查基线
+  return {
+    ...draft,
+    members: draft.members.map((m) => ({ ...m })),
+    modelRewriteRules: (draft.modelRewriteRules ?? []).map((r) => ({ ...r })),
+    outboundPolicy: draft.outboundPolicy ? { ...draft.outboundPolicy } : createDefaultOutboundPolicyDraft(),
+    _baseline: draft._baseline ? { ...draft._baseline } : undefined,
+  };
 }
 
 export function RouteGroupModal({
@@ -75,25 +146,35 @@ export function RouteGroupModal({
   theme,
   draft,
   accounts,
+  existingGroups,
   submitting,
   errorMessage,
+  onPreviewGroup,
   onChangeDraft,
   onSave,
   onClose,
 }: RouteGroupModalProps) {
   const derived = useMemo(() => derivePccTheme(theme), [theme]);
-  const [expandedAccountPickerIdx, setExpandedAccountPickerIdx] = useState<number | null>(null);
-  const [advancedExpanded, setAdvancedExpanded] = useState(false); // 组级高级路由/限流/脱敏折叠区默认折叠
-  const [expandedMemberAdvanced, setExpandedMemberAdvanced] = useState<Record<number, boolean>>({}); // 成员级高级参数默认折叠
-  const accountsById = useMemo(() => new Map(accounts.map((a) => [a.accountId, a])), [accounts]);
-  const isEditing = Boolean(draft.groupId);
+  const prevOpenRef = useRef(false);
 
-  useEffect(() => { // 每次打开或切换编辑路由组时恢复全部高级区为默认折叠态
-    if (!open) return;
-    setExpandedAccountPickerIdx(null);
-    setAdvancedExpanded(false);
-    setExpandedMemberAdvanced({});
-  }, [open, draft.groupId]);
+  const [initialDraft, setInitialDraft] = useState<RouteGroupDraft>(() => cloneRouteGroupDraft(draft));
+  const [keyedMembers, setKeyedMembers] = useState<KeyedGroupMemberDraft[]>(() => attachStableRowKeys(draft.members));
+  const keyedMembersRef = useRef<KeyedGroupMemberDraft[]>(keyedMembers);
+  keyedMembersRef.current = keyedMembers;
+  const [expandedAccountPickerRowKey, setExpandedAccountPickerRowKey] = useState<string | null>(null);
+  const [accountPickerSearch, setAccountPickerSearch] = useState("");
+  const [advancedExpanded, setAdvancedExpanded] = useState(false); // 组级高级路由/限流/脱敏折叠区默认折叠
+  const [expandedMemberAdvanced, setExpandedMemberAdvanced] = useState<Record<string, boolean>>({}); // 成员级高级参数默认折叠（按稳定 rowKey 跟踪）
+
+  // 实时只读干跑预览状态（防抖 + 单调序号防乱序覆盖）
+  const previewSeqRef = useRef(0);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewResult, setPreviewResult] = useState<RouteGroupPreviewResult | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const accountsById = useMemo(() => new Map(accounts.map((a) => [a.accountId, a])), [accounts]);
+  const sameModelCandidates = useMemo(() => buildSameModelRouteCandidates(accounts), [accounts]);
+  const isEditing = Boolean(draft.groupId);
 
   const activeStrategy: RoutingStrategy = draft.strategy ?? "priority";
   const activeStrategyMeta = useMemo(
@@ -104,14 +185,160 @@ export function RouteGroupModal({
   const outboundPolicy = draft.outboundPolicy ?? createDefaultOutboundPolicyDraft();
   const groupAdvancedSummary = useMemo(() => summarizeGroupAdvancedConfig(draft), [draft]);
 
-  const updateOutboundPolicy = (
-    updater: (prev: ReturnType<typeof createDefaultOutboundPolicyDraft>) => ReturnType<typeof createDefaultOutboundPolicyDraft>,
-  ) => {
-    onChangeDraft((prev) => ({
-      ...prev,
-      outboundPolicy: updater(prev.outboundPolicy ?? createDefaultOutboundPolicyDraft()),
-    }));
-  };
+  const updateOutboundPolicy = useCallback(
+    (
+      updater: (
+        prev: ReturnType<typeof createDefaultOutboundPolicyDraft>,
+      ) => ReturnType<typeof createDefaultOutboundPolicyDraft>,
+    ) => {
+      onChangeDraft((prev) => ({
+        ...prev,
+        outboundPolicy: updater(prev.outboundPolicy ?? createDefaultOutboundPolicyDraft()),
+      }));
+    },
+    [onChangeDraft],
+  );
+
+  const nameValidator = useMemo(() => createGroupNameValidator(), []);
+  const aliasValidator = useMemo(() => createGroupAliasValidator(), []);
+  const nameValidation = useBlurThenLiveValidation(draft.name, nameValidator);
+  const aliasValidation = useBlurThenLiveValidation(draft.modelAlias, aliasValidator);
+
+  const isDirty = useMemo(() => isRouteGroupDraftDirty(draft, initialDraft), [draft, initialDraft]);
+  const dirtyGuard = useDirtyCloseGuard({
+    isDirty,
+    onConfirmClose: () => {
+      setExpandedAccountPickerRowKey(null);
+      setAccountPickerSearch("");
+      onClose();
+    },
+  });
+
+  // 严格仅在 !wasOpen && open 开窗跃迁时重置基线、分配稳定 rowKey、收起高级折叠区与清空局部状态
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!wasOpen && open) {
+      setInitialDraft(cloneRouteGroupDraft(draft));
+      const nextKeyed = attachStableRowKeys(draft.members);
+      keyedMembersRef.current = nextKeyed;
+      setKeyedMembers(nextKeyed);
+      setExpandedAccountPickerRowKey(null);
+      setAccountPickerSearch("");
+      setAdvancedExpanded(false);
+      setExpandedMemberAdvanced({});
+      previewSeqRef.current += 1;
+      setPreviewLoading(false);
+      setPreviewResult(null);
+      setPreviewError(null);
+      nameValidation.reset();
+      aliasValidation.reset();
+      dirtyGuard.resetGuard();
+    } else if (wasOpen && !open) {
+      previewSeqRef.current += 1;
+      setPreviewLoading(false);
+    }
+    // 仅追踪 open 跃迁，避免后台刷新/重渲染或输入时清空用户草稿与 rowKey
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  // 同步更新 keyedMembers 与父级 draft.members（基于 ref 在 updater 外计算 next，避免渲染期更新父组件与 StrictMode 双倍分配 rowKey）
+  const commitKeyedMembers = useCallback(
+    (updater: (prev: readonly KeyedGroupMemberDraft[]) => KeyedGroupMemberDraft[]) => {
+      const next = updater(keyedMembersRef.current);
+      keyedMembersRef.current = next;
+      setKeyedMembers(next);
+      onChangeDraft((prevDraft) => ({ ...prevDraft, members: stripMemberRowKeys(next) }));
+    },
+    [onChangeDraft],
+  );
+
+  // 本地即时重复成员与全局别名碰撞检测（无延迟预警）
+  const duplicateIndices = useMemo(() => findDuplicateGroupMemberIndices(draft.members), [draft.members]);
+  const duplicateIndexSet = useMemo(() => new Set(duplicateIndices), [duplicateIndices]);
+  const aliasCollision = useMemo(
+    () => findDraftAliasCollisions(draft, accounts, existingGroups),
+    [accounts, draft, existingGroups],
+  );
+
+  // 防抖只读干跑预览：成员/别名/组名变化时自动调用 pcc.providers.preview_group
+  const previewInput = useMemo(() => buildPreviewGroupInput(draft), [draft]);
+  const previewSignature = useMemo(() => JSON.stringify(previewInput), [previewInput]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (previewInput.members.length === 0) {
+      previewSeqRef.current += 1;
+      setPreviewLoading(false);
+      setPreviewResult(null);
+      setPreviewError(null);
+      return;
+    }
+
+    const seq = ++previewSeqRef.current;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    const timer = globalThis.setTimeout(() => {
+      void onPreviewGroup(previewInput)
+        .then((res) => {
+          if (previewSeqRef.current !== seq) return;
+          setPreviewResult(res);
+          setPreviewError(null);
+        })
+        .catch((err) => {
+          if (previewSeqRef.current !== seq) return;
+          setPreviewError(err instanceof Error ? err.message : "实时链路预览失败");
+        })
+        .finally(() => {
+          if (previewSeqRef.current === seq) {
+            setPreviewLoading(false);
+          }
+        });
+    }, PREVIEW_DEBOUNCE_MS);
+
+    return () => {
+      globalThis.clearTimeout(timer);
+    };
+  }, [onPreviewGroup, open, previewInput, previewSignature]);
+
+  const handleApplySameModelCandidate = useCallback(
+    (candidate: SameModelRouteCandidate) => {
+      const nextKeyed = attachStableRowKeys(candidate.members);
+      keyedMembersRef.current = nextKeyed;
+      setKeyedMembers(nextKeyed);
+      setExpandedAccountPickerRowKey(null);
+      setAccountPickerSearch("");
+      setExpandedMemberAdvanced({});
+      onChangeDraft((prev) => ({
+        ...prev,
+        name: prev.name.trim() ? prev.name : candidate.suggestedName,
+        modelAlias: candidate.suggestedAlias,
+        members: stripMemberRowKeys(nextKeyed),
+      }));
+      nameValidation.handleChange(draft.name.trim() ? draft.name : candidate.suggestedName);
+      aliasValidation.handleChange(candidate.suggestedAlias);
+    },
+    [aliasValidation, draft.name, nameValidation, onChangeDraft],
+  );
+
+  const handleApplyAliasPreset = useCallback(
+    (presetName: string, presetAlias: string) => {
+      onChangeDraft((prev) => ({
+        ...prev,
+        name: prev.name.trim() ? prev.name : presetName,
+        modelAlias: presetAlias,
+      }));
+      nameValidation.handleChange(draft.name.trim() ? draft.name : presetName);
+      aliasValidation.handleChange(presetAlias);
+    },
+    [aliasValidation, draft.name, nameValidation, onChangeDraft],
+  );
+
+  const handleSaveWithValidation = useCallback(() => {
+    nameValidation.validateNow(draft.name);
+    aliasValidation.validateNow(draft.modelAlias);
+    onSave();
+  }, [aliasValidation, draft.modelAlias, draft.name, nameValidation, onSave]);
 
   if (!open) return null;
 
@@ -122,8 +349,7 @@ export function RouteGroupModal({
       open={open}
       onOpenChange={(nextOpen) => {
         if (!nextOpen && !submitting) {
-          setExpandedAccountPickerIdx(null);
-          onClose();
+          dirtyGuard.requestClose();
         }
       }}
     >
@@ -133,46 +359,184 @@ export function RouteGroupModal({
       >
         <View testID="pcc-group-modal" style={groupModalStyles.flexBody}>
           <ScrollView style={groupModalStyles.scrollArea} contentContainerStyle={groupModalStyles.contentGap}>
-            {/* 1. 基础信息：组名、别名与启停开关 */}
-            <View style={groupModalStyles.fieldGroup}>
-              <Text style={[groupModalStyles.fieldLabel, { color: theme.colors.foreground }]}>路由组名称</Text>
+            {/* 0. 顶部快捷模板条：同名模型一键聚合 + 常用档位别名预设 */}
+            <View
+              testID="pcc-group-quick-templates"
+              style={[
+                groupModalStyles.quickCard,
+                { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+              ]}
+            >
+              {sameModelCandidates.length > 0 ? (
+                <View style={groupModalStyles.quickSection}>
+                  <View style={groupModalStyles.rankGroup}>
+                    <Icon name="Sparkles" size={13} color={theme.colors.accent} />
+                    <Text style={[groupModalStyles.captionStrong, { color: theme.colors.foreground }]}>
+                      一键按同名模型聚合（自动排主备链）
+                    </Text>
+                  </View>
+                  <View style={groupModalStyles.actionRow}>
+                    {sameModelCandidates.slice(0, 6).map((cand) => (
+                      <Pressable
+                        key={cand.modelId}
+                        testID={`pcc-group-same-model-chip-${cand.modelId}`}
+                        accessibilityRole="button"
+                        onPress={() => handleApplySameModelCandidate(cand)}
+                        style={({ pressed }) => [
+                          groupModalStyles.templateChip,
+                          {
+                            borderColor: theme.colors.accent,
+                            backgroundColor: derived.tintAccent,
+                            opacity: pressed ? 0.78 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={[groupModalStyles.captionStrong, { color: theme.colors.accent }]}>
+                          {cand.modelId}
+                        </Text>
+                        <Text style={[groupModalStyles.captionText, { color: theme.colors.accent }]}>
+                          · {cand.members.length} 账号
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+
+              <View style={groupModalStyles.quickSection}>
+                <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                  常用档位别名预设
+                </Text>
+                <View style={groupModalStyles.actionRow}>
+                  {ROUTE_GROUP_ALIAS_PRESETS.map((preset) => {
+                    const active = draft.modelAlias.trim() === preset.alias;
+                    return (
+                      <Pressable
+                        key={preset.slug}
+                        testID={`pcc-group-alias-preset-${preset.slug}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => handleApplyAliasPreset(preset.name, preset.alias)}
+                        style={({ pressed }) => [
+                          groupModalStyles.templateChip,
+                          {
+                            borderColor: active ? theme.colors.accent : derived.borderSubtle,
+                            backgroundColor: active ? derived.tintAccent : theme.colors.surface0,
+                            opacity: pressed ? 0.8 : 1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            groupModalStyles.captionText,
+                            { color: active ? theme.colors.accent : theme.colors.foreground },
+                          ]}
+                        >
+                          {preset.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            </View>
+
+            {/* 1. 基础信息：统一 FormField 失焦校验与启停开关 */}
+            <FormField
+              testID="pcc-group-name-field"
+              theme={theme}
+              label="路由组名称"
+              required
+              status={nameValidation.status}
+              message={nameValidation.message}
+            >
               <TextInput
                 testID="pcc-group-name-input"
                 value={draft.name}
-                onChangeText={(text) => onChangeDraft((prev) => ({ ...prev, name: text }))}
-                placeholder="路由组名称（唯一，如 normal 或 simple）"
+                onChangeText={(text) => {
+                  onChangeDraft((prev) => ({ ...prev, name: text }));
+                  nameValidation.handleChange(text);
+                }}
+                onBlur={() => nameValidation.handleBlur(draft.name)}
+                placeholder="路由组名称（唯一，如 normal 或 coding）"
                 placeholderTextColor={theme.colors.foregroundMuted}
                 autoCapitalize="none"
                 style={[
                   groupModalStyles.input,
                   {
-                    borderColor: derived.borderSubtle,
+                    borderColor:
+                      nameValidation.status === "error"
+                        ? theme.colors.statusDanger
+                        : nameValidation.status === "valid"
+                          ? theme.colors.statusSuccess
+                          : derived.borderSubtle,
                     color: theme.colors.foreground,
                     backgroundColor: theme.colors.surface1,
                   },
                 ]}
               />
-            </View>
+            </FormField>
 
-            <View style={groupModalStyles.fieldGroup}>
-              <Text style={[groupModalStyles.fieldLabel, { color: theme.colors.foreground }]}>对外模型别名</Text>
+            <FormField
+              testID="pcc-group-alias-field"
+              theme={theme}
+              label="对外模型别名"
+              required
+              status={aliasValidation.status}
+              message={aliasValidation.message}
+            >
               <TextInput
                 testID="pcc-group-alias-input"
                 value={draft.modelAlias}
-                onChangeText={(text) => onChangeDraft((prev) => ({ ...prev, modelAlias: text }))}
-                placeholder="CLI 调用模型别名（如 group/normal）"
+                onChangeText={(text) => {
+                  onChangeDraft((prev) => ({ ...prev, modelAlias: text }));
+                  aliasValidation.handleChange(text);
+                }}
+                onBlur={() => aliasValidation.handleBlur(draft.modelAlias)}
+                placeholder="CLI 调用模型别名（如 group/coding）"
                 placeholderTextColor={theme.colors.foregroundMuted}
                 autoCapitalize="none"
                 style={[
                   groupModalStyles.input,
                   {
-                    borderColor: derived.borderSubtle,
+                    borderColor:
+                      aliasValidation.status === "error"
+                        ? theme.colors.statusDanger
+                        : aliasCollision.hasCollision
+                          ? theme.colors.statusWarning
+                          : aliasValidation.status === "valid"
+                            ? theme.colors.statusSuccess
+                            : derived.borderSubtle,
                     color: theme.colors.foreground,
                     backgroundColor: theme.colors.surface1,
                   },
                 ]}
               />
-            </View>
+            </FormField>
+
+            {/* 实时别名碰撞预警条 */}
+            {aliasCollision.hasCollision || previewResult?.hasAliasCollision ? (
+              <View
+                testID="pcc-group-alias-collision-warning"
+                accessibilityRole="alert"
+                style={[groupModalStyles.noticeBox, { backgroundColor: derived.tintWarning }]}
+              >
+                <View style={groupModalStyles.rankGroup}>
+                  <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                  <Text style={[groupModalStyles.captionText, { color: theme.colors.statusWarning, flex: 1 }]}>
+                    全局模型别名碰撞提醒：
+                    {aliasCollision.groupNames.length > 0
+                      ? `与已有路由组（${aliasCollision.groupNames.join("、")}）别名冲突；`
+                      : ""}
+                    {aliasCollision.accountLabels.length > 0
+                      ? `与已启用账号（${aliasCollision.accountLabels.join("、")}）声明模型重名（网关将优先匹配路由组）。`
+                      : previewResult?.collisionModel
+                        ? `别名 ${previewResult.collisionModel} 与现有模型/路由组重名。`
+                        : ""}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
 
             <View
               style={[
@@ -217,11 +581,11 @@ export function RouteGroupModal({
               </Pressable>
             </View>
 
-            {/* 2. 可视化顺序 Failover 成员编排器 */}
+            {/* 2. 可视化顺序 Failover 成员编排器（稳定单调 rowKey + 成员级轻量高级参数折叠） */}
             <View style={groupModalStyles.sectionHeader}>
               <View style={groupModalStyles.switchTextCol}>
                 <Text style={[groupModalStyles.fieldLabel, { color: theme.colors.foreground }]}>
-                  Failover 成员优先级链（{draft.members.length}）
+                  Failover 成员优先级链（{keyedMembers.length}）
                 </Text>
                 <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
                   按从上到下顺序路由，限流或故障时自动降级至下一顺位成员
@@ -231,8 +595,9 @@ export function RouteGroupModal({
                 testID="pcc-group-add-member-btn"
                 accessibilityRole="button"
                 onPress={() => {
-                  setExpandedAccountPickerIdx(null);
-                  onChangeDraft((prev) => ({ ...prev, members: addGroupMember(prev.members, accounts) }));
+                  setExpandedAccountPickerRowKey(null);
+                  setAccountPickerSearch("");
+                  commitKeyedMembers((prev) => addKeyedGroupMember(prev, accounts));
                 }}
                 style={({ pressed }) => [
                   groupModalStyles.softAccentBtn,
@@ -244,7 +609,24 @@ export function RouteGroupModal({
               </Pressable>
             </View>
 
-            {draft.members.length === 0 ? (
+            {/* 重复 (accountId, upstreamModel) 预警条 */}
+            {duplicateIndices.length > 0 ? (
+              <View
+                testID="pcc-group-duplicate-warning"
+                accessibilityRole="alert"
+                style={[groupModalStyles.noticeBox, { backgroundColor: derived.tintWarning }]}
+              >
+                <View style={groupModalStyles.rankGroup}>
+                  <Icon name="Copy" size={14} color={theme.colors.statusWarning} />
+                  <Text style={[groupModalStyles.captionText, { color: theme.colors.statusWarning, flex: 1 }]}>
+                    检测到重复成员（相同账号与模型）：顺位{" "}
+                    {duplicateIndices.map((idx) => `#${idx + 1}`).join("、")}，建议去重避免无效重试。
+                  </Text>
+                </View>
+              </View>
+            ) : null}
+
+            {keyedMembers.length === 0 ? (
               <View
                 testID="pcc-group-empty-members-notice"
                 style={[groupModalStyles.noticeBox, { backgroundColor: derived.tintWarning }]}
@@ -254,25 +636,43 @@ export function RouteGroupModal({
                 </Text>
               </View>
             ) : (
-              draft.members.map((member, index) => {
-                const memberInfo = resolveMemberAccountInfo(member, accountsById);
+              keyedMembers.map((member, index) => {
                 const selectedAcct = accountsById.get(member.accountId);
                 const declaredModels = selectedAcct?.models ?? [];
-                const pickerOpen = expandedAccountPickerIdx === index;
-                const statusMeta = memberInfo.state
-                  ? getAccountStateMeta(memberInfo.state, memberInfo.cooldownRemainingSec, memberInfo.needsCredentials)
+                const pickerOpen = expandedAccountPickerRowKey === member.rowKey;
+                const filteredPickerAccounts = pickerOpen ? filterAccountsForPicker(accounts, accountPickerSearch) : [];
+                const isDuplicate = duplicateIndexSet.has(index);
+                const memberAdvOpen = Boolean(expandedMemberAdvanced[member.rowKey]);
+                const memberAdvSummary = summarizeMemberAdvancedConfig(member);
+                const visionUnsupported = member.vision === false;
+                const statusMeta = selectedAcct
+                  ? getAccountStateMeta(
+                      selectedAcct.state,
+                      selectedAcct.state === "cooldown" && typeof selectedAcct.cooldownUntil === "number"
+                        ? Math.max(0, Math.ceil((selectedAcct.cooldownUntil - Date.now()) / 1_000))
+                        : undefined,
+                      selectedAcct.needsCredentials,
+                    )
                   : { label: "账号缺失", tone: "danger" as const };
+                const protocolLabel = selectedAcct
+                  ? selectedAcct.authType === "oauth"
+                    ? `OAuth:${selectedAcct.oauthProvider}`
+                    : selectedAcct.protocol
+                  : "未知";
 
                 return (
                   <View
-                    key={`${index}-${member.accountId}`}
+                    key={member.rowKey}
                     testID={`pcc-group-member-row-${index}`}
                     style={[
                       groupModalStyles.memberCard,
-                      { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+                      {
+                        borderColor: isDuplicate ? theme.colors.statusWarning : derived.borderSubtle,
+                        backgroundColor: derived.surfaceCard,
+                      },
                     ]}
                   >
-                    {/* 行头：顺位胶囊 + 柔和状态胶囊 + 上移/下移/移除 */}
+                    {/* 行头：顺位胶囊 + 健康态 + 重复告警胶囊 + 上移/下移/移除 */}
                     <View style={groupModalStyles.rowBetween}>
                       <View style={groupModalStyles.rankGroup}>
                         <View
@@ -293,6 +693,9 @@ export function RouteGroupModal({
                           </Text>
                         </View>
                         <StatusPill theme={theme} label={statusMeta.label} tone={statusMeta.tone} showDot size="sm" />
+                        {isDuplicate ? (
+                          <StatusPill theme={theme} label="重复成员" tone="warning" showDot={false} size="sm" />
+                        ) : null}
                       </View>
 
                       <View style={groupModalStyles.actionRow}>
@@ -301,9 +704,8 @@ export function RouteGroupModal({
                           accessibilityRole="button"
                           disabled={index === 0}
                           onPress={() => {
-                            setExpandedAccountPickerIdx(null);
-                            setExpandedMemberAdvanced({});
-                            onChangeDraft((prev) => ({ ...prev, members: moveGroupMember(prev.members, index, "up") }));
+                            setExpandedAccountPickerRowKey(null);
+                            commitKeyedMembers((prev) => moveKeyedGroupMember(prev, index, "up"));
                           }}
                           style={[
                             groupModalStyles.miniBtn,
@@ -320,20 +722,16 @@ export function RouteGroupModal({
                         <Pressable
                           testID={`pcc-group-member-down-${index}`}
                           accessibilityRole="button"
-                          disabled={index === draft.members.length - 1}
+                          disabled={index === keyedMembers.length - 1}
                           onPress={() => {
-                            setExpandedAccountPickerIdx(null);
-                            setExpandedMemberAdvanced({});
-                            onChangeDraft((prev) => ({
-                              ...prev,
-                              members: moveGroupMember(prev.members, index, "down"),
-                            }));
+                            setExpandedAccountPickerRowKey(null);
+                            commitKeyedMembers((prev) => moveKeyedGroupMember(prev, index, "down"));
                           }}
                           style={[
                             groupModalStyles.miniBtn,
                             {
                               backgroundColor: theme.colors.surface2,
-                              opacity: index === draft.members.length - 1 ? 0.4 : 1,
+                              opacity: index === keyedMembers.length - 1 ? 0.4 : 1,
                             },
                           ]}
                         >
@@ -345,9 +743,17 @@ export function RouteGroupModal({
                           testID={`pcc-group-member-remove-${index}`}
                           accessibilityRole="button"
                           onPress={() => {
-                            setExpandedAccountPickerIdx(null);
-                            setExpandedMemberAdvanced({});
-                            onChangeDraft((prev) => ({ ...prev, members: removeGroupMember(prev.members, index) }));
+                            if (expandedAccountPickerRowKey === member.rowKey) {
+                              setExpandedAccountPickerRowKey(null);
+                              setAccountPickerSearch("");
+                            }
+                            setExpandedMemberAdvanced((prev) => {
+                              if (!(member.rowKey in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[member.rowKey];
+                              return next;
+                            });
+                            commitKeyedMembers((prev) => removeKeyedGroupMember(prev, index));
                           }}
                           style={[groupModalStyles.miniBtn, { backgroundColor: derived.tintDanger }]}
                         >
@@ -357,7 +763,7 @@ export function RouteGroupModal({
                       </View>
                     </View>
 
-                    {/* 上游账号选择 */}
+                    {/* 上游账号选择（带关键词搜索、健康圆点与有界滚动 maxHeight: 240） */}
                     <View style={groupModalStyles.fieldGroup}>
                       <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
                         上游账号
@@ -365,7 +771,15 @@ export function RouteGroupModal({
                       <Pressable
                         testID={`pcc-group-member-account-btn-${index}`}
                         accessibilityRole="button"
-                        onPress={() => setExpandedAccountPickerIdx(pickerOpen ? null : index)}
+                        onPress={() => {
+                          if (pickerOpen) {
+                            setExpandedAccountPickerRowKey(null);
+                            setAccountPickerSearch("");
+                          } else {
+                            setExpandedAccountPickerRowKey(member.rowKey);
+                            setAccountPickerSearch("");
+                          }
+                        }}
                         style={[
                           groupModalStyles.selectorBtn,
                           {
@@ -376,7 +790,7 @@ export function RouteGroupModal({
                       >
                         <Text style={[groupModalStyles.selectorText, { color: theme.colors.foreground }]}>
                           {member.accountId
-                            ? `${memberInfo.label} (${memberInfo.protocolLabel})`
+                            ? `${selectedAcct ? selectedAcct.label : `缺失账号 (${member.accountId})`} (${protocolLabel})`
                             : "请选择上游账号..."}
                         </Text>
                         <Icon
@@ -394,55 +808,87 @@ export function RouteGroupModal({
                             { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface0 },
                           ]}
                         >
-                          {accounts.length === 0 ? (
+                          <View
+                            style={[
+                              groupModalStyles.dropdownSearchWrap,
+                              { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface1 },
+                            ]}
+                          >
+                            <Icon name="Search" size={12} color={theme.colors.foregroundMuted} />
+                            <TextInput
+                              testID={`pcc-group-member-account-search-${index}`}
+                              value={accountPickerSearch}
+                              onChangeText={setAccountPickerSearch}
+                              placeholder="搜索账号名、协议或模型..."
+                              placeholderTextColor={theme.colors.foregroundMuted}
+                              autoCapitalize="none"
+                              style={[groupModalStyles.dropdownSearchInput, { color: theme.colors.foreground }]}
+                            />
+                            {accountPickerSearch.length > 0 ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel="清空账号搜索"
+                                onPress={() => setAccountPickerSearch("")}
+                              >
+                                <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                              </Pressable>
+                            ) : null}
+                          </View>
+
+                          {filteredPickerAccounts.length === 0 ? (
                             <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                              暂无上游账号，请先在「上游账号」分段添加账号。
+                              {accounts.length === 0
+                                ? "暂无上游账号，请先在「上游账号」分段添加账号。"
+                                : "未匹配到符合关键词的上游账号。"}
                             </Text>
                           ) : (
-                            accounts.map((acct) => {
-                              const selected = acct.accountId === member.accountId;
-                              const acctMeta = getAccountStateMeta(acct.state, undefined, acct.needsCredentials);
-                              const acctTone = resolveThemeToneColor(theme, acctMeta.tone);
-                              return (
-                                <Pressable
-                                  key={acct.accountId}
-                                  testID={`pcc-group-member-account-opt-${index}-${acct.accountId}`}
-                                  accessibilityRole="button"
-                                  onPress={() => {
-                                    onChangeDraft((prev) => ({
-                                      ...prev,
-                                      members: updateGroupMemberAccount(
-                                        prev.members,
-                                        index,
-                                        acct.accountId,
-                                        accountsById,
-                                      ),
-                                    }));
-                                    setExpandedAccountPickerIdx(null);
-                                  }}
-                                  style={[
-                                    groupModalStyles.dropdownItem,
-                                    {
-                                      borderColor: selected ? theme.colors.accent : derived.borderSubtle,
-                                      backgroundColor: selected ? derived.surfaceSelected : theme.colors.surface1,
-                                    },
-                                  ]}
-                                >
-                                  <View style={groupModalStyles.rankGroup}>
-                                    <View style={[groupModalStyles.healthDot, { backgroundColor: acctTone }]} />
-                                    <Text style={[groupModalStyles.btnText, { color: theme.colors.foreground }]}>
-                                      {acct.label}
+                            <ScrollView
+                              style={groupModalStyles.dropdownScroll}
+                              contentContainerStyle={groupModalStyles.dropdownScrollContent}
+                              nestedScrollEnabled
+                            >
+                              {filteredPickerAccounts.map((acct) => {
+                                const selected = acct.accountId === member.accountId;
+                                const acctMeta = getAccountStateMeta(acct.state, undefined, acct.needsCredentials);
+                                const acctTone = resolveThemeToneColor(theme, acctMeta.tone);
+                                return (
+                                  <Pressable
+                                    key={acct.accountId}
+                                    testID={`pcc-group-member-account-opt-${index}-${acct.accountId}`}
+                                    accessibilityRole="button"
+                                    onPress={() => {
+                                      commitKeyedMembers((prev) =>
+                                        updateKeyedGroupMemberAccount(prev, index, acct.accountId, accountsById),
+                                      );
+                                      setExpandedAccountPickerRowKey(null);
+                                      setAccountPickerSearch("");
+                                    }}
+                                    style={[
+                                      groupModalStyles.dropdownItem,
+                                      {
+                                        borderColor: selected ? theme.colors.accent : derived.borderSubtle,
+                                        backgroundColor: selected ? derived.surfaceSelected : theme.colors.surface1,
+                                      },
+                                    ]}
+                                  >
+                                    <View style={groupModalStyles.rankGroup}>
+                                      <View style={[groupModalStyles.healthDot, { backgroundColor: acctTone }]} />
+                                      <Text style={[groupModalStyles.btnText, { color: theme.colors.foreground }]}>
+                                        {acct.label}
+                                      </Text>
+                                      <Text
+                                        style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}
+                                      >
+                                        {acct.authType === "oauth" ? `OAuth:${acct.oauthProvider}` : acct.protocol}
+                                      </Text>
+                                    </View>
+                                    <Text style={[groupModalStyles.captionText, { color: acctTone }]}>
+                                      {acctMeta.label}
                                     </Text>
-                                    <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                                      {acct.authType === "oauth" ? `OAuth:${acct.oauthProvider}` : acct.protocol}
-                                    </Text>
-                                  </View>
-                                  <Text style={[groupModalStyles.captionText, { color: acctTone }]}>
-                                    {acctMeta.label}
-                                  </Text>
-                                </Pressable>
-                              );
-                            })
+                                  </Pressable>
+                                );
+                              })}
+                            </ScrollView>
                           )}
                         </View>
                       ) : null}
@@ -463,10 +909,7 @@ export function RouteGroupModal({
                                 testID={`pcc-group-member-model-opt-${index}-${modelId}`}
                                 accessibilityRole="button"
                                 onPress={() =>
-                                  onChangeDraft((prev) => ({
-                                    ...prev,
-                                    members: updateGroupMemberModel(prev.members, index, modelId),
-                                  }))
+                                  commitKeyedMembers((prev) => updateKeyedGroupMemberModel(prev, index, modelId))
                                 }
                                 style={[
                                   groupModalStyles.modelChip,
@@ -493,10 +936,7 @@ export function RouteGroupModal({
                         testID={`pcc-group-member-model-input-${index}`}
                         value={member.upstreamModel}
                         onChangeText={(text) =>
-                          onChangeDraft((prev) => ({
-                            ...prev,
-                            members: updateGroupMemberModel(prev.members, index, text),
-                          }))
+                          commitKeyedMembers((prev) => updateKeyedGroupMemberModel(prev, index, text))
                         }
                         placeholder={
                           declaredModels.length > 0
@@ -517,279 +957,257 @@ export function RouteGroupModal({
                     </View>
 
                     {/* 成员级轻量折叠：权重、RPM/TPM/并发限流与多模态/上下文能力 */}
-                    {(() => {
-                      const memberAdvOpen = Boolean(expandedMemberAdvanced[index]);
-                      const memberAdvSummary = summarizeMemberAdvancedConfig(member);
-                      const visionUnsupported = member.vision === false;
-                      return (
-                        <View
-                          style={[
-                            groupModalStyles.memberAdvBox,
-                            { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface0 },
-                          ]}
-                        >
-                          <Pressable
-                            testID={`pcc-group-member-advanced-toggle-${index}`}
-                            accessibilityRole="button"
-                            accessibilityState={{ expanded: memberAdvOpen }}
-                            onPress={() =>
-                              setExpandedMemberAdvanced((prev) => ({ ...prev, [index]: !prev[index] }))
-                            }
-                            style={groupModalStyles.collapsibleHeader}
-                          >
-                            <View style={groupModalStyles.collapsibleTitleGroup}>
-                              <Icon
-                                name={memberAdvOpen ? "ChevronDown" : "ChevronRight"}
-                                size={13}
-                                color={theme.colors.foregroundMuted}
-                              />
-                              <Text style={[groupModalStyles.captionText, { color: theme.colors.foreground }]}>
-                                成员权重、限流与能力
-                              </Text>
-                              {memberAdvSummary ? (
-                                <StatusPill
-                                  theme={theme}
-                                  label={memberAdvSummary}
-                                  tone="accent"
-                                  showDot={false}
-                                  size="sm"
-                                />
-                              ) : null}
-                            </View>
-                            <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                              {memberAdvOpen ? "收起" : "展开"}
-                            </Text>
-                          </Pressable>
-
-                          {memberAdvOpen ? (
-                            <View
-                              testID={`pcc-group-member-advanced-panel-${index}`}
-                              style={groupModalStyles.memberAdvBody}
-                            >
-                              <View style={groupModalStyles.gridRow}>
-                                <View style={groupModalStyles.gridCell}>
-                                  <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                                    权重（1–100）
-                                  </Text>
-                                  <TextInput
-                                    testID={`pcc-group-member-weight-${index}`}
-                                    value={member.weightText ?? ""}
-                                    onChangeText={(text) =>
-                                      onChangeDraft((prev) => ({
-                                        ...prev,
-                                        members: updateGroupMemberAdvanced(prev.members, index, { weightText: text }),
-                                      }))
-                                    }
-                                    placeholder="默认 1"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    keyboardType="numeric"
-                                    style={[
-                                      groupModalStyles.compactInput,
-                                      {
-                                        borderColor: derived.borderSubtle,
-                                        color: theme.colors.foreground,
-                                        backgroundColor: theme.colors.surface1,
-                                      },
-                                    ]}
-                                  />
-                                </View>
-
-                                <View style={groupModalStyles.gridCell}>
-                                  <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                                    RPM 上限（次/分）
-                                  </Text>
-                                  <TextInput
-                                    testID={`pcc-group-member-rpm-${index}`}
-                                    value={member.rpmLimitText ?? ""}
-                                    onChangeText={(text) =>
-                                      onChangeDraft((prev) => ({
-                                        ...prev,
-                                        members: updateGroupMemberAdvanced(prev.members, index, { rpmLimitText: text }),
-                                      }))
-                                    }
-                                    placeholder="不限"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    keyboardType="numeric"
-                                    style={[
-                                      groupModalStyles.compactInput,
-                                      {
-                                        borderColor: derived.borderSubtle,
-                                        color: theme.colors.foreground,
-                                        backgroundColor: theme.colors.surface1,
-                                      },
-                                    ]}
-                                  />
-                                </View>
-                              </View>
-
-                              <View style={groupModalStyles.gridRow}>
-                                <View style={groupModalStyles.gridCell}>
-                                  <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                                    TPM 上限（估算 Token/分）
-                                  </Text>
-                                  <TextInput
-                                    testID={`pcc-group-member-tpm-${index}`}
-                                    value={member.tpmLimitText ?? ""}
-                                    onChangeText={(text) =>
-                                      onChangeDraft((prev) => ({
-                                        ...prev,
-                                        members: updateGroupMemberAdvanced(prev.members, index, { tpmLimitText: text }),
-                                      }))
-                                    }
-                                    placeholder="不限"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    keyboardType="numeric"
-                                    style={[
-                                      groupModalStyles.compactInput,
-                                      {
-                                        borderColor: derived.borderSubtle,
-                                        color: theme.colors.foreground,
-                                        backgroundColor: theme.colors.surface1,
-                                      },
-                                    ]}
-                                  />
-                                </View>
-
-                                <View style={groupModalStyles.gridCell}>
-                                  <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                                    最大并发数
-                                  </Text>
-                                  <TextInput
-                                    testID={`pcc-group-member-concurrency-${index}`}
-                                    value={member.maxConcurrencyText ?? ""}
-                                    onChangeText={(text) =>
-                                      onChangeDraft((prev) => ({
-                                        ...prev,
-                                        members: updateGroupMemberAdvanced(prev.members, index, {
-                                          maxConcurrencyText: text,
-                                        }),
-                                      }))
-                                    }
-                                    placeholder="不限"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    keyboardType="numeric"
-                                    style={[
-                                      groupModalStyles.compactInput,
-                                      {
-                                        borderColor: derived.borderSubtle,
-                                        color: theme.colors.foreground,
-                                        backgroundColor: theme.colors.surface1,
-                                      },
-                                    ]}
-                                  />
-                                </View>
-                              </View>
-
-                              <View style={groupModalStyles.gridRow}>
-                                <View style={groupModalStyles.gridCell}>
-                                  <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                                    视觉输入能力
-                                  </Text>
-                                  <View style={groupModalStyles.actionRow}>
-                                    <Pressable
-                                      testID={`pcc-group-member-vision-default-${index}`}
-                                      accessibilityRole="button"
-                                      accessibilityState={{ selected: !visionUnsupported }}
-                                      onPress={() =>
-                                        onChangeDraft((prev) => ({
-                                          ...prev,
-                                          members: updateGroupMemberAdvanced(prev.members, index, {
-                                            vision: undefined,
-                                          }),
-                                        }))
-                                      }
-                                      style={[
-                                        groupModalStyles.choiceChip,
-                                        {
-                                          borderColor: !visionUnsupported ? theme.colors.accent : derived.borderSubtle,
-                                          backgroundColor: !visionUnsupported ? derived.tintAccent : theme.colors.surface1,
-                                        },
-                                      ]}
-                                    >
-                                      <Text
-                                        style={[
-                                          groupModalStyles.captionText,
-                                          { color: !visionUnsupported ? theme.colors.accent : theme.colors.foreground },
-                                        ]}
-                                      >
-                                        默认支持
-                                      </Text>
-                                    </Pressable>
-
-                                    <Pressable
-                                      testID={`pcc-group-member-vision-false-${index}`}
-                                      accessibilityRole="button"
-                                      accessibilityState={{ selected: visionUnsupported }}
-                                      onPress={() =>
-                                        onChangeDraft((prev) => ({
-                                          ...prev,
-                                          members: updateGroupMemberAdvanced(prev.members, index, {
-                                            vision: false,
-                                          }),
-                                        }))
-                                      }
-                                      style={[
-                                        groupModalStyles.choiceChip,
-                                        {
-                                          borderColor: visionUnsupported
-                                            ? theme.colors.statusWarning
-                                            : derived.borderSubtle,
-                                          backgroundColor: visionUnsupported
-                                            ? derived.tintWarning
-                                            : theme.colors.surface1,
-                                        },
-                                      ]}
-                                    >
-                                      <Text
-                                        style={[
-                                          groupModalStyles.captionText,
-                                          {
-                                            color: visionUnsupported
-                                              ? theme.colors.statusWarning
-                                              : theme.colors.foreground,
-                                          },
-                                        ]}
-                                      >
-                                        声明不支持视觉
-                                      </Text>
-                                    </Pressable>
-                                  </View>
-                                </View>
-
-                                <View style={groupModalStyles.gridCell}>
-                                  <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                                    最大上下文 Token
-                                  </Text>
-                                  <TextInput
-                                    testID={`pcc-group-member-max-context-${index}`}
-                                    value={member.maxContextTokensText ?? ""}
-                                    onChangeText={(text) =>
-                                      onChangeDraft((prev) => ({
-                                        ...prev,
-                                        members: updateGroupMemberAdvanced(prev.members, index, {
-                                          maxContextTokensText: text,
-                                        }),
-                                      }))
-                                    }
-                                    placeholder="如 128000"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    keyboardType="numeric"
-                                    style={[
-                                      groupModalStyles.compactInput,
-                                      {
-                                        borderColor: derived.borderSubtle,
-                                        color: theme.colors.foreground,
-                                        backgroundColor: theme.colors.surface1,
-                                      },
-                                    ]}
-                                  />
-                                </View>
-                              </View>
-                            </View>
+                    <View
+                      style={[
+                        groupModalStyles.memberAdvBox,
+                        { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface0 },
+                      ]}
+                    >
+                      <Pressable
+                        testID={`pcc-group-member-advanced-toggle-${index}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded: memberAdvOpen }}
+                        onPress={() =>
+                          setExpandedMemberAdvanced((prev) => ({ ...prev, [member.rowKey]: !prev[member.rowKey] }))
+                        }
+                        style={groupModalStyles.collapsibleHeader}
+                      >
+                        <View style={groupModalStyles.collapsibleTitleGroup}>
+                          <Icon
+                            name={memberAdvOpen ? "ChevronDown" : "ChevronRight"}
+                            size={13}
+                            color={theme.colors.foregroundMuted}
+                          />
+                          <Text style={[groupModalStyles.captionText, { color: theme.colors.foreground }]}>
+                            成员权重、限流与能力
+                          </Text>
+                          {memberAdvSummary ? (
+                            <StatusPill
+                              theme={theme}
+                              label={memberAdvSummary}
+                              tone="accent"
+                              showDot={false}
+                              size="sm"
+                            />
                           ) : null}
                         </View>
-                      );
-                    })()}
+                        <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                          {memberAdvOpen ? "收起" : "展开"}
+                        </Text>
+                      </Pressable>
+
+                      {memberAdvOpen ? (
+                        <View
+                          testID={`pcc-group-member-advanced-panel-${index}`}
+                          style={groupModalStyles.memberAdvBody}
+                        >
+                          <View style={groupModalStyles.gridRow}>
+                            <View style={groupModalStyles.gridCell}>
+                              <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                                权重（1–100）
+                              </Text>
+                              <TextInput
+                                testID={`pcc-group-member-weight-${index}`}
+                                value={member.weightText ?? ""}
+                                onChangeText={(text) =>
+                                  commitKeyedMembers((prev) =>
+                                    updateKeyedGroupMemberAdvanced(prev, index, { weightText: text }),
+                                  )
+                                }
+                                placeholder="默认 1"
+                                placeholderTextColor={theme.colors.foregroundMuted}
+                                keyboardType="numeric"
+                                style={[
+                                  groupModalStyles.compactInput,
+                                  {
+                                    borderColor: derived.borderSubtle,
+                                    color: theme.colors.foreground,
+                                    backgroundColor: theme.colors.surface1,
+                                  },
+                                ]}
+                              />
+                            </View>
+
+                            <View style={groupModalStyles.gridCell}>
+                              <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                                RPM 上限（次/分）
+                              </Text>
+                              <TextInput
+                                testID={`pcc-group-member-rpm-${index}`}
+                                value={member.rpmLimitText ?? ""}
+                                onChangeText={(text) =>
+                                  commitKeyedMembers((prev) =>
+                                    updateKeyedGroupMemberAdvanced(prev, index, { rpmLimitText: text }),
+                                  )
+                                }
+                                placeholder="不限"
+                                placeholderTextColor={theme.colors.foregroundMuted}
+                                keyboardType="numeric"
+                                style={[
+                                  groupModalStyles.compactInput,
+                                  {
+                                    borderColor: derived.borderSubtle,
+                                    color: theme.colors.foreground,
+                                    backgroundColor: theme.colors.surface1,
+                                  },
+                                ]}
+                              />
+                            </View>
+                          </View>
+
+                          <View style={groupModalStyles.gridRow}>
+                            <View style={groupModalStyles.gridCell}>
+                              <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                                TPM 上限（估算 Token/分）
+                              </Text>
+                              <TextInput
+                                testID={`pcc-group-member-tpm-${index}`}
+                                value={member.tpmLimitText ?? ""}
+                                onChangeText={(text) =>
+                                  commitKeyedMembers((prev) =>
+                                    updateKeyedGroupMemberAdvanced(prev, index, { tpmLimitText: text }),
+                                  )
+                                }
+                                placeholder="不限"
+                                placeholderTextColor={theme.colors.foregroundMuted}
+                                keyboardType="numeric"
+                                style={[
+                                  groupModalStyles.compactInput,
+                                  {
+                                    borderColor: derived.borderSubtle,
+                                    color: theme.colors.foreground,
+                                    backgroundColor: theme.colors.surface1,
+                                  },
+                                ]}
+                              />
+                            </View>
+
+                            <View style={groupModalStyles.gridCell}>
+                              <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                                最大并发数
+                              </Text>
+                              <TextInput
+                                testID={`pcc-group-member-concurrency-${index}`}
+                                value={member.maxConcurrencyText ?? ""}
+                                onChangeText={(text) =>
+                                  commitKeyedMembers((prev) =>
+                                    updateKeyedGroupMemberAdvanced(prev, index, { maxConcurrencyText: text }),
+                                  )
+                                }
+                                placeholder="不限"
+                                placeholderTextColor={theme.colors.foregroundMuted}
+                                keyboardType="numeric"
+                                style={[
+                                  groupModalStyles.compactInput,
+                                  {
+                                    borderColor: derived.borderSubtle,
+                                    color: theme.colors.foreground,
+                                    backgroundColor: theme.colors.surface1,
+                                  },
+                                ]}
+                              />
+                            </View>
+                          </View>
+
+                          <View style={groupModalStyles.gridRow}>
+                            <View style={groupModalStyles.gridCell}>
+                              <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                                视觉输入能力
+                              </Text>
+                              <View style={groupModalStyles.actionRow}>
+                                <Pressable
+                                  testID={`pcc-group-member-vision-default-${index}`}
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: !visionUnsupported }}
+                                  onPress={() =>
+                                    commitKeyedMembers((prev) =>
+                                      updateKeyedGroupMemberAdvanced(prev, index, { vision: undefined }),
+                                    )
+                                  }
+                                  style={[
+                                    groupModalStyles.choiceChip,
+                                    {
+                                      borderColor: !visionUnsupported ? theme.colors.accent : derived.borderSubtle,
+                                      backgroundColor: !visionUnsupported ? derived.tintAccent : theme.colors.surface1,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      groupModalStyles.captionText,
+                                      { color: !visionUnsupported ? theme.colors.accent : theme.colors.foreground },
+                                    ]}
+                                  >
+                                    默认支持
+                                  </Text>
+                                </Pressable>
+
+                                <Pressable
+                                  testID={`pcc-group-member-vision-false-${index}`}
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: visionUnsupported }}
+                                  onPress={() =>
+                                    commitKeyedMembers((prev) =>
+                                      updateKeyedGroupMemberAdvanced(prev, index, { vision: false }),
+                                    )
+                                  }
+                                  style={[
+                                    groupModalStyles.choiceChip,
+                                    {
+                                      borderColor: visionUnsupported
+                                        ? theme.colors.statusWarning
+                                        : derived.borderSubtle,
+                                      backgroundColor: visionUnsupported
+                                        ? derived.tintWarning
+                                        : theme.colors.surface1,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      groupModalStyles.captionText,
+                                      {
+                                        color: visionUnsupported
+                                          ? theme.colors.statusWarning
+                                          : theme.colors.foreground,
+                                      },
+                                    ]}
+                                  >
+                                    声明不支持视觉
+                                  </Text>
+                                </Pressable>
+                              </View>
+                            </View>
+
+                            <View style={groupModalStyles.gridCell}>
+                              <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                                最大上下文 Token
+                              </Text>
+                              <TextInput
+                                testID={`pcc-group-member-max-context-${index}`}
+                                value={member.maxContextTokensText ?? ""}
+                                onChangeText={(text) =>
+                                  commitKeyedMembers((prev) =>
+                                    updateKeyedGroupMemberAdvanced(prev, index, { maxContextTokensText: text }),
+                                  )
+                                }
+                                placeholder="如 128000"
+                                placeholderTextColor={theme.colors.foregroundMuted}
+                                keyboardType="numeric"
+                                style={[
+                                  groupModalStyles.compactInput,
+                                  {
+                                    borderColor: derived.borderSubtle,
+                                    color: theme.colors.foreground,
+                                    backgroundColor: theme.colors.surface1,
+                                  },
+                                ]}
+                              />
+                            </View>
+                          </View>
+                        </View>
+                      ) : null}
+                    </View>
                   </View>
                 );
               })
@@ -1210,6 +1628,85 @@ export function RouteGroupModal({
               ) : null}
             </View>
 
+            {/* 4. 内嵌实时干跑生效链路预览卡（零保存透视网关真实调度结果） */}
+            <View
+              testID="pcc-group-live-preview"
+              style={[
+                groupModalStyles.previewCard,
+                { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+              ]}
+            >
+              <View style={groupModalStyles.rowBetween}>
+                <View style={groupModalStyles.rankGroup}>
+                  <Icon name="Workflow" size={14} color={theme.colors.accent} />
+                  <Text style={[groupModalStyles.fieldLabel, { color: theme.colors.foreground }]}>
+                    实时生效链路预览（干跑）
+                  </Text>
+                </View>
+
+                {previewLoading ? (
+                  <StatusPill theme={theme} label="演练中..." tone="accent" showDot size="sm" />
+                ) : previewResult ? (
+                  <StatusPill
+                    testID="pcc-group-live-preview-summary"
+                    theme={theme}
+                    label={`可用 ${previewResult.usableCount} / ${previewResult.resolvedChain.length}`}
+                    tone={previewResult.usableCount > 0 ? "success" : "warning"}
+                    showDot
+                    size="sm"
+                  />
+                ) : (
+                  <Text style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                    填写完整成员后自动预览
+                  </Text>
+                )}
+              </View>
+
+              {previewError ? (
+                <Text style={[groupModalStyles.captionText, { color: theme.colors.statusDanger }]}>{previewError}</Text>
+              ) : previewResult && previewResult.resolvedChain.length > 0 ? (
+                <View style={groupModalStyles.previewList}>
+                  {previewResult.resolvedChain.map((item, idx) => {
+                    const meta = formatPreviewStatusMeta(item);
+                    const roleText = formatPreviewRoleLabel(idx, previewResult.resolvedChain.length);
+                    return (
+                      <View
+                        key={`preview-${idx}-${item.accountId}-${item.upstreamModel}`}
+                        testID={`pcc-group-preview-item-${idx}`}
+                        style={[
+                          groupModalStyles.previewRow,
+                          {
+                            borderColor: derived.borderSubtle,
+                            backgroundColor: theme.colors.surface0,
+                            opacity: item.willSkip ? 0.72 : 1,
+                          },
+                        ]}
+                      >
+                        <View style={groupModalStyles.previewRowLeft}>
+                          <Text style={[groupModalStyles.captionStrong, { color: theme.colors.accent }]}>
+                            {roleText}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={[groupModalStyles.captionStrong, { color: theme.colors.foreground }]}
+                          >
+                            {item.accountLabel ?? item.accountId}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={[groupModalStyles.captionText, { color: theme.colors.foregroundMuted }]}
+                          >
+                            / {item.upstreamModel}
+                          </Text>
+                        </View>
+                        <StatusPill theme={theme} label={meta.label} tone={meta.tone} showDot size="sm" />
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+            </View>
+
             {errorMessage ? (
               <View
                 testID="pcc-group-form-error"
@@ -1220,6 +1717,20 @@ export function RouteGroupModal({
               </View>
             ) : null}
           </ScrollView>
+
+          {/* 脏态关闭行内确认横幅 */}
+          {dirtyGuard.guardVisible ? (
+            <View style={groupModalStyles.dirtyBannerWrap}>
+              <DirtyGuardBanner
+                testID="pcc-group-dirty-guard"
+                theme={theme}
+                visible={dirtyGuard.guardVisible}
+                message={dirtyGuard.promptMessage}
+                onContinue={dirtyGuard.continueEditing}
+                onDiscard={dirtyGuard.discardAndClose}
+              />
+            </View>
+          ) : null}
 
           {/* 固定底栏：取消与保存 */}
           <View
@@ -1235,10 +1746,7 @@ export function RouteGroupModal({
               testID="pcc-group-modal-cancel-btn"
               accessibilityRole="button"
               disabled={submitting}
-              onPress={() => {
-                setExpandedAccountPickerIdx(null);
-                onClose();
-              }}
+              onPress={() => dirtyGuard.requestClose()}
               style={({ pressed }) => [
                 groupModalStyles.btn,
                 {
@@ -1255,7 +1763,7 @@ export function RouteGroupModal({
               testID="pcc-group-save-btn"
               accessibilityRole="button"
               disabled={submitting}
-              onPress={onSave}
+              onPress={handleSaveWithValidation}
               style={({ pressed }) => [
                 groupModalStyles.primaryBtn,
                 {
@@ -1294,6 +1802,24 @@ const groupModalStyles = StyleSheet.create({
     gap: PCC_SPACING.md,
     paddingBottom: PCC_SPACING.md,
   },
+  quickCard: {
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.item,
+    padding: PCC_SPACING.md,
+    gap: PCC_SPACING.sm,
+  },
+  quickSection: {
+    gap: 6,
+  },
+  templateChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.badge,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
   fieldGroup: {
     gap: PCC_SPACING.xs,
   },
@@ -1303,6 +1829,11 @@ const groupModalStyles = StyleSheet.create({
   },
   captionText: {
     fontSize: PCC_FONT_SIZE.caption,
+    lineHeight: 16,
+  },
+  captionStrong: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
     lineHeight: 16,
   },
   input: {
@@ -1364,6 +1895,7 @@ const groupModalStyles = StyleSheet.create({
   rankGroup: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 6,
   },
   rankBadge: {
@@ -1438,6 +1970,27 @@ const groupModalStyles = StyleSheet.create({
     padding: 6,
     gap: 6,
   },
+  dropdownSearchWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.control,
+    paddingHorizontal: 8,
+    height: 30,
+  },
+  dropdownSearchInput: {
+    flex: 1,
+    fontSize: PCC_FONT_SIZE.caption,
+    paddingVertical: 0,
+    minWidth: 0,
+  },
+  dropdownScroll: {
+    maxHeight: 240,
+  },
+  dropdownScrollContent: {
+    gap: 6,
+  },
   dropdownItem: {
     flexDirection: "row",
     alignItems: "center",
@@ -1452,28 +2005,6 @@ const groupModalStyles = StyleSheet.create({
     borderRadius: PCC_RADIUS.badge,
     paddingHorizontal: 8,
     paddingVertical: 3,
-  },
-  noticeBox: {
-    borderRadius: PCC_RADIUS.control,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  errorBox: {
-    borderRadius: PCC_RADIUS.control,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  errorText: {
-    fontSize: PCC_FONT_SIZE.body,
-    fontWeight: PCC_FONT_WEIGHT.medium,
-  },
-  footerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-end",
-    gap: PCC_SPACING.sm,
-    paddingTop: PCC_SPACING.md,
-    borderTopWidth: 1,
   },
   advancedCard: {
     borderWidth: 1,
@@ -1569,5 +2100,58 @@ const groupModalStyles = StyleSheet.create({
     borderRadius: PCC_RADIUS.control,
     padding: PCC_SPACING.md,
     gap: PCC_SPACING.sm,
+  },
+  previewCard: {
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.item,
+    padding: PCC_SPACING.md,
+    gap: PCC_SPACING.sm,
+  },
+  previewList: {
+    gap: 6,
+  },
+  previewRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.control,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  previewRowLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  noticeBox: {
+    borderRadius: PCC_RADIUS.control,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  errorBox: {
+    borderRadius: PCC_RADIUS.control,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  errorText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.medium,
+  },
+  dirtyBannerWrap: {
+    paddingTop: PCC_SPACING.sm,
+  },
+  footerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: PCC_SPACING.sm,
+    paddingTop: PCC_SPACING.md,
+    borderTopWidth: 1,
   },
 });

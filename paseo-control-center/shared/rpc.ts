@@ -764,6 +764,10 @@ export const McpServerInputSchema = z.object({ // MCP 上游服务定义入参
   env: z.record(z.string(), z.string()).optional(),
   url: z.string().optional(),
   headers: z.record(z.string(), z.string()).optional(),
+  preserveVaultEnvKeys: z.array(z.string().trim().min(1)).optional(), // P3：编辑态显式保留既有 env Vault 引用键名（仅同目标允许）
+  preserveVaultHeaderKeys: z.array(z.string().trim().min(1)).optional(), // P3：编辑态显式保留既有 headers Vault 引用键名（仅同目标允许）
+  vaultEnvKeys: z.array(z.string().trim().min(1)).optional(), // P1-1：用户显式勾选入保险库或 JSON 自动标密的 env 键名（非占位符强制落 Vault）
+  vaultHeaderKeys: z.array(z.string().trim().min(1)).optional(), // P1-1：用户显式勾选入保险库或 JSON 自动标密的 headers 键名（非占位符强制落 Vault）
 });
 export type McpServerInput = z.infer<typeof McpServerInputSchema>; // MCP 服务入参类型
 

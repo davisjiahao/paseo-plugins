@@ -371,9 +371,10 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       };
     };
 
+    const explicitVaultEnvKeys = new Set((input.vaultEnvKeys ?? []).map((k) => k.trim()).filter(Boolean));
     const draftExtraSecrets: string[] = [];
     for (const [k, v] of Object.entries(input.env ?? {})) {
-      if (hasNonBlankSecret(v) && (isSensitiveKeyValue(k, v) || isSensitiveConfigKey(k))) {
+      if (hasNonBlankSecret(v) && (isSensitiveKeyValue(k, v) || isSensitiveConfigKey(k) || explicitVaultEnvKeys.has(k))) {
         draftExtraSecrets.push(v);
       }
     }
@@ -428,32 +429,64 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       }
 
       const targetChanged = hasMcpTargetChanged(existing, input);
-      const mergeExistingRefs = (
+      const hasExplicitPreserveWhitelist =
+        input.preserveVaultEnvKeys !== undefined || input.preserveVaultHeaderKeys !== undefined;
+      const preserveEnvSet = new Set((input.preserveVaultEnvKeys ?? []).map((k) => k.trim()).filter(Boolean));
+      const preserveHeaderSet = new Set((input.preserveVaultHeaderKeys ?? []).map((k) => k.trim()).filter(Boolean));
+      const isSensitivePlainValue = (key: string, val: string): boolean =>
+        isSensitiveKeyValue(key, val) || isSensitiveConfigKey(key) || ctx.redactor.redactString(val) !== val;
+
+      const mergeExistingCredentials = (
+        plain: Record<string, string> | undefined,
         refs: Record<string, string> | undefined,
         draftDict: Record<string, string>,
         targetRefs: Record<string, string>,
+        preserveSet: ReadonlySet<string>,
       ): boolean => {
-        for (const [key, ref] of Object.entries(refs ?? {})) {
+        // 向后兼容：未传 preserveVault* 时沿用旧全量合并行为（涵盖 Vault 引用与敏感/占位 plain 项）；显式传入时仅复用白名单键
+        const candidateKeys = hasExplicitPreserveWhitelist
+          ? preserveSet
+          : new Set([
+              ...Object.keys(refs ?? {}),
+              ...Object.entries(plain ?? {})
+                .filter(([k, v]) => isEnvPlaceholderValue(v) || isSensitivePlainValue(k, v))
+                .map(([k]) => k),
+            ]);
+        for (const key of candidateKeys) {
           const supplied = Object.hasOwn(draftDict, key) ? draftDict[key] : undefined;
           if (hasNonBlankSecret(supplied)) {
-            continue; // 用户显式填写了新非空值，不复用既有 Vault 引用
+            continue; // 用户显式填写了新非空值，不复用既有凭据
           }
-          // 编辑态留空敏感字段时试图复用既有 Vault 引用：跨目标必须硬拒防凭据偷渡
-          if (targetChanged) {
-            return false;
-          }
-          delete draftDict[key];
-          targetRefs[key] = ref;
-          const secretVal = ctx.secrets.get(ref);
-          if (hasNonBlankSecret(secretVal)) {
-            draftExtraSecrets.push(secretVal);
+          if (refs && Object.hasOwn(refs, key)) {
+            // 编辑态留空敏感字段时试图复用既有 Vault 引用：跨目标必须硬拒防凭据偷渡
+            if (targetChanged) {
+              return false;
+            }
+            const ref = refs[key]!;
+            delete draftDict[key];
+            targetRefs[key] = ref;
+            const secretVal = ctx.secrets.get(ref);
+            if (hasNonBlankSecret(secretVal)) {
+              draftExtraSecrets.push(secretVal);
+            }
+          } else if (plain && Object.hasOwn(plain, key)) {
+            const prevValue = plain[key]!;
+            if (isEnvPlaceholderValue(prevValue) || isSensitivePlainValue(key, prevValue)) {
+              if (targetChanged) {
+                return false;
+              }
+              draftDict[key] = prevValue;
+              if (!isEnvPlaceholderValue(prevValue) && hasNonBlankSecret(prevValue)) {
+                draftExtraSecrets.push(prevValue);
+              }
+            }
           }
         }
         return true;
       };
 
-      const envOk = mergeExistingRefs(existing.envSecretRefs, draftEnv, inheritedEnvRefs);
-      const headerOk = mergeExistingRefs(existing.headerSecretRefs, draftHeaders, inheritedHeaderRefs);
+      const envOk = mergeExistingCredentials(existing.env, existing.envSecretRefs, draftEnv, inheritedEnvRefs, preserveEnvSet);
+      const headerOk = mergeExistingCredentials(existing.headers, existing.headerSecretRefs, draftHeaders, inheritedHeaderRefs, preserveHeaderSet);
       if (!envOk || !headerOk) {
         return fail(
           "CROSS_TARGET_SECRET_REUSE",
@@ -530,26 +563,77 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
         const invalid = (message: string) => ({ ok: false as const, code: "INVALID_SERVER_CONFIG", message }); // 保持现有失败契约
         if (input.transport === "stdio" && !input.command?.trim()) return invalid("stdio 上游必须提供 command"); // 检查命令
         if (input.transport !== "stdio" && !input.url?.trim()) return invalid(`${input.transport} 上游必须提供有效 url`); // 检查远程地址
-        if (input.url) { // 手动入口继续支持既有合法地址
+        if (input.url) { // 手动入口继续支持既有合法地址，并与 probe_draft / 前端一致拒绝内嵌 userinfo
           try {
             const url = new URL(input.url); // 提前拒绝格式非法的 URL
             if (url.protocol !== "http:" && url.protocol !== "https:") return invalid("URL 协议必须为 http 或 https"); // 只允许原有传输协议
+            if (url.username || url.password) {
+              return invalid("URL 不允许包含内嵌凭据（username:password@），请改用自定义请求头配置鉴权");
+            }
           } catch {
             return invalid("URL 格式不合法"); // 禁止回传原输入
           }
         }
-        const split = async (fields: Record<string, string> | undefined, scope: "env" | "header") => { // 拆分手动配置的两个字典
+        const preserveEnvKeys = [...new Set((input.preserveVaultEnvKeys ?? []).map((k) => k.trim()).filter(Boolean))]; // P3：编辑态声明保留既有 env Vault 引用键
+        const preserveHeaderKeys = [...new Set((input.preserveVaultHeaderKeys ?? []).map((k) => k.trim()).filter(Boolean))]; // P3：编辑态声明保留既有 header Vault 引用键
+        if (preserveEnvKeys.length > 0 || preserveHeaderKeys.length > 0) {
+          if (!prev) {
+            return { ok: false as const, code: "SERVER_NOT_FOUND", message: "未找到待保留凭据的既有 MCP 上游" };
+          }
+          if (hasMcpTargetChanged(prev, input)) {
+            // 跨目标篡改（改协议/URL/command/args/cwd）严禁保留既有 Vault 凭据，防凭据偷渡
+            return {
+              ok: false as const,
+              code: "CROSS_TARGET_SECRET_REUSE",
+              message: "修改传输协议、目标 URL 或启动命令后禁止保留既有 Vault 凭据，请重新填写敏感配置",
+            };
+          }
+        }
+        const explicitVaultEnvKeys = new Set((input.vaultEnvKeys ?? []).map((k) => k.trim()).filter(Boolean)); // P1-1：显式标密 env 键集合
+        const explicitVaultHeaderKeys = new Set((input.vaultHeaderKeys ?? []).map((k) => k.trim()).filter(Boolean)); // P1-1：显式标密 headers 键集合
+        const split = async (
+          fields: Record<string, string> | undefined,
+          scope: "env" | "header",
+          preserveKeys: readonly string[],
+          prevRefs: Record<string, string> | undefined,
+          prevPlain: Record<string, string> | undefined,
+          explicitVaultKeySet: ReadonlySet<string>,
+        ) => { // 拆分手动配置的两个字典，强制将显式标密非占位项入 Vault 并安全并入同目标保留的 Vault 引用/占位符
           const plain: Record<string, string> = Object.create(null); // 普通项与占位符可进入配置
           const refs: Record<string, string> = Object.create(null); // 敏感项只在配置中保留引用
           for (const [key, value] of Object.entries(fields ?? {})) { // 按提交字典逐项处理
-            if (isSensitiveKeyValue(key, value) && !isEnvPlaceholderValue(value)) refs[key] = await stageMcpSecret(ctx.config, ctx.secrets, buildMcpSecretRef(input.serverId, scope, key), value, staged); // Vault 先于 ConfigStore 安全落盘
+            if ((isSensitiveKeyValue(key, value) || explicitVaultKeySet.has(key)) && !isEnvPlaceholderValue(value)) refs[key] = await stageMcpSecret(ctx.config, ctx.secrets, buildMcpSecretRef(input.serverId, scope, key), value, staged); // Vault 先于 ConfigStore 安全落盘
             else plain[key] = value; // 保持原普通配置与纯环境引用
+          }
+          for (const key of preserveKeys) { // 仅当本次未提供新值且已通过同目标守卫时保留原 Vault 引用、占位符或迁移历史敏感 plain 项
+            if (Object.hasOwn(plain, key) || Object.hasOwn(refs, key)) continue;
+            if (prevRefs && Object.hasOwn(prevRefs, key)) {
+              refs[key] = prevRefs[key]!;
+            } else if (prevPlain && Object.hasOwn(prevPlain, key)) {
+              const prevValue = prevPlain[key]!;
+              if (isEnvPlaceholderValue(prevValue)) {
+                plain[key] = prevValue;
+              } else if (
+                isSensitiveKeyValue(key, prevValue) ||
+                isSensitiveConfigKey(key) ||
+                ctx.redactor.redactString(prevValue) !== prevValue
+              ) {
+                refs[key] = await stageMcpSecret(ctx.config, ctx.secrets, buildMcpSecretRef(input.serverId, scope, key), prevValue, staged);
+              }
+            }
           }
           return { plain: Object.keys(plain).length ? plain : undefined, refs: Object.keys(refs).length ? refs : undefined }; // 与旧记录兼容空字典
         }; // 结束字典拆分
-        const env = await split(input.env, "env"); // 存储环境凭据
-        const headers = await split(input.headers, "header"); // 存储请求头凭据
-        savedServer = { ...input, env: env.plain, envSecretRefs: env.refs, headers: headers.plain, headerSecretRefs: headers.refs, configRevision: 1, dependsOnMagpie: isMagpieUrl(input.url), source: prev?.source ?? "manual" }; // 写入非敏感配置与引用
+        const env = await split(input.env, "env", preserveEnvKeys, prev?.envSecretRefs, prev?.env, explicitVaultEnvKeys); // 存储/保留环境凭据
+        const headers = await split(input.headers, "header", preserveHeaderKeys, prev?.headerSecretRefs, prev?.headers, explicitVaultHeaderKeys); // 存储/保留请求头凭据
+        const {
+          preserveVaultEnvKeys: _dropEnv,
+          preserveVaultHeaderKeys: _dropHeader,
+          vaultEnvKeys: _dropVaultEnv,
+          vaultHeaderKeys: _dropVaultHeader,
+          ...baseInput
+        } = input;
+        savedServer = { ...baseInput, env: env.plain, envSecretRefs: env.refs, headers: headers.plain, headerSecretRefs: headers.refs, configRevision: 1, dependsOnMagpie: isMagpieUrl(input.url), source: prev?.source ?? "manual" }; // 写入非敏感配置与引用
       }
       savedServer.needsCredentials = missingCredentials(savedServer).length > 0; // 确保保存和启用使用同一判断
       if (savedServer.enabled && savedServer.needsCredentials) { // 不让待补上游进入启用态

@@ -306,3 +306,132 @@ export function computeMcpBudgetVisual(
     formattedLimit: formatMcpByteSize(safeLimit),
   };
 }
+
+// ==================== P2b：Magpie 导入弹窗关键词搜索与逐条勾选纯函数 ====================
+
+export interface MagpieSelectableItemLike { // Magpie 预览条目最小可筛选/可勾选字段集
+  readonly serverId: string;
+  readonly name: string;
+  readonly transport?: "stdio" | "http" | "sse";
+  readonly valid: boolean;
+  readonly conflict: boolean;
+  readonly dependsOnMagpie: boolean;
+  readonly warning?: string;
+}
+
+export interface MagpieSelectionSummary { // Magpie 逐条勾选计数与待提交 serverId 清单
+  readonly totalValidCount: number; // 全部有效可导入条目数
+  readonly visibleValidCount: number; // 当前搜索可见范围内的有效条目数
+  readonly selectedCount: number; // 已勾选的有效条目数
+  readonly allVisibleValidSelected: boolean; // 当前可见有效项是否已全选
+  readonly selectedServerIds: string[]; // 按预览顺序归集的待导入 serverId 列表
+}
+
+/**
+ * 按关键词不区分大小写过滤 Magpie 预览条目（匹配 name / serverId / transport / warning）。
+ */
+export function filterMagpiePreviewItems<T extends MagpieSelectableItemLike>(
+  items: readonly T[],
+  rawQuery: string,
+): T[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return [...items];
+  return items.filter((item) => {
+    if (item.name.toLowerCase().includes(query)) return true;
+    if (item.serverId.toLowerCase().includes(query)) return true;
+    if (item.transport && item.transport.toLowerCase().includes(query)) return true;
+    if (item.warning && item.warning.toLowerCase().includes(query)) return true;
+    return false;
+  });
+}
+
+/**
+ * 默认全选全部有效可导入条目（确保既有 E2E 零改动通过）。
+ */
+export function createDefaultSelectedMagpieServerIds(
+  items: readonly MagpieSelectableItemLike[],
+): Set<string> {
+  const selected = new Set<string>();
+  for (const item of items) {
+    if (item.valid) {
+      selected.add(item.serverId);
+    }
+  }
+  return selected;
+}
+
+/**
+ * 不可变切换单条有效 Magpie 条目的勾选状态（无效坏项禁止勾选）。
+ */
+export function toggleMagpieItemSelection(
+  selectedIds: ReadonlySet<string>,
+  item: Pick<MagpieSelectableItemLike, "serverId" | "valid">,
+): Set<string> {
+  const next = new Set(selectedIds);
+  if (!item.valid) {
+    next.delete(item.serverId);
+    return next;
+  }
+  if (next.has(item.serverId)) {
+    next.delete(item.serverId);
+  } else {
+    next.add(item.serverId);
+  }
+  return next;
+}
+
+/**
+ * 将当前搜索可见范围内的全部有效条目并入已选集合（保留视野外既有勾选）。
+ */
+export function selectAllVisibleMagpieItems(
+  selectedIds: ReadonlySet<string>,
+  visibleItems: readonly MagpieSelectableItemLike[],
+): Set<string> {
+  const next = new Set(selectedIds);
+  for (const item of visibleItems) {
+    if (item.valid) {
+      next.add(item.serverId);
+    }
+  }
+  return next;
+}
+
+/**
+ * 汇总 Magpie 勾选计数与保序去重的 selectedServerIds（过滤无效或已不存在的 serverId）。
+ */
+export function computeMagpieSelectionSummary(
+  allItems: readonly MagpieSelectableItemLike[],
+  visibleItems: readonly MagpieSelectableItemLike[],
+  selectedIds: ReadonlySet<string>,
+): MagpieSelectionSummary {
+  const selectedServerIds: string[] = [];
+  const seen = new Set<string>();
+  let totalValidCount = 0;
+
+  for (const item of allItems) {
+    if (!item.valid) continue;
+    totalValidCount += 1;
+    if (selectedIds.has(item.serverId) && !seen.has(item.serverId)) {
+      seen.add(item.serverId);
+      selectedServerIds.push(item.serverId);
+    }
+  }
+
+  let visibleValidCount = 0;
+  let visibleSelectedCount = 0;
+  for (const item of visibleItems) {
+    if (!item.valid) continue;
+    visibleValidCount += 1;
+    if (seen.has(item.serverId)) {
+      visibleSelectedCount += 1;
+    }
+  }
+
+  return {
+    totalValidCount,
+    visibleValidCount,
+    selectedCount: selectedServerIds.length,
+    allVisibleValidSelected: visibleValidCount > 0 && visibleSelectedCount === visibleValidCount,
+    selectedServerIds,
+  };
+}

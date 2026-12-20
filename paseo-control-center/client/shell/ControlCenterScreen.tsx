@@ -4,6 +4,7 @@ import { useRpc, useSubscription, type PluginScreenProps } from "@getpaseo/plugi
 import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui"; // 引入宿主 UI 控件与剪贴板能力
 import { DEFAULT_GATEWAY_PORT, LOCALHOST_BIND_HOST } from "../../shared/constants"; // 引入默认端口与回环地址常量
 import {
+  cliDetectBinariesRpc,
   cliPreviewTakeoverRpc,
   cliRestoreRpc,
   cliScanRpc,
@@ -14,9 +15,11 @@ import {
   runtimeRotateTokenRpc,
   runtimeStatusRpc,
   txGetRpc,
+  type CliBinaryStatus,
 } from "../../shared/rpc"; // 引入核心管理面 RPC 与事件流契约
 import type {
   ClientTabDefinition,
+  ManagedTargetId,
   PreviewTakeoverResult,
   RuntimeStatusView,
   SnapshotSummary,
@@ -29,6 +32,10 @@ import { tabDefinition as mcpTab } from "../tabs/mcp"; // 引入第 3 Tab MCP �
 import { tabDefinition as providersTab } from "../tabs/providers"; // 引入第 1 Tab 模型与路由
 import { tabDefinition as skillsTab } from "../tabs/skills"; // 引入第 4 Tab Skills
 import { TakeoverTab, tabDefinition as takeoverTab } from "../tabs/takeover"; // 引入第 2 Tab 工具接管专页
+import {
+  clearTakeoverSuccessNoticeForTarget,
+  type TakeoverSuccessNotice,
+} from "../tabs/takeover/takeover-helpers"; // 引入接管成功第 3 步验证指引类型与还原清横幅助手
 import { DiagnosticsDrawerModal } from "./DiagnosticsDrawerModal"; // 引入顶栏安全与诊断抽屉弹窗
 import { IconActionButton, StatusPill } from "./primitives"; // 引入 T01 公共无重描边 UI 原语
 import { QuickImportModal } from "./QuickImportModal"; // 引入跨工具快速导入弹窗
@@ -53,7 +60,7 @@ import { derivePccTheme, withAlpha } from "./theme-derive"; // 引入亮/暗动�
 import { getWebDomGlobals, isCompactViewport, normalizeTabId, resolveControlCenterTab } from "./tokens"; // 引入视口断点、深链归一化与 Web 查询参数兜底解析工具
 import { usePccWebStyles } from "./web-styles"; // 引入受严格三门禁保护的 Web CSS 渐进增强钩子
 
-// 改动原因：按方案 A 重构 ControlCenterScreen 为精简顶栏 + 5-Tab 导航 + 统一刷新分发 + 诊断抽屉 + 独立 TakeoverTab；业务背景：消除各 Tab 底部常驻 6 卡矩阵与折叠诊断栏负担并防止刷新/预览慢回包竞态（03 §6.2 / T03）；影响范围：client/shell/
+// 改动原因：融合 P3-B2 事务对账（pcc.tx.get、超时/未知态恢复、还原防重锁）与 P3 本机二进制非阻塞探测、接管成功第 3 步指引横幅，并在目标还原成功时自动清除该目标过期接管指引横幅；影响范围：client/shell/
 
 interface ShellTabMeta { // 方案 A 一级 Tab 展示元数据
   readonly def: ClientTabDefinition;
@@ -103,6 +110,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   const restartRuntime = useRpc(runtimeRestartRpc); // 重试启动数据面 RPC
   const rotateGatewayToken = useRpc(runtimeRotateTokenRpc); // 轮换本地网关 Token RPC
   const scanCliTargets = useRpc(cliScanRpc); // 只读扫描 6 目标 RPC
+  const detectCliBinaries = useRpc(cliDetectBinariesRpc); // 非阻塞只读探测本机 CLI 二进制 RPC
   const previewTakeover = useRpc(cliPreviewTakeoverRpc); // 预览接管差异 RPC
   const confirmTakeover = useRpc(cliTakeoverRpc); // 执行确认接管 RPC
   const restoreTarget = useRpc(cliRestoreRpc); // 执行一键还原 RPC
@@ -137,7 +145,10 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   const gatewayCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [targets, setTargets] = useState<TargetInspection[]>([]); // 6 目标探测列表
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]); // 历史快照列表
+  const [binaryStatuses, setBinaryStatuses] = useState<Partial<Record<ManagedTargetId, CliBinaryStatus>>>({}); // 本机 CLI 二进制探测缓存（非阻塞拉取）
+  const binaryDetectSeqRef = useRef(0);
   const [refreshing, setRefreshing] = useState(false); // 顶栏统一刷新加载态
+  const [takeoverSuccessBanner, setTakeoverSuccessBanner] = useState<TakeoverSuccessNotice | null>(null); // 接管提交成功后的第 3 步验证指引横幅
   const [restoreBanner, setRestoreBanner] = useState<string | null>(null); // 最近一次还原结果提示横幅
   const [quickImportOpen, setQuickImportOpen] = useState(false); // 快速导入弹窗开关
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false); // 诊断抽屉弹窗开关
@@ -205,9 +216,22 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     [],
   );
 
+  const refreshBinaryStatuses = useCallback(() => { // 非阻塞拉取本机 CLI 二进制探测结果，供 TakeoverTab 与 TakeoverModal 共用
+    const reqSeq = ++binaryDetectSeqRef.current;
+    void detectCliBinaries({})
+      .then((res) => {
+        if (!mountedRef.current || binaryDetectSeqRef.current !== reqSeq) return;
+        setBinaryStatuses(res.binaries as Partial<Record<ManagedTargetId, CliBinaryStatus>>);
+      })
+      .catch(() => {
+        // 探测失败静默降级，不阻塞壳层刷新
+      });
+  }, [detectCliBinaries]);
+
   const refreshAll = useCallback(async () => { // 顶栏唯一刷新按钮入口：刷新壳层并分发当前激活 Tab 加载器
+    refreshBinaryStatuses();
     await refreshController.refresh(activeTabRef.current);
-  }, [refreshController]);
+  }, [refreshBinaryStatuses, refreshController]);
 
   const clearRestoreReconcileForTarget = useCallback((targetId: string) => { // 目标重新接管成功后清除该目标残留的旧还原对账状态
     const before = restoreTxReconcileRef.current;
@@ -236,12 +260,14 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     await refreshAll();
   }, [refreshAll]);
 
-  useEffect(() => { // 挂载时触发首屏壳层只读扫描，卸载时作废未完成请求
+  useEffect(() => { // 挂载时触发首屏壳层只读扫描与非阻塞二进制探测，卸载时作废未完成请求
+    refreshBinaryStatuses();
     void refreshController.refresh(activeTabRef.current, { includeTab: false });
     return () => {
+      binaryDetectSeqRef.current += 1;
       refreshController.invalidate();
     };
-  }, [refreshController]);
+  }, [refreshBinaryStatuses, refreshController]);
 
   useSubscription(eventsStreamSubscription, {}, (event) => { // 监听服务端变更事件自动只读刷新壳层状态（含 tx_updated/hooks_changed）
     if (
@@ -418,6 +444,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       setRestoreBanner(bannerMsg);
 
       if (outcome.category === "committed") {
+        setTakeoverSuccessBanner((prev) => clearTakeoverSuccessNoticeForTarget(prev, targetId)); // 对账确认该目标还原落盘后同步清除过期接管完成指引横幅
         toast.show(`${targetDisplayName} 对账确认：还原事务已落盘生效`, { variant: "success" });
         void refreshAll();
       } else if (outcome.shouldRefreshTargets) {
@@ -447,6 +474,12 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       if (result.status === "committed") {
         clearRestoreReconcileForTarget(modalTarget.targetId); // 目标重新接管成功后清除旧还原对账态
         toast.show(`已接管 ${modalTarget.displayName}（快照 ${result.snapshotId}）`, { variant: "success" });
+        setTakeoverSuccessBanner({
+          targetId: modalTarget.targetId,
+          displayName: modalTarget.displayName,
+          snapshotId: result.snapshotId,
+          dimensions: [...current.selectedDimensions],
+        });
         const closed = takeoverModalReducer(modalStateRef.current, { type: "CLOSE" });
         modalStateRef.current = closed;
         setModalState(closed);
@@ -509,7 +542,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     }
   }, [clearRestoreReconcileForTarget, confirmTakeover, modalTarget, reconcileTakeoverTx, refreshAll, toast]);
 
-  const handleRestoreBySnapshot = useCallback( // 执行双前像一键还原（超时/未知态自动保留 txId 并触发 pcc.tx.get 对账）
+  const handleRestoreBySnapshot = useCallback( // 执行双前像一键还原（超时/未知态自动保留 txId 并触发 pcc.tx.get 对账，还原成功自动清理同目标过期接管指引）
     async (targetDisplayName: string, snapshot: SnapshotSummary) => {
       if (isRestoreBlockedByTxReconcile(restoreTxReconcileRef.current, snapshot.targetId)) {
         toast.show(formatRestoreBlockedNotice(targetDisplayName, restoreTxReconcileRef.current), {
@@ -526,6 +559,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
           const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
           restoreTxReconcileRef.current = reset;
           setRestoreTxReconcile(reset);
+          setTakeoverSuccessBanner((prev) => clearTakeoverSuccessNoticeForTarget(prev, snapshot.targetId)); // 还原成功后自动清除该目标旧的「③ 接管完成与生效验证指引」横幅
           const msg = `${targetDisplayName} 已按源快照 ${result.sourceSnapshotId} 还原（前像 ${result.preRestoreImageId}）`;
           setRestoreBanner(msg);
           toast.show(msg, { variant: "success" });
@@ -923,6 +957,9 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
             registerRefresh={registerActiveTabRefresh}
             targets={targets}
             snapshots={snapshots}
+            binaryStatuses={binaryStatuses}
+            takeoverSuccessBanner={takeoverSuccessBanner}
+            onDismissTakeoverSuccess={() => setTakeoverSuccessBanner(null)}
             restoreBanner={restoreBanner}
             restoreTxReconcile={restoreTxReconcile}
             onReconcileRestoreTx={(txId) => {
@@ -979,11 +1016,12 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         onClose={() => setQuickImportOpen(false)}
       />
 
-      {/* 7. 升级版接管预览与二次确认弹窗（含 P3-B2 事务对账状态与手动重查回调） */}
+      {/* 7. 升级版三步向导接管预览与二次确认弹窗（含 P3-B2 事务对账状态与手动重查回调） */}
       <TakeoverModal
         open={modalTarget !== null}
         theme={theme}
         target={modalTarget}
+        binaryStatus={modalTarget ? (binaryStatuses[modalTarget.targetId] ?? null) : null}
         selectedDimensions={modalState.selectedDimensions}
         preview={modalState.preview}
         loading={modalState.previewLoading || modalState.submitting}

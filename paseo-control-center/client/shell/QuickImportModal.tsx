@@ -20,6 +20,7 @@ import {
 import { EmptyState, IconActionButton, LoadingSkeleton, SegmentedControl, StatusPill } from "./primitives"; // 引入 T01 公共无重描边原语
 import {
   IMPORT_KIND_FILTER_OPTIONS,
+  areAllSourceGroupsCollapsed,
   collectAllImportItems,
   computeRoutingGroupDependencyHints,
   filterQuickImportItems,
@@ -32,10 +33,20 @@ import {
   formatRollbackWarnings,
   getImportItemKindLabel,
   getImportPreviewStatusMeta,
+  groupQuickImportItemsBySource,
   selectAllVisibleImportItems,
+  toggleAllSourceGroupsCollapsed,
+  toggleCollapsedSourceGroup,
+  toggleDisabledImportSource,
   toggleImportItemSelection,
-} from "./quick-import-helpers"; // 引入 QuickImportModal 纯逻辑辅助函数（含关键词筛选与去噪元数据）
+  type QuickImportWizardStep,
+} from "./quick-import-helpers"; // 引入 QuickImportModal 纯逻辑辅助函数（含关键词筛选、来源分组折叠与去噪元数据）
 import { createQuickImportOperations } from "./quick-import-operations"; // 用同步操作锁隔离旧回包与新会话
+import {
+  QuickImportSourceGroupHeader,
+  QuickImportSourceStepPanel,
+  QuickImportStepper,
+} from "./QuickImportSteps"; // 引入拆分出的 3 步向导条、Step 1 来源总览面板与 Step 2 来源分组折叠头
 import { derivePccTheme } from "./theme-derive"; // 引入亮/暗柔和派生色引擎
 import {
   PCC_FONT_SIZE,
@@ -131,6 +142,14 @@ const modalStyles = StyleSheet.create({ // 纯 RN 三段式 Flex 单滚弹窗样
     justifyContent: "space-between",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
+    maxWidth: "100%",
+    minWidth: 0,
+  },
+  toolbarFilter: {
+    maxWidth: "100%",
+    flexShrink: 1,
+    minWidth: 0,
+    flexWrap: "wrap",
   },
   searchBox: {
     flexDirection: "row",
@@ -236,6 +255,9 @@ const modalStyles = StyleSheet.create({ // 纯 RN 三段式 Flex 单滚弹窗样
     alignItems: "center",
     flexWrap: "wrap",
     gap: PCC_SPACING.xs,
+    maxWidth: "100%",
+    flexShrink: 1,
+    minWidth: 0,
   },
   itemTitle: {
     fontSize: PCC_FONT_SIZE.cardTitle,
@@ -261,6 +283,7 @@ const modalStyles = StyleSheet.create({ // 纯 RN 三段式 Flex 单滚弹窗样
   },
   noticeBody: {
     flex: 1,
+    minWidth: 0,
     gap: PCC_SPACING.xs,
   },
   noticeText: {
@@ -287,6 +310,9 @@ const modalStyles = StyleSheet.create({ // 纯 RN 三段式 Flex 单滚弹窗样
     alignItems: "center",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
+    maxWidth: "100%",
+    flexShrink: 1,
+    minWidth: 0,
   },
   secondaryBtn: {
     flexDirection: "row",
@@ -349,6 +375,10 @@ export function QuickImportModal({
 
   const [previewing, setPreviewing] = useState(false); // 正在扫描来源
   const [applying, setApplying] = useState(false); // 正在提交导入（防连点）
+  const [wizardStep, setWizardStep] = useState<QuickImportWizardStep>(2); // P3 三步向导状态（开窗默认停留可立即勾选提交的 Step 2）
+  const [groupBySource, setGroupBySource] = useState(true); // Step 2 按来源分组折叠开关（默认分组且全部展开）
+  const [collapsedSourceIds, setCollapsedSourceIds] = useState<Set<ImportSourceId>>(new Set()); // 已折叠的来源分组集合
+  const [disabledSourceIds, setDisabledSourceIds] = useState<Set<ImportSourceId>>(new Set()); // Step 1 隐藏的来源集合
   const [previewToken, setPreviewToken] = useState<string | null>(null); // 当前预览令牌
   const [sources, setSources] = useState<ImportSourcePreview[]>([]); // 来源分组预览列表
   const [activeSourceId, setActiveSourceId] = useState<ImportSourceId | "all">("all"); // 当前筛选来源
@@ -361,6 +391,7 @@ export function QuickImportModal({
   const [needsRescan, setNeedsRescan] = useState(false); // 是否命中过期或漂移提示
   const [rollbackWarnings, setRollbackWarnings] = useState<string[]>([]); // 失败补偿或回滚告警列表
   const [applySummary, setApplySummary] = useState<ApplyOutcomeSummary | null>(null); // 最近一次提交结果汇总
+  const prevOpenRef = useRef(false); // 仅在 !wasOpen && open 开窗跃迁时重置向导与筛选状态
 
   const runPreview = useCallback(async () => { // 发起严格只读预览并携带 opSeq 竞态守卫
     const operation = operations.begin("preview");
@@ -413,21 +444,29 @@ export function QuickImportModal({
   const runPreviewRef = useRef(runPreview);
   runPreviewRef.current = runPreview;
   useLayoutEffect(() => { // 与显隐同步切换会话，卸载立即作废在途回包；Web 打开时确保焦点安全进入弹窗（适配窄屏底抽屉）
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
     operations.setOpen(open);
     if (!open) return;
     cancelTriggerFocusRef.current?.();
     cancelTriggerFocusRef.current = null;
-    setActiveSourceId("all");
-    setActiveKind("all");
-    setSearchQuery("");
-    setApplying(false);
-    setSources([]);
-    setSelectedIds(new Set());
-    setDependencyNotice(null);
-    setErrorMessage(null);
-    setNeedsRescan(false);
-    setRollbackWarnings([]);
-    setApplySummary(null);
+    if (!wasOpen) {
+      setWizardStep(2);
+      setGroupBySource(true);
+      setCollapsedSourceIds(new Set());
+      setDisabledSourceIds(new Set());
+      setActiveSourceId("all");
+      setActiveKind("all");
+      setSearchQuery("");
+      setApplying(false);
+      setSources([]);
+      setSelectedIds(new Set());
+      setDependencyNotice(null);
+      setErrorMessage(null);
+      setNeedsRescan(false);
+      setRollbackWarnings([]);
+      setApplySummary(null);
+    }
     const cancelDialogFocus = scheduleFocusQuickImportDialogOnWeb(layoutRef.current);
     void runPreviewRef.current();
     return () => {
@@ -436,22 +475,36 @@ export function QuickImportModal({
     };
   }, [open, operations]);
 
+  const enabledSources = useMemo( // 仅纳入 Step 1 未被用户关闭的来源
+    () => sources.filter((src) => !disabledSourceIds.has(src.sourceId)),
+    [disabledSourceIds, sources],
+  );
   const allItems = useMemo(() => collectAllImportItems(sources), [sources]); // 展平全部来源下条目供依赖联动检索
 
-  // 先按来源与关键词过滤，以便为分类 SegmentedControl 计算实时准确计数
+  // 先按 Step 1 启用来源、当前来源过滤与关键词过滤，以便为分类 SegmentedControl 计算实时准确计数
   const sourceAndSearchItems = useMemo(() => {
     const bySource: ImportPreviewItem[] = [];
-    for (const src of sources) {
+    for (const src of enabledSources) {
       if (activeSourceId !== "all" && src.sourceId !== activeSourceId) continue;
       bySource.push(...src.items);
     }
     return filterQuickImportItems(bySource, searchQuery);
-  }, [activeSourceId, searchQuery, sources]);
+  }, [activeSourceId, enabledSources, searchQuery]);
 
   const visibleItems = useMemo(() => { // 叠加分类筛选得到当前展示条目
     if (activeKind === "all") return sourceAndSearchItems;
     return sourceAndSearchItems.filter((item) => item.kind === activeKind);
   }, [activeKind, sourceAndSearchItems]);
+
+  const sourceGroups = useMemo( // 将当前可见条目按来源工具分组供 Step 2 折叠视图渲染
+    () => groupQuickImportItemsBySource(visibleItems, enabledSources, selectedIds),
+    [enabledSources, selectedIds, visibleItems],
+  );
+
+  const allGroupsCollapsed = useMemo(
+    () => areAllSourceGroupsCollapsed(sourceGroups, collapsedSourceIds),
+    [collapsedSourceIds, sourceGroups],
+  );
 
   const kindCounts = useMemo(() => { // 统计各分类在当前来源与搜索条件下的条目数
     const counts: Record<ImportItemKind | "all", number> = {
@@ -466,9 +519,9 @@ export function QuickImportModal({
     return counts;
   }, [sourceAndSearchItems]);
 
-  const selectableItemIds = useMemo(() => { // 计算全部可选条目 ID 集合
-    return allItems.filter((item) => item.selectable).map((item) => item.itemId);
-  }, [allItems]);
+  const selectableItemIds = useMemo(() => { // 仅统计 Step 1 启用来源中的可选条目 ID 集合，保持与隐藏来源过滤一致
+    return enabledSources.flatMap((src) => src.items).filter((item) => item.selectable).map((item) => item.itemId);
+  }, [enabledSources]);
 
   const dependencySummary = useMemo( // 实时分析已选路由组的依赖账号完整性与高亮集合
     () => computeRoutingGroupDependencyHints(selectedIds, allItems),
@@ -607,6 +660,7 @@ export function QuickImportModal({
         bySource: res.bySource,
         results: res.results,
       });
+      setWizardStep(3); // 导入完成后自动高亮 Step 3 结果报告视图
       setRollbackWarnings(formatRollbackWarnings(res.rollbackWarnings));
 
       if (res.summary.stale > 0) {
@@ -642,7 +696,142 @@ export function QuickImportModal({
   const selectedCount = selectedIds.size;
   const canSubmit = !applying && !previewing && Boolean(previewToken) && selectedCount > 0;
   const errorColor = resolveThemeToneColor(theme, errorTone);
-  const hasActiveFilter = activeSourceId !== "all" || activeKind !== "all" || searchQuery.trim().length > 0;
+  const hasActiveFilter =
+    activeSourceId !== "all" || activeKind !== "all" || searchQuery.trim().length > 0 || disabledSourceIds.size > 0;
+
+  const renderImportItemRow = (item: ImportPreviewItem, isLast: boolean) => { // 统一渲染单条导入候选项（兼容按来源分组与平铺模式）
+    const checked = selectedIds.has(item.itemId);
+    const statusMeta = getImportPreviewStatusMeta(item.status);
+    const secretMeta = formatImportSecretStatusMeta(item.secretStatus);
+    const skipLabel = formatImportSkipCodeLabel(item.skipCode);
+    const isHighlightedDep = dependencySummary.highlightedMissingDepIds.has(item.itemId);
+    const isAmbiguousDep = dependencySummary.ambiguousCandidateIds.has(item.itemId);
+    const isUnresolvedGroup = dependencySummary.unresolvedGroupIds.has(item.itemId);
+    const compactMetadata =
+      item.kind === "provider" ? formatQuickImportModelMetadata(item.modelMetadata) : null;
+
+    return (
+      <Pressable
+        key={item.itemId}
+        testID={`pcc-import-item-${item.itemId}`}
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked, disabled: !item.selectable || applying }}
+        disabled={!item.selectable || applying}
+        onPress={() => toggleItem(item)}
+        style={({ pressed }) => [
+          modalStyles.itemRow,
+          {
+            borderBottomWidth: isLast ? 0 : 1,
+            borderBottomColor: derived.borderSubtle,
+            borderLeftWidth: isHighlightedDep ? 3 : 0,
+            borderLeftColor: isHighlightedDep ? theme.colors.statusWarning : "transparent",
+            backgroundColor: isHighlightedDep
+              ? derived.tintWarning
+              : pressed && item.selectable
+                ? derived.surfaceHover
+                : checked
+                  ? derived.surfaceSelected
+                  : derived.surfaceCard,
+            opacity: item.selectable ? 1 : 0.72,
+          },
+        ]}
+      >
+        <Icon
+          name={checked ? "CheckSquare" : "Square"}
+          size={16}
+          color={
+            !item.selectable
+              ? theme.colors.foregroundMuted
+              : checked
+                ? theme.colors.accent
+                : theme.colors.foregroundMuted
+          }
+        />
+        <View style={modalStyles.itemBody}>
+          <View style={modalStyles.itemHeader}>
+            <Text style={[modalStyles.itemTitle, { color: theme.colors.foreground }]}>
+              {item.safeName} · {item.transportOrProtocol.toUpperCase()}
+            </Text>
+
+            <View style={modalStyles.itemBadgeRow}>
+              <View
+                testID={`pcc-import-item-kind-${item.kind}`}
+                style={[modalStyles.kindTag, { backgroundColor: theme.colors.surface2 }]}
+              >
+                <Text style={[modalStyles.kindTagText, { color: theme.colors.foregroundMuted }]}>
+                  {getImportItemKindLabel(item.kind)}
+                </Text>
+              </View>
+
+              {secretMeta && (
+                <StatusPill
+                  theme={theme}
+                  testID={`pcc-import-item-secret-${item.itemId}`}
+                  label={secretMeta.label}
+                  tone={secretMeta.tone}
+                  showDot={false}
+                />
+              )}
+
+              {isHighlightedDep && (
+                <StatusPill
+                  theme={theme}
+                  testID={`pcc-import-item-dep-highlight-${item.itemId}`}
+                  label={isAmbiguousDep ? "候选多选一（仅勾 1 项）" : "路由组依赖"}
+                  tone="warning"
+                  showDot={false}
+                />
+              )}
+
+              {isUnresolvedGroup && (
+                <StatusPill
+                  theme={theme}
+                  testID={`pcc-import-item-dep-unresolved-${item.itemId}`}
+                  label="依赖未就绪"
+                  tone="warning"
+                  showDot={false}
+                />
+              )}
+
+              <StatusPill
+                theme={theme}
+                label={statusMeta.label}
+                tone={statusMeta.tone}
+                showDot={false}
+              />
+            </View>
+          </View>
+
+          <Text style={[modalStyles.sourceMeta, { color: theme.colors.foregroundMuted }]}>
+            来源：{item.sourceId}
+            {item.endpointHint ? ` · ${item.endpointHint}` : ""}
+            {item.detailNote ? ` · ${item.detailNote}` : ""}
+            {item.kind === "routing_group" && item.dependencyIds?.length
+              ? ` · 依赖账号 ${item.dependencyIds.length} 项`
+              : ""}
+          </Text>
+
+          {skipLabel && (
+            <Text
+              testID={`pcc-import-item-skip-${item.itemId}`}
+              style={[modalStyles.sourceMeta, { color: theme.colors.statusWarning }]}
+            >
+              跳过原因：{skipLabel}
+            </Text>
+          )}
+
+          {compactMetadata && (
+            <Text
+              testID={`pcc-import-item-metadata-${item.itemId}`}
+              style={[modalStyles.sourceMeta, { color: theme.colors.foregroundMuted }]}
+            >
+              模型元数据：{compactMetadata}
+            </Text>
+          )}
+        </View>
+      </Pressable>
+    );
+  };
 
   return (
     <Modal
@@ -666,115 +855,178 @@ export function QuickImportModal({
             : undefined)}
           style={[modalStyles.flexRoot, { backgroundColor: theme.colors.surface0 }]}
         >
-          {/* 1. 固定顶部：安全说明、搜索框与分类分段器 */}
+          {/* 1. 固定顶部：3 步状态向导条 + Step 2 搜索框与分类分段器 */}
           <View style={[modalStyles.headerFixed, { borderBottomColor: derived.borderSubtle }]}>
+            <QuickImportStepper
+              theme={theme}
+              activeStep={wizardStep}
+              hasResult={Boolean(applySummary)}
+              enabledSourceCount={enabledSources.length}
+              totalSourceCount={sources.length}
+              selectedItemCount={selectedCount}
+              onSelectStep={(nextStep) => setWizardStep(nextStep)}
+            />
+
             <Text style={[modalStyles.subTitle, { color: theme.colors.foregroundMuted }]}>
               只读扫描本机配置文件，确认后写入控制中心（新导入 MCP 默认禁用，静态凭据不回传明文或掩码）。
             </Text>
 
-            {/* 关键词搜索框（宿主 TextInput） */}
-            <View
-              style={[
-                modalStyles.searchBox,
-                {
-                  borderColor: derived.borderSubtle,
-                  backgroundColor: derived.surfaceCard,
-                },
-              ]}
-            >
-              <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
-              <TextInput
-                testID="pcc-import-search-input"
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-                placeholder="搜索名称、来源、协议、模型、命令或 URL…"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[modalStyles.searchInput, { color: theme.colors.foreground }]}
-              />
-              {searchQuery.length > 0 && (
-                <IconActionButton
-                  theme={theme}
-                  icon="X"
-                  size={13}
-                  accessibilityLabel="清空搜索"
-                  onPress={() => setSearchQuery("")}
-                  testID="pcc-import-search-clear-btn"
-                />
-              )}
-            </View>
+            {/* Step 2 快捷检索与分类筛选栏（默认打开即展示，保障 E2E 零破坏） */}
+            {wizardStep === 2 && (
+              <>
+                <View
+                  style={[
+                    modalStyles.searchBox,
+                    {
+                      borderColor: derived.borderSubtle,
+                      backgroundColor: derived.surfaceCard,
+                    },
+                  ]}
+                >
+                  <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
+                  <TextInput
+                    testID="pcc-import-search-input"
+                    value={searchQuery}
+                    onChangeText={setSearchQuery}
+                    placeholder="搜索名称、来源、协议、模型、命令或 URL…"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[modalStyles.searchInput, { color: theme.colors.foreground }]}
+                  />
+                  {searchQuery.length > 0 && (
+                    <IconActionButton
+                      theme={theme}
+                      icon="X"
+                      size={13}
+                      accessibilityLabel="清空搜索"
+                      onPress={() => setSearchQuery("")}
+                      testID="pcc-import-search-clear-btn"
+                    />
+                  )}
+                </View>
 
-            {/* 分类分段筛选 + 批量动作 */}
-            <View style={modalStyles.toolbarRow}>
-              <SegmentedControl
-                theme={theme}
-                compact={compact}
-                testID="pcc-import-kind-filter"
-                value={activeKind}
-                onChange={setActiveKind}
-                items={IMPORT_KIND_FILTER_OPTIONS.map(([kind, label]) => ({
-                  value: kind,
-                  label,
-                  count: kindCounts[kind],
-                  testID: `pcc-import-kind-${kind}`,
-                }))}
-              />
+                <View style={modalStyles.toolbarRow}>
+                  <SegmentedControl
+                    theme={theme}
+                    compact={compact}
+                    testID="pcc-import-kind-filter"
+                    style={modalStyles.toolbarFilter}
+                    value={activeKind}
+                    onChange={setActiveKind}
+                    items={IMPORT_KIND_FILTER_OPTIONS.map(([kind, label]) => ({
+                      value: kind,
+                      label,
+                      count: kindCounts[kind],
+                      testID: `pcc-import-kind-${kind}`,
+                    }))}
+                  />
 
-              <View style={modalStyles.actionRow}>
-                <Pressable
-                  testID="pcc-import-select-all-btn"
-                  accessibilityRole="button"
-                  disabled={previewing || applying}
-                  onPress={handleSelectAllVisible}
-                  style={({ pressed }) => [
-                    modalStyles.softChipBtn,
-                    {
-                      borderColor: derived.borderSubtle,
-                      backgroundColor: derived.surfaceCard,
-                      opacity: previewing || applying ? 0.5 : pressed ? 0.8 : 1,
-                    },
-                  ]}
-                >
-                  <Text style={[modalStyles.chipText, { color: theme.colors.foreground }]}>全选可导入</Text>
-                </Pressable>
-                <Pressable
-                  testID="pcc-import-clear-all-btn"
-                  accessibilityRole="button"
-                  disabled={previewing || applying}
-                  onPress={handleClearVisible}
-                  style={({ pressed }) => [
-                    modalStyles.softChipBtn,
-                    {
-                      borderColor: derived.borderSubtle,
-                      backgroundColor: derived.surfaceCard,
-                      opacity: previewing || applying ? 0.5 : pressed ? 0.8 : 1,
-                    },
-                  ]}
-                >
-                  <Text style={[modalStyles.chipText, { color: theme.colors.foregroundMuted }]}>清空</Text>
-                </Pressable>
-                <Pressable
-                  testID="pcc-import-rescan-btn"
-                  accessibilityRole="button"
-                  disabled={previewing || applying}
-                  onPress={() => {
-                    void runPreview();
-                  }}
-                  style={({ pressed }) => [
-                    modalStyles.softChipBtn,
-                    {
-                      borderColor: derived.borderSubtle,
-                      backgroundColor: derived.surfaceCard,
-                      opacity: previewing || applying ? 0.5 : pressed ? 0.8 : 1,
-                    },
-                  ]}
-                >
-                  <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
-                  <Text style={[modalStyles.chipText, { color: theme.colors.foreground }]}>
-                    {previewing ? "扫描中..." : "重新扫描"}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
+                  <View style={modalStyles.actionRow}>
+                    <Pressable
+                      testID="pcc-import-group-by-source-toggle"
+                      accessibilityRole="switch"
+                      accessibilityState={{ checked: groupBySource }}
+                      onPress={() => setGroupBySource((prev) => !prev)}
+                      style={({ pressed }) => [
+                        modalStyles.softChipBtn,
+                        {
+                          borderColor: groupBySource ? theme.colors.accent : derived.borderSubtle,
+                          backgroundColor: groupBySource ? derived.tintAccent : derived.surfaceCard,
+                          opacity: pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name="Layers"
+                        size={12}
+                        color={groupBySource ? theme.colors.accent : theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        style={[
+                          modalStyles.chipText,
+                          { color: groupBySource ? theme.colors.accent : theme.colors.foreground },
+                        ]}
+                      >
+                        按来源分组
+                      </Text>
+                    </Pressable>
+                    {groupBySource && sourceGroups.length > 0 && (
+                      <Pressable
+                        testID="pcc-import-toggle-all-groups-btn"
+                        accessibilityRole="button"
+                        onPress={() =>
+                          setCollapsedSourceIds((prev) => toggleAllSourceGroupsCollapsed(sourceGroups, prev))
+                        }
+                        style={({ pressed }) => [
+                          modalStyles.softChipBtn,
+                          {
+                            borderColor: derived.borderSubtle,
+                            backgroundColor: derived.surfaceCard,
+                            opacity: pressed ? 0.8 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={[modalStyles.chipText, { color: theme.colors.foregroundMuted }]}>
+                          {allGroupsCollapsed ? "全部展开" : "全部折叠"}
+                        </Text>
+                      </Pressable>
+                    )}
+                    <Pressable
+                      testID="pcc-import-select-all-btn"
+                      accessibilityRole="button"
+                      disabled={previewing || applying}
+                      onPress={handleSelectAllVisible}
+                      style={({ pressed }) => [
+                        modalStyles.softChipBtn,
+                        {
+                          borderColor: derived.borderSubtle,
+                          backgroundColor: derived.surfaceCard,
+                          opacity: previewing || applying ? 0.5 : pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={[modalStyles.chipText, { color: theme.colors.foreground }]}>全选可导入</Text>
+                    </Pressable>
+                    <Pressable
+                      testID="pcc-import-clear-all-btn"
+                      accessibilityRole="button"
+                      disabled={previewing || applying}
+                      onPress={handleClearVisible}
+                      style={({ pressed }) => [
+                        modalStyles.softChipBtn,
+                        {
+                          borderColor: derived.borderSubtle,
+                          backgroundColor: derived.surfaceCard,
+                          opacity: previewing || applying ? 0.5 : pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={[modalStyles.chipText, { color: theme.colors.foregroundMuted }]}>清空</Text>
+                    </Pressable>
+                    <Pressable
+                      testID="pcc-import-rescan-btn"
+                      accessibilityRole="button"
+                      disabled={previewing || applying}
+                      onPress={() => {
+                        void runPreview();
+                      }}
+                      style={({ pressed }) => [
+                        modalStyles.softChipBtn,
+                        {
+                          borderColor: derived.borderSubtle,
+                          backgroundColor: derived.surfaceCard,
+                          opacity: previewing || applying ? 0.5 : pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+                      <Text style={[modalStyles.chipText, { color: theme.colors.foreground }]}>
+                        {previewing ? "扫描中..." : "重新扫描"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </>
+            )}
           </View>
 
           {/* 2. 唯一 Flex 滚动主体（无固定 maxHeight 双滚） */}
@@ -783,363 +1035,334 @@ export function QuickImportModal({
             style={modalStyles.scrollArea}
             contentContainerStyle={modalStyles.scrollContent}
           >
-            {/* 来源工具选择区 */}
-            <View style={{ gap: PCC_SPACING.sm }}>
-              <View style={modalStyles.sectionHeader}>
-                <Text style={[modalStyles.sectionTitle, { color: theme.colors.foreground }]}>
-                  来源工具
-                </Text>
-                <Pressable
-                  testID="pcc-import-source-all"
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: activeSourceId === "all" }}
-                  onPress={() => setActiveSourceId("all")}
-                  style={({ pressed }) => [
-                    modalStyles.softChipBtn,
-                    {
-                      borderColor: activeSourceId === "all" ? theme.colors.accent : derived.borderSubtle,
-                      backgroundColor: activeSourceId === "all" ? derived.tintAccent : derived.surfaceCard,
-                      opacity: pressed ? 0.8 : 1,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      modalStyles.chipText,
-                      { color: activeSourceId === "all" ? theme.colors.accent : theme.colors.foreground },
-                    ]}
-                  >
-                    全部来源 ({selectableItemIds.length} 可选)
+            {/* Step 1：8 来源卡片开关与发现计数总览 */}
+            {wizardStep === 1 && (
+              previewing && sources.length === 0 ? (
+                <View style={{ gap: PCC_SPACING.sm }}>
+                  <Text style={[modalStyles.subTitle, { color: theme.colors.foregroundMuted }]}>
+                    正在只读扫描本机各工具配置...
                   </Text>
-                </Pressable>
-              </View>
+                  <LoadingSkeleton theme={theme} cardCount={3} compact={compact} />
+                </View>
+              ) : (
+                <QuickImportSourceStepPanel
+                  theme={theme}
+                  compact={compact}
+                  sources={sources}
+                  disabledSourceIds={disabledSourceIds}
+                  selectedIds={selectedIds}
+                  onToggleSourceEnabled={(sourceId) => {
+                    const isDisabling = !disabledSourceIds.has(sourceId);
+                    setDisabledSourceIds((prev) => toggleDisabledImportSource(prev, sourceId));
+                    if (isDisabling) {
+                      const src = sources.find((s) => s.sourceId === sourceId);
+                      if (src && src.items.length > 0) {
+                        const removedIds = new Set(src.items.map((it) => it.itemId));
+                        setSelectedIds((prev) => {
+                          let changed = false;
+                          const next = new Set(prev);
+                          for (const id of removedIds) {
+                            if (next.delete(id)) changed = true;
+                          }
+                          return changed ? next : prev;
+                        });
+                        setDependencyNotice(null);
+                      }
+                      if (activeSourceId === sourceId) {
+                        setActiveSourceId("all");
+                      }
+                    }
+                  }}
+                  onEnableAllSources={() => setDisabledSourceIds(new Set())}
+                  onFocusSourceInStep2={(sourceId) => {
+                    setActiveSourceId(sourceId);
+                    setWizardStep(2);
+                  }}
+                  onProceedToStep2={() => setWizardStep(2)}
+                />
+              )
+            )}
 
-              {sources.length > 0 && (
-                <View style={modalStyles.sourceGrid}>
-                  {sources.map((src) => {
-                    const selected = activeSourceId === src.sourceId;
-                    const checkedInSrc = src.items.filter((it) => selectedIds.has(it.itemId)).length;
-                    const countLabel =
-                      src.status === "error"
-                        ? "读取失败"
-                        : src.status === "missing"
-                          ? "未检测到"
-                          : `${src.items.length} 项${checkedInSrc > 0 ? ` · 已选 ${checkedInSrc}` : ""}`;
-                    const statusColor =
-                      src.status === "error"
-                        ? theme.colors.statusDanger
-                        : src.status === "missing"
-                          ? theme.colors.foregroundMuted
-                          : theme.colors.foregroundMuted;
-
-                    return (
+            {/* Step 2：快捷来源筛选 + 依赖联动告警 + 按来源分组折叠候选列表 */}
+            {wizardStep === 2 && (
+              <>
+                <View style={{ gap: PCC_SPACING.sm }}>
+                  <View style={modalStyles.sectionHeader}>
+                    <Text style={[modalStyles.sectionTitle, { color: theme.colors.foreground }]}>
+                      来源工具
+                    </Text>
+                    <View style={modalStyles.actionRow}>
                       <Pressable
-                        key={src.sourceId}
-                        testID={`pcc-import-source-${src.sourceId}`}
+                        testID="pcc-import-source-all"
                         accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        onPress={() => setActiveSourceId((prev) => (prev === src.sourceId ? "all" : src.sourceId))}
+                        accessibilityState={{ selected: activeSourceId === "all" }}
+                        onPress={() => setActiveSourceId("all")}
                         style={({ pressed }) => [
-                          modalStyles.sourceCard,
-                          compact ? modalStyles.sourceCardCompact : null,
+                          modalStyles.softChipBtn,
                           {
-                            borderColor: selected
-                              ? theme.colors.accent
-                              : src.status === "error"
-                                ? theme.colors.statusDanger
-                                : derived.borderSubtle,
-                            backgroundColor: selected ? derived.tintAccent : derived.surfaceCard,
-                            opacity: pressed ? 0.84 : 1,
+                            borderColor: activeSourceId === "all" ? theme.colors.accent : derived.borderSubtle,
+                            backgroundColor: activeSourceId === "all" ? derived.tintAccent : derived.surfaceCard,
+                            opacity: pressed ? 0.8 : 1,
                           },
                         ]}
                       >
                         <Text
-                          numberOfLines={1}
                           style={[
-                            modalStyles.sourceName,
-                            { color: selected ? theme.colors.accent : theme.colors.foreground },
+                            modalStyles.chipText,
+                            { color: activeSourceId === "all" ? theme.colors.accent : theme.colors.foreground },
                           ]}
                         >
-                          {src.displayName}
-                        </Text>
-                        <Text numberOfLines={1} style={[modalStyles.sourceMeta, { color: statusColor }]}>
-                          {src.fileDisplayHint} · {countLabel}
+                          全部来源 ({selectableItemIds.length} 可选)
                         </Text>
                       </Pressable>
-                    );
-                  })}
-                </View>
-              )}
-            </View>
-
-            {/* 单源读取失败提示（含 INVALID_SOURCE_PATH，不阻塞其余可用来源） */}
-            {activeSourceError && (
-              <View
-                testID="pcc-import-source-error"
-                accessibilityRole="alert"
-                style={[
-                  modalStyles.noticeBox,
-                  { borderLeftColor: theme.colors.statusDanger, backgroundColor: derived.tintDanger },
-                ]}
-              >
-                <Icon name="AlertTriangle" size={15} color={theme.colors.statusDanger} />
-                <Text style={[modalStyles.noticeText, { color: theme.colors.statusDanger }]}>
-                  {activeSourceError}（其他可用来源仍可正常勾选导入）
-                </Text>
-              </View>
-            )}
-
-            {/* 路由组依赖联动与缺失告警条 */}
-            {(dependencyNotice || dependencySummary.alerts.length > 0) && (
-              <View
-                testID="pcc-import-dependency-banner"
-                style={[
-                  modalStyles.noticeBox,
-                  {
-                    borderLeftColor:
-                      dependencySummary.alerts.length > 0 ? theme.colors.statusWarning : theme.colors.accent,
-                    backgroundColor:
-                      dependencySummary.alerts.length > 0 ? derived.tintWarning : derived.tintAccent,
-                  },
-                ]}
-              >
-                <Icon
-                  name={dependencySummary.alerts.length > 0 ? "AlertTriangle" : "Link"}
-                  size={15}
-                  color={dependencySummary.alerts.length > 0 ? theme.colors.statusWarning : theme.colors.accent}
-                />
-                <View style={modalStyles.noticeBody}>
-                  {dependencyNotice && (
-                    <Text
-                      testID="pcc-import-dependency-notice"
-                      style={[modalStyles.noticeText, { color: theme.colors.foreground }]}
-                    >
-                      {dependencyNotice}
-                    </Text>
-                  )}
-                  {dependencySummary.alerts.map((alert) => (
-                    <Text
-                      key={alert.groupItemId}
-                      testID={`pcc-import-dependency-alert-${alert.groupItemId}`}
-                      style={[modalStyles.sourceMeta, { color: theme.colors.statusWarning }]}
-                    >
-                      • {alert.message}
-                    </Text>
-                  ))}
-                  {dependencySummary.canAutoSyncCount > 0 && (
-                    <View style={modalStyles.actionRow}>
                       <Pressable
-                        testID="pcc-import-sync-deps-btn"
+                        testID="pcc-import-open-step1-btn"
                         accessibilityRole="button"
-                        disabled={applying}
-                        onPress={handleSyncMissingDependencies}
+                        onPress={() => setWizardStep(1)}
                         style={({ pressed }) => [
                           modalStyles.softChipBtn,
                           {
-                            borderColor: theme.colors.statusWarning,
+                            borderColor: derived.borderSubtle,
                             backgroundColor: derived.surfaceCard,
-                            opacity: applying ? 0.5 : pressed ? 0.8 : 1,
+                            opacity: pressed ? 0.8 : 1,
                           },
                         ]}
                       >
-                        <Text style={[modalStyles.chipText, { color: theme.colors.statusWarning }]}>
-                          一键同步勾选依赖 ({dependencySummary.canAutoSyncCount})
+                        <Text style={[modalStyles.chipText, { color: theme.colors.accent }]}>
+                          管理来源 ({enabledSources.length}/{sources.length})
                         </Text>
                       </Pressable>
                     </View>
+                  </View>
+
+                  {enabledSources.length > 0 && (
+                    <View style={modalStyles.sourceGrid}>
+                      {enabledSources.map((src) => {
+                        const selected = activeSourceId === src.sourceId;
+                        const checkedInSrc = src.items.filter((it) => selectedIds.has(it.itemId)).length;
+                        const countLabel =
+                          src.status === "error"
+                            ? "读取失败"
+                            : src.status === "missing"
+                              ? "未检测到"
+                              : `${src.items.length} 项${checkedInSrc > 0 ? ` · 已选 ${checkedInSrc}` : ""}`;
+                        const statusColor =
+                          src.status === "error"
+                            ? theme.colors.statusDanger
+                            : theme.colors.foregroundMuted;
+
+                        return (
+                          <Pressable
+                            key={src.sourceId}
+                            testID={`pcc-import-source-${src.sourceId}`}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected }}
+                            onPress={() => setActiveSourceId((prev) => (prev === src.sourceId ? "all" : src.sourceId))}
+                            style={({ pressed }) => [
+                              modalStyles.sourceCard,
+                              compact ? modalStyles.sourceCardCompact : null,
+                              {
+                                borderColor: selected
+                                  ? theme.colors.accent
+                                  : src.status === "error"
+                                    ? theme.colors.statusDanger
+                                    : derived.borderSubtle,
+                                backgroundColor: selected ? derived.tintAccent : derived.surfaceCard,
+                                opacity: pressed ? 0.84 : 1,
+                              },
+                            ]}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                modalStyles.sourceName,
+                                { color: selected ? theme.colors.accent : theme.colors.foreground },
+                              ]}
+                            >
+                              {src.displayName}
+                            </Text>
+                            <Text numberOfLines={1} style={[modalStyles.sourceMeta, { color: statusColor }]}>
+                              {src.fileDisplayHint} · {countLabel}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
                   )}
                 </View>
-              </View>
-            )}
 
-            {/* 候选条目列表主体 */}
-            {previewing && sources.length === 0 ? (
-              <View style={{ gap: PCC_SPACING.sm }}>
-                <Text style={[modalStyles.subTitle, { color: theme.colors.foregroundMuted }]}>
-                  正在只读扫描本机各工具配置...
-                </Text>
-                <LoadingSkeleton theme={theme} cardCount={3} compact={compact} />
-              </View>
-            ) : visibleItems.length === 0 ? (
-              <EmptyState
-                theme={theme}
-                icon={hasActiveFilter ? "SearchX" : "Inbox"}
-                title={hasActiveFilter ? "未匹配到符合条件的条目" : "未检出可导入配置"}
-                description={
-                  hasActiveFilter
-                    ? "请调整关键词、来源工具或分类筛选后重试。"
-                    : "当前未在本机受支持工具中发现可导入的 Provider、MCP 或路由组条目。"
-                }
-                actionLabel={hasActiveFilter ? "重置筛选" : undefined}
-                onAction={
-                  hasActiveFilter
-                    ? () => {
-                        setActiveSourceId("all");
-                        setActiveKind("all");
-                        setSearchQuery("");
-                      }
-                    : undefined
-                }
-              />
-            ) : (
-              <View
-                style={[
-                  modalStyles.listCard,
-                  {
-                    borderColor: derived.borderSubtle,
-                    backgroundColor: derived.surfaceCard,
-                  },
-                ]}
-              >
-                {visibleItems.map((item, idx) => {
-                  const checked = selectedIds.has(item.itemId);
-                  const statusMeta = getImportPreviewStatusMeta(item.status);
-                  const secretMeta = formatImportSecretStatusMeta(item.secretStatus);
-                  const skipLabel = formatImportSkipCodeLabel(item.skipCode);
-                  const isHighlightedDep = dependencySummary.highlightedMissingDepIds.has(item.itemId);
-                  const isAmbiguousDep = dependencySummary.ambiguousCandidateIds.has(item.itemId);
-                  const isUnresolvedGroup = dependencySummary.unresolvedGroupIds.has(item.itemId);
-                  const isLast = idx === visibleItems.length - 1;
-                  const compactMetadata =
-                    item.kind === "provider" ? formatQuickImportModelMetadata(item.modelMetadata) : null;
+                {/* 单源读取失败提示（含 INVALID_SOURCE_PATH，不阻塞其余可用来源） */}
+                {activeSourceError && (
+                  <View
+                    testID="pcc-import-source-error"
+                    accessibilityRole="alert"
+                    style={[
+                      modalStyles.noticeBox,
+                      { borderLeftColor: theme.colors.statusDanger, backgroundColor: derived.tintDanger },
+                    ]}
+                  >
+                    <Icon name="AlertTriangle" size={15} color={theme.colors.statusDanger} />
+                    <Text style={[modalStyles.noticeText, { color: theme.colors.statusDanger }]}>
+                      {activeSourceError}（其他可用来源仍可正常勾选导入）
+                    </Text>
+                  </View>
+                )}
 
-                  return (
-                    <Pressable
-                      key={item.itemId}
-                      testID={`pcc-import-item-${item.itemId}`}
-                      accessibilityRole="checkbox"
-                      accessibilityState={{ checked, disabled: !item.selectable || applying }}
-                      disabled={!item.selectable || applying}
-                      onPress={() => toggleItem(item)}
-                      style={({ pressed }) => [
-                        modalStyles.itemRow,
-                        {
-                          borderBottomWidth: isLast ? 0 : 1,
-                          borderBottomColor: derived.borderSubtle,
-                          borderLeftWidth: isHighlightedDep ? 3 : 0,
-                          borderLeftColor: isHighlightedDep ? theme.colors.statusWarning : "transparent",
-                          backgroundColor: isHighlightedDep
-                            ? derived.tintWarning
-                            : pressed && item.selectable
-                              ? derived.surfaceHover
-                              : checked
-                                ? derived.surfaceSelected
-                                : derived.surfaceCard,
-                          opacity: item.selectable ? 1 : 0.72,
-                        },
-                      ]}
-                    >
-                      <Icon
-                        name={checked ? "CheckSquare" : "Square"}
-                        size={16}
-                        color={
-                          !item.selectable
-                            ? theme.colors.foregroundMuted
-                            : checked
-                              ? theme.colors.accent
-                              : theme.colors.foregroundMuted
-                        }
-                      />
-                      <View style={modalStyles.itemBody}>
-                        <View style={modalStyles.itemHeader}>
-                          <Text style={[modalStyles.itemTitle, { color: theme.colors.foreground }]}>
-                            {item.safeName} · {item.transportOrProtocol.toUpperCase()}
-                          </Text>
-
-                          <View style={modalStyles.itemBadgeRow}>
-                            <View
-                              testID={`pcc-import-item-kind-${item.kind}`}
-                              style={[modalStyles.kindTag, { backgroundColor: theme.colors.surface2 }]}
-                            >
-                              <Text style={[modalStyles.kindTagText, { color: theme.colors.foregroundMuted }]}>
-                                {getImportItemKindLabel(item.kind)}
-                              </Text>
-                            </View>
-
-                            {secretMeta && (
-                              <StatusPill
-                                theme={theme}
-                                testID={`pcc-import-item-secret-${item.itemId}`}
-                                label={secretMeta.label}
-                                tone={secretMeta.tone}
-                                showDot={false}
-                              />
-                            )}
-
-                            {isHighlightedDep && (
-                              <StatusPill
-                                theme={theme}
-                                testID={`pcc-import-item-dep-highlight-${item.itemId}`}
-                                label={isAmbiguousDep ? "候选多选一（仅勾 1 项）" : "路由组依赖"}
-                                tone="warning"
-                                showDot={false}
-                              />
-                            )}
-
-                            {isUnresolvedGroup && (
-                              <StatusPill
-                                theme={theme}
-                                testID={`pcc-import-item-dep-unresolved-${item.itemId}`}
-                                label="依赖未就绪"
-                                tone="warning"
-                                showDot={false}
-                              />
-                            )}
-
-                            <StatusPill
-                              theme={theme}
-                              label={statusMeta.label}
-                              tone={statusMeta.tone}
-                              showDot={false}
-                            />
-                          </View>
-                        </View>
-
-                        <Text style={[modalStyles.sourceMeta, { color: theme.colors.foregroundMuted }]}>
-                          来源：{item.sourceId}
-                          {item.endpointHint ? ` · ${item.endpointHint}` : ""}
-                          {item.detailNote ? ` · ${item.detailNote}` : ""}
-                          {item.kind === "routing_group" && item.dependencyIds?.length
-                            ? ` · 依赖账号 ${item.dependencyIds.length} 项`
-                            : ""}
+                {/* 路由组依赖联动与缺失告警条 */}
+                {(dependencyNotice || dependencySummary.alerts.length > 0) && (
+                  <View
+                    testID="pcc-import-dependency-banner"
+                    style={[
+                      modalStyles.noticeBox,
+                      {
+                        borderLeftColor:
+                          dependencySummary.alerts.length > 0 ? theme.colors.statusWarning : theme.colors.accent,
+                        backgroundColor:
+                          dependencySummary.alerts.length > 0 ? derived.tintWarning : derived.tintAccent,
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name={dependencySummary.alerts.length > 0 ? "AlertTriangle" : "Link"}
+                      size={15}
+                      color={dependencySummary.alerts.length > 0 ? theme.colors.statusWarning : theme.colors.accent}
+                    />
+                    <View style={modalStyles.noticeBody}>
+                      {dependencyNotice && (
+                        <Text
+                          testID="pcc-import-dependency-notice"
+                          style={[modalStyles.noticeText, { color: theme.colors.foreground }]}
+                        >
+                          {dependencyNotice}
                         </Text>
-
-                        {skipLabel && (
-                          <Text
-                            testID={`pcc-import-item-skip-${item.itemId}`}
-                            style={[modalStyles.sourceMeta, { color: theme.colors.statusWarning }]}
+                      )}
+                      {dependencySummary.alerts.map((alert) => (
+                        <Text
+                          key={alert.groupItemId}
+                          testID={`pcc-import-dependency-alert-${alert.groupItemId}`}
+                          style={[modalStyles.sourceMeta, { color: theme.colors.statusWarning }]}
+                        >
+                          • {alert.message}
+                        </Text>
+                      ))}
+                      {dependencySummary.canAutoSyncCount > 0 && (
+                        <View style={modalStyles.actionRow}>
+                          <Pressable
+                            testID="pcc-import-sync-deps-btn"
+                            accessibilityRole="button"
+                            disabled={applying}
+                            onPress={handleSyncMissingDependencies}
+                            style={({ pressed }) => [
+                              modalStyles.softChipBtn,
+                              {
+                                borderColor: theme.colors.statusWarning,
+                                backgroundColor: derived.surfaceCard,
+                                opacity: applying ? 0.5 : pressed ? 0.8 : 1,
+                              },
+                            ]}
                           >
-                            跳过原因：{skipLabel}
-                          </Text>
-                        )}
+                            <Text style={[modalStyles.chipText, { color: theme.colors.statusWarning }]}>
+                              一键同步勾选依赖 ({dependencySummary.canAutoSyncCount})
+                            </Text>
+                          </Pressable>
+                        </View>
+                      )}
+                    </View>
+                  </View>
+                )}
 
-                        {compactMetadata && (
-                          <Text
-                            testID={`pcc-import-item-metadata-${item.itemId}`}
-                            style={[modalStyles.sourceMeta, { color: theme.colors.foregroundMuted }]}
-                          >
-                            模型元数据：{compactMetadata}
-                          </Text>
-                        )}
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </View>
+                {/* 候选条目列表主体（支持按来源分组折叠或平铺展示） */}
+                {previewing && sources.length === 0 ? (
+                  <View style={{ gap: PCC_SPACING.sm }}>
+                    <Text style={[modalStyles.subTitle, { color: theme.colors.foregroundMuted }]}>
+                      正在只读扫描本机各工具配置...
+                    </Text>
+                    <LoadingSkeleton theme={theme} cardCount={3} compact={compact} />
+                  </View>
+                ) : visibleItems.length === 0 ? (
+                  <EmptyState
+                    theme={theme}
+                    icon={hasActiveFilter ? "SearchX" : "Inbox"}
+                    title={hasActiveFilter ? "未匹配到符合条件的条目" : "未检出可导入配置"}
+                    description={
+                      hasActiveFilter
+                        ? "请调整关键词、来源工具或分类筛选后重试。"
+                        : "当前未在本机受支持工具中发现可导入的 Provider、MCP 或路由组条目。"
+                    }
+                    actionLabel={hasActiveFilter ? "重置筛选" : undefined}
+                    onAction={
+                      hasActiveFilter
+                        ? () => {
+                            setDisabledSourceIds(new Set());
+                            setActiveSourceId("all");
+                            setActiveKind("all");
+                            setSearchQuery("");
+                          }
+                        : undefined
+                    }
+                  />
+                ) : groupBySource ? (
+                  <View style={{ gap: PCC_SPACING.sm }}>
+                    {sourceGroups.map((group) => {
+                      const isCollapsed = collapsedSourceIds.has(group.sourceId);
+                      return (
+                        <View
+                          key={group.sourceId}
+                          testID={`pcc-import-group-${group.sourceId}`}
+                          style={[
+                            modalStyles.listCard,
+                            {
+                              borderColor: derived.borderSubtle,
+                              backgroundColor: derived.surfaceCard,
+                            },
+                          ]}
+                        >
+                          <QuickImportSourceGroupHeader
+                            theme={theme}
+                            group={group}
+                            collapsed={isCollapsed}
+                            onToggleCollapse={(sid) =>
+                              setCollapsedSourceIds((prev) => toggleCollapsedSourceGroup(prev, sid))
+                            }
+                          />
+                          {!isCollapsed &&
+                            group.items.map((item, idx) =>
+                              renderImportItemRow(item, idx === group.items.length - 1),
+                            )}
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : (
+                  <View
+                    style={[
+                      modalStyles.listCard,
+                      {
+                        borderColor: derived.borderSubtle,
+                        backgroundColor: derived.surfaceCard,
+                      },
+                    ]}
+                  >
+                    {visibleItems.map((item, idx) =>
+                      renderImportItemRow(item, idx === visibleItems.length - 1),
+                    )}
+                  </View>
+                )}
+
+                {/* 只读安全提示 */}
+                <View
+                  style={[
+                    modalStyles.noticeBox,
+                    { borderLeftColor: theme.colors.accent, backgroundColor: derived.tintAccent },
+                  ]}
+                >
+                  <Icon name="ShieldCheck" size={15} color={theme.colors.accent} />
+                  <Text style={[modalStyles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                    当前为只读预览，尚未修改任何文件。确认后仅写入控制中心，源工具配置文件保持零修改。
+                  </Text>
+                </View>
+              </>
             )}
-
-            {/* 只读安全提示 */}
-            <View
-              style={[
-                modalStyles.noticeBox,
-                { borderLeftColor: theme.colors.accent, backgroundColor: derived.tintAccent },
-              ]}
-            >
-              <Icon name="ShieldCheck" size={15} color={theme.colors.accent} />
-              <Text style={[modalStyles.noticeText, { color: theme.colors.foregroundMuted }]}>
-                当前为只读预览，尚未修改任何文件。确认后仅写入控制中心，源工具配置文件保持零修改。
-              </Text>
-            </View>
 
             {/* 批级错误 / 过期 / 漂移 / UNKNOWN_ITEM_ID / APPLY_WRITE_FAILED 提示与重扫操作 */}
             {errorMessage && (
@@ -1161,6 +1384,7 @@ export function QuickImportModal({
                     testID="pcc-import-stale-rescan-btn"
                     accessibilityRole="button"
                     onPress={() => {
+                      setWizardStep(2);
                       void runPreview();
                     }}
                     style={({ pressed }) => [
@@ -1202,7 +1426,7 @@ export function QuickImportModal({
               </View>
             )}
 
-            {/* 提交结果按来源汇总及单条目新错误码展示 */}
+            {/* Step 3：提交结果按来源汇总及单条目新错误码报告区 */}
             {applySummary && (
               <View
                 testID="pcc-import-result-banner"
@@ -1270,6 +1494,28 @@ export function QuickImportModal({
                             </Text>
                           );
                         })}
+                    </View>
+                  )}
+
+                  {wizardStep === 3 && (
+                    <View style={modalStyles.actionRow}>
+                      <Pressable
+                        testID="pcc-import-back-step2-btn"
+                        accessibilityRole="button"
+                        onPress={() => setWizardStep(2)}
+                        style={({ pressed }) => [
+                          modalStyles.softChipBtn,
+                          {
+                            borderColor: derived.borderStrong,
+                            backgroundColor: derived.surfaceCard,
+                            opacity: pressed ? 0.8 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={[modalStyles.chipText, { color: theme.colors.foreground }]}>
+                          返回 ② 继续筛选或重试
+                        </Text>
+                      </Pressable>
                     </View>
                   )}
                 </View>

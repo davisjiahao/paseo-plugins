@@ -366,6 +366,9 @@ export async function runProviderQuickSetupE2ESuite({
     }
     results.staleGuardKeyChange = true;
     await page.getByTestId("pcc-account-form-cancel-btn").click();
+    // P2a+P3：脏态草稿取消必须先弹出未保存草稿保护横幅，再确认放弃关闭
+    await page.getByTestId("pcc-account-dirty-guard").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-account-dirty-guard-discard").click();
     await page.getByTestId("pcc-account-modal").waitFor({ state: "hidden", timeout: 8_000 });
 
     // 5. 窄屏 390x844 与宽屏 1440x900 视口零横向溢出与实拍

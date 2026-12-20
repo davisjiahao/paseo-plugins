@@ -591,6 +591,148 @@ test("CR-R1/3 · focusQuickImportTriggerOnWeb 弹窗重挂载时跳过还焦且 
   assert.doesNotThrow(() => noopCancel());
 });
 
+test("QA-R2/1 · scheduleFocusQuickImportTriggerOnWeb 窄屏底抽屉延迟卸载、inert 首帧重试与中途取消最新 rAF", async (t) => {
+  const platformKey = "__PCC_QAR2_TRIGGER_PLATFORM_OS__";
+  const g = globalThis as Record<string, unknown>;
+  g[platformKey] = "web";
+
+  const stubCode = `export const Platform = { get OS() { return globalThis.${platformKey}; } };`;
+  const stubUrl = `data:text/javascript;base64,${Buffer.from(stubCode, "utf8").toString("base64")}`;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "react-native" && context.parentURL?.includes("/client/web.ts")) {
+        return { url: stubUrl, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const prevDocument = g.document;
+  const prevRaf = g.requestAnimationFrame;
+  const prevCaf = g.cancelAnimationFrame;
+
+  t.after(() => {
+    hooks.deregister();
+    delete g[platformKey];
+    if (prevDocument === undefined) delete g.document;
+    else g.document = prevDocument;
+    if (prevRaf === undefined) delete g.requestAnimationFrame;
+    else g.requestAnimationFrame = prevRaf;
+    if (prevCaf === undefined) delete g.cancelAnimationFrame;
+    else g.cancelAnimationFrame = prevCaf;
+  });
+
+  const { focusQuickImportTriggerOnWeb, scheduleFocusQuickImportTriggerOnWeb } = await import(
+    `../../client/web?qar2=${Date.now()}`
+  );
+
+  const bodyNode = { id: "body" };
+  let modalMounted = true;
+  let triggerInert = false;
+  let triggerFocusCount = 0;
+
+  const triggerNode = {
+    id: "pcc-quick-import-btn",
+    focus(options?: { preventScroll?: boolean }) {
+      assert.deepEqual(options, { preventScroll: true });
+      triggerFocusCount += 1;
+      if (!triggerInert) {
+        fakeDoc.activeElement = triggerNode;
+      }
+    },
+  };
+
+  const fakeDoc: {
+    activeElement: unknown;
+    querySelector: (selector: string) => unknown;
+  } = {
+    activeElement: bodyNode,
+    querySelector(selector: string) {
+      if (selector === '[data-testid="pcc-quick-import-modal"]') {
+        return modalMounted ? { id: "modal" } : null;
+      }
+      if (selector === '[data-testid="pcc-quick-import-btn"]') {
+        return triggerNode;
+      }
+      return null;
+    },
+  };
+  g.document = fakeDoc;
+
+  const rafQueue = new Map<number, () => void>();
+  const cancelledIds: number[] = [];
+  let nextId = 100;
+  g.requestAnimationFrame = (cb: () => void) => {
+    const id = nextId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  g.cancelAnimationFrame = (id: number) => {
+    cancelledIds.push(id);
+    rafQueue.delete(id);
+  };
+
+  const flushNextFrame = () => {
+    assert.equal(rafQueue.size, 1, "每次重试仅应挂起唯一一个 rAF 句柄");
+    const [id, cb] = [...rafQueue.entries()][0]!;
+    rafQueue.delete(id);
+    cb();
+    return id;
+  };
+
+  // 1) 窄屏底抽屉延迟 25 帧卸载：期间不调用 focus，卸载当帧立即还焦成功并停止调度
+  assert.equal(focusQuickImportTriggerOnWeb({ compact: true, platform: "web" }), false);
+  const cancelDelayedUnmount = scheduleFocusQuickImportTriggerOnWeb({ compact: true, platform: "web" });
+  for (let frame = 0; frame < 25; frame += 1) {
+    flushNextFrame();
+    assert.equal(triggerFocusCount, 0, `第 ${frame + 1} 帧弹窗仍在 DOM 中，不应提前调用 focus`);
+    assert.equal(rafQueue.size, 1, `第 ${frame + 1} 帧未卸载时应继续排队下一帧`);
+  }
+  modalMounted = false;
+  flushNextFrame();
+  assert.equal(triggerFocusCount, 1);
+  assert.equal(fakeDoc.activeElement, triggerNode);
+  assert.equal(rafQueue.size, 0);
+  cancelDelayedUnmount();
+
+  // 2) 卸载首帧仍短暂处于 inert（focus() 被吞导致 activeElement 未命中 trigger），下一帧解除后命中并停跑
+  triggerFocusCount = 0;
+  triggerInert = true;
+  fakeDoc.activeElement = bodyNode;
+  const cancelInertRetry = scheduleFocusQuickImportTriggerOnWeb({ compact: true, platform: "web" });
+  flushNextFrame();
+  assert.equal(triggerFocusCount, 1);
+  assert.equal(fakeDoc.activeElement, bodyNode);
+  assert.equal(rafQueue.size, 1);
+  triggerInert = false;
+  flushNextFrame();
+  assert.equal(triggerFocusCount, 2);
+  assert.equal(fakeDoc.activeElement, triggerNode);
+  assert.equal(rafQueue.size, 0);
+  cancelInertRetry();
+
+  // 3) 等待卸载中途弹窗重新打开并调用取消句柄：准确取消最新 rAF ID 且后续零抢焦
+  triggerFocusCount = 0;
+  modalMounted = true;
+  fakeDoc.activeElement = bodyNode;
+  cancelledIds.length = 0;
+  const cancelMidFlight = scheduleFocusQuickImportTriggerOnWeb({ compact: true, platform: "web" });
+  flushNextFrame();
+  flushNextFrame();
+  flushNextFrame();
+  assert.equal(rafQueue.size, 1);
+  const [latestRafId, latestCb] = [...rafQueue.entries()][0]!;
+  cancelMidFlight();
+  cancelMidFlight(); // 重试帧上重复取消仍严格幂等
+  assert.deepEqual(cancelledIds, [latestRafId]);
+  assert.equal(rafQueue.size, 0);
+  modalMounted = false; // 即便随后弹窗卸载且宿主仍误触发已取消回调，也不得抢焦或续约
+  latestCb();
+  assert.equal(triggerFocusCount, 0);
+  assert.equal(fakeDoc.activeElement, bodyNode);
+  assert.equal(rafQueue.size, 0);
+});
+
 test("T01/5 · ControlCenterScreen 吸顶壳层保留既有 testID、初始加载态与 layout 透传契约", () => {
   const screenSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../../client/shell/ControlCenterScreen.tsx"),

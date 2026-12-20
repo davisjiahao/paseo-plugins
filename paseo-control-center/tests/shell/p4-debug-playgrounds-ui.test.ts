@@ -420,11 +420,15 @@ test("P4-B/4 · 源码静态守卫（ProvidersTab & McpTab 接入弹窗、严守
   const groupCardSrc = fs.readFileSync(path.join(CLIENT_ROOT, "tabs/providers/RoutingGroupCard.tsx"), "utf8");
   assert.ok(groupCardSrc.includes("pcc-group-playground-"), "RoutingGroupCard 必须提供协议调试操作入口");
 
-  // 3. McpTab 接入 McpToolTesterModal 与停用服务禁用态
+  // 3. McpTab 与拆分后的 McpUpstreamCard 接入 McpToolTesterModal 与停用服务禁用态
   const mcpTabSrc = fs.readFileSync(path.join(CLIENT_ROOT, "tabs/mcp/McpTab.tsx"), "utf8");
+  const mcpCardSrc = fs.readFileSync(path.join(CLIENT_ROOT, "tabs/mcp/McpUpstreamCard.tsx"), "utf8");
+  const mcpCombinedSrc = `${mcpTabSrc}\n${mcpCardSrc}`;
   assert.ok(mcpTabSrc.includes("McpToolTesterModal"), "McpTab 必须挂载 McpToolTesterModal");
-  assert.ok(mcpTabSrc.includes("pcc-mcp-test-btn-"), "McpTab 服务行必须提供试调入口");
-  assert.ok(mcpTabSrc.includes("canTestMcpServer"), "McpTab 必须通过 canTestMcpServer 限制停用/缺凭据服务试调");
+  assert.ok(mcpTabSrc.includes("onTestTools="), "McpTab 必须向 McpUpstreamCard 透传 onTestTools 回调");
+  assert.ok(mcpCardSrc.includes("pcc-mcp-test-btn-"), "McpUpstreamCard 服务行必须提供试调入口");
+  assert.ok(mcpCardSrc.includes("canTestMcpServer"), "McpUpstreamCard 必须通过 canTestMcpServer 限制停用/缺凭据服务试调");
+  assert.ok(mcpCombinedSrc.includes("setTestingServer"), "McpTab 与子组件必须接线 setTestingServer 打开与删除清理");
 
   // 4. 两个新弹窗与纯函数文件：零静态 hex、Modal.Content scrollable={false}、运行期防误关、零裸 RN TextInput
   const p4Files = [

@@ -4,6 +4,7 @@ import type {
   ImportPreviewItem,
   ImportPreviewSkipCode,
   ImportPreviewStatus,
+  ImportSourceId,
   ImportSourcePreview,
 } from "../../shared/rpc"; // 引入快速导入共享 RPC 枚举与条目契约
 import { formatModelCapabilities, formatTokenLimit } from "../tabs/providers/providerPresetHelpers"; // 复用限值与能力中文格式化
@@ -19,6 +20,30 @@ export const IMPORT_KIND_FILTER_OPTIONS: ReadonlyArray<readonly [ImportItemKind 
   ["provider", "Provider"],
   ["routing_group", "路由组"],
 ];
+
+export type QuickImportWizardStep = 1 | 2 | 3; // P3：快速导入三步向导状态枚举
+
+export interface QuickImportWizardStepMeta { // 三步向导步骤文案定义
+  readonly step: QuickImportWizardStep;
+  readonly shortLabel: string;
+  readonly title: string;
+}
+
+export const QUICK_IMPORT_WIZARD_STEPS: readonly QuickImportWizardStepMeta[] = [
+  { step: 1, shortLabel: "① 选择扫描来源", title: "查看并切换本机扫描来源" },
+  { step: 2, shortLabel: "② 搜索/按来源折叠筛选 & 依赖联动", title: "按来源分组筛选与勾选条目" },
+  { step: 3, shortLabel: "③ 导入结果报告", title: "查看写入结果与告警明细" },
+];
+
+export interface QuickImportSourceGroup { // 按来源分组折叠后的单组数据结构
+  readonly sourceId: ImportSourceId;
+  readonly displayName: string;
+  readonly fileDisplayHint: string;
+  readonly status: ImportSourcePreview["status"];
+  readonly items: readonly ImportPreviewItem[];
+  readonly selectableCount: number;
+  readonly selectedCount: number;
+}
 
 export interface RoutingGroupDependencyAlert { // 单个已选中路由组的依赖完整性告警描述
   readonly groupItemId: string; // 路由组 itemId
@@ -577,4 +602,123 @@ export function formatQuickImportModelMetadata(
   const shown = entries.slice(0, limit).map(formatSingleImportModelMetadata);
   const rest = entries.length - shown.length;
   return rest > 0 ? `${shown.join("；")} 等 ${entries.length} 个模型` : shown.join("；");
+}
+
+/**
+ * 将当前可见条目按来源工具分组（保持扫描来源顺序，自动统计可选数与已选数，供 Step 2 折叠视图展示）。
+ */
+export function groupQuickImportItemsBySource(
+  visibleItems: readonly ImportPreviewItem[],
+  sources: readonly ImportSourcePreview[],
+  selectedIds: ReadonlySet<string>,
+): QuickImportSourceGroup[] {
+  const bucketMap = new Map<ImportSourceId, ImportPreviewItem[]>();
+  for (const item of visibleItems) {
+    const bucket = bucketMap.get(item.sourceId);
+    if (bucket) {
+      bucket.push(item);
+    } else {
+      bucketMap.set(item.sourceId, [item]);
+    }
+  }
+
+  const groups: QuickImportSourceGroup[] = [];
+  const handledSourceIds = new Set<ImportSourceId>();
+  for (const src of sources) {
+    const items = bucketMap.get(src.sourceId);
+    if (!items || items.length === 0) continue;
+    handledSourceIds.add(src.sourceId);
+    let selectableCount = 0;
+    let selectedCount = 0;
+    for (const item of items) {
+      if (item.selectable) selectableCount += 1;
+      if (selectedIds.has(item.itemId)) selectedCount += 1;
+    }
+    groups.push({
+      sourceId: src.sourceId,
+      displayName: src.displayName,
+      fileDisplayHint: src.fileDisplayHint,
+      status: src.status,
+      items,
+      selectableCount,
+      selectedCount,
+    });
+  }
+
+  for (const [sourceId, items] of bucketMap.entries()) {
+    if (handledSourceIds.has(sourceId) || items.length === 0) continue;
+    let selectableCount = 0;
+    let selectedCount = 0;
+    for (const item of items) {
+      if (item.selectable) selectableCount += 1;
+      if (selectedIds.has(item.itemId)) selectedCount += 1;
+    }
+    groups.push({
+      sourceId,
+      displayName: sourceId,
+      fileDisplayHint: "",
+      status: "ready",
+      items,
+      selectableCount,
+      selectedCount,
+    });
+  }
+
+  return groups;
+}
+
+/**
+ * 切换单个来源分组的折叠/展开态（不可变返回新集合）。
+ */
+export function toggleCollapsedSourceGroup(
+  collapsedIds: ReadonlySet<ImportSourceId>,
+  sourceId: ImportSourceId,
+): Set<ImportSourceId> {
+  const next = new Set(collapsedIds);
+  if (next.has(sourceId)) {
+    next.delete(sourceId);
+  } else {
+    next.add(sourceId);
+  }
+  return next;
+}
+
+/**
+ * 判断当前可见来源分组是否已全部折叠。
+ */
+export function areAllSourceGroupsCollapsed(
+  groups: readonly QuickImportSourceGroup[],
+  collapsedIds: ReadonlySet<ImportSourceId>,
+): boolean {
+  if (groups.length === 0) return false;
+  return groups.every((group) => collapsedIds.has(group.sourceId));
+}
+
+/**
+ * 一键全展 / 一键全收当前所有可见来源分组。
+ */
+export function toggleAllSourceGroupsCollapsed(
+  groups: readonly QuickImportSourceGroup[],
+  collapsedIds: ReadonlySet<ImportSourceId>,
+): Set<ImportSourceId> {
+  if (areAllSourceGroupsCollapsed(groups, collapsedIds)) {
+    return new Set<ImportSourceId>();
+  }
+  return new Set<ImportSourceId>(groups.map((group) => group.sourceId));
+}
+
+/**
+ * 切换 Step 1 中某个扫描来源的启用/排除状态（仅影响本轮筛选视图，不修改本地源文件）。
+ */
+export function toggleDisabledImportSource(
+  disabledIds: ReadonlySet<ImportSourceId>,
+  sourceId: ImportSourceId,
+): Set<ImportSourceId> {
+  const next = new Set(disabledIds);
+  if (next.has(sourceId)) {
+    next.delete(sourceId);
+  } else {
+    next.add(sourceId);
+  }
+  return next;
 }

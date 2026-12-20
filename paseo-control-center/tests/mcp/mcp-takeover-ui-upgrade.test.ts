@@ -315,8 +315,11 @@ describe("T03a · 静态契约守卫（零硬编码 hex、弹窗去双滚、layo
       "takeover/TakeoverTab.tsx",
       "takeover/takeover-helpers.ts",
       "mcp/McpTab.tsx",
+      "mcp/McpUpstreamCard.tsx",
+      "mcp/McpEndpointPolicySection.tsx",
       "mcp/McpServerModal.tsx",
       "mcp/MagpieImportModal.tsx",
+      "mcp/mcp-server-form-helpers.ts",
       "mcp/mcp-tab-helpers.ts",
       "mcp/mcp-tab-state.ts",
     ];
@@ -350,10 +353,13 @@ describe("T03a · 静态契约守卫（零硬编码 hex、弹窗去双滚、layo
       assert.equal(takeoverSrc.includes(token), true, `TakeoverTab 缺少关键契约片段: ${token}`);
     }
 
-    const mcpSrc = await fs.readFile(path.join(clientTabsDir, "mcp/McpTab.tsx"), "utf8");
-    assert.equal(mcpSrc.includes("isCompactViewport(layout"), true, "McpTab 必须向 isCompactViewport 透传 layout");
-    assert.equal(mcpSrc.includes("isCompactViewport(undefined"), false, "McpTab 不得继续传 undefined");
-    assert.equal(/import\s*\{[^}]*\bTextInput\b[^}]*\}\s*from\s*["']react-native["']/.test(mcpSrc), false, "McpTab 必须迁移至宿主 @getpaseo/plugin/client/ui 的 TextInput");
+    const mcpTabSrc = await fs.readFile(path.join(clientTabsDir, "mcp/McpTab.tsx"), "utf8");
+    const mcpCardSrc = await fs.readFile(path.join(clientTabsDir, "mcp/McpUpstreamCard.tsx"), "utf8");
+    const mcpPolicySrc = await fs.readFile(path.join(clientTabsDir, "mcp/McpEndpointPolicySection.tsx"), "utf8");
+    const mcpCombinedSrc = `${mcpTabSrc}\n${mcpCardSrc}\n${mcpPolicySrc}`;
+    assert.equal(mcpTabSrc.includes("isCompactViewport(layout"), true, "McpTab 必须向 isCompactViewport 透传 layout");
+    assert.equal(mcpTabSrc.includes("isCompactViewport(undefined"), false, "McpTab 不得继续传 undefined");
+    assert.equal(/import\s*\{[^}]*\bTextInput\b[^}]*\}\s*from\s*["']react-native["']/.test(mcpCombinedSrc), false, "McpTab 及子组件必须迁移至宿主 @getpaseo/plugin/client/ui 的 TextInput");
     for (const token of [
       'testID="pcc-tab-panel-mcp"',
       "testID={`pcc-mcp-endpoint-${ep.agentId}`}",
@@ -367,6 +373,7 @@ describe("T03a · 静态契约守卫（零硬编码 hex、弹窗去双滚、layo
       "testID={`pcc-mcp-server-row-${server.serverId}`}",
       "testID={`pcc-mcp-status-${server.serverId}`}",
       "testID={`pcc-mcp-toggle-btn-${server.serverId}`}",
+      "testID={`pcc-mcp-edit-btn-${server.serverId}`}",
       "testID={`pcc-mcp-restart-btn-${server.serverId}`}",
       "testID={`pcc-mcp-delete-btn-${server.serverId}`}",
       'testIDPrefix="pcc-confirm-delete-mcp"',
@@ -375,7 +382,7 @@ describe("T03a · 静态契约守卫（零硬编码 hex、弹窗去双滚、layo
       "CopyableBadge",
       "McpServerModal",
     ]) {
-      assert.equal(mcpSrc.includes(token), true, `McpTab 缺少关键契约片段: ${token}`);
+      assert.equal(mcpCombinedSrc.includes(token), true, `McpTab 及其子组件缺少关键契约片段: ${token}`);
     }
   });
 });

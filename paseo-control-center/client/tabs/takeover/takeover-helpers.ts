@@ -1,7 +1,52 @@
-import type { DimensionStatus, TakeoverDimension, TargetInspection } from "../../../shared/types"; // 引入受管 CLI 目标与维度领域类型
+import type { CliBinaryStatus } from "../../../shared/rpc"; // 引入本机 CLI 二进制只读探测契约类型
+import type {
+  DimensionStatus,
+  ManagedTargetId,
+  SnapshotSummary,
+  TakeoverDimension,
+  TargetInspection,
+} from "../../../shared/types"; // 引入受管 CLI 目标、快照与维度领域类型
 import type { SemanticTone } from "../../shell/tokens"; // 引入全局语义色调枚举
 
-// 改动原因：T03a 抽离工具接管 Tab 的纯函数进度统计、状态筛选与维度微胶囊格式化逻辑，供 TakeoverTab 与 Node 单测共享；影响范围：client/tabs/takeover/
+// 改动原因：T03a+P3 抽离工具接管 Tab 的纯函数进度统计、状态筛选、本机二进制探测分类、历史快照选择与三步向导元数据，供 TakeoverTab / TakeoverModal 与 Node 单测共享；影响范围：client/tabs/takeover/
+
+export interface TakeoverWizardStepMeta { // 接管三步向导步骤定义
+  readonly step: 1 | 2 | 3;
+  readonly shortLabel: string;
+  readonly title: string;
+}
+
+export const TAKEOVER_WIZARD_STEPS: readonly TakeoverWizardStepMeta[] = [
+  { step: 1, shortLabel: "① 维度与本机探测", title: "确认本机 CLI 与接管维度" },
+  { step: 2, shortLabel: "② 审阅红绿 Diff 与备份点", title: "核对脱敏差异与写前快照" },
+  { step: 3, shortLabel: "③ 写入完成与生效指引", title: "确认写入与重启验证" },
+];
+
+export const TAKEOVER_DIMENSION_IMPACT: Readonly<Record<TakeoverDimension, string>> = {
+  providers: "将模型请求地址重定向至本地 PCC 网关，并在写入前自动备份原配置文件",
+  mcp: "将 MCP 端点切换为本地 PCC 托管端点（支持按 Agent 隔离授权与字节预算）",
+};
+
+export type TakeoverBinaryClassificationKind =
+  | "not_installed"
+  | "installed_no_config"
+  | "installed"
+  | "unknown";
+
+export interface TakeoverBinaryView { // 本机二进制探测结合配置状态后的清晰展示模型
+  readonly kind: TakeoverBinaryClassificationKind;
+  readonly badgeLabel: string;
+  readonly tone: SemanticTone;
+  readonly detail: string;
+  readonly installHint?: string;
+}
+
+export interface TakeoverSuccessNotice { // 接管提交成功后的第 3 步生效验证指引模型
+  readonly targetId: ManagedTargetId;
+  readonly displayName: string;
+  readonly snapshotId: string;
+  readonly dimensions: readonly TakeoverDimension[];
+}
 
 export type TakeoverFilterKey = "all" | "takenOver" | "pending"; // 接管状态筛选胶囊枚举
 
@@ -141,9 +186,56 @@ export function formatTakeoverDisplayPath(target: TargetInspection): string {
 }
 
 /**
- * 为单张 CLI 卡片生成单行清晰状态说明，避免噪音堆砌。
+ * 结合 pcc.cli.detect_binaries 探测结果与目标配置状态，清晰区分：
+ * - Missing + 未安装 CLI 二进制（附 installHint）
+ * - Missing + 已安装 CLI 二进制但尚无配置（附 version，说明接管时按需初始化）
+ * - 已有配置 + 已安装 / 未检测到二进制
  */
-export function formatTakeoverStatusNote(target: TargetInspection): { text: string; tone: SemanticTone } {
+export function classifyTakeoverBinaryState(
+  target: Pick<TargetInspection, "status" | "displayName">,
+  binary?: CliBinaryStatus | null,
+): TakeoverBinaryView {
+  if (!binary) {
+    return {
+      kind: "unknown",
+      badgeLabel: "探测中",
+      tone: "muted",
+      detail: "正在只读探测本机 CLI 二进制与版本信息",
+    };
+  }
+  if (!binary.installed) {
+    return {
+      kind: "not_installed",
+      badgeLabel: `未安装 ${binary.binaryName}`,
+      tone: "warning",
+      detail: `未检测到本机 CLI 二进制（${binary.binaryName}）`,
+      installHint: binary.installHint,
+    };
+  }
+  const versionText = binary.version?.trim() ? ` ${binary.version.trim()}` : "";
+  if (target.status === "Missing") {
+    return {
+      kind: "installed_no_config",
+      badgeLabel: `已安装${versionText} · 尚无配置`,
+      tone: "accent",
+      detail: `已安装 ${binary.binaryName}${versionText}，但尚无本机配置，接管时将按需初始化`,
+    };
+  }
+  return {
+    kind: "installed",
+    badgeLabel: `已安装${versionText}`,
+    tone: "success",
+    detail: `本机已安装 ${binary.binaryName}${versionText}${binary.resolvedPath ? `（${binary.resolvedPath}）` : ""}`,
+  };
+}
+
+/**
+ * 为单张 CLI 卡片生成单行清晰状态说明，避免噪音堆砌；当提供本机二进制探测结果时，清晰区分 Missing 的两种子态。
+ */
+export function formatTakeoverStatusNote(
+  target: TargetInspection,
+  binary?: CliBinaryStatus | null,
+): { text: string; tone: SemanticTone } {
   if (target.parseErrors.length > 0) {
     return { text: `检测到 ${target.parseErrors.length} 处配置解析错误，请先修复语法`, tone: "danger" };
   }
@@ -155,9 +247,67 @@ export function formatTakeoverStatusNote(target: TargetInspection): { text: stri
       return { text: "配置一致 · 0 漂移", tone: "muted" };
     case "Drifted":
       return { text: `配置偏离当前网关端口 ${target.activePort}`, tone: "danger" };
-    case "Missing":
+    case "Missing": {
+      if (binary && !binary.installed) {
+        return { text: `未安装 CLI 二进制 · ${binary.installHint}`, tone: "warning" };
+      }
+      if (binary && binary.installed) {
+        const ver = binary.version?.trim() ? `（${binary.version.trim()}）` : "";
+        return { text: `已安装${ver}但尚无配置，接管时按需初始化`, tone: "accent" };
+      }
       return { text: "未检测到本机配置，接管时将按需初始化", tone: "muted" };
+    }
     default:
       return { text: "当前为原生配置，尚未纳入控制中心", tone: "muted" };
   }
+}
+
+/**
+ * 格式化快照类型的中文语义标签。
+ */
+export function formatSnapshotKindLabel(kind: SnapshotSummary["kind"]): string {
+  switch (kind) {
+    case "takeover":
+      return "接管前像";
+    case "restore_pre_image":
+      return "还原前像";
+    case "hook_edit":
+      return "Hook 编辑前像";
+  }
+}
+
+/**
+ * 筛选指定目标可用于历史还原确认的快照清单（按时间倒序保留 takeover 与 restore_pre_image 等同目标快照）。
+ */
+export function listRestorableSnapshotsForTarget(
+  snapshots: readonly SnapshotSummary[],
+  targetId: ManagedTargetId,
+): SnapshotSummary[] {
+  return snapshots
+    .filter((snap) => snap.targetId === targetId && (snap.kind === "takeover" || snap.kind === "restore_pre_image"))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+/**
+ * 为指定目标选取默认还原快照：优先选中最新 kind === "takeover" 快照，缺省回退同目标最新可用快照。
+ */
+export function pickDefaultRestoreSnapshot(
+  snapshots: readonly SnapshotSummary[],
+  targetId: ManagedTargetId,
+): SnapshotSummary | null {
+  const candidates = listRestorableSnapshotsForTarget(snapshots, targetId);
+  if (candidates.length === 0) return null;
+  const latestTakeover = candidates.find((snap) => snap.kind === "takeover");
+  return latestTakeover ?? candidates[0] ?? null;
+}
+
+/**
+ * 当某个目标还原成功后，若顶部仍展示同一目标的「③ 接管完成与生效验证指引」横幅则自动清除，避免残存过期的已接管引导。
+ */
+export function clearTakeoverSuccessNoticeForTarget(
+  notice: TakeoverSuccessNotice | null,
+  targetId: ManagedTargetId | string | null | undefined,
+): TakeoverSuccessNotice | null {
+  if (!notice || !targetId) return notice;
+  return notice.targetId === targetId ? null : notice;
 }

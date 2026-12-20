@@ -2292,6 +2292,9 @@ async function main() {
       throw new Error(`慢回包刷新竞态破坏了未保存弹窗草稿: expected=${draftLabel}, actual=${draftAfterRace}`);
     }
     await page.getByTestId("pcc-account-form-cancel-btn").click();
+    // P2a+P3：脏态草稿取消必须触发未保存草稿保护横幅，再确认放弃后关闭弹窗
+    await page.getByTestId("pcc-account-dirty-guard").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-account-dirty-guard-discard").click();
     await page.getByTestId("pcc-account-modal").waitFor({ state: "hidden", timeout: 8_000 });
 
     // 编辑现有账号 QI CC Switch Relay 标签并保存
@@ -2632,8 +2635,12 @@ async function main() {
     }
     await saveShot(page, "05-takeover-committed.png", report.screenshots);
 
-    // 3c. 一键还原并断言字节级 SHA-256 100% 还原至漂移后快照前像
+    // 3c. 安全还原二次确认（含历史快照选择器）并断言字节级 SHA-256 100% 还原至漂移后快照前像
     await vis("pcc-restore-btn-codex").click();
+    await page.getByTestId("pcc-confirm-restore-modal").waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("pcc-restore-snapshot-picker").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("pcc-confirm-restore-ok").click();
+    await page.getByTestId("pcc-confirm-restore-modal").waitFor({ state: "hidden", timeout: 15_000 });
     await vis("pcc-restore-result").waitFor({ state: "visible", timeout: 15_000 });
     const shaAfterRestore = sha256Hex(fs.readFileSync(seeded.codexConfigPath));
     if (shaAfterRestore !== shaAfterDrift) {
