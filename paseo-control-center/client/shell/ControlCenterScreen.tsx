@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态、引用与副作用钩子
-import { Pressable, Text, useWindowDimensions, View } from "react-native"; // 引入 React Native 核心组件与窗口尺寸响应式钩子
+import { Platform, Pressable, Text, useWindowDimensions, View } from "react-native"; // 引入 React Native 核心组件与窗口尺寸响应式钩子
 import { useRpc, useSubscription, type PluginScreenProps } from "@getpaseo/plugin/client"; // 引入 Paseo 客户端 RPC、订阅与 Screen 属性类型
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui"; // 引入宿主 UI 控件
+import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui"; // 引入宿主 UI 控件与剪贴板能力
 import { DEFAULT_GATEWAY_PORT, LOCALHOST_BIND_HOST } from "../../shared/constants"; // 引入默认端口与回环地址常量
 import {
   cliPreviewTakeoverRpc,
@@ -29,6 +29,7 @@ import { tabDefinition as providersTab } from "../tabs/providers"; // 引入第 
 import { tabDefinition as skillsTab } from "../tabs/skills"; // 引入第 4 Tab Skills
 import { TakeoverTab, tabDefinition as takeoverTab } from "../tabs/takeover"; // 引入第 2 Tab 工具接管专页
 import { DiagnosticsDrawerModal } from "./DiagnosticsDrawerModal"; // 引入顶栏安全与诊断抽屉弹窗
+import { IconActionButton, StatusPill } from "./primitives"; // 引入 T01 公共无重描边 UI 原语
 import { QuickImportModal } from "./QuickImportModal"; // 引入跨工具快速导入弹窗
 import { createShellRefreshController, type TabRefreshHandler } from "./shell-refresh-controller"; // 引入统一刷新与竞态控制器
 import { shellStyles } from "./styles"; // 引入基于 tokens.ts 的共享壳层样式
@@ -38,7 +39,9 @@ import {
   takeoverModalReducer,
 } from "./takeover-preview-state"; // 引入接管预览纯状态机与防并发守卫
 import { TakeoverModal } from "./TakeoverModal"; // 引入升级版接管预览与确认弹窗
+import { derivePccTheme, withAlpha } from "./theme-derive"; // 引入亮/暗动态派生色引擎
 import { getWebDomGlobals, isCompactViewport, normalizeTabId, resolveControlCenterTab } from "./tokens"; // 引入视口断点、深链归一化与 Web 查询参数兜底解析工具
+import { usePccWebStyles } from "./web-styles"; // 引入受严格三门禁保护的 Web CSS 渐进增强钩子
 
 // 改动原因：按方案 A 重构 ControlCenterScreen 为精简顶栏 + 5-Tab 导航 + 统一刷新分发 + 诊断抽屉 + 独立 TakeoverTab；业务背景：消除各 Tab 底部常驻 6 卡矩阵与折叠诊断栏负担并防止刷新/预览慢回包竞态（03 §6.2 / T03）；影响范围：client/shell/
 
@@ -78,10 +81,13 @@ interface ShellSnapshotPayload { // 壳层统一只读拉取汇总载荷
   readonly snapshots: SnapshotSummary[];
 }
 
-export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps) { // Paseo 主控全屏组件（方案 A 5-Tab 壳层）
+export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps) { // Paseo 主控全屏组件（吸顶壳层 + 一体化 5-Tab 下划线导航）
   const { width: windowWidth } = useWindowDimensions(); // 监听宿主视口宽度
   const isCompact = isCompactViewport(layout, windowWidth); // 使用 tokens.ts 统一响应式判断
   const toast = useToast(); // 宿主提示吐司
+  const derived = useMemo(() => derivePccTheme(theme), [theme]); // 动态推导亮/暗半透明色板与弱边线
+
+  usePccWebStyles(theme, layout); // 仅在 Web 宿主安全注入过渡、hover 与 focus-visible 增强样式
 
   const fetchRuntimeStatus = useRpc(runtimeStatusRpc); // 拉取运行态 RPC
   const restartRuntime = useRpc(runtimeRestartRpc); // 重试启动数据面 RPC
@@ -114,6 +120,10 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   }, [params?.tab, layout?.platform]);
 
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusView>(INITIAL_RUNTIME_STATUS); // 最新运行态快照
+  const [shellInitializing, setShellInitializing] = useState(true); // 首屏连接态，避免 RPC 返回前闪红「网关未就绪」
+  const [gatewayCopied, setGatewayCopied] = useState(false); // 网关地址复制成功瞬态提示
+  const mountedRef = useRef(true); // 卸载守卫，避免剪贴板异步回调在卸载后启动瞬态定时器或更新状态
+  const gatewayCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [targets, setTargets] = useState<TargetInspection[]>([]); // 6 目标探测列表
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]); // 历史快照列表
   const [refreshing, setRefreshing] = useState(false); // 顶栏统一刷新加载态
@@ -121,6 +131,17 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   const [quickImportOpen, setQuickImportOpen] = useState(false); // 快速导入弹窗开关
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false); // 诊断抽屉弹窗开关
   const [diagBusyAction, setDiagBusyAction] = useState<"restart" | "rotate" | string | null>(null); // 诊断抽屉动作锁
+
+  useEffect(() => { // 卸载时标记已卸载并清理网关复制瞬态定时器
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (gatewayCopyTimerRef.current !== null) {
+        clearTimeout(gatewayCopyTimerRef.current);
+        gatewayCopyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // 使用纯状态机管理接管预览弹窗，确保单调 previewOpId 与 PREVIEW_STALE 重预览锁定闭环
   const [modalState, setModalState] = useState(() => createInitialTakeoverModalState());
@@ -156,8 +177,10 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
           setRuntimeStatus(payload.runtimeStatus);
           setTargets(payload.targets);
           setSnapshots(payload.snapshots);
+          setShellInitializing(false);
         },
         onShellError: (err) => {
+          setShellInitializing(false);
           rpcRefs.current.toast.error(err instanceof Error ? err.message : "刷新 Control Center 状态失败");
         },
         onRefreshingChange: setRefreshing,
@@ -397,236 +420,313 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     ? `${runtimeStatus.bindHost}:${runtimeStatus.activePort}`
     : `${runtimeStatus.bindHost}:${runtimeStatus.configuredPort}`;
 
-  return (
-    <ScrollView
-      testID="pcc-control-center-screen"
-      style={[shellStyles.root, { backgroundColor: theme.colors.surface0 }]}
-      contentContainerStyle={shellStyles.scrollContent}
-    >
-      {/* 1. 方案 A 精简顶栏：标题 + 网关运行态绿点胶囊 + 安全与诊断抽屉 + 单一统一刷新 + 导入配置 */}
-      <View
-        style={[
-          shellStyles.headerCard,
-          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-        ]}
-      >
-        <View style={shellStyles.headerRow}>
-          <View style={shellStyles.titleGroup}>
-            <Icon name="SlidersHorizontal" size={20} color={theme.colors.accent} />
-            <Text style={[shellStyles.titleText, { color: theme.colors.foreground }]}>
-              Paseo Control Center
-            </Text>
+  const handleCopyGatewayAddress = useCallback(() => { // 网关就绪时一键复制回环监听地址
+    void copyText(portDisplay)
+      .then(() => {
+        if (!mountedRef.current) return;
+        setGatewayCopied(true);
+        toast.show(`已复制网关地址 ${portDisplay}`, { variant: "success" });
+        if (gatewayCopyTimerRef.current !== null) {
+          clearTimeout(gatewayCopyTimerRef.current);
+        }
+        gatewayCopyTimerRef.current = setTimeout(() => {
+          if (!mountedRef.current) return;
+          setGatewayCopied(false);
+          gatewayCopyTimerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        toast.error("复制网关地址失败，请手动复制");
+      });
+  }, [portDisplay, toast]);
+
+  const gatewayStatusTone = shellInitializing ? "muted" : runtimeStatus.ready ? "success" : "danger";
+  const gatewayStatusLabel = shellInitializing
+    ? isCompact
+      ? "连接中…"
+      : "正在连接网关…"
+    : runtimeStatus.ready
+      ? isCompact
+        ? `运行中 :${runtimeStatus.activePort}`
+        : `网关运行中 · ${portDisplay}`
+      : isCompact
+        ? `未就绪 :${runtimeStatus.configuredPort}`
+        : `网关未就绪 · ${portDisplay}`;
+
+  const renderTabItems = () =>
+    ORDERED_TABS.map(({ def, displayTitle }) => {
+      const selected = activeTab === def.id;
+      const takeoverBadgeText = `${takenOverCount}/${targets.length || 6}`;
+      return (
+        <Pressable
+          key={def.id}
+          testID={`pcc-tab-${def.id}`}
+          accessibilityRole="tab"
+          accessibilityState={{ selected }}
+          onPress={() => setActiveTab(def.id)}
+          style={({ pressed }) => [
+            shellStyles.tabNavItem,
+            {
+              borderBottomColor: selected ? theme.colors.accent : "transparent",
+              opacity: pressed ? 0.78 : 1,
+            },
+          ]}
+        >
+          <Icon
+            name={def.icon}
+            size={14}
+            color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+          />
+          <Text
+            numberOfLines={1}
+            style={[
+              shellStyles.tabNavLabel,
+              selected && shellStyles.tabNavLabelActive,
+              { color: selected ? theme.colors.accent : theme.colors.foregroundMuted },
+            ]}
+          >
+            {displayTitle}
+          </Text>
+          {def.id === "takeover" ? (
             <View
-              testID="pcc-runtime-status-pill"
               style={[
-                shellStyles.badge,
-                {
-                  borderColor: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger,
-                  backgroundColor: theme.colors.surface2,
-                },
+                shellStyles.tabNavBadge,
+                { backgroundColor: selected ? derived.tintAccent : theme.colors.surface2 },
               ]}
             >
-              <View
-                style={[
-                  shellStyles.statusDot,
-                  { backgroundColor: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger },
-                ]}
-              />
               <Text
                 style={[
-                  shellStyles.badgeText,
-                  { color: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger },
+                  shellStyles.tabNavBadgeText,
+                  { color: selected ? theme.colors.accent : theme.colors.foregroundMuted },
                 ]}
               >
-                {runtimeStatus.ready
-                  ? isCompact
-                    ? `运行中 :${runtimeStatus.activePort}`
-                    : `网关运行中 · ${portDisplay}`
-                  : isCompact
-                    ? `未就绪 :${runtimeStatus.configuredPort}`
-                    : `网关未就绪 · ${portDisplay}`}
+                {takeoverBadgeText}
               </Text>
             </View>
+          ) : null}
+        </Pressable>
+      );
+    });
+
+  return (
+    <View
+      testID="pcc-control-center-screen"
+      style={[shellStyles.root, { backgroundColor: theme.colors.surface0 }]}
+    >
+      {/* 1. 吸顶顶栏 + 一体化 5-Tab 下划线导航条（单条弱分隔线，去除外层套娃边框） */}
+      <View
+        style={[
+          shellStyles.stickyShell,
+          { backgroundColor: theme.colors.surface0, borderBottomColor: derived.borderSubtle },
+        ]}
+      >
+        <View style={isCompact ? shellStyles.topbarCompact : shellStyles.topbar}>
+          <View style={shellStyles.titleGroup}>
+            <View style={[shellStyles.brandIconWrap, { backgroundColor: derived.tintAccent }]}>
+              <Icon name="SlidersHorizontal" size={14} color={theme.colors.accent} />
+            </View>
+            <Text numberOfLines={1} style={[shellStyles.shellTitleText, { color: theme.colors.foreground }]}>
+              Paseo Control Center
+            </Text>
+            <StatusPill
+              testID="pcc-runtime-status-pill"
+              theme={theme}
+              tone={gatewayStatusTone}
+              label={gatewayStatusLabel}
+              trailing={
+                !shellInitializing && runtimeStatus.ready ? (
+                  <Pressable
+                    testID="pcc-copy-gateway-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel={`复制网关地址 ${portDisplay}`}
+                    onPress={handleCopyGatewayAddress}
+                    {...(Platform.OS === "web" ? ({ title: `复制 ${portDisplay}` } as Record<string, unknown>) : undefined)}
+                    style={({ pressed }) => [
+                      shellStyles.copyInlineBtn,
+                      { opacity: pressed ? 0.65 : 0.85 },
+                    ]}
+                  >
+                    <Icon
+                      name={gatewayCopied ? "Check" : "Copy"}
+                      size={11}
+                      color={theme.colors.statusSuccess}
+                    />
+                  </Pressable>
+                ) : undefined
+              }
+            />
           </View>
 
           <View style={shellStyles.actionRow}>
-            <Pressable
+            <IconActionButton
               testID="pcc-diagnostics-btn"
-              accessibilityRole="button"
+              theme={theme}
+              icon="Activity"
+              label={!isCompact ? "安全与诊断" : undefined}
+              accessibilityLabel="安全与诊断"
               onPress={() => setDiagnosticsOpen(true)}
-              style={[
-                shellStyles.button,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
-              ]}
-            >
-              <Icon name="Activity" size={14} color={theme.colors.foreground} />
-              {!isCompact && (
-                <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>安全与诊断</Text>
-              )}
-            </Pressable>
+            />
 
-            <Pressable
+            <IconActionButton
               testID="pcc-refresh-btn"
-              accessibilityRole="button"
+              theme={theme}
+              icon="RefreshCw"
+              label={!isCompact ? (refreshing ? "刷新中..." : "刷新") : undefined}
+              accessibilityLabel="刷新"
               onPress={() => {
                 void refreshAll(); // 顶栏唯一统一刷新入口
               }}
-              style={[
-                shellStyles.button,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
-              ]}
-            >
-              <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
-              {!isCompact && (
-                <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>
-                  {refreshing ? "刷新中..." : "刷新"}
-                </Text>
-              )}
-            </Pressable>
+            />
 
             {!isCompact && (
               <Pressable
                 testID="pcc-quick-import-btn"
                 accessibilityRole="button"
                 onPress={() => setQuickImportOpen(true)}
-                style={[
-                  shellStyles.primaryCtaButton,
-                  { borderColor: theme.colors.accent, backgroundColor: theme.colors.accent },
+                style={({ pressed }) => [
+                  shellStyles.secondaryCtaButton,
+                  {
+                    borderColor: derived.borderStrong,
+                    backgroundColor: theme.colors.surface1,
+                    opacity: pressed ? 0.8 : 1,
+                  },
                 ]}
               >
-                <Icon name="Plus" size={15} color={theme.colors.accentForeground} />
-                <Text style={[shellStyles.buttonText, { color: theme.colors.accentForeground }]}>导入配置</Text>
+                <Icon name="Download" size={14} color={theme.colors.foreground} />
+                <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>导入配置</Text>
               </Pressable>
             )}
           </View>
         </View>
 
         {isCompact && (
-          <Pressable
-            testID="pcc-quick-import-btn"
-            accessibilityRole="button"
-            onPress={() => setQuickImportOpen(true)}
-            style={[
-              shellStyles.primaryCtaButton,
-              shellStyles.primaryCtaButtonCompact,
-              { borderColor: theme.colors.accent, backgroundColor: theme.colors.accent },
-            ]}
-          >
-            <Icon name="Plus" size={16} color={theme.colors.accentForeground} />
-            <Text style={[shellStyles.buttonText, { color: theme.colors.accentForeground, fontSize: 13 }]}>
-              从本地工具导入配置
-            </Text>
-          </Pressable>
-        )}
-      </View>
-
-      {/* 2. 端口冲突或 Vault 故障横幅（保留稳定 testID: pcc-port-conflict-banner） */}
-      {(runtimeStatus.portConflict || runtimeStatus.errorCode !== null) && (
-        <View
-          testID="pcc-port-conflict-banner"
-          accessibilityRole="alert"
-          style={[
-            shellStyles.banner,
-            { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 },
-          ]}
-        >
-          <View style={shellStyles.bannerRow}>
-            <View style={shellStyles.titleGroup}>
-              <Icon name="AlertTriangle" size={16} color={theme.colors.statusDanger} />
-              <Text style={[shellStyles.sectionTitle, { color: theme.colors.statusDanger }]}>
-                运行异常 [{runtimeStatus.errorCode ?? "UNKNOWN"}]
-              </Text>
-            </View>
+          <View style={shellStyles.topbarCompactCtaWrap}>
             <Pressable
-              testID="pcc-retry-start-btn"
+              testID="pcc-quick-import-btn"
               accessibilityRole="button"
-              onPress={() => {
-                void handleRetryStart();
-              }}
-              style={[
-                shellStyles.button,
-                { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface1 },
-              ]}
-            >
-              <Text style={[shellStyles.buttonText, { color: theme.colors.statusDanger }]}>重试绑定</Text>
-            </Pressable>
-          </View>
-          <Text style={[shellStyles.subtitleText, { color: theme.colors.foreground }]}>
-            {runtimeStatus.errorMessage ?? "端口被占用或凭据库受阻，请打开 Paseo Settings → Control Center 修改端口或排查权限。"}
-          </Text>
-        </View>
-      )}
-
-      {/* 3. 方案 A 5-Tab 一级导航栏（模型与路由 · 工具接管 (x/6) · MCP 服务 · Skills · Hooks） */}
-      <View
-        accessibilityRole="tablist"
-        style={[
-          shellStyles.tabBar,
-          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-        ]}
-      >
-        {ORDERED_TABS.map(({ def, displayTitle }) => {
-          const selected = activeTab === def.id;
-          const label = def.id === "takeover" ? `${displayTitle} (${takenOverCount}/${targets.length || 6})` : displayTitle; // 工具接管 Tab 动态展示已接管进度
-          return (
-            <Pressable
-              key={def.id}
-              testID={`pcc-tab-${def.id}`}
-              accessibilityRole="tab"
-              accessibilityState={{ selected }}
-              onPress={() => setActiveTab(def.id)}
-              style={[
-                shellStyles.tabButton,
+              onPress={() => setQuickImportOpen(true)}
+              style={({ pressed }) => [
+                shellStyles.secondaryCtaButton,
+                shellStyles.secondaryCtaButtonCompact,
                 {
-                  borderColor: selected ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                  borderColor: derived.borderStrong,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: pressed ? 0.8 : 1,
                 },
               ]}
             >
-              <Icon
-                name={def.icon}
-                size={15}
-                color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-              <Text
-                style={[
-                  shellStyles.tabLabel,
-                  { color: selected ? theme.colors.accent : theme.colors.foreground },
-                ]}
-              >
-                {label}
+              <Icon name="Download" size={15} color={theme.colors.foreground} />
+              <Text style={[shellStyles.buttonText, { color: theme.colors.foreground, fontSize: 13 }]}>
+                从本地工具导入配置
               </Text>
             </Pressable>
-          );
-        })}
+          </View>
+        )}
+
+        {/* 2. 一体化 5-Tab 下划线导航栏（紧凑端单行横向滚动，不折行） */}
+        {isCompact ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            accessibilityRole="tablist"
+            contentContainerStyle={shellStyles.tabNavScrollContent}
+          >
+            {renderTabItems()}
+          </ScrollView>
+        ) : (
+          <View accessibilityRole="tablist" style={shellStyles.tabNavBar}>
+            {renderTabItems()}
+          </View>
+        )}
       </View>
 
-      {/* 4. 当前激活 Tab 面板主体（工具接管页独立渲染，彻底移除页面底部常驻矩阵与折叠诊断栏） */}
-      {activeTab === "takeover" ? (
-        <TakeoverTab
-          theme={theme}
-          runtimeStatus={runtimeStatus}
-          onRefreshRuntime={() => {
-            void refreshAll();
-          }}
-          registerRefresh={registerActiveTabRefresh}
-          targets={targets}
-          snapshots={snapshots}
-          restoreBanner={restoreBanner}
-          onPreviewTakeover={openTakeoverModal}
-          onRestoreTarget={(target, snap) => handleRestoreBySnapshot(target.displayName, snap)}
-        />
-      ) : (
-        <ActiveTabComponent
-          theme={theme}
-          runtimeStatus={runtimeStatus}
-          onRefreshRuntime={() => {
-            void refreshAll();
-          }}
-          registerRefresh={registerActiveTabRefresh}
-          onOpenQuickImport={() => setQuickImportOpen(true)} // 改动原因：向子 Tab 传递单一快速导入弹窗开启回调；影响范围：ControlCenterScreen 与 ProvidersTab
-        />
-      )}
+      {/* 3. 下方独立滚动内容区 */}
+      <ScrollView
+        style={shellStyles.contentScroll}
+        contentContainerStyle={isCompact ? shellStyles.contentScrollInnerCompact : shellStyles.contentScrollInner}
+      >
+        {/* 端口冲突或 Vault 故障软底色横幅（保留稳定 testID: pcc-port-conflict-banner） */}
+        {!shellInitializing && (runtimeStatus.portConflict || runtimeStatus.errorCode !== null) && (
+          <View
+            testID="pcc-port-conflict-banner"
+            accessibilityRole="alert"
+            style={[
+              shellStyles.softBanner,
+              {
+                borderColor: withAlpha(
+                  theme.colors.statusDanger,
+                  derived.isDark ? 0.36 : 0.28,
+                  theme.colors.statusDanger,
+                ),
+                backgroundColor: derived.tintDanger,
+              },
+            ]}
+          >
+            <View style={shellStyles.bannerRow}>
+              <View style={shellStyles.titleGroup}>
+                <Icon name="AlertTriangle" size={16} color={theme.colors.statusDanger} />
+                <Text style={[shellStyles.sectionTitle, { color: theme.colors.statusDanger }]}>
+                  运行异常 [{runtimeStatus.errorCode ?? "UNKNOWN"}]
+                </Text>
+              </View>
+              <Pressable
+                testID="pcc-retry-start-btn"
+                accessibilityRole="button"
+                onPress={() => {
+                  void handleRetryStart();
+                }}
+                style={({ pressed }) => [
+                  shellStyles.button,
+                  {
+                    borderColor: withAlpha(
+                      theme.colors.statusDanger,
+                      derived.isDark ? 0.45 : 0.35,
+                      theme.colors.statusDanger,
+                    ),
+                    backgroundColor: theme.colors.surface1,
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
+              >
+                <Text style={[shellStyles.buttonText, { color: theme.colors.statusDanger }]}>重试绑定</Text>
+              </Pressable>
+            </View>
+            <Text style={[shellStyles.subtitleText, { color: theme.colors.foreground }]}>
+              {runtimeStatus.errorMessage ?? "端口被占用或凭据库受阻，请打开 Paseo Settings → Control Center 修改端口或排查权限。"}
+            </Text>
+          </View>
+        )}
+
+        {/* 4. 当前激活 Tab 面板主体（向全部 5 个子 Tab 透传真实 layout） */}
+        {activeTab === "takeover" ? (
+          <TakeoverTab
+            theme={theme}
+            layout={layout}
+            runtimeStatus={runtimeStatus}
+            onRefreshRuntime={() => {
+              void refreshAll();
+            }}
+            registerRefresh={registerActiveTabRefresh}
+            targets={targets}
+            snapshots={snapshots}
+            restoreBanner={restoreBanner}
+            onPreviewTakeover={openTakeoverModal}
+            onRestoreTarget={(target, snap) => handleRestoreBySnapshot(target.displayName, snap)}
+          />
+        ) : (
+          <ActiveTabComponent
+            theme={theme}
+            layout={layout}
+            runtimeStatus={runtimeStatus}
+            onRefreshRuntime={() => {
+              void refreshAll();
+            }}
+            registerRefresh={registerActiveTabRefresh}
+            onOpenQuickImport={() => setQuickImportOpen(true)} // 向子 Tab 传递单一快速导入弹窗开启回调
+          />
+        )}
+      </ScrollView>
 
       {/* 5. 按需打开的「安全与运行诊断」抽屉弹窗 */}
       <DiagnosticsDrawerModal
@@ -650,6 +750,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         open={quickImportOpen}
         theme={theme}
         compact={isCompact}
+        layout={layout}
         onImported={() => {
           void refreshAll();
         }}
@@ -678,6 +779,6 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
           setModalTarget(null);
         }}
       />
-    </ScrollView>
+    </View>
   );
 }

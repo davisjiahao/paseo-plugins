@@ -592,11 +592,46 @@ if (isDirectEntry) {
     await page.getByText(/^(连接|Connect)$/, { exact: false }).first().click();
     await page.waitForFunction(() => !window.location.pathname.includes("/welcome"), null, { timeout: 25_000 });
     await page.waitForTimeout(800);
+
+    // 适配新版 app.paseo.sh：先跳过 onboarding-modal，再放行 plugin-execution-approval（避免误点关闭导致插件未挂载）
+    const approvalDeadline = Date.now() + 6_000;
+    while (Date.now() < approvalDeadline) {
+      let acted = false;
+      const onboardingModal = page.locator('[data-testid="onboarding-modal"]').first();
+      if (await onboardingModal.isVisible().catch(() => false)) {
+        const skipBtn = onboardingModal.getByText(/跳过设置|Skip/i).first();
+        if (await skipBtn.isVisible().catch(() => false)) {
+          await skipBtn.click();
+          await onboardingModal.waitFor({ state: "hidden", timeout: 8_000 }).catch(() => {});
+          await page.waitForTimeout(300);
+          acted = true;
+        }
+      }
+      const approvalModal = page.locator('[data-testid="plugin-execution-approval"]').first();
+      const allowBtn = page.locator('[data-testid="plugin-execution-approval-allow"]').first();
+      if (await allowBtn.isVisible().catch(() => false)) {
+        await allowBtn.click();
+        await approvalModal.waitFor({ state: "hidden", timeout: 8_000 }).catch(() => {});
+        await page.waitForTimeout(500);
+        acted = true;
+      }
+      const sidebarVisible = await page.locator('[data-testid="pcc-sidebar-entry"]').first().isVisible().catch(() => false);
+      const onboardingVisible = await onboardingModal.isVisible().catch(() => false);
+      const approvalVisible = await approvalModal.isVisible().catch(() => false);
+      if (sidebarVisible && !onboardingVisible && !approvalVisible) break;
+      if (!acted) await page.waitForTimeout(250);
+    }
     trackErrors = true;
 
     const sidebarEntry = page.locator('[data-testid="pcc-sidebar-entry"]').first();
     await sidebarEntry.waitFor({ state: "visible", timeout: 20_000 });
     for (let i = 0; i < 4; i += 1) {
+      const allowBtn = page.locator('[data-testid="plugin-execution-approval-allow"]').first();
+      if (await allowBtn.isVisible().catch(() => false)) {
+        await allowBtn.click().catch(() => {});
+        await page.waitForTimeout(350);
+        continue;
+      }
       const overlayClose = page.locator('#overlay-root [aria-label="关闭"], #overlay-root [aria-label="Close" i]').first();
       if (!((await overlayClose.count().catch(() => 0)) > 0 && (await overlayClose.isVisible().catch(() => false)))) break;
       await overlayClose.click({ force: true }).catch(() => {});

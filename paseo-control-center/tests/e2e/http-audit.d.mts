@@ -39,6 +39,7 @@ export interface HttpAuditTrackResponseLike { // 兼容 Playwright Response 与 
   headers: (() => Record<string, string>) | Headers | Record<string, string | string[] | undefined>;
   status: (() => number) | number;
   url?: (() => string) | string;
+  request?: () => { resourceType?: () => string } | null | undefined;
   body?: ReadableStream<Uint8Array> | null;
   text(): Promise<string>;
 }

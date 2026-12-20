@@ -1,4 +1,4 @@
-import { getMcpStatusMeta, type StatusBadgeMeta } from "../../shell/tokens"; // 引入共享 MCP 全中文五态状态映射与语义色调
+import { getMcpStatusMeta, type SemanticTone, type StatusBadgeMeta } from "../../shell/tokens"; // 引入共享 MCP 全中文五态状态映射与语义色调
 import {
   makeMcpPolicyDraftKey,
   parseDisabledToolsText,
@@ -147,4 +147,162 @@ export function findAffectedMcpEndpoints( // 汇总删除某上游前仍启用�
 
 export function getMcpServerStatusBadge(status: McpServerItemView["status"]): StatusBadgeMeta { // 获取 MCP 五态全中文徽标元数据
   return getMcpStatusMeta(status); // 统一委托给 tokens.ts，保证全站文案与语义色一致
+}
+
+export type McpServerFilterKey =
+  | "all"
+  | "ready"
+  | "issue"
+  | "magpie3425"
+  | "needsCredentials"
+  | "disabled"; // 上游 MCP 列表筛选胶囊键
+
+export interface McpServerFilterOption { // 上游列表筛选胶囊选项定义
+  readonly key: McpServerFilterKey;
+  readonly label: string;
+}
+
+export const MCP_SERVER_FILTER_OPTIONS: readonly McpServerFilterOption[] = [
+  { key: "all", label: "全部" },
+  { key: "ready", label: "健康" },
+  { key: "issue", label: "异常" },
+  { key: "magpie3425", label: "依赖 3425" },
+  { key: "needsCredentials", label: "待补凭据" },
+  { key: "disabled", label: "已禁用" },
+];
+
+export interface McpServerFilterParams { // 上游列表搜索与筛选入参
+  readonly query?: string;
+  readonly filter?: McpServerFilterKey;
+}
+
+export interface McpBudgetVisual { // 顶部上下文预算进度条可视化视图模型
+  readonly ratio: number;
+  readonly percent: number;
+  readonly tone: SemanticTone;
+  readonly formattedBytes: string;
+  readonly formattedLimit: string;
+}
+
+/**
+ * 判定 MCP 上游是否处于运行故障/降级状态（用于筛选与异常置顶）。
+ */
+export function isMcpServerIssue(server: McpServerItemView): boolean {
+  return server.status === "offline" || server.status === "degraded" || Boolean(server.lastError);
+}
+
+/**
+ * 计算上游排障排序权重：异常(0) > 待补凭据(1) > 依赖 Magpie 3425(2) > 连接中(3) > 健康(4) > 已禁用(5)。
+ */
+export function getMcpServerPriority(server: McpServerItemView): number {
+  if (isMcpServerIssue(server)) return 0;
+  if (server.needsCredentials) return 1;
+  if (server.dependsOnMagpie) return 2;
+  if (server.status === "connecting") return 3;
+  if (server.status === "ready") return 4;
+  return 5;
+}
+
+/**
+ * 统计各筛选胶囊对应的上游数量（基于完整列表，供工具栏徽标展示）。
+ */
+export function computeMcpServerFilterCounts(
+  servers: readonly McpServerItemView[],
+): Record<McpServerFilterKey, number> {
+  const counts: Record<McpServerFilterKey, number> = {
+    all: servers.length,
+    ready: 0,
+    issue: 0,
+    magpie3425: 0,
+    needsCredentials: 0,
+    disabled: 0,
+  };
+  for (const server of servers) {
+    if (server.status === "ready") counts.ready += 1;
+    if (isMcpServerIssue(server)) counts.issue += 1;
+    if (server.dependsOnMagpie) counts.magpie3425 += 1;
+    if (server.needsCredentials) counts.needsCredentials += 1;
+    if (server.status === "disabled" || !server.enabled) counts.disabled += 1;
+  }
+  return counts;
+}
+
+function matchesMcpServerQuery(server: McpServerItemView, normalizedQuery: string): boolean { // 按名称、ID、URL、命令、传输协议与缓存工具名模糊匹配
+  if (!normalizedQuery) return true;
+  if (server.name.toLowerCase().includes(normalizedQuery)) return true;
+  if (server.serverId.toLowerCase().includes(normalizedQuery)) return true;
+  if (server.transport.toLowerCase().includes(normalizedQuery)) return true;
+  if (server.url && server.url.toLowerCase().includes(normalizedQuery)) return true;
+  if (server.command && server.command.toLowerCase().includes(normalizedQuery)) return true;
+  if (server.toolNames?.some((tool) => tool.toLowerCase().includes(normalizedQuery))) return true;
+  return false;
+}
+
+function matchesMcpServerFilter(server: McpServerItemView, filter: McpServerFilterKey): boolean { // 按选中的状态/依赖胶囊过滤
+  switch (filter) {
+    case "ready":
+      return server.status === "ready";
+    case "issue":
+      return isMcpServerIssue(server);
+    case "magpie3425":
+      return server.dependsOnMagpie;
+    case "needsCredentials":
+      return Boolean(server.needsCredentials);
+    case "disabled":
+      return server.status === "disabled" || !server.enabled;
+    default:
+      return true;
+  }
+}
+
+/**
+ * 按关键词与状态/依赖胶囊筛选托管上游，并将异常/待补凭据/依赖 3425 上游稳定置顶（不修改入参数组）。
+ */
+export function filterAndSortMcpServers(
+  servers: readonly McpServerItemView[],
+  params: McpServerFilterParams = {},
+): McpServerItemView[] {
+  const normalizedQuery = (params.query ?? "").trim().toLowerCase();
+  const filter = params.filter ?? "all";
+
+  return servers
+    .map((server, index) => ({ server, index, priority: getMcpServerPriority(server) }))
+    .filter(
+      ({ server }) =>
+        matchesMcpServerFilter(server, filter) && matchesMcpServerQuery(server, normalizedQuery),
+    )
+    .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.index - b.index))
+    .map(({ server }) => server);
+}
+
+/**
+ * 格式化字节量为易读展示串（< 1 KB 显示 B，否则显示 1 位小数 KB）。
+ */
+export function formatMcpByteSize(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (safe < 1024) return `${Math.round(safe)} B`;
+  const kb = safe / 1024;
+  return `${kb % 1 === 0 ? kb.toFixed(0) : kb.toFixed(1)} KB`;
+}
+
+/**
+ * 计算 MCP 上下文预算进度条比例与平滑变色语义（正常绿 -> >=75% 黄 -> 超限红）。
+ */
+export function computeMcpBudgetVisual(
+  utf8Bytes: number,
+  limitBytes: number,
+  overBudget: boolean,
+): McpBudgetVisual {
+  const safeLimit = limitBytes > 0 ? limitBytes : 1;
+  const rawRatio = Math.max(0, utf8Bytes / safeLimit);
+  const clampedRatio = Math.min(1, rawRatio);
+  const tone: SemanticTone =
+    overBudget || rawRatio >= 1 ? "danger" : rawRatio >= 0.75 ? "warning" : "success";
+  return {
+    ratio: clampedRatio,
+    percent: Math.round(rawRatio * 100),
+    tone,
+    formattedBytes: formatMcpByteSize(utf8Bytes),
+    formattedLimit: formatMcpByteSize(safeLimit),
+  };
 }

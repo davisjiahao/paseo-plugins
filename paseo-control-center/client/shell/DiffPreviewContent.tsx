@@ -1,13 +1,15 @@
 import { useMemo, useState } from "react"; // 引入 React 状态与记忆化钩子
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础布局与有界滚动组件
+import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础布局组件（取消内嵌纵向双滚）
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入宿主主题色板类型
 import { Icon } from "@getpaseo/plugin/client/ui"; // 引入宿主 Lucide 图标组件
 import type { PreviewFileDiff, PreviewSummaryItem } from "../../shared/types"; // 引入单文件脱敏 Diff 与摘要共享类型
-import { analyzeDiffPreviewFiles } from "./takeover-preview-state"; // 引入 Diff 降级与统计分析纯函数
+import { SegmentedControl, StatusPill } from "./primitives"; // 引入 T01 无重描边分段器与柔和状态胶囊
 import { shellStyles } from "./styles"; // 引入公共壳层样式
-import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING } from "./tokens"; // 引入共享设计 Token（零硬编码 hex）
+import { analyzeDiffPreviewFiles } from "./takeover-preview-state"; // 引入 Diff 降级与统计分析纯函数
+import { derivePccTheme, getToneTint, withAlpha } from "./theme-derive"; // 引入亮/暗派生色引擎（柔和红绿 Diff 底色）
+import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING, type SemanticTone } from "./tokens"; // 引入共享设计 Token（零硬编码 hex）
 
-// 改动原因：新建可复用结构化 Diff 预览组件 DiffPreviewContent；业务背景：同时服务 T03 TakeoverModal 与 T05 HooksTab 保存前结构化 Diff 预览，支持三视图切换、可折叠手风琴、双栏行号红绿着色、有界滚动与旧服务端自动降级（03 §6.3, §7.1）；影响范围：client/shell/、client/tabs/hooks/
+// 改动原因：T04 升级 DiffPreviewContent：接入 derivePccTheme 柔和红绿行底色/行号槽与左侧色条、SegmentedControl 三视图切换与 StatusPill 去套娃边框，并移除固定像素高度嵌套双滚，适配 TakeoverModal 与 HooksTab 单滚容器；影响范围：client/shell/、client/tabs/hooks/
 
 export type DiffPreviewViewMode = "structured_and_diff" | "diff_only" | "before_after"; // 三模式切换枚举
 
@@ -19,36 +21,26 @@ export interface DiffPreviewContentProps { // 通用 Diff 预览组件入参
   readonly defaultViewMode?: DiffPreviewViewMode; // 默认预览模式
 }
 
-const diffStyles = StyleSheet.create({ // Diff 预览局部样式（全部使用共享 Token 与 theme.colors.*）
+const diffStyles = StyleSheet.create({ // Diff 预览局部样式（去套娃边框、零硬编码高度）
   container: {
     gap: PCC_SPACING.md,
   },
   summaryHeader: {
     borderRadius: PCC_RADIUS.item,
     borderWidth: 1,
-    padding: 10,
+    paddingHorizontal: PCC_SPACING.md,
+    paddingVertical: 10,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
   },
-  modeGroup: {
+  summaryMetaGroup: {
     flexDirection: "row",
+    alignItems: "center",
     flexWrap: "wrap",
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-    padding: 2,
-    gap: 2,
-  },
-  modeButton: {
-    paddingHorizontal: PCC_SPACING.sm,
-    paddingVertical: 5,
-    borderRadius: 6,
-  },
-  modeText: {
-    fontSize: PCC_FONT_SIZE.caption,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
+    gap: 6,
   },
   accordionCard: {
     borderRadius: PCC_RADIUS.item,
@@ -62,7 +54,7 @@ const diffStyles = StyleSheet.create({ // Diff 预览局部样式（全部使用
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
     paddingHorizontal: PCC_SPACING.md,
-    paddingVertical: 10,
+    paddingVertical: 9,
   },
   accordionTitleRow: {
     flexDirection: "row",
@@ -71,30 +63,48 @@ const diffStyles = StyleSheet.create({ // Diff 预览局部样式（全部使用
     gap: 6,
     flexShrink: 1,
   },
+  accordionStatsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
   accordionBody: {
     borderTopWidth: 1,
+    gap: PCC_SPACING.sm,
+  },
+  bodyInnerPadding: {
     padding: 10,
     gap: PCC_SPACING.sm,
   },
   summaryItemsWrap: {
-    flexDirection: "row",
-    flexWrap: "wrap",
+    flexDirection: "column",
     gap: 6,
+    paddingHorizontal: 10,
+    paddingTop: 10,
+    minWidth: 0,
   },
   summaryChip: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    maxWidth: "100%",
+    flexShrink: 1,
+    minWidth: 0,
     borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
     paddingHorizontal: PCC_SPACING.sm,
-    paddingVertical: 4,
+    paddingVertical: 5,
   },
-  diffScroll: {
-    maxHeight: 280,
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
+  summaryChipText: {
+    flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    lineHeight: 16,
+  },
+  codeSurface: {
+    overflow: "hidden",
   },
   hunkHeader: {
-    paddingHorizontal: PCC_SPACING.sm,
-    paddingVertical: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
     borderBottomWidth: 1,
   },
   hunkHeaderText: {
@@ -104,17 +114,30 @@ const diffStyles = StyleSheet.create({ // Diff 预览局部样式（全部使用
   },
   diffLineRow: {
     flexDirection: "row",
-    alignItems: "flex-start",
-    paddingHorizontal: 6,
+    alignItems: "stretch",
+    borderLeftWidth: 3,
+  },
+  gutterPair: {
+    flexDirection: "row",
+    alignItems: "center",
     paddingVertical: 2,
-    borderLeftWidth: 2,
-    gap: 6,
+    paddingHorizontal: 4,
+    gap: 4,
   },
   lineNoCol: {
-    width: 32,
+    width: 28,
     textAlign: "right",
     fontSize: PCC_FONT_SIZE.micro,
     fontFamily: "monospace",
+  },
+  lineCodeWrap: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "flex-start",
+    paddingVertical: 2,
+    paddingLeft: 4,
+    paddingRight: 10,
+    gap: 6,
   },
   prefixCol: {
     width: 12,
@@ -127,17 +150,35 @@ const diffStyles = StyleSheet.create({ // Diff 预览局部样式（全部使用
     flex: 1,
     fontSize: PCC_FONT_SIZE.caption,
     fontFamily: "monospace",
-    lineHeight: 16,
+    lineHeight: 17,
+  },
+  plainDiffPane: {
+    padding: 10,
   },
   beforeAfterPane: {
-    gap: 6,
-    padding: PCC_SPACING.sm,
+    gap: PCC_SPACING.sm,
+    padding: 10,
   },
   beforeAfterBlock: {
     borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-    padding: PCC_SPACING.sm,
+    borderLeftWidth: 3,
+    padding: 10,
+    gap: 6,
+  },
+  noticeBanner: {
+    borderRadius: PCC_RADIUS.control,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     gap: 4,
+  },
+  dimPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  dimPillText: {
+    fontSize: PCC_FONT_SIZE.micro,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
   },
 });
 
@@ -153,7 +194,7 @@ function formatSummaryItemText(item: PreviewSummaryItem): string { // 格式化�
   return `${actionLabel} ${targetPath}`; // 仅展示动作与路径
 }
 
-const VIEW_MODE_OPTIONS: ReadonlyArray<{ readonly id: DiffPreviewViewMode; readonly label: string }> = [ // 三视图胶囊定义
+const VIEW_MODE_OPTIONS: ReadonlyArray<{ readonly id: DiffPreviewViewMode; readonly label: string }> = [ // 三视图分段定义
   { id: "structured_and_diff", label: "结构化摘要 + Diff" },
   { id: "diff_only", label: "仅 Diff" },
   { id: "before_after", label: "修改前后对比" },
@@ -166,9 +207,20 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
   testIDPrefix = "pcc-diff",
   defaultViewMode = "structured_and_diff",
 }: DiffPreviewContentProps) {
+  const derived = useMemo(() => derivePccTheme(theme), [theme]); // 派生亮/暗柔和色板
   const analysis = useMemo(() => analyzeDiffPreviewFiles(files), [files]); // 统一计算统计与降级策略
   const [viewMode, setViewMode] = useState<DiffPreviewViewMode>(defaultViewMode); // 当前预览视图模式
   const [collapsedPaths, setCollapsedPaths] = useState<Record<string, boolean>>({}); // 按路径记录折叠态（默认展开）
+
+  // 增删行行号槽加深 tint，增强双栏行号可读性且保持亮/暗自适应
+  const addGutterBg = useMemo(
+    () => withAlpha(theme.colors.statusSuccess, derived.isDark ? 0.24 : 0.16, derived.diffAddBg),
+    [derived.diffAddBg, derived.isDark, theme.colors.statusSuccess],
+  );
+  const removeGutterBg = useMemo(
+    () => withAlpha(theme.colors.statusDanger, derived.isDark ? 0.24 : 0.15, derived.diffRemoveBg),
+    [derived.diffRemoveBg, derived.isDark, theme.colors.statusDanger],
+  );
 
   const toggleFile = (filePath: string) => { // 切换单个文件手风琴展开/收起状态
     setCollapsedPaths((prev) => ({
@@ -184,8 +236,8 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
         <View
           testID={`${testIDPrefix}-warnings`}
           style={[
-            shellStyles.banner,
-            { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 },
+            diffStyles.noticeBanner,
+            { backgroundColor: derived.tintWarning },
           ]}
         >
           <View style={shellStyles.titleGroup}>
@@ -202,92 +254,56 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
         </View>
       )}
 
-      {/* 2. 结构化变更摘要头 + 三模式切换胶囊 */}
+      {/* 2. 结构化变更摘要头 + 三模式 SegmentedControl */}
       <View
         testID={`${testIDPrefix}-summary-header`}
         style={[
           diffStyles.summaryHeader,
-          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
+          { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
         ]}
       >
-        <View style={shellStyles.metaRow}>
+        <View style={diffStyles.summaryMetaGroup}>
           <Text style={[shellStyles.diffPath, { color: theme.colors.foreground }]}>
             影响 {analysis.totalFiles} 个文件
           </Text>
           {!analysis.isLegacyFallback && (
             <>
-              <Text style={[shellStyles.buttonText, { color: theme.colors.statusSuccess }]}>
-                +{analysis.totalAdded}
-              </Text>
-              <Text style={[shellStyles.buttonText, { color: theme.colors.statusDanger }]}>
-                / -{analysis.totalRemoved} 行
-              </Text>
+              <StatusPill theme={theme} label={`+${analysis.totalAdded}`} tone="success" showDot={false} />
+              <StatusPill theme={theme} label={`-${analysis.totalRemoved}`} tone="danger" showDot={false} />
             </>
           )}
-          <View
-            style={[
-              shellStyles.badge,
-              { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface1 },
-            ]}
-          >
-            <Icon name="ShieldCheck" size={11} color={theme.colors.statusWarning} />
-            <Text style={[shellStyles.badgeText, { color: theme.colors.statusWarning }]}>
-              已脱敏 {analysis.totalRedacted} 处
-            </Text>
-          </View>
+          <StatusPill
+            theme={theme}
+            label={`已脱敏 ${analysis.totalRedacted} 处`}
+            tone={analysis.totalRedacted > 0 ? "warning" : "muted"}
+            showDot={false}
+          />
         </View>
 
         {/* 旧服务端省略全部扩展字段时降级单视图展示 redactedDiff，不展示无效切换胶囊 */}
         {!analysis.isLegacyFallback && (
-          <View
+          <SegmentedControl
+            theme={theme}
+            compact
             testID={`${testIDPrefix}-mode-switch`}
-            style={[
-              diffStyles.modeGroup,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-            ]}
-          >
-            {VIEW_MODE_OPTIONS.map((option) => {
-              const active = viewMode === option.id; // 判断是否为当前选中模式
-              return (
-                <Pressable
-                  key={option.id}
-                  testID={`${testIDPrefix}-mode-${option.id}`}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => setViewMode(option.id)}
-                  style={[
-                    diffStyles.modeButton,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : "transparent",
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      diffStyles.modeText,
-                      { color: active ? theme.colors.accent : theme.colors.foregroundMuted },
-                    ]}
-                  >
-                    {option.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+            value={viewMode}
+            onChange={setViewMode}
+            items={VIEW_MODE_OPTIONS.map((option) => ({
+              value: option.id,
+              label: option.label,
+              testID: `${testIDPrefix}-mode-${option.id}`,
+            }))}
+          />
         )}
       </View>
 
-      {/* 3. 可折叠文件手风琴卡片列表 */}
+      {/* 3. 可折叠文件手风琴卡片列表（直接随外层弹窗单滚动容器展开，彻底消除双重滚动） */}
       {analysis.entries.map((entry) => {
         const { file, renderKind, truncated } = entry;
         const expanded = !collapsedPaths[file.path]; // 默认展开以便直接审阅
-        const actionBadgeLabel = renderKind === "empty" ? "无变化" : file.willCreate ? "新建" : "修改"; // 变更状态徽标文案
-        const actionBadgeColor =
-          renderKind === "empty"
-            ? theme.colors.foregroundMuted
-            : file.willCreate
-              ? theme.colors.statusSuccess
-              : theme.colors.accent;
+        const actionBadgeLabel = renderKind === "empty" ? "无变化" : file.willCreate ? "新建" : "修改";
+        const actionBadgeTone: SemanticTone =
+          renderKind === "empty" ? "muted" : file.willCreate ? "success" : "accent";
 
         return (
           <View
@@ -295,7 +311,7 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
             testID={`${testIDPrefix}-file-${file.path}`}
             style={[
               diffStyles.accordionCard,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+              { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
             ]}
           >
             {/* 文件手风琴头部 */}
@@ -303,7 +319,12 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
               accessibilityRole="button"
               accessibilityState={{ expanded }}
               onPress={() => toggleFile(file.path)}
-              style={diffStyles.accordionHeader}
+              style={({ pressed }) => [
+                diffStyles.accordionHeader,
+                {
+                  backgroundColor: pressed ? derived.surfaceHover : theme.colors.surface2,
+                },
+              ]}
             >
               <View style={diffStyles.accordionTitleRow}>
                 <Icon
@@ -311,51 +332,34 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
                   size={15}
                   color={theme.colors.foregroundMuted}
                 />
-                <Text style={[shellStyles.diffPath, { color: theme.colors.foreground }]} numberOfLines={1}>
+                <Text
+                  style={[shellStyles.diffPath, { color: theme.colors.foreground, fontFamily: "monospace" }]}
+                  numberOfLines={1}
+                >
                   {file.path}
                 </Text>
-                <View
-                  style={[
-                    shellStyles.badge,
-                    { borderColor: actionBadgeColor, backgroundColor: theme.colors.surface2 },
-                  ]}
-                >
-                  <Text style={[shellStyles.badgeText, { color: actionBadgeColor }]}>{actionBadgeLabel}</Text>
-                </View>
+                <StatusPill theme={theme} label={actionBadgeLabel} tone={actionBadgeTone} showDot={false} />
                 {file.dimension && (
-                  <View
-                    style={[
-                      shellStyles.badge,
-                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-                    ]}
-                  >
-                    <Text style={[shellStyles.badgeText, { color: theme.colors.foregroundMuted }]}>
+                  <View style={[diffStyles.dimPill, { backgroundColor: derived.surfaceCard }]}>
+                    <Text style={[diffStyles.dimPillText, { color: theme.colors.foregroundMuted }]}>
                       {file.dimension === "providers" ? "Providers" : "MCP"}
                     </Text>
                   </View>
                 )}
                 {(file.redactedCount ?? 0) > 0 && (
-                  <View
-                    style={[
-                      shellStyles.badge,
-                      { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 },
-                    ]}
-                  >
-                    <Text style={[shellStyles.badgeText, { color: theme.colors.statusWarning }]}>
-                      已脱敏 {file.redactedCount} 处
-                    </Text>
-                  </View>
+                  <StatusPill
+                    theme={theme}
+                    label={`已脱敏 ${file.redactedCount} 处`}
+                    tone="warning"
+                    showDot={false}
+                  />
                 )}
               </View>
 
               {(file.addedLines !== undefined || file.removedLines !== undefined) && (
-                <View style={shellStyles.actionRow}>
-                  <Text style={[shellStyles.captionText, { color: theme.colors.statusSuccess }]}>
-                    +{file.addedLines ?? 0}
-                  </Text>
-                  <Text style={[shellStyles.captionText, { color: theme.colors.statusDanger }]}>
-                    -{file.removedLines ?? 0}
-                  </Text>
+                <View style={diffStyles.accordionStatsRow}>
+                  <StatusPill theme={theme} label={`+${file.addedLines ?? 0}`} tone="success" showDot={false} />
+                  <StatusPill theme={theme} label={`-${file.removedLines ?? 0}`} tone="danger" showDot={false} />
                 </View>
               )}
             </Pressable>
@@ -365,107 +369,84 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
               <View
                 style={[
                   diffStyles.accordionBody,
-                  { borderTopColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                  { borderTopColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
                 ]}
               >
                 {/* 分支 A：diffMode === "empty" 或 hasChanges === false */}
                 {renderKind === "empty" && (
-                  <View
-                    testID={`${testIDPrefix}-empty-${file.path}`}
-                    style={[
-                      shellStyles.banner,
-                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                    ]}
-                  >
-                    <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
-                      无实质内容变更（跳过标准 Diff 解析）
-                    </Text>
+                  <View style={diffStyles.bodyInnerPadding}>
+                    <View
+                      testID={`${testIDPrefix}-empty-${file.path}`}
+                      style={[diffStyles.noticeBanner, { backgroundColor: derived.tintMuted }]}
+                    >
+                      <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
+                        无实质内容变更（跳过标准 Diff 解析）
+                      </Text>
+                    </View>
                   </View>
                 )}
 
                 {/* 分支 B：diffMode === "safe_summary" */}
                 {renderKind === "safe_summary" && (
-                  <View style={{ gap: PCC_SPACING.sm }}>
+                  <View style={diffStyles.bodyInnerPadding}>
                     <View
                       testID={`${testIDPrefix}-safe-summary-${file.path}`}
-                      style={[
-                        shellStyles.banner,
-                        { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 },
-                      ]}
+                      style={[diffStyles.noticeBanner, { backgroundColor: derived.tintWarning }]}
                     >
                       <Text style={[shellStyles.buttonText, { color: theme.colors.statusWarning }]}>
                         安全脱敏摘要模式（已隐藏复杂含密或超界配置明细）
                       </Text>
                     </View>
-                    <ScrollView
-                      nestedScrollEnabled
-                      style={[
-                        diffStyles.diffScroll,
-                        { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                      ]}
-                    >
-                      <View style={diffStyles.beforeAfterPane}>
-                        <Text style={[shellStyles.diffCode, { color: theme.colors.foreground }]}>
-                          {file.redactedDiff}
-                        </Text>
-                      </View>
-                    </ScrollView>
+                    <View style={[diffStyles.plainDiffPane, { backgroundColor: theme.colors.surface0, borderRadius: PCC_RADIUS.control }]}>
+                      <Text style={[shellStyles.diffCode, { color: theme.colors.foreground }]}>
+                        {file.redactedDiff}
+                      </Text>
+                    </View>
                   </View>
                 )}
 
                 {/* 分支 C：旧服务端仅提供 redactedDiff 降级展示 */}
                 {renderKind === "legacy_redacted_diff" && (
-                  <ScrollView
-                    nestedScrollEnabled
-                    style={[
-                      diffStyles.diffScroll,
-                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                    ]}
-                  >
-                    <View style={diffStyles.beforeAfterPane}>
-                      <Text style={[shellStyles.diffCode, { color: theme.colors.foregroundMuted }]}>
-                        {file.redactedDiff}
-                      </Text>
-                    </View>
-                  </ScrollView>
+                  <View style={diffStyles.plainDiffPane}>
+                    <Text style={[shellStyles.diffCode, { color: theme.colors.foregroundMuted }]}>
+                      {file.redactedDiff}
+                    </Text>
+                  </View>
                 )}
 
                 {/* 分支 D：结构化 Unified Diff */}
                 {renderKind === "unified" && (
-                  <View style={{ gap: PCC_SPACING.sm }}>
+                  <View style={diffStyles.codeSurface}>
                     {truncated && (
-                      <View
-                        testID={`${testIDPrefix}-truncated-${file.path}`}
-                        style={[
-                          shellStyles.banner,
-                          { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 },
-                        ]}
-                      >
-                        <Text style={[shellStyles.subtitleText, { color: theme.colors.statusWarning }]}>
-                          差异规模超过有界 LCS 矩阵上限，已降级展示受控截断摘要。
-                        </Text>
+                      <View style={{ paddingHorizontal: 10, paddingTop: 10 }}>
+                        <View
+                          testID={`${testIDPrefix}-truncated-${file.path}`}
+                          style={[diffStyles.noticeBanner, { backgroundColor: derived.tintWarning }]}
+                        >
+                          <Text style={[shellStyles.subtitleText, { color: theme.colors.statusWarning }]}>
+                            差异规模超过有界 LCS 矩阵上限，已降级展示受控截断摘要。
+                          </Text>
+                        </View>
                       </View>
                     )}
 
-                    {/* 结构化语义变更摘要胶囊 */}
+                    {/* 结构化语义变更摘要胶囊（柔和 tint 无重边框） */}
                     {viewMode === "structured_and_diff" && file.summaryItems && file.summaryItems.length > 0 && (
                       <View style={diffStyles.summaryItemsWrap}>
                         {file.summaryItems.map((item, idx) => {
-                          const chipColor =
-                            item.kind === "add"
-                              ? theme.colors.statusSuccess
-                              : item.kind === "remove"
-                                ? theme.colors.statusDanger
-                                : theme.colors.accent;
+                          const chipTone: SemanticTone =
+                            item.kind === "add" ? "success" : item.kind === "remove" ? "danger" : "accent";
+                          const palette = getToneTint(derived, chipTone);
                           return (
                             <View
                               key={`${idx}-${item.path ?? "item"}`}
-                              style={[
-                                diffStyles.summaryChip,
-                                { borderColor: chipColor, backgroundColor: theme.colors.surface1 },
-                              ]}
+                              style={[diffStyles.summaryChip, { backgroundColor: palette.bg }]}
                             >
-                              <Text style={[shellStyles.captionText, { color: chipColor }]}>
+                              <Text
+                                numberOfLines={3}
+                                ellipsizeMode="tail"
+                                style={[shellStyles.captionText, diffStyles.summaryChipText, { color: palette.fg }]}
+                              >
                                 {formatSummaryItemText(item)}
                               </Text>
                             </View>
@@ -476,59 +457,51 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
 
                     {/* 修改前后全文对比模式 */}
                     {viewMode === "before_after" ? (
-                      <ScrollView
-                        nestedScrollEnabled
-                        style={[
-                          diffStyles.diffScroll,
-                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                        ]}
-                      >
-                        <View style={diffStyles.beforeAfterPane}>
-                          {entry.hasBeforeAfter ? (
-                            <>
-                              <View
-                                style={[
-                                  diffStyles.beforeAfterBlock,
-                                  { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
-                                ]}
-                              >
-                                <Text style={[shellStyles.captionText, { color: theme.colors.statusDanger }]}>
-                                  修改前（已脱敏）
-                                </Text>
-                                <Text style={[shellStyles.diffCode, { color: theme.colors.foreground }]}>
-                                  {file.beforeRedacted ?? "（空文件）"}
-                                </Text>
-                              </View>
-                              <View
-                                style={[
-                                  diffStyles.beforeAfterBlock,
-                                  { borderColor: theme.colors.statusSuccess, backgroundColor: theme.colors.surface0 },
-                                ]}
-                              >
-                                <Text style={[shellStyles.captionText, { color: theme.colors.statusSuccess }]}>
-                                  修改后（已脱敏）
-                                </Text>
-                                <Text style={[shellStyles.diffCode, { color: theme.colors.foreground }]}>
-                                  {file.afterRedacted ?? "（空文件）"}
-                                </Text>
-                              </View>
-                            </>
-                          ) : (
-                            <Text style={[shellStyles.diffCode, { color: theme.colors.foregroundMuted }]}>
-                              {file.redactedDiff}
-                            </Text>
-                          )}
-                        </View>
-                      </ScrollView>
+                      <View style={diffStyles.beforeAfterPane}>
+                        {entry.hasBeforeAfter ? (
+                          <>
+                            <View
+                              style={[
+                                diffStyles.beforeAfterBlock,
+                                {
+                                  borderLeftColor: theme.colors.statusDanger,
+                                  backgroundColor: derived.diffRemoveBg,
+                                },
+                              ]}
+                            >
+                              <Text style={[shellStyles.captionText, { color: theme.colors.statusDanger }]}>
+                                修改前（已脱敏）
+                              </Text>
+                              <Text style={[shellStyles.diffCode, { color: theme.colors.foreground }]}>
+                                {file.beforeRedacted ?? "（空文件）"}
+                              </Text>
+                            </View>
+                            <View
+                              style={[
+                                diffStyles.beforeAfterBlock,
+                                {
+                                  borderLeftColor: theme.colors.statusSuccess,
+                                  backgroundColor: derived.diffAddBg,
+                                },
+                              ]}
+                            >
+                              <Text style={[shellStyles.captionText, { color: theme.colors.statusSuccess }]}>
+                                修改后（已脱敏）
+                              </Text>
+                              <Text style={[shellStyles.diffCode, { color: theme.colors.foreground }]}>
+                                {file.afterRedacted ?? "（空文件）"}
+                              </Text>
+                            </View>
+                          </>
+                        ) : (
+                          <Text style={[shellStyles.diffCode, { color: theme.colors.foregroundMuted }]}>
+                            {file.redactedDiff}
+                          </Text>
+                        )}
+                      </View>
                     ) : (
-                      /* 双栏行号 Unified Diff（支持无 hunks 时自动回落 redactedDiff） */
-                      <ScrollView
-                        nestedScrollEnabled
-                        style={[
-                          diffStyles.diffScroll,
-                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                        ]}
-                      >
+                      /* 双栏行号 Unified Diff（亮/暗自适应红绿底色 tint + 行号槽 + 左侧色条） */
+                      <View style={{ paddingTop: viewMode === "structured_and_diff" && file.summaryItems?.length ? 8 : 0 }}>
                         {file.hunks && file.hunks.length > 0 ? (
                           <View>
                             {file.hunks.map((hunk, hunkIdx) => (
@@ -536,7 +509,10 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
                                 <View
                                   style={[
                                     diffStyles.hunkHeader,
-                                    { borderBottomColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
+                                    {
+                                      borderBottomColor: derived.borderSubtle,
+                                      backgroundColor: derived.diffHunkBg,
+                                    },
                                   ]}
                                 >
                                   <Text style={[diffStyles.hunkHeaderText, { color: theme.colors.accent }]}>
@@ -551,33 +527,46 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
                                     : isRemove
                                       ? theme.colors.statusDanger
                                       : theme.colors.foregroundMuted;
-                                  const borderColor = isAdd || isRemove ? lineTone : "transparent"; // 仅增删行点亮左侧语义边线
-                                  const rowBg = isAdd || isRemove ? theme.colors.surface2 : theme.colors.surface1; // 通过 surface2/surface1 区分浅态背景，零硬编码 hex
-                                  const prefixChar = isAdd ? "+" : isRemove ? "-" : " "; // 标准单字符前缀
+                                  const leftBarColor = isAdd || isRemove ? lineTone : "transparent";
+                                  const rowBg = isAdd
+                                    ? derived.diffAddBg
+                                    : isRemove
+                                      ? derived.diffRemoveBg
+                                      : derived.surfaceCard;
+                                  const gutterBg = isAdd
+                                    ? addGutterBg
+                                    : isRemove
+                                      ? removeGutterBg
+                                      : "transparent";
+                                  const prefixChar = isAdd ? "+" : isRemove ? "-" : " ";
 
                                   return (
                                     <View
                                       key={`${hunkIdx}-${lineIdx}`}
                                       style={[
                                         diffStyles.diffLineRow,
-                                        { borderLeftColor: borderColor, backgroundColor: rowBg },
+                                        { borderLeftColor: leftBarColor, backgroundColor: rowBg },
                                       ]}
                                     >
-                                      <Text style={[diffStyles.lineNoCol, { color: theme.colors.foregroundMuted }]}>
-                                        {line.oldLine ?? ""}
-                                      </Text>
-                                      <Text style={[diffStyles.lineNoCol, { color: theme.colors.foregroundMuted }]}>
-                                        {line.newLine ?? ""}
-                                      </Text>
-                                      <Text style={[diffStyles.prefixCol, { color: lineTone }]}>{prefixChar}</Text>
-                                      <Text
-                                        style={[
-                                          diffStyles.lineCodeText,
-                                          { color: isAdd || isRemove ? lineTone : theme.colors.foreground },
-                                        ]}
-                                      >
-                                        {line.text}
-                                      </Text>
+                                      <View style={[diffStyles.gutterPair, { backgroundColor: gutterBg }]}>
+                                        <Text style={[diffStyles.lineNoCol, { color: isAdd || isRemove ? lineTone : theme.colors.foregroundMuted }]}>
+                                          {line.oldLine ?? ""}
+                                        </Text>
+                                        <Text style={[diffStyles.lineNoCol, { color: isAdd || isRemove ? lineTone : theme.colors.foregroundMuted }]}>
+                                          {line.newLine ?? ""}
+                                        </Text>
+                                      </View>
+                                      <View style={diffStyles.lineCodeWrap}>
+                                        <Text style={[diffStyles.prefixCol, { color: lineTone }]}>{prefixChar}</Text>
+                                        <Text
+                                          style={[
+                                            diffStyles.lineCodeText,
+                                            { color: isAdd || isRemove ? lineTone : theme.colors.foreground },
+                                          ]}
+                                        >
+                                          {line.text}
+                                        </Text>
+                                      </View>
                                     </View>
                                   );
                                 })}
@@ -585,13 +574,13 @@ export function DiffPreviewContent({ // 可复用结构化 Diff 预览内容区
                             ))}
                           </View>
                         ) : (
-                          <View style={diffStyles.beforeAfterPane}>
+                          <View style={diffStyles.plainDiffPane}>
                             <Text style={[shellStyles.diffCode, { color: theme.colors.foregroundMuted }]}>
                               {file.redactedDiff}
                             </Text>
                           </View>
                         )}
-                      </ScrollView>
+                      </View>
                     )}
                   </View>
                 )}

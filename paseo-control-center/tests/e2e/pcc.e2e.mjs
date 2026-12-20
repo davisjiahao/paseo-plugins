@@ -1435,10 +1435,70 @@ async function fillSettingsInputByTestId(page, testId, value) {
 }
 
 /**
+ * 辅助：按序处理新版 app.paseo.sh 宿主欢迎引导弹窗（onboarding-modal）与插件执行审批弹窗（plugin-execution-approval），
+ * 防止审批弹窗被通用关窗逻辑误关导致客户端插件 bundle 未加载。
+ */
+async function handleHostOnboardingAndPluginApproval(page, maxWaitMs = 6_000) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    let acted = false;
+    const onboardingModal = page.locator('[data-testid="onboarding-modal"]').first();
+    if (await onboardingModal.isVisible().catch(() => false)) {
+      const skipBtn = onboardingModal.getByText(/跳过设置|Skip/i).first();
+      if (await skipBtn.isVisible().catch(() => false)) {
+        await skipBtn.click();
+        await onboardingModal.waitFor({ state: "hidden", timeout: 8_000 }).catch(() => undefined);
+        await page.waitForTimeout(300);
+        acted = true;
+      }
+    }
+
+    const approvalModal = page.locator('[data-testid="plugin-execution-approval"]').first();
+    const allowBtn = page.locator('[data-testid="plugin-execution-approval-allow"]').first();
+    if (await allowBtn.isVisible().catch(() => false)) {
+      await allowBtn.click();
+      await approvalModal.waitFor({ state: "hidden", timeout: 8_000 }).catch(() => undefined);
+      await page.waitForTimeout(500);
+      acted = true;
+    }
+
+    const sidebarVisible = await page
+      .locator('[data-testid="pcc-sidebar-entry"]')
+      .first()
+      .isVisible()
+      .catch(() => false);
+    const onboardingVisible = await onboardingModal.isVisible().catch(() => false);
+    const approvalVisible = await approvalModal.isVisible().catch(() => false);
+    if (sidebarVisible && !onboardingVisible && !approvalVisible) break;
+    if (!acted) {
+      await page.waitForTimeout(250);
+    }
+  }
+}
+
+/**
  * 辅助：关闭 Paseo Web App 当前打开的顶层浮层（如首次欢迎引导遮罩或 Settings 弹窗），防止遮挡侧边栏点击。
+ * 注意：若当前存在插件执行审批弹窗，优先点击允许而非误点关闭。
  */
 async function dismissOverlayIfPresent(page) {
   for (let round = 0; round < 3; round += 1) {
+    const allowBtn = page.locator('[data-testid="plugin-execution-approval-allow"]').first();
+    if (await allowBtn.isVisible().catch(() => false)) {
+      await allowBtn.click().catch(() => undefined);
+      await page.locator('[data-testid="plugin-execution-approval"]').first().waitFor({ state: "hidden", timeout: 8_000 }).catch(() => undefined);
+      await page.waitForTimeout(350);
+      continue;
+    }
+    const onboardingModal = page.locator('[data-testid="onboarding-modal"]').first();
+    if (await onboardingModal.isVisible().catch(() => false)) {
+      const skipBtn = onboardingModal.getByText(/跳过设置|Skip/i).first();
+      if (await skipBtn.isVisible().catch(() => false)) {
+        await skipBtn.click().catch(() => undefined);
+        await onboardingModal.waitFor({ state: "hidden", timeout: 8_000 }).catch(() => undefined);
+        await page.waitForTimeout(350);
+        continue;
+      }
+    }
     const closeBtn = page
       .locator('#overlay-root [aria-label="关闭"], #overlay-root [aria-label="Close" i], #overlay-root button[aria-label*="关闭"], #overlay-root button[aria-label*="Close" i]')
       .first();
@@ -1447,8 +1507,15 @@ async function dismissOverlayIfPresent(page) {
     await closeBtn.click({ force: true }).catch(() => undefined);
     await page.waitForTimeout(350);
   }
-  await page.keyboard.press("Escape").catch(() => undefined);
-  await page.waitForTimeout(250);
+  const approvalStillVisible = await page
+    .locator('[data-testid="plugin-execution-approval"]')
+    .first()
+    .isVisible()
+    .catch(() => false);
+  if (!approvalStillVisible) {
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await page.waitForTimeout(250);
+  }
 }
 
 /**
@@ -1485,6 +1552,7 @@ async function closeSettingsToMain(page) {
     const closed = await clickFirstVisible(
       page,
       [
+        (p) => p.locator('[data-testid="settings-back-to-workspace"]'),
         (p) => p.locator('[aria-label*="关闭设置" i], [aria-label*="Close Settings" i]'),
         (p) => p.getByText(/^返回$|^Back$/i),
         (p) => p.getByRole("button", { name: /^完成$|^Done$|^关闭设置$/i }),
@@ -1995,7 +2063,8 @@ async function main() {
 
     await page.waitForFunction(() => !window.location.pathname.includes("/welcome"), null, { timeout: 25_000 });
     await page.waitForTimeout(800);
-    await dismissOverlayIfPresent(page); // 关闭首次访问新建 Chrome profile 可能弹出的欢迎/更新浮层
+    await handleHostOnboardingAndPluginApproval(page); // 先跳过新版宿主引导并放行插件执行审批，避免被通用关窗误拒
+    await dismissOverlayIfPresent(page); // 关闭首次访问新建 Chrome profile 可能弹出的其他浮层
     postLoginTracking = true; // 登录完成且进入主工作区，开启插件全周期 0 consoleError 强校验
 
     // ==================== 闭环 1：唯一侧边栏入口 + 方案 A 精简顶栏 + 诊断抽屉 + 5-Tab ====================
@@ -2963,8 +3032,23 @@ async function main() {
       !httpAuditEval.passed ||
       diskLeaks.length > 0
     ) {
+      report.steps.zeroLeakAudit = {
+        status: "FAIL",
+        screensScanned: screenAudits.length,
+        wsSentFrameCount: wsSentFrames.length,
+        wsRecvFrameCount: wsReceivedFrames.length,
+        httpResponsesScanned: httpAuditEval.bodiesScanned,
+        httpAuditStatus: httpAuditEval.status,
+        httpAuditReasons: httpAuditEval.reasons,
+        httpCaptureStats: httpAuditEval.stats,
+        domLeaks: totalScreenLeaks,
+        wsSentLeaks: wsSentLeaks.length,
+        wsRecvLeaks: wsRecvLeaks.length,
+        httpLeaks: httpLeaks.length,
+        diskLeaks: diskLeaks.length,
+      };
       throw new Error(
-        `检测到敏感凭据泄露或 HTTP/SSE 审计失败: screens=${totalScreenLeaks}, wsSent=${wsSentLeaks.length}, wsRecv=${wsRecvLeaks.length}, httpStatus=${httpAuditEval.status}, httpReasons=${JSON.stringify(httpAuditEval.reasons)}, httpLeaks=${httpLeaks.length}, disk=${diskLeaks.length}, diskDetails=${JSON.stringify(diskLeaks)}`,
+        `检测到敏感凭据泄露或 HTTP/SSE 审计失败: screens=${totalScreenLeaks}, wsSent=${wsSentLeaks.length}, wsRecv=${wsRecvLeaks.length}, httpStatus=${httpAuditEval.status}, httpReasons=${JSON.stringify(httpAuditEval.reasons)}, httpFailedMeta=${JSON.stringify(httpAuditEval.stats.failedMeta)}, httpLeaks=${httpLeaks.length}, disk=${diskLeaks.length}, diskDetails=${JSON.stringify(diskLeaks)}`,
       );
     }
 

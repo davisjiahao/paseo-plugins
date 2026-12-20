@@ -1,89 +1,124 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from "react"; // 引入 React 状态、Reducer、引用与副作用钩子
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react"; // 引入 React 状态、Reducer、引用、记忆化与副作用钩子
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native"; // 引入纯 React Native 基础组件与视口尺寸钩子（无 DOM lib）
 import { useRpc } from "@getpaseo/plugin/client"; // 引入 Paseo 强类型 RPC 钩子
-import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui"; // 引入宿主统一 Modal、输入框、图标与吐司组件
+import { Icon, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui"; // 引入宿主统一 Modal、ScrollView、复制、图标与吐司组件
 import {
   hooksListRpc,
   hooksPreviewCliGroupRpc,
   hooksTogglePaseoRuleRpc,
   hooksUpdateCliGroupRpc,
 } from "../../../shared/rpc"; // 引入 Hooks 列表、保存前 Diff 预览、受控写入与规则启停 RPC 契约
-import type { ClientTabProps } from "../../../shared/types"; // 引入 Tab 统一属性契约
+import type { ClientTabProps } from "../../../shared/types"; // 引入 Tab 统一属性契约（含真实 layout）
 import { ConfirmModal } from "../../shell/ConfirmModal"; // 引入可复用破坏性操作二次确认弹窗
 import { DiffPreviewContent } from "../../shell/DiffPreviewContent"; // 引入可复用脱敏结构化 Diff 预览组件
+import {
+  EmptyState,
+  IconActionButton,
+  LoadingSkeleton,
+  SegmentedControl,
+  StatusPill,
+  ToggleSwitch,
+} from "../../shell/primitives"; // 引入 T01 公共无重描边 UI 原语
+import { derivePccTheme } from "../../shell/theme-derive"; // 引入亮/暗派生色引擎
 import {
   PCC_FONT_SIZE,
   PCC_FONT_WEIGHT,
   PCC_RADIUS,
   PCC_SPACING,
   isCompactViewport,
-  resolveThemeToneColor,
-} from "../../shell/tokens"; // 引入全站共享设计 Token、紧凑视口判断与语义色解析器（零硬编码静态 hex）
+} from "../../shell/tokens"; // 引入全站共享设计 Token 与响应式紧凑断点判断
+import { CliHookGroupCard } from "./CliHookGroupCard"; // 引入抽离后的 CLI Hook 单组子卡组件
 import {
-  HOOK_EVENT_PRESETS,
+  HOOK_LOG_LEVEL_OPTIONS,
   buildHookUpdateSubmitPayload,
   canConfirmHookPreviewSave,
+  classifyHookLogLevel,
+  computeHookLogLevelCounts,
   createEmptyStructuredHookEntryDraft,
   createInitialHookPreviewModalState,
+  filterHookLogs,
   formDraftsToHookEntries,
   formatHookEntriesJson,
-  getHookGroupOwnerMeta,
+  formatHookLogCopyText,
   getPaseoLogStatusMeta,
   getPaseoRuleToggleMeta,
+  groupCliHookGroupsByTarget,
   hookEntriesToFormDrafts,
   hookPreviewModalReducer,
   parseHookEntriesJson,
   switchHookEditorMode,
   type CliHookGroupItem,
+  type CliHookTargetId,
   type HookEditorMode,
+  type HookLogLevelFilter,
   type HookPreviewActionKind,
   type PaseoLogItem,
   type PaseoRuleItem,
   type StructuredHookEntryDraft,
-} from "./hooks-tab-helpers"; // 引入 HooksTab 纯 TS 状态机与表单转换辅助函数
+} from "./hooks-tab-helpers"; // 引入 HooksTab 纯 TS 状态机、按 CLI 归组、日志分级筛选与表单转换助手
 import { RetirementPanel } from "./RetirementPanel"; // 引入 Magpie 安全退场清单面板
 
-// 改动原因：升级 HooksTab（T05b）：接入 tokens.ts 统一样式/断点与全中文标签、移除重复刷新按钮挂接 registerRefresh、CLI 用户组升级结构化条目表单+高级 JSON 切换、保存/清空走 preview_cli_group + DiffPreviewContent + 锚点防漂移重预览、清空经 ConfirmModal 二次确认；影响范围：client/tabs/hooks/HooksTab.tsx
+// 改动原因：T03b 全面升级 HooksTab：接入真实 layout 与 derivePccTheme、补齐首屏 LoadingSkeleton 与错误重试横幅、CLI Hooks 按目标 CLI 归组可折叠并抽离 CliHookGroupCard 降权硬锁组、Paseo 规则接入 ToggleSwitch、执行日志默认折叠并支持级别筛选与一键复制、预览弹窗改为 Modal.Content scrollable={false} 单滚布局；影响范围：client/tabs/hooks/HooksTab.tsx
 
-export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefresh }: ClientTabProps) { // Hooks & Magpie Retirement Tab 主组件
-  const toast = useToast(); // 宿主提示吐司
-  const { width: windowWidth } = useWindowDimensions(); // 监听当前视口宽度
-  const isCompact = isCompactViewport(undefined, windowWidth); // 统一响应式紧凑视口判断
+export function HooksTab({
+  theme,
+  layout,
+  runtimeStatus,
+  onRefreshRuntime,
+  registerRefresh,
+}: ClientTabProps) { // Hooks & Magpie Retirement Tab 主组件
+  const toast = useToast();
+  const { width: windowWidth } = useWindowDimensions();
+  const isCompact = isCompactViewport(layout, windowWidth); // 接入真实宿主 layout 与窗口宽度双重断点
+  const derived = useMemo(() => derivePccTheme(theme), [theme]);
 
-  const fetchHooksList = useRpc(hooksListRpc); // 绑定 pcc.hooks.list 只读拉取 RPC
-  const fetchHookPreview = useRpc(hooksPreviewCliGroupRpc); // 绑定 pcc.hooks.preview_cli_group 保存前 Diff 预览 RPC
-  const updateCliGroup = useRpc(hooksUpdateCliGroupRpc); // 绑定 pcc.hooks.update_cli_group 受控写入 RPC
-  const togglePaseoRule = useRpc(hooksTogglePaseoRuleRpc); // 绑定 pcc.hooks.toggle_paseo_rule 启停 RPC
+  const fetchHooksList = useRpc(hooksListRpc);
+  const fetchHookPreview = useRpc(hooksPreviewCliGroupRpc);
+  const updateCliGroup = useRpc(hooksUpdateCliGroupRpc);
+  const togglePaseoRule = useRpc(hooksTogglePaseoRuleRpc);
 
-  const [cliGroups, setCliGroups] = useState<CliHookGroupItem[]>([]); // 5 CLI 本地 Hooks 分组列表
-  const [paseoRules, setPaseoRules] = useState<PaseoRuleItem[]>([]); // Paseo 生命周期规则列表
-  const [recentLogs, setRecentLogs] = useState<PaseoLogItem[]>([]); // Paseo 环状脱敏执行日志
+  const [cliGroups, setCliGroups] = useState<CliHookGroupItem[]>([]);
+  const [paseoRules, setPaseoRules] = useState<PaseoRuleItem[]>([]);
+  const [recentLogs, setRecentLogs] = useState<PaseoLogItem[]>([]);
+  const [loading, setLoading] = useState(true); // 首屏加载态（驱动骨架屏）
+  const [initialLoaded, setInitialLoaded] = useState(false); // 标记首屏是否完成过一次加载
+  const [loadError, setLoadError] = useState<string | null>(null); // 加载失败横幅错误文案
 
-  const [editingGroupId, setEditingGroupId] = useState<string | null>(null); // 当前处于编辑态的用户组 ID
-  const [editorMode, setEditorMode] = useState<HookEditorMode>("structured"); // 当前编辑模式（默认结构化表单，可切高级 JSON）
-  const [structuredDrafts, setStructuredDrafts] = useState<StructuredHookEntryDraft[]>([]); // 结构化表单草稿列表
-  const [draftJson, setDraftJson] = useState(""); // 高级 JSON 草稿文本
-  const [editError, setEditError] = useState<string | null>(null); // 表单校验或模式切换错误提示
+  // 按目标 CLI 归组折叠态（默认全展，保障首次进入即可直接可见用户组编辑按钮与 herdr 硬锁徽标）
+  const [collapsedTargets, setCollapsedTargets] = useState<ReadonlySet<CliHookTargetId>>(
+    () => new Set<CliHookTargetId>(),
+  );
+  // Paseo 执行日志默认折叠，展开后支持按级别筛选与单条复制
+  const [logsExpanded, setLogsExpanded] = useState(false);
+  const [logLevelFilter, setLogLevelFilter] = useState<HookLogLevelFilter>("all");
 
-  const [confirmClearGroup, setConfirmClearGroup] = useState<CliHookGroupItem | null>(null); // 待二次确认清空的用户组
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [editorMode, setEditorMode] = useState<HookEditorMode>("structured");
+  const [structuredDrafts, setStructuredDrafts] = useState<StructuredHookEntryDraft[]>([]);
+  const [draftJson, setDraftJson] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const [confirmClearGroup, setConfirmClearGroup] = useState<CliHookGroupItem | null>(null);
   const [previewState, dispatchPreview] = useReducer(
     hookPreviewModalReducer,
     undefined,
     createInitialHookPreviewModalState,
-  ); // 保存前 Diff 预览弹窗状态机
-  const previewOpIdRef = useRef(0); // 同步持有单调递增预览代际号，防 React 批处理窗口内旧回包解锁确认按钮
-  const previewOpenRef = useRef(false); // 同步持有预览弹窗打开态，关闭后立即拦截一切在途预览回包
-  const previewGroupRef = useRef<CliHookGroupItem | null>(null); // 记录当前预览关联的用户组元数据
+  );
+  const previewOpIdRef = useRef(0);
+  const previewOpenRef = useRef(false);
+  const previewGroupRef = useRef<CliHookGroupItem | null>(null);
 
-  const [retirementRefreshToken, setRetirementRefreshToken] = useState(0); // 联动 Magpie 退场面板刷新序号
+  const [retirementRefreshToken, setRetirementRefreshToken] = useState(0);
 
   const loadHooks = useCallback(async () => { // 只读刷新双层 Hooks 与退场清单（挂接顶栏统一刷新入口）
+    setLoading(true);
+    setLoadError(null);
     try {
       const res = await fetchHooksList({});
       setCliGroups(res.cliGroups);
       setPaseoRules(res.paseoRules);
       setRecentLogs(res.recentLogs);
-      setRetirementRefreshToken((n) => n + 1); // 同步刷新下方 Magpie 退场清单
+      setRetirementRefreshToken((n) => n + 1);
       setEditingGroupId((prevId) => {
         if (!prevId) return null;
         const matched = res.cliGroups.find((g) => g.groupId === prevId);
@@ -91,7 +126,12 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
         return matched && !matched.locked ? prevId : null;
       });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "加载 Hooks 列表失败");
+      const msg = err instanceof Error ? err.message : "加载 Hooks 列表失败";
+      setLoadError(msg);
+      toast.error(msg);
+    } finally {
+      setLoading(false);
+      setInitialLoaded(true);
     }
   }, [fetchHooksList, toast]);
 
@@ -103,10 +143,22 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     return registerRefresh?.(loadHooks);
   }, [loadHooks, registerRefresh]);
 
+  const toggleTargetCollapsed = useCallback((targetId: CliHookTargetId) => { // 切换单个 CLI 归组折叠态
+    setCollapsedTargets((prev) => {
+      const next = new Set(prev);
+      if (next.has(targetId)) {
+        next.delete(targetId);
+      } else {
+        next.add(targetId);
+      }
+      return next;
+    });
+  }, []);
+
   const handleStartEdit = useCallback((group: CliHookGroupItem) => { // 打开非锁定用户组的结构化编辑器（锁定组绝不响应）
-    if (group.locked) return; // UI 层第一道硬锁守卫
+    if (group.locked) return;
     setEditingGroupId(group.groupId);
-    setEditorMode("structured"); // 默认进入结构化条目表单
+    setEditorMode("structured");
     setStructuredDrafts(hookEntriesToFormDrafts(group.entries));
     setDraftJson(formatHookEntriesJson(group.entries));
     setEditError(null);
@@ -135,8 +187,11 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     [draftJson, editorMode, structuredDrafts],
   );
 
-  const handleUpdateDraftField = useCallback( // 更新单条结构化 Hook 草稿字段（保留全部未知扩展字段）
-    (entryId: string, patch: Partial<Pick<StructuredHookEntryDraft, "event" | "matcher" | "command">>) => {
+  const handleUpdateDraftField = useCallback(
+    (
+      entryId: string,
+      patch: Partial<Pick<StructuredHookEntryDraft, "event" | "matcher" | "command">>,
+    ) => {
       setStructuredDrafts((prev) =>
         prev.map((item) => (item.id === entryId ? { ...item, ...patch } : item)),
       );
@@ -145,13 +200,23 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     [],
   );
 
-  const handleAddDraftEntry = useCallback((targetId?: CliHookGroupItem["targetId"]) => { // 在结构化表单末尾追加一条对齐当前 CLI 格式的空白 Hook 条目
+  const handleAddDraftEntry = useCallback((targetId?: CliHookGroupItem["targetId"]) => {
     setStructuredDrafts((prev) => [...prev, createEmptyStructuredHookEntryDraft(prev.length, targetId)]);
     setEditError(null);
   }, []);
 
-  const handleRemoveDraftEntry = useCallback((entryId: string) => { // 从结构化表单移除指定条目
+  const handleRemoveDraftEntry = useCallback((entryId: string) => {
     setStructuredDrafts((prev) => prev.filter((item) => item.id !== entryId));
+    setEditError(null);
+  }, []);
+
+  const handleChangeDraftJson = useCallback((text: string) => {
+    setDraftJson(text);
+    setEditError(null);
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingGroupId(null);
     setEditError(null);
   }, []);
 
@@ -171,7 +236,7 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
           entries: params.entries,
         });
         if (previewOpIdRef.current !== params.opId || !previewOpenRef.current) {
-          return; // 同步 ref 丢弃过期或弹窗已关闭后到达的旧预览回包
+          return;
         }
         if (!res.ok) {
           dispatchPreview({
@@ -208,13 +273,13 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     [fetchHookPreview],
   );
 
-  const openHookPreview = useCallback( // 打开保存/清空前 Diff 预览弹窗并触发 pcc.hooks.preview_cli_group
+  const openHookPreview = useCallback(
     async (params: {
       readonly group: CliHookGroupItem;
       readonly action: HookPreviewActionKind;
       readonly entries: Array<Record<string, unknown>>;
     }) => {
-      if (params.group.locked) return; // 硬锁组严禁进入预览与写入链路
+      if (params.group.locked) return;
       const nextOpId = previewOpIdRef.current + 1;
       previewOpIdRef.current = nextOpId;
       previewOpenRef.current = true;
@@ -239,7 +304,7 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     [executePreviewRequest],
   );
 
-  const handleRepreview = useCallback(async () => { // 遇到 PREVIEW_STALE / PREVIEW_PAYLOAD_MISMATCH 时弹窗内原地重新预览
+  const handleRepreview = useCallback(async () => {
     if (!previewOpenRef.current || !previewState.groupId || !previewState.targetId) return;
     const nextOpId = previewOpIdRef.current + 1;
     previewOpIdRef.current = nextOpId;
@@ -253,18 +318,24 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
       action: previewState.action,
       entries: previewState.entries,
     });
-  }, [executePreviewRequest, previewState.action, previewState.entries, previewState.groupId, previewState.targetId]);
+  }, [
+    executePreviewRequest,
+    previewState.action,
+    previewState.entries,
+    previewState.groupId,
+    previewState.targetId,
+  ]);
 
-  const handleClosePreviewModal = useCallback(() => { // 关闭 Diff 预览弹窗并立即作废在途请求（零写入）
+  const handleClosePreviewModal = useCallback(() => {
     previewOpIdRef.current += 1;
     previewOpenRef.current = false;
     previewGroupRef.current = null;
     dispatchPreview({ type: "CLOSE" });
   }, []);
 
-  const handleRequestPreviewSave = useCallback( // 点击编辑区「保存」：校验草稿并强制先走 Diff 预览（不直接落盘）
+  const handleRequestPreviewSave = useCallback(
     (group: CliHookGroupItem) => {
-      if (group.locked) return; // 二次前端硬锁守卫
+      if (group.locked) return;
       let entriesToSave: Array<Record<string, unknown>>;
       if (editorMode === "structured") {
         entriesToSave = formDraftsToHookEntries(structuredDrafts);
@@ -286,7 +357,7 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     [draftJson, editorMode, openHookPreview, structuredDrafts],
   );
 
-  const handleConfirmPreviewSave = useCallback(async () => { // 确认 Diff 预览后透传 expectedFileSha256 与 expectedPreviewDigest 执行写盘
+  const handleConfirmPreviewSave = useCallback(async () => {
     const payload = buildHookUpdateSubmitPayload(previewState);
     if (!payload) return;
     if (previewGroupRef.current?.locked) return;
@@ -308,7 +379,9 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
         dispatchPreview({ type: "SUBMIT_SUCCEEDED" });
 
         const actionVerb = payload.action === "delete" ? "清空" : "保存";
-        toast.show(`已${actionVerb}用户组 ${payload.groupId}（写前快照 ${res.snapshotId}）`, { variant: "success" });
+        toast.show(`已${actionVerb}用户组 ${payload.groupId}（写前快照 ${res.snapshotId}）`, {
+          variant: "success",
+        });
         if (editingGroupId === payload.groupId) {
           setEditingGroupId(null);
           setEditError(null);
@@ -333,7 +406,7 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     }
   }, [editingGroupId, loadHooks, onRefreshRuntime, previewState, toast, updateCliGroup]);
 
-  const handleTogglePaseoRule = useCallback( // 切换 Paseo 生命周期规则启停状态
+  const handleTogglePaseoRule = useCallback(
     async (rule: PaseoRuleItem) => {
       try {
         const nextEnabled = !rule.enabled;
@@ -351,625 +424,430 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
     [loadHooks, toast, togglePaseoRule],
   );
 
+  const handleCopyLog = useCallback(
+    (log: PaseoLogItem) => {
+      const text = formatHookLogCopyText(log);
+      void copyText(text)
+        .then(() => {
+          toast.show(`已复制 ${log.ruleId} 执行日志`, { variant: "success" });
+        })
+        .catch(() => {
+          toast.error("复制日志失败，请手动复制");
+        });
+    },
+    [toast],
+  );
+
+  const targetGroups = useMemo(() => groupCliHookGroupsByTarget(cliGroups), [cliGroups]);
+  const logLevelCounts = useMemo(() => computeHookLogLevelCounts(recentLogs), [recentLogs]);
+  const visibleLogs = useMemo(
+    () => filterHookLogs(recentLogs, logLevelFilter).slice(-20).reverse(),
+    [logLevelFilter, recentLogs],
+  );
+  const logFilterItems = useMemo(
+    () =>
+      HOOK_LOG_LEVEL_OPTIONS.map((opt) => ({
+        value: opt.id,
+        label: opt.label,
+        count: logLevelCounts[opt.id],
+        testID: `pcc-paseo-logs-filter-${opt.id}`,
+      })),
+    [logLevelCounts],
+  );
+
   const previewCanConfirm = canConfirmHookPreviewSave(previewState);
   const previewIsDelete = previewState.action === "delete";
+  const previewBusy = previewState.previewLoading || previewState.submitting;
 
   return (
     <View testID="pcc-tab-panel-hooks" style={styles.root}>
-      {/* ==================== 1. CLI 本地 Hooks 层（结构化编辑 + herdr/external-unknown/Pi 硬锁） ==================== */}
+      {/* ==================== 0. 首屏错误重试横幅 ==================== */}
+      {loadError && (
+        <View
+          testID="pcc-hooks-load-error-banner"
+          accessibilityRole="alert"
+          style={[
+            styles.errorRetryBanner,
+            {
+              backgroundColor: derived.tintDanger,
+              borderColor: derived.borderSubtle,
+            },
+          ]}
+        >
+          <View style={styles.errorRetryText}>
+            <Text style={[styles.groupTitle, { color: theme.colors.statusDanger }]}>
+              加载 Hooks 配置失败
+            </Text>
+            <Text style={[styles.captionText, { color: theme.colors.foreground }]}>
+              {loadError}
+            </Text>
+          </View>
+          <Pressable
+            testID="pcc-hooks-retry-btn"
+            accessibilityRole="button"
+            onPress={() => {
+              void loadHooks();
+            }}
+            style={({ pressed }) => [
+              styles.softBtn,
+              { backgroundColor: theme.colors.surface1, opacity: pressed ? 0.8 : 1 },
+            ]}
+          >
+            <Icon name="RefreshCw" size={13} color={theme.colors.foreground} />
+            <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>重试</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {/* ==================== 1. CLI 本地 Hooks 层（按 CLI 归组可折叠 + 硬锁降权） ==================== */}
       <View
         style={[
           styles.sectionCard,
-          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          {
+            borderColor: derived.borderSubtle,
+            backgroundColor: theme.colors.surface1,
+          },
         ]}
       >
         <View style={styles.headerRow}>
           <View style={styles.titleGroup}>
-            <Icon name="Webhook" size={18} color={theme.colors.accent} />
+            <Icon name="Webhook" size={17} color={theme.colors.accent} />
             <View style={{ flexShrink: 1 }}>
               <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-                CLI 本地 Hooks（受管保护组默认只读硬锁）
+                CLI 本地 Hooks
               </Text>
-              <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-                编辑或清空用户组均须先预览 Diff 并自动拍摄写前快照；herdr、未知外部组与 Pi 独立扩展文件 100% 原样保留
+              <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                按 CLI 归组管理；保存或清空用户组均先预览 Diff 并自动拍摄写前快照，herdr / 外部未知 / Pi 扩展文件只读硬锁保护
               </Text>
             </View>
           </View>
         </View>
 
-        {cliGroups.length === 0 ? (
-          <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-            当前沙箱或本机 5 CLI 路径下未发现本地 Hooks 配置。
-          </Text>
+        {loading && !initialLoaded ? (
+          <LoadingSkeleton
+            theme={theme}
+            cardCount={3}
+            compact={isCompact}
+            testID="pcc-hooks-loading-skeleton"
+          />
+        ) : targetGroups.length === 0 ? (
+          <EmptyState
+            theme={theme}
+            icon="Webhook"
+            title="未发现本地 CLI Hooks 配置"
+            description="当前沙箱或本机 5 CLI 路径下暂未检测到本地 Hooks 分组。"
+            actionLabel="重新扫描"
+            actionTestID="pcc-hooks-empty-rescan-btn"
+            onAction={() => {
+              void loadHooks();
+            }}
+            testID="pcc-hooks-empty"
+          />
         ) : (
-          cliGroups.map((group) => {
-            const isEditing = editingGroupId === group.groupId && !group.locked;
-            const ownerMeta = getHookGroupOwnerMeta(group.owner);
-            const ownerColor = resolveThemeToneColor(theme, ownerMeta.tone);
-            return (
-              <View
-                key={group.groupId}
-                testID={`pcc-hook-group-${group.groupId}`}
-                style={[
-                  styles.groupCard,
-                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-                ]}
-              >
-                <View style={styles.headerRow}>
-                  <View style={styles.titleGroup}>
-                    <Text style={[styles.groupTitle, { color: theme.colors.foreground }]}>
-                      {group.groupId}
-                    </Text>
-                    <View
-                      testID={`pcc-hook-owner-badge-${group.groupId}`}
-                      style={[
-                        styles.badge,
-                        { borderColor: ownerColor, backgroundColor: theme.colors.surface2 },
-                      ]}
-                    >
-                      <Text style={[styles.badgeText, { color: ownerColor }]}>{ownerMeta.label}</Text>
-                    </View>
-
-                    {group.locked && (
-                      <View
-                        testID={`pcc-hook-lock-badge-${group.groupId}`}
-                        style={[
-                          styles.badge,
-                          styles.lockBadge,
-                          { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 },
-                        ]}
-                      >
-                        <Icon name="Lock" size={11} color={theme.colors.statusDanger} />
-                        <Text style={[styles.badgeText, { color: theme.colors.statusDanger }]}>
-                          只读硬锁
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-
-                  <View style={styles.actionRow}>
-                    <Pressable
-                      testID={`pcc-hook-edit-btn-${group.groupId}`}
-                      accessibilityRole="button"
-                      accessibilityState={{ disabled: group.locked }}
-                      disabled={group.locked}
-                      onPress={() => handleStartEdit(group)}
-                      style={[
-                        styles.button,
-                        {
-                          borderColor: group.locked ? theme.colors.border : theme.colors.accent,
-                          backgroundColor: theme.colors.surface2,
-                          opacity: group.locked ? 0.45 : 1,
-                        },
-                      ]}
-                    >
-                      <Icon
-                        name="Edit"
-                        size={13}
-                        color={group.locked ? theme.colors.foregroundMuted : theme.colors.accent}
-                      />
-                      <Text
-                        style={[
-                          styles.buttonText,
-                          { color: group.locked ? theme.colors.foregroundMuted : theme.colors.accent },
-                        ]}
-                      >
-                        编辑
-                      </Text>
-                    </Pressable>
-
-                    <Pressable
-                      testID={`pcc-hook-delete-btn-${group.groupId}`}
-                      accessibilityRole="button"
-                      accessibilityState={{ disabled: group.locked || previewState.submitting }}
-                      disabled={group.locked || previewState.submitting}
-                      onPress={() => {
-                        if (group.locked) return; // 受保护组与 Pi 硬锁禁止触发清空弹窗
-                        setConfirmClearGroup(group);
-                      }}
-                      style={[
-                        styles.button,
-                        {
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface2,
-                          opacity: group.locked ? 0.45 : 1,
-                        },
-                      ]}
-                    >
-                      <Icon
-                        name="Trash2"
-                        size={13}
-                        color={group.locked ? theme.colors.foregroundMuted : theme.colors.statusDanger}
-                      />
-                      <Text
-                        style={[
-                          styles.buttonText,
-                          { color: group.locked ? theme.colors.foregroundMuted : theme.colors.statusDanger },
-                        ]}
-                      >
-                        清空用户组
-                      </Text>
-                    </Pressable>
-                  </View>
-                </View>
-
-                <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-                  文件：{group.filePath} · 条目数：{group.entries.length}
-                </Text>
-                {group.reason && (
-                  <Text
-                    style={[
-                      styles.subText,
-                      { color: group.locked ? theme.colors.statusWarning : theme.colors.foregroundMuted },
+          <View style={styles.targetList}>
+            {targetGroups.map((targetGroup) => {
+              const isCollapsed = collapsedTargets.has(targetGroup.targetId);
+              return (
+                <View
+                  key={targetGroup.targetId}
+                  testID={`pcc-hook-target-section-${targetGroup.targetId}`}
+                  style={[
+                    styles.targetSection,
+                    {
+                      borderColor: derived.borderSubtle,
+                      backgroundColor: theme.colors.surface0,
+                    },
+                  ]}
+                >
+                  <Pressable
+                    testID={`pcc-hook-target-toggle-${targetGroup.targetId}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: !isCollapsed }}
+                    onPress={() => toggleTargetCollapsed(targetGroup.targetId)}
+                    style={({ pressed }) => [
+                      styles.targetHeader,
+                      { opacity: pressed ? 0.82 : 1 },
                     ]}
                   >
-                    {group.reason}
-                  </Text>
-                )}
-
-                {isEditing && (
-                  <View
-                    style={[
-                      styles.editorBox,
-                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                    ]}
-                  >
-                    {/* 结构化条目表单 / 高级 JSON 切换开关 */}
-                    <View style={styles.headerRow}>
-                      <View
-                        style={[
-                          styles.modeGroup,
-                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-                        ]}
-                      >
-                        <Pressable
-                          testID={`pcc-hook-mode-structured-${group.groupId}`}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: editorMode === "structured" }}
-                          onPress={() => handleSwitchEditorMode("structured")}
-                          style={[
-                            styles.modePill,
-                            {
-                              backgroundColor:
-                                editorMode === "structured" ? theme.colors.surface2 : theme.colors.surface0,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.modePillText,
-                              {
-                                color:
-                                  editorMode === "structured"
-                                    ? theme.colors.accent
-                                    : theme.colors.foregroundMuted,
-                              },
-                            ]}
-                          >
-                            结构化表单
-                          </Text>
-                        </Pressable>
-
-                        <Pressable
-                          testID={`pcc-hook-mode-json-${group.groupId}`}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: editorMode === "json" }}
-                          onPress={() => handleSwitchEditorMode("json")}
-                          style={[
-                            styles.modePill,
-                            {
-                              backgroundColor:
-                                editorMode === "json" ? theme.colors.surface2 : theme.colors.surface0,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.modePillText,
-                              {
-                                color:
-                                  editorMode === "json" ? theme.colors.accent : theme.colors.foregroundMuted,
-                              },
-                            ]}
-                          >
-                            高级 JSON
-                          </Text>
-                        </Pressable>
-                      </View>
-
-                      {editorMode === "structured" && (
-                        <Pressable
-                          testID={`pcc-hook-entry-add-${group.groupId}`}
-                          accessibilityRole="button"
-                          onPress={() => handleAddDraftEntry(group.targetId)}
-                          style={[
-                            styles.button,
-                            { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface0 },
-                          ]}
-                        >
-                          <Icon name="Plus" size={13} color={theme.colors.accent} />
-                          <Text style={[styles.buttonText, { color: theme.colors.accent }]}>新增条目</Text>
-                        </Pressable>
+                    <View style={styles.titleGroup}>
+                      <Icon
+                        name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                        size={14}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text style={[styles.targetTitle, { color: theme.colors.foreground }]}>
+                        {targetGroup.displayName}
+                      </Text>
+                      <StatusPill
+                        theme={theme}
+                        label={`${targetGroup.totalCount} 组 · ${targetGroup.entryCount} 条`}
+                        tone="muted"
+                        showDot={false}
+                      />
+                      {targetGroup.editableCount > 0 && (
+                        <StatusPill
+                          theme={theme}
+                          label={`${targetGroup.editableCount} 可编辑`}
+                          tone="success"
+                        />
+                      )}
+                      {targetGroup.lockedCount > 0 && (
+                        <StatusPill
+                          theme={theme}
+                          label={`${targetGroup.lockedCount} 只读硬锁`}
+                          tone="muted"
+                          showDot={false}
+                        />
                       )}
                     </View>
+                  </Pressable>
 
-                    {editorMode === "structured" ? (
-                      <View testID={`pcc-hook-structured-editor-${group.groupId}`} style={styles.draftList}>
-                        {structuredDrafts.length === 0 ? (
-                          <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-                            当前用户组暂无条目；点击「新增条目」添加，或直接点击「预览并保存」清空。
-                          </Text>
-                        ) : (
-                          structuredDrafts.map((draft, idx) => {
-                            const extraCount = Object.keys(draft.extraFields).length;
-                            return (
-                              <View
-                                key={draft.id}
-                                testID={`pcc-hook-entry-card-${group.groupId}-${idx}`}
-                                style={[
-                                  styles.entryCard,
-                                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-                                ]}
-                              >
-                                <View style={styles.headerRow}>
-                                  <View style={styles.titleGroup}>
-                                    <Text style={[styles.entryTitle, { color: theme.colors.foreground }]}>
-                                      条目 #{idx + 1}
-                                    </Text>
-                                    {extraCount > 0 && (
-                                      <View
-                                        style={[
-                                          styles.badge,
-                                          {
-                                            borderColor: theme.colors.border,
-                                            backgroundColor: theme.colors.surface2,
-                                          },
-                                        ]}
-                                      >
-                                        <Text
-                                          style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}
-                                        >
-                                          含 {extraCount} 个扩展字段（自动保留）
-                                        </Text>
-                                      </View>
-                                    )}
-                                  </View>
-
-                                  <Pressable
-                                    testID={`pcc-hook-entry-remove-${group.groupId}-${idx}`}
-                                    accessibilityRole="button"
-                                    onPress={() => handleRemoveDraftEntry(draft.id)}
-                                    style={[
-                                      styles.compactButton,
-                                      {
-                                        borderColor: theme.colors.border,
-                                        backgroundColor: theme.colors.surface2,
-                                      },
-                                    ]}
-                                  >
-                                    <Icon name="Trash2" size={12} color={theme.colors.statusDanger} />
-                                    <Text style={[styles.captionText, { color: theme.colors.statusDanger }]}>
-                                      移除
-                                    </Text>
-                                  </Pressable>
-                                </View>
-
-                                {/* 1. 事件名（支持手动输入及快捷候选） */}
-                                <View style={styles.fieldBlock}>
-                                  <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
-                                    触发事件（event）
-                                  </Text>
-                                  <TextInput
-                                    testID={`pcc-hook-entry-event-${group.groupId}-${idx}`}
-                                    value={draft.event}
-                                    onChangeText={(text) => handleUpdateDraftField(draft.id, { event: text })}
-                                    placeholder="如 PreToolUse / PostToolUse / Stop"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    style={[
-                                      styles.singleInput,
-                                      {
-                                        borderColor: theme.colors.border,
-                                        backgroundColor: theme.colors.surface1,
-                                        color: theme.colors.foreground,
-                                      },
-                                    ]}
-                                  />
-                                  <View style={styles.presetRow}>
-                                    {HOOK_EVENT_PRESETS.map((preset) => {
-                                      const active = draft.event === preset;
-                                      return (
-                                        <Pressable
-                                          key={preset}
-                                          accessibilityRole="button"
-                                          onPress={() => handleUpdateDraftField(draft.id, { event: preset })}
-                                          style={[
-                                            styles.presetChip,
-                                            {
-                                              borderColor: active
-                                                ? theme.colors.accent
-                                                : theme.colors.border,
-                                              backgroundColor: active
-                                                ? theme.colors.surface2
-                                                : theme.colors.surface1,
-                                            },
-                                          ]}
-                                        >
-                                          <Text
-                                            style={[
-                                              styles.captionText,
-                                              {
-                                                color: active
-                                                  ? theme.colors.accent
-                                                  : theme.colors.foregroundMuted,
-                                              },
-                                            ]}
-                                          >
-                                            {preset}
-                                          </Text>
-                                        </Pressable>
-                                      );
-                                    })}
-                                  </View>
-                                </View>
-
-                                {/* 2. Matcher 与 Command 行 */}
-                                <View style={[styles.fieldsRow, isCompact ? styles.fieldsColumn : null]}>
-                                  <View style={[styles.fieldBlock, { flex: 1, minWidth: isCompact ? undefined : 160 }]}>
-                                    <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
-                                      匹配器（matcher）
-                                    </Text>
-                                    <TextInput
-                                      testID={`pcc-hook-entry-matcher-${group.groupId}-${idx}`}
-                                      value={draft.matcher}
-                                      onChangeText={(text) =>
-                                        handleUpdateDraftField(draft.id, { matcher: text })
-                                      }
-                                      placeholder="如 * / Bash / Edit|Write"
-                                      placeholderTextColor={theme.colors.foregroundMuted}
-                                      style={[
-                                        styles.singleInput,
-                                        {
-                                          borderColor: theme.colors.border,
-                                          backgroundColor: theme.colors.surface1,
-                                          color: theme.colors.foreground,
-                                        },
-                                      ]}
-                                    />
-                                  </View>
-
-                                  <View style={[styles.fieldBlock, { flex: 2, minWidth: isCompact ? undefined : 220 }]}>
-                                    <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
-                                      执行命令（{draft.commandSource === "nested_hooks_first" ? "hooks[0].command" : "command"}）
-                                    </Text>
-                                    {draft.structuredUnsupportedReason ? (
-                                      <View
-                                        testID={`pcc-hook-entry-unsupported-${group.groupId}-${idx}`}
-                                        style={{ gap: PCC_SPACING.xs }}
-                                      >
-                                        <Text style={[styles.captionText, { color: theme.colors.statusWarning }]}>
-                                          {draft.structuredUnsupportedReason}
-                                        </Text>
-                                        <Pressable
-                                          accessibilityRole="button"
-                                          onPress={() => handleSwitchEditorMode("json")}
-                                          style={[
-                                            styles.compactButton,
-                                            {
-                                              alignSelf: "flex-start",
-                                              borderColor: theme.colors.statusWarning,
-                                              backgroundColor: theme.colors.surface1,
-                                            },
-                                          ]}
-                                        >
-                                          <Text style={[styles.captionText, { color: theme.colors.statusWarning }]}>
-                                            切换高级 JSON 编辑
-                                          </Text>
-                                        </Pressable>
-                                      </View>
-                                    ) : (
-                                      <TextInput
-                                        testID={`pcc-hook-entry-command-${group.groupId}-${idx}`}
-                                        value={draft.command}
-                                        onChangeText={(text) =>
-                                          handleUpdateDraftField(draft.id, { command: text })
-                                        }
-                                        placeholder="输入 Hook 执行命令"
-                                        placeholderTextColor={theme.colors.foregroundMuted}
-                                        style={[
-                                          styles.singleInput,
-                                          styles.monoInput,
-                                          {
-                                            borderColor: theme.colors.border,
-                                            backgroundColor: theme.colors.surface1,
-                                            color: theme.colors.foreground,
-                                          },
-                                        ]}
-                                      />
-                                    )}
-                                  </View>
-                                </View>
-                              </View>
-                            );
-                          })
-                        )}
-                      </View>
-                    ) : (
-                      <TextInput
-                        testID={`pcc-hook-editor-${group.groupId}`}
-                        multiline
-                        value={draftJson}
-                        onChangeText={(text) => {
-                          setDraftJson(text);
-                          setEditError(null);
-                        }}
-                        style={[
-                          styles.codeInput,
-                          {
-                            borderColor: theme.colors.border,
-                            backgroundColor: theme.colors.surface0,
-                            color: theme.colors.foreground,
-                          },
-                        ]}
-                      />
-                    )}
-
-                    {editError && (
-                      <Text
-                        testID={`pcc-hook-edit-error-${group.groupId}`}
-                        style={[styles.subText, { color: theme.colors.statusDanger }]}
-                      >
-                        {editError}
-                      </Text>
-                    )}
-
-                    <View style={styles.actionRow}>
-                      <Pressable
-                        testID={`pcc-hook-save-btn-${group.groupId}`}
-                        accessibilityRole="button"
-                        disabled={previewState.previewLoading || previewState.submitting}
-                        onPress={() => handleRequestPreviewSave(group)}
-                        style={[
-                          styles.button,
-                          {
-                            borderColor: theme.colors.accent,
-                            backgroundColor: theme.colors.accent,
-                            opacity: previewState.previewLoading || previewState.submitting ? 0.6 : 1,
-                          },
-                        ]}
-                      >
-                        <Icon name="Eye" size={13} color={theme.colors.accentForeground} />
-                        <Text style={[styles.buttonText, { color: theme.colors.accentForeground }]}>
-                          保存（预览 Diff）
-                        </Text>
-                      </Pressable>
-
-                      <Pressable
-                        testID={`pcc-hook-cancel-edit-btn-${group.groupId}`}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          setEditingGroupId(null);
-                          setEditError(null);
-                        }}
-                        style={[
-                          styles.button,
-                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
-                        ]}
-                      >
-                        <Text style={[styles.buttonText, { color: theme.colors.foreground }]}>取消</Text>
-                      </Pressable>
+                  {!isCollapsed && (
+                    <View
+                      style={[styles.targetBody, { borderTopColor: derived.borderSubtle }]}
+                    >
+                      {targetGroup.groups.map((group) => (
+                        <CliHookGroupCard
+                          key={group.groupId}
+                          theme={theme}
+                          group={group}
+                          isCompact={isCompact}
+                          isEditing={editingGroupId === group.groupId && !group.locked}
+                          editorMode={editorMode}
+                          structuredDrafts={structuredDrafts}
+                          draftJson={draftJson}
+                          editError={editError}
+                          previewBusy={previewBusy}
+                          onStartEdit={handleStartEdit}
+                          onRequestClear={(g) => {
+                            if (!g.locked) setConfirmClearGroup(g);
+                          }}
+                          onSwitchEditorMode={handleSwitchEditorMode}
+                          onUpdateDraftField={handleUpdateDraftField}
+                          onAddDraftEntry={handleAddDraftEntry}
+                          onRemoveDraftEntry={handleRemoveDraftEntry}
+                          onChangeDraftJson={handleChangeDraftJson}
+                          onRequestPreviewSave={handleRequestPreviewSave}
+                          onCancelEdit={handleCancelEdit}
+                        />
+                      ))}
                     </View>
-                  </View>
-                )}
-              </View>
-            );
-          })
+                  )}
+                </View>
+              );
+            })}
+          </View>
         )}
       </View>
 
-      {/* ==================== 2. Paseo 生命周期 Hooks 层（全中文状态 + 脱敏环状日志） ==================== */}
+      {/* ==================== 2. Paseo 生命周期规则 & 可折叠执行日志 ==================== */}
       <View
         style={[
           styles.sectionCard,
-          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          {
+            borderColor: derived.borderSubtle,
+            backgroundColor: theme.colors.surface1,
+          },
         ]}
       >
         <View style={styles.titleGroup}>
-          <Icon name="Zap" size={18} color={theme.colors.accent} />
+          <Icon name="Zap" size={17} color={theme.colors.accent} />
           <View style={{ flexShrink: 1 }}>
             <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-              Paseo 生命周期规则（server.addHook 探针与脱敏日志）
+              Paseo 生命周期规则
             </Text>
-            <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-              关闭时彻底注销 addHook 零执行，开启时按事件单次触发并输出 Redactor 脱敏环状日志
+            <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+              关闭时彻底注销 addHook 零执行，开启时按事件触发并输出 Redactor 脱敏环状日志
             </Text>
           </View>
         </View>
 
-        {paseoRules.map((rule) => {
-          const ruleMeta = getPaseoRuleToggleMeta(rule.enabled);
-          const ruleColor = resolveThemeToneColor(theme, ruleMeta.tone);
-          return (
-            <View
-              key={rule.ruleId}
-              testID={`pcc-paseo-rule-${rule.ruleId}`}
-              style={[
-                styles.groupCard,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-              ]}
-            >
-              <View style={styles.headerRow}>
-                <View style={{ flexShrink: 1, gap: 2 }}>
-                  <Text style={[styles.groupTitle, { color: theme.colors.foreground }]}>
-                    {rule.ruleId}（{rule.event}）
-                  </Text>
-                  <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-                    {rule.description}
-                  </Text>
-                </View>
-
-                <Pressable
-                  testID={`pcc-paseo-rule-toggle-${rule.ruleId}`}
-                  accessibilityRole="switch"
-                  accessibilityState={{ checked: rule.enabled }}
-                  onPress={() => {
-                    void handleTogglePaseoRule(rule);
-                  }}
+        {loading && !initialLoaded ? (
+          <LoadingSkeleton theme={theme} lines={3} />
+        ) : paseoRules.length === 0 ? (
+          <EmptyState
+            theme={theme}
+            icon="Zap"
+            title="暂无 Paseo 生命周期规则"
+            description="当前尚未注册内置 Paseo Hook 探针规则。"
+          />
+        ) : (
+          <View style={styles.ruleList}>
+            {paseoRules.map((rule) => {
+              const ruleMeta = getPaseoRuleToggleMeta(rule.enabled);
+              return (
+                <View
+                  key={rule.ruleId}
+                  testID={`pcc-paseo-rule-${rule.ruleId}`}
                   style={[
-                    styles.button,
-                    { borderColor: ruleColor, backgroundColor: theme.colors.surface2 },
+                    styles.ruleCard,
+                    {
+                      borderColor: derived.borderSubtle,
+                      backgroundColor: theme.colors.surface0,
+                    },
                   ]}
                 >
-                  <Text style={[styles.buttonText, { color: ruleColor }]}>{ruleMeta.label}</Text>
-                </Pressable>
-              </View>
-            </View>
-          );
-        })}
+                  <View style={styles.ruleInfo}>
+                    <View style={styles.titleGroup}>
+                      <Text style={[styles.groupTitle, { color: theme.colors.foreground }]}>
+                        {rule.ruleId}
+                      </Text>
+                      <View style={[styles.eventChip, { backgroundColor: theme.colors.surface2 }]}>
+                        <Text style={[styles.eventChipText, { color: theme.colors.foregroundMuted }]}>
+                          {rule.event}
+                        </Text>
+                      </View>
+                      <StatusPill theme={theme} label={ruleMeta.label} tone={ruleMeta.tone} />
+                    </View>
+                    <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                      {rule.description}
+                    </Text>
+                  </View>
 
+                  <ToggleSwitch
+                    theme={theme}
+                    checked={rule.enabled}
+                    onChange={() => {
+                      void handleTogglePaseoRule(rule);
+                    }}
+                    testID={`pcc-paseo-rule-toggle-${rule.ruleId}`}
+                    accessibilityLabel={`切换 Paseo 规则 ${rule.ruleId}`}
+                  />
+                </View>
+              );
+            })}
+          </View>
+        )}
+
+        {/* 默认折叠的脱敏执行日志区 */}
         <View
           testID="pcc-paseo-hook-logs"
           style={[
-            styles.logBox,
-            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+            styles.logCard,
+            {
+              borderColor: derived.borderSubtle,
+              backgroundColor: theme.colors.surface0,
+            },
           ]}
         >
-          <Text style={[styles.groupTitle, { color: theme.colors.foreground }]}>
-            最近脱敏执行日志（{recentLogs.length} 条）
-          </Text>
-          {recentLogs.length === 0 ? (
-            <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-              暂无生命周期规则执行记录。
+          <Pressable
+            testID="pcc-paseo-logs-toggle-btn"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: logsExpanded }}
+            onPress={() => setLogsExpanded((prev) => !prev)}
+            style={({ pressed }) => [styles.logHeader, { opacity: pressed ? 0.82 : 1 }]}
+          >
+            <View style={styles.titleGroup}>
+              <Icon
+                name={logsExpanded ? "ChevronDown" : "ChevronRight"}
+                size={14}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text style={[styles.groupTitle, { color: theme.colors.foreground }]}>
+                最近脱敏执行日志
+              </Text>
+              <StatusPill
+                theme={theme}
+                label={`${recentLogs.length} 条`}
+                tone="muted"
+                showDot={false}
+              />
+              {logLevelCounts.error > 0 && (
+                <StatusPill
+                  theme={theme}
+                  label={`${logLevelCounts.error} 异常`}
+                  tone="danger"
+                />
+              )}
+              {logLevelCounts.blocked > 0 && (
+                <StatusPill
+                  theme={theme}
+                  label={`${logLevelCounts.blocked} 阻断`}
+                  tone="warning"
+                />
+              )}
+            </View>
+
+            <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+              {logsExpanded ? "收起日志" : "展开查看"}
             </Text>
-          ) : (
-            recentLogs
-              .slice(-20)
-              .reverse()
-              .map((log, idx) => {
-                const logMeta = getPaseoLogStatusMeta(log.status);
-                const logColor = resolveThemeToneColor(theme, logMeta.tone);
-                return (
-                  <View key={`${log.ts}-${log.ruleId}-${idx}`} style={styles.logLine}>
-                    <View style={styles.titleGroup}>
+          </Pressable>
+
+          {logsExpanded && (
+            <View style={[styles.logBody, { borderTopColor: derived.borderSubtle }]}>
+              <SegmentedControl
+                theme={theme}
+                items={logFilterItems}
+                value={logLevelFilter}
+                onChange={setLogLevelFilter}
+                compact={isCompact}
+                testID="pcc-paseo-logs-filter"
+              />
+
+              {visibleLogs.length === 0 ? (
+                <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                  {recentLogs.length === 0
+                    ? "暂无生命周期规则执行记录。"
+                    : "当前日志级别筛选下暂无匹配记录。"}
+                </Text>
+              ) : (
+                <View style={styles.logEntries}>
+                  {visibleLogs.map((log, idx) => {
+                    const logLevel = classifyHookLogLevel(log);
+                    const baseMeta = getPaseoLogStatusMeta(log.status);
+                    const pillLabel =
+                      logLevel === "error"
+                        ? baseMeta.label
+                        : logLevel === "blocked"
+                          ? "阻断"
+                          : "放行";
+                    const pillTone =
+                      logLevel === "error"
+                        ? "danger"
+                        : logLevel === "blocked"
+                          ? "warning"
+                          : "success";
+
+                    return (
                       <View
+                        key={`${log.ts}-${log.ruleId}-${idx}`}
                         style={[
-                          styles.badge,
-                          { borderColor: logColor, backgroundColor: theme.colors.surface2 },
+                          styles.logItem,
+                          {
+                            borderColor: derived.borderSubtle,
+                            backgroundColor: theme.colors.surface1,
+                          },
                         ]}
                       >
-                        <Text style={[styles.badgeText, { color: logColor }]}>{logMeta.label}</Text>
+                        <View style={styles.headerRow}>
+                          <View style={styles.titleGroup}>
+                            <StatusPill theme={theme} label={pillLabel} tone={pillTone} />
+                            <Text style={[styles.codeText, { color: theme.colors.foreground }]}>
+                              [{log.ts}] {log.ruleId} · {log.event} · {log.durationMs}ms
+                            </Text>
+                          </View>
+
+                          <IconActionButton
+                            theme={theme}
+                            icon="Copy"
+                            size={12}
+                            title="复制脱敏日志详情"
+                            accessibilityLabel={`复制 ${log.ruleId} 日志`}
+                            testID={`pcc-paseo-log-copy-${idx}`}
+                            onPress={() => handleCopyLog(log)}
+                          />
+                        </View>
+                        {log.detail && (
+                          <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                            {log.detail}
+                          </Text>
+                        )}
                       </View>
-                      <Text style={[styles.codeText, { color: theme.colors.foreground }]}>
-                        [{log.ts}] {log.ruleId} · {log.event} · {log.durationMs}ms
-                      </Text>
-                    </View>
-                    {log.detail && (
-                      <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-                        {log.detail}
-                      </Text>
-                    )}
-                  </View>
-                );
-              })
+                    );
+                  })}
+                </View>
+              )}
+            </View>
           )}
         </View>
       </View>
@@ -1010,7 +888,7 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
         }}
       />
 
-      {/* ==================== 5. 保存/清空前 Diff 预览与锚点防漂移弹窗 ==================== */}
+      {/* ==================== 5. 保存/清空前 Diff 预览与锚点防漂移弹窗（Flex 单滚去双滚） ==================== */}
       <Modal
         title={
           previewState.groupId
@@ -1031,81 +909,96 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
           }
         }}
       >
-        <Modal.Content>
+        <Modal.Content
+          scrollable={false}
+          style={[styles.previewModalContent, { backgroundColor: theme.colors.surface0 }]}
+        >
           <View testID="pcc-hook-preview-modal" style={styles.previewModalBody}>
-            <Text style={[styles.subText, { color: theme.colors.foregroundMuted }]}>
-              确认写入时将自动创建写前快照，并校验文件 SHA-256 与预览载荷摘要（防并发漂移）。
-            </Text>
-
-            {previewState.previewLoading && (
-              <Text
-                testID="pcc-hook-preview-loading"
-                style={[styles.subText, { color: theme.colors.foregroundMuted }]}
-              >
-                正在计算脱敏 Diff 与校验锚点...
+            {/* 固定顶部说明 */}
+            <View style={[styles.previewHeader, { borderBottomColor: derived.borderSubtle }]}>
+              <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                确认写入时将自动创建写前快照，并校验文件 SHA-256 与预览载荷摘要（防并发漂移）。
               </Text>
-            )}
+            </View>
 
-            {previewState.preview && (
-              <DiffPreviewContent
-                theme={theme}
-                files={[previewState.preview.file]}
-                testIDPrefix="pcc-hook-diff"
-              />
-            )}
-
-            {previewState.errorMessage && (
-              <View
-                testID="pcc-hook-preview-error"
-                accessibilityRole="alert"
-                style={[
-                  styles.errorBanner,
-                  { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <View style={styles.headerRow}>
-                  <Text style={[styles.subText, { color: theme.colors.statusDanger, flex: 1 }]}>
-                    {previewState.errorMessage}
+            {/* 单层 Flex 滚动主体 */}
+            <ScrollView
+              style={styles.previewScrollArea}
+              contentContainerStyle={styles.previewScrollContent}
+            >
+              {previewState.previewLoading && (
+                <View testID="pcc-hook-preview-loading" style={styles.loadingWrap}>
+                  <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                    正在计算脱敏 Diff 与校验锚点...
                   </Text>
-                  {previewState.staleDetected && (
-                    <Pressable
-                      testID="pcc-hook-repreview-btn"
-                      accessibilityRole="button"
-                      disabled={previewState.previewLoading || previewState.submitting}
-                      onPress={() => {
-                        void handleRepreview();
-                      }}
-                      style={[
-                        styles.button,
-                        {
-                          borderColor: theme.colors.accent,
-                          backgroundColor: theme.colors.surface0,
-                          opacity: previewState.previewLoading || previewState.submitting ? 0.5 : 1,
-                        },
-                      ]}
-                    >
-                      <Icon name="RefreshCw" size={13} color={theme.colors.accent} />
-                      <Text style={[styles.buttonText, { color: theme.colors.accent }]}>
-                        {previewState.previewLoading ? "重新预览中..." : "重新预览"}
-                      </Text>
-                    </Pressable>
-                  )}
+                  <LoadingSkeleton theme={theme} lines={4} />
                 </View>
-              </View>
-            )}
+              )}
 
-            <View style={styles.modalFooter}>
+              {previewState.preview && (
+                <DiffPreviewContent
+                  theme={theme}
+                  files={[previewState.preview.file]}
+                  testIDPrefix="pcc-hook-diff"
+                />
+              )}
+
+              {previewState.errorMessage && (
+                <View
+                  testID="pcc-hook-preview-error"
+                  accessibilityRole="alert"
+                  style={[
+                    styles.errorBanner,
+                    {
+                      borderColor: derived.borderSubtle,
+                      backgroundColor: derived.tintDanger,
+                    },
+                  ]}
+                >
+                  <View style={styles.headerRow}>
+                    <Text style={[styles.subText, { color: theme.colors.statusDanger, flex: 1 }]}>
+                      {previewState.errorMessage}
+                    </Text>
+                    {previewState.staleDetected && (
+                      <Pressable
+                        testID="pcc-hook-repreview-btn"
+                        accessibilityRole="button"
+                        disabled={previewBusy}
+                        onPress={() => {
+                          void handleRepreview();
+                        }}
+                        style={({ pressed }) => [
+                          styles.softBtn,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            opacity: previewBusy ? 0.5 : pressed ? 0.78 : 1,
+                          },
+                        ]}
+                      >
+                        <Icon name="RefreshCw" size={13} color={theme.colors.accent} />
+                        <Text style={[styles.buttonText, { color: theme.colors.accent }]}>
+                          {previewState.previewLoading ? "重新预览中..." : "重新预览"}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                </View>
+              )}
+            </ScrollView>
+
+            {/* 固定底部操作栏 */}
+            <View style={[styles.modalFooter, { borderTopColor: derived.borderSubtle }]}>
               <Pressable
                 testID="pcc-hook-preview-cancel-btn"
                 accessibilityRole="button"
                 disabled={previewState.submitting}
                 onPress={handleClosePreviewModal}
-                style={[
-                  styles.button,
+                style={({ pressed }) => [
+                  styles.cancelBtn,
                   {
-                    borderColor: theme.colors.border,
+                    borderColor: derived.borderSubtle,
                     backgroundColor: theme.colors.surface1,
-                    opacity: previewState.submitting ? 0.5 : 1,
+                    opacity: previewState.submitting ? 0.5 : pressed ? 0.8 : 1,
                   },
                 ]}
               >
@@ -1120,33 +1013,34 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
                 onPress={() => {
                   void handleConfirmPreviewSave();
                 }}
-                style={[
-                  styles.button,
+                style={({ pressed }) => [
+                  styles.primaryBtn,
                   {
-                    borderColor: previewCanConfirm
-                      ? previewIsDelete
-                        ? theme.colors.statusDanger
-                        : theme.colors.accent
-                      : theme.colors.border,
                     backgroundColor: previewCanConfirm
                       ? previewIsDelete
                         ? theme.colors.statusDanger
                         : theme.colors.accent
                       : theme.colors.surface2,
-                    opacity: previewCanConfirm ? 1 : 0.5,
+                    opacity: previewCanConfirm ? (pressed ? 0.84 : 1) : 0.5,
                   },
                 ]}
               >
                 <Icon
                   name={previewIsDelete ? "Trash2" : "Check"}
                   size={14}
-                  color={previewCanConfirm ? theme.colors.accentForeground : theme.colors.foregroundMuted}
+                  color={
+                    previewCanConfirm
+                      ? theme.colors.accentForeground
+                      : theme.colors.foregroundMuted
+                  }
                 />
                 <Text
                   style={[
                     styles.buttonText,
                     {
-                      color: previewCanConfirm ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+                      color: previewCanConfirm
+                        ? theme.colors.accentForeground
+                        : theme.colors.foregroundMuted,
                     },
                   ]}
                 >
@@ -1165,9 +1059,25 @@ export function HooksTab({ theme, runtimeStatus, onRefreshRuntime, registerRefre
   );
 }
 
-const styles = StyleSheet.create({ // 纯 React Native 样式表（全量采用 tokens.ts 统一圆角/间距/字号/字重）
+const styles = StyleSheet.create({ // 纯 React Native 样式表（全量采用 tokens.ts，零硬编码静态 hex）
   root: {
-    gap: PCC_SPACING.lg,
+    gap: PCC_SPACING.md,
+  },
+  errorRetryBanner: {
+    borderRadius: PCC_RADIUS.item,
+    borderWidth: 1,
+    paddingHorizontal: PCC_SPACING.md,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+  },
+  errorRetryText: {
+    flex: 1,
+    gap: 2,
+    minWidth: 180,
   },
   sectionCard: {
     borderRadius: PCC_RADIUS.card,
@@ -1181,6 +1091,8 @@ const styles = StyleSheet.create({ // 纯 React Native 样式表（全量采用 
     justifyContent: "space-between",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
+    maxWidth: "100%",
+    minWidth: 0,
   },
   titleGroup: {
     flexDirection: "row",
@@ -1188,22 +1100,12 @@ const styles = StyleSheet.create({ // 纯 React Native 样式表（全量采用 
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
     flexShrink: 1,
-  },
-  actionRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: PCC_SPACING.sm,
-    flexWrap: "wrap",
+    maxWidth: "100%",
+    minWidth: 0,
   },
   sectionTitle: {
     fontSize: PCC_FONT_SIZE.section,
     fontWeight: PCC_FONT_WEIGHT.bold,
-  },
-  groupCard: {
-    borderRadius: PCC_RADIUS.item,
-    borderWidth: 1,
-    padding: PCC_SPACING.md,
-    gap: PCC_SPACING.sm,
   },
   groupTitle: {
     fontSize: PCC_FONT_SIZE.cardTitle,
@@ -1215,141 +1117,147 @@ const styles = StyleSheet.create({ // 纯 React Native 样式表（全量采用 
   },
   captionText: {
     fontSize: PCC_FONT_SIZE.caption,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
+    lineHeight: 16,
   },
-  badge: {
-    paddingHorizontal: PCC_SPACING.sm,
-    paddingVertical: 2,
-    borderRadius: PCC_RADIUS.badge,
-    borderWidth: 1,
+  targetList: {
+    gap: 10,
   },
-  lockBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: PCC_SPACING.xs,
-  },
-  badgeText: {
-    fontSize: PCC_FONT_SIZE.caption,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  button: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-  },
-  compactButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: PCC_SPACING.xs,
-    paddingHorizontal: PCC_SPACING.sm,
-    paddingVertical: PCC_SPACING.xs,
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-  },
-  buttonText: {
-    fontSize: PCC_FONT_SIZE.body,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  editorBox: {
-    marginTop: PCC_SPACING.xs,
+  targetSection: {
     borderRadius: PCC_RADIUS.item,
     borderWidth: 1,
-    padding: PCC_SPACING.md,
-    gap: PCC_SPACING.sm,
+    overflow: "hidden",
   },
-  modeGroup: {
+  targetHeader: {
     flexDirection: "row",
     alignItems: "center",
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-    padding: 2,
-    gap: 2,
+    justifyContent: "space-between",
+    paddingHorizontal: PCC_SPACING.md,
+    paddingVertical: 10,
   },
-  modePill: {
-    borderRadius: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-  },
-  modePillText: {
-    fontSize: PCC_FONT_SIZE.caption,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  draftList: {
-    gap: PCC_SPACING.sm,
-  },
-  entryCard: {
-    borderRadius: PCC_RADIUS.item,
-    borderWidth: 1,
-    padding: PCC_SPACING.md,
-    gap: PCC_SPACING.sm,
-  },
-  entryTitle: {
-    fontSize: PCC_FONT_SIZE.body,
+  targetTitle: {
+    fontSize: PCC_FONT_SIZE.cardTitle,
     fontWeight: PCC_FONT_WEIGHT.bold,
   },
-  fieldBlock: {
-    gap: PCC_SPACING.xs,
+  targetBody: {
+    padding: PCC_SPACING.sm,
+    gap: PCC_SPACING.sm,
+    borderTopWidth: 1,
   },
-  fieldLabel: {
-    fontSize: PCC_FONT_SIZE.caption,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  fieldsRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
+  ruleList: {
     gap: PCC_SPACING.sm,
   },
-  fieldsColumn: {
-    flexDirection: "column",
-  },
-  singleInput: {
+  ruleCard: {
+    borderRadius: PCC_RADIUS.item,
     borderWidth: 1,
-    borderRadius: PCC_RADIUS.control,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    fontSize: PCC_FONT_SIZE.body,
-  },
-  monoInput: {
-    fontFamily: "monospace",
-  },
-  presetRow: {
+    paddingHorizontal: PCC_SPACING.md,
+    paddingVertical: 10,
     flexDirection: "row",
-    flexWrap: "wrap",
-    gap: PCC_SPACING.xs,
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: PCC_SPACING.md,
   },
-  presetChip: {
-    borderWidth: 1,
-    borderRadius: PCC_RADIUS.badge,
-    paddingHorizontal: PCC_SPACING.sm,
+  ruleInfo: {
+    flex: 1,
+    gap: 4,
+    minWidth: 0,
+  },
+  eventChip: {
+    paddingHorizontal: 6,
     paddingVertical: 2,
+    borderRadius: 5,
   },
-  codeInput: {
-    minHeight: 130,
-    borderWidth: 1,
-    borderRadius: PCC_RADIUS.control,
-    padding: PCC_SPACING.sm,
-    fontSize: PCC_FONT_SIZE.caption,
+  eventChipText: {
+    fontSize: PCC_FONT_SIZE.micro,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
     fontFamily: "monospace",
   },
-  logBox: {
-    borderRadius: PCC_RADIUS.control,
+  logCard: {
+    borderRadius: PCC_RADIUS.item,
     borderWidth: 1,
+    overflow: "hidden",
+  },
+  logHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+    paddingHorizontal: PCC_SPACING.md,
+    paddingVertical: 10,
+  },
+  logBody: {
+    borderTopWidth: 1,
     padding: PCC_SPACING.md,
+    gap: PCC_SPACING.sm,
+  },
+  logEntries: {
     gap: 6,
   },
-  logLine: {
-    gap: PCC_SPACING.xs,
+  logItem: {
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 4,
   },
   codeText: {
     fontSize: PCC_FONT_SIZE.caption,
     fontFamily: "monospace",
   },
+  softBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: PCC_RADIUS.control,
+  },
+  cancelBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    height: 32,
+    paddingHorizontal: PCC_SPACING.md,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  primaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: PCC_RADIUS.control,
+  },
+  buttonText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  previewModalContent: {
+    flex: 1,
+    minHeight: 0,
+  },
   previewModalBody: {
+    flex: 1,
+    minHeight: 0,
+    flexDirection: "column",
+  },
+  previewHeader: {
+    paddingBottom: PCC_SPACING.sm,
+    borderBottomWidth: 1,
+  },
+  previewScrollArea: {
+    flex: 1,
+    minHeight: 0,
+  },
+  previewScrollContent: {
+    paddingVertical: PCC_SPACING.md,
     gap: PCC_SPACING.md,
+  },
+  loadingWrap: {
+    gap: PCC_SPACING.sm,
   },
   errorBanner: {
     borderRadius: PCC_RADIUS.control,
@@ -1362,5 +1270,7 @@ const styles = StyleSheet.create({ // 纯 React Native 样式表（全量采用 
     justifyContent: "flex-end",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
+    paddingTop: PCC_SPACING.md,
+    borderTopWidth: 1,
   },
 });

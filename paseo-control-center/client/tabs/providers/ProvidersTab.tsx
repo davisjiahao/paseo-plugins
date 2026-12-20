@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态、引用与副作用钩子
-import { Linking, Pressable, StyleSheet, Text, TextInput, useWindowDimensions, View } from "react-native"; // 引入纯 React Native 原生组件与视口尺寸钩子
-import { useRpc, useSubscription } from "@getpaseo/plugin/client"; // 引入 Paseo 强类型 RPC 与事件订阅钩子
-import { Icon, useToast } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Lucide 图标与吐司提示组件
+import {
+  Linking,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+  type TextInput as NativeTextInput,
+} from "react-native"; // 引入纯 RN 布局与原生兜底能力
+import { openExternalUrl, useRpc, useSubscription } from "@getpaseo/plugin/client"; // 引入 Paseo 强类型 RPC、事件订阅与外部链接能力
+import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Lucide 图标、宿主输入框与吐司
 import type {
   ProviderCredentialMode,
   ProviderPathMode,
@@ -10,8 +19,6 @@ import type {
 } from "../../../shared/provider-presets"; // 引入共享预设与路径/鉴权模式类型
 import {
   type ProviderModelMetadata,
-  type RoutingGroupViewSchema,
-  type UpstreamAccountViewSchema,
   eventsStreamSubscription,
   oauthCancelRpc,
   oauthStartRpc,
@@ -27,8 +34,16 @@ import {
   providersUpsertAccountRpc,
   providersUpsertGroupRpc,
 } from "../../../shared/rpc"; // 引入 Providers、路由组与 OAuth RPC 契约
-import type { ClientTabProps } from "../../../shared/types"; // 引入统一前端 Tab 入参类型
-import { ConfirmModal } from "../../shell/ConfirmModal"; // 复用 T03 全站破坏性操作二次确认弹窗
+import type { ClientTabProps } from "../../../shared/types"; // 引入统一前端 Tab 入参类型（含 layout）
+import { ConfirmModal } from "../../shell/ConfirmModal"; // 复用全站破坏性操作二次确认弹窗
+import {
+  CopyableBadge,
+  EmptyState,
+  LoadingSkeleton,
+  SegmentedControl,
+  StatusPill,
+} from "../../shell/primitives"; // 复用 T01 无重描边全局原语
+import { derivePccTheme, getProtocolAccent, getToneTint } from "../../shell/theme-derive"; // 复用 T01 亮/暗派生色引擎
 import {
   getAccountStateMeta,
   isCompactViewport,
@@ -36,14 +51,15 @@ import {
   PCC_FONT_WEIGHT,
   PCC_RADIUS,
   PCC_SPACING,
-  resolveThemeToneColor,
-} from "../../shell/tokens"; // 复用 T03 全局设计 Token 与全中文状态映射
-import { AccountFormModal } from "./AccountFormModal"; // 引入按需弹窗化的账号新增/编辑表单
+  type SemanticTone,
+} from "../../shell/tokens"; // 复用全局设计 Token 与全中文状态映射
+import { AccountCard, type AccountProbeResult } from "./AccountCard"; // 引入去噪上游账号卡片组件
+import { AccountFormModal } from "./AccountFormModal"; // 引入去双滚账号新增/编辑弹窗
 import {
   createOAuthLaunchCoordinator,
   createOAuthLaunchGateState,
   type OAuthLaunchSource,
-} from "./oauth-launch-gate"; // 引入覆盖 OAuth 面板与账号预设双入口的共享同步门禁与单调代际控制器
+} from "./oauth-launch-gate"; // 引入 OAuth 双入口共享同步门禁与代际控制器
 import { createOAuthPoller, type OAuthPollerSnapshot } from "./oauth-poller"; // 引入代际防线 OAuth 有界轮询器
 import {
   applyBaseUrlChangeToEditorState,
@@ -55,10 +71,6 @@ import {
   createDiscoveryRequestGuard,
   createEmptyAccountEditorState,
   createEmptyManualModelDraft,
-  formatCredentialModeLabel,
-  formatModelMetadataSummary,
-  formatPathModeLabel,
-  formatProtocolLabel,
   hasFormTargetChanged,
   mergeDiscoveredModelsIntoDraft,
   prepareAccountUpsertFromEditorState,
@@ -69,71 +81,85 @@ import {
   type TargetTransitionResult,
 } from "./providerPresetHelpers"; // 复用既有预设与模型元数据纯状态路径（applyBaseUrlChangeToEditorState 内部委托 applyBaseUrlChangeToDraft 目标守卫）
 import {
+  filterAccountsByCategory,
+  groupAccountsByVendor,
+  isAccountHealthy,
+  isAccountNeedsAttention,
+  type AccountFilterCategory,
+  type AccountView,
+} from "./providers-grouping"; // 引入厂商归组与状态筛选纯函数
+import {
   createEditRouteGroupDraft,
   createEmptyRouteGroupDraft,
-  extractDomainLabel,
   filterAccountsBySearch,
   filterRoutingGroupsBySearch,
   findAffectedRoutingGroups,
   findGroupAliasModelCollision,
-  resolveMemberAccountInfo,
   validateAndBuildGroupPayload,
   type RouteGroupDraft,
-} from "./providers-helpers"; // 引入搜索、成员解析与路由组可视化编排辅助函数
-import { RouteGroupModal } from "./RouteGroupModal"; // 引入路由组可视化编排器弹窗
+} from "./providers-helpers"; // 引入搜索与路由组可视化编排辅助函数
+import { RouteGroupModal } from "./RouteGroupModal"; // 引入去双滚路由组可视化编排器弹窗
+import {
+  RoutingGroupCard,
+  type GroupTestCacheEntry,
+  type RoutingGroupView,
+} from "./RoutingGroupCard"; // 引入可视化 Failover 路由组卡片组件
 
-// 改动原因：按方案 A 重构 ProvidersTab 为「三胶囊子分段 + 搜索栏 + 2 列账号卡 + 账号弹窗 + 路由组可视化编排弹窗 + OAuth 有界轮询 + ConfirmModal 二次确认」；业务背景：彻底消除大长条平铺表单、接入壳层统一刷新并保护未关闭弹窗草稿（03 §3.2, §6.3 / T04）；影响范围：client/tabs/providers/
+// 改动原因：T02 重构 ProvidersTab 为「无外框二级工具栏 + 默认按厂商折叠分组 + 去噪 AccountCard/RoutingGroupCard + 加载骨架与错误重试」；业务背景：对照批准原型收敛信息噪音、给超大单文件瘦身并保持全部 E2E 与静态契约；影响范围：client/tabs/providers/
 
-type ProvidersSubTab = "accounts" | "groups" | "oauth"; // 三大二级胶囊子分段枚举
-type ProviderProtocol = "openai_chat" | "openai_responses" | "anthropic_messages" | "gemini"; // 四类受支持上游线协议
-type OAuthProvider = "codex" | "claude" | "antigravity"; // 三类受支持 OAuth 厂商
-type AccountView = typeof UpstreamAccountViewSchema["_output"]; // 脱敏上游账号只读视图类型
-type RoutingGroupView = typeof RoutingGroupViewSchema["_output"]; // 路由组只读视图类型
-type TestGroupResult = Extract<typeof providersTestGroupRpc.output["_output"], { ok: true }>; // 改动原因：通过 RPC 契约 output 属性推导路由组试跑成功返回结构；影响范围：client/tabs/providers/ProvidersTab.tsx
+const MONO_FONT_FAMILY = Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" });
+
+type ProvidersSubTab = "accounts" | "groups" | "oauth";
+type AccountsViewMode = "grouped" | "flat";
+type ProviderProtocol = "openai_chat" | "openai_responses" | "anthropic_messages" | "gemini";
+type OAuthProvider = "codex" | "claude" | "antigravity";
 
 interface ActiveOAuthSession { // 当前活跃或刚结束的 OAuth 会话展示状态
-  sessionId: string; // 会话 ID
-  provider: OAuthProvider; // 厂商标识
-  accountLabel: string; // 账号标签
-  authorizeUrl: string; // PKCE 授权页 URL
-  callbackMode: "local" | "paste"; // 回调模式
-  state: string; // 防 CSRF state
-  expiresAt: number; // 会话过期时间
-  status: "pending" | "completed" | "cancelled" | "expired" | "failed"; // 服务端最新状态
-  accountId?: string; // 完成后绑定账号 ID
-  error?: string; // 脱敏错误文案
+  sessionId: string;
+  provider: OAuthProvider;
+  accountLabel: string;
+  authorizeUrl: string;
+  callbackMode: "local" | "paste";
+  state: string;
+  expiresAt: number;
+  status: "pending" | "completed" | "cancelled" | "expired" | "failed";
+  accountId?: string;
+  error?: string;
 }
 
 type ConfirmDeleteTarget =
-  | { kind: "account"; account: AccountView; affectedGroups: string[] } // 待确认删除的上游账号及受影响路由组
-  | { kind: "group"; group: RoutingGroupView }; // 待确认删除的路由组
+  | { kind: "account"; account: AccountView; affectedGroups: string[] }
+  | { kind: "group"; group: RoutingGroupView };
 
-const OAUTH_PROVIDERS: readonly { value: OAuthProvider; label: string; hint: string }[] = [ // 三厂商 OAuth 授权入口配置
+const OAUTH_PROVIDERS: readonly { value: OAuthProvider; label: string; hint: string }[] = [
   { value: "codex", label: "Codex OAuth", hint: "强制 prompt=login，1455 占口自动降级粘贴回调" },
   { value: "claude", label: "Claude OAuth", hint: "PKCE 授权流，支持自动检测或粘贴回调码" },
   { value: "antigravity", label: "Antigravity OAuth", hint: "独立多号授权，自动探测关联项目 ID" },
 ];
 
-function formatOAuthPhaseLabel(phase: OAuthPollerSnapshot["phase"], remainingSec: number): { label: string; tone: "accent" | "success" | "danger" | "warning" | "muted" } { // 将 OAuth 轮询阶段转换为全中文状态徽标
+function formatOAuthPhaseLabel(
+  phase: OAuthPollerSnapshot["phase"],
+  remainingSec: number,
+): { label: string; tone: SemanticTone } {
   switch (phase) {
     case "polling":
-      return { label: `自动轮询中 · 剩余 ${remainingSec}s`, tone: "accent" }; // 自动轮询倒计时
+      return { label: `自动轮询中 · 剩余 ${remainingSec}s`, tone: "accent" };
     case "completed":
-      return { label: "授权已完成", tone: "success" }; // 授权完成
+      return { label: "授权已完成", tone: "success" };
     case "timeout":
-      return { label: "轮询超时 (90s)", tone: "warning" }; // 达到 90s 硬截止
+      return { label: "轮询超时 (90s)", tone: "warning" };
     case "failed":
-      return { label: "授权失败", tone: "danger" }; // 失败终态
+      return { label: "授权失败", tone: "danger" };
     case "expired":
-      return { label: "会话已过期", tone: "danger" }; // 过期终态
+      return { label: "会话已过期", tone: "danger" };
     case "cancelled":
-      return { label: "已取消", tone: "muted" }; // 取消终态
+      return { label: "已取消", tone: "muted" };
     default:
-      return { label: "等待授权", tone: "muted" }; // 空闲占位
+      return { label: "等待授权", tone: "muted" };
   }
 }
 
-function formatTestGroupStatusReason(reason: TestGroupResult["statusReason"]): string { // 试跑外层就绪状态中文解释
+function formatTestGroupToastReason(reason: string): string {
   switch (reason) {
     case "ready":
       return "路由组就绪";
@@ -146,115 +172,120 @@ function formatTestGroupStatusReason(reason: TestGroupResult["statusReason"]): s
   }
 }
 
-function formatSkippedReason(reason: string): string { // 试跑跳过成员原因中文映射
-  switch (reason) {
-    case "missing_account":
-      return "账号已被删除";
-    case "cooldown":
-      return "账号冷却中";
-    case "auth_expired":
-      return "凭据已过期";
-    case "disabled":
-      return "账号已禁用";
-    case "invalid_target":
-      return "目标地址无效";
-    case "api_key_required":
-      return "缺少 Vault 凭据";
-    default:
-      return reason;
+function chunkItems<T>(items: readonly T[], cols: number): T[][] { // 将列表按列数切分为规整行，确保末行不拉伸走形
+  if (cols <= 1) return items.map((item) => [item]);
+  const rows: T[][] = [];
+  for (let i = 0; i < items.length; i += cols) {
+    rows.push(items.slice(i, i + cols));
   }
+  return rows;
 }
 
 export function ProvidersTab({
   theme,
+  layout,
   runtimeStatus,
   onRefreshRuntime,
   registerRefresh,
   onOpenQuickImport,
-}: ClientTabProps) { // 方案 A 模型与路由主面板（三胶囊分段 + 弹窗化表单 + 统一刷新护草稿）
-  const { width: windowWidth } = useWindowDimensions(); // 监听窗口宽度响应紧凑/双列断点
-  const isCompact = isCompactViewport(undefined, windowWidth); // 复用 tokens.ts 统一窄屏断点判断
-  const toast = useToast(); // 宿主提示吐司
+}: ClientTabProps) {
+  const { width: windowWidth } = useWindowDimensions();
+  const isCompact = isCompactViewport(layout, windowWidth);
+  const isExtraWide = !isCompact && windowWidth >= 1020; // 宽视口支持同厂商 ≥3 协议自动 3 列并排
+  const derived = useMemo(() => derivePccTheme(theme), [theme]);
+  const toast = useToast();
 
-  const listProviders = useRpc(providersListRpc); // 拉取账号与路由组列表
-  const discoverModels = useRpc(providersDiscoverModelsRpc); // 只读模型发现
-  const upsertAccount = useRpc(providersUpsertAccountRpc); // 新增/编辑账号
-  const deleteAccount = useRpc(providersDeleteAccountRpc); // 删除账号
-  const toggleAccount = useRpc(providersToggleAccountRpc); // 启停账号
-  const testAccount = useRpc(providersTestAccountRpc); // 单账号连通探测
-  const upsertGroup = useRpc(providersUpsertGroupRpc); // 新增/编辑路由组
-  const testGroup = useRpc(providersTestGroupRpc); // 路由组干跑/首候选探测
-  const deleteGroup = useRpc(providersDeleteGroupRpc); // 删除路由组
-  const startOAuth = useRpc(oauthStartRpc); // 发起 OAuth 会话
-  const submitOAuthCallback = useRpc(oauthSubmitCallbackRpc); // 提交粘贴回调码
-  const queryOAuthStatus = useRpc(oauthStatusRpc); // 查询 OAuth 状态
-  const cancelOAuth = useRpc(oauthCancelRpc); // 取消 OAuth 会话
+  const listProviders = useRpc(providersListRpc);
+  const discoverModels = useRpc(providersDiscoverModelsRpc);
+  const upsertAccount = useRpc(providersUpsertAccountRpc);
+  const deleteAccount = useRpc(providersDeleteAccountRpc);
+  const toggleAccount = useRpc(providersToggleAccountRpc);
+  const testAccount = useRpc(providersTestAccountRpc);
+  const upsertGroup = useRpc(providersUpsertGroupRpc);
+  const testGroup = useRpc(providersTestGroupRpc);
+  const deleteGroup = useRpc(providersDeleteGroupRpc);
+  const startOAuth = useRpc(oauthStartRpc);
+  const submitOAuthCallback = useRpc(oauthSubmitCallbackRpc);
+  const queryOAuthStatus = useRpc(oauthStatusRpc);
+  const cancelOAuth = useRpc(oauthCancelRpc);
 
-  const [activeSubTab, setActiveSubTab] = useState<ProvidersSubTab>("accounts"); // 当前二级胶囊子分段
-  const [searchQuery, setSearchQuery] = useState(""); // 账号/路由组共享检索关键词
+  const [activeSubTab, setActiveSubTab] = useState<ProvidersSubTab>("accounts");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [accountCategory, setAccountCategory] = useState<AccountFilterCategory>("all");
+  const [viewMode, setViewMode] = useState<AccountsViewMode>("grouped"); // 默认开启按厂商分组视图
+  const [collapsedVendors, setCollapsedVendors] = useState<ReadonlySet<string>>(() => new Set());
 
-  const loadSeqRef = useRef(0); // 只读列表拉取单调序号（防旧回包覆盖新态）
-  const [accounts, setAccounts] = useState<AccountView[]>([]); // 上游账号列表
-  const [groups, setGroups] = useState<RoutingGroupView[]>([]); // 路由组列表
-  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string; latencyMs: number }>>({}); // 账号探测缓存
-  const [groupTestResults, setGroupTestResults] = useState<Record<string, { ok: true; data: TestGroupResult } | { ok: false; message: string }>>({}); // 路由组试跑结果缓存
-  const [testingGroupId, setTestingGroupId] = useState<string | null>(null); // 正在试跑中的路由组 ID
+  const loadSeqRef = useRef(0);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [accounts, setAccounts] = useState<AccountView[]>([]);
+  const [groups, setGroups] = useState<RoutingGroupView[]>([]);
+  const [testResults, setTestResults] = useState<Record<string, AccountProbeResult>>({});
+  const [groupTestResults, setGroupTestResults] = useState<Record<string, GroupTestCacheEntry>>({});
+  const [testingGroupId, setTestingGroupId] = useState<string | null>(null);
 
-  // 账号弹窗独立状态（关闭时零渲染占位；列表刷新时绝不重置已打开弹窗草稿）
-  const [accountModalOpen, setAccountModalOpen] = useState(false); // 账号新增/编辑弹窗显隐
-  const [editingAccountId, setEditingAccountId] = useState<string | null>(null); // null 为新建，非空为编辑
-  const [editingBaseline, setEditingBaseline] = useState<AccountTargetBaseline | null>(null); // 编辑目标基线
-  const [editorState, setEditorState] = useState<AccountEditorState>(createEmptyAccountEditorState); // 统一编辑器状态
+  // 账号新增/编辑弹窗状态（刷新列表时绝不覆盖未关闭草稿）
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [editingBaseline, setEditingBaseline] = useState<AccountTargetBaseline | null>(null);
+  const [editorState, setEditorState] = useState<AccountEditorState>(createEmptyAccountEditorState);
   const editorStateRef = useRef<AccountEditorState>(editorState);
   editorStateRef.current = editorState;
   const { draft: formDraft } = editorState;
-  const labelAutoFilledRef = useRef(false); // 标记标签是否来自预设自动建议
-  const apiKeyInputRef = useRef<TextInput>(null); // 补全凭据聚焦引用
-  const [editingNeedsCredentials, setEditingNeedsCredentials] = useState(false); // 是否待补凭据编辑
-  const [accountFormError, setAccountFormError] = useState<string | null>(null); // 账号弹窗错误提示
-  const [accountSubmitting, setAccountSubmitting] = useState(false); // 账号提交锁
-  const discoveryGuardRef = useRef(createDiscoveryRequestGuard()); // 模型发现竞态守卫
+  const labelAutoFilledRef = useRef(false);
+  const apiKeyInputRef = useRef<NativeTextInput>(null);
+  const [editingNeedsCredentials, setEditingNeedsCredentials] = useState(false);
+  const [accountFormError, setAccountFormError] = useState<string | null>(null);
+  const [accountSubmitting, setAccountSubmitting] = useState(false);
+  const discoveryGuardRef = useRef(createDiscoveryRequestGuard());
   const [discoveredModels, setDiscoveredModels] = useState<ProviderModelMetadata[] | null>(null);
   const [discoveryTruncated, setDiscoveryTruncated] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
 
   // 路由组可视化编排弹窗状态
-  const [groupModalOpen, setGroupModalOpen] = useState(false); // 路由组弹窗显隐
-  const [groupDraft, setGroupDraft] = useState<RouteGroupDraft>(() => createEmptyRouteGroupDraft([])); // 路由组编排草稿
-  const [groupFormError, setGroupFormError] = useState<string | null>(null); // 路由组错误提示
-  const [groupSubmitting, setGroupSubmitting] = useState(false); // 路由组提交锁
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [groupDraft, setGroupDraft] = useState<RouteGroupDraft>(() => createEmptyRouteGroupDraft([]));
+  const [groupFormError, setGroupFormError] = useState<string | null>(null);
+  const [groupSubmitting, setGroupSubmitting] = useState(false);
 
-  // 删除二次确认弹窗状态
-  const [deleteTarget, setDeleteTarget] = useState<ConfirmDeleteTarget | null>(null); // 待二次确认删除对象
-  const [deleteSubmitting, setDeleteSubmitting] = useState(false); // 删除确认提交中锁定
-  const [deleteError, setDeleteError] = useState<string | null>(null); // 删除失败内联错误
+  // ConfirmModal 二次确认删除状态
+  const [deleteTarget, setDeleteTarget] = useState<ConfirmDeleteTarget | null>(null);
+  const [deleteSubmitting, setDeleteSubmitting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // OAuth 授权与代际有界轮询状态
-  const [oauthLabelDraft, setOauthLabelDraft] = useState(""); // OAuth 账号标签输入
-  const [activeSession, setActiveSession] = useState<ActiveOAuthSession | null>(null); // 当前活跃会话元数据
-  const [pollerSnapshot, setPollerSnapshot] = useState<OAuthPollerSnapshot | null>(null); // 轮询器只读快照
-  const [callbackDraft, setCallbackDraft] = useState(""); // 粘贴回调码输入
-  const [oauthError, setOauthError] = useState<string | null>(null); // OAuth 错误提示
-  const [oauthBusy, setOauthBusy] = useState(false); // OAuth 提交按钮锁
-  const oauthStartingRef = useRef(false); // 同步门禁镜像标记（防止 React 批处理窗口双入口并发重入）
-  const oauthLaunchOpIdRef = useRef(0); // 单调递增 OAuth 启动代际序号（与共享门禁同步推进）
-  const oauthLaunchGateRef = useRef(createOAuthLaunchGateState()); // 面板与预设共用的底层同步门禁状态
+  const [oauthLabelDraft, setOauthLabelDraft] = useState("");
+  const [activeSession, setActiveSession] = useState<ActiveOAuthSession | null>(null);
+  const [pollerSnapshot, setPollerSnapshot] = useState<OAuthPollerSnapshot | null>(null);
+  const [callbackDraft, setCallbackDraft] = useState("");
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const oauthStartingRef = useRef(false);
+  const oauthLaunchOpIdRef = useRef(0);
+  const oauthLaunchGateRef = useRef(createOAuthLaunchGateState());
 
-  const refreshProviders = useCallback(async () => { // 只读刷新列表（严禁覆盖任何弹窗草稿或 OAuth 输入状态）
+  const refreshProviders = useCallback(async () => { // 只读刷新列表并严格保护未关闭弹窗草稿
     const seq = ++loadSeqRef.current;
     try {
       const res = await listProviders({});
-      if (seq !== loadSeqRef.current) return; // 丢弃过期回包
+      if (seq !== loadSeqRef.current) return;
       setAccounts(res.accounts as AccountView[]);
       setGroups(res.groups as RoutingGroupView[]);
+      setLoadError(null);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
-      toast.error(err instanceof Error ? err.message : "加载模型与路由列表失败");
+      const msg = err instanceof Error ? err.message : "加载模型与路由列表失败";
+      setLoadError(msg);
+      toast.error(msg);
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setInitialLoading(false);
+      }
     }
   }, [listProviders, toast]);
 
-  useEffect(() => { // 首次挂载拉取列表并在卸载时作废模型发现守卫与 OAuth 启动门禁
+  useEffect(() => {
     void refreshProviders();
     const guard = discoveryGuardRef.current;
     const gate = oauthLaunchGateRef.current;
@@ -268,17 +299,16 @@ export function ProvidersTab({
     };
   }, [refreshProviders]);
 
-  useEffect(() => { // 注册到 ControlCenterScreen 顶栏唯一刷新入口
+  useEffect(() => {
     return registerRefresh?.(refreshProviders);
   }, [refreshProviders, registerRefresh]);
 
-  useSubscription(eventsStreamSubscription, {}, (event) => { // 监听服务端变更事件自动只读更新列表（保留未关闭弹窗草稿）
+  useSubscription(eventsStreamSubscription, {}, (event) => {
     if (event.kind === "providers_changed" || event.kind === "runtime_changed") {
       void refreshProviders();
     }
   });
 
-  // 使用 refs 持有最新 OAuth RPC 与刷新回调，确保单一 OAuthPoller 实例跨渲染生命周期稳定
   const oauthCallbackRefs = useRef({
     queryOAuthStatus,
     refreshProviders,
@@ -290,11 +320,9 @@ export function ProvidersTab({
   const oauthPoller = useMemo(
     () =>
       createOAuthPoller({
-        queryStatus: ({ sessionId }) => oauthCallbackRefs.current.queryOAuthStatus({ sessionId }), // 经当前最新 RPC 句柄查询状态
-        onStateChange: (snap) => {
-          setPollerSnapshot(snap); // 同步驱动倒计时与手动检查按钮状态
-        },
-        onCompleted: (res) => { // 授权完成时刷新 1 次账号列表并同步更新会话卡片
+        queryStatus: ({ sessionId }) => oauthCallbackRefs.current.queryOAuthStatus({ sessionId }),
+        onStateChange: (snap) => setPollerSnapshot(snap),
+        onCompleted: (res) => {
           setActiveSession((prev) =>
             prev && prev.sessionId === res.sessionId
               ? { ...prev, status: "completed", accountId: res.accountId, error: undefined }
@@ -305,10 +333,10 @@ export function ProvidersTab({
             `OAuth 授权完成${res.accountId ? `（${res.accountId}）` : ""}`,
             { variant: "success" },
           );
-          void oauthCallbackRefs.current.refreshProviders(); // 仅触发 1 次列表刷新
+          void oauthCallbackRefs.current.refreshProviders();
           oauthCallbackRefs.current.onRefreshRuntime();
         },
-        onTerminal: (res) => { // 失败/取消/过期终态停止轮询并展示脱敏提示
+        onTerminal: (res) => {
           const message = res.error ?? `OAuth 会话已结束 (${res.status})`;
           setActiveSession((prev) =>
             prev && prev.sessionId === res.sessionId
@@ -321,26 +349,60 @@ export function ProvidersTab({
     [],
   );
 
-  useEffect(() => { // 组件卸载时清理全部 OAuth 定时器与在途 AbortController
-    return () => {
-      oauthPoller.dispose();
-    };
-  }, [oauthPoller]);
+  useEffect(() => () => oauthPoller.dispose(), [oauthPoller]);
 
-  const accountsById = useMemo(() => new Map(accounts.map((a) => [a.accountId, a])), [accounts]); // 账号 ID 映射表
-  const filteredAccounts = useMemo(() => filterAccountsBySearch(accounts, searchQuery), [accounts, searchQuery]); // 搜索过滤后的账号列表
+  // 统计与过滤派生数据
+  const accountsById = useMemo(() => new Map(accounts.map((a) => [a.accountId, a])), [accounts]);
+  const healthyTotal = useMemo(() => accounts.filter(isAccountHealthy).length, [accounts]);
+  const attentionTotal = useMemo(() => accounts.filter(isAccountNeedsAttention).length, [accounts]);
+  const oauthAccountCount = useMemo(() => accounts.filter((a) => a.authType === "oauth").length, [accounts]);
+
+  const searchedAccounts = useMemo(
+    () => filterAccountsBySearch(accounts, searchQuery),
+    [accounts, searchQuery],
+  );
+  const filteredAccounts = useMemo(
+    () => filterAccountsByCategory(searchedAccounts, accountCategory),
+    [accountCategory, searchedAccounts],
+  );
+  const vendorGroups = useMemo(() => groupAccountsByVendor(filteredAccounts), [filteredAccounts]);
+
   const filteredGroups = useMemo(
     () => filterRoutingGroupsBySearch(groups, accountsById, searchQuery),
     [accountsById, groups, searchQuery],
-  ); // 搜索过滤后的路由组列表
-  const oauthAccountCount = useMemo(() => accounts.filter((a) => a.authType === "oauth").length, [accounts]); // 已绑定 OAuth 账号数量
+  );
+
+  const allGroupsCollapsed = useMemo(
+    () => vendorGroups.length > 0 && vendorGroups.every((g) => collapsedVendors.has(g.vendorKey)),
+    [collapsedVendors, vendorGroups],
+  );
+
+  const toggleVendorCollapsed = useCallback((vendorKey: string) => {
+    setCollapsedVendors((prev) => {
+      const next = new Set(prev);
+      if (next.has(vendorKey)) {
+        next.delete(vendorKey);
+      } else {
+        next.add(vendorKey);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleCollapseAll = useCallback(() => {
+    if (allGroupsCollapsed) {
+      setCollapsedVendors(new Set());
+    } else {
+      setCollapsedVendors(new Set(vendorGroups.map((g) => g.vendorKey)));
+    }
+  }, [allGroupsCollapsed, vendorGroups]);
 
   const targetChangedWhileEditing = useMemo(
     () => Boolean(editingAccountId && editingBaseline && hasFormTargetChanged(editingBaseline, formDraft)),
     [editingAccountId, editingBaseline, formDraft],
   );
 
-  const invalidateDiscovery = useCallback((clearResults: boolean) => { // 作废在途模型发现请求并按需清理发现列表
+  const invalidateDiscovery = useCallback((clearResults: boolean) => {
     discoveryGuardRef.current.invalidate();
     setDiscovering(false);
     if (clearResults) {
@@ -350,7 +412,7 @@ export function ProvidersTab({
     }
   }, []);
 
-  const setFormDraft = useCallback((updater: AccountFormDraft | ((prev: AccountFormDraft) => AccountFormDraft)) => { // 局部更新草稿且保留手填状态
+  const setFormDraft = useCallback((updater: AccountFormDraft | ((prev: AccountFormDraft) => AccountFormDraft)) => {
     setEditorState((prev) => {
       const nextDraft = typeof updater === "function" ? updater(prev.draft) : updater;
       const nextState = nextDraft === prev.draft ? prev : { ...prev, draft: nextDraft };
@@ -359,7 +421,7 @@ export function ProvidersTab({
     });
   }, []);
 
-  const commitTargetTransition = useCallback( // 仅在有效目标真实变化时作废发现缓存、清理错误并丢弃未应用手填草稿
+  const commitTargetTransition = useCallback(
     (result: TargetTransitionResult) => {
       if (result.labelAutoFilled !== undefined) {
         labelAutoFilledRef.current = result.labelAutoFilled;
@@ -376,7 +438,7 @@ export function ProvidersTab({
     [invalidateDiscovery],
   );
 
-  const resetAccountForm = useCallback(() => { // 重置账号弹窗草稿并清空临时密钥
+  const resetAccountForm = useCallback(() => {
     invalidateDiscovery(true);
     setEditingNeedsCredentials(false);
     setEditingAccountId(null);
@@ -388,17 +450,17 @@ export function ProvidersTab({
     setAccountFormError(null);
   }, [invalidateDiscovery]);
 
-  const handleOpenAddAccount = useCallback(() => { // 打开「+ 新增账号」弹窗
+  const handleOpenAddAccount = useCallback(() => {
     resetAccountForm();
     setAccountModalOpen(true);
   }, [resetAccountForm]);
 
-  const handleCloseAccountModal = useCallback(() => { // 关闭账号弹窗并清理临时草稿
+  const handleCloseAccountModal = useCallback(() => {
     setAccountModalOpen(false);
     resetAccountForm();
   }, [resetAccountForm]);
 
-  const handleSelectPresetVariant = useCallback( // 统一经过 applyPresetVariantToEditorState 切换预设变体
+  const handleSelectPresetVariant = useCallback(
     (provider: ProviderPresetEntry, variant: ProviderPresetVariant) => {
       commitTargetTransition(
         applyPresetVariantToEditorState(editorStateRef.current, provider, variant, {
@@ -409,7 +471,7 @@ export function ProvidersTab({
     [commitTargetTransition],
   );
 
-  const handleSelectRestrictedProvider = useCallback( // 选中仅含受限条目的厂商
+  const handleSelectRestrictedProvider = useCallback(
     (provider: ProviderPresetEntry) => {
       invalidateDiscovery(true);
       setFormDraft((prev) => ({
@@ -422,13 +484,13 @@ export function ProvidersTab({
     [invalidateDiscovery, setFormDraft],
   );
 
-  const handleSelectCustomMode = useCallback(() => { // 切至自定义手填模式
+  const handleSelectCustomMode = useCallback(() => {
     invalidateDiscovery(true);
     setFormDraft((prev) => applyCustomModeToDraft(prev));
     setAccountFormError(null);
   }, [invalidateDiscovery, setFormDraft]);
 
-  const handleTriggerDiscovery = useCallback(async () => { // 触发只读模型发现并防并发乱序回包
+  const handleTriggerDiscovery = useCallback(async () => {
     const built = buildDiscoverModelsPayload({
       editingAccountId,
       editingNeedsCredentials,
@@ -462,9 +524,17 @@ export function ProvidersTab({
         setDiscovering(false);
       }
     }
-  }, [discoverModels, editingAccountId, editingBaseline, editingNeedsCredentials, formDraft, invalidateDiscovery, setFormDraft]);
+  }, [
+    discoverModels,
+    editingAccountId,
+    editingBaseline,
+    editingNeedsCredentials,
+    formDraft,
+    invalidateDiscovery,
+    setFormDraft,
+  ]);
 
-  const handleToggleDiscoveredModel = useCallback( // 勾选或取消模型选项
+  const handleToggleDiscoveredModel = useCallback(
     (model: ProviderModelMetadata, selected: boolean) => {
       setFormDraft((prev) => toggleDiscoveredModelSelection(prev, model, selected));
       setAccountFormError(null);
@@ -472,7 +542,7 @@ export function ProvidersTab({
     [setFormDraft],
   );
 
-  const handleApplyManualModel = useCallback(() => { // 写入手填模型元数据到当前草稿
+  const handleApplyManualModel = useCallback(() => {
     const current = editorStateRef.current;
     const applied = applyManualModelMetadataToDraft(current.draft, current.manualDraft);
     if (!applied.ok) {
@@ -492,7 +562,7 @@ export function ProvidersTab({
     setAccountFormError(null);
   }, []);
 
-  const handleEditModelMetadata = useCallback((modelId: string) => { // 回填单个模型元数据以局部编辑
+  const handleEditModelMetadata = useCallback((modelId: string) => {
     const current = editorStateRef.current;
     const existing = current.draft.modelMetadataMap[modelId];
     const nextState: AccountEditorState = {
@@ -516,7 +586,7 @@ export function ProvidersTab({
     setEditorState(nextState);
   }, []);
 
-  const handleSaveAccount = useCallback(async () => { // 经统一 prepareAccountUpsertFromEditorState 校验并提交账号
+  const handleSaveAccount = useCallback(async () => {
     const current = editorStateRef.current;
     const prepared = prepareAccountUpsertFromEditorState({
       editingAccountId,
@@ -575,7 +645,7 @@ export function ProvidersTab({
     upsertAccount,
   ]);
 
-  const handleStartEditAccount = useCallback( // 打开账号弹窗并回填既有非敏感配置
+  const handleStartEditAccount = useCallback(
     (acct: AccountView) => {
       invalidateDiscovery(true);
       const pathMode: ProviderPathMode = acct.pathMode ?? "legacy";
@@ -614,12 +684,12 @@ export function ProvidersTab({
       editorStateRef.current = editState;
       setEditorState(editState);
       setAccountFormError(null);
-      setAccountModalOpen(true); // 打开弹窗承载编辑表单
+      setAccountModalOpen(true);
     },
     [invalidateDiscovery],
   );
 
-  const handleToggleAccount = useCallback( // 切换账号启停状态
+  const handleToggleAccount = useCallback(
     async (acct: AccountView) => {
       try {
         const res = await toggleAccount({ accountId: acct.accountId, disabled: !acct.disabled });
@@ -627,7 +697,8 @@ export function ProvidersTab({
           toast.error(`[${res.code}] ${res.message}`);
           return;
         }
-        toast.show(`${res.account.label} 已${res.account.disabled ? "禁用" : "启用"}`, { variant: "info" });
+        const nextMeta = getAccountStateMeta(res.account.state, undefined, res.account.needsCredentials);
+        toast.show(`${res.account.label} 状态已切换为「${nextMeta.label}」`, { variant: "info" });
         await refreshProviders();
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "切换账号状态失败");
@@ -636,7 +707,7 @@ export function ProvidersTab({
     [refreshProviders, toast, toggleAccount],
   );
 
-  const handleTestAccount = useCallback( // 单账号只读连通性探测
+  const handleTestAccount = useCallback(
     async (acct: AccountView) => {
       try {
         const res = await testAccount({ accountId: acct.accountId });
@@ -661,20 +732,29 @@ export function ProvidersTab({
     [testAccount, toast],
   );
 
-  // 路由组可视化弹窗与操作回调
-  const handleOpenCreateGroup = useCallback(() => { // 打开「+ 新建路由组」可视化编排弹窗
+  const handleRequestDeleteAccount = useCallback(
+    (acct: AccountView) => {
+      setDeleteError(null);
+      const affectedGroups = findAffectedRoutingGroups(acct.accountId, groups);
+      setDeleteTarget({ kind: "account", account: acct, affectedGroups });
+    },
+    [groups],
+  );
+
+  // 路由组操作回调
+  const handleOpenCreateGroup = useCallback(() => {
     setGroupDraft(createEmptyRouteGroupDraft(accounts));
     setGroupFormError(null);
     setGroupModalOpen(true);
   }, [accounts]);
 
-  const handleOpenEditGroup = useCallback((group: RoutingGroupView) => { // 打开路由组编辑弹窗并传入 groupId 原地更新
+  const handleOpenEditGroup = useCallback((group: RoutingGroupView) => {
     setGroupDraft(createEditRouteGroupDraft(group));
     setGroupFormError(null);
     setGroupModalOpen(true);
   }, []);
 
-  const handleSaveGroup = useCallback(async () => { // 校验并保存路由组（原地编辑或新建）
+  const handleSaveGroup = useCallback(async () => {
     const built = validateAndBuildGroupPayload(groupDraft);
     if (!built.ok) {
       setGroupFormError(built.message);
@@ -699,10 +779,10 @@ export function ProvidersTab({
     }
   }, [groupDraft, onRefreshRuntime, refreshProviders, toast, upsertGroup]);
 
-  const handleToggleGroupDisabled = useCallback( // 显式传 disabled: true/false 切换路由组启停
+  const handleToggleGroupDisabled = useCallback(
     async (group: RoutingGroupView) => {
       if (group.members.length === 0 && group.disabled) {
-        toast.error("空路由组请先点击「编辑」补充成员后再启用"); // 空组无法直接启用
+        toast.error("空路由组请先点击「编辑」补充成员后再启用");
         return;
       }
       try {
@@ -726,7 +806,7 @@ export function ProvidersTab({
     [refreshProviders, toast, upsertGroup],
   );
 
-  const handleTestGroup = useCallback( // 试跑验证路由组（区分 dry_run 与 probe，并明确分离外层 ok 与内层 probe?.ok）
+  const handleTestGroup = useCallback(
     async (group: RoutingGroupView, mode: "dry_run" | "probe") => {
       setTestingGroupId(group.groupId);
       try {
@@ -750,7 +830,7 @@ export function ProvidersTab({
             toast.error(`${group.name} 首选探测失败：${res.probe.message}`);
           }
         } else {
-          toast.show(`${group.name}：${formatTestGroupStatusReason(res.statusReason)}`, {
+          toast.show(`${group.name}：${formatTestGroupToastReason(res.statusReason)}`, {
             variant: res.statusReason === "ready" ? "success" : "info",
           });
         }
@@ -768,7 +848,6 @@ export function ProvidersTab({
     [testGroup, toast],
   );
 
-  // ConfirmModal 二次确认删除提交回调（取消时零 RPC 零副作用）
   const handleConfirmDelete = useCallback(async () => {
     if (!deleteTarget) return;
     setDeleteSubmitting(true);
@@ -815,11 +894,10 @@ export function ProvidersTab({
     toast,
   ]);
 
-  // OAuth 授权发起（双入口共享同步门禁）、手动检查、提交回调与取消操作
-  const launchOAuthWithSource = useCallback( // 由「面板按钮」与「账号预设 ProviderPresetPicker」共用的同步门禁启动入口
+  // OAuth 双入口共享同步门禁启动
+  const launchOAuthWithSource = useCallback(
     async (provider: OAuthProvider, source: OAuthLaunchSource) => {
       const gate = oauthLaunchGateRef.current;
-      // 同步同步门禁状态：任一入口已在启动中（oauthStartingRef.current === true）时直接拒绝第二个入口，确保唯一启动写入权
       const coordinator = createOAuthLaunchCoordinator({
         gate,
         startOAuth: (input) => startOAuth(input),
@@ -827,13 +905,11 @@ export function ProvidersTab({
           oauthLabelDraft.trim() ||
           `${targetProvider}-account-${accounts.filter((a) => a.oauthProvider === targetProvider).length + 1}`,
         onBusyChange: (busy) => {
-          // 仅当前持有 activeOwnerOpId 写入权的票据或显式 invalidate() 允许切换忙态，防止旧请求 finally 错乱解锁
           oauthStartingRef.current = gate.starting;
           oauthLaunchOpIdRef.current = gate.currentOpId;
           setOauthBusy(busy);
         },
         onSessionStarted: ({ provider: startedProvider, accountLabel, response: res }) => {
-          // 仅当 ticket.opId === gate.currentOpId 时才会到达此处：安全写入活跃会话、清空草稿并启动新轮询
           setActiveSession({
             sessionId: res.sessionId,
             provider: startedProvider,
@@ -845,7 +921,7 @@ export function ProvidersTab({
             status: "pending",
           });
           setCallbackDraft("");
-          oauthPoller.startSession({ sessionId: res.sessionId, callbackMode: res.callbackMode }); // 启动 90s 有界代际轮询
+          oauthPoller.startSession({ sessionId: res.sessionId, callbackMode: res.callbackMode });
           toast.show(
             `${startedProvider} OAuth 已发起（${res.callbackMode === "local" ? "自动本地回调 + 轮询" : "粘贴回调 URL"}）`,
             { variant: "info" },
@@ -858,26 +934,37 @@ export function ProvidersTab({
     [accounts, oauthLabelDraft, oauthPoller, startOAuth, toast],
   );
 
-  const handleStartOAuth = useCallback( // 从 OAuth 授权分段按钮启动授权（走共享门禁）
+  const handleStartOAuth = useCallback(
     async (provider: OAuthProvider) => {
       await launchOAuthWithSource(provider, "panel");
     },
     [launchOAuthWithSource],
   );
 
-  const handleStartOAuthFromPreset = useCallback( // 从账号弹窗预设点击 OAuth 登录时：受共享门禁约束后关窗切分段并启动
+  const handleStartOAuthFromPreset = useCallback(
     (provider: OAuthProvider) => {
       if (oauthStartingRef.current || oauthLaunchGateRef.current.starting) {
-        return; // 已有面板或预设入口在途启动，禁止绕过忙态重复发起
+        return;
       }
-      handleCloseAccountModal(); // 关闭账号弹窗释放遮罩
-      setActiveSubTab("oauth"); // 自动切至 OAuth 授权子分段
-      void launchOAuthWithSource(provider, "preset"); // 启动并聚焦活跃 OAuth 会话卡
+      handleCloseAccountModal();
+      setActiveSubTab("oauth");
+      void launchOAuthWithSource(provider, "preset");
     },
     [handleCloseAccountModal, launchOAuthWithSource],
   );
 
-  const handleSubmitOAuthCallback = useCallback(async () => { // 提交手动粘贴回调 URL/授权码完成换绑
+  const handleOpenOAuthUrl = useCallback(
+    (url: string) => {
+      void openExternalUrl(url).catch(() => {
+        void Linking.openURL(url).catch(() => {
+          toast.error("无法自动打开授权链接，请手动复制访问");
+        });
+      });
+    },
+    [toast],
+  );
+
+  const handleSubmitOAuthCallback = useCallback(async () => {
     if (!activeSession) return;
     const rawCallback = callbackDraft.trim();
     if (!rawCallback) {
@@ -897,7 +984,7 @@ export function ProvidersTab({
         return;
       }
       setCallbackDraft("");
-      oauthPoller.markTerminal("completed", { accountId: res.accountId }); // 立即停止轮询并收敛完成态
+      oauthPoller.markTerminal("completed", { accountId: res.accountId });
       setActiveSession((prev) =>
         prev ? { ...prev, status: "completed", accountId: res.accountId, error: undefined } : null,
       );
@@ -911,13 +998,13 @@ export function ProvidersTab({
     }
   }, [activeSession, callbackDraft, oauthPoller, onRefreshRuntime, refreshProviders, submitOAuthCallback, toast]);
 
-  const handleManualOAuthCheck = useCallback(() => { // 点击「手动检查状态」立即走 poller.manualCheck() 释放新代际请求
+  const handleManualOAuthCheck = useCallback(() => {
     if (!activeSession) return;
     setOauthError(null);
     oauthPoller.manualCheck();
   }, [activeSession, oauthPoller]);
 
-  const handleCancelOAuth = useCallback(async () => { // 取消在途 OAuth 会话并清理轮询定时器
+  const handleCancelOAuth = useCallback(async () => {
     if (!activeSession) return;
     setOauthBusy(true);
     try {
@@ -937,587 +1024,537 @@ export function ProvidersTab({
     }
   }, [activeSession, cancelOAuth, oauthPoller, toast]);
 
-  const phaseMeta = pollerSnapshot ? formatOAuthPhaseLabel(pollerSnapshot.phase, pollerSnapshot.remainingSeconds) : null;
-  const phaseColor = phaseMeta ? resolveThemeToneColor(theme, phaseMeta.tone) : theme.colors.foregroundMuted;
+  const subTabItems = useMemo(
+    () => [
+      { value: "accounts" as const, label: "上游账号", count: accounts.length, testID: "pcc-providers-subtab-accounts" },
+      { value: "groups" as const, label: "路由组", count: groups.length, testID: "pcc-providers-subtab-groups" },
+      { value: "oauth" as const, label: "OAuth 授权", count: oauthAccountCount, testID: "pcc-providers-subtab-oauth" },
+    ],
+    [accounts.length, groups.length, oauthAccountCount],
+  );
+
+  const endpointText = `${runtimeStatus.bindHost}:${runtimeStatus.activePort ?? runtimeStatus.configuredPort}`;
+  const phaseMeta = pollerSnapshot
+    ? formatOAuthPhaseLabel(pollerSnapshot.phase, pollerSnapshot.remainingSeconds)
+    : null;
+  const hasActiveFilter = searchQuery.trim().length > 0 || accountCategory !== "all";
 
   return (
     <View testID="pcc-tab-panel-providers" style={styles.container}>
-      {/* 1. 顶部紧凑工具栏：三胶囊子分段 + 搜索框 + 对应分段主操作按钮（已移除内部重复刷新按钮） */}
-      <View style={[styles.toolbarCard, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
+      {/* 1. 无外框二级工具栏：无框凹槽 SegmentedControl + 状态筛选 + 视图切换 + 搜索框 + 唯一实心主 CTA */}
+      <View style={styles.toolbarWrap}>
         <View style={styles.toolbarRow}>
-          <View accessibilityRole="tablist" style={styles.subTabRow}>
-            <Pressable
-              testID="pcc-providers-subtab-accounts"
-              accessibilityRole="tab"
-              accessibilityState={{ selected: activeSubTab === "accounts" }}
-              onPress={() => setActiveSubTab("accounts")}
-              style={[
-                styles.pillBtn,
-                {
-                  borderColor: activeSubTab === "accounts" ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: activeSubTab === "accounts" ? theme.colors.surface2 : theme.colors.surface0,
-                },
-              ]}
-            >
-              <Icon
-                name="KeyRound"
-                size={13}
-                color={activeSubTab === "accounts" ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-              <Text
-                style={[
-                  styles.pillText,
-                  { color: activeSubTab === "accounts" ? theme.colors.accent : theme.colors.foreground },
-                ]}
-              >
-                上游账号 ({accounts.length})
-              </Text>
-            </Pressable>
+          <View style={[styles.toolbarLeft, isCompact && styles.toolbarLeftCompact]}>
+            <SegmentedControl
+              theme={theme}
+              items={subTabItems}
+              value={activeSubTab}
+              onChange={setActiveSubTab}
+              compact={isCompact}
+            />
 
-            <Pressable
-              testID="pcc-providers-subtab-groups"
-              accessibilityRole="tab"
-              accessibilityState={{ selected: activeSubTab === "groups" }}
-              onPress={() => setActiveSubTab("groups")}
-              style={[
-                styles.pillBtn,
-                {
-                  borderColor: activeSubTab === "groups" ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: activeSubTab === "groups" ? theme.colors.surface2 : theme.colors.surface0,
-                },
-              ]}
-            >
-              <Icon
-                name="GitBranch"
-                size={13}
-                color={activeSubTab === "groups" ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-              <Text
-                style={[
-                  styles.pillText,
-                  { color: activeSubTab === "groups" ? theme.colors.accent : theme.colors.foreground },
-                ]}
-              >
-                路由组 ({groups.length})
-              </Text>
-            </Pressable>
-
-            <Pressable
-              testID="pcc-providers-subtab-oauth"
-              accessibilityRole="tab"
-              accessibilityState={{ selected: activeSubTab === "oauth" }}
-              onPress={() => setActiveSubTab("oauth")}
-              style={[
-                styles.pillBtn,
-                {
-                  borderColor: activeSubTab === "oauth" ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: activeSubTab === "oauth" ? theme.colors.surface2 : theme.colors.surface0,
-                },
-              ]}
-            >
-              <Icon
-                name="ShieldCheck"
-                size={13}
-                color={activeSubTab === "oauth" ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-              <Text
-                style={[
-                  styles.pillText,
-                  { color: activeSubTab === "oauth" ? theme.colors.accent : theme.colors.foreground },
-                ]}
-              >
-                OAuth 授权 ({oauthAccountCount})
-              </Text>
-            </Pressable>
-          </View>
-
-          <View style={[styles.rightTools, isCompact && styles.rightToolsCompact]}>
-            {activeSubTab !== "oauth" && (
-              <TextInput
-                testID="pcc-providers-search-input"
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-                placeholder={activeSubTab === "accounts" ? "搜索账号 / 域名 / 模型..." : "搜索路由组 / 别名 / 成员..."}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                autoCapitalize="none"
-                style={[
-                  styles.searchInput,
-                  isCompact && styles.searchInputCompact,
-                  { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 },
-                ]}
-              />
-            )}
-
-            {activeSubTab === "accounts" && (
-              <Pressable
-                testID="pcc-providers-add-account-btn"
-                accessibilityRole="button"
-                onPress={handleOpenAddAccount}
-                style={[styles.primaryBtn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.accent }]}
-              >
-                <Icon name="Plus" size={14} color={theme.colors.accentForeground} />
-                <Text style={[styles.btnText, { color: theme.colors.accentForeground }]}>新增账号</Text>
-              </Pressable>
-            )}
-
-            {activeSubTab === "groups" && (
-              <View style={styles.actionRow}>
-                {onOpenQuickImport && (
-                  <Pressable
-                    testID="pcc-providers-import-groups-btn"
-                    accessibilityRole="button"
-                    onPress={onOpenQuickImport}
-                    style={[styles.btn, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}
-                  >
-                    <Icon name="Download" size={13} color={theme.colors.foreground} />
-                    <Text style={[styles.btnText, { color: theme.colors.foreground }]}>从 Magpie 导入路由组</Text>
-                  </Pressable>
-                )}
-                <Pressable
-                  testID="pcc-providers-add-group-btn"
-                  accessibilityRole="button"
-                  onPress={handleOpenCreateGroup}
-                  style={[styles.primaryBtn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.accent }]}
-                >
-                  <Icon name="Plus" size={14} color={theme.colors.accentForeground} />
-                  <Text style={[styles.btnText, { color: theme.colors.accentForeground }]}>新建路由组</Text>
-                </Pressable>
-              </View>
-            )}
-          </View>
-        </View>
-
-        <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
-          数据面端点：{runtimeStatus.bindHost}:{runtimeStatus.activePort ?? runtimeStatus.configuredPort}（凭据托管于 0600 Vault，界面仅显示脱敏掩码）
-        </Text>
-      </View>
-
-      {/* 2. 分段一：上游账号（紧凑 2 列卡片网格，窄屏单列） */}
-      {activeSubTab === "accounts" && (
-        <View testID="pcc-providers-accounts-section" style={styles.sectionWrap}>
-          {filteredAccounts.length === 0 ? (
-            <View style={[styles.card, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
-              <Text style={[styles.mutedText, { color: theme.colors.foregroundMuted }]}>
-                {accounts.length === 0
-                  ? "暂未配置上游账号，点击右上角「新增账号」添加 API Key / 中转账号，或切换至「OAuth 授权」登录。"
-                  : "未找到匹配的账号，请调整搜索关键词。"}
-              </Text>
-            </View>
-          ) : (
-            <View style={isCompact ? styles.gridSingle : styles.gridTwoCol}>
-              {filteredAccounts.map((acct) => {
-                const cooldownSec =
-                  acct.state === "cooldown" && typeof acct.cooldownUntil === "number" && acct.cooldownUntil > Date.now()
-                    ? Math.ceil((acct.cooldownUntil - Date.now()) / 1_000)
-                    : undefined;
-                const stateMeta = getAccountStateMeta(acct.state, cooldownSec, acct.needsCredentials); // 复用 tokens.ts 全中文状态映射
-                const stateTone = resolveThemeToneColor(theme, stateMeta.tone); // 解析宿主语义色
-                const probe = testResults[acct.accountId];
-                const domain = extractDomainLabel(acct.baseUrl);
-                const affectedGroups = findAffectedRoutingGroups(acct.accountId, groups);
-
-                return (
-                  <View
-                    key={acct.accountId}
-                    testID={`pcc-account-row-${acct.accountId}`}
-                    style={[
-                      styles.accountCard,
-                      isCompact ? styles.gridItemFull : styles.gridItemHalf,
-                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                    ]}
-                  >
-                    <View style={styles.rowBetween}>
-                      <View style={styles.titleRow}>
-                        <Text style={[styles.itemTitle, { color: theme.colors.foreground }]}>{acct.label}</Text>
-                        <View
-                          testID={`pcc-account-status-${acct.accountId}`}
-                          style={[styles.badge, { borderColor: stateTone, backgroundColor: theme.colors.surface2 }]}
-                        >
-                          <Text style={[styles.badgeText, { color: stateTone }]}>{stateMeta.label}</Text>
-                        </View>
-                        {acct.needsCredentials && (
-                          <View
-                            testID={`pcc-account-needs-credentials-${acct.accountId}`}
-                            style={[styles.badge, { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 }]}
-                          >
-                            <Text style={[styles.badgeText, { color: theme.colors.statusWarning }]}>待补凭据</Text>
-                          </View>
-                        )}
-                      </View>
-                    </View>
-
-                    <View style={styles.titleRow}>
-                      <View style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}>
-                        <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
-                          {acct.authType === "oauth" ? `OAuth:${acct.oauthProvider}` : formatProtocolLabel(acct.protocol)}
-                        </Text>
-                      </View>
-                      <View style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}>
-                        <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>{domain}</Text>
-                      </View>
-                      <View style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}>
-                        <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
-                          {acct.models.length} 个模型
-                        </Text>
-                      </View>
-                      {acct.pathMode === "base-relative" && (
-                        <View
-                          testID={`pcc-account-pathmode-${acct.accountId}`}
-                          style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
-                        >
-                          <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
-                            {formatPathModeLabel(acct.pathMode)}
-                          </Text>
-                        </View>
-                      )}
-                      {acct.credentialMode && acct.credentialMode !== "protocol-default" && (
-                        <View
-                          testID={`pcc-account-credmode-${acct.accountId}`}
-                          style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
-                        >
-                          <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
-                            {formatCredentialModeLabel(acct.credentialMode)}
-                          </Text>
-                        </View>
-                      )}
-                    </View>
-
-                    <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
-                      掩码：{acct.maskedSecret} · Epoch {acct.credentialEpoch}
-                      {acct.models.length > 0 ? ` · ${acct.models.join(", ")}` : ""}
-                    </Text>
-
-                    {acct.modelMetadata && acct.modelMetadata.length > 0 && (
-                      <Text
-                        testID={`pcc-account-metadata-${acct.accountId}`}
-                        style={[styles.captionText, { color: theme.colors.foregroundMuted }]}
-                      >
-                        模型元数据：{formatModelMetadataSummary(acct.modelMetadata)}
-                      </Text>
-                    )}
-
-                    {probe && (
-                      <Text
-                        testID={`pcc-account-probe-${acct.accountId}`}
-                        style={[
-                          styles.captionText,
-                          { color: probe.ok ? theme.colors.statusSuccess : theme.colors.statusDanger },
-                        ]}
-                      >
-                        最近探测：{probe.ok ? "成功" : "失败"}（{probe.latencyMs}ms）· {probe.message}
-                      </Text>
-                    )}
-
-                    <View style={styles.actionRow}>
+            {activeSubTab === "accounts" ? (
+              <View style={[styles.filterCluster, isCompact && styles.filterClusterCompact]}>
+                <View style={styles.filterChipsGroup}>
+                  {(
+                    [
+                      { key: "all" as const, label: "全部", count: undefined },
+                      { key: "healthy" as const, label: "正常", count: healthyTotal },
+                      { key: "attention" as const, label: "待补与异常", count: attentionTotal },
+                    ] as const
+                  ).map((chip) => {
+                    const active = accountCategory === chip.key;
+                    return (
                       <Pressable
-                        testID={`pcc-account-toggle-${acct.accountId}`}
-                        disabled={acct.needsCredentials}
+                        key={chip.key}
+                        testID={`pcc-providers-filter-${chip.key}`}
                         accessibilityRole="button"
-                        onPress={() => {
-                          void handleToggleAccount(acct);
-                        }}
-                        style={[
-                          styles.btn,
+                        accessibilityState={{ selected: active }}
+                        onPress={() => setAccountCategory(chip.key)}
+                        style={({ pressed }) => [
+                          styles.filterChip,
                           {
-                            borderColor: theme.colors.border,
-                            backgroundColor: theme.colors.surface0,
-                            opacity: acct.needsCredentials ? 0.45 : 1,
-                          },
-                        ]}
-                      >
-                        <Text style={[styles.btnText, { color: theme.colors.foreground }]}>
-                          {acct.disabled ? "启用" : "禁用"}
-                        </Text>
-                      </Pressable>
-
-                      <Pressable
-                        testID={`pcc-account-test-${acct.accountId}`}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          void handleTestAccount(acct);
-                        }}
-                        style={[styles.btn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}
-                      >
-                        <Text style={[styles.btnText, { color: theme.colors.accent }]}>探测</Text>
-                      </Pressable>
-
-                      {acct.authType === "api_key" && (
-                        <Pressable
-                          testID={`pcc-account-edit-${acct.accountId}`}
-                          accessibilityRole="button"
-                          onPress={() => handleStartEditAccount(acct)}
-                          style={[styles.btn, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
-                        >
-                          <Text style={[styles.btnText, { color: theme.colors.foreground }]}>
-                            {acct.needsCredentials ? "补全凭据" : "编辑"}
-                          </Text>
-                        </Pressable>
-                      )}
-
-                      <Pressable
-                        testID={`pcc-account-delete-${acct.accountId}`}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          setDeleteError(null);
-                          setDeleteTarget({ kind: "account", account: acct, affectedGroups }); // 走 ConfirmModal 二次确认
-                        }}
-                        style={[styles.btn, { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 }]}
-                      >
-                        <Text style={[styles.btnText, { color: theme.colors.statusDanger }]}>删除</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                );
-              })}
-            </View>
-          )}
-        </View>
-      )}
-
-      {/* 3. 分段二：路由组与 Failover 编排列表 */}
-      {activeSubTab === "groups" && (
-        <View testID="pcc-providers-groups-section" style={styles.sectionWrap}>
-          {filteredGroups.length === 0 ? (
-            <View style={[styles.card, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
-              <Text style={[styles.mutedText, { color: theme.colors.foregroundMuted }]}>
-                {groups.length === 0
-                  ? "暂未创建路由组，可点击「+ 新建路由组」可视化编排顺序 Failover，或点击「从 Magpie 导入路由组」。"
-                  : "未找到匹配的路由组，请调整搜索关键词。"}
-              </Text>
-            </View>
-          ) : (
-            filteredGroups.map((group) => {
-              const isDisabled = Boolean(group.disabled);
-              const aliasCollisions = findGroupAliasModelCollision(group, accounts);
-              const testRes = groupTestResults[group.groupId];
-              const isTesting = testingGroupId === group.groupId;
-
-              return (
-                <View
-                  key={group.groupId}
-                  testID={`pcc-group-row-${group.groupId}`}
-                  style={[styles.card, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
-                >
-                  <View style={styles.rowBetween}>
-                    <View style={styles.titleRow}>
-                      <Text style={[styles.itemTitle, { color: theme.colors.foreground }]}>{group.name}</Text>
-                      <View style={[styles.badge, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}>
-                        <Text style={[styles.badgeText, { color: theme.colors.accent }]}>{group.modelAlias}</Text>
-                      </View>
-                      <View
-                        testID={`pcc-group-status-${group.groupId}`}
-                        style={[
-                          styles.badge,
-                          {
-                            borderColor: isDisabled ? theme.colors.border : theme.colors.statusSuccess,
-                            backgroundColor: theme.colors.surface0,
+                            backgroundColor: active
+                              ? derived.tintAccent
+                              : pressed
+                                ? derived.surfaceHover
+                                : "transparent",
                           },
                         ]}
                       >
                         <Text
                           style={[
-                            styles.badgeText,
-                            { color: isDisabled ? theme.colors.foregroundMuted : theme.colors.statusSuccess },
+                            styles.filterChipText,
+                            {
+                              color: active ? theme.colors.accent : theme.colors.foregroundMuted,
+                              fontWeight: active ? PCC_FONT_WEIGHT.semibold : PCC_FONT_WEIGHT.medium,
+                            },
                           ]}
                         >
-                          {isDisabled ? "已停用" : "已启用"}
+                          {chip.label}
                         </Text>
-                      </View>
-                    </View>
-
-                    <View style={styles.actionRow}>
-                      <Pressable
-                        testID={`pcc-group-test-${group.groupId}`}
-                        accessibilityRole="button"
-                        disabled={isTesting}
-                        onPress={() => {
-                          void handleTestGroup(group, "dry_run"); // 默认零发网干跑试跑验证
-                        }}
-                        style={[styles.btn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}
-                      >
-                        <Icon name="Play" size={12} color={theme.colors.accent} />
-                        <Text style={[styles.btnText, { color: theme.colors.accent }]}>
-                          {isTesting ? "试跑中..." : "试跑验证"}
-                        </Text>
-                      </Pressable>
-
-                      <Pressable
-                        testID={`pcc-group-probe-${group.groupId}`}
-                        accessibilityRole="button"
-                        disabled={isTesting}
-                        onPress={() => {
-                          void handleTestGroup(group, "probe"); // 可选探测第 1 位首选候选
-                        }}
-                        style={[styles.btn, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
-                      >
-                        <Text style={[styles.btnText, { color: theme.colors.foreground }]}>实探首候选</Text>
-                      </Pressable>
-
-                      <Pressable
-                        testID={`pcc-group-edit-${group.groupId}`}
-                        accessibilityRole="button"
-                        onPress={() => handleOpenEditGroup(group)}
-                        style={[styles.btn, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
-                      >
-                        <Text style={[styles.btnText, { color: theme.colors.foreground }]}>编辑</Text>
-                      </Pressable>
-
-                      <Pressable
-                        testID={`pcc-group-toggle-${group.groupId}`}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          void handleToggleGroupDisabled(group); // 显式传 disabled: true/false
-                        }}
-                        style={[styles.btn, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
-                      >
-                        <Text style={[styles.btnText, { color: theme.colors.foreground }]}>
-                          {isDisabled ? "启用" : "停用"}
-                        </Text>
-                      </Pressable>
-
-                      <Pressable
-                        testID={`pcc-group-delete-${group.groupId}`}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          setDeleteError(null);
-                          setDeleteTarget({ kind: "group", group }); // 经 ConfirmModal 二次确认删除路由组
-                        }}
-                        style={[styles.btn, { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 }]}
-                      >
-                        <Text style={[styles.btnText, { color: theme.colors.statusDanger }]}>删除</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-
-                  {/* 顺序 Failover 成员链（展示可读账号名称 + 上游模型 + 中文健康徽标） */}
-                  {group.members.length === 0 ? (
-                    <View
-                      testID={`pcc-group-empty-${group.groupId}`}
-                      style={[
-                        styles.noticeBox,
-                        { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface0 },
-                      ]}
-                    >
-                      <Text style={[styles.captionText, { color: theme.colors.statusWarning }]}>
-                        暂无成员，请点击编辑补充
-                      </Text>
-                    </View>
-                  ) : (
-                    <View style={styles.memberChainRow}>
-                      {group.members.map((member, idx) => {
-                        const info = resolveMemberAccountInfo(member, accountsById);
-                        const memberMeta = info.state
-                          ? getAccountStateMeta(info.state, info.cooldownRemainingSec, info.needsCredentials)
-                          : { label: "账号已删除", tone: "danger" as const };
-                        const memberColor = resolveThemeToneColor(theme, memberMeta.tone);
-                        return (
-                          <View
-                            key={`${group.groupId}-${idx}-${member.accountId}`}
+                        {typeof chip.count === "number" ? (
+                          <Text
                             style={[
-                              styles.memberPill,
-                              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                              styles.filterChipNum,
+                              { color: active ? theme.colors.accent : theme.colors.foregroundMuted },
                             ]}
                           >
-                            <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
-                              {idx + 1}.
-                            </Text>
-                            <Text style={[styles.btnText, { color: theme.colors.foreground }]}>{info.label}</Text>
-                            <Text style={[styles.captionText, { color: theme.colors.accent }]}>
-                              {member.upstreamModel}
-                            </Text>
-                            <View style={[styles.badge, { borderColor: memberColor, backgroundColor: theme.colors.surface2 }]}>
-                              <Text style={[styles.badgeText, { color: memberColor }]}>{memberMeta.label}</Text>
-                            </View>
-                          </View>
-                        );
-                      })}
-                    </View>
-                  )}
+                            {chip.count}
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
 
-                  {aliasCollisions.length > 0 && (
-                    <Text style={[styles.captionText, { color: theme.colors.statusWarning }]}>
-                      提示：别名 {group.modelAlias} 与可用账号（{aliasCollisions.join("、")}）的声明模型重名，按路由优先级将优先命中本组。
+                {!isCompact ? <View style={[styles.vSep, { backgroundColor: derived.borderSubtle }]} /> : null}
+
+                <View style={[styles.viewToggle, { backgroundColor: theme.colors.surface2 }]}>
+                  <Pressable
+                    testID="pcc-providers-view-grouped"
+                    accessibilityRole="button"
+                    accessibilityLabel="按厂商分组视图"
+                    accessibilityState={{ selected: viewMode === "grouped" }}
+                    onPress={() => setViewMode("grouped")}
+                    style={[
+                      styles.viewBtn,
+                      viewMode === "grouped" && {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: derived.borderSubtle,
+                        borderWidth: 1,
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name="Layers"
+                      size={13}
+                      color={viewMode === "grouped" ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                  <Pressable
+                    testID="pcc-providers-view-flat"
+                    accessibilityRole="button"
+                    accessibilityLabel="平铺网格视图"
+                    accessibilityState={{ selected: viewMode === "flat" }}
+                    onPress={() => setViewMode("flat")}
+                    style={[
+                      styles.viewBtn,
+                      viewMode === "flat" && {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: derived.borderSubtle,
+                        borderWidth: 1,
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name="LayoutGrid"
+                      size={13}
+                      color={viewMode === "flat" ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+          </View>
+
+          <View style={[styles.toolbarRight, isCompact && styles.toolbarRightCompact]}>
+            {activeSubTab !== "oauth" ? (
+              <View
+                style={[
+                  styles.searchWrap,
+                  isCompact && styles.searchWrapCompact,
+                  {
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: derived.borderSubtle,
+                  },
+                ]}
+              >
+                <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+                <TextInput
+                  testID="pcc-providers-search-input"
+                  value={searchQuery}
+                  onChangeText={setSearchQuery}
+                  placeholder={activeSubTab === "accounts" ? "搜索账号 / 域名 / 模型…" : "搜索路由组 / 别名 / 成员…"}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  autoCapitalize="none"
+                  style={[styles.searchInput, { color: theme.colors.foreground }]}
+                />
+                {searchQuery.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="清空搜索"
+                    onPress={() => setSearchQuery("")}
+                    style={styles.clearSearchBtn}
+                  >
+                    <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+
+            {activeSubTab === "accounts" ? (
+              <Pressable
+                testID="pcc-providers-add-account-btn"
+                accessibilityRole="button"
+                onPress={handleOpenAddAccount}
+                style={({ pressed }) => [
+                  styles.primaryCta,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    opacity: pressed ? 0.85 : 1,
+                  },
+                ]}
+              >
+                <Icon name="Plus" size={14} color={theme.colors.accentForeground} />
+                <Text style={[styles.primaryCtaText, { color: theme.colors.accentForeground }]}>新增账号</Text>
+              </Pressable>
+            ) : null}
+
+            {activeSubTab === "groups" ? (
+              <View style={styles.actionRow}>
+                {onOpenQuickImport ? (
+                  <Pressable
+                    testID="pcc-providers-import-groups-btn"
+                    accessibilityRole="button"
+                    onPress={onOpenQuickImport}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: derived.borderStrong,
+                        opacity: pressed ? 0.82 : 1,
+                      },
+                    ]}
+                  >
+                    <Icon name="Download" size={13} color={theme.colors.foreground} />
+                    <Text style={[styles.secondaryBtnText, { color: theme.colors.foreground }]}>
+                      从 Magpie 导入路由组
                     </Text>
-                  )}
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  testID="pcc-providers-add-group-btn"
+                  accessibilityRole="button"
+                  onPress={handleOpenCreateGroup}
+                  style={({ pressed }) => [
+                    styles.primaryCta,
+                    {
+                      backgroundColor: theme.colors.accent,
+                      opacity: pressed ? 0.85 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="Plus" size={14} color={theme.colors.accentForeground} />
+                  <Text style={[styles.primaryCtaText, { color: theme.colors.accentForeground }]}>新建路由组</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        </View>
 
-                  {testRes && (
-                    <View
-                      testID={`pcc-group-test-result-${group.groupId}`}
-                      style={[
-                        styles.noticeBox,
-                        {
-                          borderColor: testRes.ok
-                            ? testRes.data.probe
-                              ? testRes.data.probe.ok
-                                ? theme.colors.statusSuccess
-                                : theme.colors.statusDanger
-                              : testRes.data.statusReason === "ready"
-                                ? theme.colors.statusSuccess
-                                : theme.colors.statusWarning
-                            : theme.colors.statusDanger,
-                          backgroundColor: theme.colors.surface0,
-                        },
+        {/* 精简一行数据面提示 + 分组折叠总控 */}
+        <View style={styles.subMetaRow}>
+          <View style={styles.subMetaLeft}>
+            <Text style={[styles.metaCaption, { color: theme.colors.foregroundMuted }]}>数据面端点</Text>
+            <CopyableBadge
+              testID="pcc-providers-endpoint-copy"
+              theme={theme}
+              text={endpointText}
+              toastMessage={`已复制网关地址 ${endpointText}`}
+              accessibilityLabel={`复制数据面端点 ${endpointText}`}
+            />
+            {!isCompact ? (
+              <>
+                <Text style={[styles.metaCaption, { color: theme.colors.foregroundMuted }]}>·</Text>
+                <Text style={[styles.metaCaption, { color: theme.colors.foregroundMuted }]}>
+                  凭据托管于 0600 Vault，界面仅显示脱敏掩码
+                </Text>
+              </>
+            ) : null}
+          </View>
+
+          {activeSubTab === "accounts" && viewMode === "grouped" && vendorGroups.length > 0 ? (
+            <View style={styles.subMetaRight}>
+              <Text style={[styles.metaCaption, { color: theme.colors.foregroundMuted }]}>
+                按厂商分组 · {vendorGroups.length} 组
+              </Text>
+              <Pressable
+                testID="pcc-providers-collapse-all-btn"
+                accessibilityRole="button"
+                onPress={handleToggleCollapseAll}
+                style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+              >
+                <Text style={[styles.collapseLink, { color: theme.colors.foreground }]}>
+                  {allGroupsCollapsed ? "全部展开" : "全部收起"}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      </View>
+
+      {/* 错误重试横幅 */}
+      {loadError ? (
+        <View
+          testID="pcc-providers-load-error"
+          accessibilityRole="alert"
+          style={[styles.errorBanner, { backgroundColor: derived.tintDanger }]}
+        >
+          <View style={styles.errorBannerLeft}>
+            <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
+            <Text style={[styles.errorBannerText, { color: theme.colors.statusDanger }]}>{loadError}</Text>
+          </View>
+          <Pressable
+            testID="pcc-providers-retry-btn"
+            accessibilityRole="button"
+            onPress={() => {
+              void refreshProviders();
+            }}
+            style={[styles.retryBtn, { backgroundColor: theme.colors.surface1, borderColor: derived.borderSubtle }]}
+          >
+            <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+            <Text style={[styles.retryBtnText, { color: theme.colors.foreground }]}>重试</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* 首屏加载骨架 */}
+      {initialLoading && accounts.length === 0 && groups.length === 0 ? (
+        <LoadingSkeleton
+          testID="pcc-providers-loading"
+          theme={theme}
+          cardCount={isCompact ? 2 : 4}
+          compact={isCompact}
+        />
+      ) : null}
+
+      {/* 2. 分段一：上游账号（默认按厂商折叠分组，支持一键切回平铺） */}
+      {!initialLoading && activeSubTab === "accounts" ? (
+        <View testID="pcc-providers-accounts-section" style={styles.sectionWrap}>
+          {filteredAccounts.length === 0 ? (
+            <EmptyState
+              theme={theme}
+              icon={accounts.length === 0 ? "KeyRound" : "SearchX"}
+              title={accounts.length === 0 ? "暂未配置上游账号" : "未找到匹配的上游账号"}
+              description={
+                accounts.length === 0
+                  ? "点击「新增账号」添加 API Key 或中转账号，或切换至「OAuth 授权」免密钥登录。"
+                  : "尝试调整搜索关键词或清空当前状态筛选。"
+              }
+              actionLabel={accounts.length === 0 ? "新增账号" : hasActiveFilter ? "重置筛选" : undefined}
+              onAction={
+                accounts.length === 0
+                  ? handleOpenAddAccount
+                  : hasActiveFilter
+                    ? () => {
+                        setSearchQuery("");
+                        setAccountCategory("all");
+                      }
+                    : undefined
+              }
+            />
+          ) : viewMode === "grouped" ? (
+            <View style={styles.vendorGroupsList}>
+              {vendorGroups.map((vendor) => {
+                const isCollapsed = collapsedVendors.has(vendor.vendorKey);
+                const cols = isCompact ? 1 : isExtraWide && vendor.accounts.length >= 3 ? 3 : 2;
+                const rows = chunkItems(vendor.accounts, cols);
+                const firstProto = vendor.accounts[0]?.protocol;
+                const monogramAccent = getProtocolAccent(
+                  derived,
+                  firstProto === "gemini" ? "gemini_native" : firstProto,
+                );
+                const healthTone: SemanticTone = vendor.attentionCount === 0 ? "success" : "warning";
+                const healthTint = getToneTint(derived, healthTone);
+
+                return (
+                  <View
+                    key={vendor.vendorKey}
+                    testID={`pcc-vendor-group-${vendor.vendorKey}`}
+                    style={styles.vendorGroup}
+                  >
+                    <Pressable
+                      testID={`pcc-vendor-group-header-${vendor.vendorKey}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: !isCollapsed }}
+                      onPress={() => toggleVendorCollapsed(vendor.vendorKey)}
+                      style={({ pressed }) => [
+                        styles.groupHeader,
+                        { opacity: pressed ? 0.78 : 1 },
                       ]}
                     >
-                      {!testRes.ok ? (
-                        <Text style={[styles.captionText, { color: theme.colors.statusDanger }]}>{testRes.message}</Text>
-                      ) : (
-                        <View style={{ gap: 4 }}>
-                          <Text style={[styles.captionText, { color: theme.colors.foreground }]}>
-                            校验结论：{formatTestGroupStatusReason(testRes.data.statusReason)} · 可用候选{" "}
-                            {testRes.data.candidates.length} 个
-                            {testRes.data.skipped.length > 0 ? ` · 跳过 ${testRes.data.skipped.length} 个` : ""}
+                      <View style={styles.groupHeaderLeft}>
+                        <Icon
+                          name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                          size={14}
+                          color={theme.colors.foregroundMuted}
+                        />
+                        <View style={[styles.monogram, { backgroundColor: monogramAccent.bg }]}>
+                          <Text style={[styles.monogramText, { color: monogramAccent.fg }]}>
+                            {vendor.monogram}
                           </Text>
-                          {testRes.data.candidates.length > 0 && (
-                            <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
-                              候选链路：
-                              {testRes.data.candidates
-                                .map((c, idx) => `${idx + 1}. ${c.label} (${c.upstreamModel})`)
-                                .join(" → ")}
-                            </Text>
-                          )}
-                          {testRes.data.skipped.length > 0 && (
-                            <Text style={[styles.captionText, { color: theme.colors.statusWarning }]}>
-                              已跳过：
-                              {testRes.data.skipped
-                                .map((s) => `${s.label ?? s.accountId} (${formatSkippedReason(s.reason)})`)
-                                .join("、")}
-                            </Text>
-                          )}
-                          {testRes.data.probe && (
-                            <Text
-                              style={[
-                                styles.captionText,
-                                {
-                                  color: testRes.data.probe.ok ? theme.colors.statusSuccess : theme.colors.statusDanger,
-                                },
-                              ]}
-                            >
-                              首候选实探（{accountsById.get(testRes.data.probe.attemptedAccountId)?.label ?? testRes.data.probe.attemptedAccountId} ·{" "}
-                              {testRes.data.probe.upstreamModel}）：
-                              {testRes.data.probe.ok ? "成功" : "失败"} · {testRes.data.probe.latencyMs}ms
-                              {testRes.data.probe.statusCode ? ` · HTTP ${testRes.data.probe.statusCode}` : ""} ·{" "}
-                              {testRes.data.probe.message}
-                            </Text>
-                          )}
                         </View>
-                      )}
-                    </View>
-                  )}
+                        <Text numberOfLines={1} style={[styles.groupName, { color: theme.colors.foreground }]}>
+                          {vendor.displayName}
+                        </Text>
+                        {vendor.host ? (
+                          <Text numberOfLines={1} style={[styles.groupDomain, { color: theme.colors.foregroundMuted }]}>
+                            {vendor.host}
+                          </Text>
+                        ) : null}
+                        <View style={[styles.groupCountPill, { backgroundColor: theme.colors.surface2 }]}>
+                          <Text style={[styles.groupCountText, { color: theme.colors.foregroundMuted }]}>
+                            {vendor.accounts.length} 个协议{vendor.isInternalGateway ? " · 内部网关" : ""}
+                          </Text>
+                        </View>
+                      </View>
+
+                      <View style={styles.groupHeaderRight}>
+                        <View style={[styles.healthDot, { backgroundColor: healthTint.dot }]} />
+                        <Text style={[styles.groupHealthText, { color: theme.colors.foregroundMuted }]}>
+                          {vendor.attentionCount === 0
+                            ? vendor.accounts.length > 1
+                              ? "全部正常"
+                              : "正常"
+                            : `${vendor.healthyCount} 正常 · ${vendor.attentionCount} 待关注`}
+                        </Text>
+                      </View>
+                    </Pressable>
+
+                    {!isCollapsed ? (
+                      <View style={styles.gridRows}>
+                        {rows.map((row, rowIdx) => (
+                          <View key={`${vendor.vendorKey}-row-${rowIdx}`} style={styles.gridRow}>
+                            {row.map((acct) => (
+                              <AccountCard
+                                key={acct.accountId}
+                                theme={theme}
+                                account={acct}
+                                grouped
+                                vendorDisplayName={vendor.displayName}
+                                probeResult={testResults[acct.accountId]}
+                                compactDensity={cols === 3}
+                                style={styles.gridCell}
+                                onToggleEnabled={(item) => {
+                                  void handleToggleAccount(item);
+                                }}
+                                onProbe={(item) => {
+                                  void handleTestAccount(item);
+                                }}
+                                onEdit={handleStartEditAccount}
+                                onDelete={handleRequestDeleteAccount}
+                              />
+                            ))}
+                            {row.length < cols
+                              ? Array.from({ length: cols - row.length }).map((_, spacerIdx) => (
+                                  <View key={`spacer-${spacerIdx}`} style={styles.gridCell} />
+                                ))
+                              : null}
+                          </View>
+                        ))}
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          ) : (
+            <View style={styles.gridRows}>
+              {chunkItems(filteredAccounts, isCompact ? 1 : 2).map((row, rowIdx) => (
+                <View key={`flat-row-${rowIdx}`} style={styles.gridRow}>
+                  {row.map((acct) => (
+                    <AccountCard
+                      key={acct.accountId}
+                      theme={theme}
+                      account={acct}
+                      grouped={false}
+                      probeResult={testResults[acct.accountId]}
+                      style={styles.gridCell}
+                      onToggleEnabled={(item) => {
+                        void handleToggleAccount(item);
+                      }}
+                      onProbe={(item) => {
+                        void handleTestAccount(item);
+                      }}
+                      onEdit={handleStartEditAccount}
+                      onDelete={handleRequestDeleteAccount}
+                    />
+                  ))}
+                  {!isCompact && row.length < 2 ? <View style={styles.gridCell} /> : null}
                 </View>
-              );
-            })
+              ))}
+            </View>
           )}
         </View>
-      )}
+      ) : null}
+
+      {/* 3. 分段二：路由组与 Failover 编排列表 */}
+      {!initialLoading && activeSubTab === "groups" ? (
+        <View testID="pcc-providers-groups-section" style={styles.sectionWrap}>
+          {filteredGroups.length === 0 ? (
+            <EmptyState
+              theme={theme}
+              icon="GitBranch"
+              title={groups.length === 0 ? "暂未创建路由组" : "未找到匹配的路由组"}
+              description={
+                groups.length === 0
+                  ? "创建路由组可将多个上游账号编排为顺序 Failover 链路，并暴露统一模型别名。"
+                  : "尝试调整搜索关键词以查看全部路由组。"
+              }
+              actionLabel={groups.length === 0 ? "新建路由组" : "清空搜索"}
+              onAction={groups.length === 0 ? handleOpenCreateGroup : () => setSearchQuery("")}
+            />
+          ) : (
+            filteredGroups.map((group) => (
+              <RoutingGroupCard
+                key={group.groupId}
+                theme={theme}
+                group={group}
+                accountsById={accountsById}
+                aliasCollisions={findGroupAliasModelCollision(group, accounts)}
+                testResult={groupTestResults[group.groupId]}
+                isTesting={testingGroupId === group.groupId}
+                onTestDryRun={(g) => {
+                  void handleTestGroup(g, "dry_run");
+                }}
+                onProbeFirst={(g) => {
+                  void handleTestGroup(g, "probe");
+                }}
+                onEdit={handleOpenEditGroup}
+                onToggleDisabled={(g) => {
+                  void handleToggleGroupDisabled(g);
+                }}
+                onDelete={(g) => {
+                  setDeleteError(null);
+                  setDeleteTarget({ kind: "group", group: g });
+                }}
+              />
+            ))
+          )}
+        </View>
+      ) : null}
 
       {/* 4. 分段三：OAuth 授权（三厂商发起 + 有界代际轮询进度卡） */}
-      {activeSubTab === "oauth" && (
+      {!initialLoading && activeSubTab === "oauth" ? (
         <View testID="pcc-providers-oauth-section" style={styles.sectionWrap}>
-          <View style={[styles.card, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
-            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-              三厂商 OAuth 多账号授权（Codex / Claude / Antigravity）
-            </Text>
+          <View
+            style={[
+              styles.oauthCard,
+              {
+                backgroundColor: derived.surfaceCard,
+                borderColor: derived.borderSubtle,
+              },
+            ]}
+          >
+            <View style={styles.oauthHeader}>
+              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                三厂商 OAuth 多账号授权（Codex / Claude / Antigravity）
+              </Text>
+              <Text style={[styles.metaCaption, { color: theme.colors.foregroundMuted }]}>
+                授权凭据自动加密落盘 0600 Vault，支持自动本地回调或粘贴回调 URL 完成绑定。
+              </Text>
+            </View>
 
             <TextInput
               testID="pcc-oauth-label-input"
@@ -1526,8 +1563,12 @@ export function ProvidersTab({
               placeholder="OAuth 账号标签（留空自动编号；填同名标签执行重授权）"
               placeholderTextColor={theme.colors.foregroundMuted}
               style={[
-                styles.input,
-                { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 },
+                styles.oauthInput,
+                {
+                  borderColor: derived.borderSubtle,
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface0,
+                },
               ]}
             />
 
@@ -1541,55 +1582,70 @@ export function ProvidersTab({
                   onPress={() => {
                     void handleStartOAuth(item.value);
                   }}
-                  style={[styles.btn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}
+                  style={({ pressed }) => [
+                    styles.oauthProviderBtn,
+                    {
+                      backgroundColor: derived.tintAccent,
+                      opacity: oauthBusy ? 0.55 : pressed ? 0.8 : 1,
+                    },
+                  ]}
                 >
                   <Icon name="LogIn" size={13} color={theme.colors.accent} />
-                  <Text style={[styles.btnText, { color: theme.colors.accent }]}>{item.label}</Text>
+                  <Text style={[styles.oauthBtnText, { color: theme.colors.accent }]}>{item.label}</Text>
                 </Pressable>
               ))}
             </View>
 
-            {activeSession && (
+            {activeSession ? (
               <View
                 testID="pcc-oauth-session-card"
-                style={[styles.itemBox, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface0 }]}
+                style={[
+                  styles.sessionCard,
+                  {
+                    borderColor: derived.borderStrong,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
               >
                 <View style={styles.rowBetween}>
                   <Text style={[styles.itemTitle, { color: theme.colors.foreground }]}>
                     {activeSession.provider} ({activeSession.accountLabel}) · 会话 {activeSession.sessionId}
                   </Text>
-                  {phaseMeta && (
-                    <View
+                  {phaseMeta ? (
+                    <StatusPill
                       testID="pcc-oauth-poller-phase"
-                      style={[styles.badge, { borderColor: phaseColor, backgroundColor: theme.colors.surface2 }]}
-                    >
-                      <Text style={[styles.badgeText, { color: phaseColor }]}>{phaseMeta.label}</Text>
-                    </View>
-                  )}
+                      theme={theme}
+                      label={phaseMeta.label}
+                      tone={phaseMeta.tone}
+                      showDot
+                      size="sm"
+                    />
+                  ) : null}
                 </View>
 
-                <Text style={[styles.captionText, { color: theme.colors.foregroundMuted }]}>
+                <Text style={[styles.metaCaption, { color: theme.colors.foregroundMuted }]}>
                   回调模式：{activeSession.callbackMode === "local" ? "本地回环自动接收" : "手动粘贴回调码"}
                   {activeSession.accountId ? ` · 已绑定账号：${activeSession.accountId}` : ""}
                 </Text>
 
-                {pollerSnapshot?.lastError && (
-                  <Text style={[styles.captionText, { color: theme.colors.statusWarning }]}>
+                {pollerSnapshot?.lastError ? (
+                  <Text style={[styles.metaCaption, { color: theme.colors.statusWarning }]}>
                     {pollerSnapshot.lastError}
                   </Text>
-                )}
+                ) : null}
 
                 <View style={styles.actionRow}>
                   <Pressable
                     testID="pcc-oauth-open-url-btn"
                     accessibilityRole="button"
-                    onPress={() => {
-                      void Linking.openURL(activeSession.authorizeUrl);
-                    }}
-                    style={[styles.btn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}
+                    onPress={() => handleOpenOAuthUrl(activeSession.authorizeUrl)}
+                    style={({ pressed }) => [
+                      styles.oauthProviderBtn,
+                      { backgroundColor: derived.tintAccent, opacity: pressed ? 0.8 : 1 },
+                    ]}
                   >
                     <Icon name="ExternalLink" size={13} color={theme.colors.accent} />
-                    <Text style={[styles.btnText, { color: theme.colors.accent }]}>打开授权页</Text>
+                    <Text style={[styles.oauthBtnText, { color: theme.colors.accent }]}>打开授权页</Text>
                   </Pressable>
 
                   <Pressable
@@ -1598,20 +1654,20 @@ export function ProvidersTab({
                     disabled={oauthBusy || !pollerSnapshot?.canManualCheck}
                     onPress={handleManualOAuthCheck}
                     style={[
-                      styles.btn,
+                      styles.secondaryBtn,
                       {
                         borderColor:
-                          pollerSnapshot?.phase === "timeout" ? theme.colors.statusWarning : theme.colors.border,
+                          pollerSnapshot?.phase === "timeout" ? theme.colors.statusWarning : derived.borderSubtle,
                         backgroundColor: theme.colors.surface1,
                         opacity: oauthBusy || !pollerSnapshot?.canManualCheck ? 0.5 : 1,
                       },
                     ]}
                   >
-                    <Icon name="RefreshCw" size={13} color={theme.colors.foreground} />
-                    <Text style={[styles.btnText, { color: theme.colors.foreground }]}>手动检查状态</Text>
+                    <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+                    <Text style={[styles.secondaryBtnText, { color: theme.colors.foreground }]}>手动检查状态</Text>
                   </Pressable>
 
-                  {activeSession.status === "pending" && (
+                  {activeSession.status === "pending" ? (
                     <Pressable
                       testID="pcc-oauth-cancel-btn"
                       accessibilityRole="button"
@@ -1619,14 +1675,17 @@ export function ProvidersTab({
                       onPress={() => {
                         void handleCancelOAuth();
                       }}
-                      style={[styles.btn, { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface1 }]}
+                      style={[
+                        styles.oauthProviderBtn,
+                        { backgroundColor: derived.tintDanger, opacity: oauthBusy ? 0.5 : 1 },
+                      ]}
                     >
-                      <Text style={[styles.btnText, { color: theme.colors.statusDanger }]}>取消会话</Text>
+                      <Text style={[styles.oauthBtnText, { color: theme.colors.statusDanger }]}>取消会话</Text>
                     </Pressable>
-                  )}
+                  ) : null}
                 </View>
 
-                {activeSession.status === "pending" && (
+                {activeSession.status === "pending" ? (
                   <>
                     <TextInput
                       testID="pcc-oauth-callback-input"
@@ -1640,8 +1699,12 @@ export function ProvidersTab({
                       placeholderTextColor={theme.colors.foregroundMuted}
                       autoCapitalize="none"
                       style={[
-                        styles.input,
-                        { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 },
+                        styles.oauthInput,
+                        {
+                          borderColor: derived.borderSubtle,
+                          color: theme.colors.foreground,
+                          backgroundColor: theme.colors.surface1,
+                        },
                       ]}
                     />
                     <View style={styles.actionRow}>
@@ -1652,30 +1715,35 @@ export function ProvidersTab({
                         onPress={() => {
                           void handleSubmitOAuthCallback();
                         }}
-                        style={[styles.btn, { borderColor: theme.colors.statusSuccess, backgroundColor: theme.colors.surface2 }]}
+                        style={[
+                          styles.oauthProviderBtn,
+                          { backgroundColor: derived.tintSuccess, opacity: oauthBusy ? 0.5 : 1 },
+                        ]}
                       >
-                        <Text style={[styles.btnText, { color: theme.colors.statusSuccess }]}>提交回调完成授权</Text>
+                        <Text style={[styles.oauthBtnText, { color: theme.colors.statusSuccess }]}>
+                          提交回调完成授权
+                        </Text>
                       </Pressable>
                     </View>
                   </>
-                )}
+                ) : null}
               </View>
-            )}
+            ) : null}
 
-            {oauthError && (
+            {oauthError ? (
               <View
                 testID="pcc-oauth-error"
                 accessibilityRole="alert"
-                style={[styles.errorBox, { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 }]}
+                style={[styles.errorBanner, { backgroundColor: derived.tintDanger }]}
               >
-                <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>{oauthError}</Text>
+                <Text style={[styles.errorBannerText, { color: theme.colors.statusDanger }]}>{oauthError}</Text>
               </View>
-            )}
+            ) : null}
           </View>
         </View>
-      )}
+      ) : null}
 
-      {/* 5. 账号新增/编辑弹窗（关闭时零占位） */}
+      {/* 5. 账号新增/编辑弹窗 */}
       <AccountFormModal
         open={accountModalOpen}
         theme={theme}
@@ -1751,7 +1819,7 @@ export function ProvidersTab({
         onClose={handleCloseAccountModal}
       />
 
-      {/* 6. 路由组可视化编排器弹窗（关闭时零占位） */}
+      {/* 6. 路由组可视化编排弹窗 */}
       <RouteGroupModal
         open={groupModalOpen}
         theme={theme}
@@ -1769,7 +1837,7 @@ export function ProvidersTab({
         }}
       />
 
-      {/* 7. 删除账号/路由组二次确认弹窗（取消严格零写零事件） */}
+      {/* 7. 删除二次确认弹窗（取消严格零写零事件） */}
       <ConfirmModal
         open={deleteTarget !== null}
         theme={theme}
@@ -1803,14 +1871,11 @@ export function ProvidersTab({
   );
 }
 
-const styles = StyleSheet.create({ // 纯 RN 布局与样式（全部引用 tokens.ts 常量，零静态 hex 硬编码）
+const styles = StyleSheet.create({
   container: {
     gap: PCC_SPACING.md,
   },
-  toolbarCard: {
-    borderRadius: PCC_RADIUS.card,
-    borderWidth: 1,
-    padding: PCC_SPACING.md,
+  toolbarWrap: {
     gap: PCC_SPACING.sm,
   },
   toolbarRow: {
@@ -1818,76 +1883,323 @@ const styles = StyleSheet.create({ // 纯 RN 布局与样式（全部引用 toke
     alignItems: "center",
     justifyContent: "space-between",
     flexWrap: "wrap",
+    gap: 10,
+    maxWidth: "100%",
+    minWidth: 0,
+  },
+  toolbarLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 10,
+    flexShrink: 1,
+    maxWidth: "100%",
+    minWidth: 0,
+  },
+  toolbarLeftCompact: {
+    width: "100%",
+    flexDirection: "column",
+    alignItems: "stretch",
     gap: PCC_SPACING.sm,
   },
-  subTabRow: {
+  filterCluster: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 4,
+    flexShrink: 1,
+    maxWidth: "100%",
+    minWidth: 0,
+  },
+  filterClusterCompact: {
+    width: "100%",
+    justifyContent: "space-between",
+    gap: PCC_SPACING.sm,
+  },
+  filterChipsGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 4,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  filterChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: 26,
+    paddingHorizontal: 9,
+    borderRadius: PCC_RADIUS.badge,
+  },
+  filterChipText: {
+    fontSize: PCC_FONT_SIZE.caption,
+  },
+  filterChipNum: {
+    fontSize: PCC_FONT_SIZE.caption,
+    opacity: 0.8,
+  },
+  vSep: {
+    width: 1,
+    height: 16,
+    marginHorizontal: 3,
+  },
+  viewToggle: {
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 2,
+    borderRadius: 7,
+    gap: 2,
+    flexShrink: 0,
+  },
+  viewBtn: {
+    width: 26,
+    height: 24,
+    borderRadius: 5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  toolbarRight: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
+    flexShrink: 1,
+    maxWidth: "100%",
+    minWidth: 0,
   },
-  pillBtn: {
+  toolbarRightCompact: {
+    width: "100%",
+  },
+  searchWrap: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: PCC_RADIUS.badge,
+    height: 30,
+    paddingHorizontal: 9,
+    borderRadius: PCC_RADIUS.control,
     borderWidth: 1,
+    minWidth: 205,
   },
-  pillText: {
+  searchWrapCompact: {
+    flex: 1,
+    minWidth: 150,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: PCC_FONT_SIZE.body,
+    paddingVertical: 0,
+    minWidth: 0,
+  },
+  clearSearchBtn: {
+    padding: 2,
+  },
+  primaryCta: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 30,
+    paddingHorizontal: 12,
+    borderRadius: PCC_RADIUS.control,
+  },
+  primaryCtaText: {
     fontSize: PCC_FONT_SIZE.body,
     fontWeight: PCC_FONT_WEIGHT.semibold,
   },
-  rightTools: {
+  secondaryBtn: {
     flexDirection: "row",
     alignItems: "center",
+    gap: 5,
+    height: 30,
+    paddingHorizontal: 11,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  secondaryBtnText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.medium,
+  },
+  subMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
   },
-  rightToolsCompact: {
-    width: "100%",
+  subMetaLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
   },
-  searchInput: {
-    borderWidth: 1,
-    borderRadius: PCC_RADIUS.control,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    fontSize: PCC_FONT_SIZE.body,
-    minWidth: 200,
+  subMetaRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
   },
-  searchInputCompact: {
+  metaCaption: {
+    fontSize: PCC_FONT_SIZE.caption,
+  },
+  collapseLink: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.medium,
+  },
+  errorBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: PCC_SPACING.sm,
+    borderRadius: PCC_RADIUS.item,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  errorBannerLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
     flex: 1,
-    minWidth: 140,
+  },
+  errorBannerText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.medium,
+    flex: 1,
+  },
+  retryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  retryBtnText: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
   },
   sectionWrap: {
     gap: PCC_SPACING.md,
   },
-  gridTwoCol: {
+  vendorGroupsList: {
+    gap: 16,
+  },
+  vendorGroup: {
+    gap: 8,
+  },
+  groupHeader: {
     flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: PCC_SPACING.sm,
+    minHeight: 24,
+  },
+  groupHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
     flexWrap: "wrap",
+    gap: 7,
+    flex: 1,
+    minWidth: 0,
+  },
+  monogram: {
+    width: 20,
+    height: 20,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  monogramText: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.bold,
+  },
+  groupName: {
+    fontSize: PCC_FONT_SIZE.cardTitle,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  groupDomain: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontFamily: MONO_FONT_FAMILY,
+  },
+  groupCountPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: PCC_RADIUS.badge,
+  },
+  groupCountText: {
+    fontSize: PCC_FONT_SIZE.micro,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  groupHeaderRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 0,
+  },
+  healthDot: {
+    width: 6,
+    height: 6,
+    borderRadius: PCC_RADIUS.badge,
+  },
+  groupHealthText: {
+    fontSize: PCC_FONT_SIZE.caption,
+  },
+  gridRows: {
     gap: PCC_SPACING.md,
   },
-  gridSingle: {
-    flexDirection: "column",
+  gridRow: {
+    flexDirection: "row",
+    alignItems: "stretch",
     gap: PCC_SPACING.md,
   },
-  gridItemHalf: {
-    flexBasis: "48%",
-    flexGrow: 1,
-    minWidth: 280,
+  gridCell: {
+    flex: 1,
+    minWidth: 0,
   },
-  gridItemFull: {
-    width: "100%",
-  },
-  accountCard: {
+  oauthCard: {
     borderRadius: PCC_RADIUS.card,
     borderWidth: 1,
     padding: PCC_SPACING.md,
+    gap: PCC_SPACING.md,
+  },
+  oauthHeader: {
+    gap: 3,
+  },
+  sectionTitle: {
+    fontSize: PCC_FONT_SIZE.section,
+    fontWeight: PCC_FONT_WEIGHT.bold,
+  },
+  itemTitle: {
+    fontSize: PCC_FONT_SIZE.cardTitle,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  oauthInput: {
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.control,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: PCC_FONT_SIZE.body,
+  },
+  actionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
     gap: PCC_SPACING.sm,
   },
-  card: {
-    borderRadius: PCC_RADIUS.card,
+  oauthProviderBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 30,
+    paddingHorizontal: 11,
+    borderRadius: PCC_RADIUS.control,
+  },
+  oauthBtnText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  sessionCard: {
+    borderRadius: PCC_RADIUS.item,
     borderWidth: 1,
     padding: PCC_SPACING.md,
     gap: PCC_SPACING.sm,
@@ -1898,106 +2210,5 @@ const styles = StyleSheet.create({ // 纯 RN 布局与样式（全部引用 toke
     justifyContent: "space-between",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
-  },
-  titleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  sectionTitle: {
-    fontSize: PCC_FONT_SIZE.section,
-    fontWeight: PCC_FONT_WEIGHT.bold,
-  },
-  itemTitle: {
-    fontSize: PCC_FONT_SIZE.cardTitle,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  mutedText: {
-    fontSize: PCC_FONT_SIZE.body,
-  },
-  captionText: {
-    fontSize: PCC_FONT_SIZE.caption,
-  },
-  itemBox: {
-    borderRadius: PCC_RADIUS.item,
-    borderWidth: 1,
-    padding: 10,
-    gap: PCC_SPACING.sm,
-  },
-  badge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: PCC_RADIUS.badge,
-    borderWidth: 1,
-  },
-  badgeText: {
-    fontSize: PCC_FONT_SIZE.caption,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  actionRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: PCC_SPACING.sm,
-  },
-  memberChainRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  memberPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-    borderWidth: 1,
-    borderRadius: PCC_RADIUS.control,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-  },
-  primaryBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-  },
-  btn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-  },
-  btnText: {
-    fontSize: PCC_FONT_SIZE.body,
-    fontWeight: PCC_FONT_WEIGHT.semibold,
-  },
-  input: {
-    borderWidth: 1,
-    borderRadius: PCC_RADIUS.control,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    fontSize: PCC_FONT_SIZE.cardTitle,
-  },
-  noticeBox: {
-    borderRadius: PCC_RADIUS.control,
-    borderWidth: 1,
-    padding: PCC_SPACING.sm,
-  },
-  errorBox: {
-    borderWidth: 1,
-    borderRadius: PCC_RADIUS.control,
-    padding: PCC_SPACING.sm,
-  },
-  errorText: {
-    fontSize: PCC_FONT_SIZE.body,
-    fontWeight: PCC_FONT_WEIGHT.medium,
   },
 });

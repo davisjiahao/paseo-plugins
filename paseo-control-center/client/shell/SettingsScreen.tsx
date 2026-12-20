@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react"; // 引入 React 状态与副作用钩子
-import { Text, View } from "react-native"; // 引入 React Native 基础展示组件
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态与副作用钩子
+import { StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础布局组件
 import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client"; // 引入 Paseo Settings 与 RPC 钩子
 import {
   ScrollView,
@@ -11,7 +11,7 @@ import {
   SettingsSection,
   SettingsSelect,
   useToast,
-} from "@getpaseo/plugin/client/ui"; // 引入宿主标准 Settings UI 控件
+} from "@getpaseo/plugin/client/ui"; // 引入宿主标准 Settings UI 控件（内建宿主 TextInput 与键盘定位）
 import { DEFAULT_GATEWAY_PORT, MAX_SNAPSHOT_RETENTION, MIN_SNAPSHOT_RETENTION } from "../../shared/constants"; // 引入默认端口与快照保留范围常量
 import { runtimeRestartRpc } from "../../shared/rpc"; // 引入重启本地数据面 RPC 契约
 import {
@@ -21,16 +21,36 @@ import {
   controlCenterSettings,
   validateControlCenterSettings,
 } from "../../shared/settings"; // 引入严格三字段 Settings 契约与校验函数
+import { CopyableBadge, StatusPill } from "./primitives"; // 引入 T01 公共无重描边状态胶囊与一键复制徽标
 import { shellStyles } from "./styles"; // 引入公共壳层样式
+import { derivePccTheme } from "./theme-derive"; // 引入亮/暗柔和派生色引擎
+import { PCC_RADIUS, PCC_SPACING } from "./tokens"; // 引入全局设计 Token（零硬编码静态 hex）
 
-// 改动原因：实现轻量三字段 Settings 页 SettingsScreen；业务背景：仅暴露 port/snapshotRetention/syncPolicy，支持字段校验错误聚焦定位并完整保留其他合法非敏感输入（TC-008 / TC-025）；影响范围：client/shell/
+// 改动原因：T04 升级 SettingsScreen：接入 derivePccTheme / StatusPill / CopyableBadge（只读 127.0.0.1 地址一键复制）并统一使用 tokens.ts 视觉体系与宿主 SettingsInput，完整保留全部 testID 与校验错误聚焦定位；影响范围：client/shell/SettingsScreen.tsx
 
 const SYNC_POLICY_OPTIONS: readonly { label: string; value: SyncPolicy }[] = [ // 同步策略下拉选项
   { label: "手动确认同步（默认）", value: "manual" }, // 手动同步模式
   { label: "Token 轮换后提示同步", value: "auto_after_rotate" }, // 轮换后提示同步模式
 ];
 
+const settingsStyles = StyleSheet.create({ // 设置页局部样式（全量复用 tokens.ts）
+  bindHostRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+  },
+  errorSummaryBanner: {
+    marginHorizontal: PCC_SPACING.md,
+    marginVertical: PCC_SPACING.sm,
+    borderRadius: PCC_RADIUS.control,
+    borderLeftWidth: 3,
+    padding: 10,
+  },
+});
+
 export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Settings 页注册组件
+  const derived = useMemo(() => derivePccTheme(theme), [theme]); // 派生亮/暗柔和色板
   const settings = useSettings(controlCenterSettings); // 绑定宿主持久化三字段设置
   const restartRuntime = useRpc(runtimeRestartRpc); // 绑定端口保存后重启数据面 RPC
   const toast = useToast(); // 绑定宿主提示吐司
@@ -148,6 +168,13 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Setting
       <SettingsSection
         title="Paseo Control Center 基础设置"
         testID="pcc-settings-section"
+        trailing={
+          <StatusPill
+            theme={theme}
+            label={saving ? "保存中..." : settings.status === "ready" ? "配置已就绪" : "加载中..."}
+            tone={saving ? "accent" : settings.status === "ready" ? "success" : "muted"}
+          />
+        }
       >
         <SettingsCard testID="pcc-settings-card">
           <SettingsRow
@@ -155,7 +182,16 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Setting
             hint="安全约束：数据面固定仅绑定本机回环 127.0.0.1，不允许暴露到局域网或 0.0.0.0。"
             testID="pcc-settings-bindhost-readonly"
           >
-            <Text style={[shellStyles.badgeText, { color: theme.colors.foreground }]}>127.0.0.1（固定只读）</Text>
+            <View style={settingsStyles.bindHostRow}>
+              <CopyableBadge
+                theme={theme}
+                testID="pcc-settings-bindhost-copy"
+                text="127.0.0.1"
+                copyValue="127.0.0.1"
+                toastMessage="已复制绑定地址 127.0.0.1"
+              />
+              <StatusPill theme={theme} label="固定只读" tone="muted" showDot={false} />
+            </View>
           </SettingsRow>
 
           <SettingsInput
@@ -200,12 +236,10 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Setting
               testID="pcc-settings-error-summary"
               accessibilityRole="alert"
               style={[
-                shellStyles.errorBox,
+                settingsStyles.errorSummaryBanner,
                 {
-                  marginHorizontal: 14,
-                  marginVertical: 8,
-                  borderColor: theme.colors.statusDanger,
-                  backgroundColor: theme.colors.surface2,
+                  borderLeftColor: theme.colors.statusDanger,
+                  backgroundColor: derived.tintDanger,
                 },
               ]}
             >

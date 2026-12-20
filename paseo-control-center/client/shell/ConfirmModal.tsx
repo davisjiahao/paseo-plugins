@@ -1,10 +1,13 @@
+import { useMemo } from "react"; // 引入记忆化钩子派生亮/暗柔和主题
 import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础布局与文本组件
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入宿主主题类型
-import { Icon, Modal } from "@getpaseo/plugin/client/ui"; // 引入宿主统一 Modal 与 Lucide 图标
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui"; // 引入宿主统一 Modal、ScrollView 与 Lucide 图标
+import { StatusPill } from "./primitives"; // 引入 T01 无重描边状态胶囊
 import { shellStyles } from "./styles"; // 引入公共壳层样式
+import { derivePccTheme } from "./theme-derive"; // 引入亮/暗派生色引擎
 import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING } from "./tokens"; // 引入共享设计 Token
 
-// 改动原因：新建全站可复用破坏性操作二次确认弹窗 ConfirmModal；业务背景：统一承载删除账号（含受影响路由组列表）、删除路由组、删除 MCP 上游与清空 Hooks 确认交互，取消严格零副作用（03 §6.1）；影响范围：client/shell/、client/tabs/
+// 改动原因：T04 升级 ConfirmModal：改为 Modal.Content scrollable={false} + Flex 单滚动区 + 固定底栏，接入 derivePccTheme / StatusPill 去套娃边框并强化危险操作与次要取消按钮的层级区分；影响范围：client/shell/、client/tabs/
 
 export interface ConfirmModalProps { // 通用二次确认弹窗属性
   readonly open: boolean; // 弹窗显隐状态
@@ -23,15 +26,39 @@ export interface ConfirmModalProps { // 通用二次确认弹窗属性
   readonly onCancel: () => void; // 取消或 Escape/遮罩关闭回调（零副作用）
 }
 
-const confirmStyles = StyleSheet.create({ // 确认弹窗局部结构样式（全部引用共享 Token）
-  body: {
+const confirmStyles = StyleSheet.create({ // 确认弹窗三段式 Flex 单滚样式
+  modalContent: {
+    flex: 1,
+    minHeight: 0,
+  },
+  flexRoot: {
+    flex: 1,
+    minHeight: 0,
+    flexDirection: "column",
+  },
+  scrollArea: {
+    flex: 1,
+    minHeight: 0,
+  },
+  scrollContent: {
     gap: PCC_SPACING.md,
+    paddingBottom: PCC_SPACING.md,
+  },
+  descriptionText: {
+    fontSize: PCC_FONT_SIZE.cardTitle,
+    lineHeight: 20,
   },
   affectedBox: {
     borderRadius: PCC_RADIUS.item,
-    borderWidth: 1,
+    borderLeftWidth: 3,
     padding: PCC_SPACING.md,
-    gap: 6,
+    gap: PCC_SPACING.sm,
+  },
+  affectedHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: PCC_SPACING.sm,
   },
   affectedTitle: {
     fontSize: PCC_FONT_SIZE.body,
@@ -47,6 +74,41 @@ const confirmStyles = StyleSheet.create({ // 确认弹窗局部结构样式（�
   },
   affectedItemText: {
     fontSize: PCC_FONT_SIZE.body,
+  },
+  errorBanner: {
+    borderRadius: PCC_RADIUS.control,
+    padding: 10,
+  },
+  footerBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: PCC_SPACING.sm,
+    paddingTop: PCC_SPACING.md,
+    borderTopWidth: 1,
+    flexShrink: 0,
+  },
+  secondaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    height: 32,
+    paddingHorizontal: 12,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  confirmBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: PCC_RADIUS.control,
+  },
+  btnLabel: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
   },
 });
 
@@ -66,6 +128,7 @@ export function ConfirmModal({ // 全站复用二次确认弹窗组件
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
+  const derived = useMemo(() => derivePccTheme(theme), [theme]); // 派生亮/暗柔和色板
   const accentColor = destructive ? theme.colors.statusDanger : theme.colors.accent; // 按危险级别选取宿主语义色
   const hasAffected = Boolean(affectedItems && affectedItems.length > 0); // 判断是否存在受影响项列表
 
@@ -80,63 +143,88 @@ export function ConfirmModal({ // 全站复用二次确认弹窗组件
         }
       }}
     >
-      <Modal.Content>
-        <View testID={`${testIDPrefix}-modal`} style={confirmStyles.body}>
-          <Text style={[shellStyles.subtitleText, { color: theme.colors.foreground }]}>{description}</Text>
+      <Modal.Content
+        scrollable={false}
+        style={[confirmStyles.modalContent, { backgroundColor: theme.colors.surface0 }]}
+      >
+        <View
+          testID={`${testIDPrefix}-modal`}
+          style={[confirmStyles.flexRoot, { backgroundColor: theme.colors.surface0 }]}
+        >
+          {/* 单层 Flex 滚动主体 */}
+          <ScrollView
+            style={confirmStyles.scrollArea}
+            contentContainerStyle={confirmStyles.scrollContent}
+          >
+            <Text style={[confirmStyles.descriptionText, { color: theme.colors.foreground }]}>
+              {description}
+            </Text>
 
-          {hasAffected && affectedItems && (
-            <View
-              testID={`${testIDPrefix}-affected-list`}
-              style={[
-                confirmStyles.affectedBox,
-                { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 },
-              ]}
-            >
-              <Text style={[confirmStyles.affectedTitle, { color: theme.colors.statusWarning }]}>
-                {affectedLabel}
-              </Text>
-              <View style={confirmStyles.affectedList}>
-                {affectedItems.map((item) => (
-                  <View key={item} style={confirmStyles.affectedItemRow}>
-                    <Icon name="ChevronRight" size={12} color={theme.colors.foregroundMuted} />
-                    <Text style={[confirmStyles.affectedItemText, { color: theme.colors.foreground }]}>
-                      {item}
-                    </Text>
-                  </View>
-                ))}
+            {hasAffected && affectedItems && (
+              <View
+                testID={`${testIDPrefix}-affected-list`}
+                style={[
+                  confirmStyles.affectedBox,
+                  {
+                    borderLeftColor: theme.colors.statusWarning,
+                    backgroundColor: derived.tintWarning,
+                  },
+                ]}
+              >
+                <View style={confirmStyles.affectedHeader}>
+                  <Text style={[confirmStyles.affectedTitle, { color: theme.colors.statusWarning }]}>
+                    {affectedLabel}
+                  </Text>
+                  <StatusPill
+                    theme={theme}
+                    label={`${affectedItems.length} 项`}
+                    tone="warning"
+                    showDot={false}
+                  />
+                </View>
+                <View style={confirmStyles.affectedList}>
+                  {affectedItems.map((item) => (
+                    <View key={item} style={confirmStyles.affectedItemRow}>
+                      <Icon name="ChevronRight" size={12} color={theme.colors.statusWarning} />
+                      <Text style={[confirmStyles.affectedItemText, { color: theme.colors.foreground }]}>
+                        {item}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
               </View>
-            </View>
-          )}
+            )}
 
-          {errorMessage && (
-            <View
-              testID={`${testIDPrefix}-error`}
-              accessibilityRole="alert"
-              style={[
-                shellStyles.errorBox,
-                { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 },
-              ]}
-            >
-              <Text style={[shellStyles.errorText, { color: theme.colors.statusDanger }]}>{errorMessage}</Text>
-            </View>
-          )}
+            {errorMessage && (
+              <View
+                testID={`${testIDPrefix}-error`}
+                accessibilityRole="alert"
+                style={[confirmStyles.errorBanner, { backgroundColor: derived.tintDanger }]}
+              >
+                <Text style={[shellStyles.errorText, { color: theme.colors.statusDanger }]}>
+                  {errorMessage}
+                </Text>
+              </View>
+            )}
+          </ScrollView>
 
-          <View style={shellStyles.modalFooter}>
+          {/* 固定底部操作栏：描边次要取消 vs 实心危险/强调确认 */}
+          <View style={[confirmStyles.footerBar, { borderTopColor: derived.borderSubtle }]}>
             <Pressable
               testID={`${testIDPrefix}-cancel`}
               accessibilityRole="button"
               disabled={loading}
               onPress={onCancel}
-              style={[
-                shellStyles.button,
+              style={({ pressed }) => [
+                confirmStyles.secondaryBtn,
                 {
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  opacity: loading ? 0.5 : 1,
+                  borderColor: derived.borderStrong,
+                  backgroundColor: derived.surfaceCard,
+                  opacity: loading ? 0.5 : pressed ? 0.8 : 1,
                 },
               ]}
             >
-              <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>{cancelLabel}</Text>
+              <Text style={[confirmStyles.btnLabel, { color: theme.colors.foreground }]}>{cancelLabel}</Text>
             </Pressable>
 
             <Pressable
@@ -146,26 +234,20 @@ export function ConfirmModal({ // 全站复用二次确认弹窗组件
               onPress={() => {
                 void onConfirm(); // 触发已确认的破坏性操作
               }}
-              style={[
-                shellStyles.button,
+              style={({ pressed }) => [
+                confirmStyles.confirmBtn,
                 {
-                  borderColor: accentColor,
-                  backgroundColor: destructive ? theme.colors.surface2 : theme.colors.accent,
-                  opacity: loading ? 0.6 : 1,
+                  backgroundColor: accentColor,
+                  opacity: loading ? 0.6 : pressed ? 0.84 : 1,
                 },
               ]}
             >
               <Icon
                 name={destructive ? "Trash2" : "Check"}
                 size={14}
-                color={destructive ? accentColor : theme.colors.accentForeground}
+                color={theme.colors.accentForeground}
               />
-              <Text
-                style={[
-                  shellStyles.buttonText,
-                  { color: destructive ? accentColor : theme.colors.accentForeground },
-                ]}
-              >
+              <Text style={[confirmStyles.btnLabel, { color: theme.colors.accentForeground }]}>
                 {loading ? "处理中..." : confirmLabel}
               </Text>
             </Pressable>

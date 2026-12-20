@@ -1,11 +1,19 @@
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础布局与滚动组件
+import { useEffect, useMemo, useState } from "react"; // 引入状态、记忆化与重置副作用钩子
+import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础布局组件（消除嵌套 ScrollView 双滚）
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入宿主主题色板类型
-import { Icon, Modal } from "@getpaseo/plugin/client/ui"; // 引入宿主统一 Modal 与 Lucide 图标
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui"; // 引入宿主统一 Modal、ScrollView 与 Lucide 图标
 import type { RuntimeStatusView, SnapshotSummary, TargetInspection } from "../../shared/types"; // 引入运行态、快照与探测类型
+import {
+  DIAGNOSTICS_SNAPSHOT_DEFAULT_LIMIT,
+  extractSnapshotTargetOptions,
+  filterAndPaginateSnapshots,
+} from "./diagnostics-helpers"; // 引入诊断快照按目标筛选与突破 12 条上限分页纯函数
+import { CopyableBadge, EmptyState, LoadingSkeleton, StatusPill } from "./primitives"; // 引入 T01 公共无重描边原语
 import { shellStyles } from "./styles"; // 引入公共壳层样式
-import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING, getTargetStatusMeta, resolveThemeToneColor } from "./tokens"; // 引入共享设计 Token 与中文状态映射
+import { derivePccTheme } from "./theme-derive"; // 引入亮/暗柔和派生色引擎
+import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING, getTargetStatusMeta } from "./tokens"; // 引入共享设计 Token 与中文状态映射
 
-// 改动原因：新建安全与运行诊断抽屉弹窗 DiagnosticsDrawerModal；业务背景：按方案 A 移除页面底部常驻折叠诊断栏，将端口状态、Token 轮换、Magpie 退场概览与历史快照还原收敛至顶栏按需抽屉（03 §6.2 / T03）；影响范围：client/shell/
+// 改动原因：T04 升级 DiagnosticsDrawerModal：改为 Modal.Content scrollable={false} + Flex 单滚动区 + 固定底栏（彻底移除固定像素高度与嵌套双滚），接入 derivePccTheme / StatusPill / CopyableBadge / EmptyState / LoadingSkeleton，支持快照按目标筛选与突破 12 条展开/收起，以及网关地址与快照 ID 一键复制（严禁复制或回显明文 Token）；影响范围：client/shell/DiagnosticsDrawerModal.tsx
 
 export interface DiagnosticsDrawerModalProps { // 安全与诊断抽屉弹窗入参
   readonly open: boolean; // 弹窗显隐状态
@@ -20,9 +28,23 @@ export interface DiagnosticsDrawerModalProps { // 安全与诊断抽屉弹窗入
   readonly onClose: () => void; // 关闭诊断抽屉
 }
 
-const drawerStyles = StyleSheet.create({ // 诊断抽屉局部样式
-  container: {
+const drawerStyles = StyleSheet.create({ // 诊断抽屉三段式 Flex 单滚样式
+  modalContent: {
+    flex: 1,
+    minHeight: 0,
+  },
+  flexRoot: {
+    flex: 1,
+    minHeight: 0,
+    flexDirection: "column",
+  },
+  scrollArea: {
+    flex: 1,
+    minHeight: 0,
+  },
+  scrollContent: {
     gap: PCC_SPACING.md,
+    paddingBottom: PCC_SPACING.md,
   },
   card: {
     borderRadius: PCC_RADIUS.item,
@@ -34,14 +56,31 @@ const drawerStyles = StyleSheet.create({ // 诊断抽屉局部样式
     fontSize: PCC_FONT_SIZE.cardTitle,
     fontWeight: PCC_FONT_WEIGHT.bold,
   },
+  filterRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  filterChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: 24,
+    paddingHorizontal: 9,
+    borderRadius: PCC_RADIUS.badge,
+  },
+  filterChipText: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
   snapshotList: {
-    maxHeight: 220,
+    gap: PCC_SPACING.sm,
   },
   snapshotRow: {
     borderRadius: PCC_RADIUS.control,
     borderWidth: 1,
     padding: 10,
-    marginBottom: PCC_SPACING.sm,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -50,7 +89,71 @@ const drawerStyles = StyleSheet.create({ // 诊断抽屉局部样式
   },
   snapshotMeta: {
     flexShrink: 1,
-    gap: 2,
+    flexGrow: 1,
+    gap: 5,
+    minWidth: 0,
+  },
+  snapshotIdRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  expandBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    height: 30,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  errorBanner: {
+    borderRadius: PCC_RADIUS.control,
+    borderLeftWidth: 3,
+    padding: 10,
+  },
+  softBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 30,
+    paddingHorizontal: 11,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  accentBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 30,
+    paddingHorizontal: 11,
+    borderRadius: PCC_RADIUS.control,
+  },
+  footerBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+    paddingTop: PCC_SPACING.md,
+    borderTopWidth: 1,
+    flexShrink: 0,
+  },
+  secondaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  btnLabel: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
   },
 });
 
@@ -66,9 +169,48 @@ export function DiagnosticsDrawerModal({ // 安全与运行诊断抽屉弹窗组
   onRestoreSnapshot,
   onClose,
 }: DiagnosticsDrawerModalProps) {
-  const magpieRemainingTargets = targets.filter((t) => t.magpieRefs.length > 0 || t.status === "Magpie-Managed"); // 统计仍含 Magpie 引用的目标数
-  const takenOverCount = targets.filter((t) => t.status === "TakenOver").length; // 统计已完整接管目标数
+  const derived = useMemo(() => derivePccTheme(theme), [theme]); // 派生亮/暗柔和色板
+  const [snapshotTargetFilter, setSnapshotTargetFilter] = useState<string>("all"); // 快照目标筛选态
+  const [snapshotsExpanded, setSnapshotsExpanded] = useState(false); // 是否展开 12 条以上的全部快照
+
+  useEffect(() => { // 抽屉重新打开时重置筛选与折叠态
+    if (!open) return;
+    setSnapshotTargetFilter("all");
+    setSnapshotsExpanded(false);
+  }, [open]);
+
+  const magpieRemainingTargets = useMemo(
+    () => targets.filter((t) => t.magpieRefs.length > 0 || t.status === "Magpie-Managed"),
+    [targets],
+  );
+  const takenOverCount = useMemo(
+    () => targets.filter((t) => t.status === "TakenOver").length,
+    [targets],
+  );
+  const targetOptions = useMemo(
+    () => extractSnapshotTargetOptions(snapshots, targets),
+    [snapshots, targets],
+  );
+  const effectiveFilter = useMemo(
+    () =>
+      targetOptions.some((opt) => opt.value === snapshotTargetFilter)
+        ? snapshotTargetFilter
+        : "all",
+    [snapshotTargetFilter, targetOptions],
+  );
+  const snapshotPage = useMemo(
+    () =>
+      filterAndPaginateSnapshots(snapshots, {
+        targetId: effectiveFilter,
+        expanded: snapshotsExpanded,
+        defaultLimit: DIAGNOSTICS_SNAPSHOT_DEFAULT_LIMIT,
+      }),
+    [effectiveFilter, snapshots, snapshotsExpanded],
+  );
+
   const isBusy = busyAction !== null; // 任意诊断操作执行中均禁用并发触发
+  const effectivePort = runtimeStatus.ready ? runtimeStatus.activePort : runtimeStatus.configuredPort;
+  const gatewayAddress = `${runtimeStatus.bindHost}:${effectivePort}`;
 
   return (
     <Modal
@@ -79,259 +221,342 @@ export function DiagnosticsDrawerModal({ // 安全与运行诊断抽屉弹窗组
         if (!nextOpen) onClose(); // 关闭抽屉零副作用
       }}
     >
-      <Modal.Content>
-        <View testID="pcc-diagnostics-modal" style={drawerStyles.container}>
-          {/* 1. 本地网关运行态与 Vault Token 管理 */}
-          <View
-            style={[
-              drawerStyles.card,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-            ]}
+      <Modal.Content
+        scrollable={false}
+        style={[drawerStyles.modalContent, { backgroundColor: theme.colors.surface0 }]}
+      >
+        <View
+          testID="pcc-diagnostics-modal"
+          style={[drawerStyles.flexRoot, { backgroundColor: theme.colors.surface0 }]}
+        >
+          {/* 单层 Flex 滚动主体（无嵌套固定高度双滚） */}
+          <ScrollView
+            style={drawerStyles.scrollArea}
+            contentContainerStyle={drawerStyles.scrollContent}
           >
-            <View style={shellStyles.targetRowHeader}>
-              <Text style={[drawerStyles.cardTitle, { color: theme.colors.foreground }]}>
-                本地数据面与凭据保险库
-              </Text>
-              <View
-                style={[
-                  shellStyles.badge,
-                  {
-                    borderColor: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger,
-                    backgroundColor: theme.colors.surface2,
-                  },
-                ]}
-              >
-                <Text
+            {/* 1. 本地网关运行态与 Vault Token 管理 */}
+            <View
+              style={[
+                drawerStyles.card,
+                { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+              ]}
+            >
+              <View style={shellStyles.targetRowHeader}>
+                <Text style={[drawerStyles.cardTitle, { color: theme.colors.foreground }]}>
+                  本地数据面与凭据保险库
+                </Text>
+                <StatusPill
+                  theme={theme}
+                  label={runtimeStatus.ready ? "运行中" : "未就绪"}
+                  tone={runtimeStatus.ready ? "success" : "danger"}
+                />
+              </View>
+
+              <View style={shellStyles.metaRow}>
+                {/* 一键复制本地回环网关地址（127.0.0.1:port） */}
+                <CopyableBadge
+                  theme={theme}
+                  testID="pcc-diag-gateway-address-copy"
+                  text={gatewayAddress}
+                  copyValue={gatewayAddress}
+                  toastMessage={`已复制网关地址 ${gatewayAddress}`}
+                  tone={runtimeStatus.ready ? "success" : "muted"}
+                />
+                {/* 安全红线：仅展示脱敏掩码与 Epoch，绝不提供复制或明文回显 */}
+                <StatusPill
+                  theme={theme}
+                  label={`Vault Token #${runtimeStatus.gatewayTokenEpoch} (${runtimeStatus.gatewayTokenMasked})`}
+                  tone="muted"
+                  showDot={false}
+                />
+                <StatusPill
+                  theme={theme}
+                  label={`配置版本 v${runtimeStatus.configVersion}`}
+                  tone="muted"
+                  showDot={false}
+                />
+              </View>
+
+              {runtimeStatus.errorMessage && (
+                <View
                   style={[
-                    shellStyles.badgeText,
-                    { color: runtimeStatus.ready ? theme.colors.statusSuccess : theme.colors.statusDanger },
+                    drawerStyles.errorBanner,
+                    { borderLeftColor: theme.colors.statusDanger, backgroundColor: derived.tintDanger },
                   ]}
                 >
-                  {runtimeStatus.ready
-                    ? `运行中 · ${runtimeStatus.bindHost}:${runtimeStatus.activePort}`
-                    : `未就绪 · ${runtimeStatus.bindHost}:${runtimeStatus.configuredPort}`}
-                </Text>
-              </View>
-            </View>
+                  <Text style={[shellStyles.errorText, { color: theme.colors.statusDanger }]}>
+                    [{runtimeStatus.errorCode ?? "ERROR"}] {runtimeStatus.errorMessage}
+                  </Text>
+                </View>
+              )}
 
-            <View style={shellStyles.metaRow}>
-              <View
-                style={[
-                  shellStyles.badge,
-                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Text style={[shellStyles.badgeText, { color: theme.colors.foregroundMuted }]}>
-                  Vault Token #{runtimeStatus.gatewayTokenEpoch} ({runtimeStatus.gatewayTokenMasked})
-                </Text>
-              </View>
-              <View
-                style={[
-                  shellStyles.badge,
-                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Text style={[shellStyles.badgeText, { color: theme.colors.foregroundMuted }]}>
-                  配置版本 v{runtimeStatus.configVersion}
-                </Text>
-              </View>
-            </View>
-
-            {runtimeStatus.errorMessage && (
-              <View
-                style={[
-                  shellStyles.errorBox,
-                  { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Text style={[shellStyles.errorText, { color: theme.colors.statusDanger }]}>
-                  [{runtimeStatus.errorCode ?? "ERROR"}] {runtimeStatus.errorMessage}
-                </Text>
-              </View>
-            )}
-
-            <View style={shellStyles.actionRow}>
-              <Pressable
-                testID="pcc-diag-restart-btn"
-                accessibilityRole="button"
-                disabled={isBusy}
-                onPress={() => {
-                  void onRestartRuntime(); // 触发重启本地网关
-                }}
-                style={[
-                  shellStyles.button,
-                  {
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface2,
-                    opacity: isBusy ? 0.5 : 1,
-                  },
-                ]}
-              >
-                <Icon name="RotateCw" size={14} color={theme.colors.foreground} />
-                <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>
-                  {busyAction === "restart" ? "重启中..." : "重启网关"}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                testID="pcc-diag-rotate-token-btn"
-                accessibilityRole="button"
-                disabled={isBusy}
-                onPress={() => {
-                  void onRotateToken(); // 触发轮换本地网关 Token
-                }}
-                style={[
-                  shellStyles.button,
-                  {
-                    borderColor: theme.colors.accent,
-                    backgroundColor: theme.colors.surface2,
-                    opacity: isBusy ? 0.5 : 1,
-                  },
-                ]}
-              >
-                <Icon name="KeyRound" size={14} color={theme.colors.accent} />
-                <Text style={[shellStyles.buttonText, { color: theme.colors.accent }]}>
-                  {busyAction === "rotate" ? "轮换中..." : "轮换 Token"}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-
-          {/* 2. Magpie 退场与接管概览 */}
-          <View
-            style={[
-              drawerStyles.card,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-            ]}
-          >
-            <View style={shellStyles.targetRowHeader}>
-              <Text style={[drawerStyles.cardTitle, { color: theme.colors.foreground }]}>
-                Magpie 退场与工具接管概览
-              </Text>
-              <View
-                style={[
-                  shellStyles.badge,
-                  {
-                    borderColor: magpieRemainingTargets.length === 0 ? theme.colors.statusSuccess : theme.colors.statusWarning,
-                    backgroundColor: theme.colors.surface2,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    shellStyles.badgeText,
-                    { color: magpieRemainingTargets.length === 0 ? theme.colors.statusSuccess : theme.colors.statusWarning },
+              <View style={shellStyles.actionRow}>
+                <Pressable
+                  testID="pcc-diag-restart-btn"
+                  accessibilityRole="button"
+                  disabled={isBusy}
+                  onPress={() => {
+                    void onRestartRuntime(); // 触发重启本地网关
+                  }}
+                  style={({ pressed }) => [
+                    drawerStyles.softBtn,
+                    {
+                      borderColor: derived.borderStrong,
+                      backgroundColor: theme.colors.surface2,
+                      opacity: isBusy ? 0.5 : pressed ? 0.8 : 1,
+                    },
                   ]}
                 >
-                  {magpieRemainingTargets.length === 0
-                    ? `已就绪 · 已接管 ${takenOverCount}/${targets.length || 6}`
-                    : `仍有 ${magpieRemainingTargets.length} 个工具含 Magpie 引用`}
-                </Text>
+                  <Icon name="RotateCw" size={14} color={theme.colors.foreground} />
+                  <Text style={[drawerStyles.btnLabel, { color: theme.colors.foreground }]}>
+                    {busyAction === "restart" ? "重启中..." : "重启网关"}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  testID="pcc-diag-rotate-token-btn"
+                  accessibilityRole="button"
+                  disabled={isBusy}
+                  onPress={() => {
+                    void onRotateToken(); // 触发轮换本地网关 Token
+                  }}
+                  style={({ pressed }) => [
+                    drawerStyles.accentBtn,
+                    {
+                      backgroundColor: derived.tintAccent,
+                      opacity: isBusy ? 0.5 : pressed ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="KeyRound" size={14} color={theme.colors.accent} />
+                  <Text style={[drawerStyles.btnLabel, { color: theme.colors.accent }]}>
+                    {busyAction === "rotate" ? "轮换中..." : "轮换 Token"}
+                  </Text>
+                </Pressable>
               </View>
             </View>
-            <View style={shellStyles.metaRow}>
-              {targets.map((target) => {
-                const meta = getTargetStatusMeta(target.status); // 映射中文接管状态
-                const color = resolveThemeToneColor(theme, meta.tone); // 读取语义色
-                return (
-                  <View
-                    key={target.targetId}
-                    style={[
-                      shellStyles.badge,
-                      { borderColor: color, backgroundColor: theme.colors.surface0 },
-                    ]}
-                  >
-                    <Text style={[shellStyles.badgeText, { color }]}>
-                      {target.displayName}：{meta.label}
-                    </Text>
-                  </View>
-                );
-              })}
-            </View>
-          </View>
 
-          {/* 3. 快照恢复列表 */}
-          <View
-            style={[
-              drawerStyles.card,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-            ]}
-          >
-            <View style={shellStyles.targetRowHeader}>
-              <Text style={[drawerStyles.cardTitle, { color: theme.colors.foreground }]}>
-                历史快照恢复列表（{snapshots.length}）
-              </Text>
-              <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                所有写操作前均自动保留前像
-              </Text>
+            {/* 2. Magpie 退场与接管概览 */}
+            <View
+              style={[
+                drawerStyles.card,
+                { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+              ]}
+            >
+              <View style={shellStyles.targetRowHeader}>
+                <Text style={[drawerStyles.cardTitle, { color: theme.colors.foreground }]}>
+                  Magpie 退场与工具接管概览
+                </Text>
+                <StatusPill
+                  theme={theme}
+                  label={
+                    magpieRemainingTargets.length === 0
+                      ? `已就绪 · 已接管 ${takenOverCount}/${targets.length || 6}`
+                      : `仍有 ${magpieRemainingTargets.length} 个工具含 Magpie 引用`
+                  }
+                  tone={magpieRemainingTargets.length === 0 ? "success" : "warning"}
+                />
+              </View>
+
+              {targets.length === 0 ? (
+                <LoadingSkeleton theme={theme} lines={2} />
+              ) : (
+                <View style={shellStyles.metaRow}>
+                  {targets.map((target) => {
+                    const meta = getTargetStatusMeta(target.status);
+                    return (
+                      <StatusPill
+                        key={target.targetId}
+                        theme={theme}
+                        label={`${target.displayName}：${meta.label}`}
+                        tone={meta.tone}
+                      />
+                    );
+                  })}
+                </View>
+              )}
             </View>
 
-            {snapshots.length === 0 ? (
-              <Text style={[shellStyles.subtitleText, { color: theme.colors.foregroundMuted }]}>
-                暂无可还原快照。执行接管或 Hook 编辑后将在此列出不可变前像快照。
-              </Text>
-            ) : (
-              <ScrollView style={drawerStyles.snapshotList} nestedScrollEnabled>
-                {snapshots.slice(0, 12).map((snap) => (
-                  <View
-                    key={snap.snapshotId}
-                    testID={`pcc-diag-snapshot-${snap.snapshotId}`}
-                    style={[
-                      drawerStyles.snapshotRow,
-                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-                    ]}
-                  >
-                    <View style={drawerStyles.snapshotMeta}>
-                      <Text style={[shellStyles.diffPath, { color: theme.colors.foreground }]}>
-                        {snap.targetId} · {snap.kind === "takeover" ? "接管前像" : snap.kind === "restore_pre_image" ? "还原前像" : "Hook 编辑前像"}
-                      </Text>
-                      <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-                        {snap.snapshotId} · {snap.fileCount} 个文件 · :{snap.port} · {snap.createdAt}
-                      </Text>
-                    </View>
-                    <Pressable
-                      testID={`pcc-diag-restore-${snap.snapshotId}`}
-                      accessibilityRole="button"
-                      disabled={isBusy}
-                      onPress={() => {
-                        void onRestoreSnapshot(snap); // 执行一键还原
-                      }}
+            {/* 3. 历史快照恢复列表（支持按目标筛选 + 突破 12 条上限展开/收起 + 快照 ID 一键复制） */}
+            <View
+              style={[
+                drawerStyles.card,
+                { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+              ]}
+            >
+              <View style={shellStyles.targetRowHeader}>
+                <Text style={[drawerStyles.cardTitle, { color: theme.colors.foreground }]}>
+                  历史快照恢复列表（{snapshots.length}）
+                </Text>
+                <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                  所有写操作前均自动保留前像
+                </Text>
+              </View>
+
+              {/* 按目标 CLI 筛选胶囊（有快照时展示） */}
+              {targetOptions.length > 1 && (
+                <View style={drawerStyles.filterRow}>
+                  {targetOptions.map((opt) => {
+                    const active = effectiveFilter === opt.value;
+                    return (
+                      <Pressable
+                        key={opt.value}
+                        testID={`pcc-diag-snapshot-filter-${opt.value}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => {
+                          setSnapshotTargetFilter(opt.value);
+                          setSnapshotsExpanded(false);
+                        }}
+                        style={({ pressed }) => [
+                          drawerStyles.filterChip,
+                          {
+                            backgroundColor: active ? derived.tintAccent : theme.colors.surface2,
+                            opacity: pressed ? 0.8 : 1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            drawerStyles.filterChipText,
+                            { color: active ? theme.colors.accent : theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {opt.label} ({opt.count})
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+
+              {snapshots.length === 0 ? (
+                <EmptyState
+                  theme={theme}
+                  icon="History"
+                  title="暂无可还原快照"
+                  description="执行接管或 Hook 编辑后将在此自动保留不可变前像快照，随时可一键还原。"
+                />
+              ) : snapshotPage.totalMatched === 0 ? (
+                <EmptyState
+                  theme={theme}
+                  icon="Filter"
+                  title="该目标下暂无快照"
+                  actionLabel="查看全部快照"
+                  onAction={() => setSnapshotTargetFilter("all")}
+                />
+              ) : (
+                <View style={drawerStyles.snapshotList}>
+                  {snapshotPage.visibleSnapshots.map((snap) => (
+                    <View
+                      key={snap.snapshotId}
+                      testID={`pcc-diag-snapshot-${snap.snapshotId}`}
                       style={[
-                        shellStyles.button,
+                        drawerStyles.snapshotRow,
+                        { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface0 },
+                      ]}
+                    >
+                      <View style={drawerStyles.snapshotMeta}>
+                        <Text style={[shellStyles.diffPath, { color: theme.colors.foreground }]}>
+                          {snap.targetId} ·{" "}
+                          {snap.kind === "takeover"
+                            ? "接管前像"
+                            : snap.kind === "restore_pre_image"
+                              ? "还原前像"
+                              : "Hook 编辑前像"}
+                        </Text>
+                        <View style={drawerStyles.snapshotIdRow}>
+                          <CopyableBadge
+                            theme={theme}
+                            testID={`pcc-diag-snapshot-copy-${snap.snapshotId}`}
+                            text={snap.snapshotId}
+                            copyValue={snap.snapshotId}
+                            toastMessage={`已复制快照 ID ${snap.snapshotId}`}
+                          />
+                          <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                            {snap.fileCount} 个文件 · :{snap.port} · {snap.createdAt}
+                          </Text>
+                        </View>
+                      </View>
+                      <Pressable
+                        testID={`pcc-diag-restore-${snap.snapshotId}`}
+                        accessibilityRole="button"
+                        disabled={isBusy}
+                        onPress={() => {
+                          void onRestoreSnapshot(snap); // 执行一键还原
+                        }}
+                        style={({ pressed }) => [
+                          drawerStyles.softBtn,
+                          {
+                            borderColor: derived.borderStrong,
+                            backgroundColor: derived.surfaceCard,
+                            opacity: isBusy ? 0.5 : pressed ? 0.8 : 1,
+                          },
+                        ]}
+                      >
+                        <Icon name="RotateCcw" size={13} color={theme.colors.foreground} />
+                        <Text style={[drawerStyles.btnLabel, { color: theme.colors.foreground }]}>
+                          {busyAction === snap.snapshotId ? "还原中..." : "还原"}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ))}
+
+                  {snapshotPage.canToggleExpand && (
+                    <Pressable
+                      testID="pcc-diag-snapshots-toggle-btn"
+                      accessibilityRole="button"
+                      onPress={() => setSnapshotsExpanded((prev) => !prev)}
+                      style={({ pressed }) => [
+                        drawerStyles.expandBtn,
                         {
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
-                          opacity: isBusy ? 0.5 : 1,
+                          borderColor: derived.borderSubtle,
+                          backgroundColor: theme.colors.surface2,
+                          opacity: pressed ? 0.8 : 1,
                         },
                       ]}
                     >
-                      <Icon name="RotateCcw" size={13} color={theme.colors.foreground} />
-                      <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>
-                        {busyAction === snap.snapshotId ? "还原中..." : "还原"}
+                      <Icon
+                        name={snapshotsExpanded ? "ChevronUp" : "ChevronDown"}
+                        size={14}
+                        color={theme.colors.accent}
+                      />
+                      <Text style={[drawerStyles.btnLabel, { color: theme.colors.accent }]}>
+                        {snapshotsExpanded
+                          ? `收起至最近 ${DIAGNOSTICS_SNAPSHOT_DEFAULT_LIMIT} 条`
+                          : `展开全部 (${snapshotPage.totalMatched})`}
                       </Text>
                     </Pressable>
-                  </View>
-                ))}
-              </ScrollView>
-            )}
-          </View>
+                  )}
+                </View>
+              )}
+            </View>
 
-          {/* 4. 安全边界说明 */}
-          <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
-            安全说明：所有外部导入来源均按只读方式扫描，绝不改写源工具配置；API Key 与敏感凭据隔离保存于 0600 权限 SecretsVault，新导入 MCP 上游默认保持禁用态。
-          </Text>
+            {/* 4. 安全边界说明 */}
+            <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+              安全说明：所有外部导入来源均按只读方式扫描，绝不改写源工具配置；API Key 与敏感凭据隔离保存于 0600 权限 SecretsVault，新导入 MCP 上游默认保持禁用态。
+            </Text>
+          </ScrollView>
 
-          <View style={shellStyles.modalFooter}>
+          {/* 固定底部操作栏 */}
+          <View style={[drawerStyles.footerBar, { borderTopColor: derived.borderSubtle }]}>
+            <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+              本地诊断视图 · 只读概览与显式操作
+            </Text>
             <Pressable
               testID="pcc-diagnostics-close-btn"
               accessibilityRole="button"
               onPress={onClose}
-              style={[
-                shellStyles.button,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+              style={({ pressed }) => [
+                drawerStyles.secondaryBtn,
+                {
+                  borderColor: derived.borderStrong,
+                  backgroundColor: derived.surfaceCard,
+                  opacity: pressed ? 0.8 : 1,
+                },
               ]}
             >
-              <Text style={[shellStyles.buttonText, { color: theme.colors.foreground }]}>关闭</Text>
+              <Text style={[drawerStyles.btnLabel, { color: theme.colors.foreground }]}>关闭</Text>
             </Pressable>
           </View>
         </View>

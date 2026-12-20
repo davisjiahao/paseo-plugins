@@ -218,8 +218,14 @@ export const SharedMcpUpstreamViewSchema = z.object({ // M2 写、M4 读的共�
 });
 export type SharedMcpUpstreamView = z.infer<typeof SharedMcpUpstreamViewSchema>; // 共享 MCP 上游只读视图类型
 
-export interface ClientTabProps { // 5 个前端 Tab 组件统一入参（§4.2.1，向后兼容可选统一刷新与快速导入回调）
+export interface ClientHostLayout { // 与 @getpaseo/plugin/client 的 PluginHostProps["layout"] 结构一致（避免 shared bundle 引入 client-only 依赖）
+  compact: boolean;
+  platform: "ios" | "android" | "web";
+}
+
+export interface ClientTabProps { // 5 个前端 Tab 组件统一入参（§4.2.1，向后兼容可选 layout、统一刷新与快速导入回调）
   theme: PluginTheme; // Paseo 宿主注入主题色板
+  layout?: ClientHostLayout; // T01 透传宿主紧凑/平台布局信号给全部 5 个子 Tab
   runtimeStatus: RuntimeStatusView; // 当前运行态快照（端口、冲突、Token 纪元）
   onRefreshRuntime: () => void; // 触发壳层重新拉取运行态的回调
   registerRefresh?: (fn: () => Promise<void> | void) => () => void; // 改动原因：供顶栏单一刷新按钮分发调用当前激活 Tab 自有加载器；影响范围：shared/types.ts 与各 Tab

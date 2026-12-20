@@ -207,6 +207,8 @@ export function trackHttpResponseForAudit(state, res, options = {}) {
   const maxStreamBytes = options.maxStreamBytes ?? DEFAULT_SSE_MAX_BYTES; // SSE 字节上限
   const streamTimeoutMs = options.streamTimeoutMs ?? DEFAULT_SSE_TIMEOUT_MS; // SSE 时间上限
   const ct = readHeaderLower(res, "content-type"); // 读取小写 Content-Type
+  const resourceType = typeof res?.request === "function" ? String(res.request()?.resourceType?.() ?? "").toLowerCase() : ""; // 提取请求资源类型以识别浏览器内部 PWA 清单
+  if (ct.includes("application/manifest+json") || resourceType === "manifest") return false; // 跳过浏览器内部 PWA 清单静态文件，避免 Chromium CDP 立即回收正文误判 readFailed
   const status = typeof res?.status === "function" ? res.status() : Number(res?.status ?? 0); // 兼容 Playwright 与 Fetch 状态码
   if (status === 204 || status === 304 || (status >= 300 && status < 400)) return false; // 跳过无正文与重定向响应
 

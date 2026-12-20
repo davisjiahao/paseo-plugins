@@ -6,7 +6,10 @@ import type {
   ImportPreviewStatus,
   ImportSourcePreview,
 } from "../../shared/rpc"; // 引入快速导入共享 RPC 枚举与条目契约
+import { formatModelCapabilities, formatTokenLimit } from "../tabs/providers/providerPresetHelpers"; // 复用限值与能力中文格式化
 import type { SemanticTone, StatusBadgeMeta } from "./tokens"; // 引入全站共享语义色调与中文状态徽标类型
+
+type QuickImportModelMetaEntry = NonNullable<ImportPreviewItem["modelMetadata"]>[number];
 
 // 改动原因：新建 QuickImportModal 纯 TS 辅助模块（T05b）；业务背景：统一承载全中文状态/类别/skipCode/secretStatus 格式化、routing_group 依赖联动勾选与冲突提示、以及 pcc.import.apply 新错误码与 rollbackWarnings 展示，严禁暴露明文或虚构 maskedSecret；影响范围：client/shell/QuickImportModal.tsx
 
@@ -501,4 +504,77 @@ export function formatRollbackWarnings(warnings?: readonly string[]): string[] {
     }
     return `回滚补偿告警：${raw}`; // 其他告警原文兜底展示
   });
+}
+
+/**
+ * 快速导入关键词筛选纯函数：支持按标题/名称、来源、协议、模型、端点 URL、命令与详情检索（多词空格分词全部命中）。
+ */
+export function filterQuickImportItems(
+  items: readonly ImportPreviewItem[],
+  query: string,
+): ImportPreviewItem[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return [...items];
+
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [...items];
+
+  return items.filter((item) => {
+    const searchFields: string[] = [
+      item.safeName,
+      item.itemId,
+      item.sourceId,
+      item.transportOrProtocol,
+      getImportItemKindLabel(item.kind),
+    ];
+    if (item.endpointHint) searchFields.push(item.endpointHint);
+    if (item.detailNote) searchFields.push(item.detailNote);
+    if (item.modelMetadata && item.modelMetadata.length > 0) {
+      for (const meta of item.modelMetadata) {
+        searchFields.push(meta.id);
+        if (meta.displayName) searchFields.push(meta.displayName);
+      }
+    }
+    const skipLabel = formatImportSkipCodeLabel(item.skipCode);
+    if (skipLabel) searchFields.push(skipLabel);
+
+    const haystack = searchFields.join(" ").toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  });
+}
+
+function formatSingleImportModelMetadata(meta: QuickImportModelMetaEntry): string { // 精简拼装单模型元数据：始终保留模型 ID，仅展示有效限值/能力，剔除「未提供」噪音
+  const parts: string[] = [];
+  if (meta.displayName && meta.displayName.trim() && meta.displayName.trim() !== meta.id) {
+    parts.push(meta.displayName.trim());
+  }
+  if (typeof meta.contextWindow === "number" && Number.isSafeInteger(meta.contextWindow) && meta.contextWindow > 0) {
+    parts.push(`上下文 ${formatTokenLimit(meta.contextWindow)}`);
+  }
+  if (typeof meta.maxInputTokens === "number" && Number.isSafeInteger(meta.maxInputTokens) && meta.maxInputTokens > 0) {
+    parts.push(`输入 ${formatTokenLimit(meta.maxInputTokens)}`);
+  }
+  if (typeof meta.maxOutputTokens === "number" && Number.isSafeInteger(meta.maxOutputTokens) && meta.maxOutputTokens > 0) {
+    parts.push(`输出 ${formatTokenLimit(meta.maxOutputTokens)}`);
+  }
+  const capLabel = formatModelCapabilities(meta.capabilities);
+  if (capLabel && capLabel !== "未提供") {
+    parts.push(capLabel);
+  }
+  return parts.length > 0 ? `${meta.id}（${parts.join(" · ")}）` : meta.id;
+}
+
+/**
+ * 格式化 QuickImport Provider 候选条目的精简模型元数据摘要：
+ * 保留逐模型 ID 与有效限值（兼容 E2E 断言如 gemini-2.5-pro / 输入 1M），彻底剔除满屏「未提供」噪音。
+ */
+export function formatQuickImportModelMetadata(
+  entries: readonly QuickImportModelMetaEntry[] | undefined | null,
+  maxVisible = 3,
+): string | null {
+  if (!entries || entries.length === 0) return null;
+  const limit = Math.max(1, Math.floor(maxVisible));
+  const shown = entries.slice(0, limit).map(formatSingleImportModelMetadata);
+  const rest = entries.length - shown.length;
+  return rest > 0 ? `${shown.join("；")} 等 ${entries.length} 个模型` : shown.join("；");
 }

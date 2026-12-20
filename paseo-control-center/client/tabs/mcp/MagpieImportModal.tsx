@@ -1,8 +1,19 @@
+import { useMemo } from "react"; // 引入记忆化钩子派生亮/暗柔和主题
 import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础交互与布局组件
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入 Paseo 主题类型
-import { Icon, Modal } from "@getpaseo/plugin/client/ui"; // 引入宿主 Modal 与 Lucide 图标组件
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui"; // 引入宿主 Modal、ScrollView 与 Lucide 图标组件
+import { EmptyState, LoadingSkeleton, StatusPill } from "../../shell/primitives"; // 引入 T01 公共无重描边 UI 原语
+import { derivePccTheme } from "../../shell/theme-derive"; // 引入 T01 亮/暗派生色引擎
+import {
+  PCC_FONT_SIZE,
+  PCC_FONT_WEIGHT,
+  PCC_RADIUS,
+  PCC_SPACING,
+  resolveThemeToneColor,
+  type SemanticTone,
+} from "../../shell/tokens"; // 引入全局设计 Token 与语义色调映射
 
-// 改动原因：新增 Magpie 24 MCP 只读预览与确认导入弹窗组件；业务背景：让用户在写入 ConfigStore/Vault 前清晰核对新增、同名冲突（skip/overwrite）、坏项跳过与 3425 依赖默认禁用提示（REQ-009/AC-012/TC-020）；影响范围：client/tabs/mcp/
+// 改动原因：T03a 升级 MagpieImportModal：接入 tokens.ts + theme-derive.ts 与 StatusPill，启用 Modal.Content scrollable={false} + Flex 有界 ScrollView 与固定头尾操作栏，彻底修复 24+ 条目无界撑爆弹窗问题；影响范围：client/tabs/mcp/
 
 export interface MagpiePreviewItemView { // 预览接口返回的单条 Magpie MCP 分类视图
   readonly serverId: string; // 上游唯一标识
@@ -32,89 +43,19 @@ export interface MagpieImportModalProps { // Magpie 导入弹窗属性契约
   readonly onClose: () => void; // 取消并关闭弹窗（保证零写入）
 }
 
-const modalStyles = StyleSheet.create({ // 弹窗内纯 RN 样式定义
-  container: { // 主垂直容器
-    gap: 12, // 子区块统一间距
-  },
-  summaryRow: { // 分类统计横排栏
-    flexDirection: "row", // 水平排列
-    flexWrap: "wrap", // 窄屏自动换行
-    gap: 8, // 徽标间距
-  },
-  badge: { // 统计或状态小徽标
-    paddingHorizontal: 8, // 水平内边距
-    paddingVertical: 3, // 垂直内边距
-    borderRadius: 6, // 圆角半径
-    borderWidth: 1, // 细边框
-  },
-  badgeText: { // 徽标文字样式
-    fontSize: 11, // 紧凑字号
-    fontWeight: "600", // 半粗体
-  },
-  strategyRow: { // 冲突策略选择行
-    flexDirection: "row", // 水平排列
-    flexWrap: "wrap", // 允许换行
-    gap: 8, // 按钮间距
-  },
-  button: { // 通用操作按钮样式
-    flexDirection: "row", // 图标与文字同行
-    alignItems: "center", // 垂直居中
-    gap: 6, // 图标文字间距
-    paddingHorizontal: 10, // 水平内边距
-    paddingVertical: 6, // 垂直内边距
-    borderRadius: 8, // 圆角
-    borderWidth: 1, // 细边框
-  },
-  buttonText: { // 按钮文字
-    fontSize: 12, // 标准按钮字号
-    fontWeight: "600", // 半粗体
-  },
-  itemList: { // 预览条目列表容器
-    gap: 6, // 条目间距
-  },
-  itemRow: { // 单条 MCP 预览行
-    padding: 8, // 卡片内边距
-    borderRadius: 8, // 圆角
-    borderWidth: 1, // 边框
-    gap: 4, // 内部行距
-  },
-  itemHeader: { // 单条标题与标签行
-    flexDirection: "row", // 水平排列
-    alignItems: "center", // 垂直居中
-    justifyContent: "space-between", // 左右两端对齐
-    gap: 8, // 间距
-  },
-  itemTitle: { // 条目主标题
-    fontSize: 13, // 中号字
-    fontWeight: "600", // 半粗体
-  },
-  hintText: { // 说明与警告辅助文案
-    fontSize: 12, // 小号字
-    lineHeight: 17, // 舒适行高
-  },
-  errorBox: { // 错误提示盒
-    padding: 10, // 内边距
-    borderRadius: 8, // 圆角
-    borderWidth: 1, // 边框
-  },
-  footerRow: { // 底部取消/确认操作栏
-    flexDirection: "row", // 水平排列
-    justifyContent: "flex-end", // 右对齐
-    gap: 8, // 按钮间距
-  },
-});
-
 export function MagpieImportModal({ // 渲染 Magpie 只读预览与确认导入弹窗
-  open, // 是否打开
-  theme, // 主题色
-  loading, // 加载态
-  preview, // 预览结果
-  conflictStrategy, // 冲突策略
-  errorMessage, // 错误文本
-  onChangeStrategy, // 策略变更回调
-  onConfirm, // 确认回调
-  onClose, // 取消关闭回调
+  open,
+  theme,
+  loading,
+  preview,
+  conflictStrategy,
+  errorMessage,
+  onChangeStrategy,
+  onConfirm,
+  onClose,
 }: MagpieImportModalProps) {
+  const derived = useMemo(() => derivePccTheme(theme), [theme]);
+
   const validNewCount = preview ? preview.items.filter((it) => it.valid && !it.conflict).length : 0; // 统计全新有效条目数
   const conflictCount = preview ? preview.items.filter((it) => it.valid && it.conflict).length : 0; // 统计同名/同 ID 冲突数
   const invalidCount = preview ? preview.items.filter((it) => !it.valid).length : 0; // 统计不兼容坏格式数
@@ -122,94 +63,172 @@ export function MagpieImportModal({ // 渲染 Magpie 只读预览与确认导入
   const canConfirm = Boolean(!loading && preview && preview.items.some((it) => it.valid)); // 至少存在有效项且非加载中才可确认
 
   return (
-    <Modal // 使用 Paseo 宿主统一弹窗容器
-      title="从 Magpie 只读导入 MCP" // 弹窗标题
-      icon={<Icon name="Download" size={18} color={theme.colors.accent} />} // PascalCase 图标
-      open={open} // 受控显隐
-      onOpenChange={(nextOpen) => { // 监听遮罩或 Esc 关闭
-        if (!nextOpen) onClose(); // 关闭即取消，确保零写入
+    <Modal
+      title="从 Magpie 只读导入 MCP"
+      icon={<Icon name="Download" size={18} color={theme.colors.accent} />}
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && !loading) onClose(); // 关闭即取消，确保零写入
       }}
     >
-      <Modal.Content>
-        <View testID="pcc-mcp-magpie-modal" style={modalStyles.container}>
-          <Text style={[modalStyles.hintText, { color: theme.colors.foregroundMuted }]}>
-            严格只读扫描 ~/.config/magpie/library.json（绝不修改源目录）；敏感 env/headers 将隔离存入 SecretsVault，指向 3425 的条目导入后默认禁用。
-          </Text>
+      <Modal.Content
+        scrollable={false}
+        style={[modalStyles.modalContent, { backgroundColor: theme.colors.surface0 }]}
+      >
+        <View testID="pcc-mcp-magpie-modal" style={modalStyles.flexBody}>
+          {/* 固定顶部概览与冲突策略栏 */}
+          <View style={[modalStyles.headerSection, { borderBottomColor: derived.borderSubtle }]}>
+            <Text style={[modalStyles.hintText, { color: theme.colors.foregroundMuted }]}>
+              严格只读扫描 ~/.config/magpie/library.json（绝不修改源目录）；敏感 env/headers 将隔离存入 SecretsVault，指向 3425 的条目导入后默认禁用。
+            </Text>
 
-          {loading && !preview && ( // 首次拉取只读预览提示
-            <Text style={[modalStyles.hintText, { color: theme.colors.foregroundMuted }]}>正在只读解析 Magpie 配置清单...</Text>
-          )}
+            {preview && (
+              <>
+                <View style={modalStyles.summaryRow}>
+                  <StatusPill
+                    theme={theme}
+                    label={`总计 ${preview.totalCount} 项`}
+                    tone="muted"
+                    showDot={false}
+                  />
+                  <StatusPill
+                    theme={theme}
+                    label={`新增 ${validNewCount}`}
+                    tone="success"
+                    showDot={false}
+                  />
+                  <StatusPill
+                    theme={theme}
+                    label={`冲突 ${conflictCount}`}
+                    tone="warning"
+                    showDot={false}
+                  />
+                  <StatusPill
+                    theme={theme}
+                    label={`坏项跳过 ${invalidCount}`}
+                    tone="danger"
+                    showDot={false}
+                  />
+                  <StatusPill
+                    theme={theme}
+                    label={`3425 依赖(默认禁用) ${magpieDepCount}`}
+                    tone="warning"
+                    showDot={false}
+                  />
+                </View>
 
-          {preview && ( // 展示全部分类统计与条目清单
-            <View style={modalStyles.container}>
-              <View style={modalStyles.summaryRow}>
-                <View style={[modalStyles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[modalStyles.badgeText, { color: theme.colors.foreground }]}>总计 {preview.totalCount} 项</Text>
-                </View>
-                <View style={[modalStyles.badge, { borderColor: theme.colors.statusSuccess, backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[modalStyles.badgeText, { color: theme.colors.statusSuccess }]}>新增 {validNewCount}</Text>
-                </View>
-                <View style={[modalStyles.badge, { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[modalStyles.badgeText, { color: theme.colors.statusWarning }]}>冲突 {conflictCount}</Text>
-                </View>
-                <View style={[modalStyles.badge, { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[modalStyles.badgeText, { color: theme.colors.statusDanger }]}>坏项跳过 {invalidCount}</Text>
-                </View>
-                <View style={[modalStyles.badge, { borderColor: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[modalStyles.badgeText, { color: theme.colors.statusWarning }]}>3425 依赖(默认禁用) {magpieDepCount}</Text>
-                </View>
-              </View>
+                {preview.unmanagedClients.length > 0 && (
+                  <Text style={[modalStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                    检测到未纳管客户端（仅展示，不改写）：{preview.unmanagedClients.join(", ")}
+                  </Text>
+                )}
 
-              {preview.unmanagedClients.length > 0 && ( // 提示未纳管外部客户端仅作展示不改写
+                <View style={modalStyles.strategyRow}>
+                  <Pressable
+                    testID="pcc-mcp-magpie-strategy-skip"
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: conflictStrategy === "skip", disabled: loading }}
+                    disabled={loading}
+                    onPress={() => onChangeStrategy("skip")}
+                    style={({ pressed }) => [
+                      modalStyles.strategyChip,
+                      {
+                        borderColor:
+                          conflictStrategy === "skip" ? theme.colors.accent : derived.borderSubtle,
+                        backgroundColor:
+                          conflictStrategy === "skip" ? derived.tintAccent : theme.colors.surface1,
+                        opacity: loading ? 0.5 : pressed ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        modalStyles.strategyText,
+                        {
+                          color:
+                            conflictStrategy === "skip"
+                              ? theme.colors.accent
+                              : theme.colors.foreground,
+                        },
+                      ]}
+                    >
+                      冲突策略：跳过保留原值（默认）
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    testID="pcc-mcp-magpie-strategy-overwrite"
+                    accessibilityRole="radio"
+                    accessibilityState={{
+                      checked: conflictStrategy === "overwrite",
+                      disabled: loading,
+                    }}
+                    disabled={loading}
+                    onPress={() => onChangeStrategy("overwrite")}
+                    style={({ pressed }) => [
+                      modalStyles.strategyChip,
+                      {
+                        borderColor:
+                          conflictStrategy === "overwrite"
+                            ? theme.colors.statusWarning
+                            : derived.borderSubtle,
+                        backgroundColor:
+                          conflictStrategy === "overwrite"
+                            ? derived.tintWarning
+                            : theme.colors.surface1,
+                        opacity: loading ? 0.5 : pressed ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        modalStyles.strategyText,
+                        {
+                          color:
+                            conflictStrategy === "overwrite"
+                              ? theme.colors.statusWarning
+                              : theme.colors.foreground,
+                        },
+                      ]}
+                    >
+                      冲突策略：覆盖并复用原 ID
+                    </Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
+          </View>
+
+          {/* 有界 Flex 单滚动预览区（安全承载 24+ 条目） */}
+          <ScrollView style={modalStyles.scrollArea} contentContainerStyle={modalStyles.scrollContent}>
+            {loading && !preview && (
+              <View style={modalStyles.loadingWrap}>
                 <Text style={[modalStyles.hintText, { color: theme.colors.foregroundMuted }]}>
-                  检测到未纳管客户端（仅展示，不改写）：{preview.unmanagedClients.join(", ")}
+                  正在只读解析 Magpie 配置清单...
                 </Text>
-              )}
-
-              <View style={modalStyles.strategyRow}>
-                <Pressable // 同名冲突默认跳过策略按钮
-                  testID="pcc-mcp-magpie-strategy-skip" // 供 E2E 精确点击
-                  accessibilityRole="radio" // 无障碍单选角色
-                  accessibilityState={{ checked: conflictStrategy === "skip" }} // 选中态
-                  disabled={loading} // 提交中禁用
-                  onPress={() => onChangeStrategy("skip")} // 切换为跳过冲突
-                  style={[
-                    modalStyles.button,
-                    {
-                      borderColor: conflictStrategy === "skip" ? theme.colors.accent : theme.colors.border,
-                      backgroundColor: conflictStrategy === "skip" ? theme.colors.surface2 : theme.colors.surface1,
-                    },
-                  ]}
-                >
-                  <Text style={[modalStyles.buttonText, { color: theme.colors.foreground }]}>冲突策略：跳过保留原值（默认）</Text>
-                </Pressable>
-
-                <Pressable // 同名冲突显式覆盖复用原 ID 策略按钮
-                  testID="pcc-mcp-magpie-strategy-overwrite" // 供 E2E 精确点击
-                  accessibilityRole="radio" // 无障碍单选角色
-                  accessibilityState={{ checked: conflictStrategy === "overwrite" }} // 选中态
-                  disabled={loading} // 提交中禁用
-                  onPress={() => onChangeStrategy("overwrite")} // 切换为覆盖复用原 ID
-                  style={[
-                    modalStyles.button,
-                    {
-                      borderColor: conflictStrategy === "overwrite" ? theme.colors.statusWarning : theme.colors.border,
-                      backgroundColor: conflictStrategy === "overwrite" ? theme.colors.surface2 : theme.colors.surface1,
-                    },
-                  ]}
-                >
-                  <Text style={[modalStyles.buttonText, { color: theme.colors.foreground }]}>冲突策略：覆盖并复用原 ID</Text>
-                </Pressable>
+                <LoadingSkeleton theme={theme} lines={4} testID="pcc-mcp-magpie-skeleton" />
               </View>
+            )}
 
+            {preview && preview.items.length === 0 && (
+              <EmptyState
+                theme={theme}
+                icon="Inbox"
+                title="未发现可导入的 Magpie MCP 条目"
+                description="请确认 ~/.config/magpie/library.json 中包含 mcpServers 配置。"
+              />
+            )}
+
+            {preview && preview.items.length > 0 && (
               <View style={modalStyles.itemList}>
-                {preview.items.map((item) => { // 逐项渲染预览状态与警告
-                  const tone = !item.valid // 按合法性/冲突/依赖映射语义色
-                    ? theme.colors.statusDanger
+                {preview.items.map((item) => {
+                  const toneKey: SemanticTone = !item.valid
+                    ? "danger"
                     : item.dependsOnMagpie || item.conflict
-                      ? theme.colors.statusWarning
-                      : theme.colors.statusSuccess;
-                  const statusLabel = !item.valid // 构造中文状态标签
+                      ? "warning"
+                      : "success";
+                  const toneColor = resolveThemeToneColor(theme, toneKey);
+                  const statusLabel = !item.valid
                     ? "坏项跳过"
                     : item.conflict
                       ? conflictStrategy === "skip"
@@ -220,74 +239,121 @@ export function MagpieImportModal({ // 渲染 Magpie 只读预览与确认导入
                         : "可导入";
 
                   return (
-                    <View // 单条预览条目卡片
-                      key={`${item.serverId}-${item.name}`} // 稳定键
-                      testID={`pcc-mcp-magpie-item-${item.serverId}`} // 条目测试标识
+                    <View
+                      key={`${item.serverId}-${item.name}`}
+                      testID={`pcc-mcp-magpie-item-${item.serverId}`}
                       style={[
                         modalStyles.itemRow,
-                        { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                        {
+                          borderColor: derived.borderSubtle,
+                          backgroundColor: theme.colors.surface1,
+                        },
                       ]}
                     >
                       <View style={modalStyles.itemHeader}>
-                        <Text style={[modalStyles.itemTitle, { color: theme.colors.foreground }]}>
-                          {item.name} ({item.serverId}){item.transport ? ` · ${item.transport}` : ""}
-                        </Text>
-                        <View style={[modalStyles.badge, { borderColor: tone, backgroundColor: theme.colors.surface2 }]}>
-                          <Text style={[modalStyles.badgeText, { color: tone }]}>{statusLabel}</Text>
+                        <View style={modalStyles.itemTitleGroup}>
+                          <Text
+                            numberOfLines={1}
+                            style={[modalStyles.itemTitle, { color: theme.colors.foreground }]}
+                          >
+                            {item.name} ({item.serverId})
+                          </Text>
+                          {item.transport && (
+                            <View
+                              style={[
+                                modalStyles.transportPill,
+                                { backgroundColor: theme.colors.surface2 },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  modalStyles.transportText,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                {item.transport}
+                              </Text>
+                            </View>
+                          )}
                         </View>
+                        <StatusPill theme={theme} label={statusLabel} tone={toneKey} />
                       </View>
-                      {item.warning && ( // 有警告时展示详细说明
-                        <Text style={[modalStyles.hintText, { color: tone }]}>{item.warning}</Text>
+                      {item.warning && (
+                        <Text style={[modalStyles.captionText, { color: toneColor }]}>
+                          {item.warning}
+                        </Text>
                       )}
                     </View>
                   );
                 })}
               </View>
-            </View>
-          )}
+            )}
 
-          {errorMessage && ( // 展示预览或导入错误
-            <View
-              testID="pcc-mcp-magpie-error" // 错误容器测试标识
-              style={[modalStyles.errorBox, { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 }]}
-            >
-              <Text style={[modalStyles.hintText, { color: theme.colors.statusDanger }]}>{errorMessage}</Text>
-            </View>
-          )}
+            {errorMessage && (
+              <View
+                testID="pcc-mcp-magpie-error"
+                style={[
+                  modalStyles.errorBox,
+                  {
+                    backgroundColor: derived.tintDanger,
+                    borderColor: derived.borderSubtle,
+                  },
+                ]}
+              >
+                <Text style={[modalStyles.hintText, { color: theme.colors.statusDanger }]}>
+                  {errorMessage}
+                </Text>
+              </View>
+            )}
+          </ScrollView>
 
-          <View style={modalStyles.footerRow}>
-            <Pressable // 取消按钮（保证零写盘）
-              testID="pcc-mcp-magpie-cancel-btn" // 供测试点击取消
-              accessibilityRole="button" // 按钮角色
-              onPress={onClose} // 关闭弹窗不做任何写操作
-              style={[modalStyles.button, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
+          {/* 固定底部操作栏 */}
+          <View style={[modalStyles.footerRow, { borderTopColor: derived.borderSubtle }]}>
+            <Pressable
+              testID="pcc-mcp-magpie-cancel-btn"
+              accessibilityRole="button"
+              disabled={loading}
+              onPress={onClose}
+              style={({ pressed }) => [
+                modalStyles.cancelBtn,
+                {
+                  borderColor: derived.borderSubtle,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: loading ? 0.5 : pressed ? 0.8 : 1,
+                },
+              ]}
             >
-              <Text style={[modalStyles.buttonText, { color: theme.colors.foreground }]}>取消（0 写入）</Text>
+              <Text style={[modalStyles.buttonText, { color: theme.colors.foreground }]}>
+                取消（0 写入）
+              </Text>
             </Pressable>
 
-            <Pressable // 确认导入按钮
-              testID="pcc-mcp-magpie-confirm-btn" // 供测试点击确认
-              accessibilityRole="button" // 按钮角色
-              disabled={!canConfirm} // 不可确认时禁用
-              onPress={onConfirm} // 执行 import_magpie_apply
-              style={[
-                modalStyles.button,
+            <Pressable
+              testID="pcc-mcp-magpie-confirm-btn"
+              accessibilityRole="button"
+              disabled={!canConfirm}
+              onPress={onConfirm}
+              style={({ pressed }) => [
+                modalStyles.primaryBtn,
                 {
-                  borderColor: canConfirm ? theme.colors.accent : theme.colors.border,
                   backgroundColor: canConfirm ? theme.colors.accent : theme.colors.surface2,
-                  opacity: canConfirm ? 1 : 0.5,
+                  opacity: canConfirm ? (pressed ? 0.84 : 1) : 0.5,
                 },
               ]}
             >
               <Icon
-                name="CheckCircle2" // PascalCase 图标
-                size={14} // 图标尺寸
-                color={canConfirm ? theme.colors.accentForeground : theme.colors.foregroundMuted} // 前景色
+                name="CheckCircle2"
+                size={14}
+                color={canConfirm ? theme.colors.accentForeground : theme.colors.foregroundMuted}
               />
               <Text
                 style={[
                   modalStyles.buttonText,
-                  { color: canConfirm ? theme.colors.accentForeground : theme.colors.foregroundMuted },
+                  {
+                    color: canConfirm
+                      ? theme.colors.accentForeground
+                      : theme.colors.foregroundMuted,
+                  },
                 ]}
               >
                 {loading ? "导入中..." : "确认导入"}
@@ -299,3 +365,131 @@ export function MagpieImportModal({ // 渲染 Magpie 只读预览与确认导入
     </Modal>
   );
 }
+
+const modalStyles = StyleSheet.create({
+  modalContent: {
+    flex: 1,
+    minHeight: 0,
+  },
+  flexBody: {
+    flex: 1,
+    minHeight: 0,
+    flexDirection: "column",
+  },
+  headerSection: {
+    gap: PCC_SPACING.sm,
+    paddingBottom: PCC_SPACING.md,
+    borderBottomWidth: 1,
+  },
+  summaryRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  strategyRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+  },
+  strategyChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  strategyText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  scrollArea: {
+    flex: 1,
+    minHeight: 0,
+  },
+  scrollContent: {
+    paddingVertical: PCC_SPACING.md,
+    gap: PCC_SPACING.sm,
+  },
+  loadingWrap: {
+    gap: PCC_SPACING.sm,
+  },
+  itemList: {
+    gap: 6,
+  },
+  itemRow: {
+    padding: 10,
+    borderRadius: PCC_RADIUS.item,
+    borderWidth: 1,
+    gap: 4,
+  },
+  itemHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+  },
+  itemTitleGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+  },
+  itemTitle: {
+    fontSize: PCC_FONT_SIZE.cardTitle,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+    flexShrink: 1,
+  },
+  transportPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  transportText: {
+    fontSize: PCC_FONT_SIZE.micro,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+    fontFamily: "monospace",
+  },
+  hintText: {
+    fontSize: PCC_FONT_SIZE.body,
+    lineHeight: 17,
+  },
+  captionText: {
+    fontSize: PCC_FONT_SIZE.caption,
+    lineHeight: 16,
+  },
+  errorBox: {
+    padding: 10,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  footerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: PCC_SPACING.sm,
+    paddingTop: PCC_SPACING.md,
+    borderTopWidth: 1,
+  },
+  cancelBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    height: 32,
+    paddingHorizontal: 12,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  primaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: PCC_RADIUS.control,
+  },
+  buttonText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+});

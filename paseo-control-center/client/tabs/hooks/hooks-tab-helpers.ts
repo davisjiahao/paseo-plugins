@@ -438,3 +438,155 @@ export function buildHookUpdateSubmitPayload(state: HookPreviewModalState): { //
     expectedPreviewDigest: state.preview.previewDigest, // 透传预期预览载荷摘要
   };
 }
+
+export const CLI_HOOK_TARGET_LABELS: Readonly<Record<CliHookTargetId, string>> = { // 受管 CLI 中文/品牌归组展示名
+  claude: "Claude Code",
+  codex: "Codex CLI",
+  opencode: "OpenCode",
+  pi: "Pi Agent",
+  agy: "Antigravity",
+};
+
+export const CLI_HOOK_TARGET_ORDER: readonly CliHookTargetId[] = [ // CLI 归组固定展示顺序
+  "claude",
+  "codex",
+  "opencode",
+  "pi",
+  "agy",
+];
+
+export interface CliHookTargetGroup { // 按 CLI 归组后的折叠分区视图模型
+  readonly targetId: CliHookTargetId;
+  readonly displayName: string;
+  readonly groups: readonly CliHookGroupItem[];
+  readonly totalCount: number;
+  readonly editableCount: number;
+  readonly lockedCount: number;
+  readonly entryCount: number;
+}
+
+/**
+ * 将平铺的 CLI Hook 分组按所属目标 CLI 归组（固定顺序，各 CLI 内用户可编辑组优先于只读硬锁组）。
+ */
+export function groupCliHookGroupsByTarget(
+  groups: readonly CliHookGroupItem[],
+): CliHookTargetGroup[] {
+  const bucketMap = new Map<CliHookTargetId, CliHookGroupItem[]>();
+  for (const group of groups) {
+    const list = bucketMap.get(group.targetId);
+    if (list) {
+      list.push(group);
+    } else {
+      bucketMap.set(group.targetId, [group]);
+    }
+  }
+
+  const orderedTargets: CliHookTargetId[] = [];
+  for (const targetId of CLI_HOOK_TARGET_ORDER) {
+    if (bucketMap.has(targetId)) {
+      orderedTargets.push(targetId);
+    }
+  }
+  for (const targetId of bucketMap.keys()) {
+    if (!orderedTargets.includes(targetId)) {
+      orderedTargets.push(targetId);
+    }
+  }
+
+  return orderedTargets.map((targetId) => {
+    const rawItems = bucketMap.get(targetId) ?? [];
+    // 同 CLI 内将可编辑用户组排在只读硬锁组之前，同时保持各自原有相对顺序
+    const editableItems = rawItems.filter((item) => !item.locked);
+    const lockedItems = rawItems.filter((item) => item.locked);
+    const sortedGroups = [...editableItems, ...lockedItems];
+    const entryCount = sortedGroups.reduce((sum, item) => sum + item.entries.length, 0);
+
+    return {
+      targetId,
+      displayName: CLI_HOOK_TARGET_LABELS[targetId] ?? targetId,
+      groups: sortedGroups,
+      totalCount: sortedGroups.length,
+      editableCount: editableItems.length,
+      lockedCount: lockedItems.length,
+      entryCount,
+    };
+  });
+}
+
+export type HookLogLevelFilter = "all" | "error" | "blocked" | "allowed"; // Paseo 执行日志筛选级别枚举
+
+export const HOOK_LOG_LEVEL_OPTIONS: ReadonlyArray<{
+  readonly id: HookLogLevelFilter;
+  readonly label: string;
+}> = [
+  { id: "all", label: "全部" },
+  { id: "error", label: "错误" },
+  { id: "blocked", label: "阻断" },
+  { id: "allowed", label: "放行" },
+];
+
+const BLOCKED_LOG_PATTERN = /block|blocked|deny|denied|reject|rejected|intercept|forbid|阻断|拦截|拒绝/i;
+
+/**
+ * 将单条 Paseo 脱敏日志归类为错误、阻断或放行级别，便于胶囊筛选与计数统计。
+ */
+export function classifyHookLogLevel(
+  log: PaseoLogItem,
+): Exclude<HookLogLevelFilter, "all"> {
+  if (log.status === "error") {
+    return "error";
+  }
+  const probe = `${log.detail ?? ""} ${log.ruleId} ${log.event}`;
+  if (BLOCKED_LOG_PATTERN.test(probe)) {
+    return "blocked";
+  }
+  return "allowed";
+}
+
+/**
+ * 按日志级别筛选 Paseo 生命周期脱敏日志（纯函数，不修改原数组）。
+ */
+export function filterHookLogs(
+  logs: readonly PaseoLogItem[],
+  level: HookLogLevelFilter,
+): PaseoLogItem[] {
+  if (level === "all") return [...logs];
+  return logs.filter((log) => classifyHookLogLevel(log) === level);
+}
+
+/**
+ * 统计各日志筛选级别的实时条数。
+ */
+export function computeHookLogLevelCounts(
+  logs: readonly PaseoLogItem[],
+): Record<HookLogLevelFilter, number> {
+  let error = 0;
+  let blocked = 0;
+  let allowed = 0;
+  for (const log of logs) {
+    const kind = classifyHookLogLevel(log);
+    if (kind === "error") error += 1;
+    else if (kind === "blocked") blocked += 1;
+    else allowed += 1;
+  }
+  return {
+    all: logs.length,
+    error,
+    blocked,
+    allowed,
+  };
+}
+
+/**
+ * 组装供一键复制使用的脱敏日志文本。
+ */
+export function formatHookLogCopyText(log: PaseoLogItem): string {
+  const levelLabel =
+    classifyHookLogLevel(log) === "error"
+      ? "错误"
+      : classifyHookLogLevel(log) === "blocked"
+        ? "阻断"
+        : "放行";
+  const header = `[${log.ts}] [${levelLabel}] ${log.ruleId} · ${log.event} · ${log.durationMs}ms`;
+  return log.detail ? `${header}\n${log.detail}` : header;
+}

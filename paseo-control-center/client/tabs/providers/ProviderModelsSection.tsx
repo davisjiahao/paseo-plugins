@@ -1,8 +1,10 @@
 import { useMemo, useState } from "react"; // 引入 React 状态与记忆化钩子
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native"; // 引入纯 React Native 原生组件
-import { Icon } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Lucide 图标组件
+import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入纯 RN 布局与交互组件
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Lucide 图标、ScrollView 与 TextInput
 import type { ProviderModelMetadata } from "../../../shared/rpc"; // 引入 PQS-02 逐模型元数据契约
 import type { ClientTabProps } from "../../../shared/types"; // 引入 Paseo 主题类型
+import { derivePccTheme } from "../../shell/theme-derive"; // 引入 T01 亮/暗派生色引擎
+import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING } from "../../shell/tokens"; // 引入全站统一设计 Token
 import {
   formatModelCapabilities,
   formatTokenLimit,
@@ -12,9 +14,9 @@ import {
   type ManualModelMetadataInput,
 } from "./providerPresetHelpers"; // 引入纯前端模型元数据辅助函数
 
-// 改动原因：新增 Providers 表单的模型发现、手动勾选、元数据展示与手填限制纯 RN 子组件；业务背景：支撑 PQS-02 同页手动拉取模型、未知字段展示「未提供」、保留已有选择与手填限制且避免常态展开过多字段；影响范围：client/tabs/providers/
+// 改动原因：T02 升级 ProviderModelsSection 全量接入 tokens.ts + theme-derive.ts 与宿主 TextInput，完整保留详情页逐字段展示与全部 pcc-discover-* / pcc-discovered-* / pcc-selected-model-meta-* / pcc-manual-* testID 契约；影响范围：client/tabs/providers/
 
-export interface ProviderModelsSectionProps { // 模型发现与手填元数据分区属性定义
+export interface ProviderModelsSectionProps {
   theme: ClientTabProps["theme"];
   isWideForm: boolean;
   modelsText: string;
@@ -67,7 +69,8 @@ export function ProviderModelsSection({
   onApplyManualDraft,
   onEditModelMetadata,
 }: ProviderModelsSectionProps) {
-  const [discoveredFilter, setDiscoveredFilter] = useState(""); // 发现列表本地关键词过滤
+  const derived = useMemo(() => derivePccTheme(theme), [theme]);
+  const [discoveredFilter, setDiscoveredFilter] = useState("");
 
   const selectedIds = useMemo(() => parseSelectedModelIds(modelsText), [modelsText]);
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -103,7 +106,7 @@ export function ProviderModelsSection({
       <View style={styles.rowBetween}>
         <View style={styles.titleRow}>
           <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>模型 ID 与元数据</Text>
-          <View style={[styles.badge, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}>
+          <View style={[styles.badge, { backgroundColor: theme.colors.surface2 }]}>
             <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
               已选 {selectedIds.length}
             </Text>
@@ -116,12 +119,11 @@ export function ProviderModelsSection({
             accessibilityRole="button"
             disabled={discovering}
             onPress={onTriggerDiscovery}
-            style={[
-              styles.btn,
+            style={({ pressed }) => [
+              styles.softBtn,
               {
-                borderColor: theme.colors.accent,
-                backgroundColor: theme.colors.surface2,
-                opacity: discovering ? 0.7 : 1,
+                backgroundColor: derived.tintAccent,
+                opacity: discovering ? 0.65 : pressed ? 0.8 : 1,
               },
             ]}
           >
@@ -136,11 +138,14 @@ export function ProviderModelsSection({
             accessibilityRole="button"
             accessibilityState={{ expanded: manualOpen }}
             onPress={() => onToggleManualOpen()}
-            style={[
-              styles.btn,
+            style={({ pressed }) => [
+              styles.softBtn,
               {
-                borderColor: manualOpen ? theme.colors.accent : theme.colors.border,
-                backgroundColor: manualOpen ? theme.colors.surface2 : theme.colors.surface0,
+                backgroundColor: manualOpen
+                  ? derived.tintAccent
+                  : pressed
+                    ? derived.surfaceHover
+                    : theme.colors.surface2,
               },
             ]}
           >
@@ -151,7 +156,7 @@ export function ProviderModelsSection({
         </View>
       </View>
 
-      {/* 2. 单行逗号分隔模型 ID 输入（保持已有快捷输入与兼容测试路径） */}
+      {/* 2. 单行逗号分隔模型 ID 输入 */}
       <TextInput
         testID="pcc-account-models-input"
         value={modelsText}
@@ -161,16 +166,20 @@ export function ProviderModelsSection({
         autoCapitalize="none"
         style={[
           styles.input,
-          { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface0 },
+          {
+            borderColor: derived.borderSubtle,
+            color: theme.colors.foreground,
+            backgroundColor: theme.colors.surface1,
+          },
         ]}
       />
 
-      {/* 3. 模型拉取错误提示与降级入口（失败后不清空表单，提供重试或手填） */}
-      {discoveryError && (
+      {/* 3. 模型拉取错误提示与降级入口 */}
+      {discoveryError ? (
         <View
           testID="pcc-discover-error"
           accessibilityRole="alert"
-          style={[styles.noticeBox, { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 }]}
+          style={[styles.noticeBox, { backgroundColor: derived.tintDanger }]}
         >
           <View style={styles.rowBetween}>
             <Text style={[styles.errorText, { color: theme.colors.statusDanger, flexShrink: 1 }]}>
@@ -182,7 +191,7 @@ export function ProviderModelsSection({
                 accessibilityRole="button"
                 disabled={discovering}
                 onPress={onTriggerDiscovery}
-                style={[styles.chip, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}
+                style={[styles.chip, { backgroundColor: derived.tintAccent }]}
               >
                 <Text style={[styles.chipText, { color: theme.colors.accent }]}>重试</Text>
               </Pressable>
@@ -190,36 +199,39 @@ export function ProviderModelsSection({
                 testID="pcc-discover-manual-btn"
                 accessibilityRole="button"
                 onPress={() => onToggleManualOpen(true)}
-                style={[styles.chip, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
+                style={[styles.chip, { backgroundColor: theme.colors.surface1, borderColor: derived.borderSubtle, borderWidth: 1 }]}
               >
                 <Text style={[styles.chipText, { color: theme.colors.foreground }]}>手填模型</Text>
               </Pressable>
             </View>
           </View>
         </View>
-      )}
+      ) : null}
 
-      {/* 4. 发现列表展示区（手动拉取成功后出现，不自动提交，按模型 ID 勾选） */}
-      {discoveredModels !== null && (
+      {/* 4. 发现列表展示区（完整保留语义明确的各字段展示） */}
+      {discoveredModels !== null ? (
         <View
           testID="pcc-discovered-models-list"
-          style={[styles.panelBox, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
+          style={[
+            styles.panelBox,
+            { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+          ]}
         >
           <View style={styles.rowBetween}>
             <Text style={[styles.subLabel, { color: theme.colors.foreground }]}>
               上游返回模型（{discoveredModels.length}）· 勾选纳入账号
             </Text>
-            {discoveryTruncated && (
+            {discoveryTruncated ? (
               <Text
                 testID="pcc-discover-truncated-notice"
                 style={[styles.hintTag, { color: theme.colors.statusWarning }]}
               >
                 已按上限截断
               </Text>
-            )}
+            ) : null}
           </View>
 
-          {discoveredModels.length > 5 && (
+          {discoveredModels.length > 5 ? (
             <TextInput
               testID="pcc-discovered-filter-input"
               value={discoveredFilter}
@@ -229,10 +241,14 @@ export function ProviderModelsSection({
               autoCapitalize="none"
               style={[
                 styles.compactInput,
-                { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 },
+                {
+                  borderColor: derived.borderSubtle,
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface0,
+                },
               ]}
             />
-          )}
+          ) : null}
 
           {discoveredModels.length === 0 ? (
             <Text style={[styles.mutedText, { color: theme.colors.foregroundMuted }]}>
@@ -249,8 +265,8 @@ export function ProviderModelsSection({
                     style={[
                       styles.modelRow,
                       {
-                        borderBottomColor: theme.colors.border,
-                        backgroundColor: isSelected ? theme.colors.surface2 : "transparent",
+                        borderBottomColor: derived.borderSubtle,
+                        backgroundColor: isSelected ? derived.surfaceSelected : "transparent",
                       },
                     ]}
                   >
@@ -266,12 +282,12 @@ export function ProviderModelsSection({
                           style={[
                             styles.checkboxBox,
                             {
-                              borderColor: isSelected ? theme.colors.accent : theme.colors.border,
-                              backgroundColor: isSelected ? theme.colors.accent : theme.colors.surface1,
+                              borderColor: isSelected ? theme.colors.accent : derived.borderStrong,
+                              backgroundColor: isSelected ? theme.colors.accent : theme.colors.surface0,
                             },
                           ]}
                         >
-                          {isSelected && <Icon name="Check" size={11} color={theme.colors.surface0} />}
+                          {isSelected ? <Icon name="Check" size={11} color={theme.colors.accentForeground} /> : null}
                         </View>
                         <View style={styles.modelMainCol}>
                           <View style={styles.titleRow}>
@@ -295,7 +311,7 @@ export function ProviderModelsSection({
                         testID={`pcc-discovered-edit-${item.id}`}
                         accessibilityRole="button"
                         onPress={() => onEditModelMetadata(item.id)}
-                        style={[styles.chip, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
+                        style={[styles.chip, { backgroundColor: theme.colors.surface2 }]}
                       >
                         <Text style={[styles.chipText, { color: theme.colors.foregroundMuted }]}>补充限制</Text>
                       </Pressable>
@@ -306,13 +322,16 @@ export function ProviderModelsSection({
             </ScrollView>
           )}
         </View>
-      )}
+      ) : null}
 
-      {/* 5. 已保存或已补充元数据的已选模型明细卡片（编辑重开立即可读） */}
-      {hasSavedOrManualMetadata && (
+      {/* 5. 已保存或已补充元数据的已选模型明细卡片 */}
+      {hasSavedOrManualMetadata ? (
         <View
           testID="pcc-selected-models-list"
-          style={[styles.panelBox, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
+          style={[
+            styles.panelBox,
+            { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+          ]}
         >
           <Text style={[styles.subLabel, { color: theme.colors.foreground }]}>
             已配置逐模型元数据（{selectedWithMetadata.filter((m) => hasAnyMetadataFields(m.meta)).length}）
@@ -323,7 +342,10 @@ export function ProviderModelsSection({
               <View
                 key={id}
                 testID={`pcc-selected-model-meta-${id}`}
-                style={[styles.selectedMetaRow, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
+                style={[
+                  styles.selectedMetaRow,
+                  { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface0 },
+                ]}
               >
                 <View style={styles.rowBetween}>
                   <View style={styles.titleRow}>
@@ -336,7 +358,7 @@ export function ProviderModelsSection({
                     testID={`pcc-model-edit-meta-${id}`}
                     accessibilityRole="button"
                     onPress={() => onEditModelMetadata(id)}
-                    style={[styles.chip, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }]}
+                    style={[styles.chip, { backgroundColor: theme.colors.surface2 }]}
                   >
                     <Text style={[styles.chipText, { color: theme.colors.foreground }]}>编辑参数</Text>
                   </Pressable>
@@ -352,13 +374,16 @@ export function ProviderModelsSection({
               </View>
             ))}
         </View>
-      )}
+      ) : null}
 
-      {/* 6. 按需展开的手填模型 ID 与限制/能力面板（常态折叠保持单表简洁） */}
-      {manualOpen && (
+      {/* 6. 按需展开的手填模型 ID 与限制/能力面板 */}
+      {manualOpen ? (
         <View
           testID="pcc-manual-model-panel"
-          style={[styles.panelBox, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface0 }]}
+          style={[
+            styles.panelBox,
+            { borderColor: theme.colors.accent, backgroundColor: derived.surfaceCard },
+          ]}
         >
           <Text style={[styles.subLabel, { color: theme.colors.foreground }]}>手填模型 ID 与逐模型限制</Text>
 
@@ -374,7 +399,11 @@ export function ProviderModelsSection({
                 autoCapitalize="none"
                 style={[
                   styles.compactInput,
-                  { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 },
+                  {
+                    borderColor: derived.borderSubtle,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                  },
                 ]}
               />
             </View>
@@ -389,7 +418,11 @@ export function ProviderModelsSection({
                 placeholderTextColor={theme.colors.foregroundMuted}
                 style={[
                   styles.compactInput,
-                  { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 },
+                  {
+                    borderColor: derived.borderSubtle,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                  },
                 ]}
               />
             </View>
@@ -407,7 +440,11 @@ export function ProviderModelsSection({
                 keyboardType="number-pad"
                 style={[
                   styles.compactInput,
-                  { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 },
+                  {
+                    borderColor: derived.borderSubtle,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                  },
                 ]}
               />
             </View>
@@ -423,7 +460,11 @@ export function ProviderModelsSection({
                 keyboardType="number-pad"
                 style={[
                   styles.compactInput,
-                  { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 },
+                  {
+                    borderColor: derived.borderSubtle,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                  },
                 ]}
               />
             </View>
@@ -439,7 +480,11 @@ export function ProviderModelsSection({
                 keyboardType="number-pad"
                 style={[
                   styles.compactInput,
-                  { borderColor: theme.colors.border, color: theme.colors.foreground, backgroundColor: theme.colors.surface1 },
+                  {
+                    borderColor: derived.borderSubtle,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                  },
                 ]}
               />
             </View>
@@ -455,8 +500,7 @@ export function ProviderModelsSection({
               style={[
                 styles.chip,
                 {
-                  borderColor: manualDraft.imageInput !== undefined ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: manualDraft.imageInput !== undefined ? theme.colors.surface2 : theme.colors.surface1,
+                  backgroundColor: manualDraft.imageInput !== undefined ? derived.tintAccent : theme.colors.surface2,
                 },
               ]}
             >
@@ -479,8 +523,7 @@ export function ProviderModelsSection({
               style={[
                 styles.chip,
                 {
-                  borderColor: manualDraft.reasoning !== undefined ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: manualDraft.reasoning !== undefined ? theme.colors.surface2 : theme.colors.surface1,
+                  backgroundColor: manualDraft.reasoning !== undefined ? derived.tintAccent : theme.colors.surface2,
                 },
               ]}
             >
@@ -503,8 +546,7 @@ export function ProviderModelsSection({
               style={[
                 styles.chip,
                 {
-                  borderColor: manualDraft.toolCalling !== undefined ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: manualDraft.toolCalling !== undefined ? theme.colors.surface2 : theme.colors.surface1,
+                  backgroundColor: manualDraft.toolCalling !== undefined ? derived.tintAccent : theme.colors.surface2,
                 },
               ]}
             >
@@ -519,11 +561,11 @@ export function ProviderModelsSection({
             </Pressable>
           </View>
 
-          {manualError && (
+          {manualError ? (
             <View testID="pcc-manual-model-error" accessibilityRole="alert">
               <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>{manualError}</Text>
             </View>
-          )}
+          ) : null}
 
           <View style={styles.rowBetween}>
             <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>
@@ -533,41 +575,106 @@ export function ProviderModelsSection({
               testID="pcc-manual-model-apply-btn"
               accessibilityRole="button"
               onPress={onApplyManualDraft}
-              style={[styles.btn, { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 }]}
+              style={[styles.softBtn, { backgroundColor: derived.tintAccent }]}
             >
               <Text style={[styles.btnText, { color: theme.colors.accent }]}>应用模型参数</Text>
             </Pressable>
           </View>
         </View>
-      )}
+      ) : null}
     </View>
   );
 }
 
-const styles = StyleSheet.create({ // 纯 RN 局部样式表（严禁 DOM 依赖）
+const styles = StyleSheet.create({
   section: { gap: 6 },
-  rowBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 },
-  titleRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flexShrink: 1 },
-  actionRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
-  fieldLabel: { fontSize: 12, fontWeight: "600" },
-  subLabel: { fontSize: 12, fontWeight: "600" },
-  itemTitle: { fontSize: 12, fontWeight: "600" },
-  hintTag: { fontSize: 11 },
-  mutedText: { fontSize: 11, lineHeight: 16 },
-  errorText: { fontSize: 12, fontWeight: "500" },
-  input: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7, fontSize: 13 },
-  compactInput: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 5, fontSize: 12 },
-  btn: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, borderWidth: 1 },
-  btnText: { fontSize: 12, fontWeight: "600" },
-  chip: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7, borderWidth: 1 },
-  chipText: { fontSize: 11, fontWeight: "600" },
-  badge: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, borderWidth: 1 },
-  badgeText: { fontSize: 10, fontWeight: "600" },
-  noticeBox: { borderRadius: 8, borderWidth: 1, padding: 8 },
-  panelBox: { borderRadius: 8, borderWidth: 1, padding: 9, gap: 8 },
+  rowBetween: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  titleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    flexShrink: 1,
+  },
+  actionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  fieldLabel: { fontSize: PCC_FONT_SIZE.body, fontWeight: PCC_FONT_WEIGHT.semibold },
+  subLabel: { fontSize: PCC_FONT_SIZE.body, fontWeight: PCC_FONT_WEIGHT.semibold },
+  itemTitle: { fontSize: PCC_FONT_SIZE.body, fontWeight: PCC_FONT_WEIGHT.semibold },
+  hintTag: { fontSize: PCC_FONT_SIZE.caption },
+  mutedText: { fontSize: PCC_FONT_SIZE.caption, lineHeight: 16 },
+  errorText: { fontSize: PCC_FONT_SIZE.body, fontWeight: PCC_FONT_WEIGHT.medium },
+  input: {
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.control,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: PCC_FONT_SIZE.cardTitle,
+  },
+  compactInput: {
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.control,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    fontSize: PCC_FONT_SIZE.body,
+  },
+  softBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: PCC_RADIUS.control,
+  },
+  btnText: { fontSize: PCC_FONT_SIZE.body, fontWeight: PCC_FONT_WEIGHT.semibold },
+  chip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  chipText: { fontSize: PCC_FONT_SIZE.caption, fontWeight: PCC_FONT_WEIGHT.semibold },
+  badge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: PCC_RADIUS.badge,
+  },
+  badgeText: { fontSize: PCC_FONT_SIZE.micro, fontWeight: PCC_FONT_WEIGHT.semibold },
+  noticeBox: {
+    borderRadius: PCC_RADIUS.control,
+    padding: PCC_SPACING.sm,
+  },
+  panelBox: {
+    borderRadius: PCC_RADIUS.item,
+    borderWidth: 1,
+    padding: 10,
+    gap: PCC_SPACING.sm,
+  },
   discoveredScroll: { maxHeight: 220 },
-  modelRow: { paddingHorizontal: 8, paddingVertical: 7, borderBottomWidth: 1 },
-  checkboxPressable: { flexDirection: "row", alignItems: "flex-start", gap: 8, flex: 1, minWidth: 180 },
+  modelRow: {
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+    borderBottomWidth: 1,
+  },
+  checkboxPressable: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    flex: 1,
+    minWidth: 180,
+  },
   checkboxBox: {
     width: 16,
     height: 16,
@@ -578,11 +685,16 @@ const styles = StyleSheet.create({ // 纯 RN 局部样式表（严禁 DOM 依赖
     marginTop: 2,
   },
   modelMainCol: { flex: 1, gap: 2 },
-  selectedMetaRow: { borderRadius: 7, borderWidth: 1, padding: 8, gap: 3 },
-  twoColRow: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
-  threeColRow: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
-  stackCol: { flexDirection: "column", gap: 8 },
-  colFlex: { flex: 1, minWidth: 180, gap: 4 },
-  colThird: { flex: 1, minWidth: 140, gap: 4 },
-  colFull: { width: "100%", gap: 4 },
+  selectedMetaRow: {
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+    padding: PCC_SPACING.sm,
+    gap: 3,
+  },
+  twoColRow: { flexDirection: "row", alignItems: "flex-start", gap: PCC_SPACING.sm },
+  threeColRow: { flexDirection: "row", alignItems: "flex-start", gap: PCC_SPACING.sm },
+  stackCol: { flexDirection: "column", gap: PCC_SPACING.sm },
+  colFlex: { flex: 1, minWidth: 180, gap: PCC_SPACING.xs },
+  colThird: { flex: 1, minWidth: 140, gap: PCC_SPACING.xs },
+  colFull: { width: "100%", gap: PCC_SPACING.xs },
 });

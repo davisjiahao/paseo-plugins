@@ -4,10 +4,130 @@ import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING } from "./token
 // 改动原因：基于 tokens.ts 重构 Control Center 壳层公共样式表；业务背景：消除多份样式圆角/字号混用，对齐方案 A 5-Tab 壳层与弹窗规范（03 §6.1-§6.2）；影响范围：client/shell/、client/tabs/takeover/
 
 export const shellStyles = StyleSheet.create({ // 共享壳层样式集合
-  root: { // 页面根容器
+  root: { // 页面根容器（纵向 Flex 承载吸顶顶栏 + 独立滚动主体）
     flex: 1,
   },
-  scrollContent: { // 滚动容器内边距与区块间距
+  stickyShell: { // 顶部吸顶壳层：单条底部分隔线，彻底去除外层套娃卡片框
+    borderBottomWidth: 1,
+    flexShrink: 0,
+  },
+  topbar: { // 桌面宽屏顶栏行
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 8,
+    gap: 10,
+  },
+  topbarCompact: { // 紧凑窄屏顶栏行
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    paddingBottom: 6,
+    gap: 8,
+  },
+  topbarCompactCtaWrap: { // 窄屏导入按钮独立行容器
+    paddingHorizontal: 14,
+    paddingBottom: 8,
+  },
+  brandIconWrap: { // 顶栏品牌图标柔和色块底托
+    width: 26,
+    height: 26,
+    borderRadius: 7,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  shellTitleText: { // 吸顶顶栏精简标题
+    fontSize: 15.5,
+    fontWeight: PCC_FONT_WEIGHT.bold,
+    letterSpacing: -0.2,
+  },
+  secondaryCtaButton: { // 顶栏「导入配置」精致次主描边按钮，避免与页面实心主操作冲突
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: 30,
+    paddingHorizontal: 12,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  secondaryCtaButtonCompact: { // 窄屏全宽次主导入按钮
+    width: "100%",
+    height: 34,
+  },
+  copyInlineBtn: { // 网关胶囊内联一键复制触发器
+    width: 18,
+    height: 18,
+    borderRadius: 4,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 2,
+  },
+  tabNavBar: { // 桌面端一体化 5-Tab 下划线导航条
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 20,
+    gap: 4,
+  },
+  tabNavScrollContent: { // 紧凑端单行横向滚动 Tab 条（避免折成 2-3 行）
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    gap: 4,
+  },
+  tabNavItem: { // 下划线样式单个 Tab 项（激活态 2px 底部强调指示条）
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 36,
+    paddingHorizontal: 10,
+    borderBottomWidth: 2,
+    borderBottomColor: "transparent",
+  },
+  tabNavLabel: { // 下划线 Tab 标签文字
+    fontSize: PCC_FONT_SIZE.cardTitle,
+    fontWeight: PCC_FONT_WEIGHT.medium,
+  },
+  tabNavLabelActive: { // 下划线激活 Tab 字重
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  tabNavBadge: { // 工具接管 Tab 旁柔和无框小数字胶囊
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: PCC_RADIUS.badge,
+  },
+  tabNavBadgeText: { // Tab 小数字胶囊字号
+    fontSize: 10.5,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  contentScroll: { // 吸顶壳层下方的独立滚动区域
+    flex: 1,
+    minHeight: 0,
+  },
+  contentScrollInner: { // 桌面端滚动区内容留白
+    paddingHorizontal: 20,
+    paddingTop: 14,
+    paddingBottom: 24,
+    gap: 14,
+  },
+  contentScrollInnerCompact: { // 紧凑端滚动区内容留白
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 20,
+    gap: 12,
+  },
+  softBanner: { // 柔和半透明语义横幅（低噪声弱边线）
+    borderRadius: PCC_RADIUS.item,
+    borderWidth: 1,
+    padding: PCC_SPACING.md,
+    gap: PCC_SPACING.sm,
+  },
+  scrollContent: { // 滚动容器内边距与区块间距（保留供既有弹窗/页面兼容）
     padding: PCC_SPACING.lg,
     gap: PCC_SPACING.lg,
   },

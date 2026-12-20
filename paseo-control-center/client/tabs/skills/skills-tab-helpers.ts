@@ -1,9 +1,10 @@
 import { getSkillStateMeta, type StatusBadgeMeta } from "../../shell/tokens"; // 引入共享 Skill 状态全中文映射与语义色
 import {
+  type AgyReadonlyClientView,
   CLIENT_SKILL_CLI_TARGETS,
   type ClientSkillCliTargetId,
   type ClientSkillLinkState,
-} from "./rpc"; // 引入 5-CLI 固定顺序与客户端 6 态枚举
+} from "./rpc"; // 引入 5-CLI 固定顺序、客户端 6 态枚举与 AGY 只读视图类型
 
 // 改动原因：新增 SkillsTab 纯 TypeScript 辅助函数集；业务背景：支持关键词（名称/描述/目录）不区分大小写搜索、三态筛选胶囊（全部/已链接/异常或冲突）、摘要计数（如 3/5 已链接）、默认折叠 5-CLI 矩阵及 tokens.ts 语义色复用（T05a）；影响范围：client/tabs/skills/
 
@@ -159,4 +160,98 @@ export function getClientSkillStateMeta(state: ClientSkillLinkState): StatusBadg
     default:
       return getSkillStateMeta("unlinked"); // 未链接 (muted)
   }
+}
+
+export type SkillSortMode = "issues_first" | "linked_desc" | "name"; // Skills 列表排序模式枚举
+
+export const SKILL_SORT_OPTIONS: ReadonlyArray<{ readonly id: SkillSortMode; readonly label: string }> = [ // 排序切换项定义
+  { id: "issues_first", label: "异常优先" }, // 断链/漂移/冲突置顶便于优先处理
+  { id: "linked_desc", label: "链接数优先" }, // 按已链接 CLI 数量降序排列
+  { id: "name", label: "按名称" }, // 按技能名称字母序稳定排列
+];
+
+function compareSkillNameAsc(a: SkillRowItem, b: SkillRowItem): number { // 稳定名称兜底排序
+  const byName = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  return byName !== 0 ? byName : a.slug.localeCompare(b.slug);
+}
+
+/**
+ * 纯函数对技能列表进行排序（不修改原数组）：支持异常优先、已链接数降序、按名称升序。
+ */
+export function sortSkills(
+  skills: readonly SkillRowItem[],
+  sortBy: SkillSortMode,
+): SkillRowItem[] {
+  if (skills.length <= 1) return [...skills];
+  const decorated = skills.map((skill) => ({
+    skill,
+    summary: summarizeSkillLinks(skill),
+  }));
+
+  decorated.sort((a, b) => {
+    if (sortBy === "issues_first") {
+      if (b.summary.issueCount !== a.summary.issueCount) {
+        return b.summary.issueCount - a.summary.issueCount;
+      }
+      if (b.summary.conflictCount !== a.summary.conflictCount) {
+        return b.summary.conflictCount - a.summary.conflictCount;
+      }
+      if (b.summary.linkedCount !== a.summary.linkedCount) {
+        return b.summary.linkedCount - a.summary.linkedCount;
+      }
+      return compareSkillNameAsc(a.skill, b.skill);
+    }
+
+    if (sortBy === "linked_desc") {
+      if (b.summary.linkedCount !== a.summary.linkedCount) {
+        return b.summary.linkedCount - a.summary.linkedCount;
+      }
+      if (b.summary.issueCount !== a.summary.issueCount) {
+        return b.summary.issueCount - a.summary.issueCount;
+      }
+      return compareSkillNameAsc(a.skill, b.skill);
+    }
+
+    return compareSkillNameAsc(a.skill, b.skill);
+  });
+
+  return decorated.map((item) => item.skill);
+}
+
+/**
+ * 统计 AGY 扩展只读目录与 skills.json 是否存在冲突、断链、漂移或解析异常，决定 AGY 提示条是否自动展开高亮。
+ */
+export function summarizeAgyReadonlyIssues(agy: AgyReadonlyClientView | null): {
+  readonly hasIssue: boolean;
+  readonly conflictCount: number;
+  readonly extraEntryCount: number;
+  readonly hasJsonError: boolean;
+} {
+  if (!agy) {
+    return { hasIssue: false, conflictCount: 0, extraEntryCount: 0, hasJsonError: false };
+  }
+  const hasJsonError = Boolean((agy.skillsJson.exists && !agy.skillsJson.validJson) || agy.skillsJson.parseError);
+  let conflictCount = 0;
+  let extraEntryCount = 0;
+  for (const extra of agy.extraDirs) {
+    if (!extra.exists) continue;
+    extraEntryCount += extra.entries.length;
+    for (const entry of extra.entries) {
+      if (
+        entry.conflictsWithPrimary ||
+        entry.state === "conflict_dir" ||
+        entry.state === "conflict_file" ||
+        entry.state === "broken" ||
+        entry.state === "drifted"
+      ) {
+        conflictCount += 1;
+      }
+    }
+  }
+  return {
+    hasIssue: hasJsonError || conflictCount > 0,
+    conflictCount,
+    extraEntryCount,
+    hasJsonError,
+  };
 }
