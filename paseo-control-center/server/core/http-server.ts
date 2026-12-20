@@ -7,7 +7,85 @@ import type { DisposableRegistry } from "./lifecycle"; // 引入资源生命周�
 import type { Redactor } from "./redactor"; // 引入脱敏器确保错误响应零泄漏
 import type { SecretsVault } from "./secrets-vault"; // 引入凭据库校验本地 Bearer Token
 
-// 改动原因：实现仅绑定 127.0.0.1:<port> 的单端口本地数据面 HTTP Server 与前缀路由器；业务背景：保障 <2s 端口冲突 fail-fast、每请求 Bearer 鉴权、零管理路由与 PluginCleanup 彻底释放（03 §4.2.1/TC-008/TC-009）；影响范围：index.server.ts、M1 Gateway、M2 MCP Hub
+// 改动原因：实现仅绑定 127.0.0.1:<port> 的单端口本地数据面 HTTP Server 与前缀路由器，并提供有界请求体读取器（413 防护）；业务背景：保障 <2s 端口冲突 fail-fast、每请求 Bearer 鉴权、请求体大小门禁、零管理路由与 PluginCleanup 彻底释放（03 §4.2.1/TC-008/TC-009）；影响范围：index.server.ts、M1 Gateway、M2 MCP Hub
+
+export class PayloadTooLargeError extends Error { // 请求体超过最大字节门禁时抛出的类型化 413 异常
+  readonly statusCode = 413 as const;
+  readonly code = "PAYLOAD_TOO_LARGE" as const;
+  readonly maxBytes: number;
+  readonly receivedBytes: number;
+
+  constructor(maxBytes: number, receivedBytes: number) {
+    super(`请求体大小超过限制（上限 ${maxBytes} 字节，已接收 ${receivedBytes} 字节）`);
+    this.name = "PayloadTooLargeError";
+    this.maxBytes = maxBytes;
+    this.receivedBytes = receivedBytes;
+  }
+}
+
+/**
+ * 有界读取 HTTP 请求体 Buffer：先校验合法 Content-Length，再在流式读入时按真实字节数累加，超限立即停止缓冲并抛出 PayloadTooLargeError。
+ */
+export async function readLimitedRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const rawContentLength = req.headers["content-length"];
+  const lengthStr = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
+  if (typeof lengthStr === "string" && /^\d+$/.test(lengthStr.trim())) {
+    const declared = Number(lengthStr.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.on("error", () => undefined); // 与流式路径对称：防止排空期间底层 socket 异常冒泡为未捕获异常
+      req.resume(); // 丢弃未消费字节但不入内存，确保客户端能完整读到 413 响应而不触发 EPIPE
+      throw new PayloadTooLargeError(maxBytes, declared);
+    }
+  }
+
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let exceeded = false;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (exceeded || settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        exceeded = true;
+        settled = true;
+        chunks.length = 0; // 立即释放已缓冲分片防止内存膨胀
+        cleanup();
+        req.on("error", () => undefined); // 防止排空期间底层 socket 异常冒泡为未捕获异常
+        req.resume(); // 静默排空剩余流，保障客户端可靠收到 413 响应体
+        reject(new PayloadTooLargeError(maxBytes, totalBytes));
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, totalBytes));
+    };
+
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+  });
+}
 
 export type LocalHttpHandler = (
   req: IncomingMessage,

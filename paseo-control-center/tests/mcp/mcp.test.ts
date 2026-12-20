@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"; // 引入严格断言验证全部协议、预算、版本隔离与导入断言
 import crypto from "node:crypto"; // 引入 SHA-256 哈希工具核验 Magpie 源目录只读零篡改
 import fs from "node:fs/promises"; // 引入异步文件系统 API 管理沙箱内控制文件与目录完整性快照
+import http from "node:http"; // 引入原生 HTTP 客户端用于发送 MCP 413 边界请求
 import path from "node:path"; // 引入路径拼接与相对路径工具
 import test from "node:test"; // 引入 Node 原生测试运行器
 import { fileURLToPath } from "node:url"; // 引入模块路径解析工具定位 stdio 测试桩
@@ -1666,6 +1667,97 @@ test("TC-PCC-pcc-020: 24 项 Magpie library.json 预览/取消 0 写、skip+over
     t.diagnostic(
       `TC-PCC-pcc-020 ok: preview=24/24, imported=21+overwrite(s03)=23/23, invalid=1(s04), vaultKeys=${vaultKeysBefore.length}, sourceIntegrity=100% unchanged`,
     );
+
+    await runtime.dispose();
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test("Phase 1 · MCP HTTP 413 请求体大小门禁（Content-Length 超限与 chunked 流式超限均拒收且服务保持健康）", async () => {
+  const sandbox = await createTestSandbox({ initialIsoTime: "2026-12-01T00:00:00Z" });
+  try {
+    const runtime = sandbox.createServer({ initialPort: 0 });
+    await runtime.readyPromise;
+    const port = runtime.httpServer.getActivePort();
+    assert.ok(port && port > 0);
+    await sandbox.host.invokeRpc("pcc.runtime.rotate_token", {});
+    const gatewayToken = runtime.ctx.secrets.get("gateway:local_bearer") ?? "";
+    assert.ok(gatewayToken.length > 8);
+
+    const ctrl = getMcpModuleController(runtime.ctx);
+    assert.ok(ctrl);
+    const overLimitBytes = 4 * 1024 * 1024 + 64 * 1024; // 超过默认 DEFAULT_MAX_MCP_BODY_BYTES (4MB)
+
+    // 1) 带 Content-Length 超限 -> HTTP 413 + JSON-RPC 结构化错误
+    const clBody = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { pad: "X".repeat(overLimitBytes) } }), "utf8");
+    const clRes = await new Promise<{ status: number; json: Record<string, unknown> }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/mcp/codex",
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "content-length": String(clBody.byteLength),
+            authorization: `Bearer ${gatewayToken}`,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              json: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+            });
+          });
+        },
+      );
+      req.on("error", reject);
+      req.end(clBody);
+    });
+    assert.equal(clRes.status, 413);
+    assert.equal(((clRes.json.error as Record<string, unknown>)?.data as Record<string, unknown>)?.code, "PAYLOAD_TOO_LARGE");
+    assert.equal(ctrl.hub.getActiveSessionCount(), 0);
+
+    // 2) Transfer-Encoding: chunked（无 Content-Length）流式超限 -> 立即早停返回 HTTP 413
+    const chunkedRes = await new Promise<{ status: number; json: Record<string, unknown> }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/mcp/codex",
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "transfer-encoding": "chunked",
+            authorization: `Bearer ${gatewayToken}`,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              json: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+            });
+          });
+        },
+      );
+      req.on("error", reject);
+      req.write('{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"pad":"');
+      const chunk = Buffer.alloc(512 * 1024, "Y");
+      for (let i = 0; i < 9; i += 1) {
+        req.write(chunk);
+      }
+      req.end('"}}');
+    });
+    assert.equal(chunkedRes.status, 413);
+    assert.equal(((chunkedRes.json.error as Record<string, unknown>)?.data as Record<string, unknown>)?.code, "PAYLOAD_TOO_LARGE");
+    assert.equal(ctrl.hub.getActiveSessionCount(), 0);
 
     await runtime.dispose();
   } finally {

@@ -1,7 +1,9 @@
 import { hasNonBlankSecret } from "../../../core/redactor"; // 与 Vault 管理面统一空白凭据判定
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http"; // 引入原生 HTTP 客户端与连接池
 import https from "node:https"; // 引入原生 HTTPS 客户端与连接池
+import { DEFAULT_MAX_GATEWAY_BODY_BYTES } from "../../../../shared/constants"; // 引入默认网关请求体上限（16MB）
 import { isLoopbackUrl, validateProviderBaseUrl } from "../../../../shared/provider-presets"; // 改动原因：网关数据面补充存量目标 URL 安全校验；影响范围：gateway.ts
+import { PayloadTooLargeError, readLimitedRequestBody } from "../../../core/http-server"; // 引入统一有界请求体读取器与 413 异常
 import type { ModuleContext } from "../../../core/module-context"; // 引入 T0 模块上下文
 import { containsCredentialValue } from "../helpers/model-discovery"; // 改动原因：拦截历史配置地址中内嵌的凭据变体；影响范围：gateway.ts
 import {
@@ -21,7 +23,7 @@ import {
   encodeUpstreamRequest,
   UpstreamStreamDecoder,
 } from "../ir/codecs"; // 引入 4+4 Canonical IR 编解码器
-import { isIrrevocableSemanticEvent } from "../ir/types"; // 引入不可撤回语义输出边界判定函数
+import { GatewayValidationError, isIrrevocableSemanticEvent } from "../ir/types"; // 引入协议校验 400 异常与不可撤回语义输出边界判定函数
 import type { OAuthService, ProvidersStore } from "../oauth/service"; // 引入存储与 OAuth 刷新服务
 import {
   DEFAULT_CONNECT_TIMEOUT_MS,
@@ -234,12 +236,9 @@ function writeJsonResponse(res: ServerResponse, statusCode: number, payload: unk
   res.end(serialized);
 }
 
-async function readRequestBodyJson(req: IncomingMessage): Promise<Record<string, unknown>> { // 读取入站 HTTP JSON 请求体
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer));
-  }
-  const text = Buffer.concat(chunks).toString("utf8").trim();
+async function readRequestBodyJson(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> { // 有界读取入站 HTTP JSON 请求体（超限立即抛 PayloadTooLargeError）
+  const rawBuf = await readLimitedRequestBody(req, maxBytes);
+  const text = rawBuf.toString("utf8").trim();
   if (!text) return {};
   const parsed = JSON.parse(text);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -269,6 +268,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
   readonly signatureCache: ThinkingSignatureCache; // 有界内存 Thinking 签名 LRU（上限 1000、TTL 30m）
   private readonly httpAgent: http.Agent; // 复用上游 HTTP keep-alive 连接池降低 P95 延迟
   private readonly httpsAgent: https.Agent; // 复用上游 HTTPS keep-alive 连接池
+  private maxGatewayBodyBytes: number; // 当前生效的网关请求体上限（默认 16MB，优先读 Settings）
 
   constructor(
     ctx: ModuleContext,
@@ -280,14 +280,35 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     this.store = store;
     this.oauth = oauth;
     this.options = options;
+    this.maxGatewayBodyBytes =
+      typeof options.maxGatewayBodyBytes === "number" && Number.isFinite(options.maxGatewayBodyBytes) && options.maxGatewayBodyBytes > 0
+        ? Math.trunc(options.maxGatewayBodyBytes)
+        : DEFAULT_MAX_GATEWAY_BODY_BYTES;
     this.signatureCache = new ThinkingSignatureCache(ctx.clock, 1000, 30 * 60 * 1000);
     this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64 });
     this.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
+    this.bindGatewayBodyLimitFromSettings();
     this.ctx.lifecycle.register("providers-gateway-agents", () => { // 插件卸载时彻底释放连接池套接字
       this.httpAgent.destroy();
       this.httpsAgent.destroy();
       this.signatureCache.clear();
     });
+  }
+
+  private bindGatewayBodyLimitFromSettings(): void { // 未通过测试接缝锁定时，经 ModuleContext 单句柄读取并订阅 maxGatewayBodyBytes（缺省保留 16MB 兜底）
+    if (typeof this.options.maxGatewayBodyBytes === "number") return;
+    const applyLimit = (limit: unknown) => {
+      if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
+        this.maxGatewayBodyBytes = Math.trunc(limit);
+      }
+    };
+    applyLimit(this.ctx.getSettings?.().maxGatewayBodyBytes);
+    const unsub = this.ctx.onSettingsChange?.((settings) => {
+      applyLimit(settings.maxGatewayBodyBytes);
+    });
+    if (unsub) {
+      this.ctx.lifecycle.register("providers-gateway-settings-sub", unsub);
+    }
   }
 
   registerRoutes(): void { // 向 T0 LocalHttpRouter 注册四线协议与模型目录数据面端点
@@ -386,13 +407,31 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
 
     let rawBody: Record<string, unknown>;
     try {
-      rawBody = await readRequestBodyJson(req);
-    } catch {
+      rawBody = await readRequestBodyJson(req, this.maxGatewayBodyBytes);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        writeJsonResponse(res, 413, encodeClientHttpError(clientProtocol, 413, err.code, err.message));
+        return;
+      }
       writeJsonResponse(res, 400, encodeClientHttpError(clientProtocol, 400, "INVALID_JSON", "请求体不是合法 JSON 对象"));
       return;
     }
 
-    const canonicalReq = decodeInboundRequest(clientProtocol, rawBody, routeModelFromPath, streamFromPath);
+    let canonicalReq: ReturnType<typeof decodeInboundRequest>;
+    try {
+      canonicalReq = decodeInboundRequest(clientProtocol, rawBody, routeModelFromPath, streamFromPath);
+    } catch (err) {
+      if (err instanceof GatewayValidationError) {
+        writeJsonResponse(res, err.statusCode, encodeClientHttpError(clientProtocol, err.statusCode, err.code, err.message));
+        return;
+      }
+      writeJsonResponse(
+        res,
+        400,
+        encodeClientHttpError(clientProtocol, 400, "INVALID_REQUEST", this.ctx.redactor.redactString((err as Error)?.message ?? "请求参数不合法")),
+      );
+      return;
+    }
     if (!canonicalReq.model) {
       writeJsonResponse(res, 400, encodeClientHttpError(clientProtocol, 400, "MISSING_MODEL", "请求缺少 model 字段"));
       return;
@@ -557,7 +596,16 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     if (!validateProviderBaseUrl(account.baseUrl).ok) {
       return { completed: false, code: "INVALID_TARGET", httpStatus: 503 }; // 改动原因：执行单次尝试前兜底拒绝不合规目标，确保零请求发出；影响范围：gateway.ts
     }
-    const encoded = encodeUpstreamRequest(account.protocol, canonicalReq, upstreamModel, this.signatureCache);
+    let encoded: ReturnType<typeof encodeUpstreamRequest>;
+    try {
+      encoded = encodeUpstreamRequest(account.protocol, canonicalReq, upstreamModel, this.signatureCache);
+    } catch (err) {
+      if (err instanceof GatewayValidationError) { // 目标上游协议无法承载的多模态或参数组合：直接回 400，零上游请求、零账号冷却、零备号切换
+        writeJsonResponse(res, err.statusCode, encodeClientHttpError(clientProtocol, err.statusCode, err.code, err.message));
+        return { completed: true };
+      }
+      throw err;
+    }
     const upstreamUrl = buildUpstreamUrl(account.baseUrl, encoded.path, resolveEffectivePathMode(account), encoded.query); // 传入分离后的协议 query（如 Gemini 流式 alt=sse）
     const bodyBuffer = Buffer.from(JSON.stringify(encoded.body), "utf8");
     const headers: Record<string, string> = {
@@ -878,6 +926,9 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
               dispatchCanonicalEvent(ev);
             }
           });
+          for (const ev of decoder.flush()) { // 兜底上游已发 finish_reason 但省略 [DONE] 的 EOF 场景，保证延迟 stop 不丢且不重复
+            dispatchCanonicalEvent(ev);
+          }
 
           if (!decoder.isTerminated()) { // 上游提前 EOF 未发终结事件
             if (emittedSemantic) { // 已发首语义后 EOF：按第 1 级发协议内错误帧中止，严禁伪造正常结束，备号 = 0

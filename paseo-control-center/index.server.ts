@@ -131,7 +131,21 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     subscribers.clear(); // 释放订阅者集合
   });
 
+  const settingsChangeListeners = new Set<(settings: ControlCenterSettings) => void>(); // 维护模块只读设置变更订阅者（单句柄透传）
+  lifecycle.register("settings-change-listeners", () => { // 关闭插件时清空所有设置变更监听器
+    settingsChangeListeners.clear();
+  });
+
   let cachedSettings: ControlCenterSettings = DEFAULT_CONTROL_CENTER_SETTINGS; // 缓存最新 Host Settings
+  const notifySettingsChange = (next: ControlCenterSettings): void => { // 向所有通过 ModuleContext 订阅设置的模块广播最新设置
+    for (const listener of [...settingsChangeListeners]) {
+      try {
+        listener(next);
+      } catch {
+        // 单订阅者回调异常不阻断其他模块与主流程
+      }
+    }
+  };
   let configuredPort = overrides.initialPort ?? DEFAULT_GATEWAY_PORT; // 当前期望监听端口
   let portConflict = false; // 最近一次启动是否遇到 EADDRINUSE 端口冲突
   let errorCode: RuntimeStatusView["errorCode"] = null; // 最近一次结构化运行错误码
@@ -236,14 +250,22 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     getRuntimeStatus: getStatus,
     emitEvent,
     waitForReady: () => readyPromise, // 暴露启动异步水合屏障，防止 contribute 同步注册的 Hook 在配置就绪前丢弃首事件（修复 S13）
+    getSettings: () => cachedSettings, // 暴露只读最新 Host Settings 快照（单句柄透传）
+    onSettingsChange: (listener) => { // 允许业务模块安全订阅 Host Settings 变更而不重复调用 registerSettings
+      settingsChangeListeners.add(listener);
+      return () => {
+        settingsChangeListeners.delete(listener);
+      };
+    },
   };
 
-  const settingsHandle = server.registerSettings(controlCenterSettings); // 注册 Host 级轻量三字段设置
-  const unsubscribeSettings = settingsHandle.subscribe((state) => { // 监听设置变更并更新期望端口缓存
+  const settingsHandle = server.registerSettings(controlCenterSettings); // 注册 Host 级轻量设置（全插件唯一 registerSettings 调用点）
+  const unsubscribeSettings = settingsHandle.subscribe((state) => { // 监听设置变更并更新期望端口缓存与模块订阅者
     cachedSettings = extractSettings(state); // 解析最新合法设置
     if (overrides.initialPort === undefined) { // 仅当未通过测试覆盖锁定端口时跟随设置端口
       configuredPort = cachedSettings.port; // 同步期望端口
     }
+    notifySettingsChange(cachedSettings); // 向已订阅模块广播最新设置
     emitEvent("runtime_changed", `settings_updated:port=${configuredPort}`); // 推送设置变更通知
   });
   lifecycle.register("settings-subscription", unsubscribeSettings); // 关闭时注销设置订阅
@@ -277,6 +299,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
       try {
         const state = await settingsHandle.read(); // 读宿主设置
         cachedSettings = extractSettings(state); // 解析设置
+        notifySettingsChange(cachedSettings); // 同步最新设置给订阅模块
         nextPort = cachedSettings.port; // 提取目标端口
       } catch {
         nextPort = configuredPort; // 读取失败时沿用当前期望端口
@@ -419,12 +442,15 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
       errorCode = vaultRes.code; // 暴露结构化错误码
       errorMessage = redactor.redactString(vaultRes.message); // 暴露脱敏错误信息
     }
-    if (overrides.initialPort === undefined) { // 未强制覆盖端口时从宿主 Settings 读取期望端口
-      try {
-        const state = await settingsHandle.read(); // 读取 Host Settings
-        cachedSettings = extractSettings(state); // 解析并缓存三字段设置
-        configuredPort = cachedSettings.port; // 更新期望端口
-      } catch {
+    try { // 启动阶段无条件只读加载完整 Host Settings（确保 maxGatewayBodyBytes 等非端口字段生效），仅端口赋值受 initialPort 门控
+      const state = await settingsHandle.read(); // 读取 Host Settings
+      cachedSettings = extractSettings(state); // 解析并缓存完整设置
+      if (overrides.initialPort === undefined) { // 未强制覆盖端口时同步期望端口
+        configuredPort = cachedSettings.port;
+      }
+      notifySettingsChange(cachedSettings); // 将启动水合的设置同步给各订阅模块
+    } catch {
+      if (overrides.initialPort === undefined) {
         configuredPort = DEFAULT_GATEWAY_PORT; // 读取失败退回 3460
       }
     }

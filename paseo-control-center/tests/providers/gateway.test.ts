@@ -16,9 +16,18 @@ import {
   type ProvidersModuleHandle,
   type ProvidersModuleOptions,
 } from "../../server/modules/providers"; // 引入 M1 生产导出与可控测试接缝
-import { UpstreamStreamDecoder } from "../../server/modules/providers/ir/codecs"; // 引入四协议增量流解码器核验客户端流帧
+import {
+  ClientStreamEncoder,
+  decodeInboundRequest,
+  decodeUpstreamResponse,
+  encodeClientResponse,
+  encodeUpstreamRequest,
+  GatewayValidationError,
+  UpstreamStreamDecoder,
+} from "../../server/modules/providers/ir/codecs"; // 引入四协议 IR 与增量流编解码器核验 Phase 1 全能力
 import { isIrrevocableSemanticEvent } from "../../server/modules/providers/ir/types"; // 引入首有效语义边界判定函数
 import { resolveRoutingGroupPlan } from "../../server/modules/providers/router/gateway"; // 改动原因：验证网关与 test_group 共用的候选解析纯函数；影响范围：tests/providers/gateway.test.ts
+import { controlCenterSettings } from "../../shared/settings"; // 回归验证单句柄 registerSettings 重复注册守卫
 import { createTestSandbox, type TestSandbox } from "../core/helpers/sandbox"; // 引入 T0 强隔离沙箱底座
 import {
   MockLlmUpstream,
@@ -2927,6 +2936,710 @@ describe("T01a · 路由组强化与网关 pcc/ 剥离兼容 (TC-PCCUX-pcc-001..
     } finally {
       await mockB.close();
       await hB.cleanup();
+    }
+  });
+});
+
+describe("Phase 1 · 413 请求体安全门禁与 4×4 协议转换补全", () => {
+  it("Gateway 413 门禁：Content-Length 超限与 chunked 流式超限均拒收且遵循 Host Settings maxGatewayBodyBytes", async () => {
+    const harness = await createGatewayHarness();
+    const mock = new MockLlmUpstream("openai_chat");
+    try {
+      await mock.start();
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "acc_413",
+        label: "chat-413",
+        protocol: "openai_chat",
+        baseUrl: mock.baseUrl,
+        apiKey: "sk-413-test",
+        models: ["m-413"],
+      });
+
+      // 通过 Host Settings 动态收紧 maxGatewayBodyBytes 至 64KB（验证网关实时响应设置变更）
+      harness.sandbox.host.updateSettings({
+        port: harness.port,
+        snapshotRetention: 20,
+        syncPolicy: "manual",
+        maxGatewayBodyBytes: 64 * 1024,
+      });
+
+      const bigText = "A".repeat(70 * 1024);
+      // 1) 带 Content-Length 超限 -> 413（OpenAI Chat 协议错误格式）
+      const resCl = await httpJsonPost(harness.port, "/v1/chat/completions", harness.gatewayToken, {
+        model: "m-413",
+        messages: [{ role: "user", content: bigText }],
+      });
+      assert.equal(resCl.status, 413);
+      assert.equal((resCl.json?.error as Record<string, unknown>)?.code, "PAYLOAD_TOO_LARGE");
+      assert.equal(mock.requests.length, 0, "413 拒收不得向任何上游发起请求");
+
+      // 2) Transfer-Encoding: chunked（无 Content-Length）流式超限 -> 413（Anthropic 协议错误格式）
+      const chunkedRes = await new Promise<{ status: number; json: Record<string, unknown> | null }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: harness.port,
+            path: "/v1/messages",
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "transfer-encoding": "chunked",
+              authorization: `Bearer ${harness.gatewayToken}`,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              const raw = Buffer.concat(chunks).toString("utf8");
+              resolve({ status: res.statusCode ?? 0, json: JSON.parse(raw) as Record<string, unknown> });
+            });
+          },
+        );
+        req.on("error", reject);
+        req.write('{"model":"m-413","max_tokens":16,"messages":[{"role":"user","content":"');
+        const piece = "B".repeat(16 * 1024);
+        for (let i = 0; i < 6; i += 1) {
+          req.write(piece);
+        }
+        req.end('"}]}');
+      });
+      assert.equal(chunkedRes.status, 413);
+      assert.equal(chunkedRes.json?.type, "error");
+      assert.equal((chunkedRes.json?.error as Record<string, unknown>)?.code, "PAYLOAD_TOO_LARGE");
+      assert.equal(mock.requests.length, 0);
+    } finally {
+      await mock.close();
+      await harness.cleanup();
+    }
+  });
+
+  it("多模态 4×4 转换（base64 image、PDF document、tool_result 多模态）与 Gemini 普通外部 URL 返回 400 零冷却", async () => {
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const pdfBase64 = Buffer.from("%PDF-1.4\n%test").toString("base64");
+
+    // 1) OpenAI Chat (image_url data URI + PDF file) -> Anthropic & Gemini & Responses
+    const chatReq = decodeInboundRequest("openai_chat", {
+      model: "m-mm",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "analyze" },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${pngBase64}`, detail: "high" } },
+            { type: "file", file: { file_data: `data:application/pdf;base64,${pdfBase64}`, filename: "report.pdf" } },
+          ],
+        },
+      ],
+    });
+    const toAnthropic = encodeUpstreamRequest("anthropic_messages", chatReq, "claude-4");
+    const anthUserContent = (toAnthropic.body.messages as Array<{ content: Array<Record<string, unknown>> }>)[0]!.content;
+    assert.equal(anthUserContent[1]!.type, "image");
+    assert.deepEqual(anthUserContent[1]!.source, { type: "base64", media_type: "image/png", data: pngBase64 });
+    assert.equal(anthUserContent[2]!.type, "document");
+    assert.deepEqual(anthUserContent[2]!.source, { type: "base64", media_type: "application/pdf", data: pdfBase64 });
+    assert.equal(anthUserContent[2]!.title, "report.pdf");
+
+    const toGemini = encodeUpstreamRequest("gemini", chatReq, "gemini-2.5-pro");
+    const gemParts = (toGemini.body.contents as Array<{ parts: Array<Record<string, unknown>> }>)[0]!.parts;
+    assert.deepEqual(gemParts[1], { inlineData: { mimeType: "image/png", data: pngBase64 } });
+    assert.deepEqual(gemParts[2], { inlineData: { mimeType: "application/pdf", data: pdfBase64 } });
+
+    const toResponses = encodeUpstreamRequest("openai_responses", chatReq, "gpt-5");
+    const respContent = (toResponses.body.input as Array<{ content: Array<Record<string, unknown>> }>)[0]!.content;
+    assert.equal(respContent[1]!.type, "input_image");
+    assert.equal(respContent[1]!.image_url, `data:image/png;base64,${pngBase64}`);
+    assert.equal(respContent[2]!.type, "input_file");
+    assert.equal(respContent[2]!.filename, "report.pdf");
+
+    // 2) Anthropic tool_result 内多模态透传回 Anthropic，且发往不支持的 OpenAI Chat 时拒绝不静默丢弃
+    const anthToolReq = decodeInboundRequest("anthropic_messages", {
+      model: "claude-4",
+      max_tokens: 128,
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "screenshot", input: {} }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_1",
+              cache_control: { type: "ephemeral" },
+              content: [
+                { type: "text", text: "captured" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: pngBase64 } },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const anthEcho = encodeUpstreamRequest("anthropic_messages", anthToolReq, "claude-4");
+    const trBlock = ((anthEcho.body.messages as Array<{ content: Array<Record<string, unknown>> }>)[1]!.content)[0]!;
+    assert.deepEqual(trBlock.cache_control, { type: "ephemeral" });
+    assert.equal((trBlock.content as Array<Record<string, unknown>>)[1]!.type, "image");
+    assert.throws(() => encodeUpstreamRequest("openai_chat", anthToolReq, "gpt-5"), GatewayValidationError);
+
+    // 3) 网关端到端负例：普通外部 HTTP image_url 发往 Gemini -> HTTP 400、上游 0 请求、账号不冷却
+    const harness = await createGatewayHarness();
+    const gemMock = new MockLlmUpstream("gemini");
+    try {
+      await gemMock.start();
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "acc_gem_mm",
+        label: "gem-mm",
+        protocol: "gemini",
+        baseUrl: gemMock.baseUrl,
+        apiKey: "sk-gem-mm",
+        models: ["gem-mm"],
+      });
+      const r400 = await httpJsonPost(harness.port, "/v1/chat/completions", harness.gatewayToken, {
+        model: "gem-mm",
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "image_url", image_url: { url: "https://example.com/cat.png" } }],
+          },
+        ],
+      });
+      assert.equal(r400.status, 400);
+      assert.equal((r400.json?.error as Record<string, unknown>)?.code, "UNSUPPORTED_MULTIMODAL_TARGET");
+      assert.equal(gemMock.requests.length, 0, "不可转换多模态必须直接回 400 且零上游请求");
+      const snap = harness.handle.store.getAccountSnapshot("acc_gem_mm");
+      assert.equal(snap?.state, "active", "400 协议校验错误严禁误触发账号冷却");
+      assert.equal(snap?.consecutiveFailures, 0);
+
+      // 不支持的二进制 MIME (application/zip) 发往 Gemini 同样 400
+      const rZip400 = await httpJsonPost(harness.port, "/v1/chat/completions", harness.gatewayToken, {
+        model: "gem-mm",
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "file", file: { file_data: `data:application/zip;base64,${pdfBase64}`, filename: "a.zip" } }],
+          },
+        ],
+      });
+      assert.equal(rZip400.status, 400);
+      assert.equal((rZip400.json?.error as Record<string, unknown>)?.code, "UNSUPPORTED_MEDIA_TYPE");
+      assert.equal(gemMock.requests.length, 0);
+    } finally {
+      await gemMock.close();
+      await harness.cleanup();
+    }
+  });
+
+  it("toolChoice / responseFormat(json_schema) / cacheControl / topP / stopSequences / reasoning_effort 4×4 映射", () => {
+    const strictSchema = {
+      $schema: "http://json-schema.org/draft-07/schema#",
+      type: "object",
+      additionalProperties: false,
+      properties: { answer: { type: "string" } },
+      required: ["answer"],
+    };
+
+    // 1) Anthropic (含 system/messages/tools cache_control + output_format 兼容 + tool_choice) -> Anthropic & Gemini & Chat
+    const anthIn = decodeInboundRequest("anthropic_messages", {
+      model: "claude-4",
+      max_tokens: 256,
+      top_p: 0.85,
+      stop_sequences: ["END", "STOP"],
+      system: [{ type: "text", text: "sys prompt", cache_control: { type: "ephemeral", ttl: "1h" } }],
+      messages: [
+        { role: "user", content: [{ type: "text", text: "hello", cache_control: { type: "ephemeral" } }] },
+      ],
+      tools: [
+        { name: "calc", description: "calc", input_schema: { type: "object", properties: {} }, cache_control: { type: "ephemeral" } },
+      ],
+      tool_choice: { type: "tool", name: "calc" },
+      output_format: { type: "json_schema", schema: strictSchema },
+    });
+
+    const anthOut = encodeUpstreamRequest("anthropic_messages", anthIn, "claude-4");
+    assert.deepEqual(anthOut.body.system, [{ type: "text", text: "sys prompt", cache_control: { type: "ephemeral", ttl: "1h" } }]);
+    assert.deepEqual((anthOut.body.tools as Array<Record<string, unknown>>)[0]!.cache_control, { type: "ephemeral" });
+    assert.deepEqual(anthOut.body.tool_choice, { type: "tool", name: "calc" });
+    assert.deepEqual(anthOut.body.output_config, { format: { type: "json_schema", schema: strictSchema } });
+    assert.equal(anthOut.body.top_p, 0.85);
+    assert.deepEqual(anthOut.body.stop_sequences, ["END", "STOP"]);
+
+    const gemOut = encodeUpstreamRequest("gemini", anthIn, "gemini-2.5-pro");
+    assert.deepEqual(gemOut.body.toolConfig, {
+      functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["calc"] },
+    });
+    const gemGen = gemOut.body.generationConfig as Record<string, unknown>;
+    assert.equal(gemGen.responseMimeType, "application/json");
+    assert.equal((gemGen.responseSchema as Record<string, unknown>).$schema, undefined, "Gemini responseSchema 必须经 cleanSchemaForGemini 清洗");
+    assert.equal((gemGen.responseSchema as Record<string, unknown>).additionalProperties, undefined);
+    assert.equal(gemGen.topP, 0.85);
+    assert.deepEqual(gemGen.stopSequences, ["END", "STOP"]);
+
+    // 2) Responses (reasoning.effort + text.format + tool_choice) -> OpenAI Chat 透传 reasoning_effort
+    const respIn = decodeInboundRequest("openai_responses", {
+      model: "gpt-5",
+      input: "hi",
+      top_p: 0.9,
+      reasoning: { effort: "high" },
+      tool_choice: "required",
+      text: { format: { type: "json_schema", name: "out", schema: strictSchema, strict: true } },
+    });
+    const chatOut = encodeUpstreamRequest("openai_chat", respIn, "o3-mini");
+    assert.equal(chatOut.body.reasoning_effort, "high");
+    assert.equal(chatOut.body.tool_choice, "required");
+    assert.equal(chatOut.body.top_p, 0.9);
+    assert.deepEqual(chatOut.body.response_format, {
+      type: "json_schema",
+      json_schema: { name: "out", schema: strictSchema, strict: true },
+    });
+  });
+
+  it("cachedTokens / cacheCreationTokens / reasoningTokens 非流式与流式跨 4 协议透传", () => {
+    // 非流式：Gemini (cached + thoughts) -> OpenAI Chat / Responses / Anthropic
+    const gemDecoded = decodeUpstreamResponse(
+      "gemini",
+      {
+        responseId: "gem_u1",
+        candidates: [{ index: 0, content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "SAFETY" }],
+        usageMetadata: {
+          promptTokenCount: 100,
+          candidatesTokenCount: 40,
+          totalTokenCount: 140,
+          cachedContentTokenCount: 60,
+          thoughtsTokenCount: 15,
+        },
+      },
+      "gemini-2.5",
+    );
+    assert.equal(gemDecoded.stopReason, "content_filter");
+    assert.equal(gemDecoded.usage.cachedTokens, 60);
+    assert.equal(gemDecoded.usage.reasoningTokens, 15);
+
+    const chatResp = encodeClientResponse("openai_chat", gemDecoded, "alias");
+    assert.deepEqual(chatResp.usage, {
+      prompt_tokens: 100,
+      completion_tokens: 40,
+      total_tokens: 140,
+      prompt_tokens_details: { cached_tokens: 60 },
+      completion_tokens_details: { reasoning_tokens: 15 },
+    });
+    const respResp = encodeClientResponse("openai_responses", gemDecoded, "alias");
+    assert.deepEqual(respResp.usage, {
+      input_tokens: 100,
+      output_tokens: 40,
+      total_tokens: 140,
+      input_tokens_details: { cached_tokens: 60 },
+      output_tokens_details: { reasoning_tokens: 15 },
+    });
+    const anthResp = encodeClientResponse("anthropic_messages", gemDecoded, "alias");
+    assert.equal(anthResp.stop_reason, "refusal", "content_filter 必须映射为 Anthropic refusal");
+    assert.deepEqual(anthResp.usage, { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 60 });
+
+    // 流式：Anthropic (cache_read + cache_creation + refusal) -> OpenAI Chat & Anthropic
+    const anthDecoder = new UpstreamStreamDecoder("anthropic_messages");
+    const chatEnc = new ClientStreamEncoder("openai_chat", "alias");
+    const anthEnc = new ClientStreamEncoder("anthropic_messages", "alias");
+    const sseInputs = [
+      {
+        event: "message_start",
+        data: JSON.stringify({
+          type: "message_start",
+          message: {
+            id: "msg_u1",
+            model: "claude-4",
+            usage: { input_tokens: 200, output_tokens: 0, cache_read_input_tokens: 120, cache_creation_input_tokens: 30 },
+          },
+        }),
+      },
+      { event: "content_block_start", data: JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "redacted_thinking", data: "enc_anth_1" } }) },
+      { event: "content_block_start", data: JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } }) },
+      { event: "content_block_delta", data: JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "hi" } }) },
+      { event: "message_delta", data: JSON.stringify({ type: "message_delta", delta: { stop_reason: "refusal" }, usage: { output_tokens: 25 } }) },
+    ];
+    const chatFrames: string[] = [];
+    const anthFrames: string[] = [];
+    for (const msg of sseInputs) {
+      for (const ev of anthDecoder.decodeSseMessage(msg)) {
+        chatFrames.push(...chatEnc.encodeEvent(ev));
+        anthFrames.push(...anthEnc.encodeEvent(ev));
+      }
+    }
+    assert.ok(chatFrames.some((f) => f.includes('"cached_tokens":120')), "OpenAI Chat 流式 usage 必须透传 cached_tokens");
+    assert.ok(anthFrames.some((f) => f.includes('"redacted_thinking"') && f.includes("enc_anth_1")), "Anthropic 流式必须补齐 sealed/redacted_thinking");
+    assert.ok(anthFrames.some((f) => f.includes('"stop_reason":"refusal"')), "Anthropic 流式 content_filter 必须输出 refusal");
+    assert.ok(anthFrames.some((f) => f.includes('"cache_read_input_tokens":120') && f.includes('"cache_creation_input_tokens":30')));
+  });
+
+  it("OpenAI Responses SSE 发射器完整事件序列（文本 + 工具调用 + sealed + usage 详情）", () => {
+    const encoder = new ClientStreamEncoder("openai_responses", "gpt-5");
+    const allFrames: string[] = [
+      ...encoder.encodeEvent({ kind: "start", id: "resp_seq_1", model: "gpt-5" }),
+      ...encoder.encodeEvent({ kind: "sealed", data: "enc_resp_9", sealedBy: "responses" }),
+      ...encoder.encodeEvent({ kind: "text", delta: "Hel" }),
+      ...encoder.encodeEvent({ kind: "text", delta: "lo" }),
+      ...encoder.encodeEvent({ kind: "tool_start", index: 0, id: "call_9", name: "lookup" }),
+      ...encoder.encodeEvent({ kind: "tool_args", index: 0, id: "call_9", delta: '{"q":"ok"}' }),
+      ...encoder.encodeEvent({
+        kind: "usage",
+        usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70, cachedTokens: 10, reasoningTokens: 8 },
+      }),
+      ...encoder.encodeEvent({ kind: "stop", reason: "tool_calls" }),
+    ];
+
+    const parsedEvents = allFrames.map((raw) => {
+      const lines = raw.trim().split("\n");
+      const evLine = lines.find((l) => l.startsWith("event:"))!.slice(6).trim();
+      const dataLine = lines.find((l) => l.startsWith("data:"))!.slice(5).trim();
+      return { event: evLine, data: JSON.parse(dataLine) as Record<string, unknown> };
+    });
+
+    const eventNames = parsedEvents.map((e) => e.event);
+    assert.deepEqual(eventNames, [
+      "response.created",
+      "response.output_item.added",
+      "response.output_item.done",
+      "response.output_item.added",
+      "response.content_part.added",
+      "response.output_text.delta",
+      "response.output_text.delta",
+      "response.output_text.done",
+      "response.content_part.done",
+      "response.output_item.done",
+      "response.output_item.added",
+      "response.function_call_arguments.delta",
+      "response.function_call_arguments.done",
+      "response.output_item.done",
+      "response.completed",
+    ]);
+
+    const firstTextDelta = parsedEvents.find((e) => e.event === "response.output_text.delta")!.data;
+    assert.equal(firstTextDelta.item_id, "msg_1");
+    assert.equal(firstTextDelta.output_index, 1);
+    assert.equal(firstTextDelta.content_index, 0);
+
+    const completed = parsedEvents[parsedEvents.length - 1]!.data.response as Record<string, unknown>;
+    assert.equal(completed.output_text, "Hello");
+    assert.equal((completed.output as Array<unknown>).length, 3);
+    assert.deepEqual(completed.usage, {
+      input_tokens: 50,
+      output_tokens: 20,
+      total_tokens: 70,
+      input_tokens_details: { cached_tokens: 10 },
+      output_tokens_details: { reasoning_tokens: 8 },
+    });
+  });
+
+  it("[P1-1] 单句柄 Settings 透传：sandbox 重复 registerSettings 必抛错且启动 initialSettings.maxGatewayBodyBytes 生效", async () => {
+    const sandbox = await createTestSandbox({
+      initialIsoTime: "2026-12-01T00:00:00Z",
+      initialSettings: {
+        port: 3460,
+        snapshotRetention: 20,
+        syncPolicy: "manual",
+        maxGatewayBodyBytes: 64 * 1024,
+      },
+    });
+    const mock = new MockLlmUpstream("openai_chat");
+    try {
+      await mock.start();
+      const runtime = sandbox.createServer({
+        initialPort: 0, // 即使覆盖端口，readyPromise 仍须无条件 read() 同步 maxGatewayBodyBytes
+        modules: [createProvidersModuleRegistrar()],
+      });
+      await runtime.readyPromise;
+      const port = runtime.httpServer.getActivePort()!;
+
+      // 对齐真实 Paseo PluginSettingsStore：重复注册同 id 必抛 Duplicate settings
+      assert.throws(
+        () => sandbox.host.server.registerSettings(controlCenterSettings),
+        /Duplicate settings: paseo_control_center/,
+      );
+
+      await sandbox.host.invokeRpc("pcc.runtime.rotate_token", {});
+      const token = runtime.ctx.secrets.get("gateway:local_bearer")!;
+      await sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "acc_init_413",
+        label: "init-413",
+        protocol: "openai_chat",
+        baseUrl: mock.baseUrl,
+        apiKey: "sk-init-413",
+        models: ["m-init-413"],
+      });
+
+      // 未调 updateSettings，启动水合的 64KB 上限即刻拦截 70KB 请求
+      const res = await httpJsonPost(port, "/v1/chat/completions", token, {
+        model: "m-init-413",
+        messages: [{ role: "user", content: "X".repeat(70 * 1024) }],
+      });
+      assert.equal(res.status, 413);
+      assert.equal((res.json?.error as Record<string, unknown>)?.code, "PAYLOAD_TOO_LARGE");
+      assert.equal(mock.requests.length, 0);
+    } finally {
+      await mock.close();
+      await sandbox.cleanup();
+    }
+  });
+
+  it("[P1-2] OpenAI Chat 流式标准 3 帧尾序（finish_reason -> choices:[],usage -> [DONE]）端到端透传 usage 且省略 [DONE] 时 flush 兜底", async () => {
+    const harness = await createGatewayHarness();
+    let omitDone = false;
+    const upstreamServer = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.statusCode = 200;
+        res.setHeader("content-type", "text/event-stream; charset=utf-8");
+        res.write(
+          `data: ${JSON.stringify({
+            id: "chatcmpl_3frame",
+            object: "chat.completion.chunk",
+            model: "gpt-4o",
+            choices: [{ index: 0, delta: { role: "assistant", content: "hi" }, finish_reason: null }],
+          })}\n\n`,
+        );
+        // 帧 1：finish_reason（无 usage）
+        res.write(
+          `data: ${JSON.stringify({
+            id: "chatcmpl_3frame",
+            object: "chat.completion.chunk",
+            model: "gpt-4o",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        // 帧 2：标准 OpenAI 独立 usage 尾帧（choices: []，含 cached_tokens & reasoning_tokens）
+        res.write(
+          `data: ${JSON.stringify({
+            id: "chatcmpl_3frame",
+            object: "chat.completion.chunk",
+            model: "gpt-4o",
+            choices: [],
+            usage: {
+              prompt_tokens: 120,
+              completion_tokens: 30,
+              total_tokens: 150,
+              prompt_tokens_details: { cached_tokens: 50 },
+              completion_tokens_details: { reasoning_tokens: 12 },
+            },
+          })}\n\n`,
+        );
+        // 帧 3：[DONE]（omitDone=true 时省略以验证 gateway on("end") 调 decoder.flush() 兜底）
+        if (!omitDone) {
+          res.write("data: [DONE]\n\n");
+        }
+        res.end();
+      });
+    });
+
+    const readRawSse = (path: string, body: Record<string, unknown>) =>
+      new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const payload = Buffer.from(JSON.stringify(body), "utf8");
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: harness.port,
+            path,
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "content-length": String(payload.byteLength),
+              authorization: `Bearer ${harness.gatewayToken}`,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
+          },
+        );
+        req.on("error", reject);
+        req.end(payload);
+      });
+
+    try {
+      await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
+      const addr = upstreamServer.address() as net.AddressInfo;
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "acc_3frame",
+        label: "openai-3frame",
+        protocol: "openai_chat",
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        apiKey: "sk-3frame",
+        models: ["m-3frame"],
+      });
+
+      // 1) 标准 3 帧序 -> OpenAI Responses 客户端：response.completed 必须完整携带 cached_tokens & reasoning_tokens
+      const respSse = await readRawSse("/v1/responses", { model: "m-3frame", input: "ping", stream: true });
+      assert.equal(respSse.status, 200);
+      assert.ok(respSse.text.includes("event: response.completed"), "必须收到 response.completed 终结事件");
+      const completedDataLine = respSse.text
+        .split("\n\n")
+        .find((blk) => blk.includes("event: response.completed"))!
+        .split("\n")
+        .find((l) => l.startsWith("data:"))!
+        .slice(5)
+        .trim();
+      const completedPayload = (JSON.parse(completedDataLine) as { response: Record<string, unknown> }).response;
+      assert.deepEqual(completedPayload.usage, {
+        input_tokens: 120,
+        output_tokens: 30,
+        total_tokens: 150,
+        input_tokens_details: { cached_tokens: 50 },
+        output_tokens_details: { reasoning_tokens: 12 },
+      });
+      assert.equal(respSse.text.match(/event: response\.completed/g)?.length, 1, "stop 绝不得重复发射");
+
+      // 2) 上游省略 [DONE] 直接 EOF -> gateway on("end") 调 decoder.flush() 仍正常终结且透传 usage
+      omitDone = true;
+      const anthSse = await readRawSse("/v1/messages", {
+        model: "m-3frame",
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: "user", content: "ping" }],
+      });
+      assert.equal(anthSse.status, 200);
+      assert.ok(anthSse.text.includes("event: message_stop"), "省略 [DONE] 时 flush() 必须补发 stop 正常收口");
+      assert.ok(!anthSse.text.includes("event: error"), "省略 [DONE] 但已发 finish_reason 不得误判为断流错误");
+      assert.ok(anthSse.text.includes('"cache_read_input_tokens":50'), "flush 兜底路径同样必须保留独立尾帧 usage");
+      assert.equal(anthSse.text.match(/event: message_stop/g)?.length, 1, "stop 绝不得重复发射");
+    } finally {
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+      await harness.cleanup();
+    }
+  });
+
+  it("[P1-3] OpenAI Responses SSE 文本闭合后再收 text 创建新输出项且不篡改前序项（text -> tool_start/sealed -> text -> stop）", () => {
+    const encoder = new ClientStreamEncoder("openai_responses", "gpt-5");
+    const allFrames: string[] = [
+      ...encoder.encodeEvent({ kind: "start", id: "resp_multi_txt", model: "gpt-5" }),
+      ...encoder.encodeEvent({ kind: "text", delta: "A" }),
+      ...encoder.encodeEvent({ kind: "tool_start", index: 0, id: "call_1", name: "lookup" }),
+      ...encoder.encodeEvent({ kind: "tool_args", index: 0, id: "call_1", delta: '{"k":1}' }),
+      ...encoder.encodeEvent({ kind: "text", delta: "B" }),
+      ...encoder.encodeEvent({ kind: "sealed", data: "enc_r1", sealedBy: "responses" }),
+      ...encoder.encodeEvent({ kind: "text", delta: "C" }),
+      ...encoder.encodeEvent({ kind: "stop", reason: "stop" }),
+    ];
+
+    const parsed = allFrames.map((raw) => {
+      const lines = raw.trim().split("\n");
+      return {
+        event: lines.find((l) => l.startsWith("event:"))!.slice(6).trim(),
+        data: JSON.parse(lines.find((l) => l.startsWith("data:"))!.slice(5).trim()) as Record<string, unknown>,
+      };
+    });
+
+    const textDeltas = parsed.filter((e) => e.event === "response.output_text.delta");
+    assert.deepEqual(
+      textDeltas.map((e) => ({ item_id: e.data.item_id, output_index: e.data.output_index, delta: e.data.delta })),
+      [
+        { item_id: "msg_0", output_index: 0, delta: "A" },
+        { item_id: "msg_2", output_index: 2, delta: "B" },
+        { item_id: "msg_4", output_index: 4, delta: "C" },
+      ],
+    );
+
+    const textDones = parsed.filter((e) => e.event === "response.output_text.done");
+    assert.deepEqual(
+      textDones.map((e) => ({ item_id: e.data.item_id, output_index: e.data.output_index, text: e.data.text })),
+      [
+        { item_id: "msg_0", output_index: 0, text: "A" },
+        { item_id: "msg_2", output_index: 2, text: "B" },
+        { item_id: "msg_4", output_index: 4, text: "C" },
+      ],
+    );
+
+    const completed = parsed[parsed.length - 1]!.data.response as Record<string, unknown>;
+    assert.equal(completed.output_text, "ABC");
+    const output = completed.output as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      output.map((item) => ({ type: item.type, id: item.id })),
+      [
+        { type: "message", id: "msg_0" },
+        { type: "function_call", id: "fc_call_1" },
+        { type: "message", id: "msg_2" },
+        { type: "reasoning", id: "rs_3" },
+        { type: "message", id: "msg_4" },
+      ],
+    );
+    assert.deepEqual(output[0]!.content, [{ type: "output_text", text: "A", annotations: [] }]);
+    assert.deepEqual(output[2]!.content, [{ type: "output_text", text: "B", annotations: [] }]);
+    assert.deepEqual(output[4]!.content, [{ type: "output_text", text: "C", annotations: [] }]);
+  });
+
+  it("[P1-4] Gemini gs:// fileData 转 OpenAI Chat/Responses 与 Anthropic 返回 400、零上游请求、零冷却", async () => {
+    const harness = await createGatewayHarness();
+    const chatMock = new MockLlmUpstream("openai_chat");
+    const respMock = new MockLlmUpstream("openai_responses");
+    const anthMock = new MockLlmUpstream("anthropic_messages");
+    try {
+      await Promise.all([chatMock.start(), respMock.start(), anthMock.start()]);
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "acc_gs_chat",
+        label: "gs-chat",
+        protocol: "openai_chat",
+        baseUrl: chatMock.baseUrl,
+        apiKey: "sk-gs-chat",
+        models: ["m-gs-chat"],
+      });
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "acc_gs_resp",
+        label: "gs-resp",
+        protocol: "openai_responses",
+        baseUrl: respMock.baseUrl,
+        apiKey: "sk-gs-resp",
+        models: ["m-gs-resp"],
+      });
+      await harness.sandbox.host.invokeRpc("pcc.providers.upsert_account", {
+        accountId: "acc_gs_anth",
+        label: "gs-anth",
+        protocol: "anthropic_messages",
+        baseUrl: anthMock.baseUrl,
+        apiKey: "sk-gs-anth",
+        models: ["m-gs-anth"],
+      });
+
+      const gsImageBody = {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: "describe" },
+              { fileData: { mimeType: "image/png", fileUri: "gs://my-bucket/cat.png" } },
+            ],
+          },
+        ],
+      };
+      const gsDocBody = {
+        contents: [
+          {
+            role: "user",
+            parts: [{ fileData: { mimeType: "application/pdf", fileUri: "gs://my-bucket/doc.pdf" } }],
+          },
+        ],
+      };
+
+      const targets = [
+        { model: "m-gs-chat", accountId: "acc_gs_chat", mock: chatMock, body: gsImageBody },
+        { model: "m-gs-resp", accountId: "acc_gs_resp", mock: respMock, body: gsImageBody },
+        { model: "m-gs-resp", accountId: "acc_gs_resp", mock: respMock, body: gsDocBody },
+        { model: "m-gs-anth", accountId: "acc_gs_anth", mock: anthMock, body: gsImageBody },
+        { model: "m-gs-anth", accountId: "acc_gs_anth", mock: anthMock, body: gsDocBody },
+      ];
+
+      for (const t of targets) {
+        const res = await httpJsonPost(
+          harness.port,
+          `/v1beta/models/${t.model}:generateContent`,
+          harness.gatewayToken,
+          t.body,
+        );
+        assert.equal(res.status, 400, `${t.model} 遇到 gs:// 必须返回 400`);
+        assert.equal((res.json?.error as Record<string, unknown>)?.status, "UNSUPPORTED_MULTIMODAL_TARGET");
+        assert.equal(t.mock.requests.length, 0, `${t.model} 400 拦截必须零上游请求`);
+        const snap = harness.handle.store.getAccountSnapshot(t.accountId);
+        assert.equal(snap?.state, "active", `${t.accountId} 严禁因 400 误进入冷却`);
+        assert.equal(snap?.consecutiveFailures, 0);
+      }
+    } finally {
+      await Promise.all([chatMock.close(), respMock.close(), anthMock.close()]);
+      await harness.cleanup();
     }
   });
 });

@@ -32,6 +32,7 @@ export interface MemoryPluginServerHandle { // 内存 Paseo 宿主上下文桩�
   updateSettings(next: ControlCenterSettings): void; // 模拟宿主更新 Settings 并触发所有订阅者
   getRegisteredRpcNames(): string[]; // 读取已注册的 RPC 名称清单
   getRegisteredHooks(): Array<{ event: string; handler: unknown }>; // 读取注册的 Hook 列表（供 M4 复用）
+  releaseSettingsRegistration(id?: string): void; // 模拟宿主卸载插件时释放已注册的 Settings ID（供重启重载复用同沙箱）
 }
 
 /**
@@ -42,6 +43,7 @@ export function createMemoryPluginServer( // 创建独立内存宿主上下文
 ): MemoryPluginServerHandle {
   let currentSettings: ControlCenterSettings = { ...initialSettings }; // 内存保存当前 Host Settings
   let revision = 1; // 单调递增设置修订号
+  const registeredSettingsIds = new Set<string>(); // 对齐真实 Paseo PluginSettingsStore：同 id 重复注册必须抛错
   const settingsListeners = new Set<(state: PluginSettingsState<any>) => void | Promise<void>>(); // Settings 订阅者集合
   const rpcHandlers = new Map<
     string,
@@ -55,7 +57,11 @@ export function createMemoryPluginServer( // 创建独立内存宿主上下文
   const handlerContext: PluginHandlerContext = { paseo: {} as PluginHandlerContext["paseo"] }; // 最小宿主句柄
 
   const server: PluginServerContext = { // 实现完整 PluginServerContext 接口
-    registerSettings(definition) { // 注册宿主级 Settings 读写与订阅通道
+    registerSettings(definition) { // 注册宿主级 Settings 读写与订阅通道（重复 id 立即抛错对齐真实宿主）
+      if (registeredSettingsIds.has(definition.id)) {
+        throw new Error(`Duplicate settings: ${definition.id}`);
+      }
+      registeredSettingsIds.add(definition.id);
       const buildState = (): PluginSettingsState<any> => { // 依据定义 Schema 解析当前设置状态
         const parsed = definition.schema.safeParse(currentSettings); // 执行 Zod 校验
         if (parsed.success) { // 合法返回 ready 态
@@ -175,6 +181,13 @@ export function createMemoryPluginServer( // 创建独立内存宿主上下文
     },
     getRegisteredHooks() { // 返回已注册 Hook 列表
       return [...registeredHooks];
+    },
+    releaseSettingsRegistration(id?: string) { // 模拟插件卸载释放 Settings ID（运行期内重复注册仍必抛 Duplicate settings）
+      if (id === undefined) {
+        registeredSettingsIds.clear();
+      } else {
+        registeredSettingsIds.delete(id);
+      }
     },
   };
 }
@@ -424,6 +437,9 @@ export async function createTestSandbox(options: TestSandboxOptions = {}): Promi
         writableRootGuard,
         onWriteEvent: (ev) => writeEvents.push(ev),
         ...overrides,
+      });
+      runtime.ctx.lifecycle.register("sandbox-release-settings", () => { // 模拟真实 Paseo 宿主插件卸载回收该实例的 Settings 注册
+        host.releaseSettingsRegistration();
       });
       managedRuntimes.push(runtime); // 纳入自动回收表
       return runtime;

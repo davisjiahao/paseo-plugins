@@ -14,6 +14,11 @@ export const DEFAULT_SNAPSHOT_RETENTION = 20; // 默认单目标最大快照保�
 export const MIN_SNAPSHOT_RETENTION = 1; // 快照保留数下界
 export const MAX_SNAPSHOT_RETENTION = 200; // 快照保留数上界
 
+export const MIN_GATEWAY_BODY_BYTES = 64 * 1024; // 网关请求体上限可配下界（64KB）
+export const MAX_GATEWAY_BODY_BYTES = 64 * 1024 * 1024; // 网关请求体上限可配上界（64MB）
+export const DEFAULT_MAX_GATEWAY_BODY_BYTES = 16 * 1024 * 1024; // 默认 LLM 网关请求体上限（16MB，照顾多模态 base64）
+export const DEFAULT_MAX_MCP_BODY_BYTES = 4 * 1024 * 1024; // 默认 MCP HTTP 请求体上限（4MB）
+
 export const TX_JOURNAL_MAX_TERMINAL_ENTRIES = 100; // tx-journal.json 保留最近 100 条终态记录（§3.1）
 export const GATEWAY_TOKEN_ENV_VAR = "PASEO_CC_GATEWAY_TOKEN" as const; // 原生 CLI 优先引用的本地网关 Token 环境变量名
 export const GATEWAY_TOKEN_SECRET_REF = "gateway:local_bearer" as const; // 本地网关 Bearer Token 在 SecretsVault 中的固定键

@@ -66,6 +66,7 @@ export interface OAuthProviderEndpointConfig { // 单厂商 OAuth 端点配置�
 }
 
 export interface ProvidersModuleOptions { // 测试与可观测接缝注入选项（生产全量省略）
+  maxGatewayBodyBytes?: number; // 可选覆盖网关请求体字节上限（缺省读取 Host Settings 或回退 16MB）
   connectTimeoutMs?: number; // 覆盖建连超时预算
   readTimeoutMs?: number; // 覆盖读响应超时预算（如 TC-012 注入 80ms）
   discoveryTimeoutMs?: number; // PQS-02：覆盖模型发现总超时预算（默认 10s）

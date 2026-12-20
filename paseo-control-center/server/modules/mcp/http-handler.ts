@@ -9,6 +9,8 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js"; // 引入标准 JSON-RPC 请求 Schema 与结构化错误类
+import { DEFAULT_MAX_MCP_BODY_BYTES } from "../../../shared/constants"; // 引入默认 MCP 请求体 4MB 上限常量
+import { PayloadTooLargeError, readLimitedRequestBody } from "../../core/http-server"; // 引入统一有界请求体读取器与 413 异常
 import type { DisposableRegistry } from "../../core/lifecycle"; // 引入生命周期资源回收表
 import type { Redactor } from "../../core/redactor"; // 引入统一脱敏器
 import { EndpointAuthorizer, McpAuthorizationError } from "./authorizer"; // 引入按端点实时授权器
@@ -22,6 +24,7 @@ export interface McpHttpHubOptions { // McpHttpHub 构造依赖
   pool: UpstreamPool; // 共享上游连接池
   lifecycle: DisposableRegistry; // 生命周期回收表
   redactor: Redactor; // 统一脱敏器
+  maxBodyBytes?: number; // 可选覆盖 MCP 单次 POST 请求体字节上限（默认 4MB）
 }
 
 interface ActiveMcpSession { // 单个活跃下游客户端会话上下文（绑定唯一 agentId 防止跨端点借用）
@@ -41,12 +44,9 @@ function sendJson(res: ServerResponse, statusCode: number, body: Record<string, 
   res.end(payload);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> { // 读取并解析 HTTP POST 请求体 JSON
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
-  }
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
+async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> { // 按字节上限有界读取并解析 HTTP POST 请求体 JSON
+  const rawBuf = await readLimitedRequestBody(req, maxBytes);
+  const raw = rawBuf.toString("utf8").trim();
   if (!raw) return undefined;
   return JSON.parse(raw) as unknown;
 }
@@ -75,12 +75,17 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
   private readonly authorizer: EndpointAuthorizer; // 实时授权器
   private readonly pool: UpstreamPool; // 上游连接池
   private readonly redactor: Redactor; // 脱敏器
+  private readonly maxBodyBytes: number; // 单次 POST 请求体字节上限
   private readonly sessions = new Map<string, ActiveMcpSession>(); // sessionId -> 活跃会话映射
 
   constructor(options: McpHttpHubOptions) { // 初始化 Hub 并登记 PluginCleanup 释放全部活跃会话
     this.authorizer = options.authorizer;
     this.pool = options.pool;
     this.redactor = options.redactor;
+    this.maxBodyBytes =
+      typeof options.maxBodyBytes === "number" && Number.isFinite(options.maxBodyBytes) && options.maxBodyBytes > 0
+        ? Math.trunc(options.maxBodyBytes)
+        : DEFAULT_MAX_MCP_BODY_BYTES;
 
     options.lifecycle.register("mcp-http-hub-sessions", async () => { // 卸载时关闭全部活跃客户端会话与 SSE 流
       await this.closeAllSessions();
@@ -245,8 +250,20 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
     if (method === "POST") {
       let parsedBody: unknown;
       try {
-        parsedBody = await readJsonBody(req); // 解析 JSON-RPC 请求体
-      } catch {
+        parsedBody = await readJsonBody(req, this.maxBodyBytes); // 有界解析 JSON-RPC 请求体
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(res, 413, {
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: err.message,
+              data: { code: err.code, maxBytes: err.maxBytes },
+            },
+            id: null,
+          });
+          return;
+        }
         sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: "Parse error: invalid JSON body" }, id: null });
         return;
       }
@@ -356,8 +373,14 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
     }
     let parsedBody: unknown;
     try {
-      parsedBody = await readJsonBody(req);
-    } catch {
+      parsedBody = await readJsonBody(req, this.maxBodyBytes);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        sendJson(res, 413, {
+          error: { code: err.code, message: err.message, maxBytes: err.maxBytes },
+        });
+        return;
+      }
       sendJson(res, 400, { error: { code: "PARSE_ERROR", message: "Invalid JSON body" } });
       return;
     }

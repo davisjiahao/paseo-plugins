@@ -2,13 +2,16 @@ import { defineSettings } from "@getpaseo/plugin"; // 引入 Paseo 插件设置�
 import { z } from "zod"; // 引入 Zod 校验插件设置边界
 import {
   DEFAULT_GATEWAY_PORT,
+  DEFAULT_MAX_GATEWAY_BODY_BYTES,
   DEFAULT_SNAPSHOT_RETENTION,
   LOCALHOST_BIND_HOST,
+  MAX_GATEWAY_BODY_BYTES,
   MAX_SNAPSHOT_RETENTION,
   MAX_USER_PORT,
+  MIN_GATEWAY_BODY_BYTES,
   MIN_SNAPSHOT_RETENTION,
   MIN_USER_PORT,
-} from "./constants"; // 引入端口与快照保留范围常量
+} from "./constants"; // 引入端口、请求体门禁与快照保留范围常量
 
 // 改动原因：冻结 CONTRACT-PCC-pcc-001 轻量 Settings 契约；业务背景：仅含 port、snapshotRetention、syncPolicy 三字段，拒绝特权/越界/小数端口与非 loopback 绑定（TC-008）；影响范围：shared/、server/、client/shell/SettingsScreen
 
@@ -36,7 +39,7 @@ export const GatewayPortSchema = z.preprocess( // 预处理用户输入：空值
  * 轻量插件设置 Schema（严格 .strict() 禁止注入非 loopback 地址或敏感凭据字段）。
  */
 export const ControlCenterSettingsSchema = z
-  .object({ // 严格仅暴露 3 个非敏感设置字段（TC-008 / CONTRACT-001）
+  .object({ // 严格仅暴露受控非敏感设置字段，新增 maxGatewayBodyBytes 可选默认 16MB 保持旧 3 字段零破坏兼容
     port: GatewayPortSchema.default(DEFAULT_GATEWAY_PORT), // 本地数据面监听端口（默认 3460）
     snapshotRetention: z // 单目标快照保留上限（默认 20）
       .number()
@@ -45,6 +48,13 @@ export const ControlCenterSettingsSchema = z
       .max(MAX_SNAPSHOT_RETENTION, `最多保留 ${MAX_SNAPSHOT_RETENTION} 份快照`)
       .default(DEFAULT_SNAPSHOT_RETENTION),
     syncPolicy: SyncPolicySchema.default("manual"), // 本地 Token 轮换后的配置同步策略（默认 manual）
+    maxGatewayBodyBytes: z // 网关单次请求体最大字节数（默认 16MB，合法范围 64KB..64MB）
+      .number({ error: `网关最大请求体须为 ${MIN_GATEWAY_BODY_BYTES}–${MAX_GATEWAY_BODY_BYTES} 之间的整数` })
+      .int("网关最大请求体必须为整数（禁止小数）")
+      .min(MIN_GATEWAY_BODY_BYTES, `网关最大请求体不能小于 ${MIN_GATEWAY_BODY_BYTES} 字节 (64KB)`)
+      .max(MAX_GATEWAY_BODY_BYTES, `网关最大请求体不能大于 ${MAX_GATEWAY_BODY_BYTES} 字节 (64MB)`)
+      .optional()
+      .default(DEFAULT_MAX_GATEWAY_BODY_BYTES),
   })
   .strict(); // 严格拒绝未知键（例如非法注入 bindHost 或敏感密钥）
 

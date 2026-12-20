@@ -1,4 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server"; // 引入 Paseo 服务端插件上下文类型
+import type { ControlCenterSettings } from "../../shared/settings"; // 引入宿主轻量设置快照类型（供单句柄透传）
 import type { ManagedTargetId, RuntimeStatusView } from "../../shared/types"; // 引入受管目标与运行态视图类型
 import type { AtomicFsOptions } from "./atomic-fs"; // 引入文件系统接缝选项
 import type { ClientAdapter } from "./adapters/types"; // 引入客户端适配器接口
@@ -42,6 +43,8 @@ export interface ModuleContext { // T0 冻结并注入 M1–M4 的全部核心�
   readonly getRuntimeStatus: () => RuntimeStatusView; // 读取当前最新运行态快照
   readonly emitEvent: (kind: PccEventKind, summary: string) => void; // 向 pcc.events.stream 推送脱敏事件
   readonly waitForReady?: () => Promise<void>; // 等待启动阶段异步配置/凭据水合完成（供 contribute 同步注册的 addHook 分发器首事件等待，修复 S13）
+  readonly getSettings?: () => ControlCenterSettings; // 只读读取当前最新 Host Settings（由入口单句柄注册并透传，避免模块重复 registerSettings）
+  readonly onSettingsChange?: (listener: (settings: ControlCenterSettings) => void) => () => void; // 订阅 Host Settings 变更并返回退订回调
 }
 
 export type ServerModuleRegistrar = (ctx: ModuleContext) => void | Promise<void>; // 4 个服务端模块统一导出签名（03 §4.2.1）

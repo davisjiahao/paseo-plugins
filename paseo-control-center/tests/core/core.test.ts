@@ -1383,12 +1383,40 @@ test("TC-PCC-pcc-008 · 动态端口占位冲突 <2s fail-fast、Settings 边界
     assert.equal(stillAlive.alive, true); // 确认原监听保持存活
     assert.ok(stillAlive.reply.includes(`${occupied.pid}:${occupied.startedAt}`)); // 按身份确认仍是同一监听
 
-    // 3) Settings v1 端口与三字段边界校验 + 非 loopback 地址硬拒绝
+    // 3) Settings v1 端口、请求体门禁与旧三字段向后兼容校验 + 非 loopback 地址硬拒绝
     assert.deepEqual(Object.keys(ControlCenterSettingsSchema.shape).sort(), [
+      "maxGatewayBodyBytes",
       "port",
       "snapshotRetention",
       "syncPolicy",
-    ]); // 仅暴露三字段
+    ]); // 仅暴露受控 4 字段（maxGatewayBodyBytes 向后兼容可选默认 16MB）
+    const legacyThreeField = validateControlCenterSettings({
+      port: 3460,
+      snapshotRetention: 20,
+      syncPolicy: "manual",
+    });
+    assert.equal(legacyThreeField.ok, true, "旧 3 字段配置必须零破坏向后兼容解析");
+    if (legacyThreeField.ok) {
+      assert.equal(legacyThreeField.value.maxGatewayBodyBytes, 16 * 1024 * 1024);
+    }
+    for (const badLimit of [0, 1024, 64 * 1024 - 1, 64 * 1024 * 1024 + 1, 1024 * 1024 + 0.5, "16mb", null]) {
+      const check = validateControlCenterSettings({
+        port: 3460,
+        snapshotRetention: 20,
+        syncPolicy: "manual",
+        maxGatewayBodyBytes: badLimit,
+      });
+      assert.equal(check.ok, false, `非法 maxGatewayBodyBytes ${String(badLimit)} 必须拒绝`);
+    }
+    for (const okLimit of [64 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024]) {
+      const check = validateControlCenterSettings({
+        port: 3460,
+        snapshotRetention: 20,
+        syncPolicy: "manual",
+        maxGatewayBodyBytes: okLimit,
+      });
+      assert.equal(check.ok, true, `合法边界 maxGatewayBodyBytes ${okLimit} 必须通过校验`);
+    }
     for (const badPort of DATA_004_PORT_CASES.invalidPorts) {
       const check = validateControlCenterSettings({ port: badPort, snapshotRetention: 20, syncPolicy: "manual" });
       assert.equal(check.ok, false, `非法端口 ${badPort} 必须拒绝`);
