@@ -16,17 +16,16 @@ import { DEFAULT_GATEWAY_PORT, MAX_SNAPSHOT_RETENTION, MIN_SNAPSHOT_RETENTION } 
 import { runtimeRestartRpc } from "../../shared/rpc"; // 引入重启本地数据面 RPC 契约
 import {
   DEFAULT_CONTROL_CENTER_SETTINGS,
-  GatewayPortSchema,
   type SyncPolicy,
   controlCenterSettings,
-  validateControlCenterSettings,
-} from "../../shared/settings"; // 引入严格三字段 Settings 契约与校验函数
+} from "../../shared/settings"; // 引入 Settings 契约与类型
 import { CopyableBadge, StatusPill } from "./primitives"; // 引入 T01 公共无重描边状态胶囊与一键复制徽标
+import { formatGatewayBodyLimitInput, validateSettingsFormDraft } from "./settings-helpers"; // 引入 4 字段校验与网关最大请求体格式化纯函数
 import { shellStyles } from "./styles"; // 引入公共壳层样式
 import { derivePccTheme } from "./theme-derive"; // 引入亮/暗柔和派生色引擎
 import { PCC_RADIUS, PCC_SPACING } from "./tokens"; // 引入全局设计 Token（零硬编码静态 hex）
 
-// 改动原因：T04 升级 SettingsScreen：接入 derivePccTheme / StatusPill / CopyableBadge（只读 127.0.0.1 地址一键复制）并统一使用 tokens.ts 视觉体系与宿主 SettingsInput，完整保留全部 testID 与校验错误聚焦定位；影响范围：client/shell/SettingsScreen.tsx
+// 改动原因：T04 + P2-B 升级 SettingsScreen：补齐 maxGatewayBodyBytes（64KB–64MB，默认 16MB）配置项与保存保真，修复保存旧 3 字段时静默重置 maxGatewayBodyBytes 的问题，完整保留全部 testID 与校验错误聚焦定位；影响范围：client/shell/SettingsScreen.tsx
 
 const SYNC_POLICY_OPTIONS: readonly { label: string; value: SyncPolicy }[] = [ // 同步策略下拉选项
   { label: "手动确认同步（默认）", value: "manual" }, // 手动同步模式
@@ -57,12 +56,17 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Setting
 
   const portInputRef = useRef<SettingsInputHandle>(null); // 端口输入框句柄（校验失败时自动定位焦点）
   const retentionInputRef = useRef<SettingsInputHandle>(null); // 快照保留数输入框句柄（校验失败时自动定位焦点）
+  const bodyLimitInputRef = useRef<SettingsInputHandle>(null); // 网关最大请求体输入框句柄（校验失败时自动定位焦点）
 
   const [portDraft, setPortDraft] = useState(String(DEFAULT_CONTROL_CENTER_SETTINGS.port)); // 端口草稿文本
   const [retentionDraft, setRetentionDraft] = useState(String(DEFAULT_CONTROL_CENTER_SETTINGS.snapshotRetention)); // 快照保留数草稿文本
   const [syncPolicyDraft, setSyncPolicyDraft] = useState<SyncPolicy>(DEFAULT_CONTROL_CENTER_SETTINGS.syncPolicy); // 同步策略草稿
+  const [bodyLimitDraft, setBodyLimitDraft] = useState(
+    formatGatewayBodyLimitInput(DEFAULT_CONTROL_CENTER_SETTINGS.maxGatewayBodyBytes),
+  ); // 网关最大请求体草稿文本（MB/KB/B）
   const [portError, setPortError] = useState<string | null>(null); // 端口字段校验错误
   const [retentionError, setRetentionError] = useState<string | null>(null); // 快照保留数字段校验错误
+  const [bodyLimitError, setBodyLimitError] = useState<string | null>(null); // 网关最大请求体字段校验错误
   const [summaryError, setSummaryError] = useState<string | null>(null); // 表单错误摘要（无障碍定位）
   const [saving, setSaving] = useState(false); // 保存中状态标记
 
@@ -72,81 +76,76 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Setting
     if (settings.status !== "ready") return; // 未就绪时跳过
     const nextPort = String(settings.values.port); // 读取持久化端口
     const nextRetention = String(settings.values.snapshotRetention); // 读取持久化快照保留数
+    const nextBodyLimit = formatGatewayBodyLimitInput(
+      settings.values.maxGatewayBodyBytes ?? DEFAULT_CONTROL_CENTER_SETTINGS.maxGatewayBodyBytes,
+    ); // 读取持久化网关最大请求体并格式化回显
     setPortDraft(nextPort); // 同步端口草稿
     setRetentionDraft(nextRetention); // 同步保留数草稿
     setSyncPolicyDraft(settings.values.syncPolicy); // 同步策略草稿
+    setBodyLimitDraft(nextBodyLimit); // 同步最大请求体草稿
     portInputRef.current?.replaceText(nextPort); // 同步原生输入框内容
     retentionInputRef.current?.replaceText(nextRetention); // 同步原生输入框内容
+    bodyLimitInputRef.current?.replaceText(nextBodyLimit); // 同步原生输入框内容
     setPortError(null); // 清理旧错误
     setRetentionError(null); // 清理旧错误
+    setBodyLimitError(null); // 清理旧错误
     setSummaryError(null); // 清理旧摘要
   }, [readyRevision]);
 
-  const handleSave = useCallback(async () => { // 校验并持久化三字段设置；失败时聚焦首个非法字段且保留所有合法输入
+  const handleSave = useCallback(async () => { // 校验并持久化全量 4 字段设置（完整提交 maxGatewayBodyBytes）；失败时聚焦首个非法字段且保留所有合法输入
     if (settings.status !== "ready" || saving) return; // 未就绪或保存中忽略重复点击
 
-    let nextPortError: string | null = null; // 本轮端口错误
-    let nextRetentionError: string | null = null; // 本轮保留数错误
+    const result = validateSettingsFormDraft({
+      portDraft,
+      retentionDraft,
+      syncPolicyDraft,
+      bodyLimitDraft,
+    });
 
-    const portParsed = GatewayPortSchema.safeParse(portDraft); // 校验端口（空串自动恢复 3460，拒绝 80/1023/3460.5/65536/70000）
-    if (!portParsed.success) { // 端口不合法
-      nextPortError = portParsed.error.issues[0]?.message ?? "端口必须为 1024–65535 之间的整数"; // 提取可读提示
-    }
-
-    const trimmedRetention = retentionDraft.trim(); // 清理保留数首尾空白
-    const retentionNum = /^\d+$/.test(trimmedRetention) ? Number(trimmedRetention) : Number.NaN; // 严格整数解析
-    if (
-      !Number.isInteger(retentionNum) ||
-      retentionNum < MIN_SNAPSHOT_RETENTION ||
-      retentionNum > MAX_SNAPSHOT_RETENTION
-    ) {
-      nextRetentionError = `快照保留数必须为 ${MIN_SNAPSHOT_RETENTION}–${MAX_SNAPSHOT_RETENTION} 之间的整数`; // 生成可读提示
-    }
-
-    setPortError(nextPortError); // 更新端口错误展示
-    setRetentionError(nextRetentionError); // 更新保留数错误展示
-
-    if (nextPortError || nextRetentionError) { // 存在任意字段校验错误时阻断提交并聚焦首个非法字段
-      setSummaryError(nextPortError ?? nextRetentionError); // 写入顶部可读错误摘要
-      if (nextPortError) { // 优先聚焦第一个非法字段：端口输入框
-        portInputRef.current?.focus(); // 键盘焦点定位到端口字段
-      } else { // 其次聚焦快照保留数输入框
-        retentionInputRef.current?.focus(); // 键盘焦点定位到保留数字段
+    if (!result.ok) { // 存在任意字段校验错误时阻断提交并聚焦首个非法字段
+      setPortError(result.portError);
+      setRetentionError(result.retentionError);
+      setBodyLimitError(result.bodyLimitError);
+      setSummaryError(result.summaryError);
+      if (result.firstInvalidField === "port") {
+        portInputRef.current?.focus();
+      } else if (result.firstInvalidField === "retention") {
+        retentionInputRef.current?.focus();
+      } else {
+        bodyLimitInputRef.current?.focus();
       }
       return; // 完整保留所有用户已输入的非敏感合法字段值
     }
 
-    const validated = validateControlCenterSettings({ // 执行整包三字段严格 Zod 校验
-      port: portParsed.data,
-      snapshotRetention: retentionNum,
-      syncPolicy: syncPolicyDraft,
-    });
-    if (!validated.ok) { // 防御性兜底整包校验失败
-      setSummaryError(validated.message); // 展示错误摘要
-      portInputRef.current?.focus(); // 聚焦首字段
-      return;
-    }
-
+    setPortError(null);
+    setRetentionError(null);
+    setBodyLimitError(null);
     setSaving(true); // 锁定提交状态
     setSummaryError(null); // 清空错误摘要
     try {
-      const ok = await settings.save(validated.value, settings.revision); // 持久化至 Paseo Host Settings
+      const ok = await settings.save(result.value, settings.revision); // 完整持久化 4 字段至 Paseo Host Settings（保留 maxGatewayBodyBytes）
       if (!ok) { // 宿主保存失败
         const msg = settings.saveError ?? "保存设置失败，请重试"; // 取宿主错误信息
         setSummaryError(msg); // 展示摘要
         toast.error(msg); // 弹出吐司提示
         return;
       }
-      const normalizedPortText = String(validated.value.port); // 空串恢复 3460 时回显规范值
-      if (portDraft.trim() === "") { // 仅当用户主动清空时同步回显默认 3460
-        setPortDraft(normalizedPortText); // 更新端口草稿
-        portInputRef.current?.replaceText(normalizedPortText); // 回显 3460
+      if (result.normalizedPortDisplay !== null) { // 仅当用户主动清空时同步回显默认 3460
+        setPortDraft(result.normalizedPortDisplay); // 更新端口草稿
+        portInputRef.current?.replaceText(result.normalizedPortDisplay); // 回显 3460
       }
-      const runtimeAfter = await restartRuntime({ port: validated.value.port }); // 立即在最新端口重启 127.0.0.1 数据面
+      if (result.normalizedBodyLimitDisplay !== null) { // 仅当用户主动清空时同步回显默认 16MB
+        setBodyLimitDraft(result.normalizedBodyLimitDisplay);
+        bodyLimitInputRef.current?.replaceText(result.normalizedBodyLimitDisplay);
+      }
+      const runtimeAfter = await restartRuntime({ port: result.value.port }); // 立即在最新端口重启 127.0.0.1 数据面
       if (runtimeAfter.ready) { // 新端口监听成功
-        toast.show(`已保存设置并监听 127.0.0.1:${runtimeAfter.activePort}`, { variant: "success" }); // 成功提示
+        toast.show(
+          `已保存设置并监听 127.0.0.1:${runtimeAfter.activePort}（请求体上限 ${formatGatewayBodyLimitInput(result.value.maxGatewayBodyBytes)}）`,
+          { variant: "success" },
+        ); // 成功提示
       } else { // 新端口冲突或受阻
-        const conflictMsg = runtimeAfter.errorMessage ?? `端口 ${validated.value.port} 启动受阻`; // 读取脱敏错误信息
+        const conflictMsg = runtimeAfter.errorMessage ?? `端口 ${result.value.port} 启动受阻`; // 读取脱敏错误信息
         setSummaryError(conflictMsg); // 展示运行态冲突摘要
         toast.error(conflictMsg); // 弹出错误提示
       }
@@ -157,7 +156,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Setting
     } finally {
       setSaving(false); // 释放保存中状态
     }
-  }, [portDraft, restartRuntime, retentionDraft, saving, settings, syncPolicyDraft, toast]);
+  }, [bodyLimitDraft, portDraft, restartRuntime, retentionDraft, saving, settings, syncPolicyDraft, toast]);
 
   return (
     <ScrollView
@@ -231,6 +230,20 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Setting
             onValueChange={(nextPolicy) => setSyncPolicyDraft(nextPolicy)}
           />
 
+          <SettingsInput
+            ref={bodyLimitInputRef}
+            testID="pcc-settings-body-limit-input"
+            label="网关最大请求体（MB / KB）"
+            hint="限制经本地网关转发的单次请求体上限（范围 64KB–64MB，支持如 16MB、512KB 或纯数字按 MB 计算；留空自动恢复默认 16MB）。"
+            initialValue={bodyLimitDraft}
+            placeholder={formatGatewayBodyLimitInput(DEFAULT_CONTROL_CENTER_SETTINGS.maxGatewayBodyBytes)}
+            error={bodyLimitError}
+            onChangeText={(text) => {
+              setBodyLimitDraft(text); // 更新网关最大请求体草稿
+              if (bodyLimitError) setBodyLimitError(null); // 用户修改后清除行级错误
+            }}
+          />
+
           {summaryError && (
             <View
               testID="pcc-settings-error-summary"
@@ -250,7 +263,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) { // Paseo Setting
           <SettingsAction
             testID="pcc-settings-save-btn"
             label="保存并应用配置"
-            hint="保存三项非敏感设置并尝试在新端口重新绑定 127.0.0.1 数据面。"
+            hint="保存基础与网关请求体设置并尝试在新端口重新绑定 127.0.0.1 数据面。"
             actionLabel={saving ? "保存中..." : "保存设置"}
             disabled={saving || settings.status !== "ready"}
             onPress={() => {

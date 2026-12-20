@@ -27,8 +27,8 @@ export function createProvidersModuleRegistrar( // 构造带可控测试接缝�
     PROVIDERS_STORE_BY_CTX.set(ctx, store); // 登记上下文关联的 store 供导入模块共用线性化边界
     const oauth = new OAuthService(ctx, store, options); // 初始化三厂商 OAuth 服务
     const gateway = new ProvidersGateway(ctx, store, oauth, options); // 初始化四协议网关
-    gateway.registerRoutes(); // 挂载 /v1/chat/completions, /v1/responses, /v1/messages, /v1beta/models, /v1/models
-    registerProvidersRpcHandlers(ctx, store, oauth, options); // 注册全部 pcc.providers.* 与 pcc.oauth.* RPC
+    gateway.registerRoutes(); // 挂载 /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/embeddings, /v1beta/models, /v1/models
+    registerProvidersRpcHandlers(ctx, store, oauth, options, gateway); // 注册全部 pcc.providers.* 与 pcc.oauth.* RPC（含 gateway_events）
     onReady?.({ store, oauth, gateway }); // 回传测试观测句柄
   };
 }
@@ -37,4 +37,7 @@ export const registerProvidersModule: ServerModuleRegistrar = createProvidersMod
 
 export * from "./types"; // 导出模块共享类型与冷却常量
 export * from "./router/cooldown"; // 导出错误分类器与限流头解析工具供测试断言
+export * from "./router/rate-limiter"; // 导出成员限流器供单测验证
+export * from "./router/latency-tracker"; // 导出延迟追踪器供单测验证
+export * from "./router/middleware"; // 导出出站脱敏中间件与轻量流水环供单测验证
 export * from "./helpers/edge-sanitizers"; // 导出边缘清洗工具与签名缓存供测试验证

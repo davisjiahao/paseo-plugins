@@ -349,13 +349,90 @@ export const UpstreamAccountViewSchema = z.object({ // 脱敏后的上游账号�
   modelMetadata: z.array(ProviderModelMetadataSchema).default([]), // PQS-02：逐模型元数据只读视图
 });
 
+export const RoutingStrategySchema = z.enum(["priority", "weighted", "round_robin", "lowest_latency"]); // 路由组选路策略
+export const OutboundRedactionModeSchema = z.enum(["off", "redact", "block"]); // 出站脱敏模式（默认 off）
+export const ReasoningEffortLevelSchema = z.enum(["low", "medium", "high", "xhigh"]); // 默认推理强度枚举
+
+export const ModelRewriteRuleSchema = z.object({ // 模型名改写规则（长度受限，正则语法与 ReDoS 由服务端进一步校验）
+  pattern: z.string().min(1).max(256),
+  replacement: z.string().max(256),
+});
+
+export const OutboundPolicySchema = z.object({ // 路由组出站脱敏与覆写策略（全部字段可选）
+  redactionMode: OutboundRedactionModeSchema.optional(),
+  customPatterns: z.array(z.string().min(1).max(256)).max(32).optional(),
+  systemPromptPrefix: z.string().max(16_384).optional(),
+  systemPromptSuffix: z.string().max(16_384).optional(),
+  defaultTemperature: z.number().finite().min(0).max(2).optional(),
+  defaultReasoningEffort: ReasoningEffortLevelSchema.optional(),
+});
+
+export const RoutingGroupMemberCapabilitiesSchema = z.object({ // 成员多模态与上下文能力声明
+  vision: z.boolean().optional(),
+  maxContextTokens: PositiveSafeIntSchema.optional(),
+});
+
+export const RoutingGroupMemberSchema = z.object({ // 路由组成员（新增限流、权重与能力字段全部可选）
+  accountId: z.string().min(1),
+  upstreamModel: z.string().min(1),
+  weight: z.number().int().min(1).max(100).optional(),
+  rpmLimit: PositiveSafeIntSchema.optional(),
+  tpmLimit: PositiveSafeIntSchema.optional(),
+  maxConcurrency: PositiveSafeIntSchema.optional(),
+  capabilities: RoutingGroupMemberCapabilitiesSchema.optional(),
+});
+
 export const RoutingGroupViewSchema = z.object({ // 路由组只读视图
   groupId: z.string().min(1),
   name: z.string().min(1),
   modelAlias: z.string().min(1),
   disabled: z.boolean().optional().default(false), // 改动原因：补充路由组停用状态只读字段并默认 false 兼容历史数据；影响范围：shared/rpc.ts
-  members: z.array(z.object({ accountId: z.string().min(1), upstreamModel: z.string().min(1) })),
+  strategy: RoutingStrategySchema.optional(),
+  maxAttempts: z.number().int().min(1).max(10).optional(),
+  modelRewriteRules: z.array(ModelRewriteRuleSchema).max(32).optional(),
+  outboundPolicy: OutboundPolicySchema.optional(),
+  members: z.array(RoutingGroupMemberSchema),
 });
+
+export const GatewayEventProtocolSchema = z.enum([ // 网关内存流水协议标签
+  "openai_chat",
+  "openai_responses",
+  "anthropic_messages",
+  "gemini",
+  "openai_embeddings",
+  "anthropic_count_tokens",
+]);
+
+export const GatewayEventOutboundProtocolSchema = z.enum([ // 网关出站协议标签（含本地估算回退）
+  "openai_chat",
+  "openai_responses",
+  "anthropic_messages",
+  "gemini",
+  "openai_embeddings",
+  "anthropic_count_tokens",
+  "local_fallback",
+]);
+
+export const GatewayEventViewSchema = z.object({ // 轻量内存态网关流水条目（严禁存正文/Prompt/密钥明文）
+  id: z.string().min(1),
+  timestamp: z.string().min(1),
+  path: z.string().min(1),
+  inboundProtocol: GatewayEventProtocolSchema,
+  outboundProtocol: GatewayEventOutboundProtocolSchema.optional(),
+  groupId: z.string().optional(),
+  model: z.string(),
+  accountId: z.string().optional(),
+  strategy: RoutingStrategySchema.optional(),
+  attempts: z.number().int().nonnegative(),
+  failoverCount: z.number().int().nonnegative(),
+  statusCode: z.number().int().nonnegative(),
+  ttftMs: z.number().nonnegative().optional(),
+  durationMs: z.number().nonnegative(),
+  redactionAction: OutboundRedactionModeSchema.optional(),
+  redactionHits: z.number().int().nonnegative().optional(),
+  errorCode: z.string().optional(),
+});
+export type GatewayEventView = z.infer<typeof GatewayEventViewSchema>;
 
 export const providersListRpc = defineRpc({ // 列出全部脱敏上游账号与路由组
   name: "pcc.providers.list",
@@ -471,14 +548,18 @@ export const providersTestAccountRpc = defineRpc({ // 探测上游账号连通�
   }),
 });
 
-export const providersUpsertGroupRpc = defineRpc({ // 新增或更新路由组（重名/别名冲突/成员/非空校验）
+export const providersUpsertGroupRpc = defineRpc({ // 新增或更新路由组（重名/别名冲突/成员/非空/安全正则校验）
   name: "pcc.providers.upsert_group",
   input: z.object({
     groupId: z.string().min(1).optional(),
     name: z.string().trim().min(1),
     modelAlias: z.string().trim().min(1),
     disabled: z.boolean().optional(), // 改动原因：支持新建默认 false 与编辑省略保留原 disabled；影响范围：shared/rpc.ts
-    members: z.array(z.object({ accountId: z.string().min(1), upstreamModel: z.string().min(1) })),
+    strategy: RoutingStrategySchema.optional(),
+    maxAttempts: z.number().int().min(1).max(10).optional(),
+    modelRewriteRules: z.array(ModelRewriteRuleSchema).max(32).optional(),
+    outboundPolicy: OutboundPolicySchema.optional(),
+    members: z.array(RoutingGroupMemberSchema),
   }),
   output: z.discriminatedUnion("ok", [
     z.object({ ok: z.literal(true), group: RoutingGroupViewSchema }),
@@ -578,6 +659,19 @@ export const providersPreviewGroupRpc = defineRpc({ // B1a：纯只读未落盘�
     hasAliasCollision: z.boolean(),
     collisionModel: z.string().optional(),
     duplicateIndices: z.array(z.number().int().nonnegative()),
+  }),
+});
+
+export const providersGatewayEventsRpc = defineRpc({ // 读取轻量内存态网关路由/Failover/脱敏流水摘要（最多最近 100 条）
+  name: "pcc.providers.gateway_events",
+  input: z.object({
+    limit: z.number().int().min(1).max(100).optional(),
+    groupId: z.string().min(1).optional(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    capacity: z.number().int().positive(),
+    events: z.array(GatewayEventViewSchema),
   }),
 });
 
@@ -1284,6 +1378,7 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   providersDeleteGroup: providersDeleteGroupRpc,
   providersToggleGroup: providersToggleGroupRpc, // B1a：导出轻量启停路由组 RPC
   providersPreviewGroup: providersPreviewGroupRpc, // B1a：导出只读路由组干跑预览 RPC
+  providersGatewayEvents: providersGatewayEventsRpc,
   mcpList: mcpListRpc,
   mcpGetServer: mcpGetServerRpc, // B1a：导出脱敏 MCP 单服务配置读取 RPC
   mcpProbeDraft: mcpProbeDraftRpc, // B1a：导出零落盘 MCP 草稿探测 RPC

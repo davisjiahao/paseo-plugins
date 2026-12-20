@@ -39,13 +39,50 @@ export interface StoredUpstreamAccount { // 持久化于 config.json providers.a
   modelMetadata?: ProviderModelMetadata[]; // PQS-02 可选逐模型元数据（缺省兼容老账号）
 }
 
+export type RoutingStrategy = "priority" | "weighted" | "round_robin" | "lowest_latency"; // 路由组选路策略枚举
+export type OutboundRedactionMode = "off" | "redact" | "block"; // 出站脱敏策略枚举（默认 off）
+export type ReasoningEffortLevel = "low" | "medium" | "high" | "xhigh"; // 路由组默认推理强度枚举
+
+export interface ModelRewriteRule { // 按序匹配并改写上游目标模型名的规则
+  pattern: string;
+  replacement: string;
+}
+
+export interface OutboundPolicy { // 路由组级出站脱敏与默认参数覆写策略（全部可选）
+  redactionMode?: OutboundRedactionMode; // 默认 "off"
+  customPatterns?: string[]; // 可选自定义敏感正则列表
+  systemPromptPrefix?: string; // 可选系统提示词前缀
+  systemPromptSuffix?: string; // 可选系统提示词后缀
+  defaultTemperature?: number; // 请求未显式指定时填充默认采样温度
+  defaultReasoningEffort?: ReasoningEffortLevel; // 请求未显式指定时填充默认推理强度
+}
+
+export interface RoutingGroupMemberCapabilities { // 成员能力声明（未声明视作支持/不限，保持向后兼容）
+  vision?: boolean; // 是否支持图片/文档多模态输入（仅显式 false 时排除多模态请求）
+  maxContextTokens?: number; // 成员最大上下文估算 Token 阈值
+}
+
+export interface StoredRoutingGroupMember { // 路由组成员配置（扩展字段全部可选，零破坏向后兼容）
+  accountId: string;
+  upstreamModel: string;
+  weight?: number; // 加权选路权重（正整数 1..100，缺省 1）
+  rpmLimit?: number; // 每分钟请求数上限（正整数）
+  tpmLimit?: number; // 每分钟估算 Token 上限（正整数）
+  maxConcurrency?: number; // 单成员最大并发请求数（正整数）
+  capabilities?: RoutingGroupMemberCapabilities; // 可选多模态/上下文能力约束
+}
+
 export interface StoredRoutingGroup { // 持久化于 config.json providers.groups 的路由组结构
   groupId: string; // 路由组唯一 ID
   name: string; // 路由组唯一名称（重名拒绝）
   modelAlias: string; // 对外暴露的统一模型别名
   disabled?: boolean; // 改动原因：支持路由组停用标志（缺省等价 false）；影响范围：server/modules/providers/
   updatedAt?: string; // B1a：最近一次配置变更 ISO 时间戳（toggle_group 等轻量更新记录）
-  members: Array<{ accountId: string; upstreamModel: string }>; // 按优先级排列的成员账号与上游模型映射
+  strategy?: RoutingStrategy; // 可选选路策略（缺省 "priority"）
+  maxAttempts?: number; // 可选单次请求最多尝试成员数（1..10，缺省严格保持 2 以兼容 TC-012）
+  modelRewriteRules?: ModelRewriteRule[]; // 可选模型名正则改写规则列表
+  outboundPolicy?: OutboundPolicy; // 可选出站脱敏与默认参数覆写策略
+  members: StoredRoutingGroupMember[]; // 按声明顺序排列的成员账号与上游模型映射
 }
 
 export interface ProvidersConfigSection { // ConfigStore 中 "providers" 分区的完整结构

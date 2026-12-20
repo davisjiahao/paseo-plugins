@@ -1,19 +1,33 @@
-import { useEffect, useMemo, useState } from "react"; // 引入状态、记忆化与重置副作用钩子
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入状态、引用、记忆化与重置副作用钩子
 import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 基础布局组件（消除嵌套 ScrollView 双滚）
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入宿主主题色板类型
+import { useRpc } from "@getpaseo/plugin/client"; // 引入 Paseo 强类型 RPC 钩子加载轻量网关流水
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui"; // 引入宿主统一 Modal、ScrollView 与 Lucide 图标
+import { type GatewayEventView, providersGatewayEventsRpc } from "../../shared/rpc"; // 引入轻量内存态网关流水 RPC 与条目类型
 import type { RuntimeStatusView, SnapshotSummary, TargetInspection } from "../../shared/types"; // 引入运行态、快照与探测类型
 import {
+  DIAGNOSTICS_GATEWAY_EVENTS_DEFAULT_LIMIT,
+  DIAGNOSTICS_GATEWAY_EVENTS_FETCH_LIMIT,
   DIAGNOSTICS_SNAPSHOT_DEFAULT_LIMIT,
+  classifyGatewayEventsError,
   extractSnapshotTargetOptions,
   filterAndPaginateSnapshots,
-} from "./diagnostics-helpers"; // 引入诊断快照按目标筛选与突破 12 条上限分页纯函数
+  formatGatewayErrorCodeLabel,
+  formatGatewayEventTime,
+  formatGatewayLatencySummary,
+  formatGatewayProtocolPair,
+  formatGatewayRedactionBadge,
+  formatGatewayStrategyLabel,
+  getGatewayHttpStatusMeta,
+  paginateGatewayEvents,
+  type GatewayEventsLoadErrorInfo,
+} from "./diagnostics-helpers"; // 引入诊断快照分页与轻量网关流水中文格式化/降级纯函数
 import { CopyableBadge, EmptyState, LoadingSkeleton, StatusPill } from "./primitives"; // 引入 T01 公共无重描边原语
 import { shellStyles } from "./styles"; // 引入公共壳层样式
 import { derivePccTheme } from "./theme-derive"; // 引入亮/暗柔和派生色引擎
 import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING, getTargetStatusMeta } from "./tokens"; // 引入共享设计 Token 与中文状态映射
 
-// 改动原因：T04 升级 DiagnosticsDrawerModal：改为 Modal.Content scrollable={false} + Flex 单滚动区 + 固定底栏（彻底移除固定像素高度与嵌套双滚），接入 derivePccTheme / StatusPill / CopyableBadge / EmptyState / LoadingSkeleton，支持快照按目标筛选与突破 12 条展开/收起，以及网关地址与快照 ID 一键复制（严禁复制或回显明文 Token）；影响范围：client/shell/DiagnosticsDrawerModal.tsx
+// 改动原因：T04 + P2-B 升级 DiagnosticsDrawerModal：新增极轻量「网关近况（路由 / Failover / 脱敏流水）」分区（最近 100 条、仅排障不做账本统计、老服务端缺接口优雅降级），同时完整保留单滚布局与全部既有安全守卫；影响范围：client/shell/DiagnosticsDrawerModal.tsx
 
 export interface DiagnosticsDrawerModalProps { // 安全与诊断抽屉弹窗入参
   readonly open: boolean; // 弹窗显隐状态
@@ -155,6 +169,50 @@ const drawerStyles = StyleSheet.create({ // 诊断抽屉三段式 Flex 单滚样
     fontSize: PCC_FONT_SIZE.body,
     fontWeight: PCC_FONT_WEIGHT.semibold,
   },
+  eventList: {
+    gap: PCC_SPACING.sm,
+  },
+  eventRow: {
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+    padding: 10,
+    gap: 5,
+  },
+  eventHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  eventHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  eventTimeText: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  eventPrimaryText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  eventMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  noticeBanner: {
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+    padding: 10,
+    gap: 4,
+  },
 });
 
 export function DiagnosticsDrawerModal({ // 安全与运行诊断抽屉弹窗组件
@@ -170,14 +228,55 @@ export function DiagnosticsDrawerModal({ // 安全与运行诊断抽屉弹窗组
   onClose,
 }: DiagnosticsDrawerModalProps) {
   const derived = useMemo(() => derivePccTheme(theme), [theme]); // 派生亮/暗柔和色板
+  const fetchGatewayEvents = useRpc(providersGatewayEventsRpc); // 只读拉取最近 100 条轻量网关排障流水
   const [snapshotTargetFilter, setSnapshotTargetFilter] = useState<string>("all"); // 快照目标筛选态
   const [snapshotsExpanded, setSnapshotsExpanded] = useState(false); // 是否展开 12 条以上的全部快照
+  const [gatewayEvents, setGatewayEvents] = useState<GatewayEventView[]>([]); // 最近轻量网关事件列表
+  const [gatewayEventsCapacity, setGatewayEventsCapacity] = useState<number>(DIAGNOSTICS_GATEWAY_EVENTS_FETCH_LIMIT);
+  const [gatewayEventsLoading, setGatewayEventsLoading] = useState(false); // 网关事件加载态
+  const [gatewayEventsError, setGatewayEventsError] = useState<GatewayEventsLoadErrorInfo | null>(null); // 加载错误或老服务端降级状态
+  const [gatewayEventsExpanded, setGatewayEventsExpanded] = useState(false); // 网关流水展开/折叠态
+  const eventsSeqRef = useRef(0); // 单调请求序号，避免关闭/重开抽屉后旧回包覆盖
+  const mountedRef = useRef(true);
 
-  useEffect(() => { // 抽屉重新打开时重置筛选与折叠态
-    if (!open) return;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      eventsSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadGatewayEvents = useCallback(async () => { // 拉取最近 100 条轻量网关排障流水（老服务端缺接口优雅降级）
+    const seq = ++eventsSeqRef.current;
+    setGatewayEventsLoading(true);
+    setGatewayEventsError(null);
+    try {
+      const res = await fetchGatewayEvents({ limit: DIAGNOSTICS_GATEWAY_EVENTS_FETCH_LIMIT });
+      if (!mountedRef.current || seq !== eventsSeqRef.current) return;
+      setGatewayEvents(res.events);
+      setGatewayEventsCapacity(res.capacity);
+    } catch (err) {
+      if (!mountedRef.current || seq !== eventsSeqRef.current) return;
+      setGatewayEvents([]);
+      setGatewayEventsError(classifyGatewayEventsError(err));
+    } finally {
+      if (mountedRef.current && seq === eventsSeqRef.current) {
+        setGatewayEventsLoading(false);
+      }
+    }
+  }, [fetchGatewayEvents]);
+
+  useEffect(() => { // 抽屉重新打开时重置筛选与折叠态并自动拉取一次轻量网关近况
+    if (!open) {
+      eventsSeqRef.current += 1; // 关闭时作废在途请求
+      return;
+    }
     setSnapshotTargetFilter("all");
     setSnapshotsExpanded(false);
-  }, [open]);
+    setGatewayEventsExpanded(false);
+    void loadGatewayEvents();
+  }, [open, loadGatewayEvents]);
 
   const magpieRemainingTargets = useMemo(
     () => targets.filter((t) => t.magpieRefs.length > 0 || t.status === "Magpie-Managed"),
@@ -206,6 +305,11 @@ export function DiagnosticsDrawerModal({ // 安全与运行诊断抽屉弹窗组
         defaultLimit: DIAGNOSTICS_SNAPSHOT_DEFAULT_LIMIT,
       }),
     [effectiveFilter, snapshots, snapshotsExpanded],
+  );
+  const gatewayEventsPage = useMemo(
+    () =>
+      paginateGatewayEvents(gatewayEvents, gatewayEventsExpanded, DIAGNOSTICS_GATEWAY_EVENTS_DEFAULT_LIMIT),
+    [gatewayEvents, gatewayEventsExpanded],
   );
 
   const isBusy = busyAction !== null; // 任意诊断操作执行中均禁用并发触发
@@ -336,7 +440,184 @@ export function DiagnosticsDrawerModal({ // 安全与运行诊断抽屉弹窗组
               </View>
             </View>
 
-            {/* 2. Magpie 退场与接管概览 */}
+            {/* 2. 网关近况（路由 / Failover / 脱敏轻量排障流水，不做账本统计） */}
+            <View
+              testID="pcc-diag-gateway-events-section"
+              style={[
+                drawerStyles.card,
+                { borderColor: derived.borderSubtle, backgroundColor: derived.surfaceCard },
+              ]}
+            >
+              <View style={shellStyles.targetRowHeader}>
+                <View style={drawerStyles.eventHeaderLeft}>
+                  <Text style={[drawerStyles.cardTitle, { color: theme.colors.foreground }]}>
+                    网关近况（路由 / Failover / 脱敏流水）
+                  </Text>
+                  <StatusPill
+                    theme={theme}
+                    label={`最近 ${gatewayEvents.length}/${gatewayEventsCapacity} 条`}
+                    tone="muted"
+                    showDot={false}
+                  />
+                </View>
+                <Pressable
+                  testID="pcc-diag-gateway-events-refresh-btn"
+                  accessibilityRole="button"
+                  disabled={gatewayEventsLoading}
+                  onPress={() => {
+                    void loadGatewayEvents();
+                  }}
+                  style={({ pressed }) => [
+                    drawerStyles.softBtn,
+                    {
+                      borderColor: derived.borderStrong,
+                      backgroundColor: theme.colors.surface2,
+                      opacity: gatewayEventsLoading ? 0.5 : pressed ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="RefreshCw" size={13} color={theme.colors.foreground} />
+                  <Text style={[drawerStyles.btnLabel, { color: theme.colors.foreground }]}>
+                    {gatewayEventsLoading ? "刷新中..." : "刷新流水"}
+                  </Text>
+                </Pressable>
+              </View>
+
+              <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                仅展示内存态最近 {gatewayEventsCapacity} 条轻量路由排障摘要（不含正文、明文凭据或 Token/费用账本统计）。
+              </Text>
+
+              {gatewayEventsLoading && gatewayEvents.length === 0 ? (
+                <LoadingSkeleton theme={theme} lines={3} />
+              ) : gatewayEventsError ? (
+                <View
+                  testID="pcc-diag-gateway-events-error"
+                  style={[
+                    drawerStyles.noticeBanner,
+                    {
+                      borderColor: derived.borderSubtle,
+                      backgroundColor: gatewayEventsError.unsupported ? derived.tintMuted : derived.tintWarning,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      shellStyles.captionText,
+                      {
+                        color: gatewayEventsError.unsupported
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.statusWarning,
+                      },
+                    ]}
+                  >
+                    {gatewayEventsError.message}
+                  </Text>
+                </View>
+              ) : gatewayEvents.length === 0 ? (
+                <EmptyState
+                  testID="pcc-diag-gateway-events-empty"
+                  theme={theme}
+                  icon="Activity"
+                  title="暂无网关请求流水"
+                  description="通过本地数据面转发模型请求后，将在此展示路由命中、Failover 尝试与出站脱敏排障摘要。"
+                />
+              ) : (
+                <View style={drawerStyles.eventList}>
+                  {gatewayEventsPage.visibleEvents.map((ev) => {
+                    const httpMeta = getGatewayHttpStatusMeta(ev.statusCode);
+                    const strategyLabel = formatGatewayStrategyLabel(ev.strategy);
+                    const redactionMeta = formatGatewayRedactionBadge(ev.redactionAction, ev.redactionHits);
+                    const errorLabel = formatGatewayErrorCodeLabel(ev.errorCode);
+                    const protocolPair = formatGatewayProtocolPair(ev.inboundProtocol, ev.outboundProtocol);
+                    const latencySummary = formatGatewayLatencySummary(ev.durationMs, ev.ttftMs);
+
+                    return (
+                      <View
+                        key={ev.id}
+                        testID={`pcc-diag-gateway-event-${ev.id}`}
+                        style={[
+                          drawerStyles.eventRow,
+                          { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface0 },
+                        ]}
+                      >
+                        <View style={drawerStyles.eventHeaderRow}>
+                          <View style={drawerStyles.eventHeaderLeft}>
+                            <Text style={[drawerStyles.eventTimeText, { color: theme.colors.foregroundMuted }]}>
+                              {formatGatewayEventTime(ev.timestamp)}
+                            </Text>
+                            <Text style={[drawerStyles.eventPrimaryText, { color: theme.colors.foreground }]}>
+                              {ev.model || "(未指定模型)"}
+                            </Text>
+                            <StatusPill theme={theme} label={protocolPair} tone="muted" showDot={false} />
+                          </View>
+                          <StatusPill theme={theme} label={httpMeta.label} tone={httpMeta.tone} />
+                        </View>
+
+                        <View style={drawerStyles.eventMetaRow}>
+                          {ev.groupId ? (
+                            <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                              路由组 {ev.groupId}
+                            </Text>
+                          ) : null}
+                          {ev.accountId ? (
+                            <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                              命中账号 {ev.accountId}
+                            </Text>
+                          ) : null}
+                          {strategyLabel ? (
+                            <StatusPill theme={theme} label={`策略：${strategyLabel}`} tone="accent" showDot={false} />
+                          ) : null}
+                          <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                            尝试 {ev.attempts} 次{ev.failoverCount > 0 ? ` · Failover ${ev.failoverCount} 次` : ""}
+                          </Text>
+                          <Text style={[shellStyles.captionText, { color: theme.colors.foregroundMuted }]}>
+                            {latencySummary}
+                          </Text>
+                          {redactionMeta ? (
+                            <StatusPill theme={theme} label={redactionMeta.label} tone={redactionMeta.tone} />
+                          ) : null}
+                        </View>
+
+                        {errorLabel ? (
+                          <Text style={[shellStyles.captionText, { color: theme.colors.statusDanger }]}>
+                            错误：{errorLabel}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+
+                  {gatewayEventsPage.canToggleExpand && (
+                    <Pressable
+                      testID="pcc-diag-gateway-events-toggle-btn"
+                      accessibilityRole="button"
+                      onPress={() => setGatewayEventsExpanded((prev) => !prev)}
+                      style={({ pressed }) => [
+                        drawerStyles.expandBtn,
+                        {
+                          borderColor: derived.borderSubtle,
+                          backgroundColor: theme.colors.surface2,
+                          opacity: pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name={gatewayEventsExpanded ? "ChevronUp" : "ChevronDown"}
+                        size={14}
+                        color={theme.colors.accent}
+                      />
+                      <Text style={[drawerStyles.btnLabel, { color: theme.colors.accent }]}>
+                        {gatewayEventsExpanded
+                          ? `收起至最近 ${DIAGNOSTICS_GATEWAY_EVENTS_DEFAULT_LIMIT} 条`
+                          : `展开全部 (${gatewayEventsPage.totalCount})`}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              )}
+            </View>
+
+            {/* 3. Magpie 退场与接管概览 */}
             <View
               style={[
                 drawerStyles.card,

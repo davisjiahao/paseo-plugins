@@ -14,6 +14,7 @@ import {
   providersDeleteAccountRpc,
   providersDeleteGroupRpc,
   providersDiscoverModelsRpc,
+  providersGatewayEventsRpc,
   providersListRpc,
   providersPreviewGroupRpc, // B1a：只读路由组干跑预览 RPC
   providersProbeDraftRpc, // B1a：未落盘供应商草稿连通性探测 RPC
@@ -41,8 +42,9 @@ import {
   validateAccountModes,
 } from "./helpers/upstream-request"; // 复用与网关一致的 URL/鉴权/目标绑定规则
 import type { OAuthService, ProvidersStore } from "./oauth/service"; // 引入状态存储与 OAuth 服务
-import { resolveRoutingGroupPlan } from "./router/gateway"; // 改动原因：复用网关共享路由计划解析纯函数；影响范围：providers/rpc.ts
-import type { ProvidersModuleOptions, StoredUpstreamAccount } from "./types"; // 引入持久化账号与模块选项结构
+import { type ProvidersGateway, resolveRoutingGroupPlan } from "./router/gateway"; // 改动原因：复用网关共享路由计划解析纯函数与网关流水句柄；影响范围：providers/rpc.ts
+import { validateSafeRegexPattern } from "./router/middleware"; // 引入统一安全正则校验（防语法错误与 ReDoS）
+import type { ProvidersModuleOptions, StoredRoutingGroup, StoredRoutingGroupMember, StoredUpstreamAccount } from "./types"; // 引入持久化账号、路由组与模块选项结构
 
 // 改动原因：实现 M1 全部管理面 RPC（pcc.providers.* 与 pcc.oauth.*）；业务背景：统一经 AccountCommitMutex 串行修改账号、保护凭据仅落 SecretsVault 且连通探测绝不偷偷变更启停态（03 §3.2B/§4.2.2 / TC-013..015）；影响范围：server/modules/providers/
 
@@ -171,11 +173,48 @@ function probeUpstreamAccount( // 对目标账号发起单次连通性探测（�
   });
 }
 
+function normalizeGroupMember(member: StoredRoutingGroupMember): StoredRoutingGroupMember { // 规范化路由组成员并仅保留已声明的可选扩展字段
+  return {
+    accountId: member.accountId,
+    upstreamModel: member.upstreamModel,
+    ...(member.weight !== undefined ? { weight: member.weight } : {}),
+    ...(member.rpmLimit !== undefined ? { rpmLimit: member.rpmLimit } : {}),
+    ...(member.tpmLimit !== undefined ? { tpmLimit: member.tpmLimit } : {}),
+    ...(member.maxConcurrency !== undefined ? { maxConcurrency: member.maxConcurrency } : {}),
+    ...(member.capabilities !== undefined &&
+    (member.capabilities.vision !== undefined || member.capabilities.maxContextTokens !== undefined)
+      ? {
+          capabilities: {
+            ...(member.capabilities.vision !== undefined ? { vision: member.capabilities.vision } : {}),
+            ...(member.capabilities.maxContextTokens !== undefined
+              ? { maxContextTokens: member.capabilities.maxContextTokens }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function toRoutingGroupView(g: StoredRoutingGroup) { // 序列化路由组只读视图（兼容缺省旧配置）
+  return {
+    groupId: g.groupId,
+    name: g.name,
+    modelAlias: g.modelAlias,
+    disabled: Boolean(g.disabled),
+    ...(g.strategy !== undefined ? { strategy: g.strategy } : {}),
+    ...(g.maxAttempts !== undefined ? { maxAttempts: g.maxAttempts } : {}),
+    ...(g.modelRewriteRules !== undefined ? { modelRewriteRules: g.modelRewriteRules.map((r) => ({ pattern: r.pattern, replacement: r.replacement })) } : {}),
+    ...(g.outboundPolicy !== undefined ? { outboundPolicy: { ...g.outboundPolicy, ...(g.outboundPolicy.customPatterns ? { customPatterns: [...g.outboundPolicy.customPatterns] } : {}) } } : {}),
+    members: g.members.map(normalizeGroupMember),
+  };
+}
+
 export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Providers 与 OAuth 管理面 RPC
   ctx: ModuleContext,
   store: ProvidersStore,
   oauth: OAuthService,
   options: ProvidersModuleOptions = {},
+  gateway?: ProvidersGateway,
 ): void {
   const { server } = ctx;
 
@@ -184,13 +223,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
     return {
       ok: true as const,
       accounts: section.accounts.map((acct) => store.toAccountView(acct)),
-      groups: section.groups.map((g) => ({
-        groupId: g.groupId,
-        name: g.name,
-        modelAlias: g.modelAlias,
-        disabled: Boolean(g.disabled), // 改动原因：显式映射路由组停用状态（旧配置缺省回落 false）；影响范围：providersListRpc
-        members: g.members.map((m) => ({ accountId: m.accountId, upstreamModel: m.upstreamModel })),
-      })),
+      groups: section.groups.map(toRoutingGroupView),
     };
   });
 
@@ -817,13 +850,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         if (options.onAfterUpsertGroupLock) { // 测试屏障钩子：拿锁后、进 store.mutate 前暂停
           await options.onAfterUpsertGroupLock(lockIds);
         }
-        let committed!: {
-          groupId: string;
-          name: string;
-          modelAlias: string;
-          disabled: boolean;
-          members: Array<{ accountId: string; upstreamModel: string }>;
-        };
+        let committed!: StoredRoutingGroup;
         await store.mutate((section) => {
           const accountById = new Map(section.accounts.map((a) => [a.accountId, a])); // 基于锁内最新快照建立账号索引
           for (const member of input.members) { // 1) 校验成员存在性
@@ -848,20 +875,69 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
           if (input.members.length === 0) { // 5) 拒绝保存新建或编辑后的空成员路由组
             throw new GroupValidationError("EMPTY_GROUP_MEMBERS", "路由组至少需要包含一个成员账号");
           }
+          // 6) 校验模型改写规则与出站脱敏自定义正则（防非法语法与 ReDoS）
+          for (const rule of input.modelRewriteRules ?? []) {
+            const checked = validateSafeRegexPattern(rule.pattern);
+            if (!checked.ok) {
+              throw new GroupValidationError("INVALID_REGEX_RULE", `模型改写规则正则无效: ${checked.reason}`);
+            }
+          }
+          for (const pattern of input.outboundPolicy?.customPatterns ?? []) {
+            const checked = validateSafeRegexPattern(pattern, { disallowEmptyMatch: true });
+            if (!checked.ok) {
+              throw new GroupValidationError("INVALID_REGEX_RULE", `出站脱敏自定义正则无效: ${checked.reason}`);
+            }
+          }
           const idx = section.groups.findIndex((g) => g.groupId === groupId);
-          const resolvedDisabled = input.disabled !== undefined ? input.disabled : (idx >= 0 ? Boolean(section.groups[idx]!.disabled) : false); // 新建默认 false；编辑省略保留原 disabled；显式传入覆盖
+          const prev = idx >= 0 ? section.groups[idx]! : undefined;
+          const resolvedDisabled = input.disabled !== undefined ? input.disabled : (prev ? Boolean(prev.disabled) : false); // 新建默认 false；编辑省略保留原 disabled；显式传入覆盖
+          const resolvedStrategy = input.strategy !== undefined ? input.strategy : prev?.strategy;
+          const resolvedMaxAttempts = input.maxAttempts !== undefined ? input.maxAttempts : prev?.maxAttempts;
+          const resolvedRewriteRules =
+            input.modelRewriteRules !== undefined
+              ? input.modelRewriteRules.length > 0
+                ? input.modelRewriteRules.map((r) => ({ pattern: r.pattern, replacement: r.replacement }))
+                : undefined
+              : prev?.modelRewriteRules;
+          const resolvedOutboundPolicy =
+            input.outboundPolicy !== undefined
+              ? {
+                  ...(input.outboundPolicy.redactionMode !== undefined ? { redactionMode: input.outboundPolicy.redactionMode } : {}),
+                  ...(input.outboundPolicy.customPatterns !== undefined && input.outboundPolicy.customPatterns.length > 0
+                    ? { customPatterns: [...input.outboundPolicy.customPatterns] }
+                    : {}),
+                  ...(input.outboundPolicy.systemPromptPrefix !== undefined && input.outboundPolicy.systemPromptPrefix.length > 0
+                    ? { systemPromptPrefix: input.outboundPolicy.systemPromptPrefix }
+                    : {}),
+                  ...(input.outboundPolicy.systemPromptSuffix !== undefined && input.outboundPolicy.systemPromptSuffix.length > 0
+                    ? { systemPromptSuffix: input.outboundPolicy.systemPromptSuffix }
+                    : {}),
+                  ...(input.outboundPolicy.defaultTemperature !== undefined
+                    ? { defaultTemperature: input.outboundPolicy.defaultTemperature }
+                    : {}),
+                  ...(input.outboundPolicy.defaultReasoningEffort !== undefined
+                    ? { defaultReasoningEffort: input.outboundPolicy.defaultReasoningEffort }
+                    : {}),
+                }
+              : prev?.outboundPolicy;
+          const hasOutboundPolicyKeys =
+            resolvedOutboundPolicy !== undefined && Object.keys(resolvedOutboundPolicy).length > 0;
           committed = {
             groupId,
             name: input.name,
             modelAlias: input.modelAlias,
             disabled: resolvedDisabled,
-            members: input.members.map((m) => ({ accountId: m.accountId, upstreamModel: m.upstreamModel })),
+            ...(resolvedStrategy !== undefined ? { strategy: resolvedStrategy } : {}),
+            ...(resolvedMaxAttempts !== undefined ? { maxAttempts: resolvedMaxAttempts } : {}),
+            ...(resolvedRewriteRules !== undefined ? { modelRewriteRules: resolvedRewriteRules } : {}),
+            ...(hasOutboundPolicyKeys ? { outboundPolicy: resolvedOutboundPolicy } : {}),
+            members: input.members.map(normalizeGroupMember),
           };
           if (idx >= 0) section.groups[idx] = committed;
           else section.groups.push(committed);
           return section;
         });
-        return committed;
+        return toRoutingGroupView(committed);
       });
       ctx.emitEvent("providers_changed", `group_upserted:${groupId}`);
       return { ok: true as const, group: saved };
@@ -1050,6 +1126,14 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       hasAliasCollision,
       ...(collisionModel !== undefined ? { collisionModel } : {}),
       duplicateIndices,
+    };
+  });
+
+  server.handle(providersGatewayEventsRpc, async (input) => { // 7.5 读取轻量内存态网关路由/Failover/脱敏流水摘要（最多 100 条）
+    return {
+      ok: true as const,
+      capacity: gateway ? gateway.eventBuffer.capacity : 100,
+      events: gateway ? gateway.getRecentEvents(input) : [],
     };
   });
 
