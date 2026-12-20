@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import Module, { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginComposer } from "@getpaseo/plugin/client";
-import {
-  registerSilentHandoffContributions,
-  SILENT_IN_PLACE_DISMISS_PILL_ID,
-  SILENT_IN_PLACE_PILL_ID,
-  type SilentHandoffClient,
+import type {
+  ChatFooterItemPropsLike,
+  SilentHandoffClient,
 } from "../client/silent-handoff";
 import {
   buildPreviousReplyCardData,
@@ -17,6 +17,7 @@ import {
 } from "../server/extractor";
 import {
   ArchiveScheduler,
+  classifyMainTurnWorkflowState,
   dismissSilentInPlaceHandoff,
   executeSilentInPlaceHandoff,
   getSilentHandoffState,
@@ -40,7 +41,13 @@ import {
   getSilentHandoffStateRpc,
   type SilentHandoffStateSnapshot,
 } from "../shared/rpc";
-import { DEFAULT_SETTINGS, type ContextHandoffSettings } from "../shared/settings";
+import {
+  allowsSilentMainHandoff,
+  contextHandoffSettingsSchema,
+  DEFAULT_SETTINGS,
+  resolveMainHandoffTriggerMode,
+  type ContextHandoffSettings,
+} from "../shared/settings";
 import {
   HANDOFF_NOTICE_KIND,
   HANDOFF_PREVIOUS_REPLY_KIND,
@@ -52,6 +59,94 @@ import {
 async function makeTempDir(prefix: string): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
+
+interface RenderedElement {
+  type: unknown;
+  props: Record<string, unknown>;
+}
+
+const MOCK_THEME = {
+  mode: "dark" as const,
+  colors: {
+    surface0: "#0f1115",
+    surface1: "#181b21",
+    surface2: "#1f242d",
+    border: "#2a2f3a",
+    foreground: "#e6ebf2",
+    foregroundMuted: "#8b949e",
+    accent: "#3b82f6",
+    accentForeground: "#ffffff",
+    statusSuccess: "#22c55e",
+    statusWarning: "#f59e0b",
+    statusDanger: "#ef4444",
+    statusInfo: "#38bdf8",
+  },
+} as unknown as PluginTheme;
+
+function collectTree(node: unknown): { texts: string[]; elements: RenderedElement[] } {
+  const texts: string[] = [];
+  const elements: RenderedElement[] = [];
+  const visit = (cur: unknown) => {
+    if (cur === null || cur === undefined || typeof cur === "boolean") return;
+    if (typeof cur === "string" || typeof cur === "number") {
+      texts.push(String(cur));
+      return;
+    }
+    if (Array.isArray(cur)) {
+      for (const child of cur) visit(child);
+      return;
+    }
+    if (typeof cur === "object" && "type" in cur && "props" in cur) {
+      const el = cur as RenderedElement;
+      elements.push(el);
+      visit(el.props.children);
+    }
+  };
+  visit(node);
+  return { texts, elements };
+}
+
+/** 在 Node 测试环境下以轻量 React Native 替身加载真实 client/silent-handoff.tsx 模块。 */
+function loadSilentHandoffModule() {
+  const req = createRequire(import.meta.url);
+  const modInternals = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const originalLoad = modInternals._load;
+  const jsxFactory = (type: unknown, props: Record<string, unknown> | null) => ({
+    type,
+    props: props ?? {},
+  });
+  modInternals._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
+    if (request === "react-native") {
+      return { View: "View", Text: "Text", Pressable: "Pressable" };
+    }
+    if (request === "react/jsx-runtime" || request === "react/jsx-dev-runtime") {
+      return { jsx: jsxFactory, jsxs: jsxFactory, jsxDEV: jsxFactory, Fragment: "Fragment" };
+    }
+    if (request === "@getpaseo/plugin/client/ui") {
+      return {
+        Icon: "Icon",
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  const absPath = path.resolve(import.meta.dirname, "../client/silent-handoff.tsx");
+  delete req.cache[absPath];
+  try {
+    return req(absPath) as typeof import("../client/silent-handoff");
+  } finally {
+    modInternals._load = originalLoad;
+  }
+}
+
+const {
+  registerSilentHandoffContributions,
+  SILENT_IN_PLACE_DISMISS_PILL_ID,
+  SILENT_IN_PLACE_FOOTER_ID,
+  SILENT_IN_PLACE_PILL_ID,
+} = loadSilentHandoffModule();
 
 interface MockAgentState {
   snapshot: AgentSnapshotLike;
@@ -196,12 +291,52 @@ function makeTurnEvent(
 }
 
 describe("silentMainHandoff settings & single-source eligibility", () => {
-  it("defaults silentMainHandoff to false and gates strictly on main + completed + non-midturn", () => {
+  it("defaults mainHandoffTriggerMode to smart, preserves legacy silentMainHandoff compat, and enforces strict invariants", () => {
+    assert.equal(DEFAULT_SETTINGS.mainHandoffTriggerMode, "smart");
     assert.equal(DEFAULT_SETTINGS.silentMainHandoff, false);
+
+    // 配置向后兼容解析矩阵
+    assert.equal(resolveMainHandoffTriggerMode({ silentMainHandoff: false }), "smart");
+    assert.equal(resolveMainHandoffTriggerMode({ silentMainHandoff: true }), "silent");
+    assert.equal(
+      resolveMainHandoffTriggerMode(contextHandoffSettingsSchema.parse({ silentMainHandoff: true })),
+      "silent",
+    );
+    assert.equal(
+      resolveMainHandoffTriggerMode(contextHandoffSettingsSchema.parse({ silentMainHandoff: false })),
+      "smart",
+    );
+    assert.equal(
+      resolveMainHandoffTriggerMode({ mainHandoffTriggerMode: "smart", silentMainHandoff: false }),
+      "smart",
+    );
+    assert.equal(
+      resolveMainHandoffTriggerMode({ mainHandoffTriggerMode: "auto", silentMainHandoff: true }),
+      "auto",
+    );
+    assert.equal(
+      resolveMainHandoffTriggerMode({ mainHandoffTriggerMode: "silent", silentMainHandoff: false }),
+      "silent",
+    );
+
+    // allowsSilentMainHandoff 矩阵
+    assert.equal(allowsSilentMainHandoff({ mainHandoffTriggerMode: "smart", silentMainHandoff: false }), true);
+    assert.equal(allowsSilentMainHandoff({ mainHandoffTriggerMode: "silent", silentMainHandoff: false }), true);
+    assert.equal(allowsSilentMainHandoff({ silentMainHandoff: true }), true);
+    assert.equal(allowsSilentMainHandoff({ silentMainHandoff: false }), true);
+    assert.equal(allowsSilentMainHandoff({ mainHandoffTriggerMode: "auto", silentMainHandoff: false }), false);
+    assert.equal(allowsSilentMainHandoff({ mainHandoffTriggerMode: "auto", silentMainHandoff: true }), false);
+
+    // 单一事实源不变量：silent 模式正常完成回合走静默；auto 恒 false；subagent / failed / canceled / midTurn 恒 false
     assert.equal(
       shouldUseSilentMainHandoff({ settings: { silentMainHandoff: true }, role: "main", outcomeKind: "completed", isMidTurnTriggered: false }),
       true,
     );
+    assert.equal(
+      shouldUseSilentMainHandoff({ settings: { mainHandoffTriggerMode: "auto", silentMainHandoff: true }, role: "main", outcomeKind: "completed", isMidTurnTriggered: false }),
+      false,
+    );
+    // 无时间线证据时（空回复）smart 模式保守返回 false 自动续跑
     assert.equal(
       shouldUseSilentMainHandoff({ settings: { silentMainHandoff: false }, role: "main", outcomeKind: "completed", isMidTurnTriggered: false }),
       false,
@@ -211,12 +346,249 @@ describe("silentMainHandoff settings & single-source eligibility", () => {
       false,
     );
     assert.equal(
+      shouldUseSilentMainHandoff({
+        settings: { mainHandoffTriggerMode: "smart", silentMainHandoff: false },
+        role: "subagent",
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        workflowState: "settled",
+      }),
+      false,
+    );
+    assert.equal(
       shouldUseSilentMainHandoff({ settings: { silentMainHandoff: true }, role: "main", outcomeKind: "canceled", isMidTurnTriggered: false }),
+      false,
+    );
+    assert.equal(
+      shouldUseSilentMainHandoff({ settings: { silentMainHandoff: true }, role: "main", outcomeKind: "failed", isMidTurnTriggered: false }),
       false,
     );
     assert.equal(
       shouldUseSilentMainHandoff({ settings: { silentMainHandoff: true }, role: "main", outcomeKind: "completed", isMidTurnTriggered: true }),
       false,
+    );
+  });
+
+  it("classifyMainTurnWorkflowState accurately separates settled vs in_progress across 10 real-world scenarios", () => {
+    // 1) 20:46 同构已交付收口（全 [x] todo + 汇报已全部落地）-> settled
+    const delivered2046Entries = [
+      makeEntry(1, "t1", { type: "user_message", text: "落地并验证方案 A" }),
+      makeEntry(2, "t1", {
+        type: "todo",
+        items: [
+          { text: "实现配置升级", completed: true, status: "completed" },
+          { text: "执行全量回归验证", completed: true, status: "completed" },
+        ],
+      }),
+      makeEntry(3, "t1", {
+        type: "assistant_message",
+        text: "**已全部落地并验证通过**，全部 350 条测试 0 fail。如需继续优化或提交请告知。",
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: delivered2046Entries,
+        turnId: "t1",
+      }),
+      "settled",
+    );
+
+    // 2) 带未完成 todo 但末段明确等待用户拍板/审批 -> settled
+    const waitingPlanApproval = [
+      makeEntry(1, "t1", {
+        type: "todo",
+        items: [
+          { text: "出方案对比", completed: true, status: "completed" },
+          { text: "写代码实现", completed: false, status: "pending" },
+        ],
+      }),
+      makeEntry(2, "t1", {
+        type: "assistant_message",
+        text: "方案 A/B 对比见上表，**请您拍板确认是否开始执行方案 A**。",
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: waitingPlanApproval,
+        turnId: "t1",
+      }),
+      "settled",
+    );
+
+    // 3) 普通问答（无 todo、无继续推进信号）-> settled
+    const ordinaryQa = [
+      makeEntry(1, "t1", { type: "user_message", text: "解释一下 Paseo ChatFooterItem 的挂载位置" }),
+      makeEntry(2, "t1", {
+        type: "assistant_message",
+        text: "ChatFooterItem 渲染在滚动聊天区底部、输入框与审批卡上方，占满聊天列宽度。",
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: ordinaryQa,
+        turnId: "t1",
+      }),
+      "settled",
+    );
+
+    // 4) 带未完成 todo 且正在推进中（无等待用户确认信号）-> in_progress
+    const unfinishedTodoWorking = [
+      makeEntry(1, "t1", {
+        type: "todo",
+        items: [
+          { text: "修改服务端引擎", completed: true, status: "completed" },
+          { text: "修改客户端 UI", completed: false, status: "in_progress" },
+        ],
+      }),
+      makeEntry(2, "t1", {
+        type: "assistant_message",
+        text: "服务端引擎改动已完成，编译通过。",
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: unfinishedTodoWorking,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+
+    // 5) 350K 盘中强刹 / failed / canceled -> in_progress
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: true,
+        entries: delivered2046Entries,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "failed",
+        isMidTurnTriggered: false,
+        entries: delivered2046Entries,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "canceled",
+        isMidTurnTriggered: false,
+        entries: delivered2046Entries,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+
+    // 6) 无 todo 但末段明确声明自动继续推进 -> in_progress
+    const explicitContinuing = [
+      makeEntry(1, "t1", {
+        type: "assistant_message",
+        text: "定位到根因在路由表，接下来我将立即修复并补齐单测。",
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: explicitContinuing,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+
+    // 7) 空回复（本轮无非空 assistant_message）-> in_progress
+    const emptyReply = [
+      makeEntry(1, "t1", { type: "user_message", text: "跑一下验证" }),
+      makeEntry(2, "t1", { type: "assistant_message", text: "   \n  " }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: emptyReply,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+
+    // 8) 本轮仍有 running / pending 的 tool_call -> in_progress
+    const pendingToolCall = [
+      makeEntry(1, "t1", { type: "tool_call", name: "run_checks", status: "running" }),
+      makeEntry(2, "t1", { type: "assistant_message", text: "已提交执行，请等待结果。" }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: pendingToolCall,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+
+    // 9) 超过 1200 字前旧段落出现「未完待续」引用，末尾窗口明确已收口 -> settled
+    const oldQuotedSignal = [
+      makeEntry(1, "t1", {
+        type: "assistant_message",
+        text: `历史日志引用：未完待续，接下来我将继续排查。\n${"说明文档正文内容。".repeat(200)}\n本次分析已全部完成，请确认是否采纳。`,
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: oldQuotedSignal,
+        turnId: "t1",
+      }),
+      "settled",
+    );
+
+    // 10) 无 entries 时优雅回退 tailEntries
+    assert.equal(
+      shouldUseSilentMainHandoff({
+        settings: { mainHandoffTriggerMode: "smart", silentMainHandoff: false },
+        role: "main",
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        tailEntries: ordinaryQa,
+        turnId: "t1",
+      }),
+      true,
+    );
+
+    // 11) CR P1-1 回归：存在未完成 todo 且末段含阶段性完成词组（均已完成/已提交至）但无等待用户拍板信号 -> 必须保持 in_progress，绝不中断多步续跑
+    const interimStageCompleteWithUnfinishedTodo = [
+      makeEntry(1, "t1", {
+        type: "todo",
+        items: [
+          { text: "步骤 1-2：后端改动与单测", completed: true, status: "completed" },
+          { text: "步骤 3：前端组件适配", completed: false, status: "in_progress" },
+        ],
+      }),
+      makeEntry(2, "t1", {
+        type: "assistant_message",
+        text: "后端接口与单测均已完成，已提交至开发分支，开始修改前端组件。",
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: interimStageCompleteWithUnfinishedTodo,
+        turnId: "t1",
+      }),
+      "in_progress",
     );
   });
 
@@ -1285,7 +1657,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     ctrl.dispose();
   });
 
-  it("Default auto-continue mode (silentMainHandoff=false): in-place auto-switches with anti-repetition prompt and no previous-reply card", async () => {
+  it("Auto mode (mainHandoffTriggerMode=auto): in-place auto-switches with anti-repetition prompt and no previous-reply card", async () => {
     const dir = await makeTempDir("ch-auto-inplace-");
     const store = new HandoffStateStore(dir);
     const switches: Array<Record<string, unknown>> = [];
@@ -1295,7 +1667,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       model: "gemini-4-neon",
       cwd: "/repo/app",
       workspaceId: "ws-1",
-      title: "默认自动原地交接",
+      title: "强制自动原地交接",
       currentModeId: "default",
       thinkingOptionId: "high",
       persistence: { sessionId: "sess-auto-1" },
@@ -1340,6 +1712,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       thresholdEnvFile: null,
       getSettings: () => ({
         ...DEFAULT_SETTINGS,
+        mainHandoffTriggerMode: "auto",
         mainHandoffStrategy: "auto",
         mainHandoffProviderModel: "codex/gpt-6.3-astra",
         mainHandoffThinkingOptionId: "high",
@@ -1379,7 +1752,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     scheduler.dispose();
   });
 
-  it("Default auto-continue mode (silentMainHandoff=false): new-session auto-sends prompt and appends redacted <=56KB previous-reply card idempotently", async () => {
+  it("Auto mode (mainHandoffTriggerMode=auto): new-session auto-sends prompt and appends redacted <=56KB previous-reply card idempotently", async () => {
     const dir = await makeTempDir("ch-auto-new-");
     const store = new HandoffStateStore(dir);
     const mainSnap: AgentSnapshotLike = {
@@ -1388,7 +1761,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       model: "gemini-4-neon",
       cwd: "/repo/app",
       workspaceId: "ws-1",
-      title: "默认自动新建接力",
+      title: "强制自动新建接力",
       currentModeId: "auto",
       labels: {},
       lastUsage: { contextWindowUsedTokens: 280_000 },
@@ -1412,7 +1785,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       store,
       env: {},
       thresholdEnvFile: null,
-      getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffTriggerMode: "auto", mainHandoffStrategy: "new-session" }),
     };
 
     await handleAgentTurnAfter(deps, makeTurnEvent(mainSnap, "t1"), paseo);
@@ -1443,7 +1816,152 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     assert.equal(succ.appendedItems.filter((i) => i.kind === HANDOFF_PREVIOUS_REPLY_KIND).length, 1);
   });
 
-  it("Default auto-continue mode (silentMainHandoff=false): returns empty getSilentHandoffState, clears residual pendingSilentInPlace, and removes mounted client pills", async () => {
+  it("Smart mode end-to-end: settled turn enters silent ready with 0 LLM switches, consecutive settled turns dedupe ready card, and subsequent in_progress turn auto-clears pending and switches", async () => {
+    const dir = await makeTempDir("ch-smart-e2e-");
+    const store = new HandoffStateStore(dir);
+    let broadcastCount = 0;
+    const switches: Array<Record<string, unknown>> = [];
+    const scheduledSwitchFns: Array<() => void> = [];
+    const scheduler = new ArchiveScheduler({
+      setTimeoutFn: (fn) => {
+        scheduledSwitchFns.push(fn);
+        return scheduledSwitchFns.length;
+      },
+      clearTimeoutFn: () => undefined,
+    });
+    let resolveSwitch!: () => void;
+    const switchDone = new Promise<void>((resolve) => {
+      resolveSwitch = resolve;
+    });
+
+    const mainSnap: AgentSnapshotLike = {
+      id: "main-smart-e2e",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/repo/app",
+      workspaceId: "ws-1",
+      title: "方案 A 智能分流端到端",
+      currentModeId: "default",
+      thinkingOptionId: "high",
+      persistence: { sessionId: "sess-smart-1" },
+      labels: {},
+      lastUsage: { contextWindowUsedTokens: 295_000 },
+      archivedAt: null,
+      activeTurn: null,
+    };
+    const mainState: MockAgentState = {
+      snapshot: mainSnap,
+      timeline: [
+        makeEntry(1, "t1", { type: "user_message", text: "落地并验证本次重构" }),
+        makeEntry(2, "t1", {
+          type: "todo",
+          items: [
+            { text: "修改代码", completed: true, status: "completed" },
+            { text: "运行单测", completed: true, status: "completed" },
+          ],
+        }),
+        makeEntry(3, "t1", {
+          type: "assistant_message",
+          text: "全部改动已落地并验证通过，请确认是否推送。",
+        }),
+      ],
+      commands: [],
+      sentMessages: [],
+      appendedItems: [],
+      archived: false,
+    };
+    const { paseo } = createMockPaseo({
+      agents: { "main-smart-e2e": mainState },
+      availableProviders: [{ provider: "codex", available: true }],
+      providerModes: { codex: [{ id: "auto" }, { id: "default" }] },
+      providerModels: { codex: [{ id: "gpt-6.3-astra", isSelectable: true, thinkingOptions: [{ id: "high" }] }] },
+    });
+    const deps: HandoffEngineDeps = {
+      store,
+      scheduler,
+      env: {},
+      thresholdEnvFile: null,
+      getSettings: () => ({
+        ...DEFAULT_SETTINGS,
+        mainHandoffTriggerMode: "smart",
+        silentMainHandoff: false,
+        mainHandoffStrategy: "auto",
+        mainHandoffProviderModel: "codex/gpt-6.3-astra",
+        mainHandoffThinkingOptionId: "high",
+      }),
+      onSilentHandoffStateChange: () => {
+        broadcastCount += 1;
+      },
+      executeInPlaceSwitch: async (_id, params) => {
+        switches.push(params as unknown as Record<string, unknown>);
+        resolveSwitch();
+        return {
+          ok: true as const,
+          deliveryStatus: "queued" as const,
+          outcome: { ok: true, agent: { id: "main-smart-e2e", provider: params.provider, model: params.model } },
+        } as Awaited<ReturnType<NonNullable<HandoffEngineDeps["executeInPlaceSwitch"]>>>;
+      },
+    };
+
+    // 1) 第 1 轮已收口（20:46 同构全 [x] todo）：进入静默待切，0 次 switchAgentProvider，写 1 张 ready 卡，且 getSilentHandoffState 在 smart 下不返回空
+    await handleAgentTurnAfter(deps, makeTurnEvent(mainSnap, "t1"), paseo);
+    assert.equal(switches.length, 0);
+    assert.equal(scheduledSwitchFns.length, 0);
+    const state1 = await store.getAgentState("main-smart-e2e");
+    assert.equal(state1.pendingSilentInPlace?.sourceTurnId, "t1");
+    assert.equal(state1.pendingSilentInPlace?.usedTokens, 295_000);
+    assert.equal(
+      mainState.appendedItems.filter((i) => i.kind === IN_PLACE_HANDOFF_NOTICE_KIND && i.data.status === "ready").length,
+      1,
+    );
+    const smartSnapshot = await getSilentHandoffState(deps);
+    assert.equal(smartSnapshot.pendingInPlace.length, 1);
+    assert.equal(smartSnapshot.pendingInPlace[0]!.agentId, "main-smart-e2e");
+    assert.equal(smartSnapshot.pendingInPlace[0]!.sourceTurnId, "t1");
+
+    // 2) 第 2 轮用户无视底部条继续普通聊了一轮且仍已收口：刷新 pendingSilentInPlace（t2 / 310K）并广播，但绝不重复刷 ready 卡片！
+    const broadcastsBeforeT2 = broadcastCount;
+    mainSnap.lastUsage = { contextWindowUsedTokens: 310_000 };
+    mainState.timeline.push(
+      makeEntry(4, "t2", { type: "user_message", text: "再问个小问题，这个配置默认值是什么？" }),
+      makeEntry(5, "t2", { type: "assistant_message", text: "默认值为 smart，按需可以切到 auto 或 silent。" }),
+    );
+    await handleAgentTurnAfter(deps, makeTurnEvent(mainSnap, "t2"), paseo);
+    assert.equal(switches.length, 0);
+    const state2 = await store.getAgentState("main-smart-e2e");
+    assert.equal(state2.pendingSilentInPlace?.sourceTurnId, "t2");
+    assert.equal(state2.pendingSilentInPlace?.usedTokens, 310_000);
+    assert.ok(broadcastCount > broadcastsBeforeT2);
+    assert.equal(
+      mainState.appendedItems.filter((i) => i.kind === IN_PLACE_HANDOFF_NOTICE_KIND && i.data.status === "ready").length,
+      1,
+      "consecutive settled turns must NOT spam duplicate ready cards",
+    );
+
+    // 3) 第 3 轮用户发起多步任务判为 in_progress（带未完成 todo）：自动清理旧 pendingSilentInPlace 并立即原地切换续跑
+    mainSnap.lastUsage = { contextWindowUsedTokens: 325_000 };
+    mainState.timeline.push(
+      makeEntry(6, "t3", { type: "user_message", text: "开始执行三步大重构" }),
+      makeEntry(7, "t3", {
+        type: "todo",
+        items: [
+          { text: "步骤 1：改协议", completed: true, status: "completed" },
+          { text: "步骤 2：改服务端", completed: false, status: "in_progress" },
+          { text: "步骤 3：补回归测试", completed: false, status: "pending" },
+        ],
+      }),
+      makeEntry(8, "t3", { type: "assistant_message", text: "步骤 1 已完成，继续推进后续步骤。" }),
+    );
+    await handleAgentTurnAfter(deps, makeTurnEvent(mainSnap, "t3"), paseo);
+    assert.equal((await store.getAgentState("main-smart-e2e")).pendingSilentInPlace, undefined);
+    assert.equal(scheduledSwitchFns.length, 1);
+    scheduledSwitchFns[0]!();
+    await switchDone;
+    assert.equal(switches.length, 1);
+    scheduler.dispose();
+  });
+
+  it("Auto mode (mainHandoffTriggerMode=auto): returns empty getSilentHandoffState, clears residual pendingSilentInPlace, and removes mounted client pills", async () => {
     const dir = await makeTempDir("ch-auto-clear-");
     const store = new HandoffStateStore(dir);
     let broadcastCount = 0;
@@ -1527,11 +2045,11 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       store,
       env: {},
       thresholdEnvFile: null,
-      getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffStrategy: "new-session" }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffTriggerMode: "auto", mainHandoffStrategy: "new-session" }),
       onSilentHandoffStateChange: () => { broadcastCount += 1; },
     };
 
-    // 1. silentMainHandoff=false 时 getSilentHandoffState 返回空列表，但保留 epochId 与 revision
+    // 1. mainHandoffTriggerMode=auto 时 getSilentHandoffState 返回空列表，但保留 epochId 与 revision
     const snap = await getSilentHandoffState(deps);
     assert.equal(snap.epochId, store.silentStateEpochId);
     assert.equal(typeof snap.revision, "number");
@@ -1629,11 +2147,265 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     });
     assert.equal(pills.has(`main-pill-1:${SILENT_IN_PLACE_PILL_ID}`), true);
 
-    // 将 silentMainHandoff 切回 false 后重新渲染 bridge -> 立即清掉所有静默 Pill
-    currentSettings = { ...DEFAULT_SETTINGS, silentMainHandoff: false };
+    // 将 mainHandoffTriggerMode 切为 auto 后重新渲染 bridge -> 立即清掉所有静默 Pill
+    currentSettings = { ...DEFAULT_SETTINGS, mainHandoffTriggerMode: "auto", silentMainHandoff: false };
     bridgeHolder.fn({ workspaceId: "ws-1", agentId: "main-pill-1" });
     assert.equal(pills.has(`main-pill-1:${SILENT_IN_PLACE_PILL_ID}`), false);
     assert.equal(pills.has(`main-pill-1:${SILENT_IN_PLACE_DISMISS_PILL_ID}`), false);
+    ctrl.dispose();
+  });
+
+  it("SilentInPlaceChatFooter: prefers addChatFooterItem without registering ComposerPill, adapts to draft & mobile touch targets, handles switch/draft guard/dismiss", async () => {
+    let pillAddCalls = 0;
+    let footerId = "";
+    let footerComponent: ((props: ChatFooterItemPropsLike) => unknown) | null = null;
+    let subPush: ((s: SilentHandoffStateSnapshot) => void) | null = null;
+    const toasts: Array<{ message: string; variant?: string }> = [];
+    const rpcCalls: Array<{ name: string; input: unknown }> = [];
+    let executeHandler: (input: unknown) => Promise<unknown> = async () => ({
+      ok: true,
+      agentId: "main-footer-1",
+      mode: "native_switch",
+    });
+
+    const comp = {
+      context: "agent" as const,
+      prompt: "",
+      attachments: [] as Array<{ sourceId: string; item: { id: string } }>,
+      setPrompt(v: string) {
+        this.prompt = v;
+      },
+      addAttachment() {},
+      async focus() {},
+      agent: { provider: "antigravity", model: "gemini-4-neon" },
+    };
+
+    let currentSettings: ContextHandoffSettings = {
+      ...DEFAULT_SETTINGS,
+      mainHandoffTriggerMode: "smart",
+      silentMainHandoff: false,
+    };
+
+    const client = {
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [{ agent: { id: "main-footer-1", workspaceId: "ws-1", status: "idle", archivedAt: null } }],
+          }),
+        },
+      },
+      composers: ({ agentId }: { agentId?: string }) => (agentId === "main-footer-1" ? [comp] : []),
+      addComposerPill: () => {
+        pillAddCalls += 1;
+        return { update() {}, remove() {} };
+      },
+      addComposerItem: () => () => undefined,
+      addChatFooterItem: ({ id, Component }: { id: string; Component: (props: ChatFooterItemPropsLike) => unknown }) => {
+        footerId = id;
+        footerComponent = Component;
+        return () => undefined;
+      },
+      subscribe: (_c: unknown, _i: unknown, onEvent: (s: SilentHandoffStateSnapshot) => void) => {
+        subPush = onEvent;
+        return Object.assign(() => undefined, { ready: Promise.resolve(), release: async () => undefined });
+      },
+      rpc: async (contract: { name: string }, input: unknown) => {
+        rpcCalls.push({ name: contract.name, input });
+        if (contract.name === getSilentHandoffStateRpc.name) {
+          return { epochId: "e-footer", revision: 0, pendingNewSessions: [], pendingInPlace: [] };
+        }
+        if (contract.name === executeSilentInPlaceHandoffRpc.name) {
+          return executeHandler(input);
+        }
+        if (contract.name === dismissSilentInPlaceHandoffRpc.name) {
+          return { ok: true, dismissed: true };
+        }
+        return {};
+      },
+    } as unknown as SilentHandoffClient;
+
+    let tickState = 0;
+    const ctrl = registerSilentHandoffContributions(client, {
+      hooks: {
+        useComposers: ((selector: { agentId?: string }) =>
+          selector.agentId === "main-footer-1" ? [comp] : []) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useComposers?: infer C } ? C : never,
+        useSettings: (() => ({
+          status: "ready",
+          revision: "1",
+          values: currentSettings,
+          saving: false,
+          saveError: null,
+          save: async () => true,
+          reset: async () => true,
+          reload: async () => undefined,
+        })) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useSettings?: infer S } ? S : never,
+        useToast: () => ({
+          show: (message: string, opts?: { variant?: string }) => { toasts.push({ message, variant: opts?.variant }); },
+          error: (message: string) => { toasts.push({ message, variant: "error" }); },
+        }),
+        useEffect: (fn) => { fn(); },
+        useState: ((init: unknown) => [tickState, (v: unknown) => { tickState = typeof v === "function" ? (v as (n: number) => number)(tickState) : Number(v); }]) as unknown as typeof import("react").useState,
+      },
+    });
+
+    assert.equal(footerId, SILENT_IN_PLACE_FOOTER_ID);
+    assert.equal(ctrl.hasChatFooter(), true);
+    assert.ok(footerComponent);
+
+    const renderFooter = (compact: boolean, agentId = "main-footer-1") =>
+      footerComponent!({
+        theme: MOCK_THEME,
+        host: { id: "local", label: "Local" },
+        layout: { compact, platform: compact ? "ios" : "web" },
+        agentId,
+      });
+
+    // 无待切时返回 null（0px 占位）
+    assert.equal(renderFooter(false), null);
+
+    // 推送待切快照（301K），且绝对不调用 addComposerPill（防挤爆移动端输入框上方 Pill 栏）
+    subPush!({
+      epochId: "e-footer",
+      revision: 1,
+      pendingNewSessions: [],
+      pendingInPlace: [
+        {
+          agentId: "main-footer-1",
+          mode: "native_switch",
+          sourceTurnId: "t1",
+          targetProviderModel: "codex/gpt-6.3-astra",
+          usedTokens: 301_000,
+          handoffFilePath: "/tmp/h.md",
+          createdAt: "2026-12-20T01:00:00.000Z",
+        },
+      ],
+    });
+    assert.equal(pillAddCalls, 0);
+    assert.equal(ctrl.getPendingInPlace("main-footer-1")?.usedTokens, 301_000);
+
+    // 非目标会话返回 null
+    assert.equal(renderFooter(false, "other-agent"), null);
+
+    // 空草稿：桌面端展示「立即切换」+「忽略」；移动端 compact 展示精简文案且按钮热区 >=44px（minHeight 36 + hitSlop 4*2）
+    const desktopEmptyTree = collectTree(renderFooter(false));
+    assert.ok(desktopEmptyTree.texts.some((t) => t.includes("301K 摘要已备 · 输入新消息后点「切换并发送」合为一轮")));
+    assert.ok(desktopEmptyTree.texts.includes("立即切换"));
+    assert.ok(desktopEmptyTree.texts.includes("忽略"));
+
+    const mobileEmptyTree = collectTree(renderFooter(true));
+    assert.ok(mobileEmptyTree.texts.some((t) => t.includes("301K 已备 · 打字后点切换")));
+    const mobileButtons = mobileEmptyTree.elements.filter((e) => e.type === "Pressable");
+    assert.equal(mobileButtons.length, 2);
+    for (const btn of mobileButtons) {
+      const style = btn.props.style as Record<string, unknown>;
+      const hs = btn.props.hitSlop as { top: number; bottom: number };
+      assert.equal(style.minHeight, 36);
+      assert.ok(36 + hs.top + hs.bottom >= 44);
+    }
+
+    // 非空草稿：切换为「切换并发送」；点击后携带草稿调 RPC，草稿未变则清空
+    comp.prompt = "请顺便把 E2E 日志也检查一下";
+    const desktopDraftTree = collectTree(renderFooter(false));
+    assert.ok(desktopDraftTree.texts.some((t) => t.includes("301K 摘要已备 · 携带当前输入合为一轮")));
+    assert.ok(desktopDraftTree.texts.includes("切换并发送"));
+    const mobileDraftTree = collectTree(renderFooter(true));
+    assert.ok(mobileDraftTree.texts.some((t) => t.includes("301K 已备 · 携当前输入切换")));
+    const switchBtn = desktopDraftTree.elements.find(
+      (e) => e.type === "Pressable" && e.props.accessibilityLabel === "切换并发送",
+    );
+    assert.ok(switchBtn);
+    (switchBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+    const execCall = rpcCalls.find((c) => c.name === executeSilentInPlaceHandoffRpc.name);
+    assert.ok(execCall);
+    assert.deepEqual(execCall.input, {
+      agentId: "main-footer-1",
+      userMessage: "请顺便把 E2E 日志也检查一下",
+      expectedTurnId: "t1",
+    });
+    assert.equal(comp.prompt, "");
+    assert.equal(renderFooter(false), null);
+
+    // 再次推入待切，测试草稿在等待 RPC 期间被改写时不清空新草稿
+    comp.prompt = "原草稿";
+    subPush!({
+      epochId: "e-footer",
+      revision: 2,
+      pendingNewSessions: [],
+      pendingInPlace: [
+        {
+          agentId: "main-footer-1",
+          mode: "native_switch",
+          sourceTurnId: "t2",
+          targetProviderModel: "codex/gpt-6.3-astra",
+          usedTokens: 305_000,
+          handoffFilePath: "/tmp/h2.md",
+          createdAt: "2026-12-20T01:02:00.000Z",
+        },
+      ],
+    });
+    executeHandler = async () => {
+      comp.prompt = "等待期间用户改写的新草稿";
+      return { ok: true, agentId: "main-footer-1", mode: "native_switch" };
+    };
+    const draftTree2 = collectTree(renderFooter(false));
+    const switchBtn2 = draftTree2.elements.find(
+      (e) => e.type === "Pressable" && e.props.accessibilityLabel === "切换并发送",
+    );
+    (switchBtn2!.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(comp.prompt, "等待期间用户改写的新草稿");
+
+    // 再次推入待切，测试点击「忽略」清 pending、弹轻提示并返回 null
+    subPush!({
+      epochId: "e-footer",
+      revision: 3,
+      pendingNewSessions: [],
+      pendingInPlace: [
+        {
+          agentId: "main-footer-1",
+          mode: "compact_resume",
+          sourceTurnId: "t3",
+          targetProviderModel: "legacy/gemini-4-neon",
+          usedTokens: 308_000,
+          handoffFilePath: "/tmp/h3.md",
+          createdAt: "2026-12-20T01:03:00.000Z",
+        },
+      ],
+    });
+    const dismissTree = collectTree(renderFooter(false));
+    const dismissBtn = dismissTree.elements.find(
+      (e) => e.type === "Pressable" && e.props.accessibilityLabel === "忽略本次待切交接",
+    );
+    assert.ok(dismissBtn);
+    (dismissBtn.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ctrl.hasPendingInPlace("main-footer-1"), false);
+    assert.equal(renderFooter(false), null);
+    assert.ok(rpcCalls.some((c) => c.name === dismissSilentInPlaceHandoffRpc.name));
+    assert.ok(toasts.some((t) => t.message.includes("已忽略本次待切交接")));
+
+    // 再次推入待切，切设置到 auto 模式时立即隐藏（返回 null）
+    subPush!({
+      epochId: "e-footer",
+      revision: 4,
+      pendingNewSessions: [],
+      pendingInPlace: [
+        {
+          agentId: "main-footer-1",
+          mode: "native_switch",
+          sourceTurnId: "t4",
+          targetProviderModel: "codex/gpt-6.3-astra",
+          usedTokens: 312_000,
+          handoffFilePath: "/tmp/h4.md",
+          createdAt: "2026-12-20T01:04:00.000Z",
+        },
+      ],
+    });
+    assert.notEqual(renderFooter(false), null);
+    currentSettings = { ...DEFAULT_SETTINGS, mainHandoffTriggerMode: "auto", silentMainHandoff: false };
+    assert.equal(renderFooter(false), null);
+
     ctrl.dispose();
   });
 
@@ -1684,14 +2456,14 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       },
     } as unknown as SilentHandoffClient;
 
-    let silentSettingEnabled = true;
+    let triggerMode: "smart" | "auto" | "silent" = "silent";
     const ctrl = registerSilentHandoffContributions(client, {
       hooks: {
         useComposers: (() => [comp]) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useComposers?: infer C } ? C : never,
         useSettings: (() => ({
           status: "ready",
           revision: "1",
-          values: { ...DEFAULT_SETTINGS, silentMainHandoff: silentSettingEnabled },
+          values: { ...DEFAULT_SETTINGS, mainHandoffTriggerMode: triggerMode, silentMainHandoff: triggerMode === "silent" },
           saving: false,
           saveError: null,
           save: async () => true,
@@ -1732,16 +2504,16 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     assert.equal(ctrl.hasPendingInPlace("main-card-1"), true);
     assert.ok(toasts.some((m) => m.includes("暂不支持携带草稿附件")));
 
-    // P2-4：在待切状态形成后关闭设置，再点触发应返回 disabled 并给出明确提示而非静默无反应
-    silentSettingEnabled = false;
+    // P2-4：在待切状态形成后切至 auto（关闭静默待切），再点触发应返回 disabled 并给出明确提示而非静默无反应
+    triggerMode = "auto";
     bridgeHolder.fn!({ workspaceId: "ws-1", agentId: "main-card-1" });
     const disabledRes = await ctrl.triggerPendingInPlace("main-card-1");
     assert.equal(disabledRes.status, "disabled");
     assert.equal(executeRpcCalls, 0);
     assert.ok(toasts.some((m) => m.includes("当前已关闭")));
 
-    // 重新启用设置并移除附件后触发 -> 执行同源 RPC、清空未变草稿并清除 pending
-    silentSettingEnabled = true;
+    // 重新切回 smart 并移除附件后触发 -> 执行同源 RPC、清空未变草稿并清除 pending
+    triggerMode = "smart";
     bridgeHolder.fn!({ workspaceId: "ws-1", agentId: "main-card-1" });
     comp.attachments = [];
     const okRes = await ctrl.triggerPendingInPlace("main-card-1");

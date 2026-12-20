@@ -18,7 +18,12 @@ import {
   type TriggerManualHandoffInput,
   type TriggerManualHandoffOutput,
 } from "../shared/rpc";
-import { parseProviderModel, type ContextHandoffSettings } from "../shared/settings";
+import {
+  allowsSilentMainHandoff,
+  parseProviderModel,
+  resolveMainHandoffTriggerMode,
+  type ContextHandoffSettings,
+} from "../shared/settings";
 import {
   IN_PLACE_HANDOFF_NOTICE_KIND,
   IN_PLACE_HANDOFF_NOTICE_VERSION,
@@ -428,22 +433,144 @@ function recordForkAttachmentCache(deps: HandoffEngineDeps, entry: ForkAttachmen
   cache.set(entry.targetAgentId, entry);
 }
 
+export type MainTurnWorkflowState = "in_progress" | "settled";
+
+/** 主会话智能分流聚焦回复末尾字符窗口，避免早先段落引用历史上下文误触发。 */
+const MAIN_WORKFLOW_TAIL_WINDOW_CHARS = 1200;
+
+/** 主会话回复末段命中明确「流程正在推进 / 未完待续」信号。 */
+const MAIN_ACTIVE_WORKFLOW_RE =
+  /未完待续|接下来(?:我将|我来|会|立即|马上|直接|继续)|下一步(?:我将|我来|立即|马上|直接|自动|继续)|正在(?:继续|推进|执行|排查|修复|编译|运行|验证|构建)|继续推进(?:后续|剩余|下一)?|稍后(?:继续|执行|同步)|remaining steps|continuing with|next i will|i(?:'ll| will) (?:now |immediately )?(?:continue|proceed|run|implement|fix|verify)/i;
+
+/** 主会话回复末段命中明确「等待用户确认 / 选择 / 回复 / 审批」信号（纯用户决策信号，绝不混入阶段交付词组）。 */
+const MAIN_WAITING_FOR_USER_RE =
+  /请(?:直接)?(?:选择|确认|回复|拍板|告知|补充|决定|审批|指示|提供|授权)|请(?:在上方|点击上方|从上方).{0,16}(?:选择|拍板|确认|按钮|卡片)|等待(?:你|您|用户)(?:确认|回复|选择|拍板|审批|输入|指令)|是否(?:需要|要|继续|开始|执行|提交|推送|合并|部署)|要不要|需要我(?:继续|帮|进一步)|如需(?:继续|调整|修改|排查|补充)|你(?:希望|想|倾向于)(?:怎么|哪种|哪个|先)|请告诉我(?:你的|您的|选择|决定)|which option|please (?:confirm|choose|select|reply|let me know)/i;
+
+/** 主会话回复末段命中「交付收口完成」信号（仅在无未完成 todo 时对冲推进词，严禁覆盖未完成 todo）。 */
+const MAIN_DELIVERY_SETTLED_RE =
+  /已完成上下文交接|(?:全部|均已)完成|已全部(?:落地|提交|推送|收口|交付)|已(?:提交|推送)至/i;
+
+/**
+ * 判定主会话本轮处于「流程进行中（in_progress）」还是「已收口等待用户输入（settled）」：
+ * 1) 非正常完成或盘中强刹 -> in_progress；
+ * 2) 本轮仍有 running/pending tool_call -> in_progress；
+ * 3) 本轮无非空助手文本（空回复/静默中断）-> in_progress；
+ * 4) 最新 todo 存在未完成项时：除非末段明确在等待用户确认/拍板且无自动推进信号，否则判 in_progress；
+ * 5) 无未完成 todo 时：若末段明确命中自动推进信号且无等待用户信号判 in_progress，否则判 settled。
+ */
+export function classifyMainTurnWorkflowState(params: {
+  outcomeKind: TurnAfterEvent["outcome"]["kind"];
+  isMidTurnTriggered: boolean;
+  entries?: readonly TimelineEntryLike[];
+  tailEntries?: readonly TimelineEntryLike[];
+  turnId?: string;
+}): MainTurnWorkflowState {
+  if (params.outcomeKind !== "completed" || params.isMidTurnTriggered) {
+    return "in_progress";
+  }
+  const timeline =
+    params.entries && params.entries.length > 0
+      ? params.entries
+      : (params.tailEntries ?? []);
+  const turnId = params.turnId?.trim() ?? "";
+  const turnEntries = turnId
+    ? timeline.filter((entry) => entry.turnId === turnId)
+    : timeline;
+
+  for (const entry of turnEntries) {
+    if (entry.item.type === "tool_call") {
+      const status = (entry.item as { status?: unknown }).status;
+      if (status === "running" || status === "pending") {
+        return "in_progress";
+      }
+    }
+  }
+
+  const assistantTexts: string[] = [];
+  for (const entry of turnEntries) {
+    if (entry.item.type === "assistant_message" && typeof entry.item.text === "string") {
+      const trimmed = entry.item.text.trim();
+      if (trimmed) assistantTexts.push(trimmed);
+    }
+  }
+  if (assistantTexts.length === 0) {
+    return "in_progress";
+  }
+
+  // 仅对匹配副本剥离 Markdown 行内装饰符，聚焦回复末尾窗口以防引用旧文误触发。
+  const normalizedFull = stripMarkdownInlineDecorations(assistantTexts.join("\n"));
+  const tailWindow =
+    normalizedFull.length > MAIN_WORKFLOW_TAIL_WINDOW_CHARS
+      ? normalizedFull.slice(-MAIN_WORKFLOW_TAIL_WINDOW_CHARS)
+      : normalizedFull;
+  const hasActiveWorkflowSignal = MAIN_ACTIVE_WORKFLOW_RE.test(tailWindow);
+  const hasWaitingForUserSignal = MAIN_WAITING_FOR_USER_RE.test(tailWindow);
+  const hasDeliverySettledSignal = MAIN_DELIVERY_SETTLED_RE.test(tailWindow);
+
+  let latestTodoItems: ReadonlyArray<{ completed?: boolean; status?: string }> | null = null;
+  for (const entry of timeline) {
+    if (entry.item.type === "todo" && Array.isArray(entry.item.items)) {
+      latestTodoItems = entry.item.items as ReadonlyArray<{ completed?: boolean; status?: string }>;
+    }
+  }
+  const hasUnfinishedTodo = Boolean(
+    latestTodoItems &&
+      latestTodoItems.some(
+        (item) =>
+          item.completed === false ||
+          item.status === "pending" ||
+          item.status === "in_progress",
+      ),
+  );
+
+  if (hasUnfinishedTodo) {
+    // 存在未完成 todo 时，仅当末段明确等待用户拍板/确认/回复且无自动推进信号时才判 settled，绝不被阶段完成词组误覆盖。
+    if (hasWaitingForUserSignal && !hasActiveWorkflowSignal) {
+      return "settled";
+    }
+    return "in_progress";
+  }
+
+  if (hasActiveWorkflowSignal && !hasWaitingForUserSignal && !hasDeliverySettledSignal) {
+    return "in_progress";
+  }
+  return "settled";
+}
+
 /**
  * 单一事实源判定：本轮主会话阈值交接是否采用静默防重模式（A1 静默新建 / B1 静默原地待切）。
  * 严格不变量：子会话（subagent）与盘中强刹（failed/canceled 或 midTurnTracker 触发）始终返回 false，保持自动续跑。
  */
 export function shouldUseSilentMainHandoff(params: {
-  settings: Pick<ContextHandoffSettings, "silentMainHandoff">;
+  settings: Partial<Pick<ContextHandoffSettings, "mainHandoffTriggerMode" | "silentMainHandoff">>;
   role: "main" | "subagent";
   outcomeKind: TurnAfterEvent["outcome"]["kind"];
   isMidTurnTriggered: boolean;
+  workflowState?: MainTurnWorkflowState;
+  entries?: readonly TimelineEntryLike[];
+  tailEntries?: readonly TimelineEntryLike[];
+  turnId?: string;
 }): boolean {
-  return (
-    params.settings.silentMainHandoff === true &&
-    params.role === "main" &&
-    params.outcomeKind === "completed" &&
-    !params.isMidTurnTriggered
-  );
+  if (
+    params.role !== "main" ||
+    params.outcomeKind !== "completed" ||
+    params.isMidTurnTriggered
+  ) {
+    return false;
+  }
+  const mode = resolveMainHandoffTriggerMode(params.settings);
+  if (mode === "auto") return false;
+  if (mode === "silent") return true;
+  const state =
+    params.workflowState ??
+    classifyMainTurnWorkflowState({
+      outcomeKind: params.outcomeKind,
+      isMidTurnTriggered: params.isMidTurnTriggered,
+      entries: params.entries,
+      tailEntries: params.tailEntries,
+      turnId: params.turnId,
+    });
+  return state === "settled";
 }
 
 /** 检索当前插件实例内存缓存中可供 + 号附件源重新挂载的 Fork 上下文快照。 */
@@ -3976,7 +4103,7 @@ async function runAgentTurnAfter(
     // 只有经过 /compact（或上下文确实回落至 handoffThreshold * 0.85 以下）且无待投递首条 Prompt 时才解除已 Handoff 标记；影响范围：防止未投递成功前误复位创建第二个 successor。
     const resetThreshold = Math.floor(handoffThreshold * COMPACT_RESET_RATIO);
     if (agentState.pendingSilentInPlace) {
-      const silentDisabled = !currentSettings.silentMainHandoff;
+      const silentDisabled = !allowsSilentMainHandoff(currentSettings);
       const droppedBelowReset = usedTokens > 0 && usedTokens < resetThreshold;
       const movedPastTurnBelowThreshold =
         !idleOnly &&
@@ -4318,6 +4445,9 @@ async function runAgentTurnAfter(
           role,
           outcomeKind: outcome.kind,
           isMidTurnTriggered: Boolean(activePendingMidTurn),
+          entries,
+          tailEntries: tailScan.matchedEntries,
+          turnId: effectiveTurnId,
         });
         // 若此前存在待静默原地交接，但本轮转为自动续跑（如 350K 盘中强刹接管或关闭静默开关），立即清理旧待切状态并收起 Pill。
         if (!useSilentMainHandoff && agentState.pendingSilentInPlace) {
@@ -5698,7 +5828,7 @@ export async function triggerManualHandoff(
 }
 
 const SILENT_IN_PLACE_READY_REASON =
-  "上下文已达阈值，已就绪待原地交接（暂不空转）—— 输入下一条消息后点击输入框上方「原地交接并发送」即可合并为一轮切换；如需继续未完任务可直接点击「原地交接并继续」。";
+  "上下文已达阈值，已静默备好原地交接摘要（零空转）—— 输入下一条消息后点击底部「切换并发送」即可合并为一轮切换；若无需输入可直接点击「立即切换」。";
 
 /**
  * 路径 B1 前置预检（与 startNativeSwitch / startInPlace 共享全部能力与安全模式校验）：
@@ -5717,9 +5847,10 @@ async function prepareSilentInPlace(
   const { provider, model } = parseProviderModel(config.provider);
   const peer = handoffPeer(pending.sourceProvider);
   const sameProvider = provider === pending.sourceProvider;
-  // 调用方（runAgentTurnAfter）已持有 store.withAgentLock(id)；先记录进入预检前持久化的旧 pendingSilentInPlace 回合号，
-  // 供所有终态失败、未确认、异常与 auto 回退 A1 分支按条件清理旧待办（仅匹配该回合号且不等于本轮时清理），防止陈旧 Pill 残留。
-  const previousPendingTurnId = (await deps.store.getAgentState(id)).pendingSilentInPlace?.sourceTurnId;
+  // 调用方（runAgentTurnAfter）已持有 store.withAgentLock(id)；先记录进入预检前持久化的旧 pendingSilentInPlace 记录，
+  // 供终态失败/回退清理旧待办，以及连续同 mode 已收口回合刷新时去重跳过冗余 ready 通知卡。
+  const previousPendingRecord = (await deps.store.getAgentState(id)).pendingSilentInPlace;
+  const previousPendingTurnId = previousPendingRecord?.sourceTurnId;
   const shouldClearOldPending = (prev: AgentHandoffRecord): boolean =>
     Boolean(previousPendingTurnId) &&
     previousPendingTurnId !== pending.sourceTurnId &&
@@ -5843,6 +5974,8 @@ async function prepareSilentInPlace(
         ...(pending.baselineCursor ? { baselineCursor: pending.baselineCursor } : {}),
         createdAt: pending.sentAt,
       };
+      const sameModeRefresh =
+        Boolean(previousPendingRecord) && previousPendingRecord?.mode === "native_switch";
       await deps.store.updateAgentState(id, (prev) => ({
         ...prev,
         handoffDone: false,
@@ -5851,15 +5984,18 @@ async function prepareSilentInPlace(
         lastInPlaceHandoffTurnId: pending.sourceTurnId,
         pendingSilentInPlace: silentRecord,
       }));
-      await appendInPlaceNotice(
-        deps,
-        session,
-        id,
-        pendingView,
-        "native_switch",
-        "ready",
-        SILENT_IN_PLACE_READY_REASON,
-      );
+      // 连续已收口同 mode 刷新仅更新最新待切记录并广播给底部条，不向时间线重复刷 ready 卡片。
+      if (!sameModeRefresh) {
+        await appendInPlaceNotice(
+          deps,
+          session,
+          id,
+          pendingView,
+          "native_switch",
+          "ready",
+          SILENT_IN_PLACE_READY_REASON,
+        );
+      }
       deps.onSilentHandoffStateChange?.();
       return "handled";
     } catch (error) {
@@ -5949,6 +6085,8 @@ async function prepareSilentInPlace(
       ...(pending.baselineCursor ? { baselineCursor: pending.baselineCursor } : {}),
       createdAt: pending.sentAt,
     };
+    const sameModeRefresh =
+      Boolean(previousPendingRecord) && previousPendingRecord?.mode === "compact_resume";
     await deps.store.updateAgentState(id, (prev) => ({
       ...prev,
       handoffDone: false,
@@ -5957,15 +6095,18 @@ async function prepareSilentInPlace(
       lastInPlaceHandoffTurnId: pending.sourceTurnId,
       pendingSilentInPlace: silentRecord,
     }));
-    await appendInPlaceNotice(
-      deps,
-      session,
-      id,
-      pending,
-      "compact_resume",
-      "ready",
-      SILENT_IN_PLACE_READY_REASON,
-    );
+    // 连续已收口同 mode 刷新仅更新最新待切记录并广播给底部条，不向时间线重复刷 ready 卡片。
+    if (!sameModeRefresh) {
+      await appendInPlaceNotice(
+        deps,
+        session,
+        id,
+        pending,
+        "compact_resume",
+        "ready",
+        SILENT_IN_PLACE_READY_REASON,
+      );
+    }
     deps.onSilentHandoffStateChange?.();
     return "handled";
   } catch (error) {
@@ -5987,7 +6128,7 @@ export async function getSilentHandoffState(deps: HandoffEngineDeps): Promise<Si
     deps.env,
     deps.thresholdEnvFile,
   );
-  if (!currentSettings.silentMainHandoff) {
+  if (!allowsSilentMainHandoff(currentSettings)) {
     return {
       epochId,
       revision,

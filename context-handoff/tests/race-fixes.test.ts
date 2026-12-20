@@ -93,6 +93,7 @@ function makeMainSettings(overrides: Partial<ContextHandoffSettings> = {}): Cont
   return {
     ...DEFAULT_SETTINGS,
     enabled: true,
+    mainHandoffTriggerMode: "auto",
     silentMainHandoff: false,
     mainHandoffStrategy: "new-session",
     subHandoffStrategy: "new-session",

@@ -3,7 +3,7 @@ import Module, { createRequire } from "node:module";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { buildHandoffPrompt } from "../server/extractor";
+import { buildHandoffPrompt, buildSilentInPlaceMergedPrompt } from "../server/extractor";
 import {
   buildAstraFallbackText,
   buildSwitchHandoffText,
@@ -374,6 +374,31 @@ describe("handoff prompt transformer recognition, extraction & zero false positi
         assert.ok(manualSummary.summaryText.includes("请直接修复"));
         assert.equal(manualSummary.expandLabel, "查看交接详情 ▾");
       }
+
+      // 5) 原会话「切换并发送」合并消息（含嵌套 3 反引号代码块 -> 4 反引号动态围栏）：有无 messageId 均精准识别并还原 userNextMessage
+      const mergedUserText = "请优先修这个 TS 报错：\n```ts\nconst x: number = 1;\n```\n修完跑一下单测。";
+      const mergedPrompt = buildSilentInPlaceMergedPrompt(
+        "## 历史摘要\n```md\n已完成前两步\n```",
+        mergedUserText,
+      );
+      for (const meta of [
+        {},
+        { messageId: "context-handoff-in-place:agent-main-123:t3" },
+        { messageId: "context-handoff-resume:agent-main-123:t3" },
+      ]) {
+        const mergedRes = transformer.transform({
+          item: { type: "user_message", text: mergedPrompt, ...meta },
+          phase: "complete",
+        });
+        assert.ok(mergedRes && mergedRes.items.length === 1);
+        const mergedData = handoffPromptDataSchema.parse(mergedRes.items[0]!.data);
+        assert.equal(mergedData.variant, "in_place_merged");
+        assert.equal(mergedData.userNextMessage, mergedUserText);
+        assert.equal(mergedData.byteLength, Buffer.byteLength(mergedPrompt, "utf8"));
+        const mergedSummary = buildHandoffPromptSummary(mergedData, false);
+        assert.ok(mergedSummary.summaryText.startsWith("已附带交接摘要 ("));
+        assert.equal(mergedSummary.expandLabel, "查看原文 ▾");
+      }
     } finally {
       sb.dispose();
     }
@@ -471,6 +496,32 @@ describe("handoff prompt transformer recognition, extraction & zero false positi
           "- 原会话标题: `讨论测试`",
           "## 安全与事实源护栏（必读）",
           "这里缺了工作目录、归档路径和接力指令章节。",
+        ].join("\n"),
+        // 合并消息模板讨论探针（缺章节头、未闭合围栏或附带额外正文）：零误折
+        [
+          "用户已发出下一条新指令，请优先直接响应下方用户新指令；上方交接摘要仅作背景参考，严禁重复复述上一轮结果。",
+          "上面这句模板文案太长了，能不能精简一下？",
+        ].join("\n"),
+        [
+          "用户已发出下一条新指令，请优先直接响应下方用户新指令；上方交接摘要仅作背景参考，严禁重复复述上一轮结果。",
+          "",
+          "## 上下文交接摘要（只读背景参考）",
+          "```text",
+          "摘要",
+          "```",
+          "",
+          "## 用户新指令（请直接响应）",
+          "```text",
+          "新指令",
+          "```",
+          "以上是我粘贴出来的示例，请问为什么会这样拼接？",
+        ].join("\n"),
+        [
+          "用户已发出下一条新指令，请优先直接响应下方用户新指令；上方交接摘要仅作背景参考，严禁重复复述上一轮结果。",
+          "",
+          "## 上下文交接摘要（只读背景参考）",
+          "```text",
+          "未闭合围栏",
         ].join("\n"),
         "",
       ];
@@ -625,6 +676,59 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
       sb.render(sb.foldMod.HandoffPromptFoldRow, itemBProps);
       const itemBTree = collectTree(sb.render(sb.foldMod.HandoffPromptFoldRow, itemBProps));
       assert.equal(itemBTree.elements.some((e) => e.type === "ScrollView"), false);
+
+      // 6) in_place_merged：始终展示用户自己的 userNextMessage（即使 hidden 模式也绝不隐藏用户的话），非 hidden 附带紧凑折叠条且切条目防串态
+      const mergedItemData: HandoffPromptData = {
+        variant: "in_place_merged",
+        byteLength: 4200,
+        userNextMessage: "请帮我把方案 A 的回归测试补全并验证通过",
+        rawText: "用户已发出下一条新指令……完整合并原文",
+      };
+      const mergedProps: PluginTimelineItemProps<unknown> = {
+        ...makeHostProps(false),
+        agentId: "main-1",
+        timestamp: new Date("2026-12-20T01:05:00.000Z"),
+        item: { type: "plugin", kind: HANDOFF_PROMPT_KIND, version: HANDOFF_PROMPT_VERSION, data: mergedItemData },
+      };
+
+      // hidden 模式下：仍清晰展示 userNextMessage，仅隐藏交接摘要折叠条
+      sb.resetHooks();
+      sb.setDisplayMode("hidden");
+      const mergedHidden = collectTree(sb.render(sb.foldMod.HandoffPromptFoldRow, mergedProps));
+      assert.ok(mergedHidden.texts.includes(mergedItemData.userNextMessage!));
+      assert.equal(mergedHidden.texts.some((t) => t.includes("已附带交接摘要")), false);
+      assert.equal(mergedHidden.elements.some((e) => e.type === "ScrollView"), false);
+
+      // collapsed 模式下：展示 userNextMessage + 单行折叠条，点开后可见原文与复制，切条目自动重置
+      sb.resetHooks();
+      sb.setDisplayMode("collapsed");
+      const mergedCollapsed = collectTree(sb.render(sb.foldMod.HandoffPromptFoldRow, mergedProps));
+      assert.ok(mergedCollapsed.texts.includes(mergedItemData.userNextMessage!));
+      assert.ok(mergedCollapsed.texts.some((t) => t.includes("已附带交接摘要 (4.1 KB)")));
+      assert.ok(mergedCollapsed.texts.includes("查看原文 ▾"));
+      const mergedExpandBtn = mergedCollapsed.elements.find(
+        (e) => e.type === "Pressable" && e.props.accessibilityLabel === "查看原文 ▾",
+      );
+      assert.ok(mergedExpandBtn);
+      (mergedExpandBtn.props.onPress as () => void)();
+      const mergedExpanded = collectTree(sb.render(sb.foldMod.HandoffPromptFoldRow, mergedProps));
+      assert.equal(mergedExpanded.elements.some((e) => e.type === "ScrollView"), true);
+      assert.ok(mergedExpanded.texts.includes(mergedItemData.rawText));
+      const mergedPropsB: PluginTimelineItemProps<unknown> = {
+        ...mergedProps,
+        item: {
+          ...mergedProps.item,
+          data: {
+            ...mergedItemData,
+            userNextMessage: "另一条合并发送的用户指令",
+            rawText: "另一条完整合并原文",
+          },
+        },
+      };
+      sb.render(sb.foldMod.HandoffPromptFoldRow, mergedPropsB);
+      const mergedReusedB = collectTree(sb.render(sb.foldMod.HandoffPromptFoldRow, mergedPropsB));
+      assert.ok(mergedReusedB.texts.includes("另一条合并发送的用户指令"));
+      assert.equal(mergedReusedB.elements.some((e) => e.type === "ScrollView"), false);
     } finally {
       sb.dispose();
     }
@@ -684,19 +788,27 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
       assert.ok(compMobile.texts.includes("已原地续接 · 330K → 新上下文"));
       assert.ok(compMobile.elements.find((e) => e.type === "Pressable")?.props.hitSlop);
 
-      // 2) ready：默认展开并内嵌「立即切换并续接」，调用同源桥接后 pending=false 自动隐藏按钮，路径收在「详情 ▾」
+      // 2) ready（老宿主无 ChatFooterItem）：默认展开并内嵌「立即切换 / 切换并发送」与「忽略」，完成后收敛为单行已归档摘要
       sb.resetHooks();
       let pending = true;
       let triggeredId = "";
+      let dismissedId = "";
       const listeners = new Set<() => void>();
       const bridge = {
         hasPendingNewSession: () => false,
         hasPendingInPlace: (id: string) => pending && id === "main-ip-1",
         isInPlaceBusy: () => false,
+        hasChatFooter: () => false,
         triggerPendingInPlace: async (id: string) => {
           triggeredId = id;
           pending = false;
           for (const l of listeners) l();
+        },
+        dismissPendingInPlace: async (id: string) => {
+          dismissedId = id;
+          pending = false;
+          for (const l of listeners) l();
+          return true;
         },
         hasSynced: () => true,
         subscribeState: (l: () => void) => {
@@ -712,15 +824,47 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
         item: { type: "plugin" as const, kind: "context-handoff-in-place-notice", version: 1, data: { ...baseData, status: "ready" } },
       };
       const readyTree = collectTree(sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, readyProps));
-      assert.ok(readyTree.texts.includes("立即切换并续接"));
+      assert.ok(readyTree.texts.includes("立即切换"));
+      assert.ok(readyTree.texts.includes("忽略"));
       assert.equal(readyTree.texts.includes("复制交接路径"), false);
-      const triggerBtn = readyTree.elements.find((e) => e.type === "Pressable" && e.props.accessibilityLabel === "立即切换并续接");
+      const triggerBtn = readyTree.elements.find((e) => e.type === "Pressable" && e.props.accessibilityLabel === "立即切换");
       assert.ok(triggerBtn);
       await (triggerBtn.props.onPress as () => Promise<void>)();
       assert.equal(triggeredId, "main-ip-1");
 
+      // 切换完成后收敛为安静单行历史摘要（含「原会话交接摘要已归档 · 330K」+「详情 ▾」）
       const afterTriggerTree = collectTree(sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, readyProps));
-      assert.equal(afterTriggerTree.texts.includes("立即切换并续接"), false);
+      assert.equal(afterTriggerTree.texts.includes("立即切换"), false);
+      assert.ok(afterTriggerTree.texts.includes("原会话交接摘要已归档 · 330K"));
+      assert.ok(afterTriggerTree.texts.includes("详情 ▾"));
+
+      // 2a) 新宿主已挂载 ChatFooterItem 且已同步仍待切时返回 null（零重复按钮）
+      sb.resetHooks();
+      pending = true;
+      const footerHandledOutput = sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, {
+        ...readyProps,
+        silentHandoff: { ...bridge, hasChatFooter: () => true },
+      });
+      assert.equal(footerHandledOutput, null);
+
+      // 2a-dismiss) 老宿主带草稿时显示「切换并发送」，且点击「忽略」调用 dismissPendingInPlace 并收敛为已归档单行
+      sb.resetHooks();
+      pending = true;
+      const draftReadyTree = collectTree(
+        sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, {
+          ...readyProps,
+          client: {
+            composers: () => [{ prompt: "请顺便把测试跑了" }],
+          } as unknown as PluginClientContext,
+        }),
+      );
+      assert.ok(draftReadyTree.texts.includes("切换并发送"));
+      const dismissBtn = draftReadyTree.elements.find(
+        (e) => e.type === "Pressable" && e.props.accessibilityLabel === "忽略本次待切交接",
+      );
+      assert.ok(dismissBtn);
+      await (dismissBtn.props.onPress as () => Promise<void>)();
+      assert.equal(dismissedId, "main-ip-1");
 
       // 2b) P2-4：插件关闭导致桥接返回 disabled 且未弹出 toast 时，卡片侧补发清晰提示而非静默无反应
       sb.resetHooks();
@@ -729,6 +873,7 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
         hasPendingNewSession: () => false,
         hasPendingInPlace: () => true,
         isInPlaceBusy: () => false,
+        hasChatFooter: () => false,
         triggerPendingInPlace: async () => ({
           status: "disabled" as const,
           message: "静默原地交接或 Context Handoff 插件当前已关闭，请先在设置中启用后再切换",
@@ -744,7 +889,7 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
         }),
       );
       const disabledTriggerBtn = disabledReadyTree.elements.find(
-        (e) => e.type === "Pressable" && e.props.accessibilityLabel === "立即切换并续接",
+        (e) => e.type === "Pressable" && e.props.accessibilityLabel === "立即切换",
       );
       assert.ok(disabledTriggerBtn);
       await (disabledTriggerBtn.props.onPress as () => Promise<void>)();

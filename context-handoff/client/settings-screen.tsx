@@ -18,9 +18,11 @@ import {
   contextHandoffSettings,
   // 引入插件默认配置常量，用于初始化非阈值草稿与基线状态；业务背景：P1-S7 混合编辑隔离；影响范围：SettingsScreen 非阈值状态初始值。
   DEFAULT_SETTINGS,
+  resolveMainHandoffTriggerMode,
   type AutoHandoffPromptDisplay,
   type ContextHandoffSettings,
   type HandoffStrategy,
+  type MainHandoffTriggerMode,
 } from "../shared/settings";
 import { useModeOptions, useModelCatalog, withCurrent } from "./models";
 import { OptionPicker, type PickerOption } from "./option-picker";
@@ -70,6 +72,24 @@ const HANDOFF_STRATEGY_OPTIONS: readonly PickerOption[] = [
     label: "in-place / 仅原会话（禁新建）",
     value: "in-place",
     detail: "仅在原会话内交接，禁止新建接力会话；原地不可用或失败/未确认时发出通知",
+  },
+];
+
+const MAIN_HANDOFF_TRIGGER_MODE_OPTIONS: readonly PickerOption[] = [
+  {
+    label: "smart / 智能分流（推荐）",
+    value: "smart",
+    detail: "流程进行中自动切并继续；已收口等待回复时零空转，底部展示「切换并发送」",
+  },
+  {
+    label: "auto / 总是自动续跑",
+    value: "auto",
+    detail: "达阈值一律立即自动切换并续跑",
+  },
+  {
+    label: "silent / 总是静默待切",
+    value: "silent",
+    detail: "正常完成回合始终静默待切（盘中强刹与失败中断仍自动续跑）",
   },
 ];
 
@@ -721,18 +741,29 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         }
       >
         <SettingsCard>
-          <SettingsSwitch
-            label="主会话静默待切交接 (Silent Main Handoff)"
-            hint="默认关闭：主会话达阈值时自动完成原地切换或新建接力并继续，新会话自动粘贴上一轮回复，已收口待决策时自动防复述。仅在手动开启后才改为静默等待手动点击触发（子会话与盘中强刹不受影响）。"
-            value={values.silentMainHandoff}
-            onValueChange={(silentMainHandoff) =>
-              applyPatch(
-                { silentMainHandoff },
-                silentMainHandoff
-                  ? "已开启主会话静默待切（需手动点击触发交接）"
-                  : "已恢复主会话默认自动交接并继续",
-              )
-            }
+          <OptionPicker
+            label="主会话 300K 交接触发方式"
+            title="选择主会话 300K 交接触发方式"
+            hint="smart（默认）：流程进行中自动切并继续，已收口等待回复时零空转并在底部展示「切换并发送」；auto：达阈值一律立即自动切换并续跑；silent：正常完成回合始终静默待切（盘中强刹与失败中断仍自动续跑）。"
+            value={resolveMainHandoffTriggerMode(values)}
+            options={MAIN_HANDOFF_TRIGGER_MODE_OPTIONS}
+            searchPlaceholder="筛选触发方式..."
+            onSelect={(selected) => {
+              const mode = selected as MainHandoffTriggerMode;
+              void applyPatch(
+                {
+                  mainHandoffTriggerMode: mode,
+                  silentMainHandoff: mode === "silent",
+                },
+                mode === "smart"
+                  ? "已切换为主会话智能分流（进行中自动续跑，已收口静默待切）"
+                  : mode === "auto"
+                    ? "已切换为主会话总是自动续跑"
+                    : "已切换为主会话总是静默待切",
+              );
+            }}
+            theme={theme}
+            compact={layout.compact}
           />
           <OptionPicker
             label="自动 Handoff 策略"

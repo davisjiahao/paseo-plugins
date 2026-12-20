@@ -1,5 +1,6 @@
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
+  allowsSilentMainHandoff,
   contextHandoffSettings,
   contextHandoffSettingsSchema,
   DEFAULT_SETTINGS,
@@ -280,9 +281,9 @@ export default function contribute(
     });
 
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
-    const prevSilent = cachedSettings.silentMainHandoff;
+    const prevAllowsSilent = allowsSilentMainHandoff(cachedSettings);
     cachedSettings = extractSettings(state);
-    if (cachedSettings.silentMainHandoff !== prevSilent) {
+    if (allowsSilentMainHandoff(cachedSettings) !== prevAllowsSilent) {
       broadcastSilentHandoffState();
     }
   });

@@ -264,7 +264,7 @@ describe("Phase 1: dual-layer snapshots, constraint ledger wiring, upToSeq & tim
     };
 
     await handleAgentTurnAfter(
-      { store, ledgerStore, getSettings: () => ({ ...DEFAULT_SETTINGS, silentMainHandoff: false }) },
+      { store, ledgerStore, getSettings: () => ({ ...DEFAULT_SETTINGS, mainHandoffTriggerMode: "auto" as const, silentMainHandoff: false }) },
       {
         agent: {
           id: "main-p1",

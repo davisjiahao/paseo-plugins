@@ -5,6 +5,10 @@ import { z } from "zod";
 export const handoffStrategySchema = z.enum(["auto", "new-session", "in-place"]);
 export type HandoffStrategy = z.output<typeof handoffStrategySchema>;
 
+/** 主会话达阈值时的交接触发方式：smart 智能分流、auto 总是自动续跑、silent 总是静默待切。 */
+export const mainHandoffTriggerModeSchema = z.enum(["smart", "auto", "silent"]);
+export type MainHandoffTriggerMode = z.output<typeof mainHandoffTriggerModeSchema>;
+
 /** 自动交接与 Context Route 注入 Prompt 的时间线展示方式：collapsed 单行折叠、hidden 彻底隐藏、expanded 默认展开。 */
 export const autoHandoffPromptDisplaySchema = z.enum(["collapsed", "hidden", "expanded"]);
 export type AutoHandoffPromptDisplay = z.output<typeof autoHandoffPromptDisplaySchema>;
@@ -19,7 +23,9 @@ export const contextHandoffSettingsSchema = z.object({
 
   /** 主 Agent 自动 Handoff 策略（默认 auto：优先原会话原地交接，确定不可用或明确失败时回退新建接力会话）。 */
   mainHandoffStrategy: handoffStrategySchema.default("auto"),
-  /** 主会话正常回合静默待切开关（默认关闭：达阈值自动完成原地切换或新建接力并继续，新会话自动粘贴上轮回复且已收口待决策时防复述；手动开启后改为静默等待手动点击触发，不影响子会话与盘中强刹）。 */
+  /** 主会话 300K 交接触发方式（默认 smart：流程进行中自动切并继续，已收口等待回复时静默待切零空转；auto 总是自动续跑；silent 正常完成回合始终静默待切）。 */
+  mainHandoffTriggerMode: mainHandoffTriggerModeSchema.default("smart"),
+  /** 历史兼容字段：主会话静默待切布尔开关（保留供旧配置与既有单测兼容，实际判定统一走 resolveMainHandoffTriggerMode）。 */
   silentMainHandoff: z.boolean().default(false),
   /** 主 Agent 自动 Handoff 阈值（默认 250k tokens）；业务背景：对齐上下文阈值基线（250K/300K）；影响范围：shared/settings 默认值、设置页与引擎判定。 */
   mainHandoffTokens: z.number().int().min(10_000).max(10_000_000).default(250_000),
@@ -83,6 +89,33 @@ export function parseProviderModel(value: string): { provider: string; model: st
   const provider = trimmed.slice(0, slashIndex).trim();
   const model = trimmed.slice(slashIndex + 1).trim();
   return { provider, model: model || null };
+}
+
+/**
+ * 解析主会话交接触发方式（唯一权威入口，兼容旧配置仅写入 silentMainHandoff 的场景）：
+ * - 若显式配置了 "auto" 或 "silent"，直接返回；
+ * - 若为 "smart"（或缺失）且历史 silentMainHandoff === true，兼容解析为 "silent"；
+ * - 其余返回 "smart"。
+ */
+export function resolveMainHandoffTriggerMode(
+  settings: Partial<Pick<ContextHandoffSettings, "mainHandoffTriggerMode" | "silentMainHandoff">>,
+): MainHandoffTriggerMode {
+  if (settings.mainHandoffTriggerMode === "auto" || settings.mainHandoffTriggerMode === "silent") {
+    return settings.mainHandoffTriggerMode;
+  }
+  if (settings.silentMainHandoff === true) {
+    return "silent";
+  }
+  return "smart";
+}
+
+/**
+ * 判断当前配置是否允许主会话进入静默待切态（"smart" 与 "silent" 返回 true，仅 "auto" 返回 false）。
+ */
+export function allowsSilentMainHandoff(
+  settings: Partial<Pick<ContextHandoffSettings, "mainHandoffTriggerMode" | "silentMainHandoff">>,
+): boolean {
+  return resolveMainHandoffTriggerMode(settings) !== "auto";
 }
 
 /**

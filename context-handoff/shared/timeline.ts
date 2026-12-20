@@ -106,6 +106,7 @@ export const HANDOFF_PROMPT_MAX_RAW_BYTES = 48 * 1024;
 
 export const handoffPromptVariantSchema = z.enum([
   "in_place",
+  "in_place_merged",
   "new_session",
   "manual_handoff",
   "context_route",

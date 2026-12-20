@@ -60,8 +60,20 @@ const CONTEXT_ROUTE_FALLBACK_LEAD_RE = /^检测到上一回合 Astra 服务不�
 const HANDOFF_FILE_PATH_LINE_RE =
   /^- 交接摘要归档(?:（[^）\r\n]*）)?\s*[:：]\s*(?:`([^`\r\n]+)`|([^\s（(\r\n]+))/m;
 
+/** 原会话「切换并发送」合并消息使用的固定系统 messageId 前缀与精确模板标记。 */
+const IN_PLACE_MERGED_SYSTEM_MESSAGE_ID_PREFIXES = [
+  "context-handoff-in-place:",
+  "context-handoff-resume:",
+] as const;
+
+const IN_PLACE_MERGED_HEADER =
+  "用户已发出下一条新指令，请优先直接响应下方用户新指令；上方交接摘要仅作背景参考，严禁重复复述上一轮结果。";
+const IN_PLACE_MERGED_SUMMARY_HEADING = "## 上下文交接摘要（只读背景参考）";
+const IN_PLACE_MERGED_USER_HEADING = "## 用户新指令（请直接响应）";
+
 const RAW_TEXT_TRUNCATE_SUFFIX = "\n…（原文超出安全上限，预览已截断）";
 const MAX_USER_NEXT_MESSAGE_CHARS = 240;
+const MAX_IN_PLACE_MERGED_USER_MESSAGE_CHARS = 2000;
 
 const COMPACT_TOGGLE_HIT_SLOP = { top: 9, bottom: 9, left: 10, right: 10 } as const;
 
@@ -231,6 +243,72 @@ function extractManualUserNextMessage(text: string): string | undefined {
 }
 
 /**
+ * 精准解析原会话「切换并发送」合并消息（buildSilentInPlaceMergedPrompt 产物）：
+ * 校验精确首行 + 两个章节头 + 合法成对动态反引号围栏，且闭合后无多余尾随正文，确保普通讨论零误折。
+ */
+function parseInPlaceMergedEnvelope(
+  text: string,
+  allowTrailingWithSystemId: boolean,
+): { userNextMessage: string } | null {
+  const lines = text.split(/\r?\n/);
+  if ((lines[0]?.trim() ?? "") !== IN_PLACE_MERGED_HEADER) return null;
+
+  let idx = 1;
+  const skipBlankLines = () => {
+    while (idx < lines.length && (lines[idx]?.trim() ?? "") === "") {
+      idx += 1;
+    }
+  };
+
+  const readFencedSection = (expectedHeading: string): string | null => {
+    skipBlankLines();
+    if (idx >= lines.length || (lines[idx]?.trim() ?? "") !== expectedHeading) {
+      return null;
+    }
+    idx += 1;
+    skipBlankLines();
+    if (idx >= lines.length) return null;
+    const openMatch = (lines[idx] ?? "").match(/^ {0,3}(`{3,})[a-zA-Z0-9_-]*[ \t]*$/);
+    if (!openMatch) return null;
+    const fenceLen = openMatch[1]!.length;
+    idx += 1;
+    const collected: string[] = [];
+    let closed = false;
+    while (idx < lines.length) {
+      const line = lines[idx] ?? "";
+      const closeMatch = line.match(/^ {0,3}(`{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1]!.length >= fenceLen) {
+        closed = true;
+        idx += 1;
+        break;
+      }
+      collected.push(line);
+      idx += 1;
+    }
+    if (!closed) return null;
+    return collected.join("\n");
+  };
+
+  const summaryBlock = readFencedSection(IN_PLACE_MERGED_SUMMARY_HEADING);
+  if (summaryBlock === null) return null;
+  const userBlock = readFencedSection(IN_PLACE_MERGED_USER_HEADING);
+  if (userBlock === null) return null;
+
+  if (!allowTrailingWithSystemId) {
+    skipBlankLines();
+    if (idx < lines.length) return null;
+  }
+
+  const trimmedUser = userBlock.trim();
+  if (!trimmedUser) return null;
+  const userNextMessage =
+    trimmedUser.length <= MAX_IN_PLACE_MERGED_USER_MESSAGE_CHARS
+      ? trimmedUser
+      : `${trimmedUser.slice(0, MAX_IN_PLACE_MERGED_USER_MESSAGE_CHARS - 1)}…`;
+  return { userNextMessage };
+}
+
+/**
  * 纯同步、确定性解析 user_message 文本：
  * - 优先校验插件固定系统 messageId / clientMessageId 前缀 + 精确首行；
  * - 无系统 messageId 时（兼容历史旧会话）要求同时满足完整的系统生成信封结构；
@@ -241,6 +319,18 @@ export function parseHandoffPromptText(
   meta?: HandoffPromptMessageMeta,
 ): HandoffPromptData | null {
   if (!text) return null;
+
+  // 优先识别原会话「切换并发送」合并消息（摘要 + 用户新指令），保证真实用户输入始终还原可见。
+  const hasMergedSystemId = hasSystemMessageId(meta, IN_PLACE_MERGED_SYSTEM_MESSAGE_ID_PREFIXES);
+  const mergedEnvelope = parseInPlaceMergedEnvelope(text, hasMergedSystemId);
+  if (mergedEnvelope) {
+    return {
+      variant: "in_place_merged",
+      byteLength: utf8ByteLength(text),
+      userNextMessage: mergedEnvelope.userNextMessage,
+      rawText: truncateUtf8Text(text, HANDOFF_PROMPT_MAX_RAW_BYTES),
+    };
+  }
 
   const handoffMatch = HANDOFF_PROMPT_HEADER_RE.exec(text);
   if (
@@ -345,6 +435,12 @@ export function buildHandoffPromptSummary(
   const sizeLabel = formatPromptByteSize(data.byteLength);
   const prefix = data.rolePrefix ? `${data.rolePrefix} ` : "";
 
+  if (data.variant === "in_place_merged") {
+    return {
+      summaryText: `已附带交接摘要 (${sizeLabel})`,
+      expandLabel: compact ? "查看 ▾" : "查看原文 ▾",
+    };
+  }
   if (data.variant === "in_place") {
     return {
       summaryText: `${prefix}已折叠自动交接 Prompt（约 ${sizeLabel} · 原会话续接）`,
@@ -499,14 +595,35 @@ export function HandoffPromptFoldRow(props: PluginTimelineItemProps<unknown>) {
         fontSize: 12,
         fontWeight: "600" as const,
       },
+      mergedContainer: {
+        gap: 6,
+        marginVertical: 3,
+      },
+      mergedUserText: {
+        color: colors.foreground,
+        fontSize: 14,
+        lineHeight: 20,
+      },
     }),
     [colors, compact],
   );
 
   if (!parsed.success) return null;
-  if (displayMode === "hidden") return null;
-
   const data = parsed.data;
+  const isInPlaceMerged = data.variant === "in_place_merged" && Boolean(data.userNextMessage);
+
+  // hidden 模式隐藏自动注入的交接摘要，但对于「切换并发送」合并消息必须保留展示用户自己的新指令。
+  if (displayMode === "hidden") {
+    if (!isInPlaceMerged) return null;
+    return (
+      <View style={styles.mergedContainer}>
+        <Text selectable style={styles.mergedUserText}>
+          {data.userNextMessage}
+        </Text>
+      </View>
+    );
+  }
+
   const { summaryText, expandLabel } = buildHandoffPromptSummary(data, compact);
   const iconColor =
     data.variant === "context_route_fallback" ? colors.statusWarning : colors.accent;
@@ -518,7 +635,7 @@ export function HandoffPromptFoldRow(props: PluginTimelineItemProps<unknown>) {
       .catch(() => toast.error("复制交接 Prompt 原文失败"));
   }
 
-  return (
+  const foldCard = (
     <View style={styles.wrapper}>
       <View style={styles.bar}>
         <View style={styles.barLeft}>
@@ -573,4 +690,17 @@ export function HandoffPromptFoldRow(props: PluginTimelineItemProps<unknown>) {
       ) : null}
     </View>
   );
+
+  if (isInPlaceMerged) {
+    return (
+      <View style={styles.mergedContainer}>
+        <Text selectable style={styles.mergedUserText}>
+          {data.userNextMessage}
+        </Text>
+        {foldCard}
+      </View>
+    );
+  }
+
+  return foldCard;
 }

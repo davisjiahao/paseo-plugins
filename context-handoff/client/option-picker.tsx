@@ -59,6 +59,8 @@ export function OptionPicker(props: OptionPickerProps) {
     return {
       stackedContainer: {
         width: "100%" as const,
+        paddingHorizontal: 14,
+        paddingVertical: 12,
         gap: 6,
       },
       stackedHeader: {

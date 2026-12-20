@@ -1,4 +1,5 @@
 import type { PaseoAgent, PaseoAgentUpdate } from "@getpaseo/client";
+import type { PluginTheme } from "@getpaseo/plugin";
 import {
   useComposer,
   useComposers,
@@ -7,8 +8,9 @@ import {
   type PluginClientContext,
   type PluginComposer,
 } from "@getpaseo/plugin/client";
-import { useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
-import { useEffect, type ComponentType } from "react";
+import { Icon, useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
+import { useEffect, useState, type ComponentType } from "react";
+import { Pressable, Text, View } from "react-native";
 import {
   dismissSilentInPlaceHandoffRpc,
   executeSilentInPlaceHandoffRpc,
@@ -19,16 +21,20 @@ import {
   type SilentInPlaceEntry,
   type SilentNewSessionEntry,
 } from "../shared/rpc";
-import { contextHandoffSettings } from "../shared/settings";
+import { allowsSilentMainHandoff, contextHandoffSettings } from "../shared/settings";
 import {
   createForkAttachmentController,
   type ForkAttachmentClientLike,
   type ForkAttachmentController,
 } from "./fork-attachment";
+import { formatCompactTokenCount } from "./layout-metrics";
 
 export const SILENT_IN_PLACE_PILL_ID = "silent-in-place-handoff";
 export const SILENT_IN_PLACE_DISMISS_PILL_ID = "silent-in-place-handoff-dismiss";
 export const SILENT_HANDOFF_ITEM_ID = "silent-handoff-bridge";
+export const SILENT_IN_PLACE_FOOTER_ID = "silent-in-place-handoff-footer";
+
+const FOOTER_COMPACT_HIT_SLOP = { top: 4, bottom: 4, left: 4, right: 4 } as const;
 
 const ATTACHMENT_BLOCK_TOAST =
   "原地交接暂不支持携带草稿附件，请先移除附件或改用新会话";
@@ -48,6 +54,15 @@ export type TriggerPendingInPlaceResult =
 /** Paseo 新版宿主 addComposerPillItem 最小局部声明（兼容 @getpaseo/plugin@0.17.5 类型）。 */
 type ComposerPillItemPropsLike = { workspaceId: string; agentId: string };
 
+/** Paseo 0.22.1 宿主 addChatFooterItem 最小局部声明（零修改 node_modules）。 */
+export interface ChatFooterItemPropsLike {
+  theme: PluginTheme;
+  host: { id: string; label?: string };
+  layout: { compact: boolean; platform?: string };
+  agentId: string;
+  openScreen?: PluginClientContext["openScreen"];
+}
+
 export type SilentHandoffClient = Pick<
   PluginClientContext,
   "paseo" | "rpc" | "composers" | "addComposerPill" | "addComposerItem"
@@ -57,6 +72,10 @@ export type SilentHandoffClient = Pick<
     id: string;
     title: string;
     Component: ComponentType<ComposerPillItemPropsLike>;
+  }) => () => void;
+  addChatFooterItem?: (contribution: {
+    id: string;
+    Component: ComponentType<ChatFooterItemPropsLike>;
   }) => () => void;
 };
 
@@ -70,15 +89,20 @@ export interface SilentHandoffControllerOptions {
     useSettings?: typeof useSettings;
     useToast?: () => ToastApi;
     useEffect?: typeof useEffect;
+    useState?: typeof useState;
   };
 }
 
 export interface SilentHandoffController {
   hasPendingNewSession: (agentId: string) => boolean;
   hasPendingInPlace: (agentId: string) => boolean;
+  getPendingInPlace: (agentId: string) => SilentInPlaceEntry | null;
   isInPlaceBusy: (agentId: string) => boolean;
-  /** 复用同源防重入/附件守卫/草稿合并逻辑，供时间线就绪卡「立即切换并续接」直接触发并返回执行状态。 */
+  hasChatFooter: () => boolean;
+  /** 复用同源防重入/附件守卫/草稿合并逻辑，供底部条或时间线就绪卡触发原地切换。 */
   triggerPendingInPlace: (agentId: string) => Promise<TriggerPendingInPlaceResult>;
+  /** 复用同源防重入逻辑，忽略当前会话的待静默原地交接并弹轻提示。 */
+  dismissPendingInPlace: (agentId: string) => Promise<boolean>;
   hasSynced: () => boolean;
   subscribeState: (listener: () => void) => () => void;
   refreshState: () => Promise<void>;
@@ -275,27 +299,48 @@ export function registerSilentHandoffContributions(
     }
   };
 
-  const dismissInPlace = async (agentId: string, expectedTurnId: string) => {
-    if (disposed || inFlightInPlace.has(agentId)) return;
+  let usesChatFooter = typeof client.addChatFooterItem === "function";
+
+  const dismissInPlace = async (agentId: string, expectedTurnId: string): Promise<boolean> => {
+    if (disposed || inFlightInPlace.has(agentId)) return false;
     const entry = pendingInPlace.get(agentId);
     if (!entry || entry.sourceTurnId !== expectedTurnId) {
       syncInPlacePills(agentId);
-      return;
+      return false;
     }
-    pendingInPlace.delete(agentId);
-    removePills(agentId);
+    inFlightInPlace.add(agentId);
+    syncInPlacePills(agentId);
     notifyListeners();
     try {
-      await client.rpc(dismissSilentInPlaceHandoffRpc, { agentId, expectedTurnId });
+      const res = await client.rpc(dismissSilentInPlaceHandoffRpc, { agentId, expectedTurnId });
+      if (disposed) return false;
+      // 仅当服务端确认忽略成功且本地仍是同一回合时才删除条目，防止并发新回合刷新被旧忽略请求误删。
+      if (res?.ok && res.dismissed) {
+        if (pendingInPlace.get(agentId)?.sourceTurnId === expectedTurnId) {
+          pendingInPlace.delete(agentId);
+          removePills(agentId);
+        }
+        toast?.show("已忽略本次待切交接", { variant: "info" });
+        return true;
+      }
+      return false;
     } catch (err) {
       if (!disposed) {
         toast?.error(`忽略原地交接失败：${errMsg(err)}`);
+      }
+      return false;
+    } finally {
+      inFlightInPlace.delete(agentId);
+      if (!disposed) {
+        syncInPlacePills(agentId);
+        notifyListeners();
       }
     }
   };
 
   const syncInPlacePills = (agentId: string, directComposer?: PluginComposer) => {
-    if (disposed || !pluginEnabled || typeof client.addComposerPill !== "function") {
+    // 宿主支持 addChatFooterItem 时由聊天底部直达条唯一承载，不再重复挂 ComposerPill 以免挤爆移动端输入框上方 Pill 栏。
+    if (usesChatFooter || disposed || !pluginEnabled || typeof client.addComposerPill !== "function") {
       removePills(agentId);
       return;
     }
@@ -527,13 +572,15 @@ export function registerSilentHandoffContributions(
       });
   }
 
-  // 3) 挂载无渲染 composer 桥：优先 addComposerPillItem + useComposers({ agentId })，兼容降级 addComposerItem。
+  // 3) 挂载无渲染 composer 桥：优先 addComposerPillItem + useComposers({ agentId })，兼容降级 addComposerItem；
+  // 若宿主支持 addChatFooterItem，则挂载聊天底部直达「切换并发送」交互条并停用 ComposerPill。
   const hooks = {
     useComposer: options?.hooks?.useComposer ?? useComposer,
     useComposers: options?.hooks?.useComposers ?? useComposers,
     useSettings: options?.hooks?.useSettings ?? useSettings,
     useToast: options?.hooks?.useToast ?? useToast,
     useEffect: options?.hooks?.useEffect ?? useEffect,
+    useState: options?.hooks?.useState ?? useState,
   };
 
   const syncRuntimeContext = (hostToast: ToastApi, active: boolean) => {
@@ -542,8 +589,10 @@ export function registerSilentHandoffContributions(
     pluginEnabled = active;
     if (!active) {
       for (const id of [...pills.keys()]) removePills(id);
+      notifyListeners();
     } else {
       for (const id of pendingInPlace.keys()) syncInPlacePills(id);
+      notifyListeners();
       void refreshState();
     }
   };
@@ -558,7 +607,7 @@ export function registerSilentHandoffContributions(
       const hostToast = hooks.useToast();
       const silentActive =
         settings.status === "ready"
-          ? settings.values.enabled && settings.values.silentMainHandoff
+          ? settings.values.enabled && allowsSilentMainHandoff(settings.values)
           : true;
 
       hooks.useEffect(() => {
@@ -590,7 +639,7 @@ export function registerSilentHandoffContributions(
       const hostToast = hooks.useToast();
       const silentActive =
         settings.status === "ready"
-          ? settings.values.enabled && settings.values.silentMainHandoff
+          ? settings.values.enabled && allowsSilentMainHandoff(settings.values)
           : true;
 
       hooks.useEffect(() => {
@@ -621,10 +670,196 @@ export function registerSilentHandoffContributions(
     if (typeof removeItem === "function") cleanups.push(removeItem);
   }
 
+  if (usesChatFooter) {
+    const SilentInPlaceChatFooter = ({ theme, layout, agentId }: ChatFooterItemPropsLike) => {
+      const [, setTick] = hooks.useState(0);
+      const composers = hooks.useComposers({ agentId });
+      const composer = composers[0] ?? null;
+      const settings = hooks.useSettings(contextHandoffSettings);
+      const hostToast = hooks.useToast();
+      const silentActive =
+        settings.status === "ready"
+          ? settings.values.enabled && allowsSilentMainHandoff(settings.values)
+          : true;
+
+      hooks.useEffect(() => {
+        syncRuntimeContext(hostToast, silentActive);
+      }, [hostToast, silentActive]);
+
+      hooks.useEffect(() => {
+        const listener = () => setTick((tick) => tick + 1);
+        stateListeners.add(listener);
+        return () => {
+          stateListeners.delete(listener);
+        };
+      }, []);
+
+      if (disposed || !silentActive || !pluginEnabled || !agentId) {
+        return null;
+      }
+      const entry = pendingInPlace.get(agentId);
+      if (!entry) {
+        return null;
+      }
+
+      const compact = Boolean(layout?.compact);
+      const colors = theme.colors;
+      const usedLabel = formatCompactTokenCount(entry.usedTokens);
+      const draftText = typeof composer?.prompt === "string" ? composer.prompt : "";
+      const hasDraft = draftText.trim().length > 0;
+      const busy = inFlightInPlace.has(agentId);
+      const turnId = entry.sourceTurnId;
+
+      const hintText = hasDraft
+        ? compact
+          ? `${usedLabel} 已备 · 携当前输入切换`
+          : `${usedLabel} 摘要已备 · 携带当前输入合为一轮`
+        : compact
+          ? `${usedLabel} 已备 · 打字后点切换`
+          : `${usedLabel} 摘要已备 · 输入新消息后点「切换并发送」合为一轮`;
+      const primaryLabel = busy
+        ? "切换中…"
+        : hasDraft
+          ? "切换并发送"
+          : "立即切换";
+      const primaryA11yLabel = hasDraft ? "切换并发送" : "立即切换";
+      const buttonHitSlop = compact ? FOOTER_COMPACT_HIT_SLOP : undefined;
+
+      return (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: compact ? 6 : 10,
+            paddingHorizontal: compact ? 10 : 12,
+            paddingVertical: compact ? 6 : 7,
+            borderTopWidth: 1,
+            borderTopColor: colors.border,
+            backgroundColor: colors.surface1,
+          }}
+        >
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              minWidth: 0,
+            }}
+          >
+            <Icon name="ArrowRightLeft" size={14} color={colors.accent} />
+            <Text
+              style={{
+                flex: 1,
+                color: colors.foreground,
+                fontSize: 12,
+                lineHeight: 16,
+                fontWeight: "500",
+              }}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {hintText}
+            </Text>
+          </View>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: compact ? 6 : 8,
+              flexShrink: 0,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={primaryA11yLabel}
+              hitSlop={buttonHitSlop}
+              disabled={busy}
+              onPress={() => {
+                void executeInPlace(agentId, turnId);
+              }}
+              style={{
+                minHeight: compact ? 36 : 28,
+                justifyContent: "center",
+                alignItems: "center",
+                paddingHorizontal: compact ? 10 : 12,
+                paddingVertical: compact ? 6 : 4,
+                borderRadius: 6,
+                backgroundColor: colors.accent,
+                opacity: busy ? 0.6 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  color: colors.accentForeground,
+                  fontSize: 12,
+                  fontWeight: "600",
+                }}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
+                {primaryLabel}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="忽略本次待切交接"
+              hitSlop={buttonHitSlop}
+              disabled={busy}
+              onPress={() => {
+                void dismissInPlace(agentId, turnId);
+              }}
+              style={{
+                minHeight: compact ? 36 : 28,
+                justifyContent: "center",
+                alignItems: "center",
+                paddingHorizontal: compact ? 8 : 10,
+                paddingVertical: compact ? 6 : 4,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface0,
+                opacity: busy ? 0.6 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  color: colors.foreground,
+                  fontSize: 12,
+                  fontWeight: "500",
+                }}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
+                忽略
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    };
+
+    try {
+      const removeFooter = client.addChatFooterItem!({
+        id: SILENT_IN_PLACE_FOOTER_ID,
+        Component: SilentInPlaceChatFooter,
+      });
+      if (typeof removeFooter === "function") cleanups.push(removeFooter);
+    } catch (error) {
+      // 宿主 addChatFooterItem 注册异常时安全回退到 ComposerPill，不影响整个静默交接控制器。
+      usesChatFooter = false;
+      console.warn("[context-handoff] addChatFooterItem degraded to composer pills:", error);
+      for (const id of pendingInPlace.keys()) syncInPlacePills(id);
+    }
+  }
+
   return {
     hasPendingNewSession: (agentId: string) => pendingNewSessions.has(agentId),
     hasPendingInPlace: (agentId: string) => pendingInPlace.has(agentId),
+    getPendingInPlace: (agentId: string) => pendingInPlace.get(agentId) ?? null,
     isInPlaceBusy: (agentId: string) => inFlightInPlace.has(agentId),
+    hasChatFooter: () => usesChatFooter,
     triggerPendingInPlace: async (agentId: string): Promise<TriggerPendingInPlaceResult> => {
       if (disposed || !pluginEnabled) {
         if (!disposed) toast?.show(DISABLED_IN_PLACE_TOAST, { variant: "warning" });
@@ -645,6 +880,17 @@ export function registerSilentHandoffContributions(
         return { status: "not_found", message: MISSING_IN_PLACE_TOAST, notified: Boolean(toast) };
       }
       return await executeInPlace(agentId, entry.sourceTurnId);
+    },
+    dismissPendingInPlace: async (agentId: string): Promise<boolean> => {
+      if (disposed) return false;
+      let entry = pendingInPlace.get(agentId);
+      if (!entry && !synced) {
+        await refreshState();
+        if (disposed) return false;
+        entry = pendingInPlace.get(agentId);
+      }
+      if (!entry) return false;
+      return await dismissInPlace(agentId, entry.sourceTurnId);
     },
     hasSynced: () => synced,
     subscribeState: (listener: () => void) => {

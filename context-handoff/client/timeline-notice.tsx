@@ -9,7 +9,11 @@ import {
 import { copyText, Icon, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { executeSilentInPlaceHandoffRpc, resumeSilentNewSessionRpc } from "../shared/rpc";
+import {
+  dismissSilentInPlaceHandoffRpc,
+  executeSilentInPlaceHandoffRpc,
+  resumeSilentNewSessionRpc,
+} from "../shared/rpc";
 import { contextHandoffSettings, DEFAULT_SETTINGS } from "../shared/settings";
 import {
   handoffNoticeDataSchema,
@@ -45,7 +49,9 @@ export {
 export interface SilentHandoffNoticeBridge {
   hasPendingNewSession: (agentId: string) => boolean;
   hasPendingInPlace?: (agentId: string) => boolean;
+  getPendingInPlace?: (agentId: string) => { usedTokens: number; targetProviderModel: string } | null;
   isInPlaceBusy?: (agentId: string) => boolean;
+  hasChatFooter?: () => boolean;
   triggerPendingInPlace?: (
     agentId: string,
   ) => Promise<
@@ -53,6 +59,7 @@ export interface SilentHandoffNoticeBridge {
     | { status: "disabled" | "not_found" | "blocked_attachments" | "error"; message: string; notified?: boolean }
     | void
   >;
+  dismissPendingInPlace?: (agentId: string) => Promise<boolean>;
   hasSynced: () => boolean;
   subscribeState: (listener: () => void) => () => void;
 }
@@ -717,20 +724,131 @@ export function InPlaceHandoffNoticeRow(
     );
   }
 
-  // 静默就绪态：默认展开并在卡片内直接提供同源「立即切换并续接」主按钮，归档路径收进「详情 ▾」。
+  // 静默就绪态：
+  // - 新宿主已挂载 ChatFooterItem 且控制器已同步仍待切时，返回 null 由底部直达条唯一承载，避免双套重复按钮；
+  // - 已切换或已忽略时收敛为安静单行历史摘要；
+  // - 老宿主无 ChatFooterItem（或尚未同步）且仍待切时，保留卡片内「切换并发送 / 立即切换」与「忽略」按钮。
   if (data.status === "ready") {
     const hasBridgePendingCheck = typeof props.silentHandoff?.hasPendingInPlace === "function";
+    const hasSynced = Boolean(props.silentHandoff?.hasSynced());
+    const hasPendingFromBridge = hasBridgePendingCheck
+      ? props.silentHandoff!.hasPendingInPlace!(props.agentId)
+      : false;
     const stillPending = hasBridgePendingCheck
-      ? !props.silentHandoff!.hasSynced() || props.silentHandoff!.hasPendingInPlace!(props.agentId)
+      ? !hasSynced || hasPendingFromBridge
       : !localDone;
+    const handledByChatFooter =
+      typeof props.silentHandoff?.hasChatFooter === "function" &&
+      props.silentHandoff.hasChatFooter() &&
+      hasSynced &&
+      hasPendingFromBridge;
+
+    if (handledByChatFooter) {
+      return null;
+    }
+
+    const usedCompact = formatCompactTokenCount(data.usedTokens);
+    if (!stillPending) {
+      return (
+        <View
+          style={{
+            borderLeftWidth: 2,
+            borderLeftColor: colors.border,
+            paddingLeft: 10,
+            paddingVertical: compact ? 5 : 6,
+            marginVertical: 3,
+            gap: 6,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <Icon name="ArrowRightLeft" size={13} color={colors.foregroundMuted} />
+              <Text
+                style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500", flex: 1 }}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
+                {`原会话交接摘要已归档 · ${usedCompact}`}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={detailsOpen ? "收起交接详情" : "展开交接详情"}
+              hitSlop={inlineHitSlop}
+              style={{ paddingVertical: 2, paddingHorizontal: 6, borderRadius: 4 }}
+              onPress={() => setDetailsOpen((prev) => !prev)}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                {detailsOpen ? "收起 ▴" : "详情 ▾"}
+              </Text>
+            </Pressable>
+          </View>
+          {detailsOpen ? (
+            <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tokenLine}</Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }} numberOfLines={3}>
+                {`说明: ${data.reason}`}
+              </Text>
+              {data.handoffFilePath ? (
+                <View style={{ gap: 4 }}>
+                  <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
+                    {`交接记录: ${data.handoffFilePath}`}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="复制交接文件路径"
+                    hitSlop={hitSlop}
+                    onPress={handleCopyPath}
+                    style={{
+                      alignSelf: "flex-start",
+                      ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+                      justifyContent: "center",
+                      alignItems: "center",
+                      paddingVertical: metrics.linkButtonPaddingVertical,
+                      paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+                      borderRadius: 6,
+                      backgroundColor: colors.surface1,
+                    }}
+                  >
+                    <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制交接路径</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      );
+    }
+
     const busy =
       localBusy ||
       (typeof props.silentHandoff?.isInPlaceBusy === "function" &&
         props.silentHandoff.isInPlaceBusy(props.agentId));
     const canTrigger =
-      stillPending &&
-      (typeof props.silentHandoff?.triggerPendingInPlace === "function" ||
-        typeof props.client?.rpc === "function");
+      typeof props.silentHandoff?.triggerPendingInPlace === "function" ||
+      typeof props.client?.rpc === "function";
+    const canDismiss =
+      typeof props.silentHandoff?.dismissPendingInPlace === "function" ||
+      typeof props.client?.rpc === "function";
+    let hasDraft = false;
+    try {
+      const comp =
+        typeof props.client?.composers === "function"
+          ? (props.client.composers({ agentId: props.agentId })[0] ?? null)
+          : null;
+      hasDraft = typeof comp?.prompt === "string" && comp.prompt.trim().length > 0;
+    } catch {
+      hasDraft = false;
+    }
+    const primaryLabel = busy ? "正在切换…" : hasDraft ? "切换并发送" : "立即切换";
+    const primaryA11yLabel = hasDraft ? "切换并发送" : "立即切换";
 
     async function handleTriggerSwitch(): Promise<void> {
       if (busy) return;
@@ -778,6 +896,30 @@ export function InPlaceHandoffNoticeRow(
       }
     }
 
+    async function handleDismissSwitch(): Promise<void> {
+      if (busy) return;
+      if (typeof props.silentHandoff?.dismissPendingInPlace === "function") {
+        setLocalBusy(true);
+        try {
+          await props.silentHandoff.dismissPendingInPlace(props.agentId);
+        } finally {
+          setLocalBusy(false);
+        }
+        return;
+      }
+      if (typeof props.client?.rpc !== "function") return;
+      setLocalBusy(true);
+      try {
+        await props.client.rpc(dismissSilentInPlaceHandoffRpc, { agentId: props.agentId });
+        setLocalDone(true);
+        toast.show("已忽略本次待切交接", { variant: "info" });
+      } catch (err) {
+        toast.error(`忽略原地交接失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setLocalBusy(false);
+      }
+    }
+
     return (
       <View
         style={{
@@ -803,7 +945,7 @@ export function InPlaceHandoffNoticeRow(
           {canTrigger ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="立即切换并续接"
+              accessibilityLabel={primaryA11yLabel}
               hitSlop={hitSlop}
               disabled={busy}
               onPress={() => void handleTriggerSwitch()}
@@ -819,7 +961,32 @@ export function InPlaceHandoffNoticeRow(
               }}
             >
               <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
-                {busy ? "正在切换…" : "立即切换并续接"}
+                {primaryLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+          {canDismiss ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="忽略本次待切交接"
+              hitSlop={hitSlop}
+              disabled={busy}
+              onPress={() => void handleDismissSwitch()}
+              style={{
+                ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+                justifyContent: "center",
+                alignItems: "center",
+                paddingVertical: metrics.linkButtonPaddingVertical,
+                paddingHorizontal: compact ? 12 : 10,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface1,
+                opacity: busy ? 0.6 : 1,
+              }}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+                忽略
               </Text>
             </Pressable>
           ) : null}
