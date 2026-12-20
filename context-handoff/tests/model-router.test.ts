@@ -21,6 +21,7 @@ import {
   classifyAstraServiceUnavailability,
   contextRouteInputSchema,
   identifyAllowedProfile,
+  isAutoRouteEnabled,
   parseLoopbackListenTarget,
   parseOwnerEndpointTarget,
   type LocalSwitchClientLike,
@@ -219,7 +220,7 @@ async function mountPlugin(options?: {
       store,
       scheduler,
       logger,
-      env: options?.env ?? {},
+      env: options?.env ?? { [AUTO_ROUTE_ENV_VAR]: "1" },
       thresholdEnvFile: null,
       paseoHome,
       paseoConfigPath: options?.paseoConfigPath,
@@ -326,6 +327,140 @@ describe("model-router: context_route tool, guardrails & Astra fallback", () => 
       contextRouteInputSchema.safeParse({ route: "heavy", handoff: "深挖跨模块并发竞态" }).success,
       true,
     );
+  });
+
+  it("disables cross-model auto-routing by default when AGENT_CTX_AUTO_ROUTE is unset while keeping same-family in-place switch working", async (t) => {
+    // 1) isAutoRouteEnabled 仅在显式 1/true/on/yes 时启用，未设置或其余值均为关闭
+    for (const raw of [undefined, "", "   ", "0", "false", "off", "no", "2", "enabled"]) {
+      const env: NodeJS.ProcessEnv = raw === undefined ? {} : { [AUTO_ROUTE_ENV_VAR]: raw };
+      assert.equal(isAutoRouteEnabled(env), false, `expected disabled for ${JSON.stringify(raw)}`);
+    }
+    for (const raw of ["1", "true", "TRUE", " on ", "yes", "Yes"]) {
+      assert.equal(isAutoRouteEnabled({ [AUTO_ROUTE_ENV_VAR]: raw }), true, `expected enabled for ${JSON.stringify(raw)}`);
+    }
+
+    // 2) 未设置 AGENT_CTX_AUTO_ROUTE 时，open.before 不注入 context_route / 提示词，turn.after 不触发回切与降级
+    const switchCalls: Array<{ agentId: string; params: InPlaceSwitchAgentProviderParams; target: string }> = [];
+    const { hooks, cleanup } = await mountPlugin({ env: {}, switchCalls });
+    t.after(cleanup);
+    const openBefore = hooks.get("agent.open.before")!;
+    const turnAfter = hooks.get("agent.turn.after")!;
+
+    const neonSession: MockSessionState = {
+      snapshot: {
+        id: "main-neon-default",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        cwd: "/repo/app",
+        title: "Main Neon",
+        currentModeId: "default",
+        effectiveThinkingOptionId: "xhigh",
+        activeTurn: { turnId: "t-neon" },
+        archivedAt: null,
+      },
+      timeline: [],
+      sent: [],
+      createdAgents: [],
+    };
+    const astraSession: MockSessionState = {
+      snapshot: {
+        id: "main-astra-default",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        cwd: "/repo/app",
+        title: "Main Astra",
+        currentModeId: "full-access",
+        effectiveThinkingOptionId: "high",
+        activeTurn: null,
+        archivedAt: null,
+      },
+      timeline: [
+        { turnId: "t-daily", item: { type: "user_message", text: "普通日常问答" } },
+        { turnId: "t-daily", item: { type: "assistant_message", text: "切回 Gemini 4 Neon，接续新的日常任务。" } },
+        { turnId: "t-fail", item: { type: "user_message", text: "继续处理" } },
+      ],
+      sent: [],
+      createdAgents: [],
+    };
+    const { paseo } = createMockPaseo({
+      sessions: { "main-neon-default": neonSession, "main-astra-default": astraSession },
+      providersAvailable: [
+        { provider: "antigravity", available: true },
+        { provider: "better-paseo-antigravity", available: true },
+        { provider: "codex", available: true },
+      ],
+    });
+
+    assert.equal(
+      await openBefore({ request: makeOpenRequest({ agentId: "main-neon-default", provider: "antigravity" }) }, { paseo }),
+      undefined,
+    );
+    assert.equal(
+      await openBefore({ request: makeOpenRequest({ agentId: "main-astra-default", provider: "codex" }) }, { paseo }),
+      undefined,
+    );
+
+    const astraAgent = makeToolCtx({ id: "main-astra-default", provider: "codex" }, paseo).agent;
+    await turnAfter({ agent: astraAgent, turnId: "t-daily", outcome: { kind: "completed" } }, { paseo });
+    await turnAfter(
+      { agent: astraAgent, turnId: "t-fail", outcome: { kind: "failed", error: { message: "MODEL_NOT_ROUTABLE: gpt-6.3-astra" } } },
+      { paseo },
+    );
+    assert.equal(switchCalls.length, 0);
+
+    // 3) 若 executeTool 被意外直接调用，明确提示 GPT 跨模型路由已停用、主控保持 Gemini Neon
+    const dir = await makeTempDir("ch-default-off-router-");
+    await fs.writeFile(path.join(dir, "local-credential"), "tok-default-off\n", "utf8");
+    const directSwitches: InPlaceSwitchAgentProviderParams[] = [];
+    const router = new ModelRouter({
+      store: new HandoffStateStore(path.join(dir, "data")),
+      getSettings: () => DEFAULT_SETTINGS,
+      getCachedSettings: () => DEFAULT_SETTINGS,
+      env: {},
+      thresholdEnvFile: null,
+      paseoHome: dir,
+      createSwitchClient: () => ({
+        async connect() {},
+        async switchAgentProvider(agentId, params) {
+          directSwitches.push(params);
+          return { agent: { id: agentId, provider: params.provider, model: params.model }, deliveryStatus: "queued" };
+        },
+        async close() {},
+      }),
+    });
+    t.after(() => router.dispose());
+
+    const toolRes = await router.tool.execute(
+      { route: "heavy", handoff: "尝试切 GPT" },
+      makeToolCtx({ id: "main-neon-default", provider: "antigravity" }, paseo),
+    );
+    assert.equal(toolRes.isError, true);
+    assert.equal((toolRes.structuredContent as { code?: string }).code, "auto_route_disabled");
+    assert.match(toolRes.text ?? "", /GPT.*停用/);
+    assert.match(toolRes.text ?? "", /Gemini Neon/);
+    assert.equal(directSwitches.length, 0);
+
+    // 4) 同族上下文超限原地交接（antigravity -> better-paseo-antigravity）在默认关闭跨模型路由时不受影响
+    const inPlaceRes = await router.executeInPlaceHandoffSwitch(
+      "main-neon-default",
+      {
+        provider: "better-paseo-antigravity",
+        model: "gemini-4-neon",
+        modeId: "default",
+        thinkingOptionId: "xhigh",
+        activeTurnBehavior: "queue",
+        messageId: "handoff-inplace-1",
+        text: "同族原地交接摘要",
+      },
+      {
+        fromProvider: "antigravity",
+        sourceTurnId: "t-neon",
+        canDispatch: async () => true,
+      },
+    );
+    assert.equal(inPlaceRes.ok, true);
+    assert.equal(directSwitches.length, 1);
+    assert.equal(directSwitches[0]!.provider, "better-paseo-antigravity");
   });
 
   it("injects context_route on eligible top-level open, keeps original flow & logs diagnostics when tools unavailable", async () => {
@@ -498,7 +633,7 @@ describe("model-router: context_route tool, guardrails & Astra fallback", () => 
 
   it("blocks subagent, helper, read-only mode, manual other model/thinking, threshold & pending conflicts, and rollback env switch", async () => {
     const switchCalls: Array<{ agentId: string; params: InPlaceSwitchAgentProviderParams; target: string }> = [];
-    const env: NodeJS.ProcessEnv = {};
+    const env: NodeJS.ProcessEnv = { [AUTO_ROUTE_ENV_VAR]: "1" };
     const { hooks, store, cleanup } = await mountPlugin({ switchCalls, env });
     try {
       const openBefore = hooks.get("agent.open.before")!;
@@ -597,7 +732,7 @@ describe("model-router: context_route tool, guardrails & Astra fallback", () => 
     assert.equal(classifyAstraServiceUnavailability("context_length_exceeded"), "not_unavailable");
 
     const switchCalls: Array<{ agentId: string; params: InPlaceSwitchAgentProviderParams; target: string }> = [];
-    const env: NodeJS.ProcessEnv = {};
+    const env: NodeJS.ProcessEnv = { [AUTO_ROUTE_ENV_VAR]: "1" };
     const { hooks, cleanup } = await mountPlugin({ switchCalls, env });
     try {
       const openBefore = hooks.get("agent.open.before")!;

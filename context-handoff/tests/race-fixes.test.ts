@@ -358,7 +358,7 @@ describe("Race A: archived timeline.append Unknown agent / archived guards", () 
       store,
       getSettings: () => makeMainSettings(),
       getCachedSettings: () => makeMainSettings(),
-      env: {},
+      env: { AGENT_CTX_AUTO_ROUTE: "1" },
       thresholdEnvFile: null,
       logger,
       paseoHome: dir,

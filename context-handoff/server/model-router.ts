@@ -78,6 +78,8 @@ export const ROUTE_PROFILES: Readonly<Record<RouteProfileKey, RouteProfileSpec>>
 };
 
 const DISABLED_ENV_VALUES = new Set(["0", "false", "off", "no"]);
+// 跨模型自动路由（Neon <-> GPT Astra）默认关闭，仅显式开启时生效；同族上下文超限原地交接不受此开关影响。
+const ENABLED_ENV_VALUES = new Set(["1", "true", "on", "yes"]);
 
 export const contextRouteInputSchema = z
   .object({
@@ -215,7 +217,7 @@ function normalizeToken(value: string | null | undefined): string {
 
 export function isAutoRouteEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = normalizeToken(env[AUTO_ROUTE_ENV_VAR]);
-  return !raw || !DISABLED_ENV_VALUES.has(raw);
+  return ENABLED_ENV_VALUES.has(raw);
 }
 
 export function isAstraFallbackEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -990,9 +992,12 @@ export class ModelRouter {
 
     const storedSettings = await this.deps.getSettings();
     if (!storedSettings.enabled || !isAutoRouteEnabled(this.env())) {
+      const autoRouteOff = !isAutoRouteEnabled(this.env());
       return {
         isError: true,
-        text: "自动双模型路由已关闭（settings.enabled=false 或 AGENT_CTX_AUTO_ROUTE=0），保持当前模型。",
+        text: autoRouteOff
+          ? "GPT 跨模型自动路由默认已停用（需显式设置 AGENT_CTX_AUTO_ROUTE=1 方可启用），主控保持 Gemini Neon 继续执行。"
+          : "自动双模型路由已关闭（settings.enabled=false），主控保持当前模型继续执行。",
         structuredContent: { ok: false, code: "auto_route_disabled" },
       };
     }
@@ -1343,7 +1348,7 @@ export class ModelRouter {
     if (event.outcome.kind !== "failed") {
       // 主控语义判定后在轮次边界接续。只消费本轮唯一的交接回复，排除工具、审批、引用和过期回合。
       if (event.outcome.kind === "completed" && family === "codex" && turnId &&
-          this.dailyEnabled.has(agentId) && !pending &&
+          isAutoRouteEnabled(this.env()) && this.dailyEnabled.has(agentId) && !pending &&
           !isIgnoredHelperAgent(event.agent)) {
         const session = paseo.agents.ref(agentId);
         // 新的 hook 回调未必复用上一轮句柄，必须刷新后再判断，不能信任过期的 activeTurn。
@@ -1428,6 +1433,7 @@ export class ModelRouter {
     }
 
     if (!turnId || isIgnoredHelperAgent(event.agent)) return;
+    if (!isAutoRouteEnabled(this.env())) return;
 
     const storedSettings = await this.deps.getSettings();
     if (!storedSettings.enabled || !isAutoRouteEnabled(this.env()) || !isAstraFallbackEnabled(this.env())) {
