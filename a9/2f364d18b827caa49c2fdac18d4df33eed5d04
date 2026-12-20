@@ -1,0 +1,22 @@
+paseo-control-center/client/shell/QuickImportModal.tsx
+  s_bf7a34f606dd10::t_6a2462873b980b 522
+  s_bf7a34f606dd10::t_a28aac9b361dd0 523-524
+paseo-control-center/server/modules/mcp/rpc.ts
+  s_bf7a34f606dd10::t_89aec229a04f01 566,570-572,592-593,599-601,605
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612172125.163",
+  "base_commit_sha": "a92f364d18b827caa49c2fdac18d4df33eed5d04",
+  "prompts": {},
+  "sessions": {
+    "s_bf7a34f606dd10": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "abc279c2-1f17-4172-a591-fef39ef46197",
+        "model": "gemini-4-hydrogen-medium"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
