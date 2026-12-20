@@ -1,9 +1,10 @@
 import {
+  skillsCreateDocRpc, // B1b：引入安全新建 Skill 文档模板与可选软链 RPC 契约
   skillsListRpc,
   skillsReadDocRpc,
   skillsSaveDocRpc,
   skillsToggleLinkRpc,
-} from "../../../shared/rpc"; // 引入 T0 冻结的 4 条 Skills 核心管理面 RPC 契约
+} from "../../../shared/rpc"; // 引入 Skills 核心管理面 RPC 契约
 import type { ModuleContext } from "../../core/module-context"; // 引入 T0 冻结模块上下文
 import { SkillDocEditor } from "./doc-editor"; // 引入 SKILL.md 安全编辑器
 import { SkillsScanner } from "./scanner"; // 引入权威源与 5-CLI 只读扫描器
@@ -31,6 +32,7 @@ export function registerSkillsRpcHandlers(ctx: ModuleContext): {
     paths: ctx.paths,
     redactor: ctx.redactor,
     fsOptions: ctx.fsOptions,
+    fileWriteLocks: ctx.fileWriteLocks, // B1b：注入共享物理文件写锁注册表
   });
 
   // 1. 只读扫描权威源 ~/.agents/skills/ 及 5-CLI 6 态软链矩阵（严格 0 写入）
@@ -68,6 +70,46 @@ export function registerSkillsRpcHandlers(ctx: ModuleContext): {
   // 6. 校验 front matter 并原子保存 SKILL.md（保留未知前置元数据，非法格式零修改）
   ctx.server.handle(skillsSaveDocRpc, async (input) => {
     return docEditor.saveDoc(input); // 执行前置校验与原子写盘
+  });
+
+  // 7. B1b：安全新建权威源 SKILL.md 模板与可选软链（严禁覆盖已有目录，严格拒绝只读 agy 写操作）
+  ctx.server.handle(skillsCreateDocRpc, async (input) => {
+    const created = await docEditor.createDoc({
+      slug: input.slug,
+      name: input.name,
+      description: input.description,
+      body: input.body,
+    });
+    if (!created.ok) {
+      return created;
+    }
+
+    const linkResults: Array<{ target: "agy" | "codex" | "claude" | "pi" | "opencode"; ok: boolean; error?: string }> = [];
+    const uniqueTargets = [...new Set(input.linkTargets ?? [])];
+    for (const target of uniqueTargets) {
+      // 安全红线：严禁在 create_doc 流程中对只读受保护目标 agy 执行软链写操作
+      if (target === "agy") {
+        linkResults.push({
+          target,
+          ok: false,
+          error: "AGY 技能目录受只读策略保护，已拒绝自动创建软链",
+        });
+        continue;
+      }
+      const linked = await symlinkMgr.enableLink(created.skillId, target);
+      if (linked.ok) {
+        linkResults.push({ target, ok: true });
+      } else {
+        linkResults.push({ target, ok: false, error: linked.message });
+      }
+    }
+
+    return {
+      ok: true as const,
+      skillId: created.skillId,
+      path: created.path,
+      linkResults,
+    };
   });
 
   return { scanner, symlinkMgr, docEditor }; // 返回模块服务实例供需要时复用

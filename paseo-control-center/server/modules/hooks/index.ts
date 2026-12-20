@@ -23,4 +23,11 @@ export { HookOwnershipClassifier } from "./classifier"; // 导出归属分类器
 export { CliHooksManager } from "./cli-hooks"; // 导出 CLI Hooks 管理器
 export { PaseoHooksManager } from "./paseo-hooks"; // 导出 Paseo 生命周期管理器
 export { MagpieRetirementScanner } from "./retirement"; // 导出退场扫描器
+export {
+  MAX_HOOK_MATCHER_LENGTH,
+  SUPPORTED_CLI_HOOK_EVENTS,
+  parseFirstCommandExecutable,
+  validateHookEntry,
+  validateHookMatcherRegex,
+} from "./validator"; // B1b：导出纯只读 Hook 规则校验器
 export * from "./types"; // 导出 M4 共享契约类型

@@ -15,9 +15,12 @@ import {
   providersDeleteGroupRpc,
   providersDiscoverModelsRpc,
   providersListRpc,
+  providersPreviewGroupRpc, // B1a：只读路由组干跑预览 RPC
+  providersProbeDraftRpc, // B1a：未落盘供应商草稿连通性探测 RPC
   providersTestAccountRpc,
   providersTestGroupRpc, // 改动原因：引入新增路由组试跑 RPC 契约；影响范围：providers/rpc.ts
   providersToggleAccountRpc,
+  providersToggleGroupRpc, // B1a：轻量启停路由组 RPC
   providersUpsertAccountRpc,
   providersUpsertGroupRpc,
 } from "../../../shared/rpc"; // 引入 Providers & OAuth RPC 契约
@@ -191,21 +194,28 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
     };
   });
 
-  server.handle(providersDiscoverModelsRpc, async (input) => { // PQS-02：只读拉取目标上游模型列表（按快照绑定凭据、零落盘、禁重定向）
+  type ResolvedDiscoveryAuth =
+    | {
+        ok: true;
+        pathMode: "legacy" | "base-relative";
+        credentialMode: "protocol-default" | "bearer" | "loopback-none";
+        authType: "api_key" | "oauth";
+        token: string;
+      }
+    | { ok: false; code: DiscoverModelsErrorCode; message: string };
+
+  const resolveDiscoveryDraftAuth = async (input: { // 共享只读模型发现与草稿探测的 URL/模式/同目标 Vault 复用校验（严格零落盘，防跨目标凭据偷渡）
+    protocol: StoredUpstreamAccount["protocol"];
+    baseUrl: string;
+    pathMode?: "legacy" | "base-relative";
+    credentialMode?: "protocol-default" | "bearer" | "loopback-none";
+    accountId?: string;
+    apiKey?: string;
+  }): Promise<ResolvedDiscoveryAuth> => {
     const urlCheck = validateDiscoveryBaseUrl(input.baseUrl);
     if (!urlCheck.ok) {
       return urlCheck;
     }
-
-    type ResolvedDiscoveryAuth =
-      | {
-          ok: true;
-          pathMode: "legacy" | "base-relative";
-          credentialMode: "protocol-default" | "bearer" | "loopback-none";
-          authType: "api_key" | "oauth";
-          token: string;
-        }
-      | { ok: false; code: DiscoverModelsErrorCode; message: string };
 
     const resolveModesAndAuth = (
       existing: StoredUpstreamAccount | undefined,
@@ -244,6 +254,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         return { ok: false, code: "API_KEY_REQUIRED", message: "请填写 API Key 后再拉取模型列表" };
       }
 
+      // 安全边界：仅允许在同协议、同规范化 baseUrl、同路径模式与同鉴权模式下复用既有账号 Vault 凭据，阻断跨目标偷渡
       const targetChanged = hasTargetChanged(existing, input.protocol, input.baseUrl, pathMode, credentialMode);
       if (targetChanged) {
         return {
@@ -279,7 +290,15 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         ok: false as const,
         code: "INVALID_TARGET" as const,
         message: "Base URL 不得包含认证凭据",
-      }; // 改动原因：模型发现目标地址禁止携带任何凭据明文或编码变体；影响范围：providersDiscoverModelsRpc
+      }; // 改动原因：模型发现与探测目标地址禁止携带任何凭据明文或编码变体；影响范围：providers/rpc.ts
+    }
+    return resolved;
+  };
+
+  server.handle(providersDiscoverModelsRpc, async (input) => { // PQS-02：只读拉取目标上游模型列表（按快照绑定凭据、零落盘、禁重定向）
+    const resolved = await resolveDiscoveryDraftAuth(input);
+    if (!resolved.ok) {
+      return resolved;
     }
 
     return discoverUpstreamModels({
@@ -297,6 +316,58 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         maxModels: options.discoveryMaxModels,
       },
     });
+  });
+
+  server.handle(providersProbeDraftRpc, async (input) => { // B1a：未落盘供应商草稿连通性探测（零落盘、禁重定向、超时 <=10s、全编码凭据脱敏）
+    const startMs = ctx.clock.monotonicNow();
+    const resolved = await resolveDiscoveryDraftAuth(input);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        latencyMs: Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs)),
+        discoveredCount: 0,
+        sampleModels: [],
+        errorCode: resolved.code,
+        message: redactCredentialText(resolved.message, ctx.redactor, [input.apiKey]),
+      };
+    }
+
+    const cappedTimeoutMs = Math.min(options.discoveryTimeoutMs ?? 10_000, 10_000); // 探测超时硬上限 <=10s
+    const discovered = await discoverUpstreamModels({
+      protocol: input.protocol,
+      baseUrl: input.baseUrl,
+      pathMode: resolved.pathMode,
+      credentialMode: resolved.credentialMode,
+      authType: resolved.authType,
+      token: resolved.token,
+      redactor: ctx.redactor,
+      limits: {
+        timeoutMs: cappedTimeoutMs,
+        maxPages: options.discoveryMaxPages,
+        maxBytes: options.discoveryMaxBytes,
+        maxModels: options.discoveryMaxModels,
+      },
+    });
+    const latencyMs = Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs));
+    if (!discovered.ok) {
+      return {
+        ok: false,
+        latencyMs,
+        discoveredCount: 0,
+        sampleModels: [],
+        errorCode: discovered.code,
+        message: redactCredentialText(discovered.message, ctx.redactor, [input.apiKey, resolved.token]),
+      };
+    }
+
+    const sampleModels = discovered.models.slice(0, 10).map((m) => m.id);
+    return {
+      ok: true,
+      latencyMs,
+      discoveredCount: discovered.models.length,
+      sampleModels,
+      message: discovered.models.length > 0 ? `连接成功，发现 ${discovered.models.length} 个模型` : "连接成功，上游未返回模型列表",
+    };
   });
 
   server.handle(providersUpsertAccountRpc, async (input) => { // 2. 新增或更新 API Key/中转账号（版本化 Vault 引用原子提交，改目标禁复用旧 Key）
@@ -813,6 +884,173 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
     });
     ctx.emitEvent("providers_changed", `group_deleted:${input.groupId}`);
     return { ok: true as const, groupId: input.groupId };
+  });
+
+  server.handle(providersToggleGroupRpc, async (input) => { // 7b. 轻量启停路由组（写锁内仅改 disabled 与 updatedAt，跳过成员有效性全量校验）
+    let targetGroupId = "";
+    let targetName = "";
+    await store.mutate((section) => {
+      const idx = section.groups.findIndex((g) => g.name === input.name);
+      if (idx < 0) {
+        throw new Error(`未找到路由组: ${input.name}`);
+      }
+      const prev = section.groups[idx]!;
+      targetGroupId = prev.groupId;
+      targetName = prev.name;
+      section.groups[idx] = {
+        ...prev,
+        disabled: input.disabled,
+        updatedAt: ctx.clock.isoNow(),
+      };
+      return section;
+    });
+    ctx.emitEvent("providers_changed", `group_toggled:${targetGroupId}:disabled=${input.disabled}`);
+    return { ok: true as const, name: targetName, disabled: input.disabled };
+  });
+
+  server.handle(providersPreviewGroupRpc, async (input) => { // 7c. 纯只读未落盘路由组干跑预览（复用网关同源 resolveRoutingGroupPlan，零落盘零副作用）
+    const section = store.getHotSection();
+    const nowMs = ctx.clock.now();
+    const syntheticGroupId = "__preview_draft_group__";
+    // 构造临时只读分区并委托网关同源 resolveRoutingGroupPlan 求值，确保状态与冷却判定 100% 一致
+    const previewPlan = resolveRoutingGroupPlan(
+      {
+        accounts: section.accounts,
+        groups: [
+          {
+            groupId: syntheticGroupId,
+            name: input.name?.trim() || syntheticGroupId,
+            modelAlias: input.modelAlias?.trim() || syntheticGroupId,
+            disabled: false,
+            members: input.members.map((m) => ({ accountId: m.accountId, upstreamModel: m.upstreamModel })),
+          },
+        ],
+      },
+      "",
+      nowMs,
+      ctx.secrets,
+      { groupId: syntheticGroupId },
+    );
+
+    const accountById = new Map(section.accounts.map((a) => [a.accountId, a]));
+    const resolvedChain: Array<{
+      index: number;
+      accountId: string;
+      accountLabel?: string;
+      upstreamModel: string;
+      status: "ready" | "cooldown" | "disabled" | "missing_cred" | "not_found";
+      cooldownSec?: number;
+      willSkip: boolean;
+      reason?: string;
+    }> = [];
+    const duplicateIndices: number[] = [];
+    const seenPairs = new Set<string>();
+
+    let candIdx = 0;
+    let skipIdx = 0;
+    for (let index = 0; index < input.members.length; index += 1) {
+      const member = input.members[index]!;
+      const pairKey = `${member.accountId}\0${member.upstreamModel.trim()}`;
+      if (seenPairs.has(pairKey)) {
+        duplicateIndices.push(index);
+      } else {
+        seenPairs.add(pairKey);
+      }
+
+      const acct = accountById.get(member.accountId);
+      const safeLabel = acct ? store.toAccountView(acct).label : undefined;
+      const nextCandidate = previewPlan.candidates[candIdx];
+      if (
+        nextCandidate &&
+        nextCandidate.account.accountId === member.accountId &&
+        nextCandidate.upstreamModel === member.upstreamModel
+      ) {
+        candIdx += 1;
+        resolvedChain.push({
+          index,
+          accountId: member.accountId,
+          ...(safeLabel !== undefined ? { accountLabel: safeLabel } : {}),
+          upstreamModel: member.upstreamModel,
+          status: "ready",
+          willSkip: false,
+        });
+        continue;
+      }
+
+      const nextSkip = previewPlan.skipped[skipIdx];
+      skipIdx += 1;
+      const skipReason = nextSkip?.reason ?? "missing_account";
+      if (skipReason === "missing_account" || !acct) {
+        resolvedChain.push({
+          index,
+          accountId: member.accountId,
+          upstreamModel: member.upstreamModel,
+          status: "not_found",
+          willSkip: true,
+          reason: "未找到该账号",
+        });
+      } else if (skipReason === "cooldown") {
+        const remainingMs = acct.cooldownUntil !== null ? Math.max(0, acct.cooldownUntil - nowMs) : 0;
+        const cooldownSec = remainingMs > 0 ? Math.max(1, Math.ceil(remainingMs / 1000)) : 0;
+        resolvedChain.push({
+          index,
+          accountId: member.accountId,
+          ...(safeLabel !== undefined ? { accountLabel: safeLabel } : {}),
+          upstreamModel: member.upstreamModel,
+          status: "cooldown",
+          cooldownSec,
+          willSkip: true,
+          reason: `账号冷却中（剩余 ${cooldownSec}s）`,
+        });
+      } else if (skipReason === "disabled" || skipReason === "invalid_target") {
+        resolvedChain.push({
+          index,
+          accountId: member.accountId,
+          ...(safeLabel !== undefined ? { accountLabel: safeLabel } : {}),
+          upstreamModel: member.upstreamModel,
+          status: "disabled",
+          willSkip: true,
+          reason: skipReason === "disabled" ? "账号已停用" : "账号目标地址不合法",
+        });
+      } else {
+        resolvedChain.push({
+          index,
+          accountId: member.accountId,
+          ...(safeLabel !== undefined ? { accountLabel: safeLabel } : {}),
+          upstreamModel: member.upstreamModel,
+          status: "missing_cred",
+          willSkip: true,
+          reason: skipReason === "auth_expired" ? "账号认证已失效" : "账号缺少有效凭据",
+        });
+      }
+    }
+
+    const trimmedAlias = input.modelAlias?.trim() ?? "";
+    const trimmedName = input.name?.trim() ?? "";
+    let hasAliasCollision = false;
+    let collisionModel: string | undefined;
+    if (trimmedAlias.length > 0) {
+      const collidesWithGroup = section.groups.some((g) => {
+        const isSelf = input.groupId ? g.groupId === input.groupId : Boolean(trimmedName) && g.name === trimmedName;
+        return !isSelf && (g.modelAlias === trimmedAlias || g.name === trimmedAlias);
+      });
+      const collidesWithAccountModel = section.accounts.some(
+        (a) => !a.disabled && a.models.includes(trimmedAlias),
+      );
+      if (collidesWithGroup || collidesWithAccountModel) {
+        hasAliasCollision = true;
+        collisionModel = trimmedAlias;
+      }
+    }
+
+    const usableCount = resolvedChain.filter((item) => !item.willSkip).length;
+    return {
+      resolvedChain,
+      usableCount,
+      hasAliasCollision,
+      ...(collisionModel !== undefined ? { collisionModel } : {}),
+      duplicateIndices,
+    };
   });
 
   // ==================== OAuth 四条管理面 RPC ====================

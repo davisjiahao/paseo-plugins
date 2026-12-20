@@ -44,6 +44,7 @@ export interface StoredRoutingGroup { // 持久化于 config.json providers.grou
   name: string; // 路由组唯一名称（重名拒绝）
   modelAlias: string; // 对外暴露的统一模型别名
   disabled?: boolean; // 改动原因：支持路由组停用标志（缺省等价 false）；影响范围：server/modules/providers/
+  updatedAt?: string; // B1a：最近一次配置变更 ISO 时间戳（toggle_group 等轻量更新记录）
   members: Array<{ accountId: string; upstreamModel: string }>; // 按优先级排列的成员账号与上游模型映射
 }
 

@@ -1,13 +1,15 @@
-import { isEnvPlaceholderValue } from "../../core/redactor"; // 普通编辑保留可解析的纯环境引用
+import { hasNonBlankSecret, isEnvPlaceholderValue, isSensitiveConfigKey } from "../../core/redactor"; // 普通编辑保留可解析的纯环境引用，get_server/probe_draft 复用敏感键与非空校验
 import { resolveMcpServerCredentials } from "./credentials"; // 管理面与连接池共用凭据解析
 import { redactMcpUrl } from "./inline-credentials"; // 历史 URL 输出前按结构脱敏
 import { deleteUnreferencedMcpSecrets, runWithMcpWriteLock, stageMcpSecret } from "./write-lock"; // 对配置与 Vault 使用同一写边界
 import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 Magpie 3425 URL 检测纯函数
 import {
   mcpDeleteServerRpc,
+  mcpGetServerRpc, // B1a：只读获取单个 MCP 上游脱敏配置
   mcpImportMagpieApplyRpc,
   mcpImportMagpiePreviewRpc,
   mcpListRpc,
+  mcpProbeDraftRpc, // B1a：零落盘 MCP 草稿探测
   mcpRestartServerRpc,
   mcpSetEndpointModeRpc,
   mcpSetServerEnabledRpc,
@@ -38,7 +40,43 @@ export interface McpRpcDeps { // MCP RPC 处理器所需内部协作组件
   importer: MagpieImporter; // Magpie 24 MCP 只读导入器
 }
 
-export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Plugin Server 注册全部 8 条 pcc.mcp.* RPC
+function normalizeMcpTargetUrl(rawUrl: string): string { // 规范化 HTTP/SSE 目标地址以便同目标比对
+  const parsed = new URL(rawUrl.trim());
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.protocol}//${parsed.host.toLowerCase()}${normalizedPath}${parsed.search}`;
+}
+
+function hasMcpTargetChanged( // 判定草稿探测相对已有 MCP 上游是否发生跨目标篡改（防 Vault 凭据偷渡）
+  existing: McpStoredServer,
+  draft: {
+    transport: McpStoredServer["transport"];
+    url?: string;
+    command?: string;
+    args?: string[];
+    cwd?: string;
+  },
+): boolean {
+  if (existing.transport !== draft.transport) return true;
+  if (draft.transport === "stdio") {
+    const prevCmd = (existing.command ?? "").trim();
+    const nextCmd = (draft.command ?? "").trim();
+    if (prevCmd !== nextCmd) return true;
+    const prevCwd = (existing.cwd ?? "").trim();
+    const nextCwd = (draft.cwd ?? "").trim();
+    if (prevCwd !== nextCwd) return true;
+    const prevArgs = existing.args ?? [];
+    const nextArgs = draft.args ?? [];
+    if (prevArgs.length !== nextArgs.length) return true;
+    return prevArgs.some((arg, i) => arg !== nextArgs[i]);
+  }
+  try {
+    return normalizeMcpTargetUrl(existing.url ?? "") !== normalizeMcpTargetUrl(draft.url ?? "");
+  } catch {
+    return true; // 任一 URL 无法安全解析时保守拒绝复用旧 Vault 凭据
+  }
+}
+
+export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Plugin Server 注册全部 pcc.mcp.* RPC
   const { ctx, cache, authorizer, pool, hub, importer } = deps;
 
   const missingCredentials = (server: McpStoredServer) => resolveMcpServerCredentials(server, ctx.secrets, ctx.paths.getEnv()).missing; // 只读取缺失字段，不回传解析结果
@@ -92,6 +130,214 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
     });
 
     return { ok: true as const, servers, endpoints };
+  });
+
+  // 1b. pcc.mcp.get_server：只读返回单个 MCP 上游完整脱敏配置（安全铁律：Vault 托管或敏感键严禁返回明文 value）
+  ctx.server.handle(mcpGetServerRpc, async (input) => {
+    const cfg = normalizeMcpStoredConfig(ctx.config.read<unknown>("mcp"));
+    const server = cfg.servers.find((s) => s.serverId === input.serverId);
+    if (!server) {
+      return {
+        ok: false as const,
+        code: "SERVER_NOT_FOUND" as const,
+        message: `未找到 MCP 上游 '${input.serverId}'`,
+      };
+    }
+
+    const buildEntries = (
+      plainMap: Record<string, string> | undefined,
+      refMap: Record<string, string> | undefined,
+    ): Array<{ key: string; value?: string; inVault: boolean; maskedHint?: string }> => {
+      const entries: Array<{ key: string; value?: string; inVault: boolean; maskedHint?: string }> = [];
+      const keys = new Set([...Object.keys(plainMap ?? {}), ...Object.keys(refMap ?? {})]);
+      for (const key of keys) {
+        const hasVaultRef = Object.hasOwn(refMap ?? {}, key);
+        const rawValue = Object.hasOwn(plainMap ?? {}, key) ? (plainMap?.[key] ?? "") : "";
+        const isSensitivePlain =
+          !hasVaultRef &&
+          (isSensitiveKeyValue(key, rawValue) ||
+            isSensitiveConfigKey(key) ||
+            ctx.redactor.redactString(rawValue) !== rawValue);
+        if (hasVaultRef || isSensitivePlain) {
+          // 凡 Vault 托管或命中敏感键/敏感值特征，绝不返回明文 value，仅返回脱敏占位提示
+          entries.push({ key, inVault: true, maskedHint: "••••" });
+        } else {
+          entries.push({ key, value: ctx.redactor.redactString(rawValue), inVault: false });
+        }
+      }
+      return entries;
+    };
+
+    const safeArgs = server.args
+      ? ctx.redactor.redactCommandArgsList(server.args).map((item) => String(item))
+      : undefined;
+
+    return {
+      ok: true as const,
+      serverId: server.serverId,
+      name: server.name,
+      transport: server.transport,
+      enabled: server.enabled,
+      ...(server.url !== undefined ? { url: ctx.redactor.redactString(redactMcpUrl(server.url)) } : {}),
+      ...(server.command !== undefined ? { command: ctx.redactor.redactString(server.command) } : {}),
+      ...(safeArgs !== undefined ? { args: safeArgs } : {}),
+      ...(server.cwd !== undefined ? { cwd: ctx.redactor.redactString(server.cwd) } : {}),
+      envEntries: buildEntries(server.env, server.envSecretRefs),
+      headerEntries: buildEntries(server.headers, server.headerSecretRefs),
+    };
+  });
+
+  // 1c. pcc.mcp.probe_draft：零落盘建立临时 MCP 客户端握手与 tools/list 探测，估算 UTF-8 字节并强制回收连接/子进程
+  ctx.server.handle(mcpProbeDraftRpc, async (input) => {
+    const startMs = ctx.clock.monotonicNow();
+    const fail = (errorCode: string, error: string, extraSecrets: readonly string[] = []) => {
+      const localRedactor = ctx.redactor.clone();
+      for (const secret of extraSecrets) {
+        localRedactor.registerSecret(secret);
+        const authMatch = /^(?:Bearer|Basic)\s+(.+)$/i.exec(secret.trim());
+        if (authMatch?.[1]) {
+          localRedactor.registerSecret(authMatch[1]);
+        }
+      }
+      return {
+        ok: false,
+        latencyMs: Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs)),
+        toolCount: 0,
+        toolNames: [] as string[],
+        estimatedUtf8Bytes: 0,
+        errorCode,
+        error: localRedactor.redactString(error),
+      };
+    };
+
+    const draftExtraSecrets: string[] = [];
+    for (const [k, v] of Object.entries(input.env ?? {})) {
+      if (hasNonBlankSecret(v) && (isSensitiveKeyValue(k, v) || isSensitiveConfigKey(k))) {
+        draftExtraSecrets.push(v);
+      }
+    }
+    for (const v of Object.values(input.headers ?? {})) {
+      if (hasNonBlankSecret(v)) {
+        draftExtraSecrets.push(v);
+      }
+    }
+
+    if (input.transport === "stdio" && !input.command?.trim()) {
+      return fail("INVALID_SERVER_CONFIG", "stdio 上游必须提供 command", draftExtraSecrets);
+    }
+    if (input.transport !== "stdio") {
+      if (!input.url?.trim()) {
+        return fail("INVALID_SERVER_CONFIG", `${input.transport} 上游必须提供有效 url`, draftExtraSecrets);
+      }
+      try {
+        const parsed = new URL(input.url.trim());
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          return fail("INVALID_SERVER_CONFIG", "URL 协议必须为 http 或 https", draftExtraSecrets);
+        }
+        if (parsed.username || parsed.password) {
+          if (parsed.username) draftExtraSecrets.push(parsed.username);
+          if (parsed.password) draftExtraSecrets.push(parsed.password);
+          return fail(
+            "INVALID_SERVER_CONFIG",
+            "URL 不允许包含内嵌凭据（username:password@），请改用自定义请求头配置鉴权",
+            draftExtraSecrets,
+          );
+        }
+      } catch {
+        return fail("INVALID_SERVER_CONFIG", "URL 格式不合法", draftExtraSecrets);
+      }
+    }
+
+    const draftEnv: Record<string, string> = Object.create(null);
+    for (const [k, v] of Object.entries(input.env ?? {})) {
+      draftEnv[k] = v;
+    }
+    const draftHeaders: Record<string, string> = Object.create(null);
+    for (const [k, v] of Object.entries(input.headers ?? {})) {
+      draftHeaders[k] = v;
+    }
+    const inheritedEnvRefs: Record<string, string> = Object.create(null);
+    const inheritedHeaderRefs: Record<string, string> = Object.create(null);
+
+    if (input.existingServerId) {
+      const cfg = normalizeMcpStoredConfig(ctx.config.read<unknown>("mcp"));
+      const existing = cfg.servers.find((s) => s.serverId === input.existingServerId);
+      if (!existing) {
+        return fail("SERVER_NOT_FOUND", `未找到已有 MCP 上游 '${input.existingServerId}'`, draftExtraSecrets);
+      }
+
+      const targetChanged = hasMcpTargetChanged(existing, input);
+      const mergeExistingRefs = (
+        refs: Record<string, string> | undefined,
+        draftDict: Record<string, string>,
+        targetRefs: Record<string, string>,
+      ): boolean => {
+        for (const [key, ref] of Object.entries(refs ?? {})) {
+          const supplied = Object.hasOwn(draftDict, key) ? draftDict[key] : undefined;
+          if (hasNonBlankSecret(supplied)) {
+            continue; // 用户显式填写了新非空值，不复用既有 Vault 引用
+          }
+          // 编辑态留空敏感字段时试图复用既有 Vault 引用：跨目标必须硬拒防凭据偷渡
+          if (targetChanged) {
+            return false;
+          }
+          delete draftDict[key];
+          targetRefs[key] = ref;
+          const secretVal = ctx.secrets.get(ref);
+          if (hasNonBlankSecret(secretVal)) {
+            draftExtraSecrets.push(secretVal);
+          }
+        }
+        return true;
+      };
+
+      const envOk = mergeExistingRefs(existing.envSecretRefs, draftEnv, inheritedEnvRefs);
+      const headerOk = mergeExistingRefs(existing.headerSecretRefs, draftHeaders, inheritedHeaderRefs);
+      if (!envOk || !headerOk) {
+        return fail(
+          "CROSS_TARGET_SECRET_REUSE",
+          "修改传输协议、目标 URL 或启动命令后禁止复用既有 Vault 凭据，请重新填写敏感配置",
+          draftExtraSecrets,
+        );
+      }
+    }
+
+    try {
+      const probed = await pool.probeDraft(
+        {
+          serverId: input.serverId,
+          name: input.name,
+          transport: input.transport,
+          ...(input.command !== undefined ? { command: input.command } : {}),
+          ...(input.args !== undefined ? { args: input.args } : {}),
+          ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+          ...(input.url !== undefined ? { url: input.url } : {}),
+          ...(Object.keys(draftEnv).length > 0 ? { env: draftEnv } : {}),
+          ...(Object.keys(inheritedEnvRefs).length > 0 ? { envSecretRefs: inheritedEnvRefs } : {}),
+          ...(Object.keys(draftHeaders).length > 0 ? { headers: draftHeaders } : {}),
+          ...(Object.keys(inheritedHeaderRefs).length > 0 ? { headerSecretRefs: inheritedHeaderRefs } : {}),
+        },
+        { extraSecretsToRedact: draftExtraSecrets },
+      );
+
+      return {
+        ok: true,
+        latencyMs: Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs)),
+        toolCount: probed.tools.length,
+        toolNames: probed.tools.map((t) => t.name),
+        estimatedUtf8Bytes: probed.estimatedUtf8Bytes,
+      };
+    } catch (err) {
+      const rawMessage = (err as Error)?.message ?? String(err);
+      const errorCode = rawMessage.startsWith("PROBE_TIMEOUT:")
+        ? "PROBE_TIMEOUT"
+        : rawMessage.startsWith("MCP_CREDENTIALS_REQUIRED:")
+          ? "MCP_CREDENTIALS_REQUIRED"
+          : rawMessage.startsWith("INVALID_SERVER_CONFIG:")
+            ? "INVALID_SERVER_CONFIG"
+            : "PROBE_FAILED";
+      return fail(errorCode, rawMessage, draftExtraSecrets);
+    }
   });
 
   // 2. pcc.mcp.upsert_server：新增或替换上游（递增 configRevision、隔离敏感 env/header 入 Vault、淘汰旧连接与缓存并推送 list_changed）

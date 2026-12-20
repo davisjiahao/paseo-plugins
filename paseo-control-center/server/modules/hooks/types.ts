@@ -25,15 +25,29 @@ export interface CliHookGroupView { // 单组 CLI Hooks 展示与编辑视图（
   entries: Array<Record<string, unknown>>; // 深拷贝脱敏后的钩子条目列表
 }
 
+export type CliHookPreviewAction = "update" | "delete" | "create"; // B1b：扩展预览动作支持新建受管 user 组
+
 export type CliHookPreviewResult = // 改动原因：定义 Hooks 保存前结构化 Diff 预览返回契约（T02b-2 / CONTRACT-006）；影响范围：server/modules/hooks/
   | {
       ok: true;
       allowed: true;
       file: PreviewFileDiff;
-      expectedFileSha256: string;
+      expectedFileSha256: string; // 已存在文件为 64 位 SHA-256；create 缺失文件时为空串 ""
       previewDigest: string;
     }
   | { ok: false; code: string; message: string };
+
+export interface CliHookValidateEntryResult { // B1b：纯只读 Hook 规则校验返回结果
+  valid: boolean;
+  eventValid: boolean;
+  supportedEvents: string[];
+  regexValid: boolean;
+  regexError?: string;
+  commandExecutable?: string;
+  commandExists: boolean;
+  executable: boolean;
+  warnings: string[];
+}
 
 export type CliHookUpdateResult =
   | { ok: true; snapshotId: string } // 更新成功并返回写前 Takeover Snapshot ID

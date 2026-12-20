@@ -117,6 +117,8 @@ export interface SkillErrorResult { // Skills 模块统一结构化错误响应
 
 export type SkillMutationResult = SkillMutationSuccess | SkillErrorResult; // 软链操作返回联合
 
+export const CREATE_SKILL_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/; // B1b：新建 Skill 严格 slug 白名单（阻断路径穿越/隐藏点名/特殊字符）
+
 /**
  * 校验 Skill slug 是否安全：严禁空串、`.`、`..`、路径分隔符或控制字符，阻断路径穿越攻击。
  */
@@ -125,6 +127,13 @@ export function isValidSkillSlug(slug: string): boolean { // 严格校验单级�
   if (slug.includes("/") || slug.includes("\\") || slug.includes("\0")) return false; // 拒绝任何路径分隔符与空字节
   if (/[\r\n\t]/.test(slug)) return false; // 拒绝换行与制表符
   return true; // 通过安全校验
+}
+
+/**
+ * B1b：新建 Skill 时的严格白名单 slug 校验（仅允许小写字母/数字开头，后接小写字母/数字/_/-，总长 1..64）。
+ */
+export function isValidCreateSkillSlug(slug: string): boolean {
+  return CREATE_SKILL_SLUG_REGEX.test(slug);
 }
 
 /**

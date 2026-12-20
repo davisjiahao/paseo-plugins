@@ -2,6 +2,7 @@ import type { PluginCleanup } from "@getpaseo/plugin"; // 引入 Paseo 统一插
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server"; // 引入 Paseo 服务端宿主上下文与设置状态类型
 import { DEFAULT_GATEWAY_PORT, GATEWAY_TOKEN_ENV_VAR, LOCALHOST_BIND_HOST, MANAGED_TARGET_IDS } from "./shared/constants"; // 引入默认端口、环境变量名与 6 目标顺序常量
 import {
+  cliDetectBinariesRpc, // B1b：引入本机 CLI 二进制只读白名单探测 RPC 契约
   cliPreviewTakeoverRpc,
   cliRestoreRpc,
   cliScanRpc,
@@ -12,7 +13,7 @@ import {
   runtimeRotateTokenRpc,
   runtimeStatusRpc,
   txGetRpc,
-} from "./shared/rpc"; // 引入 T0 9 条管理面 RPC 与事件流订阅契约
+} from "./shared/rpc"; // 引入 T0 管理面 RPC 与事件流订阅契约
 import {
   type ControlCenterSettings,
   ControlCenterSettingsSchema,
@@ -22,6 +23,7 @@ import {
 import type { ManagedTargetId, RuntimeStatusView, TargetInspection } from "./shared/types"; // 引入共享运行态与目标探测类型
 import { createClientAdapters, type ProvidersCatalogSnapshot } from "./server/core/adapters"; // 改动原因：引入只读启用目录快照类型供 TakeoverTx 注入；影响范围：index.server.ts
 import type { AtomicFsOptions } from "./server/core/atomic-fs"; // 引入沙箱守卫与写事件观测选项类型
+import { type BinaryProbeRunner, detectCliBinaries } from "./server/core/cli-binaries"; // B1b：引入只读白名单 CLI 二进制探测服务
 import { type Clock, SystemClock } from "./server/core/clock"; // 引入可注入时钟
 import { FileConfigStore } from "./server/core/config-store"; // 引入热缓存配置存储
 import { type FaultInjector, NoopFaultInjector } from "./server/core/faults"; // 引入故障注入接缝
@@ -53,6 +55,8 @@ export interface ControlCenterServerOverrides extends AtomicFsOptions { // 测�
   autoStartHttp?: boolean; // 是否在启动阶段自动监听本地 HTTP 数据面（默认 true）
   hasGatewayTokenEnv?: (expectedGatewayToken?: string) => boolean; // 自定义检测网关 Token 环境变量是否与当前 Vault 一致（修复 S04）
   fileWriteLocks?: FileWriteLockRegistry; // 改动原因：支持测试或宿主显式注入共享物理文件写锁注册表（T02b-2）；影响范围：index.server.ts
+  binaryProbeRunner?: BinaryProbeRunner; // B1b：可选单测离线二进制探测 runner 接缝
+  binaryProbeTimeoutMs?: number; // B1b：可选单目标二进制探测超时覆盖（仍硬封顶 <=2000ms）
   modules?: readonly ServerModuleRegistrar[]; // 可选覆盖挂载模块列表
 }
 
@@ -341,6 +345,17 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
 
   server.handle(cliScanRpc, async (input) => { // 1. 只读扫描 6 目标状态（零写入）
     return scanTargets(input.targetId); // 返回六态探测结果
+  });
+
+  server.handle(cliDetectBinariesRpc, async (input) => { // 1b. B1b：纯只读白名单本机 CLI 二进制探测（零写盘）
+    await readyPromise;
+    return detectCliBinaries({
+      targets: input.targets,
+      env: paths.getEnv(),
+      redactor,
+      runner: overrides.binaryProbeRunner,
+      timeoutMs: overrides.binaryProbeTimeoutMs,
+    });
   });
 
   server.handle(cliPreviewTakeoverRpc, async (input) => { // 2. 预览接管脱敏 Diff 与锁内锚点（零写入）

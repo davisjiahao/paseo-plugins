@@ -17,6 +17,26 @@ import {
 
 // ==================== 1. CLI 探测、接管、还原与事务对账（T0 Core） ====================
 
+export const CliBinaryStatusSchema = z.object({ // B1b：单目标本机 CLI 二进制只读探测结果
+  target: ManagedTargetIdSchema,
+  installed: z.boolean(),
+  binaryName: z.string().min(1),
+  resolvedPath: z.string().min(1).optional(),
+  version: z.string().optional(),
+  installHint: z.string().min(1),
+});
+export type CliBinaryStatus = z.infer<typeof CliBinaryStatusSchema>;
+
+export const cliDetectBinariesRpc = defineRpc({ // B1b：纯只读白名单本机 CLI 二进制探测（零写盘、禁 shell 拼接）
+  name: "pcc.cli.detect_binaries",
+  input: z.object({
+    targets: z.array(ManagedTargetIdSchema).optional(), // 缺省探测全部 6 个受管 CLI
+  }),
+  output: z.object({
+    binaries: z.record(z.string(), CliBinaryStatusSchema),
+  }),
+});
+
 export const cliScanRpc = defineRpc({ // 只读扫描 6 个（或单个）受管目标状态，零写入
   name: "pcc.cli.scan", // 合规 RPC 传输名
   input: z.object({
@@ -371,6 +391,27 @@ export const providersDiscoverModelsRpc = defineRpc({ // PQS-02：只读拉取�
   ]),
 });
 
+export const providersProbeDraftRpc = defineRpc({ // B1a：未落盘供应商草稿连通性探测（严格零落盘、沿用 discover_models 同源安全校验与防凭据偷渡）
+  name: "pcc.providers.probe_draft",
+  input: z.object({
+    protocol: ProviderProtocolSchema,
+    baseUrl: z.string().trim().min(1),
+    apiKey: z.string().optional(),
+    accountId: z.string().trim().min(1).optional(),
+    pathMode: ProviderPathModeSchema.optional(),
+    credentialMode: ProviderCredentialModeSchema.optional(),
+    models: z.array(z.string()).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    latencyMs: z.number().nonnegative(),
+    discoveredCount: z.number().int().nonnegative(),
+    sampleModels: z.array(z.string()),
+    errorCode: z.string().optional(),
+    message: z.string().optional(),
+  }),
+});
+
 export const providersUpsertAccountRpc = defineRpc({ // 新增或更新 API Key / 中转上游账号
   name: "pcc.providers.upsert_account",
   input: z.object({
@@ -497,6 +538,49 @@ export const providersDeleteGroupRpc = defineRpc({ // 删除路由组
   ]),
 });
 
+export const providersToggleGroupRpc = defineRpc({ // B1a：轻量启停路由组（仅改 disabled 与 updatedAt，跳过成员全量校验以修复坏组/空组停用）
+  name: "pcc.providers.toggle_group",
+  input: z.object({
+    name: z.string().trim().min(1),
+    disabled: z.boolean(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    name: z.string().min(1),
+    disabled: z.boolean(),
+  }),
+});
+
+export const PreviewGroupMemberStatusSchema = z.enum(["ready", "cooldown", "disabled", "missing_cred", "not_found"]); // 路由组干跑成员五态枚举
+
+export const providersPreviewGroupRpc = defineRpc({ // B1a：纯只读未落盘路由组干跑预览（复用网关同源成员状态与冷却判定）
+  name: "pcc.providers.preview_group",
+  input: z.object({
+    groupId: z.string().min(1).optional(), // 可选：编辑已有路由组时排除自身别名冲突
+    name: z.string().optional(),
+    modelAlias: z.string().optional(),
+    members: z.array(z.object({ accountId: z.string().min(1), upstreamModel: z.string().min(1) })),
+  }),
+  output: z.object({
+    resolvedChain: z.array(
+      z.object({
+        index: z.number().int().nonnegative(),
+        accountId: z.string().min(1),
+        accountLabel: z.string().optional(),
+        upstreamModel: z.string().min(1),
+        status: PreviewGroupMemberStatusSchema,
+        cooldownSec: z.number().int().nonnegative().optional(),
+        willSkip: z.boolean(),
+        reason: z.string().optional(),
+      }),
+    ),
+    usableCount: z.number().int().nonnegative(),
+    hasAliasCollision: z.boolean(),
+    collisionModel: z.string().optional(),
+    duplicateIndices: z.array(z.number().int().nonnegative()),
+  }),
+});
+
 // ==================== 4. MCP Hub 与 Magpie 导入契约（M2 接管实现，T0 冻结签名） ====================
 
 export const McpServerInputSchema = z.object({ // MCP 上游服务定义入参
@@ -589,6 +673,56 @@ export const mcpSetServerEnabledRpc = defineRpc({ // 仅切换单个 MCP 上游�
     }),
     z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
   ]),
+});
+
+export const McpSecretEntryViewSchema = z.object({ // B1a：脱敏 env/header 条目视图（Vault 托管或敏感键严禁返回明文 value）
+  key: z.string().min(1),
+  value: z.string().optional(),
+  inVault: z.boolean(),
+  maskedHint: z.string().optional(),
+});
+
+export const mcpGetServerRpc = defineRpc({ // B1a：只读获取单个 MCP 上游完整脱敏配置供编辑回填
+  name: "pcc.mcp.get_server",
+  input: z.object({
+    serverId: z.string().trim().min(1),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      serverId: z.string().min(1),
+      name: z.string().min(1),
+      transport: z.enum(["stdio", "http", "sse"]),
+      enabled: z.boolean(),
+      url: z.string().optional(),
+      command: z.string().optional(),
+      args: z.array(z.string()).optional(),
+      cwd: z.string().optional(),
+      envEntries: z.array(McpSecretEntryViewSchema),
+      headerEntries: z.array(McpSecretEntryViewSchema),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.enum(["SERVER_NOT_FOUND"]),
+      message: z.string().min(1),
+    }),
+  ]),
+});
+
+export const mcpProbeDraftRpc = defineRpc({ // B1a：零落盘临时 MCP 握手探测与工具 UTF-8 字节预算预估
+  name: "pcc.mcp.probe_draft",
+  input: McpServerInputSchema.extend({
+    existingServerId: z.string().trim().min(1).optional(), // 编辑态留空敏感字段时按同目标安全复用既有 Vault 引用
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    latencyMs: z.number().nonnegative(),
+    toolCount: z.number().int().nonnegative(),
+    toolNames: z.array(z.string()),
+    estimatedUtf8Bytes: z.number().int().nonnegative(),
+    errorCode: z.string().optional(),
+    error: z.string().optional(),
+  }),
 });
 
 export const mcpDeleteServerRpc = defineRpc({ // 删除 MCP 上游并淘汰连接/缓存
@@ -747,6 +881,35 @@ export const skillsSaveDocRpc = defineRpc({ // 校验并保存 SKILL.md（保留
   ]),
 });
 
+export const SkillTargetIdSchema = z.enum(["agy", "codex", "claude", "pi", "opencode"]); // Skills 5-CLI 目标枚举
+export type SkillTargetId = z.infer<typeof SkillTargetIdSchema>;
+
+export const skillsCreateDocRpc = defineRpc({ // B1b：安全新建 Skill 文档模板与可选软链（严禁覆盖已有目录，只读 agy 拒绝建链）
+  name: "pcc.skills.create_doc",
+  input: z.object({
+    slug: z.string(),
+    name: z.string(),
+    description: z.string(),
+    body: z.string(),
+    linkTargets: z.array(SkillTargetIdSchema).optional(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      skillId: z.string().min(1),
+      path: z.string().min(1),
+      linkResults: z.array(
+        z.object({
+          target: SkillTargetIdSchema,
+          ok: z.boolean(),
+          error: z.string().optional(),
+        }),
+      ),
+    }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
 // ==================== 6. Hooks 与 Magpie 退场清单契约（M4 接管实现，T0 冻结签名） ====================
 
 export const hooksListRpc = defineRpc({ // 列出 5 CLI 本地 Hooks（含受保护锁标记）与 Paseo 生命周期规则
@@ -786,12 +949,12 @@ export const hooksListRpc = defineRpc({ // 列出 5 CLI 本地 Hooks（含受保
   }),
 });
 
-export const hooksPreviewCliGroupRpc = defineRpc({ // 改动原因：新增保存前结构化 Diff 预览 RPC，返回文件 SHA-256 与载荷摘要防漂移/防篡改（T02b-2 / CONTRACT-006）；影响范围：shared/rpc.ts、hooks/
+export const hooksPreviewCliGroupRpc = defineRpc({ // 改动原因：新增保存前结构化 Diff 预览 RPC，返回文件 SHA-256 与载荷摘要防漂移/防篡改（T02b-2 / CONTRACT-006），B1b 平滑扩展支持 create 动作；影响范围：shared/rpc.ts、hooks/
   name: "pcc.hooks.preview_cli_group",
   input: z.object({
     groupId: z.string().min(1),
     targetId: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
-    action: z.enum(["update", "delete"]).optional(),
+    action: z.enum(["update", "delete", "create"]).optional(),
     entries: z.array(z.record(z.string(), z.unknown())).default([]),
   }),
   output: z.discriminatedUnion("ok", [
@@ -799,11 +962,47 @@ export const hooksPreviewCliGroupRpc = defineRpc({ // 改动原因：新增保�
       ok: z.literal(true),
       allowed: z.literal(true),
       file: PreviewFileDiffSchema,
-      expectedFileSha256: z.string().min(1),
+      expectedFileSha256: z.string(), // 已存在文件返回 64 位 SHA-256；create 缺失文件时返回空串 ""（保持 string 类型兼容客户端）
       previewDigest: z.string().min(1),
     }),
     z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
   ]),
+});
+
+export const hooksCreateCliGroupRpc = defineRpc({ // B1b：安全新建空白/无用户组 CLI 的受管 user Hook 组（强制校验 previewDigest 与 expectedFileSha256，受保护组硬拒）
+  name: "pcc.hooks.create_cli_group",
+  input: z.object({
+    targetId: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
+    groupId: z.string().min(1),
+    entries: z.array(z.record(z.string(), z.unknown())).default([]),
+    expectedFileSha256: z.string().nullable().optional(), // 既有文件传 64 位 SHA-256，原文件不存在传 null 或 ""（锁内防竞态校验）
+    previewDigest: z.string().min(1),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), snapshotId: z.string() }),
+    z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
+  ]),
+});
+
+export const hooksValidateEntryRpc = defineRpc({ // B1b：纯只读 Hook 规则校验（事件白名单 + ReDoS 防护正则 + 只读 fs.stat/fs.access 可执行路径校验，严禁执行 command）
+  name: "pcc.hooks.validate_entry",
+  input: z.object({
+    target: z.enum(["agy", "codex", "claude", "pi", "opencode"]),
+    event: z.string(),
+    matcher: z.string().optional(),
+    command: z.string(),
+  }),
+  output: z.object({
+    valid: z.boolean(),
+    eventValid: z.boolean(),
+    supportedEvents: z.array(z.string()),
+    regexValid: z.boolean(),
+    regexError: z.string().optional(),
+    commandExecutable: z.string().optional(),
+    commandExists: z.boolean(),
+    executable: z.boolean(),
+    warnings: z.array(z.string()),
+  }),
 });
 
 export const hooksUpdateCliGroupRpc = defineRpc({ // 编辑用户组本地 CLI Hooks（对 herdr/external-unknown 硬拒绝）
@@ -1060,6 +1259,7 @@ export const eventsStreamSubscription = defineSubscription({ // 统一运行态�
 
 export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约供前后端统一引用
   cliScan: cliScanRpc,
+  cliDetectBinaries: cliDetectBinariesRpc, // B1b：导出本机 CLI 二进制只读探测 RPC
   cliPreviewTakeover: cliPreviewTakeoverRpc,
   cliTakeover: cliTakeoverRpc,
   cliRestore: cliRestoreRpc,
@@ -1074,6 +1274,7 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   oauthCancel: oauthCancelRpc,
   providersList: providersListRpc,
   providersDiscoverModels: providersDiscoverModelsRpc,
+  providersProbeDraft: providersProbeDraftRpc, // B1a：导出未落盘供应商草稿连通探测 RPC
   providersUpsertAccount: providersUpsertAccountRpc,
   providersDeleteAccount: providersDeleteAccountRpc,
   providersToggleAccount: providersToggleAccountRpc,
@@ -1081,8 +1282,13 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   providersUpsertGroup: providersUpsertGroupRpc,
   providersTestGroup: providersTestGroupRpc, // 改动原因：导出新增路由组试跑 RPC 契约；影响范围：shared/rpc.ts
   providersDeleteGroup: providersDeleteGroupRpc,
+  providersToggleGroup: providersToggleGroupRpc, // B1a：导出轻量启停路由组 RPC
+  providersPreviewGroup: providersPreviewGroupRpc, // B1a：导出只读路由组干跑预览 RPC
   mcpList: mcpListRpc,
+  mcpGetServer: mcpGetServerRpc, // B1a：导出脱敏 MCP 单服务配置读取 RPC
+  mcpProbeDraft: mcpProbeDraftRpc, // B1a：导出零落盘 MCP 草稿探测 RPC
   mcpUpsertServer: mcpUpsertServerRpc,
+  mcpSetServerEnabled: mcpSetServerEnabledRpc, // B1a：收敛既有启停 RPC 至 pccContracts（保留独立导出向后兼容）
   mcpDeleteServer: mcpDeleteServerRpc,
   mcpRestartServer: mcpRestartServerRpc,
   mcpSetEndpointMode: mcpSetEndpointModeRpc,
@@ -1093,9 +1299,12 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   skillsToggleLink: skillsToggleLinkRpc,
   skillsReadDoc: skillsReadDocRpc,
   skillsSaveDoc: skillsSaveDocRpc,
+  skillsCreateDoc: skillsCreateDocRpc, // B1b：导出安全新建 Skill 文档模板与可选软链 RPC
   hooksList: hooksListRpc,
   hooksPreviewCliGroup: hooksPreviewCliGroupRpc, // 改动原因：导出 Hooks 保存前预览 RPC 契约（T02b-2）；影响范围：shared/rpc.ts
+  hooksCreateCliGroup: hooksCreateCliGroupRpc, // B1b：导出新建受管 user Hook 组 RPC
   hooksUpdateCliGroup: hooksUpdateCliGroupRpc,
+  hooksValidateEntry: hooksValidateEntryRpc, // B1b：导出纯只读 Hook 规则校验 RPC
   hooksTogglePaseoRule: hooksTogglePaseoRuleRpc,
   retirementSelfCheck: retirementSelfCheckRpc,
   retirementStatus: retirementStatusRpc,

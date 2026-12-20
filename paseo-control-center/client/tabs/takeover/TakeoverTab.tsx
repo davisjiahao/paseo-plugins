@@ -22,6 +22,7 @@ import {
   isCompactViewport,
   resolveThemeToneColor,
 } from "../../shell/tokens"; // 引入全局设计 Token 与全中文状态映射
+import { GenericAgentModal } from "./GenericAgentModal"; // 引入 B2b 通用 Agent 脱敏接入配置生成器弹窗
 import {
   TAKEOVER_FILTER_OPTIONS,
   buildTakeoverDimensionChips,
@@ -47,6 +48,7 @@ export interface TakeoverTabProps extends ClientTabProps { // 支持由壳层注
 export function TakeoverTab({ // 工具接管专页主组件
   theme,
   layout,
+  runtimeStatus,
   onRefreshRuntime,
   registerRefresh,
   targets: providedTargets,
@@ -67,6 +69,7 @@ export function TakeoverTab({ // 工具接管专页主组件
   const [localSnapshots, setLocalSnapshots] = useState<SnapshotSummary[]>([]); // 独立挂载本地快照缓存
   const [localLoading, setLocalLoading] = useState(false); // 独立挂载首屏加载态
   const [filterKey, setFilterKey] = useState<TakeoverFilterKey>("all"); // 顶部状态筛选胶囊选中态
+  const [genericAgentOpen, setGenericAgentOpen] = useState(false); // B2b 接入其他 Agent 弹窗开关
 
   const isControlledByShell = providedTargets !== undefined; // 区分由 ControlCenterScreen 共享驱动还是独立挂载
   const targets = isControlledByShell ? providedTargets : localTargets;
@@ -156,14 +159,35 @@ export function TakeoverTab({ // 工具接管专页主组件
             )}
           </View>
 
-          <SegmentedControl
-            theme={theme}
-            items={filterItems}
-            value={filterKey}
-            onChange={setFilterKey}
-            compact={compact}
-            testID="pcc-takeover-filter-bar"
-          />
+          <View style={styles.healthActions}>
+            <SegmentedControl
+              theme={theme}
+              items={filterItems}
+              value={filterKey}
+              onChange={setFilterKey}
+              compact={compact}
+              testID="pcc-takeover-filter-bar"
+            />
+
+            <Pressable
+              testID="pcc-generic-agent-btn"
+              accessibilityRole="button"
+              onPress={() => setGenericAgentOpen(true)}
+              style={({ pressed }) => [
+                styles.genericAgentBtn,
+                {
+                  borderColor: theme.colors.accent,
+                  backgroundColor: theme.colors.surface2,
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              <Icon name="Plug" size={13} color={theme.colors.accent} />
+              <Text style={[styles.genericAgentBtnText, { color: theme.colors.accent }]}>
+                接入其他 Agent
+              </Text>
+            </Pressable>
+          </View>
         </View>
 
         <ProgressBar
@@ -382,6 +406,14 @@ export function TakeoverTab({ // 工具接管专页主组件
           })}
         </View>
       )}
+
+      <GenericAgentModal
+        open={genericAgentOpen}
+        theme={theme}
+        activePort={runtimeStatus?.activePort}
+        configuredPort={runtimeStatus?.configuredPort}
+        onClose={() => setGenericAgentOpen(false)}
+      />
     </View>
   );
 }
@@ -417,6 +449,29 @@ const styles = StyleSheet.create({
   healthTitle: {
     fontSize: PCC_FONT_SIZE.section,
     fontWeight: PCC_FONT_WEIGHT.bold,
+  },
+  healthActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+    flexShrink: 1,
+    maxWidth: "100%",
+    minWidth: 0,
+  },
+  genericAgentBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    height: 30,
+    paddingHorizontal: 11,
+    borderRadius: PCC_RADIUS.control,
+    borderWidth: 1,
+  },
+  genericAgentBtnText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
   },
   healthSubText: {
     fontSize: PCC_FONT_SIZE.caption,

@@ -1,17 +1,20 @@
 import { defineRpc } from "@getpaseo/plugin"; // 引入 defineRpc 注册兼容别名 RPC
 import { z } from "zod"; // 引入 Zod 校验别名 RPC 入参与出参
 import {
+  hooksCreateCliGroupRpc, // B1b：引入新建受管 user Hook 组 RPC 契约
   hooksListRpc,
   hooksPreviewCliGroupRpc, // 改动原因：引入 Hooks 保存前结构化 Diff 预览 RPC 契约（T02b-2）；影响范围：server/modules/hooks/rpc.ts
   hooksTogglePaseoRuleRpc,
   hooksUpdateCliGroupRpc,
+  hooksValidateEntryRpc, // B1b：引入纯只读 Hook 规则校验 RPC 契约
   retirementSelfCheckRpc,
   retirementStatusRpc,
-} from "../../../shared/rpc"; // 引入 T0 冻结的 5 条 M4 管理面 RPC 契约
+} from "../../../shared/rpc"; // 引入 M4 管理面 RPC 契约
 import type { ModuleContext } from "../../core/module-context"; // 引入 T0 模块上下文
 import type { CliHooksManager } from "./cli-hooks"; // 引入 CLI Hooks 管理器
 import type { PaseoHooksManager } from "./paseo-hooks"; // 引入 Paseo 生命周期规则管理器
 import type { MagpieRetirementScanner } from "./retirement"; // 引入 Magpie 退场扫描器
+import { validateHookEntry } from "./validator"; // B1b：引入纯只读 Hook 规则校验器
 
 // 改动原因：统一注册 M4 全部管理面 RPC（5 条 T0 冻结契约 + 兼容别名 pcc.hooks.save_cli / pcc.hooks.logs）；业务背景：确保前端 UI、单元测试与后续 M5 集成使用统一强校验入口且绝不暴露到数据面 HTTP（DEC-003/CONTRACT-009）；影响范围：server/modules/hooks/
 
@@ -77,6 +80,28 @@ export function registerHooksRpcHandlers(deps: HooksRpcDeps): void { // 向 Pase
       targetId: input.targetId,
       entries: input.entries,
       action: input.action,
+    });
+  });
+
+  // 1c. B1b：pcc.hooks.create_cli_group：安全新建空白/无用户组 CLI 的受管 user Hook 组
+  ctx.server.handle(hooksCreateCliGroupRpc, async (input) => {
+    return cliHooks.createCliGroup({
+      targetId: input.targetId,
+      groupId: input.groupId,
+      entries: input.entries,
+      expectedFileSha256: input.expectedFileSha256,
+      previewDigest: input.previewDigest,
+    });
+  });
+
+  // 1d. B1b：pcc.hooks.validate_entry：纯只读 Hook 规则校验（事件白名单 + 正则 + 只读可执行路径校验，严禁执行命令）
+  ctx.server.handle(hooksValidateEntryRpc, async (input) => {
+    return validateHookEntry({
+      target: input.target,
+      event: input.event,
+      matcher: input.matcher,
+      command: input.command,
+      paths: ctx.paths,
     });
   });
 

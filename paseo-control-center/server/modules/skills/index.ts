@@ -11,7 +11,9 @@ export { SkillDocEditor, parseSkillDocument } from "./doc-editor"; // 重导出�
 export { SkillsScanner, inspectSingleSkillLink } from "./scanner"; // 重导出只读扫描器与单链分类器
 export { ExclusiveSymlinkMgr } from "./symlink-mgr"; // 重导出排他软链治理器
 export {
+  CREATE_SKILL_SLUG_REGEX,
   SKILL_CLI_TARGETS,
+  isValidCreateSkillSlug,
   isValidSkillSlug,
   resolveAgyReadonlyPaths,
   resolveCliSkillsDir,

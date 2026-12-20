@@ -9,6 +9,7 @@ import type { ModuleContext } from "../../core/module-context"; // 引入 T0 模
 import { HookOwnershipClassifier } from "./classifier"; // 引入 5 类归属分类器
 import type {
   CliHookGroupView,
+  CliHookPreviewAction, // B1b：引入支持 create 的预览动作类型
   CliHookPreviewResult, // 改动原因：引入 Hooks 预览结果契约类型（T02b-2）；影响范围：cli-hooks.ts
   CliHookTargetId,
   CliHookUpdateResult,
@@ -70,12 +71,12 @@ function canonicalizeJsonValue(value: unknown): unknown { // 改动原因：规�
   return value; // 原始标量直接返回
 }
 
-export function computeHookPreviewDigest(params: { // 改动原因：计算覆盖 targetId/groupId/action/canonicalEntries/expectedFileSha256 的预览载荷摘要（T02b-2 / CONTRACT-006）；影响范围：cli-hooks.ts
+export function computeHookPreviewDigest(params: { // 改动原因：计算覆盖 targetId/groupId/action/canonicalEntries/expectedFileSha256 的预览载荷摘要（T02b-2 / CONTRACT-006，B1b 兼容 create 与缺失文件 null/"" 归一化）；影响范围：cli-hooks.ts
   targetId: CliHookTargetId;
   groupId: string;
-  action: "update" | "delete";
+  action: CliHookPreviewAction;
   entries: Array<Record<string, unknown>>;
-  expectedFileSha256: string;
+  expectedFileSha256: string | null;
 }): string {
   return sha256Buffer(
     JSON.stringify({
@@ -83,7 +84,7 @@ export function computeHookPreviewDigest(params: { // 改动原因：计算覆�
       groupId: params.groupId,
       action: params.action,
       entries: canonicalizeJsonValue(params.entries),
-      expectedFileSha256: params.expectedFileSha256,
+      expectedFileSha256: params.expectedFileSha256 ?? "",
     }),
   );
 }
@@ -463,11 +464,356 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、预览、硬锁与
     };
   }
 
-  async previewCliGroup(params: { // 改动原因：实现 pcc.hooks.preview_cli_group 保存前结构化 Diff 预览并生成文件哈希与载荷摘要（严格零写盘）（T02b-2）；影响范围：cli-hooks.ts
+  /**
+   * B1b：校验新建分组是否严格满足仅允许 owner === "user" 且不触碰任何受保护组（herdr / external-unknown / paseo / Pi）。
+   */
+  private evaluateCreateGroupPolicy(params: {
+    targetId: CliHookTargetId;
+    groupId: string;
+    nextEntries: Array<Record<string, unknown>>;
+  }): { ok: true; groupKey: string } | { ok: false; code: string; message: string } {
+    const { targetId, groupId, nextEntries } = params;
+    if (targetId === "pi") {
+      return {
+        ok: false,
+        code: "PROTECTED_HOOK_LOCKED",
+        message: "Pi 独立扩展文件（含 herdr-agent-state.ts）为物理只读受保护资源，禁止新建或编辑",
+      };
+    }
+
+    const prefix = `${targetId}:`;
+    const groupKey = groupId.startsWith(prefix) ? groupId.slice(prefix.length).trim() : "";
+    const lowerGroupId = groupId.toLowerCase();
+    if (lowerGroupId.includes("herdr") || lowerGroupId.includes("external") || lowerGroupId.includes("paseo")) {
+      return {
+        ok: false,
+        code: "PROTECTED_HOOK_LOCKED",
+        message: `受保护钩子组 ${groupId} 禁止通过新建入口创建或修改`,
+      };
+    }
+
+    // 仅允许明确归属 user 的分组（例如 codex:user / claude:user / agy:user / opencode:user）
+    if (!groupKey) {
+      return {
+        ok: false,
+        code: "INVALID_USER_GROUP",
+        message: `新建钩子组 ID 必须采用 "${targetId}:user" 格式`,
+      };
+    }
+    const keyCls = this.classifier.classify({ targetId, groupKey });
+    if (keyCls.locked || keyCls.detailedOwner !== "user" || keyCls.rpcOwner !== "user") {
+      return {
+        ok: false,
+        code: keyCls.locked ? "PROTECTED_HOOK_LOCKED" : "INVALID_USER_GROUP",
+        message: `仅允许新建 owner 为 user 的受管分组，已拒绝 ${groupId}`,
+      };
+    }
+
+    // 拒绝在新建载荷中夹带 herdr / paseo 受保护特征或指向非 user 归属的显式来源字段（_source / source / owner / group）
+    for (const incoming of nextEntries) {
+      const incomingCls = this.classifier.classify({ targetId, entry: incoming });
+      if (incomingCls.detailedOwner === "herdr" || incomingCls.detailedOwner === "paseo") {
+        return {
+          ok: false,
+          code: "PROTECTED_HOOK_LOCKED",
+          message: `禁止在新建用户组 ${groupId} 中写入受保护归属（${incomingCls.detailedOwner}）特征条目`,
+        };
+      }
+      const explicitErr = this.rejectNonUserExplicitOwnershipFields(targetId, groupId, incoming);
+      if (explicitErr) {
+        return explicitErr;
+      }
+    }
+
+    return { ok: true, groupKey };
+  }
+
+  /**
+   * 校验条目上显式传入的 _source / source / owner / group 字段不得指向非 user 归属（防写盘后变死锁 external-unknown 或污染受保护组）。
+   */
+  private rejectNonUserExplicitOwnershipFields(
+    targetId: CliHookTargetId,
+    groupId: string,
+    entry: Record<string, unknown>,
+  ): { ok: false; code: string; message: string } | null {
+    for (const key of ["_source", "source", "owner", "group"] as const) {
+      const raw = entry[key];
+      if (typeof raw === "string" && raw.trim().length > 0) {
+        const fieldCls = this.classifier.classify({ targetId, groupKey: raw.trim() });
+        if (fieldCls.locked || fieldCls.detailedOwner !== "user") {
+          return {
+            ok: false,
+            code: "PROTECTED_HOOK_LOCKED",
+            message: `禁止在新建用户组 ${groupId} 中夹带非 user 归属字段 ${key}="${raw.trim()}"`,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * B1b：规划新建 user 组的目标文档（支持配置文件原本缺失或已存在且含 herdr/external-unknown 受保护组场景，100% 保留既有受保护条目）。
+   */
+  private async planCreateCliGroupTargetDoc(params: {
+    targetId: CliHookTargetId;
+    filePath: string;
+    groupId: string;
+    groupKey: string;
+    nextEntries: Array<Record<string, unknown>>;
+    preloadedRead?: JsonFileRead;
+  }): Promise<
+    | {
+        ok: true;
+        filePath: string;
+        existed: boolean;
+        beforeText: string;
+        fileSha256: string | null;
+        mode: number | null;
+        nextDoc: Record<string, unknown>;
+        nextText: string;
+      }
+    | { ok: false; code: string; message: string }
+  > {
+    const { targetId, filePath, groupId, groupKey, nextEntries } = params;
+    const readRes = params.preloadedRead ?? (await readJsonFileReadOnly(filePath));
+    if (readRes.kind === "parse_error") {
+      return { ok: false, code: "PARSE_ERROR", message: readRes.error ?? `${targetId} 配置文件语法损坏` };
+    }
+
+    const existed = readRes.kind === "ok" && readRes.data !== null;
+    const baseData: Record<string, unknown> = existed ? structuredClone(readRes.data!) : {};
+    const beforeText = existed && readRes.rawText !== null ? readRes.rawText : "";
+    const fileSha256 = existed ? readRes.fileSha256 : null;
+
+    let nextDocRes: { ok: true; nextDoc: Record<string, unknown> } | { ok: false; code: string; message: string };
+    if (targetId === "agy") {
+      nextDocRes = this.buildAgyCreateDoc(baseData, groupKey, nextEntries);
+    } else if (targetId === "codex" || targetId === "claude") {
+      nextDocRes = this.buildEventMapCreateDoc(targetId, baseData, groupKey, nextEntries);
+    } else if (targetId === "opencode") {
+      nextDocRes = this.buildOpenCodeCreateDoc(baseData, groupKey, nextEntries);
+    } else {
+      return { ok: false, code: "HOOK_GROUP_NOT_FOUND", message: `不支持的目标: ${String(targetId)}` };
+    }
+
+    if (!nextDocRes.ok) {
+      return nextDocRes;
+    }
+
+    return {
+      ok: true,
+      filePath,
+      existed,
+      beforeText,
+      fileSha256,
+      mode: readRes.mode,
+      nextDoc: nextDocRes.nextDoc,
+      nextText: `${JSON.stringify(nextDocRes.nextDoc, null, 2)}\n`,
+    };
+  }
+
+  private buildAgyCreateDoc( // B1b：AGY hooks.json 新建 user 顶层键，绝不覆盖已有键且 100% 保留原有受保护键
+    origData: Record<string, unknown>,
+    groupKey: string,
+    nextEntries: Array<Record<string, unknown>>,
+  ): { ok: true; nextDoc: Record<string, unknown> } | { ok: false; code: string; message: string } {
+    if (groupKey in origData) {
+      return { ok: false, code: "HOOK_GROUP_ALREADY_EXISTS", message: `AGY hooks.json 已存在用户组 ${groupKey}` };
+    }
+    const nextDoc = structuredClone(origData);
+    const rebuilt: Record<string, unknown> = {};
+    for (const item of nextEntries) {
+      const eventName =
+        typeof item.__event === "string" && item.__event.length > 0
+          ? item.__event
+          : typeof item.event === "string" && item.event.length > 0
+            ? item.event
+            : "PreToolUse";
+      const cleaned = stripInternalKeys(item);
+      delete cleaned.event;
+      const explicitErr = this.rejectNonUserExplicitOwnershipFields("agy", `agy:${groupKey}`, cleaned);
+      if (explicitErr) {
+        return explicitErr;
+      }
+      const cls = this.classifier.classify({ targetId: "agy", groupKey, entry: cleaned });
+      if (cls.locked || cls.detailedOwner !== "user") {
+        return {
+          ok: false,
+          code: "PROTECTED_HOOK_LOCKED",
+          message: `拒绝写入非受管 user 归属 AGY 条目（检测归属：${cls.detailedOwner}）`,
+        };
+      }
+      if (!Array.isArray(rebuilt[eventName])) {
+        rebuilt[eventName] = [];
+      }
+      (rebuilt[eventName] as unknown[]).push(cleaned);
+    }
+    nextDoc[groupKey] = rebuilt;
+
+    for (const [k, origVal] of Object.entries(origData)) {
+      if (!deepEqualJson(nextDoc[k], origVal)) {
+        return { ok: false, code: "PROTECTED_HOOK_LOCKED", message: `结构保真校验失败：检测到原有键 ${k} 发生意外变动` };
+      }
+    }
+    return { ok: true, nextDoc };
+  }
+
+  private buildEventMapCreateDoc( // B1b：Codex/Claude 混存文件新建 user 组（只追加不破坏原有 herdr / external-unknown 条目）
+    targetId: "codex" | "claude",
+    origData: Record<string, unknown>,
+    groupKey: string,
+    nextEntries: Array<Record<string, unknown>>,
+  ): { ok: true; nextDoc: Record<string, unknown> } | { ok: false; code: string; message: string } {
+    if ("hooks" in origData && origData.hooks !== undefined && !isPlainObject(origData.hooks)) {
+      return { ok: false, code: "PARSE_ERROR", message: `${targetId} 配置文件 hooks 字段必须为对象` };
+    }
+
+    const origHooks: Record<string, unknown> = isPlainObject(origData.hooks) ? origData.hooks : {};
+    // 复核原文件是否已存在目标用户组条目，存在则严格拒绝
+    for (const rawList of Object.values(origHooks)) {
+      if (!Array.isArray(rawList)) continue;
+      for (const origItem of rawList) {
+        const cls = this.classifier.classify({ targetId, entry: origItem });
+        if (eventGroupKeyForItem(origItem, cls) === groupKey) {
+          return {
+            ok: false,
+            code: "HOOK_GROUP_ALREADY_EXISTS",
+            message: `${targetId} 配置文件已存在用户钩子组 ${targetId}:${groupKey}`,
+          };
+        }
+      }
+    }
+
+    const nextDoc = structuredClone(origData);
+    const nextHooks: Record<string, unknown> = isPlainObject(nextDoc.hooks)
+      ? (nextDoc.hooks as Record<string, unknown>)
+      : {};
+    nextDoc.hooks = nextHooks;
+
+    for (const item of nextEntries) {
+      const eventName =
+        typeof item.__event === "string" && item.__event.length > 0
+          ? item.__event
+          : typeof item.event === "string" && item.event.length > 0
+            ? item.event
+            : "PreToolUse";
+      const clean = stripInternalKeys(item);
+      const explicitErr = this.rejectNonUserExplicitOwnershipFields(targetId, `${targetId}:${groupKey}`, clean);
+      if (explicitErr) {
+        return explicitErr;
+      }
+      const hasExplicitOwnerKey = (["_source", "source", "owner", "group"] as const).some(
+        (key) => typeof clean[key] === "string" && (clean[key] as string).trim().length > 0,
+      );
+      if (!hasExplicitOwnerKey) {
+        clean._source = groupKey; // 显式标记归属 user，避免写回后被误判为 external-unknown
+      }
+      // 写前强校验：每条待落盘条目必须唯一归属未锁定的目标 user 组
+      const cleanCls = this.classifier.classify({ targetId, entry: clean });
+      if (cleanCls.locked || cleanCls.detailedOwner !== "user" || eventGroupKeyForItem(clean, cleanCls) !== groupKey) {
+        return {
+          ok: false,
+          code: "PROTECTED_HOOK_LOCKED",
+          message: `拒绝写入非受管 user 归属条目（检测归属：${cleanCls.detailedOwner}）`,
+        };
+      }
+      if (!Array.isArray(nextHooks[eventName])) {
+        nextHooks[eventName] = [];
+      }
+      (nextHooks[eventName] as unknown[]).push(clean);
+    }
+
+    // 写前结构保真自检：覆盖原有及新增全部事件键，核对受保护条目 100% 未发生变动或新增漂移
+    const allEventNames = new Set([...Object.keys(origHooks), ...Object.keys(nextHooks)]);
+    for (const eventName of allEventNames) {
+      const origRaw = Array.isArray(origHooks[eventName]) ? (origHooks[eventName] as unknown[]) : [];
+      const nextRaw = Array.isArray(nextHooks[eventName]) ? (nextHooks[eventName] as unknown[]) : [];
+      const origProtected = origRaw.filter(
+        (it) => eventGroupKeyForItem(it, this.classifier.classify({ targetId, entry: it })) !== groupKey,
+      );
+      const nextProtected = nextRaw.filter(
+        (it) => eventGroupKeyForItem(it, this.classifier.classify({ targetId, entry: it })) !== groupKey,
+      );
+      if (!deepEqualJson(origProtected, nextProtected)) {
+        return { ok: false, code: "PROTECTED_HOOK_LOCKED", message: `结构保真校验失败：事件 ${eventName} 下的受保护条目发生偏移` };
+      }
+    }
+
+    return { ok: true, nextDoc };
+  }
+
+  private buildOpenCodeCreateDoc( // B1b：OpenCode cli.json 新建 user 插件条目（仅追加，保留 "./herdr-opencode" 与外部插件原位不变）
+    origData: Record<string, unknown>,
+    groupKey: string,
+    nextEntries: Array<Record<string, unknown>>,
+  ): { ok: true; nextDoc: Record<string, unknown> } | { ok: false; code: string; message: string } {
+    if ("plugins" in origData && origData.plugins !== undefined && !Array.isArray(origData.plugins)) {
+      return { ok: false, code: "PARSE_ERROR", message: "OpenCode cli.json 的 plugins 字段必须为数组" };
+    }
+    const origPlugins = Array.isArray(origData.plugins) ? origData.plugins : [];
+    for (const origItem of origPlugins) {
+      const cls = this.classifier.classify({ targetId: "opencode", entry: origItem });
+      if (cls.detailedOwner === groupKey) {
+        return {
+          ok: false,
+          code: "HOOK_GROUP_ALREADY_EXISTS",
+          message: `OpenCode cli.json 已存在用户插件组 opencode:${groupKey}`,
+        };
+      }
+    }
+
+    const nextDoc = structuredClone(origData);
+    const rebuiltPlugins = structuredClone(origPlugins);
+    for (const item of nextEntries) {
+      const wasString = item.__wasString === true;
+      const cleaned = stripInternalKeys(item);
+      let candidate: unknown;
+      if (wasString && typeof cleaned.plugin === "string") {
+        candidate = cleaned.plugin;
+      } else {
+        const explicitErr = this.rejectNonUserExplicitOwnershipFields("opencode", `opencode:${groupKey}`, cleaned);
+        if (explicitErr) {
+          return explicitErr;
+        }
+        const hasExplicitOwnerKey = (["_source", "source", "owner", "group"] as const).some(
+          (key) => typeof cleaned[key] === "string" && (cleaned[key] as string).trim().length > 0,
+        );
+        if (!hasExplicitOwnerKey) {
+          cleaned._source = groupKey;
+        }
+        candidate = cleaned;
+      }
+      const cls = this.classifier.classify({ targetId: "opencode", entry: candidate });
+      if (cls.locked || cls.detailedOwner !== "user" || cls.detailedOwner !== groupKey) {
+        return {
+          ok: false,
+          code: "PROTECTED_HOOK_LOCKED",
+          message: `拒绝写入非受管 user 归属 OpenCode 条目（检测归属：${cls.detailedOwner}）`,
+        };
+      }
+      rebuiltPlugins.push(candidate);
+    }
+    nextDoc.plugins = rebuiltPlugins;
+
+    const origProtected = origPlugins.filter(
+      (it) => this.classifier.classify({ targetId: "opencode", entry: it }).detailedOwner !== groupKey,
+    );
+    const nextProtected = rebuiltPlugins.filter(
+      (it) => this.classifier.classify({ targetId: "opencode", entry: it }).detailedOwner !== groupKey,
+    );
+    if (!deepEqualJson(origProtected, nextProtected)) {
+      return { ok: false, code: "PROTECTED_HOOK_LOCKED", message: "结构保真校验失败：OpenCode 受保护插件发生意外变动" };
+    }
+
+    return { ok: true, nextDoc };
+  }
+
+  async previewCliGroup(params: { // 改动原因：实现 pcc.hooks.preview_cli_group 保存前结构化 Diff 预览并生成文件哈希与载荷摘要（严格零写盘，B1b 平滑支持 create 动作）；影响范围：cli-hooks.ts
     groupId: string;
     targetId: CliHookTargetId;
     entries: Array<Record<string, unknown>>;
-    action?: "update" | "delete";
+    action?: CliHookPreviewAction;
   }): Promise<CliHookPreviewResult> {
     const { groupId, targetId } = params;
     const effectiveAction = params.action ?? "update";
@@ -479,6 +825,60 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、预览、硬锁与
         ok: false,
         code: "PROTECTED_HOOK_LOCKED",
         message: "Pi 独立扩展文件（含 herdr-agent-state.ts）为物理只读受保护资源，拒绝编辑或删除",
+      };
+    }
+
+    // B1b：create 分支兼容缺失配置文件或无 user 组的混存文件预览（对既有 update/delete 100% 保持原路径不变）
+    if (effectiveAction === "create") {
+      const createPolicy = this.evaluateCreateGroupPolicy({ targetId, groupId, nextEntries });
+      if (!createPolicy.ok) {
+        return createPolicy;
+      }
+
+      const allGroups = await this.listGroups();
+      const existingGroup = allGroups.find((g) => g.groupId === groupId && g.targetId === targetId);
+      if (existingGroup) {
+        return {
+          ok: false,
+          code: "HOOK_GROUP_ALREADY_EXISTS",
+          message: `目标 ${targetId} 已存在钩子组 ${groupId}，请改用更新入口`,
+        };
+      }
+
+      const plan = await this.planCreateCliGroupTargetDoc({
+        targetId,
+        filePath,
+        groupId,
+        groupKey: createPolicy.groupKey,
+        nextEntries,
+      });
+      if (!plan.ok) {
+        return plan;
+      }
+
+      const expectedFileSha256 = plan.fileSha256 ?? "";
+      const previewDigest = computeHookPreviewDigest({
+        targetId,
+        groupId,
+        action: "create",
+        entries: params.entries,
+        expectedFileSha256,
+      });
+      const file = buildPreviewFileDiff({
+        path: plan.filePath,
+        existed: plan.existed,
+        willCreate: !plan.existed,
+        beforeText: plan.beforeText,
+        afterText: plan.nextText,
+        redactor: this.ctx.redactor,
+      });
+
+      return {
+        ok: true,
+        allowed: true,
+        file,
+        expectedFileSha256,
+        previewDigest,
       };
     }
 
@@ -525,6 +925,109 @@ export class CliHooksManager { // 5 CLI 本地 Hooks 扫描、预览、硬锁与
       expectedFileSha256,
       previewDigest,
     };
+  }
+
+  /**
+   * B1b：在跨模块共享物理文件写锁内安全新建空白/无用户组 CLI 的受管 user Hook 组。
+   * 强制校验 previewDigest、expectedFileSha256（含缺失文件 null 防竞态）、受保护组硬锁与写前快照。
+   */
+  async createCliGroup(params: {
+    targetId: CliHookTargetId;
+    groupId: string;
+    entries: Array<Record<string, unknown>>;
+    expectedFileSha256?: string | null;
+    previewDigest: string;
+  }): Promise<CliHookUpdateResult> {
+    const { targetId, groupId } = params;
+    const filePath = this.resolveTargetFilePath(targetId);
+    if (!filePath) {
+      return {
+        ok: false,
+        code: "PROTECTED_HOOK_LOCKED",
+        message: "Pi 独立扩展文件（含 herdr-agent-state.ts）为物理只读受保护资源，禁止新建或编辑",
+      };
+    }
+
+    return this.fileWriteLocks.withLock(filePath, async () => {
+      // 1) 仅允许创建 owner === "user" 的受管分组，拒绝受保护组及夹带受保护特征
+      const createPolicy = this.evaluateCreateGroupPolicy({
+        targetId,
+        groupId,
+        nextEntries: params.entries,
+      });
+      if (!createPolicy.ok) {
+        return createPolicy;
+      }
+
+      // 2) 在写锁内采集真实磁盘锚点并强校验 expectedFileSha256（缺失文件必须精确匹配 null/"" 防并发新建竞态）
+      const readRes = await readJsonFileReadOnly(filePath);
+      const liveAnchor = readRes.kind === "missing" ? { existed: false, sha256: null } : await readFileAnchor(filePath);
+      const liveFileSha256 = readRes.fileSha256 ?? liveAnchor.sha256;
+      const expectedAnchor =
+        typeof params.expectedFileSha256 === "string" && params.expectedFileSha256.length > 0
+          ? params.expectedFileSha256
+          : null;
+
+      if (expectedAnchor === null) {
+        // 期望原文件不存在：若锁内检测到文件已存在则立即按 PREVIEW_STALE 拒绝
+        if (liveAnchor.existed || liveFileSha256 !== null) {
+          return {
+            ok: false,
+            code: "PREVIEW_STALE",
+            message: "目标配置文件已存在或被并发创建，请重新预览确认",
+          };
+        }
+      } else if (!liveFileSha256 || liveFileSha256 !== expectedAnchor) {
+        return {
+          ok: false,
+          code: "PREVIEW_STALE",
+          message: "目标配置文件在预览后已发生变化，请重新预览确认",
+        };
+      }
+
+      // 3) 强校验 previewDigest 防止提交载荷与预览内容不一致
+      const liveDigest = computeHookPreviewDigest({
+        targetId,
+        groupId,
+        action: "create",
+        entries: params.entries,
+        expectedFileSha256: expectedAnchor ?? "",
+      });
+      if (liveDigest !== params.previewDigest) {
+        return {
+          ok: false,
+          code: "PREVIEW_PAYLOAD_MISMATCH",
+          message: "提交的新建钩子载荷与预览摘要不一致，请重新预览确认",
+        };
+      }
+
+      // 4) 核验目标尚无该 user 组（已存在则拒绝，绝不静默覆盖）
+      const allGroups = await this.listGroups();
+      const existingGroup = allGroups.find((g) => g.groupId === groupId && g.targetId === targetId);
+      if (existingGroup) {
+        return {
+          ok: false,
+          code: "HOOK_GROUP_ALREADY_EXISTS",
+          message: `目标 ${targetId} 已存在钩子组 ${groupId}，请改用更新入口`,
+        };
+      }
+
+      // 5) 规划新建文档（含受保护组 100% 结构保真自检）
+      const plan = await this.planCreateCliGroupTargetDoc({
+        targetId,
+        filePath,
+        groupId,
+        groupKey: createPolicy.groupKey,
+        nextEntries: params.entries,
+        preloadedRead: readRes,
+      });
+      if (!plan.ok) {
+        return plan;
+      }
+
+      // 6) 落写前快照（原文件存在备份原字节，原文件不存在记录 existed=false 支持回滚）并原子写盘
+      return this.snapshotAndWrite(targetId, plan.filePath, plan.nextDoc, plan.mode);
+    });
   }
 
   async updateCliGroup(params: { // 受控编辑用户组本地 Hooks（跨模块共享写锁、防漂移/防篡改校验、硬拒绝、混存写前快照与结构保真）

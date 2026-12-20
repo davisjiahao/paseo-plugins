@@ -1,10 +1,11 @@
 import fs from "node:fs/promises"; // 引入异步文件系统 API 读取 SKILL.md
 import path from "node:path"; // 引入路径工具定位权威源 SKILL.md
 import { isMap, isPair, isScalar, LineCounter, parseDocument } from "yaml"; // 引入完整 YAML 解析器执行严格语法、唯一键与类型校验（修复 S14）
-import { type AtomicFsOptions, statPermissionMode, writeFileAtomic } from "../../core/atomic-fs"; // 引入原子写与权限读取工具
+import { type AtomicFsOptions, ensureDirSafe, statPermissionMode, writeFileAtomic } from "../../core/atomic-fs"; // 引入原子写、目录创建与权限读取工具
+import { type FileWriteLockRegistry, sharedFileWriteLockRegistry } from "../../core/file-write-lock"; // B1b：引入物理文件写锁保护并发新建 Skill
 import type { PathResolver } from "../../core/paths"; // 引入可注入路径解析器
 import type { Redactor } from "../../core/redactor"; // 引入统一脱敏器避免错误回显泄露凭据
-import { isSandboxEscapeError, isValidSkillSlug, type SkillErrorResult } from "./types"; // 引入 Slug 校验与共享错误类型
+import { isSandboxEscapeError, isValidCreateSkillSlug, isValidSkillSlug, type SkillErrorResult } from "./types"; // 引入 Slug 校验与共享错误类型
 
 // 改动原因：使用完整 yaml 包 parseDocument 校验 SKILL.md front matter 整段语法、唯一键与必填 name/description 字符串类型，同时保留原源码字节区间实现仅改正文 100% 保真原子保存（修复 S14）；业务背景：满足 AC-PCC-pcc-013 与 TC-PCC-pcc-021；影响范围：server/modules/skills/doc-editor.ts
 
@@ -208,11 +209,17 @@ export function parseSkillDocument(rawContent: string): FrontMatterParseResult {
 /**
  * 将字符串编码为安全的单行 YAML 标量（仅在包含特殊字符时加双引号，保持可读性并防注入）。
  */
-function formatYamlScalarValue(value: string): string { // 格式化 YAML 单行标量
+function formatYamlScalarValue(value: string): string { // 格式化 YAML 单行标量（含 YAML 1.2 数值/布尔/空值/特殊字面量或语法字符时强制双引号编码）
   const needsQuote =
+    value.length === 0 ||
     value !== value.trim() ||
-    /[:#[\]{}&*!|>'"%@`\n\r]/.test(value) ||
-    /^(true|false|null|~|\d+(\.\d+)?)$/i.test(value); // 包含特殊语法字符或布尔/数字字面量时加双引号
+    /[:#[\]{}&*!|>'"%@`\\,\n\r]/.test(value) ||
+    /^[-?](\s|$)/.test(value) ||
+    /^(?:---|\.\.\.)$/.test(value) ||
+    /^(?:true|false|yes|no|on|off|y|n|null|~)$/i.test(value) ||
+    /^[+-]?(?:\d[\d_]*(?:\.\d[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d+)?$/.test(value) ||
+    /^[+-]?0[xXoObB][0-9a-fA-F_]+$/.test(value) ||
+    /^[+-]?\.(?:inf|nan)$/i.test(value);
   return needsQuote ? JSON.stringify(value) : value; // 安全输出纯标量或 JSON 双引号串
 }
 
@@ -277,16 +284,19 @@ export interface SkillDocEditorDeps { // SkillDocEditor 依赖注入集合
   readonly paths: PathResolver; // 可注入路径解析器
   readonly redactor: Redactor; // 统一脱敏器
   readonly fsOptions: AtomicFsOptions; // 含沙箱守卫与写观测的原子文件选项
+  readonly fileWriteLocks?: FileWriteLockRegistry; // B1b：可选物理文件写锁注册表（默认进程级单例）
 }
 
 /**
- * 负责权威源 `~/.agents/skills/<slug>/SKILL.md` 的在线读取、front matter 严格校验与保真原子写盘。
+ * 负责权威源 `~/.agents/skills/<slug>/SKILL.md` 的在线读取、新建、front matter 严格校验与保真原子写盘。
  */
 export class SkillDocEditor {
   private readonly deps: SkillDocEditorDeps; // 持有注入依赖
+  private readonly fileWriteLocks: FileWriteLockRegistry; // B1b：持有共享写锁防止并发重名新建竞态
 
   constructor(deps: SkillDocEditorDeps) { // 构造文档编辑器实例
     this.deps = deps; // 保存依赖
+    this.fileWriteLocks = deps.fileWriteLocks ?? sharedFileWriteLockRegistry;
   }
 
   /**
@@ -437,5 +447,160 @@ export class SkillDocEditor {
       const msg = err instanceof Error ? err.message : String(err); // 捕获写盘异常
       return { ok: false, code: "SKILL_SAVE_FAILED", message: this.deps.redactor.redactString(`保存 SKILL.md 失败：${msg}`) };
     }
+  }
+
+  /**
+   * B1b：安全新建权威源 `~/.agents/skills/<slug>/SKILL.md`：
+   * - 严格校验 `slug` 符合 `/^[a-z0-9][a-z0-9_-]{0,63}$/` 阻断路径穿越与隐藏点名；
+   * - 校验权威源根目录 `realpath` 防软链逃逸；
+   * - 目标目录或 `SKILL.md` 已存在时明确拒绝（严禁静默覆盖）；
+   * - 使用安全单行 YAML 标量序列化 `name`/`description` 防换行注入与 `---` 围栏逃逸，走写锁原子落盘。
+   */
+  async createDoc(input: {
+    slug: string;
+    name: string;
+    description: string;
+    body: string;
+  }): Promise<{ ok: true; skillId: string; path: string } | SkillErrorResult> {
+    const { slug, name, description, body } = input;
+    if (!isValidCreateSkillSlug(slug)) {
+      return {
+        ok: false,
+        code: "INVALID_SKILL_SLUG",
+        message: `非法技能标识 "${slug}"：仅允许小写字母或数字开头，包含 a-z、0-9、_、- 且长度 1-64`,
+      };
+    }
+
+    const trimmedName = name.trim();
+    const trimmedDescription = description.trim();
+    if (trimmedName.length === 0) {
+      return {
+        ok: false,
+        code: "INVALID_FRONT_MATTER",
+        message: "字段 name 不能为空",
+      };
+    }
+    if (trimmedDescription.length === 0) {
+      return {
+        ok: false,
+        code: "INVALID_FRONT_MATTER",
+        message: "字段 description 不能为空",
+      };
+    }
+
+    // 使用安全单行 YAML 标量编码（含换行/特殊字符时以 JSON 双引号转义为单行，彻底阻断 YAML 键注入与 --- 围栏逃逸）
+    const safeNameScalar = formatYamlScalarValue(trimmedName);
+    const safeDescScalar = formatYamlScalarValue(trimmedDescription);
+    const normalizedBody = body.length === 0 || body.endsWith("\n") ? body : `${body}\n`;
+    const nextContent = `---\nname: ${safeNameScalar}\ndescription: ${safeDescScalar}\n---\n${normalizedBody}`;
+
+    // 落盘前通过完整 yaml.parseDocument 二次严格核验，确保顶层键严格仅有 ["name", "description"]
+    const verified = parseSkillDocument(nextContent);
+    if (
+      !verified.ok ||
+      verified.doc.frontMatter.keys.length !== 2 ||
+      verified.doc.frontMatter.keys[0] !== "name" ||
+      verified.doc.frontMatter.keys[1] !== "description"
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_FRONT_MATTER",
+        message: verified.ok
+          ? "生成的 YAML front matter 键结构校验失败，已拒绝写入"
+          : verified.message,
+      };
+    }
+
+    const authorityDir = this.deps.paths.skillsAuthorityDir();
+    const skillDir = path.join(authorityDir, slug);
+    const skillFilePath = path.join(skillDir, "SKILL.md");
+
+    return this.fileWriteLocks.withLock(skillFilePath, async () => {
+      let createdSkillDir = false; // 仅标记本次调用新建的 skillDir，用于异常时最佳努力清理空目录
+      try {
+        // 1. 写前沙箱根守卫校验（拦截指向沙箱外的权威源软链或越界路径）
+        await this.deps.fsOptions.writableRootGuard?.(authorityDir, "mkdir");
+        await this.deps.fsOptions.writableRootGuard?.(skillDir, "mkdir");
+        await this.deps.fsOptions.writableRootGuard?.(skillFilePath, "write");
+
+        // 2. 若权威源已存在，执行 realpath 归属校验，彻底阻断路径穿越与软链逃逸
+        let authorityReal: string | null = null;
+        try {
+          authorityReal = await fs.realpath(authorityDir);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw err;
+          }
+        }
+        if (authorityReal) {
+          const expectedInside = path.resolve(authorityReal, slug);
+          const rel = path.relative(authorityReal, expectedInside);
+          if (rel !== slug || rel.startsWith("..") || path.isAbsolute(rel)) {
+            return {
+              ok: false,
+              code: "SANDBOX_ESCAPE_BLOCKED",
+              message: `技能目标路径逃逸权威根目录: ${slug}`,
+            };
+          }
+        }
+
+        // 3. 使用 lstat 严格检查目录与 SKILL.md 是否已存在（含悬空软链），严禁静默覆盖
+        for (const checkPath of [skillDir, skillFilePath]) {
+          try {
+            await fs.lstat(checkPath);
+            return {
+              ok: false,
+              code: "SKILL_ALREADY_EXISTS",
+              message: `技能 "${slug}" 已存在，禁止覆盖现有目录或 SKILL.md`,
+            };
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code !== "ENOENT" && code !== "ENOTDIR") {
+              throw err;
+            }
+          }
+        }
+
+        // 4. 安全创建权威源与技能目录，并在落盘前复核 skillDir 的 realpath 严格落在 authorityReal 下
+        await ensureDirSafe(authorityDir, this.deps.fsOptions);
+        const resolvedAuthReal = await fs.realpath(authorityDir);
+        await ensureDirSafe(skillDir, this.deps.fsOptions);
+        createdSkillDir = true;
+        const resolvedSkillDirReal = await fs.realpath(skillDir);
+        if (resolvedSkillDirReal !== path.join(resolvedAuthReal, slug)) {
+          await fs.rmdir(skillDir).catch(() => undefined);
+          return {
+            ok: false,
+            code: "SANDBOX_ESCAPE_BLOCKED",
+            message: `技能目录真实路径校验失败（疑似软链逃逸权威根目录）: ${slug}`,
+          };
+        }
+
+        // 5. 原子写入 SKILL.md（0644 权限）
+        await writeFileAtomic(skillFilePath, nextContent, {
+          ...this.deps.fsOptions,
+          fileMode: 0o644,
+        });
+
+        return { ok: true, skillId: slug, path: skillFilePath };
+      } catch (err) {
+        if (createdSkillDir) {
+          await fs.rmdir(skillDir).catch(() => undefined); // 写盘失败时最佳努力回收本次新建的空目录，避免重试误撞 SKILL_ALREADY_EXISTS
+        }
+        if (isSandboxEscapeError(err)) {
+          return {
+            ok: false,
+            code: "SANDBOX_ESCAPE_BLOCKED",
+            message: this.deps.redactor.redactString((err as Error).message),
+          };
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          code: "SKILL_CREATE_FAILED",
+          message: this.deps.redactor.redactString(`新建 SKILL.md 失败：${msg}`),
+        };
+      }
+    });
   }
 }

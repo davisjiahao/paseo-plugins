@@ -56,6 +56,7 @@ import {
   type PaseoRuleItem,
   type StructuredHookEntryDraft,
 } from "./hooks-tab-helpers"; // 引入 HooksTab 纯 TS 状态机、按 CLI 归组、日志分级筛选与表单转换助手
+import { HookGroupBuilderModal } from "./HookGroupBuilderModal"; // 引入 B2b 可视化新建 Hook 规则组弹窗
 import { RetirementPanel } from "./RetirementPanel"; // 引入 Magpie 安全退场清单面板
 
 // 改动原因：T03b 全面升级 HooksTab：接入真实 layout 与 derivePccTheme、补齐首屏 LoadingSkeleton 与错误重试横幅、CLI Hooks 按目标 CLI 归组可折叠并抽离 CliHookGroupCard 降权硬锁组、Paseo 规则接入 ToggleSwitch、执行日志默认折叠并支持级别筛选与一键复制、预览弹窗改为 Modal.Content scrollable={false} 单滚布局；影响范围：client/tabs/hooks/HooksTab.tsx
@@ -108,7 +109,8 @@ export function HooksTab({
   const previewOpenRef = useRef(false);
   const previewGroupRef = useRef<CliHookGroupItem | null>(null);
 
-  const [retirementRefreshToken, setRetirementRefreshToken] = useState(0);
+  const [retirementRefreshToken, setRetirementRefreshToken] = useState(0); // 联动 Magpie 退场面板刷新序号
+  const [builderOpen, setBuilderOpen] = useState(false); // B2b 新建 Hook 规则组构建器弹窗开关
 
   const loadHooks = useCallback(async () => { // 只读刷新双层 Hooks 与退场清单（挂接顶栏统一刷新入口）
     setLoading(true);
@@ -521,6 +523,24 @@ export function HooksTab({
               </Text>
             </View>
           </View>
+
+          <Pressable
+            testID="pcc-hook-create-group-btn"
+            accessibilityRole="button"
+            onPress={() => setBuilderOpen(true)}
+            style={({ pressed }) => [
+              styles.primaryBtn,
+              {
+                backgroundColor: theme.colors.accent,
+                opacity: pressed ? 0.84 : 1,
+              },
+            ]}
+          >
+            <Icon name="Plus" size={13} color={theme.colors.accentForeground} />
+            <Text style={[styles.buttonText, { color: theme.colors.accentForeground }]}>
+              + 新建 Hook 规则组
+            </Text>
+          </Pressable>
         </View>
 
         {loading && !initialLoaded ? (
@@ -1055,6 +1075,18 @@ export function HooksTab({
           </View>
         </Modal.Content>
       </Modal>
+
+      {/* ==================== 6. B2b 可视化新建 Hook 规则组弹窗 ==================== */}
+      <HookGroupBuilderModal
+        open={builderOpen}
+        theme={theme}
+        existingGroups={cliGroups}
+        onCreated={async () => {
+          await loadHooks();
+          onRefreshRuntime();
+        }}
+        onClose={() => setBuilderOpen(false)}
+      />
     </View>
   );
 }

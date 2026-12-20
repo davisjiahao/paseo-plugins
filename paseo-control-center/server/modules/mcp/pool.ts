@@ -1,4 +1,7 @@
+import { computeToolsUtf8Bytes } from "../../../shared/budget"; // B1a：复用 McpHub 同源 UTF-8 字节预算公式
+import { isSensitiveConfigKey } from "../../core/redactor"; // B1a：探测脱敏识别敏感 env/header 键名
 import { resolveMcpServerCredentials } from "./credentials"; // 连接池使用与 RPC 相同的凭据门禁
+import { isSensitiveKeyValue } from "./magpie-importer"; // B1a：探测脱敏识别已知凭据前缀
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"; // 引入原生子进程 API 实现 POSIX 独立进程组与进程树/实例标记级回收（修复 S11）
 import crypto from "node:crypto"; // 引入随机 UUID 生成无害 stdio 实例标记用于独立会话孙进程回收（修复 S11）
 import { closeSync, openSync, unlinkSync } from "node:fs"; // 管理每次 stdio 启动独占的哨兵文件
@@ -19,6 +22,7 @@ import type { Redactor } from "../../core/redactor"; // 引入统一脱敏器
 import type { SecretsVault } from "../../core/secrets-vault"; // 引入凭据库按需解密敏感 env/headers
 import type { McpMetadataCache } from "./cache"; // 引入持久化工具元数据缓存
 import {
+  buildQualifiedToolName, // B1a：与 EndpointAuthorizer 同源构造聚合工具名估算 UTF-8 字节
   DEFAULT_MCP_CALL_TIMEOUT_MS,
   DEFAULT_MCP_IDLE_TIMEOUT_MS,
   DEFAULT_MCP_INIT_TIMEOUT_MS,
@@ -1232,6 +1236,199 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
 
   getActivePid(serverId: string): number | null { // 读取指定上游当前活跃 stdio PID（供生命周期与 TC-019 断言）
     return this.connections.get(serverId)?.pid ?? null;
+  }
+
+  /**
+   * B1a：零落盘、零池状态副作用的临时 MCP 握手与 tools/list 探测。
+   * 无论成功、握手失败或超时（上限 <=10s），finally 中强制关闭临时 Client/Transport 并回收 stdio 进程树。
+   */
+  async probeDraft(
+    draftServer: Pick<
+      McpStoredServer,
+      "serverId" | "name" | "transport" | "command" | "args" | "cwd" | "url" | "env" | "envSecretRefs" | "headers" | "headerSecretRefs"
+    >,
+    options: { timeoutMs?: number; extraSecretsToRedact?: readonly string[] } = {},
+  ): Promise<{ tools: Tool[]; estimatedUtf8Bytes: number; spawnedPid: number | null }> {
+    const effectiveTimeoutMs = Math.min(Math.max(50, options.timeoutMs ?? this.getInitTimeoutMs()), 10_000); // 探测总超时硬封顶 <=10s
+    const credentials = resolveMcpServerCredentials(draftServer, this.secrets, this.paths.getEnv());
+    if (credentials.missing.length > 0) {
+      throw new Error("MCP_CREDENTIALS_REQUIRED: MCP 上游草稿存在未补齐的敏感凭据");
+    }
+
+    // 使用克隆脱敏器隔离临时草稿凭据，既彻底清洗错误与 stderr，又不污染全局 Redactor
+    const localRedactor = this.redactor.clone();
+    const registerWithBearerBody = (secret: string): void => {
+      localRedactor.registerSecret(secret);
+      const authMatch = /^(?:Bearer|Basic)\s+(.+)$/i.exec(secret.trim());
+      if (authMatch?.[1]) {
+        localRedactor.registerSecret(authMatch[1]);
+      }
+    };
+    for (const secret of credentials.resolvedSecrets) {
+      registerWithBearerBody(secret);
+    }
+    for (const extra of options.extraSecretsToRedact ?? []) {
+      registerWithBearerBody(extra);
+    }
+    for (const [k, v] of Object.entries(credentials.env)) {
+      if (Object.hasOwn(draftServer.envSecretRefs ?? {}, k) || isSensitiveKeyValue(k, v) || isSensitiveConfigKey(k)) {
+        registerWithBearerBody(v);
+      }
+    }
+    for (const v of Object.values(credentials.headers)) {
+      registerWithBearerBody(v);
+    }
+
+    const abortController = new AbortController();
+    const stderrChunks: string[] = [];
+    let transport: Transport;
+    if (draftServer.transport === "stdio") {
+      if (!draftServer.command || !draftServer.command.trim()) {
+        throw new Error("INVALID_SERVER_CONFIG: stdio 上游必须提供 command");
+      }
+      const stdioTransport = new ProcessGroupStdioTransport({
+        command: draftServer.command,
+        args: draftServer.args ?? [],
+        cwd: draftServer.cwd,
+        env: { ...filterPlatformBaseEnv(this.paths.getEnv()), ...credentials.env },
+      });
+      stdioTransport.stderr.on("data", (chunk: Buffer | string) => {
+        const text = localRedactor.redactString(typeof chunk === "string" ? chunk : chunk.toString("utf8")).trim();
+        if (!text) return;
+        stderrChunks.push(text);
+        if (stderrChunks.length > 20) stderrChunks.shift();
+      });
+      transport = stdioTransport;
+    } else {
+      if (!draftServer.url || !draftServer.url.trim()) {
+        throw new Error(`INVALID_SERVER_CONFIG: ${draftServer.transport} 上游必须提供有效 url`);
+      }
+      const targetUrl = new URL(draftServer.url);
+      const headers = credentials.headers;
+      if (draftServer.transport === "http") {
+        transport = new StreamableHTTPClientTransport(targetUrl, {
+          requestInit: {
+            ...(Object.keys(headers).length > 0 ? { headers } : {}),
+            signal: abortController.signal,
+          },
+        });
+      } else {
+        transport = new SSEClientTransport(targetUrl, {
+          requestInit: {
+            ...(Object.keys(headers).length > 0 ? { headers } : {}),
+            signal: abortController.signal,
+          },
+          eventSourceInit: {
+            fetch: (input, init) => {
+              const merged = new Headers(init?.headers);
+              for (const [k, v] of Object.entries(headers)) {
+                merged.set(k, v);
+              }
+              const reqController = new AbortController();
+              const onAbort = () => reqController.abort();
+              if (abortController.signal.aborted || init?.signal?.aborted) {
+                reqController.abort();
+              } else {
+                abortController.signal.addEventListener("abort", onAbort, { once: true });
+                init?.signal?.addEventListener("abort", onAbort, { once: true });
+              }
+              return fetch(input, {
+                ...init,
+                headers: merged,
+                signal: reqController.signal,
+              }).finally(() => {
+                abortController.signal.removeEventListener("abort", onAbort);
+                init?.signal?.removeEventListener("abort", onAbort);
+              });
+            },
+          },
+        });
+      }
+    }
+
+    const client = new Client(
+      { name: "paseo-control-center-probe", version: "0.1.0" },
+      { capabilities: {} },
+    );
+
+    const deadline = Date.now() + effectiveTimeoutMs;
+    let spawnedPid: number | null = null;
+    try {
+      const connectRemainingMs = Math.max(1, deadline - Date.now());
+      await withTimeout(
+        client.connect(transport),
+        connectRemainingMs,
+        `PROBE_TIMEOUT: MCP 草稿探测握手超时 (${effectiveTimeoutMs}ms)`,
+      );
+      if (transport instanceof ProcessGroupStdioTransport) {
+        spawnedPid = transport.pid;
+      }
+
+      const allTools: Tool[] = [];
+      const seenToolNames = new Set<string>();
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      let exhaustedAllPages = false;
+      for (let page = 0; page < MAX_TOOLS_LIST_PAGES; page += 1) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw new Error(`PROBE_TIMEOUT: MCP 草稿探测 tools/list 超时 (${effectiveTimeoutMs}ms)`);
+        }
+        const listed = await withTimeout(
+          client.listTools(cursor !== undefined ? { cursor } : undefined, {
+            signal: abortController.signal,
+            timeout: remainingMs,
+          }),
+          remainingMs,
+          `PROBE_TIMEOUT: MCP 草稿探测 tools/list 超时 (${effectiveTimeoutMs}ms)`,
+        );
+        for (const tool of listed.tools ?? []) {
+          if (!seenToolNames.has(tool.name)) {
+            seenToolNames.add(tool.name);
+            allTools.push(tool);
+          }
+        }
+        const nextCursor =
+          typeof listed.nextCursor === "string" && listed.nextCursor.length > 0 ? listed.nextCursor : undefined;
+        if (!nextCursor) {
+          exhaustedAllPages = true;
+          break;
+        }
+        if (seenCursors.has(nextCursor)) {
+          throw new Error("MCP 草稿探测检测到重复 tools/list 分页游标");
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+      if (!exhaustedAllPages) {
+        throw new Error(`MCP 草稿探测 tools/list 超过最大分页上限 (${MAX_TOOLS_LIST_PAGES} 页)`);
+      }
+
+      // 复用与 EndpointAuthorizer.evaluateEndpointBudget 完全同源的聚合工具名与 UTF-8 字节估算公式
+      const qualifiedTools = allTools.map((tool) => ({
+        ...tool,
+        name: buildQualifiedToolName(draftServer.serverId, tool.name),
+      }));
+      const estimatedUtf8Bytes = computeToolsUtf8Bytes(qualifiedTools);
+      return { tools: allTools, estimatedUtf8Bytes, spawnedPid };
+    } catch (err) {
+      abortController.abort(); // 超时或失败时立即中止挂起网络请求
+      const stderrNote = stderrChunks.length > 0 ? ` | stderr: ${stderrChunks[stderrChunks.length - 1]}` : "";
+      const safeMsg = localRedactor.redactString(`${(err as Error)?.message ?? String(err)}${stderrNote}`);
+      throw new Error(safeMsg);
+    } finally {
+      abortController.abort(); // 无论成功或失败均中止残留请求
+      try {
+        await client.close();
+      } catch {
+        // 忽略已断连异常
+      }
+      try {
+        await transport.close(); // 对 ProcessGroupStdioTransport 幂等执行进程树 SIGTERM->SIGKILL 与哨兵清理
+      } catch {
+        // 忽略已关闭传输异常
+      }
+    }
   }
 
   async dispose(): Promise<void> { // 销毁整个连接池：取消所有定时器、关闭所有连接并树级回收全部 stdio 进程组（修复 S11）

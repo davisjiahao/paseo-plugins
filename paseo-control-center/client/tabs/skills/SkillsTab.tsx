@@ -33,6 +33,7 @@ import {
   skillsAgyReadonlyClientRpc,
   skillsRepairLinkClientRpc,
 } from "./rpc"; // 引入 M3 客户端扩展 RPC 声明
+import { SkillCreateModal } from "./SkillCreateModal"; // 引入 B2b Skill 模板新建脚手架弹窗
 import { SkillDocEditorModal } from "./SkillDocEditorModal"; // 引入 SKILL.md 在线编辑器弹窗
 import {
   SKILL_FILTER_OPTIONS,
@@ -93,6 +94,28 @@ const styles = StyleSheet.create({ // Skills Tab 专用纯 RN 样式表（零硬
     justifyContent: "space-between",
     flexWrap: "wrap",
     gap: PCC_SPACING.sm,
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: PCC_SPACING.sm,
+    flexShrink: 1,
+    maxWidth: "100%",
+    minWidth: 0,
+  },
+  primaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    height: 30,
+    paddingHorizontal: 12,
+    borderRadius: PCC_RADIUS.control,
+  },
+  primaryBtnText: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
   },
   titleGroup: {
     flexDirection: "row",
@@ -422,6 +445,7 @@ export function SkillsTab({ theme, layout, registerRefresh }: ClientTabProps) { 
   const [editorSaving, setEditorSaving] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
   const docReadSeqRef = useRef(0);
+  const [createModalOpen, setCreateModalOpen] = useState(false); // B2b 新建 Skill 弹窗开关
 
   useEffect(() => { // 卸载时推进读盘代际，作废在途 SKILL.md 读取回包
     return () => {
@@ -691,13 +715,32 @@ export function SkillsTab({ theme, layout, registerRefresh }: ClientTabProps) { 
             )}
           </View>
 
-          <CopyableBadge
-            theme={theme}
-            text={authorityDir}
-            toastMessage={`已复制权威源目录 ${authorityDir}`}
-            accessibilityLabel={`复制权威源目录 ${authorityDir}`}
-            testID="pcc-skills-authority-dir-badge"
-          />
+          <View style={styles.headerActions}>
+            <CopyableBadge
+              theme={theme}
+              text={authorityDir}
+              toastMessage={`已复制权威源目录 ${authorityDir}`}
+              accessibilityLabel={`复制权威源目录 ${authorityDir}`}
+              testID="pcc-skills-authority-dir-badge"
+            />
+            <Pressable
+              testID="pcc-skill-create-btn"
+              accessibilityRole="button"
+              onPress={() => setCreateModalOpen(true)}
+              style={({ pressed }) => [
+                styles.primaryBtn,
+                {
+                  backgroundColor: theme.colors.accent,
+                  opacity: pressed ? 0.84 : 1,
+                },
+              ]}
+            >
+              <Icon name="Plus" size={13} color={theme.colors.accentForeground} />
+              <Text style={[styles.primaryBtnText, { color: theme.colors.accentForeground }]}>
+                + 新建 Skill
+              </Text>
+            </Pressable>
+          </View>
         </View>
 
         {/* 搜索框 + 三态分段筛选器 */}
@@ -1476,6 +1519,16 @@ export function SkillsTab({ theme, layout, registerRefresh }: ClientTabProps) { 
           setEditorLoadFailed(false);
           setEditorError(null);
         }}
+      />
+
+      {/* 6. B2b Skill 模板新建脚手架弹窗 */}
+      <SkillCreateModal
+        open={createModalOpen}
+        theme={theme}
+        onCreated={async () => {
+          await refreshSkills();
+        }}
+        onClose={() => setCreateModalOpen(false)}
       />
     </View>
   );
