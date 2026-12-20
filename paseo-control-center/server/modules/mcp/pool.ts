@@ -1328,12 +1328,31 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
   }
 
   /**
-   * 调用指定上游的单个工具：受单次 callTimeoutMs 保护，超时/崩溃严格故障隔离且零自动盲重放（03 §4.5 / TC-016）。
+   * 调用指定上游的单个工具：受单次 callTimeoutMs（或显式 options.timeoutMs）保护，超时/崩溃严格故障隔离且零自动盲重放（03 §4.5 / TC-016）。
    */
-  async callTool(server: McpStoredServer, toolName: string, args: Record<string, unknown> = {}): Promise<CallToolResult> {
-    const conn = await this.ensureConnectedAndSynced(server); // 复用现有单实例或按需建连
+  async callTool(
+    server: McpStoredServer,
+    toolName: string,
+    args: Record<string, unknown> = {},
+    options?: { timeoutMs?: number },
+  ): Promise<CallToolResult> {
+    const startMs = this.clock.monotonicNow();
+    const totalTimeoutMs =
+      typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? Math.trunc(options.timeoutMs)
+        : this.getCallTimeoutMs(); // 优先采用显式受控超时预算，否则回退默认配置
+    const conn =
+      options?.timeoutMs !== undefined
+        ? await withTimeout(
+            this.ensureConnectedAndSynced(server),
+            totalTimeoutMs,
+            `MCP upstream '${server.serverId}' connect timed out after ${totalTimeoutMs}ms`,
+          )
+        : await this.ensureConnectedAndSynced(server); // 复用现有单实例或按需建连
     this.setRuntimeState(server.serverId, { lastUsedAt: this.clock.monotonicNow() }); // 刷新活跃时间防止空闲回收
-    const timeoutMs = this.getCallTimeoutMs(); // 读取调用超时预算
+    const elapsedConnectMs = Math.max(0, this.clock.monotonicNow() - startMs);
+    const timeoutMs =
+      options?.timeoutMs !== undefined ? Math.max(1, totalTimeoutMs - elapsedConnectMs) : totalTimeoutMs;
     const controller = new AbortController(); // 用于超时后立即中止底层请求
     try {
       const result = await withTimeout(
@@ -1343,7 +1362,7 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
           { signal: controller.signal, timeout: timeoutMs },
         ),
         timeoutMs,
-        `MCP upstream '${server.serverId}' tool '${toolName}' timed out after ${timeoutMs}ms (no blind retry)`,
+        `MCP upstream '${server.serverId}' tool '${toolName}' timed out after ${totalTimeoutMs}ms (no blind retry)`,
       );
       this.setRuntimeState(server.serverId, {
         status: "ready",

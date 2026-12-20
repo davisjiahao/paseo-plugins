@@ -55,6 +55,7 @@ import {
 } from "../../shell/tokens"; // 复用全局设计 Token 与全中文状态映射
 import { AccountCard, type AccountProbeResult } from "./AccountCard"; // 引入去噪上游账号卡片组件
 import { AccountFormModal } from "./AccountFormModal"; // 引入去双滚账号新增/编辑弹窗
+import { BridgePlaygroundModal } from "./BridgePlaygroundModal"; // 引入 P4-B 内嵌协议转换调试弹窗
 import {
   createOAuthLaunchCoordinator,
   createOAuthLaunchGateState,
@@ -248,6 +249,15 @@ export function ProvidersTab({
   const [groupDraft, setGroupDraft] = useState<RouteGroupDraft>(() => createEmptyRouteGroupDraft([]));
   const [groupFormError, setGroupFormError] = useState<string | null>(null);
   const [groupSubmitting, setGroupSubmitting] = useState(false);
+
+  // P4-B 协议转换调试台弹窗状态
+  const [playgroundOpen, setPlaygroundOpen] = useState(false);
+  const [playgroundGroupId, setPlaygroundGroupId] = useState<string | null>(null);
+
+  const handleOpenPlayground = useCallback((groupId?: string | null) => {
+    setPlaygroundGroupId(groupId ?? null);
+    setPlaygroundOpen(true);
+  }, []);
 
   // ConfirmModal 二次确认删除状态
   const [deleteTarget, setDeleteTarget] = useState<ConfirmDeleteTarget | null>(null);
@@ -1193,6 +1203,23 @@ export function ProvidersTab({
               </View>
             ) : null}
 
+            <Pressable
+              testID="pcc-providers-playground-btn"
+              accessibilityRole="button"
+              onPress={() => handleOpenPlayground(null)}
+              style={({ pressed }) => [
+                styles.secondaryBtn,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: derived.borderStrong,
+                  opacity: pressed ? 0.82 : 1,
+                },
+              ]}
+            >
+              <Icon name="Terminal" size={13} color={theme.colors.accent} />
+              <Text style={[styles.secondaryBtnText, { color: theme.colors.foreground }]}>协议调试</Text>
+            </Pressable>
+
             {activeSubTab === "accounts" ? (
               <Pressable
                 testID="pcc-providers-add-account-btn"
@@ -1521,6 +1548,9 @@ export function ProvidersTab({
                 onProbeFirst={(g) => {
                   void handleTestGroup(g, "probe");
                 }}
+                onOpenPlayground={(g) => {
+                  handleOpenPlayground(g.groupId);
+                }}
                 onEdit={handleOpenEditGroup}
                 onToggleDisabled={(g) => {
                   void handleToggleGroupDisabled(g);
@@ -1837,7 +1867,16 @@ export function ProvidersTab({
         }}
       />
 
-      {/* 7. 删除二次确认弹窗（取消严格零写零事件） */}
+      {/* 7. P4-B 内嵌协议转换调试台弹窗 */}
+      <BridgePlaygroundModal
+        open={playgroundOpen}
+        theme={theme}
+        groups={groups}
+        initialGroupId={playgroundGroupId}
+        onClose={() => setPlaygroundOpen(false)}
+      />
+
+      {/* 8. 删除二次确认弹窗（取消严格零写零事件） */}
       <ConfirmModal
         open={deleteTarget !== null}
         theme={theme}

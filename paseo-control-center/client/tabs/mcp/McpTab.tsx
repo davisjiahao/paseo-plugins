@@ -36,6 +36,8 @@ import {
 } from "../../shell/tokens"; // 引入共享设计 Token 与紧凑视口断点
 import { MagpieImportModal, type MagpiePreviewStateView } from "./MagpieImportModal"; // 引入升级后的 Magpie 只读预览确认弹窗
 import { McpServerModal, type McpServerModalSubmitPayload } from "./McpServerModal"; // 引入弹窗化的新增上游表单组件
+import { McpToolTesterModal } from "./McpToolTesterModal"; // 引入 P4-B 内嵌 MCP 工具试调弹窗
+import { canTestMcpServer } from "./mcp-tool-tester-helpers"; // 引入 MCP 服务试调资格判定纯函数
 import {
   MCP_SERVER_FILTER_OPTIONS,
   buildMcpToolMatrixModel,
@@ -108,6 +110,9 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [savingServer, setSavingServer] = useState(false);
   const [addModalError, setAddModalError] = useState<string | null>(null);
+
+  // P4-B 内嵌 MCP 工具试调弹窗状态
+  const [testingServer, setTestingServer] = useState<McpServerItemView | null>(null);
 
   // 凭据补配行内草稿
   const [credentialDraft, setCredentialDraft] = useState<{ serverId: string; values: Record<string, string> } | null>(null);
@@ -205,6 +210,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
       if (unmountedRef.current) return;
       if (res.ok) {
         setPendingDeleteServer(null);
+        setTestingServer((prev) => (prev?.serverId === targetId ? null : prev));
         toast.show(`已删除上游 ${targetId}`, { variant: "success" });
         await loadList();
         onRefreshRuntime();
@@ -824,6 +830,7 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
                   : null;
               const isRestarting = restartingId === server.serverId;
               const toggleDisabled = !server.enabled && Boolean(server.needsCredentials);
+              const testEligibility = canTestMcpServer(server);
 
               return (
                 <View
@@ -930,8 +937,57 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
                         </View>
                       </View>
 
-                      {/* 右侧精简操作组：紧凑启停开关胶囊（兼容 E2E 文案断言）+ Quiet Ghost 图标按钮 */}
+                      {/* 右侧精简操作组：工具试调入口 + 紧凑启停开关胶囊（兼容 E2E 文案断言）+ Quiet Ghost 图标按钮 */}
                       <View style={styles.serverActions}>
+                        <Pressable
+                          testID={`pcc-mcp-test-btn-${server.serverId}`}
+                          accessibilityRole="button"
+                          accessibilityLabel={
+                            testEligibility.allowed
+                              ? `试调 ${server.name} 工具`
+                              : `${server.name} 不可试调：${testEligibility.reason ?? "需先启用"}`
+                          }
+                          accessibilityHint={testEligibility.reason}
+                          accessibilityState={{ disabled: !testEligibility.allowed }}
+                          disabled={!testEligibility.allowed}
+                          onPress={() => {
+                            if (testEligibility.allowed) {
+                              setTestingServer(server);
+                            }
+                          }}
+                          style={({ pressed }) => [
+                            styles.testToolBtn,
+                            {
+                              backgroundColor: testEligibility.allowed
+                                ? derived.tintAccent
+                                : theme.colors.surface2,
+                              opacity: !testEligibility.allowed ? 0.45 : pressed ? 0.78 : 1,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name="Wrench"
+                            size={12}
+                            color={
+                              testEligibility.allowed
+                                ? theme.colors.accent
+                                : theme.colors.foregroundMuted
+                            }
+                          />
+                          <Text
+                            style={[
+                              styles.compactToggleText,
+                              {
+                                color: testEligibility.allowed
+                                  ? theme.colors.accent
+                                  : theme.colors.foregroundMuted,
+                              },
+                            ]}
+                          >
+                            {server.enabled ? "试调" : "需先启用"}
+                          </Text>
+                        </Pressable>
+
                         <Pressable
                           testID={`pcc-mcp-toggle-btn-${server.serverId}`}
                           accessibilityRole="switch"
@@ -1507,7 +1563,15 @@ export function McpTab({ theme, layout, runtimeStatus, onRefreshRuntime, registe
         }}
       />
 
-      {/* 6. 删除 MCP 上游二次确认弹窗（取消零副作用） */}
+      {/* 6. P4-B 内嵌 MCP 工具试调弹窗 */}
+      <McpToolTesterModal
+        open={testingServer !== null}
+        theme={theme}
+        server={testingServer}
+        onClose={() => setTestingServer(null)}
+      />
+
+      {/* 7. 删除 MCP 上游二次确认弹窗（取消零副作用） */}
       <ConfirmModal
         open={pendingDeleteServer !== null}
         theme={theme}
@@ -1784,6 +1848,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
     flexShrink: 0,
+  },
+  testToolBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: 28,
+    paddingHorizontal: 9,
+    borderRadius: PCC_RADIUS.badge,
   },
   compactToggleBtn: {
     flexDirection: "row",

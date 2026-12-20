@@ -1,7 +1,7 @@
 import { hasNonBlankSecret } from "../../../core/redactor"; // 与 Vault 管理面统一空白凭据判定
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http"; // 引入原生 HTTP 客户端与连接池
 import https from "node:https"; // 引入原生 HTTPS 客户端与连接池
-import { DEFAULT_MAX_GATEWAY_BODY_BYTES } from "../../../../shared/constants"; // 引入默认网关请求体上限（16MB）
+import { DEFAULT_MAX_GATEWAY_BODY_BYTES, GATEWAY_TOKEN_SECRET_REF } from "../../../../shared/constants"; // 引入默认网关请求体上限（16MB）与本地网关 Token 固定引用键
 import { isLoopbackUrl, validateProviderBaseUrl } from "../../../../shared/provider-presets"; // 改动原因：网关数据面补充存量目标 URL 安全校验；影响范围：gateway.ts
 import { PayloadTooLargeError, readLimitedRequestBody } from "../../../core/http-server"; // 引入统一有界请求体读取器与 413 异常
 import type { ModuleContext } from "../../../core/module-context"; // 引入 T0 模块上下文
@@ -23,7 +23,8 @@ import {
   encodeUpstreamRequest,
   UpstreamStreamDecoder,
 } from "../ir/codecs"; // 引入 4+4 Canonical IR 编解码器
-import { GatewayValidationError, isIrrevocableSemanticEvent } from "../ir/types"; // 引入协议校验 400 异常与不可撤回语义输出边界判定函数
+import { GatewayValidationError, isIrrevocableSemanticEvent, type CanonicalUsage } from "../ir/types"; // 引入协议校验 400 异常、不可撤回语义输出边界判定函数与用量类型
+import type { Redactor } from "../../../core/redactor"; // 引入脱敏器类型供调试台输出脱敏与截断使用
 import type { OAuthService, ProvidersStore } from "../oauth/service"; // 引入存储与 OAuth 刷新服务
 import {
   DEFAULT_CONNECT_TIMEOUT_MS,
@@ -287,6 +288,334 @@ function parseGeminiPath(pathname: string): { model: string; stream: boolean } |
   }
 }
 
+const DEBUG_BRIDGE_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024; // 调试台单次入站载荷上限（2MB，同时受网关上限约束）
+const DEBUG_BRIDGE_MAX_OUTPUT_BYTES = 64 * 1024; // 调试台单段输出脱敏截断上限（64KB）
+const DEBUG_BRIDGE_MAX_CAPTURE_BYTES = 2 * 1024 * 1024; // Live 模式响应内存捕获硬上限（防异常大响应 OOM）
+const DEBUG_BRIDGE_DEFAULT_TIMEOUT_MS = 30_000; // Live 模式默认超时（30s）
+const DEBUG_BRIDGE_MIN_TIMEOUT_MS = 1_000; // Live 模式最小超时下界（1s）
+const DEBUG_BRIDGE_MAX_TIMEOUT_MS = 60_000; // Live 模式最大超时上界（60s）
+
+function truncateUtf8String(text: string, maxBytes: number): { value: string; truncated: boolean } { // 按 UTF-8 字节边界安全截断文本，避免拆断代理对
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return { value: text, truncated: false };
+  }
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (low > 0) {
+    const code = text.charCodeAt(low - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      low -= 1;
+    }
+  }
+  return { value: text.slice(0, low), truncated: true };
+}
+
+function shrinkOversizedJsonStrings(value: unknown, maxLeafBytes: number): { value: unknown; truncated: boolean } { // 优先收敛超长字符串叶子（如多模态 base64 或超长输出）以保留结构可读性
+  if (typeof value === "string") {
+    const res = truncateUtf8String(value, maxLeafBytes);
+    return res.truncated ? { value: `${res.value}...[truncated]`, truncated: true } : { value, truncated: false };
+  }
+  if (Array.isArray(value)) {
+    let anyTruncated = false;
+    const out = value.map((item) => {
+      const sub = shrinkOversizedJsonStrings(item, maxLeafBytes);
+      if (sub.truncated) anyTruncated = true;
+      return sub.value;
+    });
+    return { value: out, truncated: anyTruncated };
+  }
+  if (value && typeof value === "object") {
+    let anyTruncated = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const sub = shrinkOversizedJsonStrings(v, maxLeafBytes);
+      if (sub.truncated) anyTruncated = true;
+      out[k] = sub.value;
+    }
+    return { value: out, truncated: anyTruncated };
+  }
+  return { value, truncated: false };
+}
+
+function safeSliceWithoutBrokenSurrogate(text: string, end: number): string { // 避免在 UTF-16 高代理处拆断导致非法 Unicode
+  let len = Math.max(0, Math.min(end, text.length));
+  if (len > 0) {
+    const code = text.charCodeAt(len - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      len -= 1;
+    }
+  }
+  return text.slice(0, len);
+}
+
+function fitTextBySerializedJsonBytes<T>( // 对最终 JSON.stringify 产物做二分截断定界，严格计入转义膨胀与包装字节
+  text: string,
+  maxBytes: number,
+  buildCandidate: (slice: string) => T,
+): { value: T; slice: string; truncated: boolean } {
+  const fullCandidate = buildCandidate(text);
+  if (Buffer.byteLength(JSON.stringify(fullCandidate) ?? "", "utf8") <= maxBytes) {
+    return { value: fullCandidate, slice: text, truncated: false };
+  }
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    const candidateSlice = safeSliceWithoutBrokenSurrogate(text, mid);
+    const candidate = buildCandidate(candidateSlice);
+    if (Buffer.byteLength(JSON.stringify(candidate) ?? "", "utf8") <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const finalSlice = safeSliceWithoutBrokenSurrogate(text, low);
+  return {
+    value: buildCandidate(finalSlice),
+    slice: finalSlice,
+    truncated: true,
+  };
+}
+
+function sanitizeAndTruncateDebugValue( // 先深度脱敏再按 64KB UTF-8 上限安全截断
+  value: unknown,
+  redactor: Redactor,
+  maxBytes = DEBUG_BRIDGE_MAX_OUTPUT_BYTES,
+): { value: unknown; truncated: boolean } {
+  const redacted = redactor.redactUnknown(value);
+  const serialized = JSON.stringify(redacted) ?? "";
+  const originalBytes = Buffer.byteLength(serialized, "utf8");
+  if (originalBytes <= maxBytes) {
+    return { value: redacted, truncated: false };
+  }
+  const shrunk = shrinkOversizedJsonStrings(redacted, 4_096);
+  const shrunkSerialized = JSON.stringify(shrunk.value) ?? "";
+  if (Buffer.byteLength(shrunkSerialized, "utf8") <= maxBytes) {
+    return { value: shrunk.value, truncated: true };
+  }
+  const fitted = fitTextBySerializedJsonBytes(serialized, maxBytes, (preview) => ({
+    _truncated: true,
+    originalBytes,
+    preview,
+  }));
+  return {
+    value: fitted.value,
+    truncated: true,
+  };
+}
+
+function mergeCanonicalUsage(prev: CanonicalUsage | undefined, next: CanonicalUsage): CanonicalUsage { // 合并流式分片 usage，保留 cachedTokens / cacheCreationTokens / reasoningTokens
+  if (!prev) return { ...next };
+  const inputTokens = next.inputTokens > 0 ? next.inputTokens : prev.inputTokens;
+  const outputTokens = next.outputTokens > 0 ? next.outputTokens : prev.outputTokens;
+  const totalTokens = next.totalTokens > 0 ? next.totalTokens : inputTokens + outputTokens;
+  const cachedTokens = next.cachedTokens ?? prev.cachedTokens;
+  const cacheCreationTokens = next.cacheCreationTokens ?? prev.cacheCreationTokens;
+  const reasoningTokens = next.reasoningTokens ?? prev.reasoningTokens;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
+}
+
+interface BufferedDebugResponse { // 轻量内存 ServerResponse 捕获适配器，供 Live 调试复用网关执行引擎
+  statusCode: number;
+  headersSent: boolean;
+  writableEnded: boolean;
+  headers: Record<string, string>;
+  truncatedCapture: boolean;
+  setHeader(name: string, value: string | number | readonly string[]): void;
+  flushHeaders(): void;
+  write(chunk: string | Buffer): boolean;
+  end(chunk?: string | Buffer): void;
+  getBodyText(): string;
+}
+
+function createBufferedDebugResponse(maxCaptureBytes = DEBUG_BRIDGE_MAX_CAPTURE_BYTES): BufferedDebugResponse {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  const res: BufferedDebugResponse = {
+    statusCode: 200,
+    headersSent: false,
+    writableEnded: false,
+    headers: {},
+    truncatedCapture: false,
+    setHeader(name: string, value: string | number | readonly string[]) {
+      res.headers[name.toLowerCase()] = Array.isArray(value) ? value.join(", ") : String(value);
+    },
+    flushHeaders() {
+      res.headersSent = true;
+    },
+    write(chunk: string | Buffer) {
+      if (res.writableEnded) return false;
+      res.headersSent = true;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      if (totalBytes < maxCaptureBytes) {
+        const remaining = maxCaptureBytes - totalBytes;
+        if (buf.byteLength <= remaining) {
+          chunks.push(buf);
+          totalBytes += buf.byteLength;
+        } else {
+          chunks.push(buf.subarray(0, remaining));
+          totalBytes = maxCaptureBytes;
+          res.truncatedCapture = true;
+        }
+      } else {
+        res.truncatedCapture = true;
+      }
+      return true;
+    },
+    end(chunk?: string | Buffer) {
+      if (res.writableEnded) return;
+      if (chunk !== undefined) {
+        res.write(chunk);
+      }
+      res.headersSent = true;
+      res.writableEnded = true;
+    },
+    getBodyText() {
+      return Buffer.concat(chunks).toString("utf8");
+    },
+  };
+  return res;
+}
+
+function parseLiveSseSummary(protocol: ProviderProtocol, sseText: string): { // 将捕获的客户端 SSE 字节流聚合为结构化事件、文本与 usage 摘要
+  summary: Record<string, unknown>;
+  usage?: CanonicalUsage;
+} {
+  const parser = new SseIncrementalParser();
+  const decoder = new UpstreamStreamDecoder(protocol);
+  const events: Array<Record<string, unknown>> = [];
+  const textParts: string[] = [];
+  const thinkingParts: string[] = [];
+  const toolCalls = new Map<number, { id: string; name: string; argumentsJson: string }>();
+  let stopReason: string | undefined;
+  let streamError: { code: string; message: string } | undefined;
+  let usage: CanonicalUsage | undefined;
+
+  const consume = (ev: ReturnType<UpstreamStreamDecoder["decodeSseMessage"]>[number]) => {
+    if (events.length < 200) {
+      events.push(ev as unknown as Record<string, unknown>);
+    }
+    switch (ev.kind) {
+      case "text":
+        textParts.push(ev.delta);
+        break;
+      case "think":
+        thinkingParts.push(ev.delta);
+        break;
+      case "tool_start":
+        toolCalls.set(ev.index, { id: ev.id, name: ev.name, argumentsJson: "" });
+        break;
+      case "tool_args": {
+        const cur = toolCalls.get(ev.index) ?? { id: ev.id ?? `call_${ev.index + 1}`, name: "", argumentsJson: "" };
+        cur.argumentsJson += ev.delta;
+        toolCalls.set(ev.index, cur);
+        break;
+      }
+      case "usage":
+        usage = mergeCanonicalUsage(usage, ev.usage);
+        break;
+      case "stop":
+        stopReason = ev.reason;
+        break;
+      case "error":
+        streamError = { code: ev.code, message: ev.message };
+        break;
+    }
+  };
+
+  parser.push(Buffer.from(sseText, "utf8"), (msg) => {
+    for (const ev of decoder.decodeSseMessage(msg)) consume(ev);
+  });
+  parser.flush((msg) => {
+    for (const ev of decoder.decodeSseMessage(msg)) consume(ev);
+  });
+  for (const ev of decoder.flush()) consume(ev);
+
+  const summary: Record<string, unknown> = {
+    stream: true,
+    text: textParts.join(""),
+    ...(thinkingParts.length > 0 ? { thinking: thinkingParts.join("") } : {}),
+    ...(toolCalls.size > 0 ? { toolCalls: [...toolCalls.values()] } : {}),
+    ...(stopReason !== undefined ? { stopReason } : {}),
+    ...(streamError !== undefined ? { error: streamError } : {}),
+    events,
+  };
+  return { summary, ...(usage !== undefined ? { usage } : {}) };
+}
+
+export interface DebugBridgeInput { // pcc.providers.debug_bridge 服务端入参类型
+  inboundProtocol: ProviderProtocol;
+  groupId: string;
+  mode: "dry_run" | "live";
+  payload: Record<string, unknown>;
+  timeoutMs?: number;
+}
+
+export type DebugBridgeOutput =
+  | {
+      ok: true;
+      mode: "dry_run" | "live";
+      groupId: string;
+      modelAlias: string;
+      inboundProtocol: ProviderProtocol;
+      strategy?: RoutingStrategy;
+      blockedByRedaction: boolean;
+      redaction: {
+        mode: OutboundRedactionMode;
+        action: OutboundRedactionMode;
+        hits: number;
+      };
+      canonicalIr?: unknown;
+      outboundProtocol?: ProviderProtocol;
+      outboundModel?: string;
+      selectedCandidate?: {
+        accountId: string;
+        label: string;
+        protocol: ProviderProtocol;
+        upstreamModel: string;
+      };
+      skippedCandidates: Array<{
+        accountId: string;
+        label?: string;
+        reason: string;
+      }>;
+      outboundPayload?: unknown;
+      validationError?: {
+        code: string;
+        message: string;
+      };
+      truncated: boolean;
+      statusCode?: number;
+      ttftMs?: number;
+      durationMs?: number;
+      attempts?: number;
+      failoverCount?: number;
+      clientResponse?: unknown;
+      usage?: CanonicalUsage;
+      errorCode?: string;
+      errorMessage?: string;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+    };
+
 export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Failover 调度器
   private readonly ctx: ModuleContext; // T0 冻结上下文
   private readonly store: ProvidersStore; // 热缓存账号与路由组存储
@@ -407,10 +736,12 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     return resolveRoutingGroupPlan(this.store.getHotSection(), requestedModel, this.ctx.clock.now(), this.ctx.secrets);
   }
 
-  private orderCandidatesByStrategy( // 按路由组策略生成保底全列表候选序列（不丢备选）
+  private orderCandidatesByStrategy( // 按路由组策略生成保底全列表候选序列（dryRun=true 时零状态变更，不修改轮询指针与加权权重）
     candidates: readonly CandidateRoute[],
     group: StoredRoutingGroup | undefined,
+    options?: { dryRun?: boolean },
   ): { ordered: CandidateRoute[]; strategy: RoutingStrategy } {
+    const dryRun = options?.dryRun === true;
     const strategy: RoutingStrategy = group?.strategy ?? "priority";
     if (candidates.length <= 1 || strategy === "priority") {
       return { ordered: [...candidates], strategy };
@@ -419,7 +750,9 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     if (strategy === "round_robin") {
       const cursor = this.roundRobinCursors.get(groupKey) ?? 0;
       const offset = cursor % candidates.length;
-      this.roundRobinCursors.set(groupKey, (cursor + 1) >>> 0);
+      if (!dryRun) {
+        this.roundRobinCursors.set(groupKey, (cursor + 1) >>> 0);
+      }
       return {
         ordered: [...candidates.slice(offset), ...candidates.slice(0, offset)],
         strategy,
@@ -427,9 +760,9 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     }
     if (strategy === "weighted") {
       // 平滑加权轮转（SWRR）：确定性严格按权重分配首选，且其余成员按权重降序保底保留为备选
-      let state = this.weightedCurrentWeights.get(groupKey);
-      if (!state) {
-        state = new Map<string, number>();
+      const existingState = this.weightedCurrentWeights.get(groupKey);
+      const state = dryRun ? new Map<string, number>(existingState ?? []) : existingState ?? new Map<string, number>();
+      if (!dryRun && !existingState) {
         this.weightedCurrentWeights.set(groupKey, state);
       }
       const activeKeys = new Set<string>();
@@ -473,23 +806,32 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     candidates: readonly CandidateRoute[],
     req: ReturnType<typeof decodeInboundRequest>,
     estimatedInputTokens: number,
-  ): { eligible: CandidateRoute[]; rejectedReasons: string[] } {
+  ): {
+    eligible: CandidateRoute[];
+    rejectedReasons: string[];
+    rejectedItems: Array<{ accountId: string; label?: string; reason: string }>;
+  } {
     const requiresVision = requestHasMultimodalContent(req);
     const eligible: CandidateRoute[] = [];
     const rejectedReasons: string[] = [];
+    const rejectedItems: Array<{ accountId: string; label?: string; reason: string }> = [];
     for (const candidate of candidates) {
       const caps = candidate.member?.capabilities;
       if (requiresVision && caps?.vision === false) {
-        rejectedReasons.push(`${candidate.account.accountId}:vision_unsupported`);
+        const reason = "vision_unsupported";
+        rejectedReasons.push(`${candidate.account.accountId}:${reason}`);
+        rejectedItems.push({ accountId: candidate.account.accountId, label: candidate.account.label, reason });
         continue;
       }
       if (typeof caps?.maxContextTokens === "number" && estimatedInputTokens > caps.maxContextTokens) {
-        rejectedReasons.push(`${candidate.account.accountId}:context_exceeded(${estimatedInputTokens}>${caps.maxContextTokens})`);
+        const reason = `context_exceeded(${estimatedInputTokens}>${caps.maxContextTokens})`;
+        rejectedReasons.push(`${candidate.account.accountId}:${reason}`);
+        rejectedItems.push({ accountId: candidate.account.accountId, label: candidate.account.label, reason });
         continue;
       }
       eligible.push(candidate);
     }
-    return { eligible, rejectedReasons };
+    return { eligible, rejectedReasons, rejectedItems };
   }
 
   private async prepareActiveCandidateAuth( // 每次上游尝试前同步重读账号快照、处理 OAuth 单飞刷新与目标/凭据校验
@@ -1710,7 +2052,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
     res: ServerResponse;
     signal: AbortSignal;
   }): Promise<
-    | { completed: true; statusCode: number; ttftMs?: number; errorCode?: string }
+    | { completed: true; statusCode: number; ttftMs?: number; usage?: CanonicalUsage; errorCode?: string }
     | { completed: false; code: string; httpStatus: number }
   > {
     const { clientProtocol, canonicalReq, candidate, startEpoch, token, res, signal } = params;
@@ -1767,7 +2109,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
 
       const finish = (
         result:
-          | { completed: true; statusCode: number; ttftMs?: number; errorCode?: string }
+          | { completed: true; statusCode: number; ttftMs?: number; usage?: CanonicalUsage; errorCode?: string }
           | { completed: false; code: string; httpStatus: number },
       ) => {
         if (settled) return;
@@ -1999,7 +2341,12 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
               const canonicalResp = decodeUpstreamResponse(account.protocol, parsed, upstreamModel, this.signatureCache);
               const clientBody = encodeClientResponse(clientProtocol, canonicalResp, canonicalReq.model);
               writeJsonResponse(res, 200, clientBody);
-              finish({ completed: true, statusCode: 200, ttftMs: Math.max(0, this.ctx.clock.monotonicNow() - attemptStartMs) });
+              finish({
+                completed: true,
+                statusCode: 200,
+                ttftMs: Math.max(0, this.ctx.clock.monotonicNow() - attemptStartMs),
+                usage: canonicalResp.usage,
+              });
             } catch (err) {
               triggerFailure({ errorMessage: `解析上游响应失败: ${(err as Error).message}` }); // 经统一收口包装派发（修复 S07）
             }
@@ -2015,6 +2362,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
         const decoder = new UpstreamStreamDecoder(account.protocol, this.signatureCache);
         streamEncoder = new ClientStreamEncoder(clientProtocol, canonicalReq.model);
         const preSemanticFrames: string[] = []; // 在首个不可撤回语义事件到达前暂存纯 role/start 帧，防止首字节前挂起读超时无法回 504
+        let streamUsage: CanonicalUsage | undefined; // 追踪全流归一化用量（含 cachedTokens/reasoningTokens）
 
         const ensureClientStreamHeaders = () => {
           if (streamHeadersSentToClient || res.headersSent) return;
@@ -2032,6 +2380,9 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
 
         const dispatchCanonicalEvent = (event: ReturnType<UpstreamStreamDecoder["decodeSseMessage"]>[number]) => {
           if (settled || signal.aborted) return;
+          if (event.kind === "usage") {
+            streamUsage = mergeCanonicalUsage(streamUsage, event.usage);
+          }
           if (isIrrevocableSemanticEvent(event)) { // 命中首个非空文本或首个 tool 片段：立即锁定不可撤回边界并实时 flush
             if (!emittedSemantic) {
               ttftMs = Math.max(0, this.ctx.clock.monotonicNow() - attemptStartMs);
@@ -2092,7 +2443,7 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
           }
 
           if (!res.writableEnded) res.end();
-          finish({ completed: true, statusCode: 200, ttftMs });
+          finish({ completed: true, statusCode: 200, ttftMs, ...(streamUsage !== undefined ? { usage: streamUsage } : {}) });
         });
 
         upstreamRes.on("error", (err) => {
@@ -2103,5 +2454,544 @@ export class ProvidersGateway { // 四协议 Canonical IR 网关与多账号 Fai
       upstreamReq.write(bodyBuffer); // 发送已编码上游请求体
       upstreamReq.end();
     });
+  }
+
+  /**
+   * P4-A 协议转换调试台核心入口：
+   * - Dry-Run：严格零上游网络请求、零冷却、零消耗 RPM/TPM 限流配额、零修改轮询/加权状态；
+   * - Live Run：在 Dry-Run 校验通过后，复用本网关核心执行路径（含脱敏/限流/OAuth/Failover/超时中止）执行真实试跑并返回脱敏截断结果。
+   */
+  async debugBridge(input: DebugBridgeInput): Promise<DebugBridgeOutput> {
+    const startMs = this.ctx.clock.monotonicNow();
+    const localRedactor = this.ctx.redactor.clone();
+    const gatewayToken = this.ctx.secrets.get(GATEWAY_TOKEN_SECRET_REF);
+    if (gatewayToken) localRedactor.registerSecret(gatewayToken);
+
+    // 1. 载荷体积上限检查（不超过网关上限且封顶 2MB）
+    let serializedPayload: string;
+    try {
+      serializedPayload = JSON.stringify(input.payload);
+    } catch {
+      return { ok: false, code: "INVALID_PAYLOAD", message: "入站 payload 无法序列化为合法 JSON" };
+    }
+    const maxPayloadBytes = Math.min(this.maxGatewayBodyBytes, DEBUG_BRIDGE_MAX_PAYLOAD_BYTES);
+    const payloadBytes = Buffer.byteLength(serializedPayload, "utf8");
+    if (payloadBytes > maxPayloadBytes) {
+      return {
+        ok: false,
+        code: "PAYLOAD_TOO_LARGE",
+        message: `调试载荷体积 (${payloadBytes} bytes) 超过上限 (${maxPayloadBytes} bytes)`,
+      };
+    }
+
+    // 2. 按 groupId / modelAlias / name 查找路由组（仅读热缓存，零副作用）
+    const section = this.store.getHotSection();
+    const nowMs = this.ctx.clock.now();
+    const matchedGroup = section.groups.find(
+      (g) => g.groupId === input.groupId || g.modelAlias === input.groupId || g.name === input.groupId,
+    );
+    const plan = matchedGroup
+      ? resolveRoutingGroupPlan(section, matchedGroup.modelAlias, nowMs, this.ctx.secrets, { groupId: matchedGroup.groupId })
+      : resolveRoutingGroupPlan(section, input.groupId, nowMs, this.ctx.secrets);
+
+    if (!plan.foundRoute) {
+      return { ok: false, code: "GROUP_NOT_FOUND", message: `未找到路由组或可路由模型: ${localRedactor.redactString(input.groupId)}` };
+    }
+    if (plan.disabled) {
+      return { ok: false, code: "GROUP_DISABLED", message: `路由组 '${plan.group?.name ?? input.groupId}' 已停用` };
+    }
+
+    const resolvedGroupId = plan.group?.groupId ?? input.groupId;
+    const resolvedModelAlias = plan.group?.modelAlias ?? plan.resolvedModel;
+    const policyMode: OutboundRedactionMode = plan.group?.outboundPolicy?.redactionMode ?? "off";
+    const baseSkipped = plan.skipped.map((s) => ({
+      accountId: s.accountId,
+      ...(s.label !== undefined ? { label: s.label } : {}),
+      reason: s.reason,
+    }));
+
+    // 3. 复用 decodeInboundRequest 解码入站载荷为 Canonical IR
+    const rawModel = typeof input.payload.model === "string" && input.payload.model.trim().length > 0
+      ? input.payload.model
+      : resolvedModelAlias;
+    const decodeBody =
+      input.inboundProtocol === "gemini" || (typeof input.payload.model === "string" && input.payload.model.trim().length > 0)
+        ? input.payload
+        : { ...input.payload, model: rawModel };
+    const routeModelFromPath = input.inboundProtocol === "gemini" ? rawModel : undefined;
+    const streamFromPath = input.inboundProtocol === "gemini" ? input.payload.stream === true : undefined;
+
+    let canonicalReq: ReturnType<typeof decodeInboundRequest>;
+    try {
+      canonicalReq = decodeInboundRequest(input.inboundProtocol, decodeBody, routeModelFromPath, streamFromPath);
+    } catch (err) {
+      const code = err instanceof GatewayValidationError ? err.code : "INVALID_REQUEST";
+      const message = localRedactor.redactString((err as Error)?.message ?? "入站载荷解码失败");
+      return {
+        ok: true,
+        mode: input.mode,
+        groupId: resolvedGroupId,
+        modelAlias: resolvedModelAlias,
+        inboundProtocol: input.inboundProtocol,
+        ...(plan.group?.strategy ? { strategy: plan.group.strategy } : {}),
+        blockedByRedaction: false,
+        redaction: { mode: policyMode, action: "off", hits: 0 },
+        skippedCandidates: baseSkipped,
+        validationError: { code, message },
+        truncated: false,
+      };
+    }
+
+    // 4. 复用 applyOutboundMiddleware 执行出站脱敏与策略覆写（block 命中即刻返回且零明文回显）
+    const mwResult = applyOutboundMiddleware(canonicalReq, plan.group?.outboundPolicy, localRedactor);
+    if (!mwResult.ok) {
+      return {
+        ok: true,
+        mode: input.mode,
+        groupId: resolvedGroupId,
+        modelAlias: resolvedModelAlias,
+        inboundProtocol: input.inboundProtocol,
+        ...(plan.group?.strategy ? { strategy: plan.group.strategy } : {}),
+        blockedByRedaction: true,
+        redaction: {
+          mode: policyMode,
+          action: "block",
+          hits: mwResult.redactionHits,
+        },
+        skippedCandidates: baseSkipped,
+        truncated: false,
+      };
+    }
+
+    const effectiveReq = mwResult.request;
+    const estimatedInputTokens = estimateCanonicalInputTokens(effectiveReq);
+    const sanitizedIr = sanitizeAndTruncateDebugValue(effectiveReq, localRedactor);
+
+    // 5. 能力过滤与策略选路（Dry-Run 严格 dryRun: true 零状态变更）
+    const capCheck = this.filterCandidatesByCapabilities(plan.candidates, effectiveReq, estimatedInputTokens);
+    const allSkipped = [...baseSkipped, ...capCheck.rejectedItems];
+
+    if (capCheck.eligible.length === 0) {
+      const isEmptyOrUnavailable = plan.candidates.length === 0;
+      const errCode = isEmptyOrUnavailable ? "ALL_CANDIDATES_UNAVAILABLE" : "CAPABILITY_UNSUPPORTED";
+      const errMsg = isEmptyOrUnavailable
+        ? allSkipped.length > 0
+          ? `路由组内无可用账号 (${allSkipped.map((s) => `${s.accountId}:${s.reason}`).join(", ")})`
+          : "路由组内无成员账号"
+        : `当前路由组无满足请求能力要求的成员 (${capCheck.rejectedReasons.join(", ")})`;
+      return {
+        ok: true,
+        mode: input.mode,
+        groupId: resolvedGroupId,
+        modelAlias: resolvedModelAlias,
+        inboundProtocol: input.inboundProtocol,
+        ...(plan.group?.strategy ? { strategy: plan.group.strategy } : {}),
+        blockedByRedaction: false,
+        redaction: {
+          mode: policyMode,
+          action: mwResult.redactionAction,
+          hits: mwResult.redactionHits,
+        },
+        canonicalIr: sanitizedIr.value,
+        skippedCandidates: allSkipped,
+        validationError: { code: errCode, message: localRedactor.redactString(errMsg) },
+        truncated: sanitizedIr.truncated,
+      };
+    }
+
+    const { ordered, strategy } = this.orderCandidatesByStrategy(capCheck.eligible, plan.group, {
+      dryRun: input.mode === "dry_run",
+    });
+    const primaryCandidate = ordered[0]!;
+    const primaryOutboundModel = applyModelRewriteRules(
+      primaryCandidate.upstreamModel,
+      effectiveReq.model,
+      plan.resolvedModel,
+      plan.group?.modelRewriteRules,
+    );
+    const primarySelected = {
+      accountId: primaryCandidate.account.accountId,
+      label: primaryCandidate.account.label,
+      protocol: primaryCandidate.account.protocol,
+      upstreamModel: primaryOutboundModel,
+    };
+
+    // 6. 复用 encodeUpstreamRequest 编码出站载荷（遇 GatewayValidationError 返回结构化 validationError，不抛 500）
+    let primaryEncoded: ReturnType<typeof encodeUpstreamRequest>;
+    try {
+      primaryEncoded = encodeUpstreamRequest(
+        primaryCandidate.account.protocol,
+        effectiveReq,
+        primaryOutboundModel,
+        this.signatureCache,
+      );
+    } catch (err) {
+      const code = err instanceof GatewayValidationError ? err.code : "ENCODE_FAILED";
+      const message = localRedactor.redactString((err as Error)?.message ?? "出站协议编码失败");
+      return {
+        ok: true,
+        mode: input.mode,
+        groupId: resolvedGroupId,
+        modelAlias: resolvedModelAlias,
+        inboundProtocol: input.inboundProtocol,
+        strategy,
+        blockedByRedaction: false,
+        redaction: {
+          mode: policyMode,
+          action: mwResult.redactionAction,
+          hits: mwResult.redactionHits,
+        },
+        canonicalIr: sanitizedIr.value,
+        outboundProtocol: primaryCandidate.account.protocol,
+        outboundModel: primaryOutboundModel,
+        selectedCandidate: primarySelected,
+        skippedCandidates: allSkipped,
+        validationError: { code, message },
+        truncated: sanitizedIr.truncated,
+      };
+    }
+
+    const primaryOutboundSanitized = sanitizeAndTruncateDebugValue(primaryEncoded.body, localRedactor);
+
+    // Dry-Run 至此完全结束：零上游网络请求、零冷却、零限流消耗、零轮询状态修改
+    if (input.mode === "dry_run") {
+      return {
+        ok: true,
+        mode: "dry_run",
+        groupId: resolvedGroupId,
+        modelAlias: resolvedModelAlias,
+        inboundProtocol: input.inboundProtocol,
+        strategy,
+        blockedByRedaction: false,
+        redaction: {
+          mode: policyMode,
+          action: mwResult.redactionAction,
+          hits: mwResult.redactionHits,
+        },
+        canonicalIr: sanitizedIr.value,
+        outboundProtocol: primaryCandidate.account.protocol,
+        outboundModel: primaryOutboundModel,
+        selectedCandidate: primarySelected,
+        skippedCandidates: allSkipped,
+        outboundPayload: primaryOutboundSanitized.value,
+        truncated: sanitizedIr.truncated || primaryOutboundSanitized.truncated,
+      };
+    }
+
+    // 7. Live Run：钳制超时在 1_000..60_000ms，复用网关核心执行路径（限流/OAuth/Failover/流式编解码）
+    const rawTimeout = input.timeoutMs ?? DEBUG_BRIDGE_DEFAULT_TIMEOUT_MS;
+    const clampedTimeoutMs = Math.min(
+      DEBUG_BRIDGE_MAX_TIMEOUT_MS,
+      Math.max(DEBUG_BRIDGE_MIN_TIMEOUT_MS, Math.trunc(rawTimeout)),
+    );
+    const liveAbort = new AbortController();
+    let timedOut = false;
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      liveAbort.abort();
+    }, clampedTimeoutMs);
+    timeoutHandle.unref?.();
+
+    const maxUpstreamAttempts = Math.max(1, Math.min(10, Math.trunc(plan.group?.maxAttempts ?? 2)));
+    const failureSummary: Array<{ accountId: string; code: string; status: number }> = [];
+    const rateLimitSkips: Array<{ accountId: string; label?: string; reason: string; retryAfterSec: number }> = [];
+    let upstreamAttempts = 0;
+    let activeSelected = primarySelected;
+    let activeOutboundProtocol: ProviderProtocol = primaryCandidate.account.protocol;
+    let activeOutboundModel = primaryOutboundModel;
+    let activeOutboundBody: unknown = primaryEncoded.body;
+    let finalOutcome: { completed: true; statusCode: number; ttftMs?: number; usage?: CanonicalUsage; errorCode?: string } | null = null;
+    const captureRes = createBufferedDebugResponse();
+
+    try {
+      for (const candidate of ordered) {
+        if (upstreamAttempts >= maxUpstreamAttempts || liveAbort.signal.aborted) break;
+        const rateKey = `${plan.group?.groupId ?? "__direct__"}:${candidate.account.accountId}:${candidate.upstreamModel}`;
+        const acquired = this.rateLimiter.tryAcquire(rateKey, candidate.member, estimatedInputTokens);
+        if (!acquired.ok) {
+          rateLimitSkips.push({
+            accountId: candidate.account.accountId,
+            label: candidate.account.label,
+            reason: acquired.reason,
+            retryAfterSec: acquired.retryAfterSec,
+          });
+          continue;
+        }
+
+        try {
+          const auth = await this.prepareActiveCandidateAuth(candidate.account.accountId);
+          if (liveAbort.signal.aborted) break;
+          if (!auth.ok) {
+            failureSummary.push({ accountId: candidate.account.accountId, code: auth.code, status: auth.status });
+            continue;
+          }
+          const { activeAccount, startEpoch, token } = auth;
+          if (token) localRedactor.registerSecret(token); // 防止刚刷新或未登记凭据泄露至调试返回体
+
+          const targetUpstreamModel = applyModelRewriteRules(
+            candidate.upstreamModel,
+            effectiveReq.model,
+            plan.resolvedModel,
+            plan.group?.modelRewriteRules,
+          );
+          activeSelected = {
+            accountId: activeAccount.accountId,
+            label: activeAccount.label,
+            protocol: activeAccount.protocol,
+            upstreamModel: targetUpstreamModel,
+          };
+          activeOutboundProtocol = activeAccount.protocol;
+          activeOutboundModel = targetUpstreamModel;
+          activeOutboundBody = undefined; // 切换至当前候选（含 Failover 备号）编码前清空，防抛错时残留首号出站体
+          try {
+            activeOutboundBody = encodeUpstreamRequest(
+              activeAccount.protocol,
+              effectiveReq,
+              targetUpstreamModel,
+              this.signatureCache,
+            ).body;
+          } catch {
+            // 编码失败将由 executeSingleUpstreamAttempt 统一写入结构化 400
+          }
+
+          const attemptStartMs = this.ctx.clock.monotonicNow();
+          upstreamAttempts += 1;
+          const outcome = await this.executeSingleUpstreamAttempt({
+            clientProtocol: input.inboundProtocol,
+            canonicalReq: effectiveReq,
+            candidate: { ...candidate, account: activeAccount, upstreamModel: targetUpstreamModel },
+            startEpoch,
+            token,
+            res: captureRes as unknown as ServerResponse,
+            signal: liveAbort.signal,
+          });
+          const attemptDurationMs = Math.max(0, this.ctx.clock.monotonicNow() - attemptStartMs);
+
+          if (outcome.completed) {
+            if (outcome.statusCode >= 200 && outcome.statusCode < 300) {
+              this.latencyTracker.recordSuccess(activeAccount.accountId, candidate.upstreamModel, {
+                ttftMs: outcome.ttftMs,
+                durationMs: attemptDurationMs,
+              });
+            } else if (outcome.statusCode >= 500 || outcome.statusCode === 429 || outcome.statusCode === 401) {
+              this.latencyTracker.recordFailure(activeAccount.accountId, candidate.upstreamModel);
+            }
+            finalOutcome = outcome;
+            break;
+          }
+
+          this.latencyTracker.recordFailure(activeAccount.accountId, candidate.upstreamModel);
+          failureSummary.push({
+            accountId: candidate.account.accountId,
+            code: outcome.code,
+            status: outcome.httpStatus,
+          });
+        } finally {
+          acquired.lease.release();
+        }
+      }
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+
+    const totalDurationMs = Math.max(0, Math.round(this.ctx.clock.monotonicNow() - startMs));
+    const failoverCount = Math.max(0, upstreamAttempts - 1);
+    const finalSkipped = [
+      ...allSkipped,
+      ...rateLimitSkips.map((s) => ({
+        accountId: s.accountId,
+        ...(s.label !== undefined ? { label: s.label } : {}),
+        reason: `${s.reason}(retryAfter=${s.retryAfterSec}s)`,
+      })),
+    ];
+    const finalOutboundSanitized = sanitizeAndTruncateDebugValue(activeOutboundBody, localRedactor);
+
+    // 超时收口
+    if (timedOut) {
+      const errorMessage = `Live 调试请求超时 (${clampedTimeoutMs}ms)`;
+      this.eventBuffer.record({
+        timestamp: this.ctx.clock.isoNow(),
+        path: "/debug/bridge",
+        inboundProtocol: input.inboundProtocol,
+        outboundProtocol: activeOutboundProtocol,
+        ...(plan.group?.groupId ? { groupId: plan.group.groupId } : {}),
+        model: effectiveReq.model,
+        accountId: activeSelected.accountId,
+        strategy,
+        attempts: upstreamAttempts,
+        failoverCount,
+        statusCode: 504,
+        durationMs: totalDurationMs,
+        redactionAction: mwResult.redactionAction,
+        redactionHits: mwResult.redactionHits,
+        errorCode: "DEBUG_TIMEOUT",
+      });
+      return {
+        ok: true,
+        mode: "live",
+        groupId: resolvedGroupId,
+        modelAlias: resolvedModelAlias,
+        inboundProtocol: input.inboundProtocol,
+        strategy,
+        blockedByRedaction: false,
+        redaction: {
+          mode: policyMode,
+          action: mwResult.redactionAction,
+          hits: mwResult.redactionHits,
+        },
+        canonicalIr: sanitizedIr.value,
+        outboundProtocol: activeOutboundProtocol,
+        outboundModel: activeOutboundModel,
+        selectedCandidate: activeSelected,
+        skippedCandidates: finalSkipped,
+        outboundPayload: finalOutboundSanitized.value,
+        truncated: sanitizedIr.truncated || finalOutboundSanitized.truncated,
+        statusCode: 504,
+        durationMs: totalDurationMs,
+        attempts: upstreamAttempts,
+        failoverCount,
+        errorCode: "DEBUG_TIMEOUT",
+        errorMessage,
+      };
+    }
+
+    // 全部候选被限流或故障转移耗尽
+    if (!finalOutcome) {
+      const isRateLimited = upstreamAttempts === 0 && rateLimitSkips.length > 0 && failureSummary.length === 0;
+      const statusCode = isRateLimited ? 429 : failureSummary[failureSummary.length - 1]?.status === 401 ? 401 : 503;
+      const errorCode = isRateLimited ? "RATE_LIMITED" : "ALL_UPSTREAMS_UNAVAILABLE";
+      const summaryParts = [
+        ...failureSummary.map((f) => `${f.accountId}:${f.code}(${f.status})`),
+        ...rateLimitSkips.map((s) => `${s.accountId}:${s.reason}(429)`),
+      ];
+      const errorMessage = localRedactor.redactString(
+        isRateLimited
+          ? `所有可用成员均触发本地限流 (${summaryParts.join(", ")})`
+          : `所有候选账号不可用: ${summaryParts.join("; ")}`,
+      );
+      this.eventBuffer.record({
+        timestamp: this.ctx.clock.isoNow(),
+        path: "/debug/bridge",
+        inboundProtocol: input.inboundProtocol,
+        ...(plan.group?.groupId ? { groupId: plan.group.groupId } : {}),
+        model: effectiveReq.model,
+        strategy,
+        attempts: upstreamAttempts,
+        failoverCount,
+        statusCode,
+        durationMs: totalDurationMs,
+        redactionAction: mwResult.redactionAction,
+        redactionHits: mwResult.redactionHits,
+        errorCode,
+      });
+      return {
+        ok: true,
+        mode: "live",
+        groupId: resolvedGroupId,
+        modelAlias: resolvedModelAlias,
+        inboundProtocol: input.inboundProtocol,
+        strategy,
+        blockedByRedaction: false,
+        redaction: {
+          mode: policyMode,
+          action: mwResult.redactionAction,
+          hits: mwResult.redactionHits,
+        },
+        canonicalIr: sanitizedIr.value,
+        outboundProtocol: activeOutboundProtocol,
+        outboundModel: activeOutboundModel,
+        selectedCandidate: activeSelected,
+        skippedCandidates: finalSkipped,
+        outboundPayload: finalOutboundSanitized.value,
+        truncated: sanitizedIr.truncated || finalOutboundSanitized.truncated,
+        statusCode,
+        durationMs: totalDurationMs,
+        attempts: upstreamAttempts,
+        failoverCount,
+        errorCode,
+        errorMessage,
+      };
+    }
+
+    // 解析捕获的客户端响应（流式 SSE 聚合成可读事件与文本摘要；非流式解析为脱敏 JSON 对象）
+    const rawRespText = captureRes.getBodyText();
+    const contentType = captureRes.headers["content-type"] ?? "";
+    let parsedClientResponse: unknown;
+    let resolvedUsage: CanonicalUsage | undefined = finalOutcome.usage;
+
+    if (effectiveReq.stream && contentType.includes("text/event-stream")) {
+      const sseSummary = parseLiveSseSummary(input.inboundProtocol, rawRespText);
+      parsedClientResponse = sseSummary.summary;
+      if (!resolvedUsage && sseSummary.usage) {
+        resolvedUsage = sseSummary.usage;
+      }
+    } else if (rawRespText.trim().length > 0) {
+      try {
+        parsedClientResponse = JSON.parse(rawRespText) as unknown;
+      } catch {
+        parsedClientResponse = rawRespText;
+      }
+    }
+
+    const sanitizedResp =
+      parsedClientResponse !== undefined
+        ? sanitizeAndTruncateDebugValue(parsedClientResponse, localRedactor)
+        : { value: undefined, truncated: false };
+
+    const safeErrorCode = finalOutcome.errorCode ? localRedactor.redactString(finalOutcome.errorCode) : undefined;
+    const safeErrorMessage =
+      finalOutcome.statusCode >= 400 && rawRespText
+        ? truncateUtf8String(localRedactor.redactString(rawRespText), 1024).value
+        : undefined;
+
+    this.eventBuffer.record({
+      timestamp: this.ctx.clock.isoNow(),
+      path: "/debug/bridge",
+      inboundProtocol: input.inboundProtocol,
+      outboundProtocol: activeOutboundProtocol,
+      ...(plan.group?.groupId ? { groupId: plan.group.groupId } : {}),
+      model: effectiveReq.model,
+      accountId: activeSelected.accountId,
+      strategy,
+      attempts: upstreamAttempts,
+      failoverCount,
+      statusCode: finalOutcome.statusCode,
+      ...(finalOutcome.ttftMs !== undefined ? { ttftMs: finalOutcome.ttftMs } : {}),
+      durationMs: totalDurationMs,
+      redactionAction: mwResult.redactionAction,
+      redactionHits: mwResult.redactionHits,
+      ...(safeErrorCode ? { errorCode: safeErrorCode } : {}),
+    });
+
+    return {
+      ok: true,
+      mode: "live",
+      groupId: resolvedGroupId,
+      modelAlias: resolvedModelAlias,
+      inboundProtocol: input.inboundProtocol,
+      strategy,
+      blockedByRedaction: false,
+      redaction: {
+        mode: policyMode,
+        action: mwResult.redactionAction,
+        hits: mwResult.redactionHits,
+      },
+      canonicalIr: sanitizedIr.value,
+      outboundProtocol: activeOutboundProtocol,
+      outboundModel: activeOutboundModel,
+      selectedCandidate: activeSelected,
+      skippedCandidates: finalSkipped,
+      outboundPayload: finalOutboundSanitized.value,
+      truncated: sanitizedIr.truncated || finalOutboundSanitized.truncated || sanitizedResp.truncated || captureRes.truncatedCapture,
+      statusCode: finalOutcome.statusCode,
+      ...(finalOutcome.ttftMs !== undefined ? { ttftMs: Math.max(0, Math.round(finalOutcome.ttftMs)) } : {}),
+      durationMs: totalDurationMs,
+      attempts: upstreamAttempts,
+      failoverCount,
+      ...(sanitizedResp.value !== undefined ? { clientResponse: sanitizedResp.value } : {}),
+      ...(resolvedUsage !== undefined ? { usage: resolvedUsage } : {}),
+      ...(safeErrorCode ? { errorCode: safeErrorCode } : {}),
+      ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {}),
+    };
   }
 }

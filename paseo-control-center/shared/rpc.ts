@@ -675,6 +675,82 @@ export const providersGatewayEventsRpc = defineRpc({ // 读取轻量内存态网
   }),
 });
 
+export const DebugBridgeCandidateSchema = z.object({ // P4-A：调试台选中的候选账号与上游模型摘要
+  accountId: z.string(),
+  label: z.string(),
+  protocol: ProviderProtocolSchema,
+  upstreamModel: z.string(),
+});
+
+export const DebugBridgeSkippedCandidateSchema = z.object({ // P4-A：调试台跳过的候选账号及原因摘要
+  accountId: z.string(),
+  label: z.string().optional(),
+  reason: z.string(),
+});
+
+export const DebugBridgeUsageSchema = z.object({ // P4-A：调试台 Live 归一化 Token 用量（含缓存与推理细分）
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  cachedTokens: z.number().int().nonnegative().optional(),
+  cacheCreationTokens: z.number().int().nonnegative().optional(),
+  reasoningTokens: z.number().int().nonnegative().optional(),
+});
+
+export const providersDebugBridgeRpc = defineRpc({ // P4-A：协议转换调试台（Dry-Run 零副作用全链路演练 + Live Run 受控真实试跑）
+  name: "pcc.providers.debug_bridge",
+  input: z.object({
+    inboundProtocol: ProviderProtocolSchema,
+    groupId: z.string().trim().min(1),
+    mode: z.enum(["dry_run", "live"]).default("dry_run"),
+    payload: z.record(z.string(), z.unknown()),
+    timeoutMs: z.number().finite().optional(), // Live 模式超时预算（服务端默认 30_000，钳制在 1_000..60_000）
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      mode: z.enum(["dry_run", "live"]),
+      groupId: z.string(),
+      modelAlias: z.string(),
+      inboundProtocol: ProviderProtocolSchema,
+      strategy: RoutingStrategySchema.optional(),
+      blockedByRedaction: z.boolean(),
+      redaction: z.object({
+        mode: OutboundRedactionModeSchema,
+        action: OutboundRedactionModeSchema,
+        hits: z.number().int().nonnegative(),
+      }),
+      canonicalIr: z.unknown().optional(),
+      outboundProtocol: ProviderProtocolSchema.optional(),
+      outboundModel: z.string().optional(),
+      selectedCandidate: DebugBridgeCandidateSchema.optional(),
+      skippedCandidates: z.array(DebugBridgeSkippedCandidateSchema),
+      outboundPayload: z.unknown().optional(),
+      validationError: z
+        .object({
+          code: z.string(),
+          message: z.string(),
+        })
+        .optional(),
+      truncated: z.boolean(),
+      statusCode: z.number().int().nonnegative().optional(),
+      ttftMs: z.number().nonnegative().optional(),
+      durationMs: z.number().nonnegative().optional(),
+      attempts: z.number().int().nonnegative().optional(),
+      failoverCount: z.number().int().nonnegative().optional(),
+      clientResponse: z.unknown().optional(),
+      usage: DebugBridgeUsageSchema.optional(),
+      errorCode: z.string().optional(),
+      errorMessage: z.string().optional(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.string(),
+      message: z.string(),
+    }),
+  ]),
+});
+
 // ==================== 4. MCP Hub 与 Magpie 导入契约（M2 接管实现，T0 冻结签名） ====================
 
 export const McpServerInputSchema = z.object({ // MCP 上游服务定义入参
@@ -816,6 +892,55 @@ export const mcpProbeDraftRpc = defineRpc({ // B1a：零落盘临时 MCP 握手�
     estimatedUtf8Bytes: z.number().int().nonnegative(),
     errorCode: z.string().optional(),
     error: z.string().optional(),
+  }),
+});
+
+export const McpToolSchemaViewSchema = z.object({ // P4-A：单条脱敏 MCP 工具元数据（含完整 inputSchema 供调试台动态表单渲染）
+  name: z.string().min(1),
+  description: z.string().optional(),
+  inputSchema: z.record(z.string(), z.unknown()).optional(),
+});
+export type McpToolSchemaView = z.infer<typeof McpToolSchemaViewSchema>;
+
+export const mcpListToolSchemasRpc = defineRpc({ // P4-A：读取已启用 MCP 上游的完整工具元数据列表（绝不绕过 disabled）
+  name: "pcc.mcp.list_tool_schemas",
+  input: z.object({
+    serverId: z.string().trim().min(1),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      serverId: z.string().min(1),
+      enabled: z.boolean(),
+      status: z.enum(["ready", "connecting", "degraded", "offline", "disabled"]),
+      configRevision: z.number().int().nonnegative(),
+      tools: z.array(McpToolSchemaViewSchema),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.enum(["SERVER_NOT_FOUND", "SERVER_DISABLED", "MCP_CREDENTIALS_REQUIRED", "DISCOVERY_FAILED"]),
+      message: z.string().min(1),
+    }),
+  ]),
+});
+
+export const mcpCallToolRpc = defineRpc({ // P4-A：通过管理面受控试调已注册且已启用的 MCP 工具（超时上限+脱敏+64KB截断）
+  name: "pcc.mcp.call_tool",
+  input: z.object({
+    serverId: z.string().trim().min(1),
+    toolName: z.string().trim().min(1),
+    args: z.record(z.string(), z.unknown()).optional(),
+    timeoutMs: z.number().finite().optional(), // 默认 30_000，服务端钳制在 1_000..60_000
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    durationMs: z.number().nonnegative(),
+    isError: z.boolean(),
+    content: z.array(z.unknown()),
+    rawText: z.string(),
+    truncated: z.boolean(),
+    errorCode: z.string().optional(),
+    errorMessage: z.string().optional(),
   }),
 });
 
@@ -1379,9 +1504,12 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   providersToggleGroup: providersToggleGroupRpc, // B1a：导出轻量启停路由组 RPC
   providersPreviewGroup: providersPreviewGroupRpc, // B1a：导出只读路由组干跑预览 RPC
   providersGatewayEvents: providersGatewayEventsRpc,
+  providersDebugBridge: providersDebugBridgeRpc, // P4-A：导出协议转换调试台 RPC
   mcpList: mcpListRpc,
   mcpGetServer: mcpGetServerRpc, // B1a：导出脱敏 MCP 单服务配置读取 RPC
   mcpProbeDraft: mcpProbeDraftRpc, // B1a：导出零落盘 MCP 草稿探测 RPC
+  mcpListToolSchemas: mcpListToolSchemasRpc, // P4-A：导出 MCP 工具元数据列表 RPC
+  mcpCallTool: mcpCallToolRpc, // P4-A：导出受控 MCP 工具调试调用 RPC
   mcpUpsertServer: mcpUpsertServerRpc,
   mcpSetServerEnabled: mcpSetServerEnabledRpc, // B1a：收敛既有启停 RPC 至 pccContracts（保留独立导出向后兼容）
   mcpDeleteServer: mcpDeleteServerRpc,

@@ -14,6 +14,7 @@ import {
   providersDeleteAccountRpc,
   providersDeleteGroupRpc,
   providersDiscoverModelsRpc,
+  providersDebugBridgeRpc, // P4-A：协议转换调试台 RPC
   providersGatewayEventsRpc,
   providersListRpc,
   providersPreviewGroupRpc, // B1a：只读路由组干跑预览 RPC
@@ -1135,6 +1136,13 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       capacity: gateway ? gateway.eventBuffer.capacity : 100,
       events: gateway ? gateway.getRecentEvents(input) : [],
     };
+  });
+
+  server.handle(providersDebugBridgeRpc, async (input) => { // 7.6 P4-A 协议转换调试台（Dry-Run / Live Run）
+    if (!gateway) {
+      return { ok: false as const, code: "GATEWAY_NOT_READY", message: "本地网关实例尚未就绪" };
+    }
+    return gateway.debugBridge(input);
   });
 
   // ==================== OAuth 四条管理面 RPC ====================

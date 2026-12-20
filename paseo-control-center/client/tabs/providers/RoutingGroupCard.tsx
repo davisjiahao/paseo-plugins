@@ -33,6 +33,7 @@ export interface RoutingGroupCardProps { // 路由组卡片外部属性
   readonly isTesting: boolean;
   readonly onTestDryRun: (group: RoutingGroupView) => void;
   readonly onProbeFirst: (group: RoutingGroupView) => void;
+  readonly onOpenPlayground?: (group: RoutingGroupView) => void;
   readonly onEdit: (group: RoutingGroupView) => void;
   readonly onToggleDisabled: (group: RoutingGroupView) => void;
   readonly onDelete: (group: RoutingGroupView) => void;
@@ -79,6 +80,7 @@ export function RoutingGroupCard({
   isTesting,
   onTestDryRun,
   onProbeFirst,
+  onOpenPlayground,
   onEdit,
   onToggleDisabled,
   onDelete,
@@ -337,6 +339,24 @@ export function RoutingGroupCard({
             <Icon name="Activity" size={12} color={theme.colors.foregroundMuted} />
             <Text style={[groupCardStyles.btnText, { color: theme.colors.foreground }]}>实探首候选</Text>
           </Pressable>
+
+          {onOpenPlayground ? (
+            <Pressable
+              testID={`pcc-group-playground-${group.groupId}`}
+              accessibilityRole="button"
+              onPress={() => onOpenPlayground(group)}
+              style={({ pressed }) => [
+                groupCardStyles.secondarySoftBtn,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  opacity: pressed ? 0.8 : 1,
+                },
+              ]}
+            >
+              <Icon name="Terminal" size={12} color={theme.colors.accent} />
+              <Text style={[groupCardStyles.btnText, { color: theme.colors.foreground }]}>协议调试</Text>
+            </Pressable>
+          ) : null}
         </View>
 
         <View style={groupCardStyles.footerRight}>

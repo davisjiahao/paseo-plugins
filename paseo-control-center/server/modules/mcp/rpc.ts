@@ -1,14 +1,17 @@
-import { hasNonBlankSecret, isEnvPlaceholderValue, isSensitiveConfigKey } from "../../core/redactor"; // 普通编辑保留可解析的纯环境引用，get_server/probe_draft 复用敏感键与非空校验
+import { hasNonBlankSecret, isEnvPlaceholderValue, isSensitiveConfigKey, type Redactor } from "../../core/redactor"; // 普通编辑保留可解析的纯环境引用，get_server/probe_draft/call_tool 复用敏感键与脱敏器
+import { GATEWAY_TOKEN_SECRET_REF } from "../../../shared/constants"; // 引入本地网关 Token 固定引用键以防调试输出泄露
 import { resolveMcpServerCredentials } from "./credentials"; // 管理面与连接池共用凭据解析
 import { redactMcpUrl } from "./inline-credentials"; // 历史 URL 输出前按结构脱敏
 import { deleteUnreferencedMcpSecrets, runWithMcpWriteLock, stageMcpSecret } from "./write-lock"; // 对配置与 Vault 使用同一写边界
 import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 Magpie 3425 URL 检测纯函数
 import {
+  mcpCallToolRpc, // P4-A：受控 MCP 工具调试调用
   mcpDeleteServerRpc,
   mcpGetServerRpc, // B1a：只读获取单个 MCP 上游脱敏配置
   mcpImportMagpieApplyRpc,
   mcpImportMagpiePreviewRpc,
   mcpListRpc,
+  mcpListToolSchemasRpc, // P4-A：读取已启用 MCP 上游完整工具元数据
   mcpProbeDraftRpc, // B1a：零落盘 MCP 草稿探测
   mcpRestartServerRpc,
   mcpSetEndpointModeRpc,
@@ -74,6 +77,164 @@ function hasMcpTargetChanged( // 判定草稿探测相对已有 MCP 上游是否
   } catch {
     return true; // 任一 URL 无法安全解析时保守拒绝复用旧 Vault 凭据
   }
+}
+
+const MCP_CALL_TOOL_DEFAULT_TIMEOUT_MS = 30_000; // P4-A MCP 工具调试调用默认超时（30s）
+const MCP_CALL_TOOL_MIN_TIMEOUT_MS = 1_000; // P4-A MCP 工具调试调用最小超时（1s）
+const MCP_CALL_TOOL_MAX_TIMEOUT_MS = 60_000; // P4-A MCP 工具调试调用最大超时（60s）
+const MCP_CALL_TOOL_MAX_OUTPUT_BYTES = 64 * 1024; // P4-A MCP 工具调试输出安全截断上限（64KB）
+
+function safeMcpSliceWithoutBrokenSurrogate(text: string, end: number): string { // 避免在 UTF-16 高代理处拆断导致非法 Unicode
+  let len = Math.max(0, Math.min(end, text.length));
+  if (len > 0) {
+    const code = text.charCodeAt(len - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      len -= 1;
+    }
+  }
+  return text.slice(0, len);
+}
+
+function fitMcpTextBySerializedJsonBytes<T>( // 对最终 JSON.stringify 产物做二分截断定界，严格计入转义膨胀与包装字节
+  text: string,
+  maxBytes: number,
+  buildCandidate: (slice: string) => T,
+): { value: T; slice: string; truncated: boolean } {
+  const fullCandidate = buildCandidate(text);
+  if (Buffer.byteLength(JSON.stringify(fullCandidate) ?? "", "utf8") <= maxBytes) {
+    return { value: fullCandidate, slice: text, truncated: false };
+  }
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    const candidateSlice = safeMcpSliceWithoutBrokenSurrogate(text, mid);
+    const candidate = buildCandidate(candidateSlice);
+    if (Buffer.byteLength(JSON.stringify(candidate) ?? "", "utf8") <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const finalSlice = safeMcpSliceWithoutBrokenSurrogate(text, low);
+  return {
+    value: buildCandidate(finalSlice),
+    slice: finalSlice,
+    truncated: true,
+  };
+}
+
+function buildMcpDebugRedactor(ctx: ModuleContext, server: McpStoredServer): Redactor { // 派生独立脱敏器并登记该上游全部已解析凭据与本地网关 Token
+  const localRedactor = ctx.redactor.clone();
+  const gatewayToken = ctx.secrets.get(GATEWAY_TOKEN_SECRET_REF);
+  if (gatewayToken) localRedactor.registerSecret(gatewayToken);
+  const resolved = resolveMcpServerCredentials(server, ctx.secrets, ctx.paths.getEnv());
+  const registerWithBearer = (val: string | undefined) => {
+    if (!hasNonBlankSecret(val)) return;
+    localRedactor.registerSecret(val);
+    const authMatch = /^(?:Bearer|Basic)\s+(.+)$/i.exec(val.trim());
+    if (authMatch?.[1]) {
+      localRedactor.registerSecret(authMatch[1]);
+    }
+  };
+  for (const [k, v] of Object.entries(resolved.env)) {
+    if (Object.hasOwn(server.envSecretRefs ?? {}, k) || isSensitiveKeyValue(k, v) || isSensitiveConfigKey(k)) {
+      registerWithBearer(v);
+    }
+  }
+  for (const v of Object.values(resolved.headers)) {
+    registerWithBearer(v);
+  }
+  return localRedactor;
+}
+
+function sanitizeMcpCallOutput( // 脱敏并按 64KB UTF-8 截断 MCP 工具返回内容与纯文本摘要
+  rawContent: readonly unknown[],
+  structuredContent: unknown,
+  redactor: Redactor,
+): { content: unknown[]; rawText: string; truncated: boolean } {
+  let truncated = false;
+  const redactedItems = rawContent.map((item) => redactor.redactUnknown(item));
+  const textFragments: string[] = [];
+  for (const item of redactedItems) {
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>;
+      if (rec.type === "text" && typeof rec.text === "string") {
+        textFragments.push(rec.text);
+        continue;
+      }
+    }
+    if (typeof item === "string") {
+      textFragments.push(item);
+    } else {
+      try {
+        textFragments.push(JSON.stringify(item));
+      } catch {
+        textFragments.push(String(item));
+      }
+    }
+  }
+  if (textFragments.length === 0 && structuredContent !== undefined) {
+    const safeStructured = redactor.redactUnknown(structuredContent);
+    try {
+      textFragments.push(JSON.stringify(safeStructured));
+    } catch {
+      textFragments.push(redactor.redactString(String(safeStructured)));
+    }
+  }
+
+  const rawTextRes = fitMcpTextBySerializedJsonBytes(
+    textFragments.join("\n"),
+    MCP_CALL_TOOL_MAX_OUTPUT_BYTES,
+    (slice) => slice,
+  );
+  if (rawTextRes.truncated) truncated = true;
+
+  const minTruncatedItemBytes = Buffer.byteLength(
+    JSON.stringify({ type: "text", text: "", truncated: true }),
+    "utf8",
+  );
+  const safeContent: unknown[] = [];
+  let usedContentBytes = 2; // 初始空数组 "[]" 的 UTF-8 字节数
+  for (const item of redactedItems) {
+    const itemSerialized = JSON.stringify(item) ?? "null";
+    const itemBytes = Buffer.byteLength(itemSerialized, "utf8");
+    const separatorBytes = safeContent.length === 0 ? 0 : 1; // 非首项需计入数组分隔逗号 ","
+    const remaining = MCP_CALL_TOOL_MAX_OUTPUT_BYTES - usedContentBytes - separatorBytes;
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    if (itemBytes <= remaining) {
+      safeContent.push(item);
+      usedContentBytes += separatorBytes + itemBytes;
+      continue;
+    }
+    // 剩余字节连最小包装壳都放不下，或已有前置项且余量不足以放有意义片段时直接终止，绝不超限
+    if (remaining < minTruncatedItemBytes || (safeContent.length > 0 && remaining < minTruncatedItemBytes + 16)) {
+      truncated = true;
+      break;
+    }
+    // 不展开 item 上未知的超大附加字段，仅截取文本正文并按最终 JSON.stringify 字节严格定界
+    const sourceText =
+      item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      (item as { type?: unknown }).type === "text" &&
+      typeof (item as { text?: unknown }).text === "string"
+        ? (item as { text: string }).text
+        : itemSerialized;
+    const fitted = fitMcpTextBySerializedJsonBytes(sourceText, remaining, (slice) => ({
+      type: "text" as const,
+      text: slice,
+      truncated: true as const,
+    }));
+    safeContent.push(fitted.value);
+    truncated = true;
+    break;
+  }
+
+  return { content: safeContent, rawText: rawTextRes.value, truncated };
 }
 
 export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Plugin Server 注册全部 pcc.mcp.* RPC
@@ -660,6 +821,152 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
         ok: false as const,
         code: "MAGPIE_IMPORT_FAILED",
         message: ctx.redactor.redactString((err as Error)?.message ?? "Magpie 导入失败"),
+      };
+    }
+  });
+
+  // 9. pcc.mcp.list_tool_schemas：读取已注册且已启用 MCP 上游的完整工具元数据（含 inputSchema），严禁绕过 disabled
+  ctx.server.handle(mcpListToolSchemasRpc, async (input) => {
+    const cfg = normalizeMcpStoredConfig(ctx.config.read<unknown>("mcp"));
+    const server = cfg.servers.find((s) => s.serverId === input.serverId);
+    if (!server) {
+      return {
+        ok: false as const,
+        code: "SERVER_NOT_FOUND" as const,
+        message: `未找到 MCP 上游 '${input.serverId}'`,
+      };
+    }
+    if (!server.enabled) {
+      return {
+        ok: false as const,
+        code: "SERVER_DISABLED" as const,
+        message: `MCP 上游 '${input.serverId}' 已停用，请先启用后再拉取工具元数据`,
+      };
+    }
+    if (missingCredentials(server).length > 0) {
+      return {
+        ok: false as const,
+        code: "MCP_CREDENTIALS_REQUIRED" as const,
+        message: "请先补齐该上游缺失的凭据",
+      };
+    }
+
+    const localRedactor = buildMcpDebugRedactor(ctx, server);
+    const cached = cache.get(server.serverId);
+    if (!cached || cached.configRevision !== server.configRevision) {
+      try {
+        await pool.ensureConnectedAndSynced(server, { forceRefreshTools: false });
+      } catch (err) {
+        return {
+          ok: false as const,
+          code: "DISCOVERY_FAILED" as const,
+          message: localRedactor.redactString((err as Error)?.message ?? "拉取 MCP 工具元数据失败"),
+        };
+      }
+    }
+
+    const runtime = pool.getRuntimeState(server.serverId, server.enabled);
+    const rawTools = cache.getTools(server.serverId, server.configRevision);
+    const tools = rawTools.map((tool) => ({
+      name: localRedactor.redactString(tool.name),
+      ...(tool.description !== undefined ? { description: localRedactor.redactString(tool.description) } : {}),
+      ...(tool.inputSchema !== undefined
+        ? { inputSchema: localRedactor.redactUnknown(tool.inputSchema) as Record<string, unknown> }
+        : {}),
+    }));
+
+    return {
+      ok: true as const,
+      serverId: server.serverId,
+      enabled: server.enabled,
+      status: runtime.status,
+      configRevision: server.configRevision,
+      tools,
+    };
+  });
+
+  // 10. pcc.mcp.call_tool：受控试调已注册且已启用的 MCP 工具（严格校验配置/启停、钳制超时、全输出脱敏与 64KB 截断）
+  ctx.server.handle(mcpCallToolRpc, async (input) => {
+    const startMs = ctx.clock.monotonicNow();
+    const elapsedMs = () => Math.max(0, Math.round(ctx.clock.monotonicNow() - startMs));
+    const cfg = normalizeMcpStoredConfig(ctx.config.read<unknown>("mcp"));
+    const server = cfg.servers.find((s) => s.serverId === input.serverId);
+    if (!server) {
+      return {
+        ok: false,
+        durationMs: elapsedMs(),
+        isError: true,
+        content: [],
+        rawText: "",
+        truncated: false,
+        errorCode: "SERVER_NOT_FOUND",
+        errorMessage: `未找到 MCP 上游 '${input.serverId}'`,
+      };
+    }
+    if (!server.enabled) {
+      return {
+        ok: false,
+        durationMs: elapsedMs(),
+        isError: true,
+        content: [],
+        rawText: "",
+        truncated: false,
+        errorCode: "SERVER_DISABLED",
+        errorMessage: `MCP 上游 '${input.serverId}' 已停用，禁止调用`,
+      };
+    }
+    if (missingCredentials(server).length > 0) {
+      return {
+        ok: false,
+        durationMs: elapsedMs(),
+        isError: true,
+        content: [],
+        rawText: "",
+        truncated: false,
+        errorCode: "MCP_CREDENTIALS_REQUIRED",
+        errorMessage: "请先补齐该上游缺失的凭据",
+      };
+    }
+
+    const localRedactor = buildMcpDebugRedactor(ctx, server);
+    const rawTimeout = input.timeoutMs ?? MCP_CALL_TOOL_DEFAULT_TIMEOUT_MS;
+    const clampedTimeoutMs = Math.min(
+      MCP_CALL_TOOL_MAX_TIMEOUT_MS,
+      Math.max(MCP_CALL_TOOL_MIN_TIMEOUT_MS, Math.trunc(rawTimeout)),
+    );
+
+    try {
+      const result = await pool.callTool(server, input.toolName, input.args ?? {}, { timeoutMs: clampedTimeoutMs });
+      const sanitized = sanitizeMcpCallOutput(
+        Array.isArray(result.content) ? result.content : [],
+        (result as { structuredContent?: unknown }).structuredContent,
+        localRedactor,
+      );
+      return {
+        ok: true,
+        durationMs: elapsedMs(),
+        isError: result.isError === true,
+        content: sanitized.content,
+        rawText: sanitized.rawText,
+        truncated: sanitized.truncated,
+      };
+    } catch (err) {
+      const rawErrMsg = (err as Error)?.message ?? "MCP 工具调用失败";
+      const safeErrMsg = fitMcpTextBySerializedJsonBytes(
+        localRedactor.redactString(rawErrMsg),
+        MCP_CALL_TOOL_MAX_OUTPUT_BYTES,
+        (slice) => slice,
+      );
+      const isTimeout = /timed out|timeout/i.test(rawErrMsg);
+      return {
+        ok: false,
+        durationMs: elapsedMs(),
+        isError: true,
+        content: [],
+        rawText: "",
+        truncated: safeErrMsg.truncated,
+        errorCode: isTimeout ? "CALL_TIMEOUT" : "CALL_FAILED",
+        errorMessage: safeErrMsg.value,
       };
     }
   });
