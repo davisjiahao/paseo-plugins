@@ -143,6 +143,28 @@ export default function contribute(
   let midTurnCleanup: (() => void) | null = null;
   let cachedSettings: ContextHandoffSettings = DEFAULT_SETTINGS;
   let restorePromise: Promise<void> | null = null;
+  // 仅当 restorePendingArchives 成功完成真实存活与 Provider 漂移核验后，才允许主动按启用态全量补写 silent-hooks marker。
+  let restoreCompleted = false;
+  // 记录恢复尚未完成期间收到的启用态同步意图，避免恢复流程内部读到旧禁用配置时丢失最新启用切换。
+  let deferredSilentHooksEnable = false;
+
+  const syncSilentHookMarkersIfAllowed = (active: boolean, logLabel: string) => {
+    if (!active) {
+      deferredSilentHooksEnable = false;
+      void store.syncAllSilentHookMarkers(false).catch((error) => {
+        logger.warn(`[context-handoff] ${logLabel}:`, error);
+      });
+      return;
+    }
+    if (!restoreCompleted) {
+      deferredSilentHooksEnable = true;
+      return;
+    }
+    deferredSilentHooksEnable = false;
+    void store.syncAllSilentHookMarkers(true).catch((error) => {
+      logger.warn(`[context-handoff] ${logLabel}:`, error);
+    });
+  };
 
   // 固定当前插件实例与 handoff-engine 共享的同一 env 对象引用，使保存后原位更新对当前 Daemon 立即生效；业务背景：AC-4/TC-CHTS-14 同引用热生效；影响范围：engineDeps 与 RPC handlers。
   const effectiveEnv: NodeJS.ProcessEnv = overrides?.env ?? process.env;
@@ -245,10 +267,23 @@ export default function contribute(
       midTurnCleanup = startMidTurnProtection(engineDeps, paseo);
     }
     if (!restorePromise) {
-      restorePromise = restorePendingArchives(engineDeps, paseo).catch((error) => {
-        (overrides?.logger ?? console).warn("[context-handoff] 恢复待归档记录失败:", error);
-        restorePromise = null;
-      });
+      deferredSilentHooksEnable = false;
+      restorePromise = restorePendingArchives(engineDeps, paseo)
+        .then(async () => {
+          restoreCompleted = true;
+          if (deferredSilentHooksEnable && cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings)) {
+            deferredSilentHooksEnable = false;
+            await store.syncAllSilentHookMarkers(true).catch((error) => {
+              logger.warn("[context-handoff] 恢复完成后补同步静默交接 Hook marker 失败:", error);
+            });
+          } else {
+            deferredSilentHooksEnable = false;
+          }
+        })
+        .catch((error) => {
+          (overrides?.logger ?? console).warn("[context-handoff] 恢复待归档记录失败:", error);
+          restorePromise = null;
+        });
     }
     return restorePromise;
   };
@@ -264,12 +299,11 @@ export default function contribute(
     .read()
     .then((state) => {
       cachedSettings = extractSettings(state);
-      // 启动预读完成后同步 silent-hooks/<convId>.json（为已有 pendingSilentInPlace 补写 marker，禁用/auto 时清净残留）。
-      void store
-        .syncAllSilentHookMarkers(cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings))
-        .catch((error) => {
-          logger.warn("[context-handoff] 启动同步静默交接 Hook marker 失败:", error);
-        });
+      // 禁用/auto 时立即清理残留 marker；启用时仅在 restorePendingArchives 完成核验后补写，避免重载复活过期 marker。
+      syncSilentHookMarkersIfAllowed(
+        cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings),
+        "启动同步静默交接 Hook marker 失败",
+      );
       // 启动预读完成后检测当前是否生效 AGENT_CTX_* 环境变量覆盖并打印白名单摘要；业务背景：便于确认插件重载后已接管统一阈值配置；影响范围：启动日志。
       const { envOverrides } = resolveEffectiveSettings(
         cachedSettings,
@@ -293,9 +327,10 @@ export default function contribute(
     cachedSettings = extractSettings(state);
     const nextSilentHooksActive = cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings);
     if (nextSilentHooksActive !== prevSilentHooksActive) {
-      void store.syncAllSilentHookMarkers(nextSilentHooksActive).catch((error) => {
-        logger.warn("[context-handoff] 设置变更同步静默交接 Hook marker 失败:", error);
-      });
+      syncSilentHookMarkersIfAllowed(
+        nextSilentHooksActive,
+        "设置变更同步静默交接 Hook marker 失败",
+      );
     }
     if (allowsSilentMainHandoff(cachedSettings) !== prevAllowsSilent || nextSilentHooksActive !== prevSilentHooksActive) {
       broadcastSilentHandoffState();
@@ -427,8 +462,13 @@ export default function contribute(
       searchForkAttachments(engineDeps, input),
     );
 
-    // 注册主会话静默交接状态查询、实时订阅与 A1/B1 操作 RPC。
-    server.handle(getSilentHandoffStateRpc, async () => getSilentHandoffState(engineDeps));
+    // 注册主会话静默交接状态查询、实时订阅与 A1/B1 操作 RPC（ctx.paseo 可用时先触发恢复核验，避免返回未核验的陈旧状态）。
+    server.handle(getSilentHandoffStateRpc, async (_input, ctx) => {
+      if (ctx?.paseo) {
+        await ensureRestored(ctx.paseo as unknown as PaseoServerLike);
+      }
+      return getSilentHandoffState(engineDeps);
+    });
     server.handle(silentHandoffStateSubscription, (_input, ctx) => {
       if (ctx.signal.aborted) return;
       const pushSnapshot = (snapshot: SilentHandoffStateSnapshot) => {
@@ -440,16 +480,26 @@ export default function contribute(
         silentStateSubscribers.delete(pushSnapshot);
       };
       ctx.signal.addEventListener("abort", cleanupSub, { once: true });
-      void getSilentHandoffState(engineDeps)
+      const initialRestore = ctx?.paseo
+        ? ensureRestored(ctx.paseo as unknown as PaseoServerLike)
+        : Promise.resolve();
+      void initialRestore
+        .then(() => getSilentHandoffState(engineDeps))
         .then((snapshot) => pushSnapshot(snapshot))
         .catch(() => undefined);
     });
-    server.handle(resumeSilentNewSessionRpc, async (input, ctx) =>
-      resumeSilentNewSession(engineDeps, input, ctx.paseo as unknown as PaseoServerLike),
-    );
-    server.handle(executeSilentInPlaceHandoffRpc, async (input, ctx) =>
-      executeSilentInPlaceHandoff(engineDeps, input, ctx.paseo as unknown as PaseoServerLike),
-    );
+    server.handle(resumeSilentNewSessionRpc, async (input, ctx) => {
+      if (ctx?.paseo) {
+        await ensureRestored(ctx.paseo as unknown as PaseoServerLike);
+      }
+      return resumeSilentNewSession(engineDeps, input, ctx.paseo as unknown as PaseoServerLike);
+    });
+    server.handle(executeSilentInPlaceHandoffRpc, async (input, ctx) => {
+      if (ctx?.paseo) {
+        await ensureRestored(ctx.paseo as unknown as PaseoServerLike);
+      }
+      return executeSilentInPlaceHandoff(engineDeps, input, ctx.paseo as unknown as PaseoServerLike);
+    });
     server.handle(dismissSilentInPlaceHandoffRpc, async (input) =>
       dismissSilentInPlaceHandoff(engineDeps, input),
     );

@@ -2686,11 +2686,12 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       assert.equal(agyEntry?.hookInterceptSupported, true);
       assert.equal(codexEntry?.hookInterceptSupported, false);
 
-      // 7) index.server.ts settingsHandle.subscribe 切为 auto / enabled=false 时清空全部 marker，再切回 smart 补写
+      // 7) index.server.ts 在完成恢复核验后，settingsHandle.subscribe 切为 auto / enabled=false 时清空全部 marker，再切回 smart 补写
       const subHolder: {
         fn: ((state: { status: "ready"; values: ContextHandoffSettings; revision: string }) => void) | null;
       } = { fn: null };
       const fakeServer = {
+        paseo: { agents: { ref: () => ({}) } },
         registerSettings: () => ({
           read: async () => ({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }, revision: "1" }),
           subscribe: (fn: (state: { status: "ready"; values: ContextHandoffSettings; revision: string }) => void) => {

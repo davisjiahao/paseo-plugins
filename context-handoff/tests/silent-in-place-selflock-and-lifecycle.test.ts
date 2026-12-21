@@ -28,6 +28,7 @@ import { HandoffStateStore } from "../server/state";
 import {
   executeSilentInPlaceHandoffRpc,
   getSilentHandoffStateRpc,
+  silentHandoffStateSubscription,
   type SilentHandoffStateSnapshot,
 } from "../shared/rpc";
 import { DEFAULT_SETTINGS, type ContextHandoffSettings } from "../shared/settings";
@@ -933,6 +934,229 @@ describe("context-handoff 立即切换自锁、生命周期清理、客户端与
         (await store.getAgentState(agentId)).pendingSilentInPlace,
         "进行中的 pendingInPlaceSwitch 期间 agent_update 不得误删 pendingSilentInPlace",
       );
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  it("重载时序回归: 无 server.paseo 时 settingsHandle.read()/subscribe(smart) 不得早于 ensureRestored 复活过期 marker，禁用/auto 立即清理，经 RPC/订阅/Hook 核验后仅补写有效 marker", async () => {
+    const dir = await makeTempDir("ch-reload-marker-timing-");
+    const staleAgentId = "agent-reload-stale";
+    const staleConvId = "11111111-1111-4111-8111-111111111111";
+    const validAgentId = "agent-reload-valid";
+    const validConvId = "22222222-2222-4222-8222-222222222222";
+    const store = new HandoffStateStore(dir);
+    const scheduler = new ArchiveScheduler();
+    const { logger } = makeLogCapture();
+
+    const seedBoth = async () => {
+      await store.updateAgentState(staleAgentId, (prev) => ({
+        ...prev,
+        lastProvider: "antigravity",
+        pendingSilentInPlace: {
+          ...makePendingSilentRecord(),
+          sourceSessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: staleConvId } })}`,
+          sourceProvider: "antigravity",
+        },
+      }));
+      await store.updateAgentState(validAgentId, (prev) => ({
+        ...prev,
+        lastProvider: "antigravity",
+        pendingSilentInPlace: {
+          ...makePendingSilentRecord(),
+          sourceSessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: validConvId } })}`,
+          sourceProvider: "antigravity",
+        },
+      }));
+      await fs.unlink(path.join(store.silentHooksDir, `${staleConvId}.json`)).catch(() => undefined);
+      await fs.unlink(path.join(store.silentHooksDir, `${validConvId}.json`)).catch(() => undefined);
+    };
+
+    const makeReloadFakePaseo = (): PaseoServerLike => {
+      const snaps: Record<string, AgentSnapshotLike> = {
+        [staleAgentId]: makeAgentSnapshot(staleAgentId, {
+          provider: "better-paseo-antigravity",
+          persistence: { sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: staleConvId } })}` },
+        }),
+        [validAgentId]: makeAgentSnapshot(validAgentId, {
+          provider: "antigravity",
+          persistence: { sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: validConvId } })}` },
+        }),
+      };
+      return {
+        agents: {
+          ref(id: string) {
+            return {
+              id,
+              get archivedAt() {
+                return snaps[id]?.archivedAt ?? null;
+              },
+              get activeTurn() {
+                return snaps[id]?.activeTurn ?? null;
+              },
+              get lastUsage() {
+                return snaps[id]?.lastUsage ?? null;
+              },
+              current: () => snaps[id] ?? null,
+              refresh: async () => ({ agent: snaps[id]! }),
+              commands: async () => ({ commands: [] }),
+              queue: { list: async () => ({ held: false, items: [] }) },
+              timeline: {
+                refetch: async () => ({ epoch: "ep-1", entries: [], hasOlder: false, reset: false, staleCursor: false }),
+                append: async () => ({ seq: 1, epoch: "ep-1" }),
+              },
+              send: async () => undefined,
+              archive: async () => undefined,
+            };
+          },
+          create: async () => ({ id: "unused-successor" }),
+        },
+        workspaces: {
+          ref: () => {
+            throw new Error("unexpected workspace ref");
+          },
+        },
+      };
+    };
+
+    const createFakeServer = (initialSettings: ContextHandoffSettings) => {
+      const handlers = new Map<string, (input: unknown, ctx: unknown) => unknown>();
+      const hooks = new Map<string, (payload: unknown, ctx: { paseo: PaseoServerLike }) => unknown>();
+      let subFn: ((state: { status: "ready"; values: ContextHandoffSettings; revision: string }) => void) | null = null;
+      const server: PluginServerContext = {
+        registerSettings: () => ({
+          read: async () => ({ status: "ready" as const, values: initialSettings, revision: "1" }),
+          subscribe: (fn: (state: { status: "ready"; values: ContextHandoffSettings; revision: string }) => void) => {
+            subFn = fn;
+            return () => undefined;
+          },
+        }),
+        handle: (contract: { name: string }, handler: (input: unknown, ctx: unknown) => unknown) => {
+          handlers.set(contract.name, handler);
+        },
+        addHook: (name: string, handler: (payload: unknown, ctx: { paseo: PaseoServerLike }) => unknown) => {
+          hooks.set(name, handler);
+          return () => undefined;
+        },
+      } as unknown as PluginServerContext;
+      return {
+        server,
+        handlers,
+        hooks,
+        emitSettings: (values: ContextHandoffSettings, revision: string) => {
+          assert.ok(subFn, "settingsHandle.subscribe 应已注册");
+          subFn({ status: "ready", values, revision });
+        },
+      };
+    };
+
+    try {
+      // 场景 1: 无 server.paseo 启动（smart），read() 与 subscribe(auto->smart) 均不得复活未核验 marker；
+      // 随后经 getSilentHandoffStateRpc(ctx.paseo) 触发 ensureRestored，清理过期会话并仅补写有效 marker。
+      await seedBoth();
+      const s1 = createFakeServer({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" });
+      const dispose1 = serverContribute(s1.server, { store, scheduler, logger, env: {}, thresholdEnvFile: null });
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        assert.deepEqual(
+          await fs.readdir(store.silentHooksDir),
+          [],
+          "restorePendingArchives 尚未核验前，settingsHandle.read() 不得复活 stale 或未核验 marker",
+        );
+
+        s1.emitSettings({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "auto" }, "2");
+        await new Promise((r) => setTimeout(r, 25));
+        assert.deepEqual(await fs.readdir(store.silentHooksDir), []);
+
+        s1.emitSettings({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }, "3");
+        await new Promise((r) => setTimeout(r, 25));
+        assert.deepEqual(
+          await fs.readdir(store.silentHooksDir),
+          [],
+          "restorePendingArchives 尚未核验前，settingsHandle.subscribe 切回 smart 也不得复活 stale marker",
+        );
+
+        const getStateHandler = s1.handlers.get(getSilentHandoffStateRpc.name);
+        assert.ok(getStateHandler, "get-silent-handoff-state RPC 应已注册");
+
+        // ctx === undefined 时安全降级不抛错
+        await getStateHandler({}, undefined);
+        assert.deepEqual(await fs.readdir(store.silentHooksDir), []);
+
+        // 带 ctx.paseo 的 RPC 触发 ensureRestored，返回已核验状态并仅补写有效 marker
+        const snapshot = (await getStateHandler({}, { paseo: makeReloadFakePaseo() })) as SilentHandoffStateSnapshot;
+        assert.deepEqual(
+          snapshot.pendingInPlace.map((item) => item.agentId),
+          [validAgentId],
+        );
+        assert.equal((await store.getAgentState(staleAgentId)).pendingSilentInPlace, undefined);
+        assert.ok((await store.getAgentState(validAgentId)).pendingSilentInPlace);
+        assert.deepEqual(await fs.readdir(store.silentHooksDir), [`${validConvId}.json`]);
+      } finally {
+        dispose1();
+      }
+
+      // 场景 2: 禁用/auto 模式启动时，即使尚未 ensureRestored，settingsHandle.read() 仍立即清理残留 marker。
+      await store.syncAllSilentHookMarkers(true);
+      await fs.access(path.join(store.silentHooksDir, `${validConvId}.json`));
+      const s2 = createFakeServer({ ...DEFAULT_SETTINGS, enabled: false, mainHandoffTriggerMode: "smart" });
+      const dispose2 = serverContribute(s2.server, { store, scheduler, logger, env: {}, thresholdEnvFile: null });
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        assert.deepEqual(await fs.readdir(store.silentHooksDir), [], "禁用启动时应立即清理全部残留 marker");
+      } finally {
+        dispose2();
+      }
+
+      // 场景 3: silentHandoffStateSubscription 可同步返回并触发 ensureRestored，仅推送已核验状态。
+      await seedBoth();
+      const s3 = createFakeServer({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" });
+      const dispose3 = serverContribute(s3.server, { store, scheduler, logger, env: {}, thresholdEnvFile: null });
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        assert.deepEqual(await fs.readdir(store.silentHooksDir), []);
+
+        const subHandler = s3.handlers.get(silentHandoffStateSubscription.name);
+        assert.ok(subHandler, "silent-handoff-state 订阅应已注册");
+        const pushed: SilentHandoffStateSnapshot[] = [];
+        const ac = new AbortController();
+        const subRet = subHandler({}, {
+          paseo: makeReloadFakePaseo(),
+          signal: ac.signal,
+          push: async (snap: SilentHandoffStateSnapshot) => {
+            pushed.push(snap);
+          },
+        });
+        assert.equal(subRet, undefined, "订阅 handler 不应返回 Promise 以避免立即关闭订阅");
+        await new Promise((r) => setTimeout(r, 40));
+        ac.abort();
+        assert.ok(pushed.length >= 1, "订阅应推送至少一次核验后快照");
+        assert.deepEqual(
+          pushed[pushed.length - 1]!.pendingInPlace.map((item) => item.agentId),
+          [validAgentId],
+        );
+        assert.equal((await store.getAgentState(staleAgentId)).pendingSilentInPlace, undefined);
+        assert.deepEqual(await fs.readdir(store.silentHooksDir), [`${validConvId}.json`]);
+      } finally {
+        dispose3();
+      }
+
+      // 场景 4: 生命周期 hook（agent.turn.before）触发 ensureRestored 后，清理过期会话并仅补写有效 marker。
+      await seedBoth();
+      const s4 = createFakeServer({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" });
+      const dispose4 = serverContribute(s4.server, { store, scheduler, logger, env: {}, thresholdEnvFile: null });
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        assert.deepEqual(await fs.readdir(store.silentHooksDir), []);
+        const beforeHook = s4.hooks.get("agent.turn.before");
+        assert.ok(beforeHook, "agent.turn.before 钩子应已注册");
+        await beforeHook({}, { paseo: makeReloadFakePaseo() });
+        assert.equal((await store.getAgentState(staleAgentId)).pendingSilentInPlace, undefined);
+        assert.ok((await store.getAgentState(validAgentId)).pendingSilentInPlace);
+        assert.deepEqual(await fs.readdir(store.silentHooksDir), [`${validConvId}.json`]);
+      } finally {
+        dispose4();
+      }
     } finally {
       scheduler.dispose();
     }
