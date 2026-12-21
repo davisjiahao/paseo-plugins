@@ -717,8 +717,10 @@ export class UpstreamPool { // 共享 MCP 上游连接池（按 serverId 单实�
     }
     const existing = this.runtimeStates.get(serverId); // 读内存运行态
     if (existing) return { ...existing }; // 返回副本防外部篡改
+    const cached = this.cache.has(serverId);
     return {
-      status: this.cache.has(serverId) ? "ready" : "offline", // 有缓存且未出错视为就绪，否则待连接
+      status: cached ? "ready" : "offline", // 有缓存且未出错视为就绪，否则冷启动待连接
+      ...(!cached ? { lazyStandby: true } : {}),
       lastError: null,
       reconnectAttempts: 0,
       lastUsedAt: 0,

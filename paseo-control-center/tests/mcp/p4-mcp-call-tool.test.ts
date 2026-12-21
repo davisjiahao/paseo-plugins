@@ -420,4 +420,104 @@ describe("P4-A · pcc.mcp.list_tool_schemas & pcc.mcp.call_tool", () => {
       await secretServer.close();
     }
   });
+
+  it("P4-QA/3 · 冷启动 MCP 服务 lazyStandby 标记随建连成功/失败与停用态正确切换", async () => {
+    const httpFixture = await createHttpMcpFixture({
+      serverId: "cold-ok",
+      toolName: "ping_cold",
+    });
+    const deadServer = http.createServer((_req, res) => res.end());
+    await new Promise<void>((resolve) => deadServer.listen(0, "127.0.0.1", () => resolve()));
+    const deadPort = (deadServer.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => deadServer.close(() => resolve()));
+
+    const sandbox = await createTestSandbox({ initialIsoTime: "2026-12-20T00:00:00Z" });
+    try {
+      const runtime = sandbox.createServer({
+        initialPort: 0,
+        modules: [registerMcpModule],
+      });
+      await runtime.readyPromise;
+      // 直接写入初始持久化配置模拟重启后冷启动（无内存 runtimeStates、无工具缓存）
+      await runtime.ctx.config.update("mcp", () => ({
+        servers: [
+          {
+            serverId: "cold-ok",
+            name: "Cold OK MCP",
+            transport: "http",
+            enabled: true,
+            url: httpFixture.url,
+            configRevision: 1,
+            dependsOnMagpie: false,
+            source: "manual",
+          },
+          {
+            serverId: "cold-fail",
+            name: "Cold Fail MCP",
+            transport: "http",
+            enabled: true,
+            url: `http://127.0.0.1:${deadPort}/mcp`,
+            configRevision: 1,
+            dependsOnMagpie: false,
+            source: "manual",
+          },
+          {
+            serverId: "cold-disabled",
+            name: "Cold Disabled MCP",
+            transport: "http",
+            enabled: false,
+            url: httpFixture.url,
+            configRevision: 1,
+            dependsOnMagpie: false,
+            source: "manual",
+          },
+        ],
+        endpoints: {},
+      }));
+
+      const rpc = <T = any>(name: string, input: unknown) => sandbox.host.invokeRpc<unknown, T>(name, input);
+      const findServer = async (id: string) => {
+        const list = await rpc<{ ok: true; servers: Array<Record<string, unknown>> }>("pcc.mcp.list", {});
+        return list.servers.find((s) => s.serverId === id)!;
+      };
+
+      // 1. 冷启动启用服务返回 offline + lazyStandby: true；停用服务不标 lazyStandby
+      const initialOk = await findServer("cold-ok");
+      assert.equal(initialOk.status, "offline");
+      assert.equal(initialOk.lazyStandby, true);
+      assert.equal(initialOk.lastError, null);
+
+      const initialFail = await findServer("cold-fail");
+      assert.equal(initialFail.status, "offline");
+      assert.equal(initialFail.lazyStandby, true);
+
+      const initialDisabled = await findServer("cold-disabled");
+      assert.equal(initialDisabled.status, "disabled");
+      assert.equal(initialDisabled.lazyStandby, undefined);
+
+      // 2. list_tool_schemas 建连成功后返回 ready 且无 lazyStandby
+      const schemasOk = await rpc("pcc.mcp.list_tool_schemas", { serverId: "cold-ok" });
+      assert.equal(schemasOk.ok, true);
+      const afterOk = await findServer("cold-ok");
+      assert.equal(afterOk.status, "ready");
+      assert.equal(afterOk.lazyStandby, undefined);
+
+      // 3. 建连失败后返回 offline、lastError 非空且无 lazyStandby
+      const schemasFail = await rpc("pcc.mcp.list_tool_schemas", { serverId: "cold-fail" });
+      assert.equal(schemasFail.ok, false);
+      const afterFail = await findServer("cold-fail");
+      assert.equal(afterFail.status, "offline");
+      assert.equal(typeof afterFail.lastError, "string");
+      assert.ok((afterFail.lastError as string).length > 0);
+      assert.equal(afterFail.lazyStandby, undefined);
+
+      // 4. 停用服务始终无 lazyStandby
+      const afterDisabled = await findServer("cold-disabled");
+      assert.equal(afterDisabled.status, "disabled");
+      assert.equal(afterDisabled.lazyStandby, undefined);
+    } finally {
+      await sandbox.cleanup();
+      await httpFixture.close();
+    }
+  });
 });

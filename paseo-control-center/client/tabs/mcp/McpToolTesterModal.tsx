@@ -892,9 +892,15 @@ export function McpToolTesterModal({
                     { backgroundColor: theme.colors.surface0, borderColor: derived.borderSubtle },
                   ]}
                 >
-                  <Text selectable style={[styles.codeText, { color: theme.colors.foreground }]}>
-                    {activeOutputString}
-                  </Text>
+                  <ScrollView
+                    nestedScrollEnabled
+                    style={styles.codeBoxScroll}
+                    contentContainerStyle={styles.codeBoxContent}
+                  >
+                    <Text selectable style={[styles.codeText, { color: theme.colors.foreground }]}>
+                      {activeOutputString}
+                    </Text>
+                  </ScrollView>
                 </View>
               </View>
             ) : null}
@@ -1118,6 +1124,13 @@ const styles = StyleSheet.create({
   codeBox: {
     borderRadius: PCC_RADIUS.control,
     borderWidth: 1,
+    maxHeight: 340,
+    overflow: "hidden",
+  },
+  codeBoxScroll: {
+    maxHeight: 338,
+  },
+  codeBoxContent: {
     padding: 10,
   },
   codeText: {

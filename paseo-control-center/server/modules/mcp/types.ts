@@ -64,6 +64,7 @@ export interface McpCacheDocument { // mcp-cache.json 顶层持久化文档
 
 export interface McpServerRuntimeSnapshot { // 上游连接池内存运行态快照（供 RPC 与 UI 展示）
   status: McpServerRuntimeStatus; // 当前运行态（严格保持 McpServerViewSchema 5 态兼容）
+  readonly lazyStandby?: boolean; // 冷启动尚未尝试建连且无缓存时的待连接标记（向后兼容）
   lastError: string | null; // 经 Redactor 脱敏后的最近错误摘要
   reconnectAttempts: number; // 当前连续失败重连次数
   reconnecting?: boolean; // 内部退避重连进行中标记（对外仍以 5 态 degraded/connecting 展示）

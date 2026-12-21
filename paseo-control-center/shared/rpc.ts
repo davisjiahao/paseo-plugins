@@ -791,6 +791,7 @@ export const McpServerViewSchema = z.object({ // 脱敏后的 MCP 上游视图
   url: z.string().optional(),
   command: z.string().optional(),
   status: z.enum(["ready", "connecting", "degraded", "offline", "disabled"]),
+  lazyStandby: z.boolean().optional(), // 冷启动尚未尝试建连且无故障/缓存时的向后兼容待连接标记
   configRevision: z.number().int().nonnegative(),
   toolCount: z.number().int().nonnegative(),
   toolNames: z.array(z.string()).optional(), // 改动原因：仅在 configRevision 匹配缓存命中时暴露只读工具名列表，不含 description；影响范围：shared/rpc.ts

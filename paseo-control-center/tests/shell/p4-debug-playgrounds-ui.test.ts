@@ -35,6 +35,16 @@ import {
   parseMcpTimeoutSecToMs,
   serializeMcpArgsToJson,
 } from "../../client/tabs/mcp/mcp-tool-tester-helpers"; // 引入 MCP 工具试调纯函数
+import { MCP_STATUS_LABELS } from "../../client/shell/tokens"; // 核对既有五态标签向后兼容
+import {
+  computeMcpServerFilterCounts,
+  filterAndSortMcpServers,
+  getMcpServerDisplayStatusBadge,
+  getMcpServerStatusBadge,
+  isMcpServerColdStandby,
+  isMcpServerIssue,
+} from "../../client/tabs/mcp/mcp-tab-helpers"; // 引入冷启动待连接判定与筛选排序纯函数
+import type { McpServerItemView } from "../../client/tabs/mcp/mcp-tab-state"; // 引入 MCP 服务视图类型
 
 // 改动原因：P4-B 补充内置调试台前端单测（协议调试 6 模板 × 4 协议、Dry-Run/Live 状态映射、单调 opId 防晚回包、MCP inputSchema 表单/JSON 转换校验与脱敏截断映射，以及 5-Tab/零静态 hex/单滚/零裸 TextInput 静态守卫）；影响范围：tests/shell/
 
@@ -575,4 +585,106 @@ test("P4-CR/2 · McpToolTesterModal 必填留空切 JSON 原文保留数字/布�
     false,
     "严禁在 setSelectedToolName updater 内调用含多 setState 的 initializeToolInputs",
   );
+});
+
+test("P4-QA/1 · 两套调试弹窗输出框具备 maxHeight 独立内滚结构（零静态 hex、零裸 RN TextInput）", () => {
+  const modalTargets = [
+    { relPath: "tabs/mcp/McpToolTesterModal.tsx", testId: "pcc-mcp-tester-output-box", textVar: "activeOutputString" },
+    { relPath: "tabs/providers/BridgePlaygroundModal.tsx", testId: "pcc-bridge-json-viewer", textVar: "activeJsonPreview" },
+  ] as const;
+
+  for (const target of modalTargets) {
+    const src = fs.readFileSync(path.join(CLIENT_ROOT, target.relPath), "utf8");
+    // 1. 宿主 ScrollView 独立内滚且保留 testID 在外层容器
+    const boxPattern = new RegExp(
+      `<View\\s+testID="${target.testId}"[\\s\\S]*?styles\\.codeBox[\\s\\S]*?>\\s*<ScrollView\\s+nestedScrollEnabled\\s+style=\\{styles\\.codeBoxScroll\\}\\s+contentContainerStyle=\\{styles\\.codeBoxContent\\}\\s*>\\s*<Text\\s+selectable[\\s\\S]*?\\{${target.textVar}\\}[\\s\\S]*?<\\/Text>\\s*<\\/ScrollView>\\s*<\\/View>`,
+    );
+    assert.match(src, boxPattern, `${target.relPath} 的 ${target.testId} 必须使用嵌套 <ScrollView nestedScrollEnabled> 包裹 selectable <Text>`);
+    // 2. 外层容器与内层 ScrollView 均具高度上限且裁剪溢出，内边距置于 contentContainerStyle
+    assert.match(src, /codeBox:\s*\{[^}]*maxHeight:\s*340[^}]*overflow:\s*"hidden"/, `${target.relPath} codeBox 必须声明 maxHeight: 340 与 overflow: "hidden"`);
+    assert.match(src, /codeBoxScroll:\s*\{\s*maxHeight:\s*338,?\s*\}/, `${target.relPath} codeBoxScroll 必须声明 maxHeight: 338`);
+    assert.match(src, /codeBoxContent:\s*\{\s*padding:\s*10,?\s*\}/, `${target.relPath} codeBoxContent 必须声明 padding: 10`);
+    // 3. 零静态 hex、零裸 RN TextInput、保持 Modal.Content scrollable={false}
+    assert.deepEqual(src.match(/["'`]#[0-9a-fA-F]{3,8}["'`]/g) ?? [], [], `${target.relPath} 严禁硬编码静态 hex`);
+    const rnImportMatch = src.match(/import\s+\{([^}]*)\}\s+from\s+["']react-native["']/);
+    assert.equal(rnImportMatch ? /\bTextInput\b/.test(rnImportMatch[1]!) : false, false, `${target.relPath} 严禁裸导 RN TextInput`);
+    assert.match(src, /<Modal\.Content[\s\S]*?\bscrollable=\{\s*false\s*\}/, `${target.relPath} 必须保持 scrollable={false}`);
+  }
+});
+
+test("P4-QA/2 · 冷启动 MCP 待连接状态提示、筛选计数、排序权重与向后兼容契约", () => {
+  // 1. 既有五态契约保持不变
+  assert.equal(MCP_STATUS_LABELS.offline, "离线");
+  assert.deepEqual(getMcpServerStatusBadge("offline"), { label: "离线", tone: "danger" });
+  const rpcSrc = fs.readFileSync(path.resolve(CLIENT_ROOT, "../shared/rpc.ts"), "utf8");
+  assert.match(rpcSrc, /status:\s*z\.enum\(\["ready",\s*"connecting",\s*"degraded",\s*"offline",\s*"disabled"\]\)/);
+  assert.match(rpcSrc, /lazyStandby:\s*z\.boolean\(\)\.optional\(\)/);
+
+  const makeServer = (patch: Partial<McpServerItemView> & Pick<McpServerItemView, "serverId">): McpServerItemView => ({
+    name: patch.serverId,
+    transport: "http",
+    enabled: true,
+    status: "offline",
+    configRevision: 1,
+    toolCount: 0,
+    dependsOnMagpie: false,
+    lastError: null,
+    ...patch,
+  });
+
+  const cold = makeServer({ serverId: "cold", lazyStandby: true });
+  const faultErr = makeServer({ serverId: "fault-err", lazyStandby: true, lastError: "ECONNREFUSED" });
+  const faultLegacy = makeServer({ serverId: "fault-legacy" });
+  const faultFalse = makeServer({ serverId: "fault-false", lazyStandby: false });
+  const needsCred = makeServer({ serverId: "needs-cred", lazyStandby: true, needsCredentials: true });
+  const needsCredPending = makeServer({ serverId: "needs-cred-pending", enabled: false, status: "disabled", needsCredentials: true });
+  const disabledSrv = makeServer({ serverId: "disabled", enabled: false, status: "disabled", lazyStandby: true });
+  const disabledOffline = makeServer({ serverId: "disabled-offline", enabled: false, status: "offline", lazyStandby: true });
+  const readySrv = makeServer({ serverId: "ready", status: "ready", toolCount: 2 });
+  const connectingSrv = makeServer({ serverId: "connecting", status: "connecting" });
+  const magpieSrv = makeServer({ serverId: "magpie", status: "ready", dependsOnMagpie: true });
+
+  // 2. 冷启动待连接：显中性「待连接」且不视为异常
+  assert.equal(isMcpServerColdStandby(cold), true);
+  assert.deepEqual(getMcpServerDisplayStatusBadge(cold), { label: "待连接", tone: "muted" });
+  assert.equal(isMcpServerIssue(cold), false);
+
+  // 3. 真实故障 / 旧夹具 / lazyStandby: false / 待补凭据 / 停用均不误判待连接
+  for (const s of [faultErr, faultLegacy, faultFalse]) {
+    assert.equal(isMcpServerColdStandby(s), false, `${s.serverId} 不得误判为待连接`);
+    assert.deepEqual(getMcpServerDisplayStatusBadge(s), { label: "离线", tone: "danger" });
+    assert.equal(isMcpServerIssue(s), true);
+  }
+  assert.equal(isMcpServerColdStandby(needsCred), false);
+  assert.equal(isMcpServerColdStandby(disabledSrv), false);
+  assert.deepEqual(getMcpServerDisplayStatusBadge(disabledSrv), { label: "已禁用", tone: "muted" });
+  assert.equal(isMcpServerColdStandby(disabledOffline), false);
+  assert.equal(isMcpServerIssue(disabledOffline), true);
+
+  // 4. 筛选计数：冷启动待连接不计入「异常」
+  const counts = computeMcpServerFilterCounts([cold, faultErr, faultLegacy, faultFalse, needsCred, disabledSrv, readySrv]);
+  assert.deepEqual(counts, {
+    all: 7,
+    ready: 1,
+    issue: 4,
+    magpie3425: 0,
+    needsCredentials: 1,
+    disabled: 1,
+  });
+
+  // 5. 排障排序权重：异常 > 待补凭据 > 依赖 3425 > 连接中 > 健康 > 待连接 > 已禁用
+  const sorted = filterAndSortMcpServers([disabledSrv, cold, readySrv, connectingSrv, magpieSrv, needsCredPending, faultLegacy]);
+  assert.deepEqual(
+    sorted.map((s) => s.serverId),
+    ["fault-legacy", "needs-cred-pending", "magpie", "connecting", "ready", "cold", "disabled"],
+  );
+  assert.deepEqual(
+    filterAndSortMcpServers([cold, faultLegacy], { filter: "issue" }).map((s) => s.serverId),
+    ["fault-legacy"],
+  );
+
+  // 6. McpUpstreamCard 改用展示徽标纯函数
+  const cardSrc = fs.readFileSync(path.join(CLIENT_ROOT, "tabs/mcp/McpUpstreamCard.tsx"), "utf8");
+  assert.ok(cardSrc.includes("getMcpServerDisplayStatusBadge(server)"));
+  assert.equal(cardSrc.includes("getMcpServerStatusBadge(server.status)"), false);
 });

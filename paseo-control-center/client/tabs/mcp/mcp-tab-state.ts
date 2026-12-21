@@ -10,6 +10,7 @@ export interface McpServerItemView { // 服务端 pcc.mcp.list 返回的单条�
   readonly url?: string; // HTTP/SSE URL
   readonly command?: string; // stdio 命令
   readonly status: "ready" | "connecting" | "degraded" | "offline" | "disabled"; // 运行态状态
+  readonly lazyStandby?: boolean; // 冷启动尚未尝试建连且无缓存/故障时的向后兼容待连接标记
   readonly configRevision: number; // 当前配置修订号
   readonly toolCount: number; // 缓存工具数
   readonly toolNames?: readonly string[]; // 缓存命中时服务端透出的只读工具名清单（供可视化勾选矩阵渲染）

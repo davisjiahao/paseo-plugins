@@ -4,7 +4,7 @@ import { Icon, TextInput } from "@getpaseo/plugin/client/ui"; // 严格使用宿
 import { IconActionButton, StatusPill } from "../../shell/primitives"; // 引入 T01 公共无重描边 UI 原语
 import type { DerivedPccTheme } from "../../shell/theme-derive"; // 引入派生色板类型（零静态 hex）
 import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING } from "../../shell/tokens"; // 引入全局设计 Token
-import { getMcpServerStatusBadge, isMcpServerIssue } from "./mcp-tab-helpers"; // 引入五态徽标与异常判定纯函数
+import { getMcpServerDisplayStatusBadge, isMcpServerIssue } from "./mcp-tab-helpers"; // 引入展示状态徽标与异常判定纯函数
 import type { McpServerItemView } from "./mcp-tab-state"; // 引入上游脱敏视图类型
 import { canTestMcpServer } from "./mcp-tool-tester-helpers"; // 引入 MCP 服务试调资格判定纯函数
 
@@ -48,7 +48,7 @@ export function McpUpstreamCard({
   onChangeCredentialValue,
   onSaveCredentials,
 }: McpUpstreamCardProps) {
-  const statusMeta = getMcpServerStatusBadge(server.status);
+  const statusMeta = getMcpServerDisplayStatusBadge(server);
   const isFaulty = isMcpServerIssue(server);
   const isWarnPinned = !isFaulty && (Boolean(server.needsCredentials) || server.dependsOnMagpie);
   const leftBarColor = isFaulty

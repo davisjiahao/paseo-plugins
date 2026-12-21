@@ -185,14 +185,38 @@ export interface McpBudgetVisual { // 顶部上下文预算进度条可视化视
 }
 
 /**
+ * 判定 MCP 上游是否处于冷启动尚未尝试建连的「待连接」态（不视为故障，向后兼容旧夹具）。
+ */
+export function isMcpServerColdStandby(server: McpServerItemView): boolean {
+  return (
+    server.enabled &&
+    server.status === "offline" &&
+    server.lazyStandby === true &&
+    !server.lastError &&
+    !server.needsCredentials
+  );
+}
+
+/**
+ * 获取上游卡片展示用状态胶囊（冷启动待连接显中性「待连接」，其余委托五态映射）。
+ */
+export function getMcpServerDisplayStatusBadge(server: McpServerItemView): StatusBadgeMeta {
+  if (isMcpServerColdStandby(server)) {
+    return { label: "待连接", tone: "muted" };
+  }
+  return getMcpServerStatusBadge(server.status);
+}
+
+/**
  * 判定 MCP 上游是否处于运行故障/降级状态（用于筛选与异常置顶）。
  */
 export function isMcpServerIssue(server: McpServerItemView): boolean {
+  if (isMcpServerColdStandby(server)) return false;
   return server.status === "offline" || server.status === "degraded" || Boolean(server.lastError);
 }
 
 /**
- * 计算上游排障排序权重：异常(0) > 待补凭据(1) > 依赖 Magpie 3425(2) > 连接中(3) > 健康(4) > 已禁用(5)。
+ * 计算上游排障排序权重：异常(0) > 待补凭据(1) > 依赖 Magpie 3425(2) > 连接中(3) > 健康(4) > 待连接(5) > 已禁用(6)。
  */
 export function getMcpServerPriority(server: McpServerItemView): number {
   if (isMcpServerIssue(server)) return 0;
@@ -200,7 +224,8 @@ export function getMcpServerPriority(server: McpServerItemView): number {
   if (server.dependsOnMagpie) return 2;
   if (server.status === "connecting") return 3;
   if (server.status === "ready") return 4;
-  return 5;
+  if (isMcpServerColdStandby(server)) return 5;
+  return 6;
 }
 
 /**

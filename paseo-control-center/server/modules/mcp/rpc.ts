@@ -252,21 +252,25 @@ export function registerMcpRpcHandlers(deps: McpRpcDeps): void { // 向 Paseo Pl
       const cachedEntry = cache.get(server.serverId); // 改动原因：读取缓存条目以区分缓存缺失/修订变化与已缓存空列表；影响范围：server/modules/mcp/rpc.ts
       const hasMatchingCache = cachedEntry !== undefined && cachedEntry.configRevision === server.configRevision; // 仅当缓存存在且修订号一致时才暴露 toolNames
       const missing = missingCredentials(server); // 动态覆盖持久标记，宿主环境补齐后立即可启用
+      const needsCredentials = missing.length > 0;
+      const lastError = runtime.lastError ? ctx.redactor.redactString(runtime.lastError) : null;
+      const isColdStandby = server.enabled && !needsCredentials && runtime.lazyStandby === true && !lastError;
       return {
         serverId: server.serverId,
         name: server.name,
         transport: server.transport,
         enabled: server.enabled,
         ...(server.url !== undefined ? { url: ctx.redactor.redactString(redactMcpUrl(server.url)) } : {}), // 历史查询、userinfo 与登记密钥均不回传
-        needsCredentials: missing.length > 0, // 与当前真实启用条件一致
+        needsCredentials, // 与当前真实启用条件一致
         missingCredentials: missing, // 只发送需要填写的位置与键名
         ...(server.command !== undefined ? { command: server.command } : {}),
         status: runtime.status,
+        ...(isColdStandby ? { lazyStandby: true } : {}),
         configRevision: server.configRevision,
         toolCount: tools.length,
         ...(hasMatchingCache ? { toolNames: tools.map((tool) => tool.name) } : {}), // 改动原因：只映射当前修订号缓存的工具名（零联网扫描、缺失/过期省略）；影响范围：server/modules/mcp/rpc.ts
         dependsOnMagpie: server.dependsOnMagpie || isMagpieUrl(server.url),
-        lastError: runtime.lastError ? ctx.redactor.redactString(runtime.lastError) : null,
+        lastError,
       };
     });
 
