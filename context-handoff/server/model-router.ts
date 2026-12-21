@@ -717,8 +717,13 @@ export class ModelRouter {
     return state;
   }
 
+  /** 仅判断外部 context_route 待执行路由锁（不含本次自身 inFlightAgents），避免原地交接 canDispatch 自锁同时保持外部冲突阻断。 */
+  hasPendingRoute(agentId: string): boolean {
+    return this.getActivePendingRoute(agentId) !== null;
+  }
+
   hasPendingSwitch(agentId: string): boolean {
-    return this.getActivePendingRoute(agentId) !== null || this.inFlightAgents.has(agentId);
+    return this.hasPendingRoute(agentId) || this.inFlightAgents.has(agentId);
   }
 
   /** 复用回环连接与凭据脱敏。仅在调用切换 RPC 前的连接失败可明确排除副作用。 */
@@ -736,7 +741,9 @@ export class ModelRouter {
     try {
       const outcome = await this.runLocalSwitch(agentId, params, async () => {
         connected = true;
-        if (!(await context.canDispatch()) || this.disposed) throw new Error("源会话已变化，取消切换");
+        if (this.hasPendingRoute(agentId) || !(await context.canDispatch()) || this.disposed) {
+          throw new Error("源会话已变化，取消切换");
+        }
         ready = true;
       });
       if (this.disposed || (outcome.deliveryStatus !== "queued" &&

@@ -277,6 +277,8 @@ export interface HandoffEngineDeps {
   switchQueueEmpty?: ModelRouter["switchQueueEmpty"];
   executeInPlaceSwitch?: ModelRouter["executeInPlaceHandoffSwitch"];
   hasActiveModelRouteSwitch?: (agentId: string) => boolean;
+  /** 仅判外部 context_route 待执行路由锁（不含原地交接自身 inFlightAgents），供 canDispatch 防自锁同时保留外部冲突保护。 */
+  hasPendingModelRoute?: (agentId: string) => boolean;
   inPlaceCompactTimeoutMs?: number;
   inPlaceCompactPollIntervalMs?: number;
   /** 可选注入的 Paseo 配置文件路径；未传时按 PASEO_CONFIG_PATH -> PASEO_HOME -> ~/.paseo/config.json 顺序解析；业务背景：支持单测配置隔离；影响范围：子 Agent 开发 Profile 对齐。 */
@@ -3540,7 +3542,42 @@ export async function restorePendingArchives(
     }
   }
 
-  // 启动恢复收尾：按当前生效设置补写 state.json 中既有 pendingSilentInPlace 的 Hook marker（或禁用/auto 时清净残留 marker）。
+  // 启动恢复收尾：先清理已归档或已手动切换 provider 的过期 pendingSilentInPlace（防止重载复活旧 silent-hooks marker），再同步剩余 marker。
+  try {
+    const persistedSilent = await deps.store.listPendingSilentInPlace();
+    let clearedStaleSilent = false;
+    for (const { agentId: silentAgentId, pending: silentPending } of persistedSilent) {
+      if (scheduler.hasInPlace(silentAgentId)) continue;
+      const ref = paseo.agents?.ref?.(silentAgentId);
+      if (!ref) continue;
+      const refreshed = typeof ref.refresh === "function" ? await ref.refresh().catch(() => null) : null;
+      const snap = refreshed?.agent ?? (typeof ref.current === "function" ? ref.current() : null);
+      if (!snap) continue;
+      const isGone = Boolean(
+        snap.archivedAt || ref.archivedAt || snap.status === "closed" || deps.ledgerStore?.isArchived(silentAgentId),
+      );
+      const liveProvider = normalizeProviderId(snap.provider);
+      const providerSwitched = Boolean(
+        liveProvider && liveProvider !== normalizeProviderId(silentPending.sourceProvider),
+      );
+      if (isGone || providerSwitched) {
+        const cleared = await deps.store.clearPendingSilentInPlace(silentAgentId, silentPending.sourceTurnId);
+        await deps.store.clearSilentInterceptReceipt?.(silentAgentId);
+        if (cleared) {
+          clearedStaleSilent = true;
+          (deps.logger ?? console).info(
+            `[context-handoff] 启动恢复清理过期 pendingSilentInPlace (${silentAgentId}, reason=${isGone ? "archived" : "provider_changed"})`,
+          );
+        }
+      }
+    }
+    if (clearedStaleSilent) {
+      deps.onSilentHandoffStateChange?.();
+    }
+  } catch (err) {
+    (deps.logger ?? console).warn("[context-handoff] 启动恢复核验 pendingSilentInPlace 失败:", errorText(err));
+  }
+
   try {
     const storedSettings = await deps.getSettings();
     const { settings: effective } = resolveEffectiveSettings(
@@ -3911,20 +3948,36 @@ async function runAgentTurnAfter(
         nowMs: now.getTime(),
       });
       if (!valid()) return;
-      if (receipt && allowsSilentMainHandoff(currentSettings)) {
-        const currentProviderForIntercept = normalizeProviderId(snapshot.provider || agent.provider);
-        if (
-          !currentProviderForIntercept ||
-          currentProviderForIntercept === normalizeProviderId(state.pendingSilentInPlace.sourceProvider)
-        ) {
-          deps.midTurnTracker?.clearPending(agent.id);
-          hookInterceptIntent.dispatch = {
-            agentId: agent.id,
-            userMessage: receipt.userMessage,
-            expectedTurnId: state.pendingSilentInPlace.sourceTurnId,
-            pending: state.pendingSilentInPlace,
-          };
-          return;
+      if (receipt) {
+        if (!allowsSilentMainHandoff(currentSettings)) {
+          logger.warn(
+            `[context-handoff] ${agent.id} 忽略 AGY Hook 拦截回执 (reason=silent_handoff_disabled)`,
+          );
+        } else {
+          const currentProviderForIntercept = normalizeProviderId(snapshot.provider || agent.provider);
+          if (
+            !currentProviderForIntercept ||
+            currentProviderForIntercept === normalizeProviderId(state.pendingSilentInPlace.sourceProvider)
+          ) {
+            deps.midTurnTracker?.clearPending(agent.id);
+            hookInterceptIntent.dispatch = {
+              agentId: agent.id,
+              userMessage: receipt.userMessage,
+              expectedTurnId: state.pendingSilentInPlace.sourceTurnId,
+              pending: state.pendingSilentInPlace,
+            };
+            return;
+          }
+          const clearedMismatch = await deps.store.clearPendingSilentInPlace(
+            agent.id,
+            state.pendingSilentInPlace.sourceTurnId,
+          );
+          if (clearedMismatch) {
+            deps.onSilentHandoffStateChange?.();
+          }
+          logger.warn(
+            `[context-handoff] ${agent.id} 忽略 AGY Hook 拦截回执并清理过期 pendingSilentInPlace (reason=provider_changed, from=${state.pendingSilentInPlace.sourceProvider}, current=${currentProviderForIntercept})`,
+          );
         }
       }
     }
@@ -4034,6 +4087,25 @@ async function runAgentTurnAfter(
     // 若非 completed 回合（failed/canceled）且当前上下文未达到 handoffThreshold，不触发普通失败回合的接力或压缩，清理盘中 pending 后退出；业务背景：精准仅承接超限逼停/盘中中断；影响范围：failed/canceled 门控。
     if (idleOnly && (wasCompaction || !(usedTokens >= Math.min(handoffThreshold, compactThreshold)))) return;
     if (!idleOnly && outcome.kind !== "completed" && usedTokens < handoffThreshold) {
+      // 若会话已手动切换 provider 且本次低水位回合被取消/失败，早退前仍必须清理旧 provider 的过期 pendingSilentInPlace 与 marker。
+      const earlyProvider = normalizeProviderId(snapshot.provider || agent.provider);
+      if (
+        state.pendingSilentInPlace &&
+        earlyProvider &&
+        earlyProvider !== normalizeProviderId(state.pendingSilentInPlace.sourceProvider)
+      ) {
+        const clearedStale = await deps.store.clearPendingSilentInPlace(
+          agent.id,
+          state.pendingSilentInPlace.sourceTurnId,
+        );
+        await deps.store.clearSilentInterceptReceipt?.(agent.id);
+        if (clearedStale) {
+          deps.onSilentHandoffStateChange?.();
+          logger.info(
+            `[context-handoff] ${agent.id} 低水位 ${outcome.kind} 回合检测到 provider 变更 (${state.pendingSilentInPlace.sourceProvider} -> ${earlyProvider})，已清理过期 pendingSilentInPlace`,
+          );
+        }
+      }
       // 清理可能残余的盘中 pending 标记；影响范围：midTurnTracker。
       deps.midTurnTracker?.clearPending(agent.id);
       // 记录低于阈值的失败/取消跳过日志并退出；影响范围：诊断可观测性。
@@ -4102,7 +4174,10 @@ async function runAgentTurnAfter(
         });
         if (!valid()) return;
         if (!skipPendingRedelivery) {
-          if (hadSilentArtifactsBeforeSwitch) deps.onSilentHandoffStateChange?.();
+          if (hadSilentArtifactsBeforeSwitch) {
+            await deps.store.clearSilentInterceptReceipt?.(agent.id);
+            deps.onSilentHandoffStateChange?.();
+          }
           logger.info(
             `[context-handoff] 回合核验检测到 ${agent.id} 已原生切换 (${pendingSwitchCheck.reason})，已清理 pendingInitialPrompt 并跳过旧 successor (${oldSuccessorId}) 重投`,
           );
@@ -4133,7 +4208,10 @@ async function runAgentTurnAfter(
       });
       if (!valid()) return;
       if (clearedOk) {
-        if (hadSilentArtifactsBeforeSwitch) deps.onSilentHandoffStateChange?.();
+        if (hadSilentArtifactsBeforeSwitch) {
+          await deps.store.clearSilentInterceptReceipt?.(agent.id);
+          deps.onSilentHandoffStateChange?.();
+        }
         logger.info(
           `[context-handoff] 回合核验检测到 ${agent.id} provider 变更 (${prevProvider} -> ${currentProvider})，已复位旧 Handoff 状态`,
         );
@@ -5130,6 +5208,41 @@ export async function handleAgentUpdateForMidTurn(
   // 仅处理携带完整快照且处于活跃回合（activeTurn 非空）且未归档的会话；影响范围：盘中前置过滤。
   const snapshot = update.agent;
   if (!snapshot || snapshot.archivedAt || snapshot.status === "closed") return false;
+  // 若用户已手动原生切换 provider（已提交的新 provider 快照到达且非插件自身原地切换中），立即清理旧 provider 残留的 pendingSilentInPlace、marker 与 receipt。
+  const liveUpdateProvider = normalizeProviderId(snapshot.provider);
+  if (liveUpdateProvider) {
+    const existingState = await deps.store.getAgentState(snapshot.id);
+    if (
+      existingState.pendingSilentInPlace &&
+      !existingState.pendingInPlaceSwitch &&
+      !getScheduler(deps).hasInPlace(snapshot.id) &&
+      liveUpdateProvider !== normalizeProviderId(existingState.pendingSilentInPlace.sourceProvider)
+    ) {
+      await deps.store.withAgentLock(snapshot.id, async () => {
+        const lockedState = await deps.store.getAgentState(snapshot.id);
+        if (
+          !lockedState.pendingSilentInPlace ||
+          lockedState.pendingInPlaceSwitch ||
+          getScheduler(deps).hasInPlace(snapshot.id)
+        ) {
+          return;
+        }
+        const prevSourceProvider = lockedState.pendingSilentInPlace.sourceProvider;
+        if (liveUpdateProvider === normalizeProviderId(prevSourceProvider)) return;
+        const cleared = await deps.store.clearPendingSilentInPlace(
+          snapshot.id,
+          lockedState.pendingSilentInPlace.sourceTurnId,
+        );
+        await deps.store.clearSilentInterceptReceipt?.(snapshot.id);
+        if (cleared) {
+          deps.onSilentHandoffStateChange?.();
+          (deps.logger ?? console).info(
+            `[context-handoff] agent_update 检测到 ${snapshot.id} 已手动切换 provider (${prevSourceProvider} -> ${liveUpdateProvider})，已清理过期 pendingSilentInPlace`,
+          );
+        }
+      });
+    }
+  }
   if (!snapshot.activeTurn) {
     // 若此前因真实在途新回合登记了待补检标记，且当前快照已回到空闲态（无 activeTurn 且未归档），则在防重入保护下补检一次高水位。
     if (
@@ -6370,6 +6483,12 @@ export async function executeSilentInPlaceHandoff(
   const agentId = input.agentId.trim();
   const logger = deps.logger ?? console;
   const scheduler = getScheduler(deps);
+  // 脱敏结构化失败诊断日志（严禁记录 userMessage 正文、密钥或敏感路径）。
+  const logFailure = (code: string, reason: string) => {
+    logger.warn(
+      `[context-handoff] ${agentId} 静默原地交接未执行 (code=${code}, hook=${Boolean(input.hookIntercepted)}): ${redactSecrets(reason)}`,
+    );
+  };
 
   type PreparedNativeDispatch = {
     pending: PendingSilentInPlaceRecord;
@@ -6384,9 +6503,11 @@ export async function executeSilentInPlaceHandoff(
     const state = await deps.store.getAgentState(agentId);
     const pending = state.pendingSilentInPlace;
     if (!pending) {
+      logFailure("not_found", "state.pendingSilentInPlace 缺失");
       return { ok: false as const, code: "not_found" as const, error: "当前会话没有待执行的静默原地交接" };
     }
     if (input.expectedTurnId && pending.sourceTurnId !== input.expectedTurnId) {
+      logFailure("stale_turn", `expectedTurnId=${input.expectedTurnId} != sourceTurnId=${pending.sourceTurnId}`);
       return { ok: false as const, code: "stale_turn" as const, error: "交接状态已更新到最新回合，请重新点击按钮" };
     }
     if (
@@ -6395,6 +6516,10 @@ export async function executeSilentInPlaceHandoff(
       state.pendingInPlaceSwitch ||
       state.pendingInPlaceCompact
     ) {
+      logFailure(
+        "route_conflict",
+        `route=${Boolean(deps.hasActiveModelRouteSwitch?.(agentId))}, inPlace=${scheduler.hasInPlace(agentId)}, pendingSwitch=${Boolean(state.pendingInPlaceSwitch)}, pendingCompact=${Boolean(state.pendingInPlaceCompact)}`,
+      );
       return { ok: false as const, code: "route_conflict" as const, error: "当前会话已有进行中的切换或路由任务，请稍后再试" };
     }
 
@@ -6410,10 +6535,39 @@ export async function executeSilentInPlaceHandoff(
       deps.ledgerStore?.isArchived(agentId)
     ) {
       await deps.store.clearPendingSilentInPlace(agentId);
+      await deps.store.clearSilentInterceptReceipt?.(agentId);
       deps.onSilentHandoffStateChange?.();
+      logFailure("archived", !snap ? "snapshot 缺失" : `status=${snap.status ?? "unknown"}`);
       return { ok: false as const, code: "archived" as const, error: "当前会话已归档或关闭" };
     }
+
+    // 优先于 activeTurn / queue 核验 Provider 与模型配置是否已变化：已手动切换 Provider 时即使新回合正在运行也必须立即清理过期 pending，防止反复卡在 active_turn。
+    const configDrifted =
+      normalizeProviderId(snap.provider) !== normalizeProviderId(pending.sourceProvider) ||
+      snap.model !== pending.sourceModel ||
+      snap.currentModeId !== pending.sourceModeId ||
+      (snap.thinkingOptionId ?? null) !== (pending.sourceRequestedThinkingOptionId ?? null) ||
+      (snap.effectiveThinkingOptionId ?? snap.thinkingOptionId ?? null) !== pending.sourceThinkingOptionId;
+    if (configDrifted) {
+      await deps.store.clearPendingSilentInPlace(agentId);
+      await deps.store.clearSilentInterceptReceipt?.(agentId);
+      deps.onSilentHandoffStateChange?.();
+      logFailure(
+        "provider_changed",
+        `provider ${pending.sourceProvider}->${snap.provider}, model ${pending.sourceModel ?? "null"}->${snap.model ?? "null"}, mode ${pending.sourceModeId ?? "null"}->${snap.currentModeId ?? "null"}`,
+      );
+      return {
+        ok: false as const,
+        code: "provider_changed" as const,
+        error: "会话 Provider 或模型配置已变化，已取消旧的原地交接",
+      };
+    }
+
     if (snap.activeTurn || session.activeTurn || hasPendingPermissions(snap, session)) {
+      logFailure(
+        "active_turn",
+        `activeTurn=${Boolean(snap.activeTurn || session.activeTurn)}, pendingPermissions=${hasPendingPermissions(snap, session)}`,
+      );
       return { ok: false as const, code: "active_turn" as const, error: "当前会话正在运行或存在待确认权限，请空闲后重试" };
     }
 
@@ -6476,9 +6630,11 @@ export async function executeSilentInPlaceHandoff(
       deadlineAtMs,
     };
 
-    if (normalizeProviderId(snap.provider) !== normalizeProviderId(pending.sourceProvider) || sourceChanged(snap, compactRecord)) {
+    if (sourceChanged(snap, compactRecord)) {
       await deps.store.clearPendingSilentInPlace(agentId);
+      await deps.store.clearSilentInterceptReceipt?.(agentId);
       deps.onSilentHandoffStateChange?.();
+      logFailure("provider_changed", "sourceChanged 二次核验未通过");
       return {
         ok: false as const,
         code: "provider_changed" as const,
@@ -6489,6 +6645,7 @@ export async function executeSilentInPlaceHandoff(
     if (session.queue) {
       const queue = await session.queue.list();
       if (queue.held !== false || queue.items.length !== 0) {
+        logFailure("active_turn", `queue held=${String(queue.held)}, items=${queue.items.length}`);
         return {
           ok: false as const,
           code: "active_turn" as const,
@@ -6504,6 +6661,7 @@ export async function executeSilentInPlaceHandoff(
           messageId: compactRecord.compactMessageId,
         });
       } catch (err) {
+        logFailure("failed", `发送 /compact 失败: ${errorText(err)}`);
         return {
           ok: false as const,
           code: "failed" as const,
@@ -6523,6 +6681,7 @@ export async function executeSilentInPlaceHandoff(
           lastCompactedAt: compactRecord.sentAt,
         };
       });
+      await deps.store.clearSilentInterceptReceipt?.(agentId);
       armCompactReview(deps, paseo, agentId, compactRecord);
       deps.onSilentHandoffStateChange?.();
       return { ok: true as const, agentId, mode: "compact_resume" as const };
@@ -6531,10 +6690,15 @@ export async function executeSilentInPlaceHandoff(
     // native_switch 路径：先在锁内登记 pendingInPlaceSwitch 与 inPlace 信号，释放锁后再执行 switchAgentProvider 避免与 turn.after 死锁。
     const safeModeId = resolveSafeTargetMode(pending.sourceProvider, pending.sourceModeId, pending.targetProvider);
     if (!deps.executeInPlaceSwitch || !pending.targetModel || !safeModeId || (pending.targetModeId && pending.targetModeId !== safeModeId)) {
+      logFailure(
+        "failed",
+        `execute=${Boolean(deps.executeInPlaceSwitch)}, targetModel=${pending.targetModel ?? "null"}, safeModeId=${safeModeId ?? "null"}`,
+      );
       return { ok: false as const, code: "failed" as const, error: "当前环境不支持原地跨 Provider 切换或权限模式不安全" };
     }
     const sourceSessionId = pending.sourceSessionId || (await switchSessionId(deps, snap));
     if (!sourceSessionId) {
+      logFailure("failed", "无法核实源会话 sourceSessionId");
       return { ok: false as const, code: "failed" as const, error: "无法核实当前会话的底层 session ID" };
     }
     const switchRecord: PendingInPlaceSwitchRecord = {
@@ -6548,6 +6712,7 @@ export async function executeSilentInPlaceHandoff(
     };
     const signal = scheduler.trackInPlace(agentId);
     if (signal.aborted) {
+      logFailure("route_conflict", "scheduler.trackInPlace signal 已中止");
       return { ok: false as const, code: "route_conflict" as const, error: "原地交接已被取消" };
     }
     await deps.store.updateAgentState(agentId, (prev) => ({
@@ -6570,9 +6735,10 @@ export async function executeSilentInPlaceHandoff(
   const execute = deps.executeInPlaceSwitch!;
   const canDispatch = async () => {
     const state = await deps.store.getAgentState(agentId);
+    // 仅检查外部 context_route 待执行路由锁（hasPendingModelRoute），避免误命中 ModelRouter 本次自身 inFlightAgents 导致自锁。
     return (
       !dispatch.signal.aborted &&
-      !deps.hasActiveModelRouteSwitch?.(agentId) &&
+      !deps.hasPendingModelRoute?.(agentId) &&
       state.pendingInPlaceSwitch?.resumeMessageId === dispatch.switchRecord.resumeMessageId
     );
   };
@@ -6601,6 +6767,7 @@ export async function executeSilentInPlaceHandoff(
     logger.warn(`[context-handoff] ${agentId} 静默原地切换派发异常，转入复核对账`, redactSecrets(errorText(err)));
     return deps.store.withAgentLock(agentId, async () => {
       await deps.store.clearPendingSilentInPlace(agentId, dispatch.pending.sourceTurnId);
+      await deps.store.clearSilentInterceptReceipt?.(agentId);
       armSwitchReview(deps, paseo, agentId, dispatch.switchRecord);
       deps.onSilentHandoffStateChange?.();
       return { ok: true as const, agentId, mode: "native_switch" as const };
@@ -6608,16 +6775,31 @@ export async function executeSilentInPlaceHandoff(
   }
 
   return deps.store.withAgentLock(agentId, async () => {
+    if (!switchResult.ok && switchResult.code === "switch_busy") {
+      await deps.store.finishInPlaceSwitch(agentId, dispatch.switchRecord.resumeMessageId);
+      scheduler.cancelInPlace(agentId);
+      await deps.store.syncSilentHookMarkerForAgent(agentId).catch(() => undefined);
+      logFailure("route_conflict", `executeInPlaceSwitch 返回 switch_busy: ${switchResult.error ?? "busy"}`);
+      return {
+        ok: false as const,
+        code: "route_conflict" as const,
+        error: "当前会话已有进行中的切换或路由任务，请稍后再试",
+      };
+    }
+
     if (!switchResult.ok && switchResult.kind === "confirmed_failure") {
       await deps.store.finishInPlaceSwitch(agentId, dispatch.switchRecord.resumeMessageId);
       scheduler.cancelInPlace(agentId);
       if (switchResult.code === "source_changed") {
         await deps.store.clearPendingSilentInPlace(agentId, dispatch.pending.sourceTurnId);
+        await deps.store.clearSilentInterceptReceipt?.(agentId);
         deps.onSilentHandoffStateChange?.();
+        logFailure("provider_changed", `executeInPlaceSwitch 返回 source_changed: ${switchResult.error ?? ""}`);
         return { ok: false as const, code: "provider_changed" as const, error: "源会话已变化，已取消原地交接" };
       }
       // 确认失败且 pendingSilentInPlace 仍在：补写 silent-hooks/<convId>.json，避免已被 Hook 消费删除的 marker 缺失导致退化。
       await deps.store.syncSilentHookMarkerForAgent(agentId).catch(() => undefined);
+      logFailure("failed", `executeInPlaceSwitch 确认失败 (${switchResult.code}): ${switchResult.error ?? ""}`);
       return {
         ok: false as const,
         code: "failed" as const,
@@ -6628,6 +6810,7 @@ export async function executeSilentInPlaceHandoff(
     }
 
     await deps.store.clearPendingSilentInPlace(agentId, dispatch.pending.sourceTurnId);
+    await deps.store.clearSilentInterceptReceipt?.(agentId);
     armSwitchReview(deps, paseo, agentId, dispatch.switchRecord);
     deps.onSilentHandoffStateChange?.();
     logger.info(
@@ -6646,6 +6829,7 @@ export async function dismissSilentInPlaceHandoff(
   return deps.store.withAgentLock(agentId, async () => {
     const dismissed = await deps.store.clearPendingSilentInPlace(agentId, input.expectedTurnId);
     if (dismissed) {
+      await deps.store.clearSilentInterceptReceipt?.(agentId);
       deps.onSilentHandoffStateChange?.();
     }
     return { ok: true, dismissed };

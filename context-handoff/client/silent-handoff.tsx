@@ -180,23 +180,25 @@ export function registerSilentHandoffContributions(
     agentId: string,
     expectedTurnId: string,
     directComposer?: PluginComposer | null,
+    directToast?: ToastApi | null,
   ): Promise<TriggerPendingInPlaceResult> => {
+    const activeToast = directToast ?? toast;
     if (disposed || !pluginEnabled) {
-      if (!disposed) toast?.show(DISABLED_IN_PLACE_TOAST, { variant: "warning" });
-      return { status: "disabled", message: DISABLED_IN_PLACE_TOAST, notified: !disposed && Boolean(toast) };
+      if (!disposed) activeToast?.show(DISABLED_IN_PLACE_TOAST, { variant: "warning" });
+      return { status: "disabled", message: DISABLED_IN_PLACE_TOAST, notified: !disposed && Boolean(activeToast) };
     }
     if (inFlightInPlace.has(agentId)) return { status: "busy" };
     const entry = pendingInPlace.get(agentId);
     if (!entry || entry.sourceTurnId !== expectedTurnId) {
       notifyListeners();
-      toast?.show(MISSING_IN_PLACE_TOAST, { variant: "warning" });
-      return { status: "not_found", message: MISSING_IN_PLACE_TOAST, notified: Boolean(toast) };
+      activeToast?.show(MISSING_IN_PLACE_TOAST, { variant: "warning" });
+      return { status: "not_found", message: MISSING_IN_PLACE_TOAST, notified: Boolean(activeToast) };
     }
     const composer = directComposer ?? getComposer(agentId);
     // 严格拦截草稿附件，绝不静默丢弃用户已附带的附件！
     if (composer && Array.isArray(composer.attachments) && composer.attachments.length > 0) {
-      toast?.show(ATTACHMENT_BLOCK_TOAST, { variant: "warning" });
-      return { status: "blocked_attachments", message: ATTACHMENT_BLOCK_TOAST, notified: Boolean(toast) };
+      activeToast?.show(ATTACHMENT_BLOCK_TOAST, { variant: "warning" });
+      return { status: "blocked_attachments", message: ATTACHMENT_BLOCK_TOAST, notified: Boolean(activeToast) };
     }
     const submittedDraft = typeof composer?.prompt === "string" ? composer.prompt : "";
     const trimmedDraft = submittedDraft.trim();
@@ -216,9 +218,12 @@ export function registerSilentHandoffContributions(
         if (res.code === "not_found" || res.code === "archived" || res.code === "provider_changed") {
           pendingInPlace.delete(agentId);
           notifyListeners();
+        } else if (res.code === "stale_turn") {
+          // 服务端回合已刷新时主动重拉快照更新本地 sourceTurnId，防止重复点击陷入 stale_turn 死循环。
+          await refreshState();
         }
-        toast?.error(res.error);
-        return { status: "error", message: res.error, notified: Boolean(toast) };
+        activeToast?.error(res.error);
+        return { status: "error", message: res.error, notified: Boolean(activeToast) };
       }
 
       // 仅当 RPC 成功返回且当前草稿与提交瞬间完全一致时才清空草稿，防止覆盖用户等待期间新输入的文字。
@@ -234,7 +239,7 @@ export function registerSilentHandoffContributions(
 
       pendingInPlace.delete(agentId);
       notifyListeners();
-      toast?.show(
+      activeToast?.show(
         trimmedDraft ? "已发起原地交接并合并发送" : "已发起原地交接并继续任务",
         { variant: "success" },
       );
@@ -242,9 +247,9 @@ export function registerSilentHandoffContributions(
     } catch (err) {
       const message = `原地交接失败：${errMsg(err)}（草稿已保留，可重试）`;
       if (!disposed) {
-        toast?.error(message);
+        activeToast?.error(message);
       }
-      return { status: "error", message, notified: !disposed && Boolean(toast) };
+      return { status: "error", message, notified: !disposed && Boolean(activeToast) };
     } finally {
       inFlightInPlace.delete(agentId);
       if (!disposed) {
@@ -534,7 +539,7 @@ export function registerSilentHandoffContributions(
           icon="ArrowRightLeft"
           title={busy ? "切换中…" : hasDraft ? "切换并发送" : "立即切换"}
           disabled={busy}
-          onPress={() => executeInPlace(agentId, turnId, composer).then(() => undefined)}
+          onPress={() => executeInPlace(agentId, turnId, composer, hostToast).then(() => undefined)}
         />
       );
     };

@@ -195,6 +195,7 @@ export default function contribute(
     switchQueueEmpty: id => modelRouter.switchQueueEmpty(id),
     executeInPlaceSwitch: (...args) => modelRouter.executeInPlaceHandoffSwitch(...args),
     hasActiveModelRouteSwitch: id => modelRouter.hasPendingSwitch(id),
+    hasPendingModelRoute: id => modelRouter.hasPendingRoute(id),
     inPlaceCompactTimeoutMs: overrides?.inPlaceCompactTimeoutMs,
     inPlaceCompactPollIntervalMs: overrides?.inPlaceCompactPollIntervalMs,
     ...(overrides?.activeTurnRecheckDelayMs !== undefined
