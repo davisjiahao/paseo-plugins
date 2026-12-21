@@ -399,6 +399,26 @@ describe("handoff prompt transformer recognition, extraction & zero false positi
         assert.ok(mergedSummary.summaryText.startsWith("已附带交接摘要 ("));
         assert.equal(mergedSummary.expandLabel, "查看原文 ▾");
       }
+
+      // 6) AGY PreInvocation Hook 自动接管合并消息：识别为 in_place_hook_merged，单行摘要固定为「已自动原地交接上下文（接管上条消息） · 展开 ▾」
+      const hookMergedPrompt = buildSilentInPlaceMergedPrompt(
+        "## 历史摘要\n已完成探索",
+        "帮我直接改代码并跑单测",
+        { hookIntercepted: true },
+      );
+      for (const meta of [{}, { messageId: "context-handoff-in-place:agent-main-123:t4" }]) {
+        const hookRes = transformer.transform({
+          item: { type: "user_message", text: hookMergedPrompt, ...meta },
+          phase: "complete",
+        });
+        assert.ok(hookRes && hookRes.items.length === 1);
+        const hookData = handoffPromptDataSchema.parse(hookRes.items[0]!.data);
+        assert.equal(hookData.variant, "in_place_hook_merged");
+        assert.equal(hookData.userNextMessage, undefined);
+        const hookSummary = buildHandoffPromptSummary(hookData, false);
+        assert.equal(hookSummary.summaryText, "已自动原地交接上下文（接管上条消息）");
+        assert.equal(hookSummary.expandLabel, "展开 ▾");
+      }
     } finally {
       sb.dispose();
     }
@@ -729,6 +749,31 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
       const mergedReusedB = collectTree(sb.render(sb.foldMod.HandoffPromptFoldRow, mergedPropsB));
       assert.ok(mergedReusedB.texts.includes("另一条合并发送的用户指令"));
       assert.equal(mergedReusedB.elements.some((e) => e.type === "ScrollView"), false);
+
+      // 7) in_place_hook_merged：collapsed 单行折叠且不重复渲染用户消息，hidden 彻底隐藏（返回 null）
+      const hookMergedData: HandoffPromptData = {
+        variant: "in_place_hook_merged",
+        byteLength: 3900,
+        rawText: "原会话已自动原地交接（接管用户新消息继续执行）\n\n## 上下文交接摘要（只读背景参考）\n```text\n摘要\n```\n\n## 用户新指令（请直接响应）\n```text\n用户上方已发出的原消息\n```",
+      };
+      const hookMergedProps: PluginTimelineItemProps<unknown> = {
+        ...makeHostProps(false),
+        agentId: "main-1",
+        timestamp: new Date("2026-12-21T01:05:00.000Z"),
+        item: { type: "plugin", kind: HANDOFF_PROMPT_KIND, version: HANDOFF_PROMPT_VERSION, data: hookMergedData },
+      };
+
+      sb.resetHooks();
+      sb.setDisplayMode("collapsed");
+      const hookCollapsed = collectTree(sb.render(sb.foldMod.HandoffPromptFoldRow, hookMergedProps));
+      assert.ok(hookCollapsed.texts.includes("已自动原地交接上下文（接管上条消息）"));
+      assert.ok(hookCollapsed.texts.includes("展开 ▾"));
+      assert.equal(hookCollapsed.texts.some((t) => t.includes("用户上方已发出的原消息")), false);
+      assert.equal(hookCollapsed.elements.some((e) => e.type === "ScrollView"), false);
+
+      sb.resetHooks();
+      sb.setDisplayMode("hidden");
+      assert.equal(sb.render(sb.foldMod.HandoffPromptFoldRow, hookMergedProps), null);
     } finally {
       sb.dispose();
     }
@@ -788,17 +833,21 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
       assert.ok(compMobile.texts.includes("已原地续接 · 330K → 新上下文"));
       assert.ok(compMobile.elements.find((e) => e.type === "Pressable")?.props.hitSlop);
 
-      // 2) ready（老宿主无 ChatFooterItem）：默认展开并内嵌「立即切换 / 切换并发送」与「忽略」，完成后收敛为单行已归档摘要
+      // 2) ready（非 AGY 兜底：hookInterceptSupported !== true）：极简安静单行 + [立即切换/切换并发送] [忽略] [详情 ▾]，完成后收敛为单行已归档摘要
       sb.resetHooks();
       let pending = true;
+      let hookSupported = false;
       let triggeredId = "";
       let dismissedId = "";
       const listeners = new Set<() => void>();
       const bridge = {
         hasPendingNewSession: () => false,
         hasPendingInPlace: (id: string) => pending && id === "main-ip-1",
+        getPendingInPlace: (id: string) =>
+          pending && id === "main-ip-1"
+            ? { usedTokens: 330_000, targetProviderModel: "codex/gpt-6.3-astra", hookInterceptSupported: hookSupported }
+            : null,
         isInPlaceBusy: () => false,
-        hasChatFooter: () => false,
         triggerPendingInPlace: async (id: string) => {
           triggeredId = id;
           pending = false;
@@ -824,8 +873,10 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
         item: { type: "plugin" as const, kind: "context-handoff-in-place-notice", version: 1, data: { ...baseData, status: "ready" } },
       };
       const readyTree = collectTree(sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, readyProps));
+      assert.ok(readyTree.texts.includes("330K 摘要已备 · 可在输入框底栏点「切换并发送」"));
       assert.ok(readyTree.texts.includes("立即切换"));
       assert.ok(readyTree.texts.includes("忽略"));
+      assert.ok(readyTree.texts.includes("详情 ▾"));
       assert.equal(readyTree.texts.includes("复制交接路径"), false);
       const triggerBtn = readyTree.elements.find((e) => e.type === "Pressable" && e.props.accessibilityLabel === "立即切换");
       assert.ok(triggerBtn);
@@ -838,18 +889,28 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
       assert.ok(afterTriggerTree.texts.includes("原会话交接摘要已归档 · 330K"));
       assert.ok(afterTriggerTree.texts.includes("详情 ▾"));
 
-      // 2a) 新宿主已挂载 ChatFooterItem 且已同步仍待切时返回 null（零重复按钮）
+      // 2a) AGY 会话（hookInterceptSupported === true）：单行提示直接回车自动切换 + [忽略] [详情 ▾]，不渲染外层「立即切换」按钮，展开详情后可点「立即切换」或复制路径
       sb.resetHooks();
       pending = true;
-      const footerHandledOutput = sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, {
-        ...readyProps,
-        silentHandoff: { ...bridge, hasChatFooter: () => true },
-      });
-      assert.equal(footerHandledOutput, null);
+      hookSupported = true;
+      const agyReadyTree = collectTree(sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, readyProps));
+      assert.ok(agyReadyTree.texts.includes("330K 摘要已备 · 下一条消息直接回车自动切换"));
+      assert.equal(agyReadyTree.texts.includes("立即切换"), false);
+      assert.ok(agyReadyTree.texts.includes("忽略"));
+      assert.ok(agyReadyTree.texts.includes("详情 ▾"));
+      const agyDetailBtn = agyReadyTree.elements.find(
+        (e) => e.type === "Pressable" && e.props.accessibilityLabel === "展开交接详情",
+      );
+      assert.ok(agyDetailBtn);
+      (agyDetailBtn.props.onPress as () => void)();
+      const agyExpandedTree = collectTree(sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, readyProps));
+      assert.ok(agyExpandedTree.texts.includes("立即切换"));
+      assert.ok(agyExpandedTree.texts.includes("复制交接路径"));
 
-      // 2a-dismiss) 老宿主带草稿时显示「切换并发送」，且点击「忽略」调用 dismissPendingInPlace 并收敛为已归档单行
+      // 2a-dismiss) 非 AGY 带草稿时显示「切换并发送」，且点击「忽略」调用 dismissPendingInPlace 并收敛为已归档单行
       sb.resetHooks();
       pending = true;
+      hookSupported = false;
       const draftReadyTree = collectTree(
         sb.render(sb.noticeMod.InPlaceHandoffNoticeRow, {
           ...readyProps,
@@ -873,7 +934,6 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
         hasPendingNewSession: () => false,
         hasPendingInPlace: () => true,
         isInPlaceBusy: () => false,
-        hasChatFooter: () => false,
         triggerPendingInPlace: async () => ({
           status: "disabled" as const,
           message: "静默原地交接或 Context Handoff 插件当前已关闭，请先在设置中启用后再切换",

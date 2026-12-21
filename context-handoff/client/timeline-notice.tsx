@@ -49,9 +49,12 @@ export {
 export interface SilentHandoffNoticeBridge {
   hasPendingNewSession: (agentId: string) => boolean;
   hasPendingInPlace?: (agentId: string) => boolean;
-  getPendingInPlace?: (agentId: string) => { usedTokens: number; targetProviderModel: string } | null;
+  getPendingInPlace?: (agentId: string) => {
+    usedTokens: number;
+    targetProviderModel: string;
+    hookInterceptSupported?: boolean;
+  } | null;
   isInPlaceBusy?: (agentId: string) => boolean;
-  hasChatFooter?: () => boolean;
   triggerPendingInPlace?: (
     agentId: string,
   ) => Promise<
@@ -725,9 +728,10 @@ export function InPlaceHandoffNoticeRow(
   }
 
   // 静默就绪态：
-  // - 新宿主已挂载 ChatFooterItem 且控制器已同步仍待切时，返回 null 由底部直达条唯一承载，避免双套重复按钮；
   // - 已切换或已忽略时收敛为安静单行历史摘要；
-  // - 老宿主无 ChatFooterItem（或尚未同步）且仍待切时，保留卡片内「切换并发送 / 立即切换」与「忽略」按钮。
+  // - 仍待切时一律以极简安静单行呈现（不再渲染大块绿色按钮墙）：
+  //   * AGY（hookInterceptSupported === true）：提示下一条消息直接回车自动切换 + 右侧 [忽略] [详情 ▾]（展开详情可点立即切换或复制路径）；
+  //   * 非 AGY（hookInterceptSupported !== true）：提示可在输入框底栏点「切换并发送」 + [立即切换] [忽略] [详情 ▾]。
   if (data.status === "ready") {
     const hasBridgePendingCheck = typeof props.silentHandoff?.hasPendingInPlace === "function";
     const hasSynced = Boolean(props.silentHandoff?.hasSynced());
@@ -737,17 +741,9 @@ export function InPlaceHandoffNoticeRow(
     const stillPending = hasBridgePendingCheck
       ? !hasSynced || hasPendingFromBridge
       : !localDone;
-    const handledByChatFooter =
-      typeof props.silentHandoff?.hasChatFooter === "function" &&
-      props.silentHandoff.hasChatFooter() &&
-      hasSynced &&
-      hasPendingFromBridge;
 
-    if (handledByChatFooter) {
-      return null;
-    }
-
-    const usedCompact = formatCompactTokenCount(data.usedTokens);
+    const pendingEntry = props.silentHandoff?.getPendingInPlace?.(props.agentId) ?? null;
+    const usedCompact = formatCompactTokenCount(pendingEntry?.usedTokens ?? data.usedTokens);
     if (!stillPending) {
       return (
         <View
@@ -827,6 +823,7 @@ export function InPlaceHandoffNoticeRow(
       );
     }
 
+    const hookInterceptSupported = pendingEntry?.hookInterceptSupported === true;
     const busy =
       localBusy ||
       (typeof props.silentHandoff?.isInPlaceBusy === "function" &&
@@ -847,8 +844,11 @@ export function InPlaceHandoffNoticeRow(
     } catch {
       hasDraft = false;
     }
-    const primaryLabel = busy ? "正在切换…" : hasDraft ? "切换并发送" : "立即切换";
+    const primaryLabel = busy ? "切换中…" : hasDraft ? "切换并发送" : "立即切换";
     const primaryA11yLabel = hasDraft ? "切换并发送" : "立即切换";
+    const quietHint = hookInterceptSupported
+      ? `${usedCompact} 摘要已备 · 下一条消息直接回车自动切换`
+      : `${usedCompact} 摘要已备 · 可在输入框底栏点「切换并发送」`;
 
     async function handleTriggerSwitch(): Promise<void> {
       if (busy) return;
@@ -925,108 +925,138 @@ export function InPlaceHandoffNoticeRow(
         style={{
           borderLeftWidth: 2,
           borderLeftColor: borderColor,
-          paddingLeft: 12,
-          paddingVertical: 6,
-          marginVertical: 4,
+          paddingLeft: 10,
+          paddingVertical: compact ? 5 : 6,
+          marginVertical: 3,
           gap: 6,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon name="ArrowRightLeft" size={14} color={borderColor} />
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>
-            原会话原地交接已就绪（静默待切换）
-          </Text>
-        </View>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tokenLine}</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }} numberOfLines={2}>
-          {`说明: ${data.reason}`}
-        </Text>
-        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 2 }}>
-          {canTrigger ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={primaryA11yLabel}
-              hitSlop={hitSlop}
-              disabled={busy}
-              onPress={() => void handleTriggerSwitch()}
-              style={{
-                ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
-                justifyContent: "center",
-                alignItems: "center",
-                paddingVertical: metrics.linkButtonPaddingVertical,
-                paddingHorizontal: compact ? 14 : 10,
-                borderRadius: 6,
-                backgroundColor: colors.accent,
-                opacity: busy ? 0.6 : 1,
-              }}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <Icon name="ArrowRightLeft" size={13} color={borderColor} />
+            <Text
+              style={{ color: colors.foreground, fontSize: 12, fontWeight: "500", flex: 1 }}
+              numberOfLines={1}
+              ellipsizeMode="tail"
             >
-              <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
-                {primaryLabel}
-              </Text>
-            </Pressable>
-          ) : null}
-          {canDismiss ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="忽略本次待切交接"
-              hitSlop={hitSlop}
-              disabled={busy}
-              onPress={() => void handleDismissSwitch()}
-              style={{
-                ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
-                justifyContent: "center",
-                alignItems: "center",
-                paddingVertical: metrics.linkButtonPaddingVertical,
-                paddingHorizontal: compact ? 12 : 10,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface1,
-                opacity: busy ? 0.6 : 1,
-              }}
-            >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
-                忽略
-              </Text>
-            </Pressable>
-          ) : null}
-          {data.handoffFilePath ? (
+              {quietHint}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, flexShrink: 0 }}>
+            {!hookInterceptSupported && canTrigger ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={primaryA11yLabel}
+                hitSlop={inlineHitSlop}
+                disabled={busy}
+                onPress={() => void handleTriggerSwitch()}
+                style={{
+                  paddingVertical: 2,
+                  paddingHorizontal: 6,
+                  borderRadius: 4,
+                  backgroundColor: colors.surface1,
+                  opacity: busy ? 0.6 : 1,
+                }}
+              >
+                <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                  {primaryLabel}
+                </Text>
+              </Pressable>
+            ) : null}
+            {canDismiss ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="忽略本次待切交接"
+                hitSlop={inlineHitSlop}
+                disabled={busy}
+                onPress={() => void handleDismissSwitch()}
+                style={{
+                  paddingVertical: 2,
+                  paddingHorizontal: 6,
+                  borderRadius: 4,
+                  opacity: busy ? 0.6 : 1,
+                }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+                  忽略
+                </Text>
+              </Pressable>
+            ) : null}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={detailsOpen ? "收起交接详情" : "展开交接详情"}
               hitSlop={inlineHitSlop}
-              style={{ paddingVertical: compact ? 6 : 4, paddingHorizontal: 8, borderRadius: 6 }}
+              style={{ paddingVertical: 2, paddingHorizontal: 6, borderRadius: 4 }}
               onPress={() => setDetailsOpen((prev) => !prev)}
             >
               <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
                 {detailsOpen ? "收起 ▴" : "详情 ▾"}
               </Text>
             </Pressable>
-          ) : null}
+          </View>
         </View>
-        {detailsOpen && data.handoffFilePath ? (
-          <View style={{ gap: 4, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
-            <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
-              {`交接记录: ${data.handoffFilePath}`}
+        {detailsOpen ? (
+          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tokenLine}</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }} numberOfLines={3}>
+              {`说明: ${data.reason}`}
             </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="复制交接文件路径"
-              hitSlop={hitSlop}
-              onPress={handleCopyPath}
-              style={{
-                alignSelf: "flex-start",
-                ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
-                justifyContent: "center",
-                alignItems: "center",
-                paddingVertical: metrics.linkButtonPaddingVertical,
-                paddingHorizontal: metrics.linkButtonPaddingHorizontal,
-                borderRadius: 6,
-                backgroundColor: colors.surface1,
-              }}
-            >
-              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制交接路径</Text>
-            </Pressable>
+            {data.handoffFilePath ? (
+              <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
+                {`交接记录: ${data.handoffFilePath}`}
+              </Text>
+            ) : null}
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              {hookInterceptSupported && canTrigger ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={primaryA11yLabel}
+                  hitSlop={hitSlop}
+                  disabled={busy}
+                  onPress={() => void handleTriggerSwitch()}
+                  style={{
+                    ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+                    justifyContent: "center",
+                    alignItems: "center",
+                    paddingVertical: metrics.linkButtonPaddingVertical,
+                    paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+                    borderRadius: 6,
+                    backgroundColor: colors.surface1,
+                    opacity: busy ? 0.6 : 1,
+                  }}
+                >
+                  <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                    {primaryLabel}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {data.handoffFilePath ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="复制交接文件路径"
+                  hitSlop={hitSlop}
+                  onPress={handleCopyPath}
+                  style={{
+                    ...(metrics.linkButtonMinHeight === undefined ? {} : { minHeight: metrics.linkButtonMinHeight }),
+                    justifyContent: "center",
+                    alignItems: "center",
+                    paddingVertical: metrics.linkButtonPaddingVertical,
+                    paddingHorizontal: metrics.linkButtonPaddingHorizontal,
+                    borderRadius: 6,
+                    backgroundColor: colors.surface1,
+                  }}
+                >
+                  <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>复制交接路径</Text>
+                </Pressable>
+              ) : null}
+            </View>
           </View>
         ) : null}
       </View>

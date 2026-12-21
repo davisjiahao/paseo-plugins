@@ -1,6 +1,6 @@
 import type { PluginAttachmentItem } from "@getpaseo/plugin";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { HandoffPreviousReplyData } from "../shared/timeline";
@@ -189,13 +189,102 @@ const DEFAULT_STATE: PersistedHandoffState = {
   pendingArchives: {},
 };
 
+function expandHomeDir(raw: string): string {
+  if (raw === "~") return os.homedir();
+  if (raw.startsWith("~/")) return path.join(os.homedir(), raw.slice(2));
+  return raw;
+}
+
 /**
- * 解析插件持久化数据根目录：优先使用 $PASEO_HOME，否则回退到 ~/.paseo。
+ * 解析插件持久化数据根目录：优先使用显式 customBaseDir，其次 PASEO_CONTEXT_HANDOFF_DATA_DIR，
+ * 再次 $PASEO_HOME，否则回退到 ~/.paseo。
  */
 export function resolvePluginDataDir(customBaseDir?: string): string {
   if (customBaseDir) return customBaseDir;
-  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(os.homedir(), ".paseo");
+  const overrideDir = process.env.PASEO_CONTEXT_HANDOFF_DATA_DIR?.trim();
+  if (overrideDir) return expandHomeDir(overrideDir);
+  const rawHome = process.env.PASEO_HOME?.trim();
+  const paseoHome = rawHome ? expandHomeDir(rawHome) : path.join(os.homedir(), ".paseo");
   return path.join(paseoHome, "plugin-data", "context-handoff");
+}
+
+const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+/** 拦截回执最大允许时效（5 分钟）。 */
+export const SILENT_INTERCEPT_MAX_AGE_MS = 300_000;
+
+/** AGY PreInvocation Hook 消费的静默待切 marker 契约 v1（落盘于 silent-hooks/<convId>.json）。 */
+export interface SilentHookMarkerRecord {
+  version: 1;
+  agentId: string;
+  sourceTurnId: string;
+  sourceSessionId: string;
+  conversationId: string;
+  sourceProvider: string;
+  createdAt: string;
+}
+
+/** 服务端从 silent-intercepts/<agentId>.json 消费并校验通过的拦截回执。 */
+export interface ConsumedSilentInterceptReceipt {
+  agentId: string;
+  sourceTurnId: string;
+  conversationId: string;
+  userMessage: string;
+  interceptedAtMs: number;
+}
+
+/**
+ * 从 sourceSessionId 提取安全的 AGY conversationId：
+ * - 支持裸 UUID/安全 ID（^[A-Za-z0-9_-]{8,128}$）；
+ * - 支持 Paseo 插件包装串 plugin:{"version":1,"data":{"sessionId":"<uuid>"}}；
+ * - 严格校验正则防路径穿越，非法输入返回 null。
+ */
+export function extractConversationId(sourceSessionId: string | null | undefined): string | null {
+  if (typeof sourceSessionId !== "string") return null;
+  const trimmed = sourceSessionId.trim();
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  if (trimmed.startsWith("plugin:")) {
+    const jsonPart = trimmed.slice("plugin:".length).trim();
+    try {
+      const parsed = JSON.parse(jsonPart) as {
+        version?: unknown;
+        data?: { sessionId?: unknown } | null;
+      };
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.version !== 1 ||
+        !parsed.data ||
+        typeof parsed.data !== "object" ||
+        typeof parsed.data.sessionId !== "string"
+      ) {
+        return null;
+      }
+      candidate = parsed.data.sessionId.trim();
+    } catch {
+      return null;
+    }
+  }
+  return SAFE_CONVERSATION_ID_RE.test(candidate) ? candidate : null;
+}
+
+/** 仅 AGY 族（antigravity / better-paseo-antigravity）支持 PreInvocation Hook 无感回车接管。 */
+export function isHookInterceptSupportedProvider(provider: string | null | undefined): boolean {
+  if (typeof provider !== "string") return false;
+  const normalized = provider.trim().toLowerCase();
+  return normalized === "antigravity" || normalized === "better-paseo-antigravity";
+}
+
+/** 判断某条待静默原地切换记录是否满足 AGY PreInvocation Hook 接管条件（AGY 族且具备合法 conversationId）。 */
+export function isSilentInPlaceHookSupported(
+  pending: Pick<PendingSilentInPlaceRecord, "sourceProvider" | "sourceSessionId"> | null | undefined,
+): boolean {
+  if (!pending) return false;
+  return (
+    isHookInterceptSupportedProvider(pending.sourceProvider) &&
+    extractConversationId(pending.sourceSessionId) !== null
+  );
 }
 
 export function sanitizeFilenameSegment(raw: string): string {
@@ -221,10 +310,14 @@ export class HandoffStateStore {
   readonly baseDir: string;
   readonly stateFilePath: string;
   readonly handoffsDir: string;
+  readonly silentHooksDir: string;
+  readonly silentInterceptsDir: string;
   /** 当前插件实例的静默交接状态 epoch 标识，每次实例初始化/热重载生成新 UUID，供客户端识别基线切换。 */
   readonly silentStateEpochId: string;
   /** 当前 epoch 内静默交接状态单调递增版本号（每次新建/刷新/清理/执行/忽略原子递增）。 */
   private silentStateRevision = 0;
+  /** 控制是否允许向 silent-hooks/ 写入 marker（关闭插件或切为 auto 时置 false 并清空残留 marker）。 */
+  private silentHooksEnabled = true;
   private readonly agentQueues = new Map<string, Promise<void>>();
   // 独立维护待归档生命周期锁队列，避免旧会话持锁投递首条 prompt 时与接力首轮激活锁互锁死；影响范围：pendingArchives 并发安全。
   private readonly archiveQueues = new Map<string, Promise<void>>();
@@ -234,6 +327,8 @@ export class HandoffStateStore {
     this.baseDir = resolvePluginDataDir(baseDir);
     this.stateFilePath = path.join(this.baseDir, "state.json");
     this.handoffsDir = path.join(this.baseDir, "handoffs");
+    this.silentHooksDir = path.join(this.baseDir, "silent-hooks");
+    this.silentInterceptsDir = path.join(this.baseDir, "silent-intercepts");
     this.silentStateEpochId = randomUUID();
   }
 
@@ -325,8 +420,96 @@ export class HandoffStateStore {
     return JSON.stringify(entries);
   }
 
+  private buildSilentHookMarker(
+    agentId: string,
+    pending: PendingSilentInPlaceRecord | undefined,
+  ): SilentHookMarkerRecord | null {
+    if (!this.silentHooksEnabled || !pending || !isHookInterceptSupportedProvider(pending.sourceProvider)) {
+      return null;
+    }
+    const conversationId = extractConversationId(pending.sourceSessionId);
+    if (!conversationId || !pending.sourceSessionId) return null;
+    return {
+      version: 1,
+      agentId,
+      sourceTurnId: pending.sourceTurnId,
+      sourceSessionId: pending.sourceSessionId,
+      conversationId,
+      sourceProvider: pending.sourceProvider,
+      createdAt: pending.createdAt,
+    };
+  }
+
+  private async writeSilentHookMarkerFile(marker: SilentHookMarkerRecord): Promise<void> {
+    await ensurePrivateDir(this.baseDir);
+    await ensurePrivateDir(this.silentHooksDir);
+    const targetPath = path.join(this.silentHooksDir, `${marker.conversationId}.json`);
+    const tmpPath = path.join(
+      this.silentHooksDir,
+      `.${marker.conversationId}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`,
+    );
+    await writePrivateFile(tmpPath, JSON.stringify(marker, null, 2) + "\n");
+    await rename(tmpPath, targetPath);
+    await chmod(targetPath, 0o600).catch(() => undefined);
+  }
+
+  private async removeSilentHookMarkersMatching(
+    predicate: (fileName: string, parsed: Partial<SilentHookMarkerRecord> | null) => boolean,
+  ): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.silentHooksDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+      throw err;
+    }
+    for (const fileName of entries) {
+      if (!fileName.endsWith(".json")) continue;
+      const fullPath = path.join(this.silentHooksDir, fileName);
+      let parsed: Partial<SilentHookMarkerRecord> | null = null;
+      try {
+        const raw = await readFile(fullPath, "utf8");
+        const data = JSON.parse(raw);
+        if (data && typeof data === "object") {
+          parsed = data as Partial<SilentHookMarkerRecord>;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+      }
+      if (predicate(fileName, parsed)) {
+        await unlink(fullPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        });
+      }
+    }
+  }
+
+  private async syncAgentSilentHookMarkerUnsafe(
+    agentId: string,
+    prevPending: PendingSilentInPlaceRecord | undefined,
+    nextPending: PendingSilentInPlaceRecord | undefined,
+  ): Promise<void> {
+    const nextMarker = this.buildSilentHookMarker(agentId, nextPending);
+    const prevConvId = prevPending ? extractConversationId(prevPending.sourceSessionId) : null;
+    if (nextMarker) {
+      await this.writeSilentHookMarkerFile(nextMarker);
+      const keepFileName = `${nextMarker.conversationId}.json`;
+      await this.removeSilentHookMarkersMatching(
+        (fileName, parsed) => fileName !== keepFileName && parsed?.agentId === agentId,
+      );
+      return;
+    }
+    const prevFileName = prevConvId ? `${prevConvId}.json` : null;
+    await this.removeSilentHookMarkersMatching(
+      (fileName, parsed) =>
+        parsed?.agentId === agentId ||
+        Boolean(prevFileName && fileName === prevFileName && (!parsed || parsed.agentId === agentId)),
+    );
+  }
+
   /**
-   * 串行读取-修改-原子写入 state.json 的内部公共辅助，避免 agents 与 pendingArchives 并发写入互相覆盖；影响范围：所有持久化状态变更。
+   * 串行读取-修改-原子写入 state.json 的内部公共辅助，避免 agents 与 pendingArchives 并发写入互相覆盖；
+   * 当任意会话的 pendingSilentInPlace 发生变化时，在同串行队列内同步维护 silent-hooks/<convId>.json。
    */
   private async mutateState<T>(mutator: (state: PersistedHandoffState) => T): Promise<T> {
     let result!: T;
@@ -335,6 +518,12 @@ export class HandoffStateStore {
       const state = await this.readState();
       if (!state.pendingArchives) state.pendingArchives = {};
       const beforeSilentDigest = this.extractSilentStateDigest(state);
+      const beforePendingByAgent = new Map<string, PendingSilentInPlaceRecord>();
+      for (const [id, rec] of Object.entries(state.agents)) {
+        if (rec.pendingSilentInPlace) {
+          beforePendingByAgent.set(id, rec.pendingSilentInPlace);
+        }
+      }
       result = mutator(state);
       const afterSilentDigest = this.extractSilentStateDigest(state);
 
@@ -342,6 +531,21 @@ export class HandoffStateStore {
       await writePrivateFile(tmpPath, JSON.stringify(state, null, 2) + "\n");
       await rename(tmpPath, this.stateFilePath);
       await chmod(this.stateFilePath, 0o600).catch(() => undefined);
+
+      const touchedAgentIds = new Set<string>(beforePendingByAgent.keys());
+      for (const [id, rec] of Object.entries(state.agents)) {
+        if (rec.pendingSilentInPlace) {
+          touchedAgentIds.add(id);
+        }
+      }
+      for (const id of touchedAgentIds) {
+        const prevPending = beforePendingByAgent.get(id);
+        const nextPending = state.agents[id]?.pendingSilentInPlace;
+        if (JSON.stringify(prevPending) !== JSON.stringify(nextPending)) {
+          await this.syncAgentSilentHookMarkerUnsafe(id, prevPending, nextPending);
+        }
+      }
+
       if (beforeSilentDigest !== afterSilentDigest) {
         this.silentStateRevision += 1;
       }
@@ -349,6 +553,130 @@ export class HandoffStateStore {
     this.stateWriteQueue = run.catch(() => undefined);
     await run;
     return result;
+  }
+
+  /**
+   * 同步全部 silent-hooks/<convId>.json：
+   * - enabled=false（插件禁用或切为 auto）时清空全部残留 marker；
+   * - enabled=true 时按 state.json 补写所有 AGY pendingSilentInPlace 的 marker 并清理过期孤儿 marker。
+   */
+  async syncAllSilentHookMarkers(enabled: boolean): Promise<void> {
+    const run = this.stateWriteQueue.then(async () => {
+      this.silentHooksEnabled = enabled;
+      if (!enabled) {
+        await this.removeSilentHookMarkersMatching(() => true);
+        return;
+      }
+      const state = await this.readState();
+      const desiredFiles = new Set<string>();
+      for (const [agentId, rec] of Object.entries(state.agents)) {
+        const marker = this.buildSilentHookMarker(agentId, rec.pendingSilentInPlace);
+        if (marker) {
+          await this.writeSilentHookMarkerFile(marker);
+          desiredFiles.add(`${marker.conversationId}.json`);
+        }
+      }
+      await this.removeSilentHookMarkersMatching((fileName) => !desiredFiles.has(fileName));
+    });
+    this.stateWriteQueue = run.catch(() => undefined);
+    await run;
+  }
+
+  /** 强制按 state.json 补写或清理单个会话的 silent-hooks/<convId>.json（用于切换确认失败后恢复已被 Hook 消费的 marker）。 */
+  async syncSilentHookMarkerForAgent(agentId: string): Promise<void> {
+    const run = this.stateWriteQueue.then(async () => {
+      const state = await this.readState();
+      const pending = state.agents[agentId]?.pendingSilentInPlace;
+      await this.syncAgentSilentHookMarkerUnsafe(agentId, pending, pending);
+    });
+    this.stateWriteQueue = run.catch(() => undefined);
+    await run;
+  }
+
+  /** 返回指定 agentId 对应的 silent-intercepts/<agentId>.json 绝对路径。 */
+  getSilentInterceptReceiptPath(agentId: string): string {
+    return path.join(this.silentInterceptsDir, `${sanitizeFilenameSegment(agentId)}.json`);
+  }
+
+  /** 轻量探测指定 agentId 是否存在待消费的拦截回执文件。 */
+  async hasSilentInterceptReceipt(agentId: string): Promise<boolean> {
+    try {
+      await stat(this.getSilentInterceptReceiptPath(agentId));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 静默清理指定 agentId 的拦截回执文件（归档等终态收口用）。 */
+  async clearSilentInterceptReceipt(agentId: string): Promise<void> {
+    await unlink(this.getSilentInterceptReceiptPath(agentId)).catch(() => undefined);
+  }
+
+  /**
+   * 读取、严格校验并无条件删除 silent-intercepts/<agentId>.json：
+   * 仅当 version/agentId/sourceTurnId/conversationId/userMessage/5 分钟时效全部通过时返回消费结果；
+   * 过期、错回合、畸形或缺失字段一律清理文件并返回 null，绝不触发切换。
+   */
+  async consumeSilentInterceptReceipt(params: {
+    agentId: string;
+    pending: PendingSilentInPlaceRecord;
+    nowMs?: number;
+  }): Promise<ConsumedSilentInterceptReceipt | null> {
+    const receiptPath = this.getSilentInterceptReceiptPath(params.agentId);
+    let raw: string;
+    try {
+      raw = await readFile(receiptPath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return null;
+      }
+      await unlink(receiptPath).catch(() => undefined);
+      return null;
+    }
+
+    // 无论命中还是过期/畸形均立即安全清理该 receipt，防止重复消费或脏文件残留。
+    await unlink(receiptPath).catch(() => undefined);
+
+    let parsed: Record<string, unknown>;
+    try {
+      const json = JSON.parse(raw);
+      if (!json || typeof json !== "object" || Array.isArray(json)) {
+        return null;
+      }
+      parsed = json as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+
+    const expectedConvId = extractConversationId(params.pending.sourceSessionId);
+    if (!expectedConvId) return null;
+    if (parsed.version !== 1) return null;
+    if (parsed.agentId !== params.agentId) return null;
+    if (parsed.sourceTurnId !== params.pending.sourceTurnId) return null;
+    if (parsed.conversationId !== expectedConvId) return null;
+    if (typeof parsed.userMessage !== "string" || parsed.userMessage.trim().length === 0) {
+      return null;
+    }
+
+    const rawMs =
+      typeof parsed.interceptedAtMs === "number" && Number.isFinite(parsed.interceptedAtMs)
+        ? parsed.interceptedAtMs
+        : typeof parsed.interceptedAt === "string"
+          ? Date.parse(parsed.interceptedAt)
+          : Number.NaN;
+    const nowMs = params.nowMs ?? Date.now();
+    if (!Number.isFinite(rawMs) || Math.abs(nowMs - rawMs) > SILENT_INTERCEPT_MAX_AGE_MS) {
+      return null;
+    }
+
+    return {
+      agentId: params.agentId,
+      sourceTurnId: params.pending.sourceTurnId,
+      conversationId: expectedConvId,
+      userMessage: parsed.userMessage,
+      interceptedAtMs: rawMs,
+    };
   }
 
   /**

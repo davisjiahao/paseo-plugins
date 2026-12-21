@@ -63,6 +63,7 @@ import { handoffPeer, hasPendingPermissions, providerFamily, resolveSafeTargetMo
 import type { ModelRouter } from "./model-router";
 import {
   HandoffStateStore,
+  isSilentInPlaceHookSupported,
   type AgentHandoffRecord,
   type PendingArchiveRecord,
   type PendingInPlaceCompactRecord,
@@ -3538,6 +3539,19 @@ export async function restorePendingArchives(
       );
     }
   }
+
+  // 启动恢复收尾：按当前生效设置补写 state.json 中既有 pendingSilentInPlace 的 Hook marker（或禁用/auto 时清净残留 marker）。
+  try {
+    const storedSettings = await deps.getSettings();
+    const { settings: effective } = resolveEffectiveSettings(
+      storedSettings,
+      deps.env,
+      deps.thresholdEnvFile,
+    );
+    await deps.store.syncAllSilentHookMarkers(effective.enabled && allowsSilentMainHandoff(effective));
+  } catch (err) {
+    (deps.logger ?? console).warn("[context-handoff] 启动恢复同步 silent-hooks marker 失败:", errorText(err));
+  }
 }
 
 /**
@@ -3611,6 +3625,7 @@ export async function handleAgentArchiveAfter(deps: HandoffEngineDeps, agentId: 
   await deps.store.finishInPlaceSwitch(agentId);
   const clearedSilentNew = await deps.store.clearPendingSilentNewSession(agentId);
   const clearedSilentInPlace = await deps.store.clearPendingSilentInPlace(agentId);
+  await deps.store.clearSilentInterceptReceipt(agentId);
   if (clearedSilentNew || clearedSilentInPlace) {
     deps.onSilentHandoffStateChange?.();
   }
@@ -3699,14 +3714,20 @@ async function runAgentTurnAfter(
   // 读取盘中防穿仓订阅为该会话登记的 pending mid-turn 标记（若有）；影响范围：failed/canceled 回合承接。
   const pendingMidTurn = deps.midTurnTracker?.getPending(agent.id) ?? null;
   if (mode !== "idle_deferred") {
-    // 已完成回合仍要求必须存在有效 turnId；影响范围：既有 completed 门控。
+    // 已完成回合仍要求必须存在有效 turnId（除非存在待消费的 Hook 拦截回执）；影响范围：既有 completed 门控。
     if (outcome.kind === "completed") {
-      // 空 turnId 的 completed 事件直接跳过；影响范围：防无效回调。
-      if (!hasValidTurnId) return;
-    // 当 PreToolUse 硬阻断逼停或盘中优雅中断以 failed/canceled 结束回合时，只要存在有效 turnId、盘中 pending 或待补检标记即放行进入阈值承接；业务背景：消除 1206 行直接丢弃导致超限无法接力缺口；影响范围：handleAgentTurnAfter。
+      // 空 turnId 的 completed 事件仅在无待消费 Hook 回执时跳过；影响范围：防无效回调。
+      if (!hasValidTurnId && !(await deps.store.hasSilentInterceptReceipt(agent.id))) return;
+    // 当 PreToolUse 硬阻断逼停、PreInvocation Hook 终止或盘中优雅中断以 failed/canceled 结束回合时，只要存在有效 turnId、盘中 pending、待补检标记或 Hook 拦截回执即放行；
     } else if (outcome.kind === "failed" || outcome.kind === "canceled") {
-      // 既无有效 turnId、又无盘中 pending 标记且无待补检标记的异常结束不予处理；影响范围：无效失败回调过滤。
-      if (!hasValidTurnId && !pendingMidTurn && !scheduler.hasDeferredActiveTurnCheck(agent.id)) return;
+      if (
+        !hasValidTurnId &&
+        !pendingMidTurn &&
+        !scheduler.hasDeferredActiveTurnCheck(agent.id) &&
+        !(await deps.store.hasSilentInterceptReceipt(agent.id))
+      ) {
+        return;
+      }
     } else {
       // 其他未知结果类型安全退出；影响范围：防御性分支。
       return;
@@ -3720,6 +3741,15 @@ async function runAgentTurnAfter(
   // 仅在确认首轮为正常 completed（非 /compact、非 transient_network/usage_limit、非过期/活跃冲突）后，才激活旧会话延迟归档计时。
   let shouldActivateSuccessorArchives = false;
   let idleOnly = mode === "idle_deferred";
+  // 若锁内消费并校验通过 AGY PreInvocation Hook 拦截回执，仅记录外层待派发意图；必须在释放 withAgentLock 后再调 executeSilentInPlaceHandoff 避免同锁死锁。
+  const hookInterceptIntent: {
+    dispatch: {
+      agentId: string;
+      userMessage: string;
+      expectedTurnId: string;
+      pending: PendingSilentInPlaceRecord;
+    } | null;
+  } = { dispatch: null };
 
   await deps.store.withAgentLock(agent.id, async () => {
     if (!valid()) return;
@@ -3871,6 +3901,34 @@ async function runAgentTurnAfter(
     }
     // 已确认空闲，过期回合、错误分流和低水位同样消费待检，避免顺序 idle 重复探测。
     scheduler.clearDeferredActiveTurnCheck(agent.id);
+
+    // 关键顺序：必须在尾回合/用量/回落早退及 movedPastTurnBelowThreshold 清理之前消费 AGY PreInvocation Hook 拦截回执；
+    // Hook terminate 本轮后 usedTokens 可能为 0、outcome 可能为 completed/canceled/failed 且 effectiveTurnId !== pending.sourceTurnId。
+    if (state.pendingSilentInPlace) {
+      const receipt = await deps.store.consumeSilentInterceptReceipt({
+        agentId: agent.id,
+        pending: state.pendingSilentInPlace,
+        nowMs: now.getTime(),
+      });
+      if (!valid()) return;
+      if (receipt && allowsSilentMainHandoff(currentSettings)) {
+        const currentProviderForIntercept = normalizeProviderId(snapshot.provider || agent.provider);
+        if (
+          !currentProviderForIntercept ||
+          currentProviderForIntercept === normalizeProviderId(state.pendingSilentInPlace.sourceProvider)
+        ) {
+          deps.midTurnTracker?.clearPending(agent.id);
+          hookInterceptIntent.dispatch = {
+            agentId: agent.id,
+            userMessage: receipt.userMessage,
+            expectedTurnId: state.pendingSilentInPlace.sourceTurnId,
+            pending: state.pendingSilentInPlace,
+          };
+          return;
+        }
+      }
+    }
+
     // 重读期间若回合已更替，唯一的 idle 仅可触发高水位补检，不能继承旧回合的 completed。
     if (retriedAfterIdle && tailScan.lastRealTurnId !== turnId?.trim()) idleOnly = true;
     let effectiveTurnId = idleOnly ? tailScan.lastRealTurnId ?? "" : hasValidTurnId ? turnId!.trim() : "";
@@ -4894,6 +4952,65 @@ async function runAgentTurnAfter(
     await maybeAppendMessageHandoffAction();
   });
 
+  // 释放 withAgentLock 后再派发 Hook 接管的静默原地交接，彻底规避同 agentId 重入死锁。
+  if (hookInterceptIntent.dispatch && valid()) {
+    const dispatch = hookInterceptIntent.dispatch;
+    const interceptResult = await executeSilentInPlaceHandoff(
+      deps,
+      {
+        agentId: dispatch.agentId,
+        userMessage: dispatch.userMessage,
+        expectedTurnId: dispatch.expectedTurnId,
+        hookIntercepted: true,
+      },
+      paseo,
+    );
+    if (!interceptResult.ok) {
+      logger.warn(
+        `[context-handoff] ${agent.id} Hook 接管执行静默原地交接失败 (${interceptResult.code}): ${interceptResult.error}`,
+      );
+      if (interceptResult.code !== "archived") {
+        const pendingNotice: PendingInPlaceCompactRecord = {
+          sourceTurnId: dispatch.pending.sourceTurnId,
+          role: "main",
+          strategy: dispatch.pending.strategy,
+          parentId: null,
+          compactMessageId: dispatch.pending.compactMessageId,
+          resumeMessageId: dispatch.pending.resumeMessageId,
+          resumePrompt: dispatch.pending.resumePrompt,
+          preCompactTokens: dispatch.pending.usedTokens,
+          handoffThreshold: dispatch.pending.handoffThreshold,
+          handoffFilePath: dispatch.pending.handoffFilePath,
+          resolvedProviderModel: dispatch.pending.resolvedProviderModel,
+          ...(dispatch.pending.baselineCursor ? { baselineCursor: dispatch.pending.baselineCursor } : {}),
+          sourceProvider: dispatch.pending.sourceProvider,
+          sourceModel: dispatch.pending.sourceModel,
+          sourceModeId: dispatch.pending.sourceModeId,
+          sourceThinkingOptionId: dispatch.pending.sourceThinkingOptionId,
+          sourceRequestedThinkingOptionId: dispatch.pending.sourceRequestedThinkingOptionId ?? null,
+          sentAt: dispatch.pending.createdAt,
+          deadlineAtMs: now.getTime(),
+        };
+        const reasonDetail = interceptResult.error.trim().replace(/[。！；]+$/, "");
+        await appendInPlaceNotice(
+          deps,
+          paseo.agents.ref(agent.id),
+          agent.id,
+          pendingNotice,
+          dispatch.pending.mode,
+          "failed",
+          `${reasonDetail}。上条消息已被拦截未发出，请重发消息或点击输入框底栏「立即切换」。`,
+        ).catch((err) => {
+          logger.warn(
+            `[context-handoff] ${agent.id} 追加 Hook 接管失败卡片异常:`,
+            redactSecrets(errorText(err)),
+          );
+        });
+      }
+    }
+    return;
+  }
+
   // 仅当确认接力会话首轮为正常 completed（已排除 transient_network / usage_limit / /compact）后，才启动旧会话延迟归档计时。
   if (!valid() || idleOnly) return;
   if (shouldActivateSuccessorArchives) {
@@ -5828,7 +5945,7 @@ export async function triggerManualHandoff(
 }
 
 const SILENT_IN_PLACE_READY_REASON =
-  "上下文已达阈值，已静默备好原地交接摘要（零空转）—— 输入下一条消息后点击底部「切换并发送」即可合并为一轮切换；若无需输入可直接点击「立即切换」。";
+  "上下文已达阈值，已静默备好原地交接摘要（零空转）—— AGY 会话下一条消息直接回车即可自动原地切换；非 AGY 会话可在输入框底栏点击「切换并发送」或「立即切换」。";
 
 /**
  * 路径 B1 前置预检（与 startNativeSwitch / startInPlace 共享全部能力与安全模式校验）：
@@ -6128,7 +6245,7 @@ export async function getSilentHandoffState(deps: HandoffEngineDeps): Promise<Si
     deps.env,
     deps.thresholdEnvFile,
   );
-  if (!allowsSilentMainHandoff(currentSettings)) {
+  if (!currentSettings.enabled || !allowsSilentMainHandoff(currentSettings)) {
     return {
       epochId,
       revision,
@@ -6156,6 +6273,7 @@ export async function getSilentHandoffState(deps: HandoffEngineDeps): Promise<Si
       usedTokens: pending.usedTokens,
       handoffFilePath: pending.handoffFilePath,
       fullTranscriptPath: pending.fullTranscriptPath,
+      hookInterceptSupported: isSilentInPlaceHookSupported(pending),
       createdAt: pending.createdAt,
     })),
   };
@@ -6228,11 +6346,11 @@ export async function resumeSilentNewSession(
 }
 
 /**
- * 路径 B1 RPC：点击输入框 Pill 时在 agent 锁内二次核验并执行原地切换（带用户新消息时合批为一轮切换）。
+ * 路径 B1 RPC / Hook 接管：在 agent 锁内二次核验并执行原地切换（带用户新消息时合批为一轮切换）。
  */
 export async function executeSilentInPlaceHandoff(
   deps: HandoffEngineDeps,
-  input: { agentId: string; userMessage?: string; expectedTurnId?: string },
+  input: { agentId: string; userMessage?: string; expectedTurnId?: string; hookIntercepted?: boolean },
   paseo: PaseoServerLike,
 ): Promise<
   | { ok: true; agentId: string; mode: "native_switch" | "compact_resume" }
@@ -6303,8 +6421,38 @@ export async function executeSilentInPlaceHandoff(
     const deadlineAtMs = sentAt.getTime() + (deps.inPlaceCompactTimeoutMs ?? 120_000);
     const trimmedUser = typeof input.userMessage === "string" ? input.userMessage.trim() : "";
     const finalPrompt = trimmedUser
-      ? buildSilentInPlaceMergedPrompt(pending.resumePrompt, trimmedUser)
+      ? buildSilentInPlaceMergedPrompt(pending.resumePrompt, trimmedUser, {
+          hookIntercepted: Boolean(input.hookIntercepted),
+        })
       : pending.resumePrompt;
+
+    // Hook 接管时用户回车消息已写入时间线，须在构造 compactRecord/switchRecord 前刷新尾游标，避免 reviewSwitch/inspectSource 误判为并发人工插入。
+    let effectiveBaselineCursor = pending.baselineCursor;
+    if (input.hookIntercepted) {
+      try {
+        const tailPage = await session.timeline.refetch({
+          direction: "tail",
+          limit: 128,
+          wholeTurns: true,
+        });
+        const epoch = tailPage?.epoch?.trim();
+        const maxSeq = tailPage ? extractTailMaxSeq(tailPage) : null;
+        if (tailPage && !tailPage.staleCursor && !tailPage.reset && epoch && maxSeq !== null) {
+          if (
+            !pending.baselineCursor ||
+            pending.baselineCursor.epoch !== epoch ||
+            maxSeq > pending.baselineCursor.seq
+          ) {
+            effectiveBaselineCursor = { epoch, seq: maxSeq };
+          }
+        }
+      } catch (err) {
+        logger.debug?.(
+          `[context-handoff] ${agentId} Hook 接管刷新 baselineCursor 失败，回退旧游标:`,
+          errorText(err),
+        );
+      }
+    }
 
     const compactRecord: PendingInPlaceCompactRecord = {
       sourceTurnId: pending.sourceTurnId,
@@ -6318,7 +6466,7 @@ export async function executeSilentInPlaceHandoff(
       handoffThreshold: pending.handoffThreshold,
       handoffFilePath: pending.handoffFilePath,
       resolvedProviderModel: pending.resolvedProviderModel,
-      ...(pending.baselineCursor ? { baselineCursor: pending.baselineCursor } : {}),
+      ...(effectiveBaselineCursor ? { baselineCursor: effectiveBaselineCursor } : {}),
       sourceProvider: pending.sourceProvider,
       sourceModel: pending.sourceModel,
       sourceModeId: pending.sourceModeId,
@@ -6411,6 +6559,10 @@ export async function executeSilentInPlaceHandoff(
   });
 
   if (phase1Result !== null) {
+    // 若通过 Hook 接管但在前置核验失败且 pendingSilentInPlace 仍在，补写 marker 防止后续退化。
+    if (input.hookIntercepted) {
+      await deps.store.syncSilentHookMarkerForAgent(agentId).catch(() => undefined);
+    }
     return phase1Result;
   }
 
@@ -6464,10 +6616,14 @@ export async function executeSilentInPlaceHandoff(
         deps.onSilentHandoffStateChange?.();
         return { ok: false as const, code: "provider_changed" as const, error: "源会话已变化，已取消原地交接" };
       }
+      // 确认失败且 pendingSilentInPlace 仍在：补写 silent-hooks/<convId>.json，避免已被 Hook 消费删除的 marker 缺失导致退化。
+      await deps.store.syncSilentHookMarkerForAgent(agentId).catch(() => undefined);
       return {
         ok: false as const,
         code: "failed" as const,
-        error: "原地切换连接失败，草稿已保留，请重试",
+        error: input.hookIntercepted
+          ? "原地切换连接失败，请重试"
+          : "原地切换连接失败，草稿已保留，请重试",
       };
     }
 

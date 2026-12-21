@@ -1845,18 +1845,23 @@ export function buildPreviousReplyCardData(params: {
 
 /**
  * 构造路径 B1 原会话原地交接合并 Prompt：
- * 使用 markdownFenceFor 动态围栏安全包裹历史摘要与用户新指令，确保优先直接响应用户新指令、严禁重复复述上轮结果。
+ * 使用 markdownFenceFor 动态围栏安全包裹历史摘要与用户新指令，确保优先直接响应用户新指令、严禁重复复述上轮结果；
+ * 当 hookIntercepted 为 true 时使用明确接管首行，便于前端折起时不重复渲染上方已有用户原文。
  */
 export function buildSilentInPlaceMergedPrompt(
   handoffSummaryPrompt: string,
   userMessage: string,
+  options?: { hookIntercepted?: boolean },
 ): string {
   const safeSummary = redactSecrets(handoffSummaryPrompt.trim());
   const safeUser = userMessage.trim();
   const summaryFence = markdownFenceFor(safeSummary);
   const userFence = markdownFenceFor(safeUser);
+  const header = options?.hookIntercepted
+    ? "原会话已自动原地交接（接管用户新消息继续执行）"
+    : "用户已发出下一条新指令，请优先直接响应下方用户新指令；上方交接摘要仅作背景参考，严禁重复复述上一轮结果。";
   return [
-    "用户已发出下一条新指令，请优先直接响应下方用户新指令；上方交接摘要仅作背景参考，严禁重复复述上一轮结果。",
+    header,
     "",
     "## 上下文交接摘要（只读背景参考）",
     `${summaryFence}text`,

@@ -263,6 +263,12 @@ export default function contribute(
     .read()
     .then((state) => {
       cachedSettings = extractSettings(state);
+      // 启动预读完成后同步 silent-hooks/<convId>.json（为已有 pendingSilentInPlace 补写 marker，禁用/auto 时清净残留）。
+      void store
+        .syncAllSilentHookMarkers(cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings))
+        .catch((error) => {
+          logger.warn("[context-handoff] 启动同步静默交接 Hook marker 失败:", error);
+        });
       // 启动预读完成后检测当前是否生效 AGENT_CTX_* 环境变量覆盖并打印白名单摘要；业务背景：便于确认插件重载后已接管统一阈值配置；影响范围：启动日志。
       const { envOverrides } = resolveEffectiveSettings(
         cachedSettings,
@@ -281,9 +287,16 @@ export default function contribute(
     });
 
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    const prevSilentHooksActive = cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings);
     const prevAllowsSilent = allowsSilentMainHandoff(cachedSettings);
     cachedSettings = extractSettings(state);
-    if (allowsSilentMainHandoff(cachedSettings) !== prevAllowsSilent) {
+    const nextSilentHooksActive = cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings);
+    if (nextSilentHooksActive !== prevSilentHooksActive) {
+      void store.syncAllSilentHookMarkers(nextSilentHooksActive).catch((error) => {
+        logger.warn("[context-handoff] 设置变更同步静默交接 Hook marker 失败:", error);
+      });
+    }
+    if (allowsSilentMainHandoff(cachedSettings) !== prevAllowsSilent || nextSilentHooksActive !== prevSilentHooksActive) {
       broadcastSilentHandoffState();
     }
   });

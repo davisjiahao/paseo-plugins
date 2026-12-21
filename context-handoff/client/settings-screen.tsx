@@ -79,7 +79,7 @@ const MAIN_HANDOFF_TRIGGER_MODE_OPTIONS: readonly PickerOption[] = [
   {
     label: "smart / 智能分流（推荐）",
     value: "smart",
-    detail: "流程进行中自动切并继续；已收口等待回复时零空转，底部展示「切换并发送」",
+    detail: "流程进行中自动切并继续；AGY 会话已收口时直接回车自动原地切换，非 AGY 可在输入框底栏点切换",
   },
   {
     label: "auto / 总是自动续跑",
@@ -744,7 +744,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
           <OptionPicker
             label="主会话 300K 交接触发方式"
             title="选择主会话 300K 交接触发方式"
-            hint="smart（默认）：流程进行中自动切并继续，已收口等待回复时零空转并在底部展示「切换并发送」；auto：达阈值一律立即自动切换并续跑；silent：正常完成回合始终静默待切（盘中强刹与失败中断仍自动续跑）。"
+            hint="smart（默认）：流程进行中自动切并继续，AGY 会话已收口时直接回车自动原地切换，非 AGY 可在输入框底栏点切换；auto：达阈值一律立即自动切换并续跑；silent：正常完成回合始终静默待切（盘中强刹与失败中断仍自动续跑）。"
             value={resolveMainHandoffTriggerMode(values)}
             options={MAIN_HANDOFF_TRIGGER_MODE_OPTIONS}
             searchPlaceholder="筛选触发方式..."

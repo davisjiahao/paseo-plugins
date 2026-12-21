@@ -6,10 +6,9 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginComposer } from "@getpaseo/plugin/client";
-import type {
-  ChatFooterItemPropsLike,
-  SilentHandoffClient,
-} from "../client/silent-handoff";
+import type { SilentHandoffClient } from "../client/silent-handoff";
+import serverContribute from "../index.server";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   buildPreviousReplyCardData,
   buildSilentInPlaceMergedPrompt,
@@ -33,7 +32,12 @@ import {
   type PaseoServerLike,
   type TurnAfterEvent,
 } from "../server/handoff-engine";
-import { HandoffStateStore } from "../server/state";
+import {
+  extractConversationId,
+  HandoffStateStore,
+  isHookInterceptSupportedProvider,
+  isSilentInPlaceHookSupported,
+} from "../server/state";
 import {
   dismissSilentInPlaceHandoffRpc,
   executeSilentInPlaceHandoffRpc,
@@ -126,6 +130,7 @@ function loadSilentHandoffModule() {
     }
     if (request === "@getpaseo/plugin/client/ui") {
       return {
+        Action: "Action",
         Icon: "Icon",
         useToast: () => ({ show() {}, error() {} }),
       };
@@ -143,9 +148,7 @@ function loadSilentHandoffModule() {
 
 const {
   registerSilentHandoffContributions,
-  SILENT_IN_PLACE_DISMISS_PILL_ID,
-  SILENT_IN_PLACE_FOOTER_ID,
-  SILENT_IN_PLACE_PILL_ID,
+  SILENT_IN_PLACE_COMPOSER_ACTION_ID,
 } = loadSilentHandoffModule();
 
 interface MockAgentState {
@@ -1380,6 +1383,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     let executeHandler: (input: unknown) => Promise<unknown> = async () => ({ ok: true, agentId: "main-1", mode: "native_switch" });
     let subPush: ((s: SilentHandoffStateSnapshot) => void) | null = null;
     const bridgeHolder: { fn: ((props: { workspaceId: string; agentId: string }) => null) | null } = { fn: null };
+    const composerActionHolder: { id: string; fn: (() => unknown) | null } = { id: "", fn: null };
 
     const client = {
       paseo: {
@@ -1408,7 +1412,11 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
           },
         };
       },
-      addComposerItem: () => () => undefined,
+      addComposerItem: ({ id, Component }: { id: string; Component: () => unknown }) => {
+        composerActionHolder.id = id;
+        composerActionHolder.fn = Component;
+        return () => undefined;
+      },
       addComposerPillItem: ({ Component }: { Component: (props: { workspaceId: string; agentId: string }) => null }) => {
         bridgeHolder.fn = Component;
         return () => undefined;
@@ -1432,10 +1440,13 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       },
     } as unknown as SilentHandoffClient;
 
+    let activeComposerForAction: PluginComposer = inPlaceComp as unknown as PluginComposer;
+    let tickA = 0;
     const ctrl = registerSilentHandoffContributions(client, {
       attachTimeoutMs: 50,
       attachRetryDelaysMs: [10],
       hooks: {
+        useComposer: () => activeComposerForAction,
         useComposers: ((selector: { agentId?: string }) =>
           selector.agentId && composers.has(selector.agentId)
             ? [composers.get(selector.agentId)!]
@@ -1455,11 +1466,14 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
           error: (message) => { toasts.push({ message, variant: "error" }); },
         }),
         useEffect: (fn) => { fn(); },
+        useState: ((init: unknown) => [tickA, (v: unknown) => { tickA = typeof v === "function" ? (v as (n: number) => number)(tickA) : Number(v); }]) as unknown as typeof import("react").useState,
       },
     });
 
-    // 挂载 bridge 以绑定 toast 与 workspaceId
+    // 挂载 bridge 以绑定 toast，且确认绝不注册旧 ComposerPill
     assert.ok(bridgeHolder.fn);
+    assert.equal(composerActionHolder.id, SILENT_IN_PLACE_COMPOSER_ACTION_ID);
+    assert.ok(composerActionHolder.fn);
     bridgeHolder.fn({ workspaceId: "ws-1", agentId: "main-1" });
 
     // 推送 A1 + B1 快照
@@ -1490,6 +1504,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
           targetProviderModel: "codex/gpt-6.3-astra",
           usedTokens: 280_000,
           handoffFilePath: "/tmp/h.md",
+          hookInterceptSupported: false,
           createdAt: "2026-12-20T01:00:00.000Z",
         },
       ],
@@ -1501,19 +1516,21 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     assert.equal(newComp.attachments[0]!.item.id, `${FORK_CONTEXT_SOURCE_ID}:succ-1`);
     assert.equal(newComp.prompt, "用户已有草稿不能被覆盖");
     assert.equal(newComp.focusedCount, 0);
+    assert.equal(pills.size, 0);
 
-    // B1: 空草稿显示「原地交接并继续」，输入文字后切换为「原地交接并发送」
-    assert.equal(pills.get(`main-1:${SILENT_IN_PLACE_PILL_ID}`)?.label, "原地交接并继续");
+    // B1: 输入框底栏 Action 空草稿显示「立即切换」，输入文字后切换为「切换并发送」
+    const renderAction = () => composerActionHolder.fn!() as RenderedElement | null;
+    assert.equal(renderAction()?.type, "Action");
+    assert.equal(renderAction()?.props.title, "立即切换");
     inPlaceComp.prompt = "帮我继续查 bug";
-    bridgeHolder.fn({ workspaceId: "ws-1", agentId: "main-1" });
-    assert.equal(pills.get(`main-1:${SILENT_IN_PLACE_PILL_ID}`)?.label, "原地交接并发送");
+    assert.equal(renderAction()?.props.title, "切换并发送");
 
     // B1 附件防丢：草稿带附件时拦截并 Toast 提示，0 次 RPC
     inPlaceComp.attachments = [
       { sourceId: "file", item: { id: "f1", identifier: "f1", title: "a.ts", url: "file:///a.ts", text: "x", resourceType: "file" } },
     ];
     rpcCalls = [];
-    await pills.get(`main-1:${SILENT_IN_PLACE_PILL_ID}`)?.onPress?.();
+    await (renderAction()?.props.onPress as () => Promise<void>)();
     assert.equal(rpcCalls.filter((c) => c.name === executeSilentInPlaceHandoffRpc.name).length, 0);
     assert.ok(toasts.some((t) => t.message.includes("暂不支持携带草稿附件")));
     assert.equal(inPlaceComp.attachments.length, 1);
@@ -1524,10 +1541,10 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       inPlaceComp.prompt = "等待期间用户改写的新草稿";
       return { ok: true, agentId: "main-1", mode: "native_switch" };
     };
-    await pills.get(`main-1:${SILENT_IN_PLACE_PILL_ID}`)?.onPress?.();
+    await (renderAction()?.props.onPress as () => Promise<void>)();
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(inPlaceComp.prompt, "等待期间用户改写的新草稿");
-    assert.equal(pills.has(`main-1:${SILENT_IN_PLACE_PILL_ID}`), false);
+    assert.equal(renderAction(), null);
 
     // 重新推入 B1 并测试未修改草稿时成功清空
     inPlaceComp.prompt = "原样发送";
@@ -1548,11 +1565,11 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       ],
     });
     executeHandler = async () => ({ ok: true, agentId: "main-1", mode: "native_switch" });
-    await pills.get(`main-1:${SILENT_IN_PLACE_PILL_ID}`)?.onPress?.();
+    await (renderAction()?.props.onPress as () => Promise<void>)();
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(inPlaceComp.prompt, "");
 
-    // 重新推入 B1 并测试「忽略」Pill
+    // 重新推入 B1 并测试 dismissPendingInPlace 清除 pending 与 Action
     subPush!({
       epochId: "epoch-1",
       revision: 3,
@@ -1569,10 +1586,14 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         },
       ],
     });
-    await pills.get(`main-1:${SILENT_IN_PLACE_DISMISS_PILL_ID}`)?.onPress?.();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(pills.has(`main-1:${SILENT_IN_PLACE_PILL_ID}`), false);
+    assert.notEqual(renderAction(), null);
+    await ctrl.dismissPendingInPlace("main-1");
+    assert.equal(renderAction(), null);
     assert.ok(rpcCalls.some((c) => c.name === dismissSilentInPlaceHandoffRpc.name));
+
+    // 非待切会话 composer 返回 null
+    activeComposerForAction = newComp as unknown as PluginComposer;
+    assert.equal(renderAction(), null);
 
     ctrl.dispose();
   });
@@ -2068,6 +2089,8 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     let currentSettings: ContextHandoffSettings = { ...DEFAULT_SETTINGS, silentMainHandoff: true };
     let subPush: ((s: SilentHandoffStateSnapshot) => void) | null = null;
     const bridgeHolder: { fn: ((props: { workspaceId: string; agentId: string }) => null) | null } = { fn: null };
+    let composerActionId = "";
+    const composerActionBox: { fn: (() => unknown) | null } = { fn: null };
     const comp = {
       context: "agent" as const,
       prompt: "",
@@ -2098,7 +2121,11 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
           },
         };
       },
-      addComposerItem: () => () => undefined,
+      addComposerItem: ({ id, Component }: { id: string; Component: () => unknown }) => {
+        composerActionId = id;
+        composerActionBox.fn = Component;
+        return () => undefined;
+      },
       addComposerPillItem: ({ Component }: { Component: (props: { workspaceId: string; agentId: string }) => null }) => {
         bridgeHolder.fn = Component;
         return () => undefined;
@@ -2110,8 +2137,10 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       rpc: async () => ({ epochId: "e-1", revision: 0, pendingNewSessions: [], pendingInPlace: [] }),
     } as unknown as SilentHandoffClient;
 
+    let tickPillTest = 0;
     const ctrl = registerSilentHandoffContributions(client, {
       hooks: {
+        useComposer: () => comp as unknown as PluginComposer,
         useComposers: (() => [comp]) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useComposers?: infer C } ? C : never,
         useSettings: (() => ({
           status: "ready",
@@ -2125,9 +2154,12 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         })) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useSettings?: infer S } ? S : never,
         useToast: () => ({ show() {}, error() {} }),
         useEffect: (fn) => { fn(); },
+        useState: ((init: unknown) => [tickPillTest, (v: unknown) => { tickPillTest = typeof v === "function" ? (v as (n: number) => number)(tickPillTest) : Number(v); }]) as unknown as typeof import("react").useState,
       },
     });
     assert.ok(bridgeHolder.fn);
+    assert.equal(composerActionId, SILENT_IN_PLACE_COMPOSER_ACTION_ID);
+    assert.ok(composerActionBox.fn);
     bridgeHolder.fn({ workspaceId: "ws-1", agentId: "main-pill-1" });
     subPush!({
       epochId: "e-1",
@@ -2145,31 +2177,32 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         },
       ],
     });
-    assert.equal(pills.has(`main-pill-1:${SILENT_IN_PLACE_PILL_ID}`), true);
+    assert.equal(pills.size, 0);
+    assert.equal((composerActionBox.fn() as RenderedElement | null)?.type, "Action");
 
-    // 将 mainHandoffTriggerMode 切为 auto 后重新渲染 bridge -> 立即清掉所有静默 Pill
+    // 将 mainHandoffTriggerMode 切为 auto 后重新渲染 -> 立即隐藏输入框底栏 Action（返回 null）
     currentSettings = { ...DEFAULT_SETTINGS, mainHandoffTriggerMode: "auto", silentMainHandoff: false };
     bridgeHolder.fn({ workspaceId: "ws-1", agentId: "main-pill-1" });
-    assert.equal(pills.has(`main-pill-1:${SILENT_IN_PLACE_PILL_ID}`), false);
-    assert.equal(pills.has(`main-pill-1:${SILENT_IN_PLACE_DISMISS_PILL_ID}`), false);
+    assert.equal(composerActionBox.fn(), null);
     ctrl.dispose();
   });
 
-  it("SilentInPlaceChatFooter: prefers addChatFooterItem without registering ComposerPill, adapts to draft & mobile touch targets, handles switch/draft guard/dismiss", async () => {
+  it("SilentInPlaceComposerAction: never registers addChatFooterItem or addComposerPill, mounts idempotent <Action /> in composer bar, guards draft & double-mount re-entrancy", async () => {
     let pillAddCalls = 0;
-    let footerId = "";
-    let footerComponent: ((props: ChatFooterItemPropsLike) => unknown) | null = null;
+    let footerAddCalls = 0;
+    let composerItemId = "";
+    let composerActionComponent: (() => unknown) | null = null;
     let subPush: ((s: SilentHandoffStateSnapshot) => void) | null = null;
     const toasts: Array<{ message: string; variant?: string }> = [];
     const rpcCalls: Array<{ name: string; input: unknown }> = [];
     let executeHandler: (input: unknown) => Promise<unknown> = async () => ({
       ok: true,
-      agentId: "main-footer-1",
+      agentId: "main-action-1",
       mode: "native_switch",
     });
 
     const comp = {
-      context: "agent" as const,
+      context: "agent" as "agent" | "draft",
       prompt: "",
       attachments: [] as Array<{ sourceId: string; item: { id: string } }>,
       setPrompt(v: string) {
@@ -2190,19 +2223,22 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       paseo: {
         agents: {
           list: async () => ({
-            entries: [{ agent: { id: "main-footer-1", workspaceId: "ws-1", status: "idle", archivedAt: null } }],
+            entries: [{ agent: { id: "main-action-1", workspaceId: "ws-1", status: "idle", archivedAt: null } }],
           }),
         },
       },
-      composers: ({ agentId }: { agentId?: string }) => (agentId === "main-footer-1" ? [comp] : []),
+      composers: ({ agentId }: { agentId?: string }) => (agentId === "main-action-1" ? [comp] : []),
       addComposerPill: () => {
         pillAddCalls += 1;
         return { update() {}, remove() {} };
       },
-      addComposerItem: () => () => undefined,
-      addChatFooterItem: ({ id, Component }: { id: string; Component: (props: ChatFooterItemPropsLike) => unknown }) => {
-        footerId = id;
-        footerComponent = Component;
+      addChatFooterItem: () => {
+        footerAddCalls += 1;
+        return () => undefined;
+      },
+      addComposerItem: ({ id, Component }: { id: string; Component: () => unknown }) => {
+        composerItemId = id;
+        composerActionComponent = Component;
         return () => undefined;
       },
       subscribe: (_c: unknown, _i: unknown, onEvent: (s: SilentHandoffStateSnapshot) => void) => {
@@ -2212,7 +2248,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       rpc: async (contract: { name: string }, input: unknown) => {
         rpcCalls.push({ name: contract.name, input });
         if (contract.name === getSilentHandoffStateRpc.name) {
-          return { epochId: "e-footer", revision: 0, pendingNewSessions: [], pendingInPlace: [] };
+          return { epochId: "e-action", revision: 0, pendingNewSessions: [], pendingInPlace: [] };
         }
         if (contract.name === executeSilentInPlaceHandoffRpc.name) {
           return executeHandler(input);
@@ -2225,10 +2261,12 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     } as unknown as SilentHandoffClient;
 
     let tickState = 0;
+    const effectCleanups: Array<() => void> = [];
     const ctrl = registerSilentHandoffContributions(client, {
       hooks: {
+        useComposer: () => comp as unknown as PluginComposer,
         useComposers: ((selector: { agentId?: string }) =>
-          selector.agentId === "main-footer-1" ? [comp] : []) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useComposers?: infer C } ? C : never,
+          selector.agentId === "main-action-1" ? [comp] : []) as unknown as NonNullable<Parameters<typeof registerSilentHandoffContributions>[1]>["hooks"] extends { useComposers?: infer C } ? C : never,
         useSettings: (() => ({
           status: "ready",
           revision: "1",
@@ -2243,98 +2281,98 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
           show: (message: string, opts?: { variant?: string }) => { toasts.push({ message, variant: opts?.variant }); },
           error: (message: string) => { toasts.push({ message, variant: "error" }); },
         }),
-        useEffect: (fn) => { fn(); },
+        useEffect: (fn) => {
+          const cleanup = fn();
+          if (typeof cleanup === "function") effectCleanups.push(cleanup);
+        },
         useState: ((init: unknown) => [tickState, (v: unknown) => { tickState = typeof v === "function" ? (v as (n: number) => number)(tickState) : Number(v); }]) as unknown as typeof import("react").useState,
       },
     });
 
-    assert.equal(footerId, SILENT_IN_PLACE_FOOTER_ID);
-    assert.equal(ctrl.hasChatFooter(), true);
-    assert.ok(footerComponent);
+    // 彻底移除 addChatFooterItem 与 addComposerPill 注册，只注册 addComposerItem
+    assert.equal(footerAddCalls, 0);
+    assert.equal(pillAddCalls, 0);
+    assert.equal(composerItemId, SILENT_IN_PLACE_COMPOSER_ACTION_ID);
+    assert.ok(composerActionComponent);
 
-    const renderFooter = (compact: boolean, agentId = "main-footer-1") =>
-      footerComponent!({
-        theme: MOCK_THEME,
-        host: { id: "local", label: "Local" },
-        layout: { compact, platform: compact ? "ios" : "web" },
-        agentId,
-      });
+    const renderAction = () => composerActionComponent!() as RenderedElement | null;
 
-    // 无待切时返回 null（0px 占位）
-    assert.equal(renderFooter(false), null);
+    // 无待切时返回 null（0 占位）
+    assert.equal(renderAction(), null);
 
-    // 推送待切快照（301K），且绝对不调用 addComposerPill（防挤爆移动端输入框上方 Pill 栏）
+    // 推送待切快照（301K）
     subPush!({
-      epochId: "e-footer",
+      epochId: "e-action",
       revision: 1,
       pendingNewSessions: [],
       pendingInPlace: [
         {
-          agentId: "main-footer-1",
+          agentId: "main-action-1",
           mode: "native_switch",
           sourceTurnId: "t1",
           targetProviderModel: "codex/gpt-6.3-astra",
           usedTokens: 301_000,
           handoffFilePath: "/tmp/h.md",
+          hookInterceptSupported: true,
           createdAt: "2026-12-20T01:00:00.000Z",
         },
       ],
     });
     assert.equal(pillAddCalls, 0);
-    assert.equal(ctrl.getPendingInPlace("main-footer-1")?.usedTokens, 301_000);
+    assert.equal(footerAddCalls, 0);
+    assert.equal(ctrl.getPendingInPlace("main-action-1")?.hookInterceptSupported, true);
 
-    // 非目标会话返回 null
-    assert.equal(renderFooter(false, "other-agent"), null);
+    // draft 上下文返回 null
+    comp.context = "draft";
+    assert.equal(renderAction(), null);
+    comp.context = "agent";
 
-    // 空草稿：桌面端展示「立即切换」+「忽略」；移动端 compact 展示精简文案且按钮热区 >=44px（minHeight 36 + hitSlop 4*2）
-    const desktopEmptyTree = collectTree(renderFooter(false));
-    assert.ok(desktopEmptyTree.texts.some((t) => t.includes("301K 摘要已备 · 输入新消息后点「切换并发送」合为一轮")));
-    assert.ok(desktopEmptyTree.texts.includes("立即切换"));
-    assert.ok(desktopEmptyTree.texts.includes("忽略"));
+    // 模拟桌面栏 + 溢出抽屉双挂载：两实例同时渲染原生 <Action icon="ArrowRightLeft" /> 且订阅幂等
+    const desktopAction = renderAction();
+    const overflowAction = renderAction();
+    assert.equal(desktopAction?.type, "Action");
+    assert.equal(desktopAction?.props.icon, "ArrowRightLeft");
+    assert.equal(desktopAction?.props.title, "立即切换");
+    assert.equal(desktopAction?.props.disabled, false);
+    assert.equal(overflowAction?.type, "Action");
+    assert.equal(overflowAction?.props.title, "立即切换");
 
-    const mobileEmptyTree = collectTree(renderFooter(true));
-    assert.ok(mobileEmptyTree.texts.some((t) => t.includes("301K 已备 · 打字后点切换")));
-    const mobileButtons = mobileEmptyTree.elements.filter((e) => e.type === "Pressable");
-    assert.equal(mobileButtons.length, 2);
-    for (const btn of mobileButtons) {
-      const style = btn.props.style as Record<string, unknown>;
-      const hs = btn.props.hitSlop as { top: number; bottom: number };
-      assert.equal(style.minHeight, 36);
-      assert.ok(36 + hs.top + hs.bottom >= 44);
-    }
-
-    // 非空草稿：切换为「切换并发送」；点击后携带草稿调 RPC，草稿未变则清空
+    // 非空草稿切换文案为「切换并发送」，并发点击双挂载实例只发 1 次 RPC，期间展示「切换中…」+ disabled
     comp.prompt = "请顺便把 E2E 日志也检查一下";
-    const desktopDraftTree = collectTree(renderFooter(false));
-    assert.ok(desktopDraftTree.texts.some((t) => t.includes("301K 摘要已备 · 携带当前输入合为一轮")));
-    assert.ok(desktopDraftTree.texts.includes("切换并发送"));
-    const mobileDraftTree = collectTree(renderFooter(true));
-    assert.ok(mobileDraftTree.texts.some((t) => t.includes("301K 已备 · 携当前输入切换")));
-    const switchBtn = desktopDraftTree.elements.find(
-      (e) => e.type === "Pressable" && e.props.accessibilityLabel === "切换并发送",
-    );
-    assert.ok(switchBtn);
-    (switchBtn.props.onPress as () => void)();
-    await new Promise((r) => setTimeout(r, 15));
-    const execCall = rpcCalls.find((c) => c.name === executeSilentInPlaceHandoffRpc.name);
-    assert.ok(execCall);
-    assert.deepEqual(execCall.input, {
-      agentId: "main-footer-1",
+    let resolveRpc!: (v: unknown) => void;
+    executeHandler = () => new Promise((resolve) => { resolveRpc = resolve; });
+    const draftActionA = renderAction()!;
+    const draftActionB = renderAction()!;
+    assert.equal(draftActionA.props.title, "切换并发送");
+    const p1 = (draftActionA.props.onPress as () => Promise<void>)();
+    const busyAction = renderAction()!;
+    assert.equal(busyAction.props.title, "切换中…");
+    assert.equal(busyAction.props.disabled, true);
+    const p2 = (draftActionB.props.onPress as () => Promise<void>)();
+    resolveRpc({ ok: true, agentId: "main-action-1", mode: "native_switch" });
+    await Promise.all([p1, p2]);
+    const execCalls = rpcCalls.filter((c) => c.name === executeSilentInPlaceHandoffRpc.name);
+    assert.equal(execCalls.length, 1);
+    assert.deepEqual(execCalls[0]!.input, {
+      agentId: "main-action-1",
       userMessage: "请顺便把 E2E 日志也检查一下",
       expectedTurnId: "t1",
     });
     assert.equal(comp.prompt, "");
-    assert.equal(renderFooter(false), null);
+    assert.equal(renderAction(), null);
+
+    // 卸载清理函数可安全执行不抛错
+    for (const fn of effectCleanups) fn();
 
     // 再次推入待切，测试草稿在等待 RPC 期间被改写时不清空新草稿
     comp.prompt = "原草稿";
     subPush!({
-      epochId: "e-footer",
+      epochId: "e-action",
       revision: 2,
       pendingNewSessions: [],
       pendingInPlace: [
         {
-          agentId: "main-footer-1",
+          agentId: "main-action-1",
           mode: "native_switch",
           sourceTurnId: "t2",
           targetProviderModel: "codex/gpt-6.3-astra",
@@ -2346,65 +2384,31 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     });
     executeHandler = async () => {
       comp.prompt = "等待期间用户改写的新草稿";
-      return { ok: true, agentId: "main-footer-1", mode: "native_switch" };
+      return { ok: true, agentId: "main-action-1", mode: "native_switch" };
     };
-    const draftTree2 = collectTree(renderFooter(false));
-    const switchBtn2 = draftTree2.elements.find(
-      (e) => e.type === "Pressable" && e.props.accessibilityLabel === "切换并发送",
-    );
-    (switchBtn2!.props.onPress as () => void)();
-    await new Promise((r) => setTimeout(r, 15));
+    await (renderAction()!.props.onPress as () => Promise<void>)();
     assert.equal(comp.prompt, "等待期间用户改写的新草稿");
 
-    // 再次推入待切，测试点击「忽略」清 pending、弹轻提示并返回 null
+    // 再次推入待切，切设置到 auto 模式时立即隐藏（返回 null）
     subPush!({
-      epochId: "e-footer",
+      epochId: "e-action",
       revision: 3,
       pendingNewSessions: [],
       pendingInPlace: [
         {
-          agentId: "main-footer-1",
-          mode: "compact_resume",
-          sourceTurnId: "t3",
-          targetProviderModel: "legacy/gemini-4-neon",
-          usedTokens: 308_000,
-          handoffFilePath: "/tmp/h3.md",
-          createdAt: "2026-12-20T01:03:00.000Z",
-        },
-      ],
-    });
-    const dismissTree = collectTree(renderFooter(false));
-    const dismissBtn = dismissTree.elements.find(
-      (e) => e.type === "Pressable" && e.props.accessibilityLabel === "忽略本次待切交接",
-    );
-    assert.ok(dismissBtn);
-    (dismissBtn.props.onPress as () => void)();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(ctrl.hasPendingInPlace("main-footer-1"), false);
-    assert.equal(renderFooter(false), null);
-    assert.ok(rpcCalls.some((c) => c.name === dismissSilentInPlaceHandoffRpc.name));
-    assert.ok(toasts.some((t) => t.message.includes("已忽略本次待切交接")));
-
-    // 再次推入待切，切设置到 auto 模式时立即隐藏（返回 null）
-    subPush!({
-      epochId: "e-footer",
-      revision: 4,
-      pendingNewSessions: [],
-      pendingInPlace: [
-        {
-          agentId: "main-footer-1",
+          agentId: "main-action-1",
           mode: "native_switch",
-          sourceTurnId: "t4",
+          sourceTurnId: "t3",
           targetProviderModel: "codex/gpt-6.3-astra",
           usedTokens: 312_000,
-          handoffFilePath: "/tmp/h4.md",
+          handoffFilePath: "/tmp/h3.md",
           createdAt: "2026-12-20T01:04:00.000Z",
         },
       ],
     });
-    assert.notEqual(renderFooter(false), null);
+    assert.notEqual(renderAction(), null);
     currentSettings = { ...DEFAULT_SETTINGS, mainHandoffTriggerMode: "auto", silentMainHandoff: false };
-    assert.equal(renderFooter(false), null);
+    assert.equal(renderAction(), null);
 
     ctrl.dispose();
   });
@@ -2542,6 +2546,739 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       assert.doesNotMatch(content, /from\s+["']node:/, `${rel} must not import node:*`);
       assert.doesNotMatch(content, /from\s+["']\.\.?\/server\//, `${rel} must not import server/*`);
       assert.doesNotMatch(content, /@getpaseo\/plugin\/server/, `${rel} must not import @getpaseo/plugin/server`);
+    }
+  });
+
+  it("extractConversationId & isHookInterceptSupportedProvider validate bare UUID, plugin wrapper, and reject traversal", () => {
+    const uuid = "041e3f49-3c23-42e2-89e0-82e7a3e32c56";
+    assert.equal(extractConversationId(uuid), uuid);
+    assert.equal(
+      extractConversationId(`plugin:${JSON.stringify({ version: 1, data: { sessionId: uuid } })}`),
+      uuid,
+    );
+    assert.equal(extractConversationId("conv_safe-12345678"), "conv_safe-12345678");
+    // 路径穿越、非法格式、过短/过长、错误版本全部拒绝
+    assert.equal(extractConversationId("../etc/passwd"), null);
+    assert.equal(extractConversationId("a/b/cdefghij"), null);
+    assert.equal(extractConversationId("short12"), null);
+    assert.equal(extractConversationId("a".repeat(129)), null);
+    assert.equal(extractConversationId('plugin:{"version":2,"data":{"sessionId":"041e3f49-3c23-42e2-89e0-82e7a3e32c56"}}'), null);
+    assert.equal(extractConversationId('plugin:{"version":1,"data":{"sessionId":"../evil/../../x"}}'), null);
+    assert.equal(extractConversationId("plugin:{not-json"), null);
+    assert.equal(extractConversationId(""), null);
+    assert.equal(extractConversationId(null), null);
+
+    assert.equal(isHookInterceptSupportedProvider("antigravity"), true);
+    assert.equal(isHookInterceptSupportedProvider("better-paseo-antigravity"), true);
+    assert.equal(isHookInterceptSupportedProvider("  Antigravity "), true);
+    assert.equal(isHookInterceptSupportedProvider("codex"), false);
+    assert.equal(isHookInterceptSupportedProvider("codex-alt"), false);
+    assert.equal(isHookInterceptSupportedProvider(undefined), false);
+
+    assert.equal(
+      isSilentInPlaceHookSupported({ sourceProvider: "antigravity", sourceSessionId: uuid }),
+      true,
+    );
+    assert.equal(
+      isSilentInPlaceHookSupported({ sourceProvider: "antigravity", sourceSessionId: "../bad" }),
+      false,
+    );
+    assert.equal(
+      isSilentInPlaceHookSupported({ sourceProvider: "codex", sourceSessionId: uuid }),
+      false,
+    );
+  });
+
+  it("synchronizes silent-hooks markers across write, update, clear, disable, restorePendingArchives, and settings subscribe", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ch-hook-markers-"));
+    try {
+      const store = new HandoffStateStore(tmpDir);
+      const conv1 = "11111111-2222-3333-4444-555555555555";
+      const conv2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      const wrappedConv2 = `plugin:${JSON.stringify({ version: 1, data: { sessionId: conv2 } })}`;
+
+      const makePending = (overrides: Record<string, unknown> = {}) => ({
+        mode: "native_switch" as const,
+        strategy: "auto" as const,
+        sourceTurnId: "t1",
+        sourceSessionId: conv1,
+        sourceProvider: "antigravity",
+        sourceModel: "gemini-4-neon",
+        sourceModeId: "full-access",
+        sourceThinkingOptionId: "xhigh",
+        targetProvider: "better-paseo-antigravity",
+        targetModel: "gemini-4-neon",
+        targetModeId: "full-access",
+        resolvedProviderModel: "better-paseo-antigravity/gemini-4-neon",
+        usedTokens: 313_000,
+        handoffThreshold: 250_000,
+        handoffFilePath: path.join(tmpDir, "h.md"),
+        fullTranscriptPath: null,
+        resumePrompt: "摘要正文",
+        compactMessageId: "c1",
+        resumeMessageId: "r1",
+        createdAt: "2026-12-21T01:00:00.000Z",
+        ...overrides,
+      });
+
+      // 1) AGY 写入 pendingSilentInPlace -> 自动原子写入 silent-hooks/<conv1>.json
+      await store.updateAgentState("agent-agy", (prev) => ({
+        ...prev,
+        pendingSilentInPlace: makePending(),
+      }));
+      const marker1Path = path.join(store.silentHooksDir, `${conv1}.json`);
+      const marker1 = JSON.parse(await fs.readFile(marker1Path, "utf8"));
+      assert.deepEqual(marker1, {
+        version: 1,
+        agentId: "agent-agy",
+        sourceTurnId: "t1",
+        sourceSessionId: conv1,
+        conversationId: conv1,
+        sourceProvider: "antigravity",
+        createdAt: "2026-12-21T01:00:00.000Z",
+      });
+
+      // 2) 非 AGY (codex) 写入 pendingSilentInPlace -> 不写 marker
+      await store.updateAgentState("agent-codex", (prev) => ({
+        ...prev,
+        pendingSilentInPlace: makePending({
+          sourceProvider: "codex",
+          targetProvider: "codex-alt",
+          sourceSessionId: "99999999-8888-7777-6666-555555555555",
+        }),
+      }));
+      assert.deepEqual(await fs.readdir(store.silentHooksDir), [`${conv1}.json`]);
+
+      // 3) 更新为 plugin 包装串 conv2 -> 新写 conv2.json 并清理旧 conv1.json
+      await store.updateAgentState("agent-agy", (prev) => ({
+        ...prev,
+        pendingSilentInPlace: makePending({ sourceTurnId: "t2", sourceSessionId: wrappedConv2 }),
+      }));
+      assert.deepEqual(await fs.readdir(store.silentHooksDir), [`${conv2}.json`]);
+      const marker2 = JSON.parse(await fs.readFile(path.join(store.silentHooksDir, `${conv2}.json`), "utf8"));
+      assert.equal(marker2.conversationId, conv2);
+      assert.equal(marker2.sourceSessionId, wrappedConv2);
+      assert.equal(marker2.sourceTurnId, "t2");
+
+      // 4) 禁用/切 auto -> 清空全部残留 marker；重新开启 -> 从 state.json 补写回来
+      await store.syncAllSilentHookMarkers(false);
+      assert.deepEqual(await fs.readdir(store.silentHooksDir), []);
+      await store.syncAllSilentHookMarkers(true);
+      assert.deepEqual(await fs.readdir(store.silentHooksDir), [`${conv2}.json`]);
+
+      // 5) 模拟重启恢复（删掉 marker 文件，仅留 state.json）-> restorePendingArchives 补写 marker
+      await fs.unlink(path.join(store.silentHooksDir, `${conv2}.json`));
+      const storeReloaded = new HandoffStateStore(tmpDir);
+      const mockDeps: HandoffEngineDeps = {
+        store: storeReloaded,
+        scheduler: new ArchiveScheduler(),
+        getSettings: () => ({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }),
+        env: {},
+        thresholdEnvFile: null,
+      };
+      await restorePendingArchives(mockDeps, { agents: { ref: () => ({}) } } as unknown as PaseoServerLike);
+      assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), [`${conv2}.json`]);
+
+      // 6) getSilentHandoffState 准确填充 hookInterceptSupported
+      const snapshot = await getSilentHandoffState(mockDeps);
+      const agyEntry = snapshot.pendingInPlace.find((e) => e.agentId === "agent-agy");
+      const codexEntry = snapshot.pendingInPlace.find((e) => e.agentId === "agent-codex");
+      assert.equal(agyEntry?.hookInterceptSupported, true);
+      assert.equal(codexEntry?.hookInterceptSupported, false);
+
+      // 7) index.server.ts settingsHandle.subscribe 切为 auto / enabled=false 时清空全部 marker，再切回 smart 补写
+      const subHolder: {
+        fn: ((state: { status: "ready"; values: ContextHandoffSettings; revision: string }) => void) | null;
+      } = { fn: null };
+      const fakeServer = {
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }, revision: "1" }),
+          subscribe: (fn: (state: { status: "ready"; values: ContextHandoffSettings; revision: string }) => void) => {
+            subHolder.fn = fn;
+            return () => undefined;
+          },
+        }),
+        addHook: () => () => undefined,
+        handle: () => undefined,
+      } as unknown as PluginServerContext;
+      const disposeServer = serverContribute(fakeServer, {
+        store: storeReloaded,
+        env: {},
+        thresholdEnvFile: null,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(subHolder.fn);
+      subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "auto" }, revision: "2" });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), []);
+      subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }, revision: "3" });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), [`${conv2}.json`]);
+      subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: false, mainHandoffTriggerMode: "smart" }, revision: "4" });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), []);
+      disposeServer();
+
+      // 8) 忽略/清理 pendingSilentInPlace 同步清理 marker
+      await storeReloaded.syncAllSilentHookMarkers(true);
+      await storeReloaded.clearPendingSilentInPlace("agent-agy", "t2");
+      assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), []);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handleAgentTurnAfter consumes silent-intercept receipt (usedTokens=0, turnId changed, canceled/completed) without deadlock, rejects stale/malformed receipts, and restores marker on confirmed_failure", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ch-hook-intercept-"));
+    try {
+      const store = new HandoffStateStore(tmpDir);
+      const convId = "041e3f49-3c23-42e2-89e0-82e7a3e32c56";
+      const nowMs = Date.parse("2026-12-21T05:00:00.000Z");
+      const now = () => new Date(nowMs);
+      const agentId = "main-hook-1";
+
+      const seedPending = async () => {
+        await store.updateAgentState(agentId, (prev) => ({
+          ...prev,
+          handoffDone: false,
+          lastProvider: "antigravity",
+          pendingSilentInPlace: {
+            mode: "native_switch",
+            strategy: "auto",
+            sourceTurnId: "turn-old",
+            sourceSessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: convId } })}`,
+            sourceProvider: "antigravity",
+            sourceModel: "gemini-4-neon",
+            sourceModeId: "full-access",
+            sourceThinkingOptionId: "xhigh",
+            targetProvider: "better-paseo-antigravity",
+            targetModel: "gemini-4-neon",
+            targetModeId: "full-access",
+            targetThinkingOptionId: "xhigh",
+            resolvedProviderModel: "better-paseo-antigravity/gemini-4-neon",
+            usedTokens: 313_000,
+            handoffThreshold: 250_000,
+            handoffFilePath: path.join(tmpDir, "handoff.md"),
+            fullTranscriptPath: null,
+            resumePrompt: "交接摘要：已完成第 1 步",
+            compactMessageId: "context-handoff-compact:main-hook-1:turn-old",
+            resumeMessageId: "context-handoff-in-place:main-hook-1:turn-old",
+            baselineCursor: { epoch: "ep-1", seq: 10 },
+            createdAt: "2026-12-21T04:55:00.000Z",
+          },
+        }));
+      };
+
+      const writeReceipt = async (payload: unknown) => {
+        await fs.mkdir(store.silentInterceptsDir, { recursive: true });
+        await fs.writeFile(
+          store.getSilentInterceptReceiptPath(agentId),
+          typeof payload === "string" ? payload : JSON.stringify(payload),
+          "utf8",
+        );
+      };
+
+      const switchCalls: Array<{ text: string; provider: string; model: string }> = [];
+      let nextSwitchResult: { ok: true } | { ok: false; kind: "confirmed_failure"; code: string } = { ok: true };
+
+      const fakeSnapshot: AgentSnapshotLike = {
+        id: agentId,
+        title: "Hook 主控",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        currentModeId: "full-access",
+        effectiveThinkingOptionId: "xhigh",
+        cwd: "/tmp/work",
+        workspaceId: "ws-1",
+        status: "idle",
+        archivedAt: null,
+        activeTurn: null,
+        lastUsage: { contextWindowUsedTokens: 0 },
+        persistence: { sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: convId } })}` },
+      };
+
+      const hookAgent: TurnAfterEvent["agent"] = {
+        id: agentId,
+        title: "Hook 主控",
+        provider: "antigravity",
+        cwd: "/tmp/work",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        background: false,
+        metadata: {},
+      };
+
+      const fakePaseo = {
+        agents: {
+          ref: () => ({
+            id: agentId,
+            archivedAt: null,
+            activeTurn: null,
+            lastUsage: { contextWindowUsedTokens: 0 },
+            current: () => fakeSnapshot,
+            refresh: async () => ({ agent: fakeSnapshot }),
+            timeline: {
+              refetch: async () => ({
+                epoch: "ep-1",
+                entries: [makeEntry(11, "turn-new-intercepted", { type: "user_message", text: "帮我继续修 bug" })],
+                hasOlder: false,
+                reset: false,
+                staleCursor: false,
+              }),
+              append: async () => undefined,
+            },
+            queue: { list: async () => ({ held: false, items: [] }) },
+          }),
+        },
+      } as unknown as PaseoServerLike;
+
+      const scheduler = new ArchiveScheduler({ now });
+      const deps: HandoffEngineDeps = {
+        store,
+        scheduler,
+        now,
+        env: {},
+        thresholdEnvFile: null,
+        getSettings: () => ({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }),
+        executeInPlaceSwitch: async (_id, req) => {
+          switchCalls.push({ text: req.text, provider: req.provider, model: req.model ?? "" });
+          return nextSwitchResult as never;
+        },
+      };
+
+      // 1) 负例：过期 (>5min) 与错 sourceTurnId 均安全删除 receipt 且不触发切换
+      await seedPending();
+      await writeReceipt({
+        version: 1,
+        agentId,
+        sourceTurnId: "turn-old",
+        conversationId: convId,
+        userMessage: "过期消息",
+        interceptedAtMs: nowMs - 301_000,
+      });
+      await handleAgentTurnAfter(
+        deps,
+        {
+          agent: hookAgent,
+          turnId: "turn-old",
+          outcome: { kind: "canceled", reason: "hook_terminated" },
+        },
+        fakePaseo,
+      );
+      assert.equal(switchCalls.length, 0);
+      assert.equal(await store.hasSilentInterceptReceipt(agentId), false);
+
+      await writeReceipt({
+        version: 1,
+        agentId,
+        sourceTurnId: "turn-wrong",
+        conversationId: convId,
+        userMessage: "错回合消息",
+        interceptedAtMs: nowMs - 5_000,
+      });
+      await handleAgentTurnAfter(
+        deps,
+        {
+          agent: hookAgent,
+          turnId: "turn-old",
+          outcome: { kind: "completed" },
+        },
+        fakePaseo,
+      );
+      assert.equal(switchCalls.length, 0);
+      assert.equal(await store.hasSilentInterceptReceipt(agentId), false);
+
+      // 2) 确认失败回补 marker：模拟 Hook 已删 marker，switch 返回 confirmed_failure -> pendingSilentInPlace 仍在且补写 silent-hooks/<convId>.json
+      await seedPending();
+      const markerPath = path.join(store.silentHooksDir, `${convId}.json`);
+      await fs.unlink(markerPath); // 模拟 Hook 消费删掉 marker
+      nextSwitchResult = { ok: false, kind: "confirmed_failure", code: "connect_failed" };
+      await writeReceipt({
+        version: 1,
+        agentId,
+        sourceTurnId: "turn-old",
+        conversationId: convId,
+        userMessage: "帮我继续修 bug",
+        interceptedAtMs: nowMs - 2_000,
+      });
+      await handleAgentTurnAfter(
+        deps,
+        {
+          agent: hookAgent,
+          turnId: "turn-new-intercepted",
+          outcome: { kind: "canceled", reason: "hook_terminated" },
+        },
+        fakePaseo,
+      );
+      assert.equal(switchCalls.length, 1);
+      assert.equal(await store.hasSilentInterceptReceipt(agentId), false);
+      assert.ok((await store.getAgentState(agentId)).pendingSilentInPlace);
+      const restoredMarker = JSON.parse(await fs.readFile(markerPath, "utf8"));
+      assert.equal(restoredMarker.conversationId, convId);
+      assert.equal(restoredMarker.sourceTurnId, "turn-old");
+
+      // 3) 正常命中（usedTokens=0 且 turnId !== sourceTurnId 且 outcome=canceled）：无死锁自动执行 switch，携带 hookIntercepted 首行，并清理 pending 与 marker
+      nextSwitchResult = { ok: true };
+      await fs.unlink(markerPath);
+      await writeReceipt({
+        version: 1,
+        agentId,
+        sourceTurnId: "turn-old",
+        conversationId: convId,
+        userMessage: "帮我继续修 bug",
+        interceptedAt: new Date(nowMs - 1_000).toISOString(),
+      });
+      await handleAgentTurnAfter(
+        deps,
+        {
+          agent: hookAgent,
+          turnId: "turn-new-intercepted-2",
+          outcome: { kind: "canceled", reason: "hook_terminated" },
+        },
+        fakePaseo,
+      );
+      assert.equal(switchCalls.length, 2);
+      assert.equal(switchCalls[1]!.provider, "better-paseo-antigravity");
+      assert.ok(switchCalls[1]!.text.startsWith("原会话已自动原地交接（接管用户新消息继续执行）"));
+      assert.ok(switchCalls[1]!.text.includes("帮我继续修 bug"));
+      assert.equal((await store.getAgentState(agentId)).pendingSilentInPlace, undefined);
+      assert.equal(await store.hasSilentInterceptReceipt(agentId), false);
+      assert.deepEqual(await fs.readdir(store.silentHooksDir), []);
+
+      scheduler.dispose();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Hook 接管刷新 baselineCursor 后，native_switch 首轮完成经 reviewSwitch 收敛为 completed 且清理 pendingInPlaceSwitch", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ch-hook-p0-baseline-"));
+    const scheduler = new ArchiveScheduler({ now: () => new Date("2026-12-21T05:00:00.000Z") });
+    try {
+      const store = new HandoffStateStore(tmpDir);
+      const oldConvId = "11111111-2222-3333-4444-555555555555";
+      const newConvId = "66666666-7777-8888-9999-000000000000";
+      const oldSessionId = `plugin:${JSON.stringify({ version: 1, data: { sessionId: oldConvId } })}`;
+      const newSessionId = `plugin:${JSON.stringify({ version: 1, data: { sessionId: newConvId } })}`;
+      const nowMs = Date.parse("2026-12-21T05:00:00.000Z");
+      const now = () => new Date(nowMs);
+      const agentId = "main-hook-p0";
+      const resumeMessageId = "context-handoff-in-place:main-hook-p0:t1";
+
+      await store.updateAgentState(agentId, (prev) => ({
+        ...prev,
+        handoffDone: false,
+        lastProvider: "antigravity",
+        pendingSilentInPlace: {
+          mode: "native_switch",
+          strategy: "auto",
+          sourceTurnId: "t1",
+          sourceSessionId: oldSessionId,
+          sourceProvider: "antigravity",
+          sourceModel: "gemini-4-neon",
+          sourceModeId: "full-access",
+          sourceThinkingOptionId: "xhigh",
+          targetProvider: "better-paseo-antigravity",
+          targetModel: "gemini-4-neon",
+          targetModeId: "full-access",
+          targetThinkingOptionId: "xhigh",
+          resolvedProviderModel: "better-paseo-antigravity/gemini-4-neon",
+          usedTokens: 310_000,
+          handoffThreshold: 250_000,
+          handoffFilePath: path.join(tmpDir, "handoff.md"),
+          fullTranscriptPath: null,
+          resumePrompt: "交接摘要：已完成第 1 步",
+          compactMessageId: "context-handoff-compact:main-hook-p0:t1",
+          resumeMessageId,
+          baselineCursor: { epoch: "ep-1", seq: 10 },
+          createdAt: "2026-12-21T04:55:00.000Z",
+        },
+      }));
+
+      await fs.mkdir(store.silentInterceptsDir, { recursive: true });
+      await fs.writeFile(
+        store.getSilentInterceptReceiptPath(agentId),
+        JSON.stringify({
+          version: 1,
+          agentId,
+          sourceTurnId: "t1",
+          conversationId: oldConvId,
+          userMessage: "继续排查",
+          interceptedAtMs: nowMs - 1_000,
+        }),
+        "utf8",
+      );
+
+      let currentSnapshot: AgentSnapshotLike = {
+        id: agentId,
+        title: "Hook P0 主控",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        currentModeId: "full-access",
+        effectiveThinkingOptionId: "xhigh",
+        cwd: "/tmp/work",
+        workspaceId: "ws-1",
+        status: "idle",
+        archivedAt: null,
+        activeTurn: null,
+        lastUsage: { contextWindowUsedTokens: 0 },
+        persistence: { sessionId: oldSessionId },
+      };
+
+      const timelineEntries: TimelineEntryLike[] = [
+        makeEntry(10, "t1", { type: "assistant_message", text: "上轮回复" }),
+        makeEntry(11, "t2", { type: "user_message", text: "继续排查" }),
+      ];
+      const appendedItems: Array<{ kind: string; data: Record<string, unknown> }> = [];
+      const switchCalls: Array<{ text: string; messageId?: string }> = [];
+
+      const fakePaseo = {
+        agents: {
+          ref: () => ({
+            id: agentId,
+            archivedAt: null,
+            activeTurn: null,
+            lastUsage: { contextWindowUsedTokens: 0 },
+            current: () => currentSnapshot,
+            refresh: async () => ({ agent: currentSnapshot }),
+            timeline: {
+              refetch: async () => ({
+                epoch: "ep-1",
+                entries: [...timelineEntries],
+                hasOlder: false,
+                reset: false,
+                staleCursor: false,
+              }),
+              append: async (item: { kind: string; data: Record<string, unknown> }) => {
+                appendedItems.push(item);
+              },
+            },
+            queue: { list: async () => ({ held: false, items: [] }) },
+          }),
+        },
+      } as unknown as PaseoServerLike;
+
+      const deps: HandoffEngineDeps = {
+        store,
+        scheduler,
+        now,
+        env: {},
+        thresholdEnvFile: null,
+        getSettings: () => ({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }),
+        executeInPlaceSwitch: async (_id, req) => {
+          switchCalls.push({ text: req.text, messageId: req.messageId });
+          return { ok: true } as never;
+        },
+      };
+
+      const hookAgent: TurnAfterEvent["agent"] = {
+        id: agentId,
+        title: "Hook P0 主控",
+        provider: "antigravity",
+        cwd: "/tmp/work",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        background: false,
+        metadata: {},
+      };
+
+      await handleAgentTurnAfter(
+        deps,
+        {
+          agent: hookAgent,
+          turnId: "t2",
+          outcome: { kind: "canceled", reason: "hook_terminated" },
+        },
+        fakePaseo,
+      );
+      assert.equal(switchCalls.length, 1);
+      const afterDispatch = await store.getAgentState(agentId);
+      assert.deepEqual(afterDispatch.pendingInPlaceSwitch?.baselineCursor, { epoch: "ep-1", seq: 11 });
+
+      // 模拟切换后首轮完成并触发 handleAgentTurnAfter -> reviewSwitch。
+      currentSnapshot = {
+        ...currentSnapshot,
+        provider: "better-paseo-antigravity",
+        persistence: { sessionId: newSessionId },
+      };
+      timelineEntries.push(
+        makeEntry(12, "", {
+          type: "provider_switch",
+          fromProvider: "antigravity",
+          toProvider: "better-paseo-antigravity",
+          fromSessionId: oldSessionId,
+          toSessionId: newSessionId,
+          toModel: "gemini-4-neon",
+        }),
+        makeEntry(13, "t3", {
+          type: "user_message",
+          text: switchCalls[0]!.text,
+          clientMessageId: resumeMessageId,
+          messageId: resumeMessageId,
+        }),
+        makeEntry(14, "t3", { type: "assistant_message", text: "已接管并完成排查。" }),
+      );
+
+      await handleAgentTurnAfter(
+        deps,
+        {
+          agent: { ...hookAgent, provider: "better-paseo-antigravity" },
+          turnId: "t3",
+          outcome: { kind: "completed" },
+        },
+        fakePaseo,
+      );
+
+      const finalState = await store.getAgentState(agentId);
+      assert.equal(finalState.pendingInPlaceSwitch, undefined);
+      const notice = appendedItems.find((item) => item.kind === IN_PLACE_HANDOFF_NOTICE_KIND);
+      assert.ok(notice, "expected completed InPlaceHandoffNotice card");
+      assert.equal(notice.data.status, "completed");
+      assert.equal(notice.data.mode, "native_switch");
+    } finally {
+      scheduler.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Hook 接管执行失败（非 archived）时在时间线追加 status=failed 通知卡且不误说草稿已保留", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ch-hook-p1-fail-notice-"));
+    const scheduler = new ArchiveScheduler({ now: () => new Date("2026-12-21T05:00:00.000Z") });
+    try {
+      const store = new HandoffStateStore(tmpDir);
+      const convId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      const sessionId = `plugin:${JSON.stringify({ version: 1, data: { sessionId: convId } })}`;
+      const nowMs = Date.parse("2026-12-21T05:00:00.000Z");
+      const now = () => new Date(nowMs);
+      const agentId = "main-hook-p1-fail";
+
+      await store.updateAgentState(agentId, (prev) => ({
+        ...prev,
+        handoffDone: false,
+        lastProvider: "antigravity",
+        pendingSilentInPlace: {
+          mode: "native_switch",
+          strategy: "auto",
+          sourceTurnId: "t1",
+          sourceSessionId: sessionId,
+          sourceProvider: "antigravity",
+          sourceModel: "gemini-4-neon",
+          sourceModeId: "full-access",
+          sourceThinkingOptionId: "xhigh",
+          targetProvider: "better-paseo-antigravity",
+          targetModel: "gemini-4-neon",
+          targetModeId: "full-access",
+          targetThinkingOptionId: "xhigh",
+          resolvedProviderModel: "better-paseo-antigravity/gemini-4-neon",
+          usedTokens: 310_000,
+          handoffThreshold: 250_000,
+          handoffFilePath: path.join(tmpDir, "handoff.md"),
+          fullTranscriptPath: null,
+          resumePrompt: "交接摘要：已完成第 1 步",
+          compactMessageId: "context-handoff-compact:main-hook-p1-fail:t1",
+          resumeMessageId: "context-handoff-in-place:main-hook-p1-fail:t1",
+          baselineCursor: { epoch: "ep-1", seq: 10 },
+          createdAt: "2026-12-21T04:55:00.000Z",
+        },
+      }));
+
+      await fs.mkdir(store.silentInterceptsDir, { recursive: true });
+      await fs.writeFile(
+        store.getSilentInterceptReceiptPath(agentId),
+        JSON.stringify({
+          version: 1,
+          agentId,
+          sourceTurnId: "t1",
+          conversationId: convId,
+          userMessage: "帮我查一下失败原因",
+          interceptedAtMs: nowMs - 1_000,
+        }),
+        "utf8",
+      );
+
+      const snapshot: AgentSnapshotLike = {
+        id: agentId,
+        title: "Hook P1 主控",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        currentModeId: "full-access",
+        effectiveThinkingOptionId: "xhigh",
+        cwd: "/tmp/work",
+        workspaceId: "ws-1",
+        status: "idle",
+        archivedAt: null,
+        activeTurn: null,
+        lastUsage: { contextWindowUsedTokens: 0 },
+        persistence: { sessionId },
+      };
+
+      const appendedItems: Array<{ kind: string; data: Record<string, unknown> }> = [];
+      const fakePaseo = {
+        agents: {
+          ref: () => ({
+            id: agentId,
+            archivedAt: null,
+            activeTurn: null,
+            lastUsage: { contextWindowUsedTokens: 0 },
+            current: () => snapshot,
+            refresh: async () => ({ agent: snapshot }),
+            timeline: {
+              refetch: async () => ({
+                epoch: "ep-1",
+                entries: [makeEntry(11, "t2", { type: "user_message", text: "帮我查一下失败原因" })],
+                hasOlder: false,
+                reset: false,
+                staleCursor: false,
+              }),
+              append: async (item: { kind: string; data: Record<string, unknown> }) => {
+                appendedItems.push(item);
+              },
+            },
+            queue: { list: async () => ({ held: false, items: [] }) },
+          }),
+        },
+      } as unknown as PaseoServerLike;
+
+      const deps: HandoffEngineDeps = {
+        store,
+        scheduler,
+        now,
+        env: {},
+        thresholdEnvFile: null,
+        getSettings: () => ({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }),
+        executeInPlaceSwitch: async () =>
+          ({ ok: false, kind: "confirmed_failure", code: "connect_failed" }) as never,
+      };
+
+      await handleAgentTurnAfter(
+        deps,
+        {
+          agent: {
+            id: agentId,
+            title: "Hook P1 主控",
+            provider: "antigravity",
+            cwd: "/tmp/work",
+            workspaceId: "ws-1",
+            parentAgentId: null,
+            background: false,
+            metadata: {},
+          },
+          turnId: "t2",
+          outcome: { kind: "canceled", reason: "hook_terminated" },
+        },
+        fakePaseo,
+      );
+
+      const failedNotices = appendedItems.filter((item) => item.kind === IN_PLACE_HANDOFF_NOTICE_KIND);
+      assert.equal(failedNotices.length, 1);
+      assert.equal(failedNotices[0]!.data.status, "failed");
+      assert.equal(failedNotices[0]!.data.mode, "native_switch");
+      const reason = String(failedNotices[0]!.data.reason ?? "");
+      assert.ok(reason.includes("上条消息已被拦截未发出，请重发消息或点击输入框底栏「立即切换」"));
+      assert.ok(!reason.includes("草稿已保留"));
+    } finally {
+      scheduler.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

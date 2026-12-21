@@ -248,7 +248,7 @@ export const silentNewSessionEntrySchema = z.object({
 
 export type SilentNewSessionEntry = z.infer<typeof silentNewSessionEntrySchema>;
 
-/** 路径 B1：待静默原地切换的原会话客户端同步项（驱动输入框上方 Pill）。 */
+/** 路径 B1：待静默原地切换的原会话客户端同步项（驱动输入框底栏兜底按钮与安静提示行）。 */
 export const silentInPlaceEntrySchema = z.object({
   agentId: z.string(),
   mode: z.enum(["native_switch", "compact_resume"]),
@@ -257,6 +257,7 @@ export const silentInPlaceEntrySchema = z.object({
   usedTokens: z.number().nonnegative(),
   handoffFilePath: z.string(),
   fullTranscriptPath: z.string().nullable().optional(),
+  hookInterceptSupported: z.boolean().optional(),
   createdAt: z.string(),
 });
 

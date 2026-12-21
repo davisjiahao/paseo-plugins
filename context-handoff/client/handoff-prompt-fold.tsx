@@ -68,8 +68,16 @@ const IN_PLACE_MERGED_SYSTEM_MESSAGE_ID_PREFIXES = [
 
 const IN_PLACE_MERGED_HEADER =
   "用户已发出下一条新指令，请优先直接响应下方用户新指令；上方交接摘要仅作背景参考，严禁重复复述上一轮结果。";
-const IN_PLACE_MERGED_SUMMARY_HEADING = "## 上下文交接摘要（只读背景参考）";
-const IN_PLACE_MERGED_USER_HEADING = "## 用户新指令（请直接响应）";
+const IN_PLACE_HOOK_MERGED_HEADER =
+  "原会话已自动原地交接（接管用户新消息继续执行）";
+const IN_PLACE_MERGED_SUMMARY_HEADINGS = new Set([
+  "## 上下文交接摘要（只读背景参考）",
+  "### 交接上下文摘要",
+]);
+const IN_PLACE_MERGED_USER_HEADINGS = new Set([
+  "## 用户新指令（请直接响应）",
+  "### 用户新指令",
+]);
 
 const RAW_TEXT_TRUNCATE_SUFFIX = "\n…（原文超出安全上限，预览已截断）";
 const MAX_USER_NEXT_MESSAGE_CHARS = 240;
@@ -243,15 +251,25 @@ function extractManualUserNextMessage(text: string): string | undefined {
 }
 
 /**
- * 精准解析原会话「切换并发送」合并消息（buildSilentInPlaceMergedPrompt 产物）：
- * 校验精确首行 + 两个章节头 + 合法成对动态反引号围栏，且闭合后无多余尾随正文，确保普通讨论零误折。
+ * 精准解析原会话原地交接合并消息（buildSilentInPlaceMergedPrompt 产物）：
+ * - 手动「切换并发送」首行 -> variant: "in_place_merged"（前端展示用户新指令 + 折叠摘要）；
+ * - Hook 无感回车接管首行 -> variant: "in_place_hook_merged"（前端单行折叠不重复渲染上方用户原消息）；
+ * 校验精确首行 + 两个章节头 + 合法成对动态反引号围栏，且无系统 ID 时闭合后无多余尾随正文，确保普通讨论零误折。
  */
 function parseInPlaceMergedEnvelope(
   text: string,
   allowTrailingWithSystemId: boolean,
-): { userNextMessage: string } | null {
+): { variant: "in_place_merged" | "in_place_hook_merged"; userNextMessage: string } | null {
   const lines = text.split(/\r?\n/);
-  if ((lines[0]?.trim() ?? "") !== IN_PLACE_MERGED_HEADER) return null;
+  const firstLine = lines[0]?.trim() ?? "";
+  let variant: "in_place_merged" | "in_place_hook_merged";
+  if (firstLine === IN_PLACE_MERGED_HEADER) {
+    variant = "in_place_merged";
+  } else if (firstLine === IN_PLACE_HOOK_MERGED_HEADER) {
+    variant = "in_place_hook_merged";
+  } else {
+    return null;
+  }
 
   let idx = 1;
   const skipBlankLines = () => {
@@ -260,9 +278,9 @@ function parseInPlaceMergedEnvelope(
     }
   };
 
-  const readFencedSection = (expectedHeading: string): string | null => {
+  const readFencedSection = (expectedHeadings: ReadonlySet<string>): string | null => {
     skipBlankLines();
-    if (idx >= lines.length || (lines[idx]?.trim() ?? "") !== expectedHeading) {
+    if (idx >= lines.length || !expectedHeadings.has(lines[idx]?.trim() ?? "")) {
       return null;
     }
     idx += 1;
@@ -289,9 +307,9 @@ function parseInPlaceMergedEnvelope(
     return collected.join("\n");
   };
 
-  const summaryBlock = readFencedSection(IN_PLACE_MERGED_SUMMARY_HEADING);
+  const summaryBlock = readFencedSection(IN_PLACE_MERGED_SUMMARY_HEADINGS);
   if (summaryBlock === null) return null;
-  const userBlock = readFencedSection(IN_PLACE_MERGED_USER_HEADING);
+  const userBlock = readFencedSection(IN_PLACE_MERGED_USER_HEADINGS);
   if (userBlock === null) return null;
 
   if (!allowTrailingWithSystemId) {
@@ -305,7 +323,7 @@ function parseInPlaceMergedEnvelope(
     trimmedUser.length <= MAX_IN_PLACE_MERGED_USER_MESSAGE_CHARS
       ? trimmedUser
       : `${trimmedUser.slice(0, MAX_IN_PLACE_MERGED_USER_MESSAGE_CHARS - 1)}…`;
-  return { userNextMessage };
+  return { variant, userNextMessage };
 }
 
 /**
@@ -320,10 +338,17 @@ export function parseHandoffPromptText(
 ): HandoffPromptData | null {
   if (!text) return null;
 
-  // 优先识别原会话「切换并发送」合并消息（摘要 + 用户新指令），保证真实用户输入始终还原可见。
+  // 优先识别原会话原地交接合并消息（手动切换保留用户新指令展示；Hook 接管仅单行折叠不重复渲染上方原消息）。
   const hasMergedSystemId = hasSystemMessageId(meta, IN_PLACE_MERGED_SYSTEM_MESSAGE_ID_PREFIXES);
   const mergedEnvelope = parseInPlaceMergedEnvelope(text, hasMergedSystemId);
   if (mergedEnvelope) {
+    if (mergedEnvelope.variant === "in_place_hook_merged") {
+      return {
+        variant: "in_place_hook_merged",
+        byteLength: utf8ByteLength(text),
+        rawText: truncateUtf8Text(text, HANDOFF_PROMPT_MAX_RAW_BYTES),
+      };
+    }
     return {
       variant: "in_place_merged",
       byteLength: utf8ByteLength(text),
@@ -435,6 +460,12 @@ export function buildHandoffPromptSummary(
   const sizeLabel = formatPromptByteSize(data.byteLength);
   const prefix = data.rolePrefix ? `${data.rolePrefix} ` : "";
 
+  if (data.variant === "in_place_hook_merged") {
+    return {
+      summaryText: "已自动原地交接上下文（接管上条消息）",
+      expandLabel: "展开 ▾",
+    };
+  }
   if (data.variant === "in_place_merged") {
     return {
       summaryText: `已附带交接摘要 (${sizeLabel})`,
