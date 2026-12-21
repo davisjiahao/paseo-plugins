@@ -8,15 +8,23 @@ import {
   DEFAULT_SETTINGS,
 } from "../shared/settings";
 import {
+  AGY_EMPTY_TURN_WARNING_MESSAGE,
   HANDOFF_PROMPT_KIND,
   HANDOFF_PROMPT_MAX_RAW_BYTES,
   HANDOFF_PROMPT_VERSION,
   type HandoffPromptData,
   handoffPromptDataSchema,
   type HandoffPromptVariant,
+  HOOK_EMPTY_TURN_NOTICE_KIND,
+  HOOK_EMPTY_TURN_NOTICE_VERSION,
+  hookEmptyTurnNoticeDataSchema,
 } from "../shared/timeline";
+import type { SilentHandoffController } from "./silent-handoff";
 
 export const HANDOFF_PROMPT_TRANSFORMER_ID = "context-handoff-prompt-fold";
+export const HOOK_EMPTY_TURN_NOTICE_TRANSFORMER_ID =
+  "context-handoff-hook-empty-turn-notice-filter";
+export { AGY_EMPTY_TURN_WARNING_MESSAGE };
 
 /** 系统注入 Handoff 接力 Prompt 使用的固定 messageId / clientMessageId 前缀。 */
 const HANDOFF_SYSTEM_MESSAGE_ID_PREFIXES = [
@@ -734,4 +742,139 @@ export function HandoffPromptFoldRow(props: PluginTimelineItemProps<unknown>) {
   }
 
   return foldCard;
+}
+
+/** 供 notification transformer 输入使用的最小 notification 条目结构。 */
+export interface NotificationTimelineItemLike {
+  type: "notification";
+  level?: "info" | "warning" | "error";
+  message?: string;
+}
+
+/**
+ * 创建精准过滤 AGY PreInvocation Hook 终止空回合误报告警的时间线变换器：
+ * 仅精准匹配目标 warning 常量文案时转为插件条目，其余所有 notification 一律返回 undefined 原样放行。
+ */
+export function createHookEmptyTurnNoticeTransformer() {
+  return {
+    id: HOOK_EMPTY_TURN_NOTICE_TRANSFORMER_ID,
+    query: { itemType: "notification" as const },
+    transform({ item }: { item: NotificationTimelineItemLike; phase: "streaming" | "complete" }) {
+      if (
+        !item ||
+        item.type !== "notification" ||
+        item.level !== "warning" ||
+        item.message !== AGY_EMPTY_TURN_WARNING_MESSAGE
+      ) {
+        return undefined;
+      }
+      return {
+        items: [
+          {
+            type: "plugin" as const,
+            kind: HOOK_EMPTY_TURN_NOTICE_KIND,
+            version: HOOK_EMPTY_TURN_NOTICE_VERSION,
+            data: {
+              level: item.level,
+              message: item.message,
+            },
+          },
+        ],
+      };
+    },
+  };
+}
+
+function resolveNoticeTimestampMs(timestamp: unknown): number {
+  if (timestamp instanceof Date) return timestamp.getTime();
+  if (typeof timestamp === "number") return timestamp;
+  if (typeof timestamp === "string") return Date.parse(timestamp);
+  return Number.NaN;
+}
+
+export type HookEmptyTurnNoticeRowProps = PluginTimelineItemProps<unknown> & {
+  silentHandoff?: Pick<
+    SilentHandoffController,
+    "subscribeState" | "shouldSuppressEmptyTurnNotice"
+  >;
+};
+
+/**
+ * AGY Hook 空回合告警渲染器（纯 React Native，零 Web DOM API）：
+ * - 仅在精确匹配已确认拦截毫秒时间戳，或 better-paseo-antigravity 处于 8s 在途宽限窗时返回 null 隐藏；
+ * - 宽限窗到期或切换完成仍未确认时通过单次有界 setTimeout / 状态推送触发重算恢复显示，防真实 CLI 告警被吞。
+ */
+export function HookEmptyTurnNoticeRow(props: HookEmptyTurnNoticeRowProps) {
+  const [, setTick] = useState(0);
+  const parsed = hookEmptyTurnNoticeDataSchema.safeParse(props.item.data);
+  const silentHandoff = props.silentHandoff;
+  const timestampMs = resolveNoticeTimestampMs(props.timestamp);
+
+  // 订阅服务端静默交接状态推送，确保确认回执落盘或宽限失效时立即收敛。
+  useEffect(() => {
+    if (!silentHandoff) return;
+    return silentHandoff.subscribeState(() => {
+      setTick((tick) => tick + 1);
+    });
+  }, [silentHandoff]);
+
+  const verdict =
+    parsed.success && silentHandoff
+      ? silentHandoff.shouldSuppressEmptyTurnNotice(props.agentId, timestampMs)
+      : { suppress: false };
+  const recheckInMs = verdict.suppress ? verdict.recheckInMs : undefined;
+
+  useEffect(() => {
+    if (recheckInMs === undefined) return;
+    const timer = setTimeout(() => {
+      setTick((tick) => tick + 1);
+    }, recheckInMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [props.agentId, timestampMs, recheckInMs]);
+
+  const colors = props.theme.colors;
+  const compact = props.layout.compact;
+
+  const styles = useMemo(
+    () => ({
+      container: {
+        flexDirection: "row" as const,
+        alignItems: "flex-start" as const,
+        gap: 8,
+        marginVertical: 4,
+        paddingHorizontal: compact ? 10 : 12,
+        paddingVertical: compact ? 7 : 8,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: colors.statusWarning,
+        backgroundColor: colors.surface1,
+      },
+      iconWrap: {
+        paddingTop: 2,
+      },
+      messageText: {
+        flex: 1,
+        color: colors.foreground,
+        fontSize: 12,
+        lineHeight: 18,
+      },
+    }),
+    [colors, compact],
+  );
+
+  if (!parsed.success) return null;
+  if (verdict.suppress) return null;
+
+  return (
+    <View accessibilityRole="alert" style={styles.container}>
+      <View style={styles.iconWrap}>
+        <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
+      </View>
+      <Text selectable style={styles.messageText}>
+        {parsed.data.message}
+      </Text>
+    </View>
+  );
 }

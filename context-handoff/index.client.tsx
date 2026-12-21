@@ -4,7 +4,12 @@ import type { PluginClientContext, PluginScreenProps, PluginTimelineItemProps } 
 import { ProviderSwitchLedgerCard } from "./client/early-constraints";
 import { registerL2ClientContributions } from "./client/early-constraints-controller";
 import { createForkAttachmentController, type ForkAttachmentClientLike } from "./client/fork-attachment";
-import { createHandoffPromptTransformer, HandoffPromptFoldRow } from "./client/handoff-prompt-fold";
+import {
+  createHandoffPromptTransformer,
+  createHookEmptyTurnNoticeTransformer,
+  HandoffPromptFoldRow,
+  HookEmptyTurnNoticeRow,
+} from "./client/handoff-prompt-fold";
 import { registerInputSuggestionContributions } from "./client/input-suggestion";
 import { ManualHandoffScreen } from "./client/manual-handoff-screen";
 import {
@@ -36,6 +41,9 @@ import {
   HANDOFF_PROMPT_KIND,
   HANDOFF_PROMPT_VERSION,
   handoffPromptDataSchema,
+  HOOK_EMPTY_TURN_NOTICE_KIND,
+  HOOK_EMPTY_TURN_NOTICE_VERSION,
+  hookEmptyTurnNoticeDataSchema,
   IN_PLACE_HANDOFF_NOTICE_KIND,
   IN_PLACE_HANDOFF_NOTICE_VERSION,
   inPlaceHandoffNoticeDataSchema,
@@ -187,6 +195,17 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: HOOK_EMPTY_TURN_NOTICE_KIND,
+      version: HOOK_EMPTY_TURN_NOTICE_VERSION,
+      schema: hookEmptyTurnNoticeDataSchema,
+      Component: function HookEmptyTurnRow(props: PluginTimelineItemProps<unknown>) {
+        return <HookEmptyTurnNoticeRow {...props} silentHandoff={silentHandoffController} />;
+      },
+    }),
+  );
+
   // fail-open 注册自动 Handoff / Context Route 大串 Prompt 折叠变换器，旧版宿主不支持时仅降级告警不中断其余注册。
   if (typeof client.addTimelineTransformer === "function") {
     try {
@@ -194,6 +213,15 @@ export default function contribute(client: PluginClientContext) {
       if (typeof cleanup === "function") cleanups.push(cleanup);
     } catch (error) {
       console.warn("[context-handoff] addTimelineTransformer(handoffPromptFold) degraded:", error);
+    }
+    try {
+      const cleanup = client.addTimelineTransformer(createHookEmptyTurnNoticeTransformer());
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    } catch (error) {
+      console.warn(
+        "[context-handoff] addTimelineTransformer(hookEmptyTurnNoticeFilter) degraded:",
+        error,
+      );
     }
   }
 

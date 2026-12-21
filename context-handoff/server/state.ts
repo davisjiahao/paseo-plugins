@@ -157,6 +157,8 @@ export interface AgentHandoffRecord {
   /** 最近一次主动发送 /compact 的源 turnId，避免同 turn 重复发送。 */
   lastCompactedTurnId?: string;
   lastCompactedAt?: string;
+  /** 已确认消费的 AGY PreInvocation Hook 拦截时间戳列表（epoch ms，去重升序，最多保留最新 20 条），用于精准抑制上游空回合误报。 */
+  hookInterceptedAtMs?: number[];
 }
 
 export interface PendingArchiveRecord {
@@ -212,6 +214,24 @@ const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 /** 拦截回执最大允许时效（5 分钟）。 */
 export const SILENT_INTERCEPT_MAX_AGE_MS = 300_000;
+
+/** 每会话最多持久化的 AGY PreInvocation Hook 拦截时间戳数量。 */
+const MAX_HOOK_INTERCEPT_TIMESTAMPS = 20;
+
+/** 规范化 Hook 拦截时间戳列表：过滤非法值、取非负整数、去重升序并保留最新 20 条。 */
+function normalizeHookInterceptTimestamps(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<number>();
+  for (const item of raw) {
+    if (typeof item === "number" && Number.isFinite(item) && item >= 0) {
+      unique.add(Math.floor(item));
+    }
+  }
+  const sorted = [...unique].sort((a, b) => a - b);
+  return sorted.length > MAX_HOOK_INTERCEPT_TIMESTAMPS
+    ? sorted.slice(sorted.length - MAX_HOOK_INTERCEPT_TIMESTAMPS)
+    : sorted;
+}
 
 /** AGY PreInvocation Hook 消费的静默待切 marker 契约 v1（落盘于 silent-hooks/<convId>.json）。 */
 export interface SilentHookMarkerRecord {
@@ -409,12 +429,21 @@ export class HandoffStateStore {
   /** 提取静默交接相关字段的确定性摘要，用于在 mutateState 中精准判定是否递增 silentStateRevision。 */
   private extractSilentStateDigest(state: PersistedHandoffState): string {
     const entries: Array<
-      [string, PendingSilentNewSessionRecord | undefined, PendingSilentInPlaceRecord | undefined]
+      [
+        string,
+        PendingSilentNewSessionRecord | undefined,
+        PendingSilentInPlaceRecord | undefined,
+        number[] | undefined,
+      ]
     > = [];
     for (const id of Object.keys(state.agents).sort()) {
       const rec = state.agents[id];
-      if (rec?.pendingSilentNewSession || rec?.pendingSilentInPlace) {
-        entries.push([id, rec.pendingSilentNewSession, rec.pendingSilentInPlace]);
+      if (
+        rec?.pendingSilentNewSession ||
+        rec?.pendingSilentInPlace ||
+        (Array.isArray(rec?.hookInterceptedAtMs) && rec.hookInterceptedAtMs.length > 0)
+      ) {
+        entries.push([id, rec.pendingSilentNewSession, rec.pendingSilentInPlace, rec.hookInterceptedAtMs]);
       }
     }
     return JSON.stringify(entries);
@@ -836,6 +865,23 @@ export class HandoffStateStore {
     });
   }
 
+  /** 记录已确认消费的 AGY PreInvocation Hook 拦截时间戳（去重升序，最多保留最新 20 条，并推进 silentStateRevision）。 */
+  async recordHookInterceptTimestamp(agentId: string, interceptedAtMs: number): Promise<void> {
+    if (!Number.isFinite(interceptedAtMs) || interceptedAtMs < 0) return;
+    const normalizedTs = Math.floor(interceptedAtMs);
+    await this.mutateState((state) => {
+      const prev = state.agents[agentId] ?? { handoffDone: false };
+      const next = normalizeHookInterceptTimestamps([
+        ...(prev.hookInterceptedAtMs ?? []),
+        normalizedTs,
+      ]);
+      state.agents[agentId] = {
+        ...prev,
+        hookInterceptedAtMs: next,
+      };
+    });
+  }
+
   /**
    * 在 stateWriteQueue 串行线性化点内执行单次 readState()，原子派生全部静默交接双路径状态与 (epochId, revision)，
    * 避免分别读取两类列表产生混合快照或版本与文件状态倒挂。
@@ -845,17 +891,20 @@ export class HandoffStateStore {
     revision: number;
     pendingNewSessions: PendingSilentNewSessionRecord[];
     pendingInPlace: Array<{ agentId: string; pending: PendingSilentInPlaceRecord }>;
+    hookInterceptedAtMs: Record<string, number[]>;
   }> {
     let snapshot!: {
       epochId: string;
       revision: number;
       pendingNewSessions: PendingSilentNewSessionRecord[];
       pendingInPlace: Array<{ agentId: string; pending: PendingSilentInPlaceRecord }>;
+      hookInterceptedAtMs: Record<string, number[]>;
     };
     const run = this.stateWriteQueue.then(async () => {
       const state = await this.readState();
       const pendingNewSessions: PendingSilentNewSessionRecord[] = [];
       const pendingInPlace: Array<{ agentId: string; pending: PendingSilentInPlaceRecord }> = [];
+      const hookInterceptedAtMs: Record<string, number[]> = {};
       for (const [agentId, record] of Object.entries(state.agents)) {
         if (record.pendingSilentNewSession) {
           pendingNewSessions.push(record.pendingSilentNewSession);
@@ -863,12 +912,17 @@ export class HandoffStateStore {
         if (record.pendingSilentInPlace) {
           pendingInPlace.push({ agentId, pending: record.pendingSilentInPlace });
         }
+        const timestamps = normalizeHookInterceptTimestamps(record.hookInterceptedAtMs);
+        if (timestamps.length > 0) {
+          hookInterceptedAtMs[agentId] = timestamps;
+        }
       }
       snapshot = {
         epochId: this.silentStateEpochId,
         revision: this.silentStateRevision,
         pendingNewSessions,
         pendingInPlace,
+        hookInterceptedAtMs,
       };
     });
     this.stateWriteQueue = run.catch(() => undefined);

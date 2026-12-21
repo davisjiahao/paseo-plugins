@@ -128,3 +128,19 @@ export const handoffPromptDataSchema = z.object({
 });
 
 export type HandoffPromptData = z.infer<typeof handoffPromptDataSchema>;
+
+/** AGY PreInvocation Hook 拦截空回合误报告警时间线条目 kind 与版本。 */
+export const HOOK_EMPTY_TURN_NOTICE_KIND = "context-handoff-hook-empty-turn-notice";
+export const HOOK_EMPTY_TURN_NOTICE_VERSION = 1;
+
+/** AGY（better-paseo-antigravity）PreInvocation Hook 终止空回合时发出的精确告警文案（单一事实源，供服务端与客户端共享）。 */
+export const AGY_EMPTY_TURN_WARNING_MESSAGE =
+  "Turn ended without returning text or tool results. Check the official CLI for errors; the message was not resent.";
+
+/** AGY Hook 空回合误报过滤后的 notification 载荷契约（匹配抑制时返回 null，否则原样渲染告警）。 */
+export const hookEmptyTurnNoticeDataSchema = z.object({
+  level: z.enum(["info", "warning", "error"]),
+  message: z.string(),
+});
+
+export type HookEmptyTurnNoticeData = z.infer<typeof hookEmptyTurnNoticeDataSchema>;

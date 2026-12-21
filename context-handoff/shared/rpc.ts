@@ -257,6 +257,7 @@ export const silentInPlaceEntrySchema = z.object({
   usedTokens: z.number().nonnegative(),
   handoffFilePath: z.string(),
   fullTranscriptPath: z.string().nullable().optional(),
+  sourceProvider: z.string().optional(),
   hookInterceptSupported: z.boolean().optional(),
   createdAt: z.string(),
 });
@@ -269,6 +270,8 @@ export const silentHandoffStateSnapshotSchema = z.object({
   revision: z.number().int().nonnegative(),
   pendingNewSessions: z.array(silentNewSessionEntrySchema),
   pendingInPlace: z.array(silentInPlaceEntrySchema),
+  /** 各会话经服务端确认消费的 AGY PreInvocation Hook 拦截时间戳（epoch ms，每会话最新 20 条，升序去重）。 */
+  hookInterceptedAtMs: z.record(z.string(), z.array(z.number().int().nonnegative())).optional(),
 });
 
 export type SilentHandoffStateSnapshot = z.infer<typeof silentHandoffStateSnapshotSchema>;

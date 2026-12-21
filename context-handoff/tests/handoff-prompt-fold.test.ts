@@ -16,11 +16,15 @@ import {
   type ContextHandoffSettings,
 } from "../shared/settings";
 import {
+  AGY_EMPTY_TURN_WARNING_MESSAGE,
   HANDOFF_PROMPT_KIND,
   HANDOFF_PROMPT_MAX_RAW_BYTES,
   HANDOFF_PROMPT_VERSION,
   handoffPromptDataSchema,
   type HandoffPromptData,
+  HOOK_EMPTY_TURN_NOTICE_KIND,
+  HOOK_EMPTY_TURN_NOTICE_VERSION,
+  hookEmptyTurnNoticeDataSchema,
 } from "../shared/timeline";
 
 interface RenderedElement {
@@ -1151,5 +1155,173 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
     assert.match(indexSrc, /client\.addTimelineTransformer\(createHandoffPromptTransformer\(\)\)/);
     assert.match(indexSrc, /addTimelineTransformer\(handoffPromptFold\) degraded/);
     assert.match(indexSrc, /<InPlaceHandoffNoticeRow[\s\S]*client=\{client\}[\s\S]*silentHandoff=\{silentHandoffController\}/);
+    assert.match(indexSrc, /kind:\s*HOOK_EMPTY_TURN_NOTICE_KIND/);
+    assert.match(
+      indexSrc,
+      /<HookEmptyTurnNoticeRow[\s\S]*silentHandoff=\{silentHandoffController\}/,
+    );
+    assert.match(
+      indexSrc,
+      /client\.addTimelineTransformer\(createHookEmptyTurnNoticeTransformer\(\)\)/,
+    );
+    assert.match(indexSrc, /addTimelineTransformer\(hookEmptyTurnNoticeFilter\) degraded/);
+  });
+});
+
+describe("AGY Hook empty-turn notice filter & renderer", () => {
+  it("matches only exact warning message and passes all other notifications through unchanged", () => {
+    const sb = createComponentSandbox();
+    try {
+      const {
+        AGY_EMPTY_TURN_WARNING_MESSAGE: reexportedWarning,
+        createHookEmptyTurnNoticeTransformer,
+        HOOK_EMPTY_TURN_NOTICE_TRANSFORMER_ID,
+      } = sb.foldMod;
+      assert.equal(reexportedWarning, AGY_EMPTY_TURN_WARNING_MESSAGE);
+      const transformer = createHookEmptyTurnNoticeTransformer();
+      assert.equal(transformer.id, HOOK_EMPTY_TURN_NOTICE_TRANSFORMER_ID);
+      assert.deepEqual(transformer.query, { itemType: "notification" });
+
+      // 1) 精确命中目标 warning -> 转为插件条目
+      const matched = transformer.transform({
+        item: {
+          type: "notification",
+          level: "warning",
+          message: AGY_EMPTY_TURN_WARNING_MESSAGE,
+        },
+        phase: "complete",
+      });
+      assert.ok(matched && matched.items.length === 1);
+      assert.equal(matched.items[0]!.kind, HOOK_EMPTY_TURN_NOTICE_KIND);
+      assert.equal(matched.items[0]!.version, HOOK_EMPTY_TURN_NOTICE_VERSION);
+      const parsed = hookEmptyTurnNoticeDataSchema.parse(matched.items[0]!.data);
+      assert.equal(parsed.level, "warning");
+      assert.equal(parsed.message, AGY_EMPTY_TURN_WARNING_MESSAGE);
+
+      // 2) 非目标 notification（级别不同 / 文案近似 / 其他告警）一律返回 undefined 原样放行
+      const passThroughItems = [
+        { type: "notification" as const, level: "info" as const, message: AGY_EMPTY_TURN_WARNING_MESSAGE },
+        { type: "notification" as const, level: "error" as const, message: AGY_EMPTY_TURN_WARNING_MESSAGE },
+        { type: "notification" as const, level: "warning" as const, message: `${AGY_EMPTY_TURN_WARNING_MESSAGE} ` },
+        { type: "notification" as const, level: "warning" as const, message: "CLI crashed with exit code 1" },
+        { type: "notification" as const, level: "warning" as const, message: "" },
+      ];
+      for (const item of passThroughItems) {
+        assert.equal(transformer.transform({ item, phase: "complete" }), undefined);
+      }
+    } finally {
+      sb.dispose();
+    }
+  });
+
+  it("renders warning when unsuppressed, suppresses when confirmed, and re-renders after single grace timeout", async () => {
+    const sb = createComponentSandbox();
+    try {
+      const { AGY_EMPTY_TURN_WARNING_MESSAGE, HookEmptyTurnNoticeRow } = sb.foldMod;
+      const listeners = new Set<() => void>();
+      let verdict: { suppress: boolean; recheckInMs?: number } = { suppress: false };
+      const silentHandoff = {
+        subscribeState: (listener: () => void) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        shouldSuppressEmptyTurnNotice: () => verdict,
+      };
+      const noticeTs = new Date("2026-12-21T12:00:00.000Z");
+      const baseProps: PluginTimelineItemProps<unknown> = {
+        ...makeHostProps(false),
+        agentId: "agy-agent-1",
+        timestamp: noticeTs,
+        item: {
+          type: "plugin",
+          kind: HOOK_EMPTY_TURN_NOTICE_KIND,
+          version: HOOK_EMPTY_TURN_NOTICE_VERSION,
+          data: {
+            level: "warning",
+            message: AGY_EMPTY_TURN_WARNING_MESSAGE,
+          },
+        },
+      };
+
+      // 1) 无 silentHandoff（fail-open）时原样渲染真实告警
+      sb.resetHooks();
+      const failOpenTree = collectTree(sb.render(HookEmptyTurnNoticeRow, baseProps));
+      assert.ok(failOpenTree.texts.includes(AGY_EMPTY_TURN_WARNING_MESSAGE));
+      assert.ok(
+        failOpenTree.elements.some((el) => el.type === "Icon" && el.props.name === "AlertTriangle"),
+      );
+
+      // 2) 无匹配拦截记录时原样渲染真实告警（零误杀）
+      sb.resetHooks();
+      verdict = { suppress: false };
+      const unsuppressedTree = collectTree(
+        sb.render(HookEmptyTurnNoticeRow, { ...baseProps, silentHandoff }),
+      );
+      assert.ok(unsuppressedTree.texts.includes(AGY_EMPTY_TURN_WARNING_MESSAGE));
+      assert.ok(
+        unsuppressedTree.elements.some((el) => el.type === "Icon" && el.props.name === "AlertTriangle"),
+      );
+
+      // 3) 命中已确认拦截记录 -> 返回 null（彻底隐藏且不挂重检定时器）
+      sb.resetHooks();
+      verdict = { suppress: true };
+      const confirmedOut = sb.render(HookEmptyTurnNoticeRow, { ...baseProps, silentHandoff });
+      assert.equal(confirmedOut, null);
+
+      // 4) 命中在途 8s 宽限窗 -> 立即返回 null，单次 setTimeout 到期未确认后恢复显示告警
+      sb.resetHooks();
+      const origSetTimeout = globalThis.setTimeout;
+      const origClearTimeout = globalThis.clearTimeout;
+      const scheduled: Array<{ fn: () => void; ms: number; id: number }> = [];
+      const cleared: number[] = [];
+      let nextId = 1;
+      globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+        const id = nextId++;
+        scheduled.push({ fn, ms: ms ?? 0, id });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout;
+      globalThis.clearTimeout = ((id: unknown) => {
+        cleared.push(id as number);
+      }) as typeof clearTimeout;
+      try {
+        verdict = { suppress: true, recheckInMs: 6_500 };
+        assert.equal(
+          sb.render(HookEmptyTurnNoticeRow, { ...baseProps, silentHandoff }),
+          null,
+        );
+        assert.equal(scheduled.length, 1);
+        assert.equal(scheduled[0]!.ms, 6_500);
+
+        // 模拟宽限到期仍未收到服务端 Hook 拦截确认 -> 触发回调并重渲染恢复显示告警
+        verdict = { suppress: false };
+        scheduled[0]!.fn();
+        const recoveredTree = collectTree(
+          sb.render(HookEmptyTurnNoticeRow, { ...baseProps, silentHandoff }),
+        );
+        assert.ok(recoveredTree.texts.includes(AGY_EMPTY_TURN_WARNING_MESSAGE));
+        assert.ok(
+          recoveredTree.elements.some((el) => el.type === "Icon" && el.props.name === "AlertTriangle"),
+        );
+
+        // 模拟 unmount 清理：在途未到期定时器必须被 clearTimeout，避免泄漏
+        sb.resetHooks();
+        verdict = { suppress: true, recheckInMs: 5_000 };
+        assert.equal(
+          sb.render(HookEmptyTurnNoticeRow, { ...baseProps, silentHandoff }),
+          null,
+        );
+        const pendingTimerId = scheduled.at(-1)!.id;
+        sb.resetHooks();
+        assert.ok(cleared.includes(pendingTimerId));
+        assert.equal(listeners.size, 0);
+      } finally {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+      }
+    } finally {
+      sb.dispose();
+    }
   });
 });

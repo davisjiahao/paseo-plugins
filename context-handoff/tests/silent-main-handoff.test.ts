@@ -19,6 +19,7 @@ import {
   classifyMainTurnWorkflowState,
   dismissSilentInPlaceHandoff,
   executeSilentInPlaceHandoff,
+  findHookInterceptedEmptyNoticeTimestampMs,
   getSilentHandoffState,
   handleAgentArchiveAfter,
   handleAgentTurnAfter,
@@ -43,6 +44,7 @@ import {
   executeSilentInPlaceHandoffRpc,
   FORK_CONTEXT_SOURCE_ID,
   getSilentHandoffStateRpc,
+  silentHandoffStateSnapshotSchema,
   type SilentHandoffStateSnapshot,
 } from "../shared/rpc";
 import {
@@ -53,6 +55,7 @@ import {
   type ContextHandoffSettings,
 } from "../shared/settings";
 import {
+  AGY_EMPTY_TURN_WARNING_MESSAGE,
   HANDOFF_NOTICE_KIND,
   HANDOFF_PREVIOUS_REPLY_KIND,
   HANDOFF_PREVIOUS_REPLY_MAX_BYTES,
@@ -3280,6 +3283,772 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
     } finally {
       scheduler.dispose();
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recordHookInterceptTimestamp 去重、取整、截断最新 20 条，并跨 finishInPlaceSwitch / clearPendingSilentInPlace / clearProviderSwitchArtifacts 保留", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ch-hook-ts-store-"));
+    try {
+      const store = new HandoffStateStore(tmpDir);
+      const agentId = "main-hook-ts";
+      await store.updateAgentState(agentId, (prev) => ({
+        ...prev,
+        handoffDone: false,
+        lastProvider: "antigravity",
+        pendingInPlaceSwitch: {
+          sourceTurnId: "t1",
+          role: "main",
+          strategy: "auto",
+          parentId: null,
+          compactMessageId: "c1",
+          resumeMessageId: "r1",
+          resumePrompt: "resume",
+          preCompactTokens: 300_000,
+          handoffThreshold: 250_000,
+          handoffFilePath: path.join(tmpDir, "h.md"),
+          sourceProvider: "antigravity",
+          sourceSessionId: "sess-1",
+          targetProvider: "better-paseo-antigravity",
+          targetModel: "gemini-4-neon",
+          targetModeId: "full-access",
+          resolvedProviderModel: "better-paseo-antigravity/gemini-4-neon",
+          sentAt: "2026-12-21T01:00:00.000Z",
+          deadlineAtMs: Date.now() + 60_000,
+          phase: "dispatched",
+        },
+        pendingSilentInPlace: {
+          mode: "native_switch",
+          strategy: "auto",
+          sourceTurnId: "t1",
+          sourceProvider: "antigravity",
+          sourceModel: "gemini-4-neon",
+          sourceModeId: "full-access",
+          sourceThinkingOptionId: "xhigh",
+          targetProvider: "better-paseo-antigravity",
+          targetModel: "gemini-4-neon",
+          targetModeId: "full-access",
+          resolvedProviderModel: "better-paseo-antigravity/gemini-4-neon",
+          usedTokens: 300_000,
+          handoffThreshold: 250_000,
+          handoffFilePath: path.join(tmpDir, "h.md"),
+          fullTranscriptPath: null,
+          resumePrompt: "resume",
+          compactMessageId: "c1",
+          resumeMessageId: "r1",
+          createdAt: "2026-12-21T01:00:00.000Z",
+        },
+      }));
+
+      const revBefore = (await store.readSilentHandoffSnapshot()).revision;
+      // 写入 25 条（含重复、小数、乱序与非法负值/NaN）
+      await store.recordHookInterceptTimestamp(agentId, -100);
+      await store.recordHookInterceptTimestamp(agentId, Number.NaN);
+      for (let i = 25; i >= 1; i -= 1) {
+        await store.recordHookInterceptTimestamp(agentId, 1_000_000 + i * 1_000 + 0.7);
+      }
+      const snap1 = await store.readSilentHandoffSnapshot();
+      assert.ok(snap1.revision > revBefore);
+      const list1 = snap1.hookInterceptedAtMs[agentId];
+      assert.ok(list1);
+      assert.equal(list1.length, 20);
+      assert.deepEqual(
+        list1,
+        Array.from({ length: 20 }, (_, idx) => 1_000_000 + (idx + 6) * 1_000),
+      );
+
+      // 重复写入已存在的时间戳：数组不变且不虚增 revision
+      const revDupBefore = snap1.revision;
+      await store.recordHookInterceptTimestamp(agentId, 1_020_000);
+      const snapDup = await store.readSilentHandoffSnapshot();
+      assert.equal(snapDup.revision, revDupBefore);
+      assert.deepEqual(snapDup.hookInterceptedAtMs[agentId], list1);
+
+      // 依次执行 finishInPlaceSwitch、clearPendingSilentInPlace、clearProviderSwitchArtifacts -> hookInterceptedAtMs 全程保留
+      assert.equal(await store.finishInPlaceSwitch(agentId, "r1", "better-paseo-antigravity"), true);
+      assert.equal(await store.clearPendingSilentInPlace(agentId, "t1"), true);
+      await store.clearProviderSwitchArtifacts(agentId, "codex");
+
+      const snapFinal = await store.readSilentHandoffSnapshot();
+      assert.deepEqual(snapFinal.hookInterceptedAtMs[agentId], list1);
+      assert.deepEqual(silentHandoffStateSnapshotSchema.parse(snapFinal).hookInterceptedAtMs, {
+        [agentId]: list1,
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handleAgentTurnAfter 消费 AGY Hook 回执后落盘 hookInterceptedAtMs，并在关闭静默开关后仍透出历史记录", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ch-hook-ts-engine-"));
+    const scheduler = new ArchiveScheduler({ now: () => new Date("2026-12-21T06:00:00.000Z") });
+    try {
+      const store = new HandoffStateStore(tmpDir);
+      const convId = "11111111-2222-3333-4444-555555555555";
+      const sessionId = `plugin:${JSON.stringify({ version: 1, data: { sessionId: convId } })}`;
+      const nowMs = Date.parse("2026-12-21T06:00:00.000Z");
+      const interceptedAtMs = nowMs - 1_200;
+      const exactNoticeTs = interceptedAtMs + 437;
+      const exactNoticeIso = new Date(exactNoticeTs).toISOString();
+      const agentId = "main-hook-ts-engine";
+
+      await store.updateAgentState(agentId, (prev) => ({
+        ...prev,
+        handoffDone: false,
+        lastProvider: "better-paseo-antigravity",
+        pendingSilentInPlace: {
+          mode: "native_switch",
+          strategy: "auto",
+          sourceTurnId: "t1",
+          sourceSessionId: sessionId,
+          sourceProvider: "better-paseo-antigravity",
+          sourceModel: "gemini-4-neon",
+          sourceModeId: "full-access",
+          sourceThinkingOptionId: "xhigh",
+          targetProvider: "better-paseo-antigravity",
+          targetModel: "gemini-4-neon",
+          targetModeId: "full-access",
+          targetThinkingOptionId: "xhigh",
+          resolvedProviderModel: "better-paseo-antigravity/gemini-4-neon",
+          usedTokens: 310_000,
+          handoffThreshold: 250_000,
+          handoffFilePath: path.join(tmpDir, "handoff.md"),
+          fullTranscriptPath: null,
+          resumePrompt: "交接摘要",
+          compactMessageId: "c1",
+          resumeMessageId: "r1",
+          baselineCursor: { epoch: "ep-1", seq: 10 },
+          createdAt: "2026-12-21T05:59:00.000Z",
+        },
+      }));
+
+      await fs.mkdir(store.silentInterceptsDir, { recursive: true });
+      await fs.writeFile(
+        store.getSilentInterceptReceiptPath(agentId),
+        JSON.stringify({
+          version: 1,
+          agentId,
+          sourceTurnId: "t1",
+          conversationId: convId,
+          userMessage: "继续下一步",
+          interceptedAtMs,
+        }),
+        "utf8",
+      );
+
+      const snapshot: AgentSnapshotLike = {
+        id: agentId,
+        title: "Hook 误报抑制主控",
+        provider: "better-paseo-antigravity",
+        model: "gemini-4-neon",
+        currentModeId: "full-access",
+        effectiveThinkingOptionId: "xhigh",
+        cwd: "/tmp/work",
+        workspaceId: "ws-1",
+        status: "idle",
+        archivedAt: null,
+        activeTurn: null,
+        lastUsage: { contextWindowUsedTokens: 0 },
+        persistence: { sessionId },
+      };
+
+      const fakePaseo = {
+        agents: {
+          ref: () => ({
+            id: agentId,
+            archivedAt: null,
+            activeTurn: null,
+            lastUsage: { contextWindowUsedTokens: 0 },
+            current: () => snapshot,
+            refresh: async () => ({ agent: snapshot }),
+            timeline: {
+              refetch: async () => ({
+                epoch: "ep-1",
+                entries: [
+                  makeEntry(11, "t2", { type: "user_message", text: "继续下一步" }, exactNoticeIso),
+                  {
+                    ...makeEntry(
+                      12,
+                      "t2",
+                      {
+                        type: "notification",
+                        level: "warning",
+                        message: AGY_EMPTY_TURN_WARNING_MESSAGE,
+                      },
+                      exactNoticeIso,
+                    ),
+                    provider: "better-paseo-antigravity",
+                  },
+                ],
+                hasOlder: false,
+                reset: false,
+                staleCursor: false,
+              }),
+              append: async () => undefined,
+            },
+            queue: { list: async () => ({ held: false, items: [] }) },
+          }),
+        },
+      } as unknown as PaseoServerLike;
+
+      let settings: ContextHandoffSettings = {
+        ...DEFAULT_SETTINGS,
+        enabled: true,
+        mainHandoffTriggerMode: "smart",
+      };
+      let stateChangedCount = 0;
+      const deps: HandoffEngineDeps = {
+        store,
+        scheduler,
+        now: () => new Date(nowMs),
+        env: {},
+        thresholdEnvFile: null,
+        getSettings: () => settings,
+        onSilentHandoffStateChange: () => {
+          stateChangedCount += 1;
+        },
+        executeInPlaceSwitch: async () =>
+          ({ ok: true, targetSessionId: "new-sess", messageId: "r1" }) as never,
+      };
+
+      // 消费前快照须透出 sourceProvider 以供客户端判断在途宽限窗资格
+      const snapBefore = silentHandoffStateSnapshotSchema.parse(await getSilentHandoffState(deps));
+      assert.equal(snapBefore.pendingInPlace[0]?.sourceProvider, "better-paseo-antigravity");
+
+      await handleAgentTurnAfter(
+        deps,
+        {
+          agent: {
+            id: agentId,
+            title: "Hook 误报抑制主控",
+            provider: "better-paseo-antigravity",
+            cwd: "/tmp/work",
+            workspaceId: "ws-1",
+            parentAgentId: null,
+            background: false,
+            metadata: {},
+          },
+          turnId: "t2",
+          outcome: { kind: "completed" },
+        },
+        fakePaseo,
+      );
+
+      assert.ok(stateChangedCount >= 1);
+      const stateAfter = await store.getAgentState(agentId);
+      assert.deepEqual(stateAfter.hookInterceptedAtMs, [exactNoticeTs]);
+
+      // 启用态透出精确通知毫秒时间戳（绝非模糊 receipt.interceptedAtMs）
+      const snapEnabled = silentHandoffStateSnapshotSchema.parse(await getSilentHandoffState(deps));
+      assert.deepEqual(snapEnabled.hookInterceptedAtMs?.[agentId], [exactNoticeTs]);
+
+      // 关闭插件 / 切到 auto 模式后：pending 清空，但历史 hookInterceptedAtMs 必须保留透出，防止历史误报反弹
+      settings = { ...DEFAULT_SETTINGS, enabled: false, mainHandoffTriggerMode: "auto" };
+      const snapDisabled = silentHandoffStateSnapshotSchema.parse(await getSilentHandoffState(deps));
+      assert.deepEqual(snapDisabled.pendingNewSessions, []);
+      assert.deepEqual(snapDisabled.pendingInPlace, []);
+      assert.deepEqual(snapDisabled.hookInterceptedAtMs?.[agentId], [exactNoticeTs]);
+    } finally {
+      scheduler.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("findHookInterceptedEmptyNoticeTimestampMs 与 handleAgentTurnAfter 严格拒绝原生 antigravity、错 provider、旧回合及缺失告警条目", async () => {
+    const baseMs = Date.parse("2026-12-21T07:00:00.000Z");
+    const exactIso = new Date(baseMs + 250).toISOString();
+    const makeNotice = (
+      turnId: string,
+      tsIso: string,
+      provider?: string,
+      message: string = AGY_EMPTY_TURN_WARNING_MESSAGE,
+    ): TimelineEntryLike => ({
+      ...makeEntry(12, turnId, { type: "notification", level: "warning", message }, tsIso),
+      ...(provider !== undefined ? { provider } : {}),
+    });
+
+    // 1) 原生 antigravity 绝不返回时间戳
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t2", exactIso, "better-paseo-antigravity")],
+        sourceProvider: "antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+
+    // 2) entry.provider 非 better-paseo-antigravity -> 返回 null
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t2", exactIso, "antigravity")],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+
+    // 3) 旧回合 turnId === sourceTurnId 或 notification.turnId 不匹配 -> 返回 null
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t1", exactIso, "better-paseo-antigravity")],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t1",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t1", exactIso, "better-paseo-antigravity")],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+
+    // 4) 无匹配通知 / 时间戳越界（[-5s, +10s] 外）-> 返回 null
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeEntry(11, "t2", { type: "user_message", text: "继续" }, exactIso)],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t2", new Date(baseMs + 10_001).toISOString(), "better-paseo-antigravity")],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t2", new Date(baseMs - 5_001).toISOString(), "better-paseo-antigravity")],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+
+    // 5) 精确命中（仅当 entry.provider 严格为 better-paseo-antigravity）-> 返回精确 Math.floor(ts)；缺失或空白 entry.provider 严格返回 null
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t2", exactIso, "better-paseo-antigravity")],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      baseMs + 250,
+    );
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t2", exactIso)],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+    assert.equal(
+      findHookInterceptedEmptyNoticeTimestampMs({
+        entries: [makeNotice("t2", exactIso, "   ")],
+        sourceProvider: "better-paseo-antigravity",
+        interceptTurnId: "t2",
+        sourceTurnId: "t1",
+        interceptedAtMs: baseMs,
+      }),
+      null,
+    );
+
+    // 6) handleAgentTurnAfter 端到端：better-paseo-antigravity 无匹配 warning 或源为原生 antigravity 时，绝不写入 hookInterceptedAtMs 且不发空时间戳推送
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ch-hook-ts-strict-"));
+    const scheduler = new ArchiveScheduler({ now: () => new Date(baseMs + 500) });
+    try {
+      const runCase = async (params: {
+        agentId: string;
+        sourceProvider: "antigravity" | "better-paseo-antigravity";
+        entries: TimelineEntryLike[];
+        eventTurnId?: string;
+      }) => {
+        const store = new HandoffStateStore(path.join(tmpDir, params.agentId));
+        const convId = "22222222-3333-4444-5555-666666666666";
+        const sessionId = `plugin:${JSON.stringify({ version: 1, data: { sessionId: convId } })}`;
+        await store.updateAgentState(params.agentId, (prev) => ({
+          ...prev,
+          handoffDone: false,
+          lastProvider: params.sourceProvider,
+          pendingSilentInPlace: {
+            mode: "native_switch",
+            strategy: "auto",
+            sourceTurnId: "t1",
+            sourceSessionId: sessionId,
+            sourceProvider: params.sourceProvider,
+            sourceModel: "gemini-4-neon",
+            sourceModeId: "full-access",
+            sourceThinkingOptionId: "xhigh",
+            targetProvider: "better-paseo-antigravity",
+            targetModel: "gemini-4-neon",
+            targetModeId: "full-access",
+            targetThinkingOptionId: "xhigh",
+            resolvedProviderModel: "better-paseo-antigravity/gemini-4-neon",
+            usedTokens: 310_000,
+            handoffThreshold: 250_000,
+            handoffFilePath: path.join(tmpDir, "handoff.md"),
+            fullTranscriptPath: null,
+            resumePrompt: "交接摘要",
+            compactMessageId: "c1",
+            resumeMessageId: "r1",
+            baselineCursor: { epoch: "ep-1", seq: 10 },
+            createdAt: new Date(baseMs - 10_000).toISOString(),
+          },
+        }));
+        await fs.mkdir(store.silentInterceptsDir, { recursive: true });
+        await fs.writeFile(
+          store.getSilentInterceptReceiptPath(params.agentId),
+          JSON.stringify({
+            version: 1,
+            agentId: params.agentId,
+            sourceTurnId: "t1",
+            conversationId: convId,
+            userMessage: "继续",
+            interceptedAtMs: baseMs,
+          }),
+          "utf8",
+        );
+        const snap: AgentSnapshotLike = {
+          id: params.agentId,
+          title: "严格绑定测试",
+          provider: params.sourceProvider,
+          model: "gemini-4-neon",
+          currentModeId: "full-access",
+          effectiveThinkingOptionId: "xhigh",
+          cwd: "/tmp/work",
+          workspaceId: "ws-1",
+          status: "idle",
+          archivedAt: null,
+          activeTurn: null,
+          lastUsage: { contextWindowUsedTokens: 0 },
+          persistence: { sessionId },
+        };
+        const fakePaseo = {
+          agents: {
+            ref: () => ({
+              id: params.agentId,
+              archivedAt: null,
+              activeTurn: null,
+              lastUsage: { contextWindowUsedTokens: 0 },
+              current: () => snap,
+              refresh: async () => ({ agent: snap }),
+              timeline: {
+                refetch: async () => ({
+                  epoch: "ep-1",
+                  entries: params.entries,
+                  hasOlder: false,
+                  reset: false,
+                  staleCursor: false,
+                }),
+                append: async () => undefined,
+              },
+              queue: { list: async () => ({ held: false, items: [] }) },
+            }),
+          },
+        } as unknown as PaseoServerLike;
+        let stateChangeCount = 0;
+        let switchDispatched = false;
+        const deps: HandoffEngineDeps = {
+          store,
+          scheduler,
+          now: () => new Date(baseMs + 500),
+          env: {},
+          thresholdEnvFile: null,
+          getSettings: () => ({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }),
+          onSilentHandoffStateChange: () => {
+            stateChangeCount += 1;
+          },
+          executeInPlaceSwitch: async () => {
+            switchDispatched = true;
+            return { ok: true, targetSessionId: "new-sess", messageId: "r1" } as never;
+          },
+        };
+        await handleAgentTurnAfter(
+          deps,
+          {
+            agent: {
+              id: params.agentId,
+              title: "严格绑定测试",
+              provider: params.sourceProvider,
+              cwd: "/tmp/work",
+              workspaceId: "ws-1",
+              parentAgentId: null,
+              background: false,
+              metadata: {},
+            },
+            turnId: params.eventTurnId ?? null,
+            outcome: { kind: "canceled", reason: "hook_terminated" },
+          },
+          fakePaseo,
+        );
+        const st = await store.getAgentState(params.agentId);
+        return { hookInterceptedAtMs: st.hookInterceptedAtMs, stateChangeCount, switchDispatched };
+      };
+
+      // 6a) 原生 antigravity 即使尾页出现 warning 也不写入 hookInterceptedAtMs
+      const nativeRes = await runCase({
+        agentId: "native-agy",
+        sourceProvider: "antigravity",
+        eventTurnId: "t2",
+        entries: [
+          makeEntry(11, "t2", { type: "user_message", text: "继续" }, exactIso),
+          makeNotice("t2", exactIso, "better-paseo-antigravity"),
+        ],
+      });
+      assert.equal(nativeRes.switchDispatched, true);
+      assert.equal(nativeRes.hookInterceptedAtMs, undefined);
+
+      // 6b) better-paseo-antigravity 无匹配 warning -> 不回退写 receipt.interceptedAtMs
+      const noNoticeRes = await runCase({
+        agentId: "bpa-no-notice",
+        sourceProvider: "better-paseo-antigravity",
+        eventTurnId: "t2",
+        entries: [makeEntry(11, "t2", { type: "user_message", text: "继续" }, exactIso)],
+      });
+      assert.equal(noNoticeRes.switchDispatched, true);
+      assert.equal(noNoticeRes.hookInterceptedAtMs, undefined);
+
+      // 6c) better-paseo-antigravity 仅存在旧回合 sourceTurnId === "t1" 的告警 -> 绝不写入
+      const staleTurnRes = await runCase({
+        agentId: "bpa-stale-turn",
+        sourceProvider: "better-paseo-antigravity",
+        eventTurnId: "t2",
+        entries: [
+          makeEntry(11, "t2", { type: "user_message", text: "继续" }, exactIso),
+          makeNotice("t1", exactIso, "better-paseo-antigravity"),
+        ],
+      });
+      assert.equal(staleTurnRes.switchDispatched, true);
+      assert.equal(staleTurnRes.hookInterceptedAtMs, undefined);
+
+      // 6d) 事件缺 turnId 但 tailScan.lastRealTurnId === "t2" 且匹配 warning -> 精确写入
+      const fallbackTurnIdRes = await runCase({
+        agentId: "bpa-tail-turn",
+        sourceProvider: "better-paseo-antigravity",
+        entries: [
+          makeEntry(11, "t2", { type: "user_message", text: "继续" }, exactIso),
+          makeNotice("t2", exactIso, "better-paseo-antigravity"),
+        ],
+      });
+      assert.equal(fallbackTurnIdRes.switchDispatched, true);
+      assert.deepEqual(fallbackTurnIdRes.hookInterceptedAtMs, [baseMs + 250]);
+      assert.ok(fallbackTurnIdRes.stateChangeCount >= 1);
+    } finally {
+      scheduler.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("client shouldSuppressEmptyTurnNotice 精确毫秒匹配、8s 在途宽限窗及三类 CR 回归场景", async () => {
+    const baseMs = Date.parse("2026-12-21T12:00:00.000Z");
+    const subHolder: { push: ((s: SilentHandoffStateSnapshot) => void) | null } = { push: null };
+    const client = {
+      paseo: { agents: { list: async () => ({ entries: [], subscription: null }) } },
+      composers: () => [],
+      addComposerItem: () => () => undefined,
+      subscribe: (
+        _contract: unknown,
+        _input: unknown,
+        onEvent: (s: SilentHandoffStateSnapshot) => void,
+      ) => {
+        subHolder.push = onEvent;
+        return () => undefined;
+      },
+      rpc: async () => ({
+        epochId: "e-notice-1",
+        revision: 0,
+        pendingNewSessions: [],
+        pendingInPlace: [],
+      }),
+    } as unknown as SilentHandoffClient;
+
+    const ctrl = registerSilentHandoffContributions(client);
+    let listenerCalls = 0;
+    const unsub = ctrl.subscribeState(() => {
+      listenerCalls += 1;
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(subHolder.push);
+
+      // 1) 无任何拦截记录或待切任务 -> 绝不误杀
+      assert.deepEqual(ctrl.shouldSuppressEmptyTurnNotice("agent-a", baseMs, baseMs), {
+        suppress: false,
+      });
+
+      // 2) 在途 pendingInPlace：仅 better-paseo-antigravity 且 hookInterceptSupported=true 才进入 8s 宽限窗
+      subHolder.push({
+        epochId: "e-notice-1",
+        revision: 1,
+        pendingNewSessions: [],
+        pendingInPlace: [
+          {
+            agentId: "agent-bpa",
+            mode: "native_switch",
+            sourceTurnId: "t1",
+            targetProviderModel: "better-paseo-antigravity/gemini-4-neon",
+            usedTokens: 300_000,
+            handoffFilePath: "/tmp/h.md",
+            sourceProvider: "better-paseo-antigravity",
+            hookInterceptSupported: true,
+            createdAt: new Date(baseMs).toISOString(),
+          },
+          {
+            agentId: "agent-native-agy",
+            mode: "native_switch",
+            sourceTurnId: "t1",
+            targetProviderModel: "better-paseo-antigravity/gemini-4-neon",
+            usedTokens: 300_000,
+            handoffFilePath: "/tmp/h-native.md",
+            sourceProvider: "antigravity",
+            hookInterceptSupported: true,
+            createdAt: new Date(baseMs).toISOString(),
+          },
+          {
+            agentId: "agent-no-source",
+            mode: "native_switch",
+            sourceTurnId: "t1",
+            targetProviderModel: "better-paseo-antigravity/gemini-4-neon",
+            usedTokens: 300_000,
+            handoffFilePath: "/tmp/h-nosrc.md",
+            hookInterceptSupported: true,
+            createdAt: new Date(baseMs).toISOString(),
+          },
+          {
+            agentId: "agent-no-hook",
+            mode: "native_switch",
+            sourceTurnId: "t1",
+            targetProviderModel: "codex/gpt-6.3-astra",
+            usedTokens: 300_000,
+            handoffFilePath: "/tmp/h2.md",
+            sourceProvider: "codex",
+            hookInterceptSupported: false,
+            createdAt: new Date(baseMs).toISOString(),
+          },
+        ],
+      });
+
+      // better-paseo-antigravity 在 [createdAt - 5s, now - 8s) 内 -> 抑制并带单次有界 recheckInMs (<= 8s)
+      const graceIn = ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", baseMs - 5_000, baseMs + 1_000);
+      assert.equal(graceIn.suppress, true);
+      assert.equal(graceIn.recheckInMs, 2_000);
+
+      // 极端未来时间戳 (ageMs < -5_000) -> fail-open 显示告警
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", baseMs + 5_001, baseMs),
+        { suppress: false },
+      );
+
+      // 早于 createdAt - 5s -> 不抑制
+      assert.deepEqual(ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", baseMs - 5_001, baseMs), {
+        suppress: false,
+      });
+
+      // 在途宽限期内无 Hook 回执且到期（满 8s）-> 自动恢复显示
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", baseMs, baseMs + 8_000),
+        { suppress: false },
+      );
+
+      // 原生 antigravity / 缺 sourceProvider / 不支持 Hook 拦截 -> 均绝不开启宽限窗
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-native-agy", baseMs, baseMs + 1_000),
+        { suppress: false },
+      );
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-no-source", baseMs, baseMs + 1_000),
+        { suppress: false },
+      );
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-no-hook", baseMs, baseMs + 1_000),
+        { suppress: false },
+      );
+
+      // 3) 切换完成清空 pendingInPlace（无 Hook 回执）-> 即使仍在 8s 内也立即失效恢复显示并通知重渲染
+      const beforeClearCalls = listenerCalls;
+      subHolder.push({
+        epochId: "e-notice-1",
+        revision: 2,
+        pendingNewSessions: [],
+        pendingInPlace: [],
+      });
+      assert.ok(listenerCalls > beforeClearCalls);
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", baseMs, baseMs + 1_000),
+        { suppress: false },
+      );
+
+      // 4) 确认分支精确毫秒匹配：仅 T 本身隐藏，紧邻后续真实空回合（T + 1ms / T + 5ms / T + 1000ms）及 T - 1ms 均原样显示
+      const confirmedTs = baseMs + 20_000;
+      subHolder.push({
+        epochId: "e-notice-1",
+        revision: 3,
+        pendingNewSessions: [],
+        pendingInPlace: [],
+        hookInterceptedAtMs: {
+          "agent-bpa": [confirmedTs],
+        },
+      });
+
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", confirmedTs, confirmedTs + 600_000),
+        { suppress: true },
+      );
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", confirmedTs + 0.4, confirmedTs + 600_000),
+        { suppress: true },
+      );
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", confirmedTs + 1, confirmedTs + 2_000),
+        { suppress: false },
+      );
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", confirmedTs + 5, confirmedTs + 2_000),
+        { suppress: false },
+      );
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", confirmedTs + 1_000, confirmedTs + 2_000),
+        { suppress: false },
+      );
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", confirmedTs - 1, confirmedTs + 2_000),
+        { suppress: false },
+      );
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-bpa", confirmedTs - 500, confirmedTs + 2_000),
+        { suppress: false },
+      );
+      // 其他会话无匹配记录 -> 不受影响
+      assert.deepEqual(
+        ctrl.shouldSuppressEmptyTurnNotice("agent-other", confirmedTs, confirmedTs + 1_000),
+        { suppress: false },
+      );
+    } finally {
+      unsub();
+      ctrl.dispose();
     }
   });
 });

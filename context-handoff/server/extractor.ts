@@ -9,6 +9,7 @@ import { redactSecrets } from "./redact";
 export interface TimelineEntryLike {
   item: AgentTimelineItem;
   turnId?: string;
+  provider?: string;
   timestamp: string;
   seqStart: number;
   seqEnd?: number;

@@ -25,6 +25,7 @@ import {
   type ContextHandoffSettings,
 } from "../shared/settings";
 import {
+  AGY_EMPTY_TURN_WARNING_MESSAGE,
   IN_PLACE_HANDOFF_NOTICE_KIND,
   IN_PLACE_HANDOFF_NOTICE_VERSION,
   type InPlaceHandoffNoticeData,
@@ -1346,6 +1347,66 @@ function normalizeProviderId(provider: unknown): string | undefined {
   if (typeof provider !== "string") return undefined;
   const trimmed = provider.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+const HOOK_EMPTY_NOTICE_BEFORE_MS = 5_000;
+const HOOK_EMPTY_NOTICE_AFTER_MS = 10_000;
+
+/**
+ * 从当前 tailScan 命中的真实回合条目中精确提取 better-paseo-antigravity Hook 拦截产生的空回合误报告警毫秒时间戳。
+ * 严格校验 sourceProvider、entry.provider、turnId（排除上一轮 sourceTurnId）与时间合理性；未命中返回 null（绝不回退写模糊 receipt.interceptedAtMs）。
+ */
+export function findHookInterceptedEmptyNoticeTimestampMs(params: {
+  entries: readonly TimelineEntryLike[];
+  sourceProvider: string | undefined;
+  interceptTurnId: string | null | undefined;
+  sourceTurnId: string;
+  interceptedAtMs: number;
+}): number | null {
+  if (normalizeProviderId(params.sourceProvider) !== "better-paseo-antigravity") {
+    return null;
+  }
+  const interceptTurnId =
+    typeof params.interceptTurnId === "string" ? params.interceptTurnId.trim() : "";
+  if (!interceptTurnId || interceptTurnId === params.sourceTurnId) {
+    return null;
+  }
+  if (!Number.isFinite(params.interceptedAtMs)) {
+    return null;
+  }
+
+  for (let i = params.entries.length - 1; i >= 0; i -= 1) {
+    const entry = params.entries[i]!;
+    if (
+      entry.item.type !== "notification" ||
+      entry.item.level !== "warning" ||
+      entry.item.message !== AGY_EMPTY_TURN_WARNING_MESSAGE
+    ) {
+      continue;
+    }
+    if (normalizeProviderId(entry.provider) !== "better-paseo-antigravity") {
+      continue;
+    }
+    if (entry.turnId !== interceptTurnId) {
+      continue;
+    }
+    const rawTs: unknown = entry.timestamp;
+    const ts =
+      typeof rawTs === "string"
+        ? Date.parse(rawTs)
+        : rawTs instanceof Date
+          ? rawTs.getTime()
+          : Number.NaN;
+    if (
+      !Number.isFinite(ts) ||
+      ts < params.interceptedAtMs - HOOK_EMPTY_NOTICE_BEFORE_MS ||
+      ts > params.interceptedAtMs + HOOK_EMPTY_NOTICE_AFTER_MS
+    ) {
+      continue;
+    }
+    return Math.floor(ts);
+  }
+  return null;
 }
 
 /** 判定打开请求是否为只读 history 打开（purpose==="history" 或兼容旧 reason==="history"），只读打开绝不触发切换清理；影响范围：handleAgentOpenBefore。 */
@@ -3786,7 +3847,8 @@ async function runAgentTurnAfter(
       expectedTurnId: string;
       pending: PendingSilentInPlaceRecord;
     } | null;
-  } = { dispatch: null };
+    recordedHookNoticeTs: boolean;
+  } = { dispatch: null, recordedHookNoticeTs: false };
 
   await deps.store.withAgentLock(agent.id, async () => {
     if (!valid()) return;
@@ -3959,6 +4021,18 @@ async function runAgentTurnAfter(
             !currentProviderForIntercept ||
             currentProviderForIntercept === normalizeProviderId(state.pendingSilentInPlace.sourceProvider)
           ) {
+            const interceptTurnId = hasValidTurnId ? turnId!.trim() : tailScan.lastRealTurnId;
+            const exactNoticeTs = findHookInterceptedEmptyNoticeTimestampMs({
+              entries: tailScan.matchedEntries,
+              sourceProvider: state.pendingSilentInPlace.sourceProvider,
+              interceptTurnId,
+              sourceTurnId: state.pendingSilentInPlace.sourceTurnId,
+              interceptedAtMs: receipt.interceptedAtMs,
+            });
+            if (exactNoticeTs !== null) {
+              await deps.store.recordHookInterceptTimestamp(agent.id, exactNoticeTs);
+              hookInterceptIntent.recordedHookNoticeTs = true;
+            }
             deps.midTurnTracker?.clearPending(agent.id);
             hookInterceptIntent.dispatch = {
               agentId: agent.id,
@@ -5030,7 +5104,10 @@ async function runAgentTurnAfter(
     await maybeAppendMessageHandoffAction();
   });
 
-  // 释放 withAgentLock 后再派发 Hook 接管的静默原地交接，彻底规避同 agentId 重入死锁。
+  // 释放 withAgentLock 后再推送拦截时间戳快照并派发 Hook 接管的静默原地交接，彻底规避同 agentId 重入死锁。
+  if (hookInterceptIntent.recordedHookNoticeTs) {
+    deps.onSilentHandoffStateChange?.();
+  }
   if (hookInterceptIntent.dispatch && valid()) {
     const dispatch = hookInterceptIntent.dispatch;
     const interceptResult = await executeSilentInPlaceHandoff(
@@ -6349,10 +6426,11 @@ async function prepareSilentInPlace(
 
 /** 只读构建当前所有待静默接续的新会话与原会话客户端快照（基于单次原子 readState()，携带 epochId 与单调 revision；关闭 silentMainHandoff 时返回空列表以立即清掉残留 Pill）。 */
 export async function getSilentHandoffState(deps: HandoffEngineDeps): Promise<SilentHandoffStateSnapshot> {
-  const [storedSettings, { epochId, revision, pendingNewSessions, pendingInPlace }] = await Promise.all([
-    Promise.resolve(deps.getSettings()),
-    deps.store.readSilentHandoffSnapshot(),
-  ]);
+  const [storedSettings, { epochId, revision, pendingNewSessions, pendingInPlace, hookInterceptedAtMs }] =
+    await Promise.all([
+      Promise.resolve(deps.getSettings()),
+      deps.store.readSilentHandoffSnapshot(),
+    ]);
   const { settings: currentSettings } = resolveEffectiveSettings(
     storedSettings,
     deps.env,
@@ -6364,6 +6442,7 @@ export async function getSilentHandoffState(deps: HandoffEngineDeps): Promise<Si
       revision,
       pendingNewSessions: [],
       pendingInPlace: [],
+      hookInterceptedAtMs,
     };
   }
   return {
@@ -6386,9 +6465,11 @@ export async function getSilentHandoffState(deps: HandoffEngineDeps): Promise<Si
       usedTokens: pending.usedTokens,
       handoffFilePath: pending.handoffFilePath,
       fullTranscriptPath: pending.fullTranscriptPath,
+      sourceProvider: pending.sourceProvider,
       hookInterceptSupported: isSilentInPlaceHookSupported(pending),
       createdAt: pending.createdAt,
     })),
+    hookInterceptedAtMs,
   };
 }
 

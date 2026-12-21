@@ -35,6 +35,10 @@ const DISABLED_IN_PLACE_TOAST =
 const MISSING_IN_PLACE_TOAST =
   "当前会话已无待执行的原地交接任务";
 
+/** 在途 Hook 拦截宽限窗：仅覆盖 better-paseo-antigravity 回执落盘与服务端推送之间的短暂空档，超时或切换完成即恢复告警。 */
+const HOOK_GRACE_BEFORE_MS = 5_000;
+const HOOK_GRACE_DURATION_MS = 8_000;
+
 export type TriggerPendingInPlaceResult =
   | { status: "dispatched" }
   | { status: "busy" }
@@ -81,6 +85,12 @@ export interface SilentHandoffController {
   triggerPendingInPlace: (agentId: string) => Promise<TriggerPendingInPlaceResult>;
   /** 复用同源防重入逻辑，忽略当前会话的待静默原地交接并弹轻提示。 */
   dismissPendingInPlace: (agentId: string) => Promise<boolean>;
+  /** 判定上游 AGY 空回合告警是否应被抑制（精确匹配服务端绑定的毫秒时间戳，或 better-paseo-antigravity 处于 8s 在途宽限窗）。 */
+  shouldSuppressEmptyTurnNotice: (
+    agentId: string,
+    noticeTimestampMs: number,
+    nowMs?: number,
+  ) => { suppress: boolean; recheckInMs?: number };
   hasSynced: () => boolean;
   subscribeState: (listener: () => void) => () => void;
   refreshState: () => Promise<void>;
@@ -114,6 +124,7 @@ export function registerSilentHandoffContributions(
 
   const pendingNewSessions = new Map<string, SilentNewSessionEntry>();
   const pendingInPlace = new Map<string, SilentInPlaceEntry>();
+  const hookInterceptedAtMs = new Map<string, number[]>();
   const attachedKeys = new Set<string>();
   const attachingKeys = new Set<string>();
   const inFlightInPlace = new Set<string>();
@@ -340,6 +351,19 @@ export function registerSilentHandoffContributions(
     }
     for (const [id, entry] of nextInPlace) {
       pendingInPlace.set(id, entry);
+    }
+
+    hookInterceptedAtMs.clear();
+    if (snapshot.hookInterceptedAtMs && typeof snapshot.hookInterceptedAtMs === "object") {
+      for (const [id, list] of Object.entries(snapshot.hookInterceptedAtMs)) {
+        if (!Array.isArray(list)) continue;
+        const cleaned = list.filter(
+          (ts): ts is number => typeof ts === "number" && Number.isFinite(ts) && ts >= 0,
+        );
+        if (cleaned.length > 0) {
+          hookInterceptedAtMs.set(id, cleaned);
+        }
+      }
     }
 
     notifyListeners();
@@ -588,6 +612,52 @@ export function registerSilentHandoffContributions(
       if (!entry) return false;
       return await dismissInPlace(agentId, entry.sourceTurnId);
     },
+    shouldSuppressEmptyTurnNotice: (
+      agentId: string,
+      noticeTimestampMs: number,
+      nowMs: number = Date.now(),
+    ): { suppress: boolean; recheckInMs?: number } => {
+      if (
+        disposed ||
+        !agentId ||
+        !Number.isFinite(noticeTimestampMs) ||
+        !Number.isFinite(nowMs)
+      ) {
+        return { suppress: false };
+      }
+      // 优先精确匹配服务端从 tailScan 绑定的误报告警毫秒时间戳（即使插件关闭或切出静默模式，已确认误报仍持续隐藏；绝不误杀哪怕晚 1ms 的真实告警）。
+      const confirmedList = hookInterceptedAtMs.get(agentId);
+      if (confirmedList && confirmedList.includes(Math.floor(noticeTimestampMs))) {
+        return { suppress: true };
+      }
+      // 在途宽限窗：仅限 better-paseo-antigravity 待切记录且告警落在 8s 内时短暂抑制，并返回单次有界重检延时。
+      if (pluginEnabled) {
+        const pending = pendingInPlace.get(agentId);
+        if (
+          pending &&
+          pending.hookInterceptSupported === true &&
+          pending.sourceProvider === "better-paseo-antigravity"
+        ) {
+          const pendingCreatedAtMs = Date.parse(pending.createdAt);
+          const ageMs = nowMs - noticeTimestampMs;
+          if (ageMs < -HOOK_GRACE_BEFORE_MS) {
+            return { suppress: false };
+          }
+          if (
+            Number.isFinite(pendingCreatedAtMs) &&
+            noticeTimestampMs >= pendingCreatedAtMs - HOOK_GRACE_BEFORE_MS &&
+            ageMs < HOOK_GRACE_DURATION_MS
+          ) {
+            const recheckInMs = Math.min(
+              HOOK_GRACE_DURATION_MS,
+              Math.max(1, HOOK_GRACE_DURATION_MS - ageMs),
+            );
+            return { suppress: true, recheckInMs };
+          }
+        }
+      }
+      return { suppress: false };
+    },
     hasSynced: () => synced,
     subscribeState: (listener: () => void) => {
       stateListeners.add(listener);
@@ -610,6 +680,7 @@ export function registerSilentHandoffContributions(
       if (ownedForkCtrl) forkCtrl.dispose();
       pendingNewSessions.clear();
       pendingInPlace.clear();
+      hookInterceptedAtMs.clear();
       attachedKeys.clear();
       attachingKeys.clear();
       inFlightInPlace.clear();
