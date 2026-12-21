@@ -753,6 +753,14 @@ async function startIsolatedDaemon(port, recordDaemon) { // 在启动过程中�
       cors: { allowedOrigins: [PASEO_APP_URL] },
       relay: { enabled: false },
       mcp: { enabled: true, injectIntoAgents: true }, // 改动原因：显式开启隔离 daemon 的 Agent MCP 工具注入（F3 P0-02）；业务背景：Paseo 0.18.2 默认 injectIntoAgents=false 会关闭插件工具 MCP 分发，开启后 Lead 才可调用 T1/T2/T3；影响范围：隔离 E2E 宿主配置
+      mcpServer: { // 适配 Paseo 0.21.4+ / 0.22.1：独立挂载 /mcp 与 /mcp/agents 供隔离预检读取 tools/list（仅限本轮临时回环 daemon，绝不触碰宿主机 ~/.paseo）
+        enabled: true,
+        auth: {
+          bearerTokens: false,
+          oauth: false,
+          defaultPermissions: ["daemon.read", "workspace.read", "workspace.write"],
+        },
+      },
     },
     app: { baseUrl: PASEO_APP_URL },
     pluginsEnabled: true,
@@ -1255,6 +1263,41 @@ async function main() {
         // 仅在登录成功之后才开启 Playwright trace（保证密码输入绝不进入 trace）
         await context.tracing.start({ screenshots: true, snapshots: true });
         tracingStarted = true;
+        await page.waitForTimeout(1000);
+        // 适配 Paseo 0.22+：空库首连可能先弹出 onboarding-modal 覆盖插件授权弹窗，先关闭引导弹窗再点击「允许」
+        const onboardingModal = page.getByTestId("onboarding-modal").first();
+        if (await onboardingModal.isVisible().catch(() => false)) {
+          const skipOrClose = onboardingModal
+            .locator('button, [role="button"]')
+            .filter({ hasText: /跳过|稍后|关闭|完成|Skip|Later|Close|Done|Dismiss/i })
+            .first();
+          if (await skipOrClose.isVisible().catch(() => false)) {
+            await skipOrClose.click({ timeout: 3000 }).catch(() => {});
+          } else {
+            await page.keyboard.press("Escape").catch(() => {});
+          }
+          await onboardingModal.waitFor({ state: "hidden", timeout: 3000 }).catch(() => {});
+          await page.waitForTimeout(300);
+        }
+        const allowBtn = page
+          .getByTestId("plugin-execution-approval-allow")
+          .or(page.getByRole("button", { name: /^允许$|^Allow$/i }))
+          .filter({ visible: true })
+          .first();
+        if (await allowBtn.waitFor({ state: "visible", timeout: 5000 }).then(() => true).catch(() => false)) {
+          await page.waitForTimeout(300);
+          const clickedNormal = await allowBtn.click({ timeout: 3000 }).then(() => true).catch(() => false);
+          if (!clickedNormal) {
+            await allowBtn.evaluate((el) => { el.click(); }).catch(() => {});
+          }
+          await allowBtn.waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
+          await page.waitForTimeout(1000);
+        }
+        // 若插件授权完成后仍有 onboarding-modal 残留，顺手按 Escape 关闭避免遮挡后续导航
+        if (await onboardingModal.isVisible().catch(() => false)) {
+          await page.keyboard.press("Escape").catch(() => {});
+          await onboardingModal.waitFor({ state: "hidden", timeout: 3000 }).catch(() => {});
+        }
         // 等待客户端插件完成注册（最多 10s；MRW-001 统一文案为「新建工作区」，同时兼容旧版「新建多仓工作区」）
         await page
           .getByText(/新建(多仓)?工作区/) // 适配新版统一入口文案「新建工作区」
@@ -2419,7 +2462,15 @@ async function main() {
 
     if (IS_ISOLATED && (isolatedDaemon || report.preflight?.missing.includes("DAEMON_NOT_READY"))) { // 启动失败也落盘端口占用诊断
       const stop = await stopOwnedIsolatedDaemon(isolatedDaemon ?? {}); // 只允许对本次已登记并仍能核验归属的 PID 发信号
-      const portFreed = await canBindIsolatedPort(Number(DAEMON_PORT)); // 端口归还和进程归属分别取证
+      // 适配 Paseo 0.22+：supervisor 退出后其子 worker 关闭监听端口存在数百毫秒过渡窗口，仅当已核销自建进程退出时做有界等待（<=3s）
+      let portFreed = await canBindIsolatedPort(Number(DAEMON_PORT)); // 端口归还和进程归属分别取证
+      if (!portFreed && stop.exited && isolatedDaemon?.pid) {
+        const portDeadline = Date.now() + 3000;
+        while (!portFreed && Date.now() < portDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          portFreed = await canBindIsolatedPort(Number(DAEMON_PORT));
+        }
+      }
       report.cleanup.isolatedDaemonPid = isolatedDaemon?.pid ?? null; // 不从 pidfile 或 lsof 提升信号目标
       report.cleanup.isolatedDaemonPidExited = stop.exited; // 保存自建进程核销情况
       report.cleanup.isolatedDaemonStopped = stop.exited && portFreed; // 只有自建进程退出且端口释放才完整核销

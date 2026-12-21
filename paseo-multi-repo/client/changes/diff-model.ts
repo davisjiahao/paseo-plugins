@@ -4,6 +4,8 @@ import type {
   DiffHunk,
   DiffLineNode,
   FileDiffScope,
+  PendingRepoMember,
+  PrFeedbackResult,
   RepoChangesItem,
   SplitPair,
 } from "../../shared/schema";
@@ -314,6 +316,36 @@ export function filterVisibleRepos(
 }
 
 /**
+ * 切仓过滤时同步校准当前 Diff 选区：若切到无变更目标仓则返回 `null`，避免保留上一仓的可写 Diff。
+ */
+export function reconcileSelectionForFilterRepo(params: {
+  readonly currentSelection: DiffFileSelection | null;
+  readonly filterRepoId: string | null;
+  readonly repoChangesList: readonly RepoChangesItem[];
+  readonly existingRepoIds: ReadonlySet<string>;
+}): DiffFileSelection | null {
+  const { currentSelection, filterRepoId, repoChangesList, existingRepoIds } = params;
+  if (filterRepoId && existingRepoIds.has(filterRepoId)) {
+    if (
+      currentSelection &&
+      currentSelection.repoId === filterRepoId &&
+      isSelectionPresentInRepos(currentSelection, repoChangesList)
+    ) {
+      return currentSelection;
+    }
+    return pickInitialSelection(filterVisibleRepos(repoChangesList, filterRepoId), filterRepoId);
+  }
+  if (
+    currentSelection &&
+    existingRepoIds.has(currentSelection.repoId) &&
+    isSelectionPresentInRepos(currentSelection, repoChangesList)
+  ) {
+    return currentSelection;
+  }
+  return pickInitialSelection(repoChangesList, null);
+}
+
+/**
  * 统计当前已解析 `DiffHunk[]` 内实际渲染的代码行数（不含 hunk 头）。
  */
 export function countRenderedDiffLines(hunks: readonly DiffHunk[]): number {
@@ -476,3 +508,82 @@ export { // 重导出 Phase 2 纯状态机与缓存失效辅助函数
   type HunkWriteEligibility, // 导出 Hunk 写操作资格类型
   type MetaFingerprintTransitionResult, // 导出指纹变迁结果类型
 } from "./changes-actions-model"; // 指向同目录零依赖纯逻辑模块
+
+export interface PrFeedbackDisplayState {
+  readonly hasPartialFailure: boolean;
+  readonly partialFailureMessage: string | null;
+  readonly showCleanEmptyBanner: boolean;
+  readonly emptyChecksWithoutFullReviewMessage: string | null;
+}
+
+/**
+ * 解析 PR 反馈展示状态：当行级 Review Threads 拉取部分失败或超时时，严禁误显「无待处理 Review 评论」。
+ */
+export function resolvePrFeedbackDisplayState(
+  feedback: PrFeedbackResult | null,
+  actionableCheckCount: number,
+): PrFeedbackDisplayState {
+  if (!feedback || feedback.status !== "ok") {
+    return {
+      hasPartialFailure: false,
+      partialFailureMessage: null,
+      showCleanEmptyBanner: false,
+      emptyChecksWithoutFullReviewMessage: null,
+    };
+  }
+  const detail =
+    feedback.reviewThreadsError?.trim() ||
+    feedback.warnings?.find((w) => w.trim().length > 0)?.trim() ||
+    "";
+  const hasPartialFailure = Boolean(feedback.partialFailure || detail);
+  const partialFailureMessage = hasPartialFailure
+    ? detail
+      ? `行级 Review 评论拉取失败/超时：${detail}`
+      : "行级 Review 评论拉取失败/超时，当前仅显示已获取的顶层反馈"
+    : null;
+  const isEmpty = actionableCheckCount === 0 && feedback.comments.length === 0;
+  return {
+    hasPartialFailure,
+    partialFailureMessage,
+    showCleanEmptyBanner: isEmpty && !hasPartialFailure,
+    emptyChecksWithoutFullReviewMessage:
+      isEmpty && hasPartialFailure
+        ? "无红灯/进行中 Check（行级 Review 评论未拉取成功，请重试）"
+        : null,
+  };
+}
+
+export interface PendingMemberDisplayState {
+  readonly canRetryOrDrop: boolean;
+  readonly isStale: boolean;
+  readonly stateText: string;
+  readonly isDangerTone: boolean;
+}
+
+/**
+ * 解析待处理子仓成员的前端展示态与操作可用性：
+ * 仅真正活跃中的 `queued`/`creating` 隐藏 Retry/Drop；
+ * 对 `failed`/`interrupted` 或非本进程活跃的滞留占位（`stale === true`）统一标注可恢复态并开放 Retry/Drop。
+ */
+export function resolvePendingMemberDisplayState(
+  member: Pick<PendingRepoMember, "state" | "stale">,
+): PendingMemberDisplayState {
+  const isStale = (member.state === "creating" || member.state === "queued") && member.stale === true;
+  const canRetryOrDrop =
+    member.state === "failed" || member.state === "interrupted" || isStale;
+  const stateText = isStale
+    ? "滞留可恢复"
+    : member.state === "queued"
+      ? "排队中"
+      : member.state === "creating"
+        ? "创建中"
+        : member.state === "interrupted"
+          ? "已中断"
+          : "创建失败";
+  return {
+    canRetryOrDrop,
+    isStale,
+    stateText,
+    isDangerTone: canRetryOrDrop,
+  };
+}

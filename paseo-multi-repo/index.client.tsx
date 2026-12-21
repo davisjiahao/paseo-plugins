@@ -4,14 +4,24 @@ import type {
   PluginSidebarItemProps,
   PluginSidebarViewProps,
   PluginWorkspacePanelProps,
+  WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { MultiRepoChangesPanel } from "./client/changes/MultiRepoChangesPanel";
+import {
+  hasWorkspaceLayoutApi,
+  openCommandWorkspacePanel,
+  openWorkspacePluginPanel,
+} from "./client/panel-navigation";
 import { registerMultiRepoHeaderButtons } from "./client/changes/header-button";
+import { computeNextRepoId, computePrevRepoId } from "./client/changes/repo-quick-strip-model";
 import { RepoSetsScreen } from "./client/settings/RepoSetsScreen";
 import { prewarmHostHeaderNavCollapse } from "./client/sidebar/host-nav-collapse"; // 激活时即可应用宿主导航的折叠样式。
-import { getUiStoreSnapshot } from "./client/store/ui-store"; // 复用侧栏读取的持久化折叠偏好。
-import { MultiRepoSidebar } from "./client/sidebar/MultiRepoSidebar";
+import { toHostScopedKey } from "./client/sidebar/sidebar-model";
+import { getUiStoreSnapshot, setFocusedRepo } from "./client/store/ui-store"; // 复用侧栏读取的持久化折叠偏好与切仓聚焦同步。
+import { listMultiRepoWorkspacesRpc } from "./shared/rpc";
+import { isValidExternalWorkspacePanelId } from "./shared/schema";
+import { MultiRepoSidebar, navigateAndDismiss } from "./client/sidebar/MultiRepoSidebar";
 import { CreateWorkspaceScreen } from "./client/wizard/CreateWorkspaceScreen";
 import { isMobileOrCompact } from "./shared/layout"; // 改动原因：引入跨端正交布局判定函数（MOB001-T01）；业务背景：供侧边栏头部入口按 layout 分流隐藏重复入口；影响范围：CreateMultiRepoSidebarHeaderItem 与 AiCreateMultiRepoSidebarHeaderItem
 import { MultiRepoPlanningPanel } from "./client/wizard/MultiRepoPlanningPanel";
@@ -231,7 +241,7 @@ export default function contribute(client: PluginClientContext) {
         });
         return true;
       }
-      client.openPanel(MULTI_REPO_PLANNING_PANEL_ID, {
+      openWorkspacePluginPanel(client, MULTI_REPO_PLANNING_PANEL_ID, {
         workspaceId: cleanId,
         location: "workspace",
       });
@@ -418,7 +428,7 @@ export default function contribute(client: PluginClientContext) {
   const openChangesPanel = (workspaceId: string) => {
     cancelPendingPlanningNavigation();
     try {
-      client.openPanel(MULTI_REPO_CHANGES_PANEL_ID, {
+      openWorkspacePluginPanel(client, MULTI_REPO_CHANGES_PANEL_ID, {
         workspaceId,
         location: "workspace",
       });
@@ -429,7 +439,7 @@ export default function contribute(client: PluginClientContext) {
 
   const CreateWorkspaceScreenView = (props: Parameters<typeof CreateWorkspaceScreen>[0]) => {
     bindInstanceHostId(props.host?.id);
-    return <CreateWorkspaceScreen {...props} onOpenPlanningPanel={openPlanningPanel} />;
+    return <CreateWorkspaceScreen {...props} onOpenPlanningPanel={openPlanningPanel} planningPanelNavigatesWorkspace={!hasWorkspaceLayoutApi(client)} />;
   };
 
   const disposeScreen = client.addScreen({
@@ -488,6 +498,58 @@ export default function contribute(client: PluginClientContext) {
       }} // 结束 #2 AI 建区导航包装
       onOpenChangesPanel={openChangesPanel}
       onOpenPlanningPanel={openPlanningPanel}
+      onOpenExternalPanel={(workspaceId, hostId, panelId, workspaceRef) => {
+        const cleanWorkspaceId = workspaceId.trim();
+        const cleanHostId = hostId.trim();
+        if (!cleanWorkspaceId) return;
+        const targetRef: WorkspaceRef = workspaceRef ?? {
+          kind: "workspace",
+          id: cleanWorkspaceId,
+          hostId: cleanHostId,
+          key: toHostScopedKey(cleanHostId, cleanWorkspaceId),
+        };
+        try {
+          // 先通过 navigation.openWorkspace 聚焦目标工作区（移动/紧凑端同步收起侧栏抽屉）
+          navigateAndDismiss(
+            () => wrapSidebarNavigation(props.navigation).openWorkspace(targetRef),
+            props.dismiss,
+            props.layout,
+          );
+        } catch {
+          // 聚焦异常静默隔离，不阻塞后续降级
+        }
+        // 仅当 panelId 合法且目标工作区归属当前宿主时尝试打开外部插件 explorer 面板；低版本/未注册/跨宿主均静默降级为仅聚焦工作区
+        if (!isValidExternalWorkspacePanelId(panelId)) return;
+        const explicitHostId = readClientExplicitHostId();
+        if (explicitHostId !== null && cleanHostId && explicitHostId !== cleanHostId) return;
+        if (explicitHostId === null && clientOwnsWorkspaceSync(cleanWorkspaceId) === false) return;
+        try {
+          const layoutFactory = (
+            client as unknown as {
+              readonly workspaceLayout?: (id: string) => {
+                readonly open?: (
+                  target: { readonly panelId: string },
+                  options?: { readonly placement?: { readonly type: "explorer" } },
+                ) => unknown;
+              } | null | undefined;
+            }
+          ).workspaceLayout;
+          if (typeof layoutFactory === "function") {
+            const workspaceLayout = layoutFactory(cleanWorkspaceId);
+            try {
+              workspaceLayout?.open?.(
+                { panelId },
+                { placement: { type: "explorer" } },
+              );
+            } catch {
+              // 兼容仅声明 workspace 位置而不允许 explorer 的第三方插件面板：回退默认位置再尝试一次，仍静默兜底
+              workspaceLayout?.open?.({ panelId });
+            }
+          }
+        } catch {
+          // 低版本宿主不支持 workspaceLayout 或面板未注册时静默降级
+        }
+      }}
     />
   );
 
@@ -535,6 +597,61 @@ export default function contribute(client: PluginClientContext) {
     }, // 结束回调
   }); // 结束命令注册
 
+  const switchFocusedRepoInCommandCenter = async (
+    ctx: {
+      readonly workspace: { readonly id: string; readonly hostId: string };
+      readonly rpc: PluginClientContext["rpc"];
+      readonly workspaceLayout?: {
+        readonly open?: (
+          target: { readonly panelId: string },
+          options?: { readonly placement?: { readonly type: "explorer" } },
+        ) => unknown;
+      };
+      readonly openPanel?: (id: string, options?: { readonly workspaceId?: string; readonly location?: "workspace" | "explorer" }) => void;
+    },
+    direction: "next" | "prev",
+  ) => {
+    try {
+      const res = await ctx.rpc(listMultiRepoWorkspacesRpc, { workspaceIds: [ctx.workspace.id] });
+      const meta = res.workspaces.find((item) => item.workspaceId === ctx.workspace.id)?.meta;
+      if (!meta || meta.repos.length === 0) return;
+      const wsKey = toHostScopedKey(ctx.workspace.hostId, ctx.workspace.id);
+      const currentFocused = getUiStoreSnapshot().focusedRepoByWorkspace[wsKey] ?? null;
+      const targetRepoId =
+        direction === "next"
+          ? computeNextRepoId(meta.repos, currentFocused)
+          : computePrevRepoId(meta.repos, currentFocused);
+      if (targetRepoId) {
+        setFocusedRepo(wsKey, targetRepoId);
+        openCommandWorkspacePanel(ctx, MULTI_REPO_CHANGES_PANEL_ID, {
+          location: "workspace",
+          client,
+          workspaceId: ctx.workspace.id,
+        });
+      }
+    } catch {
+      // 非多仓或离线异常静默降级
+    }
+  };
+
+  const disposeNextRepoCommand = client.addCommandCenterItem({
+    id: "multi-repo-next-repo",
+    context: "workspace",
+    title: "Next repo",
+    icon: "ChevronRight",
+    keywords: ["next", "repo", "switch", "下一仓", "切换仓库"],
+    onSelect: (ctx) => switchFocusedRepoInCommandCenter(ctx, "next"),
+  });
+
+  const disposePrevRepoCommand = client.addCommandCenterItem({
+    id: "multi-repo-prev-repo",
+    context: "workspace",
+    title: "Previous repo",
+    icon: "ArrowUpDown",
+    keywords: ["prev", "previous", "repo", "switch", "上一仓", "切换仓库"],
+    onSelect: (ctx) => switchFocusedRepoInCommandCenter(ctx, "prev"),
+  });
+
   const openCreateScreenFromPanel = () => {
     markCreateScreenOpenedInApp(readClientExplicitHostId());
     clearPendingPlanningTimers();
@@ -549,7 +666,7 @@ export default function contribute(client: PluginClientContext) {
         onOpenCreateScreen={openCreateScreenFromPanel}
         onOpenWorkspaceTab={(workspaceId) => {
           cancelPendingPlanningNavigation(props.host?.id);
-          client.openPanel(MULTI_REPO_CHANGES_PANEL_ID, {
+          openWorkspacePluginPanel(client, MULTI_REPO_CHANGES_PANEL_ID, {
             workspaceId,
             location: "workspace",
           });
@@ -622,6 +739,9 @@ export default function contribute(client: PluginClientContext) {
     MULTI_REPO_PLANNING_PANEL_ID,
   );
 
+  // Paseo 0.22 contribute(server) 无 server.paseo；挂载即发非阻塞空载 RPC 让服务端捕获 paseo 句柄（0 工作区或停留在其他插件页同样生效）
+  void client.rpc(listMultiRepoWorkspacesRpc, { workspaceIds: [] }).catch(() => {});
+
   const releaseHostNavPrewarm = prewarmHostHeaderNavCollapse(getUiStoreSnapshot().hostHeaderNavCollapsed); // 在同步激活返回前应用折叠，侧栏挂载即可接手。
 
   // 若宿主在跳转途中触发了旧插件实例卸载并重新调用 contribute(client)，仅同一宿主的新实例接力未过期且尚未完成的规划面板导航
@@ -648,6 +768,8 @@ export default function contribute(client: PluginClientContext) {
     disposePlanningPanel();
     disposePlanningScreen();
     disposeChangesPanel();
+    disposePrevRepoCommand();
+    disposeNextRepoCommand();
     disposeAiCommandCenter(); // 改动原因：卸载时释放「AI 建区」Command Center 命令；业务背景：MRA-001 T4；影响范围：插件生命周期清理
     disposeCommandCenter();
     disposeAiSidebarHeader(); // 改动原因：卸载时释放「AI 建区」侧边栏头部入口；业务背景：MRA-001 T4；影响范围：插件生命周期清理

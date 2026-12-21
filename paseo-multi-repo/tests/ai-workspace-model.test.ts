@@ -25,9 +25,14 @@ import {
   createInitialAiWorkspaceState, // 创建初始向导状态工厂函数
   createPlanningPanelSyncState, // QA + CR P1-4：规划面板双序号状态协调初始化
   derivePlanningPanelActions, // MRA-002：五阶段动作矩阵衍生函数
+  evaluateAbandonEmptyGuard, // Batch 1：放弃空多仓二次确认守卫
+  extractRequirementPreview, // Batch 1：需求预览与 [DCHAT_TOPIC] 协议折叠
   getPostCommitLeadBanner, // 分界点后 Lead 状态告警文案派生器
   hasActiveAiJob, // 改动原因：引入活跃 AI 订阅判定选择器（CR-P1-02）；业务背景：核验规划/落盘快照常驻与终态清空语义；影响范围：tests/ai-workspace-model.test.ts
+  hasActiveWorkspaceSession, // CR P1-2：放弃空工作区活跃会话（含 unlocked/devLead）风险门控
+  shouldDelegateWorkspaceNavigationToPlanningPanel, // QA D-01：桌面端是否委托规划面板跳转工作区
   initPlanningViewState, // MRA-002：规划面板状态初始化
+  isPureExternalLinkRequirement, // Batch 1：纯外链需求检测
   reconcilePlanningMutationResult, // QA + CR P1-4：变更回包防覆盖协调
   reconcilePlanningProgressEvent, // QA + CR P1-4：实时事件防误杀初始化与推进 mutationEpoch
   reconcilePlanningRefreshResult, // QA + CR P1-4：初始查询回包防丢弃/防回退协调
@@ -868,5 +873,349 @@ test("MRA-002 QA + CR P1-4: 初始推送（viewState=null）→ 初始查询回�
     shouldAcceptPlanningRefreshError(staleRefreshAfterPush.nextState, refreshReq.request),
     false,
     "推送已更新状态后，过时刷新报错不应覆盖当前状态",
+  );
+});
+
+test("AI UX Batch 1: 纯外链检测、需求预览折叠、放弃守卫、动作原因与角色切换", () => {
+  // 1. isPureExternalLinkRequirement
+  assert.equal(isPureExternalLinkRequirement(""), false);
+  assert.equal(isPureExternalLinkRequirement("短文本无链接"), false);
+  assert.equal(
+    isPureExternalLinkRequirement("https://cooper.didichuxing.com/knowledge/2199823850888/2210792494324"),
+    true,
+  );
+  assert.equal(isPureExternalLinkRequirement("请看链接：https://cooper.didichuxing.com/doc/123"), true);
+  assert.equal(isPureExternalLinkRequirement("[需求文档](https://cooper.didichuxing.com/doc/123)"), true);
+  assert.equal(
+    isPureExternalLinkRequirement("https://cooper.didichuxing.com/doc/123 排查电销录音未保存告警并给止血 SQL"),
+    false,
+  );
+
+  // 2. extractRequirementPreview
+  assert.deepEqual(extractRequirementPreview(undefined), {
+    preview: "",
+    hasProtocolHeader: false,
+    isTruncated: false,
+    totalLength: 0,
+  });
+  assert.deepEqual(extractRequirementPreview("短需求"), {
+    preview: "短需求",
+    hasProtocolHeader: false,
+    isTruncated: false,
+    totalLength: 3,
+  });
+  const longText = "甲".repeat(200);
+  const longPreview = extractRequirementPreview(longText, 160);
+  assert.equal(longPreview.hasProtocolHeader, false);
+  assert.equal(longPreview.isTruncated, true);
+  assert.equal(longPreview.totalLength, 200);
+  assert.ok(longPreview.preview.endsWith("…"));
+
+  const dchatRaw = [
+    "[BAOX-1348] D-Chat 话题：报警排查",
+    "所属项目：国内CRM 问题排查 (crm-ops)",
+    "[DCHAT_TOPIC]",
+    '本群默认排查服务为 manhattan_uranus，格式 {"turn":"abc","tasks":[{"id":"a"}]}',
+    '{"meta":{"env":"prod"},"question":"看一下有没有 admin 接口，或者写 RDS SQL 止血"}',
+  ].join("\n");
+  const dchatPreview = extractRequirementPreview(dchatRaw, 160);
+  assert.equal(dchatPreview.hasProtocolHeader, true);
+  assert.equal(dchatPreview.isTruncated, true);
+  assert.equal(dchatPreview.totalLength, dchatRaw.length);
+  assert.ok(dchatPreview.preview.includes("[BAOX-1348]"));
+  assert.ok(dchatPreview.preview.includes("admin 接口"));
+  assert.equal(dchatPreview.preview.includes("manhattan_uranus"), false);
+
+  // 3. evaluateAbandonEmptyGuard
+  assert.deepEqual(
+    evaluateAbandonEmptyGuard({
+      hasActivePlanningSession: true,
+      hasPendingPlan: false,
+      planningPhase: "planning",
+      riskAcknowledged: false,
+      isSubmitting: false,
+    }),
+    { requiresRiskAck: true, canConfirm: false, preferCancelFocus: true, allowEnterConfirm: false },
+  );
+  assert.equal(
+    evaluateAbandonEmptyGuard({
+      hasActivePlanningSession: false,
+      hasPendingPlan: true,
+      planningPhase: "proposal_ready",
+      riskAcknowledged: true,
+      isSubmitting: false,
+    }).canConfirm,
+    true,
+  );
+  assert.equal(
+    evaluateAbandonEmptyGuard({
+      hasActivePlanningSession: false,
+      hasPendingPlan: false,
+      planningPhase: "provisioning",
+      riskAcknowledged: true,
+      isSubmitting: false,
+    }).canConfirm,
+    false,
+  );
+  assert.equal(
+    evaluateAbandonEmptyGuard({
+      hasActivePlanningSession: false,
+      hasPendingPlan: false,
+      planningPhase: "planning",
+      riskAcknowledged: false,
+      isSubmitting: false,
+    }).canConfirm,
+    true,
+  );
+
+  // 4. derivePlanningPanelActions: canSkipProvisionAndUnlock & approveDisabledReason 优先级
+  const baseMeta = {
+    version: 1 as const,
+    kind: "multi-repo" as const,
+    slug: "demo",
+    rootDir: "/tmp/demo",
+    repos: [],
+    reviewedHashes: {},
+    serviceAuditLog: [],
+    planningOrigin: "ai-session" as const,
+  };
+  for (const phase of ["planning", "proposal_ready", "failed"] as const) {
+    const view = initPlanningViewState({
+      workspaceId: "ws-1",
+      planningPhase: phase,
+      meta: { ...baseMeta, planningPhase: phase },
+    });
+    assert.equal(derivePlanningPanelActions(view).canSkipProvisionAndUnlock, true);
+  }
+  assert.equal(
+    derivePlanningPanelActions(
+      initPlanningViewState({ workspaceId: "ws-1", planningPhase: "provisioning", meta: { ...baseMeta, planningPhase: "provisioning" } }),
+    ).canSkipProvisionAndUnlock,
+    false,
+  );
+  assert.equal(
+    derivePlanningPanelActions(
+      initPlanningViewState({ workspaceId: "ws-1", planningPhase: "ready", meta: { ...baseMeta, planningPhase: "ready" } }),
+    ).canSkipProvisionAndUnlock,
+    false,
+  );
+  const blockedView = initPlanningViewState({
+    workspaceId: "ws-1",
+    planningPhase: "proposal_ready",
+    meta: {
+      ...baseMeta,
+      planningPhase: "proposal_ready",
+      pendingPlan: {
+        planVersion: 1,
+        repos: [makeRepo({ key: "r1", alias: "bad alias!", selected: false })],
+        externalLinkBlocked: true,
+        updatedAt: "2026-12-21T00:00:00Z",
+      },
+    },
+  });
+  // 优先级 1：外链未解锁
+  assert.match(derivePlanningPanelActions(blockedView).approveDisabledReason ?? "", /外部链接/);
+  // 优先级 2：未勾选任何仓库
+  assert.match(derivePlanningPanelActions(blockedView, undefined, true).approveDisabledReason ?? "", /至少勾选 1 个仓库/);
+  // 优先级 3：校验失败具体报错
+  const invalidSelected = [makeRepo({ key: "r1", alias: "bad alias!", selected: true })];
+  const invalidActions = derivePlanningPanelActions(blockedView, invalidSelected, true);
+  assert.equal(invalidActions.canApprovePlan, false);
+  assert.match(invalidActions.approveDisabledReason ?? "", /别名不合法/);
+
+  // 5. updatePlanRepoField 角色切换
+  const refRepo = makeRepo({ key: "r-ref", alias: "uranus", role: "reference", baseBranch: "master", branch: "master" });
+  const toWrite = updatePlanRepoField([refRepo], "r-ref", { role: "write" })[0]!;
+  assert.equal(toWrite.role, "write");
+  assert.equal(toWrite.branch, "feat/uranus");
+  const toDownstream = updatePlanRepoField(
+    [makeRepo({ key: "r-d", alias: "crm", role: "reference", baseBranch: "main", branch: "" })],
+    "r-d",
+    { role: "downstream-verify" },
+  )[0]!;
+  assert.equal(toDownstream.branch, "feat/crm");
+  const keepCustom = updatePlanRepoField(
+    [makeRepo({ key: "r-c", alias: "crm", role: "reference", baseBranch: "main", branch: "feat/keep-me" })],
+    "r-c",
+    { role: "write" },
+  )[0]!;
+  assert.equal(keepCustom.branch, "feat/keep-me");
+  const toRef = updatePlanRepoField([toWrite], "r-ref", { role: "reference" })[0]!;
+  assert.equal(toRef.role, "reference");
+});
+
+test("AI UX Batch 2: 弹窗公开导入、防误删拦截与失效控件清理静态守卫", () => {
+  const abandonModalSrc = fs.readFileSync(
+    path.join(PLUGIN_ROOT, "client", "wizard", "AbandonEmptyWorkspaceModal.tsx"),
+    "utf8",
+  );
+  const unlockModalSrc = fs.readFileSync(
+    path.join(PLUGIN_ROOT, "client", "wizard", "SkipProvisionUnlockModal.tsx"),
+    "utf8",
+  );
+  const planningPanelSrc = fs.readFileSync(
+    path.join(PLUGIN_ROOT, "client", "wizard", "MultiRepoPlanningPanel.tsx"),
+    "utf8",
+  );
+  const sidebarSrc = fs.readFileSync(
+    path.join(PLUGIN_ROOT, "client", "sidebar", "MultiRepoSidebar.tsx"),
+    "utf8",
+  );
+  const aiPanelSrc = fs.readFileSync(
+    path.join(PLUGIN_ROOT, "client", "wizard", "AiWorkspacePanel.tsx"),
+    "utf8",
+  );
+  const createScreenSrc = fs.readFileSync(
+    path.join(PLUGIN_ROOT, "client", "wizard", "CreateWorkspaceScreen.tsx"),
+    "utf8",
+  );
+
+  // 1. 新增与修改组件严格走公开 @getpaseo/plugin/client 入口，零内部 rpc-context 引用
+  for (const [name, src] of [
+    ["AbandonEmptyWorkspaceModal.tsx", abandonModalSrc],
+    ["SkipProvisionUnlockModal.tsx", unlockModalSrc],
+    ["AiWorkspacePanel.tsx", aiPanelSrc],
+  ] as const) {
+    assert.equal(src.includes("rpc-context"), false, `${name} 严禁 deep import rpc-context`);
+    assert.equal(src.includes("usePluginRpcContextValue"), false, `${name} 严禁引用 usePluginRpcContextValue`);
+    assert.match(src, /from\s+["']@getpaseo\/plugin\/client["']/, `${name} 必须从公开客户端入口导入`);
+  }
+
+  // 2. MultiRepoPlanningPanel 与 MultiRepoSidebar 不再直调 abandonEmptyWorkspace，均改经二次确认弹窗
+  assert.equal(planningPanelSrc.includes("abandonEmptyWorkspaceRpc"), false, "MultiRepoPlanningPanel 不得直接导入 abandonEmptyWorkspaceRpc");
+  assert.equal(planningPanelSrc.includes("handleAbandonEmpty"), false, "MultiRepoPlanningPanel 不得保留直删 handler");
+  assert.match(planningPanelSrc, /<AbandonEmptyWorkspaceModal\b/, "MultiRepoPlanningPanel 必须挂载 AbandonEmptyWorkspaceModal");
+  assert.match(planningPanelSrc, /<SkipProvisionUnlockModal\b/, "MultiRepoPlanningPanel 必须挂载 SkipProvisionUnlockModal");
+  assert.match(planningPanelSrc, /extractRequirementPreview\(/, "MultiRepoPlanningPanel 必须默认折叠原始需求协议头");
+  assert.match(planningPanelSrc, /工作区已解锁为常规执行态（0 仓，可随时补挂仓库）/, "MultiRepoPlanningPanel 必须兼容 0 仓 unlocked ready 展示");
+  assert.match(planningPanelSrc, /打开已解锁对话/, "MultiRepoPlanningPanel 0 仓 ready 主按钮文案必须准确");
+
+  assert.equal(sidebarSrc.includes("abandonEmptyWorkspaceRpc"), false, "MultiRepoSidebar 不得直接导入 abandonEmptyWorkspaceRpc");
+  assert.equal(sidebarSrc.includes("abandonEmptyWorkspace("), false, "MultiRepoSidebar 不得直调 abandonEmptyWorkspace");
+  assert.match(sidebarSrc, /<AbandonEmptyWorkspaceModal\b/, "MultiRepoSidebar 必须挂载 AbandonEmptyWorkspaceModal");
+  assert.match(sidebarSrc, /<SkipProvisionUnlockModal\b/, "MultiRepoSidebar 必须挂载 SkipProvisionUnlockModal");
+
+  // 3. 弹窗防误触守卫（默认焦点取消 + 禁 Enter + 风险勾选 + 解锁 RPC）
+  assert.match(abandonModalSrc, /evaluateAbandonEmptyGuard\(/);
+  assert.match(abandonModalSrc, /hasActiveWorkspaceSession\(/);
+  assert.match(abandonModalSrc, /abandon-risk-ack-checkbox/);
+  assert.match(abandonModalSrc, /abandon-switch-to-unlock-btn/);
+  assert.match(abandonModalSrc, /event\.key === "Enter"/);
+  assert.match(abandonModalSrc, /inFlightRef\.current/);
+  assert.match(unlockModalSrc, /unlockPlanningSessionRpc/);
+  assert.match(unlockModalSrc, /inFlightRef\.current/);
+
+  // 4. AiWorkspacePanel InputReady 已清理失效假控件、保留 submit testID 并接入纯外链提示与提交锁
+  assert.equal(aiPanelSrc.includes("ai-auto-create-switch"), false, "AiWorkspacePanel 必须移除失效 ai-auto-create-switch");
+  assert.equal(aiPanelSrc.includes("ai-lead-profile"), false, "AiWorkspacePanel InputReady 必须移除未透传 Lead Profile 选择器");
+  assert.match(aiPanelSrc, /testID="ai-plan-submit-btn"/);
+  assert.match(aiPanelSrc, /testID="ai-pure-link-hint"/);
+  assert.match(aiPanelSrc, /testID="ai-flow-strip"/);
+  assert.match(aiPanelSrc, /isPureExternalLinkRequirement\(/);
+  assert.match(aiPanelSrc, /editable=\{!startingSessionPlan\}/);
+  assert.match(createScreenSrc, /onStartingSessionChange=\{setAiStartingSession\}/);
+  assert.match(createScreenSrc, /disabled=\{aiStartingSession\}/);
+});
+
+test("AI UX fix1: hasActiveWorkspaceSession 覆盖 unlocked/devLead 风险门控与面板跳转委托判定", () => {
+  const emptyReadyMeta = {
+    version: 1 as const,
+    kind: "multi-repo" as const,
+    slug: "empty-ready",
+    rootDir: "/tmp/empty-ready",
+    repos: [],
+    reviewedHashes: {},
+    serviceAuditLog: [],
+  };
+
+  // planningSession.status === "unlocked"（无 pendingPlan）必须强制风险确认
+  const unlockedMeta = {
+    ...emptyReadyMeta,
+    planningPhase: "ready" as const,
+    planningSession: { agentId: "ag-unlocked-1", status: "unlocked" as const },
+  };
+  assert.equal(hasActiveWorkspaceSession(unlockedMeta), true);
+  assert.deepEqual(
+    evaluateAbandonEmptyGuard({
+      hasActivePlanningSession: hasActiveWorkspaceSession(unlockedMeta),
+      hasPendingPlan: false,
+      planningPhase: "ready",
+      riskAcknowledged: false,
+      isSubmitting: false,
+    }),
+    { requiresRiskAck: true, canConfirm: false, preferCancelFocus: true, allowEnterConfirm: false },
+  );
+  assert.equal(
+    evaluateAbandonEmptyGuard({
+      hasActivePlanningSession: hasActiveWorkspaceSession(unlockedMeta),
+      hasPendingPlan: false,
+      planningPhase: "ready",
+      riskAcknowledged: true,
+      isSubmitting: false,
+    }).canConfirm,
+    true,
+  );
+
+  // 仅存在活跃 devLeadSession（无 planningSession、无 pendingPlan）同样强制风险确认
+  const devLeadMeta = {
+    ...emptyReadyMeta,
+    planningPhase: "ready" as const,
+    devLeadSession: { agentId: "ag-devlead-1", status: "active" as const, createdAt: "2026-12-21T10:00:00.000Z" },
+  };
+  assert.equal(hasActiveWorkspaceSession(devLeadMeta), true);
+  assert.equal(
+    evaluateAbandonEmptyGuard({
+      hasActivePlanningSession: hasActiveWorkspaceSession(devLeadMeta),
+      hasPendingPlan: false,
+      planningPhase: "ready",
+      riskAcknowledged: false,
+      isSubmitting: false,
+    }).canConfirm,
+    false,
+  );
+
+  // creating 态为 true；archived 与缺 agentId 的 unlocked（无 devLead）为 false
+  assert.equal(hasActiveWorkspaceSession({ ...emptyReadyMeta, planningSession: { status: "creating" } }), true);
+  assert.equal(
+    hasActiveWorkspaceSession({ ...emptyReadyMeta, planningSession: { agentId: "ag-arch", status: "archived" } }),
+    false,
+  );
+  assert.equal(
+    hasActiveWorkspaceSession({ ...emptyReadyMeta, planningSession: { status: "unlocked" } }),
+    false,
+  );
+
+  // QA D-01：hasWorkspaceLayoutApi=true（planningPanelNavigatesWorkspace=false）时必须主动调 openWorkspace 且 navigateViaPanel=false
+  assert.equal(
+    shouldDelegateWorkspaceNavigationToPlanningPanel({
+      useScreenMode: false,
+      hasOpenPlanningPanel: true,
+      planningPanelNavigatesWorkspace: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldDelegateWorkspaceNavigationToPlanningPanel({
+      useScreenMode: false,
+      hasOpenPlanningPanel: true,
+      planningPanelNavigatesWorkspace: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldDelegateWorkspaceNavigationToPlanningPanel({
+      useScreenMode: true,
+      hasOpenPlanningPanel: true,
+      planningPanelNavigatesWorkspace: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldDelegateWorkspaceNavigationToPlanningPanel({
+      useScreenMode: false,
+      hasOpenPlanningPanel: false,
+      planningPanelNavigatesWorkspace: true,
+    }),
+    false,
   );
 });

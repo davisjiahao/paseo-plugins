@@ -622,6 +622,14 @@ test("TC-MRA001-09: R-06 Profile 回退、只读模式回退、严拒 auto-revie
   assert.equal(classifyProviderMode("codex", { id: "strict-approval" }).verified, false); // CR-P0-01：未单独核验的 strict-approval 不得放行
   assert.equal(classifyProviderMode("antigravity", { id: "plan" }).verified, true); // 已知 antigravity(plan) 放行
   assert.equal(classifyProviderMode("antigravity", { id: "plan" }).enforcesPermissionGate, false); // CR-P0-01：默认不假定 plan 具备强制权限门控
+  assert.equal(classifyProviderMode("better-paseo-antigravity", { id: "plan" }).verified, true); // better-paseo-antigravity(plan) 复用 agy acp CLI 放行
+  assert.equal(classifyProviderMode("better-paseo-antigravity", { id: "plan" }).enforcesPermissionGate, false); // 默认不假定 plan 具备强制权限门控
+  assert.equal(classifyProviderMode("better-paseo-antigravity/gemini-4-neon", { id: "read-only" }).verified, true); // 带 /model 后缀的 read-only 放行
+  assert.equal(classifyProviderMode("better-paseo-antigravity", { id: "full-access" }).verified, false); // 危险模式 full-access 维持 Fail-Closed 拒绝
+  assert.equal(classifyProviderMode("better-paseo-antigravity", { id: "auto" }).verified, false); // 危险模式 auto 维持 Fail-Closed 拒绝
+  assert.equal(classifyProviderMode("better-paseo-antigravity", { id: "accept-edits" }).verified, false); // 可写模式 accept-edits 维持拒绝
+  assert.equal(classifyProviderMode("better-paseo-antigravity", { id: "default" }).verified, false); // default 模式维持拒绝
+  assert.equal(isVerifiedEnforcedPermissionGateMode("better-paseo-antigravity", "plan"), false); // 服务端强制门控助手默认返回 false
   assert.equal(classifyProviderMode("codex", { id: "read-only" }).verified, true); // 已知 codex(read-only) 放行
   assert.equal(classifyProviderMode("codex", { id: "read-only" }).enforcesPermissionGate, false); // CR-P0-01：默认不假定 read-only 具备强制权限门控
   assert.equal(isVerifiedEnforcedPermissionGateMode("antigravity", "plan"), false); // 服务端核验助手默认返回 false

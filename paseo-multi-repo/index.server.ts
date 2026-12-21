@@ -10,8 +10,10 @@ import {
   browseDirectoryRpc, // 引入目录浏览独立 RPC 契约，供前端 AddProjectModal 浏览主机目录
   createWorkspaceRpc,
   detachRepoRpc,
+  dropPendingMemberRpc,
   getFileDiffRpc,
   getRepoChangesRpc,
+  getRepoPrFeedbackRpc,
   getWorkspaceSummaryRpc,
   gitActionRpc, // 改动原因：引入 Phase 2 单仓 8 类 Git 写操作独立 RPC 契约；业务背景：注册 multi_repo.git_action；影响范围：index.server.ts
   inspectSingleWorkspaceArchiveRpc, // 改动原因：引入单仓 / linked worktree 归档只读预检独立 RPC 契约；业务背景：支撑单仓安全归档确认弹窗实时检查 Git 脏状态与会话数；影响范围：index.server.ts
@@ -23,6 +25,7 @@ import {
   probeGitRepoRpc, // 引入 Git 探测独立 RPC 契约，供前端防抖实时校验路径
   registerProjectRpc, // 引入本地 Git 项目注册独立 RPC 契约，供三处入口现场注册项目
   resolveGitProjectsRpc, // 注册服务端 git 归属项目批量解析只读 RPC
+  retryPendingMemberRpc,
   retryUpgradeHandoffRpc, // 改动原因：引入 MRS-001 升级 Handoff 幂等重试独立 RPC（CONTRACT-MRS001-05）；业务背景：T4-A 注册 multi_repo.retry_upgrade_handoff；影响范围：index.server.ts
   setBaseBranchRpc, // 改动原因：引入 Phase 2 切换对比基准独立 RPC 契约；业务背景：注册 multi_repo.set_base_branch；影响范围：index.server.ts
   setFileReviewedRpc, // 改动原因：引入 Phase 2 文件已阅标记独立 RPC 契约；业务背景：注册 multi_repo.set_file_reviewed；影响范围：index.server.ts
@@ -35,6 +38,7 @@ import {
   approveAndCommitPlanRpc, // MRA-002：确认提案并立即返回后台建仓 RPC
   cancelBatchAttachRpc, // MRA-002：取消进行中后台建仓 RPC
   abandonEmptyWorkspaceRpc, // MRA-002：放弃未建仓空多仓工作区 RPC
+  unlockPlanningSessionRpc, // 跳过拉仓并原子解锁当前规划会话 RPC
   retryPlanningSessionRpc, // MRA-002：重试失败的规划或开发 Lead 会话 RPC
   watchPlanningProgressSubscription, // MRA-002：规划态与建仓进度实时订阅
 } from "./shared/rpc";
@@ -43,6 +47,7 @@ import {
   MultiRepoMetaSchema,
   type MultiRepoSettings,
   MultiRepoSettingsSchema,
+  type StartAiSessionPlanningInput,
   pluginSettings,
 } from "./shared/schema";
 import { createCachedMcpReadonlyVerifier, registerAgentBridge } from "./server/agent-bridge"; // 改动原因：引入服务端实例级 MCP 只读核验器工厂（CR-P1-07）；业务背景：为生产 plan 模式提供受服务端控制、绑定实际 MCP 实例配置的只读能力核验正向来源；影响范围：index.server.ts
@@ -62,14 +67,18 @@ import {
   retryPlanningSession,
   startAiSessionPlanning,
   supplementPlanningRequirement,
+  unlockPlanningSession,
   watchPlanningProgress,
 } from "./server/ai-session-planning";
+import { ClaimBridgeError, startClaimBridge } from "./server/claim-bridge";
 import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 改动原因：引入 Phase 2 单仓写操作与跨仓批量提交处理器；业务背景：接入服务端 RPC 路由；影响范围：index.server.ts
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
 import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
 import { MultiRepoWatcherRegistry } from "./server/git-watcher";
 import { redactSecrets } from "./server/handoff-bridge"; // 改动原因：引入统一凭据脱敏纯函数供升级/重试 RPC 边界异常兜底清洗（P1-05 F3）；业务背景：确保任意异常越过 RPC 出口绝不泄露 Bearer/token/api_key/cookie/password 原值；影响范围：index.server.ts
 import { MultiRepoIndex, defaultMultiRepoIndex, subscribeWorkspaceTopologyEvents } from "./server/multi-repo-index"; // 改动原因：引入内存拓扑事件订阅入口供 watchTopologySubscription 消费；业务背景：CONTRACT-MRS001-06 零额外 FS Watcher；影响范围：index.server.ts
+import { dropPendingMember, retryPendingMember } from "./server/pending-members";
+import { getRepoPrFeedback } from "./server/pr-feedback";
 import { hydrateWorkspacePlan } from "./server/plan-hydrator"; // 改动原因：移除未使用的 PlanHydratorPaseoApi 强转导入（QA-P0-01）；业务背景：直接透传真实 paseo 由编译器校验契约；影响范围：index.server.ts
 import { // 引入 MRW-001 服务端项目浏览/探测/注册处理器及 Paseo API 类型
   browseDirectory, // 目录浏览处理函数
@@ -119,10 +128,41 @@ export default function contribute(server: PluginServerContext) {
   let cachedSettings: MultiRepoSettings = DEFAULT_MULTI_REPO_SETTINGS;
 
   // 若宿主上下文携带 paseo 引用，启动时非阻塞预热内存索引
-  const maybeStartupPaseo = (server as unknown as { paseo?: ProvisionerPaseoApi }).paseo;
-  if (maybeStartupPaseo) {
-    void multiRepoIndex.warmupInBackground(maybeStartupPaseo);
+  let latestPaseo: AiSessionPlanningPaseoApi | undefined = (
+    server as unknown as { paseo?: AiSessionPlanningPaseoApi }
+  ).paseo;
+  let hasWarmedUp = false;
+  const warmupOnce = (paseo: AiSessionPlanningPaseoApi) => {
+    if (hasWarmedUp) return;
+    if (typeof (paseo as { workspaces?: { list?: unknown } }).workspaces?.list !== "function") {
+      return;
+    }
+    hasWarmedUp = true;
+    void multiRepoIndex.warmupInBackground(paseo as unknown as ProvisionerPaseoApi);
+  };
+  const capturePaseo = (paseo: unknown) => {
+    if (!paseo) return;
+    latestPaseo = paseo as AiSessionPlanningPaseoApi;
+    warmupOnce(latestPaseo);
+  };
+  if (latestPaseo) {
+    warmupOnce(latestPaseo);
   }
+  // Paseo 0.22 contribute(server) 不注入 server.paseo（且无 server.subscribe，全部订阅复用 server.handle 重载）；统一包装捕获回调 context.paseo
+  const handleRpc = ((
+    contract: Parameters<PluginServerContext["handle"]>[0],
+    handler: (input: unknown, context: { paseo?: unknown }) => unknown,
+  ) => {
+    (
+      server.handle as unknown as (
+        c: unknown,
+        h: (i: unknown, ctx: { paseo?: unknown }) => unknown,
+      ) => void
+    )(contract, (input, context) => {
+      capturePaseo(context?.paseo);
+      return handler(input, context);
+    });
+  }) as PluginServerContext["handle"];
 
   void settingsHandle
     .read()
@@ -147,11 +187,27 @@ export default function contribute(server: PluginServerContext) {
     return cachedSettings;
   }
 
-  server.handle(listBranchesRpc, async (input) => {
+  handleRpc(listBranchesRpc, async (input) => {
     return listBranches(input.repoRoot);
   });
 
-  server.handle(listMultiRepoWorkspacesRpc, async (input, { paseo }) => {
+  async function executeStartAiSessionPlanning(
+    paseo: AiSessionPlanningPaseoApi,
+    input: StartAiSessionPlanningInput,
+  ) {
+    try {
+      const settings = await readLatestSettings();
+      return await startAiSessionPlanning(paseo, settings, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "启动空多仓规划失败");
+      throw new Error(redactSecrets(msg));
+    }
+  }
+
+  handleRpc(listMultiRepoWorkspacesRpc, async (input, { paseo }) => {
     return listMultiRepoWorkspaces(
       paseo as unknown as ProvisionerPaseoApi,
       input,
@@ -159,7 +215,7 @@ export default function contribute(server: PluginServerContext) {
     );
   });
 
-  server.handle(createWorkspaceRpc, async (input, { paseo }) => {
+  handleRpc(createWorkspaceRpc, async (input, { paseo }) => {
     const settings = await readLatestSettings();
     return createMultiRepoWorkspace(
       paseo as unknown as ProvisionerPaseoApi,
@@ -169,7 +225,7 @@ export default function contribute(server: PluginServerContext) {
     );
   });
 
-  server.handle(attachRepoRpc, async (input, { paseo }) => { // 改动原因：接线支持同源去重与审计日志的 attachRepoRpc；业务背景：CONTRACT-MRS001-02；影响范围：index.server.ts
+  handleRpc(attachRepoRpc, async (input, { paseo }) => { // 改动原因：接线支持同源去重与审计日志的 attachRepoRpc；业务背景：CONTRACT-MRS001-02；影响范围：index.server.ts
     const settings = await readLatestSettings();
     return attachRepo(paseo as unknown as ProvisionerPaseoApi, input, {
       baseDir: settings.workspaceBaseDir,
@@ -178,11 +234,11 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(preDetachCheckRpc, async (input, { paseo }) => { // 改动原因：注册 MRS-001 移除成员前安全预检 RPC（CONTRACT-MRS001-03）；业务背景：供 UI 预检双维度 Git 安全与活跃会话/终端；影响范围：index.server.ts
+  handleRpc(preDetachCheckRpc, async (input, { paseo }) => { // 改动原因：注册 MRS-001 移除成员前安全预检 RPC（CONTRACT-MRS001-03）；业务背景：供 UI 预检双维度 Git 安全与活跃会话/终端；影响范围：index.server.ts
     return preDetachCheck(paseo as unknown as ProvisionerPaseoApi, input); // 执行只读安全预检
   }); // 结束 preDetachCheckRpc 接线
 
-  server.handle(detachRepoRpc, async (input, { paseo }) => { // 改动原因：接线支持锁内复验/强删别名/终端告警确认与冻结提交序的 detachRepoRpc；业务背景：CONTRACT-MRS001-04；影响范围：index.server.ts
+  handleRpc(detachRepoRpc, async (input, { paseo }) => { // 改动原因：接线支持锁内复验/强删别名/终端告警确认与冻结提交序的 detachRepoRpc；业务背景：CONTRACT-MRS001-04；影响范围：index.server.ts
     const settings = await readLatestSettings();
     return detachRepo(paseo as unknown as ProvisionerPaseoApi, input, {
       baseDir: settings.workspaceBaseDir,
@@ -191,7 +247,7 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(preArchiveCheckRpc, async (input, { paseo }) => {
+  handleRpc(preArchiveCheckRpc, async (input, { paseo }) => {
     const settings = await readLatestSettings();
     return preArchiveCheck(paseo as unknown as ProvisionerPaseoApi, input.workspaceId, {
       baseDir: settings.workspaceBaseDir,
@@ -199,17 +255,17 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // 改动原因：注册单仓 / linked worktree 归档只读预检 RPC；业务背景：直接透传真实宿主 paseo 由编译器校验契约，无双重类型断言；影响范围：index.server.ts
-  server.handle(inspectSingleWorkspaceArchiveRpc, async (input, { paseo }) => { // 处理 multi_repo.inspect_single_workspace_archive 请求
+  handleRpc(inspectSingleWorkspaceArchiveRpc, async (input, { paseo }) => { // 处理 multi_repo.inspect_single_workspace_archive 请求
     return inspectSingleWorkspaceArchive(paseo, input.workspaceId); // 执行只读 Git 脏状态与活跃会话检查
   }); // 结束 inspectSingleWorkspaceArchiveRpc 接线
 
   // 改动原因：注册 MRS-001 存量原生单仓升级前只读权威预检 RPC（CONTRACT-MRS001-07）；业务背景：供 T4 升级向导实时读取脏状态/HEAD/建议分支/候选会话；影响范围：index.server.ts
-  server.handle(preUpgradeCheckRpc, async (input, { paseo }) => { // 处理 multi_repo.pre_upgrade_check 请求
+  handleRpc(preUpgradeCheckRpc, async (input, { paseo }) => { // 处理 multi_repo.pre_upgrade_check 请求
     return preUpgradeCheck(paseo as unknown as ProvisionerPaseoApi, input); // 执行只读权威预检
   }); // 结束 preUpgradeCheckRpc 接线
 
   // 改动原因：注册 MRS-001 存量原生单仓升级多仓 RPC 并在 RPC 边界统一脱敏未捕获异常（CONTRACT-MRS001-05 / P1-05 F3）；业务背景：锁内复验并原子新建多仓后在独立容错边界执行 Handoff，且防止任意异常泄露凭据；影响范围：index.server.ts
-  server.handle(upgradeToMultiRepoRpc, async (input, { paseo }) => { // 处理 multi_repo.upgrade_to_multi_repo 请求
+  handleRpc(upgradeToMultiRepoRpc, async (input, { paseo }) => { // 处理 multi_repo.upgrade_to_multi_repo 请求
     try { // 在 RPC 边界统一捕获并脱敏异常
       const settings = await readLatestSettings(); // 读取最新工作区根目录配置
       return await upgradeSingleWorkspaceToMultiRepo( // 执行原生单仓升级多仓并显式 await 以便 catch 拦截异步拒绝
@@ -228,7 +284,7 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 upgradeToMultiRepoRpc 接线
 
   // 改动原因：注册 MRS-001 升级 Handoff 幂等重试 RPC 并在 RPC 边界统一脱敏未捕获异常（CONTRACT-MRS001-05 / P1-05 F3）；业务背景：锁内严格核验持久化源绑定并断点续传，同时封堵任意异常凭据泄露；影响范围：index.server.ts
-  server.handle(retryUpgradeHandoffRpc, async (input, { paseo }) => { // 处理 multi_repo.retry_upgrade_handoff 请求
+  handleRpc(retryUpgradeHandoffRpc, async (input, { paseo }) => { // 处理 multi_repo.retry_upgrade_handoff 请求
     try { // 在 RPC 边界统一捕获并脱敏异常
       const settings = await readLatestSettings(); // 读取最新工作区根目录配置
       return await retryUpgradeHandoff(paseo as unknown as ProvisionerPaseoApi, input, { // 执行幂等重试并显式 await 以便 catch 拦截异步拒绝
@@ -241,40 +297,40 @@ export default function contribute(server: PluginServerContext) {
     } // 结束 RPC 异常脱敏
   }); // 结束 retryUpgradeHandoffRpc 接线
 
-  server.handle(getWorkspaceSummaryRpc, async (input, { paseo }) => {
+  handleRpc(getWorkspaceSummaryRpc, async (input, { paseo }) => {
     return getWorkspaceSummary(paseo as unknown as ProvisionerPaseoApi, input.workspaceId);
   });
 
-  server.handle(getRepoChangesRpc, async (input, { paseo }) => {
+  handleRpc(getRepoChangesRpc, async (input, { paseo }) => {
     return getRepoChanges(paseo as unknown as ProvisionerPaseoApi, input.workspaceId, input.repoId);
   });
 
-  server.handle(getFileDiffRpc, async (input, { paseo }) => {
+  handleRpc(getFileDiffRpc, async (input, { paseo }) => {
     return getFileDiff(paseo as unknown as ProvisionerPaseoApi, input);
   });
 
   // 批量解析单仓工作区目录的真实 Git 仓库归属（带 30s TTL 缓存，非 git 返回 null）
-  server.handle(resolveGitProjectsRpc, async (input) => {
+  handleRpc(resolveGitProjectsRpc, async (input) => {
     return resolveGitProjects(input.dirs);
   });
 
   // MRW-001：注册本地目录浏览 RPC，透传目标 daemon 的 paseo 引用以动态计算高频项目快捷根
-  server.handle(browseDirectoryRpc, async (input, { paseo }) => { // 处理 multi_repo.browse_directory 请求
+  handleRpc(browseDirectoryRpc, async (input, { paseo }) => { // 处理 multi_repo.browse_directory 请求
     return browseDirectory(input, { paseo: paseo as unknown as ProjectBrowserPaseoApi }); // 透传宿主 paseo 上下文
   }); // 结束 browseDirectoryRpc 接线
 
   // MRW-001：注册 Git 仓库探测 RPC，透传 paseo 引用比对已注册项目清单
-  server.handle(probeGitRepoRpc, async (input, { paseo }) => { // 处理 multi_repo.probe_git_repo 请求
+  handleRpc(probeGitRepoRpc, async (input, { paseo }) => { // 处理 multi_repo.probe_git_repo 请求
     return probeGitRepo(input, { paseo: paseo as unknown as ProjectBrowserPaseoApi }); // 透传宿主 paseo 上下文
   }); // 结束 probeGitRepoRpc 接线
 
   // MRW-001：注册本地 Git 项目注册 RPC，执行前置探测、幂等查重与显式 --home 注册
-  server.handle(registerProjectRpc, async (input, { paseo }) => { // 处理 multi_repo.register_project 请求
+  handleRpc(registerProjectRpc, async (input, { paseo }) => { // 处理 multi_repo.register_project 请求
     return registerProject(input, { paseo: paseo as unknown as ProjectBrowserPaseoApi }); // 透传宿主 paseo 上下文
   }); // 结束 registerProjectRpc 接线
 
   // MRP2-001：注册单仓 8 类 Git 写操作 RPC，透传 baseDir 供归属校验，成功或 Commit&Push 本地提交落盘后立即加急通知 Watcher
-  server.handle(gitActionRpc, async (input, { paseo }) => { // 处理 multi_repo.git_action 请求
+  handleRpc(gitActionRpc, async (input, { paseo }) => { // 处理 multi_repo.git_action 请求
     const settings = await readLatestSettings(); // 改动原因：读取最新工作区根目录配置；业务背景：P1-01 供 executeGitAction 写前执行完整 verifyWorkspaceOwnership；影响范围：gitActionRpc
     const result = await executeGitAction(paseo as unknown as ProvisionerPaseoApi, input, { // 执行仓锁保护的单仓写操作
       baseDir: settings.workspaceBaseDir, // 透传受管工作区根目录用于归属边界校验
@@ -286,7 +342,7 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 gitActionRpc 接线
 
   // MRP2-001：注册跨仓批量提交 RPC，透传 baseDir 供写前归属校验，至少有 1 仓提交成功时触发工作区加急通知
-  server.handle(batchCommitRpc, async (input, { paseo }) => { // 处理 multi_repo.batch_commit 请求
+  handleRpc(batchCommitRpc, async (input, { paseo }) => { // 处理 multi_repo.batch_commit 请求
     const settings = await readLatestSettings(); // 改动原因：读取最新工作区根目录配置；业务背景：P1-01 供 executeBatchCommit 首仓写入前校验全部子仓归属；影响范围：batchCommitRpc
     const result = await executeBatchCommit(paseo as unknown as ProvisionerPaseoApi, input, { // 执行逐仓独立批量提交
       baseDir: settings.workspaceBaseDir, // 透传受管工作区根目录用于归属边界校验
@@ -298,7 +354,7 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 batchCommitRpc 接线
 
   // MRP2-001：注册切换对比基准分支 RPC，透传 baseDir 校验归属，仅实际变更时加急广播新 metaFingerprint
-  server.handle(setBaseBranchRpc, async (input, { paseo }) => { // 处理 multi_repo.set_base_branch 请求
+  handleRpc(setBaseBranchRpc, async (input, { paseo }) => { // 处理 multi_repo.set_base_branch 请求
     const settings = await readLatestSettings(); // 改动原因：读取最新工作区根目录配置；业务背景：P1-01 供 setBaseBranch 写前校验宿主目录与根目录边界；影响范围：setBaseBranchRpc
     const result = await setBaseBranch(paseo as unknown as ProvisionerPaseoApi, input, { // 执行严格分支校验与双写
       baseDir: settings.workspaceBaseDir, // 透传受管工作区根目录
@@ -311,7 +367,7 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 setBaseBranchRpc 接线
 
   // MRP2-001：注册文件已阅标记 RPC，透传 baseDir 校验归属，写后加急广播新 metaFingerprint 实现跨客户端同步
-  server.handle(setFileReviewedRpc, async (input, { paseo }) => { // 处理 multi_repo.set_file_reviewed 请求
+  handleRpc(setFileReviewedRpc, async (input, { paseo }) => { // 处理 multi_repo.set_file_reviewed 请求
     const settings = await readLatestSettings(); // 改动原因：读取最新工作区根目录配置；业务背景：P1-01 供 setFileReviewed 写前校验工作区归属；影响范围：setFileReviewedRpc
     const result = await setFileReviewed(paseo as unknown as ProvisionerPaseoApi, input, { // 执行已阅哈希计算与双写
       baseDir: settings.workspaceBaseDir, // 透传受管工作区根目录
@@ -321,7 +377,7 @@ export default function contribute(server: PluginServerContext) {
     return result; // 返回已阅状态与最新映射
   }); // 结束 setFileReviewedRpc 接线
 
-  server.handle(watchSummarySubscription, (input, context) => {
+  handleRpc(watchSummarySubscription, (input, context) => {
     watcherRegistry.watchWorkspace(
       context.paseo as unknown as ProvisionerPaseoApi,
       input.workspaceId,
@@ -330,7 +386,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // 改动原因：注册 MRA-001 T2 AI 规划与水合实时流订阅（CONTRACT-MRA001-01 / QA-P0-01）；业务背景：消除 as unknown as 双重类型断言，直接透传真实 context.paseo 由 TypeScript 守护 SDK 契约；影响范围：index.server.ts
-  server.handle(aiPlanWatchSubscription, async (input, context) => { // 处理 multi_repo.ai_plan_watch 订阅
+  handleRpc(aiPlanWatchSubscription, async (input, context) => { // 处理 multi_repo.ai_plan_watch 订阅
     const settings = await readLatestSettings(); // 读取最新插件设置（含 ai 配置与 repoSets）
     await runAiPlanJob(input, context, { // 启动受控只读 PlannerJob 并在推完终态后自然关流
       paseo: context.paseo, // 直接透传真实宿主 PaseoApi，杜绝绕开 SDK 字段类型检查
@@ -340,7 +396,7 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 aiPlanWatchSubscription 接线
 
   // 改动原因：注册 MRA-001 T2 确定性方案水合与门控重算只读 RPC（CONTRACT-MRA001-02）；业务背景：支撑预览页编辑后 250ms 防抖重新核验本地与远端分支冲突；影响范围：index.server.ts
-  server.handle(aiPlanHydrateRpc, async (input, { paseo }) => { // 处理 multi_repo.ai_plan_hydrate 请求
+  handleRpc(aiPlanHydrateRpc, async (input, { paseo }) => { // 处理 multi_repo.ai_plan_hydrate 请求
     const settings = await readLatestSettings(); // 读取最新插件设置（含 cloneBaseDir / localScanDirs / serviceCatalog）
     return hydrateWorkspacePlan(input.plan, input.autoCreate, { // 执行确定性水合预检并返回最新方案与门控
       paseo, // 改动原因：消除双重断言直接透传真实宿主 PaseoApi（QA-P0-01）；业务背景：确保 projects.list 字段受编译期校验；影响范围：index.server.ts
@@ -349,12 +405,12 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 aiPlanHydrateRpc 接线
 
   // 改动原因：注册 MRA-001 T2 幂等取消活跃 AI 任务独立 RPC（CONTRACT-MRA001-04）；业务背景：允许客户端在规划或落盘分界点前/后按 jobId 安全取消并接收精确状态反馈；影响范围：index.server.ts
-  server.handle(aiCancelJobRpc, async (input) => { // 处理 multi_repo.ai_cancel_job 请求
+  handleRpc(aiCancelJobRpc, async (input) => { // 处理 multi_repo.ai_cancel_job 请求
     return aiJobRegistry.cancel(input.jobId); // 按 jobId 幂等触发取消并返回 cancelling / post_commit_lead_only / not_found_or_finished
   }); // 结束 aiCancelJobRpc 接线
 
   // 改动原因：注册 MRA-001 T3 落盘编排与 Lead 联动实时流订阅（CONTRACT-MRA001-03 / QA-P1-02）；业务背景：消除 as unknown as 双重断言直接透传真实 context.paseo 校验 SDK 契约；影响范围：index.server.ts
-  server.handle(aiProvisionWatchSubscription, async (input, context) => { // 处理 multi_repo.ai_provision_watch 订阅
+  handleRpc(aiProvisionWatchSubscription, async (input, context) => { // 处理 multi_repo.ai_provision_watch 订阅
     const settings = await readLatestSettings(); // 读取最新插件设置（含 workspaceBaseDir 与 ai 配置）
     await runAiProvisionJob(input, context, { // 启动 ProvisionJob 并在推完唯一终态后自然关流
       paseo: context.paseo, // 直接透传真实宿主 PaseoApi，杜绝 provider/snapshot 字段错配
@@ -366,7 +422,7 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 aiProvisionWatchSubscription 接线
 
   // 改动原因：注册 MRA-001 T3 分界点后单点幂等重发 Lead 首条消息 RPC（CONTRACT-MRA001-05 / QA-P1-02）；业务背景：直接透传真实 paseo 消除双重断言；影响范围：index.server.ts
-  server.handle(aiResendLeadRpc, async (input, { paseo }) => { // 处理 multi_repo.ai_resend_lead 请求
+  handleRpc(aiResendLeadRpc, async (input, { paseo }) => { // 处理 multi_repo.ai_resend_lead 请求
     return resendLeadInitialPrompt(input, { // 执行三元组校验与并发去重幂等重发
       paseo, // 直接透传真实宿主 PaseoApi（仅使用 agents.ref）
       resendCache: leadResendCache, // 传入重发缓存实例
@@ -374,7 +430,7 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 aiResendLeadRpc 接线
 
   // 改动原因：注册 MRS-001 零 FS Watcher 全局拓扑变更订阅（CONTRACT-MRS001-06 / DEC-MRS001-03）；业务背景：供侧栏顶层单一订阅实时失效多仓查询缓存并在退订时即时释放 listener；影响范围：index.server.ts
-  server.handle(watchTopologySubscription, (_input, context) => { // 同步返回 void 保持订阅长连接直至 signal.abort
+  handleRpc(watchTopologySubscription, (_input, context) => { // 同步返回 void 保持订阅长连接直至 signal.abort
     const unsubscribe = subscribeWorkspaceTopologyEvents((event) => { // 仅订阅进程内 MultiRepoIndex 内存事件，零额外 FS Watcher
       if (context.signal.aborted) { // 订阅已取消时直接忽略残留事件
         return; // 终止推送
@@ -389,20 +445,11 @@ export default function contribute(server: PluginServerContext) {
   }); // 结束 watchTopologySubscription 接线
 
   // MRA-002：注册 7 个空多仓会话规划与后台建仓 RPC + 1 个实时进度 Subscription
-  server.handle(startAiSessionPlanningRpc, async (input, { paseo }) => {
-    try {
-      const settings = await readLatestSettings();
-      return await startAiSessionPlanning(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
-        registry: planningRegistry,
-        index: multiRepoIndex,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? "启动空多仓规划失败");
-      throw new Error(redactSecrets(msg));
-    }
+  handleRpc(startAiSessionPlanningRpc, async (input, { paseo }) => {
+    return await executeStartAiSessionPlanning(paseo as unknown as AiSessionPlanningPaseoApi, input);
   });
 
-  server.handle(getPlanningStateRpc, async (input, { paseo }) => {
+  handleRpc(getPlanningStateRpc, async (input, { paseo }) => {
     try {
       return await getPlanningState(paseo as unknown as AiSessionPlanningPaseoApi, input, {
         registry: planningRegistry,
@@ -414,7 +461,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(supplementPlanningRequirementRpc, async (input, { paseo }) => {
+  handleRpc(supplementPlanningRequirementRpc, async (input, { paseo }) => {
     try {
       return await supplementPlanningRequirement(paseo as unknown as AiSessionPlanningPaseoApi, input, {
         registry: planningRegistry,
@@ -426,7 +473,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(approveAndCommitPlanRpc, async (input, { paseo }) => {
+  handleRpc(approveAndCommitPlanRpc, async (input, { paseo }) => {
     try {
       const settings = await readLatestSettings();
       return await approveAndCommitPlan(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
@@ -439,7 +486,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(cancelBatchAttachRpc, async (input, { paseo }) => {
+  handleRpc(cancelBatchAttachRpc, async (input, { paseo }) => {
     try {
       return await cancelBatchAttach(paseo as unknown as AiSessionPlanningPaseoApi, input, {
         registry: planningRegistry,
@@ -451,7 +498,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(abandonEmptyWorkspaceRpc, async (input, { paseo }) => {
+  handleRpc(abandonEmptyWorkspaceRpc, async (input, { paseo }) => {
     try {
       const settings = await readLatestSettings();
       return await abandonEmptyWorkspace(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
@@ -464,7 +511,20 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(retryPlanningSessionRpc, async (input, { paseo }) => {
+  handleRpc(unlockPlanningSessionRpc, async (input, { paseo }) => {
+    try {
+      const settings = await readLatestSettings();
+      return await unlockPlanningSession(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
+        registry: planningRegistry,
+        index: multiRepoIndex,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "解锁规划会话失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  handleRpc(retryPlanningSessionRpc, async (input, { paseo }) => {
     try {
       const settings = await readLatestSettings();
       return await retryPlanningSession(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
@@ -477,11 +537,52 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(watchPlanningProgressSubscription, (input, context) => {
+  handleRpc(watchPlanningProgressSubscription, (input, context) => {
     void watchPlanningProgress(context.paseo as unknown as AiSessionPlanningPaseoApi, input, context, {
       registry: planningRegistry,
       index: multiRepoIndex,
     }).catch(() => {});
+  });
+
+  // Phase 2：注册单仓局部重试与占位移除 RPC
+  handleRpc(retryPendingMemberRpc, async (input, { paseo }) => {
+    try {
+      const settings = await readLatestSettings();
+      const result = await retryPendingMember(paseo as unknown as ProvisionerPaseoApi, input, {
+        baseDir: settings.workspaceBaseDir,
+        index: multiRepoIndex,
+        actor: { type: "human" },
+      });
+      watcherRegistry.notifyWorkspace(input.workspaceId);
+      return result;
+    } catch (err) {
+      if (input?.workspaceId) {
+        watcherRegistry.notifyWorkspace(input.workspaceId);
+      }
+      const msg = err instanceof Error ? err.message : String(err ?? "重试成员挂回失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  handleRpc(dropPendingMemberRpc, async (input, { paseo }) => {
+    try {
+      const settings = await readLatestSettings();
+      const result = await dropPendingMember(paseo as unknown as ProvisionerPaseoApi, input, {
+        baseDir: settings.workspaceBaseDir,
+        index: multiRepoIndex,
+        actor: { type: "human" },
+      });
+      watcherRegistry.notifyWorkspace(input.workspaceId);
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "移除占位成员失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  // Phase 3：注册按需拉取单仓 PR Checks & Review 评论反馈 RPC（无后台定时轮询）
+  handleRpc(getRepoPrFeedbackRpc, async (input, { paseo }) => {
+    return getRepoPrFeedback(paseo as unknown as ProvisionerPaseoApi, input);
   });
 
   const mcpReadonlyVerifier = createCachedMcpReadonlyVerifier(); // 改动原因：创建进程级带实例配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：生产 plan 模式按实际 MCP Server 配置实时核验工具只读注解，无法证明者默认剥离；影响范围：index.server.ts
@@ -494,7 +595,16 @@ export default function contribute(server: PluginServerContext) {
     planningRegistry, // 注入 MRA-002 会话规划注册表供 multi_repo_submit_plan 推送实时更新
   }); // 结束 agent-bridge 注册
 
+  const removeCaptureOpenHook = server.addHook("agent.open.before", async (_payload, { paseo }) => {
+    capturePaseo(paseo);
+  });
+
+  const removeCaptureTurnHook = server.addHook("agent.turn.before", async (_payload, { paseo }) => {
+    capturePaseo(paseo);
+  });
+
   const removeCreateHook = server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
+    capturePaseo(paseo);
     const parsed = MultiRepoMetaSchema.safeParse(workspace.metadata?.multiRepo);
     if (parsed.success) {
       multiRepoIndex.set(workspace.id, parsed.data);
@@ -503,6 +613,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const removeArchiveHook = server.addHook("workspace.archive.after", async (payload, { paseo }) => {
+    capturePaseo(paseo);
     try {
       const settings = await readLatestSettings();
       await cleanupArchivedMultiRepo(payload.workspace, {
@@ -515,7 +626,23 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  // 挂载跨插件免宿主升级原子文件信箱桥接消费端（复用与 RPC 完全一致的执行函数；路径异常自动降级不阻断插件启动）
+  const claimBridge = startClaimBridge({
+    execute: async (input) => {
+      if (!latestPaseo) {
+        throw new ClaimBridgeError(
+          "PASEO_NOT_READY",
+          "多仓插件尚未获取宿主 Paseo 上下文，请先打开多仓面板或任意会话后重试",
+        );
+      }
+      return await executeStartAiSessionPlanning(latestPaseo, input);
+    },
+  });
+
   return () => {
+    claimBridge.stop();
+    removeCaptureTurnHook();
+    removeCaptureOpenHook();
     planningRegistry.disposeAll(); // 插件卸载时中止 MRA-002 活跃后台建仓任务并释放订阅监听器
     aiJobRegistry.disposeAll(); // 改动原因：插件卸载时中止所有活跃 AI 规划与落盘任务并触发回收；业务背景：MRA-001 T2/T3 资源防泄漏；影响范围：index.server.ts
     leadResendCache.clear(); // 改动原因：插件卸载时清空分界点后 Lead 重发内存缓存；业务背景：MRA-001 T3 避免跨生命周期残留提示词缓存；影响范围：index.server.ts

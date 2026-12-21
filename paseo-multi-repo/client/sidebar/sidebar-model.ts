@@ -1,5 +1,6 @@
 import {
   resolveWorkspacePlanningPhase,
+  type ExternalWorkspaceBadge,
   type MultiRepoMeta,
   type RepoBinding,
   type WorkspacePlanningPhase,
@@ -23,9 +24,9 @@ export type SidebarSortMode = "status" | "default" | "recent_activity" | "newest
 export interface WorkspaceLike {
   readonly id: string;
   readonly hostId: string;
-  readonly projectId: string;
-  readonly projectDisplayName: string;
-  readonly projectRootPath: string;
+  readonly projectId?: string | null;
+  readonly projectDisplayName?: string | null;
+  readonly projectRootPath?: string | null;
   readonly directory: string;
   /** 沿用 Paseo 工作区快照自带的项目类型字段，用于区分 git 项目与无 git 目录（不新造 git 探测）。 */
   readonly projectKind?: "git" | "non_git" | "directory";
@@ -39,9 +40,11 @@ export interface WorkspaceLike {
   readonly lastPromptAt?: string | null;
   readonly background?: boolean;
   readonly archivingAt?: string | null;
-  readonly project?: { readonly key: string };
+  readonly project?: { readonly key: string } | null;
   /** MRH-001：同 Host 父工作区引用（来自 `PluginWorkspaceSnapshot.parentWorkspace`）；严禁声明或读取 `parentAgent`。 */
   readonly parentWorkspace?: { readonly id: string; readonly key?: string } | null;
+  /** 通用外部插件工作区徽标（由侧栏投影层从 `workspace.metadata["paseo.externalBadges"]` 归一化提取）。 */
+  readonly externalBadges?: readonly ExternalWorkspaceBadge[];
 }
 
 /**
@@ -317,20 +320,23 @@ export function splitMultiAndSingleWorkspaces<W extends WorkspaceLike>(
 
     singleWorkspaces.push(workspace);
     const soleRepo = meta && meta.repos.length === 1 ? meta.repos[0]! : null; // 改动原因：提取 1-repo 容器唯一子仓元数据；业务背景：让 1-repo 容器按原仓库 projectId 归入对应单仓项目组（TC-MRS001-15）；影响范围：splitMultiAndSingleWorkspaces
-    const effectiveProjectId = soleRepo?.projectId?.trim() || workspace.projectId; // 1-repo 优先使用 repos[0].projectId
+    const effectiveProjectId = soleRepo?.projectId?.trim() || workspace.projectId?.trim() || ""; // 1-repo 优先使用 repos[0].projectId，兼容 0.22.0+ 无项目工作区
     // S6: 单仓项目分组使用 Host 隔离的 projectKey，防止不同 Host 同 projectId 被合并到同一组
     const projectGroupKey = soleRepo?.projectId
       ? toHostScopedKey(workspace.hostId, effectiveProjectId) // 1-repo 容器按原项目 Host 隔离键与同仓单仓合并
-      : workspace.project?.key || toHostScopedKey(workspace.hostId, workspace.projectId);
+      : workspace.project?.key ||
+        (effectiveProjectId
+          ? toHostScopedKey(workspace.hostId, effectiveProjectId)
+          : toHostScopedKey(workspace.hostId, `standalone:${workspace.directory || workspace.id}`));
     let group = groupMap.get(projectGroupKey);
     if (!group) {
       group = {
-        projectId: effectiveProjectId, // 保留真实项目 ID
+        projectId: effectiveProjectId, // 保留真实项目 ID（无项目工作区为空串）
         projectKey: projectGroupKey,
         projectDisplayName: soleRepo
-          ? basenameOfPath(soleRepo.repoRoot) || soleRepo.alias || workspace.projectDisplayName // 1-repo 容器回退真实仓名而非合成目录 slug
-          : workspace.projectDisplayName,
-        projectRootPath: soleRepo?.repoRoot || workspace.projectRootPath, // 1-repo 容器回退真实仓根路径
+          ? basenameOfPath(soleRepo.repoRoot) || soleRepo.alias || workspace.projectDisplayName || "" // 1-repo 容器回退真实仓名而非合成目录 slug
+          : workspace.projectDisplayName || basenameOfPath(workspace.directory) || "",
+        projectRootPath: soleRepo?.repoRoot || workspace.projectRootPath || "", // 1-repo 容器回退真实仓根路径
         hostId: workspace.hostId,
         workspaces: [],
       };
@@ -1430,14 +1436,17 @@ export function isVisibleSidebarWorkspace(
  * 判断工作区或项目是否属于 `paseo-bots` 插件固定目录（`.../paseo-bots/shared/Bots` 或 `Bots` 目录项目）。
  */
 export function isBotsProject(
-  item: Pick<WorkspaceLike, "projectRootPath" | "projectDisplayName" | "kind"> & {
+  item: {
+    readonly projectRootPath?: string | null;
+    readonly projectDisplayName?: string | null;
+    readonly kind: string;
     readonly directory?: string; // 可选工作区目录，兼容单 Bot 子目录与 useProjects 仅传 rootPath 的调用方
   },
 ): boolean {
   if (isPaseoBotsManagedPath(item.projectRootPath) || isPaseoBotsManagedPath(item.directory)) { // 命中 paseo-bots 托管路径（含共享根及直接 Bot 子目录）即归入 Bots 固定区
     return true;
   }
-  return item.kind === "directory" && item.projectDisplayName.trim() === "Bots";
+  return item.kind === "directory" && (item.projectDisplayName?.trim() ?? "") === "Bots";
 }
 
 /**
@@ -1510,6 +1519,8 @@ export interface UnifiedWorkspaceEntry<
   readonly childWorkspaces?: readonly UnifiedWorkspaceEntry<W, A>[];
   /** MRH-001：D2 跨仓派生时的来源徽标。 */
   readonly sourceBadge?: WorkspaceSourceBadge | null;
+  /** 通用外部插件声明并归一化后的工作区徽标列表（透传自 `workspace.externalBadges`）。 */
+  readonly externalBadges?: readonly ExternalWorkspaceBadge[];
 }
 
 /**
@@ -2641,11 +2652,11 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     const trimmedDir = resolveSingleWorkspaceGitProbeDir(workspace, meta);
     const scopedDirKey = trimmedDir ? toHostScopedKey(workspace.hostId, trimmedDir) : "";
     const gitInfo = scopedDirKey ? gitProjectByScopedDir?.get(scopedDirKey) : undefined;
-    const effectiveProjectId = soleRepo?.projectId?.trim() || workspace.projectId;
+    const effectiveProjectId = soleRepo?.projectId?.trim() || workspace.projectId?.trim() || "";
     const matchedProject =
-      projectByScopedId.get(toHostScopedKey(workspace.hostId, effectiveProjectId)) ??
+      (effectiveProjectId ? projectByScopedId.get(toHostScopedKey(workspace.hostId, effectiveProjectId)) : undefined) ??
       (!soleRepo && workspace.project?.key ? projectByKey.get(workspace.project.key) : undefined) ??
-      projectByScopedId.get(toHostScopedKey(workspace.hostId, workspace.projectId)) ??
+      (workspace.projectId ? projectByScopedId.get(toHostScopedKey(workspace.hostId, workspace.projectId)) : undefined) ??
       (workspace.project?.key ? projectByKey.get(workspace.project.key) : undefined) ??
       null;
 
@@ -2677,7 +2688,9 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       ? `multi:${scopedKey}`
       : gitInfo
         ? toHostScopedKey(workspace.hostId, `git:${gitInfo.commonDir}`)
-        : toHostScopedKey(workspace.hostId, `project:${effectiveProjectId}`);
+        : effectiveProjectId
+          ? toHostScopedKey(workspace.hostId, `project:${effectiveProjectId}`)
+          : toHostScopedKey(workspace.hostId, `standalone:${workspace.directory || workspace.id}`);
 
     const sourceLabel = resolveWorkspaceSourceLabel({
       workspace,
@@ -2722,6 +2735,9 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
           agentForest,
           unassignedAgentForest,
           repoSessionGroups,
+          ...(workspace.externalBadges && workspace.externalBadges.length > 0
+            ? { externalBadges: workspace.externalBadges }
+            : {}),
         });
       }
       continue;
@@ -2740,6 +2756,9 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
         agentForest,
         unassignedAgentForest,
         repoSessionGroups,
+        ...(workspace.externalBadges && workspace.externalBadges.length > 0
+          ? { externalBadges: workspace.externalBadges }
+          : {}),
       });
       continue;
     }
@@ -2792,6 +2811,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       return child.projectGroupKey !== parent.projectGroupKey;
     }
     if (parent.isMultiRepo && !child.isMultiRepo) {
+      if (!child.effectiveProjectId) return true; // 无项目独立工作区与多仓成员项目无归属重合
       const childProjKey = toHostScopedKey(child.workspace.hostId, child.effectiveProjectId);
       return !parent.repos.some((r) => toHostScopedKey(parent.workspace.hostId, r.projectId) === childProjKey);
     }
@@ -3037,6 +3057,9 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       repoSessionGroups: enrichedRepoGroups,
       ...(sortedChildWorkspaces.length > 0 ? { childWorkspaces: sortedChildWorkspaces } : {}),
       ...(sourceBadge ? { sourceBadge } : {}),
+      ...(prep.workspace.externalBadges && prep.workspace.externalBadges.length > 0
+        ? { externalBadges: prep.workspace.externalBadges }
+        : {}),
     };
     assembledEntryByKey.set(prep.scopedKey, entry);
     return entry;
@@ -3120,7 +3143,10 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
           prep.matchedProject?.key ??
           (prep.soleRepo
             ? toHostScopedKey(prep.workspace.hostId, prep.effectiveProjectId)
-            : prep.workspace.project?.key ?? toHostScopedKey(prep.workspace.hostId, prep.workspace.projectId)),
+            : prep.workspace.project?.key ??
+              (prep.effectiveProjectId
+                ? toHostScopedKey(prep.workspace.hostId, prep.effectiveProjectId)
+                : prep.projectGroupKey)),
         project: prep.matchedProject,
         displayName: resolvedDisplayName,
         entries: [],

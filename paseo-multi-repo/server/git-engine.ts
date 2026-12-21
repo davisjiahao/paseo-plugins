@@ -17,7 +17,11 @@ import type {
 import { parseUnifiedDiff } from "./diff-parser";
 import { type AmendProbeResult, computeRepoWorktreeHashes, probeCanAmend, probeUpstreamRef } from "./git-actions"; // 改动原因：引入三态 upstream 探针、Amend 探针与批量组合指纹；业务背景：P1-06 区分正常缺项与探测故障且避免重复 fork；影响范围：server/git-engine.ts
 import { type RunGitBoundedResult, isPathInside, mapWithConcurrency, runGit, runGitBounded } from "./git-exec"; // 改动原因：引入 RunGitBoundedResult 类型标注 getFileDiff 的 bounded 变量；业务背景：兼容 Node 22 Buffer<ArrayBufferLike> 泛型类型推断；影响范围：server/git-engine.ts
-import { type ProvisionerPaseoApi, readWorkspaceMultiRepoMeta } from "./provisioner";
+import {
+  type ProvisionerPaseoApi,
+  decoratePendingMembersForRead,
+  readWorkspaceMultiRepoMeta,
+} from "./provisioner";
 
 /** 空仓库无 HEAD commit 时的 Git 内置空树 SHA，用于兼容空仓 diff/校验 */
 export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -422,7 +426,8 @@ export async function resolveOptionalBaseRef(worktreePath: string, baseBranch: s
  * 影响范围：server/git-engine.ts (`getWorkspaceSummary`)、server/git-watcher.ts 与 TC-MRP2001-16。
  */
 export function computeMetaFingerprint( // 导出工作区元数据指纹计算函数
-  meta: Pick<MultiRepoMeta, "repos" | "reviewedHashes">, // 仅依赖子仓列表与已阅哈希映射
+  meta: Pick<MultiRepoMeta, "repos" | "reviewedHashes"> &
+    Partial<Pick<MultiRepoMeta, "pendingMembers" | "detachedMembers">>, // 覆盖子仓、已阅哈希、挂起成员与已拆出成员摘要
 ): string { // 返回 16 位小写 hex 摘要
   const basePart = meta.repos // 提取各子仓 ID 与对比基准分支
     .map((r) => `${r.id}:${r.baseBranch}`) // 拼装确定性键值对
@@ -432,9 +437,17 @@ export function computeMetaFingerprint( // 导出工作区元数据指纹计算�
     .sort(([a], [b]) => a.localeCompare(b)) // 按键稳定排序
     .map(([k, v]) => `${k}=${v}`) // 拼装 k=v 条目
     .join("\n"); // 按换行拼接已阅段
+  const pendingPart = (meta.pendingMembers ?? []) // 提取挂起成员 ID/状态/重试次数，防止 Drop/Retry 摘要签名被去重吞掉
+    .map((m) => `${m.memberId}:${m.state}:${m.attempts}`)
+    .sort()
+    .join("\n");
+  const detachedPart = (meta.detachedMembers ?? []) // 提取已拆出成员身份与时间戳，防止拆出/挂回记录变化漏推
+    .map((d) => `${d.repoRoot}:${d.alias}:${d.detachedAt}`)
+    .sort()
+    .join("\n");
   return crypto // 计算带版本域分隔的 SHA-256 前 16 位
     .createHash("sha256") // 创建 SHA-256 哈希器
-    .update(`meta:v1\x00${basePart}\x00${reviewedPart}`, "utf8") // 使用 NUL 分隔防拼接碰撞
+    .update(`meta:v1\x00${basePart}\x00${reviewedPart}\x00${pendingPart}\x00${detachedPart}`, "utf8") // 使用 NUL 分隔防拼接碰撞
     .digest("hex") // 输出小写 hex
     .slice(0, 16); // 截取前 16 位紧凑指纹
 } // 结束 computeMetaFingerprint
@@ -914,6 +927,7 @@ export async function collectRepoSnapshot(
         detachedHead: amendProbe.detachedHead, // 透出是否处于 detached HEAD
         ...(amendProbe.canAmend && amendProbe.lastCommitMessage !== undefined ? { lastCommitMessage: amendProbe.lastCommitMessage } : {}), // 仅允许 Amend 时透出最近提交说明供预填
         worktreeHashes, // 透出与 setFileReviewed 同源的 16 位组合指纹映射
+        ...(repo.role ? { role: repo.role } : {}),
       },
       summary: {
         repoId: repo.id,
@@ -929,6 +943,7 @@ export async function collectRepoSnapshot(
         deletions,
         unpushedCount,
         fingerprint,
+        ...(repo.role ? { role: repo.role } : {}),
       },
     };
   } catch (err) {
@@ -950,6 +965,7 @@ export async function collectRepoSnapshot(
         hasHead: false, // 异常态保守标记无 HEAD
         detachedHead: false, // 异常态保守标记非 detached
         worktreeHashes: {}, // 异常态返回空指纹映射
+        ...(repo.role ? { role: repo.role } : {}),
       },
       summary: {
         repoId: repo.id,
@@ -965,6 +981,7 @@ export async function collectRepoSnapshot(
         deletions: 0,
         unpushedCount: 0,
         fingerprint,
+        ...(repo.role ? { role: repo.role } : {}),
       },
     };
   }
@@ -992,6 +1009,7 @@ export async function getWorkspaceSummary(
     totalDeletions += r.deletions;
   }
 
+  const pendingMembers = decoratePendingMembersForRead(workspaceId, meta.pendingMembers);
   return {
     workspaceId,
     slug: meta.slug,
@@ -1002,6 +1020,7 @@ export async function getWorkspaceSummary(
     totalDeletions,
     updatedAt: new Date().toISOString(),
     metaFingerprint: computeMetaFingerprint(meta), // 改动原因：挂接 16 位元数据指纹（P1-04）；业务背景：驱动 baseBranch 与 reviewedHashes 变更跨端广播；影响范围：getWorkspaceSummary / git-watcher
+    ...(pendingMembers && pendingMembers.length > 0 ? { pendingMembers } : {}),
   };
 }
 

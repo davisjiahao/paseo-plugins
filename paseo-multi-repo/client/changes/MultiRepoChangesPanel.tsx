@@ -17,12 +17,14 @@ import {
 import { Icon, Loading, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui"; // 改动原因：引入 Modal 与 useToast；业务背景：承接切换 Base 分支弹窗及写操作即时反馈；影响范围：MultiRepoChangesPanel
 import {
   batchCommitRpc, // 改动原因：接入跨仓批量提交 RPC；业务背景：CONTRACT-MRP2001-02；影响范围：批量提交弹窗
+  dropPendingMemberRpc, // Phase 2：移除失败/中断成员占位 RPC
   getFileDiffRpc,
   getRepoChangesRpc,
   getWorkspaceSummaryRpc,
   gitActionRpc, // 改动原因：接入单仓 Git 写操作 RPC；业务背景：CONTRACT-MRP2001-01；影响范围：文件/Hunk/提交/推送
   listBranchesRpc, // 改动原因：接入分支列表 RPC；业务背景：切换对比基准分支复用 BranchPicker；影响范围：Base Branch 切换弹窗
   listMultiRepoWorkspacesRpc,
+  retryPendingMemberRpc, // Phase 2：单仓局部重试 pendingMember RPC
   setBaseBranchRpc, // 改动原因：接入切换对比基准 RPC；业务背景：CONTRACT-MRP2001-03；影响范围：子仓头部 Base 胶囊
   setFileReviewedRpc, // 改动原因：接入文件已阅状态 RPC；业务背景：CONTRACT-MRP2001-04；影响范围：文件行与 Diff 头已阅按钮
   watchSummarySubscription,
@@ -36,6 +38,7 @@ import {
   GitActionRawInput, // 改动原因：引入单仓写操作原始入参类型；业务背景：统一 runGitAction 签名；影响范围：MultiRepoChangesBody
   ListMultiRepoWorkspacesOutput, // 改动原因：引入工作区列表输出类型；业务背景：setQueryData 即时回写 detail 元数据缓存；影响范围：MultiRepoChangesBody
   MultiRepoMeta,
+  type PendingRepoMember, // Phase 2：局部容错挂起成员类型
   RepoBinding,
   RepoChangesItem,
   RepoCommitItem,
@@ -82,8 +85,12 @@ import {
   type DiffAddReviewCommentPayload, // 合并保留 Phase 2（MRP2-001）：引入新增行级批注回调载荷类型
   type DiffHunkActionPayload, // 合并保留 Phase 2（MRP2-001）：透传 Hunk 级写操作回调类型
 } from "./DiffViewer"; // 复用统一 DiffViewer 组件及 Phase 2 扩展类型
+import type { DiffReviewComment } from "../store/ui-store";
 import { FixCommentsModal } from "./FixCommentsModal"; // 合并保留 Phase 2（MRP2-001）：挂载 Fix comments 跨仓批注派修确认弹窗
+import { PrFeedbackSection } from "./PrFeedbackSection"; // Phase 3：按需拉取单仓 PR Checks & Review 评论并一键派修
 import { RepoCommitBox, type RepoCommitFeedback } from "./RepoCommitBox"; // 合并保留 Phase 2（MRP2-001）：接入单仓提交与推送区
+import { RepoQuickStrip } from "./RepoQuickStrip"; // Phase 1：顶部横滑切仓胶囊条
+import { buildRepoStripItems } from "./repo-quick-strip-model"; // Phase 1：顶部切仓胶囊纯模型构造器
 import type { FixCommentAgentSnapshot, FixCommentsDispatchSdk } from "./review-comments-model"; // 合并保留 Phase 2（MRP2-001）：引入 Agent 快照投影与最小 SDK 投递接口类型
 import {
   NARROW_TOUCH_TARGET_SIZE, // 改动原因：引入 44px 窄屏触控热区常量；业务背景：NFR-MRP2001-03；影响范围：窄屏主操作按钮
@@ -112,7 +119,9 @@ import {
   hasRepoTopologyChanged,
   isSelectionPresentInRepos,
   pickInitialSelection,
+  reconcileSelectionForFilterRepo,
   resolveMonospaceFontFamily,
+  resolvePendingMemberDisplayState,
   resolveUnstagedItemScope,
   summarizeWorkspaceChanges,
   type DiffFileSelection,
@@ -552,6 +561,8 @@ function CommitRow({ commit, expanded, theme, onToggle }: CommitRowProps) {
 }
 
 interface RepoSectionProps {
+  readonly workspaceId: string;
+  readonly workspaceKey: string;
   readonly repoMeta: RepoBinding;
   readonly repoChanges: RepoChangesItem;
   readonly repoSummary?: RepoSummary;
@@ -581,10 +592,13 @@ interface RepoSectionProps {
   readonly onRepoCommit: (repoId: string, params: { readonly message: string; readonly amend: boolean; readonly push: boolean }) => void; // 改动原因：透传单仓 Commit/Amend/Commit&Push 回调；业务背景：REQ-MRP2001-03；影响范围：RepoCommitBox
   readonly onRepoPush: (repoId: string) => void; // 改动原因：透传单仓独立 Push 回调；业务背景：REQ-MRP2001-03；影响范围：RepoCommitBox
   readonly onDismissRepoFeedback: (repoId: string) => void; // 改动原因：关闭单仓内联反馈条回调；业务背景：提交区交互完善；影响范围：RepoCommitBox
+  readonly onDispatchPrFeedbackToFixModal: (items: readonly DiffReviewComment[]) => void; // Phase 3：PR Checks/评论派单回调
   readonly renderInlineDiff?: () => React.ReactNode;
 }
 
 function RepoChangesSection({
+  workspaceId,
+  workspaceKey,
   repoMeta,
   repoChanges,
   repoSummary,
@@ -614,6 +628,7 @@ function RepoChangesSection({
   onRepoCommit, // 改动原因：解构单仓提交回调；业务背景：REQ-MRP2001-03；影响范围：RepoCommitBox
   onRepoPush, // 改动原因：解构单仓独立 Push 回调；业务背景：REQ-MRP2001-03；影响范围：RepoCommitBox
   onDismissRepoFeedback, // 改动原因：解构关闭反馈回调；业务背景：RepoCommitBox；影响范围：RepoChangesSection
+  onDispatchPrFeedbackToFixModal,
   renderInlineDiff,
 }: RepoSectionProps) {
   const repoColor = worktreeColor(repoMeta.worktreePath || repoMeta.id, palette);
@@ -982,6 +997,16 @@ function RepoChangesSection({
             </View>
           ) : null}
 
+          {/* Phase 3：按需展开/刷新单仓 PR Checks & Review 评论并直连 FixCommentsModal 派修 */}
+          <PrFeedbackSection
+            workspaceId={workspaceId}
+            workspaceKey={workspaceKey}
+            repo={repoMeta}
+            narrow={narrow}
+            theme={theme}
+            onDispatchToFixModal={onDispatchPrFeedbackToFixModal}
+          />
+
           {/* 底部单仓提交与推送表单区（REQ-MRP2001-03：Commit / Amend / Commit & Push / 独立 Push） */}
           <RepoCommitBox
             repoId={repoMeta.id} // 目标子仓 ID
@@ -998,6 +1023,143 @@ function RepoChangesSection({
           />
         </View>
       ) : null}
+    </View>
+  );
+}
+
+/**
+ * Phase 2：Changes 面板顶部渲染局部容错挂起成员（pendingMembers）横幅，提供 Retry 与移除占位。
+ */
+function PendingMembersBanner({
+  hostId,
+  workspaceId,
+  pendingMembers,
+  theme,
+}: {
+  readonly hostId: string;
+  readonly workspaceId: string;
+  readonly pendingMembers: readonly PendingRepoMember[];
+  readonly theme: PluginTheme;
+}) {
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  const retryPendingMember = useRpc(retryPendingMemberRpc);
+  const dropPendingMember = useRpc(dropPendingMemberRpc);
+  const [busyById, setBusyById] = useState<Record<string, true>>({});
+
+  if (pendingMembers.length === 0) {
+    return null;
+  }
+
+  const runMemberAction = async (memberId: string, action: () => Promise<void>) => {
+    if (busyById[memberId]) return;
+    setBusyById((prev) => ({ ...prev, [memberId]: true }));
+    try {
+      await action();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: [...buildSummaryQueryKey(hostId, workspaceId)] });
+      setBusyById((prev) => {
+        const next = { ...prev };
+        delete next[memberId];
+        return next;
+      });
+    }
+  };
+
+  return (
+    <View
+      style={[
+        styles.pendingMembersBanner,
+        {
+          borderBottomColor: theme.colors.border,
+          backgroundColor: `${theme.colors.statusWarning}12`,
+        },
+      ]}
+    >
+      {pendingMembers.map((member) => {
+        const display = resolvePendingMemberDisplayState(member);
+        const canRetry = display.canRetryOrDrop;
+        const busy = Boolean(busyById[member.memberId]);
+        const stateText = display.stateText;
+        const accentColor = display.isDangerTone ? theme.colors.statusDanger : theme.colors.statusWarning;
+        return (
+          <View
+            key={member.memberId}
+            style={[
+              styles.pendingMemberRow,
+              {
+                borderColor: `${accentColor}44`,
+                backgroundColor: theme.colors.surface0,
+              },
+            ]}
+          >
+            <Icon name="AlertTriangle" size={14} color={accentColor} />
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text numberOfLines={1} style={[styles.pendingMemberTitle, { color: theme.colors.foreground }]}>
+                {member.alias} · {stateText}
+              </Text>
+              {member.failure?.message ? (
+                <Text numberOfLines={2} style={[styles.pendingMemberMsg, { color: theme.colors.foregroundMuted }]}>
+                  {member.failure.message}
+                </Text>
+              ) : null}
+            </View>
+            {canRetry ? (
+              <View style={styles.pendingMemberActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Retry ${member.alias}`}
+                  disabled={busy}
+                  onPress={() =>
+                    void runMemberAction(member.memberId, async () => {
+                      const res = await retryPendingMember({ workspaceId, memberId: member.memberId });
+                      toast.show(`已重新挂回子仓 ${res.added.alias}`, { variant: "success" });
+                    })
+                  }
+                  style={({ pressed }) => [
+                    styles.pendingMemberBtn,
+                    {
+                      borderColor: theme.colors.accent,
+                      backgroundColor: pressed ? theme.colors.surface2 : `${theme.colors.accent}18`,
+                      opacity: busy ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="RefreshCw" size={12} color={theme.colors.accent} />
+                  <Text style={[styles.pendingMemberBtnText, { color: theme.colors.accent }]}>Retry</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`移除占位 ${member.alias}`}
+                  disabled={busy}
+                  onPress={() =>
+                    void runMemberAction(member.memberId, async () => {
+                      await dropPendingMember({ workspaceId, memberId: member.memberId });
+                      toast.show(`已移除占位 ${member.alias}`, { variant: "success" });
+                    })
+                  }
+                  style={({ pressed }) => [
+                    styles.pendingMemberBtn,
+                    {
+                      borderColor: theme.colors.border,
+                      backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                      opacity: busy ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="Trash2" size={12} color={theme.colors.foregroundMuted} />
+                  <Text style={[styles.pendingMemberBtnText, { color: theme.colors.foregroundMuted }]}>
+                    移除占位
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        );
+      })}
     </View>
   );
 }
@@ -1115,6 +1277,7 @@ function MultiRepoChangesBody({
   const [discardError, setDiscardError] = useState<string | null>(null); // 改动原因：记录 Discard 失败脱敏原因；业务背景：ConfirmDiscardModal 内联报错；影响范围：MultiRepoChangesBody
   const [batchCommitOpen, setBatchCommitOpen] = useState(false); // 改动原因：控制跨仓批量提交弹窗显隐；业务背景：REQ-MRP2001-04；影响范围：BatchCommitModal
   const [fixCommentsOpen, setFixCommentsOpen] = useState(false); // 改动原因：控制 Fix comments 跨仓派修弹窗显隐；业务背景：REQ-MRP2001-08；影响范围：FixCommentsModal
+  const [prDispatchComments, setPrDispatchComments] = useState<DiffReviewComment[] | null>(null); // Phase 3：临时承载从 PR 反馈区勾选派单的条目
   const [baseBranchRepo, setBaseBranchRepo] = useState<RepoBinding | null>(null); // 改动原因：记录正在切换对比基准的目标子仓；业务背景：REQ-MRP2001-05；影响范围：Base 分支弹窗
   const [baseBranchDraft, setBaseBranchDraft] = useState(""); // 改动原因：受控维护弹窗内拟切换的目标基准分支名；业务背景：BranchPicker(mode="base")；影响范围：Base 分支弹窗
   const [baseBranchSubmitting, setBaseBranchSubmitting] = useState(false); // 改动原因：控制切换基准提交忙碌态；业务背景：防连点；影响范围：Base 分支弹窗
@@ -1132,6 +1295,7 @@ function MultiRepoChangesBody({
     setBaseBranchRepo(null); // 关闭旧切 Base 弹窗
     setBatchCommitOpen(false); // 关闭旧批量提交弹窗
     setFixCommentsOpen(false); // 改动原因：切换工作区时关闭旧工作区 Fix comments 弹窗防止跨工作区误发；业务背景：Host/工作区隔离；影响范围：MultiRepoChangesBody
+    setPrDispatchComments(null); // 切换工作区时清空临时 PR 反馈派单条目
   }, [workspaceKey]); // 仅在 host+workspace 切换时重置
 
   // 侧边栏切换聚焦子仓时，自动同步面板过滤条与展开状态
@@ -1323,8 +1487,9 @@ function MultiRepoChangesBody({
     }
     if (filterRepoId && repoMetaMap.has(filterRepoId) && selection && selection.repoId !== filterRepoId) {
       const nextInFiltered = pickInitialSelection(visibleRepos, filterRepoId);
-      if (nextInFiltered) {
-        setSelection(nextInFiltered);
+      setSelection(nextInFiltered);
+      if (!nextInFiltered) {
+        setNarrowPreviewOpen(false);
       }
     }
   }, [filterRepoId, focusedRepoId, meta.repos, repoChangesList, repoMetaMap, selection, visibleRepos]);
@@ -1356,7 +1521,11 @@ function MultiRepoChangesBody({
       selectedRepoFingerprint,
       maxLines,
     ] as const,
-    enabled: Boolean(selection && repoMetaMap.has(selection.repoId)), // 改动原因：选区所属子仓已移除时立即禁用 getFileDiff 查询（MRS-001 切片 5）；业务背景：避免过渡帧对已移除子仓发起注定失败的 RPC；影响范围：fileDiffQuery
+    enabled: Boolean(
+      selection &&
+        repoMetaMap.has(selection.repoId) &&
+        (!filterRepoId || !repoMetaMap.has(filterRepoId) || selection.repoId === filterRepoId),
+    ),
     queryFn: () => {
       if (!selection) {
         throw new Error("未选择文件");
@@ -1794,8 +1963,18 @@ function MultiRepoChangesBody({
     (repoId: string | null) => {
       setFilterRepoId(repoId);
       setFocusedRepo(workspaceKey, repoId);
+      const nextSelection = reconcileSelectionForFilterRepo({
+        currentSelection: selection,
+        filterRepoId: repoId,
+        repoChangesList,
+        existingRepoIds: new Set(repoMetaMap.keys()),
+      });
+      setSelection(nextSelection);
+      if (!nextSelection) {
+        setNarrowPreviewOpen(false);
+      }
     },
-    [workspaceKey],
+    [repoChangesList, repoMetaMap, selection, workspaceKey],
   );
 
   const handleSelectFile = useCallback(
@@ -1816,8 +1995,24 @@ function MultiRepoChangesBody({
 
   const isWideMode = panelWidth >= WIDE_LAYOUT_BREAKPOINT;
   const isAnyRepoFetching = repoQueries.some((q) => q.isFetching) || summaryQuery.isFetching;
+  const repoStripItems = useMemo(
+    () =>
+      buildRepoStripItems({
+        repos: meta.repos,
+        repoChangesById,
+        summaryByRepoId,
+        reviewedHashes: meta.reviewedHashes,
+        focusedRepoId: filterRepoId,
+      }),
+    [filterRepoId, meta.repos, meta.reviewedHashes, repoChangesById, summaryByRepoId],
+  );
 
-  const activeSelection = selection && repoMetaMap.has(selection.repoId) ? selection : null; // 改动原因：渲染期实时屏蔽已移除子仓的瞬态选区（MRS-001 切片 5）；业务背景：防止 useEffect 生效前出现幽灵选区或批注越界；影响范围：MultiRepoChangesBody Diff 头与行级批注
+  const activeSelection =
+    selection &&
+    repoMetaMap.has(selection.repoId) &&
+    (!filterRepoId || !repoMetaMap.has(filterRepoId) || selection.repoId === filterRepoId)
+      ? selection
+      : null; // 改动原因：渲染期实时屏蔽已移除子仓及切仓过滤后的跨仓残留选区（MRS-001 + P1 #7）；业务背景：防止切到干净仓或移除子仓瞬间保留上一仓 Diff 与操作入口；影响范围：MultiRepoChangesBody Diff 头与行级批注
   const selectedRepoMeta = activeSelection ? repoMetaMap.get(activeSelection.repoId) : undefined;
   const selectedRepoColor = selectedRepoMeta
     ? worktreeColor(selectedRepoMeta.worktreePath || selectedRepoMeta.id, palette)
@@ -1929,6 +2124,32 @@ function MultiRepoChangesBody({
       markReviewCommentsSent(workspaceKey, commentIds, sentToAgentId); // 精确回写 sent 状态与 handle.id
     },
     [workspaceKey],
+  );
+
+  const handleOpenPrFeedbackFixModal = useCallback((items: readonly DiffReviewComment[]) => {
+    if (items.length === 0) return;
+    setPrDispatchComments([...items]);
+    setFixCommentsOpen(true);
+  }, []);
+
+  const handleModalMarkCommentsSent = useCallback(
+    (repoId: string, commentIds: readonly string[], sentToAgentId: string) => {
+      if (prDispatchComments !== null) {
+        const idSet = new Set(commentIds);
+        setPrDispatchComments((prev) =>
+          prev
+            ? prev.map((item) =>
+                item.repoId === repoId && idSet.has(item.id)
+                  ? { ...item, status: "sent" as const, sentToAgentId }
+                  : item,
+              )
+            : null,
+        );
+        return;
+      }
+      handleMarkRepoCommentsSent(repoId, commentIds, sentToAgentId);
+    },
+    [handleMarkRepoCommentsSent, prDispatchComments],
   );
 
   const handleResolveFixProviderModel = useCallback( // 新建子仓/聚合会话时复用 sidebar-model 默认模型解析逻辑
@@ -2045,7 +2266,7 @@ function MultiRepoChangesBody({
 
   // 改动原因：提取宽/窄 Diff 头部共用的已阅切换按钮渲染器；业务背景：保证两处三态语义一致且窄屏满足 >=44px 热区；影响范围：renderInlineNarrowDiff 与宽屏 diffHeaderBar
   const renderDiffHeaderReviewBtn = (narrowTouch: boolean) => {
-    if (!selection || !selectedCanToggleReview) return null; // 仅工作区文件 Diff 显示已阅按钮
+    if (!activeSelection || !selectedCanToggleReview) return null; // 仅工作区文件 Diff 显示已阅按钮
     const iconName = // 按三态解析白名单图标
       selectedReviewStatus === "reviewed"
         ? "CheckCircle2" // 已阅绿勾
@@ -2067,12 +2288,12 @@ function MultiRepoChangesBody({
     return ( // 渲染已阅切换按钮
       <Pressable
         accessibilityRole="button" // 无障碍按钮角色
-        accessibilityLabel={`${labelText} ${selection.path}`} // 精确无障碍标签
+        accessibilityLabel={`${labelText} ${activeSelection.path}`} // 精确无障碍标签
         disabled={selectedRepoBusy || selectedReviewBusy} // 忙碌禁用
         onPress={() =>
           void handleToggleFileReviewed(
-            selection.repoId, // 子仓 ID
-            selection.path, // 文件路径
+            activeSelection.repoId, // 子仓 ID
+            activeSelection.path, // 文件路径
             selectedReviewStatus !== "reviewed", // 已阅点取消，未阅/已变更点标已阅
           )
         }
@@ -2237,11 +2458,11 @@ function MultiRepoChangesBody({
 
       <View style={styles.inlineDiffViewport}>
         <DiffViewer
-          diff={fileDiffQuery.data}
-          isLoading={fileDiffQuery.isLoading}
-          isFetching={fileDiffQuery.isFetching}
+          diff={activeSelection ? fileDiffQuery.data : undefined}
+          isLoading={Boolean(activeSelection) && fileDiffQuery.isLoading}
+          isFetching={Boolean(activeSelection) && fileDiffQuery.isFetching}
           errorMessage={
-            fileDiffQuery.error instanceof Error ? fileDiffQuery.error.message : null
+            activeSelection && fileDiffQuery.error instanceof Error ? fileDiffQuery.error.message : null
           }
           viewMode={uiState.diffViewMode}
           wrapLines={uiState.diffWrapLines}
@@ -2271,6 +2492,8 @@ function MultiRepoChangesBody({
         return (
           <RepoChangesSection
             key={repoMeta.id}
+            workspaceId={workspaceId}
+            workspaceKey={workspaceKey}
             repoMeta={repoMeta}
             repoChanges={repoChanges}
             repoSummary={summaryByRepoId.get(repoMeta.id)}
@@ -2323,6 +2546,7 @@ function MultiRepoChangesBody({
             onRepoCommit={handleRepoCommit} // 改动原因：绑定单仓 Commit/Amend/Commit&Push；业务背景：REQ-MRP2001-03；影响范围：RepoCommitBox
             onRepoPush={handleRepoPush} // 改动原因：绑定单仓独立 Push；业务背景：REQ-MRP2001-03；影响范围：RepoCommitBox
             onDismissRepoFeedback={handleDismissRepoFeedback} // 改动原因：绑定关闭提交反馈条；业务背景：RepoCommitBox；影响范围：RepoChangesSection
+            onDispatchPrFeedbackToFixModal={handleOpenPrFeedbackFixModal}
             renderInlineDiff={inlinePreview ? renderInlineNarrowDiff : undefined}
           />
         );
@@ -2354,6 +2578,23 @@ function MultiRepoChangesBody({
           </Text>
         </View>
       ) : null}
+
+      {/* Phase 1：顶部 36px（窄屏 44px）横向切仓胶囊导航条 */}
+      <RepoQuickStrip
+        items={repoStripItems}
+        focusedRepoId={filterRepoId}
+        narrow={!isWideMode}
+        theme={theme}
+        onSelectRepo={handleSelectFilterRepo}
+      />
+
+      {/* Phase 2：局部容错建仓失败/中断成员 Retry / 移除占位横幅 */}
+      <PendingMembersBanner
+        hostId={host.id}
+        workspaceId={workspaceId}
+        pendingMembers={meta.pendingMembers ?? []}
+        theme={theme}
+      />
 
       {/* 窄屏 Explorer 模式 (< 680px) */}
       {!isWideMode ? (
@@ -2431,7 +2672,10 @@ function MultiRepoChangesBody({
                       : "Fix comments（当前无待发批注）"
                   }
                   disabled={draftReviewCommentsCount === 0} // 无待发草稿时禁用
-                  onPress={() => setFixCommentsOpen(true)} // 打开 FixCommentsModal
+                  onPress={() => {
+                    setPrDispatchComments(null);
+                    setFixCommentsOpen(true);
+                  }} // 打开 FixCommentsModal
                   style={({ pressed }) => [
                     styles.batchCommitBtn, // 复用主操作胶囊样式
                     styles.narrowTouchBtn, // 窄屏满足 >=44px 触控热区
@@ -2669,7 +2913,10 @@ function MultiRepoChangesBody({
                       : "Fix comments（当前无待发批注）"
                   }
                   disabled={draftReviewCommentsCount === 0} // 无待发草稿时禁用
-                  onPress={() => setFixCommentsOpen(true)} // 打开 FixCommentsModal
+                  onPress={() => {
+                    setPrDispatchComments(null);
+                    setFixCommentsOpen(true);
+                  }} // 打开 FixCommentsModal
                   style={({ pressed }) => [
                     styles.batchCommitBtnWide, // 复用左栏主按钮样式
                     styles.fixCommentsWideMainBtn, // 撑满剩余行宽
@@ -2749,7 +2996,7 @@ function MultiRepoChangesBody({
                 },
               ]}
             >
-              {selection && selectedRepoMeta ? (
+              {activeSelection && selectedRepoMeta ? (
                 <View style={styles.diffMetaLeft}>
                   <View
                     style={[
@@ -2768,7 +3015,7 @@ function MultiRepoChangesBody({
                     numberOfLines={1}
                     style={[styles.selectedPathText, { color: theme.colors.foreground }]}
                   >
-                    {selection.path}
+                    {activeSelection.path}
                   </Text>
                   <View
                     style={[
@@ -2780,7 +3027,7 @@ function MultiRepoChangesBody({
                     ]}
                   >
                     <Text style={[styles.scopeBadgeText, { color: theme.colors.foregroundMuted }]}>
-                      {selection.scope}
+                      {activeSelection.scope}
                     </Text>
                   </View>
                   {fileDiffQuery.data?.diffHash ? (
@@ -2934,11 +3181,11 @@ function MultiRepoChangesBody({
 
             {/* 右栏全高 FlatList 虚拟化 Diff */}
             <DiffViewer
-              diff={fileDiffQuery.data}
-              isLoading={Boolean(selection) && fileDiffQuery.isLoading}
-              isFetching={fileDiffQuery.isFetching}
+              diff={activeSelection ? fileDiffQuery.data : undefined}
+              isLoading={Boolean(activeSelection) && fileDiffQuery.isLoading}
+              isFetching={Boolean(activeSelection) && fileDiffQuery.isFetching}
               errorMessage={
-                fileDiffQuery.error instanceof Error ? fileDiffQuery.error.message : null
+                activeSelection && fileDiffQuery.error instanceof Error ? fileDiffQuery.error.message : null
               }
               viewMode={uiState.diffViewMode}
               wrapLines={uiState.diffWrapLines}
@@ -3071,18 +3318,21 @@ function MultiRepoChangesBody({
       {/* 4) Fix comments 跨仓行级批注派修确认弹窗（REQ-MRP2001-08 / TC-MRP2001-23..26） */}
       <FixCommentsModal
         open={fixCommentsOpen} // 弹窗开关态
-        onOpenChange={setFixCommentsOpen} // 弹窗开关回调
+        onOpenChange={(nextOpen) => {
+          setFixCommentsOpen(nextOpen);
+          if (!nextOpen) setPrDispatchComments(null);
+        }} // 弹窗开关回调
         workspaceId={workspaceId} // 当前多仓工作区 ID
         workspaceRef={workspaceRef ?? workspaceId} // 优先透传真实 WorkspaceRef 句柄，回退裸 ID
         workspaceName={workspaceName} // 透传工作区名称供新建 Lead 标题使用
         repos={meta.repos} // 当前工作区全部子仓定义
         getLatestRepos={getLatestRepos} // 改动原因：透传最新仓绑定读取器（P1-07）；业务背景：确认瞬间重算合法候选集防错投兄弟仓；影响范围：FixCommentsModal
-        comments={workspaceReviewComments} // 当前工作区全部批注（弹窗内自动筛出 draft 并按仓分组）
+        comments={prDispatchComments ?? workspaceReviewComments} // 当前工作区全部批注或 PR 反馈派单条目
         agents={workspaceAgents} // 当前工作区实时 Agent 快照列表
         getLatestAgents={getLatestAgents} // 确认瞬间读取最新实时快照（TC-MRP2001-25 二次复核）
         sdk={fixCommentsSdk} // Paseo 0.18.1 最小 SDK 投递适配器（严格零 queue）
         resolveProviderModel={handleResolveFixProviderModel} // 新建会话默认模型解析
-        onMarkRepoCommentsSent={handleMarkRepoCommentsSent} // 单仓成功立即仅将该仓批注标为 sent 并记录真实 handle.id
+        onMarkRepoCommentsSent={handleModalMarkCommentsSent} // 单仓成功立即仅将该仓批注标为 sent 并记录真实 handle.id
         theme={theme} // 宿主主题色板
       />
     </View>
@@ -3114,8 +3364,10 @@ function MultiRepoChangesPanelContent(props: MultiRepoChangesPanelProps) { // �
     () => hostWorkspaceRefs.find((ref) => ref.id === workspaceId) ?? null,
     [hostWorkspaceRefs, workspaceId],
   );
-  const rawWorkspace = useWorkspace(workspaceRef ?? workspaceId);
-  const workspace = rawWorkspace?.hostId === host.id ? rawWorkspace : null;
+  const workspaceDisplayName = useWorkspace(
+    workspaceRef ?? workspaceId,
+    (ws) => (ws.hostId === host.id ? ws.title?.trim() || ws.name || null : null),
+  );
   const listMultiRepoWorkspaces = useRpc(listMultiRepoWorkspacesRpc);
 
   const hostDirectoryQuery = useQuery({
@@ -3213,7 +3465,7 @@ function MultiRepoChangesPanelContent(props: MultiRepoChangesPanelProps) { // �
   }
 
   if (!meta) {
-    const wsName = workspace?.title?.trim() || workspace?.name || workspaceId;
+    const wsName = workspaceDisplayName || workspaceId;
     return (
       <View style={[styles.centerState, { backgroundColor: theme.colors.surface0 }]}>
         <View
@@ -3269,7 +3521,7 @@ function MultiRepoChangesPanelContent(props: MultiRepoChangesPanelProps) { // �
       {...props}
       meta={meta}
       workspaceRef={workspaceRef} // 改动原因：向主体透传精确 WorkspaceRef；业务背景：FixCommentsModal 通过 workspaces.ref(ws).agents.create 新建会话；影响范围：MultiRepoChangesPanel
-      workspaceName={workspace?.title?.trim() || workspace?.name || meta.slug} // 改动原因：透传工作区展示名；业务背景：聚合 Lead 会话默认标题；影响范围：FixCommentsModal
+      workspaceName={workspaceDisplayName || meta.slug} // 改动原因：透传工作区展示名；业务背景：聚合 Lead 会话默认标题；影响范围：FixCommentsModal
     />
   );
 }
@@ -3914,4 +4166,46 @@ const styles = StyleSheet.create({
     paddingVertical: 6, // 上下内边距
     flexShrink: 0, // 不被压扁
   }, // 结束 clearSentBtnWide
+  pendingMembersBanner: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    gap: 6,
+  },
+  pendingMemberRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  pendingMemberTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  pendingMemberMsg: {
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  pendingMemberActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  pendingMemberBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  pendingMemberBtnText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
 });

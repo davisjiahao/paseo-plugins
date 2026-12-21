@@ -89,6 +89,23 @@ const RESERVED_ROOT_FILENAMES = new Set<string>([ // 聚合根保留文件名集
   MULTI_REPO_AGENTS_FILENAME.toLowerCase(), // agents.md
 ]); // 结束保留名集合
 
+/** 显式传入 activeTurnBehavior: "queue" 投递消息；若旧宿主拒绝非 Agent queue 参数则回退省略该字段。 */
+async function sendWithQueueBehavior(
+  sendFn: (text: string, options?: PaseoAgentSendOptions) => Promise<void>,
+  text: string,
+  options: Omit<PaseoAgentSendOptions, "activeTurnBehavior">,
+): Promise<void> {
+  try {
+    await sendFn(text, { ...options, activeTurnBehavior: "queue" });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/needs an agent sender|sourceAgentId|activeTurnBehavior/i.test(msg)) {
+      throw err;
+    }
+    await sendFn(text, options);
+  }
+}
+
 /**
  * 改动原因：定义 MRA-001 T3 落盘编排器所需的最小 Lead Agent 句柄接口（DEC-MRA001-06）。
  * 业务背景：兼容真实 `@getpaseo/client` `PaseoAgentHandle` 与单测 Mock，支持按固定 `messageId` 幂等投递首条需求消息。
@@ -1560,7 +1577,11 @@ export async function runAiProvisionJob( // 执行一次完整的 AI 工作区�
 
     try { // 发起固定 messageId 投递并与分界点后取消信号及 20s 超时竞速
       const sendTask = withTimeout( // 施加 20s 投递超时
-        leadHandle.send(leadPrompt, { messageId: leadMessageId }), // 幂等投递首条脱敏需求消息
+        sendWithQueueBehavior(
+          (text, opts) => leadHandle.send(text, opts),
+          leadPrompt,
+          { messageId: leadMessageId },
+        ), // 幂等投递首条脱敏需求消息（显式 queue 防误打断）
         leadSendTimeoutMs, // 默认 20s
         "向 Lead 发送首条需求消息超时", // 超时说明
       ); // 结束 sendTask 包装
@@ -1667,7 +1688,11 @@ export async function resendLeadInitialPrompt( // 幂等重发已创建唯一 Le
     try { // 复用原唯一 Lead 与原固定 messageId 投递原脱敏 Prompt
       const agentHandle = deps.paseo.agents.ref(record.leadAgentId); // 仅按既有 ID 引用 Lead，绝不建第二个 Lead
       await withTimeout( // 施加 20s 投递超时
-        agentHandle.send(record.prompt, { messageId: record.messageId }), // 固定 messageId 幂等投递
+        sendWithQueueBehavior(
+          (text, opts) => agentHandle.send(text, opts),
+          record.prompt,
+          { messageId: record.messageId },
+        ), // 固定 messageId 幂等投递（显式 queue 防误打断）
         timeoutMs, // 默认 20s
         "重发 Lead 首条需求消息超时", // 超时说明
       ); // 结束投递

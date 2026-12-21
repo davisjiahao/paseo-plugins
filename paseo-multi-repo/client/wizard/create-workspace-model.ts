@@ -7,7 +7,7 @@ import {
   type CreateWorkspaceInput, // 引入多仓创建 RPC 入参类型
   type CreateWorkspaceOutput, // 引入多仓创建 RPC 返回类型
 } from "../../shared/schema"; // 从零宿主依赖共享 Schema 模块导入
-import type { SingleRepoIsolationMode } from "../store/ui-store"; // 引入持久化单仓隔离模式联合类型
+import type { LastMultiRepoSelection, SingleRepoIsolationMode } from "../store/ui-store"; // 引入持久化单仓隔离模式与上次多仓组合记忆类型
 import type { ProjectListItem } from "./add-project-model"; // 引入轻量项目描述符类型
 import {
   basenameOfPath, // 改动原因：导入路径末级名提取函数；业务背景：1-repo 容器通过 suggestUniqueAlias(basename(repoRoot) || displayName, []) 推导默认别名（TC-MRS001-15）；影响范围：create-workspace-model.ts
@@ -68,6 +68,7 @@ export interface CreateWorkspaceFormState<TProjectRef = unknown> { // 导出向�
   readonly advancedExpanded: boolean; // 高级设置折叠区当前是否处于展开态
   readonly saveAsSet: boolean; // 多仓模式下创建后是否保存为新的 Repository Set
   readonly newSetName: string; // 新模板名称输入（留空回退最终标题）
+  readonly partialTolerance?: boolean; // 可选单仓局部容错开关（仅显式为 true 时向后端附带 partialTolerance: true）
 } // 结束 CreateWorkspaceFormState 定义
 
 /**
@@ -615,7 +616,12 @@ export async function executeCreateWorkspaceSubmission<TProjectRef = unknown>(pa
   readonly form: CreateWorkspaceFormState<TProjectRef>; // 当前表单快照（只读，绝不原地修改）
   readonly branchStates: Readonly<Record<string, BranchQueryEntry>>; // 当前各仓分支查询状态
   readonly deps: CreateWorkspaceSubmissionDeps<TProjectRef>; // 注入的 SDK / RPC 副作用依赖
-  readonly retryOptions?: { readonly now?: Date; readonly nextSuffix?: () => string; readonly maxRetries?: number }; // 可选自动重试参数
+  readonly retryOptions?: {
+    readonly now?: Date;
+    readonly nextSuffix?: () => string;
+    readonly maxRetries?: number;
+    readonly partialTolerance?: boolean;
+  }; // 可选自动重试与局部容错参数
 }): Promise<CreateWorkspaceSubmissionResult> { // 返回结构化提交结果
   const { hostId, form, branchStates, deps, retryOptions } = params; // 解构参数
   const validation = validateCreateWorkspaceForm(form, branchStates); // 提交前统一校验表单准入
@@ -799,6 +805,8 @@ export async function executeCreateWorkspaceSubmission<TProjectRef = unknown>(pa
 
   while (true) { // 初次尝试 + 最多 maxRetries 次自动换 4 位后缀重试循环
     const reposPayload = buildMultiReposPayload(currentUnifiedBranch); // 构造本轮提交子仓清单
+    const usePartialTolerance =
+      (form.partialTolerance === true || retryOptions?.partialTolerance === true) && reposPayload.length >= 2;
     try { // 发起 createWorkspaceRpc
       const result = await deps.createMultiWorkspace(
         buildMultiRepoWorkspaceCreateInput({ // 构造标准化多仓 RPC 入参
@@ -806,6 +814,7 @@ export async function executeCreateWorkspaceSubmission<TProjectRef = unknown>(pa
           slug: currentSlug, // 本轮目录 slug
           selectedSetId: form.selectedSetId, // 保留套用模板 setId（含 1 仓模板）
           repos: reposPayload, // 子仓配置列表
+          ...(usePartialTolerance ? { partialTolerance: true } : {}), // 仅调用方显式开启时附带 partialTolerance: true，保持事务默认路径
         }),
       ); // 结束 RPC 调用
 
@@ -939,3 +948,51 @@ export function resolvePendingParamSetToApply<TSet extends { readonly id: string
   } // 结束单次幂等锁
   return input.repositorySets.find((item) => item.id === input.targetSetId) ?? null; // 仅在列表实际包含该模板时返回命中项，缺失时不锁死以便同步到达后自动套用
 } // 结束模板参数待套用判定函数
+
+/**
+ * Phase 1：根据 ui-store 记忆的 LastMultiRepoSelection 与当前可见项目元数据构造回填仓库草稿列表。
+ * 忽略已不存在的 projectId，保持记忆中的顺序与基准分支。
+ */
+export function buildDraftsFromLastMultiRepoSelection<TProjectRef = unknown>(params: {
+  readonly selection: LastMultiRepoSelection | null | undefined;
+  readonly availableProjects: ReadonlyArray<{
+    readonly projectRef?: TProjectRef;
+    readonly projectId: string;
+    readonly repoRoot: string;
+    readonly displayName: string;
+  }>;
+}): {
+  readonly drafts: SelectedRepoDraft<TProjectRef>[];
+  readonly missingCount: number;
+} {
+  const { selection, availableProjects } = params;
+  if (!selection || selection.projectIds.length === 0) {
+    return { drafts: [], missingCount: 0 };
+  }
+  const byId = new Map(availableProjects.map((p) => [p.projectId, p]));
+  const drafts: SelectedRepoDraft<TProjectRef>[] = [];
+  const usedAliases: string[] = [];
+  let missingCount = 0;
+
+  for (const projectId of selection.projectIds) {
+    const proj = byId.get(projectId);
+    if (!proj) {
+      missingCount += 1;
+      continue;
+    }
+    const alias = suggestUniqueAlias(basenameOfPath(proj.repoRoot) || proj.displayName, usedAliases);
+    usedAliases.push(alias);
+    const savedBase = selection.baseBranches[projectId]?.trim() || null;
+    drafts.push({
+      projectRef: proj.projectRef,
+      projectId: proj.projectId,
+      repoRoot: proj.repoRoot,
+      displayName: proj.displayName,
+      alias,
+      baseBranchOverride: savedBase,
+      branchOverride: null,
+    });
+  }
+
+  return { drafts, missingCount };
+}

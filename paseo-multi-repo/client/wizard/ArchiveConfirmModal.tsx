@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useQuery } from "@tanstack/react-query";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { usePaseo, useRpc, type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon, Loading, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { preArchiveCheckRpc } from "../../shared/rpc";
-import { canConfirmArchive } from "./archive-model";
+import {
+  canConfirmArchive,
+  evaluateArchiveConfirmGuard,
+  sortArchiveCheckRepos,
+} from "./archive-model";
 
 export { canConfirmArchive };
 
@@ -39,6 +43,7 @@ export function ArchiveConfirmModal({
 
   const [archiving, setArchiving] = useState(false);
   const [archiveError, setArchiveError] = useState(null as string | null);
+  const cancelBtnRef = useRef<View>(null);
 
   useEffect(() => {
     if (!open) {
@@ -56,13 +61,42 @@ export function ArchiveConfirmModal({
 
   const checkData = checkQuery.data;
   const isChecking = checkQuery.isLoading || checkQuery.isFetching;
-  // S3-cli fail-closed：检查中、检查失败或无检查数据时一律禁用确认按钮
-  const confirmEnabled = canConfirmArchive({
+  // S3-cli fail-closed + Phase 1 防误触：计算确认门禁、风险标记与焦点策略
+  const guard = evaluateArchiveConfirmGuard({
     isLoading: isChecking,
     isError: checkQuery.isError,
-    hasData: Boolean(checkData),
+    checkData,
     isArchiving: archiving,
   });
+  const confirmEnabled = guard.canConfirm;
+  const sortedRepos = checkData ? sortArchiveCheckRepos(checkData.repos) : [];
+
+  useEffect(() => {
+    if (!open || !guard.preferCancelFocus || Platform.OS !== "web") return;
+    const focusable = cancelBtnRef.current as unknown as { focus?: () => void } | null;
+    focusable?.focus?.();
+  }, [guard.preferCancelFocus, open]);
+
+  useEffect(() => {
+    if (!open || guard.allowEnterConfirm || Platform.OS !== "web") return;
+    const win = (globalThis as {
+      window?: {
+        addEventListener?: (type: string, listener: (event: { key?: string; preventDefault?: () => void; stopPropagation?: () => void }) => void, capture?: boolean) => void;
+        removeEventListener?: (type: string, listener: (event: { key?: string; preventDefault?: () => void; stopPropagation?: () => void }) => void, capture?: boolean) => void;
+      };
+    }).window;
+    if (!win?.addEventListener || !win?.removeEventListener) return;
+    const onKeyDown = (event: { key?: string; preventDefault?: () => void; stopPropagation?: () => void }) => {
+      if (event.key === "Enter") {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+      }
+    };
+    win.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      win.removeEventListener?.("keydown", onKeyDown, true);
+    };
+  }, [guard.allowEnterConfirm, open]);
 
   const handleConfirmArchive = useCallback(async () => {
     // 二次守卫：即使通过异常交互绕过按钮 disabled，也拒绝在未就绪状态下归档
@@ -208,7 +242,7 @@ export function ArchiveConfirmModal({
               </View>
 
               <View style={styles.tableCard}>
-                {checkData.repos.map((repo) => {
+                {sortedRepos.map((repo) => {
                   // S3-cli: 汇总 Batch A 全部新增安全诊断告警标签，明确告知保留原因
                   const diagnosticNotes: string[] = [];
                   if (repo.unpushedUnknown) {
@@ -313,16 +347,35 @@ export function ArchiveConfirmModal({
 
           <View style={styles.footer}>
             <Pressable
+              ref={cancelBtnRef}
+              accessibilityRole="button"
+              accessibilityLabel="取消归档"
               onPress={() => onOpenChange(false)}
               disabled={archiving}
               style={[
                 styles.footerBtn,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                {
+                  borderColor: guard.preferCancelFocus ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: guard.preferCancelFocus
+                    ? `${theme.colors.accent}18`
+                    : theme.colors.surface1,
+                },
               ]}
             >
-              <Text style={[styles.footerBtnText, { color: theme.colors.foreground }]}>取消</Text>
+              <Text
+                style={[
+                  styles.footerBtnText,
+                  {
+                    color: guard.preferCancelFocus ? theme.colors.accent : theme.colors.foreground,
+                  },
+                ]}
+              >
+                取消
+              </Text>
             </Pressable>
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="确认归档"
               onPress={() => {
                 void handleConfirmArchive();
               }}

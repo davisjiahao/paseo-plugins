@@ -21,6 +21,7 @@ import { isRetryableSlugOrBranchConflictError } from "../client/wizard/repo-util
 import {
   MULTI_REPO_AGENTS_FILENAME, // 改动原因：导入根目录受管引导文件名常量；业务背景：校验方案 C 受管 AGENTS.md 文件名与归档清理行为；影响范围：provisioner.test.ts
   MULTI_REPO_META_FILENAME,
+  archiveWorkspaceWithConfirmation,
   attachRepo,
   buildManagedAgentsMd, // 改动原因：导入受管 AGENTS.md 静态模板构造函数；业务背景：验证生成内容精确匹配受管版本；影响范围：provisioner.test.ts
   cleanupArchivedMultiRepo,
@@ -28,6 +29,7 @@ import {
   detachRepo,
   evaluateRepoArchiveSafety, // 改动原因：导入归档安全判定入口以直测索引回退；业务背景：CR-Fix P1-2a/P1-2c 空索引与非 stage-0 回退门禁；影响范围：tests/provisioner.test.ts
   evaluateRepoDetachSafety, // 改动原因：导入双维度成员卸载安全判定函数；业务背景：TC-MRS001-05 验证领先 baseBranch 不因 upstream 短路；影响范围：tests/provisioner.test.ts
+  extractInheritableExternalMetadata,
   isUnmodifiedManagedAgentsMd, // 改动原因：导入受管 AGENTS.md 未修改校验函数；业务背景：验证 CRLF 归一化与修改检测；影响范围：provisioner.test.ts
   isUnmodifiedManagedAgentsMdFile, // 改动原因：导入 1 MiB 流式校验函数；业务背景：验证 TC-MRA001-25 有界流式校验与超限销毁流行为；影响范围：tests/provisioner.test.ts
   listBranches,
@@ -1709,6 +1711,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
   // 改动原因：新增 MRA-001 T1 用例 25（TC-MRA001-41）；业务背景：验证 createMultiRepoWorkspace 在 workspaces.create 成功后 setMetadata 抛错时同时执行本地回滚与宿主 archive() 补偿；影响范围：createMultiRepoWorkspace
   await t.test("25. MRA-001 TC-MRA001-41: workspaces.create 成功后 setMetadata 失败触发本地回滚与宿主 archive() 补偿", async () => { // 验证宿主补偿路径
     const archivedIds: string[] = []; // 记录宿主 archive() 被调用的工作区 ID
+    const archiveArgs: unknown[] = []; // 记录宿主 archive() 收到的参数，校验补偿传入 { force: true }
     const apiWithMetaFail: ProvisionerPaseoApi = { // 构造 create 不返回 metadata 且 setMetadata 抛错的 mock
       workspaces: { // 工作区命名空间
         async create(createOpts) { // 返回已创建句柄但 metadata 为空以触发补写 setMetadata
@@ -1720,8 +1723,9 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
             async setMetadata() { // 模拟 setMetadata 抛错
               throw new Error("simulated setMetadata failure"); // 抛错进入回滚与宿主补偿
             }, // 结束 setMetadata
-            async archive() { // 记录宿主补偿调用
+            async archive(options?: unknown) { // 记录宿主补偿调用与参数
               archivedIds.push(id); // 登记被归档补偿的 ID
+              archiveArgs.push(options); // 记录传入参数
               return { workspaceId: id, error: null }; // 真实宿主以同 ID 和空错误确认成功
             }, // 结束 archive
           }; // 结束句柄
@@ -1744,6 +1748,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
       /simulated setMetadata failure/, // 断言原始错误上抛
     ); // 结束失败断言
     assert.deepEqual(archivedIds, ["ws-meta-fail-1"], "setMetadata 失败必须精确调用一次宿主 archive() 补偿"); // 断言宿主补偿被调用
+    assert.deepEqual(archiveArgs, [{ force: true }], "建区失败补偿归档必须向 handle.archive 传入 { force: true }"); // 断言传入 force: true 防止 workspace.archive.before 拦截回滚
     await assert.rejects(() => fs.access(expectedRoot), "本地聚合目录必须回滚删除"); // 断言本地目录清空
     assert.equal((await runGit(repoA, ["branch", "--list", "feat/mra-meta-fail"])).trim(), "", "本地自建分支必须回滚删除"); // 断言自建分支清空
   }); // 结束用例 25
@@ -4518,3 +4523,470 @@ test("CR-Fix R2: 锁内末尾 HEAD 核验、单进程原子引用快照、无上
     } // 结束沙箱清理
   }); // 结束 detached HEAD 锁内基准回退用例
 }); // 结束 CR-Fix R2 回归测试
+
+test("archiveWorkspaceWithConfirmation: 补偿归档向 handle.archive 与 workspaces.archive 传入 { force: true } 并维持严格确认门禁", async () => {
+  // 正例 1：优先调用 handle.archive({ force: true })
+  const handleCalls: unknown[] = [];
+  const nsCalls: Array<[string, unknown]> = [];
+  await archiveWorkspaceWithConfirmation(
+    {
+      async archive(id: string, options?: unknown) {
+        nsCalls.push([id, options]);
+        return { workspaceId: id, error: null };
+      },
+    },
+    {
+      id: "ws-force-handle",
+      async archive(options?: unknown) {
+        handleCalls.push(options);
+        return { workspaceId: "ws-force-handle", error: null };
+      },
+    },
+  );
+  assert.deepEqual(handleCalls, [{ force: true }]);
+  assert.deepEqual(nsCalls, []);
+
+  // 正例 2：无 handle.archive 时回退 workspaces.archive(id, { force: true })
+  const nsFallbackCalls: Array<[string, unknown]> = [];
+  await archiveWorkspaceWithConfirmation(
+    {
+      async archive(id: string, options?: unknown) {
+        nsFallbackCalls.push([id, options]);
+        return { workspaceId: id, error: null };
+      },
+    },
+    { id: "ws-force-ns" },
+  );
+  assert.deepEqual(nsFallbackCalls, [["ws-force-ns", { force: true }]]);
+
+  // 反例 1：handle 与 workspaces 均无 archive 方法必须报错
+  await assert.rejects(
+    () => archiveWorkspaceWithConfirmation({}, { id: "ws-no-fn" }),
+    /宿主未提供工作区归档补偿接口/,
+  );
+
+  // 反例 2：空回包（void / undefined）必须报错
+  await assert.rejects(
+    () =>
+      archiveWorkspaceWithConfirmation(
+        {},
+        {
+          id: "ws-void",
+          async archive() {
+            return undefined;
+          },
+        },
+      ),
+    /缺少确认返回/,
+  );
+
+  // 反例 3：workspaceId 不匹配必须报错
+  await assert.rejects(
+    () =>
+      archiveWorkspaceWithConfirmation(
+        {},
+        {
+          id: "ws-expected",
+          async archive() {
+            return { workspaceId: "ws-other", error: null };
+          },
+        },
+      ),
+    /返回工作区 ID 不匹配/,
+  );
+
+  // 反例 4：宿主返回非 null error（如被未强制放行的 hook 拦截）必须报错
+  await assert.rejects(
+    () =>
+      archiveWorkspaceWithConfirmation(
+        {},
+        {
+          id: "ws-hook-err",
+          async archive() {
+            return { workspaceId: "ws-hook-err", error: "blocked by workspace.archive.before" };
+          },
+        },
+      ),
+    /blocked by workspace\.archive\.before/,
+  );
+});
+
+test("extractInheritableExternalMetadata: 通用提取外部 metadata、排除保留键与 null/undefined、深拷贝隔离并安全跳过循环引用", () => {
+  assert.deepEqual(extractInheritableExternalMetadata(null), {});
+  assert.deepEqual(extractInheritableExternalMetadata(undefined), {});
+  assert.deepEqual(extractInheritableExternalMetadata({}), {});
+
+  const nestedBadge = {
+    "issue-tracker": {
+      label: "PROJ-42",
+      tone: "info",
+      panelId: "issue-tracker/detail",
+    },
+  };
+  const cyclic: Record<string, unknown> = { name: "loop" };
+  cyclic.self = cyclic;
+
+  const sourceMetadata: Record<string, unknown> = {
+    "tracker.issueId": "PROJ-42",
+    "paseo.externalBadges": nestedBadge,
+    multiRepo: { version: 1 },
+    requirementContext: { version: 1, summary: "reserved" },
+    multiRepoRole: "lead",
+    multiRepoWorkspaceId: "ws-old",
+    nullableField: null,
+    undefinedField: undefined,
+    cyclicField: cyclic,
+    fnField: () => "ignored",
+  };
+
+  const inherited = extractInheritableExternalMetadata(sourceMetadata);
+  assert.deepEqual(inherited, {
+    "tracker.issueId": "PROJ-42",
+    "paseo.externalBadges": {
+      "issue-tracker": {
+        label: "PROJ-42",
+        tone: "info",
+        panelId: "issue-tracker/detail",
+      },
+    },
+  });
+
+  // 验证深拷贝隔离：修改源嵌套对象不影响提取结果
+  nestedBadge["issue-tracker"].label = "MUTATED-99";
+  assert.equal(
+    ((inherited["paseo.externalBadges"] as Record<string, Record<string, unknown>>)["issue-tracker"] as Record<string, unknown>).label,
+    "PROJ-42",
+  );
+
+  // 边界硬化：跳过 __proto__ / constructor / prototype 特殊键以及 NaN / Infinity（经 JSON 会退化为 null）
+  const hostileMetadata = Object.assign(
+    JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad","tracker.issueId":"PROJ-77"}') as Record<string, unknown>,
+    {
+      nanField: Number.NaN,
+      posInfField: Number.POSITIVE_INFINITY,
+      negInfField: Number.NEGATIVE_INFINITY,
+    },
+  );
+  const hardened = extractInheritableExternalMetadata(hostileMetadata);
+  assert.equal(Object.getPrototypeOf(hardened), Object.prototype, "返回对象原型不得被 __proto__ 污染");
+  assert.equal((hardened as Record<string, unknown>).polluted, undefined);
+  assert.deepEqual(hardened, { "tracker.issueId": "PROJ-77" });
+});
+
+test("upgradeSingleWorkspaceToMultiRepo: 继承原单仓外部 metadata（深拷贝隔离）、支持 setMetadata 兜底补写与空 metadata 零回归", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "mr-upgrade-ext-meta-"));
+  t.after(() => fs.rm(sandbox, { recursive: true, force: true }));
+
+  const repoA = await initRealGitRepo(path.join(sandbox, "repo-a"));
+  const repoB = await initRealGitRepo(path.join(sandbox, "repo-b"));
+  const baseDir = path.join(sandbox, "multi-workspaces");
+  const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir: baseDir });
+
+  // 场景 1：原单仓含外部键 + 保留键 + null/undefined + 循环引用 -> 新多仓继承外部键且深拷贝隔离
+  await t.test("正常继承外部键并排除保留键与 null/undefined/循环引用", async () => {
+    const mock = createMockPaseoApi();
+    const sharedBadges = {
+      "issue-tracker": {
+        label: "PROJ-42",
+        tone: "info",
+        panelId: "issue-tracker/detail",
+      },
+    };
+    const cyclic: Record<string, unknown> = { marker: "cycle" };
+    cyclic.self = cyclic;
+
+    mock.store.set("ws-src-ext", {
+      id: "ws-src-ext",
+      directory: repoA,
+      metadata: {
+        "tracker.issueId": "PROJ-42",
+        "paseo.externalBadges": sharedBadges,
+        requirementContext: { version: 1 },
+        multiRepoRole: "service-worker",
+        emptyNull: null,
+        emptyUndef: undefined,
+        cyclicBad: cyclic,
+      },
+    });
+
+    const result = await upgradeSingleWorkspaceToMultiRepo(mock.api, settings, {
+      sourceWorkspaceId: "ws-src-ext",
+      title: "Inherited External Metadata",
+      slug: "upgrade-inherit-ext",
+      sourceAlias: "svc-a",
+      sourceBranch: "feat/upgrade-ext-a",
+      additionalRepos: [
+        {
+          projectId: "proj-b",
+          repoRoot: repoB,
+          alias: "svc-b",
+          baseBranch: "main",
+          branch: "feat/upgrade-ext-b",
+        },
+      ],
+      handoff: { enabled: false },
+    });
+
+    const createdRecord = mock.store.get(result.workspaceId);
+    assert.ok(createdRecord, "新多仓应写入 mock store");
+    assert.ok(createdRecord.metadata.multiRepo, "新多仓必须包含 multiRepo 元数据");
+    assert.equal(createdRecord.metadata["tracker.issueId"], "PROJ-42");
+    assert.deepEqual(createdRecord.metadata["paseo.externalBadges"], {
+      "issue-tracker": {
+        label: "PROJ-42",
+        tone: "info",
+        panelId: "issue-tracker/detail",
+      },
+    });
+    assert.equal("requirementContext" in createdRecord.metadata, false);
+    assert.equal("multiRepoRole" in createdRecord.metadata, false);
+    assert.equal("emptyNull" in createdRecord.metadata, false);
+    assert.equal("emptyUndef" in createdRecord.metadata, false);
+    assert.equal("cyclicBad" in createdRecord.metadata, false);
+
+    // 验证深拷贝隔离：修改原单仓 metadata 嵌套结构不影响新多仓
+    sharedBadges["issue-tracker"].label = "PROJ-999";
+    assert.equal(
+      ((createdRecord.metadata["paseo.externalBadges"] as Record<string, Record<string, unknown>>)["issue-tracker"] as Record<string, unknown>).label,
+      "PROJ-42",
+    );
+  });
+
+  // 场景 2：模拟宿主 workspaces.create 忽略 metadata 或漏掉外部键，触发 setMetadata 兜底完整补写
+  await t.test("宿主 create 忽略 metadata 时通过 setMetadata 兜底完整补写 multiRepo 与外部键", async () => {
+    let setMetadataCalls = 0;
+    let persistedTargetMeta: Record<string, unknown> = {};
+    const dropMetadataApi: ProvisionerPaseoApi = {
+      workspaces: {
+        async create(options) {
+          const dir = options.source?.kind === "directory" ? options.source.path : null;
+          // 刻意丢弃 options.metadata，模拟旧版/部分宿主不透传 create.metadata
+          return {
+            id: "ws-new-fallback",
+            directory: dir,
+            metadata: null,
+            async setMetadata(patch) {
+              setMetadataCalls += 1;
+              persistedTargetMeta = { ...persistedTargetMeta, ...patch };
+            },
+          };
+        },
+        ref(id) {
+          if (id === "ws-src-drop") {
+            return {
+              id,
+              directory: repoA,
+              metadata: {
+                "tracker.issueId": "PROJ-88",
+                "paseo.externalBadges": {
+                  "issue-tracker": { label: "PROJ-88", tone: "good" },
+                },
+                multiRepoRole: "should-strip",
+              },
+              async refresh() {
+                return {
+                  directory: repoA,
+                  metadata: {
+                    "tracker.issueId": "PROJ-88",
+                    "paseo.externalBadges": {
+                      "issue-tracker": { label: "PROJ-88", tone: "good" },
+                    },
+                    multiRepoRole: "should-strip",
+                  },
+                };
+              },
+              async setMetadata() {
+                throw new Error("源单仓严禁被写入");
+              },
+            };
+          }
+          return {
+            id,
+            directory: null,
+            metadata: persistedTargetMeta,
+            async refresh() {
+              return { directory: null, metadata: persistedTargetMeta };
+            },
+            async setMetadata(patch) {
+              setMetadataCalls += 1;
+              persistedTargetMeta = { ...persistedTargetMeta, ...patch };
+            },
+          };
+        },
+      },
+    };
+
+    const result = await upgradeSingleWorkspaceToMultiRepo(dropMetadataApi, settings, {
+      sourceWorkspaceId: "ws-src-drop",
+      title: "Fallback Metadata Copy",
+      slug: "upgrade-fallback-ext",
+      sourceAlias: "svc-a",
+      sourceBranch: "feat/upgrade-fallback-a",
+      additionalRepos: [
+        {
+          projectId: "proj-b",
+          repoRoot: repoB,
+          alias: "svc-b",
+          baseBranch: "main",
+          branch: "feat/upgrade-fallback-b",
+        },
+      ],
+      handoff: { enabled: false },
+    });
+
+    assert.equal(result.workspaceId, "ws-new-fallback");
+    assert.equal(setMetadataCalls, 1, "宿主 create 丢弃 metadata 时应调用 setMetadata 兜底补写 1 次");
+    assert.ok(persistedTargetMeta.multiRepo, "兜底补写必须包含 multiRepo");
+    assert.equal(persistedTargetMeta["tracker.issueId"], "PROJ-88");
+    assert.deepEqual(persistedTargetMeta["paseo.externalBadges"], {
+      "issue-tracker": { label: "PROJ-88", tone: "good" },
+    });
+    assert.equal("multiRepoRole" in persistedTargetMeta, false);
+  });
+
+  // 场景 3：原单仓无 metadata（null / undefined / {}）时零回归
+  await t.test("原单仓无 metadata（null / undefined / {}）时升级零回归", async () => {
+    const cases: Array<{ readonly name: string; readonly meta: Record<string, unknown> | null | undefined }> = [
+      { name: "null", meta: null },
+      { name: "undefined", meta: undefined },
+      { name: "empty", meta: {} },
+    ];
+    for (const item of cases) {
+      let createdMeta: Record<string, unknown> | undefined;
+      const api: ProvisionerPaseoApi = {
+        workspaces: {
+          async create(options) {
+            createdMeta = options.metadata as Record<string, unknown> | undefined;
+            return {
+              id: `ws-new-${item.name}`,
+              directory: options.source?.kind === "directory" ? options.source.path : null,
+              metadata: createdMeta ?? null,
+              async setMetadata(patch) {
+                createdMeta = { ...(createdMeta ?? {}), ...patch };
+              },
+            };
+          },
+          ref(id) {
+            return {
+              id,
+              directory: repoA,
+              metadata: item.meta ?? null,
+              async refresh() {
+                return { directory: repoA, metadata: item.meta ?? null };
+              },
+              async setMetadata() {
+                throw new Error("源单仓严禁被写入");
+              },
+            };
+          },
+        },
+      };
+
+      const res = await upgradeSingleWorkspaceToMultiRepo(api, settings, {
+        sourceWorkspaceId: `ws-src-${item.name}`,
+        title: `No Meta ${item.name}`,
+        slug: `upgrade-nometa-${item.name}`,
+        sourceAlias: "svc-a",
+        sourceBranch: `feat/upgrade-nometa-${item.name}-a`,
+        additionalRepos: [
+          {
+            projectId: "proj-b",
+            repoRoot: repoB,
+            alias: "svc-b",
+            baseBranch: "main",
+            branch: `feat/upgrade-nometa-${item.name}-b`,
+          },
+        ],
+        handoff: { enabled: false },
+      });
+
+      assert.equal(res.workspaceId, `ws-new-${item.name}`);
+      assert.deepEqual(Object.keys(createdMeta ?? {}), ["multiRepo"]);
+    }
+  });
+
+  // 场景 4：宿主 workspaces.create 保留 multiRepo 但将外部键置为 null 时，仍须触发 setMetadata 兜底补写
+  await t.test("宿主 create 将继承外部键置为 null 时触发 setMetadata 补写", async () => {
+    let setMetadataCalls = 0;
+    let persistedMeta: Record<string, unknown> = {};
+    const nullifiedExternalKeyApi: ProvisionerPaseoApi = {
+      workspaces: {
+        async create(options) {
+          const passedMeta = (options.metadata ?? {}) as Record<string, unknown>;
+          persistedMeta = {
+            multiRepo: passedMeta.multiRepo,
+            "tracker.issueId": null,
+          };
+          return {
+            id: "ws-new-nullified",
+            directory: options.source?.kind === "directory" ? options.source.path : null,
+            metadata: persistedMeta,
+            async setMetadata(patch) {
+              setMetadataCalls += 1;
+              persistedMeta = { ...persistedMeta, ...patch };
+            },
+          };
+        },
+        ref(id) {
+          if (id === "ws-src-nullified") {
+            return {
+              id,
+              directory: repoA,
+              metadata: {
+                "tracker.issueId": "PROJ-404",
+                nanIgnored: Number.NaN,
+              },
+              async refresh() {
+                return {
+                  directory: repoA,
+                  metadata: {
+                    "tracker.issueId": "PROJ-404",
+                    nanIgnored: Number.NaN,
+                  },
+                };
+              },
+              async setMetadata() {
+                throw new Error("源单仓严禁被写入");
+              },
+            };
+          }
+          return {
+            id,
+            directory: null,
+            metadata: persistedMeta,
+            async refresh() {
+              return { directory: null, metadata: persistedMeta };
+            },
+            async setMetadata(patch) {
+              setMetadataCalls += 1;
+              persistedMeta = { ...persistedMeta, ...patch };
+            },
+          };
+        },
+      },
+    };
+
+    const result = await upgradeSingleWorkspaceToMultiRepo(nullifiedExternalKeyApi, settings, {
+      sourceWorkspaceId: "ws-src-nullified",
+      title: "Nullified External Key Recovery",
+      slug: "upgrade-nullified-ext",
+      sourceAlias: "svc-a",
+      sourceBranch: "feat/upgrade-nullified-a",
+      additionalRepos: [
+        {
+          projectId: "proj-b",
+          repoRoot: repoB,
+          alias: "svc-b",
+          baseBranch: "main",
+          branch: "feat/upgrade-nullified-b",
+        },
+      ],
+      handoff: { enabled: false },
+    });
+
+    assert.equal(result.workspaceId, "ws-new-nullified");
+    assert.equal(setMetadataCalls, 1, "外部继承键被宿主置为 null 时必须调用 setMetadata 兜底补写 1 次");
+    assert.equal(persistedMeta["tracker.issueId"], "PROJ-404");
+    assert.equal("nanIgnored" in persistedMeta, false);
+  });
+});

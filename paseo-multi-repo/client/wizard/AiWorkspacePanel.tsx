@@ -41,6 +41,8 @@ import {
   canSubmitPlan, // 衍生选择器：是否允许提交规划
   createAiJobId, // 生成客户端唯一任务 ID
   getPostCommitLeadBanner, // 衍生选择器：分界点后 Lead 非阻断告警文案
+  isPureExternalLinkRequirement, // 纯外链前置温和提示判定纯函数
+  shouldDelegateWorkspaceNavigationToPlanningPanel, // 区分 openPanel 自带跳转与 workspaceLayout 仅开面板场景
   shouldRoutePlanningToScreen, // MRA-002：区分桌面面板模式与移动/紧凑 Screen 模式
   validateRequirementText, // R-01 需求文本校验函数
   type AiWorkspaceAction, // 六态状态机动作联合类型
@@ -343,6 +345,8 @@ export interface AiWorkspacePanelProps { // AI 向导主面板 Props（状态由
   readonly focusRequestSeq?: number; // 改动原因：新增单调聚焦请求序号（QA-P1-01）；业务背景：侧栏与 Command Center 首次打开或重入 AI 模式时可靠触发需求框自动聚焦；影响范围：AiWorkspacePanel.tsx、CreateWorkspaceScreen.tsx
   readonly navigatedWorkspaceIdRef?: MutableRefObject<string | null>; // 改动原因：接收父级提升的自动导航防重 Ref（CR-P1-02）；业务背景：完成态下切换模式再切回不重复触发自动导航；影响范围：AiWorkspacePanel.tsx、CreateWorkspaceScreen.tsx
   readonly layout?: PluginScreenProps["layout"]; // 改动原因：透传宿主 layout 供 compact/移动端路由规划 Screen（CR P1-7）
+  /** 可选：桌面端规划面板打开动作是否自带工作区路由跳转（默认 true 保持 Paseo 0.18.x 与单测兼容）。 */
+  readonly planningPanelNavigatesWorkspace?: boolean;
   readonly onOpenPlanningPanel?: (
     workspaceId: string,
     options?: {
@@ -352,6 +356,8 @@ export interface AiWorkspacePanelProps { // AI 向导主面板 Props（状态由
       readonly hostId?: string;
     },
   ) => void; // 改动原因：接收 MRA-002 打开工作区规划面板回调；业务背景：提交后秒建空多仓并直达独立规划面板；影响范围：AiWorkspacePanel.tsx、CreateWorkspaceScreen.tsx
+  /** 可选：同步通知父级 CreateWorkspaceScreen 提交创建状态，用于锁定顶部模式 Tab 防误触。 */
+  readonly onStartingSessionChange?: (starting: boolean) => void;
 } // 结束主面板 Props
 
 interface WebFocusableElementLike { // 改动原因：定义无 DOM lib 依赖的最小 Web 元素聚焦接口（QA-P1-01）；业务背景：tsconfig 未启用 dom lib，通过结构化接口经 globalThis 安全执行 Web 聚焦；影响范围：AiWorkspacePanel.tsx
@@ -450,12 +456,14 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
   theme, // 主题
   host, // 当前主机
   layout, // 宿主布局（桌面端 vs compact/移动端）
+  planningPanelNavigatesWorkspace = true,
   navigation, // 宿主导航
   projectRefs, // 已注册项目引用
   aiSettings, // 主机级 AI 默认设置
   focusRequestSeq = 0, // 改动原因：接收外部聚焦触发序号（QA-P1-01）；业务背景：重入 AI 模式时同步补焦；影响范围：AiWorkspacePanel.tsx
   navigatedWorkspaceIdRef: externalNavigatedWorkspaceIdRef, // 改动原因：接入父级防重导航 Ref（CR-P1-02）；业务背景：切模式切回时不重复触发自动导航；影响范围：AiWorkspacePanel.tsx
   onOpenPlanningPanel, // 改动原因：解构 MRA-002 独立规划面板打开回调；业务背景：秒建工作区后同步切换工作区与右侧规划面板；影响范围：AiWorkspacePanel.tsx
+  onStartingSessionChange,
 }: AiWorkspacePanelProps) { // 组件主体开始
   const paseo = usePaseo(); // 读取宿主 Paseo API 用于加载可用 Provider/Profile
   const queryClient = useQueryClient(); // 用于秒建空多仓后立即失效侧栏列表缓存
@@ -470,6 +478,16 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
   const [addRepoPickerOpen, setAddRepoPickerOpen] = useState(false); // 预览页「添加已注册仓库」展开态
   const [startingSessionPlan, setStartingSessionPlan] = useState(false); // MRA-002 秒建提交中状态
   const startingSessionRef = useRef(false); // 同步防重入提交锁
+
+  useEffect(() => {
+    onStartingSessionChange?.(startingSessionPlan);
+  }, [onStartingSessionChange, startingSessionPlan]);
+
+  useEffect(() => {
+    return () => {
+      onStartingSessionChange?.(false);
+    };
+  }, [onStartingSessionChange]);
 
   // 遵循 async-ui-stale-write-guard：记录挂载状态、需求输入框 Ref 与已自动跳转工作区 ID 防重复导航（CR-P1-02：活跃订阅快照与 watcher 已提升至 AiJobSubscriptionHost）
   const mountedRef = useRef(true); // 挂载守卫 Ref
@@ -618,10 +636,15 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
       void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
       const target = buildOpenWorkspaceTarget(result.workspaceId, host.id);
       const useScreenMode = shouldRoutePlanningToScreen(layout);
+      const shouldNavigateViaPanel = shouldDelegateWorkspaceNavigationToPlanningPanel({
+        useScreenMode,
+        hasOpenPlanningPanel: Boolean(onOpenPlanningPanel),
+        planningPanelNavigatesWorkspace,
+      });
       if (target) {
         navigatedWorkspaceIdRef.current = target.workspaceId;
-        // 改动原因：桌面端统一由 openPanel 完成单次工作区导航与开面板，避免 openWorkspace + openPanel 双发 POP_TO 触发 Expo Router history.go(-1) 回弹竞态（TC-MRA002-04）
-        if (useScreenMode || !onOpenPlanningPanel) {
+        // 仅在宿主 openPanel 自带跳转（Paseo 0.18.x）时跳过 openWorkspace；Paseo 0.19+/0.22.1 workspaceLayout 仅开面板不跳转
+        if (!shouldNavigateViaPanel) {
           navigation?.openWorkspace(target);
         }
       }
@@ -629,7 +652,7 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
       onOpenPlanningPanel?.(result.workspaceId, {
         defer: true,
         layout,
-        navigateViaPanel: !useScreenMode,
+        navigateViaPanel: shouldNavigateViaPanel,
         hostId: host.id,
       });
       dispatch({ type: "SET_REQUIREMENT_TEXT", text: "" });
@@ -649,6 +672,7 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
     navigatedWorkspaceIdRef,
     navigation,
     onOpenPlanningPanel,
+    planningPanelNavigatesWorkspace,
     queryClient,
     startSessionPlanningRpc,
     state.plannerProfileIdOverride,
@@ -727,6 +751,10 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
   ); // 结束打开回调
 
   const reqValidation = useMemo(() => validateRequirementText(state.requirementText), [state.requirementText]); // 实时计算需求文本长度与合法性
+  const isPureExternalLink = useMemo(
+    () => isPureExternalLinkRequirement(state.requirementText),
+    [state.requirementText],
+  );
   const submitPlanEnabled = canSubmitPlan(state) && !startingSessionPlan; // 是否可提交规划（含秒建提交中防重）
   const confirmCreateEnabled = canConfirmProvision(state); // 是否可确认创建
   const resendLeadEnabled = canResendLead(state); // 是否可重发 Lead
@@ -811,7 +839,7 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
 
   return ( // 渲染 AI 工作区向导主视图（活跃规划/落盘订阅已提升至外层 AiJobSubscriptionHost，切换模式不卸载，CR-P1-02）
     <View style={styles.rootStack} testID="ai-workspace-panel">
-      {/* 阶段 1：InputReady（需求输入、免确认开关与可选 Profile 覆写） */}
+      {/* 阶段 1：InputReady（3 步秒建流程条、需求输入、纯外链实时提醒与只读 Planner Profile） */}
       {state.phase === "InputReady" ? (
         <View
           style={[
@@ -838,14 +866,52 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
             </Text>
           </View>
 
+          {/* 3 步秒建流程条 */}
+          <View
+            testID="ai-flow-strip"
+            style={[
+              styles.flowStrip,
+              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+            ]}
+          >
+            <View style={styles.flowStep}>
+              <View style={[styles.flowStepNum, { backgroundColor: `${theme.colors.accent}20` }]}>
+                <Text style={[styles.flowStepNumText, { color: theme.colors.accent }]}>1</Text>
+              </View>
+              <View style={styles.flexOne}>
+                <Text style={[styles.flowStepTitle, { color: theme.colors.foreground }]}>秒建规划区</Text>
+                <Text style={[styles.miniText, { color: theme.colors.foregroundMuted }]}>不阻塞弹窗，立即打开对话</Text>
+              </View>
+            </View>
+            <View style={styles.flowStep}>
+              <View style={[styles.flowStepNum, { backgroundColor: `${theme.colors.accent}20` }]}>
+                <Text style={[styles.flowStepNumText, { color: theme.colors.accent }]}>2</Text>
+              </View>
+              <View style={styles.flexOne}>
+                <Text style={[styles.flowStepTitle, { color: theme.colors.foreground }]}>只读出提案</Text>
+                <Text style={[styles.miniText, { color: theme.colors.foregroundMuted }]}>仅读仓/查数，不改代码</Text>
+              </View>
+            </View>
+            <View style={styles.flowStep}>
+              <View style={[styles.flowStepNum, { backgroundColor: `${theme.colors.accent}20` }]}>
+                <Text style={[styles.flowStepNumText, { color: theme.colors.accent }]}>3</Text>
+              </View>
+              <View style={styles.flexOne}>
+                <Text style={[styles.flowStepTitle, { color: theme.colors.foreground }]}>确认后开工</Text>
+                <Text style={[styles.miniText, { color: theme.colors.foregroundMuted }]}>拉仓建分支，或直接解锁对话</Text>
+              </View>
+            </View>
+          </View>
+
           <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
-            粘贴需求说明、单号或文档链接，只读 Planner 将自动分析涉及仓库、基线与工作分支并完成确定性预检。
+            粘贴需求说明、单号或文档链接后，将立即创建规划工作区并启动只读规划对话，确认提案后再拉取代码仓。
           </Text>
 
           <TextInput
             ref={requirementInputRef} // 改动原因：绑定需求输入框 Ref（QA-P1-01）；业务背景：供挂载/切入 AI 模式自动调用 focus()；影响范围：AiWorkspacePanel.tsx
             autoFocus // 改动原因：声明原生/Web 首帧自动聚焦提示（QA-P1-01）；业务背景：配合 useEffect 帧后兜底确保直达 AI 模式即刻可输入；影响范围：AiWorkspacePanel.tsx
             testID="ai-requirement-input" // 供 T5 E2E 定位的稳定标识
+            editable={!startingSessionPlan}
             value={state.requirementText} // 受控需求草稿（切 Tab/取消/失败均保留）
             onChangeText={(text) => dispatch({ type: "SET_REQUIREMENT_TEXT", text })} // 同步草稿
             multiline // 支持多行长需求粘贴
@@ -859,6 +925,7 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
                 borderColor: reqValidation.code === "too_long" ? theme.colors.statusDanger : theme.colors.border, // 边框色
                 backgroundColor: theme.colors.surface0, // 底色
                 color: theme.colors.foreground, // 文字色
+                opacity: startingSessionPlan ? 0.65 : 1,
               },
             ]}
           />
@@ -869,37 +936,31 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
             </Text>
           ) : null}
 
-          {/* 免确认全自动直建开关（默认关闭；存在阻断或外链失败时服务端仍强制降级停留预览页） */}
-          <View
-            style={[
-              styles.innerBox, // 内嵌配置块
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }, // 底色
-            ]}
-          >
-            <View style={styles.switchRow}>
-              <View style={styles.flexOne}>
-                <Text style={[styles.itemTitle, { color: theme.colors.foreground }]}>
-                  规划无阻断时自动创建工作区
-                </Text>
-                <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
-                  默认关闭，先进入预览页确认；开启后仅在 0 阻断且 0 外链失败时免确认直建
-                </Text>
-              </View>
-              <Switch
-                testID="ai-auto-create-switch" // 供 T5 E2E 定位的开关标识
-                accessibilityLabel="规划无阻断时自动创建工作区" // 无障碍名称
-                value={state.autoCreate} // 受控开关值
-                onValueChange={(value) => dispatch({ type: "SET_AUTO_CREATE", value })} // 更新开关态
-              />
+          {/* 纯外链实时前置温和提醒（不阻断提交） */}
+          {isPureExternalLink ? (
+            <View
+              testID="ai-pure-link-hint"
+              style={[
+                styles.alertBanner,
+                {
+                  borderColor: theme.colors.statusWarning,
+                  backgroundColor: `${theme.colors.statusWarning}14`,
+                },
+              ]}
+            >
+              <Icon name="AlertTriangle" size={15} color={theme.colors.statusWarning} />
+              <Text style={[styles.itemHint, { color: theme.colors.statusWarning, flex: 1 }]}>
+                检测到仅包含外部链接：若文档受内网登录态限制可能无法自动读取，建议顺手补 1～2 句涉及服务或背景说明（不阻断提交，仍可直接开始）。
+              </Text>
             </View>
-          </View>
+          ) : null}
 
-          {/* 折叠式高级覆写（Planner / Lead Profile 按次覆写） */}
+          {/* 折叠式高级选项：仅保留真正透传给 startAiSessionPlanningRpc 的 Planner Profile */}
           <Pressable
             testID="ai-advanced-options-toggle" // 高级覆写折叠按钮标识
             onPress={() => dispatch({ type: "TOGGLE_ADVANCED_OPTIONS" })} // 切换折叠态
             accessibilityRole="button" // 按钮角色
-            accessibilityLabel="展开或折叠智能体 Profile 覆写" // 无障碍名
+            accessibilityLabel="展开或折叠只读规划 Profile 覆写" // 无障碍名
             style={styles.collapseToggle}
           >
             <Icon
@@ -908,11 +969,11 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
               color={theme.colors.foregroundMuted} // 颜色
             />
             <Text style={[styles.itemHint, { color: theme.colors.foreground }]}>
-              高级选项：按次覆写 Planner / Lead Profile
+              高级选项：按次指定只读规划 Profile
             </Text>
           </Pressable>
 
-          {state.advancedOptionsExpanded ? ( // 展开态展示双 Profile 覆写区
+          {state.advancedOptionsExpanded ? (
             <View
               style={[
                 styles.innerBox, // 覆写容器
@@ -920,19 +981,15 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
               ]}
             >
               {renderProfileSelector(
-                "Planner Profile（仅只读规划）", // 标签
+                "Planner Profile（仅只读规划会话）", // 标签
                 state.plannerProfileIdOverride, // 当前值
                 aiSettings?.plannerProfileId, // 主机默认值
                 (profileId) => dispatch({ type: "SET_PLANNER_PROFILE_OVERRIDE", profileId }), // 派发覆写
                 "ai-planner-profile", // testID 前缀
               )}
-              {renderProfileSelector(
-                "Lead Profile（建区后执行会话）", // 标签
-                state.leadProfileIdOverride, // 当前值
-                aiSettings?.leadProfileId, // 主机默认值
-                (profileId) => dispatch({ type: "SET_LEAD_PROFILE_OVERRIDE", profileId }), // 派发覆写
-                "ai-lead-profile", // testID 前缀
-              )}
+              <Text style={[styles.miniText, { color: theme.colors.foregroundMuted }]}>
+                建仓完成后的开发 Lead 会话将自动沿用主机默认 Lead Profile（如需调整可在设置页修改）。
+              </Text>
             </View>
           ) : null}
 
@@ -990,7 +1047,7 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
             accessibilityRole="button" // 按钮角色
             accessibilityState={{ disabled: !submitPlanEnabled }} // RN 禁用态
             aria-disabled={!submitPlanEnabled} // RN Web DOM 禁用态
-            accessibilityLabel={state.autoCreate ? "规划并自动创建工作区" : "开始智能规划"} // 稳定无障碍名
+            accessibilityLabel="秒建规划工作区并开始分析" // 稳定无障碍名
             style={[
               styles.primaryBtn, // 主按钮样式
               { minHeight: 44, backgroundColor: submitPlanEnabled ? theme.colors.accent : theme.colors.surface2 }, // 激活/禁用底色（保障 44px 触控热区）
@@ -1007,11 +1064,7 @@ export function AiWorkspacePanel({ // 导出 AI 工作区向导面板组件
                 { color: submitPlanEnabled ? theme.colors.accentForeground : theme.colors.foregroundMuted }, // 文字色
               ]}
             >
-              {startingSessionPlan
-                ? "正在创建规划工作区..."
-                : state.autoCreate
-                  ? "规划并自动创建工作区"
-                  : "开始智能规划"}
+              {startingSessionPlan ? "正在创建规划工作区..." : "秒建规划工作区并开始分析"}
             </Text>
           </Pressable>
         </View>
@@ -2201,5 +2254,38 @@ const styles = StyleSheet.create({ // 定义与 CreateWorkspaceScreen 视觉统�
     flexWrap: "wrap", // 窄屏换行
     alignItems: "center", // 垂直居中
     gap: 8, // 按钮间距
+  },
+  flowStrip: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+  },
+  flowStep: {
+    flex: 1,
+    minWidth: 140,
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 6,
+  },
+  flowStepNum: {
+    width: 18,
+    height: 18,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 1,
+    flexShrink: 0,
+  },
+  flowStepNumText: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  flowStepTitle: {
+    fontSize: 12,
+    fontWeight: "600",
   },
 }); // 结束样式表定义

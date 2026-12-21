@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs"; // 改动原因：读取 MultiRepoSidebar.tsx 验证可见性门禁接入（BO-01）；业务背景：确保组件层使用路径白名单过滤后台工作区；影响范围：sidebar-model.test.ts
+import { registerHooks } from "node:module";
+import os from "node:os";
 import path from "node:path"; // 改动原因：构造侧栏组件源码路径（BO-01）；业务背景：跨工作目录定位 MultiRepoSidebar.tsx；影响范围：sidebar-model.test.ts
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import {
+  extractExternalWorkspaceBadges,
+  isValidExternalWorkspacePanelId,
+} from "../shared/schema";
 import {
   buildAgentForest,
   buildAcyclicWorkspaceParentMap,
@@ -28,6 +35,7 @@ import {
   hasAmbiguousMultiRepoTitlePrefix,
   // 改动原因：导入 BO-01 侧栏可见工作区过滤与 paseo-bots 托管路径校验函数；业务背景：TDD 覆盖真实 Bots 后台工作区放行与普通后台目录隔离；影响范围：sidebar-model.test.ts
   isAgentRowActive,
+  isBotsProject,
   isPaseoBotsManagedPath,
   isVisibleSidebarWorkspace,
   matchAgentRepoAlias,
@@ -41,6 +49,7 @@ import {
   resolveEffectiveSelectedAgentRow,
   resolveLiveHandoffTarget,
   resolveParentAgentId,
+  resolveProjectGroupDisplayName,
   // 改动原因：新增导入 1-repo 容器分支与 Git 探测目录辅助函数；业务背景：覆盖 TC-MRS001-15 侧栏 1-repo 归组与真实分支单测；影响范围：sidebar-model.test.ts
   resolveSingleWorkspaceBranch,
   resolveSingleWorkspaceBranchLabel,
@@ -4185,4 +4194,772 @@ test("MRA-002 × 9bd45ae 防回归: 四种规划态空多仓工作区（顶层�
     phases.map((phase) => `ws-plan-derived-${phase}`).sort(),
   );
   assert.equal(visibleDerivedIds.includes(wsOrdinaryEmptyLeaf.id), false);
+});
+
+test("Paseo 0.22.0+ 无项目独立工作区（project/project* 为 null/undefined/空串）不崩溃且独立分组", () => {
+  // 1) isBotsProject 接受 null/undefined/"" projectDisplayName 与 projectRootPath 不抛 TypeError
+  for (const displayName of [null, undefined, "", "   "] as const) {
+    for (const rootPath of [null, undefined, ""] as const) {
+      assert.equal(
+        isBotsProject({
+          kind: "directory",
+          projectDisplayName: displayName,
+          projectRootPath: rootPath,
+          directory: "/tmp/standalone-notes",
+        }),
+        false,
+      );
+    }
+  }
+  // 正例：托管 Bots 目录路径仍归入 Bots，projectDisplayName === "Bots" 仍识别为 Bots
+  assert.equal(
+    isBotsProject({
+      kind: "directory",
+      projectDisplayName: null,
+      projectRootPath: null,
+      directory: "/Users/test/.paseo/plugin-data/paseo-bots/shared/Bots/bot-alpha",
+    }),
+    true,
+  );
+  assert.equal(
+    isBotsProject({
+      kind: "directory",
+      projectDisplayName: " Bots ",
+      projectRootPath: undefined,
+      directory: "/tmp/legacy-bots",
+    }),
+    true,
+  );
+
+  // 2) isVisibleSidebarWorkspace 兼容无项目工作区（projectRootPath 为 null/undefined）
+  assert.equal(
+    isVisibleSidebarWorkspace({
+      background: false,
+      archivingAt: null,
+      kind: "directory",
+      projectRootPath: null,
+      directory: "/tmp/standalone-alpha",
+    }),
+    true,
+  );
+  assert.equal(
+    isVisibleSidebarWorkspace({
+      background: true,
+      archivingAt: null,
+      kind: "directory",
+      projectRootPath: undefined,
+      directory: "/tmp/standalone-bg",
+    }),
+    false,
+  );
+
+  // 3) buildUnifiedSidebarModel 与 splitMultiAndSingleWorkspaces 正确处理多个无项目独立工作区，不合并为同一空组且不生成 host:null/host: 碰撞 key
+  const wsA = makeWorkspace({
+    id: "ws-noproj-a",
+    projectId: "",
+    projectDisplayName: "",
+    projectRootPath: "",
+    directory: "/tmp/standalone-alpha",
+    kind: "directory",
+    name: "standalone-alpha",
+    project: undefined,
+  });
+  const wsB = makeWorkspace({
+    id: "ws-noproj-b",
+    projectId: null,
+    projectDisplayName: null,
+    projectRootPath: null,
+    directory: "/tmp/standalone-beta",
+    kind: "directory",
+    name: "standalone-beta",
+    project: null,
+  });
+  const wsC = makeWorkspace({
+    id: "ws-noproj-c",
+    projectId: undefined,
+    projectDisplayName: undefined,
+    projectRootPath: undefined,
+    directory: "/tmp/standalone-gamma",
+    kind: "directory",
+    name: "standalone-gamma",
+    project: undefined,
+  });
+  const agA = makeAgent({ id: "ag-a", workspaceId: "ws-noproj-a", title: "Alpha task" });
+  const agB = makeAgent({ id: "ag-b", workspaceId: "ws-noproj-b", title: "Beta task" });
+  const agC = makeAgent({ id: "ag-c", workspaceId: "ws-noproj-c", title: "Gamma task" });
+
+  const split = splitMultiAndSingleWorkspaces([wsA, wsB, wsC], new Map());
+  assert.equal(split.singleGroups.length, 3);
+  assert.deepEqual(
+    split.singleGroups.map((g) => g.projectDisplayName).sort(),
+    ["standalone-alpha", "standalone-beta", "standalone-gamma"],
+  );
+  assert.equal(new Set(split.singleGroups.map((g) => g.projectKey)).size, 3);
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsA, wsB, wsC],
+    multiRepoMap: new Map(),
+    agents: [agA, agB, agC],
+    activeWorkspaceKey: null,
+  });
+  const projectGroups = model.unifiedItems.filter(
+    (item): item is Extract<typeof item, { kind: "project-group" }> => item.kind === "project-group",
+  );
+  assert.equal(projectGroups.length, 3);
+  assert.deepEqual(
+    projectGroups.map((g) => g.displayName).sort(),
+    ["standalone-alpha", "standalone-beta", "standalone-gamma"],
+  );
+  // 校验 projectKey 互不碰撞，绝不退化为 "host:" / "host:null" / "host:undefined"
+  const projectKeys = projectGroups.map((g) => g.projectKey);
+  assert.equal(new Set(projectKeys).size, 3);
+  for (const key of projectKeys) {
+    assert.equal(/:(?:|null|undefined)$/.test(key), false, `非法退化 projectKey: ${key}`);
+  }
+  for (const group of projectGroups) {
+    assert.equal(group.projectId, "");
+    assert.equal(group.project, null);
+  }
+
+  // 4) resolveProjectGroupDisplayName、resolveWorkspaceSourceLabel 与搜索过滤在无项目空字段下均安全工作
+  assert.equal(
+    resolveProjectGroupDisplayName({ workspace: wsB, gitInfo: undefined, project: null }),
+    "standalone-beta",
+  );
+  assert.equal(
+    resolveWorkspaceSourceLabel({ workspace: wsB, gitInfo: undefined, matchedProject: null }),
+    "standalone-beta",
+  );
+  const searched = buildUnifiedSidebarModel({
+    workspaces: [wsA, wsB, wsC],
+    multiRepoMap: new Map(),
+    agents: [agA, agB, agC],
+    activeWorkspaceKey: null,
+    searchQuery: "beta",
+  });
+  const searchedGroups = searched.unifiedItems.filter(
+    (item): item is Extract<typeof item, { kind: "project-group" }> => item.kind === "project-group",
+  );
+  assert.equal(searchedGroups.length, 1);
+  assert.equal(searchedGroups[0]!.displayName, "standalone-beta");
+
+  // 5) 源码防回归守卫：MultiRepoSidebar.tsx 严禁裸解引用 .project.key / projectDisplayName. / projectRootPath.
+  const sidebarSource = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../client/sidebar/MultiRepoSidebar.tsx"),
+    "utf8",
+  );
+  assert.equal(/\bw\.project\.key\b/.test(sidebarSource), false, "MultiRepoSidebar.tsx 严禁裸解引用 w.project.key");
+  assert.equal(/\bprojectDisplayName\./.test(sidebarSource), false, "MultiRepoSidebar.tsx 严禁裸解引用 projectDisplayName.*");
+  assert.equal(/\bprojectRootPath\./.test(sidebarSource), false, "MultiRepoSidebar.tsx 严禁裸解引用 projectRootPath.*");
+});
+
+test("extractExternalWorkspaceBadges: 合法解析、确定性排序、空/畸形输入容错、>2 截断、超长文本截断与非法字段清洗", () => {
+  // 1) 空值与畸形输入容错
+  assert.deepEqual(extractExternalWorkspaceBadges(null), []);
+  assert.deepEqual(extractExternalWorkspaceBadges(undefined), []);
+  assert.deepEqual(extractExternalWorkspaceBadges("raw-string"), []);
+  assert.deepEqual(extractExternalWorkspaceBadges([]), []);
+  assert.deepEqual(extractExternalWorkspaceBadges({}), []);
+  assert.deepEqual(extractExternalWorkspaceBadges({ "paseo.externalBadges": null }), []);
+  assert.deepEqual(extractExternalWorkspaceBadges({ "paseo.externalBadges": [] }), []);
+  assert.deepEqual(
+    extractExternalWorkspaceBadges({
+      "paseo.externalBadges": {
+        "bad-null": null,
+        "bad-num": 42,
+        "empty-label": { label: "   ", tone: "info" },
+        "": { label: "PROJ-0" },
+        ["x".repeat(65)]: { label: "PROJ-TOO-LONG-PLUGIN" },
+      },
+    }),
+    [],
+  );
+
+  // 2) 合法解析 + pluginId 字典序确定性排序 + 字段保留
+  const parsed = extractExternalWorkspaceBadges({
+    "paseo.externalBadges": {
+      "zeta-plugin": {
+        label: "  Release Ready  ",
+        tone: "good",
+        icon: "CheckCircle2",
+        tooltip: "Deployment verified",
+        panelId: "zeta-plugin/release-status",
+      },
+      "alpha-tracker": {
+        label: "PROJ-42",
+        tone: "info",
+        icon: "Layers",
+        tooltip: "Issue tracker item PROJ-42",
+        panelId: "alpha-tracker/issue-panel",
+      },
+    },
+  });
+  assert.deepEqual(parsed, [
+    {
+      pluginId: "alpha-tracker",
+      label: "PROJ-42",
+      tone: "info",
+      icon: "Layers",
+      tooltip: "Issue tracker item PROJ-42",
+      panelId: "alpha-tracker/issue-panel",
+    },
+    {
+      pluginId: "zeta-plugin",
+      label: "Release Ready",
+      tone: "good",
+      icon: "CheckCircle2",
+      tooltip: "Deployment verified",
+      panelId: "zeta-plugin/release-status",
+    },
+  ]);
+
+  // 3) >2 枚上限截断（按 pluginId 字典序保留前 2 枚有效项）
+  const capped = extractExternalWorkspaceBadges({
+    "paseo.externalBadges": {
+      "plugin-d": { label: "PROJ-4", tone: "bad" },
+      "plugin-a": { label: "   " }, // 无效空 label 被跳过
+      "plugin-c": { label: "PROJ-3", tone: "warn" },
+      "plugin-b": { label: "PROJ-2", tone: "info" },
+      "plugin-e": { label: "PROJ-5", tone: "good" },
+    },
+  });
+  assert.deepEqual(
+    capped.map((b) => [b.pluginId, b.label]),
+    [
+      ["plugin-b", "PROJ-2"],
+      ["plugin-c", "PROJ-3"],
+    ],
+  );
+
+  // 4) 超长 label（>60 截断并追加 …）、超长 tooltip（截断 <=120）以及非法 tone/icon/panelId 清洗
+  const longLabel = "A".repeat(75);
+  const longTooltip = "T".repeat(150);
+  const sanitized = extractExternalWorkspaceBadges({
+    "paseo.externalBadges": {
+      "issue-tracker": {
+        label: `  ${longLabel}  `,
+        tone: "not-a-valid-tone",
+        icon: "../evil-icon",
+        tooltip: ` ${longTooltip} `,
+        panelId: "../../etc/passwd",
+      },
+      "ci-status": {
+        label: "CI-99",
+        tone: 123,
+        icon: "123InvalidStart",
+        panelId: "missing-slash",
+      },
+    },
+  });
+  assert.equal(sanitized.length, 2);
+  assert.deepEqual(sanitized[0], {
+    pluginId: "ci-status",
+    label: "CI-99",
+    tone: "neutral",
+  });
+  assert.deepEqual(sanitized[1], {
+    pluginId: "issue-tracker",
+    label: `${"A".repeat(60)}…`,
+    tone: "neutral",
+    tooltip: "T".repeat(120),
+  });
+
+  // 5) panelId 注入与边界校验
+  assert.equal(isValidExternalWorkspacePanelId("issue-tracker/detail-panel"), true);
+  assert.equal(isValidExternalWorkspacePanelId("plugin.v2/panel_1"), true);
+  assert.equal(isValidExternalWorkspacePanelId("no-slash"), false);
+  assert.equal(isValidExternalWorkspacePanelId("a/b/c"), false);
+  assert.equal(isValidExternalWorkspacePanelId("issue-tracker/panel?inject=1"), false);
+  assert.equal(isValidExternalWorkspacePanelId("../escape/panel"), false);
+  assert.equal(isValidExternalWorkspacePanelId("issue-tracker/panel space"), false);
+});
+
+test("buildUnifiedSidebarModel: 透传 externalBadges 至多仓组与单仓行模型，且侧栏 groupBy 与 panelId 降级守卫生效", () => {
+  const trackerBadges = extractExternalWorkspaceBadges({
+    "paseo.externalBadges": {
+      "issue-tracker": {
+        label: "PROJ-42",
+        tone: "info",
+        panelId: "issue-tracker/detail",
+      },
+    },
+  });
+  const ciBadges = extractExternalWorkspaceBadges({
+    "paseo.externalBadges": {
+      "ci-bot": {
+        label: "Checks OK",
+        tone: "good",
+      },
+    },
+  });
+
+  const wsMulti = makeWorkspace({
+    id: "ws-ext-multi",
+    directory: "/multi/ext-multi",
+    kind: "directory",
+    title: "Multi With Badges",
+    externalBadges: trackerBadges,
+  });
+  const wsSingle = makeWorkspace({
+    id: "ws-ext-single",
+    projectId: "proj-ext",
+    projectRootPath: "/repos/ext-single",
+    directory: "/repos/ext-single",
+    title: "Single With Badges",
+    externalBadges: ciBadges,
+  });
+  const wsPlain = makeWorkspace({
+    id: "ws-ext-plain",
+    projectId: "proj-ext",
+    projectRootPath: "/repos/ext-single",
+    directory: "/repos/ext-plain",
+    title: "Single Plain",
+  });
+
+  const model = buildUnifiedSidebarModel({
+    workspaces: [wsMulti, wsSingle, wsPlain],
+    multiRepoMap: new Map([[toHostScopedKey("host-1", wsMulti.id), makeMeta("ext-multi")]]),
+    agents: [
+      makeAgent({ id: "ag-ext-m", workspaceId: wsMulti.id, title: "Lead" }),
+      makeAgent({ id: "ag-ext-s", workspaceId: wsSingle.id, title: "Worker" }),
+      makeAgent({ id: "ag-ext-p", workspaceId: wsPlain.id, title: "Plain Worker" }),
+    ],
+  });
+
+  const multiItem = model.unifiedItems.find(
+    (item): item is Extract<typeof item, { kind: "multi-repo" }> =>
+      item.kind === "multi-repo" && item.entry.workspace.id === wsMulti.id,
+  );
+  assert.ok(multiItem, "多仓项应存在于统一侧栏模型");
+  assert.deepEqual(multiItem.entry.externalBadges, trackerBadges);
+  assert.deepEqual(multiItem.entry.workspace.externalBadges, trackerBadges);
+
+  const singleGroup = model.unifiedItems.find(
+    (item): item is Extract<typeof item, { kind: "project-group" }> =>
+      item.kind === "project-group" && item.projectId === "proj-ext",
+  );
+  assert.ok(singleGroup, "单仓项目分组应存在于统一侧栏模型");
+  const singleWithBadges = singleGroup.entries.find((e) => e.workspace.id === wsSingle.id);
+  const singlePlain = singleGroup.entries.find((e) => e.workspace.id === wsPlain.id);
+  assert.deepEqual(singleWithBadges?.externalBadges, ciBadges);
+  assert.deepEqual(singleWithBadges?.workspace.externalBadges, ciBadges);
+  assert.equal(singlePlain?.externalBadges, undefined);
+
+  // 源码守卫：useWorkspaces({ groupBy }) 仅纳入归一化后的 externalBadges，绝不序列化整份 w.metadata
+  const sidebarSource = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../client/sidebar/MultiRepoSidebar.tsx"),
+    "utf8",
+  );
+  const groupByStart = sidebarSource.indexOf("const workspaceGroups = useWorkspaces(");
+  const groupByEnd = sidebarSource.indexOf("const workspaces = useMemo", groupByStart);
+  assert.ok(groupByStart > 0 && groupByEnd > groupByStart);
+  const groupByBlock = sidebarSource.slice(groupByStart, groupByEnd);
+  assert.match(groupByBlock, /extractExternalWorkspaceBadges\(/, "groupBy 必须使用 extractExternalWorkspaceBadges 归一化提取");
+  assert.equal(/\bmetadata:\s*w\.metadata\b/.test(groupByBlock), false, "groupBy 严禁把整份 w.metadata 纳入序列化键");
+
+  // 源码守卫：index.client.tsx onOpenExternalPanel 校验 panelId、同 host 并在 try/catch 内调用 workspaceLayout explorer 面板
+  const indexClientSource = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../index.client.tsx"),
+    "utf8",
+  );
+  const panelHandlerStart = indexClientSource.indexOf("onOpenExternalPanel=");
+  assert.ok(panelHandlerStart > 0, "index.client.tsx 必须向 MultiRepoSidebar 传入 onOpenExternalPanel");
+  const panelHandlerEnd = indexClientSource.indexOf("/>", panelHandlerStart);
+  assert.ok(panelHandlerEnd > panelHandlerStart, "index.client.tsx 必须闭合 MultiRepoSidebar 标签");
+  const panelHandlerBlock = indexClientSource.slice(panelHandlerStart, panelHandlerEnd);
+  assert.match(panelHandlerBlock, /isValidExternalWorkspacePanelId\(panelId\)/, "打开面板前必须严格校验 panelId");
+  assert.match(panelHandlerBlock, /placement:\s*\{\s*type:\s*"explorer"\s*\}/, "打开外部面板必须使用 explorer placement");
+  assert.match(panelHandlerBlock, /workspaceLayout\?\.open\?\.\(\{\s*panelId\s*\}\)/, "explorer 位置不被面板允许时必须回退默认位置打开");
+});
+
+test("SingleWorkspaceRow 回归：D1 DerivedWorkspaceBranch 与 D2 NestedChildWorkspaceBranch 均透传并渲染可点按 ExternalBadgeRow，点击阻止冒泡且命中回调", async (t) => {
+  const rnStubUrl = new URL("./helpers/react-native-stub.ts", import.meta.url).href;
+  const tempStubDir = fs.mkdtempSync(path.join(os.tmpdir(), "p0-ext-badge-branch-stubs-"));
+  const writeTempStub = (fileName: string, content: string): string => {
+    const filePath = path.join(tempStubDir, fileName);
+    fs.writeFileSync(filePath, content, "utf8");
+    return pathToFileURL(filePath).href;
+  };
+
+  const reactStubUrl = writeTempStub(
+    "react-stub.ts",
+    [
+      "export const Fragment = Symbol.for('react.fragment');",
+      "export function createElement(type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) {",
+      "  const flatChildren = children.length === 0 ? undefined : children.length === 1 ? children[0] : children;",
+      "  return { $$typeof: Symbol.for('react.transitional.element'), type, props: { ...(props ?? {}), ...(flatChildren !== undefined ? { children: flatChildren } : {}) } };",
+      "}",
+      "export function useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {",
+      "  return [typeof init === 'function' ? (init as () => T)() : init, () => {}];",
+      "}",
+      "export function useRef<T>(init: T) { return { current: init }; }",
+      "export function useMemo<T>(factory: () => T) { return factory(); }",
+      "export function useCallback<T>(fn: T) { return fn; }",
+      "export function useEffect() {}",
+      "export function useLayoutEffect() {}",
+      "export function useSyncExternalStore(_sub: unknown, getSnapshot: () => unknown) { return getSnapshot(); }",
+      "export default { Fragment, createElement, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useSyncExternalStore };",
+    ].join("\n"),
+  );
+  const reactJsxRuntimeStubUrl = writeTempStub(
+    "react-jsx-runtime-stub.ts",
+    [
+      "export const Fragment = Symbol.for('react.fragment');",
+      "export function jsx(type: unknown, props: Record<string, unknown> | null, key?: string) {",
+      "  return { $$typeof: Symbol.for('react.transitional.element'), type, key: key ?? null, props: props ?? {} };",
+      "}",
+      "export const jsxs = jsx;",
+      "export const jsxDEV = jsx;",
+    ].join("\n"),
+  );
+  const uiStubUrl = writeTempStub(
+    "plugin-ui-stub.ts",
+    [
+      "export const Icon = function Icon(props: Record<string, unknown>) { return { type: 'Icon', props }; };",
+      "const ModalContent = function ModalContent(props: Record<string, unknown>) { return { type: 'ModalContent', props }; };",
+      "export const Modal = Object.assign(function Modal(props: Record<string, unknown>) { return { type: 'Modal', props }; }, { Content: ModalContent });",
+      "export const ScrollView = function ScrollView(props: Record<string, unknown>) { return { type: 'ScrollView', props }; };",
+      "export const FlatList = function FlatList(props: Record<string, unknown>) { return { type: 'FlatList', props }; };",
+      "export const TextInput = function TextInput(props: Record<string, unknown>) { return { type: 'TextInput', props }; };",
+      "export const SidebarRow = function SidebarRow(props: Record<string, unknown>) { return { type: 'SidebarRow', props }; };",
+      "export function useToast() { return { show() {}, error() {} }; }",
+    ].join("\n"),
+  );
+  const rnExtendedStubUrl = writeTempStub(
+    "react-native-extended-stub.ts",
+    [
+      `export * from ${JSON.stringify(rnStubUrl)};`,
+      "export const Pressable = function Pressable(props: Record<string, unknown>) { return { type: 'Pressable', props }; };",
+      "export const Text = function Text(props: Record<string, unknown>) { return { type: 'Text', props }; };",
+      "export const View = function View(props: Record<string, unknown>) { return { type: 'View', props }; };",
+      "export const StyleSheet = { create: <T,>(styles: T): T => styles };",
+      "export const Animated = { Value: class { constructor(public v: number) {} interpolate() { return 0; } }, View: 'AnimatedView', loop: () => ({ start() {}, stop() {} }), timing: () => ({}) };",
+      "export const Easing = { linear: () => 0 };",
+    ].join("\n"),
+  );
+  const tanstackStubUrl = writeTempStub(
+    "tanstack-stub.ts",
+    "export function useQuery() { return { data: undefined, status: 'success' }; } export function useQueryClient() { return { invalidateQueries: async () => {} }; }",
+  );
+  const pluginClientStubUrl = writeTempStub(
+    "plugin-client-stub.ts",
+    "export function usePaseo() { return {}; } export function useWorkspaces() { return []; } export function useAgents() { return []; } export function useProjects() { return []; } export function useRpc() { return async () => ({}); } export function useSubscription() {} export function useHosts() { return []; } export function getPaseoClient() { return {}; }",
+  );
+  const wizardStubUrl = writeTempStub(
+    "wizard-stub.ts",
+    "export const ArchiveConfirmModal = () => null; export const AttachRepoModal = () => null; export const DetachRepoConfirmModal = () => null; export const SingleWorkspaceArchiveModal = () => null; export const UpgradeToMultiRepoModal = () => null;",
+  );
+  const createModalStubUrl = writeTempStub("create-modal-stub.ts", "export const CreateSessionModal = () => null;");
+  const deviceSyncStubUrl = writeTempStub("device-sync-stub.ts", "export const DeviceUiStoreSync = () => null;");
+  const hostNavStubUrl = writeTempStub(
+    "host-nav-stub.ts",
+    "export function createHostHeaderNavCollapseController() { return { sync() {}, dispose() {} }; }",
+  );
+
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "react") return { url: reactStubUrl, shortCircuit: true };
+      if (specifier === "react/jsx-runtime" || specifier === "react/jsx-dev-runtime") {
+        return { url: reactJsxRuntimeStubUrl, shortCircuit: true };
+      }
+      if (specifier === "@getpaseo/plugin/client/ui") return { url: uiStubUrl, shortCircuit: true };
+      if (specifier === "@getpaseo/plugin/client") return { url: pluginClientStubUrl, shortCircuit: true };
+      if (specifier === "react-native") return { url: rnExtendedStubUrl, shortCircuit: true };
+      if (specifier === "@tanstack/react-query") return { url: tanstackStubUrl, shortCircuit: true };
+      if (context.parentURL?.includes("/client/sidebar/")) {
+        if (specifier.includes("Wizard") || specifier.includes("Modal")) {
+          if (specifier === "./CreateSessionModal") return { url: createModalStubUrl, shortCircuit: true };
+          return { url: wizardStubUrl, shortCircuit: true };
+        }
+        if (specifier === "../store/use-device-ui-store-sync") return { url: deviceSyncStubUrl, shortCircuit: true };
+        if (specifier === "./host-nav-collapse") return { url: hostNavStubUrl, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  t.after(() => {
+    hooks.deregister();
+    fs.rmSync(tempStubDir, { recursive: true, force: true });
+  });
+
+  const sidebarMod = (await import(
+    `${new URL("../client/sidebar/MultiRepoSidebar.tsx", import.meta.url).href}?ext-badge-regression=1`
+  )) as {
+    readonly SingleWorkspaceRow: (props: Record<string, unknown>) => unknown;
+  };
+
+  interface RenderedNode {
+    readonly type: unknown;
+    readonly props: Record<string, unknown>;
+  }
+  const HOST_PRIMITIVES = new Set(["Pressable", "View", "Text", "Icon", "ScrollView", "FlatList", "TextInput"]);
+  const expandTree = (node: unknown): RenderedNode[] => {
+    if (node == null || typeof node !== "object") return [];
+    if (Array.isArray(node)) return node.flatMap(expandTree);
+    const el = node as RenderedNode;
+    if (el.type === Symbol.for("react.fragment")) {
+      return expandTree(el.props?.children);
+    }
+    if (typeof el.type === "function") {
+      const fnName = el.type.name;
+      if (HOST_PRIMITIVES.has(fnName)) {
+        const rendered = (el.type as (p: Record<string, unknown>) => RenderedNode)(el.props);
+        return [
+          {
+            type: rendered.type,
+            props: { ...rendered.props, expandedChildren: expandTree(el.props?.children) },
+          },
+        ];
+      }
+      return expandTree((el.type as (p: Record<string, unknown>) => unknown)(el.props));
+    }
+    if (typeof el.type === "string") {
+      return [{ type: el.type, props: { ...el.props, expandedChildren: expandTree(el.props?.children) } }];
+    }
+    return [];
+  };
+  const collectNodes = (nodes: RenderedNode[]): RenderedNode[] => {
+    const out: RenderedNode[] = [];
+    const visit = (list: RenderedNode[]) => {
+      for (const item of list) {
+        out.push(item);
+        const kids = item.props.expandedChildren as RenderedNode[] | undefined;
+        if (kids?.length) visit(kids);
+      }
+    };
+    visit(nodes);
+    return out;
+  };
+
+  const makeSidebarWs = (id: string, title: string, externalBadges?: ReturnType<typeof extractExternalWorkspaceBadges>) => ({
+    ...makeWorkspace({
+      id,
+      title,
+      directory: `/repos/${id}`,
+      projectId: "proj-ext-reg",
+      projectRootPath: "/repos/proj-ext-reg",
+      kind: "worktree",
+      externalBadges,
+    }),
+    ref: { kind: "workspace", id, hostId: "host-1", key: `host-1:${id}` },
+  });
+  const makeSidebarAg = (id: string, workspaceId: string, title: string) => ({
+    ...makeAgent({ id, workspaceId, title, cwd: `/repos/${workspaceId}` }),
+    ref: { kind: "agent", id, hostId: "host-1", key: `host-1:${id}` },
+  });
+
+  const d1Badges = extractExternalWorkspaceBadges({
+    "paseo.externalBadges": {
+      "issue-tracker": {
+        label: "PROJ-101",
+        tone: "info",
+        panelId: "issue-tracker/detail",
+      },
+    },
+  });
+  const d2SingleBadges = extractExternalWorkspaceBadges({
+    "paseo.externalBadges": {
+      "ci-bot": {
+        label: "CI-202",
+        tone: "good",
+        panelId: "ci-bot/build-log",
+      },
+    },
+  });
+  const d2MultiBadges = extractExternalWorkspaceBadges({
+    "paseo.externalBadges": {
+      "review-hub": {
+        label: "PR-303",
+        tone: "warn",
+        panelId: "review-hub/pr-panel",
+      },
+    },
+  });
+
+  const parentWs = makeSidebarWs("ws-parent-single", "Parent Single");
+  const d1Ws = makeSidebarWs("ws-child-d1", "Derived Child D1", d1Badges);
+  const d2SingleWs = makeSidebarWs("ws-child-d2-single", "Nested Child D2 Single", d2SingleBadges);
+  const d2MultiWs = makeSidebarWs("ws-child-d2-multi", "Nested Child D2 Multi", d2MultiBadges);
+
+  const rootAg = makeSidebarAg("ag-root", parentWs.id, "Root Agent");
+  const d1Ag = makeSidebarAg("ag-d1", d1Ws.id, "D1 Root Agent");
+  const d2SingleAg = makeSidebarAg("ag-d2-single", d2SingleWs.id, "D2 Single Agent");
+  const d2MultiAg = makeSidebarAg("ag-d2-multi", d2MultiWs.id, "D2 Multi Agent");
+
+  const d1Entry = {
+    scopedKey: `host-1:${d1Ws.id}`,
+    workspace: d1Ws,
+    meta: null,
+    hasAggregateMeta: false,
+    isMultiRepo: false,
+    repos: [],
+    agents: [d1Ag],
+    agentForest: [{ key: `host-1:${d1Ag.id}`, agent: d1Ag, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+    unassignedAgentForest: [{ key: `host-1:${d1Ag.id}`, agent: d1Ag, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+    repoSessionGroups: [],
+    externalBadges: d1Badges,
+  };
+  const d2SingleEntry = {
+    scopedKey: `host-1:${d2SingleWs.id}`,
+    workspace: d2SingleWs,
+    meta: null,
+    hasAggregateMeta: false,
+    isMultiRepo: false,
+    repos: [],
+    agents: [d2SingleAg],
+    agentForest: [{ key: `host-1:${d2SingleAg.id}`, agent: d2SingleAg, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+    unassignedAgentForest: [{ key: `host-1:${d2SingleAg.id}`, agent: d2SingleAg, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+    repoSessionGroups: [],
+    externalBadges: d2SingleBadges,
+  };
+  const d2MultiEntry = {
+    scopedKey: `host-1:${d2MultiWs.id}`,
+    workspace: d2MultiWs,
+    meta: null,
+    hasAggregateMeta: false,
+    isMultiRepo: false,
+    repos: [],
+    agents: [d2MultiAg],
+    agentForest: [{ key: `host-1:${d2MultiAg.id}`, agent: d2MultiAg, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+    unassignedAgentForest: [{ key: `host-1:${d2MultiAg.id}`, agent: d2MultiAg, children: [], descendantCount: 0, runningDescendantCount: 0 }],
+    repoSessionGroups: [],
+    externalBadges: d2MultiBadges,
+  };
+
+  const palette = {
+    dark: true,
+    background: "#111111",
+    foreground: "#eeeeee",
+    muted: "#888888",
+    idle: "#888888",
+    guide: "#333333",
+    hover: "#222222",
+    pressed: "#2a2a2a",
+    selected: "#1e293b",
+    accent: "#38bdf8",
+    accentForeground: "#0f172a",
+    running: "#22c55e",
+    success: "#22c55e",
+    warning: "#f59e0b",
+    danger: "#ef4444",
+    worktrees: ["#7aa2f7", "#bb9af7", "#e0af68", "#73daca"],
+  };
+  const themeColors = {
+    surface0: "#111111",
+    surface1: "#222222",
+    surface2: "#1e293b",
+    border: "#333333",
+    foreground: "#eeeeee",
+    foregroundMuted: "#888888",
+    accent: "#38bdf8",
+    accentForeground: "#0f172a",
+    statusSuccess: "#22c55e",
+    statusWarning: "#f59e0b",
+    statusDanger: "#ef4444",
+  };
+
+  let openWorkspaceCalls = 0;
+  let openAgentCalls = 0;
+  const badgePanelCalls: Array<{ readonly workspaceId: string; readonly pluginId: string; readonly panelId?: string }> = [];
+
+  const commonProps = {
+    workspace: parentWs,
+    meta: null,
+    capabilities: { showAggregateMenu: false },
+    expandedParentAgents: { [`host-1:${rootAg.id}`]: true as const },
+    collapsedParentAgents: {},
+    expandedParentWorkspaces: {},
+    collapsedParentWorkspaces: {},
+    hasSearchQuery: false,
+    expandedInactiveGroups: {},
+    onToggleInactiveGroup: () => {},
+    activeWorkspaceKey: null,
+    activeAgentKey: null,
+    creatingSession: false,
+    mobileOrCompact: false,
+    compactLayout: true,
+    themeColors,
+    palette,
+    onOpenWorkspace: () => {
+      openWorkspaceCalls += 1;
+    },
+    onOpenExternalBadgePanel: (ws: { readonly id: string }, badge: { readonly pluginId: string; readonly panelId?: string }) => {
+      badgePanelCalls.push({ workspaceId: ws.id, pluginId: badge.pluginId, panelId: badge.panelId });
+    },
+    onOpenAgent: () => {
+      openAgentCalls += 1;
+    },
+    onCreateWorkspaceSession: () => {},
+    onOpenActionMenu: () => {},
+    onArchiveAgent: () => {},
+    onOpenAgentActionMenu: () => {},
+  };
+
+  // 1) 单根分支：同时覆盖 D1 DerivedWorkspaceBranch 与 D2 NestedChildWorkspaceBranch
+  const singleRootNodes = collectNodes(
+    expandTree(
+      sidebarMod.SingleWorkspaceRow({
+        ...commonProps,
+        agentForest: [
+          {
+            key: `host-1:${rootAg.id}`,
+            agent: rootAg,
+            children: [],
+            derivedWorkspaces: [{ entry: d1Entry, rootAgent: d1Ag }],
+            descendantCount: 1,
+            runningDescendantCount: 0,
+          },
+        ],
+        childWorkspaces: [d2SingleEntry],
+      }),
+    ),
+  );
+
+  // 2) 多根/空仓分支：覆盖 D2 NestedChildWorkspaceBranch
+  const multiRootNodes = collectNodes(
+    expandTree(
+      sidebarMod.SingleWorkspaceRow({
+        ...commonProps,
+        agentForest: [],
+        childWorkspaces: [d2MultiEntry],
+      }),
+    ),
+  );
+
+  const expectations = [
+    { nodes: singleRootNodes, wsId: d1Ws.id, pluginId: "issue-tracker", panelId: "issue-tracker/detail", desc: "单根分支 D1 DerivedWorkspaceBranch" },
+    { nodes: singleRootNodes, wsId: d2SingleWs.id, pluginId: "ci-bot", panelId: "ci-bot/build-log", desc: "单根分支 D2 NestedChildWorkspaceBranch" },
+    { nodes: multiRootNodes, wsId: d2MultiWs.id, pluginId: "review-hub", panelId: "review-hub/pr-panel", desc: "多根/空仓分支 D2 NestedChildWorkspaceBranch" },
+  ] as const;
+
+  for (const item of expectations) {
+    const testId = `external-badge-${item.wsId}-${item.pluginId}`;
+    const badgeNode = item.nodes.find((n) => n.props.testID === testId);
+    assert.ok(badgeNode, `${item.desc} 必须渲染 ExternalBadgeRow (${testId})`);
+    assert.equal(badgeNode.type, "Pressable", `${item.desc} 带 panelId 的外部徽标必须渲染为可点按 Pressable`);
+    assert.equal(badgeNode.props.accessibilityRole, "button");
+    assert.deepEqual(
+      badgeNode.props.hitSlop,
+      { top: 6, bottom: 6, left: 2, right: 2 },
+      `${item.desc} 必须透传 compactLayout=true 紧凑触控热区`,
+    );
+
+    let stopPropagationCalls = 0;
+    const onPress = badgeNode.props.onPress as ((event: { stopPropagation: () => void }) => void) | undefined;
+    assert.equal(typeof onPress, "function", `${item.desc} 外部徽标必须绑定 onPress 回调`);
+    onPress!({
+      stopPropagation() {
+        stopPropagationCalls += 1;
+      },
+    });
+    assert.equal(stopPropagationCalls, 1, `${item.desc} 点击外部徽标必须调用 stopPropagation()`);
+  }
+
+  assert.deepEqual(badgePanelCalls, [
+    { workspaceId: d1Ws.id, pluginId: "issue-tracker", panelId: "issue-tracker/detail" },
+    { workspaceId: d2SingleWs.id, pluginId: "ci-bot", panelId: "ci-bot/build-log" },
+    { workspaceId: d2MultiWs.id, pluginId: "review-hub", panelId: "review-hub/pr-panel" },
+  ]);
+  assert.equal(openWorkspaceCalls, 0, "点击外部徽标不得冒泡触发外层 onOpenWorkspace");
+  assert.equal(openAgentCalls, 0, "点击外部徽标不得冒泡触发外层 onOpenAgent");
 });

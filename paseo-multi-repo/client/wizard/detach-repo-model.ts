@@ -263,6 +263,9 @@ export interface DetachSubmissionDecision { // 导出移除提交决策结果接
   readonly requiresForce: boolean; // 是否必须走强删逃生舱（!detachSafeToRemove）
   readonly requiresTerminalWarningAck: boolean; // 是否必须显式勾选终端告警确认框
   readonly confirmAliasMatched: boolean; // 输入框内容是否与目标别名精确相等（===）
+  readonly hasRisk: boolean; // Phase 1 防误触：是否存在脏仓/未推未知/领先提交/终端未验证等风险
+  readonly allowEnterConfirm: boolean; // Phase 1 防误触：存在风险时禁止 Enter 快捷确认
+  readonly preferCancelFocus: boolean; // Phase 1 防误触：存在风险时默认视觉焦点落 Cancel
   readonly hardBlockedReason:
     | null
     | "checking"
@@ -517,11 +520,30 @@ export function applyDetachSubmitFailure( // 导出移除提交失败回写纯�
  * 业务背景：严格执行末仓硬阻断、活跃 Agent/子仓终端硬阻断、聚合根终端仅提醒不阻断、非 ok 终端告警显式勾选与 `!detachSafeToRemove` 精确 `confirmAlias` 强删门禁。
  * 影响范围：detach-repo-model.ts、DetachRepoConfirmModal.tsx、tests/detach-repo-modal.test.ts。
  */
+export function isDetachCheckRisky(check: PreDetachCheckOutput | null | undefined): boolean { // Phase 1：判断移除前检查是否存在未推未知/脏态/领先分支或终端未验证风险
+  if (!check) return true; // 无预检结果按高风险处理
+  return (
+    !check.detachSafeToRemove ||
+    !check.safety.safeToRemove ||
+    Boolean(check.safety.unpushedUnknown) ||
+    Boolean(check.aheadOfBaseUnknown) ||
+    (check.aheadOfBaseCount ?? 0) > 0 ||
+    check.safety.dirtyCount > 0 ||
+    check.safety.untrackedCount > 0 ||
+    check.safety.unpushedCount > 0 ||
+    check.terminalCheckStatus !== "ok" ||
+    !check.terminalCheckVerified
+  );
+}
+
 export function evaluateDetachSubmission(state: DetachModalState): DetachSubmissionDecision { // 导出提交资格判定纯函数
   const rootTerminalsReminderCount = state.check?.rootTerminalsCount ?? 0; // 提取聚合根终端提醒数量（永不阻断）
+  const hasRisk = isDetachCheckRisky(state.check) || state.terminalWarningEscalated;
+  const riskFlags = { hasRisk, allowEnterConfirm: false, preferCancelFocus: hasRisk } as const;
 
   if (!state.target || state.phase === "idle" || state.phase === "checking") { // 预检未完成或无目标时 fail-closed 禁用
     return {
+      ...riskFlags,
       canSubmit: false, // 禁止提交
       requiresForce: false, // 尚未得知是否需强删
       requiresTerminalWarningAck: false, // 尚未得知是否需终端告警确认
@@ -535,6 +557,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
 
   if (state.phase === "submitting") { // 提交在途期间防连点
     return {
+      ...riskFlags,
       canSubmit: false, // 禁止重复提交
       requiresForce: Boolean(state.check && !state.check.detachSafeToRemove), // 维持强删指示
       requiresTerminalWarningAck: Boolean(
@@ -551,6 +574,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
 
   if (state.phase === "check_error") { // 预检失败 fail-closed 禁提
     return {
+      ...riskFlags,
       canSubmit: false, // 禁止提交
       requiresForce: false, // 未知
       requiresTerminalWarningAck: false, // 未知
@@ -565,6 +589,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
   const check = state.check; // 取出当前权威预检数据
   if (!check) { // 缺少预检结果时 fail-closed
     return {
+      ...riskFlags,
       canSubmit: false, // 禁止提交
       requiresForce: false, // 未知
       requiresTerminalWarningAck: false, // 未知
@@ -584,6 +609,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
 
   if (check.isLastRepo) { // 硬阻断 1：最后一个成员服务禁止移除，引导安全归档工作区
     return {
+      ...riskFlags,
       canSubmit: false, // 硬阻断提交
       requiresForce, // 透传双维度状态
       requiresTerminalWarningAck, // 透传终端告警状态
@@ -597,6 +623,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
 
   if (check.blockingAgents.length > 0) { // 硬阻断 2：存在占用目标子仓的活跃 Agent
     return {
+      ...riskFlags,
       canSubmit: false, // 硬阻断提交
       requiresForce, // 透传双维度状态
       requiresTerminalWarningAck, // 透传终端告警状态
@@ -610,6 +637,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
 
   if (check.blockingTerminals.length > 0) { // 硬阻断 3：存在位于子仓或其子目录内的活跃终端
     return {
+      ...riskFlags,
       canSubmit: false, // 硬阻断提交
       requiresForce, // 透传双维度状态
       requiresTerminalWarningAck, // 透传终端告警状态
@@ -626,6 +654,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
     : check.canDetachClean || check.canDetachWithTerminalWarning; // 普通分支依赖两项普通移除标志之一
   if (!serverEligible) { // 服务端判定不具资格时一律禁提
     return {
+      ...riskFlags,
       canSubmit: false, // 禁止提交
       requiresForce, // 透传强删标记
       requiresTerminalWarningAck, // 透传告警标记
@@ -639,6 +668,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
 
   if (requiresForce && !confirmAliasMatched) { // 软门禁 1：需强删但尚未精确匹配别名
     return {
+      ...riskFlags,
       canSubmit: false, // 禁止提交
       requiresForce, // 要求强删
       requiresTerminalWarningAck, // 透传告警需求
@@ -652,6 +682,7 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
 
   if (requiresTerminalWarningAck && !state.acknowledgeTerminalCheckWarning) { // 软门禁 2：需终端告警确认但尚未勾选
     return {
+      ...riskFlags,
       canSubmit: false, // 禁止提交
       requiresForce, // 透传强删标记
       requiresTerminalWarningAck: true, // 要求勾选确认
@@ -683,6 +714,9 @@ export function evaluateDetachSubmission(state: DetachModalState): DetachSubmiss
       }; // 结束载荷构造
 
   return { // 所有门禁全部通过，允许提交
+    hasRisk,
+    allowEnterConfirm: !hasRisk,
+    preferCancelFocus: hasRisk,
     canSubmit: true, // 解锁提交按钮
     requiresForce, // 透传强删标记
     requiresTerminalWarningAck, // 透传终端告警标记

@@ -384,6 +384,32 @@ export async function runMra002Cases({
 
       await page.getByTestId("planning-abandon-btn").filter({ visible: true }).first().click({ timeout });
 
+      // 验证防误删二次确认弹窗弹出，且按 Enter 键不会误触发放弃删除
+      const abandonAlert = page.getByTestId("abandon-empty-modal-alert").filter({ visible: true }).first();
+      await abandonAlert.waitFor({ state: "visible", timeout });
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(300);
+      assert.ok(await abandonAlert.isVisible(), "在放弃空多仓弹窗中按 Enter 不应误关闭或触发删除");
+
+      const riskAckBox = page.getByTestId("abandon-risk-ack-checkbox").filter({ visible: true }).first();
+      await riskAckBox.waitFor({ state: "visible", timeout });
+      const abandonConfirmBtn = page.getByTestId("abandon-confirm-btn").filter({ visible: true }).first();
+      await abandonConfirmBtn.waitFor({ state: "visible", timeout });
+      const disabledBeforeAck =
+        (await abandonConfirmBtn.isDisabled().catch(() => false)) ||
+        (await abandonConfirmBtn.getAttribute("aria-disabled")) === "true";
+      assert.equal(disabledBeforeAck, true, "勾选风险确认前放弃确认按钮必须处于禁用态");
+      await riskAckBox.click({ timeout });
+      await waitUntil(
+        async () => {
+          const disabled = await abandonConfirmBtn.isDisabled().catch(() => false);
+          const ariaDisabled = await abandonConfirmBtn.getAttribute("aria-disabled");
+          return !disabled && ariaDisabled !== "true";
+        },
+        { timeoutMs: timeout, label: "abandon confirm button enabled after risk ack" },
+      );
+      await abandonConfirmBtn.click({ timeout });
+
       await waitUntil(
         async () => {
           const all = await listMultiWorkspaces(client);

@@ -427,12 +427,12 @@ export function formatPhase2RpcError(err: unknown): { readonly message: string; 
   return { message: sanitized, isRpcMissing: false }; // 常规脱敏错误信息
 } // 结束 formatPhase2RpcError
 
-/** 筛选跨仓批量提交弹窗候选子仓（AC-MRP2001-06：仅列出包含 Staged 变更的子仓）。 */
+/** 筛选跨仓批量提交弹窗候选子仓（AC-MRP2001-06 + W3：仅列出包含 Staged 变更且非只读参考仓的子仓）。 */
 export function getBatchCommitEligibleRepos(repos: readonly RepoChangesItem[]): RepoChangesItem[] { // 筛选可批量提交子仓
-  return repos.filter((repo) => repo.staged.length > 0); // 仅保留存在暂存文件的子仓
+  return repos.filter((repo) => repo.staged.length > 0 && repo.role !== "reference"); // 仅保留存在暂存文件且非只读参考仓的子仓
 } // 结束 getBatchCommitEligibleRepos
 
-/** 从跨仓批量提交结果中提取失败子仓 ID 列表，供一键仅勾选失败仓重试（不重提交已成功仓）。 */
+/** 从跨仓批量提交结果中提取失败子仓 ID 列表，供一键仅勾选失败仓重试（不重提交已成功仓或已安全跳过参考仓）。 */
 export function computeFailedBatchRepoIds(results: readonly BatchCommitRepoResult[]): string[] { // 提取失败子仓 ID
-  return results.filter((item) => !item.ok).map((item) => item.repoId); // 仅保留 ok===false 的子仓
+  return results.filter((item) => !item.ok && !item.skipped).map((item) => item.repoId); // 仅保留 ok===false 且非 skipped 的子仓
 } // 结束 computeFailedBatchRepoIds

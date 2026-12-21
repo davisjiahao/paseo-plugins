@@ -50,7 +50,12 @@ function shouldIgnoreGitDirEvent(filename: string | null): boolean {
 function computeSummarySignature(summary: WorkspaceSummary): string {
   // 改动原因：在摘要签名中纳入 metaFingerprint 与各仓 baseBranch（P1-04）；业务背景：仅修改 baseBranch 或 reviewedHashes 时也能可靠识别变化并推送；影响范围：MultiRepoWatcherRegistry 去重推送判定
   const repoSig = summary.repos.map((r) => `${r.repoId}:${r.branch}:${r.baseBranch}:${r.fingerprint}`).join("|"); // 拼接各仓 ID/分支/基准分支/指纹
-  return `${summary.metaFingerprint ?? ""}|${repoSig}`; // 前置 16 位元数据指纹确保元数据变更必不漏推
+  const pendingSig = (summary.pendingMembers ?? [])
+    .map((m) => `${m.memberId}:${m.state}:${m.attempts}:${m.stale ? "1" : "0"}`)
+    .join(",");
+  return pendingSig
+    ? `${summary.metaFingerprint ?? ""}|${repoSig}|${pendingSig}`
+    : `${summary.metaFingerprint ?? ""}|${repoSig}`; // 前置 16 位元数据指纹确保元数据变更必不漏推
 }
 
 export interface WatchWorkspaceOptions {

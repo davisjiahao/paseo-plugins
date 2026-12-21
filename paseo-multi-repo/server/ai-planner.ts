@@ -77,6 +77,10 @@ const DEFAULT_VERIFIED_PROVIDER_MODES: VerifiedProviderModeTable = { // 默认�
     plan: { verified: true, kind: "plan", enforcesPermissionGate: false, priority: 20 }, // Plan 只读规划模式（显式 verified=true，不假定强制审批门控）
     "read-only": { verified: true, kind: "readonly", enforcesPermissionGate: false, priority: 30 }, // 只读模式（显式 verified=true，不假定强制审批门控）
   }, // 结束 antigravity
+  "better-paseo-antigravity": { // 底层复用官方 agy acp CLI，实测与 antigravity 暴露一致的只读模式集合
+    plan: { verified: true, kind: "plan", enforcesPermissionGate: false, priority: 20 }, // Plan 只读规划模式（显式 verified=true，不假定强制审批门控）
+    "read-only": { verified: true, kind: "readonly", enforcesPermissionGate: false, priority: 30 }, // 只读模式（显式 verified=true，不假定强制审批门控）
+  }, // 结束 better-paseo-antigravity
   claude: { // Claude Code 原生只读模式集合
     plan: { verified: true, kind: "plan", enforcesPermissionGate: false, priority: 20 }, // Claude 原生 Plan 模式（显式 verified=true，不假定强制审批门控）
     "read-only": { verified: true, kind: "readonly", enforcesPermissionGate: false, priority: 30 }, // 只读模式（显式 verified=true）

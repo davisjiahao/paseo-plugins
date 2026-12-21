@@ -1,8 +1,10 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import { openWorkspacePluginPanel, type WorkspaceLayoutPanelClientHost } from "../panel-navigation";
 import { listMultiRepoWorkspacesRpc } from "../../shared/rpc";
 import { resolveWorkspacePlanningPhase } from "../../shared/schema";
 
-type HeaderButtonHost = Pick<PluginClientContext, "paseo" | "rpc" | "addHeaderButton" | "openPanel">;
+type HeaderButtonHost = Pick<PluginClientContext, "paseo" | "rpc" | "addHeaderButton"> &
+  WorkspaceLayoutPanelClientHost;
 
 const BATCH_DEBOUNCE_MS = 180;
 
@@ -30,13 +32,13 @@ export function registerMultiRepoHeaderButtons(
       id: "multi-repo-changes-shortcut",
       workspaceId,
       button: {
-        title: "打开多仓 Changes / Diff 面板",
+        title: "打开多仓 Changes / Diff 面板（支持 Next/Previous repo 快捷切仓）",
         icon: "GitCompare",
         label: "Changes",
         behavior: {
           kind: "action",
           onPress: () => {
-            client.openPanel(panelId, {
+            openWorkspacePluginPanel(client, panelId, {
               workspaceId,
               location: "workspace",
             });
@@ -59,7 +61,7 @@ export function registerMultiRepoHeaderButtons(
         behavior: {
           kind: "action",
           onPress: () => {
-            client.openPanel(planningPanelId, {
+            openWorkspacePluginPanel(client, planningPanelId, {
               workspaceId,
               location: "workspace",
             });

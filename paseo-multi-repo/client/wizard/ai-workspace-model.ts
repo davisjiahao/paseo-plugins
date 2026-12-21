@@ -782,11 +782,13 @@ export interface PlanningPanelActions {
   readonly canCancelBatchAttach: boolean;
   readonly canRetryBatchAttach: boolean;
   readonly canAbandonEmptyWorkspace: boolean;
+  readonly canSkipProvisionAndUnlock: boolean;
   readonly canOpenDevLead: boolean;
   readonly canRetryDevLead: boolean;
   readonly canOpenChanges: boolean;
   readonly selectedReposCount: number;
   readonly externalLinkBlocked: boolean;
+  readonly approveDisabledReason: string | null;
 }
 
 /** 从 `getPlanningStateRpc` 响应初始化规划面板状态快照。 */
@@ -1026,11 +1028,13 @@ export function derivePlanningPanelActions(
       canCancelBatchAttach: false,
       canRetryBatchAttach: false,
       canAbandonEmptyWorkspace: false,
+      canSkipProvisionAndUnlock: false,
       canOpenDevLead: false,
       canRetryDevLead: false,
       canOpenChanges: false,
       selectedReposCount: 0,
       externalLinkBlocked: false,
+      approveDisabledReason: null,
     };
   }
   const phase = resolveWorkspacePlanningPhase({ planningPhase: state.planningPhase });
@@ -1042,6 +1046,23 @@ export function derivePlanningPanelActions(
   const planningSession = state.meta.planningSession;
   const batchProgress = state.meta.batchProgress;
   const devLeadSession = state.meta.devLeadSession;
+  const draftValidation = phase === "proposal_ready" ? validateDraftPlanReposForCommit(activeRepos) : null;
+  const canApprovePlan =
+    phase === "proposal_ready" &&
+    selectedReposCount > 0 &&
+    (!externalLinkBlocked || overrideOk) &&
+    Boolean(draftValidation?.valid);
+
+  let approveDisabledReason: string | null = null;
+  if (phase === "proposal_ready" && !canApprovePlan) {
+    if (externalLinkBlocked && !overrideOk) {
+      approveDisabledReason = "当前需求仅含外部链接且缺乏实质正文，请先补充需求说明或勾选人工确认";
+    } else if (selectedReposCount === 0) {
+      approveDisabledReason = "请至少勾选 1 个仓库后再确认建仓";
+    } else if (draftValidation && !draftValidation.valid) {
+      approveDisabledReason = draftValidation.message ?? "当前仓库配置校验未通过，请修正后再确认建仓";
+    }
+  }
 
   return {
     phase,
@@ -1054,20 +1075,21 @@ export function derivePlanningPanelActions(
     canEditProposal: phase === "proposal_ready",
     canSupplementRequirement: phase === "proposal_ready",
     canToggleManualOverride: phase === "proposal_ready" && externalLinkBlocked,
-    canApprovePlan:
-      phase === "proposal_ready" &&
-      selectedReposCount > 0 &&
-      (!externalLinkBlocked || overrideOk),
+    canApprovePlan,
     canCancelBatchAttach:
       phase === "provisioning" && batchProgress?.status === "running",
     canRetryBatchAttach:
       phase === "failed" && Boolean(pendingPlan && pendingPlan.repos.some((r) => r.selected)),
     canAbandonEmptyWorkspace: state.meta.repos.length === 0 && phase !== "provisioning",
+    canSkipProvisionAndUnlock:
+      state.meta.repos.length === 0 &&
+      (phase === "planning" || phase === "proposal_ready" || phase === "failed"),
     canOpenDevLead: phase === "ready" && Boolean(devLeadSession?.agentId),
     canRetryDevLead: phase === "ready" && devLeadSession?.status === "failed",
     canOpenChanges: phase === "ready" && state.meta.repos.length > 0,
     selectedReposCount,
     externalLinkBlocked,
+    approveDisabledReason,
   };
 }
 
@@ -1079,13 +1101,251 @@ export function togglePlanRepoSelected(
   return repos.map((repo) => (repo.key === key ? { ...repo, selected: !repo.selected } : repo));
 }
 
-/** 更新提案中指定仓库行的可编辑字段（alias / branch / baseBranch / branchMode）。 */
+/** 更新提案中指定仓库行的可编辑字段（alias / branch / baseBranch / branchMode / role）。 */
 export function updatePlanRepoField(
   repos: readonly WorkspacePlanRepo[],
   key: string,
-  patch: Partial<Pick<WorkspacePlanRepo, "alias" | "branch" | "baseBranch" | "branchMode">>,
+  patch: Partial<Pick<WorkspacePlanRepo, "alias" | "branch" | "baseBranch" | "branchMode" | "role">>,
 ): WorkspacePlanRepo[] {
-  return repos.map((repo) => (repo.key === key ? { ...repo, ...patch } : repo));
+  return repos.map((repo) => {
+    if (repo.key !== key) return repo;
+    const next: WorkspacePlanRepo = { ...repo, ...patch };
+    if (
+      (patch.role === "write" || patch.role === "downstream-verify") &&
+      patch.branch === undefined
+    ) {
+      const currentBranch = repo.branch.trim();
+      const baseBranch = (patch.baseBranch !== undefined ? patch.baseBranch : repo.baseBranch)?.trim() ?? "";
+      if (!currentBranch || (baseBranch && currentBranch === baseBranch)) {
+        const rawAlias = (patch.alias !== undefined ? patch.alias : repo.alias).trim() || repo.key;
+        const candidate = `feat/${rawAlias}`;
+        const fallback = `feat/${repo.key}`;
+        if (SafeBranchNameSchema.safeParse(candidate).success && candidate !== baseBranch) {
+          next.branch = candidate;
+        } else if (SafeBranchNameSchema.safeParse(fallback).success && fallback !== baseBranch) {
+          next.branch = fallback;
+        } else {
+          next.branch = "feat/workspace";
+        }
+      }
+    }
+    return next;
+  });
+}
+
+// ============================================================================
+// AI 建区展示与交互拦截纯模型（Batch 1，零 React/RN/Node 依赖）
+// ============================================================================
+
+/**
+ * 识别仅包含外部 URL 且去除 URL、空白与标点后缺乏实质正文（有效字符 < 8）的输入。
+ * 空串或无 URL 的普通短文本均返回 `false`。
+ */
+export function isPureExternalLinkRequirement(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (!/(?:https?:\/\/|www\.)[^\s<>()\[\]"']+/i.test(trimmed)) return false;
+
+  const stripped = trimmed
+    .replace(/\[[^\]]*\]\((?:https?:\/\/|www\.)[^)\s]+\)/gi, " ")
+    .replace(/<\s*(?:https?:\/\/|www\.)[^>\s]+\s*>/gi, " ")
+    .replace(/(?:https?:\/\/|www\.)[^\s<>()\[\]"']+/gi, " ")
+    .replace(/[\s\p{P}\p{S}]+/gu, "");
+  return stripped.length < 8;
+}
+
+/** 需求预览提取结果结构。 */
+export interface RequirementPreview {
+  readonly preview: string;
+  readonly hasProtocolHeader: boolean;
+  readonly isTruncated: boolean;
+  readonly totalLength: number;
+}
+
+function extractQuestionFromTrailingJson(segment: string): string | null {
+  const qMarker = segment.lastIndexOf('"question"');
+  if (qMarker === -1) return null;
+
+  // 从 "question" 向前尝试最多 12 个 '{'，匹配字符串感知的平衡花括号后 JSON.parse，避免贪婪正则或嵌套对象失败
+  let searchEnd = qMarker;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const openIdx = segment.lastIndexOf("{", searchEnd - 1);
+    if (openIdx === -1) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let closeIdx = -1;
+    for (let i = openIdx; i < segment.length; i += 1) {
+      const ch = segment[i]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx > qMarker) {
+      try {
+        const parsed = JSON.parse(segment.slice(openIdx, closeIdx + 1)) as Record<string, unknown>;
+        if (typeof parsed.question === "string" && parsed.question.trim().length > 0) {
+          return parsed.question.trim();
+        }
+      } catch {
+        // 继续向外层 '{' 尝试
+      }
+    }
+    searchEnd = openIdx;
+  }
+
+  // 兜底：尾部 JSON 被截断时按 JSON 字符串转义语法提取 question 值
+  const fallbackMatch = /"question"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(segment.slice(qMarker));
+  if (fallbackMatch?.[1] !== undefined) {
+    try {
+      const decoded = JSON.parse(`"${fallbackMatch[1]}"`) as unknown;
+      if (typeof decoded === "string" && decoded.trim().length > 0) {
+        return decoded.trim();
+      }
+    } catch {
+      return fallbackMatch[1].trim() || null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 提取可读的需求预览文本：
+ * - 含 `[DCHAT_TOPIC]` 等内部协议头时自动隐藏协议长文，优先提取首行标题 + 尾部 JSON 中的 `question` 字段；
+ * - 无协议头时按 `maxChars`（默认 160）截断并准确标记 `isTruncated`。
+ */
+export function extractRequirementPreview(
+  text: string | undefined,
+  maxChars = 160,
+): RequirementPreview {
+  if (!text) {
+    return { preview: "", hasProtocolHeader: false, isTruncated: false, totalLength: 0 };
+  }
+  const totalLength = text.length;
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { preview: "", hasProtocolHeader: false, isTruncated: false, totalLength };
+  }
+
+  const safeMax = Math.max(1, maxChars);
+  const markerIdx = trimmed.indexOf("[DCHAT_TOPIC]");
+  if (markerIdx !== -1) {
+    const headerPart = trimmed.slice(0, markerIdx).trim();
+    const firstLine = headerPart
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean) ?? "";
+    const question = extractQuestionFromTrailingJson(trimmed.slice(markerIdx));
+    let combined = "";
+    if (firstLine && question) {
+      combined = firstLine.includes(question) ? firstLine : `${firstLine}\n${question}`;
+    } else {
+      combined = question || firstLine || headerPart;
+    }
+    const preview =
+      combined.length > safeMax ? `${combined.slice(0, safeMax).trimEnd()}…` : combined;
+    return {
+      preview,
+      hasProtocolHeader: true,
+      isTruncated: true,
+      totalLength,
+    };
+  }
+
+  if (trimmed.length > safeMax) {
+    return {
+      preview: `${trimmed.slice(0, safeMax).trimEnd()}…`,
+      hasProtocolHeader: false,
+      isTruncated: true,
+      totalLength,
+    };
+  }
+  return {
+    preview: trimmed,
+    hasProtocolHeader: false,
+    isTruncated: false,
+    totalLength,
+  };
+}
+
+/** 放弃空多仓二次确认弹窗守卫入参。 */
+export interface AbandonEmptyGuardInput {
+  readonly hasActivePlanningSession: boolean;
+  readonly hasPendingPlan: boolean;
+  readonly planningPhase: WorkspacePlanningPhase;
+  readonly riskAcknowledged: boolean;
+  readonly isSubmitting: boolean;
+}
+
+/** 放弃空多仓二次确认弹窗守卫输出。 */
+export interface AbandonEmptyGuardResult {
+  readonly requiresRiskAck: boolean;
+  readonly canConfirm: boolean;
+  readonly preferCancelFocus: true;
+  readonly allowEnterConfirm: false;
+}
+
+/**
+ * 判定工作区是否存在创建中或活跃的规划会话 / 已解锁会话 / 开发 Lead 会话。
+ * 供放弃空工作区弹窗统一门控风险确认复选框，避免已解锁 0 仓工作区绕过二次确认。
+ */
+export function hasActiveWorkspaceSession(meta: MultiRepoMeta | null | undefined): boolean {
+  const planningSession = meta?.planningSession;
+  const devLeadSession = meta?.devLeadSession;
+  return Boolean(
+    planningSession?.status === "creating" ||
+      ((planningSession?.status === "active" || planningSession?.status === "unlocked") &&
+        Boolean(planningSession.agentId)) ||
+      (devLeadSession?.status === "active" && Boolean(devLeadSession.agentId)),
+  );
+}
+
+/**
+ * 判定 AI 建区后是否把工作区路由跳转委托给 `onOpenPlanningPanel`。
+ * 仅桌面端且宿主 `openPanel` 自带跳转（如 Paseo 0.18.x）时返回 `true`；
+ * Paseo 0.19+/0.22.1 `workspaceLayout(id).open` 仅开面板不跳路由，必须返回 `false` 以便调用 `navigation.openWorkspace`。
+ */
+export function shouldDelegateWorkspaceNavigationToPlanningPanel(input: {
+  readonly useScreenMode: boolean;
+  readonly hasOpenPlanningPanel: boolean;
+  readonly planningPanelNavigatesWorkspace: boolean;
+}): boolean {
+  return !input.useScreenMode && input.hasOpenPlanningPanel && input.planningPanelNavigatesWorkspace;
+}
+
+/** 计算放弃空多仓高危确认弹窗的防误触守卫状态（默认聚焦取消、禁 Enter 提交、有活跃会话或提案时强勾风险确认）。 */
+export function evaluateAbandonEmptyGuard(
+  input: AbandonEmptyGuardInput,
+): AbandonEmptyGuardResult {
+  const requiresRiskAck = input.hasActivePlanningSession || input.hasPendingPlan;
+  const canConfirm =
+    !input.isSubmitting &&
+    input.planningPhase !== "provisioning" &&
+    (!requiresRiskAck || input.riskAcknowledged);
+  return {
+    requiresRiskAck,
+    canConfirm,
+    preferCancelFocus: true,
+    allowEnterConfirm: false,
+  };
 }
 
 /**
@@ -1129,7 +1389,8 @@ export function validateDraftPlanReposForCommit(
     }
     seenAliases.add(lower);
 
-    if (!SafeBranchNameSchema.safeParse(repo.branch.trim()).success) {
+    const trimmedBranch = repo.branch.trim();
+    if (!(repo.role === "reference" && trimmedBranch === "") && !SafeBranchNameSchema.safeParse(trimmedBranch).success) {
       return {
         valid: false,
         message: `仓库 ${aliasCheck.data} 目标分支 "${repo.branch}" 格式不合法`,

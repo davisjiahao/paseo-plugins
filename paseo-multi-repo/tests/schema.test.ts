@@ -87,6 +87,9 @@ import {
   TopologyChangedEventSchema, // 引入 MRS-001 结构化拓扑事件 Schema（双向保留）
   UpgradeToMultiRepoInputSchema, // 引入 MRS-001 原生单仓升级入参 Schema
   UpgradeToMultiRepoOutputSchema, // 引入 MRS-001 原生单仓升级出参 Schema
+  PlanningSessionStatusSchema,
+  UnlockPlanningSessionInputSchema,
+  UnlockPlanningSessionOutputSchema,
   UpgradedFromHandoffSchema, // 引入 MRS-001 嵌套 Handoff 状态 Schema
   WatchPlanningProgressInputSchema, // 引入 MRA-002 规划进度订阅入参 Schema
   WorkspacePlanSchema, // 引入工作区规划方案 Schema
@@ -100,6 +103,7 @@ import {
 } from "../shared/schema";
 import {
   abandonEmptyWorkspaceRpc, // 改动原因：引入 MRA-002 放弃空多仓独立 RPC；业务背景：校验契约名称与基线隔离；影响范围：tests/schema.test.ts
+  unlockPlanningSessionRpc, // 引入跳过拉仓并原子解锁规划会话独立 RPC
   aiCancelJobRpc, // 改动原因：引入 MRA-001 独立具名取消任务 RPC；业务背景：校验 CONTRACT-MRA001-04 与 10 项基线零退化；影响范围：tests/schema.test.ts
   aiPlanHydrateRpc, // 引入 MRA-001 独立具名水合 RPC（CONTRACT-MRA001-02）
   aiPlanWatchSubscription, // 引入 MRA-001 独立具名规划订阅（CONTRACT-MRA001-01）
@@ -1382,4 +1386,28 @@ test("TC-MRA002-T1: 空多仓规划 Meta 向后兼容、resolveWorkspacePlanning
     PlanningProgressEventSchema.safeParse({ ...progressEvent, type: "invalid_evt" }).success,
     false,
   ); // 非法事件类型拒绝
+
+  // AI 建区 UX Batch 1：PlanningSessionStatus unlocked、UnlockPlanningSession 契约与 DevLeadSessionState.createdAt
+  for (const status of ["creating", "active", "archived", "failed", "unlocked"] as const) {
+    assert.equal(PlanningSessionStatusSchema.parse(status), status);
+  }
+  assert.equal(PlanningSessionStatusSchema.safeParse("unknown").success, false);
+  assert.equal(unlockPlanningSessionRpc.name, "multi_repo.unlock_planning_session");
+  assert.equal(UnlockPlanningSessionInputSchema.safeParse({ workspaceId: "" }).success, false);
+  assert.equal(UnlockPlanningSessionInputSchema.parse({ workspaceId: "ws-1" }).workspaceId, "ws-1");
+  const unlockedMeta = MultiRepoMetaSchema.parse({
+    ...emptyPlanningMeta,
+    planningPhase: "ready",
+    planningSession: { agentId: "ag-plan-1", status: "unlocked" },
+    devLeadSession: { agentId: "ag-plan-1", status: "active", createdAt: "2026-12-21T10:00:00.000Z" },
+  });
+  const unlockOut = UnlockPlanningSessionOutputSchema.parse({
+    workspaceId: "ws-1",
+    unlocked: true,
+    planningPhase: "ready",
+    unlockedAgentId: "ag-plan-1",
+    meta: unlockedMeta,
+  });
+  assert.equal(unlockOut.unlocked, true);
+  assert.equal(unlockOut.meta.devLeadSession?.createdAt, "2026-12-21T10:00:00.000Z");
 }); // 结束 TC-MRA002-T1 测试

@@ -19,14 +19,17 @@ import {
   DetachRepoInputSchema,
   type DetachRepoOutput,
   type DetachRepoRawInput, // 改动原因：引入原始 detach 入参类型兼容省略 default 字段；业务背景：CONTRACT-MRS001-04；影响范围：server/provisioner.ts
+  type DetachedRepoRecord,
   ListMultiRepoWorkspacesInputSchema,
   type ListMultiRepoWorkspacesInput,
   type ListMultiRepoWorkspacesOutput,
+  MAX_DETACHED_MEMBERS,
   MAX_SERVICE_AUDIT_LOG_ENTRIES, // 改动原因：引入审计日志上限常量 50；业务背景：CONTRACT-MRS001-01 滚动截断；影响范围：server/provisioner.ts
   type MultiRepoMeta,
   MultiRepoMetaSchema,
   type MultiRepoSettings,
   type MultiRepoWorkspaceItem,
+  type PendingRepoMember,
   type PreArchiveCheck,
   type PreDetachCheckInput, // 改动原因：引入移除前安全预检入参类型；业务背景：CONTRACT-MRS001-03；影响范围：server/provisioner.ts
   PreDetachCheckInputSchema, // 改动原因：引入移除前安全预检入参校验 Schema；业务背景：CONTRACT-MRS001-03；影响范围：server/provisioner.ts
@@ -36,6 +39,8 @@ import {
   type PreUpgradeCheckOutput, // 改动原因：引入 MRS-001 单仓升级预检出参类型；业务背景：CONTRACT-MRS001-07；影响范围：server/provisioner.ts
   type RepoArchiveCheckItem,
   type RepoBinding,
+  type RepoRole,
+  type RepoServiceMeta,
   type RequirementContext, // 改动原因：引入 MRA-001 需求上下文类型（CONTRACT-MRA001-06）；业务背景：供多仓元数据与受管 AGENTS.md v2 持久化脱敏需求上下文；影响范围：server/provisioner.ts
   RequirementContextSchema, // 引入需求上下文 Zod Schema 执行写前校验
   type RetryUpgradeHandoffInput, // 改动原因：引入 MRS-001 升级 Handoff 幂等重试入参类型；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
@@ -88,9 +93,21 @@ import {
   defaultMultiRepoIndex,
   emitWorkspaceTopologyChanged,
 } from "./multi-repo-index";
-import { sanitizeRecord } from "./secret-sanitizer"; // 改动原因：引入统一递归凭据脱敏器（DEC-MRA001-04）；业务背景：确保落盘至 multiRepo.requirementContext / .multi-repo.json / AGENTS.md v2 的全部文本零凭据残留；影响范围：server/provisioner.ts
+import {
+  MULTI_REPO_META_FILENAME,
+  persistWorkspaceMetaWithRollback,
+  withWorkspaceLock,
+  writeMetaMirrorFile,
+  writeRootFileAtomic,
+} from "./workspace-meta-persistence";
+import { sanitizeRecord, sanitizeSecrets } from "./secret-sanitizer"; // 改动原因：引入统一递归凭据脱敏器（DEC-MRA001-04）；业务背景：确保落盘至 multiRepo.requirementContext / .multi-repo.json / AGENTS.md v2 及失败原因的全部文本零凭据残留；影响范围：server/provisioner.ts
 
-export const MULTI_REPO_META_FILENAME = ".multi-repo.json";
+export {
+  MULTI_REPO_META_FILENAME,
+  persistWorkspaceMetaWithRollback,
+  withWorkspaceLock,
+  writeMetaMirrorFile,
+};
 export const MULTI_REPO_AGENTS_FILENAME = "AGENTS.md"; // 改动原因：导出根目录受管引导文件名常量；业务背景：方案 C 在聚合根目录仅生成 AGENTS.md（不生成 CLAUDE.md）提示多仓规则；影响范围：provisioner.ts 根文件生成、保留别名校验与归档清理
 
 // 改动原因：定义聚合根目录保留文件名小写集合；业务背景：在大小写不敏感文件系统（如 macOS APFS）下防止子仓别名撞名覆盖 .multi-repo.json 或 AGENTS.md（不占 claude.md）；影响范围：createMultiRepoWorkspace 与 attachRepo 别名校验
@@ -134,6 +151,92 @@ const MANAGED_AGENTS_MD_VERSIONS = new Set<string>([
 ]);
 
 /**
+ * W3：可选拓扑增强上下文（供 `buildManagedAgentsMd` 在无 `requirementContext` 或补充拓扑信息时渲染）。
+ */
+export interface ManagedAgentsTopologyContext {
+  readonly melosIssueId?: string;
+  readonly melosIssueIdentifier?: string;
+  readonly melosProjectAlias?: string;
+  readonly mapSnapshotId?: string;
+  readonly releaseOrder?: readonly string[];
+  readonly repos?: ReadonlyArray<{
+    readonly alias: string;
+    readonly serviceName?: string;
+    readonly role?: RepoRole;
+    readonly baseBranch?: string | null;
+    readonly branch?: string;
+    readonly serviceMeta?: RepoServiceMeta;
+  }>;
+}
+
+function escapeMarkdownTableCell(raw: string): string {
+  return sanitizeSecrets(raw).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+}
+
+function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): string[] {
+  const melosLabel = topology.melosIssueIdentifier?.trim() || topology.melosIssueId?.trim() || "";
+  const projectAlias = topology.melosProjectAlias?.trim() || "";
+  const mapSnapshotId = topology.mapSnapshotId?.trim() || "";
+  const releaseOrder = (topology.releaseOrder ?? []).map((item) => item.trim()).filter(Boolean);
+  const repos = topology.repos ?? [];
+  const hasRepoTopology = repos.some((repo) => Boolean(repo.role || repo.serviceMeta));
+  const referenceRepos = repos.filter((repo) => repo.role === "reference");
+
+  if (!melosLabel && !projectAlias && !mapSnapshotId && releaseOrder.length === 0 && !hasRepoTopology) {
+    return [];
+  }
+
+  const lines: string[] = ["", "## 服务拓扑与协作边界", ""];
+  if (melosLabel) {
+    const projectSuffix = projectAlias ? `（项目：${sanitizeSecrets(projectAlias)}）` : "";
+    lines.push(`- 关联 Melos 工单：\`${sanitizeSecrets(melosLabel)}\`${projectSuffix}`);
+  } else if (projectAlias) {
+    lines.push(`- 关联 Melos 项目：\`${sanitizeSecrets(projectAlias)}\``);
+  }
+  if (mapSnapshotId) {
+    lines.push(`- 服务地图快照 ID：\`${sanitizeSecrets(mapSnapshotId)}\``);
+  }
+  if (releaseOrder.length > 0) {
+    lines.push(`- 建议发布顺序：${releaseOrder.map((s) => `\`${sanitizeSecrets(s)}\``).join(" → ")}`);
+  }
+
+  if (hasRepoTopology && repos.length > 0) {
+    lines.push(
+      "",
+      "### 仓库角色与服务拓扑清单",
+      "",
+      "| 仓库别名 | 角色 | 服务编码 / Odin NS | 写主权资源 | 上下游依赖 | 未解决异味数 |",
+      "| --- | --- | --- | --- | --- | --- |",
+    );
+    for (const repo of repos) {
+      const roleText = repo.role ?? "write";
+      const meta = repo.serviceMeta;
+      const serviceIdentity = [meta?.serviceCode, meta?.odinNs].filter(Boolean).join(" / ");
+      const ownedText = meta?.ownedResources && meta.ownedResources.length > 0 ? meta.ownedResources.join(", ") : "";
+      const depParts: string[] = [];
+      if (meta?.upstream && meta.upstream.length > 0) depParts.push(`上游: ${meta.upstream.join(", ")}`);
+      if (meta?.downstream && meta.downstream.length > 0) depParts.push(`下游: ${meta.downstream.join(", ")}`);
+      const depText = depParts.join("; ");
+      const anomalyText = typeof meta?.openAnomalyCount === "number" ? String(meta.openAnomalyCount) : "";
+      lines.push(
+        `| \`${escapeMarkdownTableCell(repo.alias)}\` | \`${roleText}\` | ${serviceIdentity ? escapeMarkdownTableCell(serviceIdentity) : "—"} | ${ownedText ? escapeMarkdownTableCell(ownedText) : "—"} | ${depText ? escapeMarkdownTableCell(depText) : "—"} | ${anomalyText || "—"} |`,
+      );
+    }
+  }
+
+  if (referenceRepos.length > 0) {
+    lines.push("", "### 只读契约参考仓硬约束", "");
+    for (const repo of referenceRepos) {
+      lines.push(
+        `- \`${sanitizeSecrets(repo.alias)}\`：只读契约参考仓（detached HEAD），严禁修改或提交代码。`,
+      );
+    }
+  }
+
+  return lines;
+}
+
+/**
  * 改动原因：将脱敏后的结构化 `RequirementContext` 渲染为受管 `AGENTS.md` v2 附加章节（DEC-MRA001-05 / §5.1）。
  * 业务背景：让进入 AI 生成聚合根目录的任意 Agent 立即可见需求摘要、原始需求、外部引用与逐仓分支依据，且不触碰各子仓自有 `AGENTS.md`。
  * 影响范围：buildManagedAgentsMd。
@@ -169,7 +272,8 @@ function renderRequirementContextSection(rawContext: RequirementContext): string
     lines.push("", "### 仓库与分支规划", ""); // 仓库小节标题
     for (const repo of ctx.repos) { // 遍历子仓规划（上限 50）
       const baseText = repo.baseBranch ?? "n/a"; // 兼容 checkout-branch 无基线分支场景
-      lines.push(`- \`${repo.alias}\` (${repo.serviceName}) · mode=\`${repo.branchMode}\` · base=\`${baseText}\` · branch=\`${repo.branch}\` · ${repo.reason}`); // 输出单仓摘要行
+      const rolePart = repo.role ? ` · role=\`${repo.role}\`` : "";
+      lines.push(`- \`${repo.alias}\` (${repo.serviceName})${rolePart} · mode=\`${repo.branchMode}\` · base=\`${baseText}\` · branch=\`${repo.branch}\` · ${repo.reason}`); // 输出单仓摘要行
     } // 结束子仓遍历
   } // 结束子仓渲染
 
@@ -177,17 +281,30 @@ function renderRequirementContextSection(rawContext: RequirementContext): string
 } // 结束 renderRequirementContextSection
 
 /**
- * 改动原因：扩展受管 `AGENTS.md` 构造函数以支持 v1 静态模式与携带脱敏需求上下文的 v2 哈希校验模式（DEC-MRA001-05 / §5.1）。
- * 业务背景：未传 `requirementContext` 时返回原样 v1 模板确保旧调用与单测零回归；传入时生成带首行 SHA-256 注释头的 v2 文档。
+ * 改动原因：扩展受管 `AGENTS.md` 构造函数以支持 v1 静态模式与携带脱敏需求上下文/拓扑信息的 v2 哈希校验模式（DEC-MRA001-05 / W3）。
+ * 业务背景：未传 `requirementContext` 与有效 `topology` 时返回原样 v1 模板确保旧调用与单测零回归；传入时生成带首行 SHA-256 注释头的 v2 文档。
  * 影响范围：writeManagedAgentsFile、createMultiRepoWorkspace 与单测校验。
  */
-export function buildManagedAgentsMd(requirementContext?: RequirementContext): string { // 导出受管 AGENTS.md 构造函数
-  if (!requirementContext) { // 未提供需求上下文时返回静态 v1 模板保持向后兼容
+export function buildManagedAgentsMd(
+  requirementContext?: RequirementContext,
+  topology?: ManagedAgentsTopologyContext,
+): string { // 导出受管 AGENTS.md 构造函数
+  const mergedTopology: ManagedAgentsTopologyContext = {
+    melosIssueId: topology?.melosIssueId ?? requirementContext?.melosIssueId,
+    melosIssueIdentifier: topology?.melosIssueIdentifier ?? requirementContext?.melosIssueIdentifier,
+    melosProjectAlias: topology?.melosProjectAlias ?? requirementContext?.melosProjectAlias,
+    mapSnapshotId: topology?.mapSnapshotId ?? requirementContext?.mapSnapshotId,
+    releaseOrder: topology?.releaseOrder ?? requirementContext?.releaseOrder,
+    repos: topology?.repos ?? requirementContext?.repos,
+  };
+  const topologyLines = renderTopologyOverviewSection(mergedTopology);
+  if (!requirementContext && topologyLines.length === 0) { // 未提供需求上下文且无拓扑附加信息时返回静态 v1 模板保持向后兼容
     return MANAGED_AGENTS_MD_V1; // 返回带单个尾换行的 v1 模板内容
   } // 结束 v1 分支
-  const body = [ // 组装 v2 首行后的完整 LF 正文（含 v1 四规则 + 脱敏需求上下文）
+  const body = [ // 组装 v2 首行后的完整 LF 正文（含 v1 四规则 + 可选拓扑段落 + 可选脱敏需求上下文）
     ...MANAGED_AGENTS_RULES_LINES, // 继承 v1 四条规则
-    ...renderRequirementContextSection(requirementContext), // 追加脱敏需求上下文
+    ...topologyLines,
+    ...(requirementContext ? renderRequirementContextSection(requirementContext) : []), // 追加脱敏需求上下文
     "", // 尾随空项确保末尾恰好保留单个 \n
   ].join("\n").replace(/\r\n/g, "\n"); // 统一归一化为 LF 再计算 SHA-256
   const sha256 = crypto.createHash("sha256").update(body, "utf8").digest("hex"); // 计算首行后 LF 正文 SHA-256
@@ -366,16 +483,38 @@ export function isUnmodifiedManagedAgentsMdFile( // 基于有界可读流校验�
 /**
  * Provisioner 依赖的 Paseo 服务端 API 最小子集，兼容真实 `@getpaseo/client` 与单测 mock。
  */
+export type WorkspaceArchiveOptions =
+  | string
+  | {
+      readonly requestId?: string;
+      readonly force?: boolean;
+    };
+
 type WorkspaceArchiveConfirmation = Pick<PaseoWorkspaceArchiveResult, "workspaceId" | "error"> | void; // 只消费宿主归档回包中判定成功必需的字段
+type WorkspaceHandleArchiveFn =
+  | ((options?: WorkspaceArchiveOptions) => Promise<WorkspaceArchiveConfirmation>)
+  | ((requestId?: string) => Promise<WorkspaceArchiveConfirmation>);
+type WorkspacesNamespaceArchiveFn =
+  | ((workspaceId: string, options?: WorkspaceArchiveOptions) => Promise<WorkspaceArchiveConfirmation>)
+  | ((workspaceId: string, requestId?: string) => Promise<WorkspaceArchiveConfirmation>);
 
 export async function archiveWorkspaceWithConfirmation( // 手动与 AI 建区补偿共用同一宿主确认门禁
-  workspaces: Pick<ProvisionerPaseoApi["workspaces"], "archive">, // 保留缺少命名空间归档的宿主兼容
-  handle: Pick<ProvisionerWorkspaceHandle, "id" | "archive">, // 校验此次创建的真实工作区 ID
+  workspaces: { readonly archive?: WorkspacesNamespaceArchiveFn }, // 保留缺少命名空间归档与 0.18.1/0.22.0 SDK 签名兼容
+  handle: { readonly id: string; readonly archive?: WorkspaceHandleArchiveFn }, // 校验此次创建的真实工作区 ID
 ): Promise<void> { // 只有显式成功才正常返回
+  const forceOptions = { force: true } as const; // Paseo 0.21.6+ 补偿归档强制传 force: true 避免被 workspace.archive.before 拦截回滚
   let result: WorkspaceArchiveConfirmation; // 保存实际归档回包
-  if (typeof handle.archive === "function") result = await handle.archive(); // 优先使用绑定当前工作区的接口
-  else if (typeof workspaces.archive === "function") result = await workspaces.archive(handle.id); // 兼容按 ID 归档的宿主
-  else throw new Error("宿主未提供工作区归档补偿接口"); // 缺方法时必须留下孤儿诊断
+  if (typeof handle.archive === "function") {
+    result = await (handle.archive as (options: { readonly force: true }) => Promise<WorkspaceArchiveConfirmation>)(
+      forceOptions,
+    ); // 优先使用绑定当前工作区的接口
+  } else if (typeof workspaces.archive === "function") {
+    result = await (
+      workspaces.archive as (workspaceId: string, options: { readonly force: true }) => Promise<WorkspaceArchiveConfirmation>
+    )(handle.id, forceOptions); // 兼容按 ID 归档的宿主
+  } else {
+    throw new Error("宿主未提供工作区归档补偿接口"); // 缺方法时必须留下孤儿诊断
+  }
   if (!result || typeof result !== "object") throw new Error("宿主工作区归档补偿缺少确认返回"); // 拒绝空回包
   if (result.workspaceId !== handle.id) throw new Error("宿主工作区归档补偿返回工作区 ID 不匹配"); // 其他工作区确认不可复用
   if (result.error !== null) throw new Error("宿主工作区归档补偿返回错误: " + String(result.error)); // 仅 null 表示明确成功
@@ -396,7 +535,7 @@ export interface ProvisionerWorkspaceHandle {
   } | null>; // 结束 refresh 签名扩展
   setMetadata(patch: Record<string, unknown>): Promise<void>;
   /** 改动原因：新增可选宿主归档补偿方法签名（DEC-MRA001-06 / P1-05）；业务背景：`workspaces.create` 成功后若 `setMetadata` 抛错，须同步触发宿主 `archive()` 补偿防止孤儿工作区；影响范围：createMultiRepoWorkspace 与 T3 ai-provisioner.ts。 */
-  archive?(): Promise<WorkspaceArchiveConfirmation>; // 补偿必须验证真实返回内容
+  archive?: WorkspaceHandleArchiveFn; // 补偿必须验证真实返回内容，兼容 0.18.1 与 0.21.6+ `{ force: true }`
   readonly agents?: { // 改动原因：扩展工作区句柄可选 agents.create 能力并对齐真实 SDK 参数类型（P0-03）；业务背景：供 T4 跨工作区 Handoff 在新多仓创建目标 Lead 会话；影响范围：ProvisionerWorkspaceHandle
     create?(options: PaseoWorkspaceAgentCreateOptions & { cwd?: string }): Promise<{ readonly id: string }>; // 幂等创建目标会话接口
   }; // 结束 agents 子接口扩展
@@ -464,8 +603,8 @@ export interface ProvisionerPaseoApi {
   readonly workspaces: {
     create(options: PaseoWorkspaceCreateOptions): Promise<ProvisionerWorkspaceHandle>;
     ref(workspace: string): ProvisionerWorkspaceHandle;
-    /** 改动原因：新增可选 workspaces.archive(workspaceId) 兜底补偿签名（DEC-MRA001-06 / P1-05）；业务背景：句柄无 archive() 时回退调用命名空间级归档补偿；影响范围：createMultiRepoWorkspace。 */
-    archive?(workspaceId: string): Promise<WorkspaceArchiveConfirmation>; // 缺确认将被运行时归类为补偿不完整
+    /** 改动原因：新增可选 workspaces.archive(workspaceId, options) 兜底补偿签名（DEC-MRA001-06 / P1-05）；业务背景：句柄无 archive() 时回退调用命名空间级归档补偿；影响范围：createMultiRepoWorkspace。 */
+    archive?: WorkspacesNamespaceArchiveFn; // 缺确认将被运行时归类为补偿不完整，兼容 0.18.1 与 0.21.6+ `{ force: true }`
     list?(options?: {
       page?: { limit: number; cursor?: string };
     }): Promise<{
@@ -542,39 +681,7 @@ function formatErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/**
- * T2: 按 `workspaceId` 维护进程内异步互斥锁，串行化 `attachRepo`、`detachRepo` 与 `cleanupArchivedMultiRepo`，
- * 防止并发读写 metadata、磁盘镜像与 Git worktree 时发生后写覆盖或状态背离。
- */
-const workspaceLocks = new Map<string, Promise<void>>();
-
-export async function withWorkspaceLock<T>(
-  workspaceId: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const prev = workspaceLocks.get(workspaceId) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = prev.then(
-    () => gate,
-    () => gate,
-  );
-  workspaceLocks.set(workspaceId, tail);
-
-  await prev.catch(() => {});
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (workspaceLocks.get(workspaceId) === tail) {
-      workspaceLocks.delete(workspaceId);
-    }
-  }
-}
-
-async function realpathSafe(targetPath: string): Promise<string> {
+export async function realpathSafe(targetPath: string): Promise<string> {
   const resolved = path.resolve(targetPath);
   try {
     return await fs.realpath(resolved);
@@ -911,6 +1018,7 @@ export async function listMultiRepoWorkspaces(
   }
 
   const scanStartRevision = index.currentRevision;
+  const rawWorkspaces: MultiRepoWorkspaceItem[] = [];
   const workspaces: MultiRepoWorkspaceItem[] = [];
   const seenIds = new Set<string>();
   let cursor: string | undefined;
@@ -925,9 +1033,16 @@ export async function listMultiRepoWorkspaces(
       if (filterSet && !filterSet.has(entry.id)) continue;
       const parsed = MultiRepoMetaSchema.safeParse(entry.metadata?.multiRepo);
       if (parsed.success) {
-        workspaces.push({
+        rawWorkspaces.push({
           workspaceId: entry.id,
           meta: parsed.data,
+        });
+        const decoratedPending = decoratePendingMembersForRead(entry.id, parsed.data.pendingMembers);
+        workspaces.push({
+          workspaceId: entry.id,
+          meta: decoratedPending
+            ? { ...parsed.data, pendingMembers: decoratedPending }
+            : parsed.data,
         });
       }
     }
@@ -938,9 +1053,9 @@ export async function listMultiRepoWorkspaces(
   }
 
   if (!filterSet) {
-    index.replaceFromScan(workspaces, scanStartRevision);
+    index.replaceFromScan(rawWorkspaces, scanStartRevision);
   } else {
-    for (const item of workspaces) {
+    for (const item of rawWorkspaces) {
       index.set(item.workspaceId, item.meta);
     }
   }
@@ -996,54 +1111,16 @@ async function remoteBranchExists(repoRoot: string, branch: string): Promise<boo
 } // 结束 remoteBranchExists
 
 /**
- * 改动原因：抽出聚合根目录通用原子写文件函数，供 `.multi-repo.json` 与受管 `AGENTS.md` 共用。
- * 业务背景：复用 T2 + T3 原子写安全基线（拒绝非物理目录/symlink 根、同目录 wx 0o644 临时文件 + fsync + close + rename 原子替换），避免跟随已有 symlink 向外部目标写入。
- * 影响范围：writeMetaMirrorFile 与 writeManagedAgentsFile。
- */
-async function writeRootFileAtomic(rootDir: string, filename: string, payload: string): Promise<string> { // 聚合根受管文件通用原子写入辅助函数
-  const rootStat = await fs.lstat(rootDir); // 检查聚合根目录本身状态（不跟随符号链接）
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) { // 拒绝符号链接或非目录根路径
-    throw new Error(`拒绝写入受管根文件 (${filename})：聚合工作区根目录不是合法物理目录 (${rootDir})`); // 抛出清晰中文安全错误
-  } // 结束根目录物理合法性检查
-
-  const targetPath = path.join(rootDir, filename); // 拼接最终目标文件路径
-  const tmpPrefix = filename.startsWith(".") ? filename : `.${filename}`; // 确保临时文件始终以点前缀隐藏
-  const tmpPath = path.join(rootDir, `${tmpPrefix}.tmp.${process.pid}.${crypto.randomUUID()}`); // 构造同目录唯一临时文件路径
-
-  try { // 独占创建临时文件、落盘同步后原子替换目标文件
-    const fh = await fs.open(tmpPath, "wx", 0o644); // 以 wx 独占模式与 0o644 权限创建临时文件
-    try { // 写入完整文本并刷盘，确保异常时也会关闭句柄
-      await fh.writeFile(payload, "utf8"); // 写入 UTF-8 文本内容
-      await fh.sync(); // 强制刷盘防止掉电/崩溃半写文件
-    } finally { // 无论写入是否失败均关闭文件句柄
-      await fh.close(); // 关闭临时文件描述符
-    } // 结束句柄内写操作
-    await fs.rename(tmpPath, targetPath); // 同目录原子替换目标文件（覆盖 symlink 本身而不跟随目标）
-    return targetPath; // 返回已写出的受管根文件绝对路径供调用方登记回滚清单
-  } catch (err) { // 任一步失败均清理临时文件并原样上抛异常
-    await fs.unlink(tmpPath).catch(() => {}); // 清理未完成临时文件
-    throw err; // 向上传播写入失败
-  } // 结束原子写流程
-} // 结束 writeRootFileAtomic
-
-/**
- * T2 + T3: 将 `.multi-repo.json` 镜像文件原子替换到聚合工作区根目录：
- * - 先校验 `rootDir` 自身不是符号链接；
- * - 使用同目录唯一临时文件 (`wx` 独占创建) 写完并关闭后再 `fs.rename` 原子替换；
- * - 若已有 `.multi-repo.json` 被篡改为 symlink，`rename` 直接覆盖链接本身，绝不跟随向外部目标写入。
- */
-export async function writeMetaMirrorFile(rootDir: string, meta: MultiRepoMeta): Promise<void> {
-  const payload = `${JSON.stringify(meta, null, 2)}\n`; // 序列化权威多仓元数据并保留末尾换行
-  await writeRootFileAtomic(rootDir, MULTI_REPO_META_FILENAME, payload); // 改动原因：复用通用原子写辅助函数；业务背景：消除与 AGENTS.md 写入的重复原子写代码；影响范围：writeMetaMirrorFile
-}
-
-/**
  * 改动原因：将受管 `AGENTS.md`（v1 或含脱敏需求上下文的 v2）原子写入聚合工作区根目录（绝不生成 `CLAUDE.md`）。
  * 业务背景：方案 C 在创建多仓工作区时提供角色中立的根目录引导文档，MRA-001 在携带需求上下文时升级为带 SHA-256 注释头的 v2。
  * 影响范围：createMultiRepoWorkspace。
  */
-export async function writeManagedAgentsFile(rootDir: string, requirementContext?: RequirementContext): Promise<string> { // 写入受管 AGENTS.md 文件并返回绝对路径
-  return writeRootFileAtomic(rootDir, MULTI_REPO_AGENTS_FILENAME, buildManagedAgentsMd(requirementContext)); // 复用原子写辅助函数落盘受管模板
+export async function writeManagedAgentsFile(
+  rootDir: string,
+  requirementContext?: RequirementContext,
+  topology?: ManagedAgentsTopologyContext,
+): Promise<string> { // 写入受管 AGENTS.md 文件并返回绝对路径
+  return writeRootFileAtomic(rootDir, MULTI_REPO_AGENTS_FILENAME, buildManagedAgentsMd(requirementContext, topology)); // 复用原子写辅助函数落盘受管模板
 } // 结束 writeManagedAgentsFile
 
 async function pathExists(targetPath: string): Promise<boolean> {
@@ -1055,7 +1132,7 @@ async function pathExists(targetPath: string): Promise<boolean> {
   }
 }
 
-async function lstatOrNull(targetPath: string): Promise<Awaited<ReturnType<typeof fs.lstat>> | null> {
+export async function lstatOrNull(targetPath: string): Promise<Awaited<ReturnType<typeof fs.lstat>> | null> {
   try {
     return await fs.lstat(targetPath);
   } catch (err) {
@@ -1074,7 +1151,7 @@ async function lstatOrNull(targetPath: string): Promise<Awaited<ReturnType<typeo
  *    - 在目标工作树内以 `GIT_CEILING_DIRECTORIES` 隔离执行 `git rev-parse --git-dir --git-common-dir --show-toplevel`，三者物理路径分别严格匹配源仓 admin 目录、源仓 common-dir 与目标工作树自身；
  * 3. 若目录缺失：在 `requireExistingWorktree=true`（写路径）时直接拒绝；在只读/清理路径仍校验精确注册在源仓 `git worktree list --porcelain` 中。
  */
-async function verifySingleRepoOwnership( // 校验单个子仓的物理边界与双向 worktree 身份
+export async function verifySingleRepoOwnership( // 校验单个子仓的物理边界与双向 worktree 身份
   realRootDir: string, // 规范化聚合根目录物理路径
   metaRootDir: string, // 元数据记录的聚合根目录路径
   repo: RepoBinding, // 待校验子仓绑定
@@ -1344,6 +1421,29 @@ export async function createSingleWorktree( // 改动原因：融合 MRA-001 三
 ): Promise<WorktreeAttempt> {
   if (await pathExists(worktreePath)) {
     throw new Error(`目标 worktree 目录已存在: ${worktreePath}`);
+  }
+
+  // W3：只读契约参考仓（role === "reference"）无论 branch 是否为空或与 baseBranch 同名，一律挂载为 detached HEAD（ref 取 baseBranch || branch）
+  const trimmedTargetBranch = spec.branch.trim();
+  const trimmedBaseBranch = spec.baseBranch.trim();
+  const isReferenceDetached = spec.role === "reference";
+
+  if (isReferenceDetached) {
+    const effectiveRef = trimmedBaseBranch || trimmedTargetBranch;
+    const baseRef = await resolveBaseRef(repoRoot, effectiveRef);
+    const baseCommitSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
+    const attempt: WorktreeAttempt = {
+      repoRoot,
+      worktreePath,
+      branch: effectiveRef,
+      createdNewBranch: false,
+      baseCommitSha,
+      ownedNewBranch: null,
+    };
+    onAttempt?.(attempt);
+    await hooksOrOptions?.onBeforeWorktreeAdd?.(repoRoot, spec);
+    await runGit(repoRoot, ["worktree", "add", "--detach", worktreePath, baseRef]);
+    return attempt;
   }
 
   const branchInfo = await listBranches(repoRoot);
@@ -1690,6 +1790,205 @@ export async function removeUnchangedWorktree(attempt: WorktreeAttempt): Promise
   }); // 同一门禁覆盖工作树检查与删除之间的外部 Git 写入
 } // 结束自动补偿移除门禁
 
+/** 本进程活跃执行中的 pendingMember 登记表（按 workspaceId 分组，try/finally 释放）。 */
+const activePendingMembersByWorkspace = new Map<string, Set<string>>();
+
+export function isPendingMemberActiveInProcess(workspaceId: string, memberId: string): boolean {
+  return activePendingMembersByWorkspace.get(workspaceId)?.has(memberId) ?? false;
+}
+
+export async function withActivePendingMember<T>(
+  workspaceId: string,
+  memberId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  let activeSet = activePendingMembersByWorkspace.get(workspaceId);
+  if (!activeSet) {
+    activeSet = new Set<string>();
+    activePendingMembersByWorkspace.set(workspaceId, activeSet);
+  }
+  activeSet.add(memberId);
+  try {
+    return await task();
+  } finally {
+    activeSet.delete(memberId);
+    if (activeSet.size === 0) {
+      activePendingMembersByWorkspace.delete(workspaceId);
+    }
+  }
+}
+
+/**
+ * 在服务端返回工作区列表或摘要时，结合本进程活跃表为非本进程活跃的滞留 `creating`/`queued` 成员附加只读 `stale: true` 标志。
+ * 严禁修改持久化落盘的 `state`，确保重启接管与已有 `state` 契约完全兼容。
+ */
+export function decoratePendingMembersForRead(
+  workspaceId: string,
+  pendingMembers?: ReadonlyArray<PendingRepoMember>,
+): PendingRepoMember[] | undefined {
+  if (!pendingMembers) {
+    return undefined;
+  }
+  return pendingMembers.map((member) => {
+    const isInProgress = member.state === "creating" || member.state === "queued";
+    const isStale = isInProgress && !isPendingMemberActiveInProcess(workspaceId, member.memberId);
+    if (isStale) {
+      return { ...member, stale: true };
+    }
+    if (member.stale !== undefined) {
+      const { stale: _removed, ...clean } = member;
+      return clean;
+    }
+    return member;
+  });
+}
+
+/**
+ * 在工作区锁内核对目标 pendingMember 的受管 worktree 路径或同仓别名绑定是否已归属当前 `meta.repos` 任一正式成员。
+ * 命中时严禁删除磁盘工作树或 prune，避免误删已重新 Attach 生效的活工作树。
+ */
+export async function isPendingMemberOwnedByAttachedRepos(
+  metaRootDir: string,
+  attachedRepos: ReadonlyArray<RepoBinding>,
+  member: Pick<PendingRepoMember, "alias" | "repoRoot">,
+): Promise<boolean> {
+  if (attachedRepos.length === 0) {
+    return false;
+  }
+  const targetWorktreePath = resolveSafeWorktreeDir(metaRootDir, member.alias);
+  const resolvedTargetWt = path.resolve(targetWorktreePath);
+  const canonicalTargetWt = await canonicalizePath(targetWorktreePath);
+  const normalizedMemberAlias = member.alias.trim().toLowerCase();
+  const memberRealRoot = await realpathSafe(member.repoRoot).catch(() => null);
+  const memberCommonDir = memberRealRoot ? await resolveGitCommonDirSafe(memberRealRoot) : null;
+  const isCaseInsensitiveFs = process.platform === "darwin" || process.platform === "win32";
+
+  for (const existing of attachedRepos) {
+    const resolvedExistingWt = path.resolve(existing.worktreePath);
+    if (resolvedExistingWt === resolvedTargetWt) {
+      return true;
+    }
+    const canonicalExistingWt = await canonicalizePath(existing.worktreePath);
+    if (canonicalExistingWt === canonicalTargetWt) {
+      return true;
+    }
+    if (isCaseInsensitiveFs && canonicalExistingWt.toLowerCase() === canonicalTargetWt.toLowerCase()) {
+      return true;
+    }
+    if (existing.alias.trim().toLowerCase() === normalizedMemberAlias && memberRealRoot) {
+      const existingRealRoot = await realpathSafe(existing.repoRoot).catch(() => null);
+      if (existingRealRoot && existingRealRoot === memberRealRoot) {
+        return true;
+      }
+      if (memberCommonDir) {
+        const existingCommonDir =
+          (await resolveGitCommonDirSafe(existing.repoRoot)) ??
+          (await resolveGitCommonDirSafe(existing.worktreePath));
+        if (existingCommonDir && existingCommonDir === memberCommonDir) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 清理前次中断/退出的 `creating`/`queued` 成员可能残留的受管 worktree 或孤儿 admin 注册。
+ * 绝不删除未在源仓注册的外部目录，也绝不删除存在本地未提交修改的 worktree。
+ */
+export async function cleanupInterruptedPendingMemberWorktree(params: {
+  readonly realRootDir: string;
+  readonly metaRootDir: string;
+  readonly member: PendingRepoMember;
+  readonly attachedRepos?: ReadonlyArray<RepoBinding>;
+  readonly allowBranchRollback?: boolean;
+}): Promise<void> {
+  if (
+    params.attachedRepos &&
+    (await isPendingMemberOwnedByAttachedRepos(params.metaRootDir, params.attachedRepos, params.member))
+  ) {
+    return;
+  }
+  const repoStat = await lstatOrNull(params.member.repoRoot);
+  if (!repoStat) {
+    return;
+  }
+  const repoRoot = await assertValidGitRepo(params.member.repoRoot);
+  const worktreePath = resolveSafeWorktreeDir(params.metaRootDir, params.member.alias);
+  const realWtTarget = await canonicalizePath(worktreePath);
+  const registered = await resolveRegisteredWorktreeIdentity(repoRoot, realWtTarget);
+  if (!registered.registered) {
+    return;
+  }
+
+  const wtStat = await lstatOrNull(worktreePath);
+  if (!wtStat) {
+    await pruneSingleMissingWorktreeAdmin(repoRoot, worktreePath);
+    return;
+  }
+  if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) {
+    return;
+  }
+
+  const candidateBinding: RepoBinding = {
+    id: params.member.memberId,
+    projectId: params.member.projectId,
+    alias: params.member.alias,
+    repoRoot,
+    worktreePath,
+    baseBranch: params.member.baseBranch,
+    branch: params.member.branch,
+  };
+  const ownership = await verifySingleRepoOwnership(params.realRootDir, params.metaRootDir, candidateBinding, {
+    requireExistingWorktree: true,
+  });
+  if (!ownership.valid) {
+    return;
+  }
+
+  let checkedOutBranch = "";
+  let headSha: string | null = null;
+  if (params.allowBranchRollback) {
+    checkedOutBranch = (
+      await runGit(worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"], { allowExit: [1] })
+    ).trim();
+    headSha = await readWorktreeHead(worktreePath);
+  }
+
+  await removeVerifiedWorktree(candidateBinding, async () => {
+    const status = await runGit(worktreePath, [
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "-uall",
+      "--ignored=matching",
+      "--ignore-submodules=none",
+    ]);
+    if (status) {
+      throw new Error(`残留 worktree 存在本地修改，保留现场 (${worktreePath})`);
+    }
+  });
+
+  if (params.allowBranchRollback && checkedOutBranch === params.member.branch && headSha) {
+    try {
+      const baseRef = await resolveBaseRef(repoRoot, params.member.baseBranch);
+      const baseSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
+      if (headSha === baseSha) {
+        const rb = await rollbackOwnedBranchAtomically(repoRoot, {
+          branch: params.member.branch,
+          expectedSha: baseSha,
+        });
+        if (rb.error) {
+          console.warn(`[paseo-multi-repo] 回收残留分支警告 (${params.member.branch}):`, rb.error);
+        }
+      }
+    } catch {
+      // 基线分支不可解析时保守保留分支，不阻断接管恢复
+    }
+  }
+}
+
 /**
  * S2 + T1 + P1-5: 逆序回滚本次事务已尝试的全部 worktree（含在 `post-checkout` 等阶段失败但已由 Git 注册的仓）：
  * - 目录存在时仅移除状态干净且仍在初始提交的 worktree，缺失时精准清理该单条 admin 注册；
@@ -1778,6 +2077,60 @@ export async function rollbackWorktrees(
 }
 
 /**
+ * Phase 1：按 `repoRoot` 去重追加已拆仓历史记录，最多保留最近 `MAX_DETACHED_MEMBERS` 条。
+ */
+export async function appendDetachedMemberRecord(
+  existing: ReadonlyArray<DetachedRepoRecord> | undefined,
+  record: DetachedRepoRecord,
+): Promise<DetachedRepoRecord[]> {
+  const realTarget = await realpathSafe(record.repoRoot);
+  const filtered: DetachedRepoRecord[] = [];
+  for (const item of existing ?? []) {
+    if (item.repoRoot === record.repoRoot) continue;
+    const realItem = await realpathSafe(item.repoRoot);
+    if (realItem === realTarget) continue;
+    filtered.push(item);
+  }
+  return [...filtered, record].slice(-MAX_DETACHED_MEMBERS);
+}
+
+/**
+ * Phase 1：按 `repoRoot` 清理已重新挂回的 `detachedMembers` 记录（原字段缺失时保持 undefined）。
+ */
+export async function removeDetachedMemberByRepoRoot(
+  existing: ReadonlyArray<DetachedRepoRecord> | undefined,
+  repoRoot: string,
+  realRepoRoot?: string,
+): Promise<DetachedRepoRecord[] | undefined> {
+  if (!existing || existing.length === 0) return undefined;
+  const targetReal = realRepoRoot ?? (await realpathSafe(repoRoot));
+  const remaining: DetachedRepoRecord[] = [];
+  for (const item of existing) {
+    if (item.repoRoot === repoRoot) continue;
+    const itemReal = await realpathSafe(item.repoRoot);
+    if (itemReal === targetReal) continue;
+    remaining.push(item);
+  }
+  return remaining.length > 0 ? remaining : undefined;
+}
+
+/**
+ * Phase 2：统一将 worktree 创建或重试期间的异常归一化为脱敏结构化错误码与摘要。
+ */
+export function classifyWorktreeCreationFailure(err: unknown): { code: string; message: string } {
+  const rawMessage = sanitizeSecrets(formatErrorMessage(err)).trim();
+  const safeMessage = (rawMessage || "创建子仓 worktree 失败").slice(0, 1000);
+  if (err instanceof BranchConflictError) {
+    return { code: "BRANCH_CONFLICT", message: safeMessage };
+  }
+  const codeMatch = safeMessage.match(/^\[([A-Za-z0-9_-]{1,120})\]/);
+  return {
+    code: codeMatch?.[1] ?? "CREATE_WORKTREE_FAILED",
+    message: safeMessage,
+  };
+}
+
+/**
  * 事务型创建多仓聚合工作区：
  * 1. 校验 slug/alias 唯一性与安全性，核验所有 repoRoot 与路径安全性；
  * 2. 仅对 `baseDir` 做 `recursive` 创建，随后用非递归独占 `fs.mkdir(rootDir)` 认领目录（`EEXIST` 直接拒绝）；
@@ -1811,6 +2164,7 @@ export async function createMultiRepoWorkspace(
 
   const baseDir = expandHomeDir(settings.workspaceBaseDir);
   const rootDir = resolveSafeWorkspaceDir(settings.workspaceBaseDir, input.slug);
+  const partialTolerance = input.partialTolerance === true && input.repos.length >= 2;
 
   const preparedRepos: Array<{
     spec: CreateRepoSpec;
@@ -1818,10 +2172,17 @@ export async function createMultiRepoWorkspace(
     worktreePath: string;
   }> = [];
 
-  for (const spec of input.repos) {
-    const repoRoot = await assertValidGitRepo(spec.repoRoot);
-    const worktreePath = resolveSafeWorktreeDir(rootDir, spec.alias);
-    preparedRepos.push({ spec, repoRoot, worktreePath });
+  if (!partialTolerance) {
+    for (const spec of input.repos) {
+      const repoRoot = await assertValidGitRepo(spec.repoRoot);
+      const worktreePath = resolveSafeWorktreeDir(rootDir, spec.alias);
+      preparedRepos.push({ spec, repoRoot, worktreePath });
+    }
+  } else {
+    // 局部容错模式仍需先执行纯路径边界预检，防止非法 alias 路径越界
+    for (const spec of input.repos) {
+      resolveSafeWorktreeDir(rootDir, spec.alias);
+    }
   }
 
   await fs.mkdir(baseDir, { recursive: true });
@@ -1839,82 +2200,320 @@ export async function createMultiRepoWorkspace(
   const claimedRootDir = true;
   const attempts: WorktreeAttempt[] = [];
   const bindings: RepoBinding[] = [];
+  const partialCleanupErrors: string[] = [];
   const wroteRootFiles: string[] = []; // 改动原因：用路径数组精确追踪本次事务写出的受管根文件清单；业务背景：支持 .multi-repo.json 与 AGENTS.md 联合回滚零残留；影响范围：createMultiRepoWorkspace
   let createdHandle: ProvisionerWorkspaceHandle | null = null; // 改动原因：在 workspaces.create 返回后立即登记已建句柄（DEC-MRA001-06 / P1-05）；业务背景：若后续 setMetadata 抛错，须同步执行宿主 archive() 补偿；影响范围：createMultiRepoWorkspace
 
   try {
-    for (const item of preparedRepos) {
-      await createSingleWorktree(
-        item.repoRoot,
-        item.worktreePath,
-        item.spec,
-        (attempt) => {
-          attempts.push(attempt);
-        },
-        options, // 透传可选测试屏障钩子
-      );
-      bindings.push({
-        id: crypto.randomUUID(),
-        projectId: item.spec.projectId,
-        alias: item.spec.alias,
-        repoRoot: item.repoRoot,
-        worktreePath: item.worktreePath,
-        baseBranch: item.spec.baseBranch,
-        branch: item.spec.branch,
-      });
-    }
-
-    const meta: MultiRepoMeta = MultiRepoMetaSchema.parse({
-      version: 1,
-      kind: "multi-repo",
-      slug: input.slug,
-      rootDir,
-      ...(input.setId ? { setId: input.setId } : {}),
-      repos: bindings,
-      reviewedHashes: {},
-      ...(sanitizedRequirementContext ? { requirementContext: sanitizedRequirementContext } : {}), // 改动原因：将脱敏需求上下文写入多仓元数据与 .multi-repo.json 镜像（CONTRACT-MRA001-06）；业务背景：保障多仓权威落点一致；影响范围：createMultiRepoWorkspace
-    });
-
-    await writeMetaMirrorFile(rootDir, meta);
-    wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME)); // 改动原因：登记已落盘的 .multi-repo.json 绝对路径；业务背景：确保后续失败时由 rollbackWorktrees 精确清理；影响范围：createMultiRepoWorkspace 回滚
-
-    const agentsPath = await writeManagedAgentsFile(rootDir, sanitizedRequirementContext); // 改动原因：携带脱敏需求上下文时写出带 SHA-256 注释头的受管 AGENTS.md v2，否则保持静态 v1（DEC-MRA001-05）；业务背景：绝不改写子仓自有 AGENTS.md；影响范围：createMultiRepoWorkspace
-    wroteRootFiles.push(agentsPath); // 改动原因：登记已落盘的 AGENTS.md 绝对路径；业务背景：确保 workspaces.create 或 setMetadata 失败时连同镜像一起回滚清除；影响范围：createMultiRepoWorkspace 回滚
-
-    const createOptions: PaseoWorkspaceCreateOptions = {
-      title: input.title,
-      source: {
-        kind: "directory",
-        path: rootDir,
-      },
-      metadata: {
-        multiRepo: meta,
-      },
-      ...(input.initialAgent
-        ? {
-            agent: {
-              config: {
-                provider: input.initialAgent.provider,
-                ...(input.initialAgent.modeId ? { modeId: input.initialAgent.modeId } : {}),
-                ...(input.initialAgent.thinkingOptionId
-                  ? { thinkingOptionId: input.initialAgent.thinkingOptionId }
-                  : {}),
-                ...(input.initialAgent.options ? { options: input.initialAgent.options } : {}),
-              },
-              cwd: rootDir,
-              ...(input.initialAgent.title !== undefined ? { title: input.initialAgent.title } : {}),
-              ...(input.initialAgent.prompt ? { prompt: input.initialAgent.prompt } : {}),
-            },
-          }
-        : {}),
+    const w3MetaFields = {
+      ...(input.melosIssueId ? { melosIssueId: sanitizeSecrets(input.melosIssueId) } : {}),
+      ...(input.melosIssueIdentifier ? { melosIssueIdentifier: sanitizeSecrets(input.melosIssueIdentifier) } : {}),
+      ...(input.melosProjectAlias ? { melosProjectAlias: sanitizeSecrets(input.melosProjectAlias) } : {}),
+      ...(input.releaseOrder ? { releaseOrder: input.releaseOrder.map((s) => sanitizeSecrets(s)) } : {}),
+      ...(input.mapSnapshotId ? { mapSnapshotId: sanitizeSecrets(input.mapSnapshotId) } : {}),
+      ...(input.seedContext ? { seedContext: sanitizeRecord(input.seedContext) } : {}),
     };
 
-    const handle = await paseo.workspaces.create(createOptions);
-    createdHandle = handle; // 改动原因：立即可见已建工作区句柄，若下方 setMetadata 抛错则触发宿主 archive() 补偿（DEC-MRA001-06）；业务背景：闭环 P1-05 建区后写元数据窗口孤儿工作区风险；影响范围：createMultiRepoWorkspace
+    let handle: ProvisionerWorkspaceHandle;
+    let meta: MultiRepoMeta;
 
-    const persistedMeta = handle.metadata?.multiRepo;
-    if (!persistedMeta) {
-      await handle.setMetadata({ multiRepo: meta });
+    if (!partialTolerance) {
+      for (const item of preparedRepos) {
+        await createSingleWorktree(
+          item.repoRoot,
+          item.worktreePath,
+          item.spec,
+          (attempt) => {
+            attempts.push(attempt);
+          },
+          options, // 透传可选测试屏障钩子
+        );
+        bindings.push({
+          id: crypto.randomUUID(),
+          projectId: item.spec.projectId,
+          alias: item.spec.alias,
+          repoRoot: item.repoRoot,
+          worktreePath: item.worktreePath,
+          baseBranch: item.spec.baseBranch,
+          branch:
+            item.spec.role === "reference"
+              ? (item.spec.baseBranch.trim() || item.spec.branch.trim())
+              : (item.spec.branch.trim() || item.spec.baseBranch),
+          ...(item.spec.role ? { role: item.spec.role } : {}),
+          ...(item.spec.serviceMeta ? { serviceMeta: sanitizeRecord(item.spec.serviceMeta) } : {}),
+        });
+      }
+
+      meta = MultiRepoMetaSchema.parse({
+        version: 1,
+        kind: "multi-repo",
+        slug: input.slug,
+        rootDir,
+        ...(input.setId ? { setId: input.setId } : {}),
+        repos: bindings,
+        reviewedHashes: {},
+        ...(sanitizedRequirementContext ? { requirementContext: sanitizedRequirementContext } : {}),
+        ...w3MetaFields,
+      });
+
+      await writeMetaMirrorFile(rootDir, meta);
+      wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME));
+
+      const agentsPath = await writeManagedAgentsFile(rootDir, sanitizedRequirementContext, {
+        melosIssueId: meta.melosIssueId,
+        melosIssueIdentifier: meta.melosIssueIdentifier,
+        melosProjectAlias: meta.melosProjectAlias,
+        mapSnapshotId: meta.mapSnapshotId,
+        releaseOrder: meta.releaseOrder,
+        repos: meta.repos,
+      });
+      wroteRootFiles.push(agentsPath);
+
+      const createOptions: PaseoWorkspaceCreateOptions = {
+        title: input.title,
+        source: {
+          kind: "directory",
+          path: rootDir,
+        },
+        metadata: {
+          multiRepo: meta,
+        },
+        ...(input.initialAgent
+          ? {
+              agent: {
+                config: {
+                  provider: input.initialAgent.provider,
+                  ...(input.initialAgent.modeId ? { modeId: input.initialAgent.modeId } : {}),
+                  ...(input.initialAgent.thinkingOptionId
+                    ? { thinkingOptionId: input.initialAgent.thinkingOptionId }
+                    : {}),
+                  ...(input.initialAgent.options ? { options: input.initialAgent.options } : {}),
+                },
+                cwd: rootDir,
+                ...(input.initialAgent.title !== undefined ? { title: input.initialAgent.title } : {}),
+                ...(input.initialAgent.prompt ? { prompt: input.initialAgent.prompt } : {}),
+              },
+            }
+          : {}),
+      };
+
+      handle = await paseo.workspaces.create(createOptions);
+      createdHandle = handle;
+
+      const persistedMeta = handle.metadata?.multiRepo;
+      if (!persistedMeta) {
+        await handle.setMetadata({ multiRepo: meta });
+      }
+    } else {
+      // P1 #5：局部容错模式先写初始 queued 状态与预建宿主工作区，逐仓创建前持久化 creating，确保崩溃恢复有据可查
+      const initialPending: PendingRepoMember[] = input.repos.map((spec) => ({
+        memberId: crypto.randomUUID(),
+        projectId: spec.projectId,
+        alias: spec.alias,
+        repoRoot: spec.repoRoot,
+        baseBranch: spec.baseBranch,
+        branch: spec.role === "reference"
+          ? (spec.baseBranch.trim() || spec.branch.trim())
+          : (spec.branch.trim() || spec.baseBranch),
+        ...(spec.branchMode ? { branchMode: spec.branchMode } : {}),
+        ...(spec.role ? { role: spec.role } : {}),
+        ...(spec.serviceMeta ? { serviceMeta: sanitizeRecord(spec.serviceMeta) } : {}),
+        state: "queued",
+        attempts: 0,
+      }));
+
+      let currentMeta: MultiRepoMeta = MultiRepoMetaSchema.parse({
+        version: 1,
+        kind: "multi-repo",
+        slug: input.slug,
+        rootDir,
+        ...(input.setId ? { setId: input.setId } : {}),
+        repos: [],
+        pendingMembers: initialPending,
+        reviewedHashes: {},
+        ...(sanitizedRequirementContext ? { requirementContext: sanitizedRequirementContext } : {}),
+        ...w3MetaFields,
+      });
+
+      await writeMetaMirrorFile(rootDir, currentMeta);
+      wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME));
+
+      const agentsPath = await writeManagedAgentsFile(rootDir, sanitizedRequirementContext, {
+        melosIssueId: currentMeta.melosIssueId,
+        melosIssueIdentifier: currentMeta.melosIssueIdentifier,
+        melosProjectAlias: currentMeta.melosProjectAlias,
+        mapSnapshotId: currentMeta.mapSnapshotId,
+        releaseOrder: currentMeta.releaseOrder,
+        repos: input.repos.map((spec) => ({
+          alias: spec.alias,
+          role: spec.role,
+          baseBranch: spec.baseBranch,
+          branch:
+            spec.role === "reference"
+              ? (spec.baseBranch.trim() || spec.branch.trim())
+              : (spec.branch.trim() || spec.baseBranch),
+          serviceMeta: spec.serviceMeta ? sanitizeRecord(spec.serviceMeta) : undefined,
+        })),
+      });
+      wroteRootFiles.push(agentsPath);
+
+      const createOptions: PaseoWorkspaceCreateOptions = {
+        title: input.title,
+        source: {
+          kind: "directory",
+          path: rootDir,
+        },
+        metadata: {
+          multiRepo: currentMeta,
+        },
+        ...(input.initialAgent
+          ? {
+              agent: {
+                config: {
+                  provider: input.initialAgent.provider,
+                  ...(input.initialAgent.modeId ? { modeId: input.initialAgent.modeId } : {}),
+                  ...(input.initialAgent.thinkingOptionId
+                    ? { thinkingOptionId: input.initialAgent.thinkingOptionId }
+                    : {}),
+                  ...(input.initialAgent.options ? { options: input.initialAgent.options } : {}),
+                },
+                cwd: rootDir,
+                ...(input.initialAgent.title !== undefined ? { title: input.initialAgent.title } : {}),
+                ...(input.initialAgent.prompt ? { prompt: input.initialAgent.prompt } : {}),
+              },
+            }
+          : {}),
+      };
+
+      handle = await paseo.workspaces.create(createOptions);
+      createdHandle = handle;
+      if (!handle.metadata?.multiRepo) {
+        await handle.setMetadata({ multiRepo: currentMeta });
+      }
+
+      let firstRepoErr: unknown = null;
+      await withWorkspaceLock(handle.id, async () => {
+        for (let i = 0; i < input.repos.length; i++) {
+          const spec = input.repos[i]!;
+          const memberId = initialPending[i]!.memberId;
+          const repoAttempts: WorktreeAttempt[] = [];
+          let resolvedRepoRoot: string | null = null;
+
+          await withActivePendingMember(handle.id, memberId, async () => {
+            const creatingPending = (currentMeta.pendingMembers ?? []).map((item) =>
+              item.memberId === memberId ? { ...item, state: "creating" as const } : item,
+            );
+            const creatingMeta = MultiRepoMetaSchema.parse({
+              ...currentMeta,
+              pendingMembers: creatingPending,
+            });
+            await persistWorkspaceMetaWithRollback(
+              handle,
+              currentMeta,
+              creatingMeta,
+              "createMultiRepoWorkspace(creating)",
+            );
+            currentMeta = creatingMeta;
+
+            try {
+              resolvedRepoRoot = await assertValidGitRepo(spec.repoRoot);
+              const worktreePath = resolveSafeWorktreeDir(rootDir, spec.alias);
+              await createSingleWorktree(
+                resolvedRepoRoot,
+                worktreePath,
+                spec,
+                (attempt) => {
+                  repoAttempts.push(attempt);
+                },
+                options,
+              );
+              const binding: RepoBinding = {
+                id: crypto.randomUUID(),
+                projectId: spec.projectId,
+                alias: spec.alias,
+                repoRoot: resolvedRepoRoot,
+                worktreePath,
+                baseBranch: spec.baseBranch,
+                branch:
+                  spec.role === "reference"
+                    ? (spec.baseBranch.trim() || spec.branch.trim())
+                    : (spec.branch.trim() || spec.baseBranch),
+                ...(spec.role ? { role: spec.role } : {}),
+                ...(spec.serviceMeta ? { serviceMeta: sanitizeRecord(spec.serviceMeta) } : {}),
+              };
+
+              const remainingPending = (currentMeta.pendingMembers ?? []).filter(
+                (item) => item.memberId !== memberId,
+              );
+              const { pendingMembers: _prevPending, ...restCurrent } = currentMeta;
+              const successMeta = MultiRepoMetaSchema.parse({
+                ...restCurrent,
+                repos: [...currentMeta.repos, binding],
+                ...(remainingPending.length > 0 ? { pendingMembers: remainingPending } : {}),
+              });
+              await persistWorkspaceMetaWithRollback(
+                handle,
+                currentMeta,
+                successMeta,
+                "createMultiRepoWorkspace(repoReady)",
+              );
+              // P1 #2：仅在 repoReady 双写提交成功后才计入有效成功成员与全局事务尝试清单
+              attempts.push(...repoAttempts);
+              bindings.push(binding);
+              currentMeta = successMeta;
+            } catch (repoErr) {
+              if (firstRepoErr === null) {
+                firstRepoErr = repoErr;
+              }
+              // 局部容错：仅对本次失败仓执行 S2 CAS 分支回滚与目录清理，并收集全部局部补偿错误
+              const singleRollback = await rollbackWorktrees(repoAttempts, rootDir, false, []);
+              if (!singleRollback.clean) {
+                attempts.push(...repoAttempts);
+                partialCleanupErrors.push(
+                  ...singleRollback.errors.map((cleanupErr) => `[${spec.alias}] ${cleanupErr}`),
+                );
+              }
+              const classified = classifyWorktreeCreationFailure(repoErr);
+              const messageWithCleanup = singleRollback.clean
+                ? classified.message
+                : `${classified.message}；失败仓清理异常：${singleRollback.errors.slice(0, 2).join("; ")}`.slice(0, 1000);
+
+              const failedPending = (currentMeta.pendingMembers ?? []).map((item) =>
+                item.memberId === memberId
+                  ? {
+                      ...item,
+                      repoRoot: resolvedRepoRoot ?? item.repoRoot,
+                      state: "failed" as const,
+                      attempts: 1,
+                      failure: {
+                        code: singleRollback.clean ? classified.code : "ROLLBACK_INCOMPLETE",
+                        message: messageWithCleanup,
+                        at: new Date().toISOString(),
+                      },
+                    }
+                  : item,
+              );
+              const failedMeta = MultiRepoMetaSchema.parse({
+                ...currentMeta,
+                pendingMembers: failedPending,
+              });
+              await persistWorkspaceMetaWithRollback(
+                handle,
+                currentMeta,
+                failedMeta,
+                "createMultiRepoWorkspace(repoFailed)",
+              );
+              currentMeta = failedMeta;
+            }
+          });
+        }
+      });
+
+      if (bindings.length === 0 || currentMeta.repos.length === 0) {
+        // 全部仓均失败（含 repoReady 双写全拒）时保持整体回滚，归档预建宿主且不发射 created
+        throw firstRepoErr ?? new Error("所有仓库创建均失败，已回滚工作区");
+      }
+      meta = currentMeta;
     }
 
     index.set(handle.id, meta);
@@ -1931,7 +2530,7 @@ export async function createMultiRepoWorkspace(
     };
   } catch (err) {
     const rollbackResult = await rollbackWorktrees(attempts, rootDir, claimedRootDir, wroteRootFiles); // 改动原因：传入已写出的全部受管根文件清单；业务背景：延续 P1-5 零静默吞错并确保 .multi-repo.json 与 AGENTS.md 均被回滚清理；影响范围：createMultiRepoWorkspace 错误回滚
-    const combinedCleanupErrors = [...rollbackResult.errors]; // 汇总本地回滚与宿主 archive 补偿的全部错误
+    const combinedCleanupErrors = [...partialCleanupErrors, ...rollbackResult.errors]; // 汇总局部容错失败仓补偿错误、本地回滚与宿主 archive 补偿的全部错误
     let orphanedWorkspaceId: string | null = null; // 宿主补偿失败时记录孤儿工作区 ID（DEC-MRA001-06 / P1-05）
 
     if (createdHandle) { // 改动原因：workspaces.create 已成功但后续 setMetadata 失败时执行宿主 archive() 补偿（DEC-MRA001-06 / TC-MRA001-41）；业务背景：防止宿主残留无多仓元数据的孤儿工作区；影响范围：createMultiRepoWorkspace
@@ -2522,7 +3121,7 @@ async function inspectRepoSafety( // 归档与卸载共用工作树安全探测
  * 业务背景：避免运行期长期挂卸导致 workspace.metadata.multiRepo 无限膨胀。
  * 影响范围：attachRepo / detachRepo。
  */
-function appendServiceAuditLog( // 追加单条服务审计日志并保持有界容量
+export function appendServiceAuditLog( // 追加单条服务审计日志并保持有界容量
   prevLog: readonly ServiceAuditEntry[] | undefined, // 原审计数组（兼容缺省）
   entry: ServiceAuditEntry, // 本次新增审计条目
 ): ServiceAuditEntry[] { // 返回截断后的最新审计数组
@@ -2534,7 +3133,7 @@ function appendServiceAuditLog( // 追加单条服务审计日志并保持有界
  * 业务背景：用于 attachRepo 同源去重，准确识别主仓实路径、符号链接及同一主仓派生出的 linked worktree。
  * 影响范围：attachRepo。
  */
-async function resolveGitCommonDirSafe(repoDir: string): Promise<string | null> { // 安全解析规范化 common-dir
+export async function resolveGitCommonDirSafe(repoDir: string): Promise<string | null> { // 安全解析规范化 common-dir
   try { // 执行 git rev-parse 读取绝对路径格式的公共 .git 目录
     const raw = (await runGit(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(); // 获取绝对路径
     if (!raw) return null; // 空输出视为不可解析
@@ -3009,7 +3608,9 @@ export async function attachRepo(
       repoRoot,
       worktreePath,
       baseBranch: spec.baseBranch,
-      branch: spec.branch,
+      branch: spec.branch.trim() || spec.baseBranch,
+      ...(spec.role ? { role: spec.role } : {}),
+      ...(spec.serviceMeta ? { serviceMeta: sanitizeRecord(spec.serviceMeta) } : {}),
     };
 
     const auditEntry: ServiceAuditEntry = { // 改动原因：构造本次挂载审计条目并滚动写入最近 50 条（CONTRACT-MRS001-01）；业务背景：记录人/代理挂载来源与原因；影响范围：attachRepo
@@ -3025,8 +3626,18 @@ export async function attachRepo(
       ...(input.reason ? { reason: input.reason } : {}), // 可选挂载原因
     }; // 结束挂载审计条目构造
 
-    const nextMeta = MultiRepoMetaSchema.parse({ // 改动原因：以 MultiRepoMetaSchema 产出规范化新元数据含滚动 50 条审计；业务背景：保证 AttachRepoOutput 契约与磁盘镜像完全一致；影响范围：attachRepo
-      ...meta,
+    const nextDetachedMembers = await removeDetachedMemberByRepoRoot(
+      meta.detachedMembers,
+      repoRoot,
+      candidateRealRoot,
+    );
+    const { detachedMembers: _prevDetached, ...metaWithoutDetached } = meta;
+
+    const nextMeta = MultiRepoMetaSchema.parse({ // 改动原因：以 MultiRepoMetaSchema 产出规范化新元数据含滚动 50 条审计及清理后的 detachedMembers；业务背景：保证 AttachRepoOutput 契约与磁盘镜像完全一致；影响范围：attachRepo
+      ...metaWithoutDetached,
+      ...(nextDetachedMembers && nextDetachedMembers.length > 0
+        ? { detachedMembers: nextDetachedMembers }
+        : {}),
       repos: [...meta.repos, added],
       serviceAuditLog: appendServiceAuditLog(meta.serviceAuditLog, auditEntry), // 滚动截断至 50 条
     }); // 结束 nextMeta 构造
@@ -3169,9 +3780,20 @@ export async function detachRepo(
       ...(input.force ? { force: true } : {}), // 强删操作显式记录 force=true
     }; // 结束卸载审计条目构造
 
+    const detachedRecord: DetachedRepoRecord = {
+      projectId: target.projectId,
+      alias: target.alias,
+      repoRoot: target.repoRoot,
+      baseBranch: target.baseBranch,
+      branch: target.branch,
+      detachedAt: new Date().toISOString(),
+    };
+    const nextDetachedMembers = await appendDetachedMemberRecord(meta.detachedMembers, detachedRecord);
+
     const nextMeta = MultiRepoMetaSchema.parse({ // 产出规范化新元数据快照
       ...meta,
       repos: meta.repos.filter((item) => item.id !== input.repoId), // 移除目标子仓
+      detachedMembers: nextDetachedMembers, // 追加去重且有界（最多 10 条）的已拆仓记录
       reviewedHashes: nextReviewedHashes, // 写入已清理残留前缀的已阅映射确保 metaFingerprint 无污染
       serviceAuditLog: appendServiceAuditLog(meta.serviceAuditLog, auditEntry), // 滚动保留最近 50 条审计
     }); // 结束 nextMeta 构造
@@ -3509,32 +4131,10 @@ export async function cleanupArchivedMultiRepo(
 }
 
 /**
- * 改动原因：抽出多仓元数据与磁盘镜像的原子双写及失败补偿回滚辅助函数（Phase 2 / DEC-MRP2001-02 + MRS-001 复用）。
- * 业务背景：统一供 `detachRepo`、`setBaseBranch`、`setFileReviewed`、`pruneRepoReviewedHashes` 复用，确保镜像写入失败时补偿回滚远端 metadata，双失败抛出明确中文告警。
+ * 改动原因：抽出多仓元数据与磁盘镜像的原子双写及失败补偿回滚辅助函数（已迁移至 `./workspace-meta-persistence` 避免循环依赖）。
+ * 业务背景：统一供 `detachRepo`、`setBaseBranch`、`setFileReviewed`、`pruneRepoReviewedHashes` 与 `MultiRepoIndex` 复用。
  * 影响范围：server/provisioner.ts。
  */
-export async function persistWorkspaceMetaWithRollback( // 双写远端 metadata 与磁盘镜像，失败时执行补偿回滚
-  handle: ProvisionerWorkspaceHandle, // Paseo 工作区句柄
-  prevMeta: MultiRepoMeta, // 写入前的旧权威元数据（用于失败补偿）
-  nextMeta: MultiRepoMeta, // 待落盘的新权威元数据
-  actionLabel: string, // 调用方动作名用于清晰错误归因
-  beforeMirrorWrite?: () => void | Promise<void>, // 改动原因：增加可选镜像写入前测试钩子；业务背景：供 TC-MRS001-24 账本校验与镜像写故障注入；影响范围：persistWorkspaceMetaWithRollback
-): Promise<void> { // 双写成功返回，任一失败按规补偿并抛错
-  await handle.setMetadata({ multiRepo: nextMeta }); // 1. 先提交远端权威 metadata
-  try { // 2. 再原子替换聚合根目录 `.multi-repo.json` 镜像
-    await beforeMirrorWrite?.(); // 可选测试账本/故障注入钩子
-    await writeMetaMirrorFile(prevMeta.rootDir, nextMeta); // 原子写镜像文件
-  } catch (err) { // 镜像写失败时强制补偿回滚远端 metadata 至旧快照
-    try { // 尝试回滚远端 metadata
-      await handle.setMetadata({ multiRepo: prevMeta }); // 补偿恢复旧元数据
-    } catch (rollbackErr) { // 补偿写也失败时抛出明确带“补偿/回滚”标识的错误
-      throw new Error( // 构造双失败清晰中文异常
-        `${actionLabel} 写入镜像失败 (${formatErrorMessage(err)})，且补偿回滚远端 metadata 失败 (${formatErrorMessage(rollbackErr)})；工作区元数据可能不一致`,
-      ); // 结束双失败异常构造
-    } // 结束补偿写尝试
-    throw err; // 补偿成功后原样上抛原始镜像写失败错误
-  } // 结束镜像写与补偿流程
-} // 结束 persistWorkspaceMetaWithRollback
 
 /**
  * 改动原因：实现 CONTRACT-MRP2001-03 切换子仓对比基准分支（`setBaseBranch`）。
@@ -4059,6 +4659,60 @@ export async function preUpgradeCheck( // 导出原生单仓升级前只读权�
  * 4. 在独立 `try/catch` 容错边界执行 `executeUpgradeHandoff`，Handoff 失败绝不回滚新多仓，且仅在 `next.sourceAgentId` 经正向校验合法时才同步写入顶层 `upgradedFrom.sourceAgentId`；
  * 影响范围：index.server.ts (`multi_repo.upgrade_to_multi_repo`)、TC-MRS001-17/18/21。
  */
+/**
+ * 判断工作区 metadata 键是否属于 multi-repo 插件自身保留键或原型污染特殊键（单仓升多仓时不从原工作区继承）。
+ */
+function isReservedMultiRepoMetadataKey(key: string): boolean {
+  return (
+    key === "multiRepo" ||
+    key === "requirementContext" ||
+    key.startsWith("multiRepo") ||
+    key === "__proto__" ||
+    key === "constructor" ||
+    key === "prototype"
+  );
+}
+
+/**
+ * 安全深拷贝单个外部元数据值，确保新旧工作区隔离且遇循环引用或不可克隆值时安全跳过不抛错。
+ */
+function safeCloneExternalMetadataValue(
+  value: unknown,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) {
+      return { ok: false };
+    }
+    return { ok: true, value: JSON.parse(serialized) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * 从单仓工作区 metadata 中提取可由新多仓工作区继承的外部扩展元数据：
+ * - 排除 `multiRepo`、`requirementContext`、全部 `multiRepo*` 保留键以及 `__proto__`/`constructor`/`prototype` 特殊键；
+ * - 跳过 `null` 与 `undefined` 值（含 `NaN`/`Infinity` 经 JSON 序列化退化为 `null` 的情形）；
+ * - 对每个保留键值做安全深拷贝，隔离原对象引用，遇循环引用或不可序列化值静默跳过不抛错。
+ */
+export function extractInheritableExternalMetadata(
+  sourceMetadata: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  if (!sourceMetadata || typeof sourceMetadata !== "object" || Array.isArray(sourceMetadata)) {
+    return {};
+  }
+  const inherited: Record<string, unknown> = {};
+  for (const [key, rawValue] of Object.entries(sourceMetadata)) {
+    if (isReservedMultiRepoMetadataKey(key)) continue;
+    if (rawValue === undefined || rawValue === null) continue;
+    const cloned = safeCloneExternalMetadataValue(rawValue);
+    if (!cloned.ok || cloned.value === null || cloned.value === undefined) continue;
+    inherited[key] = cloned.value;
+  }
+  return inherited;
+}
+
 export async function upgradeSingleWorkspaceToMultiRepo( // 导出原生单仓升级为多仓工作区主入口
   paseo: ProvisionerPaseoApi, // Paseo 服务端 API 句柄
   settings: MultiRepoSettings, // 插件设置（含 workspaceBaseDir）
@@ -4261,15 +4915,28 @@ export async function upgradeSingleWorkspaceToMultiRepo( // 导出原生单仓�
       const agentsPath = await writeManagedAgentsFile(rootDir); // 原子写入根目录受管 AGENTS.md
       wroteRootFiles.push(agentsPath); // 登记 AGENTS.md 供回滚清理
 
+      const inheritedExternalMetadata = extractInheritableExternalMetadata(sourceMetadata); // 提取并深拷贝原单仓外部扩展元数据
+      const targetMetadata = { // 合并外部元数据与权威 multiRepo 字段（保留键始终以新 multiRepo 为准）
+        ...inheritedExternalMetadata,
+        multiRepo: meta,
+      } as NonNullable<PaseoWorkspaceCreateOptions["metadata"]>;
       const createOptions: PaseoWorkspaceCreateOptions = { // 构造 Paseo 目录型新多仓工作区创建参数
         title: input.title, // 新多仓展示标题
         source: { kind: "directory", path: rootDir }, // 绑定到新聚合目录
-        metadata: { multiRepo: meta }, // 携带权威多仓元数据
+        metadata: targetMetadata, // 携带继承后的外部元数据与权威多仓元数据
       }; // 结束创建参数构造
 
       const targetHandle = await paseo.workspaces.create(createOptions); // 创建新多仓工作区（原单仓零写入）
-      if (!targetHandle.metadata?.multiRepo) { // 兼容部分宿主 create 未透传 metadata 时补写一次
-        await targetHandle.setMetadata({ multiRepo: meta }); // 补写元数据
+      const createdMetadata = targetHandle.metadata;
+      const missingInheritedKey = Object.keys(inheritedExternalMetadata).some(
+        (key) =>
+          !createdMetadata ||
+          !Object.prototype.hasOwnProperty.call(createdMetadata, key) ||
+          createdMetadata[key] === undefined ||
+          createdMetadata[key] === null,
+      );
+      if (!createdMetadata?.multiRepo || missingInheritedKey) { // 兼容部分宿主 create 未透传 metadata 或遗漏外部键时补写完整元数据
+        await targetHandle.setMetadata(targetMetadata); // 补写完整元数据（含 multiRepo 与所有继承外部键）
       } // 结束补写判断
 
       index.set(targetHandle.id, meta); // 立即写入进程内多仓内存索引

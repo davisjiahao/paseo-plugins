@@ -18,6 +18,7 @@ import {
   startAiSessionPlanning,
   submitPlanningProposal,
   supplementPlanningRequirement,
+  unlockPlanningSession,
   watchPlanningProgress,
 } from "../server/ai-session-planning";
 import { MultiRepoIndex } from "../server/multi-repo-index";
@@ -371,7 +372,7 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.match(diskMetaRaw, /"planningPhase": "planning"/);
     assert.match(diskAgentsMd, /Multi-Repo Workspace Guide/);
 
-    // 2. 重试规划会话成功并选用 read-only 模式与 planning-readonly 标签
+    // 2. 重试规划会话成功，沿用所选 Profile 自身 modeId 与 planning-readonly 标签，标题去掉只读后缀且 Prompt 允许非改源码操作
     const retried = await retryPlanningSession(
       api,
       settings,
@@ -382,10 +383,14 @@ describe("MRA-002 server ai-session-planning", () => {
     const agentId = retried.meta.planningSession?.agentId;
     assert.ok(agentId);
     const agentRec = agents.get(agentId)!;
+    assert.equal(agentRec.title, "需求规划会话");
     assert.equal(agentRec.labels?.["multiRepo.role"], "planning-readonly");
     assert.equal(agentRec.config?.modeId, "read-only");
     assert.equal(agentRec.sentMessages.length, 1);
     assert.match(agentRec.sentMessages[0]!, /multi_repo_submit_plan/);
+    assert.match(agentRec.sentMessages[0]!, /非修改业务源码的操作/);
+    assert.doesNotMatch(agentRec.sentMessages[0]!, /严禁调用任何写操作工具/);
+    assert.doesNotMatch(agentRec.sentMessages[0]!, /建单\/改单/);
   });
 
   it("planning-readonly 剥离写工具、注入 multi_repo_submit_plan、阻断纯外链并支持补充需求解锁", async () => {
@@ -1187,5 +1192,1433 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.equal(finalState.meta.repos.length, 1);
     assert.equal(finalState.meta.repos[0]?.branch, targetBranch);
     assert.equal(finalState.meta.repos[0]?.worktreePath, wtPath);
+  });
+
+  it("better-paseo-antigravity 沿用 Profile 自身 modeId（不再强降为 plan）、保留容器工具拦截且原地切换后可正常提交提案", async () => {
+    const tmp = await mkTmp("mra002-better-agy-");
+    const baseDir = path.join(tmp, "multi-workspaces");
+    const repoA = await createTempGitRepo(tmp, "svc-agy");
+    const settings = makeSettings(baseDir);
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+
+    const base = createMockPaseo({
+      projects: [{ projectId: "proj-agy", projectDisplayName: "svc-agy", projectRootPath: repoA }],
+    });
+    const betterAgyApi: AiSessionPlanningPaseoApi = {
+      ...base.api,
+      config: {
+        async get() {
+          return {
+            config: {
+              agentProfiles: [
+                { id: "prof-better-agy", provider: "better-paseo-antigravity", model: "gemini-4-neon", modeId: "auto" },
+              ],
+            },
+          };
+        },
+      },
+      providers: {
+        async listAvailable() {
+          return {
+            providers: [{ provider: "better-paseo-antigravity", available: true }],
+            fetchedAt: new Date().toISOString(),
+            requestId: "req-avail-better-agy",
+          };
+        },
+        async listModes(provider: string) {
+          return {
+            provider,
+            fetchedAt: new Date().toISOString(),
+            requestId: "req-modes-better-agy",
+            modes: [
+              { id: "default", label: "Default" },
+              { id: "auto", label: "Auto" },
+              { id: "full-access", label: "Full Access" },
+              { id: "accept-edits", label: "Accept Edits" },
+              { id: "plan", label: "Plan" },
+            ],
+          };
+        },
+        async listModels(provider: string) {
+          return {
+            provider,
+            fetchedAt: new Date().toISOString(),
+            requestId: "req-models-better-agy",
+            models: [{ provider, id: "gemini-4-neon", label: "Gemini 4 Neon", isDefault: true, isSelectable: true }],
+          };
+        },
+      },
+    };
+
+    const started = await startAiSessionPlanning(
+      betterAgyApi,
+      settings,
+      { requirementText: "使用 better-paseo-antigravity 规划订单服务改造" },
+      { registry, index },
+    );
+    await waitForPlanningSessionSettled(registry, betterAgyApi, started.workspaceId, index);
+
+    const state = await getPlanningState(betterAgyApi, { workspaceId: started.workspaceId }, { registry, index });
+    assert.equal(state.meta.planningSession?.status, "active");
+    const planningAgentId = state.meta.planningSession?.agentId;
+    assert.ok(planningAgentId);
+    const createdRec = base.agents.get(planningAgentId)!;
+    assert.equal(createdRec.title, "需求规划会话");
+    assert.equal(createdRec.config?.provider, "better-paseo-antigravity/gemini-4-neon");
+    assert.equal(createdRec.config?.modeId, "auto", "应直接沿用 Profile 自身 modeId，不再强降为 plan");
+
+    const openHandler = createAgentOpenBeforeHandler(index, undefined, {
+      readLatestSettings: async () => settings,
+      planningRegistry: registry,
+    });
+    // 原地切 provider 后即使不再携带 role metadata/labels，仍应凭 planningSession.agentId 锁定只读
+    const opened = await openHandler(
+      {
+        agentId: planningAgentId,
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "better-paseo-antigravity/gemini-4-neon",
+        reason: "resume",
+        purpose: "interactive",
+        title: "Planning In-Place",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: {},
+        metadata: {},
+        env: { PASEO_MULTI_REPO_TARGET_CWD: "/should/be/stripped" },
+      },
+      betterAgyApi as never,
+    );
+    assert.ok(opened);
+    const toolNames = opened.tools.map((t) => t.name);
+    assert.ok(toolNames.includes("multi_repo_submit_plan"));
+    assert.ok(!toolNames.includes("multi_repo_spawn_service_agent"));
+    assert.equal(opened.env?.PASEO_MULTI_REPO_ROLE, "planning-readonly");
+    assert.equal(opened.env?.PASEO_MULTI_REPO_TARGET_CWD, undefined);
+
+    // 验证写工具直调被 [PLANNING_READONLY_FORBIDDEN] 拦截
+    const leadOpened = await openHandler(
+      {
+        agentId: "lead-probe",
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "better-paseo-antigravity/gemini-4-neon",
+        reason: "create",
+        purpose: "interactive",
+        title: "Lead Probe",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: { "paseo.multi-repo.role": "lead" },
+        metadata: { multiRepoRole: "lead" },
+        env: {},
+      },
+      betterAgyApi as never,
+    );
+    assert.ok(leadOpened);
+    const spawnTool = leadOpened.tools.find((t) => t.name === "multi_repo_spawn_service_agent")!;
+    const blockedRes = await spawnTool.execute(
+      { repoAlias: "svc-agy", title: "Worker", prompt: "do work" },
+      {
+        agent: {
+          id: planningAgentId,
+          parentAgentId: null,
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "better-paseo-antigravity/gemini-4-neon",
+          title: "Planning In-Place",
+          background: false,
+          metadata: {},
+        },
+        paseo: betterAgyApi as never,
+        signal: new AbortController().signal,
+      },
+    );
+    assert.equal(blockedRes.isError, true);
+    assert.match(blockedRes.text ?? "", /\[PLANNING_READONLY_FORBIDDEN\]/);
+
+    // 提交规划提案应正常放行
+    const submitTool = opened.tools.find((t) => t.name === "multi_repo_submit_plan")!;
+    const submitRes = await submitTool.execute(
+      {
+        summary: "better-paseo-antigravity 提交提案",
+        repos: [
+          {
+            alias: "svc-agy",
+            projectId: "proj-agy",
+            repoRoot: repoA,
+            branchMode: "branch-off",
+            baseBranch: "main",
+            branch: "feat/better-agy-plan",
+          },
+        ],
+      },
+      {
+        agent: {
+          id: planningAgentId,
+          parentAgentId: null,
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "better-paseo-antigravity/gemini-4-neon",
+          title: "Planning In-Place",
+          background: false,
+          metadata: {},
+        },
+        paseo: betterAgyApi as never,
+        signal: new AbortController().signal,
+      },
+    );
+    assert.ok(!submitRes.isError, submitRes.text);
+    const updated = await getPlanningState(betterAgyApi, { workspaceId: started.workspaceId }, { registry, index });
+    assert.equal(updated.planningPhase, "proposal_ready");
+    assert.equal(updated.meta.planningSession?.agentId, planningAgentId);
+  });
+
+  it("context-handoff.from-agent 后继仍锁死只读门控、允许提交提案并幂等迁移 planningSession/devLeadSession 指针防断链", async () => {
+    const tmp = await mkTmp("mra002-handoff-guard-");
+    const baseDir = path.join(tmp, "multi-workspaces");
+    const repoA = await createTempGitRepo(tmp, "svc-handoff");
+    const settings = makeSettings(baseDir);
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+    const events: PlanningProgressEvent[] = [];
+    const unsubscribe = registry.subscribe("ws-1", (ev) => events.push(ev));
+
+    try {
+      const { api, workspaces } = createMockPaseo({
+        projects: [{ projectId: "proj-hf", projectDisplayName: "svc-handoff", projectRootPath: repoA }],
+      });
+      const started = await startAiSessionPlanning(
+        api,
+        settings,
+        { requirementText: "验证 context-handoff 规划与 Lead 后继防断链" },
+        { registry, index },
+      );
+      await waitForPlanningSessionSettled(registry, api, started.workspaceId, index);
+      const initialState = await getPlanningState(api, { workspaceId: started.workspaceId }, { registry, index });
+      const origPlanningId = initialState.meta.planningSession?.agentId;
+      const origCreatedAt = initialState.meta.planningSession?.createdAt;
+      assert.ok(origPlanningId);
+      assert.ok(origCreatedAt);
+
+      const openHandler = createAgentOpenBeforeHandler(index, undefined, {
+        readLatestSettings: async () => settings,
+        planningRegistry: registry,
+      });
+
+      const leadProbe = await openHandler(
+        {
+          agentId: "lead-probe-tools",
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "codex/gpt-5.4",
+          reason: "create",
+          purpose: "interactive",
+          title: "Lead Probe",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "paseo.multi-repo.role": "lead" },
+          metadata: { multiRepoRole: "lead" },
+          env: {},
+        },
+        api as never,
+      );
+      assert.ok(leadProbe);
+
+      // 1) 未迁移动作前，携带 from-agent 的后继即使无 role 标记也必须被 4 个写工具全部硬拦截
+      const successor1Id = "agent-planning-successor-1";
+      const successor1Agent = {
+        id: successor1Id,
+        parentAgentId: null,
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "better-paseo-antigravity/gemini-4-neon",
+        title: "Planning Successor 1",
+        background: false,
+        labels: { "context-handoff.from-agent": origPlanningId },
+        metadata: {},
+      } as unknown as PluginHookAgent;
+
+      const writeChecks: Array<[string, Record<string, unknown>]> = [
+        ["multi_repo_spawn_service_agent", { repoAlias: "svc-handoff", title: "W", prompt: "go" }],
+        ["multi_repo_open_terminal", { repoAlias: "svc-handoff" }],
+        ["multi_repo_attach_service", { projectId: "proj-hf", reason: "unauthorized attach" }],
+        ["multi_repo_detach_service", { repoAlias: "svc-handoff", reason: "unauthorized detach" }],
+      ];
+      const probeTools = leadProbe.tools as ReadonlyArray<{
+        name: string;
+        execute: (
+          input: Record<string, unknown>,
+          ctx: { agent: PluginHookAgent; paseo: never; signal: AbortSignal },
+        ) => Promise<{ isError?: boolean; text?: string }>;
+      }>;
+      for (const [toolName, input] of writeChecks) {
+        const tool = probeTools.find((t) => t.name === toolName);
+        assert.ok(tool, `缺少待校验工具 ${toolName}`);
+        const res = await tool.execute(input, {
+          agent: successor1Agent,
+          paseo: api as never,
+          signal: new AbortController().signal,
+        });
+        assert.equal(res.isError, true, `${toolName} 必须拦截规划交接后继`);
+        assert.match(res.text ?? "", /\[PLANNING_READONLY_FORBIDDEN\]/, `${toolName} 应返回 PLANNING_READONLY_FORBIDDEN`);
+      }
+
+      // 2) 通过 multi_repo_submit_plan 提交提案应成功并同步将 planningSession.agentId 迁移到 successor-1
+      const planningOpened1 = await openHandler(
+        {
+          agentId: origPlanningId,
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "codex/gpt-5.4",
+          reason: "resume",
+          purpose: "interactive",
+          title: "Planning Orig",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: {},
+          metadata: {},
+          env: {},
+        },
+        api as never,
+      );
+      assert.ok(planningOpened1);
+      const submitTool = planningOpened1.tools.find((t) => t.name === "multi_repo_submit_plan")!;
+      const submitRes = await submitTool.execute(
+        {
+          summary: "后继会话提交规划提案",
+          repos: [
+            {
+              alias: "svc-handoff",
+              projectId: "proj-hf",
+              repoRoot: repoA,
+              branchMode: "branch-off",
+              baseBranch: "main",
+              branch: "feat/handoff-guard",
+            },
+          ],
+        },
+        { agent: successor1Agent, paseo: api as never, signal: new AbortController().signal },
+      );
+      assert.ok(!submitRes.isError, submitRes.text);
+
+      const afterSubmit = await getPlanningState(api, { workspaceId: started.workspaceId }, { registry, index });
+      assert.equal(afterSubmit.planningPhase, "proposal_ready");
+      assert.equal(afterSubmit.meta.planningSession?.agentId, successor1Id);
+      assert.equal(afterSubmit.meta.planningSession?.status, "active");
+      assert.equal(afterSubmit.meta.planningSession?.createdAt, origCreatedAt);
+
+      const diskAfterSubmit = JSON.parse(
+        await fs.readFile(path.join(started.meta.rootDir, ".multi-repo.json"), "utf8"),
+      ) as import("../shared/schema").MultiRepoMeta;
+      assert.equal(diskAfterSubmit.planningSession?.agentId, successor1Id);
+      assert.ok(
+        events.some((ev) => ev.type === "session_updated" && ev.planningSession?.agentId === successor1Id),
+        "迁移规划会话指针后应推送 session_updated 事件",
+      );
+
+      // 3) 再次发生 new-session 交接进入 agent.open.before（不带 role 标记）仍锁只读并异步迁移到 successor-2
+      const successor2Id = "agent-planning-successor-2";
+      const opened2 = await openHandler(
+        {
+          agentId: successor2Id,
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "better-paseo-antigravity/gemini-4-neon",
+          reason: "create",
+          purpose: "interactive",
+          title: "Planning Successor 2",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "context-handoff.from-agent": successor1Id },
+          metadata: {},
+          env: { PASEO_MULTI_REPO_TARGET_CWD: "/should/be/stripped" },
+        },
+        api as never,
+      );
+      assert.ok(opened2);
+      assert.equal(opened2.env?.PASEO_MULTI_REPO_ROLE, "planning-readonly");
+      assert.ok(opened2.tools.some((t) => t.name === "multi_repo_submit_plan"));
+      assert.ok(!opened2.tools.some((t) => t.name === "multi_repo_spawn_service_agent"));
+
+      let migratedTo2 = false;
+      for (let i = 0; i < 50; i += 1) {
+        const cur = workspaces.get(started.workspaceId)?.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+        if (cur?.planningSession?.agentId === successor2Id) {
+          migratedTo2 = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(migratedTo2, true, "agent.open.before 应异步幂等迁移 planningSession.agentId 至 successor-2");
+      const afterOpen2 = workspaces.get(started.workspaceId)?.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+      assert.equal(afterOpen2.planningSession?.status, "active");
+      assert.equal(afterOpen2.planningSession?.createdAt, origCreatedAt);
+
+      // 4) 已归档 planningSession 不再锁死或迁移；devLeadSession 交接后继保留 Lead 工具并迁移 devLeadSession.agentId
+      const origLeadId = "agent-lead-orig";
+      const newLeadId = "agent-lead-successor";
+      const wsRec = workspaces.get(started.workspaceId)!;
+      const readyMeta: import("../shared/schema").MultiRepoMeta = {
+        ...afterOpen2,
+        planningPhase: "ready",
+        planningSession: {
+          ...afterOpen2.planningSession!,
+          status: "archived",
+          archivedAt: new Date().toISOString(),
+        },
+        devLeadSession: {
+          agentId: origLeadId,
+          status: "active",
+        },
+      };
+      wsRec.metadata = { ...wsRec.metadata, multiRepo: readyMeta };
+      index.set(started.workspaceId, readyMeta);
+
+      const postArchiveOpened = await openHandler(
+        {
+          agentId: "agent-after-archive",
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "better-paseo-antigravity/gemini-4-neon",
+          reason: "create",
+          purpose: "interactive",
+          title: "After Archive",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "context-handoff.from-agent": successor2Id },
+          metadata: {},
+          env: {},
+        },
+        api as never,
+      );
+      assert.ok(postArchiveOpened);
+      assert.equal(postArchiveOpened.env?.PASEO_MULTI_REPO_ROLE, "lead");
+      assert.equal(
+        (workspaces.get(started.workspaceId)?.metadata.multiRepo as import("../shared/schema").MultiRepoMeta).planningSession?.agentId,
+        successor2Id,
+        "已归档 planningSession 不应再被改写",
+      );
+
+      const leadSuccessorOpened = await openHandler(
+        {
+          agentId: newLeadId,
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "better-paseo-antigravity/gemini-4-neon",
+          reason: "create",
+          purpose: "interactive",
+          title: "Lead Successor",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "context-handoff.from-agent": origLeadId },
+          metadata: {},
+          env: {},
+        },
+        api as never,
+      );
+      assert.ok(leadSuccessorOpened);
+      assert.equal(leadSuccessorOpened.env?.PASEO_MULTI_REPO_ROLE, "lead");
+
+      let leadMigrated = false;
+      for (let i = 0; i < 50; i += 1) {
+        const cur = workspaces.get(started.workspaceId)?.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+        if (cur?.devLeadSession?.agentId === newLeadId) {
+          leadMigrated = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(leadMigrated, true, "devLeadSession.agentId 应迁移至交接后继");
+      const finalMeta = workspaces.get(started.workspaceId)?.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+      assert.equal(finalMeta.devLeadSession?.status, "active");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("AI 建区沿用 full-access Profile（无 plan 模式也可启动）、回退 leadProfileId，且提示词放开非改源码操作", async () => {
+    const tmp = await mkTmp("mra002-full-access-");
+    const baseDir = path.join(tmp, "multi-workspaces");
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+
+    const base = createMockPaseo({ onlyWritableModes: true });
+    const fullAccessApi: AiSessionPlanningPaseoApi = {
+      ...base.api,
+      config: {
+        async get() {
+          return {
+            config: {
+              agentProfiles: [
+                { id: "lead-primary", provider: "codex", model: "gpt-5.4", modeId: "full-access" },
+              ],
+            },
+          };
+        },
+      },
+      providers: {
+        async listAvailable() {
+          return {
+            providers: [{ provider: "codex", available: true }],
+            fetchedAt: new Date().toISOString(),
+            requestId: "req-avail-fa",
+          };
+        },
+        async listModes(provider: string) {
+          return {
+            provider,
+            fetchedAt: new Date().toISOString(),
+            requestId: "req-modes-fa",
+            modes: [{ id: "full-access", label: "Full Access" }],
+          };
+        },
+        async listModels(provider: string) {
+          return {
+            provider,
+            fetchedAt: new Date().toISOString(),
+            requestId: "req-models-fa",
+            models: [{ provider, id: "gpt-5.4", label: "GPT-5.4", isDefault: true, isSelectable: true }],
+          };
+        },
+      },
+    };
+
+    const settings: MultiRepoSettings = {
+      ...DEFAULT_MULTI_REPO_SETTINGS,
+      workspaceBaseDir: baseDir,
+      ai: {
+        ...DEFAULT_MULTI_REPO_SETTINGS.ai,
+        plannerProfileId: null,
+        leadProfileId: "lead-primary",
+      },
+    };
+
+    const started = await startAiSessionPlanning(
+      fullAccessApi,
+      settings,
+      { requirementText: "排查生产 RDS 慢查询并跟进工单" },
+      { registry, index },
+    );
+    await waitForPlanningSessionSettled(registry, fullAccessApi, started.workspaceId, index);
+    const state = await getPlanningState(fullAccessApi, { workspaceId: started.workspaceId }, { registry, index });
+    assert.equal(state.meta.planningSession?.status, "active");
+    const planningAgentId = state.meta.planningSession?.agentId!;
+    const rec = base.agents.get(planningAgentId)!;
+    assert.equal(rec.title, "需求规划会话");
+    assert.equal(rec.config?.modeId, "full-access", "plannerProfileId 为空时应回退 leadProfileId 并透传 full-access");
+    assert.equal(rec.labels?.["multiRepo.role"], "planning-readonly", "内部兼容角色标记应保持不变");
+
+    const initPrompt = rec.sentMessages[0]!;
+    assert.match(initPrompt, /需求规划与排查阶段/);
+    assert.match(initPrompt, /RDS\/运维\/Melos 工单/);
+    assert.doesNotMatch(initPrompt, /严禁调用任何写操作工具/);
+    assert.doesNotMatch(initPrompt, /建单\/改单/);
+
+    const openHandler = createAgentOpenBeforeHandler(index, undefined, {
+      readLatestSettings: async () => settings,
+      planningRegistry: registry,
+    });
+    const opened = await openHandler(
+      {
+        agentId: planningAgentId,
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "codex/gpt-5.4",
+        reason: "resume",
+        purpose: "interactive",
+        title: "需求规划会话",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: { "multiRepo.role": "planning-readonly" },
+        metadata: { multiRepoRole: "planning-readonly" },
+        env: {},
+      },
+      fullAccessApi as never,
+    );
+    assert.ok(opened);
+    const sysPrompt = (opened.appendSystemPrompt ?? []).join("\n");
+    assert.match(sysPrompt, /\[Multi-Repo Planning\]/);
+    assert.match(sysPrompt, /提报 RDS\/运维工单/);
+    assert.doesNotMatch(sysPrompt, /严禁调用任何写操作工具/);
+    assert.doesNotMatch(sysPrompt, /建单\/改单/);
+
+    // 4 个多仓容器操作工具在未挂载子仓前仍拦截，但文案说明不限制非改业务源码操作
+    const leadProbe = await openHandler(
+      {
+        agentId: "lead-probe-msg",
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "codex/gpt-5.4",
+        reason: "create",
+        purpose: "interactive",
+        title: "Lead Probe",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: { "paseo.multi-repo.role": "lead" },
+        metadata: { multiRepoRole: "lead" },
+        env: {},
+      },
+      fullAccessApi as never,
+    );
+    const spawnTool = leadProbe!.tools.find((t) => t.name === "multi_repo_spawn_service_agent")!;
+    const blockedRes = await spawnTool.execute(
+      { repoAlias: "svc-x", title: "W", prompt: "go" },
+      {
+        agent: {
+          id: planningAgentId,
+          parentAgentId: null,
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "codex/gpt-5.4",
+          title: "需求规划会话",
+          background: false,
+          metadata: { multiRepoRole: "planning-readonly" },
+        },
+        paseo: fullAccessApi as never,
+        signal: new AbortController().signal,
+      },
+    );
+    assert.equal(blockedRes.isError, true);
+    assert.match(blockedRes.text ?? "", /\[PLANNING_READONLY_FORBIDDEN\]/);
+    assert.match(blockedRes.text ?? "", /非改业务源码操作不受本限制/);
+  });
+
+  it("CR P1-3 (a): Worker/子仓 cwd/background/history/subagent/非聚合根会话绝不改写 devLeadSession 或 planningSession 指针", async () => {
+    const tmp = await mkTmp("mra002-cr-p1-3-gates-");
+    const baseDir = path.join(tmp, "multi-workspaces");
+    const outsideDir = path.join(tmp, "outside");
+    await fs.mkdir(outsideDir, { recursive: true });
+    const repoA = await createTempGitRepo(tmp, "svc-gate");
+    const settings = makeSettings(baseDir);
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+
+    const { api, workspaces } = createMockPaseo({
+      projects: [{ projectId: "proj-gate", projectDisplayName: "svc-gate", projectRootPath: repoA }],
+    });
+    const started = await startAiSessionPlanning(
+      api,
+      settings,
+      { requirementText: "验证 CR P1-3 角色门控与后台会话拦截" },
+      { registry, index },
+    );
+    await waitForPlanningSessionSettled(registry, api, started.workspaceId, index);
+
+    const origLeadId = "agent-lead-orig";
+    const origPlanningId = "agent-plan-orig";
+    const subRepoPath = path.join(started.meta.rootDir, "svc-gate");
+    await fs.mkdir(subRepoPath, { recursive: true });
+
+    const wsRec = workspaces.get(started.workspaceId)!;
+    const baseMeta: import("../shared/schema").MultiRepoMeta = {
+      ...(wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta),
+      planningPhase: "ready",
+      repos: [
+        {
+          id: "repo-gate",
+          projectId: "proj-gate",
+          alias: "svc-gate",
+          repoRoot: repoA,
+          worktreePath: subRepoPath,
+          baseBranch: "main",
+          branch: "feat/gate",
+        },
+      ],
+      planningSession: {
+        agentId: origPlanningId,
+        status: "active",
+        createdAt: new Date().toISOString(),
+      },
+      devLeadSession: {
+        agentId: origLeadId,
+        status: "active",
+      },
+    };
+    wsRec.metadata = { ...wsRec.metadata, multiRepo: baseMeta };
+    index.set(started.workspaceId, baseMeta);
+
+    let setMetadataCalls = 0;
+    const origRef = api.workspaces.ref.bind(api.workspaces);
+    const spyPaseo = {
+      ...api,
+      workspaces: {
+        ...api.workspaces,
+        ref(workspaceId: string) {
+          const h = origRef(workspaceId);
+          return {
+            ...h,
+            async setMetadata(patch: Record<string, unknown>) {
+              setMetadataCalls += 1;
+              return h.setMetadata(patch);
+            },
+          };
+        },
+      },
+    };
+
+    const openHandler = createAgentOpenBeforeHandler(index, undefined, {
+      readLatestSettings: async () => settings,
+      planningRegistry: registry,
+    });
+
+    const blockedDevLeadCases: Array<{ name: string; req: PluginSessionOpenRequest }> = [
+      {
+        name: "显式 service-worker",
+        req: {
+          agentId: "ag-worker-marked",
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "codex/gpt-5.4",
+          reason: "create",
+          purpose: "interactive",
+          title: "Worker",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "paseo.multi-repo.role": "service-worker", "context-handoff.from-agent": origLeadId },
+          metadata: { multiRepoRole: "service-worker" },
+          env: {},
+        },
+      },
+      {
+        name: "子仓 cwd 会话",
+        req: {
+          agentId: "ag-sub-cwd",
+          workspaceId: started.workspaceId,
+          cwd: subRepoPath,
+          provider: "codex/gpt-5.4",
+          reason: "create",
+          purpose: "interactive",
+          title: "SubRepo",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "context-handoff.from-agent": origLeadId },
+          metadata: {},
+          env: {},
+        },
+      },
+      {
+        name: "background: true 会话",
+        req: {
+          agentId: "ag-bg",
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "codex/gpt-5.4",
+          reason: "create",
+          purpose: "interactive",
+          title: "Bg",
+          background: true,
+          tools: [],
+          mcpServers: {},
+          labels: { "context-handoff.from-agent": origLeadId },
+          metadata: {},
+          env: {},
+        },
+      },
+      {
+        name: "purpose: history 会话",
+        req: {
+          agentId: "ag-history",
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "codex/gpt-5.4",
+          reason: "resume",
+          purpose: "history",
+          title: "History",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "context-handoff.from-agent": origLeadId },
+          metadata: {},
+          env: {},
+        },
+      },
+      {
+        name: "paseo.session-role=subagent 会话",
+        req: {
+          agentId: "ag-subagent",
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "codex/gpt-5.4",
+          reason: "create",
+          purpose: "interactive",
+          title: "Subagent",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "paseo.session-role": "subagent", "context-handoff.from-agent": origLeadId },
+          metadata: {},
+          env: {},
+        },
+      },
+      {
+        name: "非聚合根 cwd（未通过 Lead 归属认证）",
+        req: {
+          agentId: "ag-outside",
+          workspaceId: started.workspaceId,
+          cwd: outsideDir,
+          provider: "codex/gpt-5.4",
+          reason: "create",
+          purpose: "interactive",
+          title: "Outside",
+          background: false,
+          tools: [],
+          mcpServers: {},
+          labels: { "context-handoff.from-agent": origLeadId },
+          metadata: {},
+          env: {},
+        },
+      },
+    ];
+
+    for (const tc of blockedDevLeadCases) {
+      await openHandler(tc.req, spyPaseo as never);
+    }
+
+    // 同步确认 planning 分支同样拦截 background/history/subagent
+    const blockedPlanCases: Array<{
+      agentId: string;
+      background: boolean;
+      purpose: "interactive" | "history";
+      labels: Record<string, string>;
+    }> = [
+      { agentId: "ag-plan-bg", background: true, purpose: "interactive", labels: { "multiRepo.role": "planning-readonly", "context-handoff.from-agent": origPlanningId } },
+      { agentId: "ag-plan-hist", background: false, purpose: "history", labels: { "context-handoff.from-agent": origPlanningId } },
+      { agentId: "ag-plan-sub", background: false, purpose: "interactive", labels: { "paseo.session-role": "subagent", "context-handoff.from-agent": origPlanningId } },
+    ];
+    for (const extra of blockedPlanCases) {
+      await openHandler(
+        {
+          agentId: extra.agentId,
+          workspaceId: started.workspaceId,
+          cwd: started.meta.rootDir,
+          provider: "codex/gpt-5.4",
+          reason: "create",
+          purpose: extra.purpose,
+          title: "Blocked Plan",
+          background: extra.background,
+          tools: [],
+          mcpServers: {},
+          labels: extra.labels,
+          metadata: {},
+          env: {},
+        },
+        spyPaseo as never,
+      );
+    }
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(setMetadataCalls, 0, "所有非授权/后台/历史/子 Agent 会话均不得触发 setMetadata");
+    const afterBlocked = wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+    assert.equal(afterBlocked.devLeadSession?.agentId, origLeadId);
+    assert.equal(afterBlocked.planningSession?.agentId, origPlanningId);
+
+    // 当 planningSession 与 devLeadSession 指向同一 oldId 时，planning 分支仅迁移 planningSession
+    const sharedOldId = "agent-shared-old";
+    const sharedMeta: import("../shared/schema").MultiRepoMeta = {
+      ...baseMeta,
+      planningSession: { agentId: sharedOldId, status: "active", createdAt: new Date().toISOString() },
+      devLeadSession: { agentId: sharedOldId, status: "active" },
+    };
+    wsRec.metadata = { ...wsRec.metadata, multiRepo: sharedMeta };
+    index.set(started.workspaceId, sharedMeta);
+
+    const waitForSessionEvent = (
+      predicate: (ev: PlanningProgressEvent) => boolean,
+      label: string,
+      timeoutMs = 3000,
+    ): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          unsub();
+          reject(new Error(`等待 ${label} 超时 (${timeoutMs}ms)`));
+        }, timeoutMs);
+        const unsub = registry.subscribe(started.workspaceId, (ev) => {
+          if (ev.type === "session_updated" && predicate(ev)) {
+            clearTimeout(timer);
+            unsub();
+            resolve();
+          }
+        });
+      });
+
+    const planOnlyDone = waitForSessionEvent(
+      (ev) => ev.planningSession?.agentId === "ag-plan-new-only",
+      "planningSession 迁移至 ag-plan-new-only",
+    );
+    await openHandler(
+      {
+        agentId: "ag-plan-new-only",
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "codex/gpt-5.4",
+        reason: "create",
+        purpose: "interactive",
+        title: "Plan New",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: { "multiRepo.role": "planning-readonly", "context-handoff.from-agent": sharedOldId },
+        metadata: { multiRepoRole: "planning-readonly" },
+        env: {},
+      },
+      spyPaseo as never,
+    );
+    await planOnlyDone;
+    const afterPlanOnly = wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+    assert.equal(afterPlanOnly.planningSession?.agentId, "ag-plan-new-only");
+    assert.equal(afterPlanOnly.devLeadSession?.agentId, sharedOldId, "planning 目标迁移绝不能顺带改写 devLeadSession");
+
+    // 合法 Lead 交接（聚合根 cwd + interactive + background:false + 无 subagent）应正常迁移 devLeadSession
+    const leadOkDone = waitForSessionEvent(
+      (ev) => ev.devLeadSession?.agentId === "ag-lead-new-ok",
+      "devLeadSession 迁移至 ag-lead-new-ok",
+    );
+    await openHandler(
+      {
+        agentId: "ag-lead-new-ok",
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "codex/gpt-5.4",
+        reason: "create",
+        purpose: "interactive",
+        title: "Lead New",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: { "context-handoff.from-agent": sharedOldId },
+        metadata: {},
+        env: {},
+      },
+      spyPaseo as never,
+    );
+    await leadOkDone;
+    const afterLeadOk = wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+    assert.equal(afterLeadOk.devLeadSession?.agentId, "ag-lead-new-ok", "通过 Lead 归属认证的合法交接会话应正常迁移 devLeadSession");
+  });
+
+  it("CR P1-3 (b): handle.refresh() 抛错或返回非法 metadata 且 handle.metadata 缺省时严禁回退旧 fallbackMeta 覆写并发变更", async () => {
+    const tmp = await mkTmp("mra002-cr-p1-3-refresh-fail-");
+    const baseDir = path.join(tmp, "multi-workspaces");
+    const repoA = await createTempGitRepo(tmp, "svc-fresh");
+    const settings = makeSettings(baseDir);
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+
+    const { api, workspaces } = createMockPaseo({
+      projects: [{ projectId: "proj-fresh", projectDisplayName: "svc-fresh", projectRootPath: repoA }],
+    });
+    const started = await startAiSessionPlanning(
+      api,
+      settings,
+      { requirementText: "验证 refresh 失败不拿旧 fallbackMeta 覆写并发 pendingPlan/repos" },
+      { registry, index },
+    );
+    await waitForPlanningSessionSettled(registry, api, started.workspaceId, index);
+
+    const origLeadId = "agent-lead-stale";
+    const wsRec = workspaces.get(started.workspaceId)!;
+    const staleFallbackMeta: import("../shared/schema").MultiRepoMeta = {
+      ...(wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta),
+      planningPhase: "ready",
+      repos: [],
+      pendingPlan: undefined,
+      planningSession: { agentId: "old-plan", status: "archived", archivedAt: new Date().toISOString() },
+      devLeadSession: { agentId: origLeadId, status: "active" },
+    };
+    const concurrentMeta: import("../shared/schema").MultiRepoMeta = {
+      ...staleFallbackMeta,
+      repos: [
+        {
+          id: "repo-concurrent",
+          projectId: "proj-fresh",
+          alias: "svc-fresh",
+          repoRoot: repoA,
+          worktreePath: path.join(started.meta.rootDir, "svc-fresh"),
+          baseBranch: "main",
+          branch: "feat/concurrent",
+        },
+      ],
+      pendingPlan: {
+        planVersion: 2,
+        summary: "并发提交的最新提案",
+        warnings: [],
+        repos: [
+          {
+            key: "svc-fresh",
+            selected: true,
+            serviceName: "svc-fresh",
+            alias: "svc-fresh",
+            sourceKind: "registered",
+            projectId: "proj-fresh",
+            repoRoot: repoA,
+            gitUrl: null,
+            branchMode: "branch-off",
+            baseBranch: "main",
+            branch: "feat/concurrent",
+            reason: "并发写入",
+            availableLocalBranches: [],
+            availableRemoteBranches: [],
+            occupiedByWorktrees: {},
+            blockingIssues: [],
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    const mirrorPath = path.join(started.meta.rootDir, ".multi-repo.json");
+    await fs.writeFile(mirrorPath, JSON.stringify(concurrentMeta, null, 2), "utf8");
+    wsRec.metadata = { ...wsRec.metadata, multiRepo: concurrentMeta };
+    // 索引故意保持过期 fallbackMeta，使 agent.open.before 命中缓存后以 staleFallbackMeta 触发迁移
+    index.set(started.workspaceId, staleFallbackMeta);
+
+    let setMetadataCalls = 0;
+    let refreshMode: "throw" | "invalid" = "throw";
+    let resolveRefreshCalled!: () => void;
+    let refreshCalled = new Promise<void>((resolve) => {
+      resolveRefreshCalled = resolve;
+    });
+
+    const failingPaseo = {
+      ...api,
+      workspaces: {
+        ...api.workspaces,
+        ref(workspaceId: string) {
+          return {
+            id: workspaceId,
+            directory: started.meta.rootDir,
+            metadata: {},
+            async refresh() {
+              resolveRefreshCalled();
+              if (refreshMode === "throw") {
+                throw new Error("simulated refresh outage");
+              }
+              return { metadata: { multiRepo: { invalid: true } } };
+            },
+            async setMetadata() {
+              setMetadataCalls += 1;
+            },
+          };
+        },
+      },
+    };
+
+    const openHandler = createAgentOpenBeforeHandler(index, undefined, {
+      readLatestSettings: async () => settings,
+      planningRegistry: registry,
+    });
+
+    // 1) refresh() 抛错且 handle.metadata 缺省
+    await openHandler(
+      {
+        agentId: "ag-lead-refresh-throw",
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "codex/gpt-5.4",
+        reason: "create",
+        purpose: "interactive",
+        title: "Lead Throw",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: { "context-handoff.from-agent": origLeadId },
+        metadata: {},
+        env: {},
+      },
+      failingPaseo as never,
+    );
+    await refreshCalled;
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 2) refresh() 返回非法 schema 且 handle.metadata 缺省
+    refreshMode = "invalid";
+    refreshCalled = new Promise<void>((resolve) => {
+      resolveRefreshCalled = resolve;
+    });
+    await openHandler(
+      {
+        agentId: "ag-lead-refresh-invalid",
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "codex/gpt-5.4",
+        reason: "create",
+        purpose: "interactive",
+        title: "Lead Invalid",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: { "context-handoff.from-agent": origLeadId },
+        metadata: {},
+        env: {},
+      },
+      failingPaseo as never,
+    );
+    await refreshCalled;
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(setMetadataCalls, 0, "refresh 失败或非法且 handle.metadata 缺省时严禁调用 setMetadata");
+    const diskNow = JSON.parse(await fs.readFile(mirrorPath, "utf8")) as import("../shared/schema").MultiRepoMeta;
+    assert.equal(diskNow.pendingPlan?.planVersion, 2, "磁盘 .multi-repo.json 的并发 pendingPlan 不得被旧 fallbackMeta 覆写");
+    assert.equal(diskNow.repos.length, 1, "磁盘 .multi-repo.json 的并发 repos 不得被旧 fallbackMeta 清空");
+    assert.equal(diskNow.devLeadSession?.agentId, origLeadId);
+
+    // 3) 轻量桩对象（无 handle.refresh 方法）仍允许回退 index ?? fallbackMeta 完成迁移
+    const stubWsMetadata: Record<string, unknown> = {};
+    const stubPaseo = {
+      ...api,
+      workspaces: {
+        ...api.workspaces,
+        ref(workspaceId: string) {
+          return {
+            id: workspaceId,
+            directory: started.meta.rootDir,
+            metadata: {},
+            async setMetadata(patch: Record<string, unknown>) {
+              Object.assign(stubWsMetadata, patch);
+            },
+          };
+        },
+      },
+    };
+    index.set(started.workspaceId, concurrentMeta);
+    const stubDone = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        unsub();
+        reject(new Error("等待轻量桩 devLeadSession 迁移超时 (3000ms)"));
+      }, 3000);
+      const unsub = registry.subscribe(started.workspaceId, (ev) => {
+        if (ev.type === "session_updated" && ev.devLeadSession?.agentId === "ag-lead-stub-ok") {
+          clearTimeout(timer);
+          unsub();
+          resolve();
+        }
+      });
+    });
+    await openHandler(
+      {
+        agentId: "ag-lead-stub-ok",
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        provider: "codex/gpt-5.4",
+        reason: "create",
+        purpose: "interactive",
+        title: "Lead Stub",
+        background: false,
+        tools: [],
+        mcpServers: {},
+        labels: { "context-handoff.from-agent": origLeadId },
+        metadata: {},
+        env: {},
+      },
+      stubPaseo as never,
+    );
+    await stubDone;
+    assert.equal(
+      (stubWsMetadata.multiRepo as import("../shared/schema").MultiRepoMeta).devLeadSession?.agentId,
+      "ag-lead-stub-ok",
+      "无 handle.refresh 的轻量桩对象应回退 ctx.index.get(workspaceId) ?? fallbackMeta",
+    );
+    assert.equal((stubWsMetadata.multiRepo as import("../shared/schema").MultiRepoMeta).pendingPlan?.planVersion, 2);
+  });
+
+  it("unlockPlanningSession: 0 仓解锁(proposal_ready/planning/failed)、脱敏 AGENTS.md、清理 handoff 元数据、幂等及负例/回滚", async () => {
+    const tmp = await mkTmp("mra002-unlock-");
+    const baseDir = path.join(tmp, "multi-workspaces");
+    const repoA = await createTempGitRepo(tmp, "svc-a");
+    const settings = makeSettings(baseDir);
+
+    // 1. proposal_ready 正常解锁 + 脱敏 AGENTS.md + handoff 链清理 + setMetadata 失败不回滚 + 幂等
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+    const { api, agents, workspaces } = createMockPaseo();
+    const clearedMetadataIds: string[] = [];
+    const origRef = api.agents!.ref!.bind(api.agents);
+    let failSetMetadata = false;
+    api.agents!.ref = (agentId: string) => {
+      const base = origRef(agentId);
+      return {
+        ...base,
+        async setMetadata(patch: Record<string, unknown>) {
+          if (failSetMetadata) throw new Error("setMetadata unavailable");
+          if (patch.multiRepoRole === null) clearedMetadataIds.push(agentId);
+        },
+      };
+    };
+    const origList = api.agents!.list!.bind(api.agents);
+    const started = await startAiSessionPlanning(
+      api,
+      settings,
+      { requirementText: "排查线上问题 token=SYNTHETIC_SECRET_123456" },
+      { registry, index },
+    );
+    const settled = await waitForPlanningSessionSettled(registry, api, started.workspaceId, index);
+    const origPlanAgentId = settled.meta.planningSession!.agentId!;
+    agents.set("ag-handoff-succ", {
+      id: "ag-handoff-succ",
+      workspaceId: started.workspaceId,
+      cwd: started.meta.rootDir,
+      status: "idle",
+      archivedAt: null,
+      sentMessages: [],
+      metadata: { multiRepoRole: "planning-readonly" },
+      labels: { "context-handoff.from-agent": origPlanAgentId, "multiRepo.role": "planning-readonly" },
+    });
+    api.agents!.list = async (opts) => {
+      const res = await origList(opts);
+      const entries = [...(res.entries ?? [])];
+      if (!entries.some((e) => ("agent" in e ? e.agent.id : e.id) === "ag-handoff-succ")) {
+        entries.push({
+          id: "ag-handoff-succ",
+          workspaceId: started.workspaceId,
+          metadata: { multiRepoRole: "planning-readonly" },
+          labels: { "context-handoff.from-agent": origPlanAgentId, "multiRepo.role": "planning-readonly" },
+        } as never);
+      }
+      return { ...res, entries, pageInfo: { hasMore: false, nextCursor: null } };
+    };
+    await submitPlanningProposal(
+      api,
+      settings,
+      started.workspaceId,
+      { summary: "提案摘要", repos: [{ alias: "svc-a", repoRoot: repoA, baseBranch: "main", branch: "feat/u" }] },
+      { registry, index },
+    );
+    const emitted: PlanningProgressEvent[] = [];
+    const unsub = registry.subscribe(started.workspaceId, (ev) => emitted.push(ev));
+    const [res1, res2] = await Promise.all([
+      unlockPlanningSession(api, settings, { workspaceId: started.workspaceId }, { registry, index }),
+      unlockPlanningSession(api, settings, { workspaceId: started.workspaceId }, { registry, index }),
+    ]);
+    unsub();
+    assert.equal(res1.unlocked, true);
+    assert.equal(res2.unlocked, true);
+    assert.equal(res1.planningPhase, "ready");
+    assert.equal(res1.unlockedAgentId, origPlanAgentId);
+    assert.equal(res1.meta.planningSession?.status, "unlocked");
+    assert.equal(res1.meta.devLeadSession?.agentId, origPlanAgentId);
+    assert.equal(res1.meta.devLeadSession?.status, "active");
+    assert.ok(res1.meta.devLeadSession?.createdAt);
+    assert.ok(clearedMetadataIds.includes(origPlanAgentId));
+    assert.ok(clearedMetadataIds.includes("ag-handoff-succ"));
+    assert.ok(emitted.some((ev) => ev.type === "completed" && ev.planningPhase === "ready"));
+    const agentsMd = await fs.readFile(path.join(started.meta.rootDir, "AGENTS.md"), "utf8");
+    assert.equal(agentsMd.includes("SYNTHETIC_SECRET_123456"), false);
+
+    // 2. planning 与 failed 态解锁 + setMetadata 失败不回滚
+    for (const targetPhase of ["planning", "failed"] as const) {
+      const s = await startAiSessionPlanning(api, settings, { requirementText: `测试 ${targetPhase} 解锁` }, { registry, index });
+      await waitForPlanningSessionSettled(registry, api, s.workspaceId, index);
+      if (targetPhase === "failed") {
+        const ws = workspaces.get(s.workspaceId)!;
+        ws.metadata = { multiRepo: { ...(ws.metadata.multiRepo as object), planningPhase: "failed" } };
+        index.delete(s.workspaceId);
+      }
+      failSetMetadata = true;
+      const unlocked = await unlockPlanningSession(api, settings, { workspaceId: s.workspaceId }, { registry, index });
+      failSetMetadata = false;
+      assert.equal(unlocked.planningPhase, "ready");
+      assert.equal(unlocked.meta.planningSession?.status, "unlocked");
+    }
+
+    // 3. BATCH_IN_PROGRESS / INVALID_PLANNING_PHASE / NON_EMPTY_WORKSPACE / ALREADY_READY 拒绝
+    registry.activeBatchTasks.set(started.workspaceId, {
+      txnId: "txn-block",
+      workspaceId: started.workspaceId,
+      abortController: new AbortController(),
+      attempts: [],
+      promise: Promise.resolve(),
+    });
+    await assert.rejects(
+      () => unlockPlanningSession(api, settings, { workspaceId: started.workspaceId }, { registry, index }),
+      /\[BATCH_IN_PROGRESS\]/,
+    );
+    registry.activeBatchTasks.delete(started.workspaceId);
+
+    const negWs = await startAiSessionPlanning(api, settings, { requirementText: "负例校验" }, { registry, index });
+    await waitForPlanningSessionSettled(registry, api, negWs.workspaceId, index);
+    const wsRec = workspaces.get(negWs.workspaceId)!;
+    const baseNegMeta = wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+    wsRec.metadata = { multiRepo: { ...baseNegMeta, planningPhase: "provisioning" } };
+    await assert.rejects(
+      () => unlockPlanningSession(api, settings, { workspaceId: negWs.workspaceId }, { registry, index }),
+      /\[INVALID_PLANNING_PHASE\]/,
+    );
+    wsRec.metadata = {
+      multiRepo: {
+        ...baseNegMeta,
+        planningPhase: "ready",
+        repos: [{ id: "r1", projectId: "p1", alias: "svc-a", repoRoot: repoA, worktreePath: repoA, baseBranch: "main", branch: "feat/x" }],
+      },
+    };
+    await assert.rejects(
+      () => unlockPlanningSession(api, settings, { workspaceId: negWs.workspaceId }, { registry, index }),
+      /\[NON_EMPTY_WORKSPACE\]/,
+    );
+    wsRec.metadata = { multiRepo: { ...baseNegMeta, planningPhase: "ready", planningSession: { agentId: "ag-other", status: "archived" } } };
+    await assert.rejects(
+      () => unlockPlanningSession(api, settings, { workspaceId: negWs.workspaceId }, { registry, index }),
+      /\[ALREADY_READY\]/,
+    );
+
+    // 4. 双写失败回滚（磁盘镜像不得残留 ready）
+    wsRec.metadata = { multiRepo: { ...baseNegMeta, planningPhase: "proposal_ready" } };
+    const origWsRef = api.workspaces.ref.bind(api.workspaces);
+    const rollbackApi: AiSessionPlanningPaseoApi = {
+      ...api,
+      workspaces: {
+        ...api.workspaces,
+        ref(id: string) {
+          const h = origWsRef(id);
+          return {
+            ...h,
+            async setMetadata() {
+              throw new Error("metadata persist boom");
+            },
+          };
+        },
+      },
+    };
+    await assert.rejects(
+      () => unlockPlanningSession(rollbackApi, settings, { workspaceId: negWs.workspaceId }, { registry, index }),
+      /metadata persist boom/,
+    );
+    const diskAfterFail = JSON.parse(
+      await fs.readFile(path.join(negWs.meta.rootDir, ".multi-repo.json"), "utf8"),
+    ) as import("../shared/schema").MultiRepoMeta;
+    assert.notEqual(diskAfterFail.planningSession?.status, "unlocked");
+  });
+
+  it("unlockPlanningSession: creating 态拒绝解锁；ready+unlocked 缺 agentId 时迟到回调回填并经 agent.open.before 放行", async () => {
+    const tmp = await mkTmp("mra002-unlock-race-");
+    const baseDir = path.join(tmp, "multi-workspaces");
+    const settings = makeSettings(baseDir);
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+    const { api, workspaces } = createMockPaseo();
+
+    let releaseCreate!: () => void;
+    let createStarted!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const createEntered = new Promise<void>((resolve) => {
+      createStarted = resolve;
+    });
+    const origWsCreate = api.workspaces.create.bind(api.workspaces);
+    const gatedApi: AiSessionPlanningPaseoApi = {
+      ...api,
+      workspaces: {
+        ...api.workspaces,
+        async create(opts) {
+          const h = await origWsCreate(opts);
+          return {
+            id: h.id,
+            get directory() {
+              return h.directory;
+            },
+            get metadata() {
+              return h.metadata;
+            },
+            ...(h.refresh ? { refresh: () => h.refresh!() } : {}),
+            setMetadata: (patch) => h.setMetadata(patch),
+            ...(h.archive ? { archive: h.archive.bind(h) } : {}),
+            agents: {
+              async create(agentOpts) {
+                createStarted();
+                await createGate;
+                if (!h.agents?.create) throw new Error("workspace handle missing agents.create");
+                return h.agents.create(agentOpts);
+              },
+            },
+          };
+        },
+      },
+    };
+
+    const emitted: PlanningProgressEvent[] = [];
+    let resolveSessionUpdated!: (ev: PlanningProgressEvent) => void;
+    const sessionUpdatedPromise = new Promise<PlanningProgressEvent>((resolve) => {
+      resolveSessionUpdated = resolve;
+    });
+
+    const started = await startAiSessionPlanning(
+      gatedApi,
+      settings,
+      { requirementText: "验证 creating 态解锁竞态与回填" },
+      { registry, index },
+    );
+    const unsub = registry.subscribe(started.workspaceId, (ev) => {
+      emitted.push(ev);
+      if (ev.type === "session_updated") resolveSessionUpdated(ev);
+    });
+    await createEntered;
+
+    // 1. 后台创建在途（activePlanningCreates）时拒绝解锁
+    assert.equal(registry.activePlanningCreates.has(started.workspaceId), true);
+    await assert.rejects(
+      () => unlockPlanningSession(gatedApi, settings, { workspaceId: started.workspaceId }, { registry, index }),
+      /\[PLANNING_SESSION_CREATING\]/,
+    );
+
+    // 2. 即使无在途标记，只要 meta 仍为 creating 且缺 agentId 同样拒绝解锁
+    registry.activePlanningCreates.delete(started.workspaceId);
+    await assert.rejects(
+      () => unlockPlanningSession(gatedApi, settings, { workspaceId: started.workspaceId }, { registry, index }),
+      /\[PLANNING_SESSION_CREATING\]/,
+    );
+    registry.activePlanningCreates.add(started.workspaceId);
+
+    // 3. 模拟已进入 ready + unlocked 但规划会话 agentId 与 devLeadSession 均缺失，放行迟到后台回调
+    const wsRec = workspaces.get(started.workspaceId)!;
+    const missingIdMeta: import("../shared/schema").MultiRepoMeta = {
+      ...(wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta),
+      planningPhase: "ready",
+      planningSession: { status: "unlocked" },
+      devLeadSession: undefined,
+    };
+    wsRec.metadata = { multiRepo: missingIdMeta };
+    await fs.writeFile(path.join(started.meta.rootDir, ".multi-repo.json"), JSON.stringify(missingIdMeta, null, 2), "utf8");
+    index.set(started.workspaceId, missingIdMeta);
+
+    releaseCreate();
+    const updatedEvent = await sessionUpdatedPromise;
+    unsub();
+
+    const persisted = wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
+    assert.ok(persisted.planningSession?.agentId, "迟到回调应回填 planningSession.agentId");
+    assert.equal(persisted.planningSession?.status, "unlocked");
+    assert.equal(persisted.devLeadSession?.agentId, persisted.planningSession?.agentId);
+    assert.equal(persisted.devLeadSession?.status, "active");
+    assert.equal(updatedEvent.planningSession?.agentId, persisted.planningSession?.agentId);
+    assert.ok(emitted.some((ev) => ev.type === "session_updated"));
+
+    // 4. 经 agent.open.before 复核（残留 planning-readonly 标签）必须放行进入 Ready Lead 态
+    const openHook = createAgentOpenBeforeHandler(index);
+    const openRes = await openHook(
+      {
+        agentId: persisted.planningSession!.agentId!,
+        workspaceId: started.workspaceId,
+        cwd: started.meta.rootDir,
+        tools: [],
+        metadata: { multiRepoRole: "planning-readonly" },
+        labels: { "multiRepo.role": "planning-readonly", "paseo.multi-repo.role": "planning-readonly" },
+      } as unknown as PluginSessionOpenRequest,
+      api as unknown as Parameters<typeof openHook>[1],
+    );
+    assert.ok(openRes);
+    assert.equal(openRes.env?.PASEO_MULTI_REPO_ROLE, "lead");
+    assert.match((openRes.appendSystemPrompt ?? []).join("\n"), /\[Multi-Repo Ready\]/);
+    assert.doesNotMatch((openRes.appendSystemPrompt ?? []).join("\n"), /\[Multi-Repo Planning\]/);
   });
 });

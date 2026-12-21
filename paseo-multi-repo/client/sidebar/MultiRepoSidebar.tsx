@@ -21,7 +21,6 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  abandonEmptyWorkspaceRpc, // MRA-002：放弃空多仓规划工作区 RPC
   listMultiRepoWorkspacesRpc,
   resolveGitProjectsRpc,
   watchPlanningProgressSubscription, // MRA-002：仅规划态多仓挂载实时进度订阅
@@ -30,7 +29,9 @@ import {
   type GitProjectInfo,
 } from "../../shared/rpc";
 import {
+  extractExternalWorkspaceBadges,
   resolveWorkspacePlanningPhase, // MRA-002：解析多仓规划阶段（缺失默认回退 ready）
+  type ExternalWorkspaceBadge,
   type MultiRepoMeta,
   type PlanningProgressEvent, // MRA-002：实时进度推送事件类型
   type RepoBinding,
@@ -68,9 +69,11 @@ import {
 } from "../store/ui-store";
 import { DeviceUiStoreSync, useSafeSettings } from "../store/use-device-ui-store-sync"; // 保留通用设备偏好桥接，并为原生排序订阅复用 SDK 能力检测。
 import { SIDEBAR_SORT_OPTIONS, getSidebarSortLabel, submitSidebarSort, syncNativeSortSettings } from "../settings/sidebar-sort-submit"; // 改动原因：引入 syncNativeSortSettings 统一原生排序订阅同步与兜底；业务背景：TC-SSF001-03；影响范围：MultiRepoSidebar.tsx
+import { AbandonEmptyWorkspaceModal } from "../wizard/AbandonEmptyWorkspaceModal";
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { SingleWorkspaceArchiveModal } from "../wizard/SingleWorkspaceArchiveModal"; // 改动原因：引入独立单仓/linked worktree 安全归档确认弹窗；业务背景：解耦多仓弹窗并最小化与并行分支冲突；影响范围：MultiRepoSidebar.tsx
+import { SkipProvisionUnlockModal } from "../wizard/SkipProvisionUnlockModal";
 import { DetachRepoConfirmModal } from "../wizard/DetachRepoConfirmModal"; // 改动原因：引入 MRS-001 切片 4B 移除服务安全预检与确认弹窗；业务背景：承接多仓子仓行与多仓工作区操作菜单「移除服务」入口；影响范围：MultiRepoSidebar.tsx
 import { UpgradeToMultiRepoModal } from "../wizard/UpgradeToMultiRepoModal"; // 改动原因：引入 MRS-001 Ticket T4-B 存量原生单仓升级多仓弹窗；业务背景：承接原生 Git 单仓「升级为多仓工作区」菜单入口；影响范围：MultiRepoSidebar.tsx
 import { canOfferNativeSingleRepoUpgrade } from "../wizard/upgrade-to-multi-repo-model"; // 改动原因：引入原生单仓升级入口资格判定纯函数；业务背景：仅对原生 Git 单仓放行升级入口，排斥 1-repo 容器与非 Git 目录；影响范围：MultiRepoSidebar.tsx
@@ -80,6 +83,7 @@ import {
   type CreateSessionSubmitPayload,
   type CreateSessionTarget,
 } from "./CreateSessionModal";
+import { PendingAndDetachedMembersSection } from "./PendingAndDetachedMembersSection";
 import { createHostHeaderNavCollapseController } from "./host-nav-collapse"; // 统一管理宿主导航的 DOM 标记和卸载清理。
 import {
   ProviderMark,
@@ -184,6 +188,13 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
       readonly hostId?: string;
     },
   ) => void; // 改动原因：新增 MRA-002 独立工作区规划面板直达回调（支持 compact 路由与延迟调度）；业务背景：点击规划态多仓行或菜单直达规划面板；影响范围：MultiRepoSidebar
+  /** 点击携带合法 panelId 的外部工作区徽标时，先聚焦工作区再尝试打开目标插件 explorer 面板。 */
+  readonly onOpenExternalPanel?: (
+    workspaceId: string,
+    hostId: string,
+    panelId: string,
+    workspaceRef?: WorkspaceRef,
+  ) => void;
 }
 
 const QUICK_CREATE_LOCK_MS = 3_000; // 改动原因：MOB001-T02 定义 #8 快捷创建后置跳转失败防重送锁时长（3000ms）；业务背景：创建落盘后 3 秒内同 key 重复点击不重发创建 RPC；影响范围：executeQuickCreateSessionFlow
@@ -682,8 +693,11 @@ export function SubAgentBranch<A extends SidebarAgentItem>({
   activeAgentKey,
   creatingRepoKey,
   mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：决定行尾走方案 A 常显 ··· 打开菜单或桌面 hover 直归档；影响范围：SubAgentBranch
+  compactLayout = false,
+  themeColors,
   palette,
   onOpenWorkspace,
+  onOpenExternalBadgePanel,
   onOpenAgent,
   onArchiveAgent,
   onCreateWorkspaceSession,
@@ -719,8 +733,11 @@ export function SubAgentBranch<A extends SidebarAgentItem>({
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey?: string | null;
   readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标记；影响范围：SubAgentBranch
+  readonly compactLayout?: boolean;
+  readonly themeColors?: PluginTheme["colors"];
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
+  readonly onOpenExternalBadgePanel?: (workspace: SidebarWorkspaceItem, badge: ExternalWorkspaceBadge) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onArchiveAgent: (agent: A) => void;
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
@@ -998,8 +1015,11 @@ export function SubAgentBranch<A extends SidebarAgentItem>({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
               mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 将移动/紧凑端标志递归透传至深层子会话；影响范围：SubAgentBranch
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -1032,8 +1052,11 @@ export function SubAgentBranch<A extends SidebarAgentItem>({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey ?? null}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent as (ref: AgentRef) => void}
               onArchiveAgent={onArchiveAgent as (agent: SidebarAgentItem) => void}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -1071,8 +1094,11 @@ export function SubAgentBranch<A extends SidebarAgentItem>({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -1113,8 +1139,11 @@ function DerivedWorkspaceBranch({
   creatingRepoKey,
   createLocked = false,
   mobileOrCompact = false,
+  compactLayout = false,
+  themeColors,
   palette,
   onOpenWorkspace,
+  onOpenExternalBadgePanel,
   onOpenAgent,
   onArchiveAgent,
   onCreateWorkspaceSession,
@@ -1144,8 +1173,11 @@ function DerivedWorkspaceBranch({
   readonly creatingRepoKey: string | null;
   readonly createLocked?: boolean;
   readonly mobileOrCompact?: boolean;
+  readonly compactLayout?: boolean;
+  readonly themeColors?: PluginTheme["colors"];
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
+  readonly onOpenExternalBadgePanel?: (workspace: SidebarWorkspaceItem, badge: ExternalWorkspaceBadge) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
@@ -1358,6 +1390,18 @@ function DerivedWorkspaceBranch({
               palette={palette}
             />
           ) : null}
+          <ExternalBadgeRow
+            badges={entry.externalBadges ?? ws.externalBadges}
+            themeColors={themeColors}
+            palette={palette}
+            compact={compactLayout}
+            workspaceId={ws.id}
+            onPressBadge={
+              onOpenExternalBadgePanel
+                ? (badge) => onOpenExternalBadgePanel(ws, badge)
+                : undefined
+            }
+          />
           {caption ? (
             <Pressable
               hitSlop={8}
@@ -1410,8 +1454,11 @@ function DerivedWorkspaceBranch({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -1445,8 +1492,11 @@ function DerivedWorkspaceBranch({
               creatingRepoKey={creatingRepoKey}
               createLocked={createLocked}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -1484,8 +1534,11 @@ function DerivedWorkspaceBranch({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -1519,8 +1572,11 @@ function DerivedWorkspaceBranch({
               creatingRepoKey={creatingRepoKey}
               createLocked={createLocked}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -1532,6 +1588,182 @@ function DerivedWorkspaceBranch({
           ))}
         </>
       ) : null}
+    </View>
+  );
+}
+
+/**
+ * 当单元测试未显式传入 `themeColors` 时，从 `AtriumPalette` 构造与 `PluginTheme["colors"]` 等价的兜底配色表。
+ */
+function resolveExternalBadgeThemeColors(
+  themeColors: PluginTheme["colors"] | undefined,
+  palette: AtriumPalette,
+): PluginTheme["colors"] {
+  if (themeColors) return themeColors;
+  return {
+    surface0: palette.background,
+    surface1: palette.hover,
+    surface2: palette.selected,
+    border: palette.guide,
+    foreground: palette.foreground,
+    foregroundMuted: palette.muted,
+    accent: palette.accent,
+    accentForeground: palette.accentForeground,
+    statusSuccess: palette.success,
+    statusWarning: palette.warning,
+    statusDanger: palette.danger,
+  };
+}
+
+/**
+ * 将通用外部徽标语义 `tone` 映射到宿主 `theme.colors` 体系（兼容暗黑与浅色主题）。
+ */
+function resolveExternalBadgeTonePalette(
+  tone: ExternalWorkspaceBadge["tone"],
+  colors: PluginTheme["colors"],
+): { readonly text: string; readonly border: string; readonly bg: string } {
+  switch (tone) {
+    case "good":
+      return {
+        text: colors.statusSuccess,
+        border: withHexAlpha(colors.statusSuccess, 0.45),
+        bg: withHexAlpha(colors.statusSuccess, 0.14),
+      };
+    case "warn":
+      return {
+        text: colors.statusWarning,
+        border: withHexAlpha(colors.statusWarning, 0.45),
+        bg: withHexAlpha(colors.statusWarning, 0.14),
+      };
+    case "bad":
+      return {
+        text: colors.statusDanger,
+        border: withHexAlpha(colors.statusDanger, 0.45),
+        bg: withHexAlpha(colors.statusDanger, 0.14),
+      };
+    case "info":
+      return {
+        text: colors.accent,
+        border: withHexAlpha(colors.accent, 0.45),
+        bg: withHexAlpha(colors.accent, 0.14),
+      };
+    case "neutral":
+    default:
+      return {
+        text: colors.foregroundMuted,
+        border: colors.border,
+        bg: colors.surface1,
+      };
+  }
+}
+
+/**
+ * 通用外部工作区徽标紧凑行（纯 React Native 跨平台渲染，读取 `workspace.externalBadges`）：
+ * - 全部取色源自宿主 `theme.colors`，遵循暗黑主题与 `layout.compact` 紧凑布局；
+ * - 携带 `panelId` 时渲染可点按胶囊并阻止事件冒泡触发面板打开；无 `panelId` 时渲染非按钮静态胶囊。
+ */
+export function ExternalBadgeRow({
+  badges,
+  themeColors,
+  palette,
+  compact = false,
+  workspaceId,
+  style,
+  onPressBadge,
+}: {
+  readonly badges?: readonly ExternalWorkspaceBadge[];
+  readonly themeColors?: PluginTheme["colors"];
+  readonly palette: AtriumPalette;
+  readonly compact?: boolean;
+  readonly workspaceId: string;
+  readonly style?: ViewStyle;
+  readonly onPressBadge?: (badge: ExternalWorkspaceBadge) => void;
+}) {
+  if (!badges || badges.length === 0) return null;
+  const colors = resolveExternalBadgeThemeColors(themeColors, palette);
+
+  return (
+    <View
+      testID={`external-badges-${workspaceId}`}
+      style={[
+        {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 4,
+          minWidth: 0,
+        },
+        style,
+      ]}
+    >
+      {badges.map((badge) => {
+        const tonePalette = resolveExternalBadgeTonePalette(badge.tone, colors);
+        const pillBaseStyle: ViewStyle = {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 3,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: tonePalette.border,
+          backgroundColor: tonePalette.bg,
+          paddingHorizontal: 6,
+          paddingVertical: compact ? 2 : 1,
+          maxWidth: compact ? 180 : 148,
+          minWidth: 0,
+        };
+        const accessibleName = badge.tooltip ? `${badge.label} (${badge.tooltip})` : badge.label;
+        const innerContent = (
+          <>
+            {badge.icon ? <Icon name={badge.icon} size={10} color={tonePalette.text} /> : null}
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: 10,
+                fontWeight: "600",
+                color: tonePalette.text,
+                flexShrink: 1,
+              }}
+            >
+              {badge.label}
+            </Text>
+          </>
+        );
+
+        if (badge.panelId && onPressBadge) {
+          return (
+            <Pressable
+              key={badge.pluginId}
+              testID={`external-badge-${workspaceId}-${badge.pluginId}`}
+              accessibilityRole="button"
+              accessibilityLabel={accessibleName}
+              accessibilityHint={badge.tooltip}
+              hitSlop={compact ? { top: 6, bottom: 6, left: 2, right: 2 } : { top: 4, bottom: 4, left: 1, right: 1 }}
+              onPress={(e) => {
+                e.stopPropagation();
+                onPressBadge(badge);
+              }}
+              style={({ pressed }) => [
+                pillBaseStyle,
+                pressed ? { opacity: 0.72 } : null,
+              ]}
+            >
+              {innerContent}
+            </Pressable>
+          );
+        }
+
+        return (
+          <View
+            key={badge.pluginId}
+            testID={`external-badge-${workspaceId}-${badge.pluginId}`}
+            accessible={true}
+            accessibilityLabel={accessibleName}
+            style={pillBaseStyle}
+          >
+            {innerContent}
+          </View>
+        );
+      })}
     </View>
   );
 }
@@ -1561,8 +1793,11 @@ function NestedChildWorkspaceBranch({
   creatingRepoKey,
   createLocked = false,
   mobileOrCompact = false,
+  compactLayout = false,
+  themeColors,
   palette,
   onOpenWorkspace,
+  onOpenExternalBadgePanel,
   onOpenAgent,
   onArchiveAgent,
   onCreateWorkspaceSession,
@@ -1592,8 +1827,11 @@ function NestedChildWorkspaceBranch({
   readonly creatingRepoKey: string | null;
   readonly createLocked?: boolean;
   readonly mobileOrCompact?: boolean;
+  readonly compactLayout?: boolean;
+  readonly themeColors?: PluginTheme["colors"];
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
+  readonly onOpenExternalBadgePanel?: (workspace: SidebarWorkspaceItem, badge: ExternalWorkspaceBadge) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
@@ -1728,6 +1966,22 @@ function NestedChildWorkspaceBranch({
                 </Text>
               </View>
             ) : null}
+            {isMulti && entry.meta?.melosIssueIdentifier ? (
+              <View
+                style={{
+                  borderRadius: 4,
+                  borderWidth: 1,
+                  borderColor: withHexAlpha(palette.accent, 0.5),
+                  backgroundColor: withHexAlpha(palette.accent, palette.dark ? 0.14 : 0.08),
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                }}
+              >
+                <Text numberOfLines={1} style={{ fontSize: 10, color: palette.accent }}>
+                  {entry.meta.melosIssueIdentifier}
+                </Text>
+              </View>
+            ) : null}
             {entry.sourceBadge?.isCrossRepo ? (
               <View
                 style={{
@@ -1802,6 +2056,18 @@ function NestedChildWorkspaceBranch({
               palette={palette}
             />
           ) : null}
+          <ExternalBadgeRow
+            badges={entry.externalBadges ?? ws.externalBadges}
+            themeColors={themeColors}
+            palette={palette}
+            compact={compactLayout}
+            workspaceId={ws.id}
+            onPressBadge={
+              onOpenExternalBadgePanel
+                ? (badge) => onOpenExternalBadgePanel(ws, badge)
+                : undefined
+            }
+          />
         </View>
       </Pressable>
 
@@ -1834,8 +2100,11 @@ function NestedChildWorkspaceBranch({
                   activeAgentKey={activeAgentKey}
                   creatingRepoKey={creatingRepoKey}
                   mobileOrCompact={mobileOrCompact}
+                  compactLayout={compactLayout}
+                  themeColors={themeColors}
                   palette={palette}
                   onOpenWorkspace={onOpenWorkspace}
+                  onOpenExternalBadgePanel={onOpenExternalBadgePanel}
                   onOpenAgent={onOpenAgent}
                   onArchiveAgent={onArchiveAgent}
                   onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -1931,6 +2200,41 @@ function NestedChildWorkspaceBranch({
                       >
                         {repo.alias}
                       </Text>
+                      {repo.role ? (
+                        <View
+                          style={{
+                            borderRadius: 4,
+                            borderWidth: 1,
+                            borderColor:
+                              repo.role === "reference"
+                                ? palette.guide
+                                : repo.role === "downstream-verify"
+                                  ? withHexAlpha(palette.warning, 0.6)
+                                  : withHexAlpha(palette.accent, 0.55),
+                            paddingHorizontal: 4,
+                            paddingVertical: 1,
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 10,
+                              color:
+                                repo.role === "reference"
+                                  ? palette.muted
+                                  : repo.role === "downstream-verify"
+                                    ? palette.warning
+                                    : palette.accent,
+                            }}
+                          >
+                            {repo.role === "reference"
+                              ? "只读参考"
+                              : repo.role === "downstream-verify"
+                                ? "下游回归"
+                                : "写主权"}
+                          </Text>
+                        </View>
+                      ) : null}
                       {onCreateRepoSession ? (
                         <CompactActionIconButton
                           iconName="Plus"
@@ -1970,8 +2274,11 @@ function NestedChildWorkspaceBranch({
                             activeAgentKey={activeAgentKey}
                             creatingRepoKey={creatingRepoKey}
                             mobileOrCompact={mobileOrCompact}
+                            compactLayout={compactLayout}
+                            themeColors={themeColors}
                             palette={palette}
                             onOpenWorkspace={onOpenWorkspace}
+                            onOpenExternalBadgePanel={onOpenExternalBadgePanel}
                             onOpenAgent={onOpenAgent}
                             onArchiveAgent={onArchiveAgent}
                             onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -2012,8 +2319,11 @@ function NestedChildWorkspaceBranch({
                 activeAgentKey={activeAgentKey}
                 creatingRepoKey={creatingRepoKey}
                 mobileOrCompact={mobileOrCompact}
+                compactLayout={compactLayout}
+                themeColors={themeColors}
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
+                onOpenExternalBadgePanel={onOpenExternalBadgePanel}
                 onOpenAgent={onOpenAgent}
                 onArchiveAgent={onArchiveAgent}
                 onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -2054,8 +2364,11 @@ function NestedChildWorkspaceBranch({
               creatingRepoKey={creatingRepoKey}
               createLocked={createLocked}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -2120,9 +2433,12 @@ export function MultiRepoWorkspaceSection({
   activeAgentKey,
   creatingRepoKey,
   mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：控制多仓顶行常显 +/···、子仓按钮 36px 热区与下级会话行菜单；影响范围：MultiRepoWorkspaceSection
+  compactLayout = false,
   isCurrentHost,
+  themeColors,
   palette,
   onOpenWorkspace,
+  onOpenExternalBadgePanel,
   onOpenAgent,
   onOpenPlanningPanel,
   onCreateWorkspaceRootSession, // 多仓工作区顶行 `+` 触发聚合根选智能体弹窗回调
@@ -2162,9 +2478,12 @@ export function MultiRepoWorkspaceSection({
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey: string | null;
   readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标志；影响范围：MultiRepoWorkspaceSection
+  readonly compactLayout?: boolean;
   readonly isCurrentHost: boolean;
+  readonly themeColors?: PluginTheme["colors"];
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
+  readonly onOpenExternalBadgePanel?: (workspace: SidebarWorkspaceItem, badge: ExternalWorkspaceBadge) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onOpenPlanningPanel?: (
     workspaceId: string,
@@ -2393,6 +2712,23 @@ export function MultiRepoWorkspaceSection({
             {meta.repos.length} repos
           </Text>
         </View>
+        {meta.melosIssueIdentifier ? (
+          <View
+            style={{
+              borderRadius: 4,
+              borderWidth: 1,
+              borderColor: withHexAlpha(palette.accent, 0.5),
+              backgroundColor: withHexAlpha(palette.accent, palette.dark ? 0.14 : 0.08),
+              paddingHorizontal: 5,
+              paddingVertical: 1,
+              flexShrink: 0,
+            }}
+          >
+            <Text numberOfLines={1} style={{ fontSize: 10, color: palette.accent }}>
+              {meta.melosIssueIdentifier}
+            </Text>
+          </View>
+        ) : null}
         <DiffStat additions={totalAdditions} deletions={totalDeletions} palette={palette} />
         {totalChangedFiles > 0 ? (
           <View
@@ -2445,6 +2781,20 @@ export function MultiRepoWorkspaceSection({
           }
         />
       </Pressable>
+      {/* 通用外部插件工作区徽标独立紧凑子行（置于多仓顶行下方，不挤占 260px 窄栏与 390px 移动端标题行） */}
+      <ExternalBadgeRow
+        badges={workspace.externalBadges}
+        themeColors={themeColors}
+        palette={palette}
+        compact={compactLayout}
+        workspaceId={workspace.id}
+        style={{ paddingLeft: 32, paddingRight: 8, marginBottom: 4 }}
+        onPressBadge={
+          onOpenExternalBadgePanel
+            ? (badge) => onOpenExternalBadgePanel(workspace, badge)
+            : undefined
+        }
+      />
 
       {/* L2 层级（MSG-001 Q4 拓扑）：上半区渲染聚合未归位会话树，下半区按子仓分组渲染子仓行及下挂会话树 */}
       {!effectiveWorkspaceCollapsed ? ( // MSG-001：使用含搜索临时展开的 effectiveWorkspaceCollapsed 控制 L2 展示
@@ -2473,8 +2823,11 @@ export function MultiRepoWorkspaceSection({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
               mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至聚合区会话行；影响范围：MultiRepoWorkspaceSection
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -2632,6 +2985,42 @@ export function MultiRepoWorkspaceSection({
                   >
                     {repo.alias}
                   </Text>
+                  {repo.role ? (
+                    <View
+                      style={{
+                        borderRadius: 4,
+                        borderWidth: 1,
+                        borderColor:
+                          repo.role === "reference"
+                            ? palette.guide
+                            : repo.role === "downstream-verify"
+                              ? withHexAlpha(palette.warning, 0.6)
+                              : withHexAlpha(palette.accent, 0.55),
+                        paddingHorizontal: 4,
+                        paddingVertical: 1,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 10,
+                          color:
+                            repo.role === "reference"
+                              ? palette.muted
+                              : repo.role === "downstream-verify"
+                                ? palette.warning
+                                : palette.accent,
+                        }}
+                      >
+                        {repo.role === "reference"
+                          ? "只读参考"
+                          : repo.role === "downstream-verify"
+                            ? "下游回归"
+                            : "写主权"}
+                      </Text>
+                    </View>
+                  ) : null}
                   <View
                     style={{
                       flexShrink: 2,
@@ -2730,8 +3119,11 @@ export function MultiRepoWorkspaceSection({
                         activeAgentKey={activeAgentKey}
                         creatingRepoKey={creatingRepoKey}
                         mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至子仓直属会话行；影响范围：MultiRepoWorkspaceSection
+                        compactLayout={compactLayout}
+                        themeColors={themeColors}
                         palette={palette}
                         onOpenWorkspace={onOpenWorkspace}
+                        onOpenExternalBadgePanel={onOpenExternalBadgePanel}
                         onOpenAgent={onOpenAgent}
                         onArchiveAgent={onArchiveAgent}
                         onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -2758,6 +3150,14 @@ export function MultiRepoWorkspaceSection({
               </View>
             );
           })}
+          <PendingAndDetachedMembersSection
+            workspaceId={workspace.id}
+            pendingMembers={meta.pendingMembers ?? []}
+            detachedMembers={meta.detachedMembers ?? []}
+            activeRepos={meta.repos}
+            isCurrentHost={isCurrentHost}
+            palette={palette}
+          />
           {(childWorkspaces ?? []).map((childWs, index) => (
             <NestedChildWorkspaceBranch
               key={childWs.scopedKey}
@@ -2781,8 +3181,11 @@ export function MultiRepoWorkspaceSection({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -2825,8 +3228,11 @@ export function DirectWorkspaceAgentRow({
   activeAgentKey,
   creatingRepoKey,
   mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：决定行尾常显 ··· 打开操作菜单或桌面 hover 直归档；影响范围：DirectWorkspaceAgentRow
+  compactLayout = false,
+  themeColors,
   palette,
   onOpenWorkspace,
+  onOpenExternalBadgePanel,
   onOpenAgent,
   onArchiveAgent,
   onCreateWorkspaceSession,
@@ -2858,8 +3264,11 @@ export function DirectWorkspaceAgentRow({
   readonly activeAgentKey: string | null;
   readonly creatingRepoKey?: string | null;
   readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标记；影响范围：DirectWorkspaceAgentRow
+  readonly compactLayout?: boolean;
+  readonly themeColors?: PluginTheme["colors"];
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace?: (ref: WorkspaceRef) => void;
+  readonly onOpenExternalBadgePanel?: (workspace: SidebarWorkspaceItem, badge: ExternalWorkspaceBadge) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
@@ -3121,8 +3530,11 @@ export function DirectWorkspaceAgentRow({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
               mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 将移动/紧凑端标志透传至子会话行；影响范围：DirectWorkspaceAgentRow
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -3155,8 +3567,11 @@ export function DirectWorkspaceAgentRow({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey ?? null}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -3194,8 +3609,11 @@ export function DirectWorkspaceAgentRow({
               activeAgentKey={activeAgentKey}
               creatingRepoKey={creatingRepoKey}
               mobileOrCompact={mobileOrCompact}
+              compactLayout={compactLayout}
+              themeColors={themeColors}
               palette={palette}
               onOpenWorkspace={onOpenWorkspace}
+              onOpenExternalBadgePanel={onOpenExternalBadgePanel}
               onOpenAgent={onOpenAgent}
               onArchiveAgent={onArchiveAgent}
               onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -3245,8 +3663,11 @@ export function SingleWorkspaceRow({
   creatingRepoKey,
   createLocked = false, // 改动原因：Spec P1-2 新增快捷创建后置跳转失败 3000ms 可见禁用标记；影响范围：SingleWorkspaceRow 行尾 + 按钮
   mobileOrCompact = false, // 改动原因：MOB001-T03 透传移动/紧凑端标志；业务背景：驱动单主会话与多/空双分支常显 +/··· 并转发至子会话行；影响范围：SingleWorkspaceRow
+  compactLayout = false,
+  themeColors,
   palette,
   onOpenWorkspace,
+  onOpenExternalBadgePanel,
   onOpenAgent,
   onCreateWorkspaceSession,
   onCreateWorkspaceRootSession,
@@ -3281,8 +3702,11 @@ export function SingleWorkspaceRow({
   readonly creatingRepoKey?: string | null;
   readonly createLocked?: boolean; // 后置 openAgent 失败冷却锁期内为 true，3000ms 后自动恢复
   readonly mobileOrCompact?: boolean; // 改动原因：MOB001-T03 声明移动/紧凑端可选标志；影响范围：SingleWorkspaceRow
+  readonly compactLayout?: boolean;
+  readonly themeColors?: PluginTheme["colors"];
   readonly palette: AtriumPalette;
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
+  readonly onOpenExternalBadgePanel?: (workspace: SidebarWorkspaceItem, badge: ExternalWorkspaceBadge) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
   readonly onCreateWorkspaceSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onCreateWorkspaceRootSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
@@ -3496,6 +3920,18 @@ export function SingleWorkspaceRow({
                 palette={palette}
               />
             ) : null}
+            <ExternalBadgeRow
+              badges={workspace.externalBadges}
+              themeColors={themeColors}
+              palette={palette}
+              compact={compactLayout}
+              workspaceId={workspace.id}
+              onPressBadge={
+                onOpenExternalBadgePanel
+                  ? (badge) => onOpenExternalBadgePanel(workspace, badge)
+                  : undefined
+              }
+            />
 
             {caption ? (
               <Pressable
@@ -3551,8 +3987,11 @@ export function SingleWorkspaceRow({
                 activeAgentKey={activeAgentKey}
                 creatingRepoKey={creatingRepoKey}
                 mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至单仓下级子会话；影响范围：SingleWorkspaceRow 单根分支
+                compactLayout={compactLayout}
+                themeColors={themeColors}
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
+                onOpenExternalBadgePanel={onOpenExternalBadgePanel}
                 onOpenAgent={onOpenAgent}
                 onArchiveAgent={onArchiveAgent}
                 onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -3586,8 +4025,11 @@ export function SingleWorkspaceRow({
                 creatingRepoKey={creatingRepoKey ?? null}
                 createLocked={createLocked}
                 mobileOrCompact={mobileOrCompact}
+                compactLayout={compactLayout}
+                themeColors={themeColors}
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
+                onOpenExternalBadgePanel={onOpenExternalBadgePanel}
                 onOpenAgent={onOpenAgent}
                 onArchiveAgent={onArchiveAgent}
                 onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -3625,8 +4067,11 @@ export function SingleWorkspaceRow({
                 activeAgentKey={activeAgentKey}
                 creatingRepoKey={creatingRepoKey}
                 mobileOrCompact={mobileOrCompact}
+                compactLayout={compactLayout}
+                themeColors={themeColors}
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
+                onOpenExternalBadgePanel={onOpenExternalBadgePanel}
                 onOpenAgent={onOpenAgent}
                 onArchiveAgent={onArchiveAgent}
                 onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -3667,8 +4112,11 @@ export function SingleWorkspaceRow({
                 creatingRepoKey={creatingRepoKey ?? null}
                 createLocked={createLocked}
                 mobileOrCompact={mobileOrCompact}
+                compactLayout={compactLayout}
+                themeColors={themeColors}
                 palette={palette}
                 onOpenWorkspace={onOpenWorkspace}
+                onOpenExternalBadgePanel={onOpenExternalBadgePanel}
                 onOpenAgent={onOpenAgent}
                 onArchiveAgent={onArchiveAgent}
                 onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -3793,6 +4241,18 @@ export function SingleWorkspaceRow({
               palette={palette}
             />
           ) : null}
+          <ExternalBadgeRow
+            badges={workspace.externalBadges}
+            themeColors={themeColors}
+            palette={palette}
+            compact={compactLayout}
+            workspaceId={workspace.id}
+            onPressBadge={
+              onOpenExternalBadgePanel
+                ? (badge) => onOpenExternalBadgePanel(workspace, badge)
+                : undefined
+            }
+          />
         </View>
       </Pressable>
 
@@ -3821,8 +4281,11 @@ export function SingleWorkspaceRow({
           activeAgentKey={activeAgentKey}
           creatingRepoKey={creatingRepoKey}
           mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至多会话分支；影响范围：SingleWorkspaceRow 非单根分支
+          compactLayout={compactLayout}
+          themeColors={themeColors}
           palette={palette}
           onOpenWorkspace={onOpenWorkspace}
+          onOpenExternalBadgePanel={onOpenExternalBadgePanel}
           onOpenAgent={onOpenAgent}
           onArchiveAgent={onArchiveAgent}
           onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -3856,8 +4319,11 @@ export function SingleWorkspaceRow({
           creatingRepoKey={creatingRepoKey ?? null}
           createLocked={createLocked}
           mobileOrCompact={mobileOrCompact}
+          compactLayout={compactLayout}
+          themeColors={themeColors}
           palette={palette}
           onOpenWorkspace={onOpenWorkspace}
+          onOpenExternalBadgePanel={onOpenExternalBadgePanel}
           onOpenAgent={onOpenAgent}
           onArchiveAgent={onArchiveAgent}
           onCreateWorkspaceSession={onCreateWorkspaceSession}
@@ -4047,6 +4513,7 @@ export function MultiRepoSidebar({
   onOpenAiCreateScreen, // 改动原因：解构「AI 建区」回调；业务背景：MRA-001 T4；影响范围：MultiRepoSidebar 工具栏
   onOpenChangesPanel,
   onOpenPlanningPanel, // MRA-002：解构独立规划面板回调
+  onOpenExternalPanel,
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
   const uiState = useUiStore();
@@ -4089,7 +4556,6 @@ export function MultiRepoSidebar({
   const configuredHosts = useSafeHosts();
   const listMultiRepoWorkspaces = useRpc(listMultiRepoWorkspacesRpc);
   const resolveGitProjects = useRpc(resolveGitProjectsRpc); // 批量探测单仓工作区目录真实 Git 归属项目名
-  const abandonEmptyWorkspace = useRpc(abandonEmptyWorkspaceRpc); // MRA-002：放弃空多仓工作区 RPC
   const queryClient = useQueryClient();
   const toast = useToast();
   const handleSelectSortMode = useCallback( // 改动原因：定义工具栏排序菜单项选择处理器，立即关闭菜单并按平台分支保存偏好；业务背景：Web 写 ui-store、Native 复用 submitSidebarSort；影响范围：MultiRepoSidebar.tsx
@@ -4287,7 +4753,8 @@ export function MultiRepoSidebar({
   const [quickCreatingKey, setQuickCreatingKey] = useState<string | null>(null); // 派生自 inFlightQuickCreateRef 的快捷创建在途 UI 忙碌键
   const [quickCreateLockedKeys, setQuickCreateLockedKeys] = useState<Readonly<Record<string, true>>>({}); // 后置 openAgent 失败 3000ms 可见禁用映射表
   const [openingChat, setOpeningChat] = useState(false);
-  const [abandoningWorkspaceId, setAbandoningWorkspaceId] = useState<string | null>(null); // MRA-002：放弃空多仓执行防重状态
+  const [abandonEmptyTarget, setAbandonEmptyTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 防误删空多仓二次确认弹窗目标
+  const [unlockPlanningTarget, setUnlockPlanningTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 跳过拉仓解锁对话确认弹窗目标
 
   // Spec P1-2：仅在快捷创建后置 openAgent 抛错时激活同 key 3000ms 可见禁用，并在到期或卸载时自动恢复/清理定时器
   const scheduleQuickCreatePostNavLock = useCallback((actionKey: string) => {
@@ -4321,18 +4788,21 @@ export function MultiRepoSidebar({
     };
   }, [cancelPendingFocusRestore]);
 
-  // 借助 groupBy 投影从 SDK 公开 Hook 实时提取工作区与 Agent 字段
+  // 借助 groupBy 投影从 SDK 公开 Hook 实时提取工作区与 Agent 字段（兼容 0.22.0+ 无项目独立工作区 project/project* 为 null）
+  // 仅将归一化后的 externalBadges（而非整份 w.metadata）纳入 groupBy 键，避免高频字段（如 multiRepo.reviewedHashes）触发侧栏重算抖动
   const workspaceGroups = useWorkspaces({
     where: visibleWorkspace,
     orderBy: ["createdAt", "desc"],
-    groupBy: (w) =>
-      JSON.stringify({
+    groupBy: (w) => {
+      const rawMeta = (w as { readonly metadata?: Readonly<Record<string, unknown>> }).metadata;
+      const externalBadges = extractExternalWorkspaceBadges(rawMeta);
+      return JSON.stringify({
         id: w.id,
         hostId: w.hostId,
-        projectId: w.projectId,
-        projectKey: w.project.key,
-        projectDisplayName: w.projectDisplayName,
-        projectRootPath: w.projectRootPath,
+        projectId: w.projectId ?? "",
+        projectKey: w.project?.key ?? null,
+        projectDisplayName: w.projectDisplayName ?? "",
+        projectRootPath: w.projectRootPath ?? "",
         directory: w.directory,
         kind: w.kind,
         name: w.name,
@@ -4343,7 +4813,9 @@ export function MultiRepoSidebar({
         createdAt: w.createdAt,
         lastPromptAt: w.lastPromptAt,
         parentWorkspace: w.parentWorkspace ? { id: w.parentWorkspace.id, key: w.parentWorkspace.key } : null,
-      }),
+        ...(externalBadges.length > 0 ? { externalBadges } : {}),
+      });
+    },
   });
 
   const workspaces = useMemo<SidebarWorkspaceItem[]>(() => {
@@ -4353,12 +4825,14 @@ export function MultiRepoSidebar({
       if (!ref) continue;
       try {
         const parsed = JSON.parse(group.key) as Omit<SidebarWorkspaceItem, "ref"> & {
-          projectKey?: string;
+          projectKey?: string | null;
         };
+        const resolvedProjectKey =
+          parsed.projectKey ?? (parsed.projectId ? `${parsed.hostId}:${parsed.projectId}` : null);
         items.push({
           ...parsed,
           ref,
-          project: { key: parsed.projectKey ?? `${parsed.hostId}:${parsed.projectId}` },
+          project: resolvedProjectKey ? { key: resolvedProjectKey } : undefined,
         });
       } catch {
         // 忽略异常投影项
@@ -5196,12 +5670,18 @@ export function MultiRepoSidebar({
     [activeAgentKey, activeWorkspaceKey, hasSearchQuery, sidebarModel],
   ); // 结束 activeSelectionExpanded 计算
 
-  // 项目分组头 `+` 按钮：复用组内首个工作区关联的 ProjectRef 直达该项目新建工作区入口
+  // 项目分组头 `+` 按钮：复用组内首个工作区关联的 ProjectRef 直达该项目新建工作区入口（无项目独立工作区做空值保护）
   const handleNewWorkspaceInProject = useCallback(
     (group: UnifiedProjectGroupItem<SidebarWorkspaceItem, SidebarAgentItem>) => {
-      const targetRef =
+      const existingRef =
         projectRefByKey.get(group.projectKey) ??
-        projectRefByScopedId.get(toHostScopedKey(group.hostId, group.projectId)) ??
+        (group.projectId ? projectRefByScopedId.get(toHostScopedKey(group.hostId, group.projectId)) : undefined);
+      if (!existingRef && !group.projectId) {
+        toast.show("该独立工作区未关联项目，请从顶部新建工作区", { variant: "info" });
+        return;
+      }
+      const targetRef =
+        existingRef ??
         ({
           kind: "project",
           key: group.projectKey,
@@ -5243,6 +5723,19 @@ export function MultiRepoSidebar({
     },
     [dismiss, layout, navigation, toast], // 依赖抽屉收起与导航上下文
   ); // 结束 handleOpenAgentWithDismiss
+
+  // 点击携带 panelId 的外部徽标：仅当目标工作区属于当前 Host 且宿主回调可用时打开目标 explorer 面板，跨 Host 降级为仅聚焦工作区
+  const handleOpenExternalBadgePanel = useCallback(
+    (workspace: SidebarWorkspaceItem, badge: ExternalWorkspaceBadge) => {
+      const isSameHost = Boolean(currentHostId && workspace.hostId === currentHostId);
+      if (badge.panelId && onOpenExternalPanel && isSameHost) {
+        onOpenExternalPanel(workspace.id, workspace.hostId, badge.panelId, workspace.ref);
+        return;
+      }
+      handleOpenWorkspaceWithDismiss(workspace.ref);
+    },
+    [currentHostId, handleOpenWorkspaceWithDismiss, onOpenExternalPanel],
+  );
 
   // 渲染单个单仓工作区行（含 1-repo 聚合特例：保留 P1-4 聚合操作菜单并将工作区归档收敛至操作菜单）
   const renderSingleWorkspaceEntry = useCallback(
@@ -5296,8 +5789,11 @@ export function MultiRepoSidebar({
           creatingRepoKey={creatingRepoKey}
           createLocked={Boolean(quickCreateLockedKeys[singleCreatingKey])} // 仅在快捷创建后置跳转失败 3000ms 锁期内禁用行尾 +
           mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至单仓行；影响范围：MultiRepoSidebar
+          compactLayout={Boolean(layout?.compact)}
+          themeColors={theme.colors}
           palette={palette}
           onOpenWorkspace={handleOpenWorkspaceWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的工作区导航回调
+          onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
           onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的会话导航回调
           onCreateWorkspaceSession={handleCreateWorkspaceSession}
           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
@@ -5324,10 +5820,13 @@ export function MultiRepoSidebar({
       handleOpenActionMenu, // 改动原因：MOB001-T03 补充焦点捕获菜单打开器依赖
       handleOpenAgentActionMenu, // 改动原因：MOB001-T03 补充会话菜单打开器依赖
       handleOpenAgentWithDismiss, // 改动原因：MOB001-T02 替换依赖为带守卫的会话导航回调
+      handleOpenExternalBadgePanel,
       handleOpenWorkspaceWithDismiss, // 改动原因：MOB001-T02 替换依赖为带守卫的工作区导航回调
       hasSearchQuery,
+      layout?.compact,
       mobileOrCompact, // 改动原因：MOB001-T03 补充布局形态依赖
       palette,
+      theme.colors,
       projectSnapshotByScopedId,
       quickCreateLockedKeys, // 响应后置跳转失败 3000ms 锁到期自动解除禁用
       quickCreatingKey, // 响应快捷创建在途忙碌态切换
@@ -5395,9 +5894,12 @@ export function MultiRepoSidebar({
           activeAgentKey={activeAgentKey}
           creatingRepoKey={creatingRepoKey}
           mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至多仓工作区；影响范围：MultiRepoSidebar
+          compactLayout={Boolean(layout?.compact)}
           isCurrentHost={Boolean(currentHostId && entry.workspace.hostId === currentHostId)}
+          themeColors={theme.colors}
           palette={palette}
           onOpenWorkspace={handleOpenWorkspaceWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的工作区导航回调
+          onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
           onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的会话导航回调
           onOpenPlanningPanel={(id, opts) => onOpenPlanningPanel?.(id, { ...opts, layout: opts?.layout ?? layout })}
           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal} // 方案 A：多仓工作区顶行 `+` 打开聚合根新建弹窗
@@ -5817,8 +6319,11 @@ export function MultiRepoSidebar({
                           activeAgentKey={activeAgentKey}
                           creatingRepoKey={creatingRepoKey}
                           mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至自由对话会话行；影响范围：MultiRepoSidebar
+                          compactLayout={Boolean(layout?.compact)}
+                          themeColors={theme.colors}
                           palette={palette}
                           onOpenWorkspace={handleOpenWorkspaceWithDismiss}
+                          onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
                           onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 自由对话直属会话接入 navigateAndDismiss
                           onArchiveAgent={handleArchiveAgent}
                           onCreateWorkspaceSession={handleCreateWorkspaceSession}
@@ -5897,8 +6402,11 @@ export function MultiRepoSidebar({
                           activeAgentKey={activeAgentKey}
                           creatingRepoKey={creatingRepoKey}
                           mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至 Bots 会话行；影响范围：MultiRepoSidebar
+                          compactLayout={Boolean(layout?.compact)}
+                          themeColors={theme.colors}
                           palette={palette}
                           onOpenWorkspace={handleOpenWorkspaceWithDismiss}
+                          onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
                           onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 Bots 直属会话接入 navigateAndDismiss
                           onArchiveAgent={handleArchiveAgent}
                           onCreateWorkspaceSession={handleCreateWorkspaceSession}
@@ -6146,27 +6654,40 @@ export function MultiRepoSidebar({
                               </View>
                             </Pressable>
                           ) : null}
-                          {isMenuCurrentHost ? (
+                          {isMenuCurrentHost && livePhase !== "provisioning" && livePhase !== "ready" ? (
                             <Pressable
                               accessibilityRole="button"
-                              disabled={livePhase === "provisioning" || abandoningWorkspaceId === multiTarget.workspace.id}
                               onPress={() => {
-                                const wsId = multiTarget.workspace.id;
                                 closeActionMenu({ restoreFocus: false });
-                                setAbandoningWorkspaceId(wsId);
-                                void abandonEmptyWorkspace({ workspaceId: wsId })
-                                  .then(() => {
-                                    if (!isSidebarMountedRef.current) return;
-                                    refreshMultiRepoWorkspaces();
-                                    toast.show("已放弃并归档空多仓工作区", { variant: "success" });
-                                  })
-                                  .catch((err) => {
-                                    if (!isSidebarMountedRef.current) return;
-                                    toast.error(err instanceof Error ? err.message : "放弃空多仓失败");
-                                  })
-                                  .finally(() => {
-                                    if (isSidebarMountedRef.current) setAbandoningWorkspaceId(null);
-                                  });
+                                setUnlockPlanningTarget(multiTarget);
+                              }}
+                              style={({ pressed }) => [
+                                styles.menuRow,
+                                {
+                                  minHeight: 44,
+                                  borderColor: palette.accent,
+                                  backgroundColor: pressed ? palette.pressed : palette.hover,
+                                },
+                              ]}
+                            >
+                              <Icon name="CheckCircle2" size={15} color={palette.accent} />
+                              <View style={{ flex: 1 }}>
+                                <Text style={[styles.menuRowTitle, { color: palette.accent }]}>
+                                  跳过拉仓 · 解锁当前对话
+                                </Text>
+                                <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                                  保留规划对话全部上下文，退出只读规划锁
+                                </Text>
+                              </View>
+                            </Pressable>
+                          ) : null}
+                          {isMenuCurrentHost && livePhase !== "ready" ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={livePhase === "provisioning"}
+                              onPress={() => {
+                                closeActionMenu({ restoreFocus: false });
+                                setAbandonEmptyTarget(multiTarget);
                               }}
                               style={({ pressed }) => [
                                 styles.menuRow,
@@ -6181,12 +6702,12 @@ export function MultiRepoSidebar({
                               <Icon name="Trash2" size={15} color={palette.danger} />
                               <View style={{ flex: 1 }}>
                                 <Text style={[styles.menuRowTitle, { color: palette.danger }]}>
-                                  放弃空多仓工作区
+                                  放弃并删除空工作区…
                                 </Text>
                                 <Text style={[styles.menuRowHint, { color: palette.muted }]}>
                                   {livePhase === "provisioning"
                                     ? "正在后台拉仓中，请先在规划面板取消建仓后再放弃"
-                                    : "归档当前未建仓的空多仓工作区并清理目录"}
+                                    : "将同时归档规划对话并清理目录，需二次确认"}
                                 </Text>
                               </View>
                             </Pressable>
@@ -6393,9 +6914,11 @@ export function MultiRepoSidebar({
                 }
 
                 // 普通单仓 / linked worktree（meta === null）：实时计算门禁并提供「新建会话」、原生单仓「升级为多仓工作区」、可选单主会话「归档当前会话」与「安全归档工作区...」
-                const matchedNativeProject = projectSnapshotByScopedId.get(
-                  toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.projectId),
-                ); // 改动原因：在统一单仓操作菜单内实时判定原生 Git 单仓升级资格（MRS-001 T4-B）；业务背景：将升级入口与单仓安全归档收拢到同一弹窗避免行尾双齿轮冲突；影响范围：MultiRepoSidebar 操作菜单弹窗
+                const matchedNativeProject = menuTarget.workspace.projectId
+                  ? projectSnapshotByScopedId.get(
+                      toHostScopedKey(menuTarget.workspace.hostId, menuTarget.workspace.projectId),
+                    )
+                  : undefined; // 改动原因：在统一单仓操作菜单内实时判定原生 Git 单仓升级资格并兼容 0.22.0 无项目工作区（MRS-001 T4-B）；业务背景：将升级入口与单仓安全归档收拢到同一弹窗避免行尾双齿轮冲突；影响范围：MultiRepoSidebar 操作菜单弹窗
                 const nativeProbeDir = resolveSingleWorkspaceGitProbeDir(menuTarget.workspace, null);
                 const nativeGitProject = nativeProbeDir
                   ? gitProjectByScopedDir.get(toHostScopedKey(menuTarget.workspace.hostId, nativeProbeDir))
@@ -6590,6 +7113,55 @@ export function MultiRepoSidebar({
           }
           theme={theme as PluginTheme}
           onArchived={() => {
+            refreshMultiRepoWorkspaces();
+          }}
+        />
+      ) : null}
+
+      {/* 防误删空多仓二次确认 Modal（支持一键改用跳过拉仓解锁对话） */}
+      {abandonEmptyTarget ? (
+        <AbandonEmptyWorkspaceModal
+          open={Boolean(abandonEmptyTarget)}
+          onOpenChange={(open) => {
+            if (!open) setAbandonEmptyTarget(null);
+          }}
+          workspaceId={abandonEmptyTarget.workspace.id}
+          workspaceTitle={
+            abandonEmptyTarget.workspace.title?.trim() ||
+            abandonEmptyTarget.meta.slug ||
+            abandonEmptyTarget.workspace.name
+          }
+          meta={abandonEmptyTarget.meta}
+          theme={theme as PluginTheme}
+          onAbandoned={() => {
+            refreshMultiRepoWorkspaces();
+          }}
+          onSwitchToUnlock={() => {
+            const current = abandonEmptyTarget;
+            setAbandonEmptyTarget(null);
+            if (current) {
+              setUnlockPlanningTarget(current);
+            }
+          }}
+        />
+      ) : null}
+
+      {/* 跳过拉仓并解锁当前规划对话确认 Modal */}
+      {unlockPlanningTarget ? (
+        <SkipProvisionUnlockModal
+          open={Boolean(unlockPlanningTarget)}
+          onOpenChange={(open) => {
+            if (!open) setUnlockPlanningTarget(null);
+          }}
+          workspaceId={unlockPlanningTarget.workspace.id}
+          workspaceTitle={
+            unlockPlanningTarget.workspace.title?.trim() ||
+            unlockPlanningTarget.meta.slug ||
+            unlockPlanningTarget.workspace.name
+          }
+          meta={unlockPlanningTarget.meta}
+          theme={theme as PluginTheme}
+          onUnlocked={() => {
             refreshMultiRepoWorkspaces();
           }}
         />

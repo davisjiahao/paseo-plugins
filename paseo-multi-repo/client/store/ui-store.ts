@@ -87,6 +87,13 @@ export type LastSessionSelection = // 合并保留本地未提交：供多仓聚
   | { readonly kind: "profile"; readonly profileId: string } // 记住上次使用的预设 Profile ID
   | { readonly kind: "custom"; readonly provider: string; readonly model?: string }; // 记住上次使用的自定义 Provider 与可选模型 ID
 
+/** Phase 1：新建多仓工作区上次成功选仓组合记忆（纯本地设备偏好，不污染 RepositorySet 与 UiDeviceSettingsSchema）。 */
+export interface LastMultiRepoSelection {
+  readonly projectIds: readonly string[];
+  readonly baseBranches: Readonly<Record<string, string>>;
+  readonly savedAt: string;
+}
+
 export interface UiStoreState {
   /** 折叠的项目分组 key 集合（已按 Host 作用域隔离）。 */
   readonly collapsedProjects: Readonly<Record<string, true>>;
@@ -128,6 +135,8 @@ export interface UiStoreState {
   readonly storageDegraded: boolean; // 合并保留 Phase 2：透出 Web localStorage 配额溢出/隐私模式降级态
   /** 新建会话弹窗最近一次成功创建所用的智能体/Profile 偏好，默认 `null`。 */
   readonly lastSessionSelection: LastSessionSelection | null; // 合并保留本地未提交：持久化设备级会话选型记忆，影响 CreateSessionModal 默认预选
+  /** Phase 1：最近一次成功新建多仓的仓库与基准分支组合记忆，默认 `null`。 */
+  readonly lastMultiRepoSelection: LastMultiRepoSelection | null;
   // 决策 C：移除多余的 showEmptyWorkspaces 开关字段，空工作区规则由侧边栏模型固定收敛
 }
 
@@ -153,6 +162,7 @@ function createEmptyState(): UiStoreState {
     reviewCommentsByWorkspace: {}, // 合并保留 Phase 2：默认空对象兼容旧 v1 快照
     storageDegraded: false, // 合并保留 Phase 2：纯内存降级标志默认 false
     lastSessionSelection: null, // 合并保留本地未提交：首次使用无记忆时交由弹窗按历史会话与 agentProfiles 顺序推导
+    lastMultiRepoSelection: null,
   };
 }
 
@@ -361,6 +371,34 @@ function isSameSessionSelection( // 合并保留本地未提交：避免重复�
   return false; // 兜底返回不等
 } // 结束等值比较辅助
 
+/** Phase 1：清洗并校验 LastMultiRepoSelection，非法或缺项目列表时安全回退 null。 */
+function sanitizeLastMultiRepoSelection(raw: unknown): LastMultiRepoSelection | null {
+  if (!isPlainRecord(raw) || !Array.isArray(raw.projectIds)) return null;
+  const seen = new Set<string>();
+  const projectIds: string[] = [];
+  for (const item of raw.projectIds) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    projectIds.push(trimmed);
+  }
+  if (projectIds.length < 2) return null;
+  const baseBranches: Record<string, string> = {};
+  if (isPlainRecord(raw.baseBranches)) {
+    for (const [k, v] of Object.entries(raw.baseBranches)) {
+      if (typeof k === "string" && k.trim() && typeof v === "string" && v.trim()) {
+        baseBranches[k.trim()] = v.trim();
+      }
+    }
+  }
+  const savedAt =
+    typeof raw.savedAt === "string" && raw.savedAt.trim()
+      ? raw.savedAt.trim()
+      : new Date(0).toISOString();
+  return { projectIds, baseBranches, savedAt };
+}
+
 function sanitizeState(raw: unknown): UiStoreState {
   if (!isPlainRecord(raw)) {
     return createEmptyState();
@@ -387,6 +425,7 @@ function sanitizeState(raw: unknown): UiStoreState {
     reviewCommentsByWorkspace: sanitizeReviewCommentsByWorkspace(raw.reviewCommentsByWorkspace), // 合并保留 Phase 2：清洗并兼容旧 v1 快照缺失或非法批注字段
     storageDegraded: false, // 合并保留 Phase 2：storageDegraded 仅维护在内存态，从存储加载初始化为 false
     lastSessionSelection: sanitizeLastSessionSelection(raw.lastSessionSelection), // 合并保留本地未提交：兼容旧 v1 快照与坏值，保留其余全部 UI 偏好
+    lastMultiRepoSelection: sanitizeLastMultiRepoSelection(raw.lastMultiRepoSelection),
   };
 }
 
@@ -808,6 +847,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
     storageDegraded, // 合并保留 Phase 2：保留当前内存态存储降级标记
     lastSessionSelection: // 重放或保留磁盘上次新建会话选型
       patch.lastSessionSelection !== undefined ? patch.lastSessionSelection : cleaned.lastSessionSelection, // 取增量值或基底值
+    lastMultiRepoSelection: currentState.lastMultiRepoSelection,
   }; // 结束合并快照构造
 } // 结束 applyPendingDevicePatchToBase
 
@@ -2044,6 +2084,20 @@ export function setLastSessionSelection(selection: LastSessionSelection | null):
     return { ...prev, lastSessionSelection: safeSelection }; // 保留其余全部 UI 状态字段
   }); // 结束状态更新
 } // 结束上次选型持久化函数
+
+/** Phase 1：读取上次多仓组合记忆。 */
+export function getLastMultiRepoSelection(): LastMultiRepoSelection | null {
+  return currentState.lastMultiRepoSelection;
+}
+
+/** Phase 1：持久化写入上次多仓组合记忆（`projectIds` / `baseBranches` / `savedAt`）。 */
+export function setLastMultiRepoSelection(selection: LastMultiRepoSelection | null): void {
+  const safe = selection === null ? null : sanitizeLastMultiRepoSelection(selection);
+  updateState((prev) => ({
+    ...prev,
+    lastMultiRepoSelection: safe,
+  }));
+}
 
 // 决策 C：已移除 toggleShowEmptyWorkspaces / setShowEmptyWorkspaces，保持 UI Store 最小够用
 

@@ -2335,3 +2335,167 @@ test("MRS-001 F1 P1-09: Agent T2 原子仅新建分支防 TOCTOU 竞态（间隙
   const branchRefAfter = (await runGit(webRepo.repoRoot, ["rev-parse", "--verify", `refs/heads/${raceBranch}`])).trim(); // 验证并发方创建的已有分支完好未被误删
   assert.ok(branchRefAfter.length > 0, "回滚严禁误删竞态前已由他人创建的本地分支"); // 校验分支完好
 }); // 结束 P1-09 测试
+
+test("AI UX Batch 1: 已解锁 ready+unlocked 会话（含 handoff 后继与旧 labels 残留）权威放行且不再注入只读规划护栏", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-unlock-bridge-"));
+  const realSandbox = await fs.realpath(sandbox);
+  t.after(async () => {
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const rootDir = path.join(realSandbox, "unlocked-ws");
+  await fs.mkdir(rootDir, { recursive: true });
+  const index = new MultiRepoIndex();
+  const unlockedMeta: MultiRepoMeta = MultiRepoMetaSchema.parse({
+    version: 1,
+    kind: "multi-repo",
+    slug: "unlocked-ws",
+    rootDir,
+    repos: [],
+    planningOrigin: "ai-session",
+    planningPhase: "ready",
+    planningSession: { agentId: "ag-plan-unlocked", status: "unlocked" },
+    devLeadSession: { agentId: "ag-plan-unlocked", status: "active", createdAt: "2026-12-21T10:00:00.000Z" },
+  });
+  await writeMetaMirrorFile(rootDir, unlockedMeta);
+  index.set("ws-unlocked", unlockedMeta);
+
+  const mockPaseo = {
+    workspaces: {
+      ref(id: string) {
+        return {
+          id,
+          directory: rootDir,
+          metadata: { multiRepo: index.get(id) ?? unlockedMeta },
+          async refresh() {
+            return { id, directory: rootDir, metadata: { multiRepo: index.get(id) ?? unlockedMeta } };
+          },
+        };
+      },
+    },
+    projects: {
+      async list() {
+        return { requestId: "req-u", projects: [] };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  const hook = createAgentOpenBeforeHandler(index);
+
+  // 1. 原会话即使残留 planning-readonly label & metadata，agent.open.before 也必须放行并注入 Ready 提示
+  const origRes = await hook(
+    {
+      ...makeBaseOpenRequest({ agentId: "ag-plan-unlocked", workspaceId: "ws-unlocked", cwd: rootDir }),
+      metadata: { multiRepoRole: "planning-readonly" },
+      labels: { "multiRepo.role": "planning-readonly", "paseo.multi-repo.role": "planning-readonly" },
+    },
+    mockPaseo,
+  );
+  assert.ok(origRes);
+  const origPrompt = (origRes.appendSystemPrompt ?? []).join("\n");
+  assert.match(origPrompt, /\[Multi-Repo Ready\]/);
+  assert.doesNotMatch(origPrompt, /\[Multi-Repo Planning\]/);
+  assert.equal(origRes.env?.PASEO_MULTI_REPO_ROLE, "lead");
+  assert.equal(origRes.tools.some((tool) => tool.name === "multi_repo_submit_plan"), false);
+  assert.equal(origRes.tools.some((tool) => tool.name === "multi_repo_spawn_service_agent"), true);
+
+  // 2. context-handoff 后继会话同样放行，且调用 multi_repo_spawn_service_agent 不报 PLANNING_READONLY_FORBIDDEN
+  const succRes = await hook(
+    {
+      ...makeBaseOpenRequest({ agentId: "ag-plan-succ", workspaceId: "ws-unlocked", cwd: rootDir }),
+      metadata: { multiRepoRole: "planning-readonly" },
+      labels: {
+        "context-handoff.from-agent": "ag-plan-unlocked",
+        "multiRepo.role": "planning-readonly",
+      },
+    },
+    mockPaseo,
+  );
+  assert.ok(succRes);
+  assert.match((succRes.appendSystemPrompt ?? []).join("\n"), /\[Multi-Repo Ready\]/);
+  const spawnTool = succRes.tools.find((tool) => tool.name === "multi_repo_spawn_service_agent")!;
+  const callRes = await dispatchAgentTool(
+    spawnTool,
+    { repoAlias: "svc-a", title: "test", prompt: "hi" },
+    {
+      agent: {
+        id: "ag-plan-succ",
+        workspaceId: "ws-unlocked",
+        cwd: rootDir,
+        provider: "codex/gpt-5.4",
+        metadata: { multiRepoRole: "planning-readonly" },
+        labels: { "context-handoff.from-agent": "ag-plan-unlocked", "multiRepo.role": "planning-readonly" },
+      } as unknown as PluginHookAgent,
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    },
+  );
+  assert.equal(callRes.schemaRejected, false);
+  assert.doesNotMatch(callRes.result.text ?? "", /PLANNING_READONLY_FORBIDDEN/);
+
+  // 3. 对照负例：未解锁 proposal_ready 会话仍被锁定为只读规划护栏
+  index.set("ws-locked", {
+    ...unlockedMeta,
+    planningPhase: "proposal_ready",
+    planningSession: { agentId: "ag-plan-locked", status: "active" },
+    devLeadSession: undefined,
+  });
+  const lockedRes = await hook(
+    {
+      ...makeBaseOpenRequest({ agentId: "ag-plan-locked", workspaceId: "ws-locked", cwd: rootDir }),
+      metadata: { multiRepoRole: "planning-readonly" },
+      labels: { "multiRepo.role": "planning-readonly" },
+    },
+    mockPaseo,
+  );
+  assert.ok(lockedRes);
+  assert.match((lockedRes.appendSystemPrompt ?? []).join("\n"), /\[Multi-Repo Planning\]/);
+  assert.equal(lockedRes.env?.PASEO_MULTI_REPO_ROLE, "planning-readonly");
+
+  // 4. planningSession.agentId 缺失但 devLeadSession.agentId 存在时仍权威放行（CR P1-1 纵深兜底）
+  index.set("ws-unlocked-devlead-only", {
+    ...unlockedMeta,
+    planningSession: { status: "unlocked" },
+    devLeadSession: { agentId: "ag-devlead-only", status: "active", createdAt: "2026-12-21T10:00:00.000Z" },
+  });
+  const devLeadOnlyRes = await hook(
+    {
+      ...makeBaseOpenRequest({ agentId: "ag-devlead-only", workspaceId: "ws-unlocked-devlead-only", cwd: rootDir }),
+      metadata: { multiRepoRole: "planning-readonly" },
+      labels: { "multiRepo.role": "planning-readonly" },
+    },
+    mockPaseo,
+  );
+  assert.ok(devLeadOnlyRes);
+  assert.equal(devLeadOnlyRes.env?.PASEO_MULTI_REPO_ROLE, "lead");
+  assert.match((devLeadOnlyRes.appendSystemPrompt ?? []).join("\n"), /\[Multi-Repo Ready\]/);
+
+  // 5. CR P2-1：已解锁会话若 cwd 位于子仓目录，open 期不得误授 Lead 工具（应落入 Worker 判定）
+  const subRepoDir = path.join(rootDir, "svc-sub");
+  await fs.mkdir(subRepoDir, { recursive: true });
+  index.set("ws-unlocked-subrepo", {
+    ...unlockedMeta,
+    repos: [
+      {
+        id: "repo-sub-1",
+        projectId: "proj-sub-1",
+        alias: "svc-sub",
+        repoRoot: subRepoDir,
+        worktreePath: subRepoDir,
+        baseBranch: "main",
+        branch: "feat/sub",
+      },
+    ],
+  });
+  const subRepoRes = await hook(
+    {
+      ...makeBaseOpenRequest({ agentId: "ag-plan-unlocked", workspaceId: "ws-unlocked-subrepo", cwd: subRepoDir }),
+      metadata: { multiRepoRole: "planning-readonly" },
+      labels: { "multiRepo.role": "planning-readonly" },
+    },
+    mockPaseo,
+  );
+  assert.ok(subRepoRes);
+  assert.equal(subRepoRes.env?.PASEO_MULTI_REPO_ROLE, "service-worker");
+  assert.equal(subRepoRes.tools.some((tool) => tool.name === "multi_repo_spawn_service_agent"), false);
+});

@@ -377,16 +377,19 @@ export function buildMultiRepoWorkspaceCreateInput({
   slug,
   selectedSetId,
   repos,
+  partialTolerance,
 }: {
   readonly title: string;
   readonly slug: string;
   readonly selectedSetId?: string;
   readonly repos: readonly CreateRepoSpec[];
+  readonly partialTolerance?: boolean;
 }) {
   return {
     title: title.trim(),
     slug: slug.trim(),
     ...(selectedSetId ? { setId: selectedSetId } : {}),
     repos: [...repos],
+    ...(partialTolerance === true ? { partialTolerance: true } : {}),
   };
 }

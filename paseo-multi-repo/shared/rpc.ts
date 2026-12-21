@@ -28,16 +28,20 @@ import {
   CreateWorkspaceOutputSchema,
   DetachRepoInputSchema,
   DetachRepoOutputSchema,
+  DropPendingMemberInputSchema,
+  DropPendingMemberOutputSchema,
   FileDiffSchema,
   FileDiffScopeSchema,
   GetPlanningStateInputSchema, // 改动原因：引入 MRA-002 查询规划状态入参 Schema；业务背景：定义 getPlanningStateRpc；影响范围：shared/rpc.ts
   GetPlanningStateOutputSchema, // 引入查询规划状态出参 Schema
+  GetRepoPrFeedbackInputSchema,
   GitActionInputSchema, // 引入 Phase 2 单仓 Git 写操作入参 Schema（CONTRACT-MRP2001-01）
   GitActionOutputSchema, // 引入 Phase 2 单仓 Git 写操作出参 Schema（CONTRACT-MRP2001-01）
   ListMultiRepoWorkspacesInputSchema,
   ListMultiRepoWorkspacesOutputSchema,
   PlanningProgressEventSchema, // 改动原因：引入 MRA-002 规划与建仓实时进度事件 Schema；业务背景：定义 watchPlanningProgressSubscription；影响范围：shared/rpc.ts
   PreArchiveCheckSchema,
+  PrFeedbackResultSchema,
   PreDetachCheckInputSchema, // 改动原因：引入 MRS-001 移除前安全预检入参 Schema（CONTRACT-MRS001-03）；业务背景：定义 preDetachCheckRpc；影响范围：shared/rpc.ts
   PreDetachCheckOutputSchema, // 改动原因：引入 MRS-001 移除前安全预检出参 Schema（CONTRACT-MRS001-03）；业务背景：定义 preDetachCheckRpc；影响范围：shared/rpc.ts
   PreUpgradeCheckInputSchema, // 改动原因：引入 MRS-001 单仓升级预检入参 Schema（CONTRACT-MRS001-07）；业务背景：定义 preUpgradeCheckRpc；影响范围：shared/rpc.ts
@@ -49,6 +53,8 @@ import {
   RepoChangesSchema,
   RetryPlanningSessionInputSchema, // 改动原因：引入 MRA-002 重试规划/Lead 会话入参 Schema；业务背景：定义 retryPlanningSessionRpc；影响范围：shared/rpc.ts
   RetryPlanningSessionOutputSchema, // 引入重试规划/Lead 会话出参 Schema
+  RetryPendingMemberInputSchema,
+  RetryPendingMemberOutputSchema,
   RetryUpgradeHandoffInputSchema, // 改动原因：引入 MRS-001 重试 Handoff 入参 Schema（CONTRACT-MRS001-05）；业务背景：定义 retryUpgradeHandoffRpc；影响范围：shared/rpc.ts
   RetryUpgradeHandoffOutputSchema, // 改动原因：引入 MRS-001 重试 Handoff 出参 Schema（CONTRACT-MRS001-05）；业务背景：定义 retryUpgradeHandoffRpc；影响范围：shared/rpc.ts
   SetBaseBranchInputSchema, // 引入 Phase 2 切换对比基准入参 Schema（CONTRACT-MRP2001-03）
@@ -60,6 +66,8 @@ import {
   SupplementPlanningRequirementInputSchema, // 改动原因：引入 MRA-002 补充需求正文入参 Schema；业务背景：定义 supplementPlanningRequirementRpc；影响范围：shared/rpc.ts
   SupplementPlanningRequirementOutputSchema, // 引入补充需求正文出参 Schema
   TopologyChangedEventSchema, // 改动原因：引入 MRS-001 结构化拓扑变更事件 Schema（CONTRACT-MRS001-06）；业务背景：定义 watchTopologySubscription；影响范围：shared/rpc.ts
+  UnlockPlanningSessionInputSchema, // 引入跳过拉仓并解锁规划会话入参 Schema
+  UnlockPlanningSessionOutputSchema, // 引入跳过拉仓并解锁规划会话出参 Schema
   UpgradeToMultiRepoInputSchema, // 改动原因：引入 MRS-001 单仓升级入参 Schema（CONTRACT-MRS001-05）；业务背景：定义 upgradeToMultiRepoRpc；影响范围：shared/rpc.ts
   UpgradeToMultiRepoOutputSchema, // 改动原因：引入 MRS-001 单仓升级出参 Schema（CONTRACT-MRS001-05）；业务背景：定义 upgradeToMultiRepoRpc；影响范围：shared/rpc.ts
   WatchPlanningProgressInputSchema, // 改动原因：引入 MRA-002 规划进度订阅入参 Schema；业务背景：定义 watchPlanningProgressSubscription；影响范围：shared/rpc.ts
@@ -420,6 +428,12 @@ export const abandonEmptyWorkspaceRpc = defineRpc({ // 放弃未建仓的空多�
   output: AbandonEmptyWorkspaceOutputSchema, // 绑定放弃清理结果出参
 }); // 结束 abandonEmptyWorkspaceRpc 定义
 
+export const unlockPlanningSessionRpc = defineRpc({ // 跳过拉仓并原子解锁当前只读规划会话（保留原会话上下文）
+  name: "multi_repo.unlock_planning_session", // 遵循 multi_repo.<snake_case> 传输命名规范
+  input: UnlockPlanningSessionInputSchema, // 绑定空多仓工作区 ID 入参
+  output: UnlockPlanningSessionOutputSchema, // 绑定解锁结果与最新元数据出参
+}); // 结束 unlockPlanningSessionRpc 定义
+
 export const retryPlanningSessionRpc = defineRpc({ // 重试失败的只读规划会话或开发 Lead 会话
   name: "multi_repo.retry_planning_session", // 遵循 multi_repo.<snake_case> 传输命名规范
   input: RetryPlanningSessionInputSchema, // 绑定工作区 ID 与重试目标会话类型入参
@@ -431,3 +445,24 @@ export const watchPlanningProgressSubscription = defineSubscription({ // 实时�
   input: WatchPlanningProgressInputSchema, // 绑定目标工作区 ID 入参
   event: PlanningProgressEventSchema, // 绑定规划与建仓实时进度事件 Schema
 }); // 结束 watchPlanningProgressSubscription 定义
+
+/** Phase 2：单仓局部重试挂起的失败/中断成员 RPC。 */
+export const retryPendingMemberRpc = defineRpc({
+  name: "multi_repo.retry_pending_member",
+  input: RetryPendingMemberInputSchema,
+  output: RetryPendingMemberOutputSchema,
+});
+
+/** Phase 2：仅移除失败/中断成员占位记录 RPC（不删任何磁盘目录）。 */
+export const dropPendingMemberRpc = defineRpc({
+  name: "multi_repo.drop_pending_member",
+  input: DropPendingMemberInputSchema,
+  output: DropPendingMemberOutputSchema,
+});
+
+/** Phase 3：按需拉取单仓 PR Checks & Review 评论反馈 RPC（不设后台轮询）。 */
+export const getRepoPrFeedbackRpc = defineRpc({
+  name: "multi_repo.get_repo_pr_feedback",
+  input: GetRepoPrFeedbackInputSchema,
+  output: PrFeedbackResultSchema,
+});

@@ -23,6 +23,7 @@ import {
   type RepositorySet, // 仓库组模板类型
 } from "../../shared/schema"; // 从共享 Schema 模块导入
 import {
+  setLastMultiRepoSelection, // Phase 1：多仓建仓成功后记忆选仓组合供「复用上次组合」使用
   setSingleRepoIsolationMode, // 持久化写入单仓三选一隔离模式（DEC-MRW001-06）
   useUiStore, // 订阅设备级 UI Store，跨刷新恢复上次单仓模式
   type SingleRepoIsolationMode, // 单仓隔离模式枚举
@@ -39,6 +40,7 @@ import {
 import { BranchPicker, pickDefaultCheckoutBranch } from "./BranchPicker"; // 复用 T2 公共可搜索分支选择器与检出模式默认分支预选函数
 import {
   avoidBranchConflicts, // 复用「一键避冲突」纯状态计算函数
+  buildDraftsFromLastMultiRepoSelection, // Phase 1：根据 ui-store 记忆的选仓组合构造回填草稿
   collectTakenBranches, // 复用已占分支汇总函数
   computeEffectiveFormValues, // 复用形态、默认标题、slug 与分支推导函数
   executeCreateWorkspaceSubmission, // 复用单/多仓统一提交编排器（含竞态回退、local 零阻塞、多仓有限次重试）
@@ -352,6 +354,8 @@ function MultiRepoOverrideCard({ // 定义多仓子仓覆写卡片组件
  * - 多仓可选标题 + 折叠高级设置 + 折叠冲突外露告警 + 自动命名提交冲突最多 3 次自动换 4 位后缀重试。
  */
 export interface CreateWorkspaceScreenProps extends PluginScreenProps {
+  /** 可选：桌面端规划面板打开动作是否自带工作区路由跳转（Paseo 0.18.x 为 true，0.19+/0.22.1 workspaceLayout 为 false）。 */
+  readonly planningPanelNavigatesWorkspace?: boolean;
   /** 可选打开工作区独立规划面板回调（MRA-002 秒建跳转直达） */
   readonly onOpenPlanningPanel?: (
     workspaceId: string,
@@ -370,6 +374,7 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
   layout, // 宿主布局信息
   navigation, // 宿主导航对象
   params, // 路由参数（兼容 params.setId，静默兼容旧 params.mode 不报错）
+  planningPanelNavigatesWorkspace,
   onOpenPlanningPanel, // 可选打开工作区独立规划面板回调
 }: CreateWorkspaceScreenProps) { // 组件主体开始
   const paseo = usePaseo(); // 读取宿主 Paseo API（workspaces.open / workspaces.create / projects.ref）
@@ -391,6 +396,7 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
   const [entryMode, setEntryMode] = useState<CreateScreenEntryMode>(() => resolveInitialEntryMode({ params })); // 按 params.entry / URL query 解析初始模式
   const [aiFocusSeq, setAiFocusSeq] = useState(0); // 改动原因：维护 AI 模式聚焦请求序号（QA-P1-01）；业务背景：每次经侧栏、Command Center 重入或手动切至 AI 模式时递增，驱动需求框可靠自动聚焦；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
   const [aiWizardState, dispatchAiWizard] = useReducer(aiWorkspaceReducer, undefined, createInitialAiWorkspaceState); // 提升 AI 六态状态机避免切换模式丢失输入与预览
+  const [aiStartingSession, setAiStartingSession] = useState(false); // 同步 AI 秒建规划区提交态，锁定顶部 Tab 防误触
   const aiNavigatedWorkspaceIdRef = useRef<string | null>(null); // 改动原因：将 AI 自动导航防重 Ref 提升至父屏幕（CR-P1-02）；业务背景：完成态切换手动与 AI 模式再切回时绝不重复触发 openWorkspace；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
   const aiJobRunning = hasActiveAiJob(aiWizardState); // 改动原因：实时检测后台是否有活跃 AI 规划或落盘订阅（CR-P1-02）；业务背景：切换至手动模式时给出非阻断后台运行提示；影响范围：CreateWorkspaceScreen.tsx
   useEffect(() => { // 当用户从侧边栏或命令面板携带新 entry 参数重入同一屏幕时同步切换模式并触发需求框聚焦
@@ -417,6 +423,7 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
   const [branchStates, setBranchStates] = useState<Record<string, BranchQueryEntry>>({}); // 各仓库分支探测状态表
   const [repoSearchQuery, setRepoSearchQuery] = useState(""); // 第 1 区仓库搜索关键词
   const [advancedExpanded, setAdvancedExpanded] = useState(false); // 高级设置折叠态（默认折叠）
+  const [partialTolerance, setPartialTolerance] = useState(true); // Phase 2：多仓（>=2仓）向导 UI 默认开启局部容错，保留显式关闭退回严格全回滚的能力
   const [saveAsSet, setSaveAsSet] = useState(false); // 多仓创建后是否保存为新仓库组
   const [newSetName, setNewSetName] = useState(""); // 新仓库组名称
   const [submitting, setSubmitting] = useState(false); // 提交加载态
@@ -463,6 +470,7 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
       unifiedBranch, // 手改统一分支
       branchEdited, // 是否手改分支
       advancedExpanded, // 高级区折叠态
+      partialTolerance, // 多仓局部容错开关
       saveAsSet, // 是否保存模板
       newSetName, // 新模板名称
     }),
@@ -472,6 +480,7 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
       branchEdited,
       checkoutBranch,
       newSetName,
+      partialTolerance,
       saveAsSet,
       selectedRepos,
       selectedSetId,
@@ -699,6 +708,61 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
     setSubmitError(null); // 清除错误
   }, []); // 结束退出模板回调
 
+  const availableProjectsForReuse = useMemo(() => {
+    const byId = new Map<
+      string,
+      {
+        readonly projectRef?: ProjectRef;
+        readonly projectId: string;
+        readonly repoRoot: string;
+        readonly displayName: string;
+      }
+    >();
+    for (const ref of projectRefs) {
+      const resolved = resolvedProjectMap[ref.id];
+      if (resolved) {
+        byId.set(ref.id, {
+          projectRef: ref,
+          projectId: ref.id,
+          repoRoot: resolved.rootPath,
+          displayName: resolved.displayName,
+        });
+      }
+    }
+    for (const item of localAddedProjects) {
+      if (!byId.has(item.projectId)) {
+        byId.set(item.projectId, {
+          projectId: item.projectId,
+          repoRoot: item.rootPath,
+          displayName: item.displayName,
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }, [localAddedProjects, projectRefs, resolvedProjectMap]);
+
+  const lastSelectionDraftsPreview = useMemo(
+    () =>
+      buildDraftsFromLastMultiRepoSelection({
+        selection: uiStore.lastMultiRepoSelection,
+        availableProjects: availableProjectsForReuse,
+      }),
+    [availableProjectsForReuse, uiStore.lastMultiRepoSelection],
+  );
+
+  const handleApplyLastSelection = useCallback(() => {
+    if (lastSelectionDraftsPreview.drafts.length === 0) return;
+    setSelectedSetId(undefined);
+    setSelectedRepos([...lastSelectionDraftsPreview.drafts]);
+    setSubmitError(null);
+    if (lastSelectionDraftsPreview.missingCount > 0) {
+      toast.show(
+        `已恢复 ${lastSelectionDraftsPreview.drafts.length} 个仓库（另有 ${lastSelectionDraftsPreview.missingCount} 个原项目已不可用）`,
+        { variant: "warning" },
+      );
+    }
+  }, [lastSelectionDraftsPreview, toast]);
+
   const handleRepoChange = useCallback( // 更新多仓高级区中单个子仓的别名、基准分支或目标分支覆写
     (
       repoRoot: string, // 目标仓根路径
@@ -819,6 +883,24 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
     if (outcome.kind === "single-local") { // 本地直开成功轻提示
       toast.show(`已打开本地工作区「${outcome.finalTitle ?? effective.effectiveTitle}」`, { variant: "success" }); // 提示直开成功
     } else { // Worktree / 多仓创建成功轻提示
+      if (outcome.kind === "multi" && formState.selectedRepos.length >= 2) {
+        const baseBranches: Record<string, string> = {};
+        for (const r of formState.selectedRepos) {
+          const resolvedBase = (
+            r.baseBranchOverride ??
+            branchStates[r.repoRoot]?.data?.defaultBranch ??
+            "main"
+          ).trim();
+          if (resolvedBase) {
+            baseBranches[r.projectId] = resolvedBase;
+          }
+        }
+        setLastMultiRepoSelection({
+          projectIds: formState.selectedRepos.map((r) => r.projectId),
+          baseBranches,
+          savedAt: new Date().toISOString(),
+        });
+      }
       toast.show(`工作区「${outcome.finalTitle ?? effective.effectiveTitle}」创建成功`, { variant: "success" }); // 提示创建成功
     } // 结束成功提示
   }, [
@@ -939,11 +1021,11 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
           </View>
           <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
             {entryMode === "ai"
-              ? `目标主机：${host.label} · 输入需求自动规划涉及仓库与分支，预检确认后一键落盘`
+              ? `目标主机：${host.label} · 秒建空工作区并启动只读规划对话，确认提案后再拉取代码仓`
               : `目标主机：${host.label} · 勾选 1 个仓库即单仓创建，勾选多个或选模板自动进入多仓聚合`}
           </Text>
 
-          {/* MRA-001 双模式切换分段控件：切换时无损保留手动配置与 AI 规划双方草稿 */}
+          {/* MRA-001 双模式切换分段控件：切换时无损保留手动配置与 AI 规划双方草稿；提交秒建中锁定防误切 */}
           <View
             style={[
               styles.modeSwitchBar, // 分段条容器
@@ -952,13 +1034,18 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
           >
             <Pressable
               testID="workspace-mode-manual" // 供 T5 E2E 定位的手动模式切换标识
-              onPress={() => setEntryMode("manual")} // 切换至手动配置
+              disabled={aiStartingSession}
+              onPress={() => {
+                if (aiStartingSession) return;
+                setEntryMode("manual");
+              }} // 切换至手动配置
               accessibilityRole="tab" // Tab 无障碍语义
-              accessibilityState={{ selected: entryMode === "manual" }} // 选中态
+              accessibilityState={{ selected: entryMode === "manual", disabled: aiStartingSession }} // 选中与锁定态
               accessibilityLabel="手动配置" // 无障碍名称
               style={[
                 styles.modeSwitchBtn, // 按钮样式
                 entryMode === "manual" && { backgroundColor: theme.colors.accent }, // 激活态背景
+                aiStartingSession && { opacity: 0.55 },
               ]}
             >
               <Icon
@@ -977,16 +1064,19 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
             </Pressable>
             <Pressable
               testID="workspace-mode-ai" // 供 T5 E2E 定位的 AI 模式切换标识
+              disabled={aiStartingSession}
               onPress={() => { // 改动原因：切换至 AI 模式同步递增聚焦序号（QA-P1-01）；业务背景：确保手动切回 AI 模式后需求框同样自动聚焦；影响范围：CreateWorkspaceScreen.tsx
+                if (aiStartingSession) return;
                 setEntryMode("ai"); // 切换至 AI 智能生成
                 setAiFocusSeq((prev) => prev + 1); // 触发需求输入框自动聚焦
               }} // 结束 AI 模式切换回调
               accessibilityRole="tab" // Tab 无障碍语义
-              accessibilityState={{ selected: entryMode === "ai" }} // 选中态
+              accessibilityState={{ selected: entryMode === "ai", disabled: aiStartingSession }} // 选中与锁定态
               accessibilityLabel="AI 智能生成" // 无障碍名称
               style={[
                 styles.modeSwitchBtn, // 按钮样式
                 entryMode === "ai" && { backgroundColor: theme.colors.accent }, // 激活态背景
+                aiStartingSession && { opacity: 0.55 },
               ]}
             >
               <Icon
@@ -1022,6 +1112,8 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
             focusRequestSeq={aiFocusSeq} // 改动原因：透传聚焦请求序号（QA-P1-01）；业务背景：驱动需求框在直达与切回 AI 模式时稳定自动聚焦；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
             navigatedWorkspaceIdRef={aiNavigatedWorkspaceIdRef} // 改动原因：透传跨模式防重自动导航 Ref（CR-P1-02）；业务背景：切模式切回时不重复触发自动导航；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
             onOpenPlanningPanel={onOpenPlanningPanel} // 改动原因：透传 MRA-002 秒建空多仓后打开规划面板回调；业务背景：提交后秒建空工作区并立即切换进入规划面板；影响范围：CreateWorkspaceScreen.tsx、AiWorkspacePanel.tsx
+            planningPanelNavigatesWorkspace={planningPanelNavigatesWorkspace}
+            onStartingSessionChange={setAiStartingSession}
           />
         ) : (
           <>
@@ -1074,18 +1166,37 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
               ) : null}
             </View>
 
-            <Pressable
-              onPress={() => setAddProjectOpen(true)} // 弹出公共 AddProjectModal 现场添加项目
-              accessibilityRole="button" // 按钮角色
-              accessibilityLabel="新增本地项目" // 统一三处入口的无障碍名称
-              style={[
-                styles.addProjectBtn, // 强调轮廓按钮
-                { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface0 }, // 强调边框
-              ]}
-            >
-              <Icon name="Plus" size={13} color={theme.colors.accent} />
-              <Text style={[styles.addProjectBtnText, { color: theme.colors.accent }]}>新增本地项目</Text>
-            </Pressable>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {lastSelectionDraftsPreview.drafts.length > 0 ? (
+                <Pressable
+                  onPress={handleApplyLastSelection}
+                  accessibilityRole="button"
+                  accessibilityLabel="复用上次多仓组合"
+                  style={[
+                    styles.addProjectBtn,
+                    { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                  ]}
+                >
+                  <Icon name="Layers" size={13} color={theme.colors.accent} />
+                  <Text style={[styles.addProjectBtnText, { color: theme.colors.foreground }]}>
+                    复用上次组合 ({lastSelectionDraftsPreview.drafts.length} 仓)
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                onPress={() => setAddProjectOpen(true)} // 弹出公共 AddProjectModal 现场添加项目
+                accessibilityRole="button" // 按钮角色
+                accessibilityLabel="新增本地项目" // 统一三处入口的无障碍名称
+                style={[
+                  styles.addProjectBtn, // 强调轮廓按钮
+                  { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface0 }, // 强调边框
+                ]}
+              >
+                <Icon name="Plus" size={13} color={theme.colors.accent} />
+                <Text style={[styles.addProjectBtnText, { color: theme.colors.accent }]}>新增本地项目</Text>
+              </Pressable>
+            </View>
           </View>
 
           {/* Repository Sets 横向紧凑 Chip：点选批量套用进入 multi 态，再点取消；套用时另提供「退出模板」保留当前勾仓 */}
@@ -1727,6 +1838,32 @@ export function CreateWorkspaceScreen({ // 导出重构后的新建工作区页�
                     />
                   ))}
                 </View>
+
+                {/* 局部容错建仓开关（>=2 仓可用，默认开启） */}
+                {selectedRepos.length >= 2 ? (
+                  <View
+                    style={[
+                      styles.saveSetCard,
+                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                    ]}
+                  >
+                    <View style={styles.switchRow}>
+                      <View style={styles.flexOne}>
+                        <Text style={[styles.itemTitle, { color: theme.colors.foreground }]}>
+                          单仓失败时局部容错（保留成功子仓）
+                        </Text>
+                        <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                          开启后单仓创建失败时仅回滚失败仓并记录待重试占位；关闭则任一仓失败全量回滚
+                        </Text>
+                      </View>
+                      <Switch
+                        accessibilityLabel="单仓失败时局部容错"
+                        value={partialTolerance}
+                        onValueChange={setPartialTolerance}
+                      />
+                    </View>
+                  </View>
+                ) : null}
 
                 {/* 创建后保存为新 Repository Set 开关 */}
                 <View

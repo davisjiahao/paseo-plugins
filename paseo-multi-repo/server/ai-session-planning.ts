@@ -30,6 +30,12 @@ import {
   type PendingPlan,
   type PlanningProgressEvent,
   type PlanningSessionState,
+  ReleaseOrderSchema,
+  type RepoBinding,
+  type RepoRole,
+  RepoRoleSchema,
+  type RepoServiceMeta,
+  RepoServiceMetaSchema,
   RequirementContextSchema,
   RetryPlanningSessionInputSchema,
   type RetryPlanningSessionOutput,
@@ -40,6 +46,8 @@ import {
   type StartAiSessionPlanningOutput,
   SupplementPlanningRequirementInputSchema,
   type SupplementPlanningRequirementOutput,
+  UnlockPlanningSessionInputSchema,
+  type UnlockPlanningSessionOutput,
   WatchPlanningProgressInputSchema,
   type WorkspacePlan,
   type WorkspacePlanRepo,
@@ -50,7 +58,6 @@ import {
 } from "../shared/schema";
 import {
   buildBoundedRepoIndex,
-  classifyProviderMode,
   type VerifiedProviderModeTable,
 } from "./ai-planner";
 import { cloneRepoToBaseDir, type GitCloneDeps, validateGitUrl } from "./git-clone";
@@ -95,6 +102,8 @@ export interface PlanningProposalRepoInput {
   baseBranch?: string | null;
   branch?: string;
   reason?: string;
+  role?: RepoRole;
+  serviceMeta?: RepoServiceMeta;
 }
 
 /**
@@ -103,6 +112,8 @@ export interface PlanningProposalRepoInput {
 export interface SubmitPlanningProposalInput {
   summary?: string;
   warnings?: string[];
+  releaseOrder?: string[];
+  mapSnapshotId?: string;
   repos: PlanningProposalRepoInput[];
 }
 
@@ -134,11 +145,19 @@ export interface AiSessionPlanningPaseoApi extends Omit<ProvisionerPaseoApi, "ag
   readonly agents?: Omit<NonNullable<ProvisionerPaseoApi["agents"]>, "ref"> & {
     create?(options: PaseoAgentCreateOptions & { workspaceId?: string }): Promise<{
       readonly id: string;
-      send?(message: string, opts?: { messageId?: string }): Promise<unknown>;
+      send?(
+        message: string,
+        opts?: { messageId?: string; activeTurnBehavior?: "interrupt" | "steer" | "queue" },
+      ): Promise<unknown>;
     }>;
     ref?(agentId: string): {
-      send?(message: string, opts?: { messageId?: string }): Promise<unknown>;
+      send?(
+        message: string,
+        opts?: { messageId?: string; activeTurnBehavior?: "interrupt" | "steer" | "queue" },
+      ): Promise<unknown>;
       archive?(): Promise<unknown>;
+      // 兼容 @getpaseo/client@0.18.1 PaseoAgentHandle.setMetadata（top-level null 删除键；该版本未提供 agent setLabel/update）
+      setMetadata?(patch: Record<string, unknown>): Promise<unknown>;
       // 改动原因：保持与 ProvisionerPaseoApi["agents"]["ref"] 的 refresh 返回类型兼容，消除 TS2345 不可赋值报错
       refresh?(): Promise<
         | ProvisionerAgentListEntry
@@ -334,100 +353,57 @@ async function listProfilesSafe(paseo: AiSessionPlanningPaseoApi) {
 }
 
 /**
- * 为只读规划会话筛选支持经验证 `plan` / `read-only` 模式的 Provider/Profile 与完整 `provider/model`。
+ * 为需求规划会话解析 Provider/Profile 与完整 `provider/model`，直接沿用所选 Profile 自身权限配置（不再强锁 `plan`/`read-only`）。
+ * 优先顺序：`profileIdOverride` -> `settings.ai.plannerProfileId` -> `settings.ai.leadProfileId` -> 首个可用 Profile -> 首个可用 Provider。
  */
 async function resolveReadonlyPlanningAgentConfig(
   paseo: AiSessionPlanningPaseoApi,
   settings: MultiRepoSettings,
   profileIdOverride?: string,
-  verifiedProviderModes?: VerifiedProviderModeTable,
+  _verifiedProviderModes?: VerifiedProviderModeTable,
 ): Promise<ResolvedSessionConfig> {
   const availRes = await paseo.providers?.listAvailable?.().catch(() => null);
   const availableProviders = (availRes?.providers ?? []).filter((p) => p.available !== false);
   const availableSet = new Set(availableProviders.map((p) => p.provider.trim()));
 
   const profiles = await listProfilesSafe(paseo);
-  const preferredProfileId = profileIdOverride?.trim() || settings.ai.plannerProfileId?.trim() || null;
+  const preferredIds = [
+    profileIdOverride?.trim(),
+    settings.ai.plannerProfileId?.trim(),
+    settings.ai.leadProfileId?.trim(),
+  ].filter((id): id is string => Boolean(id));
 
-  interface Candidate {
-    providerId: string;
-    model?: string | null;
-    preferredModeId?: string | null;
-    thinkingOptionId?: string | null;
-    options?: Record<string, unknown> | null;
-  }
-
-  const candidates: Candidate[] = [];
-  if (preferredProfileId) {
-    const matched = profiles.find((p) => p.id === preferredProfileId);
+  for (const preferredId of preferredIds) {
+    const matched = profiles.find((p) => p.id === preferredId);
     if (matched && (availableSet.size === 0 || availableSet.has(matched.provider.trim()))) {
-      candidates.push({
-        providerId: matched.provider.trim(),
-        model: matched.model,
-        preferredModeId: matched.modeId,
-        thinkingOptionId: matched.thinkingOptionId,
-        options: matched.options,
-      });
-    }
-  }
-  for (const prof of profiles) {
-    if (prof.id === preferredProfileId) continue;
-    if (availableSet.size > 0 && !availableSet.has(prof.provider.trim())) continue;
-    candidates.push({
-      providerId: prof.provider.trim(),
-      model: prof.model,
-      preferredModeId: prof.modeId,
-      thinkingOptionId: prof.thinkingOptionId,
-      options: prof.options,
-    });
-  }
-  for (const prov of availableProviders) {
-    candidates.push({ providerId: prov.provider.trim() });
-  }
-
-  if (candidates.length === 0) {
-    throw new Error("当前宿主没有可用的 AI Provider，无法启动只读规划会话");
-  }
-
-  for (const cand of candidates) {
-    const modesRes = await paseo.providers?.listModes?.(cand.providerId).catch(() => ({ modes: [] }));
-    const modes = modesRes?.modes ?? [];
-    let chosenModeId: string | null = null;
-    let bestPriority = -1;
-
-    if (cand.preferredModeId) {
-      const m = modes.find((item) => item.id === cand.preferredModeId);
-      if (m) {
-        const cls = classifyProviderMode(cand.providerId, m, verifiedProviderModes);
-        if (cls.verified) {
-          chosenModeId = m.id;
-          bestPriority = cls.priority;
-        }
-      }
-    }
-
-    if (!chosenModeId) {
-      for (const m of modes) {
-        const cls = classifyProviderMode(cand.providerId, m, verifiedProviderModes);
-        if (cls.verified && cls.priority > bestPriority) {
-          chosenModeId = m.id;
-          bestPriority = cls.priority;
-        }
-      }
-    }
-
-    if (chosenModeId) {
-      const providerSpec = await resolveProviderModelSpec(paseo, cand.providerId, cand.model);
+      const providerSpec = await resolveProviderModelSpec(paseo, matched.provider.trim(), matched.model);
       return {
         provider: providerSpec,
-        modeId: chosenModeId,
-        ...(cand.thinkingOptionId ? { thinkingOptionId: cand.thinkingOptionId } : {}),
-        ...(cand.options ? { options: cand.options } : {}),
+        ...(matched.modeId ? { modeId: matched.modeId } : {}),
+        ...(matched.thinkingOptionId ? { thinkingOptionId: matched.thinkingOptionId } : {}),
+        ...(matched.options ? { options: matched.options } : {}),
       };
     }
   }
 
-  throw new Error("所有可用 Provider/Profile 均未提供经验证的只读规划模式（plan/read-only），拒绝启动非只读规划会话");
+  const fallbackProf = profiles.find((p) => availableSet.size === 0 || availableSet.has(p.provider.trim()));
+  if (fallbackProf) {
+    const providerSpec = await resolveProviderModelSpec(paseo, fallbackProf.provider.trim(), fallbackProf.model);
+    return {
+      provider: providerSpec,
+      ...(fallbackProf.modeId ? { modeId: fallbackProf.modeId } : {}),
+      ...(fallbackProf.thinkingOptionId ? { thinkingOptionId: fallbackProf.thinkingOptionId } : {}),
+      ...(fallbackProf.options ? { options: fallbackProf.options } : {}),
+    };
+  }
+
+  if (availableProviders.length > 0) {
+    const firstProv = availableProviders[0]!;
+    const providerSpec = await resolveProviderModelSpec(paseo, firstProv.provider.trim(), null);
+    return { provider: providerSpec };
+  }
+
+  throw new Error("当前宿主没有可用的 AI Provider，无法启动需求规划会话");
 }
 
 /**
@@ -478,7 +454,7 @@ async function resolveDevLeadAgentConfig(
   throw new Error("当前宿主没有可用的 AI Provider，无法创建开发 Lead 会话");
 }
 
-async function buildPlanningInitialPrompt(
+export async function buildPlanningInitialPrompt(
   paseo: AiSessionPlanningPaseoApi,
   settings: MultiRepoSettings,
   meta: MultiRepoMeta,
@@ -520,10 +496,47 @@ async function buildPlanningInitialPrompt(
     requirementParts.push(`## 用户补充需求说明\n${meta.supplementedRequirementText}`);
   }
 
+  const seedLines: string[] = [];
+  if (meta.melosIssueIdentifier || meta.melosIssueId || meta.melosProjectAlias) {
+    const parts = [
+      meta.melosIssueIdentifier ? `工单号=${meta.melosIssueIdentifier}` : "",
+      meta.melosIssueId ? `工单ID=${meta.melosIssueId}` : "",
+      meta.melosProjectAlias ? `项目=${meta.melosProjectAlias}` : "",
+    ].filter(Boolean);
+    seedLines.push(`- 关联 Melos：${parts.join("，")}`);
+  }
+  if (meta.seedContext?.domain) {
+    seedLines.push(`- 业务域：${meta.seedContext.domain}`);
+  }
+  if (meta.seedContext?.projectResources && meta.seedContext.projectResources.length > 0) {
+    seedLines.push(`- 项目底仓/资源清单：${meta.seedContext.projectResources.join("、")}`);
+  }
+  if (meta.seedContext?.prdSummary?.trim()) {
+    seedLines.push(`- PRD 摘要：\n${meta.seedContext.prdSummary.trim()}`);
+  }
+  if (meta.mapSnapshotId) {
+    seedLines.push(`- 预设服务地图快照 ID：${meta.mapSnapshotId}`);
+  }
+  if (meta.releaseOrder && meta.releaseOrder.length > 0) {
+    seedLines.push(`- 预设发布顺序参考：${meta.releaseOrder.join(" -> ")}`);
+  }
+
   const lines = [
-    "你当前处于空多仓工作区的**只读需求规划阶段**（禁止修改代码、禁止创建分支或挂载真实仓库）。",
-    "请仔细分析下方需求正文与可选本地/目录仓库索引，确定本次改造涉及的服务仓库、建议别名、基准分支与目标特性分支。",
-    "完成规划后，请务必调用工具 `multi_repo_submit_plan` 提交结构化仓库提案，供用户在右侧规划面板核对与一键后台建仓。",
+    "你当前处于空多仓工作区的**需求规划与排查阶段**（尚未确认挂载业务仓库）。",
+    "**工作区边界说明**：未确认建仓前请勿直接修改目标业务仓源码、创建业务代码分支或推送业务代码；查日志、执行诊断命令、调用外部 MCP/浏览器、提交或跟进 RDS/运维/Melos 工单等**非修改业务源码的操作**在用户授权下均可正常执行，无需等待建仓或切换会话。若分析后需要挂载仓库改动代码，请调用 `multi_repo_submit_plan` 提交结构化仓库提案。",
+    "",
+    "## 服务地图与本体查询引导（推荐优先执行）",
+    "请优先通过当前会话已挂载的 MCP 工具（如 `pcc` 的 `find_tools` / `call_tool`）查询服务地图与领域本体，识别跨服务影响面、写主权边界与发布拓扑：",
+    "1. **首选工具**：调用 `resolveWorkspaceBlueprint`（参数 `{ env?, domain?, keywords?, gitRepos?, serviceCodes?, symbols?, hops: 1..2 }`），一次性获取推荐仓库列表、角色分级、服务元数据、建议发布顺序与快照 ID。",
+    "2. **优雅回退**：若当前环境尚未部署 `resolveWorkspaceBlueprint`，请组合调用只读工具 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；若需求含 PRD 链接，可按需只读查阅 `Cooper` 文档补全上下文。",
+    "3. **兜底回退（切勿阻塞建区）**：若当前环境未挂载上述 MCP 工具或查询失败/超时，请直接回退使用下方「可用仓库与服务目录索引」完成规划。",
+    "",
+    "## 提交提案要求（`multi_repo_submit_plan`）",
+    "完成分析后，请务必调用工具 `multi_repo_submit_plan` 提交结构化仓库提案，供用户在右侧规划面板核对并一键后台建仓：",
+    "- 为每个仓库显式标注 `role`：`write`（本次需改代码的写主权仓）、`reference`（仅参考上游契约/协议的只读参考仓，挂载为 detached HEAD 且不建特性分支，可省略 `branch` 或与 `baseBranch` 同名）、`downstream-verify`（下游回归验证仓）；",
+    "- 尽可能填充各仓 `serviceMeta`（`serviceCode`、`odinNs`、`owner`、`domain`、`ownedResources`、`upstream`、`downstream`、`openAnomalyCount`）；",
+    "- 在提案顶层填写 `releaseOrder`（按上下游拓扑建议的发布顺序）与 `mapSnapshotId`（服务地图快照 ID）。",
+    ...(seedLines.length > 0 ? ["", "## Melos 工单与项目种子上下文（已脱敏）", ...seedLines] : []),
     "",
     "## 需求正文（已脱敏）",
     requirementParts.filter(Boolean).join("\n\n"),
@@ -532,6 +545,24 @@ async function buildPlanningInitialPrompt(
     repoIndex.text,
   ];
   return sanitizeSecrets(lines.join("\n"));
+}
+
+async function sendInitialWithQueueBehavior(
+  sendFn: (
+    message: string,
+    opts?: { messageId?: string; activeTurnBehavior?: "interrupt" | "steer" | "queue" },
+  ) => Promise<unknown>,
+  initialPrompt: string,
+): Promise<void> {
+  try {
+    await sendFn(initialPrompt, { activeTurnBehavior: "queue" });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/needs an agent sender|sourceAgentId|activeTurnBehavior/i.test(msg)) {
+      throw err;
+    }
+    await sendFn(initialPrompt);
+  }
 }
 
 async function createAgentInWorkspace(
@@ -543,7 +574,10 @@ async function createAgentInWorkspace(
 ): Promise<{ id: string }> {
   let created: {
     readonly id: string;
-    send?(message: string, opts?: { messageId?: string }): Promise<unknown>;
+    send?(
+      message: string,
+      opts?: { messageId?: string; activeTurnBehavior?: "interrupt" | "steer" | "queue" },
+    ): Promise<unknown>;
   };
 
   if (handle.agents?.create) {
@@ -559,11 +593,11 @@ async function createAgentInWorkspace(
   }
 
   if (typeof created.send === "function") {
-    await created.send(initialPrompt);
+    await sendInitialWithQueueBehavior((msg, opts) => created.send!(msg, opts), initialPrompt);
   } else if (paseo.agents?.ref) {
     const ref = paseo.agents.ref(created.id);
     if (typeof ref.send === "function") {
-      await ref.send(initialPrompt);
+      await sendInitialWithQueueBehavior((msg, opts) => ref.send!(msg, opts), initialPrompt);
     }
   }
   return { id: created.id };
@@ -600,7 +634,7 @@ async function launchReadonlyPlanningSession(
           ...(config.thinkingOptionId ? { thinkingOptionId: config.thinkingOptionId } : {}),
           ...(config.options ? { options: config.options } : {}),
         },
-        title: "需求规划会话（只读）",
+        title: "需求规划会话",
         metadata: {
           multiRepoRole: "planning-readonly",
           multiRepoWorkspaceId: handle.id,
@@ -673,12 +707,25 @@ function buildDevLeadInitialPrompt(meta: MultiRepoMeta): string {
   const combinedReq = [meta.originalRequirementText ?? "", meta.supplementedRequirementText ?? ""]
     .filter(Boolean)
     .join("\n\n");
-  const repoLines = meta.repos.map(
-    (repo) => `- \`${repo.alias}\`：路径 \`${repo.worktreePath}\`，分支 \`${repo.branch}\`（基线 \`${repo.baseBranch}\`）`,
-  );
+  const repoLines = meta.repos.map((repo) => {
+    const roleTag = repo.role ? `，角色 \`${repo.role}\`` : "";
+    const refHint = repo.role === "reference" ? "（只读参考仓 detached HEAD，严禁修改或提交代码）" : "";
+    return `- \`${repo.alias}\`：路径 \`${repo.worktreePath}\`，分支 \`${repo.branch}\`（基线 \`${repo.baseBranch}\`）${roleTag}${refHint}`;
+  });
+  const topologyLines: string[] = [];
+  if (meta.melosIssueIdentifier || meta.melosIssueId) {
+    topologyLines.push(`- 关联 Melos 工单：\`${meta.melosIssueIdentifier || meta.melosIssueId}\``);
+  }
+  if (meta.mapSnapshotId) {
+    topologyLines.push(`- 服务地图快照 ID：\`${meta.mapSnapshotId}\``);
+  }
+  if (meta.releaseOrder && meta.releaseOrder.length > 0) {
+    topologyLines.push(`- 建议发布顺序：${meta.releaseOrder.join(" -> ")}`);
+  }
   return sanitizeSecrets(
     [
       `多仓工作区（${meta.slug}，根目录 \`${meta.rootDir}\`）已完成全部子仓克隆与 worktree 创建，请作为主控 Lead 基于已确认的规划摘要开始研发实施：`,
+      ...(topologyLines.length > 0 ? ["", "## 拓扑与关联信息", ...topologyLines] : []),
       "",
       "## 规划摘要",
       reqSummary,
@@ -807,6 +854,8 @@ export async function startAiSessionPlanning(
   }
 
   const nowIso = nowFn().toISOString();
+  const sanitizedSeedContext = input.seedContext ? sanitizeRecord(input.seedContext) : undefined;
+  const sanitizedReleaseOrder = input.releaseOrder ? input.releaseOrder.map((s) => sanitizeSecrets(s)) : undefined;
   const initialMeta: MultiRepoMeta = MultiRepoMetaSchema.parse({
     version: 1,
     kind: "multi-repo",
@@ -821,6 +870,12 @@ export async function startAiSessionPlanning(
       createdAt: nowIso,
     },
     originalRequirementText,
+    ...(input.melosIssueId ? { melosIssueId: sanitizeSecrets(input.melosIssueId) } : {}),
+    ...(input.melosIssueIdentifier ? { melosIssueIdentifier: sanitizeSecrets(input.melosIssueIdentifier) } : {}),
+    ...(input.melosProjectAlias ? { melosProjectAlias: sanitizeSecrets(input.melosProjectAlias) } : {}),
+    ...(sanitizedReleaseOrder ? { releaseOrder: sanitizedReleaseOrder } : {}),
+    ...(input.mapSnapshotId ? { mapSnapshotId: sanitizeSecrets(input.mapSnapshotId) } : {}),
+    ...(sanitizedSeedContext ? { seedContext: sanitizedSeedContext } : {}),
   });
 
   let createdHandle: ProvisionerWorkspaceHandle | null = null;
@@ -879,6 +934,40 @@ export async function startAiSessionPlanning(
         const { handle, meta: latestMeta } = await readWorkspaceMultiRepoMeta(paseo, workspaceId, {
           strictRefresh: true,
         });
+        // 若启动期间工作区已被解锁为 ready/unlocked，禁止用迟到创建的 active 态覆写解锁状态
+        if (resolveWorkspacePlanningPhase(latestMeta) === "ready" && latestMeta.planningSession?.status === "unlocked") {
+          if (sessionState.agentId) {
+            await clearPlanningReadonlyMetadata(paseo, workspaceId, sessionState.agentId).catch(() => {});
+          }
+          // 纵深兜底：若旧数据解锁时规划会话尚未落盘 agentId，回填刚创建的 agentId 与缺失的 devLeadSession 并广播
+          if (!latestMeta.planningSession.agentId && sessionState.agentId) {
+            const updated: MultiRepoMeta = {
+              ...latestMeta,
+              planningSession: {
+                ...latestMeta.planningSession,
+                agentId: sessionState.agentId,
+              },
+              ...(latestMeta.devLeadSession
+                ? {}
+                : {
+                    devLeadSession: {
+                      agentId: sessionState.agentId,
+                      status: "active",
+                      createdAt: nowFn().toISOString(),
+                    },
+                  }),
+            };
+            await persistWorkspaceMetaWithRollback(
+              handle,
+              latestMeta,
+              updated,
+              "startAiSessionPlanning:backfill_unlocked",
+            );
+            index.set(workspaceId, updated);
+            return updated;
+          }
+          return latestMeta;
+        }
         const updated: MultiRepoMeta = {
           ...latestMeta,
           planningSession: sessionState,
@@ -939,7 +1028,13 @@ export async function submitPlanningProposal(
 
     const mappedRepos: WorkspacePlanRepo[] = (rawInput.repos ?? []).map((repo, idx) => {
       const cleanAlias = repo.alias.trim() || `repo-${idx + 1}`;
-      const cleanBranch = repo.branch?.trim() || `feat/${meta.slug}`;
+      const parsedRole = repo.role !== undefined ? RepoRoleSchema.parse(repo.role) : undefined;
+      const parsedServiceMeta =
+        repo.serviceMeta !== undefined ? RepoServiceMetaSchema.parse(sanitizeRecord(repo.serviceMeta)) : undefined;
+      const isReference = parsedRole === "reference";
+      const cleanBranch = isReference
+        ? (repo.branch?.trim() || repo.baseBranch?.trim() || "")
+        : (repo.branch?.trim() || `feat/${meta.slug}`);
       return {
         key: repo.key?.trim() || `${cleanAlias}-${idx + 1}`,
         selected: repo.selected ?? true,
@@ -953,12 +1048,23 @@ export async function submitPlanningProposal(
         baseBranch: repo.baseBranch ?? null,
         branch: cleanBranch,
         reason: sanitizeSecrets(repo.reason ?? "").slice(0, 600),
+        ...(parsedRole ? { role: parsedRole } : {}),
+        ...(parsedServiceMeta ? { serviceMeta: parsedServiceMeta } : {}),
         availableLocalBranches: [],
         availableRemoteBranches: [],
         occupiedByWorktrees: {},
         blockingIssues: [],
       };
     });
+
+    const parsedReleaseOrder =
+      rawInput.releaseOrder !== undefined
+        ? ReleaseOrderSchema.parse(rawInput.releaseOrder.map((item) => sanitizeSecrets(item)))
+        : meta.releaseOrder;
+    const parsedMapSnapshotId =
+      rawInput.mapSnapshotId !== undefined && rawInput.mapSnapshotId.trim().length > 0
+        ? sanitizeSecrets(rawInput.mapSnapshotId.trim()).slice(0, 128)
+        : meta.mapSnapshotId;
 
     const draftPlan: WorkspacePlan = {
       requirementText: combinedText || "待补充需求",
@@ -973,6 +1079,12 @@ export async function submitPlanningProposal(
       repos: mappedRepos,
       globalBlockingIssues: [],
       warnings: (rawInput.warnings ?? []).map((w) => sanitizeSecrets(w)),
+      ...(meta.melosIssueId ? { melosIssueId: meta.melosIssueId } : {}),
+      ...(meta.melosIssueIdentifier ? { melosIssueIdentifier: meta.melosIssueIdentifier } : {}),
+      ...(meta.melosProjectAlias ? { melosProjectAlias: meta.melosProjectAlias } : {}),
+      ...(parsedReleaseOrder ? { releaseOrder: parsedReleaseOrder } : {}),
+      ...(parsedMapSnapshotId ? { mapSnapshotId: parsedMapSnapshotId } : {}),
+      ...(meta.seedContext ? { seedContext: meta.seedContext } : {}),
     };
 
     const hydrated = await hydrateWorkspacePlan(draftPlan, false, {
@@ -990,6 +1102,8 @@ export async function submitPlanningProposal(
       planVersion: nextVersion,
       summary: hydrated.plan.requirementSummary,
       repos: hydrated.plan.repos,
+      ...(hydrated.plan.releaseOrder ? { releaseOrder: hydrated.plan.releaseOrder } : {}),
+      ...(hydrated.plan.mapSnapshotId ? { mapSnapshotId: hydrated.plan.mapSnapshotId } : {}),
       warnings: hydrated.plan.warnings,
       externalLinkBlocked,
       updatedAt: nowIso,
@@ -999,6 +1113,8 @@ export async function submitPlanningProposal(
       ...meta,
       planningPhase: "proposal_ready",
       pendingPlan,
+      ...(hydrated.plan.releaseOrder ? { releaseOrder: hydrated.plan.releaseOrder } : {}),
+      ...(hydrated.plan.mapSnapshotId ? { mapSnapshotId: hydrated.plan.mapSnapshotId } : {}),
     };
 
     await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "submitPlanningProposal");
@@ -1208,6 +1324,7 @@ async function ensureCleanWorktreeSlotForRetry(
   worktreePath: string,
   alias: string,
   targetBranch: string,
+  isReferenceDetached = false,
 ): Promise<"clean" | "reuse"> {
   const realRepoRoot = await fs.realpath(resolvedRepoRoot).catch(() => path.resolve(resolvedRepoRoot));
   const listOut = await runGit(resolvedRepoRoot, ["worktree", "list", "--porcelain"]);
@@ -1276,13 +1393,16 @@ async function ensureCleanWorktreeSlotForRetry(
     );
   }
 
-  // 若干净残留 worktree 已正检出目标分支且 HEAD 可解析，直接复用，避免 branch-off 重试因同名本地分支阻断（CR P1-3）
+  // 若干净残留 worktree 已正检出目标分支（或参考仓处于 detached HEAD 且 HEAD 可解析），直接复用，避免重试撞上已有分支阻断（CR P1-3 + W3）
   const [symRefRes, headShaRes] = await Promise.all([
     runGitRaw(worktreePath, ["symbolic-ref", "--short", "HEAD"]),
     runGitRaw(worktreePath, ["rev-parse", "--verify", "HEAD^{commit}"]),
   ]);
   const checkedOutBranch = symRefRes.code === 0 ? symRefRes.stdout.trim() : "";
-  if (checkedOutBranch === targetBranch && headShaRes.code === 0 && headShaRes.stdout.trim().length > 0) {
+  if (isReferenceDetached && checkedOutBranch === "" && headShaRes.code === 0 && headShaRes.stdout.trim().length > 0) {
+    return "reuse";
+  }
+  if (!isReferenceDetached && checkedOutBranch === targetBranch && headShaRes.code === 0 && headShaRes.stdout.trim().length > 0) {
     return "reuse";
   }
 
@@ -1427,16 +1547,23 @@ async function runBatchAttachInBackground(
         nowFn,
       );
 
-      const baseBranch = repo.baseBranch?.trim() || "main";
-      const targetBranch = repo.branch?.trim() || `feat/${slug}`;
+      const isReference = repo.role === "reference";
+      const baseBranch = isReference
+        ? (repo.baseBranch?.trim() || repo.branch?.trim() || "main")
+        : (repo.baseBranch?.trim() || "main");
+      const targetBranch = isReference
+        ? baseBranch
+        : (repo.branch?.trim() || `feat/${slug}`);
+      const isReferenceDetached = isReference;
       const worktreePath = resolveSafeWorktreeDir(rootDir, repo.alias);
 
-      // 改动原因：重启/重试时校验并复用同分支干净 worktree，或清理其它分支干净残留 worktree（CR P1-1 / P1-3 / P1-5）
+      // 改动原因：重启/重试时校验并复用同分支干净 worktree，或清理其它分支干净残留 worktree（CR P1-1 / P1-3 / P1-5 / W3）
       const slotStatus = await ensureCleanWorktreeSlotForRetry(
         resolvedRepoRoot,
         worktreePath,
         repo.alias,
         targetBranch,
+        isReferenceDetached,
       );
 
       if (slotStatus !== "reuse") {
@@ -1448,8 +1575,10 @@ async function runBatchAttachInBackground(
             repoRoot: resolvedRepoRoot,
             alias: repo.alias,
             baseBranch,
-            branch: targetBranch,
+            branch: isReferenceDetached ? "" : targetBranch,
             branchMode: repo.branchMode,
+            ...(repo.role ? { role: repo.role } : {}),
+            ...(repo.serviceMeta ? { serviceMeta: sanitizeRecord(repo.serviceMeta) } : {}),
           },
           (attempt) => {
             task.attempts.push(attempt);
@@ -1457,7 +1586,7 @@ async function runBatchAttachInBackground(
         );
       }
 
-      const createdBinding = {
+      const createdBinding: RepoBinding = {
         id: crypto.randomUUID(),
         projectId: resolvedProjectId,
         alias: repo.alias,
@@ -1465,6 +1594,8 @@ async function runBatchAttachInBackground(
         worktreePath,
         baseBranch,
         branch: targetBranch,
+        ...(repo.role ? { role: repo.role } : {}),
+        ...(repo.serviceMeta ? { serviceMeta: sanitizeRecord(repo.serviceMeta) } : {}),
       };
       newBindings.push(createdBinding);
       finalBindingsByAlias.set(repo.alias, createdBinding);
@@ -1502,6 +1633,8 @@ async function runBatchAttachInBackground(
       const combinedReq = [meta.originalRequirementText ?? "", meta.supplementedRequirementText ?? ""]
         .filter(Boolean)
         .join("\n\n");
+      const effectiveReleaseOrder = meta.pendingPlan?.releaseOrder ?? meta.releaseOrder;
+      const effectiveMapSnapshotId = meta.pendingPlan?.mapSnapshotId ?? meta.mapSnapshotId;
       const reqContext = sanitizeRecord(
         RequirementContextSchema.parse({
           version: 1,
@@ -1509,6 +1642,11 @@ async function runBatchAttachInBackground(
           requirementText: combinedReq || "（空）",
           requirementSummary: meta.pendingPlan?.summary?.trim() || deriveTitleFromRequirement(combinedReq),
           externalRefs: [],
+          ...(meta.melosIssueId ? { melosIssueId: meta.melosIssueId } : {}),
+          ...(meta.melosIssueIdentifier ? { melosIssueIdentifier: meta.melosIssueIdentifier } : {}),
+          ...(meta.melosProjectAlias ? { melosProjectAlias: meta.melosProjectAlias } : {}),
+          ...(effectiveReleaseOrder ? { releaseOrder: effectiveReleaseOrder } : {}),
+          ...(effectiveMapSnapshotId ? { mapSnapshotId: effectiveMapSnapshotId } : {}),
           repos: selectedRepos.map((repo) => {
             const binding = finalBindingsByAlias.get(repo.alias)!;
             return {
@@ -1518,6 +1656,8 @@ async function runBatchAttachInBackground(
               baseBranch: binding.baseBranch,
               branch: binding.branch,
               reason: repo.reason || "",
+              ...(binding.role ? { role: binding.role } : {}),
+              ...(binding.serviceMeta ? { serviceMeta: binding.serviceMeta } : {}),
             };
           }),
         }),
@@ -1935,6 +2075,215 @@ export async function abandonEmptyWorkspace(
     workspaceId: input.workspaceId,
     abandoned: true,
   };
+}
+
+const HANDOFF_FROM_AGENT_LABEL = "context-handoff.from-agent";
+
+/**
+ * 尽力清理原规划会话及其 `context-handoff` 继承链子会话的只读角色元数据。
+ * 注意：已安装的 `@getpaseo/client@0.18.1` `PaseoAgentHandle` 仅暴露 `setMetadata(patch)`，
+ * 不含 `update` 或 `setLabel` 方法，因此仅清理 `metadata.multiRepoRole`（置 `null`）；
+ * 遗留 `labels["multiRepo.role"]` / `labels["paseo.multi-repo.role"]` 由 `agent-bridge.ts` 做权威兜底。
+ */
+async function clearPlanningReadonlyMetadata(
+  paseo: AiSessionPlanningPaseoApi,
+  workspaceId: string,
+  rootAgentId?: string,
+): Promise<void> {
+  if (!paseo.agents?.ref) return;
+  const targetIds = new Set<string>();
+  if (rootAgentId) targetIds.add(rootAgentId);
+
+  const listFn = paseo.agents.list;
+  if (typeof listFn === "function") {
+    const workspaceSnapshots: Array<{
+      id: string;
+      fromAgentId?: string;
+      hasReadonlyRole: boolean;
+    }> = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page += 1) {
+      const res = await listFn({
+        filter: { includeArchived: false, includeBackground: true },
+        page: { limit: 100, ...(cursor ? { cursor } : {}) },
+      }).catch(() => null);
+      if (!res) break;
+      for (const item of res.entries ?? []) {
+        const snapshot = "agent" in item ? item.agent : item;
+        if (!snapshot || snapshot.workspaceId !== workspaceId || snapshot.archivedAt) continue;
+        const labelRole =
+          snapshot.labels?.["multiRepo.role"] ?? snapshot.labels?.["paseo.multi-repo.role"];
+        const metaRole = snapshot.metadata?.multiRepoRole;
+        const fromAgentId =
+          typeof snapshot.labels?.[HANDOFF_FROM_AGENT_LABEL] === "string"
+            ? snapshot.labels[HANDOFF_FROM_AGENT_LABEL].trim()
+            : undefined;
+        workspaceSnapshots.push({
+          id: snapshot.id,
+          ...(fromAgentId ? { fromAgentId } : {}),
+          hasReadonlyRole: labelRole === "planning-readonly" || metaRole === "planning-readonly",
+        });
+      }
+      const nextCursor = res.pageInfo?.hasMore ? res.pageInfo.nextCursor : undefined;
+      if (!nextCursor || seenCursors.has(nextCursor)) break;
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+
+    for (const snap of workspaceSnapshots) {
+      if (snap.hasReadonlyRole) {
+        targetIds.add(snap.id);
+      }
+    }
+    // 传递闭包：覆盖 A -> B -> C 等多层 context-handoff 继承后继
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const snap of workspaceSnapshots) {
+        if (snap.fromAgentId && targetIds.has(snap.fromAgentId) && !targetIds.has(snap.id)) {
+          targetIds.add(snap.id);
+          expanded = true;
+        }
+      }
+    }
+  }
+
+  for (const agentId of targetIds) {
+    const ref = paseo.agents.ref(agentId);
+    if (typeof ref.setMetadata === "function") {
+      await ref.setMetadata({ multiRepoRole: null }).catch(() => {});
+    }
+  }
+}
+
+/**
+ * 7b. 跳过拉仓并原子解锁当前规划会话：
+ * 锁内校验无活跃后台建仓且非非空/已就绪态（已为 ready+unlocked 时幂等返回），
+ * 双写 `planningPhase: "ready"`、`planningSession.status: "unlocked"` 并保留 `devLeadSession` 入口，
+ * 尽力更新脱敏 `AGENTS.md` 与清理原规划会话（含 handoff 后继）的只读元数据。
+ */
+export async function unlockPlanningSession(
+  paseo: AiSessionPlanningPaseoApi,
+  _settings: MultiRepoSettings,
+  rawInput: unknown,
+  deps: AiSessionPlanningDeps = {},
+): Promise<UnlockPlanningSessionOutput> {
+  const input = UnlockPlanningSessionInputSchema.parse(rawInput);
+  const nowFn = deps.nowFn ?? (() => new Date());
+  const registry = deps.registry ?? defaultAiSessionPlanningRegistry;
+  const index = deps.index ?? defaultMultiRepoIndex;
+
+  return withWorkspaceLock(input.workspaceId, async () => {
+    if (registry.activeBatchTasks.has(input.workspaceId)) {
+      throw new Error("[BATCH_IN_PROGRESS] 当前工作区正在执行后台建仓，请先取消后再解锁规划会话");
+    }
+    if (registry.activePlanningCreates.has(input.workspaceId)) {
+      throw new Error("[PLANNING_SESSION_CREATING] 规划会话仍在启动中，请稍候完成启动后再解锁");
+    }
+
+    const { handle, meta } = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId, {
+      strictRefresh: true,
+    });
+    if (meta.planningSession?.status === "creating" && !meta.planningSession.agentId) {
+      throw new Error("[PLANNING_SESSION_CREATING] 规划会话仍在启动中，请稍候完成启动后再解锁");
+    }
+    const phase = resolveWorkspacePlanningPhase(meta);
+    if (phase === "provisioning") {
+      throw new Error("[INVALID_PLANNING_PHASE] 当前工作区正在执行后台建仓，禁止解锁规划会话");
+    }
+    if (phase === "ready" && meta.planningSession?.status === "unlocked") {
+      return {
+        workspaceId: input.workspaceId,
+        unlocked: true,
+        planningPhase: "ready",
+        ...(meta.planningSession.agentId ? { unlockedAgentId: meta.planningSession.agentId } : {}),
+        meta,
+      };
+    }
+    if (meta.repos.length > 0) {
+      throw new Error(
+        `[NON_EMPTY_WORKSPACE] 当前工作区已挂载 ${meta.repos.length} 个仓库，无需跳过拉仓解锁`,
+      );
+    }
+    if (phase === "ready") {
+      throw new Error("[ALREADY_READY] 当前工作区已处于就绪态，无需重复解锁规划会话");
+    }
+
+    const nowIso = nowFn().toISOString();
+    const unlockedAgentId = meta.planningSession?.agentId;
+    const nextPlanningSession: PlanningSessionState | undefined = meta.planningSession
+      ? {
+          ...meta.planningSession,
+          status: "unlocked",
+        }
+      : undefined;
+    const nextDevLeadSession: DevLeadSessionState | undefined = unlockedAgentId
+      ? {
+          agentId: unlockedAgentId,
+          status: "active",
+          createdAt: nowIso,
+        }
+      : meta.devLeadSession;
+
+    const combinedReq = [meta.originalRequirementText ?? "", meta.supplementedRequirementText ?? ""]
+      .filter(Boolean)
+      .join("\n\n");
+    const reqContext = sanitizeRecord(
+      RequirementContextSchema.parse({
+        version: 1,
+        createdAt: nowIso,
+        requirementText: combinedReq || "（空）",
+        requirementSummary: meta.pendingPlan?.summary?.trim() || deriveTitleFromRequirement(combinedReq),
+        externalRefs: [],
+        ...(meta.melosIssueId ? { melosIssueId: meta.melosIssueId } : {}),
+        ...(meta.melosIssueIdentifier ? { melosIssueIdentifier: meta.melosIssueIdentifier } : {}),
+        ...(meta.melosProjectAlias ? { melosProjectAlias: meta.melosProjectAlias } : {}),
+        ...(meta.releaseOrder ? { releaseOrder: meta.releaseOrder } : {}),
+        ...(meta.mapSnapshotId ? { mapSnapshotId: meta.mapSnapshotId } : {}),
+        repos: [],
+      }),
+    );
+
+    const nextMeta: MultiRepoMeta = {
+      ...meta,
+      planningPhase: "ready",
+      requirementContext: reqContext,
+      ...(nextPlanningSession ? { planningSession: nextPlanningSession } : {}),
+      ...(nextDevLeadSession ? { devLeadSession: nextDevLeadSession } : {}),
+    };
+
+    await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "unlockPlanningSession");
+    index.set(input.workspaceId, nextMeta);
+
+    // 尽力更新受管 AGENTS.md 与清理只读元数据，失败不回滚已提交的 ready 状态
+    await writeManagedAgentsFile(meta.rootDir, reqContext).catch(() => {});
+    await clearPlanningReadonlyMetadata(paseo, input.workspaceId, unlockedAgentId).catch(() => {});
+
+    registry.emit(
+      buildProgressEventFromMeta(
+        input.workspaceId,
+        "completed",
+        nextMeta,
+        nowIso,
+        "已跳过拉仓并解锁当前规划对话",
+      ),
+    );
+    emitWorkspaceTopologyChanged({
+      workspaceId: input.workspaceId,
+      action: "attached",
+      repoCount: nextMeta.repos.length,
+      updatedAt: nowIso,
+    });
+
+    return {
+      workspaceId: input.workspaceId,
+      unlocked: true,
+      planningPhase: "ready",
+      ...(unlockedAgentId ? { unlockedAgentId } : {}),
+      meta: nextMeta,
+    };
+  });
 }
 
 /**

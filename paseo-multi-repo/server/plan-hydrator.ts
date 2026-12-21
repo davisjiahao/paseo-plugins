@@ -459,8 +459,9 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
       }); // 结束追加
     } // 结束 alias 校验
 
+    const isReferenceRole = inputRepo.role === "reference"; // W3：只读契约参考仓允许空目标分支或与 baseBranch 同名（detached HEAD）
     const trimmedBranch = inputRepo.branch.trim(); // 归一化目标分支名
-    const branchValid = isSafeBranchName(trimmedBranch); // 检查目标分支名安全性
+    const branchValid = trimmedBranch === "" ? isReferenceRole : isSafeBranchName(trimmedBranch); // 检查目标分支名安全性
     if (!branchValid) { // 非法分支名立即阻断
       pushUniqueIssue(blockingIssues, { // 追加非法分支名阻断
         code: "invalid_branch_name", // 精确阻断码
@@ -491,7 +492,20 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
         availableRemoteBranches = branchList.remoteBranches; // 写入真实远端分支
         occupiedByWorktrees = branchList.occupiedByWorktrees; // 写入真实占用映射
 
-        if (inputRepo.branchMode === "branch-off") { // 新建分支模式校验
+        const isReferenceDetached = isReferenceRole;
+
+        if (isReferenceDetached) { // W3：只读参考仓一律以 detached HEAD 挂载 baseBranch || branch，不创建特性分支也不占用分支槽位
+          if (!resolvedBaseBranch) {
+            resolvedBaseBranch = trimmedBranch || branchList.defaultBranch || null;
+          }
+          if (!resolvedBaseBranch || !hasLocalOrRemoteBranch(resolvedBaseBranch, availableLocalBranches, availableRemoteBranches)) {
+            pushUniqueIssue(blockingIssues, {
+              code: "base_branch_missing",
+              message: `基线分支 "${resolvedBaseBranch ?? "(未指定)"}" 在本地或远端均不存在`,
+              repoKey: inputRepo.key,
+            });
+          }
+        } else if (inputRepo.branchMode === "branch-off") { // 新建分支模式校验
           if (!resolvedBaseBranch && branchList.defaultBranch) { // 未显式指定基线时自动补齐默认分支
             resolvedBaseBranch = branchList.defaultBranch; // 补齐默认基线
           } // 结束默认基线补齐
@@ -569,7 +583,30 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
       } else { // 探测成功：按 HEAD symref 与 availableRemoteBranches 执行完整远端预检
         availableRemoteBranches = probe.availableRemoteBranches; // 写入真实远端分支清单
 
-        if (inputRepo.branchMode === "branch-off") { // 远端新建分支预检
+        const isRemoteReferenceDetached = isReferenceRole;
+
+        if (isRemoteReferenceDetached) { // W3：远端只读参考仓一律以 detached HEAD 挂载 baseBranch || branch，不触发新建分支重名阻断
+          if (!resolvedBaseBranch) {
+            if (trimmedBranch) {
+              resolvedBaseBranch = trimmedBranch;
+            } else if (probe.defaultBranch) {
+              resolvedBaseBranch = probe.defaultBranch;
+            } else {
+              pushUniqueIssue(blockingIssues, {
+                code: "remote_default_branch_unresolved",
+                message: "远端仓库未暴露默认分支 HEAD symref（可能为 detached HEAD），请在预览页手动选定基线分支",
+                repoKey: inputRepo.key,
+              });
+            }
+          }
+          if (resolvedBaseBranch && !availableRemoteBranches.includes(resolvedBaseBranch)) {
+            pushUniqueIssue(blockingIssues, {
+              code: "base_branch_missing",
+              message: `远端仓库不存在基线分支 "${resolvedBaseBranch}"`,
+              repoKey: inputRepo.key,
+            });
+          }
+        } else if (inputRepo.branchMode === "branch-off") { // 远端新建分支预检
           if (!resolvedBaseBranch) { // 未显式指定 baseBranch 时尝试使用 HEAD symref 默认分支
             if (probe.defaultBranch) { // 远端 HEAD symref 解析成功，自动补齐为默认基线
               resolvedBaseBranch = probe.defaultBranch; // 补齐默认分支名
@@ -616,7 +653,7 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
       repoRoot: resolvedRepoRoot, // 权威物理仓根
       gitUrl: normalizedGitUrl, // 校验/脱敏后的远端地址
       baseBranch: resolvedBaseBranch, // 解析或补齐后的基线分支
-      branch: trimmedBranch, // 规范目标分支名
+      branch: isReferenceRole ? (resolvedBaseBranch ?? trimmedBranch) : trimmedBranch, // W3：只读参考仓统一对齐到 baseBranch（绝不强造 feat/ 分支或与基线脱节）
       availableLocalBranches, // 真实本地分支清单
       availableRemoteBranches, // 真实远端分支清单
       occupiedByWorktrees, // 真实 worktree 占用映射

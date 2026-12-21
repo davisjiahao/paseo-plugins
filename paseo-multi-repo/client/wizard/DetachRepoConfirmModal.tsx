@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"; // 引入 React 状态、引用与副作用钩子
-import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 原语组件与样式表
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native"; // 引入 React Native 原语组件与样式表
 import { useQueryClient } from "@tanstack/react-query"; // 引入 QueryClient 用于移除成功后刷新多仓工作区列表
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入插件主题类型确保全量走 theme.colors.*
 import { useRpc } from "@getpaseo/plugin/client"; // 引入插件 RPC 钩子调用预检与移除接口
@@ -138,6 +138,34 @@ export function DetachRepoConfirmModal({ // 导出移除服务确认弹窗组件
   }, [open, runPreCheck, targetRepo, workspaceId]); // 依赖弹窗显隐与目标标识
 
   const decision = useMemo(() => evaluateDetachSubmission(state), [state]); // 派生统一提交决策与硬/软阻断状态
+  const cancelBtnRef = useRef<View>(null);
+
+  useEffect(() => {
+    if (!open || !decision.preferCancelFocus || Platform.OS !== "web") return;
+    const focusable = cancelBtnRef.current as unknown as { focus?: () => void } | null;
+    focusable?.focus?.();
+  }, [decision.preferCancelFocus, open]);
+
+  useEffect(() => {
+    if (!open || decision.allowEnterConfirm || Platform.OS !== "web") return;
+    const win = (globalThis as {
+      window?: {
+        addEventListener?: (type: string, listener: (event: { key?: string; preventDefault?: () => void; stopPropagation?: () => void }) => void, capture?: boolean) => void;
+        removeEventListener?: (type: string, listener: (event: { key?: string; preventDefault?: () => void; stopPropagation?: () => void }) => void, capture?: boolean) => void;
+      };
+    }).window;
+    if (!win?.addEventListener || !win?.removeEventListener) return;
+    const onKeyDown = (event: { key?: string; preventDefault?: () => void; stopPropagation?: () => void }) => {
+      if (event.key === "Enter") {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+      }
+    };
+    win.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      win.removeEventListener?.("keydown", onKeyDown, true);
+    };
+  }, [decision.allowEnterConfirm, open]);
   const check = state.check; // 取出当前权威预检结果简化渲染表达式
   const isChecking = state.phase === "checking"; // 判定是否处于预检加载中
   const isSubmitting = state.phase === "submitting"; // 判定是否处于提交移除中
@@ -614,16 +642,35 @@ export function DetachRepoConfirmModal({ // 导出移除服务确认弹窗组件
           {/* 5) 底部操作按钮区 */}
           <View style={styles.footer}>
             <Pressable
+              ref={cancelBtnRef}
               accessibilityRole="button" // 无障碍按钮角色
               accessibilityLabel="取消移除服务" // 无障碍名称
               onPress={() => onOpenChange(false)} // 取消关闭弹窗
               disabled={isSubmitting} // 提交期间禁用
               style={[
                 styles.footerBtn,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                {
+                  borderColor: decision.preferCancelFocus
+                    ? theme.colors.accent
+                    : theme.colors.border,
+                  backgroundColor: decision.preferCancelFocus
+                    ? `${theme.colors.accent}18`
+                    : theme.colors.surface1,
+                },
               ]}
             >
-              <Text style={[styles.footerBtnText, { color: theme.colors.foreground }]}>取消</Text>
+              <Text
+                style={[
+                  styles.footerBtnText,
+                  {
+                    color: decision.preferCancelFocus
+                      ? theme.colors.accent
+                      : theme.colors.foreground,
+                  },
+                ]}
+              >
+                取消
+              </Text>
             </Pressable>
 
             <Pressable

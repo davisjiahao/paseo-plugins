@@ -14,7 +14,6 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  abandonEmptyWorkspaceRpc,
   approveAndCommitPlanRpc,
   cancelBatchAttachRpc,
   getPlanningStateRpc,
@@ -25,16 +24,22 @@ import {
 import type {
   BatchProgressStepStatus,
   PlanningProgressEvent,
+  RepoRole,
+  RepoSourceKind,
+  UnlockPlanningSessionOutput,
   WorkspacePlanRepo,
   WorkspacePlanningPhase,
 } from "../../shared/schema";
 import { MULTI_REPO_WORKSPACES_QUERY_KEY } from "../changes/diff-model";
 import { resolveCurrentHostId } from "../sidebar/sidebar-model";
+import { AbandonEmptyWorkspaceModal } from "./AbandonEmptyWorkspaceModal";
+import { SkipProvisionUnlockModal } from "./SkipProvisionUnlockModal";
 import {
   beginPlanningMutation,
   beginPlanningRefresh,
   createPlanningPanelSyncState,
   derivePlanningPanelActions,
+  extractRequirementPreview,
   reconcilePlanningMutationResult,
   reconcilePlanningProgressEvent,
   reconcilePlanningRefreshResult,
@@ -72,6 +77,28 @@ const STEP_STATUS_LABELS: Readonly<Record<BatchProgressStepStatus, string>> = {
   cancelled: "已取消",
 };
 
+const REPO_ROLE_OPTIONS: ReadonlyArray<{ readonly value: RepoRole; readonly label: string }> = [
+  { value: "write", label: "写主权" },
+  { value: "reference", label: "只读参考" },
+  { value: "downstream-verify", label: "下游回归" },
+];
+
+const SOURCE_KIND_LABELS: Readonly<Record<RepoSourceKind, string>> = {
+  registered: "已注册本地仓",
+  local_unregistered: "本地未注册仓",
+  remote_clone: "远端待克隆",
+  unresolved: "待补全来源",
+};
+
+const PLANNING_STEPPER_ITEMS = [
+  { num: 1, label: "只读规划" },
+  { num: 2, label: "确认方案" },
+  { num: 3, label: "准备仓库" },
+  { num: 4, label: "开始开发" },
+] as const;
+
+const LONG_REASON_THRESHOLD = 90;
+
 export interface MultiRepoPlanningPanelProps extends PluginSurfaceProps {
   /** 目标工作区 ID */
   readonly workspaceId: string;
@@ -107,8 +134,10 @@ export function MultiRepoPlanningPanel({
     () => hostWorkspaceRefs.find((ref) => ref.id === workspaceId) ?? null,
     [hostWorkspaceRefs, workspaceId],
   );
-  const rawWorkspace = useWorkspace(workspaceRef ?? workspaceId);
-  const workspace = rawWorkspace?.hostId === host.id ? rawWorkspace : null;
+  const workspaceDisplayName = useWorkspace(
+    workspaceRef ?? workspaceId,
+    (ws) => (ws.hostId === host.id ? ws.title?.trim() || ws.name || null : null),
+  );
 
   const hostDirectoryQuery = useQuery({
     queryKey: ["multiRepo", "hostDirectory"],
@@ -132,7 +161,6 @@ export function MultiRepoPlanningPanel({
   const supplementRequirement = useRpc(supplementPlanningRequirementRpc);
   const approveAndCommitPlan = useRpc(approveAndCommitPlanRpc);
   const cancelBatchAttach = useRpc(cancelBatchAttachRpc);
-  const abandonEmptyWorkspace = useRpc(abandonEmptyWorkspaceRpc);
   const retryPlanningSession = useRpc(retryPlanningSessionRpc);
 
   const [viewState, setViewState] = useState<WorkspacePlanningViewState | null>(null);
@@ -146,6 +174,11 @@ export function MultiRepoPlanningPanel({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [abandoned, setAbandoned] = useState(false);
+  const [abandonModalOpen, setAbandonModalOpen] = useState(false);
+  const [unlockModalOpen, setUnlockModalOpen] = useState(false);
+  const [originalReqExpanded, setOriginalReqExpanded] = useState(false);
+  const [supplementExpanded, setSupplementExpanded] = useState(false);
+  const [expandedReasons, setExpandedReasons] = useState<Readonly<Record<string, boolean>>>({});
 
   // 卸载守卫、切仓防串态与纯状态协调快照：分离初始化查询序号与已初始化态变更序号（QA + CR P1-4）
   const mountedRef = useRef(true);
@@ -218,6 +251,11 @@ export function MultiRepoPlanningPanel({
     setLoadError(null);
     setBusyAction(null);
     setAbandoned(false);
+    setAbandonModalOpen(false);
+    setUnlockModalOpen(false);
+    setOriginalReqExpanded(false);
+    setSupplementExpanded(false);
+    setExpandedReasons({});
     if (isCurrentHost && workspaceId) {
       void refreshState();
     } else if (!hostDirectoryQuery.isLoading) {
@@ -434,25 +472,21 @@ export function MultiRepoPlanningPanel({
     workspaceId,
   ]);
 
-  const handleAbandonEmpty = useCallback(async () => {
-    const reqWorkspaceId = workspaceId;
-    if (busyAction) return;
-    setBusyAction("abandon");
-    try {
-      const res = await abandonEmptyWorkspace({ workspaceId: reqWorkspaceId });
-      if (!mountedRef.current || activeWorkspaceIdRef.current !== reqWorkspaceId) return;
-      if (res.abandoned) {
-        setAbandoned(true);
-        void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
-        toast.show("已放弃并归档空多仓工作区", { variant: "success" });
+  const handleUnlocked = useCallback(
+    (res: UnlockPlanningSessionOutput) => {
+      const mutationReq = beginPlanningMutation(syncStateRef.current);
+      const reconciled = reconcilePlanningMutationResult(syncStateRef.current, mutationReq, {
+        planningPhase: res.planningPhase,
+        meta: res.meta,
+      });
+      if (reconciled.applied) {
+        syncStateRef.current = reconciled.nextState;
+        setViewState(reconciled.nextState.viewState);
       }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      toast.error(err instanceof Error ? err.message : "放弃空多仓工作区失败");
-    } finally {
-      if (mountedRef.current) setBusyAction(null);
-    }
-  }, [abandonEmptyWorkspace, busyAction, queryClient, toast, workspaceId]);
+      void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+    },
+    [queryClient],
+  );
 
   if (hostDirectoryQuery.isLoading && !currentHostId) {
     return (
@@ -554,7 +588,7 @@ export function MultiRepoPlanningPanel({
   if (!viewState) return null;
 
   const { meta, planningPhase, notice, lastEventMessage } = viewState;
-  const displayTitle = workspace?.title?.trim() || workspace?.name || meta.slug || workspaceId;
+  const displayTitle = workspaceDisplayName || meta.slug || workspaceId;
   const pendingPlan = meta.pendingPlan;
   const batchProgress = meta.batchProgress;
   const planningSession = meta.planningSession;
@@ -569,7 +603,32 @@ export function MultiRepoPlanningPanel({
           ? theme.colors.statusSuccess
           : theme.colors.accent;
 
+  const isEmptyReadonlyPhase =
+    meta.repos.length === 0 &&
+    (planningPhase === "planning" || planningPhase === "proposal_ready" || planningPhase === "failed");
+  const isUnlockedReadyZeroRepos = planningPhase === "ready" && meta.repos.length === 0;
+  const reqPreview = extractRequirementPreview(meta.originalRequirementText);
+  const canToggleOriginalReq = reqPreview.isTruncated || reqPreview.hasProtocolHeader;
+  const failedStepIdx =
+    planningPhase === "failed"
+      ? batchProgress?.status === "failed" || (Boolean(pendingPlan) && planningSession?.status !== "failed")
+        ? 2
+        : 0
+      : -1;
+  const resolveStepperState = (idx: number): "done" | "current" | "failed" | "pending" => {
+    if (planningPhase === "ready") return "done";
+    if (planningPhase === "provisioning") return idx < 2 ? "done" : idx === 2 ? "current" : "pending";
+    if (planningPhase === "proposal_ready") return idx === 0 ? "done" : idx === 1 ? "current" : "pending";
+    if (planningPhase === "planning") return idx === 0 ? "current" : "pending";
+    if (idx < failedStepIdx) return "done";
+    if (idx === failedStepIdx) return "failed";
+    return "pending";
+  };
+  const isSupplementOpen = Boolean(pendingPlan?.externalLinkBlocked) || supplementExpanded;
+  const unlockedAgentId = devLeadSession?.agentId ?? planningSession?.agentId;
+
   return (
+    <>
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
       contentContainerStyle={styles.container}
@@ -587,6 +646,19 @@ export function MultiRepoPlanningPanel({
             <Text style={[styles.screenTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
               {displayTitle}
             </Text>
+            {meta.melosIssueIdentifier ? (
+              <View
+                testID="planning-melos-badge"
+                style={[
+                  styles.phaseBadge,
+                  { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface0 },
+                ]}
+              >
+                <Text style={[styles.phaseBadgeText, { color: theme.colors.accent }]}>
+                  {meta.melosIssueIdentifier}
+                </Text>
+              </View>
+            ) : null}
           </View>
           <View style={styles.rowCompact}>
             <View
@@ -614,6 +686,105 @@ export function MultiRepoPlanningPanel({
           </View>
         </View>
 
+        {/* 紧凑 4 步进度条 */}
+        <View
+          testID="planning-stepper"
+          style={[
+            styles.stepper,
+            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+          ]}
+        >
+          {PLANNING_STEPPER_ITEMS.map((step, idx) => {
+            const st = resolveStepperState(idx);
+            const dotBg =
+              st === "done"
+                ? `${theme.colors.statusSuccess}22`
+                : st === "current"
+                  ? `${theme.colors.statusWarning}22`
+                  : st === "failed"
+                    ? `${theme.colors.statusDanger}22`
+                    : theme.colors.surface2;
+            const textColor =
+              st === "done"
+                ? theme.colors.statusSuccess
+                : st === "current"
+                  ? theme.colors.statusWarning
+                  : st === "failed"
+                    ? theme.colors.statusDanger
+                    : theme.colors.foregroundMuted;
+            return (
+              <View key={step.num} style={styles.stepItem}>
+                <View
+                  style={[
+                    styles.stepDot,
+                    {
+                      backgroundColor: dotBg,
+                      borderColor:
+                        st === "current"
+                          ? theme.colors.statusWarning
+                          : st === "failed"
+                            ? theme.colors.statusDanger
+                            : "transparent",
+                    },
+                  ]}
+                >
+                  {st === "done" ? (
+                    <Icon name="Check" size={10} color={theme.colors.statusSuccess} />
+                  ) : st === "failed" ? (
+                    <Icon name="X" size={10} color={theme.colors.statusDanger} />
+                  ) : (
+                    <Text style={[styles.stepDotText, { color: textColor }]}>{step.num}</Text>
+                  )}
+                </View>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.stepLabel,
+                    {
+                      color: textColor,
+                      fontWeight: st === "current" || st === "failed" ? "700" : st === "done" ? "600" : "400",
+                    },
+                  ]}
+                >
+                  {step.label}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+
+        {/* 只读规划态紧凑提示条 */}
+        {isEmptyReadonlyPhase ? (
+          <View
+            testID="planning-readonly-tip"
+            style={[
+              styles.readonlyTip,
+              {
+                borderColor: `${theme.colors.accent}55`,
+                backgroundColor: `${theme.colors.accent}12`,
+              },
+            ]}
+          >
+            <Icon name="Info" size={14} color={theme.colors.accent} />
+            <Text style={[styles.readonlyTipText, { color: theme.colors.foreground }]}>
+              当前规划对话处于只读保护态：确认拉仓将新建开发 Lead；若本次不改代码，可点击
+              {actions.canSkipProvisionAndUnlock ? (
+                <Text
+                  onPress={() => {
+                    if (busyAction === null) setUnlockModalOpen(true);
+                  }}
+                  style={{ color: theme.colors.accent, fontWeight: "700" }}
+                >
+                  「跳过拉仓 · 解锁当前对话」
+                </Text>
+              ) : (
+                "「跳过拉仓 · 解锁当前对话」"
+              )}
+              。
+            </Text>
+          </View>
+        ) : null}
+
         {meta.originalRequirementText ? (
           <View
             style={[
@@ -621,9 +792,35 @@ export function MultiRepoPlanningPanel({
               { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
             ]}
           >
-            <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>原始需求</Text>
-            <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>
-              {meta.originalRequirementText}
+            <View style={styles.rowBetween}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted, flex: 1 }]}>
+                原始需求
+                {reqPreview.hasProtocolHeader ? "（已收起 D-Chat 内部协议）" : ""}
+              </Text>
+              {canToggleOriginalReq ? (
+                <Pressable
+                  testID="planning-requirement-toggle"
+                  accessibilityRole="button"
+                  accessibilityLabel={originalReqExpanded ? "收起原始需求" : "展开原始需求全文"}
+                  onPress={() => setOriginalReqExpanded((v) => !v)}
+                  style={styles.inlineLinkBtn}
+                >
+                  <Text style={[styles.inlineLinkText, { color: theme.colors.accent }]}>
+                    {originalReqExpanded ? "收起" : "展开全文"}
+                  </Text>
+                  <Icon
+                    name={originalReqExpanded ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.accent}
+                  />
+                </Pressable>
+              ) : null}
+            </View>
+            <Text
+              numberOfLines={originalReqExpanded ? undefined : 3}
+              style={[styles.bodyText, { color: theme.colors.foreground }]}
+            >
+              {originalReqExpanded ? meta.originalRequirementText : reqPreview.preview}
             </Text>
             {meta.supplementedRequirementText ? (
               <>
@@ -739,24 +936,52 @@ export function MultiRepoPlanningPanel({
                 </Text>
               </Pressable>
             ) : null}
-            {actions.canAbandonEmptyWorkspace ? (
+            {actions.canSkipProvisionAndUnlock ? (
               <Pressable
-                testID="planning-abandon-btn"
+                testID="planning-skip-unlock-btn"
                 accessibilityRole="button"
                 disabled={busyAction !== null}
-                onPress={() => void handleAbandonEmpty()}
+                onPress={() => setUnlockModalOpen(true)}
                 style={[
-                  styles.secondaryBtn,
-                  { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
+                  styles.unlockBtn,
+                  {
+                    borderColor: theme.colors.accent,
+                    backgroundColor: `${theme.colors.accent}14`,
+                  },
                 ]}
               >
-                <Icon name="Trash2" size={14} color={theme.colors.statusDanger} />
-                <Text style={[styles.secondaryBtnText, { color: theme.colors.statusDanger }]}>
-                  {busyAction === "abandon" ? "正在清理..." : "放弃空多仓"}
+                <Icon name="CheckCircle2" size={14} color={theme.colors.accent} />
+                <Text style={[styles.unlockBtnText, { color: theme.colors.accent }]}>
+                  跳过拉仓 · 解锁当前对话
                 </Text>
               </Pressable>
             ) : null}
           </View>
+          {actions.canAbandonEmptyWorkspace ? (
+            <View style={[styles.dangerZone, { borderTopColor: theme.colors.border }]}>
+              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                不再需要此规划工作区？
+              </Text>
+              <Pressable
+                testID="planning-abandon-btn"
+                accessibilityRole="button"
+                disabled={busyAction !== null}
+                onPress={() => setAbandonModalOpen(true)}
+                style={[
+                  styles.dangerGhostBtn,
+                  {
+                    borderColor: `${theme.colors.statusDanger}88`,
+                    backgroundColor: `${theme.colors.statusDanger}10`,
+                  },
+                ]}
+              >
+                <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                <Text style={[styles.dangerGhostBtnText, { color: theme.colors.statusDanger }]}>
+                  放弃并删除工作区…
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
       ) : null}
 
@@ -783,6 +1008,13 @@ export function MultiRepoPlanningPanel({
 
           {pendingPlan.summary ? (
             <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>{pendingPlan.summary}</Text>
+          ) : null}
+
+          {(pendingPlan.releaseOrder && pendingPlan.releaseOrder.length > 0) ||
+          (meta.releaseOrder && meta.releaseOrder.length > 0) ? (
+            <Text testID="planning-release-order" style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+              建议发布顺序：{(pendingPlan.releaseOrder ?? meta.releaseOrder ?? []).join(" → ")}
+            </Text>
           ) : null}
 
           {pendingPlan.warnings && pendingPlan.warnings.length > 0 ? (
@@ -844,179 +1076,362 @@ export function MultiRepoPlanningPanel({
             </View>
           ) : null}
 
-          {/* CR P2：所有 proposal_ready 阶段均开放补充需求说明入口，便于常规提案持续增补上下文 */}
-          <View
-            testID="planning-supplement-box"
-            style={[
-              styles.innerBox,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-            ]}
-          >
-            <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
-              补充需求说明（可选）
-            </Text>
-            <TextInput
-              testID="planning-supplement-input"
-              value={supplementText}
-              onChangeText={setSupplementText}
-              multiline
-              numberOfLines={3}
-              placeholder="补充涉及的服务名、仓库路径或业务上下文..."
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[
-                styles.textarea,
-                {
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  color: theme.colors.foreground,
-                },
-              ]}
-            />
-            <View style={styles.actionRow}>
-              <Pressable
-                testID="planning-supplement-btn"
-                accessibilityRole="button"
-                disabled={busyAction !== null || !supplementText.trim()}
-                onPress={() => void handleSupplementSubmit()}
-                style={[
-                  styles.secondaryBtn,
-                  {
-                    borderColor: theme.colors.accent,
-                    backgroundColor: theme.colors.surface1,
-                    opacity: supplementText.trim() ? 1 : 0.5,
-                  },
-                ]}
-              >
-                <Icon name="Check" size={14} color={theme.colors.accent} />
-                <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
-                  {busyAction === "supplement" ? "正在重算..." : "补充需求并重算"}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-
-          {/* 提案仓库列表（支持勾选与编辑 alias / branch / baseBranch） */}
+          {/* 提案仓库列表（来源徽标、角色分段切换、长理由折叠与字段编辑） */}
           <View style={{ gap: 8 }}>
-            {activeDraftRepos.map((repo) => (
-              <View
-                key={repo.key}
-                style={[
-                  styles.repoCard,
-                  {
-                    borderColor: repo.selected ? theme.colors.accent : theme.colors.border,
-                    backgroundColor: theme.colors.surface0,
-                    opacity: repo.selected ? 1 : 0.68,
-                  },
-                ]}
-              >
-                <Pressable
-                  accessibilityRole="checkbox"
-                  accessibilityState={{ checked: repo.selected }}
-                  onPress={() =>
-                    setDraftPlan((prev) =>
-                      prev
-                        ? { ...prev, repos: togglePlanRepoSelected(prev.repos, repo.key) }
-                        : { planVersion: pendingPlan.planVersion, repos: togglePlanRepoSelected(activeDraftRepos, repo.key) },
-                    )
-                  }
-                  style={styles.repoToggleRow}
+            {activeDraftRepos.map((repo) => {
+              const currentRole: RepoRole = repo.role ?? "write";
+              const reasonText = repo.reason ?? "";
+              const isLongReason = reasonText.length > LONG_REASON_THRESHOLD;
+              const isReasonExpanded = Boolean(expandedReasons[repo.key]);
+              return (
+                <View
+                  key={repo.key}
+                  style={[
+                    styles.repoCard,
+                    {
+                      borderColor: repo.selected ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                      opacity: repo.selected ? 1 : 0.68,
+                    },
+                  ]}
                 >
-                  <Icon
-                    name={repo.selected ? "SquareCheck" : "Square"}
-                    size={16}
-                    color={repo.selected ? theme.colors.accent : theme.colors.foregroundMuted}
-                  />
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.repoTitle, { color: theme.colors.foreground }]}>
-                      {repo.serviceName || repo.alias}
+                  <Pressable
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: repo.selected }}
+                    aria-checked={repo.selected}
+                    onPress={() =>
+                      setDraftPlan((prev) =>
+                        prev
+                          ? { ...prev, repos: togglePlanRepoSelected(prev.repos, repo.key) }
+                          : { planVersion: pendingPlan.planVersion, repos: togglePlanRepoSelected(activeDraftRepos, repo.key) },
+                      )
+                    }
+                    style={styles.repoToggleRow}
+                  >
+                    <Icon
+                      name={repo.selected ? "SquareCheck" : "Square"}
+                      size={16}
+                      color={repo.selected ? theme.colors.accent : theme.colors.foregroundMuted}
+                    />
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <View style={styles.repoHeaderLine}>
+                        <Text style={[styles.repoTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
+                          {repo.serviceName || repo.alias}
+                        </Text>
+                        <View
+                          style={[
+                            styles.sourceBadge,
+                            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                          ]}
+                        >
+                          <Text style={[styles.sourceBadgeText, { color: theme.colors.foregroundMuted }]}>
+                            {SOURCE_KIND_LABELS[repo.sourceKind]}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
+                        {repo.repoRoot || repo.gitUrl || SOURCE_KIND_LABELS[repo.sourceKind]}
+                      </Text>
+                    </View>
+                  </Pressable>
+
+                  {/* 紧凑角色切换分段按钮 */}
+                  <View
+                    style={[
+                      styles.roleSeg,
+                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                    ]}
+                  >
+                    {REPO_ROLE_OPTIONS.map((opt) => {
+                      const active = currentRole === opt.value;
+                      const activeBg =
+                        opt.value === "write"
+                          ? theme.colors.accent
+                          : opt.value === "downstream-verify"
+                            ? `${theme.colors.statusWarning}26`
+                            : theme.colors.surface0;
+                      const activeColor =
+                        opt.value === "write"
+                          ? theme.colors.accentForeground
+                          : opt.value === "downstream-verify"
+                            ? theme.colors.statusWarning
+                            : theme.colors.foreground;
+                      return (
+                        <Pressable
+                          key={opt.value}
+                          testID={`planning-repo-role-${repo.key}-${opt.value}`}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          aria-selected={active}
+                          accessibilityLabel={`设置 ${repo.alias} 角色为 ${opt.label}`}
+                          onPress={() =>
+                            setDraftPlan((prev) => ({
+                              planVersion: prev?.planVersion ?? pendingPlan.planVersion,
+                              repos: updatePlanRepoField(prev?.repos ?? activeDraftRepos, repo.key, {
+                                role: opt.value,
+                              }),
+                            }))
+                          }
+                          style={[
+                            styles.roleOpt,
+                            active && { backgroundColor: activeBg },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.roleOptText,
+                              {
+                                color: active ? activeColor : theme.colors.foregroundMuted,
+                                fontWeight: active ? "700" : "500",
+                              },
+                            ]}
+                          >
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  {reasonText ? (
+                    <View style={{ gap: 2 }}>
+                      <Text
+                        numberOfLines={isLongReason && !isReasonExpanded ? 2 : undefined}
+                        style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {reasonText}
+                      </Text>
+                      {isLongReason ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            setExpandedReasons((prev) => ({
+                              ...prev,
+                              [repo.key]: !prev[repo.key],
+                            }))
+                          }
+                          style={{ alignSelf: "flex-start" }}
+                        >
+                          <Text style={[styles.inlineLinkText, { color: theme.colors.accent }]}>
+                            {isReasonExpanded ? "收起" : "展开"}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
+
+                  {repo.blockingIssues && repo.blockingIssues.length > 0 ? (
+                    <Text style={[styles.itemHint, { color: theme.colors.statusDanger }]}>
+                      门控提示：{repo.blockingIssues.join("；")}
                     </Text>
-                    <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
-                      {repo.repoRoot || repo.gitUrl || repo.sourceKind}
-                    </Text>
-                  </View>
-                </Pressable>
+                  ) : null}
 
-                {repo.reason ? (
-                  <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>{repo.reason}</Text>
-                ) : null}
-
-                {repo.blockingIssues && repo.blockingIssues.length > 0 ? (
-                  <Text style={[styles.itemHint, { color: theme.colors.statusDanger }]}>
-                    门控提示：{repo.blockingIssues.join("；")}
-                  </Text>
-                ) : null}
-
-                <View style={styles.inlineInputs}>
-                  <View style={styles.inlineField}>
-                    <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>子仓别名</Text>
-                    <TextInput
-                      value={repo.alias}
-                      onChangeText={(text) =>
-                        setDraftPlan((prev) => ({
-                          planVersion: prev?.planVersion ?? pendingPlan.planVersion,
-                          repos: updatePlanRepoField(prev?.repos ?? activeDraftRepos, repo.key, { alias: text }),
-                        }))
-                      }
-                      style={[
-                        styles.input,
-                        {
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
-                          color: theme.colors.foreground,
-                        },
-                      ]}
-                    />
-                  </View>
-                  <View style={styles.inlineField}>
-                    <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>目标分支</Text>
-                    <TextInput
-                      value={repo.branch}
-                      onChangeText={(text) =>
-                        setDraftPlan((prev) => ({
-                          planVersion: prev?.planVersion ?? pendingPlan.planVersion,
-                          repos: updatePlanRepoField(prev?.repos ?? activeDraftRepos, repo.key, { branch: text }),
-                        }))
-                      }
-                      style={[
-                        styles.input,
-                        {
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
-                          color: theme.colors.foreground,
-                        },
-                      ]}
-                    />
-                  </View>
-                  <View style={styles.inlineField}>
-                    <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>基准分支</Text>
-                    <TextInput
-                      value={repo.baseBranch ?? ""}
-                      placeholder="默认主分支"
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      onChangeText={(text) =>
-                        setDraftPlan((prev) => ({
-                          planVersion: prev?.planVersion ?? pendingPlan.planVersion,
-                          repos: updatePlanRepoField(prev?.repos ?? activeDraftRepos, repo.key, {
-                            baseBranch: text.trim() ? text : null,
-                          }),
-                        }))
-                      }
-                      style={[
-                        styles.input,
-                        {
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
-                          color: theme.colors.foreground,
-                        },
-                      ]}
-                    />
+                  <View style={styles.inlineInputs}>
+                    <View style={styles.inlineField}>
+                      <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>子仓别名</Text>
+                      <TextInput
+                        value={repo.alias}
+                        onChangeText={(text) =>
+                          setDraftPlan((prev) => ({
+                            planVersion: prev?.planVersion ?? pendingPlan.planVersion,
+                            repos: updatePlanRepoField(prev?.repos ?? activeDraftRepos, repo.key, { alias: text }),
+                          }))
+                        }
+                        style={[
+                          styles.input,
+                          {
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                            color: theme.colors.foreground,
+                          },
+                        ]}
+                      />
+                    </View>
+                    {currentRole === "reference" ? (
+                      <View style={styles.inlineField}>
+                        <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                          参考基线（detached）
+                        </Text>
+                        <TextInput
+                          value={repo.baseBranch ?? repo.branch}
+                          placeholder="默认主分支"
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          onChangeText={(text) =>
+                            setDraftPlan((prev) => ({
+                              planVersion: prev?.planVersion ?? pendingPlan.planVersion,
+                              repos: updatePlanRepoField(prev?.repos ?? activeDraftRepos, repo.key, {
+                                baseBranch: text.trim() ? text : null,
+                                branch: text.trim(),
+                              }),
+                            }))
+                          }
+                          style={[
+                            styles.input,
+                            {
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface1,
+                              color: theme.colors.foreground,
+                            },
+                          ]}
+                        />
+                      </View>
+                    ) : (
+                      <>
+                        <View style={styles.inlineField}>
+                          <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>目标分支</Text>
+                          <TextInput
+                            value={repo.branch}
+                            onChangeText={(text) =>
+                              setDraftPlan((prev) => ({
+                                planVersion: prev?.planVersion ?? pendingPlan.planVersion,
+                                repos: updatePlanRepoField(prev?.repos ?? activeDraftRepos, repo.key, { branch: text }),
+                              }))
+                            }
+                            style={[
+                              styles.input,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                                color: theme.colors.foreground,
+                              },
+                            ]}
+                          />
+                        </View>
+                        <View style={styles.inlineField}>
+                          <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>基准分支</Text>
+                          <TextInput
+                            value={repo.baseBranch ?? ""}
+                            placeholder="默认主分支"
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            onChangeText={(text) =>
+                              setDraftPlan((prev) => ({
+                                planVersion: prev?.planVersion ?? pendingPlan.planVersion,
+                                repos: updatePlanRepoField(prev?.repos ?? activeDraftRepos, repo.key, {
+                                  baseBranch: text.trim() ? text : null,
+                                }),
+                              }))
+                            }
+                            style={[
+                              styles.input,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                                color: theme.colors.foreground,
+                              },
+                            ]}
+                          />
+                        </View>
+                      </>
+                    )}
                   </View>
                 </View>
-              </View>
-            ))}
+              );
+            })}
           </View>
 
-          <View style={styles.actionRow}>
+          {/* 常规态默认折叠补充需求说明（externalLinkBlocked 时自动展开） */}
+          {!isSupplementOpen ? (
+            <Pressable
+              testID="planning-supplement-toggle"
+              accessibilityRole="button"
+              onPress={() => setSupplementExpanded(true)}
+              style={[
+                styles.collapseBar,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                ＋ 补充需求说明并重算提案（可选）
+              </Text>
+              <View style={styles.inlineLinkBtn}>
+                <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>展开</Text>
+                <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
+              </View>
+            </Pressable>
+          ) : (
+            <View
+              testID="planning-supplement-box"
+              style={[
+                styles.innerBox,
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <View style={styles.rowBetween}>
+                <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                  补充需求说明（可选）
+                </Text>
+                {!pendingPlan.externalLinkBlocked ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setSupplementExpanded(false)}
+                    style={styles.inlineLinkBtn}
+                  >
+                    <Text style={[styles.inlineLinkText, { color: theme.colors.foregroundMuted }]}>收起</Text>
+                    <Icon name="ChevronDown" size={13} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                ) : null}
+              </View>
+              <TextInput
+                testID="planning-supplement-input"
+                value={supplementText}
+                onChangeText={setSupplementText}
+                multiline
+                numberOfLines={3}
+                placeholder="补充涉及的服务名、仓库路径或业务上下文..."
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.textarea,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    color: theme.colors.foreground,
+                  },
+                ]}
+              />
+              <View style={styles.actionRow}>
+                <Pressable
+                  testID="planning-supplement-btn"
+                  accessibilityRole="button"
+                  disabled={busyAction !== null || !supplementText.trim()}
+                  onPress={() => void handleSupplementSubmit()}
+                  style={[
+                    styles.secondaryBtn,
+                    {
+                      borderColor: theme.colors.accent,
+                      backgroundColor: theme.colors.surface1,
+                      opacity: supplementText.trim() ? 1 : 0.5,
+                    },
+                  ]}
+                >
+                  <Icon name="Check" size={14} color={theme.colors.accent} />
+                  <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+                    {busyAction === "supplement" ? "正在重算..." : "补充需求并重算"}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
+
+          {/* 3 层操作分层：前置阻断显性化 + 主按钮 + 次操作 + 危险区隔离 */}
+          <View style={styles.actionStack}>
+            {!actions.canApprovePlan && actions.approveDisabledReason ? (
+              <View
+                testID="planning-approve-disabled-reason"
+                style={[
+                  styles.alertBanner,
+                  {
+                    borderColor: theme.colors.statusWarning,
+                    backgroundColor: `${theme.colors.statusWarning}14`,
+                  },
+                ]}
+              >
+                <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                <Text style={[styles.itemHint, { color: theme.colors.statusWarning, flex: 1 }]}>
+                  {actions.approveDisabledReason}
+                </Text>
+              </View>
+            ) : null}
+
             <Pressable
               testID="planning-approve-commit-btn"
               accessibilityRole="button"
@@ -1052,39 +1467,78 @@ export function MultiRepoPlanningPanel({
                   },
                 ]}
               >
-                {busyAction === "approve" ? "正在启动拉仓..." : "确认并后台拉仓"}
+                {busyAction === "approve"
+                  ? "正在启动拉仓..."
+                  : `确认并后台拉仓（${actions.selectedReposCount} 仓）`}
               </Text>
             </Pressable>
-            {actions.canOpenPlanningSession ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => openAgentSession(planningSession?.agentId)}
-                style={[
-                  styles.secondaryBtn,
-                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-                ]}
-              >
-                <Icon name="Bot" size={14} color={theme.colors.foreground} />
-                <Text style={[styles.secondaryBtnText, { color: theme.colors.foreground }]}>
-                  查看规划对话
-                </Text>
-              </Pressable>
-            ) : null}
+            <Text style={[styles.primaryCaption, { color: theme.colors.foregroundMuted }]}>
+              确认后将挂载所选仓库、归档只读规划对话，并自动开启开发 Lead 会话
+            </Text>
+
+            <View style={styles.actionRow}>
+              {actions.canOpenPlanningSession ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => openAgentSession(planningSession?.agentId)}
+                  style={[
+                    styles.secondaryBtn,
+                    { flex: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                  ]}
+                >
+                  <Icon name="Bot" size={14} color={theme.colors.foreground} />
+                  <Text style={[styles.secondaryBtnText, { color: theme.colors.foreground }]}>
+                    查看规划对话
+                  </Text>
+                </Pressable>
+              ) : null}
+              {actions.canSkipProvisionAndUnlock ? (
+                <Pressable
+                  testID="planning-skip-unlock-btn"
+                  accessibilityRole="button"
+                  disabled={busyAction !== null}
+                  onPress={() => setUnlockModalOpen(true)}
+                  style={[
+                    styles.unlockBtn,
+                    {
+                      flex: 1.25,
+                      borderColor: theme.colors.accent,
+                      backgroundColor: `${theme.colors.accent}14`,
+                    },
+                  ]}
+                >
+                  <Icon name="CheckCircle2" size={14} color={theme.colors.accent} />
+                  <Text style={[styles.unlockBtnText, { color: theme.colors.accent }]}>
+                    跳过拉仓 · 解锁当前对话
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+
             {actions.canAbandonEmptyWorkspace ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={busyAction !== null}
-                onPress={() => void handleAbandonEmpty()}
-                style={[
-                  styles.secondaryBtn,
-                  { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
-                ]}
-              >
-                <Icon name="Trash2" size={14} color={theme.colors.statusDanger} />
-                <Text style={[styles.secondaryBtnText, { color: theme.colors.statusDanger }]}>
-                  放弃空多仓
+              <View style={[styles.dangerZone, { borderTopColor: theme.colors.border }]}>
+                <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                  不再需要此规划工作区？
                 </Text>
-              </Pressable>
+                <Pressable
+                  testID="planning-abandon-btn"
+                  accessibilityRole="button"
+                  disabled={busyAction !== null}
+                  onPress={() => setAbandonModalOpen(true)}
+                  style={[
+                    styles.dangerGhostBtn,
+                    {
+                      borderColor: `${theme.colors.statusDanger}88`,
+                      backgroundColor: `${theme.colors.statusDanger}10`,
+                    },
+                  ]}
+                >
+                  <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                  <Text style={[styles.dangerGhostBtnText, { color: theme.colors.statusDanger }]}>
+                    放弃并删除工作区…
+                  </Text>
+                </Pressable>
+              </View>
             ) : null}
           </View>
         </View>
@@ -1215,27 +1669,56 @@ export function MultiRepoPlanningPanel({
                 </Text>
               </Pressable>
             ) : null}
-            {actions.canAbandonEmptyWorkspace ? (
+            {actions.canSkipProvisionAndUnlock ? (
               <Pressable
+                testID="planning-skip-unlock-btn"
                 accessibilityRole="button"
                 disabled={busyAction !== null}
-                onPress={() => void handleAbandonEmpty()}
+                onPress={() => setUnlockModalOpen(true)}
                 style={[
-                  styles.secondaryBtn,
-                  { borderColor: theme.colors.statusDanger, backgroundColor: theme.colors.surface0 },
+                  styles.unlockBtn,
+                  {
+                    borderColor: theme.colors.accent,
+                    backgroundColor: `${theme.colors.accent}14`,
+                  },
                 ]}
               >
-                <Icon name="Trash2" size={14} color={theme.colors.statusDanger} />
-                <Text style={[styles.secondaryBtnText, { color: theme.colors.statusDanger }]}>
-                  {busyAction === "abandon" ? "正在清理..." : "放弃空多仓"}
+                <Icon name="CheckCircle2" size={14} color={theme.colors.accent} />
+                <Text style={[styles.unlockBtnText, { color: theme.colors.accent }]}>
+                  跳过拉仓 · 解锁当前对话
                 </Text>
               </Pressable>
             ) : null}
           </View>
+          {actions.canAbandonEmptyWorkspace ? (
+            <View style={[styles.dangerZone, { borderTopColor: theme.colors.border }]}>
+              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                不再需要此规划工作区？
+              </Text>
+              <Pressable
+                testID="planning-abandon-btn"
+                accessibilityRole="button"
+                disabled={busyAction !== null}
+                onPress={() => setAbandonModalOpen(true)}
+                style={[
+                  styles.dangerGhostBtn,
+                  {
+                    borderColor: `${theme.colors.statusDanger}88`,
+                    backgroundColor: `${theme.colors.statusDanger}10`,
+                  },
+                ]}
+              >
+                <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                <Text style={[styles.dangerGhostBtnText, { color: theme.colors.statusDanger }]}>
+                  放弃并删除工作区…
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
       ) : null}
 
-      {/* 阶段 5：ready（建仓完成，直达开发 Lead 对话与 Changes Diff 面板） */}
+      {/* 阶段 5：ready（建仓完成或已跳过拉仓解锁，直达对话与 Changes Diff 面板） */}
       {planningPhase === "ready" ? (
         <View
           testID="ready-phase-card"
@@ -1247,7 +1730,9 @@ export function MultiRepoPlanningPanel({
           <View style={styles.titleRow}>
             <Icon name="CheckCircle2" size={16} color={theme.colors.statusSuccess} />
             <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-              多仓工作区已就绪（{meta.repos.length} 个服务仓库）
+              {isUnlockedReadyZeroRepos
+                ? "工作区已解锁为常规执行态（0 仓，可随时补挂仓库）"
+                : `多仓工作区已就绪（${meta.repos.length} 个服务仓库）`}
             </Text>
           </View>
           {devLeadSession?.error ? (
@@ -1264,7 +1749,21 @@ export function MultiRepoPlanningPanel({
             </View>
           ) : null}
           <View style={styles.actionRow}>
-            {actions.canOpenDevLead ? (
+            {isUnlockedReadyZeroRepos ? (
+              unlockedAgentId ? (
+                <Pressable
+                  testID="planning-open-lead-btn"
+                  accessibilityRole="button"
+                  onPress={() => openAgentSession(unlockedAgentId)}
+                  style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
+                >
+                  <Icon name="Bot" size={15} color={theme.colors.accentForeground} />
+                  <Text style={[styles.primaryBtnText, { color: theme.colors.accentForeground }]}>
+                    打开已解锁对话
+                  </Text>
+                </Pressable>
+              ) : null
+            ) : actions.canOpenDevLead ? (
               <Pressable
                 testID="planning-open-lead-btn"
                 accessibilityRole="button"
@@ -1314,6 +1813,31 @@ export function MultiRepoPlanningPanel({
         </View>
       ) : null}
     </ScrollView>
+
+    <AbandonEmptyWorkspaceModal
+      open={abandonModalOpen}
+      onOpenChange={setAbandonModalOpen}
+      workspaceId={workspaceId}
+      workspaceTitle={displayTitle}
+      meta={meta}
+      theme={theme}
+      onAbandoned={() => setAbandoned(true)}
+      onSwitchToUnlock={() => {
+        setAbandonModalOpen(false);
+        setUnlockModalOpen(true);
+      }}
+    />
+
+    <SkipProvisionUnlockModal
+      open={unlockModalOpen}
+      onOpenChange={setUnlockModalOpen}
+      workspaceId={workspaceId}
+      workspaceTitle={displayTitle}
+      meta={meta}
+      theme={theme}
+      onUnlocked={handleUnlocked}
+    />
+    </>
   );
 }
 
@@ -1507,6 +2031,157 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
   },
   secondaryBtnText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  stepper: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+  },
+  stepItem: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minWidth: 0,
+  },
+  stepDot: {
+    width: 16,
+    height: 16,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  stepDotText: {
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  stepLabel: {
+    fontSize: 11,
+    flexShrink: 1,
+  },
+  readonlyTip: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 7,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  readonlyTipText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  inlineLinkBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  inlineLinkText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  repoHeaderLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  sourceBadge: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+  },
+  sourceBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  roleSeg: {
+    alignSelf: "flex-start",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    borderWidth: 1,
+    borderRadius: 6,
+    padding: 2,
+  },
+  roleOpt: {
+    borderRadius: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  roleOptText: {
+    fontSize: 11,
+  },
+  collapseBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+  },
+  actionStack: {
+    gap: 8,
+    paddingTop: 2,
+  },
+  primaryCaption: {
+    fontSize: 11,
+    lineHeight: 15,
+    textAlign: "center",
+    marginTop: -2,
+  },
+  unlockBtn: {
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    borderWidth: 1.5,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  unlockBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  dangerZone: {
+    marginTop: 2,
+    paddingTop: 9,
+    borderTopWidth: 1,
+    borderStyle: "dashed",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  dangerGhostBtn: {
+    minHeight: 36,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  dangerGhostBtnText: {
     fontSize: 12,
     fontWeight: "600",
   },

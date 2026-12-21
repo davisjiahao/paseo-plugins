@@ -255,6 +255,43 @@ export type RepoSourceKind = z.output<typeof RepoSourceKindSchema>; // 导出仓
 export const RepoBranchModeSchema = z.enum(["branch-off", "checkout-branch"]); // 显式分支模式枚举
 export type RepoBranchMode = z.output<typeof RepoBranchModeSchema>; // 导出分支模式类型
 
+/**
+ * W3：多仓子仓角色分级枚举（write 写主权 / reference 只读契约参考 / downstream-verify 下游回归）。
+ * 缺省时 100% 兼容历史逻辑，语义等同 "write"。
+ */
+export const RepoRoleSchema = z.enum(["write", "reference", "downstream-verify"]);
+export type RepoRole = z.output<typeof RepoRoleSchema>;
+
+/**
+ * W3：多仓子仓关联的服务地图与本体元数据（全字段可选、严格有界）。
+ */
+export const RepoServiceMetaSchema = z.object({
+  serviceCode: z.string().trim().min(1).max(128).optional(),
+  odinNs: z.string().trim().min(1).max(256).optional(),
+  owner: z.string().trim().min(1).max(128).optional(),
+  domain: z.string().trim().min(1).max(128).optional(),
+  ownedResources: z.array(z.string().trim().min(1).max(256)).max(20).optional(),
+  upstream: z.array(z.string().trim().min(1).max(128)).max(30).optional(),
+  downstream: z.array(z.string().trim().min(1).max(128)).max(30).optional(),
+  openAnomalyCount: z.number().int().nonnegative().max(10_000).optional(),
+});
+export type RepoServiceMeta = z.output<typeof RepoServiceMetaSchema>;
+
+/**
+ * W3：按上下游依赖推导的建议发布顺序（有界 <= 50）。
+ */
+export const ReleaseOrderSchema = z.array(z.string().trim().min(1).max(128)).max(50);
+
+/**
+ * W3：为 melos-hub 多仓吃单预留的初始种子上下文（项目底仓、PRD 摘要、业务域）。
+ */
+export const PlanningSeedContextSchema = z.object({
+  projectResources: z.array(z.string().trim().min(1).max(256)).max(50).optional(),
+  prdSummary: z.string().max(8_000).optional(),
+  domain: z.string().trim().min(1).max(128).optional(),
+});
+export type PlanningSeedContext = z.output<typeof PlanningSeedContextSchema>;
+
 export const ExternalRefSchema = z.object({ // 外部需求引用条目（单号/文档/链接）
   raw: z.string().min(1).max(1024), // 原始引用标识或 URL（上限 1024）
   kind: z.enum(["issue", "doc", "url", "other"]).default("other"), // 引用分类
@@ -275,6 +312,11 @@ export const RequirementContextSchema = z.object({ // 结构化需求上下文�
   requirementText: z.string().max(20_000), // 脱敏后的原始需求文本（上限 20000）
   requirementSummary: z.string().max(4000), // 脱敏后的需求摘要（上限 4000）
   externalRefs: z.array(ExternalRefSchema).max(50).default([]), // 外部引用列表（显式上限 50）
+  melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID
+  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号（如 INS-123）
+  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
+  releaseOrder: ReleaseOrderSchema.optional(), // W3：建议发布顺序（<= 50）
+  mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
   repos: z
     .array(
       z.object({ // 选中子仓需求元数据快照
@@ -284,6 +326,8 @@ export const RequirementContextSchema = z.object({ // 结构化需求上下文�
         baseBranch: z.string().max(200).nullable(), // 基线分支（checkout-branch 时可为 null）
         branch: z.string().min(1).max(200), // 目标工作分支
         reason: z.string().max(600), // 选仓理由说明
+        role: RepoRoleSchema.optional(), // W3：子仓角色分级（缺省等同 write）
+        serviceMeta: RepoServiceMetaSchema.optional(), // W3：服务地图与本体元数据
       }),
     )
     .max(50), // 显式限定最大 50 仓（满足 AGENTS.md v2 1 MiB 数学上界证明）
@@ -333,6 +377,8 @@ export const RepoBindingSchema = z.object({
   baseBranch: SafeBranchNameSchema,
   branch: SafeBranchNameSchema,
   prUrl: z.string().optional(),
+  role: RepoRoleSchema.optional(), // W3：可选仓库角色分级（未传等同 write，100% 向后兼容）
+  serviceMeta: RepoServiceMetaSchema.optional(), // W3：可选服务地图与本体元数据
 });
 export type RepoBinding = z.output<typeof RepoBindingSchema>;
 
@@ -423,6 +469,8 @@ export const WorkspacePlanRepoSchema = z.object({ // 规划方案中的单仓条
   baseBranch: z.string().max(200).nullable().default(null), // 建议基线分支（可省略由水合按 HEAD symref 补齐）
   branch: z.string().max(200), // 目标工作分支名
   reason: z.string().max(600).default(""), // 选仓理由说明
+  role: RepoRoleSchema.optional(), // W3：可选仓库角色分级（write / reference / downstream-verify）
+  serviceMeta: RepoServiceMetaSchema.optional(), // W3：可选服务地图与本体元数据
   availableLocalBranches: z.array(z.string()).default([]), // 水合探测到的本地分支列表
   availableRemoteBranches: z.array(z.string()).default([]), // 水合探测到的远端分支列表
   occupiedByWorktrees: z.record(z.string(), z.string()).default({}), // 已被 worktree 占用的分支映射
@@ -441,7 +489,7 @@ export type PlanningOrigin = z.output<typeof PlanningOriginSchema>; // 导出规
 export const WorkspacePlanningPhaseSchema = z.enum(["planning", "proposal_ready", "provisioning", "ready", "failed"]); // 空多仓规划生命周期五态
 export type WorkspacePlanningPhase = z.output<typeof WorkspacePlanningPhaseSchema>; // 导出规划阶段联合类型
 
-export const PlanningSessionStatusSchema = z.enum(["creating", "active", "archived", "failed"]); // 只读规划会话四态
+export const PlanningSessionStatusSchema = z.enum(["creating", "active", "archived", "failed", "unlocked"]); // 只读规划会话五态（含跳过拉仓解锁态 unlocked）
 export type PlanningSessionStatus = z.output<typeof PlanningSessionStatusSchema>; // 导出规划会话状态类型
 
 export const PlanningSessionStateSchema = z.object({ // 只读规划会话持久化状态
@@ -457,6 +505,8 @@ export const PendingPlanSchema = z.object({ // 规划会话提交并水合后的
   planVersion: z.number().int().positive(), // 提案单调递增版本号（从 1 开始，防止并发覆盖与过期提交）
   summary: z.string().max(4000).optional(), // 规划摘要说明
   repos: z.array(WorkspacePlanRepoSchema).max(50), // 直接复用既有 WorkspacePlanRepoSchema，上限 50 仓
+  releaseOrder: ReleaseOrderSchema.optional(), // W3：建议发布顺序（<= 50）
+  mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
   warnings: z.array(z.string()).optional(), // 非阻断告警信息列表
   externalLinkBlocked: z.boolean().optional(), // 纯外链需求且外链读取失败时的阻断标记
   manualOverrideConfirmed: z.boolean().optional(), // 用户人工勾选确认跳过纯外链阻断的标记
@@ -496,8 +546,54 @@ export const DevLeadSessionStateSchema = z.object({ // 开发 Lead 会话持久�
   agentId: z.string().min(1).optional(), // 创建成功的开发 Lead Agent ID
   status: DevLeadSessionStatusSchema, // 当前状态
   error: z.string().max(1000).optional(), // 创建失败时的脱敏提示（不影响工作区 ready 态）
+  createdAt: z.string().min(1).optional(), // 可选创建/解锁时间戳（ISO-8601）
 }); // 结束 DevLeadSessionStateSchema
 export type DevLeadSessionState = z.output<typeof DevLeadSessionStateSchema>; // 导出开发 Lead 会话对象类型
+
+/**
+ * 改动原因：新增已拆仓成员记录与增量成员级状态机 Schema（Phase 1 + Phase 2）。
+ * 业务背景：支持拆仓后一键重新挂回（有界最多保留 10 条），以及部分容错建仓失败/中断成员的局部 Retry 与清理占位。
+ * 影响范围：MultiRepoMetaSchema、server/provisioner.ts、server/pending-members.ts 与侧栏/变更面板。
+ */
+export const MAX_DETACHED_MEMBERS = 10; // 拆出成员历史记录最多保留 10 条
+
+export const DetachedRepoRecordSchema = z.object({
+  projectId: z.string().min(1),
+  alias: SafeAliasSchema,
+  repoRoot: z.string().min(1),
+  baseBranch: SafeBranchNameSchema,
+  branch: SafeBranchNameSchema,
+  detachedAt: z.string().min(1),
+});
+export type DetachedRepoRecord = z.output<typeof DetachedRepoRecordSchema>;
+
+export const PendingRepoMemberStateSchema = z.enum(["queued", "creating", "failed", "interrupted"]);
+export type PendingRepoMemberState = z.output<typeof PendingRepoMemberStateSchema>;
+
+export const PendingRepoFailureSchema = z.object({
+  code: z.string().min(1).max(120),
+  message: z.string().max(1000),
+  at: z.string().min(1),
+});
+export type PendingRepoFailure = z.output<typeof PendingRepoFailureSchema>;
+
+export const PendingRepoMemberSchema = z.object({
+  memberId: z.string().min(1),
+  projectId: z.string().min(1),
+  alias: SafeAliasSchema,
+  repoRoot: z.string().min(1),
+  baseBranch: SafeBranchNameSchema,
+  branch: SafeBranchNameSchema,
+  branchMode: RepoBranchModeSchema.optional(),
+  role: RepoRoleSchema.optional(), // W3：可选子仓角色分级（reference 重试挂载时保持 detached HEAD）
+  serviceMeta: RepoServiceMetaSchema.optional(), // W3：可选服务地图与本体元数据
+  state: PendingRepoMemberStateSchema,
+  attempts: z.number().int().nonnegative().default(0),
+  failure: PendingRepoFailureSchema.optional(),
+  /** 仅服务端读出时结合本进程活跃表派生的运行时可恢复标志：非本进程活跃的滞留 creating/queued 为 true（不落盘、不改 state）。 */
+  stale: z.boolean().optional(),
+});
+export type PendingRepoMember = z.output<typeof PendingRepoMemberSchema>;
 
 /**
  * 持久化在 `workspace.metadata.multiRepo` 与 `<rootDir>/.multi-repo.json` 的权威多仓元数据。
@@ -515,6 +611,8 @@ export const MultiRepoMetaSchema = z.object({
   requirementContext: RequirementContextSchema.optional(), // 可选结构化需求上下文（旧数据缺省保持 undefined）
   serviceAuditLog: z.array(ServiceAuditEntrySchema).default([]), // 改动原因：向后兼容新增有界服务变更审计数组（CONTRACT-MRS001-01）；业务背景：旧数据缺失自动补空数组；影响范围：MultiRepoMetaSchema
   upgradedFrom: UpgradedFromSchema.optional(), // 改动原因：向后兼容新增原生单仓升级溯源与幂等状态（CONTRACT-MRS001-01）；业务背景：未升级工作区保持 undefined；影响范围：MultiRepoMetaSchema
+  detachedMembers: z.array(DetachedRepoRecordSchema).max(MAX_DETACHED_MEMBERS).optional(), // 最近拆出的成员服务记录（有界最多 10 条，支持一键重新挂回）
+  pendingMembers: z.array(PendingRepoMemberSchema).max(50).optional(), // 局部容错建仓失败或进程中断的成员占位状态（旧工作区无此字段保持 undefined）
   planningOrigin: PlanningOriginSchema.optional(), // 改动原因：新增可选规划来源字段（MRA-002 T1）；业务背景：区分 AI 空多仓规划工作区与手动普通工作区，旧数据缺省保持 undefined；影响范围：MultiRepoMetaSchema
   planningPhase: WorkspacePlanningPhaseSchema.optional(), // 改动原因：新增可选规划生命周期阶段字段（MRA-002 T1）；业务背景：支撑侧栏徽标与右栏状态视图恢复，旧数据缺省由 resolveWorkspacePlanningPhase 视作 ready；影响范围：MultiRepoMetaSchema
   planningSession: PlanningSessionStateSchema.optional(), // 改动原因：新增可选只读规划会话状态（MRA-002 T1）；业务背景：记录规划 Agent ID、状态与失败重试信息；影响范围：MultiRepoMetaSchema
@@ -523,6 +621,12 @@ export const MultiRepoMetaSchema = z.object({
   pendingPlan: PendingPlanSchema.optional(), // 改动原因：新增可选待确认提案快照（MRA-002 T1）；业务背景：保存 multi_repo_submit_plan 提交的仓库提案并跨页面刷新恢复；影响范围：MultiRepoMetaSchema
   batchProgress: BatchProgressSchema.optional(), // 改动原因：新增可选后台建仓实时进度（MRA-002 T1）；业务背景：支撑切走重进展示进度及服务端重启滞留恢复为 failed；影响范围：MultiRepoMetaSchema
   devLeadSession: DevLeadSessionStateSchema.optional(), // 改动原因：新增可选开发 Lead 会话状态（MRA-002 T1）；业务背景：记录建仓完成后自动启动或待重试的 Lead 会话状态；影响范围：MultiRepoMetaSchema
+  melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID（供 melos-hub 透传）
+  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号（如 INS-123）
+  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
+  releaseOrder: ReleaseOrderSchema.optional(), // W3：按上下游拓扑建议的发布顺序（<= 50）
+  mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
+  seedContext: PlanningSeedContextSchema.optional(), // W3：规划种子上下文（供 melos-hub 多仓吃单透传）
 });
 export type MultiRepoMeta = z.output<typeof MultiRepoMetaSchema>; // 改动原因：与 MultiRepoMetaSchema 运行时输出保持单一事实源；业务背景：消除 MultiRepoChangesPanel 与 provisioner 的类型分叉；影响范围：shared/schema.ts
 
@@ -667,15 +771,30 @@ export type BranchList = z.output<typeof BranchListSchema>;
 /**
  * 创建多仓工作区时的单仓配置输入（支持 `unified_with_override` 覆写）。
  */
-export const CreateRepoSpecSchema = z.object({
-  projectId: z.string().min(1),
-  repoRoot: z.string().min(1),
-  alias: SafeAliasSchema,
-  baseBranch: SafeBranchNameSchema,
-  branch: SafeBranchNameSchema,
-  /** 改动原因：新增可选显式分支模式字段且严禁设 Zod `.default(...)`（DEC-MRA001-05 / P1-03）；业务背景：缺省时保留 provisioner 既有兼容分流（本地已有未占用分支直接检出），AI 落盘显式传 branch-off 或 checkout-branch；影响范围：CreateRepoSpecSchema 与 server/provisioner.ts。 */
-  branchMode: RepoBranchModeSchema.optional(), // 严禁设置 .default()，确保缺省保持 undefined
-});
+export const CreateRepoSpecSchema = z
+  .object({
+    projectId: z.string().min(1),
+    repoRoot: z.string().min(1),
+    alias: SafeAliasSchema,
+    baseBranch: SafeBranchNameSchema,
+    branch: z.string().trim().max(200),
+    /** 改动原因：新增可选显式分支模式字段且严禁设 Zod `.default(...)`（DEC-MRA001-05 / P1-03）；业务背景：缺省时保留 provisioner 既有兼容分流（本地已有未占用分支直接检出），AI 落盘显式传 branch-off 或 checkout-branch；影响范围：CreateRepoSpecSchema 与 server/provisioner.ts。 */
+    branchMode: RepoBranchModeSchema.optional(), // 严禁设置 .default()，确保缺省保持 undefined
+    role: RepoRoleSchema.optional(), // W3：可选子仓角色分级（reference 挂载为 detached HEAD，允许空 branch）
+    serviceMeta: RepoServiceMetaSchema.optional(), // W3：可选服务地图与本体元数据
+  })
+  .superRefine((val, ctx) => {
+    if (val.role === "reference" && val.branch === "") {
+      return;
+    }
+    if (!val.branch) {
+      ctx.addIssue({ code: "custom", path: ["branch"], message: "分支名不能为空" });
+      return;
+    }
+    if (!isSafeBranchName(val.branch)) {
+      ctx.addIssue({ code: "custom", path: ["branch"], message: "非法 Git 分支名" });
+    }
+  });
 export type CreateRepoSpec = z.output<typeof CreateRepoSpecSchema>;
 
 /**
@@ -697,6 +816,13 @@ export const CreateWorkspaceInputSchema = z.object({
   setId: z.string().min(1).optional(),
   repos: z.array(CreateRepoSpecSchema).min(1, "至少选择一个 Git 仓库"),
   initialAgent: InitialAgentConfigSchema.optional(),
+  partialTolerance: z.boolean().optional(), // 可选单仓局部容错开关：>=2 仓单仓失败时仅回滚失败仓并落盘 pendingMembers
+  melosIssueId: z.string().trim().min(1).max(128).optional(),
+  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(),
+  melosProjectAlias: z.string().trim().min(1).max(128).optional(),
+  releaseOrder: ReleaseOrderSchema.optional(),
+  mapSnapshotId: z.string().trim().min(1).max(128).optional(),
+  seedContext: PlanningSeedContextSchema.optional(),
 });
 export type CreateWorkspaceInput = z.output<typeof CreateWorkspaceInputSchema>;
 
@@ -810,6 +936,7 @@ export const RepoSummarySchema = z.object({
   deletions: z.number().int().nonnegative(),
   unpushedCount: z.number().int().nonnegative(),
   fingerprint: z.string(),
+  role: RepoRoleSchema.optional(),
 });
 export type RepoSummary = z.output<typeof RepoSummarySchema>;
 
@@ -824,6 +951,8 @@ export const WorkspaceSummarySchema = z.object({
   updatedAt: z.string(),
   /** Phase 2 可选元数据指纹（基于 repos[].baseBranch 与排序后 reviewedHashes 计算，驱动跨端刷新；向后兼容旧消费方）。 */
   metaFingerprint: z.string().optional(), // 改动原因：追加可选 metaFingerprint；业务背景：支持 setBaseBranch/setFileReviewed 跨端即时失效缓存；影响范围：WorkspaceSummary 与 git-watcher
+  /** Phase 2 可选挂起成员摘要（服务端读出时附带结合本进程活跃表派生的 stale 可恢复标志）。 */
+  pendingMembers: z.array(PendingRepoMemberSchema).max(50).optional(),
 });
 export type WorkspaceSummary = z.output<typeof WorkspaceSummarySchema>;
 
@@ -882,6 +1011,7 @@ export const RepoChangesItemSchema = z.object({
   lastCommitMessage: z.string().optional(), // 改动原因：仅在可安全 Amend 时透出最近提交说明；业务背景：避免不可 Amend 时泄漏或误用历史说明；影响范围：RepoChangesItem 与前端 Amend 预填
   /** Phase 2 可选字段：按当前工作区变更路径索引的 16 位流式组合 worktreeHash 映射。 */
   worktreeHashes: z.record(z.string(), z.string()).optional(), // 改动原因：随单仓快照同步透出全量变更文件组合指纹；业务背景：支撑 Stage/Unstage 0 误失效与大文件 0 漏失的已阅判定；影响范围：RepoChangesItem 与已阅状态机
+  role: RepoRoleSchema.optional(), // W3：透出子仓角色分级（reference 供批量提交与面板识别只读参考仓）
 });
 export type RepoChangesItem = z.output<typeof RepoChangesItemSchema>;
 
@@ -1214,6 +1344,7 @@ export const BatchCommitRepoResultSchema = z.object({ // 定义跨仓批量提�
   repoId: z.string().min(1), // 子仓 ID
   alias: z.string().min(1), // 子仓展示别名
   ok: z.boolean(), // 该仓是否提交成功
+  skipped: z.boolean().optional(), // W3：只读参考仓（reference）安全跳过标记
   sha: z.string().min(1).optional(), // 成功时的完整提交 SHA
   shortSha: z.string().min(1).optional(), // 成功时的短提交 SHA
   error: z.string().optional(), // 失败时的脱敏错误原因
@@ -1288,6 +1419,12 @@ export const WorkspacePlanSchema = z.object({ // 完整工作区规划方案 DTO
   repos: z.array(WorkspacePlanRepoSchema).max(50), // 候选/选中仓库列表（显式上限 50）
   globalBlockingIssues: z.array(PlanBlockingIssueSchema).default([]), // 全局级阻断列表
   warnings: z.array(z.string()).default([]), // 非阻断告警提示列表
+  melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID
+  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号
+  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
+  releaseOrder: ReleaseOrderSchema.optional(), // W3：建议发布顺序（<= 50）
+  mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
+  seedContext: PlanningSeedContextSchema.optional(), // W3：规划种子上下文
 }); // 结束 WorkspacePlanSchema
 export type WorkspacePlan = z.output<typeof WorkspacePlanSchema>; // 导出规划方案类型
 
@@ -1798,6 +1935,12 @@ export const StartAiSessionPlanningInputSchema = z.object({ // 秒建空多仓�
   title: z.string().trim().min(1).max(120).optional(), // 可选工作区展示标题（缺省由服务端从需求派生）
   slug: SafeSlugSchema.optional(), // 可选工作区目录 slug（缺省由服务端安全生成）
   plannerProfileIdOverride: z.string().trim().min(1).max(128).optional(), // 可选按次覆写只读规划 Profile ID
+  melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID（供 melos-hub 透传）
+  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号
+  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
+  releaseOrder: ReleaseOrderSchema.optional(), // W3：可选初始建议发布顺序（<= 50）
+  mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：可选初始服务地图快照 ID
+  seedContext: PlanningSeedContextSchema.optional(), // W3：为 melos-hub 多仓吃单预留的种子上下文
 }); // 结束 StartAiSessionPlanningInputSchema
 export type StartAiSessionPlanningInput = z.output<typeof StartAiSessionPlanningInputSchema>; // 导出入参类型
 
@@ -1881,6 +2024,20 @@ export const AbandonEmptyWorkspaceOutputSchema = z.object({ // 放弃空多仓�
 }); // 结束 AbandonEmptyWorkspaceOutputSchema
 export type AbandonEmptyWorkspaceOutput = z.output<typeof AbandonEmptyWorkspaceOutputSchema>; // 导出出参类型
 
+export const UnlockPlanningSessionInputSchema = z.object({ // 跳过拉仓并原子解锁规划会话入参 Schema
+  workspaceId: z.string().min(1), // 目标空多仓工作区 ID
+}); // 结束 UnlockPlanningSessionInputSchema
+export type UnlockPlanningSessionInput = z.output<typeof UnlockPlanningSessionInputSchema>; // 导出解锁入参类型
+
+export const UnlockPlanningSessionOutputSchema = z.object({ // 跳过拉仓并原子解锁规划会话出参 Schema
+  workspaceId: z.string().min(1), // 目标工作区 ID
+  unlocked: z.boolean(), // 是否已进入解锁就绪态
+  planningPhase: WorkspacePlanningPhaseSchema, // 解锁后的规划阶段（固定 ready）
+  unlockedAgentId: z.string().min(1).optional(), // 被保留并解锁的原规划会话 ID
+  meta: MultiRepoMetaSchema, // 最新权威元数据
+}); // 结束 UnlockPlanningSessionOutputSchema
+export type UnlockPlanningSessionOutput = z.output<typeof UnlockPlanningSessionOutputSchema>; // 导出解锁出参类型
+
 export const RetryPlanningSessionTargetSchema = z.enum(["planning", "dev_lead"]); // 重试目标会话类型：只读规划会话或开发 Lead 会话
 export type RetryPlanningSessionTarget = z.output<typeof RetryPlanningSessionTargetSchema>; // 导出重试目标类型
 
@@ -1927,3 +2084,207 @@ export const PlanningProgressEventSchema = z.object({ // 空多仓规划与后�
   updatedAt: z.string().min(1), // 事件时间戳（ISO-8601）
 }); // 结束 PlanningProgressEventSchema
 export type PlanningProgressEvent = z.output<typeof PlanningProgressEventSchema>; // 导出进度事件类型
+
+/**
+ * Phase 2：Pending 成员单仓重试与占位移除 RPC 入参/出参 Schema。
+ */
+export const RetryPendingMemberInputSchema = z.object({
+  workspaceId: z.string().min(1),
+  memberId: z.string().min(1),
+});
+export type RetryPendingMemberInput = z.output<typeof RetryPendingMemberInputSchema>;
+
+export const RetryPendingMemberOutputSchema = z.object({
+  workspaceId: z.string().min(1),
+  memberId: z.string().min(1),
+  added: RepoBindingSchema,
+  meta: MultiRepoMetaSchema,
+});
+export type RetryPendingMemberOutput = z.output<typeof RetryPendingMemberOutputSchema>;
+
+export const DropPendingMemberInputSchema = z.object({
+  workspaceId: z.string().min(1),
+  memberId: z.string().min(1),
+});
+export type DropPendingMemberInput = z.output<typeof DropPendingMemberInputSchema>;
+
+export const DropPendingMemberOutputSchema = z.object({
+  workspaceId: z.string().min(1),
+  memberId: z.string().min(1),
+  meta: MultiRepoMetaSchema,
+});
+export type DropPendingMemberOutput = z.output<typeof DropPendingMemberOutputSchema>;
+
+/**
+ * Phase 3：可插拔 Forge Adapter PR Checks & Review 评论只读反馈 Schema。
+ */
+export const PrCheckItemSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  status: z.string(),
+  conclusion: z.string().nullable().default(null),
+  detailsUrl: z.string().optional(),
+});
+export type PrCheckItem = z.output<typeof PrCheckItemSchema>;
+
+export const PrReviewCommentSchema = z.object({
+  id: z.string().min(1),
+  author: z.string().min(1),
+  body: z.string(),
+  path: z.string().optional(),
+  line: z.number().int().positive().optional(),
+  url: z.string().optional(),
+  createdAt: z.string().optional(),
+});
+export type PrReviewComment = z.output<typeof PrReviewCommentSchema>;
+
+export const PrFeedbackStatusSchema = z.enum([
+  "ok",
+  "no_pr",
+  "gh_missing",
+  "gh_unauthenticated",
+  "unsupported_forge",
+  "error",
+]);
+export type PrFeedbackStatus = z.output<typeof PrFeedbackStatusSchema>;
+
+export const GetRepoPrFeedbackInputSchema = z.object({
+  workspaceId: z.string().min(1),
+  repoId: z.string().min(1),
+});
+export type GetRepoPrFeedbackInput = z.output<typeof GetRepoPrFeedbackInputSchema>;
+
+export const PrFeedbackResultSchema = z.object({
+  repoId: z.string().min(1),
+  alias: z.string().min(1),
+  forgeId: z.string().min(1),
+  status: PrFeedbackStatusSchema,
+  prNumber: z.number().int().positive().optional(),
+  prTitle: z.string().optional(),
+  prUrl: z.string().optional(),
+  prState: z.string().optional(),
+  checks: z.array(PrCheckItemSchema).default([]),
+  comments: z.array(PrReviewCommentSchema).default([]),
+  message: z.string().optional(),
+  partialFailure: z.boolean().optional(),
+  warnings: z.array(z.string()).optional(),
+  reviewThreadsError: z.string().optional(),
+  fetchedAt: z.string().min(1),
+});
+export type PrFeedbackResult = z.output<typeof PrFeedbackResultSchema>;
+
+/**
+ * 通用外部插件工作区侧栏徽标（读取自 `workspace.metadata["paseo.externalBadges"]`）：
+ * 允许任意第三方插件通过标准 metadata 协议在多仓与单仓侧栏渲染最多 2 枚状态徽标，并可选点击打开工作区插件面板。
+ */
+export const EXTERNAL_WORKSPACE_BADGES_METADATA_KEY = "paseo.externalBadges";
+export const MAX_EXTERNAL_WORKSPACE_BADGES = 2;
+const MAX_EXTERNAL_BADGE_PLUGIN_ID_LENGTH = 64;
+const MAX_EXTERNAL_BADGE_LABEL_LENGTH = 60;
+const MAX_EXTERNAL_BADGE_TOOLTIP_LENGTH = 120;
+const EXTERNAL_BADGE_ICON_REGEX = /^[A-Za-z][A-Za-z0-9-]{0,40}$/;
+const EXTERNAL_BADGE_PANEL_ID_REGEX = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/i;
+
+export const ExternalWorkspaceBadgeToneSchema = z.enum(["neutral", "info", "good", "warn", "bad"]);
+export type ExternalWorkspaceBadgeTone = z.output<typeof ExternalWorkspaceBadgeToneSchema>;
+
+export const ExternalWorkspaceBadgeSchema = z.object({
+  pluginId: z.string().trim().min(1).max(MAX_EXTERNAL_BADGE_PLUGIN_ID_LENGTH),
+  label: z.string().trim().min(1).max(MAX_EXTERNAL_BADGE_LABEL_LENGTH + 1),
+  tone: ExternalWorkspaceBadgeToneSchema.default("neutral"),
+  icon: z.string().regex(EXTERNAL_BADGE_ICON_REGEX).optional(),
+  tooltip: z.string().trim().min(1).max(MAX_EXTERNAL_BADGE_TOOLTIP_LENGTH).optional(),
+  panelId: z.string().regex(EXTERNAL_BADGE_PANEL_ID_REGEX).optional(),
+});
+export type ExternalWorkspaceBadge = z.output<typeof ExternalWorkspaceBadgeSchema>;
+
+/** 校验外部徽标声明的限定面板 ID（`plugin-id/panel-id`），拦截任意注入或非法字符。 */
+export function isValidExternalWorkspacePanelId(panelId: unknown): panelId is string {
+  return typeof panelId === "string" && EXTERNAL_BADGE_PANEL_ID_REGEX.test(panelId);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * 从工作区 metadata 提取并归一化通用外部徽标数组：
+ * - 读取 `metadata["paseo.externalBadges"]`（必须为普通对象，非数组/null）；
+ * - 按 `pluginId` 标准字典序确定性排序，过滤空/畸形项并清洗非法字段；
+ * - label 超 60 字符截断并追加 `…`，tooltip 截断至 `<= 120` 字符，上限保留前 2 枚防侧栏溢出。
+ */
+export function extractExternalWorkspaceBadges(metadata: unknown): ExternalWorkspaceBadge[] {
+  if (!isPlainRecord(metadata)) {
+    return [];
+  }
+  const rawMap = metadata[EXTERNAL_WORKSPACE_BADGES_METADATA_KEY];
+  if (!isPlainRecord(rawMap)) {
+    return [];
+  }
+
+  const normalizedEntries: Array<{ readonly pluginId: string; readonly rawValue: unknown }> = [];
+  for (const [rawPluginId, rawValue] of Object.entries(rawMap)) {
+    const pluginId = rawPluginId.trim();
+    if (!pluginId || pluginId.length > MAX_EXTERNAL_BADGE_PLUGIN_ID_LENGTH) {
+      continue;
+    }
+    normalizedEntries.push({ pluginId, rawValue });
+  }
+
+  // 按 pluginId 字典序确定性排序，保证 groupBy 序列化键稳定不抖动
+  normalizedEntries.sort((a, b) => (a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0));
+
+  const badges: ExternalWorkspaceBadge[] = [];
+  const seenPluginIds = new Set<string>();
+
+  for (const { pluginId, rawValue } of normalizedEntries) {
+    if (badges.length >= MAX_EXTERNAL_WORKSPACE_BADGES) {
+      break;
+    }
+    if (seenPluginIds.has(pluginId) || !isPlainRecord(rawValue)) {
+      continue;
+    }
+
+    const rawLabel = typeof rawValue.label === "string" ? rawValue.label.trim() : "";
+    if (!rawLabel) {
+      continue;
+    }
+    const label =
+      rawLabel.length > MAX_EXTERNAL_BADGE_LABEL_LENGTH
+        ? `${rawLabel.slice(0, MAX_EXTERNAL_BADGE_LABEL_LENGTH)}…`
+        : rawLabel;
+
+    const parsedTone = ExternalWorkspaceBadgeToneSchema.safeParse(rawValue.tone);
+    const tone: ExternalWorkspaceBadgeTone = parsedTone.success ? parsedTone.data : "neutral";
+
+    const rawIcon = typeof rawValue.icon === "string" ? rawValue.icon.trim() : "";
+    const icon = rawIcon && EXTERNAL_BADGE_ICON_REGEX.test(rawIcon) ? rawIcon : undefined;
+
+    const rawTooltip = typeof rawValue.tooltip === "string" ? rawValue.tooltip.trim() : "";
+    const tooltip = rawTooltip
+      ? rawTooltip.length > MAX_EXTERNAL_BADGE_TOOLTIP_LENGTH
+        ? rawTooltip.slice(0, MAX_EXTERNAL_BADGE_TOOLTIP_LENGTH)
+        : rawTooltip
+      : undefined;
+
+    const rawPanelId = typeof rawValue.panelId === "string" ? rawValue.panelId.trim() : "";
+    const panelId = rawPanelId && EXTERNAL_BADGE_PANEL_ID_REGEX.test(rawPanelId) ? rawPanelId : undefined;
+
+    const candidate: ExternalWorkspaceBadge = {
+      pluginId,
+      label,
+      tone,
+      ...(icon ? { icon } : {}),
+      ...(tooltip ? { tooltip } : {}),
+      ...(panelId ? { panelId } : {}),
+    };
+
+    const validated = ExternalWorkspaceBadgeSchema.safeParse(candidate);
+    if (validated.success) {
+      seenPluginIds.add(pluginId);
+      badges.push(validated.data);
+    }
+  }
+
+  return badges;
+}

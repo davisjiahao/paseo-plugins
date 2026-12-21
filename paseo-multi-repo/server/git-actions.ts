@@ -874,6 +874,42 @@ async function executePushStepLocked( // 在仓锁内执行显式单分支快进
   } // 结束推送执行
 } // 结束 executePushStepLocked
 
+const REFERENCE_REPO_WRITE_REJECT_MESSAGE = "只读契约参考仓（reference / detached HEAD），禁止执行修改、暂存、提交或推送操作";
+const REFERENCE_REPO_BATCH_SKIP_MESSAGE = "只读契约参考仓（reference / detached HEAD），已安全跳过批量提交";
+
+function buildReferenceRepoRejectedOutput(
+  action: GitActionOutput["action"],
+  repoId: string,
+): GitActionOutput {
+  if (action === "commit") {
+    return {
+      ok: false,
+      action,
+      repoId,
+      commit: { ok: false, code: "NOTHING_TO_COMMIT", error: REFERENCE_REPO_WRITE_REJECT_MESSAGE },
+      code: "NOTHING_TO_COMMIT",
+      error: REFERENCE_REPO_WRITE_REJECT_MESSAGE,
+    };
+  }
+  if (action === "push") {
+    return {
+      ok: false,
+      action,
+      repoId,
+      push: { ok: false, code: "PUSH_CONFIG_UNSUPPORTED", error: REFERENCE_REPO_WRITE_REJECT_MESSAGE },
+      code: "PUSH_CONFIG_UNSUPPORTED",
+      error: REFERENCE_REPO_WRITE_REJECT_MESSAGE,
+    };
+  }
+  return {
+    ok: false,
+    action,
+    repoId,
+    code: "INVALID_PATH",
+    error: REFERENCE_REPO_WRITE_REJECT_MESSAGE,
+  };
+}
+
 /**
  * 在仓锁内执行单仓 Commit / Amend 逻辑（供 `executeGitAction(commit)` 与 `executeBatchCommit` 复用）。
  */
@@ -886,12 +922,22 @@ async function executeCommitStepLocked( // 在仓锁内执行单仓提交并回�
   opts?: GitActionExecutionOptions, // 可选环境与超时配置
 ): Promise<{
   ok: boolean;
+  skipped?: boolean;
   sha?: string;
   shortSha?: string;
   prunedReviewedCount?: number;
   code?: GitActionErrorCode;
   error?: string;
 }> { // 返回结构化 Commit 分步结果
+  // W3：锁内纵深防御，严禁在只读契约参考仓（detached HEAD）产生孤立提交
+  if (repo.role === "reference") {
+    return {
+      ok: false,
+      skipped: true,
+      code: "NOTHING_TO_COMMIT",
+      error: REFERENCE_REPO_WRITE_REJECT_MESSAGE,
+    };
+  }
   const gitOpts = { env: opts?.env, timeoutMs: opts?.timeoutMs ?? GIT_WRITE_TIMEOUT_MS }; // 组装写操作选项
 
   try { // 改动原因：将前置状态读取与 Amend 探针全部纳入独立 try/catch（P1-03）；业务背景：防止批量提交中某仓状态读取超时/失败抛穿循环并丢失前序 SHA 与广播；影响范围：executeCommitStepLocked / executeBatchCommit
@@ -980,6 +1026,11 @@ export async function executeGitAction( // 单仓 Git 写操作统一入口
 
   const targetRepo = repo; // 收窄为非空子仓绑定
 
+  // W3：锁前强拦截只读契约参考仓的所有写动作，杜绝在 detached HEAD 写入或提交
+  if (targetRepo.role === "reference") {
+    return buildReferenceRepoRejectedOutput(input.action, targetRepo.id);
+  }
+
   // 2. 涉及 path 的 6 类操作前置执行安全叶子路径校验（拒目录与越界祖先，放行叶子 symlink）
   if ("path" in input) { // 仅对带 path 参数的 6 类文件/Hunk 写动作执行路径检查
     try { // 校验父目录 realpath 边界且拒绝目录本身
@@ -1000,6 +1051,7 @@ export async function executeGitAction( // 单仓 Git 写操作统一入口
     const wt = targetRepo.worktreePath; // 当前子仓物理工作树路径
 
     // 改动原因：取得写锁后再次严格刷新并复验双向工作树身份与子仓绑定一致性（P1-01）；业务背景：消除等待仓锁期间工作树被替换、宿主目录变更或绑定失效的 TOCTOU 窗口；影响范围：executeGitAction
+    let lockedRepoBinding: RepoBinding;
     try { // 锁内复验最新宿主绑定与双向工作树身份
       const lockedLoaded = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId, { strictRefresh: true }); // 锁内严格刷新最新权威元数据
       await verifyWorkspaceOwnership({ directory: lockedLoaded.workspaceDirectory }, lockedLoaded.meta, opts?.baseDir, { requireExistingRepoIds: [targetRepo.id] }); // 锁内再次核验完整物理边界与双向工作树身份
@@ -1013,6 +1065,7 @@ export async function executeGitAction( // 单仓 Git 写操作统一入口
           error: `锁内归属复验失败：子仓 (${targetRepo.id}) 绑定已失效或发生变化`, // 中文说明
         }; // 结束锁内失配返回
       } // 结束绑定一致性比对
+      lockedRepoBinding = lockedRepo;
     } catch (err) { // 锁内刷新失败或双向身份核验失败立即拒绝且零写入
       return { // 返回受控 WORKSPACE_NOT_FOUND
         ok: false, // 失败
@@ -1022,6 +1075,11 @@ export async function executeGitAction( // 单仓 Git 写操作统一入口
         error: sanitizeGitErrorMessage(err instanceof Error ? err.message : `锁内工作区归属复验失败 (${input.workspaceId})`), // 脱敏详情
       }; // 结束锁内校验失败返回
     } // 结束锁内归属复验
+
+    // W3：锁内再次复核参考仓角色，防止锁前到锁内期间角色变更造成 TOCTOU 越权写入
+    if (lockedRepoBinding.role === "reference") {
+      return buildReferenceRepoRejectedOutput(input.action, lockedRepoBinding.id);
+    }
 
     try { // 捕获锁内意外 Git 异常并统一分类脱敏
       if (input.action === "stageFile" || input.action === "unstageFile" || input.action === "discardFile") { // 分支 A：3 类文件级写操作
@@ -1228,7 +1286,7 @@ export async function executeGitAction( // 单仓 Git 写操作统一入口
       } // 结束 Hunk 级 3 类动作
 
       if (input.action === "commit") { // 分支 C：单仓提交（支持未推 Amend 与分步 Commit & Push）
-        const commitStep = await executeCommitStepLocked(paseo, input.workspaceId, targetRepo, input.message, input.amend, opts); // 先执行本地提交步骤
+        const commitStep = await executeCommitStepLocked(paseo, input.workspaceId, lockedRepoBinding, input.message, input.amend, opts); // 先执行本地提交步骤
         if (!commitStep.ok) { // 提交失败直接返回结构化失败（不触发 Push）
           return { // 返回提交失败报文
             ok: false, // 整体失败
@@ -1346,10 +1404,24 @@ export async function executeBatchCommit( // 跨仓批量提交统一入口
   let failedCount = 0; // 统计失败子仓数
 
   for (const repo of uniqueRepos) { // 按去重后顺序逐仓独立执行
+    // W3：只读契约参考仓（reference / detached HEAD）安全跳过批量提交，严禁在 detached HEAD 上误提交
+    if (repo.role === "reference") {
+      failedCount++;
+      results.push({
+        repoId: repo.id,
+        alias: repo.alias,
+        ok: false,
+        skipped: true,
+        code: "NOTHING_TO_COMMIT",
+        error: REFERENCE_REPO_BATCH_SKIP_MESSAGE,
+      });
+      continue;
+    }
     let step: Awaited<ReturnType<typeof executeCommitStepLocked>>; // 承接单仓提交结果
     try { // P1-03 + P1-01：每仓拿锁后先复验最新绑定与双向工作树身份，失败独立归类不丢失前序仓 SHA 且确保当前后仓零写入
       step = await withRepoLock(repo.repoRoot, async () => { // 每仓独立获取自身仓锁
         // 改动原因：批量提交逐仓拿锁后复验最新宿主绑定与双向工作树身份（P1-01）；业务背景：防止前仓提交后、后仓写前发生绑定失效、刷新失败或目录替换导致后仓误写；影响范围：executeBatchCommit
+        let lockedRole = repo.role;
         try { // 锁内严格刷新并校验当前子仓归属
           const lockedLoaded = await readWorkspaceMultiRepoMeta(paseo, input.workspaceId, { strictRefresh: true }); // 锁内严格刷新最新元数据与宿主目录
           await verifyWorkspaceOwnership({ directory: lockedLoaded.workspaceDirectory }, lockedLoaded.meta, opts?.baseDir, { requireExistingRepoIds: [repo.id] }); // 锁内再次核验工作区与当前子仓双向身份
@@ -1357,6 +1429,7 @@ export async function executeBatchCommit( // 跨仓批量提交统一入口
           if (!lockedRepo || lockedRepo.repoRoot !== repo.repoRoot || lockedRepo.worktreePath !== repo.worktreePath) { // 绑定变更或子仓已移除
             throw new GitActionError("WORKSPACE_NOT_FOUND", `锁内归属复验失败：子仓 (${repo.id}) 绑定已失效或发生变化`); // 以受控码拒绝后仓写入
           } // 结束绑定一致性比对
+          lockedRole = lockedRepo.role;
         } catch (ownershipErr) { // 锁内归属或刷新失败统一归类为 WORKSPACE_NOT_FOUND 且后仓零写入
           if (ownershipErr instanceof GitActionError) throw ownershipErr; // 保留已有受控错误
           throw new GitActionError( // 包装为受控 WORKSPACE_NOT_FOUND
@@ -1364,7 +1437,15 @@ export async function executeBatchCommit( // 跨仓批量提交统一入口
             ownershipErr instanceof Error ? ownershipErr.message : `锁内工作区归属复验失败 (${input.workspaceId})`, // 原始原因（由 GitActionError 统一脱敏）
           ); // 结束包装
         } // 结束锁内归属复验
-        return executeCommitStepLocked(paseo, input.workspaceId, repo, input.message, false, opts); // 复验通过后执行常规非 amend 非 push 提交
+        if (lockedRole === "reference") {
+          return {
+            ok: false,
+            skipped: true,
+            code: "NOTHING_TO_COMMIT" as const,
+            error: REFERENCE_REPO_BATCH_SKIP_MESSAGE,
+          };
+        }
+        return executeCommitStepLocked(paseo, input.workspaceId, { ...repo, role: lockedRole }, input.message, false, opts); // 复验通过后执行常规非 amend 非 push 提交
       }); // 结束单仓执行
     } catch (err) { // 兜底捕获仓锁、锁内归属校验或子步骤未预期异常并归类脱敏
       const { code, message: errMsg } = classifyGitError(err); // 统一分类与凭据脱敏（GitActionError 保留原受控码）
@@ -1385,6 +1466,7 @@ export async function executeBatchCommit( // 跨仓批量提交统一入口
         repoId: repo.id, // 子仓 ID
         alias: repo.alias, // 子仓别名
         ok: false, // 提交失败
+        ...(step.skipped ? { skipped: true } : {}), // W3：锁内参考仓跳过同样透出 skipped 标记，供重试集排除
         code: step.code, // 受控错误码
         error: step.error, // 脱敏错误原因
       }); // 结束失败条目

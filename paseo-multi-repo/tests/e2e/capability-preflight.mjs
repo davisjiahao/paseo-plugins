@@ -50,35 +50,54 @@ export async function inspectCapabilities({ mcpConfigured, listTools, desktopPro
   return result; // 交给 runner 写入 run.json
 } // 结束有界能力预检
 
-export async function listAgentMcpTools(port, signal) { // 在无密码隔离 daemon 上读取真实只读 MCP 工具清单
-  const url = `http://127.0.0.1:${port}/mcp/agents`; // 始终命中本轮临时回环端口
-  const request = async (method, params, id) => { // 共用宿主支持的 stateless JSON-RPC 入口
-    const response = await fetch(url, { // 上游查验由同一信号及时取消
-      method: "POST", signal, // 不调用工具，单纯读协议能力
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" }, // 支持 JSON 和 MCP SSE 回包
-      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }), // 保留关联 ID
-    }); // 结束 HTTP 请求构造
-    if (!response.ok) throw new Error("隔离 MCP 请求失败"); // HTTP 不可用时由预检记录环境阻塞
-    const body = await response.text(); // 解析有限的初始化或工具目录响应
-    const message = response.headers.get("content-type")?.includes("text/event-stream") // 兼容 stateless SSE 格式
-      ? body.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => JSON.parse(line.slice(5))).find((entry) => entry.id === id) // 只取本次请求回包
-      : JSON.parse(body); // 普通 JSON 回包直接解码
-    if (message?.id !== id || !message.result) throw new Error("隔离 MCP 回包缺少请求结果"); // 异常形状视为能力未证实
-    return message.result; // 交给探针验证协议字段
-  }; // 结束 MCP 请求辅助函数
-  await request("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "paseo-e2e-preflight", version: "1" } }, 1); // 使用隔离宿主支持的 stateless 兼容协议
-  const tools = []; // 读取全部分页后计算关键工具数
-  const cursors = new Set(); // 游标重复时立即阻断
-  let cursor; // 第一页使用缺省游标
-  do { // 遍历宿主返回的工具列表
-    const page = await request("tools/list", cursor ? { cursor } : {}, tools.length + 2); // 用当前页请求 ID 绑定回包
-    if (!Array.isArray(page.tools)) throw new Error("隔离 MCP 工具目录格式异常"); // 不把缺失工具清单当作有效回包
-    tools.push(...page.tools.map(({ name }) => name)); // 仅采集工具名
-    cursor = page.nextCursor; // 承接下一页
-    if (cursor && (typeof cursor !== "string" || cursors.has(cursor))) throw new Error("隔离 MCP 工具分页游标无效"); // 防工具目录被截断或循环
-    cursors.add(cursor); // 登记本轮返回的游标
-  } while (cursor); // 无下一页时完成
-  return tools; // 汇报真实 Agent MCP 工具清单
+export async function listAgentMcpTools(port, signal) { // 在无密码隔离 daemon 上读取真实只读 MCP 工具清单（兼容 Paseo 0.21.4+ `/mcp` 与 0.18.x `/mcp/agents`）
+  const candidateUrls = [
+    `http://127.0.0.1:${port}/mcp`,
+    `http://127.0.0.1:${port}/mcp/agents`,
+  ];
+  const probeUrl = async (url) => {
+    const request = async (method, params, id) => { // 共用宿主支持的 stateless JSON-RPC 入口
+      const response = await fetch(url, { // 上游查验由同一信号及时取消
+        method: "POST", signal, // 不调用工具，单纯读协议能力
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" }, // 支持 JSON 和 MCP SSE 回包
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }), // 保留关联 ID
+      }); // 结束 HTTP 请求构造
+      if (!response.ok) {
+        const err = new Error(`隔离 MCP 请求失败 (${response.status})`);
+        err.status = response.status;
+        throw err; // HTTP 不可用时由预检记录环境阻塞
+      }
+      const body = await response.text(); // 解析有限的初始化或工具目录响应
+      const message = response.headers.get("content-type")?.includes("text/event-stream") // 兼容 stateless SSE 格式
+        ? body.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => JSON.parse(line.slice(5))).find((entry) => entry.id === id) // 只取本次请求回包
+        : JSON.parse(body); // 普通 JSON 回包直接解码
+      if (message?.id !== id || !message.result) throw new Error("隔离 MCP 回包缺少请求结果"); // 异常形状视为能力未证实
+      return message.result; // 交给探针验证协议字段
+    }; // 结束 MCP 请求辅助函数
+    await request("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "paseo-e2e-preflight", version: "1" } }, 1); // 使用隔离宿主支持的 stateless 兼容协议
+    const tools = []; // 读取全部分页后计算关键工具数
+    const cursors = new Set(); // 游标重复时立即阻断
+    let cursor; // 第一页使用缺省游标
+    do { // 遍历宿主返回的工具列表
+      const page = await request("tools/list", cursor ? { cursor } : {}, tools.length + 2); // 用当前页请求 ID 绑定回包
+      if (!Array.isArray(page.tools)) throw new Error("隔离 MCP 工具目录格式异常"); // 不把缺失工具清单当作有效回包
+      tools.push(...page.tools.map(({ name }) => name)); // 仅采集工具名
+      cursor = page.nextCursor; // 承接下一页
+      if (cursor && (typeof cursor !== "string" || cursors.has(cursor))) throw new Error("隔离 MCP 工具分页游标无效"); // 防工具目录被截断或循环
+      cursors.add(cursor); // 登记本轮返回的游标
+    } while (cursor); // 无下一页时完成
+    return tools; // 汇报真实 Agent MCP 工具清单
+  };
+  let lastError;
+  for (let i = 0; i < candidateUrls.length; i += 1) {
+    try {
+      return await probeUrl(candidateUrls[i]);
+    } catch (err) {
+      lastError = err;
+      if (err?.status !== 404 || i === candidateUrls.length - 1) throw err;
+    }
+  }
+  throw lastError ?? new Error("隔离 MCP 请求失败");
 } // 结束 MCP 工具探针
 
 export async function probeDesktopDriver(driverPath, context) { // TC22 启动前查验驱动模块及真实连接

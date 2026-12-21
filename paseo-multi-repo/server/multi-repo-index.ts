@@ -1,9 +1,15 @@
 import type { MultiRepoMeta, TopologyChangedEvent } from "../shared/schema"; // 改动原因：引入结构化 TopologyChangedEvent 类型；业务背景：CONTRACT-MRS001-06 扩展事件总线载荷；影响范围：server/multi-repo-index.ts
 import { MultiRepoMetaSchema } from "../shared/schema";
+import { persistWorkspaceMetaWithRollback, withWorkspaceLock } from "./workspace-meta-persistence";
 
 export interface IndexListEntry {
   readonly id: string;
   readonly metadata?: Record<string, unknown> | null;
+}
+
+export interface IndexListWorkspaceHandle {
+  refresh?(): Promise<{ metadata?: Record<string, unknown> | null } | null>;
+  setMetadata?(patch: Record<string, unknown>): Promise<void>;
 }
 
 export interface IndexListPaseoLike {
@@ -14,6 +20,46 @@ export interface IndexListPaseoLike {
       entries: readonly IndexListEntry[];
       pageInfo?: { hasMore?: boolean; nextCursor?: string | null };
     }>;
+    ref?(workspaceId: string): IndexListWorkspaceHandle;
+  };
+}
+
+/**
+ * Phase 2：纯函数将滞留于 `queued` / `creating` 状态的 pendingMembers 原子转为 `interrupted`（绝不自动续跑）。
+ */
+export function reconcileInterruptedPendingMembers(
+  meta: MultiRepoMeta,
+  nowIso: string = new Date().toISOString(),
+): { changed: boolean; meta: MultiRepoMeta } {
+  const pending = meta.pendingMembers;
+  if (!pending || pending.length === 0) {
+    return { changed: false, meta };
+  }
+  let changed = false;
+  const nextPending = pending.map((member) => {
+    if (member.state !== "queued" && member.state !== "creating") {
+      return member;
+    }
+    changed = true;
+    return {
+      ...member,
+      state: "interrupted" as const,
+      failure: member.failure ?? {
+        code: "PROCESS_INTERRUPTED",
+        message: "创建过程因进程中断而中止，请手动重试或移除占位",
+        at: nowIso,
+      },
+    };
+  });
+  if (!changed) {
+    return { changed: false, meta };
+  }
+  return {
+    changed: true,
+    meta: MultiRepoMetaSchema.parse({
+      ...meta,
+      pendingMembers: nextPending,
+    }),
   };
 }
 
@@ -135,7 +181,63 @@ export class MultiRepoIndex {
           cursor = result.pageInfo.nextCursor;
         }
 
-        this.replaceFromScan(collected, scanStartRevision);
+        const publishItems: Array<{ workspaceId: string; meta: MultiRepoMeta }> = [];
+        for (let i = 0; i < collected.length; i++) {
+          const item = collected[i]!;
+          const initialCheck = reconcileInterruptedPendingMembers(item.meta);
+          if (!initialCheck.changed) {
+            publishItems.push(item);
+            continue;
+          }
+          if (typeof paseo.workspaces.ref !== "function") {
+            // 缺少 ref 无法在锁内 strictRefresh，跳过该条旧快照以免污染内存索引
+            continue;
+          }
+          try {
+            let syncedMeta: MultiRepoMeta | null = null;
+            await withWorkspaceLock(item.workspaceId, async () => {
+              const handle = paseo.workspaces.ref!(item.workspaceId);
+              if (typeof handle.refresh !== "function" || typeof handle.setMetadata !== "function") {
+                throw new Error(
+                  `工作区 (${item.workspaceId}) 句柄缺少 refresh/setMetadata，拒绝使用旧分页快照覆盖`,
+                );
+              }
+              const refreshed = await handle.refresh();
+              if (!refreshed) {
+                throw new Error(`工作区 (${item.workspaceId}) strictRefresh 返回空，拒绝覆盖`);
+              }
+              const freshParsed = MultiRepoMetaSchema.safeParse(refreshed.metadata?.multiRepo);
+              if (!freshParsed.success) {
+                throw new Error(`工作区 (${item.workspaceId}) strictRefresh 缺少合法 multiRepo 元数据`);
+              }
+              const freshMeta = freshParsed.data;
+              const reconciled = reconcileInterruptedPendingMembers(freshMeta);
+              if (!reconciled.changed) {
+                syncedMeta = freshMeta;
+                return;
+              }
+              await persistWorkspaceMetaWithRollback(
+                { setMetadata: handle.setMetadata.bind(handle) },
+                freshMeta,
+                reconciled.meta,
+                "warmupInBackground(reconcileInterrupted)",
+              );
+              syncedMeta = reconciled.meta;
+            });
+            if (syncedMeta) {
+              if ((this.mutatedAtRevision.get(item.workspaceId) ?? 0) > scanStartRevision) {
+                this.set(item.workspaceId, syncedMeta);
+              } else {
+                publishItems.push({ workspaceId: item.workspaceId, meta: syncedMeta });
+              }
+            }
+          } catch (err) {
+            console.warn(`[paseo-multi-repo] 启动标记中断 pendingMembers 失败 (${item.workspaceId}):`, err);
+            // 锁内 strictRefresh 或补偿双写失败时严禁将旧分页快照加入 replaceFromScan 发布集
+          }
+        }
+
+        this.replaceFromScan(publishItems, scanStartRevision);
       } catch {
         // 预热失败不阻断正常请求，后续仍可通过有界单次查询与全量列表自愈
       } finally {
