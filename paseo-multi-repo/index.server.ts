@@ -43,6 +43,22 @@ import {
   watchPlanningProgressSubscription, // MRA-002：规划态与建仓进度实时订阅
 } from "./shared/rpc";
 import {
+  appendTeamRunRpc,
+  createBotRpc,
+  createTeamRpc,
+  listBotsAndTeamsRpc,
+  updateBotRpc,
+  updateTeamRpc,
+} from "./shared/bots-teams";
+import {
+  appendLocalTeamRun,
+  createLocalBot,
+  createLocalTeam,
+  loadBotsAndTeamsSnapshot,
+  updateBotEntry,
+  updateLocalTeam,
+} from "./server/bots-teams-store";
+import {
   DEFAULT_MULTI_REPO_SETTINGS,
   MultiRepoMetaSchema,
   type MultiRepoSettings,
@@ -583,6 +599,61 @@ export default function contribute(server: PluginServerContext) {
   // Phase 3：注册按需拉取单仓 PR Checks & Review 评论反馈 RPC（无后台定时轮询）
   handleRpc(getRepoPrFeedbackRpc, async (input, { paseo }) => {
     return getRepoPrFeedback(paseo as unknown as ProvisionerPaseoApi, input);
+  });
+
+  // Bots 与小队聚合读取/本地维护 RPC（只读聚合外部插件并落盘到本插件独立目录，错误出口统一脱敏）
+  handleRpc(listBotsAndTeamsRpc, async () => {
+    try {
+      return await loadBotsAndTeamsSnapshot();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "读取 Bots 与小队快照失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  handleRpc(createBotRpc, async (input) => {
+    try {
+      return await createLocalBot(input);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "创建 Bot 失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  handleRpc(updateBotRpc, async (input) => {
+    try {
+      return await updateBotEntry(input);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "更新 Bot 配置失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  handleRpc(createTeamRpc, async (input) => {
+    try {
+      return await createLocalTeam(input);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "创建小队失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  handleRpc(updateTeamRpc, async (input) => {
+    try {
+      return await updateLocalTeam(input);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "更新小队失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  handleRpc(appendTeamRunRpc, async (input) => {
+    try {
+      return await appendLocalTeamRun(input);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "记录小队运行失败");
+      throw new Error(redactSecrets(msg));
+    }
   });
 
   const mcpReadonlyVerifier = createCachedMcpReadonlyVerifier(); // 改动原因：创建进程级带实例配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：生产 plan 模式按实际 MCP Server 配置实时核验工具只读注解，无法证明者默认剥离；影响范围：index.server.ts

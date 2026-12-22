@@ -123,6 +123,8 @@ export interface UiStoreState {
   /** 顶部工具栏与搜索区是否折叠（持久化保存，折叠后为会话列表腾出更多纵向空间）。 */
   readonly toolbarCollapsed: boolean;
   readonly hostHeaderNavCollapsed: boolean; // 独立保存宿主顶部导航折叠偏好。
+  /** V2：桌面 Web 顶部 36px 图标条最右侧双向切换开关（false=默认视觉收起原生菜单，true=展开原生菜单）。 */
+  readonly hostNativeMenuExpanded: boolean;
   /** 侧栏工作区与会话排序偏好（设备级持久化，默认 `"status"` 按状态排序）。 */
   readonly sidebarSortMode: SidebarSortMode; // 改动原因：默认排序由 default 升级为 status；业务背景：SSF-001 侧栏按状态排序；影响范围：ui-store.ts、RepoSetsScreen.tsx、MultiRepoSidebar.tsx
   /** SSF-001：标记 Web 端是否已完成历史 `"default"` 到 `"status"` 的一次迁移（手选 `"default"` 时保持 `true`）。 */
@@ -156,6 +158,7 @@ function createEmptyState(): UiStoreState {
     // 顶部工具栏默认展开，供用户按需收起（决策 C 已移除 showEmptyWorkspaces 开关）
     toolbarCollapsed: false,
     hostHeaderNavCollapsed: false, // 首次使用仍显示宿主顶部导航。
+    hostNativeMenuExpanded: false, // V2 默认收起原生纵向大菜单，仅展示顶部 36px 全局模块图标条。
     sidebarSortMode: "status", // 改动原因：全新空状态默认按状态排序；业务背景：SSF-001 新默认排序档位；影响范围：createEmptyState
     sidebarSortDefaultMigrated: true, // 改动原因：空状态直接标记已迁移为 true；业务背景：DEC-SSF001-01 消除写出 status/false；影响范围：createEmptyState 与落盘载荷
     singleRepoIsolationMode: "branch-off", // 默认新建 Worktree 分支模式，与既有单仓行为保持安全一致
@@ -419,6 +422,7 @@ function sanitizeState(raw: unknown): UiStoreState {
     // 兼容旧版 localStorage 快照：缺省字段安全回退默认值，旧快照若含冗余字段则自动忽略（决策 D）
     toolbarCollapsed: typeof raw.toolbarCollapsed === "boolean" ? raw.toolbarCollapsed : false,
     hostHeaderNavCollapsed: raw.hostHeaderNavCollapsed === true, // 旧 v1 快照缺少该字段时保持展开。
+    hostNativeMenuExpanded: raw.hostNativeMenuExpanded === true, // 兼容旧快照：缺省默认收起原生菜单。
     sidebarSortMode: migratedSort.sidebarSortMode, // 改动原因：采用内存归一后的排序模式；业务背景：TC-SSF001-02；影响范围：sanitizeState
     sidebarSortDefaultMigrated: migratedSort.sidebarSortDefaultMigrated, // 改动原因：始终置为 true 防止后续普通写盘写出 status/false；业务背景：DEC-SSF001-01；影响范围：sanitizeState
     singleRepoIsolationMode: sanitizeSingleRepoIsolationMode(raw.singleRepoIsolationMode), // 兼容旧 v1 快照与非法枚举值，保留其余全部有效偏好
@@ -839,6 +843,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
     diffWrapLines: patch.diffWrapLines !== undefined ? patch.diffWrapLines : cleaned.diffWrapLines, // 重放或保留磁盘 Diff 折行偏好
     toolbarCollapsed: patch.toolbarCollapsed !== undefined ? patch.toolbarCollapsed : cleaned.toolbarCollapsed, // 重放或保留磁盘工具栏折叠偏好
     hostHeaderNavCollapsed, // 显式保持 Web 专属宿主导航折叠态原样不动
+    hostNativeMenuExpanded: currentState.hostNativeMenuExpanded, // 显式保持 Web 专属原生菜单双向开关态原样不动
     sidebarSortMode, // ui_state 的历史数据不能覆盖内存排序值。
     sidebarSortDefaultMigrated, // 改动原因：保留当前内存迁移标记不被 ui_state 基底覆盖；业务背景：SSF-001；影响范围：applyPendingDevicePatchToBase
     singleRepoIsolationMode: // 重放或保留磁盘单仓隔离模式
@@ -2027,6 +2032,17 @@ export function setHostHeaderNavCollapsed(collapsed: boolean): void { // 显式�
     return { ...prev, hostHeaderNavCollapsed: collapsed }; // 保留其余插件偏好。
   }); // 完成状态提交。
 } // 结束宿主导航状态设置。
+
+export function toggleHostNativeMenuExpanded(): void {
+  setHostNativeMenuExpanded(!currentState.hostNativeMenuExpanded);
+}
+
+export function setHostNativeMenuExpanded(expanded: boolean): void {
+  updateState((prev) => {
+    if (prev.hostNativeMenuExpanded === expanded) return prev;
+    return { ...prev, hostNativeMenuExpanded: expanded };
+  });
+}
 
 /**
  * 切换并持久化侧栏排序偏好（保存即刷新，非法值安全回退 `"status"`；降级态下允许同值重试绕开早退）。

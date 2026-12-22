@@ -19,8 +19,10 @@ const VERIFIED_PASEO_0_18_1_LUCIDE_ICONS = new Set<string>([
   "AlertCircle",
   "AlertTriangle",
   "Archive",
+  "ArrowRight",
   "ArrowUpDown", // 改动原因：追加工具栏侧栏排序快捷按钮图标（Paseo 0.18.1 实时 bundle 已验证）；业务背景：侧栏工具栏紧凑排序入口；影响范围：MultiRepoSidebar.tsx 与客户端图标白名单校验
   "Bot",
+  "Briefcase",
   "Check", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：内联批注草稿保存确认图标；影响范围：客户端图标白名单校验
   "CheckCircle",
   "CheckCircle2",
@@ -32,8 +34,11 @@ const VERIFIED_PASEO_0_18_1_LUCIDE_ICONS = new Set<string>([
   "Circle",
   "CircleAlert",
   "CircleCheck",
+  "Clock",
+  "Compass",
   "Edit2",
   "Ellipsis",
+  "ExternalLink",
   "Eye", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：文件未阅态「标为已阅」入口图标；影响范围：客户端图标白名单校验
   "FileCode",
   "FileDiff",
@@ -50,11 +55,18 @@ const VERIFIED_PASEO_0_18_1_LUCIDE_ICONS = new Set<string>([
   "Minus", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：文件级与 Hunk 级 Unstage 图标；影响范围：客户端图标白名单校验
   "MoreHorizontal",
   "MoveHorizontal",
+  "Network",
+  "PanelLeft",
   "Pencil",
   "Plus",
+  "Puzzle",
   "RefreshCw",
   "Search",
   "Send", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：Fix comments 确认发送与单条重发图标；影响范围：客户端图标白名单校验
+  "Settings",
+  "Settings2",
+  "SlidersHorizontal",
+  "Sparkles",
   "Square",
   "SquareCheck",
   "SquarePen",
@@ -62,6 +74,7 @@ const VERIFIED_PASEO_0_18_1_LUCIDE_ICONS = new Set<string>([
   "TriangleAlert",
   "Undo2", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：已追踪文件与 Hunk Discard 还原图标；影响范围：客户端图标白名单校验
   "Upload", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：独立 Push 与 Commit & Push 图标；影响范围：客户端图标白名单校验
+  "Users",
   "WrapText",
   "X",
 ]);
@@ -205,6 +218,20 @@ function loadLocalPaseoBundleLucideIcons(): Set<string> | null {
 
   for (const bundlePath of bundleFiles) {
     const content = fs.readFileSync(bundlePath, "utf8");
+    // 兼容新版 Paseo bundle（LUCIDE_BASE_NAMES 空格分隔常量字符串）
+    const baseNamesIdx = content.indexOf("AArrowDown AArrowUp");
+    if (baseNamesIdx !== -1) {
+      const quoteEnd = content.indexOf('"', baseNamesIdx);
+      if (quoteEnd > baseNamesIdx) {
+        const icons = new Set(
+          content
+            .slice(baseNamesIdx, quoteEnd)
+            .split(" ")
+            .filter((n) => n && n !== "Icon" && n !== "createLucideIcon"),
+        );
+        if (icons.size > 0) return icons;
+      }
+    }
     const marker = content.indexOf('Object.defineProperty(f,"AArrowUp"');
     if (marker === -1) continue;
     const modStart = content.lastIndexOf("__d(function(", marker);

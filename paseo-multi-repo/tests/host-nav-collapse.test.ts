@@ -79,7 +79,8 @@ test("宿主顶部导航折叠控制器", async (t) => { // 串行共享平台 s
     const states: unknown[] = []; // 记录实际传给插件 UI 的状态。
     const controller = createController({ doc: fixture.doc, getCollapsed: () => false, onStateChange: (state) => states.push(state) }); // 从展开态挂载。
     assert.equal(fixture.styles.get(styleId), initialStyle); // 复用既有 style 节点。
-    assert.match(initialStyle.textContent, /display:\s*none\s*!important/); // 折叠规则应覆盖宿主 display。
+    assert.match(initialStyle.textContent, /position:\s*fixed\s*!important/); // V2：使用视觉隐藏保留活 DOM 可交互性
+    assert.ok(!/display:\s*none/i.test(initialStyle.textContent), "严禁使用 display:none 隐藏宿主导航");
     const collapsedNav = `html[${collapsedAttr}="true"] [data-testid="sidebar-nav-scroll"]`; // 根状态对新旧导航同步生效。
     assert.ok(initialStyle.textContent.includes(`${collapsedNav}, ${collapsedNav} + [data-testid="sidebar-nav-separator"]`)); // 仅隐藏宿主导航及匹配的紧邻分隔线。
     assert.deepEqual(states, [{ available: true, itemCount: 3 }]); // 同步返回可用性和导航数量。

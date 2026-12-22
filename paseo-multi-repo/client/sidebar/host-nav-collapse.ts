@@ -6,7 +6,10 @@ const STYLE_ID = "paseo-multi-repo-host-nav-collapse-style"; // 固定 ID 让控
 const COLLAPSED_ATTR = "data-paseo-multi-repo-host-nav-collapsed"; // 在文档根上维护共享折叠状态。
 const NAV_ITEM_SELECTOR = 'button, [role="button"], a[href], [role="link"]'; // 只读统计可导航的控件。
 const COLLAPSED_NAV = `html[${COLLAPSED_ATTR}="true"] ${NAV_SELECTOR}`; // 让宿主重建的同名导航立即匹配规则。
-const COLLAPSE_RULE = `${COLLAPSED_NAV}, ${COLLAPSED_NAV} + ${DIVIDER_SELECTOR} { display: none !important; }`; // 仅隐藏导航及紧邻的专用分隔线。
+// V2：禁止 display:none !important 导致隐藏节点失活；改用视觉隐藏但 DOM 保持活跃可点击的样式。
+const VISUAL_HIDE_DECLARATIONS =
+  "position: fixed !important; left: -9999px !important; top: 0 !important; width: 1px !important; height: 1px !important; opacity: 0 !important; overflow: hidden !important; pointer-events: none !important; margin: 0 !important; padding: 0 !important; border: 0 !important;";
+const COLLAPSE_RULE = `${COLLAPSED_NAV}, ${COLLAPSED_NAV} + ${DIVIDER_SELECTOR} { ${VISUAL_HIDE_DECLARATIONS} }`; // 仅视觉隐藏导航及紧邻的专用分隔线。
 
 interface HostNavElement { // tsconfig 未启用 DOM 库，只声明控制器用到的能力。
   querySelectorAll(selector: string): { readonly length: number }; // 统计导航条目，无需读取条目内容。

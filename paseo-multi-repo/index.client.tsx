@@ -16,12 +16,14 @@ import {
 import { registerMultiRepoHeaderButtons } from "./client/changes/header-button";
 import { computeNextRepoId, computePrevRepoId } from "./client/changes/repo-quick-strip-model";
 import { RepoSetsScreen } from "./client/settings/RepoSetsScreen";
-import { prewarmHostHeaderNavCollapse } from "./client/sidebar/host-nav-collapse"; // 激活时即可应用宿主导航的折叠样式。
 import { toHostScopedKey } from "./client/sidebar/sidebar-model";
 import { getUiStoreSnapshot, setFocusedRepo } from "./client/store/ui-store"; // 复用侧栏读取的持久化折叠偏好与切仓聚焦同步。
 import { listMultiRepoWorkspacesRpc } from "./shared/rpc";
 import { isValidExternalWorkspacePanelId } from "./shared/schema";
 import { MultiRepoSidebar, navigateAndDismiss } from "./client/sidebar/MultiRepoSidebar";
+import { BotConfigScreen } from "./client/bots/BotConfigScreen";
+import { TeamWorkspaceScreen } from "./client/bots/TeamWorkspaceScreen";
+import { dispatchTeamScreenRoute } from "./client/bots/team-screen-bus";
 import { CreateWorkspaceScreen } from "./client/wizard/CreateWorkspaceScreen";
 import { isMobileOrCompact } from "./shared/layout"; // 改动原因：引入跨端正交布局判定函数（MOB001-T01）；业务背景：供侧边栏头部入口按 layout 分流隐藏重复入口；影响范围：CreateMultiRepoSidebarHeaderItem 与 AiCreateMultiRepoSidebarHeaderItem
 import { MultiRepoPlanningPanel } from "./client/wizard/MultiRepoPlanningPanel";
@@ -33,6 +35,8 @@ export const MULTI_REPO_SIDEBAR_VIEW_ID = "kandev-multi-repo";
 export const MULTI_REPO_CHANGES_PANEL_ID = "multi-repo-changes";
 export const MULTI_REPO_PLANNING_PANEL_ID = "multi-repo-planning";
 export const MULTI_REPO_PLANNING_SCREEN_ID = "multi-repo-planning-screen";
+export const TEAM_WORKSPACE_SCREEN_ID = "team-workspace";
+export const BOT_CONFIG_SCREEN_ID = "bot-config";
 
 // 跨插件实例（contribute 重评估/热重载）保留进行中的自动跳转意图，避免宿主切回栈顶时 cleanup 清空定时器导致开面板中断
 const PENDING_PLANNING_NAV_KEY = "__paseoMultiRepoPendingPlanningNav";
@@ -496,6 +500,32 @@ export default function contribute(client: PluginClientContext) {
         client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } }); // 先携带 entry=ai 跳转向导，抛错时不触达下方 dismiss
         if (isMobileOrCompact(props.layout)) props.dismiss?.(); // 仅移动/紧凑端在同步跳转无抛错后调用 dismiss 收起抽屉 1 次
       }} // 结束 #2 AI 建区导航包装
+      onOpenTeamScreen={(teamId, tab) => {
+        clearPendingPlanningTimers();
+        // V3 P1-2 / V5 P1-3：按当前宿主 ID 与平台活跃态定向判定，原生端保守走 openScreen 防止更新隐藏页
+        const syncedInPlace = dispatchTeamScreenRoute(
+          { teamId, tab },
+          {
+            hostId: readClientExplicitHostId(),
+            platform: props.layout?.platform,
+          },
+        );
+        if (!syncedInPlace) {
+          client.openScreen({
+            screenId: TEAM_WORKSPACE_SCREEN_ID,
+            params: tab ? { teamId, tab } : { teamId },
+          });
+        }
+        if (isMobileOrCompact(props.layout)) props.dismiss?.();
+      }}
+      onOpenBotConfigScreen={(botId) => {
+        clearPendingPlanningTimers();
+        client.openScreen({
+          screenId: BOT_CONFIG_SCREEN_ID,
+          params: { botId },
+        });
+        if (isMobileOrCompact(props.layout)) props.dismiss?.();
+      }}
       onOpenChangesPanel={openChangesPanel}
       onOpenPlanningPanel={openPlanningPanel}
       onOpenExternalPanel={(workspaceId, hostId, panelId, workspaceRef) => {
@@ -717,6 +747,35 @@ export default function contribute(client: PluginClientContext) {
     Component: MultiRepoPlanningScreenView,
   });
 
+  const TeamWorkspaceScreenView = (props: PluginScreenProps) => {
+    bindInstanceHostId(props.host?.id);
+    return (
+      <TeamWorkspaceScreen
+        {...props}
+        onOpenBotConfig={(botId) => {
+          client.openScreen({ screenId: BOT_CONFIG_SCREEN_ID, params: { botId } });
+        }}
+      />
+    );
+  };
+
+  const BotConfigScreenView = (props: PluginScreenProps) => {
+    bindInstanceHostId(props.host?.id);
+    return <BotConfigScreen {...props} />;
+  };
+
+  const disposeTeamWorkspaceScreen = client.addScreen({
+    id: TEAM_WORKSPACE_SCREEN_ID,
+    title: "小队工作台",
+    Component: TeamWorkspaceScreenView,
+  });
+
+  const disposeBotConfigScreen = client.addScreen({
+    id: BOT_CONFIG_SCREEN_ID,
+    title: "Bot 配置",
+    Component: BotConfigScreenView,
+  });
+
   const disposeChangesPanel = client.addWorkspacePanel({
     id: MULTI_REPO_CHANGES_PANEL_ID,
     title: "Multi-Repo Changes",
@@ -740,9 +799,12 @@ export default function contribute(client: PluginClientContext) {
   );
 
   // Paseo 0.22 contribute(server) 无 server.paseo；挂载即发非阻塞空载 RPC 让服务端捕获 paseo 句柄（0 工作区或停留在其他插件页同样生效）
-  void client.rpc(listMultiRepoWorkspacesRpc, { workspaceIds: [] }).catch(() => {});
+  if (typeof client.rpc === "function") {
+    void client.rpc(listMultiRepoWorkspacesRpc, { workspaceIds: [] }).catch(() => {});
+  }
 
-  const releaseHostNavPrewarm = prewarmHostHeaderNavCollapse(getUiStoreSnapshot().hostHeaderNavCollapsed); // 在同步激活返回前应用折叠，侧栏挂载即可接手。
+  // V2：宿主导航视觉隐藏由侧栏单一 createHostNavRailController 统一管控，不再预注入独立 prewarm 避免双 <style> 冲突
+  const releaseHostNavPrewarm = () => {};
 
   // 若宿主在跳转途中触发了旧插件实例卸载并重新调用 contribute(client)，仅同一宿主的新实例接力未过期且尚未完成的规划面板导航
   const pendingNav = getPendingPlanningNavigation();
@@ -766,6 +828,8 @@ export default function contribute(client: PluginClientContext) {
     releaseHostNavPrewarm(); // 未挂载侧栏时卸载清除预热，已交接时由侧栏释放。
     disposeHeaderButtons();
     disposePlanningPanel();
+    disposeBotConfigScreen();
+    disposeTeamWorkspaceScreen();
     disposePlanningScreen();
     disposeChangesPanel();
     disposePrevRepoCommand();

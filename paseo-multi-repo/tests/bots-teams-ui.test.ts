@@ -1,0 +1,1293 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import test, { after } from "node:test";
+import type { ReactNode } from "react";
+import {
+  appendLocalTeamRun,
+  buildDefaultTeamEdges,
+  createLocalBot,
+  createLocalTeam,
+  loadBotsAndTeamsSnapshot,
+  updateBotEntry,
+  updateLocalTeam,
+} from "../server/bots-teams-store";
+import {
+  buildEffectiveBotsAndSessions,
+  collectManagedBotWorkspaceDirs,
+  deriveTeamTopology,
+  isLocalManagedBotWorkspace,
+  resolveBotFullConfigTarget,
+  sortBotsWithPinnedSystem,
+  type BotOwnedSessionsBucket,
+  type BotSessionItem,
+} from "../client/sidebar/bots-teams-model";
+import type { BotEntry, TeamEntry } from "../shared/bots-teams";
+import type { AgentLike, AgentTreeNode, UnifiedWorkspaceEntry, WorkspaceLike } from "../client/sidebar/sidebar-model";
+
+const testStubDir = mkdtempSync(join(tmpdir(), "paseo-bots-ui-stubs-"));
+const writeTopLevelStub = (name: string, content: string) => {
+  const filePath = join(testStubDir, name);
+  writeFileSync(filePath, content, "utf8");
+  return pathToFileURL(filePath).href;
+};
+const stateSlotsKey = "__PASEO_BOTS_UI_STATE_SLOTS__";
+const stateCursorKey = "__PASEO_BOTS_UI_STATE_CURSOR__";
+const reactStubUrl = writeTopLevelStub(
+  "react-stub.ts",
+  [
+    "const g = globalThis as Record<string, any>;",
+    "export function useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {",
+    `  const slots = (g[${JSON.stringify(stateSlotsKey)}] ??= []) as any[];`,
+    `  const idx = ((g[${JSON.stringify(stateCursorKey)}] ??= 0) as number);`,
+    `  g[${JSON.stringify(stateCursorKey)}] = idx + 1;`,
+    "  if (!(idx in slots)) slots[idx] = typeof init === 'function' ? (init as () => T)() : init;",
+    "  const setState = (next: T | ((prev: T) => T)) => {",
+    "    slots[idx] = typeof next === 'function' ? (next as (prev: T) => T)(slots[idx]) : next;",
+    "  };",
+    "  return [slots[idx] as T, setState];",
+    "}",
+    "export default { useState };",
+  ].join("\n"),
+);
+const jsxRuntimeUrl = writeTopLevelStub(
+  "jsx-runtime-stub.ts",
+  [
+    "export const Fragment = Symbol.for('react.fragment');",
+    "export function jsx(type: unknown, props: Record<string, unknown> | null, key?: string) {",
+    "  return { type, key: key ?? null, props: props ?? {} };",
+    "}",
+    "export const jsxs = jsx;",
+    "export const jsxDEV = jsx;",
+  ].join("\n"),
+);
+// 统一 react-native stub（覆盖 host-nav-rail 与 BotsAndTeamsSidebarSection），避免 Node CJS pathCache 复用裁剪版 stub
+const rnUnifiedStubUrl = writeTopLevelStub(
+  "rn-stub.ts",
+  [
+    "export const Platform = { get OS(): 'web' | 'ios' | 'android' { return ((globalThis as any).__PASEO_TEST_PLATFORM_OS__ ?? 'web'); } };",
+    "export const Linking = { async openURL(url: string) { (globalThis as any).__PASEO_TEST_OPENED_URLS__?.push(url); } };",
+    "export const Pressable = function Pressable(props: Record<string, unknown>) { return { type: 'Pressable', props }; };",
+    "export const Text = function Text(props: Record<string, unknown>) { return { type: 'Text', props }; };",
+    "export const View = function View(props: Record<string, unknown>) { return { type: 'View', props }; };",
+    "export const StyleSheet = { create: <T,>(s: T): T => s };",
+    "export const Animated = { Value: class { constructor(public v: number) {} interpolate() { return 0; } }, View: 'AnimatedView', loop: () => ({ start() {}, stop() {} }), timing: () => ({}) };",
+    "export const Easing = { linear: () => 0 };",
+  ].join("\n"),
+);
+const uiStubUrl = writeTopLevelStub(
+  "ui-stub.ts",
+  "export const Icon = function Icon(props: Record<string, unknown>) { return { type: 'Icon', props }; };\n",
+);
+const hooks = registerHooks({
+  resolve(specifier, _context, nextResolve) {
+    if (specifier === "react-native") return { url: rnUnifiedStubUrl, shortCircuit: true };
+    if (specifier === "react") return { url: reactStubUrl, shortCircuit: true };
+    if (specifier === "react/jsx-runtime" || specifier === "react/jsx-dev-runtime") {
+      return { url: jsxRuntimeUrl, shortCircuit: true };
+    }
+    if (specifier === "@getpaseo/plugin/client/ui") return { url: uiStubUrl, shortCircuit: true };
+    return nextResolve(specifier, _context);
+  },
+});
+after(async () => {
+  hooks.deregister();
+  await rm(testStubDir, { recursive: true, force: true });
+});
+
+test("Bots 与小队聚合存储：PASEO_HOME 隔离、独立 Bot 目录创建、跨插件去重脱敏与本地增改", async () => {
+  const fakeHome = await mkdtemp(join(tmpdir(), "paseo-bots-teams-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  try {
+    process.env.PASEO_HOME = fakeHome;
+    const pbDir = join(fakeHome, "plugin-settings", "paseo-bots");
+    const paDir = join(fakeHome, "plugin-data", "personal-assistants");
+    await mkdir(pbDir, { recursive: true });
+    await mkdir(paDir, { recursive: true });
+
+    const pbJson = JSON.stringify(
+      {
+        values: {
+          bots: [
+            {
+              id: "bot-dispatcher01",
+              name: "总控调度台",
+              title: "研发总控调度台",
+              soul: "负责统一任务分流",
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              pinned: true,
+              apiKey: "sk-secret-must-never-leak",
+            },
+            {
+              id: "bot-archived",
+              name: "已归档机器人",
+              archived: true,
+            },
+          ],
+          groups: [
+            {
+              id: "grp-1",
+              name: "老插件小队",
+              leadId: "bot-dispatcher01",
+              memberIds: ["bot-dispatcher01"],
+              instructions: "保持只读聚合",
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    );
+    const paAssistantsJson = JSON.stringify(
+      [
+        {
+          id: "pa-dispatcher-uuid",
+          name: "总控调度台",
+          role: "主调度助手",
+          delegationNote: "自动派发任务",
+          primary: true,
+          color: "#4F8EF7",
+          privateMcp: { secretToken: "tok_top_secret" },
+        },
+        {
+          id: "pa-qa-uuid",
+          name: "QA Agent",
+          role: "自动化回归验证",
+          color: "#2F9E66",
+        },
+      ],
+      null,
+      2,
+    );
+
+    const pbPath = join(pbDir, "bots.json");
+    const paPath = join(paDir, "assistants.json");
+    await writeFile(pbPath, pbJson, "utf8");
+    await writeFile(paPath, paAssistantsJson, "utf8");
+
+    // 1. 不传 options 时自动遵循 process.env.PASEO_HOME 隔离，绝不污染真实 ~/.paseo
+    const snap1 = await loadBotsAndTeamsSnapshot();
+    assert.equal(snap1.sourcesDetected.paseoBots, true);
+    assert.equal(snap1.sourcesDetected.personalAssistants, true);
+    assert.equal(snap1.bots.length, 2, "已归档 Bot 必须过滤且同名总控调度台合并为 1 条");
+    const dispatcher = snap1.bots.find((b) => b.name === "总控调度台")!;
+    assert.equal(dispatcher.paseoBotsId, "bot-dispatcher01");
+    assert.equal(dispatcher.personalAssistantId, "pa-dispatcher-uuid");
+    assert.equal(dispatcher.isSystem, true);
+    const serialized = JSON.stringify(snap1);
+    assert.ok(!serialized.includes("sk-secret-must-never-leak"), "严禁透传外部 apiKey");
+    assert.ok(!serialized.includes("tok_top_secret"), "严禁透传外部 privateMcp secretToken");
+
+    // 2. 修改聚合外部 Bot 仅写本地 override，绝不篡改外部插件文件
+    const { bot: updatedDispatcher } = await updateBotEntry({
+      id: dispatcher.id,
+      subtitle: "自动派发任务（已定制）",
+    });
+    assert.equal(updatedDispatcher.subtitle, "自动派发任务（已定制）");
+    assert.equal(await readFile(pbPath, "utf8"), pbJson, "外部 paseo-bots 文件必须原样不动");
+    assert.equal(await readFile(paPath, "utf8"), paAssistantsJson, "外部 personal-assistants 文件必须原样不动");
+
+    // 3. 新建本地 Bot 自动在 <PASEO_HOME>/plugin-data/paseo-multi-repo/bots/<botId> 创建独立真实目录并写入 workspaceDir
+    const { bot: crBot } = await createLocalBot({
+      name: "CR Reviewer",
+      subtitle: "代码审查",
+      accentColor: "#D97706",
+    });
+    assert.equal(crBot.source, "local");
+    assert.equal(crBot.badgeText, "CR");
+    assert.ok(crBot.workspaceDir, "新建本地 Bot 必须写入 workspaceDir");
+    assert.equal(crBot.workspaceDir, join(fakeHome, "plugin-data", "paseo-multi-repo", "bots", crBot.id));
+    const dirStat = await stat(crBot.workspaceDir!);
+    assert.equal(dirStat.isDirectory(), true, "新建本地 Bot 必须真实落盘创建独立目录");
+
+    // 4. 新建小队（流水线模式自动生成串联边）& 切换 review-loop
+    const { team } = await createLocalTeam({
+      name: "研发交付小队",
+      description: "实现、评审、验收闭环",
+      leadBotId: dispatcher.id,
+      memberBotIds: [dispatcher.id, crBot.id, "pa-qa-uuid"],
+      topologyMode: "pipeline",
+    });
+    assert.equal(team.edges.length, 2, "3 成员流水线模式应自动生成 2 条串联边");
+    const { team: reviewTeam } = await updateLocalTeam({ id: team.id, topologyMode: "review-loop" });
+    assert.equal(reviewTeam.edges.length, 4, "3 成员 review-loop 应生成 4 条派发/评审边");
+
+    // 5. 追加小队运行记录
+    const { run, snapshot: snapAfterRun } = await appendLocalTeamRun({
+      teamId: team.id,
+      title: "核验 V2 Bots 与小队交互",
+      status: "running",
+      agentId: "ag-team-1",
+      memberIds: team.memberBotIds,
+      summary: "已派发至 3 成员",
+    });
+    assert.equal(run.teamId, team.id);
+    assert.ok(snapAfterRun.runs.some((r) => r.id === run.id));
+
+    // 6. 干净隔离 PASEO_HOME（无外部插件）自动落盘默认置顶「总控调度台」及真实工作目录
+    const emptyHome = await mkdtemp(join(tmpdir(), "paseo-bots-empty-"));
+    try {
+      const emptySnap = await loadBotsAndTeamsSnapshot({ paseoHome: emptyHome });
+      const defaultDispatcher = emptySnap.bots.find((b) => b.id === "bot-system-dispatcher");
+      assert.ok(defaultDispatcher && defaultDispatcher.isSystem, "空 PASEO_HOME 必须提供默认置顶总控调度台");
+      assert.equal(
+        defaultDispatcher.workspaceDir,
+        join(emptyHome, "plugin-data", "paseo-multi-repo", "bots", "bot-system-dispatcher"),
+      );
+      assert.equal((await stat(defaultDispatcher.workspaceDir!)).isDirectory(), true);
+    } finally {
+      await rm(emptyHome, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("V4 Bots 会话归属模型：.paseo-chat 100% 无损归属总控调度台、多会话独立归属目标 Bot、工作区消费侧过滤", () => {
+  const bots: BotEntry[] = [
+    {
+      id: "bot-local-cr",
+      name: "CR Reviewer",
+      subtitle: "代码审查",
+      instructions: "",
+      accentColor: "#D97706",
+      badgeText: "CR",
+      pinned: false,
+      isSystem: false,
+      archived: false,
+      source: "local",
+      workspaceDir: "/tmp/paseo-home/plugin-data/paseo-multi-repo/bots/bot-local-cr",
+      createdAt: "",
+      updatedAt: "",
+    },
+    {
+      id: "bot-dispatcher01",
+      name: "总控调度台",
+      subtitle: "自动派发任务",
+      instructions: "",
+      accentColor: "#4F8EF7",
+      badgeText: "总控",
+      pinned: true,
+      isSystem: true,
+      archived: false,
+      source: "paseo-bots",
+      paseoBotsId: "bot-dispatcher01",
+      workspaceDir: "/tmp/paseo-home/plugin-data/paseo-bots/shared/Bots/bot-dispatcher01",
+      createdAt: "",
+      updatedAt: "",
+    },
+  ];
+
+  const sorted = sortBotsWithPinnedSystem(bots);
+  assert.equal(sorted[0]!.id, "bot-dispatcher01", "置顶系统 Bot 总控调度台必须排在首位");
+
+  const mkNode = (id: string, title: string, status: AgentLike["status"], wsId: string): AgentTreeNode<AgentLike> => ({
+    key: `host-1:${id}`,
+    agent: {
+      id,
+      hostId: "host-1",
+      workspaceId: wsId,
+      provider: "antigravity",
+      status,
+      title,
+      cwd: "/tmp/cwd",
+      parentAgent: null,
+      parentAgentId: null,
+    },
+    children: [],
+    descendantCount: 0,
+    runningDescendantCount: 0,
+    effectiveBucket: status === "running" ? "running" : "done",
+  });
+
+  const chatNodes = [mkNode("ag-free-1", "旧自由对话会话", "idle", "ws-chat")];
+  const chatEntry: UnifiedWorkspaceEntry<WorkspaceLike, AgentLike> = {
+    scopedKey: "host-1:ws-chat",
+    workspace: {
+      id: "ws-chat",
+      hostId: "host-1",
+      kind: "local",
+      name: ".paseo-chat",
+      title: null,
+      branch: null,
+      indicator: "done",
+      diffStat: null,
+      directory: "/tmp/paseo-home/.paseo-chat",
+    },
+    meta: null,
+    hasAggregateMeta: false,
+    isMultiRepo: false,
+    repos: [],
+    agents: chatNodes.map((n) => n.agent),
+    agentForest: chatNodes,
+    unassignedAgentForest: chatNodes,
+    repoSessionGroups: [],
+  };
+
+  // 本地 Bot 连续创建 3 个独立会话
+  const crNodes = [
+    mkNode("ag-cr-1", "CR 会话 1", "idle", "ws-cr"),
+    mkNode("ag-cr-2", "CR 会话 2", "running", "ws-cr"),
+    mkNode("ag-cr-3", "CR 会话 3", "idle", "ws-cr"),
+  ];
+  const crWsEntry: UnifiedWorkspaceEntry<WorkspaceLike, AgentLike> = {
+    scopedKey: "host-1:ws-cr",
+    workspace: {
+      id: "ws-cr",
+      hostId: "host-1",
+      kind: "local",
+      name: "bot-local-cr",
+      title: "CR Reviewer",
+      branch: null,
+      indicator: "done",
+      diffStat: null,
+      directory: "/tmp/paseo-home/plugin-data/paseo-multi-repo/bots/bot-local-cr",
+    },
+    meta: null,
+    hasAggregateMeta: false,
+    isMultiRepo: false,
+    repos: [],
+    agents: crNodes.map((n) => n.agent),
+    agentForest: crNodes,
+    unassignedAgentForest: crNodes,
+    repoSessionGroups: [],
+  };
+
+  const result = buildEffectiveBotsAndSessions({
+    bots,
+    botsEntries: [],
+    chatEntries: [chatEntry],
+    extraWorkspaceEntries: [crWsEntry],
+  });
+
+  // 关键 V4 不变量：干掉独立「自由对话」，全部 .paseo-chat 会话 100% 无损归属置顶主 Bot「总控调度台」
+  assert.equal(result.totalMigratedFreeChatSessions, 1, ".paseo-chat 历史会话必须 100% 无损归属总控调度台");
+  const dispatcherBucket = result.sessionsByBotId.get("bot-dispatcher01")!;
+  assert.equal(dispatcherBucket.sessions.length, 1);
+  assert.equal(dispatcherBucket.sessions[0]!.node.agent.id, "ag-free-1");
+  assert.equal(dispatcherBucket.sessions[0]!.migratedFromFreeChat, true);
+  const crBucket = result.sessionsByBotId.get("bot-local-cr")!;
+  assert.equal(crBucket.sessions.length, 3, "同一 Bot 的多个独立会话必须全部聚合到该 Bot 名下");
+  assert.equal(crBucket.sessions[0]!.node.agent.id, "ag-cr-2", "运行中会话排在首位");
+
+  // 消费侧工作区过滤：本地自建 Bot 目录工作区从「工作区」Tab 排除，普通仓库不受影响
+  const managedDirs = collectManagedBotWorkspaceDirs(bots);
+  assert.equal(isLocalManagedBotWorkspace(crWsEntry.workspace, managedDirs), true);
+  assert.equal(
+    isLocalManagedBotWorkspace(
+      { ...crWsEntry.workspace, id: "ws-proj", directory: "/Users/didi/work/uranus" },
+      managedDirs,
+    ),
+    false,
+  );
+
+  // Bot 详情抽屉完整配置路由 & 小队拓扑派生
+  const externalTarget = resolveBotFullConfigTarget(bots[1]!, "srv_local");
+  assert.equal(externalTarget.kind, "external-paseo-url");
+  assert.ok(externalTarget.url.includes("/plugin/paseo-bots/surface/bot-settings?botId=bot-dispatcher01"));
+  const internalTarget = resolveBotFullConfigTarget(bots[0]!, "srv_local");
+  assert.equal(internalTarget.kind, "internal-screen");
+  assert.equal(internalTarget.botId, "bot-local-cr");
+
+  const team: TeamEntry = {
+    id: "team-1",
+    name: "质量小队",
+    description: "",
+    instructions: "",
+    leadBotId: "bot-dispatcher01",
+    memberBotIds: ["bot-dispatcher01", "bot-local-cr"],
+    topologyMode: "hub-spoke",
+    edges: buildDefaultTeamEdges("bot-dispatcher01", ["bot-dispatcher01", "bot-local-cr"], "hub-spoke"),
+    source: "local",
+    archived: false,
+    createdAt: "",
+    updatedAt: "",
+  };
+  const graph = deriveTeamTopology(team, bots);
+  assert.equal(graph.leadNode?.botId, "bot-dispatcher01");
+  assert.equal(graph.memberNodes.length, 1);
+});
+
+test("V4 最左侧 40px 竖向图标栏：重复 Eye 根治、0 空心圆、侧栏外壳收窄/补偿、history 钩子、双向切换与移动端零残留清理", async () => {
+  const {
+    SIDEBAR_BASE_WIDTH_VAR,
+    SIDEBAR_SHELL_MODE_ATTR,
+    UNIFIED_HOST_NAV_HIDDEN_ATTR,
+    UNIFIED_HOST_NAV_HIDE_RULE,
+    UNIFIED_HOST_NAV_STYLE_ID,
+    cleanupHostNavRailDom,
+    createHostNavRailController,
+    isExternalPluginPathname,
+    resolveGlobalNavIcon,
+    scanHostGlobalNavItems,
+  } = await import("../client/sidebar/host-nav-rail");
+
+  // 1. 图标映射：label 优先 + 剥离 plugin-sidebar-<pluginId>- 前缀，绝不误判重图标且严禁返回 Circle
+  assert.equal(resolveGlobalNavIcon("Agent 观测台", "plugin-sidebar-agent-observatory-observatory"), "Eye");
+  assert.equal(resolveGlobalNavIcon("已归档会话", "plugin-sidebar-agent-observatory-archives"), "Archive");
+  assert.equal(resolveGlobalNavIcon("定时运行", "plugin-sidebar-agent-observatory-schedule-runs"), "Clock");
+  assert.equal(resolveGlobalNavIcon("", "plugin-sidebar-agent-observatory-archives"), "Archive");
+  assert.equal(resolveGlobalNavIcon("", "plugin-sidebar-agent-observatory-schedule-runs"), "Clock");
+  assert.equal(resolveGlobalNavIcon("Control Center", "plugin-sidebar-paseo-control-center-main"), "SlidersHorizontal");
+  assert.equal(resolveGlobalNavIcon("Work Hub", "plugin-sidebar-melos-hub-home"), "Briefcase");
+  assert.equal(resolveGlobalNavIcon("Gen-UI Gallery", "plugin-sidebar-genui-local-gallery"), "Sparkles");
+  assert.equal(resolveGlobalNavIcon("Skills", "plugin-sidebar-skills"), "Puzzle");
+  assert.equal(resolveGlobalNavIcon("设置", "plugin-sidebar-settings"), "Settings");
+  assert.notEqual(resolveGlobalNavIcon("未知模块", "plugin-sidebar-unknown-foo"), "Circle");
+
+  // 2. 严禁在声明体（尤其宿主导航 [data-testid="sidebar-nav-scroll"] 规则）中使用 display:none !important，
+  // 改用视觉隐藏保留活 DOM；忽略属性选择器里的 :not([style*="display: none"]) 防误判。
+  const navHideLine = UNIFIED_HOST_NAV_HIDE_RULE.split("\n").find((line) =>
+    line.includes('[data-testid="sidebar-nav-scroll"]'),
+  );
+  assert.ok(navHideLine, '必须包含宿主导航 [data-testid="sidebar-nav-scroll"] 隐藏规则');
+  const navHideDeclBody = /\{([^}]*)\}/.exec(navHideLine)?.[1] ?? "";
+  assert.ok(navHideDeclBody.length > 0, "宿主导航规则必须包含非空声明体");
+  assert.ok(!/display:\s*none/i.test(navHideDeclBody), "严禁在宿主导航声明体中使用 display:none 隐藏宿主导航");
+  const allDeclBodies = [...UNIFIED_HOST_NAV_HIDE_RULE.matchAll(/\{([^}]*)\}/g)].map((m) => m[1] ?? "");
+  for (const body of allDeclBodies) {
+    assert.ok(!/display:\s*none/i.test(body), "严禁任何注入规则声明体使用 display:none");
+  }
+  assert.match(UNIFIED_HOST_NAV_HIDE_RULE, /position:\s*fixed\s*!important/);
+  assert.match(UNIFIED_HOST_NAV_HIDE_RULE, /left:\s*-9999px\s*!important/);
+  assert.match(UNIFIED_HOST_NAV_HIDE_RULE, /data-paseo-multi-repo-sidebar-shell="rail-only"/);
+  assert.match(UNIFIED_HOST_NAV_HIDE_RULE, /width:\s*40px\s*!important/);
+  assert.match(UNIFIED_HOST_NAV_HIDE_RULE, /data-paseo-multi-repo-sidebar-shell="expanded"/);
+  assert.match(UNIFIED_HOST_NAV_HIDE_RULE, /calc\(var\(--paseo-mr-base-w,\s*319px\)\s*\+\s*40px\)/);
+
+  // 3. 路由外部插件页判定（排除本插件自身 screen）
+  assert.equal(isExternalPluginPathname("/h/srv_1/plugin/agent-observatory/surface/observatory"), true);
+  assert.equal(isExternalPluginPathname("/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace"), false);
+  assert.equal(isExternalPluginPathname("/h/srv_1/plugin/paseo-multi-repo/surface/bot-config"), false);
+  assert.equal(isExternalPluginPathname("/h/srv_1/workspace/ws-1"), false);
+
+  let staleClicks = 0;
+  let liveClicks = 0;
+  const makeBtn = (opts: {
+    text: string;
+    testId?: string;
+    aria?: string;
+    active?: boolean;
+    inBotsGrid?: boolean;
+    children?: unknown[];
+    parentElement?: unknown;
+    onClick?: () => void;
+  }) => ({
+    textContent: opts.text,
+    parentElement: opts.parentElement ?? null,
+    getAttribute(name: string) {
+      if (name === "data-testid") return opts.testId ?? null;
+      if (name === "aria-label") return opts.aria ?? null;
+      if (name === "aria-current" && opts.active) return "page";
+      return null;
+    },
+    closest(selector: string) {
+      return opts.inBotsGrid && selector.includes("paseo-bots-grid") ? ({} as never) : null;
+    },
+    contains(other: unknown) {
+      return Boolean(opts.children?.includes(other));
+    },
+    click() {
+      opts.onClick?.();
+    },
+  });
+
+  // 构造重复 Eye 回归样本：无角标 + 嵌套子按钮 + 带角标 "Agent 观测台 2"
+  const nestedInnerObsBtn = makeBtn({ text: "Agent 观测台" });
+  const outerObsBtnNoBadge = makeBtn({
+    text: "Agent 观测台",
+    children: [nestedInnerObsBtn],
+  });
+  const obsBtnWithBadge = makeBtn({
+    text: "Agent 观测台 2",
+    testId: "plugin-sidebar-agent-observatory-observatory",
+    active: true,
+    onClick: () => { staleClicks += 1; },
+  });
+
+  let currentNavEl = {
+    querySelectorAll() {
+      return [
+        outerObsBtnNoBadge,
+        nestedInnerObsBtn, // 嵌套子元素必须跳过
+        obsBtnWithBadge, // 同基准标题合并保留带角标条目
+        makeBtn({ text: "", aria: "已归档会话", testId: "plugin-sidebar-agent-observatory-archives" }),
+        makeBtn({ text: "", aria: "定时运行", testId: "plugin-sidebar-agent-observatory-schedule-runs" }),
+        makeBtn({ text: "机器人", testId: "plugin-sidebar-paseo-bots-bots" }), // 必须排除
+        makeBtn({ text: "Bots", testId: "plugin-sidebar-paseo-bots-grid" }), // 必须排除
+        makeBtn({ text: "总控调度台" }), // 必须排除
+        makeBtn({ text: "设置" }), // 必须排除
+        makeBtn({ text: "添加" }), // 必须排除
+        makeBtn({ text: "Control Center", testId: "plugin-sidebar-paseo-control-center-pcc" }),
+        makeBtn({ text: "Work Hub", testId: "plugin-sidebar-melos-hub-work-hub" }),
+        makeBtn({ text: "Gen-UI Gallery", testId: "plugin-sidebar-genui-local-gallery" }),
+        makeBtn({ text: "新建工作区", testId: "plugin-sidebar-paseo-multi-repo-new-multi-repo-workspace" }),
+        makeBtn({ text: "个人助手 · 设置", inBotsGrid: true }),
+      ];
+    },
+  };
+
+  // 模拟宿主定宽侧栏容器与 resize handle
+  const shellAttrs = new Map<string, string>();
+  const shellVars = new Map<string, string>();
+  let shellWidth = 319;
+  let shellInlineWidth = "319px";
+  const railAnchor = { getAttribute: (n: string) => (n === "data-testid" ? "global-nav-icon-rail" : null) };
+  const hostShellEl = {
+    style: {
+      get width() { return shellInlineWidth; },
+      setProperty: (k: string, v: string) => shellVars.set(k, v),
+      removeProperty: (k: string) => { shellVars.delete(k); },
+    },
+    getBoundingClientRect: () => ({ width: shellWidth, height: 900 }),
+    getAttribute: (k: string) => shellAttrs.get(k) ?? null,
+    setAttribute: (k: string, v: string) => { shellAttrs.set(k, v); },
+    removeAttribute: (k: string) => { shellAttrs.delete(k); },
+    contains: (other: unknown) => other === railAnchor || other === currentNavEl,
+  };
+  const resizeHandleEl = { parentElement: hostShellEl };
+
+  const attrs = new Map<string, string>();
+  const styles = new Map<string, { id: string; textContent: string; remove(): void }>();
+  let pathname = "/h/srv_1/plugin/agent-observatory/surface/observatory";
+  const historyObj = {
+    pushState(...args: unknown[]) {
+      const nextPath = args[2];
+      if (typeof nextPath === "string") pathname = nextPath;
+    },
+    replaceState(...args: unknown[]) {
+      const nextPath = args[2];
+      if (typeof nextPath === "string") pathname = nextPath;
+    },
+  };
+  const doc = {
+    documentElement: {
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      removeAttribute: (k: string) => attrs.delete(k),
+    },
+    head: {
+      appendChild: (s: { id: string; textContent: string; remove(): void }) => styles.set(s.id, s),
+    },
+    body: {
+      querySelector: (sel: string) => {
+        if (sel.includes("sidebar-nav-scroll")) return currentNavEl;
+        if (sel.includes("global-nav-icon-rail")) return railAnchor;
+        if (sel.includes("left-sidebar-resize-handle")) return resizeHandleEl;
+        return null;
+      },
+      querySelectorAll: (sel: string) => (sel.includes(SIDEBAR_SHELL_MODE_ATTR) && shellAttrs.has(SIDEBAR_SHELL_MODE_ATTR) ? [hostShellEl] : []),
+    },
+    defaultView: {
+      location: { get pathname() { return pathname; } },
+      history: historyObj,
+    },
+    getElementById: (id: string) => styles.get(id) ?? null,
+    createElement: () => {
+      const node = { id: "", textContent: "", remove: () => styles.delete(node.id) };
+      return node;
+    },
+  };
+
+  let latestItems: ReturnType<typeof scanHostGlobalNavItems> = [];
+  let latestAvailable = false;
+  let latestExternalActive = false;
+  const ctrl = createHostNavRailController({
+    enabled: true,
+    shellMode: "expanded",
+    doc,
+    onItemsChange: (items, available, externalActive) => {
+      latestItems = [...items];
+      latestAvailable = available;
+      latestExternalActive = externalActive;
+    },
+  });
+
+  assert.equal(latestAvailable, true);
+  assert.equal(latestExternalActive, true);
+  assert.deepEqual(
+    latestItems.map((x) => ({ label: x.label, badge: x.badge, icon: x.icon })),
+    [
+      { label: "Agent 观测台", badge: "2", icon: "Eye" },
+      { label: "已归档会话", badge: null, icon: "Archive" },
+      { label: "定时运行", badge: null, icon: "Clock" },
+      { label: "Control Center", badge: null, icon: "SlidersHorizontal" },
+      { label: "Work Hub", badge: null, icon: "Briefcase" },
+      { label: "Gen-UI Gallery", badge: null, icon: "Sparkles" },
+    ],
+  );
+  assert.equal(latestItems.filter((x) => x.icon === "Eye").length, 1, "必须根治重复 Eye Bug，仅保留带角标的唯一一条");
+  assert.ok(!latestItems.some((x) => x.icon === "Circle"), "绝不允许出现空心圆 Circle");
+  assert.ok(!latestItems.some((x) => x.label === "机器人" || x.label === "Bots" || x.label === "设置" || x.label === "添加"), "必须排除冗余入口");
+
+  // 4. 侧栏外壳宽度状态机：expanded (+40px 补偿) -> rail-only (40px 收窄) -> native-expanded (恢复正常宽) -> 宿主 menu-button 收起为 0 不冲突
+  assert.equal(shellAttrs.get(SIDEBAR_SHELL_MODE_ATTR), "expanded");
+  assert.equal(shellVars.get(SIDEBAR_BASE_WIDTH_VAR), "319px");
+
+  ctrl.sync({ hideHostNav: true, shellMode: "rail-only" });
+  assert.equal(shellAttrs.get(SIDEBAR_SHELL_MODE_ATTR), "rail-only");
+
+  ctrl.sync({ hideHostNav: false, shellMode: "native-expanded" });
+  assert.equal(attrs.get(UNIFIED_HOST_NAV_HIDDEN_ATTR), "false");
+  assert.equal(shellAttrs.has(SIDEBAR_SHELL_MODE_ATTR), false, "展开原生菜单时必须恢复宿主侧栏正常宽，不得滞留 40px");
+
+  // 宿主自身 menu-button 收起侧栏为 0px 时，绝不施加 rail-only 或 expanded
+  shellWidth = 0;
+  shellInlineWidth = "0px";
+  ctrl.sync({ hideHostNav: true, shellMode: "expanded" });
+  assert.equal(shellAttrs.has(SIDEBAR_SHELL_MODE_ATTR), false, "宿主收起侧栏为 0px 时不得施加宽度干预");
+  shellWidth = 319;
+  shellInlineWidth = "319px";
+  ctrl.sync({ hideHostNav: true, shellMode: "expanded" });
+  assert.equal(shellAttrs.get(SIDEBAR_SHELL_MODE_ATTR), "expanded");
+
+  // 5. 模拟宿主 DOM 重渲染替换节点：triggerClick 必须实时重查活 DOM 节点而非调用旧闭包
+  currentNavEl = {
+    querySelectorAll() {
+      return [
+        makeBtn({
+          text: "Agent 观测台 2",
+          testId: "plugin-sidebar-agent-observatory-observatory",
+          onClick: () => { liveClicks += 1; },
+        }),
+      ];
+    },
+  };
+  latestItems[0]!.triggerClick();
+  assert.equal(staleClicks, 0, "不得调用已脱离 DOM 的旧闭包节点");
+  assert.equal(liveClicks, 1, "必须实时重查活 DOM 节点并触发真实 click");
+
+  // 6. history.pushState 路由跳转自动触发重扫，切回工作区后清除外部插件激活态
+  historyObj.pushState({}, "", "/h/srv_1/workspace/ws-1");
+  await Promise.resolve();
+  assert.equal(latestExternalActive, false, "history.pushState 切回工作区路由后必须自动清除外部插件激活态");
+
+  // 7. 移动端/紧凑端切换清理（390×844）与卸载零残留
+  cleanupHostNavRailDom(doc);
+  assert.equal(attrs.size, 0, "切入 mobileOrCompact 清理后不得残留 html 属性");
+  assert.equal(styles.size, 0, "切入 mobileOrCompact 清理后必须移除唯一 style 节点");
+  assert.equal(shellAttrs.size, 0, "切入 mobileOrCompact 清理后必须移除侧栏外壳属性");
+  assert.equal(shellVars.size, 0, "切入 mobileOrCompact 清理后必须移除 --paseo-mr-base-w 变量");
+
+  ctrl.dispose();
+  assert.equal(attrs.size, 0, "卸载时不得残留 DOM 属性");
+  assert.equal(styles.size, 0, "卸载时必须清理唯一 style 节点");
+});
+
+test("V4 竖向图标栏回归：WHATWG 规范 MutationObserver 下严禁自激微任务死循环且保留宿主折叠响应", async (t) => {
+  const {
+    SIDEBAR_BASE_WIDTH_VAR,
+    SIDEBAR_SHELL_MODE_ATTR,
+    createHostNavRailController,
+  } = await import("../client/sidebar/host-nav-rail");
+
+  let observerCb: ((records?: readonly { readonly type: string; readonly attributeName?: string | null; readonly target?: unknown }[]) => void) | null = null;
+  let observeOpts: { childList?: boolean; subtree?: boolean; attributes?: boolean; attributeFilter?: readonly string[] } | null = null;
+  let pendingRecords: Array<{ readonly type: string; readonly attributeName?: string | null; readonly target?: unknown }> = [];
+  let pendingDelivery = false;
+  let deliveries = 0;
+  let attrWrites = 0;
+  let styleWrites = 0;
+  const MAX_DELIVERIES = 100;
+
+  const enqueueRecord = (record: { readonly type: string; readonly attributeName?: string | null; readonly target?: unknown }) => {
+    if (!observerCb || !observeOpts) return;
+    if (record.type === "attributes") {
+      if (!observeOpts.attributes) return;
+      if (observeOpts.attributeFilter && record.attributeName && !observeOpts.attributeFilter.includes(record.attributeName)) {
+        return;
+      }
+    }
+    pendingRecords.push(record);
+    if (pendingDelivery) return;
+    pendingDelivery = true;
+    queueMicrotask(() => {
+      pendingDelivery = false;
+      const batch = pendingRecords;
+      pendingRecords = [];
+      if (batch.length === 0 || !observerCb) return;
+      deliveries += 1;
+      if (deliveries > MAX_DELIVERIES) return;
+      observerCb(batch);
+    });
+  };
+
+  class SpecMutationObserver {
+    private readonly cb: (records?: readonly { readonly type: string; readonly attributeName?: string | null; readonly target?: unknown }[]) => void;
+    constructor(cb: (records?: readonly { readonly type: string; readonly attributeName?: string | null; readonly target?: unknown }[]) => void) {
+      this.cb = cb;
+    }
+    observe(_target: unknown, opts: { childList?: boolean; subtree?: boolean; attributes?: boolean; attributeFilter?: readonly string[] }) {
+      observerCb = this.cb;
+      observeOpts = opts;
+    }
+    disconnect() {
+      observerCb = null;
+      observeOpts = null;
+      pendingRecords = [];
+      pendingDelivery = false;
+    }
+    takeRecords() {
+      const taken = pendingRecords;
+      pendingRecords = [];
+      return taken;
+    }
+  }
+
+  const shellAttrs = new Map<string, string>();
+  const shellVars = new Map<string, string>();
+  let shellWidth = 319;
+  let shellInlineWidth = "319px";
+  const railAnchor = { getAttribute: (n: string) => (n === "data-testid" ? "global-nav-icon-rail" : null) };
+  const navEl = { querySelectorAll: () => [] };
+  const hostShellEl = {
+    style: {
+      get width() {
+        return shellInlineWidth;
+      },
+      getPropertyValue: (k: string) => shellVars.get(k) ?? "",
+      setProperty: (k: string, v: string) => {
+        styleWrites += 1;
+        shellVars.set(k, v);
+        enqueueRecord({ type: "attributes", attributeName: "style", target: hostShellEl });
+      },
+      removeProperty: (k: string) => {
+        shellVars.delete(k);
+        enqueueRecord({ type: "attributes", attributeName: "style", target: hostShellEl });
+      },
+    },
+    getBoundingClientRect: () => ({ width: shellWidth, height: 900 }),
+    getAttribute: (k: string) => shellAttrs.get(k) ?? null,
+    setAttribute: (k: string, v: string) => {
+      attrWrites += 1;
+      shellAttrs.set(k, v);
+      enqueueRecord({ type: "attributes", attributeName: k, target: hostShellEl });
+    },
+    removeAttribute: (k: string) => {
+      const had = shellAttrs.delete(k);
+      if (had) enqueueRecord({ type: "attributes", attributeName: k, target: hostShellEl });
+    },
+    contains: (other: unknown) => other === railAnchor || other === navEl,
+  };
+  const resizeHandleEl = { parentElement: hostShellEl };
+  const styles = new Map<string, { id: string; textContent: string; remove(): void }>();
+  const doc = {
+    documentElement: {
+      setAttribute() {},
+      removeAttribute() {},
+    },
+    head: {
+      appendChild: (s: { id: string; textContent: string; remove(): void }) => styles.set(s.id, s),
+    },
+    body: {
+      querySelector: (sel: string) => {
+        if (sel.includes("sidebar-nav-scroll")) return navEl;
+        if (sel.includes("global-nav-icon-rail")) return railAnchor;
+        if (sel.includes("left-sidebar-resize-handle")) return resizeHandleEl;
+        return null;
+      },
+      querySelectorAll: (sel: string) =>
+        sel.includes(SIDEBAR_SHELL_MODE_ATTR) && shellAttrs.has(SIDEBAR_SHELL_MODE_ATTR) ? [hostShellEl] : [],
+    },
+    defaultView: {
+      location: { pathname: "/h/srv_1/workspace/ws-1" },
+      MutationObserver: SpecMutationObserver,
+    },
+    getElementById: (id: string) => styles.get(id) ?? null,
+    createElement: () => {
+      const node = { id: "", textContent: "", remove: () => styles.delete(node.id) };
+      return node;
+    },
+  };
+
+  const ctrl = createHostNavRailController({
+    enabled: true,
+    shellMode: "expanded",
+    doc,
+    onItemsChange: () => {},
+  });
+  t.after(() => ctrl.dispose());
+
+  // 1. 触发外部 DOM 变更（含无关 class 变更与真实 childList 变更），绝不可触发无限微任务回路或重复属性写入
+  enqueueRecord({ type: "attributes", attributeName: "class", target: {} });
+  enqueueRecord({ type: "childList", target: navEl });
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.ok(deliveries < 10, `MutationObserver 回调不得自激循环（实际 deliveries=${deliveries}）`);
+  assert.equal(attrWrites, 1, `稳态下不得重复写入 ${SIDEBAR_SHELL_MODE_ATTR}（实际 attrWrites=${attrWrites}）`);
+  assert.equal(styleWrites, 1, `稳态下不得重复写入 ${SIDEBAR_BASE_WIDTH_VAR}（实际 styleWrites=${styleWrites}）`);
+  assert.equal(shellAttrs.get(SIDEBAR_SHELL_MODE_ATTR), "expanded");
+
+  // 2. 宿主 menu-button 通过 style 收起侧栏为 0px 时，仍应响应并移除侧栏宽度干预属性且不产生回路
+  shellWidth = 0;
+  shellInlineWidth = "0px";
+  enqueueRecord({ type: "attributes", attributeName: "style", target: hostShellEl });
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.equal(shellAttrs.has(SIDEBAR_SHELL_MODE_ATTR), false, "宿主通过 style 收起侧栏时必须及时撤回宽度属性");
+  assert.ok(deliveries < 15, `宿主收起后 MutationObserver 不得自激循环（实际 deliveries=${deliveries}）`);
+});
+
+test("V4 P1-2 小队就地同步总线与移动端/紧凑端抽屉 dismiss 守卫", async () => {
+  const {
+    dispatchTeamScreenRoute,
+    hasActiveTeamScreen,
+    subscribeTeamScreenRoute,
+  } = await import("../client/bots/team-screen-bus");
+
+  // 未挂载时不得拦截 openScreen
+  assert.equal(hasActiveTeamScreen("/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace"), false);
+  assert.equal(dispatchTeamScreenRoute({ teamId: "team-1", tab: "graph" }, { pathname: "/h/srv_1/workspace/ws-1" }), false);
+
+  const received: Array<{ teamId: string; tab?: string }> = [];
+  const unsub = subscribeTeamScreenRoute((next) => received.push(next));
+  try {
+    // 非 team-workspace 路由时仍交由 openScreen 打开 1 次
+    assert.equal(hasActiveTeamScreen("/h/srv_1/plugin/genui/surface/gallery"), false);
+    assert.equal(dispatchTeamScreenRoute({ teamId: "team-1", tab: "graph" }, { pathname: "/h/srv_1/plugin/genui/surface/gallery" }), false);
+
+    // 已停留在 team-workspace 路由时就地同步，绝不重复 push 路由栈
+    assert.equal(hasActiveTeamScreen("/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace"), true);
+    assert.equal(
+      dispatchTeamScreenRoute(
+        { teamId: "team-2", tab: "members" },
+        { pathname: "/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace" },
+      ),
+      true,
+    );
+    assert.deepEqual(received, [{ teamId: "team-2", tab: "members" }]);
+  } finally {
+    unsub();
+  }
+  assert.equal(hasActiveTeamScreen("/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace"), false);
+
+  // 源码守卫：确认移动端/紧凑端（mobileOrCompact=true）零桌面竖栏 DOM 干预，且小队/Bot配置导航按 isMobileOrCompact 单一守卫 dismiss
+  const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const sidebarSrc = await readFile(join(pluginRoot, "client", "sidebar", "MultiRepoSidebar.tsx"), "utf8");
+  assert.ok(sidebarSrc.includes("const hasWebDomAccess = hasWebDom(layout);"));
+  assert.ok(sidebarSrc.includes("const showGlobalNavRail = hasWebDomAccess && !mobileOrCompact;"));
+  assert.ok(sidebarSrc.includes("if (hasWebDomAccess) {\n        cleanupHostNavRailDom();\n      }"), "切入 Web compact 必须立即调用 cleanupHostNavRailDom() 且原生端绝不触碰 DOM polyfill");
+
+  const indexClientSrc = await readFile(join(pluginRoot, "index.client.tsx"), "utf8");
+  assert.match(indexClientSrc, /onOpenTeamScreen[\s\S]*?dispatchTeamScreenRoute[\s\S]*?isMobileOrCompact\(props\.layout\)\)\s*props\.dismiss\?\.\(\)/);
+  assert.match(indexClientSrc, /onOpenBotConfigScreen[\s\S]*?isMobileOrCompact\(props\.layout\)\)\s*props\.dismiss\?\.\(\)/);
+});
+
+test("V5 Batch 3 纯 Orca 无框纵向双行排版与移动端回归：零瓦片/零置顶/内联会话、折叠保留 ⋯/+、mobileOrCompact 默认 3 条上限与小队快捷胶囊", async (t) => {
+  const g = globalThis as Record<string, unknown>;
+  g[stateSlotsKey] = [];
+  g[stateCursorKey] = 0;
+
+  const prevPlatform = (globalThis as { __PASEO_TEST_PLATFORM_OS__?: string }).__PASEO_TEST_PLATFORM_OS__;
+  t.after(() => {
+    delete g[stateSlotsKey];
+    delete g[stateCursorKey];
+    if (prevPlatform === undefined) delete (globalThis as { __PASEO_TEST_PLATFORM_OS__?: string }).__PASEO_TEST_PLATFORM_OS__;
+    else (globalThis as { __PASEO_TEST_PLATFORM_OS__?: string }).__PASEO_TEST_PLATFORM_OS__ = prevPlatform;
+  });
+
+  const { BotsUnifiedSection, TeamsUnifiedSection } = await import(
+    "../client/sidebar/BotsAndTeamsSidebarSection"
+  );
+  assert.equal(typeof BotsUnifiedSection, "function");
+  assert.equal(typeof TeamsUnifiedSection, "function");
+
+  interface VNode {
+    type: unknown;
+    props: Record<string, unknown>;
+  }
+  const isTextNode = (n: VNode) =>
+    n.type === "Text" || (typeof n.type === "function" && n.type.name === "Text");
+  const flattenStyle = (style: unknown): Record<string, unknown> => {
+    const resolved = typeof style === "function" ? (style as (s: { pressed: boolean }) => unknown)({ pressed: false }) : style;
+    if (Array.isArray(resolved)) {
+      const merged: Record<string, unknown> = {};
+      for (const item of resolved) {
+        if (item) Object.assign(merged, flattenStyle(item));
+      }
+      return merged;
+    }
+    return resolved && typeof resolved === "object" ? { ...(resolved as Record<string, unknown>) } : {};
+  };
+  const collectNodes = (root: unknown, out: VNode[] = []): VNode[] => {
+    if (root == null || typeof root !== "object") return out;
+    if (Array.isArray(root)) {
+      for (const item of root) collectNodes(item, out);
+      return out;
+    }
+    const node = root as VNode;
+    if ("type" in node && "props" in node) {
+      out.push(node);
+      const children = node.props.children;
+      if (typeof children === "function") {
+        collectNodes((children as (s: { pressed: boolean }) => unknown)({ pressed: false }), out);
+      } else {
+        collectNodes(children, out);
+      }
+    }
+    return out;
+  };
+  const renderWithState = (fn: () => unknown, resetState = false) => {
+    if (resetState) g[stateSlotsKey] = [];
+    g[stateCursorKey] = 0;
+    return collectNodes(fn());
+  };
+
+  const darkPalette = {
+    dark: true,
+    background: "#101216",
+    surface: "#181B22",
+    foreground: "#F3F4F6",
+    muted: "#9CA3AF",
+    idle: "#6B7280",
+    guide: "#2E3440",
+    hover: "#1E222A",
+    pressed: "#262B36",
+    selected: "#232834",
+    running: "#5CAAF6",
+    warning: "#DB932E",
+    danger: "#F7796D",
+    success: "#35C264",
+    accent: "#4F8EF7",
+    accentForeground: "#FFFFFF",
+    worktrees: ["#7AA2F7"],
+  };
+  const lightPalette = {
+    ...darkPalette,
+    dark: false,
+    background: "#FFFFFF",
+    surface: "#F3F4F6",
+    foreground: "#111827",
+    muted: "#6B7280",
+    guide: "#D1D5DB",
+    hover: "#F3F4F6",
+    pressed: "#E5E7EB",
+    selected: "#EEF2FF",
+  };
+
+  const makeBot = (id: string, name: string, isSystem = false, subtitle = ""): BotEntry => ({
+    id,
+    name,
+    subtitle,
+    instructions: "",
+    accentColor: "#4F8EF7",
+    badgeText: name.slice(0, 2),
+    pinned: isSystem,
+    isSystem,
+    archived: false,
+    source: "local",
+    createdAt: "",
+    updatedAt: "",
+  });
+
+  const makeTeam = (id: string, name: string, description = "", memberBotIds = ["bot-1", "bot-2"]): TeamEntry => ({
+    id,
+    name,
+    description,
+    instructions: "",
+    leadBotId: "bot-1",
+    memberBotIds,
+    topologyMode: "hub-spoke",
+    edges: [],
+    source: "local",
+    archived: false,
+    createdAt: "",
+    updatedAt: "",
+  });
+
+  const makeSessionItem = (
+    id: string,
+    title: string | null,
+    childCount = 0,
+  ): BotSessionItem<WorkspaceLike, AgentLike> => ({
+    node: {
+      key: `host-1:${id}`,
+      agent: {
+        id,
+        hostId: "host-1",
+        workspaceId: "ws-bot",
+        provider: "antigravity",
+        status: "idle",
+        title,
+        cwd: "/tmp/bot",
+        parentAgent: null,
+        parentAgentId: null,
+      },
+      children: Array.from({ length: childCount }, (_, i): AgentTreeNode<AgentLike> => ({
+        key: `host-1:${id}-c${i}`,
+        agent: {
+          id: `${id}-c${i}`,
+          hostId: "host-1",
+          workspaceId: "ws-bot",
+          provider: "antigravity",
+          status: "idle",
+          title: `子会话 ${i}`,
+          cwd: "/tmp/bot",
+          parentAgent: null,
+          parentAgentId: id,
+        },
+        children: [],
+        descendantCount: 0,
+        runningDescendantCount: 0,
+        effectiveBucket: "done",
+      })),
+      descendantCount: childCount,
+      runningDescendantCount: 0,
+      effectiveBucket: "done",
+    },
+    workspace: {
+      id: "ws-bot",
+      hostId: "host-1",
+      kind: "directory",
+      name: "bot-1",
+      title: "总控调度台",
+      branch: null,
+      indicator: "done",
+      diffStat: null,
+      directory: "/tmp/bot",
+    },
+    migratedFromFreeChat: false,
+  });
+
+  const bot1 = makeBot("bot-1", "总控调度台", true, "研发任务总调度");
+  const bot2 = makeBot("bot-2", "代码评审员", false, "严格代码把关");
+  const botEmpty = makeBot("bot-empty", "空闲助手", false, "");
+  const fiveSessions = [
+    makeSessionItem("s1", "会话一"),
+    makeSessionItem("s2", "会话二"),
+    makeSessionItem("s3", "会话三"),
+    makeSessionItem("s4", "会话四", 1),
+    makeSessionItem("s5", "会话五"),
+  ];
+  const threeSessions = fiveSessions.slice(0, 3);
+  const unnamedSessions = [makeSessionItem("u1", null)];
+  const sessionsMap: ReadonlyMap<string, BotOwnedSessionsBucket<WorkspaceLike, AgentLike>> = new Map([
+    ["bot-1", { botId: "bot-1", sessions: fiveSessions, migratedCount: 0, runningCount: 0, attentionCount: 0 }],
+    ["bot-2", { botId: "bot-2", sessions: unnamedSessions, migratedCount: 0, runningCount: 0, attentionCount: 0 }],
+    ["bot-3", { botId: "bot-3", sessions: threeSessions, migratedCount: 0, runningCount: 0, attentionCount: 0 }],
+    ["bot-empty", { botId: "bot-empty", sessions: [], migratedCount: 0, runningCount: 0, attentionCount: 0 }],
+  ]);
+
+  let renderedRows: Array<{ id: string; hasAnyExpandable?: boolean }> = [];
+  let drawerClicks = 0;
+  let newSessionClicks = 0;
+  const renderBots = (
+    bots: BotEntry[],
+    opts: {
+      activeBotId?: string;
+      mobileOrCompact?: boolean;
+      hasSearchQuery?: boolean;
+      palette?: typeof darkPalette;
+      reset?: boolean;
+    } = {},
+  ) => {
+    renderedRows = [];
+    return renderWithState(
+      () =>
+        BotsUnifiedSection({
+          bots,
+          activeBotId: opts.activeBotId ?? bots[0]!.id,
+          sessionsByBotId: sessionsMap,
+          openingChat: false,
+          mobileOrCompact: opts.mobileOrCompact ?? true,
+          hasSearchQuery: opts.hasSearchQuery ?? false,
+          palette: opts.palette ?? darkPalette,
+          onSelectBot: () => {},
+          onOpenBotDrawer: () => { drawerClicks += 1; },
+          onNewBotSession: () => { newSessionClicks += 1; },
+          onOpenCreateBot: () => {},
+          renderBotSessionRow: (item, _idx, _total, _bot, meta) => {
+            renderedRows.push({ id: item.node.agent.id, hasAnyExpandable: meta?.hasAnyExpandable });
+            return { type: "BotSessionRowStub", props: { testID: `stub-row-${item.node.agent.id}` } } as unknown as ReactNode;
+          },
+        }),
+      opts.reset ?? false,
+    );
+  };
+
+  // 1. 纯 Orca 无框纵向单列：绝无 56×54 横向瓦片、绝无「置顶」胶囊、绝无外层重边框盒子
+  (globalThis as { __PASEO_TEST_PLATFORM_OS__?: string }).__PASEO_TEST_PLATFORM_OS__ = "web";
+  const multiBotNodes = renderBots([bot1, bot2, botEmpty], { mobileOrCompact: true, reset: true });
+  const botsGrid = multiBotNodes.find((n) => n.props.testID === "sidebar-bots-card-grid");
+  assert.ok(botsGrid, "必须保留 sidebar-bots-card-grid 选择器");
+  assert.equal(flattenStyle(botsGrid.props.style).flexDirection, "column", "Bots 列表必须为纵向单列排布");
+  assert.equal(multiBotNodes.some((n) => n.props.testID === "sidebar-bots-inline-add-tile"), false, "严禁保留 56×54 行内 + 瓦片");
+  assert.ok(!multiBotNodes.some((n) => isTextNode(n) && n.props.children === "置顶"), "严禁出现「置顶」胶囊");
+
+  const bot1Row = multiBotNodes.find((n) => n.props.testID === "sidebar-bot-card-bot-1")!;
+  const bot2Row = multiBotNodes.find((n) => n.props.testID === "sidebar-bot-card-bot-2")!;
+  const bot1Style = flattenStyle(bot1Row.props.style);
+  assert.equal(bot1Style.borderWidth, 0, "Bot 行必须无框（borderWidth: 0）");
+  assert.notEqual(bot1Style.width, 56, "严禁使用 56px 瓦片宽度");
+  assert.match(String(bot1Style.backgroundColor), /^rgba\(/, "选中 Bot 仅用柔和半透明底色");
+  assert.equal(flattenStyle(bot2Row.props.style).borderWidth, 0, "未选中 Bot 行必须无框");
+  assert.equal(flattenStyle(bot2Row.props.style).backgroundColor, "transparent", "未选中 Bot 行默认透明底");
+
+  // 摘要优先最新会话标题（未命名显示「新会话」），0 会话展示简洁描述或「暂无会话」
+  assert.ok(multiBotNodes.some((n) => isTextNode(n) && n.props.children === "会话一"), "有会话 Bot 次行应显示最新会话标题");
+  assert.ok(multiBotNodes.some((n) => isTextNode(n) && n.props.children === "新会话"), "未命名会话 Bot 次行应显示「新会话」");
+  assert.ok(multiBotNodes.some((n) => isTextNode(n) && n.props.children === "暂无会话"), "无会话无描述 Bot 次行应显示「暂无会话」");
+
+  // 选中 Bot 的内联会话容器紧贴该 Bot 行正下方（位于 bot1 与 bot2 之间），且仅带 1px 轻盈左导轨无外框
+  const idxBot1 = multiBotNodes.findIndex((n) => n.props.testID === "sidebar-bot-card-bot-1");
+  const idxBot1Sessions = multiBotNodes.findIndex((n) => n.props.testID === "sidebar-bot-sessions-bot-1");
+  const idxBot2 = multiBotNodes.findIndex((n) => n.props.testID === "sidebar-bot-card-bot-2");
+  assert.ok(idxBot1 < idxBot1Sessions && idxBot1Sessions < idxBot2, "内联会话列表必须紧跟在当前选中 Bot 行正下方");
+  const botPanelStyle = flattenStyle(multiBotNodes[idxBot1Sessions]!.props.style);
+  assert.equal(botPanelStyle.borderWidth, undefined, "内联会话容器严禁外包重边框盒子");
+  assert.equal(botPanelStyle.borderLeftWidth, 1, "内联会话容器仅保留 1px 轻盈左导轨缩进");
+  assert.match(String(botPanelStyle.borderLeftColor ?? ""), /^rgba\(/, "暗色左导轨须为半透明柔化色");
+
+  // 选中 Bot 行内快捷按钮 ⋯ 与 +：移动端热区 >=36px 且点击 stopPropagation 防误折叠
+  const moreBtn = multiBotNodes.find((n) => n.props.testID === "sidebar-bot-more-bot-1")!;
+  const newBtn = multiBotNodes.find((n) => n.props.testID === "sidebar-bot-new-session-btn")!;
+  assert.ok(Number(flattenStyle(moreBtn.props.style).minHeight) >= 36, "移动端 ⋯ 按钮热区 >=36px");
+  assert.ok(Number(flattenStyle(newBtn.props.style).minHeight) >= 36, "移动端 + 按钮热区 >=36px");
+  let stopCount = 0;
+  (moreBtn.props.onPress as (e: { stopPropagation: () => void }) => void)({ stopPropagation: () => { stopCount += 1; } });
+  (newBtn.props.onPress as (e: { stopPropagation: () => void }) => void)({ stopPropagation: () => { stopCount += 1; } });
+  assert.equal(stopCount, 2, "行内 ⋯ 与 + 必须调用 stopPropagation 防误折叠");
+  assert.equal(drawerClicks, 1);
+  assert.equal(newSessionClicks, 1);
+
+  // 2. 移动端默认 3 条上限与无框展开/收起开关（严格 1 级平铺 hasAnyExpandable=false）
+  assert.deepEqual(renderedRows.map((r) => r.id), ["s1", "s2", "s3"], "移动端非搜索态默认仅展示前 3 条会话");
+  assert.equal(renderedRows[0]!.hasAnyExpandable, false, "Bot 侧栏严格 1 级平铺，hasAnyExpandable 恒为 false");
+  const expandBtn = multiBotNodes.find((n) => n.props.testID === "sidebar-bot-sessions-expand-toggle")!;
+  assert.equal(expandBtn.props["aria-expanded"], false, "折叠态透出 aria-expanded=false");
+  assert.ok(Number(flattenStyle(expandBtn.props.style).minHeight) >= 34);
+  assert.ok(multiBotNodes.some((n) => isTextNode(n) && n.props.children === "展开其余 2 条会话"));
+
+  (expandBtn.props.onPress as () => void)();
+  const expandedNodes = renderBots([bot1, bot2, botEmpty], { mobileOrCompact: true });
+  assert.deepEqual(renderedRows.map((r) => r.id), ["s1", "s2", "s3", "s4", "s5"], "点击展开后展示全部 5 条会话");
+  assert.equal(renderedRows[0]!.hasAnyExpandable, false, "展开含子会话行后仍严格 1 级平铺");
+  const collapseBtn = expandedNodes.find((n) => n.props.testID === "sidebar-bot-sessions-expand-toggle")!;
+  assert.equal(collapseBtn.props["aria-expanded"], true);
+  assert.ok(expandedNodes.some((n) => isTextNode(n) && n.props.children === "收起会话"));
+
+  (collapseBtn.props.onPress as () => void)();
+  renderBots([bot1, bot2, botEmpty], { mobileOrCompact: true });
+  assert.deepEqual(renderedRows.map((r) => r.id), ["s1", "s2", "s3"]);
+
+  // 折叠选中 Bot 行后会话列表隐藏，但行上的 ⋯ 与 + 入口始终直接可点
+  (expandedNodes.find((n) => n.props.testID === "sidebar-bot-card-bot-1")!.props.onPress as () => void)();
+  const foldedNodes = renderBots([bot1, bot2, botEmpty], { mobileOrCompact: true });
+  assert.equal(renderedRows.length, 0, "再点选中 Bot 行应折叠其内联会话");
+  assert.ok(foldedNodes.some((n) => n.props.testID === "sidebar-bot-more-bot-1"), "折叠态仍须保留 ⋯ 详情入口");
+  assert.ok(foldedNodes.some((n) => n.props.testID === "sidebar-bot-new-session-btn"), "折叠态仍须保留 + 新建会话入口");
+  (foldedNodes.find((n) => n.props.testID === "sidebar-bot-card-bot-1")!.props.onPress as () => void)();
+
+  // 切换至另一 Bot 自动重置展开态
+  const reopenedNodes = renderBots([bot1, bot2, botEmpty], { mobileOrCompact: true });
+  (reopenedNodes.find((n) => n.props.testID === "sidebar-bot-sessions-expand-toggle")!.props.onPress as () => void)();
+  (reopenedNodes.find((n) => n.props.testID === "sidebar-bot-card-bot-2")!.props.onPress as () => void)();
+  renderBots([bot1, bot2, botEmpty], { activeBotId: "bot-2", mobileOrCompact: true });
+  assert.deepEqual(renderedRows.map((r) => r.id), ["u1"], "切换 Bot 后渲染新选中 Bot 会话");
+
+  // 0 会话内联空态提示 + 轻量新建按钮
+  const emptySessionNodes = renderBots([botEmpty], { mobileOrCompact: true, reset: true });
+  assert.ok(emptySessionNodes.some((n) => n.props.testID === "sidebar-bot-empty-new-session-btn"));
+  assert.ok(emptySessionNodes.some((n) => isTextNode(n) && n.props.children === "暂无会话"));
+
+  // 恰好 3 条 / 搜索态 / 桌面端不渲染折叠按钮；亮色模式选中底色为柔和浅蓝 rgba
+  const exactThreeNodes = renderBots([makeBot("bot-3", "测试 Bot")], { mobileOrCompact: true, reset: true });
+  assert.equal(exactThreeNodes.some((n) => n.props.testID === "sidebar-bot-sessions-expand-toggle"), false);
+  const searchNodes = renderBots([bot1, bot2], { mobileOrCompact: true, hasSearchQuery: true, reset: true });
+  assert.equal(renderedRows.length, 5);
+  assert.equal(searchNodes.some((n) => n.props.testID === "sidebar-bot-sessions-expand-toggle"), false);
+  const desktopLightNodes = renderBots([bot1, bot2], {
+    mobileOrCompact: false,
+    hasSearchQuery: false,
+    palette: lightPalette,
+    reset: true,
+  });
+  assert.equal(renderedRows.length, 5);
+  assert.equal(desktopLightNodes.some((n) => n.props.testID === "sidebar-bot-sessions-expand-toggle"), false);
+  assert.equal(
+    flattenStyle(desktopLightNodes.find((n) => n.props.testID === "sidebar-bot-card-bot-1")!.props.style).backgroundColor,
+    "rgba(79, 142, 247, 0.08)",
+  );
+
+  // 原生 iOS 端渲染同样遵循 3 条默认上限
+  (globalThis as { __PASEO_TEST_PLATFORM_OS__?: string }).__PASEO_TEST_PLATFORM_OS__ = "ios";
+  const iosNodes = renderBots([bot1], { mobileOrCompact: true, reset: true });
+  assert.equal(renderedRows.length, 3);
+  assert.ok(iosNodes.some((n) => n.props.testID === "sidebar-bot-sessions-expand-toggle"));
+
+  // 3. 小队同样采用纯 Orca 无框纵向双行（0 小队极简单行、多小队紧贴四 Tab 快捷胶囊）
+  const renderTeams = (teams: TeamEntry[], runs: Parameters<typeof TeamsUnifiedSection>[0]["runs"] = []) =>
+    renderWithState(
+      () =>
+        TeamsUnifiedSection({
+          teams,
+          runs,
+          selectedTeamId: teams[0]?.id ?? null,
+          mobileOrCompact: true,
+          palette: darkPalette,
+          onSelectTeam: () => {},
+          onOpenCreateTeam: () => {},
+          onOpenTeam: () => {},
+        }),
+      true,
+    );
+  const emptyTeamNodes = renderTeams([]);
+  const emptyTeamBtn = emptyTeamNodes.find((n) => n.props.testID === "sidebar-empty-create-team-btn")!;
+  assert.equal(flattenStyle(emptyTeamBtn.props.style).borderWidth, 0, "0 小队按钮必须无框");
+  assert.ok(emptyTeamNodes.some((n) => isTextNode(n) && n.props.children === "创建第一个小队"));
+
+  const multiTeamNodes = renderTeams(
+    [
+      makeTeam("team-1", "研发小队", "负责前端研发与验证", ["bot-1", "bot-2", "bot-3"]),
+      makeTeam("team-2", "质量小队", "", ["bot-1", "bot-2"]),
+    ],
+    [
+      {
+        id: "run-1",
+        teamId: "team-1",
+        title: "修复侧栏",
+        status: "running",
+        startedAt: new Date().toISOString(),
+        memberIds: ["bot-1", "bot-2"],
+        summary: "正在回归验收",
+      },
+    ],
+  );
+  assert.equal(
+    flattenStyle(multiTeamNodes.find((n) => n.props.testID === "sidebar-teams-card-grid")!.props.style).flexDirection,
+    "column",
+    "小队列表必须为纵向单列排布",
+  );
+  assert.equal(multiTeamNodes.some((n) => n.props.testID === "sidebar-teams-inline-add-tile"), false);
+  const team1Style = flattenStyle(multiTeamNodes.find((n) => n.props.testID === "sidebar-team-row-team-1")!.props.style);
+  assert.equal(team1Style.borderWidth, 0, "小队行必须无框");
+  assert.notEqual(team1Style.width, 56, "小队严禁使用 56px 瓦片");
+  assert.ok(multiTeamNodes.some((n) => isTextNode(n) && n.props.children === "运行中"));
+  assert.ok(multiTeamNodes.some((n) => isTextNode(n) && n.props.children === "正在回归验收"));
+  assert.ok(multiTeamNodes.some((n) => isTextNode(n) && n.props.children === "2 成员"));
+  const idxTeam1 = multiTeamNodes.findIndex((n) => n.props.testID === "sidebar-team-row-team-1");
+  const idxTeam1Quick = multiTeamNodes.findIndex((n) => n.props.testID === "sidebar-team-quick-panel-team-1");
+  const idxTeam2 = multiTeamNodes.findIndex((n) => n.props.testID === "sidebar-team-row-team-2");
+  assert.ok(idxTeam1 < idxTeam1Quick && idxTeam1Quick < idxTeam2, "小队四 Tab 快捷胶囊必须紧跟当前选中团队行下方");
+  for (const key of ["chat", "graph", "members", "runs"]) {
+    const tabBtn = multiTeamNodes.find((n) => n.props.testID === `sidebar-team-quick-tab-${key}`)!;
+    assert.ok(tabBtn && Number(flattenStyle(tabBtn.props.style).minHeight) >= 36);
+  }
+
+  // 4. 源码守卫：MultiRepoSidebar 透传 flattenSubSessions={true}、reserveChevronSlot={false} 并调用 buildBotSessionCreateOptions
+  const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const sidebarSrc = await readFile(join(pluginRoot, "client", "sidebar", "MultiRepoSidebar.tsx"), "utf8");
+  assert.match(sidebarSrc, /<BotsUnifiedSection[\s\S]*?hasSearchQuery=\{hasSearchQuery\}/);
+  assert.match(
+    sidebarSrc,
+    /renderBotSessionRow=\{\(item, index, total, _bot, _meta\)[\s\S]*?compactInBotPanel=\{true\}[\s\S]*?flattenSubSessions=\{true\}[\s\S]*?reserveChevronSlot=\{false\}/,
+  );
+  assert.match(sidebarSrc, /wsHandle\.agents\.create\(\s*buildBotSessionCreateOptions\(providerModel\),?\s*\)/);
+  assert.match(sidebarSrc, /borderWidth:\s*0,/);
+});

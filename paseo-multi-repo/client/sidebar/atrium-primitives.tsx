@@ -25,6 +25,7 @@ export function slotX(depth: number): number {
 export interface AtriumPalette {
   readonly dark: boolean;
   readonly background: string;
+  readonly surface: string;
   readonly foreground: string;
   readonly muted: string;
   readonly idle: string;
@@ -89,6 +90,7 @@ export function createAtriumPalette(colors: PluginTheme["colors"]): AtriumPalett
   return {
     dark,
     background: colors.surface0,
+    surface: colors.surface1,
     foreground: colors.foreground,
     muted: colors.foregroundMuted,
     idle: colors.foregroundMuted,
@@ -463,7 +465,7 @@ export function ProviderMark({
   );
 }
 
-/** 等宽数字 `+add/-del` 变更统计。 */
+/** 等宽数字 `+add -del` 变更统计（V3 P1-1：强制单行不折行，绝不出现 `+0` / `-0` 两行压叠）。 */
 export function DiffStat({
   additions,
   deletions,
@@ -476,10 +478,48 @@ export function DiffStat({
   if (additions === null || additions === undefined || deletions === null || deletions === undefined) {
     return null;
   }
+  const webNoWrap = Platform.OS === "web" ? ({ whiteSpace: "nowrap" } as any) : undefined;
   return (
-    <Text style={{ fontSize: 12, lineHeight: TITLE_LINE, fontVariant: ["tabular-nums"] }}>
-      <Text style={{ color: palette.success }}>+{additions}</Text>
-      <Text style={{ color: palette.danger }}> -{deletions}</Text>
-    </Text>
+    <View
+      testID="diff-stat"
+      style={{
+        flexDirection: "row",
+        flexWrap: "nowrap",
+        flexShrink: 0,
+        alignItems: "center",
+      }}
+    >
+      <Text
+        numberOfLines={1}
+        style={[
+          {
+            color: palette.success,
+            fontSize: 12,
+            lineHeight: TITLE_LINE,
+            fontVariant: ["tabular-nums"],
+            flexShrink: 0,
+          },
+          webNoWrap,
+        ]}
+      >
+        +{additions}
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={[
+          {
+            color: palette.danger,
+            fontSize: 12,
+            lineHeight: TITLE_LINE,
+            fontVariant: ["tabular-nums"],
+            flexShrink: 0,
+          },
+          webNoWrap,
+        ]}
+      >
+        {" "}
+        -{deletions}
+      </Text>
+    </View>
   );
 }

@@ -242,6 +242,9 @@ const tanstackStubUrl = writeTempStub(
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('hostDirectory')) {",
     "    return { data: { self: { serverId: 'host-1' }, hosts: [{ serverId: 'host-1' }] }, status: 'success' };",
     "  }",
+    "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('bots-teams')) {",
+    "    return { data: { bots: [], teams: [{ id: 'team-1', name: '质量小队', description: '', instructions: '', leadBotId: null, memberBotIds: ['bot-system-dispatcher'], topologyMode: 'hub-spoke', edges: [], source: 'local', archived: false, createdAt: '', updatedAt: '' }], runs: [], sourcesDetected: { paseoBots: false, personalAssistants: false, localStore: false } }, status: 'success' };",
+    "  }",
     "  return { data: { workspaces: state.multiRepoList ?? [] }, status: 'success' };",
     "}",
     `export function useQueryClient() { return (globalThis as Record<string, any>)[${JSON.stringify(QUERY_CLIENT_KEY)}] ?? { invalidateQueries: async () => {} }; }`,
@@ -928,12 +931,36 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         const data = makeSidebarFixtureData();
         let quickRepoSeq = 0;
         let quickWsSeq = 0;
+        let botWsSeq = 0;
         (globalThis as Record<string, unknown>)[DATA_KEY] = data;
         (globalThis as Record<string, unknown>)[TOAST_KEY] = {
           show: (msg: string, opts?: { variant?: string }) => toasts.push({ msg, variant: opts?.variant }),
         };
         (globalThis as Record<string, unknown>)[QUERY_CLIENT_KEY] = { invalidateQueries: async () => {} };
         (globalThis as Record<string, unknown>)[RPC_KEY] = {
+          "multi_repo.bots_create": async () => ({
+            bot: {
+              id: "bot-system-dispatcher",
+              name: "总控调度台",
+              subtitle: "自动派发任务",
+              instructions: "",
+              accentColor: "#4F8EF7",
+              badgeText: "总控",
+              workspaceDir: "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-system-dispatcher",
+              pinned: true,
+              isSystem: true,
+              archived: false,
+              source: "local",
+              createdAt: "",
+              updatedAt: "",
+            },
+            snapshot: {
+              bots: [],
+              teams: [],
+              runs: [],
+              sourcesDetected: { paseoBots: false, personalAssistants: false, localStore: false },
+            },
+          }),
           "multi_repo.pre_upgrade_check": async () => makePrecheck("ws-ord-1"),
           "multi_repo.upgrade_to_multi_repo": async () => ({
             workspaceId: "qa-upgraded-mr01",
@@ -954,9 +981,23 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
             ref: () => ({ archive: async () => {} }),
           },
           workspaces: {
-            open: async () => ({ id: "ws-chat-1", projectId: "proj-chat" }),
-            ref: () => ({
-              agents: { create: async () => ({ id: `ag-qws-${++quickWsSeq}` }) },
+            open: async (dir?: string) => ({
+              id: "ws-bot-dispatcher",
+              projectId: "proj-chat",
+              directory:
+                typeof dir === "string"
+                  ? dir
+                  : "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-system-dispatcher",
+            }),
+            ref: (target?: unknown) => ({
+              agents: {
+                create: async () => ({
+                  id:
+                    target === "ws-bot-dispatcher"
+                      ? `ag-bot-new-${++botWsSeq}`
+                      : `ag-qws-${++quickWsSeq}`,
+                }),
+              },
             }),
           },
         };
@@ -1043,16 +1084,26 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         resetCounts();
         (findButtonByExactLabel(mounted.getNodes(), "展开工具栏")!.props.onPress as () => void)();
 
-        // #3: 自由对话「新建对话」真实按钮（Project 路径）
-        (findButtonByExactLabel(mounted.getNodes(), "新建对话")!.props.onPress as () => void)();
-        assert.deepEqual(openedProjects, ["proj-chat"], "#3 必须导航到权威 chat projectId");
-        assertNavOrder("openProject:proj-chat", "#3 Project路径");
+        // #3: V4 统一工作台「总控调度台」新建会话按钮（原独立自由对话「新建对话」已并入总控调度台）
+        const newBotSessionBtn = findButtonByExactLabel(mounted.getNodes(), "为 总控调度台 新建会话");
+        assert.ok(newBotSessionBtn, "Bots 面板必须渲染「为 总控调度台 新建会话」按钮");
+        await (newBotSessionBtn.props.onPress as () => Promise<void> | void)();
+        await flushMicrotasks();
+        assert.deepEqual(openedAgents, ["ag-bot-new-1"], "#3 总控调度台新建会话必须打开权威新建 agentId");
+        assertNavOrder("openAgent:ag-bot-new-1", "#3 总控调度台新建会话");
         resetCounts();
 
-        // #4: Bots 真实按钮（Project 路径）
-        (findButtonByExactLabel(mounted.getNodes(), "打开 Bots")!.props.onPress as () => void)();
-        assert.deepEqual(openedProjects, ["proj-bots"], "#4 必须导航到权威 bots projectId");
-        assertNavOrder("openProject:proj-bots", "#4 Project路径");
+        // #4: V4 同列不分 Tab，直接点击小队卡片进入主区小队工作台
+        assert.equal(
+          mounted.getNodes().find((n) => n.type === "Pressable" && n.props.testID === "sidebar-tab-teams"),
+          undefined,
+          "V4 统一工作台已移除 sidebar-tab-teams Tab",
+        );
+        const openTeamBtn = findButtonByExactLabel(mounted.getNodes(), "打开小队 质量小队");
+        assert.ok(openTeamBtn, "同列统一工作台必须直接渲染「打开小队 质量小队」卡片");
+        (openTeamBtn.props.onPress as () => void)();
+        assert.deepEqual(screens[0], { screenId: indexMod.TEAM_WORKSPACE_SCREEN_ID, params: { teamId: "team-1" } });
+        assertNavOrder("openScreen:default", "#4 小队主区");
         resetCounts();
 
         // #5: 项目分组头「+」真实按钮
@@ -1107,7 +1158,15 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         assertNavOrder("openAgent:ag-chat-1", "#10 自由对话");
         resetCounts();
 
-        (findButtonByExactLabel(mounted.getNodes(), "会话 值守机器人 · 机器人会话")!.props.onPress as () => void)();
+        // #10 Bots 会话：V4 同列不分 Tab，直接点击归入总控调度台的 Bot 会话
+        assert.equal(
+          mounted.getNodes().find((n) => n.type === "Pressable" && n.props.testID === "sidebar-tab-bots"),
+          undefined,
+          "V4 统一工作台已移除 sidebar-tab-bots Tab",
+        );
+        const botSessionBtn = findButtonByExactLabel(mounted.getNodes(), "会话 值守机器人 · 机器人会话");
+        assert.ok(botSessionBtn, "同列统一工作台必须直接渲染「会话 值守机器人 · 机器人会话」");
+        (botSessionBtn.props.onPress as () => void)();
         assert.deepEqual(openedAgents, ["ag-bots-1"], "#10 Bots 会话权威 agentId");
         assertNavOrder("openAgent:ag-bots-1", "#10 Bots会话");
         resetCounts();
@@ -1231,14 +1290,12 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
               }
             : undefined) as unknown as PluginSidebarViewProps["dismiss"], // 模拟运行期宿主可选省略 dismiss 回调的场景
         });
-        (findButtonByExactLabel(wsFallbackMounted.getNodes(), "新建对话")!.props.onPress as () => void)();
-        assert.deepEqual(openedWorkspaces, ["ws-chat-1"], "#3 Workspace 路径必须以权威 ws-chat-1 导航");
-        assertNavOrder("openWorkspace:ws-chat-1", "#3 Workspace路径");
-        resetCounts();
-
-        (findButtonByExactLabel(wsFallbackMounted.getNodes(), "打开 Bots")!.props.onPress as () => void)();
-        assert.deepEqual(openedWorkspaces, ["ws-bots-1"], "#4 Workspace 路径必须以权威 ws-bots-1 导航");
-        assertNavOrder("openWorkspace:ws-bots-1", "#4 Workspace路径");
+        const fallbackNewBotBtn = findButtonByExactLabel(wsFallbackMounted.getNodes(), "为 总控调度台 新建会话");
+        assert.ok(fallbackNewBotBtn, "缺少 chat/bots project 时仍必须渲染「为 总控调度台 新建会话」");
+        await (fallbackNewBotBtn.props.onPress as () => Promise<void> | void)();
+        await flushMicrotasks();
+        assert.deepEqual(openedAgents, ["ag-bot-new-2"], "#3 缺少 chat/bots project 兜底路径必须打开权威新建 agentId");
+        assertNavOrder("openAgent:ag-bot-new-2", "#3 缺少chat/bots兜底路径");
         resetCounts();
         wsFallbackMounted.unmount();
       }
