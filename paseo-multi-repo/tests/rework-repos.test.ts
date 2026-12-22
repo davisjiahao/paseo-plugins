@@ -7,6 +7,11 @@ import { afterEach, describe, it } from "node:test";
 import { promisify } from "node:util";
 import type { PaseoWorkspaceCreateOptions } from "@getpaseo/client";
 import {
+  derivePlanningPanelActions,
+  isBatchProvisionAllDone,
+  resolveEffectivePlanningPhase,
+} from "../client/wizard/ai-workspace-model";
+import {
   type AiSessionPlanningPaseoApi,
   AiSessionPlanningRegistry,
   applyReworkRepoBranchDefaults,
@@ -527,17 +532,44 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
     assert.equal(corrected[0]!.branchMode, "checkout-branch");
     assert.equal(corrected[0]!.branch, "feat/baox-1634-order");
     assert.equal(corrected[0]!.baseBranch, "release/2026");
+    assert.deepEqual(corrected[0]!.reworkAutoCorrected, {
+      proposedBranchMode: "branch-off",
+      proposedBranch: "feat/new-wrong-branch",
+      correctedBranch: "feat/baox-1634-order",
+    });
 
     assert.equal(corrected[1]!.branchMode, "checkout-branch");
     assert.equal(corrected[1]!.branch, "feat/baox-1634-bill");
     assert.equal(corrected[1]!.baseBranch, "main");
+    assert.deepEqual(corrected[1]!.reworkAutoCorrected, {
+      proposedBranchMode: "branch-off",
+      proposedBranch: "feat/auto-slug",
+      correctedBranch: "feat/baox-1634-bill",
+    });
 
     assert.equal(corrected[2]!.role, "reference");
     assert.equal(corrected[2]!.branchMode, "branch-off");
     assert.equal(corrected[2]!.branch, "main");
+    assert.equal(corrected[2]!.reworkAutoCorrected, undefined);
 
     assert.equal(corrected[3]!.branchMode, "branch-off");
     assert.equal(corrected[3]!.branch, "feat/baox-1634-helper");
+    assert.equal(corrected[3]!.reworkAutoCorrected, undefined);
+
+    // 未发生纠偏（AI 已经正确传入 checkout-branch + 原 featureBranch）时应省略 reworkAutoCorrected
+    const unchanged = applyReworkRepoBranchDefaults(
+      [
+        makePlanRepo({
+          key: "k-exact",
+          alias: "order-service",
+          branchMode: "checkout-branch",
+          branch: "feat/baox-1634-order",
+          baseBranch: "release/2026",
+        }),
+      ],
+      reworkRepos,
+    );
+    assert.equal(unchanged[0]!.reworkAutoCorrected, undefined);
 
     // 集成测试：通过 startAiSessionPlanning -> submitPlanningProposal -> approveAndCommitPlan（用户手工改回 branch-off）
     const tmp = await mkTmpDir("rework-submit-");
@@ -803,6 +835,7 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
 
     assert.equal(attempt.branch, "feat/baox-rework");
     assert.equal(attempt.createdNewBranch, true);
+    assert.equal(attempt.fetchedFromRemote, true);
     assert.equal(attempt.ownedNewBranch?.branch, "feat/baox-rework");
     assert.equal(attempt.ownedNewBranch?.expectedSha, cloudHeadSha);
 
@@ -829,12 +862,33 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
     );
   });
 
-  it("5. 前端静态审计：MultiRepoPlanningPanel.tsx 零 HTML DOM、零 window/document、零嵌套 <Pressable> 且包含返工提示", async () => {
+  it("5. 前端静态审计与终态门禁：MultiRepoPlanningPanel.tsx 零 HTML/window/嵌套 Pressable、去黑话、reworkAutoCorrected 与 done===total 终态闭环", async () => {
     const panelPath = path.resolve(__dirname, "../client/wizard/MultiRepoPlanningPanel.tsx");
     const source = await fs.readFile(panelPath, "utf8");
 
+    // 保留关键 testID 与新 UX 契约文案
     assert.ok(source.includes('testID="planning-rework-repos-banner"'), "应包含返工原分支只读提示容器");
-    assert.ok(source.includes("返工原分支模式 · 自动 --ref 检出"), "应包含返工原分支模式紧凑文案");
+    assert.ok(source.includes('testID="planning-approve-commit-btn"'), "应保留确认建仓按钮 testID");
+    assert.ok(source.includes("返工原分支基线"), "应包含升级后的返工原分支基线标题");
+    assert.ok(source.includes("检出原分支"), "应将 --ref 替换为自然语言「检出原分支」");
+    assert.ok(source.includes("规划会话运行中"), "应将 active 替换为自然语言「规划会话运行中」");
+    assert.ok(source.includes("启动开发会话"), "应将新建开发 Lead 替换为「启动开发会话」");
+    assert.ok(source.includes("刷新提案"), "刷新按钮应具备清晰「刷新提案」文案");
+    assert.ok(source.includes("自动防偏保护已触发"), "提案卡应高亮自动防偏保护文案");
+    assert.ok(source.includes("远端分支探测就绪 · 建仓时将按需拉取同步"), "提案卡应展示按需 fetch 探测就绪胶囊");
+    assert.ok(source.includes("手动改分支"), "提案卡应保留轻量手动改分支覆盖入口");
+    assert.ok(source.includes("✓ 工作区已就绪"), "建仓完成应展示「✓ 工作区已就绪」终态");
+    assert.ok(source.includes("远端按需 fetch 已同步"), "终态应支持展示远端按需 fetch 已同步徽标");
+    assert.ok(source.includes("已自动纠偏"), "终态应支持展示已自动纠偏徽标");
+    assert.ok(source.includes("进入开发会话 →"), "终态应提供「进入开发会话 →」主 CTA");
+    assert.ok(source.includes("reworkAutoCorrected"), "应消费 reworkAutoCorrected 字段");
+    assert.ok(source.includes("resolveEffectivePlanningPhase"), "应接入 done===total 终态门禁");
+
+    // 黑话与旧文案清零断言
+    assert.equal(source.includes("--ref"), false, "MultiRepoPlanningPanel.tsx 不得再裸露 --ref 黑话");
+    assert.equal(source.includes("含 0 个失败仓"), false, "0 失败时不得再显示「含 0 个失败仓」");
+    assert.equal(source.includes("规划会话状态："), false, "不得再裸露「规划会话状态：active」原始状态文案");
+    assert.equal(source.includes("新建开发 Lead"), false, "不得再裸露「新建开发 Lead」黑话");
 
     // 零 HTML DOM 标签
     const htmlTagRegex = /<(?:div|span|p|button|input|textarea|select|option|form|ul|ol|li|a|table|thead|tbody|tr|td|th|h[1-6]|img|label|section|header|footer|nav)\b/i;
@@ -858,6 +912,74 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
     }
     assert.equal(depth, 0, "Pressable 开闭标签应配对");
     assert.ok(maxDepth <= 1, `MultiRepoPlanningPanel.tsx 检测到嵌套 <Pressable>（最大深度 ${maxDepth}）`);
+
+    // done === total 终态门禁纯逻辑验证（覆盖正常完成 + 边界/失败/取消态）
+    const doneBatch = {
+      txnId: "txn-1",
+      status: "running" as const,
+      total: 1,
+      completed: 1,
+      steps: [{ alias: "svc-a", status: "done" as const, fetchedFromRemote: true, checkedOutSha: "383e25cd" }],
+      updatedAt: new Date().toISOString(),
+    };
+    assert.equal(isBatchProvisionAllDone(doneBatch), true);
+    assert.equal(resolveEffectivePlanningPhase("provisioning", doneBatch), "ready");
+
+    const actionsWhenAllDone = derivePlanningPanelActions({
+      workspaceId: "ws-done",
+      planningOrigin: "ai-session",
+      planningPhase: "provisioning",
+      meta: {
+        version: 1,
+        kind: "multi-repo",
+        slug: "ws-done",
+        rootDir: "/tmp/ws-done",
+        repos: [],
+        reviewedHashes: {},
+        serviceAuditLog: [],
+        planningPhase: "provisioning",
+        batchProgress: doneBatch,
+      },
+      notice: null,
+      lastEventMessage: null,
+    });
+    assert.equal(actionsWhenAllDone.canCancelBatchAttach, false, "1/1 已完成时必须立即隐藏取消建仓能力");
+
+    // 边界：total=0、未完成、含失败步骤或已取消均不得误判为 ready
+    assert.equal(
+      resolveEffectivePlanningPhase("provisioning", { status: "running", total: 0, completed: 0, steps: [] }),
+      "provisioning",
+    );
+    assert.equal(
+      resolveEffectivePlanningPhase("provisioning", {
+        status: "running",
+        total: 2,
+        completed: 1,
+        steps: [
+          { alias: "a", status: "done" },
+          { alias: "b", status: "attaching" },
+        ],
+      }),
+      "provisioning",
+    );
+    assert.equal(
+      resolveEffectivePlanningPhase("provisioning", {
+        status: "failed",
+        total: 1,
+        completed: 1,
+        steps: [{ alias: "a", status: "failed" }],
+      }),
+      "provisioning",
+    );
+    assert.equal(
+      resolveEffectivePlanningPhase("provisioning", {
+        status: "cancelled",
+        total: 1,
+        completed: 1,
+        steps: [{ alias: "a", status: "cancelled" }],
+      }),
+      "provisioning",
+    );
   });
 
   it("6. [P1-1 回归] applyReworkRepoBranchDefaults：模型显式传 checkout-branch + 错误/幻觉分支仍强制收敛至 featureBranch", () => {
@@ -1107,7 +1229,7 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
       { registry, index },
     );
 
-    // 断言 2：水合后 repoRoot 与 serviceName 完整保留，未被篡改为 [REDACTED]
+    // 断言 2：水合后 repoRoot 与 serviceName 与 reworkAutoCorrected 分支名完整保留，未被篡改为 [REDACTED]
     const proposedRepo = proposed.pendingPlan.repos[0]!;
     assert.equal(proposedRepo.alias, "sk-order-service");
     assert.equal(proposedRepo.serviceName, "sk-order-service");
@@ -1115,6 +1237,11 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
     assert.equal(proposedRepo.branchMode, "checkout-branch");
     assert.equal(proposedRepo.branch, "feat/sk-policy-check");
     assert.equal(proposedRepo.baseBranch, "main");
+    assert.deepEqual(proposedRepo.reworkAutoCorrected, {
+      proposedBranchMode: "branch-off",
+      proposedBranch: "feat/wrong-attempt",
+      correctedBranch: "feat/sk-policy-check",
+    });
     assert.deepEqual(proposedRepo.blockingIssues, []);
 
     // 断言 3：approveAndCommitPlan 成功完成建仓（不报 ENOENT），新建 worktree 真实检出 feat/sk-policy-check
@@ -1201,5 +1328,159 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
         }),
       /\[checkout_branch_missing\]/,
     );
+  });
+
+  it("10. [--single-branch 回归] 单分支克隆仓检出远端新分支：回退 --no-track + branch.<name>.remote/merge，绝不篡改 remote.origin.fetch 且透传 fetchedFromRemote/checkedOutSha", async () => {
+    const tmp = await mkTmpDir("rework-single-branch-");
+    const bareRemote = path.join(tmp, "origin.git");
+    const cloudClone = path.join(tmp, "cloud-clone");
+    const singleBranchClone = path.join(tmp, "single-branch-clone");
+
+    // 1. 初始化 bare remote（主分支 master）与远端返工分支
+    await runGitCmd(tmp, ["init", "--bare", bareRemote]);
+    await runGitCmd(tmp, ["clone", bareRemote, cloudClone]);
+    await runGitCmd(cloudClone, ["config", "user.name", "Cloud Agent"]);
+    await runGitCmd(cloudClone, ["config", "user.email", "cloud@example.com"]);
+    await runGitCmd(cloudClone, ["checkout", "-b", "master"]);
+    await fs.writeFile(path.join(cloudClone, "README.md"), "# single-branch\n", "utf8");
+    await runGitCmd(cloudClone, ["add", "README.md"]);
+    await runGitCmd(cloudClone, ["commit", "-m", "init master"]);
+    await runGitCmd(cloudClone, ["push", "-u", "origin", "master"]);
+    await runGitCmd(bareRemote, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+
+    // 2. 用 --single-branch --branch master 克隆本地仓
+    await runGitCmd(tmp, ["clone", "--single-branch", "--branch", "master", bareRemote, singleBranchClone]);
+    const initialFetchSpec = await runGitCmd(singleBranchClone, ["config", "--get-all", "remote.origin.fetch"]);
+    assert.equal(initialFetchSpec, "+refs/heads/master:refs/remotes/origin/master");
+
+    // 3. 云端推送返工分支 feat/baox-1630-single-branch
+    const targetBranch = "feat/baox-1630-single-branch";
+    await runGitCmd(cloudClone, ["checkout", "-b", targetBranch]);
+    await fs.writeFile(path.join(cloudClone, "apollo-retry.ts"), "export const retry = 3;\n", "utf8");
+    await runGitCmd(cloudClone, ["add", "apollo-retry.ts"]);
+    await runGitCmd(cloudClone, ["commit", "-m", "rework commit on remote"]);
+    await runGitCmd(cloudClone, ["push", "origin", targetBranch]);
+    const remoteHeadSha = await runGitCmd(cloudClone, ["rev-parse", "HEAD"]);
+
+    // 前置确认本地无目标分支
+    const refsBefore = await runGitCmd(singleBranchClone, ["for-each-ref", "--format=%(refname)"]);
+    assert.equal(refsBefore.includes(targetBranch), false);
+
+    // 4. 走 createSingleWorktree(checkout-branch) 检出远端分支
+    const wtDir = path.join(tmp, "worktrees", "insurance-mcp-server");
+    await fs.mkdir(path.dirname(wtDir), { recursive: true });
+    const attempt = await createSingleWorktree(singleBranchClone, wtDir, {
+      projectId: "proj-sb",
+      repoRoot: singleBranchClone,
+      alias: "insurance-mcp-server",
+      baseBranch: "master",
+      branch: targetBranch,
+      branchMode: "checkout-branch",
+    });
+
+    assert.equal(attempt.branch, targetBranch);
+    assert.equal(attempt.createdNewBranch, true);
+    assert.equal(attempt.fetchedFromRemote, true);
+    assert.equal(attempt.baseCommitSha, remoteHeadSha);
+    assert.deepEqual(attempt.ownedNewBranch, {
+      branch: targetBranch,
+      expectedSha: remoteHeadSha,
+    });
+
+    // 断言 worktree HEAD 分支名与 SHA 与 bare remote 一致
+    const wtBranch = await runGitCmd(wtDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    const wtSha = await runGitCmd(wtDir, ["rev-parse", "HEAD"]);
+    assert.equal(wtBranch, targetBranch);
+    assert.equal(wtSha, remoteHeadSha);
+
+    // 断言 upstream 追踪配置正确写入且 remote.origin.fetch 丝毫未被篡改
+    const branchRemote = await runGitCmd(singleBranchClone, ["config", "--get", `branch.${targetBranch}.remote`]);
+    const branchMerge = await runGitCmd(singleBranchClone, ["config", "--get", `branch.${targetBranch}.merge`]);
+    const fetchSpecAfter = await runGitCmd(singleBranchClone, ["config", "--get-all", "remote.origin.fetch"]);
+    assert.equal(branchRemote, "origin");
+    assert.equal(branchMerge, `refs/heads/${targetBranch}`);
+    assert.equal(fetchSpecAfter, "+refs/heads/master:refs/remotes/origin/master");
+
+    // 5. 端到端验证 approveAndCommitPlan 在 --single-branch 仓下向 batchProgress.steps 透传 fetchedFromRemote 与 checkedOutSha
+    const singleBranchClone2 = path.join(tmp, "single-branch-clone-2");
+    await runGitCmd(tmp, ["clone", "--single-branch", "--branch", "master", bareRemote, singleBranchClone2]);
+    const workspaceBaseDir = path.join(tmp, "multi-workspaces");
+    const settings: MultiRepoSettings = { ...DEFAULT_MULTI_REPO_SETTINGS, workspaceBaseDir };
+    const { api: paseo, workspaces } = createMockPlanningPaseo([
+      { projectId: "proj-sb-2", projectDisplayName: "insurance-mcp-server", projectRootPath: singleBranchClone2 },
+    ]);
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+
+    const started = await startAiSessionPlanning(
+      paseo,
+      settings,
+      {
+        requirementText: "返工 BAOX-1630 --single-branch 仓端到端验证",
+        slug: "baox-1630-sb-e2e",
+        seedContext: {
+          reworkRepos: [
+            {
+              repo: "insurance-mcp-server",
+              featureBranch: targetBranch,
+              baseBranch: "master",
+              commitSha: remoteHeadSha,
+              status: "passed",
+              isFailed: false,
+            },
+          ],
+        },
+      },
+      { registry, index },
+    );
+
+    const proposed = await submitPlanningProposal(
+      paseo,
+      settings,
+      started.workspaceId,
+      {
+        planSource: "service_map",
+        queriedTools: ["resolveWorkspaceBlueprint"],
+        repos: [
+          {
+            alias: "insurance-mcp-server",
+            serviceName: "insurance-mcp-server",
+            projectId: "proj-sb-2",
+            repoRoot: singleBranchClone2,
+            branchMode: "branch-off",
+            branch: "feat/wrong-new-branch",
+          },
+        ],
+      },
+      { registry, index },
+    );
+    assert.equal(proposed.pendingPlan.repos[0]!.remoteBranchPendingFetch, true);
+    assert.deepEqual(proposed.pendingPlan.repos[0]!.reworkAutoCorrected, {
+      proposedBranchMode: "branch-off",
+      proposedBranch: "feat/wrong-new-branch",
+      correctedBranch: targetBranch,
+    });
+
+    await approveAndCommitPlan(
+      paseo,
+      settings,
+      {
+        workspaceId: started.workspaceId,
+        expectedPlanVersion: proposed.pendingPlan.planVersion,
+        repos: proposed.pendingPlan.repos,
+      },
+      { registry, index },
+    );
+    const activeTask = registry.activeBatchTasks.get(started.workspaceId);
+    if (activeTask) {
+      await activeTask.promise;
+    }
+
+    const savedMeta = workspaces.get(started.workspaceId)?.metadata?.multiRepo as MultiRepoMeta | undefined;
+    assert.equal(savedMeta?.planningPhase, "ready");
+    assert.equal(savedMeta?.batchProgress?.status, "completed");
+    assert.equal(savedMeta?.batchProgress?.steps?.[0]?.fetchedFromRemote, true);
+    assert.equal(savedMeta?.batchProgress?.steps?.[0]?.checkedOutSha, remoteHeadSha.slice(0, 8));
+    registry.disposeAll();
   });
 });
