@@ -30,6 +30,7 @@ import {
   type MultiRepoSettings,
   type MultiRepoWorkspaceItem,
   type PendingRepoMember,
+  type PlanSource,
   type PreArchiveCheck,
   type PreDetachCheckInput, // 改动原因：引入移除前安全预检入参类型；业务背景：CONTRACT-MRS001-03；影响范围：server/provisioner.ts
   PreDetachCheckInputSchema, // 改动原因：引入移除前安全预检入参校验 Schema；业务背景：CONTRACT-MRS001-03；影响范围：server/provisioner.ts
@@ -159,6 +160,9 @@ export interface ManagedAgentsTopologyContext {
   readonly melosProjectAlias?: string;
   readonly mapSnapshotId?: string;
   readonly releaseOrder?: readonly string[];
+  readonly planSource?: PlanSource;
+  readonly queriedTools?: readonly string[];
+  readonly fallbackReason?: string;
   readonly repos?: ReadonlyArray<{
     readonly alias: string;
     readonly serviceName?: string;
@@ -169,6 +173,13 @@ export interface ManagedAgentsTopologyContext {
   }>;
 }
 
+const PLAN_SOURCE_MD_LABELS: Readonly<Record<PlanSource, string>> = {
+  service_map: "服务地图",
+  ontology: "领域本体",
+  hybrid: "服务地图 + 本体",
+  local_index: "本地索引回退",
+};
+
 function escapeMarkdownTableCell(raw: string): string {
   return sanitizeSecrets(raw).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
 }
@@ -178,11 +189,23 @@ function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): 
   const projectAlias = topology.melosProjectAlias?.trim() || "";
   const mapSnapshotId = topology.mapSnapshotId?.trim() || "";
   const releaseOrder = (topology.releaseOrder ?? []).map((item) => item.trim()).filter(Boolean);
+  const planSource = topology.planSource;
+  const queriedTools = (topology.queriedTools ?? []).map((item) => item.trim()).filter(Boolean);
+  const fallbackReason = topology.fallbackReason?.trim() || "";
   const repos = topology.repos ?? [];
   const hasRepoTopology = repos.some((repo) => Boolean(repo.role || repo.serviceMeta));
   const referenceRepos = repos.filter((repo) => repo.role === "reference");
 
-  if (!melosLabel && !projectAlias && !mapSnapshotId && releaseOrder.length === 0 && !hasRepoTopology) {
+  if (
+    !melosLabel &&
+    !projectAlias &&
+    !mapSnapshotId &&
+    releaseOrder.length === 0 &&
+    !planSource &&
+    queriedTools.length === 0 &&
+    !fallbackReason &&
+    !hasRepoTopology
+  ) {
     return [];
   }
 
@@ -192,6 +215,18 @@ function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): 
     lines.push(`- 关联 Melos 工单：\`${sanitizeSecrets(melosLabel)}\`${projectSuffix}`);
   } else if (projectAlias) {
     lines.push(`- 关联 Melos 项目：\`${sanitizeSecrets(projectAlias)}\``);
+  }
+  if (planSource) {
+    const toolsSuffix =
+      queriedTools.length > 0
+        ? `（已查工具：${queriedTools.map((t) => `\`${sanitizeSecrets(t)}\``).join("、")}）`
+        : "";
+    lines.push(`- 规划来源：${PLAN_SOURCE_MD_LABELS[planSource]}${toolsSuffix}`);
+  } else if (queriedTools.length > 0) {
+    lines.push(`- 已查地图/本体工具：${queriedTools.map((t) => `\`${sanitizeSecrets(t)}\``).join("、")}`);
+  }
+  if (fallbackReason) {
+    lines.push(`- 回退说明：${sanitizeSecrets(fallbackReason)}`);
   }
   if (mapSnapshotId) {
     lines.push(`- 服务地图快照 ID：\`${sanitizeSecrets(mapSnapshotId)}\``);
@@ -295,6 +330,9 @@ export function buildManagedAgentsMd(
     melosProjectAlias: topology?.melosProjectAlias ?? requirementContext?.melosProjectAlias,
     mapSnapshotId: topology?.mapSnapshotId ?? requirementContext?.mapSnapshotId,
     releaseOrder: topology?.releaseOrder ?? requirementContext?.releaseOrder,
+    planSource: topology?.planSource ?? requirementContext?.planSource,
+    queriedTools: topology?.queriedTools ?? requirementContext?.queriedTools,
+    fallbackReason: topology?.fallbackReason ?? requirementContext?.fallbackReason,
     repos: topology?.repos ?? requirementContext?.repos,
   };
   const topologyLines = renderTopologyOverviewSection(mergedTopology);

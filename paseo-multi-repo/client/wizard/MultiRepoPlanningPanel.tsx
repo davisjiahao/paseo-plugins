@@ -23,6 +23,7 @@ import {
 } from "../../shared/rpc";
 import type {
   BatchProgressStepStatus,
+  PlanSource,
   PlanningProgressEvent,
   RepoRole,
   RepoSourceKind,
@@ -88,6 +89,13 @@ const SOURCE_KIND_LABELS: Readonly<Record<RepoSourceKind, string>> = {
   local_unregistered: "本地未注册仓",
   remote_clone: "远端待克隆",
   unresolved: "待补全来源",
+};
+
+const PLAN_SOURCE_LABELS: Readonly<Record<PlanSource, string>> = {
+  service_map: "来源：服务地图",
+  ontology: "来源：领域本体",
+  hybrid: "来源：服务地图 + 本体",
+  local_index: "来源：本地索引回退",
 };
 
 const PLANNING_STEPPER_ITEMS = [
@@ -179,6 +187,7 @@ export function MultiRepoPlanningPanel({
   const [originalReqExpanded, setOriginalReqExpanded] = useState(false);
   const [supplementExpanded, setSupplementExpanded] = useState(false);
   const [expandedReasons, setExpandedReasons] = useState<Readonly<Record<string, boolean>>>({});
+  const [expandedServiceMeta, setExpandedServiceMeta] = useState<Readonly<Record<string, boolean>>>({});
 
   // 卸载守卫、切仓防串态与纯状态协调快照：分离初始化查询序号与已初始化态变更序号（QA + CR P1-4）
   const mountedRef = useRef(true);
@@ -1006,6 +1015,135 @@ export function MultiRepoPlanningPanel({
             </Text>
           </View>
 
+          {/* 规划来源条：显著区分服务地图/本体命中、本地索引回退告警与历史未申报提案 */}
+          {(() => {
+            const planSource = pendingPlan.planSource;
+            const effectiveMapSnapshotId = pendingPlan.mapSnapshotId ?? meta.mapSnapshotId;
+            const queriedTools = pendingPlan.queriedTools ?? [];
+            const isLocalFallback = planSource === "local_index";
+            return (
+              <View
+                testID="planning-source-banner"
+                style={
+                  isLocalFallback
+                    ? undefined
+                    : [
+                        styles.sourceBanner,
+                        {
+                          borderColor: planSource ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                        },
+                      ]
+                }
+              >
+                {isLocalFallback ? (
+                  <View
+                    testID="planning-source-fallback-warning"
+                    style={[
+                      styles.sourceFallbackBox,
+                      {
+                        borderColor: theme.colors.statusWarning,
+                        backgroundColor: `${theme.colors.statusWarning}18`,
+                      },
+                    ]}
+                  >
+                    <View style={styles.repoHeaderLine}>
+                      <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                      <View
+                        style={[
+                          styles.sourceBadge,
+                          {
+                            borderColor: theme.colors.statusWarning,
+                            backgroundColor: theme.colors.surface1,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.sourceBadgeText, { color: theme.colors.statusWarning }]}>
+                          {PLAN_SOURCE_LABELS.local_index}
+                        </Text>
+                      </View>
+                      {effectiveMapSnapshotId ? (
+                        <View
+                          testID="planning-map-snapshot-id"
+                          style={[
+                            styles.sourceBadge,
+                            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                          ]}
+                        >
+                          <Text style={[styles.sourceBadgeText, { color: theme.colors.foregroundMuted }]}>
+                            快照：{effectiveMapSnapshotId}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    {pendingPlan.fallbackReason ? (
+                      <Text style={[styles.itemHint, { color: theme.colors.foreground }]}>
+                        回退原因：{pendingPlan.fallbackReason}
+                      </Text>
+                    ) : null}
+                    {queriedTools.length > 0 ? (
+                      <Text
+                        testID="planning-queried-tools"
+                        style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}
+                      >
+                        已尝试工具：{queriedTools.join("、")}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : (
+                  <View style={{ gap: 4 }}>
+                    <View style={styles.repoHeaderLine}>
+                      <View
+                        style={[
+                          styles.sourceBadge,
+                          {
+                            borderColor: planSource ? theme.colors.accent : theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.sourceBadgeText,
+                            { color: planSource ? theme.colors.accent : theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {planSource ? PLAN_SOURCE_LABELS[planSource] : "来源：未申报（历史提案）"}
+                        </Text>
+                      </View>
+                      {effectiveMapSnapshotId ? (
+                        <View
+                          testID="planning-map-snapshot-id"
+                          style={[
+                            styles.sourceBadge,
+                            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                          ]}
+                        >
+                          <Text style={[styles.sourceBadgeText, { color: theme.colors.foregroundMuted }]}>
+                            快照：{effectiveMapSnapshotId}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    {queriedTools.length > 0 ? (
+                      <Text
+                        testID="planning-queried-tools"
+                        style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}
+                      >
+                        已查工具：{queriedTools.join("、")}
+                      </Text>
+                    ) : null}
+                    {pendingPlan.fallbackReason ? (
+                      <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                        补充说明：{pendingPlan.fallbackReason}
+                      </Text>
+                    ) : null}
+                  </View>
+                )}
+              </View>
+            );
+          })()}
+
           {pendingPlan.summary ? (
             <Text style={[styles.bodyText, { color: theme.colors.foreground }]}>{pendingPlan.summary}</Text>
           ) : null}
@@ -1220,9 +1358,118 @@ export function MultiRepoPlanningPanel({
                     </View>
                   ) : null}
 
+                  {(() => {
+                    const sm = repo.serviceMeta;
+                    const ownedList = sm?.ownedResources ?? [];
+                    const upstreamList = sm?.upstream ?? [];
+                    const downstreamList = sm?.downstream ?? [];
+                    const hasTopologyDetails =
+                      ownedList.length > 0 || upstreamList.length > 0 || downstreamList.length > 0;
+                    const hasServiceMeta = Boolean(
+                      sm &&
+                        (sm.serviceCode ||
+                          sm.domain ||
+                          sm.owner ||
+                          sm.odinNs ||
+                          hasTopologyDetails ||
+                          typeof sm.openAnomalyCount === "number"),
+                    );
+                    if (!sm || !hasServiceMeta) return null;
+                    const isMetaExpanded = Boolean(expandedServiceMeta[repo.key]);
+                    const identityParts = [
+                      sm.serviceCode ? `编码：${sm.serviceCode}` : "",
+                      sm.domain ? `域：${sm.domain}` : "",
+                      sm.owner ? `负责：${sm.owner}` : "",
+                      sm.odinNs ? `Odin：${sm.odinNs}` : "",
+                    ].filter(Boolean);
+                    const depSummary =
+                      upstreamList.length > 0 || downstreamList.length > 0
+                        ? `上游 ${upstreamList.length} / 下游 ${downstreamList.length}`
+                        : "";
+                    return (
+                      <View
+                        testID={`planning-repo-service-meta-${repo.key}`}
+                        style={[
+                          styles.serviceMetaBox,
+                          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                        ]}
+                      >
+                        <View style={styles.repoHeaderLine}>
+                          {identityParts.length > 0 ? (
+                            <Text style={[styles.serviceMetaText, { color: theme.colors.foregroundMuted, flex: 1 }]}>
+                              {identityParts.join(" · ")}
+                            </Text>
+                          ) : null}
+                          {depSummary ? (
+                            <Text style={[styles.serviceMetaText, { color: theme.colors.foregroundMuted }]}>
+                              {depSummary}
+                            </Text>
+                          ) : null}
+                          {typeof sm.openAnomalyCount === "number" && sm.openAnomalyCount > 0 ? (
+                            <View
+                              style={[
+                                styles.sourceBadge,
+                                {
+                                  borderColor: theme.colors.statusWarning,
+                                  backgroundColor: `${theme.colors.statusWarning}18`,
+                                },
+                              ]}
+                            >
+                              <Text style={[styles.sourceBadgeText, { color: theme.colors.statusWarning }]}>
+                                异常 {sm.openAnomalyCount}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        {hasTopologyDetails ? (
+                          <View style={{ gap: 3 }}>
+                            <Pressable
+                              testID={`planning-repo-service-meta-toggle-${repo.key}`}
+                              accessibilityRole="button"
+                              onPress={() =>
+                                setExpandedServiceMeta((prev) => ({
+                                  ...prev,
+                                  [repo.key]: !prev[repo.key],
+                                }))
+                              }
+                              style={{ alignSelf: "flex-start" }}
+                            >
+                              <Text style={[styles.inlineLinkText, { color: theme.colors.accent }]}>
+                                {isMetaExpanded ? "收起拓扑明细" : "展开拓扑明细"}
+                              </Text>
+                            </Pressable>
+                            {isMetaExpanded ? (
+                              <View style={{ gap: 2 }}>
+                                {ownedList.length > 0 ? (
+                                  <Text style={[styles.serviceMetaText, { color: theme.colors.foregroundMuted }]}>
+                                    写主权资源：{ownedList.join("、")}
+                                  </Text>
+                                ) : null}
+                                {upstreamList.length > 0 ? (
+                                  <Text style={[styles.serviceMetaText, { color: theme.colors.foregroundMuted }]}>
+                                    上游依赖：{upstreamList.join("、")}
+                                  </Text>
+                                ) : null}
+                                {downstreamList.length > 0 ? (
+                                  <Text style={[styles.serviceMetaText, { color: theme.colors.foregroundMuted }]}>
+                                    下游依赖：{downstreamList.join("、")}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            ) : null}
+                          </View>
+                        ) : null}
+                      </View>
+                    );
+                  })()}
+
                   {repo.blockingIssues && repo.blockingIssues.length > 0 ? (
                     <Text style={[styles.itemHint, { color: theme.colors.statusDanger }]}>
-                      门控提示：{repo.blockingIssues.join("；")}
+                      门控提示：
+                      {repo.blockingIssues
+                        .map((issue) => (typeof issue === "string" ? issue : issue.message))
+                        .filter(Boolean)
+                        .join("；")}
                     </Text>
                   ) : null}
 
@@ -2106,6 +2353,30 @@ const styles = StyleSheet.create({
   sourceBadgeText: {
     fontSize: 10,
     fontWeight: "600",
+  },
+  sourceBanner: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  sourceFallbackBox: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 5,
+  },
+  serviceMetaBox: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 4,
+  },
+  serviceMetaText: {
+    fontSize: 11,
+    lineHeight: 16,
   },
   roleSeg: {
     alignSelf: "flex-start",

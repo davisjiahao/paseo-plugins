@@ -292,6 +292,16 @@ export const PlanningSeedContextSchema = z.object({
 });
 export type PlanningSeedContext = z.output<typeof PlanningSeedContextSchema>;
 
+/**
+ * 规划提案来源类型：区分服务地图、领域本体、混合查询与本地仓库索引回退。
+ * 严守零 node:/react 依赖，全部字段严格有界。
+ */
+export const PlanSourceSchema = z.enum(["service_map", "ontology", "hybrid", "local_index"]);
+export type PlanSource = z.output<typeof PlanSourceSchema>;
+
+export const PlanQueriedToolsSchema = z.array(z.string().trim().min(1).max(128)).max(20);
+export const PlanFallbackReasonSchema = z.string().trim().min(1).max(500);
+
 export const ExternalRefSchema = z.object({ // 外部需求引用条目（单号/文档/链接）
   raw: z.string().min(1).max(1024), // 原始引用标识或 URL（上限 1024）
   kind: z.enum(["issue", "doc", "url", "other"]).default("other"), // 引用分类
@@ -317,6 +327,9 @@ export const RequirementContextSchema = z.object({ // 结构化需求上下文�
   melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
   releaseOrder: ReleaseOrderSchema.optional(), // W3：建议发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
+  planSource: PlanSourceSchema.optional(), // 规划来源（历史快照缺省保持向后兼容）
+  queriedTools: PlanQueriedToolsSchema.optional(), // 实际调用的服务地图/本体只读工具清单
+  fallbackReason: PlanFallbackReasonSchema.optional(), // 回退本地仓库索引的原因说明（脱敏有界）
   repos: z
     .array(
       z.object({ // 选中子仓需求元数据快照
@@ -362,6 +375,7 @@ export const AiWorkspaceSettingsSchema = z.object({ // Host 级 AI 工作区规�
   readonlyMcpServers: z.array(z.string().trim().min(1).max(128)).max(50).default([]), // 仅作候选服务名白名单，绝不单独放行混合写能力 Server
   serviceCatalog: z.array(ServiceCatalogEntrySchema).max(200).default([]), // 服务目录映射上限 200
   plannerInstructions: z.string().max(4000).default(""), // 附加给 Planner 的自定义指令（上限 4000）
+  requireServiceMapSource: z.boolean().default(false), // 规划强制必查服务地图/本体硬门禁开关（默认关闭=软门禁）
 }); // 结束 AiWorkspaceSettingsSchema
 export type AiWorkspaceSettings = z.output<typeof AiWorkspaceSettingsSchema>; // 导出 AI 设置类型
 
@@ -507,6 +521,9 @@ export const PendingPlanSchema = z.object({ // 规划会话提交并水合后的
   repos: z.array(WorkspacePlanRepoSchema).max(50), // 直接复用既有 WorkspacePlanRepoSchema，上限 50 仓
   releaseOrder: ReleaseOrderSchema.optional(), // W3：建议发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
+  planSource: PlanSourceSchema.optional(), // 规划来源（历史提案缺省保持向后兼容）
+  queriedTools: PlanQueriedToolsSchema.optional(), // 实际调用的服务地图/本体只读工具清单
+  fallbackReason: PlanFallbackReasonSchema.optional(), // 回退本地索引的原因说明（脱敏有界）
   warnings: z.array(z.string()).optional(), // 非阻断告警信息列表
   externalLinkBlocked: z.boolean().optional(), // 纯外链需求且外链读取失败时的阻断标记
   manualOverrideConfirmed: z.boolean().optional(), // 用户人工勾选确认跳过纯外链阻断的标记
@@ -1424,6 +1441,9 @@ export const WorkspacePlanSchema = z.object({ // 完整工作区规划方案 DTO
   melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
   releaseOrder: ReleaseOrderSchema.optional(), // W3：建议发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
+  planSource: PlanSourceSchema.optional(), // 规划来源（历史方案缺省保持向后兼容）
+  queriedTools: PlanQueriedToolsSchema.optional(), // 实际调用的服务地图/本体只读工具清单
+  fallbackReason: PlanFallbackReasonSchema.optional(), // 回退本地索引的原因说明（脱敏有界）
   seedContext: PlanningSeedContextSchema.optional(), // W3：规划种子上下文
 }); // 结束 WorkspacePlanSchema
 export type WorkspacePlan = z.output<typeof WorkspacePlanSchema>; // 导出规划方案类型

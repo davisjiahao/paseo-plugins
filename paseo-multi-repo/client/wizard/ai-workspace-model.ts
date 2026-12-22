@@ -663,6 +663,7 @@ export interface AiSettingsFormDraft {
   readonly leadProfileId: string; // 默认 Lead Profile ID（空串表示自动）
   readonly readonlyMcpServersText: string; // 只读 MCP 白名单（逗号或换行分隔）
   readonly plannerInstructions: string; // 附加给 Planner 的自定义指令
+  readonly requireServiceMapSource: boolean; // 规划强制必查服务地图/本体硬门禁开关
   readonly serviceCatalog: readonly {
     readonly alias: string; // 子仓别名
     readonly name: string; // 服务展示名
@@ -682,6 +683,7 @@ export function aiSettingsToFormDraft(ai: AiWorkspaceSettings): AiSettingsFormDr
     leadProfileId: ai.leadProfileId ?? "", // null 映射为空串表示自动
     readonlyMcpServersText: ai.readonlyMcpServers.join(", "), // 逗号分隔展示候选只读 MCP
     plannerInstructions: ai.plannerInstructions ?? "", // 附加规划指令
+    requireServiceMapSource: ai.requireServiceMapSource === true, // 硬门禁开关（缺省 false）
     serviceCatalog: ai.serviceCatalog.map((item) => ({
       alias: item.alias,
       name: item.name,
@@ -749,6 +751,7 @@ export function validateAiSettingsDraft(
     readonlyMcpServers,
     serviceCatalog: normalizedCatalog,
     plannerInstructions: draft.plannerInstructions,
+    requireServiceMapSource: draft.requireServiceMapSource === true,
   });
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "AI 工作区规划配置校验失败" }; // 兜底 Schema 报错

@@ -394,6 +394,8 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     const toolRes = await submitTool.execute(
       {
         summary: "主写 policy-svc，只读参考 contract-idl",
+        planSource: "hybrid",
+        queriedTools: ["resolveWorkspaceBlueprint", "getServiceCard"],
         releaseOrder: ["policy-svc"],
         mapSnapshotId: "map-snap-901",
         repos: [
@@ -514,6 +516,8 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     await submitTool.execute(
       {
         summary: "理赔写主权 + IDL 只读参考",
+        planSource: "service_map",
+        queriedTools: ["resolveWorkspaceBlueprint"],
         releaseOrder: ["claim-svc"],
         mapSnapshotId: "snap-902",
         repos: [
@@ -1126,6 +1130,8 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     await submitTool.execute(
       {
         summary: "测试改参考基线",
+        planSource: "local_index",
+        fallbackReason: "测试切换参考仓基线",
         repos: [
           { alias: "write-svc", projectId: "proj-write", repoRoot: repoWrite, baseBranch: "main", branch: "feat/p1-3", role: "write" },
           { alias: "ref-multi-branch", projectId: "proj-ref", repoRoot: repoRef, baseBranch: "main", role: "reference" },

@@ -21,6 +21,8 @@ import {
   type MultiRepoMeta,
   MultiRepoMetaSchema,
   type MultiRepoSettings, // 改动原因：引入宿主配置类型以透传 readLatestSettings；业务背景：IMP-MRS001-03；影响范围：server/agent-bridge.ts
+  PlanQueriedToolsSchema,
+  PlanSourceSchema,
   type PreDetachCheckOutput, // 改动原因：引入移除预检结构化详情类型透出至 T3 拒绝响应；业务背景：CONTRACT-MRS001-T3；影响范围：server/agent-bridge.ts
   ReleaseOrderSchema,
   type RepoBinding,
@@ -1543,6 +1545,18 @@ function createMultiRepoTools(
       warnings: z.array(z.string()).optional().describe("可选非阻断提示列表"),
       releaseOrder: ReleaseOrderSchema.optional().describe("按上下游拓扑建议的发布顺序（<=50）"),
       mapSnapshotId: z.string().trim().min(1).max(128).optional().describe("服务地图快照 ID"),
+      planSource: PlanSourceSchema.describe(
+        "规划来源（必填）：service_map=仅服务地图 / ontology=仅领域本体 / hybrid=服务地图+本体 / local_index=回退本地仓库索引（开启硬门禁时将被拒收）",
+      ),
+      queriedTools: PlanQueriedToolsSchema.optional().describe(
+        "实际调用的服务地图/本体只读工具名列表（如 resolveWorkspaceBlueprint、getServiceCard；来源非 local_index 时至少填 1 项）",
+      ),
+      fallbackReason: z
+        .string()
+        .trim()
+        .max(500)
+        .optional()
+        .describe("回退本地仓库索引的原因说明（planSource=local_index 时必填；hybrid 可选保留）"),
       repos: z
         .array(
           z.object({
@@ -2143,12 +2157,19 @@ function buildUnlockedReadyInstruction(meta: MultiRepoMeta): string {
   ].join("\n");
 }
 
-function buildPlanningReadonlyInstruction(): string {
+function buildPlanningReadonlyInstruction(requireServiceMapSource = false): string {
+  const sourceLine = requireServiceMapSource
+    ? "【硬性必查门禁已开启】必须先通过 `pcc` 调用服务地图/本体只读工具（`resolveWorkspaceBlueprint`，缺失时组合 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可只读查阅 `Cooper`）；禁止以 `planSource=\"local_index\"` 回退（服务端将 `[SERVICE_MAP_SOURCE_REQUIRED]` 拒收）。"
+    : "优先通过已挂载的服务地图/本体只读 MCP 工具（如 `pcc`：`resolveWorkspaceBlueprint`，缺失时组合调用 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可只读查阅 `Cooper`）分析影响面与写主权；若工具不可用或失败可回退本地仓库索引，但须申报 `planSource=\"local_index\"` 并必填 `fallbackReason`。";
+  const submitLine = requireServiceMapSource
+    ? "完成规划后调用 `multi_repo_submit_plan` 提交结构化提案，必填 `planSource`（禁止 `local_index`）与 `queriedTools`（至少 1 个实际调用工具），为各仓标注 `role`（`write` / `reference` / `downstream-verify`）与 `serviceMeta`，并在顶层填写 `releaseOrder` 与 `mapSnapshotId`。"
+    : "完成规划后调用 `multi_repo_submit_plan` 提交结构化提案，必填 `planSource`、命中地图/本体时必填 `queriedTools`、回退本地索引时必填 `fallbackReason`，为各仓标注 `role`（`write` / `reference` / `downstream-verify`）与 `serviceMeta`，并在顶层填写 `releaseOrder` 与 `mapSnapshotId`。";
   return [
     "[Multi-Repo Planning] 当前处于空多仓工作区需求规划与排查阶段（尚未挂载业务子仓）。",
     "未确认建仓前请勿直接修改目标业务仓源码或创建/推送业务代码分支；查日志、跑排查命令、调用外部 MCP/浏览器、提报 RDS/运维工单或更新 Melos 等非修改业务源码的操作在用户授权下均可正常执行，无需先确认建仓或新开会话。",
-    "优先通过已挂载的服务地图/本体只读 MCP 工具（如 `pcc`：`resolveWorkspaceBlueprint`，缺失时回退组合调用 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可只读查阅 `Cooper`）分析影响面与写主权；若工具不可用或失败则优雅回退本地仓库索引（切勿阻塞建区）。",
-    "完成规划后调用 `multi_repo_submit_plan` 提交结构化提案，为各仓标注 `role`（`write` / `reference` / `downstream-verify`）与 `serviceMeta`，并在顶层填写 `releaseOrder` 与 `mapSnapshotId`。",
+    sourceLine,
+    "防踩坑：① 通过 `pcc` 调用 `mcp-osim` 实例的 `resolveWorkspaceBlueprint` / `getServiceCard` / `getBlastRadius` 等工具时，schema 默认 `env=\"prod\"` 会报 `INVALID_ARGUMENT: 当前实例仅支持查询 env=[osim]`，**必须显式传 `env: \"osim\"`**；② 服务编码（如 `svc:strategic-manhattan-oppenheimer-wechat_gateway`）与仓库目录名（`manhattan-oppenheimer-wechat-gateway`）可能不一致，首次未命中须改用 `gitRepo` 或响应中的 `suggestions` 二次检索，切勿单次未命中即判定不可用。",
+    submitLine,
   ].join("\n");
 }
 
@@ -2235,7 +2256,26 @@ export function createAgentOpenBeforeHandler(
     resolvedTools.listProjectsTool,
   ];
 
-  const buildPlanningReadonlyResponse = (request: PluginSessionOpenRequest): PluginSessionOpenRequest => {
+  const readRequireServiceMapSource = async (): Promise<boolean> => {
+    try {
+      if (options.getAiSettings) {
+        const ai = await options.getAiSettings();
+        return ai?.requireServiceMapSource === true;
+      }
+      if (options.readLatestSettings) {
+        const latest = await options.readLatestSettings();
+        return latest?.ai?.requireServiceMapSource === true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  const buildPlanningReadonlyResponse = async (
+    request: PluginSessionOpenRequest,
+  ): Promise<PluginSessionOpenRequest> => {
+    const requireServiceMapSource = await readRequireServiceMapSource();
     const preservedNonMultiRepoTools = request.tools.filter(
       (tool) => !MULTI_REPO_TOOL_NAMES.has(tool.name) && !tool.name.startsWith("multi_repo_"),
     );
@@ -2243,7 +2283,7 @@ export function createAgentOpenBeforeHandler(
       ...request,
       appendSystemPrompt: [
         ...(request.appendSystemPrompt ?? []),
-        buildPlanningReadonlyInstruction(),
+        buildPlanningReadonlyInstruction(requireServiceMapSource),
       ],
       env: {
         ...stripTargetCwdEnv(request.env),
@@ -2326,7 +2366,7 @@ export function createAgentOpenBeforeHandler(
         if (fromAgentId && meta) {
           scheduleSessionLinkMigration(paseo, meta, request, "planning");
         }
-        return buildPlanningReadonlyResponse(request);
+        return await buildPlanningReadonlyResponse(request);
       }
     }
 
@@ -2436,7 +2476,7 @@ export function createAgentOpenBeforeHandler(
     // MRA-002：即使交接后继或原地切 Provider 后丢失角色标记，只要命中未归档 planningSession（含 from-agent 后继）仍锁死规划门控
     if (isPlanningSessionOrHandoffRequest(request, meta)) {
       scheduleSessionLinkMigration(paseo, meta, request, "planning");
-      return buildPlanningReadonlyResponse(request);
+      return await buildPlanningReadonlyResponse(request);
     }
 
     const manifestPath = path.join(meta.rootDir, MULTI_REPO_META_FILENAME);

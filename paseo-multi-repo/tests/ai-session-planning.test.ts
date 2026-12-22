@@ -462,6 +462,8 @@ describe("MRA-002 server ai-session-planning", () => {
     const submitRes = await submitTool.execute(
       {
         summary: "仅接入 orders 服务",
+        planSource: "local_index",
+        fallbackReason: "测试环境未挂载服务地图 MCP",
         repos: [
           {
             alias: "orders",
@@ -599,6 +601,8 @@ describe("MRA-002 server ai-session-planning", () => {
     await submitTool.execute(
       {
         summary: "新增 svc-a 健康检查",
+        planSource: "local_index",
+        fallbackReason: "测试环境未挂载服务地图 MCP",
         repos: [
           {
             alias: "svc-a",
@@ -784,6 +788,8 @@ describe("MRA-002 server ai-session-planning", () => {
     await submitTool.execute(
       {
         summary: "双仓联调",
+        planSource: "local_index",
+        fallbackReason: "测试环境未挂载服务地图 MCP",
         repos: [
           { alias: "svc-a", projectId: "proj-a", repoRoot: repoA, baseBranch: "main", branch: "feat/cancel-test" },
           { alias: "svc-b", projectId: "proj-b", repoRoot: repoB, baseBranch: "main", branch: "feat/cancel-test" },
@@ -919,7 +925,11 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       started.workspaceId,
-      { repos: [{ alias: "svc-a", repoRoot: repoA, branch: "feat/concurrent-plan" }] },
+      {
+        planSource: "local_index",
+        fallbackReason: "测试并发提案",
+        repos: [{ alias: "svc-a", repoRoot: repoA, branch: "feat/concurrent-plan" }],
+      },
       { registry, index },
     );
 
@@ -957,7 +967,11 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       started.workspaceId,
-      { repos: [{ alias: "svc-a", repoRoot: repoA, branch: "feat/retry-clean" }] },
+      {
+        planSource: "local_index",
+        fallbackReason: "测试残留干净 worktree 清理",
+        repos: [{ alias: "svc-a", repoRoot: repoA, branch: "feat/retry-clean" }],
+      },
       { registry, index },
     );
 
@@ -990,7 +1004,11 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       startedDirty.workspaceId,
-      { repos: [{ alias: "svc-a", repoRoot: repoA, branch: "feat/retry-dirty" }] },
+      {
+        planSource: "local_index",
+        fallbackReason: "测试脏残留 worktree 拦截",
+        repos: [{ alias: "svc-a", repoRoot: repoA, branch: "feat/retry-dirty" }],
+      },
       { registry, index },
     );
     const dirtyWt = path.join(startedDirty.meta.rootDir, "svc-a");
@@ -1037,7 +1055,11 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       started.workspaceId,
-      { repos: [{ alias: "svc-a", repoRoot: repoA, branch: "feat/retry-ignored-new" }] },
+      {
+        planSource: "local_index",
+        fallbackReason: "测试 ignored 文件保留保护",
+        repos: [{ alias: "svc-a", repoRoot: repoA, branch: "feat/retry-ignored-new" }],
+      },
       { registry, index },
     );
 
@@ -1144,7 +1166,11 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       started.workspaceId,
-      { repos: [{ alias: "svc-a", repoRoot: repoA, branchMode: "branch-off", branch: targetBranch }] },
+      {
+        planSource: "local_index",
+        fallbackReason: "测试 branch-off 重启复用",
+        repos: [{ alias: "svc-a", repoRoot: repoA, branchMode: "branch-off", branch: targetBranch }],
+      },
       { registry, index },
     );
 
@@ -1344,6 +1370,8 @@ describe("MRA-002 server ai-session-planning", () => {
     const submitRes = await submitTool.execute(
       {
         summary: "better-paseo-antigravity 提交提案",
+        planSource: "local_index",
+        fallbackReason: "测试环境未挂载服务地图 MCP",
         repos: [
           {
             alias: "svc-agy",
@@ -1491,6 +1519,8 @@ describe("MRA-002 server ai-session-planning", () => {
       const submitRes = await submitTool.execute(
         {
           summary: "后继会话提交规划提案",
+          planSource: "local_index",
+          fallbackReason: "测试环境未挂载服务地图 MCP",
           repos: [
             {
               alias: "svc-handoff",
@@ -2391,7 +2421,12 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       started.workspaceId,
-      { summary: "提案摘要", repos: [{ alias: "svc-a", repoRoot: repoA, baseBranch: "main", branch: "feat/u" }] },
+      {
+        summary: "提案摘要",
+        planSource: "local_index",
+        fallbackReason: "测试跳过拉仓解锁",
+        repos: [{ alias: "svc-a", repoRoot: repoA, baseBranch: "main", branch: "feat/u" }],
+      },
       { registry, index },
     );
     const emitted: PlanningProgressEvent[] = [];

@@ -420,6 +420,7 @@ test("TC-MRA001-36: AI 插件设置草稿校验拦截含凭据/非法 serviceCat
     leadProfileId: "",
     readonlyMcpServersText: "",
     plannerInstructions: "",
+    requireServiceMapSource: false,
     serviceCatalog: [],
   });
   assert.equal(emptyCheck.ok, true);
@@ -435,6 +436,7 @@ test("TC-MRA001-36: AI 插件设置草稿校验拦截含凭据/非法 serviceCat
     leadProfileId: "lead-main",
     readonlyMcpServersText: "cooper-readonly, issue-reader",
     plannerInstructions: "优先复用本地已注册项目",
+    requireServiceMapSource: false,
     serviceCatalog: [
       {
         alias: "order-svc",
@@ -461,6 +463,7 @@ test("TC-MRA001-36: AI 插件设置草稿校验拦截含凭据/非法 serviceCat
     leadProfileId: "",
     readonlyMcpServersText: "",
     plannerInstructions: "",
+    requireServiceMapSource: false,
     serviceCatalog: [
       {
         alias: "secret-svc",
@@ -485,6 +488,7 @@ test("TC-MRA001-36: AI 插件设置草稿校验拦截含凭据/非法 serviceCat
     leadProfileId: "",
     readonlyMcpServersText: "",
     plannerInstructions: "",
+    requireServiceMapSource: false,
     serviceCatalog: [
       {
         alias: "token-svc",

@@ -28,6 +28,8 @@ import {
   MultiRepoMetaSchema,
   type MultiRepoSettings,
   type PendingPlan,
+  type PlanSource,
+  PlanSourceSchema,
   type PlanningProgressEvent,
   type PlanningSessionState,
   ReleaseOrderSchema,
@@ -114,6 +116,9 @@ export interface SubmitPlanningProposalInput {
   warnings?: string[];
   releaseOrder?: string[];
   mapSnapshotId?: string;
+  planSource: PlanSource;
+  queriedTools?: string[];
+  fallbackReason?: string;
   repos: PlanningProposalRepoInput[];
 }
 
@@ -521,18 +526,39 @@ export async function buildPlanningInitialPrompt(
     seedLines.push(`- 预设发布顺序参考：${meta.releaseOrder.join(" -> ")}`);
   }
 
+  const requireServiceMapSource = settings.ai.requireServiceMapSource === true;
+  const sourceGuideLines = requireServiceMapSource
+    ? [
+        "## 服务地图与本体查询（硬性必查门禁已开启）",
+        "当前主机已开启**强制必查门禁**：提交提案前**必须**先通过 `pcc` 的 `find_tools` / `call_tool` 调用服务地图或领域本体只读工具，禁止以 `planSource=\"local_index\"` 回退（会被服务端 `[SERVICE_MAP_SOURCE_REQUIRED]` 拒收）：",
+        "1. **首选工具**：调用 `resolveWorkspaceBlueprint`（参数 `{ env?, domain?, keywords?, gitRepos?, serviceCodes?, symbols?, hops: 1..2 }`），一次性获取推荐仓库列表、角色分级、服务元数据、建议发布顺序与快照 ID。",
+        "2. **组合查询**：若当前环境尚未部署 `resolveWorkspaceBlueprint`，请组合调用只读工具 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；若需求含 PRD 链接，可按需只读查阅 `Cooper` 文档补全上下文。",
+        "3. **env 参数防踩坑**：通过 `pcc` 调用 `mcp-osim` 实例的 `resolveWorkspaceBlueprint` / `getServiceCard` / `getBlastRadius` 等工具时，schema 默认 `env=\"prod\"` 会报 `INVALID_ARGUMENT: 当前实例仅支持查询 env=[osim]`，**必须显式传 `env: \"osim\"`**。",
+        "4. **编码≠目录名防踩坑**：服务编码（如 `svc:strategic-manhattan-oppenheimer-wechat_gateway`）与仓库目录名（`manhattan-oppenheimer-wechat-gateway`）可能不一致；首次未命中时须改用 `gitRepo` 或响应中的 `suggestions` 二次检索，切勿单次未命中即判定不可用。",
+      ]
+    : [
+        "## 服务地图与本体查询引导（推荐优先执行）",
+        "请优先通过当前会话已挂载的 MCP 工具（如 `pcc` 的 `find_tools` / `call_tool`）查询服务地图与领域本体，识别跨服务影响面、写主权边界与发布拓扑：",
+        "1. **首选工具**：调用 `resolveWorkspaceBlueprint`（参数 `{ env?, domain?, keywords?, gitRepos?, serviceCodes?, symbols?, hops: 1..2 }`），一次性获取推荐仓库列表、角色分级、服务元数据、建议发布顺序与快照 ID。",
+        "2. **组合回退**：若当前环境尚未部署 `resolveWorkspaceBlueprint`，请组合调用只读工具 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；若需求含 PRD 链接，可按需只读查阅 `Cooper` 文档补全上下文。",
+        "3. **env 参数防踩坑**：通过 `pcc` 调用 `mcp-osim` 实例的 `resolveWorkspaceBlueprint` / `getServiceCard` / `getBlastRadius` 等工具时，schema 默认 `env=\"prod\"` 会报 `INVALID_ARGUMENT: 当前实例仅支持查询 env=[osim]`，**必须显式传 `env: \"osim\"`**。",
+        "4. **编码≠目录名防踩坑**：服务编码（如 `svc:strategic-manhattan-oppenheimer-wechat_gateway`）与仓库目录名（`manhattan-oppenheimer-wechat-gateway`）可能不一致；首次未命中时须改用 `gitRepo` 或响应中的 `suggestions` 二次检索，切勿单次未命中即判定不可用。",
+        "5. **兜底回退（须申报原因）**：若当前环境未挂载上述 MCP 工具或查询失败/超时，请回退使用下方「可用仓库与服务目录索引」完成规划，并在提交提案时设 `planSource: \"local_index\"` 且必填 `fallbackReason` 说明具体原因。",
+      ];
+
   const lines = [
     "你当前处于空多仓工作区的**需求规划与排查阶段**（尚未确认挂载业务仓库）。",
     "**工作区边界说明**：未确认建仓前请勿直接修改目标业务仓源码、创建业务代码分支或推送业务代码；查日志、执行诊断命令、调用外部 MCP/浏览器、提交或跟进 RDS/运维/Melos 工单等**非修改业务源码的操作**在用户授权下均可正常执行，无需等待建仓或切换会话。若分析后需要挂载仓库改动代码，请调用 `multi_repo_submit_plan` 提交结构化仓库提案。",
     "",
-    "## 服务地图与本体查询引导（推荐优先执行）",
-    "请优先通过当前会话已挂载的 MCP 工具（如 `pcc` 的 `find_tools` / `call_tool`）查询服务地图与领域本体，识别跨服务影响面、写主权边界与发布拓扑：",
-    "1. **首选工具**：调用 `resolveWorkspaceBlueprint`（参数 `{ env?, domain?, keywords?, gitRepos?, serviceCodes?, symbols?, hops: 1..2 }`），一次性获取推荐仓库列表、角色分级、服务元数据、建议发布顺序与快照 ID。",
-    "2. **优雅回退**：若当前环境尚未部署 `resolveWorkspaceBlueprint`，请组合调用只读工具 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；若需求含 PRD 链接，可按需只读查阅 `Cooper` 文档补全上下文。",
-    "3. **兜底回退（切勿阻塞建区）**：若当前环境未挂载上述 MCP 工具或查询失败/超时，请直接回退使用下方「可用仓库与服务目录索引」完成规划。",
+    ...sourceGuideLines,
     "",
     "## 提交提案要求（`multi_repo_submit_plan`）",
     "完成分析后，请务必调用工具 `multi_repo_submit_plan` 提交结构化仓库提案，供用户在右侧规划面板核对并一键后台建仓：",
+    "- **必填 `planSource`**：`\"service_map\"`（仅服务地图）/ `\"ontology\"`（仅领域本体）/ `\"hybrid\"`（服务地图+本体）/ `\"local_index\"`（回退本地仓库索引，开启硬门禁时将被拒收）；",
+    "- **申报 `queriedTools`**：命中服务地图/本体时至少列出 1 个实际调用的只读工具名（如 `[\"resolveWorkspaceBlueprint\", \"getServiceCard\"]`）；",
+    requireServiceMapSource
+      ? "- **硬门禁提示**：禁止申报 `planSource=\"local_index\"`；若确实无需拉仓或无法查询地图，请引导用户前往「设置 → Multi-Repo」关闭硬门禁或点击「跳过拉仓 · 解锁当前对话」；"
+      : "- **回退必填 `fallbackReason`**：当 `planSource=\"local_index\"` 时必须说明未命中或失败原因（如未挂载 `pcc`、调用超时或服务未收录）；",
     "- 为每个仓库显式标注 `role`：`write`（本次需改代码的写主权仓）、`reference`（仅参考上游契约/协议的只读参考仓，挂载为 detached HEAD 且不建特性分支，可省略 `branch` 或与 `baseBranch` 同名）、`downstream-verify`（下游回归验证仓）；",
     "- 尽可能填充各仓 `serviceMeta`（`serviceCode`、`odinNs`、`owner`、`domain`、`ownedResources`、`upstream`、`downstream`、`openAnomalyCount`）；",
     "- 在提案顶层填写 `releaseOrder`（按上下游拓扑建议的发布顺序）与 `mapSnapshotId`（服务地图快照 ID）。",
@@ -1021,6 +1047,62 @@ export async function submitPlanningProposal(
       throw new Error(`[INVALID_PLANNING_PHASE] 当前工作区处于 "${phase}" 阶段，禁止覆盖规划提案`);
     }
 
+    // 1. 单一事实源校验与归一化规划来源（脱敏、去重、有界截断）
+    const planSourceCheck = PlanSourceSchema.safeParse(rawInput.planSource);
+    if (!planSourceCheck.success) {
+      throw new Error(
+        "[PLAN_SOURCE_REQUIRED] 提交规划提案必须申报合法的 planSource（service_map / ontology / hybrid / local_index）",
+      );
+    }
+    const planSource = planSourceCheck.data;
+
+    const normalizedQueriedTools: string[] = [];
+    const seenToolNames = new Set<string>();
+    for (const rawTool of rawInput.queriedTools ?? []) {
+      if (typeof rawTool !== "string") continue;
+      const trimmed = rawTool.trim();
+      if (!trimmed) continue;
+      const sanitizedTool = sanitizeSecrets(trimmed).trim().slice(0, 128);
+      if (!sanitizedTool || seenToolNames.has(sanitizedTool)) continue;
+      seenToolNames.add(sanitizedTool);
+      normalizedQueriedTools.push(sanitizedTool);
+      if (normalizedQueriedTools.length >= 20) break;
+    }
+
+    const rawFallbackReason = typeof rawInput.fallbackReason === "string" ? rawInput.fallbackReason.trim() : "";
+    const normalizedFallbackReason = rawFallbackReason
+      ? sanitizeSecrets(rawFallbackReason).trim().slice(0, 500)
+      : "";
+
+    const sourceWarnings: string[] = [];
+    if (planSource === "local_index") {
+      if (settings.ai.requireServiceMapSource === true) {
+        throw new Error(
+          "[SERVICE_MAP_SOURCE_REQUIRED] 当前主机已开启强制必查服务地图/本体硬门禁，禁止以 planSource=\"local_index\" 回退；请先通过 pcc 调用服务地图/本体工具（mcp-osim 实例必须显式传 env=\"osim\"），或前往「设置 → Multi-Repo」关闭硬门禁 / 点击「跳过拉仓 · 解锁当前对话」",
+        );
+      }
+      if (!normalizedFallbackReason) {
+        throw new Error(
+          "[PLAN_SOURCE_FALLBACK_REASON_REQUIRED] 回退本地仓库索引（planSource=\"local_index\"）时必须填写 fallbackReason 说明未命中或失败原因",
+        );
+      }
+      sourceWarnings.push(
+        `本次选仓未命中服务地图/本体，已回退本地仓库索引（原因：${normalizedFallbackReason}），请重点核对仓库清单、角色与发布顺序`,
+      );
+    } else {
+      if (normalizedQueriedTools.length === 0) {
+        throw new Error(
+          `[PLAN_SOURCE_TOOLS_REQUIRED] 申报 planSource="${planSource}" 时，queriedTools 至少需列出 1 个实际调用的服务地图/本体工具名`,
+        );
+      }
+    }
+
+    // service_map / ontology 不落无意义的 fallbackReason；hybrid 仅保留非空值
+    const persistedFallbackReason =
+      planSource === "local_index" || planSource === "hybrid"
+        ? normalizedFallbackReason || undefined
+        : undefined;
+
     const combinedText = [meta.originalRequirementText ?? "", meta.supplementedRequirementText ?? ""]
       .filter(Boolean)
       .join("\n\n");
@@ -1066,6 +1148,20 @@ export async function submitPlanningProposal(
         ? sanitizeSecrets(rawInput.mapSnapshotId.trim()).slice(0, 128)
         : meta.mapSnapshotId;
 
+    if (
+      planSource !== "local_index" &&
+      !parsedMapSnapshotId &&
+      mappedRepos.every((repo) => !repo.serviceMeta)
+    ) {
+      sourceWarnings.push(
+        "已申报来源为服务地图/本体，但缺失 mapSnapshotId 与各仓 serviceMeta，建议补充快照 ID 或服务元数据以便审阅溯源",
+      );
+    }
+
+    const dedupedWarnings = Array.from(
+      new Set([...(rawInput.warnings ?? []).map((w) => sanitizeSecrets(w)), ...sourceWarnings]),
+    );
+
     const draftPlan: WorkspacePlan = {
       requirementText: combinedText || "待补充需求",
       requirementSummary: sanitizeSecrets(rawInput.summary?.trim() || deriveTitleFromRequirement(combinedText)).slice(0, 4000),
@@ -1078,12 +1174,15 @@ export async function submitPlanningProposal(
       workspaceKindLockedMulti: true,
       repos: mappedRepos,
       globalBlockingIssues: [],
-      warnings: (rawInput.warnings ?? []).map((w) => sanitizeSecrets(w)),
+      warnings: dedupedWarnings,
       ...(meta.melosIssueId ? { melosIssueId: meta.melosIssueId } : {}),
       ...(meta.melosIssueIdentifier ? { melosIssueIdentifier: meta.melosIssueIdentifier } : {}),
       ...(meta.melosProjectAlias ? { melosProjectAlias: meta.melosProjectAlias } : {}),
       ...(parsedReleaseOrder ? { releaseOrder: parsedReleaseOrder } : {}),
       ...(parsedMapSnapshotId ? { mapSnapshotId: parsedMapSnapshotId } : {}),
+      planSource,
+      ...(normalizedQueriedTools.length > 0 ? { queriedTools: normalizedQueriedTools } : {}),
+      ...(persistedFallbackReason ? { fallbackReason: persistedFallbackReason } : {}),
       ...(meta.seedContext ? { seedContext: meta.seedContext } : {}),
     };
 
@@ -1104,6 +1203,9 @@ export async function submitPlanningProposal(
       repos: hydrated.plan.repos,
       ...(hydrated.plan.releaseOrder ? { releaseOrder: hydrated.plan.releaseOrder } : {}),
       ...(hydrated.plan.mapSnapshotId ? { mapSnapshotId: hydrated.plan.mapSnapshotId } : {}),
+      planSource,
+      ...(normalizedQueriedTools.length > 0 ? { queriedTools: normalizedQueriedTools } : {}),
+      ...(persistedFallbackReason ? { fallbackReason: persistedFallbackReason } : {}),
       warnings: hydrated.plan.warnings,
       externalLinkBlocked,
       updatedAt: nowIso,
@@ -1635,6 +1737,9 @@ async function runBatchAttachInBackground(
         .join("\n\n");
       const effectiveReleaseOrder = meta.pendingPlan?.releaseOrder ?? meta.releaseOrder;
       const effectiveMapSnapshotId = meta.pendingPlan?.mapSnapshotId ?? meta.mapSnapshotId;
+      const effectivePlanSource = meta.pendingPlan?.planSource;
+      const effectiveQueriedTools = meta.pendingPlan?.queriedTools;
+      const effectiveFallbackReason = meta.pendingPlan?.fallbackReason;
       const reqContext = sanitizeRecord(
         RequirementContextSchema.parse({
           version: 1,
@@ -1647,6 +1752,11 @@ async function runBatchAttachInBackground(
           ...(meta.melosProjectAlias ? { melosProjectAlias: meta.melosProjectAlias } : {}),
           ...(effectiveReleaseOrder ? { releaseOrder: effectiveReleaseOrder } : {}),
           ...(effectiveMapSnapshotId ? { mapSnapshotId: effectiveMapSnapshotId } : {}),
+          ...(effectivePlanSource ? { planSource: effectivePlanSource } : {}),
+          ...(effectiveQueriedTools && effectiveQueriedTools.length > 0
+            ? { queriedTools: effectiveQueriedTools }
+            : {}),
+          ...(effectiveFallbackReason ? { fallbackReason: effectiveFallbackReason } : {}),
           repos: selectedRepos.map((repo) => {
             const binding = finalBindingsByAlias.get(repo.alias)!;
             return {
@@ -2229,6 +2339,12 @@ export async function unlockPlanningSession(
     const combinedReq = [meta.originalRequirementText ?? "", meta.supplementedRequirementText ?? ""]
       .filter(Boolean)
       .join("\n\n");
+    // 与 runBatchAttachInBackground 对齐：优先取 pendingPlan 中的发布顺序、快照与规划来源溯源
+    const effectiveReleaseOrder = meta.pendingPlan?.releaseOrder ?? meta.releaseOrder;
+    const effectiveMapSnapshotId = meta.pendingPlan?.mapSnapshotId ?? meta.mapSnapshotId;
+    const effectivePlanSource = meta.pendingPlan?.planSource;
+    const effectiveQueriedTools = meta.pendingPlan?.queriedTools;
+    const effectiveFallbackReason = meta.pendingPlan?.fallbackReason;
     const reqContext = sanitizeRecord(
       RequirementContextSchema.parse({
         version: 1,
@@ -2239,8 +2355,13 @@ export async function unlockPlanningSession(
         ...(meta.melosIssueId ? { melosIssueId: meta.melosIssueId } : {}),
         ...(meta.melosIssueIdentifier ? { melosIssueIdentifier: meta.melosIssueIdentifier } : {}),
         ...(meta.melosProjectAlias ? { melosProjectAlias: meta.melosProjectAlias } : {}),
-        ...(meta.releaseOrder ? { releaseOrder: meta.releaseOrder } : {}),
-        ...(meta.mapSnapshotId ? { mapSnapshotId: meta.mapSnapshotId } : {}),
+        ...(effectiveReleaseOrder ? { releaseOrder: effectiveReleaseOrder } : {}),
+        ...(effectiveMapSnapshotId ? { mapSnapshotId: effectiveMapSnapshotId } : {}),
+        ...(effectivePlanSource ? { planSource: effectivePlanSource } : {}),
+        ...(effectiveQueriedTools && effectiveQueriedTools.length > 0
+          ? { queriedTools: effectiveQueriedTools }
+          : {}),
+        ...(effectiveFallbackReason ? { fallbackReason: effectiveFallbackReason } : {}),
         repos: [],
       }),
     );

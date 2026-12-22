@@ -960,6 +960,7 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
         readonlyMcpServers: ["readonly-tickets", "mixed-ticket-server"], // 白名单同时列名纯只读与混合写 Server（D08）
         serviceCatalog: [], // 空服务目录
         plannerInstructions: "", // 空自定义指令
+        requireServiceMapSource: false,
       }), // 结束配置提供器
       onPlannerMcpStripped: (info) => { // 收集剥离审计明细
         auditLogs.push(info); // 追加审计条目
@@ -1041,6 +1042,7 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
         readonlyMcpServers: ["readonly-tickets", "mixed-ticket-server"], // 白名单
         serviceCatalog: [], // 空服务目录
         plannerInstructions: "", // 空指令
+        requireServiceMapSource: false,
       }),
       verifyEnforcedPermissionGate: (providerId, modeId) => providerId === "claude" && modeId === "strict-approval", // 仅放行服务端明确核验通过的 (provider, modeId)
     });
@@ -1199,6 +1201,7 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
           readonlyMcpServers: ["http-ro", "stdio-ro", "http-mixed"], // 白名单含 2 台纯只读 + 1 台混合，排除 unlisted-ro
           serviceCatalog: [],
           plannerInstructions: "",
+          requireServiceMapSource: false,
         }),
         verifyMcpServerReadonly: cachedVerifier, // 接入服务端实例级正向核验源（metadata 不再传 multiRepoVerifiedReadonlyMcpServers）
       });
@@ -1248,6 +1251,7 @@ test("agent-bridge: Lead 与 Service Worker 角色判别、工具边界与单仓
           readonlyMcpServers: ["bad-cursor-null", "stdio-ro"], // 白名单显式包含返回 nextCursor: null 的 HTTP Server 与正常 Stdio 只读 Server
           serviceCatalog: [],
           plannerInstructions: "",
+          requireServiceMapSource: false,
         }),
         verifyMcpServerReadonly: createCachedMcpReadonlyVerifier({ probeFn: (name, cfg) => probeMcpServerReadonlyCapability(name, cfg) }), // 使用真实服务端探针核验（不透传第三参 context）
       }); // 结束钩子构造

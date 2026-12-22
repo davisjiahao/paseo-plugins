@@ -8,6 +8,7 @@ import {
   type PluginSurfaceProps,
   type ProjectRef,
 } from "@getpaseo/plugin/client";
+import * as pluginUi from "@getpaseo/plugin/client/ui";
 import {
   Icon,
   Loading,
@@ -133,6 +134,12 @@ function GitProjectCheckRow({
     </Pressable>
   );
 }
+
+const rawSettingsSwitch = (pluginUi as { SettingsSwitch?: unknown }).SettingsSwitch;
+const HostSettingsSwitch =
+  rawSettingsSwitch && (typeof rawSettingsSwitch === "function" || typeof rawSettingsSwitch === "object")
+    ? (rawSettingsSwitch as typeof pluginUi.SettingsSwitch)
+    : null;
 
 function createSetId(): string {
   return `set-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -737,6 +744,58 @@ export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
       <SettingsSection title="AI 工作区规划（可选）">
         <SettingsCard>
           <View style={styles.aiSectionBody} testID="ai-settings-section">
+            {/* 规划强制必查服务地图/本体硬门禁开关（默认关闭=软门禁） */}
+            {HostSettingsSwitch ? (
+              <HostSettingsSwitch
+                testID="ai-settings-require-service-map-source"
+                label="强制必查服务地图/本体（硬门禁）"
+                hint={'默认关闭（软门禁）：未命中地图/本体时允许回退本地仓库索引，但必填回退原因并在提案卡片标黄提醒。开启后（硬门禁）：服务端直接拦截 local_index 回退，要求先通过 pcc 查询服务地图或领域本体（mcp-osim 须传 env="osim"）。'}
+                value={aiDraft.requireServiceMapSource}
+                disabled={settings.saving}
+                onValueChange={(nextValue) => {
+                  setAiDraft((prev) => ({ ...prev, requireServiceMapSource: nextValue }));
+                  if (aiError) setAiError(null);
+                }}
+              />
+            ) : (
+              <Pressable
+                testID="ai-settings-require-service-map-source"
+                accessibilityRole="switch"
+                accessibilityState={{
+                  checked: aiDraft.requireServiceMapSource,
+                  disabled: settings.saving,
+                }}
+                disabled={settings.saving}
+                onPress={() => {
+                  setAiDraft((prev) => ({ ...prev, requireServiceMapSource: !prev.requireServiceMapSource }));
+                  if (aiError) setAiError(null);
+                }}
+                style={[
+                  styles.pickerRow,
+                  {
+                    borderColor: aiDraft.requireServiceMapSource ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+              >
+                <View style={styles.pickerRowLeft}>
+                  <Icon
+                    name={aiDraft.requireServiceMapSource ? "SquareCheck" : "Square"}
+                    size={16}
+                    color={aiDraft.requireServiceMapSource ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <View style={styles.pickerRowText}>
+                    <Text style={[styles.itemTitle, { color: theme.colors.foreground }]}>
+                      强制必查服务地图/本体（硬门禁）
+                    </Text>
+                    <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                      默认关闭（软门禁）：回退本地索引必填原因并标黄提醒；开启后（硬门禁）：服务端直接拦截 local_index 回退。
+                    </Text>
+                  </View>
+                </View>
+              </Pressable>
+            )}
+
             <View style={styles.fieldGroup}>
               <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
                 公共克隆目录 (cloneBaseDir)
