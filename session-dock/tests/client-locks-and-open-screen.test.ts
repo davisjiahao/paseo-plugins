@@ -96,7 +96,12 @@ const {
 const {
   SubagentResultCard,
   SubagentTaskCard,
+  areSubagentLiveSnapshotsEqual,
+  selectSubagentLiveSnapshot,
 } = require("../client/timeline-cards") as typeof import("../client/timeline-cards");
+const {
+  resolveSubagentTaskCardMeta,
+} = require("../client/agent-store") as typeof import("../client/agent-store");
 const {
   SessionTimelineMonitor,
 } = require("../client/timeline-monitor") as typeof import("../client/timeline-monitor");
@@ -1601,7 +1606,7 @@ test("CR P2-1 回归: archive() 返回 void 且无 refresh 方法时维持 locke
               {
                 agent: makeAgentSnapshot("c01", {
                   parentAgentId: "p01",
-                  status: "idle",
+                  status: "error",
                   workspaceId: "ws-1",
                   provider: "anthropic",
                   model: "claude-sonnet-4-5",
@@ -1650,4 +1655,65 @@ test("CR P2-1 回归: archive() 返回 void 且无 refresh 方法时维持 locke
     mockPlatform.OS = prevOS;
     resetSteerAndArchiveLocksForTest();
   }
+});
+
+test("CR-P1-1: selectSubagentLiveSnapshot 保留 requiresAttention 与 attentionReason 并正确驱动派发卡待审批与错误态", () => {
+  const baseSnapshot = {
+    ...makeAgentSnapshot("c-attn", {
+      status: "running",
+      workspaceId: "ws-1",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+    }),
+    parentAgentId: "p01",
+    requiresAttention: true,
+    attentionReason: "permission" as const,
+  } as unknown as Parameters<typeof selectSubagentLiveSnapshot>[0];
+
+  const projectedPermission = selectSubagentLiveSnapshot(baseSnapshot);
+  assert.equal(projectedPermission.requiresAttention, true);
+  assert.equal(projectedPermission.attentionReason, "permission");
+
+  const permissionMeta = resolveSubagentTaskCardMeta({
+    data: {
+      childAgentId: "c-attn",
+      title: "待审批子代理",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      createdAt: baseSnapshot.createdAt,
+    },
+    liveAgent: projectedPermission,
+    trackedAgent: null,
+  });
+  assert.equal(permissionMeta.statusMeta.label, "待审批");
+  assert.equal(permissionMeta.statusMeta.tone, "attention");
+  assert.equal(permissionMeta.statusMeta.pulse, true);
+
+  const projectedError = selectSubagentLiveSnapshot({
+    ...baseSnapshot,
+    attentionReason: "error",
+  });
+  assert.equal(areSubagentLiveSnapshotsEqual(projectedPermission, projectedError), false);
+  assert.equal(
+    areSubagentLiveSnapshotsEqual(
+      projectedPermission,
+      selectSubagentLiveSnapshot({ ...baseSnapshot, requiresAttention: false, attentionReason: null }),
+    ),
+    false,
+  );
+
+  const errorMeta = resolveSubagentTaskCardMeta({
+    data: {
+      childAgentId: "c-attn",
+      title: "失败子代理",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      createdAt: baseSnapshot.createdAt,
+    },
+    liveAgent: projectedError,
+    trackedAgent: null,
+  });
+  assert.equal(errorMeta.statusMeta.label, "失败");
+  assert.equal(errorMeta.statusMeta.tone, "error");
+  assert.equal(errorMeta.statusMeta.pulse, false);
 });

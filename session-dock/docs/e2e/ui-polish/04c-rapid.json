@@ -1,0 +1,102 @@
+{
+  "id": "04c-rapid",
+  "status": "PASS",
+  "outcomes": {
+    "5 次点击状态与实际 DOM 同步": true,
+    "点击区间有持续指标刷新": true
+  },
+  "data": {
+    "samples": [
+      {
+        "click": 1,
+        "open": false,
+        "synced": true,
+        "mounted": false,
+        "state": {
+          "manualState": "collapsed",
+          "dismissedIssueKeys": [
+            "subagent:attention:repeat_fail:ricpx4"
+          ],
+          "updatedAt": 1796125377845
+        },
+        "ticks": 7,
+        "refreshes": 0,
+        "errors": [],
+        "pillTitle": "展开会话状态",
+        "pillLabel": "1 告警"
+      },
+      {
+        "click": 2,
+        "open": true,
+        "synced": true,
+        "mounted": true,
+        "state": {
+          "manualState": "expanded",
+          "dismissedIssueKeys": [
+            "subagent:attention:repeat_fail:ricpx4"
+          ],
+          "updatedAt": 1796125377920
+        },
+        "ticks": 9,
+        "refreshes": 0,
+        "errors": [],
+        "pillTitle": "收起会话状态",
+        "pillLabel": "1 告警"
+      },
+      {
+        "click": 3,
+        "open": false,
+        "synced": true,
+        "mounted": false,
+        "state": {
+          "manualState": "collapsed",
+          "dismissedIssueKeys": [
+            "subagent:attention:repeat_fail:ricpx4"
+          ],
+          "updatedAt": 1796125378021
+        },
+        "ticks": 12,
+        "refreshes": 0,
+        "errors": [],
+        "pillTitle": "展开会话状态",
+        "pillLabel": "1 告警"
+      },
+      {
+        "click": 4,
+        "open": true,
+        "synced": true,
+        "mounted": true,
+        "state": {
+          "manualState": "expanded",
+          "dismissedIssueKeys": [
+            "subagent:attention:repeat_fail:ricpx4"
+          ],
+          "updatedAt": 1796125378122
+        },
+        "ticks": 15,
+        "refreshes": 0,
+        "errors": [],
+        "pillTitle": "收起会话状态",
+        "pillLabel": "1 告警"
+      },
+      {
+        "click": 5,
+        "open": false,
+        "synced": true,
+        "mounted": false,
+        "state": {
+          "manualState": "collapsed",
+          "dismissedIssueKeys": [
+            "subagent:attention:repeat_fail:ricpx4"
+          ],
+          "updatedAt": 1796125378256
+        },
+        "ticks": 18,
+        "refreshes": 0,
+        "errors": [],
+        "pillTitle": "展开会话状态",
+        "pillLabel": "1 告警"
+      }
+    ]
+  }
+}

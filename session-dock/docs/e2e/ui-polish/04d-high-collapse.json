@@ -1,0 +1,306 @@
+{
+  "id": "04d-high-collapse",
+  "status": "PASS",
+  "outcomes": {
+    "主子各有一条已验证的 high 告警": true,
+    "下一 tick 仍折叠且两个 key 均已记录": true
+  },
+  "data": {
+    "before": {
+      "viewport": [
+        1280,
+        800
+      ],
+      "dpr": 2,
+      "touchPoints": 0,
+      "docClient": 1280,
+      "docScroll": 1280,
+      "card": {
+        "x": 160,
+        "y": 65,
+        "width": 962,
+        "height": 411.1875,
+        "top": 65,
+        "right": 1122,
+        "bottom": 476.1875,
+        "left": 160
+      },
+      "cardClient": 960,
+      "cardScroll": 960,
+      "list": {
+        "x": 161,
+        "y": 253.1875,
+        "width": 960,
+        "height": 195,
+        "top": 253.1875,
+        "right": 1121,
+        "bottom": 448.1875,
+        "left": 161,
+        "client": 195,
+        "scroll": 247,
+        "topOffset": 0,
+        "clipBottom": 448.1875,
+        "scrollBehavior": "auto"
+      },
+      "footer": "按状态 → 时间排序 · 已展示前 3 条，向下滑动查看其余 1 条 ↓",
+      "hud": "✗ read×2 qa-main-config.json子 Agent 告警: 1 个子任务共 1 条告警目标完成会话状态面板的布局和交互验收进度核对滚动位置、告警清洗和触控命中 · 已完成 已通过类型检查与基线测试⚖ AI 复核!复核滚动位置与摘要按钮节点⛔ 测试环境的账号同步服务返回 503，导致依赖认证的接口验收全部暂停。生产一致性检查已确认配置版本正确，连接池和凭据加载均已通过，唯一失败点位于认证服务的上游路由。需要环境维护人确认服务实例健康状态并完成路由恢复，随后重新运行鉴权、回调和取消重试三条链路。恢复前无法签署接口验收。排查记录已保存，恢复后按顺序复验请求追踪、状态回写和审计日志，并核对重复请求的处理结果。最后一项是重新生成完整的回归报告并确认服务恢复时间。展开",
+      "hudLine": "✗ read×2 qa-main-config.json",
+      "alert": "2 告警",
+      "tokens": "ctx 82k · 入 88.8k · 出 164 · 缓存 98%",
+      "elapsed": "本轮 4m12s · 总 18m30s",
+      "childHigh": "✗ read×2 attention-config.json",
+      "block": {
+        "x": 185,
+        "y": 205.53125,
+        "width": 871,
+        "height": 32.65625,
+        "top": 205.53125,
+        "right": 1056,
+        "bottom": 238.1875,
+        "left": 185,
+        "expanded": false,
+        "text": "⛔ 测试环境的账号同步服务返回 503，导致依赖认证的接口验收全部暂停。生产一致性检查已确认配置版本正确，连接池和凭据加载均已通过，唯一失败点位于认证服务的上游路由。需要环境维护人确认服务实例健康状态并完成路由恢复，随后重新运行鉴权、回调和取消重试三条链路。恢复前无法签署接口验收。排查记录已保存，恢复后按顺序复验请求追踪、状态回写和审计日志，并核对重复请求的处理结果。最后一项是重新生成完整的回归报告并确认服务恢复时间。",
+        "scroll": 49,
+        "client": 33,
+        "toggle": "展开",
+        "clamp": "2",
+        "lineHeight": 16.33
+      },
+      "rows": [
+        {
+          "x": 161,
+          "y": 253.1875,
+          "width": 954,
+          "height": 70.984375,
+          "top": 253.1875,
+          "right": 1115,
+          "bottom": 324.171875,
+          "left": 161,
+          "title": "告警 · 检查服务依赖",
+          "status": "需关注 · 2m",
+          "statusRect": {
+            "x": 954.3125,
+            "y": 261.1875,
+            "width": 73.671875,
+            "height": 18.296875,
+            "top": 261.1875,
+            "right": 1027.984375,
+            "bottom": 279.484375,
+            "left": 954.3125
+          },
+          "topRect": {
+            "x": 173,
+            "y": 261.1875,
+            "width": 854.984375,
+            "height": 18.296875,
+            "top": 261.1875,
+            "right": 1027.984375,
+            "bottom": 279.484375,
+            "left": 173
+          },
+          "titleRect": {
+            "x": 187,
+            "y": 261.828125,
+            "width": 578.109375,
+            "height": 17,
+            "top": 261.828125,
+            "right": 765.109375,
+            "bottom": 278.828125,
+            "left": 187
+          },
+          "atEnd": true,
+          "model": "gemini-4-hydrogen",
+          "fullModel": "antigravity/gemini-4-hydrogen",
+          "inline": "",
+          "text": "告警 · 检查服务依赖✗ read×2 attention-config.json需关注 · 2mgemini-4-hydrogenctx 18k出 320核对滚动位置、告警清洗和触控命中 · ⚖AI !复核滚动位置与摘要按钮节点纠偏 Steer"
+        },
+        {
+          "x": 161,
+          "y": 324.171875,
+          "width": 954,
+          "height": 53.140625,
+          "top": 324.171875,
+          "right": 1115,
+          "bottom": 377.3125,
+          "left": 161,
+          "title": "较新 · 验证 Dock 渲染",
+          "status": "进行中 · 2m",
+          "statusRect": {
+            "x": 1029.328125,
+            "y": 332.171875,
+            "width": 73.671875,
+            "height": 18.296875,
+            "top": 332.171875,
+            "right": 1103,
+            "bottom": 350.46875,
+            "left": 1029.328125
+          },
+          "topRect": {
+            "x": 173,
+            "y": 332.171875,
+            "width": 930,
+            "height": 18.296875,
+            "top": 332.171875,
+            "right": 1103,
+            "bottom": 350.46875,
+            "left": 173
+          },
+          "titleRect": {
+            "x": 187,
+            "y": 332.8125,
+            "width": 835.328125,
+            "height": 17,
+            "top": 332.8125,
+            "right": 1022.328125,
+            "bottom": 349.8125,
+            "left": 187
+          },
+          "atEnd": true,
+          "model": "gemini-4-hydrogen",
+          "fullModel": "antigravity/gemini-4-hydrogen",
+          "inline": "· 摘要中",
+          "text": "较新 · 验证 Dock 渲染进行中 · 2mgemini-4-hydrogen· 摘要中ctx 18k出 320"
+        },
+        {
+          "x": 161,
+          "y": 377.3125,
+          "width": 954,
+          "height": 70.984375,
+          "top": 377.3125,
+          "right": 1115,
+          "bottom": 448.296875,
+          "left": 161,
+          "title": "较早 · 复核移动端交互",
+          "status": "进行中 · 2m",
+          "statusRect": {
+            "x": 1029.328125,
+            "y": 385.3125,
+            "width": 73.671875,
+            "height": 18.296875,
+            "top": 385.3125,
+            "right": 1103,
+            "bottom": 403.609375,
+            "left": 1029.328125
+          },
+          "topRect": {
+            "x": 173,
+            "y": 385.3125,
+            "width": 930,
+            "height": 18.296875,
+            "top": 385.3125,
+            "right": 1103,
+            "bottom": 403.609375,
+            "left": 173
+          },
+          "titleRect": {
+            "x": 187,
+            "y": 385.953125,
+            "width": 835.328125,
+            "height": 17,
+            "top": 385.953125,
+            "right": 1022.328125,
+            "bottom": 402.953125,
+            "left": 187
+          },
+          "atEnd": true,
+          "model": "gemini-4-hydrogen",
+          "fullModel": "antigravity/gemini-4-hydrogen",
+          "inline": "",
+          "text": "较早 · 复核移动端交互进行中 · 2mgemini-4-hydrogenctx 18k出 320核对滚动位置、告警清洗和触控命中 · ⚖AI !复核滚动位置与摘要按钮节点"
+        },
+        {
+          "x": 161,
+          "y": 448.296875,
+          "width": 954,
+          "height": 52.140625,
+          "top": 448.296875,
+          "right": 1115,
+          "bottom": 500.4375,
+          "left": 161,
+          "title": "已完成 · 汇总回归证据",
+          "status": "已完成 · 1m59s",
+          "statusRect": {
+            "x": 959.0625,
+            "y": 456.296875,
+            "width": 93.9375,
+            "height": 18.296875,
+            "top": 456.296875,
+            "right": 1053,
+            "bottom": 474.59375,
+            "left": 959.0625
+          },
+          "topRect": {
+            "x": 173,
+            "y": 456.296875,
+            "width": 880,
+            "height": 18.296875,
+            "top": 456.296875,
+            "right": 1053,
+            "bottom": 474.59375,
+            "left": 173
+          },
+          "titleRect": {
+            "x": 187,
+            "y": 456.9375,
+            "width": 765.0625,
+            "height": 17,
+            "top": 456.9375,
+            "right": 952.0625,
+            "bottom": 473.9375,
+            "left": 187
+          },
+          "atEnd": true,
+          "model": "gemini-4-hydrogen",
+          "fullModel": "antigravity/gemini-4-hydrogen",
+          "inline": "",
+          "text": "已完成 · 汇总回归证据已完成 · 1m59sgemini-4-hydrogenctx 18k出 320归档"
+        }
+      ],
+      "visibility": {
+        "mounted": true,
+        "state": {
+          "manualState": "auto",
+          "dismissedIssueKeys": [],
+          "updatedAt": 0
+        },
+        "ticks": 0,
+        "refreshes": 0,
+        "errors": [],
+        "pillTitle": "收起会话状态",
+        "pillLabel": "2 告警"
+      }
+    },
+    "clicked": {
+      "mounted": false,
+      "state": {
+        "manualState": "collapsed",
+        "dismissedIssueKeys": [
+          "repeat_fail:1451ciu",
+          "subagent:attention:repeat_fail:ricpx4"
+        ],
+        "updatedAt": 1796125379523
+      },
+      "ticks": 0,
+      "refreshes": 0,
+      "errors": [],
+      "pillTitle": "展开会话状态",
+      "pillLabel": "2 告警"
+    },
+    "after": {
+      "mounted": false,
+      "state": {
+        "manualState": "collapsed",
+        "dismissedIssueKeys": [
+          "repeat_fail:1451ciu",
+          "subagent:attention:repeat_fail:ricpx4"
+        ],
+        "updatedAt": 1796125379523
+      },
+      "ticks": 1,
+      "refreshes": 0,
+      "errors": [],
+      "pillTitle": "展开会话状态",
+      "pillLabel": "2 告警"
+    }
+  }
+}

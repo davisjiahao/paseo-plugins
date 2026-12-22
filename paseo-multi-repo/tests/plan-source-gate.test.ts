@@ -17,6 +17,7 @@ import {
   AiSessionPlanningRegistry,
   type AiSessionPlanningPaseoApi,
   approveAndCommitPlan,
+  buildDevLeadInitialPrompt,
   buildPlanningInitialPrompt,
   startAiSessionPlanning,
   submitPlanningProposal,
@@ -547,6 +548,12 @@ describe("AI 建区服务地图/本体来源门禁与展示", () => {
     assert.match(softPrompt, /planSource/);
     assert.match(softPrompt, /queriedTools/);
     assert.match(softPrompt, /fallbackReason/);
+    assert.match(softPrompt, /grilling/);
+    assert.match(softPrompt, /即使已附完整 PRD/);
+    assert.match(softPrompt, /Decision Brief/);
+    assert.match(softPrompt, /Out of Scope \/ Non-Goals/);
+    assert.match(softPrompt, /建表\/DDL/);
+    assert.match(softPrompt, /消费组/);
 
     const hardPrompt = await buildPlanningInitialPrompt(api, hardSettings, meta);
     assert.match(hardPrompt, /硬性必查门禁已开启/);
@@ -565,7 +572,17 @@ describe("AI 建区服务地图/本体来源门禁与展示", () => {
     assert.match(softSys, /env: "osim"/);
     assert.match(softSys, /gitRepo/);
     assert.match(softSys, /fallbackReason/);
+    assert.match(softSys, /grilling/);
+    assert.match(softSys, /即使已附完整 PRD/);
+    assert.match(softSys, /Decision Brief/);
+    assert.match(softSys, /Out of Scope \/ Non-Goals/);
     assert.doesNotMatch(softSys, /硬性必查门禁已开启/);
+
+    // 校验 Dev Lead 初始提示词同样具备未锁 Brief 时的 grilling 兜底核对
+    const leadPrompt = buildDevLeadInitialPrompt(meta);
+    assert.match(leadPrompt, /grilling/);
+    assert.match(leadPrompt, /Decision Brief/);
+    assert.match(leadPrompt, /Out of Scope \/ Non-Goals/);
 
     // 硬门禁（getAiSettings）
     const hardHandler = createAgentOpenBeforeHandler(new MultiRepoIndex(), undefined, {

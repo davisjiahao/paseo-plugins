@@ -596,6 +596,115 @@ describe("silentMainHandoff settings & single-source eligibility", () => {
       }),
       "in_progress",
     );
+
+    // 12) 真实复现 b30f0538 Round 2：旧 Todo 全勾 + 助手首句宣告 320K 硬停锁死 + 后附超 1200 字 UI 卡 -> 必须判 in_progress 且 smart 立刻自动交接
+    const hardLockReplyWithLongUiCard = [
+      makeEntry(1, "t1", {
+        type: "todo",
+        items: [
+          { text: "补齐预发分支", completed: true, status: "completed" },
+          { text: "全量回读验真", completed: true, status: "completed" },
+        ],
+      }),
+      makeEntry(2, "t1", {
+        type: "assistant_message",
+        text:
+          "工具已达 320K 硬停锁死，当前会话的查询/执行工具已被安全门禁锁定，直接发送「继续」无法执行后续内网文档检索；请**新开会话**（或先在本会话发送 `/compact` 压缩上下文）再继续核验。\n\n```ui\n" +
+          "Card(\"状态\", [Text(\"" +
+          "进度已完整保存，请新开会话继续。".repeat(120) +
+          "\")])\n```",
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: hardLockReplyWithLongUiCard,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+    assert.equal(
+      shouldUseSilentMainHandoff({
+        settings: { mainHandoffTriggerMode: "smart", silentMainHandoff: false },
+        role: "main",
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: hardLockReplyWithLongUiCard,
+        turnId: "t1",
+      }),
+      false,
+    );
+    // 显式 pure silent 模式仍尊重用户强制配置
+    assert.equal(
+      shouldUseSilentMainHandoff({
+        settings: { mainHandoffTriggerMode: "silent", silentMainHandoff: false },
+        role: "main",
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: hardLockReplyWithLongUiCard,
+        turnId: "t1",
+      }),
+      true,
+    );
+
+    // 13) 真实复现 b30f0538 Round 1：本轮 tool_call 被 [单Turn硬停防线] 硬阻断（即便末段总结未复述硬停文案且 Todo 全勾）-> 必须判 in_progress
+    const hardLockBlockedToolTurn = [
+      makeEntry(1, "t1", {
+        type: "todo",
+        items: [{ text: "源码盘点", completed: true, status: "completed" }],
+      }),
+      makeEntry(2, "t1", {
+        type: "tool_call",
+        name: "call_mcp_tool",
+        status: "failed",
+        error:
+          "tool call denied by pre-tool hook: [单Turn硬停防线] 主会话当前上下文已达 321K（>=320K 单Turn硬阻断线，高于 300K 门禁），已硬阻断 `call_mcp_tool`。",
+      }),
+      makeEntry(3, "t1", {
+        type: "assistant_message",
+        text: "调研进度已落盘至交接快照，请确认下一步。",
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: hardLockBlockedToolTurn,
+        turnId: "t1",
+      }),
+      "in_progress",
+    );
+
+    // 14) 边界防误伤：普通工具报错（非硬停防线）或仅在历史回合/中间正文提及硬停概念且已收口 -> 仍保持 settled
+    const ordinaryFailedToolSettled = [
+      makeEntry(1, "t0", {
+        type: "tool_call",
+        name: "call_mcp_tool",
+        status: "failed",
+        error: "[单Turn硬停防线] 历史旧回合报错不应影响当前回合",
+      }),
+      makeEntry(2, "t1", {
+        type: "tool_call",
+        name: "run_command",
+        status: "failed",
+        error: "ENOENT: no such file or directory",
+      }),
+      makeEntry(3, "t1", {
+        type: "assistant_message",
+        text:
+          `${"前置背景说明正文内容。".repeat(40)}\n设计文档中讨论过工具已达 320K 硬停锁死的处理机制。\n${"后续收口结论说明内容。".repeat(160)}\n本次答复已全部完成，请确认。`,
+      }),
+    ];
+    assert.equal(
+      classifyMainTurnWorkflowState({
+        outcomeKind: "completed",
+        isMidTurnTriggered: false,
+        entries: ordinaryFailedToolSettled,
+        turnId: "t1",
+      }),
+      "settled",
+    );
   });
 
   it("redacts secrets and truncates previous reply card payload strictly within 44KB UTF-8", () => {

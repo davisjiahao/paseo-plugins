@@ -17,6 +17,7 @@ import {
   canAppendTimeline,
   isArchivedTimelineError,
   isIgnoredHelperAgent,
+  resolveAgentSnapshotWithFallback,
   resolveParentAgentId,
   resolveSessionRole,
   type AgentSnapshotLike,
@@ -29,7 +30,7 @@ import { BETTER, handoffPeer, providerFamily, hasPendingPermissions, resolveSafe
 export { hasPendingPermissions, resolveSafeTargetMode } from "./switch-guards";
 import { classifyCompletionError } from "./network-guard";
 import { redactSecrets } from "./redact";
-import type { HandoffStateStore } from "./state";
+import { GUARD_STATUS_IGNORED_HELPER_TTL_MS, type HandoffStateStore } from "./state";
 
 export const CONTEXT_ROUTE_TOOL_NAME = "context_route";
 export const AUTO_ROUTE_ENV_VAR = "AGENT_CTX_AUTO_ROUTE";
@@ -598,6 +599,11 @@ export function buildAstraFallbackText(sanitizedErrorSummary: string, source: Ro
   ].join("\n");
 }
 
+/** 本地兜底/切换客户端显式声明的能力集（对齐 Paseo 0.22+ CLIENT_CAPS.projectlessWorkspaces，补齐 plugin-process 漏传的无项目工作区可见性）。 */
+export const LOCAL_CLIENT_CAPABILITIES = {
+  projectless_workspaces: true,
+} as const;
+
 function defaultCreateSwitchClient(options: {
   target: string;
   localCredential?: () => Promise<string | undefined>;
@@ -618,6 +624,7 @@ function defaultCreateSwitchClient(options: {
         clientId: randomUUID(),
         clientType: "cli",
         ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
+        capabilities: { ...LOCAL_CLIENT_CAPABILITIES },
         reconnect: { enabled: false },
         connectTimeoutMs: SWITCH_CONNECT_TIMEOUT_MS,
       });
@@ -778,6 +785,26 @@ export class ModelRouter {
     return this.withLocalClient(async client => (await client.fetchAgent?.(id))?.agent ?? null);
   }
 
+  /** 共享快照解析：优先使用宿主实时快照，为空时复用带 projectless_workspaces 能力的本地 fetchSwitchAgent 兜底并沿用限频日志。 */
+  private async resolveAgentSnapshot(
+    agentId: string,
+    sessionSnapshot: AgentSnapshotLike | null | undefined,
+    stage: string,
+  ): Promise<AgentSnapshotLike | null> {
+    const resolved = await resolveAgentSnapshotWithFallback(
+      {
+        store: this.deps.store,
+        now: this.deps.now,
+        fetchSwitchAgent: (id) => this.fetchSwitchAgent(id),
+      },
+      agentId,
+      sessionSnapshot,
+      this.logger,
+      stage,
+    );
+    return resolved.snapshot;
+  }
+
   async switchQueueEmpty(id: string): Promise<boolean> {
     return this.withLocalClient(async client => {
       const queue = await client.listAgentQueue?.(id);
@@ -931,7 +958,9 @@ export class ModelRouter {
           const snapThinking = resolveEffectiveThinking(cachedSnap);
           if (snapThinking && snapThinking !== expectedProfile.thinkingOptionId) return undefined;
           const snapMode = cachedSnap.currentModeId;
-          if (snapMode && !resolveSafeTargetMode(provider, snapMode, provider)) return undefined;
+          // context_route 为跨族路由工具，必须按对端族校验安全模式，防止只读 plan 模式被注入跨族路由工具。
+          const oppositeProvider = family === "antigravity" ? "codex" : "antigravity";
+          if (snapMode && !resolveSafeTargetMode(provider, snapMode, oppositeProvider)) return undefined;
         }
       }
 
@@ -1038,7 +1067,7 @@ export class ModelRouter {
       }
 
       const refreshed = await session.refresh().catch(() => null);
-      const snapshot = refreshed?.agent ?? null;
+      const snapshot = await this.resolveAgentSnapshot(agentId, refreshed?.agent ?? null, "context_route");
       if (!snapshot) {
         return {
           isError: true,
@@ -1062,6 +1091,13 @@ export class ModelRouter {
       }
 
       if (isIgnoredHelperAgent(context.agent, snapshot)) {
+        void this.deps.store.writeGuardStatus?.({
+          agentId,
+          status: "ignored_helper",
+          reason: "内部或后台辅助会话，跳过自动交接与路由",
+          expiresAtMs: this.nowMs() + GUARD_STATUS_IGNORED_HELPER_TTL_MS,
+          nowMs: this.nowMs(),
+        });
         return {
           isError: true,
           text: "内部或后台辅助会话禁止使用 context_route。",
@@ -1359,7 +1395,12 @@ export class ModelRouter {
           !isIgnoredHelperAgent(event.agent)) {
         const session = paseo.agents.ref(agentId);
         // 新的 hook 回调未必复用上一轮句柄，必须刷新后再判断，不能信任过期的 activeTurn。
-        const snap = (await session.refresh())?.agent;
+        const refreshed = await session.refresh().catch(() => null);
+        const snap = await this.resolveAgentSnapshot(
+          agentId,
+          refreshed?.agent ?? null,
+          "auto_route_daily_return",
+        );
         // 回合事件可能缺少角色标签，带父 ID 的主控交接需在刷新后统一判定。
         const parentId = snap ? resolveParentAgentId(event.agent, snap) : null;
         if (
@@ -1439,7 +1480,17 @@ export class ModelRouter {
       this.pendingRouteByAgent.delete(agentId);
     }
 
-    if (!turnId || isIgnoredHelperAgent(event.agent)) return;
+    if (isIgnoredHelperAgent(event.agent)) {
+      void this.deps.store.writeGuardStatus?.({
+        agentId,
+        status: "ignored_helper",
+        reason: "内部或后台辅助会话，跳过自动交接与路由",
+        expiresAtMs: this.nowMs() + GUARD_STATUS_IGNORED_HELPER_TTL_MS,
+        nowMs: this.nowMs(),
+      });
+      return;
+    }
+    if (!turnId) return;
     if (!isAutoRouteEnabled(this.env())) return;
 
     const storedSettings = await this.deps.getSettings();
@@ -1463,11 +1514,24 @@ export class ModelRouter {
       if (!session || typeof session.refresh !== "function") return;
 
       const refreshed = await session.refresh().catch(() => null);
-      const snapshot = refreshed?.agent ?? session.current();
+      const snapshot = await this.resolveAgentSnapshot(
+        agentId,
+        refreshed?.agent ?? session.current() ?? null,
+        "astra_fallback",
+      );
       if (!snapshot) return;
       if (snapshot.archivedAt || session.archivedAt || snapshot.status === "closed") return;
       if (snapshot.activeTurn || session.activeTurn || hasPendingPermissions(snapshot, session)) return;
-      if (isIgnoredHelperAgent(event.agent, snapshot)) return;
+      if (isIgnoredHelperAgent(event.agent, snapshot)) {
+        void this.deps.store.writeGuardStatus?.({
+          agentId,
+          status: "ignored_helper",
+          reason: "内部或后台辅助会话，跳过自动交接与路由",
+          expiresAtMs: this.nowMs() + GUARD_STATUS_IGNORED_HELPER_TTL_MS,
+          nowMs: this.nowMs(),
+        });
+        return;
+      }
 
       const parentId = resolveParentAgentId(event.agent, snapshot);
       if (isDelegatedWorkerSession(event.agent, snapshot, parentId)) return;

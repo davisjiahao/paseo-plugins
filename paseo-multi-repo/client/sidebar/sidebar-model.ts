@@ -1402,15 +1402,16 @@ export function isChatFolderPath(
 }
 
 /**
- * 判断路径是否属于 `paseo-bots` 插件托管 Bots 目录（`.../paseo-bots/shared/Bots` 或其直接子目录 `.../bot-...`）。
- * 原因：paseo-bots v0.3.1 将每 Bot 工作区落在 `~/.paseo/plugin-data/paseo-bots/shared/Bots/bot-...` 并置 `background: true`。
- * 业务背景：仅按真实托管路径白名单放行，严禁凭 `projectDisplayName === "Bots"` 放开任意后台目录。
- * 影响范围：`isBotsProject`、`isVisibleSidebarWorkspace` 与侧栏单测。
+ * 判断路径是否属于受管 Bots 托管目录：
+ * 1) `paseo-bots` v0.3.1：`.../paseo-bots/shared/Bots` 或其直接子目录 `.../bot-...`；
+ * 2) `personal-assistants`（Paseo Bots）：`.../personal-assistants/bots` 或其单 Bot 工作区 `.../personal-assistants/bots/<id>/workspace`。
+ * 业务背景：仅按真实托管路径白名单放行，严禁凭 `projectDisplayName === "Bots"` 或伪装中间层/更深层目录放开任意后台目录。
+ * 影响范围：`isBotsProject`、`isVisibleSidebarWorkspace`、`resolveBotWorkspaceDisplayName` 与侧栏单测。
  */
 export function isPaseoBotsManagedPath(rawPath: string | null | undefined): boolean {
   if (!rawPath) return false; // 空路径直接拒绝
   const norm = normalizeFsPath(rawPath); // 复用跨平台路径归一化消解斜杠与 `..`
-  return /(?:^|\/)paseo-bots\/shared\/Bots(?:\/[^/]+)?$/.test(norm); // 仅匹配 shared/Bots 根或其直接 Bot 子目录
+  return /(?:^|\/)(?:paseo-bots\/shared\/Bots(?:\/[^/]+)?|personal-assistants\/bots(?:\/[^/]+\/workspace)?)$/.test(norm); // 仅匹配两类受管 Bots 根目录或精确单 Bot 工作区目录
 }
 
 /**

@@ -92,6 +92,8 @@ export interface BuildHandoffPromptOptions {
   nextMessage?: string | null;
   /** 连续接力跳数（1 起算）；当 >= 5 时在接力元数据中注入长链收敛强提示。 */
   nextHop?: number;
+  /** 是否为 AI 建区只读规划会话（planning-readonly）；为 true 时在交接 Prompt 中强制追加只读约束声明。 */
+  planningReadonly?: boolean;
 }
 
 export interface BuildForkContextOptions {
@@ -1596,6 +1598,14 @@ export function buildHandoffPrompt(
     `2. **工作区唯一事实源**：接手后请优先检查当前工作区（如 \`git status\`、实际磁盘文件与真实运行结果）作为代码与状态的唯一事实源，切勿轻信历史对话中的口述结论。`,
   ].join("\n");
 
+  // AI 建区规划会话（planning-readonly）在原地/新建交接均须保留清晰边界：未确认建仓前不改目标业务仓源码，同时允许查日志/诊断/调 MCP/提工单等非改源码操作。
+  const planningReadonlySection = options?.planningReadonly
+    ? [
+        `## AI 建区规划会话边界`,
+        `当前会话为 AI 建区需求规划会话（\`planning-readonly\`）：**未确认建仓前请勿直接修改目标业务仓源码、创建或切换业务代码 git 分支或推送代码变更**；查日志、执行诊断命令、调用外部 MCP/浏览器、提报或跟进 RDS/运维/Melos 工单等非修改业务源码的操作在用户授权下均可正常执行，需要挂载仓库改码时通过调用 \`multi_repo_submit_plan\` 工具提交或更新规划提案。`,
+      ].join("\n")
+    : null;
+
   const { ledgerGoal, ledgerConstraints } = sanitizeConstraintLedger(options?.constraintLedger);
 
   const trimmedNext = typeof options?.nextMessage === "string" ? options.nextMessage.trim() : "";
@@ -1631,7 +1641,14 @@ export function buildHandoffPrompt(
       goalHeading: "## 原始任务目标",
       dialogHeading: "## 最近对话摘要",
     });
-    const sections: string[] = [titleLine, metaSection, guardrailsSection, ...contextSections, buildRelaySection(2000)];
+    const sections: string[] = [
+      titleLine,
+      metaSection,
+      guardrailsSection,
+      ...(planningReadonlySection ? [planningReadonlySection] : []),
+      ...contextSections,
+      buildRelaySection(2000),
+    ];
     if (extracted.efficiencyGuardBlock) {
       sections.push(extracted.efficiencyGuardBlock);
     }
@@ -1643,7 +1660,12 @@ export function buildHandoffPrompt(
   const guardSection = extracted.efficiencyGuardBlock
     ? truncateUtf8Bytes(redactSecrets(extracted.efficiencyGuardBlock), MAX_EFFICIENCY_GUARD_BYTES, "…")
     : null;
-  const fixedHead = [titleLine, metaSection, guardrailsSection];
+  const fixedHead = [
+    titleLine,
+    metaSection,
+    guardrailsSection,
+    ...(planningReadonlySection ? [planningReadonlySection] : []),
+  ];
   const fixedTail = guardSection ? [relaySection, guardSection] : [relaySection];
 
   const fixedText = redactSecrets([...fixedHead, ...fixedTail].join("\n\n"));

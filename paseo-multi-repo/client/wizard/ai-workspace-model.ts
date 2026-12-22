@@ -10,6 +10,7 @@ import {
   type AiPlanEvent, // 规划订阅事件类型
   type AiProvisionEvent, // 落盘订阅事件类型
   type AiWorkspaceSettings, // AI 设置持久化类型
+  type BatchProgress, // MRA-002：后台建仓实时进度类型
   type GetPlanningStateOutput, // MRA-002：规划面板初始查询出参类型
   type LeadDeliveryStatus, // Lead 投递五态枚举
   type MultiRepoMeta, // MRA-002：多仓元数据权威类型
@@ -1013,6 +1014,42 @@ export function shouldRoutePlanningToScreen(
   return Boolean(layout && (layout.compact || layout.platform !== "web"));
 }
 
+/**
+ * 判断后台建仓批次是否所有仓库均已真实完成（无失败/取消且 total > 0）。
+ * 防止面板在 `1/1 已完成` 瞬间仍短暂停留在 `准备中` 并暴露 `取消建仓` 按钮。
+ */
+export function isBatchProvisionAllDone(
+  batchProgress?: Pick<BatchProgress, "status" | "total" | "completed" | "steps"> | null,
+): boolean {
+  if (!batchProgress) return false;
+  if (batchProgress.status === "failed" || batchProgress.status === "cancelled") {
+    return false;
+  }
+  const steps = batchProgress.steps ?? [];
+  const total = batchProgress.total > 0 ? batchProgress.total : steps.length;
+  if (total <= 0) return false;
+  const hasFailedOrCancelledStep = steps.some((step) => step.status === "failed" || step.status === "cancelled");
+  if (hasFailedOrCancelledStep) return false;
+  const allStepsDone = steps.length > 0 && steps.length >= total && steps.every((step) => step.status === "done");
+  const countDone = batchProgress.completed >= total && (steps.length === 0 || steps.every((step) => step.status === "done"));
+  return batchProgress.status === "completed" || allStepsDone || countDone;
+}
+
+/**
+ * 解析面向 UI 呈现的有效规划阶段：
+ * 当 `planningPhase === "provisioning"` 且 `done === total && total > 0`（无失败/取消）时，
+ * 立即切入 `"ready"` 终态以消除「1/1 已完成」与「准备中 + 取消建仓」并存矛盾。
+ */
+export function resolveEffectivePlanningPhase(
+  planningPhase: WorkspacePlanningPhase,
+  batchProgress?: Pick<BatchProgress, "status" | "total" | "completed" | "steps"> | null,
+): WorkspacePlanningPhase {
+  if (planningPhase === "provisioning" && isBatchProvisionAllDone(batchProgress)) {
+    return "ready";
+  }
+  return planningPhase;
+}
+
 /** 衍生规划面板各阶段可执行操作与门控状态。 */
 export function derivePlanningPanelActions(
   state: WorkspacePlanningViewState | null,
@@ -1080,7 +1117,9 @@ export function derivePlanningPanelActions(
     canToggleManualOverride: phase === "proposal_ready" && externalLinkBlocked,
     canApprovePlan,
     canCancelBatchAttach:
-      phase === "provisioning" && batchProgress?.status === "running",
+      phase === "provisioning" &&
+      batchProgress?.status === "running" &&
+      !isBatchProvisionAllDone(batchProgress),
     canRetryBatchAttach:
       phase === "failed" && Boolean(pendingPlan && pendingPlan.repos.some((r) => r.selected)),
     canAbandonEmptyWorkspace: state.meta.repos.length === 0 && phase !== "provisioning",

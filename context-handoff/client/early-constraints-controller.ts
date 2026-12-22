@@ -690,9 +690,11 @@ export function registerComposerLedgerPills(
 }
 
 /**
- * 统一挂载 L2 客户端四入口：+ 号附件源、Composer 常驻 Pill、provider_switch 时间线变换器、补齐卡渲染器。
- * 全部新 API 均按函数存在性动态探测并做独立 try/catch 隔离；宿主拒绝任一扩展（如 0.19.0 暂未放行 provider_switch）时
- * 仅记录单次降级告警并安全跳过，确保其余 L2 入口与核心渲染器不受影响。
+ * 统一挂载 L2 客户端入口：+ 号附件源、Composer 常驻 Pill、补齐卡渲染器。
+ * 全部新 API 均按函数存在性动态探测并做独立 try/catch 隔离；
+ * Paseo 0.19–0.22.1 的 `addTimelineTransformer` 白名单均拒绝 `provider_switch`（调用会被宿主跳过并输出 warning），
+ * 因此默认不再向宿主注册 `early-constraints-provider-switch` 转换器，保留 `createProviderSwitchTransformer` 导出与
+ * `PROVIDER_SWITCH_LEDGER_KIND` 渲染器供既有卡片及未来宿主放行时复用。
  */
 export function registerL2ClientContributions(
   client: L2ClientContextLike,
@@ -715,16 +717,6 @@ export function registerL2ClientContributions(
     if (typeof pillCleanup === "function") cleanups.push(pillCleanup);
   } catch (error) {
     console.warn("[context-handoff] registerComposerLedgerPills degraded:", error);
-  }
-
-  if (typeof client.addTimelineTransformer === "function") {
-    try {
-      // Paseo 0.19.0 运行时白名单暂未放行 provider_switch，此处独立隔离异常，待 0.19.1+ 补齐后可自动恢复生效
-      const cleanup = client.addTimelineTransformer(createProviderSwitchTransformer());
-      if (typeof cleanup === "function") cleanups.push(cleanup);
-    } catch (error) {
-      console.warn("[context-handoff] addTimelineTransformer degraded:", error);
-    }
   }
 
   if (typeof client.addTimelineRenderer === "function") {

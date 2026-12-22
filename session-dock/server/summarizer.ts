@@ -40,8 +40,19 @@ const SUMMARY_FAILURE_BACKOFF_BASE_MS = 60_000;
 const SUMMARY_FAILURE_BACKOFF_MAX_MS = 600_000;
 const SUMMARY_FORCE_FINISH_GRACE_MS = 500;
 export const PI_MODEL_PROBE_CACHE_TTL_MS = 300_000;
-const PI_MODEL_PROBE_TIMEOUT_MS = 5_000;
+const PI_MODEL_PROBE_EMPTY_TTL_MS = 30_000;
+const PI_MODEL_PROBE_TIMEOUT_MS = 8_000;
 const PI_DEFAULT_MODEL_DTO_LABEL = "pi-default";
+const PI_LIST_MODELS_ARGS = [
+  "--offline",
+  "--no-extensions",
+  "--no-mcp",
+  "--no-skills",
+  "--no-prompt-templates",
+  "--no-themes",
+  "--no-context-files",
+  "--list-models",
+] as const;
 const PI_PREFERRED_LIGHTWEIGHT_MODELS = [
   "pcc/GLM-5-Turbo",
   "pcc/group/simple",
@@ -105,7 +116,7 @@ function buildPiSummaryArgs(model: string | null, sanitizedPrompt: string): stri
 }
 
 function isModelNotFoundError(stderrText: string): boolean {
-  return /Model\s+["']?[^"'\n]+["']?\s+not found/i.test(stderrText);
+  return /Model\s+["']?[^"'\n]+["']?\s+not found|MODEL_NOT_ROUTABLE|未找到模型或路由组/i.test(stderrText);
 }
 
 export type RefreshSummaryOutput = z.output<typeof RefreshSummaryOutputSchema>;
@@ -327,12 +338,15 @@ function tryParseJsonCandidate(raw: string): unknown {
   try {
     return JSON.parse(trimmed);
   } catch {
-    const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenceMatch?.[1]) {
+    const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+    let fenceMatch: RegExpExecArray | null;
+    while ((fenceMatch = fenceRegex.exec(trimmed)) !== null) {
+      const inner = fenceMatch[1]?.trim();
+      if (!inner) continue;
       try {
-        return JSON.parse(fenceMatch[1].trim());
+        return JSON.parse(inner);
       } catch {
-        // 继续尝试外层花括号切片
+        // 继续尝试后续代码块或外层花括号切片
       }
     }
     const firstBrace = trimmed.indexOf("{");
@@ -341,11 +355,78 @@ function tryParseJsonCandidate(raw: string): unknown {
       try {
         return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
       } catch {
+        // 若末尾存在多余说明花括号，按括号平衡提取首个完整 JSON 对象
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        let objStart = -1;
+        for (let i = firstBrace; i < trimmed.length; i += 1) {
+          const ch = trimmed[i]!;
+          if (inString) {
+            if (escaped) {
+              escaped = false;
+            } else if (ch === "\\") {
+              escaped = true;
+            } else if (ch === '"') {
+              inString = false;
+            }
+            continue;
+          }
+          if (ch === '"') {
+            inString = true;
+            continue;
+          }
+          if (ch === "{") {
+            if (depth === 0) objStart = i;
+            depth += 1;
+          } else if (ch === "}" && depth > 0) {
+            depth -= 1;
+            if (depth === 0 && objStart >= 0) {
+              try {
+                return JSON.parse(trimmed.slice(objStart, i + 1));
+              } catch {
+                objStart = -1;
+              }
+            }
+          }
+        }
         return null;
       }
     }
     return null;
   }
+}
+
+function isMeaningfulPlainTextSummary(cleaned: string): boolean {
+  if (!cleaned) return false;
+  if (/[\u4e00-\u9fff]/.test(cleaned)) {
+    return cleaned.length >= 4;
+  }
+  return /\s/.test(cleaned) && cleaned.length >= 8;
+}
+
+function buildPlainTextFallbackPayload(rawText: string): Record<string, unknown> | null {
+  const stripped = rawText
+    .replace(/```(?:json)?/gi, "")
+    .replace(/```/g, "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  if (!isMeaningfulPlainTextSummary(stripped)) return null;
+  return {
+    progress_current: stripped,
+    review_findings: [],
+  };
+}
+
+function hasAnySummaryField(candidate: Record<string, unknown>): boolean {
+  return (
+    typeof candidate.goal === "string" ||
+    typeof candidate.progress_done === "string" ||
+    typeof candidate.progress_current === "string" ||
+    typeof candidate.blocked === "string" ||
+    Array.isArray(candidate.review_findings)
+  );
 }
 
 // 原因：对模型输出的字符串先脱敏再按 Schema 上限截断，避免长文本触发 Zod too_big 丢弃整份摘要，同时不改变非字符串/非数组原类型以保留 Zod 类型校验。
@@ -395,30 +476,50 @@ function clampSummaryModelPayload(payload: unknown): unknown {
   return next;
 }
 
-// 原因：从 pi/grok 异构输出信封中提取真实摘要载荷并按 Allowlist Schema 清洗映射为 DTO；业务背景：强制剥离 code_version/commit_sha 及未核验 SHA；影响范围：SessionSummaryDto。
-function parseAndSanitizeSummaryOutput(
+// 原因：从 pi/grok 异构输出信封中提取真实摘要载荷并按 Allowlist Schema 清洗映射为 DTO；业务背景：强制剥离 code_version/commit_sha 及未核验 SHA，并在模型返回带说明文本/纯文本摘要时安全降级；影响范围：SessionSummaryDto。
+export function parseAndSanitizeSummaryOutput(
   stdout: string,
   runner: "pi" | "grok",
   model: string,
   nowMs: number,
 ): SessionSummaryDto {
-  const rawParsed = tryParseJsonCandidate(stdout);
-  if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
-    throw new Error("摘要输出非有效 JSON 对象");
+  const trimmedStdout = stdout.trim();
+  if (!trimmedStdout) {
+    throw new Error("摘要输出为空");
   }
-  const envelope = rawParsed as Record<string, unknown>;
-  let payload: unknown = envelope;
-  // 原因：兼容 pi/grok CLI 各类 JSON 信封字段（structuredOutput / structured_output / text / result）；业务背景：闭合真实 CLI 解析兼容缺口；影响范围：parseAndSanitizeSummaryOutput。
-  if (envelope.structuredOutput && typeof envelope.structuredOutput === "object" && !Array.isArray(envelope.structuredOutput)) {
-    payload = envelope.structuredOutput;
-  } else if (envelope.structured_output && typeof envelope.structured_output === "object" && !Array.isArray(envelope.structured_output)) {
-    payload = envelope.structured_output;
-  } else if (typeof envelope.text === "string") {
-    payload = tryParseJsonCandidate(envelope.text) ?? envelope;
-  } else if (typeof envelope.result === "string") {
-    payload = tryParseJsonCandidate(envelope.result) ?? envelope;
-  } else if (envelope.result && typeof envelope.result === "object" && !Array.isArray(envelope.result)) {
-    payload = envelope.result;
+  const rawParsed = tryParseJsonCandidate(trimmedStdout);
+  let payload: unknown;
+
+  if (rawParsed && typeof rawParsed === "object" && !Array.isArray(rawParsed)) {
+    const envelope = rawParsed as Record<string, unknown>;
+    payload = envelope;
+    // 原因：兼容 pi/grok CLI 各类 JSON 信封字段（structuredOutput / structured_output / text / result）；业务背景：闭合真实 CLI 解析兼容缺口；影响范围：parseAndSanitizeSummaryOutput。
+    if (envelope.structuredOutput && typeof envelope.structuredOutput === "object" && !Array.isArray(envelope.structuredOutput)) {
+      payload = envelope.structuredOutput;
+    } else if (envelope.structured_output && typeof envelope.structured_output === "object" && !Array.isArray(envelope.structured_output)) {
+      payload = envelope.structured_output;
+    } else if (typeof envelope.text === "string") {
+      const inner = tryParseJsonCandidate(envelope.text);
+      if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+        payload = inner;
+      } else if (!hasAnySummaryField(envelope)) {
+        payload = buildPlainTextFallbackPayload(envelope.text) ?? envelope;
+      }
+    } else if (typeof envelope.result === "string") {
+      const inner = tryParseJsonCandidate(envelope.result);
+      if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+        payload = inner;
+      } else if (!hasAnySummaryField(envelope)) {
+        payload = buildPlainTextFallbackPayload(envelope.result) ?? envelope;
+      }
+    } else if (envelope.result && typeof envelope.result === "object" && !Array.isArray(envelope.result)) {
+      payload = envelope.result;
+    }
+  } else {
+    payload = buildPlainTextFallbackPayload(trimmedStdout);
+    if (!payload) {
+      throw new Error("摘要输出非有效 JSON 对象");
+    }
   }
 
   const parsed = SummaryModelOutputSchema.parse(clampSummaryModelPayload(payload));
@@ -1109,14 +1210,15 @@ export class SessionSummarizer {
       try {
         const list = this.probePiModelsOverride
           ? await this.probePiModelsOverride()
-          : await new Promise<readonly string[]>((resolve) => {
+          : await new Promise<readonly string[]>((resolve, reject) => {
+              // 原因：探测可用模型时一并禁用扩展/MCP/技能并开启离线模式，避免加载全量插件导致冷启动超过 5s 超时而回退失效全局默认模型；业务背景：实测耗时由 2.4s+ 降至 ~0.3s；影响范围：getAvailablePiModels。
               execFile(
                 this.piCommand,
-                ["--list-models"],
+                [...PI_LIST_MODELS_ARGS],
                 { timeout: PI_MODEL_PROBE_TIMEOUT_MS, env: process.env },
                 (err, stdout) => {
                   if (err || typeof stdout !== "string") {
-                    resolve([]);
+                    reject(err ?? new Error("pi --list-models returned non-string stdout"));
                     return;
                   }
                   resolve(parsePiListModelsOutput(stdout));
@@ -1124,11 +1226,13 @@ export class SessionSummarizer {
               );
             });
         this.cachedPiModels = list;
-        this.cachedPiModelsExpiresAt = this.now() + this.piModelProbeTtlMs;
+        // 原因：探测返回空列表时仅短缓存（<=30s）避免把偶发探测失败钉死 5 分钟反复命中失效默认模型；业务背景：消除 5 分钟连续 404 刷屏；影响范围：getAvailablePiModels。
+        this.cachedPiModelsExpiresAt =
+          this.now() + (list.length > 0 ? this.piModelProbeTtlMs : Math.min(this.piModelProbeTtlMs, PI_MODEL_PROBE_EMPTY_TTL_MS));
         return list;
       } catch {
         this.cachedPiModels = [];
-        this.cachedPiModelsExpiresAt = this.now() + Math.min(this.piModelProbeTtlMs, 30_000);
+        this.cachedPiModelsExpiresAt = this.now() + Math.min(this.piModelProbeTtlMs, PI_MODEL_PROBE_EMPTY_TTL_MS);
         return [];
       } finally {
         this.inflightPiModelProbe = null;
@@ -1291,31 +1395,33 @@ export class SessionSummarizer {
         return null;
       }
 
-      // 原因：当 pi 因指定模型不存在失败时（如用户自定义了已下线模型），先刷新探测可用模型或回退不传 --model 重试一次并去重告警，防止 119 次重复报错；业务背景：模型迁移兜底；影响范围：pi runner。
+      // 原因：当 pi 因指定模型或全局默认模型不可路由/不存在失败时（含 404 MODEL_NOT_ROUTABLE），强制刷新探测可用轻量模型重试一次并去重告警；业务背景：消除默认模型失效或探测超时后的连续 404；影响范围：pi runner。
       if (
         runner === "pi" &&
         !outcome.timedOut &&
         !outcome.error &&
         outcome.code !== 0 &&
-        isModelNotFoundError(outcome.stderr) &&
-        args.includes("--model")
+        isModelNotFoundError(outcome.stderr)
       ) {
         const failedModel = effectiveModel;
+        const hadExplicitModel = args.includes("--model");
         const fallbackModel = await this.resolvePiRuntimeModel("", true);
         if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
           return null;
         }
         const retryModel = fallbackModel && fallbackModel !== failedModel ? fallbackModel : null;
-        this.warnOncePiFallback(
-          failedModel,
-          `[session-dock] 摘要模型 "${failedModel}" 不可用，已自动回退至 ${retryModel ?? "pi 全局默认"}`,
-        );
-        effectiveModel = retryModel ?? PI_DEFAULT_MODEL_DTO_LABEL;
-        const retryArgs = buildPiSummaryArgs(retryModel, sanitizedPrompt);
-        attemptStartedAt = this.now();
-        outcome = await runChildOnce(retryArgs);
-        if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
-          return null;
+        if (retryModel !== null || hadExplicitModel) {
+          this.warnOncePiFallback(
+            failedModel,
+            `[session-dock] 摘要模型 "${failedModel}" 不可用，已自动回退至 ${retryModel ?? "pi 全局默认"}`,
+          );
+          effectiveModel = retryModel ?? PI_DEFAULT_MODEL_DTO_LABEL;
+          const retryArgs = buildPiSummaryArgs(retryModel, sanitizedPrompt);
+          attemptStartedAt = this.now();
+          outcome = await runChildOnce(retryArgs);
+          if (this.disposed || slot.archived || slot.runGeneration !== capturedGen) {
+            return null;
+          }
         }
       }
 

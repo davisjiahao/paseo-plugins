@@ -1,0 +1,2247 @@
+{
+  "schemaVersion": "report-1",
+  "run": {
+    "id": "01a2316a-0358-7d85-b059-4c67a982187d",
+    "specVersion": "0.1",
+    "runner": {
+      "name": "e2e",
+      "version": "0.25.0"
+    },
+    "status": "passed",
+    "exitCode": 0,
+    "startedAt": "2026-12-01T11:42:41.614Z",
+    "finishedAt": "2026-12-01T11:43:05.232Z",
+    "durationMs": 23618,
+    "project": {
+      "id": "session-dock-browser-qa",
+      "configDigest": "495134206abb4cfa2e64705d1449fd4d012f9da0f5825b44f69e7fdffea15f79"
+    },
+    "environment": {
+      "ci": false,
+      "trustNoticeShown": false,
+      "os": "darwin 25.6.0",
+      "arch": "arm64",
+      "runtime": "node v24.22.3"
+    },
+    "targets": [
+      {
+        "id": "session-dock-chrome",
+        "index": 0,
+        "platform": "web",
+        "baseOrigin": "http://127.0.0.1:53170",
+        "environment": "test",
+        "engine": {
+          "name": "web",
+          "version": "0.17.0",
+          "spiVersion": 1
+        },
+        "capabilities": [
+          "actions",
+          "artifacts",
+          "browser",
+          "computed-style",
+          "keyboard",
+          "location",
+          "observation",
+          "pointer",
+          "state",
+          "viewport-intersection"
+        ],
+        "artifactCapabilities": [
+          "screenshot",
+          "video"
+        ],
+        "stateCapability": true
+      }
+    ],
+    "serialGroups": [],
+    "results": [
+      {
+        "id": "5da0417dedecd370fc59ef699155f9953eef861e514f2366be23a6c0c1b50b4f",
+        "testId": "ui-polish.e2e.mjs::2%20%C2%B7%20%E4%BA%AE%E8%89%B2%E6%A1%8C%E9%9D%A2%E6%8E%92%E5%BA%8F%E3%80%81%E5%87%A0%E4%BD%95%E3%80%81%E5%86%85%E8%81%94%E6%91%98%E8%A6%81%E3%80%81HUD%20%E6%B8%85%E6%B4%97",
+        "kind": "test",
+        "declarationIndex": 0,
+        "titlePath": [
+          "2 · 亮色桌面排序、几何、内联摘要、HUD 清洗"
+        ],
+        "file": "ui-polish.e2e.mjs",
+        "source": {
+          "file": "ui-polish.e2e.mjs",
+          "line": 101,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T11:42:42.671Z",
+            "durationMs": 2884,
+            "artifacts": [
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a2316a-09ef-7db7-a85a-c18fc8d96851:4"
+                },
+                "path": "ui-polish-2-hud-5da0417dedecd370/attempt-1/screenshots/001-desktop-light-top.png",
+                "size": 278262,
+                "sha256": "3b8e663448df394d6e67e4cf200e633c10477e07e5781123043ce82589098feb"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=light",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:42.804Z",
+                "durationMs": 1253,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 41,
+                  "changes": []
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:44.068Z",
+                "durationMs": 26,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:2",
+                "index": 2,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:44.097Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:44.102Z",
+                "durationMs": 12,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 104,
+                  "column": 31
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:4",
+                "index": 4,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "desktop-light-top",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:44.114Z",
+                "durationMs": 467,
+                "events": [],
+                "artifacts": [
+                  "01a2316a-09ef-7db7-a85a-c18fc8d96851:artifact:0"
+                ],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 91,
+                  "column": 28
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.049Z",
+                "durationMs": 9,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 107,
+                  "column": 34
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:6",
+                "index": 6,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=three",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.063Z",
+                "durationMs": 201,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=three",
+                  "nodes": 48,
+                  "since": 0,
+                  "changes": [
+                    "added text=\"3 · 3 进行中\"",
+                    "added text=\"1 告警\"",
+                    "added \"子 Agent 告警: 1 个子任务共 1 条告警\"",
+                    "added text=\"目标\"",
+                    "added \"完成会话状态面板的布局和交互验收\"",
+                    "added text=\"进度\"",
+                    "added \"核对滚动位置、告警清洗和触控命中 · 已完成 已通过类型检查与基线测试\"",
+                    "added text=\"⚖ AI 复核\"",
+                    "added \"!复核滚动位置与摘要按钮节点\"",
+                    "added \"测试环境的账号同步服务返回 503，导致依赖认证的接口验收全部暂停。生产一致性检查已确认配置版本正确，连接池和凭据加载均已通过，唯一失败点位于认证服务的上游路由。需要环境维护人确认服务实例健康状态并完成路由恢复，随后重新运行鉴权、回调和取消重试三条链路。恢复前无法签署接口验收。排查记录已保存，恢复后按顺序复验请求追踪、状态回写和审计日志，并核对重复请求的处理结果。最后一项是重新生成…",
+                    "added text=\"⛔ 测试环境的账号同步服务返回 503，导致依赖认证的接口验收全部暂停。生产一致性检查已确认配置版本正确，连接池和凭据加载均已通过，唯一失败点位于认证服务的上游路由。需要环境维护人确认服务实例健康状态并完成路由恢复，随后重新运行鉴权、回调和取消重试三条链路。恢复前无法签署接口验收。排查记录已保存，恢复后按顺序复验请求追踪、状态回写和审计日志，并核对重复请求的处理结果。最后…",
+                    "added button \"展开\""
+                  ],
+                  "more": 15
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.265Z",
+                "durationMs": 14,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:8",
+                "index": 8,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.279Z",
+                "durationMs": 10,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:9",
+                "index": 9,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.290Z",
+                "durationMs": 9,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 126,
+                  "column": 31
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:10",
+                "index": 10,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=fake",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.301Z",
+                "durationMs": 164,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=fake",
+                  "nodes": 54,
+                  "since": 6,
+                  "changes": [
+                    "added text=\"4 · 3 进行中\"",
+                    "added \"已完成 · 汇总回归证据 · 已完成 · 1m59s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\"",
+                    "added \"已完成 · 1m59s\"",
+                    "added text=\"已完成 · 汇总回归证据\"",
+                    "added text=\"已完成 · 1m59s\"",
+                    "added \"antigravity/gemini-4-hydrogen\" text=\"gemini-4-hydrogen\"",
+                    "added text=\"ctx 18k\"",
+                    "added text=\"出 320\"",
+                    "added button \"归档\"",
+                    "added text=\"按状态 → 时间排序 · 已展示前 3 条，向下滑动查看其余 1 条 ↓\"",
+                    "removed text=\"3 · 3 进行中\"",
+                    "removed \"测试环境的账号同步服务返回 503，导致依赖认证的接口验收全部暂停。生产一致性检查已确认配置版本正确，连接池和凭据加载均已通过，唯一失败点位于认证服务的上游路由。需要环境维护人确认服务实例健康状态并完成路由恢复，随后重新运行鉴权、回调和取消重试三条链路。恢复前无法签署接口验收。排查记录已保存，恢复后按顺序复验请求追踪、状态回写和审计日志，并核对重复请求的处理结果。最后一项是重新…"
+                  ],
+                  "more": 2
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:11",
+                "index": 11,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.467Z",
+                "durationMs": 14,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:12",
+                "index": 12,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.482Z",
+                "durationMs": 8,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-09ef-7db7-a85a-c18fc8d96851:13",
+                "index": 13,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.490Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 132,
+                  "column": 30
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "5688fba061d38583d4ccf85e2def06baea43c71c64824a5a693557312225e672",
+        "testId": "ui-polish.e2e.mjs::3%20%C2%B7%20%E6%BB%9A%E5%8A%A8%E3%80%811%20%E7%A7%92%E6%8C%87%E6%A0%87%E5%88%B7%E6%96%B0%E3%80%81%E9%98%BB%E5%A1%9E%E5%B1%95%E5%BC%80%E4%B8%8E%E6%94%B6%E8%B5%B7",
+        "kind": "test",
+        "declarationIndex": 1,
+        "titlePath": [
+          "3 · 滚动、1 秒指标刷新、阻塞展开与收起"
+        ],
+        "file": "ui-polish.e2e.mjs",
+        "source": {
+          "file": "ui-polish.e2e.mjs",
+          "line": 139,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a2316a-1535-7a93-bce6-c5876a7ee879",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T11:42:45.557Z",
+            "durationMs": 7318,
+            "artifacts": [
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a2316a-1535-7a93-bce6-c5876a7ee879:13"
+                },
+                "path": "ui-polish-3-1-5688fba061d38583/attempt-1/screenshots/001-desktop-light-scrolled.png",
+                "size": 289289,
+                "sha256": "924205407abef57b0243dae42d0a32ff6ea9fb78d380d7f624c4718e8db3054c"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=light",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:45.614Z",
+                "durationMs": 888,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 57,
+                  "changes": []
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:46.502Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:2",
+                "index": 2,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:46.508Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:46.515Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 142,
+                  "column": 32
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:4",
+                "index": 4,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:46.520Z",
+                "durationMs": 12,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 143,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:46.532Z",
+                "durationMs": 9,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:6",
+                "index": 6,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:46.542Z",
+                "durationMs": 2,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 145,
+                  "column": 32
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:46.544Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 146,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:8",
+                "index": 8,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:46.549Z",
+                "durationMs": 3019,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:9",
+                "index": 9,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-hud-blocked-toggle\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:49.570Z",
+                "durationMs": 250,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:49.571Z",
+                    "durationMs": 249,
+                    "status": "passed",
+                    "detail": "tap button \"展开\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 57,
+                  "since": 0,
+                  "changes": [
+                    "changed \"主会话：本轮 4m15s · 总 18m33s · ctx 85k · 入 88.8k · 出 164 · 缓存 98%\" (was: \"主会话：本轮 4m12s · 总 18m30s · ctx 82k · 入 88.8k · 出 164 · 缓存 98%\")",
+                    "changed text=\"本轮 4m15s · 总 18m33s\" (was: text=\"本轮 4m12s · 总 18m30s\")",
+                    "changed text=\"ctx 85k · 入 88.8k · 出 164 · 缓存 98%\" (was: text=\"ctx 82k · 入 88.8k · 出 164 · 缓存 98%\")",
+                    "changed button \"收起\" (was: button \"展开\")",
+                    "changed \"告警 · 检查服务依赖 · 需关注 · 2m3s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\" (was: \"告警 · 检查服务依赖 · 需关注 · 2m · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\")",
+                    "changed \"需关注 · 2m3s\" (was: \"需关注 · 2m\")",
+                    "changed text=\"需关注 · 2m3s\" (was: text=\"需关注 · 2m\")",
+                    "changed \"较新 · 验证 Dock 渲染 · 进行中 · 2m3s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\" (was: \"较新 · 验证 Dock 渲染 · 进行中 · 2m · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\")",
+                    "changed \"进行中 · 2m3s\" (was: \"进行中 · 2m\")",
+                    "changed text=\"进行中 · 2m3s\" (was: text=\"进行中 · 2m\")",
+                    "changed \"较早 · 复核移动端交互 · 进行中 · 2m3s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\" (was: \"较早 · 复核移动端交互 · 进行中 · 2m · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\")",
+                    "changed \"进行中 · 2m3s\" (was: \"进行中 · 2m\")"
+                  ],
+                  "more": 2
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 163,
+                  "column": 51
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:10",
+                "index": 10,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:49.822Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 164,
+                  "column": 38
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:11",
+                "index": 11,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:49.826Z",
+                "durationMs": 733,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:12",
+                "index": 12,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:50.559Z",
+                "durationMs": 11,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 166,
+                  "column": 34
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:13",
+                "index": 13,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "desktop-light-scrolled",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:50.570Z",
+                "durationMs": 982,
+                "events": [],
+                "artifacts": [
+                  "01a2316a-1535-7a93-bce6-c5876a7ee879:artifact:0"
+                ],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 91,
+                  "column": 28
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:14",
+                "index": 14,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-hud-blocked-toggle\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:52.496Z",
+                "durationMs": 111,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:52.496Z",
+                    "durationMs": 111,
+                    "status": "passed",
+                    "detail": "tap button \"收起\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 57,
+                  "since": 9,
+                  "changes": [
+                    "changed \"主会话：本轮 4m18s · 总 18m36s · ctx 88k · 入 88.8k · 出 164 · 缓存 98%\" (was: \"主会话：本轮 4m15s · 总 18m33s · ctx 85k · 入 88.8k · 出 164 · 缓存 98%\")",
+                    "changed text=\"本轮 4m18s · 总 18m36s\" (was: text=\"本轮 4m15s · 总 18m33s\")",
+                    "changed text=\"ctx 88k · 入 88.8k · 出 164 · 缓存 98%\" (was: text=\"ctx 85k · 入 88.8k · 出 164 · 缓存 98%\")",
+                    "changed button \"展开\" (was: button \"收起\")",
+                    "changed \"告警 · 检查服务依赖 · 需关注 · 2m6s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\" (was: \"告警 · 检查服务依赖 · 需关注 · 2m3s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\")",
+                    "changed \"需关注 · 2m6s\" (was: \"需关注 · 2m3s\")",
+                    "changed text=\"需关注 · 2m6s\" (was: text=\"需关注 · 2m3s\")",
+                    "changed \"较新 · 验证 Dock 渲染 · 进行中 · 2m6s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\" (was: \"较新 · 验证 Dock 渲染 · 进行中 · 2m3s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\")",
+                    "changed \"进行中 · 2m6s\" (was: \"进行中 · 2m3s\")",
+                    "changed text=\"进行中 · 2m6s\" (was: text=\"进行中 · 2m3s\")",
+                    "changed \"较早 · 复核移动端交互 · 进行中 · 2m6s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\" (was: \"较早 · 复核移动端交互 · 进行中 · 2m3s · antigravity/gemini-4-hydrogen · ctx 18k · 出 320\")",
+                    "changed \"进行中 · 2m6s\" (was: \"进行中 · 2m3s\")"
+                  ],
+                  "more": 1
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 168,
+                  "column": 51
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:15",
+                "index": 15,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:52.608Z",
+                "durationMs": 13,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 169,
+                  "column": 35
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:16",
+                "index": 16,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:52.621Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 170,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a2316a-1535-7a93-bce6-c5876a7ee879:17",
+                "index": 17,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:52.625Z",
+                "durationMs": 52,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 175,
+                  "column": 35
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "cc8908b584f08cf044e89ae695b82f753c7de31cadc29d0d2441d398b5ed2a0e",
+        "testId": "ui-polish.e2e.mjs::4A%20%C2%B7%20%E5%BB%B6%E8%BF%9F%E6%8F%92%E5%85%A5%20toolbar%20%E8%87%AA%E5%8A%A8%E6%8C%82%E8%BD%BD",
+        "kind": "test",
+        "declarationIndex": 2,
+        "titlePath": [
+          "4A · 延迟插入 toolbar 自动挂载"
+        ],
+        "file": "ui-polish.e2e.mjs",
+        "source": {
+          "file": "ui-polish.e2e.mjs",
+          "line": 233,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a2316a-31cb-7057-82fe-44c33b692e51",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T11:42:52.876Z",
+            "durationMs": 2100,
+            "artifacts": [],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a2316a-31cb-7057-82fe-44c33b692e51:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=late",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:52.968Z",
+                "durationMs": 1347,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=late",
+                  "nodes": 4,
+                  "changes": []
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-31cb-7057-82fe-44c33b692e51:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:54.317Z",
+                "durationMs": 15,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-31cb-7057-82fe-44c33b692e51:2",
+                "index": 2,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:54.332Z",
+                "durationMs": 13,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 235,
+                  "column": 32
+                }
+              },
+              {
+                "id": "01a2316a-31cb-7057-82fe-44c33b692e51:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:54.345Z",
+                "durationMs": 309,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 237,
+                  "column": 35
+                }
+              },
+              {
+                "id": "01a2316a-31cb-7057-82fe-44c33b692e51:4",
+                "index": 4,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:54.655Z",
+                "durationMs": 9,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-31cb-7057-82fe-44c33b692e51:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:54.664Z",
+                "durationMs": 89,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 248,
+                  "column": 31
+                }
+              },
+              {
+                "id": "01a2316a-31cb-7057-82fe-44c33b692e51:6",
+                "index": 6,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:54.754Z",
+                "durationMs": 17,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 249,
+                  "column": 36
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "b729441a7bfb7d8fff31c1f74110c2ef163c9c8c93e93243b3ff8ab1e6cb1682",
+        "testId": "ui-polish.e2e.mjs::4B%20%C2%B7%20%E6%9C%AA%E6%8C%82%E8%BD%BD%E6%97%B6%E7%82%B9%E5%87%BB%E8%83%B6%E5%9B%8A%E4%BF%9D%E7%95%99%E5%B1%95%E5%BC%80%E6%80%81",
+        "kind": "test",
+        "declarationIndex": 3,
+        "titlePath": [
+          "4B · 未挂载时点击胶囊保留展开态"
+        ],
+        "file": "ui-polish.e2e.mjs",
+        "source": {
+          "file": "ui-polish.e2e.mjs",
+          "line": 257,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a2316a-3a01-7e47-892d-abb2c6158e97",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T11:42:54.977Z",
+            "durationMs": 1193,
+            "artifacts": [],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a2316a-3a01-7e47-892d-abb2c6158e97:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=premount",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:55.033Z",
+                "durationMs": 739,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=premount",
+                  "nodes": 4,
+                  "changes": []
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-3a01-7e47-892d-abb2c6158e97:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:55.776Z",
+                "durationMs": 22,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-3a01-7e47-892d-abb2c6158e97:2",
+                "index": 2,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:55.798Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 259,
+                  "column": 32
+                }
+              },
+              {
+                "id": "01a2316a-3a01-7e47-892d-abb2c6158e97:3",
+                "index": 3,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\"#qa-pill\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:55.804Z",
+                "durationMs": 211,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:55.804Z",
+                    "durationMs": 211,
+                    "status": "passed",
+                    "detail": "tap button \"1 告警\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=premount",
+                  "nodes": 4,
+                  "since": 0,
+                  "changes": []
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 260,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3a01-7e47-892d-abb2c6158e97:4",
+                "index": 4,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:56.015Z",
+                "durationMs": 8,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 261,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a2316a-3a01-7e47-892d-abb2c6158e97:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:56.023Z",
+                "durationMs": 87,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 262,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-3a01-7e47-892d-abb2c6158e97:6",
+                "index": 6,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:56.110Z",
+                "durationMs": 8,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3a01-7e47-892d-abb2c6158e97:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:56.118Z",
+                "durationMs": 8,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 264,
+                  "column": 31
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "9ea41819b1483c30e7a5020a889376d45684c7c7fb851b2f4ed95aabc6159c90",
+        "testId": "ui-polish.e2e.mjs::4C%20%C2%B7%20%E9%AB%98%E9%A2%91%E6%8C%87%E6%A0%87%E5%88%B7%E6%96%B0%E6%9C%9F%E9%97%B4%E8%BF%9E%E7%82%B9%205%20%E6%AC%A1",
+        "kind": "test",
+        "declarationIndex": 4,
+        "titlePath": [
+          "4C · 高频指标刷新期间连点 5 次"
+        ],
+        "file": "ui-polish.e2e.mjs",
+        "source": {
+          "file": "ui-polish.e2e.mjs",
+          "line": 271,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T11:42:56.171Z",
+            "durationMs": 2135,
+            "artifacts": [],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=light",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:56.209Z",
+                "durationMs": 1394,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 57,
+                  "changes": []
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.604Z",
+                "durationMs": 8,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:2",
+                "index": 2,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.613Z",
+                "durationMs": 3,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.616Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 275,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:4",
+                "index": 4,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.620Z",
+                "durationMs": 49,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:5",
+                "index": 5,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-collapse-btn\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.669Z",
+                "durationMs": 199,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:57.669Z",
+                    "durationMs": 199,
+                    "status": "passed",
+                    "detail": "tap button \"收起\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 4,
+                  "since": 0,
+                  "changes": [
+                    "removed text=\"会话状态\"",
+                    "removed text=\"4 · 3 进行中\"",
+                    "removed \"主会话：本轮 4m12s · 总 18m30s · ctx 82k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"本轮 4m12s · 总 18m30s\"",
+                    "removed text=\"ctx 82k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"1 告警\"",
+                    "removed button \"刷新摘要\"",
+                    "removed button \"收起\"",
+                    "removed \"子 Agent 告警: 1 个子任务共 1 条告警\"",
+                    "removed text=\"目标\"",
+                    "removed \"完成会话状态面板的布局和交互验收\"",
+                    "removed text=\"进度\""
+                  ],
+                  "more": 41
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 279,
+                  "column": 67
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:6",
+                "index": 6,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.869Z",
+                "durationMs": 1,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.871Z",
+                "durationMs": 1,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 281,
+                  "column": 58
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:8",
+                "index": 8,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\"#qa-pill\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.873Z",
+                "durationMs": 74,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:57.873Z",
+                    "durationMs": 74,
+                    "status": "passed",
+                    "detail": "tap button \"1 告警\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 57,
+                  "since": 5,
+                  "changes": [
+                    "added text=\"会话状态\"",
+                    "added text=\"4 · 3 进行中\"",
+                    "added \"主会话：本轮 4m12s · 总 18m30s · ctx 90k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "added text=\"本轮 4m12s · 总 18m30s\"",
+                    "added text=\"ctx 90k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "added text=\"1 告警\"",
+                    "added button \"刷新摘要\"",
+                    "added button \"收起\"",
+                    "added \"子 Agent 告警: 1 个子任务共 1 条告警\"",
+                    "added text=\"目标\"",
+                    "added \"完成会话状态面板的布局和交互验收\"",
+                    "added text=\"进度\""
+                  ],
+                  "more": 41
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 279,
+                  "column": 67
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:9",
+                "index": 9,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.947Z",
+                "durationMs": 2,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:10",
+                "index": 10,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.950Z",
+                "durationMs": 3,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 281,
+                  "column": 58
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:11",
+                "index": 11,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-collapse-btn\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:57.954Z",
+                "durationMs": 92,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:57.954Z",
+                    "durationMs": 92,
+                    "status": "passed",
+                    "detail": "tap button \"收起\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 4,
+                  "since": 8,
+                  "changes": [
+                    "removed text=\"会话状态\"",
+                    "removed text=\"4 · 3 进行中\"",
+                    "removed \"主会话：本轮 4m12s · 总 18m30s · ctx 90k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"本轮 4m12s · 总 18m30s\"",
+                    "removed text=\"ctx 90k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"1 告警\"",
+                    "removed button \"刷新摘要\"",
+                    "removed button \"收起\"",
+                    "removed \"子 Agent 告警: 1 个子任务共 1 条告警\"",
+                    "removed text=\"目标\"",
+                    "removed \"完成会话状态面板的布局和交互验收\"",
+                    "removed text=\"进度\""
+                  ],
+                  "more": 41
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 279,
+                  "column": 67
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:12",
+                "index": 12,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.047Z",
+                "durationMs": 13,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:13",
+                "index": 13,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.060Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 281,
+                  "column": 58
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:14",
+                "index": 14,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\"#qa-pill\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.064Z",
+                "durationMs": 98,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:58.064Z",
+                    "durationMs": 98,
+                    "status": "passed",
+                    "detail": "tap button \"1 告警\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 57,
+                  "since": 11,
+                  "changes": [
+                    "added text=\"会话状态\"",
+                    "added text=\"4 · 3 进行中\"",
+                    "added \"主会话：本轮 4m12s · 总 18m30s · ctx 96k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "added text=\"本轮 4m12s · 总 18m30s\"",
+                    "added text=\"ctx 96k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "added text=\"1 告警\"",
+                    "added button \"刷新摘要\"",
+                    "added button \"收起\"",
+                    "added \"子 Agent 告警: 1 个子任务共 1 条告警\"",
+                    "added text=\"目标\"",
+                    "added \"完成会话状态面板的布局和交互验收\"",
+                    "added text=\"进度\""
+                  ],
+                  "more": 41
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 279,
+                  "column": 67
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:15",
+                "index": 15,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.163Z",
+                "durationMs": 2,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:16",
+                "index": 16,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.165Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 281,
+                  "column": 58
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:17",
+                "index": 17,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-collapse-btn\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.169Z",
+                "durationMs": 109,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:58.170Z",
+                    "durationMs": 108,
+                    "status": "passed",
+                    "detail": "tap button \"收起\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 4,
+                  "since": 14,
+                  "changes": [
+                    "removed text=\"会话状态\"",
+                    "removed text=\"4 · 3 进行中\"",
+                    "removed \"主会话：本轮 4m12s · 总 18m30s · ctx 96k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"本轮 4m12s · 总 18m30s\"",
+                    "removed text=\"ctx 96k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"1 告警\"",
+                    "removed button \"刷新摘要\"",
+                    "removed button \"收起\"",
+                    "removed \"子 Agent 告警: 1 个子任务共 1 条告警\"",
+                    "removed text=\"目标\"",
+                    "removed \"完成会话状态面板的布局和交互验收\"",
+                    "removed text=\"进度\""
+                  ],
+                  "more": 41
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 279,
+                  "column": 67
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:18",
+                "index": 18,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.278Z",
+                "durationMs": 2,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:19",
+                "index": 19,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.280Z",
+                "durationMs": 3,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 281,
+                  "column": 58
+                }
+              },
+              {
+                "id": "01a2316a-3eaa-7cb3-b067-1f3fd359941a:20",
+                "index": 20,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.283Z",
+                "durationMs": 3,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 283,
+                  "column": 17
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "bb8bab09789639973d80079c3fa5504945690163675afda6700f7230f4e65532",
+        "testId": "ui-polish.e2e.mjs::4D%20%C2%B7%20%E4%B8%BB%E5%AD%90%E5%90%8C%E6%97%B6%E6%9C%89%20high%EF%BC%8C%E6%94%B6%E8%B5%B7%E5%90%8E%E4%B8%8B%E4%B8%AA%20tick%20%E4%B8%8D%E5%9B%9E%E5%BC%B9",
+        "kind": "test",
+        "declarationIndex": 5,
+        "titlePath": [
+          "4D · 主子同时有 high，收起后下个 tick 不回弹"
+        ],
+        "file": "ui-polish.e2e.mjs",
+        "source": {
+          "file": "ui-polish.e2e.mjs",
+          "line": 292,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a2316a-4703-7a76-a035-65d213f934e0",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T11:42:58.308Z",
+            "durationMs": 2348,
+            "artifacts": [],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=high",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:58.349Z",
+                "durationMs": 960,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=high",
+                  "nodes": 59,
+                  "changes": []
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:59.310Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:2",
+                "index": 2,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:59.314Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:59.320Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 295,
+                  "column": 32
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:4",
+                "index": 4,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-collapse-btn\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:59.326Z",
+                "durationMs": 223,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T11:42:59.327Z",
+                    "durationMs": 222,
+                    "status": "passed",
+                    "detail": "tap button \"收起\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=high",
+                  "nodes": 4,
+                  "since": 0,
+                  "changes": [
+                    "removed text=\"会话状态\"",
+                    "removed text=\"4 · 3 进行中\"",
+                    "removed \"主会话：本轮 4m12s · 总 18m30s · ctx 82k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"本轮 4m12s · 总 18m30s\"",
+                    "removed text=\"ctx 82k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"2 告警\"",
+                    "removed button \"纠偏 Steer\"",
+                    "removed button \"刷新摘要\"",
+                    "removed button \"收起\"",
+                    "removed \"✗ read×2 qa-main-config.json\"",
+                    "removed \"子 Agent 告警: 1 个子任务共 1 条告警\"",
+                    "removed text=\"目标\""
+                  ],
+                  "more": 43
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 296,
+                  "column": 45
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:59.550Z",
+                "durationMs": 9,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:6",
+                "index": 6,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:59.559Z",
+                "durationMs": 7,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 298,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:59.566Z",
+                "durationMs": 8,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 299,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:8",
+                "index": 8,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:42:59.575Z",
+                "durationMs": 1019,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-4703-7a76-a035-65d213f934e0:9",
+                "index": 9,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:00.594Z",
+                "durationMs": 30,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 301,
+                  "column": 31
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "56b3329a540cd278467ff5fdc769d1f5cdb634e9c894222fcda4908cac543033",
+        "testId": "ui-polish.e2e.mjs::5A%20%C2%B7%20%E5%88%87%E6%9A%97%E8%89%B2%E5%B9%B6%E9%87%87%E9%9B%86%E5%AE%9E%E6%8B%8D%E5%92%8C%E8%AE%A1%E7%AE%97%E8%89%B2%E5%80%BC",
+        "kind": "test",
+        "declarationIndex": 6,
+        "titlePath": [
+          "5A · 切暗色并采集实拍和计算色值"
+        ],
+        "file": "ui-polish.e2e.mjs",
+        "source": {
+          "file": "ui-polish.e2e.mjs",
+          "line": 314,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a2316a-5030-76db-b065-b616d010d118",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T11:43:00.656Z",
+            "durationMs": 2358,
+            "artifacts": [
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a2316a-5030-76db-b065-b616d010d118:6"
+                },
+                "path": "ui-polish-5a-56b3329a540cd278/attempt-1/screenshots/001-desktop-dark.png",
+                "size": 278555,
+                "sha256": "fb000702d359d27676c6c82b04595729c382221753f566b6bdb943a9bd199a4a"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=light",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:00.702Z",
+                "durationMs": 1420,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:53170/?case=light",
+                  "nodes": 57,
+                  "changes": []
+                },
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 57,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:02.123Z",
+                "durationMs": 9,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 58,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:2",
+                "index": 2,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:02.132Z",
+                "durationMs": 7,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:02.140Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 317,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:4",
+                "index": 4,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:02.146Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 70,
+                  "column": 37
+                }
+              },
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:02.153Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 319,
+                  "column": 31
+                }
+              },
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:6",
+                "index": 6,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "desktop-dark",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:02.159Z",
+                "durationMs": 305,
+                "events": [],
+                "artifacts": [
+                  "01a2316a-5030-76db-b065-b616d010d118:artifact:0"
+                ],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 91,
+                  "column": 28
+                }
+              },
+              {
+                "id": "01a2316a-5030-76db-b065-b616d010d118:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T11:43:02.948Z",
+                "durationMs": 39,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "ui-polish.e2e.mjs",
+                  "line": 321,
+                  "column": 33
+                }
+              }
+            ],
+            "appLog": [
+              {
+                "source": "console",
+                "level": "warning",
+                "text": "Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently",
+                "at": "2026-12-01T11:43:02.964Z",
+                "step": 7
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "a07dade7c2bd1666c690975aeb27c5e0517ebd5555186b360f88f951840a96e3",
+        "testId": "ui-polish.e2e.mjs::5B%20%C2%B7%20390%C3%97844%20Chromium%20%E8%A7%A6%E6%8E%A7%E8%A7%86%E5%8F%A3",
+        "kind": "test",
+        "declarationIndex": 7,
+        "titlePath": [
+          "5B · 390×844 Chromium 触控视口"
+        ],
+        "file": "ui-polish.e2e.mjs",
+        "source": {
+          "file": "ui-polish.e2e.mjs",
+          "line": 362,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a2316a-5966-724e-931c-2ab56bbf5440",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T11:43:03.014Z",
+            "durationMs": 2163,
+            "artifacts": [],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "steps": []
+          }
+        ]
+      }
+    ],
+    "errors": [],
+    "summary": {
+      "discovered": 8,
+      "selected": 8,
+      "executed": 8,
+      "passed": 8,
+      "failed": 0,
+      "interrupted": 0,
+      "flaky": 0,
+      "skipped": 0
+    },
+    "limits": {
+      "maxAgentContextBytes": 16384,
+      "maxLedgerBytes": 8192,
+      "maxObservationBytes": 262144,
+      "maxEventsPerStep": 1000,
+      "maxModelTokensPerCall": 64000
+    },
+    "usage": {
+      "discoveredResults": 8,
+      "maxAgentContextBytes": 0,
+      "maxLedgerBytes": 0,
+      "maxObservationBytes": 0,
+      "artifactBytes": 846106,
+      "downloads": 0,
+      "events": 9,
+      "modelTokens": 0,
+      "maxModelCallsInStep": 0,
+      "maxActionStepsInStep": 0
+    }
+  }
+}

@@ -833,6 +833,27 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
   }
   sanitizedResult.repos = sanitizedResult.repos.map((sanitizedRepo, idx) => {
     const orig = hydratedRepos[idx]!;
+    const origAutoCorrected = orig.reworkAutoCorrected;
+    const restoredAutoCorrected = origAutoCorrected
+      ? {
+          ...(origAutoCorrected.proposedBranchMode !== undefined
+            ? { proposedBranchMode: origAutoCorrected.proposedBranchMode }
+            : {}),
+          ...(origAutoCorrected.proposedBranch !== undefined
+            ? {
+                proposedBranch:
+                  origAutoCorrected.proposedBranch && isSafeBranchName(origAutoCorrected.proposedBranch)
+                    ? origAutoCorrected.proposedBranch
+                    : origAutoCorrected.proposedBranch
+                      ? sanitizeSecrets(origAutoCorrected.proposedBranch)
+                      : origAutoCorrected.proposedBranch,
+              }
+            : {}),
+          correctedBranch: isSafeBranchName(origAutoCorrected.correctedBranch)
+            ? origAutoCorrected.correctedBranch
+            : sanitizeSecrets(origAutoCorrected.correctedBranch),
+        }
+      : undefined;
     return {
       ...sanitizedRepo,
       key: orig.key,
@@ -842,6 +863,7 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
       gitUrl: orig.gitUrl ? sanitizeGitUrlCredentials(orig.gitUrl) : orig.gitUrl,
       ...(orig.branch && isSafeBranchName(orig.branch) ? { branch: orig.branch } : {}),
       ...(orig.baseBranch && isSafeBranchName(orig.baseBranch) ? { baseBranch: orig.baseBranch } : {}),
+      ...(restoredAutoCorrected ? { reworkAutoCorrected: restoredAutoCorrected } : {}),
       availableLocalBranches: orig.availableLocalBranches.map((b) => (isSafeBranchName(b) ? b : sanitizeSecrets(b))),
       availableRemoteBranches: orig.availableRemoteBranches.map((b) => (isSafeBranchName(b) ? b : sanitizeSecrets(b))),
     };

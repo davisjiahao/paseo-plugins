@@ -1,4 +1,5 @@
 import type { PluginOpenScreenInput, PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import { useAgent, usePaseo } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 // 原因：引入 useEffect 供 SubagentResultCard 渲染时将落盘 Token 回填到共享缓存；业务背景：老会话同时间线即刻补全顶部派发卡 Token；影响范围：SubagentResultCard。
@@ -244,6 +245,64 @@ export type SubagentResultCardProps = PluginTimelineItemProps & {
   readonly openScreen?: (input: PluginOpenScreenInput) => void;
 };
 
+export function selectSubagentLiveSnapshot(agent: PluginAgentSnapshot): PluginAgentSnapshot {
+  const extra = agent as PluginAgentSnapshot & {
+    readonly effectiveThinkingOptionId?: string | null;
+    readonly runtimeInfo?: { readonly thinkingOptionId?: string | null } | null;
+    readonly lastUsage?: unknown;
+  };
+  return {
+    status: agent.status,
+    title: agent.title,
+    provider: agent.provider,
+    model: agent.model,
+    thinkingOptionId: agent.thinkingOptionId,
+    createdAt: agent.createdAt,
+    updatedAt: agent.updatedAt,
+    workspaceId: agent.workspaceId,
+    requiresAttention: agent.requiresAttention,
+    attentionReason: agent.attentionReason,
+    ...(extra.effectiveThinkingOptionId !== undefined
+      ? { effectiveThinkingOptionId: extra.effectiveThinkingOptionId }
+      : {}),
+    ...(extra.runtimeInfo !== undefined ? { runtimeInfo: extra.runtimeInfo } : {}),
+    ...(extra.lastUsage !== undefined ? { lastUsage: extra.lastUsage } : {}),
+  } as PluginAgentSnapshot;
+}
+
+export function areSubagentLiveSnapshotsEqual(
+  left: PluginAgentSnapshot | null,
+  right: PluginAgentSnapshot | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const leftExtra = left as PluginAgentSnapshot & {
+    readonly effectiveThinkingOptionId?: string | null;
+    readonly runtimeInfo?: { readonly thinkingOptionId?: string | null } | null;
+    readonly lastUsage?: unknown;
+  };
+  const rightExtra = right as PluginAgentSnapshot & {
+    readonly effectiveThinkingOptionId?: string | null;
+    readonly runtimeInfo?: { readonly thinkingOptionId?: string | null } | null;
+    readonly lastUsage?: unknown;
+  };
+  return (
+    left.status === right.status &&
+    left.title === right.title &&
+    left.provider === right.provider &&
+    left.model === right.model &&
+    left.thinkingOptionId === right.thinkingOptionId &&
+    left.createdAt === right.createdAt &&
+    left.updatedAt === right.updatedAt &&
+    left.workspaceId === right.workspaceId &&
+    left.requiresAttention === right.requiresAttention &&
+    left.attentionReason === right.attentionReason &&
+    leftExtra.effectiveThinkingOptionId === rightExtra.effectiveThinkingOptionId &&
+    leftExtra.runtimeInfo?.thinkingOptionId === rightExtra.runtimeInfo?.thinkingOptionId &&
+    Object.is(leftExtra.lastUsage, rightExtra.lastUsage)
+  );
+}
+
 /**
  * 渲染写入父会话时间线的子 Agent 派发卡片：
  * 合并 `useAgent` 与共享完整快照 `useTrackedSubagent` 实时展示思考强度和 Token 明细，整卡点击直跳子会话。
@@ -252,7 +311,11 @@ export function SubagentTaskCard(props: SubagentTaskCardProps) {
   const paseo = usePaseo();
   const parsed = subagentTaskDataSchema.safeParse(props.item.data);
   const childAgentId = parsed.success ? parsed.data.childAgentId : "";
-  const liveAgent = useAgent(childAgentId);
+  const liveAgent = useAgent(
+    childAgentId,
+    selectSubagentLiveSnapshot,
+    areSubagentLiveSnapshotsEqual,
+  );
   // 原因：透传 fetchPersistedUsage 并在 store 订阅回调中同步感知 lastKnownUsage 变化；业务背景：归档保留、完成卡联动与 RPC 兜底三层生效；影响范围：SubagentTaskCard。
   const trackedAgent = useTrackedSubagent(
     childAgentId,
@@ -351,7 +414,11 @@ export function SubagentResultCard(props: SubagentResultCardProps) {
   const paseo = usePaseo();
   const parsed = subagentResultDataSchema.safeParse(props.item.data);
   const childAgentId = parsed.success ? parsed.data.childAgentId : "";
-  const liveAgent = useAgent(childAgentId);
+  const liveAgent = useAgent(
+    childAgentId,
+    selectSubagentLiveSnapshot,
+    areSubagentLiveSnapshotsEqual,
+  );
   const trackedAgent = useTrackedSubagent(childAgentId, paseo);
   // 原因：读取共享内存 Token 缓存供历史缺失分项字段的旧完成卡回退；业务背景：与 SubagentTaskCard 共用同一缓存视图；影响范围：SubagentResultCard。
   const lastKnownUsage = getTrackedAgentLastKnownUsage(childAgentId);

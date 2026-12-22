@@ -1,0 +1,1866 @@
+{
+  "schemaVersion": "report-1",
+  "run": {
+    "id": "01a230eb-2c9f-7c70-bbbe-991d71915f31",
+    "specVersion": "0.1",
+    "runner": {
+      "name": "e2e",
+      "version": "0.25.0"
+    },
+    "status": "passed",
+    "exitCode": 0,
+    "startedAt": "2026-12-01T09:24:08.700Z",
+    "finishedAt": "2026-12-01T09:24:20.830Z",
+    "durationMs": 12130,
+    "project": {
+      "id": "session-dock-browser-qa",
+      "configDigest": "e95c4d2d537a224c23853b970b51528031ede505705d0e1b16ec794ee36a3ed6"
+    },
+    "environment": {
+      "ci": false,
+      "trustNoticeShown": false,
+      "os": "darwin 25.6.0",
+      "arch": "arm64",
+      "runtime": "node v24.22.3"
+    },
+    "targets": [
+      {
+        "id": "session-dock-chrome",
+        "index": 0,
+        "platform": "web",
+        "baseOrigin": "http://127.0.0.1:55351",
+        "environment": "test",
+        "engine": {
+          "name": "web",
+          "version": "0.17.0",
+          "spiVersion": 1
+        },
+        "capabilities": [
+          "actions",
+          "artifacts",
+          "browser",
+          "computed-style",
+          "keyboard",
+          "location",
+          "observation",
+          "pointer",
+          "state",
+          "viewport-intersection"
+        ],
+        "artifactCapabilities": [
+          "screenshot",
+          "video"
+        ],
+        "stateCapability": true
+      }
+    ],
+    "serialGroups": [],
+    "results": [
+      {
+        "id": "665e1ae91a24a397f17b297f364f543a14b6678975cb40ca3259c28764c73c6c",
+        "testId": "main-header.e2e.mjs::a%20%C2%B7%201280%C3%97800%20%E4%BA%AE%E8%89%B2%EF%BC%8C%E8%BF%90%E8%A1%8C%E7%A7%92%E8%B7%B3%E3%80%81%E6%B5%81%E5%BC%8F%20Token%20%E5%90%88%E5%B9%B6%E4%B8%8E%E6%8C%89%E9%92%AE",
+        "kind": "test",
+        "declarationIndex": 0,
+        "titlePath": [
+          "a · 1280×800 亮色，运行秒跳、流式 Token 合并与按钮"
+        ],
+        "file": "main-header.e2e.mjs",
+        "source": {
+          "file": "main-header.e2e.mjs",
+          "line": 121,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T09:24:09.149Z",
+            "durationMs": 3874,
+            "artifacts": [
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:8"
+                },
+                "path": "main-header-a-1280-800-token-665e1ae91a24a397/attempt-1/screenshots/001-a-desktop-light-running.png",
+                "size": 20457,
+                "sha256": "8969c2c48e6b51f0d2c7fbcc4b971c695621dc59fbd0b8e02368e796c69b7d8f"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=running",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:09.624Z",
+                "durationMs": 1318,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=running",
+                  "nodes": 15,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 14,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.setViewport",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:10.949Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "viewport": {
+                  "width": 1280,
+                  "height": 800,
+                  "scale": 1
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 15,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:2",
+                "index": 2,
+                "kind": "assertion",
+                "api": "expect.toBeVisible",
+                "label": "getByText(\"会话状态\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:10.956Z",
+                "durationMs": 228,
+                "events": [
+                  {
+                    "kind": "poll",
+                    "name": "expect",
+                    "startedAt": "2026-12-01T09:24:10.956Z",
+                    "durationMs": 228,
+                    "status": "passed",
+                    "count": 1
+                  }
+                ],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 16,
+                  "column": 59
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:11.185Z",
+                "durationMs": 26,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 17,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:4",
+                "index": 4,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:11.211Z",
+                "durationMs": 29,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:11.245Z",
+                "durationMs": 1433,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 132,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:6",
+                "index": 6,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:12.687Z",
+                "durationMs": 16,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 149,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:12.704Z",
+                "durationMs": 16,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 150,
+                  "column": 31
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:8",
+                "index": 8,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "a-desktop-light-running",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:12.725Z",
+                "durationMs": 227,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:artifact:0"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-2f3d-7a92-a44a-46cd109ca5b4:9",
+                "index": 9,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:12.956Z",
+                "durationMs": 11,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "46475bcce22e25a554cd10f6aa3065b16869a13fd9829347cf8a7a368ece5bc2",
+        "testId": "main-header.e2e.mjs::b%20%C2%B7%201280%C3%97800%20%E6%9A%97%E8%89%B2%EF%BC%8C%E8%BF%90%E8%A1%8C%E8%BD%AC%E7%A9%BA%E9%97%B2%E5%B9%B6%E5%86%BB%E7%BB%93%E6%9C%AB%E8%BD%AE",
+        "kind": "test",
+        "declarationIndex": 1,
+        "titlePath": [
+          "b · 1280×800 暗色，运行转空闲并冻结末轮"
+        ],
+        "file": "main-header.e2e.mjs",
+        "source": {
+          "file": "main-header.e2e.mjs",
+          "line": 165,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T09:24:13.025Z",
+            "durationMs": 2108,
+            "artifacts": [
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:6"
+                },
+                "path": "main-header-b-1280-800-46475bcce22e25a5/attempt-1/screenshots/001-b-desktop-dark-idle.png",
+                "size": 20674,
+                "sha256": "6c4360877789d6ca82826bfa1ea98329172d61afd975347e2caf3a41fbb67518"
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:artifact:1",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:12"
+                },
+                "path": "main-header-b-1280-800-46475bcce22e25a5/attempt-1/screenshots/002-b-desktop-dark-idle-metadata.png",
+                "size": 20671,
+                "sha256": "0b984792b38f9c07a4e348f203a760bde5533ebe4d3db4c6d940a5311bec47d6"
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:artifact:2",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:15"
+                },
+                "path": "main-header-b-1280-800-46475bcce22e25a5/attempt-1/screenshots/003-b-desktop-dark-restarted.png",
+                "size": 20385,
+                "sha256": "36842d3e61ca032f7c7145f56f490aab6f3b49edec79be8d2085d6410f3d5486"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=idle",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:13.092Z",
+                "durationMs": 1342,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=idle",
+                  "nodes": 15,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 14,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.setViewport",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.439Z",
+                "durationMs": 7,
+                "events": [],
+                "artifacts": [],
+                "viewport": {
+                  "width": 1280,
+                  "height": 800,
+                  "scale": 1
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 15,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:2",
+                "index": 2,
+                "kind": "assertion",
+                "api": "expect.toBeVisible",
+                "label": "getByText(\"会话状态\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.447Z",
+                "durationMs": 90,
+                "events": [
+                  {
+                    "kind": "poll",
+                    "name": "expect",
+                    "startedAt": "2026-12-01T09:24:14.447Z",
+                    "durationMs": 90,
+                    "status": "passed",
+                    "count": 1
+                  }
+                ],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 16,
+                  "column": 59
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.538Z",
+                "durationMs": 13,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 17,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:4",
+                "index": 4,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.551Z",
+                "durationMs": 8,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.560Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 169,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:6",
+                "index": 6,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "b-desktop-dark-idle",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.567Z",
+                "durationMs": 209,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-3e61-7bba-8e5f-278f4a320fa2:artifact:0"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.782Z",
+                "durationMs": 7,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:8",
+                "index": 8,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.792Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 172,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:9",
+                "index": 9,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.799Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:10",
+                "index": 10,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.810Z",
+                "durationMs": 8,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 177,
+                  "column": 29
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:11",
+                "index": 11,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.818Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 179,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:12",
+                "index": 12,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "b-desktop-dark-idle-metadata",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.822Z",
+                "durationMs": 121,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-3e61-7bba-8e5f-278f4a320fa2:artifact:1"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:13",
+                "index": 13,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.971Z",
+                "durationMs": 9,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:14",
+                "index": 14,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.986Z",
+                "durationMs": 7,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 206,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:15",
+                "index": 15,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "b-desktop-dark-restarted",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:14.993Z",
+                "durationMs": 111,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-3e61-7bba-8e5f-278f4a320fa2:artifact:2"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-3e61-7bba-8e5f-278f4a320fa2:16",
+                "index": 16,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:15.106Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "615572664db7546cdab7e4cef09114a303bc535622d3c65eab8b7789cc1673bf",
+        "testId": "main-header.e2e.mjs::c%20%C2%B7%201280%C3%97800%20%E9%9B%B6%E5%AD%90%20Agent%EF%BC%8C%E6%8C%87%E6%A0%87%E7%B4%A7%E9%82%BB%E4%BC%9A%E8%AF%9D%E7%8A%B6%E6%80%81",
+        "kind": "test",
+        "declarationIndex": 2,
+        "titlePath": [
+          "c · 1280×800 零子 Agent，指标紧邻会话状态"
+        ],
+        "file": "main-header.e2e.mjs",
+        "source": {
+          "file": "main-header.e2e.mjs",
+          "line": 215,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a230eb-469f-7c7e-9d3a-686c22b79055",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T09:24:15.135Z",
+            "durationMs": 1741,
+            "artifacts": [
+              {
+                "id": "01a230eb-469f-7c7e-9d3a-686c22b79055:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-469f-7c7e-9d3a-686c22b79055:4"
+                },
+                "path": "main-header-c-1280-800-agent-615572664db7546c/attempt-1/screenshots/001-c-desktop-zero-children.png",
+                "size": 19177,
+                "sha256": "3c3e120d5202d4187fae7a05fe5e611427cde715455d8e8510925169f832cdc9"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a230eb-469f-7c7e-9d3a-686c22b79055:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=zero",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:15.537Z",
+                "durationMs": 975,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=zero",
+                  "nodes": 10,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 14,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a230eb-469f-7c7e-9d3a-686c22b79055:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.setViewport",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:16.514Z",
+                "durationMs": 2,
+                "events": [],
+                "artifacts": [],
+                "viewport": {
+                  "width": 1280,
+                  "height": 800,
+                  "scale": 1
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 15,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-469f-7c7e-9d3a-686c22b79055:2",
+                "index": 2,
+                "kind": "assertion",
+                "api": "expect.toBeVisible",
+                "label": "getByText(\"会话状态\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:16.516Z",
+                "durationMs": 110,
+                "events": [
+                  {
+                    "kind": "poll",
+                    "name": "expect",
+                    "startedAt": "2026-12-01T09:24:16.516Z",
+                    "durationMs": 110,
+                    "status": "passed",
+                    "count": 1
+                  }
+                ],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 16,
+                  "column": 59
+                }
+              },
+              {
+                "id": "01a230eb-469f-7c7e-9d3a-686c22b79055:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:16.626Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 17,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-469f-7c7e-9d3a-686c22b79055:4",
+                "index": 4,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "c-desktop-zero-children",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:16.631Z",
+                "durationMs": 207,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-469f-7c7e-9d3a-686c22b79055:artifact:0"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-469f-7c7e-9d3a-686c22b79055:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:16.845Z",
+                "durationMs": 6,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "749fa82da28071385d7ca54c32e3e94286f4694750664233717533389176344e",
+        "testId": "main-header.e2e.mjs::d%20%C2%B7%20560px%20%E7%AA%84%E6%A1%8C%E9%9D%A2%EF%BC%8C%E5%91%8A%E8%AD%A6%E3%80%81%E8%87%AA%E5%8A%A8%E7%BA%A0%E5%81%8F%E3%80%81%E4%B8%89%E6%8C%89%E9%92%AE%E3%80%81%E6%8C%87%E6%A0%87%E7%9C%81%E7%95%A5%E4%B8%8E%20tooltip",
+        "kind": "test",
+        "declarationIndex": 3,
+        "titlePath": [
+          "d · 560px 窄桌面，告警、自动纠偏、三按钮、指标省略与 tooltip"
+        ],
+        "file": "main-header.e2e.mjs",
+        "source": {
+          "file": "main-header.e2e.mjs",
+          "line": 229,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T09:24:16.877Z",
+            "durationMs": 950,
+            "artifacts": [
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:4"
+                },
+                "path": "main-header-d-560px-tooltip-749fa82da2807138/attempt-1/screenshots/001-d-narrow-alerts.png",
+                "size": 24201,
+                "sha256": "546ca856abd6542ec12146bcc950340a7ce4971081513ec8e4ab249564a13130"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=narrow",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:16.906Z",
+                "durationMs": 525,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=narrow",
+                  "nodes": 19,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 14,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.setViewport",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.432Z",
+                "durationMs": 7,
+                "events": [],
+                "artifacts": [],
+                "viewport": {
+                  "width": 560,
+                  "height": 800,
+                  "scale": 1
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 15,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:2",
+                "index": 2,
+                "kind": "assertion",
+                "api": "expect.toBeVisible",
+                "label": "getByText(\"会话状态\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.439Z",
+                "durationMs": 53,
+                "events": [
+                  {
+                    "kind": "poll",
+                    "name": "expect",
+                    "startedAt": "2026-12-01T09:24:17.439Z",
+                    "durationMs": 53,
+                    "status": "passed",
+                    "count": 1
+                  }
+                ],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 16,
+                  "column": 59
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.492Z",
+                "durationMs": 3,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 17,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:4",
+                "index": 4,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "d-narrow-alerts",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.496Z",
+                "durationMs": 84,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:artifact:0"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.583Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:6",
+                "index": 6,
+                "kind": "locator",
+                "api": "locator.hover",
+                "label": "locator(\".sd-main-elapsed\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.593Z",
+                "durationMs": 96,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "hover",
+                    "startedAt": "2026-12-01T09:24:17.593Z",
+                    "durationMs": 96,
+                    "status": "passed",
+                    "detail": "hover node \"本轮 4m12s · 总 18m30s\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=narrow",
+                  "nodes": 19,
+                  "since": 0,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 249,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:7",
+                "index": 7,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.690Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 250,
+                  "column": 40
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:8",
+                "index": 8,
+                "kind": "locator",
+                "api": "locator.hover",
+                "label": "locator(\".sd-main-tokens\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.694Z",
+                "durationMs": 94,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "hover",
+                    "startedAt": "2026-12-01T09:24:17.694Z",
+                    "durationMs": 94,
+                    "status": "passed",
+                    "detail": "hover node \"ctx 82k · 入 88.8k · 出 164 · 缓存 98%\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=narrow",
+                  "nodes": 19,
+                  "since": 6,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 249,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a230eb-4d6d-7c3c-bc3f-31dcbf4cab7f:9",
+                "index": 9,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.790Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 250,
+                  "column": 40
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "ddd017e3ee89c9480ada28ac1a0db36af399b97c29474527a89bcbf6e98d5673",
+        "testId": "main-header.e2e.mjs::e%20%C2%B7%20390%C3%97844%20%E5%91%BD%E4%B8%AD%E7%A7%BB%E5%8A%A8%E5%AA%92%E4%BD%93%E6%9F%A5%E8%AF%A2%EF%BC%8C%E8%87%AA%E7%84%B6%E6%8D%A2%E8%A1%8C%E4%B8%8E%E7%9C%9F%E5%AE%9E%E7%82%B9%E5%87%BB",
+        "kind": "test",
+        "declarationIndex": 4,
+        "titlePath": [
+          "e · 390×844 命中移动媒体查询，自然换行与真实点击"
+        ],
+        "file": "main-header.e2e.mjs",
+        "source": {
+          "file": "main-header.e2e.mjs",
+          "line": 261,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a230eb-5125-7244-b426-240a5a20ad06",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T09:24:17.830Z",
+            "durationMs": 1692,
+            "artifacts": [
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-5125-7244-b426-240a5a20ad06:4"
+                },
+                "path": "main-header-e-390-844-ddd017e3ee89c948/attempt-1/screenshots/001-e-mobile-alerts.png",
+                "size": 24974,
+                "sha256": "1b6eea623c83ea3c05c27c3dc28287972e14083ef7d6347e8de5119335a9dc96"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=mobile",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:17.894Z",
+                "durationMs": 798,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=mobile",
+                  "nodes": 19,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 14,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.setViewport",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:18.693Z",
+                "durationMs": 27,
+                "events": [],
+                "artifacts": [],
+                "viewport": {
+                  "width": 390,
+                  "height": 844,
+                  "scale": 1
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 15,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:2",
+                "index": 2,
+                "kind": "assertion",
+                "api": "expect.toBeVisible",
+                "label": "getByText(\"会话状态\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:18.721Z",
+                "durationMs": 98,
+                "events": [
+                  {
+                    "kind": "poll",
+                    "name": "expect",
+                    "startedAt": "2026-12-01T09:24:18.722Z",
+                    "durationMs": 97,
+                    "status": "passed",
+                    "count": 1
+                  }
+                ],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 16,
+                  "column": 59
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:18.819Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 17,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:4",
+                "index": 4,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "e-mobile-alerts",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:18.824Z",
+                "durationMs": 349,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-5125-7244-b426-240a5a20ad06:artifact:0"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.177Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:6",
+                "index": 6,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-steer-btn\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.183Z",
+                "durationMs": 121,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T09:24:19.184Z",
+                    "durationMs": 121,
+                    "status": "passed",
+                    "detail": "tap button \"纠偏 Steer\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=mobile",
+                  "nodes": 19,
+                  "since": 0,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 272,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:7",
+                "index": 7,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-refresh-btn\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.306Z",
+                "durationMs": 89,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T09:24:19.306Z",
+                    "durationMs": 89,
+                    "status": "passed",
+                    "detail": "tap button \"刷新摘要\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=mobile",
+                  "nodes": 19,
+                  "since": 6,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 272,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:8",
+                "index": 8,
+                "kind": "locator",
+                "api": "locator.tap",
+                "label": "locator(\".sd-collapse-btn\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.395Z",
+                "durationMs": 84,
+                "events": [
+                  {
+                    "kind": "engine",
+                    "name": "tap",
+                    "startedAt": "2026-12-01T09:24:19.395Z",
+                    "durationMs": 84,
+                    "status": "passed",
+                    "detail": "tap button \"收起\""
+                  }
+                ],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=mobile",
+                  "nodes": 3,
+                  "since": 7,
+                  "changes": [
+                    "removed text=\"会话状态\"",
+                    "removed text=\"1 · 1 进行中\"",
+                    "removed \"主会话：本轮 4m12s · 总 18m30s · ctx 82k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"本轮 4m12s · 总 18m30s\"",
+                    "removed text=\"ctx 82k · 入 88.8k · 出 164 · 缓存 98%\"",
+                    "removed text=\"2 告警\"",
+                    "removed text=\"已自动纠偏 1/2\"",
+                    "removed button \"纠偏 Steer\"",
+                    "removed button \"刷新摘要\"",
+                    "removed button \"收起\"",
+                    "removed text=\"原地打转 · 重复失败\"",
+                    "removed \"子 Agent · 进行中 · 45s · codex\""
+                  ],
+                  "more": 4
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 272,
+                  "column": 33
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:9",
+                "index": 9,
+                "kind": "assertion",
+                "api": "expect.toHaveCount",
+                "label": "getByText(\"会话状态\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.479Z",
+                "durationMs": 6,
+                "events": [
+                  {
+                    "kind": "poll",
+                    "name": "expect",
+                    "startedAt": "2026-12-01T09:24:19.479Z",
+                    "durationMs": 6,
+                    "status": "passed",
+                    "count": 1
+                  }
+                ],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 274,
+                  "column": 59
+                }
+              },
+              {
+                "id": "01a230eb-5125-7244-b426-240a5a20ad06:10",
+                "index": 10,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.485Z",
+                "durationMs": 4,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 275,
+                  "column": 32
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "0bf1d651260f1c9cd5297a82603d3a449665e9f90747781d1b4fd9f04b98c189",
+        "testId": "main-header.e2e.mjs::f1%20%C2%B7%20%E5%8F%AA%E6%9C%89%20ctx%20%E6%97%B6%E5%9B%9E%E9%80%80%E6%98%BE%E7%A4%BA",
+        "kind": "test",
+        "declarationIndex": 5,
+        "titlePath": [
+          "f1 · 只有 ctx 时回退显示"
+        ],
+        "file": "main-header.e2e.mjs",
+        "source": {
+          "file": "main-header.e2e.mjs",
+          "line": 280,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a230eb-57c4-7479-be57-cca9577b1625",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T09:24:19.525Z",
+            "durationMs": 607,
+            "artifacts": [
+              {
+                "id": "01a230eb-57c4-7479-be57-cca9577b1625:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-57c4-7479-be57-cca9577b1625:4"
+                },
+                "path": "main-header-f1-ctx-0bf1d651260f1c9c/attempt-1/screenshots/001-f1-context-only.png",
+                "size": 14645,
+                "sha256": "efde005aa2f4de7ea1644590f9e1749346be5ab6cf18a0da24f798e45a8e2e2b"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a230eb-57c4-7479-be57-cca9577b1625:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=fallback",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.560Z",
+                "durationMs": 385,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=fallback",
+                  "nodes": 9,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 14,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a230eb-57c4-7479-be57-cca9577b1625:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.setViewport",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.945Z",
+                "durationMs": 1,
+                "events": [],
+                "artifacts": [],
+                "viewport": {
+                  "width": 1280,
+                  "height": 800,
+                  "scale": 1
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 15,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-57c4-7479-be57-cca9577b1625:2",
+                "index": 2,
+                "kind": "assertion",
+                "api": "expect.toBeVisible",
+                "label": "getByText(\"会话状态\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.946Z",
+                "durationMs": 50,
+                "events": [
+                  {
+                    "kind": "poll",
+                    "name": "expect",
+                    "startedAt": "2026-12-01T09:24:19.946Z",
+                    "durationMs": 50,
+                    "status": "passed",
+                    "count": 1
+                  }
+                ],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 16,
+                  "column": 59
+                }
+              },
+              {
+                "id": "01a230eb-57c4-7479-be57-cca9577b1625:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.996Z",
+                "durationMs": 3,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 17,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-57c4-7479-be57-cca9577b1625:4",
+                "index": 4,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "f1-context-only",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:19.999Z",
+                "durationMs": 105,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-57c4-7479-be57-cca9577b1625:artifact:0"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-57c4-7479-be57-cca9577b1625:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:20.105Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "f91a846b75da3c20172d897a91010419a61ab10bf60d209a4136bf03893f9251",
+        "testId": "main-header.e2e.mjs::f2%20%C2%B7%20%E6%97%A0%E5%90%88%E6%B3%95%E6%97%B6%E9%97%B4%E4%B8%94%E6%97%A0%E7%94%A8%E9%87%8F%EF%BC%8C%E9%9A%90%E8%97%8F%E6%8C%87%E6%A0%87%E4%B8%94%E6%97%A0%E9%94%99%E8%AF%AF",
+        "kind": "test",
+        "declarationIndex": 6,
+        "titlePath": [
+          "f2 · 无合法时间且无用量，隐藏指标且无错误"
+        ],
+        "file": "main-header.e2e.mjs",
+        "source": {
+          "file": "main-header.e2e.mjs",
+          "line": 289,
+          "column": 1
+        },
+        "targetId": "session-dock-chrome",
+        "platform": "web",
+        "agent": "default",
+        "repeat": 0,
+        "tags": [],
+        "selected": true,
+        "status": "passed",
+        "attempts": [
+          {
+            "id": "01a230eb-5a25-7459-9383-130447b5b9bd",
+            "index": 0,
+            "status": "passed",
+            "startedAt": "2026-12-01T09:24:20.133Z",
+            "durationMs": 663,
+            "artifacts": [
+              {
+                "id": "01a230eb-5a25-7459-9383-130447b5b9bd:artifact:0",
+                "kind": "screenshot",
+                "mediaType": "image/png",
+                "redaction": "complete",
+                "producer": {
+                  "kind": "step",
+                  "stepId": "01a230eb-5a25-7459-9383-130447b5b9bd:4"
+                },
+                "path": "main-header-f2-f91a846b75da3c20/attempt-1/screenshots/001-f2-no-metrics.png",
+                "size": 13688,
+                "sha256": "5b527637ea503dfec1c350e48f600a6ad0b60d3ffb2289e03e9bb8eb2a1db59e"
+              }
+            ],
+            "secondaryErrors": [],
+            "cleanup": "complete",
+            "environment": {
+              "browser": "chromium 145.0.7632.6",
+              "user agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36"
+            },
+            "steps": [
+              {
+                "id": "01a230eb-5a25-7459-9383-130447b5b9bd:0",
+                "index": 0,
+                "kind": "app",
+                "api": "app.open",
+                "label": "/?case=empty",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:20.180Z",
+                "durationMs": 394,
+                "events": [],
+                "artifacts": [],
+                "screen": {
+                  "location": "http://127.0.0.1:55351/?case=empty",
+                  "nodes": 7,
+                  "changes": []
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 14,
+                  "column": 13
+                }
+              },
+              {
+                "id": "01a230eb-5a25-7459-9383-130447b5b9bd:1",
+                "index": 1,
+                "kind": "resource",
+                "api": "browser.setViewport",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:20.574Z",
+                "durationMs": 2,
+                "events": [],
+                "artifacts": [],
+                "viewport": {
+                  "width": 1280,
+                  "height": 800,
+                  "scale": 1
+                },
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 15,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-5a25-7459-9383-130447b5b9bd:2",
+                "index": 2,
+                "kind": "assertion",
+                "api": "expect.toBeVisible",
+                "label": "getByText(\"会话状态\")",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:20.576Z",
+                "durationMs": 51,
+                "events": [
+                  {
+                    "kind": "poll",
+                    "name": "expect",
+                    "startedAt": "2026-12-01T09:24:20.576Z",
+                    "durationMs": 51,
+                    "status": "passed",
+                    "count": 1
+                  }
+                ],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 16,
+                  "column": 59
+                }
+              },
+              {
+                "id": "01a230eb-5a25-7459-9383-130447b5b9bd:3",
+                "index": 3,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:20.627Z",
+                "durationMs": 7,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 17,
+                  "column": 17
+                }
+              },
+              {
+                "id": "01a230eb-5a25-7459-9383-130447b5b9bd:4",
+                "index": 4,
+                "kind": "app",
+                "api": "app.screenshot",
+                "label": "f2-no-metrics",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:20.635Z",
+                "durationMs": 125,
+                "events": [],
+                "artifacts": [
+                  "01a230eb-5a25-7459-9383-130447b5b9bd:artifact:0"
+                ],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 48,
+                  "column": 26
+                }
+              },
+              {
+                "id": "01a230eb-5a25-7459-9383-130447b5b9bd:5",
+                "index": 5,
+                "kind": "resource",
+                "api": "browser.evaluate",
+                "label": "",
+                "status": "passed",
+                "startedAt": "2026-12-01T09:24:20.766Z",
+                "durationMs": 5,
+                "events": [],
+                "artifacts": [],
+                "source": {
+                  "file": "main-header.e2e.mjs",
+                  "line": 21,
+                  "column": 18
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "errors": [],
+    "summary": {
+      "discovered": 7,
+      "selected": 7,
+      "executed": 7,
+      "passed": 7,
+      "failed": 0,
+      "interrupted": 0,
+      "flaky": 0,
+      "skipped": 0
+    },
+    "limits": {
+      "maxAgentContextBytes": 16384,
+      "maxLedgerBytes": 8192,
+      "maxObservationBytes": 262144,
+      "maxEventsPerStep": 1000,
+      "maxModelTokensPerCall": 64000
+    },
+    "usage": {
+      "discoveredResults": 7,
+      "maxAgentContextBytes": 0,
+      "maxLedgerBytes": 0,
+      "maxObservationBytes": 0,
+      "artifactBytes": 178872,
+      "downloads": 0,
+      "events": 13,
+      "modelTokens": 0,
+      "maxModelCallsInStep": 0,
+      "maxActionStepsInStep": 0
+    }
+  }
+}

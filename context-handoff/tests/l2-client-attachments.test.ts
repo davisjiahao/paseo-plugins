@@ -583,7 +583,10 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
     };
     const cleanupFull = contributeClient(fullClient as never);
     assert.ok(fullCalls.includes(`attachment:early-constraints:${searchConstraintAttachmentsRpc.name}`));
-    assert.ok(fullCalls.includes("transformer:early-constraints-provider-switch:provider_switch"));
+    assert.ok(
+      !fullCalls.includes("transformer:early-constraints-provider-switch:provider_switch"),
+      "must not register unsupported provider_switch timeline transformer on Paseo 0.22.x",
+    );
     cleanupFull();
   });
 
@@ -1142,7 +1145,7 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
     assert.equal(syncCalls.length, syncCountBeforeClick);
   });
 
-  it("Paseo 0.19.0 regression: isolates addTimelineTransformer provider_switch rejection without breaking core or other L2 registrations", async () => {
+  it("Paseo 0.22.x regression: skips unsupported provider_switch timeline transformer registration with zero warning while keeping core and other L2 registrations", async () => {
     const warnings: unknown[][] = [];
     const origWarn = console.warn;
     console.warn = (...args: unknown[]) => {
@@ -1156,9 +1159,10 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
       const registeredRenderers: Array<{ kind: string; Component: (props: unknown) => unknown }> = [];
       const registeredAttachmentSources: string[] = [];
       const registeredPills: string[] = [];
+      const registeredTransformers: string[] = [];
       const cleanedUp: string[] = [];
 
-      const paseo019Host = {
+      const paseo022Host = {
         addSettingsScreen(spec: { id: string }) {
           registeredSettings.push(spec.id);
           return () => cleanedUp.push(`settings:${spec.id}`);
@@ -1180,8 +1184,12 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
           return () => cleanedUp.push(`attachment:${src.id}`);
         },
         addTimelineTransformer(t: { id: string; query: { itemType: string } }) {
+          registeredTransformers.push(`${t.id}:${t.query.itemType}`);
           if (t.query.itemType === "provider_switch") {
-            throw new Error(`Timeline transformer ${t.id} has invalid item type: ${t.query.itemType}`);
+            console.warn(
+              `[Plugins] Skipping timeline transformer ${t.id}: unsupported item type "${t.query.itemType}"`,
+            );
+            return () => {};
           }
           return () => cleanedUp.push(`transformer:${t.id}`);
         },
@@ -1201,7 +1209,7 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
           return {
             exists: true,
             agentId: "a-019",
-            summary: "## 早期目标与约束账本\n- 原始目标: 兼容 Paseo 0.19.0",
+            summary: "## 早期目标与约束账本\n- 原始目标: 兼容 Paseo 0.22.1",
             bytes: 64,
             updatedAt: "2026-12-03T12:00:00.000Z",
           };
@@ -1228,10 +1236,15 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
         },
       };
 
-      // 1) 直接调用 registerL2ClientContributions：不抛错、正常注册除 transformer 外的全部 L2 入口且可无错卸载
-      const l2Cleanup = registerL2ClientContributions(paseo019Host as never, (() => null) as never);
+      // 1) 直接调用 registerL2ClientContributions：绝不向宿主提交 provider_switch 转换器，正常注册其余 L2 入口且无告警
+      const l2Cleanup = registerL2ClientContributions(paseo022Host as never, (() => null) as never);
       assert.ok(registeredAttachmentSources.includes(EARLY_CONSTRAINTS_SOURCE_ID));
       assert.ok(registeredRenderers.some((r) => r.kind === PROVIDER_SWITCH_LEDGER_KIND));
+      assert.equal(
+        registeredTransformers.some((t) => t.endsWith(":provider_switch")),
+        false,
+        "registerL2ClientContributions must not register provider_switch transformer",
+      );
       await new Promise((r) => setTimeout(r, 20));
       assert.ok(registeredPills.includes("early-constraints"));
       l2Cleanup();
@@ -1247,10 +1260,11 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
       registeredRenderers.length = 0;
       registeredAttachmentSources.length = 0;
       registeredPills.length = 0;
+      registeredTransformers.length = 0;
       cleanedUp.length = 0;
 
       const contributeClient = loadContributeClientWithStubbedRn();
-      const cleanupAll = contributeClient(paseo019Host as never);
+      const cleanupAll = contributeClient(paseo022Host as never);
       await new Promise((r) => setTimeout(r, 20));
 
       assert.deepEqual(registeredSettings, ["context-handoff"]);
@@ -1262,9 +1276,15 @@ describe("L2 client attachment source, timeline transformer, composer pill & leg
       assert.ok(registeredRenderers.some((r) => r.kind === PROVIDER_SWITCH_LEDGER_KIND));
       assert.ok(registeredAttachmentSources.includes(EARLY_CONSTRAINTS_SOURCE_ID));
       assert.ok(registeredPills.includes("early-constraints"));
-      assert.ok(
-        warnings.some((args) => String(args[0]).includes("[context-handoff]")),
-        "expected single degradation warning log",
+      assert.equal(
+        registeredTransformers.some((t) => t.endsWith(":provider_switch")),
+        false,
+        "contribute(client) must not register unsupported provider_switch transformer",
+      );
+      assert.equal(
+        warnings.some((args) => String(args[0]).includes("provider_switch")),
+        false,
+        "expected zero provider_switch warning logs on Paseo 0.22.x",
       );
 
       cleanupAll();

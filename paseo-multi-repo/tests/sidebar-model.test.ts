@@ -2636,6 +2636,19 @@ test("BO-01: 仅放行 paseo-bots 真实托管目录后台工作区，严格隔�
 
   assert.equal(isPaseoBotsManagedPath(realBotRoot), true); // 共享 Bots 根目录本身命中白名单
   assert.equal(isPaseoBotsManagedPath(realBotDirLed), true); // 单 Bot 子目录命中白名单
+  assert.equal(isPaseoBotsManagedPath("/Users/didi/.paseo/plugin-data/personal-assistants/bots"), true); // personal-assistants Bots 根目录命中白名单
+  assert.equal(
+    isPaseoBotsManagedPath("/Users/didi/.paseo/plugin-data/personal-assistants/bots/primary/workspace"),
+    true,
+  ); // personal-assistants 单 Bot 工作区命中白名单
+  assert.equal(
+    isPaseoBotsManagedPath("/Users/didi/.paseo/plugin-data/personal-assistants/bots/primary"),
+    false,
+  ); // personal-assistants 非 workspace 中间目录不放行
+  assert.equal(
+    isPaseoBotsManagedPath("/Users/didi/.paseo/plugin-data/personal-assistants/bots/primary/workspace/nested"),
+    false,
+  ); // personal-assistants 深层嵌套目录绝不放行
   assert.equal(isPaseoBotsManagedPath("/tmp/custom/Bots"), false); // 同名 Bots 但非 paseo-bots 目录绝不命中
   assert.equal(isPaseoBotsManagedPath(`${realBotDirLed}/nested/repo`), false); // 更深层嵌套子目录绝不放行
 

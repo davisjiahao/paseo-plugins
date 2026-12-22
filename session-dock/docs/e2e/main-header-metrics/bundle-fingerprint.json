@@ -1,0 +1,8 @@
+{
+  "bundle": "8e557997f8020fc24c3964847905df7b895c74f3bcb0da76ed460074fe13c5c6",
+  "files": {
+    "client/web.ts": "b16f938af8cad49bbb23299f5b0cd458104937575e24ec01f1e53e9176aef2eb",
+    "client/agent-store.ts": "1ad57299995fb688703ee51f04cd0a306098571981ffe0382fc501ed79d506ba",
+    "shared/subagents.ts": "43007786ad0ce5e07e6eb23910073a559a1dfa8544be51630fd57fe8ffd26087"
+  }
+}

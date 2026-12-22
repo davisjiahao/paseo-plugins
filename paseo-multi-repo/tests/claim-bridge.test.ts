@@ -575,6 +575,71 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     assert.deepEqual(remainingReqEntries, ["evil.json", "req-short.json"]);
   });
 
+  it("④b 白名单允许 personal-assistants 与 paseo-bots 合法投递请求，仍拒绝未知调用方", async () => {
+    const tmp = await mkTmpDir("claim-bridge-bot-caller-");
+    const bridgeDir = path.join(tmp, "claim-bridge");
+    const seen: string[] = [];
+
+    const bridge = trackBridge(
+      startClaimBridge({
+        bridgeDir,
+        pollIntervalMs: 60_000,
+        cleanupIntervalMs: 60_000,
+        execute: async (input) => {
+          seen.push(input.requirementText);
+          return { workspaceId: "wks_bot_multi_01", meta: { slug: "bot-multi" }, planningSession: { agentId: "ag_plan_01" } };
+        },
+      }),
+    );
+    await bridge.scanOnce();
+
+    await writeRequestFile(
+      bridge.requestsDir,
+      "req-bot_allow_0001.json",
+      JSON.stringify(
+        makeEnvelope("bot_allow_0001", {
+          callerPlugin: "personal-assistants",
+          input: { requirementText: "跨 uranus 与 insurance-mcp-server 联调改造", title: "电销MCP联调" },
+        }),
+      ),
+    );
+    await writeRequestFile(
+      bridge.requestsDir,
+      "req-bot_allow_0002.json",
+      JSON.stringify(
+        makeEnvelope("bot_allow_0002", {
+          callerPlugin: "paseo-bots",
+          input: { requirementText: "跨 ins-matrix-public 与 uranus 电销后端改造", title: "电销后端多仓" },
+        }),
+      ),
+    );
+    await writeRequestFile(
+      bridge.requestsDir,
+      "req-bot_deny_00001.json",
+      JSON.stringify(makeEnvelope("bot_deny_00001", { callerPlugin: "unknown-caller" })),
+    );
+    await bridge.scanOnce();
+
+    const okRes = await readResponse(bridge.responsesDir, "bot_allow_0001");
+    assert.equal(okRes.ok, true);
+    if (okRes.ok) {
+      assert.equal((okRes.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
+    }
+    const okRes2 = await readResponse(bridge.responsesDir, "bot_allow_0002");
+    assert.equal(okRes2.ok, true);
+    if (okRes2.ok) {
+      assert.equal((okRes2.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
+    }
+    assert.deepEqual(seen, [
+      "跨 uranus 与 insurance-mcp-server 联调改造",
+      "跨 ins-matrix-public 与 uranus 电销后端改造",
+    ]);
+
+    const denyRes = await readResponse(bridge.responsesDir, "bot_deny_00001");
+    assert.equal(denyRes.ok, false);
+    if (!denyRes.ok) assert.equal(denyRes.errorCode, "INVALID_CALLER");
+  });
+
   it("⑤ 过期请求返回 REQUEST_EXPIRED，且 120s 陈旧响应与残留 .processing 自动清理", async () => {
     const tmp = await mkTmpDir("claim-bridge-expiry-");
     const bridgeDir = path.join(tmp, "claim-bridge");

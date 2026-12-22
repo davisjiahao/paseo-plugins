@@ -997,7 +997,7 @@ export function resolveSafeWorktreeDir(rootDir: string, alias: string): string {
 
 const MAX_RESOLVE_GIT_PROJECT_DIRS = 100; // 单次批量探测上限，防止异常大列表拖慢服务端
 const GIT_PROJECT_RESOLVE_TIMEOUT_MS = 3_000; // 短超时兜底，避免慢盘/网络挂载阻塞侧边栏
-const GIT_PROJECT_CACHE_TTL_MS = 30_000; // 进程内 30s TTL 缓存，减少重复子进程开销
+const GIT_PROJECT_CACHE_TTL_MS = 300_000; // 进程内 5 分钟 TTL 缓存（拓扑变更/单测会显式失效），避免频繁重复起 git 子进程
 const GIT_PROJECT_MAX_CACHE_SIZE = 500; // 限制进程内缓存条目上限，防止长驻内存无限增长
 const GIT_PROJECT_MAX_CONCURRENCY = 4; // 跨并发 RPC 共享的全局探测并发上限，避免多路并发叠加形成子进程峰值
 const GIT_PROJECT_DEBOUNCE_MS = 20; // 短窗口合流突发目录列表，仅探测未缓存且未在途的目录差集
@@ -1102,6 +1102,32 @@ async function runWithGitProjectSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** 快速沿目录树向上检查是否存在 .git 标记（或裸仓 HEAD+objects），非 git 目录免起无谓 git 子进程。 */
+async function hasAncestorGitMarker(dir: string): Promise<boolean> {
+  let cursor = dir;
+  for (let depth = 0; depth < 64; depth += 1) {
+    try {
+      await fs.lstat(path.join(cursor, ".git"));
+      return true;
+    } catch {
+      // 当前层无 .git，兼容裸仓检查 HEAD + objects
+      try {
+        await Promise.all([
+          fs.lstat(path.join(cursor, "HEAD")),
+          fs.lstat(path.join(cursor, "objects")),
+        ]);
+        return true;
+      } catch {
+        // 继续向上查找
+      }
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return false;
+}
+
 async function probeSingleGitProject(
   dir: string,
   generation: number,
@@ -1135,6 +1161,9 @@ async function probeSingleGitProject(
     const stat = await fs.stat(resolvedDir);
     if (!stat.isDirectory()) {
       return writeCache(null); // 非目录路径不触发子进程
+    }
+    if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !(await hasAncestorGitMarker(resolvedDir))) {
+      return writeCache(null); // 目录树无 .git 标记直接短路，避免对普通目录批量拉起 git 子进程
     }
 
     const stdout = await runGit(

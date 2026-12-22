@@ -21,10 +21,10 @@ export function handoffPeer(provider: string) {
   }
 }
 
-export type SafeMode = "default" | "auto" | "auto-review" | "accept-edits" | "full-access";
+export type SafeMode = "default" | "auto" | "auto-review" | "accept-edits" | "plan" | "full-access";
 
 const ALLOWED_SOURCE_MODES: Readonly<Record<"antigravity" | "codex", ReadonlySet<string>>> = {
-  antigravity: new Set(["default", "accept-edits", "auto", "full-access"]),
+  antigravity: new Set(["default", "accept-edits", "auto", "plan", "full-access"]),
   codex: new Set(["auto", "auto-review", "full-access"]),
 };
 
@@ -36,7 +36,7 @@ export function hasPendingPermissions(...sources: unknown[]): boolean {
   });
 }
 
-/** 同族只允许原样继承已知模式，跨族固定使用目标的保守模式。 */
+/** 同族允许原样继承已知模式（含只读 plan），跨族固定使用目标保守模式且严禁将只读 plan 提权为可写模式。 */
 export function resolveSafeTargetMode(
   sourceProvider: string,
   currentModeId: string | null | undefined,
@@ -46,5 +46,7 @@ export function resolveSafeTargetMode(
   const target = providerFamily(targetProvider);
   if (!source || !target || !currentModeId || !ALLOWED_SOURCE_MODES[source].has(currentModeId)) return null;
   if (source === target) return currentModeId as SafeMode;
+  // 安全不变量：跨族切换时，只读 plan 模式严禁回落为可写的 auto/default 造成只读提权。
+  if (currentModeId === "plan") return null;
   return target === "codex" ? "auto" : "default";
 }

@@ -528,12 +528,28 @@ export function applyReworkRepoBranchDefaults(
 
     const resolvedBaseBranch =
       repo.baseBranch?.trim() || matched.baseBranch?.trim() || null;
+    const proposedBranchMode = repo.branchMode;
+    const proposedBranch = repo.branch?.trim() || null;
+    const didCorrect =
+      proposedBranchMode !== "checkout-branch" || proposedBranch !== matched.featureBranch;
+
+    const { reworkAutoCorrected: _prevAutoCorrected, ...restRepo } = repo;
+    void _prevAutoCorrected;
 
     return {
-      ...repo,
+      ...restRepo,
       branchMode: "checkout-branch",
       branch: matched.featureBranch,
       baseBranch: resolvedBaseBranch,
+      ...(didCorrect
+        ? {
+            reworkAutoCorrected: {
+              proposedBranchMode,
+              proposedBranch,
+              correctedBranch: matched.featureBranch,
+            },
+          }
+        : {}),
     };
   });
 }
@@ -661,8 +677,15 @@ export async function buildPlanningInitialPrompt(
     "",
     ...sourceGuideLines,
     "",
+    "## 前置需求拷问门禁（`grilling` / `grill-me`，先锁边界再出方案）",
+    // 改动原因：防止携带完整 PRD 的大需求跳过 grilling 直接出大而全方案；业务背景：多仓/DDL/新消费组等高成本架构取舍须先经用户裁剪锁定 Non-Goals；影响范围：buildPlanningInitialPrompt
+    "完成只读查证（服务地图/本体/PRD/代码）后，凡需求存在模糊点，或涉及**跨仓协作、建表/DDL、新 MQ Topic/消费组、新状态机/定时对账任务、预估 `>=300` 行改动**（**即使已附完整 PRD**，也不可默认跳过）：",
+    "- 写正式契约或调用 `multi_repo_submit_plan` 前，必须先按 `grilling` 流程与用户做只读拷问（每轮 1–2 个高杠杆决策题，附默认推荐与取舍，优先砍清一期范围、`Out of Scope / Non-Goals`、状态事实源与兼容边界），收口 `<=10` 行 `Decision Brief` 并获用户确认后再推进；",
+    "- 仅当用户明确指示跳过拷问、纯排查/小修（单仓且无上述结构性变更）、或需求正文已附用户确认的 `Decision Brief`（如返工续改）时，才可直接提交 `multi_repo_submit_plan`。",
+    "",
     "## 提交提案要求（`multi_repo_submit_plan`）",
     "完成分析后，请务必调用工具 `multi_repo_submit_plan` 提交结构化仓库提案，供用户在右侧规划面板核对并一键后台建仓：",
+    "- **保留边界契约**：在提案 `summary` 中保留用户确认的 `Decision Brief`（至少含 `In Scope` 与 `Out of Scope / Non-Goals`），供建仓后主控 Lead 直接继承、防止实施阶段范围蔓延；",
     "- **必填 `planSource`**：`\"service_map\"`（仅服务地图）/ `\"ontology\"`（仅领域本体）/ `\"hybrid\"`（服务地图+本体）/ `\"local_index\"`（回退本地仓库索引，开启硬门禁时将被拒收）；",
     "- **申报 `queriedTools`**：命中服务地图/本体时至少列出 1 个实际调用的只读工具名（如 `[\"resolveWorkspaceBlueprint\", \"getServiceCard\"]`）；",
     requireServiceMapSource
@@ -838,7 +861,7 @@ async function archivePlanningReadonlySessions(
   }
 }
 
-function buildDevLeadInitialPrompt(meta: MultiRepoMeta): string {
+export function buildDevLeadInitialPrompt(meta: MultiRepoMeta): string {
   const reqSummary = meta.pendingPlan?.summary?.trim() || deriveTitleFromRequirement(meta.originalRequirementText ?? "");
   const combinedReq = [meta.originalRequirementText ?? "", meta.supplementedRequirementText ?? ""]
     .filter(Boolean)
@@ -861,6 +884,8 @@ function buildDevLeadInitialPrompt(meta: MultiRepoMeta): string {
   return sanitizeSecrets(
     [
       `多仓工作区（${meta.slug}，根目录 \`${meta.rootDir}\`）已完成全部子仓克隆与 worktree 创建，请作为主控 Lead 基于已确认的规划摘要开始研发实施：`,
+      // 改动原因：Lead 接棒兜底检查 Decision Brief / Non-Goals，防止未经 grilling 裁剪的大方案直接全量铺开编码；影响范围：buildDevLeadInitialPrompt
+      "开工前核对：若下方规划摘要未明确锁定 `Decision Brief` 与 `Out of Scope / Non-Goals`，且本次改动涉及跨仓协作、建表/DDL、新 MQ Topic/消费组、新状态机/对账任务或预估 `>=300` 行，动码或派发实现前须先与用户走一轮简短 `grilling` 锁定边界（用户明示跳过除外）。",
       ...(topologyLines.length > 0 ? ["", "## 拓扑与关联信息", ...topologyLines] : []),
       "",
       "## 规划摘要",
@@ -1646,6 +1671,7 @@ async function runBatchAttachInBackground(
   const { deps, registry, index, nowFn } = opts;
   const newBindings: Array<MultiRepoMeta["repos"][number]> = [];
   const finalBindingsByAlias = new Map<string, MultiRepoMeta["repos"][number]>();
+  const stepOutcomesByAlias = new Map<string, { readonly fetchedFromRemote?: boolean; readonly checkedOutSha?: string }>();
   let currentAlias = selectedRepos[0]?.alias ?? "";
   let committedReadyHandle: ProvisionerWorkspaceHandle | null = null;
   let committedReadyMeta: MultiRepoMeta | null = null;
@@ -1673,6 +1699,12 @@ async function runBatchAttachInBackground(
         );
         if (probeExisting.code === 0) {
           finalBindingsByAlias.set(repo.alias, existingBinding);
+          const headRes = await runGitRaw(existingBinding.worktreePath, ["rev-parse", "--short=8", "HEAD"]).catch(
+            () => ({ code: 1, stdout: "" }),
+          );
+          const reusedSha = headRes.code === 0 ? headRes.stdout.trim() || undefined : undefined;
+          const outcome = reusedSha ? { checkedOutSha: reusedSha } : {};
+          stepOutcomesByAlias.set(repo.alias, outcome);
           await updateBatchProgressInMeta(
             paseo,
             workspaceId,
@@ -1680,7 +1712,9 @@ async function runBatchAttachInBackground(
             (prev) => ({
               ...prev,
               completed: i + 1,
-              steps: prev.steps.map((step) => (step.alias === repo.alias ? { ...step, status: "done" } : step)),
+              steps: prev.steps.map((step) =>
+                step.alias === repo.alias ? { ...step, status: "done", ...outcome } : step,
+              ),
               updatedAt: nowFn().toISOString(),
             }),
             registry,
@@ -1782,8 +1816,11 @@ async function runBatchAttachInBackground(
         isReferenceDetached,
       );
 
+      let fetchedFromRemote = false;
+      let checkedOutSha: string | undefined;
+
       if (slotStatus !== "reuse") {
-        await createSingleWorktree(
+        const createdAttempt = await createSingleWorktree(
           resolvedRepoRoot,
           worktreePath,
           {
@@ -1803,7 +1840,25 @@ async function runBatchAttachInBackground(
             signal: task.abortController.signal,
           },
         );
+        fetchedFromRemote = createdAttempt.fetchedFromRemote === true;
+        if (createdAttempt.baseCommitSha) {
+          checkedOutSha = createdAttempt.baseCommitSha.slice(0, 8);
+        }
       }
+      if (!checkedOutSha) {
+        const headRes = await runGitRaw(worktreePath, ["rev-parse", "--short=8", "HEAD"]).catch(() => ({
+          code: 1,
+          stdout: "",
+        }));
+        if (headRes.code === 0 && headRes.stdout.trim()) {
+          checkedOutSha = headRes.stdout.trim();
+        }
+      }
+      const stepOutcome = {
+        ...(fetchedFromRemote ? { fetchedFromRemote: true } : {}),
+        ...(checkedOutSha ? { checkedOutSha } : {}),
+      };
+      stepOutcomesByAlias.set(repo.alias, stepOutcome);
 
       const createdBinding: RepoBinding = {
         id: crypto.randomUUID(),
@@ -1826,7 +1881,9 @@ async function runBatchAttachInBackground(
         (prev) => ({
           ...prev,
           completed: i + 1,
-          steps: prev.steps.map((step) => (step.alias === repo.alias ? { ...step, status: "done" } : step)),
+          steps: prev.steps.map((step) =>
+            step.alias === repo.alias ? { ...step, status: "done", ...stepOutcome } : step,
+          ),
           updatedAt: nowFn().toISOString(),
         }),
         registry,
@@ -1892,19 +1949,24 @@ async function runBatchAttachInBackground(
 
       await writeManagedAgentsFile(meta.rootDir, reqContext);
 
+      const finalSteps: BatchProgressStep[] = selectedRepos.map((r) => ({
+        alias: r.alias,
+        status: "done" as const,
+        ...(stepOutcomesByAlias.get(r.alias) ?? {}),
+      }));
       const nextBatchProgress: BatchProgress = {
         ...(meta.batchProgress ?? {
           txnId: task.txnId,
           status: "completed",
           total: selectedRepos.length,
           completed: selectedRepos.length,
-          steps: selectedRepos.map((r) => ({ alias: r.alias, status: "done" as const })),
+          steps: finalSteps,
           updatedAt: nowIso,
         }),
         status: "completed",
         completed: selectedRepos.length,
         currentRepo: undefined,
-        steps: selectedRepos.map((r) => ({ alias: r.alias, status: "done" as const })),
+        steps: finalSteps,
         updatedAt: nowIso,
       };
 

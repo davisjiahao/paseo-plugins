@@ -1,0 +1,33 @@
+[
+  {
+    "name": "a · 1280×800 亮色，运行秒跳、流式 Token 合并与按钮",
+    "status": "passed"
+  },
+  {
+    "name": "b · 1280×800 暗色，运行转空闲并冻结末轮",
+    "status": "passed"
+  },
+  {
+    "name": "c · 1280×800 零子 Agent，指标紧邻会话状态",
+    "status": "passed"
+  },
+  {
+    "name": "d · 560px 窄桌面，告警、自动纠偏、三按钮、指标省略与 tooltip",
+    "status": "failed",
+    "file": "docs/e2e/main-header-metrics/main-header.e2e.mjs",
+    "line": 218,
+    "message": "Token 布局宽度 0px，无法显示安全省略后的文本"
+  },
+  {
+    "name": "e · 390×844 命中移动媒体查询，自然换行与真实点击",
+    "status": "passed"
+  },
+  {
+    "name": "f1 · 只有 ctx 时回退显示",
+    "status": "passed"
+  },
+  {
+    "name": "f2 · 无合法时间且无用量，隐藏指标且无错误",
+    "status": "passed"
+  }
+]

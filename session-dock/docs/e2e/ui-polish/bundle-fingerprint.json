@@ -1,0 +1,11 @@
+{
+  "bundle": "65e3a73dad17edffa25b970e56f4d5d7bdea064a1a52f9aba330c58797cc8ea6",
+  "files": {
+    "client/web.ts": "e26b2d9ba85eb2a931ecbc9ab787cb052758bf8c90f13be211e75c66591a88f1",
+    "index.client.tsx": "ec07ddac6780f370c0440cfdd90c35f420d8315825044a44a1a2d42a4657d2b4",
+    "shared/subagents.ts": "1c55c0e9043262c3f6e994e6e1e981a2b90c0178710c69abc227a1c3fce9199e",
+    "shared/hud-rules.ts": "2eeec7b6e977e546ca8e8fb8f35b31b8f379fd46b53d91a0033b0aecd62ed631",
+    "client/ui-state.ts": "e8f8888fe400461b2b1e9bd05c82abd4dbdd2b764f38857e7b95dbc65913022c",
+    "client/timeline-monitor.ts": "f9b0ea80e74550b02964cda7439f565833f5967437fccb2cb5251800ada47a55"
+  }
+}

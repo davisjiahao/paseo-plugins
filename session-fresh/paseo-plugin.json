@@ -1,0 +1,8 @@
+{
+  "id": "session-fresh",
+  "name": "Session Fresh",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

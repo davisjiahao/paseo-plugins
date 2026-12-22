@@ -12,6 +12,7 @@ import {
   SUMMARY_KILL_GRACE_MS,
   SUMMARY_TIMEOUT_MS,
   SessionSummarizer,
+  parseAndSanitizeSummaryOutput,
   parsePiListModelsOutput,
   pickPreferredPiSummaryModel,
   type SummaryChildProcessLike,
@@ -1658,6 +1659,38 @@ test("CR P1-4 残留: 同一 Agent 依次完成 turn-A、turn-B 结束摘要后�
   }
 });
 
+test("parseAndSanitizeSummaryOutput 兼容围栏/说明文本混合输出并安全降级纯文本摘要，空输出仍抛错", () => {
+  const fencedWithChatter = [
+    "以下为本次会话进度总结：",
+    "```json",
+    JSON.stringify({
+      goal: "修复摘要解析容错",
+      progress_done: "补充代码块提取",
+      progress_current: "验证单测",
+      blocked: null,
+      review_findings: [],
+    }),
+    "```",
+    "如需更多细节请告知 {ignored}",
+  ].join("\n");
+
+  const parsedFenced = parseAndSanitizeSummaryOutput(fencedWithChatter, "pi", "pcc/GLM-5-Turbo", 1_796_000_000_000);
+  assert.equal(parsedFenced.goal, "修复摘要解析容错");
+  assert.equal(parsedFenced.progressDone, "补充代码块提取");
+  assert.equal(parsedFenced.progressCurrent, "验证单测");
+
+  const plainText = "已完成接口边界校验与单测补充，正在等待回归结果。".repeat(20);
+  const degraded = parseAndSanitizeSummaryOutput(plainText, "grok", "grok-3-mini", 1_796_000_000_000);
+  assert.ok(degraded.progressCurrent && degraded.progressCurrent.length <= 400);
+  assert.equal(degraded.reviewFindings.length, 0);
+
+  assert.throws(() => parseAndSanitizeSummaryOutput("   \n  ", "pi", "pcc/GLM-5-Turbo", 1_796_000_000_000));
+  assert.throws(
+    () => parseAndSanitizeSummaryOutput(JSON.stringify({ goal: 123 }), "pi", "pcc/GLM-5-Turbo", 1_796_000_000_000),
+    (err: unknown) => err instanceof Error && err.name === "ZodError",
+  );
+});
+
 // 原因：新增超时/失败指数退避 TDD 用例；业务背景：验证连续失败按 1m->2m->4m->8m->10m 封顶退避、退避期内 maybeRunPeriodic/scheduleSummary/pendingRerun 不重复拉起，且手动刷新不被失败退避阻断并在成功后清零失败计数；影响范围：server/summarizer.ts。
 test("故障修复 (1/2): 连续超时/失败触发 1m->10m 指数退避，退避期拦截自动重跑，手动刷新按节流放行并成功清零", async () => {
   // 原因：使用可控逻辑时钟精确验证 1m/2m/4m/8m/10m 退避边界与 30s 手动节流窗口；业务背景：消除时间抖动；影响范围：本单测。
@@ -1958,7 +1991,9 @@ test("故障修复 (2/2): 非 Windows 进程组强杀回退、close 挂死兜底
         getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "pi" }),
         piCommand: wrapperPath,
         probePiModels: async () => [],
-        timeoutMs: 1200,
+        // 真实 shell 包装脚本在受限宿主上可能需要超过 1.2s 才完成 execve 并写出孙进程 pid，
+        // 这里放宽启动窗口，避免把启动抖动误判为进程组回收失败。
+        timeoutMs: 3000,
         killGraceMs: 60,
       });
 
@@ -2096,6 +2131,67 @@ test("Pi 模型迁移回归：兼容旧 magpie/group/normal、pi --list-models �
   const res4 = await summarizer.runOnce(paseo, "main-sum-1");
   assert.ok(res4);
   assert.equal(warnings.length, 1);
+  summarizer.dispose();
+});
+
+test("Pi 默认模型 404 MODEL_NOT_ROUTABLE 恢复：首次探测为空后立即强刷探测并切至可用轻量模型", async () => {
+  let nowMs = 1_797_000_000_000;
+  let probeCalls = 0;
+  const warnings: string[] = [];
+  const capturedArgs: string[][] = [];
+  const { paseo } = createSummaryMockPaseo([
+    {
+      turnId: "turn-404-1",
+      timestamp: "2026-12-20T08:00:01.000Z",
+      item: { type: "assistant_message", text: "验证 pi-default 404 自动切至 pcc/GLM-5-Turbo" },
+    },
+  ]);
+
+  const summarizer = new SessionSummarizer({
+    getSettings: () => sessionDockSettingsSchema.parse({ summaryEnabled: true, summaryRunner: "pi" }),
+    now: () => nowMs,
+    logger: {
+      info: () => {},
+      warn: (msg: unknown) => warnings.push(String(msg)),
+      error: () => {},
+    },
+    probePiModels: async () => {
+      probeCalls += 1;
+      // 模拟首次探测偶发失败返回空列表，第二次强刷恢复可用模型
+      return probeCalls === 1 ? [] : ["pcc/GLM-5-Turbo", "pcc/group/simple"];
+    },
+    spawnRunner: (_cmd, args) => {
+      capturedArgs.push([...args]);
+      const handle = createMockChildProcess();
+      const modelIdx = args.indexOf("--model");
+      const modelArg = modelIdx >= 0 ? args[modelIdx + 1] : null;
+      queueMicrotask(() => {
+        if (!modelArg) {
+          handle.emitFailure('404: {"code":"MODEL_NOT_ROUTABLE","message":"未找到模型或路由组: gpt-6.3-astra","type":"invalid_request_error"}');
+        } else {
+          handle.emitSuccess(
+            JSON.stringify({
+              goal: "恢复摘要",
+              progress_done: "已切至轻量模型",
+              progress_current: "运行中",
+              review_findings: [],
+            }),
+          );
+        }
+      });
+      return handle.child;
+    },
+  });
+
+  const res = await summarizer.runOnce(paseo, "main-404-recover");
+  assert.ok(res);
+  assert.equal(res.model, "pcc/GLM-5-Turbo");
+  assert.equal(probeCalls, 2);
+  assert.equal(capturedArgs.length, 2);
+  assert.equal(capturedArgs[0]?.includes("--model"), false);
+  assert.equal(capturedArgs[1]?.includes("pcc/GLM-5-Turbo"), true);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0]!.includes("pi-default"));
   summarizer.dispose();
 });
 

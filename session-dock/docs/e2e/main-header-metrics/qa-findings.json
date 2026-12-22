@@ -1,0 +1,16 @@
+[
+  {
+    "severity": "low",
+    "title": "P2 · 560px 告警布局压没 Token 文本",
+    "file": "client/web.ts",
+    "line": 340,
+    "detail": "Token 宽度为 0px，scrollWidth 为 232px。完整 tooltip 可用，告警及操作按钮保持可见。"
+  },
+  {
+    "severity": "low",
+    "title": "P2 · summarizer 进程回收用例两次失败",
+    "file": "tests/summarizer.test.ts",
+    "line": 1780,
+    "detail": "读取 grandchild.pid 返回 ENOENT。该用例和 server/ 与 HEAD 无差异，失败根因未定位。"
+  }
+]

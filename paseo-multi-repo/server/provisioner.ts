@@ -1582,6 +1582,8 @@ export interface WorktreeAttempt { // 改动原因：导出并扩展 WorktreeAtt
   baseCommitSha: string | null;
   /** 仅当本次原子排他 `git branch` 退出码 `0` 后才写入非空值；为 null 时回滚绝不删除该分支。 */
   ownedNewBranch: OwnedNewBranch | null; // 排他新建分支归属凭证
+  /** 本次建仓是否触发了按需远端单分支 fetch 同步（供面板终态回执展示）。 */
+  fetchedFromRemote?: boolean;
 }
 
 /**
@@ -1746,25 +1748,48 @@ export async function createSingleWorktree( // 改动原因：融合 MRA-001 三
       return attempt; // 返回尝试记录
     } // 结束本地已有分支检出
     let hasRemoteBranchRef = await remoteBranchExists(repoRoot, spec.branch);
+    let fetchedFromRemote = false;
     if (!hasRemoteBranchRef) { // 本地尚无 refs/remotes/origin/<branch> 时，按需有界拉取该单分支（兼容云端新推未 fetch 分支）
       await tryFetchSingleOriginBranch(repoRoot, spec.branch, {
         signal: hooksOrOptions?.signal,
         timeoutMs: hooksOrOptions?.fetchTimeoutMs,
       });
       hasRemoteBranchRef = await remoteBranchExists(repoRoot, spec.branch);
+      if (hasRemoteBranchRef) {
+        fetchedFromRemote = true;
+      }
     }
     if (hasRemoteBranchRef) { // 仅存在 origin/<branch> 时排他创建跟踪分支
       const remoteRef = `refs/remotes/origin/${spec.branch}`; // 远端引用全称
       const remoteSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${remoteRef}^{commit}`])).trim(); // 锁定远端分支提交 SHA
       await hooksOrOptions?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：排他建跟踪分支前
-      await runGit(repoRoot, ["branch", "--track", "--", spec.branch, `origin/${spec.branch}`]); // 原子排他创建本地跟踪分支并绑定 upstream
-      const attempt: WorktreeAttempt = { // 仅在 git branch --track 退出码 0 后登记所有权（回滚时移除新建本地跟踪分支并保留远端引用）
+      try {
+        await runGit(repoRoot, ["branch", "--track", "--", spec.branch, `origin/${spec.branch}`]); // 原子排他创建本地跟踪分支并绑定 upstream
+      } catch (trackErr) {
+        // 兼容 --single-branch / --depth=1 克隆仓（remote.origin.fetch 仅含默认分支时 git branch --track 会报 cannot set up tracking information）：
+        // 1) 原子排他创建本地分支（不带 -f，并发已存在时仍原子报错保持排他不变量）
+        // 2) 显式写入 branch.<branch>.remote 与 branch.<branch>.merge，绝不修改用户 remote.origin.fetch
+        const trackErrText = formatErrorMessage(trackErr);
+        if (!/cannot set up tracking information/i.test(trackErrText)) {
+          throw trackErr;
+        }
+        await runGit(repoRoot, ["branch", "--no-track", "--", spec.branch, remoteRef]);
+        try {
+          await runGit(repoRoot, ["config", `branch.${spec.branch}.remote`, "origin"]);
+          await runGit(repoRoot, ["config", `branch.${spec.branch}.merge`, `refs/heads/${spec.branch}`]);
+        } catch (cfgErr) {
+          await rollbackOwnedBranchAtomically(repoRoot, { branch: spec.branch, expectedSha: remoteSha }).catch(() => {});
+          throw cfgErr;
+        }
+      }
+      const attempt: WorktreeAttempt = { // 仅在本地分支原子排他创建成功后登记所有权（回滚时移除新建本地跟踪分支并保留远端引用）
         repoRoot,
         worktreePath,
         branch: spec.branch,
         createdNewBranch: true,
         baseCommitSha: remoteSha,
         ownedNewBranch: { branch: spec.branch, expectedSha: remoteSha }, // 登记排他新建跟踪分支所有权
+        ...(fetchedFromRemote ? { fetchedFromRemote: true } : {}),
       };
       onAttempt?.(attempt); // 注册尝试记录
       await hooksOrOptions?.onBeforeWorktreeAdd?.(repoRoot, spec); // 测试钩子

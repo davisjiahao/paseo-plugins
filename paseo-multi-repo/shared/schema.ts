@@ -503,6 +503,13 @@ export const WorkspacePlanRepoSchema = z.object({ // 规划方案中的单仓条
   availableLocalBranches: z.array(z.string()).default([]), // 水合探测到的本地分支列表
   availableRemoteBranches: z.array(z.string()).default([]), // 水合探测到的远端分支列表
   remoteBranchPendingFetch: z.boolean().optional(), // 本地尚未 fetch 但远端 origin 探测确认存在待检出分支
+  reworkAutoCorrected: z
+    .object({
+      proposedBranchMode: z.string().max(64).optional(), // 规划 AI 原始提交的分支模式
+      proposedBranch: z.string().max(200).nullable().optional(), // 规划 AI 原始提交的分支名
+      correctedBranch: z.string().min(1).max(200), // 被防偏保护拉回的原交付分支名
+    })
+    .optional(), // 返工原分支防偏保护自动纠偏记录（未触发纠偏时省略）
   occupiedByWorktrees: z.record(z.string(), z.string()).default({}), // 已被 worktree 占用的分支映射
   blockingIssues: z.array(PlanBlockingIssueSchema).default([]), // 仓级阻断列表
 }); // 结束 WorkspacePlanRepoSchema
@@ -554,6 +561,8 @@ export const BatchProgressStepSchema = z.object({ // 后台建仓单个子仓进
   alias: z.string().min(1), // 子仓别名
   status: BatchProgressStepStatusSchema, // 当前步骤状态
   message: z.string().max(1000).optional(), // 进度或失败脱敏提示
+  fetchedFromRemote: z.boolean().optional(), // 本次建仓是否触发按需远端单分支 fetch 同步
+  checkedOutSha: z.string().max(64).optional(), // 建仓检出后的短提交 SHA（供终态展示）
 }); // 结束 BatchProgressStepSchema
 export type BatchProgressStep = z.output<typeof BatchProgressStepSchema>; // 导出单仓进度条目类型
 

@@ -19,6 +19,16 @@ import { sanitizeSecrets } from "./secret-sanitizer";
 export const CLAIM_BRIDGE_ENV_VAR = "PASEO_MULTI_REPO_CLAIM_BRIDGE_DIR";
 export const CLAIM_BRIDGE_PROTOCOL_VERSION = 1;
 export const CLAIM_BRIDGE_CALLER_PLUGIN = "melos-hub";
+/**
+ * 改动原因：放行 personal-assistants（Paseo Bots）与 paseo-bots（@oliexe/paseo-bots）经原子文件信箱触发多仓 AI 规划；
+ * 业务背景：总控调度 Bot 需要通过受控桥接脚本一键拉起多仓选仓规划，同时保持未知调用方 fail-closed 拒收；
+ * 影响范围：server/claim-bridge.ts 与 tests/claim-bridge.test.ts。
+ */
+export const CLAIM_BRIDGE_ALLOWED_CALLER_PLUGINS = new Set<string>([
+  CLAIM_BRIDGE_CALLER_PLUGIN,
+  "personal-assistants",
+  "paseo-bots",
+]);
 export const CLAIM_BRIDGE_MAX_REQUEST_BYTES = 65_536;
 export const CLAIM_BRIDGE_DEFAULT_POLL_INTERVAL_MS = 500;
 export const CLAIM_BRIDGE_DEFAULT_STALE_TTL_MS = 120_000;
@@ -486,7 +496,10 @@ export function startClaimBridge<TResult = unknown>(
           return;
         }
 
-        if (envelope.callerPlugin !== CLAIM_BRIDGE_CALLER_PLUGIN) {
+        if (
+          typeof envelope.callerPlugin !== "string" ||
+          !CLAIM_BRIDGE_ALLOWED_CALLER_PLUGINS.has(envelope.callerPlugin)
+        ) {
           await writeErrorResponse(requestId, "INVALID_CALLER", "不支持的调用方插件标识");
           return;
         }

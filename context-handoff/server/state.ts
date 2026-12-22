@@ -1,6 +1,7 @@
 import type { PluginAttachmentItem } from "@getpaseo/plugin";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { chmod, lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { HandoffPreviousReplyData } from "../shared/timeline";
@@ -130,7 +131,21 @@ export interface PendingSilentInPlaceRecord {
   compactMessageId: string;
   resumeMessageId: string;
   baselineCursor?: { epoch: string; seq: number };
+  /** 静默原地切换遇到瞬态失败（switch_busy / 瞬态 confirmed_failure）时的累计重试次数，超限自动解除拦截。 */
+  transientRetryCount?: number;
   createdAt: string;
+}
+
+/** 原地交接确定性不可恢复失败的按配置签名熔断记录；配置变更、手动触发或成功交接时自动清除。 */
+export interface InPlaceCircuitBreakerRecord {
+  /** 配置签名：sourceProvider|sourceModeId|targetProvider|targetModel|targetModeId|strategy|targetThinkingOptionId */
+  signature: string;
+  /** 脱敏失败原因摘要 */
+  reason: string;
+  /** 触发熔断的源回合 ID */
+  sourceTurnId: string;
+  /** 写入时间戳（ISO） */
+  recordedAt: string;
 }
 
 export interface AgentHandoffRecord {
@@ -157,6 +172,8 @@ export interface AgentHandoffRecord {
   /** 最近一次主动发送 /compact 的源 turnId，避免同 turn 重复发送。 */
   lastCompactedTurnId?: string;
   lastCompactedAt?: string;
+  /** 原地交接确定性失败熔断标记（按配置签名隔离，防 0.4s 盘中反复强停与每轮重复刷屏）。 */
+  inPlaceCircuitBreaker?: InPlaceCircuitBreakerRecord;
   /** 已确认消费的 AGY PreInvocation Hook 拦截时间戳列表（epoch ms，去重升序，最多保留最新 20 条），用于精准抑制上游空回合误报。 */
   hookInterceptedAtMs?: number[];
 }
@@ -318,6 +335,148 @@ export async function ensurePrivateDir(dirPath: string): Promise<void> {
   await chmod(dirPath, 0o700).catch(() => undefined);
 }
 
+/** 插件向 Hook 暴露的 O(1) 保护状态文件契约 v1（落盘于 <dataDir>/guard-status/<agentId>.json）。 */
+export type GuardStatusKind = "circuit_broken" | "ignored_helper" | "subagent_delivered_skip";
+
+export interface GuardStatusRecord {
+  version: 1;
+  agentId: string;
+  status: GuardStatusKind;
+  reason: string;
+  updatedAt: string;
+  expiresAtMs: number;
+}
+
+/** 保护状态 TTL：熔断默认 30 分钟、辅助会话 24 小时、子会话交付跳过 6 小时。 */
+export const GUARD_STATUS_CIRCUIT_BREAKER_TTL_MS = 30 * 60_000;
+export const GUARD_STATUS_IGNORED_HELPER_TTL_MS = 24 * 60 * 60_000;
+export const GUARD_STATUS_SUBAGENT_DELIVERED_SKIP_TTL_MS = 6 * 60 * 60_000;
+/** ignored_helper 剩余 TTL 超过 12 小时时去重跳过重复写盘。 */
+const GUARD_STATUS_IGNORED_HELPER_REFRESH_THRESHOLD_MS = 12 * 60 * 60_000;
+const SAFE_GUARD_AGENT_ID_RE = /^(?!\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isSafeGuardAgentId(agentId: unknown): agentId is string {
+  return typeof agentId === "string" && SAFE_GUARD_AGENT_ID_RE.test(agentId);
+}
+
+/**
+ * 确认私有目录存在且自身不是软链（拒绝目录软链逃逸，收紧权限为 0o700）。
+ */
+async function ensureSafePrivateDir(dirPath: string): Promise<void> {
+  let st: Awaited<ReturnType<typeof lstat>> | null = null;
+  try {
+    st = await lstat(dirPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  if (st !== null) {
+    if (st.isSymbolicLink()) {
+      throw new Error(`拒绝访问软链目录: ${dirPath}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`私有目录路径不是目录: ${dirPath}`);
+    }
+  } else {
+    await mkdir(dirPath, { recursive: true, mode: 0o700 });
+    st = await lstat(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`创建后检测到非法或软链目录: ${dirPath}`);
+    }
+  }
+  await chmod(dirPath, 0o700).catch(() => undefined);
+}
+
+/** 校验既有 guard-status 相关目录不是软链且确为目录；缺失时返回 false，避免读/删操作创建目录或越界。 */
+async function assertSafeExistingGuardDir(dirPath: string): Promise<boolean> {
+  try {
+    const st = await lstat(dirPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`拒绝访问软链目录: ${dirPath}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`私有目录路径不是目录: ${dirPath}`);
+    }
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
+}
+
+/** 校验已存在状态文件不是软链且为普通文件；路径不存在时放行。 */
+async function assertNotSymlinkFile(targetPath: string): Promise<void> {
+  try {
+    const st = await lstat(targetPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`拒绝操作软链状态文件: ${targetPath}`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`状态文件路径不是普通文件: ${targetPath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+}
+
+/** 以 O_NOFOLLOW 打开并读取普通状态文件，契约对齐读取端 personal_core_guard.py。 */
+async function readRegularFileNoFollow(targetPath: string): Promise<string> {
+  const readFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(targetPath, readFlags);
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      throw new Error(`状态文件路径不是普通文件: ${targetPath}`);
+    }
+    const content = await handle.readFile("utf8");
+    await handle.close();
+    handle = null;
+    return content;
+  } catch (err) {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+    throw err;
+  }
+}
+
+/** 原子写入 0o600 私有文件：校验非软链 + 同目录 O_EXCL|O_NOFOLLOW 临时文件 + write + fsync + fchmod + close + rename。 */
+async function writePrivateFileAtomicFsync(dirPath: string, targetPath: string, content: string): Promise<void> {
+  await ensureSafePrivateDir(dirPath);
+  await assertNotSymlinkFile(targetPath);
+  const tmpPath = path.join(
+    dirPath,
+    `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`,
+  );
+  const openFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(tmpPath, openFlags, 0o600);
+    await handle.writeFile(content, "utf8");
+    await handle.sync();
+    await handle.chmod(0o600).catch(() => undefined);
+    await handle.close();
+    handle = null;
+    // rename 前再次复核目录与目标节点，收窄软链替换窗口。
+    await ensureSafePrivateDir(dirPath);
+    await assertNotSymlinkFile(targetPath);
+    await rename(tmpPath, targetPath);
+  } catch (err) {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+    await unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
+}
+
 export async function writePrivateFile(filePath: string, content: string): Promise<void> {
   await writeFile(filePath, content, { encoding: "utf8", mode: 0o600 });
   await chmod(filePath, 0o600).catch(() => undefined);
@@ -332,6 +491,7 @@ export class HandoffStateStore {
   readonly handoffsDir: string;
   readonly silentHooksDir: string;
   readonly silentInterceptsDir: string;
+  readonly guardStatusDir: string;
   /** 当前插件实例的静默交接状态 epoch 标识，每次实例初始化/热重载生成新 UUID，供客户端识别基线切换。 */
   readonly silentStateEpochId: string;
   /** 当前 epoch 内静默交接状态单调递增版本号（每次新建/刷新/清理/执行/忽略原子递增）。 */
@@ -341,7 +501,9 @@ export class HandoffStateStore {
   private readonly agentQueues = new Map<string, Promise<void>>();
   // 独立维护待归档生命周期锁队列，避免旧会话持锁投递首条 prompt 时与接力首轮激活锁互锁死；影响范围：pendingArchives 并发安全。
   private readonly archiveQueues = new Map<string, Promise<void>>();
+  private readonly ignoredHelperGuardExpires = new Map<string, number>();
   private stateWriteQueue: Promise<void> = Promise.resolve();
+  private guardStatusQueue: Promise<void> = Promise.resolve();
 
   constructor(baseDir?: string) {
     this.baseDir = resolvePluginDataDir(baseDir);
@@ -349,6 +511,7 @@ export class HandoffStateStore {
     this.handoffsDir = path.join(this.baseDir, "handoffs");
     this.silentHooksDir = path.join(this.baseDir, "silent-hooks");
     this.silentInterceptsDir = path.join(this.baseDir, "silent-intercepts");
+    this.guardStatusDir = path.join(this.baseDir, "guard-status");
     this.silentStateEpochId = randomUUID();
   }
 
@@ -548,9 +711,13 @@ export class HandoffStateStore {
       if (!state.pendingArchives) state.pendingArchives = {};
       const beforeSilentDigest = this.extractSilentStateDigest(state);
       const beforePendingByAgent = new Map<string, PendingSilentInPlaceRecord>();
+      const beforeBreakerByAgent = new Map<string, InPlaceCircuitBreakerRecord>();
       for (const [id, rec] of Object.entries(state.agents)) {
         if (rec.pendingSilentInPlace) {
           beforePendingByAgent.set(id, rec.pendingSilentInPlace);
+        }
+        if (rec.inPlaceCircuitBreaker) {
+          beforeBreakerByAgent.set(id, rec.inPlaceCircuitBreaker);
         }
       }
       result = mutator(state);
@@ -572,6 +739,39 @@ export class HandoffStateStore {
         const nextPending = state.agents[id]?.pendingSilentInPlace;
         if (JSON.stringify(prevPending) !== JSON.stringify(nextPending)) {
           await this.syncAgentSilentHookMarkerUnsafe(id, prevPending, nextPending);
+        }
+      }
+
+      // 集中同步 inPlaceCircuitBreaker -> guard-status/<agentId>.json（fail-open，覆盖全部熔断写入/清除路径）。
+      const breakerAgentIds = new Set<string>(beforeBreakerByAgent.keys());
+      for (const [id, rec] of Object.entries(state.agents)) {
+        if (rec.inPlaceCircuitBreaker) {
+          breakerAgentIds.add(id);
+        }
+      }
+      for (const id of breakerAgentIds) {
+        const prevBreaker = beforeBreakerByAgent.get(id);
+        const nextBreaker = state.agents[id]?.inPlaceCircuitBreaker;
+        if (nextBreaker) {
+          if (
+            !prevBreaker ||
+            prevBreaker.signature !== nextBreaker.signature ||
+            prevBreaker.reason !== nextBreaker.reason ||
+            prevBreaker.sourceTurnId !== nextBreaker.sourceTurnId ||
+            prevBreaker.recordedAt !== nextBreaker.recordedAt
+          ) {
+            const parsedMs = Date.parse(nextBreaker.recordedAt);
+            const baseMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
+            await this.writeGuardStatus({
+              agentId: id,
+              status: "circuit_broken",
+              reason: nextBreaker.reason,
+              expiresAtMs: baseMs + GUARD_STATUS_CIRCUIT_BREAKER_TTL_MS,
+              nowMs: baseMs,
+            });
+          }
+        } else if (prevBreaker) {
+          await this.clearGuardStatus(id, ["circuit_broken"]);
         }
       }
 
@@ -735,6 +935,8 @@ export class HandoffStateStore {
     return this.mutateState((state) => {
       const prev = state.agents[params.agentId] ?? { handoffDone: false };
       const updated = params.recordUpdater(prev);
+      // 成功创建后继会话交接时自动清除历史原地交接熔断标记。
+      delete updated.inPlaceCircuitBreaker;
       state.agents[params.agentId] = updated;
       if (params.silentNewSession) {
         const succPrev = state.agents[params.silentNewSession.successorId] ?? { handoffDone: false };
@@ -847,7 +1049,11 @@ export class HandoffStateStore {
       if (!pending || (messageId && pending.resumeMessageId !== messageId)) return false;
       delete record.pendingInPlaceSwitch;
       record.handoffDone = false;
-      if (provider) record.lastProvider = provider;
+      if (provider) {
+        record.lastProvider = provider;
+        // 原地切换完成后自动清除可能残留的熔断标记。
+        delete record.inPlaceCircuitBreaker;
+      }
       if (pending.firstOutcome) record.lastInPlaceResumeTurnId = pending.firstOutcome.turnId;
       return true;
     });
@@ -1003,6 +1209,7 @@ export class HandoffStateStore {
         pendingSilentNewSession: _clearedSilentNewSession,
         lastCompactedTurnId: _clearedCompact,
         lastProvider: _clearedProvider,
+        inPlaceCircuitBreaker: _clearedCircuitBreaker,
         ...rest
       } = prev;
       // 规范化新 provider 字符串，仅写入有效非空值；影响范围：lastProvider 持久化。
@@ -1041,6 +1248,174 @@ export class HandoffStateStore {
     const filePath = path.join(this.handoffsDir, `${safeId}-${ts}.md`);
     await writePrivateFile(filePath, content);
     return filePath;
+  }
+
+  /** 返回校验后的 guard-status/<agentId>.json 绝对路径；非法 ID 或路径穿越一律返回 null。 */
+  getGuardStatusPath(agentId: string): string | null {
+    if (!isSafeGuardAgentId(agentId)) return null;
+    const resolvedDir = path.resolve(this.guardStatusDir);
+    const resolvedTarget = path.resolve(resolvedDir, `${agentId}.json`);
+    if (!resolvedTarget.startsWith(resolvedDir + path.sep)) return null;
+    return resolvedTarget;
+  }
+
+  /**
+   * 原子写入 O(1) 保护状态文件（0o700 目录 / 同目录临时文件 + fsync + rename 0o600）；
+   * 全程 fail-open：非法 agentId 或 IO 异常仅记录 warn，不中断主流程。
+   */
+  async writeGuardStatus(params: {
+    agentId: string;
+    status: GuardStatusKind;
+    reason: string;
+    expiresAtMs: number;
+    nowMs?: number;
+  }): Promise<boolean> {
+    const targetPath = this.getGuardStatusPath(params.agentId);
+    if (!targetPath) {
+      console.warn("[context-handoff] 忽略非法 guard-status agentId");
+      return false;
+    }
+    const nowMs = typeof params.nowMs === "number" && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
+    if (params.status === "ignored_helper") {
+      const cachedExpires = this.ignoredHelperGuardExpires.get(params.agentId);
+      if (
+        cachedExpires !== undefined &&
+        cachedExpires - nowMs > GUARD_STATUS_IGNORED_HELPER_REFRESH_THRESHOLD_MS &&
+        params.expiresAtMs >= cachedExpires - 1000
+      ) {
+        return false;
+      }
+    }
+    const record: GuardStatusRecord = {
+      version: 1,
+      agentId: params.agentId,
+      status: params.status,
+      reason: params.reason,
+      updatedAt: new Date(nowMs).toISOString(),
+      expiresAtMs: Math.floor(params.expiresAtMs),
+    };
+    let wrote = false;
+    const run = this.guardStatusQueue.then(async () => {
+      try {
+        await ensureSafePrivateDir(this.baseDir);
+        await writePrivateFileAtomicFsync(
+          this.guardStatusDir,
+          targetPath,
+          JSON.stringify(record, null, 2) + "\n",
+        );
+        if (params.status === "ignored_helper") {
+          this.ignoredHelperGuardExpires.set(params.agentId, record.expiresAtMs);
+        } else {
+          this.ignoredHelperGuardExpires.delete(params.agentId);
+        }
+        wrote = true;
+      } catch (err) {
+        console.warn(`[context-handoff] 写入 guard-status 失败 (${params.agentId}):`, err instanceof Error ? err.message : String(err));
+      }
+    });
+    this.guardStatusQueue = run.catch(() => undefined);
+    await run;
+    return wrote;
+  }
+
+  /** 读取并校验指定 agentId 的保护状态文件（fail-open，缺失或畸形返回 null）。 */
+  async readGuardStatus(agentId: string): Promise<GuardStatusRecord | null> {
+    const targetPath = this.getGuardStatusPath(agentId);
+    if (!targetPath) return null;
+    try {
+      if (
+        !(await assertSafeExistingGuardDir(this.baseDir)) ||
+        !(await assertSafeExistingGuardDir(this.guardStatusDir))
+      ) {
+        return null;
+      }
+      await assertNotSymlinkFile(targetPath);
+      const raw = await readRegularFileNoFollow(targetPath);
+      const parsed = JSON.parse(raw) as Partial<GuardStatusRecord> | null;
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.version !== 1 ||
+        parsed.agentId !== agentId ||
+        (parsed.status !== "circuit_broken" &&
+          parsed.status !== "ignored_helper" &&
+          parsed.status !== "subagent_delivered_skip") ||
+        typeof parsed.reason !== "string" ||
+        typeof parsed.updatedAt !== "string" ||
+        typeof parsed.expiresAtMs !== "number" ||
+        !Number.isFinite(parsed.expiresAtMs)
+      ) {
+        return null;
+      }
+      return parsed as GuardStatusRecord;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        console.warn(`[context-handoff] 读取 guard-status 失败 (${agentId}):`, err instanceof Error ? err.message : String(err));
+      }
+      return null;
+    }
+  }
+
+  /**
+   * 删除指定 agentId 的保护状态文件（可选仅在当前 status 命中 onlyStatuses 时删除）；
+   * 全程 fail-open：非法 agentId 或 IO 异常仅记录 warn，不中断主流程。
+   */
+  async clearGuardStatus(agentId: string, onlyStatuses?: readonly GuardStatusKind[]): Promise<boolean> {
+    const targetPath = this.getGuardStatusPath(agentId);
+    if (!targetPath) return false;
+    let deleted = false;
+    const run = this.guardStatusQueue.then(async () => {
+      try {
+        if (
+          !(await assertSafeExistingGuardDir(this.baseDir)) ||
+          !(await assertSafeExistingGuardDir(this.guardStatusDir))
+        ) {
+          this.ignoredHelperGuardExpires.delete(agentId);
+          return;
+        }
+        await assertNotSymlinkFile(targetPath);
+        if (onlyStatuses && onlyStatuses.length > 0) {
+          let currentStatus: GuardStatusKind | null = null;
+          try {
+            const raw = await readRegularFileNoFollow(targetPath);
+            const parsed = JSON.parse(raw) as Partial<GuardStatusRecord> | null;
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              (parsed.status === "circuit_broken" ||
+                parsed.status === "ignored_helper" ||
+                parsed.status === "subagent_delivered_skip")
+            ) {
+              currentStatus = parsed.status;
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+              this.ignoredHelperGuardExpires.delete(agentId);
+              return;
+            }
+            throw err;
+          }
+          if (!currentStatus || !onlyStatuses.includes(currentStatus)) {
+            return;
+          }
+        }
+        await assertSafeExistingGuardDir(this.baseDir);
+        await assertSafeExistingGuardDir(this.guardStatusDir);
+        await assertNotSymlinkFile(targetPath);
+        await unlink(targetPath);
+        this.ignoredHelperGuardExpires.delete(agentId);
+        deleted = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          this.ignoredHelperGuardExpires.delete(agentId);
+          return;
+        }
+        console.warn(`[context-handoff] 删除 guard-status 失败 (${agentId}):`, err instanceof Error ? err.message : String(err));
+      }
+    });
+    this.guardStatusQueue = run.catch(() => undefined);
+    await run;
+    return deleted;
   }
 
   /**

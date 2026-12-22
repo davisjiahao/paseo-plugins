@@ -112,10 +112,11 @@ function makeFileDiff(overrides: Partial<FileDiff> = {}): FileDiff { // 辅助 D
   }; // 结束对象返回
 } // 结束 makeFileDiff 辅助
 
-// 定义允许按 Platform.OS === "web" 隔离封装宿主 DOM 能力的两处既有 Web 专用桥接模块
+// 定义允许按 Platform.OS === "web" 隔离封装宿主 DOM 能力的 Web 专用桥接模块
 const WEB_ONLY_DOM_BRIDGE_FILES = new Set<string>([ // 改动原因：补齐 Phase 1 既有 Web 专用样式桥接文件豁免；业务背景：host-nav-collapse.ts 严格受 Platform.OS === "web" 守卫并有独立单测；影响范围：TC-MRP2001-29 静态审计
   "client/web.ts", // TC-MRP2001-29 显式豁免的 Web 存储与事件封装
   "client/sidebar/host-nav-collapse.ts", // Phase 1 既有受 Platform.OS === "web" 守卫的宿主顶部导航折叠样式控制器
+  "client/sidebar/host-nav-rail.ts", // 新增宿主全局导航窄图标栏 DOM 桥接，仅在 Platform.OS === "web" 时启用
 ]); // 结束 Web 专用桥接豁免列表
 
 /**
@@ -806,6 +807,8 @@ test("TC-MRP2001-29: 源码静态审计（零 HTML/DOM、无 Phase 1 只读残�
   // 2d) 核验既有 Web 专用样式桥接文件仍受 Platform.OS === "web" 守卫保护，防止意外放开到原生端
   const hostNavSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "client/sidebar/host-nav-collapse.ts"), "utf8"); // 改动原因：反向守卫豁免桥接文件；业务背景：确保仅在 Web 平台触达 document；影响范围：TC-MRP2001-29
   assert.ok(hostNavSrc.includes('Platform.OS === "web"'), "host-nav-collapse.ts 必须保持 Platform.OS === \"web\" 跨端守卫"); // 断言跨端守卫存在
+  const hostNavRailSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "client/sidebar/host-nav-rail.ts"), "utf8"); // 新增 Web DOM 桥接文件必须显式维持平台守卫
+  assert.ok(hostNavRailSrc.includes('Platform.OS === "web"'), "host-nav-rail.ts 必须保持 Platform.OS === \"web\" 跨端守卫"); // 断言跨端守卫存在
 
   // 3) 检查 client/changes/ 下已彻底移除 Phase 1 只读文案且不存在整仓一键 Discard 入口
   const changesDir = path.join(PLUGIN_ROOT, "client/changes"); // 变更面板源码目录

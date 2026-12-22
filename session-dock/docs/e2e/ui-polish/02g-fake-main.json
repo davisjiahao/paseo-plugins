@@ -1,0 +1,255 @@
+{
+  "id": "02g-fake-main",
+  "status": "PASS",
+  "outcomes": {
+    "g 主任务假阻塞过滤": true
+  },
+  "data": {
+    "viewport": [
+      1280,
+      800
+    ],
+    "dpr": 2,
+    "touchPoints": 0,
+    "docClient": 1280,
+    "docScroll": 1280,
+    "card": {
+      "x": 160,
+      "y": 65,
+      "width": 962,
+      "height": 338.4375,
+      "top": 65,
+      "right": 1122,
+      "bottom": 403.4375,
+      "left": 160
+    },
+    "cardClient": 960,
+    "cardScroll": 960,
+    "list": {
+      "x": 161,
+      "y": 180.4375,
+      "width": 960,
+      "height": 195,
+      "top": 180.4375,
+      "right": 1121,
+      "bottom": 375.4375,
+      "left": 161,
+      "client": 195,
+      "scroll": 247,
+      "topOffset": 0,
+      "clipBottom": 375.4375,
+      "scrollBehavior": "auto"
+    },
+    "footer": "按状态 → 时间排序 · 已展示前 3 条，向下滑动查看其余 1 条 ↓",
+    "hud": "子 Agent 告警: 1 个子任务共 1 条告警目标完成会话状态面板的布局和交互验收进度核对滚动位置、告警清洗和触控命中 · 已完成 已通过类型检查与基线测试⚖ AI 复核!复核滚动位置与摘要按钮节点",
+    "hudLine": "子 Agent 告警: 1 个子任务共 1 条告警",
+    "alert": "1 告警",
+    "tokens": "ctx 82k · 入 88.8k · 出 164 · 缓存 98%",
+    "elapsed": "本轮 4m12s · 总 18m30s",
+    "childHigh": "✗ read×2 attention-config.json",
+    "block": null,
+    "rows": [
+      {
+        "x": 161,
+        "y": 180.4375,
+        "width": 954,
+        "height": 70.984375,
+        "top": 180.4375,
+        "right": 1115,
+        "bottom": 251.421875,
+        "left": 161,
+        "title": "告警 · 检查服务依赖",
+        "status": "需关注 · 2m",
+        "statusRect": {
+          "x": 954.3125,
+          "y": 188.4375,
+          "width": 73.671875,
+          "height": 18.296875,
+          "top": 188.4375,
+          "right": 1027.984375,
+          "bottom": 206.734375,
+          "left": 954.3125
+        },
+        "topRect": {
+          "x": 173,
+          "y": 188.4375,
+          "width": 854.984375,
+          "height": 18.296875,
+          "top": 188.4375,
+          "right": 1027.984375,
+          "bottom": 206.734375,
+          "left": 173
+        },
+        "titleRect": {
+          "x": 187,
+          "y": 189.078125,
+          "width": 578.109375,
+          "height": 17,
+          "top": 189.078125,
+          "right": 765.109375,
+          "bottom": 206.078125,
+          "left": 187
+        },
+        "atEnd": true,
+        "model": "gemini-4-hydrogen",
+        "fullModel": "antigravity/gemini-4-hydrogen",
+        "inline": "",
+        "text": "告警 · 检查服务依赖✗ read×2 attention-config.json需关注 · 2mgemini-4-hydrogenctx 18k出 320核对滚动位置、告警清洗和触控命中 · ⚖AI !复核滚动位置与摘要按钮节点纠偏 Steer"
+      },
+      {
+        "x": 161,
+        "y": 251.421875,
+        "width": 954,
+        "height": 53.140625,
+        "top": 251.421875,
+        "right": 1115,
+        "bottom": 304.5625,
+        "left": 161,
+        "title": "较新 · 验证 Dock 渲染",
+        "status": "进行中 · 2m",
+        "statusRect": {
+          "x": 1029.328125,
+          "y": 259.421875,
+          "width": 73.671875,
+          "height": 18.296875,
+          "top": 259.421875,
+          "right": 1103,
+          "bottom": 277.71875,
+          "left": 1029.328125
+        },
+        "topRect": {
+          "x": 173,
+          "y": 259.421875,
+          "width": 930,
+          "height": 18.296875,
+          "top": 259.421875,
+          "right": 1103,
+          "bottom": 277.71875,
+          "left": 173
+        },
+        "titleRect": {
+          "x": 187,
+          "y": 260.0625,
+          "width": 835.328125,
+          "height": 17,
+          "top": 260.0625,
+          "right": 1022.328125,
+          "bottom": 277.0625,
+          "left": 187
+        },
+        "atEnd": true,
+        "model": "gemini-4-hydrogen",
+        "fullModel": "antigravity/gemini-4-hydrogen",
+        "inline": "· 摘要中",
+        "text": "较新 · 验证 Dock 渲染进行中 · 2mgemini-4-hydrogen· 摘要中ctx 18k出 320"
+      },
+      {
+        "x": 161,
+        "y": 304.5625,
+        "width": 954,
+        "height": 70.984375,
+        "top": 304.5625,
+        "right": 1115,
+        "bottom": 375.546875,
+        "left": 161,
+        "title": "较早 · 复核移动端交互",
+        "status": "进行中 · 2m",
+        "statusRect": {
+          "x": 1029.328125,
+          "y": 312.5625,
+          "width": 73.671875,
+          "height": 18.296875,
+          "top": 312.5625,
+          "right": 1103,
+          "bottom": 330.859375,
+          "left": 1029.328125
+        },
+        "topRect": {
+          "x": 173,
+          "y": 312.5625,
+          "width": 930,
+          "height": 18.296875,
+          "top": 312.5625,
+          "right": 1103,
+          "bottom": 330.859375,
+          "left": 173
+        },
+        "titleRect": {
+          "x": 187,
+          "y": 313.203125,
+          "width": 835.328125,
+          "height": 17,
+          "top": 313.203125,
+          "right": 1022.328125,
+          "bottom": 330.203125,
+          "left": 187
+        },
+        "atEnd": true,
+        "model": "gemini-4-hydrogen",
+        "fullModel": "antigravity/gemini-4-hydrogen",
+        "inline": "",
+        "text": "较早 · 复核移动端交互进行中 · 2mgemini-4-hydrogenctx 18k出 320核对滚动位置、告警清洗和触控命中 · ⚖AI !复核滚动位置与摘要按钮节点"
+      },
+      {
+        "x": 161,
+        "y": 375.546875,
+        "width": 954,
+        "height": 52.140625,
+        "top": 375.546875,
+        "right": 1115,
+        "bottom": 427.6875,
+        "left": 161,
+        "title": "已完成 · 汇总回归证据",
+        "status": "已完成 · 1m59s",
+        "statusRect": {
+          "x": 959.0625,
+          "y": 383.546875,
+          "width": 93.9375,
+          "height": 18.296875,
+          "top": 383.546875,
+          "right": 1053,
+          "bottom": 401.84375,
+          "left": 959.0625
+        },
+        "topRect": {
+          "x": 173,
+          "y": 383.546875,
+          "width": 880,
+          "height": 18.296875,
+          "top": 383.546875,
+          "right": 1053,
+          "bottom": 401.84375,
+          "left": 173
+        },
+        "titleRect": {
+          "x": 187,
+          "y": 384.1875,
+          "width": 765.0625,
+          "height": 17,
+          "top": 384.1875,
+          "right": 952.0625,
+          "bottom": 401.1875,
+          "left": 187
+        },
+        "atEnd": true,
+        "model": "gemini-4-hydrogen",
+        "fullModel": "antigravity/gemini-4-hydrogen",
+        "inline": "",
+        "text": "已完成 · 汇总回归证据已完成 · 1m59sgemini-4-hydrogenctx 18k出 320归档"
+      }
+    ],
+    "visibility": {
+      "mounted": true,
+      "state": {
+        "manualState": "auto",
+        "dismissedIssueKeys": [],
+        "updatedAt": 0
+      },
+      "ticks": 0,
+      "refreshes": 0,
+      "errors": [],
+      "pillTitle": "收起会话状态",
+      "pillLabel": "1 告警"
+    }
+  }
+}
