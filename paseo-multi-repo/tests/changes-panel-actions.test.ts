@@ -4,6 +4,7 @@ import path from "node:path"; // 引入路径工具构造跨平台源码绝对�
 import test from "node:test"; // 引入 Node 原生测试运行器遵循仓库统一单测风格
 import { fileURLToPath } from "node:url"; // 引入 URL 转路径辅助定位插件根目录
 import ts from "typescript"; // 引入 TypeScript 编译器用于精确 AST 静态检查（零正则误报）
+import { QueriesObserver, QueryClient } from "@tanstack/react-query";
 import type { BatchCommitRepoResult, FileDiff, RepoChangesItem } from "../shared/schema"; // 引入 T1 已冻结的共享类型契约
 import {
   MAX_COMMIT_MESSAGE_LENGTH, // 引入提交说明 16384 字符上限常量（RULE-MRP2001-03）
@@ -25,12 +26,15 @@ import {
   getBatchCommitEligibleRepos, // 引入跨仓批量提交候选仓筛选函数（仅含 Staged，AC-MRP2001-06）
   resolveEffectiveBaseBranch, // 改动原因：引入权威 Base 分支解析函数用于单测锁定 QA-D01/QA-D07；业务背景：验证 repo.baseBranch 优先于旧明细缓存；影响范围：tests/changes-panel-actions.test.ts
   resolveFileReviewStatus, // 引入单文件 unreviewed/reviewed/stale 状态判定函数（03 §5.2）
+  resolveRepoChangesQueryState, // 改动原因：引入 get_repo_changes 门控解析器验证消除 initial 双拉；业务背景：确保每个 repo fingerprint 只请求一次；影响范围：tests/changes-panel-actions.test.ts
+  resolveScopedWorkspaceSummary, // 改动原因：引入 liveSummary workspace 作用域派生函数覆盖切仓首帧竞态；业务背景：R2 CR P1；影响范围：tests/changes-panel-actions.test.ts
   resolveSafeRepoCommitCapabilities, // 引入兼容旧服务端缺省字段的安全能力解析函数（03 §6）
   shouldExpandCommitBoxByDefault, // 引入单仓提交区默认展开判定函数（03 §5.3）
   toReviewedFileKey, // 引入 `${repoId}:${filePath}` 规范键构造器（RULE-MRP2001-06）
   validateCommitMessage, // 引入提交说明非空与 16384 长度校验函数（RULE-MRP2001-03）
 } from "../client/changes/changes-actions-model"; // 引入 T2 抽取的纯逻辑模块（零 RN/DOM 依赖）
 import { MULTI_REPO_WORKSPACES_QUERY_KEY } from "../client/changes/diff-model"; // 引入共享多仓元数据查询键常量
+import { toHostScopedKey } from "../client/sidebar/sidebar-model"; // 复用真实 host+workspace 作用域键构造函数
 
 // 计算插件根目录绝对路径，供源码静态审计遍历 `client/` 与校验图标白名单
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."); // 定位 paseo-multi-repo 根目录
@@ -239,6 +243,312 @@ test("TC-MRP2001-28: 权威 repo.baseBranch 优先展示且纳入明细 queryKey
   assert.equal(keyDevelop[keyDevelop.length - 1], "develop"); // 末段精确绑定权威 baseBranch
   assert.deepEqual(keyBrother, ["multiRepo", "repoChanges", "host-1", "ws-1", "repo-b", "git-fp-b", "main"]); // 兄弟仓键不受目标仓切换影响
 }); // 结束 Base 缓存隔离与展示优先级单测
+
+test("get_repo_changes 查询门控区分 pending 与 ready 缺仓，避免首屏双拉与永久空态", async () => {
+  // 1) 纯函数状态表核验
+  assert.deepEqual(
+    resolveRepoChangesQueryState({ summaryFingerprint: undefined, summaryReady: false, summaryFailed: false }),
+    { enabled: false, repoFingerprint: "initial" },
+  );
+  assert.deepEqual(
+    resolveRepoChangesQueryState({ summaryFingerprint: "   ", summaryReady: false, summaryFailed: false }),
+    { enabled: false, repoFingerprint: "initial" },
+  );
+  assert.deepEqual(
+    resolveRepoChangesQueryState({ summaryFingerprint: undefined, summaryReady: true, summaryFailed: false }),
+    { enabled: true, repoFingerprint: "initial" },
+  );
+  assert.deepEqual(
+    resolveRepoChangesQueryState({ summaryFingerprint: "fp-a1", summaryReady: true, summaryFailed: false }),
+    { enabled: true, repoFingerprint: "fp-a1" },
+  );
+  assert.deepEqual(
+    resolveRepoChangesQueryState({ summaryFingerprint: undefined, summaryReady: false, summaryFailed: true }),
+    { enabled: true, repoFingerprint: "initial" },
+  );
+  assert.deepEqual(
+    resolveRepoChangesQueryState({ summaryFingerprint: "fp-live", summaryReady: true, summaryFailed: true }),
+    { enabled: true, repoFingerprint: "fp-live" },
+  );
+
+  // 2) 使用真实 TanStack QueryClient + QueriesObserver 验证请求次数
+  const queryClient = new QueryClient();
+  const requests: string[] = [];
+  const repos = [
+    { id: "repo-a", baseBranch: "main" },
+    { id: "repo-b", baseBranch: "main" },
+  ];
+  const makeOptions = (
+    fingerprints: Record<string, string | undefined>,
+    summaryReady: boolean,
+    summaryFailed = false,
+  ) =>
+    repos.map((repo) => {
+      const { enabled, repoFingerprint } = resolveRepoChangesQueryState({
+        summaryFingerprint: fingerprints[repo.id],
+        summaryReady,
+        summaryFailed,
+      });
+      return {
+        queryKey: buildRepoChangesDetailQueryKey("host-1", "ws-1", repo.id, repoFingerprint, repo.baseBranch),
+        enabled,
+        staleTime: Number.POSITIVE_INFINITY,
+        queryFn: async () => {
+          requests.push(`${repo.id}:${repoFingerprint}`);
+          return { workspaceId: "ws-1", repos: [] };
+        },
+      };
+    });
+
+  const observer = new QueriesObserver(queryClient, makeOptions({}, false));
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    // pending 态：不得发起 initial 请求
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, [], "summary pending 且无真实 fingerprint 时不得发起 initial 请求");
+
+    // 真实 fingerprint 就绪：每仓仅请求一次
+    observer.setQueries(makeOptions({ "repo-a": "fp-a1", "repo-b": "fp-b1" }, true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, ["repo-a:fp-a1", "repo-b:fp-b1"]);
+
+    // 相同 fingerprint 重复刷新：零额外请求
+    observer.setQueries(makeOptions({ "repo-a": "fp-a1", "repo-b": "fp-b1" }, true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, ["repo-a:fp-a1", "repo-b:fp-b1"]);
+
+    // 仅 repo-a 指纹变化：只重拉 repo-a 新指纹，repo-b 零重复请求
+    observer.setQueries(makeOptions({ "repo-a": "fp-a2", "repo-b": "fp-b1" }, true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, ["repo-a:fp-a1", "repo-b:fp-b1", "repo-a:fp-a2"]);
+  } finally {
+    unsubscribe();
+    queryClient.clear();
+  }
+
+  // 2b) summaryReady=true（summary 成功或 liveSummary 已到）但缺少 repo-b：允许一次 initial 查询，不把 disabled fallback 当作真实空结果
+  const partialClient = new QueryClient();
+  const partialRequests: string[] = [];
+  const makePartialOptions = (fingerprints: Record<string, string | undefined>, summaryReady: boolean) =>
+    repos.map((repo) => {
+      const { enabled, repoFingerprint } = resolveRepoChangesQueryState({
+        summaryFingerprint: fingerprints[repo.id],
+        summaryReady,
+        summaryFailed: false,
+      });
+      return {
+        queryKey: buildRepoChangesDetailQueryKey("host-1", "ws-1", repo.id, repoFingerprint, repo.baseBranch),
+        enabled,
+        staleTime: Number.POSITIVE_INFINITY,
+        queryFn: async () => {
+          partialRequests.push(`${repo.id}:${repoFingerprint}`);
+          return { workspaceId: "ws-1", repos: [] };
+        },
+      };
+    });
+  const partialObserver = new QueriesObserver(partialClient, makePartialOptions({ "repo-a": "fp-a1" }, true));
+  const unsubPartial = partialObserver.subscribe(() => {});
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(partialRequests, ["repo-a:fp-a1", "repo-b:initial"]);
+
+    // 重复推送相同部分摘要：repo-b initial 与 repo-a fp-a1 均不重复请求
+    partialObserver.setQueries(makePartialOptions({ "repo-a": "fp-a1" }, true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(partialRequests, ["repo-a:fp-a1", "repo-b:initial"]);
+  } finally {
+    unsubPartial();
+    partialClient.clear();
+  }
+
+  // 3) 核验 MultiRepoChangesPanel.tsx 实际接入 resolveScopedWorkspaceSummary、liveSummaryScopeKey、summaryReady、summaryFailed 与 enabled
+  const panelSource = fs.readFileSync(
+    path.join(PLUGIN_ROOT, "client/changes/MultiRepoChangesPanel.tsx"),
+    "utf8",
+  );
+  assert.match(panelSource, /const \[liveSummaryScopeKey, setLiveSummaryScopeKey\] = useState<string \| null>\(null\);/);
+  assert.match(panelSource, /setLiveSummaryScopeKey\(null\);/);
+  assert.match(panelSource, /setLiveSummaryScopeKey\(workspaceKey\);/);
+  assert.match(panelSource, /const \{ effectiveSummary, summaryReady \} = resolveScopedWorkspaceSummary\(\{/);
+  assert.match(panelSource, /workspaceScopeKey:\s*workspaceKey,/);
+  assert.match(panelSource, /\bliveSummaryScopeKey,/);
+  assert.match(panelSource, /\[meta\.repos, queryClient, summaryQueryKey, workspaceId, workspaceKey\]/);
+  assert.match(panelSource, /resolveRepoChangesQueryState\(/);
+  assert.match(panelSource, /summaryReady,/);
+  assert.match(panelSource, /summaryFailed:\s*summaryQuery\.isError/);
+  assert.match(panelSource, /\benabled,/);
+});
+
+test("workspace 切换首帧旧 liveSummary 不得泄漏至新 workspace 的 effectiveSummary/summaryReady 或触发请求", async () => {
+  const oldScopeKey = toHostScopedKey("host-1", "ws-old");
+  const newScopeKey = toHostScopedKey("host-1", "ws-new");
+  const oldLiveSummary = {
+    workspaceId: "ws-old",
+    repos: [{ repoId: "repo-a", fingerprint: "fp-old-ws" }],
+  };
+  const newSummary = {
+    workspaceId: "ws-new",
+    repos: [{ repoId: "repo-a", fingerprint: "fp-new-ws" }],
+  };
+
+  // 1) 新工作区首帧：useEffect 尚未清空旧 liveSummary，summaryQuery 仍在 pending
+  const firstFrame = resolveScopedWorkspaceSummary({
+    workspaceId: "ws-new",
+    workspaceScopeKey: newScopeKey,
+    summaryData: undefined,
+    summaryIsSuccess: false,
+    liveSummary: oldLiveSummary,
+    liveSummaryScopeKey: oldScopeKey,
+  });
+  assert.equal(firstFrame.scopedLiveSummary, null);
+  assert.equal(firstFrame.effectiveSummary, null);
+  assert.equal(firstFrame.summaryReady, false);
+
+  // 2) 用真实 QueriesObserver 断言首帧既不使用旧 fingerprint，也不发 initial 请求
+  const queryClient = new QueryClient();
+  const requests: string[] = [];
+  const makeWsNewOptions = (
+    liveSummary: typeof oldLiveSummary | null,
+    liveSummaryScopeKey: string | null,
+    summaryData?: typeof newSummary,
+  ) => {
+    const { effectiveSummary, summaryReady } = resolveScopedWorkspaceSummary({
+      workspaceId: "ws-new",
+      workspaceScopeKey: newScopeKey,
+      summaryData,
+      summaryIsSuccess: summaryData !== undefined,
+      liveSummary,
+      liveSummaryScopeKey,
+    });
+    const fp = effectiveSummary?.repos.find((r) => r.repoId === "repo-a")?.fingerprint;
+    const { enabled, repoFingerprint } = resolveRepoChangesQueryState({
+      summaryFingerprint: fp,
+      summaryReady,
+      summaryFailed: false,
+    });
+    return [
+      {
+        queryKey: buildRepoChangesDetailQueryKey("host-1", "ws-new", "repo-a", repoFingerprint, "main"),
+        enabled,
+        staleTime: Number.POSITIVE_INFINITY,
+        queryFn: async () => {
+          requests.push(`ws-new:repo-a:${repoFingerprint}`);
+          return { workspaceId: "ws-new", repos: [] };
+        },
+      },
+    ];
+  };
+
+  const observer = new QueriesObserver(queryClient, makeWsNewOptions(oldLiveSummary, oldScopeKey, undefined));
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, [], "旧 ws-old liveSummary 不得在新 ws-new 首帧触发 fp-old-ws 或 initial 请求");
+
+    // 3) 仅当 workspaceScopeKey 与 liveSummary.workspaceId 同时匹配时才启用真实 fingerprint 请求
+    observer.setQueries(makeWsNewOptions(newSummary, newScopeKey, undefined));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, ["ws-new:repo-a:fp-new-ws"]);
+  } finally {
+    unsubscribe();
+    queryClient.clear();
+  }
+});
+
+test("跨 Host 同裸 workspaceId 切换首帧旧 liveSummary 不得泄漏或触发旧 fingerprint/initial 请求", async () => {
+  const sharedWorkspaceId = "ws-same";
+  const hostAScopeKey = toHostScopedKey("host-a", sharedWorkspaceId);
+  const hostBScopeKey = toHostScopedKey("host-b", sharedWorkspaceId);
+  const hostALiveSummary = {
+    workspaceId: sharedWorkspaceId,
+    repos: [{ repoId: "repo-a", fingerprint: "fp-host-a" }],
+  };
+  const hostBLiveSummary = {
+    workspaceId: sharedWorkspaceId,
+    repos: [{ repoId: "repo-a", fingerprint: "fp-host-b" }],
+  };
+
+  // 1) 同裸 workspaceId 但 scopeKey 不同或缺失/为空时必须拒绝旧 liveSummary
+  for (const invalidScopeKey of [hostAScopeKey, null, undefined, ""]) {
+    const result = resolveScopedWorkspaceSummary({
+      workspaceId: sharedWorkspaceId,
+      workspaceScopeKey: hostBScopeKey,
+      summaryData: undefined,
+      summaryIsSuccess: false,
+      liveSummary: hostALiveSummary,
+      liveSummaryScopeKey: invalidScopeKey,
+    });
+    assert.equal(result.scopedLiveSummary, null);
+    assert.equal(result.effectiveSummary, null);
+    assert.equal(result.summaryReady, false);
+  }
+  // 防御空 workspaceScopeKey 与空 liveSummaryScopeKey 误相等
+  assert.equal(
+    resolveScopedWorkspaceSummary({
+      workspaceId: sharedWorkspaceId,
+      workspaceScopeKey: "",
+      summaryData: undefined,
+      summaryIsSuccess: false,
+      liveSummary: hostALiveSummary,
+      liveSummaryScopeKey: "",
+    }).scopedLiveSummary,
+    null,
+  );
+
+  // 2) 用真实 QueriesObserver 验证跨 Host 首帧零请求（既无 fp-host-a 也无 initial）
+  const queryClient = new QueryClient();
+  const requests: string[] = [];
+  const makeHostBOptions = (
+    liveSummary: typeof hostALiveSummary | null,
+    liveSummaryScopeKey: string | null,
+  ) => {
+    const { effectiveSummary, summaryReady } = resolveScopedWorkspaceSummary({
+      workspaceId: sharedWorkspaceId,
+      workspaceScopeKey: hostBScopeKey,
+      summaryData: undefined,
+      summaryIsSuccess: false,
+      liveSummary,
+      liveSummaryScopeKey,
+    });
+    const fp = effectiveSummary?.repos.find((r) => r.repoId === "repo-a")?.fingerprint;
+    const { enabled, repoFingerprint } = resolveRepoChangesQueryState({
+      summaryFingerprint: fp,
+      summaryReady,
+      summaryFailed: false,
+    });
+    return [
+      {
+        queryKey: buildRepoChangesDetailQueryKey("host-b", sharedWorkspaceId, "repo-a", repoFingerprint, "main"),
+        enabled,
+        staleTime: Number.POSITIVE_INFINITY,
+        queryFn: async () => {
+          requests.push(`host-b:${sharedWorkspaceId}:repo-a:${repoFingerprint}`);
+          return { workspaceId: sharedWorkspaceId, repos: [] };
+        },
+      },
+    ];
+  };
+
+  const observer = new QueriesObserver(queryClient, makeHostBOptions(hostALiveSummary, hostAScopeKey));
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, [], "host-a 同裸 workspaceId 的旧 liveSummary 不得在 host-b 首帧触发 fp-host-a 或 initial 请求");
+
+    // 3) 缺失 scopeKey 同样不得泄漏
+    observer.setQueries(makeHostBOptions(hostALiveSummary, null));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, []);
+
+    // 4) host-b 的实时摘要携带匹配 scopeKey 到达后，仅请求一次 host-b 新指纹
+    observer.setQueries(makeHostBOptions(hostBLiveSummary, hostBScopeKey));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requests, ["host-b:ws-same:repo-a:fp-host-b"]);
+  } finally {
+    unsubscribe();
+    queryClient.clear();
+  }
+});
 
 test("TC-MRP2001-28: watchSummary 冷启动 metaFingerprint 建基线失效、同值幂等、变化立即失效与旧服务端缺省兼容", () => { // 覆盖 03 §4.7 L715 与 TC-40 状态机
   // 1) 冷启动空 summary 缓存（prev === undefined）首次收到 F0：建立基线并立即失效 MULTI_REPO_WORKSPACES_QUERY_KEY

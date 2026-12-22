@@ -998,8 +998,61 @@ export async function listBranches(repoRootInput: string): Promise<BranchList> {
   };
 }
 
+// 按宿主实例与索引实例隔离 in-flight 列表查询，避免并发重复分页扫描且不跨宿主/测试串扰
+const inFlightListMultiRepoByPaseo = new WeakMap<
+  ProvisionerPaseoApi,
+  WeakMap<MultiRepoIndex, Map<string, Promise<MultiRepoWorkspaceItem[]>>>
+>();
+
+function getInFlightListMultiRepoMap(
+  paseo: ProvisionerPaseoApi,
+  index: MultiRepoIndex,
+): Map<string, Promise<MultiRepoWorkspaceItem[]>> {
+  let byIndex = inFlightListMultiRepoByPaseo.get(paseo);
+  if (!byIndex) {
+    byIndex = new WeakMap<MultiRepoIndex, Map<string, Promise<MultiRepoWorkspaceItem[]>>>();
+    inFlightListMultiRepoByPaseo.set(paseo, byIndex);
+  }
+  let byKey = byIndex.get(index);
+  if (!byKey) {
+    byKey = new Map<string, Promise<MultiRepoWorkspaceItem[]>>();
+    byIndex.set(index, byKey);
+  }
+  return byKey;
+}
+
+function decorateWorkspaceItemsForRead(
+  rawWorkspaces: readonly MultiRepoWorkspaceItem[],
+): MultiRepoWorkspaceItem[] {
+  return rawWorkspaces.map((item) => {
+    const decoratedPending = decoratePendingMembersForRead(item.workspaceId, item.meta.pendingMembers);
+    return decoratedPending
+      ? { workspaceId: item.workspaceId, meta: { ...item.meta, pendingMembers: decoratedPending } }
+      : item;
+  });
+}
+
+function runCoalescedListMultiRepo(
+  inFlightMap: Map<string, Promise<MultiRepoWorkspaceItem[]>>,
+  key: string,
+  loader: () => Promise<MultiRepoWorkspaceItem[]>,
+): Promise<MultiRepoWorkspaceItem[]> {
+  const existing = inFlightMap.get(key);
+  if (existing) {
+    return existing;
+  }
+  const promise = loader().finally(() => {
+    if (inFlightMap.get(key) === promise) {
+      inFlightMap.delete(key);
+    }
+  });
+  inFlightMap.set(key, promise);
+  return promise;
+}
+
 /**
  * 列出并安全解析宿主的全部（或指定 ID 集合的）多仓工作区元信息。
+ * 单 ID 优先走 `workspaces.ref(id).refresh()` 快路径；并发相同查询共享 in-flight Promise，避免重复全量分页扫描。
  * 全量扫描时同步刷新内存索引 `MultiRepoIndex`。
  */
 export async function listMultiRepoWorkspaces(
@@ -1013,54 +1066,89 @@ export async function listMultiRepoWorkspaces(
     return { workspaces: [] };
   }
 
+  const inFlightMap = getInFlightListMultiRepoMap(paseo, index);
+
+  const loadByPaginatedList = async (): Promise<MultiRepoWorkspaceItem[]> => {
+    if (typeof paseo.workspaces.list !== "function") {
+      throw new Error("当前宿主 Paseo API 不支持 workspaces.list()");
+    }
+    const scanStartRevision = index.currentRevision;
+    const collected: MultiRepoWorkspaceItem[] = [];
+    const seenIds = new Set<string>();
+    let cursor: string | undefined;
+
+    for (let page = 0; page < 50; page++) {
+      const result = await paseo.workspaces.list!(
+        cursor ? { page: { limit: 100, cursor } } : undefined,
+      );
+      for (const entry of result.entries) {
+        if (seenIds.has(entry.id)) continue;
+        seenIds.add(entry.id);
+        if (filterSet && !filterSet.has(entry.id)) continue;
+        const parsed = MultiRepoMetaSchema.safeParse(entry.metadata?.multiRepo);
+        if (parsed.success) {
+          collected.push({
+            workspaceId: entry.id,
+            meta: parsed.data,
+          });
+        }
+      }
+      if (!result.pageInfo?.hasMore || !result.pageInfo.nextCursor) {
+        break;
+      }
+      cursor = result.pageInfo.nextCursor;
+    }
+
+    if (!filterSet) {
+      index.replaceFromScan(collected, scanStartRevision);
+    } else {
+      for (const item of collected) {
+        index.set(item.workspaceId, item.meta);
+      }
+    }
+
+    return collected;
+  };
+
+  // 单 ID 快路径仅作为优化：ref 获取异常、refresh 抛错/返回空/元数据非法时一律回退分页 workspaces.list，保持基线读语义
+  if (filterSet && filterSet.size === 1) {
+    const targetId = filterSet.values().next().value!;
+    const singleKey = `single:${targetId}`;
+    const rawWorkspaces = await runCoalescedListMultiRepo(inFlightMap, singleKey, async () => {
+      if (typeof paseo.workspaces.ref === "function") {
+        try {
+          const handle = paseo.workspaces.ref(targetId);
+          if (typeof handle?.refresh === "function") {
+            const refreshed = await handle.refresh();
+            if (refreshed) {
+              const parsed = MultiRepoMetaSchema.safeParse(refreshed.metadata?.multiRepo);
+              if (parsed.success) {
+                index.set(targetId, parsed.data);
+                return [{ workspaceId: targetId, meta: parsed.data }];
+              }
+            }
+          }
+        } catch {
+          // refresh 快路径失败不改变只读查询语义，统一回退分页 workspaces.list
+        }
+      }
+      return loadByPaginatedList();
+    });
+    return { workspaces: decorateWorkspaceItemsForRead(rawWorkspaces) };
+  }
+
   if (typeof paseo.workspaces.list !== "function") {
     throw new Error("当前宿主 Paseo API 不支持 workspaces.list()");
   }
 
-  const scanStartRevision = index.currentRevision;
-  const rawWorkspaces: MultiRepoWorkspaceItem[] = [];
-  const workspaces: MultiRepoWorkspaceItem[] = [];
-  const seenIds = new Set<string>();
-  let cursor: string | undefined;
+  const coalesceKey = filterSet
+    ? `ids:${Array.from(filterSet).sort().join("\0")}`
+    : "all";
 
-  for (let page = 0; page < 50; page++) {
-    const result = await paseo.workspaces.list(
-      cursor ? { page: { limit: 100, cursor } } : undefined,
-    );
-    for (const entry of result.entries) {
-      if (seenIds.has(entry.id)) continue;
-      seenIds.add(entry.id);
-      if (filterSet && !filterSet.has(entry.id)) continue;
-      const parsed = MultiRepoMetaSchema.safeParse(entry.metadata?.multiRepo);
-      if (parsed.success) {
-        rawWorkspaces.push({
-          workspaceId: entry.id,
-          meta: parsed.data,
-        });
-        const decoratedPending = decoratePendingMembersForRead(entry.id, parsed.data.pendingMembers);
-        workspaces.push({
-          workspaceId: entry.id,
-          meta: decoratedPending
-            ? { ...parsed.data, pendingMembers: decoratedPending }
-            : parsed.data,
-        });
-      }
-    }
-    if (!result.pageInfo?.hasMore || !result.pageInfo.nextCursor) {
-      break;
-    }
-    cursor = result.pageInfo.nextCursor;
-  }
+  const rawWorkspaces = await runCoalescedListMultiRepo(inFlightMap, coalesceKey, loadByPaginatedList);
 
-  if (!filterSet) {
-    index.replaceFromScan(rawWorkspaces, scanStartRevision);
-  } else {
-    for (const item of rawWorkspaces) {
-      index.set(item.workspaceId, item.meta);
-    }
-  }
-
-  return { workspaces };
+  // 按调用时刻动态计算 pendingMembers 的只读 stale 标志，避免合流返回陈旧运行态标记
+  return { workspaces: decorateWorkspaceItemsForRead(rawWorkspaces) };
 }
 
 /**

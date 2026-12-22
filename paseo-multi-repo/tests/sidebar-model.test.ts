@@ -1210,6 +1210,171 @@ test("resolveGitProjects: 真实目录探测（git 仓返回 commonDir/repoName�
   }
 });
 
+test("resolveGitProjects: 并发重叠目录合流、仅探测差集且全局峰值并发不超过 4", async () => {
+  const os = await import("node:os");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+
+  clearGitProjectCacheForTest();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-resolve-git-conc-"));
+  const shimDir = path.join(tmpRoot, "shim-bin");
+  const stateDir = path.join(tmpRoot, "stats");
+  const lockDir = path.join(stateDir, "lock");
+  const totalFile = path.join(stateDir, "total");
+  const activeFile = path.join(stateDir, "active");
+  const peakFile = path.join(stateDir, "peak");
+  fs.mkdirSync(shimDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(totalFile, "0\n", "utf8");
+  fs.writeFileSync(activeFile, "0\n", "utf8");
+  fs.writeFileSync(peakFile, "0\n", "utf8");
+
+  const realGitPath = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const repoDirs: string[] = [];
+  for (let i = 0; i < 16; i += 1) {
+    const dir = path.join(tmpRoot, `svc-${String(i).padStart(2, "0")}`);
+    fs.mkdirSync(dir, { recursive: true });
+    execFileSync(realGitPath, ["init"], { cwd: dir, stdio: "ignore" });
+    repoDirs.push(dir);
+  }
+
+  // 构造原子计数的 git 包装脚本，验证真实子进程去重与全局并发上限 <= 4
+  const shimGitPath = path.join(shimDir, "git");
+  fs.writeFileSync(
+    shimGitPath,
+    [
+      "#!/bin/sh",
+      `LOCK=${JSON.stringify(lockDir)}`,
+      `TOTAL=${JSON.stringify(totalFile)}`,
+      `ACTIVE=${JSON.stringify(activeFile)}`,
+      `PEAK=${JSON.stringify(peakFile)}`,
+      `REAL_GIT=${JSON.stringify(realGitPath)}`,
+      "acquire() { while ! mkdir \"$LOCK\" 2>/dev/null; do sleep 0.002; done; }",
+      "release() { rmdir \"$LOCK\" 2>/dev/null || true; }",
+      "acquire",
+      "t=$(cat \"$TOTAL\"); t=$((t + 1)); printf '%s\\n' \"$t\" > \"$TOTAL\"",
+      "a=$(cat \"$ACTIVE\"); a=$((a + 1)); printf '%s\\n' \"$a\" > \"$ACTIVE\"",
+      "p=$(cat \"$PEAK\"); if [ \"$a\" -gt \"$p\" ]; then printf '%s\\n' \"$a\" > \"$PEAK\"; fi",
+      "release",
+      "sleep 0.04",
+      "\"$REAL_GIT\" \"$@\"",
+      "rc=$?",
+      "acquire",
+      "a=$(cat \"$ACTIVE\"); a=$((a - 1)); printf '%s\\n' \"$a\" > \"$ACTIVE\"",
+      "release",
+      "exit $rc",
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+
+  const prevPath = process.env.PATH ?? "";
+  process.env.PATH = `${shimDir}${path.delimiter}${prevPath}`;
+  try {
+    // 并发三组重叠请求 + 中途增量请求（共 16 个唯一目录）
+    const p1 = resolveGitProjects(repoDirs.slice(0, 10));
+    const p2 = resolveGitProjects(repoDirs.slice(0, 12));
+    const p3 = resolveGitProjects(repoDirs.slice(5, 15));
+    const p4 = new Promise<Awaited<ReturnType<typeof resolveGitProjects>>>((resolve) => {
+      setTimeout(() => {
+        void resolveGitProjects(repoDirs.slice(0, 16)).then(resolve);
+      }, 30);
+    });
+
+    const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+    for (let i = 0; i < 16; i += 1) {
+      const dir = repoDirs[i]!;
+      assert.equal(r4.projects[dir]?.repoName, `svc-${String(i).padStart(2, "0")}`);
+    }
+    assert.equal(r1.projects[repoDirs[0]!]?.repoName, "svc-00");
+    assert.equal(r2.projects[repoDirs[11]!]?.repoName, "svc-11");
+    assert.equal(r3.projects[repoDirs[14]!]?.repoName, "svc-14");
+
+    const total = Number(fs.readFileSync(totalFile, "utf8").trim());
+    const peak = Number(fs.readFileSync(peakFile, "utf8").trim());
+    assert.equal(total, 16, `应仅对 16 个目录差集各探测 1 次，实际=${total}`);
+    assert.ok(peak >= 1 && peak <= 4, `全局峰值并发必须 <= 4，实际=${peak}`);
+
+    // 再次请求全部目录应直接命中 30s TTL 缓存，零新增 git 子进程
+    const cached = await resolveGitProjects(repoDirs);
+    assert.equal(Object.keys(cached.projects).length, 16);
+    const totalAfterCache = Number(fs.readFileSync(totalFile, "utf8").trim());
+    assert.equal(totalAfterCache, 16, "命中缓存后不应再触发 git 子进程");
+  } finally {
+    process.env.PATH = prevPath;
+    clearGitProjectCacheForTest();
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("resolveGitProjects: clearGitProjectCacheForTest 期间在途迟到探测完成调用方但不回写新缓存", async () => {
+  const os = await import("node:os");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+
+  clearGitProjectCacheForTest();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-resolve-git-gen-"));
+  const shimDir = path.join(tmpRoot, "shim-bin");
+  const startedFile = path.join(tmpRoot, "started");
+  const gateFile = path.join(tmpRoot, "gate");
+  const countFile = path.join(tmpRoot, "count");
+  const repoDir = path.join(tmpRoot, "late-repo");
+  fs.mkdirSync(shimDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(countFile, "0\n", "utf8");
+
+  const realGitPath = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  execFileSync(realGitPath, ["init"], { cwd: repoDir, stdio: "ignore" });
+
+  // 第 1 次探测在 startedFile 写入后等待 gateFile 放行，用于确定性制造清理前在途的迟到回写
+  const shimGitPath = path.join(shimDir, "git");
+  fs.writeFileSync(
+    shimGitPath,
+    [
+      "#!/bin/sh",
+      `STARTED=${JSON.stringify(startedFile)}`,
+      `GATE=${JSON.stringify(gateFile)}`,
+      `COUNT=${JSON.stringify(countFile)}`,
+      `REAL_GIT=${JSON.stringify(realGitPath)}`,
+      "c=$(cat \"$COUNT\"); c=$((c + 1)); printf '%s\\n' \"$c\" > \"$COUNT\"",
+      "if [ \"$c\" -eq 1 ]; then",
+      "  printf '1\\n' > \"$STARTED\"",
+      "  while [ ! -f \"$GATE\" ]; do sleep 0.005; done",
+      "fi",
+      "\"$REAL_GIT\" \"$@\"",
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+
+  const prevPath = process.env.PATH ?? "";
+  process.env.PATH = `${shimDir}${path.delimiter}${prevPath}`;
+  try {
+    const oldPromise = resolveGitProjects([repoDir]);
+    for (let i = 0; i < 100 && !fs.existsSync(startedFile); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(fs.existsSync(startedFile), true, "旧探测必须已进入在途执行");
+
+    // 在旧探测完成前执行清理，推进 generation token
+    clearGitProjectCacheForTest();
+
+    // 放行旧探测：旧调用方 Promise 仍应正常完成，但不得回写新缓存
+    fs.writeFileSync(gateFile, "go\n", "utf8");
+    const oldRes = await oldPromise;
+    assert.equal(oldRes.projects[repoDir]?.repoName, "late-repo");
+
+    // 新一轮请求必须重新触发 git 探测，证明旧探测未污染新缓存
+    const newRes = await resolveGitProjects([repoDir]);
+    assert.equal(newRes.projects[repoDir]?.repoName, "late-repo");
+    assert.equal(Number(fs.readFileSync(countFile, "utf8").trim()), 2, "迟到旧探测不得回写新缓存");
+  } finally {
+    process.env.PATH = prevPath;
+    clearGitProjectCacheForTest();
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 // 辅助：构造 DATA-MSG001-01 标准的双子仓元数据（ins-matrix-public 与 uranus，含独立 ID 与真实目录边界）
 function makeMsg001Meta(slug = "msg001-stack"): MultiRepoMeta { // 封装 MSG-001 测试专用多仓元数据夹具，避免重复构造
   return { // 返回符合 MultiRepoMeta 契约的双子仓定义

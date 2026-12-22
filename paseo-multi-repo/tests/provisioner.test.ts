@@ -508,6 +508,265 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     await cleanupArchivedMultiRepo({ id: ws2.workspaceId, metadata: { multiRepo: ws2.meta } });
   });
 
+  await t.test("7b. listMultiRepoWorkspaces 单 ID 快路径、回退与 in-flight 合流", async () => {
+    const baseMock = createMockPaseoApi();
+    const ws1 = await createMultiRepoWorkspace(baseMock.api, settings, {
+      title: "快路径测试1",
+      slug: "fast-path-1",
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/fp-1" },
+      ],
+    });
+    const ws2 = await createMultiRepoWorkspace(baseMock.api, settings, {
+      title: "快路径测试2",
+      slug: "fast-path-2",
+      repos: [
+        { projectId: "proj-b", repoRoot: repoB, alias: "svc-b", baseBranch: "main", branch: "feat/fp-2" },
+      ],
+    });
+    baseMock.store.set("ws-normal", { id: "ws-normal", directory: repoC, metadata: {} });
+
+    let listCalls = 0;
+    let refreshCalls = 0;
+    let failNextRefresh = false;
+    let releaseRefresh: (() => void) | null = null;
+    let releaseList: (() => void) | null = null;
+    const waitGate = (assign: (release: () => void) => void) =>
+      new Promise<void>((resolve) => {
+        assign(resolve);
+      });
+
+    const spyApi: ProvisionerPaseoApi = {
+      workspaces: {
+        create: baseMock.api.workspaces.create,
+        ref(workspaceId: string) {
+          const inner = baseMock.api.workspaces.ref(workspaceId);
+          return {
+            ...inner,
+            async refresh() {
+              refreshCalls += 1;
+              if (releaseRefresh === null) {
+                // 等待测试放行以验证并发单 ID 合流
+                await waitGate((r) => {
+                  releaseRefresh = r;
+                });
+              }
+              if (failNextRefresh) {
+                failNextRefresh = false;
+                throw new Error("transient refresh error");
+              }
+              return inner.refresh!();
+            },
+          };
+        },
+        async list(opts) {
+          listCalls += 1;
+          if (releaseList === null) {
+            await waitGate((r) => {
+              releaseList = r;
+            });
+          }
+          return baseMock.api.workspaces.list!(opts);
+        },
+      },
+    };
+    const testIndex = new MultiRepoIndex();
+
+    try {
+      // 1) 并发单 ID（含重复 ID）共享 1 次 refresh，0 次 workspaces.list
+      const singleP1 = listMultiRepoWorkspaces(spyApi, { workspaceIds: [ws1.workspaceId] }, testIndex);
+      const singleP2 = listMultiRepoWorkspaces(spyApi, { workspaceIds: [ws1.workspaceId, ws1.workspaceId] }, testIndex);
+      assert.equal(refreshCalls, 1, "并发单 ID 必须合流为 1 次 refresh");
+      assert.equal(listCalls, 0, "单 ID 快路径不得触发 workspaces.list");
+      (releaseRefresh as unknown as () => void)();
+      const [singleR1, singleR2] = await Promise.all([singleP1, singleP2]);
+      assert.equal(singleR1.workspaces.length, 1);
+      assert.equal(singleR2.workspaces[0]?.workspaceId, ws1.workspaceId);
+
+      // 2) 四种 refresh 快路径失败分支（ref 抛错、refresh 拒绝、返回 null、返回非法 metadata.multiRepo）均回退分页并更新 index
+      const fallbackScenarios: Array<{
+        name: string;
+        buildApi: (onList: () => void) => ProvisionerPaseoApi;
+      }> = [
+        {
+          name: "ref 抛异常",
+          buildApi: (onList) => ({
+            workspaces: {
+              create: baseMock.api.workspaces.create,
+              ref() {
+                throw new Error("ref failed");
+              },
+              async list(opts) {
+                onList();
+                return baseMock.api.workspaces.list!(opts);
+              },
+            },
+          }),
+        },
+        {
+          name: "refresh 拒绝",
+          buildApi: (onList) => ({
+            workspaces: {
+              create: baseMock.api.workspaces.create,
+              ref(id: string) {
+                const inner = baseMock.api.workspaces.ref(id);
+                return {
+                  ...inner,
+                  async refresh() {
+                    throw new Error("transient refresh error");
+                  },
+                };
+              },
+              async list(opts) {
+                onList();
+                return baseMock.api.workspaces.list!(opts);
+              },
+            },
+          }),
+        },
+        {
+          name: "refresh 返回 null",
+          buildApi: (onList) => ({
+            workspaces: {
+              create: baseMock.api.workspaces.create,
+              ref(id: string) {
+                const inner = baseMock.api.workspaces.ref(id);
+                return {
+                  ...inner,
+                  async refresh() {
+                    return null;
+                  },
+                };
+              },
+              async list(opts) {
+                onList();
+                return baseMock.api.workspaces.list!(opts);
+              },
+            },
+          }),
+        },
+        {
+          name: "refresh 返回非法 metadata.multiRepo",
+          buildApi: (onList) => ({
+            workspaces: {
+              create: baseMock.api.workspaces.create,
+              ref(id: string) {
+                const inner = baseMock.api.workspaces.ref(id);
+                return {
+                  ...inner,
+                  async refresh() {
+                    return { directory: repoA, metadata: { multiRepo: { kind: "multi-repo", slug: "../bad" } } };
+                  },
+                };
+              },
+              async list(opts) {
+                onList();
+                return baseMock.api.workspaces.list!(opts);
+              },
+            },
+          }),
+        },
+      ];
+
+      for (const scenario of fallbackScenarios) {
+        let scenarioListCalls = 0;
+        const scenarioIndex = new MultiRepoIndex();
+        const scenarioApi = scenario.buildApi(() => {
+          scenarioListCalls += 1;
+        });
+        const res = await listMultiRepoWorkspaces(scenarioApi, { workspaceIds: [ws1.workspaceId] }, scenarioIndex);
+        assert.equal(res.workspaces.length, 1, `${scenario.name} 应回退分页返回目标多仓`);
+        assert.equal(res.workspaces[0]?.workspaceId, ws1.workspaceId, `${scenario.name} workspaceId 应匹配`);
+        assert.equal(scenarioListCalls, 1, `${scenario.name} 应触发 1 次 workspaces.list 回退`);
+        assert.equal(scenarioIndex.get(ws1.workspaceId)?.slug, "fast-path-1", `${scenario.name} 应更新 MultiRepoIndex`);
+      }
+
+      // 分页能力也缺失时才报错
+      const noListApi: ProvisionerPaseoApi = {
+        workspaces: {
+          create: baseMock.api.workspaces.create,
+          ref(id: string) {
+            const inner = baseMock.api.workspaces.ref(id);
+            return {
+              ...inner,
+              async refresh() {
+                throw new Error("transient refresh error");
+              },
+            };
+          },
+        },
+      };
+      await assert.rejects(
+        () => listMultiRepoWorkspaces(noListApi, { workspaceIds: [ws1.workspaceId] }, new MultiRepoIndex()),
+        /不支持 workspaces\.list/,
+      );
+
+      // 缺失/普通工作区回退分页后仍返回空数组（各触发 1 次 workspaces.list）
+      let missListCalls = 0;
+      const missApi: ProvisionerPaseoApi = {
+        workspaces: {
+          create: baseMock.api.workspaces.create,
+          ref: (id: string) => baseMock.api.workspaces.ref(id),
+          async list(opts) {
+            missListCalls += 1;
+            return baseMock.api.workspaces.list!(opts);
+          },
+        },
+      };
+      assert.equal((await listMultiRepoWorkspaces(missApi, { workspaceIds: ["ws-normal"] }, testIndex)).workspaces.length, 0);
+      assert.equal((await listMultiRepoWorkspaces(missApi, { workspaceIds: ["ws-missing"] }, testIndex)).workspaces.length, 0);
+      assert.equal(missListCalls, 2, "普通/缺失工作区经快路径未命中后应回退 workspaces.list");
+
+      // 3) 句柄缺少 refresh 时安全回退 workspaces.list
+      let fallbackListCalls = 0;
+      const noRefreshApi: ProvisionerPaseoApi = {
+        workspaces: {
+          create: baseMock.api.workspaces.create,
+          ref(id: string) {
+            return {
+              id,
+              directory: null,
+              metadata: null,
+              async setMetadata() {},
+            };
+          },
+          async list(opts) {
+            fallbackListCalls += 1;
+            return baseMock.api.workspaces.list!(opts);
+          },
+        },
+      };
+      const fallbackRes = await listMultiRepoWorkspaces(noRefreshApi, { workspaceIds: [ws2.workspaceId] }, testIndex);
+      assert.equal(fallbackRes.workspaces.length, 1);
+      assert.equal(fallbackListCalls, 1);
+
+      // 4) 并发多 ID（不同顺序/去重一致）共享 1 次 workspaces.list
+      const multiP1 = listMultiRepoWorkspaces(spyApi, { workspaceIds: [ws1.workspaceId, ws2.workspaceId] }, testIndex);
+      const multiP2 = listMultiRepoWorkspaces(spyApi, { workspaceIds: [ws2.workspaceId, ws1.workspaceId, ws2.workspaceId] }, testIndex);
+      assert.equal(listCalls, 1, "并发等价多 ID 集合必须合流为 1 次 workspaces.list");
+      (releaseList as unknown as () => void)();
+      const [multiR1, multiR2] = await Promise.all([multiP1, multiP2]);
+      assert.equal(multiR1.workspaces.length, 2);
+      assert.equal(multiR2.workspaces.length, 2);
+
+      // 5) 并发全量扫描共享 1 次 workspaces.list，且完成后释放 in-flight
+      releaseList = null;
+      const allP1 = listMultiRepoWorkspaces(spyApi, {}, testIndex);
+      const allP2 = listMultiRepoWorkspaces(spyApi, {}, testIndex);
+      assert.equal(listCalls, 2, "并发全量扫描必须合流为 1 次 workspaces.list");
+      (releaseList as unknown as () => void)();
+      const [allR1, allR2] = await Promise.all([allP1, allP2]);
+      assert.equal(allR1.workspaces.length, 2);
+      assert.equal(allR2.workspaces.length, 2);
+      const allAfter = await listMultiRepoWorkspaces(spyApi, {}, testIndex);
+      assert.equal(allAfter.workspaces.length, 2);
+      assert.equal(listCalls, 3, "完成后再次调用必须发起新请求而非永久缓存");
+    } finally {
+      await cleanupArchivedMultiRepo({ id: ws1.workspaceId, metadata: { multiRepo: ws1.meta } });
+      await cleanupArchivedMultiRepo({ id: ws2.workspaceId, metadata: { multiRepo: ws2.meta } });
+    }
+  });
+
   await t.test("8. S2: post-checkout hook 失败时完整回滚失败仓自身（worktree 注册、目录与新建分支）", async () => {
     const repoHook = await initRealGitRepo(path.join(sandbox, "repos/svc-hook"), "main");
     const hookDir = path.join(repoHook, ".git/hooks");

@@ -87,6 +87,58 @@ export function buildRepoChangesQueryKey( // 构造单仓 repoChanges 前缀键
 } // 结束 buildRepoChangesQueryKey
 
 /**
+ * 按当前 `workspaceScopeKey`（`toHostScopedKey(host.id, workspaceId)`）与 `workspaceId` 双重作用域过滤 `liveSummary`，派生 `effectiveSummary` 与 `summaryReady`。
+ * 原因：切换工作区或跨 Host 同裸 `workspaceId` 切换首帧 `useEffect` 清空旧 `liveSummary` 尚未执行时，防止旧摘要泄漏导致误用旧 fingerprint 或触发 `"initial"` 请求。
+ */
+export function resolveScopedWorkspaceSummary<T extends { readonly workspaceId: string }>(params: {
+  readonly workspaceId: string;
+  readonly workspaceScopeKey: string;
+  readonly summaryData: T | null | undefined;
+  readonly summaryIsSuccess: boolean;
+  readonly liveSummary: T | null | undefined;
+  readonly liveSummaryScopeKey: string | null | undefined;
+}): {
+  readonly scopedLiveSummary: T | null;
+  readonly effectiveSummary: T | null;
+  readonly summaryReady: boolean;
+} {
+  const scopedLiveSummary =
+    params.liveSummary != null &&
+    params.workspaceScopeKey.length > 0 &&
+    params.liveSummaryScopeKey === params.workspaceScopeKey &&
+    params.liveSummary.workspaceId === params.workspaceId
+      ? params.liveSummary
+      : null;
+  const effectiveSummary = params.summaryData ?? scopedLiveSummary ?? null;
+  const summaryReady = params.summaryIsSuccess || scopedLiveSummary !== null;
+  return { scopedLiveSummary, effectiveSummary, summaryReady };
+}
+
+/**
+ * 解析单仓 `get_repo_changes` 查询是否允许发起及对应的指纹缓存键。
+ * 原因：区分 summary pending 与 summary ready（已成功或已收到 liveSummary）：
+ * - pending 且无真实指纹时禁用查询，消除首屏 `"initial"` -> 真实指纹的双拉；
+ * - summary ready 但缺少目标仓指纹（或 summary 失败）时允许发起一次 `"initial"` 查询，避免把 disabled query 的 fallback 当作真实空结果。
+ */
+export function resolveRepoChangesQueryState(params: {
+  readonly summaryFingerprint: string | null | undefined;
+  readonly summaryReady: boolean;
+  readonly summaryFailed: boolean;
+}): {
+  readonly enabled: boolean;
+  readonly repoFingerprint: string;
+} {
+  const trimmed = params.summaryFingerprint?.trim();
+  if (trimmed) {
+    return { enabled: true, repoFingerprint: trimmed };
+  }
+  if (params.summaryReady || params.summaryFailed) {
+    return { enabled: true, repoFingerprint: "initial" };
+  }
+  return { enabled: false, repoFingerprint: "initial" };
+}
+
+/**
  * 构造单仓 `get_repo_changes` 精确缓存键（同时绑定 Git `repoFingerprint` 与权威 `baseBranch`）。
  * 原因：修复 QA-D01（切 Base 前发出的迟到明细响应覆写缓存致 UI 回跳）与 QA-D07（跨端切 Base 仅刷元数据但 Git 指纹不变致接收端明细停留在旧 Base）。
  * 业务背景：切换对比基准不修改工作树，Git fingerprint 不变，必须将权威 baseBranch 纳入明细查询键实现迟到隔离与跨端自动重拉。

@@ -999,6 +999,8 @@ const MAX_RESOLVE_GIT_PROJECT_DIRS = 100; // 单次批量探测上限，防止�
 const GIT_PROJECT_RESOLVE_TIMEOUT_MS = 3_000; // 短超时兜底，避免慢盘/网络挂载阻塞侧边栏
 const GIT_PROJECT_CACHE_TTL_MS = 30_000; // 进程内 30s TTL 缓存，减少重复子进程开销
 const GIT_PROJECT_MAX_CACHE_SIZE = 500; // 限制进程内缓存条目上限，防止长驻内存无限增长
+const GIT_PROJECT_MAX_CONCURRENCY = 4; // 跨并发 RPC 共享的全局探测并发上限，避免多路并发叠加形成子进程峰值
+const GIT_PROJECT_DEBOUNCE_MS = 20; // 短窗口合流突发目录列表，仅探测未缓存且未在途的目录差集
 
 export interface ResolvedGitProject {
   readonly commonDir: string;
@@ -1010,7 +1012,18 @@ interface GitProjectCacheEntry {
   readonly expiresAt: number;
 }
 
+interface PendingGitProjectBatchEntry {
+  readonly promise: Promise<ResolvedGitProject | null>;
+  readonly resolve: (value: ResolvedGitProject | null) => void;
+}
+
 const gitProjectCache = new Map<string, GitProjectCacheEntry>();
+const gitProjectInFlight = new Map<string, Promise<ResolvedGitProject | null>>();
+const pendingGitProjectBatch = new Map<string, PendingGitProjectBatchEntry>();
+let pendingGitProjectTimer: NodeJS.Timeout | null = null;
+let gitProjectActiveCount = 0;
+let gitProjectCacheGeneration = 0; // 每次清理递增代际令牌，阻止清理前在途探测迟到回写新缓存
+const gitProjectWaitQueue: Array<() => void> = [];
 
 /**
  * 从 `git rev-parse --path-format=absolute --git-common-dir` 输出提取真实仓库展示名：
@@ -1040,19 +1053,70 @@ export function parseGitCommonDirRepoName(commonDir: string): string | null {
   return base || null;
 }
 
-/** 清空进程内 git 项目归属缓存（仅供单测隔离使用）。 */
+/** 清空进程内 git 项目归属缓存、在途表与待合流队列，并推进代际令牌阻止迟到探测回写（仅供单测隔离使用）。 */
 export function clearGitProjectCacheForTest(): void {
+  gitProjectCacheGeneration += 1;
   gitProjectCache.clear();
+  gitProjectInFlight.clear();
+  if (pendingGitProjectTimer) {
+    clearTimeout(pendingGitProjectTimer);
+    pendingGitProjectTimer = null;
+  }
+  const leftovers = Array.from(pendingGitProjectBatch.values());
+  pendingGitProjectBatch.clear();
+  for (const entry of leftovers) {
+    entry.resolve(null);
+  }
 }
 
-async function resolveSingleGitProject(dir: string): Promise<ResolvedGitProject | null> {
-  const now = Date.now();
+function getCachedGitProject(dir: string): ResolvedGitProject | null | undefined {
   const cached = gitProjectCache.get(dir);
-  if (cached && now < cached.expiresAt) {
+  if (!cached) {
+    return undefined;
+  }
+  if (Date.now() < cached.expiresAt) {
     return cached.value; // 命中 30s TTL 缓存直接返回
+  }
+  gitProjectCache.delete(dir);
+  return undefined;
+}
+
+async function runWithGitProjectSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (gitProjectActiveCount >= GIT_PROJECT_MAX_CONCURRENCY) {
+    await new Promise<void>((resolve) => {
+      gitProjectWaitQueue.push(resolve);
+    });
+  } else {
+    gitProjectActiveCount += 1;
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = gitProjectWaitQueue.shift();
+    if (next) {
+      // 直接向队首等待者移交槽位，避免微任务间隙被新调用插队突破并发上限
+      next();
+    } else {
+      gitProjectActiveCount -= 1;
+    }
+  }
+}
+
+async function probeSingleGitProject(
+  dir: string,
+  generation: number,
+): Promise<ResolvedGitProject | null> {
+  if (generation === gitProjectCacheGeneration) {
+    const cached = getCachedGitProject(dir);
+    if (cached !== undefined) {
+      return cached;
+    }
   }
 
   const writeCache = (value: ResolvedGitProject | null): ResolvedGitProject | null => {
+    if (generation !== gitProjectCacheGeneration) {
+      return value; // 清理前启动的迟到探测仅完成调用方 Promise，不回写新缓存
+    }
     if (gitProjectCache.size >= GIT_PROJECT_MAX_CACHE_SIZE) {
       gitProjectCache.clear(); // 超出容量上限时整体重置，避免 OOM
     }
@@ -1096,10 +1160,65 @@ async function resolveSingleGitProject(dir: string): Promise<ResolvedGitProject 
   }
 }
 
+function startGitProjectProbe(dir: string): Promise<ResolvedGitProject | null> {
+  const cached = getCachedGitProject(dir);
+  if (cached !== undefined) {
+    return Promise.resolve(cached);
+  }
+  const existing = gitProjectInFlight.get(dir);
+  if (existing) {
+    return existing;
+  }
+  const generation = gitProjectCacheGeneration;
+  const promise = runWithGitProjectSlot(() => probeSingleGitProject(dir, generation)).finally(() => {
+    if (gitProjectInFlight.get(dir) === promise) {
+      gitProjectInFlight.delete(dir);
+    }
+  });
+  gitProjectInFlight.set(dir, promise);
+  return promise;
+}
+
+function flushPendingGitProjectBatch(): void {
+  pendingGitProjectTimer = null;
+  if (pendingGitProjectBatch.size === 0) {
+    return;
+  }
+  const entries = Array.from(pendingGitProjectBatch.entries());
+  pendingGitProjectBatch.clear();
+  for (const [dir, entry] of entries) {
+    void startGitProjectProbe(dir).then(entry.resolve, () => entry.resolve(null));
+  }
+}
+
+function resolveSingleGitProject(dir: string): Promise<ResolvedGitProject | null> {
+  const cached = getCachedGitProject(dir);
+  if (cached !== undefined) {
+    return Promise.resolve(cached);
+  }
+  const inFlight = gitProjectInFlight.get(dir);
+  if (inFlight) {
+    return inFlight;
+  }
+  const queued = pendingGitProjectBatch.get(dir);
+  if (queued) {
+    return queued.promise;
+  }
+  let resolveEntry!: (value: ResolvedGitProject | null) => void;
+  const promise = new Promise<ResolvedGitProject | null>((resolve) => {
+    resolveEntry = resolve;
+  });
+  pendingGitProjectBatch.set(dir, { promise, resolve: resolveEntry });
+  if (!pendingGitProjectTimer) {
+    pendingGitProjectTimer = setTimeout(flushPendingGitProjectBatch, GIT_PROJECT_DEBOUNCE_MS);
+  }
+  return promise;
+}
+
 /**
- * 批量解析多个工作区目录所属的真实 Git 仓库信息（去重并限制上限 100，复用 concurrency=4 并发池）。
+ * 批量解析多个工作区目录所属的真实 Git 仓库信息（去重并限制上限 100）。
  * 原因：前端按主机批量上报单仓工作区目录，由服务端一次返回 `commonDir` 与 `repoName` 映射。
- * 业务背景：支持跨独立 `projectId` 的 worktree 合并归属同一真实仓库分组。
+ * 并发合流：命中 30s TTL 缓存或在途任务直接复用；仅对未缓存且未在途的目录差集做短窗口 debounce 合流，并经进程级 concurrency=4 槽位限制子进程峰值。
  * 影响范围：`multi_repo.resolve_git_projects` RPC 处理函数。
  */
 export async function resolveGitProjects(
@@ -1117,10 +1236,12 @@ export async function resolveGitProjects(
     }
   }
 
-  const resolvedList = await mapWithConcurrency(uniqueDirs, 4, async (dir) => {
-    const info = await resolveSingleGitProject(dir);
-    return [dir, info] as const;
-  });
+  const resolvedList = await Promise.all(
+    uniqueDirs.map(async (dir) => {
+      const info = await resolveSingleGitProject(dir);
+      return [dir, info] as const;
+    }),
+  );
 
   const projects: Record<string, ResolvedGitProject | null> = {};
   for (const [dir, info] of resolvedList) {

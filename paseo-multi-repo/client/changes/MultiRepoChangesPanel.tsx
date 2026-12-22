@@ -105,6 +105,8 @@ import {
   getBatchCommitEligibleRepos, // 改动原因：引入仅含 Staged 子仓筛选函数；业务背景：AC-MRP2001-06；影响范围：顶栏批量提交入口
   resolveEffectiveBaseBranch, // 改动原因：引入权威 Base 分支解析函数；业务背景：修复 QA-D01/QA-D07 旧明细缓存覆盖 Base 胶囊展示；影响范围：RepoChangesSection 与 Base 弹窗
   resolveFileReviewStatus, // 改动原因：引入单文件三态已阅判定函数；业务背景：03 §5.2 状态机；影响范围：文件行与 Diff 头部
+  resolveRepoChangesQueryState, // 改动原因：引入单仓明细查询门控状态解析；业务背景：在真实 fingerprint 就绪前阻止 initial 双拉；影响范围：repoQueries
+  resolveScopedWorkspaceSummary, // 改动原因：按 host+workspace 作用域与 workspaceId 双重隔离 liveSummary；业务背景：修复切仓及跨 Host 同裸 workspaceId 首帧旧摘要泄漏导致误用旧 fingerprint 或 initial 双拉；影响范围：effectiveSummary / summaryByRepoId / summaryReady
   resolveSafeRepoCommitCapabilities, // 改动原因：引入兼容旧服务端的单仓安全能力解析；业务背景：03 §6 fail-closed；影响范围：RepoChangesSection
   toReviewedFileKey, // 改动原因：引入规范化已阅键构造器；业务背景：RULE-MRP2001-06；影响范围：已阅加载锁与状态定位
   type ChangesCacheInvalidationAction, // 改动原因：引入缓存失效动作联合类型；业务背景：类型化失效辅助函数；影响范围：MultiRepoChangesBody
@@ -1257,6 +1259,8 @@ function MultiRepoChangesBody({
 
   const [panelWidth, setPanelWidth] = useState(layout.compact ? 380 : 840);
   const [liveSummary, setLiveSummary] = useState<WorkspaceSummary | null>(null);
+  // 与 liveSummary 成对记录其所属 host+workspace 作用域键，防止跨 Host 同裸 workspaceId 时首帧旧摘要泄漏
+  const [liveSummaryScopeKey, setLiveSummaryScopeKey] = useState<string | null>(null);
   const [filterRepoId, setFilterRepoId] = useState(
     (uiState.focusedRepoByWorkspace[workspaceKey] ?? null) as string | null,
   );
@@ -1290,6 +1294,7 @@ function MultiRepoChangesBody({
   useEffect(() => {
     prevMetaFingerprintRef.current = undefined; // 清空基线使新工作区首包按冷启动建基线
     setLiveSummary(null); // 清空旧工作区实时摘要
+    setLiveSummaryScopeKey(null); // 同步清空摘要所属 host+workspace 作用域键
     setRepoFeedbackById({}); // 清空旧工作区提交反馈
     setDiscardTarget(null); // 关闭旧弹窗
     setBaseBranchRepo(null); // 关闭旧切 Base 弹窗
@@ -1374,6 +1379,7 @@ function MultiRepoChangesBody({
       (event: WorkspaceSummary) => {
         if (event.workspaceId !== workspaceId) return;
         setLiveSummary(event);
+        setLiveSummaryScopeKey(workspaceKey);
         queryClient.setQueryData(summaryQueryKey, event);
         // 改动原因：按 03 §4.7 L715 用 evaluateMetaFingerprintUpdate 闭环冷启动与跨端元数据刷新；业务背景：setBaseBranch/setFileReviewed 通过 metaFingerprint 广播驱动对端刷新；影响范围：watchSummarySubscription
         const fpTransition = evaluateMetaFingerprintUpdate(
@@ -1392,12 +1398,20 @@ function MultiRepoChangesBody({
           void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
         }
       },
-      [meta.repos, queryClient, summaryQueryKey, workspaceId],
+      [meta.repos, queryClient, summaryQueryKey, workspaceId, workspaceKey],
     ),
   );
 
-  // 改动原因：优先取 summaryQuery.data（同步承接 setQueryData 与 invalidateQueries 重拉结果），避免旧 liveSummary 遮蔽写操作后的最新 fingerprint；业务背景：03 §4.7；影响范围：effectiveSummary
-  const effectiveSummary = summaryQuery.data ?? liveSummary ?? null;
+  // 改动原因：优先取 summaryQuery.data（同步承接 setQueryData 与 invalidateQueries 重拉结果），且 liveSummary 仅在 workspaceScopeKey 与 workspaceId 同时匹配时参与派生；
+  // 业务背景：03 §4.7 + 修复切仓或跨 Host 同裸 workspaceId 首帧 useEffect 未清空旧 liveSummary 导致误用旧 fingerprint 或触发 initial get_repo_changes。
+  const { effectiveSummary, summaryReady } = resolveScopedWorkspaceSummary({
+    workspaceId,
+    workspaceScopeKey: workspaceKey,
+    summaryData: summaryQuery.data,
+    summaryIsSuccess: summaryQuery.isSuccess,
+    liveSummary,
+    liveSummaryScopeKey,
+  });
 
   const summaryByRepoId = useMemo(() => {
     const map = new Map<string, RepoSummary>();
@@ -1409,10 +1423,15 @@ function MultiRepoChangesBody({
     return map;
   }, [effectiveSummary]);
 
-  // 改动原因：按每个子仓自身的 Git fingerprint 与权威 baseBranch 共同构成 queryKey；业务背景：根治 QA-D01 迟到旧响应污染缓存与 QA-D07 跨端切 Base 后接收端不重拉 commits/unpushed/diff，同时保持兄弟仓零重复 IO；影响范围：repoQueries
+  // 改动原因：区分 summary pending 与 summary ready/liveSummary 到达后缺仓：
+  // pending 时禁用 get_repo_changes 避免首屏 "initial" 双拉；summary 已就绪但缺该仓或 summary 失败时允许一次 "initial" 查询，避免把 disabled fallback 当作真实空结果。
   const repoQueries = useQueries({
     queries: meta.repos.map((repo) => {
-      const repoFingerprint = summaryByRepoId.get(repo.id)?.fingerprint ?? "initial";
+      const { enabled, repoFingerprint } = resolveRepoChangesQueryState({
+        summaryFingerprint: summaryByRepoId.get(repo.id)?.fingerprint,
+        summaryReady,
+        summaryFailed: summaryQuery.isError,
+      });
       return {
         queryKey: buildRepoChangesDetailQueryKey( // 改动原因：将权威 repo.baseBranch 纳入单仓变更明细查询键；业务背景：QA-D01 隔离迟到旧请求、QA-D07 跨端自动重拉新 Base 明细；影响范围：get_repo_changes 缓存
           host.id, // 当前宿主 ID
@@ -1421,6 +1440,7 @@ function MultiRepoChangesBody({
           repoFingerprint, // 当前子仓 Git 工作树指纹
           repo.baseBranch, // 权威元数据对比基准分支
         ),
+        enabled,
         queryFn: () => getRepoChanges({ workspaceId, repoId: repo.id }),
         staleTime: Number.POSITIVE_INFINITY,
       };
