@@ -65,6 +65,43 @@ export function sanitizeSecrets(raw: string): string { // 对任意文本执行�
  * 业务背景：对 `RequirementContext`、RPC/Subscription 载荷与诊断对象执行深拷贝脱敏，保留非字符串类型并防循环引用崩溃。
  * 影响范围：server/provisioner.ts 及后续 T2/T3 事件与上下文落盘入口。
  */
+export function sanitizeGitUrlCredentials(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(URL_USERINFO_REGEX, "://***@")
+    .replace(SCP_PASSWORD_REGEX, "$1$2:***@$4")
+    .replace(URL_CREDENTIAL_QUERY_REGEX, `$1$2=${REDACTED_PLACEHOLDER}`);
+}
+
+export function sanitizeSeedContext<
+  T extends {
+    readonly reworkRepos?: readonly {
+      readonly repo: string;
+      readonly featureBranch: string;
+      readonly baseBranch?: string | null;
+      readonly commitSha?: string | null;
+      readonly status?: string | null;
+      readonly isFailed?: boolean;
+    }[];
+  },
+>(seedContext: T): T {
+  const sanitized = sanitizeRecord(seedContext);
+  if (!seedContext.reworkRepos) {
+    return sanitized;
+  }
+  return {
+    ...sanitized,
+    reworkRepos: seedContext.reworkRepos.map((item) => ({
+      repo: sanitizeGitUrlCredentials(item.repo),
+      featureBranch: item.featureBranch,
+      ...(item.baseBranch !== undefined ? { baseBranch: item.baseBranch } : {}),
+      ...(item.commitSha !== undefined ? { commitSha: item.commitSha } : {}),
+      ...(item.status !== undefined ? { status: item.status ? sanitizeSecrets(item.status) : item.status } : {}),
+      ...(item.isFailed !== undefined ? { isFailed: item.isFailed } : {}),
+    })),
+  };
+}
+
 export function sanitizeRecord<T>(value: T): T { // 递归脱敏任意 JSON 兼容结构
   const seen = new WeakMap<object, unknown>(); // 记录已访问对象避免循环引用死循环
 

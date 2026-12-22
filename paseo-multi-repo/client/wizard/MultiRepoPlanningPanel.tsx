@@ -794,6 +794,63 @@ export function MultiRepoPlanningPanel({
           </View>
         ) : null}
 
+        {/* 返工原分支模式只读提示（无 reworkRepos 时完全不渲染，零噪音） */}
+        {meta.seedContext?.reworkRepos && meta.seedContext.reworkRepos.length > 0 ? (() => {
+          const reworkRepos = meta.seedContext.reworkRepos;
+          const isFailedItem = (item: (typeof reworkRepos)[number]) =>
+            item.isFailed === true || item.status?.trim().toLowerCase() === "failed";
+          const failedCount = reworkRepos.filter(isFailedItem).length;
+          const orderedReworkRepos = [...reworkRepos].sort(
+            (a, b) => (isFailedItem(a) ? 0 : 1) - (isFailedItem(b) ? 0 : 1),
+          );
+          return (
+            <View
+              testID="planning-rework-repos-banner"
+              style={[
+                styles.reworkBanner,
+                {
+                  borderColor: failedCount > 0 ? `${theme.colors.statusWarning}88` : theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                },
+              ]}
+            >
+              <View style={styles.reworkBannerHeader}>
+                <Icon
+                  name="Layers"
+                  size={13}
+                  color={failedCount > 0 ? theme.colors.statusWarning : theme.colors.accent}
+                />
+                <Text style={[styles.reworkBannerTitle, { color: theme.colors.foreground }]}>
+                  返工原分支模式 · 自动 --ref 检出（{reworkRepos.length} 仓，含 {failedCount} 个失败仓）
+                </Text>
+              </View>
+              <View style={styles.reworkRepoList}>
+                {orderedReworkRepos.map((item, idx) => {
+                  const failed = isFailedItem(item);
+                  return (
+                    <View key={`${item.repo}-${item.featureBranch}-${idx}`} style={styles.reworkRepoRow}>
+                      <Text
+                        style={[
+                          styles.reworkRepoTag,
+                          { color: failed ? theme.colors.statusDanger : theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {failed ? "[FAILED]" : "[已通过]"}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.reworkRepoText, { color: theme.colors.foreground }]}
+                      >
+                        {item.repo} · --ref {item.featureBranch}
+                      </Text>
+                    </View>
+                  );
+                })}
+              </View>
+            </View>
+          );
+        })() : null}
+
         {meta.originalRequirementText ? (
           <View
             style={[
@@ -2328,6 +2385,41 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 12,
     lineHeight: 17,
+  },
+  reworkBanner: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 5,
+  },
+  reworkBannerHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  reworkBannerTitle: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "600",
+    lineHeight: 17,
+  },
+  reworkRepoList: {
+    gap: 3,
+  },
+  reworkRepoRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  reworkRepoTag: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  reworkRepoText: {
+    flex: 1,
+    fontSize: 11,
+    lineHeight: 16,
   },
   inlineLinkBtn: {
     flexDirection: "row",

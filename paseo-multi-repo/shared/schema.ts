@@ -283,12 +283,27 @@ export type RepoServiceMeta = z.output<typeof RepoServiceMetaSchema>;
 export const ReleaseOrderSchema = z.array(z.string().trim().min(1).max(128)).max(50);
 
 /**
- * W3：为 melos-hub 多仓吃单预留的初始种子上下文（项目底仓、PRD 摘要、业务域）。
+ * 返工原分支清单条目（与 melos-hub 的 MultiRepoClaimReworkRepo 契约对齐）。
+ * featureBranch 复用 SafeBranchNameSchema，严格拦截以 `-` 开头、`..`、空白或控制字符等危险分支名。
+ */
+export const PlanningSeedReworkRepoSchema = z.object({
+  repo: z.string().trim().min(1).max(200),
+  featureBranch: SafeBranchNameSchema,
+  baseBranch: z.string().trim().max(256).nullable().optional(),
+  commitSha: z.string().trim().max(128).nullable().optional(),
+  status: z.string().trim().max(64).nullable().optional(),
+  isFailed: z.boolean().optional(),
+});
+export type PlanningSeedReworkRepo = z.output<typeof PlanningSeedReworkRepoSchema>;
+
+/**
+ * W3：为 melos-hub 多仓吃单预留的初始种子上下文（项目底仓、PRD 摘要、业务域、返工原分支清单）。
  */
 export const PlanningSeedContextSchema = z.object({
   projectResources: z.array(z.string().trim().min(1).max(256)).max(50).optional(),
   prdSummary: z.string().max(8_000).optional(),
   domain: z.string().trim().min(1).max(128).optional(),
+  reworkRepos: z.array(PlanningSeedReworkRepoSchema).max(50).optional(),
 });
 export type PlanningSeedContext = z.output<typeof PlanningSeedContextSchema>;
 
@@ -487,6 +502,7 @@ export const WorkspacePlanRepoSchema = z.object({ // 规划方案中的单仓条
   serviceMeta: RepoServiceMetaSchema.optional(), // W3：可选服务地图与本体元数据
   availableLocalBranches: z.array(z.string()).default([]), // 水合探测到的本地分支列表
   availableRemoteBranches: z.array(z.string()).default([]), // 水合探测到的远端分支列表
+  remoteBranchPendingFetch: z.boolean().optional(), // 本地尚未 fetch 但远端 origin 探测确认存在待检出分支
   occupiedByWorktrees: z.record(z.string(), z.string()).default({}), // 已被 worktree 占用的分支映射
   blockingIssues: z.array(PlanBlockingIssueSchema).default([]), // 仓级阻断列表
 }); // 结束 WorkspacePlanRepoSchema

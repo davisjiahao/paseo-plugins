@@ -22,7 +22,7 @@ import {
 import { expandHomeDir, runGitRaw } from "./git-exec"; // 改动原因：复用家目录展开与无 shell Git 执行器；业务背景：读取本地仓 remote.origin.url 且默认 GIT_TERMINAL_PROMPT=0；影响范围：server/plan-hydrator.ts
 import { probeGitRepo, type ProjectBrowserPaseoApi, type ProjectBrowserProjectEntry } from "./project-browser"; // 改动原因：复用本地 Git 仓安全探测与已注册项目条目类型；业务背景：验证本地路径真实仓根并拒绝伪造路径；影响范围：server/plan-hydrator.ts
 import { listBranches } from "./provisioner"; // 改动原因：复用既有本地分支与 worktree 占用枚举；业务背景：确定性本地分支预检零重复造轮子；影响范围：server/plan-hydrator.ts
-import { sanitizeRecord, sanitizeSecrets } from "./secret-sanitizer"; // 改动原因：引入统一凭据脱敏器；业务背景：确保水合结果与阻断消息零凭据残留；影响范围：server/plan-hydrator.ts
+import { sanitizeGitUrlCredentials, sanitizeRecord, sanitizeSecrets, sanitizeSeedContext } from "./secret-sanitizer"; // 改动原因：引入统一凭据脱敏器；业务背景：确保水合结果与阻断消息零凭据残留且保护结构化返工仓名/分支名；影响范围：server/plan-hydrator.ts
 
 const DEFAULT_SCAN_MAX_DEPTH = 2; // 本地目录扫描默认最大深度 <=2（03-tech-spec §4.3）
 const DEFAULT_SCAN_MAX_CONCURRENCY = 8; // 本地目录扫描默认最大并发 <=8（03-tech-spec §4.3）
@@ -427,7 +427,7 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
         if (!urlCheck.ok) { // URL 违规：绝不调用 git ls-remote，立即记精确阻断码并脱敏 URL
           resolvedSourceKind = "remote_clone"; // 仍归为远端意图以便前端引导修正 URL
           urlValidationFailed = true; // 禁止后续 Git 探测
-          normalizedGitUrl = sanitizeSecrets(candidateGitUrl); // 脱敏返回防凭据泄漏
+          normalizedGitUrl = sanitizeGitUrlCredentials(candidateGitUrl); // 仅脱敏 URL 凭据，保护合法仓名不被 sk-* 正则误伤
           pushUniqueIssue(blockingIssues, { // 追加精确 URL 阻断码
             code: urlCheck.code, // credential_in_git_url 或 invalid_git_url
             message: urlCheck.message, // 中文提示
@@ -447,7 +447,7 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
         }); // 结束追加
       } // 结束候选 URL 存在性判定
     } else if (candidateGitUrl) { // 本地仓若同时附带了 gitUrl，仍脱敏保留供参考
-      normalizedGitUrl = sanitizeSecrets(candidateGitUrl); // 防止含凭据 URL 原样透出
+      normalizedGitUrl = sanitizeGitUrlCredentials(candidateGitUrl); // 防止含凭据 URL 原样透出且保护合法仓名
     } // 结束四态归类
 
     // 5.3 基础字段校验（alias 与 branch/baseBranch 语法合法性）
@@ -482,6 +482,7 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
     // 5.4 按真实来源执行本地或远端只读分支预检（绝不沿用 Planner 伪造分支列表）
     let availableLocalBranches: string[] = []; // 重置本地分支列表
     let availableRemoteBranches: string[] = []; // 重置远端分支列表
+    let remoteBranchPendingFetch = false; // 标记本地尚未 fetch 但远端 origin 已确认存在的待检出分支
     let occupiedByWorktrees: Record<string, string> = {}; // 重置 worktree 占用映射
 
     if ((resolvedSourceKind === "registered" || resolvedSourceKind === "local_unregistered") && resolvedRepoRoot) {
@@ -550,12 +551,118 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
                 repoKey: inputRepo.key, // 关联仓键
               }); // 结束追加
             } // 结束占用检查
-            if (!hasLocalOrRemoteBranch(trimmedBranch, availableLocalBranches, availableRemoteBranches)) { // 本地与远端均不存在该分支
-              pushUniqueIssue(blockingIssues, { // 追加分支缺失阻断
-                code: "checkout_branch_missing", // 精确阻断码
-                message: `待检出分支 "${trimmedBranch}" 在本地与远端均不存在`, // 中文提示
-                repoKey: inputRepo.key, // 关联仓键
-              }); // 结束追加
+            if (!hasLocalOrRemoteBranch(trimmedBranch, availableLocalBranches, availableRemoteBranches)) { // 本地 refs 未找到时，对已配置 origin 执行只读 ls-remote 探测（支持云端新推未 fetch 分支）
+              let confirmedOnOrigin = false;
+              let probeFailureMessage: string | null = null;
+              const originCfg = await execRaw(resolvedRepoRoot, ["config", "--get", "remote.origin.url"], {
+                timeoutMs: 3_000,
+                signal: deps.signal,
+              }).catch((err) => ({
+                code: -1,
+                stdout: "",
+                stderr: "",
+                killed: false,
+                timedOut: false,
+                errorMessage: err instanceof Error ? err.message : String(err),
+              }));
+              if (originCfg.killed || originCfg.timedOut || originCfg.errorMessage) {
+                const detail = sanitizeSecrets(originCfg.errorMessage || originCfg.stderr.trim() || "读取 origin 配置失败");
+                probeFailureMessage = `远端分支探测失败: ${detail}`;
+              } else {
+                const rawOriginUrl = originCfg.code === 0 ? originCfg.stdout.trim() : "";
+                if (rawOriginUrl) {
+                  if (
+                    rawOriginUrl.startsWith("-") ||
+                    rawOriginUrl.toLowerCase().startsWith("ext::") ||
+                    /[\s\x00-\x1f\x7f]/.test(rawOriginUrl)
+                  ) {
+                    probeFailureMessage = "远端 origin 地址非法或使用禁用协议，无法探测远端分支";
+                  } else {
+                    const probeTimeoutMs = deps.remoteProbeTimeoutMs ?? DEFAULT_REMOTE_PROBE_TIMEOUT_MS;
+                    const originValidation = validateGitUrl(rawOriginUrl, { allowLoopbackHttpForTest });
+                    if (originValidation.ok) {
+                      const remoteProbe = await probeRemoteBranchesFn(originValidation.normalizedUrl, {
+                        timeoutMs: probeTimeoutMs,
+                        signal: deps.signal,
+                        deps: deps.gitCloneDeps,
+                      }).catch((err) => ({
+                        ok: false as const,
+                        code: "remote_branch_probe_failed" as const,
+                        error: err instanceof Error ? err.message : String(err),
+                      }));
+                      if (remoteProbe.ok) {
+                        confirmedOnOrigin = remoteProbe.availableRemoteBranches.includes(trimmedBranch);
+                      } else {
+                        probeFailureMessage = sanitizeSecrets(remoteProbe.error || "远端分支探测失败");
+                      }
+                    } else {
+                      // 仅当 origin 为不含 ://、:: 或 @ 的真实本机目录路径（bare/local 仓）时才允许受限 ls-remote；严禁放行含凭据 URL、http:// 或 fd:: 等非允许协议
+                      const isSafeLocalPathCandidate =
+                        originValidation.code !== "credential_in_git_url" &&
+                        !rawOriginUrl.includes("://") &&
+                        !rawOriginUrl.includes("::") &&
+                        !rawOriginUrl.includes("@");
+                      let isExistingLocalDir = false;
+                      if (isSafeLocalPathCandidate) {
+                        try {
+                          const stat = await fs.stat(path.resolve(resolvedRepoRoot, rawOriginUrl));
+                          isExistingLocalDir = stat.isDirectory();
+                        } catch {
+                          isExistingLocalDir = false;
+                        }
+                      }
+                      if (isExistingLocalDir) {
+                        const lsRes = await execRaw(
+                          resolvedRepoRoot,
+                          ["-c", "protocol.ext.allow=never", "ls-remote", "--heads", "origin", "--", `refs/heads/${trimmedBranch}`],
+                          {
+                            timeoutMs: probeTimeoutMs,
+                            signal: deps.signal,
+                          },
+                        ).catch((err) => ({
+                          code: -1,
+                          stdout: "",
+                          stderr: "",
+                          killed: false,
+                          timedOut: false,
+                          errorMessage: err instanceof Error ? err.message : String(err),
+                        }));
+                        if (lsRes.code === 0 && !lsRes.killed && !lsRes.timedOut && !lsRes.errorMessage) {
+                          const targetRefSuffix = `\trefs/heads/${trimmedBranch}`;
+                          confirmedOnOrigin = lsRes.stdout
+                            .split(/\r?\n/)
+                            .some((line) => /^[0-9a-f]{40,64}\trefs\/heads\/.+/i.test(line.trim()) && line.trim().endsWith(targetRefSuffix));
+                        } else {
+                          const detail = sanitizeSecrets(lsRes.errorMessage || lsRes.stderr.trim() || `git ls-remote 退出码 ${String(lsRes.code)}`);
+                          probeFailureMessage = `远端分支探测失败: ${detail}`;
+                        }
+                      } else {
+                        probeFailureMessage = `远端 origin 地址未通过安全校验，无法探测远端分支: ${sanitizeSecrets(originValidation.message)}`;
+                      }
+                    }
+                  }
+                }
+              }
+
+              if (confirmedOnOrigin) {
+                remoteBranchPendingFetch = true;
+                const originRefName = `origin/${trimmedBranch}`;
+                if (!availableRemoteBranches.includes(originRefName)) {
+                  availableRemoteBranches = [...availableRemoteBranches, originRefName];
+                }
+              } else if (probeFailureMessage) {
+                pushUniqueIssue(blockingIssues, {
+                  code: "remote_branch_probe_failed",
+                  message: probeFailureMessage,
+                  repoKey: inputRepo.key,
+                });
+              } else {
+                pushUniqueIssue(blockingIssues, { // 追加分支缺失阻断
+                  code: "checkout_branch_missing", // 精确阻断码
+                  message: `待检出分支 "${trimmedBranch}" 在本地与远端均不存在`, // 中文提示
+                  repoKey: inputRepo.key, // 关联仓键
+                }); // 结束追加
+              }
             } // 结束存在性检查
           } // 结束 checkout-branch 校验
         } // 结束分支模式分支
@@ -646,8 +753,10 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
       } // 结束远端探测成功分支
     } // 结束四态分支预检
 
+    const { remoteBranchPendingFetch: _stalePendingFetch, ...baseInputRepo } = inputRepo;
+    void _stalePendingFetch;
     return { // 产出该仓水合后的权威对象
-      ...inputRepo, // 继承基础描述字段
+      ...baseInputRepo, // 继承基础描述字段（显式清除旧的 remoteBranchPendingFetch 避免重水合残留）
       sourceKind: resolvedSourceKind, // 权威四态来源
       projectId: resolvedProjectId, // 权威项目 ID
       repoRoot: resolvedRepoRoot, // 权威物理仓根
@@ -656,6 +765,7 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
       branch: isReferenceRole ? (resolvedBaseBranch ?? trimmedBranch) : trimmedBranch, // W3：只读参考仓统一对齐到 baseBranch（绝不强造 feat/ 分支或与基线脱节）
       availableLocalBranches, // 真实本地分支清单
       availableRemoteBranches, // 真实远端分支清单
+      ...(remoteBranchPendingFetch ? { remoteBranchPendingFetch: true } : {}), // 远端待 fetch 标记（仅本次命中时附带）
       occupiedByWorktrees, // 真实 worktree 占用映射
       blockingIssues, // 权威仓级阻断列表
     }; // 结束单仓返回
@@ -711,15 +821,32 @@ export async function hydrateWorkspacePlan( // 确定性水合规划方案并计
         : parsedInput.workspaceKind; // 0 仓保持原形态
 
   // 8. 统一凭据脱敏并经共享 evaluatePlanGate 产出最终权威门控裁定
-  const hydratedPlan = WorkspacePlanSchema.parse( // 重新过一遍 Schema 确保出参 100% 合法
-    sanitizeRecord({ // 对整个规划对象执行递归凭据脱敏
-      ...parsedInput, // 保留原始非派生字段
-      hasSubstantiveText: effectiveHasSubstantiveText, // 写入由原始需求文本确定性推导的实质正文标志（CR-P1-10）
-      workspaceKind: resolvedWorkspaceKind, // 写入推导后的工作区形态
-      repos: hydratedRepos, // 写入水合后的仓库列表
-      globalBlockingIssues, // 写入权威全局阻断列表
-    }), // 结束脱敏
-  ); // 结束 Schema 校验
+  const sanitizedResult = sanitizeRecord({ // 对整个规划对象执行递归凭据脱敏
+    ...parsedInput, // 保留原始非派生字段
+    hasSubstantiveText: effectiveHasSubstantiveText, // 写入由原始需求文本确定性推导的实质正文标志（CR-P1-10）
+    workspaceKind: resolvedWorkspaceKind, // 写入推导后的工作区形态
+    repos: hydratedRepos, // 写入水合后的仓库列表
+    globalBlockingIssues, // 写入权威全局阻断列表
+  });
+  if (parsedInput.seedContext) {
+    sanitizedResult.seedContext = sanitizeSeedContext(parsedInput.seedContext);
+  }
+  sanitizedResult.repos = sanitizedResult.repos.map((sanitizedRepo, idx) => {
+    const orig = hydratedRepos[idx]!;
+    return {
+      ...sanitizedRepo,
+      key: orig.key,
+      ...(SafeAliasSchema.safeParse(orig.alias).success ? { alias: orig.alias } : {}),
+      ...(SafeAliasSchema.safeParse(orig.serviceName).success ? { serviceName: orig.serviceName } : {}),
+      repoRoot: orig.repoRoot,
+      gitUrl: orig.gitUrl ? sanitizeGitUrlCredentials(orig.gitUrl) : orig.gitUrl,
+      ...(orig.branch && isSafeBranchName(orig.branch) ? { branch: orig.branch } : {}),
+      ...(orig.baseBranch && isSafeBranchName(orig.baseBranch) ? { baseBranch: orig.baseBranch } : {}),
+      availableLocalBranches: orig.availableLocalBranches.map((b) => (isSafeBranchName(b) ? b : sanitizeSecrets(b))),
+      availableRemoteBranches: orig.availableRemoteBranches.map((b) => (isSafeBranchName(b) ? b : sanitizeSecrets(b))),
+    };
+  });
+  const hydratedPlan = WorkspacePlanSchema.parse(sanitizedResult); // 重新过一遍 Schema 确保出参 100% 合法
 
   const gate = evaluatePlanGate(hydratedPlan, autoCreate); // 计算最终权威门控裁定
   return { plan: hydratedPlan, gate }; // 返回水合方案与门控

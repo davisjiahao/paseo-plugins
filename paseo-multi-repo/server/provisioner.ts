@@ -64,6 +64,7 @@ import {
   type UpgradeToMultiRepoOutput, // 改动原因：引入单仓升级提交出参类型；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
   type UpgradeToMultiRepoRawInput, // 改动原因：引入单仓升级提交原始入参类型（兼容省略默认字段）；业务背景：CONTRACT-MRS001-05；影响范围：server/provisioner.ts
   type UpgradedFromHandoff, // 改动原因：引入持久化升级 Handoff 状态类型；业务背景：CONTRACT-MRS001-01；影响范围：server/provisioner.ts
+  isSafeBranchName,
   isSafePathSegment,
 } from "../shared/schema";
 import { // 改动原因：引入自包含跨工作区 Handoff 桥接能力（零 context-handoff/ 依赖）；业务背景：TC-MRS001-17/19/21；影响范围：server/provisioner.ts
@@ -101,7 +102,7 @@ import {
   writeMetaMirrorFile,
   writeRootFileAtomic,
 } from "./workspace-meta-persistence";
-import { sanitizeRecord, sanitizeSecrets } from "./secret-sanitizer"; // 改动原因：引入统一递归凭据脱敏器（DEC-MRA001-04）；业务背景：确保落盘至 multiRepo.requirementContext / .multi-repo.json / AGENTS.md v2 及失败原因的全部文本零凭据残留；影响范围：server/provisioner.ts
+import { sanitizeRecord, sanitizeSecrets, sanitizeSeedContext } from "./secret-sanitizer"; // 改动原因：引入统一递归凭据脱敏器（DEC-MRA001-04）；业务背景：确保落盘至 multiRepo.requirementContext / .multi-repo.json / AGENTS.md v2 及失败原因的全部文本零凭据残留；影响范围：server/provisioner.ts
 
 export {
   MULTI_REPO_META_FILENAME,
@@ -1237,6 +1238,91 @@ async function remoteBranchExists(repoRoot: string, branch: string): Promise<boo
 } // 结束 remoteBranchExists
 
 /**
+ * 针对 `checkout-branch` 检出云端新推、本地尚未 fetch 的远端分支：
+ * 先校验分支名与 origin URL 安全性，再通过有界单分支 `git fetch --no-tags --no-recurse-submodules origin -- refs/heads/<branch>:refs/remotes/origin/<branch>`
+ * 拉取目标分支至 `refs/remotes/origin/<branch>`（使用 `--` 防选项注入，`runGitRaw` 默认强制 `GIT_TERMINAL_PROMPT=0` 并透传 signal/超时）。
+ * 仅当远端明确不存在目标 ref（非鉴权/传输/仓库缺失错误）时返回 `false`，其余失败统一脱敏后抛出 `[fetch_failed]`。
+ */
+export async function tryFetchSingleOriginBranch(
+  repoRoot: string,
+  branch: string,
+  opts?: { readonly signal?: AbortSignal; readonly timeoutMs?: number; readonly runGitRawFn?: typeof runGitRaw },
+): Promise<boolean> {
+  const trimmedBranch = branch.trim();
+  if (!isSafeBranchName(trimmedBranch)) {
+    return false;
+  }
+  const execRaw = opts?.runGitRawFn ?? runGitRaw;
+  let originRes: Awaited<ReturnType<typeof runGitRaw>>;
+  try {
+    originRes = await execRaw(repoRoot, ["remote", "get-url", "origin"], {
+      timeoutMs: 5_000,
+      signal: opts?.signal,
+    });
+  } catch (err) {
+    throw new Error(`[fetch_failed] 检查 origin 远端失败: ${sanitizeSecrets(err instanceof Error ? err.message : String(err))}`);
+  }
+  if (originRes.killed || originRes.timedOut || originRes.errorMessage) {
+    throw new Error(
+      `[fetch_failed] ${sanitizeSecrets(originRes.errorMessage || originRes.stderr.trim() || "检查 origin 远端已中止或超时")}`,
+    );
+  }
+  const originUrl = originRes.code === 0 ? originRes.stdout.trim() : "";
+  if (!originUrl) {
+    return false;
+  }
+  if (originUrl.startsWith("-") || originUrl.toLowerCase().startsWith("ext::")) {
+    throw new Error("[fetch_failed] 远端 origin 地址非法或使用禁用协议，拒绝执行 fetch");
+  }
+
+  let fetchRes: Awaited<ReturnType<typeof runGitRaw>>;
+  try {
+    fetchRes = await execRaw(
+      repoRoot,
+      [
+        "-c",
+        "protocol.ext.allow=never",
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "origin",
+        "--",
+        `refs/heads/${trimmedBranch}:refs/remotes/origin/${trimmedBranch}`,
+      ],
+      {
+        timeoutMs: opts?.timeoutMs ?? 30_000,
+        signal: opts?.signal,
+      },
+    );
+  } catch (err) {
+    throw new Error(
+      `[fetch_failed] 拉取远端分支 "${sanitizeSecrets(trimmedBranch)}" 失败: ${sanitizeSecrets(err instanceof Error ? err.message : String(err))}`,
+    );
+  }
+  const rawStderr = fetchRes.stderr.trim();
+  const detail = sanitizeSecrets(fetchRes.errorMessage || rawStderr || `git fetch 退出码 ${String(fetchRes.code)}`);
+  if (fetchRes.killed || fetchRes.timedOut) {
+    throw new Error(`[fetch_failed] 拉取远端分支 "${sanitizeSecrets(trimmedBranch)}" 超时或已取消: ${detail}`);
+  }
+  if (fetchRes.code === 0 && !fetchRes.errorMessage) {
+    return true;
+  }
+  const isAuthOrTransportError =
+    /authentication failed|permission denied|could not read from remote|could not resolve host|connection (?:refused|reset|timed out)|unable to access|returned error:\s*(?:401|403|5\d\d)|http(?:s)?\s+(?:401|403|5\d\d)|publickey|host key verification failed|ssl certificate|tls handshake|could not connect to proxy|timed out|cannot lock ref|unable to create[^\r\n]*\.lock|does not appear to be a git repository|fatal:\s*repository[^\r\n]*not found/i.test(
+      rawStderr,
+    );
+  const isExplicitRefMissing =
+    !fetchRes.errorMessage &&
+    !isAuthOrTransportError &&
+    (/(?:couldn't find remote ref|remote ref does not exist|does not match any)/i.test(rawStderr) ||
+      (/\bref\b[^\r\n]*\bnot found\b/i.test(rawStderr) && !/\brepository\b[^\r\n]*\bnot found\b/i.test(rawStderr)));
+  if (isExplicitRefMissing) {
+    return false;
+  }
+  throw new Error(`[fetch_failed] 拉取远端分支 "${sanitizeSecrets(trimmedBranch)}" 失败: ${detail}`);
+}
+
+/**
  * 改动原因：将受管 `AGENTS.md`（v1 或含脱敏需求上下文的 v2）原子写入聚合工作区根目录（绝不生成 `CLAUDE.md`）。
  * 业务背景：方案 C 在创建多仓工作区时提供角色中立的根目录引导文档，MRA-001 在携带需求上下文时升级为带 SHA-256 注释头的 v2。
  * 影响范围：createMultiRepoWorkspace。
@@ -1543,6 +1629,8 @@ export async function createSingleWorktree( // 改动原因：融合 MRA-001 三
   onAttempt?: (attempt: WorktreeAttempt) => void,
   hooksOrOptions?: Pick<CreateMultiRepoWorkspaceOptions, "onBeforeExclusiveBranchCreate" | "onBeforeWorktreeAdd"> & {
     readonly createBranchOnly?: boolean; // 改动原因：合并接收内部仅新建分支标记（P1-09）与测试屏障钩子（DEC-MRA001-05）；业务背景：同时兼容 MRA-001 与 MRS-001 全部调用方；影响范围：createSingleWorktree / attachRepo / ai-provisioner
+    readonly signal?: AbortSignal; // 可选取消信号（透传给按需单分支 fetch）
+    readonly fetchTimeoutMs?: number; // 可选单分支 fetch 超时覆盖（默认 30s）
   },
 ): Promise<WorktreeAttempt> {
   if (await pathExists(worktreePath)) {
@@ -1657,7 +1745,15 @@ export async function createSingleWorktree( // 改动原因：融合 MRA-001 三
       await runGit(repoRoot, ["worktree", "add", "--", worktreePath, spec.branch]); // 检出既有本地分支
       return attempt; // 返回尝试记录
     } // 结束本地已有分支检出
-    if (await remoteBranchExists(repoRoot, spec.branch)) { // 仅存在 origin/<branch> 时排他创建跟踪分支
+    let hasRemoteBranchRef = await remoteBranchExists(repoRoot, spec.branch);
+    if (!hasRemoteBranchRef) { // 本地尚无 refs/remotes/origin/<branch> 时，按需有界拉取该单分支（兼容云端新推未 fetch 分支）
+      await tryFetchSingleOriginBranch(repoRoot, spec.branch, {
+        signal: hooksOrOptions?.signal,
+        timeoutMs: hooksOrOptions?.fetchTimeoutMs,
+      });
+      hasRemoteBranchRef = await remoteBranchExists(repoRoot, spec.branch);
+    }
+    if (hasRemoteBranchRef) { // 仅存在 origin/<branch> 时排他创建跟踪分支
       const remoteRef = `refs/remotes/origin/${spec.branch}`; // 远端引用全称
       const remoteSha = (await runGit(repoRoot, ["rev-parse", "--verify", `${remoteRef}^{commit}`])).trim(); // 锁定远端分支提交 SHA
       await hooksOrOptions?.onBeforeExclusiveBranchCreate?.(repoRoot, spec); // 测试屏障：排他建跟踪分支前
@@ -2337,7 +2433,7 @@ export async function createMultiRepoWorkspace(
       ...(input.melosProjectAlias ? { melosProjectAlias: sanitizeSecrets(input.melosProjectAlias) } : {}),
       ...(input.releaseOrder ? { releaseOrder: input.releaseOrder.map((s) => sanitizeSecrets(s)) } : {}),
       ...(input.mapSnapshotId ? { mapSnapshotId: sanitizeSecrets(input.mapSnapshotId) } : {}),
-      ...(input.seedContext ? { seedContext: sanitizeRecord(input.seedContext) } : {}),
+      ...(input.seedContext ? { seedContext: sanitizeSeedContext(input.seedContext) } : {}),
     };
 
     let handle: ProvisionerWorkspaceHandle;

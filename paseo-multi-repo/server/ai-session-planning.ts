@@ -31,6 +31,7 @@ import {
   type PlanSource,
   PlanSourceSchema,
   type PlanningProgressEvent,
+  type PlanningSeedReworkRepo,
   type PlanningSessionState,
   ReleaseOrderSchema,
   type RepoBinding,
@@ -86,7 +87,7 @@ import {
   writeManagedAgentsFile,
   writeMetaMirrorFile,
 } from "./provisioner";
-import { sanitizeRecord, sanitizeSecrets } from "./secret-sanitizer";
+import { sanitizeRecord, sanitizeSecrets, sanitizeSeedContext } from "./secret-sanitizer";
 
 /**
  * 规划提案工具提交的单个候选仓库结构（由 `multi_repo_submit_plan` 与测试入口传入）。
@@ -459,6 +460,84 @@ async function resolveDevLeadAgentConfig(
   throw new Error("当前宿主没有可用的 AI Provider，无法创建开发 Lead 会话");
 }
 
+function isReworkRepoFailed(item: PlanningSeedReworkRepo): boolean {
+  return item.isFailed === true || item.status?.trim().toLowerCase() === "failed";
+}
+
+function normalizeReworkRepoName(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const withoutTrail = trimmed.replace(/[\\/]+$/, "");
+  const sepIdx = Math.max(
+    withoutTrail.lastIndexOf("/"),
+    withoutTrail.lastIndexOf("\\"),
+    withoutTrail.lastIndexOf(":"),
+  );
+  const segment = (sepIdx >= 0 ? withoutTrail.slice(sepIdx + 1) : withoutTrail)
+    .replace(/\.git$/i, "")
+    .trim()
+    .toLowerCase();
+  return segment || null;
+}
+
+/**
+ * 确定性返工原分支纠偏：
+ * 将命中 `seedContext.reworkRepos` 且非 `reference` 角色的提案候选仓无条件收敛至 `branchMode: "checkout-branch"` + 原 `featureBranch`，
+ * 并在 `baseBranch` 缺省时回填 `matched.baseBranch ?? null`，防止模型漏填、沿用 `"branch-off"` 或在 `"checkout-branch"` 中填错/幻觉分支名。
+ * 仅在提案提交阶段（`submitPlanningProposal`）生效，用户在规划面板后续手工覆写提交（`approveAndCommitPlan`）时不受覆盖。
+ */
+export function applyReworkRepoBranchDefaults(
+  repos: readonly WorkspacePlanRepo[],
+  reworkRepos?: readonly PlanningSeedReworkRepo[],
+  _opts?: { readonly defaultAutoBranch?: string },
+): WorkspacePlanRepo[] {
+  if (!reworkRepos || reworkRepos.length === 0) {
+    return [...repos];
+  }
+
+  const reworkMap = new Map<string, PlanningSeedReworkRepo>();
+  for (const item of reworkRepos) {
+    const key = normalizeReworkRepoName(item.repo);
+    if (!key) continue;
+    const existing = reworkMap.get(key);
+    if (!existing || (isReworkRepoFailed(item) && !isReworkRepoFailed(existing))) {
+      reworkMap.set(key, item);
+    }
+  }
+  if (reworkMap.size === 0) {
+    return [...repos];
+  }
+
+  return repos.map((repo) => {
+    if (repo.role === "reference") {
+      return repo;
+    }
+
+    const candidates = [repo.alias, repo.serviceName, repo.repoRoot, repo.gitUrl];
+    let matched: PlanningSeedReworkRepo | undefined;
+    for (const candidate of candidates) {
+      const key = normalizeReworkRepoName(candidate);
+      if (key && reworkMap.has(key)) {
+        matched = reworkMap.get(key);
+        break;
+      }
+    }
+    if (!matched) {
+      return repo;
+    }
+
+    const resolvedBaseBranch =
+      repo.baseBranch?.trim() || matched.baseBranch?.trim() || null;
+
+    return {
+      ...repo,
+      branchMode: "checkout-branch",
+      branch: matched.featureBranch,
+      baseBranch: resolvedBaseBranch,
+    };
+  });
+}
+
 export async function buildPlanningInitialPrompt(
   paseo: AiSessionPlanningPaseoApi,
   settings: MultiRepoSettings,
@@ -526,6 +605,36 @@ export async function buildPlanningInitialPrompt(
     seedLines.push(`- 预设发布顺序参考：${meta.releaseOrder.join(" -> ")}`);
   }
 
+  const reworkSectionLines: string[] = [];
+  // 提前对 seedContext 做结构化脱敏：既防止直接调用时漏出 URL 凭据/status 密钥，又避免整篇 sanitizeSecrets 误伤 sk-* 合法仓名与分支名
+  const sanitizedSeedContext = meta.seedContext ? sanitizeSeedContext(meta.seedContext) : undefined;
+  const rawReworkRepos = sanitizedSeedContext?.reworkRepos ?? [];
+  if (rawReworkRepos.length > 0) {
+    const sortedReworkRepos = [...rawReworkRepos].sort((a, b) => {
+      const aFailed = isReworkRepoFailed(a) ? 0 : 1;
+      const bFailed = isReworkRepoFailed(b) ? 0 : 1;
+      return aFailed - bFailed;
+    });
+    reworkSectionLines.push(
+      "## 返工原分支清单（seedContext.reworkRepos）",
+      "当前任务为**返工续改场景**，以下仓库已有在途特性分支。提交 `multi_repo_submit_plan` 时：",
+      "- 对需要续改的仓库（尤其是标 `[FAILED · 优先定点续改]` 的缺陷仓），**必须**提交 `branchMode: \"checkout-branch\"` 且 `branch: \"<featureBranch>\"`（等价 `--ref <featureBranch>` 检出已有特性分支），**严禁**使用 `\"branch-off\"` 从主干重切新分支；",
+      "- 对标 `[已通过 · 保持不动或按需只读 reference]` 的仓库，如无需改动请勿作为写仓纳入，或仅以 `role: \"reference\"` 只读参考挂载。",
+    );
+    for (const item of sortedReworkRepos) {
+      const failed = isReworkRepoFailed(item);
+      const tag = failed ? "[FAILED · 优先定点续改]" : "[已通过 · 保持不动或按需只读 reference]";
+      const details = [
+        `--ref ${item.featureBranch}`,
+        `branchMode="checkout-branch"`,
+        item.baseBranch?.trim() ? `base=${item.baseBranch.trim()}` : "",
+        item.commitSha?.trim() ? `sha=${item.commitSha.trim()}` : "",
+        item.status?.trim() ? `status=${item.status.trim()}` : "",
+      ].filter(Boolean);
+      reworkSectionLines.push(`- ${tag} \`${item.repo}\`：${details.join("，")}`);
+    }
+  }
+
   const requireServiceMapSource = settings.ai.requireServiceMapSource === true;
   const sourceGuideLines = requireServiceMapSource
     ? [
@@ -562,15 +671,16 @@ export async function buildPlanningInitialPrompt(
     "- 为每个仓库显式标注 `role`：`write`（本次需改代码的写主权仓）、`reference`（仅参考上游契约/协议的只读参考仓，挂载为 detached HEAD 且不建特性分支，可省略 `branch` 或与 `baseBranch` 同名）、`downstream-verify`（下游回归验证仓）；",
     "- 尽可能填充各仓 `serviceMeta`（`serviceCode`、`odinNs`、`owner`、`domain`、`ownedResources`、`upstream`、`downstream`、`openAnomalyCount`）；",
     "- 在提案顶层填写 `releaseOrder`（按上下游拓扑建议的发布顺序）与 `mapSnapshotId`（服务地图快照 ID）。",
-    ...(seedLines.length > 0 ? ["", "## Melos 工单与项目种子上下文（已脱敏）", ...seedLines] : []),
+    ...(reworkSectionLines.length > 0 ? ["", ...reworkSectionLines] : []),
+    ...(seedLines.length > 0 ? ["", "## Melos 工单与项目种子上下文（已脱敏）", sanitizeSecrets(seedLines.join("\n"))] : []),
     "",
     "## 需求正文（已脱敏）",
-    requirementParts.filter(Boolean).join("\n\n"),
+    sanitizeSecrets(requirementParts.filter(Boolean).join("\n\n")),
     "",
     "## 可用仓库与服务目录索引（受限大小）",
-    repoIndex.text,
+    sanitizeSecrets(repoIndex.text),
   ];
-  return sanitizeSecrets(lines.join("\n"));
+  return lines.join("\n");
 }
 
 async function sendInitialWithQueueBehavior(
@@ -880,7 +990,7 @@ export async function startAiSessionPlanning(
   }
 
   const nowIso = nowFn().toISOString();
-  const sanitizedSeedContext = input.seedContext ? sanitizeRecord(input.seedContext) : undefined;
+  const sanitizedSeedContext = input.seedContext ? sanitizeSeedContext(input.seedContext) : undefined;
   const sanitizedReleaseOrder = input.releaseOrder ? input.releaseOrder.map((s) => sanitizeSecrets(s)) : undefined;
   const initialMeta: MultiRepoMeta = MultiRepoMetaSchema.parse({
     version: 1,
@@ -1139,6 +1249,10 @@ export async function submitPlanningProposal(
       };
     });
 
+    const normalizedRepos = applyReworkRepoBranchDefaults(mappedRepos, meta.seedContext?.reworkRepos, {
+      defaultAutoBranch: `feat/${meta.slug}`,
+    });
+
     const parsedReleaseOrder =
       rawInput.releaseOrder !== undefined
         ? ReleaseOrderSchema.parse(rawInput.releaseOrder.map((item) => sanitizeSecrets(item)))
@@ -1151,7 +1265,7 @@ export async function submitPlanningProposal(
     if (
       planSource !== "local_index" &&
       !parsedMapSnapshotId &&
-      mappedRepos.every((repo) => !repo.serviceMeta)
+      normalizedRepos.every((repo) => !repo.serviceMeta)
     ) {
       sourceWarnings.push(
         "已申报来源为服务地图/本体，但缺失 mapSnapshotId 与各仓 serviceMeta，建议补充快照 ID 或服务元数据以便审阅溯源",
@@ -1172,7 +1286,7 @@ export async function submitPlanningProposal(
       slug: meta.slug,
       workspaceKind: "multi",
       workspaceKindLockedMulti: true,
-      repos: mappedRepos,
+      repos: normalizedRepos,
       globalBlockingIssues: [],
       warnings: dedupedWarnings,
       ...(meta.melosIssueId ? { melosIssueId: meta.melosIssueId } : {}),
@@ -1684,6 +1798,9 @@ async function runBatchAttachInBackground(
           },
           (attempt) => {
             task.attempts.push(attempt);
+          },
+          {
+            signal: task.abortController.signal,
           },
         );
       }

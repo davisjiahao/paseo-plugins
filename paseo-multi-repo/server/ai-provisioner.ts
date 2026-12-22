@@ -1305,7 +1305,8 @@ export async function runAiProvisionJob( // 执行一次完整的 AI 工作区�
             (attempt) => { // 在排他建 ref 成功后、worktree add 前即刻登记尝试记录用于逆序回滚
               attempts.push(attempt); // 登记回滚清单
             }, // 结束 onAttempt
-            { // 透传测试屏障钩子
+            { // 透传测试屏障钩子与取消信号
+              signal: jobAbortController.signal,
               ...(deps.onBeforeExclusiveBranchCreate ? { onBeforeExclusiveBranchCreate: deps.onBeforeExclusiveBranchCreate } : {}), // 排他建 ref 前屏障
               ...(deps.onBeforeWorktreeAdd ? { onBeforeWorktreeAdd: deps.onBeforeWorktreeAdd } : {}), // worktree add 前屏障
             }, // 结束 hooks
