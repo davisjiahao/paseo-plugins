@@ -1,0 +1,305 @@
+docs/research/2026-12-02-continuous-handoff-feasibility.md
+  s_f0cdbd73e99355::t_435a74aa1f758c 1-99
+docs/specs/paseo-control-center-provider-quick-setup/01-prd.md
+  s_bd0f25363422de::t_81cc3f04f955f1 1-40
+docs/specs/paseo-control-center-provider-quick-setup/02-impact-analysis.md
+  s_f0cdbd73e99355::t_657b3824c88e51 1-29
+docs/specs/paseo-control-center-provider-quick-setup/03-tech-spec.md
+  s_bd0f25363422de::t_948a563e721565 1-38
+docs/specs/paseo-control-center-provider-quick-setup/04-test-plan.md
+  s_4e3a32ea8dbd8b::t_181f788d5e15f5 1-255
+docs/specs/paseo-control-center-provider-quick-setup/README.md
+  s_4e3a32ea8dbd8b::t_39ea8b043510e2 1-12
+docs/specs/paseo-control-center-provider-quick-setup/SPEC.md
+  s_f0cdbd73e99355::t_b1442d4a35c98d 1-25
+docs/specs/paseo-control-center-provider-quick-setup/catalog-baseline.md
+  s_4e3a32ea8dbd8b::t_fd4b80ba980ad7 1-16
+docs/specs/paseo-control-center-provider-quick-setup/tickets/01-presets.md
+  s_4e3a32ea8dbd8b::t_e17ccaba3a8b2a 1-10
+docs/specs/paseo-control-center-provider-quick-setup/tickets/02-discovery.md
+  s_c21d2f3833ad0d::t_41f23975c5e076 1-9
+docs/specs/paseo-control-center-provider-quick-setup/tickets/03-import.md
+  s_f0cdbd73e99355::t_9644ffa8b174d7 1-9
+docs/specs/paseo-control-center-provider-quick-setup/tickets/04-acceptance-fixes.md
+  s_4e3a32ea8dbd8b::t_9a5949f99b39e7 1-28
+docs/specs/paseo-control-center-provider-quick-setup/tickets/05-final-acceptance-fixes.md
+  s_f0cdbd73e99355::t_0d64fe7204f4a5 1-46
+docs/specs/paseo-control-center-quick-import/01-prd.md
+  s_eb0b16ce376415::t_efa27c76718949 1-36
+docs/specs/paseo-control-center-quick-import/02-impact-analysis.md
+  s_eb0b16ce376415::t_d249e491c9beb2 1-17
+docs/specs/paseo-control-center-quick-import/03-tech-spec.md
+  s_eb0b16ce376415::t_ee21320795bca3 1-40
+docs/specs/paseo-control-center-quick-import/04-test-plan.md
+  s_4e3a32ea8dbd8b::t_7758303b7f20fd 1-209
+docs/specs/paseo-control-center-quick-import/README.md
+  s_4e3a32ea8dbd8b::t_901ec0c34a95c3 1-8
+docs/specs/paseo-control-center-quick-import/SPEC.md
+  s_eb0b16ce376415::t_32bb41ab052595 1-10
+docs/specs/paseo-control-center-quick-import/tickets/01-shell-mcp.md
+  s_eb0b16ce376415::t_cdd32b27b30c65 1-17
+docs/specs/paseo-control-center-quick-import/tickets/02-provider-import.md
+  s_eb0b16ce376415::t_7af5f32947ada1 1-19
+docs/specs/paseo-control-center-quick-import/tickets/03-acceptance-fixes.md
+  s_bd0f25363422de::t_3071521e97544c 1-28
+docs/specs/paseo-control-center/04-test-plan.md
+  s_033b2b22984d6e::t_55517252221aba 1-547
+docs/specs/paseo-control-center/HANDOFF-EXECUTION.md
+  s_bff796d432a1fe::t_83371820a40d74 1-23
+docs/specs/paseo-control-center/HANDOFF-PHASE2.md
+  s_1737b684a40ea6::t_a6a0601213f0da 1-28
+docs/specs/paseo-control-center/HANDOFF.md
+  s_77bff8560bca46::t_a4b8a4f57b61ae 1-30
+docs/specs/paseo-control-center/README.md
+  s_033b2b22984d6e::t_ed9cc243689436 1-107
+docs/specs/paseo-control-center/SPEC.md
+  s_033b2b22984d6e::t_2d61d05c0d9bc6 1-46
+docs/specs/paseo-control-center/adr/0001-embedded-ts-llm-gateway.md
+  s_416512eebb14b5::t_4957f7add3e157 1-21
+docs/specs/paseo-control-center/adr/0002-embedded-ts-mcp-hub.md
+  s_416512eebb14b5::t_636427c4ce0d45 1-21
+docs/specs/paseo-control-center/adr/0003-t0-foundation-and-parallel-delivery.md
+  s_416512eebb14b5::t_f2f59c700e9a68 1-20
+docs/specs/paseo-control-center/tickets/01-t0-foundation.md
+  s_033b2b22984d6e::t_fcdc2014f88531 1-37
+docs/specs/paseo-control-center/tickets/02-m1-providers-gateway.md
+  s_033b2b22984d6e::t_b6cb460ff84665 1-31
+docs/specs/paseo-control-center/tickets/03-m2-mcp-hub.md
+  s_033b2b22984d6e::t_f3f5eb5552a297 1-31
+docs/specs/paseo-control-center/tickets/04-m3-skills.md
+  s_033b2b22984d6e::t_50d84fdd645d0d 1-28
+docs/specs/paseo-control-center/tickets/05-m4-hooks-retirement.md
+  s_033b2b22984d6e::t_9b76dfe922da3d 1-30
+docs/specs/paseo-control-center/tickets/06-m5-integration-e2e-cr.md
+  s_033b2b22984d6e::t_a436111ecebaa3 1-28
+session-dock/docs/e2e/main-header-metrics/a-desktop-light-running.json
+  s_b909ed09d7cdea::t_554d3cb01fc7b2 1-538
+session-dock/docs/e2e/main-header-metrics/b-desktop-dark-idle-metadata.json
+  s_b909ed09d7cdea::t_48d3da8f1cf984 1-309
+session-dock/docs/e2e/main-header-metrics/b-desktop-dark-idle.json
+  s_b909ed09d7cdea::t_f0e43e98ee61e9 1-261
+session-dock/docs/e2e/main-header-metrics/b-desktop-dark-restarted.json
+  s_b909ed09d7cdea::t_0136a948108f1a 1-261
+session-dock/docs/e2e/main-header-metrics/bundle-fingerprint.json
+  s_b909ed09d7cdea::t_573c932a53260c 1-8
+session-dock/docs/e2e/main-header-metrics/c-desktop-zero-children.json
+  s_b909ed09d7cdea::t_ad69e638519639 1-241
+session-dock/docs/e2e/main-header-metrics/d-narrow-alerts.json
+  s_b909ed09d7cdea::t_24eaf49548a588 1-320
+session-dock/docs/e2e/main-header-metrics/e-mobile-alerts.json
+  s_b909ed09d7cdea::t_9c83e99b88c251 1-320
+session-dock/docs/e2e/main-header-metrics/e-mobile-clicks.json
+  s_b909ed09d7cdea::t_1d00da4af5bec7 1-5
+session-dock/docs/e2e/main-header-metrics/e2e-runner-report.json
+  s_b909ed09d7cdea::t_7c48d73fa9b39b 1-1866
+session-dock/docs/e2e/main-header-metrics/e2e.config.mjs
+  s_e811f685896e8b::t_f25150de3a00ef 1-14
+session-dock/docs/e2e/main-header-metrics/f1-context-only.json
+  s_b909ed09d7cdea::t_672f5aadea9fc8 1-222
+session-dock/docs/e2e/main-header-metrics/f2-no-metrics.json
+  s_b909ed09d7cdea::t_0a99fb476b4e31 1-183
+session-dock/docs/e2e/main-header-metrics/fixture.mts
+  s_033b2b22984d6e::t_a403aeab32d202 1-125
+session-dock/docs/e2e/main-header-metrics/main-header.e2e.mjs
+  s_033b2b22984d6e::t_bd8a219ac8e3d7 1-296
+session-dock/docs/e2e/main-header-metrics/qa-findings.json
+  s_e811f685896e8b::t_97d7fc15c11a81 1-16
+session-dock/docs/e2e/main-header-metrics/qa-recheck-report.md
+  s_033b2b22984d6e::t_da8b945b75a9f7 1-61
+session-dock/docs/e2e/main-header-metrics/qa-recheck-snapshot.md
+  s_033b2b22984d6e::t_ae77fa4329d482 1-7
+session-dock/docs/e2e/main-header-metrics/qa-report.md
+  s_e811f685896e8b::t_5ac04fa603c5a2 1-186
+session-dock/docs/e2e/main-header-metrics/qa-snapshot.md
+  s_e811f685896e8b::t_2e7f7317557fef 1-7
+session-dock/docs/e2e/main-header-metrics/qa-tests.json
+  s_e811f685896e8b::t_31df047b54348e 1-33
+session-dock/docs/e2e/main-header-metrics/run-e2e.mjs
+  s_e811f685896e8b::t_9c980f9575909b 1-135
+session-dock/docs/e2e/main-header-metrics/tracked-diff-before.sha256
+  s_e811f685896e8b::t_9cb55e507b9e2e 1
+session-dock/docs/e2e/ui-polish/02-desktop-light.json
+  s_1737b684a40ea6::t_b5c8c76e5a6839 1-280
+session-dock/docs/e2e/ui-polish/02d-three.json
+  s_1737b684a40ea6::t_aa46d3ce033bdd 1-224
+session-dock/docs/e2e/ui-polish/02g-fake-main.json
+  s_1737b684a40ea6::t_aace41d1a15ee5 1-255
+session-dock/docs/e2e/ui-polish/03-scroll-refresh.json
+  s_1737b684a40ea6::t_ef3791c00ebc44 1-1435
+session-dock/docs/e2e/ui-polish/04a-late.json
+  s_1737b684a40ea6::t_3fd47210391034 1-306
+session-dock/docs/e2e/ui-polish/04b-premount.json
+  s_1737b684a40ea6::t_9ffb7f05272d61 1-299
+session-dock/docs/e2e/ui-polish/04c-rapid.json
+  s_1737b684a40ea6::t_45998de80a2871 1-102
+session-dock/docs/e2e/ui-polish/04d-high-collapse.json
+  s_1737b684a40ea6::t_b6b08699cddc25 1-306
+session-dock/docs/e2e/ui-polish/05a-dark.json
+  s_1737b684a40ea6::t_ce9fb1e2715297 1-442
+session-dock/docs/e2e/ui-polish/05b-mobile.json
+  s_1737b684a40ea6::t_b2d21f1023b3a9 1-591
+session-dock/docs/e2e/ui-polish/06-screenshots.exit
+  s_1737b684a40ea6::t_84078f25fcdaec 1
+session-dock/docs/e2e/ui-polish/baseline.exit
+  s_bbc89f20db51bf::t_46842525aa0e06 1
+session-dock/docs/e2e/ui-polish/bundle-fingerprint.json
+  s_1737b684a40ea6::t_ede84b0cd98cbf 1-11
+session-dock/docs/e2e/ui-polish/e2e-focused-report.json
+  s_64f5fdbd5a3a17::t_7b03b307667ce9 1-327
+session-dock/docs/e2e/ui-polish/e2e-runner-report.json
+  s_1737b684a40ea6::t_e4da5cb3c0c241 1-2247
+session-dock/docs/e2e/ui-polish/e2e.config.mjs
+  s_bbc89f20db51bf::t_1d4124ce7f70f7 1-14
+session-dock/docs/e2e/ui-polish/e2e.exit
+  s_1737b684a40ea6::t_06975ffee5c9b4 1
+session-dock/docs/e2e/ui-polish/failure-traces/ui-polish-5b-390-844-chromium-a07dade7c2bd1666/trace.md
+  s_64f5fdbd5a3a17::t_f16a645af429a0 1-16
+session-dock/docs/e2e/ui-polish/fixture.tsx
+  s_bbc89f20db51bf::t_ce6e2eb768207e 1-165
+session-dock/docs/e2e/ui-polish/native-host.mjs
+  s_bbc89f20db51bf::t_8851d51d5fe76d 1-10
+session-dock/docs/e2e/ui-polish/paseo-host.mjs
+  s_bbc89f20db51bf::t_25ee30d4e3b6ff 1-20
+session-dock/docs/e2e/ui-polish/qa-head-after.txt
+  s_1737b684a40ea6::t_c1c04cfbbbda90 1
+session-dock/docs/e2e/ui-polish/qa-head-before.txt
+  s_bbc89f20db51bf::t_02d67d268ec43a 1
+session-dock/docs/e2e/ui-polish/qa-report.md
+  s_1737b684a40ea6::t_2d7abe1553b3d9 1-78
+session-dock/docs/e2e/ui-polish/qa-snapshot.md
+  s_1737b684a40ea6::t_0e1d46409792cc 1-7
+session-dock/docs/e2e/ui-polish/run-e2e.mjs
+  s_bbc89f20db51bf::t_55d87108a5bae8 1-157
+session-dock/docs/e2e/ui-polish/source-after.sha256
+  s_1737b684a40ea6::t_3794835a450d76 1
+session-dock/docs/e2e/ui-polish/source-before.sha256
+  s_bbc89f20db51bf::t_182ad63133e72c 1
+session-dock/docs/e2e/ui-polish/source-files-after.sha256
+  s_1737b684a40ea6::t_28ee3ce64d2658 1-42
+session-dock/docs/e2e/ui-polish/source-files-before.sha256
+  s_bbc89f20db51bf::t_755eb10643a53d 1-42
+session-dock/docs/e2e/ui-polish/source-verification.exit
+  s_1737b684a40ea6::t_4334fb547170a2 1
+session-dock/docs/e2e/ui-polish/ui-polish.e2e.mjs
+  s_bbc89f20db51bf::t_f5274f4e0c990e 1-413
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6cf9c82efcca3267e36a378c7d6e2bde2ceb13d7",
+  "prompts": {},
+  "sessions": {
+    "s_033b2b22984d6e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d6bcd56b-e235-4a8a-bca7-ee73f6855d07",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_1737b684a40ea6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "84ee4cc4-1c1b-4382-be1f-f2b6a79b7db2",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_416512eebb14b5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e1afaf21-7bfc-452c-975c-aba1bc4f15f1",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_4e3a32ea8dbd8b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a4250774-f968-4e50-bf09-ce46e7e8f40d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_64f5fdbd5a3a17": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9b04af1d-3d87-4540-abc4-740f29c48592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_77bff8560bca46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d1ff8256-69bd-4bc3-9cfc-c77a3340f78e",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_b909ed09d7cdea": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ee7f06af-7daa-4f95-98b6-04aa527ed4e6",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bbc89f20db51bf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d8e2ccb7-d66e-4782-a480-18f590dc210f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bd0f25363422de": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eec5bfef-a784-4d73-afd3-49c63497f69f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_bff796d432a1fe": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1351460d-b79a-44bf-a9f8-c67cd342f450",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_c21d2f3833ad0d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92a4f3b2-36d3-4ba4-b834-51f4ca82ddfe",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_e811f685896e8b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8cb0e7aa-29ee-4a6d-acb8-7060b2685fed",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_eb0b16ce376415": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6b1710f8-fc16-4242-af4f-64e24428a237",
+        "model": "gemini-4-hydrogen-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_f0cdbd73e99355": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8487071a-3b61-43f2-852e-9b8a90c2d3e0",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
