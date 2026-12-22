@@ -108,7 +108,7 @@ function makeSubagent(index: number, overrides: Partial<SubagentSnapshotLike> = 
   return {
     id: `c0${index}`,
     title: `子任务 ${index}`,
-    status: index === 1 ? "running" : "idle",
+    status: "running",
     provider: "openai",
     model: "gpt-5.4",
     thinkingOptionId: "medium",
@@ -488,7 +488,7 @@ test("MOB001-T09: 锁存态、Host 失联只读、忽略告警/阻塞展开持�
       closed = true;
     },
     mainAgent: makeMainAgent(),
-    subagents: [makeSubagent(1, { status: "idle" })],
+    subagents: [makeSubagent(1, { status: "error" })],
     monitorSnapshot: makeMonitorSnapshot(),
     hostConnected: false,
     archivingIds: new Set(["c01"]),
@@ -800,7 +800,7 @@ test("CR P1-5 回归: 经 contribute 正式入口桩化 useHosts() online -> off
               {
                 agent: makeSubagent(2, {
                   id: "c02",
-                  status: "idle",
+                  status: "error",
                 }),
               },
             ],

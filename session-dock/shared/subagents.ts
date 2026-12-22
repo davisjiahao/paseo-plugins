@@ -79,7 +79,7 @@ export function isEligibleDockParent(
   );
 }
 
-/** 筛选归属指定父 Agent 的未归档、非 background 子 Agent。 */
+/** 筛选归属指定父 Agent 的活跃子 Agent，正常完成态自动从 Dock 列表移除。 */
 export function filterSubagents<T extends SubagentSnapshotLike>(
   agents: readonly T[],
   parentAgentId: string,
@@ -91,6 +91,11 @@ export function filterSubagents<T extends SubagentSnapshotLike>(
     if (agent.id === targetParentId) return false;
     if (agent.archivedAt) return false;
     if (agent.background) return false;
+    // 原因：完成态子会话不再占用当前会话 Dock，失败/待审批等需要关注的 idle 保留；业务背景：恢复「完成后自动隐藏」约定，避免历史子任务长期堆积。
+    const completed =
+      agent.status === "closed" ||
+      (agent.status === "idle" && (!agent.requiresAttention || agent.attentionReason === "finished"));
+    if (completed) return false;
     return resolveParentAgentId(agent) === targetParentId;
   });
 }

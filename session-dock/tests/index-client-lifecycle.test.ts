@@ -631,10 +631,10 @@ test("CR P1-1 (2): Agent 列表 remove 与本地归档删除子 Agent 后立即�
     assert.equal(baseHarness.getActiveSubscriptions("child-remove"), 0);
     assert.equal(baseHarness.getUnsubscribeCount("child-remove"), 1);
 
-    // 2) child-archive 转为 idle（保留 looping 告警 -> 触发展开与归档按钮）后点击本地归档，必须立即清理监控槽
+    // 2) child-archive 转为 error（保留 looping 告警 -> 触发展开与归档按钮）后点击本地归档，必须立即清理监控槽
     baseHarness.emitAgentUpdate({
       kind: "upsert",
-      agent: makeAgent("child-archive", { parentAgentId: "main-1", status: "idle" }),
+      agent: makeAgent("child-archive", { parentAgentId: "main-1", status: "error" }),
     });
     await flushMicrotasks();
     runner.render(pill1.icon, makeIconProps("main-1"));
@@ -650,7 +650,7 @@ test("CR P1-1 (2): Agent 列表 remove 与本地归档删除子 Agent 后立即�
     pillUpdates.length = 0;
     baseHarness.emitAgentUpdate({
       kind: "upsert",
-      agent: makeAgent("child-archive", { parentAgentId: "main-1", status: "idle" }),
+      agent: makeAgent("child-archive", { parentAgentId: "main-1", status: "error" }),
     });
     assert.equal(pillUpdates.some((u) => u.label?.includes("告警")), false);
 
@@ -1695,13 +1695,13 @@ test("模块1：toggleCollapsed 未挂载防状态反转且 reconcilePills 对�
     const persisted = JSON.parse(persistedRaw) as { manualState: string };
     assert.equal(persisted.manualState, "expanded", "未挂载时点击展开态胶囊不得反转为 collapsed");
 
-    // 3) 当子 Agent 变为 idle 导致 label 变化（1 个运行中 -> 1 个子 Agent），应精确调用 1 次 existing.update
+    // 3) 子 Agent 完成后自动隐藏，主会话胶囊回到主会话状态标签
     harness.emitAgentUpdate({
       kind: "upsert",
       agent: makeAgent(childId, { parentAgentId: mainId, status: "idle", updatedAt: "2026-12-01T10:00:08.000Z" }),
     });
     assert.equal(updatePayloads.length, 1);
-    assert.equal(updatePayloads[0]?.label, "1 个子 Agent");
+    assert.equal(updatePayloads[0]?.label, "运行中");
   } finally {
     disposePlugin();
     (globalThis as Record<string, unknown>).localStorage = origLocalStorage;
@@ -2107,7 +2107,6 @@ test("index.client 集成：alertAgentIds 仅置顶运行中高危/活跃阻塞�
       "sub-run-ok",
       "sub-run-test-failed",
       "sub-error",
-      "sub-finished-after-fail",
     ]);
   } finally {
     runner.unmount();

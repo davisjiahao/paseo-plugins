@@ -44,12 +44,12 @@ function makeAgent(overrides: Partial<SubagentSnapshotLike> & { id: string }): S
   };
 }
 
-test("filterSubagents matches parentAgentId or label and excludes archived/background/self", () => {
+test("filterSubagents matches active parentAgentId or label and excludes archived/completed/background/self", () => {
   const parentId = "parent-1";
   const agents: SubagentSnapshotLike[] = [
     makeAgent({ id: parentId }),
-    makeAgent({ id: "child-direct", parentAgentId: parentId }),
-    makeAgent({ id: "child-label", labels: { [PARENT_AGENT_ID_LABEL]: parentId } }),
+    makeAgent({ id: "child-direct", parentAgentId: parentId, status: "running" }),
+    makeAgent({ id: "child-label", labels: { [PARENT_AGENT_ID_LABEL]: parentId }, status: "running" }),
     makeAgent({ id: "child-archived", parentAgentId: parentId, archivedAt: "2026-11-27T10:05:00.000Z" }),
     makeAgent({ id: "child-background", parentAgentId: parentId, background: true }),
     makeAgent({ id: "child-other-parent", parentAgentId: "parent-2" }),
@@ -62,8 +62,8 @@ test("filterSubagents matches parentAgentId or label and excludes archived/backg
   );
 });
 
-// 原因：覆盖「待审批/高危告警(0) -> 运行中(1) -> 失败(2) -> 已结束(3)」四档排序矩阵、createdAt/id 兜底与归档过滤；业务背景：修复已完成未读提醒与失败子 Agent 误排在运行中之前；影响范围：tests/subagents.test.ts。
-test("getSubagentDockList sorts attention/alert(0) -> running/initializing(1) -> error(2) -> idle/closed(3) with time & id fallback", () => {
+// 原因：覆盖完成态自动隐藏、待审批/高危告警(0) -> 运行中(1) -> 失败(2) 排序、createdAt/id 兜底与归档过滤；业务背景：恢复完成子 Agent 不占用当前 Dock 的约定并保留异常处理入口；影响范围：tests/subagents.test.ts。
+test("getSubagentDockList hides completed children and sorts active states with time & id fallback", () => {
   const parentId = "parent-1";
   const agents: SubagentSnapshotLike[] = [
     makeAgent({
@@ -153,7 +153,7 @@ test("getSubagentDockList sorts attention/alert(0) -> running/initializing(1) ->
     }),
   ];
 
-  // 无告警集合：待审批/未标明需关注(0) -> 运行中/启动中(1) -> 失败(2) -> 已结束含未读完成提醒(3)
+  // 无告警集合：待审批/未标明需关注(0) -> 运行中/启动中(1) -> 失败(2)，完成态不进入 Dock
   const sortedWithoutAlerts = getSubagentDockList(agents, parentId);
   assert.deepEqual(
     sortedWithoutAlerts.map((item) => item.id),
@@ -166,9 +166,6 @@ test("getSubagentDockList sorts attention/alert(0) -> running/initializing(1) ->
       "error-new",
       "idle-reason-error",
       "error-old",
-      "idle-finished-unread",
-      "closed-mid",
-      "idle-old",
     ],
   );
 
@@ -187,9 +184,6 @@ test("getSubagentDockList sorts attention/alert(0) -> running/initializing(1) ->
       "error-new",
       "idle-reason-error",
       "error-old",
-      "idle-finished-unread",
-      "closed-mid",
-      "idle-old",
     ],
   );
 
