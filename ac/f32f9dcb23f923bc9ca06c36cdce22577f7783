@@ -1,0 +1,25 @@
+session-dock/tests/index-client-lifecycle.test.ts
+  s_4f13d91b14fb28::t_a0249b72238a4a 634,637,653,1698,1704
+session-dock/shared/subagents.ts
+  s_4f13d91b14fb28::t_0aa33ea78e7307 82,94-98
+session-dock/tests/subagents.test.ts
+  s_4f13d91b14fb28::t_69c0e7d92a5f82 47,51-52,65-66,156
+session-dock/tests/native-sheet-and-pill.test.ts
+  s_4f13d91b14fb28::t_fe5d01f44fa752 111,491,803
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "acf32f9dcb23f923bc9ca06c36cdce22577f7783",
+  "prompts": {},
+  "sessions": {
+    "s_4f13d91b14fb28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29d16-0489-7161-8fb7-bb7efe54a4d3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
