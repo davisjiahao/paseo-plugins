@@ -142,6 +142,9 @@ export function sanitizePlanningError(err: unknown, fallback: string): string {
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
     .replace(/((?:token|secret|password|api[-_]?key)\s*[:=]\s*)(["']?)[^\s"',;]+/gi, "$1$2[REDACTED]")
     .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^Request failed:\s*/i, "")
+    .replace(/\s*requestType=[\w.]+\s+code=[\w.-]+\s*$/i, "")
     .trim();
   if (!cleaned) return fallback;
   return cleaned.length > 180 ? `${cleaned.slice(0, 180)}…` : cleaned;

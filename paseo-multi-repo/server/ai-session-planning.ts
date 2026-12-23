@@ -1257,7 +1257,14 @@ export async function startAiSessionPlanning(
       });
 
       if (finalMeta) {
-        registry.emit(buildProgressEventFromMeta(workspaceId, "session_updated", finalMeta, nowFn().toISOString()));
+        const settledIso = nowFn().toISOString();
+        registry.emit(buildProgressEventFromMeta(workspaceId, "session_updated", finalMeta, settledIso));
+        emitWorkspaceTopologyChanged({
+          workspaceId,
+          action: "created",
+          repoCount: finalMeta.repos.length,
+          updatedAt: settledIso,
+        });
       }
     } finally {
       registry.activePlanningCreates.delete(workspaceId);

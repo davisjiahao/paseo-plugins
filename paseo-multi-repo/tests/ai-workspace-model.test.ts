@@ -338,6 +338,27 @@ test("3. 36px 进度条取消、终态自动消失与失败条重试/回退/错�
   assert.equal(sessionFailAction.errorText.includes("sk-test-9876543210"), false);
 
   assert.equal(sanitizePlanningError("", "默认报错"), "默认报错");
+  assert.equal(
+    sanitizePlanningError(
+      new Error(
+        "Request failed: [MELOS_KICKOFF_UNAVAILABLE] 当前宿主未连接 Melos 服务 requestType=multi_repo.retry_planning_session code=INTERNAL_ERROR",
+      ),
+      "默认报错",
+    ),
+    "[MELOS_KICKOFF_UNAVAILABLE] 当前宿主未连接 Melos 服务",
+  );
+  assert.equal(
+    sanitizePlanningError(
+      "Request failed: 调用异常 Bearer top_secret_xyz requestType=plugin.rpc code=E_FAIL",
+      "默认报错",
+    ),
+    "调用异常 Bearer [REDACTED]",
+  );
+  assert.equal(
+    sanitizePlanningError("Request failed:  requestType=a.b code=ERR", "默认报错"),
+    "默认报错",
+  );
+  assert.equal(sanitizePlanningError("普通业务错误：请检查分支名", "默认报错"), "普通业务错误：请检查分支名");
 });
 
 test("4. 实时订阅与并发 RPC 竞态协调：迟到旧回包绝不覆盖 completed 终态，跨仓事件严格隔离", () => {
