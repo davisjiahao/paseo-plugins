@@ -1,3 +1,4 @@
+import "./isolate-bridges";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";

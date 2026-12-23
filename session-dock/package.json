@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test tests/*.test.ts"
+    "test": "node --import tsx --import ./tests/isolate-bridges.ts --test tests/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.17.5",
