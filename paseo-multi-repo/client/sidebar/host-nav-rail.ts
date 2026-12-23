@@ -5,6 +5,7 @@ const DIVIDER_SELECTOR = '[data-testid="sidebar-nav-separator"]';
 const RAIL_SELECTOR = '[data-testid="global-nav-icon-rail"]';
 const RESIZE_HANDLE_SELECTOR = '[data-testid="left-sidebar-resize-handle"]';
 const HEADER_SELECTOR = '[data-testid="composer-dock-header"]';
+const MENU_BUTTON_SELECTOR = '[data-testid="menu-button"]';
 
 /** 与 host-nav-collapse.ts 共享唯一 style 节点与 html 属性，彻底消除双 <style> 互盖冲突。 */
 export const UNIFIED_HOST_NAV_STYLE_ID = "paseo-multi-repo-host-nav-collapse-style";
@@ -21,12 +22,15 @@ export const RAIL_HEADER_INSET_ATTR = "data-paseo-multi-repo-rail-header-inset";
 export const RAIL_HEADER_LEFT_INSET_VAR = "--paseo-mr-header-left-inset";
 export const SIDEBAR_BASE_WIDTH_VAR = "--paseo-mr-base-w";
 export const GLOBAL_NAV_RAIL_WIDTH = 40;
-/** 对齐 Paseo Desktop 原生 macOS 交通灯安全占位（x=16..68 安全宽 78px，顶栏高 45px）。 */
+/** 对齐 Paseo Desktop 原生 macOS 交通灯安全占位（x=16..68 安全宽 78px，顶栏高 45px，水平内边距 12px）。 */
 export const MAC_TRAFFIC_LIGHT_SAFE_WIDTH = 78;
 export const MAC_TRAFFIC_LIGHT_SAFE_HEIGHT = 45;
+export const HOST_HEADER_HORIZONTAL_PADDING = 12;
+/** 浮于窗口左上角的宿主侧栏开关按钮（WindowSidebarMenuToggle / menu-button）与后续标题间的标准间距。 */
+export const FLOATING_MENU_BUTTON_GAP = 8;
 /** rail-only 模式下 40px 竖栏顶部避让（45px 交通灯顶栏 + 8px 竖栏原生上边距，展开/收起切换零跳动）。 */
 export const MAC_RAIL_TOP_INSET = MAC_TRAFFIC_LIGHT_SAFE_HEIGHT + 8;
-/** rail-only 模式下右侧主区顶栏默认横向补差（78px - 40px = 38px，叠加宿主 12px 恰对齐原生 90px）。 */
+/** rail-only 模式下右侧主区顶栏默认横向补差（无浮窗开关时 78 - 40 = 38px；有浮窗开关时按实测 menu-button.right + 8 动态计算）。 */
 export const MAC_RAIL_HEADER_LEFT_COMPENSATION = MAC_TRAFFIC_LIGHT_SAFE_WIDTH - GLOBAL_NAV_RAIL_WIDTH;
 
 const LEGACY_RAIL_STYLE_ID = "paseo-multi-repo-host-nav-rail-style";
@@ -100,6 +104,7 @@ export interface RailDomElement {
   getBoundingClientRect?(): {
     readonly width: number;
     readonly height: number;
+    readonly top?: number;
     readonly left?: number;
     readonly right?: number;
   };
@@ -773,12 +778,44 @@ function ensureUnifiedHideStyle(doc: RailDocumentLike): void {
 }
 
 /**
+ * 探测 Paseo 桌面端挂在窗口根节点左上角的浮动侧栏切换按钮（WindowSidebarMenuToggle / `[data-testid="menu-button"]`）右边界。
+ * 在 macOS 非全屏态下，该按钮浮在红黄绿交通灯右侧（典型 x ≈ 82..110px），若仅避让 78px 交通灯，右侧「Work Hub」标题会直接撞上该按钮。
+ */
+function findFloatingTopLeftMenuButtonRight(
+  doc: RailDocumentLike,
+  shellEl: RailDomElement,
+): number | null {
+  const buttons = doc.body?.querySelectorAll?.(MENU_BUTTON_SELECTOR);
+  if (!buttons) return null;
+  let maxRight: number | null = null;
+  for (const btn of Array.from(buttons)) {
+    if (isElementInsideShell(btn, shellEl)) continue;
+    const rect = typeof btn.getBoundingClientRect === "function" ? btn.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+    if (typeof rect.top === "number" && Number.isFinite(rect.top) && rect.top >= MAC_TRAFFIC_LIGHT_SAFE_HEIGHT + 16) {
+      continue;
+    }
+    const right =
+      typeof rect.right === "number" && Number.isFinite(rect.right)
+        ? rect.right
+        : typeof rect.left === "number" && Number.isFinite(rect.left)
+          ? rect.left + rect.width
+          : null;
+    if (right !== null && right > GLOBAL_NAV_RAIL_WIDTH && right < 220) {
+      maxRight = maxRight === null ? right : Math.max(maxRight, right);
+    }
+  }
+  return maxRight;
+}
+
+/**
  * 收集 `rail-only` + macOS 原生交通灯可见态下被横向跨界遮挡的右侧主区顶栏及其精确补差像素：
  * - 跳过侧栏外壳内部节点；
+ * - 目标内容起始 X = `max(78 + 12, 实测浮动 menu-button.right + 8)`（同时完整让开红黄绿交通灯与紧邻其右的宿主侧栏开关按钮）；
  * - 若元素具备实测 `rect.left`：
- *   1) 处于 `(10, 78)` 区间直接按 `78 - Math.round(rect.left)` 计算精确补差；
- *   2) 若侧栏外壳正处于从 319px 收窄到 40px 的过渡帧（`|rect.left - shellRight| <= 16` 且 `shellRight >= 30`），仍识别为紧邻主区顶栏并给默认补差 `38px`，避免过渡结束后漏标；
- *   3) 排除 `left >= 78` 且远离侧栏的右侧分屏顶栏，以及 `left <= 10`（宿主已自避让）的收起态；
+ *   1) 处于 `(10, targetStartX)` 区间直接按 `targetStartX - Math.round(rect.left) - 12` 计算精确补差；
+ *   2) 若侧栏外壳正处于从 319px 收窄到 40px 的过渡帧（`|rect.left - shellRight| <= 16` 且 `shellRight >= 30`），按最终 `40px` 位置预计算补差，避免过渡结束后漏标；
+ *   3) 排除远离侧栏的右侧分屏顶栏，以及 `left <= 10`（宿主已自避让）的收起态；
  * - 无 `rect.left` 的轻量替身回退默认补差 `38px`。
  */
 function collectRailInsetHeaderTargets(
@@ -788,6 +825,11 @@ function collectRailInsetHeaderTargets(
   const targets = new Map<RailDomElement, number>();
   const headers = doc.body?.querySelectorAll?.(HEADER_SELECTOR);
   if (!headers) return targets;
+  const floatingMenuBtnRight = findFloatingTopLeftMenuButtonRight(doc, shellEl);
+  const targetContentStartX = Math.max(
+    MAC_TRAFFIC_LIGHT_SAFE_WIDTH + HOST_HEADER_HORIZONTAL_PADDING,
+    floatingMenuBtnRight !== null ? Math.ceil(floatingMenuBtnRight) + FLOATING_MENU_BUTTON_GAP : 0,
+  );
   const shellRect = typeof shellEl.getBoundingClientRect === "function" ? shellEl.getBoundingClientRect() : null;
   const shellRight =
     typeof shellRect?.right === "number" && Number.isFinite(shellRect.right)
@@ -801,20 +843,27 @@ function collectRailInsetHeaderTargets(
     const left = rect?.left;
     if (typeof left === "number" && Number.isFinite(left)) {
       if (left <= 10) continue;
-      if (left < MAC_TRAFFIC_LIGHT_SAFE_WIDTH) {
-        const compensation = Math.max(0, MAC_TRAFFIC_LIGHT_SAFE_WIDTH - Math.round(left));
+      if (left < targetContentStartX) {
+        const compensation = Math.max(0, targetContentStartX - Math.round(left) - HOST_HEADER_HORIZONTAL_PADDING);
         if (compensation > 0) {
           targets.set(el, compensation);
         }
         continue;
       }
-      // 侧栏正从展开宽过渡到 40px 时，紧贴侧栏右缘的主顶栏仍需立即标记默认补差
+      // 侧栏正从展开宽过渡到 40px 时，紧贴侧栏右缘的主顶栏仍需立即按最终 40px 位置计算补差
       if (shellRight !== null && shellRight >= 30 && Math.abs(left - shellRight) <= 16) {
-        targets.set(el, MAC_RAIL_HEADER_LEFT_COMPENSATION);
+        const compensation = Math.max(0, targetContentStartX - GLOBAL_NAV_RAIL_WIDTH - HOST_HEADER_HORIZONTAL_PADDING);
+        if (compensation > 0) {
+          targets.set(el, compensation);
+        }
       }
       continue;
     }
-    targets.set(el, MAC_RAIL_HEADER_LEFT_COMPENSATION);
+    const fallbackCompensation = Math.max(
+      MAC_RAIL_HEADER_LEFT_COMPENSATION,
+      targetContentStartX - GLOBAL_NAV_RAIL_WIDTH - HOST_HEADER_HORIZONTAL_PADDING,
+    );
+    targets.set(el, fallbackCompensation);
   }
   return targets;
 }

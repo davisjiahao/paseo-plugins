@@ -1321,7 +1321,7 @@ test("macOS Electron 交通灯双向避让：rail-only 为 40px 竖栏补 53px �
     querySelector(selector: string): FakeEl | null;
   }
 
-  const makeEl = (opts: { testId?: string; width?: number; left?: number } = {}): FakeEl => {
+  const makeEl = (opts: { testId?: string; width?: number; height?: number; left?: number; top?: number } = {}): FakeEl => {
     const attrs = new Map<string, string>();
     const vars = new Map<string, string>();
     const children: FakeEl[] = [];
@@ -1340,7 +1340,12 @@ test("macOS Electron 交通灯双向避让：rail-only 为 40px 竖栏补 53px �
       attrs,
       vars,
       left: opts.left,
-      getBoundingClientRect: () => ({ width: opts.width ?? 0, height: 45, ...(node.left !== undefined ? { left: node.left } : {}) }),
+      getBoundingClientRect: () => ({
+        width: opts.width ?? 0,
+        height: opts.height ?? 45,
+        ...(opts.top !== undefined ? { top: opts.top } : {}),
+        ...(node.left !== undefined ? { left: node.left, right: node.left + (opts.width ?? 0) } : {}),
+      }),
       getAttribute: (name: string) => (name === "data-testid" ? opts.testId ?? attrs.get(name) ?? null : attrs.get(name) ?? null),
       setAttribute: (name: string, value: string) => { attrs.set(name, value); },
       removeAttribute: (name: string) => { attrs.delete(name); },
@@ -1366,26 +1371,32 @@ test("macOS Electron 交通灯双向避让：rail-only 为 40px 竖栏补 53px �
     return node;
   };
 
-  const makeFixture = (paseoDesktop?: {
-    windowChromeMode?: string;
-    platform?: string;
-    isFullscreen?: () => Promise<boolean>;
-    onResized?: (cb: () => void) => Promise<() => void>;
-  }) => {
+  const makeFixture = (
+    paseoDesktop?: {
+      windowChromeMode?: string;
+      platform?: string;
+      isFullscreen?: () => Promise<boolean>;
+      onResized?: (cb: () => void) => Promise<() => void>;
+    },
+    opts?: { floatingMenuBtn?: { left: number; width: number; top?: number } },
+  ) => {
     const shellEl = makeEl({ width: 319 });
     const railEl = makeEl({ testId: "global-nav-icon-rail", width: 40 });
     const navEl = makeEl({ testId: "sidebar-nav-scroll" });
     shellEl.appendChild(railEl);
     const handleEl = makeEl({ testId: "left-sidebar-resize-handle" });
     handleEl.previousElementSibling = shellEl;
-    // 左侧紧邻 40px 竖栏的 Work Hub 顶栏（left=40 -> 补差 38px）
+    // 左侧紧邻 40px 竖栏的 Work Hub 顶栏（left=40）
     const primaryHeader = makeEl({ testId: "composer-dock-header", width: 900, left: 40 });
-    // 右侧分屏顶栏（left=620 >= 78 -> 不应施加避让）
+    // 右侧分屏顶栏（left=620 -> 不应施加避让）
     const rightSplitHeader = makeEl({ testId: "composer-dock-header", width: 500, left: 620 });
     // 宿主自折叠时贴左顶栏（left=0 <= 10 -> 宿主已自避让，不应叠加）
     const collapsedHeader = makeEl({ testId: "composer-dock-header", width: 900, left: 0 });
+    const menuButtons = opts?.floatingMenuBtn
+      ? [makeEl({ testId: "menu-button", left: opts.floatingMenuBtn.left, width: opts.floatingMenuBtn.width, height: 28, top: opts.floatingMenuBtn.top ?? 5 })]
+      : [];
     const headers = [primaryHeader, rightSplitHeader, collapsedHeader];
-    const allNodes = [shellEl, railEl, navEl, ...headers];
+    const allNodes = [shellEl, railEl, navEl, ...headers, ...menuButtons];
     const styles = new Map<string, { id: string; textContent: string; remove(): void }>();
     const htmlAttrs = new Map<string, string>();
     const resizeListeners = new Set<() => void>();
@@ -1407,6 +1418,7 @@ test("macOS Electron 交通灯双向避让：rail-only 为 40px 竖栏补 53px �
         },
         querySelectorAll: (selector: string) => {
           if (selector === '[data-testid="composer-dock-header"]') return headers;
+          if (selector === '[data-testid="menu-button"]') return menuButtons;
           if (selector === `[${SIDEBAR_SHELL_MODE_ATTR}]`) return allNodes.filter((n) => n.attrs.has(SIDEBAR_SHELL_MODE_ATTR));
           if (selector === `[${RAIL_HEADER_INSET_ATTR}]`) return allNodes.filter((n) => n.attrs.has(RAIL_HEADER_INSET_ATTR));
           return [];
@@ -1522,4 +1534,21 @@ test("macOS Electron 交通灯双向避让：rail-only 为 40px 竖栏补 53px �
   assert.equal(winFx.htmlAttrs.has(MAC_TRAFFIC_LIGHTS_ATTR), false);
   assert.equal(winFx.primaryHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
   winCtrl.dispose();
+
+  // 5. 存在浮于窗口左上角的宿主侧栏开关（[data-testid="menu-button"], left=82, width=28 -> right=110）：
+  //    目标内容起始 X = 110 + 8 = 118px -> left=40 顶栏需补差 118 - 40 - 12 = 66px，彻底避开交通灯与 menu-button
+  const macMenuFx = makeFixture(
+    { windowChromeMode: "native-mac", platform: "darwin" },
+    { floatingMenuBtn: { left: 82, width: 28, top: 5 } },
+  );
+  const macMenuCtrl = createHostNavRailController({
+    enabled: true,
+    shellMode: "rail-only",
+    doc: macMenuFx.doc,
+    onItemsChange: () => {},
+  });
+  assert.equal(macMenuFx.primaryHeader.attrs.get(RAIL_HEADER_INSET_ATTR), "true");
+  assert.equal(macMenuFx.primaryHeader.vars.get(RAIL_HEADER_LEFT_INSET_VAR), "66px");
+  assert.equal(macMenuFx.rightSplitHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
+  macMenuCtrl.dispose();
 });
