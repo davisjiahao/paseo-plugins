@@ -332,12 +332,11 @@ test("MultiRepoSidebar 全部折叠行（含原 5 处、MSG-001 子仓行及 BO-
   );
   assert.equal(pinnedHeaderRows.length, 0, "V4 必须移除独立「自由对话」标题行");
 
-  // 5c. V4 统一工作台（Bots + 小队同列不分 Tab，各自遵循「先图标再箭头」）与左侧 40px 竖向图标栏校验
+  // 5c. 统一工作台 Bots 区块遵循「先图标再箭头」、已移除小队区块，与左侧 40px 竖向图标栏校验
   const botsSectionPath = path.join(PLUGIN_ROOT, "client", "sidebar", "BotsAndTeamsSidebarSection.tsx");
   const botsSectionText = fs.readFileSync(botsSectionPath, "utf8");
   const botsSectionSf = ts.createSourceFile(botsSectionPath, botsSectionText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const botsSectionFn = findFunctionDeclaration(botsSectionSf, "BotsUnifiedSection");
-  const teamsSectionFn = findFunctionDeclaration(botsSectionSf, "TeamsUnifiedSection");
   assertIconBeforeChevron({
     fnName: "BotsUnifiedSection",
     iconDesc: '<Icon name="Bot" />',
@@ -348,22 +347,10 @@ test("MultiRepoSidebar 全部折叠行（含原 5 处、MSG-001 子仓行及 BO-
     targetNode: botsSectionFn,
     sourceFile: botsSectionSf,
   });
-  assertIconBeforeChevron({
-    fnName: "TeamsUnifiedSection",
-    iconDesc: '<Icon name="Users" />',
-    isMainIcon: (opening, sf) =>
-      getJsxTagName(opening, sf) === "Icon" && getJsxAttrText(opening, "name", sf) === '"Users"',
-    expectedLabels: ["展开小队", "折叠小队"],
-    expectChevronStopPropagation: true,
-    targetNode: teamsSectionFn,
-    sourceFile: botsSectionSf,
-  });
   assert.ok(botsSectionFn.getText(botsSectionSf).includes('testID="sidebar-create-bot-btn"'), "Bots 区块必须保留 `+` 新建入口");
-  assert.ok(botsSectionFn.getText(botsSectionSf).includes('testID="sidebar-bots-card-grid"'), "Bots 区块必须使用横向 2 列卡片网格");
+  assert.ok(botsSectionFn.getText(botsSectionSf).includes('testID="sidebar-bots-card-grid"'), "Bots 区块必须保留纵向列表容器");
   assert.ok(botsSectionFn.getText(botsSectionSf).includes('testID="sidebar-bot-new-session-btn"'), "选中 Bot 面板必须保留 `+ 新建会话` 入口");
-  assert.ok(teamsSectionFn.getText(botsSectionSf).includes('testID="sidebar-create-team-btn"'), "小队区块必须保留 `+` 新建入口");
-  assert.ok(teamsSectionFn.getText(botsSectionSf).includes('testID="sidebar-teams-card-grid"'), "小队区块必须使用横向 2 列卡片网格");
-  assert.ok(teamsSectionFn.getText(botsSectionSf).includes("sidebar-team-quick-tab-"), "激活小队下方必须提供四 Tab 快捷胶囊");
+  assert.equal(botsSectionText.includes("TeamsUnifiedSection"), false, "小队区块必须已彻底移除");
 
   const globalRailPath = path.join(PLUGIN_ROOT, "client", "sidebar", "GlobalNavRail.tsx");
   const globalRailText = fs.readFileSync(globalRailPath, "utf8");
@@ -436,7 +423,7 @@ test("MultiRepoSidebar 全部折叠行（含原 5 处、MSG-001 子仓行及 BO-
   ); // 防止新增或遗漏折叠行未统一「先图标再箭头」方向
 });
 
-test("BO-02 & V4 统一工作台收口: 干掉自由对话无损归入总控调度台、Bots+小队+工作区同列不分 Tab、消费侧过滤本地 Bot 目录", () => {
+test("BO-02 & V4 统一工作台收口: 干掉自由对话无损归入总控调度台、Bots+工作区同列不分 Tab、消费侧过滤本地 Bot 目录", () => {
   const { sourceFile } = parseSidebarSourceFile(); // 解析最新侧栏 TSX AST
   const directRowFn = findFunctionDeclaration(sourceFile, "DirectWorkspaceAgentRow"); // 定位直属会话行组件
   const directRowText = directRowFn.getText(sourceFile); // 读取组件源码文本
@@ -483,7 +470,7 @@ test("BO-02 & V4 统一工作台收口: 干掉自由对话无损归入总控调�
   );
   assert.ok(
     !sidebarText.includes("SidebarPrimaryTabBar"),
-    "V4 必须移除三段水平 Tab 栏，Bots + 小队 + 工作区同列展示",
+    "V4 必须移除三段水平 Tab 栏，Bots + 工作区同列展示",
   );
   assert.ok(
     !sidebarText.includes("hostNavToggle"),

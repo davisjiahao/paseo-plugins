@@ -22,8 +22,6 @@ import { listMultiRepoWorkspacesRpc } from "./shared/rpc";
 import { isValidExternalWorkspacePanelId } from "./shared/schema";
 import { MultiRepoSidebar, navigateAndDismiss } from "./client/sidebar/MultiRepoSidebar";
 import { BotConfigScreen } from "./client/bots/BotConfigScreen";
-import { TeamWorkspaceScreen } from "./client/bots/TeamWorkspaceScreen";
-import { dispatchTeamScreenRoute } from "./client/bots/team-screen-bus";
 import { CreateWorkspaceScreen } from "./client/wizard/CreateWorkspaceScreen";
 import { isMobileOrCompact } from "./shared/layout"; // 改动原因：引入跨端正交布局判定函数（MOB001-T01）；业务背景：供侧边栏头部入口按 layout 分流隐藏重复入口；影响范围：CreateMultiRepoSidebarHeaderItem 与 AiCreateMultiRepoSidebarHeaderItem
 import { MultiRepoPlanningPanel } from "./client/wizard/MultiRepoPlanningPanel";
@@ -35,7 +33,6 @@ export const MULTI_REPO_SIDEBAR_VIEW_ID = "kandev-multi-repo";
 export const MULTI_REPO_CHANGES_PANEL_ID = "multi-repo-changes";
 export const MULTI_REPO_PLANNING_PANEL_ID = "multi-repo-planning";
 export const MULTI_REPO_PLANNING_SCREEN_ID = "multi-repo-planning-screen";
-export const TEAM_WORKSPACE_SCREEN_ID = "team-workspace";
 export const BOT_CONFIG_SCREEN_ID = "bot-config";
 
 // 跨插件实例（contribute 重评估/热重载）保留进行中的自动跳转意图，避免宿主切回栈顶时 cleanup 清空定时器导致开面板中断
@@ -506,24 +503,6 @@ export default function contribute(client: PluginClientContext) {
           props.layout,
         );
       }} // 结束 #2 AI 建区导航包装
-      onOpenTeamScreen={(teamId, tab) => {
-        clearPendingPlanningTimers();
-        // V3 P1-2 / V5 P1-3：按当前宿主 ID 与平台活跃态定向判定，原生端保守走 openScreen 防止更新隐藏页
-        const syncedInPlace = dispatchTeamScreenRoute(
-          { teamId, tab },
-          {
-            hostId: readClientExplicitHostId(),
-            platform: props.layout?.platform,
-          },
-        );
-        if (!syncedInPlace) {
-          client.openScreen({
-            screenId: TEAM_WORKSPACE_SCREEN_ID,
-            params: tab ? { teamId, tab } : { teamId },
-          });
-        }
-        if (isMobileOrCompact(props.layout)) props.dismiss?.();
-      }}
       onOpenBotConfigScreen={(botId) => {
         clearPendingPlanningTimers();
         client.openScreen({
@@ -753,28 +732,10 @@ export default function contribute(client: PluginClientContext) {
     Component: MultiRepoPlanningScreenView,
   });
 
-  const TeamWorkspaceScreenView = (props: PluginScreenProps) => {
-    bindInstanceHostId(props.host?.id);
-    return (
-      <TeamWorkspaceScreen
-        {...props}
-        onOpenBotConfig={(botId) => {
-          client.openScreen({ screenId: BOT_CONFIG_SCREEN_ID, params: { botId } });
-        }}
-      />
-    );
-  };
-
   const BotConfigScreenView = (props: PluginScreenProps) => {
     bindInstanceHostId(props.host?.id);
     return <BotConfigScreen {...props} />;
   };
-
-  const disposeTeamWorkspaceScreen = client.addScreen({
-    id: TEAM_WORKSPACE_SCREEN_ID,
-    title: "小队工作台",
-    Component: TeamWorkspaceScreenView,
-  });
 
   const disposeBotConfigScreen = client.addScreen({
     id: BOT_CONFIG_SCREEN_ID,
@@ -835,7 +796,6 @@ export default function contribute(client: PluginClientContext) {
     disposeHeaderButtons();
     disposePlanningPanel();
     disposeBotConfigScreen();
-    disposeTeamWorkspaceScreen();
     disposePlanningScreen();
     disposeChangesPanel();
     disposePrevRepoCommand();

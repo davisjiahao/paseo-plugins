@@ -316,7 +316,7 @@ function isNavElementActive(el: RailDomElement, testId: string | null, pathname?
   return false;
 }
 
-/** 判断当前浏览器 pathname 是否停留在第三方插件全屏页（排除本插件自身 screen 如 team-workspace / bot-config / create-multi-repo）。 */
+/** 判断当前浏览器 pathname 是否停留在第三方插件全屏页（排除本插件自身 screen 如 bot-config / create-multi-repo）。 */
 export function isExternalPluginPathname(pathname?: string | null): boolean {
   if (!pathname) return false;
   const match = /\/plugin\/([^/]+)\/surface\//.exec(pathname.toLowerCase());

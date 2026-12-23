@@ -8,25 +8,20 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test, { after } from "node:test";
 import type { ReactNode } from "react";
 import {
-  appendLocalTeamRun,
-  buildDefaultTeamEdges,
   createLocalBot,
-  createLocalTeam,
   loadBotsAndTeamsSnapshot,
   updateBotEntry,
-  updateLocalTeam,
 } from "../server/bots-teams-store";
 import {
   buildEffectiveBotsAndSessions,
   collectManagedBotWorkspaceDirs,
-  deriveTeamTopology,
   isLocalManagedBotWorkspace,
   resolveBotFullConfigTarget,
   sortBotsWithPinnedSystem,
   type BotOwnedSessionsBucket,
   type BotSessionItem,
 } from "../client/sidebar/bots-teams-model";
-import type { BotEntry, TeamEntry } from "../shared/bots-teams";
+import type { BotEntry } from "../shared/bots-teams";
 import type { AgentLike, AgentTreeNode, UnifiedWorkspaceEntry, WorkspaceLike } from "../client/sidebar/sidebar-model";
 
 const testStubDir = mkdtempSync(join(tmpdir(), "paseo-bots-ui-stubs-"));
@@ -99,7 +94,7 @@ after(async () => {
   await rm(testStubDir, { recursive: true, force: true });
 });
 
-test("Bots 与小队聚合存储：PASEO_HOME 隔离、独立 Bot 目录创建、跨插件去重脱敏与本地增改", async () => {
+test("Bots 聚合存储：直连 paseo-bots、停读 personal-assistants、异常显性失败、ENOENT 本地回退与旧 bots-teams.json 兼容", async () => {
   const fakeHome = await mkdtemp(join(tmpdir(), "paseo-bots-teams-"));
   const prevPaseoHome = process.env.PASEO_HOME;
   try {
@@ -109,47 +104,48 @@ test("Bots 与小队聚合存储：PASEO_HOME 隔离、独立 Bot 目录创建�
     await mkdir(pbDir, { recursive: true });
     await mkdir(paDir, { recursive: true });
 
-    const pbJson = JSON.stringify(
-      {
-        values: {
-          bots: [
-            {
-              id: "bot-dispatcher01",
-              name: "总控调度台",
-              title: "研发总控调度台",
-              soul: "负责统一任务分流",
-              provider: "antigravity",
-              model: "gemini-4-neon",
-              pinned: true,
-              apiKey: "sk-secret-must-never-leak",
-            },
-            {
-              id: "bot-archived",
-              name: "已归档机器人",
-              archived: true,
-            },
-          ],
-          groups: [
-            {
-              id: "grp-1",
-              name: "老插件小队",
-              leadId: "bot-dispatcher01",
-              memberIds: ["bot-dispatcher01"],
-              instructions: "保持只读聚合",
-            },
-          ],
-        },
+    const pbDoc = {
+      version: 3,
+      values: {
+        bots: [
+          {
+            id: "bot-dispatcher01",
+            name: "总控调度台",
+            title: "研发总控调度台",
+            soul: "负责统一任务分流",
+            avatar: { seed: "bot-dispatcher01" },
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            pinned: true,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+            apiKey: "sk-secret-must-never-leak",
+          },
+          {
+            id: "bot-archived",
+            name: "已归档机器人",
+            avatar: { seed: "bot-archived" },
+            provider: "antigravity",
+            archived: true,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+        history: [{ botId: "bot-dispatcher01", at: "2026-12-01T00:00:00.000Z", snapshot: { id: "bot-dispatcher01" } }],
+        ui: { chatSort: "activity", listWidth: 340 },
+        library: { skills: [{ id: "skill-1" }], mcpServers: [] },
+        groups: [{ id: "grp-1", name: "老插件小队", leadId: "bot-dispatcher01", memberIds: ["bot-dispatcher01"] }],
+        defaults: { provider: "antigravity", model: "gemini-4-neon" },
+        bookmarks: [{ id: "bm-1" }],
       },
-      null,
-      2,
-    );
+    };
+    const pbJson = JSON.stringify(pbDoc, null, 2);
     const paAssistantsJson = JSON.stringify(
       [
         {
           id: "pa-dispatcher-uuid",
           name: "总控调度台",
           role: "主调度助手",
-          delegationNote: "自动派发任务",
           primary: true,
           color: "#4F8EF7",
           privateMcp: { secretToken: "tok_top_secret" },
@@ -170,18 +166,19 @@ test("Bots 与小队聚合存储：PASEO_HOME 隔离、独立 Bot 目录创建�
     await writeFile(pbPath, pbJson, "utf8");
     await writeFile(paPath, paAssistantsJson, "utf8");
 
-    // 1. 不传 options 时自动遵循 process.env.PASEO_HOME 隔离，绝不污染真实 ~/.paseo
+    // 1. 不再读取 personal-assistants/assistants.json，仅聚合 paseo-bots 且严禁透传敏感字段
     const snap1 = await loadBotsAndTeamsSnapshot();
     assert.equal(snap1.sourcesDetected.paseoBots, true);
-    assert.equal(snap1.sourcesDetected.personalAssistants, true);
-    assert.equal(snap1.bots.length, 2, "已归档 Bot 必须过滤且同名总控调度台合并为 1 条");
-    const dispatcher = snap1.bots.find((b) => b.name === "总控调度台")!;
+    assert.equal(snap1.sourcesDetected.localStore, false);
+    assert.equal(snap1.bots.length, 1, "已归档 Bot 必须过滤且已停用的 personal-assistants 绝不得被聚合");
+    assert.equal(snap1.bots.some((b) => b.name === "QA Agent"), false, "不得读取 personal-assistants 中的 Bot");
+    const dispatcher = snap1.bots[0]!;
+    assert.equal(dispatcher.id, "bot-dispatcher01");
     assert.equal(dispatcher.paseoBotsId, "bot-dispatcher01");
-    assert.equal(dispatcher.personalAssistantId, "pa-dispatcher-uuid");
     assert.equal(dispatcher.isSystem, true);
     const serialized = JSON.stringify(snap1);
     assert.ok(!serialized.includes("sk-secret-must-never-leak"), "严禁透传外部 apiKey");
-    assert.ok(!serialized.includes("tok_top_secret"), "严禁透传外部 privateMcp secretToken");
+    assert.ok(!serialized.includes("tok_top_secret"), "严禁透传已停用插件敏感凭据");
 
     // 2. 修改聚合外部 Bot 仅写本地 override，绝不篡改外部插件文件
     const { bot: updatedDispatcher } = await updateBotEntry({
@@ -189,47 +186,126 @@ test("Bots 与小队聚合存储：PASEO_HOME 隔离、独立 Bot 目录创建�
       subtitle: "自动派发任务（已定制）",
     });
     assert.equal(updatedDispatcher.subtitle, "自动派发任务（已定制）");
-    assert.equal(await readFile(pbPath, "utf8"), pbJson, "外部 paseo-bots 文件必须原样不动");
-    assert.equal(await readFile(paPath, "utf8"), paAssistantsJson, "外部 personal-assistants 文件必须原样不动");
+    assert.equal(await readFile(pbPath, "utf8"), pbJson, "updateBotEntry 不得改写 paseo-bots 文件");
+    assert.equal(await readFile(paPath, "utf8"), paAssistantsJson, "personal-assistants 文件原样不动");
 
-    // 3. 新建本地 Bot 自动在 <PASEO_HOME>/plugin-data/paseo-multi-repo/bots/<botId> 创建独立真实目录并写入 workspaceDir
-    const { bot: crBot } = await createLocalBot({
+    // 3. 存在 paseo-bots/bots.json 时，新建 Bot 直写 @oliexe/paseo-bots v3 结构 + 初始化家目录 + 0600 权限
+    const { bot: crBot, snapshot: snapAfterCreate } = await createLocalBot({
       name: "CR Reviewer",
       subtitle: "代码审查",
+      instructions: "严格执行最小 diff 审查",
       accentColor: "#D97706",
+      pinned: true,
     });
-    assert.equal(crBot.source, "local");
-    assert.equal(crBot.badgeText, "CR");
-    assert.ok(crBot.workspaceDir, "新建本地 Bot 必须写入 workspaceDir");
-    assert.equal(crBot.workspaceDir, join(fakeHome, "plugin-data", "paseo-multi-repo", "bots", crBot.id));
-    const dirStat = await stat(crBot.workspaceDir!);
-    assert.equal(dirStat.isDirectory(), true, "新建本地 Bot 必须真实落盘创建独立目录");
+    assert.equal(crBot.source, "paseo-bots");
+    assert.equal(crBot.paseoBotsId, crBot.id);
+    assert.match(crBot.id, /^bot-[a-z0-9]+$/);
+    const expectedBotHome = join(fakeHome, "plugin-data", "paseo-bots", "shared", "Bots", crBot.id);
+    assert.equal(crBot.workspaceDir, expectedBotHome);
+    assert.equal((await stat(join(expectedBotHome, "memory", "log"))).isDirectory(), true, "必须初始化 memory/log/");
+    const memoryStat = await stat(join(expectedBotHome, "MEMORY.md"));
+    assert.equal(memoryStat.isFile(), true, "必须初始化 MEMORY.md");
+    assert.equal(memoryStat.mode & 0o777, 0o600, "MEMORY.md 权限必须为 0600");
+    assert.equal((await stat(pbPath)).mode & 0o777, 0o600, "bots.json 权限必须为 0600");
 
-    // 4. 新建小队（流水线模式自动生成串联边）& 切换 review-loop
-    const { team } = await createLocalTeam({
-      name: "研发交付小队",
-      description: "实现、评审、验收闭环",
-      leadBotId: dispatcher.id,
-      memberBotIds: [dispatcher.id, crBot.id, "pa-qa-uuid"],
-      topologyMode: "pipeline",
+    const persistedPb = JSON.parse(await readFile(pbPath, "utf8")) as {
+      version: number;
+      values: Record<string, unknown> & { bots: Array<Record<string, unknown>> };
+    };
+    assert.equal(persistedPb.version, 3, "必须原样保留顶层 version");
+    assert.deepEqual(persistedPb.values.history, pbDoc.values.history, "必须原样保留 history");
+    assert.deepEqual(persistedPb.values.ui, pbDoc.values.ui, "必须原样保留 ui");
+    assert.deepEqual(persistedPb.values.library, pbDoc.values.library, "必须原样保留 library");
+    assert.deepEqual(persistedPb.values.groups, pbDoc.values.groups, "必须原样保留 groups");
+    assert.deepEqual(persistedPb.values.defaults, pbDoc.values.defaults, "必须原样保留 defaults");
+    assert.deepEqual(persistedPb.values.bookmarks, pbDoc.values.bookmarks, "必须原样保留 bookmarks");
+    assert.equal(persistedPb.values.bots.length, 3, "已有 Bot（含已归档）必须完整保留并追加新 Bot");
+    const rawNewBot = persistedPb.values.bots.find((b) => b.id === crBot.id)!;
+    assert.ok(rawNewBot);
+    assert.equal(rawNewBot.name, "CR Reviewer");
+    assert.equal(rawNewBot.title, "代码审查");
+    assert.equal(rawNewBot.description, "");
+    assert.equal(rawNewBot.soul, "严格执行最小 diff 审查");
+    assert.deepEqual(rawNewBot.avatar, {
+      seed: crBot.id,
+      style: "sprout",
+      palette: null,
+      shape: "rounded",
+      imageUrl: null,
     });
-    assert.equal(team.edges.length, 2, "3 成员流水线模式应自动生成 2 条串联边");
-    const { team: reviewTeam } = await updateLocalTeam({ id: team.id, topologyMode: "review-loop" });
-    assert.equal(reviewTeam.edges.length, 4, "3 成员 review-loop 应生成 4 条派发/评审边");
+    assert.equal(rawNewBot.hostId, null);
+    assert.equal(rawNewBot.provider, "antigravity");
+    assert.equal(rawNewBot.model, "gemini-4-neon");
+    assert.equal(rawNewBot.modeId, "full-access");
+    assert.equal(rawNewBot.thinkingOptionId, "high");
+    assert.equal(rawNewBot.memory, true);
+    assert.deepEqual(rawNewBot.mcpServerIds, []);
+    assert.deepEqual(rawNewBot.alwaysAllow, []);
+    assert.deepEqual(rawNewBot.skillIds, []);
+    assert.deepEqual(rawNewBot.apps, []);
+    assert.deepEqual(rawNewBot.appRules, {});
+    assert.deepEqual(rawNewBot.voice, { name: null, readReplies: false });
+    assert.equal(rawNewBot.contactBots, "allow");
+    assert.deepEqual(rawNewBot.routines, []);
+    assert.deepEqual(rawNewBot.playbooks, []);
+    assert.equal(rawNewBot.cwd, null);
+    assert.equal(rawNewBot.chatWorkspace, "background");
+    assert.equal(rawNewBot.notify, "chats");
+    assert.equal(rawNewBot.pinned, true);
+    assert.equal(rawNewBot.archived, false);
+    assert.equal(typeof rawNewBot.createdAt, "string");
+    assert.equal(rawNewBot.createdAt, rawNewBot.updatedAt);
+    assert.ok(snapAfterCreate.bots.some((b) => b.id === crBot.id && b.source === "paseo-bots"));
 
-    // 5. 追加小队运行记录
-    const { run, snapshot: snapAfterRun } = await appendLocalTeamRun({
-      teamId: team.id,
-      title: "核验 V2 Bots 与小队交互",
-      status: "running",
-      agentId: "ag-team-1",
-      memberIds: team.memberBotIds,
-      summary: "已派发至 3 成员",
-    });
-    assert.equal(run.teamId, team.id);
-    assert.ok(snapAfterRun.runs.some((r) => r.id === run.id));
+    // 新建的 paseo-bots Bot 跳转「进入机器人完整配置页」
+    const newBotConfigTarget = resolveBotFullConfigTarget(crBot, "srv_local");
+    assert.equal(newBotConfigTarget.kind, "external-paseo-url");
+    assert.ok(newBotConfigTarget.url.includes(`/plugin/paseo-bots/surface/bot-settings?botId=${crBot.id}`));
 
-    // 6. 干净隔离 PASEO_HOME（无外部插件）自动落盘默认置顶「总控调度台」及真实工作目录
+    // 4. 扁平无 values 包装夹具：原样保留顶层非 bots 字段并追加新 Bot
+    const flatHome = await mkdtemp(join(tmpdir(), "paseo-bots-flat-"));
+    try {
+      const flatPbPath = join(flatHome, "plugin-settings", "paseo-bots", "bots.json");
+      await mkdir(dirname(flatPbPath), { recursive: true });
+      await writeFile(flatPbPath, JSON.stringify({ bots: [], customMeta: { keep: true } }), "utf8");
+      const { bot: flatBot } = await createLocalBot({ name: "Flat Bot" }, { paseoHome: flatHome });
+      assert.equal(flatBot.source, "paseo-bots");
+      const flatAfter = JSON.parse(await readFile(flatPbPath, "utf8")) as {
+        bots: Array<{ id: string }>;
+        customMeta: { keep: boolean };
+      };
+      assert.deepEqual(flatAfter.customMeta, { keep: true });
+      assert.equal(flatAfter.bots.length, 1);
+      assert.equal(flatAfter.bots[0]!.id, flatBot.id);
+    } finally {
+      await rm(flatHome, { recursive: true, force: true });
+    }
+
+    // 5. 负例：paseo-bots/bots.json 存在但 JSON 损坏或结构非法时显性报错且绝不覆写原文件
+    const corruptHome = await mkdtemp(join(tmpdir(), "paseo-bots-corrupt-"));
+    try {
+      const corruptPath = join(corruptHome, "plugin-settings", "paseo-bots", "bots.json");
+      await mkdir(dirname(corruptPath), { recursive: true });
+      const brokenText = "{ broken json";
+      await writeFile(corruptPath, brokenText, "utf8");
+      await assert.rejects(
+        () => createLocalBot({ name: "Should Fail" }, { paseoHome: corruptHome }),
+        /JSON 损坏/,
+      );
+      assert.equal(await readFile(corruptPath, "utf8"), brokenText, "损坏文件绝不得被覆写");
+
+      const invalidStructText = JSON.stringify({ version: 3, values: { bots: "not-an-array" } });
+      await writeFile(corruptPath, invalidStructText, "utf8");
+      await assert.rejects(
+        () => createLocalBot({ name: "Should Fail Struct" }, { paseoHome: corruptHome }),
+        /结构非法/,
+      );
+      assert.equal(await readFile(corruptPath, "utf8"), invalidStructText, "结构非法文件绝不得被覆写");
+    } finally {
+      await rm(corruptHome, { recursive: true, force: true });
+    }
+
+    // 6. 干净隔离 PASEO_HOME（无 paseo-bots/bots.json）：走本地 bots-teams.json 回退并兼容历史 teams/runs 字段
     const emptyHome = await mkdtemp(join(tmpdir(), "paseo-bots-empty-"));
     try {
       const emptySnap = await loadBotsAndTeamsSnapshot({ paseoHome: emptyHome });
@@ -240,6 +316,34 @@ test("Bots 与小队聚合存储：PASEO_HOME 隔离、独立 Bot 目录创建�
         join(emptyHome, "plugin-data", "paseo-multi-repo", "bots", "bot-system-dispatcher"),
       );
       assert.equal((await stat(defaultDispatcher.workspaceDir!)).isDirectory(), true);
+
+      const { bot: fallbackBot } = await createLocalBot(
+        { name: "Local Fallback Bot", subtitle: "本地回退" },
+        { paseoHome: emptyHome },
+      );
+      assert.equal(fallbackBot.source, "local");
+      assert.equal(
+        fallbackBot.workspaceDir,
+        join(emptyHome, "plugin-data", "paseo-multi-repo", "bots", fallbackBot.id),
+      );
+
+      // 注入含旧版 teams / runs 字段的 bots-teams.json，验证向后兼容不崩溃且保留 bots 与 botOverrides
+      const legacyStorePath = join(emptyHome, "plugin-data", "paseo-multi-repo", "bots-teams.json");
+      await writeFile(
+        legacyStorePath,
+        JSON.stringify({
+          version: 1,
+          bots: [fallbackBot],
+          teams: [{ id: "legacy-team-1", name: "历史小队", memberBotIds: [fallbackBot.id] }],
+          runs: [{ id: "legacy-run-1", teamId: "legacy-team-1", title: "历史运行", startedAt: "2026-12-01T00:00:00.000Z" }],
+          botOverrides: { [fallbackBot.id]: { subtitle: "历史覆盖保留" } },
+        }),
+        "utf8",
+      );
+      const legacySnap = await loadBotsAndTeamsSnapshot({ paseoHome: emptyHome });
+      const loadedLegacyBot = legacySnap.bots.find((b) => b.id === fallbackBot.id);
+      assert.ok(loadedLegacyBot, "读取历史 bots-teams.json 必须保留既有 bots");
+      assert.equal(loadedLegacyBot.subtitle, "历史覆盖保留", "读取历史 bots-teams.json 必须保留 botOverrides");
     } finally {
       await rm(emptyHome, { recursive: true, force: true });
     }
@@ -247,6 +351,60 @@ test("Bots 与小队聚合存储：PASEO_HOME 隔离、独立 Bot 目录创建�
     if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = prevPaseoHome;
     await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("R1 P1 回归：paseo-bots/bots.json 含非法 Bot 元素或非对象元素时显性失败、不覆写原文件且不创建新家目录", async () => {
+  const validExistingBot = {
+    id: "bot-valid-01",
+    name: "Valid Existing",
+    avatar: { seed: "bot-valid-01" },
+    provider: "antigravity",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+  };
+  const cases = [
+    {
+      label: "空对象缺失 v3 BotSchema 必填字段",
+      doc: { version: 3, values: { bots: [{}] } },
+      expectedPattern: /结构非法[\s\S]*bots\[0\][\s\S]*id[\s\S]*name[\s\S]*avatar[\s\S]*provider[\s\S]*createdAt[\s\S]*updatedAt/,
+    },
+    {
+      label: "数组含非对象元素（紧随合法元素之后）",
+      doc: { version: 3, values: { bots: [validExistingBot, "not-an-object"] } },
+      expectedPattern: /结构非法[\s\S]*bots\[1\][\s\S]*\(根元素\)/,
+    },
+    {
+      label: "数组含可选字段类型损坏元素",
+      doc: { version: 3, values: { bots: [{ ...validExistingBot, archived: "yes" }] } },
+      expectedPattern: /结构非法[\s\S]*bots\[0\][\s\S]*archived/,
+    },
+  ];
+
+  for (const item of cases) {
+    const tempHome = await mkdtemp(join(tmpdir(), "paseo-bots-malformed-item-"));
+    try {
+      const pbPath = join(tempHome, "plugin-settings", "paseo-bots", "bots.json");
+      const botsDataRoot = join(tempHome, "plugin-data", "paseo-bots", "shared", "Bots");
+      await mkdir(dirname(pbPath), { recursive: true });
+      const originalRaw = Buffer.from(JSON.stringify(item.doc, null, 2), "utf8");
+      await writeFile(pbPath, originalRaw);
+
+      await assert.rejects(
+        () => createLocalBot({ name: "Must Not Persist" }, { paseoHome: tempHome }),
+        item.expectedPattern,
+        item.label,
+      );
+      const afterRaw = await readFile(pbPath);
+      assert.equal(Buffer.compare(afterRaw, originalRaw), 0, `${item.label}：原 bots.json 字节必须原样未改`);
+      await assert.rejects(
+        () => stat(botsDataRoot),
+        (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+        `${item.label}：不得在 plugin-data/paseo-bots/shared/Bots/ 下创建新目录`,
+      );
+    } finally {
+      await rm(tempHome, { recursive: true, force: true });
+    }
   }
 });
 
@@ -388,31 +546,13 @@ test("V4 Bots 会话归属模型：.paseo-chat 100% 无损归属总控调度台�
     false,
   );
 
-  // Bot 详情抽屉完整配置路由 & 小队拓扑派生
+  // Bot 详情抽屉完整配置路由
   const externalTarget = resolveBotFullConfigTarget(bots[1]!, "srv_local");
   assert.equal(externalTarget.kind, "external-paseo-url");
   assert.ok(externalTarget.url.includes("/plugin/paseo-bots/surface/bot-settings?botId=bot-dispatcher01"));
   const internalTarget = resolveBotFullConfigTarget(bots[0]!, "srv_local");
   assert.equal(internalTarget.kind, "internal-screen");
   assert.equal(internalTarget.botId, "bot-local-cr");
-
-  const team: TeamEntry = {
-    id: "team-1",
-    name: "质量小队",
-    description: "",
-    instructions: "",
-    leadBotId: "bot-dispatcher01",
-    memberBotIds: ["bot-dispatcher01", "bot-local-cr"],
-    topologyMode: "hub-spoke",
-    edges: buildDefaultTeamEdges("bot-dispatcher01", ["bot-dispatcher01", "bot-local-cr"], "hub-spoke"),
-    source: "local",
-    archived: false,
-    createdAt: "",
-    updatedAt: "",
-  };
-  const graph = deriveTeamTopology(team, bots);
-  assert.equal(graph.leadNode?.botId, "bot-dispatcher01");
-  assert.equal(graph.memberNodes.length, 1);
 });
 
 test("V4 最左侧 40px 竖向图标栏：重复 Eye 根治、0 空心圆、侧栏外壳收窄/补偿、history 钩子、双向切换与移动端零残留清理", async () => {
@@ -464,7 +604,6 @@ test("V4 最左侧 40px 竖向图标栏：重复 Eye 根治、0 空心圆、侧�
 
   // 3. 路由外部插件页判定（排除本插件自身 screen）
   assert.equal(isExternalPluginPathname("/h/srv_1/plugin/agent-observatory/surface/observatory"), true);
-  assert.equal(isExternalPluginPathname("/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace"), false);
   assert.equal(isExternalPluginPathname("/h/srv_1/plugin/paseo-multi-repo/surface/bot-config"), false);
   assert.equal(isExternalPluginPathname("/h/srv_1/workspace/ws-1"), false);
 
@@ -834,52 +973,22 @@ test("V4 竖向图标栏回归：WHATWG 规范 MutationObserver 下严禁自激�
   assert.ok(deliveries < 15, `宿主收起后 MutationObserver 不得自激循环（实际 deliveries=${deliveries}）`);
 });
 
-test("V4 P1-2 小队就地同步总线与移动端/紧凑端抽屉 dismiss 守卫", async () => {
-  const {
-    dispatchTeamScreenRoute,
-    hasActiveTeamScreen,
-    subscribeTeamScreenRoute,
-  } = await import("../client/bots/team-screen-bus");
-
-  // 未挂载时不得拦截 openScreen
-  assert.equal(hasActiveTeamScreen("/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace"), false);
-  assert.equal(dispatchTeamScreenRoute({ teamId: "team-1", tab: "graph" }, { pathname: "/h/srv_1/workspace/ws-1" }), false);
-
-  const received: Array<{ teamId: string; tab?: string }> = [];
-  const unsub = subscribeTeamScreenRoute((next) => received.push(next));
-  try {
-    // 非 team-workspace 路由时仍交由 openScreen 打开 1 次
-    assert.equal(hasActiveTeamScreen("/h/srv_1/plugin/genui/surface/gallery"), false);
-    assert.equal(dispatchTeamScreenRoute({ teamId: "team-1", tab: "graph" }, { pathname: "/h/srv_1/plugin/genui/surface/gallery" }), false);
-
-    // 已停留在 team-workspace 路由时就地同步，绝不重复 push 路由栈
-    assert.equal(hasActiveTeamScreen("/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace"), true);
-    assert.equal(
-      dispatchTeamScreenRoute(
-        { teamId: "team-2", tab: "members" },
-        { pathname: "/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace" },
-      ),
-      true,
-    );
-    assert.deepEqual(received, [{ teamId: "team-2", tab: "members" }]);
-  } finally {
-    unsub();
-  }
-  assert.equal(hasActiveTeamScreen("/h/srv_1/plugin/paseo-multi-repo/surface/team-workspace"), false);
-
-  // 源码守卫：确认移动端/紧凑端（mobileOrCompact=true）零桌面竖栏 DOM 干预，且小队/Bot配置导航按 isMobileOrCompact 单一守卫 dismiss
+test("V4 P1-2 移动端/紧凑端零桌面竖栏干预与 Bot 配置抽屉 dismiss 守卫", async () => {
+  // 源码守卫：确认移动端/紧凑端（mobileOrCompact=true）零桌面竖栏 DOM 干预，且 Bot 配置导航按 isMobileOrCompact 单一守卫 dismiss，小队路由已彻底移除
   const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const sidebarSrc = await readFile(join(pluginRoot, "client", "sidebar", "MultiRepoSidebar.tsx"), "utf8");
   assert.ok(sidebarSrc.includes("const hasWebDomAccess = hasWebDom(layout);"));
   assert.ok(sidebarSrc.includes("const showGlobalNavRail = hasWebDomAccess && !mobileOrCompact;"));
   assert.ok(sidebarSrc.includes("if (hasWebDomAccess) {\n        cleanupHostNavRailDom();\n      }"), "切入 Web compact 必须立即调用 cleanupHostNavRailDom() 且原生端绝不触碰 DOM polyfill");
+  assert.equal(sidebarSrc.includes("TeamsUnifiedSection"), false, "小队区块必须已彻底移除");
+  assert.equal(sidebarSrc.includes("CreateTeamModal"), false, "新建小队弹窗必须已彻底移除");
 
   const indexClientSrc = await readFile(join(pluginRoot, "index.client.tsx"), "utf8");
-  assert.match(indexClientSrc, /onOpenTeamScreen[\s\S]*?dispatchTeamScreenRoute[\s\S]*?isMobileOrCompact\(props\.layout\)\)\s*props\.dismiss\?\.\(\)/);
+  assert.equal(indexClientSrc.includes("TEAM_WORKSPACE_SCREEN_ID"), false, "team-workspace 屏幕必须已彻底注销");
   assert.match(indexClientSrc, /onOpenBotConfigScreen[\s\S]*?isMobileOrCompact\(props\.layout\)\)\s*props\.dismiss\?\.\(\)/);
 });
 
-test("V5 Batch 3 纯 Orca 无框纵向双行排版与移动端回归：零瓦片/零置顶/内联会话、折叠保留 ⋯/+、mobileOrCompact 默认 3 条上限与小队快捷胶囊", async (t) => {
+test("V5 Batch 3 纯 Orca 无框纵向双行 Bots 排版与移动端回归：零瓦片/零置顶/内联会话、折叠保留 ⋯/+ 与 mobileOrCompact 默认 3 条上限", async (t) => {
   const g = globalThis as Record<string, unknown>;
   g[stateSlotsKey] = [];
   g[stateCursorKey] = 0;
@@ -892,11 +1001,10 @@ test("V5 Batch 3 纯 Orca 无框纵向双行排版与移动端回归：零瓦片
     else (globalThis as { __PASEO_TEST_PLATFORM_OS__?: string }).__PASEO_TEST_PLATFORM_OS__ = prevPlatform;
   });
 
-  const { BotsUnifiedSection, TeamsUnifiedSection } = await import(
-    "../client/sidebar/BotsAndTeamsSidebarSection"
-  );
+  const botsSectionMod = await import("../client/sidebar/BotsAndTeamsSidebarSection");
+  const { BotsUnifiedSection } = botsSectionMod;
   assert.equal(typeof BotsUnifiedSection, "function");
-  assert.equal(typeof TeamsUnifiedSection, "function");
+  assert.equal("TeamsUnifiedSection" in botsSectionMod, false, "TeamsUnifiedSection 必须已移除");
 
   interface VNode {
     type: unknown;
@@ -982,21 +1090,6 @@ test("V5 Batch 3 纯 Orca 无框纵向双行排版与移动端回归：零瓦片
     isSystem,
     archived: false,
     source: "local",
-    createdAt: "",
-    updatedAt: "",
-  });
-
-  const makeTeam = (id: string, name: string, description = "", memberBotIds = ["bot-1", "bot-2"]): TeamEntry => ({
-    id,
-    name,
-    description,
-    instructions: "",
-    leadBotId: "bot-1",
-    memberBotIds,
-    topologyMode: "hub-spoke",
-    edges: [],
-    source: "local",
-    archived: false,
     createdAt: "",
     updatedAt: "",
   });
@@ -1221,66 +1314,7 @@ test("V5 Batch 3 纯 Orca 无框纵向双行排版与移动端回归：零瓦片
   assert.equal(renderedRows.length, 3);
   assert.ok(iosNodes.some((n) => n.props.testID === "sidebar-bot-sessions-expand-toggle"));
 
-  // 3. 小队同样采用纯 Orca 无框纵向双行（0 小队极简单行、多小队紧贴四 Tab 快捷胶囊）
-  const renderTeams = (teams: TeamEntry[], runs: Parameters<typeof TeamsUnifiedSection>[0]["runs"] = []) =>
-    renderWithState(
-      () =>
-        TeamsUnifiedSection({
-          teams,
-          runs,
-          selectedTeamId: teams[0]?.id ?? null,
-          mobileOrCompact: true,
-          palette: darkPalette,
-          onSelectTeam: () => {},
-          onOpenCreateTeam: () => {},
-          onOpenTeam: () => {},
-        }),
-      true,
-    );
-  const emptyTeamNodes = renderTeams([]);
-  const emptyTeamBtn = emptyTeamNodes.find((n) => n.props.testID === "sidebar-empty-create-team-btn")!;
-  assert.equal(flattenStyle(emptyTeamBtn.props.style).borderWidth, 0, "0 小队按钮必须无框");
-  assert.ok(emptyTeamNodes.some((n) => isTextNode(n) && n.props.children === "创建第一个小队"));
-
-  const multiTeamNodes = renderTeams(
-    [
-      makeTeam("team-1", "研发小队", "负责前端研发与验证", ["bot-1", "bot-2", "bot-3"]),
-      makeTeam("team-2", "质量小队", "", ["bot-1", "bot-2"]),
-    ],
-    [
-      {
-        id: "run-1",
-        teamId: "team-1",
-        title: "修复侧栏",
-        status: "running",
-        startedAt: new Date().toISOString(),
-        memberIds: ["bot-1", "bot-2"],
-        summary: "正在回归验收",
-      },
-    ],
-  );
-  assert.equal(
-    flattenStyle(multiTeamNodes.find((n) => n.props.testID === "sidebar-teams-card-grid")!.props.style).flexDirection,
-    "column",
-    "小队列表必须为纵向单列排布",
-  );
-  assert.equal(multiTeamNodes.some((n) => n.props.testID === "sidebar-teams-inline-add-tile"), false);
-  const team1Style = flattenStyle(multiTeamNodes.find((n) => n.props.testID === "sidebar-team-row-team-1")!.props.style);
-  assert.equal(team1Style.borderWidth, 0, "小队行必须无框");
-  assert.notEqual(team1Style.width, 56, "小队严禁使用 56px 瓦片");
-  assert.ok(multiTeamNodes.some((n) => isTextNode(n) && n.props.children === "运行中"));
-  assert.ok(multiTeamNodes.some((n) => isTextNode(n) && n.props.children === "正在回归验收"));
-  assert.ok(multiTeamNodes.some((n) => isTextNode(n) && n.props.children === "2 成员"));
-  const idxTeam1 = multiTeamNodes.findIndex((n) => n.props.testID === "sidebar-team-row-team-1");
-  const idxTeam1Quick = multiTeamNodes.findIndex((n) => n.props.testID === "sidebar-team-quick-panel-team-1");
-  const idxTeam2 = multiTeamNodes.findIndex((n) => n.props.testID === "sidebar-team-row-team-2");
-  assert.ok(idxTeam1 < idxTeam1Quick && idxTeam1Quick < idxTeam2, "小队四 Tab 快捷胶囊必须紧跟当前选中团队行下方");
-  for (const key of ["chat", "graph", "members", "runs"]) {
-    const tabBtn = multiTeamNodes.find((n) => n.props.testID === `sidebar-team-quick-tab-${key}`)!;
-    assert.ok(tabBtn && Number(flattenStyle(tabBtn.props.style).minHeight) >= 36);
-  }
-
-  // 4. 源码守卫：MultiRepoSidebar 透传 flattenSubSessions={true}、reserveChevronSlot={false} 并调用 buildBotSessionCreateOptions
+  // 3. 源码守卫：MultiRepoSidebar 透传 flattenSubSessions={true}、reserveChevronSlot={false} 并调用 buildBotSessionCreateOptions
   const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const sidebarSrc = await readFile(join(pluginRoot, "client", "sidebar", "MultiRepoSidebar.tsx"), "utf8");
   assert.match(sidebarSrc, /<BotsUnifiedSection[\s\S]*?hasSearchQuery=\{hasSearchQuery\}/);

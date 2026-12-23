@@ -1,17 +1,12 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { z } from "zod";
 import {
   BotEntrySchema,
-  TeamEntrySchema,
-  TeamRunRecordSchema,
   type BotEntry,
   type BotsTeamsSnapshot,
-  type TeamEdge,
-  type TeamEntry,
-  type TeamRunRecord,
-  type TeamTopologyMode,
 } from "../shared/bots-teams";
 
 const BOT_ACCENT_PALETTE = [
@@ -23,25 +18,68 @@ const BOT_ACCENT_PALETTE = [
   "#E11D48",
 ] as const;
 
-interface LocalBotsTeamsFile {
+interface LocalBotsStoreFile {
   readonly version: 1;
   readonly bots: BotEntry[];
-  readonly teams: TeamEntry[];
-  readonly runs: TeamRunRecord[];
-  /** 对外部插件聚合过来的只读 Bot 允许在本地覆盖部分展示元数据，绝不回写外部插件文件。 */
+  /** 对外部插件聚合过来的 Bot 允许在本地覆盖部分展示元数据，绝不回写外部插件文件。 */
   readonly botOverrides: Record<
     string,
     Partial<Pick<BotEntry, "name" | "subtitle" | "instructions" | "accentColor" | "badgeText" | "provider" | "model" | "pinned">>
   >;
 }
 
-const EMPTY_LOCAL_FILE: LocalBotsTeamsFile = {
+const EMPTY_LOCAL_FILE: LocalBotsStoreFile = {
   version: 1,
   bots: [],
-  teams: [],
-  runs: [],
   botOverrides: {},
 };
+
+/** 兼容 @oliexe/paseo-bots v3 BotSchema 的既有条目校验（passthrough 保留未知扩展字段以兼容未来可选新增字段）。 */
+const ExistingPaseoBotV3Schema = z.object({
+  id: z.string().refine((v) => v.trim().length > 0, "不能为空"),
+  name: z.string().refine((v) => v.trim().length > 0, "不能为空"),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  avatar: z.object({
+    seed: z.string(),
+    style: z.string().optional(),
+    palette: z.number().int().nullable().optional(),
+    shape: z.enum(["circle", "rounded", "square"]).optional(),
+    imageUrl: z.string().nullable().optional(),
+  }).passthrough(),
+  hostId: z.string().nullable().optional(),
+  provider: z.string(),
+  model: z.string().nullable().optional(),
+  modeId: z.string().nullable().optional(),
+  thinkingOptionId: z.string().nullable().optional(),
+  soul: z.string().optional(),
+  memory: z.boolean().optional(),
+  mcpServerIds: z.array(z.string()).optional(),
+  alwaysAllow: z.array(z.string()).optional(),
+  skillIds: z.array(z.string()).optional(),
+  apps: z.array(z.string()).optional(),
+  appRules: z.record(
+    z.string(),
+    z.object({
+      tools: z.union([z.enum(["all", "read"]), z.array(z.string())]).optional(),
+      account: z.string().nullable().optional(),
+    }).passthrough(),
+  ).optional(),
+  voice: z.object({
+    name: z.string().nullable().optional(),
+    readReplies: z.boolean().optional(),
+  }).passthrough().optional(),
+  contactBots: z.enum(["ask", "allow", "off"]).optional(),
+  routines: z.array(z.object({}).passthrough()).optional(),
+  playbooks: z.array(z.object({}).passthrough()).optional(),
+  cwd: z.string().nullable().optional(),
+  chatWorkspace: z.enum(["background", "visible"]).optional(),
+  notify: z.enum(["chats", "all", "off"]).optional(),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).passthrough();
 
 export interface BotsTeamsStoreOptions {
   /** 可覆盖 Paseo 根目录，便于单测完全隔离 ~/.paseo。 */
@@ -56,10 +94,15 @@ function resolveLocalStorePath(paseoHome: string): string {
   return join(paseoHome, "plugin-data", "paseo-multi-repo", "bots-teams.json");
 }
 
-/** 明确跨插件合并的系统调度台唯一标识（普通同名 Bot 严格按 source + id 隔离）。 */
+function resolvePaseoBotsSettingsPath(paseoHome: string): string {
+  return join(paseoHome, "plugin-settings", "paseo-bots", "bots.json");
+}
+
+/** 明确系统调度台唯一标识（普通同名 Bot 严格按 source + id 隔离）。 */
 export const SYSTEM_DISPATCH_BOT_ID = "bot-system-dispatcher";
 const SYSTEM_DISPATCH_BOT_NAME = "总控调度台";
 const SAFE_LOCAL_BOT_ID_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const BASE36_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz";
 
 /** 按规范化存储路径维护进程内异步互斥队列，保证读-改-写-落盘严格串行。 */
 const storeFileLocks = new Map<string, Promise<void>>();
@@ -86,17 +129,46 @@ async function withStoreFileLock<T>(filePath: string, task: () => Promise<T>): P
   }
 }
 
-export function resolveLocalBotWorkspaceDir(paseoHome: string, botId: string): string {
+function resolveManagedBotDir(managedRoot: string, botId: string, label: string): string {
   if (!botId || botId === "." || botId === ".." || !SAFE_LOCAL_BOT_ID_PATTERN.test(botId)) {
-    throw new Error(`非法本地 Bot ID: ${String(botId)}`);
+    throw new Error(`非法${label} Bot ID: ${String(botId)}`);
   }
-  const managedRoot = resolve(paseoHome, "plugin-data", "paseo-multi-repo", "bots");
-  const candidate = resolve(managedRoot, botId);
-  const rel = relative(managedRoot, candidate);
+  const normalizedRoot = resolve(managedRoot);
+  const candidate = resolve(normalizedRoot, botId);
+  const rel = relative(normalizedRoot, candidate);
   if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
-    throw new Error(`本地 Bot 工作目录越界: ${botId}`);
+    throw new Error(`${label} Bot 工作目录越界: ${botId}`);
   }
   return candidate;
+}
+
+export function resolveLocalBotWorkspaceDir(paseoHome: string, botId: string): string {
+  return resolveManagedBotDir(
+    resolve(paseoHome, "plugin-data", "paseo-multi-repo", "bots"),
+    botId,
+    "本地",
+  );
+}
+
+export function resolvePaseoBotHomeDir(paseoHome: string, botId: string): string {
+  return resolveManagedBotDir(
+    resolve(paseoHome, "plugin-data", "paseo-bots", "shared", "Bots"),
+    botId,
+    "paseo-bots",
+  );
+}
+
+function generatePaseoBotId(existingIds: ReadonlySet<string>): string {
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const bytes = randomBytes(4);
+    let suffix = "";
+    for (let i = 0; i < 4; i += 1) {
+      suffix += BASE36_CHARS[bytes[i]! % BASE36_CHARS.length]!;
+    }
+    const candidate = `bot-${Date.now().toString(36)}${suffix}`;
+    if (!existingIds.has(candidate)) return candidate;
+  }
+  throw new Error("生成唯一 paseo-bots Bot ID 失败");
 }
 
 function pickAccentColor(seed: string): string {
@@ -138,12 +210,13 @@ async function readJsonSafe(filePath: string): Promise<unknown | null> {
   }
 }
 
-/** 原子写盘（随机 UUID 临时文件 + rename，失败时尽量清理临时文件），防止并发碰撞或半截 JSON。 */
-async function writeLocalStore(filePath: string, data: LocalBotsTeamsFile): Promise<void> {
+/** 原子写盘（随机 UUID 临时文件 + 显式 0600 权限 + rename，失败时尽量清理临时文件），防止并发碰撞或半截 JSON。 */
+async function writeJsonAtomic0600(filePath: string, data: unknown): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await writeFile(tmpPath, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
+    await chmod(tmpPath, 0o600);
     await rename(tmpPath, filePath);
   } catch (error) {
     await unlink(tmpPath).catch(() => {});
@@ -151,108 +224,50 @@ async function writeLocalStore(filePath: string, data: LocalBotsTeamsFile): Prom
   }
 }
 
-async function readLocalStore(paseoHome: string): Promise<{ file: LocalBotsTeamsFile; exists: boolean }> {
+async function readLocalStore(paseoHome: string): Promise<{ file: LocalBotsStoreFile; exists: boolean }> {
   const filePath = resolveLocalStorePath(paseoHome);
   const raw = await readJsonSafe(filePath);
   if (!raw || typeof raw !== "object") {
     return {
-      file: { version: 1, bots: [], teams: [], runs: [], botOverrides: {} },
+      file: { version: 1, bots: [], botOverrides: {} },
       exists: false,
     };
   }
   const obj = raw as Record<string, unknown>;
+  // 向后兼容历史 bots-teams.json：安全忽略旧版 teams / runs 字段，无损保留 bots 与 botOverrides
   const bots = Array.isArray(obj.bots)
     ? obj.bots.map((item) => BotEntrySchema.safeParse(item)).filter((r) => r.success).map((r) => r.data)
     : [];
-  const teams = Array.isArray(obj.teams)
-    ? obj.teams.map((item) => TeamEntrySchema.safeParse(item)).filter((r) => r.success).map((r) => r.data)
-    : [];
-  const runs = Array.isArray(obj.runs)
-    ? obj.runs.map((item) => TeamRunRecordSchema.safeParse(item)).filter((r) => r.success).map((r) => r.data)
-    : [];
   const botOverrides =
     obj.botOverrides && typeof obj.botOverrides === "object" && !Array.isArray(obj.botOverrides)
-      ? (obj.botOverrides as LocalBotsTeamsFile["botOverrides"])
+      ? (obj.botOverrides as LocalBotsStoreFile["botOverrides"])
       : {};
   return {
-    file: { version: 1, bots, teams, runs, botOverrides },
+    file: { version: 1, bots, botOverrides },
     exists: true,
   };
 }
 
-/** 根据小队拓扑模式和成员列表自动生成默认协作边，供主区图谱立即可视化。 */
-export function buildDefaultTeamEdges(
-  leadBotId: string | null,
-  memberBotIds: readonly string[],
-  mode: TeamTopologyMode,
-): TeamEdge[] {
-  const uniqueMembers = Array.from(new Set(memberBotIds.filter(Boolean)));
-  if (uniqueMembers.length < 2) return [];
-  const effectiveLead = leadBotId && uniqueMembers.includes(leadBotId) ? leadBotId : uniqueMembers[0]!;
-  const others = uniqueMembers.filter((id) => id !== effectiveLead);
-  const edges: TeamEdge[] = [];
-
-  if (mode === "pipeline") {
-    const chain = [effectiveLead, ...others];
-    for (let i = 0; i < chain.length - 1; i += 1) {
-      edges.push({
-        id: `edge-${chain[i]}-${chain[i + 1]}`,
-        fromBotId: chain[i]!,
-        toBotId: chain[i + 1]!,
-        label: i === 0 ? "任务派发" : "阶段交接",
-        kind: i === 0 ? "dispatch" : "handoff",
-      });
-    }
-    return edges;
-  }
-
-  if (mode === "review-loop") {
-    for (const memberId of others) {
-      edges.push({
-        id: `edge-${effectiveLead}-${memberId}`,
-        fromBotId: effectiveLead,
-        toBotId: memberId,
-        label: "派发执行",
-        kind: "dispatch",
-      });
-      edges.push({
-        id: `edge-${memberId}-${effectiveLead}`,
-        fromBotId: memberId,
-        toBotId: effectiveLead,
-        label: "汇总评审",
-        kind: "review",
-      });
-    }
-    return edges;
-  }
-
-  // 默认 hub-spoke：队长向各成员派发任务
-  for (const memberId of others) {
-    edges.push({
-      id: `edge-${effectiveLead}-${memberId}`,
-      fromBotId: effectiveLead,
-      toBotId: memberId,
-      label: "任务协同",
-      kind: "dispatch",
-    });
-  }
-  return edges;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
- * 聚合只读外部插件（paseo-bots 与 personal-assistants）与本地存储的 Bots/小队快照。
+ * 聚合 @oliexe/paseo-bots 与本地回退存储的 Bots 快照（停读已停用的 personal-assistants 目录）。
  * 安全约束：仅读取名称/定位/公开配置字段，绝不读取或透传任何私密 MCP 凭据、邮件密钥或环境变量。
  */
 export async function loadBotsAndTeamsSnapshot(options?: BotsTeamsStoreOptions): Promise<BotsTeamsSnapshot> {
   const paseoHome = resolvePaseoHome(options);
   const { file: localFile, exists: localExists } = await readLocalStore(paseoHome);
 
-  // 1. 只读解析 paseo-bots 设置文件
-  const pbRaw = await readJsonSafe(join(paseoHome, "plugin-settings", "paseo-bots", "bots.json"));
+  // 1. 读取 @oliexe/paseo-bots 设置文件
+  const pbRaw = await readJsonSafe(resolvePaseoBotsSettingsPath(paseoHome));
   const pbValues =
-    pbRaw && typeof pbRaw === "object" && "values" in pbRaw
-      ? ((pbRaw as { values?: unknown }).values as Record<string, unknown> | undefined)
-      : (pbRaw as Record<string, unknown> | null);
+    isPlainRecord(pbRaw) && "values" in pbRaw
+      ? (isPlainRecord(pbRaw.values) ? pbRaw.values : null)
+      : isPlainRecord(pbRaw)
+        ? pbRaw
+        : null;
   const paseoBotsDetected = Boolean(pbValues && Array.isArray(pbValues.bots));
 
   const isSystemDispatchIdentity = (bot: BotEntry): boolean =>
@@ -260,10 +275,8 @@ export async function loadBotsAndTeamsSnapshot(options?: BotsTeamsStoreOptions):
 
   const mergedByKey = new Map<string, BotEntry>();
   const addOrMergeBot = (candidate: BotEntry) => {
-    // 默认按 source + id 严格隔离，仅明确的系统调度台身份允许跨插件合并跳转锚点
-    const existingKey = isSystemDispatchIdentity(candidate)
-      ? `system:${SYSTEM_DISPATCH_BOT_ID}`
-      : `bot:${candidate.source}:${candidate.id}`;
+    // 严格按 source + id 隔离，确保 paseo-bots 中任意 Bot（含同名 Bot）都不会互相覆盖或合并丢 ID
+    const existingKey = `bot:${candidate.source}:${candidate.id}`;
     const existing = mergedByKey.get(existingKey);
     if (!existing) {
       mergedByKey.set(existingKey, candidate);
@@ -276,7 +289,6 @@ export async function loadBotsAndTeamsSnapshot(options?: BotsTeamsStoreOptions):
       pinned: existing.pinned || candidate.pinned,
       isSystem: existing.isSystem || candidate.isSystem,
       paseoBotsId: existing.paseoBotsId ?? candidate.paseoBotsId,
-      personalAssistantId: existing.personalAssistantId ?? candidate.personalAssistantId,
       provider: existing.provider ?? candidate.provider,
       model: existing.model ?? candidate.model,
       workspaceDir: existing.workspaceDir ?? candidate.workspaceDir,
@@ -293,7 +305,7 @@ export async function loadBotsAndTeamsSnapshot(options?: BotsTeamsStoreOptions):
       const id = typeof b.id === "string" ? b.id.trim() : "";
       const name = typeof b.name === "string" ? b.name.trim() : "";
       if (!id || !name || b.archived === true) continue;
-      const isDispatcher = name === "总控调度台" || b.pinned === true;
+      const isDispatcher = name === SYSTEM_DISPATCH_BOT_NAME || b.pinned === true;
       addOrMergeBot({
         id,
         name,
@@ -305,7 +317,7 @@ export async function loadBotsAndTeamsSnapshot(options?: BotsTeamsStoreOptions):
         accentColor: isDispatcher ? "#4F8EF7" : pickAccentColor(id),
         badgeText: deriveBadgeText(name),
         pinned: isDispatcher,
-        isSystem: name === "总控调度台",
+        isSystem: name === SYSTEM_DISPATCH_BOT_NAME,
         archived: false,
         source: "paseo-bots",
         paseoBotsId: id,
@@ -321,39 +333,7 @@ export async function loadBotsAndTeamsSnapshot(options?: BotsTeamsStoreOptions):
     }
   }
 
-  // 2. 只读解析 personal-assistants 机器人与小队数据（忽略 privateMcp 等敏感字段）
-  const paBotsRaw = await readJsonSafe(join(paseoHome, "plugin-data", "personal-assistants", "assistants.json"));
-  const personalAssistantsDetected = Array.isArray(paBotsRaw);
-  if (Array.isArray(paBotsRaw)) {
-    for (const rawBot of paBotsRaw) {
-      if (!rawBot || typeof rawBot !== "object") continue;
-      const b = rawBot as Record<string, unknown>;
-      const id = typeof b.id === "string" ? b.id.trim() : "";
-      const name = typeof b.name === "string" ? b.name.trim() : "";
-      if (!id || !name || typeof b.archivedAt === "string") continue;
-      const isDispatcher = name === "总控调度台" || b.primary === true;
-      const color = typeof b.color === "string" && /^#[0-9A-Fa-f]{6}$/.test(b.color) ? b.color : pickAccentColor(id);
-      addOrMergeBot({
-        id,
-        name,
-        subtitle: extractShortSubtitle(b.delegationNote) || extractShortSubtitle(b.role) || (isDispatcher ? "自动派发任务" : ""),
-        instructions: typeof b.role === "string" ? b.role.slice(0, 16_000) : "",
-        accentColor: color,
-        badgeText: deriveBadgeText(name),
-        pinned: isDispatcher,
-        isSystem: name === "总控调度台" || b.primary === true,
-        archived: false,
-        source: "personal-assistants",
-        personalAssistantId: id,
-        workspaceDir: join(paseoHome, "plugin-data", "personal-assistants", "bots", id, "workspace"),
-        primaryAgentId: typeof b.agentId === "string" ? b.agentId : undefined,
-        createdAt: "",
-        updatedAt: "",
-      });
-    }
-  }
-
-  // 3. 叠加本地新建的 Bot
+  // 2. 叠加本地回退存储中的 Bot
   for (const localBot of localFile.bots) {
     if (localBot.archived) continue;
     addOrMergeBot(localBot);
@@ -389,106 +369,29 @@ export async function loadBotsAndTeamsSnapshot(options?: BotsTeamsStoreOptions):
     bots.unshift(override ? { ...defaultDispatcher, ...override } : defaultDispatcher);
   }
 
-  // 4. 聚合小队（paseo-bots groups + personal-assistants teams.json + 本地 teams）
-  const teamsById = new Map<string, TeamEntry>();
-  const runs: TeamRunRecord[] = [...localFile.runs];
-
-  if (pbValues && Array.isArray(pbValues.groups)) {
-    for (const rawGroup of pbValues.groups) {
-      if (!rawGroup || typeof rawGroup !== "object") continue;
-      const g = rawGroup as Record<string, unknown>;
-      const id = typeof g.id === "string" ? g.id.trim() : "";
-      const name = typeof g.name === "string" ? g.name.trim() : "";
-      if (!id || !name) continue;
-      const memberBotIds = Array.isArray(g.memberIds) ? g.memberIds.filter((x): x is string => typeof x === "string") : [];
-      const leadBotId = typeof g.leadId === "string" ? g.leadId : memberBotIds[0] ?? null;
-      teamsById.set(id, {
-        id,
-        name,
-        description: extractShortSubtitle(g.instructions),
-        instructions: typeof g.instructions === "string" ? g.instructions.slice(0, 16_000) : "",
-        leadBotId,
-        memberBotIds,
-        topologyMode: "hub-spoke",
-        edges: buildDefaultTeamEdges(leadBotId, memberBotIds, "hub-spoke"),
-        source: "paseo-bots",
-        archived: false,
-        createdAt: typeof g.createdAt === "string" ? g.createdAt : "",
-        updatedAt: typeof g.updatedAt === "string" ? g.updatedAt : "",
-      });
-    }
-  }
-
-  const paTeamsRaw = await readJsonSafe(join(paseoHome, "plugin-data", "personal-assistants", "teams.json"));
-  if (paTeamsRaw && typeof paTeamsRaw === "object") {
-    const tObj = paTeamsRaw as Record<string, unknown>;
-    if (Array.isArray(tObj.teams)) {
-      for (const rawTeam of tObj.teams) {
-        if (!rawTeam || typeof rawTeam !== "object") continue;
-        const t = rawTeam as Record<string, unknown>;
-        const id = typeof t.id === "string" ? t.id.trim() : "";
-        const name = typeof t.name === "string" ? t.name.trim() : "";
-        if (!id || !name || typeof t.archivedAt === "string") continue;
-        const memberBotIds = Array.isArray(t.members) ? t.members.filter((x): x is string => typeof x === "string") : [];
-        const leadBotId = memberBotIds[0] ?? null;
-        teamsById.set(id, {
-          id,
-          name,
-          description: extractShortSubtitle(t.instructions),
-          instructions: typeof t.instructions === "string" ? t.instructions.slice(0, 16_000) : "",
-          leadBotId,
-          memberBotIds,
-          topologyMode: "hub-spoke",
-          edges: buildDefaultTeamEdges(leadBotId, memberBotIds, "hub-spoke"),
-          source: "personal-assistants",
-          workspaceId: typeof t.workspace === "string" ? t.workspace : undefined,
-          mainAgentId: typeof t.agentId === "string" ? t.agentId : undefined,
-          archived: false,
-          createdAt: "",
-          updatedAt: "",
-        });
-      }
-    }
-    if (Array.isArray(tObj.sessions)) {
-      for (const rawSession of tObj.sessions) {
-        if (!rawSession || typeof rawSession !== "object") continue;
-        const s = rawSession as Record<string, unknown>;
-        const teamId = typeof s.team === "string" ? s.team : "";
-        const main = typeof s.main === "string" ? s.main : "";
-        if (!teamId || !main) continue;
-        const tasks = Array.isArray(s.tasks) ? (s.tasks as Array<Record<string, unknown>>) : [];
-        const hasFailed = tasks.some((tk) => tk.state === "failed" || tk.state === "uncertain");
-        const hasWorking = s.running === true || tasks.some((tk) => tk.state === "working");
-        const hasAttention = tasks.some((tk) => tk.state === "decision" || tk.state === "limit");
-        runs.push({
-          id: `pa-run-${main}`,
-          teamId,
-          title: (typeof tasks[0]?.task === "string" && tasks[0].task.slice(0, 80)) || `小队运行 ${main.slice(0, 8)}`,
-          status: hasWorking ? "running" : hasFailed ? "failed" : hasAttention ? "attention" : "completed",
-          startedAt: new Date().toISOString(),
-          agentId: main,
-          memberIds: Array.from(new Set(tasks.map((tk) => tk.owner).filter((x): x is string => typeof x === "string"))),
-          summary: `${tasks.length} 个协作任务`,
-        });
-      }
-    }
-  }
-
-  for (const localTeam of localFile.teams) {
-    if (localTeam.archived) continue;
-    teamsById.set(localTeam.id, localTeam);
-  }
-
   return {
     bots,
-    teams: Array.from(teamsById.values()),
-    runs,
     sourcesDetected: {
       paseoBots: paseoBotsDetected,
-      personalAssistants: personalAssistantsDetected,
       localStore: localExists,
     },
   };
+}
+
+/** 初始化 @oliexe/paseo-bots 家目录（memory/log/ 与 0600 权限的 MEMORY.md，避免覆盖已有文件或写入 symlink）。 */
+async function ensurePaseoBotHomeInitialized(paseoHome: string, botId: string): Promise<string> {
+  const botHome = resolvePaseoBotHomeDir(paseoHome, botId);
+  await mkdir(join(botHome, "memory", "log"), { recursive: true, mode: 0o700 });
+  const memoryMdPath = join(botHome, "MEMORY.md");
+  try {
+    await writeFile(memoryMdPath, "", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await chmod(memoryMdPath, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+      throw error;
+    }
+  }
+  return botHome;
 }
 
 export async function createLocalBot(
@@ -505,6 +408,131 @@ export async function createLocalBot(
   options?: BotsTeamsStoreOptions,
 ): Promise<{ bot: BotEntry; snapshot: BotsTeamsSnapshot }> {
   const paseoHome = resolvePaseoHome(options);
+  const pbSettingsPath = resolvePaseoBotsSettingsPath(paseoHome);
+
+  // 1. 优先直写 @oliexe/paseo-bots 设置文件；仅在文件不存在（ENOENT）时回退到本地 bots-teams.json
+  const pbResult = await withStoreFileLock(pbSettingsPath, async () => {
+    let rawText: string;
+    try {
+      rawText = await readFile(pbSettingsPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return null;
+      }
+      throw error;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText) as unknown;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`paseo-bots 配置文件 JSON 损坏，已中止写入以免覆写现有 Bot: ${detail}`);
+    }
+
+    if (!isPlainRecord(parsed)) {
+      throw new Error("paseo-bots 配置文件结构非法：顶层必须为 JSON 对象");
+    }
+
+    const hasValuesWrapper = "values" in parsed;
+    const container = hasValuesWrapper ? parsed.values : parsed;
+    if (!isPlainRecord(container) || !Array.isArray(container.bots)) {
+      throw new Error("paseo-bots 配置文件结构非法：缺少有效的 bots 数组");
+    }
+
+    const existingIds = new Set<string>();
+    for (let i = 0; i < container.bots.length; i += 1) {
+      const parsedBot = ExistingPaseoBotV3Schema.safeParse(container.bots[i]);
+      if (!parsedBot.success) {
+        const issueSummary = parsedBot.error.issues
+          .map((issue) => `${issue.path.length > 0 ? issue.path.join(".") : "(根元素)"}: ${issue.message}`)
+          .join("；");
+        throw new Error(
+          `paseo-bots 配置文件结构非法：bots[${i}] 不符合 v3 BotSchema（${issueSummary}），已中止写入以免覆写现有 Bot`,
+        );
+      }
+      existingIds.add(parsedBot.data.id.trim());
+    }
+
+    const now = new Date().toISOString();
+    const id = generatePaseoBotId(existingIds);
+    // 先初始化家目录（memory/log/ + MEMORY.md）再原子写入 bots.json，防止写盘半成功污染配置
+    const botHome = await ensurePaseoBotHomeInitialized(paseoHome, id);
+
+    // 严格同构 @oliexe/paseo-bots v3 BotSchema
+    const pbBot = {
+      id,
+      name: input.name.trim(),
+      title: (input.subtitle ?? "").trim(),
+      description: "",
+      soul: input.instructions ?? "",
+      avatar: {
+        seed: id,
+        style: "sprout" as const,
+        palette: null,
+        shape: "rounded" as const,
+        imageUrl: null,
+      },
+      hostId: null,
+      provider: input.provider?.trim() || "antigravity",
+      model: input.model?.trim() || "gemini-4-neon",
+      modeId: "full-access",
+      thinkingOptionId: "high",
+      memory: true,
+      mcpServerIds: [] as string[],
+      alwaysAllow: [] as string[],
+      skillIds: [] as string[],
+      apps: [] as string[],
+      appRules: {} as Record<string, never>,
+      voice: { name: null, readReplies: false },
+      contactBots: "allow" as const,
+      routines: [] as unknown[],
+      playbooks: [] as unknown[],
+      cwd: null,
+      chatWorkspace: "background" as const,
+      notify: "chats" as const,
+      pinned: Boolean(input.pinned),
+      archived: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const nextBots = [...container.bots, pbBot];
+    const nextDocument = hasValuesWrapper
+      ? {
+          ...parsed,
+          values: {
+            ...container,
+            bots: nextBots,
+          },
+        }
+      : {
+          ...parsed,
+          bots: nextBots,
+        };
+
+    await writeJsonAtomic0600(pbSettingsPath, nextDocument);
+    const snapshot = await loadBotsAndTeamsSnapshot(options);
+    const resolved = snapshot.bots.find((b) => b.id === id);
+    if (!resolved) {
+      throw new Error(`写入 paseo-bots 后未能回读新建 Bot: ${id}`);
+    }
+    return {
+      bot: {
+        ...resolved,
+        source: "paseo-bots" as const,
+        paseoBotsId: id,
+        workspaceDir: botHome,
+      },
+      snapshot,
+    };
+  });
+
+  if (pbResult) {
+    return pbResult;
+  }
+
+  // 2. 回退分支：未安装 paseo-bots（bots.json 不存在）时沿用本地隔离 bots-teams.json
   const filePath = resolveLocalStorePath(paseoHome);
   return await withStoreFileLock(filePath, async () => {
     const { file } = await readLocalStore(paseoHome);
@@ -530,12 +558,12 @@ export async function createLocalBot(
       createdAt: now,
       updatedAt: now,
     };
-    const next: LocalBotsTeamsFile = {
+    const next: LocalBotsStoreFile = {
       ...EMPTY_LOCAL_FILE,
       ...file,
       bots: [...file.bots, bot],
     };
-    await writeLocalStore(filePath, next);
+    await writeJsonAtomic0600(filePath, next);
     const snapshot = await loadBotsAndTeamsSnapshot(options);
     return { bot, snapshot };
   });
@@ -562,7 +590,7 @@ export async function updateBotEntry(
     const now = new Date().toISOString();
 
     const localIdx = file.bots.findIndex((b) => b.id === input.id);
-    let nextFile: LocalBotsTeamsFile;
+    let nextFile: LocalBotsStoreFile;
     if (localIdx !== -1) {
       const current = file.bots[localIdx]!;
       const updated: BotEntry = {
@@ -603,167 +631,12 @@ export async function updateBotEntry(
       };
     }
 
-    await writeLocalStore(filePath, nextFile);
+    await writeJsonAtomic0600(filePath, nextFile);
     const snapshot = await loadBotsAndTeamsSnapshot(options);
     const resolved = snapshot.bots.find((b) => b.id === input.id);
     if (!resolved) {
       throw new Error(`未找到目标 Bot: ${input.id}`);
     }
     return { bot: resolved, snapshot };
-  });
-}
-
-export async function createLocalTeam(
-  input: {
-    readonly name: string;
-    readonly description?: string;
-    readonly instructions?: string;
-    readonly leadBotId?: string | null;
-    readonly memberBotIds: readonly string[];
-    readonly topologyMode?: TeamTopologyMode;
-  },
-  options?: BotsTeamsStoreOptions,
-): Promise<{ team: TeamEntry; snapshot: BotsTeamsSnapshot }> {
-  const paseoHome = resolvePaseoHome(options);
-  const filePath = resolveLocalStorePath(paseoHome);
-  return await withStoreFileLock(filePath, async () => {
-    const { file } = await readLocalStore(paseoHome);
-    const now = new Date().toISOString();
-    const id = `team-${randomUUID().slice(0, 8)}`;
-    const uniqueMembers = Array.from(new Set(input.memberBotIds.filter(Boolean)));
-    const leadBotId =
-      input.leadBotId && uniqueMembers.includes(input.leadBotId)
-        ? input.leadBotId
-        : uniqueMembers[0] ?? null;
-    const topologyMode = input.topologyMode ?? "hub-spoke";
-    const team: TeamEntry = {
-      id,
-      name: input.name.trim(),
-      description: (input.description ?? "").trim() || `${uniqueMembers.length} 个成员协同`,
-      instructions: input.instructions ?? "",
-      leadBotId,
-      memberBotIds: uniqueMembers,
-      topologyMode,
-      edges: buildDefaultTeamEdges(leadBotId, uniqueMembers, topologyMode),
-      source: "local",
-      archived: false,
-      createdAt: now,
-      updatedAt: now,
-    };
-    const next: LocalBotsTeamsFile = {
-      ...EMPTY_LOCAL_FILE,
-      ...file,
-      teams: [...file.teams, team],
-    };
-    await writeLocalStore(filePath, next);
-    const snapshot = await loadBotsAndTeamsSnapshot(options);
-    return { team, snapshot };
-  });
-}
-
-export async function updateLocalTeam(
-  input: {
-    readonly id: string;
-    readonly name?: string;
-    readonly description?: string;
-    readonly instructions?: string;
-    readonly leadBotId?: string | null;
-    readonly memberBotIds?: readonly string[];
-    readonly topologyMode?: TeamTopologyMode;
-    readonly edges?: readonly TeamEdge[];
-    readonly mainAgentId?: string;
-    readonly workspaceId?: string;
-  },
-  options?: BotsTeamsStoreOptions,
-): Promise<{ team: TeamEntry; snapshot: BotsTeamsSnapshot }> {
-  const paseoHome = resolvePaseoHome(options);
-  const filePath = resolveLocalStorePath(paseoHome);
-  return await withStoreFileLock(filePath, async () => {
-    const { file } = await readLocalStore(paseoHome);
-    const snapshotBefore = await loadBotsAndTeamsSnapshot(options);
-    const existing = snapshotBefore.teams.find((t) => t.id === input.id);
-    if (!existing) {
-      throw new Error(`未找到目标小队: ${input.id}`);
-    }
-    const memberBotIds = input.memberBotIds
-      ? Array.from(new Set(input.memberBotIds.filter(Boolean)))
-      : existing.memberBotIds;
-    const leadBotId =
-      input.leadBotId !== undefined
-        ? input.leadBotId && memberBotIds.includes(input.leadBotId)
-          ? input.leadBotId
-          : memberBotIds[0] ?? null
-        : existing.leadBotId && memberBotIds.includes(existing.leadBotId)
-          ? existing.leadBotId
-          : memberBotIds[0] ?? null;
-    const topologyMode = input.topologyMode ?? existing.topologyMode;
-    const shouldRebuildEdges =
-      input.edges === undefined &&
-      (input.memberBotIds !== undefined || input.leadBotId !== undefined || input.topologyMode !== undefined);
-    const edges = input.edges
-      ? [...input.edges]
-      : shouldRebuildEdges
-        ? buildDefaultTeamEdges(leadBotId, memberBotIds, topologyMode)
-        : existing.edges;
-
-    const updated: TeamEntry = {
-      ...existing,
-      ...(input.name !== undefined ? { name: input.name.trim() } : {}),
-      ...(input.description !== undefined ? { description: input.description.trim() } : {}),
-      ...(input.instructions !== undefined ? { instructions: input.instructions } : {}),
-      leadBotId,
-      memberBotIds,
-      topologyMode,
-      edges,
-      ...(input.mainAgentId !== undefined ? { mainAgentId: input.mainAgentId } : {}),
-      ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
-      updatedAt: new Date().toISOString(),
-    };
-
-    const localIdx = file.teams.findIndex((t) => t.id === input.id);
-    const nextTeams = [...file.teams];
-    if (localIdx !== -1) {
-      nextTeams[localIdx] = updated;
-    } else {
-      nextTeams.push(updated);
-    }
-    await writeLocalStore(filePath, { ...file, teams: nextTeams });
-    const snapshot = await loadBotsAndTeamsSnapshot(options);
-    return { team: updated, snapshot };
-  });
-}
-
-export async function appendLocalTeamRun(
-  input: {
-    readonly teamId: string;
-    readonly title: string;
-    readonly status?: TeamRunRecord["status"];
-    readonly agentId?: string;
-    readonly workspaceId?: string;
-    readonly memberIds?: readonly string[];
-    readonly summary?: string;
-  },
-  options?: BotsTeamsStoreOptions,
-): Promise<{ run: TeamRunRecord; snapshot: BotsTeamsSnapshot }> {
-  const paseoHome = resolvePaseoHome(options);
-  const filePath = resolveLocalStorePath(paseoHome);
-  return await withStoreFileLock(filePath, async () => {
-    const { file } = await readLocalStore(paseoHome);
-    const run: TeamRunRecord = {
-      id: `run-${randomUUID().slice(0, 8)}`,
-      teamId: input.teamId,
-      title: input.title.trim(),
-      status: input.status ?? "running",
-      startedAt: new Date().toISOString(),
-      agentId: input.agentId,
-      workspaceId: input.workspaceId,
-      memberIds: [...(input.memberIds ?? [])],
-      summary: input.summary ?? "",
-    };
-    // 有界保留最近 100 条小队运行记录，避免存储文件无限膨胀
-    const nextRuns = [run, ...file.runs].slice(0, 100);
-    await writeLocalStore(filePath, { ...file, runs: nextRuns });
-    const snapshot = await loadBotsAndTeamsSnapshot(options);
-    return { run, snapshot };
   });
 }

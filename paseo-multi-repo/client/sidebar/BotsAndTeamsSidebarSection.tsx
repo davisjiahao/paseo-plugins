@@ -1,22 +1,10 @@
 import { useState, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import type { BotEntry, TeamEntry, TeamRunRecord, TeamTopologyMode } from "../../shared/bots-teams";
+import type { BotEntry } from "../../shared/bots-teams";
 import { withHexAlpha, type AtriumPalette } from "./atrium-primitives";
 import type { BotOwnedSessionsBucket, BotSessionItem } from "./bots-teams-model";
 import type { AgentLike, WorkspaceLike } from "./sidebar-model";
-
-const TEAM_QUICK_TABS: ReadonlyArray<{
-  readonly key: "chat" | "graph" | "members" | "runs";
-  readonly label: string;
-  readonly accessibilityLabel: string;
-  readonly icon: string;
-}> = [
-  { key: "chat", label: "对话", accessibilityLabel: "对话", icon: "MessageSquareText" },
-  { key: "graph", label: "图谱", accessibilityLabel: "图谱", icon: "Network" },
-  { key: "members", label: "成员", accessibilityLabel: "成员", icon: "Users" },
-  { key: "runs", label: "记录", accessibilityLabel: "运行记录", icon: "Clock" },
-];
 
 const MOBILE_DEFAULT_VISIBLE_BOT_SESSIONS = 3;
 
@@ -52,26 +40,6 @@ function resolveBotRowSummary<W extends WorkspaceLike, A extends AgentLike>(
   return bot.subtitle?.trim() || "暂无会话";
 }
 
-function formatTopologyModeLabel(mode: TeamTopologyMode): string {
-  if (mode === "pipeline") return "流水线";
-  if (mode === "review-loop") return "评审闭环";
-  return "中心协调";
-}
-
-function resolveLatestTeamRun(teamRuns: readonly TeamRunRecord[]): TeamRunRecord | null {
-  if (teamRuns.length === 0) return null;
-  let best = teamRuns[teamRuns.length - 1]!;
-  let bestTs = Date.parse(best.startedAt) || 0;
-  for (const run of teamRuns) {
-    const ts = Date.parse(run.startedAt) || 0;
-    if (ts >= bestTs) {
-      best = run;
-      bestTs = ts;
-    }
-  }
-  return best;
-}
-
 export interface BotsUnifiedSectionProps<
   W extends WorkspaceLike = WorkspaceLike,
   A extends AgentLike = AgentLike,
@@ -97,7 +65,7 @@ export interface BotsUnifiedSectionProps<
 }
 
 /**
- * 纯 Orca 无框纵向双行「Bots」区块（与小队、项目工作区同列自上而下滚动）：
+ * 纯 Orca 无框纵向双行「Bots」区块（与项目工作区同列自上而下滚动）：
  * - 区域头严格遵循「先 Bot 图标再折叠箭头」+ 数量 + 右侧无框 `+` 新建 Bot 按钮；
  * - 每个 Bot 为无框纵向紧凑双行（26×26 徽标 + 7×7 状态点 + 名称/元信息 + 最新会话摘要 + 行内 `⋯`/`+`）；
  * - 选中 Bot 的 1 级平铺最近会话紧贴该行正下方，仅以 1px 轻盈左导轨缩进，零外框套娃。
@@ -222,7 +190,7 @@ export function BotsUnifiedSection<
               const metaText = relTime ?? (count > 0 ? `${count} 会话` : null);
               const summaryText = resolveBotRowSummary(bot, bucket);
 
-              // 移动端且非搜索态默认最多展示 3 条最近会话，防止挤走小队和项目区
+              // 移动端且非搜索态默认最多展示 3 条最近会话，防止挤走下方项目区
               const shouldCapSessions =
                 mobileOrCompact && !hasSearchQuery && sessions.length > MOBILE_DEFAULT_VISIBLE_BOT_SESSIONS;
               const visibleSessions =
@@ -473,285 +441,6 @@ export function BotsUnifiedSection<
   );
 }
 
-export interface TeamsUnifiedSectionProps {
-  readonly teams: readonly TeamEntry[];
-  readonly runs: readonly TeamRunRecord[];
-  readonly selectedTeamId: string | null;
-  readonly mobileOrCompact?: boolean;
-  readonly palette: AtriumPalette;
-  readonly onSelectTeam: (teamId: string) => void;
-  readonly onOpenCreateTeam: () => void;
-  readonly onOpenTeam: (team: TeamEntry, tab?: "chat" | "graph" | "members" | "runs") => void;
-}
-
-/**
- * 纯 Orca 无框纵向双行「小队」区块（紧接 Bots 下方、项目工作区上方）：
- * - 区域头严格遵循「先 Users 图标再折叠箭头」+ 数量 + 右侧无框 `+` 新建小队按钮；
- * - 0 小队时仅渲染极简无框单行 `+ 创建第一个小队`；
- * - 有小队时渲染与 Bots 一致的无框纵向双行，并在选中行正下方紧贴缩进四 Tab 快捷胶囊。
- */
-export function TeamsUnifiedSection({
-  teams,
-  runs,
-  selectedTeamId,
-  mobileOrCompact = false,
-  palette,
-  onSelectTeam,
-  onOpenCreateTeam,
-  onOpenTeam,
-}: TeamsUnifiedSectionProps) {
-  const [sectionCollapsed, setSectionCollapsed] = useState(false);
-  const [hoveredTeamId, setHoveredTeamId] = useState<string | null>(null);
-
-  const activeTeam = teams.find((t) => t.id === selectedTeamId) ?? null;
-  const guideColor = withHexAlpha(palette.guide, palette.dark ? 0.35 : 0.65);
-
-  return (
-    <View testID="sidebar-teams-section" style={styles.sectionBlock}>
-      {/* 区域头：严格遵循先 Users 图标再箭头 */}
-      <View style={styles.sectionHeaderRow}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={sectionCollapsed ? "展开小队区域" : "折叠小队区域"}
-          accessibilityState={{ expanded: !sectionCollapsed }}
-          {...(Platform.OS === "web" ? ({ "aria-expanded": !sectionCollapsed } as Record<string, unknown>) : undefined)}
-          onPress={() => setSectionCollapsed((prev) => !prev)}
-          style={styles.sectionTitleGroup}
-        >
-          <View style={styles.leadingIconCluster}>
-            <Icon name="Users" size={13} color={palette.accent} />
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={sectionCollapsed ? "展开小队" : "折叠小队"}
-              accessibilityState={{ expanded: !sectionCollapsed }}
-              hitSlop={{ top: 10, bottom: 10, left: 4, right: 6 }}
-              onPress={(e) => {
-                e.stopPropagation();
-                setSectionCollapsed((prev) => !prev);
-              }}
-              style={styles.leadingChevronBtn}
-            >
-              <Icon
-                name={sectionCollapsed ? "ChevronRight" : "ChevronDown"}
-                size={13}
-                color={palette.muted}
-              />
-            </Pressable>
-          </View>
-          <Text style={[styles.sectionTitle, { color: palette.muted }]}>小队</Text>
-          <Text style={[styles.sectionCount, { color: palette.muted }]}>{teams.length}</Text>
-        </Pressable>
-
-        <Pressable
-          testID="sidebar-create-team-btn"
-          accessibilityRole="button"
-          accessibilityLabel="新建小队"
-          hitSlop={mobileOrCompact ? 6 : 4}
-          onPress={onOpenCreateTeam}
-          style={({ pressed }) => [
-            styles.headerPlusBtn,
-            mobileOrCompact ? styles.mobileTouchBtn : undefined,
-            {
-              backgroundColor: pressed ? palette.pressed : "transparent",
-            },
-          ]}
-        >
-          <Icon name="Plus" size={14} color={palette.muted} />
-        </Pressable>
-      </View>
-
-      {!sectionCollapsed ? (
-        <View style={styles.sectionBody}>
-          {/* 保留 sidebar-teams-card-grid 选择器兼容性，改为纯 Orca 无框纵向单列 */}
-          <View testID="sidebar-teams-card-grid" style={styles.verticalList}>
-            {teams.length === 0 ? (
-              <Pressable
-                testID="sidebar-empty-create-team-btn"
-                accessibilityRole="button"
-                accessibilityLabel="创建第一个小队"
-                onPress={onOpenCreateTeam}
-                style={({ pressed }) => [
-                  styles.emptyTeamRow,
-                  mobileOrCompact ? { minHeight: 36 } : undefined,
-                  {
-                    borderWidth: 0,
-                    backgroundColor: pressed ? palette.pressed : "transparent",
-                  },
-                ]}
-              >
-                <Icon name="Plus" size={13} color={palette.muted} />
-                <Text numberOfLines={1} style={[styles.emptyTeamText, { color: palette.muted }]}>
-                  创建第一个小队
-                </Text>
-              </Pressable>
-            ) : (
-              teams.map((team) => {
-                const teamRuns = runs.filter((r) => r.teamId === team.id);
-                const hasRunning = teamRuns.some((r) => r.status === "running");
-                const hasAttention = teamRuns.some(
-                  (r) => r.status === "attention" || r.status === "failed",
-                );
-                const latestRun = resolveLatestTeamRun(teamRuns);
-                const isSelected = activeTeam?.id === team.id;
-                const isHovered = hoveredTeamId === team.id;
-                const statusDotColor = hasRunning
-                  ? palette.running
-                  : hasAttention
-                    ? palette.warning
-                    : null;
-                const metaLabel = hasRunning
-                  ? "运行中"
-                  : hasAttention
-                    ? "待关注"
-                    : `${team.memberBotIds.length} 成员`;
-                const metaColor = hasRunning
-                  ? palette.running
-                  : hasAttention
-                    ? palette.warning
-                    : palette.muted;
-                const summaryText =
-                  latestRun?.summary?.trim() ||
-                  latestRun?.title?.trim() ||
-                  team.description?.trim() ||
-                  `${formatTopologyModeLabel(team.topologyMode)} · ${team.memberBotIds.length} 成员`;
-
-                return (
-                  <View key={team.id} style={styles.rowGroup}>
-                    <Pressable
-                      testID={`sidebar-team-row-${team.id}`}
-                      accessibilityRole="button"
-                      accessibilityLabel={`打开小队 ${team.name}`}
-                      accessibilityState={{ selected: isSelected }}
-                      {...(Platform.OS === "web"
-                        ? ({ "aria-selected": isSelected } as Record<string, unknown>)
-                        : undefined)}
-                      onPress={() => {
-                        onSelectTeam(team.id);
-                        onOpenTeam(team);
-                      }}
-                      onPointerEnter={() => setHoveredTeamId(team.id)}
-                      onPointerLeave={() =>
-                        setHoveredTeamId((prev) => (prev === team.id ? null : prev))
-                      }
-                      style={({ pressed }) => [
-                        styles.entityRow,
-                        mobileOrCompact ? styles.entityRowMobile : undefined,
-                        {
-                          borderWidth: 0,
-                          backgroundColor: pressed
-                            ? palette.pressed
-                            : isSelected
-                              ? withHexAlpha(palette.accent, palette.dark ? 0.14 : 0.08)
-                              : isHovered
-                                ? palette.hover
-                                : "transparent",
-                        },
-                      ]}
-                    >
-                      <View style={styles.badgeWrap}>
-                        <View
-                          style={[
-                            styles.badgeBox,
-                            {
-                              backgroundColor: withHexAlpha(
-                                palette.accent,
-                                palette.dark ? 0.2 : 0.12,
-                              ),
-                            },
-                          ]}
-                        >
-                          <Icon name="GitBranch" size={13} color={palette.accent} />
-                        </View>
-                        {statusDotColor ? (
-                          <View
-                            style={[
-                              styles.statusDot,
-                              {
-                                backgroundColor: statusDotColor,
-                                borderColor: palette.background,
-                              },
-                            ]}
-                          />
-                        ) : null}
-                      </View>
-
-                      <View style={styles.rowMain}>
-                        <View style={styles.rowTopLine}>
-                          <Text
-                            numberOfLines={1}
-                            style={[
-                              styles.rowTitle,
-                              {
-                                color: palette.foreground,
-                                fontWeight: isSelected ? "600" : "500",
-                                opacity: isSelected ? 1 : 0.92,
-                              },
-                            ]}
-                          >
-                            {team.name}
-                          </Text>
-                          <Text numberOfLines={1} style={[styles.rowMeta, { color: metaColor }]}>
-                            {metaLabel}
-                          </Text>
-                        </View>
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.rowSubtitle, { color: palette.muted }]}
-                        >
-                          {summaryText}
-                        </Text>
-                      </View>
-                    </Pressable>
-
-                    {/* 选中某小队时紧贴该行正下方缩进展示一行超紧凑四 Tab 快捷胶囊 */}
-                    {isSelected ? (
-                      <View
-                        testID={`sidebar-team-quick-panel-${team.id}`}
-                        style={[
-                          styles.inlineTeamQuickPanel,
-                          { borderLeftColor: guideColor },
-                        ]}
-                      >
-                        {TEAM_QUICK_TABS.map((t) => (
-                          <Pressable
-                            key={t.key}
-                            testID={`sidebar-team-quick-tab-${t.key}`}
-                            accessibilityRole="button"
-                            accessibilityLabel={`打开 ${team.name} ${t.accessibilityLabel}`}
-                            onPress={() => onOpenTeam(team, t.key)}
-                            style={({ pressed }) => [
-                              styles.quickPillBtn,
-                              mobileOrCompact ? { minHeight: 36 } : undefined,
-                              {
-                                borderWidth: 0,
-                                backgroundColor: pressed
-                                  ? palette.pressed
-                                  : withHexAlpha(palette.surface, palette.dark ? 0.72 : 0.88),
-                              },
-                            ]}
-                          >
-                            <Icon name={t.icon} size={11} color={palette.accent} />
-                            <Text
-                              numberOfLines={1}
-                              style={[styles.quickPillText, { color: palette.foreground }]}
-                            >
-                              {t.label}
-                            </Text>
-                          </Pressable>
-                        ))}
-                      </View>
-                    ) : null}
-                  </View>
-                );
-              })
-            )}
-          </View>
-        </View>
-      ) : null}
-    </View>
-  );
-}
-
 const styles = StyleSheet.create({
   sectionBlock: {
     paddingHorizontal: 8,
@@ -947,45 +636,5 @@ const styles = StyleSheet.create({
   emptyActionBtnText: {
     fontSize: 11,
     fontWeight: "600",
-  },
-  emptyTeamRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    minHeight: 32,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-    borderWidth: 0,
-  },
-  emptyTeamText: {
-    fontSize: 12,
-    fontWeight: "500",
-  },
-  inlineTeamQuickPanel: {
-    marginLeft: 13,
-    paddingLeft: 9,
-    borderLeftWidth: 1,
-    paddingTop: 3,
-    paddingBottom: 2,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
-  quickPillBtn: {
-    flex: 1,
-    minWidth: 0,
-    height: 26,
-    borderRadius: 999,
-    borderWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 3,
-    paddingHorizontal: 4,
-  },
-  quickPillText: {
-    fontSize: 10.5,
-    fontWeight: "500",
   },
 });

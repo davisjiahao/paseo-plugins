@@ -95,11 +95,9 @@ import {
 import { GlobalNavRail } from "./GlobalNavRail"; // V4：最左侧固定 40px 竖向纯图标栏
 import { buildTaskFlowModel, type TaskFlowCard } from "../../shared/sidebar-task-flow";
 import { TaskFlowSidebar } from "./TaskFlowSidebar";
+import { BotsUnifiedSection } from "./BotsAndTeamsSidebarSection"; // V4：统一工作台单列（Bots + 项目工作区）
 import {
-  BotsUnifiedSection,
-  TeamsUnifiedSection,
-} from "./BotsAndTeamsSidebarSection"; // V4：统一工作台单列（Bots 横向 2 列 + 小队横向 2 列，不分 Tab）
-import {
+  BOTS_TEAMS_QUERY_KEY,
   buildEffectiveBotsAndSessions,
   collectManagedBotWorkspaceDirs,
   isLocalManagedBotWorkspace,
@@ -107,11 +105,8 @@ import {
 } from "./bots-teams-model"; // Bots 会话归属、本地目录隔离过滤、置顶排序与完整配置页路由模型
 import { BotDetailDrawer } from "../bots/BotDetailDrawer"; // 需求 5：Bot 详情抽屉（点击 ⋯ 打开）
 import { CreateBotModal } from "../bots/CreateBotModal"; // 需求 4：Bots 标题 + 新建 Bot 弹窗
-import { CreateTeamModal } from "../bots/CreateTeamModal"; // 需求 4：小队标题 + 新建小队弹窗
-import { BOTS_TEAMS_QUERY_KEY } from "../bots/TeamWorkspaceScreen";
 import {
   createBotRpc,
-  createTeamRpc,
   listBotsAndTeamsRpc,
   type BotEntry,
 } from "../../shared/bots-teams";
@@ -226,8 +221,6 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
     panelId: string,
     workspaceRef?: WorkspaceRef,
   ) => void;
-  /** 需求 6：点击小队行在主区打开小队工作台（对话 / 图谱 / 成员 / 运行记录）。 */
-  readonly onOpenTeamScreen?: (teamId: string, tab?: "chat" | "graph" | "members" | "runs") => void;
   /** 需求 5：Bot 详情抽屉进入本插件内置完整配置页兜底入口。 */
   readonly onOpenBotConfigScreen?: (botId: string) => void;
 }
@@ -4611,7 +4604,6 @@ export function MultiRepoSidebar({
   onOpenChangesPanel,
   onOpenPlanningPanel, // MRA-002：解构独立规划面板回调
   onOpenExternalPanel,
-  onOpenTeamScreen,
   onOpenBotConfigScreen,
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
@@ -4633,7 +4625,6 @@ export function MultiRepoSidebar({
   const [hostNavAvailable, setHostNavAvailable] = useState(false);
   const [externalPluginActive, setExternalPluginActive] = useState(false);
   const [clickedExternalId, setClickedExternalId] = useState<string | null>(null);
-  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
   const lastActiveAgentRef = useRef<AgentRef | null>(null);
   const lastActiveWorkspaceRef = useRef<WorkspaceRef | null>(null);
   const hostNavRailController = useRef<ReturnType<typeof createHostNavRailController> | null>(null);
@@ -4724,11 +4715,10 @@ export function MultiRepoSidebar({
   const resolveGitProjects = useRpc(resolveGitProjectsRpc); // 批量探测单仓工作区目录真实 Git 归属项目名
   const listBotsAndTeams = useRpc(listBotsAndTeamsRpc);
   const createBot = useRpc(createBotRpc);
-  const createTeam = useRpc(createTeamRpc);
   const queryClient = useQueryClient();
   const toast = useToast();
 
-  // 聚合读取 Bots / 小队 / 运行记录（兼容单测 stub 返回空对象）
+  // 聚合读取 Bots 快照（兼容单测 stub 返回空对象）
   const botsTeamsQuery = useQuery({
     queryKey: BOTS_TEAMS_QUERY_KEY,
     queryFn: () => listBotsAndTeams({}),
@@ -4737,9 +4727,7 @@ export function MultiRepoSidebar({
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [drawerBot, setDrawerBot] = useState<BotEntry | null>(null);
   const [createBotOpen, setCreateBotOpen] = useState(false);
-  const [createTeamOpen, setCreateTeamOpen] = useState(false);
   const [submittingBot, setSubmittingBot] = useState(false);
-  const [submittingTeam, setSubmittingTeam] = useState(false);
   const handleSelectSortMode = useCallback( // 改动原因：定义工具栏排序菜单项选择处理器，立即关闭菜单并按平台分支保存偏好；业务背景：Web 写 ui-store、Native 复用 submitSidebarSort；影响范围：MultiRepoSidebar.tsx
     (nextMode: SidebarSortMode) => { // 接收用户选择的排序方式枚举。
       setSortMenuOpen(false); // 选中后立即关闭排序菜单。
@@ -5791,8 +5779,6 @@ export function MultiRepoSidebar({
 
   const hasSearchQuery = searchQuery.trim().length > 0; // 改动原因：统一搜索态标志，临时展开折叠区并禁用折叠按钮防止退出搜索后延迟翻转；业务背景：BO-02 收口修复；影响范围：固定置顶区折叠控制
   const snapshotBots = Array.isArray(botsTeamsQuery.data?.bots) ? botsTeamsQuery.data.bots : [];
-  const snapshotTeams = Array.isArray(botsTeamsQuery.data?.teams) ? botsTeamsQuery.data.teams : [];
-  const snapshotRuns = Array.isArray(botsTeamsQuery.data?.runs) ? botsTeamsQuery.data.runs : [];
   const managedBotDirs = useMemo(() => collectManagedBotWorkspaceDirs(snapshotBots), [snapshotBots]);
 
   // V4 消费侧过滤（严禁触碰 sidebar-model.ts）：分离本插件自建 Bot 专用目录工作区，避免污染下方项目工作区树
@@ -5976,32 +5962,6 @@ export function MultiRepoSidebar({
       }
     },
     [createBot, queryClient, toast],
-  );
-  const handleCreateTeamSubmit = useCallback(
-    async (input: {
-      readonly name: string;
-      readonly description: string;
-      readonly instructions: string;
-      readonly leadBotId: string | null;
-      readonly memberBotIds: readonly string[];
-      readonly topologyMode: "hub-spoke" | "pipeline" | "review-loop";
-    }) => {
-      setSubmittingTeam(true);
-      try {
-        const res = await createTeam({
-          ...input,
-          memberBotIds: [...input.memberBotIds],
-        });
-        setSelectedTeamId(res.team.id);
-        setCreateTeamOpen(false);
-        await queryClient.invalidateQueries({ queryKey: BOTS_TEAMS_QUERY_KEY });
-        toast.show(`已创建小队「${res.team.name}」`, { variant: "info" });
-        onOpenTeamScreen?.(res.team.id, "graph");
-      } finally {
-        setSubmittingTeam(false);
-      }
-    },
-    [createTeam, onOpenTeamScreen, queryClient, toast],
   );
   const handleOpenBotFullConfig = useCallback(
     (target: ReturnType<typeof resolveBotFullConfigTarget>, bot: BotEntry) => {
@@ -6558,7 +6518,7 @@ export function MultiRepoSidebar({
             style={{ flex: 1 }}
             contentContainerStyle={{ paddingBottom: 18 }}
           >
-            {/* 纯 Orca 无框纵向双行：自上而下依次展示 Bots → 小队 → 项目工作区（不分 Tab，无独立自由对话） */}
+            {/* 纯 Orca 无框纵向双行：自上而下依次展示 Bots → 项目工作区（不分 Tab，无独立自由对话） */}
             <BotsUnifiedSection
               bots={effectiveBotsState.effectiveBots}
               activeBotId={effectiveBotsState.activeBotId}
@@ -6610,27 +6570,6 @@ export function MultiRepoSidebar({
                   onOpenAgentActionMenu={handleOpenAgentActionMenu}
                 />
               )}
-            />
-
-            <TeamsUnifiedSection
-              teams={snapshotTeams}
-              runs={snapshotRuns}
-              selectedTeamId={selectedTeamId}
-              mobileOrCompact={mobileOrCompact}
-              palette={palette}
-              onSelectTeam={setSelectedTeamId}
-              onOpenCreateTeam={() => setCreateTeamOpen(true)}
-              onOpenTeam={(team, tab) => {
-                try {
-                  setExternalPluginActive(false);
-                  setClickedExternalId(null);
-                  onOpenTeamScreen?.(team.id, tab);
-                } catch (err) {
-                  toast.show(`打开小队失败: ${err instanceof Error ? err.message : String(err)}`, {
-                    variant: "error",
-                  });
-                }
-              }}
             />
 
             {/* 下方紧接完整老项目工作区（分隔线 + 工具栏 + 搜索框 + 多仓/单仓项目树，100% 老功能完整保留） */}
@@ -7735,16 +7674,6 @@ export function MultiRepoSidebar({
         palette={palette}
         onClose={() => setCreateBotOpen(false)}
         onSubmit={handleCreateBotSubmit}
-      />
-
-      {/* 需求 4：小队标题右侧 + 新建小队弹窗 */}
-      <CreateTeamModal
-        open={createTeamOpen}
-        bots={effectiveBotsState.effectiveBots}
-        submitting={submittingTeam}
-        palette={palette}
-        onClose={() => setCreateTeamOpen(false)}
-        onSubmit={handleCreateTeamSubmit}
       />
 
       {/* 改动原因：新增工具栏排序快捷菜单弹窗（沿用 SDK Modal，支持 Esc 与点外关闭）；业务背景：点按排序图标展示四档共用排序选项并即时保存；影响范围：MultiRepoSidebar.tsx */}

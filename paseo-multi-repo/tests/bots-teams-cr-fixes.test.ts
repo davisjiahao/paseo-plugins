@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,11 +8,10 @@ import { pathToFileURL } from "node:url";
 import test, { after } from "node:test";
 import {
   SYSTEM_DISPATCH_BOT_ID,
-  appendLocalTeamRun,
   createLocalBot,
-  createLocalTeam,
   loadBotsAndTeamsSnapshot,
   resolveLocalBotWorkspaceDir,
+  resolvePaseoBotHomeDir,
   updateBotEntry,
 } from "../server/bots-teams-store";
 import {
@@ -94,11 +93,11 @@ function makeWorkspaceEntry(id: string, directory: string, title: string, agentI
   };
 }
 
-test("CR P1-1: 并发创建 Bot、更新 Bot 与追加小队 Run 无 ENOENT 且不丢失任何更新", async () => {
+test("CR P1-1: 并发创建/更新本地 Bot 与并发直写 paseo-bots/bots.json 无 ENOENT 且不丢失任何更新", async () => {
   const fakeHome = await mkdtemp(join(tmpdir(), "paseo-cr-p1-1-"));
   try {
     const opts = { paseoHome: fakeHome };
-    // 先并行创建 6 个本地 Bot
+    // 1. 本地回退路径：并发创建 6 个本地 Bot + 并发混跑 updateBotEntry + createLocalBot
     const botNames = Array.from({ length: 6 }, (_, i) => `Concurrent Bot ${i + 1}`);
     const createdBots = await Promise.all(
       botNames.map((name) => createLocalBot({ name, subtitle: `init-${name}` }, opts)),
@@ -106,16 +105,8 @@ test("CR P1-1: 并发创建 Bot、更新 Bot 与追加小队 Run 无 ENOENT 且�
     const createdIds = createdBots.map((item) => item.bot.id);
     assert.equal(new Set(createdIds).size, 6, "并发创建的 6 个 Bot 必须拥有唯一 ID");
 
-    // 创建小队后，再并发混跑 updateBotEntry + createLocalBot + appendLocalTeamRun
-    const { team } = await createLocalTeam(
-      { name: "并发小队", leadBotId: createdIds[0]!, memberBotIds: createdIds.slice(0, 3) },
-      opts,
-    );
     await Promise.all([
       ...createdIds.map((id, i) => updateBotEntry({ id, subtitle: `updated-${i + 1}` }, opts)),
-      ...Array.from({ length: 5 }, (_, i) =>
-        appendLocalTeamRun({ teamId: team.id, title: `Run ${i + 1}`, status: "running" }, opts),
-      ),
       createLocalBot({ name: "Extra Concurrent Bot 7", subtitle: "extra-7" }, opts),
     ]);
 
@@ -129,28 +120,107 @@ test("CR P1-1: 并发创建 Bot、更新 Bot 与追加小队 Run 无 ENOENT 且�
       snapshot.bots.some((b) => b.name === "Extra Concurrent Bot 7"),
       "并发混跑新建的第 7 个 Bot 必须完整落盘",
     );
-    const teamRuns = snapshot.runs.filter((r) => r.teamId === team.id);
-    assert.equal(teamRuns.length, 5, "并发追加的 5 条小队 Run 必须全部保留");
 
-    // 检查落盘目录不存在残留 .tmp 文件，且 JSON 可正常解析
     const storeDir = join(fakeHome, "plugin-data", "paseo-multi-repo");
     const files = await readdir(storeDir);
     assert.equal(files.some((name) => name.endsWith(".tmp")), false, "正常落盘后不得残留 .tmp 文件");
     const persisted = JSON.parse(await readFile(join(storeDir, "bots-teams.json"), "utf8")) as {
       bots: unknown[];
-      runs: unknown[];
     };
     assert.equal(persisted.bots.length, 7);
-    assert.equal(persisted.runs.length, 5);
+
+    // 2. 直写 paseo-bots/bots.json 路径：并发创建 6 个 Bot 严格串行锁保护，零丢写、零 .tmp 残留且权限 0600
+    const pbHome = await mkdtemp(join(tmpdir(), "paseo-cr-p1-1-pb-"));
+    try {
+      const pbDir = join(pbHome, "plugin-settings", "paseo-bots");
+      const pbPath = join(pbDir, "bots.json");
+      await mkdir(pbDir, { recursive: true });
+      await writeFile(
+        pbPath,
+        JSON.stringify({
+          version: 3,
+          values: {
+            bots: [
+              {
+                id: "bot-existing-1",
+                name: "Existing Bot",
+                title: "原有 Bot",
+                avatar: { seed: "bot-existing-1" },
+                provider: "antigravity",
+                createdAt: "2026-12-01T00:00:00.000Z",
+                updatedAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+            ui: { listWidth: 320 },
+          },
+        }),
+        "utf8",
+      );
+      const pbCreated = await Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          createLocalBot({ name: `PB Concurrent ${i + 1}`, subtitle: `sub-${i + 1}` }, { paseoHome: pbHome }),
+        ),
+      );
+      const pbIds = pbCreated.map((r) => r.bot.id);
+      assert.equal(new Set(pbIds).size, 6, "并发直写 paseo-bots 的 6 个 Bot ID 必须唯一");
+      const pbDoc = JSON.parse(await readFile(pbPath, "utf8")) as {
+        version: number;
+        values: { bots: Array<{ id: string }>; ui: { listWidth: number } };
+      };
+      assert.equal(pbDoc.version, 3);
+      assert.deepEqual(pbDoc.values.ui, { listWidth: 320 });
+      assert.equal(pbDoc.values.bots.length, 7, "原有 1 个 + 并发新建 6 个 Bot 必须全部落盘零丢写");
+      assert.equal((await stat(pbPath)).mode & 0o777, 0o600);
+      const pbDirFiles = await readdir(pbDir);
+      assert.equal(pbDirFiles.some((name) => name.endsWith(".tmp")), false, "paseo-bots 目录不得残留 .tmp 文件");
+      for (const id of pbIds) {
+        const home = resolvePaseoBotHomeDir(pbHome, id);
+        assert.equal((await stat(join(home, "memory", "log"))).isDirectory(), true);
+        assert.equal((await stat(join(home, "MEMORY.md"))).isFile(), true);
+      }
+    } finally {
+      await rm(pbHome, { recursive: true, force: true });
+    }
   } finally {
     await rm(fakeHome, { recursive: true, force: true });
   }
 });
 
-test("CR P1-5: 同名本地 Bot 与外部 Bot 各自保留独立 ID/目录/会话桶且可独立更新", async () => {
+test("CR P1-5: 同名 Bot（含 paseo-bots 内同名与预存本地同名）各自保留独立 ID/目录/会话桶且可独立更新", async () => {
   const fakeHome = await mkdtemp(join(tmpdir(), "paseo-cr-p1-5-"));
   try {
     const opts = { paseoHome: fakeHome };
+    // 先预存 1 个历史本地同名 Bot（bots-teams.json），再挂载 paseo-bots/bots.json
+    const localStoreDir = join(fakeHome, "plugin-data", "paseo-multi-repo");
+    const localBotDir = resolveLocalBotWorkspaceDir(fakeHome, "bot-local-same");
+    await mkdir(localStoreDir, { recursive: true });
+    await mkdir(localBotDir, { recursive: true });
+    await writeFile(
+      join(localStoreDir, "bots-teams.json"),
+      JSON.stringify({
+        version: 1,
+        bots: [
+          {
+            id: "bot-local-same",
+            name: "Same Name",
+            subtitle: "本地 Bot",
+            instructions: "",
+            accentColor: "#4F8EF7",
+            badgeText: "SN",
+            pinned: false,
+            isSystem: false,
+            archived: false,
+            source: "local",
+            workspaceDir: localBotDir,
+            createdAt: "",
+            updatedAt: "",
+          },
+        ],
+        botOverrides: {},
+      }),
+      "utf8",
+    );
+
     const pbDir = join(fakeHome, "plugin-settings", "paseo-bots");
     await mkdir(pbDir, { recursive: true });
     await writeFile(
@@ -158,34 +228,45 @@ test("CR P1-5: 同名本地 Bot 与外部 Bot 各自保留独立 ID/目录/会�
       JSON.stringify({
         values: {
           bots: [
-            { id: "ext-same-id", name: "Same Name", title: "外部 Bot" },
-            { id: "ext-dispatch-id", name: "总控调度台", title: "外部系统调度台", pinned: true },
+            {
+              id: "ext-same-id",
+              name: "Same Name",
+              title: "外部 Bot",
+              avatar: { seed: "ext-same-id" },
+              provider: "antigravity",
+              createdAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+            {
+              id: "ext-dispatch-id",
+              name: "总控调度台",
+              title: "外部系统调度台",
+              avatar: { seed: "ext-dispatch-id" },
+              provider: "antigravity",
+              pinned: true,
+              createdAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
           ],
-          groups: [],
         },
       }),
       "utf8",
     );
 
-    const { bot: localSame } = await createLocalBot({ name: "Same Name", subtitle: "本地 Bot" }, opts);
-    const { bot: localNamedDispatcher } = await createLocalBot(
-      { name: "总控调度台", subtitle: "本地同名非系统 Bot" },
-      opts,
-    );
+    // 在 paseo-bots 中再新建一个同名 Bot，验证 ID/目录均独立不覆盖
+    const { bot: createdSamePb } = await createLocalBot({ name: "Same Name", subtitle: "新建 PB 同名" }, opts);
+    assert.equal(createdSamePb.source, "paseo-bots");
+    assert.notEqual(createdSamePb.id, "ext-same-id");
 
     const snap = await loadBotsAndTeamsSnapshot(opts);
     const sameNameBots = snap.bots.filter((b) => b.name === "Same Name");
-    assert.equal(sameNameBots.length, 2, "同名外部 Bot 与本地 Bot 必须同时保留");
-    const extBot = sameNameBots.find((b) => b.source === "paseo-bots");
-    const locBot = sameNameBots.find((b) => b.source === "local");
+    assert.equal(sameNameBots.length, 3, "外部已有、外部新建与预存本地同名 Bot 必须同时保留");
+    const extBot = sameNameBots.find((b) => b.id === "ext-same-id");
+    const locBot = sameNameBots.find((b) => b.id === "bot-local-same");
     assert.ok(extBot && locBot);
-    assert.equal(extBot.id, "ext-same-id");
-    assert.equal(locBot.id, localSame.id);
     assert.notEqual(extBot.workspaceDir, locBot.workspaceDir);
+    assert.notEqual(extBot.workspaceDir, createdSamePb.workspaceDir);
 
-    // 验证普通本地 Bot 即便命名为「总控调度台」，也不应被外部系统调度台吞并
-    const localDispatchCopy = snap.bots.find((b) => b.id === localNamedDispatcher.id);
-    assert.ok(localDispatchCopy && localDispatchCopy.source === "local" && localDispatchCopy.isSystem === false);
     assert.ok(
       snap.bots.some((b) => b.id === "ext-dispatch-id" && b.isSystem === true),
       "外部系统调度台应保持独立存在",
@@ -198,10 +279,10 @@ test("CR P1-5: 同名本地 Bot 与外部 Bot 各自保留独立 ID/目录/会�
 
     // 验证可独立更新本地同名 Bot，不影响外部同名 Bot
     const { bot: updatedLocal, snapshot: snapAfterUpdate } = await updateBotEntry(
-      { id: localSame.id, subtitle: "本地已更新" },
+      { id: "bot-local-same", subtitle: "本地已更新" },
       opts,
     );
-    assert.equal(updatedLocal.id, localSame.id);
+    assert.equal(updatedLocal.id, "bot-local-same");
     assert.equal(updatedLocal.subtitle, "本地已更新");
     assert.equal(snapAfterUpdate.bots.find((b) => b.id === "ext-same-id")?.subtitle, "外部 Bot");
 
@@ -218,7 +299,7 @@ test("CR P1-5: 同名本地 Bot 与外部 Bot 各自保留独立 ID/目录/会�
       ["ag-ext-1"],
     );
     assert.deepEqual(
-      modeled.sessionsByBotId.get(localSame.id)?.sessions.map((s) => s.node.agent.id),
+      modeled.sessionsByBotId.get("bot-local-same")?.sessions.map((s) => s.node.agent.id),
       ["ag-loc-1"],
     );
   } finally {
@@ -827,76 +908,7 @@ test("V5 真机#2: scanHostGlobalNavItems 合并平级 trailing 数字角标至�
   assert.equal(itemsE.some((item) => item.label === "4"), true);
 });
 
-test("V5 CR P1-3: 原生端隐藏小队页不误判活跃且跨 hostId 路由严格隔离", async () => {
-  const {
-    dispatchTeamScreenRoute,
-    hasActiveTeamScreen,
-    setTeamScreenFocus,
-    subscribeTeamScreenRoute,
-  } = await import("../client/bots/team-screen-bus");
-
-  const g = globalThis as { location?: unknown };
-  const hadLocation = Object.prototype.hasOwnProperty.call(g, "location");
-  const prevLocation = g.location;
-  delete g.location;
-
-  const receivedA: unknown[] = [];
-  const receivedB: unknown[] = [];
-  const receivedLegacy: unknown[] = [];
-  const tokenB = Symbol("host-b-screen");
-
-  const unsubA = subscribeTeamScreenRoute((next) => receivedA.push(next), { hostId: "host-a" });
-  const unsubB = subscribeTeamScreenRoute((next) => receivedB.push(next), { hostId: "host-b", active: false, token: tokenB });
-  const unsubLegacy = subscribeTeamScreenRoute((next) => receivedLegacy.push(next));
-
-  try {
-    // 原生无 location.pathname 时，绝不凭 listener 存在误判为活跃
-    assert.equal(hasActiveTeamScreen("host-a"), false);
-    assert.equal(hasActiveTeamScreen("host-b"), false);
-    assert.equal(hasActiveTeamScreen(), false);
-    assert.equal(dispatchTeamScreenRoute({ teamId: "team-1", tab: "chat" }, { hostId: "host-a" }), false);
-    assert.equal(receivedA.length, 0);
-    assert.equal(receivedLegacy.length, 0);
-
-    // 显式聚焦 host-b 后，仅 host-b 可就地同步；host-a 不受影响
-    setTeamScreenFocus(tokenB, true);
-    assert.equal(hasActiveTeamScreen("host-b"), true);
-    assert.equal(hasActiveTeamScreen("host-a"), false);
-    assert.equal(dispatchTeamScreenRoute({ teamId: "team-b", tab: "graph" }, { hostId: "host-a" }), false);
-    assert.equal(dispatchTeamScreenRoute({ teamId: "team-b", tab: "graph" }, { hostId: "host-b" }), true);
-    assert.deepEqual(receivedB, [{ teamId: "team-b", tab: "graph" }]);
-    assert.equal(receivedA.length, 0);
-    assert.equal(receivedLegacy.length, 0);
-
-    setTeamScreenFocus(tokenB, false);
-    assert.equal(hasActiveTeamScreen("host-b"), false);
-
-    // Web 端跨 Host 隔离校验
-    const webPath = "/h/host-a/plugin/paseo-multi-repo/surface/team-workspace";
-    const webA: unknown[] = [];
-    const webB: unknown[] = [];
-    const unsubWebA = subscribeTeamScreenRoute((next) => webA.push(next), { hostId: "host-a", active: true, platform: "web" });
-    const unsubWebB = subscribeTeamScreenRoute((next) => webB.push(next), { hostId: "host-b", active: true, platform: "web" });
-    try {
-      assert.equal(hasActiveTeamScreen({ hostId: "host-c", pathname: webPath, platform: "web" }), false);
-      assert.equal(dispatchTeamScreenRoute({ teamId: "team-w", tab: "members" }, { hostId: "host-a", pathname: webPath, platform: "web" }), true);
-      assert.deepEqual(webA, [{ teamId: "team-w", tab: "members" }]);
-      assert.equal(webB.length, 0, "不同 hostId 的订阅实例绝不得收到跨宿主广播");
-    } finally {
-      unsubWebA();
-      unsubWebB();
-    }
-  } finally {
-    unsubA();
-    unsubB();
-    unsubLegacy();
-    if (hadLocation) {
-      g.location = prevLocation;
-    }
-  }
-});
-
-test("V5 CR P1-4 & P1-6: 小队派发部分成功可恢复重试 + BotConfig 外链拒绝干净捕获", async (t) => {
+test("V5 CR P1-6: BotConfig 外链拒绝干净捕获且零 unhandledRejection", async (t) => {
   const { pathToFileURL } = await import("node:url");
   const { writeFileSync } = await import("node:fs");
   const stubDir = await mkdtemp(join(tmpdir(), "paseo-cr-batch2-stubs-"));
@@ -944,187 +956,6 @@ test("V5 CR P1-4 & P1-6: 小队派发部分成功可恢复重试 + BotConfig 外
     hooks.deregister();
     await rm(stubDir, { recursive: true, force: true });
   });
-
-  // P1-4: 验证 createAgent 成功 + updateTeam 首次失败重试复用同一 Agent；send 成功 + appendTeamRun 失败重试不重复发消息
-  const { executeTeamDispatchTransaction } = await import("../client/bots/TeamWorkspaceScreen");
-  let createCalls = 0;
-  let updateCalls = 0;
-  let sendCalls = 0;
-  let appendCalls = 0;
-  let failUpdateOnce = true;
-
-  const baseTeam = {
-    id: "team-1",
-    name: "核心小队",
-    mainAgentId: undefined as string | undefined,
-    workspaceId: undefined as string | undefined,
-    memberBotIds: ["bot-1", "bot-2"],
-  };
-
-  const r1 = await executeTeamDispatchTransaction({
-    team: baseTeam,
-    text: "帮我检查构建",
-    pending: null,
-    resolveWorkspaceAndCreateAgent: async () => {
-      createCalls += 1;
-      return { ok: true, agentId: "ag-once", workspaceId: "ws-1" };
-    },
-    updateTeam: async () => {
-      updateCalls += 1;
-      if (failUpdateOnce) {
-        failUpdateOnce = false;
-        throw new Error("rpc timeout");
-      }
-    },
-    sendMessage: async () => { sendCalls += 1; },
-    appendTeamRun: async () => { appendCalls += 1; },
-  });
-  assert.equal(r1.ok, false);
-  assert.equal(r1.stage, "bind-team");
-  assert.equal(r1.nextPending?.pendingMainAgentId, "ag-once");
-  assert.equal(createCalls, 1);
-  assert.equal(sendCalls, 0);
-
-  const r2 = await executeTeamDispatchTransaction({
-    team: baseTeam,
-    text: "帮我检查构建",
-    pending: r1.nextPending,
-    resolveWorkspaceAndCreateAgent: async () => {
-      createCalls += 1;
-      return { ok: true, agentId: "ag-dup", workspaceId: "ws-1" };
-    },
-    updateTeam: async (input) => {
-      updateCalls += 1;
-      assert.equal(input.mainAgentId, "ag-once", "重试绑定必须复用首次创建的 Agent ID");
-    },
-    sendMessage: async (agentId) => {
-      sendCalls += 1;
-      assert.equal(agentId, "ag-once");
-    },
-    appendTeamRun: async () => { appendCalls += 1; },
-  });
-  assert.equal(r2.ok, true);
-  assert.equal(r2.nextPending, null);
-  assert.equal(createCalls, 1, "重试绑定严禁创建第二个 Agent");
-  assert.equal(updateCalls, 2);
-  assert.equal(sendCalls, 1);
-  assert.equal(appendCalls, 1);
-
-  // 场景 2：send 成功后 appendTeamRun 首次失败 -> 返回可重试 append-run 态，重试仅补录不重复发消息
-  let send2 = 0;
-  let append2 = 0;
-  let failAppendOnce = true;
-  const boundTeam = { ...baseTeam, mainAgentId: "ag-bound", workspaceId: "ws-1" };
-  const s1 = await executeTeamDispatchTransaction({
-    team: boundTeam,
-    text: "同步进度",
-    pending: null,
-    resolveWorkspaceAndCreateAgent: async () => { throw new Error("should not create"); },
-    updateTeam: async () => { throw new Error("should not bind"); },
-    sendMessage: async () => { send2 += 1; },
-    appendTeamRun: async () => {
-      append2 += 1;
-      if (failAppendOnce) {
-        failAppendOnce = false;
-        throw new Error("disk busy");
-      }
-    },
-  });
-  assert.equal(s1.ok, false);
-  assert.equal(s1.stage, "append-run");
-  assert.equal(s1.nextPending?.pendingRun?.agentId, "ag-bound");
-  assert.equal(send2, 1);
-  assert.equal(append2, 1);
-
-  const s2 = await executeTeamDispatchTransaction({
-    team: boundTeam,
-    text: "",
-    pending: s1.nextPending,
-    resolveWorkspaceAndCreateAgent: async () => { throw new Error("should not create"); },
-    updateTeam: async () => { throw new Error("should not bind"); },
-    sendMessage: async () => { send2 += 1; },
-    appendTeamRun: async () => { append2 += 1; },
-  });
-  assert.equal(s2.ok, true);
-  assert.equal(s2.nextPending, null);
-  assert.equal(send2, 1, "重试补录运行记录严禁重复发消息");
-  assert.equal(append2, 2);
-
-  // 场景 3（V5 CR R2 P1-4）：createAgent 成功 + updateTeam 成功 + sendMessage 首次失败后，
-  // 保持旧 team 快照（mainAgentId 仍为 undefined）携带 nextPending 重试，严禁重复创建或重复绑定
-  let create3 = 0;
-  let update3 = 0;
-  let send3 = 0;
-  let append3 = 0;
-  let failSendOnce = true;
-
-  const t1 = await executeTeamDispatchTransaction({
-    team: baseTeam,
-    text: "执行回归排查",
-    pending: null,
-    resolveWorkspaceAndCreateAgent: async () => {
-      create3 += 1;
-      return { ok: true, agentId: "ag-send-retry", workspaceId: "ws-retry" };
-    },
-    updateTeam: async (input) => {
-      update3 += 1;
-      assert.equal(input.mainAgentId, "ag-send-retry");
-    },
-    sendMessage: async (agentId) => {
-      send3 += 1;
-      assert.equal(agentId, "ag-send-retry");
-      if (failSendOnce) {
-        failSendOnce = false;
-        throw new Error("send fail");
-      }
-    },
-    appendTeamRun: async () => {
-      append3 += 1;
-    },
-  });
-  assert.equal(t1.ok, false);
-  assert.equal(t1.stage, "send-message");
-  assert.deepEqual(t1.nextPending, {
-    pendingMainAgentId: "ag-send-retry",
-    pendingWorkspaceId: "ws-retry",
-    bound: true,
-  });
-  assert.equal(create3, 1);
-  assert.equal(update3, 1);
-  assert.equal(send3, 1);
-  assert.equal(append3, 0);
-
-  const t2 = await executeTeamDispatchTransaction({
-    team: baseTeam, // 刻意维持旧快照，mainAgentId 仍为 undefined
-    text: "执行回归排查",
-    pending: t1.nextPending,
-    resolveWorkspaceAndCreateAgent: async () => {
-      create3 += 1;
-      return { ok: true, agentId: "ag-send-dup", workspaceId: "ws-dup" };
-    },
-    updateTeam: async () => {
-      update3 += 1;
-      throw new Error("已绑定状态重试不应重复调用 updateTeam");
-    },
-    sendMessage: async (agentId, body) => {
-      send3 += 1;
-      assert.equal(agentId, "ag-send-retry");
-      assert.equal(body, "执行回归排查");
-    },
-    appendTeamRun: async (input) => {
-      append3 += 1;
-      assert.equal(input.agentId, "ag-send-retry");
-      assert.equal(input.workspaceId, "ws-retry");
-    },
-  });
-  assert.equal(t2.ok, true);
-  assert.equal(t2.agentId, "ag-send-retry");
-  assert.equal(t2.workspaceId, "ws-retry");
-  assert.equal(t2.nextPending, null);
-  assert.equal(create3, 1, "sendMessage 失败后重试严禁重复 createAgent");
-  assert.equal(update3, 1, "sendMessage 失败后重试严禁重复 updateTeam");
-  assert.equal(send3, 2);
-  assert.equal(append3, 1);
 
   // P1-6: 验证 openExternalUrl 返回 rejected Promise 与同步抛错均被干净捕获且无 unhandledRejection
   const { openExternalUrlSafely } = await import("../client/bots/BotConfigScreen");
