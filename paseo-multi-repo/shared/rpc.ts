@@ -475,3 +475,49 @@ export const getRepoPrFeedbackRpc = defineRpc({
   input: GetRepoPrFeedbackInputSchema,
   output: PrFeedbackResultSchema,
 });
+
+/**
+ * 跨插件只读摘要文件 `melos-hub/dchat-twin/sidebar-summary.json` 原始输入 Schema（严格校验 version === 1，
+ * Zod 默认 strip 模式自动剥离任意未知敏感字段）。
+ */
+export const DchatTwinSummaryUrgentItemInputSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  title: z.string().max(240),
+  senderName: z.string().max(120),
+  channelType: z.enum(["dm", "group"]),
+  kind: z.string().trim().min(1).max(32),
+  level: z.enum(["L0", "L1", "L2"]),
+  linkedIssueIdentifier: z.string().trim().max(64).nullable().optional(),
+  updatedAt: z.string().trim().min(1).max(64),
+});
+
+export const DchatTwinSidebarSummaryInputSchema = z.object({
+  version: z.literal(1),
+  updatedAt: z.string().trim().min(1).max(64),
+  listening: z.boolean(),
+  dmEnabled: z.boolean(),
+  whitelistGroupCount: z.number().int().nonnegative(),
+  pendingCount: z.number().int().nonnegative(),
+  urgentApprovalCount: z.number().int().nonnegative(),
+  autoHandledTodayCount: z.number().int().nonnegative(),
+  urgentItems: z.array(DchatTwinSummaryUrgentItemInputSchema).max(50),
+});
+
+/** 经服务端脱敏与归一化后返回给侧栏的单条高优摘要 Schema（已将 `null` 归一化为缺省）。 */
+export const DchatTwinSummaryUrgentItemOutputSchema =
+  DchatTwinSummaryUrgentItemInputSchema.extend({
+    linkedIssueIdentifier: z.string().trim().max(64).optional(),
+  });
+
+/** 经服务端脱敏与 TTL 判定后返回给侧栏的归一化摘要 Schema。 */
+export const DchatTwinSidebarSummaryOutputSchema = DchatTwinSidebarSummaryInputSchema.extend({
+  urgentItems: z.array(DchatTwinSummaryUrgentItemOutputSchema).max(50).readonly(),
+  stale: z.boolean(),
+});
+
+/** 侧栏 V2 任务流轻量只读读取 Work Hub D-Chat 数字分身摘要 RPC（fail-open，缺失/损坏/越权返回 null）。 */
+export const getDchatTwinSidebarSummaryRpc = defineRpc({
+  name: "multi_repo.get_dchat_twin_sidebar_summary",
+  input: z.object({}),
+  output: DchatTwinSidebarSummaryOutputSchema.nullable(),
+});

@@ -27,7 +27,8 @@ import {
   type PlanningChatFooterItemProps,
   type PlanningComposerPillItemProps,
 } from "./client/wizard/PlanningChatBar";
-import { isMobileOrCompact } from "./shared/layout";
+import { hasWebDom, isMobileOrCompact } from "./shared/layout";
+import { buildDchatTwinScreenParams } from "./shared/sidebar-task-flow";
 
 export const CREATE_MULTI_REPO_SCREEN_ID = "create-multi-repo";
 export const MULTI_REPO_SETTINGS_SCREEN_ID = "multi-repo-settings";
@@ -36,6 +37,46 @@ export const MULTI_REPO_CHANGES_PANEL_ID = "multi-repo-changes";
 export const BOT_CONFIG_SCREEN_ID = "bot-config";
 export const PLANNING_CHAT_FOOTER_ITEM_ID = "multi-repo-planning-bar";
 export const PLANNING_COMPOSER_PILL_ITEM_ID = "multi-repo-planning-status";
+const MELOS_HUB_PLUGIN_ID = "melos-hub";
+const MELOS_HUB_BOARD_SCREEN_ID = "melos-board";
+
+interface CrossPluginOpenScreenInput {
+  readonly pluginId: string;
+  readonly screenId: string;
+  readonly params?: Record<string, string>;
+}
+
+/**
+ * 安全调用宿主 `openScreen` 打开 Work Hub D-Chat 分身轨道。
+ * `@getpaseo/plugin@0.18.1` 的 `PluginOpenScreenInput` 未声明 `pluginId`，
+ * 故经运行时守卫优先传入 `{ pluginId, screenId, params }`，宿主抛出异常时回退 `{ screenId, params }`。
+ */
+export function openDchatTwinScreen(
+  host: { readonly openScreen?: unknown },
+  dchatItemId?: string,
+): void {
+  if (typeof host.openScreen !== "function") {
+    throw new Error("宿主未提供 openScreen 能力");
+  }
+  const openScreen = host.openScreen as (
+    input:
+      | CrossPluginOpenScreenInput
+      | { readonly screenId: string; readonly params?: Record<string, string> },
+  ) => void;
+  const params = buildDchatTwinScreenParams(dchatItemId);
+  try {
+    openScreen({
+      pluginId: MELOS_HUB_PLUGIN_ID,
+      screenId: MELOS_HUB_BOARD_SCREEN_ID,
+      params,
+    });
+  } catch {
+    openScreen({
+      screenId: MELOS_HUB_BOARD_SCREEN_ID,
+      params,
+    });
+  }
+}
 
 /** Paseo 0.22.4 客户端新增的会话内挂载点（@getpaseo/plugin@0.18.1 尚未声明，经运行时能力探测安全接入）。 */
 interface PaseoV22ClientExtensions {
@@ -121,6 +162,9 @@ export default function contribute(client: PluginClientContext) {
     Component: CreateWorkspaceScreenView,
   });
 
+  const hasClientOpenScreen =
+    typeof (client as { readonly openScreen?: unknown }).openScreen === "function";
+
   const MultiRepoSidebarView = (props: PluginSidebarViewProps) => (
     <MultiRepoSidebar
       {...props}
@@ -139,6 +183,14 @@ export default function contribute(client: PluginClientContext) {
         if (isMobileOrCompact(props.layout)) props.dismiss?.();
       }}
       onOpenChangesPanel={openChangesPanel}
+      // 非 Web/原生环境经 openScreen 打开 Work Hub；Web 端保留跨插件 URL 分支，避免 0.18.1 同插件作用域 hijack
+      onOpenDchatTwin={
+        !hasWebDom(props.layout) && hasClientOpenScreen
+          ? (dchatItemId) => {
+              openDchatTwinScreen(client, dchatItemId);
+            }
+          : undefined
+      }
       onOpenExternalPanel={(workspaceId, hostId, panelId, workspaceRef) => {
         const cleanWorkspaceId = workspaceId.trim();
         const cleanHostId = hostId.trim();
