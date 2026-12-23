@@ -13,6 +13,7 @@ import {
   dropPendingMemberRpc,
   getFileDiffRpc,
   getDchatTwinSidebarSummaryRpc, // Work Hub D-Chat 数字分身侧栏摘要只读 RPC（fail-open）
+  getMelosWatchBindingsRpc,
   getRepoChangesRpc,
   getRepoPrFeedbackRpc,
   getWorkspaceSummaryRpc,
@@ -84,6 +85,7 @@ import {
 } from "./server/ai-session-planning";
 import { ClaimBridgeError, startClaimBridge } from "./server/claim-bridge";
 import { readDchatTwinSidebarSummary } from "./server/dchat-twin-summary-reader";
+import { loadMelosWatchBindings } from "./server/melos-watch-state";
 import { recommendMelosProject } from "./server/melos-kickoff-client";
 import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 改动原因：引入 Phase 2 单仓写操作与跨仓批量提交处理器；业务背景：接入服务端 RPC 路由；影响范围：index.server.ts
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
@@ -653,6 +655,15 @@ export default function contribute(server: PluginServerContext) {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "更新 Bot 配置失败");
       throw new Error(redactSecrets(msg));
+    }
+  });
+
+  // 只读投影 smartspace-bridge/melos-watch-state.json（fail-open，仅返回安全单号映射）
+  handleRpc(getMelosWatchBindingsRpc, async () => {
+    try {
+      return await loadMelosWatchBindings();
+    } catch {
+      return { byWorkspaceId: {}, byAgentId: {} };
     }
   });
 

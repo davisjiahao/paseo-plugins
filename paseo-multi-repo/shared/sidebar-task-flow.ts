@@ -1,5 +1,6 @@
 import {
   resolveWorkspacePlanningPhase,
+  type ExternalWorkspaceBadge,
   type MultiRepoMeta,
   type WorkspacePlanningPhase,
 } from "./schema";
@@ -20,6 +21,29 @@ export const DAILY_CATEGORY_META_KEY = "paseo.dailyCategory";
 /** 研发轨「已交付」卡片超过 3 天自动降入 cooledItems 折叠区。 */
 export const DELIVERED_COOL_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 
+export interface MelosWatchBindings {
+  readonly byWorkspaceId?: Readonly<Record<string, string>>;
+  readonly byAgentId?: Readonly<Record<string, string>>;
+  /** 若指定，则仅对匹配该 hostId 的工作区生效，避免跨 Host ID 误匹配。 */
+  readonly hostId?: string | null;
+}
+
+/** 安全 Melos 单号前缀正则（用于 externalBadges["melos-hub"] 文本提取并规范化为大写）。 */
+export const SAFE_MELOS_ISSUE_IDENTIFIER_RE =
+  /^([A-Z][A-Z0-9]{1,15}-\d{1,8})(?=\s|$|[·•:：\-–—])/i;
+
+const SAFE_MELOS_ISSUE_EXACT_RE = /^[A-Z][A-Z0-9]{1,15}-\d{1,8}$/i;
+const EXPLICIT_MELOS_PREFIX_ISSUE_RE =
+  /^(?:\[Melos\]|【Melos】)\s*([A-Z][A-Z0-9]{1,15}-\d{1,8})(?=\s|$|[·•:：\-–—])/i;
+const HIGH_CONFIDENCE_BRANCH_ISSUE_RE =
+  /(?:^|\/)([A-Za-z]{2,15}[A-Za-z0-9]{0,5}-\d{1,8})(?=$|[-/_])/;
+const HIGH_CONFIDENCE_UPPER_NAME_ISSUE_RE =
+  /(?:^|[/_])([A-Z]{2,15}[A-Z0-9]{0,5}-\d{1,8})(?=$|[\s·•:：\-–—_/])/;
+const HIGH_CONFIDENCE_UPPER_TITLE_ISSUE_RE =
+  /^(?:(?:\[|【|\()([A-Z]{2,15}[A-Z0-9]{0,5}-\d{1,8})(?:\]|】|\))(?=\s|$|[·•:：|\-–—])|([A-Z]{2,15}[A-Z0-9]{0,5}-\d{1,8})(?=\s|$|[·•:：|\-–—]))/;
+const NON_ISSUE_KEY_PREFIX_RE =
+  /^(?:ws|bot|ag|agent|pr|mr|rc|utf|sha|iso|node|npm|git|feat|fix|chore|docs|test|ci|build|perf|refactor|style|revert|release|hotfix|task|step|stage|phase|wave|demo|tmp|temp|local|dev|pre|prod|mock|stub|issue|bug|exp|poc|spike|draft|branch|wt|worktree|v\d+|p\d+|w\d+|t\d+|s\d+)$/i;
+
 /**
  * 任务流归类所需的最小工作区输入快照（纯数据，零 React Native / Node 依赖）。
  */
@@ -37,7 +61,9 @@ export interface TaskFlowWorkspaceInput {
   readonly diffStat?: { readonly additions: number; readonly deletions: number } | null;
   readonly indicator?: "needs_input" | "failed" | "running" | "attention" | "done" | null;
   readonly metadata?: Readonly<Record<string, unknown>> | null;
+  readonly externalBadges?: readonly ExternalWorkspaceBadge[] | null;
   readonly botName?: string | null;
+  readonly botDefaultTrack?: TaskTrack | null;
   readonly source?: "chat" | "bots" | "workspace" | null;
   readonly createdAt?: string | null;
   readonly lastPromptAt?: string | null;
@@ -139,6 +165,7 @@ export interface ClassifySidebarTaskTrackInput {
   readonly isChatEntry?: boolean;
   readonly isBotsEntry?: boolean;
   readonly managedBotDirs?: ReadonlySet<string>;
+  readonly melosWatchBindings?: MelosWatchBindings;
 }
 
 export interface BuildTaskFlowModelInput {
@@ -148,6 +175,7 @@ export interface BuildTaskFlowModelInput {
   readonly chatWorkspaceKeys?: ReadonlySet<string>;
   readonly botsWorkspaceKeys?: ReadonlySet<string>;
   readonly managedBotDirs?: ReadonlySet<string>;
+  readonly melosWatchBindings?: MelosWatchBindings;
   readonly nowMs?: number;
 }
 
@@ -341,10 +369,117 @@ function hasMultiRepoPlanningOrReposMeta(meta: MultiRepoMeta | undefined): boole
   return false;
 }
 
+function isHighConfidenceIssueCandidate(rawId: string): boolean {
+  const dashIdx = rawId.indexOf("-");
+  if (dashIdx <= 0) return false;
+  const prefix = rawId.slice(0, dashIdx);
+  return !NON_ISSUE_KEY_PREFIX_RE.test(prefix);
+}
+
+function extractExternalBadgeMelosIdentifier(ws: TaskFlowWorkspaceInput): string | undefined {
+  const badges = ws.externalBadges;
+  if (!badges || badges.length === 0) return undefined;
+  for (const badge of badges) {
+    if (badge.pluginId !== "melos-hub") continue;
+    const label = typeof badge.label === "string" ? badge.label.trim() : "";
+    if (!label) continue;
+    const match = SAFE_MELOS_ISSUE_IDENTIFIER_RE.exec(label);
+    if (match?.[1]) {
+      return match[1].toUpperCase();
+    }
+  }
+  return undefined;
+}
+
+function extractWatchStateMelosIdentifier(
+  ws: TaskFlowWorkspaceInput,
+  agents: readonly TaskFlowAgentInput[],
+  melosWatchBindings?: MelosWatchBindings,
+): string | undefined {
+  if (!melosWatchBindings) return undefined;
+  if (melosWatchBindings.hostId && ws.hostId !== melosWatchBindings.hostId) {
+    return undefined;
+  }
+  const byWs = melosWatchBindings.byWorkspaceId?.[ws.id];
+  if (typeof byWs === "string" && SAFE_MELOS_ISSUE_EXACT_RE.test(byWs.trim())) {
+    return byWs.trim().toUpperCase();
+  }
+  const byAgentMap = melosWatchBindings.byAgentId;
+  if (!byAgentMap) return undefined;
+  const orderedAgents =
+    agents.length > 1
+      ? [...agents].sort((a, b) => getAgentActivityMs(b) - getAgentActivityMs(a))
+      : agents;
+  for (const agent of orderedAgents) {
+    const byAgent = byAgentMap[agent.id];
+    if (typeof byAgent === "string" && SAFE_MELOS_ISSUE_EXACT_RE.test(byAgent.trim())) {
+      return byAgent.trim().toUpperCase();
+    }
+  }
+  return undefined;
+}
+
+function extractExplicitMelosPrefixIdentifier(
+  ws: TaskFlowWorkspaceInput,
+  agents: readonly TaskFlowAgentInput[],
+): string | undefined {
+  const candidates: Array<string | null | undefined> = [ws.title, ws.name];
+  for (const agent of agents) {
+    candidates.push(agent.title);
+  }
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const match = EXPLICIT_MELOS_PREFIX_ISSUE_RE.exec(raw.trim());
+    if (match?.[1]) {
+      return match[1].toUpperCase();
+    }
+  }
+  return undefined;
+}
+
+function extractHighConfidenceTextIssueIdentifier(
+  ws: TaskFlowWorkspaceInput,
+  agents: readonly TaskFlowAgentInput[],
+): string | undefined {
+  const explicitPrefix = extractExplicitMelosPrefixIdentifier(ws, agents);
+  if (explicitPrefix) return explicitPrefix;
+
+  const branch = ws.branch?.trim();
+  if (branch) {
+    const branchMatch = HIGH_CONFIDENCE_BRANCH_ISSUE_RE.exec(branch);
+    if (branchMatch?.[1] && isHighConfidenceIssueCandidate(branchMatch[1])) {
+      return branchMatch[1].toUpperCase();
+    }
+  }
+
+  const wsName = ws.name?.trim();
+  if (wsName && !looksLikePathOnly(wsName)) {
+    const nameMatch = HIGH_CONFIDENCE_UPPER_NAME_ISSUE_RE.exec(wsName);
+    if (nameMatch?.[1] && isHighConfidenceIssueCandidate(nameMatch[1])) {
+      return nameMatch[1].toUpperCase();
+    }
+  }
+
+  const titleCandidates: Array<string | null | undefined> = [ws.title];
+  for (const agent of agents) {
+    titleCandidates.push(agent.title);
+  }
+  for (const rawTitle of titleCandidates) {
+    if (!rawTitle || looksLikePathOnly(rawTitle)) continue;
+    const titleMatch = HIGH_CONFIDENCE_UPPER_TITLE_ISSUE_RE.exec(rawTitle.trim());
+    const matched = titleMatch?.[1] ?? titleMatch?.[2];
+    if (matched && isHighConfidenceIssueCandidate(matched)) {
+      return matched.toUpperCase();
+    }
+  }
+  return undefined;
+}
+
 function hasMelosBinding(
   ws: TaskFlowWorkspaceInput,
   meta: MultiRepoMeta | undefined,
   visibleAgents: readonly TaskFlowAgentInput[],
+  melosWatchBindings?: MelosWatchBindings,
 ): boolean {
   if (meta?.melosIssueId?.trim() || meta?.melosIssueIdentifier?.trim()) {
     return true;
@@ -352,7 +487,19 @@ function hasMelosBinding(
   if (hasNonEmptyMetaValue(ws.metadata, MELOS_META_KEYS)) {
     return true;
   }
-  return visibleAgents.some((agent) => hasNonEmptyMetaValue(agent.metadata, MELOS_META_KEYS));
+  if (visibleAgents.some((agent) => hasNonEmptyMetaValue(agent.metadata, MELOS_META_KEYS))) {
+    return true;
+  }
+  if (extractExternalBadgeMelosIdentifier(ws)) {
+    return true;
+  }
+  if (extractWatchStateMelosIdentifier(ws, visibleAgents, melosWatchBindings)) {
+    return true;
+  }
+  if (extractExplicitMelosPrefixIdentifier(ws, visibleAgents)) {
+    return true;
+  }
+  return false;
 }
 
 function hasBotIdentity(
@@ -383,15 +530,19 @@ export function classifySidebarTaskTrack({
   isChatEntry = false,
   isBotsEntry = false,
   managedBotDirs,
+  melosWatchBindings,
 }: ClassifySidebarTaskTrackInput): TaskTrack {
   const visibleAgents = agents.filter((a) => !a.background);
 
-  // 1. Melos 工单绑定或多仓规划/执行态强制归研发轨
-  if (hasMelosBinding(workspace, meta, visibleAgents) || hasMultiRepoPlanningOrReposMeta(meta)) {
+  // 1. Melos 工单绑定（含 externalBadges["melos-hub"] / watch_state / 显式 [Melos] 前缀）或多仓规划/执行态强制归研发轨
+  if (
+    hasMelosBinding(workspace, meta, visibleAgents, melosWatchBindings) ||
+    hasMultiRepoPlanningOrReposMeta(meta)
+  ) {
     return "rd";
   }
 
-  // 2. 显式元数据覆盖（严格对齐契约 §2：Agent 显式标签优先于 Workspace 标签；多可见 Agent 冲突时 rd 优先）
+  // 2. Agent 显式元数据覆盖（严格对齐契约 §2：单会话级显式标签优先于 Bot 配置与 Workspace 标签；多可见 Agent 冲突时 rd 优先）
   let sawDaily = false;
   for (const agent of visibleAgents) {
     const agentTrack = readExplicitTrack(agent.metadata);
@@ -399,10 +550,18 @@ export function classifySidebarTaskTrack({
     if (agentTrack === "daily") sawDaily = true;
   }
   if (sawDaily) return "daily";
+
+  // 3. Bot 显式配置的默认归属轨道（显式配置为 "rd" 时可覆盖旧的 workspace.metadata["paseo.taskTrack"]="daily"；
+  //    未显式配置或保留默认 "daily" 时不阻断既有 workspace.metadata["paseo.taskTrack"]="rd"）
+  if (workspace.botDefaultTrack === "rd") {
+    return "rd";
+  }
+
+  // 4. Workspace 级显式元数据覆盖
   const wsTrack = readExplicitTrack(workspace.metadata);
   if (wsTrack) return wsTrack;
 
-  // 3. 自由对话与受管 Bots 目录/标识归日常轨
+  // 5. 自由对话与受管 Bots 目录/标识归日常轨
   const isChat =
     isChatEntry ||
     workspace.source === "chat" ||
@@ -416,7 +575,7 @@ export function classifySidebarTaskTrack({
     return "daily";
   }
 
-  // 4. 真实 Git / worktree / diffStat 特征归研发轨
+  // 6. 真实 Git / worktree / diffStat 特征归研发轨
   const kind = workspace.kind?.trim().toLowerCase() ?? "";
   if (
     RD_WORKSPACE_KINDS.has(kind) ||
@@ -427,7 +586,7 @@ export function classifySidebarTaskTrack({
     return "rd";
   }
 
-  // 5. 其余纯无分支普通目录归日常轨
+  // 7. 其余纯无分支普通目录归日常轨
   return "daily";
 }
 
@@ -448,7 +607,7 @@ export function stripLeadingIssueIdentifier(
   if (!trimmedTitle || !id) return trimmedTitle;
   const escaped = escapeRegExp(id);
   const leadingRe = new RegExp(
-    `^(?:(?:\\[${escaped}\\]|【${escaped}】|\\(${escaped}\\))\\s*(?:[·•:：|\\-–—]+\\s*)?|${escaped}(?:\\s*[·•:：|\\-–—]+\\s*|\\s+))`,
+    `^(?:(?:\\[Melos\\]|【Melos】)\\s*)?(?:(?:\\[${escaped}\\]|【${escaped}】|\\(${escaped}\\))\\s*(?:[·•:：|\\-–—]+\\s*)?|${escaped}(?:\\s*[·•:：|\\-–—]+\\s*|\\s+))`,
     "i",
   );
   const stripped = trimmedTitle.replace(leadingRe, "").trim();
@@ -509,6 +668,8 @@ function extractIssueIdentifier(
   meta: MultiRepoMeta | undefined,
   ws: TaskFlowWorkspaceInput,
   agents: readonly TaskFlowAgentInput[],
+  melosWatchBindings?: MelosWatchBindings,
+  track: TaskTrack = "rd",
 ): string | undefined {
   if (meta?.melosIssueIdentifier?.trim()) {
     return sanitizeTaskFlowText(meta.melosIssueIdentifier, 32) || undefined;
@@ -524,7 +685,18 @@ function extractIssueIdentifier(
       return sanitizeTaskFlowText(fromMeta, 32) || undefined;
     }
   }
-  return undefined;
+  const fromBadge = extractExternalBadgeMelosIdentifier(ws);
+  if (fromBadge) {
+    return fromBadge;
+  }
+  const fromWatchState = extractWatchStateMelosIdentifier(ws, agents, melosWatchBindings);
+  if (fromWatchState) {
+    return fromWatchState;
+  }
+  if (track === "rd") {
+    return extractHighConfidenceTextIssueIdentifier(ws, agents);
+  }
+  return extractExplicitMelosPrefixIdentifier(ws, agents);
 }
 
 function resolveSessionStatus(
@@ -739,6 +911,7 @@ function resolveTaskTitle(
     meta?.originalRequirementText,
     ws.title,
     primaryAgent?.title,
+    ws.botName,
     ws.name,
   ];
   for (const candidate of candidates) {
@@ -993,6 +1166,7 @@ export function buildTaskFlowModel({
   chatWorkspaceKeys,
   botsWorkspaceKeys,
   managedBotDirs,
+  melosWatchBindings,
   nowMs = Date.now(),
 }: BuildTaskFlowModelInput): TaskFlowModel {
   const dailyItems: TaskFlowDailyItem[] = [];
@@ -1028,6 +1202,7 @@ export function buildTaskFlowModel({
       isChatEntry,
       isBotsEntry,
       managedBotDirs,
+      melosWatchBindings,
     });
 
     if (track === "daily") {
@@ -1072,14 +1247,16 @@ export function buildTaskFlowModel({
       continue;
     }
 
-    // 既无多仓规划态也无活跃可见会话的纯空底层工作区不污染研发任务流，计入 hiddenWorkspaceCount
+    // 子会话过滤与 Melos 绑定识别并存：展示使用 displayAgents，绑定仍检查 rawVisibleAgents。
     if (!meta && displayAgents.length === 0) {
-      hiddenWorkspaceCount += 1;
+      if (!ws.background) {
+        hiddenWorkspaceCount += 1;
+      }
       continue;
     }
 
     const primaryAgent = pickPrimaryAgent(displayAgents, meta);
-    const issueIdentifier = extractIssueIdentifier(meta, ws, rawVisibleAgents);
+    const issueIdentifier = extractIssueIdentifier(meta, ws, rawVisibleAgents, melosWatchBindings, track);
     const updatedAtMs = resolveUpdatedAtMs(ws, meta, displayAgents);
     const classified = classifyWorkspaceTask(ws, meta, displayAgents, primaryAgent);
     const rawCardTitle = resolveTaskTitle(ws, meta, primaryAgent);

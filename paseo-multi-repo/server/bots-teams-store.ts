@@ -4,7 +4,9 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import {
+  BotDefaultTrackSchema,
   BotEntrySchema,
+  type BotDefaultTrack,
   type BotEntry,
   type BotsTeamsSnapshot,
 } from "../shared/bots-teams";
@@ -24,7 +26,12 @@ interface LocalBotsStoreFile {
   /** 对外部插件聚合过来的 Bot 允许在本地覆盖部分展示元数据，绝不回写外部插件文件。 */
   readonly botOverrides: Record<
     string,
-    Partial<Pick<BotEntry, "name" | "subtitle" | "instructions" | "accentColor" | "badgeText" | "provider" | "model" | "pinned">>
+    Partial<
+      Pick<
+        BotEntry,
+        "name" | "subtitle" | "instructions" | "accentColor" | "badgeText" | "provider" | "model" | "pinned" | "defaultTrack"
+      >
+    >
   >;
 }
 
@@ -238,10 +245,24 @@ async function readLocalStore(paseoHome: string): Promise<{ file: LocalBotsStore
   const bots = Array.isArray(obj.bots)
     ? obj.bots.map((item) => BotEntrySchema.safeParse(item)).filter((r) => r.success).map((r) => r.data)
     : [];
-  const botOverrides =
+  const rawOverrides =
     obj.botOverrides && typeof obj.botOverrides === "object" && !Array.isArray(obj.botOverrides)
-      ? (obj.botOverrides as LocalBotsStoreFile["botOverrides"])
+      ? (obj.botOverrides as Record<string, unknown>)
       : {};
+  const botOverrides: LocalBotsStoreFile["botOverrides"] = {};
+  for (const [botId, rawOverride] of Object.entries(rawOverrides)) {
+    if (!isPlainRecord(rawOverride)) continue;
+    const sanitized = { ...rawOverride } as Record<string, unknown>;
+    if ("defaultTrack" in sanitized) {
+      const parsedTrack = BotDefaultTrackSchema.safeParse(sanitized.defaultTrack);
+      if (parsedTrack.success) {
+        sanitized.defaultTrack = parsedTrack.data;
+      } else {
+        delete sanitized.defaultTrack;
+      }
+    }
+    botOverrides[botId] = sanitized as LocalBotsStoreFile["botOverrides"][string];
+  }
   return {
     file: { version: 1, bots, botOverrides },
     exists: true,
@@ -293,6 +314,7 @@ export async function loadBotsAndTeamsSnapshot(options?: BotsTeamsStoreOptions):
       model: existing.model ?? candidate.model,
       workspaceDir: existing.workspaceDir ?? candidate.workspaceDir,
       primaryAgentId: existing.primaryAgentId ?? candidate.primaryAgentId,
+      defaultTrack: existing.defaultTrack ?? candidate.defaultTrack,
       accentColor: existing.accentColor || candidate.accentColor,
     };
     mergedByKey.set(existingKey, merged);
@@ -404,6 +426,7 @@ export async function createLocalBot(
     readonly provider?: string;
     readonly model?: string;
     readonly pinned?: boolean;
+    readonly defaultTrack?: BotDefaultTrack;
   },
   options?: BotsTeamsStoreOptions,
 ): Promise<{ bot: BotEntry; snapshot: BotsTeamsSnapshot }> {
@@ -512,6 +535,25 @@ export async function createLocalBot(
         };
 
     await writeJsonAtomic0600(pbSettingsPath, nextDocument);
+    // 外部 paseo-bots Bot 的 defaultTrack 仅落盘至本地 botOverrides，绝不写入外部 bots.json
+    if (input.defaultTrack !== undefined) {
+      const localPath = resolveLocalStorePath(paseoHome);
+      await withStoreFileLock(localPath, async () => {
+        const { file } = await readLocalStore(paseoHome);
+        const nextLocal: LocalBotsStoreFile = {
+          ...EMPTY_LOCAL_FILE,
+          ...file,
+          botOverrides: {
+            ...file.botOverrides,
+            [id]: {
+              ...(file.botOverrides[id] ?? {}),
+              defaultTrack: input.defaultTrack,
+            },
+          },
+        };
+        await writeJsonAtomic0600(localPath, nextLocal);
+      });
+    }
     const snapshot = await loadBotsAndTeamsSnapshot(options);
     const resolved = snapshot.bots.find((b) => b.id === id);
     if (!resolved) {
@@ -555,6 +597,7 @@ export async function createLocalBot(
       provider: input.provider?.trim() || undefined,
       model: input.model?.trim() || undefined,
       workspaceDir,
+      ...(input.defaultTrack !== undefined ? { defaultTrack: input.defaultTrack } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -580,6 +623,7 @@ export async function updateBotEntry(
     readonly provider?: string;
     readonly model?: string;
     readonly pinned?: boolean;
+    readonly defaultTrack?: BotDefaultTrack;
   },
   options?: BotsTeamsStoreOptions,
 ): Promise<{ bot: BotEntry; snapshot: BotsTeamsSnapshot }> {
@@ -603,6 +647,7 @@ export async function updateBotEntry(
         ...(input.provider !== undefined ? { provider: input.provider.trim() || undefined } : {}),
         ...(input.model !== undefined ? { model: input.model.trim() || undefined } : {}),
         ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        ...(input.defaultTrack !== undefined ? { defaultTrack: input.defaultTrack } : {}),
         updatedAt: now,
       };
       const nextBots = [...file.bots];
@@ -621,6 +666,7 @@ export async function updateBotEntry(
         ...(input.provider !== undefined ? { provider: input.provider.trim() || undefined } : {}),
         ...(input.model !== undefined ? { model: input.model.trim() || undefined } : {}),
         ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        ...(input.defaultTrack !== undefined ? { defaultTrack: input.defaultTrack } : {}),
       };
       nextFile = {
         ...file,

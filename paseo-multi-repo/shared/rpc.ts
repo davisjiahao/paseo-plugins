@@ -521,3 +521,19 @@ export const getDchatTwinSidebarSummaryRpc = defineRpc({
   input: z.object({}),
   output: DchatTwinSidebarSummaryOutputSchema.nullable(),
 });
+
+/**
+ * 侧栏兜底只读映射：从 smartspace-bridge/melos-watch-state.json 投影的
+ * workspaceId / agentId -> 规范化大写 Melos 单号（绝不透出路径/PII）。
+ */
+export const MelosWatchBindingsOutputSchema = z.object({
+  byWorkspaceId: z.record(z.string(), z.string()),
+  byAgentId: z.record(z.string(), z.string()),
+});
+export type MelosWatchBindingsOutput = z.output<typeof MelosWatchBindingsOutputSchema>;
+
+export const getMelosWatchBindingsRpc = defineRpc({
+  name: "multi_repo.melos_watch_bindings",
+  input: z.object({}),
+  output: MelosWatchBindingsOutputSchema,
+});

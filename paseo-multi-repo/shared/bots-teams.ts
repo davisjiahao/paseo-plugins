@@ -9,6 +9,10 @@ import { z } from "zod";
 export const BotSourceSchema = z.enum(["paseo-bots", "local"]);
 export type BotSource = z.output<typeof BotSourceSchema>;
 
+/** Bot 在双轨任务流侧栏中的默认归属轨道（未配置时默认留在「快捷对话 · Bots」）。 */
+export const BotDefaultTrackSchema = z.enum(["daily", "rd"]);
+export type BotDefaultTrack = z.output<typeof BotDefaultTrackSchema>;
+
 /** 统一聚合后的 Bot 条目模型（严格剔除任何私钥/Token/私密 MCP 凭据字段）。 */
 export const BotEntrySchema = z.object({
   id: z.string().min(1).max(160),
@@ -34,6 +38,8 @@ export const BotEntrySchema = z.object({
   workspaceDir: z.string().max(1024).optional(),
   /** 可选关联主会话 Agent ID。 */
   primaryAgentId: z.string().max(160).optional(),
+  /** 可选默认归属轨道（未显式配置时默认 "daily" 留在「快捷对话 · Bots」）。 */
+  defaultTrack: BotDefaultTrackSchema.optional(),
   createdAt: z.string().default(""),
   updatedAt: z.string().default(""),
 });
@@ -66,6 +72,7 @@ export const createBotRpc = defineRpc({
     provider: z.string().trim().max(120).optional(),
     model: z.string().trim().max(160).optional(),
     pinned: z.boolean().optional(),
+    defaultTrack: BotDefaultTrackSchema.optional(),
   }),
   output: z.object({
     bot: BotEntrySchema,
@@ -85,6 +92,7 @@ export const updateBotRpc = defineRpc({
     provider: z.string().trim().max(120).optional(),
     model: z.string().trim().max(160).optional(),
     pinned: z.boolean().optional(),
+    defaultTrack: BotDefaultTrackSchema.optional(),
   }),
   output: z.object({
     bot: BotEntrySchema,
