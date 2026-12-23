@@ -570,10 +570,16 @@ test("PlanningChatBar: proposal_ready 勾选仓库/切换 Melos 项目与开关�
     await flushMicrotasks();
     assert.ok(mounted.findByTestId("planning-proposal-card"));
 
-    // 切换仓库勾选再恢复，确保勾选交互不丢失元数据
-    (mounted.findByTestId("planning-repo-row-r-mcp")!.props.onPress as () => void)();
-    assert.equal(mounted.findByTestId("planning-repo-row-r-mcp")!.props.accessibilityState && (mounted.findByTestId("planning-repo-row-r-mcp")!.props.accessibilityState as { checked: boolean }).checked, false);
-    (mounted.findByTestId("planning-repo-row-r-mcp")!.props.onPress as () => void)();
+    // 切换仓库勾选再恢复，确保勾选交互不丢失元数据且输出 role=checkbox 与 aria-checked
+    const mcpRowBefore = mounted.findByTestId("planning-repo-row-r-mcp")!;
+    assert.equal(mcpRowBefore.props.accessibilityRole, "checkbox");
+    assert.equal((mcpRowBefore.props.accessibilityState as { checked: boolean }).checked, true);
+    assert.equal(mcpRowBefore.props["aria-checked"], true);
+    (mcpRowBefore.props.onPress as () => void)();
+    const mcpRowAfter = mounted.findByTestId("planning-repo-row-r-mcp")!;
+    assert.equal((mcpRowAfter.props.accessibilityState as { checked: boolean }).checked, false);
+    assert.equal(mcpRowAfter.props["aria-checked"], false);
+    (mcpRowAfter.props.onPress as () => void)();
 
     // 切换 Melos 项目并测试开关关闭 -> 再开启
     (mounted.findByTestId("planning-melos-project-cycle-btn")!.props.onPress as () => void)();
@@ -1023,6 +1029,20 @@ test("CR P1-2: 无 agentId 且 status=failed 规划工作区恢复路径（防�
   assert.match(changesSrc, /runRetryPlanningSession/);
   assert.match(changesSrc, /<AbandonEmptyWorkspaceModal\b/);
   assert.match(sidebarSrc, /handleRetryOrOpenFailedPlanningWorkspace/);
+  assert.match(sidebarSrc, /handleOpenFailedWorkspaceWithChanges/);
+  assert.match(sidebarSrc, /creatingPlanningWorkspaceIds/);
+  assert.match(sidebarSrc, /handleCreatingPlanningProgressEvent/);
+  const openFailedStart = sidebarSrc.indexOf("const handleOpenFailedWorkspaceWithChanges = useCallback(");
+  const hostGuardIdx = sidebarSrc.indexOf("workspace.hostId !== currentHostId", openFailedStart);
+  const openWsIdx = sidebarSrc.indexOf("navigation.openWorkspace(workspace.ref);", openFailedStart);
+  const openChangesIdx = sidebarSrc.indexOf("onOpenChangesPanel(workspace.id);", openFailedStart);
+  assert.ok(
+    openFailedStart > 0 &&
+      hostGuardIdx > openFailedStart &&
+      openWsIdx > hostGuardIdx &&
+      openChangesIdx > openWsIdx,
+    "失败回退打开必须先校验同主机，再先 openWorkspace 后 onOpenChangesPanel",
+  );
   assert.match(sidebarSrc, /isFailedPlanningWithoutAgent/);
   assert.match(sidebarSrc, /runRetryPlanningSession/);
   assert.equal(/\S[ \t]+\{\/\*/.test(sidebarSrc), false, "MultiRepoSidebar.tsx 不得残留 JSX 行尾注释导致的裸空格文本节点");

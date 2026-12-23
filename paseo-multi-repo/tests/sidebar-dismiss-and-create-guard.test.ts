@@ -2639,4 +2639,201 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
       uiStoreMod.setSidebarViewMode("repos");
     }
   });
+
+  await t.test("无 agentId 的失败空规划工作区：重试失败后同主机非紧凑态同步打开 Multi-Repo Changes 面板，紧凑态与跨主机安全回退", async () => {
+    type SidebarViewFn = (props: PluginSidebarViewProps) => unknown;
+    const panels: Array<{ panelId: string; opts?: Record<string, unknown> }> = [];
+    let capturedSidebarView: SidebarViewFn | null = null;
+    const fakeClient = {
+      addSettingsScreen: () => () => {},
+      addScreen: () => () => {},
+      addSidebarView: (def: { Component: SidebarViewFn }) => {
+        capturedSidebarView = def.Component;
+        return () => {};
+      },
+      addSidebarHeaderItem: () => () => {},
+      addCommandCenterItem: () => () => {},
+      addWorkspacePanel: () => () => {},
+      openScreen: () => {},
+      openPanel: (panelId: string, opts?: Record<string, unknown>) => {
+        panels.push({ panelId, opts });
+      },
+    } as unknown as PluginClientContext;
+    indexMod.default(fakeClient);
+    assert.ok(capturedSidebarView);
+    const SidebarView: SidebarViewFn = capturedSidebarView;
+
+    try {
+      uiStoreMod.setSidebarViewMode("tasks");
+      const cases = [
+        {
+          name: "same-host-desktop",
+          layout: { platform: "web", compact: false } as const,
+          wsId: "ws-failed-empty",
+          hostId: "host-1",
+          expectRetry: 1,
+          expectPanel: true,
+          expectDismiss: 0,
+        },
+        {
+          name: "same-host-compact",
+          layout: { platform: "web", compact: true } as const,
+          wsId: "ws-failed-empty",
+          hostId: "host-1",
+          expectRetry: 1,
+          expectPanel: false,
+          expectDismiss: 1,
+        },
+        {
+          name: "cross-host-desktop",
+          layout: { platform: "web", compact: false } as const,
+          wsId: "ws-failed-remote",
+          hostId: "host-2",
+          expectRetry: 0,
+          expectPanel: false,
+          expectDismiss: 0,
+        },
+      ];
+
+      for (const c of cases) {
+        const data = makeSidebarFixtureData();
+        data.rawWorkspaces.push({
+          id: c.wsId,
+          hostId: c.hostId,
+          projectId: "proj-fail",
+          project: { key: `${c.hostId}:proj-fail` },
+          projectDisplayName: "失败空区",
+          projectRootPath: "/repos/fail",
+          directory: "/repos/fail",
+          kind: c.hostId === "host-1" ? "directory" : "worktree",
+          name: "失败空规划区",
+          title: "失败空规划区",
+          branch: c.hostId === "host-1" ? null : "feat/remote",
+          indicator: "idle",
+          diffStat: null,
+          createdAt: "2026-12-01T10:10:00.000Z",
+          ref: { kind: "workspace", key: `${c.hostId}:${c.wsId}`, hostId: c.hostId, id: c.wsId },
+        } as never);
+        if (c.hostId === "host-1") {
+          data.multiRepoList.push({
+            workspaceId: c.wsId,
+            meta: {
+              ...makeMeta("failed-empty"),
+              repos: [],
+              planningPhase: "planning",
+              planningSession: { status: "failed", error: "no provider" },
+            },
+          } as never);
+        } else {
+          data.rawAgents.push({
+            id: "ag-remote-fail",
+            hostId: c.hostId,
+            workspaceId: c.wsId,
+            provider: "claude",
+            model: "sonnet",
+            status: "running",
+            title: "远端会话",
+            cwd: "/repos/fail",
+            requiresAttention: false,
+            attentionReason: null,
+            parentAgent: null,
+            parentAgentId: null,
+            labels: {},
+            metadata: {},
+            background: false,
+            createdAt: "2026-12-01T10:11:00.000Z",
+            lastActivityAt: "2026-12-01T10:11:00.000Z",
+            ref: { kind: "agent", key: `${c.hostId}:ag-remote-fail`, hostId: c.hostId, id: "ag-remote-fail" },
+          } as never);
+        }
+
+        const retryCalls: unknown[] = [];
+        const errorToasts: string[] = [];
+        const openedWorkspaces: string[] = [];
+        let dismissCount = 0;
+        panels.length = 0;
+
+        (globalThis as Record<string, unknown>)[DATA_KEY] = data;
+        (globalThis as Record<string, unknown>)[TOAST_KEY] = {
+          show: () => {},
+          error: (msg: string) => {
+            errorToasts.push(msg);
+          },
+        };
+        (globalThis as Record<string, unknown>)[QUERY_CLIENT_KEY] = { invalidateQueries: async () => {} };
+        (globalThis as Record<string, unknown>)[RPC_KEY] = {
+          "multi_repo.retry_planning_session": async (input: unknown) => {
+            retryCalls.push(input);
+            throw new Error(
+              "Request failed: [NO_PROVIDER] 暂无可用模型 requestType=multi_repo.retry_planning_session code=ERR",
+            );
+          },
+        };
+        (globalThis as Record<string, unknown>)[PASEO_KEY] = {
+          hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [{ serverId: "host-1" }] }) },
+          providers: { snapshot: async () => ({ entries: [] }) },
+          config: { get: async () => ({ config: {} }) },
+        };
+
+        const mounted = mountWithHarness<PluginSidebarViewProps>(SidebarView, {
+          theme: TEST_THEME as PluginSidebarViewProps["theme"],
+          layout: c.layout,
+          active: { workspace: null, agent: null },
+          navigation: {
+            openProject: () => {},
+            openWorkspace: (ref: { id: string }) => {
+              openedWorkspaces.push(ref.id);
+            },
+            openAgent: () => {},
+            openTerminal: () => {},
+          },
+          dismiss: () => {
+            dismissCount += 1;
+          },
+        } as unknown as PluginSidebarViewProps);
+
+        try {
+          const card = mounted.getNodes().find(
+            (n) => n.type === "Pressable" && n.props.testID === `task-flow-card-${c.wsId}`,
+          );
+          const renderedCards = mounted
+            .getNodes()
+            .filter((n) => String(n.props.testID ?? "").startsWith("task-flow-card-"))
+            .map((n) => String(n.props.testID));
+          assert.ok(
+            card,
+            `${c.name}: 必须渲染失败空工作区任务卡片（实渲染: ${renderedCards.join(", ")}）`,
+          );
+          if (c.hostId === "host-1") {
+            assert.equal(
+              String(card.props.accessibilityLabel ?? "").includes("规划会话启动失败 · 待重试"),
+              true,
+              `${c.name}: 必须展示规划会话启动失败文案`,
+            );
+          }
+          (card.props.onPress as () => void)();
+          await flushMicrotasks();
+          assert.equal(retryCalls.length, c.expectRetry, `${c.name}: 重试 RPC 次数不符`);
+          if (c.expectRetry > 0) {
+            assert.deepEqual(errorToasts, ["[NO_PROVIDER] 暂无可用模型"], `${c.name}: 错误 toast 应剥离 RPC 包装`);
+            assert.deepEqual(openedWorkspaces, [c.wsId], `${c.name}: 重试失败后应打开目标工作区`);
+            assert.equal(dismissCount, c.expectDismiss, `${c.name}: dismiss 次数不符`);
+            if (c.expectPanel) {
+              assert.deepEqual(panels, [
+                { panelId: "multi-repo-changes", opts: { workspaceId: c.wsId, location: "workspace" } },
+              ]);
+            } else {
+              assert.deepEqual(panels, []);
+            }
+          } else {
+            assert.deepEqual(panels, [], `${c.name}: 跨主机不得打开本地 Multi-Repo Changes 面板`);
+          }
+        } finally {
+          mounted.unmount();
+        }
+      }
+    } finally {
+      uiStoreMod.setSidebarViewMode("repos");
+    }
+  });
 });
