@@ -1459,3 +1459,107 @@ test("Bot defaultTrack 持久化与隔离红线：外部 paseo-bots 仅写本地
     await rm(tempHome, { recursive: true, force: true });
   }
 });
+
+test("Bot 新建会话性能与反馈：跳过冗余元数据写入、同步防重入锁与按 Bot 粒度 Loader2 创建态", async () => {
+  const { buildMissingWorkspaceMetadataPatch } = await import("../client/sidebar/bots-teams-model");
+  // 1. 已有相同键值时返回 null，避免触发冗余 workspace.metadata.update.request
+  assert.equal(
+    buildMissingWorkspaceMetadataPatch(
+      { "paseo.taskTrack": "daily", "paseo.dailyCategory": "bot" },
+      { "paseo.taskTrack": "daily" },
+    ),
+    null,
+  );
+  // 2. 缺失或值不同时仅返回差异补丁
+  assert.deepEqual(
+    buildMissingWorkspaceMetadataPatch(
+      { "paseo.taskTrack": "rd" },
+      { "paseo.taskTrack": "daily", "paseo.dailyCategory": "bot" },
+    ),
+    { "paseo.taskTrack": "daily", "paseo.dailyCategory": "bot" },
+  );
+  assert.deepEqual(
+    buildMissingWorkspaceMetadataPatch(undefined, { "paseo.taskTrack": "daily" }),
+    { "paseo.taskTrack": "daily" },
+  );
+
+  // 3. BotsUnifiedSection 在 creatingBotId 命中时强制展示操作区并将对应 Bot 的 + 切为 Loader2
+  const { BotsUnifiedSection } = await import("../client/sidebar/BotsAndTeamsSidebarSection");
+  const g = globalThis as Record<string, unknown>;
+  g[stateSlotsKey] = [];
+  g[stateCursorKey] = 0;
+
+  const botA: BotEntry = {
+    id: "bot-dispatcher01",
+    name: "总控调度台",
+    subtitle: "主控",
+    instructions: "",
+    accentColor: "#4F8EF7",
+    badgeText: "总控",
+    pinned: true,
+    isSystem: true,
+    archived: false,
+    source: "paseo-bots",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    createdAt: "",
+    updatedAt: "",
+  };
+  const botB: BotEntry = { ...botA, id: "bot-review", name: "评审助手", pinned: false, isSystem: false };
+  const tree = BotsUnifiedSection({
+    bots: [botA, botB],
+    activeBotId: botA.id,
+    sessionsByBotId: new Map(),
+    openingChat: true,
+    creatingBotId: botB.id,
+    palette: {
+      dark: true,
+      background: "#101216",
+      surface: "#181B22",
+      foreground: "#F3F4F6",
+      muted: "#9CA3AF",
+      idle: "#6B7280",
+      guide: "#2E3440",
+      hover: "#1E222A",
+      pressed: "#262B36",
+      selected: "#232834",
+      running: "#5CAAF6",
+      warning: "#DB932E",
+      danger: "#F7796D",
+      success: "#35C264",
+      accent: "#4F8EF7",
+      accentForeground: "#FFFFFF",
+      worktrees: ["#7AA2F7"],
+    },
+    onSelectBot: () => {},
+    onOpenBotDrawer: () => {},
+    onNewBotSession: () => {},
+    onOpenCreateBot: () => {},
+    renderBotSessionRow: () => null,
+  });
+
+  const nodes: Array<{ type: unknown; props?: Record<string, unknown> }> = [];
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const n = node as { type?: unknown; props?: Record<string, unknown> };
+    nodes.push({ type: n.type, props: n.props });
+    if (n.props && "children" in n.props) walk(n.props.children);
+  };
+  walk(tree);
+
+  const botBBtn = nodes.find((n) => n.props?.testID === `sidebar-bot-new-session-${botB.id}`);
+  assert.ok(botBBtn, "未选中的创建中 Bot 必须保持行内创建按钮可见");
+  assert.equal(botBBtn?.props?.accessibilityLabel, "正在为 评审助手 新建会话...");
+  const botBChild = botBBtn?.props?.children as { props?: { name?: string } } | undefined;
+  assert.equal(botBChild?.props?.name, "Loader2");
+
+  const botABtn = nodes.find((n) => n.props?.testID === "sidebar-bot-new-session-btn");
+  assert.ok(botABtn);
+  assert.equal(botABtn?.props?.accessibilityLabel, "为 总控调度台 新建会话");
+  const botAChild = botABtn?.props?.children as { props?: { name?: string } } | undefined;
+  assert.equal(botAChild?.props?.name, "Plus");
+});

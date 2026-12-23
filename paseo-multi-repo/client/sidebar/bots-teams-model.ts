@@ -282,3 +282,21 @@ export function resolveBotFullConfigTarget(
     label: "进入完整配置页",
   };
 }
+
+/**
+ * 过滤工作区元数据待写入补丁：仅保留与当前快照值不一致的键，避免重复下发冗余的
+ * `workspace.metadata.update.request`（实测高并发时单次可耗时 500–800ms）。
+ */
+export function buildMissingWorkspaceMetadataPatch(
+  currentMetadata: Readonly<Record<string, unknown>> | null | undefined,
+  desiredPatch: Readonly<Record<string, string>>,
+): Record<string, string> | null {
+  let missing: Record<string, string> | null = null;
+  for (const [key, value] of Object.entries(desiredPatch)) {
+    if (currentMetadata?.[key] !== value) {
+      if (!missing) missing = {};
+      missing[key] = value;
+    }
+  }
+  return missing;
+}

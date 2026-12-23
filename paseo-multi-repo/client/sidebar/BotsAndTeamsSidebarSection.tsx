@@ -48,6 +48,7 @@ export interface BotsUnifiedSectionProps<
   readonly activeBotId: string | null;
   readonly sessionsByBotId: ReadonlyMap<string, BotOwnedSessionsBucket<W, A>>;
   readonly openingChat: boolean;
+  readonly creatingBotId?: string | null;
   readonly mobileOrCompact?: boolean;
   readonly hasSearchQuery?: boolean;
   readonly palette: AtriumPalette;
@@ -78,6 +79,7 @@ export function BotsUnifiedSection<
   activeBotId,
   sessionsByBotId,
   openingChat,
+  creatingBotId = null,
   mobileOrCompact = false,
   hasSearchQuery = false,
   palette,
@@ -170,8 +172,9 @@ export function BotsUnifiedSection<
               const isSelected = selectedBot?.id === bot.id;
               const isExpanded = isSelected && sessionsPanelOpen;
               const isHovered = hoveredBotId === bot.id;
-              // 选中行始终显示行内 `⋯` 与 `+`（移动端常显且触控热区 >=36px），桌面悬停行同样就地可用
-              const showRowActions = isSelected || isHovered;
+              const isCreatingThisBot = creatingBotId === bot.id;
+              // 选中行、悬停行或当前正在创建会话的 Bot 行始终显示行内操作条，避免建会话期间 loading 状态消失
+              const showRowActions = isSelected || isHovered || isCreatingThisBot;
               const statusDotColor =
                 (bucket?.runningCount ?? 0) > 0
                   ? palette.running
@@ -290,7 +293,9 @@ export function BotsUnifiedSection<
                     {showRowActions ? (() => {
                       const newSessionBtnProps = {
                         accessibilityRole: "button" as const,
-                        accessibilityLabel: `为 ${bot.name} 新建会话`,
+                        accessibilityLabel: isCreatingThisBot
+                          ? `正在为 ${bot.name} 新建会话...`
+                          : `为 ${bot.name} 新建会话`,
                         disabled: openingChat,
                         hitSlop: mobileOrCompact ? 2 : 4,
                         onPress: (e: { stopPropagation?: () => void }) => {
@@ -303,10 +308,15 @@ export function BotsUnifiedSection<
                           {
                             borderWidth: 0,
                             backgroundColor: pressed ? palette.pressed : "transparent",
-                            opacity: openingChat ? 0.5 : 1,
+                            opacity: openingChat && !isCreatingThisBot ? 0.5 : 1,
                           },
                         ],
                       };
+                      const newSessionIcon = isCreatingThisBot ? (
+                        <Icon name="Loader2" size={14} color={palette.accent} />
+                      ) : (
+                        <Icon name="Plus" size={14} color={palette.foreground} />
+                      );
                       return (
                         <View style={styles.rowActions}>
                           <Pressable
@@ -331,14 +341,14 @@ export function BotsUnifiedSection<
                           </Pressable>
                           {isSelected ? (
                             <Pressable testID="sidebar-bot-new-session-btn" {...newSessionBtnProps}>
-                              <Icon name="Plus" size={14} color={palette.foreground} />
+                              {newSessionIcon}
                             </Pressable>
                           ) : (
                             <Pressable
                               testID={`sidebar-bot-new-session-${bot.id}`}
                               {...newSessionBtnProps}
                             >
-                              <Icon name="Plus" size={14} color={palette.foreground} />
+                              {newSessionIcon}
                             </Pressable>
                           )}
                         </View>
@@ -422,9 +432,13 @@ export function BotsUnifiedSection<
                               },
                             ]}
                           >
-                            <Icon name="Plus" size={11} color={palette.accent} />
+                            <Icon
+                              name={isCreatingThisBot ? "Loader2" : "Plus"}
+                              size={11}
+                              color={palette.accent}
+                            />
                             <Text style={[styles.emptyActionBtnText, { color: palette.accent }]}>
-                              新建会话
+                              {isCreatingThisBot ? "创建中..." : "新建会话"}
                             </Text>
                           </Pressable>
                         </View>

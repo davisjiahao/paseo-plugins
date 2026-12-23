@@ -113,6 +113,7 @@ import { BotsUnifiedSection } from "./BotsAndTeamsSidebarSection"; // V4：统�
 import {
   BOTS_TEAMS_QUERY_KEY,
   buildEffectiveBotsAndSessions,
+  buildMissingWorkspaceMetadataPatch,
   collectManagedBotWorkspaceDirs,
   isLocalManagedBotWorkspace,
   matchBotForWorkspace,
@@ -3279,15 +3280,19 @@ export function buildBotSessionCreateOptions(
 }
 
 /**
- * 安全写入工作区双轨元数据（兼容不支持 `entityMetadata` 的旧宿主，失败不阻断建会话或导航）。
+ * 安全写入工作区双轨元数据（兼容不支持 `entityMetadata` 的旧宿主，失败不阻断建会话或导航；
+ * 若当前快照元数据已与目标补丁一致，则直接跳过冗余 RPC）。
  */
 async function setWorkspaceMetadataSafely(
   handle: { readonly setMetadata?: (patch: Record<string, string>) => Promise<void> } | null | undefined,
   patch: Record<string, string>,
+  currentMetadata?: Readonly<Record<string, unknown>> | null,
 ): Promise<void> {
   if (!handle || typeof handle.setMetadata !== "function") return;
+  const missingPatch = buildMissingWorkspaceMetadataPatch(currentMetadata, patch);
+  if (!missingPatch) return;
   try {
-    await handle.setMetadata(patch);
+    await handle.setMetadata(missingPatch);
   } catch {
     // 旧宿主可能未启用 entityMetadata，保留创建参数/目录兜底，不阻断主流程
   }
@@ -4995,6 +5000,8 @@ export function MultiRepoSidebar({
   const [quickCreatingKey, setQuickCreatingKey] = useState<string | null>(null); // 派生自 inFlightQuickCreateRef 的快捷创建在途 UI 忙碌键
   const [quickCreateLockedKeys, setQuickCreateLockedKeys] = useState<Readonly<Record<string, true>>>({}); // 后置 openAgent 失败 3000ms 可见禁用映射表
   const [openingChat, setOpeningChat] = useState(false);
+  const [creatingBotId, setCreatingBotId] = useState<string | null>(null);
+  const inFlightBotSessionRef = useRef(false); // 同步防重入锁：避免快速双击 Bot `+` 在 React 状态刷新前并发冷起两个 Agent 进程
   const [abandonEmptyTarget, setAbandonEmptyTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 防误删空多仓二次确认弹窗目标
   const [unlockPlanningTarget, setUnlockPlanningTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 跳过拉仓解锁对话确认弹窗目标
 
@@ -5698,9 +5705,11 @@ export function MultiRepoSidebar({
 
     if (!requestedCategory && preferredChatProject) {
       if (chatWs) {
-        await setWorkspaceMetadataSafely(paseo.workspaces.ref(chatWs.ref), {
-          [TASK_TRACK_META_KEY]: "daily",
-        });
+        void setWorkspaceMetadataSafely(
+          paseo.workspaces.ref(chatWs.ref),
+          { [TASK_TRACK_META_KEY]: "daily" },
+          chatWs.metadata,
+        );
       }
       try { // 改动原因：MOB001-T02 为 #3 新建对话打开项目接入 navigateAndDismiss 与异常提示；业务背景：仅移动/紧凑态且导航未抛错后收起侧栏抽屉；影响范围：handleNewChat
         navigateAndDismiss(() => navigation.openProject(preferredChatProject), dismiss, layout); // 经统一守卫打开自由对话项目
@@ -5715,8 +5724,12 @@ export function MultiRepoSidebar({
       setOpeningChat(true);
       try {
         const wsHandle = paseo.workspaces.ref(chatWs.ref);
-        // 共享 `.paseo-chat` 工作区仅标记轨道为 daily，避免覆盖其他历史对话的 dailyCategory
-        await setWorkspaceMetadataSafely(wsHandle, { [TASK_TRACK_META_KEY]: "daily" });
+        // 共享 `.paseo-chat` 工作区仅标记轨道为 daily，已有值时跳过且不阻塞后续新建会话
+        void setWorkspaceMetadataSafely(
+          wsHandle,
+          { [TASK_TRACK_META_KEY]: "daily" },
+          chatWs.metadata,
+        );
         if (requestedCategory) {
           try {
             const created = await createTaggedChatAgent(
@@ -6117,7 +6130,7 @@ export function MultiRepoSidebar({
   );
   const handleNewBotSession = useCallback(
     async (bot: BotEntry, options?: { readonly dailyCategory?: DailyCategory }) => {
-      if (openingChat) return;
+      if (inFlightBotSessionRef.current || openingChat) return;
       const agentDailyCategory: DailyCategory = options?.dailyCategory ?? "bot";
       // 1. 优先复用宿主列表中已存在的该 Bot 专属工作区（含受管 background 工作区，按 bot.workspaceDir 精确匹配）
       const normalizedBotDir = bot.workspaceDir ? normalizeFsPath(bot.workspaceDir) : "";
@@ -6129,7 +6142,9 @@ export function MultiRepoSidebar({
           )
         : undefined;
 
+      inFlightBotSessionRef.current = true;
       setOpeningChat(true);
+      setCreatingBotId(bot.id);
       try {
         // 2. 确保该 Bot 拥有真实 Paseo 本地工作区（不存在则自动打开/注册 bot.workspaceDir，绝不混入 .paseo-chat）
         let targetWorkspaceId: string;
@@ -6169,22 +6184,23 @@ export function MultiRepoSidebar({
           targetWorkspaceDir = openedWs.directory ?? ensuredDir;
         }
 
-        // 3. 在该 Bot 工作区内创建新的独立 Agent 会话（连续点击 2/3 次持续新建独立会话，绝不覆盖）
-        const hostClient = resolveHostClient(paseo, currentHostId, targetHostId);
+        // 3. 在该 Bot 工作区内创建新的独立 Agent 会话（Bot 已固化 provider+model 时零探测直建，绝不额外扫描目录/代理列表）
         const preferredProviderModel =
           bot.provider && bot.model
             ? formatProviderModelSelection(bot.provider, bot.model)
             : null;
-        const wsAgents = agents.filter(
-          (a) => a.hostId === targetHostId && a.workspaceId === targetWorkspaceId,
-        );
-        const hostAgents = agents.filter((a) => a.hostId === targetHostId);
-        const providerModel =
-          preferredProviderModel ??
-          (await resolveDefaultProviderModel(hostClient, targetWorkspaceDir, [
+        let providerModel = preferredProviderModel;
+        if (!providerModel) {
+          const hostClient = resolveHostClient(paseo, currentHostId, targetHostId);
+          const wsAgents = agents.filter(
+            (a) => a.hostId === targetHostId && a.workspaceId === targetWorkspaceId,
+          );
+          const hostAgents = agents.filter((a) => a.hostId === targetHostId);
+          providerModel = await resolveDefaultProviderModel(hostClient, targetWorkspaceDir, [
             ...wsAgents,
             ...hostAgents,
-          ]));
+          ]);
+        }
         if (!providerModel) {
           toast.show("未找到可用模型，请先在 Paseo 配置默认 Provider", { variant: "error" });
           return;
@@ -6221,7 +6237,11 @@ export function MultiRepoSidebar({
         const message = error instanceof Error ? error.message : String(error);
         toast.show(`为 ${bot.name} 新建会话失败: ${message}`, { variant: "error" });
       } finally {
-        setOpeningChat(false);
+        inFlightBotSessionRef.current = false;
+        if (isMountedRef.current) {
+          setOpeningChat(false);
+          setCreatingBotId(null);
+        }
       }
     },
     [
@@ -7180,6 +7200,7 @@ export function MultiRepoSidebar({
               activeBotId={effectiveBotsState.activeBotId}
               sessionsByBotId={effectiveBotsState.sessionsByBotId}
               openingChat={openingChat}
+              creatingBotId={creatingBotId}
               mobileOrCompact={mobileOrCompact}
               hasSearchQuery={hasSearchQuery}
               palette={palette}
