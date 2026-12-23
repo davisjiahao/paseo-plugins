@@ -25,6 +25,7 @@ import {
   listBranchesRpc, // 改动原因：接入分支列表 RPC；业务背景：切换对比基准分支复用 BranchPicker；影响范围：Base Branch 切换弹窗
   listMultiRepoWorkspacesRpc,
   retryPendingMemberRpc, // Phase 2：单仓局部重试 pendingMember RPC
+  retryPlanningSessionRpc, // MRA-002：无 agentId 规划失败态恢复重试 RPC
   setBaseBranchRpc, // 改动原因：接入切换对比基准 RPC；业务背景：CONTRACT-MRP2001-03；影响范围：子仓头部 Base 胶囊
   setFileReviewedRpc, // 改动原因：接入文件已阅状态 RPC；业务背景：CONTRACT-MRP2001-04；影响范围：文件行与 Diff 头已阅按钮
   watchSummarySubscription,
@@ -75,8 +76,9 @@ import {
   useUiStore,
 } from "../store/ui-store";
 import { DeviceUiStoreSync } from "../store/use-device-ui-store-sync"; // 合并保留本地未提交：非 Web 端挂载设备级 UI Store 持久化同步桥（Web 端返回 null 零开销）
+import { AbandonEmptyWorkspaceModal } from "../wizard/AbandonEmptyWorkspaceModal";
+import { runRetryPlanningSession, sanitizePlanningError } from "../wizard/ai-workspace-model";
 import { BranchPicker } from "../wizard/BranchPicker"; // 改动原因：复用公共可搜索分支选择器；业务背景：REQ-MRP2001-05 切换对比基准分支；影响范围：切 Base 弹窗
-import { MultiRepoPlanningPanel } from "../wizard/MultiRepoPlanningPanel"; // 改动原因：引入 MRA-002 空多仓规划面板供规划态工作区直连兜底；业务背景：避免规划中空多仓打开 Changes 看到报错/空白；影响范围：MultiRepoChangesPanel
 import { reconcileChangesPanelReposState } from "../wizard/detach-repo-model"; // 改动原因：引入 Diff 面板子仓移除状态回退纯函数（MRS-001 切片 5）；业务背景：移除聚焦子仓后回退过滤/焦点并清空失效选区与弹窗；影响范围：MultiRepoChangesBody
 import { BatchCommitModal } from "./BatchCommitModal"; // 改动原因：接入跨仓批量提交弹窗；业务背景：REQ-MRP2001-04；影响范围：MultiRepoChangesBody
 import { ConfirmDiscardModal, type DiscardTarget } from "./ConfirmDiscardModal"; // 改动原因：接入安全二次确认 Discard 弹窗；业务背景：REQ-MRP2001-02；影响范围：文件/Hunk Discard
@@ -146,7 +148,6 @@ const DEFAULT_MAX_DIFF_LINES = 1500;
 export interface MultiRepoChangesPanelProps extends PluginWorkspacePanelProps {
   readonly onOpenCreateScreen?: () => void;
   readonly onOpenWorkspaceTab?: (workspaceId: string) => void;
-  readonly onOpenPlanningPanel?: (workspaceId: string) => void;
 }
 
 function statusBadgeColor(status: ChangedFileStatus, theme: PluginTheme): string {
@@ -3528,10 +3529,13 @@ function MultiRepoChangesPanelContent(props: MultiRepoChangesPanelProps) { // �
 
   if (resolveWorkspacePlanningPhase(meta) !== "ready" && meta.repos.length === 0) {
     return (
-      <MultiRepoPlanningPanel
-        {...props}
-        onOpenChangesPanel={() => props.onOpenWorkspaceTab?.(workspaceId)}
-        onOpenCreateScreen={onOpenCreateScreen}
+      <EmptyPlanningStateCard
+        workspaceId={workspaceId}
+        workspaceTitle={workspaceDisplayName || meta.slug || workspaceId}
+        hostId={props.host.id}
+        meta={meta}
+        theme={theme}
+        navigation={props.navigation}
       />
     );
   }
@@ -3543,6 +3547,184 @@ function MultiRepoChangesPanelContent(props: MultiRepoChangesPanelProps) { // �
       workspaceRef={workspaceRef} // 改动原因：向主体透传精确 WorkspaceRef；业务背景：FixCommentsModal 通过 workspaces.ref(ws).agents.create 新建会话；影响范围：MultiRepoChangesPanel
       workspaceName={workspaceDisplayName || meta.slug} // 改动原因：透传工作区展示名；业务背景：聚合 Lead 会话默认标题；影响范围：FixCommentsModal
     />
+  );
+}
+
+/** 空多仓规划态引导卡片：独立组件保证 Hooks 无条件执行，为无 `agentId` 的失败/待规划态提供重试与放弃出口。 */
+function EmptyPlanningStateCard({
+  workspaceId,
+  workspaceTitle,
+  hostId,
+  meta,
+  theme,
+  navigation,
+}: {
+  readonly workspaceId: string;
+  readonly workspaceTitle: string;
+  readonly hostId: string;
+  readonly meta: MultiRepoMeta;
+  readonly theme: PluginTheme;
+  readonly navigation: MultiRepoChangesPanelProps["navigation"];
+}) {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const retryPlanningSession = useRpc(retryPlanningSessionRpc);
+  const [retrying, setRetrying] = useState(false);
+  const [abandonModalOpen, setAbandonModalOpen] = useState(false);
+  const retryInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const planningPhase = resolveWorkspacePlanningPhase(meta);
+  const planningAgentId = meta.planningSession?.agentId?.trim();
+  const isSessionFailed = planningPhase === "failed" || meta.planningSession?.status === "failed";
+  const statusText =
+    planningPhase === "proposal_ready"
+      ? "仓库提案待确认"
+      : planningPhase === "provisioning"
+        ? `正在准备仓库 (${meta.batchProgress?.completed ?? 0}/${meta.batchProgress?.total ?? 0})`
+        : isSessionFailed
+          ? "规划或拉仓失败，请重试启动规划会话或放弃空多仓"
+          : "只读规划进行中";
+  const failedDetail =
+    isSessionFailed && (meta.batchProgress?.error || meta.planningSession?.error)
+      ? sanitizePlanningError(meta.batchProgress?.error || meta.planningSession?.error, "")
+      : "";
+  const canRetryWithoutAgent = !planningAgentId && planningPhase !== "provisioning";
+
+  const handleRetryPlanning = useCallback(() => {
+    if (retryInFlightRef.current) return;
+    setRetrying(true);
+    void runRetryPlanningSession({
+      workspaceId,
+      retryRpc: retryPlanningSession,
+      inFlightRef: retryInFlightRef,
+      onInvalidate: () => {
+        void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+      },
+      onSuccess: (nextAgentId) => {
+        if (!mountedRef.current) return;
+        toast.show("已重新启动规划会话", { variant: "success" });
+        navigation?.openAgent?.({ agentId: nextAgentId, serverId: hostId });
+      },
+      onError: (errText) => {
+        if (!mountedRef.current) return;
+        toast.error(errText);
+      },
+    }).finally(() => {
+      if (mountedRef.current) setRetrying(false);
+    });
+  }, [hostId, navigation, queryClient, retryPlanningSession, toast, workspaceId]);
+
+  return (
+    <View style={[styles.centerState, { backgroundColor: theme.colors.surface0 }]}>
+      <View
+        style={[
+          styles.emptyCard,
+          { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+        ]}
+      >
+        <Icon
+          name={isSessionFailed ? "AlertTriangle" : "Layers"}
+          size={20}
+          color={isSessionFailed ? theme.colors.statusDanger : theme.colors.accent}
+        />
+        <Text
+          style={[
+            styles.emptyTitle,
+            { color: isSessionFailed ? theme.colors.statusDanger : theme.colors.foreground },
+          ]}
+        >
+          {statusText}
+        </Text>
+        <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
+          {planningAgentId
+            ? "当前多仓工作区尚未挂载代码仓。请回到规划会话内确认方案并等待拉仓完成，随后可在此查看跨仓 Diff。"
+            : "当前多仓工作区尚未挂载代码仓，且暂无可用的只读规划会话。你可以重试启动规划会话，或放弃该空多仓。"}
+        </Text>
+        {failedDetail ? (
+          <Text style={[styles.emptyHint, { color: theme.colors.statusDanger }]}>
+            {failedDetail}
+          </Text>
+        ) : null}
+        {planningAgentId && navigation?.openAgent ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="回到规划会话"
+            onPress={() => navigation?.openAgent({ agentId: planningAgentId, serverId: hostId })}
+            style={({ pressed }) => [
+              styles.createBtn,
+              { backgroundColor: pressed ? theme.colors.surface2 : theme.colors.accent },
+            ]}
+          >
+            <Icon name="Bot" size={14} color={theme.colors.accentForeground} />
+            <Text style={[styles.createBtnText, { color: theme.colors.accentForeground }]}>
+              回到规划会话
+            </Text>
+          </Pressable>
+        ) : canRetryWithoutAgent ? (
+          <View style={styles.emptyActionRow}>
+            <Pressable
+              testID="empty-planning-retry-btn"
+              accessibilityRole="button"
+              accessibilityLabel="重试启动规划会话"
+              disabled={retrying}
+              onPress={handleRetryPlanning}
+              style={({ pressed }) => [
+                styles.createBtn,
+                {
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.accent,
+                  opacity: retrying ? 0.55 : 1,
+                },
+              ]}
+            >
+              <Icon name="RefreshCw" size={14} color={theme.colors.accentForeground} />
+              <Text style={[styles.createBtnText, { color: theme.colors.accentForeground }]}>
+                {retrying ? "正在重试..." : "重试启动规划会话"}
+              </Text>
+            </Pressable>
+            <Pressable
+              testID="empty-planning-abandon-btn"
+              accessibilityRole="button"
+              accessibilityLabel="放弃空多仓"
+              disabled={retrying}
+              onPress={() => setAbandonModalOpen(true)}
+              style={({ pressed }) => [
+                styles.createBtn,
+                {
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                  opacity: retrying ? 0.55 : 1,
+                },
+              ]}
+            >
+              <Icon name="Trash2" size={14} color={theme.colors.statusDanger} />
+              <Text style={[styles.createBtnText, { color: theme.colors.statusDanger }]}>
+                放弃空多仓
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
+      <AbandonEmptyWorkspaceModal
+        open={abandonModalOpen}
+        onOpenChange={setAbandonModalOpen}
+        workspaceId={workspaceId}
+        workspaceTitle={workspaceTitle}
+        meta={meta}
+        theme={theme}
+        onAbandoned={() => {
+          void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+        }}
+      />
+    </View>
   );
 }
 
@@ -3572,6 +3754,13 @@ const styles = StyleSheet.create({
   emptyHint: {
     fontSize: 13,
     lineHeight: 19,
+  },
+  emptyActionRow: {
+    marginTop: 4,
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
   },
   createBtn: {
     marginTop: 4,

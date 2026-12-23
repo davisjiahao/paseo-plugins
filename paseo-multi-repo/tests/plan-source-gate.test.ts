@@ -668,26 +668,17 @@ describe("AI 建区服务地图/本体来源门禁与展示", () => {
       assert.equal(softChecked.value.requireServiceMapSource, false);
     }
 
-    // 5b. MultiRepoPlanningPanel AST 契约检查
-    const panelPath = path.join(PLUGIN_ROOT, "client", "wizard", "MultiRepoPlanningPanel.tsx");
-    const panelSrc = await fs.readFile(panelPath, "utf8");
-    const panelAst = ts.createSourceFile(panelPath, panelSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    assert.ok(panelAst.statements.length > 0);
-    assert.match(panelSrc, /testID="planning-source-banner"/);
-    assert.match(panelSrc, /testID="planning-source-fallback-warning"/);
-    assert.match(panelSrc, /testID="planning-map-snapshot-id"/);
-    assert.match(panelSrc, /pendingPlan\.mapSnapshotId \?\? meta\.mapSnapshotId/);
-    assert.match(panelSrc, /testID="planning-queried-tools"/);
-    assert.match(panelSrc, /来源：服务地图/);
-    assert.match(panelSrc, /来源：领域本体/);
-    assert.match(panelSrc, /来源：服务地图 \+ 本体/);
-    assert.match(panelSrc, /来源：本地索引回退/);
-    assert.match(panelSrc, /来源：未申报（历史提案）/);
-    assert.match(panelSrc, /testID=\{`planning-repo-service-meta-\$\{repo\.key\}`\}/);
-    assert.match(panelSrc, /openAnomalyCount > 0/);
-    assert.match(panelSrc, /展开拓扑明细/);
-    assert.match(panelSrc, /收起拓扑明细/);
-    assert.doesNotMatch(panelSrc, /repo\.blockingIssues\.join\("；"\)/);
+    // 5b. 旧独立规划大屏已下线，改为对话内 PlanningChatBar 轻量确认卡（<=600 行且零旧阻断拼接 bug）
+    const oldPanelPath = path.join(PLUGIN_ROOT, "client", "wizard", "MultiRepoPlanningPanel.tsx");
+    await assert.rejects(() => fs.access(oldPanelPath), "MultiRepoPlanningPanel.tsx 必须已下线删除");
+    const chatBarPath = path.join(PLUGIN_ROOT, "client", "wizard", "PlanningChatBar.tsx");
+    const chatBarSrc = await fs.readFile(chatBarPath, "utf8");
+    const chatBarAst = ts.createSourceFile(chatBarPath, chatBarSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    assert.ok(chatBarAst.statements.length > 0);
+    assert.match(chatBarSrc, /testID="planning-proposal-card"/);
+    assert.match(chatBarSrc, /testID="planning-provisioning-bar"/);
+    assert.match(chatBarSrc, /testID="planning-failed-bar"/);
+    assert.doesNotMatch(chatBarSrc, /repo\.blockingIssues\.join\("；"\)/);
 
     // 5c. RepoSetsScreen AST 契约检查
     const settingsPath = path.join(PLUGIN_ROOT, "client", "settings", "RepoSetsScreen.tsx");

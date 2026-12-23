@@ -1057,30 +1057,20 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
           assert.equal(dismissCount, expectedDismiss, `${caseName} dismiss 次数校验`);
         };
 
-        // #1 & #2: 工具栏展开态真实按钮驱动
-        const createWsBtn = findButtonByExactLabel(mounted.getNodes(), "新建工作区");
-        assert.ok(createWsBtn, "工具栏必须渲染「新建工作区」按钮");
-        (createWsBtn.props.onPress as () => void)();
+        // #1: 单行 40px 工具栏不再渲染「新建工作区」「AI 建区」「收起/展开工具栏」，仅保留极小 + 手动新建多仓按钮
+        assert.equal(findButtonByExactLabel(mounted.getNodes(), "新建工作区"), undefined, "工具栏不得再渲染「新建工作区」按钮");
+        assert.equal(findButtonByExactLabel(mounted.getNodes(), "AI 建区"), undefined, "工具栏不得再渲染「AI 建区」按钮");
+        assert.equal(findButtonByExactLabel(mounted.getNodes(), "收起工具栏"), undefined, "工具栏不得再渲染「收起工具栏」按钮");
+        assert.equal(findButtonByExactLabel(mounted.getNodes(), "展开工具栏"), undefined, "工具栏不得再渲染「展开工具栏」按钮");
+        const manualMultiBtn = mounted.getNodes().find(
+          (n) => n.type === "Pressable" && n.props.testID === "sidebar-manual-multi-repo-btn",
+        );
+        assert.ok(manualMultiBtn, "单行工具栏必须保留极小 + 按钮（testID=sidebar-manual-multi-repo-btn）");
+        assert.equal(manualMultiBtn.props.accessibilityLabel, "手动新建多仓工作区");
+        (manualMultiBtn.props.onPress as () => void)();
         assert.equal(screens[0]?.screenId, indexMod.CREATE_MULTI_REPO_SCREEN_ID);
-        assertNavOrder("openScreen:default", "#1 展开态");
+        assertNavOrder("openScreen:default", "#1 极小 + 手动新建多仓");
         resetCounts();
-
-        const aiCreateBtn = findButtonByExactLabel(mounted.getNodes(), "AI 建区");
-        assert.ok(aiCreateBtn, "工具栏必须渲染「AI 建区」按钮");
-        (aiCreateBtn.props.onPress as () => void)();
-        assert.deepEqual(screens[0], { screenId: indexMod.CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } });
-        assertNavOrder("openScreen:ai", "#2 展开态");
-        resetCounts();
-
-        // 折叠工具栏后再测一次 #1 / #2
-        (findButtonByExactLabel(mounted.getNodes(), "收起工具栏")!.props.onPress as () => void)();
-        (findButtonByExactLabel(mounted.getNodes(), "新建工作区")!.props.onPress as () => void)();
-        assertNavOrder("openScreen:default", "#1 折叠态");
-        resetCounts();
-        (findButtonByExactLabel(mounted.getNodes(), "AI 建区")!.props.onPress as () => void)();
-        assertNavOrder("openScreen:ai", "#2 折叠态");
-        resetCounts();
-        (findButtonByExactLabel(mounted.getNodes(), "展开工具栏")!.props.onPress as () => void)();
 
         // #3: V4 统一工作台「总控调度台」新建会话按钮（原独立自由对话「新建对话」已并入总控调度台）
         const newBotSessionBtn = findButtonByExactLabel(mounted.getNodes(), "为 总控调度台 新建会话");
@@ -1310,8 +1300,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
       },
       dismiss: () => { errDismiss += 1; },
     });
-    (findButtonByExactLabel(errMounted.getNodes(), "新建工作区")!.props.onPress as () => void)();
-    (findButtonByExactLabel(errMounted.getNodes(), "AI 建区")!.props.onPress as () => void)();
+    (findButtonByExactLabel(errMounted.getNodes(), "手动新建多仓工作区")!.props.onPress as () => void)();
     (findButtonByExactLabel(errMounted.getNodes(), "打开工作区 普通单仓甲")!.props.onPress as () => void)();
     (findButtonByExactLabel(errMounted.getNodes(), "打开会话 普通单主")!.props.onPress as () => void)();
     assert.equal(errDismiss, 0, "任意导航同步抛错时 dismiss 必须为 0");
@@ -2373,11 +2362,12 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     assert.match(upgradeModalSrc, /try\s*\{\s*onEnterNewWorkspace/, "UpgradeToMultiRepoModal.tsx handleEnterWorkspace 必须独立 try/catch onEnterNewWorkspace");
   });
 
-  await t.test("TC-W2-MOB-390: TaskFlowSidebar 全任务行与新需求按钮均经 navigateAndDismiss 且移动端零重复建区入口", async () => {
+  await t.test("TC-W2-MOB-390: TaskFlowSidebar 极简新需求直调 startAiSessionPlanningRpc（含空值/报错负例）且无头部重复入口", async () => {
     type SidebarViewFn = (props: PluginSidebarViewProps) => unknown;
     let capturedSidebarView: SidebarViewFn | null = null;
     const screens: Array<{ screenId: string; params?: Record<string, string> }> = [];
     const panels: Array<{ panelId: string; opts?: Record<string, unknown> }> = [];
+    const headerItems: Array<{ id: string }> = [];
 
     const fakeClient = {
       addSettingsScreen: () => () => {},
@@ -2386,7 +2376,10 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         capturedSidebarView = def.Component;
         return () => {};
       },
-      addSidebarHeaderItem: () => () => {},
+      addSidebarHeaderItem: (item: { id: string }) => {
+        headerItems.push(item);
+        return () => {};
+      },
       addCommandCenterItem: () => () => {},
       addWorkspacePanel: () => () => {},
       openScreen: (input: { screenId: string; params?: Record<string, string> }) => {
@@ -2398,39 +2391,22 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     } as unknown as PluginClientContext;
     indexMod.default(fakeClient);
     assert.ok(capturedSidebarView, "必须注册 MultiRepoSidebarView");
+    assert.deepEqual(headerItems, [], "不得再向宿主侧栏头部注册任何重复建区入口");
     const SidebarView: SidebarViewFn = capturedSidebarView;
 
     const matrix = [
-      { layout: { platform: "android", compact: true } as const, expectedDismiss: 1, mobileOrCompact: true },
-      { layout: { platform: "ios", compact: true } as const, expectedDismiss: 1, mobileOrCompact: true },
-      { layout: { platform: "web", compact: true } as const, expectedDismiss: 1, mobileOrCompact: true },
-      { layout: { platform: "android", compact: false } as const, expectedDismiss: 1, mobileOrCompact: true },
-      { layout: { platform: "ios", compact: false } as const, expectedDismiss: 1, mobileOrCompact: true },
-      { layout: { platform: "web", compact: false } as const, expectedDismiss: 0, mobileOrCompact: false },
+      { layout: { platform: "android", compact: true } as const, expectedDismiss: 1 },
+      { layout: { platform: "ios", compact: true } as const, expectedDismiss: 1 },
+      { layout: { platform: "web", compact: true } as const, expectedDismiss: 1 },
+      { layout: { platform: "android", compact: false } as const, expectedDismiss: 1 },
+      { layout: { platform: "ios", compact: false } as const, expectedDismiss: 1 },
+      { layout: { platform: "web", compact: false } as const, expectedDismiss: 0 },
     ];
 
     try {
       uiStoreMod.setSidebarViewMode("tasks");
 
       for (const row of matrix) {
-        // 1. 移动端/紧凑态下头部快捷建区入口必须返回 null，杜绝与 TaskFlowSidebar 顶部「新需求」按钮重复渲染
-        const headerProps = {
-          currentScreen: null,
-          openScreen: () => {},
-          layout: row.layout,
-          host: { id: "host-1", label: "Local" },
-        } as unknown as Parameters<typeof indexMod.CreateMultiRepoSidebarHeaderItem>[0];
-        const createHeaderEl = indexMod.CreateMultiRepoSidebarHeaderItem(headerProps);
-        const aiCreateHeaderEl = indexMod.AiCreateMultiRepoSidebarHeaderItem(headerProps);
-        if (row.mobileOrCompact) {
-          assert.equal(createHeaderEl, null, `${row.layout.platform}/${row.layout.compact} 必须隐藏 CreateMultiRepoSidebarHeaderItem`);
-          assert.equal(aiCreateHeaderEl, null, `${row.layout.platform}/${row.layout.compact} 必须隐藏 AiCreateMultiRepoSidebarHeaderItem`);
-        } else {
-          assert.ok(createHeaderEl, "Web 宽屏保留 CreateMultiRepoSidebarHeaderItem");
-          assert.ok(aiCreateHeaderEl, "Web 宽屏保留 AiCreateMultiRepoSidebarHeaderItem");
-        }
-
-        // 2. 构造覆盖 3 类点击目标的任务流数据：open_agent(ws-multi-1)、open_planning(ws-plan-only)、open_workspace(ws-1repo-1)
         const data = makeSidebarFixtureData();
         const wsPlanOnly = {
           id: "ws-plan-only",
@@ -2455,6 +2431,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
           meta: {
             ...makeMeta("plan-only"),
             planningPhase: "proposal_ready",
+            planningSession: { agentId: "ag-plan-only", status: "active" },
             pendingPlan: {
               planVersion: 1,
               summary: "等待确认建仓方案",
@@ -2466,10 +2443,27 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
           },
         } as never);
 
+        const toastCalls: Array<{ msg: string; opts?: { variant?: string } }> = [];
+        const startPlanningCalls: Array<{ requirementText: string }> = [];
+        let startPlanningImpl: (input: { requirementText: string }) => Promise<unknown> = async (input) => {
+          startPlanningCalls.push(input);
+          return {
+            workspaceId: "ws-new-plan-1",
+            meta: makeMeta("new-plan-1"),
+            planningSession: { agentId: "ag-new-plan-1", status: "active" },
+          };
+        };
+
         (globalThis as Record<string, unknown>)[DATA_KEY] = data;
-        (globalThis as Record<string, unknown>)[TOAST_KEY] = { show: () => {} };
+        (globalThis as Record<string, unknown>)[TOAST_KEY] = {
+          show: (msg: string, opts?: { variant?: string }) => {
+            toastCalls.push({ msg, opts });
+          },
+        };
         (globalThis as Record<string, unknown>)[QUERY_CLIENT_KEY] = { invalidateQueries: async () => {} };
-        (globalThis as Record<string, unknown>)[RPC_KEY] = {};
+        (globalThis as Record<string, unknown>)[RPC_KEY] = {
+          "multi_repo.start_ai_session_planning": (input: { requirementText: string }) => startPlanningImpl(input),
+        };
         (globalThis as Record<string, unknown>)[PASEO_KEY] = {
           hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [{ serverId: "host-1" }] }) },
           providers: { snapshot: async () => ({ entries: [] }) },
@@ -2510,22 +2504,92 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
           assert.equal(findButtonByExactLabel(nodes, "新建工作区"), undefined, "tasks 模式不得渲染重复的「新建工作区」按钮");
           assert.equal(findButtonByExactLabel(nodes, "AI 建区"), undefined, "tasks 模式不得渲染重复的「AI 建区」按钮");
 
-          // (A) 点击「新需求（免选工作区）」按钮 -> openScreen(entry=ai) 且 dismiss 精确匹配 expectedDismiss
+          // (A1) 点击「新需求（免选工作区）」-> 展开极简输入框，严禁跳 CreateWorkspaceScreen
           const newReqBtn = nodes.find((n) => n.type === "Pressable" && n.props.testID === "task-flow-new-requirement-btn");
           assert.ok(newReqBtn, "tasks 模式必须渲染唯一的 task-flow-new-requirement-btn");
           dismissCount = 0;
           screens.length = 0;
           (newReqBtn.props.onPress as () => void)();
-          assert.equal(screens.length, 1);
-          assert.equal(screens[0]?.params?.entry, "ai");
+          assert.equal(screens.length, 0, "点击「新需求」不得再跳转 CreateWorkspaceScreen");
+          assert.ok(
+            mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-composer"),
+            "点击「新需求」后必须展开极简输入弹窗",
+          );
+
+          // (A2) 空值/纯空白输入负例：不发 RPC、显示行内错误提示
+          const emptySubmitBtn = mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-submit-btn");
+          assert.ok(emptySubmitBtn, "极简输入弹窗必须渲染「直接开始规划」按钮");
+          const inputNode0 = mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-input");
+          assert.ok(inputNode0, "极简输入弹窗必须渲染需求输入框");
+          (inputNode0.props.onChangeText as (t: string) => void)("   ");
+          await (emptySubmitBtn.props.onPress as () => Promise<void>)();
+          await flushMicrotasks();
+          assert.equal(startPlanningCalls.length, 0, "纯空白输入不得调用 startAiSessionPlanningRpc");
+          assert.ok(
+            mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-error"),
+            "空输入提交必须展示明确校验提示",
+          );
+          assert.equal(dismissCount, 0);
+
+          // (A3) 异常负例：RPC 报错时通过 toast.show(..., { variant: "error" }) 明确提示、禁吞错且保留输入
+          startPlanningImpl = async () => {
+            throw new Error("planning rpc boom");
+          };
+          const inputNodeErr = mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-input")!;
+          (inputNodeErr.props.onChangeText as (t: string) => void)("排查支付回调延迟");
+          const errSubmitBtn = mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-submit-btn")!;
+          await (errSubmitBtn.props.onPress as () => Promise<void>)();
+          await flushMicrotasks();
+          assert.ok(
+            toastCalls.some((c) => c.opts?.variant === "error" && c.msg.includes("planning rpc boom")),
+            "RPC 异常必须触发 error toast 且不得吞错",
+          );
+          assert.equal(dismissCount, 0, "RPC 异常不得收起抽屉");
+          assert.equal(
+            mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-input")?.props.value,
+            "排查支付回调延迟",
+            "RPC 异常后必须保留用户输入供原地重试",
+          );
+
+          // (A4) 成功路径 + 防连点：直调 startAiSessionPlanningRpc 仅 1 次、跳入新规划会话并按端收起抽屉
+          let releasePendingRpc!: () => void;
+          const pendingRpcGate = new Promise<void>((resolve) => {
+            releasePendingRpc = resolve;
+          });
+          startPlanningCalls.length = 0;
+          openedAgents.length = 0;
+          dismissCount = 0;
+          startPlanningImpl = async (input) => {
+            startPlanningCalls.push(input);
+            await pendingRpcGate;
+            return {
+              workspaceId: "ws-new-plan-1",
+              meta: makeMeta("new-plan-1"),
+              planningSession: { agentId: "ag-new-plan-1", status: "active" },
+            };
+          };
+          const okSubmitBtn = mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-submit-btn")!;
+          const p1 = (okSubmitBtn.props.onPress as () => Promise<void>)();
+          const p2 = (okSubmitBtn.props.onPress as () => Promise<void>)();
+          releasePendingRpc();
+          await Promise.all([p1, p2]);
+          await flushMicrotasks();
+          assert.deepEqual(startPlanningCalls, [{ requirementText: "排查支付回调延迟" }], "并发连点只允许触发 1 次 RPC");
+          assert.deepEqual(openedAgents, ["ag-new-plan-1"], "成功后必须直接跳转进入新规划会话");
+          assert.equal(screens.length, 0, "全链路严禁跳转 CreateWorkspaceScreen");
           assert.equal(
             dismissCount,
             row.expectedDismiss,
-            `${row.layout.platform}/${row.layout.compact} 点击新需求按钮 dismiss 次数应为 ${row.expectedDismiss}`,
+            `${row.layout.platform}/${row.layout.compact} 提交新需求成功后 dismiss 次数应为 ${row.expectedDismiss}`,
+          );
+          assert.equal(
+            mounted.getNodes().find((n) => n.props.testID === "task-flow-requirement-composer"),
+            undefined,
+            "提交成功后应自动收起极简输入弹窗",
           );
 
           // (B) 点击 open_agent 卡片（ws-multi-1）-> openAgent 且 dismiss 精确匹配 expectedDismiss
-          const agentCard = nodes.find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-multi-1");
+          const agentCard = mounted.getNodes().find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-multi-1");
           assert.ok(agentCard, "应渲染 ws-multi-1 任务卡片");
           dismissCount = 0;
           openedAgents.length = 0;
@@ -2537,14 +2601,18 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
             `${row.layout.platform}/${row.layout.compact} 点击 agent 任务卡片 dismiss 次数应为 ${row.expectedDismiss}`,
           );
 
-          // (C) 点击 open_planning 卡片（ws-plan-only）-> openScreen/openPanel 且 dismiss 精确匹配 expectedDismiss
-          const planCard = nodes.find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-plan-only");
+          // (C) 点击 open_planning 卡片（ws-plan-only）-> 旧规划大屏已下线，直入规划会话（openAgent）且不跳屏/不开面板
+          const planCard = mounted.getNodes().find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-plan-only");
           assert.ok(planCard, "应渲染 ws-plan-only 规划待确认卡片");
           dismissCount = 0;
           screens.length = 0;
           panels.length = 0;
+          openedAgents.length = 0;
+          openedWorkspaces.length = 0;
           (planCard.props.onPress as () => void)();
-          assert.equal(screens.length + panels.length, 1, "点击规划待确认卡片必须打开规划页或规划面板");
+          assert.deepEqual(openedAgents, ["ag-plan-only"], "点击规划待确认卡片必须直入规划会话 openAgent");
+          assert.equal(openedWorkspaces.length, 0, "存在 planningSession.agentId 时应优先直入会话而非仅切工作区");
+          assert.equal(screens.length + panels.length, 0, "旧规划大屏已下线，不得再打开规划页或规划面板");
           assert.equal(
             dismissCount,
             row.expectedDismiss,
@@ -2552,7 +2620,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
           );
 
           // (D) 点击 open_workspace 卡片（ws-1repo-1 无直接 agent）-> openWorkspace 且 dismiss 精确匹配 expectedDismiss
-          const wsCard = nodes.find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-1repo-1");
+          const wsCard = mounted.getNodes().find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-1repo-1");
           assert.ok(wsCard, "应渲染 ws-1repo-1 工作区卡片");
           dismissCount = 0;
           openedWorkspaces.length = 0;

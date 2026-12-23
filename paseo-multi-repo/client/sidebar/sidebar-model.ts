@@ -255,7 +255,7 @@ export function isEmptyPlanningMultiWorkspace(meta: MultiRepoMeta | null): boole
 /** C-1 侧栏规划状态徽标描述对象。 */
 export interface WorkspacePlanningBadge {
   readonly phase: Exclude<WorkspacePlanningPhase, "ready">;
-  readonly label: "规划中" | "待确认" | "准备中" | "失败";
+  readonly label: string;
   readonly tone: "accent" | "warning" | "danger";
 }
 
@@ -263,7 +263,7 @@ export interface WorkspacePlanningBadge {
  * 解析侧栏工作区行 C-1 规划状态徽标：
  * - planning -> 规划中
  * - proposal_ready -> 待确认
- * - provisioning -> 准备中
+ * - provisioning -> 准备仓库 done/total（无 total 时回退「准备中」）
  * - failed -> 失败
  * - ready / 历史工作区 / null -> null
  */
@@ -277,8 +277,11 @@ export function resolveWorkspacePlanningBadge(
       return { phase: "planning", label: "规划中", tone: "accent" };
     case "proposal_ready":
       return { phase: "proposal_ready", label: "待确认", tone: "warning" };
-    case "provisioning":
-      return { phase: "provisioning", label: "准备中", tone: "accent" };
+    case "provisioning": {
+      const bp = meta.batchProgress;
+      const label = bp && bp.total > 0 ? `准备仓库 ${bp.completed}/${bp.total}` : "准备中";
+      return { phase: "provisioning", label, tone: "accent" };
+    }
     case "failed":
       return { phase: "failed", label: "失败", tone: "danger" };
     case "ready":

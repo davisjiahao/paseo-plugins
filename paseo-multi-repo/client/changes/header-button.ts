@@ -9,15 +9,14 @@ type HeaderButtonHost = Pick<PluginClientContext, "paseo" | "rpc" | "addHeaderBu
 const BATCH_DEBOUNCE_MS = 180;
 
 /**
- * 观察客户端活跃工作区列表，仅为「多项目工作区」动态注册/移除头部 `Changes` 或规划态 `规划进度` 快捷按钮。
+ * 观察客户端活跃工作区列表，仅为已就绪（或已有代码仓）的「多项目工作区」动态注册/移除头部 `Changes` 快捷按钮。
+ * 空多仓规划态工作区不再在顶部注册打开独立规划大屏的按钮，全部交互收敛到规划会话内确认卡与状态条。
  */
 export function registerMultiRepoHeaderButtons(
   client: HeaderButtonHost,
   panelId: string,
-  planningPanelId?: string,
 ): () => void {
   const buttons = new Map<string, PluginButtonRegistration>();
-  const planningButtons = new Map<string, PluginButtonRegistration>();
   const knownIds = new Set([] as string[]);
   const pendingIds = new Set([] as string[]);
   const lifetime = new AbortController();
@@ -49,39 +48,11 @@ export function registerMultiRepoHeaderButtons(
     buttons.set(workspaceId, registration);
   };
 
-  const ensurePlanningButton = (workspaceId: string) => {
-    if (lifetime.signal.aborted || !planningPanelId || planningButtons.has(workspaceId)) return;
-    const registration = client.addHeaderButton({
-      id: "multi-repo-planning-shortcut",
-      workspaceId,
-      button: {
-        title: "打开 AI 规划与建仓进度面板",
-        icon: "Bot",
-        label: "规划进度",
-        behavior: {
-          kind: "action",
-          onPress: () => {
-            openWorkspacePluginPanel(client, planningPanelId, {
-              workspaceId,
-              location: "workspace",
-            });
-          },
-        },
-      },
-    });
-    planningButtons.set(workspaceId, registration);
-  };
-
   const dropButton = (workspaceId: string) => {
     const reg = buttons.get(workspaceId);
     if (reg) {
       reg.remove();
       buttons.delete(workspaceId);
-    }
-    const planReg = planningButtons.get(workspaceId);
-    if (planReg) {
-      planReg.remove();
-      planningButtons.delete(workspaceId);
     }
   };
 
@@ -114,19 +85,9 @@ export function registerMultiRepoHeaderButtons(
           continue;
         }
         const phase = resolveWorkspacePlanningPhase(meta);
-        if (phase !== "ready" && planningPanelId) {
-          const changesReg = buttons.get(id);
-          if (changesReg) {
-            changesReg.remove();
-            buttons.delete(id);
-          }
-          ensurePlanningButton(id);
+        if (phase !== "ready" && meta.repos.length === 0) {
+          dropButton(id);
         } else {
-          const planReg = planningButtons.get(id);
-          if (planReg) {
-            planReg.remove();
-            planningButtons.delete(id);
-          }
           ensureButton(id);
         }
       }
@@ -199,7 +160,7 @@ export function registerMultiRepoHeaderButtons(
       clearTimeout(batchTimer);
       batchTimer = null;
     }
-    for (const workspaceId of new Set([...buttons.keys(), ...planningButtons.keys()])) {
+    for (const workspaceId of [...buttons.keys()]) {
       dropButton(workspaceId);
     }
     knownIds.clear();

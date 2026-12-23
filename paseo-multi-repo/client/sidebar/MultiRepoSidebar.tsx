@@ -23,6 +23,8 @@ import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/c
 import {
   listMultiRepoWorkspacesRpc,
   resolveGitProjectsRpc,
+  retryPlanningSessionRpc,
+  startAiSessionPlanningRpc,
   watchPlanningProgressSubscription, // MRA-002：仅规划态多仓挂载实时进度订阅
   watchSummarySubscription,
   watchTopologySubscription, // 改动原因：导入 MRS-001 全局轻量拓扑变更订阅契约；业务背景：在 MultiRepoSidebar 顶层单一订阅响应拓扑变更（CONTRACT-MRS001-06）；影响范围：MultiRepoSidebar.tsx
@@ -64,13 +66,13 @@ import {
   toggleParentAgent,
   toggleParentWorkspace, // MRH-001：切换嵌套父工作区（D2）展开/折叠偏好
   toggleProjectGroupCollapsed,
-  toggleToolbarCollapsed,
   toggleHostNativeMenuExpanded, // V2：顶部 36px 图标条最右侧唯一且 100% 双向可逆的原生菜单开关
   useUiStore,
 } from "../store/ui-store";
 import { DeviceUiStoreSync, useSafeSettings } from "../store/use-device-ui-store-sync"; // 保留通用设备偏好桥接，并为原生排序订阅复用 SDK 能力检测。
 import { SIDEBAR_SORT_OPTIONS, getSidebarSortLabel, submitSidebarSort, syncNativeSortSettings } from "../settings/sidebar-sort-submit"; // 改动原因：引入 syncNativeSortSettings 统一原生排序订阅同步与兜底；业务背景：TC-SSF001-03；影响范围：MultiRepoSidebar.tsx
 import { AbandonEmptyWorkspaceModal } from "../wizard/AbandonEmptyWorkspaceModal";
+import { isFailedPlanningWithoutAgent, runRetryPlanningSession } from "../wizard/ai-workspace-model";
 import { ArchiveConfirmModal } from "../wizard/ArchiveConfirmModal";
 import { AttachRepoModal } from "../wizard/AttachRepoModal";
 import { SingleWorkspaceArchiveModal } from "../wizard/SingleWorkspaceArchiveModal"; // 改动原因：引入独立单仓/linked worktree 安全归档确认弹窗；业务背景：解耦多仓弹窗并最小化与并行分支冲突；影响范围：MultiRepoSidebar.tsx
@@ -204,16 +206,7 @@ const useSafeHosts: () => readonly PluginHostSummary[] =
 
 export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
   readonly onOpenCreateScreen: () => void;
-  readonly onOpenAiCreateScreen?: () => void; // 改动原因：新增可选「AI 建区」直达回调；业务背景：MRA-001 T4 侧边栏快速入口；影响范围：MultiRepoSidebar
   readonly onOpenChangesPanel?: (workspaceId: string) => void;
-  readonly onOpenPlanningPanel?: (
-    workspaceId: string,
-    options?: {
-      readonly defer?: boolean;
-      readonly layout?: { readonly compact: boolean; readonly platform: "ios" | "android" | "web" } | null;
-      readonly hostId?: string;
-    },
-  ) => void; // 改动原因：新增 MRA-002 独立工作区规划面板直达回调（支持 compact 路由与延迟调度）；业务背景：点击规划态多仓行或菜单直达规划面板；影响范围：MultiRepoSidebar
   /** 点击携带合法 panelId 的外部工作区徽标时，先聚焦工作区再尝试打开目标插件 explorer 面板。 */
   readonly onOpenExternalPanel?: (
     workspaceId: string,
@@ -2468,13 +2461,13 @@ export function MultiRepoWorkspaceSection({
   onOpenWorkspace,
   onOpenExternalBadgePanel,
   onOpenAgent,
-  onOpenPlanningPanel,
   onCreateWorkspaceRootSession, // 多仓工作区顶行 `+` 触发聚合根选智能体弹窗回调
   onCreateRepoSession,
   onCreateWorkspaceSession,
   onArchiveAgent,
   onOpenArchiveModal,
   onOpenActionMenu,
+  onRetryFailedPlanningWorkspace,
   onRequestDetachRepo, // 改动原因：接收子仓行「移除服务」触发回调（MRS-001 切片 4C）；业务背景：打开 DetachRepoConfirmModal；影响范围：MultiRepoWorkspaceSection
   onOpenAgentActionMenu, // 改动原因：MOB001-T03 透传会话操作菜单回调；业务背景：直属与子会话在移动/紧凑端经 ··· 打开含「归档会话」菜单；影响范围：MultiRepoWorkspaceSection
 }: {
@@ -2513,20 +2506,13 @@ export function MultiRepoWorkspaceSection({
   readonly onOpenWorkspace: (ref: WorkspaceRef) => void;
   readonly onOpenExternalBadgePanel?: (workspace: SidebarWorkspaceItem, badge: ExternalWorkspaceBadge) => void;
   readonly onOpenAgent: (ref: AgentRef) => void;
-  readonly onOpenPlanningPanel?: (
-    workspaceId: string,
-    options?: {
-      readonly defer?: boolean;
-      readonly layout?: { readonly compact: boolean; readonly platform: "ios" | "android" | "web" } | null;
-      readonly hostId?: string;
-    },
-  ) => void;
   readonly onCreateWorkspaceRootSession: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void; // 顶行 `+` 聚合根新建回调
   readonly onCreateRepoSession: (workspace: SidebarWorkspaceItem, repo: RepoBinding) => void;
   readonly onCreateWorkspaceSession?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta | null) => void;
   readonly onArchiveAgent: (agent: SidebarAgentItem) => void;
   readonly onOpenArchiveModal: (target: MultiRepoWorkspaceTarget) => void; // 改动原因：收窄多仓归档弹窗目标为必含 meta 类型；业务背景：配合 WorkspaceActionTarget 支持普通单仓；影响范围：MultiRepoWorkspaceSection
   readonly onOpenActionMenu: (target: WorkspaceActionTarget, event?: PressableTriggerEventLike) => void;
+  readonly onRetryFailedPlanningWorkspace?: (workspace: SidebarWorkspaceItem, meta: MultiRepoMeta) => void;
   readonly onRequestDetachRepo: (target: {
     readonly workspace: SidebarWorkspaceItem;
     readonly meta: MultiRepoMeta;
@@ -2637,10 +2623,21 @@ export function MultiRepoWorkspaceSection({
         accessibilityRole="button"
         accessibilityLabel={`多仓工作区 ${displayTitle}`}
         onPress={() => {
-          onOpenWorkspace(workspace.ref);
-          if (planningBadge !== null && isCurrentHost) {
-            onOpenPlanningPanel?.(workspace.id, { defer: true, hostId: workspace.hostId });
+          const planningAgentId = planningBadge !== null ? meta.planningSession?.agentId?.trim() : "";
+          if (planningAgentId) {
+            onOpenAgent({
+              kind: "agent",
+              id: planningAgentId,
+              hostId: workspace.hostId,
+              key: toHostScopedKey(workspace.hostId, planningAgentId),
+            });
+            return;
           }
+          if (planningBadge !== null && isFailedPlanningWithoutAgent(meta) && onRetryFailedPlanningWorkspace) {
+            onRetryFailedPlanningWorkspace(workspace, meta);
+            return;
+          }
+          onOpenWorkspace(workspace.ref);
         }}
         onPointerEnter={() => setHeaderHovered(true)}
         onPointerLeave={() => setHeaderHovered(false)}
@@ -4544,7 +4541,8 @@ function ProjectGroupSection({
 
       {!effectiveProjectCollapsed ? ( // 改动原因：使用有效折叠态控制组内工作区与未活跃折叠条显示；业务背景：挂载点 1；影响范围：ProjectGroupSection
         <View style={styles.projectGroupChildren}>
-          {projectPartition.visibleItems.map((entry) => renderWorkspaceEntry(entry))} {/* 改动原因：仅渲染活跃、选中豁免或手动展开的组内工作区；业务背景：挂载点 1；影响范围：ProjectGroupSection */}
+          {/* 改动原因：仅渲染活跃、选中豁免或手动展开的组内工作区；业务背景：挂载点 1；影响范围：ProjectGroupSection */}
+          {projectPartition.visibleItems.map((entry) => renderWorkspaceEntry(entry))}
           {projectPartition.showFoldRow ? ( // 改动原因：挂载点 1 渲染项目分组内方案 A 未活跃工作区折叠条；业务背景：REQ-04..08 与 TC-SSF001-09；影响范围：ProjectGroupSection
             <InactiveFoldRow
               groupKey={`project:${group.groupKey}`} // 稳定项目分组作用域键
@@ -4590,7 +4588,7 @@ function NativeSidebarSortSync({
 /**
  * 统一工作区侧边栏（Wave 3A-3 重构 + 按项目分组恢复）：
  * 1. 合并单仓按项目分组与多仓工作区为单一列表（使用 `buildUnifiedSidebarModel`，移除双板块与空态卡片）
- * 2. 顶部工具栏支持 `toolbarCollapsed` 折叠/展开（折叠后仅剩单行紧凑操作栏）
+ * 2. 中段工具栏收敛为 40px 紧凑单行（搜索框 + 折叠/展开子会话 + 排序 + 极小手动拼多仓 `+`）
  * 3. 固定置顶区：`.paseo-chat`（有会话时展示 + 新建对话按钮）与 `Bots` 固定入口
  */
 export function MultiRepoSidebar({
@@ -4600,9 +4598,7 @@ export function MultiRepoSidebar({
   navigation,
   dismiss, // 改动原因：MOB001-T02 解构宿主抽屉收起回调 dismiss；业务背景：透传至 navigateAndDismiss 与三类创建流在移动/紧凑端导航成功后收起抽屉；影响范围：MultiRepoSidebar 全导航入口
   onOpenCreateScreen,
-  onOpenAiCreateScreen, // 改动原因：解构「AI 建区」回调；业务背景：MRA-001 T4；影响范围：MultiRepoSidebar 工具栏
   onOpenChangesPanel,
-  onOpenPlanningPanel, // MRA-002：解构独立规划面板回调
   onOpenExternalPanel,
   onOpenBotConfigScreen,
 }: MultiRepoSidebarProps) {
@@ -4713,8 +4709,12 @@ export function MultiRepoSidebar({
   const configuredHosts = useSafeHosts();
   const listMultiRepoWorkspaces = useRpc(listMultiRepoWorkspacesRpc);
   const resolveGitProjects = useRpc(resolveGitProjectsRpc); // 批量探测单仓工作区目录真实 Git 归属项目名
+  const retryPlanningSession = useRpc(retryPlanningSessionRpc);
+  const startAiSessionPlanning = useRpc(startAiSessionPlanningRpc);
   const listBotsAndTeams = useRpc(listBotsAndTeamsRpc);
   const createBot = useRpc(createBotRpc);
+  const startingTaskFlowRef = useRef(false);
+  const retryingPlanningKeysRef = useRef<Set<string>>(new Set());
   const queryClient = useQueryClient();
   const toast = useToast();
 
@@ -6064,22 +6064,118 @@ export function MultiRepoSidebar({
     [groupedAgents, multiRepoMap, workspaces],
   );
 
-  const handleStartTaskFlowRequirement = useCallback(() => {
-    try {
-      setExternalPluginActive(false);
-      setClickedExternalId(null);
-      // 复用 MultiRepoSidebarView 已通过 navigateAndDismiss 封装的单一 dismiss 所有者回调，避免移动端重复 dismiss 且确保抽屉自动收起
-      if (onOpenAiCreateScreen) {
-        onOpenAiCreateScreen();
-      } else {
-        onOpenCreateScreen();
+  const handleStartTaskFlowRequirement = useCallback(
+    async (rawRequirementText: string): Promise<boolean> => {
+      const trimmed = rawRequirementText.trim();
+      if (!trimmed) {
+        toast.show("请输入需求描述", { variant: "error" });
+        return false;
       }
-    } catch (err) {
-      toast.show(`打开新需求规划失败: ${err instanceof Error ? err.message : String(err)}`, {
-        variant: "error",
+      if (startingTaskFlowRef.current) return false;
+      startingTaskFlowRef.current = true;
+      try {
+        const result = await startAiSessionPlanning({ requirementText: trimmed });
+        void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+        if (!isMountedRef.current) return false;
+        const targetHostId =
+          currentHostId ?? workspaces[0]?.hostId ?? "local";
+        const planningAgentId = result.planningSession?.agentId?.trim();
+        setExternalPluginActive(false);
+        setClickedExternalId(null);
+        if (planningAgentId) {
+          navigateAndDismiss(
+            () =>
+              navigation.openAgent({
+                kind: "agent",
+                id: planningAgentId,
+                hostId: targetHostId,
+                key: toHostScopedKey(targetHostId, planningAgentId),
+              }),
+            dismiss,
+            layout,
+          );
+        } else {
+          navigateAndDismiss(
+            () =>
+              navigation.openWorkspace({
+                kind: "workspace",
+                id: result.workspaceId,
+                hostId: targetHostId,
+                key: toHostScopedKey(targetHostId, result.workspaceId),
+              }),
+            dismiss,
+            layout,
+          );
+        }
+        queueMicrotask(() => hostNavRailController.current?.rescan());
+        toast.show("已创建空多仓工作区并启动只读规划会话", { variant: "success" });
+        return true;
+      } catch (err) {
+        if (isMountedRef.current) {
+          const message = err instanceof Error ? err.message : String(err);
+          toast.show(`启动新需求规划失败: ${message || "未知错误"}`, { variant: "error" });
+        }
+        return false;
+      } finally {
+        startingTaskFlowRef.current = false;
+      }
+    },
+    [
+      currentHostId,
+      dismiss,
+      layout,
+      navigation,
+      queryClient,
+      startAiSessionPlanning,
+      toast,
+      workspaces,
+    ],
+  );
+
+  // CR P1-2：无 agentId 的 failed 规划空工作区点击时优先调 retryPlanningSessionRpc 恢复并进入新会话，失败回退打开工作区（经空态页重试/放弃）
+  const handleRetryOrOpenFailedPlanningWorkspace = useCallback(
+    (workspace: SidebarWorkspaceItem, _meta: MultiRepoMeta) => {
+      if (!currentHostId || workspace.hostId !== currentHostId) {
+        handleOpenWorkspaceWithDismiss(workspace.ref);
+        return;
+      }
+      const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
+      if (retryingPlanningKeysRef.current.has(wsKey)) return;
+      retryingPlanningKeysRef.current.add(wsKey);
+      void runRetryPlanningSession({
+        workspaceId: workspace.id,
+        retryRpc: retryPlanningSession,
+        onInvalidate: () => {
+          void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+        },
+        onSuccess: (nextAgentId) => {
+          if (!isMountedRef.current) return;
+          toast.show("已重新启动规划会话", { variant: "success" });
+          handleOpenAgentWithDismiss({
+            kind: "agent",
+            id: nextAgentId,
+            hostId: workspace.hostId,
+            key: toHostScopedKey(workspace.hostId, nextAgentId),
+          });
+        },
+        onError: (errText) => {
+          if (!isMountedRef.current) return;
+          toast.error(errText);
+          handleOpenWorkspaceWithDismiss(workspace.ref);
+        },
+      }).finally(() => {
+        retryingPlanningKeysRef.current.delete(wsKey);
       });
-    }
-  }, [onOpenAiCreateScreen, onOpenCreateScreen, toast]);
+    },
+    [
+      currentHostId,
+      handleOpenAgentWithDismiss,
+      handleOpenWorkspaceWithDismiss,
+      queryClient,
+      retryPlanningSession,
+      toast,
+    ],
+  );
 
   const handleOpenTaskFlowCard = useCallback(
     (card: TaskFlowCard) => {
@@ -6092,20 +6188,23 @@ export function MultiRepoSidebar({
           return;
         }
       }
-      if (card.targetAction === "open_planning" && onOpenPlanningPanel) {
-        try {
-          setExternalPluginActive(false);
-          setClickedExternalId(null);
-          navigateAndDismiss(
-            () => onOpenPlanningPanel(card.workspaceId, { layout, hostId: card.hostId }),
-            dismiss,
-            layout,
-          );
-          return;
-        } catch (err) {
-          toast.show(`打开规划面板失败: ${err instanceof Error ? err.message : String(err)}`, {
-            variant: "error",
+      if (card.targetAction === "open_planning") {
+        const meta = multiRepoMap.get(toHostScopedKey(card.hostId, card.workspaceId));
+        const planningAgentId = meta?.planningSession?.agentId?.trim();
+        if (planningAgentId) {
+          handleOpenAgentWithDismiss({
+            kind: "agent",
+            id: planningAgentId,
+            hostId: card.hostId,
+            key: toHostScopedKey(card.hostId, planningAgentId),
           });
+          return;
+        }
+        const matchedWorkspace = workspaces.find(
+          (ws) => ws.hostId === card.hostId && ws.id === card.workspaceId,
+        );
+        if (matchedWorkspace && meta && isFailedPlanningWithoutAgent(meta)) {
+          handleRetryOrOpenFailedPlanningWorkspace(matchedWorkspace, meta);
           return;
         }
       }
@@ -6118,12 +6217,10 @@ export function MultiRepoSidebar({
     },
     [
       agents,
-      dismiss,
       handleOpenAgentWithDismiss,
       handleOpenWorkspaceWithDismiss,
-      layout,
-      onOpenPlanningPanel,
-      toast,
+      handleRetryOrOpenFailedPlanningWorkspace,
+      multiRepoMap,
       workspaces,
     ],
   );
@@ -6332,13 +6429,13 @@ export function MultiRepoSidebar({
           onOpenWorkspace={handleOpenWorkspaceWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的工作区导航回调
           onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
           onOpenAgent={handleOpenAgentWithDismiss} // 改动原因：MOB001-T02 传入带 navigateAndDismiss 的会话导航回调
-          onOpenPlanningPanel={(id, opts) => onOpenPlanningPanel?.(id, { ...opts, layout: opts?.layout ?? layout })}
           onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal} // 方案 A：多仓工作区顶行 `+` 打开聚合根新建弹窗
           onCreateRepoSession={handleOpenCreateRepoModal} // 方案 A：多仓子仓行 `+` 打开子仓新建弹窗
           onCreateWorkspaceSession={handleCreateWorkspaceSession}
           onArchiveAgent={handleArchiveAgent}
           onOpenArchiveModal={setArchiveTarget}
           onOpenActionMenu={handleOpenActionMenu} // 改动原因：MOB001-T03 改经焦点捕获打开器打开 ActionMenu；影响范围：MultiRepoWorkspaceSection
+          onRetryFailedPlanningWorkspace={handleRetryOrOpenFailedPlanningWorkspace}
           onRequestDetachRepo={setDetachTarget} // 改动原因：透传子仓行「移除服务」动作打开移除确认弹窗（MRS-001 切片 4C）；业务背景：子仓行直达移除预检；影响范围：MultiRepoWorkspaceSection
           onOpenAgentActionMenu={handleOpenAgentActionMenu} // 改动原因：MOB001-T03 透传会话操作菜单打开器；影响范围：MultiRepoWorkspaceSection
         />
@@ -6388,7 +6485,8 @@ export function MultiRepoSidebar({
         { borderColor: palette.guide, backgroundColor: pressed ? palette.pressed : palette.hover }, // 保持与相邻紧凑图标一致的主题边框与底色。
       ]} // 结束按钮样式计算。
     >
-      <Icon name="ArrowUpDown" size={13} color={isNonDefaultSort ? palette.accent : palette.muted} /> {/* 仅展示 Paseo 白名单 ArrowUpDown 图标，非默认排序时强调色高亮。 */}
+      {/* 仅展示 Paseo 白名单 ArrowUpDown 图标，非默认排序时强调色高亮。 */}
+      <Icon name="ArrowUpDown" size={13} color={isNonDefaultSort ? palette.accent : palette.muted} />
     </Pressable>
   ); // 结束工具栏纯图标排序按钮定义。
 
@@ -6509,7 +6607,7 @@ export function MultiRepoSidebar({
               model={taskFlowModel}
               activeWorkspaceKey={activeWorkspaceKey}
               palette={palette}
-              onStartNewRequirement={handleStartTaskFlowRequirement}
+              onSubmitNewRequirement={handleStartTaskFlowRequirement}
               onOpenCard={handleOpenTaskFlowCard}
               onSwitchToRepos={() => setSidebarViewMode("repos")}
             />
@@ -6572,259 +6670,131 @@ export function MultiRepoSidebar({
               )}
             />
 
-            {/* 下方紧接完整老项目工作区（分隔线 + 工具栏 + 搜索框 + 多仓/单仓项目树，100% 老功能完整保留） */}
+            {/* 下方紧接项目工作区（分隔线 + 40px 紧凑单行搜索工具栏 + 多仓/单仓项目树） */}
             <View
               testID="sidebar-workspaces-section"
               style={{ borderTopWidth: 1, borderTopColor: palette.guide, marginTop: 4 }}
             >
-              {uiState.toolbarCollapsed ? (
-                <View style={[styles.toolbarCollapsedRow, { borderBottomColor: palette.guide }]}>
-                  <View style={styles.toolbarLeftActions}>
+              <View
+                testID="sidebar-toolbar-row"
+                style={[styles.toolbarRow, { borderBottomColor: palette.guide }]}
+              >
+                <View
+                  style={[
+                    styles.searchBox,
+                    {
+                      borderColor: palette.guide,
+                      backgroundColor: palette.hover,
+                    },
+                  ]}
+                >
+                  <Icon name="Search" size={13} color={palette.muted} />
+                  <TextInput
+                    value={searchQuery}
+                    onChangeText={setSearchQuery}
+                    placeholder="筛选标题 / 分支 / 子仓 alias"
+                    placeholderTextColor={palette.muted}
+                    style={[styles.searchInput, { color: palette.foreground }]}
+                  />
+                  {searchQuery ? (
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel="新建工作区"
-                      onPress={() => { // 改动原因：MOB001-T02 #1 折叠工具栏新建工作区隔离回调异常（dismiss 归属 MultiRepoSidebarView）；业务背景：防止 openScreen 抛错静默崩溃且禁二次调 dismiss；影响范围：折叠态新建工作区按钮
-                        try { // 执行上层已绑定单一 dismiss 所有者的建区回调
-                          onOpenCreateScreen(); // 跳转新建工作区向导
-                        } catch (err) { // 捕获 openScreen 同步抛错并展示 toast
-                          toast.show(`打开新建工作区失败: ${err instanceof Error ? err.message : String(err)}`, { variant: "error" }); // 提示打开失败
-                        } // 结束异常隔离
-                      }} // 结束点击处理
-                      style={({ pressed }) => [
-                        styles.compactNewBtn,
-                        {
-                          backgroundColor: pressed ? palette.pressed : palette.accent,
-                        },
-                      ]}
+                      accessibilityLabel="清空筛选"
+                      hitSlop={10}
+                      onPress={() => setSearchQuery("")}
                     >
-                      <Icon name="FolderPlus" size={12} color={palette.accentForeground} />
-                      <Text style={[styles.compactNewBtnText, { color: palette.accentForeground }]}>
-                        新建工作区
-                      </Text>
+                      <Icon name="X" size={12} color={palette.muted} />
                     </Pressable>
-                    {onOpenAiCreateScreen ? ( // 改动原因：折叠工具栏补充紧凑「AI 建区」直达按钮；业务背景：MRA-001 T4；影响范围：折叠态侧边栏工具栏
-                      <Pressable
-                        testID="sidebar-compact-ai-create-btn" // 折叠态 AI 建区按钮标识
-                        accessibilityRole="button" // 按钮角色
-                        accessibilityLabel="AI 建区" // 稳定无障碍名
-                        onPress={() => { // 改动原因：MOB001-T02 #2 折叠工具栏 AI 建区隔离回调异常（dismiss 归属 MultiRepoSidebarView）；业务背景：防止 openScreen 抛错静默崩溃且禁二次调 dismiss；影响范围：折叠态 AI 建区按钮
-                          try { // 执行上层已绑定单一 dismiss 所有者的 AI 建区回调
-                            onOpenAiCreateScreen(); // 直达新建页 AI 模式
-                          } catch (err) { // 捕获 openScreen 同步抛错并展示 toast
-                            toast.show(`打开 AI 建区失败: ${err instanceof Error ? err.message : String(err)}`, { variant: "error" }); // 提示打开失败
-                          } // 结束异常隔离
-                        }} // 结束点击处理
-                        style={({ pressed }) => [
-                          styles.compactAiBtn, // 紧凑次按钮样式
-                          {
-                            borderColor: palette.guide, // 边框色
-                            backgroundColor: pressed ? palette.pressed : palette.hover, // 按压态背景
-                          },
-                        ]}
-                      >
-                        <Icon name="Bot" size={12} color={palette.accent} />
-                        <Text style={[styles.compactAiBtnText, { color: palette.foreground }]}>AI 建区</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
+                  ) : null}
+                </View>
 
-                  <View style={styles.collapsedRightGroup}>
-                    {searchQuery.trim() ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="清空筛选"
-                        // 移动端适配：折叠工具栏下 24x24 清空图标补足至 44x44px 触控热区；影响范围：折叠态工具栏清空按钮
-                        hitSlop={10}
-                        onPress={() => setSearchQuery("")}
-                        style={({ pressed }) => [
-                          styles.compactIconBtn,
-                          {
-                            borderColor: palette.guide,
-                            backgroundColor: pressed ? palette.pressed : palette.hover,
-                          },
-                        ]}
-                      >
-                        <Icon name="X" size={12} color={palette.muted} />
-                      </Pressable>
-                    ) : null}
-                    {/* 改动原因：在折叠态工具栏「展开工具栏」图标紧前放置纯图标排序按钮；业务背景：折叠/展开两种状态均可在同位置访问排序；影响范围：MultiRepoSidebar.tsx */}
-                    {sortToolbarButton}
+                <View style={styles.toolbarRightActions}>
+                  {hasAnyExpanded ? (
                     <Pressable
+                      testID="sidebar-toggle-subagents-btn"
                       accessibilityRole="button"
-                      accessibilityLabel="展开工具栏"
-                      onPress={toggleToolbarCollapsed}
+                      accessibilityLabel="折叠全部子会话"
+                      disabled={hasSearchQuery}
+                      accessibilityState={{ disabled: hasSearchQuery }}
+                      // MSG-001：折叠子会话仅收起父子会话树，绝不写入 collapsedMultiRepos（CONTRACT-MSG001-05 / TC-MSG001-18）
+                      onPress={() => {
+                        if (hasSearchQuery) return;
+                        collapseAllSubAgents(runningParentAgentKeys, runningParentWorkspaceKeys);
+                      }}
                       style={({ pressed }) => [
                         styles.compactIconBtn,
                         {
                           borderColor: palette.guide,
                           backgroundColor: pressed ? palette.pressed : palette.hover,
+                          opacity: hasSearchQuery ? 0.45 : 1,
                         },
                       ]}
                     >
-                      <Icon name="ChevronsUpDown" size={13} color={palette.muted} />
+                      <Icon name="ChevronsDownUp" size={13} color={palette.muted} />
                     </Pressable>
-                  </View>
-                </View>
-              ) : (
-                <View style={[styles.toolbar, { borderBottomColor: palette.guide }]}>
-                  <View style={styles.toolbarActions}>
-                    <View style={styles.toolbarLeftActions}>
-                      {/* 需求 1：统一「新建工作区」入口，直达已有 create-multi-repo 向导路由 */}
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="新建工作区"
-                        onPress={() => { // 改动原因：MOB001-T02 #1 展开工具栏新建工作区隔离回调异常（dismiss 归属 MultiRepoSidebarView）；业务背景：防止 openScreen 抛错静默崩溃且禁二次调 dismiss；影响范围：展开态新建工作区按钮
-                          try { // 执行上层已绑定单一 dismiss 所有者的建区回调
-                            onOpenCreateScreen(); // 跳转新建工作区向导
-                          } catch (err) { // 捕获 openScreen 同步抛错并展示 toast
-                            toast.show(`打开新建工作区失败: ${err instanceof Error ? err.message : String(err)}`, { variant: "error" }); // 提示打开失败
-                          } // 结束异常隔离
-                        }} // 结束点击处理
-                        style={({ pressed }) => [
-                          styles.newMultiBtn,
-                          {
-                            backgroundColor: pressed ? palette.pressed : palette.accent,
-                          },
-                        ]}
-                      >
-                        <Icon name="FolderPlus" size={13} color={palette.accentForeground} />
-                        <Text style={[styles.newMultiBtnText, { color: palette.accentForeground }]}>
-                          新建工作区
-                        </Text>
-                      </Pressable>
-                      {onOpenAiCreateScreen ? ( // 改动原因：展开工具栏补充「AI 建区」直达入口；业务背景：MRA-001 T4；影响范围：展开态侧边栏工具栏（不动 6 处折叠行）
+                  ) : (
+                    (() => {
+                      const canExpandSubAgents =
+                        !hasSearchQuery &&
+                        (sidebarModel.allParentKeys.length > 0 ||
+                          effectiveParentWorkspaceKeys.length > 0 ||
+                          hasCollapsedMultiRepos);
+                      return (
                         <Pressable
-                          testID="sidebar-ai-create-btn" // 供 T5 E2E 定位的 AI 建区按钮标识
-                          accessibilityRole="button" // 按钮角色
-                          accessibilityLabel="AI 建区" // 稳定无障碍名
-                          onPress={() => { // 改动原因：MOB001-T02 #2 展开工具栏 AI 建区隔离回调异常（dismiss 归属 MultiRepoSidebarView）；业务背景：防止 openScreen 抛错静默崩溃且禁二次调 dismiss；影响范围：展开态 AI 建区按钮
-                            try { // 执行上层已绑定单一 dismiss 所有者的 AI 建区回调
-                              onOpenAiCreateScreen(); // 直达 AI 智能生成模式
-                            } catch (err) { // 捕获 openScreen 同步抛错并展示 toast
-                              toast.show(`打开 AI 建区失败: ${err instanceof Error ? err.message : String(err)}`, { variant: "error" }); // 提示打开失败
-                            } // 结束异常隔离
-                          }} // 结束点击处理
-                          style={({ pressed }) => [
-                            styles.aiQuickBtn, // 描边快捷按钮样式
-                            {
-                              borderColor: palette.guide, // 边框色
-                              backgroundColor: pressed ? palette.pressed : palette.hover, // 按压态底色
-                            },
-                          ]}
-                        >
-                          <Icon name="Bot" size={13} color={palette.accent} />
-                          <Text style={[styles.aiQuickBtnText, { color: palette.foreground }]}>AI 建区</Text>
-                        </Pressable>
-                      ) : null}
-                    </View>
-
-                    <View style={styles.toolbarRightActions}>
-                      {hasAnyExpanded ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="折叠全部子会话"
-                          disabled={hasSearchQuery}
-                          accessibilityState={{ disabled: hasSearchQuery }}
-                          // MSG-001：折叠子会话仅收起父子会话树，绝不写入 collapsedMultiRepos（CONTRACT-MSG001-05 / TC-MSG001-18）
-                          onPress={() => {
-                            if (hasSearchQuery) return;
-                            collapseAllSubAgents(runningParentAgentKeys, runningParentWorkspaceKeys);
-                          }}
-                          style={({ pressed }) => [
-                            styles.toggleAllBtn,
-                            {
-                              borderColor: palette.guide,
-                              backgroundColor: pressed ? palette.pressed : palette.hover,
-                              opacity: hasSearchQuery ? 0.45 : 1,
-                            },
-                          ]}
-                        >
-                          <Icon name="ChevronsDownUp" size={13} color={palette.muted} />
-                          <Text style={[styles.toggleAllBtnText, { color: palette.foreground }]}>
-                            折叠子会话
-                          </Text>
-                        </Pressable>
-                      ) : sidebarModel.allParentKeys.length > 0 ||
-                        effectiveParentWorkspaceKeys.length > 0 ||
-                        hasCollapsedMultiRepos ? ( // MSG-001：存在可展开父会话或已折叠子仓时均展示「展开子会话」（TC-MSG001-18）
-                        <Pressable
+                          testID="sidebar-toggle-subagents-btn"
                           accessibilityRole="button"
                           accessibilityLabel="展开全部子会话"
-                          disabled={hasSearchQuery}
-                          accessibilityState={{ disabled: hasSearchQuery }}
+                          disabled={!canExpandSubAgents}
+                          accessibilityState={{ disabled: !canExpandSubAgents }}
                           onPress={() => {
-                            if (hasSearchQuery) return;
-                            // MSG-001：同步展开全部父子会话树与全部已折叠多仓子仓，覆盖 allParentKeys 为空但子仓折叠场景
+                            if (!canExpandSubAgents) return;
+                            // MSG-001：同步展开全部父子会话树与全部已折叠多仓子仓
                             expandAllSubAgents(sidebarModel.allParentKeys, effectiveParentWorkspaceKeys);
                             expandAllMultiRepos();
                           }}
                           style={({ pressed }) => [
-                            styles.toggleAllBtn,
+                            styles.compactIconBtn,
                             {
                               borderColor: palette.guide,
                               backgroundColor: pressed ? palette.pressed : palette.hover,
-                              opacity: hasSearchQuery ? 0.45 : 1,
+                              opacity: canExpandSubAgents ? 1 : 0.45,
                             },
                           ]}
                         >
                           <Icon name="ChevronsUpDown" size={13} color={palette.muted} />
-                          <Text style={[styles.toggleAllBtnText, { color: palette.foreground }]}>
-                            展开子会话
-                          </Text>
                         </Pressable>
-                      ) : null}
+                      );
+                    })()
+                  )}
 
-                      {/* 改动原因：在展开态工具栏「收起工具栏」图标紧前放置纯图标排序按钮；业务背景：保持展开/收起双态入口位置一致；影响范围：MultiRepoSidebar.tsx */}
-                      {sortToolbarButton}
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="收起工具栏"
-                        hitSlop={4}
-                        onPress={toggleToolbarCollapsed}
-                        style={({ pressed }) => [
-                          styles.compactIconBtn,
-                          {
-                            borderColor: palette.guide,
-                            backgroundColor: pressed ? palette.pressed : palette.hover,
-                          },
-                        ]}
-                      >
-                        <Icon name="ChevronsDownUp" size={13} color={palette.muted} />
-                      </Pressable>
-                    </View>
-                  </View>
+                  {sortToolbarButton}
 
-                  <View
-                    style={[
-                      styles.searchBox,
+                  <Pressable
+                    testID="sidebar-manual-multi-repo-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel="手动新建多仓工作区"
+                    onPress={() => {
+                      try {
+                        onOpenCreateScreen();
+                      } catch (err) {
+                        toast.show(
+                          `打开手动新建多仓工作区失败: ${err instanceof Error ? err.message : String(err)}`,
+                          { variant: "error" },
+                        );
+                      }
+                    }}
+                    style={({ pressed }) => [
+                      styles.compactIconBtn,
                       {
                         borderColor: palette.guide,
-                        backgroundColor: palette.hover,
+                        backgroundColor: pressed ? palette.pressed : palette.hover,
                       },
                     ]}
                   >
-                    <Icon name="Search" size={13} color={palette.muted} />
-                    <TextInput
-                      value={searchQuery}
-                      onChangeText={setSearchQuery}
-                      placeholder="筛选标题 / 分支 / 子仓 alias"
-                      placeholderTextColor={palette.muted}
-                      style={[styles.searchInput, { color: palette.foreground }]}
-                    />
-                    {searchQuery ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="清空筛选"
-                        // 合并移动端适配：清空图标 13x13 补足触控热区，保留在 main 展开态搜索框内；影响范围：侧边栏搜索清空按钮
-                        hitSlop={12}
-                        onPress={() => setSearchQuery("")}
-                      >
-                        <Icon name="X" size={13} color={palette.muted} />
-                      </Pressable>
-                    ) : null}
-                  </View>
+                    <Icon name="Plus" size={13} color={palette.accent} />
+                  </Pressable>
                 </View>
-              )}
+              </View>
 
               {/* 统一工作区单一列表：单仓按项目分组与多仓工作区同级混排（完整 ~319px 净宽无挤压，已过滤本地 Bot 专用目录） */}
               <View style={{ paddingHorizontal: 8, paddingTop: 6 }}>
@@ -7031,38 +7001,6 @@ export function MultiRepoSidebar({
                     <View style={{ gap: 8 }}>
                       {isEmptyPlanning ? (
                         <>
-                          {onOpenPlanningPanel && isMenuCurrentHost ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() => {
-                                closeActionMenu({ restoreFocus: false });
-                                handleOpenWorkspaceWithDismiss(multiTarget.workspace.ref);
-                                onOpenPlanningPanel(multiTarget.workspace.id, {
-                                  defer: true,
-                                  layout,
-                                  hostId: multiTarget.workspace.hostId,
-                                });
-                              }}
-                              style={({ pressed }) => [
-                                styles.menuRow,
-                                {
-                                  minHeight: 44,
-                                  borderColor: palette.accent,
-                                  backgroundColor: pressed ? palette.pressed : palette.hover,
-                                },
-                              ]}
-                            >
-                              <Icon name="Bot" size={15} color={palette.accent} />
-                              <View style={{ flex: 1 }}>
-                                <Text style={[styles.menuRowTitle, { color: palette.foreground }]}>
-                                  打开规划面板
-                                </Text>
-                                <Text style={[styles.menuRowHint, { color: palette.muted }]}>
-                                  查看只读规划进度、调整提案仓库并确认后台拉仓
-                                </Text>
-                              </View>
-                            </Pressable>
-                          ) : null}
                           {isMenuCurrentHost && livePhase !== "provisioning" && livePhase !== "ready" ? (
                             <Pressable
                               accessibilityRole="button"
@@ -7421,19 +7359,22 @@ export function MultiRepoSidebar({
                         size={15} // 与上方菜单行对齐的 15px 图标尺寸（P2-T1）
                         color={singleDecision.archiveDisabled ? palette.muted : palette.danger} // 禁用态置灰图标
                       />
-                      <View style={{ flex: 1 }}> {/* 安全归档文本容器占满剩余宽度（P2-T1） */}
+                      {/* 安全归档文本容器占满剩余宽度（P2-T1） */}
+                      <View style={{ flex: 1 }}>
                         <Text
                           style={[
                             styles.menuRowTitle, // 复用菜单主标题字重与字号（P2-T1）
                             { color: singleDecision.archiveDisabled ? palette.muted : palette.danger }, // 禁用态置灰标题
                           ]}
                         >
-                          {"安全归档工作区..."} {/* 菜单主标题文案，省略号提示将打开确认弹窗（P2-T1） */}
-                        </Text> {/* 结束安全归档标题文本（P2-T1） */}
-                        <Text style={[styles.menuRowHint, { color: palette.muted }]}> {/* 安全归档辅助说明样式（P2-T1） */}
-                          {singleArchiveHint} {/* 展示工作区类型影响或禁用阻断原因（P2-T1） */}
-                        </Text> {/* 结束安全归档说明文本（P2-T1） */}
-                      </View> {/* 结束安全归档文本容器（P2-T1） */}
+                          {/* 菜单主标题文案，省略号提示将打开确认弹窗（P2-T1） */}
+                          {"安全归档工作区..."}
+                        </Text>
+                        {/* 安全归档辅助说明样式与文案（P2-T1） */}
+                        <Text style={[styles.menuRowHint, { color: palette.muted }]}>
+                          {singleArchiveHint}
+                        </Text>
+                      </View>
                     </Pressable>
                   </View>
                 );
@@ -7772,129 +7713,39 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     flexShrink: 1,
   },
-  toolbar: {
-    paddingHorizontal: 10,
-    paddingTop: 10,
-    paddingBottom: 8,
-    gap: 8,
-    borderBottomWidth: 1,
-  },
-  toolbarCollapsedRow: {
-    paddingHorizontal: 10,
+  toolbarRow: {
+    height: 40,
+    paddingHorizontal: 8,
     paddingVertical: 6,
     borderBottomWidth: 1,
     flexDirection: "row",
-    flexWrap: "wrap", // 改动原因：允许折叠态工具栏在超窄侧栏自动换行；业务背景：新增排序图标后防止右侧按钮溢出或与左侧操作重叠；影响范围：MultiRepoSidebar.tsx
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: 6,
-  },
-  collapsedRightGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    flexShrink: 0, // 改动原因：锁定折叠态右侧图标组不被窄侧栏挤压变形；业务背景：保持 24x24 紧凑图标按钮尺寸与点击热区；影响范围：MultiRepoSidebar.tsx
-  },
-  toolbarActions: {
-    flexDirection: "row",
-    // 窄屏侧边栏或大字号下允许操作按钮自动换行，防止溢出
-    flexWrap: "wrap",
-    alignItems: "center",
-    justifyContent: "space-between",
     gap: 6,
   },
   toolbarRightActions: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    flexShrink: 0, // 改动原因：锁定展开态右侧图标组不被挤压变形；业务背景：保持排序与折叠按钮对齐及完整热区；影响范围：MultiRepoSidebar.tsx
-  },
-  newMultiBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    borderRadius: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  newMultiBtnText: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  compactNewBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    borderRadius: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
-  compactNewBtnText: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  toolbarLeftActions: { // 改动原因：并排承载「新建工作区」与「AI 建区」按钮；业务背景：MRA-001 T4；影响范围：侧边栏工具栏
-    flexDirection: "row", // 水平排列
-    alignItems: "center", // 垂直居中
-    gap: 6, // 按钮间距
-    flexShrink: 1, // 改动原因：窄侧栏优先让左侧容器收缩换行，不挤压右侧图标组；业务背景：避免按钮溢出或遮挡；影响范围：MultiRepoSidebar.tsx
-    minWidth: 0, // 允许子项在窄容器内正确计算收缩宽度。
-  },
-  aiQuickBtn: { // 展开工具栏「AI 建区」快捷按钮样式
-    flexDirection: "row", // 图标与文字横排
-    alignItems: "center", // 垂直居中
-    gap: 4, // 图标文字间距
-    borderWidth: 1, // 边框
-    borderRadius: 6, // 圆角
-    paddingHorizontal: 8, // 左右内边距
-    paddingVertical: 5, // 上下内边距
-  },
-  aiQuickBtnText: { // 展开态「AI 建区」文字样式
-    fontSize: 12, // 字号
-    fontWeight: "600", // 半粗体
-  },
-  compactAiBtn: { // 折叠工具栏紧凑「AI 建区」按钮样式
-    flexDirection: "row", // 水平排列
-    alignItems: "center", // 垂直居中
-    gap: 3, // 紧凑间距
-    borderWidth: 1, // 边框
-    borderRadius: 5, // 圆角
-    paddingHorizontal: 6, // 左右内边距
-    paddingVertical: 3, // 上下内边距
-  },
-  compactAiBtnText: { // 折叠态「AI 建区」文字样式
-    fontSize: 11, // 字号
-    fontWeight: "600", // 半粗体
+    flexShrink: 0,
   },
   compactIconBtn: {
-    width: 24,
-    height: 24,
+    width: 28,
+    height: 28,
     borderWidth: 1,
-    borderRadius: 5,
+    borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
   },
-  toggleAllBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    borderWidth: 1,
-    borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-  },
-  toggleAllBtnText: {
-    fontSize: 11,
-    fontWeight: "500",
-  },
   searchBox: {
+    flex: 1,
+    minWidth: 0,
+    height: 28,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 5,
     borderWidth: 1,
     borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
+    paddingHorizontal: 7,
   },
   searchInput: {
     flex: 1,

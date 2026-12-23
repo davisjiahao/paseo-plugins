@@ -39,7 +39,7 @@ const indexChildStubs: ReadonlyMap<string, string> = new Map([
   ["./client/settings/RepoSetsScreen", writeTempStub("repo-sets.ts", "export function RepoSetsScreen() { return null; }\n")],
   ["./client/sidebar/MultiRepoSidebar", writeTempStub("sidebar.ts", "export function MultiRepoSidebar() { return null; }\n")],
   ["./client/wizard/CreateWorkspaceScreen", writeTempStub("create-screen.ts", "export function CreateWorkspaceScreen() { return null; }\n")],
-  ["./client/wizard/MultiRepoPlanningPanel", writeTempStub("planning-panel.ts", "export function MultiRepoPlanningPanel() { return null; }\n")],
+  ["./client/wizard/PlanningChatBar", writeTempStub("planning-chat-bar.ts", "export function PlanningChatBar() { return null; }\nexport function PlanningComposerStatusPill() { return null; }\n")],
 ]);
 
 const hooks = registerHooks({ // 注册 ESM 解析钩子，确保 index.client.tsx 可在 Node 中直接加载执行
@@ -184,108 +184,15 @@ test("MOB001-T01: shared/layout 正交判定与双 SidebarHeaderItem 跨端去�
     }
   });
 
-  await t.test("CreateMultiRepoSidebarHeaderItem 与 AiCreateMultiRepoSidebarHeaderItem 跨端返回 null 仅在 web+!compact 渲染 SidebarRow", () => {
-    const {
-      CreateMultiRepoSidebarHeaderItem,
-      AiCreateMultiRepoSidebarHeaderItem,
-      CREATE_MULTI_REPO_SCREEN_ID,
-    } = indexMod as unknown as {
-      CreateMultiRepoSidebarHeaderItem?: (props: PluginSidebarItemProps) => { type?: unknown; props?: Record<string, unknown> } | null;
-      AiCreateMultiRepoSidebarHeaderItem?: (props: PluginSidebarItemProps) => { type?: unknown; props?: Record<string, unknown> } | null;
-      CREATE_MULTI_REPO_SCREEN_ID: string;
-    };
-
-    assert.equal(typeof CreateMultiRepoSidebarHeaderItem, "function", "必须导出 CreateMultiRepoSidebarHeaderItem");
-    assert.equal(typeof AiCreateMultiRepoSidebarHeaderItem, "function", "必须导出 AiCreateMultiRepoSidebarHeaderItem");
-
-    // 1. android/ios（compact true/false）、web+compact 与 undefined 均必须返回 null（避免与侧栏内建区按钮重复）
-    const hiddenLayouts: Array<PluginSidebarItemProps["layout"] | undefined> = [
-      { platform: "android", compact: true },
-      { platform: "android", compact: false },
-      { platform: "ios", compact: true },
-      { platform: "ios", compact: false },
-      { platform: "web", compact: true },
-      undefined,
-    ];
-
-    for (const layout of hiddenLayouts) {
-      assert.equal(
-        CreateMultiRepoSidebarHeaderItem!(makeSidebarItemProps(layout)),
-        null,
-        `CreateMultiRepoSidebarHeaderItem(${JSON.stringify(layout)}) 应返回 null`,
-      );
-      assert.equal(
-        AiCreateMultiRepoSidebarHeaderItem!(makeSidebarItemProps(layout)),
-        null,
-        `AiCreateMultiRepoSidebarHeaderItem(${JSON.stringify(layout)}) 应返回 null`,
-      );
-    }
-
-    // 2. web + !compact：两个入口均正常返回 SidebarRow，且 icon/label/active/onPress 与基线完全一致
-    const openedScreens: Array<{ screenId: string; params?: Record<string, string> }> = [];
-    const createElDefault = CreateMultiRepoSidebarHeaderItem!(
-      makeSidebarItemProps(
-        { platform: "web", compact: false },
-        { currentScreen: null, openScreen: (input) => openedScreens.push(input) },
-      ),
-    );
-    assert.ok(createElDefault, "web+!compact 下 CreateMultiRepoSidebarHeaderItem 不应返回 null");
-    assert.equal(isValidElement(createElDefault), true);
-    assert.equal(createElDefault.type, uiStubMod.SidebarRow);
-    assert.equal(createElDefault.props?.icon, "FolderPlus");
-    assert.equal(createElDefault.props?.label, "新建工作区");
-    assert.equal(createElDefault.props?.active, false);
-    (createElDefault.props?.onPress as () => void)();
-    assert.deepEqual(openedScreens, [{ screenId: CREATE_MULTI_REPO_SCREEN_ID }]);
-
-    // 互斥高亮：普通新建工作区高亮 vs AI 建区高亮
-    const createElActive = CreateMultiRepoSidebarHeaderItem!(
-      makeSidebarItemProps(
-        { platform: "web", compact: false },
-        { currentScreen: { screenId: CREATE_MULTI_REPO_SCREEN_ID, params: {} } },
-      ),
-    );
-    assert.equal(createElActive?.props?.active, true);
-    const createElInactiveWhenAi = CreateMultiRepoSidebarHeaderItem!(
-      makeSidebarItemProps(
-        { platform: "web", compact: false },
-        { currentScreen: { screenId: CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } } },
-      ),
-    );
-    assert.equal(createElInactiveWhenAi?.props?.active, false);
-
-    openedScreens.length = 0;
-    const aiElInactive = AiCreateMultiRepoSidebarHeaderItem!(
-      makeSidebarItemProps(
-        { platform: "web", compact: false },
-        {
-          currentScreen: { screenId: CREATE_MULTI_REPO_SCREEN_ID, params: {} },
-          openScreen: (input) => openedScreens.push(input),
-        },
-      ),
-    );
-    assert.ok(aiElInactive, "web+!compact 下 AiCreateMultiRepoSidebarHeaderItem 不应返回 null");
-    assert.equal(isValidElement(aiElInactive), true);
-    assert.equal(aiElInactive.type, uiStubMod.SidebarRow);
-    assert.equal(aiElInactive.props?.icon, "Bot");
-    assert.equal(aiElInactive.props?.label, "AI 建区");
-    assert.equal(aiElInactive.props?.active, false);
-    (aiElInactive.props?.onPress as () => void)();
-    assert.deepEqual(openedScreens, [{ screenId: CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } }]);
-
-    const aiElActive = AiCreateMultiRepoSidebarHeaderItem!(
-      makeSidebarItemProps(
-        { platform: "web", compact: false },
-        { currentScreen: { screenId: CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } } },
-      ),
-    );
-    assert.equal(aiElActive?.props?.active, true);
-  });
-
-  await t.test("默认导出 contribute 保持注册双头部入口且不改写 hostHeaderNavCollapsed 偏好", async () => {
+  await t.test("已清理宿主侧边栏头部双建区重复入口，仅保留 Command Center 手动新建多仓工作区", async () => {
     const { getUiStoreSnapshot } = await import("../client/store/ui-store");
     const beforeCollapsed = getUiStoreSnapshot().hostHeaderNavCollapsed;
+    const modRecord = indexMod as unknown as Record<string, unknown>;
+    assert.equal(modRecord.CreateMultiRepoSidebarHeaderItem, undefined, "不得再导出 CreateMultiRepoSidebarHeaderItem");
+    assert.equal(modRecord.AiCreateMultiRepoSidebarHeaderItem, undefined, "不得再导出 AiCreateMultiRepoSidebarHeaderItem");
+
     const registeredHeaderItems: Array<{ id: string; Component: unknown }> = [];
+    const registeredCommands: Array<{ id: string; title: string }> = [];
     const fakeClient = {
       addSettingsScreen: () => () => {},
       addScreen: () => () => {},
@@ -294,388 +201,104 @@ test("MOB001-T01: shared/layout 正交判定与双 SidebarHeaderItem 跨端去�
         registeredHeaderItems.push(item);
         return () => {};
       },
-      addCommandCenterItem: () => () => {},
+      addCommandCenterItem: (item: { id: string; title: string }) => {
+        registeredCommands.push(item);
+        return () => {};
+      },
       addWorkspacePanel: () => () => {},
       addHeaderButton: () => () => {},
     };
     const dispose = indexMod.default(fakeClient as never);
     assert.equal(typeof dispose, "function");
-    assert.deepEqual(
-      registeredHeaderItems.map((item) => item.id),
-      ["new-multi-repo-workspace", "ai-create-multi-repo-workspace"],
+    assert.deepEqual(registeredHeaderItems, [], "不得再向宿主侧边栏头部注册重复建区入口");
+    assert.equal(
+      registeredCommands.some((cmd) => cmd.id === "ai-create-multi-repo-workspace"),
+      false,
+      "Command Center 必须移除「AI 建区」命令",
     );
-    assert.equal(registeredHeaderItems[0]?.Component, indexMod.CreateMultiRepoSidebarHeaderItem);
-    assert.equal(registeredHeaderItems[1]?.Component, indexMod.AiCreateMultiRepoSidebarHeaderItem);
+    const manualCmd = registeredCommands.find((cmd) => cmd.id === "create-multi-repo-workspace");
+    assert.ok(manualCmd, "Command Center 必须保留手动新建多仓命令");
+    assert.equal(manualCmd?.title, "手动新建多仓工作区");
     assert.equal(getUiStoreSnapshot().hostHeaderNavCollapsed, beforeCollapsed);
     dispose();
     assert.equal(getUiStoreSnapshot().hostHeaderNavCollapsed, beforeCollapsed);
   });
 
-  await t.test("MRA-002: contribute 卸载重挂载后新实例接力完成 openPanel 且不重复 history.back", async () => {
-    const g = globalThis as Record<string, unknown>;
-    const hadLoc = Object.prototype.hasOwnProperty.call(g, "location");
-    const prevLocDesc = Object.getOwnPropertyDescriptor(g, "location");
-    const hadWin = Object.prototype.hasOwnProperty.call(g, "window");
-    const prevWinDesc = Object.getOwnPropertyDescriptor(g, "window");
+  await t.test("Batch 2: 下线独立规划大屏与看门狗，挂载 addChatFooterItem + addComposerPillItem 且低版本宿主安全降级", () => {
+    const modRecord = indexMod as unknown as Record<string, unknown>;
+    assert.equal(modRecord.MULTI_REPO_PLANNING_PANEL_ID, undefined, "不得再导出 MULTI_REPO_PLANNING_PANEL_ID");
+    assert.equal(modRecord.MULTI_REPO_PLANNING_SCREEN_ID, undefined, "不得再导出 MULTI_REPO_PLANNING_SCREEN_ID");
 
-    let currentPathname = "/h/srv_1/plugin/paseo-multi-repo/surface/create-multi-repo";
-    let historyBackCalls = 0;
-    const openPanelCallsFirst: Array<{ id: string; options: unknown }> = [];
-    const openPanelCallsSecond: Array<{ id: string; options: unknown }> = [];
-    let registeredCreateScreenComponent: ((props: unknown) => { props?: { onOpenPlanningPanel?: (id: string, opts?: unknown) => void } }) | null = null;
-    const captureCreateScreen = (component: typeof registeredCreateScreenComponent) => {
-      registeredCreateScreenComponent = component;
-    };
+    const screens: string[] = [];
+    const panels: string[] = [];
+    const chatFooters: string[] = [];
+    const composerPills: Array<{ id: string; title: string }> = [];
+    let chatFooterDisposed = false;
+    let composerPillDisposed = false;
+    let capturedSidebarComp: ((props: unknown) => { props?: Record<string, unknown> }) | null = null;
 
-    Object.defineProperty(g, "location", {
-      value: { get pathname() { return currentPathname; } },
-      configurable: true,
-      writable: true,
-    });
-    Object.defineProperty(g, "window", {
-      value: {
-        history: {
-          length: 2,
-          back: () => {
-            historyBackCalls += 1;
-            currentPathname = "/h/srv_1/workspace/wks_prev";
-          },
-        },
-      },
-      configurable: true,
-      writable: true,
-    });
-
-    const makeFakeClient = (panelCalls: Array<{ id: string; options: unknown }>) => ({
+    const v22Client = {
       addSettingsScreen: () => () => {},
-      addScreen: (screen: { id: string; Component: typeof registeredCreateScreenComponent }) => {
-        if (screen.id === indexMod.CREATE_MULTI_REPO_SCREEN_ID) {
-          captureCreateScreen(screen.Component);
-        }
+      addScreen: (s: { id: string }) => {
+        screens.push(s.id);
         return () => {};
       },
+      addSidebarView: (v: { Component: (props: unknown) => { props?: Record<string, unknown> } }) => {
+        capturedSidebarComp = v.Component;
+        return () => {};
+      },
+      addCommandCenterItem: () => () => {},
+      addWorkspacePanel: (p: { id: string }) => {
+        panels.push(p.id);
+        return () => {};
+      },
+      addHeaderButton: () => () => {},
+      addChatFooterItem: (item: { id: string }) => {
+        chatFooters.push(item.id);
+        return () => {
+          chatFooterDisposed = true;
+        };
+      },
+      addComposerPillItem: (item: { id: string; title: string }) => {
+        composerPills.push({ id: item.id, title: item.title });
+        return () => {
+          composerPillDisposed = true;
+        };
+      },
+    };
+
+    const disposeV22 = indexMod.default(v22Client as never);
+    assert.deepEqual(screens, [indexMod.CREATE_MULTI_REPO_SCREEN_ID, indexMod.BOT_CONFIG_SCREEN_ID]);
+    assert.deepEqual(panels, [indexMod.MULTI_REPO_CHANGES_PANEL_ID]);
+    assert.deepEqual(chatFooters, [indexMod.PLANNING_CHAT_FOOTER_ITEM_ID]);
+    assert.deepEqual(composerPills, [{ id: indexMod.PLANNING_COMPOSER_PILL_ITEM_ID, title: "规划状态" }]);
+
+    // 侧栏视图不再接收旧规划大屏强跳回调
+    assert.ok(capturedSidebarComp);
+    const sidebarEl = (capturedSidebarComp as (props: unknown) => { props?: Record<string, unknown> })({
+      theme: {},
+      layout: { platform: "web", compact: false },
+      active: { workspace: null, agent: null },
+      navigation: { openWorkspace: () => {}, openAgent: () => {}, openTerminal: () => {}, openProject: () => {} },
+      dismiss: () => {},
+    });
+    assert.equal(sidebarEl?.props?.onOpenPlanningPanel, undefined, "MultiRepoSidebar 不得再透传 onOpenPlanningPanel");
+    assert.equal((globalThis as Record<string, unknown>).__paseoMultiRepoPendingPlanningNav, undefined);
+
+    disposeV22();
+    assert.equal(chatFooterDisposed, true, "插件卸载时必须清理 addChatFooterItem");
+    assert.equal(composerPillDisposed, true, "插件卸载时必须清理 addComposerPillItem");
+
+    // 低版本宿主（无 addChatFooterItem / addComposerPillItem）必须静默降级零抛错
+    const legacyClient = {
+      addSettingsScreen: () => () => {},
+      addScreen: () => () => {},
       addSidebarView: () => () => {},
-      addSidebarHeaderItem: () => () => {},
       addCommandCenterItem: () => () => {},
       addWorkspacePanel: () => () => {},
       addHeaderButton: () => () => {},
-      openScreen: () => {},
-      openPanel: (id: string, options: unknown) => {
-        panelCalls.push({ id, options });
-        const wsId = (options as { workspaceId?: string } | undefined)?.workspaceId;
-        if (wsId) {
-          currentPathname = `/h/srv_1/workspace/${wsId}`;
-        }
-      },
-    });
-
-    let disposeFirst: (() => void) | undefined;
-    let disposeSecond: (() => void) | undefined;
-    try {
-      disposeFirst = indexMod.default(makeFakeClient(openPanelCallsFirst) as never);
-      const headerEl = indexMod.CreateMultiRepoSidebarHeaderItem(
-        makeSidebarItemProps({ platform: "web", compact: false }),
-      );
-      (headerEl?.props?.onPress as () => void)();
-
-      assert.ok(registeredCreateScreenComponent, "应注册 CREATE_MULTI_REPO_SCREEN_ID 视图");
-      const createScreenFn = registeredCreateScreenComponent as (props: unknown) => {
-        props?: { onOpenPlanningPanel?: (id: string, opts?: unknown) => void };
-      };
-      const screenEl = createScreenFn({ host: { id: "srv_1", label: "Host 1" } } as never);
-      const onOpenPlanningPanel = screenEl?.props?.onOpenPlanningPanel;
-      assert.equal(typeof onOpenPlanningPanel, "function");
-
-      onOpenPlanningPanel!("wks_target_4b", {
-        defer: true,
-        layout: { platform: "web", compact: false },
-        navigateViaPanel: true,
-        hostId: "srv_1",
-      });
-
-      assert.equal(historyBackCalls, 1, "首次跨工作区创建应回退一次 create-multi-repo 栈顶");
-      // 模拟刚离开 create-multi-repo 后宿主立即卸载旧插件实例并重挂载新实例
-      disposeFirst();
-      disposeFirst = undefined;
-      assert.equal(openPanelCallsFirst.length, 0, "旧实例定时器已被清理，不应由旧实例再发 openPanel");
-
-      disposeSecond = indexMod.default(makeFakeClient(openPanelCallsSecond) as never);
-      await new Promise((resolve) => setTimeout(resolve, 60));
-
-      assert.equal(historyBackCalls, 1, "接力恢复时不得重复调用 history.back()");
-      assert.deepEqual(openPanelCallsSecond, [
-        {
-          id: indexMod.MULTI_REPO_PLANNING_PANEL_ID,
-          options: { workspaceId: "wks_target_4b", location: "workspace" },
-        },
-      ]);
-      assert.equal(currentPathname, "/h/srv_1/workspace/wks_target_4b");
-    } finally {
-      disposeFirst?.();
-      disposeSecond?.();
-      delete g.__paseoMultiRepoPendingPlanningNav;
-      if (hadLoc && prevLocDesc) {
-        Object.defineProperty(g, "location", prevLocDesc);
-      } else {
-        delete g.location;
-      }
-      if (hadWin && prevWinDesc) {
-        Object.defineProperty(g, "window", prevWinDesc);
-      } else {
-        delete g.window;
-      }
-    }
-  });
-
-  await t.test("MRA-002 CR P1-1: 紧凑布局跨宿主隔离，其他宿主先挂载不得抢占 openScreen 接力", async () => {
-    const g = globalThis as Record<string, unknown>;
-    const openScreenCallsB: unknown[] = [];
-    const openScreenCallsA2: unknown[] = [];
-    let createScreenComp: ((props: unknown) => { props?: { onOpenPlanningPanel?: (id: string, opts?: unknown) => void } }) | null = null;
-    const setCreateScreenComp = (c: typeof createScreenComp) => {
-      createScreenComp = c;
     };
-
-    let sidebarCompB: ((props: unknown) => { props?: { navigation?: { openWorkspace: (ref: { hostId: string; id: string }) => void } } }) | null = null;
-    const setSidebarCompB = (c: typeof sidebarCompB) => {
-      sidebarCompB = c;
-    };
-
-    const makeCompactClient = (screenCalls: unknown[], ownsOnlyOnA: boolean, captureSidebar?: boolean) => ({
-      addSettingsScreen: () => () => {},
-      addScreen: (screen: { id: string; Component: typeof createScreenComp }) => {
-        if (screen.id === indexMod.CREATE_MULTI_REPO_SCREEN_ID) {
-          setCreateScreenComp(screen.Component);
-        }
-        return () => {};
-      },
-      addSidebarView: (view: { Component: typeof sidebarCompB }) => {
-        if (captureSidebar) setSidebarCompB(view.Component);
-        return () => {};
-      },
-      addSidebarHeaderItem: () => () => {},
-      addCommandCenterItem: () => () => {},
-      addWorkspacePanel: () => () => {},
-      addHeaderButton: () => () => {},
-      openScreen: (input: unknown) => screenCalls.push(input),
-      openPanel: () => {},
-      paseo: {
-        workspaces: {
-          ref: (id: string) => ({
-            current: () => (ownsOnlyOnA && id === "only-on-a" ? { id } : null),
-          }),
-        },
-      },
-    });
-
-    let disposeA: (() => void) | undefined;
-    let disposeB: (() => void) | undefined;
-    let disposeA2: (() => void) | undefined;
-    try {
-      disposeA = indexMod.default(makeCompactClient([], true) as never);
-      const screenEl = (createScreenComp as unknown as (p: unknown) => {
-        props?: { onOpenPlanningPanel?: (id: string, opts?: unknown) => void };
-      })({ host: { id: "host-a", label: "Host A" } });
-      screenEl.props?.onOpenPlanningPanel?.("only-on-a", {
-        defer: true,
-        layout: { platform: "ios", compact: true },
-        hostId: "host-a",
-      });
-
-      disposeA();
-      disposeA = undefined;
-
-      // 宿主 B 先挂载并触发 B 的侧栏导航与头部建区入口：均不得抢占或清除属于 A 的挂起状态
-      disposeB = indexMod.default(makeCompactClient(openScreenCallsB, false, true) as never);
-      const sidebarB = (sidebarCompB as unknown as (p: unknown) => {
-        props?: { navigation?: { openWorkspace: (ref: { hostId: string; id: string }) => void } };
-      })({
-        theme: {},
-        layout: { platform: "ios", compact: true },
-        active: { workspace: null, agent: null },
-        navigation: {
-          openWorkspace: () => {},
-          openAgent: () => {},
-          openTerminal: () => {},
-          openProject: () => {},
-        },
-        dismiss: () => {},
-      });
-      sidebarB.props?.navigation?.openWorkspace({ hostId: "host-b", id: "wks_on_b" });
-      const headerOnB = indexMod.CreateMultiRepoSidebarHeaderItem(
-        makeSidebarItemProps({ platform: "web", compact: false }, { openScreen: () => {} }),
-      );
-      (headerOnB?.props as { onPress?: () => void } | undefined)?.onPress?.();
-
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      assert.deepEqual(openScreenCallsB, [], "非归属宿主 B 不得抢占 compact openScreen 接力");
-      assert.ok(g.__paseoMultiRepoPendingPlanningNav, "宿主 B 的侧栏导航与头部入口不得清除属于宿主 A 的挂起状态");
-
-      // 宿主 A 重挂载后应接力补开规划 Screen
-      disposeA2 = indexMod.default(makeCompactClient(openScreenCallsA2, true) as never);
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      assert.deepEqual(openScreenCallsA2, [
-        {
-          screenId: indexMod.MULTI_REPO_PLANNING_SCREEN_ID,
-          params: { workspaceId: "only-on-a" },
-        },
-      ]);
-      assert.equal(g.__paseoMultiRepoPendingPlanningNav, undefined, "归属宿主 A 完成后应清除挂起状态");
-    } finally {
-      disposeA?.();
-      disposeB?.();
-      disposeA2?.();
-      delete g.__paseoMultiRepoPendingPlanningNav;
-    }
-  });
-
-  await t.test("MRA-002 CR P1-2: 看门狗到达目标后若用户切换其他工作区，不得拉回刚建工作区", async () => {
-    const g = globalThis as Record<string, unknown>;
-    const hadLoc = Object.prototype.hasOwnProperty.call(g, "location");
-    const prevLocDesc = Object.getOwnPropertyDescriptor(g, "location");
-    let currentPathname = "/h/srv_1/plugin/paseo-multi-repo/surface/create-multi-repo";
-    Object.defineProperty(g, "location", {
-      value: { get pathname() { return currentPathname; } },
-      configurable: true,
-      writable: true,
-    });
-
-    const openPanelWorkspaces: string[] = [];
-    let createScreenComp: ((props: unknown) => { props?: { onOpenPlanningPanel?: (id: string, opts?: unknown) => void } }) | null = null;
-    const setCreateScreenComp = (c: typeof createScreenComp) => {
-      createScreenComp = c;
-    };
-    let sidebarComp: ((props: unknown) => { props?: { navigation?: { openWorkspace: (ref: unknown) => void } } }) | null = null;
-    const setSidebarComp = (c: typeof sidebarComp) => {
-      sidebarComp = c;
-    };
-
-    const fakeClient = {
-      addSettingsScreen: () => () => {},
-      addScreen: (screen: { id: string; Component: typeof createScreenComp }) => {
-        if (screen.id === indexMod.CREATE_MULTI_REPO_SCREEN_ID) setCreateScreenComp(screen.Component);
-        return () => {};
-      },
-      addSidebarView: (view: { Component: typeof sidebarComp }) => {
-        setSidebarComp(view.Component);
-        return () => {};
-      },
-      addSidebarHeaderItem: () => () => {},
-      addCommandCenterItem: () => () => {},
-      addWorkspacePanel: () => () => {},
-      addHeaderButton: () => () => {},
-      openScreen: () => {},
-      openPanel: (_id: string, opts: { workspaceId: string }) => {
-        openPanelWorkspaces.push(opts.workspaceId);
-        currentPathname = `/h/srv_1/workspace/${opts.workspaceId}`;
-      },
-    };
-
-    let dispose: (() => void) | undefined;
-    try {
-      dispose = indexMod.default(fakeClient as never);
-      const screenEl = (createScreenComp as unknown as (p: unknown) => {
-        props?: { onOpenPlanningPanel?: (id: string, opts?: unknown) => void };
-      })({ host: { id: "srv_1", label: "Host 1" } });
-
-      // 场景 A：已到达 wks_new 后，外部（非回退起点）切到 wks_other，看门狗必须放手
-      screenEl.props?.onOpenPlanningPanel?.("wks_new_1", {
-        defer: true,
-        layout: { platform: "web", compact: false },
-        navigateViaPanel: true,
-        hostId: "srv_1",
-      });
-      await new Promise((resolve) => setTimeout(resolve, 160));
-      assert.equal(currentPathname, "/h/srv_1/workspace/wks_new_1");
-      currentPathname = "/h/srv_1/workspace/wks_other_1";
-      await new Promise((resolve) => setTimeout(resolve, 260));
-      assert.equal(currentPathname, "/h/srv_1/workspace/wks_other_1", "用户/外部切到第三工作区后不得被拉回 wks_new_1");
-      assert.deepEqual(openPanelWorkspaces, ["wks_new_1"]);
-
-      // 场景 B：经侧栏 navigation.openWorkspace 切走（即使切回原工作区）也必须立即终止看门狗
-      openPanelWorkspaces.length = 0;
-      currentPathname = "/h/srv_1/plugin/paseo-multi-repo/surface/create-multi-repo";
-      screenEl.props?.onOpenPlanningPanel?.("wks_new_2", {
-        defer: true,
-        layout: { platform: "web", compact: false },
-        navigateViaPanel: true,
-        hostId: "srv_1",
-      });
-      await new Promise((resolve) => setTimeout(resolve, 160));
-      assert.equal(currentPathname, "/h/srv_1/workspace/wks_new_2");
-
-      const sidebarEl = (sidebarComp as unknown as (p: unknown) => {
-        props?: { navigation?: { openWorkspace: (ref: { hostId: string; id: string }) => void } };
-      })({
-        theme: {},
-        layout: { platform: "web", compact: false },
-        active: { workspace: null, agent: null },
-        navigation: {
-          openWorkspace: (ref: { id: string }) => {
-            currentPathname = `/h/srv_1/workspace/${ref.id}`;
-          },
-          openAgent: () => {},
-          openTerminal: () => {},
-          openProject: () => {},
-        },
-        dismiss: () => {},
-      });
-      sidebarEl.props?.navigation?.openWorkspace({ hostId: "srv_1", id: "wks_user_picked" });
-      await new Promise((resolve) => setTimeout(resolve, 260));
-      assert.equal(currentPathname, "/h/srv_1/workspace/wks_user_picked", "侧栏切走后看门狗不得覆盖用户选择");
-      assert.deepEqual(openPanelWorkspaces, ["wks_new_2"]);
-
-      // 场景 C：外部入口在到达新工作区后 150ms 内主动切回建区前的原工作区（bounceOriginPathname），方案 A 到达即停表绝不拉回
-      openPanelWorkspaces.length = 0;
-      const hadWin = Object.prototype.hasOwnProperty.call(g, "window");
-      const prevWinDesc = Object.getOwnPropertyDescriptor(g, "window");
-      Object.defineProperty(g, "window", {
-        value: {
-          history: {
-            length: 2,
-            back: () => {
-              currentPathname = "/h/srv_1/workspace/wks_origin";
-            },
-          },
-        },
-        configurable: true,
-        writable: true,
-      });
-      try {
-        const headerEl = indexMod.CreateMultiRepoSidebarHeaderItem(
-          makeSidebarItemProps({ platform: "web", compact: false }),
-        );
-        (headerEl?.props?.onPress as () => void)();
-        currentPathname = "/h/srv_1/plugin/paseo-multi-repo/surface/create-multi-repo";
-        screenEl.props?.onOpenPlanningPanel?.("wks_new_3", {
-          defer: true,
-          layout: { platform: "web", compact: false },
-          navigateViaPanel: true,
-          hostId: "srv_1",
-        });
-        await new Promise((resolve) => setTimeout(resolve, 160));
-        assert.equal(currentPathname, "/h/srv_1/workspace/wks_new_3");
-        assert.deepEqual(openPanelWorkspaces, ["wks_new_3"]);
-        // 模拟外部入口在 150ms 窗口内切回原工作区 wks_origin
-        currentPathname = "/h/srv_1/workspace/wks_origin";
-        await new Promise((resolve) => setTimeout(resolve, 260));
-        assert.equal(currentPathname, "/h/srv_1/workspace/wks_origin", "外部主动切回原工作区后路由必须保持不变");
-        assert.deepEqual(openPanelWorkspaces, ["wks_new_3"], "到达后停表，不得再次调用 openPanel 拉回新工作区");
-      } finally {
-        if (hadWin && prevWinDesc) {
-          Object.defineProperty(g, "window", prevWinDesc);
-        } else {
-          delete g.window;
-        }
-      }
-    } finally {
-      dispose?.();
-      delete g.__paseoMultiRepoPendingPlanningNav;
-      if (hadLoc && prevLocDesc) {
-        Object.defineProperty(g, "location", prevLocDesc);
-      } else {
-        delete g.location;
-      }
-    }
+    const disposeLegacy = indexMod.default(legacyClient as never);
+    disposeLegacy();
   });
 });

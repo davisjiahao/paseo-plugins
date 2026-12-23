@@ -8,7 +8,7 @@ import { afterEach, describe, it } from "node:test";
 import { promisify } from "node:util";
 import type { PaseoWorkspaceCreateOptions } from "@getpaseo/client";
 import {
-  derivePlanningPanelActions,
+  canCancelBatchProvision,
   isBatchProvisionAllDone,
   resolveEffectivePlanningPhase,
 } from "../client/wizard/ai-workspace-model";
@@ -863,40 +863,20 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
     );
   });
 
-  it("5. 前端静态审计与终态门禁：MultiRepoPlanningPanel.tsx 零 HTML/window/嵌套 Pressable、去黑话、reworkAutoCorrected 与 done===total 终态闭环", async () => {
-    const panelPath = path.resolve(__dirname, "../client/wizard/MultiRepoPlanningPanel.tsx");
-    const source = await fs.readFile(panelPath, "utf8");
+  it("5. 前端静态审计与终态门禁：PlanningChatBar.tsx 零 HTML/window/嵌套 Pressable、保留主按钮 testID 与 done===total 终态闭环", async () => {
+    const barPath = path.resolve(__dirname, "../client/wizard/PlanningChatBar.tsx");
+    const source = await fs.readFile(barPath, "utf8");
 
-    // 保留关键 testID 与新 UX 契约文案
-    assert.ok(source.includes('testID="planning-rework-repos-banner"'), "应包含返工原分支只读提示容器");
     assert.ok(source.includes('testID="planning-approve-commit-btn"'), "应保留确认建仓按钮 testID");
-    assert.ok(source.includes("返工原分支基线"), "应包含升级后的返工原分支基线标题");
-    assert.ok(source.includes("检出原分支"), "应将 --ref 替换为自然语言「检出原分支」");
-    assert.ok(source.includes("规划会话运行中"), "应将 active 替换为自然语言「规划会话运行中」");
-    assert.ok(source.includes("启动开发会话"), "应将新建开发 Lead 替换为「启动开发会话」");
-    assert.ok(source.includes("刷新提案"), "刷新按钮应具备清晰「刷新提案」文案");
-    assert.ok(source.includes("自动防偏保护已触发"), "提案卡应高亮自动防偏保护文案");
-    assert.ok(source.includes("远端分支探测就绪 · 建仓时将按需拉取同步"), "提案卡应展示按需 fetch 探测就绪胶囊");
-    assert.ok(source.includes("手动改分支"), "提案卡应保留轻量手动改分支覆盖入口");
-    assert.ok(source.includes("✓ 工作区已就绪"), "建仓完成应展示「✓ 工作区已就绪」终态");
-    assert.ok(source.includes("远端按需 fetch 已同步"), "终态应支持展示远端按需 fetch 已同步徽标");
-    assert.ok(source.includes("已自动纠偏"), "终态应支持展示已自动纠偏徽标");
-    assert.ok(source.includes("进入开发会话 →"), "终态应提供「进入开发会话 →」主 CTA");
-    assert.ok(source.includes("reworkAutoCorrected"), "应消费 reworkAutoCorrected 字段");
     assert.ok(source.includes("resolveEffectivePlanningPhase"), "应接入 done===total 终态门禁");
-
-    // 黑话与旧文案清零断言
-    assert.equal(source.includes("--ref"), false, "MultiRepoPlanningPanel.tsx 不得再裸露 --ref 黑话");
-    assert.equal(source.includes("含 0 个失败仓"), false, "0 失败时不得再显示「含 0 个失败仓」");
-    assert.equal(source.includes("规划会话状态："), false, "不得再裸露「规划会话状态：active」原始状态文案");
-    assert.equal(source.includes("新建开发 Lead"), false, "不得再裸露「新建开发 Lead」黑话");
+    assert.ok(source.includes("canCancelBatchProvision"), "应接入 done===total 隐藏取消按钮守卫");
 
     // 零 HTML DOM 标签
     const htmlTagRegex = /<(?:div|span|p|button|input|textarea|select|option|form|ul|ol|li|a|table|thead|tbody|tr|td|th|h[1-6]|img|label|section|header|footer|nav)\b/i;
-    assert.equal(htmlTagRegex.test(source), false, "MultiRepoPlanningPanel.tsx 不得包含 HTML DOM 标签");
+    assert.equal(htmlTagRegex.test(source), false, "PlanningChatBar.tsx 不得包含 HTML DOM 标签");
 
     // 零 window. / document.
-    assert.equal(/\b(?:window|document)\./.test(source), false, "MultiRepoPlanningPanel.tsx 不得引用 window. 或 document.");
+    assert.equal(/\b(?:window|document)\./.test(source), false, "PlanningChatBar.tsx 不得引用 window. 或 document.");
 
     // 零嵌套 <Pressable>
     const pressableTokens = source.match(/<Pressable\b[^>]*\/?>|<\/Pressable>/g) ?? [];
@@ -912,7 +892,7 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
       }
     }
     assert.equal(depth, 0, "Pressable 开闭标签应配对");
-    assert.ok(maxDepth <= 1, `MultiRepoPlanningPanel.tsx 检测到嵌套 <Pressable>（最大深度 ${maxDepth}）`);
+    assert.ok(maxDepth <= 1, `PlanningChatBar.tsx 检测到嵌套 <Pressable>（最大深度 ${maxDepth}）`);
 
     // done === total 终态门禁纯逻辑验证（覆盖正常完成 + 边界/失败/取消态）
     const doneBatch = {
@@ -925,26 +905,7 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
     };
     assert.equal(isBatchProvisionAllDone(doneBatch), true);
     assert.equal(resolveEffectivePlanningPhase("provisioning", doneBatch), "ready");
-
-    const actionsWhenAllDone = derivePlanningPanelActions({
-      workspaceId: "ws-done",
-      planningOrigin: "ai-session",
-      planningPhase: "provisioning",
-      meta: {
-        version: 1,
-        kind: "multi-repo",
-        slug: "ws-done",
-        rootDir: "/tmp/ws-done",
-        repos: [],
-        reviewedHashes: {},
-        serviceAuditLog: [],
-        planningPhase: "provisioning",
-        batchProgress: doneBatch,
-      },
-      notice: null,
-      lastEventMessage: null,
-    });
-    assert.equal(actionsWhenAllDone.canCancelBatchAttach, false, "1/1 已完成时必须立即隐藏取消建仓能力");
+    assert.equal(canCancelBatchProvision("provisioning", doneBatch), false, "1/1 已完成时必须立即隐藏取消建仓能力");
 
     // 边界：total=0、未完成、含失败步骤或已取消均不得误判为 ready
     assert.equal(

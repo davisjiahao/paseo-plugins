@@ -1,4 +1,5 @@
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type {
   TaskFlowCard,
@@ -6,13 +7,15 @@ import type {
   TaskFlowModel,
   TaskFlowStatusTone,
 } from "../../shared/sidebar-task-flow";
+import { MAX_REQUIREMENT_TEXT_LENGTH } from "../wizard/ai-workspace-model";
 import type { AtriumPalette } from "./atrium-primitives";
 
 export interface TaskFlowSidebarProps {
   readonly model: TaskFlowModel;
   readonly activeWorkspaceKey: string | null;
   readonly palette: AtriumPalette;
-  readonly onStartNewRequirement: () => void;
+  /** 提交极简需求描述，由外层直调 startAiSessionPlanningRpc 创建空多仓并进入新规划会话；返回是否成功。 */
+  readonly onSubmitNewRequirement: (requirementText: string) => Promise<boolean>;
   readonly onOpenCard: (card: TaskFlowCard) => void;
   readonly onSwitchToRepos: () => void;
 }
@@ -47,10 +50,67 @@ export function TaskFlowSidebar({
   model,
   activeWorkspaceKey,
   palette,
-  onStartNewRequirement,
+  onSubmitNewRequirement,
   onOpenCard,
   onSwitchToRepos,
 }: TaskFlowSidebarProps) {
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [requirementText, setRequirementText] = useState("");
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleToggleComposer = useCallback(() => {
+    if (inFlightRef.current) return;
+    setValidationError(null);
+    setComposerOpen((prev) => !prev);
+  }, []);
+
+  const handleCancelComposer = useCallback(() => {
+    if (inFlightRef.current) return;
+    setRequirementText("");
+    setValidationError(null);
+    setComposerOpen(false);
+  }, []);
+
+  const handleSubmitRequirement = useCallback(async () => {
+    if (inFlightRef.current) return;
+    const trimmed = requirementText.trim();
+    if (!trimmed) {
+      setValidationError("请输入需求描述");
+      return;
+    }
+    if (trimmed.length > MAX_REQUIREMENT_TEXT_LENGTH) {
+      setValidationError(`需求描述最多 ${MAX_REQUIREMENT_TEXT_LENGTH} 字符`);
+      return;
+    }
+    inFlightRef.current = true;
+    setSubmitting(true);
+    setValidationError(null);
+    try {
+      const ok = await onSubmitNewRequirement(trimmed);
+      if (!mountedRef.current) return;
+      if (ok) {
+        setRequirementText("");
+        setValidationError(null);
+        setComposerOpen(false);
+      }
+    } finally {
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
+    }
+  }, [onSubmitNewRequirement, requirementText]);
+
   return (
     <View testID="task-flow-sidebar" style={styles.container}>
       <View style={[styles.ctaWrap, { borderBottomColor: palette.guide }]}>
@@ -58,11 +118,14 @@ export function TaskFlowSidebar({
           testID="task-flow-new-requirement-btn"
           accessibilityRole="button"
           accessibilityLabel="新需求（免选工作区）"
-          onPress={onStartNewRequirement}
+          accessibilityState={{ expanded: composerOpen, disabled: submitting }}
+          disabled={submitting}
+          onPress={handleToggleComposer}
           style={({ pressed }) => [
             styles.primaryCta,
             {
               backgroundColor: pressed ? palette.pressed : palette.accent,
+              opacity: submitting ? 0.65 : 1,
             },
           ]}
         >
@@ -75,6 +138,90 @@ export function TaskFlowSidebar({
             新需求（免选工作区）
           </Text>
         </Pressable>
+
+        {composerOpen ? (
+          <View
+            testID="task-flow-requirement-composer"
+            style={[
+              styles.composerCard,
+              { borderColor: palette.guide, backgroundColor: palette.hover },
+            ]}
+          >
+            <TextInput
+              testID="task-flow-requirement-input"
+              accessibilityLabel="描述新需求"
+              value={requirementText}
+              onChangeText={(text) => {
+                setRequirementText(text);
+                if (validationError) setValidationError(null);
+              }}
+              placeholder="一句话描述需求（AI 自动判单/多仓，0 秒只读对话）..."
+              placeholderTextColor={palette.muted}
+              multiline
+              numberOfLines={3}
+              editable={!submitting}
+              style={[
+                styles.composerInput,
+                {
+                  borderColor: validationError ? palette.danger : palette.guide,
+                  backgroundColor: palette.background,
+                  color: palette.foreground,
+                },
+              ]}
+            />
+            {validationError ? (
+              <Text
+                testID="task-flow-requirement-error"
+                style={[styles.composerError, { color: palette.danger }]}
+              >
+                {validationError}
+              </Text>
+            ) : null}
+            <View style={styles.composerActions}>
+              <Pressable
+                testID="task-flow-requirement-cancel-btn"
+                accessibilityRole="button"
+                accessibilityLabel="取消新建需求"
+                disabled={submitting}
+                onPress={handleCancelComposer}
+                style={({ pressed }) => [
+                  styles.composerCancelBtn,
+                  {
+                    borderColor: palette.guide,
+                    backgroundColor: pressed ? palette.pressed : palette.background,
+                    opacity: submitting ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.composerCancelText, { color: palette.muted }]}>
+                  取消
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="task-flow-requirement-submit-btn"
+                accessibilityRole="button"
+                accessibilityLabel="直接开始规划"
+                accessibilityState={{ disabled: submitting }}
+                disabled={submitting}
+                onPress={() => void handleSubmitRequirement()}
+                style={({ pressed }) => [
+                  styles.composerSubmitBtn,
+                  {
+                    backgroundColor: pressed ? palette.pressed : palette.accent,
+                    opacity: submitting ? 0.65 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[styles.composerSubmitText, { color: palette.accentForeground }]}
+                >
+                  {submitting ? "正在创建..." : "直接开始规划"}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
       </View>
 
       <ScrollView
@@ -293,6 +440,58 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
     flexShrink: 1,
+  },
+  composerCard: {
+    marginTop: 8,
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 8,
+    gap: 6,
+  },
+  composerInput: {
+    minHeight: 62,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    fontSize: 12,
+    lineHeight: 17,
+    textAlignVertical: "top",
+  },
+  composerError: {
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  composerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 6,
+  },
+  composerCancelBtn: {
+    minHeight: 30,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  composerCancelText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  composerSubmitBtn: {
+    minHeight: 30,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  composerSubmitText: {
+    fontSize: 11,
+    fontWeight: "600",
   },
   listScroll: {
     flex: 1,

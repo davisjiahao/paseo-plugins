@@ -1270,38 +1270,31 @@ test("6. 移动端 390px 硬门禁与 QA-W2-06 文案去重静态守卫", async 
   const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const taskFlowSrc = await fs.readFile(path.join(pluginRoot, "client", "sidebar", "TaskFlowSidebar.tsx"), "utf8");
   const sidebarSrc = await fs.readFile(path.join(pluginRoot, "client", "sidebar", "MultiRepoSidebar.tsx"), "utf8");
-  const planningSrc = await fs.readFile(path.join(pluginRoot, "client", "wizard", "MultiRepoPlanningPanel.tsx"), "utf8");
+  const chatBarSrc = await fs.readFile(path.join(pluginRoot, "client", "wizard", "PlanningChatBar.tsx"), "utf8");
   const indexClientSrc = await fs.readFile(path.join(pluginRoot, "index.client.tsx"), "utf8");
 
   // 1. QA-W2-06：图标旁不再出现重复的 + / ✦ / ✓ 符号
   assert.equal(taskFlowSrc.includes("+ 新需求"), false, "TaskFlowSidebar Plus 图标旁不得重复 +");
   assert.equal(sidebarSrc.includes("✦ 任务流"), false, "MultiRepoSidebar Sparkles 图标旁不得重复 ✦");
-  assert.equal(planningSrc.includes("✓ 确认建单并开干"), false, "MultiRepoPlanningPanel Check 图标旁不得重复 ✓");
+  assert.equal(chatBarSrc.includes("✓ 确认建单并开干"), false, "PlanningChatBar 不得重复 ✓ 符号");
 
   // 2. 零 HTML DOM 硬门禁
   const htmlDomRegex = /<(?:div|span|button|input|textarea|select|form|table|tr|td|th|ul|li|p|a|img|h[1-6]|section|header|footer|nav)\b|window\.document|document\.createElement|innerHTML|dangerouslySetInnerHTML/;
   assert.equal(htmlDomRegex.test(taskFlowSrc), false, "TaskFlowSidebar 严禁使用 HTML DOM");
-  assert.equal(htmlDomRegex.test(planningSrc), false, "MultiRepoPlanningPanel 严禁使用 HTML DOM");
+  assert.equal(htmlDomRegex.test(chatBarSrc), false, "PlanningChatBar 严禁使用 HTML DOM");
 
-  // 3. TaskFlowSidebar 任务行与新需求按钮均接入 navigateAndDismiss 链路
+  // 3. TaskFlowSidebar 任务行 open_planning 直入规划会话，新需求极简提交经 navigateAndDismiss 进入规划会话，且不再强跳独立大屏
   assert.match(
     sidebarSrc,
-    /card\.targetAction === "open_planning"[\s\S]*?navigateAndDismiss\(\s*\(\) => onOpenPlanningPanel/,
-    "handleOpenTaskFlowCard 的 open_planning 路径必须经过 navigateAndDismiss",
+    /card\.targetAction === "open_planning"[\s\S]*?handleOpenAgentWithDismiss\(/,
+    "handleOpenTaskFlowCard 的 open_planning 路径必须直入规划会话而非跳独立大屏",
   );
   assert.match(
-    indexClientSrc,
-    /onOpenAiCreateScreen=\{\(\) => \{[\s\S]*?navigateAndDismiss\([\s\S]*?CREATE_MULTI_REPO_SCREEN_ID/,
-    "MultiRepoSidebarView onOpenAiCreateScreen 必须经 navigateAndDismiss 收起抽屉",
+    sidebarSrc,
+    /handleStartTaskFlowRequirement[\s\S]*?startAiSessionPlanning\(\{ requirementText: trimmed \}\)[\s\S]*?navigateAndDismiss\(/,
+    "TaskFlowSidebar 新需求提交必须直调 startAiSessionPlanning 并经 navigateAndDismiss 进入新规划会话",
   );
-  assert.match(
-    indexClientSrc,
-    /CreateMultiRepoSidebarHeaderItem[\s\S]*?if \(isMobileOrCompact\(layout\)\) return null/,
-    "移动端/紧凑态必须隐藏重复的 CreateMultiRepoSidebarHeaderItem",
-  );
-  assert.match(
-    indexClientSrc,
-    /AiCreateMultiRepoSidebarHeaderItem[\s\S]*?if \(isMobileOrCompact\(layout\)\) return null/,
-    "移动端/紧凑态必须隐藏重复的 AiCreateMultiRepoSidebarHeaderItem",
-  );
+  assert.equal(indexClientSrc.includes("addSidebarHeaderItem"), false, "不得再向宿主侧栏头部注册重复建区入口");
+  assert.equal(indexClientSrc.includes("onOpenAiCreateScreen"), false, "不得再透传废弃的 onOpenAiCreateScreen");
+  assert.equal(indexClientSrc.includes("openPlanningPanel"), false, "不得再保留旧独立规划大屏强跳逻辑");
 });
