@@ -57,6 +57,13 @@ export interface TaskFlowAgentInput {
   readonly requiresAttention?: boolean;
   readonly attentionReason?: "finished" | "error" | "permission" | null;
   readonly background?: boolean;
+  readonly parentAgent?: {
+    readonly id: string;
+    readonly key?: string;
+    readonly hostId?: string | null;
+  } | null;
+  readonly parentAgentId?: string | null;
+  readonly archivedAt?: string | null;
   readonly labels?: Readonly<Record<string, string>>;
   readonly metadata?: Readonly<Record<string, unknown>>;
   readonly createdAt?: string | null;
@@ -563,6 +570,50 @@ function sessionSortWeight(row: TaskFlowSessionRow): number {
   return 5;
 }
 
+/**
+ * 判断会话是否为子会话（与 sidebar-model 三级回退口径一致：parentAgentId / parentAgent.id / labels["paseo.parent-agent-id"]）。
+ */
+export function isTaskFlowSubagent(agent: TaskFlowAgentInput): boolean {
+  return Boolean(
+    agent.parentAgentId?.trim() ||
+      agent.parentAgent?.id?.trim() ||
+      agent.labels?.["paseo.parent-agent-id"]?.trim(),
+  );
+}
+
+/**
+ * 判断会话是否已归档（archivedAt 非空或元数据显式 archived=true）。
+ */
+export function isArchivedTaskFlowAgent(agent: TaskFlowAgentInput): boolean {
+  if (typeof agent.archivedAt === "string" && agent.archivedAt.trim().length > 0) {
+    return true;
+  }
+  return agent.metadata?.["archived"] === true;
+}
+
+/**
+ * 任务流侧栏会话列表过滤规则：
+ * - 隐藏后台与已归档会话；
+ * - 隐藏已完成 / 已关闭的子会话（status="closed" 或 attentionReason="finished"，且不处于运行中/启动中/报错/待处理态）；
+ * - 顶层主会话以及运行中/待审批/报错的活跃子会话保留展示。
+ */
+export function shouldShowAgentInTaskFlow(agent: TaskFlowAgentInput): boolean {
+  if (agent.background) return false;
+  if (isArchivedTaskFlowAgent(agent)) return false;
+  if (!isTaskFlowSubagent(agent)) return true;
+  if (
+    agent.status === "running" ||
+    agent.status === "initializing" ||
+    agent.status === "error"
+  ) {
+    return true;
+  }
+  if (agent.requiresAttention && agent.attentionReason !== "finished") {
+    return true;
+  }
+  return agent.status !== "closed" && agent.attentionReason !== "finished";
+}
+
 function buildSessionRows(
   visibleAgents: readonly TaskFlowAgentInput[],
   primaryAgentId: string | undefined,
@@ -965,26 +1016,29 @@ export function buildTaskFlowModel({
     }
 
     const meta = multiRepoByWorkspaceKey.get(wsKey);
-    const agents = (agentsByWorkspaceKey.get(wsKey) ?? []).filter((a) => !a.background);
+    const rawVisibleAgents = (agentsByWorkspaceKey.get(wsKey) ?? []).filter(
+      (a) => !a.background && !isArchivedTaskFlowAgent(a),
+    );
+    const displayAgents = rawVisibleAgents.filter(shouldShowAgentInTaskFlow);
 
     const track = classifySidebarTaskTrack({
       workspace: ws,
       meta,
-      agents,
+      agents: rawVisibleAgents,
       isChatEntry,
       isBotsEntry,
       managedBotDirs,
     });
 
     if (track === "daily") {
-      if (agents.length === 0) {
+      if (displayAgents.length === 0) {
         if (!ws.background) {
           hiddenWorkspaceCount += 1;
         }
         continue;
       }
-      const isBotWorkspace = hasBotIdentity(ws, agents, isBotsEntry, managedBotDirs);
-      for (const agent of agents) {
+      const isBotWorkspace = hasBotIdentity(ws, rawVisibleAgents, isBotsEntry, managedBotDirs);
+      for (const agent of displayAgents) {
         const rawTitle =
           agent.title && !looksLikePathOnly(agent.title)
             ? agent.title
@@ -1018,18 +1072,18 @@ export function buildTaskFlowModel({
       continue;
     }
 
-    // 既无多仓规划态也无活跃会话的纯空底层工作区不污染研发任务流，计入 hiddenWorkspaceCount
-    if (!meta && agents.length === 0) {
+    // 既无多仓规划态也无活跃可见会话的纯空底层工作区不污染研发任务流，计入 hiddenWorkspaceCount
+    if (!meta && displayAgents.length === 0) {
       hiddenWorkspaceCount += 1;
       continue;
     }
 
-    const primaryAgent = pickPrimaryAgent(agents, meta);
-    const issueIdentifier = extractIssueIdentifier(meta, ws, agents);
-    const updatedAtMs = resolveUpdatedAtMs(ws, meta, agents);
-    const classified = classifyWorkspaceTask(ws, meta, agents, primaryAgent);
+    const primaryAgent = pickPrimaryAgent(displayAgents, meta);
+    const issueIdentifier = extractIssueIdentifier(meta, ws, rawVisibleAgents);
+    const updatedAtMs = resolveUpdatedAtMs(ws, meta, displayAgents);
+    const classified = classifyWorkspaceTask(ws, meta, displayAgents, primaryAgent);
     const rawCardTitle = resolveTaskTitle(ws, meta, primaryAgent);
-    const sessions = buildSessionRows(agents, primaryAgent?.id);
+    const sessions = buildSessionRows(displayAgents, primaryAgent?.id);
 
     const rightTag =
       classified.progressPercent !== undefined

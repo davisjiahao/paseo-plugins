@@ -9,10 +9,13 @@ import {
   buildTaskFlowModel,
   classifySidebarTaskTrack,
   filterTaskFlowModel,
+  isArchivedTaskFlowAgent,
   isManagedBotBackgroundWorkspace,
   isManagedBotPathHint,
+  isTaskFlowSubagent,
   mergeTaskFlowWorkspaces,
   resolveDailyCategory,
+  shouldShowAgentInTaskFlow,
   stripLeadingIssueIdentifier,
   type TaskFlowAgentInput,
   type TaskFlowWorkspaceInput,
@@ -1288,4 +1291,140 @@ test("11. failedReason 精确区分规划会话失败、Lead 会话失败与后�
     aiWorking.find((c) => c.workspaceId === wsCreating.id)?.statusText,
     "正在启动 AI 规划会话",
   );
+});
+
+test("12. 隐藏已完成与已归档子会话（保留活跃/告警子会话与主会话）且日常区默认展示 3 条", async () => {
+  const leadAgent = makeAgent("ag-lead", "ws-baox", {
+    status: "running",
+    title: "主控 Lead（ai-plan-pud3x）",
+  });
+  const secondMain = makeAgent("ag-main-2", "ws-baox", {
+    status: "running",
+    title: "paseo中的pi和opencode配置",
+  });
+  const subClosedFinished = makeAgent("ag-sub-closed", "ws-baox", {
+    status: "closed",
+    title: "BAOX-1634 P1 修复复审",
+    requiresAttention: true,
+    attentionReason: "finished",
+    labels: { "paseo.parent-agent-id": "ag-lead" },
+  });
+  const subIdleFinished = makeAgent("ag-sub-idle-fin", "ws-baox", {
+    status: "idle",
+    title: "BAOX-1634 双仓只读 CR",
+    attentionReason: "finished",
+    parentAgentId: "ag-lead",
+  });
+  const subArchived = makeAgent("ag-sub-archived", "ws-baox", {
+    status: "idle",
+    title: "已归档子会话",
+    parentAgent: { id: "ag-lead" },
+    archivedAt: "2026-12-23T11:20:00.000Z",
+  });
+  const subRunning = makeAgent("ag-sub-running", "ws-baox", {
+    status: "running",
+    title: "正在执行中的子会话",
+    parentAgentId: "ag-lead",
+  });
+  const subPermission = makeAgent("ag-sub-perm", "ws-baox", {
+    status: "idle",
+    title: "等待审批的子会话",
+    requiresAttention: true,
+    attentionReason: "permission",
+    labels: { "paseo.parent-agent-id": "ag-lead" },
+  });
+  const mainFinished = makeAgent("ag-main-done", "ws-done", {
+    status: "idle",
+    title: "已交付主会话",
+    requiresAttention: true,
+    attentionReason: "finished",
+  });
+  const dailyMain = makeAgent("ag-bot-main", "ws-bot", {
+    status: "idle",
+    title: "Bot 正常对话",
+  });
+  const dailyFinishedSub = makeAgent("ag-bot-sub-done", "ws-bot", {
+    status: "closed",
+    title: "Bot 已完成子会话",
+    attentionReason: "finished",
+    labels: { "paseo.parent-agent-id": "ag-bot-main" },
+  });
+
+  // 单函数断言
+  assert.equal(isTaskFlowSubagent(leadAgent), false);
+  assert.equal(isTaskFlowSubagent(subClosedFinished), true);
+  assert.equal(isTaskFlowSubagent(subIdleFinished), true);
+  assert.equal(isTaskFlowSubagent(subArchived), true);
+  assert.equal(isArchivedTaskFlowAgent(subArchived), true);
+  assert.equal(shouldShowAgentInTaskFlow(leadAgent), true);
+  assert.equal(shouldShowAgentInTaskFlow(mainFinished), true);
+  assert.equal(shouldShowAgentInTaskFlow(subClosedFinished), false);
+  assert.equal(shouldShowAgentInTaskFlow(subIdleFinished), false);
+  assert.equal(shouldShowAgentInTaskFlow(subArchived), false);
+  assert.equal(shouldShowAgentInTaskFlow(subRunning), true);
+  assert.equal(shouldShowAgentInTaskFlow(subPermission), true);
+
+  // buildTaskFlowModel 端到端校验
+  const model = buildTaskFlowModel({
+    workspaces: [
+      makeWs("ws-baox", { kind: "worktree", branch: "feat/baox-1634", title: "BAOX-1634" }),
+      makeWs("ws-done", { kind: "worktree", branch: "feat/done-main", title: "已交付任务" }),
+      makeWs("ws-bot", {
+        kind: "directory",
+        directory: "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-1",
+        title: "日常 Bot",
+      }),
+    ],
+    agentsByWorkspaceKey: new Map([
+      [
+        keyOf("ws-baox"),
+        [
+          leadAgent,
+          secondMain,
+          subClosedFinished,
+          subIdleFinished,
+          subArchived,
+          subRunning,
+          subPermission,
+        ],
+      ],
+      [keyOf("ws-done"), [mainFinished]],
+      [keyOf("ws-bot"), [dailyMain, dailyFinishedSub]],
+    ]),
+    multiRepoByWorkspaceKey: new Map([
+      [keyOf("ws-baox"), makeMeta({ melosIssueIdentifier: "BAOX-1634" })],
+    ]),
+    nowMs: NOW_MS,
+  });
+
+  // ws-baox 因含待审批子会话入 needs_me，仅展示 2 主会话 + 运行中子会话 + 待审批子会话（4 个），隐藏 3 个已完成/已归档子会话
+  const baoxCard = model.rdGroups
+    .flatMap((g) => g.items)
+    .find((c) => c.workspaceId === "ws-baox");
+  assert.ok(baoxCard);
+  assert.deepEqual(
+    baoxCard.sessions.map((s) => s.agentId).sort(),
+    ["ag-lead", "ag-main-2", "ag-sub-perm", "ag-sub-running"],
+  );
+
+  // 已完成顶层主会话正常保留并归入「已交付」
+  const doneCard = model.rdGroups
+    .find((g) => g.key === "delivered")
+    ?.items.find((c) => c.workspaceId === "ws-done");
+  assert.ok(doneCard, "顶层已完成主会话不得被误过滤");
+  assert.equal(doneCard.sessions.length, 1);
+
+  // 日常 Bots 区同样不展示已完成子会话
+  assert.deepEqual(
+    model.dailyItems.map((d) => d.agentId),
+    ["ag-bot-main"],
+  );
+
+  // 验证 TaskFlowSidebar 默认日常展示条数为 3
+  const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const tfsSrc = await fs.readFile(
+    path.join(pluginRoot, "client", "sidebar", "TaskFlowSidebar.tsx"),
+    "utf8",
+  );
+  assert.match(tfsSrc, /export const DEFAULT_DAILY_VISIBLE_COUNT = 3;/);
 });

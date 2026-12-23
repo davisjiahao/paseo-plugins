@@ -33,7 +33,7 @@ export interface TaskFlowSidebarProps {
   readonly onSwitchToRepos: () => void;
 }
 
-const DEFAULT_DAILY_VISIBLE_COUNT = 4;
+export const DEFAULT_DAILY_VISIBLE_COUNT = 3;
 
 const GROUP_ICON_BY_KEY: Readonly<Record<TaskFlowGroup["key"], string>> = {
   needs_me: "AlertCircle",
