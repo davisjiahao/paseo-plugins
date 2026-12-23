@@ -165,10 +165,10 @@ export function BotDetailDrawer({
             ) : null}
           </View>
 
-          {/* 归属轨道本地配置：仅落盘本地 botOverrides / 本地 store，绝不回写外部插件 bots.json */}
+          {/* 新会话默认轨道本地配置：仅落盘本地 botOverrides / 本地 store，绝不回写外部插件 bots.json */}
           <View style={{ gap: 6 }}>
             <Text style={{ color: palette.muted, fontSize: 11, fontWeight: "600" }}>
-              侧栏归属轨道
+              新会话默认轨道
             </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
               {(

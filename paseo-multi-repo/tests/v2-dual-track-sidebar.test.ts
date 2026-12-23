@@ -12,8 +12,11 @@ import {
   isArchivedTaskFlowAgent,
   isManagedBotBackgroundWorkspace,
   isManagedBotPathHint,
+  isPerSessionTaskFlowCard,
+  isTaskFlowCardSelected,
   isTaskFlowSubagent,
   mergeTaskFlowWorkspaces,
+  normalizeSafeIssueIdentifier,
   resolveDailyCategory,
   shouldShowAgentInTaskFlow,
   stripLeadingIssueIdentifier,
@@ -683,6 +686,28 @@ test("5. TaskFlowSidebar 与 MultiRepoSidebar 零 HTML DOM 与关键双轨接线
   assert.match(sidebarSrc, /handleNewChat\(\{\s*dailyCategory:\s*"weekly_report"\s*\}\)/);
   assert.match(sidebarSrc, /handleNewChat\(\{\s*dailyCategory:\s*"quick_ask"\s*\}\)/);
   assert.match(sidebarSrc, /setWorkspaceMetadataSafely\(/);
+
+  // Bot 新会话轨道仅写 agent metadata，绝不改写共享工作区 metadata；UI 文案对齐「新会话默认轨道」
+  const newBotStart = sidebarSrc.indexOf("const handleNewBotSession = useCallback(");
+  const newBotEnd = sidebarSrc.indexOf("const handleCreateBotSubmit = useCallback(", newBotStart);
+  assert.ok(newBotStart > 0 && newBotEnd > newBotStart, "未定位到 handleNewBotSession 函数体");
+  const newBotBody = sidebarSrc.slice(newBotStart, newBotEnd);
+  assert.equal(
+    newBotBody.includes("setWorkspaceMetadataSafely("),
+    false,
+    "handleNewBotSession 严禁写入共享 Bot 工作区 metadata 轨道",
+  );
+  assert.equal(newBotBody.includes("wsDailyCategory"), false, "wsDailyCategory 冗余变量应已清理");
+  assert.match(
+    newBotBody,
+    /buildBotSessionCreateOptions\(providerModel,\s*agentDailyCategory,\s*targetTrack\)/,
+  );
+  const updateTrackStart = sidebarSrc.indexOf("const handleUpdateBotDefaultTrack = useCallback(");
+  const updateTrackEnd = sidebarSrc.indexOf("const handleOpenBotFullConfig = useCallback(", updateTrackStart);
+  assert.ok(updateTrackStart > 0 && updateTrackEnd > updateTrackStart);
+  assert.equal(sidebarSrc.slice(updateTrackStart, updateTrackEnd).includes("新会话默认轨道"), true);
+  const drawerSrc = await fs.readFile(path.join(pluginRoot, "client", "bots", "BotDetailDrawer.tsx"), "utf8");
+  assert.equal(drawerSrc.includes("新会话默认轨道"), true);
 });
 
 test("6. V2.1 跨仓 Parity 矩阵（与 melos-hub / 契约 §2 & §2.1 100% 同口径）", () => {
@@ -1217,7 +1242,7 @@ test("10. R3 回归：经 mergeTaskFlowWorkspaces + groupAgentsByWorkspace 保�
 });
 
 test("11. Bot defaultTrack 优先级边界 + 真名注入与路径脱敏 + 研发轨 Bot 零重复", () => {
-  // (a) 实测边界：bot-dispatcher01 旧 workspace.metadata["paseo.taskTrack"]="daily" 被 Bot 显式 defaultTrack="rd" 覆盖
+  // (a) Bot defaultTrack="rd" 仅作之后新会话默认，不覆盖旧 workspace.metadata["paseo.taskTrack"]="daily"
   const legacyDispatcherWs = makeWs("wks_dd63c8cd9e102e68", {
     kind: "directory",
     directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-dispatcher01",
@@ -1230,14 +1255,14 @@ test("11. Bot defaultTrack 优先级边界 + 真名注入与路径脱敏 + 研�
   });
   assert.equal(
     classifySidebarTaskTrack({ workspace: legacyDispatcherWs }),
-    "rd",
-    "Bot 显式 defaultTrack=rd 必须覆盖旧的 workspace.metadata['paseo.taskTrack']='daily'",
+    "daily",
+    "显式 workspace.metadata['paseo.taskTrack']='daily' 必须优先于 Bot defaultTrack='rd'",
   );
 
-  // (b) Agent 显式 paseo.taskTrack="daily" 反覆盖 Bot defaultTrack="rd"
+  // (b) Agent 显式 paseo.taskTrack="daily" 反覆盖 Bot defaultTrack="rd" 与 workspace.metadata="rd"
   assert.equal(
     classifySidebarTaskTrack({
-      workspace: legacyDispatcherWs,
+      workspace: { ...legacyDispatcherWs, metadata: { [TASK_TRACK_META_KEY]: "rd" } },
       agents: [
         makeAgent("ag-override-daily", legacyDispatcherWs.id, {
           metadata: { [TASK_TRACK_META_KEY]: "daily" },
@@ -1245,7 +1270,7 @@ test("11. Bot defaultTrack 优先级边界 + 真名注入与路径脱敏 + 研�
       ],
     }),
     "daily",
-    "单个会话显式 paseo.taskTrack=daily 必须优先于 Bot defaultTrack=rd",
+    "单个会话显式 paseo.taskTrack=daily 必须优先于 Bot defaultTrack=rd 与 workspace metadata",
   );
 
   // (c) 未显式配置 defaultTrack 或保留默认 "daily" 的 Bot 不得破坏既有 workspace.metadata["paseo.taskTrack"]="rd"
@@ -1271,7 +1296,7 @@ test("11. Bot defaultTrack 优先级边界 + 真名注入与路径脱敏 + 研�
     "rd",
   );
 
-  // (d) buildTaskFlowModel：rd Bot 仅进 rdGroups 不在 dailyItems 重复，无 title 时回退真实 Bot 名且零路径泄露；daily Bot 副标签展示真实 Bot 名
+  // (d) buildTaskFlowModel：旧历史无 per-agent track 的会话维持 daily；带 rd metadata 的新会话独立进 rdGroups（无标题回退真实 Bot 名且零路径泄露）
   const dailyBotWs = makeWs("ws-bot-ass", {
     kind: "directory",
     directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-ass",
@@ -1294,7 +1319,14 @@ test("11. Bot defaultTrack 优先级边界 + 真名注入与路径脱敏 + 研�
     agentsByWorkspaceKey: new Map([
       [
         keyOf(legacyDispatcherWs.id),
-        [makeAgent("ag-disp-unnamed", legacyDispatcherWs.id, { title: null, status: "running" })],
+        [
+          makeAgent("ag-disp-legacy", legacyDispatcherWs.id, { title: "历史日常会话", status: "idle" }),
+          makeAgent("ag-disp-rd-unnamed", legacyDispatcherWs.id, {
+            title: null,
+            status: "running",
+            metadata: { [TASK_TRACK_META_KEY]: "rd" },
+          }),
+        ],
       ],
       [
         keyOf(dailyBotWs.id),
@@ -1309,11 +1341,14 @@ test("11. Bot defaultTrack 优先级边界 + 真名注入与路径脱敏 + 研�
     nowMs: NOW_MS,
   });
 
-  // rd Bot 不在 dailyItems 重复出现，且标题优先使用真实 Bot 名而非路径
-  assert.equal(model.dailyItems.some((item) => item.workspaceId === legacyDispatcherWs.id), false);
+  // 历史日常会话留在 dailyItems，新 rd 会话仅进 rdGroups 不在 dailyItems 重复，无标题回退真实 Bot 名
+  assert.equal(model.dailyItems.some((item) => item.agentId === "ag-disp-legacy"), true);
+  assert.equal(model.dailyItems.some((item) => item.agentId === "ag-disp-rd-unnamed"), false);
   const aiWorking = model.rdGroups.find((g) => g.key === "ai_working")!.items;
-  const dispCard = aiWorking.find((c) => c.workspaceId === legacyDispatcherWs.id);
-  assert.ok(dispCard, "配置 defaultTrack=rd 的 Bot 必须进入研发任务流");
+  const dispCard = aiWorking.find((c) => c.targetAgentId === "ag-disp-rd-unnamed");
+  assert.ok(dispCard, "带 rd metadata 的新会话必须独立进入研发任务流");
+  assert.equal(dispCard.key, `${keyOf(legacyDispatcherWs.id)}:ag-disp-rd-unnamed`);
+  assert.equal(dispCard.targetAction, "open_agent");
   assert.equal(dispCard.title, "总控调度台");
 
   // daily Bot 副标签稳定展示真实 Bot 名（ass）
@@ -1686,11 +1721,699 @@ test("15. 隐藏已完成与已归档子会话（保留活跃/告警子会话与
     ["ag-bot-main"],
   );
 
-  // 验证 TaskFlowSidebar 默认日常展示条数为 3
+  // 验证 TaskFlowSidebar 默认日常展示条数为 3 与单会话研发卡高亮/单号角标接线
   const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const tfsSrc = await fs.readFile(
     path.join(pluginRoot, "client", "sidebar", "TaskFlowSidebar.tsx"),
     "utf8",
   );
   assert.match(tfsSrc, /export const DEFAULT_DAILY_VISIBLE_COUNT = 3;/);
+  assert.match(tfsSrc, /const hasMultiSessions = card\.sessions\.length >= 2;/);
+  assert.match(tfsSrc, /isTaskFlowCardSelected\(card,\s*activeWorkspaceKey,\s*activeAgentKey\)/);
+  assert.match(tfsSrc, /testID=\{`task-flow-daily-issue-\$\{item\.agentId\}`\}/);
+});
+
+test("16. Bot/自由对话按单会话分轨、独立研发卡、单号不串用、ABC-123/裸 BAOX 负例与普通研发工作区不拆卡", () => {
+  const botWs = makeWs("ws-bot-mix", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-mix",
+    title: null,
+    background: true,
+    botName: "保险研发助手",
+    botDefaultTrack: "rd",
+    indicator: "failed",
+    metadata: { [TASK_TRACK_META_KEY]: "daily" },
+  });
+  const wsBoundBot = makeWs("ws-bot-shared-melos", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-shared",
+    background: true,
+    botName: "值班助手",
+    externalBadges: [{ pluginId: "melos-hub", label: "BAOX-5555 · 联调中", tone: "info" }],
+  });
+  const chatWs = makeWs("ws-chat-mix", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo-chat",
+    title: "自由对话",
+  });
+  const wsRdLegacyBot = makeWs("ws-bot-ws-rd-legacy", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-ws-rd",
+    background: true,
+    botName: "旧研发配置助手",
+    botDefaultTrack: "rd",
+    metadata: { [TASK_TRACK_META_KEY]: "rd" },
+  });
+  const normalRdWs = makeWs("ws-normal-rd", {
+    kind: "worktree",
+    branch: "feat/keep-single-card",
+    title: "普通研发多会话工作区",
+  });
+
+  const melosWatchBindings = {
+    byWorkspaceId: {},
+    byAgentId: {
+      "ag-bot-watch": "baox-1001",
+      "ag-shared-watch": "baox-9999",
+    },
+    hostId: HOST,
+  };
+
+  const model = buildTaskFlowModel({
+    workspaces: [botWs, wsBoundBot, chatWs, wsRdLegacyBot, normalRdWs],
+    agentsByWorkspaceKey: new Map([
+      [
+        keyOf(botWs.id),
+        [
+          makeAgent("ag-bot-daily", botWs.id, { status: "idle", title: "周报怎么写" }),
+          makeAgent("ag-bot-watch", botWs.id, {
+            status: "running",
+            title: "BAOX-1001 · 理赔链路排查",
+            lastActivityAt: "2026-12-23T11:50:00.000Z",
+          }),
+          makeAgent("ag-bot-prefix", botWs.id, {
+            status: "idle",
+            title: "[Melos] BAOX-2002 核保字段对齐",
+            lastActivityAt: "2026-12-23T11:40:00.000Z",
+          }),
+          makeAgent("ag-bot-rd-abc", botWs.id, {
+            status: "idle",
+            title: "ABC-123 显式研发不误抽单号",
+            metadata: { [TASK_TRACK_META_KEY]: "rd" },
+          }),
+        ],
+      ],
+      [
+        keyOf(wsBoundBot.id),
+        [
+          makeAgent("ag-shared-daily", wsBoundBot.id, {
+            status: "idle",
+            title: "BAOX-5555 · 同步上线窗口",
+          }),
+          makeAgent("ag-shared-watch", wsBoundBot.id, {
+            status: "idle",
+            title: "BAOX-9999 · 兄弟私有绑定",
+          }),
+          makeAgent("ag-shared-rd-explicit", wsBoundBot.id, {
+            status: "idle",
+            title: "ABC-123 显式研发继承工作区单号",
+            metadata: { [TASK_TRACK_META_KEY]: "rd" },
+          }),
+        ],
+      ],
+      [
+        keyOf(chatWs.id),
+        [
+          makeAgent("ag-chat-abc", chatWs.id, { status: "idle", title: "ABC-123 怎么写周报" }),
+          makeAgent("ag-chat-bare-baox", chatWs.id, { status: "idle", title: "BAOX-7788 普通聊一聊" }),
+          makeAgent("ag-chat-daily-override", chatWs.id, {
+            status: "idle",
+            title: "[Melos] BAOX-3003 显式日常优先",
+            metadata: { [TASK_TRACK_META_KEY]: "daily" },
+          }),
+        ],
+      ],
+      [
+        keyOf(wsRdLegacyBot.id),
+        [
+          makeAgent("ag-legacy-unmarked", wsRdLegacyBot.id, {
+            status: "idle",
+            title: "无标记旧历史会话",
+          }),
+          makeAgent("ag-legacy-new-rd", wsRdLegacyBot.id, {
+            status: "idle",
+            title: "新创建研发会话",
+            metadata: { [TASK_TRACK_META_KEY]: "rd" },
+          }),
+        ],
+      ],
+      [
+        keyOf(normalRdWs.id),
+        [
+          makeAgent("ag-rd-1", normalRdWs.id, { status: "running", title: "主会话" }),
+          makeAgent("ag-rd-2", normalRdWs.id, { status: "idle", title: "辅助会话" }),
+        ],
+      ],
+    ]),
+    multiRepoByWorkspaceKey: new Map(),
+    melosWatchBindings,
+    nowMs: NOW_MS,
+  });
+
+  // 1) 混合三会话：daily 留日常且无兄弟单号，watch 与 [Melos] 前缀各自独立成卡、直达各自 agent、状态不被聚合 indicator=failed 污染
+  const dailyById = new Map(model.dailyItems.map((i) => [i.agentId, i]));
+  assert.equal(dailyById.get("ag-bot-daily")?.issueIdentifier, undefined);
+  assert.equal(dailyById.has("ag-bot-watch"), false);
+  assert.equal(dailyById.has("ag-bot-prefix"), false);
+
+  const allRdCards = model.rdGroups.flatMap((g) => [...g.items, ...g.cooledItems]);
+  const watchCard = allRdCards.find((c) => c.targetAgentId === "ag-bot-watch");
+  const prefixCard = allRdCards.find((c) => c.targetAgentId === "ag-bot-prefix");
+  assert.ok(watchCard && prefixCard);
+  assert.equal(watchCard.key, `${keyOf(botWs.id)}:ag-bot-watch`);
+  assert.equal(watchCard.group, "ai_working");
+  assert.equal(watchCard.issueIdentifier, "BAOX-1001");
+  assert.equal(watchCard.rightTag, "BAOX-1001");
+  assert.equal(watchCard.title, "理赔链路排查");
+  assert.equal(watchCard.targetAction, "open_agent");
+  assert.equal(watchCard.sessions.length, 1);
+
+  assert.equal(prefixCard.key, `${keyOf(botWs.id)}:ag-bot-prefix`);
+  assert.equal(prefixCard.group, "discussing");
+  assert.equal(prefixCard.issueIdentifier, "BAOX-2002");
+  assert.equal(prefixCard.rightTag, "BAOX-2002");
+  assert.equal(prefixCard.title, "核保字段对齐");
+  assert.equal(prefixCard.targetAction, "open_agent");
+  assert.equal(prefixCard.sessions.length, 1);
+
+  // 1b) 无单号显式 rd 会话不误抽 ABC-123，也不借用兄弟会话私有单号
+  const rdAbcCard = allRdCards.find((c) => c.targetAgentId === "ag-bot-rd-abc");
+  assert.ok(rdAbcCard);
+  assert.equal(rdAbcCard.issueIdentifier, undefined);
+  assert.equal(rdAbcCard.title, "ABC-123 显式研发不误抽单号");
+
+  // 2) 日常会话显示工作区可信 Melos 单号并去重标题（不含兄弟私有绑定）；兄弟研发会话显示自身私有单号；显式 rd 无自有绑定时继承工作区单号且不误抽 ABC-123
+  assert.equal(dailyById.get("ag-shared-daily")?.issueIdentifier, "BAOX-5555");
+  assert.equal(dailyById.get("ag-shared-daily")?.title, "同步上线窗口");
+  assert.equal(filterTaskFlowModel(model, "baox-5555").totalDailyItems, 1);
+  const sharedWatchCard = allRdCards.find((c) => c.targetAgentId === "ag-shared-watch");
+  assert.ok(sharedWatchCard);
+  assert.equal(sharedWatchCard.issueIdentifier, "BAOX-9999");
+  assert.equal(sharedWatchCard.title, "兄弟私有绑定");
+  const sharedRdCard = allRdCards.find((c) => c.targetAgentId === "ag-shared-rd-explicit");
+  assert.ok(sharedRdCard);
+  assert.equal(sharedRdCard.issueIdentifier, "BAOX-5555");
+
+  // 3) 自由对话负例：ABC-123 与裸 BAOX-7788 留在 daily 且无单号；显式 daily 优先于 [Melos] 前缀且可识别/去重/搜单号
+  assert.equal(dailyById.get("ag-chat-abc")?.issueIdentifier, undefined);
+  assert.equal(dailyById.get("ag-chat-bare-baox")?.issueIdentifier, undefined);
+  assert.equal(dailyById.get("ag-chat-daily-override")?.issueIdentifier, "BAOX-3003");
+  assert.equal(dailyById.get("ag-chat-daily-override")?.title, "显式日常优先");
+  assert.equal(filterTaskFlowModel(model, "baox-3003").totalDailyItems, 1);
+  assert.equal(filterTaskFlowModel(model, "baox-1001").totalTasks, 1);
+  assert.equal(filterTaskFlowModel(model, "baox-1001").totalDailyItems, 0);
+
+  // 3b) 工作区 metadata["paseo.taskTrack"]="rd" 不得迁移无标记旧历史会话，仅带 agent rd metadata 的新会话进研发
+  assert.equal(dailyById.has("ag-legacy-unmarked"), true);
+  assert.equal(allRdCards.some((c) => c.targetAgentId === "ag-legacy-unmarked"), false);
+  assert.equal(dailyById.has("ag-legacy-new-rd"), false);
+  assert.equal(allRdCards.some((c) => c.targetAgentId === "ag-legacy-new-rd"), true);
+
+  // 4) 普通研发工作区行为完全不变：不拆卡，保留单卡 key=wsKey 与多会话列表
+  const normalRdCards = allRdCards.filter((c) => c.workspaceId === normalRdWs.id);
+  assert.equal(normalRdCards.length, 1);
+  assert.equal(normalRdCards[0]?.key, keyOf(normalRdWs.id));
+  assert.equal(normalRdCards[0]?.sessions.length, 2);
+});
+
+test("17. CR 修复回归：per-session 选中态、严格单号安全校验与日常角标时间共存渲染", async (t) => {
+  // P1-1: isTaskFlowCardSelected 纯函数覆盖 host:w1:a1 vs host:a1 与普通工作区卡
+  const perSessionCard = {
+    key: `${keyOf("w1")}:a1`,
+    hostId: HOST,
+    workspaceId: "w1",
+    targetAction: "open_agent" as const,
+    targetAgentId: "a1",
+  };
+  assert.equal(isPerSessionTaskFlowCard(perSessionCard), true);
+  assert.equal(isTaskFlowCardSelected(perSessionCard, keyOf("w1"), keyOf("a1")), true);
+  assert.equal(isTaskFlowCardSelected(perSessionCard, keyOf("w1"), `${keyOf("w1")}:a1`), false);
+  assert.equal(isTaskFlowCardSelected(perSessionCard, `${keyOf("w1")}:a1`, null), false);
+  assert.equal(isTaskFlowCardSelected(perSessionCard, keyOf("w1"), "other-host:a1"), false);
+  assert.equal(isTaskFlowCardSelected(perSessionCard, keyOf("w1"), keyOf("a2")), false);
+
+  const encodedHostCard = {
+    key: `${encodeURIComponent("host/a:1")}:w1:a1`,
+    hostId: "host/a:1",
+    workspaceId: "w1",
+    targetAction: "open_agent" as const,
+    targetAgentId: "a1",
+  };
+  assert.equal(
+    isTaskFlowCardSelected(encodedHostCard, null, `${encodeURIComponent("host/a:1")}:a1`),
+    true,
+  );
+  assert.equal(isTaskFlowCardSelected(encodedHostCard, null, "host/a:1:a1"), false);
+
+  const normalWsCard = {
+    key: keyOf("w1"),
+    hostId: HOST,
+    workspaceId: "w1",
+    targetAction: "open_agent" as const,
+    targetAgentId: "a1",
+  };
+  assert.equal(isPerSessionTaskFlowCard(normalWsCard), false);
+  assert.equal(isTaskFlowCardSelected(normalWsCard, keyOf("w1"), keyOf("a2")), true);
+  assert.equal(isTaskFlowCardSelected(normalWsCard, keyOf("w2"), keyOf("a1")), false);
+
+  // P1-2: normalizeSafeIssueIdentifier 正负例与 buildTaskFlowModel 端到端防旁路
+  assert.equal(normalizeSafeIssueIdentifier("baox-123"), "BAOX-123");
+  assert.equal(normalizeSafeIssueIdentifier("  crm-7  "), "CRM-7");
+  assert.equal(normalizeSafeIssueIdentifier("AB-1"), "AB-1");
+  assert.equal(
+    normalizeSafeIssueIdentifier("A123456789012345-12345678"),
+    "A123456789012345-12345678",
+  );
+  for (const invalid of [
+    "SECRET/PRIVATE-999999999999999999",
+    "/Users/dev/secret/BAOX-123",
+    "BAOX-123456789",
+    "BAOX-123 · 备注",
+    "任意文本",
+    "A-123",
+    "ABCDEFGHIJKLMNOPQ-123",
+    "123-456",
+    "",
+    "   ",
+    null,
+    123,
+  ]) {
+    assert.equal(
+      normalizeSafeIssueIdentifier(invalid),
+      undefined,
+      `非法单号 ${String(invalid)} 必须返回 undefined`,
+    );
+  }
+
+  const invalidWs = makeWs("ws-invalid-meta", {
+    kind: "directory",
+    directory: "/Users/dev/plain-invalid",
+    metadata: { "melos.issueIdentifier": "SECRET/PRIVATE-999999999999999999" },
+  });
+  const invalidBotWs = makeWs("ws-invalid-bot", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-sec",
+    background: true,
+    botName: "安全校验助手",
+  });
+  const invalidRdWs = makeWs("ws-invalid-rd", {
+    kind: "worktree",
+    branch: "feat/no-issue",
+    title: null,
+    metadata: { "melos.issueIdentifier": "/Users/dev/private-path" },
+  });
+  const validLowerRdWs = makeWs("ws-lower-rd", {
+    kind: "worktree",
+    branch: "feat/lower-meta",
+    title: "小写多仓单号",
+  });
+  const invalidMetaDailyWs = makeWs("ws-invalid-multirepo-meta", {
+    kind: "directory",
+    directory: "/Users/dev/plain-invalid-meta",
+    title: "非法多仓字段",
+  });
+
+  // 单独校验 classifySidebarTaskTrack 不被非法 identifier 误触发 hasMelosBinding
+  assert.equal(classifySidebarTaskTrack({ workspace: invalidWs }), "daily");
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: invalidMetaDailyWs,
+      meta: makeMeta({ melosIssueIdentifier: "任意文本-999999999999" }),
+    }),
+    "daily",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("ws-lower-ws", {
+        kind: "directory",
+        directory: "/Users/dev/plain-lower",
+        metadata: { "melos.issueIdentifier": "baox-321" },
+      }),
+    }),
+    "rd",
+  );
+
+  const secModel = buildTaskFlowModel({
+    workspaces: [invalidWs, invalidBotWs, invalidRdWs, validLowerRdWs, invalidMetaDailyWs],
+    agentsByWorkspaceKey: new Map([
+      [keyOf(invalidWs.id), [makeAgent("ag-inv-ws", invalidWs.id, { title: "普通笔记" })]],
+      [
+        keyOf(invalidBotWs.id),
+        [
+          makeAgent("ag-inv-agent", invalidBotWs.id, {
+            title: "自由对话误带非法单号",
+            metadata: { "melos.issueIdentifier": "SECRET/PRIVATE-999999999999999999" },
+          }),
+          makeAgent("ag-long-digits", invalidBotWs.id, {
+            title: "超长数字负例",
+            metadata: { melosIssueIdentifier: "BAOX-123456789" },
+          }),
+          makeAgent("ag-lower-rd", invalidBotWs.id, {
+            title: "baox-42 · 合法小写研发",
+            status: "running",
+            metadata: { "melos.issueIdentifier": "baox-42" },
+          }),
+          makeAgent("ag-lower-daily", invalidBotWs.id, {
+            title: "crm-88 · 合法小写日常",
+            status: "idle",
+            metadata: { [TASK_TRACK_META_KEY]: "daily", "melos.issueIdentifier": "crm-88" },
+          }),
+          makeAgent("ag-issueid-only", invalidBotWs.id, {
+            title: "仅含内部 issueId",
+            metadata: { "melos.issueId": "iss-opaque-99" },
+          }),
+        ],
+      ],
+      [
+        keyOf(invalidRdWs.id),
+        [
+          makeAgent("ag-inv-rd", invalidRdWs.id, {
+            title: null,
+            metadata: { "melos.issueIdentifier": "BAOX-999999999" },
+          }),
+        ],
+      ],
+      [keyOf(validLowerRdWs.id), [makeAgent("ag-low-rd", validLowerRdWs.id, { title: "小写单号" })]],
+      [
+        keyOf(invalidMetaDailyWs.id),
+        [makeAgent("ag-inv-meta", invalidMetaDailyWs.id, { title: "无单号日常" })],
+      ],
+    ]),
+    multiRepoByWorkspaceKey: new Map([
+      [keyOf(invalidRdWs.id), makeMeta({ melosIssueIdentifier: "任意文本/123" })],
+      [keyOf(validLowerRdWs.id), makeMeta({ melosIssueIdentifier: "crm-9" })],
+      [keyOf(invalidMetaDailyWs.id), makeMeta({ melosIssueIdentifier: "/Users/dev/secret" })],
+    ]),
+    nowMs: NOW_MS,
+  });
+
+  const secDaily = new Map(secModel.dailyItems.map((item) => [item.agentId, item]));
+  const secRdCards = secModel.rdGroups.flatMap((g) => [...g.items, ...g.cooledItems]);
+  const secJson = JSON.stringify(secModel);
+  assert.equal(secJson.includes("SECRET/PRIVATE"), false, "非法 identifier 不得泄露进模型");
+  assert.equal(secJson.includes("/Users/"), false, "路径型 identifier 不得泄露进模型");
+  assert.equal(secJson.includes("BAOX-123456789"), false, "超长数字单号不得泄露进模型");
+  assert.equal(secJson.includes("任意文本/123"), false, "任意文本多仓 identifier 不得泄露进模型");
+
+  // 非法 identifier 保持 daily 且无 issueIdentifier
+  assert.equal(secDaily.get("ag-inv-ws")?.issueIdentifier, undefined);
+  assert.equal(secDaily.get("ag-inv-agent")?.issueIdentifier, undefined);
+  assert.equal(secDaily.get("ag-long-digits")?.issueIdentifier, undefined);
+  assert.equal(secDaily.get("ag-inv-meta")?.issueIdentifier, undefined);
+  assert.equal(secRdCards.some((c) => c.targetAgentId === "ag-inv-agent"), false);
+  assert.equal(secRdCards.some((c) => c.targetAgentId === "ag-long-digits"), false);
+
+  // 普通 extractIssueIdentifier 同样收紧，且 resolveTaskTitle 不回退泄露非法单号
+  const invRdCard = secRdCards.find((c) => c.workspaceId === invalidRdWs.id);
+  assert.ok(invRdCard);
+  assert.equal(invRdCard.issueIdentifier, undefined);
+  assert.equal(invRdCard.title, invalidRdWs.name);
+
+  // 合法小写规范化为大写；melos.issueId 仅作存在信号触发 rd，不作为 issueIdentifier/rightTag 展示
+  const lowerBotCard = secRdCards.find((c) => c.targetAgentId === "ag-lower-rd");
+  assert.ok(lowerBotCard);
+  assert.equal(lowerBotCard.issueIdentifier, "BAOX-42");
+  assert.equal(lowerBotCard.rightTag, "BAOX-42");
+  assert.equal(lowerBotCard.title, "合法小写研发");
+  assert.equal(secDaily.get("ag-lower-daily")?.issueIdentifier, "CRM-88");
+  assert.equal(secDaily.get("ag-lower-daily")?.title, "合法小写日常");
+  assert.equal(secRdCards.find((c) => c.workspaceId === validLowerRdWs.id)?.issueIdentifier, "CRM-9");
+
+  const issueIdOnlyCard = secRdCards.find((c) => c.targetAgentId === "ag-issueid-only");
+  assert.ok(issueIdOnlyCard);
+  assert.equal(issueIdOnlyCard.issueIdentifier, undefined);
+  assert.notEqual(issueIdOnlyCard.rightTag, "iss-opaque-99");
+  assert.equal(secJson.includes("iss-opaque-99"), false, "melos.issueId 不得作为展示文本泄露");
+
+  // P1-1 & P2-1: 真实执行 TaskFlowSidebar 组件渲染，校验选中态样式与日常单号/时间/状态共存无重复
+  const moduleUrl = await import("node:module");
+  const os = await import("node:os");
+  const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-tfs-cr-stubs-"));
+  const writeStub = async (name: string, body: string) => {
+    await fs.writeFile(path.join(stubDir, name), body, "utf8");
+  };
+  await writeStub(
+    "react.mjs",
+    `
+    export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];
+    export const useMemo = (fn) => fn();
+    export const useCallback = (fn) => fn;
+    export const useEffect = () => {};
+    export const useRef = (v) => ({ current: v });
+    export const Fragment = Symbol.for("react.fragment");
+    export default { useState, useMemo, useCallback, useEffect, useRef, Fragment };
+  `,
+  );
+  await writeStub(
+    "jsx.mjs",
+    `
+    export const Fragment = Symbol.for("react.fragment");
+    export const jsx = (type, props) => ({ type, props: props ?? {} });
+    export const jsxs = jsx;
+    export const jsxDEV = jsx;
+  `,
+  );
+  await writeStub(
+    "rn.mjs",
+    `
+    export const View = "View";
+    export const Text = "Text";
+    export const Pressable = "Pressable";
+    export const ScrollView = "ScrollView";
+    export const TextInput = "TextInput";
+    export const StyleSheet = { create: (s) => s, hairlineWidth: 1 };
+  `,
+  );
+  await writeStub(
+    "ui.mjs",
+    `
+    export const Icon = "Icon";
+    export const TextInput = "TextInput";
+  `,
+  );
+  const hooks = moduleUrl.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "react") return { url: `file://${stubDir}/react.mjs`, shortCircuit: true };
+      if (specifier === "react/jsx-runtime" || specifier === "react/jsx-dev-runtime") {
+        return { url: `file://${stubDir}/jsx.mjs`, shortCircuit: true };
+      }
+      if (specifier === "react-native") return { url: `file://${stubDir}/rn.mjs`, shortCircuit: true };
+      if (specifier === "@getpaseo/plugin/client/ui") return { url: `file://${stubDir}/ui.mjs`, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+  t.after(async () => {
+    hooks.deregister();
+    await fs.rm(stubDir, { recursive: true, force: true });
+  });
+
+  const { TaskFlowSidebar } = await import("../client/sidebar/TaskFlowSidebar");
+  const palette = {
+    dark: false,
+    background: "#ffffff",
+    surface: "#f8fafc",
+    foreground: "#111111",
+    muted: "#666666",
+    idle: "#9ca3af",
+    running: "#268ae0",
+    accent: "#2563eb",
+    accentForeground: "#ffffff",
+    hover: "#f4f4f5",
+    pressed: "#e4e4e7",
+    selected: "#dbeafe",
+    guide: "#d4d4d8",
+    danger: "#dc2626",
+    warning: "#d97706",
+    success: "#16a34a",
+    worktrees: ["#3b6fd4"],
+  };
+
+  type VNode = { type?: unknown; props?: Record<string, unknown> };
+  const flattenStyle = (style: unknown): Record<string, unknown> => {
+    if (!style) return {};
+    if (Array.isArray(style)) return Object.assign({}, ...style.map(flattenStyle));
+    if (typeof style === "function") return flattenStyle(style({ pressed: false }));
+    if (typeof style === "object") return style as Record<string, unknown>;
+    return {};
+  };
+  const findNodes = (
+    node: unknown,
+    predicate: (el: VNode) => boolean,
+    parent?: VNode,
+    out: Array<{ node: VNode; parent?: VNode }> = [],
+  ): Array<{ node: VNode; parent?: VNode }> => {
+    if (Array.isArray(node)) {
+      for (const child of node) findNodes(child, predicate, parent, out);
+      return out;
+    }
+    if (!node || typeof node !== "object") return out;
+    const el = node as VNode;
+    if (predicate(el)) out.push({ node: el, parent });
+    if (el.props && "children" in el.props) {
+      findNodes(el.props.children, predicate, el, out);
+    }
+    return out;
+  };
+  const collectText = (node: unknown): string[] => {
+    if (typeof node === "string") return [node];
+    if (typeof node === "number") return [String(node)];
+    if (Array.isArray(node)) return node.flatMap(collectText);
+    if (node && typeof node === "object" && (node as VNode).props?.children !== undefined) {
+      return collectText((node as VNode).props!.children);
+    }
+    return [];
+  };
+
+  const renderModel = buildTaskFlowModel({
+    workspaces: [
+      makeWs("ws-bot-mix", {
+        kind: "directory",
+        directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-render",
+        background: true,
+        botName: "值班助手",
+        externalBadges: [{ pluginId: "melos-hub", label: "BAOX-5555 · 联调中", tone: "info" }],
+      }),
+      makeWs("ws-normal-sel", {
+        kind: "worktree",
+        branch: "feat/normal-sel",
+        title: "普通工作区卡",
+      }),
+    ],
+    agentsByWorkspaceKey: new Map([
+      [
+        keyOf("ws-bot-mix"),
+        [
+          makeAgent("ag-bot-watch", "ws-bot-mix", {
+            status: "running",
+            title: "BAOX-1001 · 理赔链路排查",
+            metadata: { "melos.issueIdentifier": "baox-1001" },
+            lastActivityAt: new Date(NOW_MS - 120_000).toISOString(),
+          }),
+          makeAgent("ag-daily-idle-issue", "ws-bot-mix", {
+            status: "idle",
+            title: "同步上线窗口",
+            lastActivityAt: new Date(NOW_MS - 10_000).toISOString(),
+          }),
+          makeAgent("ag-daily-running-issue", "ws-bot-mix", {
+            status: "running",
+            title: "排查日常问题",
+            metadata: { [TASK_TRACK_META_KEY]: "daily" },
+            lastActivityAt: new Date(NOW_MS - 120_000).toISOString(),
+          }),
+        ],
+      ],
+      [
+        keyOf("ws-normal-sel"),
+        [makeAgent("ag-normal", "ws-normal-sel", { status: "idle", title: "常规主会话" })],
+      ],
+    ]),
+    multiRepoByWorkspaceKey: new Map(),
+    nowMs: NOW_MS,
+  });
+
+  // 补一条无 issueIdentifier 的日常会话
+  const dailyNoIssueItem = {
+    key: `${keyOf("ws-plain")}:ag-daily-no-issue`,
+    workspaceId: "ws-plain",
+    hostId: HOST,
+    agentId: "ag-daily-no-issue",
+    title: "写周报草稿",
+    dailyCategory: "weekly_report" as const,
+    botName: "周报助手",
+    status: "idle" as const,
+    statusTone: "muted" as const,
+    statusLabel: "可续聊",
+    relativeTime: "5m 前",
+    updatedAtMs: NOW_MS - 300_000,
+  };
+  const renderModelWithNoIssue = {
+    ...renderModel,
+    dailyItems: [...renderModel.dailyItems, dailyNoIssueItem],
+    totalDailyItems: renderModel.totalDailyItems + 1,
+  };
+
+  const renderWith = (activeWorkspaceKey: string | null, activeAgentKey: string | null) =>
+    TaskFlowSidebar({
+      model: renderModelWithNoIssue,
+      activeWorkspaceKey,
+      activeAgentKey,
+      palette,
+      onSubmitNewRequirement: async () => true,
+      onOpenCard: () => {},
+      onSwitchToRepos: () => {},
+    });
+
+  // 用正确的 activeAgentKey = host:agent 渲染时，per-session 卡边框和背景必须为选中色
+  const selectedTree = renderWith(keyOf("ws-normal-sel"), keyOf("ag-bot-watch"));
+  const findCardShellStyle = (tree: unknown, testId: string) => {
+    const pressable = findNodes(tree, (el) => el.props?.testID === testId)[0];
+    assert.ok(pressable, `未找到卡片 Pressable ${testId}`);
+    const shell = findNodes(
+      tree,
+      (el) =>
+        el.type === "View" &&
+        findNodes(el, (child) => child.props?.testID === testId).length > 0 &&
+        flattenStyle(el.props?.style).borderWidth === 1,
+    ).at(-1);
+    assert.ok(shell, `未找到卡片外壳 View ${testId}`);
+    return flattenStyle(shell.node.props?.style);
+  };
+  const perSelectedStyle = findCardShellStyle(
+    selectedTree,
+    "task-flow-card-ws-bot-mix-ag-bot-watch",
+  );
+  assert.equal(perSelectedStyle.borderColor, palette.accent);
+  assert.equal(perSelectedStyle.backgroundColor, palette.selected);
+
+  const normalSelectedStyle = findCardShellStyle(selectedTree, "task-flow-card-ws-normal-sel");
+  assert.equal(normalSelectedStyle.borderColor, palette.accent);
+  assert.equal(normalSelectedStyle.backgroundColor, palette.selected);
+
+  // 用旧错误格式 host:workspace:agent 作为 activeAgentKey 时，per-session 卡不得高亮
+  const wrongKeyTree = renderWith(keyOf("ws-other"), `${keyOf("ws-bot-mix")}:ag-bot-watch`);
+  const perWrongStyle = findCardShellStyle(wrongKeyTree, "task-flow-card-ws-bot-mix-ag-bot-watch");
+  assert.equal(perWrongStyle.borderColor, palette.guide);
+  assert.equal(perWrongStyle.backgroundColor, palette.hover);
+  const normalUnselectedStyle = findCardShellStyle(wrongKeyTree, "task-flow-card-ws-normal-sel");
+  assert.equal(normalUnselectedStyle.borderColor, palette.guide);
+
+  // P2-1: 日常项同时渲染单号、相对时间与 Bot 名/状态，且无重复时间、窄栏有 maxWidth 保护
+  const idleIssueRow = findNodes(
+    selectedTree,
+    (el) => el.props?.testID === "task-flow-daily-item-ag-daily-idle-issue",
+  )[0]?.node;
+  assert.ok(idleIssueRow);
+  const idleTexts = collectText(idleIssueRow);
+  assert.equal(idleTexts.includes("BAOX-5555"), true);
+  assert.equal(idleTexts.includes("值班助手"), true);
+  assert.equal(idleTexts.filter((s) => s === "刚刚").length, 1);
+  const issueBadgeNode = findNodes(
+    idleIssueRow,
+    (el) => el.props?.testID === "task-flow-daily-issue-ag-daily-idle-issue",
+  )[0]?.node;
+  const timeBadgeNode = findNodes(
+    idleIssueRow,
+    (el) => el.props?.testID === "task-flow-daily-time-ag-daily-idle-issue",
+  )[0]?.node;
+  assert.equal(issueBadgeNode?.props?.numberOfLines, 1);
+  assert.equal(timeBadgeNode?.props?.numberOfLines, 1);
+  const rightBox = findNodes(
+    idleIssueRow,
+    (el) => flattenStyle(el.props?.style).maxWidth === "42%",
+  )[0]?.node;
+  assert.ok(rightBox, "右侧单号/时间容器须设置 maxWidth: 42% 防止窄栏溢出");
+
+  const runningIssueRow = findNodes(
+    selectedTree,
+    (el) => el.props?.testID === "task-flow-daily-item-ag-daily-running-issue",
+  )[0]?.node;
+  assert.ok(runningIssueRow);
+  const runningTexts = collectText(runningIssueRow);
+  assert.equal(runningTexts.includes("BAOX-5555"), true);
+  assert.equal(runningTexts.includes("回复中"), true);
+  assert.equal(runningTexts.filter((s) => s === "2m 前").length, 1);
+
+  const noIssueRow = findNodes(
+    selectedTree,
+    (el) => el.props?.testID === "task-flow-daily-item-ag-daily-no-issue",
+  )[0]?.node;
+  assert.ok(noIssueRow);
+  const noIssueTexts = collectText(noIssueRow);
+  assert.equal(noIssueTexts.includes("周报助手"), true);
+  assert.equal(noIssueTexts.filter((s) => s === "5m 前").length, 1);
+  assert.equal(
+    findNodes(noIssueRow, (el) => el.props?.testID === "task-flow-daily-issue-ag-daily-no-issue")
+      .length,
+    0,
+  );
 });

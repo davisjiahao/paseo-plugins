@@ -4,6 +4,8 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { BotEntry } from "../../shared/bots-teams";
 import {
   filterTaskFlowModel,
+  isPerSessionTaskFlowCard,
+  isTaskFlowCardSelected,
   stripLeadingIssueIdentifier,
   type TaskFlowCard,
   type TaskFlowDailyItem,
@@ -197,7 +199,8 @@ export function TaskFlowSidebar({
   };
 
   const renderRdCard = (card: TaskFlowCard, dimmed = false) => {
-    const isSelected = activeWorkspaceKey === card.key;
+    const isPerSessionCard = isPerSessionTaskFlowCard(card);
+    const isSelected = isTaskFlowCardSelected(card, activeWorkspaceKey, activeAgentKey);
     const cardToneColor = resolveToneColor(card.statusTone, palette);
     const hasMultiSessions = card.sessions.length >= 2;
     const sessionsExpanded = hasSearchQuery || !collapsedMultiSessions[card.key];
@@ -221,7 +224,11 @@ export function TaskFlowSidebar({
         <View style={[styles.cardAccentBar, { backgroundColor: cardToneColor }]} />
         <View style={styles.cardInner}>
           <Pressable
-            testID={`task-flow-card-${card.workspaceId}`}
+            testID={
+              isPerSessionCard
+                ? `task-flow-card-${card.workspaceId}-${card.targetAgentId}`
+                : `task-flow-card-${card.workspaceId}`
+            }
             accessibilityRole="button"
             accessibilityLabel={`${displayTitle}，${card.statusText}`}
             onPress={() => onOpenCard(card)}
@@ -772,10 +779,28 @@ export function TaskFlowSidebar({
                             {metaTag}
                           </Text>
                         </View>
-                        {item.relativeTime ? (
-                          <Text numberOfLines={1} style={[styles.dailyRowTime, { color: palette.muted }]}>
-                            {item.relativeTime}
-                          </Text>
+                        {item.issueIdentifier || item.relativeTime ? (
+                          <View style={styles.dailyRowRight}>
+                            {item.issueIdentifier ? (
+                              <Text
+                                testID={`task-flow-daily-issue-${item.agentId}`}
+                                numberOfLines={1}
+                                ellipsizeMode="tail"
+                                style={[styles.dailyRowTime, { color: palette.muted }]}
+                              >
+                                {item.issueIdentifier}
+                              </Text>
+                            ) : null}
+                            {item.relativeTime ? (
+                              <Text
+                                testID={`task-flow-daily-time-${item.agentId}`}
+                                numberOfLines={1}
+                                style={[styles.dailyRowTime, { color: palette.muted }]}
+                              >
+                                {item.relativeTime}
+                              </Text>
+                            ) : null}
+                          </View>
                         ) : null}
                       </Pressable>
                     );
@@ -1240,9 +1265,17 @@ const styles = StyleSheet.create({
   dailyRowMeta: {
     fontSize: 10,
   },
+  dailyRowRight: {
+    alignItems: "flex-end",
+    justifyContent: "center",
+    gap: 1,
+    flexShrink: 0,
+    maxWidth: "42%",
+  },
   dailyRowTime: {
     fontSize: 10,
-    flexShrink: 0,
+    maxWidth: "100%",
+    flexShrink: 1,
   },
   dailyEmptyText: {
     fontSize: 11,

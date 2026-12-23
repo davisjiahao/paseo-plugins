@@ -6096,11 +6096,6 @@ export function MultiRepoSidebar({
     async (bot: BotEntry, options?: { readonly dailyCategory?: DailyCategory }) => {
       if (openingChat) return;
       const agentDailyCategory: DailyCategory = options?.dailyCategory ?? "bot";
-      const wsDailyCategory: DailyCategory =
-        agentDailyCategory === "weekly_report" &&
-        /周报|weekly/i.test(`${bot.name} ${bot.subtitle ?? ""}`)
-          ? "weekly_report"
-          : "bot";
       // 1. 优先复用宿主列表中已存在的该 Bot 专属工作区（含受管 background 工作区，按 bot.workspaceDir 精确匹配）
       const normalizedBotDir = bot.workspaceDir ? normalizeFsPath(bot.workspaceDir) : "";
       const matchedWs = normalizedBotDir
@@ -6175,20 +6170,10 @@ export function MultiRepoSidebar({
         const wsHandle = targetWorkspaceRef
           ? paseo.workspaces.ref(targetWorkspaceRef)
           : paseo.workspaces.ref(targetWorkspaceId);
-        // 按 Bot 配置的默认归属轨道写入双轨元数据（显式日常快捷入口仍归 daily；兼容旧宿主降级）
+        // 新会话轨道仅写入 agent metadata（via buildBotSessionCreateOptions），绝不改写共享 Bot 工作区 metadata 污染历史会话
         const targetTrack: TaskTrack = options?.dailyCategory
           ? "daily"
           : (bot.defaultTrack ?? "daily");
-        if (targetTrack === "rd") {
-          await setWorkspaceMetadataSafely(wsHandle, {
-            [TASK_TRACK_META_KEY]: "rd",
-          });
-        } else {
-          await setWorkspaceMetadataSafely(wsHandle, {
-            [TASK_TRACK_META_KEY]: "daily",
-            [DAILY_CATEGORY_META_KEY]: wsDailyCategory,
-          });
-        }
         // 省略 title，交由 Paseo 在发送首条消息后自动命名会话
         const created = await wsHandle.agents.create(
           buildBotSessionCreateOptions(providerModel, agentDailyCategory, targetTrack),
@@ -6266,12 +6251,12 @@ export function MultiRepoSidebar({
         }
         await queryClient.invalidateQueries({ queryKey: BOTS_TEAMS_QUERY_KEY });
         toast.show(
-          `已将「${res.bot.name}」归属轨道切至${nextTrack === "rd" ? "研发任务流" : "快捷对话"}`,
+          `已将「${res.bot.name}」新会话默认轨道切至${nextTrack === "rd" ? "研发任务流" : "快捷对话"}`,
           { variant: "info" },
         );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        toast.show(`更新归属轨道失败: ${message}`, { variant: "error" });
+        toast.show(`更新新会话默认轨道失败: ${message}`, { variant: "error" });
       } finally {
         if (isMountedRef.current) {
           setUpdatingBotTrack(false);
