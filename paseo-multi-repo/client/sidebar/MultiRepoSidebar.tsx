@@ -417,6 +417,7 @@ interface SidebarAgentItem extends AgentLike {
   readonly ref: AgentRef;
   readonly createdAt: string;
   readonly lastActivityAt: string; // 改动原因：投影 SDK 会话最近活跃时间供最近活跃排序复用；业务背景：侧栏可配置排序；影响范围：MultiRepoSidebar
+  readonly archivedAt?: string | null;
 }
 
 // 改动原因：拆分多仓必含 meta 目标与统一操作菜单目标类型；业务背景：允许 ActionMenu 同时服务多仓、1-repo 聚合工作区与普通单仓/worktree（meta === null）；影响范围：MultiRepoSidebar.tsx
@@ -5158,6 +5159,7 @@ export function MultiRepoSidebar({
         attentionReason: a.attentionReason,
         parentAgent: a.parentAgent ? { id: a.parentAgent.id, key: a.parentAgent.key, hostId: a.parentAgent.hostId } : null,
         parentAgentId: a.parentAgentId,
+        archivedAt: (a as { archivedAt?: string | null }).archivedAt ?? null,
         labels: a.labels,
         metadata: a.metadata,
         createdAt: a.createdAt,
