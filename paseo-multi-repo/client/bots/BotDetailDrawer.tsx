@@ -22,7 +22,6 @@ export interface BotDetailDrawerProps {
 
 const SOURCE_LABEL: Record<BotEntry["source"], string> = {
   "paseo-bots": "机器人插件",
-  "personal-assistants": "个人助手",
   local: "本地配置",
 };
 

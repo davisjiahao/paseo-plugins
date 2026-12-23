@@ -1,4 +1,4 @@
-import type { BotEntry, TeamEdge, TeamEntry } from "../../shared/bots-teams";
+import type { BotEntry } from "../../shared/bots-teams";
 import {
   normalizeFsPath,
   resolveBotWorkspaceDisplayName,
@@ -7,6 +7,8 @@ import {
   type UnifiedWorkspaceEntry,
   type WorkspaceLike,
 } from "./sidebar-model";
+
+export const BOTS_TEAMS_QUERY_KEY = ["multi-repo", "bots-teams"] as const;
 
 export interface BotSessionItem<
   W extends WorkspaceLike = WorkspaceLike,
@@ -96,15 +98,12 @@ export function matchBotForWorkspace<W extends WorkspaceLike>(
   const wsDir = normalizeFsPath(workspace.directory || workspace.projectRootPath || "");
   const wsBotName = resolveBotWorkspaceDisplayName(workspace)?.toLowerCase() ?? "";
 
-  // 1. 优先按托管目录精确匹配（含本地 bots/<botId>、paseo-bots、personal-assistants）
+  // 1. 优先按托管目录精确匹配（含本地 bots/<botId> 与 paseo-bots）
   for (const bot of bots) {
     if (bot.workspaceDir && wsDir && normalizeFsPath(bot.workspaceDir) === wsDir) {
       return bot;
     }
     if (bot.paseoBotsId && wsDir.endsWith(`/paseo-bots/shared/Bots/${bot.paseoBotsId}`)) {
-      return bot;
-    }
-    if (bot.personalAssistantId && wsDir.endsWith(`/personal-assistants/bots/${bot.personalAssistantId}/workspace`)) {
       return bot;
     }
   }
@@ -120,7 +119,7 @@ export function matchBotForWorkspace<W extends WorkspaceLike>(
  * V3 Bots 会话归属模型：
  * - 「工作区」Tab 彻底移除独立「自由对话」分组，所有 `.paseo-chat`（`chatEntries`）历史与运行中会话
  *   100% 无损归属到置顶主 Bot「总控调度台」的会话桶；
- * - 其他各 Bot 仍严格聚合属于自己的独立工作目录会话（按 `bot.workspaceDir` 精确匹配、以及 `paseo-bots` / `personal-assistants` 目录匹配），绝不串台；
+ * - 其他各 Bot 仍严格聚合属于自己的独立工作目录会话（按 `bot.workspaceDir` 精确匹配、以及 `paseo-bots` 目录匹配），绝不串台；
  * - 支持额外扫描 `extraWorkspaceEntries`（消费侧传入的本地 Bot 目录工作区，如 `<paseoHome>/plugin-data/paseo-multi-repo/bots/<botId>`）。
  */
 export function buildEffectiveBotsAndSessions<W extends WorkspaceLike, A extends AgentLike>({
@@ -199,7 +198,7 @@ export function buildEffectiveBotsAndSessions<W extends WorkspaceLike, A extends
     }
   };
 
-  // 1. 归属受管 Bots 工作区下的会话（paseo-bots / personal-assistants）
+  // 1. 归属受管 Bots 工作区下的会话（paseo-bots）
   for (const entry of botsEntries) {
     pushEntryToBot(entry, true, false);
   }
@@ -251,62 +250,6 @@ export function buildEffectiveBotsAndSessions<W extends WorkspaceLike, A extends
     activeBotId,
     sessionsByBotId,
     totalMigratedFreeChatSessions,
-  };
-}
-
-export interface TeamTopologyNode {
-  readonly botId: string;
-  readonly name: string;
-  readonly subtitle: string;
-  readonly badgeText: string;
-  readonly accentColor: string;
-  readonly isLead: boolean;
-  readonly roleLabel: string;
-  readonly incomingCount: number;
-  readonly outgoingCount: number;
-}
-
-export interface TeamTopologyGraph {
-  readonly leadNode: TeamTopologyNode | null;
-  readonly memberNodes: readonly TeamTopologyNode[];
-  readonly edges: readonly TeamEdge[];
-}
-
-/** 为主区「图谱」Tab 计算结构化拓扑节点与有向边（不塞在侧栏）。 */
-export function deriveTeamTopology(
-  team: TeamEntry,
-  bots: readonly BotEntry[],
-): TeamTopologyGraph {
-  const botMap = new Map(bots.map((b) => [b.id, b]));
-  const incoming = new Map<string, number>();
-  const outgoing = new Map<string, number>();
-  for (const edge of team.edges) {
-    outgoing.set(edge.fromBotId, (outgoing.get(edge.fromBotId) ?? 0) + 1);
-    incoming.set(edge.toBotId, (incoming.get(edge.toBotId) ?? 0) + 1);
-  }
-
-  const allNodes: TeamTopologyNode[] = team.memberBotIds.map((botId, idx) => {
-    const bot = botMap.get(botId);
-    const isLead = team.leadBotId ? team.leadBotId === botId : idx === 0;
-    return {
-      botId,
-      name: bot?.name ?? `成员 ${idx + 1}`,
-      subtitle: bot?.subtitle ?? "协同执行",
-      badgeText: bot?.badgeText || (bot?.name ?? "B").slice(0, 2),
-      accentColor: bot?.accentColor ?? "#4F8EF7",
-      isLead,
-      roleLabel: isLead ? "队长 / 协调" : "执行成员",
-      incomingCount: incoming.get(botId) ?? 0,
-      outgoingCount: outgoing.get(botId) ?? 0,
-    };
-  });
-
-  const leadNode = allNodes.find((n) => n.isLead) ?? allNodes[0] ?? null;
-  const memberNodes = allNodes.filter((n) => n.botId !== leadNode?.botId);
-  return {
-    leadNode,
-    memberNodes,
-    edges: team.edges,
   };
 }
 

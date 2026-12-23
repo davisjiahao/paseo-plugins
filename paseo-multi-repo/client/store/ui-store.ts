@@ -22,7 +22,7 @@ export const MAX_REVIEW_CONTEXT_LINE_LENGTH = 300; // 单行压缩截断保护�
 
 export type DiffViewMode = "unified" | "split";
 
-/** Task-First 焊点 1B：侧栏视图模式（`"tasks"` 纯任务流 / `"repos"` 既有仓库树 + Bots/小队）。 */
+/** Task-First 焊点 1B：侧栏视图模式（`"tasks"` 纯任务流 / `"repos"` 既有仓库树 + Bots）。 */
 export type SidebarViewMode = "tasks" | "repos";
 
 /** MRW-001：单仓工作区隔离模式枚举，持久化记住用户最近选择的单仓打开方式（DEC-MRW001-06）。 */

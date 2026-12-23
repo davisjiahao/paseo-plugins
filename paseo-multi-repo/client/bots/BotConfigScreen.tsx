@@ -6,8 +6,7 @@ import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { listBotsAndTeamsRpc, updateBotRpc } from "../../shared/bots-teams";
 import { createAtriumPalette } from "../sidebar/atrium-primitives";
-import { resolveBotFullConfigTarget } from "../sidebar/bots-teams-model";
-import { BOTS_TEAMS_QUERY_KEY } from "./TeamWorkspaceScreen";
+import { BOTS_TEAMS_QUERY_KEY, resolveBotFullConfigTarget } from "../sidebar/bots-teams-model";
 
 /**
  * 安全调用宿主外链打开器：统一以 `Promise.resolve().then(...)` 守卫，

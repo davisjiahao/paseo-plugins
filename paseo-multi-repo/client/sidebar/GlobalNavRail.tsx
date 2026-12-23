@@ -145,7 +145,7 @@ export function GlobalNavRail({
           {hoveredKey === "__workspace__" ? (
             <RailTooltip
               testID="global-nav-tooltip-__workspace__"
-              text="工作台（Bots · 小队 · 工作区）"
+              text="工作台（Bots · 工作区）"
               rect={hoveredRect}
               palette={palette}
             />

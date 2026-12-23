@@ -70,6 +70,9 @@ export function CreateBotModal({
     >
       <Modal.Content>
         <View testID="create-bot-modal" style={{ gap: 12, paddingVertical: 4 }}>
+          <Text style={{ color: palette.muted, fontSize: 12, lineHeight: 17 }}>
+            新建后将直接由 @oliexe/paseo-bots 托管，可在完整配置页继续管理记忆、技能、MCP 与例行任务。
+          </Text>
           <View style={{ gap: 4 }}>
             <Text style={{ color: palette.foreground, fontSize: 12, fontWeight: "600" }}>名称 *</Text>
             <TextInput

@@ -243,7 +243,7 @@ const tanstackStubUrl = writeTempStub(
     "    return { data: { self: { serverId: 'host-1' }, hosts: [{ serverId: 'host-1' }] }, status: 'success' };",
     "  }",
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('bots-teams')) {",
-    "    return { data: { bots: [], teams: [{ id: 'team-1', name: '质量小队', description: '', instructions: '', leadBotId: null, memberBotIds: ['bot-system-dispatcher'], topologyMode: 'hub-spoke', edges: [], source: 'local', archived: false, createdAt: '', updatedAt: '' }], runs: [], sourcesDetected: { paseoBots: false, personalAssistants: false, localStore: false } }, status: 'success' };",
+    "    return { data: { bots: [], sourcesDetected: { paseoBots: false, localStore: false } }, status: 'success' };",
     "  }",
     "  return { data: { workspaces: state.multiRepoList ?? [] }, status: 'success' };",
     "}",
@@ -956,9 +956,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
             },
             snapshot: {
               bots: [],
-              teams: [],
-              runs: [],
-              sourcesDetected: { paseoBots: false, personalAssistants: false, localStore: false },
+              sourcesDetected: { paseoBots: false, localStore: false },
             },
           }),
           "multi_repo.pre_upgrade_check": async () => makePrecheck("ws-ord-1"),
@@ -1093,18 +1091,12 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         assertNavOrder("openAgent:ag-bot-new-1", "#3 总控调度台新建会话");
         resetCounts();
 
-        // #4: V4 同列不分 Tab，直接点击小队卡片进入主区小队工作台
+        // #4: 确认小队区块已彻底移除，不再渲染 sidebar-teams-section
         assert.equal(
-          mounted.getNodes().find((n) => n.type === "Pressable" && n.props.testID === "sidebar-tab-teams"),
+          mounted.getNodes().find((n) => n.props.testID === "sidebar-teams-section"),
           undefined,
-          "V4 统一工作台已移除 sidebar-tab-teams Tab",
+          "侧栏必须彻底移除小队区块",
         );
-        const openTeamBtn = findButtonByExactLabel(mounted.getNodes(), "打开小队 质量小队");
-        assert.ok(openTeamBtn, "同列统一工作台必须直接渲染「打开小队 质量小队」卡片");
-        (openTeamBtn.props.onPress as () => void)();
-        assert.deepEqual(screens[0], { screenId: indexMod.TEAM_WORKSPACE_SCREEN_ID, params: { teamId: "team-1" } });
-        assertNavOrder("openScreen:default", "#4 小队主区");
-        resetCounts();
 
         // #5: 项目分组头「+」真实按钮
         (findButtonByExactLabel(mounted.getNodes(), "在 普通服务 新建工作区")!.props.onPress as (e: unknown) => void)({ stopPropagation() {} });
