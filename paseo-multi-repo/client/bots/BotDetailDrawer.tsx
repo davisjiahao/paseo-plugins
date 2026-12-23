@@ -1,6 +1,6 @@
 import { Pressable, Text, View } from "react-native";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
-import type { BotEntry } from "../../shared/bots-teams";
+import type { BotDefaultTrack, BotEntry } from "../../shared/bots-teams";
 import type { AtriumPalette } from "../sidebar/atrium-primitives";
 import { resolveBotFullConfigTarget } from "../sidebar/bots-teams-model";
 
@@ -11,6 +11,8 @@ export interface BotDetailDrawerProps {
   readonly sessionCount: number;
   readonly migratedCount: number;
   readonly palette: AtriumPalette;
+  readonly updatingTrack?: boolean;
+  readonly onChangeDefaultTrack?: (bot: BotEntry, nextTrack: BotDefaultTrack) => Promise<void> | void;
   readonly onClose: () => void;
   readonly onNewSession: (bot: BotEntry) => void;
   readonly onOpenLatestSession?: (bot: BotEntry) => void;
@@ -37,6 +39,8 @@ export function BotDetailDrawer({
   sessionCount,
   migratedCount,
   palette,
+  updatingTrack = false,
+  onChangeDefaultTrack,
   onClose,
   onNewSession,
   onOpenLatestSession,
@@ -159,6 +163,70 @@ export function BotDetailDrawer({
                 </Text>
               </View>
             ) : null}
+          </View>
+
+          {/* 归属轨道本地配置：仅落盘本地 botOverrides / 本地 store，绝不回写外部插件 bots.json */}
+          <View style={{ gap: 6 }}>
+            <Text style={{ color: palette.muted, fontSize: 11, fontWeight: "600" }}>
+              侧栏归属轨道
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {(
+                [
+                  { value: "daily" as const, label: "快捷对话（默认）", icon: "MessageSquareText" },
+                  { value: "rd" as const, label: "研发任务流", icon: "Layers" },
+                ] as const
+              ).map((option) => {
+                const currentTrack: BotDefaultTrack = bot.defaultTrack ?? "daily";
+                const selected = currentTrack === option.value;
+                return (
+                  <Pressable
+                    key={option.value}
+                    testID={`bot-drawer-track-${option.value}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`设置 ${bot.name} 归属轨道为 ${option.label}`}
+                    accessibilityState={{ selected, disabled: updatingTrack || !onChangeDefaultTrack }}
+                    disabled={updatingTrack || !onChangeDefaultTrack || selected}
+                    onPress={() => void onChangeDefaultTrack?.(bot, option.value)}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minWidth: 118,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 5,
+                      minHeight: 34,
+                      paddingHorizontal: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: selected ? palette.accent : palette.guide,
+                      backgroundColor: pressed
+                        ? palette.pressed
+                        : selected
+                          ? palette.selected
+                          : palette.hover,
+                      opacity: updatingTrack ? 0.6 : 1,
+                    })}
+                  >
+                    <Icon
+                      name={option.icon}
+                      size={12}
+                      color={selected ? palette.accent : palette.muted}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: selected ? palette.foreground : palette.muted,
+                        fontSize: 12,
+                        fontWeight: selected ? "600" : "500",
+                      }}
+                    >
+                      {option.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
 
           {/* 常驻指令摘要 */}

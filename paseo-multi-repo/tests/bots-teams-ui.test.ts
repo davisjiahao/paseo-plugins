@@ -1324,7 +1324,138 @@ test("V5 Batch 3 纯 Orca 无框纵向双行 Bots 排版与移动端回归：零
   );
   assert.match(
     sidebarSrc,
-    /wsHandle\.agents\.create\(\s*buildBotSessionCreateOptions\(providerModel,\s*agentDailyCategory\),?\s*\)/,
+    /wsHandle\.agents\.create\(\s*buildBotSessionCreateOptions\(providerModel,\s*agentDailyCategory(?:,\s*targetTrack)?\),?\s*\)/,
   );
   assert.match(sidebarSrc, /borderWidth:\s*0,/);
+});
+
+test("Bot defaultTrack 持久化与隔离红线：外部 paseo-bots 仅写本地 botOverrides 绝不改写 bots.json", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "paseo-bots-default-track-"));
+  try {
+    const pbDir = join(tempHome, "plugin-settings", "paseo-bots");
+    await mkdir(pbDir, { recursive: true });
+    const pbPath = join(pbDir, "bots.json");
+    const initialPbContent = JSON.stringify(
+      {
+        version: 3,
+        values: {
+          bots: [
+            {
+              id: "bot-dispatcher01",
+              name: "总控调度台",
+              title: "自动派发任务",
+              description: "",
+              soul: "你是总控",
+              avatar: { seed: "bot-dispatcher01", style: "sprout", palette: null, shape: "rounded", imageUrl: null },
+              hostId: null,
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              modeId: "full-access",
+              thinkingOptionId: "high",
+              memory: true,
+              mcpServerIds: [],
+              alwaysAllow: [],
+              skillIds: [],
+              apps: [],
+              appRules: {},
+              voice: { name: null, readReplies: false },
+              contactBots: "allow",
+              routines: [],
+              playbooks: [],
+              cwd: null,
+              chatWorkspace: "background",
+              notify: "chats",
+              pinned: true,
+              archived: false,
+              createdAt: "2026-12-20T00:00:00.000Z",
+              updatedAt: "2026-12-20T00:00:00.000Z",
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    );
+    await writeFile(pbPath, initialPbContent, "utf8");
+
+    // 1. 更新外部 Bot defaultTrack -> "rd"，外部 bots.json 必须字节完全不变
+    const { bot: updatedDisp, snapshot: snapAfterRd } = await updateBotEntry(
+      { id: "bot-dispatcher01", defaultTrack: "rd" },
+      { paseoHome: tempHome },
+    );
+    assert.equal(updatedDisp.defaultTrack, "rd");
+    assert.equal(
+      snapAfterRd.bots.find((b) => b.id === "bot-dispatcher01")?.defaultTrack,
+      "rd",
+    );
+    assert.equal(
+      await readFile(pbPath, "utf8"),
+      initialPbContent,
+      "修改外部 Bot defaultTrack 绝不得改写外部 paseo-bots/bots.json",
+    );
+
+    // 2. 新建 paseo-bots Bot 指定 defaultTrack="rd" 时，bots.json 不得写入 defaultTrack，读取快照仍透出 "rd"
+    const { bot: createdPbBot } = await createLocalBot(
+      { name: "研发值班 Bot", subtitle: "排障", defaultTrack: "rd" },
+      { paseoHome: tempHome },
+    );
+    assert.equal(createdPbBot.defaultTrack, "rd");
+    const pbAfterCreate = JSON.parse(await readFile(pbPath, "utf8")) as {
+      values: { bots: Array<Record<string, unknown>> };
+    };
+    const rawCreated = pbAfterCreate.values.bots.find((b) => b.id === createdPbBot.id);
+    assert.ok(rawCreated);
+    assert.equal("defaultTrack" in rawCreated, false, "外部 bots.json 不得包含 defaultTrack 字段");
+
+    // 3. 本地回退存储（无 bots.json）创建与切换 defaultTrack 往返一致，畸形 override 自动清洗不崩溃
+    const localOnlyHome = await mkdtemp(join(tmpdir(), "paseo-bots-local-track-"));
+    try {
+      const { bot: localBot } = await createLocalBot(
+        { name: "本地研发 Bot", defaultTrack: "rd" },
+        { paseoHome: localOnlyHome },
+      );
+      assert.equal(localBot.defaultTrack, "rd");
+
+      const { bot: switchedDaily } = await updateBotEntry(
+        { id: localBot.id, defaultTrack: "daily" },
+        { paseoHome: localOnlyHome },
+      );
+      assert.equal(switchedDaily.defaultTrack, "daily");
+
+      // 注入畸形 defaultTrack 到 botOverrides，读取必须清洗且不崩溃
+      const localStorePath = join(localOnlyHome, "plugin-data", "paseo-multi-repo", "bots-teams.json");
+      const rawStore = JSON.parse(await readFile(localStorePath, "utf8")) as Record<string, unknown>;
+      rawStore.botOverrides = {
+        [localBot.id]: { defaultTrack: "invalid-track" },
+      };
+      await writeFile(localStorePath, JSON.stringify(rawStore, null, 2), "utf8");
+      const reloaded = await loadBotsAndTeamsSnapshot({ paseoHome: localOnlyHome });
+      assert.ok(reloaded.bots.some((b) => b.id === localBot.id));
+    } finally {
+      await rm(localOnlyHome, { recursive: true, force: true });
+    }
+
+    // 4. matchBotForWorkspace 兼容 Bots/bots 目录大小写，确保能命中并注入真实 Bot 名
+    const { matchBotForWorkspace } = await import("../client/sidebar/bots-teams-model");
+    const matched = matchBotForWorkspace(
+      {
+        id: "wks_dd63c8cd9e102e68",
+        hostId: "local",
+        directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/bots/bot-dispatcher01",
+        kind: "directory",
+        name: "bot-dispatcher01",
+        title: null,
+        branch: null,
+        indicator: "done",
+        diffStat: null,
+        createdAt: "2026-12-23T00:00:00.000Z",
+      },
+      snapAfterRd.bots,
+    );
+    assert.equal(matched?.id, "bot-dispatcher01");
+    assert.equal(matched?.name, "总控调度台");
+    assert.equal(matched?.defaultTrack, "rd");
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
 });

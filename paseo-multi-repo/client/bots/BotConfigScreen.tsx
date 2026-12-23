@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as pluginClient from "@getpaseo/plugin/client";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { listBotsAndTeamsRpc, updateBotRpc } from "../../shared/bots-teams";
+import { listBotsAndTeamsRpc, updateBotRpc, type BotDefaultTrack } from "../../shared/bots-teams";
 import { createAtriumPalette } from "../sidebar/atrium-primitives";
 import { BOTS_TEAMS_QUERY_KEY, resolveBotFullConfigTarget } from "../sidebar/bots-teams-model";
 
@@ -57,6 +57,7 @@ export function BotConfigScreen({ params, theme, host, layout }: PluginScreenPro
   const [instructions, setInstructions] = useState("");
   const [provider, setProvider] = useState("");
   const [model, setModel] = useState("");
+  const [defaultTrack, setDefaultTrack] = useState<BotDefaultTrack>("daily");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -66,7 +67,8 @@ export function BotConfigScreen({ params, theme, host, layout }: PluginScreenPro
     setInstructions(bot.instructions);
     setProvider(bot.provider ?? "");
     setModel(bot.model ?? "");
-  }, [bot?.id, bot?.updatedAt]);
+    setDefaultTrack(bot.defaultTrack ?? "daily");
+  }, [bot?.id, bot?.updatedAt, bot?.defaultTrack]);
 
   if (!bot) {
     return (
@@ -89,6 +91,7 @@ export function BotConfigScreen({ params, theme, host, layout }: PluginScreenPro
         instructions,
         provider: provider.trim(),
         model: model.trim(),
+        defaultTrack,
       });
       await queryClient.invalidateQueries({ queryKey: BOTS_TEAMS_QUERY_KEY });
       toast.show("已保存 Bot 配置", { variant: "info" });
@@ -236,6 +239,66 @@ export function BotConfigScreen({ params, theme, host, layout }: PluginScreenPro
               fontSize: 13,
             }}
           />
+        </View>
+      </View>
+
+      <View style={{ gap: 6 }}>
+        <Text style={{ color: palette.foreground, fontSize: 12, fontWeight: "600" }}>
+          侧栏归属轨道
+        </Text>
+        <Text style={{ color: palette.muted, fontSize: 11, lineHeight: 16 }}>
+          仅保存在本地配置层，绝不改写外部插件文件；单会话仍可按需覆盖轨道。
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          {(
+            [
+              { value: "daily" as const, label: "快捷对话（默认）", icon: "MessageSquareText" },
+              { value: "rd" as const, label: "研发任务流", icon: "Layers" },
+            ] as const
+          ).map((option) => {
+            const selected = defaultTrack === option.value;
+            return (
+              <Pressable
+                key={option.value}
+                testID={`bot-config-track-${option.value}`}
+                accessibilityRole="button"
+                accessibilityLabel={`归属轨道：${option.label}`}
+                accessibilityState={{ selected }}
+                onPress={() => setDefaultTrack(option.value)}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  minHeight: 34,
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: selected ? palette.accent : palette.guide,
+                  backgroundColor: pressed
+                    ? palette.pressed
+                    : selected
+                      ? palette.selected
+                      : palette.surface,
+                })}
+              >
+                <Icon
+                  name={option.icon}
+                  size={13}
+                  color={selected ? palette.accent : palette.muted}
+                />
+                <Text
+                  style={{
+                    color: selected ? palette.foreground : palette.muted,
+                    fontSize: 12,
+                    fontWeight: selected ? "600" : "500",
+                  }}
+                >
+                  {option.label}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
       </View>
 

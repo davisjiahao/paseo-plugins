@@ -16,3 +16,18 @@ if (!process.env.DCHAT_BRIDGE_ATTENTION_BRIDGE_DIR) {
     }
   });
 }
+
+// 测试环境隔离：严禁单测默认读取本机真实 ~/.paseo/plugin-data/smartspace-bridge/melos-watch-state.json
+if (!process.env.PASEO_MELOS_WATCH_STATE_HOME) {
+  const isolatedWatchHome = fs.mkdtempSync(
+    path.join(os.tmpdir(), "paseo-multi-repo-test-watch-home-"),
+  );
+  process.env.PASEO_MELOS_WATCH_STATE_HOME = isolatedWatchHome;
+  process.once("exit", () => {
+    try {
+      fs.rmSync(isolatedWatchHome, { recursive: true, force: true });
+    } catch {
+      // 忽略退出清理竞态
+    }
+  });
+}

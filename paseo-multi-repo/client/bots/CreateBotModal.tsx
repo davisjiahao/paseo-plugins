@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
+import type { BotDefaultTrack } from "../../shared/bots-teams";
 import type { AtriumPalette } from "../sidebar/atrium-primitives";
 
 const COLOR_CHOICES = ["#4F8EF7", "#2F9E66", "#D97706", "#7C3AED", "#0EA5E9", "#E11D48"] as const;
@@ -17,6 +18,7 @@ export interface CreateBotModalProps {
     readonly accentColor: string;
     readonly provider?: string;
     readonly model?: string;
+    readonly defaultTrack?: BotDefaultTrack;
   }) => Promise<void>;
 }
 
@@ -34,6 +36,7 @@ export function CreateBotModal({
   const [subtitle, setSubtitle] = useState("");
   const [instructions, setInstructions] = useState("");
   const [accentColor, setAccentColor] = useState<string>(COLOR_CHOICES[0]);
+  const [defaultTrack, setDefaultTrack] = useState<BotDefaultTrack>("daily");
   const [error, setError] = useState<string | null>(null);
 
   const handleConfirm = async () => {
@@ -49,11 +52,13 @@ export function CreateBotModal({
         subtitle: subtitle.trim(),
         instructions: instructions.trim(),
         accentColor,
+        defaultTrack,
       });
       setName("");
       setSubtitle("");
       setInstructions("");
       setAccentColor(COLOR_CHOICES[0]);
+      setDefaultTrack("daily");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -140,6 +145,66 @@ export function CreateBotModal({
                     }}
                   >
                     {selected ? <Icon name="Check" size={12} color="#FFFFFF" /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={{ gap: 6 }}>
+            <Text style={{ color: palette.foreground, fontSize: 12, fontWeight: "600" }}>
+              侧栏归属轨道
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {(
+                [
+                  { value: "daily" as const, label: "快捷对话（默认）", icon: "MessageSquareText" },
+                  { value: "rd" as const, label: "研发任务流", icon: "Layers" },
+                ] as const
+              ).map((option) => {
+                const selected = defaultTrack === option.value;
+                return (
+                  <Pressable
+                    key={option.value}
+                    testID={`create-bot-track-${option.value}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`新建 Bot 归属轨道：${option.label}`}
+                    accessibilityState={{ selected }}
+                    onPress={() => setDefaultTrack(option.value)}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minWidth: 118,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 5,
+                      minHeight: 34,
+                      paddingHorizontal: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: selected ? palette.accent : palette.guide,
+                      backgroundColor: pressed
+                        ? palette.pressed
+                        : selected
+                          ? palette.selected
+                          : palette.hover,
+                    })}
+                  >
+                    <Icon
+                      name={option.icon}
+                      size={12}
+                      color={selected ? palette.accent : palette.muted}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: selected ? palette.foreground : palette.muted,
+                        fontSize: 12,
+                        fontWeight: selected ? "600" : "500",
+                      }}
+                    >
+                      {option.label}
+                    </Text>
                   </Pressable>
                 );
               })}

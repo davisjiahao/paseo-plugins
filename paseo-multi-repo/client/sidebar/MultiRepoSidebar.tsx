@@ -21,6 +21,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  getMelosWatchBindingsRpc,
   listMultiRepoWorkspacesRpc,
   resolveGitProjectsRpc,
   retryPlanningSessionRpc,
@@ -99,9 +100,11 @@ import {
   DAILY_CATEGORY_META_KEY,
   TASK_TRACK_META_KEY,
   buildTaskFlowModel,
+  isManagedBotPathHint,
   mergeTaskFlowWorkspaces,
   type DailyCategory,
   type TaskFlowCard,
+  type TaskTrack,
 } from "../../shared/sidebar-task-flow";
 import { TaskFlowSidebar } from "./TaskFlowSidebar";
 import { BotsUnifiedSection } from "./BotsAndTeamsSidebarSection"; // V4：统一工作台单列（Bots + 项目工作区）
@@ -110,6 +113,7 @@ import {
   buildEffectiveBotsAndSessions,
   collectManagedBotWorkspaceDirs,
   isLocalManagedBotWorkspace,
+  matchBotForWorkspace,
   resolveBotFullConfigTarget,
 } from "./bots-teams-model"; // Bots 会话归属、本地目录隔离过滤、置顶排序与完整配置页路由模型
 import { BotDetailDrawer } from "../bots/BotDetailDrawer"; // 需求 5：Bot 详情抽屉（点击 ⋯ 打开）
@@ -117,6 +121,8 @@ import { CreateBotModal } from "../bots/CreateBotModal"; // 需求 4：Bots 标�
 import {
   createBotRpc,
   listBotsAndTeamsRpc,
+  updateBotRpc,
+  type BotDefaultTrack,
   type BotEntry,
 } from "../../shared/bots-teams";
 import {
@@ -3244,13 +3250,19 @@ export function MultiRepoWorkspaceSection({
 export function buildBotSessionCreateOptions(
   providerModel: string,
   dailyCategory: DailyCategory = "bot",
+  taskTrack: TaskTrack = "daily",
 ): {
   readonly config: { readonly provider: string };
-  readonly metadata: {
-    readonly [TASK_TRACK_META_KEY]: "daily";
-    readonly [DAILY_CATEGORY_META_KEY]: DailyCategory;
-  };
+  readonly metadata: Record<string, string>;
 } {
+  if (taskTrack === "rd") {
+    return {
+      config: { provider: providerModel },
+      metadata: {
+        [TASK_TRACK_META_KEY]: "rd",
+      },
+    };
+  }
   return {
     config: { provider: providerModel },
     metadata: {
@@ -4749,6 +4761,8 @@ export function MultiRepoSidebar({
   const startAiSessionPlanning = useRpc(startAiSessionPlanningRpc);
   const listBotsAndTeams = useRpc(listBotsAndTeamsRpc);
   const createBot = useRpc(createBotRpc);
+  const updateBot = useRpc(updateBotRpc);
+  const getMelosWatchBindings = useRpc(getMelosWatchBindingsRpc);
   const startingTaskFlowRef = useRef(false);
   const retryingPlanningKeysRef = useRef<Set<string>>(new Set());
   const queryClient = useQueryClient();
@@ -4762,6 +4776,7 @@ export function MultiRepoSidebar({
   });
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [drawerBot, setDrawerBot] = useState<BotEntry | null>(null);
+  const [updatingBotTrack, setUpdatingBotTrack] = useState(false);
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [submittingBot, setSubmittingBot] = useState(false);
   const handleSelectSortMode = useCallback( // 改动原因：定义工具栏排序菜单项选择处理器，立即关闭菜单并按平台分支保存偏好；业务背景：Web 写 ui-store、Native 复用 submitSidebarSort；影响范围：MultiRepoSidebar.tsx
@@ -5074,6 +5089,7 @@ export function MultiRepoSidebar({
     orderBy: ["createdAt", "desc"],
     groupBy: (w) => {
       const rawMeta = (w as { readonly metadata?: Readonly<Record<string, unknown>> }).metadata;
+      const externalBadges = extractExternalWorkspaceBadges(rawMeta);
       const taskFlowMeta: Record<string, string> = {};
       if (rawMeta) {
         for (const key of [
@@ -5113,6 +5129,7 @@ export function MultiRepoSidebar({
         lastPromptAt: w.lastPromptAt,
         background: true,
         parentWorkspace: w.parentWorkspace ? { id: w.parentWorkspace.id, key: w.parentWorkspace.key } : null,
+        ...(externalBadges.length > 0 ? { externalBadges } : {}),
         ...(hasTaskFlowMeta ? { metadata: taskFlowMeta } : {}),
       });
     },
@@ -5264,6 +5281,14 @@ export function MultiRepoSidebar({
     queryFn: () => listMultiRepoWorkspaces({ workspaceIds: currentHostWorkspaceIds }),
     enabled: Boolean(currentHostId) && currentHostWorkspaceIds.length > 0,
     staleTime: 60_000, // 已有顶层 watchTopologySubscription 实时失效缓存，延长 staleTime 减少焦点切换重复全量分页拉取
+  });
+
+  // 兜底只读投影本机 smartspace-bridge/melos-watch-state.json（fail-open，仅返回安全单号映射）
+  const melosWatchBindingsQuery = useQuery({
+    queryKey: ["multiRepo", "melosWatchBindings", currentHostId ?? "unknown"],
+    queryFn: () => getMelosWatchBindings({}),
+    enabled: Boolean(currentHostId),
+    staleTime: 30_000,
   });
 
   const multiRepoMap = useMemo(() => {
@@ -6113,14 +6138,23 @@ export function MultiRepoSidebar({
         const wsHandle = targetWorkspaceRef
           ? paseo.workspaces.ref(targetWorkspaceRef)
           : paseo.workspaces.ref(targetWorkspaceId);
-        // 显式写入双轨元数据到 Bot 工作区与新建会话（兼容旧宿主降级）
-        await setWorkspaceMetadataSafely(wsHandle, {
-          [TASK_TRACK_META_KEY]: "daily",
-          [DAILY_CATEGORY_META_KEY]: wsDailyCategory,
-        });
+        // 按 Bot 配置的默认归属轨道写入双轨元数据（显式日常快捷入口仍归 daily；兼容旧宿主降级）
+        const targetTrack: TaskTrack = options?.dailyCategory
+          ? "daily"
+          : (bot.defaultTrack ?? "daily");
+        if (targetTrack === "rd") {
+          await setWorkspaceMetadataSafely(wsHandle, {
+            [TASK_TRACK_META_KEY]: "rd",
+          });
+        } else {
+          await setWorkspaceMetadataSafely(wsHandle, {
+            [TASK_TRACK_META_KEY]: "daily",
+            [DAILY_CATEGORY_META_KEY]: wsDailyCategory,
+          });
+        }
         // 省略 title，交由 Paseo 在发送首条消息后自动命名会话
         const created = await wsHandle.agents.create(
-          buildBotSessionCreateOptions(providerModel, agentDailyCategory),
+          buildBotSessionCreateOptions(providerModel, agentDailyCategory, targetTrack),
         );
 
         refreshMultiRepoWorkspaces();
@@ -6169,6 +6203,7 @@ export function MultiRepoSidebar({
       readonly accentColor: string;
       readonly provider?: string;
       readonly model?: string;
+      readonly defaultTrack?: BotDefaultTrack;
     }) => {
       setSubmittingBot(true);
       try {
@@ -6182,6 +6217,31 @@ export function MultiRepoSidebar({
       }
     },
     [createBot, queryClient, toast],
+  );
+  const handleUpdateBotDefaultTrack = useCallback(
+    async (bot: BotEntry, nextTrack: BotDefaultTrack) => {
+      if (updatingBotTrack) return;
+      setUpdatingBotTrack(true);
+      try {
+        const res = await updateBot({ id: bot.id, defaultTrack: nextTrack });
+        if (isMountedRef.current) {
+          setDrawerBot((prev) => (prev && prev.id === bot.id ? res.bot : prev));
+        }
+        await queryClient.invalidateQueries({ queryKey: BOTS_TEAMS_QUERY_KEY });
+        toast.show(
+          `已将「${res.bot.name}」归属轨道切至${nextTrack === "rd" ? "研发任务流" : "快捷对话"}`,
+          { variant: "info" },
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        toast.show(`更新归属轨道失败: ${message}`, { variant: "error" });
+      } finally {
+        if (isMountedRef.current) {
+          setUpdatingBotTrack(false);
+        }
+      }
+    },
+    [queryClient, toast, updateBot, updatingBotTrack],
   );
   const handleOpenBotFullConfig = useCallback(
     (target: ReturnType<typeof resolveBotFullConfigTarget>, bot: BotEntry) => {
@@ -6300,19 +6360,48 @@ export function MultiRepoSidebar({
       multiRepoMap,
       agents,
     );
+    // 为受管 Bot 工作区注入真实 Bot 名与本地配置的 defaultTrack，避免副标签回退为「Bot」并支持按 Bot 切换轨道
+    const enrichedTaskFlowWorkspaces = mergedTaskFlowWorkspaces.map((ws) => {
+      const wsKey = toHostScopedKey(ws.hostId, ws.id);
+      const isManagedBot =
+        botsWorkspaceKeys.has(wsKey) ||
+        isManagedBotPathHint(ws.directory) ||
+        isManagedBotPathHint(ws.projectRootPath) ||
+        isLocalManagedBotWorkspace(ws, managedBotDirs);
+      const matchedBot = isManagedBot
+        ? matchBotForWorkspace(ws, effectiveBotsState.effectiveBots)
+        : null;
+      if (!matchedBot) return ws;
+      return {
+        ...ws,
+        botName: matchedBot.name,
+        ...(matchedBot.defaultTrack ? { botDefaultTrack: matchedBot.defaultTrack } : {}),
+      };
+    });
+    const melosWatchBindings = melosWatchBindingsQuery.data
+      ? {
+          byWorkspaceId: melosWatchBindingsQuery.data.byWorkspaceId,
+          byAgentId: melosWatchBindingsQuery.data.byAgentId,
+          hostId: currentHostId,
+        }
+      : undefined;
     return buildTaskFlowModel({
-      workspaces: mergedTaskFlowWorkspaces,
+      workspaces: enrichedTaskFlowWorkspaces,
       agentsByWorkspaceKey: taskFlowGroupedAgents,
       multiRepoByWorkspaceKey: multiRepoMap,
       chatWorkspaceKeys,
       botsWorkspaceKeys,
       managedBotDirs,
+      melosWatchBindings,
     });
   }, [
     agents,
     backgroundWorkspaces,
+    currentHostId,
+    effectiveBotsState.effectiveBots,
     localBotWorkspaceEntries,
     managedBotDirs,
+    melosWatchBindingsQuery.data,
     multiRepoMap,
     sidebarModel.botsEntries,
     sidebarModel.chatEntries,
@@ -6903,6 +6992,7 @@ export function MultiRepoSidebar({
               onStartNewChat={() => void handleNewChat({ dailyCategory: "quick_ask" })}
               onStartWeeklyReport={handleStartTaskFlowWeeklyReport}
               onNewBotSession={(bot) => void handleNewBotSession(bot)}
+              onOpenBotDrawer={setDrawerBot}
               onOpenDailyItem={(item) => handleOpenTaskFlowAgent(item.hostId, item.agentId)}
               onOpenCard={handleOpenTaskFlowCard}
               onOpenSession={(_card, session) =>
@@ -7896,6 +7986,8 @@ export function MultiRepoSidebar({
         sessionCount={drawerBot ? (effectiveBotsState.sessionsByBotId.get(drawerBot.id)?.sessions.length ?? 0) : 0}
         migratedCount={drawerBot ? (effectiveBotsState.sessionsByBotId.get(drawerBot.id)?.migratedCount ?? 0) : 0}
         palette={palette}
+        updatingTrack={updatingBotTrack}
+        onChangeDefaultTrack={handleUpdateBotDefaultTrack}
         onClose={() => setDrawerBot(null)}
         onNewSession={(b) => void handleNewBotSession(b)}
         onOpenLatestSession={(b) => {

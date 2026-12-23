@@ -98,12 +98,16 @@ export function matchBotForWorkspace<W extends WorkspaceLike>(
   const wsDir = normalizeFsPath(workspace.directory || workspace.projectRootPath || "");
   const wsBotName = resolveBotWorkspaceDisplayName(workspace)?.toLowerCase() ?? "";
 
-  // 1. 优先按托管目录精确匹配（含本地 bots/<botId> 与 paseo-bots）
+  // 1. 优先按托管目录精确匹配（含本地 bots/<botId> 与 paseo-bots，兼容 Bots/bots 目录大小写）
+  const wsDirLower = wsDir.toLowerCase();
   for (const bot of bots) {
     if (bot.workspaceDir && wsDir && normalizeFsPath(bot.workspaceDir) === wsDir) {
       return bot;
     }
-    if (bot.paseoBotsId && wsDir.endsWith(`/paseo-bots/shared/Bots/${bot.paseoBotsId}`)) {
+    if (
+      bot.paseoBotsId &&
+      wsDirLower.endsWith(`/paseo-bots/shared/bots/${bot.paseoBotsId.toLowerCase()}`)
+    ) {
       return bot;
     }
   }

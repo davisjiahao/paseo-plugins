@@ -623,13 +623,21 @@ test("5. TaskFlowSidebar 与 MultiRepoSidebar 零 HTML DOM 与关键双轨接线
   // 纯函数模块零 RN / Node 依赖
   assert.equal(/from\s+["'](?:react-native|node:|fs|path|os)/.test(sharedSrc), false);
 
-  // 零 HTML DOM
+  // 零 HTML DOM（覆盖 TaskFlowSidebar 及全部 Bot 配置入口）
   const htmlDomRegex =
     /<(?:div|span|button|input|textarea|select|form|table|tr|td|th|ul|li|p|a|img|h[1-6]|section|header|footer|nav)\b|window\.document|document\.createElement|innerHTML|dangerouslySetInnerHTML/;
   assert.equal(htmlDomRegex.test(taskFlowSrc), false, "TaskFlowSidebar 严禁使用 HTML DOM");
+  for (const botFile of ["BotConfigScreen.tsx", "BotDetailDrawer.tsx", "CreateBotModal.tsx"]) {
+    const botSrc = await fs.readFile(path.join(pluginRoot, "client", "bots", botFile), "utf8");
+    assert.equal(htmlDomRegex.test(botSrc), false, `${botFile} 严禁使用 HTML DOM`);
+    assert.equal(botSrc.includes("快捷对话（默认）"), true, `${botFile} 缺少「快捷对话（默认）」轨道选项`);
+    assert.equal(botSrc.includes("研发任务流"), true, `${botFile} 缺少「研发任务流」轨道选项`);
+  }
 
-  // 必备 testID 与交互文案
+  // 必备 testID 与交互文案（「日常助手 · Bots」已更名为「快捷对话 · Bots」）
+  assert.equal(taskFlowSrc.includes("日常助手"), false, "TaskFlowSidebar 不得残留旧文案「日常助手」");
   for (const required of [
+    "快捷对话 · Bots",
     'testID="task-flow-new-requirement-btn"',
     'testID="task-flow-new-chat-btn"',
     'testID="task-flow-search-input"',
@@ -644,6 +652,12 @@ test("5. TaskFlowSidebar 与 MultiRepoSidebar 零 HTML DOM 与关键双轨接线
   ]) {
     assert.equal(taskFlowSrc.includes(required), true, `TaskFlowSidebar 缺少 ${required}`);
   }
+
+  // MultiRepoSidebar 接线：Bot 真名/defaultTrack 注入与 melos-watch-state 兜底透传
+  assert.match(sidebarSrc, /matchBotForWorkspace\(ws,\s*effectiveBotsState\.effectiveBots\)/);
+  assert.match(sidebarSrc, /botDefaultTrack:\s*matchedBot\.defaultTrack/);
+  assert.match(sidebarSrc, /useRpc\(getMelosWatchBindingsRpc\)/);
+  assert.match(sidebarSrc, /melosWatchBindings,/);
 
   // MultiRepoSidebar 路由守卫：open_planning 必须先于 targetAgentId 分支（下线独立规划大屏后直入规划会话或失败恢复路径）
   const handlerStart = sidebarSrc.indexOf("const handleOpenTaskFlowCard = useCallback(");
@@ -1069,6 +1083,10 @@ test("8. P1-3 buildBotSessionCreateOptions 显式写入双轨元数据 + 视觉�
     config: { provider: "antigravity/gemini-4-neon" },
     metadata: { [TASK_TRACK_META_KEY]: "daily", [DAILY_CATEGORY_META_KEY]: "quick_ask" },
   });
+  assert.deepEqual(buildBotSessionCreateOptions("antigravity/gemini-4-neon", "bot", "rd"), {
+    config: { provider: "antigravity/gemini-4-neon" },
+    metadata: { [TASK_TRACK_META_KEY]: "rd" },
+  });
   assert.equal("title" in buildBotSessionCreateOptions("antigravity/gemini-4-neon", "weekly_report"), false);
 });
 
@@ -1193,4 +1211,253 @@ test("10. R3 回归：经 mergeTaskFlowWorkspaces + groupAgentsByWorkspace 保�
     /const\s+taskFlowGroupedAgents\s*=\s*groupAgentsByWorkspace\(\s*mergedTaskFlowWorkspaces,\s*multiRepoMap,\s*agents,\s*\)/,
   );
   assert.match(sidebarSrc, /agentsByWorkspaceKey:\s*taskFlowGroupedAgents/);
+});
+
+test("11. Bot defaultTrack 优先级边界 + 真名注入与路径脱敏 + 研发轨 Bot 零重复", () => {
+  // (a) 实测边界：bot-dispatcher01 旧 workspace.metadata["paseo.taskTrack"]="daily" 被 Bot 显式 defaultTrack="rd" 覆盖
+  const legacyDispatcherWs = makeWs("wks_dd63c8cd9e102e68", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-dispatcher01",
+    name: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-dispatcher01",
+    title: null,
+    background: true,
+    botName: "总控调度台",
+    botDefaultTrack: "rd",
+    metadata: { [TASK_TRACK_META_KEY]: "daily" },
+  });
+  assert.equal(
+    classifySidebarTaskTrack({ workspace: legacyDispatcherWs }),
+    "rd",
+    "Bot 显式 defaultTrack=rd 必须覆盖旧的 workspace.metadata['paseo.taskTrack']='daily'",
+  );
+
+  // (b) Agent 显式 paseo.taskTrack="daily" 反覆盖 Bot defaultTrack="rd"
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: legacyDispatcherWs,
+      agents: [
+        makeAgent("ag-override-daily", legacyDispatcherWs.id, {
+          metadata: { [TASK_TRACK_META_KEY]: "daily" },
+        }),
+      ],
+    }),
+    "daily",
+    "单个会话显式 paseo.taskTrack=daily 必须优先于 Bot defaultTrack=rd",
+  );
+
+  // (c) 未显式配置 defaultTrack 或保留默认 "daily" 的 Bot 不得破坏既有 workspace.metadata["paseo.taskTrack"]="rd"
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("ws-bot-unconfigured", {
+        kind: "directory",
+        directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-ass",
+        metadata: { [TASK_TRACK_META_KEY]: "rd" },
+      }),
+    }),
+    "rd",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("ws-bot-default-daily", {
+        kind: "directory",
+        directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-ass",
+        botDefaultTrack: "daily",
+        metadata: { [TASK_TRACK_META_KEY]: "rd" },
+      }),
+    }),
+    "rd",
+  );
+
+  // (d) buildTaskFlowModel：rd Bot 仅进 rdGroups 不在 dailyItems 重复，无 title 时回退真实 Bot 名且零路径泄露；daily Bot 副标签展示真实 Bot 名
+  const dailyBotWs = makeWs("ws-bot-ass", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-ass",
+    name: "bot-ass",
+    title: null,
+    background: true,
+    botName: "ass",
+  });
+  const pathSpoofBotWs = makeWs("ws-bot-path-spoof", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-spoof",
+    name: "bot-spoof",
+    title: "/Users/dev/private/dir",
+    background: true,
+    botName: "/Users/dev/private/bot",
+  });
+
+  const model = buildTaskFlowModel({
+    workspaces: [legacyDispatcherWs, dailyBotWs, pathSpoofBotWs],
+    agentsByWorkspaceKey: new Map([
+      [
+        keyOf(legacyDispatcherWs.id),
+        [makeAgent("ag-disp-unnamed", legacyDispatcherWs.id, { title: null, status: "running" })],
+      ],
+      [
+        keyOf(dailyBotWs.id),
+        [makeAgent("ag-ass-1", dailyBotWs.id, { title: "帮查一下值班表", status: "idle" })],
+      ],
+      [
+        keyOf(pathSpoofBotWs.id),
+        [makeAgent("ag-spoof-1", pathSpoofBotWs.id, { title: "/Users/dev/secret/file.ts", status: "idle" })],
+      ],
+    ]),
+    multiRepoByWorkspaceKey: new Map(),
+    nowMs: NOW_MS,
+  });
+
+  // rd Bot 不在 dailyItems 重复出现，且标题优先使用真实 Bot 名而非路径
+  assert.equal(model.dailyItems.some((item) => item.workspaceId === legacyDispatcherWs.id), false);
+  const aiWorking = model.rdGroups.find((g) => g.key === "ai_working")!.items;
+  const dispCard = aiWorking.find((c) => c.workspaceId === legacyDispatcherWs.id);
+  assert.ok(dispCard, "配置 defaultTrack=rd 的 Bot 必须进入研发任务流");
+  assert.equal(dispCard.title, "总控调度台");
+
+  // daily Bot 副标签稳定展示真实 Bot 名（ass）
+  const assItem = model.dailyItems.find((item) => item.agentId === "ag-ass-1");
+  assert.ok(assItem);
+  assert.equal(assItem.botName, "ass");
+
+  // 路径脱敏：绝不泄露本地路径
+  const spoofItem = model.dailyItems.find((item) => item.agentId === "ag-spoof-1");
+  assert.ok(spoofItem);
+  assert.equal(spoofItem.botName, undefined);
+  assert.equal(JSON.stringify(model).includes("/Users/"), false);
+});
+
+test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先级与去重及误识别负例", () => {
+  const wsFromBadge = makeWs("ws-ext-badge", {
+    kind: "directory",
+    directory: "/Users/dev/plain-folder",
+    title: "BAOX-8821 · 订单中心重构",
+    externalBadges: [{ pluginId: "melos-hub", label: "baox-8821 · 开发中", tone: "info" }],
+  });
+  const wsFromWatchWs = makeWs("ws-watch-id", {
+    kind: "directory",
+    directory: "/Users/dev/plain-watch",
+    title: "理赔审核提速",
+  });
+  const wsFromWatchAgent = makeWs("ws-watch-ag", {
+    kind: "directory",
+    directory: "/Users/dev/plain-watch-ag",
+    title: "CRM-302 列表导出",
+  });
+  const wsFromBranch = makeWs("ws-branch-only", {
+    kind: "worktree",
+    branch: "feat/baox-4321-sidebar",
+    title: "侧栏单号兜底",
+  });
+  const wsExplicitMelosPrefix = makeWs("ws-melos-prefix", {
+    kind: "directory",
+    directory: "/Users/dev/plain-prefix",
+    title: "[Melos] BAOX-6600 核保链路排查",
+  });
+  const wsPriorityCheck = makeWs("ws-priority", {
+    kind: "worktree",
+    branch: "feat/crm-555-low",
+    title: "优先级核验",
+    externalBadges: [{ pluginId: "melos-hub", label: "CRM-444 · 徽标", tone: "info" }],
+    metadata: { "melos.issueIdentifier": "CRM-222" },
+  });
+  // 负例：非单号 externalBadge、普通快捷对话含 ABC-123、rd 工作区通用名称 ws-100/feat/p1-2
+  const wsBadBadge = makeWs("ws-bad-badge", {
+    kind: "directory",
+    directory: "/Users/dev/plain-bad-badge",
+    title: "普通日常讨论",
+    externalBadges: [
+      { pluginId: "melos-hub", label: "Melos 同步中", tone: "neutral" },
+      { pluginId: "other-plugin", label: "BAOX-9999", tone: "info" },
+    ],
+  });
+  const wsDailyWithCode = makeWs("ws-daily-code", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo-chat",
+    title: "自由对话",
+  });
+  const wsRdGenericName = makeWs("ws-100", {
+    kind: "worktree",
+    name: "ws-100",
+    branch: "feat/p1-2-fix",
+    title: "重构脚手架",
+  });
+
+  const melosWatchBindings = {
+    byWorkspaceId: {
+      "ws-watch-id": "baox-9001",
+      "ws-priority": "CRM-500",
+    },
+    byAgentId: {
+      "ag-watch-1": "crm-302",
+    },
+    hostId: HOST,
+  };
+
+  // 跨 Host watch_state 不得误匹配
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: { ...wsFromWatchWs, hostId: "other-host" },
+      melosWatchBindings,
+    }),
+    "daily",
+  );
+
+  const model = buildTaskFlowModel({
+    workspaces: [
+      wsFromBadge,
+      wsFromWatchWs,
+      wsFromWatchAgent,
+      wsFromBranch,
+      wsExplicitMelosPrefix,
+      wsPriorityCheck,
+      wsBadBadge,
+      wsDailyWithCode,
+      wsRdGenericName,
+    ],
+    agentsByWorkspaceKey: new Map([
+      [keyOf(wsFromBadge.id), [makeAgent("ag-b1", wsFromBadge.id)]],
+      [keyOf(wsFromWatchWs.id), [makeAgent("ag-w1", wsFromWatchWs.id)]],
+      [keyOf(wsFromWatchAgent.id), [makeAgent("ag-watch-1", wsFromWatchAgent.id)]],
+      [keyOf(wsFromBranch.id), [makeAgent("ag-br1", wsFromBranch.id)]],
+      [keyOf(wsExplicitMelosPrefix.id), [makeAgent("ag-mp1", wsExplicitMelosPrefix.id)]],
+      [keyOf(wsPriorityCheck.id), [makeAgent("ag-pr1", wsPriorityCheck.id)]],
+      [keyOf(wsBadBadge.id), [makeAgent("ag-bb1", wsBadBadge.id, { title: "帮润色一段文案" })]],
+      [keyOf(wsDailyWithCode.id), [makeAgent("ag-dc1", wsDailyWithCode.id, { title: "ABC-123 怎么写周报" })]],
+      [keyOf(wsRdGenericName.id), [makeAgent("ag-gn1", wsRdGenericName.id)]],
+    ]),
+    multiRepoByWorkspaceKey: new Map([
+      [keyOf(wsPriorityCheck.id), makeMeta({ melosIssueIdentifier: "CRM-111" })],
+    ]),
+    melosWatchBindings,
+    nowMs: NOW_MS,
+  });
+
+  const allRdCards = model.rdGroups.flatMap((g) => [...g.items, ...g.cooledItems]);
+  const cardByWs = new Map(allRdCards.map((c) => [c.workspaceId, c]));
+
+  // externalBadges["melos-hub"] 识别并去重标题
+  assert.equal(cardByWs.get("ws-ext-badge")?.issueIdentifier, "BAOX-8821");
+  assert.equal(cardByWs.get("ws-ext-badge")?.rightTag, "BAOX-8821");
+  assert.equal(cardByWs.get("ws-ext-badge")?.title, "订单中心重构");
+
+  // watch_state workspaceId & agentId 均归 rd 并补齐大写单号
+  assert.equal(cardByWs.get("ws-watch-id")?.issueIdentifier, "BAOX-9001");
+  assert.equal(cardByWs.get("ws-watch-ag")?.issueIdentifier, "CRM-302");
+  assert.equal(cardByWs.get("ws-watch-ag")?.title, "列表导出");
+
+  // branch 高置信与 [Melos] 前缀识别
+  assert.equal(cardByWs.get("ws-branch-only")?.issueIdentifier, "BAOX-4321");
+  assert.equal(cardByWs.get("ws-melos-prefix")?.issueIdentifier, "BAOX-6600");
+  assert.equal(cardByWs.get("ws-melos-prefix")?.title, "核保链路排查");
+
+  // 优先级：multiRepoMeta > metadata > externalBadges > watch_state > branch
+  assert.equal(cardByWs.get("ws-priority")?.issueIdentifier, "CRM-111");
+
+  // 负例：非单号 badge 与普通快捷对话中的 ABC-123 必须留在 daily，不得误判 rd
+  assert.equal(cardByWs.has("ws-bad-badge"), false);
+  assert.equal(cardByWs.has("ws-daily-code"), false);
+  assert.equal(model.dailyItems.some((item) => item.agentId === "ag-dc1"), true);
+  assert.equal(model.dailyItems.some((item) => item.agentId === "ag-bb1"), true);
+
+  // 负例：ws-100 / feat/p1-2 不得误提取伪单号
+  assert.equal(cardByWs.get("ws-100")?.issueIdentifier, undefined);
 });

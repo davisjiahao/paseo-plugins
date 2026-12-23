@@ -27,6 +27,7 @@ export interface TaskFlowSidebarProps {
   readonly onStartNewChat?: () => void;
   readonly onStartWeeklyReport?: () => void;
   readonly onNewBotSession?: (bot: BotEntry) => void;
+  readonly onOpenBotDrawer?: (bot: BotEntry) => void;
   readonly onOpenDailyItem?: (item: TaskFlowDailyItem) => void;
   readonly onOpenCard: (card: TaskFlowCard) => void;
   readonly onOpenSession?: (card: TaskFlowCard, session: TaskFlowSessionRow) => void;
@@ -84,6 +85,7 @@ export function TaskFlowSidebar({
   onStartNewChat,
   onStartWeeklyReport,
   onNewBotSession,
+  onOpenBotDrawer,
   onOpenDailyItem,
   onOpenCard,
   onOpenSession,
@@ -525,7 +527,7 @@ export function TaskFlowSidebar({
 
       <View testID="task-flow-scroll-region" style={styles.scrollRegion}>
         <ScrollView style={styles.listScroll} contentContainerStyle={styles.listContent}>
-        {/* 可折叠「日常助手 · Bots」区 */}
+        {/* 可折叠「快捷对话 · Bots」区 */}
         <View
           testID="task-flow-daily-section"
           style={[
@@ -536,7 +538,7 @@ export function TaskFlowSidebar({
           <Pressable
             testID="task-flow-daily-toggle-btn"
             accessibilityRole="button"
-            accessibilityLabel={`${isDailyExpanded ? "收起" : "展开"}日常助手与 Bots`}
+            accessibilityLabel={`${isDailyExpanded ? "收起" : "展开"}快捷对话与 Bots`}
             disabled={hasSearchQuery}
             onPress={() => setDailyCollapsed((prev) => !prev)}
             style={({ pressed }) => [
@@ -555,7 +557,7 @@ export function TaskFlowSidebar({
                 numberOfLines={1}
                 style={[styles.groupTitle, { color: palette.foreground }]}
               >
-                日常助手 · Bots
+                快捷对话 · Bots
               </Text>
               <View
                 style={[
@@ -656,35 +658,58 @@ export function TaskFlowSidebar({
                     </Text>
                   ) : (
                     bots.map((bot) => (
-                      <Pressable
-                        key={bot.id}
-                        testID={`task-flow-bot-item-${bot.id}`}
-                        accessibilityRole="button"
-                        accessibilityLabel={`与 ${bot.name} 开启新会话`}
-                        disabled={openingChat}
-                        onPress={() => {
-                          setBotsPickerOpen(false);
-                          onNewBotSession?.(bot);
-                        }}
-                        style={({ pressed }) => [
-                          styles.botItemRow,
-                          pressed ? { backgroundColor: palette.pressed } : null,
-                        ]}
-                      >
-                        <Icon name="Bot" size={11} color={palette.accent} />
-                        <Text
-                          numberOfLines={1}
-                          ellipsizeMode="tail"
-                          style={[styles.botItemTitle, { color: palette.foreground }]}
+                      <View key={bot.id} style={styles.botItemShell}>
+                        <Pressable
+                          testID={`task-flow-bot-item-${bot.id}`}
+                          accessibilityRole="button"
+                          accessibilityLabel={`与 ${bot.name} 开启新会话`}
+                          disabled={openingChat}
+                          onPress={() => {
+                            setBotsPickerOpen(false);
+                            onNewBotSession?.(bot);
+                          }}
+                          style={({ pressed }) => [
+                            styles.botItemRow,
+                            pressed ? { backgroundColor: palette.pressed } : null,
+                          ]}
                         >
-                          {bot.name}
-                        </Text>
-                        {bot.badgeText ? (
-                          <Text numberOfLines={1} style={[styles.botItemBadge, { color: palette.muted }]}>
-                            {bot.badgeText}
+                          <Icon name="Bot" size={11} color={palette.accent} />
+                          <Text
+                            numberOfLines={1}
+                            ellipsizeMode="tail"
+                            style={[styles.botItemTitle, { color: palette.foreground }]}
+                          >
+                            {bot.name}
                           </Text>
+                          {bot.defaultTrack === "rd" ? (
+                            <Text numberOfLines={1} style={[styles.botItemBadge, { color: palette.accent }]}>
+                              研发流
+                            </Text>
+                          ) : bot.badgeText ? (
+                            <Text numberOfLines={1} style={[styles.botItemBadge, { color: palette.muted }]}>
+                              {bot.badgeText}
+                            </Text>
+                          ) : null}
+                        </Pressable>
+                        {onOpenBotDrawer ? (
+                          <Pressable
+                            testID={`task-flow-bot-config-${bot.id}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={`配置 ${bot.name} 归属轨道与详情`}
+                            hitSlop={6}
+                            onPress={() => {
+                              setBotsPickerOpen(false);
+                              onOpenBotDrawer(bot);
+                            }}
+                            style={({ pressed }) => [
+                              styles.botItemConfigBtn,
+                              pressed ? { backgroundColor: palette.pressed } : null,
+                            ]}
+                          >
+                            <Icon name="MoreHorizontal" size={11} color={palette.muted} />
+                          </Pressable>
                         ) : null}
-                      </Pressable>
+                      </View>
                     ))
                   )}
                 </View>
@@ -692,7 +717,7 @@ export function TaskFlowSidebar({
 
               {visibleDailyItems.length === 0 ? (
                 <Text style={[styles.dailyEmptyText, { color: palette.muted }]}>
-                  {hasSearchQuery ? "无匹配的日常对话" : "暂无日常对话，点上方快捷入口开聊"}
+                  {hasSearchQuery ? "无匹配的快捷对话" : "暂无快捷对话，点上方快捷入口开聊"}
                 </Text>
               ) : (
                 <View style={styles.dailyList}>
@@ -762,7 +787,7 @@ export function TaskFlowSidebar({
                 <Pressable
                   testID="task-flow-daily-expand-all-btn"
                   accessibilityRole="button"
-                  accessibilityLabel={dailyShowAll ? "收起部分日常对话" : "展开全部日常对话"}
+                  accessibilityLabel={dailyShowAll ? "收起部分快捷对话" : "展开全部快捷对话"}
                   onPress={() => setDailyShowAll((prev) => !prev)}
                   style={({ pressed }) => [
                     styles.inlineToggleBtn,
@@ -776,7 +801,7 @@ export function TaskFlowSidebar({
                   />
                   <Text style={[styles.inlineToggleText, { color: palette.muted }]}>
                     {dailyShowAll
-                      ? "收起日常对话"
+                      ? "收起快捷对话"
                       : `展开全部（${visibleModel.dailyItems.length} 条）`}
                   </Text>
                 </Pressable>
@@ -1153,7 +1178,14 @@ const styles = StyleSheet.create({
     gap: 2,
     minWidth: 0,
   },
+  botItemShell: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    minWidth: 0,
+  },
   botItemRow: {
+    flex: 1,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -1162,6 +1194,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 4,
     minWidth: 0,
+  },
+  botItemConfigBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 5,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   botItemTitle: {
     flex: 1,
