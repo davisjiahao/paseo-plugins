@@ -91,14 +91,16 @@ export async function persistWorkspaceMetaWithRollback(
   nextMeta: MultiRepoMeta,
   actionLabel: string,
   beforeMirrorWrite?: () => void | Promise<void>,
+  extraPatch?: Record<string, unknown>,
+  rollbackExtraPatch?: Record<string, unknown>,
 ): Promise<void> {
-  await handle.setMetadata({ multiRepo: nextMeta });
+  await handle.setMetadata({ multiRepo: nextMeta, ...(extraPatch ?? {}) });
   try {
     await beforeMirrorWrite?.();
     await writeMetaMirrorFile(prevMeta.rootDir, nextMeta);
   } catch (err) {
     try {
-      await handle.setMetadata({ multiRepo: prevMeta });
+      await handle.setMetadata({ multiRepo: prevMeta, ...(rollbackExtraPatch ?? {}) });
     } catch (rollbackErr) {
       throw new Error(
         `${actionLabel} 写入镜像失败 (${formatErrorMessage(err)})，且补偿回滚远端 metadata 失败 (${formatErrorMessage(rollbackErr)})；工作区元数据可能不一致`,

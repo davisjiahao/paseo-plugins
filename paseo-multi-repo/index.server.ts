@@ -40,6 +40,7 @@ import {
   abandonEmptyWorkspaceRpc, // MRA-002：放弃未建仓空多仓工作区 RPC
   unlockPlanningSessionRpc, // 跳过拉仓并原子解锁当前规划会话 RPC
   retryPlanningSessionRpc, // MRA-002：重试失败的规划或开发 Lead 会话 RPC
+  recommendMelosProjectRpc, // Task-First Wave 1：开工确认卡推荐 Melos 项目只读 RPC
   watchPlanningProgressSubscription, // MRA-002：规划态与建仓进度实时订阅
 } from "./shared/rpc";
 import {
@@ -87,6 +88,7 @@ import {
   watchPlanningProgress,
 } from "./server/ai-session-planning";
 import { ClaimBridgeError, startClaimBridge } from "./server/claim-bridge";
+import { recommendMelosProject } from "./server/melos-kickoff-client";
 import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 改动原因：引入 Phase 2 单仓写操作与跨仓批量提交处理器；业务背景：接入服务端 RPC 路由；影响范围：index.server.ts
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
 import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
@@ -495,6 +497,7 @@ export default function contribute(server: PluginServerContext) {
       return await approveAndCommitPlan(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
         registry: planningRegistry,
         index: multiRepoIndex,
+        notifications: server.notifications,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "提交后台建仓失败");
@@ -520,6 +523,7 @@ export default function contribute(server: PluginServerContext) {
       return await abandonEmptyWorkspace(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
         registry: planningRegistry,
         index: multiRepoIndex,
+        notifications: server.notifications,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "放弃空多仓失败");
@@ -533,6 +537,7 @@ export default function contribute(server: PluginServerContext) {
       return await unlockPlanningSession(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
         registry: planningRegistry,
         index: multiRepoIndex,
+        notifications: server.notifications,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "解锁规划会话失败");
@@ -550,6 +555,23 @@ export default function contribute(server: PluginServerContext) {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "重试会话失败");
       throw new Error(redactSecrets(msg));
+    }
+  });
+
+  // Task-First Wave 1：开工确认卡自动推荐 Melos 项目（fail-open，异常时返回 available=false 不阻断开工）
+  handleRpc(recommendMelosProjectRpc, async (input) => {
+    try {
+      return await recommendMelosProject(input);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "推荐 Melos 项目失败");
+      return {
+        available: false,
+        recommendedProjectAlias: null,
+        confidence: "none" as const,
+        matchedRepos: [],
+        availableProjects: [],
+        reason: redactSecrets(msg),
+      };
     }
   });
 

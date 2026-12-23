@@ -2380,4 +2380,203 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     const upgradeModalSrc = fs.readFileSync(UPGRADE_MODAL_PATH, "utf8");
     assert.match(upgradeModalSrc, /try\s*\{\s*onEnterNewWorkspace/, "UpgradeToMultiRepoModal.tsx handleEnterWorkspace 必须独立 try/catch onEnterNewWorkspace");
   });
+
+  await t.test("TC-W2-MOB-390: TaskFlowSidebar 全任务行与新需求按钮均经 navigateAndDismiss 且移动端零重复建区入口", async () => {
+    type SidebarViewFn = (props: PluginSidebarViewProps) => unknown;
+    let capturedSidebarView: SidebarViewFn | null = null;
+    const screens: Array<{ screenId: string; params?: Record<string, string> }> = [];
+    const panels: Array<{ panelId: string; opts?: Record<string, unknown> }> = [];
+
+    const fakeClient = {
+      addSettingsScreen: () => () => {},
+      addScreen: () => () => {},
+      addSidebarView: (def: { Component: SidebarViewFn }) => {
+        capturedSidebarView = def.Component;
+        return () => {};
+      },
+      addSidebarHeaderItem: () => () => {},
+      addCommandCenterItem: () => () => {},
+      addWorkspacePanel: () => () => {},
+      openScreen: (input: { screenId: string; params?: Record<string, string> }) => {
+        screens.push(input);
+      },
+      openPanel: (panelId: string, opts?: Record<string, unknown>) => {
+        panels.push({ panelId, opts });
+      },
+    } as unknown as PluginClientContext;
+    indexMod.default(fakeClient);
+    assert.ok(capturedSidebarView, "必须注册 MultiRepoSidebarView");
+    const SidebarView: SidebarViewFn = capturedSidebarView;
+
+    const matrix = [
+      { layout: { platform: "android", compact: true } as const, expectedDismiss: 1, mobileOrCompact: true },
+      { layout: { platform: "ios", compact: true } as const, expectedDismiss: 1, mobileOrCompact: true },
+      { layout: { platform: "web", compact: true } as const, expectedDismiss: 1, mobileOrCompact: true },
+      { layout: { platform: "android", compact: false } as const, expectedDismiss: 1, mobileOrCompact: true },
+      { layout: { platform: "ios", compact: false } as const, expectedDismiss: 1, mobileOrCompact: true },
+      { layout: { platform: "web", compact: false } as const, expectedDismiss: 0, mobileOrCompact: false },
+    ];
+
+    try {
+      uiStoreMod.setSidebarViewMode("tasks");
+
+      for (const row of matrix) {
+        // 1. 移动端/紧凑态下头部快捷建区入口必须返回 null，杜绝与 TaskFlowSidebar 顶部「新需求」按钮重复渲染
+        const headerProps = {
+          currentScreen: null,
+          openScreen: () => {},
+          layout: row.layout,
+          host: { id: "host-1", label: "Local" },
+        } as unknown as Parameters<typeof indexMod.CreateMultiRepoSidebarHeaderItem>[0];
+        const createHeaderEl = indexMod.CreateMultiRepoSidebarHeaderItem(headerProps);
+        const aiCreateHeaderEl = indexMod.AiCreateMultiRepoSidebarHeaderItem(headerProps);
+        if (row.mobileOrCompact) {
+          assert.equal(createHeaderEl, null, `${row.layout.platform}/${row.layout.compact} 必须隐藏 CreateMultiRepoSidebarHeaderItem`);
+          assert.equal(aiCreateHeaderEl, null, `${row.layout.platform}/${row.layout.compact} 必须隐藏 AiCreateMultiRepoSidebarHeaderItem`);
+        } else {
+          assert.ok(createHeaderEl, "Web 宽屏保留 CreateMultiRepoSidebarHeaderItem");
+          assert.ok(aiCreateHeaderEl, "Web 宽屏保留 AiCreateMultiRepoSidebarHeaderItem");
+        }
+
+        // 2. 构造覆盖 3 类点击目标的任务流数据：open_agent(ws-multi-1)、open_planning(ws-plan-only)、open_workspace(ws-1repo-1)
+        const data = makeSidebarFixtureData();
+        const wsPlanOnly = {
+          id: "ws-plan-only",
+          hostId: "host-1",
+          projectId: "proj-plan",
+          project: { key: "host-1:proj-plan" },
+          projectDisplayName: "规划待确认",
+          projectRootPath: "/repos/plan",
+          directory: "/repos/plan",
+          kind: "directory",
+          name: "规划待确认任务",
+          title: "规划待确认任务",
+          branch: null,
+          indicator: "idle",
+          diffStat: null,
+          createdAt: "2026-12-01T10:05:00.000Z",
+          ref: { kind: "workspace", key: "host-1:ws-plan-only", hostId: "host-1", id: "ws-plan-only" },
+        };
+        data.rawWorkspaces.push(wsPlanOnly as never);
+        data.multiRepoList.push({
+          workspaceId: "ws-plan-only",
+          meta: {
+            ...makeMeta("plan-only"),
+            planningPhase: "proposal_ready",
+            pendingPlan: {
+              planVersion: 1,
+              summary: "等待确认建仓方案",
+              repos: [],
+              warnings: [],
+              externalLinkBlocked: false,
+              updatedAt: "2026-12-01T10:06:00.000Z",
+            },
+          },
+        } as never);
+
+        (globalThis as Record<string, unknown>)[DATA_KEY] = data;
+        (globalThis as Record<string, unknown>)[TOAST_KEY] = { show: () => {} };
+        (globalThis as Record<string, unknown>)[QUERY_CLIENT_KEY] = { invalidateQueries: async () => {} };
+        (globalThis as Record<string, unknown>)[RPC_KEY] = {};
+        (globalThis as Record<string, unknown>)[PASEO_KEY] = {
+          hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [{ serverId: "host-1" }] }) },
+          providers: { snapshot: async () => ({ entries: [] }) },
+          config: { get: async () => ({ config: {} }) },
+        };
+
+        let dismissCount = 0;
+        const openedAgents: string[] = [];
+        const openedWorkspaces: string[] = [];
+        screens.length = 0;
+        panels.length = 0;
+
+        const mounted = mountWithHarness<PluginSidebarViewProps>(
+          SidebarView,
+          {
+          theme: TEST_THEME as PluginSidebarViewProps["theme"],
+          layout: row.layout,
+          active: { workspace: null, agent: null },
+          navigation: {
+            openProject: () => {},
+            openWorkspace: (ref: { id: string }) => {
+              openedWorkspaces.push(ref.id);
+            },
+            openAgent: (ref: { id: string }) => {
+              openedAgents.push(ref.id);
+            },
+            openTerminal: () => {},
+          },
+          dismiss: () => {
+            dismissCount += 1;
+          },
+        } as unknown as PluginSidebarViewProps);
+
+        try {
+          const nodes: RenderedNode[] = mounted.getNodes();
+
+          // tasks 模式下严禁同时渲染 repos 工具栏的「新建工作区」「AI 建区」重复按钮
+          assert.equal(findButtonByExactLabel(nodes, "新建工作区"), undefined, "tasks 模式不得渲染重复的「新建工作区」按钮");
+          assert.equal(findButtonByExactLabel(nodes, "AI 建区"), undefined, "tasks 模式不得渲染重复的「AI 建区」按钮");
+
+          // (A) 点击「新需求（免选工作区）」按钮 -> openScreen(entry=ai) 且 dismiss 精确匹配 expectedDismiss
+          const newReqBtn = nodes.find((n) => n.type === "Pressable" && n.props.testID === "task-flow-new-requirement-btn");
+          assert.ok(newReqBtn, "tasks 模式必须渲染唯一的 task-flow-new-requirement-btn");
+          dismissCount = 0;
+          screens.length = 0;
+          (newReqBtn.props.onPress as () => void)();
+          assert.equal(screens.length, 1);
+          assert.equal(screens[0]?.params?.entry, "ai");
+          assert.equal(
+            dismissCount,
+            row.expectedDismiss,
+            `${row.layout.platform}/${row.layout.compact} 点击新需求按钮 dismiss 次数应为 ${row.expectedDismiss}`,
+          );
+
+          // (B) 点击 open_agent 卡片（ws-multi-1）-> openAgent 且 dismiss 精确匹配 expectedDismiss
+          const agentCard = nodes.find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-multi-1");
+          assert.ok(agentCard, "应渲染 ws-multi-1 任务卡片");
+          dismissCount = 0;
+          openedAgents.length = 0;
+          (agentCard.props.onPress as () => void)();
+          assert.equal(openedAgents.length, 1);
+          assert.equal(
+            dismissCount,
+            row.expectedDismiss,
+            `${row.layout.platform}/${row.layout.compact} 点击 agent 任务卡片 dismiss 次数应为 ${row.expectedDismiss}`,
+          );
+
+          // (C) 点击 open_planning 卡片（ws-plan-only）-> openScreen/openPanel 且 dismiss 精确匹配 expectedDismiss
+          const planCard = nodes.find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-plan-only");
+          assert.ok(planCard, "应渲染 ws-plan-only 规划待确认卡片");
+          dismissCount = 0;
+          screens.length = 0;
+          panels.length = 0;
+          (planCard.props.onPress as () => void)();
+          assert.equal(screens.length + panels.length, 1, "点击规划待确认卡片必须打开规划页或规划面板");
+          assert.equal(
+            dismissCount,
+            row.expectedDismiss,
+            `${row.layout.platform}/${row.layout.compact} 点击规划任务卡片 dismiss 次数应为 ${row.expectedDismiss}`,
+          );
+
+          // (D) 点击 open_workspace 卡片（ws-1repo-1 无直接 agent）-> openWorkspace 且 dismiss 精确匹配 expectedDismiss
+          const wsCard = nodes.find((n) => n.type === "Pressable" && n.props.testID === "task-flow-card-ws-1repo-1");
+          assert.ok(wsCard, "应渲染 ws-1repo-1 工作区卡片");
+          dismissCount = 0;
+          openedWorkspaces.length = 0;
+          (wsCard.props.onPress as () => void)();
+          assert.deepEqual(openedWorkspaces, ["ws-1repo-1"]);
+          assert.equal(
+            dismissCount,
+            row.expectedDismiss,
+            `${row.layout.platform}/${row.layout.compact} 点击 workspace 任务卡片 dismiss 次数应为 ${row.expectedDismiss}`,
+          );
+        } finally {
+          mounted.unmount();
+        }
+      }
+    } finally {
+      uiStoreMod.setSidebarViewMode("repos");
+    }
+  });
 });

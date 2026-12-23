@@ -48,6 +48,8 @@ import {
   PreUpgradeCheckOutputSchema, // 改动原因：引入 MRS-001 单仓升级预检出参 Schema（CONTRACT-MRS001-07）；业务背景：定义 preUpgradeCheckRpc；影响范围：shared/rpc.ts
   ProbeGitRepoInputSchema, // 引入 Git 探测入参 Schema（CONTRACT-MRW001-02）
   ProbeGitRepoOutputSchema, // 引入 Git 探测出参 Schema（CONTRACT-MRW001-02）
+  RecommendMelosProjectInputSchema, // Task-First Wave 1：开工确认卡自动推荐 Melos 项目入参 Schema
+  RecommendMelosProjectOutputSchema, // Task-First Wave 1：开工确认卡自动推荐 Melos 项目出参 Schema
   RegisterProjectInputSchema, // 引入项目注册入参 Schema（CONTRACT-MRW001-03）
   RegisterProjectOutputSchema, // 引入项目注册出参 Schema（CONTRACT-MRW001-03）
   RepoChangesSchema,
@@ -439,6 +441,13 @@ export const retryPlanningSessionRpc = defineRpc({ // 重试失败的只读规�
   input: RetryPlanningSessionInputSchema, // 绑定工作区 ID 与重试目标会话类型入参
   output: RetryPlanningSessionOutputSchema, // 绑定重试后最新元数据出参
 }); // 结束 retryPlanningSessionRpc 定义
+
+/** Task-First Wave 1：根据选中代码仓自动推荐 Melos 目标项目与候选列表（fail-open 不阻断开工）。 */
+export const recommendMelosProjectRpc = defineRpc({
+  name: "multi_repo.recommend_melos_project",
+  input: RecommendMelosProjectInputSchema,
+  output: RecommendMelosProjectOutputSchema,
+});
 
 export const watchPlanningProgressSubscription = defineSubscription({ // 实时订阅空多仓规划态与后台建仓逐仓进度
   name: "multi_repo.watch_planning_progress", // 遵循 multi_repo.<snake_case> 传输命名规范

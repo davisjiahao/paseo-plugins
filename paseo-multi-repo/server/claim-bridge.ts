@@ -28,6 +28,7 @@ export const CLAIM_BRIDGE_ALLOWED_CALLER_PLUGINS = new Set<string>([
   CLAIM_BRIDGE_CALLER_PLUGIN,
   "personal-assistants",
   "paseo-bots",
+  "dchat-bridge",
 ]);
 export const CLAIM_BRIDGE_MAX_REQUEST_BYTES = 65_536;
 export const CLAIM_BRIDGE_DEFAULT_POLL_INTERVAL_MS = 500;

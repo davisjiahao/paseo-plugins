@@ -17,15 +17,18 @@ import {
   approveAndCommitPlanRpc,
   cancelBatchAttachRpc,
   getPlanningStateRpc,
+  recommendMelosProjectRpc,
   retryPlanningSessionRpc,
   supplementPlanningRequirementRpc,
   watchPlanningProgressSubscription,
 } from "../../shared/rpc";
 import type {
   BatchProgressStepStatus,
+  KickoffDeliveryStrategy,
   PlanSource,
   PlanningProgressEvent,
   PlanningSessionStatus,
+  RecommendMelosProjectOutput,
   RepoBranchMode,
   RepoRole,
   RepoSourceKind,
@@ -34,6 +37,7 @@ import type {
   WorkspacePlanningPhase,
 } from "../../shared/schema";
 import { MULTI_REPO_WORKSPACES_QUERY_KEY } from "../changes/diff-model";
+import { isMobileOrCompact } from "../../shared/layout";
 import { resolveCurrentHostId } from "../sidebar/sidebar-model";
 import { AbandonEmptyWorkspaceModal } from "./AbandonEmptyWorkspaceModal";
 import { SkipProvisionUnlockModal } from "./SkipProvisionUnlockModal";
@@ -143,6 +147,33 @@ function normalizeRepoCompareKey(raw: string | null | undefined): string {
   return (sepIdx >= 0 ? trimmed.slice(sepIdx + 1) : trimmed).replace(/\.git$/i, "").trim().toLowerCase();
 }
 
+const DELIVERY_STRATEGY_OPTIONS: ReadonlyArray<{
+  readonly value: KickoffDeliveryStrategy;
+  readonly label: string;
+}> = [
+  { value: "local_cr_then_cloud_qa", label: "本机开发 + 独立 CR → 交棒云端 QA" },
+  { value: "local_only", label: "仅本机闭环不上云" },
+];
+
+function deriveDefaultMelosIssueTitle(
+  summary?: string,
+  originalRequirementText?: string,
+  fallback?: string,
+): string {
+  const fromSummary = summary?.trim();
+  if (fromSummary) {
+    const firstLine = fromSummary.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? fromSummary;
+    return firstLine.slice(0, 200);
+  }
+  const preview = extractRequirementPreview(originalRequirementText, 200).preview.trim();
+  if (preview) {
+    const firstLine = preview.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? preview;
+    const firstSentence = firstLine.split(/[。！？!?](?=\s|$)/)[0]?.trim() || firstLine;
+    return firstSentence.slice(0, 200);
+  }
+  return (fallback ?? "").trim().slice(0, 200);
+}
+
 export interface MultiRepoPlanningPanelProps extends PluginSurfaceProps {
   /** 目标工作区 ID */
   readonly workspaceId: string;
@@ -248,6 +279,7 @@ export function MultiRepoPlanningPanel({
   const approveAndCommitPlan = useRpc(approveAndCommitPlanRpc);
   const cancelBatchAttach = useRpc(cancelBatchAttachRpc);
   const retryPlanningSession = useRpc(retryPlanningSessionRpc);
+  const recommendMelosProject = useRpc(recommendMelosProjectRpc);
 
   const [viewState, setViewState] = useState<WorkspacePlanningViewState | null>(null);
   const [draftPlan, setDraftPlan] = useState<{
@@ -256,6 +288,15 @@ export function MultiRepoPlanningPanel({
   } | null>(null);
   const [supplementText, setSupplementText] = useState("");
   const [manualOverrideConfirmed, setManualOverrideConfirmed] = useState(false);
+  const [createMelosIssue, setCreateMelosIssue] = useState(true);
+  const [melosProjectAlias, setMelosProjectAlias] = useState("");
+  const [melosProjectUserSelected, setMelosProjectUserSelected] = useState(false);
+  const [melosIssueTitle, setMelosIssueTitle] = useState("");
+  const [melosTitleDirty, setMelosTitleDirty] = useState(false);
+  const [deliveryStrategy, setDeliveryStrategy] = useState<KickoffDeliveryStrategy>("local_cr_then_cloud_qa");
+  const [melosRecommendLoading, setMelosRecommendLoading] = useState(false);
+  const [melosRecommendResult, setMelosRecommendResult] = useState<RecommendMelosProjectOutput | null>(null);
+  const [melosRecommendReloadTick, setMelosRecommendReloadTick] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -274,6 +315,7 @@ export function MultiRepoPlanningPanel({
   activeWorkspaceIdRef.current = workspaceId;
   const syncStateRef = useRef<PlanningPanelSyncState>(createPlanningPanelSyncState(workspaceId));
   const lastMetaVersionRef = useRef<string | null>(null);
+  const melosRecommendSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -338,6 +380,15 @@ export function MultiRepoPlanningPanel({
     setDraftPlan(null);
     setSupplementText("");
     setManualOverrideConfirmed(false);
+    setCreateMelosIssue(true);
+    setMelosProjectAlias("");
+    setMelosProjectUserSelected(false);
+    setMelosIssueTitle("");
+    setMelosTitleDirty(false);
+    setDeliveryStrategy("local_cr_then_cloud_qa");
+    setMelosRecommendLoading(false);
+    setMelosRecommendResult(null);
+    melosRecommendSeqRef.current += 1;
     setLoadError(null);
     setBusyAction(null);
     setAbandoned(false);
@@ -412,6 +463,129 @@ export function MultiRepoPlanningPanel({
     () => derivePlanningPanelActions(viewState, activeDraftRepos, manualOverrideConfirmed),
     [activeDraftRepos, manualOverrideConfirmed, viewState],
   );
+  const hasBoundMelosIssue = Boolean(
+    viewState?.meta.melosIssueIdentifier || viewState?.meta.melosIssueId,
+  );
+  const effectiveCreateMelosIssue =
+    viewState?.planningPhase === "proposal_ready" &&
+    !hasBoundMelosIssue &&
+    createMelosIssue &&
+    actions.selectedReposCount > 0;
+  const selectedReposForMelos = useMemo(
+    () => activeDraftRepos.filter((repo) => repo.selected),
+    [activeDraftRepos],
+  );
+  const selectedRepoAliasesKey = useMemo(
+    () =>
+      selectedReposForMelos
+        .map((repo) => `${repo.alias.trim()}|${repo.repoRoot?.trim() ?? ""}`)
+        .sort()
+        .join(","),
+    [selectedReposForMelos],
+  );
+  const derivedDefaultMelosTitle = useMemo(
+    () =>
+      deriveDefaultMelosIssueTitle(
+        viewState?.meta.pendingPlan?.summary,
+        viewState?.meta.originalRequirementText,
+        workspaceDisplayName || viewState?.meta.slug || "",
+      ),
+    [
+      viewState?.meta.originalRequirementText,
+      viewState?.meta.pendingPlan?.summary,
+      viewState?.meta.slug,
+      workspaceDisplayName,
+    ],
+  );
+
+  // 未手动编辑标题前自动同步提案摘要/首句作为默认 Melos 父单标题
+  useEffect(() => {
+    if (!melosTitleDirty && derivedDefaultMelosTitle) {
+      setMelosIssueTitle(derivedDefaultMelosTitle);
+    }
+  }, [derivedDefaultMelosTitle, melosTitleDirty]);
+
+  // proposal_ready 且未绑定 Melos 单时，按当前选中代码仓自动推荐 Melos 目标项目（fail-open 不阻断开工）
+  useEffect(() => {
+    const reqWorkspaceId = workspaceId;
+    if (
+      !isCurrentHost ||
+      !reqWorkspaceId ||
+      viewState?.planningPhase !== "proposal_ready" ||
+      hasBoundMelosIssue ||
+      selectedReposForMelos.length === 0
+    ) {
+      setMelosRecommendLoading(false);
+      return;
+    }
+
+    const seq = ++melosRecommendSeqRef.current;
+    setMelosRecommendLoading(true);
+    const repoAliases = selectedReposForMelos.map((repo) => repo.alias.trim()).filter(Boolean);
+    const repoPaths = selectedReposForMelos
+      .map((repo) => repo.repoRoot?.trim() ?? "")
+      .filter(Boolean);
+    const summaryHint = viewState.meta.pendingPlan?.summary?.trim();
+
+    void recommendMelosProject({
+      ...(repoAliases.length > 0 ? { repoAliases } : {}),
+      ...(repoPaths.length > 0 ? { repoPaths } : {}),
+      ...(derivedDefaultMelosTitle ? { title: derivedDefaultMelosTitle } : {}),
+      ...(summaryHint ? { requirementSummary: summaryHint.slice(0, 2000) } : {}),
+    })
+      .then((res) => {
+        if (
+          !mountedRef.current ||
+          activeWorkspaceIdRef.current !== reqWorkspaceId ||
+          melosRecommendSeqRef.current !== seq
+        ) {
+          return;
+        }
+        setMelosRecommendResult(res);
+        setMelosRecommendLoading(false);
+        if (res.available) {
+          setMelosProjectAlias((prev) => {
+            const validExisting =
+              melosProjectUserSelected &&
+              prev &&
+              res.availableProjects.some((proj) => proj.alias === prev);
+            if (validExisting) return prev;
+            if (res.recommendedProjectAlias) return res.recommendedProjectAlias;
+            return res.availableProjects.some((proj) => proj.alias === prev) ? prev : "";
+          });
+        }
+      })
+      .catch((err) => {
+        if (
+          !mountedRef.current ||
+          activeWorkspaceIdRef.current !== reqWorkspaceId ||
+          melosRecommendSeqRef.current !== seq
+        ) {
+          return;
+        }
+        setMelosRecommendLoading(false);
+        setMelosRecommendResult({
+          available: false,
+          recommendedProjectAlias: null,
+          confidence: "none",
+          matchedRepos: [],
+          availableProjects: [],
+          reason: err instanceof Error ? err.message : "连接 melos-hub 失败",
+        });
+      });
+  }, [
+    derivedDefaultMelosTitle,
+    hasBoundMelosIssue,
+    isCurrentHost,
+    melosProjectUserSelected,
+    melosRecommendReloadTick,
+    recommendMelosProject,
+    selectedRepoAliasesKey,
+    selectedReposForMelos,
+    viewState?.meta.pendingPlan?.summary,
+    viewState?.planningPhase,
+    workspaceId,
+  ]);
 
   const handleRetrySession = useCallback(
     async (target: "planning" | "dev_lead") => {
@@ -503,15 +677,37 @@ export function MultiRepoPlanningPanel({
       toast.error(validation.message ?? "请检查仓库配置");
       return;
     }
+    if (effectiveCreateMelosIssue) {
+      if (!melosProjectAlias.trim()) {
+        toast.error("请先选择 Melos 目标项目，或关闭「开工时同步创建 Melos 父单」开关");
+        return;
+      }
+      if (!melosIssueTitle.trim()) {
+        toast.error("请输入 Melos 父单标题");
+        return;
+      }
+    }
     // 发起前记录变更序号：若等待期间已有 completed/failed 等推送更新状态，绝不用迟到的 provisioning 回包覆盖终态（CR P1-4）
     const mutationReq = beginPlanningMutation(syncStateRef.current);
     setBusyAction("approve");
     try {
+      const summaryDesc = viewState?.meta.pendingPlan?.summary?.trim();
       const res = await approveAndCommitPlan({
         workspaceId: reqWorkspaceId,
         expectedPlanVersion: viewState?.meta.pendingPlan?.planVersion,
         repos: [...activeDraftRepos],
         manualOverrideConfirmed,
+        deliveryStrategy,
+        ...(effectiveCreateMelosIssue
+          ? {
+              createMelosIssue: true,
+              melosProjectAlias: melosProjectAlias.trim(),
+              melosIssueTitle: melosIssueTitle.trim(),
+              ...(summaryDesc ? { melosIssueDescription: summaryDesc } : {}),
+            }
+          : {
+              createMelosIssue: false,
+            }),
       });
       if (!mountedRef.current || activeWorkspaceIdRef.current !== reqWorkspaceId) return;
       const reconciled = reconcilePlanningMutationResult(syncStateRef.current, mutationReq, {
@@ -521,7 +717,12 @@ export function MultiRepoPlanningPanel({
       if (reconciled.applied) {
         syncStateRef.current = reconciled.nextState;
         setViewState(reconciled.nextState.viewState);
-        toast.show("已确认方案，后台正在准备仓库与 Worktree...", { variant: "info" });
+        toast.show(
+          effectiveCreateMelosIssue && res.meta.melosIssueIdentifier
+            ? `已创建 Melos 工单 ${res.meta.melosIssueIdentifier}，后台正在准备仓库与 Worktree...`
+            : "已确认方案，后台正在准备仓库与 Worktree...",
+          { variant: "info" },
+        );
       }
       void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
     } catch (err) {
@@ -534,10 +735,15 @@ export function MultiRepoPlanningPanel({
     activeDraftRepos,
     approveAndCommitPlan,
     busyAction,
+    deliveryStrategy,
+    effectiveCreateMelosIssue,
     manualOverrideConfirmed,
+    melosIssueTitle,
+    melosProjectAlias,
     queryClient,
     toast,
     viewState?.meta.pendingPlan?.planVersion,
+    viewState?.meta.pendingPlan?.summary,
     workspaceId,
   ]);
 
@@ -692,6 +898,7 @@ export function MultiRepoPlanningPanel({
 
   if (!viewState) return null;
 
+  const isCompactLayout = isMobileOrCompact(layout);
   const { meta, planningPhase, notice, lastEventMessage } = viewState;
   const displayTitle = workspaceDisplayName || meta.slug || workspaceId;
   const pendingPlan = meta.pendingPlan;
@@ -2568,6 +2775,303 @@ export function MultiRepoPlanningPanel({
                     </View>
                   )}
 
+                  {/* 焊点 2：开工确认卡内嵌 Melos 联动块（已绑单只读展示，未绑单支持自动推荐 + 原子建父单） */}
+                  {hasBoundMelosIssue ? (
+                    <View
+                      testID="planning-melos-bound-card"
+                      style={[
+                        styles.melosBox,
+                        {
+                          borderColor: `${theme.colors.accent}66`,
+                          backgroundColor: `${theme.colors.accent}0e`,
+                        },
+                      ]}
+                    >
+                      <View style={styles.rowCompact}>
+                        <Icon name="CheckCircle2" size={14} color={theme.colors.accent} />
+                        <Text style={[styles.fieldLabel, { color: theme.colors.foreground, flex: 1 }]}>
+                          已绑定 Melos 工单：{meta.melosIssueIdentifier || meta.melosIssueId}
+                          {meta.melosProjectAlias ? ` · 项目 ${meta.melosProjectAlias}` : ""}
+                        </Text>
+                      </View>
+                    </View>
+                  ) : (
+                    <View
+                      testID="planning-melos-kickoff-card"
+                      style={[
+                        styles.melosBox,
+                        {
+                          borderColor: effectiveCreateMelosIssue
+                            ? `${theme.colors.statusSuccess}66`
+                            : theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                        },
+                      ]}
+                    >
+                      <Pressable
+                        testID="planning-melos-create-toggle"
+                        accessibilityRole="switch"
+                        accessibilityState={{
+                          checked: effectiveCreateMelosIssue,
+                          disabled: actions.selectedReposCount === 0,
+                        }}
+                        disabled={actions.selectedReposCount === 0}
+                        onPress={() => setCreateMelosIssue((prev) => !prev)}
+                        style={styles.melosToggleRow}
+                      >
+                        <Icon
+                          name={effectiveCreateMelosIssue ? "CheckSquare" : "Square"}
+                          size={16}
+                          color={
+                            actions.selectedReposCount === 0
+                              ? theme.colors.foregroundMuted
+                              : effectiveCreateMelosIssue
+                                ? theme.colors.statusSuccess
+                                : theme.colors.foregroundMuted
+                          }
+                        />
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text
+                            style={[
+                              styles.fieldLabel,
+                              {
+                                color:
+                                  actions.selectedReposCount === 0
+                                    ? theme.colors.foregroundMuted
+                                    : theme.colors.foreground,
+                              },
+                            ]}
+                          >
+                            开工时同步创建 Melos 父单
+                          </Text>
+                          <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                            {actions.selectedReposCount === 0
+                              ? "0 仓纯咨询默认关闭且不创建 Melos 工单"
+                              : "有选定代码仓默认开启 · 可随时关闭仅拉仓开工"}
+                          </Text>
+                        </View>
+                        <View
+                          style={[
+                            styles.melosStatusPill,
+                            {
+                              borderColor: effectiveCreateMelosIssue
+                                ? theme.colors.statusSuccess
+                                : theme.colors.border,
+                              backgroundColor: effectiveCreateMelosIssue
+                                ? `${theme.colors.statusSuccess}18`
+                                : theme.colors.surface1,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.melosStatusPillText,
+                              {
+                                color: effectiveCreateMelosIssue
+                                  ? theme.colors.statusSuccess
+                                  : theme.colors.foregroundMuted,
+                              },
+                            ]}
+                          >
+                            {effectiveCreateMelosIssue ? "ON" : "OFF"}
+                          </Text>
+                        </View>
+                      </Pressable>
+
+                      {effectiveCreateMelosIssue ? (
+                        <View style={{ gap: 8 }}>
+                          {melosRecommendLoading ? (
+                            <View style={styles.rowCompact}>
+                              <Loading />
+                              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                                正在根据选中仓库自动推荐 Melos 项目...
+                              </Text>
+                            </View>
+                          ) : melosRecommendResult && !melosRecommendResult.available ? (
+                            <View
+                              testID="planning-melos-offline-banner"
+                              style={[
+                                styles.alertBanner,
+                                {
+                                  borderColor: theme.colors.statusWarning,
+                                  backgroundColor: `${theme.colors.statusWarning}12`,
+                                },
+                              ]}
+                            >
+                              <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                              <View style={{ flex: 1, gap: 4 }}>
+                                <Text style={[styles.itemHint, { color: theme.colors.statusWarning }]}>
+                                  Melos 推荐服务暂不可用：{melosRecommendResult.reason || "melos-hub 未就绪"}
+                                </Text>
+                                <View style={styles.rowCompact}>
+                                  <Pressable
+                                    testID="planning-melos-retry-recommend-btn"
+                                    accessibilityRole="button"
+                                    onPress={() => setMelosRecommendReloadTick((v) => v + 1)}
+                                    style={styles.inlineLinkBtn}
+                                  >
+                                    <Text style={[styles.inlineLinkText, { color: theme.colors.accent }]}>
+                                      重试匹配
+                                    </Text>
+                                  </Pressable>
+                                  <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                                    · 或关闭上方开关直接拉仓开工
+                                  </Text>
+                                </View>
+                              </View>
+                            </View>
+                          ) : null}
+
+                          {/* 目标 Melos 项目选择器 */}
+                          <View testID="planning-melos-project-picker" style={{ gap: 4 }}>
+                            <View style={styles.rowBetween}>
+                              <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                                自动推断项目
+                              </Text>
+                              {melosRecommendResult?.available &&
+                              melosRecommendResult.recommendedProjectAlias &&
+                              melosRecommendResult.confidence !== "none" ? (
+                                <Text style={[styles.itemHint, { color: theme.colors.statusSuccess }]}>
+                                  自动匹配（{melosRecommendResult.matchedRepos.length} 仓命中）
+                                </Text>
+                              ) : null}
+                            </View>
+                            {(melosRecommendResult?.availableProjects ?? []).length > 0 ? (
+                              <View style={styles.melosChipRow}>
+                                {(melosRecommendResult?.availableProjects ?? []).map((proj) => {
+                                  const selected = melosProjectAlias === proj.alias;
+                                  return (
+                                    <Pressable
+                                      key={proj.alias}
+                                      testID={`planning-melos-project-opt-${proj.alias}`}
+                                      accessibilityRole="button"
+                                      accessibilityState={{ selected }}
+                                      onPress={() => {
+                                        setMelosProjectUserSelected(true);
+                                        setMelosProjectAlias(proj.alias);
+                                      }}
+                                      style={[
+                                        styles.melosProjectChip,
+                                        {
+                                          borderColor: selected
+                                            ? theme.colors.statusWarning
+                                            : theme.colors.border,
+                                          backgroundColor: selected
+                                            ? `${theme.colors.statusWarning}1f`
+                                            : theme.colors.surface1,
+                                        },
+                                      ]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.melosProjectChipText,
+                                          {
+                                            color: selected
+                                              ? theme.colors.statusWarning
+                                              : theme.colors.foreground,
+                                            fontWeight: selected ? "700" : "500",
+                                          },
+                                        ]}
+                                      >
+                                        {proj.name} ({proj.alias})
+                                        {proj.matchedRepoCount > 0 ? ` · 命中 ${proj.matchedRepoCount}` : ""}
+                                      </Text>
+                                    </Pressable>
+                                  );
+                                })}
+                              </View>
+                            ) : !melosRecommendLoading ? (
+                              <Text style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}>
+                                暂无可选 Melos 项目，请重试匹配或关闭同步建单开关后继续开工
+                              </Text>
+                            ) : null}
+                          </View>
+
+                          {/* 自动生成工单标题输入 */}
+                          <View style={{ gap: 4 }}>
+                            <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                              工单标题（自动生成，可微调）
+                            </Text>
+                            <TextInput
+                              testID="planning-melos-title-input"
+                              value={melosIssueTitle}
+                              maxLength={200}
+                              placeholder="输入 Melos 父单标题..."
+                              placeholderTextColor={theme.colors.foregroundMuted}
+                              onChangeText={(text) => {
+                                setMelosTitleDirty(true);
+                                setMelosIssueTitle(text);
+                              }}
+                              style={[
+                                styles.input,
+                                {
+                                  borderColor: theme.colors.border,
+                                  backgroundColor: theme.colors.surface1,
+                                  color: theme.colors.foreground,
+                                },
+                              ]}
+                            />
+                          </View>
+
+                          {/* 交付策略单选 */}
+                          <View testID="planning-melos-strategy-selector" style={{ gap: 4 }}>
+                            <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                              交付策略
+                            </Text>
+                            <View style={{ gap: 4 }}>
+                              {DELIVERY_STRATEGY_OPTIONS.map((opt) => {
+                                const checked = deliveryStrategy === opt.value;
+                                return (
+                                  <Pressable
+                                    key={opt.value}
+                                    testID={`planning-melos-strategy-${opt.value}`}
+                                    accessibilityRole="radio"
+                                    accessibilityState={{ checked }}
+                                    onPress={() => setDeliveryStrategy(opt.value)}
+                                    style={[
+                                      styles.melosRadioRow,
+                                      {
+                                        borderColor: checked ? theme.colors.accent : theme.colors.border,
+                                        backgroundColor: checked
+                                          ? `${theme.colors.accent}12`
+                                          : theme.colors.surface1,
+                                      },
+                                    ]}
+                                  >
+                                    <Icon
+                                      name={checked ? "CheckCircle2" : "Circle"}
+                                      size={14}
+                                      color={checked ? theme.colors.accent : theme.colors.foregroundMuted}
+                                    />
+                                    <Text
+                                      style={[
+                                        styles.itemHint,
+                                        {
+                                          color: checked ? theme.colors.foreground : theme.colors.foregroundMuted,
+                                          fontWeight: checked ? "600" : "400",
+                                          flex: 1,
+                                        },
+                                      ]}
+                                    >
+                                      {opt.label}
+                                    </Text>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+                          </View>
+
+                          <Text
+                            testID="planning-melos-constraint-hint"
+                            style={[styles.itemHint, { color: theme.colors.foregroundMuted }]}
+                          >
+                            dev_mode=human · 单父单不拆子单
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                  )}
+
                   {/* 3 层操作分层：前置阻断显性化 + 主按钮 + 次操作 + 危险区隔离 */}
                   <View style={styles.actionStack}>
                     {!actions.canApprovePlan && actions.approveDisabledReason ? (
@@ -2615,8 +3119,12 @@ export function MultiRepoPlanningPanel({
                         ]}
                       >
                         {busyAction === "approve"
-                          ? "正在准备仓库..."
-                          : `确认方案并准备仓库（${actions.selectedReposCount} 仓）`}
+                          ? effectiveCreateMelosIssue
+                            ? "正在建单并准备仓库..."
+                            : "正在准备仓库..."
+                          : effectiveCreateMelosIssue
+                            ? `确认建单并开干（${actions.selectedReposCount} 仓）`
+                            : `确认方案并准备仓库（${actions.selectedReposCount} 仓）`}
                       </Text>
                       <Icon
                         name="ArrowRight"
@@ -2641,15 +3149,21 @@ export function MultiRepoPlanningPanel({
                           onPress={() => setUnlockModalOpen(true)}
                           style={[
                             styles.unlockBtn,
+                            isCompactLayout
+                              ? styles.compactFullWidthBtn
+                              : { flex: 1 },
                             {
-                              flex: 1,
                               borderColor: theme.colors.accent,
                               backgroundColor: `${theme.colors.accent}14`,
                             },
                           ]}
                         >
                           <Icon name="CheckCircle2" size={14} color={theme.colors.accent} />
-                          <Text style={[styles.unlockBtnText, { color: theme.colors.accent }]}>
+                          <Text
+                            numberOfLines={1}
+                            ellipsizeMode="tail"
+                            style={[styles.unlockBtnText, { color: theme.colors.accent }]}
+                          >
                             跳过拉仓 · 解锁当前对话
                           </Text>
                         </Pressable>
@@ -3313,14 +3827,15 @@ const styles = StyleSheet.create({
   },
   rowBetween: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
   },
   rowCompact: {
     flexDirection: "row",
-    alignItems: "center",
     flexWrap: "wrap",
+    alignItems: "center",
     gap: 8,
   },
   titleRow: {
@@ -3525,6 +4040,8 @@ const styles = StyleSheet.create({
     textAlignVertical: "top",
   },
   input: {
+    width: "100%",
+    minWidth: 0,
     borderWidth: 1,
     borderRadius: 6,
     paddingHorizontal: 8,
@@ -3664,6 +4181,7 @@ const styles = StyleSheet.create({
   },
   primaryBtn: {
     minHeight: 44,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -3675,9 +4193,12 @@ const styles = StyleSheet.create({
   primaryBtnText: {
     fontSize: 13,
     fontWeight: "700",
+    flexShrink: 1,
+    textAlign: "center",
   },
   secondaryBtn: {
-    minHeight: 40,
+    minHeight: 44,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -3690,6 +4211,12 @@ const styles = StyleSheet.create({
   secondaryBtnText: {
     fontSize: 12,
     fontWeight: "600",
+    flexShrink: 1,
+  },
+  compactFullWidthBtn: {
+    width: "100%",
+    flexGrow: 0,
+    flexShrink: 1,
   },
   readonlyTip: {
     flexDirection: "row",
@@ -3905,6 +4432,7 @@ const styles = StyleSheet.create({
   roleSeg: {
     alignSelf: "flex-start",
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 3,
     borderWidth: 1,
@@ -3941,7 +4469,8 @@ const styles = StyleSheet.create({
     marginTop: -2,
   },
   unlockBtn: {
-    minHeight: 42,
+    minHeight: 44,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -3954,6 +4483,7 @@ const styles = StyleSheet.create({
   unlockBtnText: {
     fontSize: 12,
     fontWeight: "700",
+    flexShrink: 1,
   },
   dangerZone: {
     marginTop: 2,
@@ -3979,5 +4509,58 @@ const styles = StyleSheet.create({
   dangerGhostBtnText: {
     fontSize: 12,
     fontWeight: "600",
+  },
+  melosBox: {
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 10,
+    gap: 8,
+  },
+  melosToggleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minHeight: 44,
+    minWidth: 0,
+  },
+  melosStatusPill: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    flexShrink: 0,
+  },
+  melosStatusPillText: {
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  melosChipRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  melosProjectChip: {
+    minHeight: 36,
+    maxWidth: "100%",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+  },
+  melosProjectChipText: {
+    fontSize: 12,
+    flexShrink: 1,
+  },
+  melosRadioRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minHeight: 40,
+    minWidth: 0,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
   },
 });

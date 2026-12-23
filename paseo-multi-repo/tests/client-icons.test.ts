@@ -194,6 +194,28 @@ function scanClientIconOccurrences(): IconOccurrence[] {
         }
       }
 
+      // 3) 扫描图标常量映射表（如 `const GROUP_ICON_BY_KEY = { ... }`）中的全部字符串值
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        /ICON/i.test(node.name.text) &&
+        node.initializer
+      ) {
+        const unwrapped =
+          ts.isAsExpression(node.initializer) || ts.isSatisfiesExpression(node.initializer)
+            ? node.initializer.expression
+            : node.initializer;
+        if (ts.isObjectLiteralExpression(unwrapped)) {
+          for (const prop of unwrapped.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              for (const literal of extractIconLiteralsFromExpr(prop.initializer)) {
+                record(prop.initializer, literal, `icon map \`${node.name.text}\``);
+              }
+            }
+          }
+        }
+      }
+
       ts.forEachChild(node, visit);
     };
 

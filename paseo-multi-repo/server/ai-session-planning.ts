@@ -21,6 +21,7 @@ import {
   type BatchProgressStep,
   CancelBatchAttachInputSchema,
   type CancelBatchAttachOutput,
+  type CreateParentForKickoffResult,
   type DevLeadSessionState,
   GetPlanningStateInputSchema,
   type GetPlanningStateOutput,
@@ -63,8 +64,22 @@ import {
   buildBoundedRepoIndex,
   type VerifiedProviderModeTable,
 } from "./ai-planner";
+import {
+  DEFAULT_P1_ESCALATE_AFTER_SECONDS,
+  defaultAttentionClient,
+  sanitizeAttentionText,
+  type AttentionClient,
+  type RuntimeNotificationsLike,
+  type RuntimeServerWithNotificationsLike,
+} from "./attention-client";
 import { cloneRepoToBaseDir, type GitCloneDeps, validateGitUrl } from "./git-clone";
 import { expandHomeDir, resolveSafeWorktreeDir, resolveSafeWorkspaceDir, runGit, runGitRaw } from "./git-exec";
+import {
+  MelosKickoffError,
+  defaultMelosKickoffClient,
+  sanitizeKickoffErrorText,
+  type MelosKickoffClient,
+} from "./melos-kickoff-client";
 import { MultiRepoIndex, defaultMultiRepoIndex, emitWorkspaceTopologyChanged } from "./multi-repo-index";
 import { hydrateWorkspacePlan, type PlanHydratorDeps } from "./plan-hydrator";
 import { type ProjectBrowserDeps, registerProject } from "./project-browser";
@@ -245,6 +260,45 @@ export class AiSessionPlanningRegistry {
 
 export const defaultAiSessionPlanningRegistry = new AiSessionPlanningRegistry();
 
+const PENDING_MELOS_ISSUE_TTL_MS = 30 * 60 * 1000;
+const MAX_PENDING_MELOS_ISSUES = 200;
+
+interface PendingCreatedMelosIssue {
+  readonly workspaceId: string;
+  readonly projectAlias: string;
+  readonly result: CreateParentForKickoffResult;
+  readonly createdAtMs: number;
+}
+
+/**
+ * 进程内按幂等键索引的有界待提交父单暂存（CR P1-1）：
+ * 若外部 createParentForKickoff 已成功但紧随其后的本地双写失败抛错，
+ * 重试同 planVersion 时在工作区锁内直接复用该父单结果，避免重复建单；
+ * 成功完成 persistWorkspaceMetaWithRollback 后立即删除，过期或超容量时自动淘汰。
+ */
+const pendingCreatedMelosIssues = new Map<string, PendingCreatedMelosIssue>();
+
+function prunePendingCreatedMelosIssues(nowMs: number): void {
+  for (const [key, entry] of pendingCreatedMelosIssues) {
+    if (nowMs - entry.createdAtMs > PENDING_MELOS_ISSUE_TTL_MS) {
+      pendingCreatedMelosIssues.delete(key);
+    }
+  }
+  while (pendingCreatedMelosIssues.size > MAX_PENDING_MELOS_ISSUES) {
+    const oldestKey = pendingCreatedMelosIssues.keys().next().value;
+    if (oldestKey === undefined) break;
+    pendingCreatedMelosIssues.delete(oldestKey);
+  }
+}
+
+function buildKickoffIdempotencyKey(workspaceId: string, planVersion: number): string {
+  const rawKey = `kickoff:${workspaceId}:v${planVersion}`;
+  if (/^[A-Za-z0-9:._-]{4,128}$/.test(rawKey)) {
+    return rawKey;
+  }
+  return `kickoff:${crypto.createHash("sha256").update(rawKey).digest("hex").slice(0, 32)}`;
+}
+
 /**
  * 编排模块可选依赖与测试 DI 接缝。
  */
@@ -255,9 +309,17 @@ export interface AiSessionPlanningDeps {
   gitCloneDeps?: GitCloneDeps;
   projectBrowserDeps?: ProjectBrowserDeps;
   hydratorDeps?: Partial<PlanHydratorDeps>;
+  melosKickoffClient?: MelosKickoffClient;
+  notifications?: RuntimeServerWithNotificationsLike | RuntimeNotificationsLike | null;
+  attentionClient?: AttentionClient;
+  attentionBridgeDir?: string;
   nowFn?: () => Date;
   /** 仅测试使用：每个子仓处理前的钩子，用于稳定复现后台任务运行中取消或并发竞态。 */
   onBeforeRepoAttachForTest?: (alias: string, index: number) => Promise<void>;
+}
+
+function buildProposalReadyDedupKey(workspaceId: string, planVersion: number): string {
+  return `proposal_ready:${workspaceId}:v${planVersion}`;
 }
 
 class BatchCancelledError extends Error {
@@ -270,6 +332,39 @@ class BatchCancelledError extends Error {
 function sanitizeErrorText(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "未知错误");
   return sanitizeSecrets(raw).slice(0, 1000);
+}
+
+/**
+ * 构造同步写入 `workspace.metadata` 与 `agent.metadata` 顶层的扁平 `melos.*` 元数据键。
+ * 保证经 `claim-bridge` 吃单与经开工确认卡原子建单两条路径元数据完全一致。
+ */
+export function buildFlatMelosMetadata(
+  meta: Pick<MultiRepoMeta, "melosIssueId" | "melosIssueIdentifier" | "melosProjectAlias" | "melosDevMode">,
+): Record<string, string> {
+  const flat: Record<string, string> = {};
+  if (meta.melosIssueId) flat["melos.issueId"] = meta.melosIssueId;
+  if (meta.melosIssueIdentifier) flat["melos.issueIdentifier"] = meta.melosIssueIdentifier;
+  if (meta.melosProjectAlias) flat["melos.projectAlias"] = meta.melosProjectAlias;
+  if (meta.melosDevMode) {
+    flat["melos.devMode"] = meta.melosDevMode;
+  } else if (meta.melosIssueId) {
+    flat["melos.devMode"] = "human";
+  }
+  return flat;
+}
+
+function buildRollbackFlatMelosPatch(
+  prevMeta: Pick<MultiRepoMeta, "melosIssueId" | "melosIssueIdentifier" | "melosProjectAlias" | "melosDevMode">,
+  nextFlatPatch: Record<string, string>,
+): Record<string, unknown> | undefined {
+  const keys = Object.keys(nextFlatPatch);
+  if (keys.length === 0) return undefined;
+  const prevFlat = buildFlatMelosMetadata(prevMeta);
+  const rollback: Record<string, unknown> = {};
+  for (const key of keys) {
+    rollback[key] = prevFlat[key] ?? null;
+  }
+  return rollback;
 }
 
 function deriveTitleFromRequirement(requirementText: string): string {
@@ -797,6 +892,7 @@ async function launchReadonlyPlanningSession(
         metadata: {
           multiRepoRole: "planning-readonly",
           multiRepoWorkspaceId: handle.id,
+          ...buildFlatMelosMetadata(meta),
         },
         labels: {
           "multiRepo.role": "planning-readonly",
@@ -873,7 +969,17 @@ export function buildDevLeadInitialPrompt(meta: MultiRepoMeta): string {
   });
   const topologyLines: string[] = [];
   if (meta.melosIssueIdentifier || meta.melosIssueId) {
-    topologyLines.push(`- 关联 Melos 工单：\`${meta.melosIssueIdentifier || meta.melosIssueId}\``);
+    const projectSuffix = meta.melosProjectAlias
+      ? `（项目 \`${meta.melosProjectAlias}\`，dev_mode=\`${meta.melosDevMode ?? "human"}\`）`
+      : "";
+    topologyLines.push(`- 关联 Melos 工单：\`${meta.melosIssueIdentifier || meta.melosIssueId}\`${projectSuffix}`);
+  }
+  if (meta.deliveryStrategy) {
+    const strategyLabel =
+      meta.deliveryStrategy === "local_only"
+        ? "仅本机闭环不上云（`local_only`）"
+        : "本机开发 + 独立 CR → 交棒云端 QA（`local_cr_then_cloud_qa`）";
+    topologyLines.push(`- 交付策略：${strategyLabel}`);
   }
   if (meta.mapSnapshotId) {
     topologyLines.push(`- 服务地图快照 ID：\`${meta.mapSnapshotId}\``);
@@ -925,6 +1031,7 @@ async function launchDevLeadSession(
         metadata: {
           multiRepoRole: "lead",
           multiRepoWorkspaceId: handle.id,
+          ...buildFlatMelosMetadata(meta),
         },
         labels: {
           "paseo.multi-repo.role": "lead",
@@ -1044,6 +1151,7 @@ export async function startAiSessionPlanning(
     await writeMetaMirrorFile(rootDir, initialMeta);
     await writeManagedAgentsFile(rootDir);
 
+    const flatMelosMeta = buildFlatMelosMetadata(initialMeta);
     const createPayload: PaseoWorkspaceCreateOptions = {
       title,
       source: {
@@ -1052,13 +1160,17 @@ export async function startAiSessionPlanning(
       },
       metadata: {
         multiRepo: initialMeta,
+        ...flatMelosMeta,
       },
     };
     const handle = await paseo.workspaces.create(createPayload);
     createdHandle = handle;
 
-    if (!handle.metadata?.multiRepo) {
-      await handle.setMetadata({ multiRepo: initialMeta });
+    const missingFlatMelos =
+      Object.keys(flatMelosMeta).length > 0 &&
+      Object.entries(flatMelosMeta).some(([key, value]) => handle.metadata?.[key] !== value);
+    if (!handle.metadata?.multiRepo || missingFlatMelos) {
+      await handle.setMetadata({ multiRepo: initialMeta, ...flatMelosMeta });
     }
   } catch (err) {
     // 建工作区或落盘 metadata 失败时补偿归档宿主工作区并删除独占创建的空目录
@@ -1175,7 +1287,7 @@ export async function submitPlanningProposal(
   const registry = deps.registry ?? defaultAiSessionPlanningRegistry;
   const index = deps.index ?? defaultMultiRepoIndex;
 
-  return withWorkspaceLock(workspaceId, async () => {
+  const result = await withWorkspaceLock(workspaceId, async () => {
     const { handle, meta } = await readWorkspaceMultiRepoMeta(paseo, workspaceId, { strictRefresh: true });
     const phase = resolveWorkspacePlanningPhase(meta);
     if (phase === "ready" || phase === "provisioning") {
@@ -1371,11 +1483,81 @@ export async function submitPlanningProposal(
 
     return {
       workspaceId,
-      planningPhase: "proposal_ready",
+      planningPhase: "proposal_ready" as const,
       pendingPlan,
       meta: nextMeta,
     };
   });
+
+  // 焊点 3（Contract-3）：提案就绪后在工作区锁外发送桌面通知并写入 P1 attention-bridge 事件（全链路 fail-open）
+  try {
+    const attentionClient = deps.attentionClient ?? defaultAttentionClient;
+    const dedupKey = buildProposalReadyDedupKey(workspaceId, result.pendingPlan.planVersion);
+    const selectedRepoCount = result.pendingPlan.repos.filter((r) => r.selected).length;
+    const planningAgentId = result.meta.planningSession?.agentId;
+    const cleanSummary = sanitizeAttentionText(result.pendingPlan.summary, 240);
+    const title = "选仓提案就绪 · 待确认开工";
+    const body = cleanSummary
+      ? `已定位 ${selectedRepoCount} 个代码仓：${cleanSummary}`
+      : `已定位 ${selectedRepoCount} 个代码仓，等待确认开工`;
+
+    const desktopStatus = await attentionClient.sendDesktopNotificationSafe(deps.notifications, {
+      title,
+      body,
+      key: dedupKey,
+      open: planningAgentId
+        ? { type: "agent", agentId: planningAgentId }
+        : { type: "workspace", workspaceId },
+      data: {
+        kind: "planning_proposal_ready",
+        workspaceId,
+        planVersion: result.pendingPlan.planVersion,
+      },
+    });
+
+    await attentionClient.emitAttentionEvent(
+      {
+        priority: "P1",
+        kind: "planning_proposal_ready",
+        title,
+        summary: body,
+        workspaceId,
+        ...(planningAgentId ? { agentId: planningAgentId } : {}),
+        ...(result.meta.melosIssueId ? { issueId: result.meta.melosIssueId } : {}),
+        ...(result.meta.melosIssueIdentifier
+          ? { issueIdentifier: result.meta.melosIssueIdentifier }
+          : {}),
+        desktopStatus,
+        escalateAfterSeconds: DEFAULT_P1_ESCALATE_AFTER_SECONDS,
+        dedupKey,
+        actions: [
+          {
+            id: "open_paseo",
+            label: "前往 Paseo 确认",
+            style: "primary",
+            actionType: "open_paseo",
+            payload: {
+              workspaceId,
+              ...(planningAgentId ? { agentId: planningAgentId } : {}),
+              planVersion: result.pendingPlan.planVersion,
+            },
+          },
+          {
+            id: "dismiss",
+            label: "稍后处理",
+            style: "default",
+            actionType: "dismiss",
+            payload: { dedupKey },
+          },
+        ],
+      },
+      { bridgeDir: deps.attentionBridgeDir, nowFn },
+    );
+  } catch {
+    // attention-bridge 与桌面通知严格 fail-open，绝不阻断提案提交主流程
+  }
+
+  return result;
 }
 
 /**
@@ -2059,6 +2241,68 @@ async function runBatchAttachInBackground(
         ),
       );
     }
+
+    // 焊点 3（Contract-3）：后台建仓失败终态发送桌面通知 + P1 attention-bridge 事件（主动取消不触发）
+    if (!isCancelled) {
+      try {
+        const attentionClient = opts.deps.attentionClient ?? defaultAttentionClient;
+        const dedupKey = `provision_failed:${workspaceId}:${task.txnId}`;
+        const cleanErr = sanitizeAttentionText(errText, 300) || "后台建仓失败";
+        const title = "后台建仓失败 · 需要处理";
+        const desktopStatus = await attentionClient.sendDesktopNotificationSafe(
+          opts.deps.notifications,
+          {
+            title,
+            body: cleanErr,
+            key: dedupKey,
+            open: { type: "workspace", workspaceId },
+            data: {
+              kind: "workspace_provision_failed",
+              workspaceId,
+              txnId: task.txnId,
+            },
+          },
+        );
+        await attentionClient.emitAttentionEvent(
+          {
+            priority: "P1",
+            kind: "workspace_provision_failed",
+            title,
+            summary: cleanErr,
+            workspaceId,
+            ...(revertedMeta?.planningSession?.agentId
+              ? { agentId: revertedMeta.planningSession.agentId }
+              : {}),
+            ...(revertedMeta?.melosIssueId ? { issueId: revertedMeta.melosIssueId } : {}),
+            ...(revertedMeta?.melosIssueIdentifier
+              ? { issueIdentifier: revertedMeta.melosIssueIdentifier }
+              : {}),
+            desktopStatus,
+            escalateAfterSeconds: DEFAULT_P1_ESCALATE_AFTER_SECONDS,
+            dedupKey,
+            actions: [
+              {
+                id: "open_paseo",
+                label: "前往 Paseo 查看",
+                style: "primary",
+                actionType: "open_paseo",
+                payload: { workspaceId, txnId: task.txnId },
+              },
+              {
+                id: "dismiss",
+                label: "知道了",
+                style: "default",
+                actionType: "dismiss",
+                payload: { dedupKey },
+              },
+            ],
+          },
+          { bridgeDir: opts.deps.attentionBridgeDir, nowFn },
+        );
+      } catch {
+        // fail-open
+      }
+    }
   } finally {
     if (registry.activeBatchTasks.get(workspaceId) === task) {
       registry.activeBatchTasks.delete(workspaceId);
@@ -2070,6 +2314,7 @@ async function runBatchAttachInBackground(
   }
 
   // 改动原因：独立 try/catch 处理规划只读会话归档与开发 Lead 启动，异常时仅标记 devLeadSession.status = "failed" 绝不回滚 ready 与 worktree（CR P1-1）
+  let terminalMeta: MultiRepoMeta = committedReadyMeta;
   try {
     await archivePlanningReadonlySessions(paseo, workspaceId, committedReadyMeta.planningSession?.agentId).catch(() => {});
     const devLeadSession = await launchDevLeadSession(
@@ -2089,6 +2334,7 @@ async function runBatchAttachInBackground(
       index.set(workspaceId, updatedMeta);
       return updatedMeta;
     });
+    terminalMeta = finalMeta;
     registry.emit(buildProgressEventFromMeta(workspaceId, "completed", finalMeta, nowFn().toISOString()));
   } catch (leadErr) {
     const leadErrText = sanitizeErrorText(leadErr);
@@ -2104,10 +2350,129 @@ async function runBatchAttachInBackground(
       await persistWorkspaceMetaWithRollback(handle, meta, updatedMeta, "approveAndCommitPlan:devLeadFailed");
       index.set(workspaceId, updatedMeta);
       return updatedMeta;
-    }).catch(() => committedReadyMeta!);
+    }).catch(() => ({
+      ...committedReadyMeta!,
+      devLeadSession: {
+        status: "failed" as const,
+        error: leadErrText,
+      },
+    }));
+    terminalMeta = failedLeadMeta;
     registry.emit(
       buildProgressEventFromMeta(workspaceId, "completed", failedLeadMeta, nowFn().toISOString(), leadErrText),
     );
+  }
+
+  // 焊点 3（Contract-3）：后台建仓终态按 devLeadSession.status 分流——Lead 失败发 P1，成功才发 P2（fail-open）
+  try {
+    const attentionClient = opts.deps.attentionClient ?? defaultAttentionClient;
+    const issueTag = terminalMeta.melosIssueIdentifier
+      ? `（${terminalMeta.melosIssueIdentifier}）`
+      : "";
+
+    if (terminalMeta.devLeadSession?.status === "failed") {
+      const dedupKey = `dev_lead_failed:${workspaceId}:${task.txnId}`;
+      const cleanLeadErr = sanitizeAttentionText(
+        terminalMeta.devLeadSession.error || "开发 Lead 会话启动失败",
+        300,
+      );
+      const title = `开发 Lead 启动失败${issueTag}`;
+      const body = `仓库已就绪，但开发 Lead 会话启动失败：${cleanLeadErr}`;
+      const desktopStatus = await attentionClient.sendDesktopNotificationSafe(
+        opts.deps.notifications,
+        {
+          title,
+          body,
+          key: dedupKey,
+          open: { type: "workspace", workspaceId },
+          data: {
+            kind: "workspace_dev_lead_failed",
+            workspaceId,
+            txnId: task.txnId,
+            ...(terminalMeta.melosIssueIdentifier
+              ? { issueIdentifier: terminalMeta.melosIssueIdentifier }
+              : {}),
+          },
+        },
+      );
+      await attentionClient.emitAttentionEvent(
+        {
+          priority: "P1",
+          kind: "workspace_dev_lead_failed",
+          title,
+          summary: body,
+          workspaceId,
+          ...(terminalMeta.melosIssueId ? { issueId: terminalMeta.melosIssueId } : {}),
+          ...(terminalMeta.melosIssueIdentifier
+            ? { issueIdentifier: terminalMeta.melosIssueIdentifier }
+            : {}),
+          desktopStatus,
+          escalateAfterSeconds: DEFAULT_P1_ESCALATE_AFTER_SECONDS,
+          dedupKey,
+          actions: [
+            {
+              id: "open_paseo",
+              label: "打开工作区",
+              style: "primary",
+              actionType: "open_paseo",
+              payload: { workspaceId },
+            },
+            {
+              id: "dismiss",
+              label: "知道了",
+              style: "default",
+              actionType: "dismiss",
+              payload: { dedupKey },
+            },
+          ],
+        },
+        { bridgeDir: opts.deps.attentionBridgeDir, nowFn },
+      );
+    } else {
+      const dedupKey = `provision_done:${workspaceId}:${task.txnId}`;
+      const leadAgentId = terminalMeta.devLeadSession?.agentId;
+      const repoCount = selectedRepos.length;
+      const title = `多仓建仓完成${issueTag}`;
+      const body = `已完成 ${repoCount} 个仓库装配，开发 Lead 会话已就绪`;
+      const desktopStatus = await attentionClient.sendDesktopNotificationSafe(
+        opts.deps.notifications,
+        {
+          title,
+          body,
+          key: dedupKey,
+          open: leadAgentId
+            ? { type: "agent", agentId: leadAgentId }
+            : { type: "workspace", workspaceId },
+          data: {
+            kind: "workspace_provision_done",
+            workspaceId,
+            txnId: task.txnId,
+            ...(terminalMeta.melosIssueIdentifier
+              ? { issueIdentifier: terminalMeta.melosIssueIdentifier }
+              : {}),
+          },
+        },
+      );
+      await attentionClient.emitAttentionEvent(
+        {
+          priority: "P2",
+          kind: "workspace_provision_done",
+          title,
+          summary: body,
+          workspaceId,
+          ...(leadAgentId ? { agentId: leadAgentId } : {}),
+          ...(terminalMeta.melosIssueId ? { issueId: terminalMeta.melosIssueId } : {}),
+          ...(terminalMeta.melosIssueIdentifier
+            ? { issueIdentifier: terminalMeta.melosIssueIdentifier }
+            : {}),
+          desktopStatus,
+          dedupKey,
+        },
+        { bridgeDir: opts.deps.attentionBridgeDir, nowFn },
+      );
+    }
+  } catch {
+    // fail-open
   }
 }
 
@@ -2125,7 +2490,8 @@ export async function approveAndCommitPlan(
   const registry = deps.registry ?? defaultAiSessionPlanningRegistry;
   const index = deps.index ?? defaultMultiRepoIndex;
 
-  return withWorkspaceLock(input.workspaceId, async () => {
+  let resolvedPlanVersion: number | undefined;
+  const result = await withWorkspaceLock(input.workspaceId, async () => {
     if (registry.activeBatchTasks.has(input.workspaceId)) {
       throw new Error("[BATCH_IN_PROGRESS] 当前工作区已有进行中的后台建仓任务，请勿重复提交");
     }
@@ -2175,6 +2541,101 @@ export async function approveAndCommitPlan(
     }
 
     const nowIso = nowFn().toISOString();
+
+    // Task-First Wave 1（Contract-2）：进入 provisioning 前在工作区锁内原子创建单个 Melos 父单
+    // 幂等防重复：已有 melosIssueId 时绝不重复建单；外部建单成功后先暂存待提交结果，若本地双写失败重试同 planVersion 直接复用
+    let melosPatch: Partial<Pick<MultiRepoMeta, "melosIssueId" | "melosIssueIdentifier" | "melosProjectAlias" | "melosDevMode">> = {};
+    let pendingMelosIssueKey: string | undefined;
+    const effectiveDeliveryStrategy = input.deliveryStrategy ?? meta.deliveryStrategy;
+    if (input.createMelosIssue === true && !meta.melosIssueId && selectedRepos.length > 0) {
+      const requestedProjectAlias = input.melosProjectAlias?.trim();
+      if (!requestedProjectAlias) {
+        throw new Error("[MELOS_PROJECT_REQUIRED] 勾选同步创建 Melos 父单时必须选择目标项目");
+      }
+      const nowMs = nowFn().getTime();
+      prunePendingCreatedMelosIssues(nowMs);
+      const idempotencyKey = buildKickoffIdempotencyKey(input.workspaceId, meta.pendingPlan.planVersion ?? 0);
+      pendingMelosIssueKey = idempotencyKey;
+      const cached = pendingCreatedMelosIssues.get(idempotencyKey);
+      let createdIssue: CreateParentForKickoffResult;
+      if (cached) {
+        if (cached.workspaceId !== input.workspaceId || cached.projectAlias !== requestedProjectAlias) {
+          const conflictDetail =
+            cached.workspaceId !== input.workspaceId
+              ? "IDEMPOTENCY_CONFLICT: 该提案版本的幂等键已被其他工作区占用，不可静默复用旧父单"
+              : `IDEMPOTENCY_CONFLICT: 该提案版本已为项目 "${cached.projectAlias}" 创建了 Melos 父单（${cached.result.issueIdentifier}），不可改选为 "${requestedProjectAlias}" 静默绑定错误项目`;
+          throw new MelosKickoffError("MELOS_KICKOFF_CREATE_FAILED", conflictDetail, {
+            upstreamCode: "IDEMPOTENCY_CONFLICT",
+          });
+        }
+        createdIssue = cached.result;
+      } else {
+        const rawTitle =
+          input.melosIssueTitle?.trim() ||
+          meta.pendingPlan.summary?.trim() ||
+          deriveTitleFromRequirement(meta.originalRequirementText ?? "");
+        const issueTitle = sanitizeSecrets(rawTitle).trim().slice(0, 200) || meta.slug;
+        const rawDescription =
+          input.melosIssueDescription?.trim() ||
+          [
+            meta.pendingPlan.summary?.trim(),
+            meta.originalRequirementText?.trim(),
+            meta.supplementedRequirementText?.trim(),
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+        const issueDescription = rawDescription ? sanitizeSecrets(rawDescription).slice(0, 4000) : undefined;
+        const primaryBranch =
+          selectedRepos.find((r) => r.role !== "reference")?.branch?.trim() ||
+          selectedRepos[0]?.branch?.trim() ||
+          undefined;
+        const kickoffClient = deps.melosKickoffClient ?? defaultMelosKickoffClient;
+        try {
+          createdIssue = await kickoffClient.createParentForKickoff({
+            projectAlias: requestedProjectAlias,
+            title: issueTitle,
+            ...(issueDescription ? { description: issueDescription } : {}),
+            workspaceId: input.workspaceId,
+            idempotencyKey,
+            ...(meta.planningSession?.agentId ? { agentId: meta.planningSession.agentId } : {}),
+            ...(primaryBranch ? { branch: primaryBranch } : {}),
+            repos: selectedRepos.map((repo) => ({
+              alias: repo.alias,
+              ...(repo.baseBranch?.trim() ? { baseBranch: repo.baseBranch.trim() } : {}),
+              ...(repo.branch.trim() ? { branch: repo.branch.trim() } : {}),
+            })),
+            deliveryStrategy: effectiveDeliveryStrategy ?? "local_cr_then_cloud_qa",
+            devMode: "human",
+          });
+          // 先记录已建父单（保存规范化请求 projectAlias），待 persistWorkspaceMetaWithRollback 成功后再清理，确保写盘失败重试零重复建单且跨项目 fail-closed
+          const savedAtMs = nowFn().getTime();
+          prunePendingCreatedMelosIssues(savedAtMs);
+          while (pendingCreatedMelosIssues.size >= MAX_PENDING_MELOS_ISSUES) {
+            const oldestKey = pendingCreatedMelosIssues.keys().next().value;
+            if (oldestKey === undefined) break;
+            pendingCreatedMelosIssues.delete(oldestKey);
+          }
+          pendingCreatedMelosIssues.set(idempotencyKey, {
+            workspaceId: input.workspaceId,
+            projectAlias: requestedProjectAlias,
+            result: createdIssue,
+            createdAtMs: savedAtMs,
+          });
+        } catch (err) {
+          if (err instanceof MelosKickoffError) {
+            throw err;
+          }
+          throw new MelosKickoffError("MELOS_KICKOFF_CREATE_FAILED", sanitizeKickoffErrorText(err));
+        }
+      }
+      melosPatch = {
+        melosIssueId: sanitizeSecrets(createdIssue.issueId),
+        melosIssueIdentifier: sanitizeSecrets(createdIssue.issueIdentifier),
+        melosProjectAlias: sanitizeSecrets(createdIssue.projectAlias),
+        melosDevMode: createdIssue.devMode,
+      };
+    }
+
     const txnId = crypto.randomUUID();
     const initialProgress: BatchProgress = {
       txnId,
@@ -2195,13 +2656,33 @@ export async function approveAndCommitPlan(
 
     const nextMeta: MultiRepoMeta = {
       ...meta,
+      ...melosPatch,
+      ...(effectiveDeliveryStrategy ? { deliveryStrategy: effectiveDeliveryStrategy } : {}),
       planningPhase: "provisioning",
       pendingPlan: nextPendingPlan,
       batchProgress: initialProgress,
     };
 
-    await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "approveAndCommitPlan");
+    const flatMelosPatch = buildFlatMelosMetadata(nextMeta);
+    const hasFlatMelosPatch = Object.keys(flatMelosPatch).length > 0;
+    await persistWorkspaceMetaWithRollback(
+      handle,
+      meta,
+      nextMeta,
+      "approveAndCommitPlan",
+      undefined,
+      hasFlatMelosPatch ? flatMelosPatch : undefined,
+      hasFlatMelosPatch ? buildRollbackFlatMelosPatch(meta, flatMelosPatch) : undefined,
+    );
+    if (pendingMelosIssueKey) {
+      pendingCreatedMelosIssues.delete(pendingMelosIssueKey);
+    }
     index.set(input.workspaceId, nextMeta);
+
+    // 同步将顶层扁平 melos.* 键写入既有规划会话 metadata（尽力同步，不阻断后台建仓；新建 Lead 会话时也会写入同源键）
+    if (hasFlatMelosPatch && meta.planningSession?.agentId && paseo.agents?.ref) {
+      await paseo.agents.ref(meta.planningSession.agentId).setMetadata?.(flatMelosPatch)?.catch(() => {});
+    }
 
     const task: ActiveBatchTask = {
       txnId,
@@ -2231,15 +2712,42 @@ export async function approveAndCommitPlan(
       },
     );
 
+    resolvedPlanVersion = meta.pendingPlan.planVersion;
     return {
       workspaceId: input.workspaceId,
       accepted: true,
       txnId,
-      planningPhase: "provisioning",
+      planningPhase: "provisioning" as const,
       batchProgress: initialProgress,
       meta: nextMeta,
     };
   });
+
+  // 焊点 3（Contract-3）：确认开工成功后取消对应提案版本的挂起 P1 延迟升级（fail-open）
+  if (typeof resolvedPlanVersion === "number" && resolvedPlanVersion >= 1) {
+    try {
+      const attentionClient = deps.attentionClient ?? defaultAttentionClient;
+      await attentionClient.emitResolveAttention(
+        buildProposalReadyDedupKey(input.workspaceId, resolvedPlanVersion),
+        {
+          workspaceId: input.workspaceId,
+          ...(result.meta.planningSession?.agentId
+            ? { agentId: result.meta.planningSession.agentId }
+            : {}),
+          ...(result.meta.melosIssueId ? { issueId: result.meta.melosIssueId } : {}),
+          ...(result.meta.melosIssueIdentifier
+            ? { issueIdentifier: result.meta.melosIssueIdentifier }
+            : {}),
+          summary: "用户已确认选仓提案并启动后台建仓",
+        },
+        { bridgeDir: deps.attentionBridgeDir, nowFn },
+      );
+    } catch {
+      // fail-open
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -2360,6 +2868,30 @@ export async function abandonEmptyWorkspace(
     updatedAt: nowFn().toISOString(),
   });
 
+  // 焊点 3（Contract-3）：放弃空工作区后取消挂起的提案 P1 延迟升级（fail-open）
+  if (typeof archivedMeta.pendingPlan?.planVersion === "number" && archivedMeta.pendingPlan.planVersion >= 1) {
+    try {
+      const attentionClient = deps.attentionClient ?? defaultAttentionClient;
+      await attentionClient.emitResolveAttention(
+        buildProposalReadyDedupKey(input.workspaceId, archivedMeta.pendingPlan.planVersion),
+        {
+          workspaceId: input.workspaceId,
+          ...(archivedMeta.planningSession?.agentId
+            ? { agentId: archivedMeta.planningSession.agentId }
+            : {}),
+          ...(archivedMeta.melosIssueId ? { issueId: archivedMeta.melosIssueId } : {}),
+          ...(archivedMeta.melosIssueIdentifier
+            ? { issueIdentifier: archivedMeta.melosIssueIdentifier }
+            : {}),
+          summary: "用户已放弃未建仓空工作区",
+        },
+        { bridgeDir: deps.attentionBridgeDir, nowFn },
+      );
+    } catch {
+      // fail-open
+    }
+  }
+
   return {
     workspaceId: input.workspaceId,
     abandoned: true,
@@ -2463,7 +2995,8 @@ export async function unlockPlanningSession(
   const registry = deps.registry ?? defaultAiSessionPlanningRegistry;
   const index = deps.index ?? defaultMultiRepoIndex;
 
-  return withWorkspaceLock(input.workspaceId, async () => {
+  let resolvedPlanVersion: number | undefined;
+  const result = await withWorkspaceLock(input.workspaceId, async () => {
     if (registry.activeBatchTasks.has(input.workspaceId)) {
       throw new Error("[BATCH_IN_PROGRESS] 当前工作区正在执行后台建仓，请先取消后再解锁规划会话");
     }
@@ -2485,7 +3018,7 @@ export async function unlockPlanningSession(
       return {
         workspaceId: input.workspaceId,
         unlocked: true,
-        planningPhase: "ready",
+        planningPhase: "ready" as const,
         ...(meta.planningSession.agentId ? { unlockedAgentId: meta.planningSession.agentId } : {}),
         meta,
       };
@@ -2553,7 +3086,17 @@ export async function unlockPlanningSession(
       ...(nextDevLeadSession ? { devLeadSession: nextDevLeadSession } : {}),
     };
 
-    await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "unlockPlanningSession");
+    const flatMelosPatch = buildFlatMelosMetadata(nextMeta);
+    const hasFlatMelosPatch = Object.keys(flatMelosPatch).length > 0;
+    await persistWorkspaceMetaWithRollback(
+      handle,
+      meta,
+      nextMeta,
+      "unlockPlanningSession",
+      undefined,
+      hasFlatMelosPatch ? flatMelosPatch : undefined,
+      hasFlatMelosPatch ? buildRollbackFlatMelosPatch(meta, flatMelosPatch) : undefined,
+    );
     index.set(input.workspaceId, nextMeta);
 
     // 尽力更新受管 AGENTS.md 与清理只读元数据，失败不回滚已提交的 ready 状态
@@ -2576,14 +3119,39 @@ export async function unlockPlanningSession(
       updatedAt: nowIso,
     });
 
+    resolvedPlanVersion = meta.pendingPlan?.planVersion;
     return {
       workspaceId: input.workspaceId,
       unlocked: true,
-      planningPhase: "ready",
+      planningPhase: "ready" as const,
       ...(unlockedAgentId ? { unlockedAgentId } : {}),
       meta: nextMeta,
     };
   });
+
+  // 焊点 3（Contract-3）：解锁规划会话后取消挂起的提案 P1 延迟升级（fail-open）
+  if (typeof resolvedPlanVersion === "number" && resolvedPlanVersion >= 1) {
+    try {
+      const attentionClient = deps.attentionClient ?? defaultAttentionClient;
+      await attentionClient.emitResolveAttention(
+        buildProposalReadyDedupKey(input.workspaceId, resolvedPlanVersion),
+        {
+          workspaceId: input.workspaceId,
+          ...(result.unlockedAgentId ? { agentId: result.unlockedAgentId } : {}),
+          ...(result.meta.melosIssueId ? { issueId: result.meta.melosIssueId } : {}),
+          ...(result.meta.melosIssueIdentifier
+            ? { issueIdentifier: result.meta.melosIssueIdentifier }
+            : {}),
+          summary: "用户已跳过拉仓并解锁规划会话",
+        },
+        { bridgeDir: deps.attentionBridgeDir, nowFn },
+      );
+    } catch {
+      // fail-open
+    }
+  }
+
+  return result;
 }
 
 /**

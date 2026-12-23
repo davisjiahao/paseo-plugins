@@ -1592,6 +1592,7 @@ function createMultiRepoTools(
           rawInput,
           {
             ...options.planningDeps,
+            notifications: options.planningDeps?.notifications ?? options.notifications,
             registry: planningRegistry,
             index,
           },

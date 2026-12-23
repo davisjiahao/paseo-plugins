@@ -575,7 +575,7 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     assert.deepEqual(remainingReqEntries, ["evil.json", "req-short.json"]);
   });
 
-  it("④b 白名单允许 personal-assistants 与 paseo-bots 合法投递请求，仍拒绝未知调用方", async () => {
+  it("④b 白名单允许 personal-assistants、paseo-bots 与 dchat-bridge 合法投递请求，仍拒绝未知调用方", async () => {
     const tmp = await mkTmpDir("claim-bridge-bot-caller-");
     const bridgeDir = path.join(tmp, "claim-bridge");
     const seen: string[] = [];
@@ -615,6 +615,16 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     );
     await writeRequestFile(
       bridge.requestsDir,
+      "req-dchat_allow_001.json",
+      JSON.stringify(
+        makeEnvelope("dchat_allow_001", {
+          callerPlugin: "dchat-bridge",
+          input: { requirementText: "D-Chat 群发起电销报价页 504 超时兜底规划", title: "报价页超时兜底" },
+        }),
+      ),
+    );
+    await writeRequestFile(
+      bridge.requestsDir,
       "req-bot_deny_00001.json",
       JSON.stringify(makeEnvelope("bot_deny_00001", { callerPlugin: "unknown-caller" })),
     );
@@ -630,9 +640,15 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     if (okRes2.ok) {
       assert.equal((okRes2.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
     }
+    const okRes3 = await readResponse(bridge.responsesDir, "dchat_allow_001");
+    assert.equal(okRes3.ok, true);
+    if (okRes3.ok) {
+      assert.equal((okRes3.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
+    }
     assert.deepEqual(seen, [
       "跨 uranus 与 insurance-mcp-server 联调改造",
       "跨 ins-matrix-public 与 uranus 电销后端改造",
+      "D-Chat 群发起电销报价页 504 超时兜底规划",
     ]);
 
     const denyRes = await readResponse(bridge.responsesDir, "bot_deny_00001");

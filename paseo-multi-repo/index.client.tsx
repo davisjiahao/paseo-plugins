@@ -488,17 +488,23 @@ export default function contribute(client: PluginClientContext) {
     <MultiRepoSidebar
       {...props}
       navigation={wrapSidebarNavigation(props.navigation)}
-      onOpenCreateScreen={() => { // 改动原因：MOB001-T02 由 MultiRepoSidebarView 作为 #1 单一 dismiss 所有者；业务背景：确保新建工作区路由跳转成功后仅移动/紧凑态收起侧栏抽屉；影响范围：MultiRepoSidebarView onOpenCreateScreen
+      onOpenCreateScreen={() => { // 改动原因：MOB001-T02 由 MultiRepoSidebarView 作为 #1 单一 dismiss 所有者，统一经 navigateAndDismiss 收起抽屉；影响范围：MultiRepoSidebarView onOpenCreateScreen
         markCreateScreenOpenedInApp(readClientExplicitHostId());
         clearPendingPlanningTimers();
-        client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID }); // 先执行宿主新建工作区路由跳转，抛错时不触达下方 dismiss
-        if (isMobileOrCompact(props.layout)) props.dismiss?.(); // 仅移动/紧凑端在同步跳转无抛错后调用 dismiss 收起抽屉 1 次
+        navigateAndDismiss(
+          () => client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID }),
+          props.dismiss,
+          props.layout,
+        );
       }} // 结束 #1 新建工作区导航包装
-      onOpenAiCreateScreen={() => { // 改动原因：MOB001-T02 由 MultiRepoSidebarView 作为 #2 单一 dismiss 所有者；业务背景：确保 AI 建区路由跳转成功后仅移动/紧凑态收起侧栏抽屉；影响范围：MultiRepoSidebarView onOpenAiCreateScreen
+      onOpenAiCreateScreen={() => { // 改动原因：MOB001-T02 由 MultiRepoSidebarView 作为 #2 单一 dismiss 所有者，统一经 navigateAndDismiss 收起抽屉；影响范围：MultiRepoSidebarView onOpenAiCreateScreen
         markCreateScreenOpenedInApp(readClientExplicitHostId());
         clearPendingPlanningTimers();
-        client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } }); // 先携带 entry=ai 跳转向导，抛错时不触达下方 dismiss
-        if (isMobileOrCompact(props.layout)) props.dismiss?.(); // 仅移动/紧凑端在同步跳转无抛错后调用 dismiss 收起抽屉 1 次
+        navigateAndDismiss(
+          () => client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID, params: { entry: "ai" } }),
+          props.dismiss,
+          props.layout,
+        );
       }} // 结束 #2 AI 建区导航包装
       onOpenTeamScreen={(teamId, tab) => {
         clearPendingPlanningTimers();

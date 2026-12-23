@@ -58,6 +58,7 @@ import {
   setFocusedRepo,
   setLastSessionSelection, // 弹窗创建成功后持久化记住用户上次选用的 Profile/自定义智能体
   setSidebarSortMode, // 改动原因：导入 Web 端排序偏好写入动作；业务背景：工具栏快捷菜单立即应用并保存排序；影响范围：MultiRepoSidebar.tsx
+  setSidebarViewMode, // 焊点 1B：顶部任务流｜仓库树视图切换持久化动作
   toggleMultiRepo, // MSG-001：点击子仓行左侧折叠箭头切换子仓会话折叠态（CONTRACT-MSG001-04/05）
   toggleMultiWorkspace,
   toggleParentAgent,
@@ -92,6 +93,8 @@ import {
   type SidebarShellMode,
 } from "./host-nav-rail"; // V4：最左侧 40px 竖向图标栏与统一宿主侧栏宽度/隐藏控制器
 import { GlobalNavRail } from "./GlobalNavRail"; // V4：最左侧固定 40px 竖向纯图标栏
+import { buildTaskFlowModel, type TaskFlowCard } from "../../shared/sidebar-task-flow";
+import { TaskFlowSidebar } from "./TaskFlowSidebar";
 import {
   BotsUnifiedSection,
   TeamsUnifiedSection,
@@ -6090,6 +6093,81 @@ export function MultiRepoSidebar({
     [dismiss, layout, navigation, toast], // 依赖抽屉收起与导航上下文
   ); // 结束 handleOpenAgentWithDismiss
 
+  // 焊点 1B：纯任务流视图模型（仅按需消费 workspaces / groupedAgents / multiRepoMap，严禁暴露路径与目录树）
+  const taskFlowModel = useMemo(
+    () =>
+      buildTaskFlowModel({
+        workspaces,
+        agentsByWorkspaceKey: groupedAgents,
+        multiRepoByWorkspaceKey: multiRepoMap,
+      }),
+    [groupedAgents, multiRepoMap, workspaces],
+  );
+
+  const handleStartTaskFlowRequirement = useCallback(() => {
+    try {
+      setExternalPluginActive(false);
+      setClickedExternalId(null);
+      // 复用 MultiRepoSidebarView 已通过 navigateAndDismiss 封装的单一 dismiss 所有者回调，避免移动端重复 dismiss 且确保抽屉自动收起
+      if (onOpenAiCreateScreen) {
+        onOpenAiCreateScreen();
+      } else {
+        onOpenCreateScreen();
+      }
+    } catch (err) {
+      toast.show(`打开新需求规划失败: ${err instanceof Error ? err.message : String(err)}`, {
+        variant: "error",
+      });
+    }
+  }, [onOpenAiCreateScreen, onOpenCreateScreen, toast]);
+
+  const handleOpenTaskFlowCard = useCallback(
+    (card: TaskFlowCard) => {
+      if (card.targetAgentId) {
+        const matchedAgent = agents.find(
+          (a) => a.hostId === card.hostId && a.id === card.targetAgentId,
+        );
+        if (matchedAgent) {
+          handleOpenAgentWithDismiss(matchedAgent.ref);
+          return;
+        }
+      }
+      if (card.targetAction === "open_planning" && onOpenPlanningPanel) {
+        try {
+          setExternalPluginActive(false);
+          setClickedExternalId(null);
+          navigateAndDismiss(
+            () => onOpenPlanningPanel(card.workspaceId, { layout, hostId: card.hostId }),
+            dismiss,
+            layout,
+          );
+          return;
+        } catch (err) {
+          toast.show(`打开规划面板失败: ${err instanceof Error ? err.message : String(err)}`, {
+            variant: "error",
+          });
+          return;
+        }
+      }
+      const matchedWorkspace = workspaces.find(
+        (ws) => ws.hostId === card.hostId && ws.id === card.workspaceId,
+      );
+      if (matchedWorkspace) {
+        handleOpenWorkspaceWithDismiss(matchedWorkspace.ref);
+      }
+    },
+    [
+      agents,
+      dismiss,
+      handleOpenAgentWithDismiss,
+      handleOpenWorkspaceWithDismiss,
+      layout,
+      onOpenPlanningPanel,
+      toast,
+      workspaces,
+    ],
+  );
+
   // V4 状态 A：点击最左侧顶部「工作台」图标 -> 立即清除外部激活态、重新展开第二列，若停留在外部插件页则同步切回工作台主视图
   const handleSelectWorkspaces = useCallback(() => {
     const pathname = (globalThis as { location?: { readonly pathname?: string } }).location?.pathname ?? null;
@@ -6385,6 +6463,97 @@ export function MultiRepoSidebar({
       {/* V4 状态 B：点击左侧外部全局图标时隐藏第二列让右侧 100% 全铺满；点「工作台」或移动/紧凑端即刻完整展示第二列 */}
       {!isRailOnlyMode ? (
         <View testID="sidebar-workspace-column" style={styles.workspaceColumn}>
+          {/* 焊点 1B：顶部紧凑分段开关（任务流｜仓库树），适配 ~295px 净宽，一键无损切换 */}
+          <View
+            testID="sidebar-mode-switcher"
+            style={[
+              styles.modeSwitcherBar,
+              { borderBottomColor: palette.guide, backgroundColor: palette.background },
+            ]}
+          >
+            <View
+              style={[
+                styles.modeSwitcherTrack,
+                { borderColor: palette.guide, backgroundColor: palette.hover },
+              ]}
+            >
+              <Pressable
+                testID="sidebar-mode-tasks"
+                accessibilityRole="button"
+                accessibilityLabel="切换到任务流视图"
+                accessibilityState={{ selected: uiState.sidebarViewMode === "tasks" }}
+                onPress={() => setSidebarViewMode("tasks")}
+                style={({ pressed }) => [
+                  styles.modeSwitcherBtn,
+                  uiState.sidebarViewMode === "tasks"
+                    ? { backgroundColor: palette.selected, borderColor: palette.accent }
+                    : { backgroundColor: pressed ? palette.pressed : "transparent", borderColor: "transparent" },
+                ]}
+              >
+                <Icon
+                  name="Sparkles"
+                  size={12}
+                  color={uiState.sidebarViewMode === "tasks" ? palette.accent : palette.muted}
+                />
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={[
+                    styles.modeSwitcherText,
+                    {
+                      color:
+                        uiState.sidebarViewMode === "tasks" ? palette.foreground : palette.muted,
+                    },
+                  ]}
+                >
+                  任务流
+                </Text>
+              </Pressable>
+
+              <Pressable
+                testID="sidebar-mode-repos"
+                accessibilityRole="button"
+                accessibilityLabel="切换到仓库树视图"
+                accessibilityState={{ selected: uiState.sidebarViewMode === "repos" }}
+                onPress={() => setSidebarViewMode("repos")}
+                style={({ pressed }) => [
+                  styles.modeSwitcherBtn,
+                  uiState.sidebarViewMode === "repos"
+                    ? { backgroundColor: palette.selected, borderColor: palette.accent }
+                    : { backgroundColor: pressed ? palette.pressed : "transparent", borderColor: "transparent" },
+                ]}
+              >
+                <Icon
+                  name="FolderGit2"
+                  size={12}
+                  color={uiState.sidebarViewMode === "repos" ? palette.accent : palette.muted}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.modeSwitcherText,
+                    {
+                      color:
+                        uiState.sidebarViewMode === "repos" ? palette.foreground : palette.muted,
+                    },
+                  ]}
+                >
+                  仓库树
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {uiState.sidebarViewMode === "tasks" ? (
+            <TaskFlowSidebar
+              model={taskFlowModel}
+              activeWorkspaceKey={activeWorkspaceKey}
+              palette={palette}
+              onStartNewRequirement={handleStartTaskFlowRequirement}
+              onOpenCard={handleOpenTaskFlowCard}
+              onSwitchToRepos={() => setSidebarViewMode("repos")}
+            />
+          ) : (
           <ScrollView
             style={{ flex: 1 }}
             contentContainerStyle={{ paddingBottom: 18 }}
@@ -6724,6 +6893,7 @@ export function MultiRepoSidebar({
               </View>
             </View>
           </ScrollView>
+          )}
         </View>
       ) : null}
 
@@ -7640,6 +7810,38 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     minHeight: 0,
+  },
+  modeSwitcherBar: {
+    paddingHorizontal: 8,
+    paddingTop: 6,
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+  },
+  modeSwitcherTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 2,
+    gap: 3,
+  },
+  modeSwitcherBtn: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 32,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    paddingVertical: 5,
+    paddingHorizontal: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  modeSwitcherText: {
+    fontSize: 11,
+    fontWeight: "600",
+    flexShrink: 1,
   },
   toolbar: {
     paddingHorizontal: 10,

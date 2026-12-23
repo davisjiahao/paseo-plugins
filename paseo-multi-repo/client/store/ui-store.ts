@@ -22,6 +22,9 @@ export const MAX_REVIEW_CONTEXT_LINE_LENGTH = 300; // 单行压缩截断保护�
 
 export type DiffViewMode = "unified" | "split";
 
+/** Task-First 焊点 1B：侧栏视图模式（`"tasks"` 纯任务流 / `"repos"` 既有仓库树 + Bots/小队）。 */
+export type SidebarViewMode = "tasks" | "repos";
+
 /** MRW-001：单仓工作区隔离模式枚举，持久化记住用户最近选择的单仓打开方式（DEC-MRW001-06）。 */
 export type SingleRepoIsolationMode = "branch-off" | "local" | "checkout-branch"; // 支持新建 Worktree 分支、直开本地目录与检出已有分支三种模式
 
@@ -125,6 +128,8 @@ export interface UiStoreState {
   readonly hostHeaderNavCollapsed: boolean; // 独立保存宿主顶部导航折叠偏好。
   /** V2：桌面 Web 顶部 36px 图标条最右侧双向切换开关（false=默认视觉收起原生菜单，true=展开原生菜单）。 */
   readonly hostNativeMenuExpanded: boolean;
+  /** 侧栏视图模式偏好（`"tasks"` 任务流 / `"repos"` 仓库树，默认 `"repos"` 兼容既有侧栏）。 */
+  readonly sidebarViewMode: SidebarViewMode;
   /** 侧栏工作区与会话排序偏好（设备级持久化，默认 `"status"` 按状态排序）。 */
   readonly sidebarSortMode: SidebarSortMode; // 改动原因：默认排序由 default 升级为 status；业务背景：SSF-001 侧栏按状态排序；影响范围：ui-store.ts、RepoSetsScreen.tsx、MultiRepoSidebar.tsx
   /** SSF-001：标记 Web 端是否已完成历史 `"default"` 到 `"status"` 的一次迁移（手选 `"default"` 时保持 `true`）。 */
@@ -159,6 +164,7 @@ function createEmptyState(): UiStoreState {
     toolbarCollapsed: false,
     hostHeaderNavCollapsed: false, // 首次使用仍显示宿主顶部导航。
     hostNativeMenuExpanded: false, // V2 默认收起原生纵向大菜单，仅展示顶部 36px 全局模块图标条。
+    sidebarViewMode: "repos", // 焊点 1B：默认保持既有仓库树，支持一键切换任务流并持久化
     sidebarSortMode: "status", // 改动原因：全新空状态默认按状态排序；业务背景：SSF-001 新默认排序档位；影响范围：createEmptyState
     sidebarSortDefaultMigrated: true, // 改动原因：空状态直接标记已迁移为 true；业务背景：DEC-SSF001-01 消除写出 status/false；影响范围：createEmptyState 与落盘载荷
     singleRepoIsolationMode: "branch-off", // 默认新建 Worktree 分支模式，与既有单仓行为保持安全一致
@@ -201,6 +207,10 @@ function sanitizeSingleRepoIsolationMode(raw: unknown): SingleRepoIsolationMode 
   } // 结束合法枚举判定
   return "branch-off"; // 旧版 v1 快照缺失或包含非法值时安全回退默认 "branch-off"
 } // 结束单仓模式清洗辅助
+
+function sanitizeSidebarViewMode(raw: unknown): SidebarViewMode {
+  return raw === "tasks" || raw === "repos" ? raw : "repos";
+}
 
 function isValidSidebarSortMode(raw: unknown): raw is SidebarSortMode { // 校验值是否为五档合法排序枚举之一，供清洗与跨标签过渡期合并复用
   return raw === "status" || raw === "default" || raw === "recent_activity" || raw === "newest" || raw === "name"; // 仅放行五档合法排序枚举
@@ -423,6 +433,7 @@ function sanitizeState(raw: unknown): UiStoreState {
     toolbarCollapsed: typeof raw.toolbarCollapsed === "boolean" ? raw.toolbarCollapsed : false,
     hostHeaderNavCollapsed: raw.hostHeaderNavCollapsed === true, // 旧 v1 快照缺少该字段时保持展开。
     hostNativeMenuExpanded: raw.hostNativeMenuExpanded === true, // 兼容旧快照：缺省默认收起原生菜单。
+    sidebarViewMode: sanitizeSidebarViewMode(raw.sidebarViewMode), // 焊点 1B：兼容旧快照缺失与非法枚举
     sidebarSortMode: migratedSort.sidebarSortMode, // 改动原因：采用内存归一后的排序模式；业务背景：TC-SSF001-02；影响范围：sanitizeState
     sidebarSortDefaultMigrated: migratedSort.sidebarSortDefaultMigrated, // 改动原因：始终置为 true 防止后续普通写盘写出 status/false；业务背景：DEC-SSF001-01；影响范围：sanitizeState
     singleRepoIsolationMode: sanitizeSingleRepoIsolationMode(raw.singleRepoIsolationMode), // 兼容旧 v1 快照与非法枚举值，保留其余全部有效偏好
@@ -844,6 +855,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
     toolbarCollapsed: patch.toolbarCollapsed !== undefined ? patch.toolbarCollapsed : cleaned.toolbarCollapsed, // 重放或保留磁盘工具栏折叠偏好
     hostHeaderNavCollapsed, // 显式保持 Web 专属宿主导航折叠态原样不动
     hostNativeMenuExpanded: currentState.hostNativeMenuExpanded, // 显式保持 Web 专属原生菜单双向开关态原样不动
+    sidebarViewMode: currentState.sidebarViewMode, // 保持侧栏视图模式不被 14 字段设备文档基底覆盖
     sidebarSortMode, // ui_state 的历史数据不能覆盖内存排序值。
     sidebarSortDefaultMigrated, // 改动原因：保留当前内存迁移标记不被 ui_state 基底覆盖；业务背景：SSF-001；影响范围：applyPendingDevicePatchToBase
     singleRepoIsolationMode: // 重放或保留磁盘单仓隔离模式
@@ -2041,6 +2053,20 @@ export function setHostNativeMenuExpanded(expanded: boolean): void {
   updateState((prev) => {
     if (prev.hostNativeMenuExpanded === expanded) return prev;
     return { ...prev, hostNativeMenuExpanded: expanded };
+  });
+}
+
+/** 读取当前侧栏视图模式（`"tasks"` | `"repos"`）。 */
+export function getSidebarViewMode(): SidebarViewMode {
+  return currentState.sidebarViewMode;
+}
+
+/** 切换并持久化侧栏视图模式（非法值安全回退 `"repos"`）。 */
+export function setSidebarViewMode(mode: SidebarViewMode): void {
+  const safeMode = sanitizeSidebarViewMode(mode);
+  updateState((prev) => {
+    if (prev.sidebarViewMode === safeMode) return prev;
+    return { ...prev, sidebarViewMode: safeMode };
   });
 }
 

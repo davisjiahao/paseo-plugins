@@ -666,6 +666,8 @@ export const MultiRepoMetaSchema = z.object({
   melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID（供 melos-hub 透传）
   melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号（如 INS-123）
   melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
+  melosDevMode: z.enum(["human", "ai"]).optional(), // Task-First Wave 1：关联 Melos 工单 dev_mode（缺省 "human"）
+  deliveryStrategy: z.enum(["local_cr_then_cloud_qa", "local_only"]).optional(), // Task-First Wave 1：开工确认卡收敛的交付策略
   releaseOrder: ReleaseOrderSchema.optional(), // W3：按上下游拓扑建议的发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
   seedContext: PlanningSeedContextSchema.optional(), // W3：规划种子上下文（供 melos-hub 多仓吃单透传）
@@ -2025,12 +2027,85 @@ export const SupplementPlanningRequirementOutputSchema = z.object({ // 补充需
 }); // 结束 SupplementPlanningRequirementOutputSchema
 export type SupplementPlanningRequirementOutput = z.output<typeof SupplementPlanningRequirementOutputSchema>; // 导出出参类型
 
+export const KickoffDeliveryStrategySchema = z.enum(["local_cr_then_cloud_qa", "local_only"]);
+export type KickoffDeliveryStrategy = z.output<typeof KickoffDeliveryStrategySchema>;
+
+export const KickoffDevModeSchema = z.enum(["human", "ai"]);
+export type KickoffDevMode = z.output<typeof KickoffDevModeSchema>;
+
+export const RecommendMelosProjectInputSchema = z.object({
+  repoAliases: z.array(z.string().trim().min(1).max(128)).max(50).optional(),
+  repoPaths: z.array(z.string().trim().min(1).max(512)).max(50).optional(),
+  title: z.string().trim().max(200).optional(),
+  requirementSummary: z.string().trim().max(2000).optional(),
+});
+export type RecommendMelosProjectInput = z.output<typeof RecommendMelosProjectInputSchema>;
+
+export const KickoffProjectOptionSchema = z.object({
+  alias: z.string().min(1),
+  name: z.string().min(1),
+  matchedRepoCount: z.number().int().nonnegative(),
+});
+export type KickoffProjectOption = z.output<typeof KickoffProjectOptionSchema>;
+
+export const RecommendMelosProjectResultSchema = z.object({
+  recommendedProjectAlias: z.string().min(1).nullable(),
+  recommendedProjectName: z.string().optional(),
+  confidence: z.enum(["high", "medium", "low", "none"]),
+  reason: z.string().optional(),
+  matchedRepos: z.array(z.string()),
+  availableProjects: z.array(KickoffProjectOptionSchema),
+});
+export type RecommendMelosProjectResult = z.output<typeof RecommendMelosProjectResultSchema>;
+
+export const RecommendMelosProjectOutputSchema = RecommendMelosProjectResultSchema.extend({
+  available: z.boolean(),
+});
+export type RecommendMelosProjectOutput = z.output<typeof RecommendMelosProjectOutputSchema>;
+
+export const CreateParentForKickoffRepoSchema = z.object({
+  alias: z.string().trim().min(1).max(128),
+  baseBranch: z.string().trim().min(1).max(200).optional(),
+  branch: z.string().trim().min(1).max(200).optional(),
+});
+
+export const CreateParentForKickoffInputSchema = z.object({
+  projectAlias: z.string().trim().min(1, "Melos 项目别名不能为空").max(128),
+  title: z.string().trim().min(1, "Melos 工单标题不能为空").max(200),
+  description: z.string().trim().max(10_000).optional(),
+  workspaceId: z.string().trim().min(1).max(128),
+  idempotencyKey: z.string().regex(/^[A-Za-z0-9:._-]{4,128}$/).optional(), // 防超时或本地写盘失败重试重复建单的确定性幂等键
+  agentId: z.string().trim().min(1).max(128).optional(),
+  branch: z.string().trim().min(1).max(200).optional(),
+  repos: z.array(CreateParentForKickoffRepoSchema).max(50).optional(),
+  deliveryStrategy: KickoffDeliveryStrategySchema.optional(),
+  devMode: KickoffDevModeSchema.optional(),
+});
+export type CreateParentForKickoffInput = z.output<typeof CreateParentForKickoffInputSchema>;
+
+export const CreateParentForKickoffResultSchema = z.object({
+  issueId: z.string().trim().min(1),
+  issueIdentifier: z.string().trim().min(1),
+  projectAlias: z.string().trim().min(1),
+  projectName: z.string().optional(),
+  workspaceId: z.string().trim().min(1),
+  devMode: KickoffDevModeSchema,
+  paseoAckPosted: z.boolean(),
+  warning: z.string().optional(),
+});
+export type CreateParentForKickoffResult = z.output<typeof CreateParentForKickoffResultSchema>;
+
 export const ApproveAndCommitPlanInputSchema = z.object({ // 确认提案并触发后台异步建仓入参 Schema
   workspaceId: z.string().min(1), // 目标空多仓工作区 ID
   expectedPlanVersion: z.number().int().positive().optional(), // 可选期望提案版本号（防并发过时提交）
   repos: z.array(WorkspacePlanRepoSchema).max(50).optional(), // 可选用户在面板微调后的仓库提案清单（缺省沿用 pendingPlan.repos）
   manualOverrideConfirmed: z.boolean().optional(), // 纯外链告警下用户人工勾选确认继续建仓标志
   leadProfileIdOverride: z.string().trim().min(1).max(128).optional(), // 可选按次覆写开发 Lead Profile ID
+  createMelosIssue: z.boolean().optional(), // Task-First Wave 1：开工确认时是否同步创建单个 Melos 父单
+  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // Task-First Wave 1：创建 Melos 父单目标项目别名
+  melosIssueTitle: z.string().trim().min(1).max(200).optional(), // Task-First Wave 1：创建 Melos 父单标题
+  melosIssueDescription: z.string().trim().max(10_000).optional(), // Task-First Wave 1：创建 Melos 父单脱敏摘要
+  deliveryStrategy: KickoffDeliveryStrategySchema.optional(), // Task-First Wave 1：交付策略
 }); // 结束 ApproveAndCommitPlanInputSchema
 export type ApproveAndCommitPlanInput = z.output<typeof ApproveAndCommitPlanInputSchema>; // 导出入参类型
 
