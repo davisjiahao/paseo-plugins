@@ -21,6 +21,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  getDchatTwinSidebarSummaryRpc,
   getMelosWatchBindingsRpc,
   listMultiRepoWorkspacesRpc,
   resolveGitProjectsRpc,
@@ -99,6 +100,7 @@ import { GlobalNavRail } from "./GlobalNavRail"; // V4：最左侧固定 40px �
 import {
   DAILY_CATEGORY_META_KEY,
   TASK_TRACK_META_KEY,
+  buildDchatTwinSurfaceUrl,
   buildTaskFlowModel,
   isManagedBotPathHint,
   mergeTaskFlowWorkspaces,
@@ -201,6 +203,7 @@ import {
 } from "./sidebar-model";
 
 const EMPTY_HOSTS: readonly PluginHostSummary[] = [];
+const DCHAT_TWIN_SUMMARY_QUERY_KEY = ["multi-repo", "dchat-twin-summary"] as const;
 const EMPTY_ACTIVE_SELECTION_EXPANSION: ActiveSelectionExpansionResult = { // 改动原因：定义冻结空选中穿透集合常量；业务背景：搜索态短路复用避免无关对象分配（TC-SSF001-08）；影响范围：MultiRepoSidebar.tsx
   projectGroupKeys: new Set<string>(), // 空单仓项目分组集合
   multiWorkspaceKeys: new Set<string>(), // 空多仓工作区集合
@@ -229,6 +232,8 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
   ) => void;
   /** 需求 5：Bot 详情抽屉进入本插件内置完整配置页兜底入口。 */
   readonly onOpenBotConfigScreen?: (botId: string) => void;
+  /** 可选：打开 Work Hub D-Chat 数字分身收件箱回调（缺省走 Web URL 参数路由或降级点击 Work Hub 导航项）。 */
+  readonly onOpenDchatTwin?: (dchatItemId?: string) => void;
 }
 
 const QUICK_CREATE_LOCK_MS = 3_000; // 改动原因：MOB001-T02 定义 #8 快捷创建后置跳转失败防重送锁时长（3000ms）；业务背景：创建落盘后 3 秒内同 key 重复点击不重发创建 RPC；影响范围：executeQuickCreateSessionFlow
@@ -4650,6 +4655,7 @@ export function MultiRepoSidebar({
   onOpenChangesPanel,
   onOpenExternalPanel,
   onOpenBotConfigScreen,
+  onOpenDchatTwin,
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
   const uiState = useUiStore();
@@ -4761,6 +4767,7 @@ export function MultiRepoSidebar({
   const retryPlanningSession = useRpc(retryPlanningSessionRpc);
   const startAiSessionPlanning = useRpc(startAiSessionPlanningRpc);
   const listBotsAndTeams = useRpc(listBotsAndTeamsRpc);
+  const getDchatTwinSidebarSummary = useRpc(getDchatTwinSidebarSummaryRpc);
   const createBot = useRpc(createBotRpc);
   const updateBot = useRpc(updateBotRpc);
   const getMelosWatchBindings = useRpc(getMelosWatchBindingsRpc);
@@ -4774,6 +4781,22 @@ export function MultiRepoSidebar({
     queryKey: BOTS_TEAMS_QUERY_KEY,
     queryFn: () => listBotsAndTeams({}),
     staleTime: 30_000,
+  });
+  // 任务流视图轻量轮询 Work Hub D-Chat 数字分身只读摘要（fail-open，非任务流视图暂停请求）
+  const dchatTwinSummaryQuery = useQuery({
+    queryKey: DCHAT_TWIN_SUMMARY_QUERY_KEY,
+    queryFn: async () => {
+      try {
+        const res = await getDchatTwinSidebarSummary({});
+        return res && res.version === 1 && Array.isArray(res.urgentItems) ? res : null;
+      } catch {
+        return null;
+      }
+    },
+    enabled: uiState.sidebarViewMode === "tasks",
+    staleTime: 30_000,
+    refetchInterval: uiState.sidebarViewMode === "tasks" ? 30_000 : false,
+    retry: false,
   });
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [drawerBot, setDrawerBot] = useState<BotEntry | null>(null);
@@ -6665,6 +6688,80 @@ export function MultiRepoSidebar({
     ],
   );
 
+  // 打开 Work Hub D-Chat 数字分身轨道：优先携带 tab=tasks&track=dchat[&dchatItemId]，失败时降级打开 Work Hub 主屏
+  const handleOpenDchatTwin = useCallback(
+    (dchatItemId?: string) => {
+      if (onOpenDchatTwin) {
+        try {
+          navigateAndDismiss(() => onOpenDchatTwin(dchatItemId), dismiss, layout);
+          return;
+        } catch {
+          // 外部回调失败时不阻塞侧栏，继续降级至下方 Web URL/导航项/提示
+        }
+      }
+      const workHubNavItem = globalNavItems.find(
+        (item) =>
+          Boolean(item.testId?.toLowerCase().startsWith("plugin-sidebar-melos-hub-")) ||
+          /work hub|melos/i.test(item.label),
+      );
+      if (hasWebDomAccess) {
+        const g = globalThis as {
+          readonly location?: { readonly pathname?: string };
+          readonly history?: {
+            readonly pushState?: (state: unknown, title: string, url: string) => void;
+          };
+          readonly dispatchEvent?: (event: unknown) => boolean;
+          readonly PopStateEvent?: new (type: string) => unknown;
+          readonly Event?: new (type: string) => unknown;
+        };
+        const targetUrl = buildDchatTwinSurfaceUrl(g.location?.pathname, dchatItemId);
+        if (targetUrl && typeof g.history?.pushState === "function" && typeof g.dispatchEvent === "function") {
+          try {
+            navigateAndDismiss(
+              () => {
+                g.history!.pushState!(null, "", targetUrl);
+                const event =
+                  typeof g.PopStateEvent === "function"
+                    ? new g.PopStateEvent("popstate")
+                    : typeof g.Event === "function"
+                      ? new g.Event("popstate")
+                      : null;
+                if (event) {
+                  g.dispatchEvent!(event);
+                }
+              },
+              dismiss,
+              layout,
+            );
+            setExternalPluginActive(true);
+            if (workHubNavItem) {
+              setClickedExternalId(workHubNavItem.id);
+            }
+            queueMicrotask(() => hostNavRailController.current?.rescan());
+            setTimeout(() => hostNavRailController.current?.rescan(), 120);
+            return;
+          } catch {
+            // URL 导航失败时继续降级至 Work Hub 侧栏主入口
+          }
+        }
+      }
+      if (workHubNavItem) {
+        navigateAndDismiss(() => handleSelectExternalNavItem(workHubNavItem), dismiss, layout);
+        return;
+      }
+      toast.show("请从左侧导航打开 Work Hub 查看 D-Chat 分身", { variant: "info" });
+    },
+    [
+      dismiss,
+      globalNavItems,
+      handleSelectExternalNavItem,
+      hasWebDomAccess,
+      layout,
+      onOpenDchatTwin,
+      toast,
+    ],
+  );
+
   // V4 状态 A：点击最左侧顶部「工作台」图标 -> 立即清除外部激活态、重新展开第二列，若停留在外部插件页则同步切回工作台主视图
   const handleSelectWorkspaces = useCallback(() => {
     const pathname = (globalThis as { location?: { readonly pathname?: string } }).location?.pathname ?? null;
@@ -7069,6 +7166,8 @@ export function MultiRepoSidebar({
                 handleOpenTaskFlowAgent(session.hostId, session.agentId)
               }
               onSwitchToRepos={() => setSidebarViewMode("repos")}
+              dchatTwinSummary={dchatTwinSummaryQuery.data ?? null}
+              onOpenDchatTwin={handleOpenDchatTwin}
             />
           ) : (
           <ScrollView

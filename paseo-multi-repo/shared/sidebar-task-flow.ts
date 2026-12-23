@@ -1624,3 +1624,91 @@ export function filterTaskFlowModel(model: TaskFlowModel, query: string): TaskFl
     hiddenWorkspaceCount: model.hiddenWorkspaceCount,
   };
 }
+
+/**
+ * Work Hub D-Chat 数字分身跨插件只读摘要条目（对应 SPEC §2.1 `sidebar-summary.json`）。
+ * 纯数据结构，供服务端读取器、RPC 契约与 V2 任务流侧栏共享。
+ */
+export interface DchatTwinSummaryUrgentItem {
+  readonly id: string;
+  readonly title: string;
+  readonly senderName: string;
+  readonly channelType: "dm" | "group";
+  readonly kind: string;
+  readonly level: "L0" | "L1" | "L2";
+  readonly linkedIssueIdentifier?: string;
+  readonly updatedAt: string;
+}
+
+/**
+ * 归一化后的 D-Chat 数字分身侧栏摘要（含 TTL 过期标记 `stale`）。
+ */
+export interface DchatTwinSidebarSummary {
+  readonly version: 1;
+  readonly updatedAt: string;
+  readonly stale: boolean;
+  readonly listening: boolean;
+  readonly dmEnabled: boolean;
+  readonly whitelistGroupCount: number;
+  readonly pendingCount: number;
+  readonly urgentApprovalCount: number;
+  readonly autoHandledTodayCount: number;
+  readonly urgentItems: readonly DchatTwinSummaryUrgentItem[];
+}
+
+/**
+ * 按任务流搜索关键词过滤 D-Chat 高优待拍板条目（空查询原样返回）。
+ */
+export function filterDchatTwinUrgentItems(
+  items: readonly DchatTwinSummaryUrgentItem[],
+  query: string,
+): readonly DchatTwinSummaryUrgentItem[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return items;
+  return items.filter((item) =>
+    matchesNeedle(
+      [
+        item.title,
+        item.senderName,
+        item.linkedIssueIdentifier,
+        item.level,
+        item.kind,
+        "dchat",
+      ],
+      needle,
+    ),
+  );
+}
+
+/**
+ * 构造打开 Work Hub D-Chat 分身收件箱的标准屏幕参数。
+ */
+export function buildDchatTwinScreenParams(dchatItemId?: string): Record<string, string> {
+  const params: Record<string, string> = {
+    tab: "tasks",
+    track: "dchat",
+  };
+  const cleanId = dchatItemId?.trim();
+  if (cleanId) {
+    params.dchatItemId = cleanId;
+  }
+  return params;
+}
+
+/**
+ * 基于当前宿主 Web pathname（须含 `/h/<hostId>` 前缀）生成直达 Work Hub D-Chat 轨道的 URL；
+ * 无法识别 host 前缀时返回 null，交由调用方降级点击左侧 Work Hub 导航项打开主屏。
+ */
+export function buildDchatTwinSurfaceUrl(
+  pathname: string | null | undefined,
+  dchatItemId?: string,
+): string | null {
+  if (!pathname) return null;
+  const hostPrefixMatch = /^(\/h\/[^/?#]+)/.exec(pathname.trim());
+  if (!hostPrefixMatch) return null;
+  const params = buildDchatTwinScreenParams(dchatItemId);
+  const queryParts = Object.entries(params).map(
+    ([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`,
+  );
+  return `${hostPrefixMatch[1]}/plugin/melos-hub/surface/melos-board?${queryParts.join("&")}`;
+}
