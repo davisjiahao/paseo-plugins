@@ -74,6 +74,8 @@ export class MultiRepoIndex {
   private globalRevision = 0;
   private lastClearedRevision = 0;
   private readonly mutatedAtRevision = new Map<string, number>();
+  // 记录已归档清理过的工作区 ID：取消归档后仍可绕过 isWarmed 短路触发有界 refresh 自愈索引
+  private readonly archivedIds = new Set<string>();
   private warmed = false;
   private warmupPromise: Promise<void> | null = null;
 
@@ -101,12 +103,30 @@ export class MultiRepoIndex {
     this.globalRevision += 1;
     this.mutatedAtRevision.set(workspaceId, this.globalRevision);
     this.entriesMap.set(workspaceId, meta);
+    this.archivedIds.delete(workspaceId);
   }
 
   delete(workspaceId: string): void {
     this.globalRevision += 1;
     this.mutatedAtRevision.set(workspaceId, this.globalRevision);
     this.entriesMap.delete(workspaceId);
+  }
+
+  /**
+   * 归档清理后移除内存索引并登记归档标记，供取消归档时 `readMultiRepoMetaBounded` 识别并有界 refresh 自愈。
+   */
+  markArchived(workspaceId: string): void {
+    this.globalRevision += 1;
+    this.mutatedAtRevision.set(workspaceId, this.globalRevision);
+    this.entriesMap.delete(workspaceId);
+    this.archivedIds.add(workspaceId);
+  }
+
+  /**
+   * 判断工作区是否曾在本进程内被归档移除，用于区分“未归档普通单仓”与“可能已取消归档的历史多仓”。
+   */
+  wasArchived(workspaceId: string): boolean {
+    return this.archivedIds.has(workspaceId);
   }
 
   /**
@@ -130,6 +150,7 @@ export class MultiRepoIndex {
         continue;
       }
       this.entriesMap.set(item.workspaceId, item.meta);
+      this.archivedIds.delete(item.workspaceId);
     }
 
     for (const existingId of [...this.entriesMap.keys()]) {
@@ -253,6 +274,7 @@ export class MultiRepoIndex {
     this.lastClearedRevision = this.globalRevision;
     this.entriesMap.clear();
     this.mutatedAtRevision.clear();
+    this.archivedIds.clear();
     this.warmed = false;
     this.warmupPromise = null;
   }

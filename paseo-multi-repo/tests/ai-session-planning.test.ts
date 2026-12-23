@@ -869,7 +869,7 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.equal(wtAExists, false);
   });
 
-  it("abandonEmptyWorkspace 归档会话并清理空多仓目录", async () => {
+  it("abandonEmptyWorkspace 归档会话、保留空多仓根目录与镜像并标记归档索引", async () => {
     const tmp = await mkTmp("mra002-t2-abandon-");
     const baseDir = path.join(tmp, "multi-workspaces");
     const settings = makeSettings(baseDir);
@@ -896,11 +896,24 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.equal(workspaces.get(started.workspaceId)?.archived, true);
     assert.ok(agents.get(planningAgentId)?.archivedAt);
 
+    // 归档保留聚合根目录与 .multi-repo.json 以支持 Paseo 宿主取消归档；未修改受管 AGENTS.md 仍应清理
     const dirExists = await fs
       .access(started.meta.rootDir)
       .then(() => true)
       .catch(() => false);
-    assert.equal(dirExists, false);
+    const mirrorExists = await fs
+      .access(path.join(started.meta.rootDir, ".multi-repo.json"))
+      .then(() => true)
+      .catch(() => false);
+    const agentsExists = await fs
+      .access(path.join(started.meta.rootDir, "AGENTS.md"))
+      .then(() => true)
+      .catch(() => false);
+    assert.equal(dirExists, true);
+    assert.equal(mirrorExists, true);
+    assert.equal(agentsExists, false);
+    assert.equal(index.get(started.workspaceId), undefined);
+    assert.equal(index.wasArchived(started.workspaceId), true);
   });
 
   it("CR P1-2/P1-4 & QA TC-MRA002-03: 并发提案不丢且 getPlanningState 无活跃批任务时强制刷新", async () => {

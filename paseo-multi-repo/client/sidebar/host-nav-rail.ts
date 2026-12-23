@@ -4,6 +4,7 @@ const NAV_SELECTOR = '[data-testid="sidebar-nav-scroll"]';
 const DIVIDER_SELECTOR = '[data-testid="sidebar-nav-separator"]';
 const RAIL_SELECTOR = '[data-testid="global-nav-icon-rail"]';
 const RESIZE_HANDLE_SELECTOR = '[data-testid="left-sidebar-resize-handle"]';
+const HEADER_SELECTOR = '[data-testid="composer-dock-header"]';
 
 /** 与 host-nav-collapse.ts 共享唯一 style 节点与 html 属性，彻底消除双 <style> 互盖冲突。 */
 export const UNIFIED_HOST_NAV_STYLE_ID = "paseo-multi-repo-host-nav-collapse-style";
@@ -12,8 +13,21 @@ export const UNIFIED_HOST_NAV_HIDDEN_ATTR = "data-paseo-multi-repo-host-nav-coll
 export const SIDEBAR_SHELL_MODE_ATTR = "data-paseo-multi-repo-sidebar-shell";
 /** V5：rail-only 模式下动态视觉隐藏的宿主侧栏同级顶栏/底栏区块属性（退出或卸载时 100% 清除恢复）。 */
 export const RAIL_HIDDEN_ATTR = "data-paseo-multi-repo-rail-hidden";
+/** macOS Electron 非全屏态标记：原生红黄绿窗口按钮可见，需要为 40px 竖栏与右侧顶栏补齐双向避让。 */
+export const MAC_TRAFFIC_LIGHTS_ATTR = "data-paseo-multi-repo-mac-traffic-lights";
+/** rail-only 模式下紧邻 40px 竖栏、被 macOS 交通灯横向跨界遮挡的右侧主区顶栏标记（退出或卸载时 100% 清除恢复）。 */
+export const RAIL_HEADER_INSET_ATTR = "data-paseo-multi-repo-rail-header-inset";
+/** 动态横向避让补差 CSS 变量（按实测 rect.left 计算 max(0, 78 - rect.left)，默认 38px）。 */
+export const RAIL_HEADER_LEFT_INSET_VAR = "--paseo-mr-header-left-inset";
 export const SIDEBAR_BASE_WIDTH_VAR = "--paseo-mr-base-w";
 export const GLOBAL_NAV_RAIL_WIDTH = 40;
+/** 对齐 Paseo Desktop 原生 macOS 交通灯安全占位（x=16..68 安全宽 78px，顶栏高 45px）。 */
+export const MAC_TRAFFIC_LIGHT_SAFE_WIDTH = 78;
+export const MAC_TRAFFIC_LIGHT_SAFE_HEIGHT = 45;
+/** rail-only 模式下 40px 竖栏顶部避让（45px 交通灯顶栏 + 8px 竖栏原生上边距，展开/收起切换零跳动）。 */
+export const MAC_RAIL_TOP_INSET = MAC_TRAFFIC_LIGHT_SAFE_HEIGHT + 8;
+/** rail-only 模式下右侧主区顶栏默认横向补差（78px - 40px = 38px，叠加宿主 12px 恰对齐原生 90px）。 */
+export const MAC_RAIL_HEADER_LEFT_COMPENSATION = MAC_TRAFFIC_LIGHT_SAFE_WIDTH - GLOBAL_NAV_RAIL_WIDTH;
 
 const LEGACY_RAIL_STYLE_ID = "paseo-multi-repo-host-nav-rail-style";
 const LEGACY_RAIL_ATTR = "data-paseo-multi-repo-nav-rail";
@@ -34,6 +48,8 @@ export const UNIFIED_HOST_NAV_HIDE_RULE = [
   `html[${UNIFIED_HOST_NAV_HIDDEN_ATTR}="true"] ${NAV_SELECTOR}, html[${UNIFIED_HOST_NAV_HIDDEN_ATTR}="true"] ${NAV_SELECTOR} + ${DIVIDER_SELECTOR} { ${VISUAL_HIDE_HOST_NAV_DECLARATIONS} }`,
   `[${SIDEBAR_SHELL_MODE_ATTR}="rail-only"]${NOT_HOST_COLLAPSED} { width: ${GLOBAL_NAV_RAIL_WIDTH}px !important; min-width: ${GLOBAL_NAV_RAIL_WIDTH}px !important; max-width: ${GLOBAL_NAV_RAIL_WIDTH}px !important; flex-basis: ${GLOBAL_NAV_RAIL_WIDTH}px !important; overflow: hidden !important; }`,
   `[${RAIL_HIDDEN_ATTR}="true"] { ${VISUAL_HIDE_HOST_NAV_DECLARATIONS} }`,
+  `html[${MAC_TRAFFIC_LIGHTS_ATTR}="true"] [${SIDEBAR_SHELL_MODE_ATTR}="rail-only"]${NOT_HOST_COLLAPSED} ${RAIL_SELECTOR} { padding-top: ${MAC_RAIL_TOP_INSET}px !important; }`,
+  `html[${MAC_TRAFFIC_LIGHTS_ATTR}="true"] [${RAIL_HEADER_INSET_ATTR}="true"] > div > div > div:last-child > div:first-child { padding-left: var(${RAIL_HEADER_LEFT_INSET_VAR}, ${MAC_RAIL_HEADER_LEFT_COMPENSATION}px) !important; }`,
   `[${SIDEBAR_SHELL_MODE_ATTR}="expanded"]${NOT_HOST_COLLAPSED} { min-width: calc(var(${SIDEBAR_BASE_WIDTH_VAR}, 319px) + ${GLOBAL_NAV_RAIL_WIDTH}px) !important; }`,
 ].join("\n");
 
@@ -81,7 +97,12 @@ export interface RailDomElement {
   getAttribute?(name: string): string | null;
   setAttribute?(name: string, value: string): void;
   removeAttribute?(name: string): void;
-  getBoundingClientRect?(): { readonly width: number; readonly height: number };
+  getBoundingClientRect?(): {
+    readonly width: number;
+    readonly height: number;
+    readonly left?: number;
+    readonly right?: number;
+  };
   closest?(selector: string): RailDomElement | null;
   contains?(other: RailDomElement): boolean;
   querySelector?(selector: string): RailDomElement | null;
@@ -108,9 +129,23 @@ export interface RailMutationRecordLike {
   readonly target?: unknown;
 }
 
+export interface PaseoDesktopWindowLike {
+  isFullscreen?(): Promise<boolean> | boolean;
+  onResized?(listener: () => void): Promise<(() => void) | void> | (() => void) | void;
+}
+
+export interface PaseoDesktopHostLike {
+  readonly windowChromeMode?: string | null;
+  readonly platform?: string | null;
+  readonly window?: {
+    getCurrentWindow?(): PaseoDesktopWindowLike | null | undefined;
+  } | null;
+}
+
 export interface RailWindowLike {
   readonly location?: { readonly pathname?: string };
   readonly history?: RailHistoryLike;
+  readonly paseoDesktop?: PaseoDesktopHostLike | null;
   addEventListener?(type: string, listener: () => void): void;
   removeEventListener?(type: string, listener: () => void): void;
   requestAnimationFrame?(callback: () => void): number;
@@ -151,6 +186,21 @@ export interface RailDocumentLike {
 }
 
 declare const document: RailDocumentLike | undefined;
+
+/**
+ * 判断当前运行环境是否为 macOS Paseo Electron 桌面原生交通灯模式（与宿主 windowChromeMode 契约一致）：
+ * - Chrome/Safari Web 浏览器无 `window.paseoDesktop`，返回 false；
+ * - Windows/Linux Electron 为 `custom-windows`/`custom-linux`，返回 false；
+ * - 仅 macOS Electron (`native-mac` 或无 mode 时的 `darwin`) 返回 true。
+ */
+export function detectNativeMacDesktop(win: RailWindowLike | null | undefined): boolean {
+  const host = win?.paseoDesktop;
+  if (!host || typeof host !== "object") return false;
+  if (typeof host.windowChromeMode === "string" && host.windowChromeMode.length > 0) {
+    return host.windowChromeMode === "native-mac";
+  }
+  return host.platform?.toLowerCase() === "darwin";
+}
 
 /**
  * 剥离 `plugin-sidebar-<pluginId>-` 前缀，返回末段路由标识，
@@ -723,6 +773,53 @@ function ensureUnifiedHideStyle(doc: RailDocumentLike): void {
 }
 
 /**
+ * 收集 `rail-only` + macOS 原生交通灯可见态下被横向跨界遮挡的右侧主区顶栏及其精确补差像素：
+ * - 跳过侧栏外壳内部节点；
+ * - 若元素具备实测 `rect.left`：
+ *   1) 处于 `(10, 78)` 区间直接按 `78 - Math.round(rect.left)` 计算精确补差；
+ *   2) 若侧栏外壳正处于从 319px 收窄到 40px 的过渡帧（`|rect.left - shellRight| <= 16` 且 `shellRight >= 30`），仍识别为紧邻主区顶栏并给默认补差 `38px`，避免过渡结束后漏标；
+ *   3) 排除 `left >= 78` 且远离侧栏的右侧分屏顶栏，以及 `left <= 10`（宿主已自避让）的收起态；
+ * - 无 `rect.left` 的轻量替身回退默认补差 `38px`。
+ */
+function collectRailInsetHeaderTargets(
+  doc: RailDocumentLike,
+  shellEl: RailDomElement,
+): Map<RailDomElement, number> {
+  const targets = new Map<RailDomElement, number>();
+  const headers = doc.body?.querySelectorAll?.(HEADER_SELECTOR);
+  if (!headers) return targets;
+  const shellRect = typeof shellEl.getBoundingClientRect === "function" ? shellEl.getBoundingClientRect() : null;
+  const shellRight =
+    typeof shellRect?.right === "number" && Number.isFinite(shellRect.right)
+      ? shellRect.right
+      : typeof shellRect?.left === "number" && Number.isFinite(shellRect.left) && typeof shellRect?.width === "number"
+        ? shellRect.left + shellRect.width
+        : readElementWidth(shellEl);
+  for (const el of Array.from(headers)) {
+    if (isElementInsideShell(el, shellEl)) continue;
+    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    const left = rect?.left;
+    if (typeof left === "number" && Number.isFinite(left)) {
+      if (left <= 10) continue;
+      if (left < MAC_TRAFFIC_LIGHT_SAFE_WIDTH) {
+        const compensation = Math.max(0, MAC_TRAFFIC_LIGHT_SAFE_WIDTH - Math.round(left));
+        if (compensation > 0) {
+          targets.set(el, compensation);
+        }
+        continue;
+      }
+      // 侧栏正从展开宽过渡到 40px 时，紧贴侧栏右缘的主顶栏仍需立即标记默认补差
+      if (shellRight !== null && shellRight >= 30 && Math.abs(left - shellRight) <= 16) {
+        targets.set(el, MAC_RAIL_HEADER_LEFT_COMPENSATION);
+      }
+      continue;
+    }
+    targets.set(el, MAC_RAIL_HEADER_LEFT_COMPENSATION);
+  }
+  return targets;
+}
+
+/**
  * 彻底清理插件在宿主文档与侧栏外壳容器上注入的全部属性、CSS 变量与 `<style>` 节点。
  * 用于桌面卸载与缩窄切入移动端/紧凑端（`mobileOrCompact === true`）零残留恢复。
  */
@@ -730,6 +827,7 @@ export function cleanupHostNavRailDom(doc?: RailDocumentLike): void {
   const webDoc = Platform.OS === "web" ? doc ?? (typeof document === "undefined" ? undefined : document) : undefined;
   if (!webDoc) return;
   webDoc?.documentElement?.removeAttribute?.(UNIFIED_HOST_NAV_HIDDEN_ATTR);
+  webDoc?.documentElement?.removeAttribute?.(MAC_TRAFFIC_LIGHTS_ATTR);
   webDoc?.documentElement?.removeAttribute?.(LEGACY_RAIL_ATTR);
   webDoc?.getElementById?.(UNIFIED_HOST_NAV_STYLE_ID)?.remove?.();
   webDoc?.getElementById?.(LEGACY_RAIL_STYLE_ID)?.remove?.();
@@ -744,6 +842,13 @@ export function cleanupHostNavRailDom(doc?: RailDocumentLike): void {
   if (hiddenRailNodes) {
     for (const el of Array.from(hiddenRailNodes)) {
       el.removeAttribute?.(RAIL_HIDDEN_ATTR);
+    }
+  }
+  const insetHeaderNodes = webDoc?.body?.querySelectorAll?.(`[${RAIL_HEADER_INSET_ATTR}]`);
+  if (insetHeaderNodes) {
+    for (const el of Array.from(insetHeaderNodes)) {
+      el.removeAttribute?.(RAIL_HEADER_INSET_ATTR);
+      el.style?.removeProperty?.(RAIL_HEADER_LEFT_INSET_VAR);
     }
   }
 }
@@ -763,6 +868,8 @@ interface RailOwnerEntry {
   appliedVarEl: RailDomElement | null;
   /** 当前控制器实例在 rail-only 模式下视觉隐藏的宿主顶栏/底栏节点集合。 */
   hiddenRailEls: Set<RailDomElement>;
+  /** 当前控制器实例在 macOS rail-only 模式下施加了左侧避让的主区顶栏节点集合。 */
+  insetHeaderEls: Set<RailDomElement>;
 }
 
 /** 按 Document 维护共享 DOM 资源 owner 表，避免双控制器交错卸载时误清存活实例样式与属性。 */
@@ -801,6 +908,20 @@ function hasOtherOwnerHidingEl(
   for (const [ownerId, entry] of owners.entries()) {
     if (ownerId === selfOwnerId) continue;
     if (entry.hiddenRailEls.has(el)) return true;
+  }
+  return false;
+}
+
+function hasOtherOwnerInsettingHeader(
+  doc: RailDocumentLike,
+  selfOwnerId: symbol,
+  el: RailDomElement,
+): boolean {
+  const owners = railOwnersByDoc.get(doc);
+  if (!owners) return false;
+  for (const [ownerId, entry] of owners.entries()) {
+    if (ownerId === selfOwnerId) continue;
+    if (entry.insetHeaderEls.has(el)) return true;
   }
   return false;
 }
@@ -888,9 +1009,17 @@ export function createHostNavRailController({
   }
 
   const ownerId = Symbol("host-nav-rail");
-  const ownerEntry: RailOwnerEntry = { shellEl: null, appliedVarEl: null, hiddenRailEls: new Set() };
+  const ownerEntry: RailOwnerEntry = {
+    shellEl: null,
+    appliedVarEl: null,
+    hiddenRailEls: new Set(),
+    insetHeaderEls: new Set(),
+  };
   getOrCreateDocOwners(webDoc).set(ownerId, ownerEntry);
 
+  const isNativeMacDesktop = detectNativeMacDesktop(webDoc.defaultView);
+  let isMacFullscreen = false;
+  let unsubDesktopResized: (() => void) | null = null;
   let currentHideHostNav = enabled;
   let currentShellMode: SidebarShellMode = shellMode;
   let trackedShellEl: RailDomElement | null = null;
@@ -951,17 +1080,41 @@ export function createHostNavRailController({
     return mutated;
   };
 
+  const clearInsetHeaderEls = (keepMap?: ReadonlyMap<RailDomElement, number>): boolean => {
+    let mutated = false;
+    for (const el of Array.from(ownerEntry.insetHeaderEls)) {
+      if (keepMap?.has(el)) continue;
+      ownerEntry.insetHeaderEls.delete(el);
+      if (hasOtherOwnerInsettingHeader(webDoc, ownerId, el)) continue;
+      const curAttr = el.getAttribute ? el.getAttribute(RAIL_HEADER_INSET_ATTR) : undefined;
+      if (curAttr !== null) {
+        el.removeAttribute?.(RAIL_HEADER_INSET_ATTR);
+        mutated = true;
+      }
+      const curVar = el.style?.getPropertyValue?.(RAIL_HEADER_LEFT_INSET_VAR)?.trim();
+      if (curVar === undefined || curVar !== "") {
+        el.style?.removeProperty?.(RAIL_HEADER_LEFT_INSET_VAR);
+        mutated = true;
+      }
+    }
+    return mutated;
+  };
+
+  const isMacTrafficLightsActive = () => isNativeMacDesktop && !isMacFullscreen;
+
   const applyShellWidthState = () => {
     const shellEl = findHostSidebarShellElement(webDoc);
     let didMutate = false;
     if (trackedShellEl && trackedShellEl !== shellEl) {
       if (clearHiddenRailEls()) didMutate = true;
+      if (clearInsetHeaderEls()) didMutate = true;
       if (clearShellEl(trackedShellEl)) didMutate = true;
     }
     trackedShellEl = shellEl;
     if (!shellEl) {
       ownerEntry.shellEl = null;
       if (clearHiddenRailEls()) didMutate = true;
+      if (clearInsetHeaderEls()) didMutate = true;
       if (didMutate) observer?.takeRecords?.();
       return;
     }
@@ -974,6 +1127,7 @@ export function createHostNavRailController({
     ) {
       ownerEntry.shellEl = null;
       if (clearHiddenRailEls()) didMutate = true;
+      if (clearInsetHeaderEls()) didMutate = true;
       if (!hasOtherOwnerUsingShell(webDoc, ownerId, shellEl)) {
         const curMode = shellEl.getAttribute ? shellEl.getAttribute(SIDEBAR_SHELL_MODE_ATTR) : undefined;
         if (curMode !== null) {
@@ -1025,8 +1179,30 @@ export function createHostNavRailController({
           didMutate = true;
         }
       }
-    } else if (clearHiddenRailEls()) {
-      didMutate = true;
+      // macOS Electron 非全屏态下，40px 竖栏右侧多出的 38px 交通灯会跨界遮挡主区顶栏，需按实测 left 精确补差
+      if (isMacTrafficLightsActive()) {
+        const headerTargets = collectRailInsetHeaderTargets(webDoc, shellEl);
+        if (clearInsetHeaderEls(headerTargets)) didMutate = true;
+        for (const [headerEl, insetPx] of headerTargets.entries()) {
+          ownerEntry.insetHeaderEls.add(headerEl);
+          const nextInsetVar = `${insetPx}px`;
+          const curInsetAttr = headerEl.getAttribute ? headerEl.getAttribute(RAIL_HEADER_INSET_ATTR) : undefined;
+          if (curInsetAttr !== "true") {
+            headerEl.setAttribute?.(RAIL_HEADER_INSET_ATTR, "true");
+            didMutate = true;
+          }
+          const curInsetVar = headerEl.style?.getPropertyValue?.(RAIL_HEADER_LEFT_INSET_VAR)?.trim();
+          if (curInsetVar !== nextInsetVar) {
+            headerEl.style?.setProperty?.(RAIL_HEADER_LEFT_INSET_VAR, nextInsetVar);
+            didMutate = true;
+          }
+        }
+      } else if (clearInsetHeaderEls()) {
+        didMutate = true;
+      }
+    } else {
+      if (clearHiddenRailEls()) didMutate = true;
+      if (clearInsetHeaderEls()) didMutate = true;
     }
     // 立即丢弃本轮自写入产生的同步 MutationRecord，杜绝观察器自激回路
     if (didMutate) {
@@ -1039,6 +1215,15 @@ export function createHostNavRailController({
     const nextHidden = currentHideHostNav ? "true" : "false";
     if (webDoc.documentElement.getAttribute?.(UNIFIED_HOST_NAV_HIDDEN_ATTR) !== nextHidden) {
       webDoc.documentElement.setAttribute(UNIFIED_HOST_NAV_HIDDEN_ATTR, nextHidden);
+    }
+    const macLightsActive = isMacTrafficLightsActive();
+    const curMacAttr = webDoc.documentElement.getAttribute?.(MAC_TRAFFIC_LIGHTS_ATTR);
+    if (macLightsActive) {
+      if (curMacAttr !== "true") {
+        webDoc.documentElement.setAttribute(MAC_TRAFFIC_LIGHTS_ATTR, "true");
+      }
+    } else if (curMacAttr !== null && curMacAttr !== undefined) {
+      webDoc.documentElement.removeAttribute(MAC_TRAFFIC_LIGHTS_ATTR);
     }
     applyShellWidthState();
   };
@@ -1055,6 +1240,71 @@ export function createHostNavRailController({
       onItemsChange(items, navEl !== null, externalActive);
     }
   };
+
+  const applyFullscreenValue = (nextFullscreen: boolean) => {
+    if (disposed) return;
+    if (nextFullscreen === isMacFullscreen) return;
+    isMacFullscreen = nextFullscreen;
+    applyVisibility();
+  };
+
+  const refreshMacFullscreen = () => {
+    if (!isNativeMacDesktop || disposed) return;
+    try {
+      const desktopWin = webDoc.defaultView?.paseoDesktop?.window?.getCurrentWindow?.();
+      if (!desktopWin || typeof desktopWin.isFullscreen !== "function") return;
+      const res = desktopWin.isFullscreen();
+      if (typeof res === "boolean") {
+        applyFullscreenValue(res);
+      } else if (res && typeof res.then === "function") {
+        res.then(
+          (val) => applyFullscreenValue(Boolean(val)),
+          () => {
+            // 忽略窗口桥接瞬态异常，保持当前状态
+          },
+        );
+      }
+    } catch {
+      // 忽略桌面窗口桥接只读探测异常
+    }
+  };
+
+  const handleWindowResize = () => {
+    refreshMacFullscreen();
+    if (!disposed && currentShellMode === "rail-only" && isMacTrafficLightsActive()) {
+      applyShellWidthState();
+    }
+  };
+
+  if (isNativeMacDesktop) {
+    refreshMacFullscreen();
+    webDoc.defaultView?.addEventListener?.("resize", handleWindowResize);
+    try {
+      const desktopWin = webDoc.defaultView?.paseoDesktop?.window?.getCurrentWindow?.();
+      if (desktopWin && typeof desktopWin.onResized === "function") {
+        const sub = desktopWin.onResized(handleWindowResize);
+        if (typeof sub === "function") {
+          unsubDesktopResized = sub;
+        } else if (sub && typeof sub.then === "function") {
+          sub.then(
+            (unsub) => {
+              if (typeof unsub !== "function") return;
+              if (disposed) {
+                unsub();
+              } else {
+                unsubDesktopResized = unsub;
+              }
+            },
+            () => {
+              // 忽略订阅瞬态异常，已保留 window resize 兜底
+            },
+          );
+        }
+      }
+    } catch {
+      // 忽略订阅异常，已保留 window resize 兜底
+    }
+  }
 
   applyVisibility();
   scan();
@@ -1103,7 +1353,14 @@ export function createHostNavRailController({
     if (records && records.length > 0) {
       const hasRelevant = records.some((rec) => {
         if (rec.type !== "attributes") return true;
-        if (rec.attributeName === SIDEBAR_SHELL_MODE_ATTR || rec.attributeName === RAIL_HIDDEN_ATTR) return false;
+        if (
+          rec.attributeName === SIDEBAR_SHELL_MODE_ATTR ||
+          rec.attributeName === RAIL_HIDDEN_ATTR ||
+          rec.attributeName === RAIL_HEADER_INSET_ATTR ||
+          rec.attributeName === MAC_TRAFFIC_LIGHTS_ATTR
+        ) {
+          return false;
+        }
         // 仅关注侧栏外壳自身或其祖先的 style 变更，过滤主内容区动画/流式输出的无关 style 刷新
         if (rec.attributeName === "style" && trackedShellEl && rec.target && rec.target !== trackedShellEl) {
           const targetEl = rec.target as RailDomElement;
@@ -1154,6 +1411,16 @@ export function createHostNavRailController({
       cancelMutationScan();
       liveObserver?.disconnect();
       observer = undefined;
+      if (isNativeMacDesktop) {
+        webDoc.defaultView?.removeEventListener?.("resize", handleWindowResize);
+        const unsub = unsubDesktopResized;
+        unsubDesktopResized = null;
+        try {
+          unsub?.();
+        } catch {
+          // 忽略卸载阶段的桥接取消订阅异常
+        }
+      }
       webDoc.defaultView?.removeEventListener?.("popstate", scheduleRouteScan);
       unsubHistory();
       // 先注销当前 owner，仅当该 document 上最后一个活跃控制器退出时才清理共享 style/html/shell 标记
@@ -1164,11 +1431,13 @@ export function createHostNavRailController({
         railOwnersByDoc.delete(webDoc);
       }
       clearHiddenRailEls();
+      clearInsetHeaderEls();
       clearShellEl(trackedShellEl, remainingOwners === 0);
       trackedShellEl = null;
       ownerEntry.shellEl = null;
       ownerEntry.appliedVarEl = null;
       ownerEntry.hiddenRailEls.clear();
+      ownerEntry.insetHeaderEls.clear();
       if (remainingOwners === 0) {
         cleanupHostNavRailDom(webDoc);
       }

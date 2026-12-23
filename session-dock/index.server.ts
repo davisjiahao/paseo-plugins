@@ -37,6 +37,7 @@ export interface SessionDockServerOverrides {
   now?: () => number;
   logger?: Pick<Console, "info" | "warn" | "error">;
   pollIntervalMs?: number;
+  hudStateCacheTtlMs?: number;
   summarizerOptions?: Omit<SessionSummarizerOptions, "getSettings" | "now" | "logger">;
   attentionBridgeDir?: string;
   alertCooldownMs?: number;
@@ -214,6 +215,17 @@ export function createSessionDockServer(
     }
   };
 
+  // 原因：注册 4 条前后端共用 RPC 契约处理器（含新增只读 get-subagent-usage）并透传已跟踪会话集合与时钟；业务背景：CONTRACT-SD001-02/03、子 Agent 摘要聚合与 get-hud-state 短 TTL 缓存失效联动；影响范围：get-hud-state/trigger-steer/refresh-summary/get-subagent-usage。
+  const rpcController = registerSessionDockRpcs(server, {
+    autoSteer,
+    summarizer,
+    store,
+    now,
+    hudStateCacheTtlMs: overrides.hudStateCacheTtlMs,
+    onPaseoObserved: observePaseo,
+    getTrackedAgentIds: () => trackedAgentIds,
+  });
+
   // 原因：注册 session-dock 宿主级 Settings 并监听变更以立即取消或重配置后台任务；业务背景：CONTRACT-SD001-01；影响范围：服务端设置同步。
   const settingsHandle = server.registerSettings(sessionDockSettings);
   void settingsHandle
@@ -223,6 +235,9 @@ export function createSessionDockServer(
         const prev = currentSettings;
         currentSettings = state.values;
         summarizer.handleSettingsChanged(prev, currentSettings);
+        if (JSON.stringify(prev) !== JSON.stringify(currentSettings)) {
+          rpcController.invalidateHudStateCache();
+        }
       }
     })
     .catch((error) => {
@@ -234,20 +249,15 @@ export function createSessionDockServer(
     const prev = currentSettings;
     currentSettings = state.values;
     summarizer.handleSettingsChanged(prev, currentSettings);
-  });
-
-  // 原因：注册 4 条前后端共用 RPC 契约处理器（含新增只读 get-subagent-usage）并透传已跟踪会话集合；业务背景：CONTRACT-SD001-02/03、子 Agent 摘要聚合及派发卡 Token 持久化兜底；影响范围：get-hud-state/trigger-steer/refresh-summary/get-subagent-usage。
-  registerSessionDockRpcs(server, {
-    autoSteer,
-    summarizer,
-    store,
-    onPaseoObserved: observePaseo,
-    getTrackedAgentIds: () => trackedAgentIds,
+    if (JSON.stringify(prev) !== JSON.stringify(currentSettings)) {
+      rpcController.invalidateHudStateCache();
+    }
   });
 
   // 原因：保留既有子 Agent 派发与完成汇报卡逻辑 100% 兼容，同时跟踪顶层主会话与非 helper 子 Agent 以便摘要巡检；业务背景：不破坏已有功能并覆盖子 Agent 摘要；影响范围：agent.create.after。
   const removeCreateHook = server.addHook("agent.create.after", async (payload, { paseo }) => {
     observePaseo(paseo as unknown as AutoSteerPaseoLike);
+    rpcController.invalidateHudStateCache();
     if (isTrackableSummaryHookAgent(payload.agent as HookAgentLike)) {
       trackedAgentIds.add(payload.agent.id);
     }
@@ -264,6 +274,7 @@ export function createSessionDockServer(
 
   const removeTurnBeforeHook = server.addHook("agent.turn.before", async (payload, { paseo }) => {
     observePaseo(paseo as unknown as AutoSteerPaseoLike);
+    rpcController.invalidateHudStateCache();
     const hookAgent = payload.agent as HookAgentLike;
     // 原因：回合开始时同步记录主会话自动 Steer 回合边界，并为非 helper 主/子 Agent 推进摘要活动水位；业务背景：阶段 A 子 Agent 摘要支持；影响范围：agent.turn.before。
     if (isTrackableSummaryHookAgent(hookAgent)) {
@@ -283,6 +294,7 @@ export function createSessionDockServer(
   const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, { paseo }) => {
     const typedPaseo = paseo as unknown as AutoSteerPaseoLike;
     observePaseo(typedPaseo);
+    rpcController.invalidateHudStateCache();
     const hookAgent = payload.agent as HookAgentLike;
     // 原因：回合结束后对非 helper 主/子 Agent 推进摘要活动并注册 10s 防抖摘要（内部准入校验确保仅合格目标真正执行）；业务背景：子 Agent 回合结束实时更新摘要；影响范围：agent.turn.after。
     if (isTrackableSummaryHookAgent(hookAgent)) {
@@ -314,6 +326,7 @@ export function createSessionDockServer(
   const removePermAfterHook = server.addHook("agent.permission.after", async (payload, { paseo }) => {
     const typedPaseo = paseo as unknown as AutoSteerPaseoLike;
     observePaseo(typedPaseo);
+    rpcController.invalidateHudStateCache();
     const hookAgent = payload.agent as HookAgentLike;
     if (isTrackableSummaryHookAgent(hookAgent)) {
       trackedAgentIds.add(hookAgent.id);
@@ -324,6 +337,8 @@ export function createSessionDockServer(
         await autoSteer.evaluateAndMaybeSteer(typedPaseo, hookAgent.id, "hook");
       } catch (error) {
         logger.warn("[session-dock] 权限解除后评估自动 Steer 失败:", error);
+      } finally {
+        rpcController.invalidateHudStateCache();
       }
     }
   });
@@ -331,6 +346,7 @@ export function createSessionDockServer(
   // 原因：会话（主或子）归档或关闭后立即取消在途摘要、清定时器并移除内存跟踪；业务背景：防资源泄漏与归档会话迟到覆写；影响范围：agent.archive/close.after。
   const cleanupAgentLifecycle = (agentId: string) => {
     trackedAgentIds.delete(agentId);
+    rpcController.invalidateHudStateCache();
     summarizer.cancelAgentSummary(agentId, { archived: true });
     autoSteer.clearAgent(agentId);
     alertDispatcher.clearAgentAlerts(agentId);
@@ -429,6 +445,9 @@ export function createSessionDockServer(
                   const steerResult = await autoSteer.evaluateAndMaybeSteer(activePaseo, agentId, "poll", {
                     activeSubagents,
                   });
+                  if (steerResult.steered) {
+                    rpcController.invalidateHudStateCache();
+                  }
                   if (steerResult.reason === "ineligible" || steerResult.reason === "not_running_or_no_turn") {
                     await inspectHighIssueForAlert(activePaseo, agentId, listedSnapshots, activeSubagents);
                   }
@@ -468,6 +487,7 @@ export function createSessionDockServer(
     removePermAfterHook();
     removeArchiveHook();
     removeCloseHook();
+    rpcController.invalidateHudStateCache();
     summarizer.dispose();
     alertDispatcher.clearAll();
     trackedAgentIds.clear();

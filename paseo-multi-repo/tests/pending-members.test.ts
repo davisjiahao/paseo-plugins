@@ -482,7 +482,10 @@ test("Phase 1 & Phase 2: detachedMembers 与 pendingMembers 完整后端契约",
     assert.equal(cleanupRes.handled, true);
     assert.equal(cleanupRes.removedRepos.length, 1);
     assert.equal(cleanupRes.keptDirtyRepos.length, 0);
-    assert.equal(cleanupRes.removedRootDir, true);
+    assert.equal(cleanupRes.removedRootDir, false);
+    await fs.access(created.meta.rootDir);
+    await fs.access(path.join(created.meta.rootDir, MULTI_REPO_META_FILENAME));
+    await assert.rejects(() => fs.access(created.meta.repos[0]!.worktreePath));
   });
 
   await t.test("4. Phase 2: retryPendingMember 拒绝被外部篡改的非受管目录且不删磁盘目录", async () => {

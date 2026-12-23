@@ -762,3 +762,52 @@ test("git-engine 与 git-watcher 真实 Git Worktree 集成测试", async (t) =>
     assert.equal(snapUnpushed.changes.canAmend, true, "本地未推提交即使 packed-refs > 256 KiB 回退原生探针后也必须允许 Amend"); // 未推允许 Amend 断言
   });
 });
+
+test("git-engine: collectRepoSnapshot 在子仓 worktreePath 不存在或非目录时返回友好降级且不崩溃", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mr-missing-wt-"));
+  t.after(async () => {
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const missingPath = path.join(sandbox, "removed-worktree");
+  const notADirPath = path.join(sandbox, "plain-file");
+  await fs.writeFile(notADirPath, "not a directory\n", "utf8");
+
+  const expectedError = "子仓 worktree 目录已不在磁盘（可能已随归档清理），可重新挂载或新建分支继续开发";
+  const expectedAmendReason = "子仓 worktree 目录不存在，已保守禁用 Amend";
+
+  for (const [label, worktreePath] of [
+    ["ENOENT 缺失目录", missingPath],
+    ["非目录常规文件", notADirPath],
+  ] as const) {
+    const repo = {
+      id: "repo-missing",
+      projectId: "proj-missing",
+      alias: "svc-missing",
+      repoRoot: path.join(sandbox, "origin-repo"),
+      worktreePath,
+      baseBranch: "main",
+      branch: "feat/archived",
+    };
+
+    const snap = await collectRepoSnapshot(repo);
+    assert.equal(snap.changes.error, expectedError, `${label} 应返回友好中文错误提示`);
+    assert.equal(snap.changes.canAmend, false, `${label} 应保守禁用 Amend`);
+    assert.equal(snap.changes.amendDisabledReason, expectedAmendReason, `${label} 应返回缺失目录禁用 Amend 原因`);
+    assert.equal(snap.changes.hasHead, false, `${label} 应标记 hasHead=false`);
+    assert.equal(snap.changes.detachedHead, false);
+    assert.deepEqual(snap.changes.staged, []);
+    assert.deepEqual(snap.changes.unstaged, []);
+    assert.deepEqual(snap.changes.commits, []);
+    assert.deepEqual(snap.changes.worktreeHashes, {});
+    assert.equal(snap.summary.stagedCount, 0);
+    assert.equal(snap.summary.unstagedCount, 0);
+    assert.equal(snap.summary.untrackedCount, 0);
+    assert.equal(snap.summary.changedFiles, 0);
+    assert.equal(snap.summary.additions, 0);
+    assert.equal(snap.summary.deletions, 0);
+    assert.equal(snap.summary.unpushedCount, 0);
+    assert.ok(snap.changes.fingerprint.length > 0);
+    assert.equal(snap.summary.fingerprint, snap.changes.fingerprint);
+  }
+});

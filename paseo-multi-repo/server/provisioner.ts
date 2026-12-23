@@ -4178,7 +4178,7 @@ export interface ArchiveCleanupResult {
  * - 校验根目录与子仓物理 `realpath` 与 Git 注册所有权，不符时直接保留现场；
  * - 复用 `evaluateRepoArchiveSafety` 判定：任何 dirty/untracked/unpushed/未知基线/detached 不可达提交/submodule/敏感 ignored 文件均保留现场；
  * - 严禁 `--force`，严禁对父目录 `fs.rm(..., { recursive: true, force: true })`；
- * - 仅当全部子仓成功移除后，校验 `.multi-repo.json` 非 symlink 并 `unlink`，再用 `fs.rmdir(rootDir)` 仅删空目录。
+ * - 为兼容 Paseo 宿主目录恢复契约、允许随时取消归档工作区与历史会话，干净归档仅清理子仓 worktree 与未修改受管 `AGENTS.md`，保留聚合根目录与 `.multi-repo.json`（`removedRootDir` 恒返回 `false`）。
  */
 export async function cleanupArchivedMultiRepo(
   workspace: Pick<PluginHookWorkspace, "id"> & {
@@ -4309,17 +4309,16 @@ export async function cleanupArchivedMultiRepo(
       }
     }
 
-    let removedRootDir = false;
+    // 为兼容 Paseo 宿主目录恢复契约（directory 类型工作区要求 cwd 物理目录存在），
+    // 归档保留聚合根目录与 .multi-repo.json，允许随时取消归档工作区与历史会话，故 removedRootDir 恒为 false。
+    const removedRootDir = false;
     if (keptDirtyRepos.length === 0) {
       const mirrorPath = path.join(meta.rootDir, MULTI_REPO_META_FILENAME);
       const mirrorLstat = await lstatOrNull(mirrorPath).catch(() => null);
       if (mirrorLstat?.isSymbolicLink()) {
-        console.warn("[paseo-multi-repo] 镜像文件为符号链接，跳过删除并保留根目录:", mirrorPath);
+        console.warn("[paseo-multi-repo] 镜像文件为符号链接，跳过受管 AGENTS.md 清理并保留根目录:", mirrorPath);
       } else {
-        if (mirrorLstat) {
-          await fs.unlink(mirrorPath).catch(() => {});
-        }
-        // 改动原因：归档清理对根目录受管 AGENTS.md 执行三道门禁（绝不使用 rm -rf）；业务背景：未修改受管文件可随空目录自动清理，用户手改/symlink/超限/读取失败均保留文件与根目录；影响范围：cleanupArchivedMultiRepo
+        // 改动原因：归档清理对根目录受管 AGENTS.md 执行三道门禁（绝不使用 rm -rf）；业务背景：未修改受管文件可自动清理，用户手改/symlink/超限/读取失败均保留文件；影响范围：cleanupArchivedMultiRepo
         const agentsPath = path.join(meta.rootDir, MULTI_REPO_AGENTS_FILENAME); // 拼接受管 AGENTS.md 路径
         let agentsLstat: Awaited<ReturnType<typeof fs.lstat>> | null = null; // 暂存 AGENTS.md 的 lstat 状态
         let agentsLstatFailed = false; // 标记 lstat 是否因非 ENOENT 异常失败
@@ -4335,7 +4334,7 @@ export async function cleanupArchivedMultiRepo(
           } else { // 通过门禁 2 后进入门禁 3：1 MiB 有界流式 SHA-256（兼容 v1）内容校验
             try { // 门禁 3：通过 fs.createReadStream 流式核验受管 v1/v2 文件，超 1 MiB 立即销毁流并保留现场（DEC-MRA001-05 / P1-06）
               if (await isUnmodifiedManagedAgentsMdFile(agentsPath)) { // 仅当确认未修改受管 v1/v2 模板且 <=1 MiB 时才允许 unlink
-                await fs.unlink(agentsPath).catch((err) => { // 删除未修改受管 AGENTS.md，失败时告警并交由 rmdir 保留目录
+                await fs.unlink(agentsPath).catch((err) => { // 删除未修改受管 AGENTS.md，失败时告警保留文件
                   console.warn("[paseo-multi-repo] 归档删除未修改受管 AGENTS.md 失败，保留文件:", agentsPath, err); // 输出告警日志
                 }); // 结束未修改受管文件删除
               } else { // 用户已手动修改、伪造头或超过 1 MiB 时安全保留文件与根目录
@@ -4346,13 +4345,6 @@ export async function cleanupArchivedMultiRepo(
             } // 结束门禁 3
           } // 结束门禁 2 分支
         } // 结束 AGENTS.md 三道门禁处理
-        try {
-          await fs.rmdir(meta.rootDir);
-          removedRootDir = true;
-        } catch {
-          // 聚合目录内若存在用户自建额外文件，rmdir 会拒绝删除，安全留存并记录日志
-          console.warn("[paseo-multi-repo] 聚合目录非空，保留目录:", meta.rootDir);
-        }
       }
     }
 
@@ -4365,7 +4357,8 @@ export async function cleanupArchivedMultiRepo(
   });
 
   if (result.handled) {
-    index.delete(workspace.id);
+    // 记录归档标记而非普通删除，确保工作区取消归档后 readMultiRepoMetaBounded 能有界 refresh 自愈索引
+    index.markArchived(workspace.id);
     emitWorkspaceTopologyChanged({ // 改动原因：归档清理成功后发射结构化 archived 拓扑事件（CONTRACT-MRS001-06）；业务背景：供全局拓扑订阅实时移除工作区；影响范围：cleanupArchivedMultiRepo
       workspaceId: workspace.id, // 被归档工作区 ID
       action: "archived", // 归档动作

@@ -369,7 +369,9 @@ async function readMultiRepoMetaBounded(
 
   void index.warmupInBackground(paseo as unknown as ProvisionerPaseoApi);
 
-  if (index.isWarmed || !handle.refresh) {
+  // 仅未曾归档且已完成预热的普通单仓（或无 refresh 能力）走 0ms 短路；
+  // 若工作区曾归档清理过，取消归档后需绕过 isWarmed 走下方 150ms 有界 refresh 回读并自愈索引。
+  if (!handle.refresh || (!index.wasArchived(workspaceId) && index.isWarmed)) {
     return null;
   }
 

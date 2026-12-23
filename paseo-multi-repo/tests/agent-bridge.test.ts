@@ -2503,3 +2503,92 @@ test("AI UX Batch 1: 已解锁 ready+unlocked 会话（含 handoff 后继与旧 
   assert.equal(subRepoRes.env?.PASEO_MULTI_REPO_ROLE, "service-worker");
   assert.equal(subRepoRes.tools.some((tool) => tool.name === "multi_repo_spawn_service_agent"), false);
 });
+
+test("agent-bridge: 归档标记工作区取消归档后在 isWarmed=true 下通过 bounded refresh 自愈索引，普通单仓 0ms 短路", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mr-unarchive-heal-"));
+  const realSandbox = await fs.realpath(sandbox);
+  t.after(async () => {
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const rootDir = path.join(realSandbox, "archived-ws");
+  const singleDir = path.join(realSandbox, "single-ws");
+  await fs.mkdir(rootDir, { recursive: true });
+  await fs.mkdir(singleDir, { recursive: true });
+
+  const archivedMeta: MultiRepoMeta = MultiRepoMetaSchema.parse({
+    version: 1,
+    kind: "multi-repo",
+    slug: "archived-ws",
+    rootDir,
+    repos: [],
+  });
+
+  const index = new MultiRepoIndex();
+  index.set("ws-reopened", archivedMeta);
+  index.replaceFromScan([{ workspaceId: "ws-reopened", meta: archivedMeta }], 0);
+  assert.equal(index.isWarmed, true);
+
+  // 模拟归档清理移除索引并登记 archivedIds，同时保持 index.isWarmed === true
+  index.markArchived("ws-reopened");
+  assert.equal(index.get("ws-reopened"), undefined);
+  assert.equal(index.wasArchived("ws-reopened"), true);
+
+  let reopenedRefreshCalls = 0;
+  let singleRefreshCalls = 0;
+  const mockPaseo = {
+    workspaces: {
+      ref(id: string) {
+        if (id === "ws-reopened") {
+          return {
+            id,
+            directory: rootDir,
+            metadata: {},
+            async refresh() {
+              reopenedRefreshCalls += 1;
+              return { id, directory: rootDir, metadata: { multiRepo: archivedMeta } };
+            },
+          };
+        }
+        return {
+          id,
+          directory: singleDir,
+          metadata: {},
+          async refresh() {
+            singleRefreshCalls += 1;
+            return { id, directory: singleDir, metadata: {} };
+          },
+        };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  const hook = createAgentOpenBeforeHandler(index);
+
+  // 1. 普通未归档单仓在 index.isWarmed === true 时必须 0ms 短路，不调用 handle.refresh()
+  const singleRes = await hook(
+    makeBaseOpenRequest({ agentId: "ag-single", workspaceId: "ws-normal-single", cwd: singleDir }),
+    mockPaseo,
+  );
+  assert.equal(singleRes, undefined);
+  assert.equal(singleRefreshCalls, 0);
+
+  // 2. 曾归档工作区取消归档后，即使 index.isWarmed === true 仍会走有界 refresh 恢复索引并清除 archived 标记
+  const reopenedRes = await hook(
+    makeBaseOpenRequest({ agentId: "ag-reopened", workspaceId: "ws-reopened", cwd: rootDir }),
+    mockPaseo,
+  );
+  assert.ok(reopenedRes);
+  assert.equal(reopenedRefreshCalls, 1);
+  assert.equal(reopenedRes.env?.PASEO_MULTI_REPO_ROLE, "lead");
+  assert.equal(index.get("ws-reopened")?.slug, "archived-ws");
+  assert.equal(index.wasArchived("ws-reopened"), false);
+
+  // 3. 索引恢复后再次进入走 O(1) 缓存命中，不再重复调用 refresh
+  const reopenedAgain = await hook(
+    makeBaseOpenRequest({ agentId: "ag-reopened-2", workspaceId: "ws-reopened", cwd: rootDir }),
+    mockPaseo,
+  );
+  assert.ok(reopenedAgain);
+  assert.equal(reopenedRefreshCalls, 1);
+});

@@ -1200,3 +1200,252 @@ test("session-dock.get-subagent-usage 只读 RPC 命中与未命中返回校验"
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("session-dock.get-hud-state: single-flight 并发合并、短 TTL 缓存、失效防回填与错误/无效目标不缓存", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sd001-rpc-hud-cache-"));
+  let nowMs = 1_796_100_000_000;
+  try {
+    const store = new SessionDockStateStore(tmpDir, { now: () => nowMs });
+    let refreshCalls = 0;
+    let listCalls = 0;
+    const gate: { release: (() => void) | null } = { release: null };
+    const takeGate = (): (() => void) => {
+      const fn = gate.release;
+      assert.ok(fn, "应已进入刷新门栓");
+      gate.release = null;
+      return fn;
+    };
+    let gateNextRefresh = true;
+    let failLedgerOnce = false;
+
+    const origEnsureLedger = store.ensureManualSteerLedger.bind(store);
+    store.ensureManualSteerLedger = async (ts?: number) => {
+      if (failLedgerOnce) {
+        failLedgerOnce = false;
+        throw new Error("simulated state read failure");
+      }
+      return origEnsureLedger(ts);
+    };
+
+    const agents: Record<string, AutoSteerAgentSnapshotLike | undefined> = {
+      "main-1": makeRpcAgentSnapshot({
+        id: "main-1",
+        activeTurn: { turnId: "turn-v1", startedAt: null },
+      }),
+    };
+
+    const paseo = {
+      hostId: "host-a",
+      agents: {
+        ref(id: string) {
+          return {
+            get archivedAt() {
+              return agents[id]?.archivedAt ?? null;
+            },
+            get activeTurn() {
+              return agents[id]?.activeTurn ?? null;
+            },
+            current() {
+              return agents[id] ?? null;
+            },
+            async refresh() {
+              refreshCalls += 1;
+              if (gateNextRefresh) {
+                gateNextRefresh = false;
+                await new Promise<void>((resolve) => {
+                  gate.release = resolve;
+                });
+              }
+              const snap = agents[id];
+              return snap ? { agent: snap } : null;
+            },
+            timeline: {
+              async refetch() {
+                return { entries: [] };
+              },
+            },
+            async send() {},
+          };
+        },
+        async list() {
+          listCalls += 1;
+          const entries = Object.values(agents)
+            .filter((snap): snap is AutoSteerAgentSnapshotLike => Boolean(snap))
+            .map((agent) => ({ agent }));
+          return { entries };
+        },
+      },
+    };
+
+    const harness = createMockServerHarness(sessionDockSettingsSchema.parse({ summaryEnabled: false }));
+    const cleanup = createSessionDockServer(harness.server, {
+      store,
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      hudStateCacheTtlMs: 2_000,
+    });
+
+    try {
+      // 等待服务端启动期 settingsHandle.read() 异步加载完成，避免首包并发窗口与初始化 Settings 切换撞车
+      await new Promise((r) => setImmediate(r));
+
+      // 1. 并发 6 路同 key 请求合并为 1 次 single-flight 计算
+      const concurrentPromises = Array.from({ length: 6 }, () =>
+        harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+          getHudStateRpc,
+          { agentId: "main-1" },
+          paseo,
+        ),
+      );
+      await new Promise((r) => setImmediate(r));
+      assert.equal(refreshCalls, 1, "并发同 key 请求只应触发 1 次底层 refresh");
+      takeGate()();
+
+      const concurrentResults = await Promise.all(concurrentPromises);
+      assert.equal(refreshCalls, 1);
+      assert.equal(listCalls, 1);
+      for (const res of concurrentResults) {
+        assert.equal(res.ok, true);
+        if (res.ok) {
+          assert.equal(res.state.autoSteer.turnId, "turn-v1");
+        }
+      }
+
+      // 校验返回对象隔离：修改调用方返回值不得污染缓存
+      if (concurrentResults[0]!.ok) {
+        concurrentResults[0]!.state.autoSteer.turnId = "mutated-by-caller";
+      }
+
+      // 2. TTL 内（+1999ms）直接命中内存缓存，0 次底层 refresh/list；不同 hostId 缓存隔离
+      nowMs += 1_999;
+      const cachedHit = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1" },
+        paseo,
+      );
+      assert.equal(cachedHit.ok, true);
+      if (cachedHit.ok) {
+        assert.equal(cachedHit.state.autoSteer.turnId, "turn-v1");
+      }
+      assert.equal(refreshCalls, 1);
+      assert.equal(listCalls, 1);
+
+      const otherHostHit = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1", hostId: "host-b" },
+        paseo,
+      );
+      assert.equal(otherHostHit.ok, true);
+      assert.equal(refreshCalls, 2, "不同 hostId 必须隔离缓存键");
+      assert.equal(listCalls, 2);
+
+      // 3. TTL 到期（+1ms 即满 2000ms）后刷新并获取新快照
+      agents["main-1"] = makeRpcAgentSnapshot({
+        id: "main-1",
+        activeTurn: { turnId: "turn-v2", startedAt: null },
+      });
+      nowMs += 1;
+      const afterExpiry = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1" },
+        paseo,
+      );
+      assert.equal(afterExpiry.ok, true);
+      if (afterExpiry.ok) {
+        assert.equal(afterExpiry.state.autoSteer.turnId, "turn-v2");
+      }
+      assert.equal(refreshCalls, 3);
+      assert.equal(listCalls, 3);
+
+      // 4. 在途请求期间触发失效（agent.turn.before Hook）后，新请求不复用在途旧请求，且旧请求落定不得回填覆盖新缓存
+      nowMs += 2_000;
+      gateNextRefresh = true;
+      const staleInFlight = harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1" },
+        paseo,
+      );
+      await new Promise((r) => setImmediate(r));
+      const releaseStale = takeGate();
+
+      agents["main-1"] = makeRpcAgentSnapshot({
+        id: "main-1",
+        activeTurn: { turnId: "turn-v3", startedAt: null },
+      });
+      const turnBeforeHandlers = harness.hookHandlers.get("agent.turn.before") ?? [];
+      for (const h of turnBeforeHandlers) {
+        await h({ agent: agents["main-1"]!, turnId: "turn-v3" }, { paseo, signal: new AbortController().signal });
+      }
+
+      const freshRes = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1" },
+        paseo,
+      );
+      assert.equal(freshRes.ok, true);
+      if (freshRes.ok) {
+        assert.equal(freshRes.state.autoSteer.turnId, "turn-v3");
+      }
+
+      // 放行旧在途请求，确认其不会用 turn-v2 覆盖或污染 turn-v3 缓存
+      releaseStale();
+      await staleInFlight;
+      const verifyCacheNotPolluted = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1" },
+        paseo,
+      );
+      assert.equal(verifyCacheNotPolluted.ok, true);
+      if (verifyCacheNotPolluted.ok) {
+        assert.equal(verifyCacheNotPolluted.state.autoSteer.turnId, "turn-v3");
+      }
+
+      // 5. INVALID_TARGET 不写入 TTL 缓存：目标立刻恢复有效时同毫秒立即返回 ok: true
+      const invalidRes = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "transient-agent" },
+        paseo,
+      );
+      assert.equal(invalidRes.ok, false);
+      assert.equal(invalidRes.code, "INVALID_TARGET");
+      assert.equal(invalidRes.state, null);
+
+      agents["transient-agent"] = makeRpcAgentSnapshot({
+        id: "transient-agent",
+        activeTurn: { turnId: "turn-transient", startedAt: null },
+      });
+      const recoveredRes = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "transient-agent" },
+        paseo,
+      );
+      assert.equal(recoveredRes.ok, true);
+      if (recoveredRes.ok) {
+        assert.equal(recoveredRes.state.agentId, "transient-agent");
+      }
+
+      // 6. 底层异常透传给所有并发等待者且不污染缓存，后续调用正常恢复
+      nowMs += 2_000;
+      gateNextRefresh = true;
+      failLedgerOnce = true;
+      const errP1 = harness.invokeRpc(getHudStateRpc, { agentId: "main-1" }, paseo);
+      const errP2 = harness.invokeRpc(getHudStateRpc, { agentId: "main-1" }, paseo);
+      await new Promise((r) => setImmediate(r));
+      takeGate()();
+
+      await assert.rejects(() => errP1, /simulated state read failure/);
+      await assert.rejects(() => errP2, /simulated state read failure/);
+
+      const afterErrRecovery = await harness.invokeRpc<ReturnType<typeof GetHudStateOutputSchema.parse>>(
+        getHudStateRpc,
+        { agentId: "main-1" },
+        paseo,
+      );
+      assert.equal(afterErrRecovery.ok, true);
+    } finally {
+      cleanup();
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

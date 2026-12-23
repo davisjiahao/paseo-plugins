@@ -2406,12 +2406,21 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           if (allowArchiveWrite) { // 只在非 MRS 回归使用工作区归档写接口。
             await visText(page, "确认归档", { exact: true }).last().click({ timeout: 6000 }); // 执行归档
             await visText(page, "确认归档", { exact: true }).first().waitFor({ state: "hidden", timeout: 15_000 }); // 等待归档弹窗关闭
-            // 异步 cleanupArchivedMultiRepo 清理目录可能超过 800ms，改为最多 10s 轮询等待目录移除
+            // 异步 cleanupArchivedMultiRepo 清理子仓 worktree 与未修改 AGENTS.md，但保留聚合根目录与 .multi-repo.json 以支持取消归档
             const dupCleanupDeadline = Date.now() + 10_000; // 设定最多 10s 的异步清理等待上限
-            while (Date.now() < dupCleanupDeadline && fs.existsSync(dupWorkspace.rootDir)) { // 轮询直至干净聚合目录删除
+            while (
+              Date.now() < dupCleanupDeadline &&
+              (dupWorkspace.aliases.some((al) => fs.existsSync(path.join(dupWorkspace.rootDir, al))) ||
+                fs.existsSync(path.join(dupWorkspace.rootDir, "AGENTS.md")))
+            ) { // 轮询直至干净子仓 worktree 与未修改受管 AGENTS.md 均已移除
               await page.waitForTimeout(300); // 每 300ms 复检一次
             } // 结束轮询等待
-            assert.equal(fs.existsSync(dupWorkspace.rootDir), false, "干净且已推送的多仓归档后聚合目录应被自动移除"); // 断言彻底清理
+            for (const al of dupWorkspace.aliases) {
+              assert.equal(fs.existsSync(path.join(dupWorkspace.rootDir, al)), false, `干净且已推送的多仓归档后子仓 ${al} worktree 应被移除`);
+            }
+            assert.equal(fs.existsSync(path.join(dupWorkspace.rootDir, "AGENTS.md")), false, "干净归档后未修改受管 AGENTS.md 应被移除");
+            assert.equal(fs.existsSync(dupWorkspace.rootDir), true, "干净归档后聚合根目录应保留以兼容宿主取消归档");
+            assert.equal(fs.existsSync(path.join(dupWorkspace.rootDir, ".multi-repo.json")), true, "干净归档后 .multi-repo.json 应保留以支持取消归档恢复");
           } else { // MRS 回归仅采集真实可归档预检与取消效果。
             await visText(page, "取消", { exact: true }).last().click({ timeout: 5000 }); // 关闭已验证的可归档弹窗。
             assert.equal(fs.existsSync(dupWorkspace.rootDir), true); // 验证取消后隔离工作区仍存活。
@@ -2434,7 +2443,7 @@ export async function runMrw001E2eCases({ // 导出 MRW-001 浏览器 E2E 主执
           await page.waitForTimeout(400); // 等待关闭
           assert.equal(fs.existsSync(unpushedFile), true, "取消归档后未推送文件必须完整保留"); // 断言现场完好
           assert.equal(execSafe("git", ["rev-parse", "HEAD"], { cwd: svcADir }).trim(), unpushedSha, "取消归档后未推送提交 HEAD 必须保持不变"); // 断言提交未丢
-          evidence.observations.tc21Archive = { cleanArchivedRootRemoved: allowArchiveWrite ? true : null, archiveWriteExcluded: !allowArchiveWrite, unpushedGuardedSha: unpushedSha }; // 留存证据
+          evidence.observations.tc21Archive = { cleanArchivedRootRemoved: allowArchiveWrite ? false : null, archiveWriteExcluded: !allowArchiveWrite, unpushedGuardedSha: unpushedSha }; // 留存证据
         }); // 结束归档双路径校验
 
         // 4) 核对一期 Case 1–5 基础回归状态（侧栏、Diff、主题与安全归档联检）

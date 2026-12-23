@@ -2860,7 +2860,8 @@ export async function abandonEmptyWorkspace(
     },
   );
 
-  index.delete(input.workspaceId);
+  // 与 cleanupArchivedMultiRepo 保持一致，记录归档标记以便取消归档后自愈内存索引
+  index.markArchived(input.workspaceId);
   emitWorkspaceTopologyChanged({
     workspaceId: input.workspaceId,
     action: "archived",

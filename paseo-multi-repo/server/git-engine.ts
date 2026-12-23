@@ -745,6 +745,60 @@ export async function collectRepoSnapshot(
   opts?: { summaryOnly?: boolean }, // 改动原因：新增可选 summaryOnly 标记；业务背景：getWorkspaceSummary 无需 lastCommitMessage 与 worktreeHashes，可减少冗余 git 子进程保障高并发下推送 <300ms；影响范围：collectRepoSnapshot / getWorkspaceSummary
 ): Promise<CollectedRepoSnapshot> {
   try {
+    // 取消归档后的历史多仓工作区其子仓 worktree 可能已随归档清理；
+    // 提前校验目录是否存在，跳过无意义的 git 子进程并返回结构一致的友好降级提示。
+    let worktreeExists = true;
+    try {
+      const st = await fs.stat(repo.worktreePath);
+      worktreeExists = st.isDirectory();
+    } catch (statErr) {
+      const code = (statErr as { code?: string }).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        worktreeExists = false;
+      } else {
+        throw statErr;
+      }
+    }
+    if (!worktreeExists) {
+      const message = "子仓 worktree 目录已不在磁盘（可能已随归档清理），可重新挂载或新建分支继续开发";
+      const fingerprint = buildRepoFingerprint({ error: message });
+      return {
+        changes: {
+          repoId: repo.id,
+          alias: repo.alias,
+          branch: repo.branch,
+          baseBranch: repo.baseBranch,
+          staged: [],
+          unstaged: [],
+          commits: [],
+          fingerprint,
+          error: message,
+          canAmend: false,
+          amendDisabledReason: "子仓 worktree 目录不存在，已保守禁用 Amend",
+          hasHead: false,
+          detachedHead: false,
+          worktreeHashes: {},
+          ...(repo.role ? { role: repo.role } : {}),
+        },
+        summary: {
+          repoId: repo.id,
+          alias: repo.alias,
+          branch: repo.branch,
+          baseBranch: repo.baseBranch,
+          worktreePath: repo.worktreePath,
+          stagedCount: 0,
+          unstagedCount: 0,
+          untrackedCount: 0,
+          changedFiles: 0,
+          additions: 0,
+          deletions: 0,
+          unpushedCount: 0,
+          fingerprint,
+          ...(repo.role ? { role: repo.role } : {}),
+        },
+      };
+    }
+
     // 改动原因：先确认仓库为常规 files 后端再按需启用 HEAD/松散 SHA/有界 packed-refs 快速路径（CR-P1-11 / CR-P2-01）；业务背景：防止 reftable 仓 `.invalid` 占位 HEAD 污染具名分支与 Amend 资格判定，同时在大 packed-refs 仓回退原生探针；影响范围：collectRepoSnapshot
     const gitDir = await resolveGitDirFast(repo.worktreePath); // 纯 fs 零子进程解析真实 gitDir
     const commonDir = await resolveCommonGitDirFast(gitDir); // 纯 fs 解析 worktree 公共 gitDir（非 ENOENT 异常回退 null）

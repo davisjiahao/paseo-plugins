@@ -1,6 +1,8 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { z } from "zod";
 // 原因：引入前后端共用 RPC 契约（含新增只读 get-steer-request-status 与 Steer 账本 DTO）；业务背景：支撑 HUD/Steer/摘要监控及未知 Steer 权威回查；影响范围：server/rpc.ts。
 import {
+  type GetHudStateOutputSchema,
   getHudStateRpc,
   getSteerRequestStatusRpc,
   getSubagentUsageRpc,
@@ -22,6 +24,16 @@ import {
 import type { PersistedSessionDockState, SessionDockStateStore } from "./state";
 import type { SessionSummarizer } from "./summarizer";
 
+// 原因：为 get-hud-state 提供短 TTL 内存缓存与容量上限；业务背景：消除多端并发与高频轮询导致的 refresh/list/stateWriteQueue 放大慢请求；影响范围：registerSessionDockRpcs。
+export const DEFAULT_HUD_STATE_CACHE_TTL_MS = 2_000;
+const MAX_HUD_STATE_CACHE_ENTRIES = 128;
+
+type GetHudStateOutput = z.output<typeof GetHudStateOutputSchema>;
+
+export interface SessionDockRpcController {
+  invalidateHudStateCache: () => void;
+}
+
 export interface SessionDockRpcDeps {
   autoSteer: AutoSteerController;
   summarizer: SessionSummarizer;
@@ -29,6 +41,8 @@ export interface SessionDockRpcDeps {
   store: Pick<SessionDockStateStore, "getDispatchedChildUsage"> &
     Partial<Pick<SessionDockStateStore, "ensureManualSteerLedger" | "readState">>;
   hostId?: string;
+  now?: () => number;
+  hudStateCacheTtlMs?: number;
   onPaseoObserved?: (paseo: AutoSteerPaseoLike, agentId?: string) => void;
   // 原因：允许注入服务端已知活跃 agentId 集合；业务背景：在测试或最小 Paseo 桩未提供 agents.list 时仍能聚合子 Agent 摘要；影响范围：getHudStateRpc。
   getTrackedAgentIds?: () => Iterable<string>;
@@ -198,60 +212,69 @@ async function collectAuthorizedRecentSteerRequests(params: {
   return result;
 }
 
-/**
- * 在 Paseo 服务端插件上下文中注册 `session-dock` 的 3 条核心 RPC 处理器，
- * 统一复用 `assertEligibleSummaryOrManualSteerAgent` 与各条契约的 Zod 输出结构。
- */
-export function registerSessionDockRpcs(
-  server: PluginServerContext,
+// 原因：抽离单次 get-hud-state 权威聚合逻辑供短 TTL 缓存与 single-flight 复用；业务背景：保持原有返回值、字段结构与 INVALID_TARGET 错误语义 100% 不变；影响范围：getHudStateRpc。
+async function computeHudState(
+  paseo: AutoSteerPaseoLike,
+  input: { agentId: string; hostId?: string },
+  expectedHostId: string | undefined,
   deps: SessionDockRpcDeps,
-): void {
-  // 原因：注册 session-dock.get-hud-state RPC，放行合格主会话与直属子 Agent，主会话额外聚合 subagentSummaries；业务背景：CONTRACT-SD001-02 及阶段 A 子任务监控；影响范围：服务端 RPC。
-  server.handle(getHudStateRpc, async (input, context) => {
-    const paseo = context.paseo as unknown as AutoSteerPaseoLike;
-    deps.onPaseoObserved?.(paseo);
-
-    const eligible = await assertEligibleSummaryOrManualSteerAgent(paseo, input.agentId);
-    if (!eligible.ok) {
-      return {
-        ok: false as const,
-        code: "INVALID_TARGET" as const,
-        message: eligible.message,
-        state: null,
-      };
-    }
-
-    deps.onPaseoObserved?.(paseo, input.agentId);
-    // 原因：透传目标会话当前活跃 turnId 获取自动 Steer 计数，且仅顶层主会话额外聚合直属子 Agent 摘要；业务背景：隔离旧回合计数并避免子会话查询嵌套展开 subagentSummaries；影响范围：getHudStateRpc 返回载荷。
-    const autoSteer = await deps.autoSteer.getAutoSteerInfo(
-      input.agentId,
-      eligible.agent.activeTurn?.turnId ?? null,
-    );
-
-    const isMainAgent = resolveParentAgentId(eligible.agent) === null;
-    const subagentSummaries = isMainAgent
-      ? await collectSubagentSummaries(paseo, input.agentId, deps)
-      : undefined;
-
-    const ledgerSnapshot = deps.store.ensureManualSteerLedger
-      ? await deps.store.ensureManualSteerLedger()
-      : null;
-    const expectedHostId = input.hostId?.trim() || deps.hostId || paseo.hostId || paseo.serverId;
-    const recentSteerRequests = ledgerSnapshot
-      ? await collectAuthorizedRecentSteerRequests({
-          paseo,
-          state: ledgerSnapshot.state,
-          callerAgentId: input.agentId,
-          isMainAgent,
-          expectedHostId,
-        })
-      : undefined;
-
-    const ledgerMeta = ledgerSnapshot?.metadata;
+): Promise<GetHudStateOutput> {
+  const eligible = await assertEligibleSummaryOrManualSteerAgent(paseo, input.agentId);
+  if (!eligible.ok) {
     return {
-      ok: true as const,
-      code: "OK" as const,
-      message: "ok",
+      ok: false as const,
+      code: "INVALID_TARGET" as const,
+      message: eligible.message,
+      state: null,
+    };
+  }
+
+  deps.onPaseoObserved?.(paseo, input.agentId);
+  // 原因：透传目标会话当前活跃 turnId 获取自动 Steer 计数，且仅顶层主会话额外聚合直属子 Agent 摘要；业务背景：隔离旧回合计数并避免子会话查询嵌套展开 subagentSummaries；影响范围：getHudStateRpc 返回载荷。
+  const autoSteer = await deps.autoSteer.getAutoSteerInfo(
+    input.agentId,
+    eligible.agent.activeTurn?.turnId ?? null,
+  );
+
+  const isMainAgent = resolveParentAgentId(eligible.agent) === null;
+  const subagentSummaries = isMainAgent
+    ? await collectSubagentSummaries(paseo, input.agentId, deps)
+    : undefined;
+
+  const ledgerSnapshot = deps.store.ensureManualSteerLedger
+    ? await deps.store.ensureManualSteerLedger()
+    : null;
+  const recentSteerRequests = ledgerSnapshot
+    ? await collectAuthorizedRecentSteerRequests({
+        paseo,
+        state: ledgerSnapshot.state,
+        callerAgentId: input.agentId,
+        isMainAgent,
+        expectedHostId,
+      })
+    : undefined;
+
+  const ledgerMeta = ledgerSnapshot?.metadata;
+  return {
+    ok: true as const,
+    code: "OK" as const,
+    message: "ok",
+    ...(ledgerMeta
+      ? {
+          supportsRequestLedger: true,
+          ledgerVersion: ledgerMeta.ledgerVersion,
+          ledgerEpoch: ledgerMeta.ledgerEpoch,
+          ledgerInitializedAtMs: ledgerMeta.ledgerInitializedAtMs,
+          oldestRetainedCreatedAtMs: ledgerMeta.oldestRetainedCreatedAtMs,
+          lastCorruptPrunedAtMs: ledgerMeta.lastCorruptPrunedAtMs,
+        }
+      : {}),
+    state: {
+      agentId: input.agentId,
+      summary: deps.summarizer.getSummary(input.agentId),
+      summaryRunning: deps.summarizer.isRunning(input.agentId),
+      autoSteer,
+      ...(subagentSummaries !== undefined ? { subagentSummaries } : {}),
       ...(ledgerMeta
         ? {
             supportsRequestLedger: true,
@@ -260,49 +283,129 @@ export function registerSessionDockRpcs(
             ledgerInitializedAtMs: ledgerMeta.ledgerInitializedAtMs,
             oldestRetainedCreatedAtMs: ledgerMeta.oldestRetainedCreatedAtMs,
             lastCorruptPrunedAtMs: ledgerMeta.lastCorruptPrunedAtMs,
+            recentSteerRequests: recentSteerRequests ?? {},
           }
         : {}),
-      state: {
-        agentId: input.agentId,
-        summary: deps.summarizer.getSummary(input.agentId),
-        summaryRunning: deps.summarizer.isRunning(input.agentId),
-        autoSteer,
-        ...(subagentSummaries !== undefined ? { subagentSummaries } : {}),
-        ...(ledgerMeta
-          ? {
-              supportsRequestLedger: true,
-              ledgerVersion: ledgerMeta.ledgerVersion,
-              ledgerEpoch: ledgerMeta.ledgerEpoch,
-              ledgerInitializedAtMs: ledgerMeta.ledgerInitializedAtMs,
-              oldestRetainedCreatedAtMs: ledgerMeta.oldestRetainedCreatedAtMs,
-              lastCorruptPrunedAtMs: ledgerMeta.lastCorruptPrunedAtMs,
-              recentSteerRequests: recentSteerRequests ?? {},
+    },
+  };
+}
+
+/**
+ * 在 Paseo 服务端插件上下文中注册 `session-dock` 的核心 RPC 处理器，
+ * 统一复用 `assertEligibleSummaryOrManualSteerAgent` 与各条契约的 Zod 输出结构，
+ * 并为 `get-hud-state` 提供短 TTL 内存缓存与 single-flight 并发合并。
+ */
+export function registerSessionDockRpcs(
+  server: PluginServerContext,
+  deps: SessionDockRpcDeps,
+): SessionDockRpcController {
+  const now = deps.now ?? (() => Date.now());
+  const hudStateCacheTtlMs = Math.max(0, deps.hudStateCacheTtlMs ?? DEFAULT_HUD_STATE_CACHE_TTL_MS);
+  const hudStateCache = new Map<string, { value: GetHudStateOutput; expiresAt: number }>();
+  const hudStateInFlight = new Map<string, Promise<GetHudStateOutput>>();
+  // 原因：维护失效代次号，防止写操作/生命周期变更期间在途的旧查询结果回填污染 TTL 缓存；业务背景：消除缓存 stale-write-back 竞态；影响范围：getHudStateRpc。
+  let cacheGeneration = 0;
+
+  const invalidateHudStateCache = (): void => {
+    cacheGeneration += 1;
+    hudStateCache.clear();
+    hudStateInFlight.clear();
+  };
+
+  // 原因：注册 session-dock.get-hud-state RPC，加入短 TTL 内存缓存与 single-flight 合并以缓解并发慢请求；业务背景：CONTRACT-SD001-02 及阶段 A 子任务监控；影响范围：服务端 RPC。
+  server.handle(getHudStateRpc, async (input, context) => {
+    const paseo = context.paseo as unknown as AutoSteerPaseoLike;
+    deps.onPaseoObserved?.(paseo);
+
+    const expectedHostId = input.hostId?.trim() || deps.hostId || paseo.hostId || paseo.serverId;
+    const cacheKey = `${expectedHostId ?? ""}\0${input.agentId}`;
+    const currentMs = now();
+
+    if (hudStateCacheTtlMs > 0) {
+      const cached = hudStateCache.get(cacheKey);
+      if (cached && currentMs < cached.expiresAt) {
+        deps.onPaseoObserved?.(paseo, input.agentId);
+        return structuredClone(cached.value);
+      }
+      if (cached) {
+        hudStateCache.delete(cacheKey);
+      }
+    }
+
+    const existingInFlight = hudStateInFlight.get(cacheKey);
+    if (existingInFlight) {
+      const shared = await existingInFlight;
+      if (shared.ok) {
+        deps.onPaseoObserved?.(paseo, input.agentId);
+      }
+      return structuredClone(shared);
+    }
+
+    const startedGeneration = cacheGeneration;
+    const computePromise = computeHudState(paseo, input, expectedHostId, deps).then((result) => {
+      // 原因：仅当返回 ok:true 且在途期间未触发失效时才写入短 TTL 缓存，严禁缓存 INVALID_TARGET 或异常；业务背景：保持错误与恢复语义严格不变；影响范围：getHudStateRpc。
+      if (result.ok && hudStateCacheTtlMs > 0 && startedGeneration === cacheGeneration) {
+        const writeNow = now();
+        if (hudStateCache.size >= MAX_HUD_STATE_CACHE_ENTRIES) {
+          for (const [key, entry] of hudStateCache) {
+            if (writeNow >= entry.expiresAt) {
+              hudStateCache.delete(key);
             }
-          : {}),
-      },
-    };
+          }
+          if (hudStateCache.size >= MAX_HUD_STATE_CACHE_ENTRIES) {
+            const oldestKey = hudStateCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              hudStateCache.delete(oldestKey);
+            }
+          }
+        }
+        hudStateCache.set(cacheKey, {
+          value: structuredClone(result),
+          expiresAt: writeNow + hudStateCacheTtlMs,
+        });
+      }
+      return result;
+    });
+
+    hudStateInFlight.set(cacheKey, computePromise);
+    try {
+      const result = await computePromise;
+      return structuredClone(result);
+    } finally {
+      if (hudStateInFlight.get(cacheKey) === computePromise) {
+        hudStateInFlight.delete(cacheKey);
+      }
+    }
   });
 
   // 原因：注册 session-dock.trigger-steer RPC，作为全部手动 Steer（含合格子 Agent）的唯一服务端复核发送通道；业务背景：CONTRACT-SD001-03；影响范围：服务端 RPC。
   server.handle(triggerSteerRpc, async (input, context) => {
     const paseo = context.paseo as unknown as AutoSteerPaseoLike;
     deps.onPaseoObserved?.(paseo);
-    const result = await deps.autoSteer.triggerManualSteer(paseo, input);
-    if (result.code !== "INVALID_TARGET") {
-      deps.onPaseoObserved?.(paseo, input.agentId);
+    try {
+      const result = await deps.autoSteer.triggerManualSteer(paseo, input);
+      if (result.code !== "INVALID_TARGET") {
+        deps.onPaseoObserved?.(paseo, input.agentId);
+      }
+      return result;
+    } finally {
+      invalidateHudStateCache();
     }
-    return result;
   });
 
   // 原因：注册 session-dock.refresh-summary RPC，放行合格主会话与直属子 Agent 并按 5 分支契约节流；业务背景：CONTRACT-SD001-03；影响范围：服务端 RPC。
   server.handle(refreshSummaryRpc, async (input, context) => {
     const paseo = context.paseo as unknown as AutoSteerPaseoLike;
     deps.onPaseoObserved?.(paseo);
-    const result = await deps.summarizer.handleRefreshSummaryRpc(paseo, input.agentId, deps.autoSteer);
-    if (result.code !== "INVALID_TARGET") {
-      deps.onPaseoObserved?.(paseo, input.agentId);
+    try {
+      const result = await deps.summarizer.handleRefreshSummaryRpc(paseo, input.agentId, deps.autoSteer);
+      if (result.code !== "INVALID_TARGET") {
+        deps.onPaseoObserved?.(paseo, input.agentId);
+      }
+      return result;
+    } finally {
+      invalidateHudStateCache();
     }
-    return result;
   });
 
   // 原因：注册 session-dock.get-subagent-usage 只读 RPC，按 childAgentId 返回 state.json 持久化的最后已知 Token 用量；业务背景：修复顶部派发卡归档/刷新后 Token 空白；影响范围：服务端 RPC。
@@ -391,4 +494,8 @@ export function registerSessionDockRpcs(
       record,
     };
   });
+
+  return {
+    invalidateHudStateCache,
+  };
 }

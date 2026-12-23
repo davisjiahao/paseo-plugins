@@ -1418,3 +1418,277 @@ test("V5 Batch 3 真机#3 & 1级平铺: buildBotSessionCreateOptions 省略 titl
     "项目区默认 flattenSubSessions=false 必须保留 SubAgentBranch 子会话树",
   );
 });
+
+test("macOS Electron 交通灯双向避让：rail-only 为 40px 竖栏补 53px 顶距与紧邻顶栏补 38px 左距，全屏/Web/Windows/退出与多实例零残留", async (t) => {
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "react-native" && context.parentURL?.endsWith("/host-nav-rail.ts")) {
+        return { url: rnStubUrl, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+
+  const {
+    MAC_RAIL_HEADER_LEFT_COMPENSATION,
+    MAC_RAIL_TOP_INSET,
+    MAC_TRAFFIC_LIGHTS_ATTR,
+    RAIL_HEADER_INSET_ATTR,
+    RAIL_HEADER_LEFT_INSET_VAR,
+    SIDEBAR_SHELL_MODE_ATTR,
+    UNIFIED_HOST_NAV_HIDE_RULE,
+    createHostNavRailController,
+    detectNativeMacDesktop,
+  } = await import("../client/sidebar/host-nav-rail");
+
+  // 1. 静态规则断言：同时包含 40px 竖栏纵向避让（53px）与右侧主区顶栏横向补差（默认 38px）
+  assert.equal(MAC_RAIL_TOP_INSET, 53);
+  assert.equal(MAC_RAIL_HEADER_LEFT_COMPENSATION, 38);
+  assert.match(
+    UNIFIED_HOST_NAV_HIDE_RULE,
+    new RegExp(
+      `html\\[${MAC_TRAFFIC_LIGHTS_ATTR}="true"\\]\\s*\\[${SIDEBAR_SHELL_MODE_ATTR}="rail-only"\\][^\\n]*\\[data-testid="global-nav-icon-rail"\\]\\s*\\{\\s*padding-top:\\s*53px\\s*!important;\\s*\\}`,
+    ),
+  );
+  assert.match(
+    UNIFIED_HOST_NAV_HIDE_RULE,
+    new RegExp(
+      `html\\[${MAC_TRAFFIC_LIGHTS_ATTR}="true"\\]\\s*\\[${RAIL_HEADER_INSET_ATTR}="true"\\]\\s*>\\s*div\\s*>\\s*div\\s*>\\s*div:last-child\\s*>\\s*div:first-child\\s*\\{\\s*padding-left:\\s*var\\(${RAIL_HEADER_LEFT_INSET_VAR},\\s*38px\\)\\s*!important;\\s*\\}`,
+    ),
+  );
+
+  // 2. 平台识别：仅 native-mac（或无 chromeMode 时的 darwin）返回 true
+  assert.equal(detectNativeMacDesktop(undefined), false);
+  assert.equal(detectNativeMacDesktop({}), false);
+  assert.equal(detectNativeMacDesktop({ paseoDesktop: { windowChromeMode: "custom-windows", platform: "win32" } }), false);
+  assert.equal(detectNativeMacDesktop({ paseoDesktop: { windowChromeMode: "custom-linux", platform: "linux" } }), false);
+  assert.equal(detectNativeMacDesktop({ paseoDesktop: { windowChromeMode: "native-mac", platform: "darwin" } }), true);
+  assert.equal(detectNativeMacDesktop({ paseoDesktop: { platform: "darwin" } }), true);
+
+  interface FakeEl {
+    tagName: string;
+    parentElement: FakeEl | null;
+    previousElementSibling: FakeEl | null;
+    children: FakeEl[];
+    style: {
+      width: string | undefined;
+      getPropertyValue(name: string): string;
+      setProperty(name: string, value: string): void;
+      removeProperty(name: string): void;
+    };
+    offsetWidth: number | undefined;
+    attrs: Map<string, string>;
+    vars: Map<string, string>;
+    left: number | undefined;
+    getBoundingClientRect(): { width: number; height: number; left?: number };
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    removeAttribute(name: string): void;
+    appendChild(child: FakeEl): FakeEl;
+    contains(other: unknown): boolean;
+    querySelector(selector: string): FakeEl | null;
+  }
+
+  const makeEl = (opts: { testId?: string; width?: number; left?: number } = {}): FakeEl => {
+    const attrs = new Map<string, string>();
+    const vars = new Map<string, string>();
+    const children: FakeEl[] = [];
+    const node: FakeEl = {
+      tagName: "DIV",
+      parentElement: null,
+      previousElementSibling: null,
+      children,
+      style: {
+        width: opts.width ? `${opts.width}px` : undefined,
+        getPropertyValue: (name: string) => vars.get(name) ?? "",
+        setProperty: (name: string, value: string) => { vars.set(name, value); },
+        removeProperty: (name: string) => { vars.delete(name); },
+      },
+      offsetWidth: opts.width,
+      attrs,
+      vars,
+      left: opts.left,
+      getBoundingClientRect: () => ({ width: opts.width ?? 0, height: 45, ...(node.left !== undefined ? { left: node.left } : {}) }),
+      getAttribute: (name: string) => (name === "data-testid" ? opts.testId ?? attrs.get(name) ?? null : attrs.get(name) ?? null),
+      setAttribute: (name: string, value: string) => { attrs.set(name, value); },
+      removeAttribute: (name: string) => { attrs.delete(name); },
+      appendChild(child: FakeEl) {
+        child.parentElement = node;
+        children.push(child);
+        return child;
+      },
+      contains(other: unknown): boolean {
+        if (other === node) return true;
+        return children.some((child) => child.contains(other));
+      },
+      querySelector(selector: string): FakeEl | null {
+        for (const child of children) {
+          const tid = child.getAttribute("data-testid");
+          if (tid && selector === `[data-testid="${tid}"]`) return child;
+          const nested = child.querySelector(selector);
+          if (nested) return nested;
+        }
+        return null;
+      },
+    };
+    return node;
+  };
+
+  const makeFixture = (paseoDesktop?: {
+    windowChromeMode?: string;
+    platform?: string;
+    isFullscreen?: () => Promise<boolean>;
+    onResized?: (cb: () => void) => Promise<() => void>;
+  }) => {
+    const shellEl = makeEl({ width: 319 });
+    const railEl = makeEl({ testId: "global-nav-icon-rail", width: 40 });
+    const navEl = makeEl({ testId: "sidebar-nav-scroll" });
+    shellEl.appendChild(railEl);
+    const handleEl = makeEl({ testId: "left-sidebar-resize-handle" });
+    handleEl.previousElementSibling = shellEl;
+    // 左侧紧邻 40px 竖栏的 Work Hub 顶栏（left=40 -> 补差 38px）
+    const primaryHeader = makeEl({ testId: "composer-dock-header", width: 900, left: 40 });
+    // 右侧分屏顶栏（left=620 >= 78 -> 不应施加避让）
+    const rightSplitHeader = makeEl({ testId: "composer-dock-header", width: 500, left: 620 });
+    // 宿主自折叠时贴左顶栏（left=0 <= 10 -> 宿主已自避让，不应叠加）
+    const collapsedHeader = makeEl({ testId: "composer-dock-header", width: 900, left: 0 });
+    const headers = [primaryHeader, rightSplitHeader, collapsedHeader];
+    const allNodes = [shellEl, railEl, navEl, ...headers];
+    const styles = new Map<string, { id: string; textContent: string; remove(): void }>();
+    const htmlAttrs = new Map<string, string>();
+    const resizeListeners = new Set<() => void>();
+    const doc = {
+      documentElement: {
+        getAttribute: (name: string) => htmlAttrs.get(name) ?? null,
+        setAttribute: (name: string, value: string) => { htmlAttrs.set(name, value); },
+        removeAttribute: (name: string) => { htmlAttrs.delete(name); },
+      },
+      head: {
+        appendChild: (s: { id: string; textContent: string; remove(): void }) => { styles.set(s.id, s); },
+      },
+      body: {
+        querySelector: (selector: string) => {
+          if (selector === '[data-testid="sidebar-nav-scroll"]') return navEl;
+          if (selector === '[data-testid="global-nav-icon-rail"]') return railEl;
+          if (selector === '[data-testid="left-sidebar-resize-handle"]') return handleEl;
+          return null;
+        },
+        querySelectorAll: (selector: string) => {
+          if (selector === '[data-testid="composer-dock-header"]') return headers;
+          if (selector === `[${SIDEBAR_SHELL_MODE_ATTR}]`) return allNodes.filter((n) => n.attrs.has(SIDEBAR_SHELL_MODE_ATTR));
+          if (selector === `[${RAIL_HEADER_INSET_ATTR}]`) return allNodes.filter((n) => n.attrs.has(RAIL_HEADER_INSET_ATTR));
+          return [];
+        },
+      },
+      defaultView: {
+        location: { pathname: "/h/srv_1/plugin/melos-hub/surface/melos-board" },
+        paseoDesktop: paseoDesktop
+          ? {
+              windowChromeMode: paseoDesktop.windowChromeMode,
+              platform: paseoDesktop.platform,
+              window: {
+                getCurrentWindow: () => ({
+                  isFullscreen: paseoDesktop.isFullscreen,
+                  onResized: paseoDesktop.onResized,
+                }),
+              },
+            }
+          : undefined,
+        addEventListener: (type: string, fn: () => void) => {
+          if (type === "resize") resizeListeners.add(fn);
+        },
+        removeEventListener: (type: string, fn: () => void) => {
+          if (type === "resize") resizeListeners.delete(fn);
+        },
+      },
+      getElementById: (id: string) => styles.get(id) ?? null,
+      createElement: () => {
+        const node = { id: "", textContent: "", remove: () => { styles.delete(node.id); } };
+        return node;
+      },
+    };
+    return { doc, htmlAttrs, primaryHeader, rightSplitHeader, collapsedHeader, resizeListeners, styles };
+  };
+
+  // 3. macOS Electron 非全屏态：仅给 left=40 的主顶栏补 38px，全屏时撤回，退出全屏恢复，卸载零残留
+  let fullscreenState = false;
+  const desktopResizeCbs: Array<() => void> = [];
+  let unsubCalled = 0;
+  const macFx = makeFixture({
+    windowChromeMode: "native-mac",
+    platform: "darwin",
+    isFullscreen: async () => fullscreenState,
+    onResized: async (cb) => {
+      desktopResizeCbs.push(cb);
+      return () => { unsubCalled += 1; };
+    },
+  });
+  const macCtrl = createHostNavRailController({
+    enabled: true,
+    shellMode: "rail-only",
+    doc: macFx.doc,
+    onItemsChange: () => {},
+  });
+  await Promise.resolve();
+  assert.equal(macFx.htmlAttrs.get(MAC_TRAFFIC_LIGHTS_ATTR), "true");
+  assert.equal(macFx.primaryHeader.attrs.get(RAIL_HEADER_INSET_ATTR), "true");
+  assert.equal(macFx.primaryHeader.vars.get(RAIL_HEADER_LEFT_INSET_VAR), "38px");
+  assert.equal(macFx.rightSplitHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
+  assert.equal(macFx.collapsedHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
+
+  // 模拟进入 macOS 全屏：交通灯消失，自动移除 html 标记与顶栏补差
+  fullscreenState = true;
+  for (const cb of desktopResizeCbs) cb();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(macFx.htmlAttrs.has(MAC_TRAFFIC_LIGHTS_ATTR), false);
+  assert.equal(macFx.primaryHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
+  assert.equal(macFx.primaryHeader.vars.has(RAIL_HEADER_LEFT_INSET_VAR), false);
+
+  // 模拟退出全屏：重新生效
+  fullscreenState = false;
+  for (const cb of desktopResizeCbs) cb();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(macFx.htmlAttrs.get(MAC_TRAFFIC_LIGHTS_ATTR), "true");
+  assert.equal(macFx.primaryHeader.attrs.get(RAIL_HEADER_INSET_ATTR), "true");
+  assert.equal(macFx.primaryHeader.vars.get(RAIL_HEADER_LEFT_INSET_VAR), "38px");
+
+  // 切回 expanded 模式：保留 macOS 环境标记，但立即撤回主顶栏横向补差
+  macCtrl.sync({ hideHostNav: true, shellMode: "expanded" });
+  assert.equal(macFx.primaryHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
+  assert.equal(macFx.primaryHeader.vars.has(RAIL_HEADER_LEFT_INSET_VAR), false);
+
+  // 重新切回 rail-only 并验证多实例共享生命周期与 dispose 零残留
+  macCtrl.sync({ hideHostNav: true, shellMode: "rail-only" });
+  const macCtrlB = createHostNavRailController({
+    enabled: true,
+    shellMode: "rail-only",
+    doc: macFx.doc,
+    onItemsChange: () => {},
+  });
+  await Promise.resolve();
+  macCtrl.dispose();
+  assert.equal(unsubCalled, 1);
+  assert.equal(macFx.primaryHeader.attrs.get(RAIL_HEADER_INSET_ATTR), "true");
+  macCtrlB.dispose();
+  assert.equal(macFx.primaryHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
+  assert.equal(macFx.primaryHeader.vars.has(RAIL_HEADER_LEFT_INSET_VAR), false);
+  assert.equal(macFx.htmlAttrs.size, 0);
+  assert.equal(macFx.styles.size, 0);
+  assert.equal(macFx.resizeListeners.size, 0);
+
+  // 4. Chrome Web 与 Windows Electron：绝不写入 macOS 交通灯标记与顶栏补差
+  const webFx = makeFixture(undefined);
+  const webCtrl = createHostNavRailController({ enabled: true, shellMode: "rail-only", doc: webFx.doc, onItemsChange: () => {} });
+  assert.equal(webFx.htmlAttrs.has(MAC_TRAFFIC_LIGHTS_ATTR), false);
+  assert.equal(webFx.primaryHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
+  webCtrl.dispose();
+
+  const winFx = makeFixture({ windowChromeMode: "custom-windows", platform: "win32" });
+  const winCtrl = createHostNavRailController({ enabled: true, shellMode: "rail-only", doc: winFx.doc, onItemsChange: () => {} });
+  assert.equal(winFx.htmlAttrs.has(MAC_TRAFFIC_LIGHTS_ATTR), false);
+  assert.equal(winFx.primaryHeader.attrs.has(RAIL_HEADER_INSET_ATTR), false);
+  winCtrl.dispose();
+});

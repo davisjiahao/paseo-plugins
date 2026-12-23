@@ -449,7 +449,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal(await fs.readFile(dirtyFileInA, "utf8"), "export const x = 1;\n");
     assert.ok(await fs.stat(seeded.meta.repos[1]!.worktreePath));
 
-    // 6b. 第 2 步创建的干净工作区 createdMeta：应全部移除、prune 并清理父目录
+    // 6b. 第 2 步创建的干净工作区 createdMeta：应移除全部子仓 worktree 与未修改 AGENTS.md、prune，但保留聚合根目录与 .multi-repo.json
     const cleanRes = await cleanupArchivedMultiRepo({
       id: createdWsId,
       cwd: createdMeta.rootDir,
@@ -458,8 +458,13 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal(cleanRes.handled, true);
     assert.equal(cleanRes.keptDirtyRepos.length, 0);
     assert.equal(cleanRes.removedRepos.length, 3);
-    assert.equal(cleanRes.removedRootDir, true);
-    await assert.rejects(() => fs.access(createdMeta.rootDir));
+    assert.equal(cleanRes.removedRootDir, false);
+    await fs.access(createdMeta.rootDir);
+    await fs.access(path.join(createdMeta.rootDir, MULTI_REPO_META_FILENAME));
+    await assert.rejects(() => fs.access(path.join(createdMeta.rootDir, MULTI_REPO_AGENTS_FILENAME)));
+    for (const repo of createdMeta.repos) {
+      await assert.rejects(() => fs.access(repo.worktreePath));
+    }
 
     const wtListAfter = await runGit(repoA, ["worktree", "list", "--porcelain"]);
     assert.equal(wtListAfter.includes("pay-refactor"), false);
@@ -1163,7 +1168,9 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
       { baseDir: workspaceBaseDir },
     );
     assert.equal(regCleanup.removedRepos.length, 1);
-    assert.equal(regCleanup.removedRootDir, true);
+    assert.equal(regCleanup.removedRootDir, false);
+    await fs.access(regWs.meta.rootDir);
+    await fs.access(path.join(regWs.meta.rootDir, MULTI_REPO_META_FILENAME));
     const listAfterRegCleanup = await runGit(t3ProbeRepo, ["worktree", "list", "--porcelain"]);
     assert.equal(listAfterRegCleanup.includes("t3-registered-missing"), false);
     assert.equal(listAfterRegCleanup.includes("t3-unrelated-missing"), true);
@@ -1322,8 +1329,12 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     );
     assert.equal(cleanupFresh.handled, true);
     assert.equal(cleanupFresh.removedRepos.length, 3);
-    assert.equal(cleanupFresh.removedRootDir, true);
-    await assert.rejects(() => fs.access(ws.meta.rootDir));
+    assert.equal(cleanupFresh.removedRootDir, false);
+    await fs.access(ws.meta.rootDir);
+    await fs.access(path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME));
+    for (const subAlias of ["svc-a", "svc-b", "svc-c"]) {
+      await assert.rejects(() => fs.access(path.join(ws.meta.rootDir, subAlias)));
+    }
   });
 
   await t.test("17. P1-5 回归: 多仓第二仓分支冲突且第一仓回滚清理失败时抛 [ROLLBACK_INCOMPLETE] 且客户端零自动重试", async () => { // 覆盖 CR P1-5 阻塞项
@@ -1582,7 +1593,13 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
       cwd: created.meta.rootDir, // 根目录
       metadata: guideMock.store.get(created.workspaceId)!.metadata, // 最新元数据
     }); // 归档清理
-    assert.equal(cleaned.removedRootDir, true); // 断言测试工作区清理干净
+    assert.equal(cleaned.removedRootDir, false); // 断言归档保留聚合根目录与 .multi-repo.json 兼容取消归档
+    await fs.access(created.meta.rootDir); // 断言聚合根目录保留
+    await fs.access(path.join(created.meta.rootDir, MULTI_REPO_META_FILENAME)); // 断言 .multi-repo.json 保留
+    await assert.rejects(() => fs.access(agentsPath)); // 断言未修改受管 AGENTS.md 已移除
+    for (const repo of created.meta.repos) {
+      await assert.rejects(() => fs.access(repo.worktreePath)); // 断言子仓 worktree 已移除
+    }
   }); // 结束用例 19
 
   // 改动原因：新增多仓规则引导（方案 C）TDD 用例 20；业务背景：验证写完 .multi-repo.json 与 AGENTS.md 后若 paseo.workspaces.create 失败，回滚必须清空全部受管根文件并移除空 rootDir；影响范围：createMultiRepoWorkspace / rollbackWorktrees
@@ -1610,9 +1627,9 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     assert.equal((await runGit(repoA, ["branch", "--list", "feat/agents-rb-a"])).trim(), ""); // 断言新建分支已回滚删除
   }); // 结束用例 20
 
-  // 改动原因：新增多仓规则引导（方案 C）TDD 用例 21；业务背景：验证归档清理针对 AGENTS.md 的四类安全场景（未修改删空/用户修改保留/symlink 绝不删外部目标/历史旧目录无 AGENTS.md 删空）；影响范围：cleanupArchivedMultiRepo
-  await t.test("21. 归档清理 AGENTS.md 安全矩阵：未修改删空、用户修改保留、symlink 保护外部文件、历史旧目录无 AGENTS.md 正常删空", async () => {
-    // 21a. 未修改 AGENTS.md：自动 unlink 并删空 rootDir
+  // 改动原因：更新多仓规则引导（方案 C）TDD 用例 21；业务背景：兼容 Paseo 取消归档契约后，归档清理保留 rootDir 与 .multi-repo.json，同时保留 AGENTS.md 四类安全门禁（未修改删 AGENTS.md/用户修改保留/symlink 绝不删外部目标/历史旧目录无 AGENTS.md 正常清理子仓）；影响范围：cleanupArchivedMultiRepo
+  await t.test("21. 归档清理 AGENTS.md 安全矩阵：未修改删 AGENTS.md、用户修改保留、symlink 保护外部文件、历史旧目录无 AGENTS.md 正常清理子仓", async () => {
+    // 21a. 未修改 AGENTS.md：自动 unlink 受管 AGENTS.md，但保留 rootDir 与 .multi-repo.json
     const mockUnmodified = createMockPaseoApi(); // 隔离 mock
     const wsUnmodified = await createMultiRepoWorkspace(mockUnmodified.api, settings, {
       title: "归档未修改AGENTS", // 标题
@@ -1627,10 +1644,13 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
       metadata: { multiRepo: wsUnmodified.meta }, // 元数据
     }); // 执行归档清理
     assert.equal(resUnmodified.keptDirtyRepos.length, 0); // 断言无脏仓保留
-    assert.equal(resUnmodified.removedRootDir, true); // 断言未修改受管 AGENTS.md 已被删除且空根目录已移除
-    await assert.rejects(() => fs.access(wsUnmodified.meta.rootDir)); // 断言根目录物理不存在
+    assert.equal(resUnmodified.removedRootDir, false); // 断言归档保留聚合根目录
+    await assert.rejects(() => fs.access(wsUnmodified.meta.repos[0]!.worktreePath)); // 断言子仓 worktree 已移除
+    await assert.rejects(() => fs.access(path.join(wsUnmodified.meta.rootDir, MULTI_REPO_AGENTS_FILENAME))); // 断言未修改受管 AGENTS.md 已被删除
+    await fs.access(wsUnmodified.meta.rootDir); // 断言聚合根目录保留
+    await fs.access(path.join(wsUnmodified.meta.rootDir, MULTI_REPO_META_FILENAME)); // 断言 .multi-repo.json 保留
 
-    // 21b. 用户修改过 AGENTS.md：保留用户修改内容与根目录
+    // 21b. 用户修改过 AGENTS.md：保留用户修改内容、rootDir 与 .multi-repo.json
     const mockModified = createMockPaseoApi(); // 隔离 mock
     const wsModified = await createMultiRepoWorkspace(mockModified.api, settings, {
       title: "归档用户修改AGENTS", // 标题
@@ -1648,8 +1668,10 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
       metadata: { multiRepo: wsModified.meta }, // 元数据
     }); // 执行归档清理
     assert.equal(resModified.keptDirtyRepos.length, 0); // 断言干净子仓已正常移除
-    assert.equal(resModified.removedRootDir, false); // 断言因保留用户修改的 AGENTS.md 而保留根目录
+    assert.equal(resModified.removedRootDir, false); // 断言保留根目录
+    await assert.rejects(() => fs.access(wsModified.meta.repos[0]!.worktreePath)); // 断言干净子仓 worktree 已移除
     assert.equal(await fs.readFile(modifiedAgentsPath, "utf8"), editedContent); // 断言用户修改内容完整保留
+    await fs.access(path.join(wsModified.meta.rootDir, MULTI_REPO_META_FILENAME)); // 断言 .multi-repo.json 保留
 
     // 21c. AGENTS.md 被替换为 symlink 指向外部文件：绝不删除外部目标文件并保留根目录
     const mockSymlink = createMockPaseoApi(); // 隔离 mock
@@ -1672,10 +1694,12 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     }); // 执行归档清理
     assert.equal(resSymlink.keptDirtyRepos.length, 0); // 断言干净子仓已移除
     assert.equal(resSymlink.removedRootDir, false); // 断言遇到 symlink 保留根目录
+    await assert.rejects(() => fs.access(wsSymlink.meta.repos[0]!.worktreePath)); // 断言干净子仓 worktree 已移除
     assert.equal((await fs.lstat(symlinkAgentsPath)).isSymbolicLink(), true); // 断言符号链接本身未被 unlink
     assert.equal(await fs.readFile(externalAgentsTarget, "utf8"), buildManagedAgentsMd()); // 断言外部目标文件完好无损
+    await fs.access(path.join(wsSymlink.meta.rootDir, MULTI_REPO_META_FILENAME)); // 断言 .multi-repo.json 保留
 
-    // 21d. 历史旧目录无 AGENTS.md：正常删空根目录
+    // 21d. 历史旧目录无 AGENTS.md：正常清理子仓并保留 rootDir 与 .multi-repo.json
     const mockLegacy = createMockPaseoApi(); // 隔离 mock
     const wsLegacy = await createMultiRepoWorkspace(mockLegacy.api, settings, {
       title: "归档历史旧目录无AGENTS", // 标题
@@ -1691,8 +1715,10 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
       metadata: { multiRepo: wsLegacy.meta }, // 元数据
     }); // 执行归档清理
     assert.equal(resLegacy.keptDirtyRepos.length, 0); // 断言子仓正常清理
-    assert.equal(resLegacy.removedRootDir, true); // 断言无 AGENTS.md 的历史旧目录仍正常删空
-    await assert.rejects(() => fs.access(wsLegacy.meta.rootDir)); // 断言根目录物理不存在
+    assert.equal(resLegacy.removedRootDir, false); // 断言保留聚合根目录
+    await assert.rejects(() => fs.access(wsLegacy.meta.repos[0]!.worktreePath)); // 断言子仓 worktree 已移除
+    await fs.access(wsLegacy.meta.rootDir); // 断言根目录物理保留
+    await fs.access(path.join(wsLegacy.meta.rootDir, MULTI_REPO_META_FILENAME)); // 断言 .multi-repo.json 保留
   }); // 结束用例 21
 
   // 改动原因：新增 MRA-001 T1 用例 22（TC-MRA001-21 & TC-MRA001-38）；业务背景：验证 branchMode 缺省保留旧兼容分流、显式 branch-off 拒既有本地/远端分支、显式 checkout-branch 检出远端-only 跟踪分支；影响范围：createMultiRepoWorkspace / createSingleWorktree
@@ -1911,7 +1937,11 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
     const cleanAgentsPath = path.join(wsV2Clean.meta.rootDir, MULTI_REPO_AGENTS_FILENAME); // 读取落盘文件路径
     assert.equal(await fs.readFile(cleanAgentsPath, "utf8"), v2Content); // 断言落盘内容与生成器一致
     const resClean = await cleanupArchivedMultiRepo({ id: wsV2Clean.workspaceId, cwd: wsV2Clean.meta.rootDir, metadata: { multiRepo: wsV2Clean.meta } }); // 归档清理
-    assert.equal(resClean.removedRootDir, true, "未修改最大合法 v2 AGENTS.md 必须随空聚合根彻底清理"); // 断言彻底清理
+    assert.equal(resClean.removedRootDir, false, "干净归档保留聚合根目录与 .multi-repo.json"); // 断言保留根目录
+    await assert.rejects(() => fs.access(cleanAgentsPath), "未修改最大合法 v2 AGENTS.md 必须被清理"); // 断言受管 AGENTS.md 已删除
+    await assert.rejects(() => fs.access(wsV2Clean.meta.repos[0]!.worktreePath), "干净子仓 worktree 必须被移除"); // 断言子仓已删除
+    await fs.access(wsV2Clean.meta.rootDir); // 断言根目录保留
+    await fs.access(path.join(wsV2Clean.meta.rootDir, MULTI_REPO_META_FILENAME)); // 断言镜像保留
 
     // 手改一个中文字符且保留原头：必须原样保留文件与聚合根
     const mockV2Edited = createMockPaseoApi(); // 隔离 mock
@@ -5248,4 +5278,65 @@ test("upgradeSingleWorkspaceToMultiRepo: 继承原单仓外部 metadata（深拷
     assert.equal(persistedMeta["tracker.issueId"], "PROJ-404");
     assert.equal("nanIgnored" in persistedMeta, false);
   });
+});
+
+test("provisioner: 干净归档保留聚合根目录与 .multi-repo.json 且重复调用幂等成功", async (t) => {
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-mr-archive-retain-"));
+  const realSandbox = await fs.realpath(sandbox);
+  t.after(async () => {
+    await fs.rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const repoA = await initRealGitRepo(path.join(realSandbox, "repos/svc-a"), "main");
+  const workspaceBaseDir = path.join(realSandbox, "multi-workspaces");
+  const settings = MultiRepoSettingsSchema.parse({ workspaceBaseDir });
+  const mock = createMockPaseoApi();
+  const index = new MultiRepoIndex();
+
+  const ws = await createMultiRepoWorkspace(
+    mock.api,
+    settings,
+    {
+      title: "归档保留根目录回归",
+      slug: "archive-retain-idempotent",
+      repos: [
+        { projectId: "proj-a", repoRoot: repoA, alias: "svc-a", baseBranch: "main", branch: "feat/archive-retain" },
+      ],
+    },
+    index,
+  );
+  assert.equal(index.has(ws.workspaceId), true);
+
+  const mirrorPath = path.join(ws.meta.rootDir, MULTI_REPO_META_FILENAME);
+  const agentsPath = path.join(ws.meta.rootDir, MULTI_REPO_AGENTS_FILENAME);
+  const mirrorBefore = await fs.readFile(mirrorPath, "utf8");
+
+  // 第一次归档：清理子仓 worktree 与未修改受管 AGENTS.md，保留聚合根目录与 .multi-repo.json，登记 archivedIds
+  const first = await cleanupArchivedMultiRepo(
+    { id: ws.workspaceId, cwd: ws.meta.rootDir, metadata: { multiRepo: ws.meta } },
+    { baseDir: workspaceBaseDir, index, paseo: mock.api },
+  );
+  assert.equal(first.handled, true);
+  assert.deepEqual(first.removedRepos, [ws.meta.repos[0]!.id]);
+  assert.equal(first.keptDirtyRepos.length, 0);
+  assert.equal(first.removedRootDir, false);
+  await fs.access(ws.meta.rootDir);
+  assert.equal(await fs.readFile(mirrorPath, "utf8"), mirrorBefore);
+  await assert.rejects(() => fs.access(agentsPath));
+  await assert.rejects(() => fs.access(ws.meta.repos[0]!.worktreePath));
+  assert.equal(index.get(ws.workspaceId), undefined);
+  assert.equal(index.wasArchived(ws.workspaceId), true);
+
+  // 第二次重复归档：必须幂等成功，继续保留根目录与 .multi-repo.json
+  const second = await cleanupArchivedMultiRepo(
+    { id: ws.workspaceId, cwd: ws.meta.rootDir, metadata: { multiRepo: ws.meta } },
+    { baseDir: workspaceBaseDir, index, paseo: mock.api },
+  );
+  assert.equal(second.handled, true);
+  assert.deepEqual(second.removedRepos, [ws.meta.repos[0]!.id]);
+  assert.equal(second.keptDirtyRepos.length, 0);
+  assert.equal(second.removedRootDir, false);
+  await fs.access(ws.meta.rootDir);
+  assert.equal(await fs.readFile(mirrorPath, "utf8"), mirrorBefore);
+  assert.equal(index.wasArchived(ws.workspaceId), true);
 });
