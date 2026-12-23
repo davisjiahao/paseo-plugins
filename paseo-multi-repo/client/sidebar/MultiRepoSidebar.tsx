@@ -95,7 +95,14 @@ import {
   type SidebarShellMode,
 } from "./host-nav-rail"; // V4：最左侧 40px 竖向图标栏与统一宿主侧栏宽度/隐藏控制器
 import { GlobalNavRail } from "./GlobalNavRail"; // V4：最左侧固定 40px 竖向纯图标栏
-import { buildTaskFlowModel, type TaskFlowCard } from "../../shared/sidebar-task-flow";
+import {
+  DAILY_CATEGORY_META_KEY,
+  TASK_TRACK_META_KEY,
+  buildTaskFlowModel,
+  mergeTaskFlowWorkspaces,
+  type DailyCategory,
+  type TaskFlowCard,
+} from "../../shared/sidebar-task-flow";
 import { TaskFlowSidebar } from "./TaskFlowSidebar";
 import { BotsUnifiedSection } from "./BotsAndTeamsSidebarSection"; // V4：统一工作台单列（Bots + 项目工作区）
 import {
@@ -403,6 +410,7 @@ interface SidebarWorkspaceItem extends WorkspaceLike {
   readonly ref: WorkspaceRef;
   readonly createdAt: string | null;
   readonly lastPromptAt: string | null; // 改动原因：投影 SDK 工作区最近提示时间供最近活跃排序复用；业务背景：侧栏可配置排序；影响范围：MultiRepoSidebar
+  readonly metadata?: Readonly<Record<string, unknown>>; // V2 双轨侧栏：仅投影 taskTrack/dailyCategory/melos/botId 等低频字段，避免 reviewedHashes 抖动
 }
 
 interface SidebarAgentItem extends AgentLike {
@@ -3229,14 +3237,42 @@ export function MultiRepoWorkspaceSection({
 }
 
 /**
- * 构造新建 Bot 会话的 `agents.create` 参数：
+ * 构造新建 Bot / 日常会话的 `agents.create` 参数：
  * 刻意省略 `title` 字段，由 Paseo 在用户发送首条消息后自动重命名会话，
- * 避免硬编码 `${bot.name} · 会话 N` 覆盖自动命名能力。
+ * 并显式写入双轨元数据（`paseo.taskTrack: "daily"` 与 `paseo.dailyCategory`）。
  */
-export function buildBotSessionCreateOptions(providerModel: string): {
+export function buildBotSessionCreateOptions(
+  providerModel: string,
+  dailyCategory: DailyCategory = "bot",
+): {
   readonly config: { readonly provider: string };
+  readonly metadata: {
+    readonly [TASK_TRACK_META_KEY]: "daily";
+    readonly [DAILY_CATEGORY_META_KEY]: DailyCategory;
+  };
 } {
-  return { config: { provider: providerModel } };
+  return {
+    config: { provider: providerModel },
+    metadata: {
+      [TASK_TRACK_META_KEY]: "daily",
+      [DAILY_CATEGORY_META_KEY]: dailyCategory,
+    },
+  };
+}
+
+/**
+ * 安全写入工作区双轨元数据（兼容不支持 `entityMetadata` 的旧宿主，失败不阻断建会话或导航）。
+ */
+async function setWorkspaceMetadataSafely(
+  handle: { readonly setMetadata?: (patch: Record<string, string>) => Promise<void> } | null | undefined,
+  patch: Record<string, string>,
+): Promise<void> {
+  if (!handle || typeof handle.setMetadata !== "function") return;
+  try {
+    await handle.setMetadata(patch);
+  } catch {
+    // 旧宿主可能未启用 entityMetadata，保留创建参数/目录兜底，不阻断主流程
+  }
 }
 
 /**
@@ -4963,6 +4999,27 @@ export function MultiRepoSidebar({
     groupBy: (w) => {
       const rawMeta = (w as { readonly metadata?: Readonly<Record<string, unknown>> }).metadata;
       const externalBadges = extractExternalWorkspaceBadges(rawMeta);
+      const taskFlowMeta: Record<string, string> = {};
+      if (rawMeta) {
+        for (const key of [
+          "paseo.taskTrack",
+          "paseo.dailyCategory",
+          "melos.issueId",
+          "melos.issueIdentifier",
+          "melosIssueId",
+          "melosIssueIdentifier",
+          "botId",
+          "paseo.botId",
+          "paseoBotsId",
+          "botName",
+        ]) {
+          const val = rawMeta[key];
+          if (typeof val === "string" && val.trim().length > 0) {
+            taskFlowMeta[key] = val.trim();
+          }
+        }
+      }
+      const hasTaskFlowMeta = Object.keys(taskFlowMeta).length > 0;
       return JSON.stringify({
         id: w.id,
         hostId: w.hostId,
@@ -4979,8 +5036,10 @@ export function MultiRepoSidebar({
         diffStat: w.diffStat,
         createdAt: w.createdAt,
         lastPromptAt: w.lastPromptAt,
+        ...(w.background ? { background: true } : {}),
         parentWorkspace: w.parentWorkspace ? { id: w.parentWorkspace.id, key: w.parentWorkspace.key } : null,
         ...(externalBadges.length > 0 ? { externalBadges } : {}),
+        ...(hasTaskFlowMeta ? { metadata: taskFlowMeta } : {}),
       });
     },
   });
@@ -5007,6 +5066,80 @@ export function MultiRepoSidebar({
     }
     return items;
   }, [workspaceGroups]);
+
+  // P1-2：单独投影 background=true 的 directory 工作区，仅在任务流构建前经受管 Bot 白名单合并，仓库树过滤保持原样
+  const backgroundWorkspaceGroups = useWorkspaces({
+    where: (w: PluginWorkspaceSnapshot) =>
+      !w.archivingAt && w.background === true && (!w.kind || w.kind === "directory"),
+    orderBy: ["createdAt", "desc"],
+    groupBy: (w) => {
+      const rawMeta = (w as { readonly metadata?: Readonly<Record<string, unknown>> }).metadata;
+      const taskFlowMeta: Record<string, string> = {};
+      if (rawMeta) {
+        for (const key of [
+          "paseo.taskTrack",
+          "paseo.dailyCategory",
+          "melos.issueId",
+          "melos.issueIdentifier",
+          "melosIssueId",
+          "melosIssueIdentifier",
+          "botId",
+          "paseo.botId",
+          "paseoBotsId",
+          "botName",
+        ]) {
+          const val = rawMeta[key];
+          if (typeof val === "string" && val.trim().length > 0) {
+            taskFlowMeta[key] = val.trim();
+          }
+        }
+      }
+      const hasTaskFlowMeta = Object.keys(taskFlowMeta).length > 0;
+      return JSON.stringify({
+        id: w.id,
+        hostId: w.hostId,
+        projectId: w.projectId ?? "",
+        projectKey: w.project?.key ?? null,
+        projectDisplayName: w.projectDisplayName ?? "",
+        projectRootPath: w.projectRootPath ?? "",
+        directory: w.directory,
+        kind: w.kind,
+        name: w.name,
+        title: w.title,
+        branch: w.branch,
+        indicator: w.indicator,
+        diffStat: w.diffStat,
+        createdAt: w.createdAt,
+        lastPromptAt: w.lastPromptAt,
+        background: true,
+        parentWorkspace: w.parentWorkspace ? { id: w.parentWorkspace.id, key: w.parentWorkspace.key } : null,
+        ...(hasTaskFlowMeta ? { metadata: taskFlowMeta } : {}),
+      });
+    },
+  });
+
+  const backgroundWorkspaces = useMemo<SidebarWorkspaceItem[]>(() => {
+    const items: SidebarWorkspaceItem[] = [];
+    for (const group of backgroundWorkspaceGroups) {
+      const ref = group.items[0];
+      if (!ref) continue;
+      try {
+        const parsed = JSON.parse(group.key) as Omit<SidebarWorkspaceItem, "ref"> & {
+          projectKey?: string | null;
+        };
+        const resolvedProjectKey =
+          parsed.projectKey ?? (parsed.projectId ? `${parsed.hostId}:${parsed.projectId}` : null);
+        items.push({
+          ...parsed,
+          ref,
+          project: resolvedProjectKey ? { key: resolvedProjectKey } : undefined,
+        });
+      } catch {
+        // 忽略异常投影项
+      }
+    }
+    return items;
+  }, [backgroundWorkspaceGroups]);
 
   const agentGroups = useAgents({
     where: visibleAgent,
@@ -5434,14 +5567,56 @@ export function MultiRepoSidebar({
     [activeAgentKey, selectedAgentRow, visibleAgentRowIdentities],
   );
 
-  // 固定入口「新建对话」：优先复用已有 `.paseo-chat` ProjectRef，否则通过宿主打开 `~/.paseo-chat`
-  const handleNewChat = useCallback(async () => {
+  // 固定入口「新建对话」：优先复用已有 `.paseo-chat` 工作区并写入日常轨元数据，写周报/随手问时可创建带显式 dailyCategory 的独立会话
+  const handleNewChat = useCallback(async (options?: { readonly dailyCategory?: DailyCategory }) => {
     if (openingChat) return;
+    const requestedCategory = options?.dailyCategory;
+    const targetCategory: DailyCategory = requestedCategory ?? "quick_ask";
     const preferredChatProject =
       (currentHostId ? chatProjects.find((p) => p.hostId === currentHostId) : null) ??
       chatProjects[0] ??
       null;
-    if (preferredChatProject) {
+    const chatWs = sidebarModel.chatEntries[0]?.workspace ?? null;
+
+    const createTaggedChatAgent = async (
+      wsHandle: ReturnType<PluginPaseoApi["workspaces"]["ref"]>,
+      hostId: string,
+      workspaceId: string,
+      workspaceDir: string,
+    ): Promise<boolean> => {
+      const hostClient = resolveHostClient(paseo, currentHostId, hostId);
+      const wsAgents = agents.filter((a) => a.hostId === hostId && a.workspaceId === workspaceId);
+      const hostAgents = agents.filter((a) => a.hostId === hostId);
+      const providerModel = await resolveDefaultProviderModel(hostClient, workspaceDir, [
+        ...wsAgents,
+        ...hostAgents,
+      ]);
+      if (!providerModel) return false;
+      const created = await wsHandle.agents.create(
+        buildBotSessionCreateOptions(providerModel, targetCategory),
+      );
+      setExternalPluginActive(false);
+      setClickedExternalId(null);
+      navigateAndDismiss(
+        () =>
+          navigation.openAgent({
+            kind: "agent",
+            key: toHostScopedKey(hostId, created.id),
+            hostId,
+            id: created.id,
+          }),
+        dismiss,
+        layout,
+      );
+      return true;
+    };
+
+    if (!requestedCategory && preferredChatProject) {
+      if (chatWs) {
+        await setWorkspaceMetadataSafely(paseo.workspaces.ref(chatWs.ref), {
+          [TASK_TRACK_META_KEY]: "daily",
+        });
+      }
       try { // 改动原因：MOB001-T02 为 #3 新建对话打开项目接入 navigateAndDismiss 与异常提示；业务背景：仅移动/紧凑态且导航未抛错后收起侧栏抽屉；影响范围：handleNewChat
         navigateAndDismiss(() => navigation.openProject(preferredChatProject), dismiss, layout); // 经统一守卫打开自由对话项目
       } catch (error) { // 捕获同步导航异常避免静默失败且不调用 dismiss
@@ -5451,20 +5626,53 @@ export function MultiRepoSidebar({
       return;
     }
 
-    const chatWs = sidebarModel.chatEntries[0]?.workspace ?? null;
     if (chatWs) {
-      try { // 改动原因：MOB001-T02 为 #3 新建对话打开工作区接入 navigateAndDismiss 与异常提示；业务背景：仅移动/紧凑态且导航未抛错后收起侧栏抽屉；影响范围：handleNewChat
+      setOpeningChat(true);
+      try {
+        const wsHandle = paseo.workspaces.ref(chatWs.ref);
+        // 共享 `.paseo-chat` 工作区仅标记轨道为 daily，避免覆盖其他历史对话的 dailyCategory
+        await setWorkspaceMetadataSafely(wsHandle, { [TASK_TRACK_META_KEY]: "daily" });
+        if (requestedCategory) {
+          try {
+            const created = await createTaggedChatAgent(
+              wsHandle,
+              chatWs.hostId,
+              chatWs.id,
+              chatWs.directory,
+            );
+            if (created) return;
+          } catch {
+            // 若当前宿主创建会话失败，回退至打开自由对话工作区不阻断用户入口
+          }
+        }
         navigateAndDismiss(() => navigation.openWorkspace(chatWs.ref), dismiss, layout); // 经统一守卫打开自由对话工作区
-      } catch (error) { // 捕获同步导航异常避免静默失败且不调用 dismiss
+      } catch (error) { // 捕获导航异常避免静默失败且不调用 dismiss
         const message = error instanceof Error ? error.message : String(error); // 提取错误消息
         toast.show(`打开自由对话失败: ${message}`, { variant: "error" }); // 展示错误提示
-      } // 结束导航异常隔离
+      } finally {
+        setOpeningChat(false);
+      }
       return;
     }
 
     setOpeningChat(true);
     try {
       const ws = await paseo.workspaces.open(`~/${CHAT_DIR_NAME}`);
+      const targetHostId = currentHostId ?? "local";
+      await setWorkspaceMetadataSafely(ws, { [TASK_TRACK_META_KEY]: "daily" });
+      if (requestedCategory) {
+        try {
+          const created = await createTaggedChatAgent(
+            ws,
+            targetHostId,
+            ws.id,
+            ws.directory ?? `~/${CHAT_DIR_NAME}`,
+          );
+          if (created) return;
+        } catch {
+          // 回退打开目录/工作区，避免阻塞自由对话入口
+        }
+      }
       if (ws.projectId && currentHostId) {
         navigateAndDismiss( // 改动原因：MOB001-T02 为 #3 异步打开项目路径接入 navigateAndDismiss；业务背景：异步 open 成功后才按 layout 收起抽屉；影响范围：handleNewChat
           () =>
@@ -5498,7 +5706,7 @@ export function MultiRepoSidebar({
     } finally {
       setOpeningChat(false);
     }
-  }, [chatProjects, currentHostId, dismiss, layout, navigation, openingChat, paseo, sidebarModel.chatEntries, toast]); // 改动原因：MOB001-T02 补充 dismiss/layout 依赖避免闭包过期
+  }, [agents, chatProjects, currentHostId, dismiss, layout, navigation, openingChat, paseo, sidebarModel.chatEntries, toast]); // 改动原因：MOB001-T02 补充 dismiss/layout 依赖避免闭包过期
 
   // 父侧新建会话提交序号防竞态：打开/切目标/关闭/卸载时作废旧请求，防止旧提交回写状态或误解新锁
   const createSessionSubmitSeqRef = useRef(0);
@@ -5823,12 +6031,18 @@ export function MultiRepoSidebar({
     [localBotWorkspaceEntries, selectedBotId, sidebarModel.botsEntries, sidebarModel.chatEntries, snapshotBots],
   );
   const handleNewBotSession = useCallback(
-    async (bot: BotEntry) => {
+    async (bot: BotEntry, options?: { readonly dailyCategory?: DailyCategory }) => {
       if (openingChat) return;
-      // 1. 优先复用宿主列表中已存在的该 Bot 专属工作区（按 bot.workspaceDir 精确匹配）
+      const agentDailyCategory: DailyCategory = options?.dailyCategory ?? "bot";
+      const wsDailyCategory: DailyCategory =
+        agentDailyCategory === "weekly_report" &&
+        /周报|weekly/i.test(`${bot.name} ${bot.subtitle ?? ""}`)
+          ? "weekly_report"
+          : "bot";
+      // 1. 优先复用宿主列表中已存在的该 Bot 专属工作区（含受管 background 工作区，按 bot.workspaceDir 精确匹配）
       const normalizedBotDir = bot.workspaceDir ? normalizeFsPath(bot.workspaceDir) : "";
       const matchedWs = normalizedBotDir
-        ? workspaces.find(
+        ? [...workspaces, ...backgroundWorkspaces].find(
             (w) =>
               (!currentHostId || w.hostId === currentHostId) &&
               normalizeFsPath(w.directory || w.projectRootPath || "") === normalizedBotDir,
@@ -5899,9 +6113,14 @@ export function MultiRepoSidebar({
         const wsHandle = targetWorkspaceRef
           ? paseo.workspaces.ref(targetWorkspaceRef)
           : paseo.workspaces.ref(targetWorkspaceId);
+        // 显式写入双轨元数据到 Bot 工作区与新建会话（兼容旧宿主降级）
+        await setWorkspaceMetadataSafely(wsHandle, {
+          [TASK_TRACK_META_KEY]: "daily",
+          [DAILY_CATEGORY_META_KEY]: wsDailyCategory,
+        });
         // 省略 title，交由 Paseo 在发送首条消息后自动命名会话
         const created = await wsHandle.agents.create(
-          buildBotSessionCreateOptions(providerModel),
+          buildBotSessionCreateOptions(providerModel, agentDailyCategory),
         );
 
         refreshMultiRepoWorkspaces();
@@ -5928,6 +6147,7 @@ export function MultiRepoSidebar({
     },
     [
       agents,
+      backgroundWorkspaces,
       createBot,
       currentHostId,
       dismiss,
@@ -6053,16 +6273,51 @@ export function MultiRepoSidebar({
     [dismiss, layout, navigation, toast], // 依赖抽屉收起与导航上下文
   ); // 结束 handleOpenAgentWithDismiss
 
-  // 焊点 1B：纯任务流视图模型（仅按需消费 workspaces / groupedAgents / multiRepoMap，严禁暴露路径与目录树）
-  const taskFlowModel = useMemo(
-    () =>
-      buildTaskFlowModel({
-        workspaces,
-        agentsByWorkspaceKey: groupedAgents,
-        multiRepoByWorkspaceKey: multiRepoMap,
-      }),
-    [groupedAgents, multiRepoMap, workspaces],
-  );
+  // V2 双轨任务流视图模型（融合 chatEntries / botsEntries / managedBotDirs 确定性分流，严禁暴露路径与目录树）
+  const taskFlowModel = useMemo(() => {
+    const chatWorkspaceKeys = new Set(
+      sidebarModel.chatEntries.map((entry) =>
+        toHostScopedKey(entry.workspace.hostId, entry.workspace.id),
+      ),
+    );
+    const botsWorkspaceKeys = new Set([
+      ...sidebarModel.botsEntries.map((entry) =>
+        toHostScopedKey(entry.workspace.hostId, entry.workspace.id),
+      ),
+      ...localBotWorkspaceEntries.map((entry) =>
+        toHostScopedKey(entry.workspace.hostId, entry.workspace.id),
+      ),
+    ]);
+    const mergedTaskFlowWorkspaces = mergeTaskFlowWorkspaces(
+      workspaces,
+      backgroundWorkspaces,
+      managedBotDirs,
+      botsWorkspaceKeys,
+    );
+    // 单独为任务流分组可见 Agent，确保受管 background Bot 会话入流且绝不污染仓库树原 workspaces / groupedAgents
+    const taskFlowGroupedAgents = groupAgentsByWorkspace(
+      mergedTaskFlowWorkspaces,
+      multiRepoMap,
+      agents,
+    );
+    return buildTaskFlowModel({
+      workspaces: mergedTaskFlowWorkspaces,
+      agentsByWorkspaceKey: taskFlowGroupedAgents,
+      multiRepoByWorkspaceKey: multiRepoMap,
+      chatWorkspaceKeys,
+      botsWorkspaceKeys,
+      managedBotDirs,
+    });
+  }, [
+    agents,
+    backgroundWorkspaces,
+    localBotWorkspaceEntries,
+    managedBotDirs,
+    multiRepoMap,
+    sidebarModel.botsEntries,
+    sidebarModel.chatEntries,
+    workspaces,
+  ]);
 
   const handleStartTaskFlowRequirement = useCallback(
     async (rawRequirementText: string): Promise<boolean> => {
@@ -6177,27 +6432,52 @@ export function MultiRepoSidebar({
     ],
   );
 
+  const handleOpenTaskFlowAgent = useCallback(
+    (hostId: string, agentId: string) => {
+      const matchedAgent = agents.find((a) => a.hostId === hostId && a.id === agentId);
+      if (matchedAgent) {
+        handleOpenAgentWithDismiss(matchedAgent.ref);
+        return;
+      }
+      handleOpenAgentWithDismiss({
+        kind: "agent",
+        key: toHostScopedKey(hostId, agentId),
+        hostId,
+        id: agentId,
+      });
+    },
+    [agents, handleOpenAgentWithDismiss],
+  );
+
+  const handleStartTaskFlowWeeklyReport = useCallback(() => {
+    const weeklyBot = effectiveBotsState.effectiveBots.find((bot) =>
+      /周报|weekly/i.test(`${bot.name} ${bot.subtitle ?? ""}`),
+    );
+    if (weeklyBot) {
+      void handleNewBotSession(weeklyBot, { dailyCategory: "weekly_report" });
+      return;
+    }
+    void handleNewChat({ dailyCategory: "weekly_report" });
+  }, [effectiveBotsState.effectiveBots, handleNewBotSession, handleNewChat]);
+
   const handleOpenTaskFlowCard = useCallback(
     (card: TaskFlowCard) => {
-      if (card.targetAgentId) {
-        const matchedAgent = agents.find(
-          (a) => a.hostId === card.hostId && a.id === card.targetAgentId,
-        );
-        if (matchedAgent) {
-          handleOpenAgentWithDismiss(matchedAgent.ref);
-          return;
-        }
-      }
+      // V2 智能路由：open_planning 必须先于 targetAgentId 分支，优先直入规划会话或失败空工作区恢复路径（无旧规划大屏）
       if (card.targetAction === "open_planning") {
         const meta = multiRepoMap.get(toHostScopedKey(card.hostId, card.workspaceId));
         const planningAgentId = meta?.planningSession?.agentId?.trim();
         if (planningAgentId) {
-          handleOpenAgentWithDismiss({
-            kind: "agent",
-            id: planningAgentId,
-            hostId: card.hostId,
-            key: toHostScopedKey(card.hostId, planningAgentId),
-          });
+          const matchedPlanningAgent = agents.find(
+            (a) => a.hostId === card.hostId && a.id === planningAgentId,
+          );
+          handleOpenAgentWithDismiss(
+            matchedPlanningAgent?.ref ?? {
+              kind: "agent",
+              id: planningAgentId,
+              hostId: card.hostId,
+              key: toHostScopedKey(card.hostId, planningAgentId),
+            },
+          );
           return;
         }
         const matchedWorkspace = workspaces.find(
@@ -6205,6 +6485,15 @@ export function MultiRepoSidebar({
         );
         if (matchedWorkspace && meta && isFailedPlanningWithoutAgent(meta)) {
           handleRetryOrOpenFailedPlanningWorkspace(matchedWorkspace, meta);
+          return;
+        }
+      }
+      if (card.targetAgentId) {
+        const matchedAgent = agents.find(
+          (a) => a.hostId === card.hostId && a.id === card.targetAgentId,
+        );
+        if (matchedAgent) {
+          handleOpenAgentWithDismiss(matchedAgent.ref);
           return;
         }
       }
@@ -6606,9 +6895,19 @@ export function MultiRepoSidebar({
             <TaskFlowSidebar
               model={taskFlowModel}
               activeWorkspaceKey={activeWorkspaceKey}
+              activeAgentKey={activeAgentKey}
+              bots={effectiveBotsState.effectiveBots}
+              openingChat={openingChat}
               palette={palette}
               onSubmitNewRequirement={handleStartTaskFlowRequirement}
+              onStartNewChat={() => void handleNewChat({ dailyCategory: "quick_ask" })}
+              onStartWeeklyReport={handleStartTaskFlowWeeklyReport}
+              onNewBotSession={(bot) => void handleNewBotSession(bot)}
+              onOpenDailyItem={(item) => handleOpenTaskFlowAgent(item.hostId, item.agentId)}
               onOpenCard={handleOpenTaskFlowCard}
+              onOpenSession={(_card, session) =>
+                handleOpenTaskFlowAgent(session.hostId, session.agentId)
+              }
               onSwitchToRepos={() => setSidebarViewMode("repos")}
             />
           ) : (
@@ -7671,6 +7970,7 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     minWidth: 0,
+    minHeight: 0,
   },
   shellRow: {
     flexDirection: "row",
@@ -7680,6 +7980,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     minHeight: 0,
+    overflow: "hidden",
   },
   modeSwitcherBar: {
     paddingHorizontal: 8,

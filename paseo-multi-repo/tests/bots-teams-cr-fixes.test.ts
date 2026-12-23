@@ -1071,9 +1071,12 @@ test("V5 Batch 3 真机#3 & 1级平铺: buildBotSessionCreateOptions 省略 titl
     formatBotPanelAgentTitle,
   } = await import("../client/sidebar/MultiRepoSidebar");
 
-  // 1. 新建 Bot 会话参数严格省略 title 字段，交由 Paseo 在首条消息后自动命名
+  // 1. 新建 Bot 会话参数严格省略 title 字段，交由 Paseo 在首条消息后自动命名，并显式携带日常轨元数据
   const createOpts = buildBotSessionCreateOptions("antigravity/gemini-4-neon");
-  assert.deepEqual(createOpts, { config: { provider: "antigravity/gemini-4-neon" } });
+  assert.deepEqual(createOpts, {
+    config: { provider: "antigravity/gemini-4-neon" },
+    metadata: { "paseo.taskTrack": "daily", "paseo.dailyCategory": "bot" },
+  });
   assert.equal("title" in createOpts, false, "agents.create 入参严禁包含硬编码 title 字段");
   assert.equal(Object.prototype.hasOwnProperty.call(createOpts, "title"), false);
 
