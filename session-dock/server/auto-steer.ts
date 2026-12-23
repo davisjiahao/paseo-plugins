@@ -5,6 +5,7 @@ import {
   evaluateSessionHud,
   toEpochMs,
   type LiveIssue,
+  type SessionHudEvaluation,
 } from "../shared/hud-rules";
 import type { AutoSteerInfo, TriggerSteerOutputSchema } from "../shared/rpc";
 import { sessionDockSettingsSchema, type SessionDockSettings } from "../shared/settings";
@@ -23,6 +24,9 @@ import {
 export const AUTO_STEER_MIN_COOLDOWN_MS = 300_000;
 export const AUTO_STEER_MAX_PER_TURN = 2;
 export const AUTO_STEER_FAILURE_BACKOFF_MS = 30_000;
+// 原因：连续明确拒绝失败达到上限后判定无法自愈并触发 P0 耗尽告警；业务背景：Contract-3 焊点 3 通知触发边界；影响范围：AutoSteerController。
+export const AUTO_STEER_MAX_CONSECUTIVE_FAILURES = 3;
+const MAX_CONSECUTIVE_FAILURE_ENTRIES = 512;
 
 // 原因：定义服务端固定安全 Steer 指令模板（严禁拼接时间线或模型自由文本）；业务背景：防止 Prompt 注入并保证纠偏一致性；影响范围：自动与手动 Steer。
 export const FIXED_AUTO_STEER_TEMPLATE =
@@ -119,6 +123,35 @@ export interface AutoSteerAuditLog {
   readonly at: number;
 }
 
+// 原因：向调用方上报高危监工告警、Auto-Steer 耗尽与健康恢复事件（供 Contract-3 桌面通知与 attention-bridge 消费）；业务背景：解耦通知通道避免影响纯单测；影响范围：AutoSteerController 与 index.server.ts。
+export type AutoSteerAlertEvent =
+  | {
+      type: "exhausted";
+      agent: AutoSteerAgentSnapshotLike;
+      turnId: string;
+      exhaustedReason: "max_per_turn" | "consecutive_failures";
+      hudEval: SessionHudEvaluation;
+      source: "poll" | "hook";
+      consecutiveFailures?: number;
+    }
+  | {
+      type: "high_issue";
+      agent: AutoSteerAgentSnapshotLike;
+      turnId: string;
+      hudEval: SessionHudEvaluation;
+      source: "poll" | "hook";
+      steerReason: string;
+    }
+  | {
+      type: "healthy";
+      agentId: string;
+      turnId: string;
+    };
+
+export interface EvaluateAndMaybeSteerOptions {
+  activeSubagents?: readonly AutoSteerAgentSnapshotLike[];
+}
+
 export interface AutoSteerControllerOptions {
   store: SessionDockStateStore;
   getSettings?: () => SessionDockSettings;
@@ -127,6 +160,8 @@ export interface AutoSteerControllerOptions {
   autoSteerPrompt?: string;
   manualSteerPrompt?: string;
   backoffMs?: number;
+  maxConsecutiveFailures?: number;
+  onAlert?: (event: AutoSteerAlertEvent) => void | Promise<void>;
 }
 
 const UNCERTAIN_ERROR_CODES = new Set([
@@ -463,11 +498,15 @@ export class AutoSteerController {
   private readonly autoSteerPrompt: string;
   private readonly manualSteerPrompt: string;
   private readonly backoffMs: number;
+  private readonly maxConsecutiveFailures: number;
+  private readonly onAlert?: (event: AutoSteerAlertEvent) => void | Promise<void>;
   private readonly agentLocks = new Map<string, Promise<void>>();
   // 原因：记录本进程生命周期内已确认新安全边界的 (agentId:turnId)；业务背景：进程重载后未确认新安全边界时跳过旧活跃回合；影响范围：重启恢复护栏。
   private readonly confirmedTurns = new Set<string>();
   // 原因：维护服务端可信的运行中工具首见时间观测（按 agentId\0turnId\0callId 隔离）；业务背景：闭合 CR P1-2 无 durationMs 且无条目时间戳的 slow_tool 复核；影响范围：resolveRunningToolFirstSeenAt。
   private readonly toolFirstSeenAt = new Map<string, number>();
+  // 原因：记录同回合连续明确拒绝失败次数（有界进程内 Map，零改动 state.json 兼容旧版）；业务背景：达到退避上限无法自愈时触发 P0 耗尽告警；影响范围：AutoSteerController。
+  private readonly consecutiveFailures = new Map<string, number>();
   private readonly auditLogs: AutoSteerAuditLog[] = [];
 
   constructor(options: AutoSteerControllerOptions) {
@@ -478,20 +517,97 @@ export class AutoSteerController {
     this.autoSteerPrompt = options.autoSteerPrompt ?? FIXED_AUTO_STEER_TEMPLATE;
     this.manualSteerPrompt = options.manualSteerPrompt ?? FIXED_MANUAL_STEER_TEMPLATE;
     this.backoffMs = options.backoffMs ?? AUTO_STEER_FAILURE_BACKOFF_MS;
+    this.maxConsecutiveFailures = Math.max(1, options.maxConsecutiveFailures ?? AUTO_STEER_MAX_CONSECUTIVE_FAILURES);
+    this.onAlert = options.onAlert;
   }
 
   /** 记录本进程中已确认开始的新回合安全边界。 */
   noteTurnStarted(agentId: string, turnId: string): void {
     if (!agentId || !turnId) return;
     this.confirmedTurns.add(`${agentId}:${turnId}`);
-    // 原因：新回合开始时清理同 agentId 旧回合的 toolFirstSeenAt 缓存；业务背景：防止跨回合工具首见缓存残留；影响范围：toolFirstSeenAt。
+    // 原因：新回合开始时清理同 agentId 旧回合的 toolFirstSeenAt 与连续失败计数；业务背景：防止跨回合残留；影响范围：toolFirstSeenAt 与 consecutiveFailures。
     const prefix = `${agentId}\u0000`;
     const activePrefix = `${agentId}\u0000${turnId}\u0000`;
+    const activeFailureKey = `${agentId}\u0000${turnId}`;
     for (const key of this.toolFirstSeenAt.keys()) {
       if (key.startsWith(prefix) && !key.startsWith(activePrefix)) {
         this.toolFirstSeenAt.delete(key);
       }
     }
+    for (const key of this.consecutiveFailures.keys()) {
+      if (key.startsWith(prefix) && key !== activeFailureKey) {
+        this.consecutiveFailures.delete(key);
+      }
+    }
+  }
+
+  /** 会话归档或关闭时清理该会话的内存观测缓存，防止跨生命周期残留。 */
+  clearAgent(agentId: string): void {
+    const prefix = `${agentId}\u0000`;
+    for (const key of this.toolFirstSeenAt.keys()) {
+      if (key.startsWith(prefix)) {
+        this.toolFirstSeenAt.delete(key);
+      }
+    }
+    for (const key of this.consecutiveFailures.keys()) {
+      if (key.startsWith(prefix)) {
+        this.consecutiveFailures.delete(key);
+      }
+    }
+  }
+
+  private recordConsecutiveFailure(agentId: string, turnId: string): number {
+    const key = `${agentId}\u0000${turnId}`;
+    const next = (this.consecutiveFailures.get(key) ?? 0) + 1;
+    this.consecutiveFailures.delete(key);
+    while (this.consecutiveFailures.size >= MAX_CONSECUTIVE_FAILURE_ENTRIES) {
+      const oldest = this.consecutiveFailures.keys().next().value;
+      if (oldest === undefined) break;
+      this.consecutiveFailures.delete(oldest);
+    }
+    this.consecutiveFailures.set(key, next);
+    return next;
+  }
+
+  private clearConsecutiveFailure(agentId: string, turnId: string): void {
+    this.consecutiveFailures.delete(`${agentId}\u0000${turnId}`);
+  }
+
+  private async emitAlertSafe(event: AutoSteerAlertEvent): Promise<void> {
+    if (!this.onAlert) return;
+    try {
+      await this.onAlert(event);
+    } catch (error) {
+      this.logger.warn(
+        `[session-dock] auto-steer 告警回调异常: ${redactSecrets(errorText(error))}`,
+      );
+    }
+  }
+
+  private async evaluateHudSnapshot(
+    handle: AutoSteerAgentHandleLike,
+    agent: AutoSteerAgentSnapshotLike,
+    turnId: string,
+    activeSubagents?: readonly AutoSteerAgentSnapshotLike[],
+  ): Promise<SessionHudEvaluation> {
+    const page = await handle.timeline.refetch({
+      direction: "tail",
+      limit: 120,
+      wholeTurns: true,
+    });
+    const turnEntries = buildActiveTurnEvaluationEntries(page.entries, turnId);
+    const evalNow = this.now();
+    const firstSeenAt = this.resolveRunningToolFirstSeenAt(agent.id, turnId, turnEntries, evalNow);
+    return evaluateSessionHud({
+      items: turnEntries,
+      firstSeenAt,
+      activeSubagents,
+      agentStatus: agent.status,
+      updatedAt: agent.updatedAt ?? null,
+      lastActivityAt: agent.lastActivityAt ?? null,
+      activeTurnId: turnId,
+      nowMs: evalNow,
+    });
   }
 
   // 原因：为当前回合运行中工具计算服务端可信 firstSeenAt（原生 durationMs 优先不覆盖，其次条目可信时间戳，最后回退服务端首见时刻）；业务背景：闭合 CR P1-2 slow_tool 双端一致；影响范围：evaluateAndMaybeSteer 与 triggerManualSteer。
@@ -673,6 +789,7 @@ export class AutoSteerController {
     paseo: AutoSteerPaseoLike,
     agentId: string,
     source: "poll" | "hook" = "poll",
+    options?: EvaluateAndMaybeSteerOptions,
   ): Promise<AutoSteerEvalResult> {
     const settings = this.getSettings();
     if (!settings.autoSteerEnabled) {
@@ -708,6 +825,67 @@ export class AutoSteerController {
         this.now(),
       );
       if (!initialGuard.allowed) {
+        if (this.onAlert) {
+          try {
+            const hudEval = await this.evaluateHudSnapshot(handle, agent, turnId, options?.activeSubagents);
+            if (hudEval.activeHighIssues.length === 0) {
+              this.clearConsecutiveFailure(agentId, turnId);
+              await this.emitAlertSafe({ type: "healthy", agentId, turnId });
+            } else if (initialGuard.reason === "max_per_turn") {
+              await this.emitAlertSafe({
+                type: "exhausted",
+                agent,
+                turnId,
+                exhaustedReason: "max_per_turn",
+                hudEval,
+                source,
+              });
+            } else if (
+              initialGuard.reason === "backoff" &&
+              (this.consecutiveFailures.get(`${agentId}\u0000${turnId}`) ?? 0) >= this.maxConsecutiveFailures
+            ) {
+              await this.emitAlertSafe({
+                type: "exhausted",
+                agent,
+                turnId,
+                exhaustedReason: "consecutive_failures",
+                hudEval,
+                source,
+                consecutiveFailures: this.consecutiveFailures.get(`${agentId}\u0000${turnId}`),
+              });
+            } else if (initialGuard.reason === "unconfirmed_pre_restart_turn") {
+              await this.emitAlertSafe({
+                type: "high_issue",
+                agent,
+                turnId,
+                hudEval,
+                source,
+                steerReason: initialGuard.reason,
+              });
+            } else {
+              // 原因：自动 Steer 冷却/退避窗口内不对 looping 重复抢发 P0 告警，仅放行 auto-steer 不处理的 repeat_fail/stuck 等非 looping 高危问题；业务背景：P3 静默与防刷屏；影响范围：evaluateAndMaybeSteer。
+              const nonLoopingHigh = hudEval.activeHighIssues.filter((issue) => issue.kind !== "looping");
+              if (nonLoopingHigh.length > 0) {
+                await this.emitAlertSafe({
+                  type: "high_issue",
+                  agent,
+                  turnId,
+                  hudEval: {
+                    ...hudEval,
+                    liveIssues: hudEval.liveIssues.filter((issue) => issue.kind !== "looping"),
+                    activeHighIssues: nonLoopingHigh,
+                  },
+                  source,
+                  steerReason: initialGuard.reason,
+                });
+              }
+            }
+          } catch (error) {
+            this.logger.warn(
+              `[session-dock] 护栏拦截期复核高危告警失败 (${agentId}): ${redactSecrets(errorText(error))}`,
+            );
+          }
+        }
         return { steered: false, reason: initialGuard.reason };
       }
 
@@ -740,6 +918,7 @@ export class AutoSteerController {
       const hudEval = evaluateSessionHud({
         items: turnEntries,
         firstSeenAt,
+        activeSubagents: options?.activeSubagents,
         agentStatus: agent2.status,
         updatedAt: agent2.updatedAt ?? null,
         lastActivityAt: agent2.lastActivityAt ?? null,
@@ -749,6 +928,19 @@ export class AutoSteerController {
 
       const loopingIssue = hudEval.liveIssues.find((issue) => issue.kind === "looping");
       if (!loopingIssue) {
+        if (hudEval.activeHighIssues.length > 0) {
+          await this.emitAlertSafe({
+            type: "high_issue",
+            agent: agent2,
+            turnId,
+            hudEval,
+            source,
+            steerReason: "no_looping_issue",
+          });
+        } else {
+          this.clearConsecutiveFailure(agentId, turnId);
+          await this.emitAlertSafe({ type: "healthy", agentId, turnId });
+        }
         return { steered: false, reason: "no_looping_issue" };
       }
 
@@ -799,6 +991,16 @@ export class AutoSteerController {
       });
 
       if (blockedReason) {
+        if (blockedReason === "max_per_turn") {
+          await this.emitAlertSafe({
+            type: "exhausted",
+            agent: agent2,
+            turnId,
+            exhaustedReason: "max_per_turn",
+            hudEval,
+            source,
+          });
+        }
         return { steered: false, reason: blockedReason };
       }
 
@@ -882,6 +1084,18 @@ export class AutoSteerController {
           result: "rejected",
           at: attemptNow,
         });
+        const failCount = this.recordConsecutiveFailure(agentId, turnId);
+        if (failCount >= this.maxConsecutiveFailures) {
+          await this.emitAlertSafe({
+            type: "exhausted",
+            agent: preSendCheck.agent,
+            turnId,
+            exhaustedReason: "consecutive_failures",
+            hudEval,
+            source,
+            consecutiveFailures: failCount,
+          });
+        }
         return { steered: false, reason: "rejected", turnId, issueKey: loopingIssue.key, error: safeErr };
       }
 
@@ -900,6 +1114,7 @@ export class AutoSteerController {
           `[session-dock] auto-steer 发送成功后回写 sent 失败 (${agentId}): ${redactSecrets(errorText(persistError))}`,
         );
       }
+      this.clearConsecutiveFailure(agentId, turnId);
       this.recordAudit({
         agentId,
         turnId,

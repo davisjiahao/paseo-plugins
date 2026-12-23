@@ -1,10 +1,16 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 // 原因：引入基础会话资格校验 helper 以在 15s 巡检阶段提前过滤非活跃与不合格会话；业务背景：闭合 P1-4 巡检风暴；影响范围：index.server.ts。
 import {
+  SessionDockAlertDispatcher,
+  extractIssueIdentifierFromMetadata,
+} from "./server/attention-client";
+import {
   AutoSteerController,
   isAgentSnapshotBaseEligible,
+  type AutoSteerAlertEvent,
   type AutoSteerAgentSnapshotLike,
   type AutoSteerPaseoLike,
+  type AutoSteerTimelineEntryLike,
 } from "./server/auto-steer";
 import {
   handleAgentArchiveAfter,
@@ -19,6 +25,7 @@ import {
 import { registerSessionDockRpcs } from "./server/rpc";
 import { SessionDockStateStore } from "./server/state";
 import { SessionSummarizer, type SessionSummarizerOptions } from "./server/summarizer";
+import { buildActiveTurnEvaluationEntries, evaluateSessionHud } from "./shared/hud-rules";
 import { sessionDockSettings, sessionDockSettingsSchema, type SessionDockSettings } from "./shared/settings";
 import { resolveParentAgentId } from "./shared/subagents";
 
@@ -31,6 +38,9 @@ export interface SessionDockServerOverrides {
   logger?: Pick<Console, "info" | "warn" | "error">;
   pollIntervalMs?: number;
   summarizerOptions?: Omit<SessionSummarizerOptions, "getSettings" | "now" | "logger">;
+  attentionBridgeDir?: string;
+  alertCooldownMs?: number;
+  maxConsecutiveSteerFailures?: number;
 }
 
 // 原因：统一识别顶层主会话（含校验 labels["paseo.parent-agent-id"]）；业务背景：确保自动 Steer 严格仅作用于顶层主会话；影响范围：index.server.ts Hook 路由。
@@ -62,11 +72,132 @@ export function createSessionDockServer(
   let cachedPaseo: AutoSteerPaseoLike | null = null;
   let disposed = false;
 
+  const alertDispatcher = new SessionDockAlertDispatcher({
+    server,
+    bridgeDir: overrides.attentionBridgeDir,
+    cooldownMs: overrides.alertCooldownMs,
+    now,
+    logger,
+  });
+
+  const handleAutoSteerAlert = async (event: AutoSteerAlertEvent): Promise<void> => {
+    if (event.type === "healthy") {
+      alertDispatcher.clearAgentAlerts(event.agentId);
+      return;
+    }
+    const activeHigh = event.hudEval.activeHighIssues;
+    if (activeHigh.length === 0) return;
+    const issueIdentifier = extractIssueIdentifierFromMetadata(event.agent.metadata);
+    const primaryIssue =
+      event.type === "exhausted"
+        ? (activeHigh.find((issue) => issue.kind === "looping") ?? activeHigh[0]!)
+        : activeHigh[0]!;
+    const turnAnchor = event.turnId || primaryIssue.key;
+
+    if (event.type === "exhausted") {
+      const alertKind =
+        event.exhaustedReason === "max_per_turn"
+          ? "auto_steer_exhausted:max_per_turn"
+          : "auto_steer_exhausted:consecutive_failures";
+      const reasonDesc =
+        event.exhaustedReason === "max_per_turn"
+          ? "同一回合自动纠偏次数已耗尽仍阻塞"
+          : `连续自动纠偏失败达退避上限（${event.consecutiveFailures ?? 0} 次）无法自愈`;
+      await alertDispatcher.notifyP0Alert({
+        kind: "auto_steer_exhausted",
+        agentId: event.agent.id,
+        alertKind,
+        turnAnchor,
+        title: issueIdentifier
+          ? `[P0 阻断] Auto-Steer 已耗尽 · ${issueIdentifier}`
+          : "[P0 阻断] Auto-Steer 已耗尽",
+        summary: `${reasonDesc}：${primaryIssue.text}`,
+        workspaceId: event.agent.workspaceId ?? null,
+        metadata: event.agent.metadata ?? null,
+      });
+      return;
+    }
+
+    await alertDispatcher.notifyP0Alert({
+      kind: "session_dock_alert",
+      agentId: event.agent.id,
+      alertKind: primaryIssue.kind,
+      turnAnchor,
+      title: issueIdentifier
+        ? `[P0 阻断] Session Dock 告警 · ${issueIdentifier}`
+        : "[P0 阻断] Session Dock 告警",
+      summary: `检测到高危异常：${primaryIssue.text}`,
+      workspaceId: event.agent.workspaceId ?? null,
+      metadata: event.agent.metadata ?? null,
+    });
+  };
+
+  // 原因：当 autoSteer 关闭或目标为合格子 Agent 时，在 15s 巡检中直接复核 severity==="high" 异常并推送 P0 告警（健康/warning/info 零写入）；业务背景：Contract-3 焊点 3；影响范围：15s 后台巡检。
+  const inspectHighIssueForAlert = async (
+    activePaseo: AutoSteerPaseoLike,
+    agentId: string,
+    listedSnapshots: ReadonlyMap<string, AutoSteerAgentSnapshotLike>,
+    activeSubagents: readonly AutoSteerAgentSnapshotLike[],
+  ): Promise<void> => {
+    const handle = activePaseo.agents.ref(agentId);
+    let snap = listedSnapshots.get(agentId) ?? handle.current();
+    if (!snap && typeof handle.refresh === "function") {
+      try {
+        snap = (await handle.refresh())?.agent ?? null;
+      } catch {
+        snap = null;
+      }
+    }
+    if (!snap || !isAgentSnapshotBaseEligible(snap, handle.archivedAt) || snap.status !== "running") {
+      return;
+    }
+    if (Array.isArray(snap.pendingPermissions) && snap.pendingPermissions.length > 0) {
+      return;
+    }
+    const turnId = snap.activeTurn?.turnId?.trim() ?? "";
+    let entries: readonly AutoSteerTimelineEntryLike[] = [];
+    try {
+      const page = await handle.timeline.refetch({
+        direction: "tail",
+        limit: 120,
+        wholeTurns: true,
+      });
+      entries = page.entries;
+    } catch (error) {
+      logger.warn("[session-dock] 15s 高危告警巡检读取时间线失败:", error);
+      return;
+    }
+    const turnEntries = buildActiveTurnEvaluationEntries(entries, turnId || null);
+    const hudEval = evaluateSessionHud({
+      items: turnEntries,
+      activeSubagents,
+      agentStatus: snap.status,
+      updatedAt: snap.updatedAt ?? null,
+      lastActivityAt: snap.lastActivityAt ?? null,
+      activeTurnId: turnId || null,
+      nowMs: now(),
+    });
+    if (hudEval.activeHighIssues.length === 0) {
+      alertDispatcher.clearAgentAlerts(agentId);
+      return;
+    }
+    await handleAutoSteerAlert({
+      type: "high_issue",
+      agent: snap,
+      turnId,
+      hudEval,
+      source: "poll",
+      steerReason: "direct_poll_check",
+    });
+  };
+
   const autoSteer = new AutoSteerController({
     store,
     getSettings: () => currentSettings,
     now,
     logger,
+    maxConsecutiveFailures: overrides.maxConsecutiveSteerFailures,
+    onAlert: handleAutoSteerAlert,
   });
 
   const summarizer = new SessionSummarizer({
@@ -201,6 +332,8 @@ export function createSessionDockServer(
   const cleanupAgentLifecycle = (agentId: string) => {
     trackedAgentIds.delete(agentId);
     summarizer.cancelAgentSummary(agentId, { archived: true });
+    autoSteer.clearAgent(agentId);
+    alertDispatcher.clearAgentAlerts(agentId);
     for (const key of turnStartTimes.keys()) {
       if (key === agentId || key.startsWith(`${agentId}:`)) {
         turnStartTimes.delete(key);
@@ -286,8 +419,21 @@ export function createSessionDockServer(
               }
               for (const agentId of candidateIds) {
                 if (disposed) break;
+                const activeSubagents: AutoSteerAgentSnapshotLike[] = [];
+                for (const candidateSnap of listedSnapshots.values()) {
+                  if (resolveParentAgentId(candidateSnap) === agentId) {
+                    activeSubagents.push(candidateSnap);
+                  }
+                }
                 if (currentSettings.autoSteerEnabled) {
-                  await autoSteer.evaluateAndMaybeSteer(activePaseo, agentId, "poll");
+                  const steerResult = await autoSteer.evaluateAndMaybeSteer(activePaseo, agentId, "poll", {
+                    activeSubagents,
+                  });
+                  if (steerResult.reason === "ineligible" || steerResult.reason === "not_running_or_no_turn") {
+                    await inspectHighIssueForAlert(activePaseo, agentId, listedSnapshots, activeSubagents);
+                  }
+                } else {
+                  await inspectHighIssueForAlert(activePaseo, agentId, listedSnapshots, activeSubagents);
                 }
                 if (currentSettings.summaryEnabled) {
                   // 原因：巡检中采用非阻塞调度摘要，避免单会话外部 CLI 耗时/挂起阻塞后续主会话自动 Steer 巡检；业务背景：保证 Steer 实时性；影响范围：15s 后台巡检循环。
@@ -323,6 +469,7 @@ export function createSessionDockServer(
     removeArchiveHook();
     removeCloseHook();
     summarizer.dispose();
+    alertDispatcher.clearAll();
     trackedAgentIds.clear();
     turnStartTimes.clear();
     cachedPaseo = null;
