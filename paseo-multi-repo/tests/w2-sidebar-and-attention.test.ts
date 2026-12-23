@@ -378,6 +378,8 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
       id: "ws-running",
       hostId,
       name: "run-ws",
+      kind: "worktree",
+      branch: "feat/quote-metrics",
       title: "平安官网报价异常埋点补齐",
       createdAt: "2026-12-22T11:30:00.000Z",
     },
@@ -585,8 +587,9 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
     nowMs,
   });
 
-  assert.equal(model.hiddenWorkspaceCount, 9, "应统计全部可见底层工作区数量（含纯空工作区）");
+  assert.equal(model.hiddenWorkspaceCount, 1, "仅统计未出现在 dailyItems 与 rdGroups 中的纯空底层工作区数量");
   assert.equal(model.totalTasks, 8, "纯空工作区不应污染任务流卡片");
+  assert.equal(model.totalDailyItems, 0);
 
   const byGroup = new Map(model.groups.map((g) => [g.key, g.items]));
   assert.deepEqual(
@@ -595,6 +598,7 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
     "等我处理组应按紧急度排序：权限审批(10) > 建仓失败(25) > 提案待确认(30)",
   );
   assert.equal(byGroup.get("needs_me")?.[0]?.rightTag, "BAOX-1098");
+  assert.equal(byGroup.get("needs_me")?.[2]?.targetAction, "open_planning");
   assert.equal(byGroup.get("needs_me")?.[2]?.targetAgentId, "ag-plan-1");
 
   assert.deepEqual(

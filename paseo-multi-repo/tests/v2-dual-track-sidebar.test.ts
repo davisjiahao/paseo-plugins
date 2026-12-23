@@ -1,0 +1,1196 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import {
+  DELIVERED_COOL_AFTER_MS,
+  TASK_TRACK_META_KEY,
+  DAILY_CATEGORY_META_KEY,
+  buildTaskFlowModel,
+  classifySidebarTaskTrack,
+  filterTaskFlowModel,
+  isManagedBotBackgroundWorkspace,
+  isManagedBotPathHint,
+  mergeTaskFlowWorkspaces,
+  resolveDailyCategory,
+  stripLeadingIssueIdentifier,
+  type TaskFlowAgentInput,
+  type TaskFlowWorkspaceInput,
+} from "../shared/sidebar-task-flow";
+import {
+  groupAgentsByWorkspace,
+  type AgentLike,
+  type WorkspaceLike,
+} from "../client/sidebar/sidebar-model";
+import type { MultiRepoMeta } from "../shared/schema";
+
+const HOST = "host-local";
+const NOW_MS = Date.parse("2026-12-23T12:00:00.000Z");
+
+function keyOf(id: string): string {
+  return `${encodeURIComponent(HOST)}:${id}`;
+}
+
+function makeMeta(overrides: Partial<MultiRepoMeta> = {}): MultiRepoMeta {
+  return {
+    version: 1,
+    kind: "multi-repo",
+    slug: "task-v2-demo",
+    rootDir: "/Users/dev/.paseo/multi-workspaces/task-v2-demo",
+    repos: [],
+    serviceAuditLog: [],
+    pendingMembers: [],
+    detachedMembers: [],
+    reviewedHashes: {},
+    ...overrides,
+  };
+}
+
+function makeWs(
+  id: string,
+  overrides: Partial<TaskFlowWorkspaceInput> = {},
+): TaskFlowWorkspaceInput {
+  return {
+    id,
+    hostId: HOST,
+    name: id,
+    createdAt: "2026-12-23T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeAgent(
+  id: string,
+  workspaceId: string,
+  overrides: Partial<TaskFlowAgentInput> = {},
+): TaskFlowAgentInput {
+  return {
+    id,
+    hostId: HOST,
+    workspaceId,
+    status: "idle",
+    title: `会话 ${id}`,
+    createdAt: "2026-12-23T10:00:00.000Z",
+    lastActivityAt: "2026-12-23T11:00:00.000Z",
+    ...overrides,
+  };
+}
+
+test("1. classifySidebarTaskTrack 遵循冻结契约 5 级确定性优先级", () => {
+  // (1) Melos 绑定优先于显式 taskTrack=daily 与受管 Bots 路径
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w1", {
+        directory: "/Users/dev/.paseo-chat",
+        metadata: { [TASK_TRACK_META_KEY]: "daily", "melos.issueIdentifier": "BAOX-9001" },
+      }),
+      isChatEntry: true,
+    }),
+    "rd",
+  );
+  // (1b) multiRepo planningOrigin / repos 优先于显式 daily
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w2", { metadata: { [TASK_TRACK_META_KEY]: "daily" } }),
+      meta: makeMeta({ planningOrigin: "ai-session" }),
+    }),
+    "rd",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w3", { metadata: { [TASK_TRACK_META_KEY]: "daily" } }),
+      meta: makeMeta({
+        repos: [
+          {
+            id: "r1",
+            projectId: "p1",
+            alias: "svc-a",
+            repoRoot: "/repos/svc-a",
+            worktreePath: "/wt/svc-a",
+            baseBranch: "main",
+            branch: "feat/x",
+          },
+        ],
+      }),
+    }),
+    "rd",
+  );
+  // (1c) Agent 上的 Melos metadata 同样强制归 rd
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w4", { directory: "/Users/dev/notes" }),
+      agents: [makeAgent("a1", "w4", { metadata: { "melos.issueId": "iss-123" } })],
+    }),
+    "rd",
+  );
+
+  // (2) 无 Melos / 无多仓时显式 taskTrack 生效（覆盖 git 与 chat 特征）
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w5", {
+        kind: "worktree",
+        branch: "feat/demo",
+        metadata: { [TASK_TRACK_META_KEY]: "daily" },
+      }),
+    }),
+    "daily",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w6", {
+        directory: "/Users/dev/.paseo-chat",
+        metadata: { [TASK_TRACK_META_KEY]: "rd" },
+      }),
+      isChatEntry: true,
+    }),
+    "rd",
+  );
+  // Agent 级冲突：任一可见会话显式 rd 则优先归 rd，避免误隐研发任务
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w6b"),
+      agents: [
+        makeAgent("a-d", "w6b", { metadata: { [TASK_TRACK_META_KEY]: "daily" } }),
+        makeAgent("a-r", "w6b", { metadata: { [TASK_TRACK_META_KEY]: "rd" } }),
+      ],
+    }),
+    "rd",
+  );
+
+  // (3) 自由对话与受管 Bots 目录/标识归 daily
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w7", { directory: "/Users/dev/.paseo-chat" }),
+    }),
+    "daily",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w8", { directory: "/Users/dev/any" }),
+      isChatEntry: true,
+    }),
+    "daily",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w9", {
+        directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-1",
+      }),
+    }),
+    "daily",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w10", {
+        directory: "/Users/dev/.paseo/plugin-data/personal-assistants/bots/bot-2/workspace",
+      }),
+    }),
+    "daily",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w11", {
+        directory: "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-3",
+      }),
+    }),
+    "daily",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w12", {
+        directory: "/Users/dev/custom-bot-dir",
+        metadata: { botId: "bot-custom-1" },
+      }),
+    }),
+    "daily",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w13", {
+        directory: "/Users/dev/custom-managed-dir/sub",
+      }),
+      managedBotDirs: new Set(["/Users/dev/custom-managed-dir"]),
+    }),
+    "daily",
+  );
+
+  // (4) Git / worktree / branch / diffStat 特征归 rd
+  assert.equal(classifySidebarTaskTrack({ workspace: makeWs("w14", { kind: "worktree" }) }), "rd");
+  assert.equal(classifySidebarTaskTrack({ workspace: makeWs("w15", { kind: "local_checkout" }) }), "rd");
+  assert.equal(classifySidebarTaskTrack({ workspace: makeWs("w16", { branch: "feat/pay" }) }), "rd");
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w17", { diffStat: { additions: 1, deletions: 0 } }),
+    }),
+    "rd",
+  );
+
+  // (5) 纯无分支普通目录归 daily
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("w18", { kind: "directory", directory: "/Users/dev/misc-notes" }),
+    }),
+    "daily",
+  );
+});
+
+test("2. 修复 idle 闲聊误标已交付 + 严格真交付信号校验 + 3 天自动降温", () => {
+  const twoDaysAgo = new Date(NOW_MS - 2 * 24 * 60 * 60 * 1000).toISOString();
+  const fourDaysAgo = new Date(NOW_MS - DELIVERED_COOL_AFTER_MS - 60_000).toISOString();
+
+  const workspaces: TaskFlowWorkspaceInput[] = [
+    makeWs("ws-idle-rd", { kind: "worktree", branch: "feat/explore", title: "空闲探索分支" }),
+    makeWs("ws-empty-batch-done", {
+      kind: "directory",
+      title: "0 仓 batch completed 不算交付",
+    }),
+    makeWs("ws-batch-done", {
+      kind: "directory",
+      title: "多仓装配完成（近 3 天）",
+      lastPromptAt: twoDaysAgo,
+    }),
+    makeWs("ws-finished-old", {
+      kind: "worktree",
+      branch: "feat/old-done",
+      title: "4 天前已完成需求",
+      createdAt: fourDaysAgo,
+      lastPromptAt: fourDaysAgo,
+    }),
+    makeWs("ws-exact-3d", {
+      kind: "worktree",
+      branch: "feat/exact-3d",
+      title: "恰好 3 天交付项（仍在近 3 天内）",
+      indicator: "done",
+      createdAt: new Date(NOW_MS - DELIVERED_COOL_AFTER_MS).toISOString(),
+      lastPromptAt: new Date(NOW_MS - DELIVERED_COOL_AFTER_MS).toISOString(),
+    }),
+    makeWs("ws-indicator-done", {
+      kind: "worktree",
+      branch: "feat/ind-done",
+      title: "indicator done 交付项",
+      indicator: "done",
+      lastPromptAt: twoDaysAgo,
+    }),
+  ];
+
+  const multiRepoMap = new Map<string, MultiRepoMeta>([
+    [
+      keyOf("ws-empty-batch-done"),
+      makeMeta({
+        planningOrigin: "ai-session",
+        repos: [],
+        batchProgress: {
+          txnId: "t-empty",
+          status: "completed",
+          total: 0,
+          completed: 0,
+          steps: [],
+          updatedAt: twoDaysAgo,
+        },
+      }),
+    ],
+    [
+      keyOf("ws-batch-done"),
+      makeMeta({
+        repos: [
+          {
+            id: "r1",
+            projectId: "p1",
+            alias: "svc",
+            repoRoot: "/repos/svc",
+            worktreePath: "/wt/svc",
+            baseBranch: "main",
+            branch: "feat/batch-done",
+          },
+        ],
+        batchProgress: {
+          txnId: "t-done",
+          status: "completed",
+          total: 1,
+          completed: 1,
+          steps: [],
+          updatedAt: twoDaysAgo,
+        },
+      }),
+    ],
+  ]);
+
+  const agentsMap = new Map<string, readonly TaskFlowAgentInput[]>([
+    [keyOf("ws-idle-rd"), [makeAgent("ag-idle", "ws-idle-rd", { status: "idle" })]],
+    [
+      keyOf("ws-finished-old"),
+      [
+        makeAgent("ag-old-fin", "ws-finished-old", {
+          status: "idle",
+          attentionReason: "finished",
+          createdAt: fourDaysAgo,
+          lastActivityAt: fourDaysAgo,
+        }),
+      ],
+    ],
+    [
+      keyOf("ws-indicator-done"),
+      [
+        makeAgent("ag-ind-done", "ws-indicator-done", {
+          status: "idle",
+          createdAt: twoDaysAgo,
+          lastActivityAt: twoDaysAgo,
+        }),
+      ],
+    ],
+    [
+      keyOf("ws-exact-3d"),
+      [
+        makeAgent("ag-exact-3d", "ws-exact-3d", {
+          status: "idle",
+          createdAt: new Date(NOW_MS - DELIVERED_COOL_AFTER_MS).toISOString(),
+          lastActivityAt: new Date(NOW_MS - DELIVERED_COOL_AFTER_MS).toISOString(),
+        }),
+      ],
+    ],
+  ]);
+
+  const model = buildTaskFlowModel({
+    workspaces,
+    agentsByWorkspaceKey: agentsMap,
+    multiRepoByWorkspaceKey: multiRepoMap,
+    nowMs: NOW_MS,
+  });
+
+  const groupMap = new Map(model.rdGroups.map((g) => [g.key, g]));
+  const discussingIds = groupMap.get("discussing")?.items.map((c) => c.workspaceId) ?? [];
+  assert.deepEqual(
+    discussingIds.sort(),
+    ["ws-empty-batch-done", "ws-idle-rd"],
+    "普通 idle 与 0 仓 batch completed 必须归入 discussing（探索中），严禁误标已交付",
+  );
+  const idleCard = groupMap.get("discussing")?.items.find((c) => c.workspaceId === "ws-idle-rd");
+  assert.equal(idleCard?.statusText.includes("空闲"), true);
+
+  const delivered = groupMap.get("delivered")!;
+  assert.deepEqual(
+    delivered.items.map((c) => c.workspaceId).sort(),
+    ["ws-batch-done", "ws-exact-3d", "ws-indicator-done"],
+    "近 3 天（含恰好 3 天边界）真交付项保留在 items",
+  );
+  assert.deepEqual(
+    delivered.cooledItems.map((c) => c.workspaceId),
+    ["ws-finished-old"],
+    "超过 3 天的已交付项必须自动拆入 cooledItems",
+  );
+  assert.equal(delivered.cooledCount, 1);
+  assert.equal(model.totalTasks, 6, "totalTasks 应计入 cooledItems");
+  assert.equal(model.hiddenWorkspaceCount, 0);
+});
+
+test("3. 多会话完整展开、proposal_ready 强制直达规划、dailyItems 零已交付与隐藏目录精确计数", () => {
+  const workspaces: TaskFlowWorkspaceInput[] = [
+    makeWs("ws-multi", {
+      kind: "worktree",
+      branch: "feat/multi",
+      title: "支付重构多会话",
+      lastPromptAt: "2026-12-23T11:30:00.000Z",
+    }),
+    makeWs("ws-prop", {
+      title: "提案待确认",
+      lastPromptAt: "2026-12-23T11:50:00.000Z",
+    }),
+    makeWs("ws-chat", {
+      directory: "/Users/dev/.paseo-chat",
+      title: ".paseo-chat",
+      lastPromptAt: "2026-12-23T11:40:00.000Z",
+    }),
+    makeWs("ws-bot-bg", {
+      directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-weekly",
+      kind: "directory",
+      title: "周报助手",
+      background: true,
+      lastPromptAt: "2026-12-23T11:55:00.000Z",
+    }),
+    makeWs("ws-pure-empty-rd", { kind: "worktree", branch: "main" }),
+    makeWs("ws-pure-empty-daily", { kind: "directory", directory: "/Users/dev/empty-folder" }),
+    makeWs("ws-bg-hidden", { kind: "directory", background: true }),
+    makeWs("ws-archiving", { kind: "worktree", branch: "feat/arc", archivingAt: "2026-12-23T11:00:00.000Z" }),
+  ];
+
+  const multiRepoMap = new Map<string, MultiRepoMeta>([
+    [
+      keyOf("ws-multi"),
+      makeMeta({
+        melosIssueIdentifier: "BAOX-4012",
+        devLeadSession: { agentId: "ag-lead", status: "active" },
+        repos: [
+          {
+            id: "r1",
+            projectId: "p1",
+            alias: "pay",
+            repoRoot: "/repos/pay",
+            worktreePath: "/Users/dev/.paseo/multi-workspaces/pay",
+            baseBranch: "main",
+            branch: "feat/multi",
+          },
+        ],
+      }),
+    ],
+    [
+      keyOf("ws-prop"),
+      makeMeta({
+        planningOrigin: "ai-session",
+        planningPhase: "proposal_ready",
+        planningSession: { agentId: "ag-plan", status: "active" },
+        pendingPlan: {
+          planVersion: 1,
+          summary: "优惠券多仓选仓提案",
+          repos: [],
+          warnings: [],
+          externalLinkBlocked: false,
+          updatedAt: "2026-12-23T11:50:00.000Z",
+        },
+      }),
+    ],
+  ]);
+
+  const agentsMap = new Map<string, readonly TaskFlowAgentInput[]>([
+    [
+      keyOf("ws-multi"),
+      [
+        makeAgent("ag-worker", "ws-multi", { status: "running", title: "子会话单测修复" }),
+        makeAgent("ag-lead", "ws-multi", { status: "idle", title: "主开发 Lead" }),
+        makeAgent("ag-perm", "ws-multi", {
+          status: "idle",
+          requiresAttention: true,
+          attentionReason: "permission",
+          title: "等待执行部署审批",
+        }),
+        makeAgent("ag-bg", "ws-multi", { status: "running", background: true, title: "隐藏后台" }),
+      ],
+    ],
+    [
+      keyOf("ws-prop"),
+      [makeAgent("ag-plan", "ws-prop", { status: "idle", title: "只读规划会话" })],
+    ],
+    [
+      keyOf("ws-chat"),
+      [
+        makeAgent("ag-chat-1", "ws-chat", {
+          title: "帮我整理本周周报",
+          status: "idle",
+          attentionReason: "finished",
+          lastActivityAt: "2026-12-23T11:45:00.000Z",
+        }),
+        makeAgent("ag-chat-2", "ws-chat", {
+          title: "邮件润色草稿 /Users/dev/secret.txt",
+          status: "running",
+          metadata: { [DAILY_CATEGORY_META_KEY]: "writing" },
+          lastActivityAt: "2026-12-23T11:48:00.000Z",
+        }),
+      ],
+    ],
+    [
+      keyOf("ws-bot-bg"),
+      [
+        makeAgent("ag-bot-1", "ws-bot-bg", {
+          title: "周五自动汇总草稿",
+          status: "idle",
+          lastActivityAt: "2026-12-23T11:55:00.000Z",
+        }),
+      ],
+    ],
+  ]);
+
+  const model = buildTaskFlowModel({
+    workspaces,
+    agentsByWorkspaceKey: agentsMap,
+    multiRepoByWorkspaceKey: multiRepoMap,
+    nowMs: NOW_MS,
+  });
+
+  // hiddenWorkspaceCount 仅统计未出现在 dailyItems 与 rdGroups 的纯空可见底层目录（ws-pure-empty-rd + ws-pure-empty-daily）
+  assert.equal(model.hiddenWorkspaceCount, 2);
+
+  // 多会话完整呈现且过滤 background 会话
+  const needsMe = model.rdGroups.find((g) => g.key === "needs_me")!.items;
+  const multiCard = needsMe.find((c) => c.workspaceId === "ws-multi")!;
+  assert.equal(multiCard.sessions.length, 3, "非 background 全部 3 个会话都应呈现");
+  assert.equal(multiCard.sessions[0]?.agentId, "ag-perm", "异常/待审批主会话排首位");
+  assert.equal(multiCard.sessions[0]?.isPrimary, true);
+  assert.equal(multiCard.sessions[0]?.statusLabel, "待审批");
+  assert.equal(multiCard.sessions.some((s) => s.agentId === "ag-bg"), false);
+  assert.equal(multiCard.sessions.some((s) => s.agentId === "ag-worker" && s.statusLabel === "运行中"), true);
+
+  // proposal_ready 即使有 planningSession.agentId 也必须优先 open_planning
+  const propCard = needsMe.find((c) => c.workspaceId === "ws-prop")!;
+  assert.equal(propCard.targetAction, "open_planning");
+  assert.equal(propCard.targetAgentId, "ag-plan");
+
+  // dailyItems 包含受管 background Bot + 两条自由对话，倒序且无「已交付」和本地路径
+  assert.equal(model.totalDailyItems, 3);
+  assert.deepEqual(
+    model.dailyItems.map((d) => d.agentId),
+    ["ag-bot-1", "ag-chat-2", "ag-chat-1"],
+  );
+  assert.equal(model.dailyItems[0]?.botName, "周报助手");
+  assert.equal(model.dailyItems[0]?.dailyCategory, "bot");
+  assert.equal(model.dailyItems[1]?.dailyCategory, "writing");
+  assert.equal(model.dailyItems[2]?.dailyCategory, "weekly_report");
+
+  const dailyJson = JSON.stringify(model.dailyItems);
+  assert.equal(dailyJson.includes("已交付"), false, "dailyItems 严禁出现「已交付」");
+  assert.equal(dailyJson.includes("/Users/"), false, "dailyItems 严禁泄漏本地路径");
+  assert.equal(JSON.stringify(model).includes("/Users/"), false, "整个双轨模型严禁泄漏本地路径");
+});
+
+test("4. filterTaskFlowModel 支持标题/单号/状态/Bot 名/子会话标题与降温项即时过滤", () => {
+  const fourDaysAgo = new Date(NOW_MS - DELIVERED_COOL_AFTER_MS - 3600_000).toISOString();
+  const model = buildTaskFlowModel({
+    workspaces: [
+      makeWs("ws-a", { kind: "worktree", branch: "feat/a", title: "订单计价改造" }),
+      makeWs("ws-old", {
+        kind: "worktree",
+        branch: "feat/old",
+        title: "核保归档历史单",
+        indicator: "done",
+        createdAt: fourDaysAgo,
+        lastPromptAt: fourDaysAgo,
+      }),
+      makeWs("ws-bot", {
+        directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-qa",
+        kind: "directory",
+        title: "报销顾问",
+      }),
+    ],
+    agentsByWorkspaceKey: new Map([
+      [
+        keyOf("ws-a"),
+        [
+          makeAgent("ag-1", "ws-a", {
+            title: "数据库索引排查",
+            status: "running",
+            metadata: { "melos.issueIdentifier": "BAOX-7788" },
+          }),
+        ],
+      ],
+      [
+        keyOf("ws-old"),
+        [makeAgent("ag-old", "ws-old", { title: "旧单收尾", createdAt: fourDaysAgo, lastActivityAt: fourDaysAgo })],
+      ],
+      [
+        keyOf("ws-bot"),
+        [makeAgent("ag-bot", "ws-bot", { title: "差旅住宿标准是多少" })],
+      ],
+    ]),
+    multiRepoByWorkspaceKey: new Map(),
+    nowMs: NOW_MS,
+  });
+
+  assert.equal(filterTaskFlowModel(model, "   "), model, "空查询直接返回原模型引用");
+
+  // 按子会话标题命中 RD 卡片
+  const bySub = filterTaskFlowModel(model, "索引排查");
+  assert.equal(bySub.totalTasks, 1);
+  assert.equal(bySub.totalDailyItems, 0);
+  assert.equal(bySub.rdGroups.find((g) => g.key === "ai_working")?.items[0]?.workspaceId, "ws-a");
+
+  // 按单号命中
+  const byIssue = filterTaskFlowModel(model, "baox-7788");
+  assert.equal(byIssue.totalTasks, 1);
+
+  // 按 Bot 名命中日常项
+  const byBot = filterTaskFlowModel(model, "报销顾问");
+  assert.equal(byBot.totalDailyItems, 1);
+  assert.equal(byBot.totalTasks, 0);
+
+  // 命中 3 天前降温项
+  const byCooled = filterTaskFlowModel(model, "核保归档");
+  const delivered = byCooled.rdGroups.find((g) => g.key === "delivered")!;
+  assert.equal(delivered.items.length, 0);
+  assert.equal(delivered.cooledCount, 1);
+  assert.equal(byCooled.totalTasks, 1);
+});
+
+test("5. TaskFlowSidebar 与 MultiRepoSidebar 零 HTML DOM 与关键双轨接线静态守卫", async () => {
+  const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const sharedSrc = await fs.readFile(path.join(pluginRoot, "shared", "sidebar-task-flow.ts"), "utf8");
+  const taskFlowSrc = await fs.readFile(
+    path.join(pluginRoot, "client", "sidebar", "TaskFlowSidebar.tsx"),
+    "utf8",
+  );
+  const sidebarSrc = await fs.readFile(
+    path.join(pluginRoot, "client", "sidebar", "MultiRepoSidebar.tsx"),
+    "utf8",
+  );
+
+  // 纯函数模块零 RN / Node 依赖
+  assert.equal(/from\s+["'](?:react-native|node:|fs|path|os)/.test(sharedSrc), false);
+
+  // 零 HTML DOM
+  const htmlDomRegex =
+    /<(?:div|span|button|input|textarea|select|form|table|tr|td|th|ul|li|p|a|img|h[1-6]|section|header|footer|nav)\b|window\.document|document\.createElement|innerHTML|dangerouslySetInnerHTML/;
+  assert.equal(htmlDomRegex.test(taskFlowSrc), false, "TaskFlowSidebar 严禁使用 HTML DOM");
+
+  // 必备 testID 与交互文案
+  for (const required of [
+    'testID="task-flow-new-requirement-btn"',
+    'testID="task-flow-new-chat-btn"',
+    'testID="task-flow-search-input"',
+    'testID="task-flow-daily-section"',
+    'testID="task-flow-chip-weekly-report"',
+    'testID="task-flow-chip-quick-ask"',
+    'testID="task-flow-chip-bots"',
+    'testID={`task-flow-subsession-${session.agentId}`}',
+    'testID="task-flow-cooled-toggle-btn"',
+    "未入流底层目录",
+    "仓库树",
+  ]) {
+    assert.equal(taskFlowSrc.includes(required), true, `TaskFlowSidebar 缺少 ${required}`);
+  }
+
+  // MultiRepoSidebar 路由守卫：open_planning 必须先于 targetAgentId 分支
+  const openPlanningIdx = sidebarSrc.indexOf('card.targetAction === "open_planning" && onOpenPlanningPanel');
+  const handlerStart = sidebarSrc.indexOf("const handleOpenTaskFlowCard = useCallback(");
+  const targetAgentIdx = sidebarSrc.indexOf("if (card.targetAgentId)", handlerStart);
+  assert.ok(handlerStart > 0 && openPlanningIdx > handlerStart && targetAgentIdx > openPlanningIdx);
+
+  // 移动端 390×844 独立纵向 flex 分栏守卫（防止滚动容器与底栏交叠）
+  assert.equal(taskFlowSrc.includes('testID="task-flow-scroll-region"'), true);
+  assert.match(taskFlowSrc, /container:\s*\{[^}]*flex:\s*1[^}]*minHeight:\s*0[^}]*overflow:\s*"hidden"/);
+  assert.match(taskFlowSrc, /topControls:\s*\{[^}]*flexShrink:\s*0/);
+  assert.match(taskFlowSrc, /scrollRegion:\s*\{[^}]*flex:\s*1[^}]*minHeight:\s*0[^}]*overflow:\s*"hidden"/);
+  assert.match(taskFlowSrc, /footer:\s*\{[^}]*flexShrink:\s*0/);
+  assert.match(sidebarSrc, /root:\s*\{[^}]*flex:\s*1[^}]*minHeight:\s*0/);
+  assert.match(sidebarSrc, /workspaceColumn:\s*\{[^}]*flex:\s*1[^}]*minHeight:\s*0[^}]*overflow:\s*"hidden"/);
+
+  // P1-2 & P1-3 接线守卫
+  assert.match(sidebarSrc, /mergeTaskFlowWorkspaces\(/);
+  assert.match(sidebarSrc, /handleNewBotSession\(weeklyBot,\s*\{\s*dailyCategory:\s*"weekly_report"\s*\}\)/);
+  assert.match(sidebarSrc, /handleNewChat\(\{\s*dailyCategory:\s*"weekly_report"\s*\}\)/);
+  assert.match(sidebarSrc, /handleNewChat\(\{\s*dailyCategory:\s*"quick_ask"\s*\}\)/);
+  assert.match(sidebarSrc, /setWorkspaceMetadataSafely\(/);
+});
+
+test("6. V2.1 跨仓 Parity 矩阵（与 melos-hub / 契约 §2 & §2.1 100% 同口径）", () => {
+  // Agent 显式轨道优先于 Workspace 显式轨道
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("p1", { metadata: { [TASK_TRACK_META_KEY]: "daily" } }),
+      agents: [makeAgent("a1", "p1", { metadata: { [TASK_TRACK_META_KEY]: "rd" } })],
+    }),
+    "rd",
+    "workspace=daily + agent=rd 必须判为 rd",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("p2", { metadata: { [TASK_TRACK_META_KEY]: "rd" } }),
+      agents: [makeAgent("a2", "p2", { metadata: { [TASK_TRACK_META_KEY]: "daily" } })],
+    }),
+    "daily",
+    "workspace=rd + agent=daily 必须判为 daily",
+  );
+  // 大小写与空白归一化
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("p2b", { metadata: { [TASK_TRACK_META_KEY]: "  RD  " } }),
+    }),
+    "rd",
+  );
+  // 多可见 Agent 冲突时 rd 优先，但忽略 background agent 的显式 rd 标签
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("p2c", { metadata: { [TASK_TRACK_META_KEY]: "daily" } }),
+      agents: [
+        makeAgent("a-vis-daily", "p2c", { metadata: { [TASK_TRACK_META_KEY]: "daily" } }),
+        makeAgent("a-bg-rd", "p2c", { background: true, metadata: { [TASK_TRACK_META_KEY]: "rd" } }),
+      ],
+    }),
+    "daily",
+  );
+
+  // 自由对话严格按 basename 匹配：/repo/.paseo-chat/checkout 不得误判为 daily
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("p3", {
+        kind: "worktree",
+        directory: "/Users/dev/repo/.paseo-chat/checkout",
+      }),
+    }),
+    "rd",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("p3b", {
+        kind: "directory",
+        directory: "/Users/dev/repo/.paseo-chat/checkout",
+        isGitRepo: true,
+      }),
+    }),
+    "rd",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("p3c", {
+        kind: "directory",
+        directory: "/Users/dev/paseo-chat/",
+      }),
+    }),
+    "daily",
+  );
+
+  // 零仓多仓规划/执行态全部强制归 rd
+  const zeroRepoStates: Array<[string, Partial<MultiRepoMeta>]> = [
+    ["planningPhase=ready", { planningPhase: "ready" }],
+    ["planningPhase=planning", { planningPhase: "planning" }],
+    ["planningPhase=proposal_ready", { planningPhase: "proposal_ready" }],
+    ["planningPhase=provisioning", { planningPhase: "provisioning" }],
+    ["planningPhase=failed", { planningPhase: "failed" }],
+    [
+      "pendingPlan",
+      {
+        pendingPlan: {
+          planVersion: 1,
+          summary: "零仓提案",
+          repos: [],
+          warnings: [],
+          externalLinkBlocked: false,
+          updatedAt: "2026-12-23T11:00:00.000Z",
+        },
+      },
+    ],
+    ["planningSession", { planningSession: { agentId: "ag-p", status: "active" } }],
+    [
+      "batchProgress",
+      {
+        batchProgress: {
+          txnId: "tx-1",
+          status: "running",
+          total: 1,
+          completed: 0,
+          steps: [],
+          updatedAt: "2026-12-23T11:00:00.000Z",
+        },
+      },
+    ],
+    ["devLeadSession", { devLeadSession: { agentId: "ag-l", status: "active" } }],
+  ];
+  for (const [label, override] of zeroRepoStates) {
+    assert.equal(
+      classifySidebarTaskTrack({
+        workspace: makeWs(`p-zero-${label}`, {
+          kind: "directory",
+          metadata: { [TASK_TRACK_META_KEY]: "daily" },
+        }),
+        meta: makeMeta({ repos: [], ...override }),
+      }),
+      "rd",
+      `零仓 ${label} 必须强制归 rd`,
+    );
+  }
+
+  // resolveDailyCategory 严格对齐 §2.1（默认值必须是 general）
+  const plainWs = makeWs("c-ws", { kind: "directory" });
+  const plainAgent = makeAgent("c-ag", "c-ws");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "下午同步一下想法", false), "general");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "新对话", false), "general");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "本周交付梳理", false), "weekly_report");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "工作总结", false), "weekly_report");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "Weekly Report draft", false), "weekly_report");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "文档整理与 polish", false), "writing");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "帮我 translate 这段", false), "writing");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "随手问：推荐北京天气和食谱", false), "quick_ask");
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "为什么天空是蓝色的", false), "quick_ask");
+  assert.equal(
+    resolveDailyCategory(
+      makeWs("c-ws-meta", { metadata: { [DAILY_CATEGORY_META_KEY]: "writing" } }),
+      makeAgent("c-ag-meta", "c-ws-meta", { metadata: { [DAILY_CATEGORY_META_KEY]: "WEEKLY_REPORT" } }),
+      "普通标题",
+      true,
+    ),
+    "weekly_report",
+    "Agent 显式分类优先于 Workspace 与 Bot 特征",
+  );
+  assert.equal(resolveDailyCategory(plainWs, plainAgent, "普通标题", true), "bot");
+});
+
+test("7. P1-2 background 受管 Bot 工作区（plugin-data/paseo-multi-repo/bots 与 managedBotDirs）保留且不计入 hiddenWorkspaceCount", () => {
+  const dynamicBotDir = "/Users/dev/custom-bots/alpha";
+  const managedBotDirs = new Set([dynamicBotDir]);
+
+  const wsLocalPluginBot = makeWs("ws-bg-local-bot", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-100",
+    title: "本地周报Bot",
+    background: true,
+  });
+  const wsLocalPluginBotEmpty = makeWs("ws-bg-local-bot-empty", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-empty",
+    title: "空Bot",
+    background: true,
+  });
+  const wsDynamicBot = makeWs("ws-bg-dynamic-bot", {
+    kind: "directory",
+    directory: `${dynamicBotDir}/workspace`,
+    title: "动态目录Bot",
+    background: true,
+  });
+  const wsSpoofedDisplayName = makeWs("ws-bg-spoof", {
+    kind: "directory",
+    directory: "/Users/dev/random-secret-repo",
+    projectDisplayName: "Bots",
+    background: true,
+  });
+  const wsNormalBg = makeWs("ws-bg-normal", {
+    kind: "directory",
+    directory: "/Users/dev/hidden-internal",
+    background: true,
+  });
+  const wsBgWorktree = makeWs("ws-bg-wt", {
+    kind: "worktree",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-wt",
+    background: true,
+  });
+  const wsBgArchiving = makeWs("ws-bg-arch", {
+    kind: "directory",
+    directory: "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-arch",
+    background: true,
+    archivingAt: "2026-12-23T11:00:00.000Z",
+  });
+  const wsVisibleNormal = makeWs("ws-visible-empty", {
+    kind: "directory",
+    directory: "/Users/dev/empty-visible",
+  });
+
+  assert.equal(isManagedBotBackgroundWorkspace(wsLocalPluginBot, managedBotDirs), true);
+  assert.equal(isManagedBotBackgroundWorkspace(wsDynamicBot, managedBotDirs), true);
+  assert.equal(isManagedBotBackgroundWorkspace(wsSpoofedDisplayName, managedBotDirs), false);
+  assert.equal(isManagedBotBackgroundWorkspace(wsNormalBg, managedBotDirs), false);
+  assert.equal(isManagedBotBackgroundWorkspace(wsBgWorktree, managedBotDirs), false);
+  assert.equal(isManagedBotBackgroundWorkspace(wsBgArchiving, managedBotDirs), false);
+
+  const merged = mergeTaskFlowWorkspaces(
+    [wsVisibleNormal],
+    [
+      wsLocalPluginBot,
+      wsLocalPluginBotEmpty,
+      wsDynamicBot,
+      wsSpoofedDisplayName,
+      wsNormalBg,
+      wsBgWorktree,
+      wsBgArchiving,
+    ],
+    managedBotDirs,
+  );
+  assert.deepEqual(
+    merged.map((w) => w.id),
+    ["ws-visible-empty", "ws-bg-local-bot", "ws-bg-local-bot-empty", "ws-bg-dynamic-bot"],
+  );
+
+  const model = buildTaskFlowModel({
+    workspaces: merged,
+    agentsByWorkspaceKey: new Map([
+      [keyOf("ws-bg-local-bot"), [makeAgent("ag-lb", "ws-bg-local-bot", { title: "本周总结" })]],
+      [keyOf("ws-bg-dynamic-bot"), [makeAgent("ag-db", "ws-bg-dynamic-bot", { title: "随手问" })]],
+      [keyOf("ws-bg-spoof"), [makeAgent("ag-sp", "ws-bg-spoof", { title: "伪装Bot" })]],
+    ]),
+    multiRepoByWorkspaceKey: new Map(),
+    managedBotDirs,
+    nowMs: NOW_MS,
+  });
+
+  assert.deepEqual(
+    model.dailyItems.map((item) => item.agentId).sort(),
+    ["ag-db", "ag-lb"],
+    "受管 background Bot 工作区必须进入 dailyItems，伪装/普通后台工作区必须排除",
+  );
+  assert.equal(
+    model.hiddenWorkspaceCount,
+    1,
+    "仅可见纯空目录 ws-visible-empty 计入 hiddenWorkspaceCount，background Bot（含空 Bot）不得计入",
+  );
+});
+
+test("8. P1-3 buildBotSessionCreateOptions 显式写入双轨元数据 + 视觉修复 B 标题单号去重", async (t) => {
+  // 8a. 标题单号去重纯函数边界
+  assert.equal(stripLeadingIssueIdentifier("CRM-101 · 订单重构", "CRM-101"), "订单重构");
+  assert.equal(stripLeadingIssueIdentifier("CRM-101 订单重构", "CRM-101"), "订单重构");
+  assert.equal(stripLeadingIssueIdentifier("[CRM-101] 订单重构", "CRM-101"), "订单重构");
+  assert.equal(stripLeadingIssueIdentifier("【CRM-101】订单重构", "CRM-101"), "订单重构");
+  assert.equal(stripLeadingIssueIdentifier("(CRM-101) - 订单重构", "CRM-101"), "订单重构");
+  assert.equal(stripLeadingIssueIdentifier("crm-101: 订单重构", "CRM-101"), "订单重构");
+  assert.equal(stripLeadingIssueIdentifier("CRM-1010 订单重构", "CRM-101"), "CRM-1010 订单重构");
+  assert.equal(stripLeadingIssueIdentifier("CRM-101", "CRM-101"), "CRM-101");
+
+  // 8b. buildTaskFlowModel 渲染右侧单号角标时去除重复前缀；进度百分比角标保留原标题
+  const model = buildTaskFlowModel({
+    workspaces: [
+      makeWs("ws-dedup-1", {
+        kind: "worktree",
+        branch: "feat/crm-101",
+        title: "CRM-101 · 客户标签重构",
+      }),
+      makeWs("ws-dedup-2", {
+        kind: "worktree",
+        branch: "feat/crm-102",
+        title: "[CRM-102] 线索分配优化",
+      }),
+      makeWs("ws-progress", {
+        kind: "worktree",
+        branch: "feat/crm-103",
+        title: "CRM-103 · 批量建仓中",
+      }),
+    ],
+    agentsByWorkspaceKey: new Map([
+      [keyOf("ws-dedup-1"), [makeAgent("ag-d1", "ws-dedup-1", { status: "idle" })]],
+      [keyOf("ws-dedup-2"), [makeAgent("ag-d2", "ws-dedup-2", { status: "idle" })]],
+      [keyOf("ws-progress"), [makeAgent("ag-d3", "ws-progress", { status: "running" })]],
+    ]),
+    multiRepoByWorkspaceKey: new Map([
+      [keyOf("ws-dedup-1"), makeMeta({ melosIssueIdentifier: "CRM-101" })],
+      [keyOf("ws-dedup-2"), makeMeta({ melosIssueIdentifier: "CRM-102" })],
+      [
+        keyOf("ws-progress"),
+        makeMeta({
+          melosIssueIdentifier: "CRM-103",
+          batchProgress: {
+            txnId: "tx-p",
+            status: "running",
+            total: 2,
+            completed: 1,
+            steps: [],
+            updatedAt: "2026-12-23T11:30:00.000Z",
+          },
+        }),
+      ],
+    ]),
+    nowMs: NOW_MS,
+  });
+
+  const discussing = model.rdGroups.find((g) => g.key === "discussing")!.items;
+  const c101 = discussing.find((c) => c.workspaceId === "ws-dedup-1")!;
+  const c102 = discussing.find((c) => c.workspaceId === "ws-dedup-2")!;
+  assert.equal(c101.title, "客户标签重构");
+  assert.equal(c101.rightTag, "CRM-101");
+  assert.equal(c102.title, "线索分配优化");
+  assert.equal(c102.rightTag, "CRM-102");
+  // 去掉前缀后按单号搜索仍能命中
+  assert.equal(filterTaskFlowModel(model, "CRM-101").totalTasks, 1);
+
+  const working = model.rdGroups.find((g) => g.key === "ai_working")!.items;
+  const c103 = working.find((c) => c.workspaceId === "ws-progress")!;
+  assert.equal(c103.rightTag, "50%");
+  assert.equal(c103.title, "CRM-103 · 批量建仓中");
+
+  // 8c. buildBotSessionCreateOptions 显式携带 daily + bot/weekly_report/quick_ask 且无 title
+  const moduleUrl = await import("node:module");
+  const os = await import("node:os");
+  const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-v2-r2-stubs-"));
+  const writeStub = async (name: string, body: string) => {
+    await fs.writeFile(path.join(stubDir, name), body, "utf8");
+  };
+  await writeStub("react.mjs", `
+    export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];
+    export const useMemo = (fn) => fn();
+    export const useCallback = (fn) => fn;
+    export const useEffect = () => {};
+    export const useRef = (v) => ({ current: v });
+    export const createContext = () => ({ Provider: ({ children }) => children });
+    export const useContext = () => null;
+    export const Fragment = Symbol.for("react.fragment");
+    export default { useState, useMemo, useCallback, useEffect, useRef, createContext, useContext, Fragment };
+  `);
+  await writeStub("jsx.mjs", `
+    export const Fragment = Symbol.for("react.fragment");
+    export const jsx = (type, props) => ({ type, props: props ?? {} });
+    export const jsxs = jsx;
+    export const jsxDEV = jsx;
+  `);
+  await writeStub("rn.mjs", `
+    export const View = "View";
+    export const Text = "Text";
+    export const Pressable = "Pressable";
+    export const ScrollView = "ScrollView";
+    export const TextInput = "TextInput";
+    export const Modal = "Modal";
+    export const ActivityIndicator = "ActivityIndicator";
+    export const Platform = { OS: "web", select: (m) => m.web ?? m.default };
+    export const StyleSheet = { create: (s) => s, hairlineWidth: 1 };
+    export const useWindowDimensions = () => ({ width: 390, height: 844 });
+  `);
+  await writeStub("ui.mjs", `
+    export const Icon = "Icon";
+    export const TextInput = "TextInput";
+    export const Button = "Button";
+    export const Modal = Object.assign("Modal", { Content: "Modal.Content" });
+    export const useTheme = () => ({ colors: {} });
+    export const useToast = () => ({ show: () => {} });
+  `);
+  await writeStub("plugin-client.mjs", `
+    export const usePaseo = () => ({});
+    export const useWorkspaces = () => [];
+    export const useAgents = () => [];
+    export const useProjects = () => [];
+    export const useRpc = () => async () => ({});
+    export const useSettings = () => ({ value: {}, ready: true });
+    export const useHosts = () => [];
+    export const getPaseoClient = () => ({});
+  `);
+  await writeStub("rq.mjs", `
+    export const useQuery = () => ({ data: undefined, isLoading: false, refetch: async () => ({}) });
+    export const useQueryClient = () => ({ invalidateQueries: async () => {} });
+    export const useMutation = () => ({ mutateAsync: async () => ({}), isPending: false });
+  `);
+  const hooks = moduleUrl.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "react") return { url: `file://${stubDir}/react.mjs`, shortCircuit: true };
+      if (specifier === "react/jsx-runtime" || specifier === "react/jsx-dev-runtime") {
+        return { url: `file://${stubDir}/jsx.mjs`, shortCircuit: true };
+      }
+      if (specifier === "react-native") return { url: `file://${stubDir}/rn.mjs`, shortCircuit: true };
+      if (specifier === "@getpaseo/plugin/client/ui") return { url: `file://${stubDir}/ui.mjs`, shortCircuit: true };
+      if (specifier === "@getpaseo/plugin/client") return { url: `file://${stubDir}/plugin-client.mjs`, shortCircuit: true };
+      if (specifier === "@tanstack/react-query") return { url: `file://${stubDir}/rq.mjs`, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+  t.after(async () => {
+    hooks.deregister();
+    await fs.rm(stubDir, { recursive: true, force: true });
+  });
+
+  const { buildBotSessionCreateOptions } = await import("../client/sidebar/MultiRepoSidebar");
+  assert.deepEqual(buildBotSessionCreateOptions("antigravity/gemini-4-neon"), {
+    config: { provider: "antigravity/gemini-4-neon" },
+    metadata: { [TASK_TRACK_META_KEY]: "daily", [DAILY_CATEGORY_META_KEY]: "bot" },
+  });
+  assert.deepEqual(buildBotSessionCreateOptions("antigravity/gemini-4-neon", "weekly_report"), {
+    config: { provider: "antigravity/gemini-4-neon" },
+    metadata: { [TASK_TRACK_META_KEY]: "daily", [DAILY_CATEGORY_META_KEY]: "weekly_report" },
+  });
+  assert.deepEqual(buildBotSessionCreateOptions("antigravity/gemini-4-neon", "quick_ask"), {
+    config: { provider: "antigravity/gemini-4-neon" },
+    metadata: { [TASK_TRACK_META_KEY]: "daily", [DAILY_CATEGORY_META_KEY]: "quick_ask" },
+  });
+  assert.equal("title" in buildBotSessionCreateOptions("antigravity/gemini-4-neon", "weekly_report"), false);
+});
+
+test("9. R3 回归：移除 Bots displayName/source/botName 旁路且受管路径正则大小写不敏感对齐 Melos", () => {
+  // 普通目录 + main 分支 + projectDisplayName="Bots"（及 source/botName 旁路）须按代码仓特征返回 rd
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("ws-bots-display-spoof", {
+        kind: "directory",
+        branch: "main",
+        projectDisplayName: "Bots",
+        directory: "/Users/dev/work/my-bots-repo",
+      }),
+    }),
+    "rd",
+  );
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("ws-bots-source-spoof", {
+        kind: "directory",
+        branch: "main",
+        directory: "/Users/dev/work/normal-repo",
+        source: "bots",
+        botName: "伪装助手",
+      }),
+    }),
+    "rd",
+  );
+
+  // 大小写变体受管路径须命中并返回 daily；无 plugin-data 前缀的歧义路径须拒绝
+  assert.equal(isManagedBotPathHint("/Users/dev/.paseo/plugin-data/paseo-bots/shared/bots/x"), true);
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("ws-bots-lower-case", {
+        kind: "directory",
+        directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/bots/x",
+      }),
+    }),
+    "daily",
+  );
+  assert.equal(isManagedBotPathHint("/Users/dev/work/paseo-multi-repo/bots/sample"), false);
+  assert.equal(
+    classifySidebarTaskTrack({
+      workspace: makeWs("ws-bots-ambiguous-path", {
+        kind: "directory",
+        branch: "main",
+        directory: "/Users/dev/work/paseo-multi-repo/bots/sample",
+      }),
+    }),
+    "rd",
+  );
+});
+
+test("10. R3 回归：经 mergeTaskFlowWorkspaces + groupAgentsByWorkspace 保留受管 background Bot 会话", async () => {
+  const emptyMeta = new Map<string, MultiRepoMeta>();
+  const visibleWs: WorkspaceLike = {
+    id: "ws-visible-rd",
+    hostId: HOST,
+    directory: "/Users/dev/work/app-repo",
+    kind: "worktree",
+    name: "app-repo",
+    title: "业务主仓",
+    branch: "feat/demo",
+    indicator: "running",
+    diffStat: null,
+    createdAt: "2026-12-23T10:00:00.000Z",
+  };
+  const bgBotWs: WorkspaceLike = {
+    id: "ws-bg-local-xxx",
+    hostId: HOST,
+    directory: "/Users/dev/.paseo/plugin-data/paseo-multi-repo/bots/bot-local-xxx",
+    kind: "directory",
+    name: "bot-local-xxx",
+    title: "本地受管Bot",
+    branch: null,
+    indicator: "done",
+    diffStat: null,
+    background: true,
+    createdAt: "2026-12-23T10:00:00.000Z",
+  };
+  const botAgent: AgentLike = {
+    id: "ag-bot-local-xxx",
+    hostId: HOST,
+    workspaceId: bgBotWs.id,
+    provider: "antigravity/gemini-4-neon",
+    status: "idle",
+    title: "后台 Bot 真实可见会话",
+    cwd: bgBotWs.directory,
+    background: false,
+    createdAt: "2026-12-23T10:30:00.000Z",
+    lastActivityAt: "2026-12-23T11:30:00.000Z",
+  };
+
+  // 原仓库树分组仅接收 visibleWs，不得包含 background Bot 工作区会话
+  const repoTreeGrouped = groupAgentsByWorkspace([visibleWs], emptyMeta, [botAgent]);
+  assert.equal((repoTreeGrouped.get(keyOf(bgBotWs.id)) ?? []).length, 0);
+
+  // 任务流合并受管 background Bot 工作区后单独分组，确保可见 Agent 真实进入 dailyItems
+  const merged = mergeTaskFlowWorkspaces([visibleWs], [bgBotWs]);
+  const taskFlowGrouped = groupAgentsByWorkspace(merged, emptyMeta, [botAgent]);
+  assert.equal((taskFlowGrouped.get(keyOf(bgBotWs.id)) ?? []).length, 1);
+
+  const model = buildTaskFlowModel({
+    workspaces: merged,
+    agentsByWorkspaceKey: taskFlowGrouped,
+    multiRepoByWorkspaceKey: emptyMeta,
+    nowMs: NOW_MS,
+  });
+  const dailyItem = model.dailyItems.find((item) => item.agentId === botAgent.id);
+  assert.ok(dailyItem, "受管 background Bot 的可见 Agent 必须出现在 dailyItems");
+  assert.equal(dailyItem.workspaceId, bgBotWs.id);
+  assert.equal(dailyItem.dailyCategory, "bot");
+
+  // 确认组件接线已为 buildTaskFlowModel 单独计算 taskFlowGroupedAgents，且未改动仓库树 groupedAgents
+  const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const sidebarSrc = await fs.readFile(
+    path.join(pluginRoot, "client", "sidebar", "MultiRepoSidebar.tsx"),
+    "utf8",
+  );
+  assert.match(
+    sidebarSrc,
+    /const\s+taskFlowGroupedAgents\s*=\s*groupAgentsByWorkspace\(\s*mergedTaskFlowWorkspaces,\s*multiRepoMap,\s*agents,\s*\)/,
+  );
+  assert.match(sidebarSrc, /agentsByWorkspaceKey:\s*taskFlowGroupedAgents/);
+});

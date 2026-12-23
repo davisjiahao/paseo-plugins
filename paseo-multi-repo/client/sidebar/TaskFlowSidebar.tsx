@@ -1,27 +1,51 @@
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { useMemo, useState } from "react";
+import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import type {
-  TaskFlowCard,
-  TaskFlowGroup,
-  TaskFlowModel,
-  TaskFlowStatusTone,
+import type { BotEntry } from "../../shared/bots-teams";
+import {
+  filterTaskFlowModel,
+  stripLeadingIssueIdentifier,
+  type TaskFlowCard,
+  type TaskFlowDailyItem,
+  type TaskFlowGroup,
+  type TaskFlowModel,
+  type TaskFlowSessionRow,
+  type TaskFlowStatusTone,
 } from "../../shared/sidebar-task-flow";
 import type { AtriumPalette } from "./atrium-primitives";
 
 export interface TaskFlowSidebarProps {
   readonly model: TaskFlowModel;
   readonly activeWorkspaceKey: string | null;
+  readonly activeAgentKey?: string | null;
+  readonly bots?: readonly BotEntry[];
+  readonly openingChat?: boolean;
   readonly palette: AtriumPalette;
   readonly onStartNewRequirement: () => void;
+  readonly onStartNewChat?: () => void;
+  readonly onStartWeeklyReport?: () => void;
+  readonly onNewBotSession?: (bot: BotEntry) => void;
+  readonly onOpenDailyItem?: (item: TaskFlowDailyItem) => void;
   readonly onOpenCard: (card: TaskFlowCard) => void;
+  readonly onOpenSession?: (card: TaskFlowCard, session: TaskFlowSessionRow) => void;
   readonly onSwitchToRepos: () => void;
 }
+
+const DEFAULT_DAILY_VISIBLE_COUNT = 4;
 
 const GROUP_ICON_BY_KEY: Readonly<Record<TaskFlowGroup["key"], string>> = {
   needs_me: "AlertCircle",
   ai_working: "Sparkles",
   delivered: "CheckCircle2",
   discussing: "MessageSquareText",
+};
+
+const DAILY_CATEGORY_LABEL: Readonly<Record<TaskFlowDailyItem["dailyCategory"], string>> = {
+  weekly_report: "周报",
+  quick_ask: "随手问",
+  writing: "写作",
+  bot: "Bot",
+  general: "日常",
 };
 
 function resolveToneColor(tone: TaskFlowStatusTone, palette: AtriumPalette): string {
@@ -40,48 +64,600 @@ function resolveToneColor(tone: TaskFlowStatusTone, palette: AtriumPalette): str
   }
 }
 
+function makeScopedKey(hostId: string, id: string): string {
+  return `${encodeURIComponent(hostId)}:${id}`;
+}
+
 /**
- * 焊点 1B：纯任务流侧栏（适配 ~295px 侧栏净宽，零 HTML DOM，彻底隐藏目录与 worktree）。
+ * V2 双轨任务流侧栏（严格适配 295px 侧栏实宽与 390×844 移动抽屉，零 HTML DOM，仅使用宿主白名单图标）。
  */
 export function TaskFlowSidebar({
   model,
   activeWorkspaceKey,
+  activeAgentKey = null,
+  bots = [],
+  openingChat = false,
   palette,
   onStartNewRequirement,
+  onStartNewChat,
+  onStartWeeklyReport,
+  onNewBotSession,
+  onOpenDailyItem,
   onOpenCard,
+  onOpenSession,
   onSwitchToRepos,
 }: TaskFlowSidebarProps) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [dailyCollapsed, setDailyCollapsed] = useState(false);
+  const [dailyShowAll, setDailyShowAll] = useState(false);
+  const [botsPickerOpen, setBotsPickerOpen] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Readonly<Record<string, true>>>({});
+  const [cooledExpanded, setCooledExpanded] = useState(false);
+  const [collapsedMultiSessions, setCollapsedMultiSessions] = useState<
+    Readonly<Record<string, true>>
+  >({});
+
+  const hasSearchQuery = searchQuery.trim().length > 0;
+  const visibleModel = useMemo(
+    () => filterTaskFlowModel(model, searchQuery),
+    [model, searchQuery],
+  );
+
+  const isDailyExpanded = hasSearchQuery || !dailyCollapsed;
+  const visibleDailyItems =
+    hasSearchQuery || dailyShowAll
+      ? visibleModel.dailyItems
+      : visibleModel.dailyItems.slice(0, DEFAULT_DAILY_VISIBLE_COUNT);
+  const hiddenDailyCount = Math.max(
+    0,
+    visibleModel.dailyItems.length - DEFAULT_DAILY_VISIBLE_COUNT,
+  );
+
+  const toggleGroupCollapsed = (groupKey: TaskFlowGroup["key"]) => {
+    setCollapsedGroups((prev) => {
+      if (prev[groupKey]) {
+        const next = { ...prev };
+        delete next[groupKey];
+        return next;
+      }
+      return { ...prev, [groupKey]: true };
+    });
+  };
+
+  const toggleCardSessions = (cardKey: string) => {
+    setCollapsedMultiSessions((prev) => {
+      if (prev[cardKey]) {
+        const next = { ...prev };
+        delete next[cardKey];
+        return next;
+      }
+      return { ...prev, [cardKey]: true };
+    });
+  };
+
+  const renderRdCard = (card: TaskFlowCard, dimmed = false) => {
+    const isSelected = activeWorkspaceKey === card.key;
+    const cardToneColor = resolveToneColor(card.statusTone, palette);
+    const hasMultiSessions = card.sessions.length >= 2;
+    const sessionsExpanded = hasSearchQuery || !collapsedMultiSessions[card.key];
+    const displayTitle =
+      card.issueIdentifier && card.rightTag === card.issueIdentifier
+        ? stripLeadingIssueIdentifier(card.title, card.issueIdentifier)
+        : card.title;
+
+    return (
+      <View
+        key={card.key}
+        style={[
+          styles.cardShell,
+          dimmed ? styles.cardDimmed : null,
+          {
+            borderColor: isSelected ? palette.accent : palette.guide,
+            backgroundColor: isSelected ? palette.selected : palette.hover,
+          },
+        ]}
+      >
+        <View style={[styles.cardAccentBar, { backgroundColor: cardToneColor }]} />
+        <View style={styles.cardInner}>
+          <Pressable
+            testID={`task-flow-card-${card.workspaceId}`}
+            accessibilityRole="button"
+            accessibilityLabel={`${displayTitle}，${card.statusText}`}
+            onPress={() => onOpenCard(card)}
+            style={({ pressed }) => [
+              styles.cardMainPress,
+              pressed ? { backgroundColor: palette.pressed } : null,
+            ]}
+          >
+            <View style={styles.cardTopRow}>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[styles.cardTitle, { color: palette.foreground }]}
+              >
+                {displayTitle}
+              </Text>
+              {card.rightTag ? (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.cardRightTag,
+                    {
+                      color:
+                        card.progressPercent !== undefined ? palette.accent : palette.muted,
+                    },
+                  ]}
+                >
+                  {card.rightTag}
+                </Text>
+              ) : null}
+            </View>
+
+            <View style={styles.cardBottomRow}>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[styles.cardStatusText, { color: cardToneColor }]}
+              >
+                {card.statusText}
+              </Text>
+            </View>
+
+            {card.progressPercent !== undefined ? (
+              <View style={[styles.progressTrack, { backgroundColor: palette.guide }]}>
+                <View
+                  style={[
+                    styles.progressFill,
+                    {
+                      width: `${Math.max(4, Math.min(100, card.progressPercent))}%`,
+                      backgroundColor: palette.accent,
+                    },
+                  ]}
+                />
+              </View>
+            ) : null}
+          </Pressable>
+
+          {hasMultiSessions ? (
+            <View style={[styles.subSessionWrap, { borderTopColor: palette.guide }]}>
+              <Pressable
+                testID={`task-flow-card-sessions-toggle-${card.workspaceId}`}
+                accessibilityRole="button"
+                accessibilityLabel={`${sessionsExpanded ? "收起" : "展开"} ${card.sessions.length} 个会话`}
+                disabled={hasSearchQuery}
+                onPress={() => toggleCardSessions(card.key)}
+                style={({ pressed }) => [
+                  styles.subSessionToggle,
+                  pressed ? { backgroundColor: palette.pressed } : null,
+                ]}
+              >
+                <Icon
+                  name={sessionsExpanded ? "ChevronDown" : "ChevronRight"}
+                  size={11}
+                  color={palette.muted}
+                />
+                <Text numberOfLines={1} style={[styles.subSessionToggleText, { color: palette.muted }]}>
+                  {card.sessions.length} 个会话
+                </Text>
+              </Pressable>
+
+              {sessionsExpanded ? (
+                <View style={styles.subSessionList}>
+                  {card.sessions.map((session) => {
+                    const sessionKey = makeScopedKey(session.hostId, session.agentId);
+                    const isSessionActive = activeAgentKey === sessionKey;
+                    const sessionToneColor = resolveToneColor(session.statusTone, palette);
+                    return (
+                      <Pressable
+                        key={session.agentId}
+                        testID={`task-flow-subsession-${session.agentId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${session.isPrimary ? "主会话 " : ""}${session.title}，${session.statusLabel}`}
+                        onPress={() => onOpenSession?.(card, session)}
+                        style={({ pressed }) => [
+                          styles.subSessionRow,
+                          isSessionActive
+                            ? { backgroundColor: palette.selected }
+                            : pressed
+                              ? { backgroundColor: palette.pressed }
+                              : null,
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.sessionDot,
+                            { backgroundColor: sessionToneColor },
+                          ]}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          ellipsizeMode="tail"
+                          style={[styles.subSessionTitle, { color: palette.foreground }]}
+                        >
+                          {session.title}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.subSessionStatus, { color: sessionToneColor }]}
+                        >
+                          {session.statusLabel}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      </View>
+    );
+  };
+
   return (
     <View testID="task-flow-sidebar" style={styles.container}>
-      <View style={[styles.ctaWrap, { borderBottomColor: palette.guide }]}>
-        <Pressable
-          testID="task-flow-new-requirement-btn"
-          accessibilityRole="button"
-          accessibilityLabel="新需求（免选工作区）"
-          onPress={onStartNewRequirement}
-          style={({ pressed }) => [
-            styles.primaryCta,
+      <View style={[styles.topControls, { borderBottomColor: palette.guide }]}>
+        <View style={styles.ctaRow}>
+          <Pressable
+            testID="task-flow-new-requirement-btn"
+            accessibilityRole="button"
+            accessibilityLabel="新研发任务"
+            onPress={onStartNewRequirement}
+            style={({ pressed }) => [
+              styles.primaryCta,
+              {
+                backgroundColor: pressed ? palette.pressed : palette.accent,
+              },
+            ]}
+          >
+            <Icon name="Plus" size={13} color={palette.accentForeground} />
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={[styles.primaryCtaText, { color: palette.accentForeground }]}
+            >
+              新研发任务
+            </Text>
+          </Pressable>
+
+          <Pressable
+            testID="task-flow-new-chat-btn"
+            accessibilityRole="button"
+            accessibilityLabel="随手聊"
+            disabled={openingChat}
+            onPress={() => onStartNewChat?.()}
+            style={({ pressed }) => [
+              styles.secondaryCta,
+              {
+                borderColor: palette.guide,
+                backgroundColor: pressed ? palette.pressed : palette.hover,
+                opacity: openingChat ? 0.6 : 1,
+              },
+            ]}
+          >
+            <Icon name="MessageSquarePlus" size={13} color={palette.accent} />
+            <Text
+              numberOfLines={1}
+              style={[styles.secondaryCtaText, { color: palette.foreground }]}
+            >
+              随手聊
+            </Text>
+          </Pressable>
+        </View>
+
+        <View
+          style={[
+            styles.searchBox,
             {
-              backgroundColor: pressed ? palette.pressed : palette.accent,
+              borderColor: palette.guide,
+              backgroundColor: palette.hover,
             },
           ]}
         >
-          <Icon name="Plus" size={14} color={palette.accentForeground} />
-          <Text
-            numberOfLines={1}
-            ellipsizeMode="tail"
-            style={[styles.primaryCtaText, { color: palette.accentForeground }]}
-          >
-            新需求（免选工作区）
-          </Text>
-        </Pressable>
+          <Icon name="Search" size={12} color={palette.muted} />
+          <TextInput
+            testID="task-flow-search-input"
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder="搜索任务 / 单号 / 会话 / Bot"
+            placeholderTextColor={palette.muted}
+            style={[styles.searchInput, { color: palette.foreground }]}
+          />
+          {searchQuery ? (
+            <Pressable
+              testID="task-flow-search-clear-btn"
+              accessibilityRole="button"
+              accessibilityLabel="清空搜索"
+              hitSlop={10}
+              onPress={() => setSearchQuery("")}
+            >
+              <Icon name="X" size={12} color={palette.muted} />
+            </Pressable>
+          ) : null}
+        </View>
       </View>
 
-      <ScrollView
-        style={styles.listScroll}
-        contentContainerStyle={styles.listContent}
-      >
-        {model.totalTasks === 0 ? (
+      <View testID="task-flow-scroll-region" style={styles.scrollRegion}>
+        <ScrollView style={styles.listScroll} contentContainerStyle={styles.listContent}>
+        {/* 可折叠「日常助手 · Bots」区 */}
+        <View
+          testID="task-flow-daily-section"
+          style={[
+            styles.dailySection,
+            { borderColor: palette.guide, backgroundColor: palette.background },
+          ]}
+        >
+          <Pressable
+            testID="task-flow-daily-toggle-btn"
+            accessibilityRole="button"
+            accessibilityLabel={`${isDailyExpanded ? "收起" : "展开"}日常助手与 Bots`}
+            disabled={hasSearchQuery}
+            onPress={() => setDailyCollapsed((prev) => !prev)}
+            style={({ pressed }) => [
+              styles.sectionHeaderPress,
+              pressed ? { backgroundColor: palette.pressed } : null,
+            ]}
+          >
+            <View style={styles.groupHeaderLeft}>
+              <Icon
+                name={isDailyExpanded ? "ChevronDown" : "ChevronRight"}
+                size={12}
+                color={palette.muted}
+              />
+              <Icon name="Sparkles" size={12} color={palette.accent} />
+              <Text
+                numberOfLines={1}
+                style={[styles.groupTitle, { color: palette.foreground }]}
+              >
+                日常助手 · Bots
+              </Text>
+              <View
+                style={[
+                  styles.countBadge,
+                  { backgroundColor: palette.hover, borderColor: palette.guide },
+                ]}
+              >
+                <Text style={[styles.countBadgeText, { color: palette.muted }]}>
+                  {visibleModel.dailyItems.length}
+                </Text>
+              </View>
+            </View>
+          </Pressable>
+
+          {isDailyExpanded ? (
+            <View style={styles.dailyBody}>
+              <View style={styles.quickChipRow}>
+                <Pressable
+                  testID="task-flow-chip-weekly-report"
+                  accessibilityRole="button"
+                  accessibilityLabel="写周报"
+                  disabled={openingChat}
+                  onPress={() => (onStartWeeklyReport ? onStartWeeklyReport() : onStartNewChat?.())}
+                  style={({ pressed }) => [
+                    styles.quickChip,
+                    {
+                      borderColor: palette.guide,
+                      backgroundColor: pressed ? palette.pressed : palette.hover,
+                    },
+                  ]}
+                >
+                  <Icon name="SquarePen" size={11} color={palette.accent} />
+                  <Text numberOfLines={1} style={[styles.quickChipText, { color: palette.foreground }]}>
+                    写周报
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  testID="task-flow-chip-quick-ask"
+                  accessibilityRole="button"
+                  accessibilityLabel="随手问"
+                  disabled={openingChat}
+                  onPress={() => onStartNewChat?.()}
+                  style={({ pressed }) => [
+                    styles.quickChip,
+                    {
+                      borderColor: palette.guide,
+                      backgroundColor: pressed ? palette.pressed : palette.hover,
+                    },
+                  ]}
+                >
+                  <Icon name="MessageSquareText" size={11} color={palette.accent} />
+                  <Text numberOfLines={1} style={[styles.quickChipText, { color: palette.foreground }]}>
+                    随手问
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  testID="task-flow-chip-bots"
+                  accessibilityRole="button"
+                  accessibilityLabel="展开 Bots 列表"
+                  onPress={() => setBotsPickerOpen((prev) => !prev)}
+                  style={({ pressed }) => [
+                    styles.quickChip,
+                    {
+                      borderColor: botsPickerOpen ? palette.accent : palette.guide,
+                      backgroundColor: botsPickerOpen
+                        ? palette.selected
+                        : pressed
+                          ? palette.pressed
+                          : palette.hover,
+                    },
+                  ]}
+                >
+                  <Icon name="Bot" size={11} color={palette.accent} />
+                  <Text numberOfLines={1} style={[styles.quickChipText, { color: palette.foreground }]}>
+                    Bots
+                  </Text>
+                  <Icon
+                    name={botsPickerOpen ? "ChevronDown" : "ChevronRight"}
+                    size={10}
+                    color={palette.muted}
+                  />
+                </Pressable>
+              </View>
+
+              {botsPickerOpen ? (
+                <View
+                  testID="task-flow-bots-list"
+                  style={[
+                    styles.botsDropdown,
+                    { borderColor: palette.guide, backgroundColor: palette.hover },
+                  ]}
+                >
+                  {bots.length === 0 ? (
+                    <Text style={[styles.dailyEmptyText, { color: palette.muted }]}>
+                      暂无可用 Bot
+                    </Text>
+                  ) : (
+                    bots.map((bot) => (
+                      <Pressable
+                        key={bot.id}
+                        testID={`task-flow-bot-item-${bot.id}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`与 ${bot.name} 开启新会话`}
+                        disabled={openingChat}
+                        onPress={() => {
+                          setBotsPickerOpen(false);
+                          onNewBotSession?.(bot);
+                        }}
+                        style={({ pressed }) => [
+                          styles.botItemRow,
+                          pressed ? { backgroundColor: palette.pressed } : null,
+                        ]}
+                      >
+                        <Icon name="Bot" size={11} color={palette.accent} />
+                        <Text
+                          numberOfLines={1}
+                          ellipsizeMode="tail"
+                          style={[styles.botItemTitle, { color: palette.foreground }]}
+                        >
+                          {bot.name}
+                        </Text>
+                        {bot.badgeText ? (
+                          <Text numberOfLines={1} style={[styles.botItemBadge, { color: palette.muted }]}>
+                            {bot.badgeText}
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    ))
+                  )}
+                </View>
+              ) : null}
+
+              {visibleDailyItems.length === 0 ? (
+                <Text style={[styles.dailyEmptyText, { color: palette.muted }]}>
+                  {hasSearchQuery ? "无匹配的日常对话" : "暂无日常对话，点上方快捷入口开聊"}
+                </Text>
+              ) : (
+                <View style={styles.dailyList}>
+                  {visibleDailyItems.map((item) => {
+                    const itemAgentKey = makeScopedKey(item.hostId, item.agentId);
+                    const isItemSelected = activeAgentKey === itemAgentKey;
+                    const itemToneColor = resolveToneColor(item.statusTone, palette);
+                    const iconName =
+                      item.dailyCategory === "bot"
+                        ? "Bot"
+                        : item.dailyCategory === "weekly_report"
+                          ? "SquarePen"
+                          : "MessageSquareText";
+                    const metaTag =
+                      item.status === "running" ||
+                      item.status === "initializing" ||
+                      item.status === "error" ||
+                      item.statusTone === "danger" ||
+                      item.statusTone === "warning"
+                        ? item.statusLabel
+                        : item.botName || DAILY_CATEGORY_LABEL[item.dailyCategory];
+                    return (
+                      <Pressable
+                        key={item.key}
+                        testID={`task-flow-daily-item-${item.agentId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${item.title}，${metaTag}`}
+                        onPress={() => onOpenDailyItem?.(item)}
+                        style={({ pressed }) => [
+                          styles.dailyRow,
+                          isItemSelected
+                            ? { backgroundColor: palette.selected, borderColor: palette.accent }
+                            : pressed
+                              ? { backgroundColor: palette.pressed, borderColor: palette.guide }
+                              : { backgroundColor: palette.hover, borderColor: "transparent" },
+                        ]}
+                      >
+                        <Icon name={iconName} size={12} color={itemToneColor} />
+                        <View style={styles.dailyRowContent}>
+                          <Text
+                            numberOfLines={1}
+                            ellipsizeMode="tail"
+                            style={[styles.dailyRowTitle, { color: palette.foreground }]}
+                          >
+                            {item.title}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            ellipsizeMode="tail"
+                            style={[styles.dailyRowMeta, { color: itemToneColor }]}
+                          >
+                            {metaTag}
+                          </Text>
+                        </View>
+                        {item.relativeTime ? (
+                          <Text numberOfLines={1} style={[styles.dailyRowTime, { color: palette.muted }]}>
+                            {item.relativeTime}
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+
+              {!hasSearchQuery && hiddenDailyCount > 0 ? (
+                <Pressable
+                  testID="task-flow-daily-expand-all-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel={dailyShowAll ? "收起部分日常对话" : "展开全部日常对话"}
+                  onPress={() => setDailyShowAll((prev) => !prev)}
+                  style={({ pressed }) => [
+                    styles.inlineToggleBtn,
+                    pressed ? { backgroundColor: palette.pressed } : null,
+                  ]}
+                >
+                  <Icon
+                    name={dailyShowAll ? "ChevronDown" : "ChevronRight"}
+                    size={11}
+                    color={palette.muted}
+                  />
+                  <Text style={[styles.inlineToggleText, { color: palette.muted }]}>
+                    {dailyShowAll
+                      ? "收起日常对话"
+                      : `展开全部（${visibleModel.dailyItems.length} 条）`}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+
+        {/* 研发任务流 4 组 */}
+        <View style={styles.rdHeaderRow}>
+          <Icon name="Layers" size={11} color={palette.muted} />
+          <Text numberOfLines={1} style={[styles.rdHeaderTitle, { color: palette.muted }]}>
+            研发任务流
+          </Text>
+          <View
+            style={[
+              styles.countBadge,
+              { backgroundColor: palette.hover, borderColor: palette.guide },
+            ]}
+          >
+            <Text style={[styles.countBadgeText, { color: palette.muted }]}>
+              {visibleModel.totalTasks}
+            </Text>
+          </View>
+        </View>
+
+        {visibleModel.totalTasks === 0 ? (
           <View
             testID="task-flow-empty-state"
             style={[
@@ -91,25 +667,46 @@ export function TaskFlowSidebar({
           >
             <Icon name="Sparkles" size={16} color={palette.accent} />
             <Text style={[styles.emptyTitle, { color: palette.foreground }]}>
-              暂无进行中的需求任务
+              {hasSearchQuery ? "没有匹配的研发任务" : "暂无进行中的研发任务"}
             </Text>
             <Text style={[styles.emptyHint, { color: palette.muted }]}>
-              点击上方「新需求」直接开聊，AI 自动选仓规划，无需手工挑目录。
+              {hasSearchQuery
+                ? "试试调整关键词或清空搜索条件。"
+                : "点击上方「新研发任务」直接开聊，AI 自动选仓规划。"}
             </Text>
           </View>
         ) : (
-          model.groups.map((group) => {
-            if (group.items.length === 0) return null;
+          visibleModel.rdGroups.map((group) => {
+            const totalInGroup = group.items.length + group.cooledCount;
+            if (totalInGroup === 0) return null;
             const toneColor = resolveToneColor(group.tone, palette);
             const iconName = GROUP_ICON_BY_KEY[group.key];
+            const isGroupExpanded = hasSearchQuery || !collapsedGroups[group.key];
+            const showCooledItems = hasSearchQuery || cooledExpanded;
+
             return (
               <View
                 key={group.key}
                 testID={`task-flow-group-${group.key}`}
                 style={styles.groupSection}
               >
-                <View style={styles.groupHeader}>
+                <Pressable
+                  testID={`task-flow-group-toggle-${group.key}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${isGroupExpanded ? "收起" : "展开"}${group.label}分组`}
+                  disabled={hasSearchQuery}
+                  onPress={() => toggleGroupCollapsed(group.key)}
+                  style={({ pressed }) => [
+                    styles.groupHeader,
+                    pressed ? { backgroundColor: palette.pressed } : null,
+                  ]}
+                >
                   <View style={styles.groupHeaderLeft}>
+                    <Icon
+                      name={isGroupExpanded ? "ChevronDown" : "ChevronRight"}
+                      size={11}
+                      color={palette.muted}
+                    />
                     <Icon name={iconName} size={12} color={toneColor} />
                     <Text
                       numberOfLines={1}
@@ -124,7 +721,7 @@ export function TaskFlowSidebar({
                       ]}
                     >
                       <Text style={[styles.countBadgeText, { color: toneColor }]}>
-                        {group.items.length}
+                        {totalInGroup}
                       </Text>
                     </View>
                   </View>
@@ -135,99 +732,58 @@ export function TaskFlowSidebar({
                   >
                     {group.hint}
                   </Text>
-                </View>
+                </Pressable>
 
-                <View style={styles.cardsWrap}>
-                  {group.items.map((card) => {
-                    const isSelected = activeWorkspaceKey === card.key;
-                    const cardToneColor = resolveToneColor(card.statusTone, palette);
-                    return (
-                      <Pressable
-                        key={card.key}
-                        testID={`task-flow-card-${card.workspaceId}`}
-                        accessibilityRole="button"
-                        accessibilityLabel={`${card.title}，${card.statusText}`}
-                        onPress={() => onOpenCard(card)}
-                        style={({ pressed }) => [
-                          styles.card,
-                          {
-                            borderColor: isSelected ? palette.accent : palette.guide,
-                            backgroundColor: pressed
-                              ? palette.pressed
-                              : isSelected
-                                ? palette.selected
-                                : palette.hover,
-                          },
-                        ]}
-                      >
-                        <View
-                          style={[styles.cardAccentBar, { backgroundColor: cardToneColor }]}
-                        />
-                        <View style={styles.cardBody}>
-                          <View style={styles.cardTopRow}>
-                            <Text
-                              numberOfLines={1}
-                              ellipsizeMode="tail"
-                              style={[styles.cardTitle, { color: palette.foreground }]}
-                            >
-                              {card.title}
-                            </Text>
-                            {card.rightTag ? (
-                              <Text
-                                numberOfLines={1}
-                                style={[
-                                  styles.cardRightTag,
-                                  {
-                                    color:
-                                      card.progressPercent !== undefined
-                                        ? palette.accent
-                                        : palette.muted,
-                                  },
-                                ]}
-                              >
-                                {card.rightTag}
-                              </Text>
-                            ) : null}
+                {isGroupExpanded ? (
+                  <View style={styles.cardsWrap}>
+                    {group.items.map((card) => renderRdCard(card, false))}
+
+                    {group.key === "delivered" && group.cooledCount > 0 ? (
+                      <View style={styles.cooledWrap}>
+                        <Pressable
+                          testID="task-flow-cooled-toggle-btn"
+                          accessibilityRole="button"
+                          accessibilityLabel={`${showCooledItems ? "收起" : "展开"} 3 天前历史交付`}
+                          disabled={hasSearchQuery}
+                          onPress={() => setCooledExpanded((prev) => !prev)}
+                          style={({ pressed }) => [
+                            styles.cooledToggleBtn,
+                            {
+                              borderColor: palette.guide,
+                              backgroundColor: pressed ? palette.pressed : palette.hover,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name={showCooledItems ? "ChevronDown" : "ChevronRight"}
+                            size={11}
+                            color={palette.muted}
+                          />
+                          <Icon name="Clock" size={11} color={palette.muted} />
+                          <Text
+                            numberOfLines={1}
+                            ellipsizeMode="tail"
+                            style={[styles.cooledToggleText, { color: palette.muted }]}
+                          >
+                            3 天前历史交付（{group.cooledCount} 项已自动降温）
+                          </Text>
+                        </Pressable>
+
+                        {showCooledItems ? (
+                          <View style={styles.cardsWrap}>
+                            {group.cooledItems.map((card) => renderRdCard(card, true))}
                           </View>
-
-                          <View style={styles.cardBottomRow}>
-                            <Text
-                              numberOfLines={1}
-                              ellipsizeMode="tail"
-                              style={[styles.cardStatusText, { color: cardToneColor }]}
-                            >
-                              {card.statusText}
-                            </Text>
-                          </View>
-
-                          {card.progressPercent !== undefined ? (
-                            <View
-                              style={[
-                                styles.progressTrack,
-                                { backgroundColor: palette.guide },
-                              ]}
-                            >
-                              <View
-                                style={[
-                                  styles.progressFill,
-                                  {
-                                    width: `${Math.max(4, Math.min(100, card.progressPercent))}%`,
-                                    backgroundColor: palette.accent,
-                                  },
-                                ]}
-                              />
-                            </View>
-                          ) : null}
-                        </View>
-                      </Pressable>
-                    );
-                  })}
-                </View>
+                        ) : null}
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
               </View>
             );
           })
         )}
-      </ScrollView>
+        </ScrollView>
+      </View>
 
       <View
         testID="task-flow-footer"
@@ -241,7 +797,7 @@ export function TaskFlowSidebar({
           ellipsizeMode="tail"
           style={[styles.footerSummary, { color: palette.muted }]}
         >
-          已隐藏 {model.hiddenWorkspaceCount} 个工作区
+          未入流底层目录 {visibleModel.hiddenWorkspaceCount} 个
         </Text>
         <Pressable
           testID="task-flow-switch-repos-btn"
@@ -257,9 +813,7 @@ export function TaskFlowSidebar({
           ]}
         >
           <Icon name="FolderGit2" size={12} color={palette.accent} />
-          <Text style={[styles.switchReposText, { color: palette.accent }]}>
-            仓库树
-          </Text>
+          <Text style={[styles.switchReposText, { color: palette.accent }]}>仓库树</Text>
         </Pressable>
       </View>
     </View>
@@ -271,28 +825,77 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     minHeight: 0,
+    overflow: "hidden",
   },
-  ctaWrap: {
+  topControls: {
+    flexShrink: 0,
     paddingHorizontal: 8,
     paddingTop: 6,
-    paddingBottom: 8,
+    paddingBottom: 7,
+    gap: 6,
     borderBottomWidth: 1,
   },
+  ctaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
+  },
   primaryCta: {
+    flex: 1,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 5,
-    minHeight: 40,
+    gap: 4,
+    minHeight: 38,
     minWidth: 0,
     borderRadius: 8,
-    paddingVertical: 8,
-    paddingHorizontal: 10,
+    paddingVertical: 7,
+    paddingHorizontal: 8,
   },
   primaryCtaText: {
     fontSize: 12,
     fontWeight: "600",
     flexShrink: 1,
+  },
+  secondaryCta: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    minHeight: 38,
+    flexShrink: 0,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingVertical: 7,
+    paddingHorizontal: 9,
+  },
+  secondaryCtaText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  searchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 32,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    minWidth: 0,
+  },
+  searchInput: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12,
+    paddingVertical: 0,
+  },
+  scrollRegion: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    overflow: "hidden",
   },
   listScroll: {
     flex: 1,
@@ -302,7 +905,137 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingTop: 8,
     paddingBottom: 14,
-    gap: 10,
+    gap: 9,
+  },
+  dailySection: {
+    borderWidth: 1,
+    borderRadius: 8,
+    overflow: "hidden",
+    minWidth: 0,
+  },
+  sectionHeaderPress: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 7,
+    paddingVertical: 6,
+    minWidth: 0,
+  },
+  dailyBody: {
+    paddingHorizontal: 6,
+    paddingBottom: 6,
+    gap: 5,
+    minWidth: 0,
+  },
+  quickChipRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 5,
+    minWidth: 0,
+  },
+  quickChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    minHeight: 28,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    flexShrink: 0,
+  },
+  quickChipText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  botsDropdown: {
+    borderWidth: 1,
+    borderRadius: 7,
+    padding: 4,
+    gap: 2,
+    minWidth: 0,
+  },
+  botItemRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 30,
+    borderRadius: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    minWidth: 0,
+  },
+  botItemTitle: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  botItemBadge: {
+    fontSize: 10,
+    flexShrink: 0,
+  },
+  dailyList: {
+    gap: 4,
+    minWidth: 0,
+  },
+  dailyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 36,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 5,
+    minWidth: 0,
+  },
+  dailyRowContent: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  dailyRowTitle: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  dailyRowMeta: {
+    fontSize: 10,
+  },
+  dailyRowTime: {
+    fontSize: 10,
+    flexShrink: 0,
+  },
+  dailyEmptyText: {
+    fontSize: 11,
+    paddingHorizontal: 4,
+    paddingVertical: 4,
+  },
+  inlineToggleBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 3,
+    minHeight: 26,
+    borderRadius: 5,
+    paddingVertical: 3,
+  },
+  inlineToggleText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  rdHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 2,
+    paddingTop: 2,
+    minWidth: 0,
+  },
+  rdHeaderTitle: {
+    fontSize: 11,
+    fontWeight: "700",
   },
   emptyCard: {
     borderWidth: 1,
@@ -322,14 +1055,18 @@ const styles = StyleSheet.create({
   },
   groupSection: {
     gap: 5,
+    minWidth: 0,
   },
   groupHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
+    minHeight: 26,
     minWidth: 0,
+    borderRadius: 5,
     paddingHorizontal: 2,
+    paddingVertical: 2,
   },
   groupHeaderLeft: {
     flexDirection: "row",
@@ -357,30 +1094,37 @@ const styles = StyleSheet.create({
   groupHint: {
     fontSize: 10,
     flexShrink: 1,
-    maxWidth: "45%",
+    maxWidth: "42%",
   },
   cardsWrap: {
     gap: 5,
+    minWidth: 0,
   },
-  card: {
+  cardShell: {
     flexDirection: "row",
     alignItems: "stretch",
-    minHeight: 44,
     borderWidth: 1,
     borderRadius: 8,
     overflow: "hidden",
     minWidth: 0,
   },
+  cardDimmed: {
+    opacity: 0.85,
+  },
   cardAccentBar: {
     width: 3,
     flexShrink: 0,
   },
-  cardBody: {
+  cardInner: {
     flex: 1,
     minWidth: 0,
+  },
+  cardMainPress: {
+    minHeight: 44,
     paddingHorizontal: 8,
     paddingVertical: 6,
     gap: 3,
+    minWidth: 0,
   },
   cardTopRow: {
     flexDirection: "row",
@@ -420,7 +1164,77 @@ const styles = StyleSheet.create({
     height: 3,
     borderRadius: 999,
   },
+  subSessionWrap: {
+    borderTopWidth: 1,
+    minWidth: 0,
+  },
+  subSessionToggle: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minHeight: 24,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  subSessionToggleText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  subSessionList: {
+    paddingHorizontal: 4,
+    paddingBottom: 4,
+    gap: 2,
+    minWidth: 0,
+  },
+  subSessionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minHeight: 28,
+    borderRadius: 5,
+    paddingHorizontal: 5,
+    paddingVertical: 3,
+    minWidth: 0,
+  },
+  sessionDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
+  subSessionTitle: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 11,
+  },
+  subSessionStatus: {
+    fontSize: 10,
+    fontWeight: "600",
+    flexShrink: 0,
+  },
+  cooledWrap: {
+    gap: 5,
+    minWidth: 0,
+  },
+  cooledToggleBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minHeight: 30,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 5,
+    minWidth: 0,
+  },
+  cooledToggleText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 10,
+    fontWeight: "600",
+  },
   footer: {
+    flexShrink: 0,
     borderTopWidth: 1,
     paddingHorizontal: 8,
     paddingVertical: 7,

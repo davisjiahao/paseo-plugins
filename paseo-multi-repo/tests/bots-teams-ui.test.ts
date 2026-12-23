@@ -1322,6 +1322,9 @@ test("V5 Batch 3 纯 Orca 无框纵向双行 Bots 排版与移动端回归：零
     sidebarSrc,
     /renderBotSessionRow=\{\(item, index, total, _bot, _meta\)[\s\S]*?compactInBotPanel=\{true\}[\s\S]*?flattenSubSessions=\{true\}[\s\S]*?reserveChevronSlot=\{false\}/,
   );
-  assert.match(sidebarSrc, /wsHandle\.agents\.create\(\s*buildBotSessionCreateOptions\(providerModel\),?\s*\)/);
+  assert.match(
+    sidebarSrc,
+    /wsHandle\.agents\.create\(\s*buildBotSessionCreateOptions\(providerModel,\s*agentDailyCategory\),?\s*\)/,
+  );
   assert.match(sidebarSrc, /borderWidth:\s*0,/);
 });
