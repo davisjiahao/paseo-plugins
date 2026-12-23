@@ -302,7 +302,10 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     assert.doesNotMatch(prompt, /ghp_123456789012345678901234567890123456/);
 
     // 校验 agent-bridge 的 planning-readonly system prompt 同样注入只读护栏与服务地图指引
-    const openHandler = createAgentOpenBeforeHandler(new MultiRepoIndex());
+    // 预先写入内存索引，避免 mock workspaces.ref("ws-1") 因未建工作区抛出 Workspace not found
+    const openIndex = new MultiRepoIndex();
+    openIndex.set("ws-1", meta);
+    const openHandler = createAgentOpenBeforeHandler(openIndex);
     const opened = await openHandler(
       {
         agentId: "ag-plan",

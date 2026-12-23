@@ -813,6 +813,7 @@ test("provisioner 真实 Git 仓全链路集成测试", async (t) => {
         const slug = `rollback-guard-${kind}`; // 定位补偿所拥有的工作区路径
         const hook = path.join(repoRoot, ".git", "hooks", "post-checkout"); // 用 Git 真实 Hook 覆盖部分建区成功
         await fs.writeFile(hook, `#!/bin/sh\n${mutation} || exit 2\nexit 1\n`, { mode: 0o755 }); // 先产生用户数据再中断创建
+        await runGit(repoRoot, ["config", "core.hooksPath", path.dirname(hook)]); // 显式指向本地 hooks 目录，避免宿主全局 core.hooksPath 覆盖导致 hook 不执行
         await assert.rejects(() => createMultiRepoWorkspace(createMockPaseoApi().api, settings, { // 通过建区入口触发补偿
           title: slug, slug, // 每例使用独立聚合根
           repos: [{ projectId: "p", repoRoot, alias: "api", baseBranch: "main", branch: `feat/${slug}` }], // 从已知 main 提交创建工作树
@@ -5327,16 +5328,20 @@ test("provisioner: 干净归档保留聚合根目录与 .multi-repo.json 且重�
   assert.equal(index.get(ws.workspaceId), undefined);
   assert.equal(index.wasArchived(ws.workspaceId), true);
 
-  // 第二次重复归档：必须幂等成功，继续保留根目录与 .multi-repo.json
+  // 第二次重复归档：不抛错、不删根目录与 .multi-repo.json；因首轮已移除工作树与 Git 注册，
+  // 现有 verifySingleRepoOwnership 会按安全边界（见用例 14）将其归入 keptDirtyRepos 而非静默跳过。
   const second = await cleanupArchivedMultiRepo(
     { id: ws.workspaceId, cwd: ws.meta.rootDir, metadata: { multiRepo: ws.meta } },
     { baseDir: workspaceBaseDir, index, paseo: mock.api },
   );
   assert.equal(second.handled, true);
-  assert.deepEqual(second.removedRepos, [ws.meta.repos[0]!.id]);
-  assert.equal(second.keptDirtyRepos.length, 0);
+  assert.deepEqual(second.removedRepos, []);
+  assert.equal(second.keptDirtyRepos.length, 1);
+  assert.match(second.keptDirtyRepos[0]!.reason, /未注册/);
   assert.equal(second.removedRootDir, false);
   await fs.access(ws.meta.rootDir);
   assert.equal(await fs.readFile(mirrorPath, "utf8"), mirrorBefore);
+  await assert.rejects(() => fs.access(agentsPath));
+  await assert.rejects(() => fs.access(ws.meta.repos[0]!.worktreePath));
   assert.equal(index.wasArchived(ws.workspaceId), true);
 });
