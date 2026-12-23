@@ -1194,3 +1194,98 @@ test("10. R3 回归：经 mergeTaskFlowWorkspaces + groupAgentsByWorkspace 保�
   );
   assert.match(sidebarSrc, /agentsByWorkspaceKey:\s*taskFlowGroupedAgents/);
 });
+
+test("11. failedReason 精确区分规划会话失败、Lead 会话失败与后台建仓失败（含 creating 归组）", () => {
+  const makeMeta = (overrides: Partial<MultiRepoMeta>): MultiRepoMeta => ({
+    version: 1,
+    kind: "multi-repo",
+    slug: "fail-reason-test",
+    rootDir: "/tmp/fail-reason-test",
+    repos: [],
+    reviewedHashes: {},
+    serviceAuditLog: [],
+    planningOrigin: "ai-session",
+    ...overrides,
+  });
+
+  const wsPlanFailed = makeWs("ws-plan-fail", { title: "规划失败但阶段也是 failed" });
+  const wsLeadFailed = makeWs("ws-lead-fail", { title: "Lead 失败" });
+  const wsBatchFailed = makeWs("ws-batch-fail", { title: "建仓明确失败" });
+  const wsPhaseOnlyFailed = makeWs("ws-phase-fail", { title: "仅阶段 failed" });
+  const wsCreating = makeWs("ws-creating", { title: "创建中规划会话" });
+
+  const model = buildTaskFlowModel({
+    workspaces: [wsPlanFailed, wsLeadFailed, wsBatchFailed, wsPhaseOnlyFailed, wsCreating],
+    agentsByWorkspaceKey: new Map(),
+    multiRepoByWorkspaceKey: new Map([
+      [
+        keyOf(wsPlanFailed.id),
+        makeMeta({
+          planningPhase: "failed",
+          planningSession: { status: "failed", error: "no provider" },
+        }),
+      ],
+      [
+        keyOf(wsLeadFailed.id),
+        makeMeta({
+          planningPhase: "failed",
+          devLeadSession: { status: "failed", error: "lead failed" },
+        }),
+      ],
+      [
+        keyOf(wsBatchFailed.id),
+        makeMeta({
+          planningPhase: "failed",
+          planningSession: { status: "failed", error: "secondary" },
+          batchProgress: {
+            txnId: "tx-fail-1",
+            status: "failed",
+            total: 2,
+            completed: 0,
+            steps: [],
+            error: "git clone failed",
+            updatedAt: "2026-12-23T11:00:00.000Z",
+          },
+        }),
+      ],
+      [
+        keyOf(wsPhaseOnlyFailed.id),
+        makeMeta({
+          planningPhase: "failed",
+        }),
+      ],
+      [
+        keyOf(wsCreating.id),
+        makeMeta({
+          planningPhase: "planning",
+          planningSession: { status: "creating", createdAt: "2026-12-23T11:00:00.000Z" },
+        }),
+      ],
+    ]),
+    nowMs: NOW_MS,
+  });
+
+  const needsMe = model.rdGroups.find((g) => g.key === "needs_me")!.items;
+  assert.equal(
+    needsMe.find((c) => c.workspaceId === wsPlanFailed.id)?.statusText,
+    "规划会话启动失败 · 待重试",
+  );
+  assert.equal(
+    needsMe.find((c) => c.workspaceId === wsLeadFailed.id)?.statusText,
+    "Lead 会话启动失败 · 待重试",
+  );
+  assert.equal(
+    needsMe.find((c) => c.workspaceId === wsBatchFailed.id)?.statusText,
+    "后台建仓失败 · 待重试",
+  );
+  assert.equal(
+    needsMe.find((c) => c.workspaceId === wsPhaseOnlyFailed.id)?.statusText,
+    "后台建仓失败 · 待重试",
+  );
+
+  const aiWorking = model.rdGroups.find((g) => g.key === "ai_working")!.items;
+  assert.equal(
+    aiWorking.find((c) => c.workspaceId === wsCreating.id)?.statusText,
+    "正在启动 AI 规划会话",
+  );
+});

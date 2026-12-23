@@ -778,12 +778,16 @@ function classifyWorkspaceTask(
     meta?.planningSession?.status === "failed" ||
     meta?.devLeadSession?.status === "failed"
   ) {
-    const failedReason =
-      phase === "failed" || meta?.batchProgress?.status === "failed"
-        ? "后台建仓失败 · 待重试"
-        : meta?.devLeadSession?.status === "failed"
-          ? "Lead 会话启动失败 · 待重试"
-          : "规划会话启动失败 · 待重试";
+    const isBatchFailed =
+      meta?.batchProgress?.status === "failed" ||
+      (phase === "failed" &&
+        meta?.planningSession?.status !== "failed" &&
+        meta?.devLeadSession?.status !== "failed");
+    const failedReason = isBatchFailed
+      ? "后台建仓失败 · 待重试"
+      : meta?.devLeadSession?.status === "failed"
+        ? "Lead 会话启动失败 · 待重试"
+        : "规划会话启动失败 · 待重试";
     return {
       group: "needs_me",
       urgencyRank: 25,

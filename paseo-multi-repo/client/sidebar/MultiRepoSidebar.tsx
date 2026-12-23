@@ -5275,6 +5275,41 @@ export function MultiRepoSidebar({
     return map;
   }, [currentHostId, multiRepoQuery.data]);
 
+  // 监听仍处于 creating 态的规划/Lead 会话：任务流模式不挂载 MultiRepoWorkspaceSection，需在顶层订阅防滞留
+  const creatingPlanningWorkspaceIds = useMemo(() => {
+    if (!currentHostId || !multiRepoQuery.data) return [];
+    const aliveIds = new Set(currentHostWorkspaceIds);
+    const ids: string[] = [];
+    for (const item of multiRepoQuery.data.workspaces) {
+      if (!aliveIds.has(item.workspaceId)) continue;
+      const isCreating =
+        item.meta.planningSession?.status === "creating" ||
+        item.meta.devLeadSession?.status === "creating";
+      if (!isCreating) continue;
+      if (
+        uiState.sidebarViewMode === "tasks" ||
+        (item.meta.planningPhase ?? "ready") === "ready"
+      ) {
+        ids.push(item.workspaceId);
+      }
+    }
+    return ids;
+  }, [currentHostId, currentHostWorkspaceIds, multiRepoQuery.data, uiState.sidebarViewMode]);
+
+  const handleCreatingPlanningProgressEvent = useCallback(
+    (event: PlanningProgressEvent) => {
+      if (!isMountedRef.current) return;
+      // 忽略订阅建立时仍为 creating 的初始快照，仅在会话退出 creating 时失效列表缓存
+      if (
+        event.planningSession?.status !== "creating" &&
+        event.devLeadSession?.status !== "creating"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
+      }
+    },
+    [queryClient],
+  );
+
   // 改动原因：MRS-001 F2 P1-06 在顶层 MULTI_REPO_WORKSPACES_QUERY_KEY 公共消费点执行成员对账清理；
   // 业务背景：即使 MultiRepoChangesPanel 未打开或当前焦点停留在兄弟仓，跨端/Agent 移除子仓触发权威 repos[] 刷新后也能立即清理已删子仓批注、折叠键与失效焦点（幂等零多余更新）；
   // 影响范围：MultiRepoSidebar.tsx 与 ui-store.ts。
@@ -6387,11 +6422,51 @@ export function MultiRepoSidebar({
     ],
   );
 
-  // CR P1-2：无 agentId 的 failed 规划空工作区点击时优先调 retryPlanningSessionRpc 恢复并进入新会话，失败回退打开工作区（经空态页重试/放弃）
+  // 打开失败空多仓工作区并同步拉起 Multi-Repo Changes 面板（仅限同主机且非紧凑布局，防止跨主机误传与 dismiss 竞态）
+  const handleOpenFailedWorkspaceWithChanges = useCallback(
+    (workspace: SidebarWorkspaceItem) => {
+      if (
+        !onOpenChangesPanel ||
+        !currentHostId ||
+        workspace.hostId !== currentHostId ||
+        !canOpenWorkspaceChangesPanel(layout?.compact ?? true)
+      ) {
+        handleOpenWorkspaceWithDismiss(workspace.ref);
+        return;
+      }
+      try {
+        setExternalPluginActive(false);
+        setClickedExternalId(null);
+        navigateAndDismiss(
+          () => {
+            navigation.openWorkspace(workspace.ref);
+            onOpenChangesPanel(workspace.id);
+          },
+          dismiss,
+          layout,
+        );
+        queueMicrotask(() => hostNavRailController.current?.rescan());
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        toast.show(`打开工作区失败: ${message}`, { variant: "error" });
+      }
+    },
+    [
+      currentHostId,
+      dismiss,
+      handleOpenWorkspaceWithDismiss,
+      layout,
+      navigation,
+      onOpenChangesPanel,
+      toast,
+    ],
+  );
+
+  // CR P1-2：无 agentId 的 failed 规划空工作区点击时优先调 retryPlanningSessionRpc 恢复并进入新会话，失败回退打开工作区与 Changes 面板（经空态页重试/放弃）
   const handleRetryOrOpenFailedPlanningWorkspace = useCallback(
     (workspace: SidebarWorkspaceItem, _meta: MultiRepoMeta) => {
       if (!currentHostId || workspace.hostId !== currentHostId) {
-        handleOpenWorkspaceWithDismiss(workspace.ref);
+        handleOpenFailedWorkspaceWithChanges(workspace);
         return;
       }
       const wsKey = toHostScopedKey(workspace.hostId, workspace.id);
@@ -6416,7 +6491,7 @@ export function MultiRepoSidebar({
         onError: (errText) => {
           if (!isMountedRef.current) return;
           toast.error(errText);
-          handleOpenWorkspaceWithDismiss(workspace.ref);
+          handleOpenFailedWorkspaceWithChanges(workspace);
         },
       }).finally(() => {
         retryingPlanningKeysRef.current.delete(wsKey);
@@ -6425,7 +6500,7 @@ export function MultiRepoSidebar({
     [
       currentHostId,
       handleOpenAgentWithDismiss,
-      handleOpenWorkspaceWithDismiss,
+      handleOpenFailedWorkspaceWithChanges,
       queryClient,
       retryPlanningSession,
       toast,
@@ -6890,6 +6965,14 @@ export function MultiRepoSidebar({
               </Pressable>
             </View>
           </View>
+
+          {creatingPlanningWorkspaceIds.map((wsId) => (
+            <PlanningProgressWatcher
+              key={`creating-${wsId}`}
+              workspaceId={wsId}
+              onEvent={handleCreatingPlanningProgressEvent}
+            />
+          ))}
 
           {uiState.sidebarViewMode === "tasks" ? (
             <TaskFlowSidebar

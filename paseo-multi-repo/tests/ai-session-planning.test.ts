@@ -26,9 +26,14 @@ import {
   MelosKickoffError,
   type MelosKickoffClient,
 } from "../server/melos-kickoff-client";
-import { MultiRepoIndex } from "../server/multi-repo-index";
+import { MultiRepoIndex, subscribeWorkspaceTopologyEvents } from "../server/multi-repo-index";
 import { detachRepo } from "../server/provisioner";
-import { DEFAULT_MULTI_REPO_SETTINGS, type MultiRepoSettings, type PlanningProgressEvent } from "../shared/schema";
+import {
+  DEFAULT_MULTI_REPO_SETTINGS,
+  type MultiRepoSettings,
+  type PlanningProgressEvent,
+  type TopologyChangedEvent,
+} from "../shared/schema";
 
 const execFile = promisify(execFileCb);
 
@@ -408,6 +413,52 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.match(agentRec.sentMessages[0]!, /非修改业务源码的操作/);
     assert.doesNotMatch(agentRec.sentMessages[0]!, /严禁调用任何写操作工具/);
     assert.doesNotMatch(agentRec.sentMessages[0]!, /建单\/改单/);
+  });
+
+  it("异步规划会话启动完成（active 与 failed）均广播 topology 事件驱动侧栏刷新", async () => {
+    const tmp = await mkTmp("mra002-t2-topology-settle-");
+    const baseDir = path.join(tmp, "multi-workspaces");
+    const settings = makeSettings(baseDir);
+    const registry = new AiSessionPlanningRegistry();
+    const index = new MultiRepoIndex();
+    const events: TopologyChangedEvent[] = [];
+    const unsubscribe = subscribeWorkspaceTopologyEvents((ev) => {
+      events.push(ev);
+    });
+    try {
+      const { api } = createMockPaseo({ failAgentCreateTimes: 1 });
+      const failedStart = await startAiSessionPlanning(
+        api,
+        settings,
+        { requirementText: "验证异步规划启动失败广播 topology 事件" },
+        { registry, index },
+      );
+      const failedSettled = await waitForPlanningSessionSettled(registry, api, failedStart.workspaceId, index);
+      assert.equal(failedSettled.meta.planningSession?.status, "failed");
+      const failedEvents = events.filter((ev) => ev.workspaceId === failedStart.workspaceId);
+      assert.ok(
+        failedEvents.length >= 2,
+        `失败收口必须补发 topology 事件（实得 ${failedEvents.length} 条）`,
+      );
+      assert.equal(failedEvents[failedEvents.length - 1]?.action, "created");
+
+      const okStart = await startAiSessionPlanning(
+        api,
+        settings,
+        { requirementText: "验证异步规划启动成功广播 topology 事件" },
+        { registry, index },
+      );
+      const okSettled = await waitForPlanningSessionSettled(registry, api, okStart.workspaceId, index);
+      assert.equal(okSettled.meta.planningSession?.status, "active");
+      const okEvents = events.filter((ev) => ev.workspaceId === okStart.workspaceId);
+      assert.ok(
+        okEvents.length >= 2,
+        `成功收口必须补发 topology 事件（实得 ${okEvents.length} 条）`,
+      );
+      assert.equal(okEvents[okEvents.length - 1]?.action, "created");
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("planning-readonly 剥离写工具、注入 multi_repo_submit_plan、阻断纯外链并支持补充需求解锁", async () => {

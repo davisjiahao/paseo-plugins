@@ -420,6 +420,7 @@ function PlanningChatBarActive({
                 testID={`planning-repo-row-${repo.key}`}
                 accessibilityRole="checkbox"
                 accessibilityState={{ checked: repo.selected }}
+                aria-checked={repo.selected}
                 disabled={busyAction !== null}
                 onPress={() => {
                   setDraftPlan((prev) => {
