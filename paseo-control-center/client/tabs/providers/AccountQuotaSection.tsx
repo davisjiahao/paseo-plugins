@@ -39,12 +39,15 @@ export function formatQuotaResetTime(iso: string | undefined, nowMs: number = Da
   return `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${hh}:${mm} 重置`;
 }
 
+export { getUnsupportedQuotaTagText } from "./providers-grouping";
+
 export interface AccountQuotaSectionProps {
   readonly theme: PluginTheme;
   readonly accountId: string;
   readonly accountLabel: string;
   readonly quota?: ProviderQuotaView;
   readonly loading?: boolean;
+  readonly variant?: "card" | "strip";
   readonly onRefresh: () => void;
 }
 
@@ -54,6 +57,7 @@ export function AccountQuotaSection({
   accountLabel,
   quota,
   loading = false,
+  variant = "strip",
   onRefresh,
 }: AccountQuotaSectionProps) {
   const derived = useMemo(() => derivePccTheme(theme), [theme]);
@@ -77,6 +81,7 @@ export function AccountQuotaSection({
   if (!quota) return null;
 
   if (quota.status === "unsupported") {
+    if (variant === "strip") return null; // 方案 A 详情页由账号头展示轻量小标签，不再堆叠大块灰框
     return (
       <View
         testID={`pcc-account-quota-${accountId}`}
@@ -92,6 +97,7 @@ export function AccountQuotaSection({
   }
 
   if (quota.status === "local_auth_required") {
+    if (variant === "strip") return null; // 方案 A 详情页由账号头展示轻量小标签
     return (
       <View
         testID={`pcc-account-quota-${accountId}`}
@@ -113,8 +119,117 @@ export function AccountQuotaSection({
   const refreshLabel = isBalanceOnly ? "刷新余额" : "刷新额度";
   const readTimeText = formatQuotaReadTime(quota.asOf ?? quota.readAt);
 
+  // 方案 A 余额横幅（单币种或多币种独立陈列，绝不求和）
+  if (variant === "strip" && isBalanceOnly && quota.status !== "auth_error" && quota.status !== "temporary_error") {
+    const primaryBalance = quota.balances[0]!;
+    return (
+      <View
+        testID={`pcc-account-quota-${accountId}`}
+        style={[
+          styles.stripCard,
+          {
+            backgroundColor: derived.tintSuccess,
+            borderColor: derived.borderStrong,
+          },
+        ]}
+      >
+        <View style={styles.stripMain}>
+          <View style={styles.stripLeft}>
+            <Text style={[styles.stripAmount, { color: theme.colors.foreground }]}>{primaryBalance.formatted}</Text>
+            <View style={styles.stripMetaCol}>
+              <View style={styles.titleRow}>
+                <Icon name="Wallet" size={13} color={theme.colors.statusSuccess} />
+                <Text style={[styles.title, { color: theme.colors.statusSuccess }]}>{sectionTitle}</Text>
+                {quota.plan ? (
+                  <View style={[styles.planBadge, { backgroundColor: derived.tintAccent }]}>
+                    <Text numberOfLines={1} style={[styles.planBadgeText, { color: theme.colors.accent }]}>
+                      {quota.plan}
+                    </Text>
+                  </View>
+                ) : null}
+                {readTimeText && quota.status === "ok" ? (
+                  <View style={[styles.planBadge, { backgroundColor: theme.colors.surface1 }]}>
+                    <Text style={[styles.noteText, { color: theme.colors.statusSuccess }]}>{readTimeText}</Text>
+                  </View>
+                ) : null}
+                {quota.status === "stale" ? (
+                  <View style={[styles.staleBadge, { backgroundColor: derived.tintWarning }]}>
+                    <Text style={[styles.staleBadgeText, { color: theme.colors.statusWarning }]}>
+                      旧读数{readTimeText ? ` · ${readTimeText}` : ""}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              {primaryBalance.caption || primaryBalance.note ? (
+                <Text style={[styles.balanceCaption, { color: theme.colors.foregroundMuted }]}>
+                  {[primaryBalance.caption, primaryBalance.note].filter(Boolean).join(" · ")}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+
+          <Pressable
+            testID={`pcc-account-quota-refresh-${accountId}`}
+            accessibilityRole="button"
+            accessibilityLabel={`刷新 ${accountLabel} ${sectionTitle}`}
+            disabled={loading}
+            onPress={onRefresh}
+            style={({ pressed }) => [
+              styles.stripRefreshBtn,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: derived.borderStrong,
+                opacity: loading ? 0.55 : pressed ? 0.8 : 1,
+              },
+            ]}
+          >
+            <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+            <Text style={[styles.refreshText, { color: theme.colors.foreground }]}>
+              {loading ? "读取中…" : refreshLabel}
+            </Text>
+          </Pressable>
+        </View>
+
+        {quota.balances.length > 1 ? (
+          <View style={[styles.extraBalancesRow, { borderTopColor: derived.borderSubtle }]}>
+            {quota.balances.slice(1).map((item, idx) => (
+              <View key={`${item.currency}-${idx}`} style={styles.extraBalanceItem}>
+                <Text style={[styles.currencyTag, { color: theme.colors.foregroundMuted }]}>{item.currency}</Text>
+                <Text style={[styles.extraBalanceAmount, { color: theme.colors.foreground }]}>{item.formatted}</Text>
+                {item.caption ? (
+                  <Text style={[styles.balanceCaption, { color: theme.colors.foregroundMuted }]}>{item.caption}</Text>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        ) : null}
+
+        {quota.status === "stale" && quota.staleError ? (
+          <View
+            testID={`pcc-account-quota-stale-${accountId}`}
+            style={[styles.alertBox, { backgroundColor: derived.tintWarning }]}
+          >
+            <Icon name="Clock" size={12} color={theme.colors.statusWarning} />
+            <Text numberOfLines={2} style={[styles.alertText, { color: theme.colors.statusWarning }]}>
+              最新刷新失败，暂保留上次成功读数：{quota.staleError}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
   return (
-    <View testID={`pcc-account-quota-${accountId}`} style={styles.wrap}>
+    <View
+      testID={`pcc-account-quota-${accountId}`}
+      style={[
+        styles.wrap,
+        variant === "strip" && [
+          styles.stripFallbackCard,
+          { backgroundColor: derived.surfaceCard, borderColor: derived.borderSubtle },
+        ],
+      ]}
+    >
       <View style={styles.topline}>
         <View style={styles.titleRow}>
           <Icon name="Wallet" size={13} color={theme.colors.foregroundMuted} />
@@ -283,6 +398,71 @@ export function AccountQuotaSection({
 const styles = StyleSheet.create({
   wrap: {
     gap: 8,
+  },
+  stripFallbackCard: {
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.card - 1,
+    paddingHorizontal: 15,
+    paddingVertical: 11,
+  },
+  stripCard: {
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.card - 1,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 8,
+  },
+  stripMain: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 12,
+  },
+  stripLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 12,
+    flex: 1,
+    minWidth: 0,
+  },
+  stripAmount: {
+    fontSize: 22,
+    fontWeight: PCC_FONT_WEIGHT.bold,
+    fontFamily: MONO_FONT_FAMILY,
+  },
+  stripMetaCol: {
+    gap: 2,
+    flex: 1,
+    minWidth: 140,
+  },
+  stripRefreshBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    borderWidth: 1,
+    flexShrink: 0,
+  },
+  extraBalancesRow: {
+    borderTopWidth: 1,
+    paddingTop: 7,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 12,
+  },
+  extraBalanceItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  extraBalanceAmount: {
+    fontSize: PCC_FONT_SIZE.body,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+    fontFamily: MONO_FONT_FAMILY,
   },
   topline: {
     flexDirection: "row",

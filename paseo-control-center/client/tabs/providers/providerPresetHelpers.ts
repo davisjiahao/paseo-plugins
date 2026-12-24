@@ -13,7 +13,112 @@ import type {
   ProviderModelCapabilities,
   ProviderModelMetadata,
   ProviderModelModality,
-} from "../../../shared/rpc"; // 引入 PQS-02 逐模型元数据共享契约类型
+  ProviderModelReasoningEffort,
+} from "../../../shared/rpc"; // 引入 PQS-02 逐模型元数据与推理档位共享契约类型
+
+export const REASONING_EFFORT_ORDER: readonly ProviderModelReasoningEffort[] = [ // 统一 7 档思考强度规范序
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+export function normalizeReasoningEfforts( // 去重并按 canonical 顺序归一化推理档位列表；保留显式 []（已知无可选档位）与 undefined（未知）
+  efforts: readonly ProviderModelReasoningEffort[] | undefined,
+): ProviderModelReasoningEffort[] | undefined {
+  if (efforts === undefined) return undefined;
+  if (efforts.length === 0) return [];
+  const present = new Set(efforts);
+  const ordered = REASONING_EFFORT_ORDER.filter((level) => present.has(level));
+  return ordered.length > 0 ? ordered : undefined;
+}
+
+const REASONING_EFFORT_SET = new Set<string>(REASONING_EFFORT_ORDER);
+
+export function parseReasoningEffortsText( // 解析逗号/空白分隔的推理档位输入，显式保留非法 token 不吞错
+  rawText: string,
+):
+  | { ok: true; efforts: ProviderModelReasoningEffort[] | undefined }
+  | {
+      ok: false;
+      message: string;
+      invalidTokens: string[];
+      validEfforts: ProviderModelReasoningEffort[] | undefined;
+    } {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { ok: true, efforts: undefined };
+  const tokens = trimmed
+    .split(/[\s,，]+/)
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+  const validSet = new Set<ProviderModelReasoningEffort>();
+  const invalidTokens: string[] = [];
+  for (const token of tokens) {
+    if (REASONING_EFFORT_SET.has(token)) {
+      validSet.add(token as ProviderModelReasoningEffort);
+    } else if (!invalidTokens.includes(token)) {
+      invalidTokens.push(token);
+    }
+  }
+  const validEfforts =
+    validSet.size > 0
+      ? REASONING_EFFORT_ORDER.filter((level) => validSet.has(level))
+      : undefined;
+  if (invalidTokens.length > 0) {
+    return {
+      ok: false,
+      message: "推理档位仅支持 none/minimal/low/medium/high/xhigh/max，以逗号分隔。",
+      invalidTokens,
+      validEfforts,
+    };
+  }
+  return { ok: true, efforts: validEfforts };
+}
+
+export function updateManualReasoningEffortsText( // 文本输入与勾选态单源同步：保留输入原串与非法 token，空串清空为 undefined
+  draft: ManualModelMetadataInput,
+  reasoningEffortsText: string,
+): ManualModelMetadataInput {
+  const parsed = parseReasoningEffortsText(reasoningEffortsText);
+  return {
+    ...draft,
+    reasoningEffortsText,
+    reasoningEfforts: parsed.ok ? parsed.efforts : parsed.validEfforts,
+  };
+}
+
+export function toggleManualReasoningEffort( // 勾选档位与文本单源同步：若文本含非法 token 则原样保留在末尾等待校验报错
+  draft: ManualModelMetadataInput,
+  effort: ProviderModelReasoningEffort,
+): ManualModelMetadataInput {
+  const parsed = parseReasoningEffortsText(draft.reasoningEffortsText);
+  const baseList = draft.reasoningEffortsText.trim()
+    ? ((parsed.ok ? parsed.efforts : parsed.validEfforts) ?? [])
+    : (draft.reasoningEfforts ?? []);
+  const nextSet = new Set<ProviderModelReasoningEffort>(baseList);
+  if (nextSet.has(effort)) nextSet.delete(effort);
+  else nextSet.add(effort);
+  const nextEfforts =
+    nextSet.size > 0
+      ? REASONING_EFFORT_ORDER.filter((level) => nextSet.has(level))
+      : undefined;
+  const validText = nextEfforts ? nextEfforts.join(", ") : "";
+  if (!parsed.ok) {
+    return {
+      ...draft,
+      reasoningEfforts: nextEfforts,
+      reasoningEffortsText: [validText, ...parsed.invalidTokens].filter(Boolean).join(", "),
+    };
+  }
+  return {
+    ...draft,
+    reasoningEfforts: nextEfforts,
+    reasoningEffortsText: validText,
+  };
+}
 
 // 改动原因：抽离 Providers 快配与 PQS-02 模型发现/元数据编辑的纯状态转换、异步旧回包守卫与安全校验逻辑；业务背景：支撑 PQS-01/02 同页预设、手动模型拉取、手填元数据限制、跨目标清空密钥与旧回包拦截并支持 Node TDD 单测；影响范围：client/tabs/providers/
 
@@ -89,6 +194,7 @@ export interface ManualModelMetadataInput { // 手填模型与逐模型限制表
   toolCalling?: boolean;
   inputModalities?: ProviderModelModality[];
   outputModalities?: ProviderModelModality[];
+  reasoningEfforts?: ProviderModelReasoningEffort[];
 }
 
 export interface DiscoveryOperationHandle { // 异步模型拉取操作句柄（operationId + AbortSignal）
@@ -146,6 +252,32 @@ export function createEmptyManualModelDraft(): ManualModelMetadataInput { // 生
     reasoning: undefined,
     reasoningEffortsText: "",
     toolCalling: undefined,
+    reasoningEfforts: undefined,
+  };
+}
+
+export function createManualModelDraftFromMetadata( // 从原始已配置元数据回填手填模型草稿（严禁接收目录推断值）
+  modelId: string,
+  existing?: ProviderModelMetadata,
+): ManualModelMetadataInput {
+  const reasoningEfforts = normalizeReasoningEfforts(existing?.capabilities?.reasoningEfforts);
+  return {
+    id: modelId,
+    displayName: existing?.displayName ?? "",
+    contextWindowText: existing?.contextWindow !== undefined ? String(existing.contextWindow) : "",
+    maxInputTokensText: existing?.maxInputTokens !== undefined ? String(existing.maxInputTokens) : "",
+    maxOutputTokensText: existing?.maxOutputTokens !== undefined ? String(existing.maxOutputTokens) : "",
+    imageInput: existing?.capabilities?.imageInput,
+    reasoning: existing?.capabilities?.reasoning,
+    reasoningEffortsText: reasoningEfforts ? reasoningEfforts.join(", ") : "",
+    toolCalling: existing?.capabilities?.toolCalling,
+    inputModalities: existing?.capabilities?.inputModalities
+      ? [...existing.capabilities.inputModalities]
+      : undefined,
+    outputModalities: existing?.capabilities?.outputModalities
+      ? [...existing.capabilities.outputModalities]
+      : undefined,
+    reasoningEfforts,
   };
 }
 
@@ -154,6 +286,8 @@ export interface AccountEditorState { // 统一封装账号表单草稿与未应
   manualOpen: boolean;
   manualDraft: ManualModelMetadataInput;
   manualError: string | null;
+  manualPrefill?: ManualModelMetadataInput; // 保留打开时的原值，编辑过程中可能重新拉取到更完整的模型信息
+  manualPrefilledUnmodified?: boolean; // 区分行/弹窗自动预填未修改态与用户真实手填态，避免未改动预填在保存时误提交
 }
 
 export function createEmptyAccountEditorState(): AccountEditorState { // 生成新建态空白账号编辑器状态
@@ -162,18 +296,135 @@ export function createEmptyAccountEditorState(): AccountEditorState { // 生成�
     manualOpen: false,
     manualDraft: createEmptyManualModelDraft(),
     manualError: null,
+    manualPrefilledUnmodified: false,
   };
 }
 
+function areStringArraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const arrA = a ?? [];
+  const arrB = b ?? [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i += 1) {
+    if (arrA[i] !== arrB[i]) return false;
+  }
+  return true;
+}
+
+function areOptionalStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameModelFieldsExceptEfforts(a: ManualModelMetadataInput, b: ManualModelMetadataInput): boolean {
+  return (
+    a.id === b.id &&
+    a.displayName === b.displayName &&
+    a.contextWindowText === b.contextWindowText &&
+    a.maxInputTokensText === b.maxInputTokensText &&
+    a.maxOutputTokensText === b.maxOutputTokensText &&
+    a.imageInput === b.imageInput &&
+    a.reasoning === b.reasoning &&
+    a.toolCalling === b.toolCalling &&
+    areStringArraysEqual(a.inputModalities, b.inputModalities) &&
+    areStringArraysEqual(a.outputModalities, b.outputModalities)
+  );
+}
+
+export function openManualModelEditorState( // 从行编辑或弹窗编辑自动打开并预填手填模型区，初始标为未修改态
+  state: AccountEditorState,
+  modelId: string,
+  existing?: ProviderModelMetadata,
+): AccountEditorState {
+  const manualDraft = createManualModelDraftFromMetadata(modelId, existing);
+  return {
+    ...state,
+    manualOpen: true,
+    manualError: null,
+    manualDraft,
+    manualPrefill: manualDraft,
+    manualPrefilledUnmodified: true,
+  };
+}
+
+export function updateManualModelDraftInEditorState( // 更新手填模型输入：单源联动文本与勾选态，仅实质变化时解除未修改预填标记
+  state: AccountEditorState,
+  nextDraft: ManualModelMetadataInput,
+): AccountEditorState {
+  let syncedDraft = nextDraft;
+  const textChanged = nextDraft.reasoningEffortsText !== state.manualDraft.reasoningEffortsText;
+  const effortsChanged = !areOptionalStringArraysEqual(
+    normalizeReasoningEfforts(nextDraft.reasoningEfforts),
+    normalizeReasoningEfforts(state.manualDraft.reasoningEfforts),
+  );
+  if (textChanged && !effortsChanged) {
+    syncedDraft = updateManualReasoningEffortsText(nextDraft, nextDraft.reasoningEffortsText);
+  } else if (effortsChanged && !textChanged) {
+    const normalized = normalizeReasoningEfforts(nextDraft.reasoningEfforts);
+    syncedDraft = {
+      ...nextDraft,
+      reasoningEfforts: normalized,
+      reasoningEffortsText: normalized ? normalized.join(", ") : "",
+    };
+  }
+  // 仅比较合法输入的实际档位。非法文本即使合法子集未变也必须进入保存校验。
+  const original = state.manualPrefill;
+  const unchanged = original !== undefined &&
+    sameModelFieldsExceptEfforts(original, syncedDraft) &&
+    parseReasoningEffortsText(syncedDraft.reasoningEffortsText).ok &&
+    areOptionalStringArraysEqual(original.reasoningEfforts, normalizeReasoningEfforts(syncedDraft.reasoningEfforts));
+  return {
+    ...state,
+    manualDraft: syncedDraft,
+    manualError: state.manualError ? null : state.manualError,
+    manualPrefilledUnmodified: unchanged,
+  };
+}
+
+export function toggleDiscoveredModelInEditorState( // 勾选/取消发现模型：取消当前手填同 ID 时同步清理其待应用态，避免误清其他 ID
+  state: AccountEditorState,
+  model: ProviderModelMetadata,
+  selected: boolean,
+): AccountEditorState {
+  const nextDraft = toggleDiscoveredModelSelection(state.draft, model, selected);
+  const shouldClearManual = !selected && state.manualDraft.id.trim() === model.id.trim();
+  if (shouldClearManual) {
+    return {
+      ...state,
+      draft: nextDraft,
+      manualOpen: false,
+      manualDraft: createEmptyManualModelDraft(),
+      manualPrefill: undefined,
+      manualError: null,
+      manualPrefilledUnmodified: false,
+    };
+  }
+  return nextDraft === state.draft ? state : { ...state, draft: nextDraft };
+}
+
 export function discardUnappliedManualDraft(state: AccountEditorState): AccountEditorState { // 丢弃未应用的手填模型面板状态与错误信息
-  if (!state.manualOpen && !state.manualError && !hasPendingManualModelDraft(true, state.manualDraft)) {
+  if (
+    !state.manualOpen &&
+    !state.manualPrefill &&
+    !state.manualError &&
+    !state.manualPrefilledUnmodified &&
+    !hasPendingManualModelDraft(true, state.manualDraft)
+  ) {
     return state;
   }
   return {
     ...state,
     manualOpen: false,
     manualDraft: createEmptyManualModelDraft(),
+    manualPrefill: undefined,
     manualError: null,
+    manualPrefilledUnmodified: false,
   };
 }
 
@@ -194,7 +445,8 @@ export function hasPendingManualModelDraft( // 判断手填模型区是否有未
         manualDraft.reasoningEffortsText.trim() ||
         manualDraft.toolCalling !== undefined ||
         (manualDraft.inputModalities && manualDraft.inputModalities.length > 0) ||
-        (manualDraft.outputModalities && manualDraft.outputModalities.length > 0),
+        (manualDraft.outputModalities && manualDraft.outputModalities.length > 0) ||
+        manualDraft.reasoningEfforts !== undefined,
     )
   );
 }
@@ -461,18 +713,35 @@ export function applyModeChangeToEditorState( // 协议/路径/鉴权模式变�
   };
 }
 
+// 点「应用」和直接保存都以最新的原始发现数据为准，仅改档位时避免整条覆盖新上限。
+export function applyManualEditorDraft(state: AccountEditorState) {
+  const { draft, manualDraft, manualPrefill } = state;
+  if (manualPrefill && sameModelFieldsExceptEfforts(manualPrefill, manualDraft)) {
+    const latest = draft.modelMetadataMap[manualDraft.id];
+    if (latest) {
+      const current = createManualModelDraftFromMetadata(manualDraft.id, latest);
+      if (!state.manualPrefilledUnmodified) {
+        current.reasoningEfforts = manualDraft.reasoningEfforts;
+        current.reasoningEffortsText = manualDraft.reasoningEffortsText;
+      }
+      return applyManualModelMetadataToDraft(draft, current);
+    }
+  }
+  return applyManualModelMetadataToDraft(draft, manualDraft);
+}
+
 export function prepareAccountUpsertFromEditorState(params: { // 保存前统一合并当前目标仍打开的未应用手填草稿并校验构建 upsert 入参
   editingAccountId: string | null;
   editingNeedsCredentials: boolean;
   baseline: AccountTargetBaseline | null;
   editorState: AccountEditorState;
 }):
-  | { ok: true; payload: AccountUpsertPayload; nextDraft: AccountFormDraft }
-  | { ok: false; message: string; manualError: string | null; nextDraft?: AccountFormDraft } {
+  | { ok: true; payload: AccountUpsertPayload }
+  | { ok: false; message: string; manualError: string | null } {
   const { editingAccountId, editingNeedsCredentials, baseline, editorState } = params;
   let effectiveDraft = editorState.draft;
-  if (hasPendingManualModelDraft(editorState.manualOpen, editorState.manualDraft)) {
-    const applied = applyManualModelMetadataToDraft(editorState.draft, editorState.manualDraft);
+  if (!editorState.manualPrefilledUnmodified && hasPendingManualModelDraft(editorState.manualOpen, editorState.manualDraft)) {
+    const applied = applyManualEditorDraft(editorState);
     if (!applied.ok) {
       return { ok: false, message: applied.message, manualError: applied.message };
     }
@@ -489,10 +758,10 @@ export function prepareAccountUpsertFromEditorState(params: { // 保存前统一
       ok: false,
       message: built.message,
       manualError: null,
-      ...(effectiveDraft !== editorState.draft ? { nextDraft: effectiveDraft } : {}),
     };
   }
-  return { ok: true, payload: built.payload, nextDraft: effectiveDraft };
+  // 自动合并只生成本次请求。失败时仍以原草稿为准，避免重试提交已撤销的档位。
+  return { ok: true, payload: built.payload };
 }
 
 function mergeCapabilities( // 合并能力标记，保留已有显式 true/false 与已存在模态，仅补充未知字段
@@ -505,8 +774,6 @@ function mergeCapabilities( // 合并能力标记，保留已有显式 true/fals
   if (imageInput !== undefined) merged.imageInput = imageInput;
   const reasoning = existing?.reasoning !== undefined ? existing.reasoning : incoming?.reasoning;
   if (reasoning !== undefined) merged.reasoning = reasoning;
-  const reasoningEfforts = existing?.reasoningEfforts ?? incoming?.reasoningEfforts;
-  if (reasoningEfforts !== undefined) merged.reasoningEfforts = [...reasoningEfforts];
   const toolCalling = existing?.toolCalling !== undefined ? existing.toolCalling : incoming?.toolCalling;
   if (toolCalling !== undefined) merged.toolCalling = toolCalling;
   const inputModalities =
@@ -519,10 +786,16 @@ function mergeCapabilities( // 合并能力标记，保留已有显式 true/fals
       ? existing.outputModalities
       : incoming?.outputModalities;
   if (outputModalities && outputModalities.length > 0) merged.outputModalities = [...outputModalities];
+  const reasoningEfforts = normalizeReasoningEfforts(
+    existing?.reasoningEfforts !== undefined
+      ? existing.reasoningEfforts
+      : incoming?.reasoningEfforts,
+  );
+  if (reasoningEfforts !== undefined) merged.reasoningEfforts = reasoningEfforts;
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-export function mergeModelMetadataEntry( // 合并单条元数据，绝不覆盖用户已手工编辑或既有未改字段
+export function mergeModelMetadataEntry( // 合并单条原始元数据（不搬运只读目录来源标记，绝不覆盖用户已手工编辑或既有未改字段）
   existing: ProviderModelMetadata | undefined,
   incoming: ProviderModelMetadata,
 ): ProviderModelMetadata {
@@ -538,6 +811,24 @@ export function mergeModelMetadataEntry( // 合并单条元数据，绝不覆盖
   const capabilities = mergeCapabilities(existing?.capabilities, incoming.capabilities);
   if (capabilities) out.capabilities = capabilities;
   return out;
+}
+
+export function resolveDisplayModelMetadata( // 仅展示侧合并：原始手填/已保存值优先，缺失字段由只读目录补全填充并保留来源标记
+  raw: ProviderModelMetadata | undefined,
+  resolved: ProviderModelMetadata | undefined,
+): ProviderModelMetadata | undefined {
+  if (!raw && !resolved) return undefined;
+  if (!resolved) return raw;
+  const merged = mergeModelMetadataEntry(raw, resolved);
+  if (resolved.metadataSource && (resolved.metadataSource === "catalog" || resolved.metadataSource === "alias")) {
+    merged.metadataSource = resolved.metadataSource;
+    if (resolved.resolvedFromModelId) {
+      merged.resolvedFromModelId = resolved.resolvedFromModelId;
+    }
+  } else if (raw?.metadataSource) {
+    merged.metadataSource = raw.metadataSource;
+  }
+  return merged;
 }
 
 export function mergeDiscoveredModelsIntoDraft( // 将发现结果合并进表单元数据字典（不自动勾选模型，保留已有选择与手填字段）
@@ -616,20 +907,26 @@ export function applyManualModelMetadataToDraft( // 校验并写入单个手填�
   const caps: ProviderModelCapabilities = {};
   if (input.imageInput !== undefined) caps.imageInput = input.imageInput;
   if (input.reasoning !== undefined) caps.reasoning = input.reasoning;
-  if (input.reasoningEffortsText.trim()) {
-    const allowed = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
-    const efforts = [...new Set(input.reasoningEffortsText.split(/[\s,，]+/).map((v) => v.trim()).filter(Boolean))];
-    if (efforts.some((level) => !allowed.has(level))) {
-      return { ok: false, message: "推理档位仅支持 none/minimal/low/medium/high/xhigh/max，以逗号分隔。" };
-    }
-    caps.reasoningEfforts = efforts as ProviderModelCapabilities["reasoningEfforts"];
-  }
   if (input.toolCalling !== undefined) caps.toolCalling = input.toolCalling;
   if (input.inputModalities && input.inputModalities.length > 0) {
     caps.inputModalities = [...input.inputModalities];
   }
   if (input.outputModalities && input.outputModalities.length > 0) {
     caps.outputModalities = [...input.outputModalities];
+  }
+  if (input.reasoningEffortsText.trim()) {
+    const parsedEfforts = parseReasoningEffortsText(input.reasoningEffortsText);
+    if (!parsedEfforts.ok) {
+      return { ok: false, message: parsedEfforts.message };
+    }
+    if (parsedEfforts.efforts !== undefined) {
+      caps.reasoningEfforts = parsedEfforts.efforts;
+    }
+  } else {
+    const normalizedEfforts = normalizeReasoningEfforts(input.reasoningEfforts);
+    if (normalizedEfforts !== undefined) {
+      caps.reasoningEfforts = normalizedEfforts;
+    }
   }
 
   const entry: ProviderModelMetadata = { id };
@@ -672,7 +969,8 @@ export function hasAnyMetadataFields(meta: ProviderModelMetadata): boolean { // 
       c.reasoning !== undefined ||
       c.toolCalling !== undefined ||
       (c.inputModalities && c.inputModalities.length > 0) ||
-      (c.outputModalities && c.outputModalities.length > 0)
+      (c.outputModalities && c.outputModalities.length > 0) ||
+      c.reasoningEfforts !== undefined
     ) {
       return true;
     }
@@ -804,13 +1102,16 @@ export function buildAccountUpsertPayload(params: { // 校验并构建 upsert_ac
         return { ok: false, message: `模型 ${id} 的${fieldName}必须为正安全整数。` };
       }
     }
+    const cleanCapabilities = meta.capabilities
+      ? mergeCapabilities(meta.capabilities, undefined)
+      : undefined;
     modelMetadata.push({
       id,
       ...(meta.displayName ? { displayName: meta.displayName } : {}),
       ...(meta.contextWindow !== undefined ? { contextWindow: meta.contextWindow } : {}),
       ...(meta.maxInputTokens !== undefined ? { maxInputTokens: meta.maxInputTokens } : {}),
       ...(meta.maxOutputTokens !== undefined ? { maxOutputTokens: meta.maxOutputTokens } : {}),
-      ...(meta.capabilities ? { capabilities: meta.capabilities } : {}),
+      ...(cleanCapabilities ? { capabilities: cleanCapabilities } : {}),
     });
   }
 
@@ -848,7 +1149,6 @@ export function formatModelCapabilities(cap?: ProviderModelCapabilities): string
   else if (cap.imageInput === false) parts.push("图像: 否");
   if (cap.reasoning === true) parts.push("推理");
   else if (cap.reasoning === false) parts.push("推理: 否");
-  if (cap.reasoningEfforts !== undefined) parts.push(`推理档位: ${cap.reasoningEfforts.join("/") || "无"}`);
   if (cap.toolCalling === true) parts.push("工具调用");
   else if (cap.toolCalling === false) parts.push("工具: 否");
   if (cap.inputModalities && cap.inputModalities.length > 0) {
@@ -856,6 +1156,10 @@ export function formatModelCapabilities(cap?: ProviderModelCapabilities): string
   }
   if (cap.outputModalities && cap.outputModalities.length > 0) {
     parts.push(`输出模态: ${cap.outputModalities.join("/")}`);
+  }
+  const efforts = normalizeReasoningEfforts(cap.reasoningEfforts);
+  if (efforts !== undefined) {
+    parts.push(efforts.length > 0 ? `支持档位: ${efforts.join("/")}` : "推理档位: 无");
   }
   return parts.length > 0 ? parts.join(" · ") : "未提供";
 }

@@ -35,6 +35,10 @@ import {
   validateDiscoveryBaseUrl,
 } from "./helpers/model-discovery"; // PQS-02/04B/05A 只读模型发现、元数据归一化与全编码凭据隔离
 import {
+  enrichAccountModelMetadata,
+  loadMagpieModelCatalog,
+} from "./helpers/model-metadata-catalog"; // 改动原因：在 list 与 discover_models 只读出口接入 Magpie 目录与别名补全（零写盘）；影响范围：providers/rpc.ts
+import {
   accountHasUsableCredential,
   buildAuthHeaders,
   buildUpstreamUrl,
@@ -223,11 +227,29 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
 ): void {
   const { server } = ctx;
 
-  server.handle(providersListRpc, async () => { // 1. 列出全部脱敏账号与路由组
+  server.handle(providersListRpc, async () => { // 1. 列出全部脱敏账号与路由组（补全结果单独返回，避免账号编辑时把推断值写入配置）
     const section = store.getHotSection();
+    const catalog = loadMagpieModelCatalog({ homeDir: ctx.paths.homeDir() });
     return {
       ok: true as const,
-      accounts: section.accounts.map((acct) => store.toAccountView(acct)),
+      accounts: section.accounts.map((acct) => {
+        const view = store.toAccountView(acct);
+        if (!catalog.loaded) return view;
+        const isLoopbackNone = acct.authType === "api_key" && view.credentialMode === "loopback-none";
+        const accountSecrets = [
+          isLoopbackNone ? undefined : ctx.secrets.get(acct.secretRef),
+          acct.refreshSecretRef ? ctx.secrets.get(acct.refreshSecretRef) : undefined,
+        ];
+        return {
+          ...view,
+          resolvedModelMetadata: enrichAccountModelMetadata({
+            models: view.models,
+            modelMetadata: view.modelMetadata,
+            catalog,
+            isUnsafeText: (text) => containsCredentialValue(text, ctx.redactor, accountSecrets),
+          }),
+        };
+      }),
       groups: section.groups.map(toRoutingGroupView),
     };
   });
@@ -358,7 +380,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       return resolved;
     }
 
-    return discoverUpstreamModels({
+    const discovered = await discoverUpstreamModels({
       protocol: input.protocol,
       baseUrl: input.baseUrl,
       pathMode: resolved.pathMode,
@@ -373,6 +395,22 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         maxModels: options.discoveryMaxModels,
       },
     });
+    if (!discovered.ok) {
+      return discovered;
+    }
+    const catalog = loadMagpieModelCatalog({ homeDir: ctx.paths.homeDir() });
+    if (!catalog.loaded) {
+      return discovered;
+    }
+    return {
+      ...discovered,
+      resolvedModelMetadata: enrichAccountModelMetadata({
+        models: discovered.models.map((m) => m.id),
+        modelMetadata: discovered.models,
+        catalog,
+        isUnsafeText: (text) => containsCredentialValue(text, ctx.redactor, [resolved.token]),
+      }),
+    };
   });
 
   server.handle(providersProbeDraftRpc, async (input) => { // B1a：未落盘供应商草稿连通性探测（零落盘、禁重定向、超时 <=10s、全编码凭据脱敏）

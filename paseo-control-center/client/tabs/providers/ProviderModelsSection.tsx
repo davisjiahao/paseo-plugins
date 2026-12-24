@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react"; // 引入 React 状态与记忆化钩子
 import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入纯 RN 布局与交互组件
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui"; // 引入 Paseo 统一 Lucide 图标、ScrollView 与 TextInput
-import type { ProviderModelMetadata } from "../../../shared/rpc"; // 引入 PQS-02 逐模型元数据契约
+import type { ProviderModelMetadata, ProviderModelReasoningEffort } from "../../../shared/rpc"; // 引入 PQS-02 逐模型元数据与推理档位契约
 import type { ClientTabProps } from "../../../shared/types"; // 引入 Paseo 主题类型
 import { derivePccTheme } from "../../shell/theme-derive"; // 引入 T01 亮/暗派生色引擎
 import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING } from "../../shell/tokens"; // 引入全站统一设计 Token
@@ -9,10 +9,14 @@ import {
   formatModelCapabilities,
   formatTokenLimit,
   hasAnyMetadataFields,
-  mergeModelMetadataEntry,
   parseSelectedModelIds,
+  REASONING_EFFORT_ORDER,
+  resolveDisplayModelMetadata,
+  toggleManualReasoningEffort,
+  updateManualReasoningEffortsText,
   type ManualModelMetadataInput,
 } from "./providerPresetHelpers"; // 引入纯前端模型元数据辅助函数
+import { formatMetadataSourceBadge } from "./providers-grouping"; // 引入目录/别名轻量来源标签格式化
 
 // 改动原因：T02 升级 ProviderModelsSection 全量接入 tokens.ts + theme-derive.ts 与宿主 TextInput，完整保留详情页逐字段展示与全部 pcc-discover-* / pcc-discovered-* / pcc-selected-model-meta-* / pcc-manual-* testID 契约；影响范围：client/tabs/providers/
 
@@ -22,6 +26,7 @@ export interface ProviderModelsSectionProps {
   modelsText: string;
   modelMetadataMap: Record<string, ProviderModelMetadata>;
   discoveredModels: ProviderModelMetadata[] | null;
+  discoveredDisplayModels?: ProviderModelMetadata[] | null;
   discoveryTruncated: boolean;
   discovering: boolean;
   discoveryError: string | null;
@@ -55,6 +60,7 @@ export function ProviderModelsSection({
   modelsText,
   modelMetadataMap,
   discoveredModels,
+  discoveredDisplayModels,
   discoveryTruncated,
   discovering,
   discoveryError,
@@ -89,16 +95,30 @@ export function ProviderModelsSection({
     [selectedWithMetadata],
   );
 
+  const discoveredDisplayById = useMemo(() => {
+    const map = new Map<string, ProviderModelMetadata>();
+    for (const item of discoveredDisplayModels ?? []) {
+      if (!map.has(item.id)) map.set(item.id, item);
+    }
+    return map;
+  }, [discoveredDisplayModels]);
+
   const filteredDiscovered = useMemo(() => {
     if (!discoveredModels) return [];
     const q = discoveredFilter.trim().toLowerCase();
     if (!q) return discoveredModels;
-    return discoveredModels.filter(
-      (item) =>
+    return discoveredModels.filter((item) => {
+      const displayItem = discoveredDisplayById.get(item.id) ?? item;
+      return (
         item.id.toLowerCase().includes(q) ||
-        (item.displayName && item.displayName.toLowerCase().includes(q)),
-    );
-  }, [discoveredFilter, discoveredModels]);
+        Boolean(displayItem.displayName && displayItem.displayName.toLowerCase().includes(q))
+      );
+    });
+  }, [discoveredDisplayById, discoveredFilter, discoveredModels]);
+
+  const toggleManualEffort = (effort: ProviderModelReasoningEffort) => {
+    onChangeManualDraft(toggleManualReasoningEffort(manualDraft, effort));
+  };
 
   return (
     <View testID="pcc-models-section" style={styles.section}>
@@ -258,7 +278,10 @@ export function ProviderModelsSection({
             <ScrollView style={styles.discoveredScroll} nestedScrollEnabled>
               {filteredDiscovered.map((item) => {
                 const isSelected = selectedIdSet.has(item.id);
-                const effective = mergeModelMetadataEntry(modelMetadataMap[item.id], item);
+                // 展示侧优先 res.resolvedModelMetadata ?? res.models；勾选操作严格回传原始 item（res.models），避免固化推断
+                const displaySource = discoveredDisplayById.get(item.id) ?? item;
+                const effective = resolveDisplayModelMetadata(modelMetadataMap[item.id], displaySource) ?? item;
+                const sourceBadge = formatMetadataSourceBadge(effective);
                 return (
                   <View
                     key={item.id}
@@ -295,6 +318,13 @@ export function ProviderModelsSection({
                             <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>
                               显示名：{effective.displayName ?? "未提供"}
                             </Text>
+                            {sourceBadge ? (
+                              <View style={[styles.badge, { backgroundColor: theme.colors.surface2 }]}>
+                                <Text style={[styles.badgeText, { color: theme.colors.foregroundMuted }]}>
+                                  {sourceBadge}
+                                </Text>
+                              </View>
+                            ) : null}
                           </View>
                           <Text style={[styles.mutedText, { color: theme.colors.foregroundMuted }]}>
                             上下文：{formatTokenLimit(effective.contextWindow)} · 最大输入：
@@ -490,23 +520,6 @@ export function ProviderModelsSection({
             </View>
           </View>
 
-          <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>实际推理档位（可选，逗号分隔）</Text>
-          <TextInput
-            testID="pcc-manual-reasoning-efforts-input"
-            value={manualDraft.reasoningEffortsText}
-            onChangeText={(text) => onChangeManualDraft({ ...manualDraft, reasoningEffortsText: text })}
-            placeholder="未知；例如 low, medium, high, xhigh"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={[
-              styles.compactInput,
-              {
-                borderColor: derived.borderSubtle,
-                color: theme.colors.foreground,
-                backgroundColor: theme.colors.surface0,
-              },
-            ]}
-          />
-
           <View style={styles.actionRow}>
             <Pressable
               testID="pcc-manual-cap-imageInput"
@@ -576,6 +589,85 @@ export function ProviderModelsSection({
                 {formatTriStateLabel("工具调用", manualDraft.toolCalling)}
               </Text>
             </Pressable>
+          </View>
+
+          <View style={styles.effortsBlock}>
+            <View style={styles.rowBetween}>
+              <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>
+                支持推理档位（可选，可点选或逗号手填/粘贴；留空为未知）
+              </Text>
+              {manualDraft.reasoningEfforts !== undefined &&
+              manualDraft.reasoningEfforts.length === 0 &&
+              !manualDraft.reasoningEffortsText.trim() ? (
+                <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>
+                  已明确无可选档位
+                </Text>
+              ) : null}
+              {manualDraft.reasoningEfforts !== undefined ||
+              manualDraft.reasoningEffortsText.trim().length > 0 ? (
+                <Pressable
+                  testID="pcc-manual-efforts-clear"
+                  accessibilityRole="button"
+                  onPress={() =>
+                    onChangeManualDraft({
+                      ...manualDraft,
+                      reasoningEfforts: undefined,
+                      reasoningEffortsText: "",
+                    })
+                  }
+                  style={[styles.chip, { backgroundColor: theme.colors.surface2 }]}
+                >
+                  <Text style={[styles.chipText, { color: theme.colors.foregroundMuted }]}>清空档位</Text>
+                </Pressable>
+              ) : null}
+            </View>
+            <View style={styles.actionRow}>
+              {REASONING_EFFORT_ORDER.map((effort) => {
+                const active = Boolean(manualDraft.reasoningEfforts?.includes(effort));
+                return (
+                  <Pressable
+                    key={effort}
+                    testID={`pcc-manual-effort-${effort}`}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: active }}
+                    aria-checked={active}
+                    onPress={() => toggleManualEffort(effort)}
+                    style={[
+                      styles.chip,
+                      {
+                        backgroundColor: active ? derived.tintAccent : theme.colors.surface2,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        { color: active ? theme.colors.accent : theme.colors.foregroundMuted },
+                      ]}
+                    >
+                      {effort}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <TextInput
+              testID="pcc-manual-reasoning-efforts-input"
+              value={manualDraft.reasoningEffortsText}
+              onChangeText={(text) =>
+                onChangeManualDraft(updateManualReasoningEffortsText(manualDraft, text))
+              }
+              placeholder="未知；例如 low, medium, high, xhigh"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                styles.compactInput,
+                {
+                  borderColor: derived.borderSubtle,
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface0,
+                },
+              ]}
+            />
           </View>
 
           {manualError ? (
@@ -707,6 +799,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     padding: PCC_SPACING.sm,
     gap: 3,
+  },
+  effortsBlock: {
+    gap: 5,
   },
   twoColRow: { flexDirection: "row", alignItems: "flex-start", gap: PCC_SPACING.sm },
   threeColRow: { flexDirection: "row", alignItems: "flex-start", gap: PCC_SPACING.sm },

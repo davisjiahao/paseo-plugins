@@ -293,6 +293,16 @@ export const ProviderProtocolSchema = z.enum(["openai_chat", "openai_responses",
 export const ProviderPathModeSchema = z.enum(["legacy", "base-relative"]); // PQS-01：上游路径拼接约定
 export const ProviderCredentialModeSchema = z.enum(["protocol-default", "bearer", "loopback-none"]); // PQS-01：上游鉴权约定
 export const ProviderModelModalitySchema = z.enum(["text", "image", "audio", "video", "pdf"]); // PQS-02：明确支持的输入输出模态白名单
+export const ProviderModelReasoningEffortSchema = z.enum([ // 逐模型支持的思考强度档位枚举（与上游/Magpie 7 档对齐）
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+export const ProviderModelMetadataSourceSchema = z.enum(["upstream", "catalog", "alias"]); // 逐模型元数据来源标记（只读增强区分上游/精确目录/别名去后缀补全）
 export const PositiveSafeIntSchema = z.number().refine( // PQS-02：Token 限制仅允许正安全整数
   (value) => Number.isSafeInteger(value) && value > 0,
   "Token 限制必须为正安全整数",
@@ -301,7 +311,7 @@ export const PositiveSafeIntSchema = z.number().refine( // PQS-02：Token 限制
 export const ProviderModelCapabilitiesSchema = z.object({ // PQS-02：明确可映射的逐模型能力标记（缺省与 false 各自保留）
   imageInput: z.boolean().optional(),
   reasoning: z.boolean().optional(),
-  reasoningEfforts: z.array(z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])).optional(), // 模型实际支持的推理强度；缺省为未知，[] 为无可选档位
+  reasoningEfforts: z.array(ProviderModelReasoningEffortSchema).optional(), // 模型实际支持的推理强度；缺省为未知，[] 为无可选档位
   toolCalling: z.boolean().optional(),
   inputModalities: z.array(ProviderModelModalitySchema).optional(),
   outputModalities: z.array(ProviderModelModalitySchema).optional(),
@@ -314,9 +324,13 @@ export const ProviderModelMetadataSchema = z.object({ // PQS-02：逐模型元�
   maxInputTokens: PositiveSafeIntSchema.optional(),
   maxOutputTokens: PositiveSafeIntSchema.optional(),
   capabilities: ProviderModelCapabilitiesSchema.optional(),
+  metadataSource: ProviderModelMetadataSourceSchema.optional(),
+  resolvedFromModelId: z.string().trim().min(1).optional(),
 });
 
 export type ProviderModelModality = z.infer<typeof ProviderModelModalitySchema>;
+export type ProviderModelReasoningEffort = z.infer<typeof ProviderModelReasoningEffortSchema>;
+export type ProviderModelMetadataSource = z.infer<typeof ProviderModelMetadataSourceSchema>;
 export type ProviderModelCapabilities = z.infer<typeof ProviderModelCapabilitiesSchema>;
 export type ProviderModelMetadata = z.infer<typeof ProviderModelMetadataSchema>;
 
@@ -347,7 +361,8 @@ export const UpstreamAccountViewSchema = z.object({ // 脱敏后的上游账号�
   cooldownUntil: z.number().int().nullable(),
   credentialEpoch: z.number().int().nonnegative(),
   models: z.array(z.string()).default([]),
-  modelMetadata: z.array(ProviderModelMetadataSchema).default([]), // PQS-02：逐模型元数据只读视图
+  modelMetadata: z.array(ProviderModelMetadataSchema).default([]), // 账号编辑草稿只读取已配置的元数据
+  resolvedModelMetadata: z.array(ProviderModelMetadataSchema).optional(), // 含目录补全的展示值，不参与保存
 });
 
 export const RoutingStrategySchema = z.enum(["priority", "weighted", "round_robin", "lowest_latency"]); // 路由组选路策略
@@ -529,6 +544,7 @@ export const providersDiscoverModelsRpc = defineRpc({ // PQS-02：只读拉取�
     z.object({
       ok: z.literal(true),
       models: z.array(ProviderModelMetadataSchema),
+      resolvedModelMetadata: z.array(ProviderModelMetadataSchema).optional(), // 展示与勾选分开，models 保持上游原值
       truncated: z.boolean(),
     }),
     z.object({

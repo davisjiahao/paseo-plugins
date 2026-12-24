@@ -71,7 +71,7 @@ import { createOAuthPoller, type OAuthPollerSnapshot } from "./oauth-poller"; //
 import {
   applyBaseUrlChangeToEditorState,
   applyCustomModeToDraft,
-  applyManualModelMetadataToDraft,
+  applyManualEditorDraft,
   applyModeChangeToEditorState,
   applyPresetVariantToEditorState,
   buildDiscoverModelsPayload,
@@ -81,8 +81,10 @@ import {
   discardUnappliedManualDraft,
   hasFormTargetChanged,
   mergeDiscoveredModelsIntoDraft,
+  openManualModelEditorState,
   prepareAccountUpsertFromEditorState,
-  toggleDiscoveredModelSelection,
+  toggleDiscoveredModelInEditorState,
+  updateManualModelDraftInEditorState,
   type AccountEditorState,
   type AccountFormDraft,
   type AccountTargetBaseline,
@@ -100,15 +102,21 @@ import {
   filterAggregatedCards,
   filterVendorGroupsByCardPredicate,
   finishQuotaRequest,
+  formatShortProtocolTag,
   groupAccountsByVendor,
   isAccountHealthy,
   isAccountNeedsAttention,
   MAX_QUOTA_BATCH_SIZE,
   resolveAggregatedCardQuota,
+  resolveMasterDetailPaneMode,
+  resolveMasterNavQuotaBadge,
+  resolveSelectedAccountCard,
+  sortAccounts,
   type AccountFilterCategory,
+  type AccountSortMode,
   type AccountView,
   type AggregatedAccountCard,
-} from "./providers-grouping"; // 引入厂商归组、账号主卡聚合、额度保护与同步/删号纯函数
+} from "./providers-grouping"; // 引入厂商归组、账号主卡聚合、主从选态、额度保护与同步/删号纯函数
 import {
   createEditRouteGroupDraft,
   createEmptyRouteGroupDraft,
@@ -194,14 +202,12 @@ function formatTestGroupToastReason(reason: string): string {
   }
 }
 
-function chunkItems<T>(items: readonly T[], cols: number): T[][] { // 将列表按列数切分为规整行，确保末行不拉伸走形
-  if (cols <= 1) return items.map((item) => [item]);
-  const rows: T[][] = [];
-  for (let i = 0; i < items.length; i += cols) {
-    rows.push(items.slice(i, i + cols));
-  }
-  return rows;
-}
+const SORT_OPTIONS: readonly { value: AccountSortMode; label: string }[] = [
+  { value: "default", label: "默认" },
+  { value: "status", label: "状态" },
+  { value: "name", label: "名称" },
+  { value: "models", label: "模型数" },
+];
 
 export function ProvidersTab({
   theme,
@@ -213,7 +219,8 @@ export function ProvidersTab({
 }: ClientTabProps) {
   const { width: windowWidth } = useWindowDimensions();
   const isCompact = isCompactViewport(layout, windowWidth);
-  const isWideDesktop = !isCompact && windowWidth >= 1050; // 宽>=1050 时聚合卡双列，窄屏单列
+  const isWideDesktop = !isCompact && windowWidth >= 1050; // 宽>=1050 时左侧固定 320px 分组导航
+  const isSplitPane = !isCompact && windowWidth >= 900; // >=900 启用主从双栏，<900 切换窄屏列表→详情→返回
   const derived = useMemo(() => derivePccTheme(theme), [theme]);
   const toast = useToast();
 
@@ -238,8 +245,11 @@ export function ProvidersTab({
   const [activeSubTab, setActiveSubTab] = useState<ProvidersSubTab>("accounts");
   const [searchQuery, setSearchQuery] = useState("");
   const [accountCategory, setAccountCategory] = useState<AccountFilterCategory>("all");
-  const [viewMode, setViewMode] = useState<AccountsViewMode>("grouped"); // 默认开启按厂商分组视图
-  const [collapsedVendors, setCollapsedVendors] = useState<ReadonlySet<string>>(() => new Set());
+  const [sortBy, setSortBy] = useState<AccountSortMode>("default");
+  const [viewMode, setViewMode] = useState<AccountsViewMode>("grouped"); // 默认左栏按厂商分组，可切平铺排序
+  const [selectedCardKey, setSelectedCardKey] = useState<string | null>(null);
+  const [selectedAnchorAccountId, setSelectedAnchorAccountId] = useState<string | null>(null);
+  const [narrowDetailOpen, setNarrowDetailOpen] = useState(false);
 
   const loadSeqRef = useRef(0);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -273,6 +283,7 @@ export function ProvidersTab({
   const [accountSubmitting, setAccountSubmitting] = useState(false);
   const discoveryGuardRef = useRef(createDiscoveryRequestGuard());
   const [discoveredModels, setDiscoveredModels] = useState<ProviderModelMetadata[] | null>(null);
+  const [discoveredDisplayModels, setDiscoveredDisplayModels] = useState<ProviderModelMetadata[] | null>(null);
   const [discoveryTruncated, setDiscoveryTruncated] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
@@ -482,9 +493,10 @@ export function ProvidersTab({
   const attentionTotal = useMemo(() => accounts.filter(isAccountNeedsAttention).length, [accounts]);
   const oauthAccountCount = useMemo(() => accounts.filter((a) => a.authType === "oauth").length, [accounts]);
 
-  // 先基于全量 accounts 聚合完整主卡，再按搜索/筛选条件过滤整张主卡，确保编辑/删除始终包含完整 members
-  const allVendorGroups = useMemo(() => groupAccountsByVendor(accounts), [accounts]);
-  const allFlatAggregatedCards = useMemo(() => aggregateAccountsIntoCards(accounts), [accounts]);
+  // 先按 sortBy 排序再基于全量 accounts 聚合完整主卡，再按搜索/筛选过滤整张主卡，确保编辑/删除始终包含完整 members
+  const orderedAccounts = useMemo(() => sortAccounts(accounts, sortBy), [accounts, sortBy]);
+  const allVendorGroups = useMemo(() => groupAccountsByVendor(orderedAccounts), [orderedAccounts]);
+  const allFlatAggregatedCards = useMemo(() => aggregateAccountsIntoCards(orderedAccounts), [orderedAccounts]);
   const searchedAccountIds = useMemo(
     () => new Set(filterAccountsBySearch(accounts, searchQuery).map((a) => a.accountId)),
     [accounts, searchQuery],
@@ -507,35 +519,61 @@ export function ProvidersTab({
     [allFlatAggregatedCards, matchesFilteredMember],
   );
 
+  // 当前左栏展示序下的全量可见主卡（用于默认首选、删除/筛选/刷新不串号）
+  const visibleOrderedCards = useMemo(
+    () => (viewMode === "grouped" ? vendorGroups.flatMap((g) => g.aggregatedAccounts) : flatAggregatedCards),
+    [flatAggregatedCards, vendorGroups, viewMode],
+  );
+  const selectedCard = useMemo(
+    () => resolveSelectedAccountCard(visibleOrderedCards, selectedCardKey, selectedAnchorAccountId),
+    [selectedAnchorAccountId, selectedCardKey, visibleOrderedCards],
+  );
+  const selectedVendorGroup = useMemo(
+    () =>
+      selectedCard
+        ? allVendorGroups.find((g) => g.aggregatedAccounts.some((c) => c.cardKey === selectedCard.cardKey))
+        : undefined,
+    [allVendorGroups, selectedCard],
+  );
+
+  // 同步当前有效选态，确保删除/筛选/更名后锚点始终指向实际存在账号，且窄屏空态自动退回列表
+  useEffect(() => {
+    if (!selectedCard) {
+      if (narrowDetailOpen) setNarrowDetailOpen(false);
+      return;
+    }
+    if (selectedCardKey !== selectedCard.cardKey) {
+      setSelectedCardKey(selectedCard.cardKey);
+    }
+    const anchorStillInCard =
+      selectedAnchorAccountId !== null &&
+      selectedCard.members.some((m) => m.accountId === selectedAnchorAccountId);
+    if (!anchorStillInCard) {
+      setSelectedAnchorAccountId(selectedCard.primary.accountId);
+    }
+  }, [narrowDetailOpen, selectedAnchorAccountId, selectedCard, selectedCardKey]);
+
+  const handleSelectNavCard = useCallback(
+    (card: AggregatedAccountCard) => {
+      setSelectedCardKey(card.cardKey);
+      setSelectedAnchorAccountId(card.primary.accountId);
+      if (!isSplitPane) {
+        setNarrowDetailOpen(true);
+      }
+    },
+    [isSplitPane],
+  );
+
   const filteredGroups = useMemo(
     () => filterRoutingGroupsBySearch(groups, accountsById, searchQuery),
     [accountsById, groups, searchQuery],
   );
 
-  const allGroupsCollapsed = useMemo(
-    () => vendorGroups.length > 0 && vendorGroups.every((g) => collapsedVendors.has(g.vendorKey)),
-    [collapsedVendors, vendorGroups],
-  );
-
-  const toggleVendorCollapsed = useCallback((vendorKey: string) => {
-    setCollapsedVendors((prev) => {
-      const next = new Set(prev);
-      if (next.has(vendorKey)) {
-        next.delete(vendorKey);
-      } else {
-        next.add(vendorKey);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleToggleCollapseAll = useCallback(() => {
-    if (allGroupsCollapsed) {
-      setCollapsedVendors(new Set());
-    } else {
-      setCollapsedVendors(new Set(vendorGroups.map((g) => g.vendorKey)));
-    }
-  }, [allGroupsCollapsed, vendorGroups]);
+  const paneMode = resolveMasterDetailPaneMode({
+    isSplitPane,
+    narrowDetailOpen,
+    selectedCard,
+  });
 
   const targetChangedWhileEditing = useMemo(
     () => Boolean(editingAccountId && editingBaseline && hasFormTargetChanged(editingBaseline, formDraft)),
@@ -547,6 +585,7 @@ export function ProvidersTab({
     setDiscovering(false);
     if (clearResults) {
       setDiscoveredModels(null);
+      setDiscoveredDisplayModels(null);
       setDiscoveryTruncated(false);
       setDiscoveryError(null);
     }
@@ -693,7 +732,9 @@ export function ProvidersTab({
         setDiscoveryError(`[${res.code}] ${res.message}`);
         return;
       }
+      // 展示侧优先 res.resolvedModelMetadata ?? res.models；草稿合并与勾选严格只吃原始 res.models
       setDiscoveredModels(res.models);
+      setDiscoveredDisplayModels(res.resolvedModelMetadata ?? res.models);
       setDiscoveryTruncated(res.truncated);
       setFormDraft((prev) => mergeDiscoveredModelsIntoDraft(prev, res.models));
     } catch (err) {
@@ -716,15 +757,19 @@ export function ProvidersTab({
 
   const handleToggleDiscoveredModel = useCallback(
     (model: ProviderModelMetadata, selected: boolean) => {
-      setFormDraft((prev) => toggleDiscoveredModelSelection(prev, model, selected));
+      setEditorState((prev) => {
+        const nextState = toggleDiscoveredModelInEditorState(prev, model, selected);
+        editorStateRef.current = nextState;
+        return nextState;
+      });
       setAccountFormError(null);
     },
-    [setFormDraft],
+    [],
   );
 
   const handleApplyManualModel = useCallback(() => {
     const current = editorStateRef.current;
-    const applied = applyManualModelMetadataToDraft(current.draft, current.manualDraft);
+    const applied = applyManualEditorDraft(current);
     if (!applied.ok) {
       const errState: AccountEditorState = { ...current, manualError: applied.message };
       editorStateRef.current = errState;
@@ -735,7 +780,9 @@ export function ProvidersTab({
       ...current,
       draft: applied.draft,
       manualDraft: createEmptyManualModelDraft(),
+      manualPrefill: undefined,
       manualError: null,
+      manualPrefilledUnmodified: false,
     };
     editorStateRef.current = nextState;
     setEditorState(nextState);
@@ -745,24 +792,7 @@ export function ProvidersTab({
   const handleEditModelMetadata = useCallback((modelId: string) => {
     const current = editorStateRef.current;
     const existing = current.draft.modelMetadataMap[modelId];
-    const nextState: AccountEditorState = {
-      ...current,
-      manualOpen: true,
-      manualError: null,
-      manualDraft: {
-        id: modelId,
-        displayName: existing?.displayName ?? "",
-        contextWindowText: existing?.contextWindow !== undefined ? String(existing.contextWindow) : "",
-        maxInputTokensText: existing?.maxInputTokens !== undefined ? String(existing.maxInputTokens) : "",
-        maxOutputTokensText: existing?.maxOutputTokens !== undefined ? String(existing.maxOutputTokens) : "",
-        imageInput: existing?.capabilities?.imageInput,
-        reasoning: existing?.capabilities?.reasoning,
-        reasoningEffortsText: existing?.capabilities?.reasoningEfforts?.join(", ") ?? "",
-        toolCalling: existing?.capabilities?.toolCalling,
-        inputModalities: existing?.capabilities?.inputModalities,
-        outputModalities: existing?.capabilities?.outputModalities,
-      },
-    };
+    const nextState = openManualModelEditorState(current, modelId, existing);
     editorStateRef.current = nextState;
     setEditorState(nextState);
   }, []);
@@ -777,26 +807,13 @@ export function ProvidersTab({
       editorState: current,
     });
     if (!prepared.ok) {
-      if (prepared.manualError || prepared.nextDraft) {
-        const nextState: AccountEditorState = {
-          ...current,
-          ...(prepared.nextDraft ? { draft: prepared.nextDraft } : {}),
-          ...(prepared.manualError ? { manualError: prepared.manualError } : {}),
-        };
+      if (prepared.manualError) {
+        const nextState = { ...current, manualError: prepared.manualError };
         editorStateRef.current = nextState;
         setEditorState(nextState);
       }
       setAccountFormError(prepared.message);
       return;
-    }
-    if (prepared.nextDraft !== current.draft) {
-      const nextState: AccountEditorState = {
-        ...current,
-        draft: prepared.nextDraft,
-        manualError: null,
-      };
-      editorStateRef.current = nextState;
-      setEditorState(nextState);
     }
 
     const targetChanged = Boolean(editingBaseline && hasFormTargetChanged(editingBaseline, current.draft));
@@ -836,6 +853,8 @@ export function ProvidersTab({
       } else {
         toast.show(`已保存账号 ${res.account.label}（${res.account.maskedSecret}）`, { variant: "success" });
       }
+      setSelectedAnchorAccountId(res.account.accountId);
+      setSelectedCardKey(null);
       handleCloseAccountModal();
       await refreshProviders();
       onRefreshRuntime();
@@ -857,11 +876,12 @@ export function ProvidersTab({
   ]);
 
   const handleStartEditAccount = useCallback(
-    (card: AggregatedAccountCard, specificMember?: AccountView) => {
+    (card: AggregatedAccountCard, specificMember?: AccountView, editModelId?: string) => {
       const acct = specificMember ?? card.primary;
       invalidateDiscovery(true);
       const pathMode: ProviderPathMode = acct.pathMode ?? "legacy";
       const credentialMode: ProviderCredentialMode = acct.credentialMode ?? "protocol-default";
+      // 严禁读 acct.resolvedModelMetadata 进编辑草稿，必须始终使用原始 acct.modelMetadata
       const initialMetadataMap: Record<string, ProviderModelMetadata> = {};
       for (const item of acct.modelMetadata ?? []) {
         initialMetadataMap[item.id] = item;
@@ -878,7 +898,8 @@ export function ProvidersTab({
         credentialMode,
       });
       labelAutoFilledRef.current = false;
-      const editState: AccountEditorState = {
+      const baseEditState: AccountEditorState = {
+        ...createEmptyAccountEditorState(),
         draft: {
           presetId: null,
           variantId: null,
@@ -892,10 +913,10 @@ export function ProvidersTab({
           modelMetadataMap: initialMetadataMap,
           baselineMetadataIds: Object.keys(initialMetadataMap),
         },
-        manualOpen: false,
-        manualDraft: createEmptyManualModelDraft(),
-        manualError: null,
       };
+      const editState = editModelId
+        ? openManualModelEditorState(baseEditState, editModelId, initialMetadataMap[editModelId])
+        : baseEditState;
       editorStateRef.current = editState;
       setEditorState(editState);
       setAccountFormError(null);
@@ -945,6 +966,17 @@ export function ProvidersTab({
       }
     },
     [testAccount, toast],
+  );
+
+  // 仅响应用户显式点击「探测全部」，绝不自动触发付费探测
+  const handleProbeAllCardMembers = useCallback(
+    async (card: AggregatedAccountCard) => {
+      const targets = card.members.filter((m) => !m.needsCredentials);
+      for (const member of targets) {
+        await handleTestAccount(member);
+      }
+    },
+    [handleTestAccount],
   );
 
   const handleRequestDeleteAccount = useCallback(
@@ -1369,7 +1401,7 @@ export function ProvidersTab({
                   <Pressable
                     testID="pcc-providers-view-grouped"
                     accessibilityRole="button"
-                    accessibilityLabel="按厂商分组视图"
+                    accessibilityLabel="按厂商分组导航"
                     accessibilityState={{ selected: viewMode === "grouped" }}
                     onPress={() => setViewMode("grouped")}
                     style={[
@@ -1390,7 +1422,7 @@ export function ProvidersTab({
                   <Pressable
                     testID="pcc-providers-view-flat"
                     accessibilityRole="button"
-                    accessibilityLabel="平铺网格视图"
+                    accessibilityLabel="平铺排序导航"
                     accessibilityState={{ selected: viewMode === "flat" }}
                     onPress={() => setViewMode("flat")}
                     style={[
@@ -1408,6 +1440,41 @@ export function ProvidersTab({
                       color={viewMode === "flat" ? theme.colors.foreground : theme.colors.foregroundMuted}
                     />
                   </Pressable>
+                </View>
+
+                <View style={[styles.sortGroup, { backgroundColor: theme.colors.surface2 }]}>
+                  {SORT_OPTIONS.map((opt) => {
+                    const active = sortBy === opt.value;
+                    return (
+                      <Pressable
+                        key={opt.value}
+                        testID={`pcc-providers-sort-${opt.value}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => setSortBy(opt.value)}
+                        style={[
+                          styles.sortBtn,
+                          active && {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: derived.borderSubtle,
+                            borderWidth: 1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.sortBtnText,
+                            {
+                              color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                              fontWeight: active ? PCC_FONT_WEIGHT.semibold : PCC_FONT_WEIGHT.medium,
+                            },
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                 </View>
               </View>
             ) : null}
@@ -1546,21 +1613,13 @@ export function ProvidersTab({
             ) : null}
           </View>
 
-          {activeSubTab === "accounts" && viewMode === "grouped" && vendorGroups.length > 0 ? (
+          {activeSubTab === "accounts" && visibleOrderedCards.length > 0 ? (
             <View style={styles.subMetaRight}>
               <Text style={[styles.metaCaption, { color: theme.colors.foregroundMuted }]}>
-                按厂商分组 · {vendorGroups.length} 组
+                {viewMode === "grouped"
+                  ? `按厂商分组 · ${vendorGroups.length} 组 · ${visibleOrderedCards.length} 账号`
+                  : `平铺导航 · ${visibleOrderedCards.length} 账号`}
               </Text>
-              <Pressable
-                testID="pcc-providers-collapse-all-btn"
-                accessibilityRole="button"
-                onPress={handleToggleCollapseAll}
-                style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
-              >
-                <Text style={[styles.collapseLink, { color: theme.colors.foreground }]}>
-                  {allGroupsCollapsed ? "全部展开" : "全部收起"}
-                </Text>
-              </Pressable>
             </View>
           ) : null}
         </View>
@@ -1601,10 +1660,10 @@ export function ProvidersTab({
         />
       ) : null}
 
-      {/* 2. 分段一：上游账号（默认按厂商折叠分组，支持一键切回平铺） */}
+      {/* 2. 分段一：上游账号（方案 A · Magpie 主从双栏，宽屏左 320px 导航 + 右弹性详情，窄屏列表→详情→返回） */}
       {!initialLoading && activeSubTab === "accounts" ? (
         <View testID="pcc-providers-accounts-section" style={styles.sectionWrap}>
-          {flatAggregatedCards.length === 0 ? (
+          {visibleOrderedCards.length === 0 ? (
             <EmptyState
               theme={theme}
               icon={accounts.length === 0 ? "KeyRound" : "SearchX"}
@@ -1626,141 +1685,270 @@ export function ProvidersTab({
                     : undefined
               }
             />
-          ) : viewMode === "grouped" ? (
-            <View style={styles.vendorGroupsList}>
-              {vendorGroups.map((vendor) => {
-                const isCollapsed = collapsedVendors.has(vendor.vendorKey);
-                const cols = isWideDesktop ? 2 : 1;
-                const rows = chunkItems(vendor.aggregatedAccounts, cols);
-                const firstProto = vendor.accounts[0]?.protocol;
-                const monogramAccent = getProtocolAccent(
-                  derived,
-                  firstProto === "gemini" ? "gemini_native" : firstProto,
-                );
-                const healthTone: SemanticTone = vendor.attentionCount === 0 ? "success" : "warning";
-                const healthTint = getToneTint(derived, healthTone);
-
-                return (
-                  <View
-                    key={vendor.vendorKey}
-                    testID={`pcc-vendor-group-${vendor.vendorKey}`}
-                    style={styles.vendorGroup}
-                  >
-                    <Pressable
-                      testID={`pcc-vendor-group-header-${vendor.vendorKey}`}
-                      accessibilityRole="button"
-                      accessibilityState={{ expanded: !isCollapsed }}
-                      onPress={() => toggleVendorCollapsed(vendor.vendorKey)}
-                      style={({ pressed }) => [
-                        styles.groupHeader,
-                        { opacity: pressed ? 0.78 : 1 },
-                      ]}
-                    >
-                      <View style={styles.groupHeaderLeft}>
-                        <Icon
-                          name={isCollapsed ? "ChevronRight" : "ChevronDown"}
-                          size={14}
-                          color={theme.colors.foregroundMuted}
-                        />
-                        <View style={[styles.monogram, { backgroundColor: monogramAccent.bg }]}>
-                          <Text style={[styles.monogramText, { color: monogramAccent.fg }]}>
-                            {vendor.monogram}
-                          </Text>
-                        </View>
-                        <Text numberOfLines={1} style={[styles.groupName, { color: theme.colors.foreground }]}>
-                          {vendor.displayName}
-                        </Text>
-                        {vendor.host ? (
-                          <Text numberOfLines={1} style={[styles.groupDomain, { color: theme.colors.foregroundMuted }]}>
-                            {vendor.host}
-                          </Text>
-                        ) : null}
-                        <View style={[styles.groupCountPill, { backgroundColor: theme.colors.surface2 }]}>
-                          <Text style={[styles.groupCountText, { color: theme.colors.foregroundMuted }]}>
-                            {vendor.aggregatedAccounts.length} 个账号 · {vendor.accounts.length} 个协议
-                            {vendor.isInternalGateway ? " · 内部网关" : ""}
-                          </Text>
-                        </View>
-                      </View>
-
-                      <View style={styles.groupHeaderRight}>
-                        <View style={[styles.healthDot, { backgroundColor: healthTint.dot }]} />
-                        <Text style={[styles.groupHealthText, { color: theme.colors.foregroundMuted }]}>
-                          {vendor.attentionCount === 0
-                            ? vendor.accounts.length > 1
-                              ? "全部正常"
-                              : "正常"
-                            : `${vendor.healthyCount} 正常 · ${vendor.attentionCount} 待关注`}
-                        </Text>
-                      </View>
-                    </Pressable>
-
-                    {!isCollapsed ? (
-                      <View style={styles.gridRows}>
-                        {rows.map((row, rowIdx) => (
-                          <View key={`${vendor.vendorKey}-row-${rowIdx}`} style={styles.gridRow}>
-                            {row.map((card) => (
-                              <AccountCard
-                                key={card.cardKey}
-                                theme={theme}
-                                card={card}
-                                grouped
-                                probeResults={testResults}
-                                quota={resolveAggregatedCardQuota(card, quotasByAccountId)}
-                                quotaLoading={loadingQuotaCardKeys.has(card.cardKey)}
-                                style={styles.gridCell}
-                                onRefreshQuota={handleRefreshCardQuota}
-                                onToggleEnabled={(item) => {
-                                  void handleToggleAccount(item);
-                                }}
-                                onProbe={(item) => {
-                                  void handleTestAccount(item);
-                                }}
-                                onEdit={handleStartEditAccount}
-                                onDelete={handleRequestDeleteAccount}
-                              />
-                            ))}
-                            {row.length < cols
-                              ? Array.from({ length: cols - row.length }).map((_, spacerIdx) => (
-                                  <View key={`spacer-${spacerIdx}`} style={styles.gridCell} />
-                                ))
-                              : null}
-                          </View>
-                        ))}
-                      </View>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </View>
           ) : (
-            <View style={styles.gridRows}>
-              {chunkItems(flatAggregatedCards, isWideDesktop ? 2 : 1).map((row, rowIdx) => (
-                <View key={`flat-row-${rowIdx}`} style={styles.gridRow}>
-                  {row.map((card) => (
-                    <AccountCard
-                      key={card.cardKey}
-                      theme={theme}
-                      card={card}
-                      grouped={false}
-                      probeResults={testResults}
-                      quota={resolveAggregatedCardQuota(card, quotasByAccountId)}
-                      quotaLoading={loadingQuotaCardKeys.has(card.cardKey)}
-                      style={styles.gridCell}
-                      onRefreshQuota={handleRefreshCardQuota}
-                      onToggleEnabled={(item) => {
-                        void handleToggleAccount(item);
-                      }}
-                      onProbe={(item) => {
-                        void handleTestAccount(item);
-                      }}
-                      onEdit={handleStartEditAccount}
-                      onDelete={handleRequestDeleteAccount}
-                    />
-                  ))}
-                  {isWideDesktop && row.length < 2 ? <View style={styles.gridCell} /> : null}
+            <View
+              testID="pcc-accounts-master-detail"
+              style={[
+                styles.masterDetailShell,
+                paneMode === "split" ? styles.masterDetailSplit : styles.masterDetailSingle,
+                { borderColor: derived.borderSubtle, backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              {/* 左侧分组导航栏（宽屏常显 320px；窄屏列表态全宽） */}
+              {paneMode === "split" || paneMode === "list" ? (
+                <View
+                  testID="pcc-accounts-master-pane"
+                  style={[
+                    styles.masterPane,
+                    paneMode === "split"
+                      ? [
+                          isWideDesktop ? styles.masterPaneWide : styles.masterPaneMedium,
+                          { borderRightWidth: 1, borderRightColor: derived.borderSubtle },
+                        ]
+                      : styles.masterPaneFull,
+                    { backgroundColor: derived.surfaceCard },
+                  ]}
+                >
+                  <View style={styles.masterNavBody}>
+                    {viewMode === "grouped" ? (
+                      vendorGroups.map((vendor) => (
+                        <View
+                          key={vendor.vendorKey}
+                          testID={`pcc-vendor-group-${vendor.vendorKey}`}
+                          style={styles.navVendorGroup}
+                        >
+                          <View
+                            testID={`pcc-vendor-group-header-${vendor.vendorKey}`}
+                            style={styles.navVendorHead}
+                          >
+                            <Text numberOfLines={1} style={[styles.navVendorName, { color: theme.colors.foregroundMuted }]}>
+                              {vendor.displayName}
+                            </Text>
+                            <Text numberOfLines={1} style={[styles.navVendorHost, { color: theme.colors.foregroundMuted }]}>
+                              {vendor.isInternalGateway
+                                ? `${vendor.aggregatedAccounts.length} 账号 · 内部`
+                                : vendor.host || `${vendor.aggregatedAccounts.length} 账号`}
+                            </Text>
+                          </View>
+
+                          {vendor.aggregatedAccounts.map((card) => {
+                            const isSelected = selectedCard?.cardKey === card.cardKey;
+                            const cardQuota = resolveAggregatedCardQuota(card, quotasByAccountId);
+                            const navQuota = resolveMasterNavQuotaBadge(cardQuota);
+                            const statusTone: SemanticTone =
+                              card.attentionCount === 0
+                                ? "success"
+                                : card.members.some((m) => m.state === "auth_expired")
+                                  ? "danger"
+                                  : card.healthyCount === 0 && card.members.every((m) => m.disabled && !m.needsCredentials)
+                                    ? "muted"
+                                    : "warning";
+                            const statusTint = getToneTint(derived, statusTone);
+                            const navQuotaTint = navQuota ? getToneTint(derived, navQuota.tone) : null;
+
+                            return (
+                              <Pressable
+                                key={card.cardKey}
+                                testID={`pcc-account-nav-${card.primary.accountId}`}
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: isSelected }}
+                                onPress={() => handleSelectNavCard(card)}
+                                style={({ pressed }) => [
+                                  styles.navItem,
+                                  {
+                                    backgroundColor: isSelected
+                                      ? derived.surfaceSelected
+                                      : pressed
+                                        ? derived.surfaceHover
+                                        : "transparent",
+                                    borderColor: isSelected ? theme.colors.accent : "transparent",
+                                  },
+                                ]}
+                              >
+                                {isSelected ? (
+                                  <View style={[styles.navSelectedBar, { backgroundColor: theme.colors.accent }]} />
+                                ) : null}
+                                <View style={styles.navRowTop}>
+                                  <View style={styles.navNameWrap}>
+                                    <View style={[styles.navStatusDot, { backgroundColor: statusTint.dot }]} />
+                                    <Text numberOfLines={1} style={[styles.navName, { color: theme.colors.foreground }]}>
+                                      {card.label}
+                                    </Text>
+                                  </View>
+                                  {navQuota && navQuotaTint ? (
+                                    <View style={[styles.navRightPill, { backgroundColor: navQuotaTint.bg }]}>
+                                      <Text style={[styles.navRightPillText, { color: navQuotaTint.fg }]}>
+                                        {navQuota.text}
+                                      </Text>
+                                    </View>
+                                  ) : (
+                                    <View style={[styles.navRightPill, { backgroundColor: theme.colors.surface2 }]}>
+                                      <Text style={[styles.navRightPillText, { color: theme.colors.foregroundMuted }]}>
+                                        {card.models.length > 0 ? `${card.models.length} 模型` : "透传"}
+                                      </Text>
+                                    </View>
+                                  )}
+                                </View>
+
+                                <View style={styles.navRowBot}>
+                                  <View style={styles.navProtoTags}>
+                                    {card.members.map((member) => {
+                                      const protoAccent = getProtocolAccent(
+                                        derived,
+                                        member.protocol === "gemini" ? "gemini_native" : member.protocol,
+                                      );
+                                      return (
+                                        <View
+                                          key={member.accountId}
+                                          style={[styles.navProtoMini, { backgroundColor: theme.colors.surface2 }]}
+                                        >
+                                          <View style={[styles.navProtoDot, { backgroundColor: protoAccent.bar }]} />
+                                          <Text style={[styles.navProtoText, { color: theme.colors.foregroundMuted }]}>
+                                            {formatShortProtocolTag(member.protocol)}
+                                          </Text>
+                                        </View>
+                                      );
+                                    })}
+                                  </View>
+                                  <Text numberOfLines={1} style={[styles.navSecretMono, { color: theme.colors.foregroundMuted }]}>
+                                    {card.maskedSecret}
+                                  </Text>
+                                </View>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      ))
+                    ) : (
+                      <View style={styles.navVendorGroup}>
+                        {flatAggregatedCards.map((card) => {
+                          const isSelected = selectedCard?.cardKey === card.cardKey;
+                          const cardQuota = resolveAggregatedCardQuota(card, quotasByAccountId);
+                          const navQuota = resolveMasterNavQuotaBadge(cardQuota);
+                          const statusTone: SemanticTone =
+                            card.attentionCount === 0
+                              ? "success"
+                              : card.members.some((m) => m.state === "auth_expired")
+                                ? "danger"
+                                : card.healthyCount === 0 && card.members.every((m) => m.disabled && !m.needsCredentials)
+                                  ? "muted"
+                                  : "warning";
+                          const statusTint = getToneTint(derived, statusTone);
+                          const navQuotaTint = navQuota ? getToneTint(derived, navQuota.tone) : null;
+
+                          return (
+                            <Pressable
+                              key={card.cardKey}
+                              testID={`pcc-account-nav-${card.primary.accountId}`}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected: isSelected }}
+                              onPress={() => handleSelectNavCard(card)}
+                              style={({ pressed }) => [
+                                styles.navItem,
+                                {
+                                  backgroundColor: isSelected
+                                    ? derived.surfaceSelected
+                                    : pressed
+                                      ? derived.surfaceHover
+                                      : "transparent",
+                                  borderColor: isSelected ? theme.colors.accent : "transparent",
+                                },
+                              ]}
+                            >
+                              {isSelected ? (
+                                <View style={[styles.navSelectedBar, { backgroundColor: theme.colors.accent }]} />
+                              ) : null}
+                              <View style={styles.navRowTop}>
+                                <View style={styles.navNameWrap}>
+                                  <View style={[styles.navStatusDot, { backgroundColor: statusTint.dot }]} />
+                                  <Text numberOfLines={1} style={[styles.navName, { color: theme.colors.foreground }]}>
+                                    {card.label}
+                                  </Text>
+                                </View>
+                                {navQuota && navQuotaTint ? (
+                                  <View style={[styles.navRightPill, { backgroundColor: navQuotaTint.bg }]}>
+                                    <Text style={[styles.navRightPillText, { color: navQuotaTint.fg }]}>
+                                      {navQuota.text}
+                                    </Text>
+                                  </View>
+                                ) : (
+                                  <View style={[styles.navRightPill, { backgroundColor: theme.colors.surface2 }]}>
+                                    <Text style={[styles.navRightPillText, { color: theme.colors.foregroundMuted }]}>
+                                      {card.models.length > 0 ? `${card.models.length} 模型` : "透传"}
+                                    </Text>
+                                  </View>
+                                )}
+                              </View>
+                              <View style={styles.navRowBot}>
+                                <View style={styles.navProtoTags}>
+                                  {card.members.map((member) => {
+                                    const protoAccent = getProtocolAccent(
+                                      derived,
+                                      member.protocol === "gemini" ? "gemini_native" : member.protocol,
+                                    );
+                                    return (
+                                      <View
+                                        key={member.accountId}
+                                        style={[styles.navProtoMini, { backgroundColor: theme.colors.surface2 }]}
+                                      >
+                                        <View style={[styles.navProtoDot, { backgroundColor: protoAccent.bar }]} />
+                                        <Text style={[styles.navProtoText, { color: theme.colors.foregroundMuted }]}>
+                                          {formatShortProtocolTag(member.protocol)}
+                                        </Text>
+                                      </View>
+                                    );
+                                  })}
+                                </View>
+                                <Text numberOfLines={1} style={[styles.navSecretMono, { color: theme.colors.foregroundMuted }]}>
+                                  {card.maskedSecret}
+                                </Text>
+                              </View>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    )}
+                  </View>
+
+                  <View style={[styles.masterFooter, { borderTopColor: derived.borderSubtle }]}>
+                    <Text style={[styles.masterFooterText, { color: theme.colors.foregroundMuted }]}>
+                      共 {visibleOrderedCards.length} 个账号 · {attentionTotal === 0 ? "全部正常" : `${attentionTotal} 待关注`}
+                    </Text>
+                    <Text style={[styles.masterFooterText, { color: theme.colors.foregroundMuted }]}>
+                      0600 Vault 托管
+                    </Text>
+                  </View>
                 </View>
-              ))}
+              ) : null}
+
+              {/* 右侧弹性详情区（宽屏常显；窄屏点击账号后进入并支持一键返回） */}
+              {(paneMode === "split" || paneMode === "detail") && selectedCard ? (
+                <View testID="pcc-accounts-detail-pane" style={styles.detailPane}>
+                  <AccountCard
+                    theme={theme}
+                    card={selectedCard}
+                    grouped={viewMode === "grouped"}
+                    isInternalGateway={Boolean(selectedVendorGroup?.isInternalGateway)}
+                    isNarrow={paneMode === "detail"}
+                    probeResults={testResults}
+                    quota={resolveAggregatedCardQuota(selectedCard, quotasByAccountId)}
+                    quotaLoading={loadingQuotaCardKeys.has(selectedCard.cardKey)}
+                    onBack={paneMode === "detail" ? () => setNarrowDetailOpen(false) : undefined}
+                    onRefreshQuota={handleRefreshCardQuota}
+                    onToggleEnabled={(item) => {
+                      void handleToggleAccount(item);
+                    }}
+                    onProbe={(item) => {
+                      void handleTestAccount(item);
+                    }}
+                    onProbeAll={(targetCard) => {
+                      void handleProbeAllCardMembers(targetCard);
+                    }}
+                    onEdit={handleStartEditAccount}
+                    onDelete={handleRequestDeleteAccount}
+                  />
+                </View>
+              ) : null}
             </View>
           )}
         </View>
@@ -2044,6 +2232,7 @@ export function ProvidersTab({
         editorState={editorState}
         apiKeyInputRef={apiKeyInputRef}
         discoveredModels={discoveredModels}
+        discoveredDisplayModels={discoveredDisplayModels}
         discoveryTruncated={discoveryTruncated}
         discovering={discovering}
         discoveryError={discoveryError}
@@ -2096,11 +2285,7 @@ export function ProvidersTab({
         }}
         onChangeManualDraft={(next) => {
           setEditorState((prev) => {
-            const nextState: AccountEditorState = {
-              ...prev,
-              manualDraft: next,
-              manualError: prev.manualError ? null : prev.manualError,
-            };
+            const nextState = updateManualModelDraftInEditorState(prev, next);
             editorStateRef.current = nextState;
             return nextState;
           });
@@ -2265,6 +2450,183 @@ const styles = StyleSheet.create({
     borderRadius: 5,
     alignItems: "center",
     justifyContent: "center",
+  },
+  sortGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 2,
+    borderRadius: 7,
+    gap: 2,
+    flexShrink: 0,
+  },
+  sortBtn: {
+    height: 24,
+    paddingHorizontal: 7,
+    borderRadius: 5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sortBtnText: {
+    fontSize: PCC_FONT_SIZE.micro,
+  },
+  masterDetailShell: {
+    borderWidth: 1,
+    borderRadius: PCC_RADIUS.card,
+    overflow: "hidden",
+    minWidth: 0,
+  },
+  masterDetailSplit: {
+    flexDirection: "row",
+    alignItems: "stretch",
+  },
+  masterDetailSingle: {
+    flexDirection: "column",
+  },
+  masterPane: {
+    flexDirection: "column",
+    justifyContent: "space-between",
+    padding: 10,
+    gap: 12,
+  },
+  masterPaneWide: {
+    width: 320,
+    flexShrink: 0,
+  },
+  masterPaneMedium: {
+    width: 276,
+    flexShrink: 0,
+  },
+  masterPaneFull: {
+    width: "100%",
+  },
+  masterNavBody: {
+    gap: 14,
+  },
+  navVendorGroup: {
+    gap: 4,
+  },
+  navVendorHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 8,
+    paddingBottom: 2,
+    gap: 8,
+  },
+  navVendorName: {
+    fontSize: PCC_FONT_SIZE.caption,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+    flexShrink: 1,
+  },
+  navVendorHost: {
+    fontSize: PCC_FONT_SIZE.micro,
+    flexShrink: 1,
+  },
+  navItem: {
+    position: "relative",
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingVertical: 9,
+    paddingRight: 10,
+    paddingLeft: 12,
+    gap: 5,
+  },
+  navSelectedBar: {
+    position: "absolute",
+    left: 0,
+    top: 8,
+    bottom: 8,
+    width: 3,
+    borderTopRightRadius: 3,
+    borderBottomRightRadius: 3,
+  },
+  navRowTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+  },
+  navNameWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    flex: 1,
+    minWidth: 0,
+  },
+  navStatusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: PCC_RADIUS.badge,
+    flexShrink: 0,
+  },
+  navName: {
+    fontSize: PCC_FONT_SIZE.cardTitle,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+    flexShrink: 1,
+  },
+  navRightPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+    flexShrink: 0,
+  },
+  navRightPillText: {
+    fontSize: PCC_FONT_SIZE.micro,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+    fontFamily: MONO_FONT_FAMILY,
+  },
+  navRowBot: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    paddingLeft: 14,
+  },
+  navProtoTags: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 4,
+    flexShrink: 1,
+  },
+  navProtoMini: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  navProtoDot: {
+    width: 5,
+    height: 5,
+    borderRadius: PCC_RADIUS.badge,
+  },
+  navProtoText: {
+    fontSize: PCC_FONT_SIZE.micro,
+    fontWeight: PCC_FONT_WEIGHT.semibold,
+  },
+  navSecretMono: {
+    fontSize: PCC_FONT_SIZE.micro,
+    fontFamily: MONO_FONT_FAMILY,
+    flexShrink: 0,
+  },
+  masterFooter: {
+    borderTopWidth: 1,
+    paddingTop: 8,
+    paddingHorizontal: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  masterFooterText: {
+    fontSize: PCC_FONT_SIZE.micro,
+  },
+  detailPane: {
+    flex: 1,
+    minWidth: 0,
+    padding: 14,
   },
   toolbarRight: {
     flexDirection: "row",

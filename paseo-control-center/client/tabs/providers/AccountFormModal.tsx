@@ -90,6 +90,7 @@ export interface AccountFormModalProps {
   readonly editorState: AccountEditorState;
   readonly apiKeyInputRef: RefObject<NativeTextInput | null>;
   readonly discoveredModels: ProviderModelMetadata[] | null;
+  readonly discoveredDisplayModels?: ProviderModelMetadata[] | null;
   readonly discoveryTruncated: boolean;
   readonly discovering: boolean;
   readonly discoveryError: string | null;
@@ -132,6 +133,7 @@ export function AccountFormModal({
   editorState,
   apiKeyInputRef,
   discoveredModels,
+  discoveredDisplayModels,
   discoveryTruncated,
   discovering,
   discoveryError,
@@ -703,6 +705,7 @@ export function AccountFormModal({
               modelsText={formDraft.modelsText}
               modelMetadataMap={formDraft.modelMetadataMap}
               discoveredModels={discoveredModels}
+              discoveredDisplayModels={discoveredDisplayModels}
               discoveryTruncated={discoveryTruncated}
               discovering={discovering}
               discoveryError={discoveryError}

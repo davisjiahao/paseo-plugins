@@ -1,5 +1,16 @@
-import type { ProviderModelMetadata, ProviderQuotaView, UpstreamAccountViewSchema } from "../../../shared/rpc"; // 引入脱敏账号视图、逐模型元数据与额度契约
-import { formatModelCapabilities, formatTokenLimit } from "./providerPresetHelpers"; // 复用统一 Token 单位与能力文案格式化
+import type {
+  ProviderModelMetadata,
+  ProviderModelMetadataSource,
+  ProviderModelReasoningEffort,
+  ProviderQuotaView,
+  UpstreamAccountViewSchema,
+} from "../../../shared/rpc"; // 引入脱敏账号视图、逐模型元数据、推理档位与额度契约
+import {
+  formatModelCapabilities,
+  formatTokenLimit,
+  normalizeReasoningEfforts,
+  REASONING_EFFORT_ORDER,
+} from "./providerPresetHelpers"; // 复用统一 Token 单位、推理档位规范化与能力文案格式化
 import { extractDomainLabel } from "./providers-helpers"; // 复用安全 URL 域名提取函数
 
 // 改动原因：T02 新增上游账号厂商归组、分类筛选、排序与去噪元数据摘要纯函数模块；业务背景：支撑「模型与路由」默认按厂商折叠分组视图与去「未提供」噪音卡片展示；影响范围：client/tabs/providers/、tests/providers/
@@ -19,9 +30,15 @@ export interface AggregatedAccountCard { // 组内聚合后的账号主卡（底
   readonly maskedSecret: string;
   readonly members: readonly AccountView[]; // 聚合内的全部协议通道成员（保持原始相对顺序）
   readonly models: readonly string[]; // 去重汇总后的全部声明模型
-  readonly modelMetadata: readonly ProviderModelMetadata[]; // 去重汇总后的逐模型元数据
+  readonly modelMetadata: readonly ProviderModelMetadata[]; // 去重汇总后的原始配置元数据（不含目录推断）
+  readonly resolvedModelMetadata: readonly ProviderModelMetadata[]; // 展示侧汇总元数据（优先使用后端 resolvedModelMetadata）
   readonly healthyCount: number;
   readonly attentionCount: number;
+}
+
+/** 读取单账号展示用元数据（严格优先 resolvedModelMetadata，不改变原始 acct.modelMetadata） */
+export function getAccountDisplayMetadata(acct: AccountView): readonly ProviderModelMetadata[] {
+  return acct.resolvedModelMetadata ?? acct.modelMetadata ?? [];
 }
 
 export interface VendorAccountGroup { // 厂商分组视图模型
@@ -323,6 +340,7 @@ export function aggregateAccountsIntoCards(accounts: readonly AccountView[]): Ag
     const modelSet = new Set<string>();
     const models: string[] = [];
     const metaById = new Map<string, ProviderModelMetadata>();
+    const resolvedMetaById = new Map<string, ProviderModelMetadata>();
     let healthyCount = 0;
     let attentionCount = 0;
 
@@ -340,6 +358,11 @@ export function aggregateAccountsIntoCards(accounts: readonly AccountView[]): Ag
           metaById.set(meta.id, meta);
         }
       }
+      for (const resolvedMeta of getAccountDisplayMetadata(member)) {
+        if (!resolvedMetaById.has(resolvedMeta.id)) {
+          resolvedMetaById.set(resolvedMeta.id, resolvedMeta);
+        }
+      }
     }
 
     return {
@@ -353,6 +376,7 @@ export function aggregateAccountsIntoCards(accounts: readonly AccountView[]): Ag
       members,
       models,
       modelMetadata: [...metaById.values()],
+      resolvedModelMetadata: [...resolvedMetaById.values()],
       healthyCount,
       attentionCount,
     };
@@ -584,6 +608,14 @@ export function buildSiblingSyncPayloads(params: {
     if (!sibling || sibling.authType !== "api_key") continue;
     const labelChanged = sibling.label !== params.nextLabel;
     if (!labelChanged && !hasNewApiKey) continue;
+    const rawSiblingMetadata = (sibling.modelMetadata ?? []).map((entry) => ({
+      id: entry.id,
+      ...(entry.displayName ? { displayName: entry.displayName } : {}),
+      ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
+      ...(entry.maxInputTokens !== undefined ? { maxInputTokens: entry.maxInputTokens } : {}),
+      ...(entry.maxOutputTokens !== undefined ? { maxOutputTokens: entry.maxOutputTokens } : {}),
+      ...(entry.capabilities ? { capabilities: entry.capabilities } : {}),
+    }));
     payloads.push({
       accountId: sibling.accountId,
       label: params.nextLabel,
@@ -593,7 +625,7 @@ export function buildSiblingSyncPayloads(params: {
       credentialMode: sibling.credentialMode,
       ...(hasNewApiKey ? { apiKey: params.nextApiKey } : {}),
       models: [...sibling.models],
-      ...(sibling.modelMetadata.length > 0 ? { modelMetadata: [...sibling.modelMetadata] } : {}),
+      ...(rawSiblingMetadata.length > 0 ? { modelMetadata: rawSiblingMetadata } : {}),
       disabled: sibling.disabled,
     });
   }
@@ -757,4 +789,293 @@ export function finishQuotaRequest(
       delete state.inFlightForceRefreshCount[id];
     }
   }
+}
+
+// ==================== 方案 A 主从双栏选态、模型密排表与推理档位展示纯函数 ====================
+
+/**
+ * 解析当前有效的选中主卡：优先匹配仍可见的稳定账号锚点 anchorAccountId（避免聚合通道单改更名拆分异步刷新时被旧 cardKey 拉回兄弟通道）；
+ * 锚点不可见时回落匹配 selectedCardKey，仍无匹配则回落至当前可见首位，避免串号或空白详情。
+ */
+export function resolveSelectedAccountCard(
+  visibleCards: readonly AggregatedAccountCard[],
+  selectedCardKey: string | null,
+  anchorAccountId: string | null,
+): AggregatedAccountCard | null {
+  if (visibleCards.length === 0) return null;
+  if (anchorAccountId) {
+    const byAnchor = visibleCards.find((card) =>
+      card.members.some((member) => member.accountId === anchorAccountId),
+    );
+    if (byAnchor) return byAnchor;
+  }
+  if (selectedCardKey) {
+    const byKey = visibleCards.find((card) => card.cardKey === selectedCardKey);
+    if (byKey) return byKey;
+  }
+  return visibleCards[0] ?? null;
+}
+
+export type MasterDetailPaneMode = "split" | "list" | "detail";
+
+/** 根据视口分栏能力与窄屏详情开关决定当前应渲染双栏、列表还是详情 */
+export function resolveMasterDetailPaneMode(params: {
+  readonly isSplitPane: boolean;
+  readonly narrowDetailOpen: boolean;
+  readonly selectedCard: AggregatedAccountCard | null;
+}): MasterDetailPaneMode {
+  if (params.isSplitPane) return "split";
+  if (params.narrowDetailOpen && params.selectedCard) return "detail";
+  return "list";
+}
+
+export interface AccountModelDisplayRow { // 详情页逐模型密排表单行视图模型（纯展示）
+  readonly rowKey: string;
+  readonly modelId: string;
+  readonly owners: readonly AccountView[];
+  readonly primaryOwner: AccountView;
+  readonly channelScoped: boolean;
+  readonly metadata?: ProviderModelMetadata;
+  readonly contextValue?: number;
+  readonly contextIsMaxInputFallback: boolean;
+  readonly maxOutputTokens?: number;
+}
+
+function buildDisplayMetaFingerprint(meta: ProviderModelMetadata | undefined): string { // 比较同 ID 跨通道展示元数据是否一致
+  if (!meta) return "";
+  const caps = meta.capabilities;
+  return JSON.stringify([
+    meta.displayName ?? "",
+    meta.contextWindow ?? null,
+    meta.maxInputTokens ?? null,
+    meta.maxOutputTokens ?? null,
+    caps?.imageInput ?? null,
+    caps?.reasoning ?? null,
+    caps?.toolCalling ?? null,
+    caps?.inputModalities ?? null,
+    caps?.outputModalities ?? null,
+    normalizeReasoningEfforts(caps?.reasoningEfforts) ?? null,
+    meta.metadataSource ?? "",
+    meta.resolvedFromModelId ?? "",
+  ]);
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * 构建账号详情页逐模型密排表：
+ * - 遍历 card.members 的全部实际声明 models（即使无任何元数据也会展示）；
+ * - 展示字段优先读 member.resolvedModelMetadata ?? member.modelMetadata；
+ * - 多通道同 ID 若展示元数据完全一致则合行并保留全部 owners（防编辑错账号），若元数据不同则独立拆行绝不互相覆盖。
+ */
+export function buildAccountModelDisplayRows(card: AggregatedAccountCard): AccountModelDisplayRow[] {
+  interface ChannelModelEntry {
+    member: AccountView;
+    modelId: string;
+    meta?: ProviderModelMetadata;
+    fingerprint: string;
+  }
+
+  const orderedModelIds: string[] = [];
+  const entriesByModelId = new Map<string, ChannelModelEntry[]>();
+
+  for (const member of card.members) {
+    const metaMap = new Map<string, ProviderModelMetadata>();
+    for (const item of getAccountDisplayMetadata(member)) {
+      if (!metaMap.has(item.id)) metaMap.set(item.id, item);
+    }
+    const seenInMember = new Set<string>();
+    for (const rawId of member.models) {
+      const modelId = rawId.trim();
+      if (!modelId || seenInMember.has(modelId)) continue;
+      seenInMember.add(modelId);
+      const meta = metaMap.get(modelId);
+      let bucket = entriesByModelId.get(modelId);
+      if (!bucket) {
+        bucket = [];
+        entriesByModelId.set(modelId, bucket);
+        orderedModelIds.push(modelId);
+      }
+      bucket.push({
+        member,
+        modelId,
+        meta,
+        fingerprint: buildDisplayMetaFingerprint(meta),
+      });
+    }
+  }
+
+  const rows: AccountModelDisplayRow[] = [];
+  const multiChannel = card.members.length > 1;
+
+  for (const modelId of orderedModelIds) {
+    const entries = entriesByModelId.get(modelId)!;
+    const fingerprints = new Set(entries.map((e) => e.fingerprint));
+
+    if (!multiChannel || fingerprints.size === 1) {
+      const first = entries[0]!;
+      const meta = first.meta;
+      const hasContext = isPositiveSafeInt(meta?.contextWindow);
+      const hasMaxInput = isPositiveSafeInt(meta?.maxInputTokens);
+      const contextValue = hasContext ? meta!.contextWindow : hasMaxInput ? meta!.maxInputTokens : undefined;
+      const maxOutputTokens = isPositiveSafeInt(meta?.maxOutputTokens) ? meta!.maxOutputTokens : undefined;
+      rows.push({
+        rowKey: `${first.member.accountId}::${modelId}`,
+        modelId,
+        owners: entries.map((e) => e.member),
+        primaryOwner: first.member,
+        channelScoped: multiChannel && entries.length < card.members.length,
+        metadata: meta,
+        contextValue,
+        contextIsMaxInputFallback: !hasContext && hasMaxInput,
+        maxOutputTokens,
+      });
+    } else {
+      // 多通道同 ID 元数据不一致时拆行并标明所属通道，绝不互相覆盖
+      for (const entry of entries) {
+        const meta = entry.meta;
+        const hasContext = isPositiveSafeInt(meta?.contextWindow);
+        const hasMaxInput = isPositiveSafeInt(meta?.maxInputTokens);
+        const contextValue = hasContext ? meta!.contextWindow : hasMaxInput ? meta!.maxInputTokens : undefined;
+        const maxOutputTokens = isPositiveSafeInt(meta?.maxOutputTokens) ? meta!.maxOutputTokens : undefined;
+        rows.push({
+          rowKey: `${entry.member.accountId}::${modelId}`,
+          modelId,
+          owners: [entry.member],
+          primaryOwner: entry.member,
+          channelScoped: true,
+          metadata: meta,
+          contextValue,
+          contextIsMaxInputFallback: !hasContext && hasMaxInput,
+          maxOutputTokens,
+        });
+      }
+    }
+  }
+
+  return rows;
+}
+
+/** 判断推理档位是否为全 7 档占位集合（严禁将占位 7 档宣传为已验证细分档位） */
+export function isPlaceholderSevenEfforts(
+  efforts: readonly ProviderModelReasoningEffort[] | undefined,
+): boolean {
+  const normalized = normalizeReasoningEfforts(efforts);
+  return Boolean(normalized && normalized.length === REASONING_EFFORT_ORDER.length);
+}
+
+export interface FormattedReasoningEfforts {
+  readonly label: string;
+  readonly isPlaceholder: boolean;
+  readonly detail: string;
+  readonly levels: readonly ProviderModelReasoningEffort[];
+}
+
+/**
+ * 格式化逐模型支持推理档位展示文案：
+ * - 未知/空数组返回 null（界面渲染短横线，绝不推断）；
+ * - 全 7 档显式标记为待核实占位，不冒充已验证档位；
+ * - 明确声明为「支持档位」而非当前已选档位。
+ */
+export function formatReasoningEffortsDisplay(
+  efforts: readonly ProviderModelReasoningEffort[] | undefined,
+  source?: ProviderModelMetadataSource,
+): FormattedReasoningEfforts | null {
+  const normalized = normalizeReasoningEfforts(efforts);
+  if (!normalized || normalized.length === 0) return null;
+  if (normalized.length === REASONING_EFFORT_ORDER.length) {
+    const hint = source === "catalog" || source === "alias" ? "全 7 档（待核实）" : "7 档（未细分）";
+    return {
+      label: hint,
+      isPlaceholder: true,
+      detail: `支持档位占位（未细分核实，非当前已选）：${normalized.join(" / ")}`,
+      levels: normalized,
+    };
+  }
+  return {
+    label: normalized.join(" / "),
+    isPlaceholder: false,
+    detail: `支持推理档位（非当前已选）：${normalized.join(" / ")}`,
+    levels: normalized,
+  };
+}
+
+/** 轻量格式化目录/别名补全来源标识（仅 catalog / alias 展示，upstream 或未标记返回 null） */
+export function formatMetadataSourceBadge(
+  meta: Pick<ProviderModelMetadata, "metadataSource" | "resolvedFromModelId"> | undefined,
+): string | null {
+  if (!meta?.metadataSource) return null;
+  if (meta.metadataSource === "alias") {
+    return meta.resolvedFromModelId ? `按 ${meta.resolvedFromModelId} 补全` : "别名补全";
+  }
+  if (meta.metadataSource === "catalog") {
+    return meta.resolvedFromModelId ? `目录 · ${meta.resolvedFromModelId}` : "目录补全";
+  }
+  return null;
+}
+
+export interface MasterNavQuotaBadge {
+  readonly text: string;
+  readonly tone: "success" | "warning" | "danger" | "muted";
+  readonly remainingPercent?: number;
+}
+
+export function getUnsupportedQuotaTagText( // 供账号头渲染不支持/需授权时的极简小标签（替代冗长灰色占位框）
+  quota: ProviderQuotaView | undefined,
+  isInternalGateway?: boolean,
+): string | null {
+  if (!quota) return null;
+  if (quota.status === "unsupported") {
+    return isInternalGateway ? "内部网关 · 无官方额度接口" : "无官方额度接口";
+  }
+  if (quota.status === "local_auth_required") {
+    return "需本机授权查询额度";
+  }
+  return null;
+}
+
+/** 提取左侧导航项右侧紧凑额度/余额微标（不支持时返回 null，由导航项回落显示模型数） */
+export function resolveMasterNavQuotaBadge(quota: ProviderQuotaView | undefined): MasterNavQuotaBadge | null {
+  if (!quota) return null;
+  if (quota.status === "auth_error") {
+    return { text: "鉴权失败", tone: "danger" };
+  }
+  if (quota.status === "ok" || quota.status === "stale") {
+    if (quota.balances.length > 0) {
+      return {
+        text: quota.balances[0]!.formatted,
+        tone: quota.status === "stale" ? "warning" : "success",
+      };
+    }
+    if (quota.windows.length > 0) {
+      const minPct = Math.min(...quota.windows.map((w) => Math.max(0, Math.min(100, w.remainingPercent))));
+      const pctText = Number.isInteger(minPct) ? `${minPct}%` : `${minPct.toFixed(0)}%`;
+      const tone =
+        minPct <= 15 ? "danger" : minPct <= 35 || quota.status === "stale" ? "warning" : "success";
+      return { text: pctText, tone, remainingPercent: minPct };
+    }
+  }
+  return null;
+}
+
+/** 格式化短协议标签（供左侧导航紧凑胶囊使用） */
+export function formatShortProtocolTag(protocol: AccountView["protocol"]): string {
+  switch (protocol) {
+    case "openai_chat":
+      return "OpenAI";
+    case "openai_responses":
+      return "Responses";
+    case "anthropic_messages":
+      return "Anthropic";
+    case "gemini":
+      return "Gemini";
+  }
+}
+
+/** 缩短底层内部 accountId 供折叠行预览（如 acct_148f99…f2bf） */
+export function truncateInternalAccountId(accountId: string): string {
+  if (accountId.length <= 16) return accountId;
+  return `${accountId.slice(0, 11)}…${accountId.slice(-4)}`;
 }

@@ -6,11 +6,13 @@ import {
   type ProviderPathMode,
   validateProviderBaseUrl,
 } from "../../../../shared/provider-presets"; // 改动原因：复用共享 URL 安全校验避免发现与保存校验分叉；影响范围：server/modules/providers/helpers/model-discovery.ts
-import type {
-  DiscoverModelsErrorCode,
-  ProviderModelCapabilities,
-  ProviderModelMetadata,
-  ProviderModelModality,
+import {
+  type DiscoverModelsErrorCode,
+  type ProviderModelCapabilities,
+  type ProviderModelMetadata,
+  type ProviderModelModality,
+  type ProviderModelReasoningEffort,
+  ProviderModelReasoningEffortSchema,
 } from "../../../../shared/rpc";
 import type { ProviderProtocol } from "../types";
 import { buildAuthHeaders, buildUpstreamUrl } from "./upstream-request";
@@ -23,6 +25,9 @@ const DEFAULT_DISCOVERY_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_DISCOVERY_MAX_MODELS = 500;
 const ANTHROPIC_API_VERSION = "2023-06-01";
 const SUPPORTED_MODALITIES = new Set<ProviderModelModality>(["text", "image", "audio", "video", "pdf"]);
+const SUPPORTED_REASONING_EFFORTS = new Set<ProviderModelReasoningEffort>(
+  ProviderModelReasoningEffortSchema.options,
+);
 
 export interface DiscoveryLimits {
   timeoutMs?: number;
@@ -49,7 +54,7 @@ function toNonEmptyTrimmedString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function normalizeModalities(raw: unknown): ProviderModelModality[] | undefined {
+export function normalizeModalities(raw: unknown): ProviderModelModality[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const result: ProviderModelModality[] = [];
   const seen = new Set<ProviderModelModality>();
@@ -64,16 +69,29 @@ function normalizeModalities(raw: unknown): ProviderModelModality[] | undefined 
   return result.length > 0 ? result : undefined;
 }
 
+export function normalizeReasoningEfforts(raw: unknown): ProviderModelReasoningEffort[] | undefined { // 保留显式 []（已知无可选档位）与 undefined（未知）；纯非法非空数组按未知处理不伪造 []
+  if (!Array.isArray(raw)) return undefined;
+  const result: ProviderModelReasoningEffort[] = [];
+  const seen = new Set<ProviderModelReasoningEffort>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const normalized = item.trim().toLowerCase() as ProviderModelReasoningEffort;
+    if (SUPPORTED_REASONING_EFFORTS.has(normalized) && !seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  if (raw.length === 0) return [];
+  return result.length > 0 ? result : undefined;
+}
+
 function sanitizeCapabilities(raw: unknown): ProviderModelCapabilities | undefined {
   if (!isRecord(raw)) return undefined;
   const caps: ProviderModelCapabilities = {};
   if (typeof raw.imageInput === "boolean") caps.imageInput = raw.imageInput;
   if (typeof raw.reasoning === "boolean") caps.reasoning = raw.reasoning;
-  if (Array.isArray(raw.reasoningEfforts)) { // 显式数组保留为空：已知仅思考开关与未知档位语义不同
-    caps.reasoningEfforts = [...new Set(raw.reasoningEfforts.filter((level): level is NonNullable<ProviderModelCapabilities["reasoningEfforts"]>[number] =>
-      typeof level === "string" && ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level),
-    ))];
-  }
+  const reasoningEfforts = normalizeReasoningEfforts(raw.reasoningEfforts);
+  if (reasoningEfforts !== undefined) caps.reasoningEfforts = reasoningEfforts;
   if (typeof raw.toolCalling === "boolean") caps.toolCalling = raw.toolCalling;
   const inputModalities = normalizeModalities(raw.inputModalities);
   if (inputModalities) caps.inputModalities = inputModalities;
