@@ -434,6 +434,76 @@ export const GatewayEventViewSchema = z.object({ // 轻量内存态网关流水�
 });
 export type GatewayEventView = z.infer<typeof GatewayEventViewSchema>;
 
+export const QuotaWindowViewSchema = z.object({ // 单条配额窗口脱敏视图（剩余百分比、重置时间与窗口时长）
+  id: z.string().min(1),
+  label: z.string().min(1),
+  remainingPercent: z.number().min(0).max(100),
+  usedPercent: z.number().min(0).max(100),
+  resetAt: z.string().min(1).optional(),
+  windowSeconds: z.number().int().positive().optional(),
+  aside: z.boolean().optional(),
+});
+export type QuotaWindowView = z.infer<typeof QuotaWindowViewSchema>;
+
+export const QuotaBalanceItemSchema = z.object({ // 单币种余额视图（多币种分项返回，严禁求和）
+  currency: z.string().min(1),
+  amount: z.number().finite(),
+  formatted: z.string().min(1),
+  caption: z.string().optional(),
+  note: z.string().optional(),
+});
+export type QuotaBalanceItem = z.infer<typeof QuotaBalanceItemSchema>;
+
+export const ProviderQuotaStatusSchema = z.enum([ // 额度查询六态：成功/过期旧值/不支持/需本机授权/鉴权失败/临时故障
+  "ok",
+  "stale",
+  "unsupported",
+  "local_auth_required",
+  "auth_error",
+  "temporary_error",
+]);
+export type ProviderQuotaStatus = z.infer<typeof ProviderQuotaStatusSchema>;
+
+export const ProviderQuotaAdapterKindSchema = z.enum([ // 服务端官方白名单额度适配器标识
+  "kimi_code",
+  "deepseek",
+  "openrouter",
+  "zhipu",
+  "codex_oauth",
+  "antigravity_oauth",
+  "claude_oauth",
+  "unsupported",
+]);
+export type ProviderQuotaAdapterKind = z.infer<typeof ProviderQuotaAdapterKindSchema>;
+
+export const ProviderQuotaViewSchema = z.object({ // 单账号脱敏剩余额度/余额视图（绝不含凭据、secretRef 或 oauthMetadata）
+  accountId: z.string().min(1),
+  adapter: ProviderQuotaAdapterKindSchema,
+  status: ProviderQuotaStatusSchema,
+  plan: z.string().optional(),
+  windows: z.array(QuotaWindowViewSchema).default([]),
+  balances: z.array(QuotaBalanceItemSchema).default([]),
+  readAt: z.string().optional(),
+  asOf: z.string().optional(),
+  errorCode: z.string().optional(),
+  message: z.string().optional(),
+  staleError: z.string().optional(),
+});
+export type ProviderQuotaView = z.infer<typeof ProviderQuotaViewSchema>;
+
+export const providersGetQuotasRpc = defineRpc({ // 只读查询脱敏剩余额度与账户余额（官方白名单、单飞缓存、防旧覆盖、零落盘）
+  name: "pcc.providers.get_quotas",
+  input: z.object({
+    accountIds: z.array(z.string().min(1)).max(100).optional(),
+    forceRefresh: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    fetchedAt: z.string().min(1),
+    quotas: z.record(z.string(), ProviderQuotaViewSchema),
+  }),
+});
+
 export const providersListRpc = defineRpc({ // 列出全部脱敏上游账号与路由组
   name: "pcc.providers.list",
   input: z.object({}),
@@ -1497,6 +1567,7 @@ export const pccContracts = { // 聚合导出全部 T0+M1..M4+Imports RPC 契约
   oauthStatus: oauthStatusRpc,
   oauthCancel: oauthCancelRpc,
   providersList: providersListRpc,
+  providersGetQuotas: providersGetQuotasRpc, // 新增只读脱敏剩余额度查询 RPC
   providersDiscoverModels: providersDiscoverModelsRpc,
   providersProbeDraft: providersProbeDraftRpc, // B1a：导出未落盘供应商草稿连通探测 RPC
   providersUpsertAccount: providersUpsertAccountRpc,
