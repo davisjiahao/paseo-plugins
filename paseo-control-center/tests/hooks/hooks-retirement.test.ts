@@ -742,7 +742,8 @@ test("TC-PCC-pcc-024 · Magpie 退场 5 条件、4 阻断反例、M2→M4 动态
     const agyInspect = baselineStatus.targets.find((t) => t.targetId === "agy");
     const paseoInspect = baselineStatus.targets.find((t) => t.targetId === "paseo");
     const opencodeInspect = baselineStatus.targets.find((t) => t.targetId === "opencode");
-    assert.equal(agyInspect?.dimensionStatuses.providers, "not_applicable", "AGY providers 必须为 not_applicable 且不阻断");
+    assert.equal(agyInspect?.dimensionStatuses.providers, "missing", "仅接管 MCP 时未创建 AGY 独立启动配置，不阻断退场");
+    assert.equal(agyInspect?.dimensionStatuses.mcp, "taken_over", "旧 AGY MCP 仍需处于有效接管状态");
     assert.equal(paseoInspect?.dimensionStatuses.mcp, "not_applicable", "Paseo mcp 必须为 not_applicable 且不阻断");
     assert.equal(opencodeInspect?.status, "Missing", "OpenCode Missing 不阻断退场");
     assert.ok(baselineStatus.unmanagedMagpieClients.includes("claude-desktop"), "必须单列未纳管客户端 claude-desktop");

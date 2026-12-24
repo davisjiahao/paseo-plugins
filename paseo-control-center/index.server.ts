@@ -1,6 +1,6 @@
 import type { PluginCleanup } from "@getpaseo/plugin"; // 引入 Paseo 统一插件清理回调类型
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server"; // 引入 Paseo 服务端宿主上下文与设置状态类型
-import { DEFAULT_GATEWAY_PORT, GATEWAY_TOKEN_ENV_VAR, LOCALHOST_BIND_HOST, MANAGED_TARGET_IDS } from "./shared/constants"; // 引入默认端口、环境变量名与 6 目标顺序常量
+import { DEFAULT_GATEWAY_PORT, GATEWAY_TOKEN_ENV_VAR, LOCALHOST_BIND_HOST, MANAGED_TARGET_IDS } from "./shared/constants"; // 引入默认端口、环境变量名与 7 目标顺序常量
 import {
   cliDetectBinariesRpc, // B1b：引入本机 CLI 二进制只读白名单探测 RPC 契约
   cliPreviewTakeoverRpc,
@@ -21,7 +21,9 @@ import {
   controlCenterSettings,
 } from "./shared/settings"; // 引入轻量三字段 Host Settings 契约
 import type { ManagedTargetId, RuntimeStatusView, TargetInspection } from "./shared/types"; // 引入共享运行态与目标探测类型
-import { createClientAdapters, type ProvidersCatalogSnapshot } from "./server/core/adapters"; // 改动原因：引入只读启用目录快照类型供 TakeoverTx 注入；影响范围：index.server.ts
+import { hermesMcpServers, normalizeMcpStoredConfig } from "./server/modules/mcp/types";
+import { withKimiCodeMetadata } from "./server/modules/providers/helpers/kimi-code-metadata";
+import { createClientAdapters, inspectTargetScopes, type ProvidersCatalogSnapshot } from "./server/core/adapters"; // 改动原因：引入只读启用目录快照类型供 TakeoverTx 注入；影响范围：index.server.ts
 import type { AtomicFsOptions } from "./server/core/atomic-fs"; // 引入沙箱守卫与写事件观测选项类型
 import { type BinaryProbeRunner, detectCliBinaries } from "./server/core/cli-binaries"; // B1b：引入只读白名单 CLI 二进制探测服务
 import { type Clock, SystemClock } from "./server/core/clock"; // 引入可注入时钟
@@ -71,7 +73,7 @@ export interface ControlCenterRuntime { // createControlCenterServer 返回的�
     activePort: number;
     gatewayTokenEpoch: number;
     targets: TargetInspection[];
-  }>; // 执行严格只读 6 目标扫描（0 写入）
+  }>; // 执行严格只读 7 目标扫描（0 写入）
   restartHttp(port?: number): Promise<RuntimeStatusView>; // 应用指定或当前配置端口重启数据面
   dispose(): Promise<void>; // 执行统一生命周期释放（停服、清订阅与句柄）
 }
@@ -129,7 +131,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     redactor,
     bindHost: overrides.bindHost,
   });
-  const adapters = createClientAdapters(paths); // 初始化全部 6 目标客户端适配器
+  const adapters = createClientAdapters(paths); // 初始化全部 7 目标客户端适配器
 
   const subscribers = new Set<(event: EventPayload) => void>(); // 维护当前活跃的 pcc.events.stream 订阅者
   lifecycle.register("events-subscribers", () => { // 关闭插件时清空所有订阅回调防止悬挂引用
@@ -208,14 +210,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
         label: a.label,
         protocol: a.protocol,
         models: [...a.models],
-        ...(a.modelMetadata
-          ? {
-              modelMetadata: a.modelMetadata.map((m) => ({
-                ...m,
-                ...(m.capabilities ? { capabilities: { ...m.capabilities } } : {}),
-              })),
-            }
-          : {}), // 透传深拷贝的逐模型元数据（含 capabilities），供 Pi/OpenCode 适配器写出上下文与推理能力
+        modelMetadata: withKimiCodeMetadata(a.baseUrl, a.models, a.modelMetadata),
       }));
     return { groups, accounts }; // 返回冻结目录视图
   };
@@ -230,6 +225,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     snapshots,
     adapters,
     fileWriteLocks, // 改动原因：注入跨模块物理文件写锁注册表；影响范围：index.server.ts
+    getHermesServers: () => hermesMcpServers(normalizeMcpStoredConfig(config.read("mcp")), { secrets, paths }),
     getProvidersCatalog, // 改动原因：注入只读启用 PCC 目录供计划指纹与适配器同源校验；影响范围：index.server.ts
     getActivePort: () => httpServer.getActivePort(), // 实时查询本地数据面是否就绪
     hasGatewayTokenEnv:
@@ -346,7 +342,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     for (const id of ids) { // 按确定顺序逐目标探测
       const adapter = adapters.get(id); // 获取对应适配器
       if (!adapter) continue; // 防御性跳过未注册目标
-      targets.push(await adapter.inspect(scanPort, tokenView.epoch, tokenView.token || undefined)); // 执行纯只读探测并校验 Token 一致性
+      targets.push((await inspectTargetScopes(paths, adapter, scanPort, tokenView.epoch, tokenView.token || undefined)).live); // 执行纯只读探测并校验 Token 一致性
     }
     return {
       ok: true,
@@ -358,7 +354,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
 
   // ==================== 注册 T0 9 条核心管理面 RPC 与 1 条实时事件订阅 ====================
 
-  server.handle(cliScanRpc, async (input, handlerCtx) => { // 1. 只读扫描 6 目标状态（零写入）
+  server.handle(cliScanRpc, async (input, handlerCtx) => { // 1. 只读扫描 7 目标状态（零写入）
     rememberPaseoApi(ctx, handlerCtx?.paseo);
     return scanTargets(input.targetId); // 返回六态探测结果
   });
@@ -376,7 +372,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
 
   server.handle(cliPreviewTakeoverRpc, async (input) => { // 2. 预览接管脱敏 Diff 与锁内锚点（零写入）
     await readyPromise; // 等待启动引导完成
-    const res = await tx.previewTakeover(input.targetId, input.dimensions); // 委托事务管理器计算预览
+    const res = await tx.previewTakeover(input.targetId, input.dimensions, input.settings); // 委托事务管理器计算预览
     if (!res.allowed) {
       return { ...res, message: redactor.redactString(res.message) };
     }

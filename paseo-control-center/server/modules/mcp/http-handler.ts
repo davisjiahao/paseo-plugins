@@ -63,7 +63,19 @@ function parseMcpRoutePath(pathname: string): { agentId: string; subRoute: "root
   const trimmed = pathname.endsWith("/") && pathname.length > 1 ? pathname.slice(0, -1) : pathname; // 去掉尾部冗余斜杠
   const segments = trimmed.split("/").filter(Boolean); // 按斜杠切分段
   if (segments.length < 2 || segments[0] !== "mcp") return null; // 必须以 /mcp/ 开头且含 agent 段
-  const agentId = decodeURIComponent(segments[1]); // 提取 agentId
+  let agentId: string;
+  try {
+    agentId = decodeURIComponent(segments[1]);
+    if (agentId.includes("/")) return null;
+    // Hermes 只暴露按服务隔离的 Streamable HTTP，不开放聚合入口。
+    if (agentId === "hermes") {
+      if (segments.length !== 3) return null;
+      const id = decodeURIComponent(segments[2]);
+      return id ? { agentId: `hermes/${id}`, subRoute: "root" } : null;
+    }
+  } catch {
+    return null;
+  }
   if (!agentId) return null;
   if (segments.length === 2) return { agentId, subRoute: "root" }; // /mcp/:agent (Streamable HTTP)
   if (segments.length === 3 && segments[2] === "sse") return { agentId, subRoute: "sse" }; // /mcp/:agent/sse (Legacy SSE)
@@ -94,7 +106,7 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
 
   private async hydrateMissingEnabledCaches(agentId: string): Promise<void> { // 首次发现时为当前端点已分配且启用的空缓存上游按需有界拉取工具（已有缓存则 0 网络 I/O 跳过，修复 S08）
     const cfg = this.authorizer.readConfig(); // 纯内存热读当前配置
-    const endpoint = cfg.endpoints[agentId]; // 读取端点策略
+    const endpoint = this.authorizer.getEndpoint(agentId, cfg); // 读取端点策略
     if (!endpoint) return;
     const candidates = cfg.servers.filter((server) => { // 筛选已启用、已分配给本端点且尚无匹配 revision 缓存的上游
       if (!server.enabled) return false;
@@ -224,7 +236,7 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
     }
 
     // 强制白名单校验：未注册 :agent 即使持有合法本机 Bearer 一律返回 HTTP 404（零泄露、零上游初始化）
-    if (!this.authorizer.isRegisteredAgent(route.agentId)) {
+    if (!this.authorizer.getEndpoint(route.agentId)) {
       sendJson(res, 404, { error: { code: "ENDPOINT_NOT_FOUND", message: `Unknown MCP endpoint '${route.agentId}'` } });
       return;
     }
@@ -394,7 +406,7 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
     const targetSet = agentIds ? new Set(agentIds) : null;
     let sent = 0;
     for (const session of [...this.sessions.values()]) {
-      if (targetSet && !targetSet.has(session.agentId)) continue;
+      if (targetSet && !targetSet.has(session.agentId.split("/")[0])) continue;
       try {
         await session.server.sendToolListChanged(); // 经活跃 SSE 通道推送列表变更通知
         sent += 1;
@@ -409,7 +421,7 @@ export class McpHttpHub { // 本地多端点 MCP Hub 服务端实现
     if (!agentId) return this.sessions.size;
     let count = 0;
     for (const s of this.sessions.values()) {
-      if (s.agentId === agentId) count += 1;
+      if (s.agentId === agentId || s.agentId.split("/")[0] === agentId) count += 1;
     }
     return count;
   }

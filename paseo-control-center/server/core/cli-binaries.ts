@@ -2,7 +2,7 @@ import { execFile } from "node:child_process"; // 仅使用 execFile 直接调�
 import { constants as fsConstants } from "node:fs"; // 引入 X_OK 可执行权限常量
 import fs from "node:fs/promises"; // 引入只读 stat/access 定位 PATH 内可执行文件
 import path from "node:path"; // 引入路径拼接与 PATH 分隔符
-import { MANAGED_TARGET_IDS } from "../../shared/constants"; // 引入 6 个受管 CLI 固定顺序
+import { MANAGED_TARGET_IDS } from "../../shared/constants"; // 引入 7 个受管 CLI 固定顺序
 import type { CliBinaryStatus } from "../../shared/rpc"; // 引入契约输出类型
 import type { ManagedTargetId } from "../../shared/types"; // 引入受管目标 ID 联合类型
 import type { Redactor } from "./redactor"; // 引入统一脱敏器清洗版本号输出
@@ -19,7 +19,7 @@ interface CliBinarySpec { // 单目标白名单二进制定义
 }
 
 /**
- * 全部 6 个受管目标的硬编码二进制名白名单与安装指引。
+ * 全部 7 个受管目标的硬编码二进制名白名单与安装指引。
  */
 export const CLI_BINARY_SPECS: Readonly<Record<ManagedTargetId, CliBinarySpec>> = {
   agy: {
@@ -46,6 +46,11 @@ export const CLI_BINARY_SPECS: Readonly<Record<ManagedTargetId, CliBinarySpec>> 
     target: "opencode",
     candidates: ["opencode"],
     installHint: "brew install anomalyco/tap/opencode",
+  },
+  hermes: {
+    target: "hermes",
+    candidates: ["hermes"],
+    installHint: "请安装 Hermes Agent 并确保 hermes 位于 PATH 中",
   },
   paseo: {
     target: "paseo",
@@ -156,7 +161,7 @@ function sanitizeVersionOutput(rawOutput: string | undefined, redactor: Redactor
 }
 
 export interface DetectCliBinariesOptions { // detectCliBinaries 可注入选项
-  readonly targets?: readonly ManagedTargetId[]; // 省略时探测全部 6 个受管 CLI
+  readonly targets?: readonly ManagedTargetId[]; // 省略时探测全部 7 个受管 CLI
   readonly env?: NodeJS.ProcessEnv; // 环境变量源（默认 process.env）
   readonly redactor: Redactor; // 统一脱敏器
   readonly runner?: BinaryProbeRunner; // 可选单测离线探测 runner
@@ -164,7 +169,7 @@ export interface DetectCliBinariesOptions { // detectCliBinaries 可注入选项
 }
 
 /**
- * 纯只读探测指定（或全部 6 个）受管 CLI 本机二进制安装与版本信息。
+ * 纯只读探测指定（或全部 7 个）受管 CLI 本机二进制安装与版本信息。
  */
 export async function detectCliBinaries(
   options: DetectCliBinariesOptions,

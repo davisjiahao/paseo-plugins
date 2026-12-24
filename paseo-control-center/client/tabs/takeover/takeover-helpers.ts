@@ -45,6 +45,7 @@ export interface TakeoverSuccessNotice { // 接管提交成功后的第 3 步生
   readonly targetId: ManagedTargetId;
   readonly displayName: string;
   readonly snapshotId: string;
+  readonly profile?: string;
   readonly dimensions: readonly TakeoverDimension[];
 }
 
@@ -276,15 +277,35 @@ export function formatSnapshotKindLabel(kind: SnapshotSummary["kind"]): string {
   }
 }
 
+// 详情、预览与还原确认共用同一档视图，保留 profiles 供切档。
+export function selectTakeoverProfile(target: TargetInspection, profile: string): TargetInspection {
+  if (target.targetId !== "hermes") return target;
+  const inspection = target.profileInspections?.[profile];
+  const source = target.profiles?.[profile] ?? (target.settings?.profile === profile ? target.settings : undefined);
+  const settings = { ...source, profile };
+  if (inspection) return { ...target, ...inspection, settings };
+  // 兼容无独立状态的旧扫描结果，只展示能确定归属的文件及诊断。
+  const suffix = profile === "default" ? "/.hermes/config.yaml" : `/.hermes/profiles/${profile}/config.yaml`;
+  const matches = (path: string) => path.replace(/\\/g, "/").endsWith(suffix);
+  return {
+    ...target, settings, files: target.files.filter((file) => matches(file.path)),
+    parseErrors: target.parseErrors.filter((error) => matches(error.filePath)),
+    magpieRefs: target.magpieRefs.filter((ref) => matches(ref.filePath)),
+    notes: target.settings?.profile === profile ? target.notes : [],
+  };
+}
+
 /**
  * 筛选指定目标可用于历史还原确认的快照清单（按时间倒序保留 takeover 与 restore_pre_image 等同目标快照）。
  */
 export function listRestorableSnapshotsForTarget(
   snapshots: readonly SnapshotSummary[],
   targetId: ManagedTargetId,
+  profile = "default",
 ): SnapshotSummary[] {
   return snapshots
-    .filter((snap) => snap.targetId === targetId && (snap.kind === "takeover" || snap.kind === "restore_pre_image"))
+    .filter((snap) => snap.targetId === targetId && (snap.kind === "takeover" || snap.kind === "restore_pre_image")
+      && (targetId !== "hermes" || (snap.profile ?? "default") === profile))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
@@ -294,8 +315,9 @@ export function listRestorableSnapshotsForTarget(
 export function pickDefaultRestoreSnapshot(
   snapshots: readonly SnapshotSummary[],
   targetId: ManagedTargetId,
+  profile = "default",
 ): SnapshotSummary | null {
-  const candidates = listRestorableSnapshotsForTarget(snapshots, targetId);
+  const candidates = listRestorableSnapshotsForTarget(snapshots, targetId, profile);
   if (candidates.length === 0) return null;
   const latestTakeover = candidates.find((snap) => snap.kind === "takeover");
   return latestTakeover ?? candidates[0] ?? null;

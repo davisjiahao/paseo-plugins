@@ -25,13 +25,15 @@ import type {
   SnapshotSummary,
   TabId,
   TakeoverDimension,
+  TakeoverSettings,
   TargetInspection,
-} from "../../shared/types"; // 引入共享领域类型
+} from "../../shared/types"; // 引入共享领域类型（含 TakeoverSettings）
 import { tabDefinition as hooksTab } from "../tabs/hooks"; // 引入第 5 Tab Hooks
 import { tabDefinition as mcpTab } from "../tabs/mcp"; // 引入第 3 Tab MCP 服务
 import { tabDefinition as providersTab } from "../tabs/providers"; // 引入第 1 Tab 模型与路由
 import { tabDefinition as skillsTab } from "../tabs/skills"; // 引入第 4 Tab Skills
 import { TakeoverTab, tabDefinition as takeoverTab } from "../tabs/takeover"; // 引入第 2 Tab 工具接管专页
+import type { TakeoverPreviewRequestOptions } from "../tabs/takeover/TakeoverTab"; // 引入主从详情页显式预览入参类型
 import {
   clearTakeoverSuccessNoticeForTarget,
   type TakeoverSuccessNotice,
@@ -45,6 +47,9 @@ import {
   buildTakeoverSubmitPayload,
   createInitialTakeoverModalState,
   takeoverModalReducer,
+  restoredDraftSignal,
+  type PendingDraft,
+  type SubmittedDraft,
 } from "./takeover-preview-state"; // 引入接管预览纯状态机与防并发守卫
 import {
   classifyTxReconcileOutcome,
@@ -149,6 +154,8 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   const binaryDetectSeqRef = useRef(0);
   const [refreshing, setRefreshing] = useState(false); // 顶栏统一刷新加载态
   const [takeoverSuccessBanner, setTakeoverSuccessBanner] = useState<TakeoverSuccessNotice | null>(null); // 接管提交成功后的第 3 步验证指引横幅
+  const [committedDraftSignal, setCommittedDraftSignal] = useState<SubmittedDraft | null>(null);
+  const restoreDraftTxRef = useRef<{ txId: string; snapshot: SnapshotSummary; draft?: PendingDraft } | null>(null);
   const [restoreBanner, setRestoreBanner] = useState<string | null>(null); // 最近一次还原结果提示横幅
   const [quickImportOpen, setQuickImportOpen] = useState(false); // 快速导入弹窗开关
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false); // 诊断抽屉弹窗开关
@@ -287,8 +294,12 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     [activeTab, refreshController],
   );
 
-  const executePreviewRequest = useCallback( // 带单调 previewOpId 守卫的预览 RPC 请求执行器
-    async (targetId: TargetInspection["targetId"], dims: TakeoverDimension[]) => {
+  const executePreviewRequest = useCallback( // 带单调 previewOpId 守卫的预览 RPC 请求执行器（按维度透传显式 settings 补丁）
+    async (
+      targetId: TargetInspection["targetId"],
+      dims: TakeoverDimension[],
+      settings?: TakeoverSettings,
+    ) => {
       if (dims.length === 0) return; // 未勾选任何维度时不发请求
       const nextState = takeoverModalReducer(modalStateRef.current, { type: "BEGIN_PREVIEW" });
       modalStateRef.current = nextState;
@@ -296,7 +307,11 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       const opId = nextState.previewOpId;
 
       try {
-        const res: PreviewTakeoverResult = await previewTakeover({ targetId, dimensions: dims });
+        const res: PreviewTakeoverResult = await previewTakeover({
+          targetId,
+          dimensions: dims,
+          ...(settings ? { settings } : undefined),
+        });
         const applied = takeoverModalReducer(modalStateRef.current, {
           type: "PREVIEW_SUCCEEDED",
           opId,
@@ -317,23 +332,29 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
     [previewTakeover],
   );
 
-  const openTakeoverModal = useCallback( // 打开单目标接管预览弹窗并触发首轮脱敏预览
-    (target: TargetInspection) => {
-      const dims = [...target.applicableDimensions]; // 默认勾选全部适用维度
+  const openTakeoverModal = useCallback( // 打开单目标接管预览弹窗并触发首轮脱敏预览（支持携带维度与显式增量 settings）
+    (target: TargetInspection, options?: TakeoverPreviewRequestOptions) => {
+      const dims =
+        options?.dimensions && options.dimensions.length > 0
+          ? [...options.dimensions]
+          : [...target.applicableDimensions]; // 缺省勾选全部适用维度
       const opened = takeoverModalReducer(modalStateRef.current, {
         type: "OPEN",
         targetId: target.targetId,
         dimensions: dims,
+        settings: options?.settings,
+        draftScopeKey: options?.draftScopeKey,
+        reviewedDraft: options?.reviewedDraft,
       });
       modalStateRef.current = opened;
       setModalState(opened);
       setModalTarget(target);
-      void executePreviewRequest(target.targetId, dims);
+      void executePreviewRequest(target.targetId, dims, opened.settings);
     },
     [executePreviewRequest],
   );
 
-  const handleToggleDimension = useCallback( // 切换接管维度并实时重算预览（保留防乱序守卫）
+  const handleToggleDimension = useCallback( // 切换接管维度并按新维度裁剪 settings 后实时重算预览（保留防乱序守卫）
     (dim: TakeoverDimension) => {
       if (!modalTarget) return;
       const currentDims = modalStateRef.current.selectedDimensions;
@@ -347,18 +368,22 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       modalStateRef.current = updated;
       setModalState(updated);
       if (nextDims.length > 0) {
-        void executePreviewRequest(modalTarget.targetId, nextDims);
+        void executePreviewRequest(modalTarget.targetId, nextDims, updated.settings);
       }
     },
     [executePreviewRequest, modalTarget],
   );
 
-  const handleRetryPreview = useCallback(() => { // PREVIEW_STALE 时原地点击「重新预览」，保留勾选维度并递增 previewOpId
+  const handleRetryPreview = useCallback(() => { // PREVIEW_STALE 时原地点击「重新预览」，保留勾选维度与显式 settings 并递增 previewOpId
     if (!modalTarget) return;
     const dims = [...modalStateRef.current.selectedDimensions];
     if (dims.length === 0) return;
-    void executePreviewRequest(modalTarget.targetId, dims);
+    void executePreviewRequest(modalTarget.targetId, dims, modalStateRef.current.settings);
   }, [executePreviewRequest, modalTarget]);
+
+  const notifyDraftCommitted = useCallback(({ draftScopeKey, reviewedDraft, selectedDimensions }: SubmittedDraft) => {
+    if (draftScopeKey && reviewedDraft) setCommittedDraftSignal({ draftScopeKey, reviewedDraft, selectedDimensions });
+  }, []);
 
   const reconcileTakeoverTx = useCallback( // P3-B2：通过 pcc.tx.get 核对接管超时/未知事务终态（单调 reconcileOpId 防晚回包覆盖）
     async (txId: string, triggerReason?: string | null) => {
@@ -391,6 +416,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       setModalState(applied);
 
       if (outcome.category === "committed") {
+        notifyDraftCommitted(beforeApply);
         if (beforeApply.targetId) {
           clearRestoreReconcileForTarget(beforeApply.targetId); // 对账确认新接管生效后清除同目标旧还原对账状态
         }
@@ -402,7 +428,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         toast.show(outcome.title, { variant: "info" });
       }
     },
-    [clearRestoreReconcileForTarget, getTxStatus, refreshAll, toast],
+    [clearRestoreReconcileForTarget, getTxStatus, notifyDraftCommitted, refreshAll, toast],
   );
 
   const reconcileRestoreTx = useCallback( // P3-B2：通过 pcc.tx.get 核对还原超时/未知事务终态（单调 reconcileOpId 防晚回包覆盖）
@@ -429,14 +455,14 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         outcome = classifyTxReconcileOutcome(err, { kind: "restore", txId });
       }
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       const beforeApply = restoreTxReconcileRef.current;
       const applied = txReconcileReducer(beforeApply, {
         type: "RECONCILE_RESOLVED",
         reconcileOpId,
         outcome,
       });
-      if (applied === beforeApply) return; // 晚回包已被单调 reconcileOpId 丢弃
+      if (applied === beforeApply) return false; // 晚回包已被单调 reconcileOpId 丢弃
       restoreTxReconcileRef.current = applied;
       setRestoreTxReconcile(applied);
 
@@ -445,6 +471,12 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
 
       if (outcome.category === "committed") {
         setTakeoverSuccessBanner((prev) => clearTakeoverSuccessNoticeForTarget(prev, targetId)); // 对账确认该目标还原落盘后同步清除过期接管完成指引横幅
+        const pending = restoreDraftTxRef.current;
+        if (pending?.txId === txId) {
+          const signal = restoredDraftSignal(outcome.category, pending.snapshot, pending.draft);
+          if (signal) notifyDraftCommitted(signal);
+          restoreDraftTxRef.current = null;
+        }
         toast.show(`${targetDisplayName} 对账确认：还原事务已落盘生效`, { variant: "success" });
         void refreshAll();
       } else if (outcome.shouldRefreshTargets) {
@@ -453,8 +485,9 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       } else {
         toast.show(outcome.title, { variant: "info" });
       }
+      return outcome.category === "committed";
     },
-    [getTxStatus, refreshAll, toast],
+    [getTxStatus, notifyDraftCommitted, refreshAll, toast],
   );
 
   const handleConfirmTakeover = useCallback(async () => { // 显式确认执行接管事务（按新旧服务端自适应透传 planFingerprint，超时/未知态自动 pcc.tx.get 对账）
@@ -473,11 +506,13 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       const result = await confirmTakeover(payload);
       if (result.status === "committed") {
         clearRestoreReconcileForTarget(modalTarget.targetId); // 目标重新接管成功后清除旧还原对账态
+        notifyDraftCommitted(current);
         toast.show(`已接管 ${modalTarget.displayName}（快照 ${result.snapshotId}）`, { variant: "success" });
         setTakeoverSuccessBanner({
           targetId: modalTarget.targetId,
           displayName: modalTarget.displayName,
           snapshotId: result.snapshotId,
+          profile: current.settings?.profile,
           dimensions: [...current.selectedDimensions],
         });
         const closed = takeoverModalReducer(modalStateRef.current, { type: "CLOSE" });
@@ -540,21 +575,24 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       modalStateRef.current = failed;
       setModalState(failed);
     }
-  }, [clearRestoreReconcileForTarget, confirmTakeover, modalTarget, reconcileTakeoverTx, refreshAll, toast]);
+  }, [clearRestoreReconcileForTarget, confirmTakeover, modalTarget, notifyDraftCommitted, reconcileTakeoverTx, refreshAll, toast]);
 
   const handleRestoreBySnapshot = useCallback( // 执行双前像一键还原（超时/未知态自动保留 txId 并触发 pcc.tx.get 对账，还原成功自动清理同目标过期接管指引）
-    async (targetDisplayName: string, snapshot: SnapshotSummary) => {
+    async (displayName: string, snapshot: SnapshotSummary, draft?: PendingDraft) => {
+      const targetDisplayName = snapshot.targetId === "hermes" ? displayName + " · " + (snapshot.profile ?? "default") : displayName;
       if (isRestoreBlockedByTxReconcile(restoreTxReconcileRef.current, snapshot.targetId)) {
         toast.show(formatRestoreBlockedNotice(targetDisplayName, restoreTxReconcileRef.current), {
           variant: "info",
         });
-        return;
+        return false;
       }
 
       setDiagBusyAction(snapshot.snapshotId);
       const opId = createClientOpId(`restore-${snapshot.targetId}`);
       try {
         const result = await restoreTarget({ opId, snapshotId: snapshot.snapshotId });
+        const signal = restoredDraftSignal(result.status, snapshot, draft);
+        if (signal) notifyDraftCommitted(signal);
         if (result.status === "restored") {
           const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
           restoreTxReconcileRef.current = reset;
@@ -564,6 +602,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
           setRestoreBanner(msg);
           toast.show(msg, { variant: "success" });
           await refreshAll();
+          return true;
         } else if (result.status === "idempotent") {
           const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
           restoreTxReconcileRef.current = reset;
@@ -571,6 +610,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
           const msg = `${targetDisplayName} 当前配置已与源快照 ${result.sourceSnapshotId} 完全一致（幂等跳过）`;
           setRestoreBanner(msg);
           toast.show(msg, { variant: "info" });
+          return true; // 幂等跳过没有落盘，保留待编辑草稿
         } else if (result.status === "rejected") {
           const reset = txReconcileReducer(restoreTxReconcileRef.current, { type: "RESET" });
           restoreTxReconcileRef.current = reset;
@@ -596,7 +636,8 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
           // unknown_journal_persist_failed 等未知/非终态结果：自动触发一次 pcc.tx.get 对账
           const unknownTxId = extractUnknownTxId(result, opId);
           if (unknownTxId) {
-            await reconcileRestoreTx(
+            restoreDraftTxRef.current = { txId: unknownTxId, snapshot, draft };
+            return await reconcileRestoreTx(
               unknownTxId,
               snapshot.targetId,
               targetDisplayName,
@@ -611,13 +652,13 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       } catch (err) {
         const unknownTxId = extractUnknownTxId(err, opId);
         if (unknownTxId) {
-          await reconcileRestoreTx(
+          restoreDraftTxRef.current = { txId: unknownTxId, snapshot, draft };
+          return await reconcileRestoreTx(
             unknownTxId,
             snapshot.targetId,
             targetDisplayName,
             err instanceof Error ? `还原请求返回超时或未知态：${err.message}` : "还原请求超时或连接中断",
           );
-          return;
         }
         const msg = err instanceof Error ? err.message : "执行还原失败";
         setRestoreBanner(msg);
@@ -625,8 +666,9 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
       } finally {
         setDiagBusyAction(null);
       }
+      return false;
     },
-    [reconcileRestoreTx, refreshAll, restoreTarget, toast],
+    [notifyDraftCommitted, reconcileRestoreTx, refreshAll, restoreTarget, toast],
   );
 
   const handleRetryStart = useCallback(async () => { // 重试绑定或重启本地网关
@@ -704,7 +746,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
   const renderTabItems = () =>
     ORDERED_TABS.map(({ def, displayTitle }) => {
       const selected = activeTab === def.id;
-      const takeoverBadgeText = `${takenOverCount}/${targets.length || 6}`;
+      const takeoverBadgeText = `${takenOverCount}/${targets.length || 7}`;
       return (
         <Pressable
           key={def.id}
@@ -970,8 +1012,9 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
               );
             }}
             onDismissRestoreBanner={handleDismissRestoreBanner}
+            committedDraftSignal={committedDraftSignal}
             onPreviewTakeover={openTakeoverModal}
-            onRestoreTarget={(target, snap) => handleRestoreBySnapshot(target.displayName, snap)}
+            onRestoreTarget={(target, snap, draft) => handleRestoreBySnapshot(target.displayName, snap, draft)}
           />
         ) : (
           <ActiveTabComponent
@@ -999,7 +1042,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         onRotateToken={handleRotateToken}
         onRestoreSnapshot={(snap) => {
           const matchedTarget = targets.find((item) => item.targetId === snap.targetId);
-          return handleRestoreBySnapshot(matchedTarget?.displayName ?? snap.targetId, snap);
+          void handleRestoreBySnapshot(matchedTarget?.displayName ?? snap.targetId, snap);
         }}
         onClose={() => setDiagnosticsOpen(false)}
       />
@@ -1023,6 +1066,7 @@ export function ControlCenterScreen({ theme, layout, params }: PluginScreenProps
         target={modalTarget}
         binaryStatus={modalTarget ? (binaryStatuses[modalTarget.targetId] ?? null) : null}
         selectedDimensions={modalState.selectedDimensions}
+        settings={modalState.settings}
         preview={modalState.preview}
         loading={modalState.previewLoading || modalState.submitting}
         staleDetected={modalState.staleDetected}

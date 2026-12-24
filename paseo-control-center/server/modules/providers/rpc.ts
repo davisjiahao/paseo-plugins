@@ -35,6 +35,10 @@ import {
   validateDiscoveryBaseUrl,
 } from "./helpers/model-discovery"; // PQS-02/04B/05A 只读模型发现、元数据归一化与全编码凭据隔离
 import {
+  isOfficialKimiCodeBaseUrl,
+  withKimiCodeMetadata,
+} from "./helpers/kimi-code-metadata"; // 改动原因：无本机 Magpie 缓存时仍为官方 Kimi Code 已核实型号补全缺项（零写盘）；影响范围：providers/rpc.ts
+import {
   enrichAccountModelMetadata,
   loadMagpieModelCatalog,
 } from "./helpers/model-metadata-catalog"; // 改动原因：在 list 与 discover_models 只读出口接入 Magpie 目录与别名补全（零写盘）；影响范围：providers/rpc.ts
@@ -234,20 +238,33 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       ok: true as const,
       accounts: section.accounts.map((acct) => {
         const view = store.toAccountView(acct);
-        if (!catalog.loaded) return view;
-        const isLoopbackNone = acct.authType === "api_key" && view.credentialMode === "loopback-none";
-        const accountSecrets = [
-          isLoopbackNone ? undefined : ctx.secrets.get(acct.secretRef),
-          acct.refreshSecretRef ? ctx.secrets.get(acct.refreshSecretRef) : undefined,
-        ];
-        return {
-          ...view,
-          resolvedModelMetadata: enrichAccountModelMetadata({
+        // 先经本机 Magpie 目录/别名补全，再叠加官方 Kimi Code 缺项补全；无本机缓存时仍补齐 k3.2-flash 且绝不写回
+        let magpieResolved = view.modelMetadata;
+        if (catalog.loaded) {
+          const isLoopbackNone = acct.authType === "api_key" && view.credentialMode === "loopback-none";
+          const accountSecrets = [
+            isLoopbackNone ? undefined : ctx.secrets.get(acct.secretRef),
+            acct.refreshSecretRef ? ctx.secrets.get(acct.refreshSecretRef) : undefined,
+          ];
+          magpieResolved = enrichAccountModelMetadata({
             models: view.models,
             modelMetadata: view.modelMetadata,
             catalog,
             isUnsafeText: (text) => containsCredentialValue(text, ctx.redactor, accountSecrets),
-          }),
+          });
+        }
+        const resolved = withKimiCodeMetadata(view.baseUrl, view.models, magpieResolved);
+        // 接管预览仅认可已配置的能力与 Kimi 官方补全。沿用脱敏视图，避免返回原始账号字段。
+        const official = isOfficialKimiCodeBaseUrl(acct.baseUrl);
+        const verified = official && catalog.loaded
+          ? withKimiCodeMetadata(view.baseUrl, view.models, view.modelMetadata)
+          : resolved;
+        const kimiEnriched = official && JSON.stringify(verified) !== JSON.stringify(view.modelMetadata);
+        return {
+          ...view,
+          takeoverEligible: !acct.disabled && accountHasUsableCredential(acct, ctx.secrets),
+          ...(kimiEnriched ? { takeoverModelMetadata: verified } : {}),
+          ...(catalog.loaded || kimiEnriched ? { resolvedModelMetadata: resolved } : {}),
         };
       }),
       groups: section.groups.map(toRoutingGroupView),
@@ -399,17 +416,27 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       return discovered;
     }
     const catalog = loadMagpieModelCatalog({ homeDir: ctx.paths.homeDir() });
-    if (!catalog.loaded) {
+    const discoveredIds = discovered.models.map((m) => m.id);
+    const magpieResolved = catalog.loaded
+      ? enrichAccountModelMetadata({
+          models: discoveredIds,
+          modelMetadata: discovered.models,
+          catalog,
+          isUnsafeText: (text) => containsCredentialValue(text, ctx.redactor, [resolved.token]),
+        })
+      : discovered.models;
+    // 展示侧补全与 raw discovered.models 严格分离，避免勾选/保存把推断值写回配置
+    const resolvedMetadata = withKimiCodeMetadata(input.baseUrl, discoveredIds, magpieResolved);
+    const kimiEnriched =
+      !catalog.loaded &&
+      isOfficialKimiCodeBaseUrl(input.baseUrl) &&
+      JSON.stringify(resolvedMetadata) !== JSON.stringify(discovered.models);
+    if (!catalog.loaded && !kimiEnriched) {
       return discovered;
     }
     return {
       ...discovered,
-      resolvedModelMetadata: enrichAccountModelMetadata({
-        models: discovered.models.map((m) => m.id),
-        modelMetadata: discovered.models,
-        catalog,
-        isUnsafeText: (text) => containsCredentialValue(text, ctx.redactor, [resolved.token]),
-      }),
+      resolvedModelMetadata: resolvedMetadata,
     };
   });
 

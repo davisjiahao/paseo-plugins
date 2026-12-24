@@ -105,7 +105,8 @@ test("TC-PCC-pcc-001 · 启动与六态扫描严格零写盘", async () => {
 
     const byId = new Map(scanAll.targets.map((t) => [t.targetId, t])); // 按目标 ID 建索引
     assert.equal(byId.get("agy")?.status, "Unmanaged"); // AGY -> Unmanaged
-    assert.equal(byId.get("agy")?.dimensionStatuses.providers, "not_applicable"); // AGY providers 不适用
+    assert.equal(byId.get("agy")?.dimensionStatuses.providers, "missing"); // 隔离配置尚未创建
+    assert.equal(byId.get("hermes")?.status, "Missing");
     assert.equal(byId.get("codex")?.status, "Magpie-Managed"); // Codex -> Magpie-Managed
     assert.equal(byId.get("claude")?.status, "TakenOver"); // Claude -> TakenOver
     assert.equal(byId.get("pi")?.status, "Drifted"); // Pi -> Drifted
@@ -151,6 +152,7 @@ test("TC-PCC-pcc-002 · 六目标全维度接管读回、阶段序与 6/6 按源
 
     const allApplicable: Record<ManagedTargetId, TakeoverDimension[]> = {
       agy: ["mcp"],
+      hermes: ["providers", "mcp"],
       codex: ["providers", "mcp"],
       claude: ["providers", "mcp"],
       pi: ["providers", "mcp"],
@@ -158,14 +160,13 @@ test("TC-PCC-pcc-002 · 六目标全维度接管读回、阶段序与 6/6 按源
       paseo: ["providers"],
     };
 
-    // 1) AGY providers 与 Paseo mcp 均须拒绝 DIMENSION_NOT_APPLICABLE（零写盘）
+    // 1) AGY providers 可预览，Paseo mcp 须拒绝 DIMENSION_NOT_APPLICABLE（零写盘）
     sandbox.clearWriteEvents(); // 清零写记录
-    const agyBadPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+    const agyPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
       targetId: "agy",
       dimensions: ["providers"],
     });
-    assert.equal(agyBadPreview.allowed, false);
-    if (!agyBadPreview.allowed) assert.equal(agyBadPreview.code, "DIMENSION_NOT_APPLICABLE");
+    assert.equal(agyPreview.allowed, true);
 
     const paseoBadPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
       targetId: "paseo",

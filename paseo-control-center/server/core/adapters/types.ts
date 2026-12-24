@@ -11,6 +11,7 @@ import type {
   PreviewSummaryItem,
   PreviewTakeoverResult,
   TakeoverDimension,
+  TakeoverSettings,
   TargetInspection,
   TargetStatus,
 } from "../../../shared/types"; // 引入 T0/T02 共享目标与结构化预览差异契约类型
@@ -33,7 +34,7 @@ import {
 } from "../redactor"; // 引入统一脱敏器与敏感键名判定（修复 S03 / P1-2）
 import { redactTomlPair } from "../toml-redactor"; // 改动原因：接入原生 TOML 双侧共享保格式脱敏引擎（03 §5.2）；影响范围：adapters/types.ts
 
-// 改动原因：冻结 ClientAdapter 统一接口与 6 适配器共用纯工具（只读 JSON 加载、六态聚合、有效指纹计算与脱敏差异生成）；业务背景：统一 6 目标语义并消除重复样板（03 §2.5/§4.2.1）；影响范围：server/core/adapters/、takeover-tx.ts、M4
+// 改动原因：冻结 ClientAdapter 统一接口与 7 适配器共用纯工具（只读 JSON 加载、六态聚合、有效指纹计算与脱敏差异生成）；业务背景：统一 7 目标语义并消除重复样板（03 §2.5/§4.2.1）；影响范围：server/core/adapters/、takeover-tx.ts、M4
 
 export interface ProvidersCatalogGroupEntry { // 改动原因：定义供适配器与计划指纹共用的启用路由组只读摘要；影响范围：adapters/types.ts
   groupId: string; // 路由组 ID
@@ -56,6 +57,9 @@ export interface ProvidersCatalogSnapshot { // 改动原因：定义接管与预
 }
 
 export interface TakeoverWriteContext { // 预览与落盘接管共享的上下文参数
+  settings?: TakeoverSettings;
+  mcpServerIds?: string[];
+  mcpCatalogDigest?: string;
   activePort: number; // 当前 PCC 本地数据面活跃监听端口
   gatewayToken: string; // 当前本地网关 Bearer Token（仅用于原生兼容字段落盘）
   gatewayTokenEpoch: number; // 当前本地网关 Token 纪元
@@ -148,10 +152,13 @@ export function buildCatalogMappingIndex(ctx?: Pick<TakeoverWriteContext, "getPr
           else if (values.every((value) => value === true)) caps[key] = true;
         }
         const knownEfforts = memberMetas.map((meta) => meta?.capabilities?.reasoningEfforts).filter((value) => value !== undefined);
-        if (knownEfforts.length > 0) {
+        // 任一成员缺档时不将其他成员的档位推给整组。显式禁用始终优先。
+        if (caps.reasoning === false || knownEfforts.some((levels) => levels.length === 0)) {
+          caps.reasoningEfforts = [];
+        } else if (knownEfforts.length === memberMetas.length) {
           const efforts = [...new Set(knownEfforts.flat())].filter((effort) => knownEfforts.every((levels) => levels.includes(effort)));
           caps.reasoningEfforts = efforts;
-          if (caps.reasoning !== false && efforts.length === 0) caps.reasoning = false;
+          if (efforts.length === 0) caps.reasoning = false;
         }
         if (Object.keys(caps).length > 0) groupMeta.capabilities = caps;
         models.push(Object.keys(groupMeta).length > 1 || groupMeta.capabilities ? { id: group.modelAlias, name: group.name || group.modelAlias, modelMetadata: groupMeta } : { id: group.modelAlias, name: group.name || group.modelAlias });
@@ -226,6 +233,7 @@ const CATALOG_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh
 const PI_EFFORT_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function resolveCatalogEfforts(meta: ProviderModelMetadata | undefined, prev: Record<string, unknown> | undefined): string[] {
+  if (meta?.capabilities?.reasoning === false) return [];
   if (meta?.capabilities?.reasoningEfforts) {
     return CATALOG_EFFORT_ORDER.filter((level) => meta.capabilities?.reasoningEfforts?.includes(level)); // 统一由弱到强，不能沿用乱序上游数组
   }
@@ -402,7 +410,7 @@ export interface EffectiveProbeDescriptor { // 目标实际配置解析出的退
 export interface ClientAdapter { // 6 个受管客户端适配器统一契约（03 §4.2.1）
   readonly targetId: ManagedTargetId; // 受管目标 ID
   readonly displayName: string; // 面向 UI 展示名称
-  readonly applicableDimensions: readonly TakeoverDimension[]; // 该目标适用接管维度（agy:["mcp"], paseo:["providers"], 其余双维）
+  readonly applicableDimensions: readonly TakeoverDimension[]; // 该目标适用接管维度（paseo:["providers"], 其余双维）
   getManagedFiles(dimensions?: readonly TakeoverDimension[]): string[]; // 返回指定维度（或全部）涉及的目标配置文件绝对路径列表
   inspect(activePort: number, gatewayTokenEpoch: number, expectedGatewayToken?: string): Promise<TargetInspection>; // 只读探测六态、有效配置指纹、Token 一致性与 Magpie 引用（零写盘）
   previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult>; // 只读生成预期文件锚点与脱敏 Diff（零写盘）

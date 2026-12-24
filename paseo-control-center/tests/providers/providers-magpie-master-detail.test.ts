@@ -217,7 +217,7 @@ describe("方案 A · 逐模型密排表、推理档位与多通道同 ID 隔离
     assert.equal(rows[2]!.metadata, undefined);
   });
 
-  it("多通道同 ID：元数据一致时保留全部 owners 防误改，元数据不同时独立拆行绝不互相覆盖", () => {
+  it("多通道同 ID 严格一行：元数据一致保留全部 owners，真冲突保守留空并输出差异摘要绝不冒充通用值", () => {
     const openaiCh = makeAccount({
       accountId: "or_openai",
       label: "OpenRouter",
@@ -243,19 +243,206 @@ describe("方案 A · 逐模型密排表、推理档位与多通道同 ID 隔离
     const card = aggregateAccountsIntoCards([openaiCh, anthroCh])[0]!;
     const rows = buildAccountModelDisplayRows(card);
 
+    assert.equal(rows.length, card.models.length, "展示行数必须与导航模型数一致");
+
     const sameRows = rows.filter((r) => r.modelId === "shared-same");
     assert.equal(sameRows.length, 1);
+    assert.equal(sameRows[0]!.contextValue, 256_000);
+    assert.equal(sameRows[0]!.conflicts.length, 0);
     assert.deepEqual(
       sameRows[0]!.owners.map((o) => o.accountId),
       ["or_openai", "or_anthro"],
     );
 
     const diffRows = rows.filter((r) => r.modelId === "shared-diff");
-    assert.equal(diffRows.length, 2, "多通道同 ID 元数据不同时必须拆行保留各自数值");
-    assert.equal(diffRows[0]!.primaryOwner.accountId, "or_openai");
-    assert.equal(diffRows[0]!.contextValue, 128_000);
-    assert.equal(diffRows[1]!.primaryOwner.accountId, "or_anthro");
-    assert.equal(diffRows[1]!.contextValue, 200_000);
+    assert.equal(diffRows.length, 1, "多通道同 ID 必须聚合为一行");
+    assert.deepEqual(
+      diffRows[0]!.owners.map((o) => o.accountId),
+      ["or_openai", "or_anthro"],
+    );
+    assert.equal(diffRows[0]!.contextValue, undefined, "真冲突不得将单通道上下文伪造为通用值");
+    assert.equal(diffRows[0]!.metadata, undefined);
+    const ctxConflict = diffRows[0]!.conflicts.find((c) => c.field === "context");
+    assert.ok(ctxConflict);
+    assert.match(ctxConflict.summary, /OpenAI 128K/);
+    assert.match(ctxConflict.summary, /Anthropic 200K/);
+  });
+
+  it("Kimi 跨通道缺项互补与真冲突保守交集：单模型一行、保留真实 owner、去行内协议标签并渲染视频与差异", async () => {
+    const kimiOpenAi = makeAccount({
+      accountId: "kimi_openai",
+      label: "Kimi Code",
+      protocol: "openai_chat",
+      baseUrl: "https://api.kimi.ai/coding/v1",
+      maskedSecret: "sk-***9bW",
+      models: ["k3.1-pro", "k3.2-flash", "k3.1-pro-highspeed"],
+      modelMetadata: [{ id: "k3.2-flash", contextWindow: 1_048_576 }],
+      resolvedModelMetadata: [
+        {
+          id: "k3.1-pro",
+          contextWindow: 1_048_576,
+          maxOutputTokens: 1_048_576,
+          capabilities: { imageInput: true, reasoning: true, toolCalling: true, reasoningEfforts: ["low", "high", "max"] },
+        },
+        {
+          id: "k3.2-flash",
+          contextWindow: 1_048_576,
+          capabilities: {
+            imageInput: true,
+            inputModalities: ["text", "image", "video"],
+            reasoning: true,
+            reasoningEfforts: ["low", "high", "max"],
+          },
+          metadataSource: "catalog",
+        },
+        {
+          id: "k3.1-pro-highspeed",
+          contextWindow: 1_048_576,
+          maxOutputTokens: 1_048_576,
+          capabilities: { imageInput: true, reasoningEfforts: ["low", "high", "max"] },
+          metadataSource: "catalog",
+        },
+      ],
+    });
+    const kimiAnthropic = makeAccount({
+      accountId: "kimi_anthro",
+      label: "Kimi Code",
+      protocol: "anthropic_messages",
+      baseUrl: "https://api.kimi.ai/coding",
+      maskedSecret: "sk-***9bW",
+      models: ["k3.1-pro", "k3.2-flash"],
+      modelMetadata: [],
+      resolvedModelMetadata: [
+        {
+          id: "k3.1-pro",
+          contextWindow: 1_048_576,
+          maxOutputTokens: 1_048_576,
+          capabilities: { imageInput: true, reasoning: true, toolCalling: true, reasoningEfforts: ["low", "high", "max"] },
+        },
+      ],
+    });
+
+    const card = aggregateAccountsIntoCards([kimiOpenAi, kimiAnthropic])[0]!;
+    const rows = buildAccountModelDisplayRows(card);
+    assert.equal(card.models.length, 3);
+    assert.equal(rows.length, 3, "模型列表行数必须与导航统计 3 模型严格一致");
+    assert.deepEqual(
+      rows.map((r) => r.modelId),
+      ["k3.1-pro", "k3.2-flash", "k3.1-pro-highspeed"],
+    );
+
+    const flashRow = rows[1]!;
+    assert.deepEqual(
+      flashRow.owners.map((o) => o.accountId),
+      ["kimi_openai", "kimi_anthro"],
+    );
+    assert.equal(flashRow.contextValue, 1_048_576);
+    assert.equal(flashRow.maxOutputTokens, undefined, "不得伪造输出长度");
+    assert.equal(flashRow.metadata?.capabilities?.imageInput, true);
+    assert.deepEqual(flashRow.metadata?.capabilities?.inputModalities, ["text", "image", "video"]);
+    assert.deepEqual(flashRow.metadata?.capabilities?.reasoningEfforts, ["low", "high", "max"]);
+    assert.equal(flashRow.conflicts.length, 0);
+
+    // 单通道模型 owners 仅保留真实归属账号，确保编辑不串写
+    const hsRow = rows[2]!;
+    assert.deepEqual(
+      hsRow.owners.map((o) => o.accountId),
+      ["kimi_openai"],
+    );
+    assert.equal(hsRow.channelScoped, true);
+
+    // 多字段真冲突矩阵
+    const chA = makeAccount({
+      accountId: "ch_a",
+      label: "Multi",
+      protocol: "openai_chat",
+      models: ["c-model", "c-empty-vs-list", "c-ctx-vs-in"],
+      resolvedModelMetadata: [
+        {
+          id: "c-model",
+          displayName: "Alpha",
+          maxOutputTokens: 16_384,
+          capabilities: {
+            imageInput: true,
+            reasoning: false,
+            inputModalities: ["text", "image", "video"],
+            reasoningEfforts: ["low", "medium", "high"],
+          },
+        },
+        {
+          id: "c-empty-vs-list",
+          capabilities: { reasoningEfforts: [] },
+        },
+        {
+          id: "c-ctx-vs-in",
+          contextWindow: 1_048_576,
+        },
+      ],
+    });
+    const chB = makeAccount({
+      accountId: "ch_b",
+      label: "Multi",
+      protocol: "anthropic_messages",
+      models: ["c-model", "c-empty-vs-list", "c-ctx-vs-in"],
+      resolvedModelMetadata: [
+        {
+          id: "c-model",
+          displayName: "Beta",
+          maxOutputTokens: 65_536,
+          capabilities: {
+            imageInput: false,
+            reasoning: true,
+            inputModalities: ["text", "image"],
+            reasoningEfforts: ["low", "high", "max"],
+          },
+        },
+        {
+          id: "c-empty-vs-list",
+          capabilities: { reasoningEfforts: ["low", "high"] },
+        },
+        {
+          id: "c-ctx-vs-in",
+          maxInputTokens: 262_144,
+        },
+      ],
+    });
+    const conflictRows = buildAccountModelDisplayRows(aggregateAccountsIntoCards([chA, chB])[0]!);
+    const cModel = conflictRows[0]!;
+    assert.equal(cModel.metadata?.displayName, undefined);
+    assert.equal(cModel.maxOutputTokens, undefined);
+    assert.equal(cModel.metadata?.capabilities?.imageInput, undefined);
+    assert.equal(cModel.metadata?.capabilities?.reasoning, undefined);
+    assert.deepEqual(cModel.metadata?.capabilities?.inputModalities, ["text", "image"]);
+    assert.deepEqual(cModel.metadata?.capabilities?.reasoningEfforts, ["low", "high"]);
+    assert.equal(cModel.ownerMetadataList.length, 2);
+
+    const cEmpty = conflictRows[1]!;
+    assert.equal(
+      cEmpty.metadata?.capabilities?.reasoningEfforts,
+      undefined,
+      "[] 与非空档位冲突时交集为空，绝不得伪造 [] 为通用值",
+    );
+    assert.match(
+      cEmpty.conflicts.find((c) => c.field === "reasoningEfforts")?.summary ?? "",
+      /无可选档位/,
+    );
+
+    const cCtx = conflictRows[2]!;
+    assert.equal(cCtx.contextValue, undefined);
+    assert.match(cCtx.conflicts.find((c) => c.field === "context")?.summary ?? "", /256K\(输入\)/);
+
+    // AccountCard 静态守卫：模型行移除协议标签（含单协议模型），保留视频与差异提示及通道选择器
+    const cardPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../client/tabs/providers/AccountCard.tsx",
+    );
+    const cardSrc = await fs.readFile(cardPath, "utf8");
+    assert.equal(cardSrc.includes("row.channelScoped"), false, "模型行不得再按 channelScoped 渲染协议标签");
+    assert.equal(cardSrc.includes("formatShortProtocolTag(row.primaryOwner.protocol)"), false);
+    assert.equal(cardSrc.includes('label: "视频"'), true);
+    assert.equal(cardSrc.includes("pcc-account-model-conflict-"), true);
+    assert.equal(cardSrc.includes("档位差异"), true);
+    assert.equal(cardSrc.includes("pcc-account-model-channel-picker-"), true);
   });
 
   it("推理档位：未知返回 null，真实子集直显，全 7 档占位显式标待核实且不冒充已验证", () => {
@@ -836,7 +1023,7 @@ describe("初审修复 · S2 未修改预填不误提交、B1 拆分改名不跳
     });
     assert.equal(arrayOnlySync.manualDraft.reasoningEffortsText, "max");
 
-    // 3. 多通道同 ID：[] 与 undefined 指纹不同，必须拆行不误合并
+    // 3. 多通道同 ID：[] 与 undefined 互补为单行并严格保留显式 []
     const acctEmptyEfforts = makeAccount({
       accountId: "ch_empty",
       label: "Shared",
@@ -853,7 +1040,17 @@ describe("初审修复 · S2 未修改预填不误提交、B1 拆分改名不跳
     });
     const splitCard = aggregateAccountsIntoCards([acctEmptyEfforts, acctUnknownEfforts])[0]!;
     const splitRows = buildAccountModelDisplayRows(splitCard);
-    assert.equal(splitRows.length, 2, "reasoningEfforts: [] 与 undefined 必须拆行展示");
+    assert.equal(splitRows.length, 1, "精确模型 ID 必须合并为一行");
+    assert.deepEqual(
+      splitRows[0]!.owners.map((o) => o.accountId),
+      ["ch_empty", "ch_unknown"],
+    );
+    assert.deepEqual(
+      splitRows[0]!.metadata?.capabilities?.reasoningEfforts,
+      [],
+      "缺字段互补必须严格保留显式 [] 而非丢弃为 undefined",
+    );
+    assert.equal(splitRows[0]!.conflicts.length, 0);
 
     // 4. ProviderModelsSection 仅存在唯一 pcc-manual-reasoning-efforts-input 且复用统一联动函数
     const modelsSectionPath = path.resolve(

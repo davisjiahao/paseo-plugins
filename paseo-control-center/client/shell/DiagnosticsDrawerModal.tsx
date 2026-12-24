@@ -739,7 +739,7 @@ export function DiagnosticsDrawerModal({ // 安全与运行诊断抽屉弹窗组
                     >
                       <View style={drawerStyles.snapshotMeta}>
                         <Text style={[shellStyles.diffPath, { color: theme.colors.foreground }]}>
-                          {snap.targetId} ·{" "}
+                          {snap.targetId}{snap.targetId === "hermes" ? " · " + (snap.profile ?? "default") : ""} ·{" "}
                           {snap.kind === "takeover"
                             ? "接管前像"
                             : snap.kind === "restore_pre_image"

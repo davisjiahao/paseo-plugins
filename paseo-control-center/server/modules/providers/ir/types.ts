@@ -90,7 +90,9 @@ export interface CanonicalRequest { // 统一入站/出站推理请求 IR
   stopSequences?: string[]; // 停止序列列表
   thinkingEnabled?: boolean; // 是否请求开启推理思考
   thinkingBudgetTokens?: number; // 思考 token 预算
-  reasoningEffort?: string; // Responses/Chat 推理强度
+  reasoningEffort?: string; // 跨协议推理强度，用小写表达
+  anthropicThinkingMode?: "adaptive" | "disabled"; // 保留自适应或明确关闭，不能擅自改为定额思考
+  geminiIncludeThoughts?: boolean; // 返回思考摘要与模型思考档位相互独立
 }
 
 export interface CanonicalUsage { // 归一化 Token 用量统计（对齐 04 TC-010 并扩展缓存/推理详情）

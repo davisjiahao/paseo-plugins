@@ -28,7 +28,65 @@ import {
   type TakeoverWriteContext,
 } from "./types"; // 引入适配器基线工具（含凭据解析与探测描述符，服务 S04/S12）
 
-// 改动原因：实现 Claude Code (2.1.332) 双文件适配器（~/.claude/settings.json 管 providers、~/.claude.json 管 mcp）；业务背景：支持双维/单维独立接管与多文件原子回滚（03 §2.5 / TC-001..004）；影响范围：server/core/adapters/
+import {
+  extractTakeoverSettings,
+  hasAnyDetectedSettings,
+  normalizeDetectedEffort,
+  normalizeEffortInput,
+  normalizeModelInput,
+  normalizeProtocolInput,
+  stripPccPrefix,
+  type NativeEffortLevel,
+  type NativeProtocol,
+  type NativeTakeoverSettings,
+} from "./native-settings"; // 引入 Claude Code 原生模型/角色/强度规范化辅助函数
+
+// 改动原因：实现 Claude Code (2.1.332+) 双文件适配器（~/.claude/settings.json 管 providers、~/.claude.json 管 mcp）；业务背景：支持双维/单维独立接管、多文件原子回滚以及原生 model/effortLevel/五角色 env 落盘与读回；影响范围：server/core/adapters/
+
+const CLAUDE_ALLOWED_EFFORTS: readonly NativeEffortLevel[] = ["low", "medium", "high", "max"]; // Claude Code 实测支持 4 档（low/medium/high/max）
+const CLAUDE_ALLOWED_PROTOCOLS: readonly NativeProtocol[] = ["anthropic_messages"]; // Claude Code 仅支持 Anthropic Messages 协议
+const CLAUDE_ROLE_ENV_MAP: ReadonlyArray<{ roleKey: "opus" | "sonnet" | "haiku" | "fable" | "subagent"; envKey: string }> = [
+  { roleKey: "opus", envKey: "ANTHROPIC_DEFAULT_OPUS_MODEL" },
+  { roleKey: "sonnet", envKey: "ANTHROPIC_DEFAULT_SONNET_MODEL" },
+  { roleKey: "haiku", envKey: "ANTHROPIC_DEFAULT_HAIKU_MODEL" },
+  { roleKey: "fable", envKey: "ANTHROPIC_DEFAULT_FABLE_MODEL" },
+  { roleKey: "subagent", envKey: "CLAUDE_CODE_SUBAGENT_MODEL" },
+];
+
+function detectClaudeSettings(data: Record<string, unknown>): NativeTakeoverSettings | undefined { // 从 ~/.claude/settings.json 真实读回主模型、推理强度与五角色映射
+  const env =
+    data.env && typeof data.env === "object" && !Array.isArray(data.env)
+      ? (data.env as Record<string, unknown>)
+      : {};
+  const detected: NativeTakeoverSettings = {};
+  const topModel = typeof data.model === "string" && data.model.trim().length > 0 ? data.model.trim() : undefined;
+  const envModel = typeof env.ANTHROPIC_MODEL === "string" && env.ANTHROPIC_MODEL.trim().length > 0 ? env.ANTHROPIC_MODEL.trim() : undefined;
+  if (topModel ?? envModel) detected.primaryModel = topModel ?? envModel;
+
+  // CLAUDE_CODE_EFFORT_LEVEL 环境变量优先于顶层 effortLevel，读回按实际生效优先级取值
+  const envEffort = normalizeDetectedEffort(env.CLAUDE_CODE_EFFORT_LEVEL);
+  const topEffort = normalizeDetectedEffort(data.effortLevel);
+  if (envEffort ?? topEffort) detected.primaryEffort = envEffort ?? topEffort;
+
+  if (typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim().length > 0) {
+    detected.protocol = "anthropic_messages";
+  }
+
+  const roles: Record<string, { model: string; effort?: string }> = {};
+  for (const { roleKey, envKey } of CLAUDE_ROLE_ENV_MAP) {
+    const val = typeof env[envKey] === "string" ? (env[envKey] as string).trim() : "";
+    if (roleKey === "subagent") {
+      const subEffort = normalizeDetectedEffort(env.CLAUDE_CODE_SUBAGENT_EFFORT);
+      if (val || subEffort) {
+        roles.subagent = { model: val, ...(subEffort ? { effort: subEffort } : {}) };
+      }
+    } else if (val) {
+      roles[roleKey] = { model: val };
+    }
+  }
+  if (Object.keys(roles).length > 0) detected.roles = roles;
+  return hasAnyDetectedSettings(detected) ? detected : undefined;
+}
 
 export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客户端适配器
   readonly targetId = "claude" as const; // 目标 ID
@@ -45,16 +103,71 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
     return files; // 返回受管路径列表
   }
 
-  private buildNextSettings(existing: Record<string, unknown> | null, ctx: TakeoverWriteContext): Record<string, unknown> { // 构造接管后的 ~/.claude/settings.json
+  private buildNextSettings(
+    existing: Record<string, unknown> | null,
+    ctx: TakeoverWriteContext,
+  ): { nextSettings: Record<string, unknown>; warnings: string[] } { // 构造接管后的 ~/.claude/settings.json（增量落盘原生 model/effortLevel/五角色 env，保留手工字段）
     const next = clonePlainObject(existing); // 复制原对象保留 hooks/permissions 等字段
     const rawEnv = next.env; // 读取原 env 映射
     const env: Record<string, unknown> =
       rawEnv && typeof rawEnv === "object" && !Array.isArray(rawEnv)
         ? { ...(rawEnv as Record<string, unknown>) }
         : {}; // 规范化 env 对象
+    const warnings: string[] = [];
 
     env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${ctx.activePort}`; // 切换 Anthropic 网关基址
     env.ANTHROPIC_AUTH_TOKEN = ctx.useEnvRef ? `\${${ctx.envVarName}}` : ctx.gatewayToken; // 优先环境变量占位符，否则局部 Token
+
+    const settings = extractTakeoverSettings(ctx);
+    if (settings) { // 仅按显式传入的字段执行增量写入或空串清除，未传入字段严格保留原样
+      normalizeProtocolInput(settings.protocol, CLAUDE_ALLOWED_PROTOCOLS, "Claude Code");
+
+      const modelPatch = normalizeModelInput(settings.primaryModel);
+      if (modelPatch.action === "set") {
+        next.model = stripPccPrefix(modelPatch.value); // Claude Code 原生主模型字段
+      } else if (modelPatch.action === "clear") {
+        delete next.model;
+      }
+
+      const effortPatch = normalizeEffortInput(settings.primaryEffort, CLAUDE_ALLOWED_EFFORTS, "Claude Code 主推理强度");
+      if (effortPatch.action === "set") {
+        next.effortLevel = effortPatch.value; // Claude Code 原生顶层推理强度
+        delete env.CLAUDE_CODE_EFFORT_LEVEL; // 清除旧 env 覆写，避免旧值掩盖 settings.effortLevel
+      } else if (effortPatch.action === "clear") {
+        delete next.effortLevel;
+        delete env.CLAUDE_CODE_EFFORT_LEVEL;
+      }
+
+      if (settings.roles) {
+        const unsupportedEffortRoles: string[] = [];
+        for (const { roleKey, envKey } of CLAUDE_ROLE_ENV_MAP) {
+          const role = settings.roles[roleKey];
+          if (!role) continue;
+          const roleModelPatch = normalizeModelInput(role.model);
+          if (roleModelPatch.action === "set") {
+            env[envKey] = stripPccPrefix(roleModelPatch.value);
+          } else if (roleModelPatch.action === "clear") {
+            delete env[envKey];
+          }
+          if (roleKey === "subagent") { // 实测 Claude Code 2.1.357 原生消费 CLAUDE_CODE_SUBAGENT_EFFORT
+            const subEffortPatch = normalizeEffortInput(role.effort, CLAUDE_ALLOWED_EFFORTS, "Claude Code 子 Agent 推理强度");
+            if (subEffortPatch.action === "set") {
+              env.CLAUDE_CODE_SUBAGENT_EFFORT = subEffortPatch.value;
+            } else if (subEffortPatch.action === "clear") {
+              delete env.CLAUDE_CODE_SUBAGENT_EFFORT;
+            }
+          } else if (typeof role.effort === "string" && role.effort.trim().length > 0) {
+            // 实测 Claude Code 无分档位（opus/sonnet/haiku/fable）独立 effort 环境变量，严禁虚构字段
+            unsupportedEffortRoles.push(roleKey);
+          }
+        }
+        if (unsupportedEffortRoles.length > 0) {
+          warnings.push(
+            `Claude Code 原生仅支持全局推理强度 (effortLevel) 与子 Agent 强度 (CLAUDE_CODE_SUBAGENT_EFFORT)，不支持单独设置 ${unsupportedEffortRoles.join("/")} 档位强度，已跳过无效字段`,
+          );
+        }
+      }
+    }
     if (typeof env.CLAUDE_CODE_MODEL_CAPABILITIES === "string") { // 改动原因：清理 CLAUDE_CODE_MODEL_CAPABILITIES 中 magpie/ 键并保留非 Magpie 能力映射（T02b-1）；业务背景：防止遗留 Magpie 模型能力干扰 Claude 选择器；影响范围：claude.ts
       try { // 安全解析模型能力 JSON 字符串
         const parsedCaps = JSON.parse(env.CLAUDE_CODE_MODEL_CAPABILITIES) as unknown; // 反序列化模型能力表
@@ -101,7 +214,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       picker.options = keptOptions; // 写回更新后的选项数组
       next.modelPicker = picker; // 写回 modelPicker
     }
-    return next; // 返回新配置对象
+    return { nextSettings: next, warnings }; // 返回新配置对象与边界提示
   }
 
   private buildNextClaudeJson(existing: Record<string, unknown> | null, ctx: TakeoverWriteContext): Record<string, unknown> { // 构造接管后的 ~/.claude.json
@@ -144,6 +257,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
     const magpieRefs: MagpieReference[] = []; // 收集 Magpie 引用
     const parseErrors: Array<{ filePath: string; message: string }> = []; // 收集语法错误
     const notes: string[] = [];
+    let detectedSettings: NativeTakeoverSettings | undefined;
     let providersStatus: DimensionStatus = "unmanaged"; // providers 状态
     let mcpStatus: DimensionStatus = "unmanaged"; // mcp 状态
 
@@ -154,6 +268,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       providersStatus = "parse_error";
       parseErrors.push({ filePath: settingsPath, message: settingsRes.message });
     } else {
+      detectedSettings = detectClaudeSettings(settingsRes.data); // 真实读回 Claude Code 原生主模型/强度/五角色配置
       const env =
         settingsRes.data.env && typeof settingsRes.data.env === "object" && !Array.isArray(settingsRes.data.env)
           ? (settingsRes.data.env as Record<string, unknown>)
@@ -268,7 +383,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       dimensionStatuses,
     });
 
-    return {
+    const inspection: TargetInspection & { settings?: NativeTakeoverSettings } = {
       targetId: this.targetId,
       displayName: this.displayName,
       status,
@@ -281,7 +396,9 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       magpieRefs,
       parseErrors,
       notes,
+      ...(detectedSettings ? { settings: detectedSettings } : {}),
     };
+    return inspection;
   }
 
   async previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult> { // 只读预览选中维度的目标文件变更
@@ -302,9 +419,12 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
     }
     const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [settingsRes?.data, claudeJsonRes?.data]); // 纳入 Claude 配置自带未登记凭据（P1-2）
     const scopedCtx: TakeoverWriteContext = { ...ctx, redactor: scopedRedactor };
+    const warnings: string[] = [];
 
     if (dims.includes("providers") && settingsRes) {
-      const nextText = `${JSON.stringify(this.buildNextSettings(settingsRes.data, scopedCtx), null, 2)}\n`;
+      const settingsPlan = this.buildNextSettings(settingsRes.data, scopedCtx);
+      warnings.push(...settingsPlan.warnings);
+      const nextText = `${JSON.stringify(settingsPlan.nextSettings, null, 2)}\n`;
       diffs.push(
         buildPreviewFileDiff({ // 改动原因：改用统一有界结构化 Diff 构造器输出完整 PreviewFileDiff DTO（T02b-1）；业务背景：满足 TC-006.3 与维度标识；影响范围：claude.ts
           path: settingsPath, // Claude settings.json 路径
@@ -333,6 +453,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       );
     }
 
+    const safeWarnings = [...new Set(warnings.map((w) => scopedRedactor.redactString(w)))];
     return {
       ok: true,
       allowed: true,
@@ -340,6 +461,7 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       dimensions: [...dims],
       expectedFiles,
       files: diffs,
+      ...(safeWarnings.length > 0 ? { warnings: safeWarnings } : {}),
     };
   }
 
@@ -350,7 +472,8 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       const filePath = this.paths.claudeSettingsPath();
       const readRes = await readJsonObjectSafe(filePath, ctx.preloadedFiles);
       if (readRes.kind === "parse_error") throw new Error(`PARSE_ERROR: ${readRes.message}`);
-      const nextText = `${JSON.stringify(this.buildNextSettings(readRes.data, ctx), null, 2)}\n`;
+      const { nextSettings } = this.buildNextSettings(readRes.data, ctx);
+      const nextText = `${JSON.stringify(nextSettings, null, 2)}\n`;
       await writeManagedTargetFile({ targetId: this.targetId, filePath, fileIndex, content: nextText, ctx });
       fileIndex += 1; // 递增文件序号
     }
@@ -368,7 +491,8 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
     dims: TakeoverDimension[],
     activePort: number,
     gatewayToken?: string,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回校验 Claude 对应维度有效语义与解析后凭据一致性（修复 S04）
+    ctx?: TakeoverWriteContext,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 读回校验 Claude 对应维度有效语义、原生设置落盘与凭据一致性
     const envMap = this.paths.getEnv(); // 读取注入环境用于解析 ${PASEO_CC_GATEWAY_TOKEN}
     if (dims.includes("providers")) {
       const readRes = await readJsonObjectSafe(this.paths.claudeSettingsPath());
@@ -381,6 +505,47 @@ export class ClaudeClientAdapter implements ClientAdapter { // Claude Code 客�
       const tokenCheck = verifyGatewayBearerToken(env.ANTHROPIC_AUTH_TOKEN, gatewayToken, envMap); // 常量时间校验 Claude ${VAR} 或内联令牌
       if (gatewayToken && !tokenCheck.ok) { // 禁止过期或不匹配的 env 引用通过读回
         return { ok: false, reason: "读回校验失败：Claude settings.json ANTHROPIC_AUTH_TOKEN 解析结果与当前网关 Token 不匹配" };
+      }
+      const settings = extractTakeoverSettings(ctx);
+      if (settings) { // 读回校验本次显式提交的 Claude Code 原生主模型/推理强度/五角色映射
+        normalizeProtocolInput(settings.protocol, CLAUDE_ALLOWED_PROTOCOLS, "Claude Code");
+        const modelPatch = normalizeModelInput(settings.primaryModel);
+        if (modelPatch.action === "set" && readRes.data.model !== stripPccPrefix(modelPatch.value)) {
+          return { ok: false, reason: `读回校验失败：Claude settings.json model=${String(readRes.data.model)} 与期望值不一致` };
+        }
+        if (modelPatch.action === "clear" && readRes.data.model !== undefined) {
+          return { ok: false, reason: "读回校验失败：Claude settings.json model 未按要求清除" };
+        }
+        const effortPatch = normalizeEffortInput(settings.primaryEffort, CLAUDE_ALLOWED_EFFORTS, "Claude Code 主推理强度");
+        if (effortPatch.action === "set") {
+          if (readRes.data.effortLevel !== effortPatch.value || env.CLAUDE_CODE_EFFORT_LEVEL !== undefined) {
+            return { ok: false, reason: "读回校验失败：Claude settings.json effortLevel 未生效或存在残留 CLAUDE_CODE_EFFORT_LEVEL 覆写" };
+          }
+        } else if (effortPatch.action === "clear" && (readRes.data.effortLevel !== undefined || env.CLAUDE_CODE_EFFORT_LEVEL !== undefined)) {
+          return { ok: false, reason: "读回校验失败：Claude settings.json 推理强度未按要求清除" };
+        }
+        if (settings.roles) {
+          for (const { roleKey, envKey } of CLAUDE_ROLE_ENV_MAP) {
+            const role = settings.roles[roleKey];
+            if (!role) continue;
+            const roleModelPatch = normalizeModelInput(role.model);
+            if (roleModelPatch.action === "set" && env[envKey] !== stripPccPrefix(roleModelPatch.value)) {
+              return { ok: false, reason: `读回校验失败：Claude settings.json env.${envKey} 与期望值不一致` };
+            }
+            if (roleModelPatch.action === "clear" && env[envKey] !== undefined) {
+              return { ok: false, reason: `读回校验失败：Claude settings.json env.${envKey} 未按要求清除` };
+            }
+            if (roleKey === "subagent") {
+              const subEffortPatch = normalizeEffortInput(role.effort, CLAUDE_ALLOWED_EFFORTS, "Claude Code 子 Agent 推理强度");
+              if (subEffortPatch.action === "set" && env.CLAUDE_CODE_SUBAGENT_EFFORT !== subEffortPatch.value) {
+                return { ok: false, reason: "读回校验失败：Claude settings.json env.CLAUDE_CODE_SUBAGENT_EFFORT 与期望值不一致" };
+              }
+              if (subEffortPatch.action === "clear" && env.CLAUDE_CODE_SUBAGENT_EFFORT !== undefined) {
+                return { ok: false, reason: "读回校验失败：Claude settings.json env.CLAUDE_CODE_SUBAGENT_EFFORT 未按要求清除" };
+              }
+            }
+          }
+        }
       }
     }
 

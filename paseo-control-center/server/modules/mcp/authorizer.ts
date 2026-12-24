@@ -1,10 +1,11 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js"; // 引入 MCP SDK 标准 Tool 定义
 import { evaluateMcpBudget, type McpBudgetSummary } from "../../../shared/budget"; // 引入 T0 冻结的 UTF-8 字节预算计算纯函数
-import type { ConfigStore } from "../../core/config-store"; // 引入热缓存配置存储（0 磁盘 I/O）
+import type { ModuleContext } from "../../core/module-context";
 import type { McpMetadataCache } from "./cache"; // 引入工具元数据热缓存
 import { META_TOOL_DEFINITIONS } from "./meta-tools"; // 引入 Meta-Tool Mode 固定 2 个元工具定义
 import {
   buildQualifiedToolName,
+  hermesMcpServers,
   normalizeMcpStoredConfig,
   parseQualifiedToolName,
   type McpStoredConfig,
@@ -30,16 +31,13 @@ export class McpAuthorizationError extends Error { // 统一授权拒绝异常�
 }
 
 export class EndpointAuthorizer { // 按端点实时授权与预算评估器（全程 0 磁盘 I/O）
-  private readonly config: ConfigStore; // 内存热缓存 ConfigStore
-  private readonly cache: McpMetadataCache; // 内存热缓存元数据表
-
-  constructor(config: ConfigStore, cache: McpMetadataCache) { // 注入只读热缓存依赖
-    this.config = config; // 保存配置存储引用
-    this.cache = cache; // 保存缓存引用
-  }
+  constructor(
+    private readonly ctx: Pick<ModuleContext, "config" | "secrets" | "paths">,
+    private readonly cache: McpMetadataCache,
+  ) {}
 
   readConfig(): McpStoredConfig { // 从内存热缓存读取并规整当前 MCP 配置（0 磁盘 I/O）
-    return normalizeMcpStoredConfig(this.config.read<unknown>("mcp")); // 返回强类型配置快照
+    return normalizeMcpStoredConfig(this.ctx.config.read<unknown>("mcp")); // 返回强类型配置快照
   }
 
   isRegisteredAgent(agentId: string): boolean { // 校验 :agent 是否为已注册端点（未注册一律返回 HTTP 404）
@@ -48,8 +46,14 @@ export class EndpointAuthorizer { // 按端点实时授权与预算评估器（�
     return Object.prototype.hasOwnProperty.call(cfg.endpoints, agentId); // 严格查表（禁隐式放行未知端点）
   }
 
-  getEndpoint(agentId: string): McpStoredEndpoint | null { // 读取指定已注册端点配置
-    const cfg = this.readConfig(); // 读内存配置
+  getEndpoint(agentId: string, cfg = this.readConfig()): McpStoredEndpoint | null {
+    // 服务作用域与会话绑定。列表、发现和调用始终只拿到这一条实时策略。
+    if (agentId.startsWith("hermes/")) {
+      const id = agentId.slice("hermes/".length);
+      if (!hermesMcpServers(cfg, this.ctx, id).length) return null;
+      const endpoint = cfg.endpoints.hermes;
+      return { ...endpoint, agentId, servers: { [id]: endpoint.servers[id] } };
+    }
     return Object.prototype.hasOwnProperty.call(cfg.endpoints, agentId) ? cfg.endpoints[agentId] : null; // 不存在返回 null
   }
 
@@ -63,7 +67,7 @@ export class EndpointAuthorizer { // 按端点实时授权与预算评估器（�
    */
   resolveAllowed(agentId: string): ResolvedAllowedTool[] { // 供 tools/list、find_tools、call_tool 共用
     const cfg = this.readConfig(); // 读内存最新配置
-    const endpoint = Object.prototype.hasOwnProperty.call(cfg.endpoints, agentId) ? cfg.endpoints[agentId] : null; // 查端点
+    const endpoint = this.getEndpoint(agentId, cfg); // 查端点
     if (!endpoint) return []; // 未注册端点零工具
 
     const allowed: ResolvedAllowedTool[] = []; // 收集全部授权通过的工具
@@ -93,7 +97,7 @@ export class EndpointAuthorizer { // 按端点实时授权与预算评估器（�
    */
   assertToolAllowed(agentId: string, qualifiedName: string): { server: McpStoredServer; toolName: string; qualifiedName: string } {
     const cfg = this.readConfig(); // 读内存最新配置（确保同一已初始化会话内策略变更立即生效）
-    const endpoint = Object.prototype.hasOwnProperty.call(cfg.endpoints, agentId) ? cfg.endpoints[agentId] : null; // 查端点
+    const endpoint = this.getEndpoint(agentId, cfg); // 查端点
     if (!endpoint) { // 未注册端点硬拒
       throw new McpAuthorizationError("ENDPOINT_NOT_FOUND", `Endpoint '${agentId}' is not registered`, agentId, qualifiedName);
     }

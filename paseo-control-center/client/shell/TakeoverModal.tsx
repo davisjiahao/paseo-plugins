@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native"; // 引入 Reac
 import type { PluginTheme } from "@getpaseo/plugin"; // 引入 Paseo 主题类型
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui"; // 引入宿主 Modal、ScrollView 与 Lucide Icon
 import type { CliBinaryStatus } from "../../shared/rpc"; // 引入本机 CLI 二进制只读探测结果类型
-import type { PreviewTakeoverResult, TakeoverDimension, TargetInspection } from "../../shared/types"; // 引入预览与维度共享类型
+import type { PreviewTakeoverResult, TakeoverDimension, TakeoverSettings, TargetInspection } from "../../shared/types"; // 引入预览、维度与显式配置补丁共享类型
 import {
   TAKEOVER_DIMENSION_IMPACT,
   TAKEOVER_WIZARD_STEPS,
@@ -28,6 +28,7 @@ export interface TakeoverModalProps { // 接管预览弹窗组件属性
   readonly target: TargetInspection | null; // 当前待接管目标
   readonly binaryStatus?: CliBinaryStatus | null; // 该目标的本机 CLI 二进制只读探测状态
   readonly selectedDimensions: readonly TakeoverDimension[]; // 当前勾选接管维度
+  readonly settings?: TakeoverSettings; // 本次预览携带的显式变更配置补丁（仅展示非空字段）
   readonly preview: PreviewTakeoverResult | null; // 服务端返回的脱敏预览结果
   readonly loading: boolean; // 正在拉取预览或提交接管标记
   readonly staleDetected?: boolean; // 是否命中 PREVIEW_STALE（锁定确认直到最新重新预览返回）
@@ -226,6 +227,7 @@ export function TakeoverModal({ // 升级版三步向导接管预览与二次确
   target,
   binaryStatus = null,
   selectedDimensions,
+  settings,
   preview,
   loading,
   staleDetected = false,
@@ -488,6 +490,33 @@ export function TakeoverModal({ // 升级版三步向导接管预览与二次确
                         </Text>
                       );
                     })}
+                    {settings && (
+                      <Text
+                        testID="pcc-takeover-settings-summary"
+                        style={[shellStyles.captionText, { color: theme.colors.accent }]}
+                      >
+                        • 本次附带显式配置：
+                        {[
+                          settings.profile ? `profile=${settings.profile}` : null,
+                          settings.primaryModel ? `主模型=${settings.primaryModel}` : null,
+                          settings.primaryEffort !== undefined
+                            ? `档位=${settings.primaryEffort === "" ? "清除" : settings.primaryEffort}`
+                            : null,
+                          settings.protocol ? `协议=${settings.protocol}` : null,
+                          settings.isolatedLaunch !== undefined
+                            ? `独立启动=${settings.isolatedLaunch ? "开启" : "关闭"}`
+                            : null,
+                          settings.roles && Object.keys(settings.roles).length > 0
+                            ? `角色=${Object.keys(settings.roles).join("/")}`
+                            : null,
+                          settings.selectedMcpIds !== undefined
+                            ? `MCP=${settings.selectedMcpIds.length}项`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ") || "仅作用域"}
+                      </Text>
+                    )}
                   </View>
                 )}
               </View>

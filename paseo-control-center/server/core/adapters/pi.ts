@@ -31,7 +31,80 @@ import {
   type TakeoverWriteContext,
 } from "./types"; // 引入适配器通用基线（含凭据解析与探测描述符，服务 S04/S12）
 
-// 改动原因：实现 Pi (1.6.0) 三文件适配器（providers 同事务同步 models.json + settings.json 活跃与回退模型，mcp 管 mcp.json）；业务背景：闭合 03 §2.5 / TC-002..004 Pi 双文件 providers 接管与 fallback 退场扫描；影响范围：server/core/adapters/
+import {
+  extractTakeoverSettings,
+  hasAnyDetectedSettings,
+  normalizeDetectedEffort,
+  normalizeEffortInput,
+  normalizeModelInput,
+  normalizeProtocolInput,
+  stripPccPrefix,
+  type NativeEffortLevel,
+  type NativeProtocol,
+  type NativeTakeoverSettings,
+} from "./native-settings"; // 引入 Pi 原生模型/思考档位/协议规范化辅助函数
+
+// 改动原因：实现 Pi (1.6.0+) 三文件适配器（providers 同事务同步 models.json + settings.json 活跃与回退模型，mcp 管 mcp.json）；业务背景：支持双文件 providers 接管、fallback 退场扫描与原生协议/主模型/defaultThinkingLevel 落盘和读回；影响范围：server/core/adapters/
+
+const PI_ALLOWED_EFFORTS: readonly NativeEffortLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]; // Pi 原生 ThinkingLevel（none 对应 off）
+const PI_ALLOWED_PROTOCOLS: readonly NativeProtocol[] = ["openai_chat", "openai_responses", "anthropic_messages"];
+
+function protocolToPiApi(protocol: NativeProtocol): string { // 标准协议映射至 Pi models.json providers.pcc.api
+  if (protocol === "openai_responses") return "openai-responses";
+  if (protocol === "anthropic_messages") return "anthropic-messages";
+  return "openai-completions";
+}
+
+function piApiToProtocol(api: unknown): NativeProtocol | undefined { // Pi models.json api 反向映射至标准协议
+  if (api === "openai-responses") return "openai_responses";
+  if (api === "anthropic-messages") return "anthropic_messages";
+  if (api === "openai-completions") return "openai_chat";
+  return undefined;
+}
+
+function expectedPiBaseUrl(activePort: number, api: unknown): string { // Anthropic SDK 走 /v1/messages 或 /messages 均命中根路径，OpenAI 协议走 /v1
+  return api === "anthropic-messages" ? `http://127.0.0.1:${activePort}` : `http://127.0.0.1:${activePort}/v1`;
+}
+
+function toPiThinkingLevel(effort: NativeEffortLevel): string { // Pi settings.json 使用 "off" 对应标准 "none"
+  return effort === "none" ? "off" : effort;
+}
+
+function fromPiThinkingLevel(raw: unknown): NativeEffortLevel | undefined { // Pi settings.json defaultThinkingLevel 读回归一化
+  if (typeof raw !== "string") return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "off") return "none";
+  return normalizeDetectedEffort(lower);
+}
+
+function detectPiSettings(
+  modelsData: Record<string, unknown> | null,
+  settingsData: Record<string, unknown> | null,
+): NativeTakeoverSettings | undefined { // 从 Pi models.json + settings.json 真实读回主模型、思考档位与协议
+  const detected: NativeTakeoverSettings = {};
+  if (settingsData) {
+    if (typeof settingsData.defaultModel === "string" && settingsData.defaultModel.trim().length > 0) {
+      detected.primaryModel = stripPccPrefix(settingsData.defaultModel);
+    }
+    const effort = fromPiThinkingLevel(settingsData.defaultThinkingLevel);
+    if (effort) detected.primaryEffort = effort;
+  }
+  if (modelsData) {
+    const providersObj =
+      modelsData.providers && typeof modelsData.providers === "object" && !Array.isArray(modelsData.providers)
+        ? (modelsData.providers as Record<string, unknown>)
+        : {};
+    const defaultProv = typeof settingsData?.defaultProvider === "string" ? settingsData.defaultProvider : "";
+    const activeObj =
+      defaultProv && providersObj[defaultProv] && typeof providersObj[defaultProv] === "object"
+        ? (providersObj[defaultProv] as Record<string, unknown>)
+        : null;
+    const pccObj = providersObj.pcc && typeof providersObj.pcc === "object" ? (providersObj.pcc as Record<string, unknown>) : null;
+    const proto = piApiToProtocol(pccObj?.api) ?? piApiToProtocol(activeObj?.api);
+    if (proto) detected.protocol = proto;
+  }
+  return hasAnyDetectedSettings(detected) ? detected : undefined;
+}
 
 function collectMagpieRefsFromContainer( // 改动原因：统一扫描对象容器中的键/字符串/字符串数组/嵌套对象 magpie/* 引用，消除 jevRouter 与 compaction.modelOverrides 漏检（T02b-1）；影响范围：pi.ts
   container: unknown,
@@ -158,10 +231,20 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
           ? prevMagpie.models
           : [{ id: "group/normal", name: "PCC Normal" }]; // 仅未注入目录时走受控兼容回退
 
+    const settings = extractTakeoverSettings(ctx);
+    const requestedProtocol = normalizeProtocolInput(settings?.protocol, PI_ALLOWED_PROTOCOLS, "Pi Agent");
+    const effectiveApi = requestedProtocol
+      ? protocolToPiApi(requestedProtocol)
+      : typeof prevPcc.api === "string"
+        ? prevPcc.api
+        : typeof prevMagpie.api === "string"
+          ? prevMagpie.api
+          : "openai-completions";
+
     providers.pcc = {
       ...prevPcc,
-      baseUrl: `http://127.0.0.1:${ctx.activePort}/v1`,
-      api: typeof prevPcc.api === "string" ? prevPcc.api : typeof prevMagpie.api === "string" ? prevMagpie.api : "openai-completions",
+      baseUrl: expectedPiBaseUrl(ctx.activePort, effectiveApi),
+      api: effectiveApi,
       authHeader: true,
       apiKey: ctx.useEnvRef ? `\${${ctx.envVarName}}` : ctx.gatewayToken,
       models: modelsList, // 写入同源启用模型清单
@@ -285,6 +368,32 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       next.compaction = nextCompaction; // 写回 compaction
     }
 
+    const settings = extractTakeoverSettings(ctx);
+    if (settings) { // 仅按显式传入的原生设置执行增量覆盖或空串清除，未传入字段严格保留原配置
+      normalizeProtocolInput(settings.protocol, PI_ALLOWED_PROTOCOLS, "Pi Agent");
+
+      const modelPatch = normalizeModelInput(settings.primaryModel);
+      if (modelPatch.action === "set") {
+        next.defaultProvider = "pcc";
+        next.defaultModel = stripPccPrefix(modelPatch.value); // Pi settings.json defaultModel 始终为不含 provider 前缀的裸 ID
+      } else if (modelPatch.action === "clear") {
+        delete next.defaultModel;
+      }
+
+      const effortPatch = normalizeEffortInput(settings.primaryEffort, PI_ALLOWED_EFFORTS, "Pi 主推理强度");
+      if (effortPatch.action === "set") {
+        next.defaultThinkingLevel = toPiThinkingLevel(effortPatch.value); // 标准 none -> Pi 原生 off
+      } else if (effortPatch.action === "clear") {
+        delete next.defaultThinkingLevel;
+      }
+
+      // 实测 Pi 1.11.0 settings-schema.d.ts 无独立 submodel / subagent 原生配置键，严禁虚构无效字段
+      const submodelRole = settings.roles?.submodel;
+      if (submodelRole && (submodelRole.model.trim().length > 0 || (submodelRole.effort && submodelRole.effort.trim().length > 0))) {
+        warnings.push("Pi Agent 原生 settings.json 不支持独立子模型配置（roles.submodel），已跳过未写入无效键");
+      }
+    }
+
     return {
       nextSettings: next, // 返回新 settings.json 对象
       warnings: [...new Set(warnings)], // 去重返回保留项告警列表
@@ -332,6 +441,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
     const magpieRefs: MagpieReference[] = [];
     const parseErrors: Array<{ filePath: string; message: string }> = [];
     const notes: string[] = [];
+    let detectedSettings: NativeTakeoverSettings | undefined;
     let providersStatus: DimensionStatus = "unmanaged";
     let mcpStatus: DimensionStatus = "unmanaged";
 
@@ -364,11 +474,15 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       }
       const pccModelValid =
         pccDef !== null &&
-        pccBaseUrl === `http://127.0.0.1:${activePort}/v1` &&
+        pccBaseUrl === expectedPiBaseUrl(activePort, pccDef.api) &&
         pccDef.authHeader === true &&
         provTokenOk;
 
       const settingsData = settingsRes.kind === "ok" ? settingsRes.data : {};
+      detectedSettings = detectPiSettings(
+        modelsRes.kind === "ok" ? modelsRes.data : null,
+        settingsRes.kind === "ok" ? settingsRes.data : null,
+      ); // 真实读回 Pi 主模型/defaultThinkingLevel/协议设置
       const settingsMagpieRefs = settingsRes.kind === "ok" ? collectPiSettingsMagpieRefs(settingsData, settingsPath) : [];
       magpieRefs.push(...settingsMagpieRefs);
 
@@ -473,7 +587,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       dimensionStatuses,
     });
 
-    return {
+    const inspection: TargetInspection & { settings?: NativeTakeoverSettings } = {
       targetId: this.targetId,
       displayName: this.displayName,
       status,
@@ -486,7 +600,9 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       magpieRefs,
       parseErrors,
       notes,
+      ...(detectedSettings ? { settings: detectedSettings } : {}),
     };
+    return inspection;
   }
 
   async previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult> { // 只读预览 Pi 选中维度变更（providers 同包含双文件）
@@ -635,7 +751,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       }
       const providers = modelsRes.data.providers as Record<string, unknown> | undefined;
       const pcc = providers?.pcc as Record<string, unknown> | undefined;
-      const expectedBase = `http://127.0.0.1:${activePort}/v1`;
+      const expectedBase = expectedPiBaseUrl(activePort, pcc?.api);
       if (!pcc || pcc.baseUrl !== expectedBase || pcc.authHeader !== true || typeof pcc.apiKey !== "string" || !pcc.apiKey) {
         return { ok: false, reason: `读回校验失败：Pi models.json providers.pcc 未生效指向 ${expectedBase}` };
       }
@@ -657,6 +773,31 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
         isPiDefaultSelectionAcceptable(settingsRes.data) || isRetainedMagpieAllowed(defaultModel);
       if (!defaultValid) {
         return { ok: false, reason: "读回校验失败：Pi settings.json 活跃默认模型未指向有效目标" };
+      }
+      const settings = extractTakeoverSettings(ctx);
+      if (settings) { // 读回校验本次显式提交的 Pi 原生协议、主模型与思考档位
+        const reqProto = normalizeProtocolInput(settings.protocol, PI_ALLOWED_PROTOCOLS, "Pi Agent");
+        if (reqProto && pcc.api !== protocolToPiApi(reqProto)) {
+          return { ok: false, reason: `读回校验失败：Pi providers.pcc.api=${String(pcc.api)} 与期望协议 ${reqProto} 不一致` };
+        }
+        const modelPatch = normalizeModelInput(settings.primaryModel);
+        if (modelPatch.action === "set") {
+          const expectedBare = stripPccPrefix(modelPatch.value);
+          if (settingsRes.data.defaultProvider !== "pcc" || settingsRes.data.defaultModel !== expectedBare) {
+            return { ok: false, reason: `读回校验失败：Pi settings.json 默认模型未落盘为 pcc / ${expectedBare}` };
+          }
+        } else if (modelPatch.action === "clear" && settingsRes.data.defaultModel !== undefined) {
+          return { ok: false, reason: "读回校验失败：Pi settings.json defaultModel 未按要求清除" };
+        }
+        const effortPatch = normalizeEffortInput(settings.primaryEffort, PI_ALLOWED_EFFORTS, "Pi 主推理强度");
+        if (effortPatch.action === "set") {
+          const expectedPiEffort = toPiThinkingLevel(effortPatch.value);
+          if (settingsRes.data.defaultThinkingLevel !== expectedPiEffort) {
+            return { ok: false, reason: `读回校验失败：Pi defaultThinkingLevel=${String(settingsRes.data.defaultThinkingLevel)} 与期望值 ${expectedPiEffort} 不一致` };
+          }
+        } else if (effortPatch.action === "clear" && settingsRes.data.defaultThinkingLevel !== undefined) {
+          return { ok: false, reason: "读回校验失败：Pi defaultThinkingLevel 未按要求清除" };
+        }
       }
     }
 
@@ -716,7 +857,7 @@ export class PiClientAdapter implements ClientAdapter { // Pi 客户端适配器
       settingsMagpieRefs.length === 0 &&
       !isMagpieUrl(activeBaseUrl); // 与 inspect / verifyEffectiveConfig 统一口径（含自定义 defaultProvider 与 jevRouter/compaction）
     const provEndpointOk =
-      pccProv?.baseUrl === `http://127.0.0.1:${activePort}/v1` && pccProv?.authHeader === true && selectionAcceptable;
+      pccProv?.baseUrl === expectedPiBaseUrl(activePort, pccProv?.api) && pccProv?.authHeader === true && selectionAcceptable;
     const resolvedProv = resolveTokenFromConfigValue(typeof pccProv?.apiKey === "string" ? pccProv.apiKey : undefined, envMap);
 
     const servers = mcpRes.kind === "ok" && mcpRes.data.mcpServers && typeof mcpRes.data.mcpServers === "object"

@@ -36,7 +36,7 @@ export interface ModuleContext { // T0 冻结并注入 M1–M4 的全部核心�
   readonly config: ConfigStore; // 热缓存配置存储（含 getEnabledMcpUpstreams）
   readonly snapshots: SnapshotService; // 不可变快照服务
   readonly httpRouter: LocalHttpRouter; // 127.0.0.1 单端口数据面路由注册器
-  readonly adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 6 目标客户端适配器只读表
+  readonly adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 7 目标客户端适配器只读表
   readonly tx: TakeoverTransactionManager; // 接管与还原事务管理器
   readonly fileWriteLocks?: FileWriteLockRegistry; // 改动原因：向 Hooks 等模块透传跨模块物理文件写锁注册表（T02b-2）；影响范围：module-context.ts、index.server.ts、hooks/
   readonly fsOptions: AtomicFsOptions; // 含沙箱可写根守卫与写观测的原子文件选项

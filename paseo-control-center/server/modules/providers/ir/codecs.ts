@@ -989,6 +989,7 @@ export function decodeInboundRequest( // 按入站协议将原始 JSON 请求体
           .filter((item): item is CanonicalToolDefinition => item !== null)
       : undefined;
     const thinking = (body.thinking ?? {}) as Record<string, unknown>; // 读取 thinking 开关
+    const effort = asString((body.output_config as Record<string, unknown> | undefined)?.effort);
     const toolChoice = decodeToolChoice("anthropic_messages", body.tool_choice);
     const responseFormat = decodeResponseFormat("anthropic_messages", body);
     const stopSequences = decodeStopSequences(body.stop_sequences);
@@ -1006,6 +1007,8 @@ export function decodeInboundRequest( // 按入站协议将原始 JSON 请求体
       ...(typeof body.temperature === "number" ? { temperature: body.temperature } : {}),
       ...(typeof body.top_p === "number" ? { topP: body.top_p } : {}),
       ...(stopSequences ? { stopSequences } : {}),
+      ...(effort ? { reasoningEffort: effort } : {}),
+      ...(thinking.type === "adaptive" || thinking.type === "disabled" ? { anthropicThinkingMode: thinking.type } : {}),
       ...(thinking.type === "enabled" ? { thinkingEnabled: true } : {}),
       ...(typeof thinking.budget_tokens === "number" ? { thinkingBudgetTokens: thinking.budget_tokens } : {}),
     };
@@ -1109,6 +1112,7 @@ export function decodeInboundRequest( // 按入站协议将原始 JSON 请求体
   }
   const genCfg = (body.generationConfig ?? {}) as Record<string, unknown>; // 读取生成参数
   const thinkingCfg = (genCfg.thinkingConfig ?? {}) as Record<string, unknown>;
+  const level = asString(thinkingCfg.thinkingLevel).toLowerCase();
   const toolChoice = decodeToolChoice("gemini", body.toolConfig);
   const responseFormat = decodeResponseFormat("gemini", body);
   const stopSequences = decodeStopSequences(genCfg.stopSequences);
@@ -1125,6 +1129,8 @@ export function decodeInboundRequest( // 按入站协议将原始 JSON 请求体
     ...(typeof genCfg.temperature === "number" ? { temperature: genCfg.temperature } : {}),
     ...(typeof genCfg.topP === "number" ? { topP: genCfg.topP } : {}),
     ...(stopSequences ? { stopSequences } : {}),
+    ...(level ? { reasoningEffort: level } : {}),
+    ...(typeof thinkingCfg.includeThoughts === "boolean" ? { geminiIncludeThoughts: thinkingCfg.includeThoughts } : {}),
     ...(thinkingCfg.includeThoughts === true || typeof thinkingCfg.thinkingBudget === "number"
       ? { thinkingEnabled: true }
       : {}),
@@ -1528,6 +1534,12 @@ export function encodeUpstreamRequest( // 将 CanonicalRequest 编码为目标�
       }
     }
 
+    // effort 与结构化输出同属 output_config。跨协议只传目标支持的档位。
+    const effort = req.reasoningEffort;
+    if (effort && (req.sourceProtocol === "anthropic_messages" || ["low", "medium", "high", "max"].includes(effort))) {
+      outputConfig = { ...outputConfig, effort };
+    }
+
     const body: Record<string, unknown> = {
       model: upstreamModel,
       max_tokens: req.maxTokens ?? 4096,
@@ -1539,7 +1551,9 @@ export function encodeUpstreamRequest( // 将 CanonicalRequest 编码为目标�
       ...(req.stopSequences && req.stopSequences.length > 0 ? { stop_sequences: req.stopSequences } : {}),
       ...(encodedChoice !== undefined ? { tool_choice: encodedChoice } : {}),
       ...(outputConfig ? { output_config: outputConfig } : {}),
-      ...(req.thinkingEnabled
+      ...(req.anthropicThinkingMode
+        ? { thinking: { type: req.anthropicThinkingMode } }
+        : req.thinkingEnabled
         ? { thinking: { type: "enabled", budget_tokens: req.thinkingBudgetTokens ?? 1024 } }
         : {}),
       ...(req.tools && req.tools.length > 0
@@ -1669,9 +1683,15 @@ export function encodeUpstreamRequest( // 将 CanonicalRequest 编码为目标�
       genConfig.responseMimeType = "text/plain";
     }
   }
-  if (req.thinkingEnabled) {
+  // 档位和 token 预算互斥。单独传入档位不应自动请求返回思考摘要。
+  const level = req.reasoningEffort?.toLowerCase();
+  const useLevel = level && req.thinkingBudgetTokens === undefined &&
+    (req.sourceProtocol === "gemini" || ["minimal", "low", "medium", "high"].includes(level));
+  const includeThoughts = req.sourceProtocol === "gemini" ? req.geminiIncludeThoughts : req.thinkingEnabled;
+  if (req.thinkingEnabled || useLevel || includeThoughts !== undefined) {
     genConfig.thinkingConfig = {
-      includeThoughts: true,
+      ...(includeThoughts !== undefined ? { includeThoughts } : {}),
+      ...(useLevel ? { thinkingLevel: level.toUpperCase() } : {}),
       ...(req.thinkingBudgetTokens !== undefined ? { thinkingBudget: req.thinkingBudgetTokens } : {}),
     };
   }

@@ -86,7 +86,9 @@ test("B2b-GenericAgent/1 · 5 预设 × 3 协议端口推导与脱敏片段严�
 
   // P1-1 回归：默认 MCP 端点严格落在 EndpointAuthorizer 已注册 5 端点集合 ["agy","codex","claude","pi","opencode"] 内，绝不产出 404 的 /mcp/cursor
   const registeredSet = new Set<string>(DEFAULT_REGISTERED_MCP_AGENTS);
-  assert.equal(REGISTERED_GENERIC_MCP_AGENTS.length, DEFAULT_REGISTERED_MCP_AGENTS.length);
+  // Hermes 已注册但仅接受 /mcp/hermes/<服务>，不能生成无服务名的聚合地址。
+  assert.ok(registeredSet.has("hermes"));
+  assert.deepEqual([...REGISTERED_GENERIC_MCP_AGENTS].sort(), DEFAULT_REGISTERED_MCP_AGENTS.filter(id => id !== "hermes").sort());
   for (const agent of REGISTERED_GENERIC_MCP_AGENTS) {
     assert.equal(registeredSet.has(agent), true, `前端可选 MCP 端点 ${agent} 必须命中后端注册集`);
   }

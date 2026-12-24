@@ -3,6 +3,11 @@ import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 Magpie 34
 
 // 改动原因：实现 Codex 节级保注释 TOML 补丁器；业务背景：在 23KB+ 带注释与未知节的 ~/.codex/config.toml 中精确切换活动 model_provider="pcc"、写入 [model_providers.pcc] 与 [mcp_servers.pcc]（严禁 bearer_token）并停用旧 3425 MCP，同时原样保留全部注释与无关字节（03 §2.5 / TC-002）；影响范围：server/core/adapters/codex.ts
 
+export type TomlScalarPatch =
+  | { action: "keep" } // 保留原文件配置不动
+  | { action: "clear" } // 显式删除原键（保留注释与其余行）
+  | { action: "set"; value: string }; // 原地更新或追加字符串值
+
 export interface CodexTomlPatchInput { // Codex TOML 补丁入参
   includeProviders: boolean; // 是否接管 providers 维度
   includeMcp: boolean; // 是否接管 mcp 维度
@@ -10,6 +15,10 @@ export interface CodexTomlPatchInput { // Codex TOML 补丁入参
   gatewayToken: string; // 当前本地网关 Token
   useEnvRef: boolean; // 是否优先使用环境变量引用
   envVarName: string; // 环境变量名（PASEO_CC_GATEWAY_TOKEN）
+  modelPatch?: TomlScalarPatch; // 可选顶层 model 增量补丁（缺省保原样）
+  reasoningEffortPatch?: TomlScalarPatch; // 可选顶层 model_reasoning_effort 增量补丁（缺省保原样）
+  subagentModelPatch?: TomlScalarPatch; // 可选 [agents].default_subagent_model 增量补丁（Codex 原生字段）
+  subagentEffortPatch?: TomlScalarPatch; // 可选 [agents].default_subagent_reasoning_effort 增量补丁（Codex 原生字段）
 }
 
 interface TomlSectionSlice { // 顶层表头节的起止行切片
@@ -87,6 +96,24 @@ function upsertKeyInSectionLines(sectionLines: string[], key: string, renderedVa
   return updated; // 返回更新后节内容
 }
 
+function removeKeyInSectionLines(sectionLines: string[], key: string): string[] { // 在单个节内精准删除某键赋值行（保留其余键与独立注释行）
+  const keyPattern = new RegExp(`^\\s*${key}\\s*=`);
+  return sectionLines.filter((line) => {
+    if (line.trim().startsWith("#") || parseTomlHeaderName(line) !== null) return true;
+    return !keyPattern.test(line);
+  });
+}
+
+function applyStringPatchToSectionLines(
+  sectionLines: string[],
+  key: string,
+  patch?: TomlScalarPatch,
+): string[] { // 按 keep/clear/set 语义增量修改单个字符串键
+  if (!patch || patch.action === "keep") return sectionLines;
+  if (patch.action === "clear") return removeKeyInSectionLines(sectionLines, key);
+  return upsertKeyInSectionLines(sectionLines, key, `"${escapeTomlString(patch.value)}"`);
+}
+
 function buildProviderPccLines(input: CodexTomlPatchInput): string[] { // 构造 [model_providers.pcc] 节行内容
   const lines = [
     "[model_providers.pcc]",
@@ -146,14 +173,30 @@ export function patchCodexConfigToml(originalText: string | null, input: CodexTo
   const rebuiltSections: string[][] = []; // 按原顺序重建全部节
   let replacedProviderPcc = false; // 标记是否已原地替换 [model_providers.pcc]
   let replacedMcpPcc = false; // 标记是否已原地替换 [mcp_servers.pcc]
+  let patchedAgentsTable = false; // 标记是否已在既有 [agents] 节原地更新子 Agent 配置
+  const wantsAgentsSection =
+    input.includeProviders &&
+    (input.subagentModelPatch?.action === "set" || input.subagentEffortPatch?.action === "set");
 
   for (const sec of sections) { // 遍历原始各节，非目标节逐字节原样保留
     const secLines = lines.slice(sec.startLine, sec.endLine); // 切出原始行
     const norm = normalizeHeaderKey(sec.header); // 归一化表头名
 
-    if (sec.header === "") { // 顶层前言区：接管 providers 时切换顶层活动 model_provider = "pcc"
-      const nextTop = input.includeProviders ? upsertKeyInSectionLines(secLines, "model_provider", '"pcc"') : secLines;
+    if (sec.header === "") { // 顶层前言区：接管 providers 时切换顶层活动 model_provider="pcc" 并按需增量更新 model/model_reasoning_effort
+      let nextTop = input.includeProviders ? upsertKeyInSectionLines(secLines, "model_provider", '"pcc"') : secLines;
+      if (input.includeProviders) {
+        nextTop = applyStringPatchToSectionLines(nextTop, "model", input.modelPatch);
+        nextTop = applyStringPatchToSectionLines(nextTop, "model_reasoning_effort", input.reasoningEffortPatch);
+      }
       rebuiltSections.push(nextTop); // 写入前言区
+      continue;
+    }
+
+    if (input.includeProviders && norm === "agents") { // 原地更新既有 [agents] 节的默认子 Agent 模型与强度，原样保留其余键与注释
+      let nextAgents = applyStringPatchToSectionLines(secLines, "default_subagent_model", input.subagentModelPatch);
+      nextAgents = applyStringPatchToSectionLines(nextAgents, "default_subagent_reasoning_effort", input.subagentEffortPatch);
+      rebuiltSections.push(nextAgents);
+      patchedAgentsTable = true;
       continue;
     }
 
@@ -206,6 +249,16 @@ export function patchCodexConfigToml(originalText: string | null, input: CodexTo
 
   if (input.includeProviders && !replacedProviderPcc) { // 追加 [model_providers.pcc]
     appendSection(buildProviderPccLines(input));
+  }
+  if (wantsAgentsSection && !patchedAgentsTable) { // 仅当显式设置子 Agent 模型或强度且原文件无 [agents] 节时追加
+    const agentLines = ["[agents]"];
+    if (input.subagentModelPatch?.action === "set") {
+      agentLines.push(`default_subagent_model = "${escapeTomlString(input.subagentModelPatch.value)}"`);
+    }
+    if (input.subagentEffortPatch?.action === "set") {
+      agentLines.push(`default_subagent_reasoning_effort = "${escapeTomlString(input.subagentEffortPatch.value)}"`);
+    }
+    appendSection(agentLines);
   }
   if (input.includeMcp && !replacedMcpPcc) { // 追加 [mcp_servers.pcc]
     appendSection(buildMcpPccLines(input));

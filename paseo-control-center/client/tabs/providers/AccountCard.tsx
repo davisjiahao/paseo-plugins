@@ -155,9 +155,12 @@ export function AccountCard({
     const q = modelFilter.trim().toLowerCase();
     if (!q) return allModelRows;
     return allModelRows.filter((row) => {
-      const displayName = row.metadata?.displayName?.toLowerCase() ?? "";
-      const resolvedFrom = row.metadata?.resolvedFromModelId?.toLowerCase() ?? "";
-      return row.modelId.toLowerCase().includes(q) || displayName.includes(q) || resolvedFrom.includes(q);
+      if (row.modelId.toLowerCase().includes(q)) return true;
+      return row.ownerMetadataList.some((meta) => {
+        const displayName = meta.displayName?.toLowerCase() ?? "";
+        const resolvedFrom = meta.resolvedFromModelId?.toLowerCase() ?? "";
+        return displayName.includes(q) || resolvedFrom.includes(q);
+      });
     });
   }, [allModelRows, modelFilter]);
 
@@ -208,42 +211,74 @@ export function AccountCard({
   );
 
   const renderContextOutputCell = (row: AccountModelDisplayRow) => {
+    const ctxConflict = row.conflicts.find((c) => c.field === "context");
+    const outConflict = row.conflicts.find((c) => c.field === "maxOutputTokens");
     const hasCtx = row.contextValue !== undefined;
     const hasOut = row.maxOutputTokens !== undefined;
-    if (!hasCtx && !hasOut) {
+    if (!hasCtx && !hasOut && !ctxConflict && !outConflict) {
       return <Text style={[styles.emptyDash, { color: theme.colors.foregroundMuted }]}>—</Text>;
     }
     const ctxText = hasCtx ? formatTokenLimit(row.contextValue) : "—";
     const outText = hasOut ? formatTokenLimit(row.maxOutputTokens) : "—";
     return (
       <View style={styles.contextOutRow}>
-        <Text style={[styles.numText, { color: theme.colors.foreground }]}>{ctxText}</Text>
-        {row.contextIsMaxInputFallback ? (
-          <View style={[styles.microTag, { backgroundColor: theme.colors.surface2 }]}>
-            <Text style={[styles.microTagText, { color: theme.colors.foregroundMuted }]}>输入</Text>
+        {ctxConflict ? (
+          <View
+            accessibilityLabel={ctxConflict.summary}
+            style={[styles.microTag, { backgroundColor: derived.tintWarning }]}
+          >
+            <Text style={[styles.microTagText, { color: theme.colors.statusWarning }]}>差异</Text>
           </View>
-        ) : null}
+        ) : (
+          <>
+            <Text style={[styles.numText, { color: hasCtx ? theme.colors.foreground : theme.colors.foregroundMuted }]}>
+              {ctxText}
+            </Text>
+            {row.contextIsMaxInputFallback ? (
+              <View style={[styles.microTag, { backgroundColor: theme.colors.surface2 }]}>
+                <Text style={[styles.microTagText, { color: theme.colors.foregroundMuted }]}>输入</Text>
+              </View>
+            ) : null}
+          </>
+        )}
         <Text style={[styles.emptyDash, { color: theme.colors.foregroundMuted }]}>/</Text>
-        <Text
-          style={[
-            styles.numText,
-            { color: hasOut ? theme.colors.foreground : theme.colors.foregroundMuted },
-          ]}
-        >
-          {outText}
-        </Text>
+        {outConflict ? (
+          <View
+            accessibilityLabel={outConflict.summary}
+            style={[styles.microTag, { backgroundColor: derived.tintWarning }]}
+          >
+            <Text style={[styles.microTagText, { color: theme.colors.statusWarning }]}>差异</Text>
+          </View>
+        ) : (
+          <Text
+            style={[
+              styles.numText,
+              { color: hasOut ? theme.colors.foreground : theme.colors.foregroundMuted },
+            ]}
+          >
+            {outText}
+          </Text>
+        )}
       </View>
     );
   };
 
   const renderCapabilitiesCell = (row: AccountModelDisplayRow) => {
     const caps = row.metadata?.capabilities;
-    const chips: Array<{ key: string; icon: "Eye" | "Sparkles" | "Wrench"; label: string; bg: string; fg: string }> = [];
+    const chips: Array<{ key: string; icon?: "Eye" | "Sparkles" | "Wrench"; label: string; bg: string; fg: string; a11y?: string }> = [];
     if (caps?.imageInput === true) {
       chips.push({
         key: "vision",
         icon: "Eye",
         label: "图像",
+        bg: derived.tintSuccess,
+        fg: theme.colors.statusSuccess,
+      });
+    }
+    if (caps?.inputModalities?.includes("video")) {
+      chips.push({
+        key: "video",
+        label: "视频",
         bg: derived.tintSuccess,
         fg: theme.colors.statusSuccess,
       });
@@ -266,14 +301,36 @@ export function AccountCard({
         fg: getProtocolAccent(derived, "openai_chat").fg,
       });
     }
+    const conflictLabels: Readonly<Record<string, string>> = {
+      imageInput: "图像差异",
+      reasoning: "推理差异",
+      toolCalling: "工具差异",
+      inputModalities: "模态差异",
+      outputModalities: "输出模态差异",
+    };
+    for (const conflict of row.conflicts) {
+      const label = conflictLabels[conflict.field];
+      if (!label) continue;
+      chips.push({
+        key: `conflict-${conflict.field}`,
+        label,
+        bg: derived.tintWarning,
+        fg: theme.colors.statusWarning,
+        a11y: conflict.summary,
+      });
+    }
     if (chips.length === 0) {
       return <Text style={[styles.emptyDash, { color: theme.colors.foregroundMuted }]}>—</Text>;
     }
     return (
       <View style={styles.capsWrap}>
         {chips.map((chip) => (
-          <View key={chip.key} style={[styles.capChip, { backgroundColor: chip.bg }]}>
-            <Icon name={chip.icon} size={11} color={chip.fg} />
+          <View
+            key={chip.key}
+            accessibilityLabel={chip.a11y}
+            style={[styles.capChip, { backgroundColor: chip.bg }]}
+          >
+            {chip.icon ? <Icon name={chip.icon} size={11} color={chip.fg} /> : null}
             <Text style={[styles.capChipText, { color: chip.fg }]}>{chip.label}</Text>
           </View>
         ))}
@@ -283,11 +340,33 @@ export function AccountCard({
 
   const renderEffortsCell = (row: AccountModelDisplayRow) => {
     const rawEfforts = row.metadata?.capabilities?.reasoningEfforts;
+    const effortsConflict = row.conflicts.find((c) => c.field === "reasoningEfforts");
     const formatted = formatReasoningEffortsDisplay(
       rawEfforts,
       row.metadata?.metadataSource,
     );
     if (!formatted) {
+      if (effortsConflict) {
+        return (
+          <View
+            accessibilityLabel={effortsConflict.summary}
+            style={[
+              styles.effortPill,
+              {
+                backgroundColor: derived.tintWarning,
+                borderColor: derived.borderSubtle,
+              },
+            ]}
+          >
+            <Text
+              numberOfLines={1}
+              style={[styles.effortPillText, { color: theme.colors.statusWarning }]}
+            >
+              档位差异
+            </Text>
+          </View>
+        );
+      }
       if (rawEfforts !== undefined && rawEfforts.length === 0) {
         return (
           <View
@@ -312,27 +391,37 @@ export function AccountCard({
       return <Text style={[styles.emptyDash, { color: theme.colors.foregroundMuted }]}>—</Text>;
     }
     return (
-      <View
-        accessibilityLabel={formatted.detail}
-        style={[
-          styles.effortPill,
-          {
-            backgroundColor: formatted.isPlaceholder ? theme.colors.surface2 : derived.tintMuted,
-            borderColor: formatted.isPlaceholder ? derived.borderSubtle : derived.borderStrong,
-          },
-        ]}
-      >
-        <Text
-          numberOfLines={1}
+      <View style={styles.capsWrap}>
+        <View
+          accessibilityLabel={effortsConflict ? `${formatted.detail}；${effortsConflict.summary}` : formatted.detail}
           style={[
-            styles.effortPillText,
+            styles.effortPill,
             {
-              color: formatted.isPlaceholder ? theme.colors.foregroundMuted : theme.colors.foreground,
+              backgroundColor: formatted.isPlaceholder ? theme.colors.surface2 : derived.tintMuted,
+              borderColor: formatted.isPlaceholder ? derived.borderSubtle : derived.borderStrong,
             },
           ]}
         >
-          {formatted.label}
-        </Text>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.effortPillText,
+              {
+                color: formatted.isPlaceholder ? theme.colors.foregroundMuted : theme.colors.foreground,
+              },
+            ]}
+          >
+            {formatted.label}
+          </Text>
+        </View>
+        {effortsConflict ? (
+          <View
+            accessibilityLabel={effortsConflict.summary}
+            style={[styles.microTag, { backgroundColor: derived.tintWarning }]}
+          >
+            <Text style={[styles.microTagText, { color: theme.colors.statusWarning }]}>差异</Text>
+          </View>
+        ) : null}
       </View>
     );
   };
@@ -827,10 +916,8 @@ export function AccountCard({
               const isCopied = copiedModelKey === row.rowKey;
               const apiKeyOwners = row.owners.filter((m) => m.authType === "api_key");
               const showChannelPicker = channelPickerRowKey === row.rowKey && apiKeyOwners.length > 1;
-              const ownerAccent = getProtocolAccent(
-                derived,
-                row.primaryOwner.protocol === "gemini" ? "gemini_native" : row.primaryOwner.protocol,
-              );
+              const conflictSummary =
+                row.conflicts.length > 0 ? row.conflicts.map((c) => c.summary).join("；") : null;
 
               return (
                 <View
@@ -846,22 +933,27 @@ export function AccountCard({
                       <View style={styles.narrowModelTop}>
                         <View style={styles.modelIdCol}>
                           <Text style={[styles.modelIdText, { color: theme.colors.foreground }]}>{row.modelId}</Text>
-                          <View style={styles.modelSubBadges}>
-                            {row.channelScoped ? (
-                              <View style={[styles.microTag, { backgroundColor: ownerAccent.bg }]}>
-                                <Text style={[styles.microTagText, { color: ownerAccent.fg }]}>
-                                  {formatShortProtocolTag(row.primaryOwner.protocol)}
-                                </Text>
-                              </View>
-                            ) : null}
-                            {sourceBadge ? (
-                              <View style={[styles.microTag, { backgroundColor: theme.colors.surface2 }]}>
-                                <Text style={[styles.microTagText, { color: theme.colors.foregroundMuted }]}>
-                                  {sourceBadge}
-                                </Text>
-                              </View>
-                            ) : null}
-                          </View>
+                          {sourceBadge || conflictSummary ? (
+                            <View style={styles.modelSubBadges}>
+                              {sourceBadge ? (
+                                <View style={[styles.microTag, { backgroundColor: theme.colors.surface2 }]}>
+                                  <Text style={[styles.microTagText, { color: theme.colors.foregroundMuted }]}>
+                                    {sourceBadge}
+                                  </Text>
+                                </View>
+                              ) : null}
+                              {conflictSummary ? (
+                                <View
+                                  testID={`pcc-account-model-conflict-${row.rowKey}`}
+                                  style={[styles.microTag, { backgroundColor: derived.tintWarning }]}
+                                >
+                                  <Text style={[styles.microTagText, { color: theme.colors.statusWarning }]}>
+                                    {conflictSummary}
+                                  </Text>
+                                </View>
+                              ) : null}
+                            </View>
+                          ) : null}
                         </View>
                         <View style={styles.rowOps}>
                           <IconActionButton
@@ -899,19 +991,22 @@ export function AccountCard({
                         <Text numberOfLines={1} style={[styles.modelIdText, { color: theme.colors.foreground }]}>
                           {row.modelId}
                         </Text>
-                        {row.channelScoped || sourceBadge ? (
+                        {sourceBadge || conflictSummary ? (
                           <View style={styles.modelSubBadges}>
-                            {row.channelScoped ? (
-                              <View style={[styles.microTag, { backgroundColor: ownerAccent.bg }]}>
-                                <Text style={[styles.microTagText, { color: ownerAccent.fg }]}>
-                                  {formatShortProtocolTag(row.primaryOwner.protocol)}
-                                </Text>
-                              </View>
-                            ) : null}
                             {sourceBadge ? (
                               <View style={[styles.microTag, { backgroundColor: theme.colors.surface2 }]}>
                                 <Text numberOfLines={1} style={[styles.microTagText, { color: theme.colors.foregroundMuted }]}>
                                   {sourceBadge}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {conflictSummary ? (
+                              <View
+                                testID={`pcc-account-model-conflict-${row.rowKey}`}
+                                style={[styles.microTag, { backgroundColor: derived.tintWarning }]}
+                              >
+                                <Text style={[styles.microTagText, { color: theme.colors.statusWarning }]}>
+                                  {conflictSummary}
                                 </Text>
                               </View>
                             ) : null}

@@ -30,7 +30,85 @@ import {
   type TakeoverWriteContext,
 } from "./types"; // 引入适配器通用基线（含凭据解析与探测描述符，服务 S04/S12）
 
-// 改动原因：实现 OpenCode (1.19.6) 单文件双维度适配器（~/.config/opencode/opencode.json）；业务背景：按 03 §2.5 写入 provider.pcc.options + 顶层/agents.*.model 与 mcp.pcc，优先使用 {env:PASEO_CC_GATEWAY_TOKEN} 语法（TC-001..002）；影响范围：server/core/adapters/
+import {
+  ensurePccModelRef,
+  extractTakeoverSettings,
+  hasAnyDetectedSettings,
+  normalizeDetectedEffort,
+  normalizeEffortInput,
+  normalizeModelInput,
+  normalizeProtocolInput,
+  stripPccPrefix,
+  type NativeEffortLevel,
+  type NativeProtocol,
+  type NativeTakeoverSettings,
+} from "./native-settings"; // 引入 OpenCode 原生模型/variants/协议规范化辅助函数
+
+// 改动原因：实现 OpenCode (1.19.6+ / v2.5.1) 单文件双维度适配器（~/.config/opencode/opencode.json）；业务背景：写入 provider.pcc.options/npm/models.variants、顶层 model/small_model/variant 与 mcp.pcc，优先使用 {env:PASEO_CC_GATEWAY_TOKEN}；影响范围：server/core/adapters/
+
+const OPENCODE_ALLOWED_EFFORTS: readonly NativeEffortLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const OPENCODE_ALLOWED_PROTOCOLS: readonly NativeProtocol[] = ["openai_chat", "openai_responses", "anthropic_messages"];
+
+function protocolToOpenCodeNpm(protocol: NativeProtocol): string { // 实测 OpenCode v2.5.1 协议包映射：chat->openai-compatible, responses->openai, messages->anthropic
+  if (protocol === "openai_responses") return "@ai-sdk/openai";
+  if (protocol === "anthropic_messages") return "@ai-sdk/anthropic";
+  return "@ai-sdk/openai-compatible";
+}
+
+function openCodeNpmToProtocol(npm: unknown): NativeProtocol | undefined { // 反向映射 OpenCode provider.npm 至标准协议
+  if (npm === "@ai-sdk/openai") return "openai_responses";
+  if (npm === "@ai-sdk/anthropic") return "anthropic_messages";
+  if (npm === "@ai-sdk/openai-compatible") return "openai_chat";
+  return undefined;
+}
+
+function ensureOpenCodeModelVariant(
+  modelsMap: Record<string, Record<string, unknown>>,
+  modelId: string,
+  effort: NativeEffortLevel,
+): void { // 确保 provider.pcc.models[modelId].variants[effort] 存在且不抹除同模型其余已有 variants
+  const bareId = stripPccPrefix(modelId);
+  if (!bareId) return;
+  const existingEntry: Record<string, unknown> =
+    modelsMap[bareId] && typeof modelsMap[bareId] === "object" && !Array.isArray(modelsMap[bareId])
+      ? { ...modelsMap[bareId] }
+      : { name: bareId, reasoning: true };
+  const existingVariants =
+    existingEntry.variants && typeof existingEntry.variants === "object" && !Array.isArray(existingEntry.variants)
+      ? { ...(existingEntry.variants as Record<string, unknown>) }
+      : {};
+  existingVariants[effort] = { reasoningEffort: effort };
+  existingEntry.variants = existingVariants;
+  modelsMap[bareId] = existingEntry;
+}
+
+function detectOpenCodeSettings(data: Record<string, unknown>): NativeTakeoverSettings | undefined { // 从 opencode.json 真实读回主模型、variant、协议与 small_model
+  const detected: NativeTakeoverSettings = {};
+  if (typeof data.model === "string" && data.model.trim().length > 0) {
+    detected.primaryModel = stripPccPrefix(data.model);
+  }
+  const effort = normalizeDetectedEffort(data.variant);
+  if (effort) detected.primaryEffort = effort;
+
+  const providerMap =
+    data.provider && typeof data.provider === "object" && !Array.isArray(data.provider)
+      ? (data.provider as Record<string, unknown>)
+      : {};
+  const pccDef = providerMap.pcc && typeof providerMap.pcc === "object" ? (providerMap.pcc as Record<string, unknown>) : null;
+  const activeModel = typeof data.model === "string" ? data.model : "";
+  const activeProvKey = activeModel.includes("/") ? activeModel.slice(0, activeModel.indexOf("/")) : "";
+  const activeDef =
+    activeProvKey && providerMap[activeProvKey] && typeof providerMap[activeProvKey] === "object"
+      ? (providerMap[activeProvKey] as Record<string, unknown>)
+      : null;
+  const proto = openCodeNpmToProtocol(pccDef?.npm) ?? openCodeNpmToProtocol(activeDef?.npm);
+  if (proto) detected.protocol = proto;
+
+  if (typeof data.small_model === "string" && data.small_model.trim().length > 0) {
+    detected.roles = { small: { model: stripPccPrefix(data.small_model) } };
+  }
+  return hasAnyDetectedSettings(detected) ? detected : undefined;
+}
 
 function collectOpenCodeModelMagpieRefs(data: Record<string, unknown>, filePath: string): MagpieReference[] { // 扫描顶层 model/small_model 与 agents.*.model（兼容 agent.*）中的 magpie/* 引用
   const refs: MagpieReference[] = [];
@@ -106,19 +184,32 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
           ? { ...(prevPcc.options as Record<string, unknown>) }
           : {};
 
+      const settings = extractTakeoverSettings(ctx);
+      const requestedProtocol = normalizeProtocolInput(settings?.protocol, OPENCODE_ALLOWED_PROTOCOLS, "OpenCode");
+      const primaryModelPatch = normalizeModelInput(settings?.primaryModel);
+      const primaryEffortPatch = normalizeEffortInput(settings?.primaryEffort, OPENCODE_ALLOWED_EFFORTS, "OpenCode 主推理强度");
+      const smallRole = settings?.roles?.small;
+      const smallModelPatch = smallRole ? normalizeModelInput(smallRole.model) : ({ action: "keep" } as const);
+      const smallEffortPatch = smallRole
+        ? normalizeEffortInput(smallRole.effort, OPENCODE_ALLOWED_EFFORTS, "OpenCode small_model 推理强度")
+        : ({ action: "keep" } as const);
+
+      const baseCatalogModels: Record<string, Record<string, unknown>> | undefined = mapping.hasCatalog
+        ? buildOpenCodeCatalogModels(mapping.models, prevModels)
+        : prevModels && typeof prevModels === "object" && !Array.isArray(prevModels)
+          ? ({ ...(prevModels as Record<string, Record<string, unknown>>) })
+          : undefined;
+
       providerMap.pcc = {
         ...prevPcc,
+        ...(requestedProtocol ? { npm: protocolToOpenCodeNpm(requestedProtocol) } : {}),
         options: {
           ...prevOptions,
           baseURL: `http://127.0.0.1:${ctx.activePort}/v1`,
           apiKey: ctx.useEnvRef ? `{env:${ctx.envVarName}}` : ctx.gatewayToken,
         },
         // 同源同步启用目录到 provider.pcc.models（空目录输出 {}，清理由 PCC 下线的旧模型）；未注入目录时保留原 models 表
-        ...(mapping.hasCatalog
-          ? { models: buildOpenCodeCatalogModels(mapping.models, prevModels) }
-          : prevModels !== undefined
-            ? { models: prevModels }
-            : {}),
+        ...(baseCatalogModels !== undefined ? { models: baseCatalogModels } : {}),
       };
 
       // 仅改写 magpie/* 顶层活动 model；非 magpie 用户自定义模型原样保留，空目录不伪造 group/normal
@@ -135,12 +226,60 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       }
       next.model = reseatStalePccModelRef(next.model, mapping, warnings, ctx.redactor); // 当前默认模型已下线时跟随目录重绑
 
+      // 显式提交 primaryModel 时覆写或清除顶层 model（保留未改动字段的既有逻辑）
+      if (primaryModelPatch.action === "set") {
+        next.model = ensurePccModelRef(primaryModelPatch.value);
+      } else if (primaryModelPatch.action === "clear") {
+        delete next.model;
+      }
+
       if (typeof next.small_model === "string") { // OpenCode 小模型是独立生效指针，迁移与下线处理不得遗漏
         next.small_model = isMagpieModelRef(next.small_model)
           ? rewriteMagpieRefWithCatalog(next.small_model, mapping, warnings, ctx.redactor).value
           : reseatStalePccModelRef(next.small_model, mapping, warnings, ctx.redactor);
       }
-      hasUnmigratedMagpie = typeof next.small_model === "string" && isMagpieModelRef(next.small_model) || hasUnmigratedMagpie;
+      if (smallModelPatch.action === "set") {
+        next.small_model = ensurePccModelRef(smallModelPatch.value);
+      } else if (smallModelPatch.action === "clear") {
+        delete next.small_model;
+      }
+      hasUnmigratedMagpie = (typeof next.small_model === "string" && isMagpieModelRef(next.small_model)) || hasUnmigratedMagpie;
+
+      // 显式提交 primaryEffort 时写入顶层 variant，并确保对应模型在 provider.pcc.models[id].variants 中注册该档位
+      if (primaryEffortPatch.action === "set") {
+        next.variant = primaryEffortPatch.value;
+        const activeModelForVariant = typeof next.model === "string" ? next.model : undefined;
+        if (activeModelForVariant && activeModelForVariant.startsWith("pcc/")) {
+          const modelsObj =
+            (providerMap.pcc as Record<string, unknown>).models &&
+            typeof (providerMap.pcc as Record<string, unknown>).models === "object" &&
+            !Array.isArray((providerMap.pcc as Record<string, unknown>).models)
+              ? ({ ...((providerMap.pcc as Record<string, unknown>).models as Record<string, Record<string, unknown>>) })
+              : {};
+          ensureOpenCodeModelVariant(modelsObj, activeModelForVariant, primaryEffortPatch.value);
+          (providerMap.pcc as Record<string, unknown>).models = modelsObj;
+        }
+      } else if (primaryEffortPatch.action === "clear") {
+        delete next.variant;
+      }
+
+      // OpenCode 原生无独立的 small_model_variant 顶层字段；为目标模型登记 variants 定义并显式提示边界
+      if (smallEffortPatch.action === "set") {
+        const targetSmall = typeof next.small_model === "string" ? next.small_model : undefined;
+        if (targetSmall && targetSmall.startsWith("pcc/")) {
+          const modelsObj =
+            (providerMap.pcc as Record<string, unknown>).models &&
+            typeof (providerMap.pcc as Record<string, unknown>).models === "object" &&
+            !Array.isArray((providerMap.pcc as Record<string, unknown>).models)
+              ? ({ ...((providerMap.pcc as Record<string, unknown>).models as Record<string, Record<string, unknown>>) })
+              : {};
+          ensureOpenCodeModelVariant(modelsObj, targetSmall, smallEffortPatch.value);
+          (providerMap.pcc as Record<string, unknown>).models = modelsObj;
+        }
+        warnings.push(
+          "OpenCode 原生不支持为 small_model 单独指定激活 variant（已在 provider.pcc.models.<id>.variants 登记档位定义），未写入无效顶层键",
+        );
+      }
 
       // 将 agents.*.model 与 agent.*.model 中有效 magpie/* 切换为 pcc/*，停用/无映射保留并告警，非 magpie 保留
       for (const containerKey of ["agents", "agent"] as const) {
@@ -206,6 +345,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
     const magpieRefs: MagpieReference[] = [];
     const parseErrors: Array<{ filePath: string; message: string }> = [];
     const notes: string[] = [];
+    let detectedSettings: NativeTakeoverSettings | undefined;
     let providersStatus: DimensionStatus = "unmanaged";
     let mcpStatus: DimensionStatus = "unmanaged";
 
@@ -218,6 +358,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       parseErrors.push({ filePath, message: readRes.message });
     } else {
       const data = readRes.data;
+      detectedSettings = detectOpenCodeSettings(data); // 真实读回 OpenCode 主模型、variant、协议与 small_model
       const modelMagpieRefs = collectOpenCodeModelMagpieRefs(data, filePath);
       magpieRefs.push(...modelMagpieRefs);
 
@@ -339,7 +480,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       dimensionStatuses,
     });
 
-    return {
+    const inspection: TargetInspection & { settings?: NativeTakeoverSettings } = {
       targetId: this.targetId,
       displayName: this.displayName,
       status,
@@ -352,7 +493,9 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       magpieRefs,
       parseErrors,
       notes,
+      ...(detectedSettings ? { settings: detectedSettings } : {}),
     };
+    return inspection;
   }
 
   async previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult> {
@@ -447,6 +590,46 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
         (typeof data.model === "string" && isRetainedMagpieAllowed(data.model));
       if (!topModelValid) {
         return { ok: false, reason: "读回校验失败：OpenCode 顶层 model 未切换至有效目标" };
+      }
+      const settings = extractTakeoverSettings(ctx);
+      if (settings) { // 读回校验本次显式提交的 OpenCode 协议、主模型、variant/variants 与 small_model
+        const reqProto = normalizeProtocolInput(settings.protocol, OPENCODE_ALLOWED_PROTOCOLS, "OpenCode");
+        if (reqProto && pcc?.npm !== protocolToOpenCodeNpm(reqProto)) {
+          return { ok: false, reason: `读回校验失败：OpenCode provider.pcc.npm=${String(pcc?.npm)} 与期望协议 ${reqProto} 不一致` };
+        }
+        const primaryModelPatch = normalizeModelInput(settings.primaryModel);
+        if (primaryModelPatch.action === "set" && data.model !== ensurePccModelRef(primaryModelPatch.value)) {
+          return { ok: false, reason: `读回校验失败：OpenCode 顶层 model=${String(data.model)} 与期望值不一致` };
+        }
+        if (primaryModelPatch.action === "clear" && data.model !== undefined) {
+          return { ok: false, reason: "读回校验失败：OpenCode 顶层 model 未按要求清除" };
+        }
+        const primaryEffortPatch = normalizeEffortInput(settings.primaryEffort, OPENCODE_ALLOWED_EFFORTS, "OpenCode 主推理强度");
+        if (primaryEffortPatch.action === "set") {
+          if (data.variant !== primaryEffortPatch.value) {
+            return { ok: false, reason: `读回校验失败：OpenCode variant=${String(data.variant)} 与期望值 ${primaryEffortPatch.value} 不一致` };
+          }
+          if (typeof data.model === "string" && data.model.startsWith("pcc/")) {
+            const bareId = stripPccPrefix(data.model);
+            const modelsMap = pcc?.models as Record<string, Record<string, unknown>> | undefined;
+            const variantsMap = modelsMap?.[bareId]?.variants as Record<string, Record<string, unknown>> | undefined;
+            if (variantsMap?.[primaryEffortPatch.value]?.reasoningEffort !== primaryEffortPatch.value) {
+              return { ok: false, reason: `读回校验失败：OpenCode provider.pcc.models.${bareId}.variants.${primaryEffortPatch.value} 未正确落盘` };
+            }
+          }
+        } else if (primaryEffortPatch.action === "clear" && data.variant !== undefined) {
+          return { ok: false, reason: "读回校验失败：OpenCode variant 未按要求清除" };
+        }
+        const smallRole = settings.roles?.small;
+        if (smallRole) {
+          const smallModelPatch = normalizeModelInput(smallRole.model);
+          if (smallModelPatch.action === "set" && data.small_model !== ensurePccModelRef(smallModelPatch.value)) {
+            return { ok: false, reason: `读回校验失败：OpenCode small_model=${String(data.small_model)} 与期望值不一致` };
+          }
+          if (smallModelPatch.action === "clear" && data.small_model !== undefined) {
+            return { ok: false, reason: "读回校验失败：OpenCode small_model 未按要求清除" };
+          }
+        }
       }
     }
 

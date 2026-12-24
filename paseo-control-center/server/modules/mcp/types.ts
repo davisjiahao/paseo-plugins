@@ -1,3 +1,5 @@
+import type { ModuleContext } from "../../core/module-context";
+import { resolveMcpServerCredentials } from "./credentials";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js"; // 引入 MCP SDK 标准工具定义类型
 
 // 改动原因：定义 M2 MCP Hub 内部持久化配置、运行态状态、缓存结构与可测试接缝类型；业务背景：统一 pool/cache/authorizer/http-handler/magpie-importer/rpc 之间的数据契约且不侵入 T0 shared/；影响范围：server/modules/mcp/
@@ -6,7 +8,7 @@ export type McpTransportKind = "stdio" | "http" | "sse"; // 支持的三类 MCP 
 export type McpEndpointMode = "transparent" | "meta-tool"; // 端点工具暴露模式（透明聚合 / 元工具预算保护）
 export type McpServerRuntimeStatus = "ready" | "connecting" | "degraded" | "offline" | "disabled"; // 上游连接实时运行态枚举
 
-export const DEFAULT_REGISTERED_MCP_AGENTS = ["agy", "codex", "claude", "pi", "opencode"] as const; // 默认注册的 5 个受管 CLI 端点名称
+export const DEFAULT_REGISTERED_MCP_AGENTS = ["agy", "codex", "claude", "pi", "opencode", "hermes"] as const; // 默认注册的 6 个受管 CLI 端点名称
 export const DEFAULT_MCP_INIT_TIMEOUT_MS = 15_000; // 上游初始化默认超时 15s（03 §4.5）
 export const DEFAULT_MCP_CALL_TIMEOUT_MS = 60_000; // 单次工具调用默认超时 60s（03 §4.5）
 export const DEFAULT_MCP_IDLE_TIMEOUT_MS = 10 * 60_000; // 上游连接空闲回收默认阈值 10m（03 §4.5）
@@ -92,9 +94,9 @@ export interface McpHubTestHooks { // 仅供测试注入的可控超时、探活
   onBeforeCacheWrite?: (info: { serverId: string; fetchRevision: number; tools: Tool[] }) => Promise<void> | void; // 迟到工具列表门闩钩子（TC-019）
 }
 
-export function createDefaultEndpoints(): Record<string, McpStoredEndpoint> { // 构造 5 个受管 CLI 默认端点配置（agy 默认开启 meta-tool 预算保护）
+export function createDefaultEndpoints(): Record<string, McpStoredEndpoint> { // 构造 6 个受管 CLI 默认端点配置（agy 默认开启 meta-tool 预算保护）
   const endpoints: Record<string, McpStoredEndpoint> = {}; // 初始化端点映射
-  for (const agentId of DEFAULT_REGISTERED_MCP_AGENTS) { // 按固定顺序初始化 5 个受管端点
+  for (const agentId of DEFAULT_REGISTERED_MCP_AGENTS) { // 按固定顺序初始化 6 个受管端点
     endpoints[agentId] = {
       agentId,
       mode: agentId === "agy" ? "meta-tool" : "transparent", // AGY 默认启用 Meta-Tool Mode 保护 ~20KB 预算
@@ -105,7 +107,7 @@ export function createDefaultEndpoints(): Record<string, McpStoredEndpoint> { //
 }
 
 export function normalizeMcpStoredConfig(raw: unknown): McpStoredConfig { // 将 ConfigStore 读出的 mcp 分区规整为强类型结构（兼容空默认态）
-  const defaults = createDefaultEndpoints(); // 准备默认 5 端点兜底
+  const defaults = createDefaultEndpoints(); // 准备默认 6 端点兜底
   if (!raw || typeof raw !== "object") { // 非对象时返回空默认配置
     return { servers: [], endpoints: defaults };
   }
@@ -145,7 +147,7 @@ export function normalizeMcpStoredConfig(raw: unknown): McpStoredConfig { // 将
     });
   }
 
-  const endpoints: Record<string, McpStoredEndpoint> = { ...defaults }; // 以 5 个默认端点打底
+  const endpoints: Record<string, McpStoredEndpoint> = { ...defaults }; // 以 6 个默认端点打底
   if (obj.endpoints && typeof obj.endpoints === "object" && !Array.isArray(obj.endpoints)) { // 合并已持久化的端点配置
     for (const [key, value] of Object.entries(obj.endpoints as Record<string, unknown>)) { // 遍历持久化端点
       if (!value || typeof value !== "object") continue; // 跳过非法端点
@@ -184,6 +186,24 @@ export function normalizeMcpStoredConfig(raw: unknown): McpStoredConfig { // 将
   }
 
   return { servers, endpoints, serverRevisions }; // 返回完整规整后的配置对象
+}
+
+// 配置预览、落盘和 HTTP 路由共用同一套显式授权。未分配的服务默认不可见。
+export function hermesMcpServers(
+  cfg: McpStoredConfig,
+  { secrets, paths }: Pick<ModuleContext, "secrets" | "paths">,
+  requestedId?: string,
+) {
+  const endpoint = cfg.endpoints.hermes;
+  return cfg.servers.flatMap((server) => {
+    const { serverId, enabled, configRevision } = server;
+    if (requestedId !== undefined && requestedId !== serverId) return [];
+    const policy = endpoint?.servers[serverId];
+    if (!enabled || !policy?.enabled || serverId === "." || serverId === "..") return [];
+    // 持久标记只反映上次保存，与 mcp.list 一样实时检查已授权服务，不将凭据值写入指纹。
+    if (resolveMcpServerCredentials(server, secrets, paths.getEnv()).missing.length) return [];
+    return [{ serverId, configRevision, mode: endpoint.mode, disabledTools: [...policy.disabledTools].sort() }];
+  });
 }
 
 export function allocateNextServerRevision(cfg: McpStoredConfig, serverId: string): number { // 为指定 serverId 分配跨删除严格单调递增的新 configRevision（修复 S09）

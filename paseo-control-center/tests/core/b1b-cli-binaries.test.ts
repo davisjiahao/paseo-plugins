@@ -19,7 +19,7 @@ interface DetectBinariesOutput {
 }
 
 describe("B1b · pcc.cli.detect_binaries 纯只读白名单 CLI 二进制探测", () => {
-  it("收敛至 pccContracts，默认探测全部 6 目标，正确处理已安装版本截断脱敏、候选回退、ENOENT 与超时", async () => {
+  it("收敛至 pccContracts，默认探测全部 7 目标，正确处理已安装版本截断脱敏、候选回退、ENOENT 与超时", async () => {
     assert.equal(pccContracts.cliDetectBinaries.name, "pcc.cli.detect_binaries");
 
     const sandbox = await createTestSandbox({ runId: "b1b-cli-binaries-mock" });
@@ -96,8 +96,8 @@ describe("B1b · pcc.cli.detect_binaries 纯只读白名单 CLI 二进制探测"
         {},
       );
 
-      // 默认覆盖全部 6 受管 CLI
-      assert.deepEqual(Object.keys(res.binaries).sort(), ["agy", "claude", "codex", "opencode", "paseo", "pi"]);
+      // 默认覆盖全部 7 受管 CLI
+      assert.deepEqual(Object.keys(res.binaries).sort(), ["agy", "claude", "codex", "hermes", "opencode", "paseo", "pi"]);
 
       // agy 回退到 antigravity，首行截断 <=120 且脱敏不含 secretToken
       assert.equal(res.binaries.agy?.installed, true);

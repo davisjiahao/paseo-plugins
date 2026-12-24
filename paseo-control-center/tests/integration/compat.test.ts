@@ -123,7 +123,7 @@ test("TC-PCC-pcc-027: 6 目标与 Magpie 3425 并存兼容基线 Expand -> Migra
       {},
     );
     assert.equal(expandScan.ok, true);
-    assert.equal(expandScan.targets.length, 6, "只读扫描必须覆盖全部 6 目标");
+    assert.equal(expandScan.targets.length, 7, "只读扫描必须覆盖全部 7 目标");
     assert.equal(sandbox.writeEvents.length, 0, "Expand 阶段启动与扫描必须严格 0 磁盘写入");
     assert.deepEqual(
       await captureFileAnchors(seeded.allManagedPaths),

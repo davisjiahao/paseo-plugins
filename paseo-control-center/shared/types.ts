@@ -4,7 +4,7 @@ import type { PluginTheme } from "@getpaseo/plugin"; // 引入 Paseo 主题类�
 
 // 改动原因：冻结 T0 全局共享领域类型与 Zod Schema；业务背景：供 T0 Core 与 M1–M4 零冲突复用；影响范围：shared/、server/、client/、tests/
 
-export const ManagedTargetIdSchema = z.enum(["agy", "codex", "claude", "pi", "opencode", "paseo"]); // 6 个受管目标标识枚举
+export const ManagedTargetIdSchema = z.enum(["agy", "codex", "claude", "pi", "opencode", "hermes", "paseo"]); // 7 个受管目标标识枚举
 export type ManagedTargetId = z.infer<typeof ManagedTargetIdSchema>; // 受管目标 ID 类型
 
 export const TakeoverDimensionSchema = z.enum(["providers", "mcp"]); // 接管配置维度枚举
@@ -49,19 +49,38 @@ export const MagpieReferenceSchema = z.object({ // 单条指向 Magpie 3425 或 
 });
 export type MagpieReference = z.infer<typeof MagpieReferenceSchema>; // Magpie 引用条目类型
 
-export const TargetInspectionSchema = z.object({ // 单目标只读探测完整结果（§4.2.1）
-  targetId: ManagedTargetIdSchema, // 目标标识
-  displayName: z.string().min(1), // 面向 UI 展示名称
+// 设置为增量补丁，空串表示显式清除，缺省字段沿用配置。
+export const TakeoverSettingsSchema = z.strictObject({
+  primaryModel: z.string().optional(),
+  primaryEffort: z.string().optional(),
+  protocol: z.string().optional(),
+  roles: z.record(z.string(), z.strictObject({ model: z.string(), effort: z.string().optional() })).optional(),
+  profile: z.string().min(1).optional(),
+  isolatedLaunch: z.boolean().optional(),
+  selectedMcpIds: z.array(z.string().min(1)).optional(),
+});
+export type TakeoverSettings = z.infer<typeof TakeoverSettingsSchema>;
+
+// 按档保存原始探测视图，避免工具级汇总覆盖单个配置档的状态与文件。
+const ProfileInspectionSchema = z.object({
   status: TargetStatusSchema, // 聚合后的六态结果
-  applicableDimensions: z.array(TakeoverDimensionSchema), // 该目标支持的接管维度
   dimensionStatuses: z.record(TakeoverDimensionSchema, DimensionStatusSchema), // 逐维度细粒度状态
   files: z.array(FileVersionAnchorSchema), // 该目标管理的全部文件当前存在性与 SHA-256
   effectiveConfigFingerprint: z.string(), // 绑定当前有效配置语义的 SHA-256 指纹（供 M4 退场自检失效校验）
-  activePort: z.number().int(), // 本次探测所参照的 PCC 活跃端口
-  gatewayTokenEpoch: z.number().int().nonnegative(), // 本次探测所参照的本地网关 Token 纪元
   magpieRefs: z.array(MagpieReferenceSchema), // 检测到的所有活动 Magpie 引用列表
   parseErrors: z.array(z.object({ filePath: z.string(), message: z.string() })), // 语法错误明细列表
   notes: z.array(z.string()).default([]), // 补充提示（如 AGY 保留 oauth-personal、Codex hooks.state 提示）
+});
+
+export const TargetInspectionSchema = ProfileInspectionSchema.extend({
+  targetId: ManagedTargetIdSchema, // 目标标识
+  displayName: z.string().min(1), // 面向 UI 展示名称
+  settings: TakeoverSettingsSchema.optional(),
+  profiles: z.record(z.string(), TakeoverSettingsSchema).optional(),
+  applicableDimensions: z.array(TakeoverDimensionSchema), // 该目标支持的接管维度
+  activePort: z.number().int(), // 本次探测所参照的 PCC 活跃端口
+  gatewayTokenEpoch: z.number().int().nonnegative(), // 本次探测所参照的本地网关 Token 纪元
+  profileInspections: z.record(z.string(), ProfileInspectionSchema).optional(),
 });
 export type TargetInspection = z.infer<typeof TargetInspectionSchema>; // 目标探测结果类型
 
@@ -149,6 +168,7 @@ export const SnapshotManifestSchema = z.object({ // Takeover Snapshot 完整清�
   snapshotPath: z.string().min(1), // 快照目录绝对路径（0700）
   targetId: ManagedTargetIdSchema, // 所属受管目标
   opId: z.string().min(1), // 触发快照的操作 opId
+  profile: z.string().optional(),
   kind: SnapshotKindSchema, // 快照用途类型
   dimensions: z.array(TakeoverDimensionSchema).optional(), // 关联接管维度
   port: z.number().int(), // 拍摄快照时的网关端口
@@ -162,6 +182,7 @@ export const SnapshotSummarySchema = z.object({ // 快照列表精简摘要（�
   snapshotPath: z.string().min(1), // 快照目录路径
   targetId: ManagedTargetIdSchema, // 所属受管目标
   opId: z.string().min(1), // 操作 opId
+  profile: z.string().optional(),
   kind: SnapshotKindSchema, // 快照类型
   dimensions: z.array(TakeoverDimensionSchema).optional(), // 接管维度
   port: z.number().int(), // 端口

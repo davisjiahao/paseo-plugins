@@ -2,9 +2,10 @@ import fs from "node:fs/promises"; // 引入只读读取 ~/.config/magpie/librar
 import http from "node:http"; // 引入原生 HTTP 客户端执行本地回环连通性自检
 import path from "node:path"; // 引入路径拼接工具
 import { InitializeResultSchema } from "@modelcontextprotocol/sdk/types.js"; // 使用 MCP SDK 校验 initialize 成功结果的协议结构
-import { LOCALHOST_BIND_HOST, MANAGED_TARGET_IDS } from "../../../shared/constants"; // 引入回环主机与 6 受管目标固定顺序
+import { LOCALHOST_BIND_HOST, MANAGED_TARGET_IDS } from "../../../shared/constants"; // 引入回环主机与 7 受管目标固定顺序
 import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入 T0 冻结共享 Magpie 3425 URL 检测纯函数
 import type { ManagedTargetId, TargetInspection } from "../../../shared/types"; // 引入受管目标与探测类型
+import { inspectTargetScopes } from "../../core/adapters";
 import type { EffectiveProbeDescriptor } from "../../core/adapters/types"; // 引入目标有效端点与凭据探测描述符（修复 S12）
 import type { ModuleContext } from "../../core/module-context"; // 引入 T0 模块上下文
 import type {
@@ -25,6 +26,7 @@ const MANAGED_MAGPIE_CLIENT_NAMES = new Set([ // 已纳入 Control Center 管理
   "claude-code",
   "pi",
   "opencode",
+  "hermes",
   "paseo",
 ]);
 
@@ -337,7 +339,7 @@ export class MagpieRetirementScanner { // Magpie 退场清单扫描与连通自�
     if (doc.applied && typeof doc.applied === "object" && !Array.isArray(doc.applied)) {
       for (const [clientKey, appliedVal] of Object.entries(doc.applied as Record<string, unknown>)) {
         const normalized = clientKey.trim().toLowerCase();
-        if (!normalized || MANAGED_MAGPIE_CLIENT_NAMES.has(normalized)) continue; // 排除已纳管的 5 CLI 与 Paseo
+        if (!normalized || MANAGED_MAGPIE_CLIENT_NAMES.has(normalized)) continue; // 排除已纳管的 6 CLI 与 Paseo
         const hasEntries = Array.isArray(appliedVal) ? appliedVal.length > 0 : Boolean(appliedVal);
         if (hasEntries) unmanaged.add(clientKey.trim());
       }
@@ -363,13 +365,13 @@ export class MagpieRetirementScanner { // Magpie 退场清单扫描与连通自�
     return [...unmanaged].sort(); // 返回确定性排序列表
   }
 
-  private async inspectAllTargets(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection[]> { // 实时只读扫描全部 6 受管目标
+  private async inspectAllTargets(activePort: number, gatewayTokenEpoch: number): Promise<TargetInspection[]> { // 实时只读扫描全部 7 受管目标
     const expectedToken = this.ctx.secrets.getGatewayToken().token || undefined;
     const targets: TargetInspection[] = [];
     for (const id of MANAGED_TARGET_IDS) {
       const adapter = this.ctx.adapters.get(id);
       if (!adapter) continue;
-      targets.push(await adapter.inspect(activePort, gatewayTokenEpoch, expectedToken));
+      targets.push((await inspectTargetScopes(this.ctx.paths, adapter, activePort, gatewayTokenEpoch, expectedToken)).live);
     }
     return targets;
   }
@@ -401,7 +403,7 @@ export class MagpieRetirementScanner { // Magpie 退场清单扫描与连通自�
     for (const id of ids) {
       const adapter = this.ctx.adapters.get(id);
       if (!adapter) continue;
-      const live = await adapter.inspect(activePort, gatewayTokenEpoch, currentGatewayToken); // 实时探测该目标最新有效指纹、Token 一致性与六态
+      const { live, scopes } = await inspectTargetScopes(this.ctx.paths, adapter, activePort, gatewayTokenEpoch, currentGatewayToken); // 实时探测该目标最新有效指纹、Token 一致性与六态
 
       let ok = false;
       let error: string | undefined;
@@ -428,41 +430,28 @@ export class MagpieRetirementScanner { // Magpie 退场清单扫描与连通自�
         } else {
           try {
             await this.ctx.faults.check({ stage: "verify_effective", targetId: id }); // 支持 MOCK-001 故障注入验证自检失败分支
-            const verified = await adapter.verifyEffectiveConfig(
-              [...adapter.applicableDimensions],
-              activePort,
-              currentGatewayToken,
-            ); // 传入当前网关 Token 核验目标解析出的凭据与当前纪元一致（防轮换后静态旧 Token 误通过）
-            if (!verified.ok) { // 读回或凭据一致性校验失败立即阻断
-              ok = false;
-              error = verified.reason;
-            } else {
-              // 按目标实际磁盘配置解析探测列表；无独立本地凭据的 Paseo 宿主使用当前网关 Token 探测 /v1/models
-              const probes: EffectiveProbeDescriptor[] = adapter.resolveEffectiveProbes
-                ? await adapter.resolveEffectiveProbes(activePort)
-                : [
-                    {
-                      dimension: "providers",
-                      endpointPath: "/v1/models",
-                      method: "GET",
-                      token: currentGatewayToken,
-                      source: "inline",
-                    },
-                  ];
-              let failedProbeError: string | undefined; // 记录首个失败探针错误
-              for (const probe of probes) { // 逐适用维度向真实端点发 2xx 连通性探测
+            // Hermes 每个受管配置档使用自己的真实凭据，AGY 旧版仅 MCP 不要求新建启动器。
+            ok = true;
+            for (const scope of scopes) {
+              const verified = await scope.adapter.verifyEffectiveConfig(scope.dims, activePort, currentGatewayToken);
+              if (!verified.ok) {
+                ok = false;
+                error = verified.reason;
+                break;
+              }
+              const probes: EffectiveProbeDescriptor[] = scope.adapter.resolveEffectiveProbes
+                ? await scope.adapter.resolveEffectiveProbes(activePort)
+                : [{ dimension: "providers", endpointPath: "/v1/models", method: "GET", token: currentGatewayToken, source: "inline" }];
+              for (const probe of probes) {
+                if (!scope.dims.includes(probe.dimension)) continue;
                 const probeRes = await probeTargetEndpoint(runtime.activePort, probe);
                 if (!probeRes.ok) {
-                  failedProbeError = probeRes.error ?? `目标 ${id} 的 ${probe.dimension} 端点探测失败`;
+                  ok = false;
+                  error = probeRes.error ?? `目标 ${id} 的 ${probe.dimension} 端点探测失败`;
                   break;
                 }
               }
-              if (failedProbeError) { // 任一适用维度探针非 2xx 或鉴权失败即阻断
-                ok = false;
-                error = failedProbeError;
-              } else {
-                ok = true; // 全部适用维度语义校验与真实 2xx 连通探针通过
-              }
+              if (!ok) break;
             }
           } catch (err) {
             ok = false;
@@ -529,7 +518,7 @@ export class MagpieRetirementScanner { // Magpie 退场清单扫描与连通自�
     const blockers: RetirementBlocker[] = []; // 收集全部阻断原因
 
     for (const target of targets) {
-      // 判据 5：Missing 目标及 AGY providers / Paseo mcp (not_applicable) 不阻断
+      // 判据 5：Missing 目标及 Paseo mcp (not_applicable) 不阻断
       if (target.status === "Missing") {
         continue;
       }
@@ -546,7 +535,7 @@ export class MagpieRetirementScanner { // Magpie 退场清单扫描与连通自�
         continue;
       }
 
-      // 判据 2：6 目标适用维度零 Magpie 3425 / magpie/* 引用（显式覆盖 Pi settings.json fallback、Paseo metadataGeneration、Codex 活动 provider/启用 MCP）
+      // 判据 2：7 目标适用维度零 Magpie 3425 / magpie/* 引用（显式覆盖 Pi settings.json fallback、Paseo metadataGeneration、Codex 活动 provider/启用 MCP）
       if (target.magpieRefs.length > 0 || target.status === "Magpie-Managed") {
         const locations = target.magpieRefs.map((ref) => `${ref.location}(${ref.value})`).join(", ");
         blockers.push({

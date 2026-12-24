@@ -9,6 +9,7 @@ import {
   RuntimeStatusViewSchema,
   SnapshotSummarySchema,
   TakeoverDimensionSchema,
+  TakeoverSettingsSchema,
   TargetInspectionSchema,
   TxJournalEntrySchema,
 } from "./types"; // 引入 T0 核心共享领域 Schema
@@ -30,17 +31,17 @@ export type CliBinaryStatus = z.infer<typeof CliBinaryStatusSchema>;
 export const cliDetectBinariesRpc = defineRpc({ // B1b：纯只读白名单本机 CLI 二进制探测（零写盘、禁 shell 拼接）
   name: "pcc.cli.detect_binaries",
   input: z.object({
-    targets: z.array(ManagedTargetIdSchema).optional(), // 缺省探测全部 6 个受管 CLI
+    targets: z.array(ManagedTargetIdSchema).optional(), // 缺省探测全部 7 个受管 CLI
   }),
   output: z.object({
     binaries: z.record(z.string(), CliBinaryStatusSchema),
   }),
 });
 
-export const cliScanRpc = defineRpc({ // 只读扫描 6 个（或单个）受管目标状态，零写入
+export const cliScanRpc = defineRpc({ // 只读扫描 7 个（或单个）受管目标状态，零写入
   name: "pcc.cli.scan", // 合规 RPC 传输名
   input: z.object({
-    targetId: ManagedTargetIdSchema.optional(), // 省略时扫描全部 6 目标
+    targetId: ManagedTargetIdSchema.optional(), // 省略时扫描全部 7 目标
   }),
   output: z.object({
     ok: z.literal(true), // 扫描成功标记
@@ -54,6 +55,7 @@ export const cliPreviewTakeoverRpc = defineRpc({ // 预览接管差异并返回�
   name: "pcc.cli.preview_takeover", // 严格匹配 03 §4.2.2
   input: z.object({
     targetId: ManagedTargetIdSchema, // 目标 CLI
+    settings: TakeoverSettingsSchema.optional(),
     dimensions: z.array(TakeoverDimensionSchema).min(1), // 选中的接管维度（非空）
   }),
   output: PreviewTakeoverResultSchema, // 允许返回锚点与脱敏 Diff，否则返回结构化拒绝码
@@ -109,6 +111,7 @@ export const cliTakeoverRpc = defineRpc({ // 显式确认接管目标配置（�
   input: z.object({
     opId: z.string().min(1), // 客户端生成的唯一操作 ID
     targetId: ManagedTargetIdSchema, // 目标 CLI
+    settings: TakeoverSettingsSchema.optional(),
     dimensions: z.array(TakeoverDimensionSchema).min(1), // 接管维度
     expectedFiles: z.array(FileVersionAnchorSchema), // 预览阶段获取的文件版本锚点
     planFingerprint: z.string().min(1).optional(), // 改动原因：可选携带预览计划指纹供锁内防漂移校验，省略时仅校验 expectedFiles 保持向后兼容；影响范围：cliTakeoverRpc
@@ -363,6 +366,8 @@ export const UpstreamAccountViewSchema = z.object({ // 脱敏后的上游账号�
   models: z.array(z.string()).default([]),
   modelMetadata: z.array(ProviderModelMetadataSchema).default([]), // 账号编辑草稿只读取已配置的元数据
   resolvedModelMetadata: z.array(ProviderModelMetadataSchema).optional(), // 含目录补全的展示值，不参与保存
+  takeoverEligible: z.boolean().optional(), // 仅 providers.list 返回，与接管预览使用同一凭据检查
+  takeoverModelMetadata: z.array(ProviderModelMetadataSchema).optional(), // 仅官方端点补全时返回，不含本机展示推断
 });
 
 export const RoutingStrategySchema = z.enum(["priority", "weighted", "round_robin", "lowest_latency"]); // 路由组选路策略

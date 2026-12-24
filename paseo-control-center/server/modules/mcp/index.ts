@@ -35,7 +35,7 @@ export const registerMcpModule: ServerModuleRegistrar = async (ctx: ModuleContex
     fsOptions: ctx.fsOptions,
   });
 
-  const authorizer = new EndpointAuthorizer(ctx.config, cache); // 初始化按端点统一授权与预算评估器
+  const authorizer = new EndpointAuthorizer(ctx, cache); // 初始化按端点统一授权与预算评估器
 
   let hubRef: McpHttpHub | null = null; // 延后绑定用于工具列表刷新回调
   const pool = new UpstreamPool({ // 初始化三传输共享上游连接池

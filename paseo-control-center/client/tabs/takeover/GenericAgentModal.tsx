@@ -16,7 +16,7 @@ import { PCC_FONT_SIZE, PCC_FONT_WEIGHT, PCC_RADIUS, PCC_SPACING } from "../../s
 
 export const DEFAULT_GENERIC_AGENT_PORT = DEFAULT_GATEWAY_PORT; // 与 shared/constants.ts 严格对齐的默认本地回环端口（3460）
 
-export const REGISTERED_GENERIC_MCP_AGENTS = ["claude", "codex", "opencode", "pi", "agy"] as const; // 与服务端 EndpointAuthorizer 严格对齐的 5 个已注册受管 MCP 端点
+export const REGISTERED_GENERIC_MCP_AGENTS = ["claude", "codex", "opencode", "pi", "agy"] as const; // Hermes 只暴露单服务路径，不提供通用聚合端点
 export type RegisteredGenericMcpAgent = (typeof REGISTERED_GENERIC_MCP_AGENTS)[number]; // 已注册受管 MCP 端点枚举
 export const DEFAULT_GENERIC_MCP_AGENT: RegisteredGenericMcpAgent = "claude"; // 默认复用的已注册 MCP 端点（杜绝未注册路径 404）
 
@@ -551,7 +551,7 @@ export function GenericAgentModal({
                     ]}
                   />
                   <Text style={[modalStyles.guideLine, { color: theme.colors.foregroundMuted }]}>
-                    注意：自定义端点需先在后端 EndpointAuthorizer 注册，未注册的 /mcp/&lt;agent&gt; 路径将返回 HTTP 404（默认已注册：claude / codex / opencode / pi / agy）。
+                    自定义端点需要先注册。Hermes 请在「工具接管 → Hermes Agent」中按服务选择。
                   </Text>
                 </View>
               ) : null}

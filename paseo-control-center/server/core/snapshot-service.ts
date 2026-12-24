@@ -19,6 +19,9 @@ import {
   sha256Buffer,
   writeFileAtomic,
 } from "./atomic-fs"; // 引入带沙箱守卫的原子文件工具与单次预加载快照类型
+import { HermesClientAdapter } from "./adapters/hermes";
+import { AgyClientAdapter } from "./adapters/agy";
+import { assertSafeNoSymlinkPath } from "./adapters/isolated-types";
 import type { Clock } from "./clock"; // 引入可注入时钟
 import type { PathResolver } from "./paths"; // 引入可注入路径解析器
 
@@ -26,6 +29,7 @@ import type { PathResolver } from "./paths"; // 引入可注入路径解析器
 
 export interface SnapshotCreateMeta { // 拍摄快照附加元数据（03 §4.2.1）
   opId: string; // 关联操作 opId
+  profile?: string;
   kind: SnapshotKind; // 快照类别（takeover / restore_pre_image / hook_edit）
   dimensions?: TakeoverDimension[]; // 关联接管维度
   port: number; // 当时网关端口
@@ -75,11 +79,22 @@ export class FileSnapshotService implements SnapshotService { // 基于 ~/.paseo
     return `snap_${ts}_${targetId}_${kind}_${this.seq}_${rand}`; // 拼接不可冲突快照 ID
   }
 
+  // 还原依据原配置档重新计算路径，不能直接信任快照清单中的绝对路径。
+  private async checkScope(target: ManagedTargetId, files: string[], profile?: string): Promise<void> {
+    if (target !== "hermes" && target !== "agy") return;
+    const allowed = target === "hermes"
+      ? new HermesClientAdapter(this.paths, profile).getManagedFiles()
+      : [...new AgyClientAdapter(this.paths).getManagedFiles(), this.paths.agyHooksConfigPath()];
+    if (!files.length || files.some((file) => !allowed.includes(file))) throw new Error("快照路径与目标不匹配");
+    for (const file of files) await assertSafeNoSymlinkPath(this.paths.homeDir(), file);
+  }
+
   async create(targetId: ManagedTargetId, files: string[], meta: SnapshotCreateMeta): Promise<SnapshotManifest> { // 拍摄指定目标文件集的不可变快照（目录 0700、文件 0600）
     const faultStage = meta.kind === "restore_pre_image" ? "restore_pre_image" : "snapshot_create"; // 区分接管前像与还原前像故障点
     await this.fsOptions.faults?.check({ stage: faultStage, opId: meta.opId, targetId }); // 触发快照创建故障注入点
 
-    const uniqueFiles = Array.from(new Set(files)); // 去重文件路径保持输入顺序
+    const uniqueFiles = Array.from(new Set(files));
+    await this.checkScope(targetId, uniqueFiles, meta.profile);
     if (meta.preloadedFiles) { // 在首个持久化写入（ensureDirSafe）之前校验磁盘未在锁等待/故障点后漂移
       for (const originalPath of uniqueFiles) {
         const expected = meta.preloadedFiles.get(originalPath);
@@ -155,6 +170,7 @@ export class FileSnapshotService implements SnapshotService { // 基于 ~/.paseo
       targetId,
       opId: meta.opId,
       kind: meta.kind,
+      profile: meta.profile,
       ...(meta.dimensions ? { dimensions: [...meta.dimensions] } : {}),
       port: meta.port,
       createdAt: this.clock.isoNow(),
@@ -196,7 +212,12 @@ export class FileSnapshotService implements SnapshotService { // 基于 ~/.paseo
       return { ok: false, code: "SNAPSHOT_CORRUPT", message: `快照清单结构校验失败: ${snapshotId}` };
     }
 
-    const manifest = validated.data; // 取出合法清单
+    const manifest = validated.data;
+    try {
+      await this.checkScope(manifest.targetId, manifest.files.map((f) => f.originalPath), manifest.profile);
+    } catch {
+      return { ok: false, code: "SNAPSHOT_CORRUPT", message: "快照目标路径不安全或与配置档不符" };
+    }
     for (const entry of manifest.files) { // 逐条核对 blob 存在性与字节哈希
       if (!entry.existed) { // 原不存在条目必须无 blob 与无 sha256
         if (entry.blobName !== null || entry.sha256 !== null) {
@@ -262,6 +283,7 @@ export class FileSnapshotService implements SnapshotService { // 基于 ~/.paseo
         fileIndex: i,
       }); // 触发恢复或回滚阶段故障注入点
 
+      await this.checkScope(manifest.targetId, [entry.originalPath], manifest.profile);
       if (entry.existed && entry.blobName) { // 原文件存在时按 blob 原字节原子写回
         const bytes = await fs.readFile(path.join(snapshotPath, entry.blobName)); // 读取原始字节
         await writeFileAtomic(entry.originalPath, bytes, {
@@ -303,6 +325,7 @@ export class FileSnapshotService implements SnapshotService { // 基于 ~/.paseo
           targetId: m.targetId,
           opId: m.opId,
           kind: m.kind,
+          profile: m.profile,
           ...(m.dimensions ? { dimensions: m.dimensions } : {}),
           port: m.port,
           createdAt: m.createdAt,

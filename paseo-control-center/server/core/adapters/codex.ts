@@ -10,7 +10,19 @@ import type {
 } from "../../../shared/types"; // 引入目标契约类型
 import type { PreloadedFileEntry } from "../atomic-fs";
 import type { PathResolver } from "../paths"; // 引入可注入路径解析器
-import { patchCodexConfigToml } from "./toml-patcher"; // 引入节级保注释 TOML 补丁器
+import { patchCodexConfigToml, type TomlScalarPatch } from "./toml-patcher"; // 引入节级保注释 TOML 补丁器与标量增量补丁类型
+import {
+  extractTakeoverSettings,
+  hasAnyDetectedSettings,
+  normalizeDetectedEffort,
+  normalizeEffortInput,
+  normalizeModelInput,
+  normalizeProtocolInput,
+  stripPccPrefix,
+  type NativeEffortLevel,
+  type NativeProtocol,
+  type NativeTakeoverSettings,
+} from "./native-settings"; // 引入 Codex 原生模型/角色/强度规范化辅助函数
 import {
   aggregateTargetStatus,
   anchorsFromPreloaded,
@@ -65,6 +77,91 @@ async function readTomlSafe(
   }
 }
 
+const CODEX_ALLOWED_EFFORTS: readonly NativeEffortLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh"]; // Codex CLI 实测原生支持档位（不含 max）
+const CODEX_ALLOWED_PROTOCOLS: readonly NativeProtocol[] = ["openai_responses"]; // Codex CLI 0.177.4 仅支持 wire_api="responses"
+
+interface ResolvedCodexSettingsPlan { // Codex 设置校验与 TOML 补丁计划
+  modelPatch: TomlScalarPatch;
+  reasoningEffortPatch: TomlScalarPatch;
+  subagentModelPatch: TomlScalarPatch;
+  subagentEffortPatch: TomlScalarPatch;
+  warnings: string[];
+}
+
+function resolveCodexSettingsPlan(settings: NativeTakeoverSettings | undefined): ResolvedCodexSettingsPlan { // 按 Codex 原生消费字段解析增量补丁并拒绝非法值
+  const warnings: string[] = [];
+  if (!settings) {
+    return {
+      modelPatch: { action: "keep" },
+      reasoningEffortPatch: { action: "keep" },
+      subagentModelPatch: { action: "keep" },
+      subagentEffortPatch: { action: "keep" },
+      warnings,
+    };
+  }
+  normalizeProtocolInput(settings.protocol, CODEX_ALLOWED_PROTOCOLS, "Codex CLI"); // 仅放行 openai_responses，严禁写入失效的 wire_api="chat"
+  const rawModelPatch = normalizeModelInput(settings.primaryModel);
+  const modelPatch: TomlScalarPatch =
+    rawModelPatch.action === "set" ? { action: "set", value: stripPccPrefix(rawModelPatch.value) } : rawModelPatch;
+  const reasoningEffortPatch = normalizeEffortInput(settings.primaryEffort, CODEX_ALLOWED_EFFORTS, "Codex 主推理强度");
+  const subagentRole = settings.roles?.subagent;
+  const rawSubModel = subagentRole ? normalizeModelInput(subagentRole.model) : ({ action: "keep" } as const);
+  const subagentModelPatch: TomlScalarPatch =
+    rawSubModel.action === "set" ? { action: "set", value: stripPccPrefix(rawSubModel.value) } : rawSubModel;
+  const subagentEffortPatch = subagentRole
+    ? normalizeEffortInput(subagentRole.effort, CODEX_ALLOWED_EFFORTS, "Codex 子 Agent 推理强度")
+    : ({ action: "keep" } as const);
+
+  // 实测 Codex 0.177.4 config.toml 不含独立压缩模型字段（仅 compact_prompt / model_auto_compact_token_limit），严禁虚构无效键
+  const compactRole = settings.roles?.compact;
+  if (compactRole && (compactRole.model.trim().length > 0 || (compactRole.effort && compactRole.effort.trim().length > 0))) {
+    warnings.push("Codex CLI 原生 config.toml 不支持独立压缩模型配置（roles.compact），已跳过未写入无效键");
+  }
+  return { modelPatch, reasoningEffortPatch, subagentModelPatch, subagentEffortPatch, warnings };
+}
+
+function detectCodexSettings(data: Record<string, unknown>): NativeTakeoverSettings | undefined { // 从 Codex config.toml 真实读回当前生效模型、档位与子 Agent 设置
+  const detected: NativeTakeoverSettings = {};
+  if (typeof data.model === "string" && data.model.trim().length > 0) {
+    detected.primaryModel = data.model.trim();
+  }
+  const effort = normalizeDetectedEffort(data.model_reasoning_effort);
+  if (effort) detected.primaryEffort = effort;
+
+  const activeProvider = typeof data.model_provider === "string" ? data.model_provider : "";
+  const providers =
+    data.model_providers && typeof data.model_providers === "object" && !Array.isArray(data.model_providers)
+      ? (data.model_providers as Record<string, unknown>)
+      : {};
+  const activeDef =
+    activeProvider && providers[activeProvider] && typeof providers[activeProvider] === "object"
+      ? (providers[activeProvider] as Record<string, unknown>)
+      : null;
+  const pccDef = providers.pcc && typeof providers.pcc === "object" ? (providers.pcc as Record<string, unknown>) : null;
+  const wireApi = typeof activeDef?.wire_api === "string" ? activeDef.wire_api : typeof pccDef?.wire_api === "string" ? pccDef.wire_api : "";
+  if (wireApi === "responses") {
+    detected.protocol = "openai_responses";
+  }
+
+  const agents =
+    data.agents && typeof data.agents === "object" && !Array.isArray(data.agents)
+      ? (data.agents as Record<string, unknown>)
+      : null;
+  if (agents) {
+    const subModel = typeof agents.default_subagent_model === "string" ? agents.default_subagent_model.trim() : "";
+    const subEffort = normalizeDetectedEffort(agents.default_subagent_reasoning_effort);
+    if (subModel || subEffort) {
+      detected.roles = {
+        subagent: {
+          model: subModel,
+          ...(subEffort ? { effort: subEffort } : {}),
+        },
+      };
+    }
+  }
+  return hasAnyDetectedSettings(detected) ? detected : undefined;
+}
+
 export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户端适配器
   readonly targetId = "codex" as const; // 目标 ID
   readonly displayName = "Codex CLI"; // 展示名称
@@ -84,6 +181,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
     const magpieRefs: MagpieReference[] = []; // 收集活动 Magpie 引用
     const parseErrors: Array<{ filePath: string; message: string }> = []; // 收集语法错误
     const notes: string[] = []; // 附加提示（如 [hooks.state] 与 Token 状态）
+    let detectedSettings: NativeTakeoverSettings | undefined; // 真实读回的 Codex 原生模型/角色/强度配置
 
     let providersStatus: DimensionStatus = "unmanaged"; // providers 维度状态
     let mcpStatus: DimensionStatus = "unmanaged"; // mcp 维度状态
@@ -97,6 +195,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       parseErrors.push({ filePath, message: readRes.message });
     } else {
       const data = readRes.data; // 顶层表对象
+      detectedSettings = detectCodexSettings(data); // 真实读回 model / model_reasoning_effort / [agents] 子 Agent 配置
       const hooks = data.hooks as Record<string, unknown> | undefined;
       if (hooks && typeof hooks === "object" && "state" in hooks) { // 检测 [hooks.state] 保留提示（UNK-PCC-002）
         notes.push("检测到 Codex [hooks.state]，将原样保留；请确认工作区信任状态");
@@ -235,7 +334,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       dimensionStatuses,
     });
 
-    return {
+    const inspection: TargetInspection & { settings?: NativeTakeoverSettings } = {
       targetId: this.targetId,
       displayName: this.displayName,
       status,
@@ -248,7 +347,9 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       magpieRefs,
       parseErrors,
       notes,
+      ...(detectedSettings ? { settings: detectedSettings } : {}),
     };
+    return inspection;
   }
 
   async previewTakeover(dims: TakeoverDimension[], ctx: TakeoverWriteContext): Promise<PreviewTakeoverResult> { // 只读生成保注释 TOML 预览与锚点
@@ -266,6 +367,9 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
 
     const expectedFiles = await anchorsFromPreloaded([filePath], preloaded); // 从预加载派生版本锚点
     const scopedRedactor = createPreviewScopedRedactor(ctx.redactor, [readRes.data]); // 纳入 Codex config.toml 自带未登记凭据（P1-2）
+    const settingsPlan = dims.includes("providers")
+      ? resolveCodexSettingsPlan(extractTakeoverSettings(ctx))
+      : resolveCodexSettingsPlan(undefined); // 仅接管 providers 维度时应用模型/档位增量补丁
     const nextText = patchCodexConfigToml(readRes.rawText, {
       includeProviders: dims.includes("providers"),
       includeMcp: dims.includes("mcp"),
@@ -273,7 +377,12 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       gatewayToken: ctx.gatewayToken,
       useEnvRef: ctx.useEnvRef,
       envVarName: ctx.envVarName,
+      modelPatch: settingsPlan.modelPatch,
+      reasoningEffortPatch: settingsPlan.reasoningEffortPatch,
+      subagentModelPatch: settingsPlan.subagentModelPatch,
+      subagentEffortPatch: settingsPlan.subagentEffortPatch,
     }); // 内存计算补丁后 TOML（零写盘）
+    const safeWarnings = [...new Set(settingsPlan.warnings.map((w) => scopedRedactor.redactString(w)))];
 
     return {
       ok: true,
@@ -292,6 +401,7 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
           dimension: dims.includes("providers") ? "providers" : "mcp", // 标注主要所属维度
         }),
       ],
+      ...(safeWarnings.length > 0 ? { warnings: safeWarnings } : {}),
     };
   }
 
@@ -301,6 +411,9 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
     if (readRes.kind === "parse_error") {
       throw new Error(`PARSE_ERROR: ${readRes.message}`);
     }
+    const settingsPlan = dims.includes("providers")
+      ? resolveCodexSettingsPlan(extractTakeoverSettings(ctx))
+      : resolveCodexSettingsPlan(undefined);
     const nextText = patchCodexConfigToml(readRes.rawText, {
       includeProviders: dims.includes("providers"),
       includeMcp: dims.includes("mcp"),
@@ -308,6 +421,10 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       gatewayToken: ctx.gatewayToken,
       useEnvRef: ctx.useEnvRef,
       envVarName: ctx.envVarName,
+      modelPatch: settingsPlan.modelPatch,
+      reasoningEffortPatch: settingsPlan.reasoningEffortPatch,
+      subagentModelPatch: settingsPlan.subagentModelPatch,
+      subagentEffortPatch: settingsPlan.subagentEffortPatch,
     }); // 生成经 smol-toml 校验的 TOML
     await writeManagedTargetFile({
       targetId: this.targetId,
@@ -322,7 +439,8 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
     dims: TakeoverDimension[],
     activePort: number,
     gatewayToken?: string,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 强语义读回校验（smol-toml 全量解析 + 活动指针 + 凭据解析匹配 + 禁 bearer_token + 零活动 3425，修复 S04）
+    ctx?: TakeoverWriteContext,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> { // 强语义读回校验（smol-toml 全量解析 + 活动指针 + 凭据解析匹配 + 原生模型/档位读回一致 + 禁 bearer_token + 零活动 3425）
     const filePath = this.paths.codexConfigPath(); // 读回磁盘 config.toml
     const readRes = await readTomlSafe(filePath);
     if (readRes.kind !== "ok") {
@@ -349,6 +467,47 @@ export class CodexClientAdapter implements ClientAdapter { // Codex CLI 客户�
       const tokenCheck = verifyGatewayBearerToken(envKey ? `\${${envKey}}` : inlineToken, gatewayToken, env);
       if (gatewayToken && !tokenCheck.ok) { // 常量时间校验严禁过期或不匹配 Token 通过读回（修复 S04）
         return { ok: false, reason: "读回校验失败：[model_providers.pcc] 解析出的有效 Token 与当前本地网关 Token 不匹配" };
+      }
+      const settings = extractTakeoverSettings(ctx);
+      if (settings) { // 校验本次显式提交的 Codex 原生模型、推理强度与 [agents] 子 Agent 配置已真实落盘
+        const plan = resolveCodexSettingsPlan(settings);
+        if (plan.modelPatch.action === "set" && data.model !== plan.modelPatch.value) {
+          return { ok: false, reason: `读回校验失败：Codex 顶层 model=${String(data.model)} 与期望值 ${plan.modelPatch.value} 不一致` };
+        }
+        if (plan.modelPatch.action === "clear" && data.model !== undefined) {
+          return { ok: false, reason: "读回校验失败：Codex 顶层 model 未按要求清除" };
+        }
+        if (plan.reasoningEffortPatch.action === "set" && data.model_reasoning_effort !== plan.reasoningEffortPatch.value) {
+          return {
+            ok: false,
+            reason: `读回校验失败：Codex model_reasoning_effort=${String(data.model_reasoning_effort)} 与期望值 ${plan.reasoningEffortPatch.value} 不一致`,
+          };
+        }
+        if (plan.reasoningEffortPatch.action === "clear" && data.model_reasoning_effort !== undefined) {
+          return { ok: false, reason: "读回校验失败：Codex model_reasoning_effort 未按要求清除" };
+        }
+        const agents =
+          data.agents && typeof data.agents === "object" && !Array.isArray(data.agents)
+            ? (data.agents as Record<string, unknown>)
+            : undefined;
+        if (plan.subagentModelPatch.action === "set" && agents?.default_subagent_model !== plan.subagentModelPatch.value) {
+          return {
+            ok: false,
+            reason: `读回校验失败：Codex [agents].default_subagent_model=${String(agents?.default_subagent_model)} 与期望值 ${plan.subagentModelPatch.value} 不一致`,
+          };
+        }
+        if (plan.subagentModelPatch.action === "clear" && agents?.default_subagent_model !== undefined) {
+          return { ok: false, reason: "读回校验失败：Codex [agents].default_subagent_model 未按要求清除" };
+        }
+        if (plan.subagentEffortPatch.action === "set" && agents?.default_subagent_reasoning_effort !== plan.subagentEffortPatch.value) {
+          return {
+            ok: false,
+            reason: `读回校验失败：Codex [agents].default_subagent_reasoning_effort=${String(agents?.default_subagent_reasoning_effort)} 与期望值 ${plan.subagentEffortPatch.value} 不一致`,
+          };
+        }
+        if (plan.subagentEffortPatch.action === "clear" && agents?.default_subagent_reasoning_effort !== undefined) {
+          return { ok: false, reason: "读回校验失败：Codex [agents].default_subagent_reasoning_effort 未按要求清除" };
+        }
       }
     }
 

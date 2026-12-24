@@ -204,12 +204,6 @@ export class LocalHttpServer implements LocalHttpRouter { // 单端口回环数�
       return;
     }
 
-    const providedToken = extractBearerToken(req); // 提取请求 Bearer 令牌
-    if (!providedToken || !timingSafeTokenEquals(expectedToken, providedToken)) { // 缺失或错误令牌一律 401
-      sendJson(res, 401, { error: { code: "UNAUTHORIZED", message: "Invalid or missing Bearer token" } });
-      return;
-    }
-
     const rawUrl = req.url ?? "/"; // 提取原始请求路径
     let pathname = "/"; // 解析后的规范路径
     try {
@@ -217,6 +211,25 @@ export class LocalHttpServer implements LocalHttpRouter { // 单端口回环数�
     } catch {
       sendJson(res, 400, { error: { code: "BAD_REQUEST", message: "Invalid request URL" } });
       return;
+    }
+
+    // 原生 AGY 只发送 Gemini API Key。严格限定为已支持的 Gemini 方法和路径，
+    // 已携带 Authorization 时只验证 Bearer，绝不以另一份凭据兜底。
+    const gemini = (req.method === "GET" && pathname === "/v1beta/models") ||
+      (req.method === "POST" && /^\/v1beta\/models\/[^/:]+:(?:generateContent|streamGenerateContent)$/.test(pathname));
+    const key = req.headers["x-goog-api-key"];
+    const providedToken = gemini && req.headers.authorization === undefined && typeof key === "string"
+      ? key : extractBearerToken(req);
+    if (!providedToken || !timingSafeTokenEquals(expectedToken, providedToken)) {
+      sendJson(res, 401, { error: { code: "UNAUTHORIZED", message: "Invalid or missing Bearer token" } });
+      return;
+    }
+    // 网关鉴权凭据不可传给下游协议转换器或上游。
+    if (key !== undefined) {
+      delete req.headers["x-goog-api-key"];
+      for (let i = req.rawHeaders.length - 2; i >= 0; i -= 2) {
+        if (req.rawHeaders[i]?.toLowerCase() === "x-goog-api-key") req.rawHeaders.splice(i, 2);
+      }
     }
 
     if (isForbiddenAdminPath(pathname)) { // 物理屏蔽一切管理路径（零路由、零凭据暴露）

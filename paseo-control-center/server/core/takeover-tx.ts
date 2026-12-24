@@ -7,6 +7,7 @@ import {
   type PreviewTakeoverResult,
   type SnapshotManifest,
   type TakeoverDimension,
+  type TakeoverSettings,
   type TargetInspection,
   type TxJournalEntry,
   TxJournalEntrySchema,
@@ -26,6 +27,9 @@ import { type FileWriteLockRegistry, sharedFileWriteLockRegistry } from "./file-
 import type { PathResolver } from "./paths"; // 引入可注入路径解析器
 import type { Redactor } from "./redactor"; // 引入脱敏器
 import type { SecretsVault } from "./secrets-vault"; // 引入凭据库
+import { HermesClientAdapter } from "./adapters/hermes";
+import { assertSafeNoSymlinkPath } from "./adapters/isolated-types";
+import { validateSettings } from "./takeover-settings";
 import type { SnapshotService } from "./snapshot-service"; // 引入不可变快照服务
 
 // 改动原因：实现 03 §3.1 完整接管与双前像还原事务引擎（预览锚点复核、目标互斥锁、全局 journalMutex 串行写、终态重试 1 次耗尽返回 unknown_journal_persist_failed、activeOps 与 UI Unknown 统一对账）；业务背景：闭合 TC-002..005 全部安全恢复与并发边界；影响范围：index.server.ts、TakeoverModal、tests/core/
@@ -41,8 +45,9 @@ export interface TakeoverTransactionOptions extends AtomicFsOptions { // Takeove
   redactor: Redactor; // 脱敏器
   secrets: SecretsVault; // 凭据库
   snapshots: SnapshotService; // 快照服务
-  adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 6 目标适配器映射表
+  adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 7 目标适配器映射表
   fileWriteLocks?: FileWriteLockRegistry; // 改动原因：可选注入跨模块共享物理文件写锁注册表（默认复用进程单例）；影响范围：takeover-tx.ts
+  getHermesServers?: () => readonly { serverId: string }[];
   getProvidersCatalog?: () => ProvidersCatalogSnapshot; // 改动原因：可选注入只读 PCC 启用目录快照以绑定计划指纹与适配器映射；影响范围：takeover-tx.ts
   getActivePort: () => number | null; // 动态查询当前活跃监听端口（null 表示网关未就绪）
   hasGatewayTokenEnv?: (expectedGatewayToken?: string) => boolean; // 检测进程环境 PASEO_CC_GATEWAY_TOKEN 是否与当前 Vault Token 严格一致（修复 S04）
@@ -54,6 +59,7 @@ export interface TakeoverInput { // pcc.cli.takeover 入参
   targetId: ManagedTargetId; // 受管目标 ID
   dimensions: TakeoverDimension[]; // 接管维度列表
   expectedFiles: FileVersionAnchor[]; // 预览阶段返回的锚点列表
+  settings?: TakeoverSettings;
   planFingerprint?: string; // 改动原因：可选携带预览计划指纹供锁内防漂移校验，省略时保持旧请求兼容；影响范围：takeover-tx.ts
 }
 
@@ -81,7 +87,7 @@ export type ReconcileOutcome = // UI Unknown 对账统一裁决结果（03 §3.1
     }; // 二次回滚失败或混合半态，展示快照路径人工恢复
 
 function anchorsEqual(a: readonly FileVersionAnchor[], b: readonly FileVersionAnchor[]): boolean { // 严格比较两组文件版本锚点（路径、存在性、SHA-256 全量匹配）
-  if (a.length !== b.length) return false; // 文件数不同即漂移
+  if (a.length !== b.length || new Set(b.map((f) => f.path)).size !== b.length) return false; // 文件数不同即漂移
   const mapA = new Map(a.map((item) => [item.path, item])); // 按绝对路径建索引
   for (const itemB of b) { // 逐项核对
     const itemA = mapA.get(itemB.path); // 查找同路径项
@@ -196,8 +202,9 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
   private readonly redactor: Redactor; // 脱敏器
   private readonly secrets: SecretsVault; // 凭据库
   private readonly snapshots: SnapshotService; // 快照服务
-  private readonly adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 6 目标适配器
+  private readonly adapters: ReadonlyMap<ManagedTargetId, ClientAdapter>; // 7 目标适配器
   private readonly fileWriteLocks: FileWriteLockRegistry; // 改动原因：持有跨模块物理文件写锁注册表；影响范围：takeover-tx.ts
+  private readonly getHermesServers: TakeoverTransactionOptions["getHermesServers"];
   private readonly getProvidersCatalog?: () => ProvidersCatalogSnapshot; // 改动原因：持有只读 PCC 启用目录查询接缝；影响范围：takeover-tx.ts
   private readonly getActivePort: () => number | null; // 活跃端口回调
   private readonly hasGatewayTokenEnv: (expectedGatewayToken?: string) => boolean; // 环境变量一致性检测回调（修复 S04）
@@ -216,6 +223,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     this.snapshots = options.snapshots; // 保存快照服务
     this.adapters = options.adapters; // 保存适配器表
     this.fileWriteLocks = options.fileWriteLocks ?? sharedFileWriteLockRegistry; // 改动原因：默认绑定进程级共享物理文件写锁；影响范围：takeover-tx.ts
+    this.getHermesServers = options.getHermesServers;
     this.getProvidersCatalog = options.getProvidersCatalog; // 改动原因：保存只读目录读取回调（未注入保持 undefined）；影响范围：takeover-tx.ts
     this.getActivePort = options.getActivePort; // 保存活跃端口回调
     this.hasGatewayTokenEnv =
@@ -233,7 +241,12 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     }; // 保存文件系统选项
   }
 
-  private getAdapter(targetId: ManagedTargetId): ClientAdapter { // 获取指定目标适配器
+  private getAdapter(targetId: ManagedTargetId, profile?: string): ClientAdapter | null { // 获取指定目标适配器
+    // 每次按显式作用域构造。非法目录绝不降级成 default。
+    if (targetId === "hermes") {
+      if (profile !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(profile)) return null;
+      return new HermesClientAdapter(this.paths, profile);
+    }
     const adapter = this.adapters.get(targetId); // 查表
     if (!adapter) { // 理论上由 Zod 枚举保证不缺失
       throw new Error(`未找到受管目标适配器: ${targetId}`);
@@ -241,11 +254,14 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     return adapter; // 返回适配器
   }
 
-  private buildWriteContext(activePort: number, opId?: string): TakeoverWriteContext { // 组装适配器预览与落盘上下文（锁内单次冻结）
+  private buildWriteContext(activePort: number, target: ManagedTargetId, dims: TakeoverDimension[], settings?: TakeoverSettings, opId?: string): TakeoverWriteContext { // 组装适配器预览与落盘上下文（锁内单次冻结）
     const tokenInfo = this.secrets.getGatewayToken(); // 读取当前本地网关 Token（热缓存）
+    const servers = target === "hermes" && dims.includes("mcp") ? this.getHermesServers?.() ?? [] : undefined;
     const frozenCatalog = this.getProvidersCatalog ? this.getProvidersCatalog() : undefined; // 改动原因：锁内一次性冻结启用目录快照，杜绝校验后二次求值漂移；影响范围：takeover-tx.ts
     return {
       activePort,
+      settings,
+      ...(servers && { mcpServerIds: servers.map((s) => s.serverId), mcpCatalogDigest: sha256Buffer(JSON.stringify(servers)) }),
       gatewayToken: tokenInfo.token,
       gatewayTokenEpoch: tokenInfo.epoch,
       useEnvRef: Boolean(tokenInfo.token) && this.hasGatewayTokenEnv(tokenInfo.token), // 传入当前 Vault 网关 Token 做严格相等校验（修复 S04）
@@ -261,7 +277,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     if (!catalog) return "__no_catalog__"; // 未注入目录时返回固定哨兵标记
     const normalized = {
       groups: [...catalog.groups]
-        .map((g) => ({ groupId: g.groupId, name: g.name, modelAlias: g.modelAlias }))
+        .map((g) => ({ groupId: g.groupId, name: g.name, modelAlias: g.modelAlias, members: g.members }))
         .sort((a, b) => a.groupId.localeCompare(b.groupId) || a.modelAlias.localeCompare(b.modelAlias)),
       accounts: [...catalog.accounts]
         .map((a) => ({
@@ -269,6 +285,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
           label: a.label,
           protocol: a.protocol,
           models: [...a.models].sort(),
+          modelMetadata: a.modelMetadata,
         }))
         .sort((a, b) => a.accountId.localeCompare(b.accountId)),
     };
@@ -293,6 +310,9 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
         sortedDimensions,
         expectedFiles: normalizedFiles,
         enabledProvidersCatalogDigest,
+        settings: params.ctx.settings,
+        mcpCatalogDigest: params.ctx.mcpCatalogDigest,
+        epoch: params.ctx.gatewayTokenEpoch,
         activePort: params.ctx.activePort,
         gatewayTokenHash,
         useEnvRef: params.ctx.useEnvRef,
@@ -395,8 +415,9 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
     return { ok: false, error: lastErr }; // 两次均失败返回错误（磁盘仍保留 in_progress）
   }
 
-  async previewTakeover(targetId: ManagedTargetId, dimensions: TakeoverDimension[]): Promise<PreviewTakeoverResult> { // 只读预览接管差异并生成版本锚点（零写入）
-    const adapter = this.getAdapter(targetId); // 查找目标适配器
+  async previewTakeover(targetId: ManagedTargetId, dimensions: TakeoverDimension[], settings?: TakeoverSettings): Promise<PreviewTakeoverResult> { // 只读预览接管差异并生成版本锚点（零写入）
+    const adapter = this.getAdapter(targetId, settings?.profile);
+    if (!adapter) return { ok: true, allowed: false, code: "PARSE_ERROR", message: "非法 Hermes 配置档" };
     const invalidDim = dimensions.find((dim) => !adapter.applicableDimensions.includes(dim)); // 优先检查维度适用性
     if (invalidDim) { // AGY providers / Paseo mcp 返回 DIMENSION_NOT_APPLICABLE
       return {
@@ -417,7 +438,9 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
       };
     }
 
-    const ctx = this.buildWriteContext(activePort); // 组装只读预览上下文（单次冻结）
+    const ctx = this.buildWriteContext(activePort, targetId, dimensions, settings);
+    const reason = await validateSettings(adapter, dimensions, ctx);
+    if (reason) return { ok: true, allowed: false, code: "PARSE_ERROR", message: reason };
     const preview = await adapter.previewTakeover(dimensions, ctx); // 委托适配器只读生成锚点与脱敏 Diff
     if (!preview.allowed) {
       return {
@@ -443,7 +466,11 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
 
   async takeover(input: TakeoverInput): Promise<TakeoverOutput> { // 执行带锁、锚点防漂移、快照前像与自动回滚的接管事务
     const { opId, targetId, dimensions, expectedFiles, planFingerprint } = input; // 解构入参（含可选 planFingerprint）
-    const adapter = this.getAdapter(targetId); // 获取适配器
+    const adapter = this.getAdapter(targetId, input.settings?.profile);
+    if (!adapter) return { status: "rejected", opId, code: "PARSE_ERROR", message: "非法 Hermes 配置档" };
+    if ((input.settings || targetId === "hermes") && !planFingerprint) {
+      return { status: "rejected", opId, code: "PREVIEW_STALE", message: "请先预览本次配置变更" };
+    }
 
     if (this.lockedTargets.has(targetId)) { // 同目标已有在途操作，立即拒绝 CONCURRENT_OP（零写入）
       return {
@@ -481,9 +508,17 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
           };
         }
 
+        // 预加载早于适配器写入，先阻断预览后被换成软链的 profile。
+        if (targetId === "hermes" || targetId === "agy") {
+          try {
+            for (const file of managedFiles) await assertSafeNoSymlinkPath(this.paths.homeDir(), file);
+          } catch {
+            return { status: "rejected", opId, code: "PREVIEW_STALE", message: "受管路径不安全或已发生变化" };
+          }
+        }
         const preloadedFiles = await preloadManagedFiles(managedFiles); // 锁内单次读取并冻结字节/权限/锚点供校验、预览、快照与写盘共用
         const ctx: TakeoverWriteContext = {
-          ...this.buildWriteContext(activePort, opId),
+          ...this.buildWriteContext(activePort, targetId, dimensions, input.settings, opId),
           preloadedFiles,
         }; // 在物理写锁内构建唯一冻结上下文
 
@@ -499,6 +534,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
         }
 
         // 若携带 planFingerprint，复核四维完整计划指纹（目标文件、启用目录、端口/Token、useEnvRef）；省略时向后兼容仅校验 expectedFiles
+        const reason = await validateSettings(adapter, dimensions, ctx);
         if (planFingerprint !== undefined) {
           const liveFingerprint = this.computePlanFingerprint({
             targetId,
@@ -517,6 +553,7 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
         }
 
         // 写盘前先由适配器预览校验语法是否损坏（PARSE_ERROR 零写入，复用同一冻结 ctx 与预加载缓存）
+        if (reason) return { status: "rejected", opId, code: "PARSE_ERROR", message: reason };
         const preflight = await adapter.previewTakeover(dimensions, ctx); // 只读校验文件语法
         if (!preflight.allowed) { // 语法损坏或其他前置拒绝直接返回
           return {
@@ -527,12 +564,23 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
           };
         }
 
+        // 模型与 MCP 配置热更新不持有目标文件锁。快照期间及写后读回期间都可能撤销授权。
+        const planChanged = () => {
+          if (!planFingerprint || !ctx.settings) return false;
+          const port = this.getActivePort();
+          return port === null || this.computePlanFingerprint({
+            targetId, dimensions, expectedFiles: liveAnchors,
+            ctx: this.buildWriteContext(port, targetId, dimensions, ctx.settings, opId),
+          }) !== planFingerprint;
+        };
+
         // 步骤 2：拍摄不可变 Takeover Snapshot（失败返回 SNAPSHOT_FAILED，若磁盘在快照点前漂移返回 PREVIEW_STALE，零目标写）
         let preOpSnapshot: SnapshotManifest;
         try {
           preOpSnapshot = await this.snapshots.create(targetId, managedFiles, {
             opId,
             kind: "takeover",
+            profile: targetId === "hermes" ? input.settings?.profile ?? "default" : undefined,
             dimensions,
             port: activePort,
             preloadedFiles,
@@ -548,6 +596,10 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
           }
           const msg = this.redactor.redactString((err as Error)?.message ?? String(err));
           return { status: "rejected", opId, code: "SNAPSHOT_FAILED", message: `拍摄接管前像快照失败: ${msg}` };
+        }
+
+        if (planChanged()) {
+          return { status: "rejected", opId, code: "PREVIEW_STALE", message: "快照期间模型目录、服务授权或网关已变化" };
         }
 
         // 步骤 3：全局锁原子写入初始 journal（in_progress）；失败返回 JOURNAL_INIT_FAILED，零目标写
@@ -576,6 +628,8 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
           const verify = await adapter.verifyEffectiveConfig(dimensions, activePort, ctx.gatewayToken, ctx); // 语法+有效点位语义校验（传入冻结 ctx 放行合法保留项）
           if (!verify.ok) { // 语义读回失败视为写入失败并触发回滚
             applyError = verify.reason;
+          } else if (planChanged()) {
+            applyError = "写入期间模型目录、服务授权或网关已变化";
           }
         } catch (err) {
           applyError = this.redactor.redactString((err as Error)?.message ?? String(err)); // 捕获写入异常
@@ -685,7 +739,10 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
         if (!verified.ok) {
           return { status: "rejected", opId, code: "SNAPSHOT_CORRUPT", message: verified.message };
         }
-        const sourceManifest = verified.manifest; // 获取受信任源快照清单
+        const sourceManifest = verified.manifest;
+        if (JSON.stringify(sourceManifest) !== JSON.stringify(preCheck.manifest)) {
+          return { status: "rejected", opId, code: "SNAPSHOT_CORRUPT", message: "等待锁期间源快照已变化" };
+        }
 
         // 步骤 2：幂等检查（磁盘已与源快照 100% 字节与存在性一致则零写盘直接返回 idempotent）
         if (await this.snapshots.matchesCurrentDisk(sourceManifest)) {
@@ -703,6 +760,8 @@ export class TakeoverTransactionManager { // 接管与双前像还原事务编�
           preRestoreImage = await this.snapshots.create(targetId, targetFiles, {
             opId,
             kind: "restore_pre_image",
+            profile: sourceManifest.profile,
+            dimensions: sourceManifest.dimensions,
             port: this.getActivePort() ?? sourceManifest.port,
           });
         } catch (err) {

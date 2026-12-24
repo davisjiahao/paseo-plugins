@@ -27,7 +27,7 @@ export const META_TOOL_MAX_COUNT = 5; // Meta-Tool Mode 暴露工具数量硬上
 export const META_TOOL_MAX_UTF8_BYTES = 6144; // Meta-Tool Mode tools/list UTF-8 字节预算硬上限（留足 >13KB 余量给 AGY 宿主）
 export const TRANSPARENT_WARN_UTF8_BYTES = 16384; // Transparent Proxy Mode 预算提醒阈值（16KB）
 
-export const MANAGED_TARGET_IDS = ["agy", "codex", "claude", "pi", "opencode", "paseo"] as const; // 6 个受管目标固定顺序
+export const MANAGED_TARGET_IDS = ["agy", "codex", "claude", "pi", "opencode", "hermes", "paseo"] as const; // 7 个受管目标固定顺序
 export const TAKEOVER_DIMENSIONS = ["providers", "mcp"] as const; // 支持的接管维度枚举
 export const TAB_IDS = ["providers", "mcp", "skills", "hooks"] as const; // 4 个固定主控 Tab ID
 export const PCC_CONFIG_SECTIONS = ["providers", "mcp", "skills", "hooks", "runtime"] as const; // ConfigStore 5 个受管分区

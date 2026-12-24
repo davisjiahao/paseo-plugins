@@ -1,10 +1,12 @@
 import type {
+  ProviderModelCapabilities,
   ProviderModelMetadata,
   ProviderModelMetadataSource,
+  ProviderModelModality,
   ProviderModelReasoningEffort,
   ProviderQuotaView,
   UpstreamAccountViewSchema,
-} from "../../../shared/rpc"; // 引入脱敏账号视图、逐模型元数据、推理档位与额度契约
+} from "../../../shared/rpc"; // 引入脱敏账号视图、逐模型元数据、模态、推理档位与额度契约
 import {
   formatModelCapabilities,
   formatTokenLimit,
@@ -829,6 +831,29 @@ export function resolveMasterDetailPaneMode(params: {
   return "list";
 }
 
+export type ModelMetadataConflictField =
+  | "displayName"
+  | "context"
+  | "maxOutputTokens"
+  | "imageInput"
+  | "reasoning"
+  | "toolCalling"
+  | "inputModalities"
+  | "outputModalities"
+  | "reasoningEfforts";
+
+export interface ModelMetadataChannelValue {
+  readonly accountId: string;
+  readonly protocol: AccountView["protocol"];
+  readonly label: string;
+}
+
+export interface ModelMetadataFieldConflict {
+  readonly field: ModelMetadataConflictField;
+  readonly summary: string;
+  readonly values: readonly ModelMetadataChannelValue[];
+}
+
 export interface AccountModelDisplayRow { // 详情页逐模型密排表单行视图模型（纯展示）
   readonly rowKey: string;
   readonly modelId: string;
@@ -839,43 +864,50 @@ export interface AccountModelDisplayRow { // 详情页逐模型密排表单行�
   readonly contextValue?: number;
   readonly contextIsMaxInputFallback: boolean;
   readonly maxOutputTokens?: number;
-}
-
-function buildDisplayMetaFingerprint(meta: ProviderModelMetadata | undefined): string { // 比较同 ID 跨通道展示元数据是否一致
-  if (!meta) return "";
-  const caps = meta.capabilities;
-  return JSON.stringify([
-    meta.displayName ?? "",
-    meta.contextWindow ?? null,
-    meta.maxInputTokens ?? null,
-    meta.maxOutputTokens ?? null,
-    caps?.imageInput ?? null,
-    caps?.reasoning ?? null,
-    caps?.toolCalling ?? null,
-    caps?.inputModalities ?? null,
-    caps?.outputModalities ?? null,
-    normalizeReasoningEfforts(caps?.reasoningEfforts) ?? null,
-    meta.metadataSource ?? "",
-    meta.resolvedFromModelId ?? "",
-  ]);
+  readonly conflicts: readonly ModelMetadataFieldConflict[];
+  readonly ownerMetadataList: readonly ProviderModelMetadata[];
 }
 
 function isPositiveSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
+function isCatalogLikeSource(source: ProviderModelMetadataSource | undefined): boolean {
+  return source === "catalog" || source === "alias";
+}
+
+function normalizeModalitiesForMerge(
+  modalities: readonly ProviderModelModality[] | undefined,
+): ProviderModelModality[] | undefined {
+  if (!modalities || modalities.length === 0) return undefined;
+  const order: readonly ProviderModelModality[] = ["text", "image", "audio", "video", "pdf"];
+  const present = new Set(modalities);
+  const sorted = order.filter((m) => present.has(m));
+  return sorted.length > 0 ? sorted : undefined;
+}
+
+function formatModalityListZh(modalities: readonly ProviderModelModality[]): string {
+  const labels: Readonly<Record<ProviderModelModality, string>> = {
+    text: "文本",
+    image: "图像",
+    audio: "音频",
+    video: "视频",
+    pdf: "PDF",
+  };
+  return modalities.map((m) => labels[m]).join("/");
+}
+
 /**
  * 构建账号详情页逐模型密排表：
- * - 遍历 card.members 的全部实际声明 models（即使无任何元数据也会展示）；
- * - 展示字段优先读 member.resolvedModelMetadata ?? member.modelMetadata；
- * - 多通道同 ID 若展示元数据完全一致则合行并保留全部 owners（防编辑错账号），若元数据不同则独立拆行绝不互相覆盖。
+ * - 按聚合账号 + 精确模型 ID 严格一行，与导航统计一致；
+ * - 跨通道缺字段互补（含保留显式 []），真冲突按保守交集处理并输出清晰差异摘要，绝不将单通道能力伪造为通用值；
+ * - 展示侧合并纯只读，owners 保留全部真实归属通道以防编辑串写。
  */
 export function buildAccountModelDisplayRows(card: AggregatedAccountCard): AccountModelDisplayRow[] {
   interface ChannelModelEntry {
     member: AccountView;
     modelId: string;
     meta?: ProviderModelMetadata;
-    fingerprint: string;
   }
 
   const orderedModelIds: string[] = [];
@@ -891,7 +923,6 @@ export function buildAccountModelDisplayRows(card: AggregatedAccountCard): Accou
       const modelId = rawId.trim();
       if (!modelId || seenInMember.has(modelId)) continue;
       seenInMember.add(modelId);
-      const meta = metaMap.get(modelId);
       let bucket = entriesByModelId.get(modelId);
       if (!bucket) {
         bucket = [];
@@ -901,8 +932,7 @@ export function buildAccountModelDisplayRows(card: AggregatedAccountCard): Accou
       bucket.push({
         member,
         modelId,
-        meta,
-        fingerprint: buildDisplayMetaFingerprint(meta),
+        meta: metaMap.get(modelId),
       });
     }
   }
@@ -912,47 +942,236 @@ export function buildAccountModelDisplayRows(card: AggregatedAccountCard): Accou
 
   for (const modelId of orderedModelIds) {
     const entries = entriesByModelId.get(modelId)!;
-    const fingerprints = new Set(entries.map((e) => e.fingerprint));
+    const first = entries[0]!;
+    const conflicts: ModelMetadataFieldConflict[] = [];
+    const ownerMetadataList = entries.map((e) => e.meta).filter((m): m is ProviderModelMetadata => Boolean(m));
+    const catalogContributors: ProviderModelMetadata[] = [];
+    const recordCatalogContributor = (declared: readonly ChannelModelEntry[]) => {
+      if (declared.length > 0 && declared.every((e) => isCatalogLikeSource(e.meta?.metadataSource))) {
+        for (const e of declared) {
+          if (e.meta) catalogContributors.push(e.meta);
+        }
+      }
+    };
 
-    if (!multiChannel || fingerprints.size === 1) {
-      const first = entries[0]!;
-      const meta = first.meta;
-      const hasContext = isPositiveSafeInt(meta?.contextWindow);
-      const hasMaxInput = isPositiveSafeInt(meta?.maxInputTokens);
-      const contextValue = hasContext ? meta!.contextWindow : hasMaxInput ? meta!.maxInputTokens : undefined;
-      const maxOutputTokens = isPositiveSafeInt(meta?.maxOutputTokens) ? meta!.maxOutputTokens : undefined;
-      rows.push({
-        rowKey: `${first.member.accountId}::${modelId}`,
-        modelId,
-        owners: entries.map((e) => e.member),
-        primaryOwner: first.member,
-        channelScoped: multiChannel && entries.length < card.members.length,
-        metadata: meta,
-        contextValue,
-        contextIsMaxInputFallback: !hasContext && hasMaxInput,
-        maxOutputTokens,
+    // 1. displayName 互补 / 冲突
+    const nameEntries = entries.filter((e) => Boolean(e.meta?.displayName?.trim()));
+    const distinctNames = new Set(nameEntries.map((e) => e.meta!.displayName!.trim()));
+    let mergedDisplayName: string | undefined;
+    if (distinctNames.size === 1) {
+      mergedDisplayName = [...distinctNames][0];
+      recordCatalogContributor(nameEntries);
+    } else if (distinctNames.size > 1) {
+      const values = nameEntries.map((e) => ({
+        accountId: e.member.accountId,
+        protocol: e.member.protocol,
+        label: `${formatShortProtocolTag(e.member.protocol)} ${e.meta!.displayName!.trim()}`,
+      }));
+      conflicts.push({
+        field: "displayName",
+        summary: `名称：${values.map((v) => v.label).join(" / ")}`,
+        values,
       });
-    } else {
-      // 多通道同 ID 元数据不一致时拆行并标明所属通道，绝不互相覆盖
-      for (const entry of entries) {
-        const meta = entry.meta;
-        const hasContext = isPositiveSafeInt(meta?.contextWindow);
-        const hasMaxInput = isPositiveSafeInt(meta?.maxInputTokens);
-        const contextValue = hasContext ? meta!.contextWindow : hasMaxInput ? meta!.maxInputTokens : undefined;
-        const maxOutputTokens = isPositiveSafeInt(meta?.maxOutputTokens) ? meta!.maxOutputTokens : undefined;
-        rows.push({
-          rowKey: `${entry.member.accountId}::${modelId}`,
-          modelId,
-          owners: [entry.member],
-          primaryOwner: entry.member,
-          channelScoped: true,
-          metadata: meta,
-          contextValue,
-          contextIsMaxInputFallback: !hasContext && hasMaxInput,
-          maxOutputTokens,
+    }
+
+    // 2. 展示上下文（contextWindow 优先，缺失回落 maxInputTokens；不同数值视为冲突不冒充通用值）
+    const contextEntries = entries
+      .map((e) => {
+        const hasCtx = isPositiveSafeInt(e.meta?.contextWindow);
+        const hasInput = isPositiveSafeInt(e.meta?.maxInputTokens);
+        if (!hasCtx && !hasInput) return null;
+        return {
+          entry: e,
+          value: hasCtx ? e.meta!.contextWindow! : e.meta!.maxInputTokens!,
+          isFallback: !hasCtx && hasInput,
+        };
+      })
+      .filter((item): item is { entry: ChannelModelEntry; value: number; isFallback: boolean } => item !== null);
+    const distinctContextValues = new Set(contextEntries.map((item) => item.value));
+    let contextValue: number | undefined;
+    let contextIsMaxInputFallback = false;
+    let mergedContextWindow: number | undefined;
+    let mergedMaxInputTokens: number | undefined;
+    if (distinctContextValues.size === 1) {
+      contextValue = contextEntries[0]!.value;
+      const anyExplicitCtx = contextEntries.some((item) => !item.isFallback);
+      contextIsMaxInputFallback = !anyExplicitCtx;
+      if (anyExplicitCtx) {
+        mergedContextWindow = contextValue;
+      }
+      const rawMaxInputs = new Set(
+        entries
+          .map((e) => (isPositiveSafeInt(e.meta?.maxInputTokens) ? e.meta!.maxInputTokens : undefined))
+          .filter((v): v is number => v !== undefined),
+      );
+      if (rawMaxInputs.size === 1) {
+        mergedMaxInputTokens = [...rawMaxInputs][0];
+      }
+      recordCatalogContributor(contextEntries.map((item) => item.entry));
+    } else if (distinctContextValues.size > 1) {
+      const values = contextEntries.map((item) => ({
+        accountId: item.entry.member.accountId,
+        protocol: item.entry.member.protocol,
+        label: `${formatShortProtocolTag(item.entry.member.protocol)} ${formatTokenLimit(item.value)}${item.isFallback ? "(输入)" : ""}`,
+      }));
+      conflicts.push({
+        field: "context",
+        summary: `上下文：${values.map((v) => v.label).join(" / ")}`,
+        values,
+      });
+    }
+
+    // 3. maxOutputTokens 互补 / 冲突
+    const outputEntries = entries.filter((e) => isPositiveSafeInt(e.meta?.maxOutputTokens));
+    const distinctOutputs = new Set(outputEntries.map((e) => e.meta!.maxOutputTokens!));
+    let maxOutputTokens: number | undefined;
+    if (distinctOutputs.size === 1) {
+      maxOutputTokens = [...distinctOutputs][0];
+      recordCatalogContributor(outputEntries);
+    } else if (distinctOutputs.size > 1) {
+      const values = outputEntries.map((e) => ({
+        accountId: e.member.accountId,
+        protocol: e.member.protocol,
+        label: `${formatShortProtocolTag(e.member.protocol)} ${formatTokenLimit(e.meta!.maxOutputTokens!)}`,
+      }));
+      conflicts.push({
+        field: "maxOutputTokens",
+        summary: `输出：${values.map((v) => v.label).join(" / ")}`,
+        values,
+      });
+    }
+
+    // 4. 布尔能力（imageInput / reasoning / toolCalling）：缺失互补，true vs false 保守留空并提示差异
+    const mergedCaps: ProviderModelCapabilities = {};
+    const mergeBoolCap = (field: "imageInput" | "reasoning" | "toolCalling", labelZh: string) => {
+      const declared = entries.filter((e) => typeof e.meta?.capabilities?.[field] === "boolean");
+      if (declared.length === 0) return;
+      const distinct = new Set(declared.map((e) => e.meta!.capabilities![field]!));
+      if (distinct.size === 1) {
+        mergedCaps[field] = [...distinct][0];
+        recordCatalogContributor(declared);
+        return;
+      }
+      const values = declared.map((e) => ({
+        accountId: e.member.accountId,
+        protocol: e.member.protocol,
+        label: `${formatShortProtocolTag(e.member.protocol)} ${e.meta!.capabilities![field] ? "支持" : "不支持"}`,
+      }));
+      conflicts.push({
+        field,
+        summary: `${labelZh}：${values.map((v) => v.label).join(" / ")}`,
+        values,
+      });
+    };
+    mergeBoolCap("imageInput", "图像");
+    mergeBoolCap("reasoning", "推理");
+    mergeBoolCap("toolCalling", "工具");
+
+    // 5. 模态数组（inputModalities / outputModalities）：缺失互补，冲突取交集并提示差异
+    const mergeModalityCap = (field: "inputModalities" | "outputModalities", labelZh: string) => {
+      const declared = entries
+        .map((e) => ({ entry: e, list: normalizeModalitiesForMerge(e.meta?.capabilities?.[field]) }))
+        .filter((item): item is { entry: ChannelModelEntry; list: ProviderModelModality[] } => Boolean(item.list));
+      if (declared.length === 0) return;
+      const keys = new Set(declared.map((item) => item.list.join(",")));
+      if (keys.size === 1) {
+        mergedCaps[field] = declared[0]!.list;
+        recordCatalogContributor(declared.map((item) => item.entry));
+        return;
+      }
+      const intersection = declared[0]!.list.filter((m) => declared.every((item) => item.list.includes(m)));
+      if (intersection.length > 0) {
+        mergedCaps[field] = intersection;
+      }
+      const values = declared.map((item) => ({
+        accountId: item.entry.member.accountId,
+        protocol: item.entry.member.protocol,
+        label: `${formatShortProtocolTag(item.entry.member.protocol)} ${formatModalityListZh(item.list)}`,
+      }));
+      conflicts.push({
+        field,
+        summary: `${labelZh}：${values.map((v) => v.label).join(" / ")}`,
+        values,
+      });
+    };
+    mergeModalityCap("inputModalities", "输入模态");
+    mergeModalityCap("outputModalities", "输出模态");
+
+    // 6. reasoningEfforts：缺失互补（保留显式 []），冲突取保守交集；空交集绝不伪造 []
+    const effortEntries = entries
+      .map((e) => {
+        const normalized = normalizeReasoningEfforts(e.meta?.capabilities?.reasoningEfforts);
+        return normalized !== undefined ? { entry: e, levels: normalized } : null;
+      })
+      .filter((item): item is { entry: ChannelModelEntry; levels: ProviderModelReasoningEffort[] } => item !== null);
+    if (effortEntries.length > 0) {
+      const keys = new Set(effortEntries.map((item) => item.levels.join(",")));
+      if (keys.size === 1) {
+        mergedCaps.reasoningEfforts = [...effortEntries[0]!.levels];
+        recordCatalogContributor(effortEntries.map((item) => item.entry));
+      } else {
+        const intersection = REASONING_EFFORT_ORDER.filter((level) =>
+          effortEntries.every((item) => item.levels.includes(level)),
+        );
+        if (intersection.length > 0) {
+          mergedCaps.reasoningEfforts = intersection;
+        }
+        const values = effortEntries.map((item) => ({
+          accountId: item.entry.member.accountId,
+          protocol: item.entry.member.protocol,
+          label: `${formatShortProtocolTag(item.entry.member.protocol)} ${item.levels.length > 0 ? item.levels.join("/") : "无可选档位"}`,
+        }));
+        conflicts.push({
+          field: "reasoningEfforts",
+          summary: `推理档位：${values.map((v) => v.label).join(" / ")}`,
+          values,
         });
       }
     }
+
+    // 组装纯展示 mergedMeta；无任何有效字段时维持 undefined 避免伪造空对象
+    const hasCaps = Object.keys(mergedCaps).length > 0;
+    const hasAnyMergedField =
+      mergedDisplayName !== undefined ||
+      mergedContextWindow !== undefined ||
+      mergedMaxInputTokens !== undefined ||
+      maxOutputTokens !== undefined ||
+      hasCaps;
+    let mergedMeta: ProviderModelMetadata | undefined;
+    if (hasAnyMergedField) {
+      mergedMeta = { id: modelId };
+      if (mergedDisplayName !== undefined) mergedMeta.displayName = mergedDisplayName;
+      if (mergedContextWindow !== undefined) mergedMeta.contextWindow = mergedContextWindow;
+      if (mergedMaxInputTokens !== undefined) mergedMeta.maxInputTokens = mergedMaxInputTokens;
+      if (maxOutputTokens !== undefined) mergedMeta.maxOutputTokens = maxOutputTokens;
+      if (hasCaps) mergedMeta.capabilities = mergedCaps;
+
+      if (catalogContributors.length > 0) {
+        const aliasContributor = catalogContributors.find((m) => m.metadataSource === "alias");
+        const chosen = aliasContributor ?? catalogContributors[0]!;
+        mergedMeta.metadataSource = chosen.metadataSource;
+        const distinctResolvedFrom = new Set(
+          catalogContributors.map((m) => m.resolvedFromModelId).filter((v): v is string => Boolean(v)),
+        );
+        if (distinctResolvedFrom.size === 1) {
+          mergedMeta.resolvedFromModelId = [...distinctResolvedFrom][0];
+        }
+      }
+    }
+
+    rows.push({
+      rowKey: `${first.member.accountId}::${modelId}`,
+      modelId,
+      owners: entries.map((e) => e.member),
+      primaryOwner: first.member,
+      channelScoped: multiChannel && entries.length < card.members.length,
+      metadata: mergedMeta,
+      contextValue,
+      contextIsMaxInputFallback,
+      maxOutputTokens,
+      conflicts,
+      ownerMetadataList,
+    });
   }
 
   return rows;
