@@ -1,0 +1,33 @@
+paseo-control-center/server/core/adapters/hermes.ts
+  s_ba145070eb00c8::t_b401c7553fff05 48,508
+paseo-control-center/tests/shell/six-agent-takeover-ui.test.ts
+  s_a609be94f4cffe::t_53d91b24060dc4 124-127
+paseo-control-center/tests/core/hermes-profiles.test.ts
+  s_ba145070eb00c8::t_7c1847e76c8d60 6,68,72,76-77,93,97-112
+paseo-control-center/tests/mcp/hermes-eligibility.test.ts
+  s_ba145070eb00c8::t_619c895c9c6243 1-64,67-81,83-94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "dde7bd0e2ee3a7e7e755ed0439793339c069ba90",
+  "prompts": {},
+  "sessions": {
+    "s_a609be94f4cffe": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c2b4d0f3-2a61-482f-9dfc-004a328eb90d",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_ba145070eb00c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a715-8983-7331-a2c7-63fd4b2bbd07",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
