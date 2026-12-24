@@ -1,0 +1,23 @@
+paseo-control-center/tests/providers/providers-magpie-master-detail.test.ts
+  s_23354080b456f2::t_c01c3ea6cc3c1d 7,353-392,430-433,442-445
+paseo-control-center/client/tabs/providers/ProvidersTab.tsx
+  s_23354080b456f2::t_2aca5f846c9f07 74,772,783,810-811
+paseo-control-center/client/tabs/providers/providerPresetHelpers.ts
+  s_23354080b456f2::t_6c134b077e75f1 289,325,336,345,350-351,376-381,386,403,414,425,716-732,739-740,744,763-764
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "5bdc9989b81f6748c107dfbfcc653d06e5295f27",
+  "prompts": {},
+  "sessions": {
+    "s_23354080b456f2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a65f-3b2d-7093-93b1-bc18bb5a7d58",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
