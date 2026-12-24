@@ -1,0 +1,23 @@
+context-handoff/server/cold-handoff.ts
+  s_bad8897a1916b4::t_d000af77a59a30 1-180
+context-handoff/server/handoff-engine.ts
+  s_bad8897a1916b4::t_46108bcfe2041e 5055,5065-5068,5083-5084
+context-handoff/tests/cold-handoff.test.ts
+  s_bad8897a1916b4::t_aa3c6a6a781641 1-20,22-115,117,122-195,197-531,533-550,608-612,614-912,917,921-928,930,932-934,936-937,939-943,945-964,967-970,972-975,977-980,982-983
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "f5a386a36cec87c76be0593c7e5b6a816fe750b4",
+  "prompts": {},
+  "sessions": {
+    "s_bad8897a1916b4": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "dd7aab48-0059-4ff5-9697-b5669f8d55a8",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
